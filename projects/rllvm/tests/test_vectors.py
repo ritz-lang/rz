@@ -92,9 +92,9 @@ entry:
 """
 
 
-def test_a_chain_of_vector_ops_stays_in_xmm0(rllvm_bin, tmp_path):
+def test_a_chain_of_vector_ops_stays_in_registers(rllvm_bin, tmp_path):
     work = objdump(same_as_clang(rllvm_bin, tmp_path, "chain", HEAD + PRINTF + CHAIN + MAIN), "work")
-    assert len(re.findall(r"movdqu\s+-?0x\w+\(%rbp\),%xmm0", work)) == 1, work
+    assert not re.search(r"\(%rbp\)", work), work
 
 
 # `%sum` is read twice: the first reader overwrites %xmm0.

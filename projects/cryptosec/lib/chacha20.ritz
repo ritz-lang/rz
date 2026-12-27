@@ -9,6 +9,8 @@ import crypto_error
 import ritzlib.endian
 import ritzlib.span
 
+import vector_section { VectorSection }
+
 # =============================================================================
 # ChaCha20 Constants
 # =============================================================================
@@ -458,6 +460,30 @@ impl ChaCha20Key
         self.xor_no_stack_burn(span_from_ptr<u8>(nonce, NONCE_BYTES), counter, plain, sealed)?
         Ok(len)
 
+    # Make `state` the one that enciphers `input` into `output` under `nonce`
+    # from block `counter` on. A private copy: the schedule stays read-only, so
+    # transfers sharing it cannot race on the nonce words. It is made in place,
+    # so that no return slot is left holding the key.
+    fn start_unit(
+        self: @ChaCha20Key,
+        nonce: [u8],
+        counter: u32,
+        input: [u8],
+        output: [u8],
+        state: @&[16]u32,
+    ) -> Result<(), CryptoError>
+        if nonce.len != NONCE_BYTES or output.len != input.len
+            return Err(CryptoError.InvalidLength)
+        if not chacha20_counter_room(counter as u64, input.len)
+            return Err(CryptoError.CounterExhausted)
+        for word in 0..16
+            state[word] = self.state[word]
+        state[12] = counter
+        state[13] = endian_read_u32_le(nonce, 0)
+        state[14] = endian_read_u32_le(nonce, 4)
+        state[15] = endian_read_u32_le(nonce, 8)
+        Ok(())
+
     # `xor`, for a caller with many short units to do in a row, such as a
     # transfer's sectors: it runs mem_burn_stack once, after the last. Each
     # unit's frames lie where the one before had its own. This frame holds
@@ -472,18 +498,194 @@ impl ChaCha20Key
         input: [u8],
         output: [u8]
     ) -> Result<(), CryptoError>
-        if nonce.len != NONCE_BYTES or output.len != input.len
-            return Err(CryptoError.InvalidLength)
-        if not chacha20_counter_room(counter as u64, input.len)
-            return Err(CryptoError.CounterExhausted)
-        # A private copy: the schedule stays read-only, so concurrent
-        # transfers sharing it cannot race on the nonce words.
         var state: [16]u32
-        for word in 0..16
-            state[word] = self.state[word]
-        state[12] = counter
-        state[13] = endian_read_u32_le(nonce, 0)
-        state[14] = endian_read_u32_le(nonce, 4)
-        state[15] = endian_read_u32_le(nonce, 8)
+        self.start_unit(nonce, counter, input, output, @&state)?
         chacha20_xor_run(@&state, input, output)
         Ok(())
+
+# =============================================================================
+# Four blocks at once
+# =============================================================================
+
+# The blocks one pass of the rounds makes, and their bytes.
+const CHACHA20_LANES: i64 = 4
+const CHACHA20_GROUP_BYTES: i64 = 64 * CHACHA20_LANES
+# What one vector section covers at most: about 3 us of work.
+const CHACHA20_SECTION_BYTES: i64 = 4096
+
+# A word of each of the four blocks is a vector, block k's in lane k. Vector
+# `i` of `words` is at [i * 4 .. i * 4 + 4]; the index is a constant below 16
+# or a sum of two, so its product needs no check.
+fn chacha20_lanes(words: [u32], i: i64) -> v4i32
+    simd_loadu(@words[i *% CHACHA20_LANES] as *i32)
+
+fn chacha20_put_lanes(words: [u32], i: i64, lanes: v4i32)
+    simd_storeu(@words[i *% CHACHA20_LANES] as *i32, lanes)
+
+# chacha20_mix on four blocks side by side, one in each lane.
+fn chacha20_mix_x4(start: [u32], mixed: [u32])
+    var s0: v4i32 = chacha20_lanes(start, 0)
+    var s1: v4i32 = chacha20_lanes(start, 1)
+    var s2: v4i32 = chacha20_lanes(start, 2)
+    var s3: v4i32 = chacha20_lanes(start, 3)
+    var s4: v4i32 = chacha20_lanes(start, 4)
+    var s5: v4i32 = chacha20_lanes(start, 5)
+    var s6: v4i32 = chacha20_lanes(start, 6)
+    var s7: v4i32 = chacha20_lanes(start, 7)
+    var s8: v4i32 = chacha20_lanes(start, 8)
+    var s9: v4i32 = chacha20_lanes(start, 9)
+    var s10: v4i32 = chacha20_lanes(start, 10)
+    var s11: v4i32 = chacha20_lanes(start, 11)
+    var s12: v4i32 = chacha20_lanes(start, 12)
+    var s13: v4i32 = chacha20_lanes(start, 13)
+    var s14: v4i32 = chacha20_lanes(start, 14)
+    var s15: v4i32 = chacha20_lanes(start, 15)
+    for round in 0..10
+        # A quarter round on each column,
+        s0 = simd_add(s0, s4)
+        s12 = simd_rotl(simd_xor(s12, s0), 16)
+        s8 = simd_add(s8, s12)
+        s4 = simd_rotl(simd_xor(s4, s8), 12)
+        s0 = simd_add(s0, s4)
+        s12 = simd_rotl(simd_xor(s12, s0), 8)
+        s8 = simd_add(s8, s12)
+        s4 = simd_rotl(simd_xor(s4, s8), 7)
+        s1 = simd_add(s1, s5)
+        s13 = simd_rotl(simd_xor(s13, s1), 16)
+        s9 = simd_add(s9, s13)
+        s5 = simd_rotl(simd_xor(s5, s9), 12)
+        s1 = simd_add(s1, s5)
+        s13 = simd_rotl(simd_xor(s13, s1), 8)
+        s9 = simd_add(s9, s13)
+        s5 = simd_rotl(simd_xor(s5, s9), 7)
+        s2 = simd_add(s2, s6)
+        s14 = simd_rotl(simd_xor(s14, s2), 16)
+        s10 = simd_add(s10, s14)
+        s6 = simd_rotl(simd_xor(s6, s10), 12)
+        s2 = simd_add(s2, s6)
+        s14 = simd_rotl(simd_xor(s14, s2), 8)
+        s10 = simd_add(s10, s14)
+        s6 = simd_rotl(simd_xor(s6, s10), 7)
+        s3 = simd_add(s3, s7)
+        s15 = simd_rotl(simd_xor(s15, s3), 16)
+        s11 = simd_add(s11, s15)
+        s7 = simd_rotl(simd_xor(s7, s11), 12)
+        s3 = simd_add(s3, s7)
+        s15 = simd_rotl(simd_xor(s15, s3), 8)
+        s11 = simd_add(s11, s15)
+        s7 = simd_rotl(simd_xor(s7, s11), 7)
+        # then on each diagonal.
+        s0 = simd_add(s0, s5)
+        s15 = simd_rotl(simd_xor(s15, s0), 16)
+        s10 = simd_add(s10, s15)
+        s5 = simd_rotl(simd_xor(s5, s10), 12)
+        s0 = simd_add(s0, s5)
+        s15 = simd_rotl(simd_xor(s15, s0), 8)
+        s10 = simd_add(s10, s15)
+        s5 = simd_rotl(simd_xor(s5, s10), 7)
+        s1 = simd_add(s1, s6)
+        s12 = simd_rotl(simd_xor(s12, s1), 16)
+        s11 = simd_add(s11, s12)
+        s6 = simd_rotl(simd_xor(s6, s11), 12)
+        s1 = simd_add(s1, s6)
+        s12 = simd_rotl(simd_xor(s12, s1), 8)
+        s11 = simd_add(s11, s12)
+        s6 = simd_rotl(simd_xor(s6, s11), 7)
+        s2 = simd_add(s2, s7)
+        s13 = simd_rotl(simd_xor(s13, s2), 16)
+        s8 = simd_add(s8, s13)
+        s7 = simd_rotl(simd_xor(s7, s8), 12)
+        s2 = simd_add(s2, s7)
+        s13 = simd_rotl(simd_xor(s13, s2), 8)
+        s8 = simd_add(s8, s13)
+        s7 = simd_rotl(simd_xor(s7, s8), 7)
+        s3 = simd_add(s3, s4)
+        s14 = simd_rotl(simd_xor(s14, s3), 16)
+        s9 = simd_add(s9, s14)
+        s4 = simd_rotl(simd_xor(s4, s9), 12)
+        s3 = simd_add(s3, s4)
+        s14 = simd_rotl(simd_xor(s14, s3), 8)
+        s9 = simd_add(s9, s14)
+        s4 = simd_rotl(simd_xor(s4, s9), 7)
+    chacha20_put_lanes(mixed, 0, simd_add(s0, chacha20_lanes(start, 0)))
+    chacha20_put_lanes(mixed, 1, simd_add(s1, chacha20_lanes(start, 1)))
+    chacha20_put_lanes(mixed, 2, simd_add(s2, chacha20_lanes(start, 2)))
+    chacha20_put_lanes(mixed, 3, simd_add(s3, chacha20_lanes(start, 3)))
+    chacha20_put_lanes(mixed, 4, simd_add(s4, chacha20_lanes(start, 4)))
+    chacha20_put_lanes(mixed, 5, simd_add(s5, chacha20_lanes(start, 5)))
+    chacha20_put_lanes(mixed, 6, simd_add(s6, chacha20_lanes(start, 6)))
+    chacha20_put_lanes(mixed, 7, simd_add(s7, chacha20_lanes(start, 7)))
+    chacha20_put_lanes(mixed, 8, simd_add(s8, chacha20_lanes(start, 8)))
+    chacha20_put_lanes(mixed, 9, simd_add(s9, chacha20_lanes(start, 9)))
+    chacha20_put_lanes(mixed, 10, simd_add(s10, chacha20_lanes(start, 10)))
+    chacha20_put_lanes(mixed, 11, simd_add(s11, chacha20_lanes(start, 11)))
+    chacha20_put_lanes(mixed, 12, simd_add(s12, chacha20_lanes(start, 12)))
+    chacha20_put_lanes(mixed, 13, simd_add(s13, chacha20_lanes(start, 13)))
+    chacha20_put_lanes(mixed, 14, simd_add(s14, chacha20_lanes(start, 14)))
+    chacha20_put_lanes(mixed, 15, simd_add(s15, chacha20_lanes(start, 15)))
+
+# XOR words `word` to `word + 3` of the four blocks in `mixed` with `input`
+# from byte `at` on, into `output`.
+fn chacha20_xor_words(mixed: [u32], word: i64, input: [u8], output: [u8], at: i64)
+    let w0: v4i32 = chacha20_lanes(mixed, word)
+    let w1: v4i32 = chacha20_lanes(mixed, word +% 1)
+    let w2: v4i32 = chacha20_lanes(mixed, word +% 2)
+    let w3: v4i32 = chacha20_lanes(mixed, word +% 3)
+    let low01: v4i32 = simd_shuffle(w0, w1, 0, 4, 1, 5)
+    let high01: v4i32 = simd_shuffle(w0, w1, 2, 6, 3, 7)
+    let low23: v4i32 = simd_shuffle(w2, w3, 0, 4, 1, 5)
+    let high23: v4i32 = simd_shuffle(w2, w3, 2, 6, 3, 7)
+    let from: i64 = at +% word *% 4
+    chacha20_xor_lanes(input, output, from, simd_shuffle(low01, low23, 0, 1, 4, 5))
+    chacha20_xor_lanes(input, output, from +% 64, simd_shuffle(low01, low23, 2, 3, 6, 7))
+    chacha20_xor_lanes(input, output, from +% 128, simd_shuffle(high01, high23, 0, 1, 4, 5))
+    chacha20_xor_lanes(input, output, from +% 192, simd_shuffle(high01, high23, 2, 3, 6, 7))
+
+fn chacha20_xor_lanes(input: [u8], output: [u8], at: i64, keystream: v4i32)
+    simd_storeu(@output[at] as *i32, simd_xor(simd_loadu(@input[at] as *i32), keystream))
+
+# chacha20_xor_run on whole groups of four blocks, leaving `state` at the
+# block after them. Only vector registers and this frame hold the work, so it
+# runs where the caller may use SSE2; the frame is mem_burn_stack's to wipe.
+[[noinline]]
+fn chacha20_xor_groups(state: @&[16]u32, input: [u8], output: [u8])
+    var start: [64]u32
+    for i in 0..start.len
+        start[i] = state[i / CHACHA20_LANES]
+    var mixed: [64]u32
+    for group in 0..input.len / CHACHA20_GROUP_BYTES
+        for k in 0..CHACHA20_LANES
+            start[12 * CHACHA20_LANES + k] = state[12] +% k as u32
+        chacha20_mix_x4(@start, @mixed)
+        let at: i64 = group * CHACHA20_GROUP_BYTES
+        chacha20_xor_words(@mixed, 0, input, output, at)
+        chacha20_xor_words(@mixed, 4, input, output, at)
+        chacha20_xor_words(@mixed, 8, input, output, at)
+        chacha20_xor_words(@mixed, 12, input, output, at)
+        state[12] = state[12] +% CHACHA20_LANES as u32
+
+# ChaCha20Key.xor_no_stack_burn, with four blocks at a time in vector
+# registers. `section` is entered for at most 4 KiB, and left before more.
+# This frame holds the key, so it is [[noinline]] for the caller's burn.
+[[noinline]]
+pub fn chacha20_xor_in<V: VectorSection>(
+    key: @ChaCha20Key,
+    nonce: [u8],
+    counter: u32,
+    input: [u8],
+    output: [u8],
+    section: @&V,
+) -> Result<(), CryptoError>
+    var state: [16]u32
+    key.start_unit(nonce, counter, input, output, @&state)?
+    let grouped: i64 = input.len - input.len % CHACHA20_GROUP_BYTES
+    var at: i64 = 0
+    while at < grouped
+        let left: i64 = grouped - at
+        let end: i64 = at + (if left < CHACHA20_SECTION_BYTES then left else CHACHA20_SECTION_BYTES)
+        section.enter()
+        chacha20_xor_groups(@&state, input.slice(at, end), output.slice(at, end))
+        section.leave()
+        at = end
+    chacha20_xor_run(@&state, input.slice(at, input.len), output.slice(at, input.len))
+    Ok(())

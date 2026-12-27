@@ -272,7 +272,7 @@ STUBS = {
     "arch/x86_64/tsc.ritz": TSC_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/path_stats.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/storage_setup.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/system_sets.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/sealed_pool.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz"]
+REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "arch/x86_64/kernel_vectors.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/path_stats.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/storage_setup.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/system_sets.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/sealed_pool.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`
@@ -543,7 +543,7 @@ import goliath.namespace { Namespace, namespace_new, namespace_write, namespace_
 import goliath.error { ErrorCode }
 import fs.g2 { KernelVolume, g2_open }
 import fs.block_key { block_key_install }
-import fs.crypt_block { CryptDevice, SimdGuard }
+import fs.crypt_block { CryptDevice }
 import fs.crypt_volume { BlockHeaders, volume_attach }
 import cryptosec.fde_header { CipherId, Header, KdfId, MasterKey, headers_write }
 import syscall.errno { Errno }
@@ -608,7 +608,7 @@ fn write_encrypted_image() -> i32
         return 44
     var key: [32]u8 = volume_key()
     var crypt: CryptDevice = CryptDevice.unattached()
-    let dev: BlockDevice = match volume_attach(@crypt, raw_disk(), @key, SimdGuard.Hosted)
+    let dev: BlockDevice = match volume_attach(@crypt, raw_disk(), @key)
         Ok(attached) => attached
         Err(_) => return 45
     write_image_to(@dev)
@@ -726,7 +726,7 @@ pub fn run_two_phase() -> i32
         Ok(_) => return 12
         Err(_) => pass
     var crypt: CryptDevice = CryptDevice.unattached()
-    let dev: BlockDevice = match volume_attach(@crypt, raw_disk(), @key, SimdGuard.Hosted)
+    let dev: BlockDevice = match volume_attach(@crypt, raw_disk(), @key)
         Ok(attached) => attached
         Err(_) => return 10
     if not saved_file_on(dev, "/var/boots", "2")

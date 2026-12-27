@@ -13,6 +13,8 @@
 import ritzlib.endian { endian_read_u32s_le }
 import ritzlib.span { Span }
 
+import vector_section { VectorSection }
+
 # ============================================================================
 # Constants
 # ============================================================================
@@ -174,6 +176,187 @@ fn blake3_block_words(data: [u8], at: i64) -> [16]u32
     var words: [16]u32
     endian_read_u32s_le(data, at, @words)
     words
+
+# ============================================================================
+# Four chunks at once
+# ============================================================================
+
+# The chunks one pass of blake3_chunks_x4 hashes, and their bytes.
+const BLAKE3_LANES: i64 = 4
+const BLAKE3_GROUP_LEN: i64 = BLAKE3_LANES * BLAKE3_CHUNK_LEN
+const BLAKE3_CHUNK_BLOCKS: i64 = BLAKE3_CHUNK_LEN / BLAKE3_BLOCK_LEN
+
+# The vectors every block starts from, each word in all four lanes: the first
+# half of the IV, the block length, and the flags of a chunk's first block, of
+# those between and of its last. A constant is read whole, where one written a
+# lane at a time would have to reach memory before it could be.
+const BLAKE3_LANE_CONSTANTS: [32]u32 = [
+    0x6a09e667, 0x6a09e667, 0x6a09e667, 0x6a09e667,
+    0xbb67ae85, 0xbb67ae85, 0xbb67ae85, 0xbb67ae85,
+    0x3c6ef372, 0x3c6ef372, 0x3c6ef372, 0x3c6ef372,
+    0xa54ff53a, 0xa54ff53a, 0xa54ff53a, 0xa54ff53a,
+    64, 64, 64, 64,
+    1, 1, 1, 1,
+    0, 0, 0, 0,
+    2, 2, 2, 2,
+]
+const LANES_BLOCK_LEN: i64 = 4
+const LANES_FIRST_BLOCK: i64 = 5
+const LANES_MIDDLE_BLOCK: i64 = 6
+const LANES_LAST_BLOCK: i64 = 7
+
+# A word of each of the four chunks is a vector, chunk k's in lane k. Vector
+# `i` of `words` is at [i * 4 .. i * 4 + 4]. The index is a constant or one
+# from the message schedule, so its product needs no check.
+fn blake3_lanes(words: [u32], i: i64) -> v4i32
+    simd_loadu(@words[i *% BLAKE3_LANES] as *i32)
+
+fn blake3_put_lanes(words: [u32], i: i64, lanes: v4i32)
+    simd_storeu(@words[i *% BLAKE3_LANES] as *i32, lanes)
+
+# Vectors `word` to `word + 3` of `m`: those words of block `block`. Every
+# offset is under the group's 4096 bytes, so no sum here needs a check.
+fn blake3_load_words(group: [u8], block: i64, word: i64, m: [u32])
+    let at: i64 = block *% BLAKE3_BLOCK_LEN +% word *% 4
+    let c0: v4i32 = simd_loadu(@group[at] as *i32)
+    let c1: v4i32 = simd_loadu(@group[at +% BLAKE3_CHUNK_LEN] as *i32)
+    let c2: v4i32 = simd_loadu(@group[at +% 2 * BLAKE3_CHUNK_LEN] as *i32)
+    let c3: v4i32 = simd_loadu(@group[at +% 3 * BLAKE3_CHUNK_LEN] as *i32)
+    let low01: v4i32 = simd_shuffle(c0, c1, 0, 4, 1, 5)
+    let high01: v4i32 = simd_shuffle(c0, c1, 2, 6, 3, 7)
+    let low23: v4i32 = simd_shuffle(c2, c3, 0, 4, 1, 5)
+    let high23: v4i32 = simd_shuffle(c2, c3, 2, 6, 3, 7)
+    blake3_put_lanes(m, word, simd_shuffle(low01, low23, 0, 1, 4, 5))
+    blake3_put_lanes(m, word +% 1, simd_shuffle(low01, low23, 2, 3, 6, 7))
+    blake3_put_lanes(m, word +% 2, simd_shuffle(high01, high23, 0, 1, 4, 5))
+    blake3_put_lanes(m, word +% 3, simd_shuffle(high01, high23, 2, 3, 6, 7))
+
+# blake3_rounds on four full blocks side by side, one in each lane, ending in
+# their chaining values. `flags` is their vector of BLAKE3_LANE_CONSTANTS.
+fn blake3_rounds_x4(cv: [u32], m: [u32], counter_low: v4i32, counter_high: v4i32, flags: i64)
+    var s0: v4i32 = blake3_lanes(cv, 0)
+    var s1: v4i32 = blake3_lanes(cv, 1)
+    var s2: v4i32 = blake3_lanes(cv, 2)
+    var s3: v4i32 = blake3_lanes(cv, 3)
+    var s4: v4i32 = blake3_lanes(cv, 4)
+    var s5: v4i32 = blake3_lanes(cv, 5)
+    var s6: v4i32 = blake3_lanes(cv, 6)
+    var s7: v4i32 = blake3_lanes(cv, 7)
+    var s8: v4i32 = blake3_lanes(@BLAKE3_LANE_CONSTANTS, 0)
+    var s9: v4i32 = blake3_lanes(@BLAKE3_LANE_CONSTANTS, 1)
+    var s10: v4i32 = blake3_lanes(@BLAKE3_LANE_CONSTANTS, 2)
+    var s11: v4i32 = blake3_lanes(@BLAKE3_LANE_CONSTANTS, 3)
+    var s12: v4i32 = counter_low
+    var s13: v4i32 = counter_high
+    var s14: v4i32 = blake3_lanes(@BLAKE3_LANE_CONSTANTS, LANES_BLOCK_LEN)
+    var s15: v4i32 = blake3_lanes(@BLAKE3_LANE_CONSTANTS, flags)
+    for r in 0..7
+        let row: i64 = r * 16
+        # G on each column,
+        s0 = simd_add(simd_add(s0, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row])), s4)
+        s12 = simd_rotl(simd_xor(s12, s0), 16)
+        s8 = simd_add(s8, s12)
+        s4 = simd_rotl(simd_xor(s4, s8), 20)
+        s0 = simd_add(simd_add(s0, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 1])), s4)
+        s12 = simd_rotl(simd_xor(s12, s0), 24)
+        s8 = simd_add(s8, s12)
+        s4 = simd_rotl(simd_xor(s4, s8), 25)
+        s1 = simd_add(simd_add(s1, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 2])), s5)
+        s13 = simd_rotl(simd_xor(s13, s1), 16)
+        s9 = simd_add(s9, s13)
+        s5 = simd_rotl(simd_xor(s5, s9), 20)
+        s1 = simd_add(simd_add(s1, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 3])), s5)
+        s13 = simd_rotl(simd_xor(s13, s1), 24)
+        s9 = simd_add(s9, s13)
+        s5 = simd_rotl(simd_xor(s5, s9), 25)
+        s2 = simd_add(simd_add(s2, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 4])), s6)
+        s14 = simd_rotl(simd_xor(s14, s2), 16)
+        s10 = simd_add(s10, s14)
+        s6 = simd_rotl(simd_xor(s6, s10), 20)
+        s2 = simd_add(simd_add(s2, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 5])), s6)
+        s14 = simd_rotl(simd_xor(s14, s2), 24)
+        s10 = simd_add(s10, s14)
+        s6 = simd_rotl(simd_xor(s6, s10), 25)
+        s3 = simd_add(simd_add(s3, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 6])), s7)
+        s15 = simd_rotl(simd_xor(s15, s3), 16)
+        s11 = simd_add(s11, s15)
+        s7 = simd_rotl(simd_xor(s7, s11), 20)
+        s3 = simd_add(simd_add(s3, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 7])), s7)
+        s15 = simd_rotl(simd_xor(s15, s3), 24)
+        s11 = simd_add(s11, s15)
+        s7 = simd_rotl(simd_xor(s7, s11), 25)
+        # then on each diagonal.
+        s0 = simd_add(simd_add(s0, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 8])), s5)
+        s15 = simd_rotl(simd_xor(s15, s0), 16)
+        s10 = simd_add(s10, s15)
+        s5 = simd_rotl(simd_xor(s5, s10), 20)
+        s0 = simd_add(simd_add(s0, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 9])), s5)
+        s15 = simd_rotl(simd_xor(s15, s0), 24)
+        s10 = simd_add(s10, s15)
+        s5 = simd_rotl(simd_xor(s5, s10), 25)
+        s1 = simd_add(simd_add(s1, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 10])), s6)
+        s12 = simd_rotl(simd_xor(s12, s1), 16)
+        s11 = simd_add(s11, s12)
+        s6 = simd_rotl(simd_xor(s6, s11), 20)
+        s1 = simd_add(simd_add(s1, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 11])), s6)
+        s12 = simd_rotl(simd_xor(s12, s1), 24)
+        s11 = simd_add(s11, s12)
+        s6 = simd_rotl(simd_xor(s6, s11), 25)
+        s2 = simd_add(simd_add(s2, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 12])), s7)
+        s13 = simd_rotl(simd_xor(s13, s2), 16)
+        s8 = simd_add(s8, s13)
+        s7 = simd_rotl(simd_xor(s7, s8), 20)
+        s2 = simd_add(simd_add(s2, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 13])), s7)
+        s13 = simd_rotl(simd_xor(s13, s2), 24)
+        s8 = simd_add(s8, s13)
+        s7 = simd_rotl(simd_xor(s7, s8), 25)
+        s3 = simd_add(simd_add(s3, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 14])), s4)
+        s14 = simd_rotl(simd_xor(s14, s3), 16)
+        s9 = simd_add(s9, s14)
+        s4 = simd_rotl(simd_xor(s4, s9), 20)
+        s3 = simd_add(simd_add(s3, blake3_lanes(m, BLAKE3_MSG_SCHEDULE[row + 15])), s4)
+        s14 = simd_rotl(simd_xor(s14, s3), 24)
+        s9 = simd_add(s9, s14)
+        s4 = simd_rotl(simd_xor(s4, s9), 25)
+    blake3_put_lanes(cv, 0, simd_xor(s0, s8))
+    blake3_put_lanes(cv, 1, simd_xor(s1, s9))
+    blake3_put_lanes(cv, 2, simd_xor(s2, s10))
+    blake3_put_lanes(cv, 3, simd_xor(s3, s11))
+    blake3_put_lanes(cv, 4, simd_xor(s4, s12))
+    blake3_put_lanes(cv, 5, simd_xor(s5, s13))
+    blake3_put_lanes(cv, 6, simd_xor(s6, s14))
+    blake3_put_lanes(cv, 7, simd_xor(s7, s15))
+
+# The chaining values of the four whole chunks in `group`, which are chunks
+# `counter` to `counter + 3` of the input: word i of chunk k's is at
+# [i * 4 + k]. Only vector registers and this frame hold the work, so it runs
+# where the caller may use SSE2.
+[[noinline]]
+fn blake3_chunks_x4(key: @[8]u32, group: [u8], counter: u64) -> [32]u32
+    var low: [4]u32
+    var high: [4]u32
+    for k in 0..BLAKE3_LANES
+        let chunk: u64 = counter + k as u64
+        low[k] = chunk as u32
+        high[k] = (chunk >> 32) as u32
+    let counter_low: v4i32 = blake3_lanes(@low, 0)
+    let counter_high: v4i32 = blake3_lanes(@high, 0)
+    var cv: [32]u32
+    for i in 0..cv.len
+        cv[i] = key[i / BLAKE3_LANES]
+    for block in 0..BLAKE3_CHUNK_BLOCKS
+        var m: [64]u32
+        blake3_load_words(group, block, 0, @m)
+        blake3_load_words(group, block, 4, @m)
+        blake3_load_words(group, block, 8, @m)
+        blake3_load_words(group, block, 12, @m)
+        var flags: i64 = LANES_MIDDLE_BLOCK
+        if block == 0
+            flags = LANES_FIRST_BLOCK
+        if block == BLAKE3_CHUNK_BLOCKS - 1
+            flags = LANES_LAST_BLOCK
+        blake3_rounds_x4(@cv, @m, counter_low, counter_high, flags)
+    cv
 
 # ============================================================================
 # Output nodes
@@ -364,10 +547,33 @@ impl Blake3
             self.chunk.update(data[offset..offset + take])
             offset += take
 
+    # Absorb four whole chunks, of which `words` are the chaining values and
+    # after which there is more. The hasher is at the start of a chunk.
+    fn absorb_group(self: @&Blake3, words: @[32]u32)
+        let first: u64 = self.chunk.chunk_counter
+        for k in 0..BLAKE3_LANES
+            self.add_chunk_cv(lane_of(words, k), first + k as u64 + 1)
+        self.chunk = Blake3Chunk.new(self.key, first + BLAKE3_LANES as u64, 0)
+
+    # The digest when the four whole chunks `words` are of end the input. The
+    # last is not merged as the others are: its parents reach the root.
+    fn finish_group(self: @&Blake3, words: @[32]u32) -> Blake3Digest
+        let first: u64 = self.chunk.chunk_counter
+        let last: i64 = BLAKE3_LANES - 1
+        for k in 0..last
+            self.add_chunk_cv(lane_of(words, k), first + k as u64 + 1)
+        let level: i64 = self.stack_len - 1
+        self.root(blake3_parent_output(self.stack_cv(level), lane_of(words, last), self.key), level)
+
     # The digest of everything absorbed so far.
     pub fn finish(self: @Blake3) -> Blake3Digest
-        var output: Blake3Output = self.chunk.output()
-        var level: i64 = self.stack_len
+        self.root(self.chunk.output(), self.stack_len)
+
+    # The digest when `last` is the input's last subtree and the `depth`
+    # lowest entries of the stack are the ones to its left.
+    fn root(self: @Blake3, last: Blake3Output, depth: i64) -> Blake3Digest
+        var output: Blake3Output = last
+        var level: i64 = depth
         while level > 0
             level -= 1
             let left: [8]u32 = self.stack_cv(level)
@@ -401,7 +607,32 @@ impl Blake3
             self.stack[self.stack_len * 8 + i] = merged[i]
         self.stack_len += 1
 
-# The BLAKE3-256 digest of `data` in the default, unkeyed mode.
+# Lane `k` of the eight vectors `words`: chunk k's chaining value.
+fn lane_of(words: @[32]u32, k: i64) -> [8]u32
+    var cv: [8]u32
+    for i in 0..8
+        cv[i] = words[i * BLAKE3_LANES + k]
+    cv
+
+# `blake3`, with four chunks at a time in vector registers. `section` is
+# entered for one group of them, 4 KiB, and left before the next.
+pub fn blake3_in<V: VectorSection>(data: [u8], section: @&V) -> Blake3Digest
+    var hasher: Blake3 = Blake3.new()
+    var offset: i64 = 0
+    while data.len - offset >= BLAKE3_GROUP_LEN
+        let group: [u8] = data.slice(offset, offset + BLAKE3_GROUP_LEN)
+        section.enter()
+        let words: [32]u32 = blake3_chunks_x4(@hasher.key, group, hasher.chunk.chunk_counter)
+        section.leave()
+        offset += BLAKE3_GROUP_LEN
+        if offset == data.len
+            return hasher.finish_group(@words)
+        hasher.absorb_group(@words)
+    hasher.update(data.slice(offset, data.len))
+    hasher.finish()
+
+# The BLAKE3-256 digest of `data` in the default, unkeyed mode, in general
+# registers only.
 pub fn blake3(data: [u8]) -> Blake3Digest
     var hasher: Blake3 = Blake3.new()
     hasher.update(data)

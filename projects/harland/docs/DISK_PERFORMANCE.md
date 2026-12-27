@@ -59,18 +59,20 @@ one the guest's code opens.
 
 ## Where the time goes
 
-On the plain pool a 1 GiB sequential write spends about 2.7 s in the block
-driver and 3.5 s in the layers above it. The driver moves 400-700 MB/s
-(virtio-blk) or 360-530 MB/s (NVMe). A request costs about 65 us (virtio)
-or 140 us (NVMe) however little it carries, so a 4 KiB request alone is
-about 15,000 a second at a queue depth of one; the cost of a large one is
-the copy.
+On the plain pool a 1 GiB sequential write spends 1.5-2.1 s in the block
+driver and 1.4 s in the layers above it; a read, 1.6-1.9 s and 1.0 s. The
+driver moves 400-800 MB/s (virtio-blk) or 360-530 MB/s (NVMe), as busy as
+the host is. A request costs about 65 us (virtio) or 140 us (NVMe) however
+little it carries, so a 4 KiB request alone is about 15,000 a second at a
+queue depth of one; the cost of a large one is the copy.
 
-Most of the rest is checksums and ciphers. `blake3_rounds` is 40% of a
-sequential write on the plain pool and 48% of a read; `memcpy` is 14% and
-7%, `memset` 4% and 6%. rllvm keeps the state of both ciphers in registers
-where the sixteen words fit: its BLAKE3 rounds run at about 730 MB/s and its
-ChaCha20 at 660, where clang's scalar code does 820 and 740.
+Of the layers above, hashing is still about half: BLAKE3 takes four 1 KiB
+chunks at a time in SSE registers, at 1.8 GB/s. ChaCha20 takes four blocks
+at a time, at 1.2 GB/s. The kernel keeps no vector state, so each works in
+sections with interrupts off (`kernel/src/arch/x86_64/kernel_vectors.ritz`),
+4 KiB of data and under 4 us at most. A profile charges a section to
+`enable_interrupts`, where the sample that waited for it arrives. The rest
+is copying, and zeroing buffers before they are read into.
 
 ## Measured
 
@@ -136,15 +138,43 @@ so the last column is the one that compares the code.
 300 MB/s leaves 3.6 s for a GiB. The device alone takes 1.3-4 s of that and
 scalar BLAKE3 about 1.4 s, so the pool does not get there on scalar code.
 
+### Hashing and ciphers in vector registers
+
+The same machine and method, before → after the change below: medians of
+three runs a side, the two sides alternating. "Above the device" is the
+workload's bytes over the seconds not spent in the block driver: what the
+code would do on a disk that took no time.
+
+| workload | target (MB/s) | MB/s | each run after | device alone (s) | all other layers (s) | above the device (MB/s) |
+|---|---|---|---|---|---|---|
+| pool seq-write | > 300, met | 213.6 → 330.2 | 330, 375, 307 | 1.78 → 1.84 | 3.25 → 1.41 | 330 → 762 |
+| pool seq-read | > 300, met | 221.3 → 389.8 | 390, 384, 420 | 2.09 → 1.76 | 2.76 → 0.99 | 389 → 1085 |
+| fde seq-write | > 150, met | 146.7 → 252.6 | 272, 237, 253 | 1.69 → 1.67 | 5.53 → 2.58 | 194 → 416 |
+| fde seq-read | > 150, met | 153.8 → 263.5 | 293, 264, 239 | 1.98 → 2.02 | 5.00 → 2.08 | 215 → 516 |
+
+| workload (ops/s) | pool | fde |
+|---|---|---|
+| rand-read | 1878 → 3030 | 1118 → 1953 |
+| rand-write | 827 → 1450 | 491 → 1015 |
+| sync-write | 701 → 1134 | 489 → 868 |
+| create | 3098 → 3620 | 2639 → 3638 |
+| read-files | 11413 → 12874 | 9142 → 12087 |
+| remove | 17551 → 18382 | 14113 → 16367 |
+
+| Cost | Change |
+|---|---|
+| BLAKE3 hashed a record a block at a time | four chunks at a time, in rllvm's %xmm registers |
+| ChaCha20 made a sector's keystream a block at a time | four blocks at a time |
+| Each 128 KiB record buffer was a large heap block: 33 pages mapped, then unmapped with a TLB shootdown | from the heap's arena, which is trimmed once 8 MiB is freed |
+| A record's write buffer was zeroed, then filled | filled |
+
 ## What is left
 
-- **Scalar hashing.** Goliath's checksums hash one 64-byte block at a time.
-  BLAKE3's tree lets four 1 KiB chunks go side by side in SSE registers,
-  which nothing in cryptosec does yet; the kernel may touch those registers
-  only with interrupts off, and its build refuses AVX.
 - **A 4 KiB write rewrites its record.** A random write reads and checks
   128 KiB, changes 4 KiB, then hashes and writes 128 KiB: two hashes and
   262 KiB of device traffic for 4 KiB of change.
+- **A sealed home's cipher is scalar.** Its records are hashed in vector
+  registers, but `ChaCha20-Poly1305` still makes a block at a time.
 - **A sealed record is opened whole on every read**, cached or not.
 - **One request at a time.** The driver polls each request to completion;
   nothing is queued, so a second CPU cannot help a read.

@@ -10,12 +10,11 @@
 # no record a committed tree reaches is overwritten; a plan that is not
 # applied hands its new blocks back.
 
-import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
 import ritzlib.int_ops { checked_add, checked_mul }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import cryptosec.hash { hash_256 }
 import goliath.format { FormatError, Hash256, BLOCK_SIZE, HASH_LEN, TAG_LEN, hash256_zero }
 import goliath.ref {
     Ref, Place, Edge, Laddr, Txg, Codec, EDGE_SIZE, FLAG_ENCRYPTED, edge_encode, edge_decode
@@ -24,7 +23,7 @@ import goliath.chunk { ChunkUse }
 import goliath.pool_key { KeyError, SealTag }
 import goliath.record {
     ExtentKey, RecordMeta, KIND_EXTENT, EXTENT_KEY_SIZE, EXTENT_KEY_INDEX_OFF, extent_key_encode,
-    extent_key_decode, record_check, record_decode, record_blocks, record_matches
+    extent_key_decode, record_check, record_decode, record_blocks, digest_named
 }
 import goliath.tree { NodeStore, StoreError, PlaceError, Item, gang_header_read, gang_header_write }
 import goliath.gang { GangHeader }
@@ -119,9 +118,15 @@ pub fn record_copy_fault<D: NodeStore + RecordStore>(
             match why
                 PlaceError.Store(e) => return Ok(Some(RecordFault.Unreadable(e)))
                 PlaceError.Gang(e) => return Ok(Some(RecordFault.Gang(e)))
-    match record_matches(stored, want)
-        Ok(same) => Ok(if same then None else Some(RecordFault.Mismatch))
-        Err(e) => Err(FileError.Format(e))
+    let same: bool = stored_matches(dev, stored, want)?
+    Ok(if same then None else Some(RecordFault.Mismatch))
+
+# record_matches, hashed as `dev` hashes.
+fn stored_matches<D: RecordStore>(dev: @&D, stored: [u8], want: @Ref) -> Result<bool, FileError>
+    var digest: [32]u8 = [0; 32]
+    match dev.digest(want.hash_alg, stored, @digest)
+        Ok(_) => Ok(digest_named(@digest, want))
+        Err(_) => Err(FileError.Format(FormatError.BadHashAlg(want.hash_alg)))
 
 # Why no copy was believed: Mismatch when some copy read but did not hash
 # to its Ref, else Gang when some gang header did not verify, else
@@ -191,12 +196,8 @@ fn record_fetch<D: NodeStore + RootSink + RecordStore, A: Space>(
                 return Ok(())
     for i in 0..failed.len()
         dev.record_copy_failed(failed[i].copy, at, failed[i].why, None)
-    if dev.relocated(@edge.want, blocks)
-        match record_matches(stored, @edge.want)
-            Ok(same) =>
-                if same
-                    return Ok(())
-            Err(e) => return Err(FileError.Format(e))
+    if dev.relocated(@edge.want, blocks) and stored_matches(dev, stored, @edge.want)?
+        return Ok(())
     let lost: Damage = record_lost(g, ino, edge, index, r, lost_why(@failed))?
     Err(FileError.Damaged(lost))
 
@@ -310,9 +311,7 @@ fn record_unseal<D: NodeStore + RootSink + RecordStore, A: Space>(
 ) -> Result<(), FileError>
     let n: i64 = into.len
     if (want.flags & FLAG_ENCRYPTED) == 0
-        let plain: [u8] = record_plain(g, want, index, stored, n)?
-        for i in 0..n
-            into[i] = plain[i]
+        into.copy_from(record_plain(g, want, index, stored, n)?)
         return Ok(())
     if stored.len != n + TAG_LEN
         return Err(FileError.Format(FormatError.BadLength(want.stored_len)))
@@ -370,6 +369,14 @@ struct Written
     edge: Edge
     runs: Vec<FreeRun>
 
+# `data`, and zeros after it up to `size` bytes.
+fn zero_padded(data: [u8], size: i64) -> Vec<u8>
+    var out: Vec<u8> = vec_with_cap<u8>(size)
+    out.push_span(data)
+    for _ in data.len..size
+        out.push(0)
+    out
+
 # Write one record's `data` to newly allocated blocks, a gang when no free
 # run is long enough: the Edge of its bytes with the trailing zeros cut,
 # or None when it is all zeros.
@@ -386,7 +393,8 @@ fn record_write<D: NodeStore + RootSink + RecordStore, A: Space>(
     let stored: i64 = if sealed then len + TAG_LEN else len
     let blocks: u64 = blocks_for(stored) as u64
     let alg: u8 = g.hash_id() as u8
-    var buf: Vec<u8> = vec_zeroed<u8>(blocks as i64 * BLOCK_SIZE)
+    let size: i64 = blocks as i64 * BLOCK_SIZE
+    var buf: Vec<u8> = if sealed then vec_zeroed<u8>(size) else zero_padded(data[0..len], size)
     var tag: SealTag = SealTag.plain()
     match g.seal_data(data[0..len], buf[0..len])
         Ok(how) =>
@@ -395,15 +403,13 @@ fn record_write<D: NodeStore + RootSink + RecordStore, A: Space>(
                     tag = t
                     for i in 0..TAG_LEN
                         buf.set(len + i, tag.tag[i])
-                Sealing.Plain =>
-                    let plain: [u8] = buf[0..len]
-                    plain.copy_from(data[0..len])
+                Sealing.Plain => pass
         Err(why) => return Err(FileError.Seal(why))
     let placed: Placed = match place_alloc(g.space(), blocks, alg, ChunkUse.Data)
         Some(p) => p
         None => return Err(FileError.NoSpace)
     var digest: [32]u8 = [0; 32]
-    match hash_256(alg, buf[0..stored], @digest)
+    match g.device().digest(alg, buf[0..stored], @digest)
         Ok(_) => pass
         Err(_) =>
             place_release(g.space(), @placed, blocks)

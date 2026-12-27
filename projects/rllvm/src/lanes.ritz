@@ -1,0 +1,246 @@
+# lanes: 128-bit integer vectors in %xmm registers (DESIGN.md "Optimization
+# bar"): which instruction makes a lane-wise shift or a shuffle, and which
+# register each value is in from its definition to its last use.
+#
+# %xmm0 and %xmm1 are scratch for the instruction being lowered. The rest go
+# to the values that would cost most in their slots, each for the spans it is
+# live in: a value read before a loop's end and again after the loop leaves its
+# register to others in between. One that gets none lives in its slot.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import rllvm.ir { Opcode }
+import rllvm.spill { Resident }
+
+const XMM_COUNT: i64 = 16
+const FIRST_LANE_REG: i64 = 2
+
+# The shift of every lane, `elem_bytes` wide, by one constant. SSE2 has no
+# arithmetic shift of 64-bit lanes, and none at all of bytes.
+pub fn lane_shift(op: Opcode, elem_bytes: i64) -> Option<StrView>
+    match op
+        Opcode.Shl => by_width(elem_bytes, "psllw", "pslld", "psllq")
+        Opcode.LShr => by_width(elem_bytes, "psrlw", "psrld", "psrlq")
+        Opcode.AShr => if elem_bytes == 8 then None else by_width(elem_bytes, "psraw", "psrad", "")
+        _ => None
+
+fn by_width(elem_bytes: i64, word: StrView, long: StrView, quad: StrView) -> Option<StrView>
+    match elem_bytes
+        2 => Some(word)
+        4 => Some(long)
+        8 => Some(quad)
+        _ => None
+
+# A shuffle of four 32-bit lanes that is one instruction.
+pub enum Shuffle
+    Unpack(StrView)         # `name second, first`, in the first's register
+    Permute(i64, i64)       # pshufd of operand 0 or 1, by this order byte
+
+# An instruction that interleaves halves of two vectors, and the lanes of the
+# two laid end to end that it takes.
+struct Unpack
+    name: StrView
+    lanes: [4]i64
+
+impl Unpack
+    fn takes(self: @Unpack, mask: @[4]i64) -> bool
+        for i in 0..4
+            if self.lanes[i] != mask[i]
+                return false
+        true
+
+const UNPACKS: []Unpack = [
+    Unpack { name: "punpckldq", lanes: [0, 4, 1, 5] },
+    Unpack { name: "punpckhdq", lanes: [2, 6, 3, 7] },
+    Unpack { name: "punpcklqdq", lanes: [0, 1, 4, 5] },
+    Unpack { name: "punpckhqdq", lanes: [2, 3, 6, 7] },
+]
+
+# The instruction that takes lanes `mask` of two vectors laid end to end.
+pub fn shuffle_of(mask: @[4]i64) -> Option<Shuffle>
+    let from: i64 = mask[0] / 4
+    var order: i64 = 0
+    var one_vector: bool = true
+    for i in 0..4
+        if mask[i] / 4 != from
+            one_vector = false
+        order = order | ((mask[i] & 3) << (2 * i))
+    if one_vector
+        return Some(Shuffle.Permute(from, order))
+    for unpack in UNPACKS
+        if unpack.takes(mask)
+            return Some(Shuffle.Unpack(unpack.name))
+    None
+
+# A stretch of a block in which value `value` is live. Instruction `p` reads
+# at 2p and writes at 2p + 1, so a result may be made in the register of an
+# operand read there for the last time.
+pub struct LaneSpan
+    value: i64
+    start: i64
+    end: i64
+
+impl LaneSpan
+    fn meets(self: @LaneSpan, other: @LaneSpan) -> bool
+        self.start <= other.end and other.start <= self.end
+
+# Two values best kept in one register: a move between them is then nothing.
+pub struct LanePair
+    a: i64
+    b: i64
+
+# The values to place, by index.
+pub struct LaneNeeds
+    fits: Vec<bool>         # every instruction that touches it works in registers
+    spans: Vec<LaneSpan>
+    pairs: Vec<LanePair>
+    clobbers: Vec<i64>      # each write that overwrites every register: 2p + 1
+
+impl LaneNeeds
+    # `count` values, none of which fits a register yet.
+    pub fn new(count: i64) -> LaneNeeds
+        var fits = vec_new<bool>()
+        for _ in 0..count
+            fits.push(false)
+        LaneNeeds {
+            fits: fits,
+            spans: vec_new<LaneSpan>(),
+            pairs: vec_new<LanePair>(),
+            clobbers: vec_new<i64>(),
+        }
+
+    pub fn any_fits(self: @LaneNeeds) -> bool
+        for v in 0..self.fits.len
+            if self.fits.get(v)
+                return true
+        false
+
+    # Drop each value live across a clobber.
+    fn drop_clobbered(self: @&LaneNeeds)
+        for i in 0..self.spans.len
+            let span: LaneSpan = self.spans.get(i)
+            for k in 0..self.clobbers.len
+                if span.start <= self.clobbers.get(k) <= span.end
+                    self.fits.set(span.value, false)
+                    break
+
+    # What each value costs in its slot for how long it would hold a register.
+    fn worths(self: @LaneNeeds, uses: @Vec<i64>) -> Vec<Resident>
+        var worths = vec_new<Resident>()
+        for v in 0..self.fits.len
+            worths.push(Resident { reg: -1, reads: uses.get(v), start: 0, end: -1 })
+        for i in 0..self.spans.len
+            let span: LaneSpan = self.spans.get(i)
+            var worth: Resident = worths.get(span.value)
+            worth.end += span.end - span.start + 1
+            worths.set(span.value, worth)
+        worths
+
+    # The values that fit, by where each is first live.
+    fn in_order(self: @LaneNeeds) -> Vec<i64>
+        var starts = vec_new<i64>()
+        for _ in 0..self.fits.len
+            starts.push(-1)
+        for i in 0..self.spans.len
+            let span: LaneSpan = self.spans.get(i)
+            if starts.get(span.value) < 0 or span.start < starts.get(span.value)
+                starts.set(span.value, span.start)
+        var order = vec_new<i64>()
+        for v in 0..self.fits.len
+            if not self.fits.get(v) or starts.get(v) < 0
+                continue
+            var at: i64 = order.len
+            order.push(v)
+            while at > 0 and starts.get(order.get(at - 1)) > starts.get(v)
+                order.set(at, order.get(at - 1))
+                at -= 1
+            order.set(at, v)
+        order
+
+    # The %xmm register of each value for as long as it is live, or -1. `uses` is
+    # what each would cost in its slot. They are placed in the order they are
+    # made, so that a result finds its operand's register free.
+    pub fn assign(self: @&LaneNeeds, uses: @Vec<i64>) -> Vec<i64>
+        self.drop_clobbered()
+        var file = LaneFile { taken: vec_new<LaneSpan>(), holder: vec_new<i64>() }
+        for _ in 0..self.fits.len
+            file.holder.push(-1)
+        let worths: Vec<Resident> = self.worths(uses)
+        for v in self.in_order()
+            var spans = vec_new<LaneSpan>()
+            for k in 0..self.spans.len
+                if self.spans.get(k).value == v
+                    spans.push(self.spans.get(k))
+            let rivals: Vec<i64> = file.rivals(@spans)
+            let free: Option<i64> = file.choose(v, @rivals, @self.pairs)
+            let r: i64 = match free
+                Some(r) => r
+                None => file.take_from(v, @rivals, @worths).unwrap_or(-1)
+            if r < 0
+                continue
+            file.holder.set(v, r)
+            for k in 0..spans.len
+                file.taken.push(spans.get(k))
+        file.holder
+
+# The registers as they fill: the spans of every value placed, and which
+# register each value holds, or -1.
+struct LaneFile
+    taken: Vec<LaneSpan>
+    holder: Vec<i64>
+
+impl LaneFile
+    # The values in registers that are live somewhere in `spans`.
+    fn rivals(self: @LaneFile, spans: @Vec<LaneSpan>) -> Vec<i64>
+        var rivals = vec_new<i64>()
+        for i in 0..self.taken.len
+            let held: LaneSpan = self.taken.get(i)
+            if self.holder.get(held.value) < 0
+                continue
+            for k in 0..spans.len
+                if held.meets(@spans.get(k))
+                    rivals.push(held.value)
+                    break
+        rivals
+
+    # Of the registers no rival holds, the one most of `v`'s pairs are in, or
+    # the first.
+    fn choose(self: @LaneFile, v: i64, rivals: @Vec<i64>, pairs: @Vec<LanePair>) -> Option<i64>
+        var votes: [XMM_COUNT]i64 = [0; XMM_COUNT]
+        for i in 0..pairs.len
+            let pair: LanePair = pairs.get(i)
+            if pair.a != v and pair.b != v
+                continue
+            let r: i64 = self.holder.get(if pair.a == v then pair.b else pair.a)
+            if r >= 0
+                votes[r] += 1
+        for i in 0..rivals.len
+            votes[self.holder.get(rivals.get(i))] = -1
+        var best: Option<i64> = None
+        var most: i64 = -1
+        for r in FIRST_LANE_REG..XMM_COUNT
+            if votes[r] > most
+                best = Some(r)
+                most = votes[r]
+        best
+
+    # The register whose rivals are each worth less than `v`, and the best of
+    # them least: they go to their slots, and it is free.
+    fn take_from(self: @&LaneFile, v: i64, rivals: @Vec<i64>, worths: @Vec<Resident>) -> Option<i64>
+        var dearest: [XMM_COUNT]i64 = [-1; XMM_COUNT]
+        for i in 0..rivals.len
+            let rival: i64 = rivals.get(i)
+            let r: i64 = self.holder.get(rival)
+            if dearest[r] < 0 or worths.get(dearest[r]).goes_before(@worths.get(rival))
+                dearest[r] = rival
+        var out: i64 = v
+        for r in FIRST_LANE_REG..XMM_COUNT
+            if worths.get(dearest[r]).goes_before(@worths.get(out))
+                out = dearest[r]
+        if out == v
+            return None
+        let r: i64 = self.holder.get(out)
+        for i in 0..rivals.len
+            if self.holder.get(rivals.get(i)) == r
+                self.holder.set(rivals.get(i), -1)
+        Some(r)
