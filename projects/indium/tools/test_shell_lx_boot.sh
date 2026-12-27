@@ -23,7 +23,15 @@
 #                   root in that home and opens ash; `linux apk add` installs
 #                   a package from tools/alpine_mirror.py into it, and the
 #                   package runs, by its name and by a link's. With HOME
-#                   elsewhere `linux` refuses.
+#                   elsewhere `linux` refuses. `lx run alpine:3.20` pulls
+#                   from tools/oci_registry_fixture.py, which
+#                   /etc/lx/mirror names, into the image store in the
+#                   home, ~/.local/share/lx, and runs the container
+#                   confined to its rootfs there; one run with
+#                   `-p FORWARD:80` serves the host through its lx0 port.
+#                   `lx images`, `lx ps -a`, `lx rm` and `lx rmi` keep
+#                   that store, and with HOME where the login cannot write,
+#                   `lx pull` names the store it cannot make.
 #                   Then guest, which has no grant, logs in:
 #                   `linux` and `lx` refuse, naming what the login lacks,
 #                   and make no root, and netd refuses it a capture.
@@ -94,6 +102,8 @@ for f in init rzsh linux lx lxk.elf authd login session sshd; do
 done
 CAPTURE_CHECK="$INITRAMFS_TEST/capture_check.elf"
 [ -f "$CAPTURE_CHECK" ] || { echo "FAIL: not built: $CAPTURE_CHECK"; exit 1; }
+TRANSCRIPT="$(python3 -I "$HARLAND_DIR/tools/oci_registry_fixture.py" fetch alpine-3.20)" \
+    || setup_error "the alpine:3.20 transcript cannot be had"
 for tool in "$ADDUSER" "$GRANT"; do
     [ -x "$tool" ] || { echo "FAIL: not built: $tool (./rz build authd)"; exit 1; }
 done
@@ -105,8 +115,9 @@ read -r -a ALPINE_FILE < <(make -s --no-print-directory -C "$INDIUM_DIR" print-a
 
 WORK="$(mktemp -d)"
 MIRROR_PID=""
+REGISTRY_PID=""
 SSH_QEMU_PID=""
-trap '[ -n "$MIRROR_PID" ] && kill "$MIRROR_PID" 2>/dev/null; [ -n "$SSH_QEMU_PID" ] && kill "$SSH_QEMU_PID" 2>/dev/null; [ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
+trap '[ -n "$MIRROR_PID" ] && kill "$MIRROR_PID" 2>/dev/null; [ -n "$REGISTRY_PID" ] && kill "$REGISTRY_PID" 2>/dev/null; [ -n "$SSH_QEMU_PID" ] && kill "$SSH_QEMU_PID" 2>/dev/null; [ -n "${KEEP_WORK:-}" ] && mkdir -p "$KEEP_WORK" && cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; rm -rf "$WORK"' EXIT
 
 # make_esp DIR CMDLINE [MKINITRAMFS_ARG...]: a boot volume in DIR, DIR.img and
 # DIR.goliath, as print-shell-qemu's machine boots it.
@@ -118,6 +129,14 @@ make_esp() {
         || { echo "FAIL: mkinitramfs failed"; exit 1; }
     root_volume "$esp" "$cmdline" "$esp.tar" && root_volume_image "$esp" || exit 1
     rm -f "$esp.tar"
+}
+
+# free_port: a loopback port nothing listens on.
+free_port() {
+    python3 -I -c 'import socket
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+print(s.getsockname()[1])'
 }
 
 ESP="$WORK/esp"
@@ -139,10 +158,15 @@ mkdir -p "$WORK/keys"
 cp "$WORK/key.pub" "$WORK/keys/$ACCOUNT"
 cp "$WORK/key.pub" "$WORK/keys/$UNGRANTED"
 # The greeter's splash ships pre-decoded, as the image build writes it.
+# The registry lx pulls from, which QEMU's user network shows the guest at
+# 10.0.2.2, named as lx's mirror in the image's /etc.
+REGISTRY_PORT="$(free_port)"
+printf 'http://10.0.2.2:%s\n' "$REGISTRY_PORT" > "$WORK/lx-mirror"
 python3 "$SCRIPT_DIR/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/indium.xrgb" \
     || { echo "FAIL: the splash art did not convert"; exit 1; }
 make_esp "$LOGIN_ESP" "-- mode=login" --dir "$WORK/authd:/etc/authd" \
     --dir "$WORK/keys:/etc/sshd/authorized_keys" --file "$CAPTURE_CHECK:/bin/capture_check" \
+    --file "$WORK/lx-mirror:/etc/lx/mirror" \
     --file "$WORK/indium.xrgb:/share/indium/indium.xrgb" \
     --file "$INDIUM_DIR/assets/indium-wallpaper.png:/share/indium/indium-wallpaper.png"
 # login_volume DIR WORDS: the login volume's files and root pool as DIR,
@@ -156,14 +180,6 @@ DESKTOP_ESP="$WORK/desktop-esp"
 login_volume "$DESKTOP_ESP" "-- mode=prism-v2"
 SSH_ESP="$WORK/ssh-esp"
 login_volume "$SSH_ESP" "-- mode=login sshd=on"
-
-# free_port: a loopback port nothing listens on.
-free_port() {
-    python3 -I -c 'import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])'
-}
 
 # shell_argv ACCEL STORAGE [ESP]: print-shell-qemu's words for a machine on
 # ACCEL, booting ESP (default the shell's) with STORAGE as its disk, into
@@ -195,9 +211,17 @@ if [ "$MODE" = tcg ]; then
 fi
 printf '%s\n' "${SHELL_ARGV[@]}" > "$WORK/shell.argv"
 
-# The same machine, booting to the console login.
+# The same machine, booting to the console login, the guest's port 8080 at
+# FORWARD_PORT.
+FORWARD_PORT="$(free_port)"
 shell_argv "${ACCEL:-}" "$WORK/login.qcow2" "$LOGIN_ESP"
-printf '%s\n' "${SHELL_ARGV[@]}" > "$WORK/login.argv"
+LOGIN_ARGV=()
+for word in "${SHELL_ARGV[@]}"; do
+    if [ "$word" = "user,id=net0" ]; then word="$word,hostfwd=tcp:127.0.0.1:$FORWARD_PORT-:8080"; fi
+    LOGIN_ARGV+=("$word")
+done
+[[ " ${LOGIN_ARGV[*]} " == *hostfwd=* ]] || setup_error "make print-shell-qemu's network is not user,id=net0"
+printf '%s\n' "${LOGIN_ARGV[@]}" > "$WORK/login.argv"
 
 # And with sshd beside the login, the guest's port 22 at SSH_PORT.
 SSH_PORT="$(free_port)"
@@ -293,15 +317,33 @@ start_mirror() {
     exit 1
 }
 
+# start_registry: oci_registry_fixture.py serving the alpine:3.20 transcript
+# on REGISTRY_PORT; returns once it listens.
+start_registry() {
+    exec 4< <(exec python3 -I "$HARLAND_DIR/tools/oci_registry_fixture.py" serve --port "$REGISTRY_PORT" \
+        --log "$WORK/shell_lx_registry.log" --transcript "$TRANSCRIPT" \
+        --lifetime "$((TIMEOUT * 10))" 2>"$WORK/shell_lx_registry_err.log")
+    REGISTRY_PID=$!
+    await_ready "$REGISTRY_PID" 4 60 && { exec 4<&-; return 0; }
+    exec 4<&-
+    REGISTRY_PID=""
+    cat "$WORK/shell_lx_registry_err.log" >&2
+    echo "FAIL: the registry did not start"
+    exit 1
+}
+
 # login_boot: the login boot, driven as login_session.py drives its own.
 login_boot() {
     python3 - "$WORK/shell_lx_login.log" "$TIMEOUT" "$WORK/login.argv" "$HARLAND_DIR/tools" \
-        "$ACCOUNT" "$MIRROR_PORT" "$PACKAGE" "$UNGRANTED" "$CAPTURED" "$NO_CAPTURE" "$NOT_GRANTED" <<'PY'
+        "$ACCOUNT" "$MIRROR_PORT" "$PACKAGE" "$UNGRANTED" "$CAPTURED" "$NO_CAPTURE" "$NOT_GRANTED" \
+        "$FORWARD_PORT" <<'PY'
 import re
+import socket
 import sys
+import time
 
 log, timeout, argv_file, tools_dir, account, mirror_port, package, ungranted = sys.argv[1:9]
-CAPTURED, NO_CAPTURE, NOT_GRANTED = sys.argv[9:12]
+CAPTURED, NO_CAPTURE, NOT_GRANTED, forward_port = sys.argv[9:13]
 sys.path.insert(0, tools_dir)
 import login_session as login
 from shell_session import NETD_CONFIGURED, PROMPT
@@ -312,6 +354,13 @@ REPOSITORY = f"http://10.0.2.2:{mirror_port}/alpine/main"
 # ash's prompt; the directory and `#` that follow vary.
 ALPINE = b"alpine:"
 OSC = re.compile("\x1b\\][^\x07]*\x07")
+# lx's image store for a login: in its home, which the session may write.
+STORE = f"{HOME}/.local/share/lx"
+IMAGE = "alpine:3.20"
+RELEASE = 'PRETTY_NAME="Alpine Linux v3.20"'
+SERVED = "served from a container of a login"
+# How long the host tries the published port while the container listens.
+SERVE_WAIT_S = 600
 
 
 def refuses(home):
@@ -364,6 +413,7 @@ class LinuxLogin(login.Session):
                       "a command that is an absolute link to a relative one runs")
         self.run_line(f"ls {ROOT}/usr/bin/{package}",
                       lambda ls: ls == [f"{ROOT}/usr/bin/{package}"], "it is in the login's home")
+        self.containers()
 
         self.run_line("export HOME=/tmp", lambda ls: ls == [], "a HOME outside /home")
         self.run_line("linux echo ran", refuses("/tmp"), "refused, naming HOME")
@@ -374,6 +424,59 @@ class LinuxLogin(login.Session):
             return 1
         self.refused_without_the_grant()
         return 1 if self.failed else 0
+
+    def containers(self):
+        """lx's container commands from the login, against its own store."""
+        self.run_line(f"lx run --name release {IMAGE} -- cat /etc/os-release",
+                      lambda ls: RELEASE in ls and not any(line.startswith("lx: pull:") for line in ls),
+                      "pulls, unpacks and runs Alpine from the login")
+        self.run_line(f"ls {STORE}",
+                      lambda ls: sorted(name.rstrip("/") for name in " ".join(ls).split())
+                      == ["blobs", "containers", "repositories"],
+                      "the store is in the login's home")
+        self.run_line(f"lx run --rm {IMAGE} -- ls /home /var/lib",
+                      lambda ls: not any(account in line or "lx" == line.strip() for line in ls)
+                      and not any(line.startswith("lx:") for line in ls),
+                      "the container sees its own rootfs, not the login's home or the store")
+        self.serve_published()
+        self.run_line("lx images",
+                      lambda ls: any(line.split()[:2] == ["alpine", "3.20"] for line in ls),
+                      "lists the image")
+        self.run_line("lx ps -a",
+                      lambda ls: sum(1 for line in ls if "alpine:3.20" in line and "Exited (0)" in line) == 1,
+                      "lists the one kept container, exited 0")
+        self.run_line("lx rm release", lambda ls: ls == ["release"], "removes it")
+        self.run_line(f"lx rmi {IMAGE}", lambda ls: f"Untagged: {IMAGE}" in ls, "untags the image")
+        self.run_line("lx images", lambda ls: len(ls) == 1 and ls[0].startswith("REPOSITORY"),
+                      "lists nothing")
+        self.run_line("export HOME=/bin", lambda ls: ls == [], "a HOME the login cannot write")
+        self.run_line(f"lx pull {IMAGE}",
+                      lambda ls: any(line.startswith("lx: ") and "/bin/.local/share/lx" in line
+                                     and "HOME" in line for line in ls),
+                      "names the store it cannot make, and what to do")
+        self.run_line(f"export HOME={HOME}", lambda ls: ls == [], "HOME back")
+
+    def serve_published(self):
+        """`-p FORWARD:80`: the container's port 80, through netd's lx0 port
+        and the guest's 8080, answers the host."""
+        line = f"lx run --rm -p 8080:80 {IMAGE} -- sh -c 'echo {SERVED} | nc -l -p 80'"
+        self.con.type_line(line)
+        got = b""
+        deadline = time.monotonic() + SERVE_WAIT_S
+        while not got and time.monotonic() < deadline:
+            # Read the console as it goes: one nobody reads fills up and stops lx.
+            self.con._recv()
+            try:
+                with socket.create_connection(("127.0.0.1", int(forward_port)), timeout=5) as s:
+                    s.settimeout(10)
+                    got = s.recv(256)
+            except OSError:
+                time.sleep(2)
+        out = self.expect(PROMPT)
+        printed = login._printed(OSC.sub("", (out or b"").decode(errors="replace")).encode())
+        self.check(SERVED.encode() in got and out is not None
+                   and not any(row.startswith("lx:") for row in printed),
+                   f"`{line}`: the host reads the container's port 80 through -p", out)
 
     def refused_without_the_grant(self):
         self.answer(ungranted, ungranted)
@@ -453,6 +556,7 @@ if ! session "$WORK/shell_lx_shell.log" "$TIMEOUT" "$WORK/shell.argv" shell; the
     rc=1
 fi
 start_mirror
+start_registry
 echo "--- boot: an account's login on make shell's machine ($MODE; timeout ${TIMEOUT}s per prompt)"
 if ! login_boot; then
     echo "----- serial (tail) -----"

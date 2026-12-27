@@ -8,10 +8,11 @@
 #     lx rmi [-f] IMAGE...                      untag, free unshared blobs
 #     lx start CONTAINER                        run one `lx daemon` created
 #
-# The store is oci's, /var/lib/lx. A run unpacks the image's layers into a
-# new container's rootfs, then starts `lx --root` on it, which confines
-# itself to that rootfs before the guest starts; this process stays
-# outside, waits, and records the exit. The entrypoint's exit status is
+# The store is the caller's (lib.container ContainerStore.of_caller):
+# ~/.local/share/lx in a login, /var/lib/lx for init. A run unpacks the
+# image's layers into a new container's rootfs, then starts `lx --root` on
+# it, which confines itself to that rootfs before the guest starts; this
+# process stays outside, waits, and records the exit. The entrypoint's exit status is
 # `lx run`'s; a run that never started is 125, as Docker's is. Harland only.
 #
 # Each container is its own port on netd's lx0 bridge (docs/OCI.md
@@ -41,7 +42,7 @@ import oci.image {
     BlobReader, StoredImage, Tagged, collect_blobs, find_tag, open_blob, read_tags, remove_tag,
     stored_image,
 }
-import oci.pull { DEFAULT_ROOT, ImageRef, PullOutcome, parse_image, pull }
+import oci.pull { ImageRef, PullOutcome, parse_image, pull }
 import oci.unpack { UnpackError, UnpackResult, caps_default, unpack_gzip_from }
 
 import lib.container {
@@ -109,7 +110,7 @@ pub fn lx_start(words: Span<StrView>) -> i32
     if words.len != 1
         eprint("usage: lx start CONTAINER\n")
         return EXIT_USAGE
-    let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
+    let store: ContainerStore = ContainerStore.of_caller()
     let found: Container = match store.find(words[0])
         Ok(c) => c
         Err(e) => return said(@ImagesError.Store(e), EXIT_NOT_STARTED)
@@ -127,7 +128,8 @@ pub fn lx_pull(words: Span<StrView>) -> i32
     if words.len != 1
         eprint("usage: lx pull IMAGE\n")
         return EXIT_USAGE
-    match fetch(words[0])
+    let store: ContainerStore = ContainerStore.of_caller()
+    match fetch(@store, words[0])
         Ok(outcome) =>
             print("{shown_name(outcome.name())}:{outcome.tag()} {outcome.manifest_digest()}\n")
             0
@@ -138,7 +140,8 @@ pub fn lx_images(words: Span<StrView>) -> i32
     if words.len != 0
         eprint("usage: lx images\n")
         return EXIT_USAGE
-    let tags: Vec<Tagged> = match read_tags(DEFAULT_ROOT)
+    let store: ContainerStore = ContainerStore.of_caller()
+    let tags: Vec<Tagged> = match read_tags(store.root())
         Ok(t) => t
         Err(e) => return said(@ImagesError.Pull(e), EXIT_FAILED)
     print("REPOSITORY           TAG        IMAGE ID\n")
@@ -154,7 +157,7 @@ pub fn lx_ps(words: Span<StrView>) -> i32
     if words.len > 1 or (words.len == 1 and not all)
         eprint("usage: lx ps [-a]\n")
         return EXIT_USAGE
-    let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
+    let store: ContainerStore = ContainerStore.of_caller()
     let list: Vec<Container> = match store.list()
         Ok(l) => l
         Err(e) => return said(@ImagesError.Store(e), EXIT_FAILED)
@@ -179,7 +182,7 @@ pub fn lx_rm(words: Span<StrView>) -> i32
     if names.len == 0
         eprint("usage: lx rm [-f] CONTAINER...\n")
         return EXIT_USAGE
-    let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
+    let store: ContainerStore = ContainerStore.of_caller()
     var code: i32 = 0
     for name in names
         match store.remove(name, force)
@@ -194,12 +197,13 @@ pub fn lx_rmi(words: Span<StrView>) -> i32
     if names.len == 0
         eprint("usage: lx rmi [-f] IMAGE...\n")
         return EXIT_USAGE
+    let store: ContainerStore = ContainerStore.of_caller()
     var code: i32 = 0
     for name in names
-        match untag(name, force)
+        match untag(@store, name, force)
             Ok(_) => print("Untagged: {name}\n")
             Err(e) => code = said(@e, EXIT_FAILED)
-    match collect_blobs(DEFAULT_ROOT)
+    match collect_blobs(store.root())
         Ok(n) =>
             if n > 0
                 print("Deleted: {n} blob(s)\n")
@@ -211,23 +215,23 @@ fn said(e: @ImagesError, code: i32) -> i32
     eprint("lx: {e.describe().as_view()}\n")
     code
 
-fn untag(image: StrView, force: bool) -> Result<(), ImagesError>
+fn untag(store: @ContainerStore, image: StrView, force: bool) -> Result<(), ImagesError>
     let reference: ImageRef = pulled(parse_image(image))?
     if not force
-        let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
         let n: i64 = stored(store.using(@reference))?
         if n > 0
             return Err(ImagesError.InUse(image, n))
-    let had: bool = pulled(remove_tag(DEFAULT_ROOT, reference.name(), reference.tag()))?
+    let had: bool = pulled(remove_tag(store.root(), reference.name(), reference.tag()))?
     if not had
         return Err(ImagesError.NoImage(image))
     Ok(())
 
-# Pull `image` into the store, through the mirror when one is set.
-fn fetch(image: StrView) -> Result<PullOutcome, ImagesError>
+# Pull `image` into `store`, through the mirror when one is set.
+fn fetch(store: @ContainerStore, image: StrView) -> Result<PullOutcome, ImagesError>
     var registry = Registry { mirror: mirror_setting()? }
+    stored(store.make())?
     eprint("lx: pulling {image}\n")
-    pulled(pull(@&registry, image, DEFAULT_ROOT))
+    pulled(pull(@&registry, image, store.root()))
 
 fn mirror_setting() -> Result<Option<Mirror>, ImagesError>
     match config_read(MIRROR_PATH)
@@ -245,21 +249,23 @@ pub enum Absent
     Pull
     Refuse                      # Err(NoImage)
 
-# The manifest digest `image` is in the store under.
-fn image_digest(image: StrView, absent: Absent) -> Result<String, ImagesError>
+# The manifest digest `image` is in `store` under.
+fn image_digest(
+    store: @ContainerStore, image: StrView, absent: Absent
+) -> Result<String, ImagesError>
     let reference: ImageRef = pulled(parse_image(image))?
-    match pulled(find_tag(DEFAULT_ROOT, reference.name(), reference.tag()))?
+    match pulled(find_tag(store.root(), reference.name(), reference.tag()))?
         Some(digest) => Ok(digest)
         None =>
             match absent
                 Pull =>
-                    let outcome: PullOutcome = fetch(image)?
+                    let outcome: PullOutcome = fetch(store, image)?
                     Ok(string_from(outcome.manifest_digest()))
                 Refuse => Err(ImagesError.NoImage(image))
 
 fn run_container(words: Span<StrView>) -> Result<i32, ImagesError>
     let req: RunRequest = worded(parse_run(words))?
-    let store: ContainerStore = ContainerStore.at(DEFAULT_ROOT)
+    let store: ContainerStore = ContainerStore.of_caller()
     let id: String = create_from(@store, words, @req, Absent.Pull)?
     # From here the container exists: --rm removes it however the run ends.
     let outcome: Result<i32, ImagesError> = start_container(@store, id.as_view())
@@ -278,8 +284,8 @@ pub fn create_container(
 fn create_from(
     store: @ContainerStore, words: [StrView], req: @RunRequest, absent: Absent
 ) -> Result<String, ImagesError>
-    let digest: String = image_digest(req.image, absent)?
-    let image: StoredImage = pulled(stored_image(DEFAULT_ROOT, digest.as_view()))?
+    let digest: String = image_digest(store, req.image, absent)?
+    let image: StoredImage = pulled(stored_image(store.root(), digest.as_view()))?
     let cfg: IslandConfig = merged(@image, req)?
     as_root(@cfg.user)?
     var argv: Vec<StrView> = vec_new<StrView>()
@@ -324,19 +330,19 @@ fn start(store: @ContainerStore, id: StrView) -> Result<i32, ImagesError>
         Ok(r) => r
         # The words parsed when the container was made.
         Err(_) => return Err(ImagesError.Store(ContainerError.BadState(string_from(id))))
-    let image: StoredImage = pulled(stored_image(DEFAULT_ROOT, found.digest.as_view()))?
+    let image: StoredImage = pulled(stored_image(store.root(), found.digest.as_view()))?
     let cfg: IslandConfig = merged(@image, @req)?
     let rootfs: String = store.rootfs(id)
-    unpack_layers(@image, rootfs.as_view())?
+    unpack_layers(store.root(), @image, rootfs.as_view())?
     island(@req, @cfg, store, id)
 
-# Each layer, base first, applied to `rootfs` as it is read: a layer is never
-# held whole, compressed or not.
-fn unpack_layers(image: @StoredImage, rootfs: StrView) -> Result<(), ImagesError>
+# Each layer of `image`, from the store at `root`, base first, applied to
+# `rootfs` as it is read: a layer is never held whole, compressed or not.
+fn unpack_layers(root: StrView, image: @StoredImage, rootfs: StrView) -> Result<(), ImagesError>
     var fs: IslandFs = IslandFs.new(rootfs)
     for i in 0..image.layers.len
         let layer: StrView = image.layers[i].as_view()
-        var blob: BlobReader = pulled(open_blob(DEFAULT_ROOT, layer))?
+        var blob: BlobReader = pulled(open_blob(root, layer))?
         let applied: Result<UnpackResult, UnpackError> = unpack_gzip_from(@&blob, @&fs, caps_default())
         blob.close()
         match applied

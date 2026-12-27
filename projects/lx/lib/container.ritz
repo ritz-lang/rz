@@ -12,6 +12,11 @@
 # `address`, its address on netd's lx0 bridge. The id is 64 random hex
 # digits; a container is named by its name or any unique prefix of its id,
 # as Docker's are, and other containers reach a named one by its name.
+#
+# The store is the caller's: `~/.local/share/lx` for one with a home, as
+# every login has, and /var/lib/lx for one without, such as init. A login's
+# session may write its home but not /var/lib, and a container may do no
+# more than its session (docs/OCI.md section 1).
 
 import ritzlib.errno { Errno }
 import ritzlib.fs {
@@ -23,6 +28,7 @@ import ritzlib.hex { hex_encode }
 import ritzlib.json { Json, json_parse }
 import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
 import ritzlib.random { random_fill }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -31,7 +37,7 @@ import ritzlib.strview { StrView }
 import ritzlib.time { now }
 
 import oci.config { IslandConfig, RunFlags }
-import oci.pull { ImageRef, parse_image }
+import oci.pull { DEFAULT_ROOT, ImageRef, parse_image }
 
 import libvm.machine { VCPU_MAX }
 import libvm.memory { memory_of_mib }
@@ -47,6 +53,9 @@ pub const ROOT_USER: StrView = "root"
 # How many hex digits of an id `lx ps` shows.
 pub const SHORT_ID: i64 = 12
 
+# A caller's image store, in its home.
+const HOME_STORE: StrView = ".local/share/lx"
+const STORE_FIX: StrView = "set HOME to a directory you can write"
 const CONTAINERS: StrView = "containers"
 const ROOTFS: StrView = "rootfs"
 const STATE: StrView = "state"
@@ -256,6 +265,7 @@ pub enum ContainerError
     Running(String)             # this container has not exited
     BadState(String)            # this container's state or words file does not read
     NameTaken(String)           # another container has this name
+    NoStore(String, Errno)      # the image store's directory could not be made: it, and why
 
 impl ContainerError
     # One line: what went wrong.
@@ -270,6 +280,9 @@ impl ContainerError
             NameTaken(name) =>
                 let taken: StrView = name.as_view()
                 format_into(@&out, "the name {taken} is taken; lx rm its container or pick another")
+            NoStore(root, e) =>
+                let dir: StrView = root.as_view()
+                format_into(@&out, "cannot make the image store {dir}: {e.message()}; {STORE_FIX}")
         out
 
 # Where a container is in its life.
@@ -310,20 +323,49 @@ impl Container
             Dead => out.push_str("Dead")
         out
 
-# The containers under `store`, one place to ask about them.
+# The containers under an image store, and where the store is: one place
+# to ask about them.
 pub struct ContainerStore
-    dir: String                 # `<store>/containers`
+    root: String                # the image store: oci's blobs and tags, and `containers`
+    dir: String                 # `<root>/containers`
 
 impl ContainerStore
-    # The containers of the image store at `store` (/var/lib/lx).
+    # The containers of the image store at `store`.
     pub fn at(store: StrView) -> ContainerStore
-        ContainerStore { dir: path_join(store, CONTAINERS) }
+        ContainerStore { root: string_from(store), dir: path_join(store, CONTAINERS) }
+
+    # The image store of a caller whose HOME is `home`: `<home>/.local/share/lx`
+    # when it is an absolute path, else /var/lib/lx (oci's DEFAULT_ROOT).
+    pub fn for_home(home: Option<StrView>) -> ContainerStore
+        match home
+            Some(dir) =>
+                if dir.starts_with("/")
+                    let root: String = path_join(dir, HOME_STORE)
+                    return ContainerStore.at(root.as_view())
+            None => pass
+        ContainerStore.at(DEFAULT_ROOT)
+
+    # This process's image store, by its HOME: the one every lx command uses.
+    pub fn of_caller() -> ContainerStore
+        ContainerStore.for_home(env_get("HOME"))
+
+    # The image store's directory, which oci's pull and image functions take.
+    pub fn root(self: @ContainerStore) -> StrView
+        self.root.as_view()
+
+    # Make the image store's directory and its parents, unless they are
+    # there. Err(NoStore) names the directory.
+    pub fn make(self: @ContainerStore) -> Result<(), ContainerError>
+        match mkdir_all(self.root.as_view())
+            Ok(_) => Ok(())
+            Err(e) => Err(ContainerError.NoStore(string_from(self.root.as_view()), e))
 
     # A new container, not started, with an empty rootfs to unpack into. Its
     # id. The command is kept for `lx ps` on one line: a newline in a word is
     # shown as a space. Err(NameTaken) when another container, running or
     # not, has the name.
     pub fn create(self: @ContainerStore, spec: @ContainerSpec) -> Result<String, ContainerError>
+        self.make()?
         match mkdir_all(self.dir.as_view())
             Ok(_) => pass
             Err(e) => return Err(ContainerError.Io("create the container store", e))

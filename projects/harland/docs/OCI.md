@@ -51,8 +51,16 @@ lx run docker.io/library/alpine:3.20 -- sh
   manifest list and the single-image media types. From an index, pick `linux/amd64`.
 - Every blob is fetched by digest and checked with sha256 before it is stored.
   A blob whose hash does not match is deleted, never kept.
-- Store: `/var/lib/lx/blobs/sha256/<hex>`, plus `/var/lib/lx/repositories`
-  mapping tags to manifest digests.
+- Store: `<store>/blobs/sha256/<hex>`, plus `<store>/repositories`
+  mapping tags to manifest digests. The store is the caller's:
+  `$HOME/.local/share/lx` when HOME is an absolute path, as in every login,
+  else `/var/lib/lx`, for init. A login's session may write its home and
+  not `/var/lib` (authd's `lib/view.ritz`), and a container does no more
+  than its session (section 1), so the view is not widened for lx. One
+  function decides (`ContainerStore.of_caller`, `lx/lib/container.ritz`),
+  and run, pull, images, ps, rm, rmi, start and `lx daemon` all use it.
+  A store that cannot be made is named, with the fix: `lx: cannot make the
+  image store <dir>: <why>; set HOME to a directory you can write`.
 
 ### Unpack (C2): the security boundary
 Image layers are untrusted input. The unpacker is pure, fuzzed and
@@ -98,7 +106,7 @@ the session must already be able to reach `host`.
   IMAGE [--] [CMD...]`, and `lx
   pull`, `images`, `ps [-a]`, `rm [-f]`, `rmi [-f]` (`lx/lib/images.ritz`).
   A run pulls the image when the store lacks it, unpacks its layers into
-  `/var/lib/lx/containers/<id>/rootfs`, merges its config with the flags
+  `<store>/containers/<id>/rootfs`, merges its config with the flags
   (`oci/lib/config.ritz`) and starts `lx --root` there, which looks the
   command up in the image's PATH with the image's links followed inside
   the root (`lx/lib/rootpath.ritz`), then confines itself. The command's
