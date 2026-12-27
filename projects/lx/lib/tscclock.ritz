@@ -23,6 +23,9 @@ const SPAN_PER_WINDOW: u64 = 64
 const RATE_SHIFT: u64 = 32
 # Above this many nanoseconds the fixed-point rate would overflow.
 const RATE_SPAN_NS: u64 = 0xFFFFFFFF
+# Behind an earlier answer, the clock runs at 1 / (1 << SLEW_SHIFT) of its
+# rate until the count catches up.
+const SLEW_SHIFT: u64 = 1
 
 # The host's clock read `ns` somewhere between counter `asked`, before the
 # call, and `answered`, after it.
@@ -49,12 +52,13 @@ pub struct TscClock
     fresh_until: u64        # the counter up to which a read still answers
     seen: bool              # a host reading has been taken
     last_ns: u64            # the latest time answered: no answer goes back
+    last_tsc: u64           # the latest counter an answer was given for
 
 impl TscClock
     pub fn new() -> TscClock
         TscClock {
             base_tsc: 0, base_ns: 0, base_window: 0, rate: 0, fresh_ticks: 0,
-            fresh_until: 0, seen: false, last_ns: 0,
+            fresh_until: 0, seen: false, last_ns: 0, last_tsc: 0,
         }
 
     # The time at counter `tsc`, or None when the host must be read: until
@@ -63,11 +67,11 @@ impl TscClock
         if self.rate == 0 or tsc > self.fresh_until
             return None
         let ns: u64 = self.count(tsc)
-        Some(self.answer(ns))
+        Some(self.answer(ns, tsc))
 
     # Take a host reading. The time to answer: the count when it was
     # answered, held to what the reading allows, unless an earlier answer
-    # was already later. A reading that agrees with the count keeps it
+    # was already later (see `answer`). A reading that agrees with the count keeps it
     # fresh, even one too slow to count from; after one that does not, the
     # next read asks the host again.
     pub fn sync(self: @&TscClock, reading: @Reading) -> u64
@@ -77,16 +81,21 @@ impl TscClock
         else if not self.seen or reading.window() < self.base_window / 2
             self.count_from(reading)
         if self.rate == 0
-            return self.answer(reading.ns)
+            return self.answer(reading.ns, reading.answered)
         let latest: u64 = reading.ns + self.ticks_to_ns(reading.window())
         let counted: u64 = self.count(reading.answered)
         let held: u64 = int_clamp(counted, reading.ns, latest)
         self.fresh_until = if held == counted then reading.answered + self.fresh_ticks else 0
-        self.answer(held)
+        self.answer(held, reading.answered)
 
-    # True when a reading is far enough past the base to time the counter.
+    # True when a reading is far enough past the base to time the counter,
+    # and it tells the clock something: one the count already agrees with,
+    # in a wider window than the base's, would only move the base by up to
+    # half that window.
     fn times(self: @TscClock, reading: @Reading) -> bool
         if not self.seen or reading.ns < self.base_ns + CALIBRATE_NS
+            return false
+        if reading.window() > self.base_window and self.agrees(reading)
             return false
         let ticks: u64 = self.ticks_since_base(reading.middle())
         ticks > 0 and ticks / SPAN_PER_WINDOW >= reading.window() + self.base_window
@@ -103,6 +112,14 @@ impl TscClock
             return
         self.rate = rate
         self.fresh_ticks = (FRESH_NS << RATE_SHIFT) / rate
+
+    # True when the count, when the reading was answered, lies inside what
+    # the reading allows.
+    fn agrees(self: @TscClock, reading: @Reading) -> bool
+        if self.rate == 0
+            return false
+        let counted: u64 = self.count(reading.answered)
+        reading.ns <= counted <= reading.ns + self.ticks_to_ns(reading.window())
 
     fn count_from(self: @&TscClock, reading: @Reading)
         self.seen = true
@@ -124,7 +141,14 @@ impl TscClock
         let rest: u64 = ((ticks % self.fresh_ticks) * self.rate + half) >> RATE_SHIFT
         ticks / self.fresh_ticks * FRESH_NS + rest
 
-    fn answer(self: @&TscClock, ns: u64) -> u64
+    # The time to answer at counter `tsc` for a count of `ns`. Behind an
+    # earlier answer, the clock neither goes back nor stands still: it runs on
+    # from that answer, slowly, so the count catches up.
+    fn answer(self: @&TscClock, ns: u64, tsc: u64) -> u64
         if ns > self.last_ns
             self.last_ns = ns
+        else if self.rate != 0 and tsc > self.last_tsc
+            self.last_ns = self.last_ns + (self.ticks_to_ns(tsc - self.last_tsc) >> SLEW_SHIFT)
+        if tsc > self.last_tsc
+            self.last_tsc = tsc
         self.last_ns
