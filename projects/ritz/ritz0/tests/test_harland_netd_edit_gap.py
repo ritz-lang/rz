@@ -3,7 +3,10 @@ the gap is held to its limit around each swap whose CPUs ran at speed, by
 blackout_judge.py's rule; a swap at speed that is over is swapped once more,
 and only a repeat at speed that is over again fails. The numbers are
 recorded boots': train 13 (5f10a97853cd), and ritz-task-7245's es-A-2,
-es-B-6 and rt-15."""
+es-B-6 and rt-15.
+
+The cases are table rows, not one test each, to keep the suite under its
+collected-test cap; each row's name is in its assertion message."""
 
 import sys
 from pathlib import Path
@@ -52,80 +55,122 @@ TRAIN_13_HOST = 21262
 
 def test_longest_gap_counts_only_gaps_touching_the_window():
     times = answers((5.0, 300), (12.0, 250))
-    assert round(longest_gap_ms(times, 11.0, 13.0)) == 250
-    assert round(longest_gap_ms(times, 4.0, 6.0)) == 300
+    for began, ended, want in [(11.0, 13.0, 250), (4.0, 6.0, 300)]:
+        assert round(longest_gap_ms(times, began, ended)) == want, (began, ended)
 
 
-def test_a_swap_at_speed_over_its_limit_is_swapped_once_more():
-    first = judged([TRAIN_13], answers((6.0, 227)), TRAIN_13_HOST)
-    assert first.judged and not first.passed
-    assert round(first.gap_ms) == 227
-    assert round(first.limit_ms, 1) == 216.8
-    assert needs_repeat(first)
+# First judgments: (row, windows, answer times, host floor, expected), where
+# expected names only the fields the row checks. `outcome` is gap_outcome
+# with no repeat, for a row that needs none.
+FIRST = [
+    (
+        "train 13: a swap at speed over its limit is swapped once more",
+        [TRAIN_13],
+        answers((6.0, 227)),
+        TRAIN_13_HOST,
+        dict(judged=True, passed=False, gap=227, limit=216.8, repeat=True),
+    ),
+    (
+        "es-A-2: no swap at speed (3.4 and 3.3 times the floor) is inconclusive"
+        " without a repeat",
+        [window(5.0, 9.0, 6864, (68678, 65442))],
+        answers((6.0, 208)),
+        19984,
+        dict(judged=False, gap=208, repeat=False, outcome=GapOutcome.INCONCLUSIVE),
+    ),
+    (
+        "es-B-6: a slow swap's gap does not count against the swap at speed"
+        " svcd repeated it with",
+        [
+            window(5.0, 7.0, 3755, (74834, 19368)),
+            window(10.0, 14.0, 3475, (19354, 19238)),
+        ],
+        answers((6.0, 225)),
+        18843,
+        dict(passed=True, limit=203.5, outcome=GapOutcome.PASSED),
+    ),
+    (
+        "without a host floor the boot's fastest reading judges",
+        [window(5.0, 9.0, 4000, (20000, 21000))],
+        answers((6.0, 150)),
+        None,
+        dict(judged=True, passed=True),
+    ),
+    (
+        "a swap line without readings is judged",
+        [SwapWindow(5.0, 9.0, Swap(4000, 0, None))],
+        answers((6.0, 260)),
+        19000,
+        dict(judged=True, passed=False),
+    ),
+    (
+        "a swap svcd never logged leaves nothing to judge",
+        [SwapWindow(5.0, 9.0, None)],
+        answers(),
+        19000,
+        dict(judged=False),
+    ),
+]
 
 
-def test_over_again_on_a_repeat_at_speed_fails():
-    # The repeat's gap is es-B-6's 225 ms, at speed.
-    times = answers((6.0, 227), (21.0, 225))
-    first = judged([TRAIN_13], times, TRAIN_13_HOST)
-    windows = [TRAIN_13, window(20.0, 24.0, 3475, (22000, 23000))]
-    repeat = judge_gap(windows[-1:], times, fastest(windows, TRAIN_13_HOST))
-    assert repeat.judged and not repeat.passed
-    assert gap_outcome(first, repeat) is GapOutcome.FAILED
+def test_first_judgments():
+    for row, windows, times, host, want in FIRST:
+        got = judged(windows, times, host)
+        if "judged" in want:
+            assert got.judged is want["judged"], row
+        if "passed" in want:
+            assert got.passed is want["passed"], row
+        if "gap" in want:
+            assert round(got.gap_ms) == want["gap"], row
+        if "limit" in want:
+            assert round(got.limit_ms, 1) == want["limit"], row
+        if "repeat" in want:
+            assert needs_repeat(got) is want["repeat"], row
+        if "outcome" in want:
+            assert gap_outcome(got, None) is want["outcome"], row
 
 
-def test_within_on_a_repeat_at_speed_passes_and_is_listed():
-    times = answers((6.0, 227), (21.0, 117))
-    first = judged([TRAIN_13], times, TRAIN_13_HOST)
-    windows = [TRAIN_13, window(20.0, 24.0, 5334, (22000, 23000))]
-    repeat = judge_gap(windows[-1:], times, fastest(windows, TRAIN_13_HOST))
-    assert gap_outcome(first, repeat) is GapOutcome.PASSED_ON_REPEAT
+# Repeats after train 13's first swap: (row, the repeat's gap ms, its window,
+# the host floor, its outcome, whether the repeat itself was judged).
+REPEATS = [
+    (
+        "es-B-6's 225 ms, at speed: over again on a repeat at speed fails",
+        225,
+        window(20.0, 24.0, 3475, (22000, 23000)),
+        TRAIN_13_HOST,
+        GapOutcome.FAILED,
+        True,
+    ),
+    (
+        "117 ms at speed: within on a repeat at speed passes and is listed",
+        117,
+        window(20.0, 24.0, 5334, (22000, 23000)),
+        TRAIN_13_HOST,
+        GapOutcome.PASSED_ON_REPEAT,
+        True,
+    ),
+    (
+        "rt-15's 882 ms at 3.9 and 3.6 times the floor: a repeat that ran slow"
+        " is inconclusive",
+        882,
+        window(20.0, 24.0, 13777, (72214, 66174)),
+        18371,
+        GapOutcome.INCONCLUSIVE_ON_REPEAT,
+        False,
+    ),
+]
 
 
-def test_a_repeat_that_ran_slow_is_inconclusive():
-    # The repeat is rt-15's: 882 ms at 3.9 and 3.6 times the floor.
-    times = answers((6.0, 227), (21.0, 882))
-    first = judged([TRAIN_13], times, TRAIN_13_HOST)
-    windows = [TRAIN_13, window(20.0, 24.0, 13777, (72214, 66174))]
-    repeat = judge_gap(windows[-1:], times, fastest(windows, 18371))
-    assert not repeat.judged
-    assert round(repeat.gap_ms) == 882
-    assert gap_outcome(first, repeat) is GapOutcome.INCONCLUSIVE_ON_REPEAT
-
-
-def test_no_swap_at_speed_is_inconclusive_without_a_repeat():
-    # es-A-2: 3.4 and 3.3 times the host's floor; the judge said INCONCLUSIVE.
-    first = judged([window(5.0, 9.0, 6864, (68678, 65442))], answers((6.0, 208)), 19984)
-    assert not first.judged and not needs_repeat(first)
-    assert round(first.gap_ms) == 208
-    assert gap_outcome(first, None) is GapOutcome.INCONCLUSIVE
-
-
-def test_a_slow_swaps_gap_does_not_count_against_the_swap_at_speed():
-    # es-B-6's shape: svcd repeated a slow swap; the repeat ran at speed.
-    times = answers((6.0, 225))
-    slow = window(5.0, 7.0, 3755, (74834, 19368))
-    again = window(10.0, 14.0, 3475, (19354, 19238))
-    first = judged([slow, again], times, 18843)
-    assert first.passed
-    assert round(first.limit_ms, 1) == 203.5
-    assert gap_outcome(first, None) is GapOutcome.PASSED
-
-
-def test_without_a_host_floor_the_boots_fastest_reading_judges():
-    first = judged([window(5.0, 9.0, 4000, (20000, 21000))], answers((6.0, 150)), None)
-    assert first.judged and first.passed
-
-
-def test_a_swap_line_without_readings_is_judged():
-    first = judged(
-        [SwapWindow(5.0, 9.0, Swap(4000, 0, None))], answers((6.0, 260)), 19000
-    )
-    assert first.judged and not first.passed
-
-
-def test_a_swap_svcd_never_logged_leaves_nothing_to_judge():
-    assert not judged([SwapWindow(5.0, 9.0, None)], answers(), 19000).judged
+def test_repeats():
+    for row, gap_ms, again, host, outcome, was_judged in REPEATS:
+        times = answers((6.0, 227), (21.0, gap_ms))
+        first = judged([TRAIN_13], times, TRAIN_13_HOST)
+        repeat = judge_gap([again], times, fastest([TRAIN_13, again], host))
+        assert repeat.judged is was_judged, row
+        assert round(repeat.gap_ms) == gap_ms, row
+        if was_judged and outcome is GapOutcome.FAILED:
+            assert not repeat.passed, row
+        assert gap_outcome(first, repeat) is outcome, row
 
 
 def test_each_window_takes_the_first_swap_line_after_it_was_typed():
