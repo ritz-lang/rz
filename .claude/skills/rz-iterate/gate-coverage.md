@@ -9,13 +9,15 @@ question; the loop itself is in [`SKILL.md`](SKILL.md).
 `.github/workflows/main.yml` is the compiler workflow, and it runs on push to
 `main`, i.e. **after** the merge. Before the merge, the only check is the gate:
 `make -C projects/ritz ci-local` over main.yml's `build-all`, `test-all`,
-`tools-tests` and bootstrap jobs (`toolchain` and the three that need it;
+`tools-tests` and bootstrap jobs (`toolchain` and the two that need it;
 room gate and train gate, both through run-gate.sh's default command), at the `train` tier (AGAST #5061): it skips the
 release-only steps — the full ritz0 unit suite (its
 likely-first pre-pass still runs), the ritz0/key seed cross-check (#5073)
 and the bootstrap from the tree's release seed (#5074). A tag or release runs
 the `release` tier (`--tier release`, or main.yml's tag trigger), which adds
-those three back. The `spec` tier (`--tier spec`; run-gate.sh's
+those three back, and the `ritz0-os` job, the OS built a second time by
+ritz0 (#7297; run-gate.sh's `RZ_GATE_TIER=release` adds the job, the tier a
+train that changes the language wholesale asks for). The `spec` tier (`--tier spec`; run-gate.sh's
 `RZ_GATE_TIER=spec`, shown as `TIER=`) is the quick one: the train tier minus the
 regression-only steps, each marked in main.yml with `if: ...
 github.event.inputs.tier != 'spec'` (ci_local's `SPEC_MARKER`, read like the
@@ -43,7 +45,7 @@ step; an unmarked new step joins it. The spec tier never gates a train. So:
 | `toolchain` (smoke, then builds ritz1_bootstrap + ritz1 and the native rz once and hands them to `build-all`, `test-all` and the three jobs below, which `needs: toolchain` and run side by side; no other job builds a compiler, and ci-local fails a gate whose log shows one built, #6103) | yes (#5901: the old serial `bootstrap` job, split) | yes |
 | `compiler-suites` (docs, examples, harness, ritz1-unit, ritz0, matrix-full, regression.sh) | yes | yes |
 | `selfhosted-build` (ritzlib tests, builder-matrix suites, every package built by the self-hosted compilers) | yes | yes |
-| `ritz0-os` (the OS image built by ritz0 and its Tier-1 boot, compiler steps: a gate whose compiler closure is unchanged skips both, and so does one where ritz0's own sources did not move or an earlier gate proved them; the gate's one image, ritz1's, is build-all's, #6107) | yes | yes |
+| `ritz0-os` (the OS image built by ritz0, its Tier-1 boot and its packages' suites under ritz0, compiler steps: within the release tier a gate whose compiler closure is unchanged skips them, and so does one where ritz0's own sources did not move or an earlier gate proved them; the gate's one image, ritz1's, is build-all's, #6107) | no (#7297: release tier only, a second build of the OS build-all builds with ritz1; ritz0 is proven on every train by its unit pre-pass and the bootstrap; `RZ_GATE_TIER=release` runs it) | on a tag or a release dispatch |
 | `read-set-audit` (strace of the two scoped regression steps) | no (#4315: ~15 min traced; it checks the gate's own skip rule, not the change) | yes |
 | `gitea-push` (pushes main to `ritz-lang/rz` on git.fucken.ninja, whose webhook starts `.woodpecker/builder.yml`; secret `GITEA_PUSH_TOKEN`, a warning and no push without it) | no (#4846: a push to another forge, which only a push to main does) | yes, on a push to main |
 | `builder-fleet` (asks huburght's Woodpecker whether it can run the builder matrix, after a `gitea-push` that pushed; the hosted `builder-packages` / `builder-matrix` run only when it can't) | no (#4846: an HTTP probe of `ci.fucken.ninja`, which the room gate's sandbox has no network for) | yes |
