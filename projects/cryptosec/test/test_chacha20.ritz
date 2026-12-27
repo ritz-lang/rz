@@ -5,9 +5,12 @@ import ritzlib.cpu { black_box_bytes }
 import cryptosec.chacha20
 import cryptosec.crypto_error
 import cryptosec.mem
+import cryptosec.vector_section { ProcessVectors }
+import test.support.counted_section { CountedSection }
 import ritzlib.endian
 import ritzlib.span
 import ritzlib.strview { StrView }
+import ritzlib.testlib { buf_eq }
 
 # Helper to check if two byte arrays are equal
 fn bytes_equal(a: *u8, b: *u8, len: i64) -> i32
@@ -643,6 +646,106 @@ fn test_chacha20_ctx_encrypt_wipes_key_and_keystream() -> i32
     if secret_left_2770(@out[0], 64)
         return 3
     return 0
+
+const LENGTHS_AROUND_A_GROUP: []i64 = [
+    0, 1, 64, 255, 256, 257, 511, 512, 513, 767, 1024, 4095, 4096, 4097, 4352, 8192, 8193, 8999,
+]
+
+# chacha20_xor_in of `input` into `out` succeeds in `sections` sections.
+[[test_helper]]
+fn expect_xor_in(sched: @ChaCha20Key, nonce: [u8], input: [u8], out: [u8], sections: i64)
+    var section = CountedSection.new()
+    let done: Result<(), CryptoError> = chacha20_xor_in<CountedSection>(
+        sched, nonce, 7, input, out, @&section,
+    )
+    assert done.is_ok(), "enciphered"
+    assert section.saw(sections), "a section for each 4 KiB of whole groups"
+
+# Four blocks at a time give the keystream a block at a time does, at every
+# length around a group, from any address, in place and not.
+[[test]]
+fn test_chacha20_xor_in_matches_xor_at_every_length() -> i32
+    var key: [32]u8
+    var nonce: [12]u8
+    fill_key_nonce(@key[0], @nonce[0])
+    var sched: ChaCha20Key
+    sched.schedule(@key[0])
+    var plain: [9000]u8 = [0; 9000]
+    for i in 0..plain.len
+        plain[i] = ((i * 167 + i / 256) & 0xFF) as u8
+    var want: [9000]u8 = [0; 9000]
+    var got: [9000]u8 = [0; 9000]
+    for len in LENGTHS_AROUND_A_GROUP
+        let sections: i64 = (len - len % 256 + 4095) / 4096
+        for skew in 0..2
+            let from: [u8] = @plain
+            let input: [u8] = from[skew..skew + len]
+            let a: [u8] = @want
+            let b: [u8] = @got
+            assert sched.xor_no_stack_burn(@nonce, 7, input, a[0..len]).is_ok(), "one at a time"
+            expect_xor_in(@sched, @nonce, input, b[0..len], sections)
+            assert buf_eq(a[0..len], b[0..len]), "the same bytes"
+            b[0..len].copy_from(input)
+            expect_xor_in(@sched, @nonce, b[0..len], b[0..len], sections)
+            assert buf_eq(a[0..len], b[0..len]), "the same bytes in place"
+    0
+
+[[test]]
+fn test_chacha20_xor_in_uses_the_last_block_and_no_more() -> i32
+    var key: [32]u8
+    var nonce: [12]u8
+    fill_key_nonce(@key[0], @nonce[0])
+    var sched: ChaCha20Key
+    sched.schedule(@key[0])
+    let zeros: [257]u8 = [0; 257]
+    let input: [u8] = @zeros
+    var out: [257]u8 = [0; 257]
+    let output: [u8] = @out
+    var vectors = ProcessVectors {}
+    match chacha20_xor_in<ProcessVectors>(@sched, @nonce, 0xFFFFFFFC, input, output, @&vectors)
+        Ok(_) =>
+            assert false, "a block past the last"
+        Err(e) =>
+            assert e == CryptoError.CounterExhausted
+    assert output.is_zero(), "nothing is written"
+    let all: Result<(), CryptoError> = chacha20_xor_in<ProcessVectors>(
+        @sched, @nonce, 0xFFFFFFFC, input[0..256], output[0..256], @&vectors,
+    )
+    assert all.is_ok(), "the last four blocks"
+    var last: [64]u8
+    chacha20_block(@key[0], 0xFFFFFFFF, @nonce[0], @last[0])
+    assert bytes_equal(@out[192], @last[0], 64) == 1, "the last block's keystream"
+    match chacha20_xor_in<ProcessVectors>(@sched, @nonce, 0, input, output[0..256], @&vectors)
+        Ok(_) =>
+            assert false, "an output shorter than the input"
+        Err(e) =>
+            assert e == CryptoError.InvalidLength
+    0
+
+[[noinline]]
+fn xor_in_and_burn(sched: @ChaCha20Key, nonce: @[12]u8, unit: [u8]) -> bool
+    defer mem_burn_stack()
+    chacha20_xor_in<ProcessVectors>(sched, nonce, 7, unit, unit, @&ProcessVectors {}).is_ok()
+
+[[test]]
+fn test_chacha20_xor_in_leaves_nothing_the_burn_misses() -> i32
+    var key: [32]u8
+    var nonce: [12]u8
+    fill_key_nonce(@key[0], @nonce[0])
+    var sched: ChaCha20Key
+    sched.schedule(@key[0])
+    var out: [650]u8 = [0; 650]
+    scrub_2770()
+    assert xor_in_and_burn(@sched, @nonce, @out), "enciphered"
+    # Four lanes of one key word, as the rounds start from it.
+    var spread: [16]u8
+    for i in 0..16
+        spread[i] = key[i % 4]
+    assert not secret_left_2770(@key[0], 32), "no key word is left"
+    assert not secret_left_2770(@spread[0], 16), "in any lane"
+    assert not secret_left_2770(@out[0], 256), "no keystream of the first group"
+    assert not secret_left_2770(@out[512], 128), "nor of the blocks after the last"
+    0
 
 # Two units of 130 zero bytes under `sched`, from blocks 7 and 40, then the
 # one burn: what a disk transfer does for its sectors.

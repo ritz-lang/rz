@@ -39,6 +39,7 @@ import rllvm.gen
 import rllvm.abi
 import rllvm.inline_asm
 import rllvm.intrinsics
+import rllvm.lanes { LaneNeeds, LanePair, LaneSpan, Shuffle, lane_shift, shuffle_of }
 import rllvm.lower_fv
 import rllvm.moves { Move, Source, emit_moves }
 import rllvm.opt_ir { def_index, int_bits_ty }
@@ -65,6 +66,9 @@ const CALLER_SAVED_COUNT: i64 = 7
 # The slot of a value that is in its register from definition to last use.
 # No displacement reaches it, so code that reads or writes it does not encode.
 const NO_SLOT: i64 = 1 << 40
+
+# The order byte that exchanges the words of each pair (pshuflw, pshufhw).
+const SWAP_PAIRS: i64 = 0xB1
 
 # A loop's guessed trips, and the most a block nested in several counts for.
 const LOOP_TRIPS: i64 = 8
@@ -426,6 +430,7 @@ pub struct FnLower
     stretched: BitSet   # shared value indices read after the last operand that names them
     live: Vec<Live>     # each shared value's live range (instruction positions)
     assigned: Vec<i64>  # shared value index -> the GPR that holds it, or -1
+    lanes: Vec<i64>     # shared value index -> the %xmm register that holds it, or -1
     uses: Vec<i64>      # shared value index -> what its slot would cost (count_uses)
     events: Vec<i64>    # flattened (position, GPR, +v / -(v+1)) live-range events
     ev_at: i64          # the next event to apply as `pos` advances
@@ -487,6 +492,7 @@ pub fn fn_lower(m: @Module, f: Function, profile: Profile) -> FnLower
         stretched: BitSet.new(),
         live: vec_new<Live>(),
         assigned: vec_new<i64>(),
+        lanes: vec_new<i64>(),
         uses: vec_new<i64>(),
         events: vec_new<i64>(),
         ev_at: 0,
@@ -774,6 +780,7 @@ impl FnLower
             pass
         self.fold_constants()
         self.assign_registers()
+        self.assign_lane_registers(@liveness)
         var val_in = vec_new<i64>()
         for r in 0..16
             val_in.push(-1)
@@ -853,12 +860,18 @@ impl FnLower
     fn joining(self: @FnLower, vid: i64, liveness: @Liveness) -> Option<i64>
         if self.konst_operand(vid).is_some()
             return None
-        let v: i64 = self.gpr_index(vid)?
+        let v: i64 = match self.gpr_index(vid)
+            Some(i) => i
+            None => self.lane_index(vid)?
         if self.may_join(v) and liveness.home.get(v) >= 0 then Some(v) else None
 
-    # An integer or pointer in a slot, read only by the operands that name it.
+    # An integer, pointer or vector in a slot, read only by the operands that
+    # name it.
     fn may_join(self: @FnLower, v: i64) -> bool
-        self.is_gpr(self.shared.get(v).ty) and self.assigned.get(v) < 0 and not self.stretched.contains(v)
+        let ty: i64 = self.shared.get(v).ty
+        if not self.is_gpr(ty) and not self.is_lanes(ty)
+            return false
+        self.assigned.get(v) < 0 and self.lanes.get(v) < 0 and not self.stretched.contains(v)
 
     fn interferes_any(self: @FnLower, liveness: @Liveness, reads: @Reads, members: @Vec<i64>, v: i64) -> bool
         for i in 0..members.len
@@ -916,7 +929,7 @@ impl FnLower
     # come from anywhere, so it waits.
     fn is_written_in_place(self: @FnLower, blk: @Block, k: i64, offset: i64) -> bool
         let phi: Inst = self.m.insts.get(blk.first + k)
-        if not self.is_gpr(phi.ty)
+        if not self.is_gpr(phi.ty) and not self.is_lanes(phi.ty)
             return false
         for p in 0..(phi.count / 2)
             if self.slot_read(self.operand(@phi, 2 * p)).unwrap_or(NO_SLOT) == offset
@@ -947,7 +960,7 @@ impl FnLower
         match self.agg_alias.get(sigil_name(v.text))
             Some(field) => return if field < 0 then None else self.slot_read(field)
             None => pass
-        if self.assigned_of(v.text).is_some()
+        if self.assigned_of(v.text).is_some() or self.lane_reg(vid).is_some()
             return None
         let s: ValueSlot = self.slot_of(v.text)?
         if s.is_alloca then None else Some(s.offset)
@@ -955,6 +968,8 @@ impl FnLower
     # Is shared value `i` never in memory? A dry run may still evict it, and
     # the prologue moves a stack parameter by way of its slot.
     fn stays_in_register(self: @FnLower, i: i64) -> bool
+        if self.lanes.get(i) >= 0
+            return true
         self.assigned.get(i) >= 0 and not self.discover and not self.shared.get(i).on_stack
 
     # ------------------------------------------------------ constant folds
@@ -1437,6 +1452,8 @@ impl FnLower
     # position lives in its slot, not a register. An aggregate copy moves
     # through %r10/%r11, which the assignment never hands out.
     fn clobbers_fixed(self: @FnLower, inst: @Inst) -> bool
+        if self.works_in_lanes(inst)
+            return false
         match inst.op
             Opcode.Call => return not self.clobbers_int_ops(inst) and self.rotate_count(inst).is_none()
             Opcode.Cmpxchg | Opcode.AtomicRmw => return true
@@ -1677,7 +1694,10 @@ impl FnLower
             None => pass
         match self.gpr_index(vid)
             Some(i) => uses.set(i, uses.get(i) + weight)
-            None => pass
+            None =>
+                match self.lane_index(vid)
+                    Some(i) => uses.set(i, uses.get(i) + weight)
+                    None => pass
 
     # How often each block runs, guessed from the loops around it: the blocks
     # from the target of a jump back to the jump are a loop.
@@ -2026,7 +2046,7 @@ impl FnLower
                 continue
             if not self.address_use(inst, j)
                 uses.other.insert(sigil_name(v.text), 1)
-            else if not self.is_gpr(self.moved_type(inst))
+            else if not self.is_gpr(self.moved_type(inst)) and not self.works_in_lanes(inst)
                 uses.wide.insert(sigil_name(v.text), 1)
 
     # The type a load or a store moves.
@@ -2161,7 +2181,9 @@ impl FnLower
 
     # Fold a load of an i32 or i64 into the arithmetic that alone reads it,
     # later in its block with nothing between that can write memory: x86
-    # adds, subtracts, masks and multiplies straight from memory.
+    # adds, subtracts, masks and multiplies straight from memory. A vector is
+    # loaded into scratch there, for its address may not be aligned as such
+    # an operand must be: it takes no register while it waits.
     fn fold_operand_loads(self: @&FnLower)
         var reads: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
         for b in 0..self.f.nblocks
@@ -2179,11 +2201,11 @@ impl FnLower
                 let inst: Inst = self.m.insts.get(blk.first + k)
                 if may_write(@inst)
                     ready.clear()
-                else if self.is_word_load(@inst)
+                else if self.is_word_load(@inst) or self.is_lane_load(@inst)
                     let name: StrView = sigil_name(inst.name)
                     if reads.get(name).unwrap_or(0) == 1
                         ready.insert(name, self.read_through(self.operand(@inst, 0)))
-                else if takes_memory(inst.op)
+                else if self.may_take_memory(@inst)
                     self.fold_operand_load(@inst, @ready)
 
     fn fold_operand_load(self: @&FnLower, inst: @Inst, ready: @HashMap<StrView, Fold>)
@@ -2214,6 +2236,18 @@ impl FnLower
         let bits: i64 = int_bits_ty(self.m, inst.ty)
         bits == 32 or bits == 64
 
+    # Can `inst` make a load it reads itself?
+    fn may_take_memory(self: @FnLower, inst: @Inst) -> bool
+        if not takes_memory(inst.op)
+            return false
+        let is_scalar: bool = self.ty_kind(self.value(self.operand(inst, 0)).ty) != TypeKind.Vector
+        is_scalar or self.works_in_lanes(inst)
+
+    fn is_lane_load(self: @FnLower, inst: @Inst) -> bool
+        if inst.op != Opcode.Load or inst.is_volatile or inst.is_atomic
+            return false
+        self.works_in_lanes(inst)
+
     # Which operand of `inst` is a load it makes itself.
     fn late_operand(self: @FnLower, inst: @Inst) -> Option<i64>
         if not takes_memory(inst.op)
@@ -2229,8 +2263,8 @@ impl FnLower
         if inst.op != Opcode.Shl and inst.op != Opcode.LShr
             return None
         let x: i64 = self.operand(inst, 0)
-        let bits: i64 = int_width(self.m, self.value(x).ty)
-        let by: IrValue = self.value(self.operand(inst, 1))
+        let bits: i64 = self.lane_bits(self.value(x).ty)
+        let by: IrValue = self.value(self.uniform(self.operand(inst, 1))?)
         if (bits != 32 and bits != 64) or by.kind != ValueKind.Int
             return None
         let n: i64 = int_value(by.text)
@@ -2249,7 +2283,7 @@ impl FnLower
             None => return
         if shifts.reads.get(l).unwrap_or(0) != 1 or shifts.reads.get(r).unwrap_or(0) != 1
             return
-        let bits: i64 = int_width(self.m, self.value(one.ptr).ty)
+        let bits: i64 = self.lane_bits(self.value(one.ptr).ty)
         let apart: i64 = one.offset - two.offset
         if (apart == bits or apart == 0 - bits) and self.same_value(one.ptr, two.ptr)
             self.folded.insert(l, one)
@@ -2925,6 +2959,8 @@ impl FnLower
         let blk: Block = self.m.blocks.get(self.f.first_block + target)
         var dsts = vec_new<i64>()
         var srcs = vec_new<i64>()
+        var lane_dsts = vec_new<i64>()
+        var lane_srcs = vec_new<i64>()
         for k in 0..blk.count
             let inst: Inst = self.m.insts.get(blk.first + k)
             if inst.op != Opcode.Phi
@@ -2936,6 +2972,12 @@ impl FnLower
             while p + 1 < inst.count
                 let from: IrValue = self.value(self.operand(@inst, p + 1))
                 if sigil_name(from.text).eq(here)
+                    match self.lane_result(@inst)
+                        Some(x) =>
+                            lane_dsts.push(x)
+                            lane_srcs.push(self.operand(@inst, p))
+                            break
+                        None => pass
                     match self.result_assign(@inst)
                         Some(r) =>
                             dsts.push(r)
@@ -2947,7 +2989,21 @@ impl FnLower
                             self.store_value(g, RBP, 0 - s.phi_in, incoming, inst.ty)?
                     break
                 p += 2
-        self.move_parallel(g, @dsts, @srcs)
+        self.move_parallel(g, @dsts, @srcs)?
+        self.move_lanes(g, @lane_dsts, @lane_srcs)
+
+    # move_parallel for %xmm registers, through %xmm0.
+    fn move_lanes(self: @FnLower, g: @&Gen, dsts: @Vec<i64>, srcs: @Vec<i64>) -> Result<(), Fail>
+        var moves = vec_new<Move>()
+        for i in 0..dsts.len
+            match self.lane_reg(srcs.get(i))
+                Some(x) => moves.push(Move.copy(x, dsts.get(i), 16))
+                None => pass
+        emit_moves(g, moves, XMM0)?
+        for i in 0..dsts.len
+            if self.lane_reg(srcs.get(i)).is_none()
+                self.load_lanes(g, dsts.get(i), srcs.get(i))?
+        Ok(())
 
     # Each `dsts[i]` takes the value `srcs[i]` names, all read before any is
     # written: the register sources as one parallel move through %r11, which
@@ -3000,7 +3056,8 @@ impl FnLower
             return None
         for k in 0..(blk.count - 2)
             let phi: Inst = self.m.insts.get(blk.first + k)
-            if phi.op != Opcode.Phi or self.result_assign(@phi).is_none()
+            let in_slot: bool = self.result_assign(@phi).is_none() and self.lane_result(@phi).is_none()
+            if phi.op != Opcode.Phi or in_slot
                 return None
         Some(ci)
 
@@ -3284,7 +3341,7 @@ impl FnLower
                 match self.result_assign(inst)
                     Some(_) => Ok(())
                     None =>
-                        if s.phi_in == s.offset
+                        if s.phi_in == s.offset or self.lane_result(inst).is_some()
                             return Ok(())
                         g.copy(RBP, 0 - s.offset, RBP, 0 - s.phi_in, type_size(self.m, s.ty))
             Opcode.Load => self.lower_load(g, inst)
@@ -3472,6 +3529,11 @@ impl FnLower
         let ptr: i64 = self.operand(inst, 0)
         let direct: Option<i64> = self.direct_alloca(ptr)
         let size: i64 = type_size(self.m, inst.ty)
+        if self.works_in_lanes(inst)
+            let at: Address = self.address_in(g, ptr)?
+            let x: i64 = self.lane_result(inst).unwrap_or(XMM0)
+            g.vload_at(x, @at)?
+            return self.define_lanes(g, inst, x)
         if not self.is_gpr(inst.ty)
             let s: ValueSlot = match self.result_slot(inst)
                 Some(s) => s
@@ -3578,6 +3640,11 @@ impl FnLower
         match self.folded_value(vid)
             Some(at) => return self.store_from(g, @at, ptr, type_size(self.m, self.value(vid).ty))
             None => pass
+        if self.works_in_lanes(inst)
+            let x: i64 = self.lanes_in(g, vid, XMM1)?
+            let at: Address = self.address_in(g, ptr)?
+            g.vstore_at(x, @at)?
+            return if inst.is_atomic then g.op0("mfence", OpSize.Unsized) else Ok(())
         let direct: Option<i64> = self.direct_alloca(ptr)
         if not self.is_gpr(self.value(vid).ty)
             match direct
@@ -4083,7 +4150,9 @@ impl FnLower
                 let s: ValueSlot = match self.slot_of(v.text)
                     Some(s) => s
                     None => return Err(fail_malformed(g.line, "use of an undefined value"))
-                g.copy(base, disp, RBP, 0 - s.offset, size)
+                match self.lane_reg(vid)
+                    Some(x) => g.vstore(x, base, disp)
+                    None => g.copy(base, disp, RBP, 0 - s.offset, size)
             ValueKind.Zero | ValueKind.Undef => g.fill_zero(base, disp, size)
             ValueKind.Vector =>
                 let elem_ty: i64 = self.m.types.get(self.m.resolve(ty)).elem
@@ -4239,6 +4308,376 @@ impl FnLower
             ValueKind.Vector => self.load_scalar(g, r, self.m.value_lists.get(v.first + off / elem_bytes))
             _ => Err(fail_unsupported(g.line, "this vector constant"))
 
+    # ------------------------------------------------- vectors in registers
+
+    # Is `ty` a vector one %xmm register holds: 128 bits of integers?
+    fn is_lanes(self: @FnLower, ty: i64) -> bool
+        if self.ty_kind(ty) != TypeKind.Vector or type_size(self.m, ty) != 16
+            return false
+        self.ty_kind(self.m.types.get(self.m.resolve(ty)).elem) == TypeKind.Int
+
+    # The width of `ty`, an integer, or of one lane of it.
+    fn lane_bits(self: @FnLower, ty: i64) -> i64
+        let lane: i64 = if self.is_lanes(ty) then self.m.types.get(self.m.resolve(ty)).elem else ty
+        int_width(self.m, lane)
+
+    # `vid`, or the integer every lane of a constant vector `vid` is.
+    fn uniform(self: @FnLower, vid: i64) -> Option<i64>
+        let v: IrValue = self.value(vid)
+        if v.kind != ValueKind.Vector
+            return Some(vid)
+        let lane: i64 = self.m.value_lists.get(v.first)
+        let first: IrValue = self.value(lane)
+        for i in 1..v.count
+            let other: IrValue = self.value(self.m.value_lists.get(v.first + i))
+            if other.kind != ValueKind.Int or not other.text.eq(first.text)
+                return None
+        Some(lane)
+
+    # Can `vid` be brought to a register whole: a value, or all zeros?
+    fn is_lane_operand(self: @FnLower, vid: i64) -> bool
+        let kind: ValueKind = self.value(vid).kind
+        kind == ValueKind.Local or kind == ValueKind.Zero or kind == ValueKind.Undef
+
+    # is_lane_operand of operands `j` and `j + 1` both.
+    fn are_lane_operands(self: @FnLower, inst: @Inst, j: i64) -> bool
+        self.is_lane_operand(self.operand(inst, j)) and self.is_lane_operand(self.operand(inst, j + 1))
+
+    # The mnemonic of an op of two vectors, the right operand first.
+    fn lane_mnemonic(self: @FnLower, inst: @Inst) -> Option<StrView>
+        let bytes: i64 = self.lane_bits(self.value(self.operand(inst, 0)).ty) / 8
+        match inst.op
+            Opcode.Add => Some(vector_add_sub_mnemonic(true, bytes))
+            Opcode.Sub => Some(vector_add_sub_mnemonic(false, bytes))
+            Opcode.And => Some("pand")
+            Opcode.Or => Some("por")
+            Opcode.Xor => Some("pxor")
+            Opcode.Mul => if bytes == 2 then Some("pmullw") else None
+            _ => None
+
+    # How far a shift moves every lane, when it is by one constant that SSE2
+    # has an instruction for.
+    fn lane_count(self: @FnLower, inst: @Inst) -> Option<i64>
+        let bits: i64 = self.lane_bits(self.value(self.operand(inst, 0)).ty)
+        if lane_shift(inst.op, bits / 8).is_none()
+            return None
+        let by: IrValue = self.value(self.uniform(self.operand(inst, 1))?)
+        if by.kind != ValueKind.Int
+            return None
+        let n: i64 = int_value(by.text)
+        if 0 <= n < bits then Some(n) else None
+
+    # A shufflevector as one instruction.
+    fn shuffle_plan(self: @FnLower, inst: @Inst) -> Option<Shuffle>
+        let ty: i64 = self.value(self.operand(inst, 0)).ty
+        let mask: IrValue = self.value(self.operand(inst, 2))
+        if not self.is_lanes(ty) or self.lane_bits(ty) != 32 or not self.are_lane_operands(inst, 0)
+            return None
+        if mask.kind != ValueKind.Vector or mask.count != 4
+            return None
+        var lanes: [4]i64 = [0; 4]
+        for i in 0..4
+            let lane: IrValue = self.value(self.m.value_lists.get(mask.first + i))
+            if lane.kind != ValueKind.Int
+                return None
+            lanes[i] = int_value(lane.text)
+        shuffle_of(@lanes)
+
+    # The AES round `inst` calls, state and key both lane operands.
+    fn lane_round(self: @FnLower, inst: @Inst) -> Option<StrView>
+        if inst.op != Opcode.Call or inst.count != 3
+            return None
+        let callee: IrValue = self.value(self.operand(inst, 0))
+        if not is_intrinsic(@callee) or not self.are_lane_operands(inst, 1)
+            return None
+        aes_round(sigil_name(callee.text), self.f.features)
+
+    # Does `inst` still read its other operand once it has written over the
+    # first? A commutative op makes its result in either.
+    fn keeps_right(self: @FnLower, inst: @Inst) -> bool
+        inst.op == Opcode.Sub or inst.op == Opcode.ShuffleVector or inst.op == Opcode.Call
+
+    # Is `inst` one of the vector instructions that read and write %xmm
+    # registers and touch no other but %xmm0 and %xmm1?
+    fn works_in_lanes(self: @FnLower, inst: @Inst) -> bool
+        match inst.op
+            Opcode.Load => self.is_lanes(inst.ty)
+            Opcode.Store =>
+                let stored: i64 = self.operand(inst, 0)
+                self.is_lanes(self.value(stored).ty) and self.is_lane_operand(stored)
+            Opcode.Phi =>
+                if not self.is_lanes(inst.ty)
+                    return false
+                for p in 0..(inst.count / 2)
+                    if not self.is_lane_operand(self.operand(inst, 2 * p))
+                        return false
+                true
+            Opcode.Add | Opcode.Sub | Opcode.And | Opcode.Or | Opcode.Xor | Opcode.Mul =>
+                if not self.is_lanes(self.value(self.operand(inst, 0)).ty) or self.lane_mnemonic(inst).is_none()
+                    return false
+                self.are_lane_operands(inst, 0)
+            Opcode.Shl | Opcode.LShr | Opcode.AShr =>
+                let x: i64 = self.operand(inst, 0)
+                self.is_lanes(self.value(x).ty) and self.is_lane_operand(x) and self.lane_count(inst).is_some()
+            Opcode.ShuffleVector => self.shuffle_plan(inst).is_some()
+            Opcode.Call => self.lane_round(inst).is_some()
+            _ => false
+
+    # Can `inst` write an %xmm register that values are kept in?
+    fn clobbers_lanes(self: @FnLower, inst: @Inst) -> bool
+        if self.works_in_lanes(inst)
+            return false
+        match inst.op
+            Opcode.Call => not self.clobbers_int_ops(inst) and self.rotate_count(inst).is_none()
+            Opcode.Mul => self.ty_kind(self.value(self.operand(inst, 0)).ty) == TypeKind.Vector
+            _ => op_writes_xmm0(inst.op)
+
+    # The shared value index a Local `vid` names, when an %xmm register could
+    # hold it.
+    fn lane_index(self: @FnLower, vid: i64) -> Option<i64>
+        let v: IrValue = self.value(vid)
+        if v.kind != ValueKind.Local or not self.is_lanes(v.ty)
+            return None
+        self.index.get(sigil_name(v.text))
+
+    # The %xmm register `vid` is in for its whole range, if any.
+    fn lane_reg(self: @FnLower, vid: i64) -> Option<i64>
+        let x: i64 = self.lanes.get(self.lane_index(vid)?)
+        if x >= 0 then Some(x) else None
+
+    # The %xmm register `inst`'s result is assigned, if any.
+    fn lane_result(self: @FnLower, inst: @Inst) -> Option<i64>
+        if inst.name.len == 0
+            return None
+        let x: i64 = self.lanes.get(self.index.get(sigil_name(inst.name))?)
+        if x >= 0 then Some(x) else None
+
+    # Give %xmm registers to the vectors that only ever meet instructions that
+    # work in them. A Win64 function has none to give: its caller expects most
+    # of them back.
+    fn assign_lane_registers(self: @&FnLower, liveness: @Liveness)
+        var needs = LaneNeeds.new(self.shared.len)
+        if not self.win64
+            self.note_lane_values(@&needs)
+            if needs.any_fits()
+                for b in 0..self.f.nblocks
+                    self.note_lane_spans(@&needs, liveness, b)
+        self.lanes = needs.assign(@self.uses)
+
+    # Which values fit a register, and which pairs would best share one. A
+    # trap block's own values stay in slots.
+    fn note_lane_values(self: @FnLower, needs: @&LaneNeeds)
+        var in_slots = BitSet.new()
+        for b in 0..self.f.nblocks
+            let blk: Block = self.m.blocks.get(self.f.first_block + b)
+            let cold: bool = self.cold.get(b)
+            for k in 0..blk.count
+                let inst: Inst = self.m.insts.get(blk.first + k)
+                if cold or not self.works_in_lanes(@inst)
+                    for j in 0..inst.count
+                        match self.lane_index(self.operand(@inst, j))
+                            Some(v) => in_slots.insert(v)
+                            None => pass
+                    continue
+                match self.index.get(sigil_name(inst.name))
+                    Some(v) =>
+                        needs.fits.set(v, true)
+                        self.note_lane_pairs(needs, @inst, v)
+                    None => pass
+        for v in 0..needs.fits.len
+            if in_slots.contains(v)
+                needs.fits.set(v, false)
+
+    # `inst`'s result `v` with what a move would bring it from: every value a
+    # phi takes, or the operand the instruction overwrites.
+    fn note_lane_pairs(self: @FnLower, needs: @&LaneNeeds, inst: @Inst, v: i64)
+        if inst.op == Opcode.Phi
+            for p in 0..(inst.count / 2)
+                match self.lane_index(self.operand(inst, 2 * p))
+                    Some(from) => needs.pairs.push(LanePair { a: v, b: from })
+                    None => pass
+            return
+        for from in self.lane_reads(inst)
+            needs.pairs.push(LanePair { a: v, b: from })
+            if self.keeps_right(inst)
+                return
+
+    # The vectors `inst` reads, the one it overwrites first.
+    fn lane_reads(self: @FnLower, inst: @Inst) -> Vec<i64>
+        var reads = vec_new<i64>()
+        if inst.op == Opcode.Phi
+            return reads
+        match self.rotated_part(inst)
+            Some(part) =>
+                match self.lane_index(part.ptr)
+                    Some(v) => reads.push(v)
+                    None => pass
+                return reads
+            None => pass
+        for j in 0..inst.count
+            match self.lane_index(self.operand(inst, j))
+                Some(v) => reads.push(v)
+                None => pass
+        reads
+
+    # Where in block `b` each value is live, and each instruction that
+    # overwrites the registers. The right operand of a subtraction or an
+    # unpack is read after the result's register is written.
+    fn note_lane_spans(self: @FnLower, needs: @&LaneNeeds, liveness: @Liveness, b: i64)
+        let blk: Block = self.m.blocks.get(self.f.first_block + b)
+        let first: i64 = 2 * liveness.first.get(b)
+        var start = vec_new<i64>()
+        var end = vec_new<i64>()
+        for v in 0..needs.fits.len
+            let enters: bool = liveness.enters(b, v)
+            start.push(if enters then first else -1)
+            end.push(if enters then first else -1)
+        for k in 0..blk.count
+            let inst: Inst = self.m.insts.get(blk.first + k)
+            let at: i64 = first + 2 * k
+            if not self.cold.get(b) and self.clobbers_lanes(@inst)
+                needs.clobbers.push(at + 1)
+            let keeps_right: bool = self.keeps_right(@inst)
+            let reads: Vec<i64> = self.lane_reads(@inst)
+            for i in 0..reads.len
+                end.set(reads.get(i), if keeps_right and i > 0 then at + 1 else at)
+            match self.index.get(sigil_name(inst.name))
+                Some(v) =>
+                    # The edge into the block wrote its phis, all at once.
+                    let made: i64 = if inst.op == Opcode.Phi then first else at + 1
+                    start.set(v, made)
+                    end.set(v, made)
+                None => pass
+        for v in 0..needs.fits.len
+            if start.get(v) < 0 or not needs.fits.get(v)
+                continue
+            let last: i64 = if liveness.leaves(b, v) then first + 2 * int_max(blk.count, 1) - 1 else end.get(v)
+            needs.spans.push(LaneSpan { value: v, start: start.get(v), end: last })
+
+    # The shift an `or` of two rotates its value by, as fold_rotates left it.
+    fn rotated_part(self: @FnLower, inst: @Inst) -> Option<Fold>
+        if inst.op != Opcode.Or
+            return None
+        let name: StrView = self.local_name(self.operand(inst, 0))
+        if self.late_loads.contains(name) then None else self.folded.get(name)
+
+    # Is `vid` what %xmm0 was left holding?
+    fn is_in_xmm0(self: @FnLower, vid: i64) -> bool
+        let v: IrValue = self.value(vid)
+        match self.xmm0_has
+            Some(name) => v.kind == ValueKind.Local and sigil_name(v.text).eq(name)
+            None => false
+
+    # `vid` into %xmm `x`, from wherever it is.
+    fn load_lanes(self: @FnLower, g: @&Gen, x: i64, vid: i64) -> Result<(), Fail>
+        match self.lane_reg(vid)
+            Some(r) => return g.vmove(r, x)
+            None => pass
+        if self.is_in_xmm0(vid)
+            return g.vmove(XMM0, x)
+        let v: IrValue = self.value(vid)
+        if v.kind != ValueKind.Local
+            return g.vzero(x)
+        match self.slot_of(v.text)
+            Some(s) => g.vload(x, RBP, 0 - s.offset)
+            None => Err(fail_malformed(g.line, "use of an undefined value"))
+
+    # The register `vid` is in, or `temp` once it is loaded there.
+    fn lanes_in(self: @FnLower, g: @&Gen, vid: i64, temp: i64) -> Result<i64, Fail>
+        match self.lane_reg(vid)
+            Some(r) => return Ok(r)
+            None => pass
+        if self.is_in_xmm0(vid)
+            return Ok(XMM0)
+        self.load_lanes(g, temp, vid)?
+        Ok(temp)
+
+    # `inst`'s result was made in %xmm `x`: its own register, or %xmm0 on the
+    # way to its slot.
+    fn define_lanes(self: @&FnLower, g: @&Gen, inst: @Inst, x: i64) -> Result<(), Fail>
+        if self.lane_result(inst).is_some()
+            return Ok(())
+        self.store_vector_result_at(g, inst, x, 0)
+
+    # An op of two vectors, a shift of every lane by a constant, or the `or`
+    # of the two that make a rotate.
+    fn lower_lanes(self: @&FnLower, g: @&Gen, inst: @Inst, elem_bytes: i64) -> Result<(), Fail>
+        let into: i64 = self.lane_result(inst).unwrap_or(XMM0)
+        let a: i64 = self.operand(inst, 0)
+        match self.rotated_part(inst)
+            Some(part) =>
+                self.rotate_lanes(g, @part, elem_bytes, into)?
+                return self.define_lanes(g, inst, into)
+            None => pass
+        match lane_shift(inst.op, elem_bytes)
+            Some(name) =>
+                self.load_lanes(g, into, a)?
+                g.op2(name, OpSize.Unsized, g.imm(self.lane_count(inst).unwrap_or(0)), xmm_op(into))?
+                return self.define_lanes(g, inst, into)
+            None => pass
+        match self.lane_mnemonic(inst)
+            Some(name) => self.combine_lanes(g, name, a, self.operand(inst, 1), into)?
+            None => return Err(fail_named(inst.line, "vector instruction", opcode_name(inst.op)))
+        self.define_lanes(g, inst, into)
+
+    # `name b, a`, made in %xmm `into`. That is never the register of `b`
+    # unless the two may change places (lane_value).
+    fn combine_lanes(self: @&FnLower, g: @&Gen, name: StrView, a: i64, b: i64, into: i64) -> Result<(), Fail>
+        let swaps: bool = self.lane_reg(b).unwrap_or(-1) == into
+        let left: i64 = if swaps then b else a
+        let right: i64 = if swaps then a else b
+        # %xmm0 is about to be overwritten when it is where the result goes.
+        var from: i64 = XMM1
+        if self.late_loads.contains(self.local_name(right))
+            self.load_late(g, XMM1, right)?
+        else if into == XMM0 and self.lane_reg(right).is_none()
+            self.load_lanes(g, XMM1, right)?
+        else
+            from = self.lanes_in(g, right, XMM1)?
+        if self.late_loads.contains(self.local_name(left))
+            self.load_late(g, into, left)?
+        else
+            self.load_lanes(g, into, left)?
+        g.op2(name, OpSize.Unsized, xmm_op(from), xmm_op(into))
+
+    # The load `vid` names, made now, into %xmm `x`.
+    fn load_late(self: @&FnLower, g: @&Gen, x: i64, vid: i64) -> Result<(), Fail>
+        let at: Fold = match self.folded.get(self.local_name(vid))
+            Some(f) => f
+            None => return Err(fail_malformed(g.line, "a folded load without its address"))
+        let from: Address = match self.symbol_in(g, @at)?
+            Some(named) => named
+            None => self.sum_in(g, @at)?
+        g.vload_at(x, @from)
+
+    # The rotate `part` is half of. By half a lane of 32 bits it exchanges the
+    # lane's two words.
+    fn rotate_lanes(self: @FnLower, g: @&Gen, part: @Fold, elem_bytes: i64, into: i64) -> Result<(), Fail>
+        let bits: i64 = elem_bytes * 8
+        let left: i64 = if part.offset > 0 then part.offset else part.offset + bits
+        let x: i64 = self.lanes_in(g, part.ptr, XMM1)?
+        if bits == 32 and left == 16
+            g.op3("pshuflw", OpSize.Unsized, g.imm(SWAP_PAIRS), xmm_op(x), xmm_op(into))?
+            return g.op3("pshufhw", OpSize.Unsized, g.imm(SWAP_PAIRS), xmm_op(into), xmm_op(into))
+        g.vmove(x, XMM1)?
+        g.vmove(x, into)?
+        let up: StrView = lane_shift(Opcode.Shl, elem_bytes).unwrap_or("")
+        let down: StrView = lane_shift(Opcode.LShr, elem_bytes).unwrap_or("")
+        g.op2(up, OpSize.Unsized, g.imm(left), xmm_op(into))?
+        g.op2(down, OpSize.Unsized, g.imm(bits - left), xmm_op(XMM1))?
+        g.op2("por", OpSize.Unsized, xmm_op(XMM1), xmm_op(into))
+
+    fn lower_shuffle(self: @&FnLower, g: @&Gen, inst: @Inst, plan: @Shuffle) -> Result<(), Fail>
+        let into: i64 = self.lane_result(inst).unwrap_or(XMM0)
+        let a: i64 = self.operand(inst, 0)
+        let b: i64 = self.operand(inst, 1)
+        match *plan
+            Shuffle.Unpack(name) => self.combine_lanes(g, name, a, b, into)?
+            Shuffle.Permute(j, order) =>
+                let x: i64 = self.lanes_in(g, if j == 0 then a else b, XMM1)?
+                g.op3("pshufd", OpSize.Unsized, g.imm(order), xmm_op(x), xmm_op(into))?
+        self.define_lanes(g, inst, into)
+
     # ---------------------------------------------------- vector arithmetic
 
     # add/sub/and/or/xor and the 16-bit multiply: one real SSE2 mnemonic,
@@ -4314,6 +4753,8 @@ impl FnLower
         let t: Type = self.m.types.get(self.m.resolve(ty))
         let elem_bytes: i64 = type_size(self.m, t.elem)
         let n: i64 = t.width
+        if self.works_in_lanes(inst)
+            return self.lower_lanes(g, inst, elem_bytes)
         match inst.op
             Opcode.Add => self.lower_vector_simd_binary(g, inst, vector_add_sub_mnemonic(true, elem_bytes), n, elem_bytes)
             Opcode.Sub => self.lower_vector_simd_binary(g, inst, vector_add_sub_mnemonic(false, elem_bytes), n, elem_bytes)
@@ -4405,7 +4846,10 @@ impl FnLower
         g.op2("lea", OpSize.Quad, base, r64(RCX))?
         g.op2("add", OpSize.Quad, r64(RAX), r64(RCX))
 
-    fn lower_shuffle_vector(self: @FnLower, g: @&Gen, inst: @Inst) -> Result<(), Fail>
+    fn lower_shuffle_vector(self: @&FnLower, g: @&Gen, inst: @Inst) -> Result<(), Fail>
+        match self.shuffle_plan(inst)
+            Some(plan) => return self.lower_shuffle(g, inst, @plan)
+            None => pass
         let s: ValueSlot = match self.result_slot(inst)
             Some(s) => s
             None => return Ok(())
@@ -4786,6 +5230,12 @@ impl FnLower
     fn lower_intrinsic(self: @&FnLower, g: @&Gen, inst: @Inst, name: StrView) -> Result<(), Fail>
         match self.rotate_count(inst)
             Some(left) => return self.rotate_left(g, inst, self.operand(inst, 1), left)
+            None => pass
+        match self.lane_round(inst)
+            Some(round) =>
+                let into: i64 = self.lane_result(inst).unwrap_or(XMM0)
+                self.combine_lanes(g, round, self.operand(inst, 1), self.operand(inst, 2), into)?
+                return self.define_lanes(g, inst, into)
             None => pass
         var c = IntrinCall { name: name, bits: 0, same: false, imm: 0, imm_b: 0, has_imm_b: false, features: self.f.features }
         var ints: i64 = 0

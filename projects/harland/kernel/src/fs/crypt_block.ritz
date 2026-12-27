@@ -26,7 +26,7 @@
 #
 # AES-NI holds key and data in XMM registers the kernel does not save for
 # itself, so each XTS sector, and the key schedule, runs with interrupts
-# disabled (arch/x86_64/simd.ritz).
+# disabled (arch/x86_64/kernel_vectors.ritz).
 #
 # `sector_bytes` is the device's logical block size. Goliath uses 512-byte
 # sectors; a 4 KiB device works the same way, with 16 header sectors.
@@ -36,10 +36,10 @@ import ritzlib.endian { endian_write_u64_be }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
 import cryptosec.aes_xts { Aes256Xts }
-import cryptosec.chacha20 { ChaCha20Key }
+import cryptosec.chacha20 { ChaCha20Key, chacha20_xor_in }
 import cryptosec.crypto_error { CryptoError }
 import cryptosec.mem { mem_burn_stack }
-import io { interrupts_enabled, disable_interrupts, enable_interrupts }
+import arch.x86_64.kernel_vectors { KernelVectors }
 import syscall.errno { Errno }
 import goliath.block_store { BlockDevice }
 
@@ -93,14 +93,6 @@ enum Transfer
     Encrypt
     Decrypt
 
-# How an XTS transfer keeps the vector registers AES-NI uses to itself.
-pub enum SimdGuard
-    # Interrupts off across each sector: the kernel keeps no vector state of
-    # its own, so an IRQ mid-sector would run compiled code over it.
-    InterruptsOff
-    # IF left alone: a hosted test, where `cli` faults.
-    Hosted
-
 # An attached volume: the driver below, the scheduled key, and the geometry.
 # Only the key `cipher` names is scheduled; the other is never read.
 pub struct CryptDevice
@@ -108,7 +100,6 @@ pub struct CryptDevice
     cipher: SectorCipher
     key: ChaCha20Key
     xts: Aes256Xts
-    simd: SimdGuard
     volume_id: [4]u8
     sector_bytes: u32
     header_sectors: u64
@@ -122,7 +113,6 @@ impl CryptDevice
             cipher: SectorCipher.ChaCha20,
             key: ChaCha20Key { state: [0; 16] },
             xts: Aes256Xts { data_keys: [0; 240], tweak_keys: [0; 240] },
-            simd: SimdGuard.Hosted,
             volume_id: [0; 4],
             sector_bytes: CRYPT_SECTOR_512,
             header_sectors: 0,
@@ -175,16 +165,18 @@ impl CryptDevice
 
     fn chacha20_sector(self: @CryptDevice, lba: u64, sector: [u8]) -> bool
         let nonce: [12]u8 = self.sector_nonce(lba)
-        match self.key.xor_no_stack_burn(@nonce, 0, sector, sector)
+        var vectors = KernelVectors.new()
+        match chacha20_xor_in<KernelVectors>(@self.key, @nonce, 0, sector, sector, @&vectors)
             Ok(_) => true
             Err(_) => false
 
     fn xts_sector(self: @CryptDevice, lba: u64, sector: [u8], dir: Transfer) -> bool
-        let was_on: bool = simd_enter(self.simd)
+        var vectors = KernelVectors.new()
+        vectors.enter()
         let done: Result<(), CryptoError> = match dir
             Transfer.Encrypt => self.xts.encrypt_sector(lba, sector)
             Transfer.Decrypt => self.xts.decrypt_sector(lba, sector)
-        simd_leave(was_on)
+        vectors.leave()
         match done
             Ok(_) => true
             Err(_) => false
@@ -271,25 +263,10 @@ fn crypt_flush(dev: *u8) -> i32
     let f: fn(*u8) -> i32 = state.inner.flush
     f(state.inner.dev)
 
-# Interrupts off for an AES-NI sequence under `guard`; whether they were on,
-# for simd_leave.
-fn simd_enter(guard: SimdGuard) -> bool
-    match guard
-        SimdGuard.InterruptsOff =>
-            let was_on: bool = interrupts_enabled()
-            disable_interrupts()
-            was_on
-        SimdGuard.Hosted => false
-
-fn simd_leave(was_on: bool)
-    if was_on
-        enable_interrupts()
-
 # Attach `inner` as an encrypted volume. `cipher`, `key` and `volume_id`
 # (4 bytes) come from the header: ChaCha20 reads the first 32 key bytes, XTS
 # takes exactly 64 and needs AES-NI. `sector_bytes` is the device's logical
-# block size; `guard` is how XTS work keeps its vector registers, from the
-# key schedule on. Returns the payload capacity in sectors, and fills `state`
+# block size. Returns the payload capacity in sectors, and fills `state`
 # in place so the key never passes through a return slot, which a caller
 # that keeps the volume in a static cannot afford. On an error `state` is
 # untouched.
@@ -300,7 +277,6 @@ pub fn crypt_attach(
     key: [u8],
     volume_id: [u8],
     sector_bytes: u32,
-    guard: SimdGuard
 ) -> Result<u64, CryptError>
     let kind: SectorCipher = sector_cipher(cipher)?
     if sector_bytes != CRYPT_SECTOR_512 and sector_bytes != CRYPT_SECTOR_4096
@@ -318,14 +294,14 @@ pub fn crypt_attach(
         SectorCipher.Xts =>
             if key.len != XTS_KEY_BYTES
                 return Err(CryptError.BadKey)
-            let was_on: bool = simd_enter(guard)
+            var vectors = KernelVectors.new()
+            vectors.enter()
             let scheduled: Result<(), CryptoError> = state.xts.schedule(key)
-            simd_leave(was_on)
+            vectors.leave()
             match scheduled
                 Ok(_) => pass
                 Err(_) => return Err(CryptError.NoAesNi)
     state.cipher = kind
-    state.simd = guard
     state.inner = inner
     let id: [u8] = span_from_ptr<u8>(@state.volume_id[0], CRYPT_VOLUME_ID_BYTES)
     id.copy_from(volume_id)
@@ -407,7 +383,7 @@ fn block_is(got: [u8], want: [16]u8) -> bool
 # "fde-xts") and by the host suite: payload sector 255 written through the
 # crypt device lands one header past its number as IEEE 1619's ciphertext,
 # and reads back as the plaintext. False without AES-NI, where XTS refuses.
-pub fn crypt_xts_self_test(guard: SimdGuard) -> bool
+pub fn crypt_xts_self_test() -> bool
     var key: [64]u8 = XTS_VECTOR_KEY
     var volume: [4]u8 = [0; 4]
     let header_sectors: u64 = CRYPT_HEADER_BYTES / CRYPT_SECTOR_512 as u64
@@ -419,7 +395,7 @@ pub fn crypt_xts_self_test(guard: SimdGuard) -> bool
         flush: refuse_flush,
     }
     var state: CryptDevice = CryptDevice.unattached()
-    match crypt_attach(@state, inner, CIPHER_XTS, @key, @volume, CRYPT_SECTOR_512, guard)
+    match crypt_attach(@state, inner, CIPHER_XTS, @key, @volume, CRYPT_SECTOR_512)
         Ok(_) => pass
         Err(_) => return false
 
@@ -463,9 +439,8 @@ pub fn crypt_layout_self_test() -> bool
     }
 
     var state: CryptDevice = CryptDevice.unattached()
-    let hosted: SimdGuard = SimdGuard.Hosted
     let small: Result<u64, CryptError> = crypt_attach(
-        @state, inner, CIPHER_CHACHA20, @key, @volume, CRYPT_SECTOR_512, hosted)
+        @state, inner, CIPHER_CHACHA20, @key, @volume, CRYPT_SECTOR_512)
     match small
         Ok(capacity) =>
             if capacity != 44
@@ -483,7 +458,7 @@ pub fn crypt_layout_self_test() -> bool
 
     var big: CryptDevice = CryptDevice.unattached()
     let large: Result<u64, CryptError> = crypt_attach(
-        @big, inner, CIPHER_CHACHA20, @key, @volume, CRYPT_SECTOR_4096, hosted)
+        @big, inner, CIPHER_CHACHA20, @key, @volume, CRYPT_SECTOR_4096)
     match large
         Ok(capacity) =>
             capacity == 268
