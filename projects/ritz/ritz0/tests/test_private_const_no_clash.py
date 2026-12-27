@@ -77,6 +77,26 @@ def _run(compiler, tmp_path, names):
     return subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
 
 
+def _run_table(compiler, tmp_path, programs):
+    """Build and run each of `programs` (name -> (files, link order, exit
+    code)) in a directory of its own.  One case per compiler holds every
+    program (docs/TESTING.md, "What a ritz0 pytest case costs"); each that
+    fails is named with its compiler, and every one runs."""
+    failures = []
+    for name, (files, order, want) in programs.items():
+        where = tmp_path / name
+        where.mkdir()
+        _write(where, files)
+        try:
+            got = _run(compiler, where, order)
+        except AssertionError as err:
+            failures.append(f"{name} [{compiler}]: {err}")
+            continue
+        if got != want:
+            failures.append(f"{name} [{compiler}]: exit {got}, want {want}")
+    assert not failures, "\n\n".join(failures)
+
+
 def _k_module(fn, value):
     """A module whose `pub fn {fn}` reads through its own private `K`."""
     return (f"const K: i32 = {value}\n\n"
@@ -87,73 +107,6 @@ def _k_module(fn, value):
 MA = _k_module("fa", 3)
 MB = _k_module("fb", 4)
 MAIN_AB = "import ma\nimport mb\n\nfn main() -> i32\n    fa() * 10 + fb()\n"
-
-
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_two_imports_each_with_a_private_k(compiler, tmp_path):
-    """The acceptance case: each module's calls reach its own K."""
-    _write(tmp_path, {"ma": MA, "mb": MB, "t": MAIN_AB})
-    assert _run(compiler, tmp_path, ["ma", "mb", "t"]) == 34
-
-
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_importer_private_beside_an_imports_private(compiler, tmp_path):
-    """The compiled file's own private K is the one its body reads."""
-    _write(tmp_path, {
-        "ma": MA,
-        "t": "import ma\n\nconst K: i32 = 5\n\n"
-             "fn main() -> i32\n    fa() * 10 + K\n"})
-    assert _run(compiler, tmp_path, ["ma", "t"]) == 35
-
-
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_private_beside_an_unseen_pub_const(compiler, tmp_path):
-    """ma's private K and mb's `pub` one: t sees only mb's, ma only its own."""
-    _write(tmp_path, {
-        "ma": MA,
-        "mb": "pub const K: i32 = 4\n\npub fn fb() -> i32\n    K\n",
-        "t": "import ma\nimport mb\n\nfn main() -> i32\n"
-             "    fa() * 9 + fb() * 2 + K\n"})
-    assert _run(compiler, tmp_path, ["ma", "mb", "t"]) == 39
-
-
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_private_const_beside_a_pub_const_of_another_type(compiler, tmp_path):
-    """The netstack case: a private `K: i32` beside a `pub K: u8`."""
-    _write(tmp_path, {
-        "ma": MA,
-        "mb": "pub const K: u8 = 6\n\npub fn fb() -> i32\n    K as i32\n",
-        "t": "import ma\nimport mb\n\nfn main() -> i32\n"
-             "    fa() * 10 + (K as i32)\n"})
-    assert _run(compiler, tmp_path, ["ma", "mb", "t"]) == 36
-
-
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_generic_body_reads_its_own_files_private_const(compiler, tmp_path):
-    """A generic's body is its file's code wherever it is instantiated
-    (LANGUAGE_SPEC §15.2): `ma`'s instance emitted in t's object reads ma's
-    private K, not mb's `pub` K of the same name."""
-    _write(tmp_path, {
-        "ma": "const K: i32 = 3\n\n"
-              "pub fn fa<T>(x: T) -> i32\n    K\n",
-        "mb": "pub const K: i32 = 4\n\npub fn fb() -> i32\n    K\n",
-        "t": "import ma\nimport mb\n\nfn main() -> i32\n"
-             "    fa<i32>(1) * 10 + fb() + K\n"})
-    assert _run(compiler, tmp_path, ["ma", "mb", "t"]) == 38
-
-
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_nested_private_beside_its_importers_private(compiler, tmp_path):
-    """mb imports mc; both have a private K, and so does ma."""
-    _write(tmp_path, {
-        "ma": MA,
-        "mc": _k_module("fc", 1),
-        "mb": "import mc\n\nconst K: i32 = 2\n\n"
-              "pub fn fb() -> i32\n    fc() * 10 + K\n",
-        "t": MAIN_AB})
-    # fa = 3, fb = fc * 10 + 2 = 12
-    assert _run(compiler, tmp_path, ["ma", "mc", "mb", "t"]) == 42
-
 
 
 # A private f64 PI in one import beside a `pub` f32 PI in the other: the f32
@@ -170,17 +123,10 @@ PI_READER = ("\nfn main() -> i32\n"
              "    if not (1.5 < PI)\n        return 3\n"
              "    if (half_turn() * 1000.0) as i64 != 3141\n        return 4\n"
              "    0\n")
-
-
-@pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("imports", [
-    "import trig { half_turn }\nimport angle { PI }\n",
-    "import angle { PI }\nimport trig { half_turn }\n",
-], ids=["private_first", "pub_first"])
-def test_private_f64_beside_a_pub_f32_of_its_name(compiler, imports, tmp_path):
-    _write(tmp_path, {"trig": TRIG, "angle": ANGLE, "t": imports + PI_READER})
-    assert _run(compiler, tmp_path, ["trig", "angle", "t"]) == 0
-
+PI_IMPORTS = {
+    "private_first": "import trig { half_turn }\nimport angle { PI }\n",
+    "pub_first": "import angle { PI }\nimport trig { half_turn }\n",
+}
 
 # The same clash where Sema judges the const on its own: a bool condition and
 # an integer narrowed into a `u8` slot.  `hid` has the private const, `seen` the `pub` one the
@@ -195,15 +141,69 @@ CLASHES = {
 }
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("hid_first", [True, False], ids=["private_first", "pub_first"])
-@pytest.mark.parametrize("kind", sorted(CLASHES))
-def test_private_const_beside_a_pub_const_by_kind(compiler, hid_first, kind, tmp_path):
+def _clash(kind, hid_first):
     hid, seen, body = CLASHES[kind]
     hid_import, seen_import = "import hid { hid_k }\n", "import seen { K }\n"
     imports = hid_import + seen_import if hid_first else seen_import + hid_import
-    _write(tmp_path, {
-        "hid": hid + "\npub fn hid_k() -> i32\n    1\n",
-        "seen": seen,
-        "t": imports + "\nfn main() -> i32\n" + body})
-    assert _run(compiler, tmp_path, ["hid", "seen", "t"]) == 0
+    return ({"hid": hid + "\npub fn hid_k() -> i32\n    1\n",
+             "seen": seen,
+             "t": imports + "\nfn main() -> i32\n" + body},
+            ["hid", "seen", "t"], 0)
+
+
+# name -> (files, link order, exit code).
+PROGRAMS = {
+    # The acceptance case: each module's calls reach its own K.
+    "two_imports_each_with_a_private_k": (
+        {"ma": MA, "mb": MB, "t": MAIN_AB}, ["ma", "mb", "t"], 34),
+    # The compiled file's own private K is the one its body reads.
+    "importer_private_beside_an_imports_private": (
+        {"ma": MA,
+         "t": "import ma\n\nconst K: i32 = 5\n\n"
+              "fn main() -> i32\n    fa() * 10 + K\n"},
+        ["ma", "t"], 35),
+    # ma's private K and mb's `pub` one: t sees only mb's, ma only its own.
+    "private_beside_an_unseen_pub_const": (
+        {"ma": MA,
+         "mb": "pub const K: i32 = 4\n\npub fn fb() -> i32\n    K\n",
+         "t": "import ma\nimport mb\n\nfn main() -> i32\n"
+              "    fa() * 9 + fb() * 2 + K\n"},
+        ["ma", "mb", "t"], 39),
+    # The netstack case: a private `K: i32` beside a `pub K: u8`.
+    "private_const_beside_a_pub_const_of_another_type": (
+        {"ma": MA,
+         "mb": "pub const K: u8 = 6\n\npub fn fb() -> i32\n    K as i32\n",
+         "t": "import ma\nimport mb\n\nfn main() -> i32\n"
+              "    fa() * 10 + (K as i32)\n"},
+        ["ma", "mb", "t"], 36),
+    # A generic's body is its file's code wherever it is instantiated
+    # (LANGUAGE_SPEC §15.2): `ma`'s instance emitted in t's object reads ma's
+    # private K, not mb's `pub` K of the same name.
+    "a_generic_body_reads_its_own_files_private_const": (
+        {"ma": "const K: i32 = 3\n\n"
+               "pub fn fa<T>(x: T) -> i32\n    K\n",
+         "mb": "pub const K: i32 = 4\n\npub fn fb() -> i32\n    K\n",
+         "t": "import ma\nimport mb\n\nfn main() -> i32\n"
+              "    fa<i32>(1) * 10 + fb() + K\n"},
+        ["ma", "mb", "t"], 38),
+    # mb imports mc; both have a private K, and so does ma.  fa = 3,
+    # fb = fc * 10 + 2 = 12.
+    "nested_private_beside_its_importers_private": (
+        {"ma": MA,
+         "mc": _k_module("fc", 1),
+         "mb": "import mc\n\nconst K: i32 = 2\n\n"
+               "pub fn fb() -> i32\n    fc() * 10 + K\n",
+         "t": MAIN_AB},
+        ["ma", "mc", "mb", "t"], 42),
+    **{f"private_f64_beside_a_pub_f32_{order}": (
+        {"trig": TRIG, "angle": ANGLE, "t": imports + PI_READER},
+        ["trig", "angle", "t"], 0) for order, imports in PI_IMPORTS.items()},
+    **{f"private_{kind}_const_beside_a_pub_one_{order}": _clash(kind, hid_first)
+       for kind in sorted(CLASHES)
+       for order, hid_first in (("private_first", True), ("pub_first", False))},
+}
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_each_module_reads_its_own_k(compiler, tmp_path):
+    _run_table(compiler, tmp_path, PROGRAMS)

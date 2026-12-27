@@ -18,7 +18,7 @@ On all three compilers, each file compiled to its own object, linked and run.
 
 import pytest
 
-from test_private_const_no_clash import COMPILERS, _run, _write
+from test_private_const_no_clash import COMPILERS, _run_table
 
 pytestmark = pytest.mark.integration
 
@@ -70,16 +70,17 @@ pub fn main() -> i32
 """
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_an_imports_private_span_beside_span_t(compiler, tmp_path):
-    """The ticket's case: heights' private Span, the importer's Span<T>."""
-    _write(tmp_path, {"heights": HEIGHTS, "t": IMPORTER})
-    assert _run(compiler, tmp_path, ["heights", "t"]) == 23
+# name -> (files, link order, exit code).
+PROGRAMS = {
+    # The ticket's case: heights' private Span, the importer's Span<T>.
+    "an_imports_private_span_beside_span_t": (
+        {"heights": HEIGHTS, "t": IMPORTER}, ["heights", "t"], 23),
+    # `Span` written in the file is its own; `[i32]` is the built-in.
+    "a_files_own_private_span_beside_its_slices": (
+        {"t": OWN_BESIDE_SLICE}, ["t"], 13),
+}
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_files_own_private_span_beside_its_slices(compiler, tmp_path):
-    """`Span` written in the file is its own; `[i32]` is the built-in."""
-    _write(tmp_path, {"t": OWN_BESIDE_SLICE})
-    assert _run(compiler, tmp_path, ["t"]) == 13
-
+def test_a_private_span_beside_the_builtin(compiler, tmp_path):
+    _run_table(compiler, tmp_path, PROGRAMS)
