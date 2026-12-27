@@ -850,18 +850,23 @@ print-alpine-file: $(ALPINE_MINIROOTFS)
 $(SHELL_BOOT): MODE = shell
 $(PRISM_BOOT): MODE = prism
 $(UNLOCK_BOOT): MODE = unlock
-$(SHELL_BOOT) $(PRISM_BOOT) $(UNLOCK_BOOT): kernel $(SYSTEM_POOL) $(BOOT_TAR) FORCE
+# $(1): the root pool, $(2): the boot initramfs.
+define BOOT_VOLUME
 	@mkdir -p $@/EFI/BOOT $@/harland
 	ln -sfr $(BOOTLOADER) $@/EFI/BOOT/BOOTX64.EFI
 	ln -sfr $(KERNEL_ELF) $@/harland/kernel.elf
-	ln -sfr $(BOOT_TAR) $@/harland/initramfs.tar
-	ln -sfr $(SYSTEM_POOL) $@.goliath
+	ln -sfr $(2) $@/harland/initramfs.tar
+	ln -sfr $(1) $@.goliath
 	$(ROOT_POOL) cmdline $@.goliath '$(CMDLINE_$(MODE))' > $@/harland/cmdline
 	printf '@echo -off\nFS0:\\EFI\\BOOT\\BOOTX64.EFI\n' > $@/startup.nsh
 	$(if $(filter prism,$(MODE)),ln -sfr $(BOOT_SPLASH_DIR)/splash-*.xrgb $@/harland/)
 	python3 $(HARLAND_DIR)/inventory/esp_image.py build $@.img.new --no-readme --label HARLAND --dir $@
 	mv -f $@.img.new $@.img
 	@echo "boot volume $@.img: $$(cat $@/harland/cmdline)"
+endef
+
+$(SHELL_BOOT) $(PRISM_BOOT) $(UNLOCK_BOOT): kernel $(SYSTEM_POOL) $(BOOT_TAR) FORCE
+	$(call BOOT_VOLUME,$(SYSTEM_POOL),$(BOOT_TAR))
 
 # Only prism's volume has the splash (linked above): the shell boots to the
 # console as it always has, over the loader's gradient.
@@ -874,6 +879,102 @@ shell-image: $(SHELL_BOOT) $(SHELL_STORAGE)
 prism-image: $(PRISM_BOOT)
 
 unlock-image: $(UNLOCK_BOOT)
+
+# ============================================================================
+# The builder image (docs/DISTRIBUTION.md section 5.5)
+# ============================================================================
+
+# The thin image: the base tier's programs (`[indium] tier = "base"`), the
+# link inputs a guest build reads, the monorepo at /src/rz and a login. Only
+# what it holds is compiled: the base packages' base bins, the kernel and the
+# loader, and goliath2, all side by side in one pool. It shares no file with
+# the full image but the kernel, so `make builder-image` never builds
+# initramfs-bin. CMDLINE_builder boots the console login; '-- mode=shell'
+# and '-- mode=prism-v2' boot the same image.
+BUILDER_BIN = $(BUILD_DIR)/builder-bin
+BUILDER_TEST = $(BUILD_DIR)/builder-test
+BUILDER_TAR = $(BUILD_DIR)/builder-initramfs.tar
+BUILDER_POOL = $(BUILD_DIR)/builder.goliath
+BUILDER_BOOT_TAR = $(BUILD_DIR)/builder-boot-initramfs.tar
+BUILDER_BOOT = $(BOOT_VOLUMES)/builder
+BUILDER_STORAGE ?= $(BUILD_DIR)/builder-storage.qcow2
+BUILDER_STORAGE_SIZE ?= 2G
+BUILDER_RAM ?= 2G
+CMDLINE_builder ?= -- mode=login
+# authd's account store with the default account, password SSH_USER_PASSWORD,
+# made once by its hosted adduser and kept.
+BUILDER_AUTH = $(BUILD_DIR)/builder-authd
+BUILDER_ADDUSER = $(REPO_ROOT)/projects/authd/build/debug/adduser
+BUILDER_FILES = \
+	--file $(RUNTIME_SHIM):/lib/ritz_start.o \
+	--file $(LINKER_PIE):/lib/linker_pie.ld \
+	--file $(SPLASH_XRGB):/share/indium/indium.xrgb \
+	--file $(INDIUM_ASSETS)/indium-wallpaper.png:/share/indium/indium-wallpaper.png \
+	--dir $(BUILDER_AUTH):/etc/authd \
+	--layer $(SRC_LAYER_TAR)
+
+.PHONY: builder-bin builder-kernel builder-image builder print-builder-qemu
+
+builder-bin: compiler
+	COMPILER=$(COMPILER) python3 ./tools/indium_build.py stage --tier base \
+		--with harland --with goliath:goliath2 $(BUILDER_BIN) $(BUILDER_TEST)
+
+# The pool built the kernel: harland's make only copies and checks it.
+builder-kernel: builder-bin $(INDIUM_VERSION_FILE)
+	$(MAKE) -C $(HARLAND_DIR) kernel COMPILER=$(COMPILER)
+	python3 ./tools/indium_version.py stamp-kernel $(HARLAND_KERNEL) $(KERNEL_ELF)
+
+$(BUILDER_AUTH)/accounts: | builder-bin
+	COMPILER=$(COMPILER) python3 ./tools/indium_build.py host authd adduser
+	mkdir -p $(@D)
+	printf '%s\n' "$(SSH_USER_PASSWORD)" | "$(BUILDER_ADDUSER)" --store $(@D) $(SSH_USER) >/dev/null
+
+$(BUILDER_TAR): builder-bin $(BUILDER_AUTH)/accounts $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_VERSION_FILE) $(wildcard services/*.toml)
+	@test -f $(RUNTIME_SHIM) || { echo "error: $(RUNTIME_SHIM) was not built by the stager" >&2; exit 1; }
+	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
+	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
+	@$(PHASE) "=== Packing the builder image: $@ ==="
+	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(BUILDER_BIN) $(BUILDER_FILES) --output $@.new
+	python3 ./tools/indium_build.py contents $@.new $(BUILDER_FILES)
+	python3 ./tools/indium_build.py size $@.new
+	@if cmp -s $@.new $@; then rm -f $@.new; echo "builder image unchanged: $@"; else mv -f $@.new $@; fi
+
+$(BUILDER_POOL): $(BUILDER_TAR) FORCE
+	@$(PHASE) "=== The builder's root pool: $@ ==="
+	$(ROOT_POOL) pack --goliath2 $(GOLIATH2) $(BUILDER_TAR) $@
+
+$(BUILDER_BOOT_TAR): builder-bin FORCE
+	@mkdir -p $(@D)
+	$(ROOT_POOL) rescue --shell $(BUILDER_BIN)/rzsh.elf $@
+
+$(BUILDER_BOOT): MODE = builder
+$(BUILDER_BOOT): builder-kernel $(BUILDER_POOL) $(BUILDER_BOOT_TAR) FORCE
+	$(call BOOT_VOLUME,$(BUILDER_POOL),$(BUILDER_BOOT_TAR))
+
+$(BUILDER_STORAGE): STORAGE_SIZE = $(BUILDER_STORAGE_SIZE)
+$(BUILDER_STORAGE):
+	@mkdir -p "$(@D)"
+	qemu-img create -f qcow2 "$@" $(STORAGE_SIZE)
+
+builder-image: $(BUILDER_BOOT) $(BUILDER_STORAGE)
+
+BUILDER_QEMU = $(QEMU) $(QEMU_ACCEL) -smp 4 -m $(BUILDER_RAM) $(QEMU_MACHINE) $(QEMU_IOMMU) \
+	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
+	$(call volume_disks,$(BUILDER_BOOT)) \
+	-drive file=$(BUILDER_STORAGE),format=qcow2,if=none,id=storage \
+	-device virtio-blk-pci,drive=storage \
+	-device $(NET_DEV) \
+	-netdev $(NETDEV)
+
+# Boot it to the console login on this terminal (Ctrl-A x quits QEMU).
+builder: builder-image $(LIBSLIRP_SO)
+	@if [ -z "$(OVMF_CODE)" ]; then echo "ERROR: OVMF not found. Install ovmf package."; exit 1; fi
+	$(BUILDER_QEMU) $(SERIAL_MON) -display none -no-reboot
+
+# The builder's machine, one word per line: tools/test_builder_boot.sh boots
+# it, BUILDER_STORAGE being its own copy of the disk.
+print-builder-qemu:
+	@for a in $(BUILDER_QEMU); do echo "$$a"; done
 
 # `make fde`: the encrypted data volume, with the passphrase supplied out of
 # band. FDE_PASSPHRASE_FILE must name a file outside git; tools/fde_image.py
@@ -1219,6 +1320,8 @@ help:
 	@echo "  shell-image - Build the image, the shell's boot volume (-- mode=shell) and its Goliath disk"
 	@echo "  prism-image - Build the image and Prism's boot volume (-- mode=prism)"
 	@echo "  unlock-image - Build the image and the FDE boot order's volume (-- mode=unlock)"
+	@echo "  builder-image - Build the thin builder image: the base tier's programs, the toolchain and /src/rz, booting to the login (-- mode=login)"
+	@echo "  builder     - Boot the builder image to the console login on this terminal"
 	@echo "  fde         - Build the encrypted data volume (FDE_PASSPHRASE_FILE=... outside git)"
 	@echo "  fde-test    - Build the deterministic known-key test data volume (key under build/)"
 	@echo "  ec2-disk    - Create EC2-compatible UEFI disk (GPT + ESP), rootless"

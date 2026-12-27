@@ -130,9 +130,13 @@ def test_indium_disks_carry_the_initramfs_on_the_esp():
     # an absolute path, which a `$(BOOT_VOLUMES)/%` pattern never matches.
     volume = _recipe(text, "$(SHELL_BOOT)")
     assert volume == _recipe(text, "$(PRISM_BOOT)")
-    assert "ln -sfr $(BOOT_TAR) $@/harland/initramfs.tar" in volume
-    assert "ln -sfr $(SYSTEM_POOL) $@.goliath" in volume
-    assert "$(ROOT_POOL) cmdline $@.goliath '$(CMDLINE_$(MODE))' > $@/harland/cmdline" in volume
+    # The recipe is BOOT_VOLUME's, called with the pool ($(1)) and the
+    # rescue tar ($(2)): the builder image's volume calls it with its own.
+    assert "$(call BOOT_VOLUME,$(SYSTEM_POOL),$(BOOT_TAR))" in volume
+    define = text.split("define BOOT_VOLUME\n", 1)[1].split("\nendef", 1)[0]
+    assert "ln -sfr $(2) $@/harland/initramfs.tar" in define
+    assert "ln -sfr $(1) $@.goliath" in define
+    assert "$(ROOT_POOL) cmdline $@.goliath '$(CMDLINE_$(MODE))' > $@/harland/cmdline" in define
     assert "$(SHELL_BOOT): MODE = shell" in text and "$(PRISM_BOOT): MODE = prism" in text
     ec2 = _recipe(text, "$(EC2_DISK)")
     # The EC2 disk is built by tools/mkec2disk.py, which writes

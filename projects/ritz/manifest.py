@@ -302,6 +302,13 @@ PACKAGE_SCHEMA = Table(
                             "reason": Value(STRING, "Why a `ship = false` "
                                             "binary is not packaged.",
                                             (f"{INDIUM}::plan_package",)),
+                            "tier": Value(STRING, "`base`: in the builder "
+                                          "image (`make builder-image`), the "
+                                          "thin image of "
+                                          "projects/indium/docs/DISTRIBUTION.md "
+                                          "section 5.5. Without it, the "
+                                          "package's `[indium] tier`.",
+                                          (f"{INDIUM}::plan_package",)),
                         }, read_by=(f"{INDIUM}::bin_rule",)),
                         "flags": Table("Code generation.", {
                             "code-model": Value(STRING, "LLVM code model "
@@ -346,6 +353,11 @@ PACKAGE_SCHEMA = Table(
                                   "ritz1, so an image built with ritz0 "
                                   "builds it with ritz1.",
                                   (f"{INDIUM}::package_rule",)),
+                "tier": Value(STRING, "`base`: in the builder image "
+                              "(`make builder-image`), the thin image of "
+                              "projects/indium/docs/DISTRIBUTION.md section "
+                              "5.5.",
+                              (f"{INDIUM}::package_tier",)),
             },
             read_by=(f"{INDIUM}::package_rule", f"{INDIUM}::workspace_packages")),
         "test": Table(

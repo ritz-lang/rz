@@ -19,15 +19,24 @@ beside the binary in its own ritz.toml:
   ship = false              not packaged; `reason` is then required
   reason = "why"
 
+  tier = "base"             at either level: in the builder image too
+                            (`make builder-image`, docs/DISTRIBUTION.md
+                            section 5.5), the thin image whose every
+                            program is a base one. `base` is the one tier,
+                            and a base program is in /bin
+
 The scan covers every package the workspace rz.toml's `members` match. A
 package under `[workspace.exclude]` is scanned only if it has an `[indium]`
 table. Two units resolving to one path, an image path outside /bin and
 /test, or `ship = false` without a reason is a plan error: nothing is built
 or staged.
 
-  indium_build.py plan [--json]   the plan: `PATH PACKAGE BIN` per image path
-  indium_build.py packages        each package the plan builds, one per line
-  indium_build.py stage [--no-build] [--check-compiler NAME] <bin-dir> <test-dir>
+  indium_build.py plan [--json] [--tier base]
+                                  the plan: `PATH PACKAGE BIN` per image path
+  indium_build.py packages [--tier base]
+                                  each package the plan builds, one per line
+  indium_build.py stage [--tier base] [--no-build] [--check-compiler NAME]
+                    [--with PACKAGE[:BIN,...]]... <bin-dir> <test-dir>
                                   build every planned package's Harland
                                   bins with `rz build --target-os harland`,
                                   then copy each planned ELF (and its build
@@ -35,16 +44,21 @@ or staged.
                                   <test-dir> (/test); both are emptied first.
                                   A /bin ELF is staged without its symbol
                                   and line tables (elf_strip.py); the whole
-                                  file stays in PACKAGE/build/debug
-  indium_build.py stage --build-only [--with PACKAGE]...
-                                  build, stage nothing; each --with PACKAGE is
-                                  built too, whole: its hosted bins as well
+                                  file stays in PACKAGE/build/debug. Each
+                                  --with PACKAGE is built too, whole: its
+                                  hosted bins as well, and none of it staged;
+                                  --with PACKAGE:BIN,... builds only those bins
+  indium_build.py stage --build-only [--tier base] [--with PACKAGE[:BIN,...]]...
+                                  build, stage nothing
   indium_build.py host PACKAGE BIN
                                   build one hosted bin, a program the image's
                                   recipe runs on this machine, at
                                   PACKAGE/build/debug/BIN, with the compiler
                                   `stage` builds PACKAGE with
 
+  --tier base      only the base tier: its plan, and builds that compile
+                   no other bin (a package with other Harland bins is
+                   built with `--bin` and its base ones)
   --no-build       stage what is already built; a package with nothing
                    built is skipped with a note instead of failing
   --check-compiler NAME
@@ -145,6 +159,8 @@ IMAGE_DIRS = (BIN_DIR, TEST_DIR)
 # given a staged fixture by its path (harland tools/test_prof_boot.sh,
 # doom and prism tools/profile_*.sh, tools/rdb_smoke.sh).
 STRIPPED_DIRS = (BIN_DIR,)
+# The builder image's tier: the one value `tier` takes.
+BASE_TIER = "base"
 PIN_COMPILER = "ritz1"
 PIN_MAKE_TARGET = "ritz1-bootstrap"
 # A package's directories that its build compiles nothing from.
@@ -165,6 +181,7 @@ class Unit:
     bin: str                # the [[bin]] name; the ELF is build/debug/<bin>.elf
     path: str               # /bin/NAME or /test/NAME
     aliases: tuple[str, ...] = ()   # more image paths, beside `path`
+    tier: str = ""                  # BASE_TIER, or "" for the full image only
 
     def paths(self) -> tuple[str, ...]:
         return (self.path, *self.aliases)
@@ -183,6 +200,7 @@ class Package:
     """A package the plan builds, and its `[indium] compiler` pin."""
     name: str
     compiler: str
+    bins: tuple[str, ...] = ()      # the [[bin]]s to build; () is every Harland one
 
 
 @dataclass(frozen=True)
@@ -193,6 +211,20 @@ class Plan:
 
     def by_path(self) -> dict[str, Unit]:
         return {p: u for u in self.units for p in u.paths()}
+
+    def for_tier(self, tier: str) -> Plan:
+        """The plan of `tier`'s units alone. A package that has a Harland bin
+        outside it names the bins to build, so the others never compile."""
+        units = tuple(u for u in self.units if u.tier == tier)
+        packages = []
+        for p in self.packages:
+            mine = tuple(dict.fromkeys(u.bin for u in units if u.package == p.name))
+            if not mine:
+                continue
+            every = {u.bin for u in self.units if u.package == p.name} | {
+                s.bin for s in self.skipped if s.package == p.name}
+            packages.append(Package(p.name, p.compiler, () if every == set(mine) else mine))
+        return Plan(tuple(packages), units, ())
 
 
 def default_workspace() -> Path:
@@ -296,6 +328,16 @@ def package_rule(config: dict) -> tuple[str, str]:
     return table.get("dir", BIN_DIR), table.get("compiler", "")
 
 
+def package_tier(config: dict) -> str:
+    """The package's `[indium] tier`, "" when it has none."""
+    return config.get("indium", {}).get("tier", "")
+
+
+def _check_tier(where: str, tier: str, problems: list[str]) -> None:
+    if tier not in ("", BASE_TIER):
+        problems.append(f"{where}tier = '{tier}': the one tier is '{BASE_TIER}'")
+
+
 def bin_rule(entry: dict) -> dict:
     """A bin's `[bin.NAME.indium]` table, `{}` when it has none."""
     own = entry.get(entry.get("name", ""), {})
@@ -336,7 +378,12 @@ def plan_package(name: str, config: dict, problems: list[str]
         aliases = tuple(f"{image_dir}/{a}" for a in rule.get("aliases", []))
         for p in (path, *aliases):
             _check_path(where, p, problems)
-        units.append(Unit(name, bin_name, path, aliases))
+        tier = rule.get("tier", package_tier(config))
+        _check_tier(f"{where}: ", tier, problems)
+        if tier == BASE_TIER and image_dir != BIN_DIR:
+            problems.append(f"{where}: {path} is a test fixture: the builder image has no "
+                            f"{TEST_DIR}")
+        units.append(Unit(name, bin_name, path, aliases, tier))
     return units, skipped
 
 
@@ -353,6 +400,7 @@ def make_plan(root: Path) -> Plan:
         if compiler not in ("", PIN_COMPILER):
             problems.append(f"{name}: [indium] compiler = '{compiler}': only "
                             f"'{PIN_COMPILER}' can be pinned")
+        _check_tier(f"{name}: [indium] ", package_tier(config), problems)
         pkg_units, pkg_skipped = plan_package(name, config, problems)
         if pkg_units:
             packages.append(Package(name, compiler))
@@ -374,7 +422,7 @@ def plan_json(plan: Plan) -> str:
     return json.dumps({
         "packages": [{"name": p.name, "compiler": p.compiler} for p in plan.packages],
         "units": [{"package": u.package, "bin": u.bin, "path": u.path,
-                   "aliases": list(u.aliases)} for u in plan.units],
+                   "aliases": list(u.aliases), "tier": u.tier} for u in plan.units],
         "skipped": [{"package": s.package, "bin": s.bin, "reason": s.reason}
                     for s in plan.skipped],
     }, indent=1)
@@ -440,6 +488,14 @@ class Stager:
         return (self.rz(), "build", pkg.name,
                 *(["--compiler", compiler] if compiler else []), *select)
 
+    def whole_select(self, pkg: Package) -> list[str]:
+        """The options that build every target of `pkg`, or only its named bins."""
+        return ["--bin", ",".join(pkg.bins)] if pkg.bins else []
+
+    def harland_select(self, pkg: Package) -> list[str]:
+        """The options that build `pkg`'s planned Harland bins and no other."""
+        return ["--target-os", TARGET_OS, *(["--bin", ",".join(pkg.bins)] if pkg.bins else [])]
+
     def verdict(self, name: str, rc: int) -> int:
         """This tool's status for a build of `name` that exited `rc`; a
         failure is reported."""
@@ -463,11 +519,13 @@ class Stager:
                 return self.verdict(f"rz and {compiler or 'its compiler'}", rc)
         return 0
 
-    def build_all(self, extra: tuple[str, ...] = ()) -> int:
-        """Build every planned package's Harland bins, and `extra` whole."""
+    def build_all(self, extra: dict[str, tuple[str, ...]] | None = None) -> int:
+        """Build every planned package's Harland bins, and each package
+        `extra` names: whole, or only the bins it maps to."""
+        extra = extra or {}
         planned = tuple(p for p in self.plan.packages if p.name not in extra)
         pins = {p.name: p.compiler for p in self.plan.packages}
-        whole = tuple(Package(name, pins.get(name, "")) for name in extra)
+        whole = tuple(Package(name, pins.get(name, ""), bins) for name, bins in extra.items())
         packages = whole + planned
         names = [p.name for p in packages]
         needs = build_needs(self.root, names)
@@ -480,7 +538,8 @@ class Stager:
         waits = {n: frozenset(d for d in needs[n] if not way[n][0] and way[d] == way[n])
                  for n in names}
         tasks = [package_pool.Task(
-            p.name, self.build_command(p, [] if p in whole else ["--target-os", TARGET_OS]),
+            p.name, self.build_command(p, self.whole_select(p) if p in whole
+                                       else self.harland_select(p)),
             waits[p.name], source_bytes(_package_dir(self.root, p.name))) for p in packages]
         rcs: dict[str, int] = {}
 
@@ -577,9 +636,10 @@ def stage_one(src: Path, dest: Path, want: str, strip: bool = False) -> bool:
     return True
 
 
-USAGE = ("usage: indium_build.py plan [--json] | packages | "
-         "stage [--no-build] [--check-compiler NAME] <bin-dir> <test-dir> | "
-         "stage --build-only [--with PACKAGE]... | host PACKAGE BIN | size TAR | "
+USAGE = ("usage: indium_build.py plan [--json] [--tier base] | packages [--tier base] | "
+         "stage [--tier base] [--no-build] [--check-compiler NAME] [--with PACKAGE[:BIN,...]]... "
+         "<bin-dir> <test-dir> | "
+         "stage --build-only [--tier base] [--with PACKAGE[:BIN,...]]... | host PACKAGE BIN | size TAR | "
          "contents TAR [mkinitramfs.py option]... | release check | release pack ...")
 
 
@@ -590,7 +650,7 @@ def usage() -> int:
 
 def cmd_stage(plan: Plan, root: Path, args: list[str]) -> int:
     build, build_only, check, dirs = True, False, "", []
-    extra: list[str] = []
+    extra: dict[str, tuple[str, ...]] = {}
     it = iter(args)
     for a in it:
         if a == "--no-build":
@@ -598,9 +658,10 @@ def cmd_stage(plan: Plan, root: Path, args: list[str]) -> int:
         elif a == "--build-only":
             build_only = True
         elif a == "--with":
-            extra.append(next(it, ""))
-            if not extra[-1]:
+            name, colon, bins = next(it, "").partition(":")
+            if not name or (colon and not bins):
                 return usage()
+            extra[name] = tuple(bins.split(",")) if bins else ()
         elif a == "--check-compiler":
             check = next(it, "")
             if not check:
@@ -612,14 +673,14 @@ def cmd_stage(plan: Plan, root: Path, args: list[str]) -> int:
     if build_only:
         if dirs or not build or check:
             return usage()
-    elif len(dirs) != 2 or extra:
+    elif len(dirs) != 2:
         return usage()
     elif dirs[0] == dirs[1]:
         print(f"FAIL: <bin-dir> and <test-dir> are the same: {dirs[0]}", file=sys.stderr)
         return EXIT_USAGE
     stager = Stager(plan, root, dict(os.environ), build, check)
     if build:
-        rc = stager.build_all(tuple(dict.fromkeys(extra)))
+        rc = stager.build_all(extra)
         if rc != 0 or build_only:
             return rc
     for d in dirs:
@@ -1081,6 +1142,12 @@ def main(argv: list[str]) -> int:
         print(f"FAIL: the Indium plan:\n{e}", file=sys.stderr)
         return EXIT_FAIL
     cmd, rest = argv[0], argv[1:]
+    if cmd in ("plan", "packages", "stage") and "--tier" in rest:
+        at = rest.index("--tier")
+        if rest[at + 1:at + 2] != [BASE_TIER]:
+            return usage()
+        rest = rest[:at] + rest[at + 2:]
+        plan = plan.for_tier(BASE_TIER)
     if cmd == "plan" and rest in ([], ["--json"]):
         if rest:
             print(plan_json(plan))

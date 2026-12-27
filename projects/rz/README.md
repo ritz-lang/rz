@@ -330,6 +330,7 @@ Options:
     --release                   Build with release profile
     --no-cache                  build: rebuild every target
     --target-os OS              build: only the [[bin]]s for OS (linux, harland)
+    --bin LIST                  build: only the [[bin]]s LIST names (a,b)
     --image-root DIR            build: as the guest does, with DIR's tools
     --help, -h                  Show this help message
     --version, -V               Show version information

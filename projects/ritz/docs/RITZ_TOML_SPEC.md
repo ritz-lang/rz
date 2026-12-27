@@ -154,6 +154,7 @@ How a Harland binary ships in the Indium image (projects/indium/docs/DISTRIBUTIO
 | `aliases` | string list |  | `projects/indium/tools/indium_build.py plan_package` | More names for the same ELF, in its directory. |
 | `ship` | bool | `true` | `projects/indium/tools/indium_build.py plan_package` | `false`: not packaged; `reason` is then required. |
 | `reason` | string |  | `projects/indium/tools/indium_build.py plan_package` | Why a `ship = false` binary is not packaged. |
+| `tier` | string |  | `projects/indium/tools/indium_build.py plan_package` | `base`: in the builder image (`make builder-image`), the thin image of projects/indium/docs/DISTRIBUTION.md section 5.5. Without it, the package's `[indium] tier`. |
 
 ### `[bin.NAME.flags]`
 
@@ -175,6 +176,7 @@ This package's binaries in the Indium image. Every `[[bin]]` with `target_os = "
 |---|---|---|---|---|
 | `dir` | string | `"/bin"` | `projects/indium/tools/indium_build.py package_rule` | The image directory its binaries go in: `/bin` or `/test`. |
 | `compiler` | string |  | `projects/indium/tools/indium_build.py package_rule` | `ritz1`: the package needs ritz1, so an image built with ritz0 builds it with ritz1. |
+| `tier` | string |  | `projects/indium/tools/indium_build.py package_tier` | `base`: in the builder image (`make builder-image`), the thin image of projects/indium/docs/DISTRIBUTION.md section 5.5. |
 
 ### `[test]`
 

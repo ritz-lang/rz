@@ -108,6 +108,7 @@ In the gate:
 | `test_login_boot.sh` | five boots of one storage disk, each with boot words of its own: the console login, `run=`, `mode=shell` |
 | `test_adele_boot.sh` | typed at rzsh against a host network fixture of its own |
 | `ssh/tools/test_ssh_shell_boot.sh` | typed at rzsh against an sshd of its own on the host, with no key and no `known_hosts` |
+| `indium/tools/test_builder_boot.sh` | the builder image, its own image (`make builder-image`): a console login, then `rz build` and `rz test` of a new package |
 | `test_harland_console.sh` | saves on a disk, and reboots to read it back |
 | `test_selfbuild_boot.sh` | the dev box's image, with the sources on it |
 | `test_rz_test_boot.sh --set` | the dev box with the monorepo on its storage disk, a fresh copy for each package's `rz test` |

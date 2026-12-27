@@ -28,6 +28,8 @@ Named after Indium, a soft malleable metal - the distribution that wraps around 
 
 `make -C projects/indium shell` boots Harland under OVMF to rzsh's prompt (`/> `: the working directory, then `> `) on your terminal. `make -C projects/indium shell-image` builds the Indium image, `build/indium-initramfs.tar`, packs it as the root pool `build/system.goliath`, builds the shell's boot volume, `build/boot/shell.img` (packed from the directory `build/boot/shell`), and creates `build/shell-storage.qcow2` if needed, without launching QEMU.
 
+`make builder-image` builds a thinner image to develop on, the base tier's programs alone (the kernel, init and the login's services, rzsh, the toolchain, deckard, Prism and its terminal), the link inputs and `/src/rz`, booting to the console login (`docs/DISTRIBUTION.md` section 5.5; its gate is `tools/test_builder_boot.sh`).
+
 `make shell` and `make prism` boot the same image (`docs/DISTRIBUTION.md` section 7). Each mode's boot volume is a FAT32 disk image packed from a directory: links to the loader, the kernel and a small initramfs holding a rescue shell, and a `harland/cmdline` text file the loader hands the kernel. The system itself is read from the root pool, a second, read-only disk the command line names (`root=<pool id>`, added by the build; [`ROOT_POOL.md`](../harland/docs/ROOT_POOL.md)). The words after `--` choose what `/bin/init` becomes: `-- mode=shell` (rzsh on the console), `-- mode=prism` (the Prism desktop: the v1 session; `-- mode=prism-session` is the same), `-- mode=prism-v2` (the split Prism session, falling back to the v1 one), `-- mode=test` or no mode (the Tier-1 suite, then power off), or `-- run=/path/to/program ARG...` (one program, then power off). Before `--` are the kernel's words: the boot flags (`boot-test`, `klog-dump`, ...) and `init=PATH`. Boot another line with `make shell CMDLINE_shell="klog-dump -- mode=shell"`; the guest reads its line at `/sys/boot/cmdline`.
 
 Both build the kernel and every package with one compiler, printed once at the start (`=== indium: building with ritz1 ... ===`): ritz1 when `projects/ritz/ritz1/build/ritz1` is built (`make -C projects/ritz ritz1-bootstrap`; brought up to date before it builds anything), else ritz0. Override it with `COMPILER`, as in `make -C projects/indium shell-image COMPILER=ritz0`. Buddhafinger and deckard always build with ritz1 (their ritz.toml's `[indium] compiler` pins them).
@@ -121,6 +123,8 @@ make run-iso      # Boot in QEMU (BIOS/GRUB; no IOMMU, no ring-3 networking)
 make shell        # Boot to an rzsh prompt (UEFI + IOMMU); try: ping 10.0.2.2
 make image        # Build the one Indium image every mode boots
 make shell-image  # Build the image, the shell's boot volume and its Goliath disk
+make builder-image # The thin builder image: only the base tier's programs, the toolchain and /src/rz (docs/DISTRIBUTION.md 5.5)
+make builder      # Boot it to the console login (harland, password harland) on this terminal
 make prism        # Boot straight into Indium: splash, compositor login, terminal; virtio keyboard, no serial console; on a virtio-gpu, so resizing the window resizes the desktop
 make prism GPU=vga    # The same on the std VGA's GOP framebuffer, the fallback real hardware is like: no live resize
 make prism GPU=venus  # The same on a Venus virtio-gpu (a GL window), so `vulkan-samples` runs in its terminal

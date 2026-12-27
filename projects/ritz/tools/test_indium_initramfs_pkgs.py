@@ -395,6 +395,84 @@ def test_the_staged_directories_hold_exactly_the_plan(plan, tmp_path):
     assert staged == set(plan.by_path())
 
 
+# --- the builder image (DISTRIBUTION.md section 5.5) --------------------------
+
+DISTRIBUTION = INDIUM / "docs" / "DISTRIBUTION.md"
+BUILDER_SECTION = "### 5.5 The builder image"
+# A program the builder image runs, by where its path is written: the
+# guest build's toolchain, the services svcd starts, init's login, shell and
+# Prism modes, the program authd starts at a login, and the split session's.
+BUILDER_NEEDS = (
+    (PROJECTS / "rz/src/guest_build.ritz", r'path_join\(root, "(bin/[\w.-]+)"\)'),
+    (INDIUM / "services", r'^exec = "(/bin/[\w.-]+)"'),
+    (INDIUM / "src/init_login.ritz", r'"(/bin/[\w.-]+)"'),
+    (INDIUM / "src/init_modes.ritz", r'"(/bin/[\w.-]+)"'),
+    (INDIUM / "src/init_split.ritz", r'"(/bin/[\w.-]+)"'),
+    (PROJECTS / "authd/lib/session_host.ritz", r'"(/bin/[\w.-]+)"'),
+    (PROJECTS / "prism/src/broker/lock.ritz", r'PROMPT_PROGRAM: StrView = "(/bin/[\w.-]+)"'),
+    (PROJECTS / "prism/src/broker/registry.ritz", r'TERMINAL_PROGRAM: StrView = "(/bin/[\w.-]+)"'),
+    (PROJECTS / "prism/src/broker/seat.ritz", r'GREETER_APP: StrView = "([\w.-]+)"'),
+    (PROJECTS / "prism/src/broker/session.ritz", r'SESSION_APPS: \[\d+\]StrView = \[(.*)\]'),
+)
+
+
+def _base_paths(plan) -> set[str]:
+    return {p for u in plan.units if u.tier == "base" for p in u.paths()}
+
+
+def _needed_paths(full: set[str]) -> dict[str, str]:
+    """Each image path a builder-image boot runs, and the file naming it. A
+    session app the registry may lack (one the full image does not ship) is
+    not a need."""
+    needs: dict[str, str] = {}
+    for where, pattern in BUILDER_NEEDS:
+        files = sorted(where.glob("*.toml")) if where.is_dir() else [where]
+        for f in files:
+            for m in re.finditer(pattern, f.read_text(), re.M):
+                for word in re.findall(r'"([^"]+)"', m.group(1)) or [m.group(1)]:
+                    path = word if word.startswith("/") else f"/bin/{word.removeprefix('bin/')}"
+                    if path in full:
+                        needs.setdefault(path, str(f.relative_to(REPO)))
+    return needs
+
+
+def _builder_table() -> set[str]:
+    """The image paths DISTRIBUTION.md's builder table names."""
+    text = DISTRIBUTION.read_text()
+    assert BUILDER_SECTION in text, f"{DISTRIBUTION} has no '{BUILDER_SECTION}'"
+    section = text.split(BUILDER_SECTION, 1)[1].split("\n## ", 1)[0].split("\n### ", 1)[0]
+    return {p for cell in re.findall(r"^\| (`/bin/[^|]*)\|", section, re.M)
+            for p in re.findall(r"`(/bin/[\w.-]+)`", cell)}
+
+
+def test_the_builder_image_holds_every_program_its_boot_runs(plan):
+    full = set(plan.by_path())
+    needs = _needed_paths(full)
+    for tool in ("/bin/ritz1", "/bin/rllvm", "/bin/rld", "/bin/svcd", "/bin/login",
+                 "/bin/prism-session", "/bin/prismterm"):
+        assert tool in needs, f"the needs scan lost {tool}: a pattern no longer matches"
+    missing = {p: f for p, f in needs.items() if p not in _base_paths(plan)}
+    assert not missing, ("not in the base tier ([indium] tier = \"base\"), though the "
+                         f"builder image runs it: {missing}")
+
+
+def test_the_builder_table_names_exactly_the_base_tier(plan):
+    """The table says why each base program is there; a program in one and
+    not the other is drift."""
+    base, table = _base_paths(plan), _builder_table()
+    assert not base - table, f"base tier, not in {BUILDER_SECTION}: {sorted(base - table)}"
+    assert not table - base, f"in {BUILDER_SECTION}, not base tier: {sorted(table - base)}"
+
+
+def test_the_builder_image_has_the_named_toolchain(plan):
+    """The toolchain a person develops with on the guest, and the editor."""
+    base = _base_paths(plan)
+    for tool in ("/bin/rz", "/bin/ritz1", "/bin/rllvm", "/bin/razm", "/bin/rld",
+                 "/bin/rzsh", "/bin/deckard", "/bin/init"):
+        assert tool in base, f"{tool} is not in the base tier"
+    assert not any(p.startswith("/test/") for p in base)
+
+
 # --- the planner, against a fake workspace -----------------------------------
 
 
@@ -527,6 +605,12 @@ PLAN_ERRORS = {
     "ritz1_bootstrap-pin": ('[indium]\ncompiler = "ritz1_bootstrap"\n' + _harland_bin("x"),
                             "plain: [indium] compiler = 'ritz1_bootstrap': only 'ritz1' can be pinned"),
     "bad-dir": ('[indium]\ndir = "/etc"\n' + _harland_bin("x"), "'/etc/x' is not a file in"),
+    "unknown-tier": ('[indium]\ntier = "core"\n' + _harland_bin("x"),
+                     "plain: [indium] tier = 'core': the one tier is 'base'"),
+    "unknown-bin-tier": (_harland_bin("x") + '[bin.x.indium]\ntier = "full"\n',
+                         "plain: bin 'x': tier = 'full': the one tier is 'base'"),
+    "test-in-base": (_harland_bin("x") + '[bin.x.indium]\ninstall = "/test/x"\ntier = "base"\n',
+                     "plain: bin 'x': /test/x is a test fixture: the builder image has no /test"),
 }
 
 
@@ -548,6 +632,65 @@ def test_ship_false_with_a_reason_is_not_staged(ws):
     r = stage(ws)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "dup.elf" not in staged(ws["bin"])
+
+
+def _tiered(w) -> None:
+    """plain: Harland bins `plain` and `tool`, only `tool` in the base tier,
+    and a Linux bin; ed: in the base tier whole."""
+    write_pkg(w, "plain", _harland_bin("plain") + _harland_bin("tool")
+              + '[bin.tool.indium]\ntier = "base"\n' + '[[bin]]\nname = "host"\n')
+    write_pkg(w, "ed", '[indium]\ncompiler = "ritz1"\ntier = "base"\n'
+              + _harland_bin("ed.harland"))
+
+
+def test_tier_base_plans_only_the_base_bins(ws):
+    _tiered(ws)
+    r = run(ws, "plan", "--tier", "base")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines() == ["/bin/ed ed ed.harland", "/bin/tool plain tool"]
+    assert planned(ws) == ["/bin/ed ed ed.harland", "/bin/plain plain plain",
+                           "/bin/tool plain tool"]
+    r = run(ws, "packages", "--tier", "base")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout.splitlines() == ["ed", "plain"]
+
+
+def test_tier_base_stage_builds_and_stages_only_the_base_bins(ws):
+    """A package whose Harland bins are all base builds by its system; one
+    with others names its base bins, so nothing else compiles."""
+    _tiered(ws)
+    r = stage(ws, "--tier", "base")
+    assert r.returncode == 0, r.stdout + r.stderr
+    builds = sorted(ln for ln in ws["log"].read_text().splitlines() if ln.startswith("rz "))
+    assert builds == ["rz build ed --compiler ritz1 --target-os harland",
+                      "rz build plain --target-os harland --bin tool"]
+    assert staged(ws["bin"]) == ["ed.elf", "ed.elf.manifest.json",
+                                 "tool.elf", "tool.elf.manifest.json"]
+
+
+def test_tier_base_stage_builds_a_with_package_whole_beside_the_base(ws):
+    _tiered(ws)
+    write_pkg(ws, "kern", '[[bin]]\nname = "kern"\n')
+    r = stage(ws, "--tier", "base", "--with", "kern")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "rz build kern" in ws["log"].read_text().splitlines()
+    assert "kern.elf" not in staged(ws["bin"])
+
+
+def test_a_with_package_builds_only_the_bins_it_names(ws):
+    write_pkg(ws, "kern", '[[bin]]\nname = "k"\n[[bin]]\nname = "k2"\n[[bin]]\nname = "k3"\n')
+    r = run(ws, "stage", "--build-only", "--with", "kern:k2,k3")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "rz build kern --bin k2,k3" in ws["log"].read_text().splitlines()
+    for bad in ("kern:", ":k2"):
+        assert run(ws, "stage", "--build-only", "--with", bad).returncode == 2, bad
+
+
+def test_tier_takes_only_base(ws):
+    _tiered(ws)
+    for args in (("plan", "--tier", "full"), ("plan", "--tier"), ("packages", "--tier", "x")):
+        r = run(ws, *args)
+        assert r.returncode == 2, (args, r.stdout + r.stderr)
 
 
 def test_stage_builds_a_pinned_package_with_ritz1_on_this_host(ws):

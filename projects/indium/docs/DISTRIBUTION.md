@@ -829,6 +829,122 @@ about 12 lines because each restates the triple, `freestanding`,
 `link_runtime`, `pic` and the linker script. Once the scripts live in the
 runtime directory, `target_os = "harland"` can imply all of them.
 
+### 5.5 The builder image
+
+`make builder-image` packs the thin image a person develops on: it boots
+to a login, builds and tests a package with its own toolchain, and runs
+Prism and its terminal. It is the developer image less everything that is
+not a base program. Its programs are the **base tier**, declared where each
+binary is declared, as the rest of section 5's exceptions are:
+
+```toml
+[indium]
+tier = "base"                  # every Harland bin of this package
+
+[bin.cat.indium]
+tier = "base"                  # this bin
+```
+
+`base` is the one tier, and a base program is in `/bin`: the builder image
+has no `/test`. `indium_build.py plan --tier base` prints what it holds,
+and `stage --tier base` builds a package whose Harland bins are all base
+by its system (`rz build P --target-os harland`) and any other with
+`--bin` and its base bins, so no other program of it compiles. The kernel,
+the loader and goliath2, which packs the root pool, build in the same pool
+of builds. Nothing else is compiled for the image, and it shares no file
+with the full one but the kernel.
+
+Besides `/bin` it holds the link inputs a guest build reads at fixed paths
+(`/lib/ritz_start.o`, `/lib/linker_pie.ld`), the monorepo at `/src/rz`
+(section 6), the splash and wallpaper Prism draws, svcd's
+`/etc/services`, and an account store with the default account (`harland`,
+password `harland`), made by authd's hosted `adduser`. It boots
+`-- mode=login` (`CMDLINE_builder`); `-- mode=shell` and `-- mode=prism-v2`
+boot the same image. `make builder` boots it on this terminal.
+
+The list comes from what the image runs. On the guest, `rz build` and `rz
+test` exec only `/bin/ritz1`, `/bin/rllvm` and `/bin/rld`
+(`projects/rz/src/guest_build.ritz` `image_toolchain`), then the test
+programs they link with ritzunit's `bin_main.ritz`: there is no runner
+binary, and razm is linked into rllvm. A login runs init's console login,
+the services svcd starts, and the session authd starts. The rest is what
+working on a checkout needs:
+
+| Program | Package | Why it is in the builder image |
+|---|---|---|
+| `/bin/init` | indium | PID 1 |
+| `/bin/svcd`, `/bin/svc`, `/bin/svclog` | harland/svc | the supervisor init starts, its control tool and its log writer |
+| `/bin/netd` | harland/system | the network, an `/etc/services` service |
+| `/bin/wifid` | harland/wifi | an `/etc/services` service; exits 0 without a radio |
+| `/bin/resolvd` | dns/harland | name resolution, which init starts before a login |
+| `/bin/authd`, `/bin/login` | authd | the console login (`mode=login`) |
+| `/bin/sshd`, `/bin/ssh`, `/bin/ssh-keygen`, `/bin/scp` | ssh | logins over the network (`sshd=on`), and reaching a remote |
+| `/bin/rzsh` | rzsh | the shell, and the rescue initramfs's |
+| `/bin/ls` | ls | listing |
+| `/bin/cat`, `/bin/cp`, `/bin/mv`, `/bin/rm`, `/bin/mkdir`, `/bin/rmdir`, `/bin/touch`, `/bin/ln`, `/bin/chmod`, `/bin/stat`, `/bin/du`, `/bin/df` | coreutils | making, moving and inspecting files |
+| `/bin/head`, `/bin/tail`, `/bin/wc`, `/bin/ritzgrep`, `/bin/rg`, `/bin/find`, `/bin/sort`, `/bin/uniq`, `/bin/tee` | coreutils | reading and searching a checkout and a build's output |
+| `/bin/env`, `/bin/ps`, `/bin/uname`, `/bin/sleep`, `/bin/true`, `/bin/false` | coreutils | the environment, the processes, the machine, and scripts |
+| `/bin/rz` | rz | `rz build`, `rz test`, `rz new` |
+| `/bin/ritz1`, `/bin/rllvm`, `/bin/rld` | ritz/ritz1, rllvm, rld | the compiler, the `.ll` assembler and the linker `rz` runs |
+| `/bin/razm` | razm | the `.s` assembler, run by hand |
+| `/bin/deckard` | deckard | git |
+| `/bin/prismd`, `/bin/prism-session`, `/bin/prism-wm`, `/bin/prism-greeter`, `/bin/prism-prompt` | prism | the split Prism session (`mode=prism-v2`): the display server, the broker, the window manager, the greeter and the lock prompt |
+| `/bin/prism_session` | prism | the one-process session `mode=prism` and the split session's fallback run |
+| `/bin/session` | prism | the program authd starts at every login, the console's too |
+| `/bin/prismterm` | prism | Prism's terminal |
+
+`projects/ritz/tools/test_indium_initramfs_pkgs.py` holds the tier to the
+tree in both directions: every program the sources above name for these
+boots (the guest toolchain, `/etc/services`, init's login, shell and Prism
+modes, authd's session, the split session's programs) is base, and this
+table names exactly the base tier, so a base program without a reason, or
+a reason without a program, fails.
+
+**The gate.** `tools/test_builder_boot.sh` builds the image, boots it on
+`make builder`'s machine with a blank storage disk, logs in at the console
+as `harland`, runs `rz new demo`, `rz build demo`, the program and `rz test
+demo`, each exiting 0, and logs out (`tools/builder_session.py`).
+
+The full images (`make shell-image`, `make prism-image`) are unchanged and
+keep building every Harland bin.
+
+**Measured** on a 28-core shared host (`bangerang`, 2026-12-27, base
+`15ec67392`) from a built toolchain, cold meaning no build output outside
+the toolchain and an empty object store (`RITZ_CACHE_DIR`), compiler
+ritz1. The host was busy: each figure is beside its 1-minute load average.
+
+| Run | Wall | User CPU | Load, start to end |
+|---|---:|---:|---|
+| `make shell-image`, cold (before) | 221.1 s | 1333 s | 16.3 to 22.0 |
+| `make shell-image`, nothing changed | 28.2 s | 30 s | 22.0 to 24.8 |
+| `make prism-image` after it | 29.6 s | 32 s | 24.8 to 22.1 |
+| `make builder-image`, cold | 103.9 s | 1009 s | 19.3 to 25.5 |
+| `make builder-image`, nothing changed | 6.7 s | 7 s | 25.5 to 23.8 |
+| `make shell-image`, cold, straight after the builder | 197.9 s | 1300 s | 23.8 to 16.4 |
+| `make builder-image`, cold, on a host at load 50 | 190.7 s | 1002 s | 12.1 to 48.2 |
+| `make shell-image`, cold, straight after it | 271.3 s | 1380 s | 51.5 to 23.5 |
+
+The builder's cold build is 47% of the first shell-image figure and 53%
+and 70% of the two taken beside it: under load the build is bound by the
+CPU it is given, not by its order. Four builds every image needs are three
+quarters of its CPU, each timed alone: the kernel (57.5 s, 340 s of CPU),
+deckard (59.0 s, 208 s), goliath2 (60.8 s, 126 s) and ritz1 (11.3 s,
+65 s). The full image builds the kernel before its packages and goliath2
+after them; the builder builds all of it in one pool, so on an idle host
+its wall is the longest of those, about a minute, and the ten seconds that
+pack it.
+
+| | Builder image | Developer image (`indium-test`) |
+|---|---:|---:|
+| Packages built, besides harland and goliath | 17 | 44 |
+| Targets built, theirs included | 59 | 267 |
+| Image | 207.7 MiB | 276.3 MiB |
+| ... `/src/rz` | 168.5 MiB | 168.5 MiB |
+| ... `/bin` | 31.1 MiB | 68.7 MiB |
+| ... `/test` | none | 24.7 MiB |
+| ... the rest | 8.1 MiB | 14.3 MiB |
+| Power-on to a prompt, KVM | 3.6 to 4.6 s (`login: `) | 4.3 to 4.5 s (`/> `) |
+
 ## 6. The monorepo in the image (C4)
 
 ### 6.1 Layout
