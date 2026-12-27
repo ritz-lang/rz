@@ -126,8 +126,9 @@ fn main() -> i32
   future would contain itself. Write the recursion as a loop, or make one fn
   of the cycle an ordinary fn that awaits the next in place.
 - **Drops run where the block is left**, as in any fn, awaits in between
-  included. A future abandoned before it finishes drops nothing: drive every
-  future you build to its end.
+  included. A future dropped before it finishes drops the locals it holds,
+  then its by-value parameters (§16.5); ritz0 still drops nothing there
+  (AGAST #7293).
 - **An awaited value moves like a call's**: `await send(buf)` takes `buf`,
   and what the `await` gives is its taker's, or a temporary dropped once.
 - **Keep the future in a local.** A future has no nameable type, so it can't

@@ -1267,6 +1267,44 @@ fn emit_impl_method(s: @&EmitterState, ib: *ImplBlock, method: *FnDef)
     dbg_end_fn(s)
     format_into(s, "}\n\n")
 
+# Define the glue fn of every type a drop called and the module has not
+# defined (ownership.ritz, own_emit_glue), each once; true when it defined
+# any. A body calls the glue of its fields' types, which joins the list, so
+# this runs until nothing is left. `internal`: two modules' private types can
+# share a name, and an ODR merge would keep one body for both.
+fn emit_glue_fns(s: @&EmitterState) -> bool
+    var defined: bool = false
+    while true
+        match own_next_glue(s)
+            Some(g) =>
+                emit_glue_fn(s, g)
+                defined = true
+            None => return defined
+
+# `define internal void @<glue>(ptr %value[, iN %mask])` and its body.
+fn emit_glue_fn(s: @&EmitterState, g: GlueTurn)
+    s.frame_begin_fn(0, 0)
+    s.fcx.reg_counter = 1
+    s.packed_marks_reset()
+    s.fcx.label_counter = 0
+    s.fcx.current_label = ENTRY_BLOCK_LABEL
+    let value: i32 = s.next_reg()
+    let sym: String = ir_name(own_glue_symbol(g.name, g.masked).as_view())
+    format_into(s, "define internal void @{sym.as_view()}(ptr %.{value}")
+    var mask: i32 = 0
+    if g.masked
+        mask = s.next_reg()
+        format_into(s, ", i{own_glue_mask_width(s, g.name)} %.{mask}")
+    format_into(s, ") \"no-builtins\"")
+    s.emit_no_red_zone_attr()
+    format_into(s, " {{\nentry:\n")
+    let body_start: i64 = s.ir.out.data.len
+    own_emit_glue_fn_body(s, g, value, mask)
+    format_into(s, "  ret void\n")
+    splice_entry_allocas(s, body_start)
+    s.splice_deferred_struct_loads()
+    format_into(s, "}}\n\n")
+
 # =============================================================================
 # Module Emission
 # =============================================================================
@@ -2774,6 +2812,13 @@ pub fn emit_module(m: *Module, out: *String, alloc: *Allocator, mono: @&MonoCtx,
     # helper, referring to registers that do not exist there.
     own_reset(@&s)
     s.emitter_set_current_fn(null)   # module-level errors name the input
+    # The glue fns the drops called. A glue body can name an instance (a
+    # generic type's drop) and an instance can drop a type with glue, so the
+    # two take turns until neither has anything left.
+    while emit_glue_fns(@&s)
+        emit_named_instances(@&s, @&demand)
+        own_reset(@&s)
+        s.emitter_set_current_fn(null)
 
     emit_read_consts(@&s)   # before the enum types and strings their values add
 

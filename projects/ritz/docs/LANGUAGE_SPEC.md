@@ -9364,10 +9364,45 @@ A future kept in a local (§16.2) keeps its result until an `await` reads it.
 A move-only result leaves the future there, so such a future is awaited once;
 a second `await` of it is a use of a moved value.
 
-**Not covered.**  A future has no drop of its own.  One that is dropped before
-it finishes, or is never polled, drops nothing: not the locals live at its
-suspension point, and not its by-value parameters.  Drive every future you
-build to its end.
+**A future dropped before it finishes** drops what it holds, once: the
+locals live at its suspension point, in reverse declaration order, then its
+by-value parameters.  One never polled holds only its parameters.  ritz0
+drops nothing here yet (AGAST #7293).
+
+```ritz
+var g_dropped: i64 = 0
+var g_polls: i32 = 0
+
+struct Guard
+    id: i64
+
+impl Drop for Guard
+    fn drop(self: @&Guard)
+        g_dropped = g_dropped * 10 + self.id     # the order the drops ran in
+
+fn tick() -> Option<i32>                     # a poll source: pending at first
+    g_polls += 1
+    if g_polls < 2
+        return None
+    Some(1)
+
+async fn work(p: Guard) -> i64
+    let a: Guard = Guard { id: 2 }
+    let b: Guard = Guard { id: 3 }
+    let _ = await tick()                     # suspends here on the first poll
+    p.id + a.id + b.id
+
+fn cut()
+    var f = work(Guard { id: 1 })
+    let done: bool = future_poll(@&f)        # false: suspended at the await
+                                             # f is dropped here: b, a, then p
+
+fn main() -> i32
+    cut()
+    if g_dropped != 321
+        return 1
+    0
+```
 
 A local moved on one path only is dropped on the others, one assigned again
 drops the value it held, and a `?` that leaves from inside a statement drops
