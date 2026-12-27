@@ -382,7 +382,7 @@ hostd's eight steps (`hostd/spawn.py`), one for one:
    `model`, `account`, `project` and `memory_mib`, then `svc enable --now
    room@<room>`.
 8. **Answer.** `ok{room, worktree, branch, base_sha, start_confirmed:
-   true}` only once `adele.state` says `connected = true` and the briefing
+   true}` only once `adele.state` says `"connected": true` and the briefing
    is posted, within the deadline; else `failed{start_unconfirmed}` and
    the instance is stopped.
 
@@ -473,6 +473,11 @@ pauses a room to free the host, which a frozen job does not.
   id it recorded in `${dir}/run/adele.state`, and starts steven with
   `--resume <id>` (H4). steven keeps its sessions in
   `${dir}/home/.steven`, so the conversation survives.
+- **The state file** is one JSON object on a line, replaced whole on each
+  change: `{"connected": true, "turn": "working", "session":
+  "1790000000123"}`, `turn` `idle` or `working`, `session` empty before the
+  first. A killed adele leaves its last state behind, so roomd trusts
+  `connected` and `turn` only while the instance runs.
 - **A reboot** is a resume of every enabled instance, and a pause of
   every disabled one: the instance records are on the pool.
 

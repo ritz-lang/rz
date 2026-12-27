@@ -31,6 +31,7 @@ import lib.room_tools {
 }
 import lib.socket { Event, Inbox, pull_socket, send_all, send_text, take_event }
 import lib.speaker { Speaker }
+import lib.state { AgentState, StateFile, Work }
 
 # How long one quiet socket read waits, so Steven's pipe is serviced.
 # One second: long enough for one TLS record to finish, short enough that
@@ -89,14 +90,33 @@ fn revoke_short<P: Exchange>(dialer: @&P, host: StrView, short: StrView) -> Resu
 # until the server closes. A Steven that exits or is silent past the room's
 # limit is reported to the room, and the next turn starts a new one: it
 # resumes the last one's session, or, with none, is given the room's recent
-# messages, fetched through `dialer`.
+# messages, fetched through `dialer`. The first Steven resumes the session the
+# room's state file names, and that file follows the agent from here.
 pub fn run_room<S: Read + Write + SockClock, P: Exchange>(
     conn: @&TlsStream<S>, dialer: @&P, dial: @Dial, room: @Room, pending: Vec<u8>
+) -> Result<(), RunError>
+    var state: StateFile = state_file(@room.state)
+    var speaker: Speaker = Speaker.new(state.session())
+    let ended: Result<(), RunError> = answer_room(
+        conn, dialer, dial, room, pending, @&speaker, @&state)
+    let session: String = string_from(speaker.session.as_view())
+    state.keep(AgentState { connected: false, work: Work.Idle, session: session })
+    ended
+
+# The state file `path` names, taken up; one that writes nothing for None.
+fn state_file(path: @Option<String>) -> StateFile
+    match path
+        Some(at) => StateFile.open(at.as_view())
+        None => StateFile.none()
+
+# run_room's loop, up to the end of the room or a failure.
+fn answer_room<S: Read + Write + SockClock, P: Exchange>(
+    conn: @&TlsStream<S>, dialer: @&P, dial: @Dial, room: @Room, pending: Vec<u8>,
+    speaker: @&Speaker, state: @&StateFile
 ) -> Result<(), RunError>
     match conn.stream.set_read_timeout(SLICE_MS)
         Ok(_) => pass
         Err(_) => return Err(socket_err("the socket timeout could not be set"))
-    var speaker: Speaker = Speaker.new()
     let _woke: bool = speaker.wake(room)
     let joined: String = log_url(dial, room.room.as_view(), room.peer_id.as_view())
     eprint("adele: joined {joined.as_view()}\n")
@@ -106,6 +126,7 @@ pub fn run_room<S: Read + Write + SockClock, P: Exchange>(
         if speaker.retry
             let seed: Seed = room_history(dialer, dial, room, speaker.asked.as_view())
             send_all(conn, speaker.retry_turn(room, @seed))?
+        state.keep(speaker.state())
         let open: bool = pull_socket(conn, @&inbox)?
         match take_event(conn, @&inbox, room.peer_id.as_view(), room.gate)?
             Event.Closed =>
@@ -183,6 +204,12 @@ pub fn join_target(room: @Room) -> String
 # The room Steven will answer: a supplied token, or a 365-day host token.
 pub fn prepare_room<P: Exchange>(opts: @Options, dial: @Dial, dialer: @&P) -> Result<Room, RunError>
     let hung_ms: Option<i64> = hung_limit_ms(env_get(HUNG_LIMIT_VAR))?
+    # Not connected, from the start: an earlier adele that was killed left
+    # the file saying it was.
+    let _earlier: StateFile = state_file(@opts.state)
+    let state_path: Option<String> = match @opts.state
+        Some(path) => Some(string_from(path.as_view()))
+        None => None
     var supplied: String = supplied_token()?
     defer supplied.secure_clear()
     let wait: LoginWait = login_wait()
@@ -225,6 +252,7 @@ pub fn prepare_room<P: Exchange>(opts: @Options, dial: @Dial, dialer: @&P) -> Re
         gate: opts.gate,
         approval_ms: approval_limit_ms(env_get("ADELE_APPROVAL_TIMEOUT_S")),
         hung_ms: hung_ms,
+        state: state_path,
         tools: tools,
     })
 

@@ -23,8 +23,10 @@ import ritzlib.path { path_absolute }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.testlib { exec_capture, sandbox_path }
+import ritzlib.testlib { exec_capture, expect_write, sandbox_path }
 import ritzlib.time { sleep_ms }
+
+import lib.state { AgentState, Work, parse_state }
 
 const SENTENCE: StrView = "The harbour bell rings at noon."
 const IGNORED: StrView = "Another agent did not ask Claude this."
@@ -153,6 +155,129 @@ fn test_agent_refuses_a_bad_hung_limit_at_start() -> i32
         Err(_) =>
             assert false, "adele runs"
     0
+
+# What one adele left when its room closed.
+struct Told
+    log: String                 # adele's own
+    frames: String              # what the room was sent
+    asked: String               # Steven's requests, one a line
+
+# Start adele on `state`, let the room chat `sentence` once, and wait for
+# adele to end with the room. Steven looks at the state file in its turn.
+[[test_helper]]
+fn one_room(dir: StrView, workspace: StrView, state: StrView, sentence: StrView) -> Told
+    let adele: String = built_bin("adele", "adele")
+    let steven: String = built_bin("steven", "steven")
+    assert mkdir_all(dir).is_ok(), "the room's directory was made"
+    let replies: String = path_join(dir, "replies.json")
+    let requests: String = path_join(dir, "requests.log")
+    let account: String = path_join(workspace, "account.env")
+    expect_write(replies.as_view(), look_replies(state).as_view())
+    expect_write(account.as_view(), "CLAUDE_CODE_OAUTH_TOKEN=unused\n")
+    let peer: PeerArgs = PeerArgs { sentence: sentence, later: "", turns: 1, answer: "none", kill_pidfile: "", secret: TOKEN }
+    var room: Running = match spawn_peer(python_bin().as_view(), peer_script().as_view(), "room", dir, @peer)
+        Ok(proc) => proc
+        Err(_) =>
+            assert false, "the room peer started"
+            return Told { log: string_new(), frames: string_new(), asked: string_new() }
+    defer room.cleanup()
+    let port: String = wait_text(path_join(dir, "port").as_view(), 10000)
+    var extra: Vec<String> = vec_new<String>()
+    push_kv(@&extra, "STEVEN_BIN", steven.as_view())
+    push_kv(@&extra, "STEVEN_SCRIPTED", replies.as_view())
+    push_kv(@&extra, "STEVEN_REQUEST_LOG", requests.as_view())
+    push_kv(@&extra, "STEVEN_ACCOUNT", account.as_view())
+    push_kv(@&extra, "STEVEN_WORKSPACE", workspace)
+    push_kv(@&extra, "STEVEN_CONFIG_DIR", workspace)
+    push_kv(@&extra, "ADELE_AGAST_TOKEN_FILE", account.as_view())
+    push_kv(@&extra, "ADELE_AGAST_URL", AGAST_URL)
+    push_kv(@&extra, "ADELE_TOKEN", TOKEN)
+    var env_text: Vec<String> = vec_new<String>()
+    merged_env(@extra, @&env_text)
+    var env_view: Vec<StrView> = vec_new<StrView>()
+    views_of(@env_text, @&env_view)
+    let server: String = server_url(port.as_view())
+    let args: []StrView = ["agent", "--room", ROOM, "--server", server.as_view(), "--insecure", "--state", state]
+    match exec_capture(adele.as_view(), @args, span_from_vec<StrView>(@env_view), "")
+        Ok(got) =>
+            assert got.status.exit_code == 0, "adele ends with its room"
+            var log: String = string_new()
+            log.push_bytes(span_from_vec<u8>(@got.out))
+            let frames: String = read_file(path_join(dir, "frames").as_view()).unwrap_or(string_new())
+            let asked: String = read_file(requests.as_view()).unwrap_or(string_new())
+            Told { log: log, frames: frames, asked: asked }
+        Err(_) =>
+            assert false, "adele runs"
+            Told { log: string_new(), frames: string_new(), asked: string_new() }
+
+# The host that runs adele reads its state file, and an adele started on the
+# file of one that ended goes on with the same Steven session.
+[[test]]
+fn test_agent_started_again_resumes_the_session_its_state_names() -> i32
+    let base: String = sandbox_path("adele", "restart")
+    defer remove_dir_all(base.as_view())
+    let state: String = path_join(base.as_view(), "adele.state")
+    let first: Told = one_room(path_join(base.as_view(), "one").as_view(), base.as_view(), state.as_view(), SENTENCE)
+    assert first.frames.as_view().contains("\\\"connected\\\": true, \\\"turn\\\": \\\"working\\\""), "in its turn the state says connected and working"
+    let left: AgentState = state_in(state.as_view())
+    assert not left.connected and left.work == Work.Idle, "after its room, neither"
+    assert not left.session.is_empty(), "the state names steven's session"
+    assert not first.log.as_view().contains("resuming session"), "the first adele resumed nothing"
+
+    let second: Told = one_room(path_join(base.as_view(), "two").as_view(), base.as_view(), state.as_view(), LATER)
+    assert second.log.as_view().contains("resuming session"), "the second resumes"
+    assert second.asked.as_view().contains(SENTENCE), "steven still has the first adele's turn"
+    assert second.asked.as_view().contains(LATER), "and is asked the new one"
+    assert state_in(state.as_view()).session.eq(left.session.as_view()), "it is the same session"
+    0
+
+# A session steven no longer has: the room is still answered, by a fresh one.
+[[test]]
+fn test_agent_replaces_a_session_that_is_gone() -> i32
+    let base: String = sandbox_path("adele", "gone")
+    defer remove_dir_all(base.as_view())
+    assert mkdir_all(base.as_view()).is_ok(), "the scratch directory was made"
+    let state: String = path_join(base.as_view(), "adele.state")
+    let stale: AgentState = AgentState { connected: true, work: Work.Working, session: string_from("42") }
+    expect_write(state.as_view(), stale.to_json().as_view())
+    let dir: String = path_join(base.as_view(), "one")
+    let told: Told = one_room(dir.as_view(), base.as_view(), state.as_view(), SENTENCE)
+    assert told.log.as_view().contains("session 42 could not be resumed"), "the log says so"
+    assert told.log.as_view().contains("adele: replied The bell was heard."), "the chat is answered"
+    let left: AgentState = state_in(state.as_view())
+    assert not left.session.is_empty() and not left.session.eq("42"), "the state names the new session"
+    0
+
+# Killed while connected, adele leaves a state that says so. The next one
+# takes that back before it dials: port 1 is closed.
+[[test]]
+fn test_agent_that_cannot_connect_says_so_in_its_state() -> i32
+    let base: String = sandbox_path("adele", "refused")
+    defer remove_dir_all(base.as_view())
+    assert mkdir_all(base.as_view()).is_ok(), "the scratch directory was made"
+    let state: String = path_join(base.as_view(), "adele.state")
+    let stale: AgentState = AgentState { connected: true, work: Work.Working, session: string_from("42") }
+    expect_write(state.as_view(), stale.to_json().as_view())
+    let adele: String = built_bin("adele", "adele")
+    let args: []StrView = ["agent", "--room", ROOM, "--server", "wss://127.0.0.1:1", "--state", state.as_view()]
+    let env: []StrView = ["ADELE_TOKEN=unused"]
+    match exec_capture(adele.as_view(), @args, @env, "")
+        Ok(got) =>
+            assert got.status.exit_code != 0, "nothing answers there"
+        Err(_) =>
+            assert false, "adele runs"
+    let left: AgentState = state_in(state.as_view())
+    assert not left.connected and left.work == Work.Idle, "not connected, not working"
+    assert left.session.eq("42"), "its session kept"
+    0
+
+[[test_helper]]
+fn state_in(path: StrView) -> AgentState
+    match parse_state(read_file(path).unwrap_or(string_new()).as_view())
+        Some(state) => state
+        None =>
+            assert false, "the state file reads"
+            AgentState { connected: true, work: Work.Working, session: string_new() }
 
 # The Steven the agent runs in `mode`: a fixture wrapping the real one, or it.
 fn steven_for(mode: Mode, steven: StrView) -> String
@@ -827,6 +952,14 @@ fn write_replies(path: StrView) -> String
 # Steven's scripted replies: a Bash call of four seconds, then the answer.
 fn bash_replies() -> String
     string_from("[\"{\\\"content\\\":[{\\\"type\\\":\\\"tool_use\\\",\\\"id\\\":\\\"toolu_1\\\",\\\"name\\\":\\\"Bash\\\",\\\"input\\\":{\\\"command\\\":\\\"sleep 4\\\"}}],\\\"stop_reason\\\":\\\"tool_use\\\"}\",\"{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"The bell was heard.\\\"}],\\\"stop_reason\\\":\\\"end_turn\\\"}\"]")
+
+# Steven's scripted replies: a Bash call that shows the file at `path` once
+# adele has heard of the call, then the answer.
+fn look_replies(path: StrView) -> String
+    var out: String = string_from("[\"{\\\"content\\\":[{\\\"type\\\":\\\"tool_use\\\",\\\"id\\\":\\\"toolu_1\\\",\\\"name\\\":\\\"Bash\\\",\\\"input\\\":{\\\"command\\\":\\\"sleep 2; cat ")
+    out.push_str(path)
+    out.push_str("\\\"}}],\\\"stop_reason\\\":\\\"tool_use\\\"}\",\"{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"The bell was heard.\\\"}],\\\"stop_reason\\\":\\\"end_turn\\\"}\"]")
+    out
 
 # Steven's scripted replies: an AskUserQuestion, then the answer.
 fn question_replies() -> String

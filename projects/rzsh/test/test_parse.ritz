@@ -11,9 +11,8 @@ import ritzlib.strview { StrView }
 
 import src.state { ShellState, shell_state_new }
 import src.parse {
-    TokKind, Tokens, tokenize, tokens_len, tokens_kind, tokens_word,
+    TokKind, Tokens, ItemEnd, ParseError, CommandOutput, tokenize, scan, tokens_len, tokens_kind, tokens_word,
     tokens_fd, tokens_dup_from, tokens_drop, g_last_status, g_environ,
-    PARSE_UNTERMINATED, PARSE_AND_LIST,
     vars_clear, var_set, var_lookup, var_unset, var_export, assignment_pos,
     Envp, vars_build_envp, envp_len, envp_ptr, envp_drop, passwd_home, tokenize_with
 }
@@ -23,20 +22,42 @@ import src.parse {
 # points the global at it.
 var g_tk: *Tokens = null
 
-# Tokenizes `line` from `pos`: the token count, or PARSE_UNTERMINATED.
+# How many commands `echoed` was asked to run.
+var g_ran: i64 = 0
+
+# A command runner that runs nothing: each `$(TEXT)` prints TEXT and a
+# newline, and ends with status 3.
+fn echoed(command: StrView) -> CommandOutput
+    g_ran += 1
+    var text: String = string_from(command)
+    text.push('\n')
+    CommandOutput { text: text, status: 3 }
+
+# What `lex` returns for a line that does not parse.
+const REFUSED: i64 = -1
+
+# Tokenizes `line` from `pos`: the token count, or REFUSED.
 fn lex(line: StrView, pos: i64) -> i64
-    var tk: Tokens = tokenize(line, pos)
+    var tk: Tokens = tokenize(line, pos, echoed)
     tokens_drop(@&*g_tk)
     *g_tk = tk
-    if g_tk.err != 0
-        return g_tk.err as i64
+    if g_tk.err.is_some()
+        return REFUSED
     tokens_len(@*g_tk)
+
+fn refused_as(want: ParseError) -> bool
+    match g_tk.err
+        Some(why) => why == want
+        None => false
 
 fn next() -> i64
     g_tk.next
 
+fn ended(want: ItemEnd) -> bool
+    g_tk.ended == want
+
 fn background() -> bool
-    g_tk.background
+    ended(ItemEnd.Background)
 
 fn kind_is(idx: i64, want: TokKind) -> bool
     tokens_kind(@*g_tk, idx) == want
@@ -58,7 +79,7 @@ fn lookup_is(name: StrView, want: StrView) -> bool
 fn test_tokenize_words() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     assert lex("  echo   hello\tworld ", 0) == 3
@@ -71,7 +92,7 @@ fn test_tokenize_words() -> i32
 fn test_tokenize_operators() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     # Operators split words even without surrounding blanks.
@@ -96,7 +117,7 @@ fn redirects_fd(idx: i64, want: TokKind, fd: i64) -> bool
 fn test_tokenize_descriptor_redirections() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     # A number just before `>`, `>>` or `<` names the descriptor; `>&M`
@@ -149,7 +170,7 @@ fn test_tokenize_descriptor_redirections() -> i32
 fn test_tokenize_semicolon_items() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     # Each ';' item is tokenized on its own, so expansion in a later item
@@ -171,7 +192,7 @@ fn test_tokenize_semicolon_items() -> i32
 fn test_tokenize_quotes() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     var_set("X", "5", 0)
@@ -181,15 +202,15 @@ fn test_tokenize_quotes() -> i32
     assert word_is(1, "x=5 >")
     assert word_is(2, "a b")
     assert word_is(3, "")
-    assert lex("echo 'oops", 0) == PARSE_UNTERMINATED
-    assert lex("echo \"oops", 0) == PARSE_UNTERMINATED
+    assert lex("echo 'oops", 0) == REFUSED
+    assert lex("echo \"oops", 0) == REFUSED
     0
 
 [[test]]
 fn test_tokenize_comment() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     assert lex("echo a # b c", 0) == 2
@@ -205,7 +226,7 @@ fn test_tokenize_comment() -> i32
 fn test_expand_var() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     assert var_set("X", "5", 0) == 0
@@ -219,7 +240,7 @@ fn test_expand_var() -> i32
 fn test_expand_unset_and_literal_dollar() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     assert lex("echo $NOPE \"$NOPE\" $ a$ ${", 0) == 5
@@ -233,7 +254,7 @@ fn test_expand_unset_and_literal_dollar() -> i32
 fn test_expand_tilde_is_home() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     assert var_set("HOME", "/home/harland", 0) == 0
@@ -250,7 +271,7 @@ fn test_expand_tilde_is_home() -> i32
 fn test_expand_tilde_only_unquoted_at_a_word_start() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     assert var_set("HOME", "/h", 0) == 0
@@ -276,7 +297,7 @@ fn test_expand_tilde_user_is_that_users_home() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
     vars_clear()
-    let tk: Tokens = tokenize_with("ls ~ann ~ann/.ssh ~bob ~bob/x ~a.b-c", 0, ann_only)
+    let tk: Tokens = tokenize_with("ls ~ann ~ann/.ssh ~bob ~bob/x ~a.b-c", 0, ann_only, echoed)
     assert tokens_len(@tk) == 6
     assert tokens_word(@tk, 1).eq("/srv/ann"), "~ann"
     assert tokens_word(@tk, 2).eq("/srv/ann/.ssh"), "~ann/.ssh"
@@ -296,7 +317,7 @@ fn test_expand_tilde_never_looks_up_a_dot_name() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
     vars_clear()
-    let tk: Tokens = tokenize_with("ls ~.. ~./x ~.hidden ~a.b", 0, anyone)
+    let tk: Tokens = tokenize_with("ls ~.. ~./x ~.hidden ~a.b", 0, anyone, echoed)
     assert tokens_len(@tk) == 5
     assert tokens_word(@tk, 1).eq("~.."), "~.. is not a user"
     assert tokens_word(@tk, 2).eq("~./x"), "nor is ~."
@@ -326,7 +347,7 @@ fn test_passwd_home_finds_the_user_line() -> i32
 fn test_expand_status() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     g_last_status = 1
@@ -346,7 +367,7 @@ fn test_expand_status() -> i32
 fn test_var_table() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     assert var_set("1X", "v", 0) == -1
@@ -387,7 +408,7 @@ fn entries_have(entries: [StrView], want: StrView) -> bool
 fn test_envp_entries_are_the_exported_and_inherited_variables() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     var env: [2]StrView
@@ -418,7 +439,7 @@ fn test_envp_entries_are_the_exported_and_inherited_variables() -> i32
 fn test_envp_inherit_and_export() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     var env: [2]StrView
@@ -472,7 +493,7 @@ fn numbered(prefix: StrView, n: i64) -> String
 fn test_tokenize_hundred_tokens() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     # 50 words alternating with 50 pipes: 100 tokens.
@@ -499,7 +520,7 @@ fn test_tokenize_hundred_tokens() -> i32
 fn test_sixty_four_variables() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     var i: i64 = 0
@@ -521,7 +542,7 @@ fn test_sixty_four_variables() -> i32
 fn test_envp_past_8k() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
     # 30 exported 400-byte values (under the old 32-variable cap): ~12 KB of
@@ -554,7 +575,7 @@ fn test_envp_past_8k() -> i32
 fn test_tokenize_background_items() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
-    var toks: Tokens = tokenize("", 0)
+    var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     # `&` ends an item like `;` and marks it to run in the background;
     # an `&` inside a word or quotes is the character.
@@ -573,6 +594,155 @@ fn test_tokenize_background_items() -> i32
     assert lex(line, next()) == 0
     assert not background()
     assert next() == -1
-    # `&&` is not a list operator here: an error, not two background items.
-    assert lex("true && echo x", 0) == PARSE_AND_LIST as i64
+    0
+
+[[test]]
+fn test_tokenize_and_or_items() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    var toks: Tokens = tokenize("", 0, echoed)
+    g_tk = @&toks
+    let line: StrView = "make all&&echo a || echo b | cat"
+    assert lex(line, 0) == 2
+    assert ended(ItemEnd.AndThen), "`&&` ends an item"
+    assert lex(line, next()) == 2
+    assert ended(ItemEnd.OrElse), "so does `||`"
+    assert lex(line, next()) == 4, "a single `|` does not"
+    assert ended(ItemEnd.Line)
+    assert next() == -1
+    assert lex("a'&&'b \"||\"", 0) == 2, "quoted, they are characters"
+    assert word_is(0, "a&&b")
+    assert word_is(1, "||")
+    0
+
+# A newline ends an item as `;` does, except where the command cannot be
+# over: after an operator, or a backslash.
+[[test]]
+fn test_tokenize_newlines() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    var toks: Tokens = tokenize("", 0, echoed)
+    g_tk = @&toks
+    let two: StrView = "echo a # it's\necho b"
+    assert lex(two, 0) == 2
+    assert ended(ItemEnd.Next), "a comment ends with its line"
+    assert lex(two, next()) == 2
+    assert word_is(1, "b")
+    let joined: StrView = "echo a |\n cat &&\n\n echo b"
+    assert lex(joined, 0) == 4, "a pipeline goes on after its `|`"
+    assert lex(joined, next()) == 2, "blank lines before an item are skipped"
+    assert word_is(1, "b")
+    assert lex("echo a\\\nb \\\n c", 0) == 3, "a backslash joins two lines"
+    assert word_is(1, "ab")
+    assert word_is(2, "c")
+    assert lex("echo 'a\nb'", 0) == 2, "a quoted newline is a character"
+    assert word_is(1, "a\nb")
+    0
+
+[[test]]
+fn test_tokenize_blank_items() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    var toks: Tokens = tokenize("", 0, echoed)
+    g_tk = @&toks
+    assert lex("  && x", 0) == 0
+    assert g_tk.blank, "nothing was written before `&&`"
+    assert lex("$RZSH_NO_SUCH_VARIABLE && x", 0) == 0
+    assert not g_tk.blank, "a word that expands to nothing was"
+    0
+
+# ----------------------------------------------------------------------------
+# $(command)
+# ----------------------------------------------------------------------------
+
+[[test]]
+fn test_substitution_splits_into_words_unless_quoted() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    var toks: Tokens = tokenize("", 0, echoed)
+    g_tk = @&toks
+    assert lex("echo $( a  b )", 0) == 3, "a field per word"
+    assert word_is(1, "a")
+    assert word_is(2, "b")
+    assert lex("echo \"$( a  b )\"", 0) == 2, "quoted, one word"
+    assert word_is(1, " a  b "), "its last newline gone, its blanks kept"
+    assert lex("echo x$(a b)y", 0) == 3, "the outer fields join their neighbours"
+    assert word_is(1, "xa")
+    assert word_is(2, "by")
+    assert lex("echo $()", 0) == 1, "no output, no word"
+    assert lex("echo $(a | b && c > d)", 0) == 8, "operators in the output are text"
+    assert kind_is(2, TokKind.Word)
+    match g_tk.substituted
+        Some(status) =>
+            assert status == 3, "the command's status is kept"
+        None =>
+            assert false, "a command ran"
+    0
+
+[[test]]
+fn test_substitution_is_one_word_in_an_assignment_or_a_file_name() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    var toks: Tokens = tokenize("", 0, echoed)
+    g_tk = @&toks
+    assert lex("X=1 Y=$(a b)", 0) == 2
+    assert word_is(1, "Y=a b")
+    assert lex("export Y=$(a b)", 0) == 2
+    assert word_is(1, "Y=a b")
+    assert lex("echo Y=$(a b)", 0) == 3, "an argument that only looks like one"
+    assert lex("cat > $(a b)", 0) == 3
+    assert word_is(2, "a b")
+    0
+
+[[test]]
+fn test_substitution_ends_at_its_own_parenthesis() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    var toks: Tokens = tokenize("", 0, echoed)
+    g_tk = @&toks
+    assert lex("\"$(a $(b) c)\"", 0) == 1
+    assert word_is(0, "a $(b) c")
+    assert lex("\"$(a ')' \")\" \\) c)\"", 0) == 1, "a quoted or escaped one is text"
+    assert word_is(0, "a ')' \")\" \\) c")
+    assert lex("\"$(a \"$(b ')')\")\"", 0) == 1, "a substitution in quotes in one"
+    assert word_is(0, "a \"$(b ')')\"")
+    assert lex("'$(a)' \\$x", 0) == 2, "single quotes keep it literal"
+    assert word_is(0, "$(a)")
+    0
+
+[[test]]
+fn test_substitution_refusals() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    var toks: Tokens = tokenize("", 0, echoed)
+    g_tk = @&toks
+    assert lex("echo $(a", 0) == REFUSED
+    assert refused_as(ParseError.UnterminatedCommand)
+    assert lex("echo \"$(a 'b)\"", 0) == REFUSED
+    assert refused_as(ParseError.UnterminatedCommand)
+    for bad in ["$(", "\"$("]
+        var deep: String = string_from("echo ")
+        for _ in 0..1000
+            deep.push_str(bad)
+        assert lex(deep.as_view(), 0) == REFUSED
+        assert refused_as(ParseError.TooDeep), "a level at a time is refused, not followed"
+    assert lex("echo $(a $(b \"$(c)\"))", 0) != REFUSED, "three levels are not too deep"
+    assert lex("echo $((1 + 2))", 0) == REFUSED
+    assert refused_as(ParseError.Arithmetic)
+    assert lex("echo 'a", 0) == REFUSED
+    assert refused_as(ParseError.UnterminatedQuote)
+    0
+
+# scan() finds where an item ends, as tokenize does, and runs nothing.
+[[test]]
+fn test_scan_runs_no_command() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    let line: StrView = "echo $(a && b) && c"
+    g_ran = 0
+    let skipped: Tokens = scan(line, 0)
+    assert g_ran == 0, "nothing ran"
+    assert skipped.ended == ItemEnd.AndThen
+    assert skipped.next == 17
+    assert not skipped.blank
     0

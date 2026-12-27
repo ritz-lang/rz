@@ -48,6 +48,7 @@ BOOTS = {
     "projects/harland/tools/test_deckard_ssh_boot.sh": "deckard_ssh_session.py",
     "projects/harland/tools/test_deckard_monorepo_boot.sh": "deckard_monorepo_session.py",
     "projects/harland/tools/test_msix_boot.sh": "shell_session.py --net",
+    "projects/indium/tools/test_adele_boot.sh": "adele_session.py",
     "projects/rperf/tools/test_indium_boot.sh": "indium_session.py",
     "projects/rperf/tools/matrix.py": "matrix.py",
     "projects/tempest/tools/test_indium_boot.sh": "dump_session.py",

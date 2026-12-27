@@ -1,0 +1,143 @@
+# The agent's state, kept in the file `--state` names for the host that runs
+# it: {"connected": bool, "turn": "idle"|"working", "session": "<steven's id>"}.
+#
+# It is written on each change, whole or not at all: a reader never sees part
+# of one. An adele that is killed leaves its last state, so a reader trusts
+# `connected` and `turn` only while adele runs. A later adele takes up the
+# session it names.
+import ritzlib.fs { discard_file, read_file, rename, write_file }
+import ritzlib.gvec { vec_new }
+import ritzlib.json { Json, JsonMember, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.errno { Errno }
+import ritzlib.ascii { ascii_is_alnum }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+const CONNECTED: StrView = "connected"
+const TURN: StrView = "turn"
+const SESSION: StrView = "session"
+
+# The name the next state is written under, beside the file, until it is whole.
+const NEW_SUFFIX: StrView = ".new"
+
+# Whether a turn is being answered.
+pub enum Work
+    Idle
+    Working
+
+impl Work
+    fn name(self: Work) -> StrView
+        match self
+            Idle => "idle"
+            Working => "working"
+
+fn work_named(name: StrView) -> Option<Work>
+    match name
+        "idle" => Some(Work.Idle)
+        "working" => Some(Work.Working)
+        _ => None
+
+pub struct AgentState
+    connected: bool             # joined to the room
+    work: Work
+    session: String             # steven's session, "" before one
+
+impl AgentState
+    # The file's text: one JSON object on a line.
+    pub fn to_json(self: @AgentState) -> String
+        var root: Json = Json.Object(vec_new<JsonMember>())
+        let _connected: bool = root.set_field(CONNECTED, Json.Bool(self.connected))
+        let _turn: bool = root.set_field(TURN, Json.Str(string_from(self.work.name())))
+        let id: StrView = checked_id(self.session.as_view())
+        let _session: bool = root.set_field(SESSION, Json.Str(string_from(id)))
+        var text: String = root.to_string()
+        text.push('\n')
+        text
+
+    fn same(self: @AgentState, other: @AgentState) -> bool
+        self.connected == other.connected and self.work == other.work and
+            self.session.eq(other.session.as_view())
+
+fn not_connected(session: StrView) -> AgentState
+    AgentState { connected: false, work: Work.Idle, session: string_from(session) }
+
+# `id`, or "" when it could not be one of steven's: steven names a file by
+# it, so it holds letters, digits and inner `-` and `_` only.
+fn checked_id(id: StrView) -> StrView
+    if id.starts_with("-")
+        return ""
+    for c in id
+        if not ascii_is_alnum(c) and c != '-' and c != '_'
+            return ""
+    id
+
+# The state `text` holds, a session that is no id left out; None when it is
+# not a state.
+pub fn parse_state(text: StrView) -> Option<AgentState>
+    let root: Json = match json_parse(text)
+        Ok(value) => value
+        Err(_) => return None
+    let flag: @Json = root.get_field(CONNECTED)?
+    let connected: bool = flag.get_bool()?
+    let work: Work = work_named(root.string_field(TURN)?)?
+    let session: String = string_from(checked_id(root.string_field(SESSION)?))
+    Some(AgentState { connected: connected, work: work, session: session })
+
+# The file, and the state it was last given.
+pub struct StateFile
+    path: String                # "" with no --state: nothing is written
+    last: AgentState
+
+impl StateFile
+    # The file of an adele given no --state.
+    pub fn none() -> StateFile
+        StateFile { path: string_new(), last: not_connected("") }
+
+    # Take up the file at `path`: keep the session it names, and say that
+    # this adele is not connected yet. No file, or one that does not read
+    # (logged), names no session.
+    pub fn open(path: StrView) -> StateFile
+        let session: String = match read_file(path)
+            Ok(text) =>
+                match parse_state(text.as_view())
+                    Some(earlier) => earlier.session
+                    None =>
+                        eprint("adele: {path} is not a state file: starting a new session\n")
+                        string_new()
+            Err(_) => string_new()
+        let last: AgentState = not_connected(session.as_view())
+        let file: StateFile = StateFile { path: string_from(path), last: last }
+        file.write()
+        file
+
+    # The session the file names, "" for none.
+    pub fn session(self: @StateFile) -> StrView
+        self.last.session.as_view()
+
+    # Write `now` when it is not what the file was last given. A failure is
+    # logged, and the next change tries again.
+    pub fn keep(self: @&StateFile, now: AgentState)
+        if now.same(@self.last)
+            return
+        self.last = now
+        self.write()
+
+    fn write(self: @StateFile)
+        if self.path.is_empty()
+            return
+        match replace(self.path.as_view(), self.last.to_json().as_view())
+            Ok(_) => pass
+            Err(e) => eprint("adele: {self.path.as_view()} could not be written: {e.message()}\n")
+
+# Make `text` the whole of the file at `path`, whose one writer this is.
+fn replace(path: StrView, text: StrView) -> Result<(), Errno>
+    var fresh: String = string_from(path)
+    fresh.push_str(NEW_SUFFIX)
+    write_file(fresh.as_view(), text)?
+    match rename(fresh.as_view(), path)
+        Ok(_) => Ok(())
+        Err(e) =>
+            discard_file(fresh.as_view())
+            Err(e)

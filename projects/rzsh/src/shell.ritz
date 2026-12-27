@@ -3,7 +3,10 @@
 # run_line() takes one input line through parse.tokenize() and runs it:
 #
 #   list       pipeline ; pipeline ; ...     (an item ended by `&` instead
-#                                            of `;` runs in the background)
+#                                            of `;` runs in the background;
+#                                            a newline is a `;`)
+#              pipeline && pipeline || ...   (left to right, each run or
+#                                            skipped on the last status)
 #   pipeline   command | command | ...
 #   command    [NAME=VALUE...] | word... [< file] [N> file] [N>> file] [N>&M]
 #
@@ -21,9 +24,9 @@ import common {
 }
 
 import parse {
-    TokKind, Tokens, tokenize, tokens_len, tokens_kind, tokens_word,
-    tokens_is_word, tokens_drop, g_last_status, PARSE_UNTERMINATED, PARSE_AND_LIST,
-    var_set, var_lookup, var_unset, var_export, assignment_pos, is_valid_name,
+    CommandOutput, ItemEnd, TokKind, Tokens, scan, tokenize, tokens_len, tokens_kind,
+    tokens_word, tokens_is_word, tokens_assigns, tokens_drop, g_last_status,
+    var_set, var_lookup, var_unset, var_export, var_unexport, assignment_pos, is_valid_name,
     vars_count, var_exported_name, var_value,
     Envp, vars_build_envp, envp_drop
 }
@@ -33,7 +36,7 @@ import os {
     SpawnError, spawn_error_status,
     os_fork, os_pipe, os_dup, os_dup2, os_close,
     os_open_write, os_open_read, os_wait, os_chdir, os_getcwd,
-    os_disable_raw_mode, os_tty_suspend, os_tty_resume, os_tty_window_probe
+    os_disable_raw_mode, os_is_raw_mode, os_tty_suspend, os_tty_resume, os_tty_window_probe
 }
 
 import ritzlib.sys { sys_exit }
@@ -53,11 +56,18 @@ import stage {
     REDIRECT_FILES, Redirects, Sink, StageScan, scan_stage, is_builtin, Builtin, builtin_named
 }
 import pipeline { run_redirected_harland, run_stages_harland }
+import lists { LineError, check_line, goes_on }
+import subshell { NOT_RUN, read_output, run_in_child }
 import trace { TraceError, trace_run }
+import ritzlib.fd { Pipe, fd_stdout, pipe }
+import ritzlib.int_ops { parse_int }
 
 # sh's statuses for a script it cannot run.
 const SCRIPT_NOT_FOUND: i32 = 127
 const SCRIPT_UNREADABLE: i32 = 126
+
+# The status of a line that could not be parsed.
+const SYNTAX_ERROR: i32 = 2
 
 # ============================================================================
 # stderr
@@ -272,8 +282,9 @@ fn run_builtin_as(builtin: Builtin, args: Span<StrView>) -> i32
         Builtin.Unset => cmd_unset(args)
         Builtin.Help => cmd_help()
         Builtin.Exit =>
+            let typed: bool = os_is_raw_mode()
             os_disable_raw_mode()
-            cmd_exit(args)
+            cmd_exit(args, typed)
         Builtin.Pid => cmd_pid()
         Builtin.Echo => cmd_echo(args)
         Builtin.Ls => cmd_ls(args)
@@ -324,6 +335,15 @@ fn run_command(tk: @Tokens, start: i64, end: i64) -> i32
     let status: i32 = run_command_with(tk, start, end, @&words)
     return status
 
+# True when each word of [start, end), the files of redirections aside, was
+# written as NAME=VALUE.
+fn all_assign(tk: @Tokens, start: i64, end: i64) -> bool
+    for t in start..end
+        let is_file: bool = t > start and tokens_kind(tk, t - 1).names_a_file()
+        if tokens_is_word(tk, t) and not is_file and not tokens_assigns(tk, t)
+            return false
+    true
+
 # Collects the words of [start, end) into `words` (empty on entry) and runs them.
 fn run_command_with(tk: @Tokens, start: i64, end: i64, words: @&Vec<StrView>) -> i32
     let r: Redirects = match scan_stage(tk, start, end, words)
@@ -337,23 +357,13 @@ fn run_command_with(tk: @Tokens, start: i64, end: i64, words: @&Vec<StrView>) ->
     let argc: i64 = args.len
 
     # NAME=VALUE ... with no command sets shell variables.
-    if argc > 0 and assignment_pos(args[0]) >= 0
-        var all: bool = true
-        var i: i64 = 0
-        while i < argc
-            if assignment_pos(args[i]) < 0
-                all = false
-            i = i + 1
-        if all
-            i = 0
-            while i < argc
-                let a: StrView = args[i]
-                let eq: i64 = assignment_pos(a)
-                if var_set(a.take(eq), a.skip(eq + 1), 0) != 0
-                    eputs3("rzsh: cannot set ", a, "\n")
-                    return 1
-                i = i + 1
-            return 0
+    if argc > 0 and all_assign(tk, start, end)
+        for a in args
+            let eq: i64 = assignment_pos(a)
+            if eq < 0 or var_set(a.take(eq), a.skip(eq + 1), 0) != 0
+                eputs3("rzsh: cannot set ", a, "\n")
+                return 1
+        return tk.substituted.unwrap_or(0)
 
     if r.is_plain()
         if argc == 0
@@ -522,29 +532,73 @@ fn run_stages(tk: @Tokens, bounds: @Vec<i64>, stages: i64) -> i32
 # Entry point
 # ============================================================================
 
-# Runs one input line; returns (and records for `$?`) the last status.
+# Runs one item: its status, or `$?` as it was for a blank one.
+fn run_item(tk: @Tokens) -> i32
+    let n: i64 = tokens_len(tk)
+    if tk.ended == ItemEnd.Background
+        return run_background(tk, 0, n)
+    if n > 0
+        return run_pipeline(tk, 0, n)
+    if tk.blank then g_last_status else tk.substituted.unwrap_or(0)
+
+# Runs one input line; returns (and records for `$?`) the last status. A
+# line with a syntax error runs nothing: status 2.
 pub fn run_line(line: StrView) -> i32
+    match check_line(line)
+        Some(why) =>
+            err_str(why.describe().as_view())
+            g_last_status = SYNTAX_ERROR
+            return SYNTAX_ERROR
+        None => pass
     var pos: i64 = 0
+    var before: ItemEnd = ItemEnd.Next
     while pos >= 0
-        var tk: Tokens = tokenize(line, pos)
-        if tk.err == PARSE_UNTERMINATED
-            err_str("rzsh: syntax error: unterminated quote\n")
-            tokens_drop(@&tk)
-            g_last_status = 2
-            return 2
-        if tk.err == PARSE_AND_LIST
-            err_str("rzsh: syntax error: `&&` is not supported\n")
-            tokens_drop(@&tk)
-            g_last_status = 2
-            return 2
-        let n: i64 = tokens_len(@tk)
-        if tk.background
-            g_last_status = run_background(@tk, 0, n)
-        else if n > 0
-            g_last_status = run_pipeline(@tk, 0, n)
-        pos = tk.next
-        tokens_drop(@&tk)
+        let runs: bool = goes_on(before, g_last_status)
+        let item: Tokens = if runs then tokenize(line, pos, command_output) else scan(line, pos)
+        if runs
+            g_last_status = run_item(@item)
+        before = item.ended
+        pos = item.next
     return g_last_status
+
+# ============================================================================
+# $(command)
+# ============================================================================
+
+# Runs `line` for a `$(...)`, in a child so that it changes nothing here.
+[[target_os = "linux"]]
+fn command_output(line: StrView) -> CommandOutput
+    var ends: Pipe = match pipe()
+        Ok(made) => made
+        Err(_) =>
+            err_str("rzsh: pipe failed\n")
+            return CommandOutput { text: string_new(), status: NOT_RUN }
+    let pid: i32 = os_fork()
+    if pid == 0
+        os_dup2(ends.write.raw(), fd_stdout().raw())
+        ends.close_quiet()
+        sys_exit(run_line(line))
+    ends.write.close_quiet()
+    let text: String = read_output(@ends.read)
+    ends.read.close_quiet()
+    let status: i32 = if pid > 0 then os_wait(pid) else NOT_RUN
+    CommandOutput { text: text, status: status }
+
+[[target_os = "harland"]]
+fn command_output(line: StrView) -> CommandOutput
+    run_in_child(line, g_last_status)
+
+# The child's half of a `$(...)` on Harland, main's `-s`: `args` are the
+# parent's `$?`, the line, and the names of the variables it does not export
+# (subshell_args).
+pub fn run_subshell(args: Span<StrView>) -> i32
+    if args.len < 2
+        err_str("rzsh: -s needs a status and a line\n")
+        return SYNTAX_ERROR
+    g_last_status = parse_int<i32>(args[0], 10).unwrap_or(0)
+    for name in args.from(2)
+        var_unexport(name)
+    run_line(args[1])
 
 # ============================================================================
 # The rc file: ~/.rzshrc
