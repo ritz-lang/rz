@@ -139,6 +139,13 @@ ACCEPTED = {
         + MAIN.replace("0", "if A and not B then 3 else 1"), 3),
     "char_in_a_float": (
         "const K: f64 = 'A' + 0.5\n" + MAIN.replace("0", "if K == 65.5 then 3 else 1"), 3),
+    # An item gated to another target is dropped before its array lengths
+    # fold, so they may name a const gated out with it.
+    "array_length_gated_out_with_its_const": (
+        '[[target_os = "harland"]]\nconst GATED_LEN: i64 = 4\n\n'
+        '[[target_os = "harland"]]\nstruct Gated\n    a: [GATED_LEN]i64\n\n'
+        '[[target_os = "harland"]]\nfn gated(a: [GATED_LEN]i64) -> [GATED_LEN]i64\n'
+        "    [0; GATED_LEN]\n" + MAIN.replace("0", "3"), 3),
 }
 
 
