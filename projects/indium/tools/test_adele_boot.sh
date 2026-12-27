@@ -19,6 +19,9 @@
 #   STANDIN_ARGS=--realistic  long streamed replies and an MCP call per turn
 #   SMP=N                     the guest's CPUs (default 4)
 #   STANDIN_HOST=NAME         a name for 10.0.2.2 the guest looks up (default the address)
+#   ADELE_SCENARIO=live       one room's life (adele_session.py's header): an
+#                             edit and a compound command, a killed steven,
+#                             a killed adele, one session throughout
 #   ADELE_SCENARIO=answer|dead-api|silent-api|kill-tool|kill-steven   what each turn meets
 #                             (adele_session.py's header); the failure ones
 #                             restart steven every turn, and check no kernel
@@ -95,12 +98,20 @@ make_pki >"$WORK/openssl.log" 2>&1 \
 printf '%s\n' "standin-adele-token" > "$WORK/adele-token"
 printf '%s\n' "CLAUDE_CODE_OAUTH_TOKEN=standin-steven-token" > "$WORK/account.env"
 
+services=()
+if [ "$ADELE_SCENARIO" = live ]; then
+    mkdir -p "$WORK/services"
+    cp "$PROJECTS_DIR/indium/services/netd.toml" "$SCRIPT_DIR"/adele_live/*.toml "$WORK/services/" \
+        || setup_error "the service manifests are missing"
+    services=(--services "$WORK/services")
+fi
+
 mkdir -p "$WORK/esp/EFI/BOOT" "$WORK/esp/harland"
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
     --file "$WORK/ca.pem:/etc/standin/ca.pem" \
     --file "$WORK/adele-token:/etc/standin/adele-token" \
     --file "$WORK/account.env:/etc/standin/account.env" \
-    --output "$WORK/initramfs.qcow2" >/dev/null \
+    "${services[@]}" --output "$WORK/initramfs.qcow2" >/dev/null \
     || { echo "FAIL: mkinitramfs failed"; exit 1; }
 cp "$LOADER_EFI" "$WORK/esp/EFI/BOOT/BOOTX64.EFI"
 cp "$KERNEL_ELF" "$WORK/esp/harland/kernel.elf"
@@ -114,6 +125,7 @@ fi
 
 scenario_args=()
 case "$ADELE_SCENARIO" in
+    live) scenario_args=(--script "$SCRIPT_DIR/adele_live/script.json") ;;
     silent-api) scenario_args=(--silent-port-file "$WORK/silent-port") ;;
     kill-tool) scenario_args=(--tool-command "$HANGING_TOOL" --tool-timeout-ms 5000) ;;
     kill-steven) scenario_args=(--tool-command "$HANGING_TOOL" --tool-background --stall-after-tool) ;;
@@ -162,6 +174,10 @@ if [ "$rc" -ne 0 ]; then
     tail -n 80 "$WORK/standin.log" 2>/dev/null
     cat "$WORK/standin-err.log" 2>/dev/null
     exit 1
+fi
+if [ "$ADELE_SCENARIO" = live ]; then
+    echo "PASS (live): a room edits a file and runs a compound command, and keeps its session past a killed steven and a killed adele"
+    exit 0
 fi
 echo "PASS ($ADELE_SCENARIO): adele's stevens end every turn on Harland, rooms side by side, leave no kernel pool fuller and the shell able to spawn"
 exit 0

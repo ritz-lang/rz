@@ -98,7 +98,7 @@ API with a real account, beyond the scripted tests every row has.
 | `/rewind` checkpoints | yes, live: each file a write tool changes is kept as it was before the prompt |
 | `@image.png`, `@file.pdf`, Ctrl-V image paste | yes, live for `@`: sent as image and document blocks; Ctrl-V reads the clipboard with `wl-paste` or `xclip` |
 | `ANTHROPIC_BASE_URL` | yes: an `https://host[:port]` origin, with at most a trailing `/`, used for the TLS name, the Host header and the lookup (none for an IP literal); a path, an `http://` URL or a bad port is refused. The certificate is checked against `SSL_CERT_FILE` when that is set |
-| Sandboxed Bash (`sandbox.enabled`, `sandbox.network`) | yes, live, on Linux with `bwrap`: the filesystem read-only but for the workspace, granted directories and a private /tmp; the network cut off when asked. With no `bwrap` a sandboxed Bash call is refused |
+| Sandboxed Bash (`sandbox.enabled`, `sandbox.network`) | yes, live, on Linux with `bwrap`: the filesystem read-only but for the workspace, granted directories and a private /tmp; the network cut off when asked. With no `bwrap` a sandboxed Bash call is refused, so on Harland leave it off: there the service's own namespace confines steven |
 
 A repository's own settings file can tighten the sandbox but not loosen
 it, and cannot set a status line command or enable plugins: those run
@@ -113,4 +113,5 @@ code, so they come from the user's settings only.
   as `default`. `plan` and `bypassPermissions` behave as Claude Code's do,
   and settings rules can still ask for or deny any tool.
 - **Where the binary runs.** Steven runs on Linux and on Harland, where
-  Bash is rzsh, which has no `&&`, `||` or `$(...)`.
+  Bash is rzsh: lists, pipes, redirection and `$(...)`, but no `if`,
+  `for` or globbing.

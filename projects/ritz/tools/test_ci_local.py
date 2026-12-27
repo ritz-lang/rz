@@ -1170,6 +1170,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_grab_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
+        "ADELE_SCENARIO=live bash projects/indium/tools/test_adele_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_deckard_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_deckard_ssh_boot.sh",
@@ -2285,7 +2287,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 86, names
+    assert len(names) == 87, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -3833,6 +3835,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland with a damaged /var (the scrub repairs it, damage is named by path)',
     'Boot harland and run /bin/dig against a hermetic DNS fixture',
     'Boot harland and run /bin/grab against a hermetic HTTP(S) fixture',
+    "Boot harland and keep an adele room's session past a killed steven and a killed adele",
     'Boot harland and clone and fetch with /bin/deckard',
     'Boot harland and clone, fetch and push over ssh with /bin/deckard',
     "Boot harland and run Alpine's apk under lx on VMX (install, reboot, vfork storm, nginx)",

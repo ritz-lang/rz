@@ -17,14 +17,18 @@ import src.common {
 }
 import ritzlib.fd { fd_borrow }
 import ritzlib.errno { Errno }
-import ritzlib.fs { chmod, rmdir, unlink, write_file }
+import ritzlib.fs { chmod, path_exists, rmdir, unlink, write_file }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.string
 import ritzlib.strview { StrView, strview_from_bytes }
 import ritzlib.testlib { buf_eq, capture, sandbox_path }
 
-import src.shell { rc_path, run_line, run_builtin, run_rc, run_script }
+import src.parse {
+    Envp, EnvpVars, envp_drop, g_environ, var_set, var_unset, vars_build_envp, vars_build_envp_of,
+}
+import src.shell { rc_path, run_line, run_builtin, run_rc, run_script, run_subshell }
+import src.subshell { subshell_args }
 
 var g_out: [512]u8
 var g_out_len: i64 = 0
@@ -598,8 +602,175 @@ fn test_background_refusals() -> i32
     assert run("echo a | cat &") == 2
     assert run("cat < /dev/null &") == 2
     assert run("&") == 2
-    assert run("true && true") == 2
+    assert run("true && sleep 0 &") == 2, "nor a list"
     assert out_differs("") == 0
+    0
+
+[[test]]
+fn test_and_or_lists() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    assert run("true && echo yes || echo no") == 0
+    assert out_differs("yes\n") == 0
+    assert run("false && echo yes || echo no") == 0
+    assert out_differs("no\n") == 0
+    assert run("true || echo a && echo b") == 0, "`&&` and `||` bind alike, left to right"
+    assert out_differs("b\n") == 0
+    assert run("false && echo a ; echo b") == 0, "`;` starts afresh"
+    assert out_differs("b\n") == 0
+    assert run("false && echo a") == 1, "a skipped command leaves the status"
+    assert run("false || sh -c 'exit 4'") == 4
+    assert run("echo a | sh -c 'exit 3' || echo $?") == 0, "a pipeline is one command of it"
+    assert out_differs("3\n") == 0
+    assert run("cd / && pwd") == 0
+    assert out_differs("/\n") == 0
+    assert run("$RZSH_NO_SUCH_VARIABLE && echo ran") == 0, "no command is a success"
+    assert out_differs("ran\n") == 0
+    0
+
+[[test]]
+fn test_command_substitution() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    assert run("echo a$(echo b)c \"$(printf 'd  e\\n\\n')\"") == 0
+    assert out_differs("abc d  e\n") == 0
+    assert run("X=kept ; echo $(X=lost ; echo $X) $X") == 0, "its variables are its own"
+    assert out_differs("lost kept\n") == 0
+    assert run("X=in ; echo $(echo $X)") == 0, "and it sees the shell's"
+    assert out_differs("in\n") == 0
+    assert run("sh -c 'exit 5' ; echo $(echo $?)") == 0
+    assert out_differs("5\n") == 0
+    assert run("echo $(echo $(echo deep))") == 0
+    assert out_differs("deep\n") == 0
+    assert run("echo $(exit 3) end") == 0, "a script's exit says nothing"
+    assert out_differs("end\n") == 0
+    0
+
+# The status of a command that is only assignments is its substitution's.
+[[test]]
+fn test_command_substitution_status() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    assert run("X=$(sh -c 'echo out ; exit 6') || echo \"$? $X\"") == 0
+    assert out_differs("6 out\n") == 0
+    assert run("X=$(true) && echo ok") == 0
+    assert out_differs("ok\n") == 0
+    assert run("$(false) || echo none") == 0, "nor a word left to run"
+    assert out_differs("none\n") == 0
+    assert run("echo $(false)") == 0, "a command that ran has its own"
+    0
+
+# More than a pipe holds is read as it is written.
+[[test]]
+fn test_command_substitution_of_a_long_output() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    assert run("X=$(seq 1 40000) ; echo \"$X\" | tail -n 1") == 0
+    assert out_differs("40000\n") == 0
+    0
+
+# A skipped command's substitutions are skipped with it.
+[[test]]
+fn test_a_skipped_substitution_does_not_run() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    let dir: String = scratch_dir()
+    let mark: String = in_dir(@dir, "ran")
+    var line: String = string_new()
+    format_into(@&line, "false && echo $(touch {mark.as_view()}) ; true || echo $(touch {mark.as_view()})")
+    let status: i32 = run(line.as_view())
+    let ran: bool = path_exists(mark.as_view())
+    let _ = unlink(mark.as_view())
+    let _ = rmdir(dir.as_view())
+    assert status == 0
+    assert not ran, "neither ran"
+    0
+
+# How Harland runs a substitution: the shell's own variables, unexported,
+# and `$?`, handed to a child shell on its command line.
+[[test]]
+fn test_subshell_args_carry_the_shell() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    var_set("X", "a 'b", 0)
+    var_set("Y", "seen", 1)
+    var_set("GONE", "no", 0)
+    var_unset("GONE")
+    let args: Vec<String> = subshell_args("echo $X $?", 7)
+    assert args.len == 5, "an exported or unset variable is not among them"
+    assert args[0].as_view().eq("rzsh")
+    assert args[1].as_view().eq("-s")
+    assert args[2].as_view().eq("7")
+    assert args[3].as_view().eq("echo $X $?")
+    assert args[4].as_view().eq("X"), "its name, never its value"
+    var all: Envp = vars_build_envp_of(EnvpVars.All)
+    let entries: [StrView] = all.entries()
+    assert has_entry(entries, "X=a 'b"), "the child is given the unexported variable"
+    assert has_entry(entries, "Y=seen"), "and the exported one"
+    assert not has_entry(entries, "GONE="), "not an unset one"
+    envp_drop(@&all)
+    var given: Envp = vars_build_envp()
+    assert not has_entry(given.entries(), "X="), "a program is not given the unexported one"
+    envp_drop(@&given)
+    0
+
+fn has_entry(entries: [StrView], start: StrView) -> bool
+    for entry in entries
+        if entry.starts_with(start)
+            return true
+    false
+
+fn subshell_runs() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    let env: [2]StrView = ["X=a b", "PATH=/usr/bin:/bin"]
+    g_environ = @env
+    let args: []StrView = ["7", "echo $X $? ; env | grep -c ^X= ; false", "X", "Z"]
+    run_subshell(@args)
+
+[[test]]
+fn test_run_subshell_takes_up_the_shell() -> i32
+    match capture(subshell_runs)
+        Ok(c) =>
+            assert buf_eq(c.output(), "a b 7\n0\n"), "the variables, unexported, and `$?`"
+            assert c.status.exit_code == 1, "the line's status"
+        Err(_) =>
+            assert false, "capture"
+    0
+
+[[test]]
+fn test_list_syntax_errors_run_nothing() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    assert run("echo a &&") == 2
+    assert out_differs("") == 0
+    assert run("echo a && ; echo b") == 2
+    assert out_differs("") == 0
+    assert run("&& echo a") == 2
+    assert run("echo a ; || echo b") == 2
+    assert out_differs("") == 0
+    assert run("echo a || && echo b") == 2
+    assert run("echo a ; echo 'open") == 2
+    assert out_differs("") == 0
+    assert run("echo a ; echo $(open") == 2
+    assert out_differs("") == 0
+    assert run("echo $((1 + 1))") == 2
+    0
+
+[[test]]
+fn test_an_assignment_with_a_redirection_assigns() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    assert run("X=1 > /dev/null ; echo $X") == 0
+    assert out_differs("1\n") == 0
+    0
+
+[[test]]
+fn test_a_script_of_several_lines() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    assert run("# it's a script\necho one\n\necho two &&\n  echo three\nfalse\n") == 1
+    assert out_differs("one\ntwo\nthree\n") == 0
     0
 
 [[test]]

@@ -1,0 +1,87 @@
+# subshell.ritz - a `$(...)` command in a child shell
+#
+# Harland has no fork, so the child is `rzsh -s STATUS LINE NAME...`: `$?` and
+# the line are on its command line, every variable in its environment, and
+# the NAMEs say which of them are not exported. A value is never on the
+# command line, which any process can read. On Linux the child is a fork
+# (shell.ritz), which holds them all already.
+
+import os {
+    SpawnError, os_default_path, os_spawn_io, os_tty_resume, os_tty_suspend, os_wait,
+    spawn_error_status,
+}
+import parse {
+    CommandOutput, Envp, EnvpVars, envp_drop, var_lookup, var_unexported_name, vars_build_envp_of,
+    vars_count,
+}
+import rawio { err_str }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+
+# The status of a command whose pipe could not be made.
+pub const NOT_RUN: i32 = 126
+
+# The words that run `line` in a child shell with `status` as its `$?`,
+# naming the variables it is not to export.
+pub fn subshell_args(line: StrView, status: i32) -> Vec<String>
+    var args: Vec<String> = vec_new<String>()
+    args.push(string_from("rzsh"))
+    args.push(string_from("-s"))
+    args.push(string_from_i64(status as i64))
+    args.push(string_from(line))
+    for idx in 0..vars_count()
+        match var_unexported_name(idx)
+            Some(name) => args.push(string_from(name))
+            None => pass
+    args
+
+# Everything `from` holds until its writers close it, less the NULs a word
+# can't have.
+pub fn read_output(from: @Fd) -> String
+    var raw: String = string_new()
+    match from.read_to_end(@&raw)
+        Ok(_) => pass
+        Err(e) =>
+            err_str("rzsh: $(...): ")
+            err_str(e.message())
+            err_str("\n")
+    if raw.as_view().find_byte(0) >= raw.len()
+        return raw
+    var text: String = string_new()
+    for c in raw.as_view()
+        if c != 0
+            text.push(c)
+    text
+
+# Run `line` in a child shell whose `$?` starts as `status`: what it printed,
+# and its status.
+[[target_os = "harland"]]
+pub fn run_in_child(line: StrView, status: i32) -> CommandOutput
+    var ends: Pipe = match pipe()
+        Ok(made) => made
+        Err(_) =>
+            err_str("rzsh: pipe failed\n")
+            return CommandOutput { text: string_new(), status: NOT_RUN }
+    let words: Vec<String> = subshell_args(line, status)
+    var views: Vec<StrView> = vec_new<StrView>()
+    for i in 0..words.len
+        views.push(words[i].as_view())
+    var env: Envp = vars_build_envp_of(EnvpVars.All)
+    defer envp_drop(@&env)
+    let search: StrView = var_lookup("PATH").unwrap_or(os_default_path())
+    let was_raw: bool = os_tty_suspend()
+    defer os_tty_resume(was_raw)
+    let started: Result<i32, SpawnError> = os_spawn_io(
+        span_from_vec(@views), search, @env, 0, ends.write.raw(), 2)
+    ends.write.close_quiet()
+    let text: String = read_output(@ends.read)
+    ends.read.close_quiet()
+    let ended: i32 = match started
+        Ok(pid) => os_wait(pid)
+        Err(e) => spawn_error_status(e)
+    CommandOutput { text: text, status: ended }

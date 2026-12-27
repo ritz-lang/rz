@@ -1,0 +1,147 @@
+# The state file `--state` names: what it says, what a restarted adele takes
+# from it, and that a reader never sees part of one.
+import ritzlib.fs { is_file, list_dir, mkdir_all, path_join, read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { expect_write, sandbox_path }
+
+import lib.cli { Options, parse_args }
+import lib.state { AgentState, StateFile, Work, parse_state }
+
+[[test_helper]]
+fn scratch(name: StrView) -> String
+    let dir: String = sandbox_path("adele-state", name)
+    assert mkdir_all(dir.as_view()).is_ok(), "the scratch directory was made"
+    dir
+
+fn text_of(path: @String) -> String
+    read_file(path.as_view()).unwrap_or(string_new())
+
+fn state(connected: bool, work: Work, session: StrView) -> AgentState
+    AgentState { connected: connected, work: work, session: string_from(session) }
+
+[[test]]
+fn test_state_is_one_json_object() -> i32
+    let busy: AgentState = state(true, Work.Working, "1790000000123")
+    assert busy.to_json().as_view().eq("{\"connected\": true, \"turn\": \"working\", \"session\": \"1790000000123\"}\n"), "a turn"
+    let idle: AgentState = state(false, Work.Idle, "")
+    assert idle.to_json().as_view().eq("{\"connected\": false, \"turn\": \"idle\", \"session\": \"\"}\n"), "before a session"
+    match parse_state(busy.to_json().as_view())
+        Some(read) =>
+            assert read.connected and read.work == Work.Working, "it reads back"
+            assert read.session.as_view().eq("1790000000123"), "with its session"
+        None =>
+            assert false, "it reads back"
+    0
+
+[[test]]
+fn test_state_refuses_what_is_not_one() -> i32
+    assert parse_state("").is_none(), "an empty file"
+    assert parse_state("{\"connected\":tru").is_none(), "a torn one"
+    assert parse_state("[]").is_none(), "another shape"
+    assert parse_state("{\"connected\":true,\"turn\":\"busy\",\"session\":\"1\"}").is_none(), "a turn that is neither"
+    assert parse_state("{\"connected\":true,\"turn\":\"idle\"}").is_none(), "no session member"
+    0
+
+# Steven joins the id into a file name: one that is a path, or that would
+# read as an option, names no session.
+[[test]]
+fn test_state_takes_no_session_that_is_not_an_id() -> i32
+    let bad: []StrView = ["../../other", "a/b", "--continue", ".", "a b"]
+    for id in bad
+        let kept: String = state(true, Work.Idle, id).to_json()
+        assert kept.as_view().contains("\"session\": \"\""), "not written"
+        var text: String = string_from("{\"connected\":false,\"turn\":\"idle\",\"session\":\"")
+        text.push_str(id)
+        text.push_str("\"}")
+        match parse_state(text.as_view())
+            Some(read) =>
+                assert read.session.is_empty(), "not read"
+            None =>
+                assert false, "the rest still reads"
+    0
+
+[[test]]
+fn test_state_file_keeps_the_session_across_a_start() -> i32
+    let dir: String = scratch("start")
+    defer remove_dir_all(dir.as_view())
+    let path: String = path_join(dir.as_view(), "adele.state")
+    var first: StateFile = StateFile.open(path.as_view())
+    assert first.session().is_empty(), "no file, no session"
+    assert text_of(@path).as_view().contains("\"connected\": false"), "a start is not a connection"
+    first.keep(state(true, Work.Working, "42"))
+    assert text_of(@path).as_view().contains("\"turn\": \"working\""), "the change is written"
+    # Killed here: the file still says connected and working.
+    let again: StateFile = StateFile.open(path.as_view())
+    assert again.session().eq("42"), "the session is taken up"
+    let text: String = text_of(@path)
+    assert text.as_view().eq("{\"connected\": false, \"turn\": \"idle\", \"session\": \"42\"}\n"), "and the rest starts over"
+    0
+
+[[test]]
+fn test_state_file_is_written_only_on_a_change() -> i32
+    let dir: String = scratch("change")
+    defer remove_dir_all(dir.as_view())
+    let path: String = path_join(dir.as_view(), "adele.state")
+    var file: StateFile = StateFile.open(path.as_view())
+    file.keep(state(true, Work.Idle, "42"))
+    expect_write(path.as_view(), "mark")
+    file.keep(state(true, Work.Idle, "42"))
+    assert text_of(@path).as_view().eq("mark"), "the same state is not written again"
+    file.keep(state(true, Work.Idle, "43"))
+    assert text_of(@path).as_view().contains("\"43\""), "a new session is"
+    match list_dir(dir.as_view())
+        Ok(names) =>
+            assert names.len() == 1, "nothing is left beside it"
+        Err(_) =>
+            assert false, "the directory lists"
+    0
+
+[[test]]
+fn test_state_file_that_does_not_read_is_a_fresh_start() -> i32
+    let dir: String = scratch("garbled")
+    defer remove_dir_all(dir.as_view())
+    let path: String = path_join(dir.as_view(), "adele.state")
+    expect_write(path.as_view(), "{\"connected\":tr")
+    let file: StateFile = StateFile.open(path.as_view())
+    assert file.session().is_empty(), "no session"
+    assert parse_state(text_of(@path).as_view()).is_some(), "and it is replaced"
+    0
+
+# A file that cannot be written is told in the log; adele goes on.
+[[test]]
+fn test_state_file_in_no_directory_does_not_stop_adele() -> i32
+    let dir: String = scratch("nowhere")
+    defer remove_dir_all(dir.as_view())
+    let path: String = path_join(dir.as_view(), "missing/adele.state")
+    var file: StateFile = StateFile.open(path.as_view())
+    file.keep(state(true, Work.Working, "42"))
+    assert file.session().eq("42"), "what it holds is kept all the same"
+    assert not is_file(path.as_view()), "nothing was written"
+    0
+
+# With no --state there is no file, and nothing is remembered.
+[[test]]
+fn test_no_state_file_writes_nothing() -> i32
+    var file: StateFile = StateFile.none()
+    file.keep(state(true, Work.Working, "42"))
+    assert not is_file(".new"), "no file is made of an empty path"
+    0
+
+[[test]]
+fn test_state_is_an_option() -> i32
+    let plain: []StrView = ["adele", "agent", "--room", "r"]
+    match parse_args(@plain)
+        Ok(opts) =>
+            assert opts.state.is_none(), "no file by default"
+        Err(_) =>
+            assert false, "a room is enough"
+    let given: []StrView = ["adele", "agent", "--room", "r", "--state", "/run/adele.state"]
+    match parse_args(@given)
+        Ok(opts) =>
+            assert opts.state.unwrap_or(string_new()).as_view().eq("/run/adele.state"), "the path given"
+        Err(_) =>
+            assert false, "--state parses"
+    0

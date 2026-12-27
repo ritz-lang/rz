@@ -16,7 +16,10 @@ The shell provides basic interactive use: a prompt, command history, line editin
 - Built-in commands: help, exit, cd, pwd, export, unset, pid, echo, clear, ls
 - Shell variables (`N=V`, `export N=V`) and expansion: `$N`, `${N}`, `$?`,
   and `~`, `~/path`, `~user` at the start of a word
-- Quoting (`'...'`, `"..."`, `\x`), `;` lists, `#` comments
+- Quoting (`'...'`, `"..."`, `\x`), `;` and newline lists, `&&` and `||`,
+  `cmd &`, `#` comments, a backslash that joins two lines
+- Command substitution, `$(...)`: split into words unless it is quoted or
+  assigned; an assignment's status is its command's (`X=$(false) || ...`)
 - Redirection (`>`, `>>`, `<`; `2>file`, `2>>file`, `2>&1`, `1>&2`) and
   pipelines (`a | b`), on Linux by fork/dup2 and on harland by spawn_io
   children joined by pipes
@@ -34,7 +37,8 @@ The shell provides basic interactive use: a prompt, command history, line editin
   ```
   export PATH=/bin:$HOME/.linux/alpine/usr/bin:$HOME/.linux/alpine/bin
   ```
-- Not supported: `&&`, `||`, `&`, globbing, `$(...)`, here-docs
+- Not supported: globbing, `` `...` ``, `$((...))`, here-docs, `if`, `for`,
+  `NAME=VALUE cmd`, a list or a builtin in the background
 - Directory listing via OS abstraction layer
 - Cross-platform: compiles for both Harland and Linux
 - Conditional compilation via `[[target_os]]` attributes

@@ -32,7 +32,13 @@ ADELE_SCENARIO picks what a turn meets:
   kill-steven that pipeline in the background, then the API never answers
               the tool's result: steven goes silent with the pipeline
               running, and adele's hung limit stops steven with it
-In every scenario but answer, adele runs with ADELE_HUNG_LIMIT_S (default
+  live        one room with `--state`, run by svcd (adele_live/room.toml):
+              a turn writes a file, edits it and runs a compound command
+              (adele_live/script.json, the stand-in's --script), then
+              steven is killed and the next turn is answered, then adele is
+              killed and svcd starts it again. Every turn is of one steven
+              session, and the state file says so
+In every scenario but answer and live, adele runs with ADELE_HUNG_LIMIT_S (default
 8) and ROUNDS defaults to 8. In dead-api, silent-api and kill-steven
 adele stops each silent steven and starts a fresh one on the next turn,
 so ROUNDS x ROOMS turns are that many steven restarts, and each turn must
@@ -57,6 +63,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import socket
 import ssl
 import subprocess
@@ -72,9 +79,9 @@ from shell_session import (  # noqa: E402
     Console, NETD_CONFIGURED, PROMPT, _lines, _listing, _ok, before_prompt,
 )
 
-SCENARIOS = ("answer", "dead-api", "silent-api", "kill-tool", "kill-steven")
+SCENARIOS = ("answer", "live", "dead-api", "silent-api", "kill-tool", "kill-steven")
 SCENARIO = os.environ.get("ADELE_SCENARIO", "answer")
-FAILING = SCENARIO != "answer"
+FAILING = SCENARIO not in ("answer", "live")
 # The scenarios whose turns end in the stand-in's answer.
 ANSWERED = SCENARIO in ("answer", "kill-tool")
 ROOMS = int(os.environ.get("ADELE_ROOMS", "3"))
@@ -84,6 +91,11 @@ HUNG_S = int(os.environ.get("ADELE_HUNG_LIMIT_S", "8"))
 DEAD_HOST = "10.0.2.99"
 POOLS = ("pipes", "procs", "jobs", "exchanges", "shm", "channels")
 RECOVERY_ROOM = "rok"
+LIVE_ROOM = "live"
+LIVE_FIRST = "MEND the bell"    # adele_live/script.json has this chat's calls
+LIVE_DIR = "/tmp/live"          # the room's workspace, and where its state file is
+LIVE_STATE = f"{LIVE_DIR}/adele.state"
+PROC_NAME = 10                  # /sys/proc/table's name column; the pid is the first
 NO_TOOL = "NO_TOOL"     # the stand-in answers such a chat at once, with no tool call
 # Longer than one turn takes, shorter than steven's 120 s connect timeout
 # plus a turn: a turn that waits out a connect fails.
@@ -116,6 +128,10 @@ class Standin:
 
     def replies(self, room: str) -> list[str]:
         return self.call("GET", f"/standin/replies?room={room}").get("replies", [])
+
+    def requests(self) -> list[dict]:
+        """What each Messages request held (the stand-in's --script)."""
+        return self.call("GET", "/standin/requests").get("requests", [])
 
     def ended(self, room: str) -> int:
         """Turns of `room` that ended: final answers and adele's error frames."""
@@ -174,6 +190,112 @@ def start_room(run, room: str):
     run(f"rzsh -c 'adele agent --room {room} --model haiku > /tmp/adele-{room}.log 2>&1' &", None)
 
 
+def pids_of(run, name: str) -> list[str]:
+    """The pids of the processes named `name`."""
+    rows = [line.split("\t") for line in run("cat /sys/proc/table", None) or []]
+    return [row[0] for row in rows
+            if len(row) > PROC_NAME and os.path.basename(row[PROC_NAME]).removesuffix(".elf") == name]
+
+
+def live_state(run) -> dict:
+    """What the state file says; {} when it does not read."""
+    for line in run(f"cat {LIVE_STATE}", None) or []:
+        try:
+            return json.loads(line)
+        except ValueError:
+            continue
+    return {}
+
+
+def live_kill(run, name: str) -> int:
+    """End the one process named `name`, through the killer service."""
+    pids = pids_of(run, name)
+    rc = _ok(len(pids) == 1, f"one {name} runs", " ".join(pids).encode())
+    if rc != 0:
+        return rc
+    run(f"echo {pids[0]} > {LIVE_DIR}/kill", None)
+    run("svc restart killer", None)
+    gone = wait_until(lambda: pids[0] not in pids_of(run, name), 30)
+    return _ok(bool(gone), f"the killed {name} is gone", b"")
+
+
+def live_joined(run, standin: Standin, times: int) -> int:
+    """The room's adele has joined for the `times`th time, and says so."""
+    joined = wait_until(lambda: standin.stats().get("ws_joins", 0) == times, JOIN_S)
+    said = wait_until(lambda: live_state(run).get("connected"), 30) if joined else None
+    return (_ok(bool(joined), f"adele joins its room (join {times})", b"")
+            | _ok(bool(said), "the state file says connected", b""))
+
+
+def live_settled(run, session: str, when: str) -> int:
+    """The state file, once the turn is over; `session` "" is any."""
+    wait_until(lambda: live_state(run).get("turn") == "idle", 30)
+    state = live_state(run)
+    named = state.get("session", "")
+    return _ok(named != "" and session in ("", named)
+               and state.get("connected") is True and state.get("turn") == "idle",
+               f"{when}, the state file says connected, idle and the session",
+               json.dumps(state).encode())
+
+
+def live_answered(standin: Standin, text: str, what: str) -> int:
+    """The room's chat is answered, in a session that began with LIVE_FIRST."""
+    before = len(standin.replies(LIVE_ROOM))
+    standin.chat(LIVE_ROOM, text)
+    got = wait_until(lambda: standin.replies(LIVE_ROOM)[before:], TURN_S)
+    answer = got[0] if got else ""
+    rc = _ok(answer.startswith("pong "), what, answer.encode())
+    texts = " ".join((standin.requests() or [{"texts": []}])[-1]["texts"])
+    return rc | _ok(LIVE_FIRST in texts and text in texts,
+                    "and its request holds the room's first chat", texts[-300:].encode())
+
+
+def live_room(run, standin: Standin) -> int:
+    """One room's life: work, a killed steven, a killed adele."""
+    run(f"mkdir -p {LIVE_DIR}", None)
+    run(f"echo {STANDIN_HOST}:{standin.port} > {LIVE_DIR}/host", None)
+    run("svc restart room", None)
+    if live_joined(run, standin, 1) != 0:
+        return 1
+
+    rc = live_answered(standin, LIVE_FIRST,
+                       "a turn that edits a file and runs a compound command is answered")
+    results = [r for request in standin.requests() for r in request["results"]]
+    told = results[-1] if results else ""
+    rc |= _ok("now: The bell is mended." in told and "caught" in told and "lost" not in told,
+              "steven's compound command ran `&&`, `||` and `$(...)` as written", told.encode())
+    rc |= _ok(re.search(r'"connected": true, "turn": "working", "session": "\d+"', told) is not None,
+              "in the turn, the state file says connected, working and the session", told.encode())
+    shown = run(f"cat {LIVE_DIR}/bell.txt", None) or []
+    rc |= _ok("The bell is mended." in shown, "the file holds the edit", str(shown).encode())
+    rc |= live_settled(run, "", "after the turn")
+    session = live_state(run).get("session", "")
+
+    rc |= live_kill(run, "steven")
+    rc |= live_answered(standin, "ring it again",
+                        "after steven is killed, adele starts another, which answers")
+    rc |= live_settled(run, session, "after the restart")
+
+    stevens = pids_of(run, "steven")
+    rc |= live_kill(run, "adele")
+    ended = wait_until(lambda: not set(stevens) & set(pids_of(run, "steven")), 30)
+    rc |= _ok(bool(ended), "steven ends with the adele that started it", b"")
+    rc |= live_joined(run, standin, 2)
+    rc |= _ok(live_state(run).get("session") == session,
+              "the next adele takes up the session the state file names", session.encode())
+    rc |= live_answered(standin, "ring it once more", "the next adele's steven answers")
+    rc |= live_settled(run, session, "after the next adele's turn")
+    return rc
+
+
+def live_session(run, standin: Standin) -> int:
+    rc = live_room(run, standin)
+    if rc != 0:
+        run("cat /sys/proc/table", None)
+        run(f"cat {LIVE_DIR}/adele.log", None)
+    return rc
+
+
 def recovered(run, standin: Standin) -> int:
     """A room started after the failures, on the working API, answers."""
     run(f"export ANTHROPIC_BASE_URL=https://{STANDIN_HOST}:{standin.port}", None)
@@ -194,7 +316,10 @@ def session(run, standin: Standin) -> int:
     if SCENARIO not in SCENARIOS:
         print(f"FAIL: ADELE_SCENARIO={SCENARIO}: not one of {', '.join(SCENARIOS)}")
         return 1
-    print(f"INFO: scenario {SCENARIO}, {ROOMS} rooms, {ROUNDS} rounds")
+    size = "one room" if SCENARIO == "live" else f"{ROOMS} rooms, {ROUNDS} rounds"
+    print(f"INFO: scenario {SCENARIO}, {size}")
+    if SCENARIO == "live":
+        return live_session(run, standin)
     rc = 0
     setup = [
         "export SSL_CERT_FILE=/etc/standin/ca.pem",

@@ -33,6 +33,10 @@
 #   GET  /standin/replies?room=R   {"replies": [final answer texts, in order],
 #                                   "frames": [every other frame adele sent]}
 #   GET  /standin/stats            request counts
+#   GET  /standin/requests         with --script, each Messages request:
+#                                   {"requests": [{"texts": [every user text, in order],
+#                                   "results": [the last message's tool
+#                                   results, as text]}]}
 #
 # --realistic makes the traffic look like the real servers' (the plain mode
 # is unchanged without it):
@@ -58,6 +62,9 @@
 #              [--realistic] [--idle SECS]
 #              [--tool-command CMD]  the Bash command a turn runs ({n}: its
 #                                    number; `echo standin-tool-{n}`)
+#              [--script FILE]       JSON {word: [{"name": tool, "input": {..}}]}:
+#                                    a chat holding `word` makes those calls,
+#                                    one a request, then answers `pong <n>`
 #              [--tool-background]   the Bash call runs in the background
 #              [--tool-timeout-ms MS]  the Bash call's timeout, so steven
 #                                    kills a long command mid-turn
@@ -91,6 +98,7 @@ GUID = b"258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 MODEL = "claude-standin"
 BASH_TOOL = "Bash"
 TOOL_ID_PREFIX = "toolu_standin_"
+STEP_ID = "toolu_script_%d_%d"           # a --script call: its turn and its place in it
 NO_TOOL = "NO_TOOL"
 TOOL_COMMAND = "echo standin-tool-{n}"   # what a turn's Bash call runs
 STALL_S = 900                            # how long --stall-after-tool holds a request
@@ -146,6 +154,9 @@ class State:
         self.tool_background = False    # --tool-background: Bash's run_in_background
         self.tool_timeout_ms = 0        # --tool-timeout-ms: Bash's timeout, 0 for its default
         self.stall_after_tool = False   # --stall-after-tool: a tool_result gets no reply
+        self.script = {}                # --script: a chat's word -> its tool calls
+        self.playing = {}               # turn -> the calls it makes
+        self.requests = []              # with a script: what each request held
         self.turns = 0
         self.rooms = {}             # room -> [Peer]
         self.replies = {}           # room -> [final answer text]
@@ -169,6 +180,17 @@ class State:
         with self.lock:
             self.turns += 1
             return self.turns
+
+    def keep_request(self, body):
+        """Record a Messages request, when a script is played."""
+        users = [m for m in body["messages"] if isinstance(m, dict) and m.get("role") == "user"]
+        texts = [str(b.get("text", "")) for m in users for b in blocks_of(m)
+                 if b.get("type") == "text"]
+        results = [text_of(b) for b in blocks_of(last_message(body))
+                   if b.get("type") == "tool_result"]
+        with self.lock:
+            if self.script:
+                self.requests.append({"texts": texts, "results": results})
 
     def join(self, room, peer):
         with self.lock:
@@ -225,6 +247,21 @@ def blocks_of(message):
     return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
 
 
+def text_of(block):
+    """A tool_result's content as text, whether a string or text blocks."""
+    return "".join(str(b.get("text", "")) for b in blocks_of(block))
+
+
+def scripted_call(state, n, k):
+    """Turn n's call k from the script, or None when it has no more."""
+    calls = state.playing.get(n, [])
+    if k >= len(calls):
+        return None
+    state.bump("api_tool_use")
+    return [{"type": "tool_use", "id": STEP_ID % (n, k), "name": calls[k]["name"],
+             "input": calls[k]["input"]}], "tool_use"
+
+
 def turn_of_result(block):
     """The n a tool_result answers, from the id this server gave its call."""
     tool_id = str(block.get("tool_use_id", ""))
@@ -241,7 +278,14 @@ def script(state, body):
     blocks = blocks_of(last_message(body))
     for block in blocks:
         if block.get("type") == "tool_result":
-            n = turn_of_result(block)
+            step = re.fullmatch(r"toolu_script_(\d+)_(\d+)", str(block.get("tool_use_id", "")))
+            if step:
+                n = int(step[1])
+                call = scripted_call(state, n, int(step[2]) + 1)
+                if call is not None:
+                    return call
+            else:
+                n = turn_of_result(block)
             if n is None:
                 n = state.turns
             state.bump("api_end_turn")
@@ -251,6 +295,10 @@ def script(state, body):
     if NO_TOOL in text:
         state.bump("api_end_turn")
         return [{"type": "text", "text": "pong %d" % n}], "end_turn"
+    for word, calls in state.script.items():
+        if word in text and calls:
+            state.playing[n] = calls
+            return scripted_call(state, n, 0)
     state.bump("api_tool_use")
     call = {"type": "tool_use", "id": "%s%d" % (TOOL_ID_PREFIX, n), "name": BASH_TOOL,
             "input": {"command": tool_command(state, n),
@@ -730,6 +778,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/standin/replies":
             room = (query.get("room") or [""])[0]
             return self.reply(200, self.state.snapshot(room))
+        if path == "/standin/requests":
+            with self.state.lock:
+                return self.reply(200, {"requests": list(self.state.requests)})
         if path == "/standin/stats":
             return self.reply(200, self.state.counts())
         if path.rstrip("/") in ("/mcp", "/agast/mcp"):
@@ -784,6 +835,7 @@ class Handler(BaseHTTPRequestHandler):
             state.bump("api_errors")
             return self.reply(400, {"type": "error", "error": {
                 "type": "invalid_request_error", "message": "messages: expected a list"}})
+        state.keep_request(body)
         if state.stall_after_tool and answers_a_tool(body):
             return self.stall()
         names = [t.get("name", "") for t in body.get("tools") or [] if isinstance(t, dict)]
@@ -1077,6 +1129,7 @@ def self_test():
         run_self_test(work, cert, key)
         run_realistic_test(work, cert, key)
         run_failure_knobs_test()
+        run_script_test()
         return 0
     finally:
         shutil.rmtree(work, ignore_errors=True)
@@ -1349,6 +1402,29 @@ def run_failure_knobs_test():
     print("self-test: failure knobs PASS")
 
 
+def run_script_test():
+    """--script: a chat's word picks its calls, made one a request."""
+    state = State("allow")
+    state.script = {"MEND": [{"name": "Write", "input": {"file_path": "a"}},
+                             {"name": "Bash", "input": {"command": "cat a"}}]}
+    body = {"messages": [{"role": "user", "content": "MEND it"}]}
+    for name in ("Write", "Bash"):
+        state.keep_request(body)
+        blocks, stop = script(state, body)
+        assert stop == "tool_use" and blocks[0]["name"] == name, blocks
+        body["messages"] += [
+            {"role": "assistant", "content": blocks},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": blocks[0]["id"],
+                                          "content": [{"type": "text", "text": "did " + name}]}]}]
+    state.keep_request(body)
+    assert script(state, body) == ([{"type": "text", "text": "pong 1"}], "end_turn")
+    assert [r["results"] for r in state.requests] == [[], ["did Write"], ["did Bash"]], state.requests
+    assert state.requests[2]["texts"] == ["MEND it"], state.requests
+    blocks, _ = script(state, {"messages": [{"role": "user", "content": "go"}]})
+    assert blocks[0]["input"]["command"] == "echo standin-tool-2", blocks
+    print("self-test: script PASS")
+
+
 def http_get(port, ctx, path):
     import http.client
     conn = http.client.HTTPSConnection("127.0.0.1", port, context=ctx, timeout=10)
@@ -1373,6 +1449,7 @@ def main():
                         help="realistic: seconds an idle connection is kept (30)")
     parser.add_argument("--tool-command", default=TOOL_COMMAND,
                         help="the Bash command each turn runs; {n} is the turn's number")
+    parser.add_argument("--script", help="JSON: the tool calls a chat holding a word makes")
     parser.add_argument("--tool-background", action="store_true",
                         help="each turn's Bash call runs in the background")
     parser.add_argument("--tool-timeout-ms", type=int, default=0,
@@ -1389,6 +1466,9 @@ def main():
         parser.error("--cert and --key are required")
     server = make_server(args.cert, args.key, args.port, Log(args.log), args.approve,
                          args.realistic, args.idle, args.tool_command)
+    if args.script:
+        with open(args.script, encoding="utf-8") as handle:
+            Handler.state.script = json.load(handle)
     Handler.state.tool_background = args.tool_background
     Handler.state.stall_after_tool = args.stall_after_tool
     Handler.state.tool_timeout_ms = args.tool_timeout_ms
