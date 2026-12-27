@@ -994,6 +994,30 @@ def test_unjudged_checks_are_listed_in_the_summary_and_fail_nothing(capsys):
     assert "INCONCLUSIVE" not in capsys.readouterr().out
 
 
+GAP_INCONCLUSIVE = ("ssh gap INCONCLUSIVE: the gap around a swap at speed was 227 ms against "
+                    "its 216.8 ms; the repeat ran slow, its gap 882 ms")
+GAP_REPEATED = ("ssh gap REPEATED: the gap around a swap at speed was 227 ms against its "
+                "216.8 ms; the repeat's was 117 ms")
+
+
+def test_ssh_gap_lines_are_listed_inconclusive_and_repeated_apart(capsys):
+    """netd_edit_session.py's slow repeat is listed with the unjudged
+    blackouts; a gap that passed only on a repeat gets its own heading, so an
+    intermittent one stays in sight; each once, and the exit stays 0."""
+    output = (f"[build-all] {GAP_INCONCLUSIVE}\n{INCONCLUSIVE}\n"
+              f"[build-all] {GAP_REPEATED}\n{GAP_REPEATED}\n[build-all] PASS: netd swapped\n")
+    rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["build-all"],
+                          "train", output=output)
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert "⚠ INCONCLUSIVE: 2 check(s)" in out, out
+    assert out.count(f"  - {GAP_INCONCLUSIVE}") == 1, out
+    assert "⚠ REPEATED: 1 live-swap boot(s)" in out, out
+    assert out.count(f"  - {GAP_REPEATED}") == 1, out
+    last = out.strip().splitlines()[-1]
+    assert last.startswith("✓ all steps passed") and "1 ssh gap REPEATED" in last, last
+
+
 @pytest.mark.integration
 def test_the_real_ritz0_step_and_its_pre_pass_are_budget_checks():
     """The gate's step that can breach the budget must be recognised, or a

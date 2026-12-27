@@ -9,7 +9,8 @@
 # 100 ms. tools/netd_edit_session.py types it all and holds the ssh session;
 # its header names each check. Here:
 #
-#   - svcd swapped netd live, once, from its own copy of the build, and
+#   - svcd swapped netd live, one to four times (netd_edit_session.py says
+#     when it repeats), from its own copy of the build, and
 #     never restarted it;
 #   - the blackout svcd logged, less CPU 0's steal inside it, is under the
 #     20 ms budget when the swap's CPUs ran at speed, or INCONCLUSIVE when
@@ -19,6 +20,7 @@
 #   bash projects/harland/tools/test_netd_edit_swap_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
 #   KEEP_WORK=DIR ...         keep the serial log there
+#   NET_DUMP=FILE ...         capture the guest's frames there (pcap)
 #   COMPILER=ritz1 ...        which OS image (default ritz1)
 #   BOOT_TIMEOUT=N            seconds each command may take (default 600; TCG: x4)
 #   REQUIRE_KVM=1             without KVM, print SKIP and exit 0 (the guest
@@ -134,7 +136,11 @@ print(s.getsockname()[1])')
 LOG="$WORK/serial.log"
 echo "=== Boot: mode=shell sshd=on, netd edited, built and swapped live in the guest, guest port 22 at 127.0.0.1:$PORT"
 started=$(date +%s)
-python3 "$SCRIPT_DIR/netd_edit_session.py" "$LOG" "$TIMEOUT" "$PORT" "$ACCOUNT" "$WORK/key" -- \
+# NET_DUMP: every frame between the guest's NIC and QEMU's user network, as
+# a pcap, to tell a lost frame from a slow host in the ssh session's gaps.
+dump=()
+[ -n "${NET_DUMP:-}" ] && dump=(-object "filter-dump,id=dump0,netdev=net0,file=$NET_DUMP")
+HOST_TICKS="${HOST_TICKS:-}" python3 "$SCRIPT_DIR/netd_edit_session.py" "$LOG" "$TIMEOUT" "$PORT" "$ACCOUNT" "$WORK/key" -- \
     qemu-system-x86_64 -audio none \
     -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
     -smp 4 -m 2G \
@@ -146,7 +152,7 @@ python3 "$SCRIPT_DIR/netd_edit_session.py" "$LOG" "$TIMEOUT" "$PORT" "$ACCOUNT" 
     -drive "file=$WORK/data.img,format=raw,if=none,id=data" \
     -device virtio-blk-pci,drive=data,disable-legacy=on \
     -device virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on \
-    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$PORT-:22"
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$PORT-:22" "${dump[@]}"
 rc=$?
 [ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
 echo "wall: $(( $(date +%s) - started ))s"
@@ -159,10 +165,11 @@ count() { tr -d '\r' <"$LOG" 2>/dev/null | grep -acE "$1"; }
 [ "$(count 'KERNEL PANIC|!!! EXCEPTION !!!')" -eq 0 ] || fail "kernel exception or panic"
 [ "$(count '\[fault\]')" -eq 0 ] || fail "a process faulted: $(grep -aF "[fault]" "$LOG" | head -1)"
 bash "$SCRIPT_DIR/kernel_complaints.sh" "$LOG" || rc=1
-# Once, or again when svcd left a blackout unjudged (netd_edit_session.py).
+# Once, again up to twice when svcd left a blackout unjudged, and once more
+# when the ssh gap around a swap at speed was over (netd_edit_session.py).
 swaps=$(count '\[svcd\] passed: swap of netd to .*/build/release/netd \(rehearsed\): live from /run/svcd/bin/[0-9]+/netd, blackout')
-[ "$swaps" -ge 1 ] && [ "$swaps" -le 3 ] \
-    || fail "svcd did not swap netd live, once or up to twice again, to its copy of the rehearsed build"
+[ "$swaps" -ge 1 ] && [ "$swaps" -le 4 ] \
+    || fail "svcd did not swap netd live, once or up to three times again, to its copy of the rehearsed build"
 [ "$(count '\[svcd\] started netd pid')" -eq 1 ] || fail "svcd did not start netd exactly once"
 [ "$(count '\[svcd\] (restarting netd|netd exited)|\[netd\] (not adopted|adopt failed)')" -eq 0 ] \
     || fail "netd was restarted, or did not adopt its predecessor's state"

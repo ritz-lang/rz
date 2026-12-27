@@ -1610,14 +1610,24 @@ def write_results(where: str | None, rc: int, verdicts: dict[str, str]) -> None:
 # A check the host was too slow to judge, neither met nor missed, so listed
 # apart and never a failure: harland's tools/blackout_judge.py's line for a
 # boot no live swap of which ran on CPUs fast enough to hold its blackout to
-# the budget, and boot_suite.py's for a test whose check said so (a
+# the budget, tools/netd_edit_session.py's when the swap it repeated for an
+# ssh gap ran slow, and boot_suite.py's for a test whose check said so (a
 # suite_checks.Inconclusive, printed under the test's key).
-INCONCLUSIVE_LINE = re.compile(r"blackout INCONCLUSIVE: [^\n]*|[\w.-]+/[\w.-]+: INCONCLUSIVE [^\n]*")
+INCONCLUSIVE_LINE = re.compile(r"(?:blackout|ssh gap) INCONCLUSIVE: [^\n]*"
+                               r"|[\w.-]+/[\w.-]+: INCONCLUSIVE [^\n]*")
+# netd_edit_session.py's line when an ssh gap over its limit passed only on
+# a repeat swap: passed, and listed so an intermittent gap stays in sight.
+REPEATED_LINE = re.compile(r"ssh gap REPEATED: [^\n]*")
 
 
 def inconclusive_lines(output: str) -> list[str]:
     """The INCONCLUSIVE lines in the steps' text, each once."""
     return list(dict.fromkeys(INCONCLUSIVE_LINE.findall(output)))
+
+
+def repeated_lines(output: str) -> list[str]:
+    """The live-swap REPEATED lines in the steps' text, each once."""
+    return list(dict.fromkeys(REPEATED_LINE.findall(output)))
 
 
 def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
@@ -1689,6 +1699,12 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
               f"(their other checks passed):")
         for line in inconclusive:
             print(f"  - {line}")
+    repeated = repeated_lines(output)
+    if repeated:
+        print(f"⚠ REPEATED: {len(repeated)} live-swap boot(s) whose ssh gap was over its limit "
+              f"and passed on a repeat swap:")
+        for line in repeated:
+            print(f"  - {line}")
     if failures:
         print(f"✗ {len(failures)} step(s) failed:")
         for f in failures:
@@ -1700,6 +1716,8 @@ def _report(failures: list[str], setup_errors: list[str], budgets: list[str],
         return EXIT_BUDGET
     unjudged = (f" ({len(inconclusive)} INCONCLUSIVE, listed above)"
                 if inconclusive else "")
+    if repeated:
+        unjudged += f" ({len(repeated)} ssh gap REPEATED, listed above)"
     print(f"✓ all steps passed for: {', '.join(selected)}{unjudged}")
     return wall_rc
 

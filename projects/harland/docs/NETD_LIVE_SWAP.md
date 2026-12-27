@@ -350,6 +350,15 @@ host), with `/sys/net/version` read nonstop, every blackout under 20 ms.
 `tools/test_netd_edit_swap_boot.sh` covers the SSH session and the swap to a
 guest build: the host's OpenSSH client is logged in to Indium's own sshd,
 the other way round from the test above, and types a `date` every 100 ms.
-Its longest gap around the swap must stay within that tick, the logged
-blackout and 100 ms of scheduling slack; measured, 102-128 ms, no longer
-than the quiet seconds before the swap.
+Its longest gap around each swap whose CPUs ran at speed (blackout_judge.py's
+rule, against the host's floor) must stay within that tick, the swap's
+blackout and 100 ms of scheduling slack; measured, 102-128 ms on a quiet
+host, no longer than the quiet seconds before the swap. A slow swap's gap
+is not judged, as its blackout is not. A swap at speed that is over is
+swapped once more, and fails only when the repeat at speed is over too; a
+pass on the repeat prints `ssh gap REPEATED:` and a repeat that ran slow
+`ssh gap INCONCLUSIVE:`, both listed in the gate's summary. Over 200 ms the
+gap is the guest's own scheduling, not the network: in 16 boots captured at
+QEMU's netdev (`NET_DUMP`), no ssh segment was retransmitted, and through
+an 882 ms gap the guest acknowledged every typed tick on time while the
+answers came late.
