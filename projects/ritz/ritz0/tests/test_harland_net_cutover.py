@@ -158,7 +158,8 @@ def test_run_init_keeps_an_existing_pid_1_and_the_driver():
 @pytest.mark.unit
 def test_prepare_makes_pid_1_only_after_the_probe_hands_the_nic_over():
     body = _fn_body(_code(RING1), "net_ring1_prepare")
-    assert body.index("virtio_net_ring1_probe(not words.kernel_keeps)") < body.index("process_create_init()")
+    assert body.index("match ring_nic_probe(words)") < body.index("process_create_init()")
+    assert "virtio_net_ring1_probe(trust_ok)" in _fn_body(_code(RING1), "ring_nic_probe")
     assert "None => return false" in body
     assert "sched_start" not in body
 

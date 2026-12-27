@@ -6,11 +6,11 @@
 # CPL-3 process the kernel spawns that runs the NIC's driver as a library
 # beside the network stack (D9), and virtio_net_init never runs (D7: the
 # boot picks the owner, not a marker file). The ring NIC is one per boot: a
-# virtio-net, else an e1000e (drivers/nic.ritz), and DriverBoot names its
-# kind so netd runs that driver. Its DMA is isolated in a private domain
+# virtio-net, else an e1000e, else an igb, else an ENA (drivers/nic.ritz),
+# and DriverBoot names its kind so netd runs that driver. Its DMA is isolated in a private domain
 # where a unit translates and trusted where none does (DriverBoot.dma,
 # docs/RING1_DRIVER.md "Trusted DMA"); only an untranslated crash-export
-# boot keeps virtio_net_init (NicWords.kernel_keeps).
+# boot keeps virtio_net_init or ena_init (NicWords.kernel_keeps).
 # kernel_main runs steps 1-4 before postinit_diagnostics and run_init,
 # whether or not \harland\net-selftest is set:
 #
@@ -117,11 +117,15 @@ import proc.place { place_reserve }
 import drivers.virtio.net { virtio_net_ring1_probe }
 import drivers.e1000e { e1000e_ring1_probe }
 import drivers.igb { IgbVfRecord, igb_ring1_probe, igb_vf }
+import drivers.ena.ring1 { ena_ring1_probe }
 import syscall.stack { kstack_top }
 import boot_abi.handoff {
     HARLAND_BOOT_FLAG_NIC_MSI, HARLAND_BOOT_FLAG_WIFI_SIM, HARLAND_BOOT_FLAG_CRASH_EXPORT,
 }
-import driver_abi.boot { netd_poll_us, DriverBoot, DRV_RING_BASE, NIC_KIND_E1000E, NIC_KIND_IGB, NIC_KIND_VIRTIO, NIC_KIND_WIFI_SIM }
+import driver_abi.boot {
+    netd_poll_us, DriverBoot, DRV_RING_BASE, NIC_KIND_E1000E, NIC_KIND_IGB, NIC_KIND_VIRTIO,
+    NIC_KIND_WIFI_SIM, NIC_KIND_ENA,
+}
 import driver_abi.boot { ServiceBoot, service_boot_at, HandedExchanges }
 
 # The driver's MSI-X table indexes: config changes (the 82574L's Other), the
@@ -197,13 +201,7 @@ pub fn net_ring1_boot(tail: fn(), words: NicWords)
 # Step 1. True when the NIC goes to the ring-1 driver: it is in the
 # devices' table and pid 1 exists (process_create_init).
 fn net_ring1_prepare(words: NicWords) -> bool
-    let probed: Option<DeviceGrant> = match virtio_net_ring1_probe(not words.kernel_keeps)
-        Some(g) => Some(g)
-        None =>
-            match e1000e_ring1_probe(words.msi)
-                Some(e) => Some(e)
-                None => igb_ring1_probe()
-    match probed
+    match ring_nic_probe(words)
         Some(found) =>
             let g: DeviceGrant = as_driven(found, words)
             if not ring1_record(g)
@@ -211,6 +209,22 @@ fn net_ring1_prepare(words: NicWords) -> bool
         None => return false
     process_create_init()
     proc_current() != 0 as *Proc
+
+# The one NIC a boot hands netd: a virtio-net, else an e1000e, else an igb,
+# else an ENA. A crash-export boot without translation keeps a virtio-net or
+# an ENA with the kernel (`trust_ok` false).
+fn ring_nic_probe(words: NicWords) -> Option<DeviceGrant>
+    let trust_ok: bool = not words.kernel_keeps
+    match virtio_net_ring1_probe(trust_ok)
+        Some(g) => return Some(g)
+        None => pass
+    match e1000e_ring1_probe(words.msi)
+        Some(g) => return Some(g)
+        None => pass
+    match igb_ring1_probe()
+        Some(g) => return Some(g)
+        None => pass
+    ena_ring1_probe(trust_ok)
 
 # `g` as netd drives it: on a wifi-sim boot a virtio-net is the simulated
 # radio's wire.
@@ -231,13 +245,15 @@ pub fn net_ring1_vector() -> Option<u8>
         None => None
 
 # The ring NIC's kind as the boot log names it: "virtio-net", "e1000e",
-# "igb" or "wifi-sim".
+# "igb", "ena" or "wifi-sim".
 pub fn net_ring1_nic_name() -> StrView
     let kind: u16 = net_ring1_kind()
     if kind == NIC_KIND_E1000E
         return "e1000e"
     if kind == NIC_KIND_IGB
         return "igb"
+    if kind == NIC_KIND_ENA
+        return "ena"
     if kind == NIC_KIND_WIFI_SIM
         return "wifi-sim"
     "virtio-net"

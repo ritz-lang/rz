@@ -195,6 +195,12 @@ pub fn ena_send(data: *u8, len: u32) -> i32
     -1
 """
 
+# No ENA handed to the ring-1 driver.
+ENA_RING1_STUB = """\
+pub fn ena_ring1_boot() -> bool
+    false
+"""
+
 # No ring-1 driver: the NetDevice is the NIC.
 RING_STUB = """\
 import driver_abi.spsc { FrameBytes }
@@ -237,6 +243,7 @@ STUBS = {
     "arch.x86_64.tsc": TSC_STUB,
     "drivers.virtio.net": VIRTIO_STUB,
     "drivers.ena.device": ENA_STUB,
+    "drivers.ena.ring1": ENA_RING1_STUB,
     "net.ring": RING_STUB,
     "syscall.runtime.net": NET_RT_STUB,
 }

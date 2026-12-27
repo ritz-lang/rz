@@ -3,9 +3,15 @@
 #
 # src/nicboot.ritz reads the private copy of DriverBoot once: a virtio-net
 # record gives its windows (nic.virtio boot_windows), an e1000e or igb
-# record its one BAR0 window, and anything else is refused before netd maps a page.
+# record its one BAR0 window, an ENA record its register and LLQ windows,
+# and anything else is refused before netd maps a page.
 
-import driver_abi.boot { DriverBoot, DRIVER_BOOT_MAGIC, NIC_KIND_VIRTIO, NIC_KIND_E1000E, NIC_KIND_IGB, NIC_KIND_WIFI_SIM, E1000E_WINDOW_BAR0, E1000E_BAR0_LEN, IGB_WINDOW_BAR0, IGB_BAR0_LEN, VIRTIO_WINDOW_COMMON, VIRTIO_WINDOW_NOTIFY, VIRTIO_WINDOW_DEVICE }
+import driver_abi.boot {
+    DriverBoot, DRIVER_BOOT_MAGIC, NIC_KIND_VIRTIO, NIC_KIND_E1000E, NIC_KIND_IGB,
+    NIC_KIND_WIFI_SIM, E1000E_WINDOW_BAR0, E1000E_BAR0_LEN, IGB_WINDOW_BAR0, IGB_BAR0_LEN,
+    NIC_KIND_ENA, ENA_WINDOW_REGS, ENA_WINDOW_LLQ, ENA_REGS_LEN, VIRTIO_WINDOW_COMMON,
+    VIRTIO_WINDOW_NOTIFY, VIRTIO_WINDOW_DEVICE,
+}
 import nic.virtio { BootBad }
 import driver_abi.dma { DmaMode }
 import system.nicboot { NicChoice, BootRefused, nic_choice, boot_dma }
@@ -42,6 +48,23 @@ fn igb_record() -> DriverBoot
     b.windows[0].length = IGB_BAR0_LEN
     b.windows[0].cfg_type = IGB_WINDOW_BAR0
     b.vf_count = 2
+    b
+
+# An ENA's record: 8 KiB of BAR0 (its MSI-X table above) and 64 KiB of BAR2,
+# in either order.
+fn ena_record() -> DriverBoot
+    var b: DriverBoot
+    b.magic = DRIVER_BOOT_MAGIC
+    b.kind = NIC_KIND_ENA
+    b.window_count = 2
+    b.windows[0].handle = 0x300000004
+    b.windows[0].offset = 0
+    b.windows[0].length = 0x10000
+    b.windows[0].cfg_type = ENA_WINDOW_LLQ
+    b.windows[1].handle = 0x300000003
+    b.windows[1].offset = 0
+    b.windows[1].length = 0x2000
+    b.windows[1].cfg_type = ENA_WINDOW_REGS
     b
 
 fn refused(r: Result<NicChoice, BootRefused>) -> Option<BootRefused>
@@ -145,7 +168,7 @@ fn test_a_record_with_no_kind_is_refused() -> i32
     var b: DriverBoot = virtio_record()
     b.kind = 0
     assert refused_kind(nic_choice(b))
-    b.kind = NIC_KIND_WIFI_SIM + 1
+    b.kind = NIC_KIND_ENA + 1
     assert refused_kind(nic_choice(b))
     0
 
@@ -213,4 +236,45 @@ fn test_the_record_names_how_the_nic_reaches_memory() -> i32
                 BootRefused.Dma => pass
                 _ =>
                     assert false, "refused for its mode"
+    0
+
+[[test]]
+fn test_an_ena_record_runs_the_ena_nic_on_its_two_windows() -> i32
+    match nic_choice(ena_record())
+        Ok(c) =>
+            match c
+                NicChoice.Ena(w) =>
+                    assert w.regs.handle == 0x300000003, "the register window, by its cfg_type"
+                    assert w.regs.length == 0x2000, "BAR0 below the MSI-X table"
+                    assert w.llq.handle == 0x300000004, "the LLQ window"
+                    assert w.llq.length == 0x10000, "BAR2 whole"
+                _ =>
+                    assert false, "an ENA record runs EnaNic"
+        Err(_) =>
+            assert false, "a whole ENA record is taken"
+    0
+
+[[test]]
+fn test_an_ena_record_is_one_register_window_and_one_llq_window() -> i32
+    var magic: DriverBoot = ena_record()
+    magic.magic = 0
+    assert refused_magic(nic_choice(magic)), "a record the kernel did not write"
+    var one: DriverBoot = ena_record()
+    one.window_count = 1
+    assert refused_window(nic_choice(one)), "the register window is missing"
+    var twice: DriverBoot = ena_record()
+    twice.windows[0].cfg_type = ENA_WINDOW_REGS
+    assert refused_window(nic_choice(twice)), "two register windows and no LLQ"
+    var short: DriverBoot = ena_record()
+    short.windows[1].length = ENA_REGS_LEN - 4
+    assert refused_window(nic_choice(short)), "no room for the admin registers"
+    var inner: DriverBoot = ena_record()
+    inner.windows[1].offset = 0x1000
+    assert refused_window(nic_choice(inner)), "a register window not from BAR0's first byte"
+    var no_llq: DriverBoot = ena_record()
+    no_llq.windows[0].length = 0
+    assert refused_window(nic_choice(no_llq)), "an empty LLQ window"
+    var three: DriverBoot = ena_record()
+    three.window_count = 3
+    assert refused_window(nic_choice(three)), "a window more than an ENA has"
     0

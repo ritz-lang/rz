@@ -110,7 +110,7 @@ import nic.virtio {
     PairGrant, QueueLease, SteerFail, GRANT_RECORD_LEN, RECORD_RUNS, POOL_RUNS, grant_record, grant_runs,
     VirtioFrozen, ResumeError,
 }
-import nic.mmio { MmioRegs, Regs }
+import nic.mmio { MmioRegs, Regs, Mem64 }
 import nic.e1000e {
     E1000eNic, E1000eDma, UpError, E1000E_RING_USABLE, ring_bytes, pool_bytes,
     E1000ePart, e1000e_part, up_error_name, PhyPath
@@ -120,11 +120,12 @@ import nic.igb {
     vf_default_mac,
 }
 import nic.igbvf { VfLease, VF_LEASE_BYTES }
+import nic.ena { EnaNic, EnaDma, EnaRun, EnaWindows, EnaUpError, ENA_RING_USABLE, ena_io_vector }
 import nic.simradio { SimRadio }
 import system.radio_relay { MaybeRadio, RadioKernel, RadioRelay, relay_pass }
 import system.vflease { VfFail, VfKernel, lease_vf, vf_config }
 import driver_abi.dma { DmaMode }
-import system.nicboot { NicChoice, BootRefused, nic_choice, boot_dma }
+import system.nicboot { NicChoice, BootRefused, EnaBootWindows, nic_choice, boot_dma }
 import system.netsvc {
     NetSvc, NtpFallback, AppNotify, AppWake, QueueRequest, VfRequest, HandedApp, Adopted,
     tcp_hold_map, tcp_prefault,
@@ -247,10 +248,12 @@ var g_service: ServiceBoot
 type VirtioSvc = NetSvc<VirtioNic, NetdClock, ShmWake>
 type E1000eSvc = NetSvc<E1000eNic<MmioRegs>, NetdClock, ShmWake>
 type IgbSvc = NetSvc<IgbNic<MmioRegs>, NetdClock, ShmWake>
+type EnaSvc = NetSvc<EnaNic<MmioRegs, MmioRegs>, NetdClock, ShmWake>
 type WifiSimSvc = NetSvc<SimRadio<VirtioNic>, NetdClock, ShmWake>
 var g_virtio: VirtioSvc
 var g_e1000e: E1000eSvc
 var g_igb: IgbSvc
+var g_ena: EnaSvc
 var g_wifi_sim: WifiSimSvc
 var g_seat: FrameSeat
 var g_link_va: u64
@@ -298,6 +301,8 @@ enum InitError
     Assign(Errno)                    # 20: the DEVICE capability did not give it the NIC
     IgbUp(IgbUpError)                # 21: the igb would not come up
     IgbIrq                           # 22: no MSI-X, or entries the igb PF cannot use
+    EnaUp(EnaUpError)                # 23: the ENA would not come up
+    EnaIrq                           # 24: the record names no MSI-X entry for the ENA's queues
 
 fn init_status(e: InitError) -> i32
     match e
@@ -314,6 +319,8 @@ fn init_status(e: InitError) -> i32
         InitError.Assign(_) => 20
         InitError.IgbUp(_) => 21
         InitError.IgbIrq => 22
+        InitError.EnaUp(_) => 23
+        InitError.EnaIrq => 24
 
 # ============================================================================
 # Bring-up: the NIC
@@ -522,6 +529,49 @@ fn igb_up(w: DriverWindow) -> Result<(), InitError>
 # Each VF the kernel enabled: a MAC of its own derived from the PF's,
 # untagged, spoof checking on, no rate limit, then enabled in the switch.
 # The log line reads the MAC back from the VF's RAR entry.
+# Step 3 on an ENA: its register and LLQ windows, one run of each kind
+# EnaRun names, EnaNic.up on the record's RX entry, the first publish. The
+# runs are the ones DriverBoot.dma says: IOVAs in the NIC's domain, or
+# physical addresses when it is trusted. A refused bring-up logs why, and
+# the admin step it stopped at.
+fn ena_up(w: EnaBootWindows) -> Result<(), InitError>
+    let vector: u16 = match ena_io_vector(g_boot)
+        Some(v) => v
+        None => return Err(InitError.EnaIrq)
+    let regs: u64 = match drv_mmio_map(w.regs.handle)
+        Ok(va) => va
+        Err(e) => return Err(InitError.Map(e))
+    let llq: u64 = match drv_mmio_map(w.llq.handle)
+        Ok(va) => va
+        Err(e) => return Err(InitError.Map(e))
+    let runs = EnaDma {
+        admin_sq: dma(EnaRun.AdminSq.bytes())?,
+        admin_cq: dma(EnaRun.AdminCq.bytes())?,
+        aenq: dma(EnaRun.Aenq.bytes())?,
+        tx_cq: dma(EnaRun.TxCq.bytes())?,
+        rx_sq: dma(EnaRun.RxSq.bytes())?,
+        rx_cq: dma(EnaRun.RxCq.bytes())?,
+        rx_pool: dma(EnaRun.RxPool.bytes())?,
+        tx_pool: dma(EnaRun.TxPool.bytes())?
+    }
+    let win = EnaWindows { regs_len: w.regs.length as u64, llq_len: w.llq.length as u64 }
+    match g_ena.nic.up(MmioRegs { base: regs }, MmioRegs { base: llq }, win, runs, vector)
+        Ok(_) => pass
+        Err(e) =>
+            let why: StrView = e.name()
+            match e.step()
+                Some(step) =>
+                    let at: StrView = step.name()
+                    print("[ena] up refused: {why} ({at})\n")
+                None => print("[ena] up refused: {why}\n")
+            return Err(InitError.EnaUp(e))
+    publish_up<EnaNic<MmioRegs, MmioRegs>>(@&g_ena)?
+    let posted: u32 = ENA_RING_USABLE
+    let how: StrView = g_dma_mode.name()
+    print("[ena] up: MAC published, {posted} RX buffers posted, DMA {how}\n")
+    g_ena.nic.log_link()
+    Ok(())
+
 fn igb_vfs_up()
     let pf: MacAddr = g_igb.nic.link().mac
     let count: u32 = g_igb.nic.vfs()
@@ -588,6 +638,10 @@ impl<R: Regs> FirstDma for E1000eNic<R>
 
 impl<R: Regs> FirstDma for IgbNic<R>
     fn first_dma(self: @IgbNic<R>) -> Option<FirstRx>
+        None
+
+impl<R: Regs, M: Mem64> FirstDma for EnaNic<R, M>
+    fn first_dma(self: @EnaNic<R, M>) -> Option<FirstRx>
         None
 
 impl<Q: Queue + NicControl> FirstDma for SimRadio<Q>
@@ -688,6 +742,15 @@ impl NicGrants for VirtioNic
         }))
 
     fn grant_vf(self: @&VirtioNic, pid: u32) -> Result<VfLease, VfFail>
+        Err(VfFail.NoVfs)
+
+impl<R: Regs, M: Mem64> NicGrants for EnaNic<R, M>
+    fn grant_queue(
+        self: @&EnaNic<R, M>, port: u16, pid: u32
+    ) -> Result<[GRANT_RECORD_LEN]u8, GrantFail>
+        Err(GrantFail.NoSteering)
+
+    fn grant_vf(self: @&EnaNic<R, M>, pid: u32) -> Result<VfLease, VfFail>
         Err(VfFail.NoVfs)
 
 impl<R: Regs> NicGrants for E1000eNic<R>
@@ -883,6 +946,13 @@ impl<R: Regs> LinkLog for E1000eNic<R>
                 else
                     print("[e1000e] link up, {mbps} Mb/s half duplex\n")
             None => print("[e1000e] link down\n")
+
+impl<R: Regs, M: Mem64> LinkLog for EnaNic<R, M>
+    fn log_link(self: @EnaNic<R, M>)
+        if self.link().link_up != 0
+            print("[ena] link up\n")
+        else
+            print("[ena] link down\n")
 
 impl<Q: Queue + NicControl> LinkLog for SimRadio<Q>
     fn log_link(self: @SimRadio<Q>)
@@ -1694,6 +1764,7 @@ fn adopt_nic(frozen: @VirtioFrozen) -> Result<(), AdoptError>
                 NicChoice.E1000e(_) => return Err(AdoptError.NotVirtio)
                 NicChoice.Igb(_) => return Err(AdoptError.NotVirtio)
                 NicChoice.WifiSim(_) => return Err(AdoptError.NotVirtio)
+                NicChoice.Ena(_) => return Err(AdoptError.NotVirtio)
         Err(why) => return Err(AdoptError.Boot(why))
     match shm_map(g_boot.link)
         Ok(va) =>
@@ -1797,4 +1868,8 @@ pub fn run_netd(args: Span<StrView>) -> i32
         NicChoice.WifiSim(w) =>
             match wifi_sim_up(w)
                 Ok(_) => run<SimRadio<VirtioNic>>(@&g_wifi_sim, control)
+                Err(e) => init_failed(e)
+        NicChoice.Ena(w) =>
+            match ena_up(w)
+                Ok(_) => run<EnaNic<MmioRegs, MmioRegs>>(@&g_ena, control)
                 Err(e) => init_failed(e)

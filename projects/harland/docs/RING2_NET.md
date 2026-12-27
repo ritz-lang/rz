@@ -31,7 +31,7 @@ Until that process exists, the in-kernel stack in `kernel/src/net/` sits in the 
 | App payloads, bind and connect requests | App exchange | Ring 3 produces requests, the service produces events |
 | IDT, LAPIC EOI, page tables, grants, wakes | Ring 0 | No frames and no addresses |
 
-ENA stays an in-kernel `NetDevice` until its own driver moves. On that path the service is not the frame consumer. The virtio cutover is the first time the service's seat exists. A boot with no published ring keeps today's "no device" failure.
+An ENA goes to netd as a virtio-net does (`ENA.md` "Owner"); only an untranslated `crash-export` boot keeps it an in-kernel `NetDevice`. On that path the service is not the frame consumer. The virtio cutover is the first time the service's seat exists. A boot with no published ring keeps today's "no device" failure.
 
 ## Placement
 
@@ -161,7 +161,7 @@ The calls do not copy, because the descriptor ownership rules allow it:
 - **TX.** The stack builds the frame in the `TxFrame` that `tx_buffer` returned, and `tx_burst` writes the virtio header in front of it. From `tx_burst` until the used ring returns the buffer, it is the device's (the AGAST #4073 rule: the burst sends 300 and requires more than 256 distinct replies). When every TX buffer is in flight, `tx_buffer` returns `None`, and the frame goes on netd's private pending-TX queue. That is the one TX copy, and only under that pressure. It leaves when a TX completion frees a buffer. The completion is an interrupt on netd's own IRQ object, so it replaces the `SPACE` notify the driver sent.
 - **Kick and arm.** A busy poll pass rings `kick` once per `TX_KICK_BATCH` submitted frames, not once per frame. The next quiet pass rings a shorter tail, and so does the re-arm before a park. A flush point still rings immediately. `irq_arm` re-enables completion interrupts. After it, netd polls RX once more before it waits, so a frame that landed during the re-arm is not stranded. The fold task (#4875) armed on every pass and never masked, so the IRQ latch held that frame. Since #4876 a pass masks while it drains, and the poll after the arm is what catches it ("The drain loop" below).
 
-ENA and e1000e implement `Nic` later. Neither moves in this decision: ENA stays an in-kernel `NetDevice`. The e1000e plan (82574L in QEMU, I218-V on the X99) is `E1000E.md` (#4862).
+ENA and e1000e implement `Nic` later. Neither moved in this decision; both run in netd now (`ENA.md`, `E1000E.md`). The e1000e plan (82574L in QEMU, I218-V on the X99) is `E1000E.md` (#4862).
 
 **What goes away.**
 

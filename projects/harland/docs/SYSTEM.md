@@ -453,10 +453,10 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
 | USB | xHCI, hubs, the HID boot keyboard, and mass storage for the crash file only ([`USB.md`](USB.md), [`CRASH_EXPORT.md`](CRASH_EXPORT.md)) |
 | Input | i8042 keyboard, virtio-input |
 | Display | the UEFI GOP framebuffer and console, virtio-gpu scanout, the NVIDIA display claim ([`NVIDIA.md`](NVIDIA.md)) |
-| Network | virtio-net and ENA, for the in-kernel stack only |
+| Network | virtio-net and ENA, for the in-kernel stack on a `crash-export` boot without translation only |
 
 **In ring 3: the network.** The kernel hands the one NIC (virtio-net, else
-e1000e) to `/bin/netd`, which it spawns itself ([`K/drivers/nic.ritz`](../kernel/src/drivers/nic.ritz),
+e1000e, else igb, else ENA) to `/bin/netd`, which it spawns itself ([`K/drivers/nic.ritz`](../kernel/src/drivers/nic.ritz),
 [`K/net/ring1.ritz`](../kernel/src/net/ring1.ritz)). netd holds the NIC's MMIO,
 IRQ and DMA capabilities: in the NIC's private DMA domain where the IOMMU
 translates, and with DMA it is trusted to aim where nothing translates (a
@@ -472,10 +472,9 @@ ICMP, UDP, TCP). Applications reach it through
 [`WIFI.md`](WIFI.md) (so far `wifid` scans, on a simulated radio).
 
 **The kernel's own stack** (eth, ARP, IP, ICMP, UDP and DHCP, with no TCP:
-[`K/net/`](../kernel/src/net/)) still drives an ENA, which netd has no
-driver for yet, and a virtio-net on an untranslated `crash-export` boot,
-whose panic path sends the crash ring. `ping` there fails with
-`NetAttach: NoDev`.
+[`K/net/`](../kernel/src/net/)) drives a virtio-net or an ENA only on an
+untranslated `crash-export` boot, whose panic path sends the crash ring.
+`ping` there fails with `NetAttach: NoDev`.
 
 ## 5. How POSIX fits
 

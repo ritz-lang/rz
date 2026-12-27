@@ -71,11 +71,13 @@ def _check_one_nic_a_boot_virtio_net_first():
     """The probe order, and the requesters TE holds out of the identity
     domain, are the same NIC's."""
     prepare = _fn_body(_code(RING1), "net_ring1_prepare")
-    _in_order(prepare, "virtio_net_ring1_probe(not words.kernel_keeps)", "match e1000e_ring1_probe(words.msi)",
-              "None => igb_ring1_probe()", "process_create_init()")
+    _in_order(prepare, "match ring_nic_probe(words)", "process_create_init()")
+    probe = _fn_body(_code(RING1), "ring_nic_probe")
+    _in_order(probe, "let trust_ok: bool = not words.kernel_keeps", "virtio_net_ring1_probe(trust_ok)",
+              "e1000e_ring1_probe(words.msi)", "igb_ring1_probe()", "ena_ring1_probe(trust_ok)")
     ring = _fn_body(_code(PCI), "pci_find_ring_nic")
     _in_order(ring, "pci_find_virtio(VIRTIO_DEVICE_NET)", "return Some(vnet)", "pci_find_e1000e()",
-              "None => pci_find_igb()")
+              "match pci_find_igb()", "pci_find_ena()")
     e1k = _fn_body(_code(PCI), "pci_find_e1000e")
     assert "E1000E_DEVICE_82574L" in e1k and "E1000E_DEVICE_I218V" in e1k
     assert re.search(r"E1000E_DEVICE_82574L: u16 = 0x10D3\b", PCI.read_text())
