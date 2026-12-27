@@ -41,6 +41,7 @@ import lib.args {
     read_env_count, read_launch_path, read_root, read_user, ENV_CAP,
 }
 import lib.filekey { FileKey }
+import lib.fileturn { AtFile, Tickets, TurnAt, TurnLine }
 import lib.fd {
     ClosePlan, DupResult, FdChunks, FdFail, FdKind, FdSlot, FdTable, HostRefs, SyncPlan,
     access_of_flags, FD_CAP, FD_CHUNK,
@@ -346,7 +347,7 @@ struct HeldOpening
 # interrupted: a handler waits until it is over, as Linux's disk waits have it.
 enum FileWait
     Nothing
-    Turn                    # another task's call on the file to end
+    Turn(TurnAt)            # its turn at the file: waited for, or held until its call is over
     Call(FileCall)          # its own
 
 # A read, write or sync the host has under way.
@@ -357,6 +358,7 @@ struct FileCall
     len: u64
     at: i64                 # where in the file, -1 for its position
     end: CallEnd
+    ticket: u64             # its place in the file's line, kept once it is over
 
 # How a host file's call says that it is done.
 enum CallEnd
@@ -435,6 +437,8 @@ var g_cow_used: *u8
 var g_cow_hint: i64
 # g_task_cap slots of the plan's task table.
 var g_tasks: *Task
+# The places tasks take in the lines at host files.
+var g_tickets: Tickets
 # The plan's descriptor chunks, which every task's table takes from.
 var g_fd_chunks: FdChunks
 var g_task_cap: i64
@@ -1232,25 +1236,49 @@ fn read_pipe_bytes(id: i64, va: u64, count: u64) -> i64
         Xfer.End => 0
         Xfer.Bad | Xfer.TooLong => EBADF
 
-# Task `slot`'s call on a host file no longer waits: another task may have its
-# turn. The host finishes what it has begun, a write whole, into and out of
-# its own memory.
+# Task `slot`'s call on a host file no longer waits, and its place in the
+# file's line goes: another task may have its turn. The host finishes what it
+# has begun, a write whole, into and out of its own memory.
 fn drop_file_call(slot: i64)
     match g_tasks[slot].file_wait
-        Call(call) =>
-            # A wait on the ring closes its fd itself (file_call_over).
-            if call.end != CallEnd.OnRing
-                close_native(call.fd)
-            g_tasks[slot].file_wait = FileWait.Nothing
-            give_turns()
-        Turn => g_tasks[slot].file_wait = FileWait.Nothing
+        Call(call) => close_call_fd(call)
+        Turn(_) => pass
         Nothing => pass
+    move_wait(slot, FileWait.Nothing)
+
+# A wait on the ring closes its fd itself (file_call_over).
+fn close_call_fd(call: FileCall)
+    if call.end != CallEnd.OnRing
+        close_native(call.fd)
+
+# Task `slot` waits for `wait` next. One that leaves its place at a file lets
+# the tasks in line there look again.
+fn move_wait(slot: i64, wait: FileWait)
+    let was: FileWait = g_tasks[slot].file_wait
+    g_tasks[slot].file_wait = wait
+    match file_of(was)
+        Some(host) =>
+            if not at_same_file(wait, host)
+                give_turns()
+        None => pass
+
+# The host file whose line `wait` has a place in.
+fn file_of(wait: FileWait) -> Option<i64>
+    match wait
+        Call(call) => Some(call.host)
+        Turn(place) => Some(place.host)
+        Nothing => None
+
+fn at_same_file(wait: FileWait, host: i64) -> bool
+    match file_of(wait)
+        Some(other) => other == host
+        None => false
 
 # Tasks that wait for their turn at a host file run their calls again.
 fn give_turns()
     for i in 0..g_task_top
         match g_tasks[i].file_wait
-            Turn => run_call_again(i)
+            Turn(_) => run_call_again(i)
             Nothing => pass
             Call(_) => pass
 
@@ -1274,39 +1302,59 @@ fn file_call_over(fd: i64)
                     g_tasks[i].file_wait = FileWait.Call(told)
                     run_call_again(i)
                     return
-            Nothing | Turn => pass
+            Turn(_) => pass
+            Nothing => pass
     close_native(fd)
 
 fn waits_for_file(slot: i64) -> bool
     match g_tasks[slot].file_wait
         Nothing => false
-        Turn => true
+        Turn(_) => true
         Call(_) => true
 
-# Whether another task has a call on host file `host` under way.
-fn file_at_work(host: i64) -> bool
-    for i in 0..g_task_top
-        match g_tasks[i].file_wait
-            Call(call) =>
-                if i != g_cur and call.host == host
-                    return true
-            Nothing | Turn => pass
-    false
+# What a task waiting for `wait` is doing at host file `host`.
+fn at_file(wait: FileWait, host: i64) -> AtFile
+    match wait
+        Call(call) => if call.host == host then AtFile.Calling else AtFile.Elsewhere
+        Turn(place) => if place.host == host then AtFile.InLine(place.ticket) else AtFile.Elsewhere
+        Nothing => AtFile.Elsewhere
+
+# The current task's ticket in the line at host file `host`, if it has one.
+fn own_ticket(host: i64) -> Option<u64>
+    match g_tasks[g_cur].file_wait
+        Call(call) => if call.host == host then Some(call.ticket) else None
+        Turn(place) => if place.host == host then Some(place.ticket) else None
+        Nothing => None
 
 # The current task's own call under way.
 fn own_call() -> Option<FileCall>
     match g_tasks[g_cur].file_wait
         Call(call) => Some(call)
-        Nothing | Turn => None
+        Turn(_) => None
+        Nothing => None
 
-# Whether no other task has a call under way on host file `host`. When one
-# has, the task waits for its turn and its call then runs again.
+# Whether the current task has its turn at host file `host`, as take_turn.
 fn has_turn(host: i64) -> bool
-    if not file_at_work(host)
-        return true
-    g_tasks[g_cur].file_wait = FileWait.Turn
+    take_turn(host).is_some()
+
+# The current task's ticket when it has its turn at host file `host`: no
+# other task's call there is under way, and no task in line there came before
+# it. Either way it keeps its place in the line until its call is over; None
+# when it waits, and its call then runs again.
+fn take_turn(host: i64) -> Option<u64>
+    var line: TurnLine = TurnLine.new()
+    for i in 0..g_task_top
+        if i != g_cur
+            line.see(at_file(g_tasks[i].file_wait, host))
+    let mine: Option<u64> = own_ticket(host)
+    let ticket: u64 = match mine
+        Some(held) => held
+        None => g_tickets.take()
+    move_wait(g_cur, FileWait.Turn(TurnAt { host: host, ticket: ticket }))
+    if line.is_free_for(mine)
+        return Some(ticket)
     g_yield = true
-    false
+    None
 
 # Whether descriptor `slot` may be closed now, or another file put there. A
 # call another thread has under way through it runs again by its number, for
@@ -1322,11 +1370,8 @@ fn may_close(slot: i64) -> bool
 # back here, for the same bytes. One task at a time has a call on a file, so
 # one longer than a run is not cut into by another's.
 fn file_call(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> Option<i64>
-    var ask: FileCall = FileCall {
-        host: host, fd: -1, kind: kind, len: n, at: at, end: CallEnd.Asked
-    }
-    match g_tasks[g_cur].file_wait
-        Call(call) =>
+    var ask: FileCall = match own_call()
+        Some(call) =>
             if call.end == CallEnd.OnRing
                 g_yield = true
                 return None
@@ -1334,17 +1379,22 @@ fn file_call(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> Option<i64
             if got == EAGAIN
                 sleep_then_rerun(HOST_RETRY_NS)
                 return None
-            drop_file_call(g_cur)
+            close_call_fd(call)
+            move_wait(g_cur, FileWait.Turn(TurnAt { host: call.host, ticket: call.ticket }))
             if got != EBUSY
                 return Some(got)
             # The host file was at a call nobody waits for any more, a killed
             # task's: this one has yet to start.
-            ask = call
-            ask.len = n
-        Nothing | Turn =>
-            g_tasks[g_cur].file_wait = FileWait.Nothing
-            if not has_turn(host)
-                return None
+            var again: FileCall = call
+            again.len = n
+            again
+        None =>
+            let ticket: u64 = match take_turn(host)
+                Some(t) => t
+                None => return None
+            FileCall {
+                host: host, fd: -1, kind: kind, len: n, at: at, end: CallEnd.Asked, ticket: ticket
+            }
     let packed: i64 = ask.host | ((ask.kind as i64) << 32)
     let asked: i64 = hypercall(NATIVE_FILE_START, packed, gpa as i64, n as i64, ask.at)
     if asked < FILE_STARTED
@@ -1355,7 +1405,7 @@ fn file_call(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> Option<i64
         g_yield = true
     else
         sleep_then_rerun(HOST_RETRY_NS)
-    g_tasks[g_cur].file_wait = FileWait.Call(ask)
+    move_wait(g_cur, FileWait.Call(ask))
     None
 
 # NATIVE_FILE_START's result for a call under way, less its host fd.
@@ -15808,7 +15858,10 @@ fn sendfile_chunk(slot: i64, host: i64, count: u64, start: i64) -> i64
         None => pass
     let want: u64 = if count > PAGE then PAGE else count
     match file_call(HostCall.Read, host, @buf[0] as u64, want, start)
-        Some(got) => if got <= 0 then got else send_chunk(slot, buf.to(got))
+        Some(got) =>
+            # The source is not held while the target takes the bytes.
+            drop_file_call(g_cur)
+            if got <= 0 then got else send_chunk(slot, buf.to(got))
         None => 0
 
 # Where a sendfile reads: the descriptor's position, or the user's offset.
