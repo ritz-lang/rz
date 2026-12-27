@@ -1,0 +1,151 @@
+# What a hostile server can make the client do without end.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+
+import lib.client { Client, client_new }
+import lib.limits { H1_MAX_INTERIM }
+import lib.message { HttpError }
+import lib.stream { Stream, StreamError }
+
+const INTERIM: StrView = "HTTP/1.1 100 Continue\r\n\r\n"
+const FINAL: StrView = "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
+const CHUNKED_HEAD: StrView = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+const LAST_CHUNK: StrView = "0\r\n\r\n"
+const PIECE_BYTES: i64 = 4096
+const MANY_INTERIM: i64 = 10000
+const MANY_CHUNKS: i64 = 16384              # 64 MiB of body
+
+# `head`, then `piece` `left` times, then `tail`, one of them per read.
+struct Flood
+    head: StrView
+    piece: String
+    left: i64
+    tail: StrView
+
+fn give(buf: [u8], text: StrView) -> i64
+    buf.copy_from(text.as_bytes())
+
+impl Stream for Flood
+    async fn read(self: @&Flood, buf: [u8]) -> Result<i64, StreamError>
+        if self.head.len > 0
+            let n: i64 = give(buf, self.head)
+            self.head = self.head.skip(n)
+            return Ok(n)
+        if self.left > 0
+            self.left -= 1
+            return Ok(give(buf, self.piece.as_view()))
+        let n: i64 = give(buf, self.tail)
+        self.tail = self.tail.skip(n)
+        Ok(n)
+
+    async fn write_all(self: @&Flood, data: [u8]) -> Result<(), StreamError>
+        Ok(())
+
+# Interim responses with no end in sight, before the real one.
+[[test]]
+fn test_receive_caps_the_interim_responses_it_skips() -> i32
+    var c: Client<Flood> = client_new(Flood {
+        head: "", piece: string_from(INTERIM), left: MANY_INTERIM, tail: FINAL,
+    })
+    match await c.receive()
+        Ok(_) =>
+            assert false, "10000 interim responses are skipped without a limit"
+        Err(_) => pass
+    0
+
+# A chunked body that declares no size and keeps coming.
+[[test]]
+fn test_read_body_all_caps_what_it_buffers() -> i32
+    var chunk: String = string_from("1000\r\n")
+    for _ in 0..PIECE_BYTES
+        chunk.push('x')
+    chunk.push_str("\r\n")
+    var c: Client<Flood> = client_new(Flood {
+        head: CHUNKED_HEAD, piece: chunk, left: MANY_CHUNKS, tail: LAST_CHUNK,
+    })
+    match await c.receive()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the head is well formed"
+    var body: Vec<u8> = vec_new<u8>()
+    match await c.read_body_all(@&body)
+        Ok(_) =>
+            assert false, "64 MiB of body is buffered without a limit"
+        Err(_) => pass
+    0
+
+fn flood(head: StrView, piece: StrView, left: i64, tail: StrView) -> Client<Flood>
+    client_new(Flood { head: head, piece: string_from(piece), left: left, tail: tail })
+
+[[test_helper]]
+fn body_within(c: @&Client<Flood>, max: i64) -> Result<(), HttpError>
+    match await c.receive()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the head is well formed"
+    var body: Vec<u8> = vec_new<u8>()
+    await c.read_body_within(@&body, max)
+
+[[test_helper]]
+fn too_large(got: Result<(), HttpError>)
+    match got
+        Ok(_) =>
+            assert false, "the body is over the limit"
+        Err(e) =>
+            match e
+                HttpError.BodyTooLarge => pass
+                _ =>
+                    assert false, "the failure is BodyTooLarge"
+
+[[test]]
+fn test_read_body_within_takes_a_body_of_exactly_the_limit() -> i32
+    var c = flood(CHUNKED_HEAD, "3\r\nabc\r\n", 2, LAST_CHUNK)
+    match body_within(@&c, 6)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "6 bytes are within 6"
+    var over = flood(CHUNKED_HEAD, "3\r\nabc\r\n", 2, LAST_CHUNK)
+    too_large(body_within(@&over, 5))
+    0
+
+# The stream has no body to give, so only the declared length can refuse it.
+[[test]]
+fn test_read_body_within_refuses_a_declared_length_unread() -> i32
+    var c = flood("HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n", "", 0, "")
+    too_large(body_within(@&c, 6))
+    0
+
+[[test]]
+fn test_receive_skips_interim_responses_up_to_the_limit() -> i32
+    var c = flood("", INTERIM, H1_MAX_INTERIM, FINAL)
+    match await c.receive()
+        Ok(resp) =>
+            assert resp.status() == 200, "the final response"
+        Err(_) =>
+            assert false, "the limit itself is allowed"
+    var over = flood("", INTERIM, H1_MAX_INTERIM + 1, FINAL)
+    match await over.receive()
+        Ok(_) =>
+            assert false, "one more is not"
+        Err(e) =>
+            match e
+                HttpError.TooManyInterim => pass
+                _ =>
+                    assert false, "the failure is TooManyInterim"
+    0
+
+# "\nchunked" is no coding, whatever a reader that trims a bare LF makes of it.
+[[test]]
+fn test_receive_refuses_a_transfer_coding_after_a_bare_lf() -> i32
+    var c = flood("HTTP/1.1 200 OK\r\nTransfer-Encoding:\nchunked\r\n\r\n", "", 0, LAST_CHUNK)
+    match await c.receive()
+        Ok(_) =>
+            assert false, "the coding is not chunked"
+        Err(e) =>
+            match e
+                HttpError.UnsupportedTransferEncoding => pass
+                _ =>
+                    assert false, "the failure is UnsupportedTransferEncoding"
+    0

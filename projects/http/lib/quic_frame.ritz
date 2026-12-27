@@ -211,10 +211,21 @@ pub fn quic_parse_padding(buf: *u8, buf_len: i32, frame: *PaddingFrame) -> i32
     frame.count = count
     return i
 
+# The index just past `length` data bytes at `pos`, for data at `offset` of
+# its stream. QFRAME_ERR_INVALID when the data runs past the largest offset,
+# 2^62 - 1 (RFC 9000 19.6, 19.8).
+fn data_end(pos: i32, buf_len: i32, offset: i64, length: i64) -> i32
+    let end: i32 = varint_end(pos, buf_len, length)
+    if end >= 0 and offset > VARINT_MAX_8 - length
+        return QFRAME_ERR_INVALID
+    return end
+
 # ============================================================================
 # ACK Frame Parsing
 # ============================================================================
 
+# Parse an ACK frame. QFRAME_ERR_INVALID when a range reaches below packet
+# number 0 (RFC 9000 19.3.1).
 pub fn quic_parse_ack(buf: *u8, buf_len: i32, has_ecn: i32, frame: *AckFrame) -> i32
     var pos: i32 = 0
     var vr: VarintResult
@@ -253,7 +264,11 @@ pub fn quic_parse_ack(buf: *u8, buf_len: i32, has_ecn: i32, frame: *AckFrame) ->
     frame.first_ack_range = vr.value
     pos = pos + vr.bytes_consumed
 
-    # Skip additional ACK ranges (gap + range pairs)
+    if frame.first_ack_range > frame.largest_ack
+        return QFRAME_ERR_INVALID
+    var smallest: i64 = frame.largest_ack - frame.first_ack_range
+
+    # Check and skip additional ACK ranges (gap + range pairs)
     var i: i64 = 0
     while i < frame.ack_range_count
         # Gap
@@ -261,12 +276,17 @@ pub fn quic_parse_ack(buf: *u8, buf_len: i32, has_ecn: i32, frame: *AckFrame) ->
         if ret != VARINT_OK
             return QFRAME_ERR_INCOMPLETE
         pos = pos + vr.bytes_consumed
+        # Negative for a gap below packet 0, which no range length then fits.
+        let largest: i64 = smallest - vr.value - 2
 
         # ACK Range Length
         ret = varint_parse(buf + pos, buf_len - pos, @vr)
         if ret != VARINT_OK
             return QFRAME_ERR_INCOMPLETE
         pos = pos + vr.bytes_consumed
+        if vr.value > largest
+            return QFRAME_ERR_INVALID
+        smallest = largest - vr.value
 
         i = i + 1
 
@@ -316,7 +336,7 @@ pub fn quic_parse_crypto(buf: *u8, buf_len: i32, frame: *CryptoFrame) -> i32
     pos = pos + vr.bytes_consumed
 
     frame.data_offset = pos as i64
-    return varint_end(pos, buf_len, frame.length)
+    return data_end(pos, buf_len, frame.offset, frame.length)
 
 # ============================================================================
 # STREAM Frame Parsing
@@ -358,7 +378,7 @@ pub fn quic_parse_stream(buf: *u8, buf_len: i32, frame_type: i64, frame: *Stream
         frame.length = remaining_len - pos as i64
 
     frame.data_offset = pos as i64
-    return varint_end(pos, buf_len, frame.length)
+    return data_end(pos, buf_len, frame.offset, frame.length)
 
 # ============================================================================
 # MAX_DATA Frame Parsing

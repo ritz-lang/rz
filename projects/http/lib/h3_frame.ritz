@@ -5,6 +5,7 @@
 # - No padding or priority in frames
 # - Different frame types for QUIC transport
 
+import ritzlib.result { Result }
 import ritzlib.span
 import lib.quic_varint
 
@@ -70,10 +71,28 @@ pub const H3_ERR_TOO_LARGE: i32 = -3
 # before the narrowing, so the low bits cannot become a short span.
 const H3_MAX_PAYLOAD: i64 = 2147483647
 
-fn cursor_len(length: i64) -> i32
+# `length` as a cursor into `buf`, which holds the payload so far.
+# H3_ERR_INCOMPLETE when the declared bytes are not all there.
+fn payload_len(buf: [u8], length: i64) -> i32
     if length < 0 or length > H3_MAX_PAYLOAD
-        return -1
+        return H3_ERR_TOO_LARGE
+    if length > buf.len
+        return H3_ERR_INCOMPLETE
     length as i32
+
+# The varint that is a frame's whole payload, or an H3_ERR_*. Bytes after it
+# make the frame malformed (RFC 9114 7.1).
+fn sole_varint(buf: [u8], length: i64) -> Result<VarintResult, i32>
+    let n: i32 = payload_len(buf, length)
+    if n < 0
+        return Err(n)
+    var field: VarintResult
+    let ret: i32 = varint_parse(buf.ptr, n, @field)
+    if ret < 0
+        return Err(ret)
+    if field.bytes_consumed != n
+        return Err(H3_ERR_INVALID)
+    Ok(field)
 
 # ============================================================================
 # Frame Header
@@ -140,11 +159,11 @@ pub fn h3_data_frame_init(frame: *H3DataFrame)
     frame.data.len = 0
 
 # Parse DATA frame payload (just a reference to data)
-pub fn h3_parse_data_frame(buf: *u8, length: i64, frame: *H3DataFrame) -> i32
-    let n: i32 = cursor_len(length)
+pub fn h3_parse_data_frame(buf: [u8], length: i64, frame: *H3DataFrame) -> i32
+    let n: i32 = payload_len(buf, length)
     if n < 0
-        return H3_ERR_TOO_LARGE
-    frame.data.ptr = buf
+        return n
+    frame.data.ptr = buf.ptr
     frame.data.len = n
     return n
 
@@ -160,11 +179,11 @@ pub fn h3_headers_frame_init(frame: *H3HeadersFrame)
     frame.encoded_field_section.len = 0
 
 # Parse HEADERS frame payload (QPACK-encoded field section)
-pub fn h3_parse_headers_frame(buf: *u8, length: i64, frame: *H3HeadersFrame) -> i32
-    let n: i32 = cursor_len(length)
+pub fn h3_parse_headers_frame(buf: [u8], length: i64, frame: *H3HeadersFrame) -> i32
+    let n: i32 = payload_len(buf, length)
     if n < 0
-        return H3_ERR_TOO_LARGE
-    frame.encoded_field_section.ptr = buf
+        return n
+    frame.encoded_field_section.ptr = buf.ptr
     frame.encoded_field_section.len = n
     return n
 
@@ -179,16 +198,12 @@ pub fn h3_cancel_push_frame_init(frame: *H3CancelPushFrame)
     frame.push_id = 0
 
 # Parse CANCEL_PUSH frame payload
-pub fn h3_parse_cancel_push_frame(buf: *u8, length: i64, frame: *H3CancelPushFrame) -> i32
-    let n: i32 = cursor_len(length)
-    if n < 0
-        return H3_ERR_TOO_LARGE
-    var result: VarintResult
-    let ret: i32 = varint_parse(buf, n, @result)
-    if ret < 0
-        return ret
-    frame.push_id = result.value
-    return result.bytes_consumed
+pub fn h3_parse_cancel_push_frame(buf: [u8], length: i64, frame: *H3CancelPushFrame) -> i32
+    match sole_varint(buf, length)
+        Ok(field) =>
+            frame.push_id = field.value
+            field.bytes_consumed
+        Err(code) => code
 
 # ============================================================================
 # SETTINGS Frame (0x04)
@@ -213,10 +228,10 @@ pub fn h3_settings_frame_init(frame: *H3SettingsFrame)
         i = i + 1
 
 # Parse SETTINGS frame payload
-pub fn h3_parse_settings_frame(buf: *u8, length: i64, frame: *H3SettingsFrame) -> i32
-    let end: i32 = cursor_len(length)
+pub fn h3_parse_settings_frame(buf: [u8], length: i64, frame: *H3SettingsFrame) -> i32
+    let end: i32 = payload_len(buf, length)
     if end < 0
-        return H3_ERR_TOO_LARGE
+        return end
     var pos: i32 = 0
     frame.count = 0
 
@@ -226,14 +241,14 @@ pub fn h3_parse_settings_frame(buf: *u8, length: i64, frame: *H3SettingsFrame) -
 
         # Parse identifier
         var id_result: VarintResult
-        let id_ret: i32 = varint_parse(buf + pos, end - pos, @id_result)
+        let id_ret: i32 = varint_parse(buf.ptr + pos, end - pos, @id_result)
         if id_ret < 0
             return id_ret
         pos = pos + id_result.bytes_consumed
 
         # Parse value
         var val_result: VarintResult
-        let val_ret: i32 = varint_parse(buf + pos, end - pos, @val_result)
+        let val_ret: i32 = varint_parse(buf.ptr + pos, end - pos, @val_result)
         if val_ret < 0
             return val_ret
         pos = pos + val_result.bytes_consumed
@@ -304,17 +319,17 @@ pub fn h3_push_promise_frame_init(frame: *H3PushPromiseFrame)
     frame.encoded_field_section.len = 0
 
 # Parse PUSH_PROMISE frame payload
-pub fn h3_parse_push_promise_frame(buf: *u8, length: i64, frame: *H3PushPromiseFrame) -> i32
-    let n: i32 = cursor_len(length)
+pub fn h3_parse_push_promise_frame(buf: [u8], length: i64, frame: *H3PushPromiseFrame) -> i32
+    let n: i32 = payload_len(buf, length)
     if n < 0
-        return H3_ERR_TOO_LARGE
+        return n
     var result: VarintResult
-    let ret: i32 = varint_parse(buf, n, @result)
+    let ret: i32 = varint_parse(buf.ptr, n, @result)
     if ret < 0
         return ret
 
     frame.push_id = result.value
-    frame.encoded_field_section.ptr = buf + result.bytes_consumed
+    frame.encoded_field_section.ptr = buf.ptr + result.bytes_consumed
     frame.encoded_field_section.len = n - result.bytes_consumed
     return n
 
@@ -329,16 +344,12 @@ pub fn h3_goaway_frame_init(frame: *H3GoawayFrame)
     frame.stream_id = 0
 
 # Parse GOAWAY frame payload
-pub fn h3_parse_goaway_frame(buf: *u8, length: i64, frame: *H3GoawayFrame) -> i32
-    let n: i32 = cursor_len(length)
-    if n < 0
-        return H3_ERR_TOO_LARGE
-    var result: VarintResult
-    let ret: i32 = varint_parse(buf, n, @result)
-    if ret < 0
-        return ret
-    frame.stream_id = result.value
-    return result.bytes_consumed
+pub fn h3_parse_goaway_frame(buf: [u8], length: i64, frame: *H3GoawayFrame) -> i32
+    match sole_varint(buf, length)
+        Ok(field) =>
+            frame.stream_id = field.value
+            field.bytes_consumed
+        Err(code) => code
 
 # ============================================================================
 # MAX_PUSH_ID Frame (0x0D)
@@ -351,16 +362,12 @@ pub fn h3_max_push_id_frame_init(frame: *H3MaxPushIdFrame)
     frame.push_id = 0
 
 # Parse MAX_PUSH_ID frame payload
-pub fn h3_parse_max_push_id_frame(buf: *u8, length: i64, frame: *H3MaxPushIdFrame) -> i32
-    let n: i32 = cursor_len(length)
-    if n < 0
-        return H3_ERR_TOO_LARGE
-    var result: VarintResult
-    let ret: i32 = varint_parse(buf, n, @result)
-    if ret < 0
-        return ret
-    frame.push_id = result.value
-    return result.bytes_consumed
+pub fn h3_parse_max_push_id_frame(buf: [u8], length: i64, frame: *H3MaxPushIdFrame) -> i32
+    match sole_varint(buf, length)
+        Ok(field) =>
+            frame.push_id = field.value
+            field.bytes_consumed
+        Err(code) => code
 
 # ============================================================================
 # Stream Types (RFC 9114 Section 6.2)
