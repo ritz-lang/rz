@@ -1943,7 +1943,10 @@ class Parser:
         if self._at(TokenType.PIPE):
             alternatives = [pattern]
             while self._at(TokenType.PIPE):
-                self._advance()
+                pipe = self._advance()
+                # A line ending in `|` goes on (§2.2), as in an expression.
+                self._skip_newlines()
+                self._continue_after_operator(pipe)
                 alternatives.append(self.parse_pattern())
             pattern = rast.OrPattern(pattern.span, alternatives)
 
@@ -1988,6 +1991,7 @@ class Parser:
             None => continue
             None => break
             None => return -1
+            None => assert false, "msg"
             Some(x) => self.field = x   (assignment as side-effect)
         """
         span = self._current().span
@@ -2010,6 +2014,10 @@ class Parser:
                 value = self.parse_expr()
                 return rast.ReturnExpr(span, value)
             return rast.ReturnExpr(span, None)
+
+        # An assert arm is a one-statement block with no value.
+        if self._at(TokenType.ASSERT):
+            return rast.Block(span, [self.parse_stmt()], None)
 
         # Parse expression - but check for assignment after
         expr = self.parse_expr()

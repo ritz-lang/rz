@@ -136,7 +136,8 @@ token is a binary operator (`and`, `or`, `&&`, `||`, `|`, `^`, `&`, a
 comparison, `<<`, `>>`, `+`, `-`, `*`, `/`, `%`, the wrapping `+%`, `-%`,
 `*%`, or a range `..` / `..=`) or `as`: the expression then
 continues on the next line, at the **same** indent (AGAST #2954). Blank and
-comment-only lines between the two are skipped.
+comment-only lines between the two are skipped. A match arm's or-pattern
+follows the same rule at a trailing `|` (§8.2, AGAST #7389).
 
 ```ritz
 fn inside(x: i32, lo: i32, hi: i32) -> bool
@@ -4585,6 +4586,37 @@ fn main() -> i32
     describe(x) as i32
 ```
 
+An arm's body is one of:
+
+- an expression on the arm's line, `0 => 10`, which is the arm's value;
+- an indented block on the lines below `=>`, whose value is its trailing
+  expression, as for an `if` branch;
+- one statement on the arm's line: an assignment `r = v` (a compound one,
+  `r += v`, goes in a block), `return`, `break`, `continue`, or `assert cond`
+  / `assert cond, "message"` (AGAST #7388; `assert` is for tests, §19.2). A
+  statement arm has no value, as a `pass` arm has none.
+
+```ritz
+fn first_even(xs: [4]i64) -> i64
+    var found: i64 = -1
+    for x in xs
+        match x % 2
+            0 => found = x
+            _ => continue
+        break
+    found
+
+[[test]]
+fn test_first_even() -> i32
+    match first_even([3, 5, 8, 9])
+        8 => pass
+        _ => assert false, "the first even number is 8"
+    0
+
+fn main() -> i32
+    test_first_even()
+```
+
 Every `match`, statement or value, must cover its scrutinee, or it is a compile
 error naming what is missing. A `match` covers its scrutinee when it has:
 
@@ -4987,9 +5019,22 @@ let c: i64 = match n
 
 #### Or-Patterns
 
-An arm's pattern may be several alternatives separated by `|`, written on one
-line: `P1 | P2 | ... =>`. The arm is taken when any alternative matches, in
-both the inline and the block arm form (AGAST #4450).
+An arm's pattern may be several alternatives separated by `|`: `P1 | P2 | ...
+=>`. The arm is taken when any alternative matches, in both the inline and the
+block arm form (AGAST #4450). A line ending in `|` goes on, as an expression's
+does (§2.2), so a long or-pattern takes several lines, the next at the same
+indent or deeper (AGAST #7389). A line can't begin with the `|`.
+
+```ritz
+fn is_space(c: u8) -> bool
+    match c
+        ' ' | '\t' |
+        '\n' | '\r' => true
+        _ => false
+
+fn main() -> i32
+    if is_space('\r') then 0 else 1
+```
 
 ```ritz
 enum Kind: i32
