@@ -7,10 +7,12 @@ import ritzlib.fs { remove_dir_all }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
-import prism.api.gpu_access { GpuRequestError }
+import prism.api.gpu_access { GpuRequestError, Pane }
+import prism.api.gpu_relay { relayed_answer }
 
 import lib.gpu_relay { Asker, OwnTerminal, Relay, Relayed, carry_request, expect_closed_pipes }
 import lib.gpu_relay { relay_to_end, start_relayed }
@@ -22,7 +24,7 @@ import test.support.workspace { put, scratch }
 const TOKEN: StrView = "5ec7e7"
 const REQUEST: StrView = "\e]5466;5ec7e7;gpu 42\x07"
 # What the terminal types for a grant.
-const GRANT: StrView = "\e]5466;gpu;granted 77\x07"
+const GRANT: StrView = "\e]5466;gpu;42;granted 77\x07"
 # A command that tells the relay's environment, asks, and copies the answer
 # it is written: the last cat copies its stdin as it comes.
 const ASKING: StrView = "echo $PRISM_CONTROL_TOKEN $PRISM_CONTROL_RELAY; cat request; cat"
@@ -143,6 +145,54 @@ fn test_a_request_nobody_answers_leaves_a_note_and_writes_nothing() -> i32
     assert fed.is_empty(), "the command is left to give up waiting"
     assert out.eq("drawing"), "the request is still taken out"
     assert notes.eq("steven: no GPU answer for pid 42: the session did not answer\n"), "why is noted"
+    0
+
+# steven's own terminal, scripted: each read types the next chunk, and with
+# none left the wait runs out. Asked as OwnTerminal asks.
+struct ScriptedTerminal
+    typing: Vec<String>
+
+impl Pane for ScriptedTerminal
+    fn print_to(self: @&ScriptedTerminal, _text: StrView) -> Result<(), Errno>
+        Ok(())
+
+    fn typed(self: @&ScriptedTerminal, buf: Span<u8>, _patience_ms: i32) -> Result<i64, Errno>
+        if self.typing.is_empty()
+            return Err(Errno.TimedOut)
+        let chunk: String = self.typing.remove(0)
+        let text: StrView = chunk.as_view()
+        if text.len() > buf.len()
+            return Err(Errno.Inval)
+        for i in 0..text.len()
+            buf[i] = text.get(i)
+        Ok(text.len())
+
+impl Asker for ScriptedTerminal
+    fn ask(self: @&ScriptedTerminal, pid: i32) -> Result<String, GpuRequestError>
+        relayed_answer(self, "0wn", pid)
+
+[[test]]
+fn test_an_answer_later_than_its_wait_is_not_the_next_commands() -> i32
+    var terminal: ScriptedTerminal = ScriptedTerminal { typing: vec_new<String>() }
+    var notes: String = string_new()
+    var first: Pipe = pipe().unwrap()
+    var first_relay: Relay = Relay.new(first.write, TOKEN)
+    var first_out: String = string_from("\e]5466;5ec7e7;gpu 41\x07")
+    await carry_request(@&first_relay, @&first_out, @&notes, @&terminal)
+    first_relay.input.close_quiet()
+    let first_fed: String = fed_through(@&first)
+    assert first_fed.is_empty(), "the first command's wait ran out"
+    assert notes.eq("steven: no GPU answer for pid 41: the session did not answer\n"), "and says so"
+
+    terminal.typing.push(string_from("\e]5466;gpu;41;granted 76\x07"))
+    terminal.typing.push(string_from(GRANT))
+    var second: Pipe = pipe().unwrap()
+    var second_relay: Relay = Relay.new(second.write, TOKEN)
+    var second_out: String = string_from(REQUEST)
+    await carry_request(@&second_relay, @&second_out, @&notes, @&terminal)
+    second_relay.input.close_quiet()
+    let second_fed: String = fed_through(@&second)
+    assert second_fed.eq(GRANT), "the second command waits past pid 41's grant for its own"
     0
 
 [[test]]

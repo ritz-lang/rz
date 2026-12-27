@@ -6,16 +6,19 @@
 # message on it is one session-control request (`broker.request`): its
 # payload is the request's text, with no terminator.
 #
-# The session answers a `gpu` request on the same line with a GpuAnswer: an
-# op byte, then the packed handle the GPU copy landed at in the sender's
-# table (Granted, u64 little-endian) or why it was refused (Refused, one
-# byte). No other request is answered.
+# The session answers a `gpu` request on the same line with a GpuReply: an
+# op byte, the pid the GPU was asked for (u32 little-endian), then the
+# packed handle the GPU copy landed at in that process's table (Granted,
+# u64 little-endian) or why it was refused (Refused, one byte). No other
+# request is answered.
 #
 # To a child that sent `take-opens`, the session sends each path its app is
 # asked to open as one MSG_OPEN message: the path's bytes, with no
 # terminator.
 
-import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
+import ritzlib.endian {
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le,
+}
 import ritzlib.ipc { Message, MSG_MAX_PAYLOAD }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -28,8 +31,11 @@ pub const MSG_GPU_ANSWER: u32 = 0x5052
 # The message type of a path the session asks the child to open ('P' 'O').
 pub const MSG_OPEN: u32 = 0x504F
 
-const GRANTED_LEN: i64 = 9      # op, handle u64
-const REFUSED_LEN: i64 = 2      # op, refusal u8
+const PID_AT: i64 = 1           # after the op
+const BODY_AT: i64 = 5          # after the pid: the handle or the refusal
+const GRANTED_LEN: i64 = 13     # op, pid u32, handle u64
+const REFUSED_LEN: i64 = 6      # op, pid u32, refusal u8
+const MAX_PID: u32 = 0x7FFF_FFFF
 
 # Why the session refused a `gpu` request.
 pub enum GpuRefusal: u8
@@ -47,10 +53,17 @@ impl GpuRefusal
             GrantFailed => "the kernel did not grant the GPU"
             NotStarted => "the process is not one the asking app started"
 
-# The session's answer to a `gpu` request.
+# What the session decided about a `gpu` request.
 pub enum GpuAnswer
-    Granted(u64)            # the packed handle of the sender's copy
+    Granted(u64)            # the packed handle of the copy, in the table of the process that got it
     Refused(GpuRefusal)
+
+# The session's answer to a `gpu` request, and the process it is about: an
+# answer can come after its asker gave up, when another waits on the same
+# terminal.
+pub struct GpuReply
+    pid: i32                # the process the GPU was asked for, above 0
+    answer: GpuAnswer
 
 enum AnswerOp: u8
     Granted = 1
@@ -60,7 +73,7 @@ enum AnswerOp: u8
 pub enum ControlError
     NotControl      # the message has another type
     BadLength       # the length is negative or past the payload
-    BadAnswer       # an answer's op or refusal byte is none the session sends
+    BadAnswer       # an answer's op, pid or refusal is none the session sends
 
 impl ControlError
     # A sentence for a caller to print.
@@ -101,23 +114,24 @@ fn read_text(
     let payload: [u8] = @msg.payload
     Ok(strview_from_bytes(payload[0..len]))
 
-# `answer` as one MSG_GPU_ANSWER message in `out`.
-pub fn put_gpu_answer(out: @&Message, answer: GpuAnswer)
+# `reply` as one MSG_GPU_ANSWER message in `out`.
+pub fn put_gpu_answer(out: @&Message, reply: GpuReply)
     let payload: [u8] = @out.payload
     out.set_msg_type(MSG_GPU_ANSWER)
-    match answer
+    endian_write_u32_le(payload, PID_AT, reply.pid as u32)
+    match reply.answer
         Granted(handle) =>
             payload[0] = AnswerOp.Granted as u8
-            endian_write_u64_le(payload, 1, handle)
+            endian_write_u64_le(payload, BODY_AT, handle)
             out.set_payload_len(GRANTED_LEN)
         Refused(why) =>
             payload[0] = AnswerOp.Refused as u8
-            payload[1] = why as u8
+            payload[BODY_AT] = why as u8
             out.set_payload_len(REFUSED_LEN)
 
 # The answer in the first `len` payload bytes of `msg`. `len` is the
 # receiver's count, so it is checked before use.
-pub fn read_gpu_answer(msg: @Message, len: i64) -> Result<GpuAnswer, ControlError>
+pub fn read_gpu_answer(msg: @Message, len: i64) -> Result<GpuReply, ControlError>
     if msg.msg_type() != MSG_GPU_ANSWER
         return Err(ControlError.NotControl)
     if len < 1 or len > MSG_MAX_PAYLOAD
@@ -132,14 +146,22 @@ pub fn read_gpu_answer(msg: @Message, len: i64) -> Result<GpuAnswer, ControlErro
         Granted =>
             if len != GRANTED_LEN
                 return Err(ControlError.BadLength)
-            Ok(GpuAnswer.Granted(endian_read_u64_le(frame, 1)))
+            let handle: u64 = endian_read_u64_le(frame, BODY_AT)
+            Ok(GpuReply { pid: read_pid(frame)?, answer: GpuAnswer.Granted(handle) })
         Refused =>
             if len != REFUSED_LEN
                 return Err(ControlError.BadLength)
-            let why_byte: Option<GpuRefusal> = GpuRefusal.from(frame[1])
+            let why_byte: Option<GpuRefusal> = GpuRefusal.from(frame[BODY_AT])
             match why_byte
-                Some(why) => Ok(GpuAnswer.Refused(why))
+                Some(why) => Ok(GpuReply { pid: read_pid(frame)?, answer: GpuAnswer.Refused(why) })
                 None => Err(ControlError.BadAnswer)
+
+# The pid in `frame`, an answer of a whole answer's length.
+fn read_pid(frame: [u8]) -> Result<i32, ControlError>
+    let pid: u32 = endian_read_u32_le(frame, PID_AT)
+    if pid == 0 or pid > MAX_PID
+        return Err(ControlError.BadAnswer)
+    Ok(pid as i32)
 
 # `path` as one MSG_OPEN message in `out`.
 pub fn put_open(out: @&Message, path: StrView) -> Result<(), ControlError>

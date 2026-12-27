@@ -7,8 +7,8 @@ import ritzlib.strview { StrView, strview_from_bytes }
 
 import protocol.grant { MSG_GRANT }
 import protocol.control {
-    ControlError, GpuAnswer, GpuRefusal, MSG_CONTROL, MSG_GPU_ANSWER, MSG_OPEN, put_control,
-    put_gpu_answer, put_open, read_control, read_gpu_answer, read_open,
+    ControlError, GpuAnswer, GpuRefusal, GpuReply, MSG_CONTROL, MSG_GPU_ANSWER, MSG_OPEN,
+    put_control, put_gpu_answer, put_open, read_control, read_gpu_answer, read_open,
 }
 
 # The text `msg` carries in its first `len` bytes. Fails the calling test
@@ -85,22 +85,26 @@ fn test_control_error_describes_itself() -> i32
     assert bad_length.eq("the request does not fit a control message"), "BadLength"
     0
 
-# The answer `msg` carries. Fails the calling test when it is refused.
+const PID: i32 = 4242
+
+# The reply `msg` carries. Fails the calling test when it is refused.
 [[test_helper]]
-fn answer_in(msg: @Message) -> GpuAnswer
+fn reply_in(msg: @Message) -> GpuReply
     match read_gpu_answer(msg, msg.payload_len())
-        Ok(a) => a
+        Ok(r) => r
         Err(_) =>
             assert false, "the message is a GPU answer"
-            GpuAnswer.Refused(GpuRefusal.NoGpu)
+            GpuReply { pid: 0, answer: GpuAnswer.Refused(GpuRefusal.NoGpu) }
 
 [[test]]
-fn test_gpu_answer_granted_carries_the_handle() -> i32
+fn test_gpu_answer_granted_carries_the_pid_and_the_handle() -> i32
     var msg: Message = Message.new(MSG_CONTROL)
-    put_gpu_answer(@&msg, GpuAnswer.Granted(0x0000_0007_0000_0003))
+    put_gpu_answer(@&msg, GpuReply { pid: PID, answer: GpuAnswer.Granted(0x0000_0007_0000_0003) })
     assert msg.msg_type() == MSG_GPU_ANSWER, "the answer type"
-    assert msg.payload_len() == 9, "op and handle"
-    match answer_in(@msg)
+    assert msg.payload_len() == 13, "op, pid and handle"
+    let reply: GpuReply = reply_in(@msg)
+    assert reply.pid == PID, "the pid it is for"
+    match reply.answer
         Granted(handle) =>
             assert handle == 0x0000_0007_0000_0003, "the same handle"
         Refused(_) =>
@@ -108,52 +112,56 @@ fn test_gpu_answer_granted_carries_the_handle() -> i32
     0
 
 [[test]]
-fn test_gpu_answer_refused_names_why() -> i32
+fn test_gpu_answer_refused_names_the_pid_and_why() -> i32
     let reasons: [3]GpuRefusal = [GpuRefusal.NotPermitted, GpuRefusal.NoGpu, GpuRefusal.GrantFailed]
     for why in reasons
         var msg: Message = Message.new(MSG_CONTROL)
-        put_gpu_answer(@&msg, GpuAnswer.Refused(why))
-        assert msg.payload_len() == 2, "op and reason"
-        match answer_in(@msg)
+        put_gpu_answer(@&msg, GpuReply { pid: PID, answer: GpuAnswer.Refused(why) })
+        assert msg.payload_len() == 6, "op, pid and reason"
+        let reply: GpuReply = reply_in(@msg)
+        assert reply.pid == PID, "the pid it is for"
+        match reply.answer
             Granted(_) =>
                 assert false, "refused"
             Refused(got) =>
                 assert got == why, "the same reason"
     0
 
+# Why `msg`, taken as `len` bytes, is no answer. Fails the calling test
+# when it is one.
+[[test_helper]]
+fn no_answer_in(msg: @Message, len: i64) -> ControlError
+    match read_gpu_answer(msg, len)
+        Ok(_) =>
+            assert false, "the message is no answer"
+            ControlError.NotControl
+        Err(e) => e
+
 [[test]]
 fn test_gpu_answer_read_refuses_what_the_session_never_sends() -> i32
-    var msg: Message = Message.new(MSG_GPU_ANSWER)
-    msg.payload[0] = 2
-    msg.payload[1] = 9
-    match read_gpu_answer(@msg, 2)
-        Ok(_) =>
-            assert false, "refusal 9 is none"
-        Err(e) =>
-            assert e == ControlError.BadAnswer, "BadAnswer"
+    var msg: Message = Message.new(MSG_CONTROL)
+    put_gpu_answer(@&msg, GpuReply { pid: PID, answer: GpuAnswer.Refused(GpuRefusal.NoGpu) })
+    msg.payload[5] = 9
+    assert no_answer_in(@msg, 6) == ControlError.BadAnswer, "refusal 9 is none"
     msg.payload[0] = 7
-    match read_gpu_answer(@msg, 2)
-        Ok(_) =>
-            assert false, "op 7 is none"
-        Err(e) =>
-            assert e == ControlError.BadAnswer, "BadAnswer for the op"
+    assert no_answer_in(@msg, 6) == ControlError.BadAnswer, "op 7 is none"
     msg.payload[0] = 1
-    match read_gpu_answer(@msg, 2)
-        Ok(_) =>
-            assert false, "a granted answer is nine bytes"
-        Err(e) =>
-            assert e == ControlError.BadLength, "BadLength"
-    match read_gpu_answer(@msg, 0)
-        Ok(_) =>
-            assert false, "no op byte"
-        Err(e) =>
-            assert e == ControlError.BadLength, "BadLength for nothing"
+    assert no_answer_in(@msg, 6) == ControlError.BadLength, "a grant is thirteen bytes"
+    msg.payload[0] = 2
+    assert no_answer_in(@msg, 2) == ControlError.BadLength, "a refusal with no pid"
+    assert no_answer_in(@msg, 0) == ControlError.BadLength, "no op byte"
     var request: Message = Message.new(MSG_CONTROL)
-    match read_gpu_answer(@request, 0)
-        Ok(_) =>
-            assert false, "a request is no answer"
-        Err(e) =>
-            assert e == ControlError.NotControl, "NotControl"
+    assert no_answer_in(@request, 0) == ControlError.NotControl, "a request is no answer"
+    0
+
+[[test]]
+fn test_gpu_answer_read_refuses_a_pid_no_process_has() -> i32
+    let answers: []GpuAnswer = [GpuAnswer.Granted(28672), GpuAnswer.Refused(GpuRefusal.NoGpu)]
+    for answer in answers
+        for pid in [0 as i32, -1]
+            var msg: Message = Message.new(MSG_CONTROL)
+            put_gpu_answer(@&msg, GpuReply { pid: pid, answer: answer })
+            assert no_answer_in(@msg, msg.payload_len()) == ControlError.BadAnswer, "no such pid"
     0
 
 [[test]]
