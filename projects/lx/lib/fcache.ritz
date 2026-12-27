@@ -8,14 +8,11 @@
 # is not a line.
 
 import ritzlib.option { Option }
-import ritzlib.strview { StrView }
 
 import lib.fd { HOST_FD_CAP }
 
 # Pages it remembers: 16 MiB of file mappings at once.
 pub const LINE_CAP: i64 = 4096
-const FNV_OFFSET: u64 = 14695981039346656037
-const FNV_PRIME: u64 = 1099511628211
 # The identities of files whose last name is gone. lib.linux path_ino sets
 # the bit above, so no name has one.
 const NAMELESS: u64 = 0x4000000000000000
@@ -32,7 +29,7 @@ pub struct CacheLine
     used: bool
     sync: LineSync
     writers: i64
-    key: u64
+    ino: u64                            # the file
     gpa: u64
     off: u64
 
@@ -44,21 +41,6 @@ pub struct FileCache
     last_found: i64                     # where find_page looks first
     files: [HOST_FD_CAP]u64             # the file each host descriptor has open
     nameless: u64                       # files that lost their last name
-
-# The key of `path`'s page at file offset `off`.
-pub fn cache_key(path: StrView, off: u64) -> u64
-    var h: u64 = FNV_OFFSET
-    for b in path
-        h = (h ^ (b as u64)) *% FNV_PRIME
-    page_key(h | 0x8000000000000000, off)
-
-# Links to the same file use the same key even after the first name is gone.
-pub fn page_key(ino: u64, off: u64) -> u64
-    var h: u64 = ino
-    for step in 0..8
-        let byte: u64 = (off >> ((step as u64) * 8)) & 0xFF
-        h = (h ^ byte) *% FNV_PRIME
-    h
 
 impl FileCache
     # Host descriptor `host` now has file `ino` open.
@@ -82,8 +64,8 @@ impl FileCache
             if self.files[host] == from
                 self.files[host] = to
         for i in 0..self.top
-            if self.lines[i].used and self.lines[i].key == page_key(from, self.lines[i].off)
-                self.lines[i].key = page_key(to, self.lines[i].off)
+            if self.lines[i].used and self.lines[i].ino == from
+                self.lines[i].ino = to
 
     # File `ino` lost its last name. A new file of that name is another
     # file, and shares no page with it.
@@ -91,10 +73,11 @@ impl FileCache
         self.nameless += 1
         self.renamed(ino, NAMELESS | self.nameless)
 
-    # The line with `key`, or None.
-    pub fn find(self: @FileCache, key: u64) -> Option<i64>
+    # The line of file `ino`'s page at `off`, or None.
+    pub fn find(self: @FileCache, ino: u64, off: u64) -> Option<i64>
         for i in 0..self.top
-            if self.lines[i].used and self.lines[i].key == key
+            let line: @CacheLine = @self.lines[i]
+            if line.used and line.off == off and line.ino == ino
                 return Some(i)
         None
 
@@ -119,6 +102,12 @@ impl FileCache
         if index < 0 or index >= LINE_CAP or not self.lines[index].used
             return 0
         self.lines[index].off
+
+    # The file of a live line, or None.
+    pub fn ino_of(self: @FileCache, index: i64) -> Option<u64>
+        if index < 0 or index >= LINE_CAP or not self.lines[index].used
+            return None
+        Some(self.lines[index].ino)
 
     # Where the line's stores go. Keep when `index` is not a live line.
     pub fn sync_of(self: @FileCache, index: i64) -> LineSync
@@ -161,14 +150,14 @@ impl FileCache
         free
 
     # Remember a page for its first mapping. False when the table is full.
-    pub fn insert(self: @&FileCache, key: u64, gpa: u64, off: u64, sync: LineSync) -> bool
+    pub fn insert(self: @&FileCache, ino: u64, gpa: u64, off: u64, sync: LineSync) -> bool
         for i in 0..LINE_CAP
             if not self.lines[i].used
                 let writers: i64 = match sync
                     LineSync.WriteTo(_) => 1
                     LineSync.Keep => 0
                 self.lines[i] = CacheLine {
-                    used: true, sync: sync, writers: writers, key: key, gpa: gpa, off: off
+                    used: true, sync: sync, writers: writers, ino: ino, gpa: gpa, off: off
                 }
                 if i >= self.top
                     self.top = i + 1

@@ -2,8 +2,7 @@
 #
 # The break grows toward the top of the user window. rewind puts it back
 # when the pages of a growth could not be mapped.
-# A fixed map inside the break is the guard page musl plants: it is already
-# resident, so it takes no range. A map goes in the lowest free space that
+# A map goes in the lowest free space that
 # holds it, and mappings that meet are one range: a program that frees and
 # maps again, as an allocator does, keeps few ranges. No map lands between
 # `gap_lo` and `gap_hi`.
@@ -23,11 +22,6 @@ pub enum AnonError
     NoMem
     Full
 
-# A new range the caller must map, or an address that is already resident.
-pub enum AnonPlace
-    Fresh(u64)
-    Kept(u64)
-
 # The addresses one mapping covers: [start, end).
 pub struct AnonRange
     start: u64
@@ -43,10 +37,12 @@ impl AnonRange
             return None
         Some(AnonRange { start: start, end: end })
 
-# `floor` is the page after the image. `current` is the break. `top` is
-# the first address the break may not pass.
+# `floor` is the page after the image. `asked` is the break the program
+# set, `current` the end of the pages that hold it. `top` is the first
+# address the break may not pass.
 pub struct GuestBreak
     floor: u64
+    asked: u64
     current: u64
     top: u64
 
@@ -87,26 +83,26 @@ fn page_up(len: u64) -> Option<u64>
 impl GuestBreak
     # A break parked at `floor`. `top` is exclusive.
     pub fn start(floor: u64, top: u64) -> GuestBreak
-        GuestBreak { floor: floor, current: floor, top: top }
+        GuestBreak { floor: floor, asked: floor, current: floor, top: top }
 
-    # The break after `request`. Zero asks for the current break. A request
-    # below the floor, or one whose page-rounded value would pass `top`,
-    # leaves the break where it is. The caller maps `[old, new)`.
+    # The break after `request`. Zero asks for it. A request below the floor,
+    # or one whose last page would pass `top`, leaves it where it is. The
+    # caller maps or unmaps the pages `current` moved over.
     pub fn set(self: @&GuestBreak, request: u64) -> u64
         if request == 0 or request < self.floor
-            return self.current
+            return self.asked
         let aligned: u64 = match page_up(request)
             Some(v) => v
-            None => return self.current
+            None => return self.asked
         if aligned > self.top
-            return self.current
+            return self.asked
+        self.asked = request
         self.current = aligned
-        self.current
+        request
 
-    # Put the break back after a map of the new range failed.
-    pub fn rewind(self: @&GuestBreak, value: u64)
-        if value >= self.floor and value <= self.top
-            self.current = value
+    # Whether [addr, addr + len) lies in the break's pages.
+    pub fn holds(self: @GuestBreak, addr: u64, len: u64) -> bool
+        self.floor <= addr < self.current and len <= self.current - addr
 
 impl AnonRoom
     # `[lo, hi)`, with no gap.
@@ -123,6 +119,12 @@ impl AnonRoom
         room.reserve_lo = lo
         room.reserve_hi = hi
         room
+
+    # Whether a map may lie at [start, end).
+    fn admits(self: @AnonRoom, start: u64, end: u64) -> bool
+        if self.reserve_lo <= start and end <= self.reserve_hi
+            return true
+        self.lo <= start and end <= self.hi and not self.meets_gap(start, end)
 
     fn meets_gap(self: @AnonRoom, start: u64, end: u64) -> bool
         self.gap_lo < self.gap_hi and start < self.gap_hi and end > self.gap_lo
@@ -168,63 +170,91 @@ impl AnonSpace
                 i += 1
         None
 
-    # `len` bytes. A fixed range inside the break, or one already mapped,
-    # is Kept and takes no range. Any other fixed range is Inval. A map that
-    # is not fixed takes the lowest free space and does not consult `hint`.
-    # NoMem when no free space holds it, Full when it needs a range the
-    # table does not have; neither maps anything.
-    pub fn place(self: @&AnonSpace, hint: u64, len: u64, fixed: bool, brk_floor: u64, brk_current: u64) -> Result<AnonPlace, AnonError>
-        let bytes: u64 = match page_up(len)
-            Some(v) => v
-            None => return Err(AnonError.Inval)
-        if fixed
-            if (hint & (PAGE - 1)) != 0
-                return Err(AnonError.Inval)
-            if hint >= brk_floor and hint < brk_current
-                if bytes > brk_current - hint
-                    return Err(AnonError.Inval)
-                return Ok(AnonPlace.Kept(hint))
-            if self.contains(hint, bytes)
-                return Ok(AnonPlace.Kept(hint))
-            return Err(AnonError.Inval)
-        let addr: u64 = match self.hole(self.room.lo, self.room.hi, bytes)
-            Some(found) => found
-            None => return Err(AnonError.NoMem)
-        self.take(addr, bytes)?
-        Ok(AnonPlace.Fresh(addr))
+    # `len` bytes at the lowest free range that holds them. NoMem when none
+    # does, Full when it needs a range the table does not have; neither maps
+    # anything.
+    pub fn place(self: @&AnonSpace, len: u64) -> Result<u64, AnonError>
+        self.place_below(len, self.room.hi)
+
+    # `place`, ending at `top` or lower.
+    pub fn place_below(self: @&AnonSpace, len: u64, top: u64) -> Result<u64, AnonError>
+        let hi: u64 = if top < self.room.hi then top else self.room.hi
+        self.place_in(self.room.lo, hi, len)
 
     # `len` bytes of address space that nothing may touch yet, apart from
     # the memory maps: the lowest free range of the reserve, else as
     # `place` does.
-    pub fn reserve(self: @&AnonSpace, len: u64) -> Result<AnonPlace, AnonError>
+    pub fn reserve(self: @&AnonSpace, len: u64) -> Result<u64, AnonError>
+        match self.place_in(self.room.reserve_lo, self.room.reserve_hi, len)
+            Ok(addr) => Ok(addr)
+            Err(why) =>
+                match why
+                    NoMem => self.place(len)
+                    Inval | Full => Err(why)
+
+    fn place_in(self: @&AnonSpace, lo: u64, hi: u64, len: u64) -> Result<u64, AnonError>
         let bytes: u64 = match page_up(len)
             Some(v) => v
             None => return Err(AnonError.Inval)
-        match self.hole(self.room.reserve_lo, self.room.reserve_hi, bytes)
-            Some(addr) =>
-                self.take(addr, bytes)?
-                Ok(AnonPlace.Fresh(addr))
-            None => self.place(0, len, false, 0, 0)
+        let addr: u64 = match self.hole(lo, hi, bytes)
+            Some(found) => found
+            None => return Err(AnonError.NoMem)
+        self.cover(addr, bytes)?
+        Ok(addr)
 
-    # Record the free range `[addr, addr + bytes)`, joined to the ranges it
-    # meets.
-    fn take(self: @&AnonSpace, addr: u64, bytes: u64) -> Result<(), AnonError>
-        let end: u64 = addr + bytes
-        let above: i64 = self.first_above(addr)
-        let meets_below: bool = above > 0 and self.ranges[above - 1].end == addr
-        let meets_above: bool = above < self.count and self.ranges[above].start == end
-        if meets_below and meets_above
-            self.ranges[above - 1].end = self.ranges[above].end
-            self.remove(above, 1)
-        else if meets_below
-            self.ranges[above - 1].end = end
-        else if meets_above
-            self.ranges[above].start = addr
-        else
-            if self.count >= RANGE_CAP
-                return Err(AnonError.Full)
-            self.insert(above, AnonRange { start: addr, end: end })
+    # Whether `cover` of the same range would succeed.
+    pub fn may_cover(self: @AnonSpace, addr: u64, len: u64) -> Result<(), AnonError>
+        if (addr & (PAGE - 1)) != 0 or (len & (PAGE - 1)) != 0 or len == 0
+            return Err(AnonError.Inval)
+        if len > U64_MAX - addr or not self.room.admits(addr, addr + len)
+            return Err(AnonError.Inval)
+        let i: i64 = self.first_touching(addr)
+        let joins: bool = i < self.count and self.ranges[i].start <= addr + len
+        if self.count >= RANGE_CAP and not joins
+            return Err(AnonError.Full)
         Ok(())
+
+    # Map the pages [addr, addr + len), whatever part of them is mapped
+    # already: one range with all it overlaps or meets. Inval outside the
+    # room, Full when it needs a range the table does not have; neither maps
+    # anything.
+    pub fn cover(self: @&AnonSpace, addr: u64, len: u64) -> Result<(), AnonError>
+        self.may_cover(addr, len)?
+        var whole: AnonRange = AnonRange { start: addr, end: addr + len }
+        let first: i64 = self.first_touching(addr)
+        var last: i64 = first
+        while last < self.count and self.ranges[last].start <= addr + len
+            let old: AnonRange = self.ranges[last]
+            whole.start = if old.start < whole.start then old.start else whole.start
+            whole.end = if old.end > whole.end then old.end else whole.end
+            last += 1
+        if last == first
+            self.insert(first, whole)
+        else
+            self.ranges[first] = whole
+            self.remove(first + 1, last - first - 1)
+        Ok(())
+
+    # The index of the first range that ends at `addr` or above.
+    fn first_touching(self: @AnonSpace, addr: u64) -> i64
+        if addr == 0 then 0 else self.first_above(addr - 1)
+
+    # The first range that ends above `addr`: the one that holds it, or the
+    # next one up.
+    pub fn range_from(self: @AnonSpace, addr: u64) -> Option<AnonRange>
+        self.range_at(self.first_above(addr))
+
+    # The end of the last range below `addr`, which no range holds. None when
+    # there is none.
+    pub fn end_below(self: @AnonSpace, addr: u64) -> Option<u64>
+        let below: AnonRange = self.range_at(self.first_above(addr) - 1)?
+        Some(below.end)
+
+    # Whether any of [addr, addr + len) is mapped.
+    pub fn meets(self: @AnonSpace, addr: u64, len: u64) -> bool
+        match self.range_from(addr)
+            Some(r) => r.start < addr or r.start - addr < len
+            None => false
 
     # Put `range` at index `at`. The table has room.
     fn insert(self: @&AnonSpace, at: i64, range: AnonRange)

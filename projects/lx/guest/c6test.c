@@ -2738,6 +2738,502 @@ static void test_job_control(void) {
     pty_close(&p);
 }
 
+#define SYS_lseek 8
+#define SYS_brk 12
+#define SYS_mincore 27
+#define SYS_mlock 149
+#define SYS_munlock 150
+#define SYS_mlockall 151
+#define SYS_munlockall 152
+#define SYS_mlock2 325
+#define EBADF 9
+#define ENOMEM 12
+#define PAGE 4096
+#define PROT_NONE 0
+#define PROT_WRITE 2
+#define MAP_SHARED_VALIDATE 3
+#define MAP_NONBLOCK 0x10000
+#define MAP_32BIT 0x40
+#define MAP_GROWSDOWN 0x100
+#define MAP_LOCKED 0x2000
+#define MAP_FIXED_NOREPLACE 0x100000
+#define MADV_WIPEONFORK 18
+#define MADV_KEEPONFORK 19
+#define MLOCK_ONFAULT 1
+#define MREMAP_MAYMOVE 1
+#define MREMAP_FIXED 2
+
+/* `pages` private anonymous pages where the kernel puts them, or -errno. */
+static char *anon(i64 pages, i64 prot, i64 flags) {
+    return (char *)sys6(SYS_mmap, 0, pages * PAGE, prot, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
+}
+
+static char *anon_at(char *at, i64 pages, i64 prot, i64 flags) {
+    return (char *)sys6(SYS_mmap, (i64)at, pages * PAGE, prot, MAP_PRIVATE | MAP_ANON | flags, -1, 0);
+}
+
+/* `pages` pages of address space nothing maps. */
+static char *hole(i64 pages) {
+    char *at = anon(pages, PROT_NONE, 0);
+    sys2(SYS_munmap, at, pages * PAGE);
+    return at;
+}
+
+static char whole[262144];
+static i64 whole_len;
+
+/* All of `path` into `whole`: a newline before it, so that every line
+ * follows one, and a NUL after. */
+static void read_all(const char *path) {
+    i64 fd = sys2(SYS_open, path, 0);
+    whole[0] = '\n';
+    whole_len = 1;
+    i64 n;
+    while ((n = sys3(SYS_read, fd, whole + whole_len, sizeof(whole) - 1 - whole_len)) > 0) {
+        whole_len += n;
+    }
+    whole[whole_len] = 0;
+    sys1(SYS_close, fd);
+}
+
+/* What follows the first `key` at or after `from`, or null. */
+static char *after(char *from, const char *key) {
+    u64 n = len(key);
+    for (char *p = from; *p != 0; p++) {
+        u64 i = 0;
+        while (i < n && p[i] == key[i]) {
+            i++;
+        }
+        if (i == n) {
+            return p + n;
+        }
+    }
+    return 0;
+}
+
+/* The number after `key`, skipping blanks; -1 when it is not there. */
+static i64 number_after(char *from, const char *key) {
+    char *p = from == 0 ? 0 : after(from, key);
+    if (p == 0) {
+        return -1;
+    }
+    while (*p == ' ' || *p == '\t') {
+        p++;
+    }
+    i64 v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10 + (*p++ - '0');
+    }
+    return v;
+}
+
+static i64 locked_kb(void) {
+    read_all("/proc/self/status");
+    return number_after(whole, "\nVmLck:");
+}
+
+/* The text from the permissions on of the row of `path` starting at `at`. */
+static char *row_at(const char *path, char *at) {
+    char key[20];
+    int n = 0;
+    int started = 0;
+    key[n++] = '\n';
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        int digit = (int)(((u64)at >> shift) & 15);
+        if (digit != 0 || shift < 32) {
+            started = 1;
+        }
+        if (started) {
+            key[n++] = "0123456789abcdef"[digit];
+        }
+    }
+    key[n++] = '-';
+    key[n] = 0;
+    read_all(path);
+    char *p = after(whole, key);
+    return p == 0 ? 0 : after(p, " ");
+}
+
+/* How many of `pages` pages at `at` mincore calls resident, or -errno. */
+static i64 resident(char *at, i64 pages) {
+    unsigned char vec[16];
+    i64 r = sys3(SYS_mincore, at, pages * PAGE, vec);
+    if (r != 0) {
+        return r;
+    }
+    i64 n = 0;
+    for (i64 i = 0; i < pages; i++) {
+        n += vec[i] & 1;
+    }
+    return n;
+}
+
+static void test_break_is_exact(void) {
+    i64 first = sys1(SYS_brk, 0);
+    i64 want = ((first + 4095) & -4096) + 4 * PAGE + 100;
+    i64 r = sys1(SYS_brk, want);
+    check("brk ends at the byte asked for", r == want, r - want);
+    volatile char *last = (volatile char *)((want & -4096) - PAGE);
+    *last = 'x';
+    sys1(SYS_brk, want - 3 * PAGE);
+    i64 now = sys1(SYS_brk, 0);
+    check("a smaller break is taken", now == want - 3 * PAGE, now - want);
+    sys1(SYS_brk, want);
+    check("the heap grows back as zeros", *last == 0, *last);
+    sys1(SYS_brk, first);
+}
+
+static void test_mmap_calls(void) {
+    i64 fd = page_file("/tmp/c6map", 'm');
+    volatile char *map = map_shared(fd, PROT_READ);
+    i64 at = sys3(SYS_lseek, fd, 0, 1);
+    check("mmap leaves the file's position", at == 0 && map[0] == 'm', at);
+    sys2(SYS_munmap, map, PAGE);
+
+    i64 r = sys6(SYS_mmap, 0, PAGE, PROT_RW, MAP_SHARED_VALIDATE | 0x400, fd, 0);
+    check("MAP_SHARED_VALIDATE refuses an unknown flag", r == -EOPNOTSUPP, r);
+    r = sys6(SYS_mmap, 0x700000000, PAGE, PROT_RW, MAP_SHARED_VALIDATE | MAP_FIXED_NOREPLACE, fd, 0);
+    check("and MAP_FIXED_NOREPLACE", r == -EOPNOTSUPP, r);
+    r = sys6(SYS_mmap, 0, PAGE, PROT_RW, MAP_SHARED_VALIDATE | MAP_NONBLOCK, fd, 0);
+    check("but takes MAP_NONBLOCK", r > 0, r);
+    sys2(SYS_munmap, r, PAGE);
+    r = sys6(SYS_mmap, 0, PAGE, PROT_RW, MAP_SHARED | 0x400, fd, 0);
+    check("MAP_SHARED ignores it", mapped((char *)r), r);
+    sys2(SYS_munmap, r, PAGE);
+    map = (volatile char *)sys6(SYS_mmap, 0, PAGE, PROT_RW, MAP_SHARED_VALIDATE, fd, 0);
+    if (mapped((char *)map)) {
+        map[0] = 'v';
+        sys2(SYS_munmap, map, PAGE);
+    }
+    check("MAP_SHARED_VALIDATE shares", file_byte(fd, 0) == 'v', (i64)map);
+    r = sys6(SYS_mmap, 0, PAGE, PROT_RW, MAP_SHARED_VALIDATE | MAP_ANON, -1, 0);
+    check("MAP_SHARED_VALIDATE is for files", r == -EINVAL, r);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, "/tmp/c6map");
+    r = sys6(SYS_mmap, 0, PAGE, PROT_WRITE, MAP_SHARED, fd, 0);
+    check("mmap of a closed descriptor", r == -EBADF, r);
+    r = sys6(SYS_mmap, 0, 0, PROT_WRITE, MAP_SHARED, fd, 0);
+    check("mmap of nothing of a closed descriptor", r == -EBADF, r);
+}
+
+static void test_fixed_mappings(void) {
+    char *at = hole(8);
+    char *got = anon_at(at + PAGE, 2, PROT_RW, MAP_FIXED);
+    check("MAP_FIXED in free space", got == at + PAGE, (i64)got);
+    if (got != at + PAGE) {
+        return;
+    }
+    got[0] = 'a';
+    got[PAGE] = 'b';
+    sys2(SYS_mlock, got, 2 * PAGE);
+    i64 before = locked_kb();
+    char *over = anon_at(at + 2 * PAGE, 3, PROT_RW, MAP_FIXED);
+    check("MAP_FIXED over the end of a mapping",
+          over == at + 2 * PAGE && got[0] == 'a' && over[0] == 0 && over[2 * PAGE] == 0, (i64)over);
+    i64 lost = before - locked_kb();
+    check("MAP_FIXED unlocks what it replaces", lost == 4, lost);
+
+    got = anon_at(at, 2, PROT_RW, MAP_FIXED_NOREPLACE);
+    check("MAP_FIXED_NOREPLACE keeps what is there", got == (char *)-EEXIST && at[PAGE] == 'a', (i64)got);
+    got = anon_at(at, 1, PROT_RW, MAP_FIXED_NOREPLACE);
+    check("MAP_FIXED_NOREPLACE in free space", got == at, (i64)got);
+    sys2(SYS_munmap, at, 8 * PAGE);
+
+    i64 r = (i64)anon_at(at + 1, 1, PROT_RW, MAP_FIXED);
+    check("MAP_FIXED at an odd address", r == -EINVAL, r);
+
+    char *low = anon(4, PROT_RW, MAP_32BIT);
+    check("MAP_32BIT maps below 2 GiB", mapped(low) && (u64)low + 4 * PAGE <= 0x80000000ul, (i64)low);
+    sys2(SYS_munmap, low, 4 * PAGE);
+    r = (i64)anon(0x80000, PROT_NONE, MAP_32BIT);
+    check("MAP_32BIT has no 2 GiB hole", r == -ENOMEM, r);
+}
+
+static void test_growing_down(void) {
+    char *at = hole(600);
+    char *top = anon_at(at + 590 * PAGE, 4, PROT_RW, MAP_FIXED | MAP_GROWSDOWN);
+    check("a MAP_GROWSDOWN mapping", top == at + 590 * PAGE, (i64)top);
+    if (top != at + 590 * PAGE) {
+        return;
+    }
+    volatile char *below = top - 20 * PAGE;
+    i64 sig = touch_dies_of(below);
+    check("a fault below it grows it", sig == 0, sig);
+    if (sig != 0) {
+        return;
+    }
+    *below = 'g';
+    check("what grew is memory", *below == 'g' && top[-PAGE] == 0, *below);
+    anon_at(at + 400 * PAGE, 1, PROT_RW, MAP_FIXED);
+    sig = touch_dies_of(at + 660 * PAGE - 256 * PAGE + PAGE);
+    check("it keeps its gap to the mapping below", sig == 11, sig);
+    sys2(SYS_munmap, at, 600 * PAGE);
+    sig = touch_dies_of(top);
+    check("munmap ends it", sig == 11, sig);
+}
+
+static void test_resident_and_locked(void) {
+    char *map = anon(4, PROT_RW, 0);
+    i64 n = resident(map, 4);
+    check("mincore of untouched pages", n == 0, n);
+    ((volatile char *)map)[PAGE] = 1;
+    n = resident(map, 4);
+    check("mincore of a touched page", n == 1, n);
+    i64 before = locked_kb();
+    check("status counts locked memory", before == 0, before);
+    i64 r = sys2(SYS_mlock, map + 2 * PAGE + 1, PAGE);
+    check("mlock brings its pages in", r == 0 && resident(map, 4) == 3, r);
+    n = locked_kb();
+    check("VmLck is what mlock locked", n == 8, n);
+    r = sys3(SYS_mlock2, map, PAGE, MLOCK_ONFAULT);
+    n = resident(map, 4);
+    check("MLOCK_ONFAULT brings nothing in", r == 0 && n == 3, n);
+    r = sys3(SYS_mincore, map + 1, PAGE, buf);
+    check("mincore at an odd address", r == -EINVAL, r);
+    r = sys3(SYS_mincore, map, PAGE, 8);
+    check("mincore into no memory", r == -EFAULT, r);
+    r = sys3(SYS_mincore, map, 0, 0);
+    check("mincore of nothing", r == 0, r);
+
+    char *info = row_at("/proc/self/smaps", map + 2 * PAGE);
+    i64 rss = number_after(info, "\nRss:");
+    i64 locked = number_after(info, "\nLocked:");
+    check("smaps counts a mapping's pages", rss == 8 && locked == 8, rss * 1000 + locked);
+    sys2(SYS_munmap, map, 4 * PAGE);
+    n = locked_kb();
+    check("munmap unlocks", n == 0, n);
+    r = resident(map, 4);
+    check("mincore of unmapped memory", r == -ENOMEM, r);
+
+    map = (char *)sys6(SYS_mmap, 0, 3 * PAGE, PROT_RW, MAP_SHARED | MAP_ANON, -1, 0);
+    n = resident(map, 3);
+    check("mincore of untouched shared pages", n == 0, n);
+    ((volatile char *)map)[0] = 1;
+    n = resident(map, 3);
+    check("mincore of a touched shared page", n == 1, n);
+    sys2(SYS_mlock, map, 3 * PAGE);
+    n = resident(map, 3);
+    check("mlock brings shared pages in", n == 3, n);
+    sys2(SYS_munmap, map, 3 * PAGE);
+
+    map = anon(256, PROT_RW, MAP_LOCKED);
+    n = locked_kb();
+    check("MAP_LOCKED locks its mapping", n == 1024, n);
+    n = resident(map + 200 * PAGE, 4);
+    check("MAP_LOCKED brings its pages in", n == 4, n);
+    u64 entry[2] = {0, 0};
+    i64 fd = sys2(SYS_open, "/proc/self/pagemap", 0);
+    sys3(SYS_lseek, fd, (u64)map / PAGE * 8, 0);
+    r = sys3(SYS_read, fd, entry, 16);
+    check("pagemap shows a present page", r == 16 && (entry[0] >> 63) == 1 && (entry[1] >> 63) == 1, r);
+    sys2(SYS_munmap, map, 256 * PAGE);
+    entry[0] = ~0ul;
+    r = sys4(SYS_pread64, fd, entry, 8, (u64)map / PAGE * 8);
+    check("pagemap shows an absent page", r == 8 && (entry[0] >> 63) == 0, r);
+    r = sys4(SYS_pread64, fd, entry, 8, 4);
+    check("pagemap at half an entry", r == -EINVAL, r);
+    sys1(SYS_close, fd);
+
+    r = sys1(SYS_mlockall, 3);
+    n = locked_kb();
+    check("mlockall shows in VmLck", r == 0 && n > 0, n);
+    sys0(SYS_munlockall);
+    n = locked_kb();
+    check("munlockall unlocks all", n == 0, n);
+}
+
+static int perms_are(char *at, const char *want) {
+    char *row = row_at("/proc/self/maps", at);
+    if (row == 0) {
+        return 0;
+    }
+    for (int i = 0; i < 4; i++) {
+        if (row[i] != want[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void test_maps_permissions(void) {
+    char *map = anon(6, PROT_NONE, 0);
+    anon_at(map + PAGE, 1, PROT_WRITE, MAP_FIXED);
+    sys6(SYS_mmap, (i64)map + 2 * PAGE, PAGE, PROT_READ | 4, MAP_SHARED | MAP_ANON | MAP_FIXED, -1, 0);
+    sys6(SYS_mmap, (i64)map + 3 * PAGE, PAGE, PROT_RW, MAP_SHARED | MAP_ANON | MAP_FIXED, -1, 0);
+    anon_at(map + 4 * PAGE, 1, 7, MAP_FIXED);
+    check("maps: no access", perms_are(map, "---p"), 0);
+    check("maps: write only", perms_are(map + PAGE, "-w-p"), 0);
+    check("maps: shared code", perms_are(map + 2 * PAGE, "r-xs"), 0);
+    check("maps: shared data", perms_are(map + 3 * PAGE, "rw-s"), 0);
+    check("maps: every access", perms_are(map + 4 * PAGE, "rwxp"), 0);
+    sys3(SYS_mprotect, map + 4 * PAGE, PAGE, PROT_READ);
+    check("maps: after mprotect", perms_are(map + 4 * PAGE, "r--p"), 0);
+    sys2(SYS_munmap, map, 6 * PAGE);
+}
+
+/* What a fork's child finds at `p`. */
+static i64 child_sees(volatile char *p) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, *p);
+    }
+    return exit_code_of(child) >> 8;
+}
+
+static void test_wipe_on_fork(void) {
+    char *map = anon(3, PROT_RW, 0);
+    map[0] = 'a';
+    map[PAGE] = 'b';
+    map[2 * PAGE] = 'c';
+    i64 r = sys3(SYS_madvise, map + PAGE, PAGE, MADV_WIPEONFORK);
+    i64 got = child_sees(map + PAGE);
+    check("MADV_WIPEONFORK: a child sees zeros", r == 0 && got == 0, got);
+    check("the parent keeps its page", map[PAGE] == 'b', map[PAGE]);
+    got = child_sees(map) + child_sees(map + 2 * PAGE);
+    check("the pages beside it are copied", got == 'a' + 'c', got);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        map[PAGE] = 'd';
+        sys1(SYS_exit, (int)child_sees(map + PAGE));
+    }
+    got = exit_code_of(child);
+    check("a child's child sees zeros too", got == 0, got);
+    sys3(SYS_madvise, map + PAGE, PAGE, MADV_KEEPONFORK);
+    got = child_sees(map + PAGE);
+    check("MADV_KEEPONFORK: a child sees the page", got == 'b', got);
+    sys3(SYS_madvise, map, PAGE, MADV_WIPEONFORK);
+    anon_at(map, 1, PROT_RW, MAP_FIXED);
+    map[0] = 'n';
+    got = child_sees(map);
+    check("a new mapping there is copied", got == 'n', got);
+    sys2(SYS_munmap, map, 3 * PAGE);
+    map = (char *)sys6(SYS_mmap, 0, PAGE, PROT_RW, MAP_SHARED | MAP_ANON, -1, 0);
+    r = sys3(SYS_madvise, map, PAGE, MADV_WIPEONFORK);
+    check("MADV_WIPEONFORK of shared memory", r == -EINVAL, r);
+    sys2(SYS_munmap, map, PAGE);
+}
+
+static char *remap(char *at, i64 old, i64 pages, i64 flags, char *to) {
+    return (char *)sys6(SYS_mremap, (i64)at, old * PAGE, pages * PAGE, flags, (i64)to, 0);
+}
+
+static void test_mremap(void) {
+    char *room = hole(16);
+    char *map = anon_at(room, 2, PROT_RW, MAP_FIXED);
+    map[0] = '1';
+    map[PAGE] = '2';
+    char *got = remap(map, 2, 4, 0, 0);
+    check("mremap grows into free space", got == map && map[PAGE] == '2' && map[3 * PAGE] == 0, (i64)got);
+    anon_at(room + 4 * PAGE, 1, PROT_READ, MAP_FIXED);
+    got = remap(map, 4, 6, 0, 0);
+    check("mremap may not move", got == (char *)-ENOMEM, (i64)got);
+    got = remap(map, 4, 6, MREMAP_MAYMOVE, 0);
+    check("mremap moves to grow",
+          mapped(got) && got != map && got[0] == '1' && got[PAGE] == '2' && got[5 * PAGE] == 0, (i64)got);
+    i64 sig = touch_dies_of(map);
+    check("the old place is unmapped", sig == 11, sig);
+    if (!mapped(got)) {
+        return;
+    }
+
+    char *to = room + 8 * PAGE;
+    anon_at(to, 1, PROT_RW, MAP_FIXED)[0] = 'z';
+    sys3(SYS_mprotect, got, PAGE, PROT_READ);
+    char *was = got;
+    got = remap(was, 1, 1, MREMAP_MAYMOVE | MREMAP_FIXED, to);
+    check("MREMAP_FIXED replaces what is there", got == to && to[0] == '1', (i64)got);
+    check("a moved page keeps its protection", perms_are(to, "r--p"), 0);
+    got = remap(was + PAGE, 5, 1, MREMAP_MAYMOVE | MREMAP_FIXED, to + 2 * PAGE);
+    check("MREMAP_FIXED shrinks as it moves",
+          got == to + 2 * PAGE && got[0] == '2' && resident(was + PAGE, 5) == -ENOMEM, (i64)got);
+
+    got = remap(to, 1, 1, MREMAP_FIXED, to + PAGE);
+    check("MREMAP_FIXED needs MREMAP_MAYMOVE", got == (char *)-EINVAL, (i64)got);
+    got = remap(to, 1, 1, MREMAP_MAYMOVE | MREMAP_FIXED, to);
+    check("mremap onto itself", got == (char *)-EINVAL, (i64)got);
+    got = remap(to, 1, 0, MREMAP_MAYMOVE, 0);
+    check("mremap to nothing", got == (char *)-EINVAL, (i64)got);
+    sys2(SYS_munmap, room, 16 * PAGE);
+    got = remap(room, 1, 2, MREMAP_MAYMOVE, 0);
+    check("mremap of unmapped memory", got == (char *)-EFAULT, (i64)got);
+}
+
+static void test_mremap_of_a_shared_file(void) {
+    i64 fd = page_file("/tmp/c6remap", 'r');
+    sys2(SYS_ftruncate, fd, 4 * PAGE);
+    char *map = (char *)sys6(SYS_mmap, 0, 2 * PAGE, PROT_RW, MAP_SHARED, fd, 0);
+    char *got = remap(map, 2, 4, MREMAP_MAYMOVE, 0);
+    check("mremap grows a shared file mapping", mapped(got) && got[0] == 'r', (i64)got);
+    if (mapped(got)) {
+        got[PAGE] = 'x';
+        got[3 * PAGE] = 'y';
+        sys3(SYS_msync, got, 4 * PAGE, MS_SYNC);
+        i64 seen = file_byte(fd, PAGE) * 1000 + file_byte(fd, 3 * PAGE);
+        check("its stores reach the file", seen == 'x' * 1000 + 'y', seen);
+        map = remap(got + 3 * PAGE, 1, 1, MREMAP_MAYMOVE | MREMAP_FIXED, got);
+        if (mapped(map)) {
+            map[1] = 'q';
+        }
+        sys2(SYS_munmap, got, 4 * PAGE);
+        seen = file_byte(fd, 3 * PAGE + 1) * 1000 + file_byte(fd, 0);
+        check("a moved page still writes its place in the file", seen == 'q' * 1000 + 'r', seen);
+    }
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, "/tmp/c6remap");
+}
+
+static volatile u64 nowhere = 8;
+
+static void touch_nothing(void) {
+    *(volatile char *)nowhere = 1;
+}
+
+/* A process one of whose threads faults is one child that died of it. Run
+ * while c6test has no other: as the guest's pid 1 it adopts orphans. */
+static void test_a_threads_fault(void) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        i64 tid;
+        __asm__ __volatile__("syscall\n test %%rax, %%rax\n jnz 1f\n call *%%rbx\n ud2\n 1:"
+                             : "=a"(tid)
+                             : "a"((u64)SYS_clone), "D"((u64)CLONE_THREAD_FLAGS), "S"(&forker_stack[1024]),
+                               "d"(0), "b"(touch_nothing)
+                             : "rcx", "r11", "memory");
+        for (;;) {
+            sleep_ms(1000);
+        }
+    }
+    int status = -1;
+    i64 r = sys4(SYS_wait4, -1, &status, 0, 0);
+    check("a thread's fault ends its process", r == child && (status & 0x7f) == 11, status);
+    status = -1;
+    r = sys4(SYS_wait4, -1, &status, 0, 0);
+    check("which its parent hears of once", r == -ECHILD, r);
+}
+
+static int tally(void) {
+    out("c6: done ");
+    out_num(passed);
+    out("/");
+    out_num(checks);
+    out("\n");
+    return passed == checks ? 0 : 1;
+}
+
+/* The memory calls, run apart and as root: lx lets no one else lock. */
+static int memory_checks(void) {
+    test_break_is_exact();
+    test_mmap_calls();
+    test_fixed_mappings();
+    test_growing_down();
+    test_resident_and_locked();
+    test_maps_permissions();
+    test_wipe_on_fork();
+    test_mremap();
+    test_mremap_of_a_shared_file();
+    return tally();
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -2767,6 +3263,7 @@ int main(void) {
     test_handlers();
     test_sigchld();
     test_a_threads_child();
+    test_a_threads_fault();
     test_eof_after_a_child();
     test_watch_ends_with_its_file();
     test_fifo_file();
@@ -2776,12 +3273,7 @@ int main(void) {
     test_pty_lines();
     test_controlling_terminal();
     test_job_control();
-    out("c6: done ");
-    out_num(passed);
-    out("/");
-    out_num(checks);
-    out("\n");
-    return passed == checks ? 0 : 1;
+    return tally();
 }
 
 /* argc, then argv, at the stack pointer the kernel starts with. */
@@ -2792,6 +3284,9 @@ void start_c(u64 *sp) {
     }
     if (sp[0] > 2 && has(argv[1], len(argv[1]), "eof-child")) {
         sys1(SYS_exit, eof_child(argv[2]));
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "memory")) {
+        sys1(SYS_exit, memory_checks());
     }
     sys1(SYS_exit, main());
 }
