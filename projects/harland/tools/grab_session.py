@@ -162,7 +162,7 @@ def wait_check(con: Console, timeout: float, http_port: int) -> int:
         con.type_line("typed")
     if not ended:
         return _ok(False, f"net_wait_test asks for {WAIT_ASKS} lines", out)
-    lines = _listing(_lines(out[: -len(PROMPT)]))
+    lines = _listing(_lines(before_prompt(out)))
     rc = 0
     for check in WAIT_CHECKS:
         rc |= _ok(any(line.startswith(f"[net_wait_test] {check} PASS") for line in lines),
