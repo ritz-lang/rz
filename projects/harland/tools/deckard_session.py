@@ -1,14 +1,10 @@
-#!/usr/bin/env python3
-"""Drive /bin/deckard in a Harland shell over the serial console.
+"""The /bin/deckard test, typed at rzsh (session_suite.py).
 
-    deckard_session.py LOG TIMEOUT HTTP_PORT TLS_PORT OTHER_PORT CA_PORT AUTH_PORT BARE SRC -- QEMU_ARGV...
-
-Starts QEMU with COM1 on a unix socket, waits for rzsh's prompt and netd's
-DHCP lease, then clones BARE, which `git http-backend` serves on the host's
+`deckard_checks` clones BARE, which `git http-backend` serves on the host's
 127.0.0.1 (the guest's 10.0.2.2 through slirp) over plain HTTP at HTTP_PORT
 and over TLS at TLS_PORT, whose leaf names only git.corp.test. The guest
-dials git.corp.test, a name only its resolver knows (the boot script's DNS
-fixture through resolvd); OTHER_PORT is a TLS server whose leaf names
+dials git.corp.test, a name only its resolver knows (the DNS fixture
+through resolvd); OTHER_PORT is a TLS server whose leaf names
 another host. AUTH_PORT serves BARE over HTTP behind Basic auth for the
 user `boot` and the password in $DECKARD_AUTH_SECRET; CA_PORT also serves
 `credential-answer`, a helper's answer naming them. The reference is git's
@@ -39,8 +35,8 @@ as what it printed:
 
 The guest's author is the user.name and user.email of its own gitconfig.
 
-Every check prints one PASS or FAIL line. Exit 0 when every check passed,
-1 otherwise, 3 when QEMU could not be started.
+`boot_and_check` boots a guest of its own for a session that needs one
+(deckard_monorepo_session.py). Every check prints one PASS or FAIL line.
 """
 
 from __future__ import annotations
@@ -355,7 +351,7 @@ def deckard_checks(run, verdict, ports: tuple[int, ...], bare: str, src: str, wo
         "fsck finds nothing wrong", lambda ls: _ends(ls, ["0"]))
     run("deckard -C /tmp/plain log --oneline; echo $?",
         "log --oneline lists git's commits, newest first",
-        lambda ls: [l.split(" ", 1)[1] for l in ls[:-1]][-len(subjects):] == subjects
+        lambda ls: [line.split(" ", 1)[1] for line in ls[:-1]][-len(subjects):] == subjects
         and ls[-1] == "0")
 
     head, diff = guest_commit(run, "/tmp/plain", "http")
@@ -379,7 +375,7 @@ def deckard_checks(run, verdict, ports: tuple[int, ...], bare: str, src: str, wo
 
     # A guest commit beside the host's: the push is refused as git refuses it.
     git_rc, git_says = git_refused_push(work, http_port)
-    verdict(git_rc == 1 and any("[rejected]" in l for l in git_says),
+    verdict(git_rc == 1 and any("[rejected]" in line for line in git_says),
             "host git refuses the same non-fast-forward push (1)", "\n".join(git_says))
     run(f"echo diverged on harland >> /tmp/plain/{DOC}; echo $?",
         "non-fast-forward: a tracked file edited", lambda ls: _ends(ls, ["0"]))
@@ -422,23 +418,7 @@ def deckard_checks(run, verdict, ports: tuple[int, ...], bare: str, src: str, wo
     credential_checks(run, verdict, auth_port, ca_port, bare, work)
     run("stat -c %N /tmp/elsewhere /tmp/nowhere /tmp/anonymous /tmp/denied; echo $?",
         "the refused clones leave no directory",
-        lambda ls: ls[-1] != "0" and not any(l.startswith("'/tmp/") for l in ls))
-
-
-def main(argv: list[str]) -> int:
-    if len(argv) < 11 or argv[9] != "--" or AUTH_SECRET_ENV not in os.environ:
-        print("usage: DECKARD_AUTH_SECRET=... deckard_session.py LOG TIMEOUT HTTP_PORT TLS_PORT OTHER_PORT"
-              " CA_PORT AUTH_PORT BARE SRC -- QEMU_ARGV...", file=sys.stderr)
-        return 2
-    log_path, timeout = argv[0], float(argv[1])
-    ports = tuple(int(port) for port in argv[2:7])
-    bare, src = argv[7], argv[8]
-
-    def checks(run, verdict, work: str) -> None:
-        deckard_checks(run, verdict, ports, bare, src, work)
-        secret_only_where_typed(verdict, log_path)
-
-    return boot_and_check(log_path, timeout, argv[10:], checks)
+        lambda ls: ls[-1] != "0" and not any(line.startswith("'/tmp/") for line in ls))
 
 
 def boot_and_check(log_path: str, timeout: float, qemu: list[str], checks,
@@ -529,7 +509,3 @@ def boot_and_check(log_path: str, timeout: float, qemu: list[str], checks,
         except OSError:
             pass
     return rc
-
-
-if __name__ == "__main__":
-    sys.exit(main(sys.argv[1:]))
