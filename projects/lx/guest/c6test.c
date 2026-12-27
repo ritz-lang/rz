@@ -20,6 +20,7 @@ typedef unsigned int u32;
 #define SYS_stat 4
 #define SYS_poll 7
 #define SYS_mmap 9
+#define SYS_mprotect 10
 #define SYS_munmap 11
 #define SYS_rt_sigaction 13
 #define SYS_rt_sigprocmask 14
@@ -104,10 +105,12 @@ typedef unsigned int u32;
 #define ENOTDIR 20
 #define ELOOP 40
 #define EOPNOTSUPP 95
+#define SYS_rename 82
 #define SYS_unlink 87
 #define SYS_msync 26
 #define SYS_pause 34
 #define SYS_clone 56
+#define SYS_fsync 74
 #define SYS_truncate 76
 #define SYS_chmod 90
 #define SYS_getsid 124
@@ -121,6 +124,10 @@ typedef unsigned int u32;
 #define PROT_RW 3
 #define MAP_SHARED 1
 #define MAP_PRIVATE 2
+#define MAP_FIXED 0x10
+#define MAP_ANON 0x20
+#define PROT_READ 1
+#define MS_SYNC 4
 #define IPC_PRIVATE 0
 #define IPC_CREAT 01000
 #define IPC_EXCL 02000
@@ -1447,6 +1454,209 @@ static void test_file_calls(void) {
     sys1(SYS_unlink, path);
 }
 
+/* The first page of `fd`, shared. */
+static volatile char *map_shared(i64 fd, i64 prot) {
+    return (volatile char *)sys6(SYS_mmap, 0, 4096, prot, MAP_SHARED, fd, 0);
+}
+
+/* A new file at `path` holding one page of `fill`, open for both. */
+static i64 page_file(const char *path, char fill) {
+    static char page[4096];
+    for (int i = 0; i < 4096; i++) {
+        ((volatile char *)page)[i] = fill;
+    }
+    i64 fd = sys3(SYS_open, path, 0302, 0644); /* O_RDWR|O_CREAT|O_EXCL */
+    sys4(SYS_pwrite64, fd, page, 4096, 0);
+    return fd;
+}
+
+/* The byte the file holds at `at`. */
+static i64 file_byte(i64 fd, i64 at) {
+    char got = 0;
+    i64 r = sys4(SYS_pread64, fd, &got, 1, at);
+    return r == 1 ? got : r;
+}
+
+static i64 exit_code_of(i64 child) {
+    int status = -1;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    return status;
+}
+
+/* A store to a shared file mapping reaches the file, whichever process
+ * made it and however the page came to be writable, and only a page that
+ * was stored to is written back. */
+static void test_shared_file_stores(void) {
+    static const char path[] = "/tmp/c6shared";
+    static const char next[] = "/tmp/c6shared.new";
+    i64 fd = page_file(path, 'o');
+    check("a file to share", fd >= 0, fd);
+
+    volatile char *map = map_shared(fd, PROT_RW);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        map[0] = 'a';
+        sys1(SYS_exit, sys3(SYS_msync, map, 4096, MS_SYNC) != 0);
+    }
+    i64 status = exit_code_of(child);
+    i64 got = file_byte(fd, 0);
+    check("a fork child's store and msync reach the file", status == 0 && got == 'a', got);
+
+    int ends[2] = {-1, -1};
+    sys1(SYS_pipe, ends);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        char go = 0;
+        sys3(SYS_read, ends[0], &go, 1);
+        map[1] = 'b';
+        sys1(SYS_exit, 0);
+    }
+    sys2(SYS_munmap, map, 4096);
+    sys3(SYS_write, ends[1], "g", 1);
+    exit_code_of(child);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_close, ends[1]);
+    got = file_byte(fd, 1);
+    check("a child's store after the parent unmaps reaches the file", got == 'b', got);
+
+    map = map_shared(fd, PROT_READ);
+    i64 r = sys3(SYS_mprotect, map, 4096, PROT_RW);
+    if (r == 0) {
+        map[2] = 'c';
+        r = sys3(SYS_msync, map, 4096, MS_SYNC);
+    }
+    got = file_byte(fd, 2);
+    check("a store after mprotect allows it reaches the file", r == 0 && got == 'c', got);
+
+    /* The page is clean now: neither exit nor munmap may write it. */
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        char seen = map[2];
+        sys4(SYS_pwrite64, fd, "w", 1, 3);
+        sys1(SYS_exit, seen != 'c');
+    }
+    status = exit_code_of(child);
+    got = file_byte(fd, 3);
+    check("a child's exit writes back no clean page", status == 0 && got == 'w', got);
+    sys2(SYS_munmap, map, 4096);
+    got = file_byte(fd, 3);
+    check("munmap writes back no clean page", got == 'w', got);
+
+    /* A system call's store is a store. It goes to a second mapping of the
+     * page: lxk may reach the first one's page at the address the program
+     * has it at, and its CPU would mark that store for it. */
+    volatile char *other = map_shared(fd, PROT_RW);
+    map = map_shared(fd, PROT_RW);
+    sys1(SYS_pipe, ends);
+    sys3(SYS_write, ends[1], "k", 1);
+    r = sys3(SYS_read, ends[0], map + 4, 1);
+    sys2(SYS_munmap, map, 4096);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_close, ends[1]);
+    got = file_byte(fd, 4);
+    check("a read into a shared mapping reaches the file", r == 1 && got == 'k', got);
+    sys2(SYS_munmap, other, 4096);
+
+    /* A mapping put over a shared one takes its place, not its pages. */
+    map = map_shared(fd, PROT_RW);
+    map[5] = 'f';
+    r = sys6(SYS_mmap, (i64)map, 4096, PROT_RW, MAP_SHARED | MAP_ANON | MAP_FIXED, -1, 0);
+    i64 fresh = map[5];
+    sys2(SYS_munmap, map, 4096);
+    got = file_byte(fd, 5);
+    check("a mapping put over a shared one leaves the file alone",
+          r == (i64)map && fresh == 0 && got == 'f', got);
+
+    /* The exit itself writes the page: the child is not reaped yet. */
+    map = map_shared(fd, PROT_RW);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        map[6] = 'e';
+        sys1(SYS_exit, 0);
+    }
+    int info[32];
+    r = sys4(SYS_waitid, 1, child, info, 4 | 0x1000000); /* WEXITED | WNOWAIT */
+    got = file_byte(fd, 6);
+    check("an exited child's store is in the file before its parent waits", r == 0 && got == 'e', got);
+    exit_code_of(child);
+    sys2(SYS_munmap, map, 4096);
+
+    /* A reader's mapping of the page outlives the writer's. The fsync lets
+     * other opens see the file fd made. */
+    sys1(SYS_fsync, fd);
+    i64 ro = sys3(SYS_open, path, 0, 0);
+    volatile char *reader = map_shared(ro, PROT_READ);
+    i64 rw = sys3(SYS_open, path, 2, 0);
+    map = map_shared(rw, PROT_RW);
+    map[7] = 'v';
+    sys2(SYS_munmap, map, 4096);
+    sys1(SYS_close, rw);
+    rw = sys3(SYS_open, path, 0, 0);
+    got = file_byte(rw, 7);
+    check("a writer's store is in the file while a reader still maps it",
+          got == 'v' && reader[7] == 'v', got);
+    sys1(SYS_close, rw);
+    sys2(SYS_munmap, reader, 4096);
+
+    /* 10 MiB: two processes' worth is more than lxk's page cache holds. */
+    u64 bytes = 10 << 20;
+    sys2(SYS_ftruncate, fd, bytes);
+    map = (volatile char *)sys6(SYS_mmap, 0, bytes, PROT_RW, MAP_SHARED, fd, 0);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        map[bytes - 1] = 'z';
+        sys1(SYS_exit, 0);
+    }
+    status = exit_code_of(child);
+    got = file_byte(fd, bytes - 1);
+    check("a fork shares a large file mapping", child > 0 && status == 0 && got == 'z', got);
+    sys2(SYS_munmap, map, bytes);
+    sys2(SYS_ftruncate, fd, 4096);
+
+    volatile char *read_only = map_shared(ro, PROT_READ);
+    r = sys3(SYS_mprotect, read_only, 4096, PROT_RW);
+    check("mprotect cannot make a read-only file's shared page writable", r == -EACCES, r);
+    sys2(SYS_munmap, read_only, 4096);
+    sys1(SYS_close, ro);
+
+    /* The name goes to a new file while the old one is still mapped. */
+    map = map_shared(fd, PROT_RW);
+    sys1(SYS_unlink, path);
+    i64 second = page_file(path, 'n');
+    volatile char *newer = map_shared(second, PROT_RW);
+    got = newer[0];
+    check("a file made again under a mapped file's name has its own pages", got == 'n', got);
+    map[0] = 'x';
+    volatile char *again = map_shared(fd, PROT_READ);
+    got = again[0];
+    check("a mapping of the unlinked file still shares its page", got == 'x', got);
+    sys2(SYS_munmap, again, 4096);
+    sys2(SYS_munmap, map, 4096);
+    sys2(SYS_munmap, newer, 4096);
+    got = file_byte(second, 0);
+    check("the old file's stores stay out of the new one", got == 'n', got);
+    sys1(SYS_close, fd);
+
+    map = map_shared(second, PROT_RW);
+    i64 third = page_file(next, 'r');
+    r = sys2(SYS_rename, next, path);
+    newer = map_shared(third, PROT_RW);
+    got = newer[0];
+    check("a file renamed over a mapped one has its own pages", r == 0 && got == 'r', got);
+    i64 named = sys3(SYS_open, path, 2, 0);
+    again = map_shared(named, PROT_READ);
+    newer[0] = 's';
+    got = again[0];
+    check("a renamed file is one file under its new name", got == 's', got);
+    sys2(SYS_munmap, again, 4096);
+    sys2(SYS_munmap, newer, 4096);
+    sys2(SYS_munmap, map, 4096);
+    sys1(SYS_close, named);
+    sys1(SYS_close, third);
+    sys1(SYS_close, second);
+    sys1(SYS_unlink, path);
+}
+
 /* A thread forks a child; the child outlives the thread. The child is the
  * process's: its getppid() is the process. While the thread lives,
  * __WNOTHREAD in main finds no child of main's own; once it has ended, the
@@ -1537,6 +1747,7 @@ int main(void) {
     test_sockets_sent_to_themselves();
     test_wait_and_priority();
     test_file_calls();
+    test_shared_file_stores();
     test_limits();
     test_startup();
     test_handlers();

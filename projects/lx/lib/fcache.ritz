@@ -1,48 +1,49 @@
-# The file page cache. A line is the mapped page itself.
+# The file page cache. A line is a page of a file that a shared mapping
+# holds: the mapped page itself.
 #
-# The key is the FNV-1a of the path and the page's file offset, so two
-# maps of one page share a line and a full table does not evict: a miss
-# reads the file again. A private copy is not a second line.
+# The key is the file's identity and the page's file offset, so every map
+# of one page shares its line, in any address space. Who maps the page and
+# who stored to it is in the page tables (lib.cow), so a fork adds no line.
+# A full table does not evict: a miss reads the file again. A private copy
+# is not a line.
 
 import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 
-import libvm.machine { U64_MAX }
+import lib.fd { HOST_FD_CAP }
 
 # Pages it remembers: 16 MiB of file mappings at once.
 pub const LINE_CAP: i64 = 4096
 const FNV_OFFSET: u64 = 14695981039346656037
 const FNV_PRIME: u64 = 1099511628211
+# The identities of files whose last name is gone. lib.linux path_ino sets
+# the bit above, so no name has one.
+const NAMELESS: u64 = 0x4000000000000000
 
-# What msync does with a line.
+# Where a line's stores go.
 pub enum LineSync
-    Keep                # a private page, or a shared map that may not write
-    WriteTo(i64)        # a shared writable map: the host descriptor it holds
+    Keep                # nowhere: no mapping of the page may write
+    WriteTo(i64)        # the host descriptor the line holds
 
-# One cached page. `gpa` holds the bytes. `va` is a guest address that
-# names them.
+# One cached page. `gpa` holds the bytes. `writers` counts the mappings
+# that may write it: with the last, the line lets its descriptor go, since
+# the host shows a file's new bytes to other descriptors once it closes.
 pub struct CacheLine
     used: bool
-    space: u64             # guest page-table root owning this address
     sync: LineSync
+    writers: i64
     key: u64
     gpa: u64
-    va: u64
     off: u64
-
-# A line `drop_next` removed. The search resumes at `next`; a `WriteTo`
-# descriptor is the caller's to release.
-pub struct Dropped
-    next: i64
-    gpa: u64
-    off: u64
-    sync: LineSync
 
 # `LINE_CAP` lines. A zero value is an empty cache. Lines are taken lowest
 # first, so a search ends at `top`, past the highest one ever used.
 pub struct FileCache
     lines: [LINE_CAP]CacheLine
     top: i64
+    last_found: i64                     # where find_page looks first
+    files: [HOST_FD_CAP]u64             # the file each host descriptor has open
+    nameless: u64                       # files that lost their last name
 
 # The key of `path`'s page at file offset `off`.
 pub fn cache_key(path: StrView, off: u64) -> u64
@@ -60,28 +61,52 @@ pub fn page_key(ino: u64, off: u64) -> u64
     h
 
 impl FileCache
-    # The first line with `key`, or None.
+    # Host descriptor `host` now has file `ino` open.
+    pub fn opened(self: @&FileCache, host: i64, ino: u64)
+        if 0 <= host < HOST_FD_CAP
+            self.files[host] = ino
+
+    # The file `host` has open, whatever its name leads to by now. None for
+    # a descriptor `opened` was not told of.
+    pub fn file_of(self: @FileCache, host: i64) -> Option<u64>
+        if host < 0 or host >= HOST_FD_CAP or self.files[host] == 0
+            return None
+        Some(self.files[host])
+
+    # File `from` is known as `to` from now on: its pages and the
+    # descriptors open on it follow.
+    pub fn renamed(self: @&FileCache, from: u64, to: u64)
+        if from == to
+            return
+        for host in 0..HOST_FD_CAP
+            if self.files[host] == from
+                self.files[host] = to
+        for i in 0..self.top
+            if self.lines[i].used and self.lines[i].key == page_key(from, self.lines[i].off)
+                self.lines[i].key = page_key(to, self.lines[i].off)
+
+    # File `ino` lost its last name. A new file of that name is another
+    # file, and shares no page with it.
+    pub fn unnamed(self: @&FileCache, ino: u64)
+        self.nameless += 1
+        self.renamed(ino, NAMELESS | self.nameless)
+
+    # The line with `key`, or None.
     pub fn find(self: @FileCache, key: u64) -> Option<i64>
         for i in 0..self.top
             if self.lines[i].used and self.lines[i].key == key
                 return Some(i)
         None
 
-    # The line whose guest address is `va`, or None.
-    pub fn find_va(self: @FileCache, space: u64, va: u64) -> Option<i64>
-        for i in 0..self.top
-            if self.lines[i].used and self.lines[i].space == space and self.lines[i].va == va
+    # The line of page `gpa`, or None. A page is often asked for again, and
+    # a mapping's pages in the order their lines lie in.
+    pub fn find_page(self: @&FileCache, gpa: u64) -> Option<i64>
+        for step in 0..self.top
+            let i: i64 = (self.last_found + step) % self.top
+            if self.lines[i].used and self.lines[i].gpa == gpa
+                self.last_found = i
                 return Some(i)
         None
-
-    # Whether a mapping other than the one at `va` in `space` holds the page
-    # `key` names.
-    pub fn held_elsewhere(self: @FileCache, key: u64, space: u64, va: u64) -> bool
-        for i in 0..self.top
-            let line: CacheLine = self.lines[i]
-            if line.used and line.key == key and (line.space != space or line.va != va)
-                return true
-        false
 
     # The cached page. 0 when `index` is not a live line.
     pub fn gpa_of(self: @FileCache, index: i64) -> u64
@@ -95,11 +120,37 @@ impl FileCache
             return 0
         self.lines[index].off
 
-    # What syncing the line does. Keep when `index` is not a live line.
+    # Where the line's stores go. Keep when `index` is not a live line.
     pub fn sync_of(self: @FileCache, index: i64) -> LineSync
         if index < 0 or index >= LINE_CAP or not self.lines[index].used
             return LineSync.Keep
         self.lines[index].sync
+
+    # A mapping that writes through `host` joins line `index`. True when the
+    # line took `host`, which the caller then holds for it: a line that
+    # already writes keeps its own.
+    pub fn add_writer(self: @&FileCache, index: i64, host: i64) -> bool
+        if index < 0 or index >= LINE_CAP or not self.lines[index].used
+            return false
+        self.lines[index].writers += 1
+        match self.lines[index].sync
+            LineSync.WriteTo(_) => false
+            LineSync.Keep =>
+                self.lines[index].sync = LineSync.WriteTo(host)
+                true
+
+    # A mapping of line `index` that may write is gone. With the last one,
+    # the descriptor the line held, which the caller releases.
+    pub fn drop_writer(self: @&FileCache, index: i64) -> LineSync
+        let sync: LineSync = self.sync_of(index)
+        match sync
+            LineSync.Keep => return sync
+            LineSync.WriteTo(_) => pass
+        self.lines[index].writers -= 1
+        if self.lines[index].writers > 0
+            return LineSync.Keep
+        self.lines[index].sync = LineSync.Keep
+        sync
 
     # How many more pages it can remember.
     pub fn room(self: @FileCache) -> u64
@@ -109,39 +160,22 @@ impl FileCache
                 free += 1
         free
 
-    # Remember a page. False when the table is full.
-    pub fn insert(
-        self: @&FileCache, space: u64, key: u64, gpa: u64, va: u64, off: u64, sync: LineSync
-    ) -> bool
+    # Remember a page for its first mapping. False when the table is full.
+    pub fn insert(self: @&FileCache, key: u64, gpa: u64, off: u64, sync: LineSync) -> bool
         for i in 0..LINE_CAP
             if not self.lines[i].used
-                self.lines[i].used = true
-                self.lines[i].space = space
-                self.lines[i].sync = sync
-                self.lines[i].key = key
-                self.lines[i].gpa = gpa
-                self.lines[i].va = va
-                self.lines[i].off = off
+                let writers: i64 = match sync
+                    LineSync.WriteTo(_) => 1
+                    LineSync.Keep => 0
+                self.lines[i] = CacheLine {
+                    used: true, sync: sync, writers: writers, key: key, gpa: gpa, off: off
+                }
                 if i >= self.top
                     self.top = i + 1
                 return true
         false
 
-    # Drop the first line from index `from` on whose guest address lies in
-    # `[addr, addr + len)`. None when no such line is left.
-    pub fn drop_next(
-        self: @&FileCache, space: u64, addr: u64, len: u64, from: i64
-    ) -> Option<Dropped>
-        if len == 0 or len > U64_MAX - addr or from < 0
-            return None
-        let end: u64 = addr + len
-        for i in from..self.top
-            if self.lines[i].used and self.lines[i].space == space
-                let va: u64 = self.lines[i].va
-                if va >= addr and va < end
-                    self.lines[i].used = false
-                    return Some(Dropped {
-                        next: i + 1, sync: self.lines[i].sync,
-                        gpa: self.lines[i].gpa, off: self.lines[i].off
-                    })
-        None
+    # Forget line `index`, whose page no mapping holds.
+    pub fn forget(self: @&FileCache, index: i64)
+        if 0 <= index < LINE_CAP
+            self.lines[index].used = false
