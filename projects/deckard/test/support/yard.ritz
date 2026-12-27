@@ -8,9 +8,12 @@
 
 import ritzlib.fs {
     chmod,
+    chown,
     discard_file,
     discard_tree,
     is_dir,
+    is_symlink,
+    list_dir,
     mkdir,
     mkdir_all,
     path_exists,
@@ -21,6 +24,7 @@ import ritzlib.fs {
     unlink,
 }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.os.user { ROOT_USER_ID, user_id }
 import ritzlib.sort { sort }
 import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
@@ -28,12 +32,26 @@ import ritzlib.strview { SplitIter, StrView, strview_from_bytes }
 import ritzlib.testlib { Captured, expect_write, sandbox_path }
 
 import test.support.git_version { git_at_least }
-import test.support.twin { Twin, commit_both, deckard_try, git_both, git_ok, git_try, replaced }
+import test.support.twin {
+    Twin,
+    commit_both,
+    deckard_try,
+    deckard_try_as,
+    git_both,
+    git_ok,
+    git_try,
+    git_try_as,
+    replaced,
+    unreachable_by,
+}
 
 const DIR_MODE: i32 = 493          # 0755
 const PLACEHOLDER: StrView = "<yard>"
 const MAIN: StrView = "main"
 const USAGE_STATUS: i32 = 129
+# Who agree_unprivileged runs both programs as under root: nobody, with
+# nogroup as its group.
+const NOBODY: u32 = 65534
 
 # A twin and the two directories its repositories sit in. Both directories
 # go, with everything a test put in them, when the yard does.
@@ -112,6 +130,12 @@ pub fn yard_with_history(prefix: StrView) -> Yard
 pub fn agree_from(yard: @Yard, from: @Twin, args: Span<StrView>, status: i32) -> bool
     let ours: Captured = deckard_try(from.ours(), args)
     let theirs: Captured = git_try(from.theirs(), args)
+    agreed(yard, @ours, @theirs, status)
+
+# True when both runs exit with `status` and print the same bytes, each
+# side's own directory aside.
+[[test_helper]]
+fn agreed(yard: @Yard, ours: @Captured, theirs: @Captured, status: i32) -> bool
     assert theirs.status.exit_code == status, "git exits as the test expects"
     assert ours.status.exit_code == status, "deckard exits as git does"
     let a: String = replaced(ours.output(), yard.ours_dir.as_view(), PLACEHOLDER)
@@ -229,6 +253,42 @@ pub fn words_follow_git_2_56(
 [[test_helper]]
 pub fn agree(yard: @Yard, args: Span<StrView>, status: i32) -> bool
     agree_from(yard, @yard.main, args, status)
+
+# `agree`, with the yard's permission bits binding both programs. Root
+# ignores them, so a test running as root (CI's builder does) gives the
+# whole yard to an unprivileged user and runs deckard and git as that user;
+# any other user is bound by them already.
+[[test_helper]]
+pub fn agree_unprivileged(yard: @Yard, args: Span<StrView>, status: i32) -> bool
+    if user_id() != ROOT_USER_ID
+        return agree(yard, args, status)
+    give_tree(yard.ours_dir.as_view(), NOBODY)
+    give_tree(yard.theirs_dir.as_view(), NOBODY)
+    let dirs: []StrView = [yard.ours_dir.as_view(), yard.theirs_dir.as_view()]
+    let shut_out: String = unreachable_by(NOBODY, @dirs)
+    if not shut_out.is_empty()
+        eprint("{shut_out}")
+        assert false, "the unprivileged user reaches deckard and the yard"
+    let ours: Captured = deckard_try_as(NOBODY, yard.main.ours(), args)
+    let theirs: Captured = git_try_as(NOBODY, yard.main.theirs(), args)
+    agreed(yard, @ours, @theirs, status)
+
+# Give `path`, and everything below it, to `user` and its same-numbered
+# group. A symlink is left alone: chown(2) would follow it out of the yard.
+[[test_helper]]
+fn give_tree(path: StrView, user: u32)
+    if is_symlink(path)
+        return
+    assert chown(path, user, user).is_ok(), "the yard is given away"
+    if not is_dir(path)
+        return
+    match list_dir(path)
+        Ok(names) =>
+            for i in 0..names.len()
+                let below: String = path_join(path, names[i].as_view())
+                give_tree(below.as_view(), user)
+        Err(_) =>
+            assert false, "the yard's directory lists"
 
 # Run `args` under git from the main worktree of both sides: a setup step.
 [[test_helper]]

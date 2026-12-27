@@ -56,6 +56,10 @@
 # (ritzlib.linux.keeper) that ends the whole tree, daemons included, when
 # the child is stopped or the caller dies, however it dies. A child that
 # exits by itself leaves what it started running, as without it.
+# run_as(user, group) starts the child as `user` with `group` as its only
+# group, as a test that runs a program unprivileged from root needs; Linux
+# only, and only root may (Err(Perm) otherwise; Harland has no users, so
+# spawn is Err(NoSys) there).
 # controlling_terminal() starts the child in a session of its own with its
 # stdin, a terminal, as its controlling terminal, as a terminal emulator or
 # a test driving a program on a pty needs; also Linux-only.
@@ -168,6 +172,11 @@ const SPAWN_GROUP: u32 = 8
 # SpawnIo.flags: the child runs nothing until SpawnStart (Command.spawn_held).
 const SPAWN_STOPPED: u32 = 16
 
+# Who Command.run_as starts the child as.
+struct RunAs
+    user: u32
+    group: u32                  # its only group: no supplementary ones
+
 # How soon the child runs, against the other processes on its CPU.
 enum SpawnClass
     Ordinary                    # in its turn
@@ -197,6 +206,7 @@ pub struct Command
     class: SpawnClass          # batch() and service(); the last call wins
     own_terminal: bool         # stdin becomes the child's controlling terminal
     reach: StopReach           # own_group() and own_tree(); the last call wins
+    run_as: Option<RunAs>      # None: the caller's own user and groups (Linux only)
 
 # What stopping a child ends.
 pub enum StopReach
@@ -244,6 +254,7 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
         class: SpawnClass.Ordinary,
         own_terminal: false,
         reach: StopReach.Process,
+        run_as: None,
     }
 
 # Methods (S-IMPL-1): a Command is the subject of its setup and its spawn.
@@ -376,6 +387,16 @@ impl Command
     pub fn own_tree(self: @&Command)
         self.reach = StopReach.Tree
 
+    # Start the child as `user`, with `group` as its group and no
+    # supplementary groups: setgroups(2), setgid(2), then setuid(2), in the
+    # forked child before it execs. spawn is the Errno the first of them
+    # fails with (Err(Perm) unless the caller is root, Err(Inval) for an id
+    # the kernel cannot map), with the program never run and the child
+    # collected. Linux only: Harland has no users, and spawn is Err(NoSys)
+    # there when this is set.
+    pub fn run_as(self: @&Command, user: u32, group: u32)
+        self.run_as = Some(RunAs { user: user, group: group })
+
     # Start the program; it runs alongside the caller. Ok(the Child), or the
     # Errno it could not start with (see the module header).
     pub fn spawn(self: @Command) -> Result<Child, Errno>
@@ -415,7 +436,7 @@ impl Command
         command_start(
             pathp, @&argv, views.len, self.stdio, self.caps, self.job, self.exact_caps,
             self.memory_limit_bytes, self.env, first_run, self.class, self.own_terminal,
-            self.reach, dir)
+            self.reach, self.run_as, dir)
 
     # The whole argv: the args given to command(), then arg()'s.
     fn argv(self: @Command) -> Result<Vec<StrView>, Errno>
@@ -829,6 +850,7 @@ fn command_start(
     class: SpawnClass,
     own_terminal: bool,
     reach: StopReach,
+    run_as: Option<RunAs>,
     dir: Option<StrView>
 ) -> Result<Child, Errno>
     match first_run
@@ -862,9 +884,12 @@ fn command_start(
             if not can_keep()
                 return Err(Errno.NoSys)
     let caller: i32 = sys_getpid()
+    # A switch of user reports a failure down a close-on-exec pipe: the exec
+    # closes it unwritten.
+    let report: Option<Pipe> = match run_as
+        Some(_) => Some(pipe()?)
+        None => None
     let pid: i32 = sys_fork()
-    if pid < 0
-        return Err(errno_from_raw(pid))
     if pid == 0
         match reach
             Process | Group => pass
@@ -888,11 +913,20 @@ fn command_start(
         if own_terminal
             if new_session().is_err() or make_controlling_tty(@fd_stdin()).is_err()
                 sys_exit(127)
+        match run_as
+            Some(who) =>
+                match switch_user(who)
+                    Ok(_) => pass
+                    Err(e) =>
+                        report_switch_failure(@report, e)
+                        sys_exit(127)
+            None => pass
         if dir.is_some()
             if sys_chdir(dirp) < 0
                 sys_exit(127)
         sys_execve(path, argv.ptrs.as_ptr(), envp.ptrs.as_ptr())
         sys_exit(127)
+    take_report(report, pid)?
     # The parent sets the group too, so it exists before spawn returns and a
     # stop_group or end_group straight after finds it. Its result is not
     # checked: once the child has exec'd this fails with EACCES, and by then
@@ -901,6 +935,62 @@ fn command_start(
         Process | Tree => pass
         Group => syscall2(SYS_SETPGID, pid as i64, pid as i64)
     Ok(Child { pid: pid, waited: false, reach: reach, watch: ExitWatch.Unasked })
+
+# In the forked child: no supplementary groups, then `who`'s group, then its
+# user, in that order, since a process that has given up root can change
+# neither. The first failure's Errno.
+[[target_os = "linux"]]
+fn switch_user(who: RunAs) -> Result<(), Errno>
+    var rc: i64 = syscall2(SYS_SETGROUPS, 0, 0)
+    if rc == 0
+        rc = syscall1(SYS_SETGID, who.group as i64)
+    if rc == 0
+        rc = syscall1(SYS_SETUID, who.user as i64)
+    if rc < 0
+        return Err(errno_from_raw(rc as i32))
+    Ok(())
+
+# In the forked child: `e`, one byte, down the report pipe's write end.
+[[target_os = "linux"]]
+fn report_switch_failure(report: @Option<Pipe>, e: Errno)
+    match report
+        Some(p) =>
+            let byte: [1]u8 = [e.code() as u8]
+            let _sent: Result<i64, Errno> = p.write.write(@byte)
+        None => pass
+
+# In the parent, after the fork: the fork's failure, or the failure the
+# child reported before its exec, once that child is collected. Both ends
+# of the report pipe are closed either way.
+[[target_os = "linux"]]
+fn take_report(report: Option<Pipe>, pid: i32) -> Result<(), Errno>
+    var failed: Option<Errno> = None
+    match report
+        Some(p) =>
+            var ends: Pipe = p
+            ends.write.close_quiet()
+            if pid > 0
+                failed = reported_failure(@ends.read)
+            ends.read.close_quiet()
+        None => pass
+    if pid < 0
+        return Err(errno_from_raw(pid))
+    match failed
+        Some(e) =>
+            let _collected: Result<i32, Errno> = child_wait(pid)
+            Err(e)
+        None => Ok(())
+
+# The Errno the child wrote down the report pipe, read once its write ends
+# are closed: None when the exec closed it unwritten.
+[[target_os = "linux"]]
+fn reported_failure(read: @Fd) -> Option<Errno>
+    var byte: [1]u8 = [0]
+    match read.read(@byte)
+        Ok(n) => if n == 1 then Some(errno_from_raw(byte[0] as i32)) else None
+        # The child may have exec'd: an Err here would leave it running
+        # unowned. A failed switch still shows, as exit 127.
+        Err(_) => None
 
 # wait4(2) for `pid`: its exit code, or 128 + the signal that killed it.
 [[target_os = "linux"]]
@@ -1051,10 +1141,11 @@ fn command_start(
     class: SpawnClass,
     own_terminal: bool,
     reach: StopReach,
+    run_as: Option<RunAs>,
     dir: Option<StrView>
 ) -> Result<Child, Errno>
-    if memory_limit_bytes > 0 or own_terminal
-        return Err(Errno.NoSys)        # no setrlimit or TIOCSCTTY on Harland
+    if memory_limit_bytes > 0 or own_terminal or run_as.is_some()
+        return Err(Errno.NoSys)        # no setrlimit, TIOCSCTTY or users on Harland
     var env_vec: CStrVec = CStrVec { buf: string_new(), ptrs: vec_new<*u8>(), ok: true }
     var envc: i32 = 0
     var envp: u64 = 0

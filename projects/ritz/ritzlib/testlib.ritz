@@ -8,6 +8,7 @@
 #   * exec_capture           — run a binary with the given args, env and stdin
 #                              (delivered race-free via a temp file) and
 #                              capture its stdout and stderr, merged
+#   * exec_capture_as        — the same, run as another user (root only)
 #   * capture                — run an in-process body as a child process
 #                              (process.spawn_fn) and capture its stdout and
 #                              stderr, apart
@@ -251,16 +252,7 @@ impl Captured
 # never outlives the call.  Output is read until EOF, not one read(2): a
 # read returns on any data, and stopping early truncates (see the header).
 pub fn exec_capture(bin: StrView, args: Span<StrView>, env: Span<StrView>, stdin: Span<u8>) -> Result<Captured, Errno>
-    let path: String = sandbox_path("stdin", "in")
-    let written: Result<i64, Errno> = write_file_bytes_mode(path.as_view(), stdin, STDIN_FILE_MODE)
-    let opened: Result<Fd, Errno> = match written
-        Ok(_) => fd_open(path.as_view(), O_RDONLY, 0)
-        Err(e) => Err(e)
-    # The file is in the sandbox under this pid: one left behind when the
-    # unlink fails is harmless, and the run's outcome is what is reported.
-    let _removed: Result<i32, Errno> = unlink(path.as_view())
-    var input: Fd = opened?
-
+    var input: Fd = staged_stdin(stdin)?
     let spawned: Result<Process, Errno> = spawn_env_merged(bin, args, env, @input)
     # A read-only descriptor: its close has nothing to lose.
     let _closed: Result<(), Errno> = input.close()
@@ -274,6 +266,68 @@ pub fn exec_capture(bin: StrView, args: Span<StrView>, env: Span<StrView>, stdin
                 Ok(st) => Ok(Captured { status: st, out: out, err: vec_new<u8>() })
                 Err(e) => Err(e)
         Err(e) => Err(e)
+
+# exec_capture, with the child run as `user`, `group` its only group
+# (Command.run_as): for a test running as root whose permission bits must
+# bind the program it runs. Err(Perm) unless the caller is root, Err(NoSys)
+# on Harland. A child killed by signal n is exit_code 128 + n, as
+# Command.wait reports it, with `signaled` 0.
+pub fn exec_capture_as(
+    bin: StrView,
+    args: Span<StrView>,
+    env: Span<StrView>,
+    stdin: Span<u8>,
+    user: u32,
+    group: u32,
+) -> Result<Captured, Errno>
+    var input: Fd = staged_stdin(stdin)?
+    var out: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) =>
+            input.close_quiet()
+            return Err(e)
+    var cmd: Command = Command.new(bin)
+    for i in 0..args.len
+        cmd.arg(args.get(i))
+    cmd.environment(env)
+    cmd.stdin_from(@input)
+    cmd.stdout_to(@out.write)
+    cmd.stderr_to(@out.write)
+    cmd.run_as(user, group)
+    let spawned: Result<Child, Errno> = cmd.spawn()
+    input.close_quiet()
+    out.write.close_quiet()
+    var child: Child = match spawned
+        Ok(c) => c
+        Err(e) =>
+            out.read.close_quiet()
+            return Err(e)
+    var output: Vec<u8> = vec_new<u8>()
+    let read: Result<(), Errno> = read_until_eof(out.read, @&output)
+    out.read.close_quiet()
+    let code: i32 = child.wait()?
+    read?
+    let status: ProcessResult = ProcessResult { exit_code: code, signaled: 0, signal: 0 }
+    Ok(Captured { status: status, out: output, err: vec_new<u8>() })
+
+# `stdin` in a sandbox file, open for reading and already unlinked: the
+# exec_capture forms' fd 0. The caller closes it.
+fn staged_stdin(stdin: Span<u8>) -> Result<Fd, Errno>
+    let path: String = sandbox_path("stdin", "in")
+    let written: Result<i64, Errno> = write_file_bytes_mode(path.as_view(), stdin, STDIN_FILE_MODE)
+    let opened: Result<Fd, Errno> = match written
+        Ok(_) => fd_open(path.as_view(), O_RDONLY, 0)
+        Err(e) => Err(e)
+    # The file is in the sandbox under this pid: one left behind when the
+    # unlink fails is harmless, and the run's outcome is what is reported.
+    let _removed: Result<i32, Errno> = unlink(path.as_view())
+    opened
+
+# Everything left in `fd`, onto `into`.
+fn read_until_eof(fd: Fd, into: @&Vec<u8>) -> Result<(), Errno>
+    loop
+        if not read_chunk(fd, into)?
+            return Ok(())
 
 # exec_capture, for a binary the test expects to start: fails the calling
 # test, naming `bin`, when it does not.

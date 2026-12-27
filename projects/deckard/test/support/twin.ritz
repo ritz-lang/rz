@@ -8,15 +8,20 @@
 
 import ritzlib.fs { discard_tree, is_dir, mkdir, path_join, read_file, write_file }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.errno { Errno }
 import ritzlib.option { Option }
 import ritzlib.process { ProcessResult }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
-import ritzlib.testlib { Captured, buf_eq, exec_capture, sandbox_path }
+import ritzlib.testlib { Captured, buf_eq, exec_capture, exec_capture_as, sandbox_path }
 
 const GIT: StrView = "/usr/bin/git"
 const DECKARD: StrView = "./deckard"
+const PROBE_SHELL: StrView = "/bin/sh"
+# The shell tests unreachable_by runs as the user, on the path in $0.
+const CAN_RUN: StrView = "test -x \"$0\""
+const CAN_WRITE: StrView = "test -w \"$0\""
 const DIR_MODE: i32 = 493          # 0755
 
 # Identity and both dates fixed, so commits, tags and reflogs are
@@ -57,16 +62,21 @@ fn no_capture() -> Captured
     let status: ProcessResult = ProcessResult { exit_code: -1, signaled: 0, signal: 0 }
     Captured { status: status, out: vec_new<u8>(), err: vec_new<u8>() }
 
-# `bin -C root <args...>`, whatever the exit status.
+# `bin -C root <args...>`, whatever the exit status: as this process's
+# user, or as `user` (its group the same number, and no other) when given.
 [[test_helper]]
-fn run_in(bin: StrView, root: StrView, args: Span<StrView>) -> Captured
+fn run_in(bin: StrView, root: StrView, args: Span<StrView>, user: Option<u32>) -> Captured
     let env: [9]StrView = twin_env()
     var full: Vec<StrView> = vec_new<StrView>()
     full.push("-C")
     full.push(root)
     for i in 0..args.len
         full.push(args.get(i))
-    match exec_capture(bin, span_from_vec<StrView>(@full), @env, "")
+    let argv: Span<StrView> = span_from_vec<StrView>(@full)
+    let ran: Result<Captured, Errno> = match user
+        Some(id) => exec_capture_as(bin, argv, @env, "", id, id)
+        None => exec_capture(bin, argv, @env, "")
+    match ran
         Ok(c) => c
         Err(_) =>
             assert false, "the child process spawns"
@@ -75,24 +85,60 @@ fn run_in(bin: StrView, root: StrView, args: Span<StrView>) -> Captured
 # `git -C root <args...>`, whatever the exit status.
 [[test_helper]]
 pub fn git_try(root: StrView, args: Span<StrView>) -> Captured
-    run_in(GIT, root, args)
+    run_in(GIT, root, args, None)
+
+# git_try, run as `user` (the caller must be root).
+[[test_helper]]
+pub fn git_try_as(user: u32, root: StrView, args: Span<StrView>) -> Captured
+    run_in(GIT, root, args, Some(user))
+
+# deckard_try, run as `user` (the caller must be root).
+[[test_helper]]
+pub fn deckard_try_as(user: u32, root: StrView, args: Span<StrView>) -> Captured
+    run_in(DECKARD, root, args, Some(user))
+
+# What `user` cannot reach of what a run needs: a `cannot run` line for
+# deckard's binary, and a `cannot write` line for each of `dirs`, when it
+# cannot. Empty when it can reach them all. The twin's environment has no
+# HOME, so there is no home directory to reach.
+[[test_helper]]
+pub fn unreachable_by(user: u32, dirs: Span<StrView>) -> String
+    var report: String = string_new()
+    if not passes_as(user, CAN_RUN, DECKARD)
+        format_into(@&report, "cannot run {DECKARD}\n")
+    for i in 0..dirs.len
+        let dir: StrView = dirs.get(i)
+        if not passes_as(user, CAN_WRITE, dir)
+            format_into(@&report, "cannot write {dir}\n")
+    report
+
+# Whether the shell test `check` passes, run as `user` on `path`.
+[[test_helper]]
+fn passes_as(user: u32, check: StrView, path: StrView) -> bool
+    let args: []StrView = ["-c", check, path]
+    let none: [0]StrView = []
+    match exec_capture_as(PROBE_SHELL, @args, @none, "", user, user)
+        Ok(c) => c.status.exit_code == 0
+        Err(_) =>
+            assert false, "the check runs as that user"
+            false
 
 # `git -C root <args...>`, requiring exit 0.
 [[test_helper]]
 pub fn git_ok(root: StrView, args: Span<StrView>) -> Captured
-    let c: Captured = run_in(GIT, root, args)
+    let c: Captured = run_in(GIT, root, args, None)
     assert c.status.exit_code == 0, "git exits 0"
     c
 
 # `./deckard -C root <args...>`, whatever the exit status.
 [[test_helper]]
 pub fn deckard_try(root: StrView, args: Span<StrView>) -> Captured
-    run_in(DECKARD, root, args)
+    run_in(DECKARD, root, args, None)
 
 # `./deckard -C root <args...>`, requiring exit 0.
 [[test_helper]]
 pub fn deckard_ok(root: StrView, args: Span<StrView>) -> Captured
-    let c: Captured = run_in(DECKARD, root, args)
+    let c: Captured = run_in(DECKARD, root, args, None)
     assert c.status.exit_code == 0, "deckard exits 0"
     c
 

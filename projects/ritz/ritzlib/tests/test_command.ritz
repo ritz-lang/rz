@@ -26,6 +26,7 @@
 #   Command.new(path)                     argv[0] is path
 #   cmd.arg(text)                         one more argument, copied
 #   cmd.current_dir(dir)                  the child starts in dir
+#   cmd.run_as(user, group)               the child runs as them, no other groups (Linux, root)
 #   find_command(name) / find_command_in(name, path) -> Option<String>
 #
 # On Harland the same calls are proven by indium's pipe_test and
@@ -47,7 +48,8 @@ import ritzlib.errno { Errno }
 import ritzlib.term
 import ritzlib.cap { CapHandle, SPAWN_SEEDS_MAX }
 import ritzlib.job { Job }
-import ritzlib.fs { cwd, is_dir, symlink, unlink }
+import ritzlib.fs { cwd, is_dir, path_exists, read_file, symlink, unlink }
+import ritzlib.os.user { ROOT_USER_ID, user_id }
 import ritzlib.time { Duration, duration_ms, duration_secs, sleep_ms }
 import ritzlib.testlib { sandbox_path }
 import ritzlib.async.runtime { Runtime, deadline_in, pause }
@@ -1164,4 +1166,114 @@ fn test_an_own_tree_childs_closed_stdout_is_the_end_of_file() -> i32
     assert text.len() == 0, "nothing was written"
     assert begun.elapsed().as_secs() < 20, "nobody else holds the write end"
     child.stop()
+    0
+
+# An unprivileged user and its group: nobody and nogroup.
+const NOBODY: u32 = 65534
+# (gid_t)-1, which setgid(2) refuses even from root, with EINVAL.
+const NO_GROUP: u32 = 4294967295
+
+[[target_os = "linux"]]
+[[test]]
+fn test_run_as_that_cannot_switch_is_an_error_and_runs_nothing() -> i32
+    let marker: String = sandbox_path("command", "run_as_ran")
+    let _stale = unlink(marker.as_view())
+    var cmd: Command = Command.new("/bin/sh")
+    cmd.arg("-c")
+    cmd.arg("touch \"$1\"")
+    cmd.arg("sh")
+    cmd.arg(marker.as_view())
+    cmd.run_as(NOBODY, NO_GROUP)
+    let ran: Ran = run_capturing(@&cmd)
+    let touched: bool = path_exists(marker.as_view())
+    let _cleaned = unlink(marker.as_view())
+    # A user fails at setgroups(2); root gets past it and fails at setgid(2).
+    let refused: Errno = if user_id() == ROOT_USER_ID then Errno.Inval else Errno.Perm
+    assert ran.code == -1000 - refused.code(), "spawn is the errno the switch failed with"
+    assert not touched, "the program never ran"
+    0
+
+[[target_os = "linux"]]
+[[test]]
+fn test_run_as_gives_the_child_one_user_and_one_group() -> i32
+    var cmd: Command = Command.new("/bin/cat")
+    cmd.arg("/proc/self/status")
+    cmd.run_as(NOBODY, NOBODY)
+    let ran: Ran = run_capturing(@&cmd)
+    if user_id() != ROOT_USER_ID
+        assert ran.code == -1000 - Errno.Perm.code(), "only root may say who a child runs as"
+        return 0
+    assert ran.code == 0, "cat runs"
+    let status: StrView = ran.out.as_view()
+    assert status_field(status, "Uid").eq("65534\t65534\t65534\t65534"), "every user id is nobody"
+    assert status_field(status, "Gid").eq("65534\t65534\t65534\t65534"), "every group id is nogroup"
+    assert status_field(status, "Groups").eq(""), "no supplementary group is left"
+    0
+
+# The value of the line `name:` of /proc/<pid>/status, trimmed; empty when
+# there is no such line.
+fn status_field(status: StrView, name: StrView) -> StrView
+    var lines: SplitIter = status.split('\n')
+    loop
+        match lines.next()
+            Some(line) =>
+                match line.split_once(':')
+                    Some(pair) =>
+                        if pair.before.eq(name)
+                            return pair.after.trim()
+                    None => pass
+            None => return ""
+
+# The pids of this thread's live children, as the kernel lists them.
+fn live_children() -> String
+    read_file("/proc/thread-self/children").unwrap_or(string_new())
+
+[[target_os = "linux"]]
+[[test]]
+fn test_run_as_under_own_tree_runs_the_tree_as_that_user_and_its_keeper_ends_it() -> i32
+    var cmd: Command = tree_shell(DAEMON_SCRIPT)
+    cmd.own_tree()
+    cmd.run_as(NOBODY, NOBODY)
+    var out: Pipe = new_pipe()
+    cmd.stdout_to(@out.write)
+    let spawned: Result<Child, Errno> = cmd.spawn()
+    out.write.close()
+    if user_id() != ROOT_USER_ID
+        out.read.close()
+        assert spawn_errno(spawned) == Errno.Perm.code(), "only root may say who a child runs as"
+        return 0
+    var child: Child = started(spawned)
+    let daemon: i32 = grandchild_of(@&out)
+    out.read.close()
+    assert daemon > 0, "the daemon said its pid"
+    var status_path: String = string_new()
+    format_into(@&status_path, "/proc/{daemon}/status")
+    let status: String = read_file(status_path.as_view()).unwrap_or(string_new())
+    let uids: StrView = status_field(status.as_view(), "Uid")
+    child.stop_group()
+    assert uids.eq("65534\t65534\t65534\t65534"), "what the program started runs as nobody"
+    assert not is_running(daemon), "the keeper, still root, ended the tree"
+    assert try_of(@&child) == -1000 - 10, "and the child is collected"
+    0
+
+[[target_os = "linux"]]
+[[test]]
+fn test_run_as_under_own_tree_that_cannot_switch_is_an_error_and_leaves_nothing() -> i32
+    let before: String = live_children()
+    var cmd: Command = tree_shell("exit 0")
+    cmd.own_tree()
+    cmd.run_as(NOBODY, NO_GROUP)
+    let spawned: Result<Child, Errno> = cmd.spawn()
+    let after: String = live_children()
+    let refused: Errno = if user_id() == ROOT_USER_ID then Errno.Inval else Errno.Perm
+    assert spawn_errno(spawned) == refused.code(), "spawn is the errno the switch failed with"
+    assert after.eq_string(@before), "neither the keeper nor the program is left"
+    0
+
+[[target_os = "harland"]]
+[[test]]
+fn test_run_as_is_unsupported_on_harland() -> i32
+    var cmd: Command = Command.new("/bin/true")
+    cmd.run_as(NOBODY, NOBODY)
+    assert spawn_errno(cmd.spawn()) == Errno.NoSys.code(), "Harland has no users to run as"
     0
