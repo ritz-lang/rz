@@ -30,7 +30,10 @@
 # Glue: a type's own `drop` (if it has one) runs first, then each move-only
 # field is dropped in declaration order.  An array drops its elements in
 # index order; an enum (a user enum, or a tagged Option / Result) drops the
-# payload of the variant its tag names.
+# payload of the variant its tag names.  A type with parts to drop has one
+# glue fn per module, `__ritz_glue.<T>`, and a drop of it is one call: written
+# at every drop site, the glue of a struct of strings, or of a future holding
+# futures, multiplied by the exits of every fn that held one.
 #
 # Temporaries. A call whose by-value move-only result nobody
 # owns -- an expression statement `make(1)`, `make(1).id`, an argument lent
@@ -127,6 +130,8 @@ pub fn own_init(s: @&EmitterState)
     o.moves = vec_new<OwnMove>()
     o.exits = vec_new<OwnExit>()
     o.waiting = vec_new<OwnMoveRange>()
+    o.glue = vec_new<GlueFn>()
+    o.glue_defined = 0
     s.own = o
 
 fn own_live_at(o: *OwnState, i: i32) -> *OwnBinding
@@ -377,9 +382,96 @@ fn own_if_close(s: @&EmitterState, next: i32)
     format_into(s, "  br label %L{next}\n")
     s.begin_block(next)
 
-# Drop the value of type `name` at `ptr`: its own drop, then its move-only
-# struct fields in declaration order, or an enum's payload.
+# Drop the value of type `name` at `ptr`: a call of its own drop when that
+# is all there is, else a call of its glue fn.
 fn own_emit_glue(s: @&EmitterState, ptr: i32, name: StrView)
+    if not own_glue_has_parts(s, name)
+        own_emit_own_drop(s, ptr, name)
+        return
+    own_note_glue(s.own, name, false)
+    let callee: String = ir_name(own_glue_symbol(name, false).as_view())
+    format_into(s, "  call void @{callee.as_view()}(ptr %.{ptr})\n")
+
+# The symbol of the glue fn of `name`, or with `masked` of its masked one.
+pub fn own_glue_symbol(name: StrView, masked: bool) -> String
+    var sym: String = string_from(if masked then "__ritz_glue_masked." else "__ritz_glue.")
+    sym.push_str(name)
+    sym
+
+# Queue a glue fn for the module tail, once.
+fn own_note_glue(o: *OwnState, name: StrView, masked: bool)
+    for i in 0..o.glue.len()
+        let g: *GlueFn = o.glue.get_ptr(i)
+        if g.masked == masked and g.name.as_view().eq(name)
+            return
+    let _: bool = o.glue.push(GlueFn { name: string_from(name), masked: masked })
+
+# The next glue fn a drop called that the module has not defined, or None
+# once every one is. Defining one can queue more.
+pub fn own_next_glue(s: @&EmitterState) -> Option<GlueTurn>
+    let o: *OwnState = s.own
+    if o.glue_defined >= o.glue.len()
+        return None
+    let g: *GlueFn = o.glue.get_ptr(o.glue_defined)
+    o.glue_defined += 1
+    Some(GlueTurn { name: g.name.as_view(), masked: g.masked })
+
+# A binding of type `name` for a masked glue fn's body: the paths every
+# partly movable binding of the type has (own_register), and no storage.
+fn own_type_binding(s: @&EmitterState, name: StrView) -> OwnBinding
+    var b: OwnBinding = own_blank_binding()
+    b.type_name = name
+    b.paths = own_keep_paths(s.own, own_build_paths(s, name))
+    b
+
+# The width of the mask parameter of `name`'s masked glue fn.
+pub fn own_glue_mask_width(s: @&EmitterState, name: StrView) -> i32
+    let b: OwnBinding = own_type_binding(s, name)
+    own_mask_width(@b)
+
+# The body of glue fn `g`: the value is the register `value`, and a masked
+# one's mask the register `mask`.
+pub fn own_emit_glue_fn_body(s: @&EmitterState, g: GlueTurn, value: i32, mask: i32)
+    if not g.masked
+        own_emit_glue_body(s, value, g.name)
+        return
+    var b: OwnBinding = own_type_binding(s, g.name)
+    own_emit_masked_glue(s, value, @b, 0 - 1, mask)
+
+# The number of variants of the tagged enum `name` whose payload can be
+# move-only: Result's Ok and Err, Option's Some.
+fn own_tagged_variants(name: StrView) -> i32
+    if name.len > 7 and name.starts_with("Result$") then 2 else 1
+
+# True when dropping a `name` drops more than its own drop: a move-only
+# field, or a variant's move-only payload.
+fn own_glue_has_parts(s: @&EmitterState, name: StrView) -> bool
+    if is_tagged_enum_type(name)
+        for v in 0..own_tagged_variants(name)
+            let a: StrView = tagged_payload(s, name, v as i32)
+            if not a.is_empty() and own_move_only(s, a)
+                return true
+        return false
+    match s.find_struct(name)
+        Some(st) => own_fields_move_only(s, st.fields)
+        None =>
+            match user_enum_index(s.sym.mono.pctx, name)
+                Some(ei) => own_enum_has_parts(s, ei)
+                None => false
+
+# True when a variant of the user enum `ei` carries a move-only payload.
+fn own_enum_has_parts(s: @&EmitterState, ei: i32) -> bool
+    for vi in 0..enum_variant_count(s.sym.mono.pctx, ei)
+        match enum_variant_fields(s.sym.mono.pctx, ei, vi as i32)
+            Some(fields) =>
+                if own_fields_move_only(s, fields)
+                    return true
+            None => pass
+    false
+
+# The body of the glue fn of `name`, the value at `ptr`: its own drop, then
+# its move-only struct fields in declaration order, or an enum's payload.
+fn own_emit_glue_body(s: @&EmitterState, ptr: i32, name: StrView)
     own_emit_own_drop(s, ptr, name)
     if is_tagged_enum_type(name)
         own_emit_tagged_glue(s, ptr, name)
@@ -438,10 +530,16 @@ fn own_emit_masked_glue(s: @&EmitterState, ptr: i32, b: *OwnBinding, path: i32, 
         f = f.next
 
 # The binding's value at `ptr`, with its moved-out paths per the mask
-# register `mask` (0: none can be).
+# register `mask` (0: none can be). A mask goes to the masked glue fn of the
+# binding's type: its paths are the type's (own_register), so one fn serves
+# every binding of it.
 fn own_emit_binding_glue(s: @&EmitterState, b: *OwnBinding, ptr: i32, mask: i32)
     if mask != 0
-        own_emit_masked_glue(s, ptr, b, 0 - 1, mask)
+        let name: StrView = own_binding_type(b)
+        own_note_glue(s.own, name, true)
+        let callee: String = ir_name(own_glue_symbol(name, true).as_view())
+        let width: i32 = own_mask_width(b)
+        format_into(s, "  call void @{callee.as_view()}(ptr %.{ptr}, i{width} %.{mask})\n")
     else
         own_emit_value_glue(s, ptr, own_binding_type(b), b.count)
 
@@ -583,7 +681,7 @@ fn own_case_begin(s: @&EmitterState, ptr: i32, ename: StrView, tag: i32) -> OwnC
 # Option$T / Result$T$E: tag 0 holds the Some / Ok payload, tag 1 Result's
 # Err payload.
 fn own_emit_tagged_glue(s: @&EmitterState, ptr: i32, name: StrView)
-    let variants: i32 = if name.len > 7 and name.starts_with("Result$") then 2 else 1
+    let variants: i32 = own_tagged_variants(name)
     var v: i32 = 0
     while v < variants
         let a: StrView = tagged_payload(s, name, v)
