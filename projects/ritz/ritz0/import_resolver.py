@@ -41,6 +41,7 @@ if _RITZ_DIR not in sys.path:
 from resolve import package_sources  # noqa: E402
 from parser import enum_from_name  # noqa: E402
 from trait_bounds import COMPILER_TRAITS  # noqa: E402
+from builtin_types import declares_builtin  # noqa: E402
 
 
 _CACHED_SPAN = rast.Span("<cached>", 0, 0, 0)
@@ -87,7 +88,7 @@ def _rename_uses(node, name: str, new: str, seen: Set[int]) -> None:
     if not hasattr(node, '__dataclass_fields__'):
         return
     if isinstance(node, (rast.NamedType, rast.Ident, rast.StructLit, rast.StructPattern)):
-        if node.name == name:
+        if node.name == name and not getattr(node, 'slice_sugar', False):
             node.name = new
     if isinstance(node, (rast.StructLit, rast.VariantPattern)) and node.qualifier == name:
         node.qualifier = new
@@ -1705,8 +1706,9 @@ class ImportResolver:
 
         Every file of the closure is asked, as each is compiled on its own
         and an import's code is emitted here too (a generic's body).  Where
-        none sees two, the definition this file sees keeps its name; every
-        other is renamed `Name__<file hash>` (_symbol_name's hash) in the
+        none sees two, the definition this file sees keeps its name (a
+        built-in's ritzlib declaration always does: builtin_types.
+        declares_builtin); every other is renamed `Name__<file hash>` (_symbol_name's hash) in the
         items of the files that see it, so one merged module holds both.
         Its methods keep the original type name in their symbol
         (`symbol_type`), which its own object defines; the symbol also
@@ -1733,7 +1735,12 @@ class ImportResolver:
                         f"Conflicting {kind} definition for '{name}': "
                         f"defined in both {seen[0]} and {seen[1]}{where}")
             if rename:
-                own = next((f for f in groups if self._type_sees(source_path, name, files_of[f])), None)
+                # A built-in's ritzlib declaration (`struct Span<T>`) is the
+                # type `[T]` and R36's concrete impls name in every file, so
+                # it keeps its name even where its twin is the one seen.
+                own = next((f for f in groups if declares_builtin(name, f)), None)
+                if own is None:
+                    own = next((f for f in groups if self._type_sees(source_path, name, files_of[f])), None)
                 for f in groups:
                     if f != own:
                         seers = {p for p in self.processed_files

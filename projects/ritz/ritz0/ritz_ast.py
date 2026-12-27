@@ -85,6 +85,9 @@ class NamedType(Type):
     name: str
     # Generic args like Vec<T> or Vec<i32, *u8>
     args: List['Type'] = field(default_factory=list)
+    # Spelled `[T]`: the built-in Span, even in a file that declares a
+    # private `Span` of its own (import_resolver._rename_uses leaves it).
+    slice_sugar: bool = field(default=False, compare=False)
 
     def is_generic_instantiation(self) -> bool:
         return len(self.args) > 0
@@ -147,7 +150,7 @@ def make_slice_type(span: 'Span', inner: Type) -> 'NamedType':
     exactly one type, so a slice works anywhere a `Span<T>` works (including
     as a generic type argument, e.g. `Result<[u8], E>`).
     """
-    return NamedType(span, 'Span', [inner])
+    return NamedType(span, 'Span', [inner], slice_sugar=True)
 
 
 @dataclass

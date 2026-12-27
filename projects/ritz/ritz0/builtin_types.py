@@ -62,6 +62,17 @@ def is_builtin_target(type_name: str) -> bool:
             or type_name in POINTER_TARGETS)
 
 
+def declares_builtin(name: str, path: str) -> bool:
+    """Is `path` the ritzlib module that declares the built-in type `name`
+    (`ritzlib/span.ritz` for `Span`)?  That declaration is the type every
+    file means by the built-in, so it keeps its name beside a private twin
+    (import_resolver._settle_type_twins)."""
+    module = BUILTIN_TYPES.get(name)
+    if module is None:
+        return False
+    return Path(path).as_posix().endswith("/" + module.replace(".", "/") + ".ritz")
+
+
 def in_trait_file(impl: rast.ImplBlock, traits: dict) -> bool:
     """Is `impl` a trait impl in the file that declares its trait?
 

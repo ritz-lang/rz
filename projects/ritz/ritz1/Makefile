@@ -64,6 +64,7 @@ SOURCES = \
 	decl_notes \
 	path_sets \
 	ast_helpers \
+	builtin_types \
 	ast_expr_syntax \
 	ast_type_syntax \
 	const_fault \

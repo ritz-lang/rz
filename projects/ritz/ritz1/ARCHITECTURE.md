@@ -161,6 +161,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | `parser_gen` | Recursive-descent parser. Generated. |
 | `ast` | AST node structs (`Expr`, `Stmt`, `FnDef`, `StructDef`, `Module`, ...) and kind constants. |
 | `ast_helpers` | AST constructors the grammar's actions call, the parser arena, type-alias and array-length folding, and AST queries used everywhere downstream. Hand-written (see below). |
+| `builtin_types` | The built-in types (`Span`, `StrView`, `Option`, `Result`) and the ritzlib module declaring each: `monomorph`'s impl refusals and `type_twins`' kept name read it. |
 | `field_repeat` | A field name declared twice in one struct or struct-style variant, refused at the second (§9.1); the struct and variant actions call it. |
 | `ast_expr_syntax` | The grammar's expression actions: binary chains, casts, postfix, struct literals, numbers, match patterns, and the `TypeRef` the parser builds types into. Split from `ast_helpers` (AGAST #1818), which `pub import`s it. |
 | `ast_type_syntax` | The grammar's type actions: fn-pointer types, type aliases, array-literal lengths, generic instance sites, tuple types. Split from `ast_helpers` (AGAST #1818), which `pub import`s it. |
@@ -546,8 +547,9 @@ empty. A note that belongs to a move goes on that check's own entry.
   one struct, enum, alias or trait name conflict only in a module that sees both
   (`import_vis`; a non-`pub` one is seen only in its own file, #4963; a
   selective import brings in only what it lists), in
-  ritz0's words; otherwise the one the input doesn't see is renamed
-  `Name__<hash>` in the tokens of the files that see it, before they are parsed, its
+  ritz0's words; otherwise the one the input doesn't see (or, beside a
+  built-in's ritzlib declaration such as `struct Span<T>`, the other one:
+  `builtin_types`) is renamed `Name__<hash>` in the tokens of the files that see it, before they are parsed, its
   methods keep their `T_m` symbols, and a bare variant is judged over the
   enums its file sees. A trait and a type of one name are two names, settled
   apart; a file that sees a renamed one beside the other kind is refused.
