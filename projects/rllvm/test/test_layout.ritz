@@ -1,0 +1,93 @@
+# Layout: each type of a module is laid out once, however many
+# instructions ask for its size or a field's offset.
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import rllvm.ir
+import rllvm.layout { Member, member, member_type, size_align }
+import rllvm.opt_fold { canonicalize_geps }
+import rllvm.opt_ir { reserve_pool }
+import rllvm.parse { FailKind, parse_ir }
+
+const GEPS: i64 = 64
+
+const TYPE_A: StrView = "%A = type { i64, i32 }\n"
+const TYPE_B: StrView = "%B = type { %A, i8, [4 x %A] }\n"
+const TYPE_C: StrView = "%C = type { %B, %B, %B }\n"
+const TYPE_P: StrView = "%P = type <{ i8, i64, %A }>\n"
+
+fn nested_types() -> String
+    var ir: String = string_from(TYPE_A)
+    ir.push_str(TYPE_B)
+    ir.push_str(TYPE_C)
+    ir.push_str(TYPE_P)
+    ir
+
+# A function of GEPS constant geps, each stepping into %C's nesting.
+fn nested_geps() -> String
+    var ir: String = nested_types()
+    ir.push_str("define void @f(ptr %p) {\nentry:\n")
+    for i in 0..GEPS
+        ir.push_str("  %g")
+        ir.push_i64(i)
+        ir.push_str(" = getelementptr %C, ptr %p, i64 1, i32 2, i32 2, i64 3, i32 1\n")
+    ir.push_str("  ret void\n}\n")
+    ir
+
+[[test_helper]]
+fn parsed(text: StrView) -> Module
+    match parse_ir(text)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "the module parses"
+            module_new()
+
+[[test]]
+fn test_layout_is_computed_once_per_type_not_per_gep() -> i32
+    let ir: String = nested_geps()
+    var m: Module = parsed(ir.as_view())
+    let after_parse: i64 = m.layouts_computed
+    assert after_parse <= m.types.len, "at most one layout per type"
+    reserve_pool(@&m)
+    assert canonicalize_geps(@&m), "the geps fold to byte offsets"
+    assert m.layouts_computed == after_parse, "folding geps lays out nothing again"
+    0
+
+[[test]]
+fn test_layout_sizes_and_offsets_follow_the_data_layout() -> i32
+    let types: String = nested_types()
+    var m: Module = parsed(types.as_view())
+    var a: i64 = -1
+    var b: i64 = -1
+    var c: i64 = -1
+    var p: i64 = -1
+    for i in 0..m.named.len
+        let n: NamedType = m.named.get(i)
+        if n.name.eq("%A")
+            a = n.body
+        if n.name.eq("%B")
+            b = n.body
+        if n.name.eq("%C")
+            c = n.body
+        if n.name.eq("%P")
+            p = n.body
+    assert size_align(@m, a).size == 16, "%A is i64 then i32, padded to 16"
+    assert size_align(@m, a).align == 8, "%A aligns as i64"
+    let padded: Member = member(@m, b, 2)
+    assert padded.offset == 24, "%B's array is aligned past its i8"
+    let array: i64 = m.resolve(member_type(@m, b, 2))
+    assert m.types.get(array).kind == TypeKind.Array, "%B's third field is its array"
+    assert size_align(@m, b).size == 88, "%B is %A, i8, padding, [4 x %A]"
+    assert size_align(@m, c).size == 264, "%C is three 88-byte %B"
+    let third: Member = member(@m, c, 2)
+    assert third.offset == 176, "%C's third %B"
+    let packed: Member = member(@m, p, 2)
+    assert packed.offset == 9, "a packed struct's fields are not aligned"
+    assert size_align(@m, p).size == 25, "a packed struct is not padded"
+    0
+
+[[test]]
+fn test_layout_refuses_a_struct_that_contains_itself() -> i32
+    match parse_ir("%R = type { i64, %S }\n%S = type { [2 x %R] }\n")
+        Ok(_) => assert false, "a struct holding itself has no size"
+        Err(f) => assert f.kind == FailKind.Malformed, "refused as malformed"
+    0
