@@ -77,6 +77,7 @@ import text_bridge   # no_name / unnamed
 import expr_enum           # resolve_scrutinee_enum, try_payload_name
 import emitter_try_check   # try_carrier_refused_as
 import unreachable_call    # unreachable_call_is: an arm that stops leaves
+import carrier_tags   # carrier_tag
 
 # Phi result tracking during emit_match.
 # We need to collect (value_reg, exit_label) pairs across all non-pass arms
@@ -118,8 +119,7 @@ fn arm_payload_sel(arm: *MatchArm) -> i32
 # prelude spills the scrutinee value into an alloca once).  `enum_name` is
 # the `%Result$.../Option$...` type name used to GEP.  `tag_one` checks for
 # the carrier variant (Ok / Some); false checks for the null variant (Err /
-# None).  ritz0 tag convention: Ok=0 Err=1 Some=0 None=1, so carrier <=>
-# tag==0.
+# None).  The carrier's tag is carrier_tag's.
 # User-enum variant check: load the tag byte and compare against an
 # arbitrary i8 tag value (instead of the tagged-enum 0/1 binary check).
 # Used when the scrutinee's enum is a parser-tracked user enum (Shade,
@@ -144,9 +144,9 @@ fn emit_variant_tag_check(s: @&EmitterState, slot_reg: i32, enum_name: StrView, 
     let tag_reg: i32 = s.next_reg()
     s.emit_load_into("i8", tag_reg, tag_ptr)
     let cmp_reg: i32 = s.next_reg()
-    # carrier (Ok/Some) -> tag == 0; null (Err/None) -> tag != 0
     let pred: StrView = if tag_one then "eq" else "ne"
-    format_into(s, "  %.{cmp_reg} = icmp {pred} i8 %.{tag_reg}, 0\n")
+    let carrier: i32 = carrier_tag(s.sym.mono.pctx, enum_name)
+    format_into(s, "  %.{cmp_reg} = icmp {pred} i8 %.{tag_reg}, {carrier}\n")
     cmp_reg
 
 # Extract the variant payload as an i64 (the common scalar case).  Payload
@@ -184,7 +184,9 @@ fn emit_variant_tag_check_i64(s: @&EmitterState, scrut_reg: i32, tag_one: bool) 
 # as the payload selector (variant_sel) of the binding the arm
 # has selected (arm_select_bind): field pattern_field_sel of that variant.
 fn user_arm_variant(ctx: @&ParseCtx, enum_name: StrView, arm: *MatchArm) -> Option<i32>
-    if user_enum_index(ctx, enum_name).is_none()
+    # An Option / Result instance's selectors are arm_payload_sel's, not
+    # its declaration's variant indices.
+    if is_tagged_enum_type(enum_name) or user_enum_index(ctx, enum_name).is_none()
         return None
     let vi: i32 = enum_variant_index(ctx, enum_name, arm_name(arm))?
     Some(variant_sel(vi, arm.pattern_field_sel))
@@ -348,7 +350,7 @@ fn emit_primitive_ptr_payload_bind(s: @&EmitterState, arm: *MatchArm, slot_reg: 
 # see `%Name` rather than an i64.
 fn emit_struct_payload_bind(s: @&EmitterState, arm: *MatchArm, slot_reg: i32, enum_name: StrView, st_name: StrView)
     # Result / Option: the payload is at offset 0
-    let sel: i32 = user_arm_variant(s.sym.mono.pctx, enum_name, arm).unwrap_or(0)
+    let sel: i32 = user_arm_variant(s.sym.mono.pctx, enum_name, arm).unwrap_or(arm_payload_sel(arm))
     let pay_ptr: i32 = s.emit_payload_ptr(slot_reg, enum_name, sel)
     let val: i32 = s.next_reg()
     emit_struct_load_or_defer(s, TypeKind.Struct, val, st_name, pay_ptr, no_name())
@@ -1283,7 +1285,6 @@ fn emit_pattern_test(s: @&EmitterState, pat: *MatchArm, scrut_reg: i32, scrut_sl
                     Some(user_idx) => cond_reg = emit_variant_tag_check_eq(s, scrut_slot, enum_name, user_idx)
                     None => pass
             if cond_reg == 0 and arm_name(pat).eq("None")
-                # "None": null variant → tag != 0
                 if is_enum_match
                     cond_reg = emit_variant_tag_check(s, scrut_slot, enum_name, false)
                 else
@@ -1900,7 +1901,7 @@ fn match_refuse_arm_names(s: @&EmitterState, arms: *MatchArm, judged: ArmsEnum) 
 
 # --- An arm naming another enum's variant ----------------------
 #
-# `Ok(v)` on an Option read `Ok`'s tag off it, silently: tag 0 is Some's.  A
+# `Ok(v)` on an Option read `Ok`'s tag, 0, off it silently, as one of Option's.  A
 # variant arm, or a qualified `E.V`, must be one the scrutinee's enum declares.
 # A bare name that isn't is a binding, and R12 judges it (match_refuse_arm_names).
 # ritz0's twin is _require_enum_variant; both name the enum as it was declared,

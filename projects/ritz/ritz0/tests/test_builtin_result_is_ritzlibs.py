@@ -24,6 +24,10 @@ So on all three compilers:
 ritz0's synthesized built-in takes its variants from
 name_resolver.BUILTIN_ENUM_VARIANTS, pinned here to ritzlib's declarations,
 so the two cannot drift.
+
+Every tag a compiler builds, tests, unwraps, propagates or drops an Option by
+is the declaration's, built-in or imported.  (The rows ride on the two tests
+above: the ritz0 suite is at its case cap.)
 """
 
 import os
@@ -117,6 +121,104 @@ fn main() -> i32
 MAIN_IMPORTS = "import ritzlib.result\nimport ritzlib.option\n" + ALONE
 
 
+# Each Option operation whose lowering reads or writes a tag, at payload
+# widths that take different paths (i8, u16, f64, a struct, a Drop type).
+SEMANTICS = """\
+struct Pt
+    x: i32
+    y: f64
+
+var g_drops: i64 = 0
+
+struct Tracked
+    id: i64
+
+impl Drop for Tracked
+    fn drop(self: @&Tracked)
+        g_drops += self.id
+
+fn narrow(n: i8) -> Option<i8>
+    if n > 0
+        return Some(n)
+    None
+
+fn halve(o: Option<f64>) -> Option<f64>
+    let v: f64 = o?
+    Some(v / 2.0)
+
+fn point(ok: bool) -> Option<Pt>
+    if ok
+        return Some(Pt { x: 4, y: 1.5 })
+    None
+
+# Drops the Some's Tracked (id 5), and nothing for the None.
+fn hold()
+    let t: Option<Tracked> = Some(Tracked { id: 5 })
+    let n: Option<Tracked> = None
+
+fn main() -> i32
+    match narrow(-3)
+        Some(_) => return 41
+        None => pass
+    match narrow(7)
+        Some(v) =>
+            if v != 7
+                return 42
+        None => return 43
+    match halve(Some(5.0))
+        Some(v) =>
+            if v != 2.5
+                return 44
+        None => return 45
+    if halve(None).is_some()
+        return 46
+    match point(true)
+        Some(p) =>
+            if p.x != 4 or p.y != 1.5
+                return 47
+        None => return 48
+    if not point(false).is_none()
+        return 49
+    let held: Option<u16> = Some(300)
+    if held.unwrap() != 300 or held.unwrap_or(9) != 300
+        return 50
+    let gone: Option<u16> = None
+    if gone.unwrap_or(9) != 9
+        return 51
+    hold()
+    if g_drops != 5
+        return 52
+    3
+"""
+
+# An imported instance's `Some` is its declaration's variant, never its
+# payload selector: the binding keeps its integer type ...
+NARROWED = """\
+import ritzlib.option
+
+fn wide(n: i64) -> Option<i64>
+    Some(n)
+
+fn main() -> i32
+    match wide(300)
+        Some(v) =>
+            let w: i8 = v
+            return w as i32
+        None => pass
+    0
+"""
+
+# ... and a misfit payload names `Some`.
+MISFIT = """\
+import ritzlib.option
+
+fn pick(text: StrView) -> Option<i64>
+    Some(text)
+
+fn main() -> i32
+    0
+"""
+
 def _compile(compiler, work, files):
     """Compile each file to its own `.ll`, as both compilers do (an import's
     fns are only declared); the `.ll` texts, by file."""
@@ -201,6 +303,19 @@ def test_the_instance_is_laid_out_the_same_with_or_without_the_import(
     without = _instances(irs["main.ritz"])
     assert set(without) == set(INSTANCES) and without == with_import, (without, with_import)
     assert _run(compiler, tmp_path, irs) == 107 + 3 + 1 + 50
+    # Every tag-reading operation, built-in and imported.
+    for form, head in (("semantics_builtin", ""), ("semantics_imported", "import ritzlib.option\n\n")):
+        work = tmp_path / form
+        work.mkdir()
+        assert _run(compiler, work, _compile(compiler, work, {"main.ritz": head + SEMANTICS})) == 3, form
+    # An imported Some's payload keeps its type, and a misfit names Some.
+    for row, text, refusal in (
+            ("narrowed", NARROWED, r"main\.ritz:9:13: (error: )?implicit narrowing: `w` is declared `i8`"),
+            ("misfit", MISFIT, r"main\.ritz:4:10: (error: )?`Some`'s payload is `i64`")):
+        work = tmp_path / row
+        work.mkdir()
+        with pytest.raises(AssertionError, match=refusal):
+            _compile(compiler, work, {"main.ritz": text})
 
 
 @pytest.mark.parametrize("name", ["Result", "Option"])
