@@ -43,8 +43,8 @@ GATE = (
     "ritzlib-tests/test_term", "ritzlib-tests/test_tty", "ritzlib-tests/test_datetime",
     "coreutils/test_cp", "coreutils/test_mv", "coreutils/test_rm",
 )
-GATE_APPLETS = ("cat", "echo", "env", "false", "head", "kill", "ln", "mkdir", "sh", "sleep",
-                "true", "wc")
+GATE_APPLETS = ("cat", "cut", "echo", "env", "false", "grep", "head", "kill", "ln", "mkdir",
+                "setsid", "sh", "sleep", "touch", "true", "wc")
 # A line no test prints before the reports it follows and precedes.
 REFERENCE = "linux"
 
@@ -146,16 +146,20 @@ def link(tree, path, to):
     target.symlink_to(to)
 
 
+# The programs the tests run that are not of GNU coreutils.
+APPLETS = ("grep", "kill", "setsid", "sh")
+
+
 def helpers(tree, *packages):
     """The programs the tests run, none the host's own, which may use
     instructions the guest's CPU has not: Alpine's `packages`, GNU coreutils
-    of the oracle's release, and busybox's sh and kill. Each is at /bin and
-    at /usr/bin."""
+    of the oracle's release, and busybox's APPLETS. Each is at /bin and at
+    /usr/bin."""
     subprocess.run(["python3", TOOLS / "alpine_tree.py", "packages", tree, "busybox", "musl",
                     *packages], check=True)
     lx_posix.stage_gnu(tree)
-    link(tree, "bin/sh", "busybox")
-    link(tree, "bin/kill", "busybox")
+    for applet in APPLETS:
+        link(tree, f"bin/{applet}", "busybox")
     for one, other, up in (("bin", "usr/bin", "../.."), ("usr/bin", "bin", "..")):
         for tool in sorted((tree / one).iterdir()):
             if not (tree / other / tool.name).is_symlink() and not (tree / other / tool.name).exists():
