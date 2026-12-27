@@ -190,7 +190,9 @@ def test_gate_coverage_is_documented_where_main_yml_points():
     # deckard-monorepo clones the whole monorepo twice, which runs beside
     # builder-matrix after a merge, not on every train;
     # deckard-monorepo-guest is the same clone on a Harland guest.
-    not_gated = {"release-seed", "read-set-audit", "gitea-push", "builder-fleet", "builder-watch",
+    # ritz0-os builds the OS a second time, with ritz0: release tier only,
+    # so run-gate.sh adds it only to a release-tier gate.
+    not_gated = {"ritz0-os", "release-seed", "read-set-audit", "gitea-push", "builder-fleet", "builder-watch",
                  "builder-packages", "builder-image", "builder-matrix",
                  "deckard-monorepo", "deckard-monorepo-guest"}
     for job, row in rows.items():

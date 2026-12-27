@@ -281,6 +281,10 @@ DEFAULT_JOBS = BOOTSTRAP_JOBS
 RZ_PARITY_JOB = "rz-parity"
 # Every job a room or train gate runs (run-gate.sh's TOOLCHAIN_JOBS).
 GATE_JOBS = ("build-all", "test-all", "tools-tests", RZ_PARITY_JOB, *BOOTSTRAP_JOBS)
+# The gate jobs whose main.yml `if:` carries RELEASE_MARKER: GitHub runs them
+# only in the release tier, and run-gate.sh adds them only to a release-tier
+# gate.  ritz0-os builds the OS a second time, with ritz0.
+RELEASE_JOBS = ("ritz0-os",)
 
 # The directory the toolchain job packs its build into and the jobs that need
 # it seed from (scripts/toolchain-handoff.sh).  CI's is under RUNNER_TEMP,

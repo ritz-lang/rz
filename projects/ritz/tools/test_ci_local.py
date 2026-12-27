@@ -428,7 +428,14 @@ def test_gate_runner_runs_build_all_test_all_and_bootstrap():
     jobs_line = next(line for line in text.splitlines()
                      if line.startswith("TOOLCHAIN_JOBS="))
     jobs = set(re.findall(r"--job ([A-Za-z0-9-]+)", jobs_line))
-    assert compiler_jobs | jobs == set(ci_local.GATE_JOBS), jobs_line
+    # The release-only jobs join only a release-tier gate.
+    release_line = next(line for line in text.splitlines()
+                        if 'TOOLCHAIN_JOBS+=' in line)
+    assert '"$TIER" == release' in release_line, release_line
+    release_jobs = set(re.findall(r"--job ([A-Za-z0-9-]+)", release_line))
+    assert release_jobs == set(ci_local.RELEASE_JOBS), release_line
+    assert not jobs & release_jobs, jobs_line
+    assert compiler_jobs | jobs | release_jobs == set(ci_local.GATE_JOBS), jobs_line
     fetch_line = next(line for line in text.splitlines()
                       if line.strip().startswith('TOOLCHAIN_JOBS="$COMPILER_JOBS"'))
     assert fetch_line, "the publish/scope paths must drop the bootstrap"
@@ -1617,7 +1624,7 @@ RELEASE_SEED_STEP = "Bootstrap from the tree's release seed (no ritz0)"
 
 
 def test_release_only_steps_are_the_seed_checks_and_unit_suite():
-    """The release tier is the train gate plus exactly four steps: every lx
+    """The release tier is the train gate plus the ritz0-os job and exactly four steps: every lx
     stage on SVM under TCG (AGAST #6643; the train gate boots them on VMX and
     SVM's runners in a smaller step), ritz0's full suite (AGAST #5061), the
     ritz0/key seed cross-check (AGAST #5073) and the release-seeded bootstrap
@@ -1629,6 +1636,9 @@ def test_release_only_steps_are_the_seed_checks_and_unit_suite():
         "Cross-check the ritz0-seeded and key-seeded bootstraps",
         RELEASE_SEED_STEP,
         ci_local.PYTEST_STEP,
+        # The ritz0-os job, the OS built a second time.
+        "Install test tools (QEMU, OVMF, GRUB-EFI for the ritz0-built boot)",
+        *ci_local.RITZ0_OS_STEPS,
     ]
 
 
@@ -1653,8 +1663,14 @@ def test_list_marks_release_only_steps(capsys):
     assert f"{cross}  (release)" in out
     assert f"{ci_local.PYTEST_STEP}  (release)" in out
     assert f"{RELEASE_SEED_STEP}  (release)" in out
-    # The three release-only steps are the only `(release)` tags.
-    assert out.count("(release)") == 3
+    # The four release-only steps above (the lx boot's tag names its cost
+    # too) and the ritz0-os job's four are the only steps
+    # tagged release.
+    tagged = [line for line in out.splitlines()
+              if re.search(r"  \((?:.*, )?release(?:, .*)?\)$", line)]
+    for name in ci_local.RITZ0_OS_STEPS:
+        assert any(name in line for line in tagged), name
+    assert len(tagged) == 4 + 4, tagged
 
 
 @pytest.mark.integration
@@ -2944,7 +2960,7 @@ def test_ritz0_os_runs_goliaths_suite_under_ritz0_on_the_sweep_pool():
     """AGAST #7246: #7101's second ritz0 regression failed only goliath's
     suite under ritz0, which no gate step ran.  The step sweeps the OS
     packages (`--all --only`, a pool unit per test file, at the job's
-    share) under ritz0, in the train tier."""
+    share) under ritz0, in the release tier."""
     [step] = [s for s in ci_local.load_steps() if s.name == RITZ0_OS_STEPS[2]]
     assert step.job == "ritz0-os"
     words = shlex.split(step.run.splitlines()[-1])
@@ -2952,7 +2968,30 @@ def test_ritz0_os_runs_goliaths_suite_under_ritz0_on_the_sweep_pool():
     assert words[words.index("--compiler") + 1] == "ritz0", words
     assert "goliath" in words[words.index("--only") + 1].split(","), words
     assert '"${RZ_GATE_JOBS:-$(nproc)}"' in step.run and "--jobs-file" in step.run
-    assert not ci_local.is_release_only(step), step.if_
+
+
+@pytest.mark.unit
+def test_the_ritz0_os_build_is_release_only():
+    """A train gate and a push to main build no ritz0 OS image.
+    The ritz0-os job's `if:` spares main's push the runner, and every step
+    that builds, boots or tests the ritz0 image carries the release marker
+    ci_local reads, so `--tier train` (and spec) skips it and `--tier
+    release` runs it."""
+    spec = yaml.safe_load(ci_local.WORKFLOW.read_text())
+    release_jobs = sorted(name for name, job in spec["jobs"].items()
+                          if ci_local.RELEASE_MARKER in str(job.get("if", "")))
+    assert release_jobs == sorted(ci_local.RELEASE_JOBS), release_jobs
+    assert "release-seed" not in release_jobs
+    ritz0_steps = [s for s in ci_local.load_steps()
+                   if s.job == "ritz0-os"
+                   and ("build_os.sh ritz0" in s.run or "COMPILER=ritz0 " in s.run
+                        or "--compiler ritz0" in s.run)]
+    assert {s.name for s in ritz0_steps} == set(RITZ0_OS_STEPS), ritz0_steps
+    for s in ritz0_steps:
+        assert s.job in ci_local.RELEASE_JOBS, s
+        assert ci_local.is_release_only(s), (s.name, s.if_)
+        assert ci_local.tier_skips(s, "train") and ci_local.tier_skips(s, "spec"), s.name
+        assert not ci_local.tier_skips(s, "release"), s.name
 
 
 @pytest.mark.unit
