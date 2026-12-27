@@ -40,6 +40,7 @@ import lib.args {
     read_arg_count, read_bind, read_bind_count, read_nic, read_cwd, read_env,
     read_env_count, read_launch_path, read_root, read_user, ENV_CAP,
 }
+import lib.filekey { FileKey }
 import lib.fd {
     ClosePlan, DupResult, FdChunks, FdFail, FdKind, FdSlot, FdTable, HostRefs, SyncPlan,
     access_of_flags, FD_CAP, FD_CHUNK,
@@ -1070,13 +1071,16 @@ fn apply_close(plan: ClosePlan) -> Closed
             wake_retry()
             Closed { rc: 0, last: read_last and write_last }
 
-# Close slot `slot` as `plan` says, ending its epoll watches if it was the
-# file's last descriptor. The close's result.
-fn close_slot(slot: i64, plan: ClosePlan) -> i64
+# Close slot `slot` of the descriptor table `owner` holds as `plan` says,
+# ending every epoll watch on its file if it was the file's last
+# descriptor, in whichever table and at whichever number each was added.
+# The close's result.
+fn close_slot(owner: i64, slot: i64, plan: ClosePlan) -> i64
     g_flock.clear(slot)
+    let file: FileKey = plan.file(owner, slot)
     let done: Closed = apply_close(plan)
     if done.last
-        g_epolls.forget(slot)
+        g_epolls.forget(file)
     done.rc
 
 const SPLICE_F_NONBLOCK: u64 = 2
@@ -2325,7 +2329,7 @@ fn linux_close(fd: u64) -> i64
     match g_fds.close(slot)
         Ok(plan) =>
             drop_file_locks(file)
-            close_slot(slot, plan)
+            close_slot(files_owner(g_cur), slot, plan)
         Err(_) => EBADF
 
 # Where /proc's listing puts its processes, past its fixed entries: pid P
@@ -5311,7 +5315,7 @@ fn linux_dup2(from: u64, to: u64) -> i64
                 DupResult.Replaced(plan) =>
                     drop_file_locks(replaced)
                     hold_host_of(src)
-                    let closed: i64 = close_slot(dest, plan)
+                    let closed: i64 = close_slot(files_owner(g_cur), dest, plan)
                     if closed < 0
                         return closed
                     hold_fd_pipes(g_fds, src)
@@ -6633,7 +6637,7 @@ fn close_dead_files(slot: i64)
         let table: @&FdTable = @&g_tasks[owner].fds
         match table.close(fd as i64)
             Ok(plan) =>
-                let _closed: i64 = close_slot(fd, plan)
+                let _closed: i64 = close_slot(owner, fd, plan)
             Err(_) => pass
 
 fn kill_task(slot: i64, sig: i64)
@@ -9378,12 +9382,12 @@ fn linux_epoll_ctl(epfd: u64, op: u64, fd: u64, event_va: u64) -> i64
         Ok(n) => n
         Err(e) => return e
     let target: i64 = fd_slot(fd)
-    match g_fds.kind_of(target)
-        FdKind.Empty => return EBADF
-        FdKind.Stdio | FdKind.Host | FdKind.Synth | FdKind.Pipe | FdKind.Socket | FdKind.Object | FdKind.Epoll => pass
+    let file: FileKey = match g_fds.file_of(target, files_owner(g_cur))
+        Some(key) => key
+        None => return EBADF
     if fd == epfd
         return EINVAL
-    var watch: Watch = Watch { fd: target, events: 0, data: 0 }
+    var watch: Watch = Watch { file: file, fd: target, events: 0, data: 0 }
     if op != EPOLL_CTL_DEL
         var raw: [12]u8 = [0; 12]
         let got: i64 = copy_from_user(event_va, @raw, EPOLL_EVENT_BYTES)
@@ -9394,6 +9398,15 @@ fn linux_epoll_ctl(epfd: u64, op: u64, fd: u64, event_va: u64) -> i64
     match g_epolls.control(ep, op, watch)
         Ok(_) => 0
         Err(e) => e.errno()
+
+# Whether the caller's descriptor at `watch`'s number still names the file
+# it watches: epoll_wait polls a watch through it. A watch whose number was
+# closed, or now names another file or another process's, is polled by no
+# one until its file's last close ends it.
+fn names_its_file(watch: Watch) -> bool
+    match g_fds.file_of(watch.fd, files_owner(g_cur))
+        Some(file) => file.same(watch.file)
+        None => false
 
 # Ready watches of instance `epfd` into the caller's epoll_event array, at
 # most `max` of them. With none ready a negative `timeout_ms` retries the
@@ -9409,7 +9422,7 @@ fn linux_epoll_wait(epfd: u64, events_va: u64, max_u: u64, timeout_ms: i64) -> i
     for w in 0..EPOLL_WATCH
         match g_epolls.watch_at(ep, w)
             Some(watch) =>
-                if n < POLL_MAX
+                if n < POLL_MAX and names_its_file(watch)
                     let at: i64 = n * POLL_FD
                     let events: u32 = watch.poll_events()
                     put_i32(@g_pfds, at, watch.fd)
@@ -9443,7 +9456,7 @@ fn linux_epoll_wait(epfd: u64, events_va: u64, max_u: u64, timeout_ms: i64) -> i
                     let wrote: i64 = copy_to_user_at(events_va + off, @raw, 0, EPOLL_EVENT_BYTES)
                     if wrote < 0
                         return wrote
-                    g_epolls.reported(ep, watch.fd)
+                    g_epolls.reported(ep, g_epoll_at[k])
                     out += 1
                 None => pass
     if out == 0 and poll_idle(n, timeout_ms, looked.unwatched)
