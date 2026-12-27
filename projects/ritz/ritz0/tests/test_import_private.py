@@ -241,7 +241,7 @@ def _compile(compiler, tmp_path, b_pub, main_src):
                               text=True, timeout=120, check=False)
     errors = []
     for line in proc.stderr.splitlines():
-        for prefix in ("Error: ", "Compiler error: ", "error: "):
+        for prefix in ("Error: ", "Compiler error: ", "Name error: ", "error: "):
             line = line.removeprefix(prefix)
         if line.startswith("main.ritz:"):
             errors.append(line.replace(": error: ", ": ", 1))
