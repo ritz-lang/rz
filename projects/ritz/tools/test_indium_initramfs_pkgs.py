@@ -445,7 +445,7 @@ def _builder_table() -> set[str]:
             for p in re.findall(r"`(/bin/[\w.-]+)`", cell)}
 
 
-def test_the_builder_image_holds_every_program_its_boot_runs(plan):
+def _the_builder_image_holds_every_program_its_boot_runs(plan):
     full = set(plan.by_path())
     needs = _needed_paths(full)
     for tool in ("/bin/ritz1", "/bin/rllvm", "/bin/rld", "/bin/svcd", "/bin/login",
@@ -456,7 +456,7 @@ def test_the_builder_image_holds_every_program_its_boot_runs(plan):
                          f"builder image runs it: {missing}")
 
 
-def test_the_builder_table_names_exactly_the_base_tier(plan):
+def _the_builder_table_names_exactly_the_base_tier(plan):
     """The table says why each base program is there; a program in one and
     not the other is drift."""
     base, table = _base_paths(plan), _builder_table()
@@ -464,13 +464,27 @@ def test_the_builder_table_names_exactly_the_base_tier(plan):
     assert not table - base, f"in {BUILDER_SECTION}, not base tier: {sorted(table - base)}"
 
 
-def test_the_builder_image_has_the_named_toolchain(plan):
+def _the_builder_image_has_the_named_toolchain(plan):
     """The toolchain a person develops with on the guest, and the editor."""
     base = _base_paths(plan)
     for tool in ("/bin/rz", "/bin/ritz1", "/bin/rllvm", "/bin/razm", "/bin/rld",
                  "/bin/rzsh", "/bin/deckard", "/bin/init"):
         assert tool in base, f"{tool} is not in the base tier"
     assert not any(p.startswith("/test/") for p in base)
+
+
+BUILDER_ROWS = (
+    _the_builder_image_holds_every_program_its_boot_runs,
+    _the_builder_table_names_exactly_the_base_tier,
+    _the_builder_image_has_the_named_toolchain,
+)
+
+
+def test_the_builder_image_is_the_base_tier_and_holds_what_it_runs(plan):
+    """The real tree's base tier against what the builder boot runs and what
+    DISTRIBUTION.md 5.5 names, as table rows (AGAST #7353, docs/TESTING.md)."""
+    assert_rows(lambda body: body(plan),
+                [(f"test{body.__name__}", (body,)) for body in BUILDER_ROWS])
 
 
 # --- the planner, against a fake workspace -----------------------------------
@@ -487,12 +501,17 @@ def _harland_bin(name: str, extra: str = "") -> str:
 
 @pytest.fixture
 def ws(tmp_path):
+    return _workspace(tmp_path)
+
+
+def _workspace(tmp_path: Path) -> dict:
     """A workspace with the real planner and two packages: `plain` (one
     Harland bin) and `ed` (excluded from the sweep, pinned to
     ritz1, a Linux and a Harland bin). Its fake rz writes each
     Harland bin's ELF with a manifest naming its --compiler (ed's:
     $ED_COMPILER when set); its fake ritz1 build fails when $RITZ1_FAILS is
-    set. The share is one job, so packages build one at a time."""
+    set. The share is one job, so packages build one at a time. A table
+    test's rows each take their own, in a directory of their own."""
     root = tmp_path / "repo"
     tools = root / "projects" / "indium" / "tools"
     tools.mkdir(parents=True)
@@ -643,7 +662,7 @@ def _tiered(w) -> None:
               + _harland_bin("ed.harland"))
 
 
-def test_tier_base_plans_only_the_base_bins(ws):
+def _tier_base_plans_only_the_base_bins(ws):
     _tiered(ws)
     r = run(ws, "plan", "--tier", "base")
     assert r.returncode == 0, r.stdout + r.stderr
@@ -655,7 +674,7 @@ def test_tier_base_plans_only_the_base_bins(ws):
     assert r.stdout.splitlines() == ["ed", "plain"]
 
 
-def test_tier_base_stage_builds_and_stages_only_the_base_bins(ws):
+def _tier_base_stage_builds_and_stages_only_the_base_bins(ws):
     """A package whose Harland bins are all base builds by its system; one
     with others names its base bins, so nothing else compiles."""
     _tiered(ws)
@@ -668,7 +687,7 @@ def test_tier_base_stage_builds_and_stages_only_the_base_bins(ws):
                                  "tool.elf", "tool.elf.manifest.json"]
 
 
-def test_tier_base_stage_builds_a_with_package_whole_beside_the_base(ws):
+def _tier_base_stage_builds_a_with_package_whole_beside_the_base(ws):
     _tiered(ws)
     write_pkg(ws, "kern", '[[bin]]\nname = "kern"\n')
     r = stage(ws, "--tier", "base", "--with", "kern")
@@ -677,7 +696,7 @@ def test_tier_base_stage_builds_a_with_package_whole_beside_the_base(ws):
     assert "kern.elf" not in staged(ws["bin"])
 
 
-def test_a_with_package_builds_only_the_bins_it_names(ws):
+def _a_with_package_builds_only_the_bins_it_names(ws):
     write_pkg(ws, "kern", '[[bin]]\nname = "k"\n[[bin]]\nname = "k2"\n[[bin]]\nname = "k3"\n')
     r = run(ws, "stage", "--build-only", "--with", "kern:k2,k3")
     assert r.returncode == 0, r.stdout + r.stderr
@@ -686,11 +705,30 @@ def test_a_with_package_builds_only_the_bins_it_names(ws):
         assert run(ws, "stage", "--build-only", "--with", bad).returncode == 2, bad
 
 
-def test_tier_takes_only_base(ws):
+def _tier_takes_only_base(ws):
     _tiered(ws)
     for args in (("plan", "--tier", "full"), ("plan", "--tier"), ("packages", "--tier", "x")):
         r = run(ws, *args)
         assert r.returncode == 2, (args, r.stdout + r.stderr)
+
+
+TIER_ROWS = (
+    _tier_base_plans_only_the_base_bins,
+    _tier_base_stage_builds_and_stages_only_the_base_bins,
+    _tier_base_stage_builds_a_with_package_whole_beside_the_base,
+    _a_with_package_builds_only_the_bins_it_names,
+    _tier_takes_only_base,
+)
+
+
+def test_tier_base_and_with_pick_what_builds_and_stages(tmp_path):
+    """--tier base and --with, as table rows (AGAST #7353, docs/TESTING.md):
+    each row is one old test, named as it was, on a workspace of its own."""
+    def row(body):
+        name = body.__name__.lstrip("_")
+        body(_workspace(tmp_path / name))
+
+    assert_rows(row, [(f"test{body.__name__}", (body,)) for body in TIER_ROWS])
 
 
 def test_stage_builds_a_pinned_package_with_ritz1_on_this_host(ws):
