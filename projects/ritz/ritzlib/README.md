@@ -147,6 +147,7 @@ pub fn main() -> i32
 | `job.ritz` | `ritzlib.job` | jobs: nested groups of processes (Harland) |
 | `json.ritz` | `ritzlib.json` | JSON parser and writer: json_parse(StrView) -> Result<Json, JsonError> |
 | `keyflags.ritz` | `ritzlib.keyflags` | The kitty keyboard protocol's flags and key transitions |
+| `linux/keeper.ritz` | `ritzlib.linux.keeper` | the process that ends a program's whole tree with it |
 | `linux/range_lock.ritz` | `ritzlib.linux.range_lock` | byte-range locks an open file holds |
 | `literal_search.ritz` | `ritzlib.literal_search` | LiteralSearch: a compiled byte substring search |
 | `ls.ritz` | `ritzlib.ls` | a POSIX-style `ls`: listing and formatting |

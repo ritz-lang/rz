@@ -21,6 +21,7 @@
 #   cmd.batch()                           homed off the BSP (Harland); nothing on Linux
 #   cmd.service()                         ahead of unmarked processes (Harland)
 #   cmd.own_group(); child.stop_group()   the child's group, and what it started, killed (Linux)
+#   cmd.own_tree()                        what it started ends with it, and with the caller
 #   end_group(pid)                        the group pid leads, ended by its pid
 #   Command.new(path)                     argv[0] is path
 #   cmd.arg(text)                         one more argument, copied
@@ -39,6 +40,7 @@ import ritzlib.span
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option
 import ritzlib.os.pid { process_id }
+import ritzlib.process { ForkResult, fork, wait_pid }
 import ritzlib.result
 import ritzlib.command
 import ritzlib.errno { Errno }
@@ -75,7 +77,7 @@ fn exit_of(child: @&Child) -> i32
 fn started(r: Result<Child, Errno>) -> Child
     match r
         Ok(c) => c
-        Err(_) => Child { pid: -1, waited: true, grouped: false, watch: ExitWatch.Unasked }
+        Err(_) => Child { pid: -1, waited: true, reach: StopReach.Process, watch: ExitWatch.Unasked }
 
 fn spawn_errno(r: Result<Child, Errno>) -> i32
     match r
@@ -990,4 +992,176 @@ fn test_exited_by_gives_the_code_of_a_child_that_exits_in_time() -> i32
             assert false, "it exited long before the deadline"
         Failed(_) =>
             assert false, "the wait itself works"
+    0
+
+# ----------------------------------------------------------------------------
+# own_tree: what a child starts ends with it, and with the caller
+# ----------------------------------------------------------------------------
+
+# A shell that starts a sleep in a session of its own, which no process
+# group of the shell's holds, says its pid, and waits.
+const DAEMON_SCRIPT: StrView = "setsid sh -c 'echo $$; exec sleep 30' & wait"
+
+fn tree_shell(script: StrView) -> Command
+    var cmd: Command = Command.new("/bin/sh")
+    cmd.arg("-c")
+    cmd.arg(script)
+    cmd
+
+# Kill a process a test started and expects still to run.
+[[test_helper]]
+fn clean_up(pid: i32)
+    assert pid > 1, "a process this test started"
+    match end_process(pid)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "it still runs, and is ended"
+
+[[test]]
+fn test_stopping_an_own_tree_child_ends_a_daemon_it_started() -> i32
+    var cmd: Command = tree_shell(DAEMON_SCRIPT)
+    cmd.own_tree()
+    var out: Pipe = new_pipe()
+    cmd.stdout_to(@out.write)
+    var child: Child = started(cmd.spawn())
+    out.write.close()
+    let daemon: i32 = grandchild_of(@&out)
+    out.read.close()
+    assert daemon > 0, "the daemon said its pid"
+    child.stop_group()
+    assert not is_running(daemon), "the tree has ended once the stop returns"
+    assert try_of(@&child) == -1000 - 10, "and the child is collected"
+    0
+
+fn is_running(pid: i32) -> bool
+    not gone(pid, 1)
+
+[[test]]
+fn test_kill_of_an_own_tree_child_ends_its_tree_and_waits_as_137() -> i32
+    var cmd: Command = tree_shell(DAEMON_SCRIPT)
+    cmd.own_tree()
+    var out: Pipe = new_pipe()
+    cmd.stdout_to(@out.write)
+    var child: Child = started(cmd.spawn())
+    out.write.close()
+    let daemon: i32 = grandchild_of(@&out)
+    out.read.close()
+    assert daemon > 0, "the daemon said its pid"
+    assert child.kill().is_ok(), "the child is told"
+    assert exit_of(@&child) == 137, "a killed child's code"
+    assert not is_running(daemon), "the daemon went first"
+    0
+
+[[test]]
+fn test_an_own_tree_child_exits_with_its_programs_code() -> i32
+    var plain: Command = tree_shell("exit 7")
+    plain.own_tree()
+    var child: Child = started(plain.spawn())
+    assert exit_of(@&child) == 7, "its exit code"
+    var signalled: Command = tree_shell("kill -TERM $$")
+    signalled.own_tree()
+    var ended: Child = started(signalled.spawn())
+    assert exit_of(@&ended) == 143, "128 + the signal that ended it"
+    0
+
+[[test]]
+fn test_an_own_tree_child_that_exits_by_itself_leaves_what_it_started() -> i32
+    var cmd: Command = tree_shell("sleep 30 >/dev/null & echo $!")
+    cmd.own_tree()
+    var out: Pipe = new_pipe()
+    cmd.stdout_to(@out.write)
+    var child: Child = started(cmd.spawn())
+    out.write.close()
+    let left: i32 = grandchild_of(@&out)
+    out.read.close()
+    assert exit_of(@&child) == 0, "the shell is done"
+    assert not gone(left, 10), "its background job is not"
+    clean_up(left)
+    0
+
+# A killed program leaves nothing, whoever killed it.
+[[test]]
+fn test_an_own_tree_child_killed_from_outside_leaves_nothing() -> i32
+    var cmd: Command = tree_shell("setsid sh -c 'echo $$; exec sleep 30' & read -r _; kill -KILL $$")
+    cmd.own_tree()
+    var inp: Pipe = new_pipe()
+    var out: Pipe = new_pipe()
+    cmd.stdin_from(@inp.read)
+    cmd.stdout_to(@out.write)
+    var child: Child = started(cmd.spawn())
+    inp.read.close()
+    out.write.close()
+    let daemon: i32 = grandchild_of(@&out)
+    out.read.close()
+    assert daemon > 0, "the daemon said its pid"
+    assert inp.write.write_str("\n").is_ok(), "the shell is told to go on"
+    inp.write.close()
+    assert exit_of(@&child) == 137, "SIGKILL ended it"
+    assert not is_running(daemon), "and its daemon with it"
+    0
+
+# Fork a caller that starts DAEMON_SCRIPT with own_tree and sleeps: its pid.
+[[test_helper]]
+fn forked_caller(out: @Pipe) -> i32
+    match fork()
+        Ok(side) =>
+            match side
+                Child =>
+                    var cmd: Command = tree_shell(DAEMON_SCRIPT)
+                    cmd.own_tree()
+                    cmd.stdout_to(@out.write)
+                    let _: Child = started(cmd.spawn())
+                    sleep_ms(30000)
+                    sys_exit(0)
+                Parent(pid) => return pid
+        Err(_) => pass
+    assert false, "the caller forked"
+    -1
+
+[[test]]
+fn test_an_own_tree_ends_when_its_caller_is_killed() -> i32
+    var out: Pipe = new_pipe()
+    let caller: i32 = forked_caller(@out)
+    out.write.close()
+    let daemon: i32 = grandchild_of(@&out)
+    out.read.close()
+    assert daemon > 0, "the daemon said its pid"
+    assert end_process(caller).is_ok(), "the caller alone is killed"
+    assert wait_pid(caller).is_ok(), "and collected"
+    assert gone(daemon, 500), "nothing it ran is left"
+    0
+
+# What `script` prints when run as it is, and with own_tree.
+fn printed(script: StrView, tree: bool) -> String
+    var cmd: Command = tree_shell(script)
+    if tree
+        cmd.own_tree()
+    run_capturing(@&cmd).out
+
+[[test]]
+fn test_an_own_tree_child_keeps_its_callers_group_and_signal_mask() -> i32
+    let group: StrView = "cut -d' ' -f5 /proc/$$/stat"
+    let plain_group: String = printed(group, false)
+    assert plain_group.len() > 1, "a group is printed"
+    assert printed(group, true).eq(plain_group.as_view()), "a kill of the caller's group reaches it"
+    let mask: StrView = "exec grep SigBlk /proc/self/status"
+    let plain_mask: String = printed(mask, false)
+    assert plain_mask.len() > 1, "a mask is printed"
+    assert printed(mask, true).eq(plain_mask.as_view()), "SIGTERM is not blocked in it"
+    0
+
+[[test]]
+fn test_an_own_tree_childs_closed_stdout_is_the_end_of_file() -> i32
+    var cmd: Command = tree_shell("exec >/dev/null; exec sleep 30")
+    cmd.own_tree()
+    var out: Pipe = new_pipe()
+    cmd.stdout_to(@out.write)
+    var child: Child = started(cmd.spawn())
+    out.write.close()
+    let begun: Instant = Instant.now()
+    let text: String = drain(@out.read)
+    out.read.close()
+    assert text.len() == 0, "nothing was written"
+    assert begun.elapsed().as_secs() < 20, "nobody else holds the write end"
+    child.stop()
     0

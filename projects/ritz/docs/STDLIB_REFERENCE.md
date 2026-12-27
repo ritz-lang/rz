@@ -937,6 +937,19 @@ from `mapping` so a program that maps only anonymous memory imports no
 | `m.len()` | `fn() -> i64` | How many bytes are mapped |
 | `m.release(start, end)` | `fn(start: i64, end: i64) -> Result<(), Errno>` | Give back the resident pages of bytes `[start, end)` (`madvise(MADV_DONTNEED)`, whole pages only, the range clamped to the mapping): they read the same and come back from the file when next touched. For a large file read once, so it does not stay resident. A no-op on Harland, whose mapping is a private copy |
 
+#### linux.keeper
+
+**Module**: `ritzlib.linux.keeper`
+
+`import ritzlib.linux.keeper`: the process `Command.own_tree` runs a program
+under on Linux. Programs use `own_tree`; only `ritzlib.command` calls this.
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `can_keep` | `fn() -> bool` | Whether the kernel lists a process's children (`/proc/thread-self/children`), which a keeper needs |
+| `fork_under_keeper` | `fn(starter: i32)` | In a process `starter` just forked: returns in a child of it, which goes on to exec the program, while the process itself becomes the keeper and never returns |
+| `wait_exit_code` | `fn(status: i32) -> i32` | The exit code in a wait4(2) status: the program's own, or 128 + n for signal n |
+
 #### linux.range_lock
 
 **Module**: `ritzlib.linux.range_lock`
@@ -6321,6 +6334,7 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | `trace` | `fn(self: @&Command)` | Start the child under Harland's debug stub (`spawn_traced`): it stops before its first instruction for the debugger on COM2 (`projects/rdb/DESIGN.md`). Harland only: Linux's `spawn` is `Err(NoSys)` once traced; Harland's is `Err(Again)` while another program is traced |
 | `controlling_terminal` | `fn(self: @&Command)` | Start the child in a session of its own with its stdin, which must be a terminal (a pty's slave), as its controlling terminal, so it gets the terminal's signals (SIGWINCH, Ctrl-C). A stdin that is not a terminal makes the child exit 127. Linux only: Harland's `spawn` is `Err(NoSys)` with it set |
 | `own_group` | `fn(self: @&Command)` | Start the child as the leader of a group of its own, so `stop_group` kills what it starts with it. Linux calls setpgid(2) in the forked child. Harland's spawn makes a group with the child (`SPAWN_GROUP`): everything it starts stays in it, even after the child is collected, and it lends no authority (the child's rights are its parent's job's). `spawn` is `Err(Again)` when the kernel has no group to spare; the child never starts ungrouped |
+| `own_tree` | `fn(self: @&Command)` | Start the child so that nothing it starts outlives a stop of it (`kill`, `stop`, `stop_group`) or the caller: for a tool a program runs for someone else. Harland: `own_group`, whose groups nest. Linux's process groups don't: `own_group` puts the child out of reach of a kill of the caller's group, and a daemon leaves it with setsid(2). So there the child stays in the caller's group, under a keeper process (`ritzlib.linux.keeper`) that ends the whole tree, daemons included, when the child is stopped or the thread that spawned it ends, SIGKILL included. `pid()` is the keeper's, which exits with the child's code. A child that exits by itself leaves what it started running. A keeper that can't be set up (Linux before 5.9) exits 127, the program not run; `spawn` is `Err(NoSys)` on a kernel that lists no process's children (`CONFIG_PROC_CHILDREN`) |
 | `spawn` | `fn(self: @Command) -> Result<Child, Errno>` | Start it: `Err(NoEnt)`, `Err(Acces)` for a program that can't run or a directory, a symlink to one included (Linux checks before forking), `Err(BadF)` for a closed stream fd, `Err(NoMem)` when an `arg` copy was not kept |
 | `spawn_held` | `fn(self: @Command) -> Result<HeldChild, Errno>` | Make the child and hold it before its first instruction, so a tracer (`ritzlib.trace`) can attach first. `Err(Inval)` with `trace()` set, otherwise `spawn`'s errors. Harland only: `Err(NoSys)` on Linux |
 | `pid` | `fn(self: @HeldChild) -> i32` | The held child's process id |
@@ -6332,9 +6346,9 @@ close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
 | `exited` | `fn(self: @&Child) -> Option<Result<i32, Errno>>` | `wait` as a poll source ([async.runtime](#asyncruntime)): `await child.exited()` is Pending while the child runs, then gives what `wait` gives. The exit itself wakes the awaiting task where it is an fd (`poll_exited`); elsewhere the task looks again every few milliseconds. The program's other tasks run meanwhile |
 | `poll_exited` | `fn(self: @&Child) -> Option<PollFd>` | What to give `poll` or `any_ready` to learn of the exit beside other fds: readable from the exit on, until the child is collected (`try_wait`). `None` where a child's exit is no fd (Harland, Linux before 5.3) and once it is collected |
 | `exited_by` | `fn(self: @&Child, deadline: Instant) -> Option<Result<Option<i32>, Errno>>` | `exited` with a time limit, as `try_wait` answers: `Ok(Some(code))` once it has exited, `Ok(None)` once `deadline` has passed first (the child still runs, nothing is collected) |
-| `kill` | `fn(self: @Child) -> Result<(), Errno>` | Stop it (SIGKILL; Harland's kill, 92): `wait` then collects 137. `Err(Srch)` once it is collected |
+| `kill` | `fn(self: @Child) -> Result<(), Errno>` | Stop it (SIGKILL; Harland's kill, 92): `wait` then collects 137. `Err(Srch)` once it is collected. With `own_tree`, all it started ends too |
 | `stop` | `fn(self: @&Child)` | Kill it and collect it, whatever its state: for giving up on a child |
-| `stop_group` | `fn(self: @&Child)` | Kill its group, then `stop` it: with `own_group`, whatever it started dies too. Linux: SIGKILL to the process group, while the child is not collected (a reused pid is never signalled). Harland: `GroupKill` (0x212), also after the child is collected (pids are never reused), returning once all of it has exited. Without `own_group`, `stop` |
+| `stop_group` | `fn(self: @&Child)` | Kill its group, then `stop` it: with `own_group`, whatever it started dies too. Linux: SIGKILL to the process group, while the child is not collected (a reused pid is never signalled). Harland: `GroupKill` (0x212), also after the child is collected (pids are never reused), returning once all of it has exited. With `own_tree` on Linux, `stop`, which returns once the tree has ended. Without either, `stop` |
 
 A bounded run polls the pipes and `try_wait` until a deadline, then `kill`s
 and `wait`s: ritz-lsp's ritz1 check, on both targets. One with no pipes to

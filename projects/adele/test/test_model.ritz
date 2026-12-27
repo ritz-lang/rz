@@ -1,17 +1,21 @@
 # How adele starts Steven: its argv, its working directory, and why it
 # did not start.
 import ritzlib.errno { Errno }
-import ritzlib.fs { is_file }
+import ritzlib.fs {
+    is_dir, is_file, mkdir_all, path_join, read_file, remove_dir_all, write_file,
+}
 import ritzlib.option { Option }
 import ritzlib.path { path_absolute }
 import ritzlib.span { Span, span_empty }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import ritzlib.time { sleep_ms }
 
 import lib.error { RunError }
 import lib.model {
-    Model, RoomTools, StevenOptions, absolute_binary, model_choice, model_read, model_report,
-    model_start, steven_binary, workspace_dir,
+    Model, RoomTools, StevenOptions, absolute_binary, model_choice, model_read,
+    model_report, model_start, model_write, steven_binary, workspace_dir,
 }
 
 # The absolute path of the fixture `tools/<name>`: the child starts
@@ -194,4 +198,83 @@ fn test_the_report_of_a_steven_still_exiting_names_its_status() -> i32
     let report: String = model_report(@&model)
     assert report.as_view().starts_with("steven exited with status 3:"), "its exit status"
     assert report.as_view().contains("cannot read the account file"), "its last words"
+    0
+
+# Steven's scripted reply: a Bash call that starts three programs, each
+# writing its pid to the file it is named for: a pipeline's two ends, and
+# one in a session of its own, out of reach of Steven's process group.
+const TREE_REPLY: StrView = "[\"{\\\"content\\\":[{\\\"type\\\":\\\"tool_use\\\",\\\"id\\\":\\\"toolu_1\\\",\\\"name\\\":\\\"Bash\\\",\\\"input\\\":{\\\"command\\\":\\\"setsid sh -c 'echo $$ > apart; exec sleep 60' & sh -c 'echo $$ > first; exec sleep 60' | sh -c 'echo $$ > second; exec cat'\\\"}}],\\\"stop_reason\\\":\\\"tool_use\\\"}\"]"
+const TREE_FILES: [3]StrView = ["apart", "first", "second"]
+const ALLOW_BASH: StrView = "{\"permissions\":{\"allow\":[\"Bash\"]}}"
+const GO: StrView = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"go\"}}\n"
+
+const LOOKS: i64 = 1000
+const LOOK_MS: i64 = 10
+
+# The steven the package's test builds, by its absolute path.
+[[test_helper]]
+fn built_steven() -> String
+    let near: StrView = "../steven/build/debug/steven"
+    let rel: StrView = if is_file(near) then near else "projects/steven/build/debug/steven"
+    match path_absolute(rel)
+        Ok(path) => path
+        Err(_) =>
+            assert false, "the built steven has an absolute path"
+            string_new()
+
+[[test_helper]]
+fn put(dir: StrView, name: StrView, text: StrView) -> String
+    let path: String = path_join(dir, name)
+    assert write_file(path.as_view(), text).is_ok(), "the file is writable"
+    path
+
+# The pid the program `name` of TREE_REPLY wrote in `dir`, once it has.
+fn pid_in(dir: StrView, name: StrView) -> Option<i64>
+    let path: String = path_join(dir, name)
+    match read_file(path.as_view())
+        Ok(line) => if line.as_view().ends_with("\n") then line.as_view().trim().parse_i64() else None
+        Err(_) => None
+
+# Start a Steven in `dir`, wait until its Bash call has started every
+# program of TREE_REPLY, and stop it there, as adele stops a hung one.
+[[test_helper]]
+fn stop_steven_mid_tool(dir: StrView)
+    let bin: String = built_steven()
+    let replies: String = put(dir, "replies.json", TREE_REPLY)
+    let _: String = put(dir, "settings.json", ALLOW_BASH)
+    var workspace: String = string_new()
+    format_into(@&workspace, "STEVEN_WORKSPACE={dir}")
+    var config: String = string_new()
+    format_into(@&config, "STEVEN_CONFIG_DIR={dir}")
+    let env: []StrView = ["PATH=/usr/bin:/bin", workspace.as_view(), config.as_view()]
+    let opts: StevenOptions = options("opus", dir, Some(replies.as_view()))
+    var model: Model = match model_start(bin.as_view(), @opts, None, @env)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "steven started"
+            return
+    assert model_write(@&model, GO).is_ok(), "steven takes the turn"
+    for name in TREE_FILES
+        var looks: i64 = 0
+        while pid_in(dir, name).is_none()
+            looks += 1
+            assert looks < LOOKS, "each program of the tool starts"
+            sleep_ms(LOOK_MS)
+
+[[test]]
+fn test_a_steven_stopped_mid_tool_leaves_nothing_running() -> i32
+    let dir: String = sandbox_path("adele", "midtool")
+    defer remove_dir_all(dir.as_view())
+    assert mkdir_all(dir.as_view()).is_ok(), "the workspace is creatable"
+    stop_steven_mid_tool(dir.as_view())
+    for name in TREE_FILES
+        let pid: i64 = pid_in(dir.as_view(), name).unwrap_or(0)
+        assert pid > 0, "the program said its pid"
+        var proc_dir: String = string_new()
+        format_into(@&proc_dir, "/proc/{pid}")
+        var looks: i64 = 0
+        while is_dir(proc_dir.as_view())
+            looks += 1
+            assert looks < LOOKS, "no program of the tool outlives its steven"
+            sleep_ms(LOOK_MS)
     0
