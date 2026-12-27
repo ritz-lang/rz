@@ -1,0 +1,155 @@
+# ritzlib/linux/keeper.ritz - the process that ends a program's whole tree with it
+#
+# ritzlib.command's own_tree forks twice: a keeper, and the program as the
+# keeper's child. The keeper is a child subreaper, so whatever the program
+# starts and leaves behind becomes the keeper's child, a daemon in a session
+# of its own included: ending the tree is ending children until none is left.
+# It is told to by SIGTERM, which its starter sends (Child.stop) and the
+# kernel sends when the starter dies.
+#
+# The keeper leads a process group of its own, so a SIGKILL to its starter's
+# group leaves it alive to end the tree. The program stays in the starter's
+# group, so a terminal's Ctrl-C still reaches it.
+#
+# A keeper runs between fork and _exit of a process that may have had other
+# threads, so nothing here allocates.
+
+import ritzlib.option { Option }
+import ritzlib.sys
+
+const PR_SET_PDEATHSIG: i64 = 1
+const PR_SET_CHILD_SUBREAPER: i64 = 36
+const EVERY_FD: i64 = 4294967295
+
+const SIGSET_BYTES: i64 = 8
+# SIGCHLD and SIGTERM, signal n being bit n - 1.
+const KEEPER_SIGNALS: i64 = (1 << 16) | (1 << 14)
+
+# The kernel's list of a thread's children: decimal pids, a space after each.
+const CHILDREN: *u8 = c"/proc/thread-self/children"
+const LIST_BYTES: i64 = 4096
+
+# The exit code of a keeper told to end its tree: as if SIGKILL ended it.
+const KILLED: i32 = 137
+# The exit code when the program could not be started.
+const NOT_STARTED: i32 = 127
+
+# How long the killed are given to end between two looks.
+const LOOK_NS: i64 = 1000000
+
+# The exit code in a wait4(2) status: the program's own, or 128 + n when
+# signal n ended it.
+[[target_os = "linux"]]
+pub fn wait_exit_code(status: i32) -> i32
+    let signal: i32 = status & 127
+    if signal == 0 then (status >> 8) & 255 else 128 + signal
+
+# Whether this kernel lists a process's children, which a keeper needs.
+[[target_os = "linux"]]
+pub fn can_keep() -> bool
+    sys_access(CHILDREN, R_OK) == 0
+
+# Called in a process `starter` just forked. Returns in a child of it, which
+# goes on to exec the program; the calling process becomes the keeper and
+# never returns. It exits with the program's code once the program does,
+# leaving what the program left running, or with 137 once it has ended the
+# tree. A process that can't become a keeper exits 127, the program not run.
+#
+# standard-exempt: lib-exit: the forked keeper has no caller to return to (S-ERR-3)
+[[target_os = "linux"]]
+pub fn fork_under_keeper(starter: i32)
+    var before: i64 = 0
+    require(syscall2(SYS_PRCTL, PR_SET_CHILD_SUBREAPER, 1))
+    require(syscall2(SYS_PRCTL, PR_SET_PDEATHSIG, SIGTERM as i64))
+    # A starter that died before the line above sends nothing.
+    if sys_getppid() != starter
+        sys_exit(NOT_STARTED)
+    var held: i64 = KEEPER_SIGNALS
+    require(sys_rt_sigprocmask(SIG_BLOCK, @held, @before, SIGSET_BYTES) as i64)
+    let program: i32 = sys_fork()
+    require(program as i64)
+    if program == 0
+        require(sys_rt_sigprocmask(SIG_SETMASK, @before, null, SIGSET_BYTES) as i64)
+        return
+    keep(program)
+
+# standard-exempt: lib-exit: the forked keeper has no caller to return to (S-ERR-3)
+[[target_os = "linux"]]
+fn require(result: i64)
+    if result < 0
+        sys_exit(NOT_STARTED)
+
+# standard-exempt: lib-exit: the forked keeper has no caller to return to (S-ERR-3)
+[[target_os = "linux"]]
+fn keep(program: i32)
+    syscall2(SYS_SETPGID, 0, 0)
+    # A pipe end held here would keep its reader from the end of file.
+    syscall3(SYS_CLOSE_RANGE, 0, EVERY_FD, 0)
+    var waited: i64 = KEEPER_SIGNALS
+    loop
+        let signal: i64 = syscall4(SYS_RT_SIGTIMEDWAIT, @waited as i64, 0, 0, SIGSET_BYTES)
+        if signal == SIGTERM as i64
+            end_children()
+            sys_exit(KILLED)
+        match collect_ended(program)
+            Some(status) =>
+                # A program that was killed did not leave its children on purpose.
+                if (status & 127) == SIGKILL
+                    end_children()
+                sys_exit(wait_exit_code(status))
+            None => pass
+
+# Collect every child that has ended: the wait status of `program` when it
+# is among them.
+[[target_os = "linux"]]
+fn collect_ended(program: i32) -> Option<i32>
+    var found: Option<i32> = None
+    var status: i32 = 0
+    loop
+        let pid: i32 = sys_wait4(-1, @status, WNOHANG, null)
+        if pid <= 0
+            return found
+        if pid == program
+            found = Some(status)
+
+# Kill this process's children, and theirs as they become its own, until it
+# has none, or none it may signal (a setuid program's).
+[[target_os = "linux"]]
+fn end_children()
+    var pause: [2]i64 = [0, LOOK_NS]
+    loop
+        match kill_children()
+            Killed => sys_nanosleep(@pause[0], null)
+            NoneLeft | OutOfReach => return
+        collect_ended(0)
+
+# What one look at the children came to.
+enum Sweep
+    Killed
+    NoneLeft
+    OutOfReach                  # there may be some, but none could be signalled
+
+# SIGKILL each child the kernel lists. A list longer than the buffer is
+# finished by later looks.
+[[target_os = "linux"]]
+fn kill_children() -> Sweep
+    var list: [4096]u8
+    let fd: i32 = sys_open(CHILDREN, O_RDONLY)
+    if fd < 0
+        return Sweep.OutOfReach
+    let got: i64 = sys_read(fd, @list[0], LIST_BYTES)
+    sys_close(fd)
+    if got <= 0
+        return Sweep.NoneLeft
+    var result: Sweep = Sweep.OutOfReach
+    var pid: i32 = 0
+    for i in 0..got
+        if '0' <= list[i] <= '9'
+            pid = pid * 10 + (list[i] - '0') as i32
+        else
+            # A pid cut off by the end of the buffer never gets here: its
+            # digits alone would name another process.
+            if pid > 0 and sys_kill(pid, SIGKILL) == 0
+                result = Sweep.Killed
+            pid = 0
+    result

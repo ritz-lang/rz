@@ -47,6 +47,15 @@
 # holds everything the child starts, even after the child has exited and
 # been collected, and lends no authority (harland docs/KERNEL_CONTRACT.md
 # "Jobs"). end_group(pid) ends one by its leader's pid.
+# own_tree() ties everything the child starts to the child being stopped and
+# to the caller's life. Use it for a tool a program runs for someone else.
+# On Harland it is own_group, whose groups nest. On Linux process groups
+# don't nest, so own_group takes the child out of reach of whoever kills the
+# caller's group, and a daemon leaves it with setsid(2). There own_tree
+# leaves the child in the caller's group, under a keeper process
+# (ritzlib.linux.keeper) that ends the whole tree, daemons included, when
+# the child is stopped or the caller dies, however it dies. A child that
+# exits by itself leaves what it started running, as without it.
 # controlling_terminal() starts the child in a session of its own with its
 # stdin, a terminal, as its controlling terminal, as a terminal emulator or
 # a test driving a program on a pty needs; also Linux-only.
@@ -115,6 +124,7 @@ import ritzlib.job { Job }
 import ritzlib.time { Duration, duration_ms, sleep_ms }
 import ritzlib.instant { Instant }
 import ritzlib.async.runtime { deadline_in, reached, readable, readable_by }
+import ritzlib.linux.keeper { can_keep, fork_under_keeper, wait_exit_code }
 
 # Where the child's fds 0, 1 and 2 come from: each the caller's fd it gets.
 # Also Harland's spawn_io record (the kernel's fs/syscall.ritz SpawnStdio):
@@ -186,7 +196,13 @@ pub struct Command
     traced: bool               # under the debug stub (Harland only)
     class: SpawnClass          # batch() and service(); the last call wins
     own_terminal: bool         # stdin becomes the child's controlling terminal
-    own_group: bool            # it leads a group of its own
+    reach: StopReach           # own_group() and own_tree(); the last call wins
+
+# What stopping a child ends.
+pub enum StopReach
+    Process                     # the child alone
+    Group                       # the group it leads (Command.own_group)
+    Tree                        # everything it started (Command.own_tree)
 
 # How a Child's `exited` learns that the child has exited.
 pub enum ExitWatch
@@ -200,7 +216,7 @@ pub enum ExitWatch
 pub struct Child
     pid: i32
     waited: bool
-    grouped: bool              # it leads a group of its own (Command.own_group)
+    reach: StopReach           # what stop_group ends
     watch: ExitWatch            # Unasked until `exited`, `exited_by` or `poll_exited`
 
 # A child made by Command.spawn_held: loaded, and not one instruction run.
@@ -227,7 +243,7 @@ pub fn command(path: StrView, args: Span<StrView>) -> Command
         traced: false,
         class: SpawnClass.Ordinary,
         own_terminal: false,
-        own_group: false,
+        reach: StopReach.Process,
     }
 
 # Methods (S-IMPL-1): a Command is the subject of its setup and its spawn.
@@ -346,7 +362,19 @@ impl Command
     # spawn is Err(Again) when the kernel has no group to spare; the child
     # is never started without one.
     pub fn own_group(self: @&Command)
-        self.own_group = true
+        self.reach = StopReach.Group
+
+    # Start the child so that nothing it starts outlives a stop of it, or
+    # the caller: kill, stop and stop_group end the whole tree. Harland: as
+    # own_group. Linux: the child runs under a keeper process and stays in
+    # the caller's process group. pid() is then the keeper's, which exits
+    # with the child's code. The tree also ends when the thread that
+    # spawned it does, so spawn from one that lasts. A program that can't be
+    # run under a keeper (Linux before 5.9) exits 127; spawn is Err(NoSys)
+    # when the kernel does not list a process's children
+    # (CONFIG_PROC_CHILDREN).
+    pub fn own_tree(self: @&Command)
+        self.reach = StopReach.Tree
 
     # Start the program; it runs alongside the caller. Ok(the Child), or the
     # Errno it could not start with (see the module header).
@@ -387,7 +415,7 @@ impl Command
         command_start(
             pathp, @&argv, views.len, self.stdio, self.caps, self.job, self.exact_caps,
             self.memory_limit_bytes, self.env, first_run, self.class, self.own_terminal,
-            self.own_group, dir)
+            self.reach, dir)
 
     # The whole argv: the args given to command(), then arg()'s.
     fn argv(self: @Command) -> Result<Vec<StrView>, Errno>
@@ -579,10 +607,13 @@ impl Child
     # Stop the child (SIGKILL on Linux; Harland's kill): Ok(()) once it is
     # told; wait() then collects 137. Err(Srch) if it is already collected
     # (on Linux, once its pid could be another process's: nothing is sent).
+    # With own_tree, what the child started is ended too.
     pub fn kill(self: @Child) -> Result<(), Errno>
         if self.waited
             return Err(Errno.Srch)
-        child_kill(self.pid)
+        match self.reach
+            Process | Group => child_kill(self.pid)
+            Tree => child_end_tree(self.pid)
 
     # Kill the child and collect it, whatever state it is in: one already
     # collected, or one that exits first, is left as it is. For giving up
@@ -599,8 +630,8 @@ impl Child
     # started dies with it. On Linux the process group, while the child is
     # not collected (after that its pid may be another's). On Harland the
     # group, which outlives a collected leader, so what it left running
-    # still ends; this returns once all of it has exited. Without
-    # own_group, stop().
+    # still ends; this returns once all of it has exited. With own_tree on
+    # Linux, stop(), which ends the tree. Without either, stop().
     pub fn stop_group(self: @&Child)
         if group_reachable(self)
             match child_kill_group(self.pid)
@@ -797,7 +828,7 @@ fn command_start(
     first_run: FirstRun,
     class: SpawnClass,
     own_terminal: bool,
-    own_group: bool,
+    reach: StopReach,
     dir: Option<StrView>
 ) -> Result<Child, Errno>
     match first_run
@@ -825,10 +856,19 @@ fn command_start(
     let dirp: *u8 = dir_c.as_ptr()
     if dirp == null
         return Err(Errno.NoMem)
+    match reach
+        Process | Group => pass
+        Tree =>
+            if not can_keep()
+                return Err(Errno.NoSys)
+    let caller: i32 = sys_getpid()
     let pid: i32 = sys_fork()
     if pid < 0
         return Err(errno_from_raw(pid))
     if pid == 0
+        match reach
+            Process | Group => pass
+            Tree => fork_under_keeper(caller)
         # The child: each stream onto its number. dup2 clears close-on-exec
         # on the copy; the originals (ritzlib.fd pipes) close at exec.
         if memory_limit_bytes > 0
@@ -840,9 +880,11 @@ fn command_start(
             sys_dup2(stdio.stdout, 1)
         if stdio.stderr != 2
             sys_dup2(stdio.stderr, 2)
-        if own_group
-            if syscall2(SYS_SETPGID, 0, 0) < 0
-                sys_exit(127)
+        match reach
+            Process | Tree => pass
+            Group =>
+                if syscall2(SYS_SETPGID, 0, 0) < 0
+                    sys_exit(127)
         if own_terminal
             if new_session().is_err() or make_controlling_tty(@fd_stdin()).is_err()
                 sys_exit(127)
@@ -855,9 +897,10 @@ fn command_start(
     # stop_group or end_group straight after finds it. Its result is not
     # checked: once the child has exec'd this fails with EACCES, and by then
     # the child's own setpgid has run.
-    if own_group
-        syscall2(SYS_SETPGID, pid as i64, pid as i64)
-    Ok(Child { pid: pid, waited: false, grouped: own_group, watch: ExitWatch.Unasked })
+    match reach
+        Process | Tree => pass
+        Group => syscall2(SYS_SETPGID, pid as i64, pid as i64)
+    Ok(Child { pid: pid, waited: false, reach: reach, watch: ExitWatch.Unasked })
 
 # wait4(2) for `pid`: its exit code, or 128 + the signal that killed it.
 [[target_os = "linux"]]
@@ -866,9 +909,7 @@ fn child_wait(pid: i32) -> Result<i32, Errno>
     let rc: i32 = sys_wait4(pid, @status, 0, null)
     if rc < 0
         return Err(errno_from_raw(rc))
-    if (status & 127) == 0
-        return Ok((status >> 8) & 255)
-    Ok(128 + (status & 127))
+    Ok(wait_exit_code(status))
 
 # wait4(2) for `pid` with WNOHANG: Some(as child_wait) once it has exited,
 # None while it runs.
@@ -880,9 +921,7 @@ fn child_try_wait(pid: i32) -> Result<Option<i32>, Errno>
         return Err(errno_from_raw(rc))
     if rc == 0
         return Ok(None)
-    if (status & 127) == 0
-        return Ok(Some((status >> 8) & 255))
-    Ok(Some(128 + (status & 127)))
+    Ok(Some(wait_exit_code(status)))
 
 # A pidfd for the child `pid`, readable once it has exited and closed at
 # exec. Err(NoSys) where the kernel has none.
@@ -961,11 +1000,22 @@ fn child_kill(pid: i32) -> Result<(), Errno>
         return Err(errno_from_raw(rc))
     Ok(())
 
+# Tell the keeper `pid` to end its tree and exit 137.
+[[target_os = "linux"]]
+fn child_end_tree(pid: i32) -> Result<(), Errno>
+    let rc: i32 = sys_kill(pid, SIGTERM)
+    if rc < 0
+        return Err(errno_from_raw(rc))
+    Ok(())
+
 # Whether stop_group may signal the child's process group: only while the
-# child is not collected, since its pid may then be another process's.
+# child is not collected, since its pid may then be another process's. A
+# keeper's group is the keeper alone, which must live to end its tree.
 [[target_os = "linux"]]
 fn group_reachable(child: @Child) -> bool
-    not child.waited
+    match child.reach
+        Process | Group => not child.waited
+        Tree => false
 
 # kill(2) of the process group `pid` leads, with SIGKILL. Err(Srch) when
 # `pid` leads none.
@@ -1000,7 +1050,7 @@ fn command_start(
     first_run: FirstRun,
     class: SpawnClass,
     own_terminal: bool,
-    own_group: bool,
+    reach: StopReach,
     dir: Option<StrView>
 ) -> Result<Child, Errno>
     if memory_limit_bytes > 0 or own_terminal
@@ -1026,8 +1076,9 @@ fn command_start(
         Ordinary => pass
         Batch => flags = flags | SPAWN_BATCH
         Service => flags = flags | SPAWN_SERVICE
-    if own_group
-        flags = flags | SPAWN_GROUP
+    match reach
+        Process => pass
+        Group | Tree => flags = flags | SPAWN_GROUP
     let call: i64 = match first_run
         AtOnce => SYS_SPAWN_IO
         ForDebugger => SYS_SPAWN_TRACED
@@ -1042,7 +1093,7 @@ fn command_start(
     leave_dir(home)
     if rc < 0
         return Err(errno_from_raw(rc as i32))
-    Ok(Child { pid: rc as i32, waited: false, grouped: own_group, watch: ExitWatch.Unasked })
+    Ok(Child { pid: rc as i32, waited: false, reach: reach, watch: ExitWatch.Unasked })
 
 # Harland's spawn_start(pid): held child `pid` runs.
 [[target_os = "harland"]]
@@ -1118,7 +1169,14 @@ fn children_wait_any(children: @&Vec<Child>) -> Result<Exited, Errno>
 # Harland never reuses a pid, so a collected leader still names its group.
 [[target_os = "harland"]]
 fn group_reachable(child: @Child) -> bool
-    child.grouped
+    match child.reach
+        Process => false
+        Group | Tree => true
+
+# A tree is a group here.
+[[target_os = "harland"]]
+fn child_end_tree(pid: i32) -> Result<(), Errno>
+    child_kill_group(pid)
 
 # Harland's group_kill(pid) (0x212): every process in the group `pid` leads
 # exits, and this returns once they all have.
