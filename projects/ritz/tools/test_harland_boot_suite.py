@@ -104,12 +104,15 @@ def test_only_whole_lines_are_protocol():
 
 
 @pytest.mark.unit
-def test_judge_passes_a_clean_boot_and_an_expected_failure():
+def test_judge_passes_a_clean_boot_and_an_expected_failure_but_not_one_that_never_ran():
     boot = boot_suite.split(SMOKE_LOG.replace("TIMEOUT secs=10.001", "PASS secs=0.100"))
     results = boot_suite.judge(boot, ["smoke", "core"], {"smoke/fail": "FAIL"})
     assert [(r.key, r.verdict, r.ok) for r in results] == [
         ("smoke/pass", "PASS", True), ("smoke/fail", "FAIL", True),
         ("core/hello", "PASS", True), ("core/stuck", "PASS", True)]
+    boot = boot_suite.split("SUITE smoke BOOT secs=1.000\nSUITE smoke DONE\n")
+    results = boot_suite.judge(boot, ["smoke"], {"smoke/fail": "FAIL"})
+    assert [(r.key, r.verdict, r.ok) for r in results] == [("smoke/fail", "NOT RUN", False)]
 
 
 @pytest.mark.unit
@@ -135,13 +138,6 @@ def test_judge_fails_a_suite_that_did_not_run_finish_or_load():
         ("core", "NOT DONE", False),
         ("bad", "ERROR", False),
         ("smoke", "NOT RUN", False)]
-
-
-@pytest.mark.unit
-def test_judge_fails_an_expected_failure_that_never_ran():
-    boot = boot_suite.split("SUITE smoke BOOT secs=1.000\nSUITE smoke DONE\n")
-    results = boot_suite.judge(boot, ["smoke"], {"smoke/fail": "FAIL"})
-    assert [(r.key, r.verdict, r.ok) for r in results] == [("smoke/fail", "NOT RUN", False)]
 
 
 @pytest.mark.unit
@@ -376,7 +372,7 @@ def _vcpus_in_turn_on_the_smp_machine_are_a_problem_not_a_skip():
 
 
 @pytest.mark.unit
-def test_a_skip_is_named_and_only_lx_driving_the_vcpus_here_skips_the_smp_speed_up(capsys):
+def test_a_checks_skips_inconclusive_notes_and_judged_loops(capsys):
     """One row per case; a failure names each row that failed."""
     assert_rows(lambda case: case(), [
         ("a check that skips leaves the test passed and names the skip",
@@ -385,7 +381,73 @@ def test_a_skip_is_named_and_only_lx_driving_the_vcpus_here_skips_the_smp_speed_
          (_the_smp_speed_up_is_skipped_only_where_lx_ran_the_vcpus_here,)),
         ("vCPUs in turn on the smp machine are a problem, not a skip",
          (_vcpus_in_turn_on_the_smp_machine_are_a_problem_not_a_skip,)),
+        ("the disk calling loop fails only when late with I/O and on time without",
+         (_the_disk_calling_loop_fails_only_when_late_with_io_and_on_time_without,)),
+        ("a disk log without its calling lines is a problem",
+         (_a_disk_log_without_its_calling_lines_is_a_problem,)),
+        ("an inconclusive check leaves the test passed and says so",
+         (lambda: _an_inconclusive_check_leaves_the_test_passed_and_says_so(capsys),)),
     ])
+
+
+def _disk_log(fsync_calling: tuple[int, int], read_calling: tuple[int, int] = (3, 2)) -> list[str]:
+    """l4test disk's lines: each calling loop late `(with I/O, without)` percent."""
+    def calling(kind, late):
+        return f"l4: beside {kind} calling late {late[0]}% with I/O, {late[1]}% without, limit 25%"
+    return ["l4: disk step fill at 0 ms",
+            "l4: beside fsync late 4% computing, 96 ops in 6100 ms", calling("fsync", fsync_calling),
+            "l4: beside read late 2% computing, 70 ops in 6100 ms", calling("read", read_calling),
+            "l4: disk whole", "l4: disk ok"]
+
+
+def _the_disk_calling_loop_fails_only_when_late_with_io_and_on_time_without():
+    """The calling loop beside a disk call is judged against its own control,
+    the same loop with the io thread idle: late with I/O and on time without
+    is the disk call's doing, a FAIL; late both ways is the host's, not
+    judged, so INCONCLUSIVE with both numbers, never a pass and never a
+    failure. On time with I/O passes whatever the control did."""
+    def judged(fsync, read, want):
+        got = suite_checks.CHECKS["lx/disk4"](_disk_log(fsync, read))
+        assert [str(f) for f in got] == want, got
+
+    late_alone = "the calling loop beside fsync was late 40% of its time with I/O and 10% without, over 25%"
+    unjudged = ("INCONCLUSIVE the calling loop beside fsync: late 40% with I/O and 30% without, "
+                "over 25% both ways, so the host was too slow to judge it")
+    assert_rows(judged, [
+        ("on time both ways", ((3, 2), (3, 2), [])),
+        ("at the limit is on time", ((25, 25), (3, 2), [])),
+        ("on time with I/O, late without", ((10, 40), (3, 2), [])),
+        ("late with I/O alone fails", ((40, 10), (3, 2), [late_alone])),
+        ("late with I/O, control at the limit, fails", ((26, 25), (3, 2), [
+            "the calling loop beside fsync was late 26% of its time with I/O and 25% without, over 25%"])),
+        ("late both ways is inconclusive", ((40, 30), (3, 2), [unjudged])),
+        ("each kind judged apart", ((40, 30), (50, 5), [
+            unjudged, "the calling loop beside read was late 50% of its time with I/O and 5% without, over 25%"])),
+    ])
+    assert isinstance(suite_checks.CHECKS["lx/disk1"](_disk_log((40, 30)))[0], suite_checks.Inconclusive)
+
+
+def _a_disk_log_without_its_calling_lines_is_a_problem():
+    """A guest that printed no control, or lost a line, is never judged on
+    time: each kind's calling line is required, in order."""
+    log = [line for line in _disk_log((3, 2)) if "read calling" not in line]
+    assert suite_checks.CHECKS["lx/disk4"](log) == [
+        "no line 'l4: beside read calling late .*' after the marks before it"]
+
+
+def _an_inconclusive_check_leaves_the_test_passed_and_says_so(capsys):
+    """An Inconclusive note is no problem, as a Skip is not: the test stays
+    a PASS, not rerun, and the note, by name, is printed for the gate's
+    summary and ends the test's log."""
+    log = "SUITE s BOOT secs=1.0\nTEST a START\nhi\nTEST a PASS secs=0.1\nSUITE s DONE\n"
+    note = suite_checks.Inconclusive("the loop", "late 40% with I/O and 30% without")
+    capsys.readouterr()
+    run = boot_suite.run_suites(lambda w: boot_suite.BootLog(log, "off"), ["s"], {},
+                                checks={"s/a": lambda log: [note]}, boot_checks={})
+    assert [(r.key, r.verdict, r.ok) for r in run.results] == [("s/a", "PASS", True)]
+    assert run.boot.suites[0].tests[0].log == [
+        "hi", "[host] INCONCLUSIVE the loop: late 40% with I/O and 30% without"]
+    assert "s/a: INCONCLUSIVE the loop: late 40% with I/O and 30% without" in capsys.readouterr().out
 
 
 @pytest.mark.unit

@@ -33,8 +33,22 @@ class Skip:
         return f"skipped {self.what}: {self.why}"
 
 
-# A test's log to what the host finds wrong with it, and what it skipped.
-Check = Callable[[list[str]], list["str | Skip"]]
+@dataclass(frozen=True)
+class Inconclusive:
+    """A check the host was too slow to judge either way, and its numbers:
+    the host prints it under the test's key, ends the test's log with it and
+    the test passes, but the gate's summary lists it by name, never as a
+    plain pass (projects/ritz/tools/ci_local.py)."""
+    what: str
+    why: str
+
+    def __str__(self) -> str:
+        return f"INCONCLUSIVE {self.what}: {self.why}"
+
+
+# A test's log to what the host finds wrong with it, and what it skipped or
+# could not judge.
+Check = Callable[[list[str]], list["str | Skip | Inconclusive"]]
 
 # smptest: four CPU-bound workers on four vCPUs take under this per mille of
 # their time on one. 250 is a perfect quarter and vCPUs that took turns
@@ -195,7 +209,39 @@ def _player(*paths: str) -> Check:
                         + in_order(log, [re.escape(f"jamz: played {p}") for p in paths]))
 
 
-_LX_DISK = _lx([r"l4: beside fsync late .*", r"l4: beside read late .*", r"l4: disk whole", r"l4: disk ok"])
+# l4test disk's calling loop, a host call a turn, beside each kind of disk
+# call: late percent in slices with the io thread working and, its control,
+# in slices with it idle, at the same load.
+_CALLING = re.compile(r"l4: beside (\w+) calling late (\d+)% with I/O, (\d+)% without, limit (\d+)%")
+
+
+def beside_calling(log: Sequence[str]) -> list[str | Inconclusive]:
+    """The calling loop beside each disk call: late with I/O and on time
+    without is the disk call holding the guest's other threads, a problem.
+    Late without I/O too is the host's load, which the control cannot tell
+    from the disk's, so INCONCLUSIVE with both numbers. l4test judges its
+    computing loop itself, strictly."""
+    found: list[str | Inconclusive] = []
+    for m in filter(None, map(_CALLING.fullmatch, log)):
+        kind, with_io, without, limit = m[1], int(m[2]), int(m[3]), int(m[4])
+        if with_io <= limit:
+            continue
+        if without <= limit:
+            found.append(f"the calling loop beside {kind} was late {with_io}% of its time with I/O "
+                         f"and {without}% without, over {limit}%")
+        else:
+            found.append(Inconclusive(f"the calling loop beside {kind}",
+                                      f"late {with_io}% with I/O and {without}% without, over {limit}% "
+                                      "both ways, so the host was too slow to judge it"))
+    return found
+
+
+def _lx_disk(log: list[str]) -> list[str | Inconclusive]:
+    marks = [r"l4: beside fsync late .*", r"l4: beside fsync calling late .*",
+             r"l4: beside read late .*", r"l4: beside read calling late .*",
+             r"l4: disk whole", r"l4: disk ok"]
+    return [*absent(log, _LX_BAD), *in_order(log, marks), *beside_calling(log)]
+
 
 _WC = r" *1 +1 +6"
 
@@ -214,8 +260,8 @@ CHECKS: dict[str, Check] = {
         r"l4: stress 4000 ok", r"l4: sync ok", r"l4: futex 1000 [1-9]\d*", r"l4: resumed ok",
         r"l4: other", r"l4: got abcd", r"l4: busy sibling ok",
         r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"]),
-    "lx/disk1": _LX_DISK,
-    "lx/disk4": _LX_DISK,
+    "lx/disk1": _lx_disk,
+    "lx/disk4": _lx_disk,
     # Two steps fill a process's share of the calls under way.
     "lx/filecalls": lambda log: absent(log, [*_COMPLAINTS, "[file_start_test] FAIL"]) + in_order(
         log, [r"\[file_start_test\] 32 calls under way at once"] * 2 + [r"\[file_start_test\] PASS"]),
