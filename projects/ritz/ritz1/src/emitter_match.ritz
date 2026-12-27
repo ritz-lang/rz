@@ -733,30 +733,103 @@ fn user_arm_arity_ok(s: @&EmitterState, arm: *MatchArm, enum_name: StrView) -> b
     false
 
 # Bind the payload `arm` has selected as an `@&T` into the place a `match
-# @&place` matches (LANGUAGE_SPEC §8.2), registered as the `Some(r)` of an
-# `Option<@&T>` is: a struct or enum payload a `@&S` local, a scalar one a
-# pointer to it.
+# @&place` matches (LANGUAGE_SPEC §8.2), registered as a `let r: @&T` is: a
+# struct or enum payload a `@&S` local, an array one a `@&[N]T`, a scalar one
+# a pointer to it.
 fn emit_lent_payload_bind(s: @&EmitterState, arm: *MatchArm, slot_reg: i32, enum_name: StrView)
     let sel: i32 = user_arm_variant(s.sym.mono.pctx, enum_name, arm).unwrap_or(arm_payload_sel(arm))
     let name: StrView = arm_inner_name(arm)
     let pay_ptr: i32 = s.emit_payload_ptr(slot_reg, enum_name, sel)
-    match variant_array_type(s, enum_name, sel)
-        Some(arr) =>
-            # As an `a:& [N]T` param binds: the array local's slot is the payload.
-            s.add_local_full(name, pay_ptr, TypeKind.Array, arr.name, TypeKind.I64, arr.size, arr.elem)
-            lv_set_array_elem_pointee(s.local_at((s.fcx.locals.len() as i32) - 1), arr.pointee)
-            return
-        None => pass
     let alloca_reg: i32 = s.next_reg()
     s.entry_alloca_reg_begin(alloca_reg)
     format_into(s, "ptr  ; match lent payload bind\n")
     s.entry_alloca_reg_end()
     s.emit_store_typed("ptr", pay_ptr, alloca_reg)
+    match variant_array_type(s, enum_name, sel)
+        Some(arr) =>
+            # `name#`, the `*T` view `name[i]` indexes, before `name` itself.
+            let lent: TypeKind = TypeKind.MutRef
+            s.add_array_view(name, alloca_reg, lent, TypeKind.Array, arr.size, arr.elem, arr.name)
+            s.add_local_ptr(name, alloca_reg, lent, TypeKind.Array)
+            s.set_local_pointee_array(name, arr.size, arr.elem)
+            s.set_local_pointee_elem(name, arr.pointee)
+            if arr.elem == TypeKind.Struct
+                lv_set_pointee_array_elem_name(last_local(s), arr.name)
+            return
+        None => pass
     let st_name: StrView = carrier_payload_struct(s, arm, enum_name)
     if not unnamed(st_name)
         s.add_local_full(name, alloca_reg, TypeKind.MutRef, st_name, TypeKind.Struct, 0, TypeKind.Void)
         return
-    s.add_local_ptr(name, alloca_reg, TypeKind.Ptr, lent_payload_scalar(s, arm, enum_name, sel))
+    match lent_pointer_payload(s, arm, enum_name)
+        Some(lp) =>
+            # As `let r: @&*U` registers: the pointer, then U one level in.
+            s.add_local_full(name, alloca_reg, TypeKind.MutRef, lp.name, lp.kind, 0, TypeKind.Void)
+            s.set_local_inner_pointee(name, lp.inner)
+            if lp.array != null
+                let pa: *Param = lp.array
+                let elem: TypeKind = pa.param_pointee_array_elem_type
+                s.set_local_pointee_array(name, pa.param_pointee_array_size, elem)
+            # A reference to a fn is no fn: `f(x)` is refused, `(*f)(x)` calls.
+            last_local(s).fn_hold = FnHold.NoFn
+        None =>
+            let scalar: TypeKind = lent_payload_scalar(s, arm, enum_name, sel)
+            s.add_local_ptr(name, alloca_reg, TypeKind.Ptr, scalar)
+
+# The local just registered.
+fn last_local(s: @&EmitterState) -> *LocalVar
+    s.local_at((s.fcx.locals.len() as i32) - 1)
+
+# A pointer payload (`*U`, `**U`, a fn) a `match @&` lends as an `@&*U`: the
+# pointer's kind, the struct U names, U's slot, and the `[N]T` of a `*[N]T`.
+struct LentPointer
+    kind: TypeKind
+    name: StrView
+    inner: i32
+    array: *Param
+
+# The pointer `arm` lends out of a `match @&` place, or None for a payload
+# that is no pointer (a reference payload included).
+fn lent_pointer_payload(s: @&EmitterState, arm: *MatchArm, en: StrView) -> Option<LentPointer>
+    if is_tagged_enum_type(en)
+        return lent_carrier_pointer(s, arm, en)
+    let uf: *StructField = match arm_payload_field(s.sym.mono.pctx, en, arm)
+        Some(found) => found
+        None => return None
+    let name: StrView = uf.field_type_name
+    if uf.field_type == TypeKind.PtrPtr
+        return Some(lent_ptr(TypeKind.PtrPtr, name, uf.inner_pointee_type))
+    if uf.field_type != TypeKind.Ptr
+        return None
+    var inner: TypeKind = uf.ptr_pointee
+    if uf.fn_sig != null
+        inner = TypeKind.Void
+    var lp: LentPointer = lent_ptr(TypeKind.Ptr, name, inner as i32)
+    lp.array = uf.ptr_array
+    Some(lp)
+
+# lent_pointer_payload's answer for an Option or Result, whose mangled
+# argument spells `*U` as "ptr_U" and `**U` as "ptr_ptr_U".
+fn lent_carrier_pointer(s: @&EmitterState, arm: *MatchArm, en: StrView) -> Option<LentPointer>
+    let decl: StrView = tagged_payload(s, en, arm_payload_sel(arm))
+    if unnamed(decl) or not decl.starts_with("ptr_")
+        return None
+    var st: StrView = no_name()
+    let kind: TypeKind = carrier_payload_ptr_struct(s, arm, en, @st)
+    if kind == TypeKind.Ptr or kind == TypeKind.PtrPtr
+        return Some(lent_ptr(kind, st, TypeKind.Struct as i32))
+    if decl.starts_with("ptr_ptr_")
+        let leaf: TypeKind = primitive_type_from_name(decl.skip(8))
+        if leaf == TypeKind.Void
+            return None
+        return Some(lent_ptr(TypeKind.PtrPtr, no_name(), leaf as i32))
+    let prim: TypeKind = primitive_type_from_name(decl.skip(4))
+    if prim == TypeKind.Void
+        return None
+    Some(lent_ptr(TypeKind.Ptr, no_name(), prim as i32))
+
+fn lent_ptr(kind: TypeKind, name: StrView, inner: i32) -> LentPointer
+    LentPointer { kind: kind, name: name, inner: inner, array: null }
 
 # The scalar type of a lent payload, as the binding's pointee.
 fn lent_payload_scalar(s: @&EmitterState, arm: *MatchArm, enum_name: StrView, sel: i32) -> TypeKind

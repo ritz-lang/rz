@@ -1534,6 +1534,21 @@ HELD_ROWS = {
         "    let g: Got = Got.At(@&x, dbl, @&p, Loud { id: 2 })\n    match @g\n"
         "        At(q, f, pp, l) =>\n            let t: i32 = await tick()\n            note(8)\n"
         "            *q + f(l.id) + **pp\n        Nothing => 0\n", 10, 82),
+    # `match @&` lends a pointer payload as an `@&*U` and an array one as an
+    # `@&[N]T` into the place: a write through one after the await reaches it.
+    "mut_lending_arm_binds_pointers": (
+        "enum Got\n    At(*i32, *P, Loud)\n    Nothing\n\n"
+        "async fn go() -> i32\n    var x: i32 = 3\n    var a: P = P { x: 1 }\n"
+        "    var g: Got = Got.At(@&x, @&a, Loud { id: 2 })\n    match @&g\n"
+        "        At(p, q, l) =>\n            let t: i32 = await tick()\n            note(8)\n"
+        "            **p = **p + 1\n            (**q).x += l.id\n        Nothing => pass\n"
+        "    x + a.x\n", 7, 82),
+    "mut_lending_arm_binds_an_array": (
+        "enum Got\n    Many([3]i32, Loud)\n    Nothing\n\n"
+        "async fn go() -> i32\n    var g: Got = Got.Many([1, 2, 3], Loud { id: 4 })\n    match @&g\n"
+        "        Many(xs, l) =>\n            let t: i32 = await tick()\n            note(8)\n"
+        "            xs[1] = xs[0] + l.id\n        Nothing => pass\n"
+        "    match @g\n        Many(ys, _) => ys[1] + ys[2]\n        Nothing => 0\n", 8, 84),
 }
 
 
@@ -2160,13 +2175,14 @@ MOVE_REFUSALS = {
         "async fn go() -> i32\n    if g_n >= 0\n        let xs: [2]Loud = [Loud { id: 1 }, Loud { id: 2 }]\n"
         "        let t: i32 = await tick()\n        note(8)\n    note(7)\n    0\n",
         "ritz1 can't yet keep `xs`, an array of move-only elements, across an `await`", "let xs"),
-    # open #7399: the arm's own binding of a pointer payload under `match @&` is no `@&*U`.
-    "lent_pointer_across_an_await": (
-        "enum Got\n    At(*i32, i32)\n    Nothing\n\n"
-        "async fn go() -> i32\n    var x: i32 = 3\n    var g: Got = Got.At(@&x, 2)\n    match @&g\n"
-        "        At(p, n) =>\n            let t: i32 = await tick()\n            **p + t\n        Nothing => 0\n",
-        "ritz1 can't yet keep `p`, an array, pointer or fn this arm lends out of the place its `match @&` matches, across the arm's states",
-        "p, n)"),
+    # open #7399: no field keeps a reference to a fn, to a pointer to a pointer or to an array pointer.
+    "lent_fn_across_an_await": (
+        "fn one(x: i32) -> i32\n    x\n\n"
+        "enum Got\n    Call(fn(i32) -> i32, i32)\n    Nothing\n\n"
+        "async fn go() -> i32\n    var g: Got = Got.Call(one, 2)\n    match @&g\n"
+        "        Call(f, n) =>\n            let t: i32 = await tick()\n            (*f)(t)\n        Nothing => 0\n",
+        "ritz1 can't yet keep `f`, a pointer to a pointer, a fn, a pointer to an array or an array of fns this arm lends out of the place its `match @&` matches, across the arm's states",
+        "f, n)"),
     # open #7399: nor an arm's binding of one, nor a result.
     "arm_binds_an_array_of_move_only_elements": (
         "enum Got\n    Many([2]Loud)\n    Nothing\n\n"

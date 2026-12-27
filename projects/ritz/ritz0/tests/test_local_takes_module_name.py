@@ -185,6 +185,10 @@ CALLS_REFUSED = {
     "fn_array_ref_param_called": (
         "fn a() -> i32\n    5\nfn g(k: @[1]fn() -> i32) -> i32\n    k()\n"
         "fn main() -> i32\n    let fs: [1]fn() -> i32 = [a]\n    g(@fs)\n", 4, 5),
+    # `match @&` lends a fn payload as an `@&fn`, which is no fn: `(*k)()` calls.
+    "lent_fn_payload_called": (
+        "fn a() -> i32\n    5\nenum E\n    F(fn() -> i32)\nfn main() -> i32\n"
+        "    var e: E = E.F(a)\n    match @&e\n        F(k) => k()\n", 8, 17),
 }
 
 

@@ -54,11 +54,15 @@ pub fn sema_ty_set(t: *SemaTy, kind: TypeKind, name_sv: StrView, pointee: TypeKi
     t.pointee = pointee
     t.fn_sig = fn_sig
     t.shape = null
+    t.inner = TypeKind.Void as i32
+    t.elem = TypeKind.Void
     kind
 
 fn sema_ty_copy(dst: *SemaTy, src: *SemaTy) -> TypeKind
     sema_ty_set(dst, src.kind, src.name, src.pointee, src.fn_sig)
     dst.shape = src.shape
+    dst.inner = src.inner
+    dst.elem = src.elem
     dst.kind
 
 fn sema_ty_none(t: *SemaTy) -> TypeKind
@@ -738,12 +742,30 @@ pub fn sema_arm_payload_ty(sm: @&Sema, arm: *MatchArm, scrut: *Expr, t: *SemaTy)
 
 # A payload binding of `match @&place` (LANGUAGE_SPEC §8.2): an `@&T` into
 # the place, as the emitter binds it (emit_lent_payload_bind): a struct or
-# enum payload a `@&S`, an array one a `@&[N]T`, a scalar one a pointer to it.
+# enum payload a `@&S`, an array one a `@&[N]T`, a scalar one a pointer to
+# it, and a pointer `*U` / `**U` (a fn included) an `@&*U` / `@&**U`, as
+# `let r: @&*U` is typed: U is its inner slot.
 fn sema_lent_ty(t: *SemaTy) -> TypeKind
-    if t.kind == TypeKind.Struct or t.kind == TypeKind.Array
-        return sema_ty_set(t, TypeKind.MutRef, t.name, t.kind, null)
     if type_is_scalar_leaf(t.kind)
         return sema_ty_set(t, TypeKind.Ptr, strview_empty(), t.kind, null)
+    match t.kind
+        TypeKind.Struct =>
+            return sema_ty_set(t, TypeKind.MutRef, t.name, TypeKind.Struct, null)
+        TypeKind.Array =>
+            let elem: TypeKind = t.pointee
+            let shape: *ArrayShape = t.shape
+            sema_ty_set(t, TypeKind.MutRef, t.name, TypeKind.Array, null)
+            t.elem = elem
+            t.shape = shape
+        TypeKind.Ptr =>
+            let u: TypeKind = if t.fn_sig != null then TypeKind.Void else t.pointee
+            sema_ty_set(t, TypeKind.MutRef, t.name, TypeKind.Ptr, null)
+            t.inner = u as i32
+        TypeKind.PtrPtr =>
+            let slot: i32 = t.inner
+            sema_ty_set(t, TypeKind.MutRef, t.name, TypeKind.PtrPtr, null)
+            t.inner = slot
+        _ => pass
     t.kind
 
 # The type argument of the Option or Result named `name` that its Some / Ok
@@ -817,7 +839,13 @@ pub fn sema_named_payload_ty(sm: @&Sema, arm: *MatchArm, name_sv: StrView, t: *S
                     # A `P(@Node)` payload binds `r` as that reference, so `*r`
                     # loads `%Node`, as the emitter binds it.
                     pointee = TypeKind.Struct
-                return sema_ty_set(t, uf.field_type, uf.field_type_name, pointee, uf.fn_sig)
+                if uf.field_type == TypeKind.Array
+                    let elem_name: StrView = uf.array_elem_type_name
+                    return sema_arr_ty(t, uf.array_elem_type, elem_name, uf.array_shape)
+                sema_ty_set(t, uf.field_type, uf.field_type_name, pointee, uf.fn_sig)
+                if uf.field_type == TypeKind.PtrPtr
+                    t.inner = uf.inner_pointee_type
+                return t.kind
             None => pass
     sema_ty_none(t)
 
@@ -2610,6 +2638,12 @@ fn sx_buffer_elem_levels(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
 # The static pointer levels of `x`, as emitter_core's ptr_levels_of reads
 # them, with the innermost pointee (a struct's name too); None for a plain
 # `*T` base or no pointer.
+# True for an `@**T` / `@&**T` local whose T is recorded.
+fn sx_ref_to_ptr_ptr(v: *SemaVar) -> bool
+    if v.kind != TypeKind.Ref and v.kind != TypeKind.MutRef
+        return false
+    v.pointee == TypeKind.PtrPtr and v.inner != (TypeKind.Void as i32)
+
 pub fn sx_ptr_levels_into(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
     if x == null
         return None
@@ -2640,6 +2674,9 @@ pub fn sx_ptr_levels_into(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
                 Some(v) =>
                     if v.kind == TypeKind.PtrPtr
                         slot = v.inner
+                    # an `@**T` / `@&**T` is a `***T`.
+                    else if sx_ref_to_ptr_ptr(v)
+                        slot = ptr_slot_deepen(v.inner, 1)
                     # `let r = @q` with `q: *T` is a `**T` held as a PTR local; its
                     # inner-pointee slot says so.
                     else if (v.kind == TypeKind.Ptr or v.kind == TypeKind.Ref or v.kind == TypeKind.MutRef) and v.inner != (TypeKind.Void as i32) and ptr_ptr_slot_levels(v.inner) >= 2
