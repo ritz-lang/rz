@@ -1,0 +1,63 @@
+# The io_uring connection's fixed buffers, and the response framing it trusts.
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.strview { StrView }
+
+import lib.async_http
+import lib.h1_response { H1Response, h1_parse_response }
+import lib.h1_writer {
+    H1ResponseBuilder, h1_response_builder_body, h1_response_builder_init,
+}
+
+# A body that fits the read buffer but not the write buffer with its head.
+const ECHOED_BODY: i64 = 8150
+
+[[test]]
+fn test_write_response_refuses_a_body_past_its_buffer() -> i32
+    var conn: AsyncHttpConn
+    async_http_conn_init(@conn, 5)
+    let body: Vec<u8> = vec_zeroed<u8>(ECHOED_BODY)
+    let ret: i32 = async_write_response(@conn, 200, span_from_vec<u8>(@body))
+    assert conn.write_len <= DEFAULT_WRITE_BUF_SIZE, "the response stays inside write_buf"
+    assert ret != ASYNC_OK, "a body that does not fit is refused"
+    0
+
+[[test_helper]]
+fn response_refused(text: StrView)
+    var resp: H1Response
+    var input: Span<u8> = span_from_strview(text)
+    let used: i32 = h1_parse_response(@resp, @input)
+    assert used < 0, "a response with no one framing is refused"
+
+[[test]]
+fn test_parse_response_refuses_a_content_length_that_is_no_number() -> i32
+    response_refused("HTTP/1.1 200 OK\r\nContent-Length: 5x\r\n\r\nhello")
+    0
+
+[[test]]
+fn test_parse_response_refuses_two_content_lengths() -> i32
+    response_refused("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 0\r\n\r\nhello")
+    0
+
+[[test]]
+fn test_parse_response_refuses_a_content_length_with_a_transfer_encoding() -> i32
+    response_refused(
+        "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\nhello"
+    )
+    0
+
+# A line with no colon must not borrow the next line's.
+[[test]]
+fn test_parse_response_refuses_a_name_that_spans_lines() -> i32
+    response_refused("HTTP/1.1 200 OK\r\nX\r\nContent-Length: 5\r\n\r\nhello")
+    0
+
+# A length whose low 32 bits are 0. The body is never read, so one byte does.
+[[test]]
+fn test_response_builder_refuses_a_body_whose_low_bits_fit() -> i32
+    var buf: [256]u8
+    var builder: H1ResponseBuilder
+    h1_response_builder_init(@builder, @buf[0], 256)
+    var body: [1]u8 = [0]
+    assert h1_response_builder_body(@builder, @body[0], 0x100000000) == -1, "4 GiB do not fit"
+    0

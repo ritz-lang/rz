@@ -1,6 +1,10 @@
 # A QPACK integer is the same 7-bit continuation as HPACK. The add at shift
 # 56 runs before the shift cap, so a peer's integer stops the process.
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.span
+import ritzlib.strview
 import lib.qpack
+import lib.qpack_static { QpackStaticEntry }
 
 [[test]]
 fn test_decode_int_refuses_a_continuation_past_i64() -> i32
@@ -59,4 +63,118 @@ fn test_decode_prefix_refuses_a_base_past_i64() -> i32
     var base: i64 = 0
     let ret: i32 = qpack_decode_prefix(@decoder, @raw[0], 11, @ric, @base)
     assert ret == QPACK_ERR_INVALID, "a base past i64 is refused"
+    0
+
+# Duplicating the oldest entry: the source moves while it is being copied.
+[[test]]
+fn test_insert_copies_an_entry_of_the_table_it_shifts() -> i32
+    var table: QpackDynamicTable
+    qpack_dynamic_table_init(@table)
+    assert qpack_dynamic_table_insert(@table, span_from_strview("x-a"), span_from_strview("1")) == QPACK_OK, "x-a"
+    assert qpack_dynamic_table_insert(@table, span_from_strview("x-b"), span_from_strview("2")) == QPACK_OK, "x-b"
+    var oldest: QpackStaticEntry
+    assert qpack_dynamic_table_get(@table, 1, @oldest) == 0, "x-a is the oldest"
+    assert qpack_dynamic_table_insert(@table, oldest.name, oldest.value) == QPACK_OK, "the duplicate"
+    var newest: QpackStaticEntry
+    assert qpack_dynamic_table_get(@table, 0, @newest) == 0, "it is the newest"
+    assert newest.name.as_strview().eq("x-a"), "the duplicate has the name it was given"
+    0
+
+# A 257-byte value in a 256-byte slot.
+[[test]]
+fn test_insert_refuses_a_value_it_would_cut_short() -> i32
+    var table: QpackDynamicTable
+    qpack_dynamic_table_init(@table)
+    let value: Vec<u8> = vec_zeroed<u8>(257)
+    let name: [u8] = "n"
+    let ret: i32 = qpack_dynamic_table_insert(@table, name, span_from_vec<u8>(@value))
+    if ret == QPACK_OK
+        var entry: QpackStaticEntry
+        qpack_dynamic_table_get(@table, 0, @entry)
+        assert entry.value.len == 257, "a stored value is whole"
+    0
+
+# Required Insert Count 0 with the sign bit: a base of -1.
+[[test]]
+fn test_decode_prefix_refuses_a_negative_base() -> i32
+    var raw: [2]u8 = [0x00, 0x80]
+    var decoder: QpackDecoder
+    qpack_decoder_init(@decoder)
+    var ric: i64 = 0
+    var base: i64 = 0
+    let ret: i32 = qpack_decode_prefix(@decoder, @raw[0], 2, @ric, @base)
+    assert ret < 0, "a base before the table is refused"
+    0
+
+# 01010001 is a literal with a name reference, not an indexed field line.
+[[test]]
+fn test_decode_indexed_refuses_a_literal_field_line() -> i32
+    var raw: [1]u8 = [0x51]
+    var decoder: QpackDecoder
+    qpack_decoder_init(@decoder)
+    var field: QpackField
+    let ret: i32 = qpack_decode_indexed(@decoder, @raw[0], 1, @field)
+    assert ret < 0, "another representation is refused"
+    0
+
+# An encoded insert count of 1 decodes to 0, which only 0 may stand for.
+[[test]]
+fn test_decode_prefix_refuses_an_insert_count_of_no_entries() -> i32
+    var raw: [2]u8 = [0x01, 0x00]
+    var decoder: QpackDecoder
+    qpack_decoder_init(@decoder)
+    var ric: i64 = 0
+    var base: i64 = 0
+    let ret: i32 = qpack_decode_prefix(@decoder, @raw[0], 2, @ric, @base)
+    assert ret < 0, "RFC 9204 4.5.1.1 refuses it"
+    0
+
+# 2 * MaxEntries is 256 for a 4096-byte table, and one past it is no count.
+[[test]]
+fn test_decode_prefix_reads_a_wrapped_insert_count() -> i32
+    var decoder: QpackDecoder
+    qpack_decoder_init(@decoder)
+    decoder.dynamic_table.insert_count = 300
+    var ric: i64 = 0
+    var base: i64 = 0
+    var raw: [2]u8 = [45, 0x00]             # 300 % 256 + 1
+    assert qpack_decode_prefix(@decoder, @raw[0], 2, @ric, @base) == 2, "two bytes"
+    assert ric == 300, "the count the encoder meant"
+    var over: [4]u8 = [255, 2, 0, 0]        # 257
+    let ret: i32 = qpack_decode_prefix(@decoder, @over[0], 4, @ric, @base)
+    assert ret == QPACK_ERR_INVALID, "past the range"
+    0
+
+# With nothing inserted, 200 can only be a count from the wrap before.
+[[test]]
+fn test_decode_prefix_refuses_an_insert_count_before_the_first() -> i32
+    var decoder: QpackDecoder
+    qpack_decoder_init(@decoder)
+    var ric: i64 = 0
+    var base: i64 = 0
+    var raw: [2]u8 = [200, 0x00]
+    let ret: i32 = qpack_decode_prefix(@decoder, @raw[0], 2, @ric, @base)
+    assert ret == QPACK_ERR_INVALID, "199 is over 128"
+    0
+
+[[test]]
+fn test_insert_refuses_a_name_it_would_cut_short() -> i32
+    var table: QpackDynamicTable
+    qpack_dynamic_table_init(@table)
+    let name: Vec<u8> = vec_zeroed<u8>(65)
+    let value: [u8] = "v"
+    let ret: i32 = qpack_dynamic_table_insert(@table, span_from_vec<u8>(@name), value)
+    assert ret == QPACK_ERR_TOO_LARGE, "65 bytes in a 64-byte slot"
+    assert table.count == 0, "nothing is stored"
+    0
+
+[[test]]
+fn test_insert_takes_a_value_that_fills_its_slot_and_no_more() -> i32
+    var table: QpackDynamicTable
+    qpack_dynamic_table_init(@table)
+    let name: [u8] = "n"
+    let value: Vec<u8> = vec_zeroed<u8>(257)
+    let bytes: [u8] = span_from_vec<u8>(@value)
+    assert qpack_dynamic_table_insert(@table, name, bytes) == QPACK_ERR_TOO_LARGE, "257 bytes"
+    assert qpack_dynamic_table_insert(@table, name, bytes[0..256]) == QPACK_OK, "256 bytes"
     0

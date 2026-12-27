@@ -5,7 +5,7 @@
 # - Required Insert Count for synchronization
 # - Encoder/Decoder streams for table updates
 
-import ritzlib.int_ops { checked_add }
+import ritzlib.int_ops { checked_add, int_clamp }
 import ritzlib.option { Option }
 import ritzlib.span
 import lib.qpack_static
@@ -28,6 +28,13 @@ pub const QPACK_ERR_INCOMPLETE: i32 = -1
 pub const QPACK_ERR_INVALID: i32 = -2
 pub const QPACK_ERR_TOO_LARGE: i32 = -3
 pub const QPACK_ERR_BLOCKED: i32 = -4
+
+# Bytes a dynamic table entry has room for.
+const QPACK_MAX_NAME: i64 = 64
+const QPACK_MAX_VALUE: i64 = 256
+
+# The MaxEntries of RFC 9204 4.5.1.1 for the capacity this decoder allows.
+const QPACK_CAPACITY_ENTRIES: i64 = 128
 
 # A decoded index is not a table slot until it fits i32.
 const QPACK_MAX_INDEX: i64 = 2147483647
@@ -73,20 +80,35 @@ pub fn qpack_dynamic_table_init(table: *QpackDynamicTable)
         qpack_dyn_entry_init(@table.entries[i])
         i = i + 1
 
-# Set maximum table size (may trigger eviction)
-pub fn qpack_dynamic_table_set_max_size(table: *QpackDynamicTable, max_size: i32)
-    table.max_size = max_size
+# Set maximum table size (may trigger eviction), held to
+# 0..QPACK_MAX_DYNAMIC_TABLE_SIZE.
+pub fn qpack_dynamic_table_set_max_size(table: *QpackDynamicTable, max_size: i64)
+    table.max_size = int_clamp(max_size, 0, QPACK_MAX_DYNAMIC_TABLE_SIZE as i64) as i32
     # Evict until we're within size
-    while table.current_size > max_size && table.count > 0
+    while table.current_size > table.max_size and table.count > 0
         qpack_dynamic_table_evict(table)
 
-# Insert entry (evicts old entries if needed)
+# Insert entry (evicts old entries if needed). `name` and `value` may view an
+# entry of this table. QPACK_ERR_TOO_LARGE for one that does not fit whole.
 pub fn qpack_dynamic_table_insert(table: *QpackDynamicTable, name: Span<u8>, value: Span<u8>) -> i32
+    if name.len > QPACK_MAX_NAME or value.len > QPACK_MAX_VALUE
+        return QPACK_ERR_TOO_LARGE
     let entry_size: i32 = qpack_entry_size(name.len as i32, value.len as i32)
 
     # Check if entry fits at all
     if entry_size > table.max_size
         return QPACK_ERR_TOO_LARGE
+
+    # Copied before the table moves: evicting and shifting overwrite entries.
+    var fresh: QpackDynEntry
+    qpack_dyn_entry_init(@fresh)
+    for i in 0..name.len
+        fresh.name[i] = name[i]
+    for i in 0..value.len
+        fresh.value[i] = value[i]
+    fresh.name_len = name.len as i32
+    fresh.value_len = value.len as i32
+    fresh.size = entry_size
 
     # Evict until there's room
     while table.current_size + entry_size > table.max_size && table.count > 0
@@ -102,24 +124,7 @@ pub fn qpack_dynamic_table_insert(table: *QpackDynamicTable, name: Span<u8>, val
         qpack_copy_entry(@table.entries[i], @table.entries[i - 1])
         i = i - 1
 
-    # Insert at front
-    var j: i32 = 0
-    while j < name.len && j < 64
-        table.entries[0].name[j] = *(name.ptr + j)
-        j = j + 1
-    table.entries[0].name_len = name.len as i32
-    if name.len > 64
-        table.entries[0].name_len = 64
-
-    j = 0
-    while j < value.len && j < 256
-        table.entries[0].value[j] = *(value.ptr + j)
-        j = j + 1
-    table.entries[0].value_len = value.len as i32
-    if value.len > 256
-        table.entries[0].value_len = 256
-
-    table.entries[0].size = entry_size
+    table.entries[0] = fresh
     table.count = table.count + 1
     table.current_size = table.current_size + entry_size
     table.insert_count = table.insert_count + 1
@@ -340,7 +345,26 @@ pub struct QpackField
     name: Span<u8>
     value: Span<u8>
 
-# Decode field section prefix
+# The Required Insert Count `encoded` stands for in a table that has had
+# `inserted` entries (RFC 9204 4.5.1.1). None when no encoder sends it.
+fn required_insert_count(encoded: i64, inserted: i64) -> Option<i64>
+    if encoded == 0
+        return Some(0)
+    let full_range: i64 = 2 * QPACK_CAPACITY_ENTRIES
+    if encoded > full_range
+        return None
+    let max_value: i64 = inserted + QPACK_CAPACITY_ENTRIES
+    let wrapped: i64 = max_value / full_range * full_range
+    var count: i64 = wrapped + encoded - 1
+    if count > max_value
+        if count <= full_range
+            return None
+        count -= full_range
+    if count == 0
+        return None
+    Some(count)
+
+# Decode field section prefix: the Required Insert Count and the Base.
 pub fn qpack_decode_prefix(dec: *QpackDecoder, buf: *u8, buf_len: i32, ric: *i64, base: *i64) -> i32
     var pos: i32 = 0
 
@@ -350,7 +374,9 @@ pub fn qpack_decode_prefix(dec: *QpackDecoder, buf: *u8, buf_len: i32, ric: *i64
     if ric_len < 0
         return ric_len
     pos = ric_len
-    *ric = ric_encoded
+    match required_insert_count(ric_encoded, dec.dynamic_table.insert_count)
+        Some(count) => *ric = count
+        None => return QPACK_ERR_INVALID
 
     # Decode Sign and Delta Base
     if pos >= buf_len
@@ -363,6 +389,8 @@ pub fn qpack_decode_prefix(dec: *QpackDecoder, buf: *u8, buf_len: i32, ric: *i64
 
     let sign: i32 = ((*(buf + pos) >> 7) & 1) as i32
     if sign != 0
+        if delta_base >= *ric
+            return QPACK_ERR_INVALID
         *base = *ric - delta_base - 1
     else
         match checked_add(*ric, delta_base)
@@ -378,6 +406,8 @@ pub fn qpack_decode_indexed(dec: *QpackDecoder, buf: *u8, buf_len: i32, field: *
         return QPACK_ERR_INCOMPLETE
 
     let first: i32 = (*buf) as i32 & 0xFF
+    if (first & 0x80) == 0
+        return QPACK_ERR_INVALID    # not 1Txxxxxx: another representation
     let is_static: i32 = (first >> 6) & 1
 
     var index: i64 = 0
