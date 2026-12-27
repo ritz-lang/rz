@@ -1,0 +1,295 @@
+# test/test_script.ritz - `.` / `source`, `set -a`, positional parameters
+# and `shift`
+#
+# Each case writes its files into a scratch directory, then runs a body in
+# a captured child that owns a ShellState, enters that directory and runs
+# lines through run_line, so nothing leaks between cases.
+
+import ritzlib.fs { chdir, mkdir, unlink, write_file }
+import ritzlib.string
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { Captured, buf_eq, buf_contains, capture, sandbox_path }
+
+import src.state { ShellState, shell_state_new }
+import src.params { params_set_all }
+import src.shell { run_line, run_script }
+
+# The scratch directory's path: a global holds no String.
+var g_dir_bytes: [256]u8
+var g_dir_len: i64 = 0
+
+fn dir_view() -> StrView
+    let all: [u8] = @g_dir_bytes
+    strview_from_bytes(all[0..g_dir_len])
+
+# Make the scratch directory and remember it; its files are written by put.
+fn make_scratch()
+    let dir: String = sandbox_path("rzsh_script", "d")
+    let _made = mkdir(dir.as_view(), 448)
+    g_dir_len = dir.len()
+    for i in 0..g_dir_len
+        g_dir_bytes[i] = dir.as_view().get(i)
+
+fn scratch_file(name: StrView) -> String
+    var path: String = string_from(dir_view())
+    path.push('/')
+    path.push_str(name)
+    path
+
+# Write `text` to the scratch file `name`.
+[[test_helper]]
+fn put(name: StrView, text: StrView)
+    if g_dir_len == 0
+        make_scratch()
+    let path: String = scratch_file(name)
+    match write_file(path.as_view(), text)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch file is written"
+
+fn tidy(names: [StrView])
+    for name in names
+        let path: String = scratch_file(name)
+        let _gone = unlink(path.as_view())
+
+# The body's shell: installed, in the scratch directory.
+fn enter(st: @&ShellState)
+    st.install()
+    let _in = chdir(dir_view())
+
+# Run `body` captured; fail unless it printed exactly `out` and exited `status`.
+[[test_helper]]
+fn expect(body: fn() -> i32, out: StrView, status: i32)
+    match capture(body)
+        Ok(c) =>
+            assert buf_eq(c.output(), out.as_bytes()), "stdout"
+            assert c.status.exit_code == status
+        Err(_) =>
+            assert false, "capture"
+
+# ----------------------------------------------------------------------------
+# `.` and `source`
+# ----------------------------------------------------------------------------
+
+fn dot_keeps_what_the_file_did() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line(". ./vars.env")
+    run_line("echo $X $Y ; export ; pwd")
+
+[[test]]
+fn test_dot_runs_the_file_in_this_shell() -> i32
+    put("vars.env", "X=one\nexport Y=two\ncd /")
+    expect(dot_keeps_what_the_file_did, "one two\nexport Y=two\n/\n", 0)
+    tidy(["vars.env"])
+    0
+
+fn source_keeps_what_the_file_did() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line("source ./vars2.env ; echo $Z")
+
+[[test]]
+fn test_source_is_dot() -> i32
+    put("vars2.env", "Z=zed")
+    expect(source_keeps_what_the_file_did, "zed\n", 0)
+    tidy(["vars2.env"])
+    0
+
+fn dot_status() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line(". ./last-fails ; echo $?")
+    run_line(". ./last-passes")
+
+[[test]]
+fn test_dot_status_is_the_last_lines() -> i32
+    put("last-fails", "true\nfalse")
+    put("last-passes", "false\ntrue\n")
+    expect(dot_status, "1\n", 0)
+    tidy(["last-fails", "last-passes"])
+    0
+
+fn dot_missing() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line(". ./no-such-file")
+
+fn dot_nothing() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line(".")
+
+[[test]]
+fn test_dot_of_a_missing_file_is_127_and_names_it() -> i32
+    match capture(dot_missing)
+        Ok(c) =>
+            assert c.status.exit_code == 127
+            assert buf_contains(c.err_output(), "./no-such-file"), "names the file"
+        Err(_) =>
+            assert false, "capture"
+    match capture(dot_nothing)
+        Ok(c) =>
+            assert c.status.exit_code == 2, "a usage error"
+            let says: bool = buf_contains(c.err_output(), "filename argument required")
+            assert says, "says what is missing"
+        Err(_) =>
+            assert false, "capture"
+    0
+
+fn dot_bare_name() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line("PATH=/nowhere ; . here.env ; echo $HERE")
+
+[[test]]
+fn test_dot_takes_a_name_without_a_slash_from_the_current_directory() -> i32
+    put("here.env", "HERE=found")
+    expect(dot_bare_name, "found\n", 0)
+    tidy(["here.env"])
+    0
+
+fn dot_self() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line(". ./self.sh ; echo after $?")
+
+[[test]]
+fn test_a_file_that_sources_itself_stops_with_an_error() -> i32
+    put("self.sh", ". ./self.sh")
+    match capture(dot_self)
+        Ok(c) =>
+            assert c.status.signaled == 0, "no stack overflow"
+            assert c.status.exit_code == 0, "the echo after it ran"
+            assert buf_eq(c.output(), "after 1\n"), "it failed"
+            assert buf_contains(c.err_output(), "too deep"), "says why"
+        Err(_) =>
+            assert false, "capture"
+    tidy(["self.sh"])
+    0
+
+# ----------------------------------------------------------------------------
+# set -a / set +a
+# ----------------------------------------------------------------------------
+
+fn allexport_env_file() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line("set -a ; . ./plain.env ; set +a ; LOCAL=no ; export")
+
+[[test]]
+fn test_set_a_exports_every_assignment_of_a_plain_env_file() -> i32
+    put("plain.env", "ADELE_TOKEN_FILE=/home/aaron/.adele-token\nROOM=room-1\n")
+    let want: StrView = "export ADELE_TOKEN_FILE=/home/aaron/.adele-token\nexport ROOM=room-1\n"
+    expect(allexport_env_file, want, 0)
+    tidy(["plain.env"])
+    0
+
+fn set_refuses() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line("set -x")
+
+[[test]]
+fn test_set_refuses_an_option_it_does_not_have() -> i32
+    match capture(set_refuses)
+        Ok(c) =>
+            assert c.status.exit_code == 2
+            assert buf_contains(c.err_output(), "-x"), "names the option"
+        Err(_) =>
+            assert false, "capture"
+    0
+
+# ----------------------------------------------------------------------------
+# Positional parameters
+# ----------------------------------------------------------------------------
+
+fn dot_with_args() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line(". ./show a 'b c' ; echo after $#")
+
+[[test]]
+fn test_dot_with_arguments_gives_them_to_the_file_for_its_run() -> i32
+    put("show", "echo $# $1 \"$2\" $3.")
+    expect(dot_with_args, "2 a b c .\nafter 0\n", 0)
+    tidy(["show"])
+    0
+
+fn dollar_at_keeps_words() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    let _set = params_set_all("me", ["a", "b c", ""])
+    run_line(". ./count \"$@\" ; . ./count $@ ; . ./count \"$*\" ; . ./count $*")
+
+[[test]]
+fn test_quoted_dollar_at_keeps_each_argument_one_word() -> i32
+    put("count", "echo $#")
+    # Unquoted, an empty argument is dropped, as `$UNSET` is; rzsh splits
+    # no expansion into fields, so `b c` stays one word.
+    expect(dollar_at_keeps_words, "3\n2\n1\n2\n", 0)
+    tidy(["count"])
+    0
+
+fn dollar_at_with_none() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line(". ./count2 \"$@\" ; echo \"[$*]\" \"[$@]\" $0")
+
+[[test]]
+fn test_quoted_dollar_at_with_no_arguments_is_no_word() -> i32
+    put("count2", "echo $#")
+    expect(dollar_at_with_none, "0\n[] [] rzsh\n", 0)
+    tidy(["count2"])
+    0
+
+fn ten_args() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    let _set = params_set_all("me", ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"])
+    run_line("echo $0 $9 ${10} $10 ${1}x $11 ${11}.")
+
+[[test]]
+fn test_braces_name_a_parameter_past_nine() -> i32
+    expect(ten_args, "me i j a0 ax a1 .\n", 0)
+    0
+
+fn shifts() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    let _set = params_set_all("me", ["a", "b", "c", "d"])
+    run_line("shift ; echo $# $1 ; shift 2 ; echo $# $1 ; shift 2 ; echo $? $# $1")
+    run_line("shift x")
+
+[[test]]
+fn test_shift_drops_arguments_and_refuses_too_many() -> i32
+    match capture(shifts)
+        Ok(c) =>
+            assert buf_eq(c.output(), "3 b\n1 d\n1 1 d\n"), "renumbered; too far changes nothing"
+            assert c.status.exit_code == 2, "not a number"
+            assert buf_contains(c.err_output(), "shift count"), "says why"
+        Err(_) =>
+            assert false, "capture"
+    0
+
+fn set_dashdash() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line("set -- x 'y z' ; echo $# $2")
+
+[[test]]
+fn test_set_dashdash_replaces_the_arguments() -> i32
+    expect(set_dashdash, "2 y z\n", 0)
+    0
+
+fn script_with_args() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_script(["./args.sh", "room-1", "two words"])
+
+[[test]]
+fn test_run_script_gives_the_script_its_name_and_arguments() -> i32
+    put("args.sh", "echo $0\necho $# $1\necho \"$2\"\nexit 3")
+    expect(script_with_args, "./args.sh\n2 room-1\ntwo words\n", 3)
+    tidy(["args.sh"])
+    0

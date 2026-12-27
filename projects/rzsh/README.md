@@ -13,7 +13,8 @@ The shell provides basic interactive use: a prompt, command history, line editin
 ## Features
 
 - Interactive line editing with backspace
-- Built-in commands: help, exit, cd, pwd, export, unset, pid, echo, clear, ls
+- Built-in commands: help, exit, cd, pwd, export, unset, pid, echo, clear, ls,
+  `.`/`source`, set, shift, wait, kill, trace, poweroff, reboot
 - Shell variables (`N=V`, `export N=V`) and expansion: `$N`, `${N}`, `$?`,
   and `~`, `~/path`, `~user` at the start of a word
 - Quoting (`'...'`, `"..."`, `\x`), `;` and newline lists, `&&` and `||`,
@@ -27,6 +28,25 @@ The shell provides basic interactive use: a prompt, command history, line editin
   (default `/usr/local/bin:/usr/bin:/bin` on Linux, `/bin` on harland);
   exported variables and the inherited environment reach children
 - An interactive rzsh runs each line of `~/.rzshrc` before its first prompt
+- Scripts and env files:
+  - `rzsh FILE ARGS...` runs FILE with `$0` its name and ARGS as `$1`..`$9`,
+    `${10}`..; `$#` counts them, `"$@"` is each one word, `"$*"` all of them
+    as one word, and `shift [N]` drops the first N. Unquoted, `$@` and `$*`
+    are a word per argument too: rzsh splits no expansion into fields.
+  - `. FILE [ARGS...]` (or `source`) runs FILE's lines in this shell, so its
+    variables, exports and `cd` stick; ARGS, if any, are its `$1`.. for that
+    run. A FILE with no `/` is read from the current directory, never looked
+    up on PATH. The status is the last line's; a missing file is 127 and an
+    unreadable one 126, named on stderr; a file that sources itself stops 32
+    levels down with an error.
+  - `set -a` exports every later assignment until `set +a`, so a plain
+    `KEY=VALUE` env file can be exported in one line, and `set -- ARGS`
+    replaces the arguments:
+
+    ```
+    set -a ; . ~/adele.env ; set +a
+    adele agent ...
+    ```
 - Linux programs on Harland: a command the kernel refuses as not native
   (a Linux ELF) runs through `/bin/lx`, in the Alpine root `linux` made,
   in rzsh's working directory with its fds; its exit code (130 after

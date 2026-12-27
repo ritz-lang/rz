@@ -8,6 +8,9 @@
 #              item: see tokenize); a number just before `>`, `>>`, `<` or
 #              `>&` names the descriptor it redirects (`2>err`, `2>&1`)
 #   expansion  $NAME  ${NAME}  $?   (no field splitting, no globbing)
+#   parameters $0..$9  ${10}  $#  $@  $*   ("$@" is one word per argument,
+#              "$*" one word of them all; unquoted, each is one word per
+#              argument)
 #   command    $(LINE): what LINE prints, less its trailing newlines, split
 #              into words at blanks unless it is quoted, assigned to a
 #              variable or names a redirection's file
@@ -37,6 +40,7 @@ import ritzlib.span { Span }
 import ritzlib.ptr { ptr_read }
 import ritzlib.string
 import ritzlib.strview { SplitIter, StrView }
+import params { param, params_count }
 
 # ============================================================================
 # Tokens
@@ -179,6 +183,7 @@ struct Lexer
     quoted: bool     # it had quotes or an escape, so it's kept even if empty
     expanded: bool   # some of it was expanded
     assigns: bool    # it began, as written, with NAME=
+    vanishes: bool   # it holds a "$@" with no arguments: no word if nothing else
     piped: bool      # the last thing written was a `|`: a command must follow
     out: Tokens
     homes: HomeLookup
@@ -214,7 +219,12 @@ fn push_op(lx: @&Lexer, kind: TokKind, fd: i64, width: i64)
 # The String moves into out.words, whose growth moves only the String header,
 # never the bytes the token's StrView points at.
 fn finish_word(lx: @&Lexer)
-    if not lx.quoted and (lx.word).len() == 0
+    let dropped: bool = (lx.vanishes or not lx.quoted) and (lx.word).len() == 0
+    lx.vanishes = false
+    if dropped
+        lx.quoted = false
+        lx.expanded = false
+        lx.assigns = false
         return
     let view: StrView = (lx.word).as_view()
     lx.out.toks.push(Token {
@@ -248,6 +258,38 @@ fn emit_var(lx: @&Lexer, name: StrView)
         Some(v) => emit_str(lx, v)
         None => pass
 
+fn emit_param(lx: @&Lexer, n: i64)
+    match param(n)
+        Some(v) => emit_str(lx, v)
+        None => pass
+
+# The most digits a `${N}` has: a longer run is not a parameter, so parsing
+# one can't overflow.
+const MAX_PARAM_DIGITS: i64 = 9
+
+# The length of the run of digits at the start of `s`.
+fn digits_len(s: StrView) -> i64
+    var n: i64 = 0
+    while n < s.len and ascii_is_digit(s.get(n))
+        n += 1
+    n
+
+# Emits $@ (`each`) or $*. Quoted, "$@" ends the word between arguments,
+# keeping each one word, and "$*" joins them with blanks into one; unquoted,
+# each argument is a word, and an empty one is dropped.
+fn emit_params(lx: @&Lexer, quoted: bool, each: bool)
+    let count: i64 = params_count()
+    if count == 0 and quoted and each
+        lx.vanishes = true
+    for k in 1..count + 1
+        if k > 1
+            if quoted and not each
+                emit(lx, ' ')
+            else
+                finish_word(lx)
+                lx.quoted = quoted
+        emit_param(lx, k)
+
 # lx is at '$'. Emits the expansion, one word when `quoted`, and moves past
 # it. False when it is a command that can't be read.
 fn expand_dollar(lx: @&Lexer, quoted: bool) -> bool
@@ -258,7 +300,24 @@ fn expand_dollar(lx: @&Lexer, quoted: bool) -> bool
         (lx.word).push_i64(g_last_status as i64)
         lx.i += 2
         return true
+    if ascii_is_digit(c)
+        emit_param(lx, (c - '0') as i64)
+        lx.i += 2
+        return true
+    if c == '#'
+        (lx.word).push_i64(params_count())
+        lx.i += 2
+        return true
+    if c == '@' or c == '*'
+        emit_params(lx, quoted, c == '@')
+        lx.i += 2
+        return true
     if c == '{'
+        let digits: i64 = digits_len(rest(lx, 2))
+        if 0 < digits <= MAX_PARAM_DIGITS and at(lx, 2 + digits) == '}'
+            emit_param(lx, rest(lx, 2).take(digits).parse_i64().unwrap_or(0))
+            lx.i += digits + 3
+            return true
         let n: i64 = name_len(rest(lx, 2))
         if n == 0 or at(lx, 2 + n) != '}'
             # Not a well-formed ${NAME}: keep the '$' literally.
@@ -270,7 +329,7 @@ fn expand_dollar(lx: @&Lexer, quoted: bool) -> bool
         return true
     let n: i64 = name_len(rest(lx, 1))
     if n == 0
-        # A lone '$' (end of word, "$ ", "$1"...) stays literal.
+        # A lone '$' (end of word, "$ ", "$-"...) stays literal.
         emit(lx, '$')
         lx.i += 1
         return true
@@ -674,6 +733,7 @@ pub fn tokenize_with(line: StrView, pos: i64, homes: HomeLookup, commands: Comma
     lx.quoted = false
     lx.expanded = false
     lx.assigns = false
+    lx.vanishes = false
     lx.piped = false
     lx.homes = homes
     lx.commands = commands

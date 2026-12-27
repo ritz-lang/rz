@@ -427,6 +427,19 @@ SESSION = [
     ("env | cat", "a pipeline stage sees the exported variable",
      lambda ls: "RZSH_SEEN=exported" in _listing(ls)
      and not any(line.startswith("RZSH_LOCAL=") for line in ls)),
+    # An env file sourced with `.` sets variables in this shell, and a
+    # script gets its arguments, one of them holding a space.
+    ("echo 'SRC_SEEN=sourced' > /tmp/src.env", "echo writes a plain env file",
+     _no_error("rzsh:")),
+    ("set -a ; . /tmp/src.env ; set +a", "`.` runs the env file in this shell, exporting",
+     _no_error("rzsh:")),
+    ("env", "a spawned program sees the variable the sourced file set",
+     lambda ls: "SRC_SEEN=sourced" in _listing(ls)),
+    ("echo 'echo $# $1' > /tmp/args.sh ; echo 'echo \"$2\"' >> /tmp/args.sh",
+     "echo writes a script that prints its arguments", _no_error("rzsh:")),
+    ("rzsh /tmp/args.sh room-1 'two words'", "the script gets both arguments, the second one word",
+     lambda ls: _listing(ls) == ["2 room-1", "two words"]),
+    ("rm /tmp/src.env /tmp/args.sh", "rm removes the env file and the script", _no_error("rm:")),
     # The staged coreutils do real work on the guest, not just appear in
     # /bin: sort ranks redirected input, cp copies it, and rm
     # removes the copy.
