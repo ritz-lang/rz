@@ -23,8 +23,10 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import warnings
@@ -38,6 +40,7 @@ sys.path.insert(0, str(HERE))
 
 import check_test_budget  # noqa: E402
 import ci_local  # noqa: E402
+import exec_tmpdir  # noqa: E402
 from case_table import assert_rows  # noqa: E402
 
 # main.yml's build-all step: the gate's -j when run-gate.sh sets RZ_GATE_JOBS,
@@ -4355,10 +4358,35 @@ jobs:
 """
 
 
+@pytest.fixture
+def exec_bin(tmp_path):
+    """A directory a fake program on PATH can run from.
+
+    tmp_path when its mount allows exec, else a fresh dir under
+    exec_tmpdir's fallback (bangerang's /tmp is noexec).  A fake that can't
+    run is skipped by the PATH lookup, which then finds the real program:
+    a real `qemu-system-x86_64 -machine none` that waits on its console
+    forever.  So when neither dir can run a file, fail now, saying why."""
+    if exec_tmpdir.probe(tmp_path) is None:
+        yield tmp_path / "bin"
+        return
+    fallback = exec_tmpdir.default_fallback()
+    fallback.mkdir(parents=True, exist_ok=True)
+    d = Path(tempfile.mkdtemp(prefix="fake_bin_", dir=fallback))
+    try:
+        why = exec_tmpdir.probe(d)
+        if why is not None:
+            pytest.fail(f"no exec-able dir for a fake program: {tmp_path} is noexec, "
+                        f"and {why}; the real one on PATH would run instead")
+        yield d / "bin"
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
 @pytest.mark.integration
 @pytest.mark.parametrize("mode", [[], ["--parallel"]])
-def test_the_gate_prints_its_qemu_starts_and_boot_wall(tmp_path, monkeypatch, capsys, mode):
-    fake = tmp_path / "bin" / "qemu-system-x86_64"
+def test_the_gate_prints_its_qemu_starts_and_boot_wall(tmp_path, exec_bin, monkeypatch, capsys, mode):
+    fake = exec_bin / "qemu-system-x86_64"
     fake.parent.mkdir()
     fake.write_text("#!/bin/sh\nsleep 0.3\n")
     fake.chmod(0o755)
