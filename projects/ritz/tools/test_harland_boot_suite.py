@@ -13,7 +13,9 @@ init prints, for each suite a `mode=test suite=...` boot runs
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
+import time
 import types
 from pathlib import Path
 
@@ -706,6 +708,33 @@ def test_watch_serial_ends_on_power_off_panic_silence_and_timeout(tmp_path):
     silent = boot_suite.watch_serial(guest("log.write('hung\\n')\ntime.sleep(60)\n"),
                                      tmp_path / "silent.log", idle_secs=1, timeout_secs=60)
     assert silent.end == "silent"
+
+    # A boot ended for silence or its timeout names the test that was running
+    # and prints the serial log's last lines, the evidence a gate's job log
+    # keeps once the boot's files are gone; one that powered off says no more.
+    text = "SUITE lx BOOT secs=1.000\nTEST disk1 START\nTEST disk1 FAIL secs=9.000\nTEST disk4 START\n" + "".join(
+        f"l4: line {i}\n" for i in range(50))
+    assert boot_suite.ended(1, boot_suite.BootLog(text, "silent")) == [
+        "--- boot 1 ended: silent", f"--- running lx/disk4; the last {boot_suite.LAST_WORDS} serial lines:",
+        *[f"  | l4: line {i}" for i in range(50 - boot_suite.LAST_WORDS, 50)]]
+    assert boot_suite.ended(2, boot_suite.BootLog("SUITE lx BOOT secs=1.000\nTEST a START\nTEST a PASS secs=1.000\n",
+                                                  "timeout"))[1] == "--- running no test; the last 3 serial lines:"
+    assert boot_suite.ended(3, boot_suite.BootLog(text, "off")) == ["--- boot 3 ended: off"]
+
+    # Stopped by SIGTERM (the gate's step cap) mid-boot: the same report, then exit 143.
+    serial = tmp_path / "stopped.log"
+    serial.write_text("SUITE lx BOOT secs=1.000\nTEST disk4 START\nl4: disk step fill at 7 ms\n")
+    script = (f"import sys, time; sys.path.insert(0, {str(Path(boot_suite.__file__).parent)!r})\n"
+              "import boot_suite\n"
+              f"boot_suite.until_stopped(4, boot_suite.Path({str(serial)!r}), lambda: time.sleep(30))\n")
+    child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, text=True)
+    time.sleep(1.5)
+    child.terminate()
+    out, _ = child.communicate(timeout=20)
+    assert child.returncode == 143, out
+    assert out.splitlines() == ["--- boot 4 stopped: SIGTERM", "--- running lx/disk4; the last 3 serial lines:",
+                                "  | SUITE lx BOOT secs=1.000", "  | TEST disk4 START",
+                                "  | l4: disk step fill at 7 ms"], out
 
     chatty = boot_suite.watch_serial(
         guest("while True:\n    log.write('.\\n')\n    time.sleep(0.1)\n"),

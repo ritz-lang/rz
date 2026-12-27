@@ -81,6 +81,7 @@ from __future__ import annotations
 import argparse
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -122,6 +123,9 @@ TIMED_OUT = "timeout"
 # How much of a bad test's log `report` prints, from its end: the host's
 # findings are the last lines.
 EXCERPT_LINES = 60
+# How much of a boot's serial log `ended` prints, from its end, when the host
+# ended the boot: the job log keeps it once the boot's files are gone.
+LAST_WORDS = 40
 
 # How often the serial log is read in a boot with drivers: the next test's
 # recording starts within this of the last one's end.
@@ -411,6 +415,44 @@ def watch_serial(argv: list[str], log: Path, idle_secs: float, timeout_secs: flo
     return BootLog(text, end, drivers.finish(logs))
 
 
+def last_words(text: str) -> list[str]:
+    """The test running at the end of serial log `text`, and its last lines."""
+    running = next((f"{s.name}/{t.name}" for s in reversed(split(text).suites)
+                    for t in reversed(s.tests) if t.verdict == "INCOMPLETE"), "no test")
+    tail = text.splitlines()[-LAST_WORDS:]
+    return [f"--- running {running}; the last {len(tail)} serial lines:", *[f"  | {line}" for line in tail]]
+
+
+def ended(count: int, log: BootLog) -> list[str]:
+    """What the job log says of boot `count`'s end: its last words too when
+    the host ended it, for silence or its timeout."""
+    return [f"--- boot {count} ended: {log.end}",
+            *(last_words(log.text) if log.end in (SILENT, TIMED_OUT) else [])]
+
+
+class _Stopped(Exception):
+    """SIGTERM arrived during a boot."""
+
+
+def _stop(signum: int, frame: object) -> None:
+    raise _Stopped
+
+
+def until_stopped(count: int, serial: Path, watch: Callable[[], BootLog]) -> BootLog:
+    """`watch()`, boot `count`, whose serial log is `serial`. A SIGTERM, the
+    gate's step cap, prints the boot's last words and exits 143: watch_serial
+    kills QEMU on the way out."""
+    before = signal.signal(signal.SIGTERM, _stop)
+    try:
+        return watch()
+    except _Stopped:
+        print("\n".join([f"--- boot {count} stopped: SIGTERM",
+                         *last_words(serial.read_text(errors="replace"))]), flush=True)
+        raise SystemExit(128 + signal.SIGTERM) from None
+    finally:
+        signal.signal(signal.SIGTERM, before)
+
+
 def _fmt_secs(secs: float | None) -> str:
     return "-" if secs is None else f"{secs:.3f}"
 
@@ -584,9 +626,10 @@ def _qemu_booter(args: argparse.Namespace) -> Callable[[str], BootLog]:
         drivers = None
         if any(key.split("/")[0] in args.suites.split(",") for key in suite_drivers.DRIVERS):
             drivers = suite_drivers.Drivers(suite_drivers.DRIVERS, args.logs, serial)
-        log = watch_serial(qemu, serial, args.idle_secs, args.boot_timeout,
-                           poll_secs=DRIVEN_POLL_SECS if drivers else 0.1, drivers=drivers)
-        print(f"--- boot {count} ended: {log.end}", flush=True)
+        log = until_stopped(count, serial, lambda: watch_serial(
+            qemu, serial, args.idle_secs, args.boot_timeout,
+            poll_secs=DRIVEN_POLL_SECS if drivers else 0.1, drivers=drivers))
+        print("\n".join(ended(count, log)), flush=True)
         return log
 
     return boot

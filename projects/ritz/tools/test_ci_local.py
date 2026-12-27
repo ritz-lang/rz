@@ -2375,16 +2375,54 @@ jobs:
 
 
 @pytest.mark.integration
-def test_run_step_enforces_a_timeout_not_a_hang(tmp_path, monkeypatch, capsys):
-    """A stalled OVMF/QEMU boot ends at its timeout (rc 124), not forever."""
+def test_run_step_enforces_a_timeout_not_a_hang(tmp_path, monkeypatch, capfd):
+    """A stalled OVMF/QEMU boot ends at its timeout (rc 124), not forever:
+    SIGTERM to the step's group first, so a boot driver can print what it
+    was running, then SIGKILL for whatever of the group is left after the
+    grace. run_step returns only once the whole group is gone, so its last
+    words are out and nothing outlives the step, even when the step's bash
+    died at the SIGTERM before its child."""
     monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
-    step = ci_local.Step("j", "Stalled boot", "sleep 30", ".")
+    monkeypatch.setattr(ci_local, "STOP_GRACE_S", 3.0)
     import time
-    t0 = time.monotonic()
-    rc = ci_local.run_step(step, timeout_s=0.3)
-    assert rc == 124
-    assert time.monotonic() - t0 < 5
-    assert "TIMEOUT" in capsys.readouterr().err
+    pid_file = tmp_path / "child.pid"
+
+    def child(on_term: str) -> str:
+        prog = tmp_path / f"child{len(list(tmp_path.glob('child*.py')))}.py"
+        prog.write_text("import os, signal, sys, time\n"
+                        f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+                        f"{on_term}\n"
+                        "print('started', flush=True)\n"
+                        "time.sleep(30)\n")
+        return f"echo start; {sys.executable} {prog}; echo after"
+
+    def alive(pid: int) -> bool:
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().split(")")[-1].split()[0] != "Z"
+        except FileNotFoundError:
+            return False
+
+    def stops(run, said, slowest):
+        pid_file.unlink(missing_ok=True)
+        t0 = time.monotonic()
+        rc = ci_local.run_step(ci_local.Step("j", "Stalled boot", run, "."), timeout_s=0.5)
+        took = time.monotonic() - t0
+        out, err = capfd.readouterr()
+        assert rc == 124 and "TIMEOUT" in err and took < slowest, (rc, took, err)
+        assert ("said its last words" in out) == said, out
+        if pid_file.exists():
+            assert not alive(int(pid_file.read_text())), "a child outlived the step"
+
+    assert_rows(stops, [
+        ("bash traps TERM and waits", ("trap 'echo said its last words; exit 0' TERM; sleep 30 & wait",
+                                       True, 3)),
+        ("bash ignores TERM: SIGKILL after the grace", ("trap '' TERM; sleep 30", False, 6)),
+        ("a child takes 1 s over its last words: they are out when run_step returns",
+         (child("signal.signal(signal.SIGTERM, lambda *a: (time.sleep(1), "
+                "print('said its last words', flush=True), sys.exit(0)))"), True, 3)),
+        ("a child ignores TERM under a bash that died: SIGKILL reaches it",
+         (child("signal.signal(signal.SIGTERM, signal.SIG_IGN)"), False, 6)),
+    ])
 
 
 def test_private_keep_work_gives_each_boot_its_own_directory(tmp_path, monkeypatch):
