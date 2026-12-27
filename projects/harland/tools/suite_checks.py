@@ -259,6 +259,7 @@ CHECKS: dict[str, Check] = {
         r"l4: munmap isolated", r"l4: preempted ok", r"l4: signal return ok",
         r"l4: handler context ok", r"l4: cancelled ok", r"l4: four vcpus ok",
         r"l4: stress 4000 ok", r"l4: sync ok", r"l4: futex 1000 [1-9]\d*", r"l4: resumed ok",
+        r"l4: clock beside lock gap \d+ us, [1-9]\d* calls held up to \d+ us, limit \d+ us",
         r"l4: other", r"l4: got abcd", r"l4: busy sibling ok",
         r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"]),
     "lx/disk1": _lx_disk,

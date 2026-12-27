@@ -15,6 +15,9 @@
 #   * spawn_background       — start a server beside the test, killed with
 #                              what it started when its owner drops or the
 #                              test dies
+#   * spawn_background_fn    — run an in-process body beside the test,
+#                              ended and collected when its owner drops,
+#                              killed when the test dies (Linux)
 #   * expect_exec            — exec_capture, for a run that must start
 #   * expect_read / expect_write / expect_fixture / expect_fixture_file
 #                            — file I/O that fails the calling test
@@ -457,6 +460,65 @@ pub fn spawn_background(program: @&Command) -> Result<Background, Errno>
     let running: Background = Background { child: child, guard: guard }
     running.guard.watch(@running.child)?
     Ok(running)
+
+# A function running in a forked child beside the test (a writer racing the
+# test's reader, say): ended, then collected, when this drops, and killed
+# when the test process dies first (Linux; a Harland body must end by
+# itself). Its stdin is at EOF and its output is not read: a body that writes
+# dies of SIGPIPE, so a body whose output matters goes to capture.
+pub struct BackgroundFn
+    process: Process
+
+impl Drop for BackgroundFn
+    fn drop(self: @&BackgroundFn)
+        self.process.cleanup()
+
+impl BackgroundFn
+    # The child's process id.
+    pub fn pid(self: @BackgroundFn) -> i32
+        self.process.pid()
+
+    # Block until the body returns: Ok(how it ended; exit_code is its
+    # value), Err(Child) once already collected, or wait4(2)'s Errno.
+    pub fn wait(self: @&BackgroundFn) -> Result<ProcessResult, Errno>
+        self.process.wait()
+
+# Run `body` in a forked child beside the test. Err is the Errno of a
+# failed pipe or fork.
+pub fn spawn_background_fn(body: fn() -> i32) -> Result<BackgroundFn, Errno>
+    g_background_body = Some(body)
+    g_background_parent = process_id()
+    var p: Process = spawn_fn(run_background_body)?
+    p.close_pipes()
+    Ok(BackgroundFn { process: p })
+
+# spawn_fn passes its body nothing: the child reads these from its copy,
+# set just before the fork.
+var g_background_body: Option<fn() -> i32> = None
+var g_background_parent: i32 = 0
+
+# The exit status of a child whose parent died before it could ask to die
+# with it.
+const ORPHANED_STATUS: i32 = 125
+
+fn run_background_body() -> i32
+    if not dies_with(g_background_parent)
+        return ORPHANED_STATUS
+    match g_background_body
+        Some(body) => body()
+        None => unreachable("spawn_background_fn sets the body before the fork")
+
+# Ask for SIGKILL when `parent` dies: false when it is gone already.
+[[target_os = "linux"]]
+fn dies_with(parent: i32) -> bool
+    if set_parent_death_signal(SIGKILL).is_err()
+        return false
+    parent_process_id() == parent
+
+# Harland has no parent-death signal: the body must end by itself.
+[[target_os = "harland"]]
+fn dies_with(parent: i32) -> bool
+    true
 
 # Read `a` into `a_into` and `b` into `b_into` until both are at EOF,
 # reading whichever poll says is ready.  The Fds are borrowed: their owner

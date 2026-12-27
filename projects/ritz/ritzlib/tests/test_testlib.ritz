@@ -12,6 +12,9 @@
 #   spawn_background(program) -> Result<Background, Errno>: `program` beside
 #       the test, killed with what it started when the Background drops or
 #       the test dies.
+#   spawn_background_fn(body) -> Result<BackgroundFn, Errno>: `body` in a
+#       forked child beside the test; wait() gives its value, and dropping
+#       it ends and collects the child.
 #   sandbox_path(prefix, suffix) -> String: "<tmp>/ritz_<prefix>_<pid>_<suffix>",
 #       <tmp> = $TMPDIR if set and non-empty, else /tmp
 #   sandbox_path_under(dir, prefix, suffix) -> String: the same, under `dir`
@@ -33,10 +36,15 @@ import ritzlib.command { Command }
 import ritzlib.os.user { ROOT_USER_ID, user_id }
 import ritzlib.testlib
 import ritzlib.timedread { TimedRead, read_timeout }
+import ritzlib.instant { Instant }
+import ritzlib.mapping { MappedMemory, mmap_anon_shared }
+import ritzlib.time { sleep_ms }
 
 # kill(2)'s signal that only asks whether the process exists.
 const PROBE_SIGNAL: i32 = 0
 const FIFO_CLOSE_MS: i32 = 5000
+# How long an orphaned background body may take to die and be reaped.
+const ORPHAN_GONE_MS: i64 = 5000
 
 # What a background process starts to keep the write end of the fifo in "$0"
 # open for as long as it lives.
@@ -431,6 +439,108 @@ fn test_background_of_a_missing_program_is_noent() -> i32
             assert false, "nothing to run"
         Err(e) =>
             assert e.code() == Errno.NoEnt.code(), "NoEnt"
+    0
+
+# ============================================================================
+# spawn_background_fn: an in-process body beside the test
+# ============================================================================
+
+fn body_exit7() -> i32
+    7
+
+fn body_runs_until_killed() -> i32
+    while true
+        pass
+
+# `body` started with spawn_background_fn.
+[[test_helper]]
+fn background_body(body: fn() -> i32) -> BackgroundFn
+    match spawn_background_fn(body)
+        Ok(running) => running
+        Err(_) =>
+            assert false, "fork"
+            unreachable("a failed assert ends the test")
+
+[[test]]
+fn test_background_fn_wait_gives_the_bodys_value() -> i32
+    var running: BackgroundFn = background_body(body_exit7)
+    match running.wait()
+        Ok(how) =>
+            assert how.signaled == 0, "it returned"
+            assert how.exit_code == 7, "its value"
+        Err(_) =>
+            assert false, "the wait"
+    0
+
+# The pid of a background body seen running, then dropped.
+[[test_helper]]
+fn run_body_and_drop() -> i32
+    let running: BackgroundFn = background_body(body_runs_until_killed)
+    assert kill(running.pid(), PROBE_SIGNAL).is_ok(), "it runs until the drop"
+    running.pid()
+
+[[test]]
+fn test_background_fn_is_killed_and_collected_on_drop() -> i32
+    let pid: i32 = run_body_and_drop()
+    assert kill(pid, PROBE_SIGNAL).is_err(), "the process is gone"
+    match try_wait_any()
+        Ok(_) =>
+            assert false, "a child is left"
+        Err(e) =>
+            assert e.code() == Errno.Child.code(), "no children"
+    0
+
+# A word the test body and its background body share: 1 once the
+# background body runs.
+var g_started: *u64 = null
+
+fn body_says_it_started() -> i32
+    atomic_store(g_started, 1)
+    while true
+        pass
+
+# Start a body that never ends, print its pid once it runs, and die as the
+# runner kills a test past its deadline.
+[[test_helper]]
+fn body_killed_beside_a_body() -> i32
+    let shared: MappedMemory = match mmap_anon_shared(sizeof(u64) as i64)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "a shared page"
+            return 1
+    g_started = shared.bytes().ptr as *u64
+    let running: BackgroundFn = background_body(body_says_it_started)
+    let start: Instant = Instant.now()
+    while atomic_load(g_started) == 0
+        assert start.elapsed().as_millis() < ORPHAN_GONE_MS, "the background body starts"
+    var line: String = string_new()
+    format_into(@&line, "{running.pid()}\n")
+    fd_stdout().write_str(line.as_view())
+    assert kill(process_id(), SIGKILL).is_ok(), "SIGKILL"
+    running.pid()
+
+# Whether process `pid` is gone, reaped, within ORPHAN_GONE_MS.
+fn gone_soon(pid: i32) -> bool
+    let start: Instant = Instant.now()
+    while start.elapsed().as_millis() < ORPHAN_GONE_MS
+        if kill(pid, PROBE_SIGNAL).is_err()
+            return true
+        sleep_ms(1)
+    false
+
+[[test]]
+fn test_background_fn_dies_with_its_test() -> i32
+    match capture(body_killed_beside_a_body)
+        Ok(c) =>
+            assert c.status.signal == SIGKILL, "the test body is killed"
+            let said: String = String.from_bytes(c.output())
+            match said.as_view().trim().parse_i64()
+                Some(pid) =>
+                    assert gone_soon(pid as i32), "its background body dies with it"
+                None =>
+                    assert false, "the body printed its pid"
+        Err(_) =>
+            assert false, "fork"
     0
 
 # ============================================================================

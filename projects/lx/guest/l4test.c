@@ -586,6 +586,49 @@ static int runs_beside(const char *name, void *(*io)(void *)) {
     return computing.ops_beside * 100 < OPS_SHARE * computing.ops_alone ? 82 : 0;
 }
 
+/* --- clock beside a lock holder: one thread reads the clock in a loop
+ * while another keeps lxk's kernel lock in long calls, mapping memory with
+ * MAP_POPULATE, whose every page lxk brings in under the lock. A clock read
+ * never takes the lock, so no gap between two reads is long. */
+enum { HELD_BYTES = 32 << 20, CLOCK_SPIN_US = 500000 };
+static int holder_stop;
+static long holder_longest_us, holder_calls;
+
+static void *lock_holder(void *arg) {
+    while (!__atomic_load_n(&holder_stop, __ATOMIC_ACQUIRE)) {
+        struct timespec from;
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        void *held = mmap(NULL, HELD_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+        if (held == MAP_FAILED) return 0;
+        long took = elapsed_us(&from);
+        if (took > holder_longest_us) holder_longest_us = took;
+        holder_calls++;
+        if (munmap(held, HELD_BYTES)) return 0;
+    }
+    return arg;
+}
+
+static int clock_beside_lock_holder(void) {
+    pthread_t holder;
+    void *held;
+    struct timespec from;
+    long last = 0, gap = 0;
+    holder_stop = 0;
+    start(&holder, lock_holder, &holder_stop);
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    while (last < CLOCK_SPIN_US) {
+        long now = elapsed_us(&from);
+        if (now - last > gap) gap = now - last;
+        last = now;
+    }
+    __atomic_store_n(&holder_stop, 1, __ATOMIC_RELEASE);
+    if (pthread_join(holder, &held) || !held || !holder_calls) return 60;
+    printf("l4: clock beside lock gap %ld us, %ld calls held up to %ld us, limit %d us\n",
+           gap, holder_calls, holder_longest_us, GAP_US);
+    fflush(stdout);
+    return gap < GAP_US ? 0 : 61;
+}
+
 static int shared_fd;
 static void *disk_writer(void *arg) {
     static char records[2][RECORD];
@@ -979,6 +1022,8 @@ int main(int argc, char **argv) {
         if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts)) return 12;
     }
     wr("l4: resumed ok\n");
+    int clock_status = clock_beside_lock_holder();
+    if (clock_status) return clock_status;
 
     start(&worker, other, 0);
     n = (int)read(0, buf, 4);

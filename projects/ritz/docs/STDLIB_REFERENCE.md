@@ -8621,6 +8621,8 @@ so there is no `Result` to match. It re-exports `gvec`, `string`, `strview`,
 | `expect_exec` | `fn(bin: StrView, args: [StrView], env: [StrView], stdin: [u8]) -> Captured` | `exec_capture`, failing the test when the program does not start; its exit status is the caller's to check |
 | `capture` | `fn(body: fn() -> i32) -> Result<Captured, Errno>` | Run a function in a forked child, its stdout and stderr apart |
 | `expect_capture` | `fn(body: fn() -> i32, out: Span<u8>, err: Span<u8>)` | `body` returns 0 having written exactly `out` and `err` |
+| `spawn_background` | `fn(program: @&Command) -> Result<Background, Errno>` | Start a server beside the test, in a process group of its own, on `/dev/null`. Dropping the `Background`, or the test dying, kills the group. `b.pid()` is its pid |
+| `spawn_background_fn` | `fn(body: fn() -> i32) -> Result<BackgroundFn, Errno>` | Run a function in a forked child beside the test (a writer racing the test's reader). `b.wait()` gives how it ended, its value in `exit_code`. Dropping it collects the child, ending it first if it still runs, and on Linux the child is killed if the test dies. Its output is not read: a body that writes dies of SIGPIPE |
 | `buf_eq` | `fn(a: Span<u8>, b: Span<u8>) -> bool` | Same length, same bytes |
 | `buf_contains` | `fn(hay: Span<u8>, needle: Span<u8>) -> bool` | `needle` occurs in `hay` |
 | `is_mapped` | `fn(addr: i64, len: i64) -> bool` | Every page of the range is mapped |

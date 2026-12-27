@@ -58,6 +58,7 @@ import lib.sigframe {
     AltStack, TaskRegs, restarts, read_mcontext, write_mcontext, SA_RESTART, FRAME_BYTES, FRAME_MASK,
     FRAME_MCONTEXT, FRAME_SIGINFO, FRAME_STACK, STACK_T_BYTES,
 }
+import lib.fastclock { FastClock, KernelLock, Unlocked, read_without_waiting }
 import lib.tscclock { Reading, TscClock }
 import lib.prot { ProtError, ProtMap, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE }
 import lib.reclock { LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range, open_owner }
@@ -190,8 +191,8 @@ import lib.pipebuf { PIPE_CAP, PipeBuf, Xfer, PIPE_BOTH, PIPE_READ, PIPE_WRITE }
 import lib.cow {
     discardable, fault_plan, file_shared, in_memory, may_write_file, owes_file, past_eof,
     pte_file_shared, pte_forked, pte_private, pte_protect, pte_resolved, pte_share, pte_untouched,
-    user_leaf, FaultPlan, PTE_ACCESSED, PTE_COW, PTE_DIRTY, PTE_FILE, PTE_LEAF, PTE_PAST_EOF,
-    PTE_SHARED, PTE_W,
+    user_leaf, FaultPlan, PTE_ACCESSED, PTE_COW, PTE_DIRTY, PTE_FILE, PTE_LEAF, PTE_NO_ACCESS,
+    PTE_PAST_EOF, PTE_SHARED, PTE_W,
 }
 import lib.memplan {
     guest_plan, GuestPlan, TaskRoot, PIPE_SLOTS, TASK_CAP, TASK_SLOT_BYTES, UserRoom,
@@ -540,6 +541,10 @@ var g_wall: WallClock
 # Zeroed, as TscClock.new() makes it: no host reading yet.
 var g_tsc_real: TscClock
 var g_tsc_mono: TscClock
+# Their counts and answers, published for clock reads made without the
+# kernel lock (clock_without_lock). Zeroed, as FastClock.new() makes them.
+var g_fast_real: FastClock
+var g_fast_mono: FastClock
 # Whether the call being made sleeps then runs again (SleepEnd.Rerun) or
 # times out (SleepEnd.TimedOut), rather than returning 0 after its sleep.
 var g_sleep_end: SleepEnd
@@ -4164,12 +4169,23 @@ fn clock_read(clock: u64) -> Result<u64, i64>
     match cpu_clock(clock)
         Some(cpu) => return cpu_read(cpu)
         None => pass
+    match host_clock_of(clock)
+        Some(host) => Ok(now_ns(host))
+        None => Err(EINVAL)
+
+# The host clock POSIX clock `clock` reads, CLOCK_REALTIME or
+# CLOCK_MONOTONIC; None for a CPU clock or one lxk does not know.
+fn host_clock_of(clock: u64) -> Option<i64>
+    if cpu_clock(clock).is_some()
+        return None
     let id: i64 = (clock & 0xffffffff) as i64
-    if id == CLOCK_REALTIME or id == 5
-        return Ok(now_ns(CLOCK_REALTIME))
-    if id == CLOCK_MONOTONIC or id == 4 or id == 6 or id == CLOCK_BOOTTIME
-        return Ok(now_ns(CLOCK_MONOTONIC))
-    Err(EINVAL)
+    if id == CLOCK_REALTIME or id == CLOCK_REALTIME_COARSE
+        return Some(CLOCK_REALTIME)
+    if id == CLOCK_MONOTONIC or id == CLOCK_MONOTONIC_RAW or id == CLOCK_MONOTONIC_COARSE
+        return Some(CLOCK_MONOTONIC)
+    if id == CLOCK_BOOTTIME
+        return Some(CLOCK_MONOTONIC)
+    None
 
 # Set the island's CLOCK_REALTIME, the one settable clock. Absolute
 # realtime timers keep their deadlines on it, so they follow the change.
@@ -4189,6 +4205,7 @@ fn linux_clock_settime(clock: u64, va: u64) -> i64
     let host: u64 = host_now_ns(CLOCK_REALTIME)
     let before: u64 = g_wall.read(host)
     g_wall.set(host, target)
+    g_fast_real.set_wall(@g_wall)
     wall_was_set(before, target)
     0
 
@@ -9255,6 +9272,23 @@ fn lock_kernel()
     while atomic_xchg(@g_kernel_lock, 1) != 0
         asm x86_64:
             pause
+    became_holder(page)
+
+# Take the kernel lock only if it is free: false, with nothing changed,
+# while another vCPU holds it. PC_TABLES stays as it was until the lock is
+# taken, so a reader whose try fails is still in ring 3 to shoot_down; once
+# it holds the lock no holder is in shoot_down to miss the change.
+fn try_lock_kernel() -> bool
+    if atomic_xchg(@g_kernel_lock, 1) != 0
+        return false
+    let page: u64 = cpu_page()
+    atomic_store((page + PC_TABLES) as *u64, 0)
+    became_holder(page)
+    true
+
+# The lock is this vCPU's: bring its TLB up to date and make the globals
+# its own. `page` is its own.
+fn became_holder(page: u64)
     tlb_catch_up(page)
     g_cpu = load_u64(page + PC_CPU) as i64
     g_cur = load_u64(page + PC_CUR) as i64
@@ -12938,6 +12972,9 @@ const SIGSTOP_BIT: u64 = 0x40000
 const SIGKILL_BIT: u64 = 0x100
 const CLOCK_REALTIME: i64 = 0
 const CLOCK_BOOTTIME: i64 = 7
+const CLOCK_MONOTONIC_RAW: i64 = 4
+const CLOCK_REALTIME_COARSE: i64 = 5
+const CLOCK_MONOTONIC_COARSE: i64 = 6
 const CAP_LAST_CAP: u64 = 40
 const STACK_LIMIT: u64 = STACK_HI - STACK_LO
 const CPU_MASK_BYTES: u64 = 8
@@ -12953,11 +12990,12 @@ fn now_ns(clock: i64) -> u64
 # The host's `clock` now: counted on the TSC from a recent host reading
 # for the realtime and monotonic clocks, read from the host otherwise.
 fn host_now_ns(clock: i64) -> u64
-    let counted: @&TscClock = if clock == CLOCK_REALTIME then @&g_tsc_real else @&g_tsc_mono
     if clock != CLOCK_REALTIME and clock != CLOCK_MONOTONIC
         return ask_host_clock(clock)
+    let counted: @&TscClock = if clock == CLOCK_REALTIME then @&g_tsc_real else @&g_tsc_mono
+    let published: @&FastClock = if clock == CLOCK_REALTIME then @&g_fast_real else @&g_fast_mono
     let before: u64 = read_tsc()
-    match counted.read(before)
+    match published.locked_read(counted, before)
         Some(ns) => return ns
         None => pass
     let ns: u64 = ask_host_clock(clock)
@@ -12965,7 +13003,7 @@ fn host_now_ns(clock: i64) -> u64
     if ns == 0 or ns == U64_MAX
         return ns
     let reading: Reading = Reading { asked: before, answered: after, ns: ns }
-    counted.sync(@reading)
+    published.locked_sync(counted, @reading)
 
 # The host's `clock` by hypercall; 0 when the host refuses.
 fn ask_host_clock(clock: i64) -> u64
@@ -16526,8 +16564,130 @@ fn busy_elsewhere() -> bool
                 RunKind.Free | RunKind.Zombie => pass
     false
 
+# A clock read answered before the kernel lock, so it never waits behind
+# the holder for a time the published clocks can give. It reads only this
+# vCPU's page, the published clocks and its task's page tables, and writes
+# only what its task could write from ring 3 (store_unlocked); anything
+# else is left to the locked path, which answers as it always has. A stale
+# count takes the lock when it is free (Taken), so the host is read again.
+#
+# The task is still in ring 3 as the other vCPUs see it: PC_TABLES names
+# its tables, so a holder that changes them waits for this vCPU in
+# shoot_down, as for a TLB that may hold the old entries. IF is clear, so
+# a kick or a slice end sent meanwhile is taken as it returns to ring 3.
+fn clock_without_lock() -> ClockPath
+    let nr: u64 = load_u64(save_slot(SAVE_NR))
+    if nr != LINUX_CLOCK_GETTIME and nr != LINUX_GETTIMEOFDAY and nr != LINUX_TIME
+        return ClockPath.NotClock
+    if wants_lxk(load_u64(cpu_page() + PC_CUR) as i64)
+        return ClockPath.Waits
+    let a1: u64 = load_u64(save_slot(SAVE_RDI))
+    let a2: u64 = load_u64(save_slot(SAVE_RSI))
+    let clock: i64 = match clock_of_call(nr, a1)
+        Some(c) => c
+        None => return ClockPath.Waits
+    match time_without_waiting(clock)
+        Time(ns) => match clock_call_unlocked(nr, a1, a2, ns)
+            Some(result) =>
+                store_u64(save_slot(SAVE_RAX), result as u64)
+                ClockPath.Answered
+            None => ClockPath.Waits
+        Taken => ClockPath.Taken
+        Wait => ClockPath.Waits
+
+# The time on host clock `clock`, from its published count, without
+# waiting for the kernel lock.
+fn time_without_waiting(clock: i64) -> Unlocked
+    var lock: LxkLock = LxkLock {}
+    let tsc: u64 = read_tsc()
+    if clock == CLOCK_REALTIME
+        return read_without_waiting(@&g_fast_real, @&lock, tsc)
+    read_without_waiting(@&g_fast_mono, @&lock, tsc)
+
+# How a system call fared before the kernel lock.
+enum ClockPath
+    Answered                # a clock call, its result in the task's rax
+    Taken                   # a clock call whose count was stale: this vCPU took the free lock
+    Waits                   # a clock call only the locked path answers
+    NotClock                # not a clock call
+
+# lxk's kernel lock, tried by a clock read that does not wait for it.
+struct LxkLock
+
+impl KernelLock for LxkLock
+    fn try_take(self: @&LxkLock) -> bool
+        try_lock_kernel()
+
+# True when task `slot`, this vCPU's, has something for lxk to see to
+# before it runs on: a kill from another vCPU, a caught signal, a stop.
+# Other vCPUs set each under the lock this vCPU does not hold, so the words
+# are read atomically; one set just after is sent with a kick, taken as the
+# task returns to ring 3.
+fn wants_lxk(slot: i64) -> bool
+    if not task_ok(slot)
+        return true
+    let task: @Task = @g_tasks[slot]
+    if atomic_load(@task.doom as *i64) != 0 or atomic_load(@task.caught as *u64) != 0
+        return true
+    task.stopped
+
+# The host clock clock call `nr` reads, or None for one the published
+# clocks do not answer (a CPU-time clock, an unknown one).
+fn clock_of_call(nr: u64, a1: u64) -> Option<i64>
+    if nr == LINUX_CLOCK_GETTIME
+        return host_clock_of(a1)
+    Some(CLOCK_REALTIME)
+
+# clock_gettime, gettimeofday or time answered with time `ns` on its clock:
+# the call's result, or None for the locked path.
+fn clock_call_unlocked(nr: u64, a1: u64, a2: u64, ns: u64) -> Option<i64>
+    if nr == LINUX_CLOCK_GETTIME
+        var raw: [16]u8
+        put_timespec(@raw, 0, ns)
+        return if store_unlocked(a2, @raw) then Some(0) else None
+    if nr == LINUX_GETTIMEOFDAY
+        var zone: [8]u8 = [0; 8]
+        if a2 != 0 and not store_unlocked(a2, @zone)
+            return None
+        if a1 == 0
+            return Some(0)
+        var raw: [16]u8
+        put_timeval(@raw, 0, ns)
+        return if store_unlocked(a1, @raw) then Some(0) else None
+    if nr == LINUX_TIME
+        let seconds: u64 = ns / NS_PER_SEC
+        var raw: [8]u8
+        put_u64_bytes(@raw, seconds)
+        if a1 != 0 and not store_unlocked(a1, @raw)
+            return None
+        return Some(seconds as i64)
+    None
+
+# Store `bytes` at user `va` without the kernel lock: false, having stored
+# nothing, unless they fit in one page that is present, the user's,
+# writable and private, where a store needs no fault, copy or dirty mark,
+# each of which is the lock holder's to make.
+fn store_unlocked(va: u64, bytes: [u8]) -> bool
+    let len: u64 = bytes.len as u64
+    if va == 0 or len == 0 or len > PAGE or (va & (PAGE - 1)) > PAGE - len
+        return false
+    let leaf: LeafRef = match find_leaf(read_cr3(), va)
+        Some(l) => l
+        None => return false
+    let needed: u64 = PTE_P | PTE_U | PTE_W
+    if (leaf.raw & needed) != needed or (leaf.raw & (PTE_COW | PTE_SHARED | PTE_NO_ACCESS)) != 0
+        return false
+    let gpa: u64 = (leaf.raw & PTE_ADDR) | (va & (PAGE - 1))
+    for i in 0..bytes.len
+        put_byte(gpa + (i as u64), bytes[i])
+    true
+
 pub fn lxk_on_syscall() -> i64
-    lock_kernel()
+    match clock_without_lock()
+        Answered => return 0
+        Taken => pass
+        Waits => lock_kernel()
+        NotClock => lock_kernel()
     g_yield = false
     g_rerun = false
     g_sleep_ms = 0

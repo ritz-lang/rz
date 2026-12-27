@@ -1,0 +1,327 @@
+import ritzlib.option { Option }
+import ritzlib.mapping { MappedMemory, mmap_anon_shared }
+import ritzlib.testlib { BackgroundFn, spawn_background_fn }
+import lib.clocks { WallClock }
+import lib.tscclock { Count, Reading, TscClock }
+import lib.fastclock { FastClock, KernelLock, Unlocked, read_without_waiting }
+
+const GHZ3: u64 = 3                     # ticks per nanosecond on a 3 GHz counter
+const SECOND: u64 = 1000000000
+const MS: u64 = 1000000
+
+# The host read `ns` at tick `tsc`, in a call that took no time.
+fn prompt(c: @&TscClock, tsc: u64, ns: u64) -> u64
+    let reading: Reading = Reading { asked: tsc, answered: tsc, ns: ns }
+    c.sync(@reading)
+
+# A clock that has seen the host at tick 0 (time 5 s) and one second later.
+fn calibrated() -> TscClock
+    var c: TscClock = TscClock.new()
+    let _first: u64 = prompt(@&c, 0, 5 * SECOND)
+    let _second: u64 = prompt(@&c, SECOND * GHZ3, 6 * SECOND)
+    c
+
+# A fast clock publishing what `c` counts from.
+fn published(c: @TscClock) -> FastClock
+    var fast: FastClock = FastClock.new()
+    let count: Count = c.count()
+    fast.publish(@count)
+    fast
+
+# The tick `ms` milliseconds after `calibrated`'s second reading.
+fn tick_after(ms: u64) -> u64
+    SECOND * GHZ3 + ms * MS * GHZ3
+
+# The locked path's host reading of `ns`, `ms` after the second reading,
+# in a call that took no time.
+fn host_reads(fast: @&FastClock, c: @&TscClock, ms: u64, ns: u64) -> u64
+    let reading: Reading = Reading { asked: tick_after(ms), answered: tick_after(ms), ns: ns }
+    fast.locked_sync(c, @reading)
+
+# The kernel lock, free or held by another vCPU, and how often it was tried.
+struct FakeLock
+    held: bool
+    tries: u64
+
+impl KernelLock for FakeLock
+    fn try_take(self: @&FakeLock) -> bool
+        self.tries += 1
+        if self.held
+            return false
+        self.held = true
+        true
+
+fn free_lock() -> FakeLock
+    FakeLock { held: false, tries: 0 }
+
+fn held_lock() -> FakeLock
+    FakeLock { held: true, tries: 0 }
+
+fn is_taken(got: Unlocked) -> bool
+    match got
+        Taken => true
+        _ => false
+
+fn is_wait(got: Unlocked) -> bool
+    match got
+        Wait => true
+        _ => false
+
+# A read while another vCPU holds the lock: the time, or None for the
+# locked path.
+fn read_held(fast: @&FastClock, tsc: u64) -> Option<u64>
+    var lock: FakeLock = held_lock()
+    match read_without_waiting(fast, @&lock, tsc)
+        Time(ns) => Some(ns)
+        Taken => unreachable("a held lock is not taken")
+        Wait => None
+
+[[test]]
+fn test_fast_clock_answers_nothing_until_published() -> i32
+    var fast: FastClock = FastClock.new()
+    assert read_held(@&fast, 100).is_none(), "nothing published"
+    0
+
+[[test]]
+fn test_fast_clock_counts_from_the_published_reading() -> i32
+    let c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    match read_held(@&fast, tick_after(150))
+        Some(ns) =>
+            assert ns == 6 * SECOND + 150 * MS, "150 ms after the last reading"
+        None =>
+            assert false, "a fresh published count answers"
+    0
+
+[[test]]
+fn test_fast_clock_fresh_count_leaves_the_lock_alone() -> i32
+    let c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    var lock: FakeLock = free_lock()
+    match read_without_waiting(@&fast, @&lock, tick_after(150))
+        Time(ns) =>
+            assert ns == 6 * SECOND + 150 * MS, "counted from the published reading"
+        Taken =>
+            assert false, "a fresh count needs no host reading"
+        Wait =>
+            assert false, "a fresh count answers"
+    assert lock.tries == 0, "nor a try of the lock"
+    0
+
+[[test]]
+fn test_fast_clock_stale_count_takes_a_free_lock() -> i32
+    let c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    var lock: FakeLock = free_lock()
+    match read_without_waiting(@&fast, @&lock, tick_after(1000))
+        Time(_) =>
+            assert false, "with the lock free, the host is read again"
+        Taken =>
+            assert lock.held, "the caller holds the lock"
+        Wait =>
+            assert false, "the lock was free: nothing to wait for"
+    0
+
+[[test]]
+fn test_fast_clock_stale_count_counts_on_while_the_lock_is_held() -> i32
+    let c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    var lock: FakeLock = held_lock()
+    match read_without_waiting(@&fast, @&lock, tick_after(1000))
+        Time(ns) =>
+            assert ns == 7 * SECOND, "a second on, counted at the last rate"
+        Taken =>
+            assert false, "a held lock is not taken"
+        Wait =>
+            assert false, "no wait for the holder"
+    assert lock.tries == 1, "the lock was tried once"
+    0
+
+[[test]]
+fn test_fast_clock_not_timed_takes_a_free_lock_or_waits() -> i32
+    var fast: FastClock = FastClock.new()
+    var free: FakeLock = free_lock()
+    var held: FakeLock = held_lock()
+    assert is_taken(read_without_waiting(@&fast, @&free, 100)), "free: read the host"
+    assert is_wait(read_without_waiting(@&fast, @&held, 100)), "held: nothing to count from"
+    0
+
+[[test]]
+fn test_fast_clock_never_goes_back_across_the_resync() -> i32
+    var c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    let counted_on: u64 = match read_held(@&fast, tick_after(1000))
+        Some(ns) => ns
+        None =>
+            assert false, "a stale count counts on while the lock is held"
+            return 1
+    # The holder lets go; the host, read again, is behind the TSC's count.
+    let synced: u64 = host_reads(@&fast, @&c, 1001, 6 * SECOND + 900 * MS)
+    assert synced >= counted_on, "the re-read host does not take the clock back"
+    match read_held(@&fast, tick_after(1005))
+        Some(ns) =>
+            assert ns >= synced, "nor does the next read without the lock"
+        None => pass
+    let locked: u64 = fast.locked_read(@&c, tick_after(1010)).unwrap_or(0)
+    assert locked > synced, "and the locked path runs on from there"
+    0
+
+[[test]]
+fn test_fast_clock_long_gap_without_a_holder_reads_the_host() -> i32
+    var c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    var lock: FakeLock = free_lock()
+    let minute: u64 = 60000
+    let later: Unlocked = read_without_waiting(@&fast, @&lock, tick_after(minute))
+    assert is_taken(later), "a minute on, nobody holds the lock: no count runs on"
+    let synced: u64 = host_reads(@&fast, @&c, minute, 66 * SECOND + 3 * MS)
+    assert synced == 66 * SECOND + 3 * MS, "the host's time"
+    var after: FakeLock = free_lock()
+    match read_without_waiting(@&fast, @&after, tick_after(minute + 10))
+        Time(ns) =>
+            assert ns == 66 * SECOND + 13 * MS, "counted from the new reading"
+        Taken =>
+            assert false, "fresh again"
+        Wait =>
+            assert false, "fresh again"
+    0
+
+[[test]]
+fn test_fast_clock_gives_up_on_a_publish_that_does_not_finish() -> i32
+    let c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    fast.seq = fast.seq + 1
+    assert read_held(@&fast, tick_after(10)).is_none(), "a publisher stopped mid-publish: no spin"
+    fast.seq = fast.seq + 1
+    assert read_held(@&fast, tick_after(10)).is_some(), "and answers once it has finished"
+    0
+
+[[test]]
+fn test_fast_clock_leaves_a_count_behind_an_earlier_answer_to_the_locked_path() -> i32
+    var c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    let quick: Option<u64> = read_held(@&fast, tick_after(200))
+    assert quick.is_some(), "counted without the lock"
+    let _held: u64 = host_reads(@&fast, @&c, 201, 6 * SECOND + 100 * MS)
+    let stepped_back: Option<u64> = read_held(@&fast, tick_after(205))
+    assert stepped_back.is_none(), "the count stepped back: the locked path runs on"
+    0
+
+[[test]]
+fn test_fast_clock_answers_hold_back_the_locked_path() -> i32
+    var c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    let quick: u64 = match read_held(@&fast, tick_after(100))
+        Some(ns) => ns
+        None => 0
+    assert quick == 6 * SECOND + 100 * MS, "counted without the lock"
+    let lagging: u64 = fast.locked_read(@&c, tick_after(90)).unwrap_or(0)
+    assert lagging >= quick, "a vCPU whose counter lags is not given an earlier time"
+    let still_lagging: u64 = fast.locked_read(@&c, tick_after(95)).unwrap_or(0)
+    assert still_lagging > lagging, "nor the same time again: it runs on from the fast answer"
+    let locked: u64 = fast.locked_read(@&c, tick_after(120)).unwrap_or(0)
+    assert locked == 6 * SECOND + 120 * MS, "the count answers again once past it"
+    match read_held(@&fast, tick_after(110))
+        Some(ns) =>
+            assert ns >= locked, "and a lagging fast read is not given an earlier time"
+        None => pass
+    0
+
+[[test]]
+fn test_fast_clock_runs_on_from_a_fast_answer_on_the_locked_path() -> i32
+    var c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    let _quick: Option<u64> = read_held(@&fast, tick_after(200))
+    let first: u64 = host_reads(@&fast, @&c, 201, 6 * SECOND + 100 * MS)
+    assert first >= 6 * SECOND + 200 * MS, "the host stepped back: not below the fast answer"
+    assert first < 6 * SECOND + 201 * MS, "nor leapt past it"
+    let second: u64 = host_reads(@&fast, @&c, 211, 6 * SECOND + 110 * MS)
+    assert second > first, "and the clock runs on, slowly, from there"
+    0
+
+[[test]]
+fn test_fast_clock_reads_the_published_wall_clock() -> i32
+    let c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    var wall: WallClock = WallClock.host()
+    wall.set(6 * SECOND, 6 * SECOND + 2 * SECOND)
+    fast.set_wall(@wall)
+    let ahead: u64 = read_held(@&fast, tick_after(100)).unwrap_or(0)
+    assert ahead == 8 * SECOND + 100 * MS, "the island's clock, set two seconds ahead"
+    wall.set(6 * SECOND, 5 * SECOND)
+    fast.set_wall(@wall)
+    let behind: u64 = read_held(@&fast, tick_after(110)).unwrap_or(0)
+    assert behind == 5 * SECOND + 110 * MS, "set back, it reads back: the hold is on the host clock"
+    0
+
+# A fast clock in memory two processes share, and what they say to each other.
+struct Race
+    clock: FastClock
+    stop: u64               # set by the reader when it is done
+    publishes: u64          # how many counts the writer has published
+
+# Every count the writer publishes is the same line, one nanosecond a tick:
+# a read that mixes two of them answers late by the bases' difference.
+const RATE_ONE_NS: u64 = 0x100000000
+const FRESH_TICKS: u64 = 250000000
+const READ_TICK: u64 = 0x10000000000
+const READS: u64 = 2000000
+# The writer stops by itself after this many, should the reader die first.
+const MOST_PUBLISHES: u64 = 0x40000000
+const PUBLISHES_BEFORE_READING: u64 = 1000
+
+# The race, in a page shared with the writer's process.
+var g_race: *Race = null
+
+fn race_count(base: u64) -> Count
+    Count {
+        base_tsc: base, base_ns: base, rate: RATE_ONE_NS, fresh_ticks: FRESH_TICKS,
+        fresh_until: 0xFFFFFFFFFFFFFFFF,
+    }
+
+# The writer: publish a new base, as fast as it can, until told to stop.
+fn race_writer() -> i32
+    var base: u64 = 1
+    while base < MOST_PUBLISHES and atomic_load(@g_race.stop as *u64) == 0
+        let count: Count = race_count(base)
+        g_race.clock.publish(@count)
+        atomic_store(@g_race.publishes as *u64, base)
+        base += 1
+    0
+
+# Read the clock READS times on a counter one tick on each time: how many
+# reads it answered, and how many of those gave a time not on the line.
+fn race_reader() -> (u64, u64)
+    while atomic_load(@g_race.publishes as *u64) < PUBLISHES_BEFORE_READING
+        pass
+    var answered: u64 = 0
+    var wrong: u64 = 0
+    for i in 0..READS
+        match read_held(@&g_race.clock, READ_TICK + i)
+            Some(ns) =>
+                answered += 1
+                if ns != READ_TICK + i
+                    wrong += 1
+            None => pass
+    (answered, wrong)
+
+[[test]]
+fn test_fast_clock_read_during_a_publish_is_never_torn() -> i32
+    let shared: MappedMemory = match mmap_anon_shared(sizeof(Race) as i64)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "a shared page"
+            return 1
+    g_race = shared.bytes().ptr as *Race
+    var writer: BackgroundFn = match spawn_background_fn(race_writer)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the writer starts"
+            return 1
+    let (answered, wrong) = race_reader()
+    atomic_store(@g_race.stop as *u64, 1)
+    let waited: bool = writer.wait().is_ok()
+    assert waited, "the writer stops when told"
+    assert wrong == 0, "every answer comes from one published count"
+    assert answered > 0, "and some reads are answered while it publishes"
+    0

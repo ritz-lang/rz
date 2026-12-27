@@ -43,31 +43,77 @@ impl Reading
     fn middle(self: @Reading) -> u64
         self.asked + self.window() / 2
 
-pub struct TscClock
+# What a clock counts from: enough to give the time at a counter with no
+# host reading. A TscClock keeps one and hands out copies, so a reader that
+# holds no lock can count from a copy (lib.fastclock).
+pub struct Count
     base_tsc: u64           # the counter in the middle of the reading counted from
     base_ns: u64            # the host's time in that reading
-    base_window: u64        # and its window, in ticks
     rate: u64               # nanoseconds per tick << RATE_SHIFT; 0 until timed
     fresh_ticks: u64        # FRESH_NS in ticks, at least 1 once timed
     fresh_until: u64        # the counter up to which a read still answers
+
+impl Count
+    pub fn new() -> Count
+        Count { base_tsc: 0, base_ns: 0, rate: 0, fresh_ticks: 0, fresh_until: 0 }
+
+    # The count at counter `tsc`, or None until the counter is timed and
+    # once the reading it counts from is stale.
+    pub fn at(self: @Count, tsc: u64) -> Option<u64>
+        if self.rate == 0 or tsc > self.fresh_until
+            return None
+        Some(self.count(tsc))
+
+    # The count at counter `tsc`, fresh or not: a stale one counts on at the
+    # last rate it was timed at. None until the counter is timed.
+    pub fn run_on(self: @Count, tsc: u64) -> Option<u64>
+        if self.rate == 0
+            return None
+        Some(self.count(tsc))
+
+    fn count(self: @Count, tsc: u64) -> u64
+        self.base_ns + self.ticks_to_ns(self.ticks_since_base(tsc))
+
+    fn ticks_since_base(self: @Count, tsc: u64) -> u64
+        if tsc > self.base_tsc then tsc - self.base_tsc else 0
+
+    # Whole freshness spans, then the rest to the nearest nanosecond: a
+    # stalled reading can be seconds of ticks past the base, and one product
+    # over all of them would overflow.
+    fn ticks_to_ns(self: @Count, ticks: u64) -> u64
+        let half: u64 = (1 as u64) << (RATE_SHIFT - 1)
+        let rest: u64 = ((ticks % self.fresh_ticks) * self.rate + half) >> RATE_SHIFT
+        ticks / self.fresh_ticks * FRESH_NS + rest
+
+pub struct TscClock
+    counted: Count
+    base_window: u64        # the window of the reading counted from, in ticks
     seen: bool              # a host reading has been taken
     last_ns: u64            # the latest time answered: no answer goes back
     last_tsc: u64           # the latest counter an answer was given for
 
 impl TscClock
     pub fn new() -> TscClock
-        TscClock {
-            base_tsc: 0, base_ns: 0, base_window: 0, rate: 0, fresh_ticks: 0,
-            fresh_until: 0, seen: false, last_ns: 0, last_tsc: 0,
-        }
+        TscClock { counted: Count.new(), base_window: 0, seen: false, last_ns: 0, last_tsc: 0 }
 
     # The time at counter `tsc`, or None when the host must be read: until
     # the counter is timed, and once the last reading is stale.
     pub fn read(self: @&TscClock, tsc: u64) -> Option<u64>
-        if self.rate == 0 or tsc > self.fresh_until
-            return None
-        let ns: u64 = self.count(tsc)
-        Some(self.answer(ns, tsc))
+        match self.counted.at(tsc)
+            Some(ns) => Some(self.answer(ns, tsc))
+            None => None
+
+    # What the clock counts from now: a copy that a sync does not change.
+    pub fn count(self: @TscClock) -> Count
+        self.counted
+
+    # Another reader answered `ns` before counter `tsc`: no answer from here
+    # on is earlier, and behind it the clock runs on from there.
+    pub fn floor(self: @&TscClock, ns: u64, tsc: u64)
+        if ns > self.last_ns
+            self.last_ns = ns
+            if tsc > self.last_tsc
+                self.last_tsc = tsc
 
     # Take a host reading. The time to answer: the count when it was
     # answered, held to what the reading allows, unless an earlier answer
@@ -80,12 +126,13 @@ impl TscClock
             self.count_from(reading)
         else if not self.seen or reading.window() < self.base_window / 2
             self.count_from(reading)
-        if self.rate == 0
+        if self.counted.rate == 0
             return self.answer(reading.ns, reading.answered)
-        let latest: u64 = reading.ns + self.ticks_to_ns(reading.window())
-        let counted: u64 = self.count(reading.answered)
+        let latest: u64 = reading.ns + self.counted.ticks_to_ns(reading.window())
+        let counted: u64 = self.counted.count(reading.answered)
         let held: u64 = int_clamp(counted, reading.ns, latest)
-        self.fresh_until = if held == counted then reading.answered + self.fresh_ticks else 0
+        let fresh_until: u64 = reading.answered + self.counted.fresh_ticks
+        self.counted.fresh_until = if held == counted then fresh_until else 0
         self.answer(held, reading.answered)
 
     # True when a reading is far enough past the base to time the counter,
@@ -93,53 +140,39 @@ impl TscClock
     # in a wider window than the base's, would only move the base by up to
     # half that window.
     fn times(self: @TscClock, reading: @Reading) -> bool
-        if not self.seen or reading.ns < self.base_ns + CALIBRATE_NS
+        if not self.seen or reading.ns < self.counted.base_ns + CALIBRATE_NS
             return false
         if reading.window() > self.base_window and self.agrees(reading)
             return false
-        let ticks: u64 = self.ticks_since_base(reading.middle())
+        let ticks: u64 = self.counted.ticks_since_base(reading.middle())
         ticks > 0 and ticks / SPAN_PER_WINDOW >= reading.window() + self.base_window
 
     # Time the counter from the base to a reading that `times` it. The rate
     # stays as it was over a span the fixed point cannot hold, or when the
     # counter all but stood still.
     fn set_rate(self: @&TscClock, reading: @Reading)
-        let span_ns: u64 = reading.ns - self.base_ns
+        let span_ns: u64 = reading.ns - self.counted.base_ns
         if span_ns > RATE_SPAN_NS
             return
-        let rate: u64 = (span_ns << RATE_SHIFT) / self.ticks_since_base(reading.middle())
+        let rate: u64 = (span_ns << RATE_SHIFT) / self.counted.ticks_since_base(reading.middle())
         if rate == 0 or rate > (FRESH_NS << RATE_SHIFT)
             return
-        self.rate = rate
-        self.fresh_ticks = (FRESH_NS << RATE_SHIFT) / rate
+        self.counted.rate = rate
+        self.counted.fresh_ticks = (FRESH_NS << RATE_SHIFT) / rate
 
     # True when the count, when the reading was answered, lies inside what
     # the reading allows.
     fn agrees(self: @TscClock, reading: @Reading) -> bool
-        if self.rate == 0
+        if self.counted.rate == 0
             return false
-        let counted: u64 = self.count(reading.answered)
-        reading.ns <= counted <= reading.ns + self.ticks_to_ns(reading.window())
+        let counted: u64 = self.counted.count(reading.answered)
+        reading.ns <= counted <= reading.ns + self.counted.ticks_to_ns(reading.window())
 
     fn count_from(self: @&TscClock, reading: @Reading)
         self.seen = true
-        self.base_tsc = reading.middle()
-        self.base_ns = reading.ns
+        self.counted.base_tsc = reading.middle()
+        self.counted.base_ns = reading.ns
         self.base_window = reading.window()
-
-    fn count(self: @TscClock, tsc: u64) -> u64
-        self.base_ns + self.ticks_to_ns(self.ticks_since_base(tsc))
-
-    fn ticks_since_base(self: @TscClock, tsc: u64) -> u64
-        if tsc > self.base_tsc then tsc - self.base_tsc else 0
-
-    # Whole freshness spans, then the rest to the nearest nanosecond: a
-    # stalled reading can be seconds of ticks past the base, and one product
-    # over all of them would overflow.
-    fn ticks_to_ns(self: @TscClock, ticks: u64) -> u64
-        let half: u64 = (1 as u64) << (RATE_SHIFT - 1)
-        let rest: u64 = ((ticks % self.fresh_ticks) * self.rate + half) >> RATE_SHIFT
-        ticks / self.fresh_ticks * FRESH_NS + rest
 
     # The time to answer at counter `tsc` for a count of `ns`. Behind an
     # earlier answer, the clock neither goes back nor stands still: it runs on
@@ -147,8 +180,9 @@ impl TscClock
     fn answer(self: @&TscClock, ns: u64, tsc: u64) -> u64
         if ns > self.last_ns
             self.last_ns = ns
-        else if self.rate != 0 and tsc > self.last_tsc
-            self.last_ns = self.last_ns + (self.ticks_to_ns(tsc - self.last_tsc) >> SLEW_SHIFT)
+        else if self.counted.rate != 0 and tsc > self.last_tsc
+            let slewed: u64 = self.counted.ticks_to_ns(tsc - self.last_tsc) >> SLEW_SHIFT
+            self.last_ns = self.last_ns + slewed
         if tsc > self.last_tsc
             self.last_tsc = tsc
         self.last_ns
