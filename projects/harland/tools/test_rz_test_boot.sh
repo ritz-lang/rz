@@ -6,6 +6,7 @@
 #   tools/test_rz_test_boot.sh PACKAGE [PATTERN...] [-k EXPR]
 #   tools/test_rz_test_boot.sh --set [LIST]
 #   tools/test_rz_test_boot.sh --plan [LIST]
+#   tools/test_rz_test_boot.sh --ends
 #
 # PACKAGE is a directory of the monorepo (projects/ssh); the rest is rz test's
 # own: the test files PATTERN names and the tests EXPR selects. With no
@@ -18,6 +19,13 @@
 # package a line, `PACKAGE SECS`, SECS the boot's timeout; `#` starts a
 # comment. --plan checks LIST and prints `PACKAGE SECS` a line, booting
 # nothing.
+#
+# --ends boots once with `-- run=/test/rz_end_check PACKAGE` on the
+# work tree's projects/rz/testdata/fixtures/harland-spin, whose one test file
+# never returns (tier1/src/rz_end_check.ritz): rz test ends it at
+# RITZ_TEST_TIMEOUT, names it failed and runs the next file, and once rz is
+# killed while it runs, it ends too. It passes as a PACKAGE boot does, on
+# "[init] run /test/rz_end_check exited 0".
 #
 # The image is the dev box's, as test_selfbuild_boot.sh assembles it: /bin
 # and /test from out/<compiler>/<profile>, the runtime's link inputs in /lib,
@@ -54,11 +62,13 @@ HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 ROOT_DIR="$(dirname "$PROJECTS_DIR")"
 NATIVE_LIST="$PROJECTS_DIR/indium/rz_test_native.list"
+# The package --ends has rz_end_check test, below the work tree.
+ENDS_FIXTURE=projects/rz/testdata/fixtures/harland-spin
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 usage() {
-    echo "usage: $0 PACKAGE [PATTERN...] [-k EXPR] | --set [LIST] | --plan [LIST]" >&2
+    echo "usage: $0 PACKAGE [PATTERN...] [-k EXPR] | --set [LIST] | --plan [LIST] | --ends" >&2
     exit 2
 }
 
@@ -92,6 +102,11 @@ case "${1:-}" in
         MODE="${1#--}"
         [ "$#" -le 2 ] || usage
         read_list "${2:-$NATIVE_LIST}"
+        set --
+        ;;
+    --ends)
+        MODE=ends
+        [ "$#" -eq 1 ] || usage
         set --
         ;;
     -*) usage ;;
@@ -136,6 +151,10 @@ work_tree_need_goliath2
 for name in rz ritz1 rllvm rld; do
     [ -f "$INITRAMFS_BIN/$name.elf" ] || { echo "FAIL: not in the packaged image: /bin/$name"; exit 1; }
 done
+if [ "$MODE" = ends ]; then
+    ls "$INITRAMFS_TEST"/rz_end_check* >/dev/null 2>&1 \
+        || { echo "FAIL: not in the packaged image: /test/rz_end_check"; exit 1; }
+fi
 SHIM="$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o"
 LINK_SCRIPT="$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld"
 [ -f "$SHIM" ] || setup_error "runtime shim not built: $SHIM (build the ritz1 Harland ELF first)"
@@ -168,15 +187,15 @@ done
 # each boot writes to a copy of its own.
 work_tree_disk "$WORK/src/src.tar" "$WORK/data.pristine.img" 1G || exit 1
 
-# boot_one PACKAGE TIMEOUT LOG [ARGS...]: one boot running `rz test` on
-# PACKAGE, its serial log in LOG. Prints the guest's test output and the
+# boot_one LABEL TIMEOUT LOG PROGRAM [ARGS...]: one boot in which init runs
+# PROGRAM ARGS..., its serial log in LOG. Prints the guest's output and the
 # boot's verdict; returns 0 when it passed.
 boot_one() {
-    local package="$1" timeout="$2" log="$3"
-    shift 3
-    local rz_args="test $WORK_TREE/$package${*:+ $*}"
+    local label="$1" timeout="$2" log="$3" program="$4"
+    shift 4
+    local run="$program${*:+ $*}"
     local vars=() qrc started rc=0
-    printf '%s\n' "-- run=/bin/rz $rz_args" > "$WORK/cmdline"
+    printf '%s\n' "-- run=$run" > "$WORK/cmdline"
     rm -f "$WORK/esp.img"
     python3 "$HARLAND_DIR/inventory/esp_image.py" build "$WORK/esp.img" --no-readme --label HARLAND \
         --file "EFI/BOOT/BOOTX64.EFI=$LOADER_EFI" \
@@ -190,7 +209,7 @@ boot_one() {
     cp --sparse=always "$WORK/data.pristine.img" "$WORK/data.img" \
         || { echo "FAIL: copying the storage disk failed"; return 1; }
 
-    echo "--- boot: rz $rz_args (timeout ${timeout}s)"
+    echo "--- boot: $run (timeout ${timeout}s)"
     started=$(date +%s)
     timeout "$timeout" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m "$GUEST_MEM" \
         -display none -vga none -no-reboot -monitor none -serial "file:$log" \
@@ -203,8 +222,8 @@ boot_one() {
     WALL=$(( $(date +%s) - started ))
     rm -f "$WORK/data.img"
 
-    echo "----- the guest's rz test -----"
-    sed -n '/\[init\] run \/bin\/rz/,$p' "$log" | tr -d '\r' | grep -av "^\[\(kfs\|exit\|sched\|smp\)\]"
+    echo "----- the guest's $label -----"
+    sed -n "/\[init\] run ${program//\//\\/}/,\$p" "$log" | tr -d '\r' | grep -av "^\[\(kfs\|exit\|sched\|smp\)\]"
     echo "-------------------------------"
 
     if [ "$qrc" -eq 124 ]; then
@@ -222,9 +241,9 @@ boot_one() {
         echo "FAIL: a process faulted: $(grep -aF "[fault]" "$log" | head -1 | tr -d '\r')"
         rc=1
     fi
-    grep -aqF "[init] run /bin/rz exited 0" "$log" \
-        || { echo "FAIL: init's run mode did not report rz's exit 0"; rc=1; }
-    echo "rz test $package: boot wall ${WALL}s ($ACCEL)"
+    grep -aqF "[init] run $program exited 0" "$log" \
+        || { echo "FAIL: init's run mode did not report $program's exit 0"; rc=1; }
+    echo "$label: boot wall ${WALL}s ($ACCEL)"
     if [ "$rc" -ne 0 ]; then
         echo "----- serial tail -----"
         tail -c 3000 "$log" | tr -d '\r'
@@ -234,8 +253,16 @@ boot_one() {
     return "$rc"
 }
 
+if [ "$MODE" = ends ]; then
+    boot_one "rz_end_check" "$(accel_timeout "${BOOT_TIMEOUT:-600}")" "$WORK/rz_test.log" \
+        /test/rz_end_check "$WORK_TREE/$ENDS_FIXTURE" || exit 1
+    echo "PASS: the guest's rz test ends a spinning test at its limit and when rz is killed ($ACCEL)"
+    exit 0
+fi
+
 if [ "$MODE" = one ]; then
-    boot_one "${PACKAGES[0]}" "$(accel_timeout "${BOOT_TIMEOUT:-600}")" "$WORK/rz_test.log" "$@" || exit 1
+    boot_one "rz test ${PACKAGES[0]}" "$(accel_timeout "${BOOT_TIMEOUT:-600}")" "$WORK/rz_test.log" \
+        /bin/rz test "$WORK_TREE/${PACKAGES[0]}" "$@" || exit 1
     echo "PASS: the guest ran rz test $WORK_TREE/${PACKAGES[0]}${*:+ $*} ($ACCEL)"
     exit 0
 fi
@@ -245,8 +272,8 @@ failed=0
 for i in "${!PACKAGES[@]}"; do
     pkg="${PACKAGES[$i]}"
     verdict=PASS
-    boot_one "$pkg" "$(accel_timeout "${TIMEOUTS[$i]}")" "$WORK/rz_test.${pkg//\//_}.log" \
-        || { verdict=FAIL; failed=$((failed + 1)); }
+    boot_one "rz test $pkg" "$(accel_timeout "${TIMEOUTS[$i]}")" "$WORK/rz_test.${pkg//\//_}.log" \
+        /bin/rz test "$WORK_TREE/$pkg" || { verdict=FAIL; failed=$((failed + 1)); }
     printf '%s\t%s\t%s\n' "$pkg" "$verdict" "$WALL" >> "$WORK/rz_test.tsv"
 done
 echo "----- rz test on Harland, ${#PACKAGES[@]} package(s) ($ACCEL) -----"

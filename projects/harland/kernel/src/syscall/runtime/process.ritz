@@ -65,7 +65,7 @@ import syscall.runtime.argv {
     ArgsLayout, CMDLINE_BYTES, CaptureError, SpawnArgs, UserStrings, argv_capture, args_footprint,
     args_layout, cmdline_pack, env_capture
 }
-import proc.job { GroupOwner }
+import proc.job { GroupEnd, GroupOwner }
 import proc.table {
     Proc, BLOCK_CHILD, WAIT_ANY_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset,
     proc_enter_init, proc_current, proc_current_pid, proc_current_slot,
@@ -82,11 +82,11 @@ import proc.table {
 import syscall.runtime.job {
     jobs_boot, job_for_spawn, job_may_mark_service,
     job_takes_process, job_process_exited, job_kills_process,
-    job_authority, job_group_for_spawn, job_release_groups,
+    job_authority, job_group_for_spawn, job_release_groups, job_end_with_creator,
 }
 import proc.place { CpuLoad, Placement, place_home, place_is_reserved }
 import proc.spawn_flags {
-    SPAWN_BATCH, SPAWN_EXACT_CAPS, SPAWN_GROUP, SPAWN_SERVICE, SPAWN_STOPPED, spawn_flags_known,
+    SPAWN_BATCH, SPAWN_EXACT_CAPS, SPAWN_SERVICE, SPAWN_STOPPED, spawn_flags_known, spawn_job_of,
 }
 import boot_options { PLACE_AP_WORD, boot_cmdline, cmdline_has_kernel_word }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started, cpu_map_isolated }
@@ -273,7 +273,7 @@ fn spawn_seed_caps(parent_pid: u64, child_pid: u64, caps: SpawnCaps) -> i64
 enum ChildJob
     Inherited           # its parent's job, for a kernel spawn
     In(u64)             # that job, on which the caller holds SPAWN (job_for_spawn)
-    GroupUnder(u64)     # a new group of its own under that job (SPAWN_GROUP)
+    GroupUnder(u64, GroupEnd)   # a new group of its own under that job (SPAWN_GROUP)
 
 # What a new child's capability table starts with.
 enum ChildCaps
@@ -306,9 +306,9 @@ fn spawn_child_begin(
     match job
         Inherited => pass
         In(j) => proc_set_job(slot, j)
-        GroupUnder(j) =>
+        GroupUnder(j, ends) =>
             let owner: GroupOwner = GroupOwner { leader: child_pid, creator: parent_pid }
-            match job_group_for_spawn(j, owner)
+            match job_group_for_spawn(j, owner, ends)
                 Ok(g) => proc_set_job(slot, g)
                 Err(e) =>
                     proc_abort_child(slot)
@@ -850,6 +850,9 @@ fn sys_exit_impl(code: i32) -> i64
         g_jobs.add_cpu_ns(proc_account(slot), proc_own_cpu_ns_now(slot))
         disable_interrupts()
         proc_exit_current(code as i64)
+        # The groups it made to end with it begin to, their processes told
+        # to exit.
+        job_end_with_creator(me.pid)
         # Whoever is ending its job counts again. A group it, or a zombie
         # child it freed, was the last in is freed.
         job_process_exited()
@@ -1088,10 +1091,13 @@ pub fn sys_spawn_io_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let placement: Placement = match spawn_io_placement(rec.flags, job)
         Ok(p) => p
         Err(e) => return e as i64
+    let child_job: ChildJob = match spawn_io_job(rec.flags, job)
+        Some(j) => j
+        None => return Errno.Inval as i64
     let held: bool = (rec.flags & SPAWN_STOPPED) != 0
     let pid: i64 = spawn_bg_from_user(
         rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, placement,
-        spawn_io_job(rec.flags, job), not held, rec.envp as **u8, rec.envc)
+        child_job, not held, rec.envp as **u8, rec.envc)
     if held and pid > 0
         hold_for_parent(pid as u64)
     pid
@@ -1129,11 +1135,15 @@ fn placement_of(class: SchedClass) -> Placement
         Batch => Placement.Batch
 
 # Where a spawn_io record starts the child in job `job`: in a group of its
-# own there for SPAWN_GROUP.
-fn spawn_io_job(flags: u32, job: u64) -> ChildJob
-    if (flags & SPAWN_GROUP) != 0
-        return ChildJob.GroupUnder(job)
-    ChildJob.In(job)
+# own there for SPAWN_GROUP, which ends with the caller for SPAWN_TIED too.
+# None for SPAWN_TIED alone.
+fn spawn_io_job(flags: u32, job: u64) -> Option<ChildJob>
+    match spawn_job_of(flags)
+        Some(placed) =>
+            match placed
+                Named => Some(ChildJob.In(job))
+                Group(ends) => Some(ChildJob.GroupUnder(job, ends))
+        None => None
 
 # spawn_traced(path, argv, argc, *SpawnIo): spawn_io, with the child held
 # while the debug stub (debug/rdb.ritz) plants a breakpoint at its entry in
@@ -1158,9 +1168,12 @@ pub fn sys_spawn_traced_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let job: u64 = match job_for_spawn(rec.job)
         Ok(j) => j
         Err(e) => return e as i64
+    let child_job: ChildJob = match spawn_io_job(rec.flags, job)
+        Some(j) => j
+        None => return Errno.Inval as i64
     let spawned: i64 = spawn_bg_from_user(
         rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, Placement.Interactive,
-        spawn_io_job(rec.flags, job), false, rec.envp as **u8, rec.envc)
+        child_job, false, rec.envp as **u8, rec.envc)
     if spawned < 0
         return spawned
     let pid: u64 = spawned as u64

@@ -1,0 +1,198 @@
+# rz_end_check: the guest's `rz test` ends a test file that runs past its
+# limit, and a test rz leaves behind, however rz ends, ends with it.
+# projects/harland/tools/test_rz_test_boot.sh --ends boots the dev-box image
+# with `-- run=/test/rz_end_check PACKAGE`, PACKAGE the work tree's copy of
+# projects/rz/testdata/fixtures/harland-spin: its test/test_spin.ritz writes
+# its pid to PACKAGE/spinning.pid and computes for ever, and
+# test/test_tail.ritz, the file after it, passes.
+#
+#   limit   rz test PACKAGE with RITZ_TEST_TIMEOUT=5 exits 1, naming
+#           test/test_spin.ritz as the one file of 2 that failed, and the
+#           spinner is gone when rz returns
+#   ends    rz test PACKAGE test_spin with the default limit, killed once the
+#           spinner has written its pid: the spinner is gone within
+#           END_WAIT_MS of rz's exit
+#
+# Each step's line is "[rz_end] <step> ok". Exit 0 (init's exit powers the
+# machine off) when both hold; "[rz_end] FAIL <why>" and exit 1 otherwise.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Pipe, pipe }
+import ritzlib.fs { path_join, read_file, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.job { job_of }
+import ritzlib.os.env { env_iter }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_nanos }
+
+const RZ: StrView = "/bin/rz"
+const SPINNING_PID: StrView = "spinning.pid"
+const SPIN_FILE: StrView = "test_spin"
+const TIMEOUT_SETTING: StrView = "RITZ_TEST_TIMEOUT=5"
+# What rz test prints when the spinner was the one file of two that failed.
+const FAILED_ONE_OF_TWO: StrView = "1 of 2 test file(s) failed"
+const FAILED_SPIN: StrView = "✗ test/test_spin.ritz"
+const STOPPED_AT_LIMIT: StrView = "still ran after 5 s and was stopped"
+# How long the spinner may take to start: rz builds it first, on the guest.
+const START_WAIT_MS: i64 = 600000
+# How long the spinner may outlive rz's exit.
+const END_WAIT_MS: i64 = 5000
+const POLL_MS: i64 = 50
+const NS_PER_MS: i64 = 1000000
+const EXIT_KILLED: i32 = 137
+
+# Why a step did not hold.
+enum Failure
+    Usage                       # no PACKAGE argument
+    Start(Errno)                # /bin/rz did not start
+    Pipe(Errno)                 # no pipe for rz's output
+    Read(Errno)                 # reading rz's output failed
+    Wait(Errno)                 # waiting for rz failed
+    Exit(StrView, i32)          # the step, and rz's exit code it did not want
+    Output(StrView)             # the text rz's output lacks
+    NeverSpun                   # no pid in spinning.pid within START_WAIT_MS
+    Kill(Errno)                 # rz could not be killed
+    Outlived(StrView, i64)      # the step, and the spinner's pid, still running
+
+impl Failure
+    # The "[rz_end] FAIL" line.
+    fn report(self: @Failure)
+        match *self
+            Usage => print("[rz_end] FAIL usage: rz_end_check PACKAGE\n")
+            Start(e) => print("[rz_end] FAIL /bin/rz did not start: {e.message()}\n")
+            Pipe(e) => print("[rz_end] FAIL no pipe for rz's output: {e.message()}\n")
+            Read(e) => print("[rz_end] FAIL reading rz's output: {e.message()}\n")
+            Wait(e) => print("[rz_end] FAIL waiting for rz: {e.message()}\n")
+            Exit(step, code) => print("[rz_end] FAIL {step}: rz exited {code}\n")
+            Output(text) => print("[rz_end] FAIL limit: rz's output lacks \"{text}\"\n")
+            NeverSpun => print("[rz_end] FAIL ends: the spinner never wrote its pid\n")
+            Kill(e) => print("[rz_end] FAIL ends: killing rz: {e.message()}\n")
+            Outlived(step, pid) =>
+                print("[rz_end] FAIL {step}: the spinner, pid {pid}, outlived rz\n")
+
+fn elapsed_ms(since: i64) -> i64
+    (now_nanos() - since) / NS_PER_MS
+
+# Process `pid` has no /sys/proc entry.
+fn gone(pid: i64) -> bool
+    job_of(pid as i32).is_err()
+
+# Process `pid` is gone within `wait_ms`.
+fn gone_within(pid: i64, wait_ms: i64) -> bool
+    let start: i64 = now_nanos()
+    while not gone(pid)
+        if elapsed_ms(start) > wait_ms
+            return false
+        sleep_ms(POLL_MS)
+    true
+
+# The pid the spinner wrote to `pid_file`; None before it has.
+fn read_pid(pid_file: StrView) -> Option<i64>
+    match read_file(pid_file)
+        Ok(text) => text.as_view().trim().parse_i64()
+        Err(_) => None
+
+# The pid in PACKAGE/spinning.pid, once the spinner has written it.
+fn spinner_pid(pid_file: StrView) -> Result<i64, Failure>
+    let start: i64 = now_nanos()
+    loop
+        match read_pid(pid_file)
+            Some(pid) => return Ok(pid)
+            None => pass
+        if elapsed_ms(start) > START_WAIT_MS
+            return Err(Failure.NeverSpun)
+        sleep_ms(POLL_MS)
+
+# `rz test PACKAGE` under a five-second limit: it ends the spinner, says so,
+# runs the file after it and exits 1 naming the one that failed.
+fn check_limit(package: StrView, pid_file: StrView) -> Result<(), Failure>
+    let env: Span<StrView> = env_iter()
+    var entries: Vec<StrView> = vec_new<StrView>()
+    entries.push_span(env)
+    entries.push(TIMEOUT_SETTING)
+    let args: []StrView = [RZ, "test", package]
+    var out: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return Err(Failure.Pipe(e))
+    var cmd: Command = command(RZ, @args)
+    cmd.environment(span_from_vec<StrView>(@entries))
+    cmd.stdout_to(@out.write)
+    cmd.stderr_to(@out.write)
+    var rz: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return Err(Failure.Start(e))
+    let _ = out.write.close()
+    var text: String = string_new()
+    match out.read.read_to_end(@&text)
+        Ok(_) => pass
+        Err(e) =>
+            let _ = rz.kill()
+            let _ = rz.wait()
+            return Err(Failure.Read(e))
+    print("{text.as_view()}")
+    let code: i32 = match rz.wait()
+        Ok(c) => c
+        Err(e) => return Err(Failure.Wait(e))
+    if code != 1
+        return Err(Failure.Exit("limit", code))
+    let wanted: []StrView = [STOPPED_AT_LIMIT, FAILED_ONE_OF_TWO, FAILED_SPIN]
+    for want in wanted
+        if not text.as_view().contains(want)
+            return Err(Failure.Output(want))
+    let pid: i64 = match read_pid(pid_file)
+        Some(p) => p
+        None => return Err(Failure.NeverSpun)
+    if not gone(pid)
+        return Err(Failure.Outlived("limit", pid))
+    Ok(())
+
+# `rz test PACKAGE test_spin`, killed while the spinner runs: the spinner
+# ends with it.
+fn check_ends(package: StrView, pid_file: StrView) -> Result<(), Failure>
+    let _ = unlink(pid_file)
+    let args: []StrView = [RZ, "test", package, SPIN_FILE]
+    var rz: Child = match command(RZ, @args).spawn()
+        Ok(c) => c
+        Err(e) => return Err(Failure.Start(e))
+    let pid: i64 = match spinner_pid(pid_file)
+        Ok(p) => p
+        Err(f) =>
+            let _ = rz.kill()
+            let _ = rz.wait()
+            return Err(f)
+    match rz.kill()
+        Ok(_) => pass
+        Err(e) => return Err(Failure.Kill(e))
+    let code: i32 = match rz.wait()
+        Ok(c) => c
+        Err(e) => return Err(Failure.Wait(e))
+    if code != EXIT_KILLED
+        return Err(Failure.Exit("ends", code))
+    if not gone_within(pid, END_WAIT_MS)
+        return Err(Failure.Outlived("ends", pid))
+    Ok(())
+
+fn run(args: Span<StrView>) -> Result<(), Failure>
+    if args.len() != 2
+        return Err(Failure.Usage)
+    let package: StrView = args[1]
+    let pid_file: String = path_join(package, SPINNING_PID)
+    check_limit(package, pid_file.as_view())?
+    print("[rz_end] limit ok\n")
+    check_ends(package, pid_file.as_view())?
+    print("[rz_end] ends ok\n")
+    Ok(())
+
+pub fn main(args: Span<StrView>) -> i32
+    match run(args)
+        Ok(_) =>
+            print("[rz_end] PASS\n")
+            0
+        Err(f) =>
+            f.report()
+            1

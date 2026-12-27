@@ -29,7 +29,10 @@
 # the pid of the process that spawned it, names it for GroupKill
 # (group_owned_by). A
 # group is freed once no process and no job is left in it
-# (release_empty_groups); a job is freed only when it is ended. Groups may
+# (release_empty_groups); a job is freed only when it is ended. A group
+# made to end with its creator (GroupEnd.WithCreator, SPAWN_TIED) begins to
+# end when that process exits (begin_end_with_creator), and is finished
+# once no live process is left in it (ended_with_creator). Groups may
 # not take the last GROUP_RESERVE slots, so a burst of them never stops a
 # login or a service from getting a job.
 
@@ -77,10 +80,15 @@ impl GroupOwner
     pub fn is(self: @GroupOwner, other: @GroupOwner) -> bool
         self.leader == other.leader and self.creator == other.creator
 
+# What ends a group besides a kill of it or of a job above it.
+pub enum GroupEnd
+    ByKill          # nothing else: it outlives its creator
+    WithCreator     # its creator's exit, however that process exits
+
 # What made a slot: job_create, or a spawn for its child.
 enum SlotKind
     Job
-    Group(GroupOwner)
+    Group(GroupOwner, GroupEnd)
 
 struct JobSlot
     id: u64
@@ -227,15 +235,17 @@ impl JobTable
         self.place(parent, SlotKind.Job)
 
     # A new live group under live job or group `parent`, belonging to
-    # `owner`: its id. Err(NoJob) when `parent` is not live, Err(Full)
-    # while GROUP_RESERVE or fewer slots are free. It has no limits of its
-    # own: what its processes hold is charged to it and every job above.
-    pub fn create_group(self: @&JobTable, parent: u64, owner: GroupOwner) -> Result<u64, JobError>
+    # `owner` and ending as `ends` says: its id. Err(NoJob) when `parent`
+    # is not live, Err(Full) while GROUP_RESERVE or fewer slots are free.
+    # It has no limits of its own: what its processes hold is charged to it
+    # and every job above.
+    pub fn create_group(self: @&JobTable, parent: u64, owner: GroupOwner,
+                        ends: GroupEnd) -> Result<u64, JobError>
         if not self.is_live(parent)
             return Err(JobError.NoJob)
         if self.free_slots() <= GROUP_RESERVE
             return Err(JobError.Full)
-        self.place(parent, SlotKind.Group(owner))
+        self.place(parent, SlotKind.Group(owner, ends))
 
     # A live slot of `kind` under `parent`, in the first free slot under the
     # next id: that id. Err(NoJob) when no slot holds `parent`, Err(Full).
@@ -264,7 +274,7 @@ impl JobTable
     fn slot_is_group(self: @JobTable, i: i64) -> bool
         match self.slots[i].kind
             Job => false
-            Group(_) => true
+            Group(_, _) => true
 
     # The job that holds authority for job `id`: the nearest job at or
     # above it that is not a group. `id` itself for a job, and for an id no
@@ -286,11 +296,66 @@ impl JobTable
     pub fn group_owned_by(self: @JobTable, owner: @GroupOwner) -> Option<u64>
         for i in 0..MAX_JOBS
             match self.slots[i].kind
-                Group(o) =>
+                Group(o, _) =>
                     if o.is(owner)
                         return Some(self.slots[i].id)
                 Job => pass
         None
+
+    # Begin to end every group made to end with process `creator`, which
+    # is exiting, and everything inside them (begin_end): how many there
+    # were. Their processes are the caller's to mark.
+    pub fn begin_end_with_creator(self: @&JobTable, creator: u64) -> i64
+        var ended: i64 = 0
+        for i in 0..MAX_JOBS
+            if self.slots[i].state == JobState.Live and self.slot_tied_to(i, creator)
+                let _ = self.begin_end(self.slots[i].id)
+                ended += 1
+        ended
+
+    # Job `id` is at or under a group that is ending with its creator.
+    pub fn ending_with_creator(self: @JobTable, id: u64) -> bool
+        var cur: u64 = id
+        for hops in 0..MAX_JOBS
+            match self.slot_of(cur)
+                Some(i) =>
+                    if self.slots[i].state == JobState.Ending and self.slot_is_tied(i)
+                        return true
+                    cur = self.slots[i].parent
+                None => return false
+        false
+
+    # A group ending with its creator that no live process is left in
+    # (`live` holds the job of each live process): its id, for the caller
+    # to finish (finish_end), or None. Nobody waits on such a group, so
+    # nothing else frees a job made inside it.
+    pub fn ended_with_creator(self: @JobTable, live: Span<u64>) -> Option<u64>
+        for i in 0..MAX_JOBS
+            if self.slots[i].state == JobState.Ending and self.slot_is_tied(i)
+                let id: u64 = self.slots[i].id
+                if not self.holds_within(live, id)
+                    return Some(id)
+        None
+
+    fn slot_is_tied(self: @JobTable, i: i64) -> bool
+        match self.slots[i].kind
+            Group(_, ends) =>
+                match ends
+                    WithCreator => true
+                    ByKill => false
+            Job => false
+
+    fn slot_tied_to(self: @JobTable, i: i64, creator: u64) -> bool
+        match self.slots[i].kind
+            Group(o, _) => o.creator == creator and self.slot_is_tied(i)
+            Job => false
+
+    # One of `jobs` is job `id` or under it.
+    fn holds_within(self: @JobTable, jobs: Span<u64>, id: u64) -> bool
+        for job in jobs
+            if self.within(job, id)
+                return true
+        false
 
     # Free every group no process is in (`members` holds the job of each
     # process, zombies included) and no job is nested in, repeating until

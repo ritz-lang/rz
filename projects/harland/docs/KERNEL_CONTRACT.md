@@ -139,7 +139,8 @@ struct SpawnIo
     envc: i32                  # extra NAME=VALUE entries at envp
     flags: u32                 # SPAWN_EXACT_CAPS (1): the seeds only; SPAWN_BATCH (2): batch work, off the BSP;
                                # SPAWN_SERVICE (4): a marked service; SPAWN_GROUP (8): a group of its own;
-                               # SPAWN_STOPPED (16): held until SYS_SPAWN_START
+                               # SPAWN_STOPPED (16): held until SYS_SPAWN_START;
+                               # SPAWN_TIED (32), with SPAWN_GROUP: the group ends with the caller
     envp: u64
 fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
 ```
@@ -167,7 +168,9 @@ fn sys_spawn_io(path: *u8, argv: **u8, argc: i32, io: *SpawnIo) -> i64
   children are not marked. SPAWN_SERVICE with SPAWN_BATCH is EINVAL. With
   SPAWN_GROUP the child starts in a new group of its own (see Groups
   below), made with it, and EAGAIN when only the reserve of job slots is
-  left: the child is never started without its group. With SPAWN_STOPPED
+  left: the child is never started without its group. With SPAWN_TIED as
+  well, the group is tied to the caller: it ends when the caller exits
+  (see Groups). SPAWN_TIED without SPAWN_GROUP is EINVAL. With SPAWN_STOPPED
   the child is held for SYS_SPAWN_START (below). Any other flag bit is
   EINVAL, and so is SPAWN_STOPPED for SYS_SPAWN_TRACED.
 - `job` names the job the child starts in (see Jobs below): a JOB handle
@@ -567,7 +570,15 @@ exited and been collected too.
   job or group is left in it; then its parent group is looked at the same
   way. A job made inside a group holds it until the job is ended.
   A job, by contrast, holds its slot until it is ended. The exit of the
-  group's creator neither ends nor frees it. A group may not take the last
+  group's creator neither ends nor frees it, unless the group is tied.
+- **A tied group ends with its creator.** One spawned with SPAWN_TIED
+  ends when the process that spawned its leader exits, by any path (exit,
+  SYS_KILL, a fault, Ctrl-C, the end of its job), as SYS_GROUP_KILL would
+  end it, nested groups and jobs included, but with nobody waiting: its
+  processes are marked to exit (137) as the creator exits, and once none is
+  left alive the kernel frees the group. `ritzlib.command`'s
+  `Command.own_tree` asks for it, so a tool run for someone else never
+  outlives whoever ran it. A group may not take the last
   64 of the 256 slots, so a burst of groups never stops a login or a
   service from getting a job: SPAWN_GROUP is EAGAIN there, while
   SYS_JOB_CREATE still succeeds.

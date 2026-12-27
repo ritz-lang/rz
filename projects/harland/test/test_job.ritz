@@ -7,7 +7,7 @@ import ritzlib.result { Result }
 import ritzlib.option { Option }
 import ritzlib.span { Span }
 import proc.job {
-    JobTable, JobError, JobAccount, JobLimits, JobUsage, GroupOwner, ROOT_JOB, MAX_JOBS,
+    JobTable, JobError, JobAccount, JobLimits, JobUsage, GroupEnd, GroupOwner, ROOT_JOB, MAX_JOBS,
     DEFAULT_CPU_WEIGHT, GROUP_RESERVE, JOB_PAGE_BYTES,
 }
 
@@ -317,15 +317,25 @@ fn test_job_id_at_lists_every_job_once() -> i32
 fn owner(leader: u64, creator: u64) -> GroupOwner
     GroupOwner { leader: leader, creator: creator }
 
-# A new group under `parent` led by `leader`, spawned by `creator`. Fails
-# the calling test if it is refused.
+# A new group under `parent` led by `leader`, spawned by `creator`, that
+# ends as `ends` says. Fails the calling test if it is refused.
 [[test_helper]]
-fn grouped(t: @&JobTable, parent: u64, leader: u64, creator: u64) -> u64
-    match t.create_group(parent, owner(leader, creator))
+fn group_ending(t: @&JobTable, parent: u64, leader: u64, creator: u64, ends: GroupEnd) -> u64
+    match t.create_group(parent, owner(leader, creator), ends)
         Ok(id) => id
         Err(_) =>
             assert false, "a group under a live parent"
             0
+
+# group_ending a group only a kill ends.
+[[test_helper]]
+fn grouped(t: @&JobTable, parent: u64, leader: u64, creator: u64) -> u64
+    group_ending(t, parent, leader, creator, GroupEnd.ByKill)
+
+# group_ending a group that ends when `creator` exits.
+[[test_helper]]
+fn tied(t: @&JobTable, parent: u64, leader: u64, creator: u64) -> u64
+    group_ending(t, parent, leader, creator, GroupEnd.WithCreator)
 
 [[test]]
 fn test_job_table_holds_256_jobs() -> i32
@@ -354,7 +364,7 @@ fn test_group_under_an_ending_or_unknown_job_is_refused() -> i32
     var t: JobTable = fresh()
     let a: u64 = made(@&t, ROOT_JOB)
     assert t.begin_end(a).is_ok(), "end a"
-    match t.create_group(a, owner(10, 2))
+    match t.create_group(a, owner(10, 2), GroupEnd.ByKill)
         Ok(_) =>
             assert false, "no group under an ending job"
         Err(e) =>
@@ -362,7 +372,7 @@ fn test_group_under_an_ending_or_unknown_job_is_refused() -> i32
                 JobError.NoJob => pass
                 _ =>
                     assert false, "NoJob"
-    assert t.create_group(77, owner(10, 2)).is_err(), "no group under no job"
+    assert t.create_group(77, owner(10, 2), GroupEnd.ByKill).is_err(), "no group under no job"
     0
 
 [[test]]
@@ -389,7 +399,7 @@ fn test_group_is_refused_at_the_reserve_while_a_job_is_not() -> i32
         let _ = made(@&t, ROOT_JOB)
     let last: u64 = grouped(@&t, ROOT_JOB, 10, 2)
     assert t.free_slots() == GROUP_RESERVE, "the reserve is left"
-    match t.create_group(ROOT_JOB, owner(11, 2))
+    match t.create_group(ROOT_JOB, owner(11, 2), GroupEnd.ByKill)
         Ok(_) =>
             assert false, "a group may not take the reserve"
         Err(e) =>
@@ -483,4 +493,63 @@ fn test_group_is_scheduled_on_its_authority_job_share() -> i32
         None =>
             assert false, "a group has a share"
     assert t.share_account(99).is_none(), "no job, no share"
+    0
+
+[[test]]
+fn test_group_tied_to_its_creator_begins_to_end_with_it_alone() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let g: u64 = tied(@&t, a, 10, 2)
+    let inner: u64 = grouped(@&t, g, 12, 10)
+    let untied: u64 = grouped(@&t, a, 11, 2)
+    let others: u64 = tied(@&t, a, 13, 3)
+    assert t.begin_end_with_creator(2) == 1, "pid 2 made one group tied to it"
+    assert not t.is_live(g), "its tied group is ending"
+    assert not t.is_live(inner), "with the groups inside it"
+    assert t.is_live(untied), "a group only a kill ends stays"
+    assert t.is_live(others), "another creator's tied group stays"
+    assert t.is_live(a), "the job above stays"
+    assert t.begin_end_with_creator(4) == 0, "pid 4 made none"
+    0
+
+[[test]]
+fn test_group_ending_with_its_creator_holds_what_is_inside_it() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let g: u64 = tied(@&t, a, 10, 2)
+    let inner: u64 = grouped(@&t, g, 12, 10)
+    let job_inside: u64 = made(@&t, inner)
+    let untied: u64 = grouped(@&t, a, 11, 2)
+    assert t.begin_end_with_creator(2) == 1, "end with pid 2"
+    assert t.ending_with_creator(g), "the group itself"
+    assert t.ending_with_creator(job_inside), "a job two groups down"
+    assert not t.ending_with_creator(untied), "an untied group"
+    assert not t.ending_with_creator(a), "the job above"
+    let others: u64 = tied(@&t, a, 13, 3)
+    assert not t.ending_with_creator(others), "a tied group whose creator lives"
+    0
+
+[[test]]
+fn test_group_ended_with_its_creator_is_finished_once_no_live_process_is_in_it() -> i32
+    var t: JobTable = fresh()
+    let a: u64 = made(@&t, ROOT_JOB)
+    let g: u64 = tied(@&t, a, 10, 2)
+    let job_inside: u64 = made(@&t, g)
+    let untied: u64 = grouped(@&t, a, 11, 2)
+    let none: []u64 = [ROOT_JOB]
+    assert t.ended_with_creator(@none).is_none(), "a live tied group is not finished"
+    assert t.begin_end_with_creator(2) == 1, "end with pid 2"
+    assert t.begin_end(untied).is_ok(), "a kill ends the untied one"
+    let in_it: []u64 = [ROOT_JOB, job_inside]
+    assert t.ended_with_creator(@in_it).is_none(), "a process in it holds it"
+    let above_it: []u64 = [ROOT_JOB, a]
+    match t.ended_with_creator(@above_it)
+        Some(id) =>
+            assert id == g, "the tied group is finished, not the killed one"
+        None =>
+            assert false, "nothing is left in it"
+    assert t.release_empty_groups(@none) == 1, "the killed group goes, the tied one is held"
+    t.finish_end(g)
+    assert not t.is_group(g) and not t.is_live(job_inside), "finishing frees both"
+    assert t.ended_with_creator(@none).is_none(), "nothing more to finish"
     0

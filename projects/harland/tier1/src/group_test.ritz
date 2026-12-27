@@ -27,6 +27,9 @@
 #          left, while job_create still makes a job; the count comes back
 #   29-31  a grouped L holding CREATE on its own job J makes a job and starts
 #          M in it: the job is made inside L's group, so stop_group ends M
+#   32-34  tied: C starts W with Command.own_tree, in a group tied to C, and
+#          is killed: W is gone once C is collected, their pipe reaches
+#          EOF, and the group's slot comes back
 #
 # A step whose /sys/pool/jobs read fails fails with that step's number.
 # Exit 0 only if every step holds; a step number is the failure.
@@ -45,6 +48,7 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_of_bytes }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
 import ritzlib.trace { TraceDrain, Tracer }
 
 const CHILD: StrView = "/test/group_child"
@@ -52,6 +56,9 @@ const MAX_JOBS: i64 = 256
 const GROUP_RESERVE: i64 = 64
 const INIT_PID: u64 = 1
 const ROUNDS: i64 = 100
+# How long a tied group may take to end after its creator is collected.
+const TIED_END_MS: i64 = 2000
+const POLL_MS: i64 = 10
 
 fn fail(step: StrView, e: Errno, code: i32) -> i32
     eprint("group_test: {step}: {e.message()}\n")
@@ -270,6 +277,66 @@ fn check_orphan(hold: @Fd) -> i32
         eprint("group_test: the orphan outlived stop_group after its leader was collected\n")
         return 16
     0
+
+# Steps 32-34: a group tied to its creator ends when the creator is
+# killed, with nobody left to GroupKill it.
+fn check_tied(hold: @Fd) -> i32
+    let before: i64 = match jobs_used()
+        Some(n) => n
+        None => return unreadable(32)
+    var report: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return fail("pipe", e, 32)
+    let args: []StrView = [CHILD, "tie"]
+    var cmd: Command = command(CHILD, @args)
+    cmd.stdin_from(hold)
+    cmd.stdout_to(@report.write)
+    var creator: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return fail("start C", e, 32)
+    let _ = report.write.close()
+    var got: [1]i64 = [0; 1]
+    match report.read.read_exact(span_of_bytes<[1]i64>(@&got))
+        Ok(_) => pass
+        Err(e) => return fail("read C's report", e, 32)
+    match creator.kill()
+        Ok(_) => pass
+        Err(e) => return fail("kill C", e, 32)
+    let _ = creator.wait()
+    if not gone_within(got[0], TIED_END_MS)
+        eprint("group_test: the tied child outlived its killed creator\n")
+        return 32
+    if not at_eof(@report.read)
+        eprint("group_test: something in the tied group still holds its pipe\n")
+        return 33
+    if not jobs_back_within(before, TIED_END_MS)
+        eprint("group_test: the tied group's slot did not come back\n")
+        return 34
+    0
+
+# Process `pid` is gone within `wait_ms`.
+fn gone_within(pid: i64, wait_ms: i64) -> bool
+    var waited: i64 = 0
+    while not gone(pid)
+        if waited >= wait_ms
+            return false
+        sleep_ms(POLL_MS)
+        waited += POLL_MS
+    true
+
+# /sys/pool/jobs counts `want` in use within `wait_ms`.
+fn jobs_back_within(want: i64, wait_ms: i64) -> bool
+    var waited: i64 = 0
+    loop
+        match jobs_used()
+            Some(n) =>
+                if n == want
+                    return true
+            None => return false
+        if waited >= wait_ms
+            return false
+        sleep_ms(POLL_MS)
+        waited += POLL_MS
 
 # Steps 17-19: ending a group ends the group started inside it.
 fn check_nested(hold: @Fd) -> i32
@@ -516,7 +583,9 @@ pub fn main() -> i32
         step = check_slots_flat(@hold.read)
     if step == 0
         step = check_reserve(@root, @hold.read)
+    if step == 0
+        step = check_tied(@hold.read)
     if step != 0
         return step
-    print("[group_test] PASS: groups end whole, by their creator only, and lend no authority\n")
+    print("[group_test] PASS: groups end whole, by or with their creator, and lend no authority\n")
     0
