@@ -78,6 +78,34 @@ def signals_fall(lines: list[str]) -> bool:
     return signals == sorted(signals, reverse=True)
 
 
+def radio_settled(seen: bytes, starts: int) -> bool:
+    """Whether resolvd and wifid have both settled on the `starts`th netd svcd
+    started.
+
+    Each service prints as it gets there, so a restarted netd's lines may come
+    before svcd's `started` line or after it. Each line counts from where the
+    previous netd ended, the earliest line that says so; the first netd's
+    count from its start, past what was said of the kernel's netd.
+    """
+    netds = list(SVCD_NETD.finditer(seen))
+    if len(netds) < starts:
+        return False
+    if starts == 1:
+        since = netds[0].end()
+    else:
+        previous = netds[starts - 2]
+        ended = netd_ended(previous.group(1)).search(seen, previous.end())
+        if ended is None:
+            return False
+        since = ended.end()
+    return RADIO_OURS in seen[since:] and RESOLVD_SETTLED in seen[since:]
+
+
+def netd_ended(pid: bytes) -> re.Pattern[bytes]:
+    """The kernel's line as netd `pid` dies, or svcd's as it stops it."""
+    return re.compile(rb"\[net\] netd pid %s died|\[svcd\] stopped netd pid %s\b" % (pid, pid))
+
+
 class Session:
     def __init__(self, con: Console, timeout: float):
         self.con = con
@@ -110,13 +138,8 @@ class Session:
 
     def radio_under_svcd(self, starts: int) -> bool:
         """Wait until wifid holds the radio of the `starts`th netd svcd started."""
-        def found(seen: bytes) -> bool:
-            netds = list(SVCD_NETD.finditer(seen))
-            if len(netds) < starts:
-                return False
-            since = seen[netds[starts - 1].end():]
-            return RADIO_OURS in since and RESOLVD_SETTLED in since
-        return self.wait_for_log(f"wifid takes the radio of svcd's netd number {starts}", found)
+        return self.wait_for_log(f"wifid takes the radio of svcd's netd number {starts}",
+                                 lambda seen: radio_settled(seen, starts))
 
     def networks(self) -> None:
         self.run("wifi scan", "wifi scan lists the access point's networks and no malformed one",

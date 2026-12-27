@@ -234,8 +234,11 @@ def crash_loop(guest: Guest) -> int:
         started = guest.wait(STARTED, since) if waited else None
         rc |= _ok(started is not None and int(waited.group(1)) == want,
                   f"after the next crash svcd waits {want} ms", guest.con.seen[since:])
-        # The next crash is of a netd that had come all the way up.
-        if started is None or guest.wait(LEASE, started.end()) is None:
+        # The next crash is of a netd that had come all the way up. Its lease
+        # line may come before svcd's `started` line, so it counts from where
+        # the killed netd ended.
+        killed = guest.wait(KILLED, since)
+        if started is None or killed is None or guest.wait(LEASE, killed.end()) is None:
             return _ok(False, "the restarted netd configures its lease", guest.con.seen[since:])
     since = guest.crash_netd()
     rc |= _ok(guest.wait(GAVE_UP, since) is not None,
