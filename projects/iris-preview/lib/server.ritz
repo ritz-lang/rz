@@ -47,7 +47,8 @@ const SEND_MS: i32 = 5000
 
 const STATUS_FAILED: i64 = 400
 
-# The descriptor poll(2) skips: a long poll has said all it will.
+# The descriptor poll(2) skips: a long poll that has said all it will, or
+# the listener of a server with no page.
 const NOT_POLLED: i32 = -1
 
 # The most connections held at once: a tab holds two.
@@ -61,12 +62,17 @@ struct Client
     waiting: Option<i64>        # a long poll: the `shown` it has seen
     done: bool                  # answered, or gone
 
-# A live preview served on a listening socket to the holders of a token.
+# The page: where tabs connect, and who may.
+struct Page
+    listener: Socket
+    gate: Gate
+
+# A live preview, served on a listening socket to the holders of a token
+# when it has a page.
 pub struct Server<P>
     live: Live<P>
     sources: Sources
-    listener: Socket
-    gate: Gate
+    page: Option<Page>          # None on a system without sockets
     clients: Vec<Client>
     stamp: u64                  # the sources' stamp the running build is from
     watched: i64                # when the sources were last stamped
@@ -75,11 +81,12 @@ impl<P: Preview> Server<P>
     # `live`'s page on `listener`, for the holders of `gate`'s token, reloaded
     # when `sources` change from how they are now.
     pub fn new(live: Live<P>, sources: Sources, listener: Socket, gate: Gate) -> Server<P>
-        let stamp: u64 = sources.stamp()
-        Server {
-            live: live, sources: sources, listener: listener, gate: gate,
-            clients: vec_new<Client>(), stamp: stamp, watched: now_millis()
-        }
+        served(live, sources, Some(Page { listener: listener, gate: gate }))
+
+    # `live`, reloaded when `sources` change, with no page: for a system
+    # without sockets, where only its owner drives it.
+    pub fn without_page(live: Live<P>, sources: Sources) -> Server<P>
+        served(live, sources, None)
 
     # The preview, as the turns have left it.
     pub fn live(self: @Server<P>) -> @Live<P>
@@ -107,15 +114,18 @@ impl<P: Preview> Server<P>
         reload(@&self.live)
         true
 
-    # The page's address, token and all.
-    pub fn url(self: @Server<P>) -> String
-        self.gate.url()
+    # The page's address, token and all; None with no page.
+    pub fn url(self: @Server<P>) -> Option<String>
+        match @self.page
+            Some(page) => Some(page.gate.url())
+            None => None
 
     # How many connections are held.
     pub fn connections(self: @Server<P>) -> i64
         self.clients.len()
 
-    # Serves until the listener fails: why it did.
+    # Serves until the listener fails: why it did. With no page, until a
+    # poll fails.
     pub fn run(self: @&Server<P>) -> Errno
         loop
             match self.turn(TICK_MS)
@@ -135,7 +145,7 @@ impl<P: Preview> Server<P>
         self.turned(most_ms, also.raw())
 
     fn turned(self: @&Server<P>, most_ms: i32, also: i32) -> Result<bool, Errno>
-        var fds: Vec<PollFd> = poll_list(@self.listener, @self.clients)
+        var fds: Vec<PollFd> = poll_list(@self.page, @self.clients)
         fds.push(PollFd { fd: also, events: POLLIN, revents: 0 })
         match poll(span_from_vec(@fds), most_ms)
             Ok(_) => pass
@@ -144,11 +154,14 @@ impl<P: Preview> Server<P>
                     Intr => return Ok(false)
                     _ => return Err(e)
         let heard: bool = fds[fds.len() - 1].revents != 0
-        for i in 0..self.clients.len()
-            if fds[i + 1].revents != 0
-                hear(@&self.clients[i], @&self.live, @self.gate)
-        if fds[0].revents != 0
-            admit(@&self.listener, @&self.clients)?
+        match @&self.page
+            Some(page) =>
+                for i in 0..self.clients.len()
+                    if fds[i + 1].revents != 0
+                        hear(@&self.clients[i], @&self.live, @page.gate)
+                if fds[0].revents != 0
+                    admit(@&page.listener, @&self.clients)?
+            None => pass
         if now_millis() - self.watched >= WATCH_MS
             let _reloaded: bool = self.settle()
         for i in 0..self.clients.len()
@@ -156,10 +169,21 @@ impl<P: Preview> Server<P>
         drop_done(@&self.clients)
         Ok(heard)
 
-# What to poll: the listener, then each connection still sending its request.
-fn poll_list(listener: @Socket, clients: @Vec<Client>) -> Vec<PollFd>
+fn served<P: Preview>(live: Live<P>, sources: Sources, page: Option<Page>) -> Server<P>
+    let stamp: u64 = sources.stamp()
+    Server {
+        live: live, sources: sources, page: page, clients: vec_new<Client>(), stamp: stamp,
+        watched: now_millis()
+    }
+
+# What to poll: the page's listener (a slot poll skips when there is no
+# page), then each connection still sending its request.
+fn poll_list(page: @Option<Page>, clients: @Vec<Client>) -> Vec<PollFd>
     var fds: Vec<PollFd> = vec_new<PollFd>()
-    fds.push(PollFd { fd: listener.raw(), events: POLLIN, revents: 0 })
+    let listening: i32 = match page
+        Some(p) => p.listener.raw()
+        None => NOT_POLLED
+    fds.push(PollFd { fd: listening, events: POLLIN, revents: 0 })
     for i in 0..clients.len()
         let fd: i32 = match clients[i].waiting
             Some(_) => NOT_POLLED

@@ -51,7 +51,9 @@ and any its scenes add with `Scenes.add_theme`; a scene made with
 
 `iris-mcp` is the same supervisor as MCP tools on stdio (JSON-RPC lines,
 protocol `2025-06-18`), and it serves the page too: it prints the page's
-address on standard error, so a person can watch what the agent does.
+address on standard error, so a person can watch what the agent does. On a
+system without sockets (Harland has none yet) it says so and serves the
+tools alone, and `open` answers "with no page served".
 
 It is opt-in: nothing at the repository's root starts it, since a session
 starts a project's MCP servers unasked, and every room would build
@@ -116,6 +118,7 @@ app asks for; `--scale` is 1 to 4. With no `--scene` the first is drawn.
 | `iris_preview.cli`, `iris_preview.lines` | the supervisor's command line and `iris-mcp`'s; JSON lines cut from bytes |
 | `iris_preview.mcp` | `Mcp`, the tools over a `Server`, and `Opens`, a preview that can be pointed at a package |
 | `iris_preview.mcp_wire`, `iris_preview.mcp_nodes` | JSON-RPC answers, content items, argument readers and the tool list; a node found by role and name, the nearest names, and the tree lines that changed |
+| `iris_preview.opens` | `Opens`: pointing a preview at a package of the workspace, for `open`, and the child preview's way of doing it |
 | `iris_preview.mcp_client` | the agent's side, for a package's tests of its preview over `Mcp` (`projects/calc/test/test_mcp.ritz`) |
 
 ## Giving a package a preview
