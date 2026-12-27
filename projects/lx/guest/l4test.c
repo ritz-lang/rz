@@ -384,6 +384,7 @@ enum {
     STRIDE = 32,                                    /* the file system reads 128 KiB at once */
     RECORDS = 6, RECORD = 70000,                    /* longer than one host call moves */
     EXITS = 30,
+    CALLS = 4,                                      /* outlives_threads' threaded calls */
     SENT = 40,                                      /* blocks */
     FILL_SAID = 1024,                               /* blocks between the fill's lines */
     SPIN_US = 2000000, LATE_MAX = 25, OPS_MIN = 40,               /* percent */
@@ -541,8 +542,12 @@ static int runs_beside(const char *name, void *(*io)(void *)) {
     long ms = elapsed_us(&from) / 1000;
     printf("l4: beside %s late %ld%% computing, %ld ops in %ld ms\n", name, computing, disk_ops, ms);
     printf("l4: beside %s calling late %ld%% with I/O, %ld%% without, limit %d%%\n", name, with_io, without, LATE_MAX);
-    if (disk_failed || !disk_ops) {
+    if (disk_failed) {
         printf("l4: %s failed at step %d\n", name, disk_failed);
+        return 81;
+    }
+    if (!disk_ops) {
+        printf("l4: %s: no op finished in %ld ms\n", name, ms);
         return 81;
     }
     /* The disk has time for 64 reads or 96 syncs while the io thread works. */
@@ -631,6 +636,12 @@ static int call_going(pthread_t *th, struct disk_call *c) {
     return 1;
 }
 
+/* outlives_threads' call `n` of CALLS has ended: a line for the serial log,
+ * so a slow step is not taken for a silent guest. */
+static void call_said(int n) {
+    printf("l4: disk outlives_threads call %d of %d at %ld ms\n", n, CALLS, elapsed_us(&disk_from) / 1000);
+}
+
 /* What another thread does to a call that waits for the disk: closes its
  * descriptor or puts another file there, takes its buffer away, or cancels
  * it. The call ends as if alone, and the next file there is untouched. */
@@ -647,6 +658,7 @@ static int outlives_threads(void) {
         if (pthread_join(th, 0) || c.got) return 96;
         if (replace && close(c.fd)) return 95;
         close(null);
+        call_said(replace + 1);
     }
     int fd = open(disk_path, O_RDWR);
     page = mmap(0, DISK_BLOCK, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -654,8 +666,10 @@ static int outlives_threads(void) {
     struct disk_call gone = { .fd = fd, .reads = 1, .buf = page, .at = 1000 };
     if (!call_going(&th, &gone) || munmap(page, DISK_BLOCK) || pthread_join(th, 0)) return 97;
     if (gone.got != DISK_BLOCK && (gone.got != -1 || gone.err != EFAULT)) return 98;
+    call_said(3);
     struct disk_call cut = { .fd = fd, .reads = 1, .buf = want, .at = 2000 };
     if (!call_going(&th, &cut) || pthread_cancel(th) || pthread_join(th, &end)) return 99;
+    call_said(4);
     char got[DISK_BLOCK];
     disk_fill(want, 3000);
     if (pread(fd, got, sizeof got, 3000L * DISK_BLOCK) != sizeof got || memcmp(got, want, sizeof got)) return 99;
@@ -673,6 +687,7 @@ static int outlives_threads(void) {
         int next = open(disk_path, O_RDONLY);
         nanosleep(&settled, 0);
         if (next < 0 || pread(next, got, 1, 0) != 1 || close(next)) return 103;
+        printf("l4: disk outlives_threads exit %d of %d\n", i + 1, EXITS);
     }
     disk_fill(want, 9);
     if (pread(fd, got, sizeof got, 9L * DISK_BLOCK) != sizeof got || memcmp(got, want, sizeof got)) return 102;
