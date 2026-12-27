@@ -8,6 +8,10 @@ dependency kind, #4865: `projects/ritz/packages.py`), 4 (the link swap,
 packed ritzlib and ritzunit, with a `harland-user` ritzlib archive, #4867:
 `projects/builder/pack_tree.py`).
 
+These are library packages for the build. System packages, the programs
+installed into an Indium machine, are
+[`projects/indium/docs/PACKAGES.md`](../../indium/docs/PACKAGES.md).
+
 **Amends** [`design/PACKAGING_RFC.md`](design/PACKAGING_RFC.md) §3.2
 ("Libraries are always source"). Source stays the artefact of record: a
 package always ships its full source, and every importer reads it. The
