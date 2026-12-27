@@ -12,7 +12,7 @@ import ritzlib.process { Process, ProcessResult, spawn }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_from_bytes, string_new }
-import ritzlib.strview { StrView }
+import ritzlib.strview { SplitIter, StrView }
 import ritzlib.sys { POLLIN, POLLOUT, PollFd }
 import ritzlib.timer { now_millis }
 
@@ -31,6 +31,8 @@ const READ_CHUNK: i64 = 65536
 # How long a program may take over one answer.
 pub const ANSWER_MS: i64 = 10000
 
+const NOTHING_AIMED: StrView = "no package is open"
+
 # How to build a preview and how to run it.
 pub struct Recipe
     rz: String                  # the rz program
@@ -40,7 +42,7 @@ pub struct Recipe
 
 # A preview program, built and run as a recipe says.
 pub struct ProcessPreview
-    recipe: Recipe
+    recipe: Option<Recipe>      # None: aimed at nothing yet
     running: Option<Process>
     answers: Lines
     said: Vec<u8>               # the end of what the program wrote to standard error
@@ -51,9 +53,22 @@ impl ProcessPreview
     # for each answer.
     pub fn new(recipe: Recipe, answer_ms: i64) -> ProcessPreview
         ProcessPreview {
-            recipe: recipe, running: None, answers: Lines.new(MAX_ANSWER),
+            recipe: Some(recipe), running: None, answers: Lines.new(MAX_ANSWER),
             said: vec_new<u8>(), answer_ms: answer_ms
         }
+
+    # A preview aimed at nothing, which builds and starts nothing until
+    # `aim` gives it a recipe.
+    pub fn unaimed(answer_ms: i64) -> ProcessPreview
+        ProcessPreview {
+            recipe: None, running: None, answers: Lines.new(MAX_ANSWER),
+            said: vec_new<u8>(), answer_ms: answer_ms
+        }
+
+    # Builds and starts as `recipe` says from now on. The program that runs
+    # runs on until the next start.
+    pub fn aim(self: @&ProcessPreview, recipe: Recipe)
+        self.recipe = Some(recipe)
 
     # Stops the running program, if one runs.
     pub fn stop(self: @&ProcessPreview)
@@ -82,32 +97,21 @@ impl ProcessPreview
 
 impl Preview for ProcessPreview
     fn build(self: @&ProcessPreview) -> Result<(), PreviewError>
-        let args: [StrView] = [
-            "build", self.recipe.package.as_view(), "--target-os", "linux"
-        ]
-        var build: Process = match spawn(self.recipe.rz.as_view(), args)
-            Ok(p) => p
-            Err(e) => return Err(PreviewError.BuildFailed(cannot_run(self.recipe.rz.as_view(), e)))
-        build.close_stdin()
-        var printed: Vec<u8> = vec_new<u8>()
-        gather(@&build, @&printed)
-        let status: Result<ProcessResult, Errno> = build.wait()
-        build.cleanup()
-        match status
-            Ok(s) =>
-                if s.success()
-                    return Ok(())
-            Err(_) => pass
-        Err(PreviewError.BuildFailed(string_from_bytes(span_from_vec(@printed))))
+        match @self.recipe
+            Some(recipe) => recipe.build()
+            None => Err(PreviewError.BuildFailed(string_from(NOTHING_AIMED)))
 
     fn start(self: @&ProcessPreview) -> Result<(), PreviewError>
         self.stop()
         self.answers = Lines.new(MAX_ANSWER)
         self.said = vec_new<u8>()
+        let recipe: @Recipe = match @self.recipe
+            Some(r) => @r
+            None => return Err(PreviewError.NotStarted(string_from(NOTHING_AIMED)))
         var args: Vec<StrView> = vec_new<StrView>()
-        for i in 0..self.recipe.serve.len()
-            args.push(self.recipe.serve[i].as_view())
-        let program: StrView = self.recipe.program.as_view()
+        for i in 0..recipe.serve.len()
+            args.push(recipe.serve[i].as_view())
+        let program: StrView = recipe.program.as_view()
         let started: Process = match spawn(program, span_from_vec(@args))
             Ok(p) => p
             Err(e) => return Err(PreviewError.NotStarted(cannot_run(program, e)))
@@ -159,6 +163,55 @@ impl ProcessPreview
         let open: bool = read_all_ready(output, @&chunk)
         self.answers.feed(span_from_vec(@chunk))
         open
+
+impl Recipe
+    # Builds the package and names its preview's scenes, as its `--list`
+    # does.
+    pub fn scenes(self: @Recipe) -> Result<Vec<String>, PreviewError>
+        self.build()?
+        let args: [StrView] = ["--list"]
+        let program: StrView = self.program.as_view()
+        var listing: Process = match spawn(program, args)
+            Ok(p) => p
+            Err(e) => return Err(PreviewError.NotStarted(cannot_run(program, e)))
+        listing.close_stdin()
+        var printed: Vec<u8> = vec_new<u8>()
+        gather(@&listing, @&printed)
+        let status: Result<ProcessResult, Errno> = listing.wait()
+        listing.cleanup()
+        let text: String = string_from_bytes(span_from_vec(@printed))
+        match status
+            Ok(st) =>
+                if not st.success()
+                    return Err(PreviewError.Died(text))
+            Err(e) => return Err(PreviewError.NotStarted(cannot_run(program, e)))
+        var names: Vec<String> = vec_new<String>()
+        var lines: SplitIter = text.as_view().split('\n')
+        loop
+            match lines.next()
+                Some(line) =>
+                    if line.len > 0
+                        names.push(string_from(line))
+                None => return Ok(names)
+
+    # Runs `rz build` on the package: Err with what it printed when it
+    # fails.
+    fn build(self: @Recipe) -> Result<(), PreviewError>
+        let args: [StrView] = ["build", self.package.as_view(), "--target-os", "linux"]
+        var build: Process = match spawn(self.rz.as_view(), args)
+            Ok(p) => p
+            Err(e) => return Err(PreviewError.BuildFailed(cannot_run(self.rz.as_view(), e)))
+        build.close_stdin()
+        var printed: Vec<u8> = vec_new<u8>()
+        gather(@&build, @&printed)
+        let status: Result<ProcessResult, Errno> = build.wait()
+        build.cleanup()
+        match status
+            Ok(s) =>
+                if s.success()
+                    return Ok(())
+            Err(_) => pass
+        Err(PreviewError.BuildFailed(string_from_bytes(span_from_vec(@printed))))
 
 # A running program's ends of its three pipes, borrowed from its Process.
 struct Pipes

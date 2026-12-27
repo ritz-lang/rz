@@ -4,8 +4,10 @@
 # A request is a step of the input log (`iris_preview.step`); a point on
 # the surface to click, drag or wheel, which the session names by the node
 # under it and answers with the step it made of it; `frame`, the frame on
-# show, as RGBA rows; or `tree`, the accessibility tree. Every answer is an
-# object with `ok`, and an `error` when it is false. A pointer step goes
+# show, as RGBA rows; `tree`, the accessibility tree, plain and placed;
+# `nodes`, each node of it as an object; `check`, what `iris.ui.check`
+# finds; or `state`, the app's State as its scene puts it. Every answer is
+# an object with `ok`, and an `error` when it is false. A pointer step goes
 # through the display as a desktop's would; a key goes in after the
 # keyboard layout, since a log names keys, not key codes.
 #
@@ -30,12 +32,14 @@ import imaging.image { Image }
 import iris.core.text { AngeloFace }
 import iris.core.theme { Theme }
 import iris.ui.app { App, AppCanvas, AppImages, Request }
+import iris.ui.check { Finding }
 import iris.ui.key { Key }
 import iris.ui.node { Role }
 import iris.ui.ui { UiNode }
 import iris_preview.args { MAX_SIDE, View }
 import iris_preview.display { PreviewDisplay }
 import iris_preview.lines { Lines }
+import iris_preview.scene { NamedTheme }
 import iris_preview.step { MAX_NOTCHES, Offset, Step, Target, step_from_json }
 import prism.apphost.run {
     Host, HostStep, present_canvases, present_pictures, start_canvases, start_pictures
@@ -53,26 +57,45 @@ pub enum Turn
     Acted(Step)                 # carried out: the step as a log keeps it
     Frame
     Tree
+    Nodes
+    Check
+    State
     Refused(String)             # why not
 
 impl Turn
-    # True for the request that needs the frame drawn first.
+    # True for a request that needs the frame drawn first.
     pub fn draws(self: @Turn) -> bool
         match self
-            Frame => true
+            Frame | Check => true
             Acted(_) => false
             Refused(_) => false
-            Tree => false
+            Tree | Nodes | State => false
 
-# An app under a host on a display in memory, and the time it is.
+# An app under a host on a display in memory, the time it is, the themes
+# a `theme` step may name and what puts its State in words.
 pub struct Session<A, M>
     host: Host<A, M, PreviewDisplay, AngeloFace>
     now_ms: i64
+    themes: Vec<NamedTheme>
+    describe: Option<fn(@A) -> String>
 
 impl<A: App<M>, M> Session<A, M>
-    # `app` under a host not yet started, drawn with `face` in `theme`.
+    # `app` under a host not yet started, drawn with `face` in `theme`. It
+    # offers no theme by name and has no words for its State.
     pub fn new(app: A, theme: Theme, face: AngeloFace) -> Session<A, M>
-        Session { host: Host.new(app, PreviewDisplay.new(), face, theme), now_ms: 0 }
+        Session {
+            host: Host.new(app, PreviewDisplay.new(), face, theme), now_ms: 0,
+            themes: vec_new<NamedTheme>(), describe: None
+        }
+
+    # Lets a `theme` step name `theme` as `name`. A later offer of a name
+    # does not replace an earlier one.
+    pub fn offer_theme(self: @&Session<A, M>, name: StrView, theme: Theme)
+        self.themes.push(NamedTheme { name: name, theme: theme })
+
+    # Gives `state` its answer: the text `describe` makes of the app.
+    pub fn describe_with(self: @&Session<A, M>, describe: Option<fn(@A) -> String>)
+        self.describe = describe
 
     # The host, as the turns have left it.
     pub fn host(self: @Session<A, M>) -> @Host<A, M, PreviewDisplay, AngeloFace>
@@ -138,6 +161,9 @@ impl<A: App<M>, M> Session<A, M>
         let step: Step = match verb
             "frame" => return Turn.Frame
             "tree" => return Turn.Tree
+            "nodes" => return Turn.Nodes
+            "check" => return Turn.Check
+            "state" => return Turn.State
             "click_at" | "drag_at" | "wheel_at" =>
                 match self.pointed(verb, @request)
                     Ok(s) => s
@@ -164,11 +190,61 @@ impl<A: App<M>, M> Session<A, M>
             Tree =>
                 put(@&out, "ok", Json.Bool(true))
                 put(@&out, "tree", Json.Str(self.host.describe()))
+                put(@&out, "placed", Json.Str(self.host.ui().describe_placed()))
+            Nodes =>
+                put(@&out, "ok", Json.Bool(true))
+                put(@&out, "nodes", self.nodes())
+            Check =>
+                var found: Vec<Json> = vec_new<Json>()
+                let findings: Vec<Finding> = self.host.check()
+                for i in 0..findings.len()
+                    found.push(Json.Str(findings[i].describe()))
+                put(@&out, "ok", Json.Bool(true))
+                put(@&out, "findings", Json.Array(found))
+            State =>
+                match self.describe
+                    Some(describe) =>
+                        put(@&out, "ok", Json.Bool(true))
+                        put(@&out, "state", Json.Str(describe(self.host.app())))
+                    None => put_error(@&out, "this preview's scenes do not describe their State")
             Refused(why) => put_error(@&out, why.as_view())
         match self.host.take_request()
             Some(request) => put(@&out, "asked", Json.Str(asked_text(@request)))
             None => pass
         out.to_string()
+
+    # Every node in tree order: its role, name, which of the nodes with both
+    # it is, and where it is in logical pixels.
+    fn nodes(self: @Session<A, M>) -> Json
+        var all: Vec<Json> = vec_new<Json>()
+        for i in 0..self.host.ui().len()
+            let node: UiNode = UiNode { index: i }
+            let r = self.host.ui().bounds(node)   # iris's Rect; prism's Size is in scope
+            var one: Json = Json.Object(vec_new<JsonMember>())
+            put(@&one, "role", Json.Str(string_from(self.host.ui().role(node).describe())))
+            put(@&one, "name", Json.Str(string_from(self.host.ui().name(node))))
+            put(@&one, "nth", Json.Number(self.twins_before(node)))
+            put(@&one, "x", Json.Number(round(r.x as f64) as i64))
+            put(@&one, "y", Json.Number(round(r.y as f64) as i64))
+            put(@&one, "width", Json.Number(round(r.width as f64) as i64))
+            put(@&one, "height", Json.Number(round(r.height as f64) as i64))
+            all.push(one)
+        Json.Array(all)
+
+    # How many nodes before `node` in tree order have its role and name.
+    fn twins_before(self: @Session<A, M>, node: UiNode) -> i64
+        let role: Role = self.host.ui().role(node)
+        let name: StrView = self.host.ui().name(node)
+        var nth: i64 = 0
+        for i in 0..self.host.ui().count(role)
+            match self.host.ui().nth(role, i)
+                Some(twin) =>
+                    if twin.index == node.index
+                        break
+                    if self.host.ui().name(twin).eq(name)
+                        nth += 1
+                None => break
+        nth
 
     # The step a click, drag or wheel at a point of the surface makes: its
     # node is the top-most one there that takes the pointer.
@@ -196,22 +272,11 @@ impl<A: App<M>, M> Session<A, M>
 
     # `node` as a log names it, the point (`x`, `y`) taken from its top-left.
     fn target_of(self: @Session<A, M>, node: UiNode, x: i64, y: i64) -> Target
-        let role: Role = self.host.ui().role(node)
-        let name: StrView = self.host.ui().name(node)
         let r = self.host.ui().bounds(node)       # iris's Rect; prism's Size is in scope
-        var nth: i64 = 0
-        for i in 0..self.host.ui().count(role)
-            match self.host.ui().nth(role, i)
-                Some(twin) =>
-                    if twin.index == node.index
-                        break
-                    if self.host.ui().name(twin).eq(name)
-                        nth += 1
-                None => break
         Target {
-            role: role,
-            name: string_from(name),
-            nth: nth,
+            role: self.host.ui().role(node),
+            name: string_from(self.host.ui().name(node)),
+            nth: self.twins_before(node),
             at: Offset { x: x - round(r.x as f64) as i64, y: y - round(r.y as f64) as i64 }
         }
 
@@ -246,9 +311,23 @@ impl<A: App<M>, M> Session<A, M>
             Resize { width, height, scale } =>
                 let size: Size = Size.new((width * scale) as u32, (height * scale) as u32)
                 self.host.display_mut().configure(size, scale as u32)
+            Theme(name) =>
+                let theme: Theme = self.theme_named(name.as_view())?
+                let _themed: HostStep = self.host.set_theme(theme)
             Wait(ms) =>
                 self.now_ms += ms
         Ok(())
+
+    # The theme offered as `name`. Err names the ones there are.
+    fn theme_named(self: @Session<A, M>, name: StrView) -> Result<Theme, String>
+        for i in 0..self.themes.len()
+            if self.themes[i].name.eq(name)
+                return Ok(self.themes[i].theme)
+        var why: String = string_new()
+        format_into(@&why, "no theme is called \"{name}\"; the themes:")
+        for i in 0..self.themes.len()
+            format_into(@&why, " \"{self.themes[i].name}\"")
+        Err(why)
 
     # Where `at`, from the top-left of `t`'s node, is in physical pixels.
     # Err when no node has `t`'s role and name.

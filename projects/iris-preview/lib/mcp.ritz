@@ -1,0 +1,502 @@
+# mcp: `iris-mcp`, a package's preview as tools for an agent, over the
+# Model Context Protocol (projects/iris/docs/DESIGN.md §14.5): JSON-RPC a
+# line at a time on standard input and output, over the supervisor that
+# serves the page, so a person can watch the page while the agent works.
+#
+# Every tool but `open` settles first: when a source changed since the
+# running build, it builds, restarts and replays before it answers, and a
+# build that fails is the tool's error, with the compiler's words. A tool
+# that acts answers with the steps it took, the request the app made of its
+# window, and the lines of the placed tree that changed. A node is named by
+# its role and name, with `nth` for a twin; a name that matches nothing is
+# an error that lists the nearest.
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import imaging.image { Image }
+import imaging.png_encode { png_encode }
+import iris.ui.key { Key }
+import iris_preview.args { MAX_SCALE }
+import iris_preview.child { ProcessPreview, Recipe }
+import iris_preview.cli { Supervise }
+import iris_preview.keys { key_named }
+import iris_preview.lines { Lines }
+import iris_preview.live { Frame, Preview, PreviewError, Problem }
+import iris_preview.mcp_nodes { Spotted, changes, spot }
+import iris_preview.mcp_wire {
+    INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR, image_item, initialized,
+    number_arg, offset_arg, one_text, put_field, rpc_error, rpc_result, send_answer,
+    size_arg, text_arg, text_item, tool_list
+}
+import iris_preview.server { Server }
+import iris_preview.step { MAX_WAIT_MS, Offset, Step }
+import iris_preview.watch { Sources, package_sources_of }
+
+# The longest request line read, in bytes, and a read's: a tool call is a
+# short object.
+const MAX_REQUEST: i64 = 1048576
+const READ_CHUNK: i64 = 4096
+
+# The longest the loop waits on the page and the agent before it stamps
+# the sources again.
+const TICK_MS: i32 = 50
+
+const TOO_LONG: StrView = "a request line that long"
+const NOTHING_OPEN: StrView = "nothing is open: `open` a package and a scene first"
+
+# A preview the server can point at a package of the workspace.
+pub trait Opens
+    # Builds `asked`'s package in the workspace at `root` and names its
+    # scenes, leaving the preview aimed where it was.
+    fn scenes_of(
+        self: @&Self, asked: @Supervise, root: StrView
+    ) -> Result<Vec<String>, PreviewError>
+
+    # Builds and starts `asked`'s package and scene from now on.
+    fn aim_at(self: @&Self, asked: @Supervise, root: StrView)
+
+impl Opens for ProcessPreview
+    fn scenes_of(
+        self: @&ProcessPreview, asked: @Supervise, root: StrView
+    ) -> Result<Vec<String>, PreviewError>
+        let recipe: Recipe = asked.recipe(root)
+        recipe.scenes()
+
+    fn aim_at(self: @&ProcessPreview, asked: @Supervise, root: StrView)
+        self.aim(asked.recipe(root))
+
+# The MCP server: the page's supervisor, the workspace it builds in, and
+# the package open.
+pub struct Mcp<P>
+    server: Server<P>
+    root: String
+    package: Option<String>     # None before the first `open`
+
+impl<P: Preview + Opens> Mcp<P>
+    # Tools over `server`'s preview, building in the workspace at `root`.
+    # Nothing is open until `open`.
+    pub fn new(server: Server<P>, root: String) -> Mcp<P>
+        Mcp { server: server, root: root, package: None }
+
+    # The supervisor, as the tools have left it.
+    pub fn server(self: @Mcp<P>) -> @Server<P>
+        @self.server
+
+    # Answers request lines from `requests` on `answers` until they end,
+    # serving the page between them. Err when an answer can't be written or
+    # the page's listener fails.
+    pub fn serve(self: @&Mcp<P>, requests: @Fd, answers: @Fd) -> Result<(), Errno>
+        var lines: Lines = Lines.new(MAX_REQUEST)
+        var chunk: [READ_CHUNK]u8 = [0; READ_CHUNK]
+        let buf: [u8] = @chunk
+        loop
+            if not self.server.turn_watching(TICK_MS, requests)?
+                continue
+            let n: i64 = match requests.read(buf)
+                Ok(n) => n
+                Err(e) =>
+                    match e
+                        Intr | Again => continue
+                        _ => return Err(e)
+            if n == 0
+                return Ok(())
+            lines.feed(buf[0..n])
+            if not self.answer_lines(@&lines, answers)?
+                return Ok(())
+
+    # Answers each whole line `lines` holds on `answers`. False when a line
+    # ran past MAX_REQUEST, which ends the session.
+    fn answer_lines(self: @&Mcp<P>, lines: @&Lines, answers: @Fd) -> Result<bool, Errno>
+        loop
+            let found: Option<String> = match lines.next()
+                Ok(f) => f
+                Err(_) =>
+                    let refusal: String = rpc_error(Json.Null, INVALID_REQUEST, TOO_LONG)
+                    send_answer(answers, refusal)?
+                    return Ok(false)
+            let line: String = match found
+                Some(l) => l
+                None => return Ok(true)
+            match self.handle(line.as_view())
+                Some(answer) => send_answer(answers, answer)?
+                None => pass
+
+    # The answer to the JSON-RPC message `line`, or None for a
+    # notification or a reply, which have none.
+    pub fn handle(self: @&Mcp<P>, line: StrView) -> Option<String>
+        let message: Json = match json_parse(line)
+            Ok(j) => j
+            Err(e) => return Some(rpc_error(Json.Null, PARSE_ERROR, e.message()))
+        let id: Json = match message.get_field("id")
+            Some(i) => i.clone()
+            None => return None
+        let method: StrView = match message.string_field("method")
+            Some(m) => m
+            None =>
+                let reply: bool = message.get_field("result").is_some() or
+                    message.get_field("error").is_some()
+                return if reply then None else Some(rpc_error(id, INVALID_REQUEST, "no `method`"))
+        match method
+            "initialize" => Some(rpc_result(id, initialized()))
+            "ping" => Some(rpc_result(id, Json.object()))
+            "tools/list" => Some(rpc_result(id, tool_list()))
+            "tools/call" =>
+                let params: Json = match message.get_field("params")
+                    Some(p) => p.clone()
+                    None => Json.object()
+                let name: StrView = match params.string_field("name")
+                    Some(n) => n
+                    None => return Some(rpc_error(id, INVALID_PARAMS, "no tool `name`"))
+                let args: Json = match params.get_field("arguments")
+                    Some(a) => a.clone()
+                    None => Json.object()
+                Some(rpc_result(id, self.call(name, @args)))
+            _ => Some(rpc_error(id, METHOD_NOT_FOUND, "no such method"))
+
+    # The result of the tool `name` given `args`: its content, and
+    # `isError` when it failed.
+    fn call(self: @&Mcp<P>, name: StrView, args: @Json) -> Json
+        let answered: Result<Vec<Json>, String> = match name
+            "open" => self.open_tool(args)
+            "screenshot" => self.screenshot(args)
+            "tree" => self.tree()
+            "click" => self.click(args, 1)
+            "double_click" => self.click(args, 2)
+            "drag" => self.drag(args)
+            "wheel" => self.wheel(args)
+            "type" => self.type_text(args)
+            "press" => self.press(args)
+            "wait" => self.wait(args)
+            "state" => self.state()
+            "resize" => self.resize(args)
+            "theme" => self.theme(args)
+            "check" => self.check()
+            "reset" => self.reset()
+            _ => Err(named("no tool is called", name))
+        var result: Json = Json.object()
+        match answered
+            Ok(content) =>
+                put_field(@&result, "content", Json.Array(content))
+                put_field(@&result, "isError", Json.Bool(false))
+            Err(why) =>
+                var content: Vec<Json> = vec_new<Json>()
+                content.push(text_item(why.as_view()))
+                put_field(@&result, "content", Json.Array(content))
+                put_field(@&result, "isError", Json.Bool(true))
+        result
+
+    # `open`: the package, scene and window `args` name.
+    fn open_tool(self: @&Mcp<P>, args: @Json) -> Result<Vec<Json>, String>
+        let scale: i64 = number_arg(args, "scale", 1)?
+        if not (1 <= scale <= MAX_SCALE)
+            var why: String = string_new()
+            format_into(@&why, "`scale` is 1 to {MAX_SCALE}")
+            return Err(why)
+        let size: String = size_arg(args)?
+        let asked: Supervise = Supervise {
+            package: text_arg(args, "package")?, scene: args.string_field("scene"),
+            size: if size.len() > 0 then Some(size.as_view()) else None, scale: scale, port: 0
+        }
+        match asked.scene
+            Some(_) => self.open(@asked)
+            None => self.list(@asked)
+
+    # Opens `asked`'s package on its scene, the first when it names none,
+    # and watches its sources. Err says why it did not open: no such
+    # package, or the build or the program failed.
+    pub fn open(self: @&Mcp<P>, asked: @Supervise) -> Result<Vec<Json>, String>
+        let package: StrView = in_projects(asked)?
+        let dir: String = asked.package_dir(self.root.as_view())
+        let sources: Sources = match package_sources_of(dir.as_view())
+            Ok(s) => s
+            Err(e) => return Err(e.describe())
+        self.server.live_mut().preview_mut().aim_at(asked, self.root.as_view())
+        self.server.watch(sources)
+        self.package = Some(string_from(package))
+        self.server.live_mut().open_afresh()
+        self.healthy()?
+        var out: Vec<Json> = vec_new<Json>()
+        var text: String = string_new()
+        let url: String = self.server.url()
+        format_into(@&text, "opened {package}, its preview watched at {url.as_view()}\n")
+        let placed: String = self.placed()?
+        let _tree: bool = text.push_str(placed.as_view())
+        out.push(text_item(text.as_view()))
+        self.note_stop(@&out)
+        Ok(out)
+
+    # `asked`'s package's scenes, for an `open` that named none.
+    fn list(self: @&Mcp<P>, asked: @Supervise) -> Result<Vec<Json>, String>
+        let _package: StrView = in_projects(asked)?
+        let root: StrView = self.root.as_view()
+        let names: Vec<String> = match self.server.live_mut().preview_mut().scenes_of(asked, root)
+            Ok(n) => n
+            Err(e) => return Err(e.describe())
+        var text: String = string_new()
+        format_into(@&text, "{asked.package}'s scenes; `open` one by its `scene`:\n")
+        for i in 0..names.len()
+            format_into(@&text, "{names[i].as_view()}\n")
+        one_text(text.as_view())
+
+    # The frame as a PNG, or the part of it one node covers.
+    fn screenshot(self: @&Mcp<P>, args: @Json) -> Result<Vec<Json>, String>
+        self.ready()?
+        let shot: Json = match args.string_field("role")
+            Some(_) =>
+                let node: Spotted = self.spotted(args)?
+                let png: Vec<u8> = self.part(@node)?
+                image_item(@png)
+            None =>
+                match self.server.live().frame()
+                    Some(f) => image_item(@f.png)
+                    None => return Err(string_from("no frame has been drawn"))
+        var out: Vec<Json> = vec_new<Json>()
+        out.push(shot)
+        self.note_stop(@&out)
+        Ok(out)
+
+    # The PNG of the part of the frame `node` covers.
+    fn part(self: @Mcp<P>, node: @Spotted) -> Result<Vec<u8>, String>
+        let frame: @Frame = match self.server.live().frame()
+            Some(f) => f
+            None => return Err(string_from("no frame has been drawn"))
+        let s: i64 = frame.scale
+        let cut: Image = match frame.image.crop(
+            node.x * s, node.y * s, node.width * s, node.height * s
+        )
+            Ok(i) => i
+            Err(_) => return Err(string_from("the node shows no pixels"))
+        match png_encode(@cut)
+            Ok(bytes) => Ok(bytes)
+            Err(e) => Err(string_from(e.describe()))
+
+    # Every node, a line each: role, name, rectangle, value and state.
+    fn tree(self: @&Mcp<P>) -> Result<Vec<Json>, String>
+        self.ready()?
+        let placed: String = self.placed()?
+        var out: Vec<Json> = vec_new<Json>()
+        out.push(text_item(placed.as_view()))
+        self.note_stop(@&out)
+        Ok(out)
+
+    # `times` clicks on the node `args` names, at `at` in it or its middle.
+    fn click(self: @&Mcp<P>, args: @Json, times: i64) -> Result<Vec<Json>, String>
+        self.ready()?
+        let node: Spotted = self.spotted(args)?
+        let at: Offset = offset_arg(args, "at", node.middle())?
+        var steps: Vec<Step> = vec_new<Step>()
+        for _i in 0..times
+            steps.push(Step.Click(node.target(at)))
+        self.act(steps)
+
+    # A press on the node `args` names, moved to `to` and released there.
+    fn drag(self: @&Mcp<P>, args: @Json) -> Result<Vec<Json>, String>
+        self.ready()?
+        let node: Spotted = self.spotted(args)?
+        let at: Offset = offset_arg(args, "at", node.middle())?
+        let to: Offset = match args.get_field("to")
+            Some(_) => offset_arg(args, "to", at)?
+            None => return Err(string_from("a drag needs `to`, a point from the node's top-left"))
+        var steps: Vec<Step> = vec_new<Step>()
+        steps.push(Step.Drag { target: node.target(at), to: to })
+        self.act(steps)
+
+    # The wheel turned `notches` over the node `args` names.
+    fn wheel(self: @&Mcp<P>, args: @Json) -> Result<Vec<Json>, String>
+        self.ready()?
+        let node: Spotted = self.spotted(args)?
+        let at: Offset = offset_arg(args, "at", node.middle())?
+        let notches: i64 = number_arg(args, "notches", 1)?
+        var steps: Vec<Step> = vec_new<Step>()
+        steps.push(Step.Wheel { target: node.target(at), notches: notches })
+        self.act(steps)
+
+    fn type_text(self: @&Mcp<P>, args: @Json) -> Result<Vec<Json>, String>
+        self.ready()?
+        let text: StrView = text_arg(args, "text")?
+        var steps: Vec<Step> = vec_new<Step>()
+        steps.push(Step.Type(string_from(text)))
+        self.act(steps)
+
+    fn press(self: @&Mcp<P>, args: @Json) -> Result<Vec<Json>, String>
+        self.ready()?
+        let name: StrView = text_arg(args, "key")?
+        let key: Key = match key_named(name)
+            Some(k) => k
+            None => return Err(named("no key is called", name))
+        var steps: Vec<Step> = vec_new<Step>()
+        steps.push(Step.Press(key))
+        self.act(steps)
+
+    fn wait(self: @&Mcp<P>, args: @Json) -> Result<Vec<Json>, String>
+        self.ready()?
+        let ms: i64 = number_arg(args, "ms", -1)?
+        if not (0 <= ms <= MAX_WAIT_MS)
+            var why: String = string_new()
+            format_into(@&why, "`ms` is 0 to {MAX_WAIT_MS}")
+            return Err(why)
+        var steps: Vec<Step> = vec_new<Step>()
+        steps.push(Step.Wait(ms))
+        self.act(steps)
+
+    # The window made `width` by `height` logical pixels at `scale`, the
+    # scale on show when it names none.
+    fn resize(self: @&Mcp<P>, args: @Json) -> Result<Vec<Json>, String>
+        self.ready()?
+        let shown: i64 = match self.server.live().frame()
+            Some(f) => f.scale
+            None => 1
+        let width: i64 = number_arg(args, "width", -1)?
+        let height: i64 = number_arg(args, "height", -1)?
+        let scale: i64 = number_arg(args, "scale", shown)?
+        var steps: Vec<Step> = vec_new<Step>()
+        steps.push(Step.Resize { width: width, height: height, scale: scale })
+        self.act(steps)
+
+    fn theme(self: @&Mcp<P>, args: @Json) -> Result<Vec<Json>, String>
+        self.ready()?
+        let name: StrView = text_arg(args, "name")?
+        var steps: Vec<Step> = vec_new<Step>()
+        steps.push(Step.Theme(string_from(name)))
+        self.act(steps)
+
+    # The app's State, as its scene puts it.
+    fn state(self: @&Mcp<P>) -> Result<Vec<Json>, String>
+        self.ready()?
+        let answer: Json = self.query("{\"do\": \"state\"}")?
+        one_text(answer.string_field("state").unwrap_or(""))
+
+    # What `iris.ui.check` finds wrong with the frame, a line a finding.
+    fn check(self: @&Mcp<P>) -> Result<Vec<Json>, String>
+        self.ready()?
+        let answer: Json = self.query("{\"do\": \"check\"}")?
+        var text: String = string_new()
+        match answer.get_field("findings")
+            Some(found) =>
+                for finding in found.items()
+                    let line: StrView = finding.get_string().unwrap_or("")
+                    format_into(@&text, "{line}\n")
+            None => pass
+        if text.len() == 0
+            return one_text("clean: nothing to report")
+        one_text(text.as_view())
+
+    # Empties the log and starts the scene again.
+    fn reset(self: @&Mcp<P>) -> Result<Vec<Json>, String>
+        self.built()?
+        self.server.live_mut().reset()
+        self.healthy()?
+        let placed: String = self.placed()?
+        var text: String = string_from("the scene started again\n")
+        let _tree: bool = text.push_str(placed.as_view())
+        one_text(text.as_view())
+
+    # Gives the running program `steps` and says what came of them.
+    fn act(self: @&Mcp<P>, steps: Vec<Step>) -> Result<Vec<Json>, String>
+        let before: String = self.placed()?
+        var text: String = string_new()
+        for i in 0..steps.len()
+            let line: String = steps[i].to_json().to_string()
+            match self.server.live_mut().act(line.as_view())
+                Ok(_) => format_into(@&text, "{steps[i].describe().as_view()}\n")
+                Err(e) => return Err(e.describe())
+        match self.server.live().asked()
+            Some(a) => format_into(@&text, "the app asked: {a}\n")
+            None => pass
+        let after: String = self.placed()?
+        let changed: String = changes(before.as_view(), after.as_view())
+        if changed.len() == 0
+            let _same: bool = text.push_str("nothing in the tree changed\n")
+        else
+            format_into(@&text, "changed:\n{changed.as_view()}")
+        var out: Vec<Json> = vec_new<Json>()
+        out.push(text_item(text.as_view()))
+        self.note_stop(@&out)
+        Ok(out)
+
+    # The node `args` names by `role`, `name` and `nth`. Err lists the
+    # nearest names when none matches.
+    fn spotted(self: @&Mcp<P>, args: @Json) -> Result<Spotted, String>
+        let role_name: StrView = text_arg(args, "role")?
+        let name: StrView = text_arg(args, "name")?
+        let nth: i64 = number_arg(args, "nth", 0)?
+        let answer: Json = self.query("{\"do\": \"nodes\"}")?
+        let nodes: @Json = match answer.get_field("nodes")
+            Some(n) => n
+            None => return Err(string_from("the preview named no nodes"))
+        spot(nodes, role_name, name, nth)
+
+    # The running program's answer to `request`.
+    fn query(self: @&Mcp<P>, request: StrView) -> Result<Json, String>
+        match self.server.live_mut().query(request)
+            Ok(answer) => Ok(answer)
+            Err(e) => Err(e.describe())
+
+    # The tree with each node's rectangle.
+    fn placed(self: @&Mcp<P>) -> Result<String, String>
+        let answer: Json = self.query("{\"do\": \"tree\"}")?
+        Ok(string_from(answer.string_field("placed").unwrap_or("")))
+
+    # Settles, and Err when the build failed: the compiler's words.
+    fn built(self: @&Mcp<P>) -> Result<(), String>
+        if self.package.is_none()
+            return Err(string_from(NOTHING_OPEN))
+        let _reloaded: bool = self.server.settle()
+        match self.server.live().problem()
+            Some(p) => unbuilt(p)
+            None => Ok(())
+
+    # Settles, and Err when the build failed or the program is not up.
+    fn ready(self: @&Mcp<P>) -> Result<(), String>
+        self.built()?
+        self.healthy()
+
+    # Err when the preview failed: how, and that `reset` starts it again.
+    fn healthy(self: @Mcp<P>) -> Result<(), String>
+        match self.server.live().problem()
+            Some(p) =>
+                match p
+                    Failed(e) =>
+                        var why: String = e.describe()
+                        let _hint: bool = why.push_str("\n`reset` starts the scene again")
+                        Err(why)
+                    Stopped(_) => Ok(())
+            None => Ok(())
+
+    # Adds where a replay stopped, if it did, to `out`.
+    fn note_stop(self: @Mcp<P>, out: @&Vec<Json>)
+        match self.server.live().problem()
+            Some(p) =>
+                match p
+                    Stopped(_) =>
+                        let stop: String = p.describe()
+                        out.push(text_item(stop.as_view()))
+                    Failed(_) => pass
+            None => pass
+
+# The package `asked` names, when it can't reach outside projects/.
+fn in_projects(asked: @Supervise) -> Result<StrView, String>
+    match asked.package_in_projects()
+        Some(package) => Ok(package)
+        None => Err(string_from("`package` is a directory under projects/, as \"calc\""))
+
+# Err with the compiler's words when `problem` is a failed build.
+fn unbuilt(problem: @Problem) -> Result<(), String>
+    match problem
+        Failed(e) =>
+            match e
+                BuildFailed(_) => Err(e.describe())
+                _ => Ok(())
+        Stopped(_) => Ok(())
+
+# `what` and the name the agent gave that names nothing: "no key is called X".
+fn named(what: StrView, name: StrView) -> String
+    var why: String = string_new()
+    format_into(@&why, "{what} {name}")
+    why

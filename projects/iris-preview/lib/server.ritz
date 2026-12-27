@@ -8,12 +8,13 @@
 # moved reloads the preview, which blocks the loop for the build: the page
 # keeps its last frame meanwhile, and its polls are answered after.
 import ritzlib.errno { Errno }
-import ritzlib.fd { poll }
+import ritzlib.fd { Fd, poll }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.net { Socket }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
 import ritzlib.strview { StrView, strview_from_bytes }
 import ritzlib.sys { POLLIN, PollFd }
 import ritzlib.timer { now_millis }
@@ -84,6 +85,32 @@ impl<P: Preview> Server<P>
     pub fn live(self: @Server<P>) -> @Live<P>
         @self.live
 
+    # The preview, for an owner that drives it between turns.
+    pub fn live_mut(self: @&Server<P>) -> @&Live<P>
+        @&self.live
+
+    # Watches `sources` from now on, as they are now: a change from here
+    # reloads.
+    pub fn watch(self: @&Server<P>, sources: Sources)
+        self.stamp = sources.stamp()
+        self.sources = sources
+        self.watched = now_millis()
+
+    # Stamps the sources now and, when they changed since the running build,
+    # rebuilds and replays before it returns. True when it reloaded.
+    pub fn settle(self: @&Server<P>) -> bool
+        self.watched = now_millis()
+        let now: u64 = self.sources.stamp()
+        if now == self.stamp
+            return false
+        self.stamp = now
+        reload(@&self.live)
+        true
+
+    # The page's address, token and all.
+    pub fn url(self: @Server<P>) -> String
+        self.gate.url()
+
     # How many connections are held.
     pub fn connections(self: @Server<P>) -> i64
         self.clients.len()
@@ -99,28 +126,35 @@ impl<P: Preview> Server<P>
     # and answers what came, reloads when the sources changed, and closes
     # what is done. Err when the listener has failed.
     pub fn turn(self: @&Server<P>, most_ms: i32) -> Result<(), Errno>
+        let _heard: bool = self.turned(most_ms, NOT_POLLED)?
+        Ok(())
+
+    # `turn`, which also ends when `also` has something to read: true when
+    # it has, for its owner to read after.
+    pub fn turn_watching(self: @&Server<P>, most_ms: i32, also: @Fd) -> Result<bool, Errno>
+        self.turned(most_ms, also.raw())
+
+    fn turned(self: @&Server<P>, most_ms: i32, also: i32) -> Result<bool, Errno>
         var fds: Vec<PollFd> = poll_list(@self.listener, @self.clients)
+        fds.push(PollFd { fd: also, events: POLLIN, revents: 0 })
         match poll(span_from_vec(@fds), most_ms)
             Ok(_) => pass
             Err(e) =>
                 match e
-                    Intr => return Ok(())
+                    Intr => return Ok(false)
                     _ => return Err(e)
+        let heard: bool = fds[fds.len() - 1].revents != 0
         for i in 0..self.clients.len()
             if fds[i + 1].revents != 0
                 hear(@&self.clients[i], @&self.live, @self.gate)
         if fds[0].revents != 0
             admit(@&self.listener, @&self.clients)?
         if now_millis() - self.watched >= WATCH_MS
-            self.watched = now_millis()
-            let now: u64 = self.sources.stamp()
-            if now != self.stamp
-                self.stamp = now
-                reload(@&self.live)
+            let _reloaded: bool = self.settle()
         for i in 0..self.clients.len()
             follow(@&self.clients[i], @self.live)
         drop_done(@&self.clients)
-        Ok(())
+        Ok(heard)
 
 # What to poll: the listener, then each connection still sending its request.
 fn poll_list(listener: @Socket, clients: @Vec<Client>) -> Vec<PollFd>

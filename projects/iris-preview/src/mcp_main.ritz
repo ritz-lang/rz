@@ -1,0 +1,96 @@
+# iris-mcp: a package's preview as MCP tools for an agent, on standard
+# input and output, with the page `iris-preview` serves beside them.
+#
+#   iris-mcp [PACKAGE] [--scene NAME] [--size WxH] [--scale N] [--port N]
+#
+# With PACKAGE it opens that package's scene, the first when --scene names
+# none, before the agent's first request.
+import ritzlib.argspec { ArgSpec }
+import ritzlib.errno { Errno }
+import ritzlib.fd { fd_stdin, fd_stdout }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.option { Option }
+import ritzlib.path { current_dir }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import iris_preview.child { ANSWER_MS, ProcessPreview }
+import iris_preview.cli { Asked, CliError, Supervise, mcp_spec, parse_supervise }
+import iris_preview.live { Live }
+import iris_preview.mcp { Mcp }
+import iris_preview.page { Gate }
+import iris_preview.server { Server }
+import iris_preview.watch { Sources }
+
+const EXIT_FAILED: i32 = 1
+const LOOPBACK: StrView = "127.0.0.1"
+const BACKLOG: i32 = 16
+
+pub fn main(args: Span<StrView>) -> i32
+    let spec: ArgSpec = mcp_spec()
+    let first: Option<Supervise> = match parse_supervise(@spec, args[1..args.len])
+        Ok(a) =>
+            match a
+                Help =>
+                    spec.print_help()
+                    return 0
+                Run(s) => Some(s)
+        Err(e) =>
+            match e
+                NoPackage => None
+                _ => return refuse(@spec, @e)
+    let root: String = match current_dir()
+        Ok(dir) => dir
+        Err(e) => return failed("the current directory", e)
+    let port: i64 = match @first
+        Some(s) => s.port
+        None => 0
+    var listener: Socket = match listen(port)
+        Ok(s) => s
+        Err(e) => return failed("listening on 127.0.0.1", e)
+    let bound: i32 = match listener.local_port()
+        Ok(p) => p
+        Err(e) => return failed("the port", e)
+    let gate: Gate = match Gate.new(bound as i64)
+        Ok(g) => g
+        Err(e) => return failed("a token", e)
+    eprint("iris-mcp: the page is at {gate.url().as_view()}\n")
+    let live: Live<ProcessPreview> = Live.new(ProcessPreview.unaimed(ANSWER_MS))
+    let server: Server<ProcessPreview> = Server.new(live, Sources.none(), listener, gate)
+    var mcp: Mcp<ProcessPreview> = Mcp.new(server, root)
+    match @first
+        Some(s) => open_first(@&mcp, @s)
+        None => pass
+    match mcp.serve(@fd_stdin(), @fd_stdout())
+        Ok(_) => 0
+        Err(e) => failed("serving the agent", e)
+
+# Opens the package and scene the command line named,
+# saying on standard error when that fails.
+fn open_first(mcp: @&Mcp<ProcessPreview>, asked: @Supervise)
+    match mcp.open(asked)
+        Ok(_) => pass
+        Err(why) => eprint("iris-mcp: {why.as_view()}\n")
+
+fn listen(port: i64) -> Result<Socket, Errno>
+    var sock: Socket = socket_tcp()?
+    sock.set_reuseaddr()?
+    sock.bind(LOOPBACK, port as i32)?
+    sock.listen(BACKLOG)?
+    Ok(sock)
+
+fn refuse(spec: @ArgSpec, e: @CliError) -> i32
+    match e.describe()
+        Some(why) =>
+            eprint("iris-mcp: {why}\n")
+            EXIT_FAILED
+        None =>
+            match *e
+                Args(a) => spec.usage_error(@a)
+                _ => EXIT_FAILED
+
+fn failed(what: StrView, e: Errno) -> i32
+    eprint("iris-mcp: {what}: {e.message()}\n")
+    EXIT_FAILED

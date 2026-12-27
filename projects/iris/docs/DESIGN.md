@@ -755,11 +755,11 @@ can be imported together.
 
 ## 14. The live loop
 
-Status: **V0, V1 and V2 are built**: a scene to a PNG, headless
+Status: **V0 to V3 are built**: a scene to a PNG, headless
 (`projects/iris-preview`, `jamz-preview`, `calc-preview`), `iris-preview
 PACKAGE`, which keeps the app live in a browser tab across saves by replaying
-the input log, and `iris.ui.check` (§14.6). The rest is designed (2026-12-25),
-not built. The build cards are in §14.9.
+the input log, `iris.ui.check` (§14.6), and `iris-mcp` (§14.5). The rest is
+designed (2026-12-25), not built. The build cards are in §14.9.
 
 The loop is: a person or an agent edits a `.ritz` view, and sees the real app
 redrawn, where they left it, within two seconds. V0 gives the redrawn app, in
@@ -905,7 +905,9 @@ file by itself replays to a different State.
 
 The MCP server is a second way into the same supervisor: JSON-RPC on stdio, started by
 the agent's client, alive across the app's restarts. It serves the browser
-page too, so a person can watch.
+page too, so a person can watch. A session asks for it
+(`--mcp-config projects/iris-preview/mcp.json`): a config at the repository's
+root would start it, and a build, in every session.
 
 | Tool | Does |
 |---|---|
@@ -930,8 +932,10 @@ Two rules make it safe to use without thinking about timing:
   the lines of the tree that changed. A name that matches nothing is an error
   that lists the nearest names.
 
-`state` is the text a scene's `describe` gives, or `{app:?}` for a scene with
-none. The derived `Debug` prints a whole State, its enums, `Option`s and `Vec`s
+`theme` names the app's own theme by the app's name, iris's as `iris`, or one
+the scenes add (`Scenes.add_theme`); it is a step of the log, like `resize`.
+`state` is the text a scene's `describe` gives (`Scene.described`), or, once
+V4 is built, `{app:?}` for a scene with none. The derived `Debug` prints a whole State, its enums, `Option`s and `Vec`s
 included; a field it can't print (a raw pointer, a fn, an `f32`) is a compile error that
 names it, and an `impl Debug` for its type settles that.
 
@@ -995,7 +999,7 @@ be met by §14.2's steps, this is the decision to reopen.
 | V0, built | #7124: the host preview, headless to PNG; scenes for jamz and calc; `opt-level` for a hosted bin | |
 | V1, built | #7125: `iris-preview`: watch, rebuild, replay, the browser page | V0 |
 | V2, built | #7126: `iris.ui.check` | |
-| V3 | #7127: `iris-mcp` | V1, V2 |
+| V3, built | #7127: `iris-mcp` | V1, V2 |
 | V4 | #7128: derived `Debug` for enums, `Option`, `Vec` | |
 | V5 | #7129: `iris-mcp --prism` | V3 |
 

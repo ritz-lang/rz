@@ -1,0 +1,444 @@
+# iris-mcp against a preview run in this process: the counter, whose
+# button the sandbox package's lib/app.ritz names, so an edit of that file
+# is an edit of the view and a line starting `error` is a broken build.
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_RDONLY, O_TRUNC, O_WRONLY, fd_open }
+import ritzlib.fs { discard_file, mkdir_all, read_file, remove_dir_all, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import iris.core.theme { Theme }
+import iris_preview.args { View, ViewSize }
+import iris_preview.cli { Supervise }
+import iris_preview.live { Live, Preview, PreviewError }
+import iris_preview.mcp { Mcp, Opens }
+import iris_preview.mcp_wire { MCP_REVISION }
+import iris_preview.page { Gate }
+import iris_preview.server { Server }
+import iris_preview.session { Session, Turn }
+import iris_preview.watch { Sources }
+import prism.apphost.run { HostStep }
+import test.support.counter { Counter, Tap, counter_session }
+import iris_preview.mcp_client {
+    answer_to, call_line, called, failed, image_of, refused, text_of
+}
+
+const LOOPBACK: StrView = "127.0.0.1"
+const TOKEN: StrView = "0123456789abcdef0123456789abcdef"
+
+# rw-------: a scratch file only this test reads.
+const OWNER_RW: i32 = 0x180
+
+const OPEN_COUNTER: StrView = "{\"package\": \"counter\", \"scene\": \"counting\"}"
+
+# The counter, its button named by the package's one source file.
+struct Workbench
+    source: String              # the file whose text names the button
+    read: String                # what the last good build read
+    label: String               # what the running program names it
+    aimed: i64                  # how many times it was pointed at a scene
+    session: Option<Session<Counter, Tap>>
+
+impl Preview for Workbench
+    fn build(self: @&Workbench) -> Result<(), PreviewError>
+        let text: String = match read_file(self.source.as_view())
+            Ok(t) => t
+            Err(_) => return Err(PreviewError.BuildFailed(string_from("no lib/app.ritz")))
+        let label: StrView = text.as_view().trim()
+        if label.starts_with("error")
+            return Err(PreviewError.BuildFailed(
+                string_from("lib/app.ritz:1:1: error: expected an expression")
+            ))
+        self.read = string_from(label)
+        Ok(())
+
+    fn start(self: @&Workbench) -> Result<(), PreviewError>
+        self.session = None
+        self.label = self.read.clone()
+        var session: Session<Counter, Tap> = counter_session(self.label.as_view())
+        session.offer_theme("plain", Theme.default())
+        session.offer_theme("large", Theme.default().with_type_size(24.0))
+        let _started: HostStep = session.host_mut().start()
+        let _placed: HostStep = session.place(
+            View { size: Some(ViewSize { width: 200, height: 160 }), scale: 1 }
+        )
+        let _laid: HostStep = session.host_mut().step(0)
+        self.session = Some(session)
+        Ok(())
+
+    fn ask(self: @&Workbench, line: StrView) -> Result<String, PreviewError>
+        match @&self.session
+            Some(session) =>
+                let turn: Turn = session.begin(line)
+                let _settled: HostStep = session.settle()
+                if turn.draws()
+                    let _drawn: HostStep = session.host_mut().present()
+                Ok(session.answer(turn))
+            None => Err(PreviewError.Stalled)
+
+impl Opens for Workbench
+    fn scenes_of(
+        self: @&Workbench, asked: @Supervise, root: StrView
+    ) -> Result<Vec<String>, PreviewError>
+        var names: Vec<String> = vec_new<String>()
+        names.push(string_from("counting"))
+        Ok(names)
+
+    fn aim_at(self: @&Workbench, asked: @Supervise, root: StrView)
+        self.aimed += 1
+
+type Tools = Mcp<Workbench>
+
+# A workspace under $TMPDIR holding projects/counter, its button `label`.
+struct Workspace
+    root: String
+
+impl Drop for Workspace
+    fn drop(self: @&Workspace)
+        let _gone: Result<(), Errno> = remove_dir_all(self.root.as_view())
+
+impl Workspace
+    fn source(self: @Workspace) -> String
+        var out: String = string_new()
+        format_into(@&out, "{self.root.as_view()}/projects/counter/lib/app.ritz")
+        out
+
+    # Saves `text` as the counter's source.
+    [[test_helper]]
+    fn save(self: @Workspace, text: StrView)
+        let path: String = self.source()
+        assert write_file(path.as_view(), text).is_ok(), "the source is saved"
+
+[[test_helper]]
+fn workspace(label: StrView) -> Workspace
+    let root: String = sandbox_path("iris-mcp", "")
+    var dir: String = string_new()
+    format_into(@&dir, "{root.as_view()}/projects/counter")
+    var lib: String = string_new()
+    format_into(@&lib, "{dir.as_view()}/lib")
+    assert mkdir_all(lib.as_view()).is_ok(), "the package's directory"
+    var manifest: String = string_new()
+    format_into(@&manifest, "{dir.as_view()}/ritz.toml")
+    let toml: StrView = "[package]\nname = \"counter\"\nversion = \"0.1.0\"\nsources = [\"lib\"]\n"
+    assert write_file(manifest.as_view(), toml).is_ok(), "its manifest"
+    let w: Workspace = Workspace { root: root }
+    w.save(label)
+    w
+
+# Tools over the counter in `w`, nothing open yet.
+[[test_helper]]
+fn tools(w: @Workspace) -> Tools
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => unreachable("a socket")
+    assert listener.bind(LOOPBACK, 0).is_ok(), "bound"
+    assert listener.listen(4).is_ok(), "listening"
+    let port: i64 = listener.local_port().unwrap_or(0) as i64
+    let bench: Workbench = Workbench {
+        source: w.source(), read: string_new(), label: string_new(), aimed: 0, session: None
+    }
+    let live: Live<Workbench> = Live.new(bench)
+    let server: Server<Workbench> = Server.new(
+        live, Sources.none(), listener, Gate { token: string_from(TOKEN), port: port }
+    )
+    Mcp.new(server, w.root.clone())
+
+# Tools over the counter in `w`, open on its scene.
+[[test_helper]]
+fn opened(w: @Workspace) -> Tools
+    var mcp: Tools = tools(w)
+    let result: Json = called(@&mcp, "open", OPEN_COUNTER)
+    assert not failed(@result), "the counter opens"
+    mcp
+
+# The text of what calling `tool` with `arguments` answers.
+fn text_from(mcp: @&Tools, tool: StrView, arguments: StrView) -> String
+    let result: Json = called(mcp, tool, arguments)
+    text_of(@result)
+
+# The base64 PNG calling `tool` with `arguments` answers, or "".
+fn image_from(mcp: @&Tools, tool: StrView, arguments: StrView) -> String
+    let result: Json = called(mcp, tool, arguments)
+    image_of(@result)
+
+# True when calling `tool` with `arguments` works.
+fn works(mcp: @&Tools, tool: StrView, arguments: StrView) -> bool
+    let result: Json = called(mcp, tool, arguments)
+    not failed(@result)
+
+# The count the running counter shows.
+fn count(mcp: @Tools) -> i64
+    match @mcp.server().live().preview().session
+        Some(session) => session.host().app().count
+        None => -1
+
+# A client's `initialize`, in parts.
+const INITIALIZE: []StrView = [
+    "{\"jsonrpc\": \"2.0\", \"id\": 1, \"method\": \"initialize\", \"params\": ",
+    "{\"protocolVersion\": \"2025-06-18\", \"capabilities\": {}, ",
+    "\"clientInfo\": {\"name\": \"test\", \"version\": \"1\"}}}"
+]
+
+[[test]]
+fn test_mcp_initialize_names_the_revision_and_the_tools_capability() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = tools(@w)
+    var request: String = string_new()
+    for part in INITIALIZE
+        let _part: bool = request.push_str(part)
+    let answer: Json = answer_to(@&mcp, request.as_view())
+    match answer.get_field("result")
+        Some(r) =>
+            assert r.string_field("protocolVersion").unwrap_or("").eq(MCP_REVISION), "the revision"
+            assert r.get_field("capabilities").is_some(), "its capabilities"
+            match r.get_field("serverInfo")
+                Some(info) =>
+                    assert info.string_field("name").unwrap_or("").eq("iris-mcp"), "its name"
+                None =>
+                    assert false, "it names itself"
+        None =>
+            assert false, "initialize has a result"
+    assert answer.get_field("id").is_some(), "the request's id"
+    0
+
+# A JSON-RPC error's code, or 0 when it has none.
+fn code_of(error: @Json) -> i64
+    match error.get_field("code")
+        Some(c) => c.get_number().unwrap_or(0)
+        None => 0
+
+[[test]]
+fn test_mcp_answers_no_notification_and_refuses_what_is_no_request() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = tools(@w)
+    assert mcp.handle(
+        "{\"jsonrpc\": \"2.0\", \"method\": \"notifications/initialized\"}"
+    ).is_none(), "a notification"
+    let unknown: Json = answer_to(
+        @&mcp, "{\"jsonrpc\": \"2.0\", \"id\": 2, \"method\": \"resources/list\"}"
+    )
+    match unknown.get_field("error")
+        Some(e) =>
+            assert code_of(e) == -32601, "no such method"
+        None =>
+            assert false, "an unknown method is an error"
+    let garbled: Json = answer_to(@&mcp, "{\"jsonrpc\": ")
+    match garbled.get_field("error")
+        Some(e) =>
+            assert code_of(e) == -32700, "not JSON"
+        None =>
+            assert false, "a line that is not JSON is an error"
+    let pong: Json = answer_to(@&mcp, "{\"jsonrpc\": \"2.0\", \"id\": 3, \"method\": \"ping\"}")
+    assert pong.get_field("result").is_some(), "ping"
+    0
+
+[[test]]
+fn test_mcp_a_tool_before_open_says_to_open_one() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = tools(@w)
+    assert refused(@&mcp, "tree", "{}").as_view().starts_with("nothing is open"), "open first"
+    let listed: Json = called(@&mcp, "open", "{\"package\": \"counter\"}")
+    assert not failed(@listed), "an open with no scene lists them"
+    assert text_of(@listed).as_view().contains("\ncounting\n"), "the scene"
+    assert mcp.server().live().preview().aimed == 0, "and opens nothing"
+    assert refused(
+        @&mcp, "open", "{\"package\": \"../counter\", \"scene\": \"counting\"}"
+    ).as_view().contains("under projects/"), "no path out of projects/"
+    assert refused(
+        @&mcp, "open", "{\"package\": \"nothing\", \"scene\": \"counting\"}"
+    ).as_view().contains("ritz.toml"), "no such package"
+    assert refused(@&mcp, "spin", "{}").as_view().starts_with(
+        "no tool is called spin"
+    ), "no such tool"
+    0
+
+[[test]]
+fn test_mcp_a_click_says_what_changed_in_the_tree() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = opened(@w)
+    let result: Json = called(@&mcp, "click", "{\"role\": \"button\", \"name\": \"Add\"}")
+    assert not failed(@result), "the click lands"
+    let text: String = text_of(@result)
+    assert text.as_view().starts_with("click button \"Add\" at "), "the step it took, at the middle"
+    assert text.as_view().contains("\n- status \"0\" ["), "the line that went"
+    assert text.as_view().contains("\n+ status \"1\" ["), "the line that came"
+    assert count(@mcp) == 1, "the app counted it"
+    let corner: StrView = "{\"role\": \"button\", \"name\": \"Add\", \"at\": {\"x\": 2, \"y\": 2}}"
+    let twice: Json = called(@&mcp, "double_click", corner)
+    assert text_of(@twice).as_view().starts_with(
+        "click button \"Add\" at 2,2\nclick button \"Add\" at 2,2\n"
+    ), "two clicks where it was told"
+    assert count(@mcp) == 3, "a button with no double-click takes both"
+    0
+
+[[test]]
+fn test_mcp_a_name_on_show_nowhere_answers_with_the_nearest() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = opened(@w)
+    let near: String = refused(@&mcp, "click", "{\"role\": \"button\", \"name\": \"Ad\"}")
+    assert near.as_view().starts_with(
+        "no button \"Ad\"; the nearest: button \"Add\""
+    ), "the closest first"
+    let role: String = refused(@&mcp, "click", "{\"role\": \"knob\", \"name\": \"Add\"}")
+    assert role.as_view().starts_with(
+        "no role is called \"knob\"; the roles on show: group, status, button"
+    ), "the roles there are"
+    let twin: String = refused(
+        @&mcp, "click", "{\"role\": \"button\", \"name\": \"Add\", \"nth\": 1}"
+    )
+    assert twin.as_view().starts_with("only 1 button \"Add\" is on show"), "nth past the twins"
+    assert count(@mcp) == 0, "nothing was clicked"
+    0
+
+[[test]]
+fn test_mcp_an_edit_then_a_screenshot_shows_the_new_pixels() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = opened(@w)
+    let _clicked: Json = called(@&mcp, "click", "{\"role\": \"button\", \"name\": \"Add\"}")
+    let before: String = image_from(@&mcp, "screenshot", "{}")
+    assert before.len() > 0, "a PNG"
+    w.save("Add one more")
+    let after: Json = called(@&mcp, "screenshot", "{}")
+    assert not failed(@after), "the edit builds"
+    assert not image_of(@after).eq_string(@before), "the new view, not the old"
+    let tree: String = text_from(@&mcp, "tree", "{}")
+    assert tree.as_view().contains("button \"Add one more\" ["), "the renamed button"
+    assert tree.as_view().contains("status \"0\""), "a replay that stopped at the renamed button"
+    assert tree.as_view().contains(
+        "stopped at step 1 of 1: no button \"Add\""
+    ), "says where it stopped"
+    0
+
+[[test]]
+fn test_mcp_a_screenshot_of_a_node_is_its_part_of_the_frame() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = opened(@w)
+    let whole: String = image_from(@&mcp, "screenshot", "{}")
+    let part: String = image_from(@&mcp, "screenshot", "{\"role\": \"button\", \"name\": \"Add\"}")
+    assert part.len() > 0, "a PNG"
+    assert part.len() < whole.len(), "smaller than the frame"
+    0
+
+[[test]]
+fn test_mcp_a_failed_build_is_every_tools_error() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = opened(@w)
+    w.save("error")
+    let why: String = refused(@&mcp, "screenshot", "{}")
+    assert why.as_view().contains(
+        "lib/app.ritz:1:1: error: expected an expression"
+    ), "the compiler's words"
+    assert refused(
+        @&mcp, "click", "{\"role\": \"button\", \"name\": \"Add\"}"
+    ).as_view().contains("the build failed"), "every tool"
+    w.save("Add")
+    assert works(@&mcp, "tree", "{}"), "fixed, it answers again"
+    0
+
+[[test]]
+fn test_mcp_an_act_names_the_request_the_app_made() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = opened(@w)
+    let asked: String = text_from(@&mcp, "click", "{\"role\": \"button\", \"name\": \"Open\"}")
+    assert asked.as_view().contains("\nthe app asked: open song.flac\n"), "the effect"
+    let quiet: String = text_from(@&mcp, "click", "{\"role\": \"button\", \"name\": \"Add\"}")
+    assert not quiet.as_view().contains("asked"), "a click that asks nothing"
+    0
+
+[[test]]
+fn test_mcp_types_presses_waits_and_resets() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = opened(@w)
+    let typed: String = text_from(@&mcp, "type", "{\"text\": \"hi\"}")
+    assert typed.as_view().contains("+ text field \"Note\" ["), "the field changed"
+    assert typed.as_view().contains("value \"hi\""), "to what was typed"
+    assert works(@&mcp, "press", "{\"key\": \"Backspace\"}"), "a key by name"
+    assert refused(
+        @&mcp, "press", "{\"key\": \"Hyper\"}"
+    ).as_view().starts_with("no key is called Hyper"), "no such key"
+    assert text_from(@&mcp, "wait", "{\"ms\": 250}").as_view().starts_with(
+        "wait 250\nnothing in the tree changed"
+    ), "time passes"
+    assert refused(
+        @&mcp, "wait", "{\"ms\": -5}"
+    ).as_view().starts_with("`ms` is 0 to"), "time goes one way"
+    let reset: Json = called(@&mcp, "reset", "{}")
+    assert text_of(@reset).as_view().starts_with("the scene started again\n"), "a fresh scene"
+    assert mcp.server().live().log().len == 0, "with an empty log"
+    0
+
+[[test]]
+fn test_mcp_resizes_and_draws_in_a_theme_by_name() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = opened(@w)
+    let resized: String = text_from(@&mcp, "resize", "{\"width\": 300, \"height\": 200}")
+    assert resized.as_view().starts_with("resize 300x200 at 1\n"), "the scale on show"
+    let themed: String = text_from(@&mcp, "theme", "{\"name\": \"large\"}")
+    assert themed.as_view().starts_with(
+        "theme \"large\"\nchanged:\n"
+    ), "larger type moves the nodes"
+    let none: String = refused(@&mcp, "theme", "{\"name\": \"neon\"}")
+    assert none.as_view().contains(
+        "no theme is called \"neon\"; the themes: \"plain\" \"large\""
+    ), "the themes there are"
+    0
+
+[[test]]
+fn test_mcp_state_needs_a_scene_that_describes_it_and_check_reports() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = opened(@w)
+    assert refused(@&mcp, "state", "{}").as_view().contains(
+        "do not describe their State"
+    ), "the counter has no describe"
+    let checked: Json = called(@&mcp, "check", "{}")
+    assert not failed(@checked), "check answers"
+    assert text_of(@checked).len() > 0, "with findings or `clean`"
+    0
+
+# A file holding `lines`, a line each, open for reading.
+[[test_helper]]
+fn requests_file(path: StrView, lines: [StrView]) -> Fd
+    var text: String = string_new()
+    for line in lines
+        format_into(@&text, "{line}\n")
+    assert write_file(path, text.as_view()).is_ok(), "the requests are written"
+    match fd_open(path, O_RDONLY, 0)
+        Ok(fd) => fd
+        Err(_) => unreachable("the file just written opens")
+
+[[test]]
+fn test_mcp_serve_answers_each_request_line_until_they_end() -> i32
+    let w: Workspace = workspace("Add")
+    var mcp: Tools = opened(@w)
+    let requests_path: String = sandbox_path("iris-mcp-requests", ".jsonl")
+    let answers_path: String = sandbox_path("iris-mcp-answers", ".jsonl")
+    let click: String = call_line("click", "{\"role\": \"button\", \"name\": \"Add\"}")
+    let lines: [StrView] = [
+        "{\"jsonrpc\": \"2.0\", \"method\": \"notifications/initialized\"}", click.as_view(),
+        "{\"jsonrpc\": \"2.0\", \"id\": 9, \"method\": \"ping\"}"
+    ]
+    var requests: Fd = requests_file(requests_path.as_view(), lines)
+    var answers: Fd = match fd_open(answers_path.as_view(), O_WRONLY + O_CREAT + O_TRUNC, OWNER_RW)
+        Ok(fd) => fd
+        Err(_) => unreachable("a file under $TMPDIR opens")
+    let served: Result<(), Errno> = mcp.serve(@requests, @answers)
+    requests.close_quiet()
+    answers.close_quiet()
+    let out: String = read_file(answers_path.as_view()).unwrap_or(string_new())
+    discard_file(requests_path.as_view())
+    discard_file(answers_path.as_view())
+    assert served.is_ok(), "the requests ended"
+    assert out.as_view().starts_with(
+        "{\"jsonrpc\": \"2.0\", \"id\": 7, \"result\": "
+    ), "the click's answer first"
+    assert out.as_view().contains(
+        "\n{\"jsonrpc\": \"2.0\", \"id\": 9, \"result\": {}}\n"
+    ), "then the ping's, a line each"
+    assert count(@mcp) == 1, "the click reached the app"
+    0

@@ -1,0 +1,157 @@
+# mcp_nodes: what `iris-mcp` tells an agent about the nodes on show. It
+# finds a node by role and name. When none matches, it lists the nearest
+# names. It also gives the lines of the placed tree that changed.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitIter, StrView }
+import ritzlib.suggest { edit_distance }
+
+import iris.ui.node { Role }
+import iris_preview.step { Offset, Target }
+
+# How many names an error for a node that is not on show suggests.
+const NEAREST: i64 = 5
+
+# The edit distance past which a name is not near.
+const FAR: u32 = 64
+
+# One node on show, as a session's `nodes` answer gives it.
+pub struct Spotted
+    role: Role
+    name: String
+    nth: i64                    # which twin of its role and name, from 0
+    x: i64                      # logical pixels
+    y: i64
+    width: i64
+    height: i64
+
+impl Spotted
+    # The node as a pointer step names it, `at` from its top-left.
+    pub fn target(self: @Spotted, at: Offset) -> Target
+        Target { role: self.role, name: self.name.clone(), nth: self.nth, at: at }
+
+    # The point in its middle, from its top-left.
+    pub fn middle(self: @Spotted) -> Offset
+        Offset { x: self.width / 2, y: self.height / 2 }
+
+# The `nth` node of `nodes` (a `nodes` answer's array) whose role is called
+# `role_name` and whose name is `name`. Err says why there is none: no such
+# role, too few twins, or no such name, with the nearest names on show.
+pub fn spot(nodes: @Json, role_name: StrView, name: StrView, nth: i64) -> Result<Spotted, String>
+    let role: Role = match Role.named(role_name)
+        Some(r) => r
+        None => return Err(no_such_role(role_name, nodes))
+    var seen: i64 = 0
+    for node in nodes.items()
+        let same_role: bool = node.string_field("role").unwrap_or("").eq(role_name)
+        if same_role and node.string_field("name").unwrap_or("").eq(name)
+            if seen == nth
+                return Ok(Spotted {
+                    role: role, name: string_from(name), nth: nth,
+                    x: node.number_field("x").unwrap_or(0), y: node.number_field("y").unwrap_or(0),
+                    width: node.number_field("width").unwrap_or(0), height: node.number_field("height").unwrap_or(0)
+                })
+            seen += 1
+    if seen > 0
+        var why: String = string_new()
+        format_into(@&why, "only {seen} {role_name} \"{name}\" is on show; `nth` counts from 0")
+        return Err(why)
+    Err(nearest(role_name, name, nodes))
+
+# The lines of `after` that `before` lacks, as `+ line`, after the lines of
+# `before` that `after` lacks, as `- line`, each without its indent. A line
+# twice in one and once in the other counts once.
+pub fn changes(before: StrView, after: StrView) -> String
+    let was: Vec<StrView> = lines_of(before)
+    let now: Vec<StrView> = lines_of(after)
+    var out: String = string_new()
+    unmatched(@was, @now, "- ", @&out)
+    unmatched(@now, @was, "+ ", @&out)
+    out
+
+# Writes each line of `these` with no partner in `those` to `out` after
+# `mark`.
+fn unmatched(these: @Vec<StrView>, those: @Vec<StrView>, mark: StrView, out: @&String)
+    var taken: Vec<bool> = vec_new<bool>()
+    for _i in 0..those.len()
+        taken.push(false)
+    for i in 0..these.len()
+        var partner: bool = false
+        for j in 0..those.len()
+            if not taken[j] and those[j].eq(these[i])
+                taken[j] = true
+                partner = true
+                break
+        if not partner
+            format_into(out, "{mark}{these[i].trim()}\n")
+
+fn lines_of(text: StrView) -> Vec<StrView>
+    var all: Vec<StrView> = vec_new<StrView>()
+    var lines: SplitIter = text.split('\n')
+    loop
+        match lines.next()
+            Some(line) =>
+                if line.len > 0
+                    all.push(line)
+            None => return all
+
+# A named node on show and how far its role and name are from those asked.
+struct Near
+    label: String               # `button "Add"`
+    cost: u32
+
+# `no button "Ad"; the nearest: button "Add", button "Open"`.
+fn nearest(role: StrView, name: StrView, nodes: @Json) -> String
+    var near: Vec<Near> = vec_new<Near>()
+    for node in nodes.items()
+        let their_role: StrView = node.string_field("role").unwrap_or("")
+        let their_name: StrView = node.string_field("name").unwrap_or("")
+        if their_name.is_empty()
+            continue
+        let apart: u32 = edit_distance(name, their_name, FAR).unwrap_or(FAR + 1)
+        let cost: u32 = if their_role.eq(role) then apart else apart + 1
+        if cost > FAR
+            continue
+        var label: String = string_new()
+        format_into(@&label, "{their_role} \"{their_name}\"")
+        near.push(Near { label: label, cost: cost })
+    var why: String = string_new()
+    format_into(@&why, "no {role} \"{name}\"")
+    if near.len() == 0
+        let _none: bool = why.push_str("; no named node on show is near it")
+        return why
+    let _list: bool = why.push_str("; the nearest:")
+    var used: Vec<bool> = vec_new<bool>()
+    for _i in 0..near.len()
+        used.push(false)
+    for listed in 0..NEAREST
+        if listed >= near.len()
+            break
+        var best: i64 = -1
+        for i in 0..near.len()
+            if not used[i] and (best < 0 or near[i].cost < near[best].cost)
+                best = i
+        used[best] = true
+        let gap: StrView = if listed == 0 then " " else ", "
+        format_into(@&why, "{gap}{near[best].label.as_view()}")
+    why
+
+# `no role is called "knob"; the roles on show: group, button, status`.
+fn no_such_role(role: StrView, nodes: @Json) -> String
+    var seen: Vec<StrView> = vec_new<StrView>()
+    for node in nodes.items()
+        let theirs: StrView = node.string_field("role").unwrap_or("")
+        var known: bool = false
+        for i in 0..seen.len()
+            if seen[i].eq(theirs)
+                known = true
+        if not known
+            seen.push(theirs)
+    var why: String = string_new()
+    format_into(@&why, "no role is called \"{role}\"; the roles on show:")
+    for i in 0..seen.len()
+        let gap: StrView = if i == 0 then " " else ", "
+        format_into(@&why, "{gap}{seen[i]}")
+    why

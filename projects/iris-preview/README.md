@@ -43,6 +43,53 @@ step it made; `frame`, the pixels; `tree`, the accessibility tree. Each
 answer has `ok`, an `error` when it is false, and `asked` when the app made
 a request of its window, which nothing carries out.
 
+A preview offers its app's own theme by the app's name, iris's as `iris`,
+and any its scenes add with `Scenes.add_theme`; a scene made with
+`Scene.described` answers `state` with its State in words.
+
+## For an agent: `iris-mcp`
+
+`iris-mcp` is the same supervisor as MCP tools on stdio (JSON-RPC lines,
+protocol `2025-06-18`), and it serves the page too: it prints the page's
+address on standard error, so a person can watch what the agent does.
+
+It is opt-in: nothing at the repository's root starts it, since a session
+starts a project's MCP servers unasked, and every room would build
+iris-preview as it began. `projects/iris-preview/mcp.json` names it as `iris`;
+a session that wants it passes that file, from the workspace root, and the
+server builds iris-preview and runs it:
+
+```bash
+claude --mcp-config projects/iris-preview/mcp.json
+```
+
+| Tool | Does |
+|---|---|
+| `open` | `{"package": "jamz", "scene": "playing"}` starts that preview; with no scene it lists them |
+| `screenshot` | the frame as a PNG; with `role` and `name`, that node's part of it |
+| `tree` | every node a line: role, name, `[x y width height]`, value, state |
+| `click`, `double_click`, `drag`, `wheel` | on a node by `role` and `name`, `nth` for a twin, `at` a point in it (its middle when not given); `drag` takes `to`, `wheel` `notches` |
+| `type`, `press` | `text`; a `key` by name: `Enter`, `Down`, `Ctrl+a` |
+| `wait` | `ms` of the app's time; it stands still otherwise |
+| `state` | the State, as the scene describes it |
+| `resize`, `theme` | `width`, `height` and `scale`; a theme's `name` |
+| `check` | what `iris.ui.check` finds, a line each, or `clean` |
+| `reset` | empties the input log and starts the scene again |
+
+Every tool but `open` answers for the sources as they are on disk: when one
+changed since the running build, it builds, restarts and replays first, and a
+build that fails is its error, with the compiler's words. So edit a view,
+call `screenshot`, and the new view is what comes back. A tool that acts
+answers with the steps it took, the request the app made of its window, and
+the lines of `tree` that went (`- `) and came (`+ `). A name that matches
+nothing answers with the nearest. Two clicks with no `wait` between are a
+double-click to a node that takes one.
+
+```bash
+./rz build iris-preview
+projects/iris-preview/build/debug/iris-mcp calc --scene zero   # from the root; stdio is the protocol
+```
+
 ```bash
 ./rz build jamz --target-os linux
 projects/jamz/build/debug/jamz-preview --list
@@ -54,7 +101,7 @@ app asks for; `--scale` is 1 to 4. With no `--scene` the first is drawn.
 
 | Module | What it is |
 |---|---|
-| `iris_preview.scene` | `Scene<A>` (a name and a `fn() -> A`) and `Scenes<A>`, an app's list of them |
+| `iris_preview.scene` | `Scene<A>` (a name, a `fn() -> A` and maybe a `describe`) and `Scenes<A>`, an app's list of them and the themes they add |
 | `iris_preview.preview` | `run_preview`, a preview's whole `main`; `run_preview_pictures` and `run_preview_canvases` for an app with `AppImages` or `AppCanvas`; `draw_plain`, `draw_pictures`, `draw_canvases` for the frame itself |
 | `iris_preview.display` | `PreviewDisplay`, prism's `DisplayPort` in memory: a commit shows only the damage it names |
 | `iris_preview.args` | the command line |
@@ -66,7 +113,10 @@ app asks for; `--scale` is 1 to 4. With no `--scene` the first is drawn.
 | `iris_preview.child` | `ProcessPreview`, the `Preview` that builds with rz and runs `--serve` |
 | `iris_preview.watch` | the sources of a package and its dependencies, and their stamp |
 | `iris_preview.page`, `iris_preview.server` | the tab, its gate and routes; the loop that serves it and reloads |
-| `iris_preview.cli`, `iris_preview.lines` | the supervisor's command line; JSON lines cut from bytes |
+| `iris_preview.cli`, `iris_preview.lines` | the supervisor's command line and `iris-mcp`'s; JSON lines cut from bytes |
+| `iris_preview.mcp` | `Mcp`, the tools over a `Server`, and `Opens`, a preview that can be pointed at a package |
+| `iris_preview.mcp_wire`, `iris_preview.mcp_nodes` | JSON-RPC answers, content items, argument readers and the tool list; a node found by role and name, the nearest names, and the tree lines that changed |
+| `iris_preview.mcp_client` | the agent's side, for a package's tests of its preview over `Mcp` (`projects/calc/test/test_mcp.ritz`) |
 
 ## Giving a package a preview
 

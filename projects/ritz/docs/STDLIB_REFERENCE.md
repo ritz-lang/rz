@@ -7513,6 +7513,11 @@ is not `"a"`). A raw control character (U+0000-U+001F) inside a string fails
 with `ControlChar` at that byte: RFC 8259 requires them escaped. Tabs and
 newlines between tokens are whitespace and stay legal.
 
+**Building**: `Json.object()` is an object with no members, to fill with
+`set_field`; `Json.text(s)` is a string value owning a copy of `s`. The
+other values are their variants: `Json.Number(n)`, `Json.Bool(b)`,
+`Json.Array(xs)`, `Json.Null`.
+
 **Value Access** (lookups borrow from the document; a missing field, an
 out-of-range index and a value of another kind are all `None`):
 
@@ -7524,6 +7529,7 @@ out-of-range index and a value of another kind are all `None`):
 | `v.get_string()` | `fn() -> Option<StrView>` | String value, borrowed from `v` |
 | `v.string_field(key)` | `fn(key: StrView) -> Option<StrView>` | The string value of member `key`, borrowed; `None` when `v` is not an object, has no `key`, or it is not a string |
 | `v.get_number()` | `fn() -> Option<i64>` | Number value |
+| `v.number_field(key)` | `fn(key: StrView) -> Option<i64>` | The number value of member `key`; `None` when `v` is not an object, has no `key`, or it is not a number |
 | `v.get_bool()` | `fn() -> Option<bool>` | Bool value |
 | `v.is_null()` | `fn() -> bool` | Is `Null` |
 | `v.is_array()` | `fn() -> bool` | Is an `Array`, empty or not |

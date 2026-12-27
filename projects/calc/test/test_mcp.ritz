@@ -1,0 +1,292 @@
+# Each of iris-mcp's tools against the calculator's preview scenes, run in
+# this process as calc-preview runs them: the scripted client calls a tool
+# and reads what it answers, as an agent would.
+import ritzlib.base64 { Alphabet, base64_decode }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json, json_parse }
+import ritzlib.net { Socket, socket_tcp }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import calc.calc { Msg }
+import calc.preview { calc_scenes }
+import calc.view { Calculator }
+import iris.core.theme { Theme }
+import iris_preview.args { View }
+import iris_preview.cli { Supervise }
+import iris_preview.face { checkout_face }
+import iris_preview.live { Live, Preview, PreviewError }
+import iris_preview.mcp { Mcp, Opens }
+import iris_preview.mcp_client { called, failed, refused, text_of }
+import iris_preview.page { Gate }
+import iris_preview.preview { IRIS_THEME }
+import iris_preview.scene { Scene, Scenes }
+import iris_preview.server { Server }
+import iris_preview.session { Session, Turn }
+import iris_preview.watch { Sources }
+import prism.apphost.run { HostStep }
+
+const LOOPBACK: StrView = "127.0.0.1"
+const TOKEN: StrView = "0123456789abcdef0123456789abcdef"
+
+# The workspace root, from this package's directory.
+const ROOT: StrView = "../.."
+
+const PNG_SIGNATURE: [8]u8 = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+
+const OPEN_ZERO: StrView = "{\"package\": \"calc\", \"scene\": \"zero\"}"
+
+# calc-preview's scenes run as `--serve` runs them, in this process.
+struct CalcBench
+    scene: String               # the scene aimed at
+    session: Option<Session<Calculator, Msg>>
+
+impl Preview for CalcBench
+    fn build(self: @&CalcBench) -> Result<(), PreviewError>
+        Ok(())
+
+    fn start(self: @&CalcBench) -> Result<(), PreviewError>
+        let scenes: Scenes<Calculator> = calc_scenes()
+        let scene: @Scene<Calculator> = match scenes.find(Some(self.scene.as_view()))
+            Some(s) => s
+            None => return Err(
+                PreviewError.NotStarted(string_from("no such scene; --list names them"))
+            )
+        let face = match checkout_face()
+            Ok(f) => f
+            Err(_) => return Err(PreviewError.NotStarted(string_from("no face")))
+        var session: Session<Calculator, Msg> = Session.new(scene.open(), Theme.default(), face)
+        session.offer_theme("calc", Theme.default())
+        session.offer_theme(IRIS_THEME, Theme.default())
+        session.describe_with(scene.describer())
+        let _started: HostStep = session.host_mut().start()
+        let _placed: HostStep = session.place(View { size: None, scale: 1 })
+        let _laid: HostStep = session.host_mut().step(0)
+        self.session = Some(session)
+        Ok(())
+
+    fn ask(self: @&CalcBench, line: StrView) -> Result<String, PreviewError>
+        match @&self.session
+            Some(session) =>
+                let turn: Turn = session.begin(line)
+                let _settled: HostStep = session.settle()
+                if turn.draws()
+                    let _drawn: HostStep = session.host_mut().present()
+                Ok(session.answer(turn))
+            None => Err(PreviewError.Stalled)
+
+impl Opens for CalcBench
+    fn scenes_of(
+        self: @&CalcBench, asked: @Supervise, root: StrView
+    ) -> Result<Vec<String>, PreviewError>
+        let scenes: Scenes<Calculator> = calc_scenes()
+        var names: Vec<String> = vec_new<String>()
+        for i in 0..scenes.len()
+            match scenes.get(i)
+                Some(s) => names.push(string_from(s.name()))
+                None => pass
+        Ok(names)
+
+    fn aim_at(self: @&CalcBench, asked: @Supervise, root: StrView)
+        self.scene = string_from(asked.scene.unwrap_or("zero"))
+
+type Tools = Mcp<CalcBench>
+
+# Tools over the calculator, nothing open yet.
+[[test_helper]]
+fn tools() -> Tools
+    var listener: Socket = match socket_tcp()
+        Ok(s) => s
+        Err(_) => unreachable("a socket")
+    assert listener.bind(LOOPBACK, 0).is_ok(), "bound"
+    assert listener.listen(4).is_ok(), "listening"
+    let port: i64 = listener.local_port().unwrap_or(0) as i64
+    let live: Live<CalcBench> = Live.new(CalcBench { scene: string_new(), session: None })
+    let server: Server<CalcBench> = Server.new(
+        live, Sources.none(), listener, Gate { token: string_from(TOKEN), port: port }
+    )
+    Mcp.new(server, string_from(ROOT))
+
+# What a tool that should work says. Fails the calling test when it fails.
+[[test_helper]]
+fn said(mcp: @&Tools, tool: StrView, arguments: StrView) -> String
+    let result: Json = called(mcp, tool, arguments)
+    assert not failed(@result), "the tool works"
+    text_of(@result)
+
+# The PNG bytes of `result`'s image item, empty when it has none.
+fn png_of(result: @Json) -> Vec<u8>
+    match result.get_field("content")
+        Some(content) =>
+            for item in content.items()
+                match item.string_field("data")
+                    Some(d) =>
+                        match base64_decode(d, Alphabet.Standard)
+                            Ok(bytes) => return bytes
+                            Err(_) => pass
+                    None => pass
+        None => pass
+    vec_new<u8>()
+
+# The PNG bytes calling `tool` with `arguments` answers.
+fn png_from(mcp: @&Tools, tool: StrView, arguments: StrView) -> Vec<u8>
+    let result: Json = called(mcp, tool, arguments)
+    png_of(@result)
+
+# The width a PNG's header gives.
+fn png_width(png: @Vec<u8>) -> i64
+    if png.len() < 24
+        return 0
+    var width: i64 = 0
+    for i in 16..20
+        width = width * 256 + png[i] as i64
+    width
+
+[[test_helper]]
+fn is_png(png: @Vec<u8>) -> bool
+    if png.len() < 8
+        return false
+    for i in 0..8
+        if png[i] != PNG_SIGNATURE[i]
+            return false
+    true
+
+# Tools open on the calculator's "zero" scene.
+[[test_helper]]
+fn at_zero() -> Tools
+    var mcp: Tools = tools()
+    let opened: String = said(@&mcp, "open", OPEN_ZERO)
+    assert opened.as_view().starts_with(
+        "opened calc, its preview watched at http://127.0.0.1:"
+    ), "the page"
+    mcp
+
+# What the display shows, from the tree.
+[[test_helper]]
+fn display(mcp: @&Tools) -> String
+    let tree: String = said(mcp, "tree", "{}")
+    let at: i64 = tree.as_view().find("status \"")
+    assert at < tree.len(), "the tree has the display"
+    let rest: StrView = tree.as_view().skip(at + 8)
+    string_from(rest.take(rest.find_byte('"')))
+
+[[test]]
+fn test_mcp_calc_open_lists_the_scenes_then_opens_one() -> i32
+    var mcp: Tools = tools()
+    let listed: String = said(@&mcp, "open", "{\"package\": \"calc\"}")
+    assert listed.as_view().contains("\nzero\na long answer\nan error\n"), "calc-preview's scenes"
+    let opened: String = said(@&mcp, "open", "{\"package\": \"calc\", \"scene\": \"an error\"}")
+    assert opened.as_view().contains(
+        "status \"Cannot divide by zero\""
+    ), "the scene, its tree beside"
+    0
+
+[[test]]
+fn test_mcp_calc_screenshot_is_the_frame_or_one_button() -> i32
+    var mcp: Tools = at_zero()
+    let whole: Vec<u8> = png_from(@&mcp, "screenshot", "{}")
+    assert is_png(@whole), "the frame as a PNG"
+    let seven: Vec<u8> = png_from(@&mcp, "screenshot", "{\"role\": \"button\", \"name\": \"7\"}")
+    assert is_png(@seven), "the button as a PNG"
+    assert 0 < png_width(@seven) < png_width(@whole), "narrower than the frame"
+    0
+
+[[test]]
+fn test_mcp_calc_tree_places_every_button() -> i32
+    var mcp: Tools = at_zero()
+    let tree: String = said(@&mcp, "tree", "{}")
+    assert tree.as_view().contains("status \"0\" ["), "the display, placed"
+    assert tree.as_view().contains("button \"⌫\" ["), "the backspace, placed"
+    assert tree.as_view().contains("button \"=\" ["), "the equals, placed"
+    0
+
+[[test]]
+fn test_mcp_calc_clicks_and_double_clicks_digits() -> i32
+    var mcp: Tools = at_zero()
+    let clicked: String = said(@&mcp, "click", "{\"role\": \"button\", \"name\": \"7\"}")
+    assert clicked.as_view().contains("\n+ status \"7\" ["), "the display changed"
+    let twice: String = said(@&mcp, "double_click", "{\"role\": \"button\", \"name\": \"1\"}")
+    assert twice.as_view().contains("\n+ status \"711\" ["), "two presses"
+    assert display(@&mcp).eq("711"), "on show"
+    0
+
+[[test]]
+fn test_mcp_calc_types_and_presses_keys() -> i32
+    var mcp: Tools = at_zero()
+    let typed: String = said(@&mcp, "type", "{\"text\": \"12+3\"}")
+    assert typed.as_view().starts_with("type \"12+3\"\n"), "the step"
+    let pressed: String = said(@&mcp, "press", "{\"key\": \"Enter\"}")
+    assert pressed.as_view().contains("\n+ status \"15\" ["), "Enter is ="
+    0
+
+[[test]]
+fn test_mcp_calc_drags_wheels_and_waits_without_changing_the_sum() -> i32
+    var mcp: Tools = at_zero()
+    let dragged: String = said(
+        @&mcp, "drag", "{\"role\": \"button\", \"name\": \"8\", \"to\": {\"x\": 200, \"y\": 0}}"
+    )
+    assert dragged.as_view().starts_with("drag button \"8\" at "), "the drag"
+    let wheeled: String = said(
+        @&mcp, "wheel", "{\"role\": \"button\", \"name\": \"8\", \"notches\": 2}"
+    )
+    assert wheeled.as_view().starts_with("wheel 2 on button \"8\""), "the wheel"
+    let waited: String = said(@&mcp, "wait", "{\"ms\": 250}")
+    assert waited.as_view().starts_with("wait 250\nnothing in the tree changed"), "time passes"
+    assert display(@&mcp).eq("0"), "no digit was pressed"
+    assert refused(
+        @&mcp, "drag", "{\"role\": \"button\", \"name\": \"8\"}"
+    ).as_view().contains("needs `to`"), "a drag goes somewhere"
+    0
+
+[[test]]
+fn test_mcp_calc_state_is_the_scenes_description() -> i32
+    var mcp: Tools = at_zero()
+    let _typed: String = said(@&mcp, "type", "{\"text\": \"9*\"}")
+    assert said(@&mcp, "state", "{}").eq(
+        "operator, display \"9\", pending × on 9, memory 0\n"
+    ), "the State"
+    0
+
+[[test]]
+fn test_mcp_calc_resizes_and_changes_theme() -> i32
+    var mcp: Tools = at_zero()
+    let resized: String = said(@&mcp, "resize", "{\"width\": 400, \"height\": 520, \"scale\": 2}")
+    assert resized.as_view().starts_with("resize 400x520 at 2\nchanged:\n"), "the buttons moved"
+    let wide: Vec<u8> = png_from(@&mcp, "screenshot", "{}")
+    assert png_width(@wide) == 800, "400 logical pixels at 2x"
+    let themed: String = said(@&mcp, "theme", "{\"name\": \"iris\"}")
+    assert themed.as_view().starts_with("theme \"iris\"\n"), "a theme by name"
+    let none: String = refused(@&mcp, "theme", "{\"name\": \"neon\"}")
+    assert none.as_view().contains("the themes: \"calc\" \"iris\""), "the names there are"
+    0
+
+[[test]]
+fn test_mcp_calc_check_finds_the_cut_backspace() -> i32
+    var mcp: Tools = at_zero()
+    let found: String = said(@&mcp, "check", "{}")
+    assert found.as_view().contains("button \"⌫\""), "JetBrains Mono's backspace is cut"
+    0
+
+[[test]]
+fn test_mcp_calc_an_unknown_button_names_the_nearest() -> i32
+    var mcp: Tools = at_zero()
+    let why: String = refused(@&mcp, "click", "{\"role\": \"button\", \"name\": \"CC\"}")
+    assert why.as_view().starts_with(
+        "no button \"CC\"; the nearest: button \"C\", button \"CE\""
+    ), "C and CE first"
+    let role: String = refused(@&mcp, "click", "{\"role\": \"key\", \"name\": \"7\"}")
+    assert role.as_view().contains("the roles on show: "), "the roles"
+    assert role.as_view().contains("button"), "buttons among them"
+    0
+
+[[test]]
+fn test_mcp_calc_reset_starts_the_scene_again() -> i32
+    var mcp: Tools = at_zero()
+    let _clicked: String = said(@&mcp, "click", "{\"role\": \"button\", \"name\": \"5\"}")
+    let reset: String = said(@&mcp, "reset", "{}")
+    assert reset.as_view().contains("status \"0\""), "back at zero"
+    assert mcp.server().live().log().len == 0, "the log is empty"
+    0

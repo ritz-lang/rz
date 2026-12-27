@@ -1,0 +1,294 @@
+# mcp_wire: what `iris-mcp` says on the wire. It covers JSON-RPC answers
+# and errors, the content items a tool answers with, the readers of a tool's
+# arguments, and the tools `tools/list` names. The server itself is
+# iris_preview.mcp.
+import ritzlib.base64 { Alphabet, base64_encode }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import iris_preview.args { MAX_SCALE, MAX_SIDE }
+import iris_preview.step { MAX_WAIT_MS, Offset }
+
+# The protocol revision this server speaks.
+pub const MCP_REVISION: StrView = "2025-06-18"
+
+const SERVER_NAME: StrView = "iris-mcp"
+const SERVER_VERSION: StrView = "0.1.0"
+const JSONRPC: StrView = "2.0"
+
+# JSON-RPC's error codes.
+pub const PARSE_ERROR: i64 = -32700
+pub const INVALID_REQUEST: i64 = -32600
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+
+# How to start, as `initialize` tells the agent; the parts are joined.
+const INSTRUCTIONS: []StrView = [
+    "Drives an Iris app's preview. `open` a package (`open {package}` lists its scenes), ",
+    "then look with `screenshot`, `tree`, `state` and `check`, and act with `click`, ",
+    "`type`, `press` and the rest, naming nodes by the role and name `tree` shows. ",
+    "Every tool answers for the sources as they are on disk: edit a view and the next ",
+    "tool shows it, or fails with the compiler's message."
+]
+
+# Sets `key` of the object `out` to `value`.
+pub fn put_field(out: @&Json, key: StrView, value: Json)
+    let _set: bool = out.set_field(key, value)
+
+# The JSON-RPC result line for the request `id`.
+pub fn rpc_result(id: Json, result: Json) -> String
+    var out: Json = Json.object()
+    put_field(@&out, "jsonrpc", Json.text(JSONRPC))
+    put_field(@&out, "id", id)
+    put_field(@&out, "result", result)
+    out.to_string()
+
+# The JSON-RPC error line for the request `id`: `code` and `why`.
+pub fn rpc_error(id: Json, code: i64, why: StrView) -> String
+    var error: Json = Json.object()
+    put_field(@&error, "code", Json.Number(code))
+    put_field(@&error, "message", Json.text(why))
+    var out: Json = Json.object()
+    put_field(@&out, "jsonrpc", Json.text(JSONRPC))
+    put_field(@&out, "id", id)
+    put_field(@&out, "error", error)
+    out.to_string()
+
+# Writes `line` and its newline to `answers`.
+pub fn send_answer(answers: @Fd, line: String) -> Result<(), Errno>
+    answers.write_all(line.as_view().as_bytes())?
+    answers.write_all("\n")
+
+# A text content item.
+pub fn text_item(text: StrView) -> Json
+    var item: Json = Json.object()
+    put_field(@&item, "type", Json.text("text"))
+    put_field(@&item, "text", Json.text(text))
+    item
+
+# An image content item: `png` in base64.
+pub fn image_item(png: @Vec<u8>) -> Json
+    var item: Json = Json.object()
+    put_field(@&item, "type", Json.text("image"))
+    put_field(@&item, "data", Json.Str(base64_encode(span_from_vec(png), Alphabet.Standard)))
+    put_field(@&item, "mimeType", Json.text("image/png"))
+    item
+
+# A tool's content: the one text item `text`.
+pub fn one_text(text: StrView) -> Result<Vec<Json>, String>
+    var out: Vec<Json> = vec_new<Json>()
+    out.push(text_item(text))
+    Ok(out)
+
+# What `initialize` answers: the revision, a tools capability, and how to
+# start.
+pub fn initialized() -> Json
+    var tools: Json = Json.object()
+    put_field(@&tools, "listChanged", Json.Bool(false))
+    var capabilities: Json = Json.object()
+    put_field(@&capabilities, "tools", tools)
+    var info: Json = Json.object()
+    put_field(@&info, "name", Json.text(SERVER_NAME))
+    put_field(@&info, "version", Json.text(SERVER_VERSION))
+    var how: String = string_new()
+    for part in INSTRUCTIONS
+        let _part: bool = how.push_str(part)
+    var out: Json = Json.object()
+    put_field(@&out, "protocolVersion", Json.text(MCP_REVISION))
+    put_field(@&out, "capabilities", capabilities)
+    put_field(@&out, "serverInfo", info)
+    put_field(@&out, "instructions", Json.Str(how))
+    out
+
+# The text in `field` of `args`. Err when there is none.
+pub fn text_arg(args: @Json, field: StrView) -> Result<StrView, String>
+    match args.string_field(field)
+        Some(t) => Ok(t)
+        None =>
+            var why: String = string_new()
+            format_into(@&why, "this tool needs `{field}`, as text")
+            Err(why)
+
+# The number in `field` of `args`, or `otherwise` when there is none. Err
+# when the field is there and not a whole number.
+pub fn number_arg(args: @Json, field: StrView, otherwise: i64) -> Result<i64, String>
+    match args.get_field(field)
+        Some(v) =>
+            match v.get_number()
+                Some(n) => Ok(n)
+                None =>
+                    var why: String = string_new()
+                    format_into(@&why, "`{field}` is a whole number")
+                    Err(why)
+        None => Ok(otherwise)
+
+# The point `{"x": .., "y": ..}` in `field` of `args`, or `otherwise` when
+# there is none; a coordinate it lacks is `otherwise`'s.
+pub fn offset_arg(args: @Json, field: StrView, otherwise: Offset) -> Result<Offset, String>
+    let point: @Json = match args.get_field(field)
+        Some(p) => p
+        None => return Ok(otherwise)
+    let x: i64 = number_arg(point, "x", otherwise.x)?
+    let y: i64 = number_arg(point, "y", otherwise.y)?
+    Ok(Offset { x: x, y: y })
+
+# `WxH` from `width` and `height` of `args`, or "" when it has neither. Err
+# when either is missing or past MAX_SIDE.
+pub fn size_arg(args: @Json) -> Result<String, String>
+    var out: String = string_new()
+    if args.get_field("width").is_none() and args.get_field("height").is_none()
+        return Ok(out)
+    let width: i64 = number_arg(args, "width", -1)?
+    let height: i64 = number_arg(args, "height", -1)?
+    if not (1 <= width <= MAX_SIDE) or not (1 <= height <= MAX_SIDE)
+        var why: String = string_new()
+        format_into(@&why, "`width` and `height` are each 1 to {MAX_SIDE}")
+        return Err(why)
+    format_into(@&out, "{width}x{height}")
+    Ok(out)
+
+# An object schema's properties, built a property at a time.
+struct Props
+    json: Json
+
+impl Props
+    fn new() -> Props
+        Props { json: Json.object() }
+
+    # Adds the property `name` of JSON type `kind`.
+    fn add(self: @&Props, name: StrView, kind: StrView, does: StrView)
+        put_field(@&self.json, name, typed(kind, does))
+
+    # Adds the whole-number property `name`, `low` to `high`.
+    fn add_bounded(self: @&Props, name: StrView, does: StrView, low: i64, high: i64)
+        var schema: Json = typed("integer", does)
+        put_field(@&schema, "minimum", Json.Number(low))
+        put_field(@&schema, "maximum", Json.Number(high))
+        put_field(@&self.json, name, schema)
+
+    # Adds the point property `name`, `{"x": .., "y": ..}`.
+    fn add_point(self: @&Props, name: StrView, does: StrView)
+        var xy: Props = Props.new()
+        xy.add("x", "integer", "logical pixels right")
+        xy.add("y", "integer", "logical pixels down")
+        var schema: Json = typed("object", does)
+        put_field(@&schema, "properties", xy.json)
+        put_field(@&self.json, name, schema)
+
+    # Adds `role`, `name`, `nth` and `at`, which name a node and a point in it.
+    fn add_node(self: @&Props)
+        self.add("role", "string", "as `tree` shows it: button, text field, status, ...")
+        self.add("name", "string", "the accessible name")
+        self.add("nth", "integer", "which of the nodes with this role and name, from 0")
+        self.add_point("at", "a point from the node's top-left; its middle when not given")
+
+# A schema of JSON type `kind`, described.
+fn typed(kind: StrView, does: StrView) -> Json
+    var schema: Json = Json.object()
+    put_field(@&schema, "type", Json.text(kind))
+    put_field(@&schema, "description", Json.text(does))
+    schema
+
+# The tool `name`, which `does` what it says, given `props` of which
+# `needed` must be there.
+fn tool(name: StrView, does: StrView, props: Props, needed: [StrView]) -> Json
+    var required: Vec<Json> = vec_new<Json>()
+    for field in needed
+        required.push(Json.text(field))
+    var schema: Json = Json.object()
+    put_field(@&schema, "type", Json.text("object"))
+    put_field(@&schema, "properties", props.json)
+    put_field(@&schema, "required", Json.Array(required))
+    var out: Json = Json.object()
+    put_field(@&out, "name", Json.text(name))
+    put_field(@&out, "description", Json.text(does))
+    put_field(@&out, "inputSchema", schema)
+    out
+
+# The tools, as `tools/list` answers.
+pub fn tool_list() -> Json
+    let nothing: [StrView] = []
+    let node: [StrView] = ["role", "name"]
+    var tools: Vec<Json> = vec_new<Json>()
+
+    var open: Props = Props.new()
+    open.add("package", "string", "a directory under projects/, as calc or jamz")
+    open.add("scene", "string", "a scene's name; with none, `open` lists them")
+    open.add("width", "integer", "the window's width in logical pixels")
+    open.add("height", "integer", "the window's height in logical pixels")
+    open.add_bounded("scale", "device pixels per logical pixel", 1, MAX_SCALE)
+    let package: [StrView] = ["package"]
+    tools.push(tool("open", "Starts a package's preview on a scene and watches its sources.",
+        open, package))
+
+    var shot: Props = Props.new()
+    shot.add_node()
+    tools.push(tool("screenshot", "The frame as a PNG, or the part one node covers.",
+        shot, nothing))
+    tools.push(tool("tree", "Every node, a line each: role, name, [x y width height], state.",
+        Props.new(), nothing))
+
+    var click: Props = Props.new()
+    click.add_node()
+    tools.push(tool("click", "Clicks a node; two with no wait between are a double-click.",
+        click, node))
+    var twice: Props = Props.new()
+    twice.add_node()
+    tools.push(tool("double_click", "Double-clicks a node.", twice, node))
+
+    var drag: Props = Props.new()
+    drag.add_node()
+    drag.add_point("to", "the end, from the node's top-left")
+    let dragged: [StrView] = ["role", "name", "to"]
+    tools.push(tool("drag", "Presses on a node, moves to `to` and releases there.",
+        drag, dragged))
+
+    var wheel: Props = Props.new()
+    wheel.add_node()
+    wheel.add("notches", "integer", "how far; toward the end when positive")
+    tools.push(tool("wheel", "Turns the wheel over a node.", wheel, node))
+
+    var typed_in: Props = Props.new()
+    typed_in.add("text", "string", "the characters, a key each")
+    let text: [StrView] = ["text"]
+    tools.push(tool("type", "Types text into the focused node.", typed_in, text))
+
+    var press: Props = Props.new()
+    press.add("key", "string", "Enter, Escape, Tab, Up, Home, F1, Ctrl+a, Shift+Home, or a letter")
+    let key: [StrView] = ["key"]
+    tools.push(tool("press", "Presses a key by its name.", press, key))
+
+    var wait: Props = Props.new()
+    wait.add_bounded("ms", "milliseconds", 0, MAX_WAIT_MS)
+    let ms: [StrView] = ["ms"]
+    tools.push(tool("wait", "Moves the app's time on; it stands still otherwise.", wait, ms))
+
+    tools.push(tool("state", "The app's State as text, as its scene describes it.",
+        Props.new(), nothing))
+
+    var resize: Props = Props.new()
+    resize.add("width", "integer", "logical pixels")
+    resize.add("height", "integer", "logical pixels")
+    resize.add_bounded("scale", "the one on show when not given", 1, MAX_SCALE)
+    let sides: [StrView] = ["width", "height"]
+    tools.push(tool("resize", "Makes the window width by height at a scale.", resize, sides))
+
+    var theme: Props = Props.new()
+    theme.add("name", "string", "the app's own theme by the app's name, or iris")
+    let named: [StrView] = ["name"]
+    tools.push(tool("theme", "Draws the app in the theme of this name.", theme, named))
+
+    tools.push(tool("check", "What is wrong with the frame: cut text, overflow, contrast, ...",
+        Props.new(), nothing))
+    tools.push(tool("reset", "Empties the input log and starts the scene again.",
+        Props.new(), nothing))
+
+    var out: Json = Json.object()
+    put_field(@&out, "tools", Json.Array(tools))
+    out
