@@ -405,6 +405,12 @@ grep -aqE "^\[svcd\] (restarting netd|netd exited)" "$LOG" && fail "svcd restart
 # Nothing in this boot asks for a radio, so netd has none to let go: a
 # print in the successor's first pass is a forwarded call in the blackout.
 grep -aqE "^\[netd\] radio: " "$LOG" && fail "netd let go of a radio nobody held: $(grep -aE -m1 "^\[netd\] radio: " "$LOG")"
+# Each successor runs on an AP of its own (-smp 4): on the BSP, behind
+# everything else, it is late to the next swap's Freeze.
+homed=$(grep -acE "^\[svcd\] netd pid [0-9]+ is homed on cpu [0-9]+" "$LOG")
+swapped=$(grep -acE "^\[svcd\] swapped netd pid " "$LOG")
+[ "$homed" -eq "$swapped" ] || fail "svcd named the home of $homed of $swapped successors"
+grep -aqE "^\[svcd\] netd pid [0-9]+ is homed on cpu 0\b" "$LOG" && fail "a successor was placed on the BSP: $(grep -aE -m1 "^\[svcd\] netd pid [0-9]+ is homed on cpu 0\b" "$LOG")"
 
 # The kernel registered for KVM's steal time: over a whole boot the host
 # keeps a vCPU waiting at least once.

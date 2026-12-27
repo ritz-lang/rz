@@ -102,7 +102,9 @@ session sees a keystroke arrive a few ms late.
 - **Check.** svcd asks A for its state's schema and runs B's binary on it in
   a sandbox (section 4). A refusal ends the swap here, A untouched.
 - **Prepare.** svcd starts B, its own copy of PATH once PATH's signature
-  holds (section 4), with `--adopt` and a control page. B maps
+  holds (section 4), with `--adopt` and a control page, placed as a marked
+  service (`Command.service`): an AP of its own, never the BSP while an AP
+  is started, so the next swap's Freeze does not wait behind CPU 0. B maps
   nothing: the kernel lays the device's link page at `DRV_RING_BASE`, a
   process's first SHM mapping. It faults in its tables, says it is ready
   with a bare DATA on the control page, and tries DeviceAssign in its
@@ -111,7 +113,8 @@ session sees a keystroke arrive a few ms late.
   nowhere but DrvNotifyWait.
 - **Freeze.** svcd grants A a 1 MiB snapshot buffer (16 MiB when A says
   its state does not fit) and asks Freeze with a deadline on
-  `CLOCK_MONOTONIC`, 5 ms out. A writes its service records and its
+  `CLOCK_MONOTONIC`, 5 ms out. A polling A sees it after its current
+  pass (`Poller.asked`), not at its next 100 ms check. A writes its service records and its
   virtio-net's queues (`nic.virtio VirtioFrozen`, tag 0x80 in
   `system/src/nic_snapshot.ritz`), then calls DeviceFreeze, unless the
   deadline has passed, when it refuses `Late` with nothing frozen and
