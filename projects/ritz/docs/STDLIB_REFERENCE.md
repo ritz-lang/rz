@@ -4307,8 +4307,7 @@ fn serve_echo() -> Result<(), Errno>
     let _ = service_serve("echo")?
     let watch: Watch = Watch.new()
     loop
-        let clients: Vec<Client> = watch.wait_clients(duration_secs(60))?
-        for client in clients
+        for client in watch.wait_clients(duration_secs(60))?
             answer(@client)
 
 fn answer(client: @Client)

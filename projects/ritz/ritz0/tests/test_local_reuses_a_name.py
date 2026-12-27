@@ -177,6 +177,24 @@ REFUSED = {
         "fn g(b: i32) -> i32\n    let r: i32 = 1\n    let q: i32 = if b > 0\n"
         "        let r: i32 = 2\n        r\n    else\n        3\n    q + r\n"
         "fn main() -> i32\n    g(1)\n", (4, 13), (2, 9), "r"),
+    # In an arm of a match or an `if` that is an operand, not the whole value:
+    # a match that is a statement and an `if` arm are the rows above.
+    "let_in_match_operand": (
+        "fn g(n: i32) -> i32\n    let u: i32 = 1\n    let r: i32 = n + match n\n"
+        "        2 =>\n            let u: i32 = 5\n            u\n        _ => 0\n    r + u\n"
+        "fn main() -> i32\n    g(2)\n", (5, 17), (2, 9), "u"),
+    "let_in_if_operand": (
+        "fn g(b: i32) -> i32\n    let r: i32 = 1\n    let q: i32 = 2 * if b > 0\n"
+        "        let r: i32 = 2\n        r\n    else\n        3\n    q + r\n"
+        "fn main() -> i32\n    g(1)\n", (4, 13), (2, 9), "r"),
+    "let_in_field_assign_operand": (
+        "struct H\n    k: i32\nfn g(n: i32) -> i32\n    let u: i32 = 1\n    var h: H = H { k: 0 }\n"
+        "    h.k = n + match n\n        2 =>\n            let u: i32 = 5\n            u\n"
+        "        _ => 0\n    h.k + u\nfn main() -> i32\n    g(2)\n", (8, 17), (4, 9), "u"),
+    "payload_in_return_operand": (
+        "fn f(o: Option<i32>) -> i32\n    let v: i32 = 1\n    return 1 + match o\n"
+        "        Some(v) => v\n        _ => 2\nfn main() -> i32\n    f(Some(5))\n",
+        (4, 14), (2, 9), "v"),
     # A generic fn is judged though nothing instantiates it.
     "generic_fn_never_called": (
         "fn g<T>(x: T) -> i32\n    let n: i32 = 3\n    let n: i32 = 4\n    n\n"
@@ -224,6 +242,11 @@ KEPT = {
         "        Some(v) => s = s + v\n        _ => s = s\n    match p\n"
         "        Some(v) => s = s + v * 10\n        _ => s = s\n    s\n"
         "fn main() -> i32\n    f(Some(1), Some(2))\n", 21),
+    # ...an arm of a match that is an operand, then the fn's own `let`.
+    "after_an_operand_arm": (
+        "fn g(n: i32) -> i32\n    let r: i32 = n + match n\n        2 =>\n"
+        "            let u: i32 = 5\n            u\n        _ => 0\n    let u: i32 = 10\n    r + u\n"
+        "fn main() -> i32\n    g(2) * 2 + g(1)\n", 45),
     # ...two loops in a row.
     "two_fors_bind_i": (
         "fn main() -> i32\n    var s: i32 = 0\n    for i in 0..3\n        s = s + i as i32\n"

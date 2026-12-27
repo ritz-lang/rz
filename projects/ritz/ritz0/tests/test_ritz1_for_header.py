@@ -1212,3 +1212,49 @@ REFUSED_HOLDERS = {
 def test_the_address_of_a_reference_is_refused(compile_with, compiler, name):
     comp, ll, _ = compile_with(compiler, name, REFUSED_HOLDERS[name])
     _is_refused(comp, ll, not_iterable("@@Vec$i32"), REFUSED_HOLDERS[name])
+
+
+# `for x in f()?` walks what the `?` yields, as `let xs = f()?` then `for x in
+# xs` does; on an Err the fn returns before the loop.  sum(true) is 7 and
+# sum(false) is the Err, -1.
+_TRY_SUM = ("enum E\n    Bad\n\n{pre}fn sum(ok: bool) -> Result<i32, E>\n{setup}"
+            "    var t: i32 = 0\n    for x in {it}\n        t = t + x\n    Ok(t)\n\n"
+            + MAIN + "    if sum(true).unwrap_or(-1) != 7\n        return 1\n"
+            "    if sum(false).unwrap_or(-1) != -1\n        return 2\n    return 0\n")
+_TRY_VEC = ("fn three(ok: bool) -> Result<Vec<i32>, E>\n    if not ok\n        return Err(E.Bad)\n"
+            "    var v: Vec<i32> = vec_new<i32>()\n    v.push(1)\n    v.push(2)\n    v.push(4)\n"
+            "    Ok(v)\n\n")
+_TRY_SRC = ("struct Src\n    k: i32\n\nimpl Src\n    fn three(self: @Src, ok: bool) -> Result<Vec<i32>, E>\n"
+            + "".join("    " + line + "\n" for line in _TRY_VEC.splitlines()[1:-1]) + "\n")
+_TRY_ARR = ("fn three(ok: bool) -> Result<[3]i32, E>\n    if not ok\n        return Err(E.Bad)\n"
+            "    Ok([1, 2, 4])\n\n")
+TRY_ITERABLES = {
+    "vec_call": _TRY_SUM.format(pre=GVEC + _TRY_VEC, setup="",
+                                it="three(ok)?"),
+    "vec_method": _TRY_SUM.format(pre=GVEC + _TRY_SRC,
+                                  setup="    let s: Src = Src { k: 0 }\n", it="s.three(ok)?"),
+    "array_call": _TRY_SUM.format(pre=_TRY_ARR, setup="", it="three(ok)?"),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", sorted(TRY_ITERABLES))
+def test_a_try_iterable_runs(run_with, compiler, name):
+    assert run_with(compiler, f"try_{name}", TRY_ITERABLES[name]) == 0
+
+
+# The payload is a temporary, dropped once after the loop, as a call's
+# result is: each `D` of the `[2]D` once, so 12.
+_TRY_DROPS = ("enum E\n    Bad\n\nvar drops: i32 = 0\n\nstruct D\n    x: i32\n\n"
+              "impl Drop for D\n    fn drop(self:&)\n        drops = drops + 1\n\n"
+              "fn mk() -> Result<[2]D, E>\n    Ok([D { x: 3 }, D { x: 4 }])\n\n"
+              "fn sum() -> Result<i32, E>\n    var t: i32 = 0\n    for d in mk()?\n"
+              "        t = t + d.x\n    Ok(t)\n\n"
+              + MAIN + "    if sum().unwrap_or(-1) != 7\n        return 1\n    return 10 + drops\n")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_try_iterable_drops_its_payload(run_with, compiler):
+    assert run_with(compiler, "try_drops", _TRY_DROPS) == 12
