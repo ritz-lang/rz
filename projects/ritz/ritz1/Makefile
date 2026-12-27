@@ -74,6 +74,7 @@ SOURCES = \
 	child_block \
 	comparison_chain \
 	ast_query \
+	carrier_tags \
 	match_place \
 	unreachable_call \
 	async_ast \
