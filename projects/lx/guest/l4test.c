@@ -385,6 +385,7 @@ enum {
     RECORDS = 6, RECORD = 70000,                    /* longer than one host call moves */
     EXITS = 30,
     SENT = 40,                                      /* blocks */
+    FILL_SAID = 1024,                               /* blocks between the fill's lines */
     SPIN_US = 2000000, LATE_MAX = 25, OPS_MIN = 40,               /* percent */
     /* The disk makes 50 transfers a second and a sync or a read takes two or
      * more, 40 ms. The CPU a read costs the host, checking 128 KiB under
@@ -394,6 +395,10 @@ enum {
 static const char *disk_path;
 static int disk_stop, disk_failed;
 static long disk_ops;
+/* When disk_steps began. Each step, and the rounds of the long ones, say how
+ * far in they are: a serial log that stops names where, and the gaps time
+ * each, which keeps the boot's silence limit for a guest that is stuck. */
+static struct timespec disk_from;
 
 /* Block `n`: noise, which the host cannot compress and so cache whole. */
 static void disk_fill(char *block, long n) {
@@ -636,9 +641,11 @@ static int sends_file(void) {
     __atomic_store_n(&disk_stop, 1, __ATOMIC_RELEASE);
     if (pthread_join(th, &ok) || !ok) return 106;
     if (!holds_blocks(to, 100, SENT)) return 107;
+    printf("l4: disk sends_file sent %d blocks at %ld ms\n", SENT, elapsed_us(&disk_from) / 1000);
     snprintf(other, sizeof other, "%s.small", disk_path);
     for (int i = 0; i < EXITS; i++) {
         struct timespec nap = { .tv_nsec = 30000000 };
+        printf("l4: disk sends_file exit %d of %d\n", i + 1, EXITS);
         off_t start_at = 0;
         int small = open(other, O_RDWR | O_CREAT | O_TRUNC, 0644);
         disk_fill(block, i);
@@ -660,33 +667,47 @@ static int sends_file(void) {
     return close(to) || close(sent_from) ? 113 : 0;
 }
 
+static void disk_step(const char *name) {
+    printf("l4: disk step %s at %ld ms\n", name, elapsed_us(&disk_from) / 1000);
+}
+
 static int disk_steps(const char *path) {
     static char block[DISK_BLOCK];
     int rc, slow = 0;
     disk_path = path;
     setvbuf(stdout, 0, _IOLBF, 0);
+    clock_gettime(CLOCK_MONOTONIC, &disk_from);
+    disk_step("fill");
     int fd = open(path, O_RDWR | O_CREAT, 0644);
     if (fd < 0) return 80;
     for (long n = 0; n < DISK_BLOCKS; n++) {
+        if (n && n % FILL_SAID == 0) printf("l4: disk fill %ld of %d blocks\n", n, DISK_BLOCKS);
         disk_fill(block, n);
         if (write(fd, block, sizeof block) != sizeof block) return 80;
     }
     if (fsync(fd) || close(fd)) return 80;
+    disk_step("beside_fsync");
     if ((rc = runs_beside("fsync", disk_syncer)) == 82) slow = rc;
     else if (rc) return rc;
+    disk_step("beside_read");
     if ((rc = runs_beside("read", disk_reader)) == 82) slow = rc;
     else if (rc) return rc;
+    disk_step("killed_syncing");
     if ((rc = killed_syncing())) return rc;
+    disk_step("outlives_threads");
     if ((rc = outlives_threads())) return rc;
+    disk_step("sends_file");
     if ((rc = sends_file())) return rc;
     for (int append = 0; append < 2; append++) {
         char other[256];
+        disk_step(append ? "shares_descriptor_append" : "shares_descriptor_plain");
         snprintf(other, sizeof other, "%s.shared", path);
         shared_fd = open(other, O_RDWR | O_CREAT | O_TRUNC | (append ? O_APPEND : 0), 0644);
         if (shared_fd < 0) return 83;
         if ((rc = shares_descriptor())) return rc;
         if (close(shared_fd)) return 83;
     }
+    disk_step("done");
     printf("l4: disk whole\n");
     if (!slow) printf("l4: disk ok\n");
     return slow;
