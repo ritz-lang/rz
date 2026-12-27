@@ -427,16 +427,18 @@ fn test_fd_table_tracks_node_and_position() -> i32
     0
 
 [[test]]
-fn test_break_query_and_the_guard_page() -> i32
+fn test_break_is_the_byte_asked_for_in_whole_pages() -> i32
     var brk: GuestBreak = GuestBreak.start(0x426000, USER_HI)
     assert brk.set(0) == (0x426000 as u64), "a query"
     assert brk.set(0x428000) == (0x428000 as u64), "two pages"
     assert brk.set(0) == (0x428000 as u64), "the query follows"
     assert brk.set(0x400000) == (0x428000 as u64), "below the floor"
-    assert brk.set(0x426100) == (0x427000 as u64), "rounded up"
-    assert brk.set(USER_HI + 1) == (0x427000 as u64), "above the top"
-    brk.rewind(0x426000)
-    assert brk.set(0) == (0x426000 as u64), "rewound"
+    assert brk.set(0x426100) == (0x426100 as u64), "the byte asked for"
+    assert brk.current == (0x427000 as u64), "whose page ends higher"
+    assert brk.set(USER_HI + 1) == (0x426100 as u64), "above the top"
+    assert brk.set(0) == (0x426100 as u64), "the query is exact"
+    assert brk.holds(0x426000, 4096) and not brk.holds(0x426000, 8192), "one page of heap"
+    assert not brk.holds(0x427000, 0) and not brk.holds(0x425000, 4096), "and no other"
     match anon_bytes(0)
         None => pass
         Some(_) =>
@@ -452,31 +454,14 @@ fn test_break_query_and_the_guard_page() -> i32
         None =>
             assert false, "a page is a page"
     var pool: AnonSpace = AnonSpace.empty(AnonRoom.start(ANON_LO, STACK_LO))
-    match pool.place(0x426000, 4096, true, 0x426000, 0x428000)
-        Ok(placed) =>
-            match placed
-                Kept(addr) =>
-                    assert addr == (0x426000 as u64), "the guard address"
-                Fresh(_) =>
-                    assert false, "a guard takes no slot"
-        Err(_) =>
-            assert false, "the guard sits in the break"
-    match pool.place(0, 4096, false, 0x426000, 0x428000)
-        Ok(placed) =>
-            match placed
-                Fresh(addr) =>
-                    assert addr == ANON_LO, "the pool starts after the file"
-                Kept(_) =>
-                    assert false, "a fresh page is new"
-        Err(_) =>
-            assert false, "one page fits"
+    assert placed_at(@&pool, 4096) == ANON_LO, "the pool starts after the file"
     0
 
 [[test]]
 fn test_anon_range_at_lists_the_mappings_in_address_order() -> i32
     var pool: AnonSpace = AnonSpace.empty(AnonRoom.start(0x1000, 0x1000 + 17 * 4096))
     assert pool.len() == 0 and pool.range_at(0).is_none(), "a new pool maps nothing"
-    assert pool.place(0, 12288, false, 0, 0).is_ok(), "three pages fit"
+    assert pool.place(12288).is_ok(), "three pages fit"
     assert pool.release(0x2000, 4096).is_ok(), "the middle page"
     assert pool.len() == 2, "a page on each side of the hole"
     assert_range(@pool, 0, 0x1000, 0x2000)
@@ -497,13 +482,8 @@ fn assert_range(pool: @AnonSpace, i: i64, start: u64, end: u64)
 # Where a fresh map of `len` bytes went.
 [[test_helper]]
 fn placed_at(pool: @&AnonSpace, len: u64) -> u64
-    match pool.place(0, len, false, 0, 0)
-        Ok(spot) =>
-            match spot
-                Fresh(addr) => addr
-                Kept(_) =>
-                    assert false, "a fresh map"
-                    0
+    match pool.place(len)
+        Ok(addr) => addr
         Err(_) =>
             assert false, "it fits"
             0
@@ -534,7 +514,7 @@ fn test_class_perm_gives_a_file_rw_r_r_and_a_directory_rwxr_xr_x() -> i32
 fn test_anon_mapped_bytes_counts_what_the_slots_cover() -> i32
     var pool: AnonSpace = AnonSpace.empty(AnonRoom.start(0x1000, 0x1000 + 17 * 4096))
     assert pool.mapped_bytes() == 0, "a new pool maps nothing"
-    match pool.place(0, 12288, false, 0, 0)
+    match pool.place(12288)
         Ok(_) => pass
         Err(_) =>
             assert false, "three pages fit"
@@ -549,15 +529,7 @@ fn test_anon_mapped_bytes_counts_what_the_slots_cover() -> i32
 [[test]]
 fn test_anon_unmap_splits_a_mapping() -> i32
     var pool: AnonSpace = AnonSpace.empty(AnonRoom.start(0x1000, 0x1000 + 17 * 4096))
-    match pool.place(0, 12288, false, 0, 0)
-        Ok(placed) =>
-            match placed
-                Fresh(addr) =>
-                    assert addr == (0x1000 as u64), "three pages"
-                Kept(_) =>
-                    assert false, "the range is fresh"
-        Err(_) =>
-            assert false, "three pages fit"
+    assert placed_at(@&pool, 12288) == 0x1000, "three pages"
     match pool.release(0x2000, 4096)
         Ok(_) => pass
         Err(_) =>
@@ -604,7 +576,7 @@ fn test_anon_map_that_needs_a_range_the_table_lacks_is_full() -> i32
     assert pool.release(end + 4096, 4096).is_ok(), "a split takes the free range"
     assert pool.len() == RANGE_CAP, "full again"
     let before: u64 = pool.mapped_bytes()
-    match pool.place(0, 4096, false, 0, 0)
+    match pool.place(4096)
         Err(e) =>
             assert e == AnonError.Full, "the table, not the pool, is out"
         Ok(_) =>
@@ -655,7 +627,7 @@ fn test_anon_maps_that_meet_are_one_range() -> i32
     var pool: AnonSpace = AnonSpace.empty(AnonRoom.start(0x100000, 0x100000 + pages * 4096))
     var n: u64 = 0
     while n < pages
-        match pool.place(0, 4096, false, 0, 0)
+        match pool.place(4096)
             Ok(_) => pass
             Err(_) =>
                 assert false, "an allocator's run of pages is one mapping"
@@ -688,14 +660,10 @@ fn test_anon_reset_forgets_every_mapping_and_takes_the_new_room() -> i32
 fn test_anon_space_a_program_frees_is_mapped_again() -> i32
     var pool: AnonSpace = AnonSpace.empty(AnonRoom.start(0x100000, 0x100000 + 65536 * 4096))
     for _ in 0..4096
-        match pool.place(0, 12288, false, 0, 0)
-            Ok(placed) =>
-                match placed
-                    Fresh(freed) =>
-                        assert pool.place(0, 4096, false, 0, 0).is_ok(), "the page it keeps"
-                        assert pool.release(freed, 12288).is_ok(), "the three it frees"
-                    Kept(_) =>
-                        assert false, "each map is fresh"
+        match pool.place(12288)
+            Ok(freed) =>
+                assert pool.place(4096).is_ok(), "the page it keeps"
+                assert pool.release(freed, 12288).is_ok(), "the three it frees"
             Err(_) =>
                 assert false, "a few live mappings never fill the table"
     assert pool.mapped_bytes() == 4096 * 4096, "what it kept"
@@ -704,60 +672,89 @@ fn test_anon_space_a_program_frees_is_mapped_again() -> i32
 [[test]]
 fn test_anon_gap_skips_the_reserved_range() -> i32
     var pool: AnonSpace = AnonSpace.empty(AnonRoom.spanning(0x1000, 0x8000, 0x3000, 0x5000))
-    match pool.place(0, 4096, false, 0, 0)
-        Ok(placed) =>
-            match placed
-                Fresh(addr) =>
-                    assert addr == (0x1000 as u64), "the first page"
-                Kept(_) =>
-                    assert false, "the first page is fresh"
-        Err(_) =>
-            assert false, "the first page fits"
-    match pool.place(0, 8192, false, 0, 0)
-        Ok(placed) =>
-            match placed
-                Fresh(addr) =>
-                    assert addr == (0x5000 as u64), "the hole is skipped"
-                Kept(_) =>
-                    assert false, "the jump is fresh"
-        Err(_) =>
-            assert false, "two pages fit past the hole"
+    assert placed_at(@&pool, 4096) == 0x1000, "the first page"
+    assert placed_at(@&pool, 8192) == 0x5000, "the hole is skipped"
     0
 
 [[test]]
-fn test_fixed_map_of_a_fresh_page_stays_kept() -> i32
-    var pool: AnonSpace = AnonSpace.empty(AnonRoom.start(0x1000, 0x8000))
-    match pool.place(0, 8192, false, 0, 0)
-        Ok(placed) =>
-            match placed
-                Fresh(addr) =>
-                    assert addr == (0x1000 as u64), "two pages"
-                Kept(_) =>
-                    assert false, "the range is fresh"
+fn test_cover_joins_what_it_overlaps_and_meets() -> i32
+    var pool: AnonSpace = AnonSpace.empty(AnonRoom.start(0x1000, 0x20000))
+    assert pool.may_cover(0x8000, 0x1000).is_ok(), "a page in free space may be mapped"
+    assert not pool.meets(0x8000, 0x1000), "and is not by the asking"
+    assert pool.cover(0x8000, 0x1000).is_ok(), "a page in free space"
+    assert pool.cover(0x4000, 0x2000).is_ok(), "two below it"
+    assert pool.cover(0xC000, 0x1000).is_ok(), "one above"
+    assert pool.len() == 3, "apart"
+    assert pool.cover(0x5000, 0x3000).is_ok(), "over the end of one, up to the next"
+    assert pool.len() == 2, "joined"
+    assert_range(@pool, 0, 0x4000, 0x9000)
+    assert pool.cover(0x6000, 0x1000).is_ok(), "a page of a mapping"
+    assert_range(@pool, 0, 0x4000, 0x9000)
+    assert pool.cover(0x1000, 0x1F000).is_ok(), "the whole room"
+    assert pool.len() == 1, "one range"
+    0
+
+[[test_helper]]
+fn cover_refusal(pool: @&AnonSpace, addr: u64, len: u64) -> AnonError
+    match pool.cover(addr, len)
+        Ok(_) =>
+            assert false, "the range is refused"
+            AnonError.NoMem
+        Err(why) => why
+
+[[test]]
+fn test_cover_stays_in_the_room() -> i32
+    let room: AnonRoom = AnonRoom.spanning(0x1000, 0x8000, 0x3000, 0x5000)
+    var pool: AnonSpace = AnonSpace.empty(room.reserving(0x20000, 0x30000))
+    assert cover_refusal(@&pool, 0x1001, 4096) == AnonError.Inval, "unaligned"
+    assert cover_refusal(@&pool, 0, 4096) == AnonError.Inval, "below the room"
+    assert cover_refusal(@&pool, 0x7000, 8192) == AnonError.Inval, "past its end"
+    assert cover_refusal(@&pool, 0x2000, 8192) == AnonError.Inval, "into the gap"
+    assert cover_refusal(@&pool, 0x2F000, 8192) == AnonError.Inval, "past the reserve"
+    assert cover_refusal(@&pool, 0x1000, 0) == AnonError.Inval, "nothing"
+    assert pool.len() == 0, "nothing mapped"
+    assert pool.cover(0x2F000, 4096).is_ok(), "the reserve's last page"
+    0
+
+[[test]]
+fn test_cover_in_a_full_table_needs_a_range_to_join() -> i32
+    var pool: AnonSpace = full_table()
+    let last: u64 = COMB_LO + (2 * (RANGE_CAP as u64) - 1) * 4096
+    assert cover_refusal(@&pool, last + 4096, 4096) == AnonError.Full, "alone"
+    assert pool.cover(last, 4096).is_ok(), "beside the last page"
+    assert pool.cover(COMB_LO, 4096).is_ok(), "over a mapped one"
+    assert pool.len() == RANGE_CAP, "no range more"
+    0
+
+[[test]]
+fn test_place_below_ends_under_its_top() -> i32
+    var pool: AnonSpace = AnonSpace.empty(AnonRoom.start(0x1000, 0x20000))
+    match pool.place_below(0x2000, 0x4000)
+        Ok(addr) =>
+            assert addr == 0x1000, "the lowest pages"
         Err(_) =>
             assert false, "two pages fit"
-    match pool.place(0x1000, 4096, true, 0, 0)
-        Ok(placed) =>
-            match placed
-                Kept(addr) =>
-                    assert addr == (0x1000 as u64), "the page is already resident"
-                Fresh(_) =>
-                    assert false, "a fixed overlay takes no slot"
-        Err(_) =>
-            assert false, "the overlay is inside the first map"
-    match pool.place(0, 4096, false, 0, 0)
-        Ok(placed) =>
-            match placed
-                Fresh(addr) =>
-                    assert addr == (0x3000 as u64), "the overlay took no room"
-                Kept(_) =>
-                    assert false, "the next page is fresh"
-        Err(_) =>
-            assert false, "the pool has room"
-    match pool.place(0x7000, 4096, true, 0, 0)
-        Err(_) => pass
+    match pool.place_below(0x2000, 0x4000)
         Ok(_) =>
-            assert false, "a fixed hole is refused"
+            assert false, "one page is left there"
+        Err(why) =>
+            assert why == AnonError.NoMem, "no room"
+    0
+
+[[test]]
+fn test_neighbours_of_an_address() -> i32
+    var pool: AnonSpace = AnonSpace.empty(AnonRoom.start(0x1000, 0x20000))
+    assert pool.cover(0x4000, 0x2000).is_ok() and pool.cover(0x9000, 0x1000).is_ok()
+    assert pool.end_below(0x7000).unwrap_or(0) == 0x6000, "the mapping below"
+    assert pool.end_below(0x2000).is_none(), "none below"
+    match pool.range_from(0x7000)
+        Some(r) =>
+            assert r.start == 0x9000, "the mapping above"
+        None =>
+            assert false, "a mapping above"
+    assert pool.range_from(0xA000).is_none(), "none above"
+    assert pool.meets(0x5000, 4096) and pool.meets(0x8000, 8192), "mapped in part"
+    assert not pool.meets(0x6000, 0x3000), "the hole between"
     0
 
 [[test]]
@@ -944,11 +941,11 @@ fn test_stat_class_maps_every_harland_kind() -> i32
 [[test]]
 fn test_anon_fills_a_hole_but_never_crosses_the_gap() -> i32
     var pool: AnonSpace = AnonSpace.empty(AnonRoom.spanning(0x1000, 0x8000, 0x3000, 0x5000))
-    match pool.place(0, 8192, false, 0, 0)
+    match pool.place(8192)
         Ok(_) => pass
         Err(_) =>
             assert false, "low range"
-    match pool.place(0, 12288, false, 0, 0)
+    match pool.place(12288)
         Ok(_) => pass
         Err(_) =>
             assert false, "high range"
@@ -956,19 +953,11 @@ fn test_anon_fills_a_hole_but_never_crosses_the_gap() -> i32
         Ok(_) => pass
         Err(_) =>
             assert false, "release"
-    match pool.place(0, 8192, false, 0, 0)
+    match pool.place(8192)
         Ok(_) =>
             assert false, "must never cross the supervisor gap"
         Err(_) => pass
-    match pool.place(0, 4096, false, 0, 0)
-        Ok(placed) =>
-            match placed
-                Fresh(addr) =>
-                    assert addr == (0x2000 as u64)
-                Kept(_) =>
-                    assert false, "released mappings must be fresh"
-        Err(_) =>
-            assert false, "released page fits"
+    assert placed_at(@&pool, 4096) == 0x2000, "released page fits"
     assert pool.contains(0x5000, 12288)
     0
 

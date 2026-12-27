@@ -60,8 +60,9 @@ import lib.tscclock { Reading, TscClock }
 import lib.prot { ProtError, ProtMap, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE }
 import lib.reclock { LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range, open_owner }
 import lib.rights { Flights, FLIGHT_CAP, MESSAGE_FDS_MAX, NO_PIPE }
+import lib.spans { Span64, SpanSet }
 import lib.memlock { LockAll, LockError, LockSet, lock_all_from }
-import lib.rlimit { CpuCheck, Limit, LimitError, Limits, RLIMIT_MEMLOCK, RLIMIT_NOFILE }
+import lib.rlimit { CpuCheck, Limit, LimitError, Limits, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLIMIT_STACK }
 import lib.mqueue { Queue, Message, QUEUE_CAP, MESSAGE_BYTES, PRIORITIES, queue_limits }
 import lib.uring {
     IoRing, PendingRead, ring_entries, write_probe, ENTRIES_OFFSET, RING_HEADER,
@@ -96,7 +97,7 @@ import lib.synth {
     pid_dirents, proc_self_fd, readlink_bytes, synth_dirents,
     node_of_device, pts_device, pts_dirents, pts_ino, synth_lookup_for, synth_text,
     proc_pid_path, ProcState, write_children, write_fdinfo, write_maps,
-    write_meminfo, write_net_dev, write_stat, write_status, write_uptime,
+    write_meminfo, write_net_dev, write_smaps, write_stat, write_status, write_uptime,
 }
 import lib.layout {
     ACCOUNT_FILE_BYTES, GROUP_GPA, PASSWD_GPA,
@@ -122,7 +123,8 @@ import lib.layout {
     LINUX_MLOCK, LINUX_MLOCK2, LINUX_MLOCKALL, LINUX_MUNLOCK, LINUX_MUNLOCKALL,
     LINUX_SCHED_SETPARAM, LINUX_SCHED_GET_PRIORITY_MAX, LINUX_SCHED_GET_PRIORITY_MIN,
     LINUX_SCHED_RR_GET_INTERVAL, LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
-    LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC, LINUX_GETRLIMIT,
+    LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC,
+    LINUX_MINCORE, LINUX_FALLOCATE, LINUX_GETRLIMIT,
     LINUX_SETREUID, LINUX_SETREGID, LINUX_GETGROUPS, LINUX_SETGROUPS, LINUX_SETRESUID,
     LINUX_GETRESUID, LINUX_SETRESGID, LINUX_GETRESGID, LINUX_SETFSUID, LINUX_SETFSGID, LINUX_PRCTL,
     LINUX_SETRLIMIT, LINUX_SCHED_GETAFFINITY, LINUX_SCHED_SETAFFINITY, LINUX_SIGNALFD,
@@ -137,7 +139,9 @@ import lib.layout {
     LINUX_READLINK, LINUX_READLINKAT, LINUX_SYMLINK, LINUX_SYMLINKAT,
     LINUX_RENAME, LINUX_RENAMEAT, LINUX_SYSINFO, LINUX_UNLINK, LINUX_UNLINKAT, LINUX_CLOCK_GETTIME,
     LINUX_GETRANDOM, LINUX_ACCESS, LINUX_FACCESSAT, LINUX_FSTATFS, LINUX_LINKAT, LINUX_UMASK,
-    LINUX_UTIMENSAT, LOG_GPA, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_FS_BASE,
+    LINUX_UTIMENSAT, LOG_GPA, MAP_32BIT, MAP_ANONYMOUS, MAP_FIXED, MAP_FIXED_NOREPLACE,
+    MAP_GROWSDOWN, MAP_LOCKED, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_TYPE,
+    MSR_FS_BASE,
     MSR_LSTAR, MSR_SFMASK, MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
     NATIVE_GETDENTS, NATIVE_GETRANDOM, NATIVE_CHMOD, NATIVE_FCHMOD, NATIVE_FSYNC, NATIVE_LINK,
     NATIVE_LSEEK, NATIVE_LSTAT, NATIVE_READLINK, NATIVE_SYMLINK, NATIVE_MKDIR, NATIVE_OPEN,
@@ -170,10 +174,10 @@ import lib.guestpath {
     Binds, PathBuf, PathError, GUEST_PATH_CAP, PATH_BUF_CAP, guest_absolute, guest_link_target,
     host_link_target, host_path, link_destination,
 }
-import lib.fcache { FileCache, LineSync, page_key }
+import lib.fcache { FileCache, LineSync }
 import lib.names { FileNames }
 import lib.shmnames { ShmNames }
-import lib.space { AnonPlace, AnonRange, anon_bytes, AnonError, AnonSpace, GuestBreak }
+import lib.space { AnonRange, anon_bytes, AnonError, AnonSpace, GuestBreak }
 import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
 import lib.readrun { FileRun, RunPiece, RUN_BYTES, run_span }
 import lib.execwords { ExecWords }
@@ -182,9 +186,10 @@ import lib.stack {
 }
 import lib.pipebuf { PIPE_CAP, PipeBuf, Xfer, PIPE_BOTH, PIPE_READ, PIPE_WRITE }
 import lib.cow {
-    discardable, fault_plan, file_shared, may_write_file, owes_file, past_eof, pte_file_shared,
-    pte_forked, pte_private, pte_protect, pte_resolved, pte_share, user_leaf,
-    FaultPlan, PTE_COW, PTE_DIRTY, PTE_FILE, PTE_LEAF, PTE_PAST_EOF, PTE_SHARED, PTE_W,
+    discardable, fault_plan, file_shared, in_memory, may_write_file, owes_file, past_eof,
+    pte_file_shared, pte_forked, pte_private, pte_protect, pte_resolved, pte_share, pte_untouched,
+    user_leaf, FaultPlan, PTE_ACCESSED, PTE_COW, PTE_DIRTY, PTE_FILE, PTE_LEAF, PTE_PAST_EOF,
+    PTE_SHARED, PTE_W,
 }
 import lib.memplan {
     guest_plan, GuestPlan, TaskRoot, PIPE_SLOTS, TASK_CAP, TASK_SLOT_BYTES, UserRoom,
@@ -324,6 +329,8 @@ struct Task
     limits: Limits          # the process's; every thread holds a copy
     locks: LockSet          # mlock's, kept by the task named in `vm`
     prots: ProtMap          # mmap's and mprotect's, kept there too
+    wipes: SpanSet          # what a fork's child finds zeroed (MADV_WIPEONFORK), there too
+    grows: SpanSet          # the mappings a fault below grows (MAP_GROWSDOWN), there too
     held: HeldWait          # the wait a stop interrupted, for the continue
     affinity: u64           # sched_setaffinity's CPUs; 0 for every one
     terminal: Terminal      # its process's controlling terminal
@@ -514,9 +521,9 @@ var g_tty_gone: bool
 # Whether the host's stdin is a terminal, which the line buffer reads. Any
 # other stdin is read only by the guest's own reads of it.
 var g_stdin_tty: bool
-# Room for the longest: TASK_CAP children, a pid of 7 digits and its space each.
-const SYNTH_BYTES: i64 = TASK_CAP * 8
-# A synthesized file's bytes, made afresh for each read.
+const SYNTH_BYTES: i64 = 65536
+# A synthesized file's bytes, made afresh for each read. The longest is the
+# smaps of a process with a few hundred mappings.
 var g_synth: [SYNTH_BYTES]u8
 var g_objs: ObjTable
 var g_fifos: FifoTable
@@ -2850,22 +2857,31 @@ fn space_allows(more: u64) -> bool
         None => false
 
 fn linux_brk(request: u64) -> i64
-    let old: u64 = g_break.current
+    let before: GuestBreak = *g_break
+    let old: u64 = before.current
     if request > old and not space_allows(request - old)
-        return old as i64
-    let new_brk: u64 = g_break.set(request)
-    if new_brk > old
-        if not map_user_range(old, new_brk - old)
-            g_break.rewind(old)
-            return old as i64
-    new_brk as i64
+        return before.asked as i64
+    let asked: u64 = g_break.set(request)
+    let end: u64 = g_break.current
+    # A page the break let go is not zero any more. The image's last page,
+    # where the first break may lie, keeps its bytes.
+    if end > old
+        let fresh: u64 = round_up_page(old)
+        if not map_user_range(old, end - old) or not clear_mapping(fresh, end - fresh, false)
+            *g_break = before
+            return before.asked as i64
+    if end < old
+        let cut: i64 = drop_range(end, old - end)
+        if cut < 0
+            *g_break = before
+            return before.asked as i64
+        unmap_pages(AnonRange { start: end, end: old })
+    asked as i64
 
 fn release_fresh(addr: u64, bytes: u64)
     let _released: i64 = linux_munmap(addr, bytes)
 
-fn mmap_refused(fail: AnonError, len: u64, fixed: bool) -> i64
-    if fixed
-        return EINVAL
+fn mmap_refused(fail: AnonError, len: u64) -> i64
     match fail
         AnonError.Full =>
             log_dec('f', 'u', len)
@@ -2875,8 +2891,54 @@ fn mmap_refused(fail: AnonError, len: u64, fixed: bool) -> i64
             ENOMEM
         AnonError.Inval => EINVAL
 
+# Where an mmap may put its mapping.
+enum Placing
+    Anywhere
+    Low                 # below 2 GiB (MAP_32BIT)
+    Over(u64)           # there, whatever is mapped there now
+    Vacant(u64)         # there, if nothing is
+
+const LOW_TOP: u64 = 0x80000000
+
+# `bytes` of address space for a new mapping: its start, or an errno. The
+# range is the mapping's own from here on, with no page of an old one left
+# but the heap's, which stay for the caller to fill.
+fn place_mapping(bytes: u64, placing: Placing) -> Result<u64, i64>
+    let found: Result<u64, AnonError> = match placing
+        Anywhere => g_anon.place(bytes)
+        Low => g_anon.place_below(bytes, LOW_TOP)
+        Over(at) => return take_place(at, bytes)
+        Vacant(at) =>
+            if at + bytes > USER_LO and at < g_break.current
+                return Err(EEXIST)
+            if g_anon.meets(at, bytes) or (at + bytes > STACK_LO and at < STACK_HI)
+                return Err(EEXIST)
+            return take_place(at, bytes)
+    match found
+        Ok(at) => Ok(at)
+        Err(why) => Err(mmap_refused(why, bytes))
+
+# [at, at + bytes) for a new mapping, in place of what is there.
+fn take_place(at: u64, bytes: u64) -> Result<u64, i64>
+    if (at & (PAGE - 1)) != 0
+        return Err(EINVAL)
+    let in_heap: bool = g_break.holds(at, bytes)
+    if not in_heap
+        match g_anon.may_cover(at, bytes)
+            Ok(_) => pass
+            Err(why) => return Err(mmap_refused(why, bytes))
+    let dropped: i64 = drop_range(at, bytes)
+    if dropped < 0
+        return Err(dropped)
+    if in_heap
+        unmap_shared(at, bytes)
+        return Ok(at)
+    match g_anon.cover(at, bytes)
+        Ok(_) => Ok(at)
+        Err(why) => Err(mmap_refused(why, bytes))
+
 # Zero the backed pages of a new anonymous mapping, its own by now
-# (unmap_shared).
+# (take_place).
 fn clear_mapping(start: u64, bytes: u64, shared: bool) -> bool
     var at: u64 = start
     while at < start + bytes
@@ -2888,49 +2950,42 @@ fn clear_mapping(start: u64, bytes: u64, shared: bool) -> bool
             None => return false
         zero_page(page)
         if shared
-            pte_store(leaf.table, leaf.slot, pte_private(page) | PTE_SHARED)
+            pte_store(leaf.table, leaf.slot, pte_untouched(page))
+            invlpg(at)
         at += PAGE
     true
 
-fn mmap_anon(addr: u64, len: u64, bytes: u64, prot: u64, flags: u64) -> i64
-    let fixed: bool = (flags & MAP_FIXED) != 0
-    let shared: bool = (flags & MAP_SHARED) != 0
+fn mmap_anon(placing: Placing, bytes: u64, prot: u64, shared: bool) -> i64
     if not space_allows(bytes)
         return ENOMEM
-    let placed: Result<AnonPlace, AnonError> = if prot == PROT_NONE and not fixed and not shared
-        g_anon.reserve(len)
+    let anywhere: bool = match placing
+        Anywhere => true
+        Low => false
+        Over(_) => false
+        Vacant(_) => false
+    let placed: Result<u64, i64> = if prot == PROT_NONE and anywhere and not shared
+        match g_anon.reserve(bytes)
+            Ok(at) => Ok(at)
+            Err(why) => Err(mmap_refused(why, bytes))
     else
-        g_anon.place(addr, len, fixed, g_break.floor, g_break.current)
-    let spot: AnonPlace = match placed
-        Err(fail) => return mmap_refused(fail, len, fixed)
-        Ok(place) => place
-    match spot
-        AnonPlace.Kept(got) =>
-            if got < g_break.floor or got >= g_break.current
-                # Dropping the old pages is enough for a private map: its
-                # next touch backs a zeroed one.
-                if not shared
-                    unmap_pages(AnonRange { start: got, end: got + bytes })
-                    return got as i64
-                unmap_shared(got, bytes)
-                if not map_user_range(got, bytes) or not clear_mapping(got, bytes, shared)
-                    return ENOMEM
-            got as i64
-        AnonPlace.Fresh(got) =>
-            # A private page is backed on its first touch; a shared one
-            # now, so a fork shares it.
-            if not shared
-                return got as i64
-            if map_user_range(got, bytes) and clear_mapping(got, bytes, shared)
-                return got as i64
-            release_fresh(got, bytes)
-            log_dec('p', 't', bytes)
-            ENOMEM
+        place_mapping(bytes, placing)
+    let got: u64 = match placed
+        Ok(at) => at
+        Err(e) => return e
+    # A private page is backed on its first touch; a shared one now, so a
+    # fork shares it. The heap's pages are there already.
+    if not shared and not g_break.holds(got, bytes)
+        return got as i64
+    if map_user_range(got, bytes) and clear_mapping(got, bytes, shared)
+        return got as i64
+    release_fresh(got, bytes)
+    log_dec('p', 't', bytes)
+    ENOMEM
 
 # Remember a page in the cache. A line that writes back holds its host
 # descriptor until its last writable mapping goes. A full cache keeps no line.
-fn remember(key: u64, gpa: u64, off: u64, sync: LineSync)
-    if not g_cache.insert(key, gpa, off, sync)
+fn remember(ino: u64, gpa: u64, off: u64, sync: LineSync)
+    if not g_cache.insert(ino, gpa, off, sync)
         return
     match sync
         LineSync.WriteTo(host) => g_host_refs.hold(host)
@@ -2956,7 +3011,17 @@ fn leave_line(line: i64)
 # at a time (lib.readrun), and zeros a short tail. A full cache keeps the bytes and skips the line.
 # Only shared pages enter the cache. A private mapping may be changed
 # without writing the file or changing what another mapping reads.
+# `host` is left at the position it had.
 fn refill_file(
+    dest: u64, bytes: u64, off: u64, host: i64, ino: u64, shared: bool, sync: LineSync
+) -> bool
+    let was: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
+    if was < 0
+        return false
+    let filled: bool = fill_pages(dest, bytes, off, host, ino, shared, sync)
+    hypercall(NATIVE_LSEEK, host, was, SEEK_SET, 0) >= 0 and filled
+
+fn fill_pages(
     dest: u64, bytes: u64, off: u64, host: i64, ino: u64, shared: bool, sync: LineSync
 ) -> bool
     var page_off: u64 = off
@@ -2967,8 +3032,7 @@ fn refill_file(
     let file_end: u64 = off + bytes
     var run: FileRun = FileRun.empty()
     while left > 0
-        let key: u64 = page_key(ino, page_off)
-        match g_cache.find(key)
+        match g_cache.find(ino, page_off)
             Some(line) =>
                 let src: u64 = g_cache.gpa_of(line)
                 if src == 0
@@ -2995,7 +3059,7 @@ fn refill_file(
                         put_byte(gpa + z, 0)
                         z += 1
                 if shared
-                    remember(key, gpa, page_off, sync)
+                    remember(ino, gpa, page_off, sync)
         match find_leaf(read_cr3(), va)
             Some(leaf) =>
                 if shared
@@ -3036,12 +3100,8 @@ fn user_page(va: u64) -> Option<u64>
     Some(gpa)
 
 fn mmap_file(
-    addr: u64, len: u64, bytes: u64, prot: u64, flags: u64, fd: u64, off: u64, fixed: bool
+    placing: Placing, bytes: u64, prot: u64, is_shared: bool, fd: u64, off: u64
 ) -> i64
-    let is_private: bool = (flags & MAP_PRIVATE) != 0
-    let is_shared: bool = (flags & MAP_SHARED) != 0
-    if is_private == is_shared
-        return EINVAL
     if (off & (PAGE - 1)) != 0
         return EINVAL
     let slot: i64 = fd_slot(fd)
@@ -3050,7 +3110,7 @@ fn mmap_file(
     match g_fds.kind_of(slot)
         FdKind.Empty => return EBADF
         FdKind.Host => pass
-        FdKind.Object => return mmap_object(addr, len, bytes, flags, fd, off, fixed)
+        FdKind.Object => return mmap_object(placing, bytes, is_shared, fd, off)
         FdKind.Stdio | FdKind.Pipe | FdKind.Synth | FdKind.Socket | FdKind.Epoll => return ENODEV
     let host: i64 = g_fds.host_of(slot)
     if host < 0
@@ -3074,33 +3134,23 @@ fn mmap_file(
     # than lose what is stored in it.
     if is_shared and writable and bytes / PAGE > g_cache.room()
         return ENOMEM
-    match g_anon.place(addr, len, fixed, g_break.floor, g_break.current)
-        Err(fail) => return mmap_refused(fail, len, fixed)
-        Ok(spot) =>
-            match spot
-                AnonPlace.Fresh(got) =>
-                    if not map_user_range(got, bytes)
-                        release_fresh(got, bytes)
-                        log_dec('p', 't', bytes)
-                        return ENOMEM
-                    if not refill_file(got, bytes, off, host, ino, is_shared, sync)
-                        release_fresh(got, bytes)
-                        return EFAULT
-                    mark_past_eof(got, bytes, off, host, ino, is_shared)
-                    got as i64
-                AnonPlace.Kept(got) =>
-                    unmap_shared(got, bytes)
-                    if not map_user_range(got, bytes)
-                        return ENOMEM
-                    if not refill_file(got, bytes, off, host, ino, is_shared, sync)
-                        return EFAULT
-                    mark_past_eof(got, bytes, off, host, ino, is_shared)
-                    got as i64
+    let got: u64 = match place_mapping(bytes, placing)
+        Ok(at) => at
+        Err(e) => return e
+    if not map_user_range(got, bytes)
+        release_fresh(got, bytes)
+        log_dec('p', 't', bytes)
+        return ENOMEM
+    if not refill_file(got, bytes, off, host, ino, is_shared, sync)
+        release_fresh(got, bytes)
+        return EFAULT
+    mark_past_eof(got, bytes, off, host, ino, is_shared)
+    got as i64
 
 # A memfd's pages at a place mmap picks. MAP_SHARED maps the file's own
 # pages, MAP_PRIVATE copies one on its first write, and a page wholly past
 # the end of the file faults with SIGBUS.
-fn mmap_object(addr: u64, len: u64, bytes: u64, flags: u64, fd: u64, off: u64, fixed: bool) -> i64
+fn mmap_object(placing: Placing, bytes: u64, shared: bool, fd: u64, off: u64) -> i64
     let id: i64 = match object_id(fd)
         Ok(found) => found
         Err(e) => return e
@@ -3109,10 +3159,10 @@ fn mmap_object(addr: u64, len: u64, bytes: u64, flags: u64, fd: u64, off: u64, f
         None => return ENODEV
     if off > U64_MAX - bytes
         return EOVERFLOW
-    let got: u64 = match place_backed(addr, len, bytes, fixed)
+    let got: u64 = match place_backed(bytes, placing)
         Ok(start) => start
         Err(e) => return e
-    let mapped: bool = map_memory(got, bytes, @&file, off, (flags & MAP_SHARED) != 0)
+    let mapped: bool = map_memory(got, bytes, @&file, off, shared)
     g_objs.set(id, Obj.Memory(file))
     if not mapped
         let _undone: i64 = linux_munmap(got, bytes)
@@ -3122,24 +3172,17 @@ fn mmap_object(addr: u64, len: u64, bytes: u64, flags: u64, fd: u64, off: u64, f
     })
     got as i64
 
-# Room for `bytes` of shared memory at `addr` (or where it fits), every
-# page backed for `map_memory` to replace: its start, or an errno.
-fn place_backed(addr: u64, len: u64, bytes: u64, fixed: bool) -> Result<u64, i64>
+# Room for `bytes` of shared memory, every page backed for `map_memory` to
+# replace: its start, or an errno.
+fn place_backed(bytes: u64, placing: Placing) -> Result<u64, i64>
     if not space_allows(bytes)
         return Err(ENOMEM)
-    let spot: AnonPlace = match g_anon.place(addr, len, fixed, g_break.floor, g_break.current)
-        Ok(place) => place
-        Err(fail) => return Err(mmap_refused(fail, len, fixed))
-    match spot
-        AnonPlace.Fresh(got) =>
-            if map_user_range(got, bytes)
-                return Ok(got)
-            release_fresh(got, bytes)
-            log_dec('p', 't', bytes)
-            Err(ENOMEM)
-        AnonPlace.Kept(got) =>
-            unmap_shared(got, bytes)
-            if map_user_range(got, bytes) then Ok(got) else Err(ENOMEM)
+    let got: u64 = place_mapping(bytes, placing)?
+    if map_user_range(got, bytes)
+        return Ok(got)
+    release_fresh(got, bytes)
+    log_dec('p', 't', bytes)
+    Err(ENOMEM)
 
 # Map `bytes` of `file` from offset `off` at `start`, whose pages are
 # backed. A page in the file is the file's own: shared, or copy-on-write.
@@ -3186,16 +3229,16 @@ fn mark_past_eof(start: u64, bytes: u64, off: u64, host: i64, ino: u64, shared: 
         let va: u64 = start + (page as u64) * PAGE
         # `off` is page-aligned, so a page that starts past the end lies
         # wholly past it.
-        if page_off >= size and page_maps(page_key(ino, page_off)) <= own
+        if page_off >= size and page_maps(ino, page_off) <= own
             match find_leaf(read_cr3(), va)
                 Some(leaf) =>
                     pte_store(leaf.table, leaf.slot, past_eof(leaf.raw))
                     invlpg(va)
                 None => pass
 
-# How many mappings share the file page `key` names.
-fn page_maps(key: u64) -> i64
-    match g_cache.find(key)
+# How many mappings share file `ino`'s page at `off`.
+fn page_maps(ino: u64, off: u64) -> i64
+    match g_cache.find(ino, off)
         Some(line) =>
             let idx: i64 = ref_slot(g_cache.gpa_of(line))
             if idx >= 0 then g_refs[idx] else 0
@@ -3238,11 +3281,11 @@ fn ring_description(fd: u64) -> Option<(i64, IoRing)>
         Uring(ring) => Some((id, ring))
         _ => None
 
-fn map_ring(id: i64, opened: IoRing, addr: u64, bytes: u64, flags: u64, off: u64) -> i64
+fn map_ring(id: i64, opened: IoRing, placing: Placing, bytes: u64, shared: bool, off: u64) -> i64
     var ring: IoRing = opened
-    if (flags & MAP_SHARED) == 0 or not ring.map(off, 0, bytes)
+    if not shared or not ring.map(off, 0, bytes)
         return EINVAL
-    let result: i64 = mmap_anon(addr, bytes, bytes, PROT_READ | PROT_WRITE, flags)
+    let result: i64 = mmap_anon(placing, bytes, PROT_READ | PROT_WRITE, shared)
     if result < 0
         return result
     let va: u64 = result as u64
@@ -3481,10 +3524,42 @@ fn ring_has_completion(ring: IoRing) -> bool
 # Linux's TASK_SIZE: no mapping reaches past the 47-bit user half.
 const TASK_SIZE: u64 = 0x7FFFFFFFF000
 
+# The other flags Linux had before MAP_SHARED_VALIDATE: ABOVE4G,
+# GROWSDOWN, DENYWRITE, EXECUTABLE, NORESERVE, NONBLOCK, STACK and HUGETLB.
+const MAP_OLD_HINTS: u64 = 0x75980
+# The flags MAP_SHARED_VALIDATE knows: neither MAP_FIXED_NOREPLACE, as on
+# Linux, nor MAP_SYNC, which no file here takes.
+const MAP_KNOWN: u64 = MAP_TYPE | MAP_FIXED | MAP_ANONYMOUS | MAP_32BIT | MAP_LOCKED |
+    MAP_POPULATE | MAP_OLD_HINTS
+
+# Whether the mapping `flags` ask for is shared, or the errno Linux has for
+# them.
+fn sharing(flags: u64) -> Result<bool, i64>
+    let anonymous: bool = (flags & MAP_ANONYMOUS) != 0
+    if (flags & MAP_TYPE) == MAP_PRIVATE
+        return if anonymous or (flags & MAP_GROWSDOWN) == 0 then Ok(false) else Err(EINVAL)
+    if (flags & MAP_GROWSDOWN) != 0
+        return Err(EINVAL)
+    if (flags & MAP_TYPE) == MAP_SHARED
+        return Ok(true)
+    if (flags & MAP_TYPE) != MAP_SHARED_VALIDATE or anonymous
+        return Err(EINVAL)
+    if (flags & ~MAP_KNOWN) != 0 then Err(EOPNOTSUPP) else Ok(true)
+
+fn placing_of(addr: u64, flags: u64) -> Placing
+    if (flags & MAP_FIXED_NOREPLACE) != 0
+        return Placing.Vacant(addr)
+    if (flags & MAP_FIXED) != 0
+        return Placing.Over(addr)
+    if (flags & MAP_32BIT) != 0 then Placing.Low else Placing.Anywhere
+
 # mmap. A zero length is EINVAL; one that cannot fit in the user half,
-# rounded up or not, is ENOMEM. Under mlockall(MCL_FUTURE) the new mapping
-# is locked: EAGAIN if that would pass RLIMIT_MEMLOCK.
+# rounded up or not, is ENOMEM. With MAP_LOCKED, or under
+# mlockall(MCL_FUTURE), the new mapping is locked: EAGAIN if that would pass
+# RLIMIT_MEMLOCK. Only MAP_LOCKED and MAP_POPULATE bring its pages in.
 fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64
+    if (flags & MAP_ANONYMOUS) == 0 and not fd_open(fd)
+        return EBADF
     if len == 0
         return EINVAL
     let bytes: u64 = match anon_bytes(len)
@@ -3492,25 +3567,61 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> 
         None => return ENOMEM
     if bytes > TASK_SIZE
         return ENOMEM
-    if (flags & MAP_FIXED) != 0 and addr > TASK_SIZE - bytes
+    let placed: bool = (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) != 0
+    if placed and addr > TASK_SIZE - bytes
         return ENOMEM
-    # What the new mapping replaces loses its protection before the fill.
-    if (flags & MAP_FIXED) != 0
-        match vm_prots().clear(addr, addr + bytes)
+    let shared: bool = match sharing(flags)
+        Ok(s) => s
+        Err(e) => return e
+    let asked: bool = (flags & MAP_LOCKED) != 0
+    let locks: bool = asked or locks_of_vm().future
+    if locks
+        match locks_of_vm().may_add(bytes, memlock_limit(), g_tasks[g_cur].creds.privileged())
             Ok(_) => pass
-            Err(_) => return ENOMEM
-    if not locks_of_vm().future
-        return protect_new(map_any(addr, len, bytes, prot, flags, fd, off), bytes, prot)
-    let limit: u64 = memlock_limit()
-    let privileged: bool = g_tasks[g_cur].creds.privileged()
-    match locks_of_vm().may_add(bytes, limit, privileged)
-        Ok(_) => pass
-        Err(_) => return EAGAIN
-    let at: i64 = map_any(addr, len, bytes, prot, flags, fd, off)
-    if at >= 0
-        let start: u64 = at as u64
-        let _locked: Result<(), LockError> = vm_locks().lock(start, start + bytes, limit, privileged)
-    protect_new(at, bytes, prot)
+            Err(why) =>
+                match why
+                    NotPermitted => return if asked then EPERM else EAGAIN
+                    NoMemory => return EAGAIN
+    let at: i64 = map_any(placing_of(addr, flags), bytes, prot, flags, shared, fd, off)
+    if at < 0
+        return at
+    let start: u64 = at as u64
+    let end: u64 = start + bytes
+    let _protected: i64 = protect_new(at, bytes, prot)
+    if (flags & MAP_GROWSDOWN) != 0 and vm_grows().add(start, end).is_err()
+        release_fresh(start, bytes)
+        return ENOMEM
+    if locks
+        let _locked: Result<(), LockError> = vm_locks().lock(start, end, 0, true)
+    if asked or (flags & MAP_POPULATE) != 0
+        let _present: bool = bring_in(start, end)
+    at
+
+fn fd_open(fd: u64) -> bool
+    match g_fds.kind_of(fd_slot(fd))
+        FdKind.Empty => false
+        FdKind.Host | FdKind.Stdio | FdKind.Pipe | FdKind.Synth | FdKind.Socket | FdKind.Object | FdKind.Epoll => true
+
+# Give each page of [start, end) its memory now, as mlock does. False when
+# memory runs out. A page under PROT_NONE has none.
+fn bring_in(start: u64, end: u64) -> bool
+    for page in 0..((end - start) / PAGE) as i64
+        let va: u64 = start + (page as u64) * PAGE
+        match present_leaf(va)
+            Some(leaf) =>
+                if user_leaf(leaf.raw) and not in_memory(leaf.raw)
+                    change_leaf(leaf, leaf.raw | PTE_ACCESSED)
+                    invlpg(va)
+            None =>
+                if not grow_stack(va)
+                    match first_touch(va)
+                        Touch.Backed | Touch.NotLazy => pass
+                        Touch.NoMemory => return false
+    true
+
+fn present_leaf(va: u64) -> Option<LeafRef>
+    let leaf: LeafRef = find_leaf(read_cr3(), va)?
+    if (leaf.raw & PTE_P) != 0 then Some(leaf) else None
 
 # A new mapping at `at` (or an error) takes `prot`. Linux would refuse a
 # mapping it cannot record; lxk unmaps nothing here, so a full table leaves
@@ -3523,9 +3634,10 @@ fn protect_new(at: i64, bytes: u64, prot: u64) -> i64
     at
 
 # Give [start, end) `prot`: record it, then make each present page's leaf
-# say it. Read-write ranges are forgotten. ENOMEM when the table is full.
+# say it. A range without a record is read-write. ENOMEM when the table is
+# full.
 fn protect(start: u64, end: u64, prot: u64) -> i64
-    let recorded: Result<(), ProtError> = if (prot & PROT_WRITE) != 0
+    let recorded: Result<(), ProtError> = if prot == (PROT_READ | PROT_WRITE)
         vm_prots().clear(start, end)
     else
         vm_prots().set(start, end, prot)
@@ -3547,14 +3659,14 @@ fn restrict_leaves(start: u64, end: u64, prot: u64)
                     invlpg(va)
             None => pass
 
-fn map_any(addr: u64, len: u64, bytes: u64, prot: u64, flags: u64, fd: u64, off: u64) -> i64
-    let fixed: bool = (flags & MAP_FIXED) != 0
+fn map_any(
+    placing: Placing, bytes: u64, prot: u64, flags: u64, shared: bool, fd: u64, off: u64
+) -> i64
     if (flags & MAP_ANONYMOUS) != 0 or maps_zeros(fd)
-        return mmap_anon(addr, len, bytes, prot, flags | MAP_ANONYMOUS)
+        return mmap_anon(placing, bytes, prot, shared)
     match ring_description(fd)
-        Some(pair) => return map_ring(pair.0, pair.1, addr, bytes, flags, off)
-        None => pass
-    mmap_file(addr, len, bytes, prot, flags, fd, off, fixed)
+        Some(pair) => map_ring(pair.0, pair.1, placing, bytes, shared, off)
+        None => mmap_file(placing, bytes, prot, shared, fd, off)
 
 # True for /dev/zero, whose mapping is fresh zeroed memory as an anonymous
 # one is.
@@ -3775,24 +3887,32 @@ fn linux_munmap(addr: u64, len: u64) -> i64
     match g_anon.may_release(addr, bytes)
         Ok(_) => pass
         Err(e) => return munmap_refused(e)
-    # A cut the protection table has no row for fails the whole munmap, as
-    # Linux's does past its mapping count.
-    match vm_prots().clear(addr, addr + bytes)
-        Ok(_) => pass
-        Err(_) => return ENOMEM
-    let _unlocked: Result<(), LockError> = vm_locks().unlock(addr, addr + bytes)
-    # The range stays taken until its pages are gone.
-    for i in 0..g_anon.len()
-        match g_anon.range_at(i)
-            Some(span) =>
-                match span.overlap(addr, addr + bytes)
-                    Some(part) => unmap_pages(part)
-                    None => pass
-            None => pass
-    g_maps.forget_within(space_of(read_cr3()), addr, addr + bytes)
+    let dropped: i64 = drop_range(addr, bytes)
+    if dropped < 0
+        return dropped
     match g_anon.release(addr, bytes)
         Ok(_) => 0
         Err(e) => munmap_refused(e)
+
+# Forget all that is known of [addr, addr + bytes), and unmap the pages the
+# anonymous space has there; the range itself stays taken. ENOMEM, as
+# Linux's munmap past its mapping count, when a table has no row for a cut.
+fn drop_range(addr: u64, bytes: u64) -> i64
+    let end: u64 = addr + bytes
+    let vm: @&Task = @&g_tasks[g_tasks[g_cur].vm]
+    if vm.locks.unlock(addr, end).is_err() or vm.prots.clear(addr, end).is_err()
+        return ENOMEM
+    if vm.wipes.cut(addr, end).is_err() or vm.grows.cut(addr, end).is_err()
+        return ENOMEM
+    for i in 0..g_anon.len()
+        match g_anon.range_at(i)
+            Some(span) =>
+                match span.overlap(addr, end)
+                    Some(part) => unmap_pages(part)
+                    None => pass
+            None => pass
+    g_maps.forget_within(space_of(read_cr3()), addr, end)
+    0
 
 fn munmap_refused(why: AnonError) -> i64
     match why
@@ -5957,7 +6077,7 @@ fn fix_fault(va: u64) -> bool
                 FaultPlan.Present =>
                     # lxk stores through its own mapping of the page, which
                     # marks nothing in the user's.
-                    if file_shared(leaf.raw)
+                    if (leaf.raw & PTE_SHARED) != 0
                         mark_dirty(leaf)
                     true
                 FaultPlan.Absent => false
@@ -5999,7 +6119,10 @@ enum Touch
 
 fn first_touch(va: u64) -> Touch
     let page: u64 = va & PTE_ADDR
-    if not g_anon.contains(page, PAGE) or page_present(read_cr3(), page)
+    if page_present(read_cr3(), page)
+        return Touch.NotLazy
+    # The heap's pages are absent only where a fork wiped them.
+    if not g_break.holds(page, PAGE) and not g_anon.contains(page, PAGE) and not grow_down(page)
         return Touch.NotLazy
     let prot: u64 = match vm_prots().first_touch(page)
         Some(p) => p
@@ -6008,6 +6131,38 @@ fn first_touch(va: u64) -> Touch
         return Touch.NoMemory
     restrict_leaves(page, page + PAGE, prot)
     Touch.Backed
+
+# Linux's stack_guard_gap: how near a growing mapping may come to one with
+# access below it.
+const GROW_GAP: u64 = 256 * PAGE
+
+# Extend the MAP_GROWSDOWN mapping next above `page` down to it. False when
+# there is none, or another mapping or RLIMIT_STACK is in the way.
+fn grow_down(page: u64) -> bool
+    let above: AnonRange = match g_anon.range_from(page)
+        Some(r) => r
+        None => return false
+    let start: u64 = above.start
+    if start <= page or not vm_grows().holds(start)
+        return false
+    let limit: Option<Limit> = g_tasks[g_cur].limits.get(RLIMIT_STACK)
+    let most: u64 = match limit
+        Some(l) => l.soft
+        None => 0
+    if vm_grows().next_edge(start, U64_MAX) - page > most
+        return false
+    match g_anon.end_below(page)
+        Some(end) =>
+            let guards: bool = vm_prots().prot_at(end - PAGE).unwrap_or(PROT_READ) == PROT_NONE
+            if page - end < GROW_GAP and not guards and not vm_grows().holds(end - PAGE)
+                return false
+        None => pass
+    let prot: u64 = vm_prots().prot_at(start).unwrap_or(PROT_READ | PROT_WRITE)
+    if not space_allows(start - page) or g_anon.may_cover(page, start - page).is_err()
+        return false
+    if vm_grows().add(page, start).is_err() or protect(page, start, prot) < 0
+        return false
+    g_anon.cover(page, start - page).is_ok()
 
 # A private anonymous page is backed on its first touch, by a fault or
 # by a system call that reads or writes it. True when `va` now has a
@@ -7738,6 +7893,11 @@ fn free_thread(slot: i64)
     g_tasks[slot].thread = false
     g_tasks[slot].clear_tid = 0
     g_tasks[slot].pid = 0
+    # Else a wait by the process's parent counts the slot as a child.
+    g_tasks[slot].ppid = 0
+    g_tasks[slot].forker = 0
+    g_tasks[slot].tgid = 0
+    g_tasks[slot].pgid = 0
     g_tasks[slot].status = 0
     g_tasks[slot].retry = false
     g_tasks[slot].stopped = false
@@ -7845,6 +8005,46 @@ fn linux_truncate(path_va: u64, length: i64) -> i64
     close_native(fd)
     cut
 
+# fallocate: a file at least `off + len` long. The host gives its blocks as
+# they are written, so there is nothing to keep free for it, and the modes
+# that keep the length, punch or move are EOPNOTSUPP.
+fn linux_fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64
+    let slot: i64 = fd_slot(fd)
+    if not fd_open(fd)
+        return EBADF
+    if (off as i64) < 0 or (len as i64) <= 0
+        return EINVAL
+    if mode != 0
+        return EOPNOTSUPP
+    let end: u64 = off + len
+    if end > I64_MAX as u64
+        return EFBIG
+    match g_fds.kind_of(slot)
+        FdKind.Host => grow_file(g_fds.host_of(slot), end)
+        FdKind.Object =>
+            match object_id(fd)
+                Ok(id) =>
+                    match memory_file(id)
+                        Some(file) => if file.size >= end then 0 else truncate_memory(id, end)
+                        None => ENODEV
+                Err(e) => e
+        FdKind.Pipe => ESPIPE
+        FdKind.Empty | FdKind.Stdio | FdKind.Synth | FdKind.Socket | FdKind.Epoll => ENODEV
+
+# Make host file `host` at least `size` long; a call that must wait for its
+# turn at the file runs again.
+fn grow_file(host: i64, size: u64) -> i64
+    if not has_turn(host)
+        return 0
+    let got: i64 = hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0)
+    if got < 0
+        return got
+    if g_stat.size >= size
+        return 0
+    let grown: i64 = hypercall(NATIVE_FTRUNCATE, host, size as i64, 0, 0)
+    # The host's word for a descriptor that may not write.
+    if grown == EINVAL then EBADF else grown
+
 # posix_fadvise: advice lxk checks and has no use for.
 fn linux_fadvise(fd: u64, length: i64, advice: u64) -> i64
     match g_fds.kind_of(fd_slot(fd))
@@ -7852,6 +8052,24 @@ fn linux_fadvise(fd: u64, length: i64, advice: u64) -> i64
         FdKind.Pipe | FdKind.Socket => ESPIPE
         FdKind.Stdio | FdKind.Synth | FdKind.Host | FdKind.Object | FdKind.Epoll =>
             if length < 0 or advice > FADV_NOREUSE then EINVAL else 0
+
+# The child whose tables are `cr3`, not in use yet, loses its copies of the
+# pages MADV_WIPEONFORK named: its first touch of one backs a zeroed page.
+fn wipe_child(cr3: u64)
+    let wipes: @SpanSet = @g_tasks[g_tasks[g_cur].vm].wipes
+    var i: i64 = 0
+    loop
+        let span: Span64 = match wipes.at(i)
+            Some(s) => s
+            None => return
+        for page in 0..((span.end - span.start) / PAGE) as i64
+            match find_leaf(cr3, span.start + (page as u64) * PAGE)
+                Some(leaf) =>
+                    if user_leaf(leaf.raw)
+                        pte_store(leaf.table, leaf.slot, 0)
+                        drop_user_page(leaf.raw)
+                None => pass
+        i += 1
 
 fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     if not task_ok(g_cur)
@@ -7869,6 +8087,7 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
             if fresh == 0
                 return ENOMEM
             seat_supervisor(PT_GPA, fresh)
+            wipe_child(fresh)
         Borrow(_) => pass
     let pid: i64 = allocate_pid()
     # glibc keeps the TID in TLS. Break copy-on-write in the child's map
@@ -8412,6 +8631,8 @@ fn commit_image(program: @Program, exe: @PathBuf, image: Image) -> i64
     if task_ok(g_cur)
         g_tasks[g_tasks[g_cur].vm].locks = LockSet.empty()
         g_tasks[g_tasks[g_cur].vm].prots = ProtMap.empty()
+        g_tasks[g_tasks[g_cur].vm].wipes = SpanSet.empty()
+        g_tasks[g_tasks[g_cur].vm].grows = SpanSet.empty()
     start_memory(planted.brk)
     clear_handlers()
     if task_ok(g_cur)
@@ -8658,6 +8879,8 @@ fn boot_task(exe: @PathBuf)
     g_tasks[0].limits = Limits.defaults(FD_SLOTS, STACK_LIMIT)
     g_tasks[0].locks = LockSet.empty()
     g_tasks[0].prots = ProtMap.empty()
+    g_tasks[0].wipes = SpanSet.empty()
+    g_tasks[0].grows = SpanSet.empty()
     g_tasks[0].vfork_parent = None
     g_last_cpu = 0
     g_tasks[0].real_timer = TimerFd.new()
@@ -8812,7 +9035,8 @@ fn fatal_fault(sig: i64)
     close_all()
     kill_process(g_tasks[g_cur].tgid, g_cur, sig)
     wake_retry()
-    schedule()
+    # Not schedule: a thread that ends here has its slot to give back.
+    finish(0)
 
 fn write_gate(vector: i64, handler: u64)
     if vector < 0 or vector >= 256
@@ -12644,7 +12868,7 @@ fn task_view(slot: i64) -> TaskView
     TaskView {
         name: task.persona.name(), pid: task.tgid, ppid: task.ppid, pgid: task.pgid, sid: task.sid,
         uid: creds.ruid as i64, gid: creds.rgid as i64, threads: threads_of(task.tgid),
-        blocked: task.mask, state: proc_state(slot),
+        blocked: task.mask, locked: g_tasks[task.vm].locks.bytes(), state: proc_state(slot),
     }
 
 fn proc_state(slot: i64) -> ProcState
@@ -12695,24 +12919,96 @@ fn resident_pages(table: u64, depth: i64) -> i64
         if (raw & PTE_P) == 0
             continue
         if depth == 3
-            if user_leaf(raw)
+            if in_memory(raw)
                 pages += 1
         else if (raw & PTE_PS) == 0
             pages += resident_pages(raw & PTE_ADDR, depth + 1)
     pages
 
-fn render_maps(out: @&Fill)
-    var row: [1]MapRow = [MapRow { lo: g_break.floor, hi: g_break.current, read: true, write: true, exec: false, name: "[heap]" }]
+# What a file listing the caller's mappings says of each.
+enum MapList
+    Rows                # /proc/self/maps
+    Sizes               # /proc/self/smaps
+
+fn list_maps(out: @&Fill, how: MapList)
     if g_break.current > g_break.floor
-        write_maps(out, @row)
+        list_range(out, how, g_break.floor & PTE_ADDR, g_break.current, "[heap]")
     for i in 0..g_anon.len()
         match g_anon.range_at(i)
-            Some(r) =>
-                row[0] = MapRow { lo: r.start, hi: r.end, read: true, write: true, exec: false, name: "" }
-                write_maps(out, @row)
+            Some(r) => list_range(out, how, r.start, r.end, "")
             None => pass
-    row[0] = MapRow { lo: STACK_LO, hi: STACK_HI, read: true, write: true, exec: false, name: "[stack]" }
-    write_maps(out, @row)
+    list_range(out, how, STACK_LO, STACK_HI, "[stack]")
+
+# Pages of one kind from some address on.
+struct Extent
+    end: u64
+    shared: bool
+    rss: u64                # the bytes of them in memory
+
+# The pages from `start` that are shared if its own is, up to `end`.
+fn extent_at(start: u64, end: u64) -> Extent
+    let cr3: u64 = read_cr3()
+    let shared: bool = is_shared(start)
+    var rss: u64 = 0
+    var va: u64 = start
+    while va < end
+        # A shared page always has a leaf, so no table means private pages.
+        if find_directory(cr3, va).is_none()
+            if shared
+                break
+            va = (va & ~(LARGE_PAGE - 1)) + LARGE_PAGE
+            continue
+        if is_shared(va) != shared
+            break
+        if page_in_memory(va)
+            rss += PAGE
+        va += PAGE
+    Extent { end: if va < end then va else end, shared: shared, rss: rss }
+
+fn is_shared(va: u64) -> bool
+    match present_leaf(va)
+        Some(leaf) => (leaf.raw & PTE_SHARED) != 0
+        None => false
+
+# The rows of [start, end), one for each run of pages with one protection,
+# all shared or none, and all locked or none.
+fn list_range(out: @&Fill, how: MapList, start: u64, end: u64, name: StrView)
+    let locks: @SpanSet = @locks_of_vm().spans
+    var lo: u64 = start
+    while lo < end
+        let run: Extent = extent_at(lo, locks.next_edge(lo, vm_prots().next_edge(lo, end)))
+        let prot: u64 = vm_prots().prot_at(lo).unwrap_or(PROT_READ | PROT_WRITE)
+        let row: MapRow = MapRow {
+            lo: lo, hi: run.end, read: (prot & PROT_READ) != 0, write: (prot & PROT_WRITE) != 0,
+            exec: (prot & PROT_EXEC) != 0, shared: run.shared, name: name,
+        }
+        match how
+            Rows => write_maps(out, [row])
+            Sizes => write_smaps(out, row, run.rss, if locks.holds(lo) then run.end - lo else 0)
+        lo = run.end
+
+const PAGEMAP_ENTRY: u64 = 8
+const PAGEMAP_PRESENT: u64 = 0x8000000000000000
+
+# /proc/self/pagemap: eight bytes a page, from address 0 on, with the top
+# bit set for a page in memory. The frame numbers are lxk's own business.
+fn read_pagemap(fd: i64, va: u64, count: u64) -> i64
+    let pos: u64 = g_fds.pos_of(fd) as u64
+    if pos % PAGEMAP_ENTRY != 0 or count % PAGEMAP_ENTRY != 0
+        return EINVAL
+    let pages: u64 = TASK_SIZE / PAGE
+    let first: u64 = pos / PAGEMAP_ENTRY
+    let left: u64 = if first < pages then pages - first else 0
+    let asked: u64 = as_count(count) as u64 / PAGEMAP_ENTRY
+    let want: u64 = if asked < left then asked else left
+    for n in 0..want as i64
+        let page: u64 = (first + n as u64) * PAGE
+        let entry: u64 = if page_in_memory(page) then PAGEMAP_PRESENT else 0
+        if store_user_u64(va + (n as u64) * PAGEMAP_ENTRY, entry) < 0
+            return EFAULT
+    let bytes: u64 = want * PAGEMAP_ENTRY
+    g_fds.set_pos(fd, (pos + bytes) as i64)
+    bytes as i64
 
 # The children thread `forker` has, by pid: those it forked and those it
 # adopted, each until it is waited for.
@@ -12753,7 +13049,9 @@ fn render(node: Node, slot: i64) -> i64
                     let pages: i64 = resident_pages(read_cr3() & PTE_ADDR, 0)
                     format_into(@&out, "{pages} {pages} 0 0 0 0 0\n")
                 ProcStat => write_stat(@&out, @task_view(slot))
-                ProcMaps => render_maps(@&out)
+                ProcMaps => list_maps(@&out, MapList.Rows)
+                ProcSmaps => list_maps(@&out, MapList.Sizes)
+                ProcPagemap => unreachable("read_pagemap makes it")
                 ProcMeminfo => write_meminfo(@&out, pool_bytes(), pool_free_bytes())
                 ProcUptime => write_uptime(@&out, (now_ns(CLOCK_MONOTONIC) / (NS_PER_MS as u64)) as i64)
                 ProcNetDev => write_net_dev(@&out, g_nic)
@@ -12804,7 +13102,8 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         DevNull => 0
         DevZero | DevFull => read_zeros(va, count)
         DevRandom | DevUrandom => linux_getrandom(va, count, 0)
-        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => read_rendered(fd, node, va, count)
+        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => read_rendered(fd, node, va, count)
+        ProcPagemap => read_pagemap(fd, va, count)
         ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups => read_rendered(fd, node, va, count)
         ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory is EISDIR above")
         Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory is EISDIR above")
@@ -12818,7 +13117,7 @@ fn write_synth(fd: i64, count: u64) -> i64
             match node
                 DevNull | DevZero | DevRandom | DevUrandom => as_count(count)
                 DevFull => ENOSPC
-                ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => EBADF
+                ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcPagemap | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => EBADF
                 ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | EtcPasswd | EtcGroup => EBADF
                 ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
                 Dev | DevPts | Sys | SysFs | SysCgroup => EBADF
@@ -12861,7 +13160,7 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
             if kept <= 0
                 return ENOENT
             host_open(kept, flags, mode)
-        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => install_node(node, n)
+        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcPagemap | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => install_node(node, n)
         ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups => install_node(node, n)
         ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n)
         Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n)
@@ -12890,6 +13189,8 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].affinity = g_tasks[parent].affinity
     g_tasks[child].locks = LockSet.empty()
     g_tasks[child].prots = g_tasks[g_tasks[parent].vm].prots
+    g_tasks[child].wipes = g_tasks[g_tasks[parent].vm].wipes
+    g_tasks[child].grows = g_tasks[g_tasks[parent].vm].grows
     g_tasks[child].umask = g_tasks[parent].umask
     g_tasks[child].terminal = g_tasks[parent].terminal
     g_tasks[child].creds = g_tasks[parent].creds
@@ -13237,10 +13538,8 @@ fn attach_segment(slot: i64, at: u64, flags: u64) -> i64
             return EINVAL
         if (flags & SHM_REMAP) == 0 and any_resident(at, bytes)
             return EINVAL
-        match vm_prots().clear(at, at + bytes)
-            Ok(_) => pass
-            Err(_) => return ENOMEM
-    let got: u64 = match place_backed(at, bytes, bytes, fixed)
+    let placing: Placing = if fixed then Placing.Over(at) else Placing.Anywhere
+    let got: u64 = match place_backed(bytes, placing)
         Ok(start) => start
         Err(e) => return e
     let mapped: bool = map_memory(got, bytes, @&file, 0, true)
@@ -14885,6 +15184,14 @@ fn memlock_limit() -> u64
 fn vm_prots() -> @&ProtMap
     @&g_tasks[g_tasks[g_cur].vm].prots
 
+# What of the caller's address space a fork's child finds zeroed.
+fn vm_wipes() -> @&SpanSet
+    @&g_tasks[g_tasks[g_cur].vm].wipes
+
+# What of the caller's address space grows down.
+fn vm_grows() -> @&SpanSet
+    @&g_tasks[g_tasks[g_cur].vm].grows
+
 # The lock set of the caller's address space.
 fn vm_locks() -> @&LockSet
     @&g_tasks[g_tasks[g_cur].vm].locks
@@ -14915,7 +15222,8 @@ fn lock_span(addr: u64, len: u64) -> Option<(u64, u64)>
         return None
     Some((start, start + pages))
 
-fn linux_mlock(addr: u64, len: u64) -> i64
+# mlock and mlock2: the pages come in unless `on_fault`.
+fn linux_mlock(addr: u64, len: u64, on_fault: bool) -> i64
     let span: (u64, u64) = match lock_span(addr, len)
         Some(s) => s
         None => return EINVAL
@@ -14926,8 +15234,40 @@ fn linux_mlock(addr: u64, len: u64) -> i64
     if not all_resident(span.0, span.1)
         return ENOMEM
     match vm_locks().lock(span.0, span.1, limit, privileged)
-        Ok(_) => 0
+        Ok(_) => if on_fault or bring_in(span.0, span.1) then 0 else ENOMEM
         Err(e) => lock_errno(e)
+
+# mincore: a byte for each page of the range at `vec`, 1 when it is in
+# memory. ENOMEM when a page of the range is not mapped.
+fn linux_mincore(addr: u64, len: u64, vec: u64) -> i64
+    if (addr & PAGE_MASK) != 0
+        return EINVAL
+    if len == 0
+        return 0
+    let bytes: u64 = match anon_bytes(len)
+        Some(n) => n
+        None => return ENOMEM
+    if bytes > TASK_SIZE or addr > TASK_SIZE - bytes
+        return ENOMEM
+    var some: [256]u8 = [0; 256]
+    let pages: i64 = (bytes / PAGE) as i64
+    var done: i64 = 0
+    while done < pages
+        let n: i64 = if pages - done < some.len then pages - done else some.len
+        for i in 0..n
+            let va: u64 = addr + ((done + i) as u64) * PAGE
+            if not resident(va)
+                return ENOMEM
+            some[i] = if page_in_memory(va) then 1 else 0
+        if copy_to_user_at(vec + done as u64, @some, 0, n) < 0
+            return EFAULT
+        done += n
+    0
+
+fn page_in_memory(va: u64) -> bool
+    match find_leaf(read_cr3(), va)
+        Some(leaf) => in_memory(leaf.raw)
+        None => false
 
 fn linux_munlock(addr: u64, len: u64) -> i64
     let span: (u64, u64) = match lock_span(addr, len)
@@ -15032,9 +15372,13 @@ fn linux_affinity(pid: u64, size: u64, va: u64) -> i64
 
 const PAGE_MASK: u64 = 4095
 const MADV_DONTNEED: u64 = 4
+const MADV_WIPEONFORK: u64 = 18
+const MADV_KEEPONFORK: u64 = 19
+const MLOCK_ONFAULT: u64 = 1
 # The advice values Linux defines, 0 through MADV_COLLAPSE.
 const MADV_LAST: u64 = 25
 const MREMAP_MAYMOVE: u64 = 1
+const MREMAP_FIXED: u64 = 2
 const F_SETOWN: u64 = 8
 const F_GETOWN: u64 = 9
 const FIOASYNC: u64 = 0x5452
@@ -15049,10 +15393,20 @@ fn at_offset(fd: u64, off: u64, va: u64, count: u64, write: bool) -> i64
         FdKind.Empty => return EBADF
         FdKind.Host => pass
         FdKind.Object => return memory_at(slot, off, va, count, write)
-        FdKind.Stdio | FdKind.Pipe | FdKind.Synth | FdKind.Socket | FdKind.Epoll => return ESPIPE
+        FdKind.Synth => return synth_at(slot, off, va, count, write)
+        FdKind.Stdio | FdKind.Pipe | FdKind.Socket | FdKind.Epoll => return ESPIPE
     if (off as i64) < 0
         return EINVAL
     host_io(slot, UserBuf.Flat(va, count), off, write, DiskWait.Yield)
+
+fn synth_at(slot: i64, off: u64, va: u64, count: u64, write: bool) -> i64
+    if (off as i64) < 0
+        return EINVAL
+    let was: i64 = g_fds.pos_of(slot)
+    g_fds.set_pos(slot, off as i64)
+    let done: i64 = if write then write_synth(slot, count) else read_synth(slot, va, count)
+    g_fds.set_pos(slot, was)
+    done
 
 # Read or write `buf` in slot `slot`'s host file, at `off` or, for
 # OFFSET_CURRENT, at its position.
@@ -15104,10 +15458,11 @@ fn vectored(fd: u64, iov: u64, count: u64, off: u64, write: bool) -> i64
 
 # madvise: every advice is a hint lxk may ignore, except MADV_DONTNEED on
 # a private anonymous mapping, which gives its pages back: the next touch
-# reads zeros. A shared page and a file's keep their contents. Linux would
-# also undo a private mapping's own changes to a file's page; lxk keeps
-# them. A range that is not all
-# mapped is ENOMEM, as on Linux.
+# reads zeros; and MADV_WIPEONFORK, which only such a mapping takes, and
+# MADV_KEEPONFORK, which undoes it. A shared page and a file's keep their
+# contents. Linux would also undo a private mapping's own changes to a
+# file's page; lxk keeps them. A range that is not all mapped is ENOMEM, as
+# on Linux.
 fn linux_madvise(addr: u64, len: u64, advice: u64) -> i64
     if (addr & PAGE_MASK) != 0 or advice > MADV_LAST
         return EINVAL
@@ -15115,11 +15470,15 @@ fn linux_madvise(addr: u64, len: u64, advice: u64) -> i64
         return 0
     if not mapped(addr, len)
         return ENOMEM
-    if advice != MADV_DONTNEED or not g_anon.contains(addr, len)
-        return 0
     let bytes: u64 = match anon_bytes(len)
         Some(n) => n
         None => return ENOMEM
+    if advice == MADV_WIPEONFORK
+        return wipe_on_fork(addr, bytes)
+    if advice == MADV_KEEPONFORK
+        return if vm_wipes().cut(addr, addr + bytes).is_ok() then 0 else ENOMEM
+    if advice != MADV_DONTNEED or not g_anon.contains(addr, len)
+        return 0
     let cr3: u64 = read_cr3()
     for page in 0..(bytes / PAGE) as i64
         let va: u64 = addr + (page as u64) * PAGE
@@ -15130,25 +15489,212 @@ fn linux_madvise(addr: u64, len: u64, advice: u64) -> i64
             None => pass
     0
 
-# mremap: a mapping shrinks in place. Growing one is ENOMEM, an answer
-# Linux gives too, so the caller allocates afresh and copies. lxk never
-# moves a mapping, so MREMAP_FIXED and MREMAP_DONTUNMAP are EINVAL.
-fn linux_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64) -> i64
-    if (addr & PAGE_MASK) != 0 or (flags & (U64_MAX ^ MREMAP_MAYMOVE)) != 0 or new_len == 0
+# A fork's child finds [addr, addr + bytes) zeroed. EINVAL unless all of it
+# is private anonymous memory.
+fn wipe_on_fork(addr: u64, bytes: u64) -> i64
+    if not g_anon.contains(addr, bytes) and not g_break.holds(addr, bytes)
         return EINVAL
-    let old_bytes: u64 = match anon_bytes(old_len)
+    for page in 0..(bytes / PAGE) as i64
+        match present_leaf(addr + (page as u64) * PAGE)
+            Some(leaf) =>
+                if not discardable(leaf.raw)
+                    return EINVAL
+            None => pass
+    if vm_wipes().add(addr, addr + bytes).is_ok() then 0 else ENOMEM
+
+# mremap: a mapping shrinks where it is, grows there when the space after it
+# is free, and else moves with MREMAP_MAYMOVE; MREMAP_FIXED moves it to `to`,
+# in place of what is mapped there. ENOMEM, an answer Linux gives too, so
+# that the caller maps afresh and copies: for growing anything but private
+# memory and a shared file, and for moving shared memory (memfd, shmat),
+# which is found again by its address. MREMAP_DONTUNMAP is EINVAL.
+fn linux_mremap(addr: u64, old_len: u64, new_len: u64, flags: u64, to: u64) -> i64
+    let may_move: bool = (flags & MREMAP_MAYMOVE) != 0
+    let fixed: bool = (flags & MREMAP_FIXED) != 0
+    if (addr & PAGE_MASK) != 0 or (flags & ~(MREMAP_MAYMOVE | MREMAP_FIXED)) != 0
+        return EINVAL
+    if fixed and not may_move
+        return EINVAL
+    let old: u64 = match anon_bytes(old_len)
         Some(n) => n
         None => return EINVAL
-    let new_bytes: u64 = match anon_bytes(new_len)
+    let new: u64 = match anon_bytes(new_len)
         Some(n) => n
         None => return EINVAL
-    if new_bytes > old_bytes
-        return ENOMEM
-    if new_bytes < old_bytes
-        let cut: i64 = linux_munmap(addr + new_bytes, old_bytes - new_bytes)
+    if new > TASK_SIZE
+        return EINVAL
+    if fixed
+        if (to & PAGE_MASK) != 0 or to > TASK_SIZE - new
+            return EINVAL
+        if addr < to + new and to < addr + old
+            return EINVAL
+    if not mapped(addr, old)
+        return EFAULT
+    if new < old
+        let cut: i64 = linux_munmap(addr + new, old - new)
         if cut < 0
             return cut
+    let kept: u64 = if new < old then new else old
+    if not fixed and new <= old
+        return addr as i64
+    if not g_anon.contains(addr, kept)
+        return ENOMEM
+    let refused: i64 = growth_refused(addr, kept, new)
+    if refused < 0
+        return refused
+    if not fixed and room_after(addr, kept, new)
+        return grow_mapping(addr, kept, new)
+    if not may_move
+        return ENOMEM
+    let placing: Placing = if fixed then Placing.Over(to) else Placing.Anywhere
+    move_mapping(addr, kept, new, placing)
+
+# Whether [addr + old, addr + new) is free for the mapping before it.
+fn room_after(addr: u64, old: u64, new: u64) -> bool
+    not g_anon.meets(addr + old, new - old) and g_anon.may_cover(addr, new).is_ok()
+
+# Why the mapping of `old` bytes at `addr` may not have `new`: an errno, or
+# 0 when it may.
+fn growth_refused(addr: u64, old: u64, new: u64) -> i64
+    if new <= old
+        return 0
+    let more: u64 = new - old
+    if not space_allows(more)
+        return ENOMEM
+    if locks_of_vm().holds_locked(addr, addr + old)
+        match locks_of_vm().may_add(more, memlock_limit(), g_tasks[g_cur].creds.privileged())
+            Ok(_) => pass
+            Err(_) => return EAGAIN
+    match growth_of(addr + old - PAGE)
+        Zeros => 0
+        FilePages(_, _, _) => if more / PAGE > g_cache.room() then ENOMEM else 0
+        Nothing => ENOMEM
+
+# What the pages after a mapping's last one would hold.
+enum Growth
+    Zeros                       # private anonymous memory
+    FilePages(u64, u64, i64)    # a shared file's: the file, their offset, a host descriptor
+    Nothing                     # lxk cannot tell
+
+fn growth_of(last: u64) -> Growth
+    let raw: u64 = match present_leaf(last)
+        Some(leaf) => leaf.raw
+        None => return Growth.Zeros
+    if discardable(raw)
+        return Growth.Zeros
+    if not file_shared(raw)
+        return Growth.Nothing
+    let line: i64 = match g_cache.find_page(raw & PTE_ADDR)
+        Some(i) => i
+        None => return Growth.Nothing
+    let ino: u64 = match g_cache.ino_of(line)
+        Some(file) => file
+        None => return Growth.Nothing
+    match g_cache.sync_of(line)
+        LineSync.WriteTo(host) => Growth.FilePages(ino, g_cache.off_of(line) + PAGE, host)
+        LineSync.Keep => Growth.Nothing
+
+# Extend the mapping at `addr` to `new` bytes, over free space or space of
+# its own that maps nothing: its address, or an errno, with only the `old`
+# bytes mapped.
+fn grow_mapping(addr: u64, old: u64, new: u64) -> i64
+    let from: u64 = addr + old
+    let more: u64 = new - old
+    let growth: Growth = growth_of(from - PAGE)
+    match g_anon.cover(from, more)
+        Ok(_) => pass
+        Err(why) => return mmap_refused(why, more)
+    let filled: bool = match growth
+        Zeros => true
+        Nothing => false
+        FilePages(ino, off, host) =>
+            let sync: LineSync = LineSync.WriteTo(host)
+            let read: bool = map_user_range(from, more) and refill_file(from, more, off, host, ino, true, sync)
+            if read
+                mark_past_eof(from, more, off, host, ino, true)
+            read
+    if not filled or not extend_spans(addr, old, new)
+        release_fresh(from, more)
+        return ENOMEM
     addr as i64
+
+# What is known of the last of `old` bytes at `addr` holds for the bytes up
+# to `new` too. False when a table is full.
+fn extend_spans(addr: u64, old: u64, new: u64) -> bool
+    let from: u64 = addr + old
+    let end: u64 = addr + new
+    let vm: @&Task = @&g_tasks[g_tasks[g_cur].vm]
+    if vm.wipes.holds(from - PAGE) and vm.wipes.add(from, end).is_err()
+        return false
+    let prot: u64 = vm.prots.prot_at(from - PAGE).unwrap_or(PROT_READ | PROT_WRITE)
+    if protect(from, end, prot) < 0
+        return false
+    if not vm.locks.holds_locked(from - PAGE, from)
+        return true
+    vm.locks.lock(from, end, 0, true).is_ok() and bring_in(from, end)
+
+# Move the `old` bytes at `addr` where `placing` says, and grow them there to
+# `new`: the new address, or an errno, with the mapping where it was.
+fn move_mapping(addr: u64, old: u64, new: u64, placing: Placing) -> i64
+    if g_maps.meets(space_of(read_cr3()), addr, addr + old)
+        return ENOMEM
+    match g_anon.may_release(addr, old)
+        Ok(_) => pass
+        Err(why) => return munmap_refused(why)
+    let to: u64 = match place_mapping(new, placing)
+        Ok(at) => at
+        Err(e) => return e
+    if not carry_spans(addr, old, to) or not move_pages(addr, old, to)
+        release_fresh(to, new)
+        return ENOMEM
+    if new > old
+        let grown: i64 = grow_mapping(to, old, new)
+        if grown < 0
+            let _back: bool = move_pages(to, old, addr)
+            release_fresh(to, new)
+            return grown
+    let left: i64 = linux_munmap(addr, old)
+    if left < 0 then left else to as i64
+
+# Copy what is known of the `bytes` at `from` to those at `to`. False when a
+# table is full.
+fn carry_spans(from: u64, bytes: u64, to: u64) -> bool
+    let vm: @&Task = @&g_tasks[g_tasks[g_cur].vm]
+    let end: u64 = from + bytes
+    var at: u64 = from
+    while at < end
+        let next: u64 = vm.prots.next_edge(at, end)
+        match vm.prots.prot_at(at)
+            Some(prot) =>
+                if vm.prots.set(to + (at - from), to + (next - from), prot).is_err()
+                    return false
+            None => pass
+        at = next
+    vm.locks.spans.repeat(from, end, to) and vm.wipes.repeat(from, end, to) and vm.grows.repeat(from, end, to)
+
+# Move the pages mapped in the `bytes` at `from` to `to`, where none are.
+# False when a table for them finds no memory: then none has moved.
+fn move_pages(from: u64, bytes: u64, to: u64) -> bool
+    let cr3: u64 = read_cr3()
+    for page in 0..(bytes / PAGE) as i64
+        let at: u64 = (page as u64) * PAGE
+        let leaf: LeafRef = match present_leaf(from + at)
+            Some(l) => l
+            None => continue
+        # Its table first: once taken from `from`, the page has to land.
+        if not map_leaf(cr3, to + at, leaf.raw & PTE_ADDR, true)
+            let _back: bool = move_pages(to, at, from)
+            return false
+        let raw: u64 = atomic_xchg(leaf_word(leaf), 0)
+        invlpg(from + at)
+        match find_leaf(cr3, to + at)
+            Some(landed) => pte_store(landed.table, landed.slot, raw)
+            None => unreachable("map_leaf made this leaf")
+        invlpg(to + at)
+        let idx: i64 = ref_slot(raw & PTE_ADDR)
+        if idx >= 0
+            g_refs[idx] -= 1
+    true
 
 # A wakeup for another fd or child must not restart the relative timeout.
 fn linux_sigtimedwait(set_va: u64, info: u64, timeout: u64, size: u64) -> i64
@@ -15331,7 +15877,11 @@ fn io_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<i6
     if nr == LINUX_MADVISE
         return Some(linux_madvise(a1, a2, a3))
     if nr == LINUX_MREMAP
-        return Some(linux_mremap(a1, a2, a3, a4))
+        return Some(linux_mremap(a1, a2, a3, a4, a5))
+    if nr == LINUX_MINCORE
+        return Some(linux_mincore(a1, a2, a3))
+    if nr == LINUX_FALLOCATE
+        return Some(linux_fallocate(a1, a2, a3, a4))
     if nr == LINUX_RT_SIGTIMEDWAIT
         return Some(linux_sigtimedwait(a1, a2, a3, a4))
     if nr == LINUX_RT_SIGSUSPEND
@@ -15369,9 +15919,10 @@ fn container_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<i64>
     if nr == LINUX_PRLIMIT64
         return Some(linux_prlimit(int_arg(a1), a2, a3, a4))
     if nr == LINUX_MLOCK or nr == LINUX_MLOCK2
-        if nr == LINUX_MLOCK2 and (a3 & (U64_MAX ^ 1)) != 0
+        let flags: u64 = if nr == LINUX_MLOCK2 then a3 else 0
+        if (flags & ~MLOCK_ONFAULT) != 0
             return Some(EINVAL)
-        return Some(linux_mlock(a1, a2))
+        return Some(linux_mlock(a1, a2, flags == MLOCK_ONFAULT))
     if nr == LINUX_MUNLOCK
         return Some(linux_munlock(a1, a2))
     if nr == LINUX_MLOCKALL
