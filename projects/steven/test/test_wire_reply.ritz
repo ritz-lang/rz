@@ -1,7 +1,9 @@
 # A request written whole on a stream, and its response body read back a
 # piece at a time as the bytes arrive.
 import ritzlib.errno { Errno }
+import ritzlib.fs { list_dir }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { Socket, socket_tcp }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
@@ -9,6 +11,7 @@ import ritzlib.strview { StrView }
 
 import http.message { HttpError }
 import http.stream { Stream, StreamError }
+import http.tcp { TcpStream }
 
 import lib.wire_reply { WireReply, wire_exchange }
 
@@ -114,4 +117,66 @@ fn test_a_peer_gone_before_the_head_fails() -> i32
             assert false, "half a head is not a response"
         Err(_) =>
             pass
+    0
+
+const ANSWER: StrView = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
+
+# The transport's shape: the reply being read, which the next request's
+# replaces.
+struct Requests
+    reply: Option<WireReply<TcpStream>>
+
+impl Requests
+    # One request to `listener`, which is on `port`.  This task is both ends,
+    # so the answer is sent before the client waits for it.
+    async fn send(self: @&Requests, listener: @&Socket, port: i32) -> Result<(), HttpError>
+        self.reply = None
+        let conn: TcpStream = match await TcpStream.connect("127.0.0.1", port)
+            Ok(stream) => stream
+            Err(e) => return Err(HttpError.Io(e))
+        var server: Socket = match listener.accept()
+            Ok(accepted) => accepted
+            Err(e) => return Err(HttpError.Io(StreamError.Failed(e)))
+        defer server.close()
+        let sent: Result<i64, Errno> = server.send_str(ANSWER)
+        match sent
+            Ok(_) => pass
+            Err(e) => return Err(HttpError.Io(StreamError.Failed(e)))
+        let reply: WireReply<TcpStream> = (await wire_exchange(conn, REQUEST))?
+        self.reply = Some(reply)
+        Ok(())
+
+# More requests than a Harland process has streams (net_abi MAX_ENDPOINTS, 16).
+const MANY_REQUESTS: i64 = 40
+
+fn open_fds() -> i64
+    match list_dir("/proc/self/fd")
+        Ok(entries) => entries.len()
+        Err(_) => -1
+
+# A connection lives as long as its reply: a process has few streams on
+# Harland, so one kept past its reply ends in refused connections.
+[[test]]
+fn test_a_reply_replaced_closes_its_connection() -> i32
+    var listener: Socket = match socket_tcp()
+        Ok(made) => made
+        Err(_) =>
+            assert false, "a listener"
+            return 1
+    defer listener.close()
+    assert listener.bind("127.0.0.1", 0).is_ok(), "bind"
+    assert listener.listen(1).is_ok(), "listen"
+    let port: i32 = match listener.local_port()
+        Ok(bound) => bound
+        Err(_) =>
+            assert false, "the bound port"
+            return 1
+    var requests: Requests = Requests { reply: None }
+    let before: i64 = open_fds()
+    assert before > 0, "the open descriptors are counted"
+    for _ in 0..MANY_REQUESTS
+        assert (await requests.send(@&listener, port)).is_ok(), "the request is answered"
+        assert open_fds() == before + 1, "one connection is open: the reply's"
+    requests.reply = None
+    assert open_fds() == before, "every connection is closed"
     0

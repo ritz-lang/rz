@@ -5010,12 +5010,23 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         return [flag for fpath, flag in self._field_flags_of(path[0]).items()
                 if path_within(fpath, path[1])]
 
+    def _place_type(self, place: rast.Expr) -> Optional[rast.Type]:
+        """The type of a step of a store's target: the typing pass's.  That
+        pass ran on the async fn, not on its poll, so there the type is
+        inferred: an untyped step would drop nothing."""
+        ty = self.typed.type_of(place) if self.typed is not None else None
+        if ty is None and getattr(self.current_fn_def, 'is_async_poll', False):
+            ty = self._infer_ritz_type(place)
+        return ty
+
     def _store_reach(self, place: rast.Expr) -> Optional[str]:
         """How the store target `place` is reached, by the nearest indirection
         on its way to a root (LARB R58, §13.6), from the typing pass's types:
         'ref' through an `@&T` (or `@T`) or a `:&` param, 'raw' through a
-        `*T`, 'owned' with none (a binding's own storage), None when a step
-        is untyped or isn't a field, deref or index."""
+        `*T`, 'owned' with none (a binding's own storage), 'kept' for the
+        storage of a local an async fn's future holds, None when a step is
+        untyped or isn't a field, deref or index."""
+        in_poll = getattr(self.current_fn_def, 'is_async_poll', False)
         while True:
             while isinstance(place, rast.Grouped):
                 place = place.expr
@@ -5027,7 +5038,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 base = place.operand
             else:
                 return None
-            ty = self.typed.type_of(base) if self.typed is not None else None
+            if in_poll and isinstance(place, rast.UnaryOp) and isinstance(base, rast.Ident) and base.name == 'self':
+                return 'kept'
+            ty = self._place_type(base)
             if ty is None:
                 return None
             ty = resolve_alias_in(ty, self.type_aliases)
@@ -5071,6 +5084,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if reach == 'ref':
             self._emit_drop_glue(field_ptr, field_type)
             return
+        if reach == 'kept':
+            self._drop_old_kept(target, field_ptr, field_type)
+            return
         if reach == 'raw':
             return
         # Owned (or a step the typing pass left untyped): the binding's drop
@@ -5097,6 +5113,21 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.builder.branch(cont_block)
         self.builder.position_at_end(cont_block)
 
+    def _drop_old_kept(self, target: rast.Expr, ptr: ir.Value, ty: rast.Type) -> None:
+        """A store into a part of a local an async fn's future holds (§16.5):
+        drop the part's old value if the local still owns its value, which
+        `target.live_flag` says.  None: the poll doesn't drop the local."""
+        live = getattr(target, 'live_flag', None)
+        if live is None:
+            return
+        drop_block = self.current_fn.append_basic_block("drop.old_kept")
+        cont_block = self.current_fn.append_basic_block("drop.old_kept.cont")
+        self.builder.cbranch(self._emit_expr(live), drop_block, cont_block)
+        self.builder.position_at_end(drop_block)
+        self._emit_drop_glue(ptr, ty)
+        self.builder.branch(cont_block)
+        self.builder.position_at_end(cont_block)
+
     def _drop_old_element(self, target: rast.Index, elem_ptr: ir.Value) -> None:
         """`a[i] = v`, `g[i][j] = v`, `h.a[i] = v`, once v and the index are
         evaluated and before v is stored: drop the element's old value
@@ -5114,6 +5145,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         reach = self._store_reach(target)
         if reach == 'ref':
             self._emit_drop_glue(elem_ptr, elem_type)
+            return
+        if reach == 'kept':
+            self._drop_old_kept(target, elem_ptr, elem_type)
             return
         if reach == 'raw':
             return
@@ -12785,8 +12819,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             # For field access, index, dereference: addressed above.
             target_ty = ptr.type.pointee
             val = self._convert_type(val, target_ty)
-            self._drop_old_at(expr.target, ptr)
-            self.builder.store(val, ptr)
+            live = getattr(expr, 'live_flag', None)
+            if live is None:
+                self._drop_old_at(expr.target, ptr)
+                self.builder.store(val, ptr)
+            else:
+                self._store_owned_local(live, ptr, target_slot, val, expr)
 
         return val
 
@@ -12797,7 +12835,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         An index drops only an array's element, as the statement form: a
         Vec's or a pointer's isn't the binding's to drop here."""
         if isinstance(target, rast.Index):
-            base_ty = self.typed.type_of(target.expr) if self.typed is not None else None
+            base_ty = self._place_type(target.expr)
             if base_ty is not None:
                 base_ty = resolve_alias_in(base_ty, self.type_aliases)
                 if isinstance(base_ty, rast.RefType):
@@ -12810,7 +12848,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 self._drop_old_field(target, ptr, field_type)
         elif (isinstance(target, rast.UnaryOp) and target.op == '*'
               and self._store_reach(target) == 'ref'):
-            slot_type = self.typed.type_of(target)
+            slot_type = self._place_type(target)
             if slot_type is not None:
                 self._drop_old_through_ref(ptr, slot_type)
 

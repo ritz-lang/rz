@@ -683,7 +683,7 @@ class StmtEmitter:
             self._emit_assign_value(stmt, target_enum, target_slot),
             ptr.type.pointee, stmt.value)
         if self._store_reach(stmt.target) == 'ref':
-            slot_type = self.typed.type_of(stmt.target)
+            slot_type = self._place_type(stmt.target)
             if slot_type is not None:
                 self._drop_old_through_ref(ptr, slot_type)
         self.builder.store(val, ptr)
@@ -764,7 +764,7 @@ class StmtEmitter:
         return None
 
     def _store_owned_local(self, live: rast.Expr, place: ir.Value, ty: rast.Type,
-                           val: ir.Value, stmt: rast.AssignStmt) -> None:
+                           val: ir.Value, stmt: Union[rast.AssignStmt, rast.AssignExpr]) -> None:
         """`x = v` for an owned local an async fn's future holds (§16.5),
         once `v` is evaluated: the future's field `live` says whether `x`
         still owns a value, which is dropped first; then `x` owns `v`."""
