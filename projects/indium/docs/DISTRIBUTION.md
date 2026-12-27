@@ -7,7 +7,9 @@ here, not repeated), C6 #5513 (one image selected by boot parameters).
 
 Line references are to commit `ef8784504`. The system as built, image layout
 included, is summarised in Harland's
-[`SYSTEM.md`](../../harland/docs/SYSTEM.md).
+[`SYSTEM.md`](../../harland/docs/SYSTEM.md). How what ships becomes
+installable packages, and the repository they are served from, is
+[`PACKAGES.md`](PACKAGES.md).
 
 ## 1. Summary
 
