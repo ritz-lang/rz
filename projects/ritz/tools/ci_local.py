@@ -1715,6 +1715,27 @@ def wall_budget(timings: list[tuple[str, float, int]], job_walls: dict[str, floa
     return boot_costs.wall_report(found, how, scale)
 
 
+# How many of a job's lines that are not UTF-8 the report names.
+NOT_UTF8_SHOWN = 5
+
+
+def not_utf8_lines(job: str, log: bytes) -> list[str]:
+    """A warning for each line of `job`'s log that is not UTF-8, with the
+    text around its first bad byte so its writer can be found (AGAST #7433).
+    Past NOT_UTF8_SHOWN lines, the rest are a count."""
+    found = []
+    for number, line in enumerate(log.split(b"\n"), 1):
+        try:
+            line.decode()
+        except UnicodeDecodeError as bad:
+            around = line[max(0, bad.start - 60):bad.start + 20]
+            found.append(f"WARNING: [{job}] log line {number} is not UTF-8: {around!r}")
+    more = len(found) - NOT_UTF8_SHOWN
+    if more > 0:
+        found[NOT_UTF8_SHOWN:] = [f"WARNING: [{job}] {more} more log line(s) not UTF-8"]
+    return found
+
+
 def compiler_builds(job: str, log: str) -> list[str]:
     """The compiler builds in `job`'s log that the gate should not have made
     (AGAST #6103): any outside the toolchain job, and a second ritz1 link in
@@ -2063,6 +2084,7 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
     timings: list[tuple[str, float, int]] = []
     walls: dict[str, float] = {}
     logs: list[str] = []
+    not_utf8: list[str] = []
     for job in selected:
         if job not in procs:
             if job in blocked:
@@ -2083,7 +2105,8 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
         print(f"[ci-local] job section: {job}", flush=True)
         print(f"{'=' * 70}", flush=True)
         if log_path.is_file():
-            log_text = log_path.read_text()
+            log_text = log_path.read_text(errors="replace")
+            not_utf8.extend(not_utf8_lines(job, log_path.read_bytes()))
             logs.append(log_text)
             sys.stdout.write(log_text)
             sys.stdout.flush()
@@ -2108,6 +2131,8 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
             failures.append(f"[{job}] (no verdict; exited {outcomes[job]})")
 
     print()
+    for line in not_utf8:
+        print(line)
     for job, secs in walls.items():
         print(f"job wall: {job} {secs:.1f}s")
     print(f"concurrent jobs wall time: {wall:.1f}s ({', '.join(selected)})",

@@ -337,6 +337,10 @@ check '! grep -q "^CMD=.*after step" "$la"' "the logged CMD has no RZ_GATE_AFTER
 lc="$(RZ_GATE_CMD='echo "PKG FAIL prism: exit 1, passes on base abc"; exit 1' gate "$W" t13c)"
 gate --wait "$lc" > "$T/wait13" 2>&1
 check 'grep -q "^PKG FAIL prism" "$T/wait13"' "--wait prints the PKG verdict lines"
+# Without -a, grep leaves out a matching line that is not UTF-8.
+ld="$(RZ_GATE_CMD='printf "PKG FAIL prism: \\217\\n"; exit 1' gate "$W" t13d)"
+gate --wait "$ld" > "$T/wait13d" 2>&1
+check 'grep -aq "^PKG FAIL prism" "$T/wait13d" && grep -qx "EXIT=1" "$T/wait13d"' "--wait prints a verdict line that is not UTF-8"
 
 # 14. The train's reservation starts when its gate ENDS, not at
 # `train.sh land` (30-60 s later: the coordinator reads the verdict first).

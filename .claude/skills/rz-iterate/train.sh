@@ -1979,7 +1979,7 @@ cmd_precheck() {
     printf 'PRECHECK=%s %s\n' "$tip" "$rc" >> "$st"
     echo "PRECHECK train $k tip=${tip:0:12} EXIT=$rc"
     if [[ $rc -ne 0 ]]; then
-        grep -E '^(FAILED|ERROR) |^  suite: .* over its cap|^suite count: collection failed' "$log" || true
+        grep -Ea '^(FAILED|ERROR) |^  suite: .* over its cap|^suite count: collection failed' "$log" || true
         echo "log: $log"
         return 1
     fi

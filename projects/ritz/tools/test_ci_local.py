@@ -681,6 +681,35 @@ def test_parallel_runs_two_jobs_concurrently(tmp_path, monkeypatch, capsys):
 
 
 @pytest.mark.integration
+def test_a_byte_that_is_not_utf8_in_a_jobs_log_costs_no_verdict(tmp_path, monkeypatch, capsys):
+    """AGAST #7433: one 0x8f in build-all's log raised UnicodeDecodeError
+    after every job had ended, and the gate reported none of them."""
+    _two_jobs(tmp_path, monkeypatch, a=r"printf 'fine\nbad \217 byte\n'", b="exit 1")
+    assert ci_local.main(["--parallel", "--job", "alpha", "--job", "beta"]) == 1
+    out = capsys.readouterr().out
+    assert "bad \ufffd byte" in out
+    assert "job wall: alpha" in out and "job wall: beta" in out
+    assert "failed:\n  - [beta] B (exit 1)" in out
+    warned = [ln for ln in out.splitlines() if ln.startswith("WARNING: [alpha] log line ")]
+    assert len(warned) == 1 and r"b'bad \x8f byte'" in warned[0], out
+    assert "WARNING: [beta]" not in out
+
+
+@pytest.mark.unit
+def test_not_utf8_lines_names_each_line_up_to_the_limit():
+    assert ci_local.not_utf8_lines("j", "caf\u00e9\n".encode()) == []
+    assert ci_local.not_utf8_lines("j", b"ok\n\x8f\nok\nx\xff\n") == [
+        r"WARNING: [j] log line 2 is not UTF-8: b'\x8f'",
+        r"WARNING: [j] log line 4 is not UTF-8: b'x\xff'"]
+    many = ci_local.not_utf8_lines("j", b"\x8f\n" * (ci_local.NOT_UTF8_SHOWN + 3))
+    assert len(many) == ci_local.NOT_UTF8_SHOWN + 1
+    assert many[-1] == "WARNING: [j] 3 more log line(s) not UTF-8"
+    # A long line is cut around its first bad byte, which is what names the writer.
+    [long] = ci_local.not_utf8_lines("j", b"a" * 5000 + b"\x8f" + b"b" * 5000)
+    assert r"a\x8fb" in long and len(long) < 300
+
+
+@pytest.mark.integration
 def test_parallel_overlap_holds_under_cpu_load(tmp_path, monkeypatch):
     # Saturating the CPUs must not change the verdict. A
     # busy box can delay a start, but it cannot break a handshake between two
