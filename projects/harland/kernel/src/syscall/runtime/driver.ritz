@@ -164,11 +164,14 @@ import drivers.iommu.ir {
 }
 import driver_abi.boot { DRIVER_BOOT_WINDOWS }
 import driver_abi.dma { DmaAlloc, DmaMode, DMA_ALLOC_MAX }
-import drivers.dma_trust { DeviceView, dma_view, queue_regs_mappable, lends_queues }
+import drivers.dma_trust {
+    DeviceView, dma_view, queue_regs_mappable, lends_queues, frees_runs_live,
+}
 import klog { klog, klog_dec, klog_hex }
 import drivers.msix { msix_mask_entries, msix_unmask_entries, msi_off, msi_on }
 import drivers.virtio.common { vio_status_reset }
-import drivers.device_grant { DeviceGrant, DeviceIrq, DeviceReset }
+import drivers.device_grant { DeviceBus, DeviceGrant, DeviceIrq, DeviceReset }
+import drivers.pci { PCI_CMD_BUS_MASTER, pci_disable_bus_master, pci_bus_master_on }
 import ritzlib.harland.device { DeviceClass }
 import drivers.device_table { DeviceRow, DeviceTable, DEVICE_MAX }
 import drivers.e1000e { E1000eReset, e1000e_mask, e1000e_reset, e1000e_reset_name }
@@ -599,12 +602,18 @@ pub fn sys_drv_notify_wait_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i6
 # frames and the IOVA go on dma_quarantine, and neither the VA nor the IOVA
 # is handed out again until reboot. The driver frees a run only once no
 # queue register or descriptor names it; the kernel doesn't parse rings.
+# A trusted device's run (DmaMode.Trusted) has no domain to leave, so the
+# device could still write it: it is never freed while the device is held
+# (drivers/dma_trust.ritz frees_runs_live), only by the quiesce that reads
+# the device's reset back, at exit or when the IRQ handle goes.
 #
 #   0            freed (or quarantined: the run is gone either way)
 #   Errno.Perm   the caller holds no CAP_TYPE_IRQ handle `irq_handle`
 #   Errno.Inval  size 0, or no live run of this process and device starts
 #                at `vaddr` with that many pages (a part of a run, a run
 #                already freed): nothing changes
+#   Errno.Busy   the device is trusted: nothing changes, and the run stays
+#                recorded and mapped
 
 # MMIO leaves: the kernel's vmm_map_mmio type (PCD|PWT, uncached) plus user
 # and PTE_DEVICE, so the frame is never returned to the PMM on exit.
@@ -689,7 +698,9 @@ pub fn drv_dma_force_stuck(vaddr: u64)
     drv_dma_stuck_vaddr = vaddr
 
 # Take `run` out of its device's domain and wait for every unit: true once
-# the device can reach none of it (without a domain it never could).
+# no domain maps it. A run without a domain has none to leave, but a
+# trusted device still reaches it at its physical address: DrvDmaFree
+# refuses those, and quiesce_device lets one go only after a confirmed reset.
 fn run_left_domain(run: DmaRun) -> bool
     var confirmed: bool = true
     if run.dom != 0
@@ -836,6 +847,8 @@ fn drv_dma_free(pid: u32, pml4: u64, irq_handle: u64, vaddr: u64, size: u64) -> 
     # No run is empty or above DMA_ALLOC_MAX (and the page count can't wrap).
     if size == 0 or size > DMA_ALLOC_MAX
         return Errno.Inval as i64
+    if not frees_runs_live(drv_device_dma(object_id))
+        return Errno.Busy as i64
     let pages: u64 = (size + PAGE_SIZE - 1) / PAGE_SIZE
     let run: DmaRun = match dma_run_take(pid, object_id, vaddr, pages)
         Some(r) => r
@@ -1067,7 +1080,8 @@ fn irq_quiet(irq: DeviceIrq)
 # the device's registers (revoke_registers), quiet its causes
 # (device_quiet), mask its
 # interrupt (irq_quiet), reset it and read the reset back (device_reset),
-# then take each of `pid`'s DMA runs of the
+# turn a trusted device's bus mastering off when that did not complete
+# (trusted_bus_stop), then take each of `pid`'s DMA runs of the
 # device out of its domain and wait for the IOTLB. A run is left for
 # vmm_free_pml4 to free (once) only when both the reset and its
 # invalidation completed; otherwise its leaves get PTE_DEVICE (the free
@@ -1088,6 +1102,8 @@ fn quiesce_device(pid: u32, pml4: u64, dev: DeviceRow<DeviceGrant>) -> bool
     let reset_ok: bool = match reset
         ResetEnd.Done => true
         _ => false
+    if not reset_ok and not frees_runs_live(dev.hw.dma)
+        trusted_bus_stop(pid, dev.hw.bus)
     var quarantined: u64 = 0
     while true
         let run: DmaRun = match dma_run_take_device(pid, dev.object_id)
@@ -1117,6 +1133,29 @@ fn quiesce_device(pid: u32, pml4: u64, dev: DeviceRow<DeviceGrant>) -> bool
         klog_dec(quarantined as i64)
         klog(" pages\n")
     reset_ok and quarantined == 0
+
+# A trusted device of driver `pid` whose reset did not read back: nothing
+# else stops its DMA, so its bus mastering goes off. Logs "[quiesce] pid P
+# bus master off" once it reads back off, else "... still on".
+fn trusted_bus_stop(pid: u32, bus: DeviceBus)
+    klog("[quiesce] pid ")
+    klog_dec(pid as i64)
+    if bus_master_off(bus)
+        klog(" bus master off: a trusted device's reset did not read back\n")
+    else
+        klog(" bus master still on: a trusted device's reset did not read back\n")
+
+# Turn bus mastering off at `bus`: true once it reads back off.
+fn bus_master_off(bus: DeviceBus) -> bool
+    match bus
+        DeviceBus.Untouched => false
+        DeviceBus.Pci(dev) =>
+            pci_disable_bus_master(dev)
+            not pci_bus_master_on(dev)
+        DeviceBus.Command(va) =>
+            let word: *u16 = va as *u16
+            volatile_store(word, volatile_load(word) & (0xFFFF ^ PCI_CMD_BUS_MASTER))
+            (volatile_load(word) & PCI_CMD_BUS_MASTER) == 0
 
 # Step 4 for driver `pid`, gone from its device: the snapshot and the frame
 # registration go (net_driver_quiesced) and, if `pid` is the kernel seat's
