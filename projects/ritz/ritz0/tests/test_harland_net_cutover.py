@@ -85,12 +85,21 @@ def test_the_probe_arms_nothing_the_driver_owns():
     """The kernel isolates the NIC and programs MSI-X; it allocates no queue
     for the device and never sets DRIVER_OK (section 8, last paragraph)."""
     probe = _fn_body(_code(VNET), "virtio_net_ring1_probe")
-    for forbidden in ("vio_device_ready(", "virtio_net_start_queue(", "virtq_add_buf(", "nic_pool_new("):
-        assert forbidden not in probe, forbidden
-    iso = probe.index("virtio_net_isolate(")
-    assert iso < probe.index("net_ring1_allowed()") < probe.index("nic_msix_bsp(pci_dev, @virtio_net_msix,")
+    prepare = _fn_body(_code(VNET), "virtio_net_prepare")
+    trust = _fn_body(_code(VNET), "virtio_net_trust")
+    for body in (probe, prepare, trust):
+        for forbidden in ("vio_device_ready(", "virtio_net_start_queue(", "virtq_add_buf(", "nic_pool_new("):
+            assert forbidden not in body, forbidden
+    prep = probe.index("virtio_net_prepare(pci_dev, vdev, mode)")
+    assert prep < probe.index("nic_msix_bsp(pci_dev, @virtio_net_msix,")
     # legacy-only devices are not claimed
-    assert probe.index("VIO_TRANSPORT_MMIO") < iso
+    assert probe.index("VIO_TRANSPORT_MMIO") < prep
+    # Isolated where a unit translates; trusted where none does,
+    # its reset read back before bus master.
+    iso = prepare.index("virtio_net_isolate(")
+    assert prepare.index("Isolated =>") < iso < prepare.index("net_ring1_allowed()") < prepare.index("Trusted =>")
+    assert prepare.index("Trusted =>") < prepare.index("virtio_net_trust(")
+    assert trust.index("virtio_net_reset_done(vdev)") < trust.index("pci_enable_bus_master(pci_dev)")
 
     # MSI-X is refused unless every entry is routed to the BSP:
     # drivers/nic.ritz, every ring NIC's.
@@ -149,7 +158,7 @@ def test_run_init_keeps_an_existing_pid_1_and_the_driver():
 @pytest.mark.unit
 def test_prepare_makes_pid_1_only_after_the_probe_hands_the_nic_over():
     body = _fn_body(_code(RING1), "net_ring1_prepare")
-    assert body.index("virtio_net_ring1_probe()") < body.index("process_create_init()")
+    assert body.index("virtio_net_ring1_probe(not words.kernel_keeps)") < body.index("process_create_init()")
     assert "None => return false" in body
     assert "sched_start" not in body
 

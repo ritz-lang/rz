@@ -82,6 +82,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/boot/progress` | File | BootProgress | step and total, how far the boot has got: the kernel's stages, one step per service init starts, the session ready |
 | `/sys/boot/version` | File | BootVersion | the kernel's image version line: `Harland <version> (<build id>)` |
 | `/sys/boot/entry_ns` | File | BootEntryNs | CLOCK_MONOTONIC's reading, in ns, when the loader handed over to the kernel |
+| `/sys/boot/dma` | File | BootDma | `isolated` when DMA is translated and each device the kernel hands out has a private domain, `trusted` on a machine without translation, where a device's one owner aims its DMA at physical addresses |
 | `/sys/storage` | Dir | Dir | the saves of /var and /home to the storage device, and its scrub |
 | `/sys/storage/saves` | File | StorageSaves | saves that returned Ok since boot, the mount's own included |
 | `/sys/storage/last_save_ns` | File | StorageLastSaveNs | ns the last of them took, 0 before the first |

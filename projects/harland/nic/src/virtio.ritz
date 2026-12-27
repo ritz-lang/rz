@@ -31,7 +31,7 @@ import driver_abi.boot {
     DriverBoot, DriverWindow, DRIVER_BOOT_MAGIC, DRIVER_BOOT_WINDOWS, VIRTIO_WINDOW_COMMON,
     VIRTIO_WINDOW_NOTIFY, VIRTIO_WINDOW_ISR, VIRTIO_WINDOW_DEVICE,
 }
-import driver_abi.dma { DMA_ALLOC_MAX }
+import driver_abi.dma { DMA_ALLOC_MAX, DmaMode }
 import driver_abi.link { NetInfo, NETDEV_TYPE_VIRTIO, ETH_HEADER_LEN }
 import virtio_abi.features {
     VIRTIO_F_VERSION_1, VIRTIO_F_ACCESS_PLATFORM, virtio_driver_features, virtio_features_lo,
@@ -332,7 +332,7 @@ pub const VIRTIO_NET_F_HOST_TSO4: u64 = 0x800
 # buffers, naming how many in the header's num_buffers (MRG_RXBUF).
 pub const VIRTIO_NET_F_MRG_RXBUF: u64 = 0x8000
 const VIRTIO_NET_F_MTU: u64 = 0x8
-const VIRTIO_NET_F_MAC: u64 = 0x20
+pub const VIRTIO_NET_F_MAC: u64 = 0x20
 const VIRTIO_NET_F_STATUS: u64 = 0x10000
 pub const VIRTIO_NET_F_CTRL_VQ: u64 = 0x20000              # bit 17: a control queue
 pub const VIRTIO_NET_F_MQ: u64 = 0x400000                  # bit 22: more than one queue pair
@@ -375,6 +375,17 @@ pub fn virtio_net_wanted_features() -> u64
     VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC | VIRTIO_NET_F_STATUS |
         VIRTIO_NET_F_MTU | VIRTIO_NET_F_CSUM | VIRTIO_NET_F_GUEST_CSUM |
         VIRTIO_NET_F_GUEST_TSO4 | VIRTIO_NET_F_HOST_TSO4 | VIRTIO_NET_F_MRG_RXBUF
+
+# The features a device must accept for this driver to run it, whose DMA
+# reaches memory as `mode` says: VERSION_1 and MAC, and ACCESS_PLATFORM
+# for an isolated NIC, without which the device would take the IOVAs in its
+# rings as physical addresses. A trusted NIC's rings hold physical
+# addresses already.
+pub fn virtio_net_required_features(mode: DmaMode) -> u64
+    let base: u64 = VIRTIO_F_VERSION_1 | VIRTIO_NET_F_MAC
+    match mode
+        Isolated => base | VIRTIO_F_ACCESS_PLATFORM
+        Trusted => base
 
 # The features this driver accepts of those a device `offered`: the
 # `wanted` ones, less GUEST_TSO4 when MRG_RXBUF is not among them.
@@ -482,7 +493,7 @@ fn add_status(r: VirtioRegs, bits: u8)
 # Why VirtioNic.up stopped. netd exits with a status naming it.
 pub enum VirtioUpError
     Reset                            # device_status never read 0
-    Features                         # no VERSION_1, ACCESS_PLATFORM or MAC
+    Features                         # a virtio_net_required_features bit was not offered
     FeaturesOk                       # the device refused the features
     Vector                           # an MSI-X vector read back NO_VECTOR
     Queue                            # a queue is missing or its doorbell is outside the window
@@ -1263,10 +1274,9 @@ impl VirtioNic
         })
 
     # Bring the device up from reset over the mapped registers `r`, the DMA
-    # runs and the MSI-X table indexes: reset, ACKNOWLEDGE | DRIVER;
-    # VERSION_1 (bit 32), ACCESS_PLATFORM (bit 33: DMA through the domain;
-    # without it the device would DMA to guest-physical addresses, not
-    # these IOVAs) and MAC, plus STATUS and MTU when offered, and with `mq`
+    # runs, which the device reaches as `mode` says, and the MSI-X table
+    # indexes: reset, ACKNOWLEDGE | DRIVER; virtio_net_required_features,
+    # plus STATUS and MTU when offered, and with `mq`
     # the steering features when the device can steer; FEATURES_OK; pair 0
     # laid over its runs and programmed, each queue signalling its MSI-X
     # index; when steering, pair 1 and the control queue programmed with no
@@ -1274,10 +1284,11 @@ impl VirtioNic
     # pair 0. Every RX buffer of pair 0 is posted; the first kick notifies
     # its RX queue.
     pub fn up(
-        self: @&VirtioNic, r: VirtioRegs, dma: VirtioDma, msix: VirtioMsix, mq: Option<MqDma>
+        self: @&VirtioNic, r: VirtioRegs, dma: VirtioDma, msix: VirtioMsix, mq: Option<MqDma>,
+        mode: DmaMode,
     ) -> Result<VirtioUp, VirtioUpError>
         self.regs = r
-        self.features = negotiate(r, mq.is_some())?
+        self.features = negotiate(r, mq.is_some(), mode)?
         for i in 0..6
             self.mac[i] = rd8(r.device + NET_CFG_MAC + i as u64)
         self.mtu = None
@@ -1565,7 +1576,7 @@ fn rx_l4_csum(raw: [u8], hdr: u32, frame: [u8]) -> bool
 
 # Reset, then negotiate; the steering features too when `steer` and the
 # device can steer what nic.rss asks. Returns the accepted features.
-fn negotiate(r: VirtioRegs, steer: bool) -> Result<u64, VirtioUpError>
+fn negotiate(r: VirtioRegs, steer: bool, mode: DmaMode) -> Result<u64, VirtioUpError>
     wr8(r.common + COMMON_DEVICE_STATUS, 0)
     var polls: u32 = 0
     while status(r) != 0
@@ -1583,7 +1594,7 @@ fn negotiate(r: VirtioRegs, steer: bool) -> Result<u64, VirtioUpError>
     if steer and can_steer(r, offered)
         wanted = wanted | STEERING_FEATURES
     let accepted: u64 = virtio_net_accepted_features(offered, wanted)
-    let required: u64 = VIRTIO_F_VERSION_1 | VIRTIO_F_ACCESS_PLATFORM | VIRTIO_NET_F_MAC
+    let required: u64 = virtio_net_required_features(mode)
     if (accepted & required) != required
         add_status(r, STATUS_FAILED)
         return Err(VirtioUpError.Features)

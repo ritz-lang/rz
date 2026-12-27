@@ -1601,16 +1601,16 @@ Not built: such a boot gives the disk `service-disk=` names to nobody, and
 says so.
 
 EC2 has no IOMMU a guest can use, a legacy BIOS boot has none, and a machine
-may have it switched off. There the kernel gives no NIC to netd and keeps its
-own small network stack (SYSTEM.md section 4). Storage cannot do the same:
-the release and EC2 images must have a disk.
+may have it switched off. There the kernel gives the NIC to netd with trusted
+DMA (`RING1_DRIVER.md` "Trusted DMA"). Storage cannot keep a kernel fallback
+either: the release and EC2 images must have a disk.
 
 **Recommended (ST-D2): without translation, `goliathd` still owns the
-device, with DMA it is trusted to aim.** Today `DrvDmaAlloc` without a
-domain publishes nothing a device can use: the run's address comes back 0
-(`K/syscall/runtime/driver.ritz:512-519`). The trusted mode is a new path
-that returns the run's physical address, and nothing then stops the process
-from writing another address into a queue. That is exactly the trust
+device, with DMA it is trusted to aim.** The trusted mode is built for netd
+(`RING1_DRIVER.md` "Trusted DMA", `K/drivers/dma_trust.ritz`): a device
+recorded `DmaMode.Trusted` gives its IRQ's owner each run's physical
+address, and nothing then stops the process from writing another address
+into a queue. The disk takes it by being probed and recorded that way. That is exactly the trust
 today's in-kernel driver has; the service is no weaker than what it
 replaces, and it keeps the swap, the cache and the mapping. The boot log and
 `/sys/storage/isolation` say `trusted` or `isolated`, and a device is given
