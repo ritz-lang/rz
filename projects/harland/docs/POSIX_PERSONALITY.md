@@ -331,6 +331,8 @@ and `Close(op)` lets go of it.
   another returns an `op` that ends with that one, and whose result is
   `-EBUSY`: start the call again. Every other call on the file waits.
 - The call goes on when the file, `op` or the process is closed or ends.
+- `op` is no file: a `FileStart` on it, of any kind, is `-EBADF`, whether its
+  call is under way or done.
 - At most 64 calls are held at once, 32 of them one process's, each until its
   result is let go of. Past that, or with no memory or fd for it, the call is
   made in place and waits.
