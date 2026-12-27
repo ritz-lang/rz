@@ -4,13 +4,14 @@
 # One /bin/netd links every NIC implementation. The kernel names the kind
 # of the NIC it granted in DriverBoot.kind; netd reads its private copy of
 # the record here, once, and runs its generic loop on VirtioNic, E1000eNic,
-# IgbNic or SimRadio. The record is advisory: DrvMmioMap maps only what the kernel
+# IgbNic, EnaNic or SimRadio. The record is advisory: DrvMmioMap maps only what the kernel
 # recorded, so this check is what keeps netd from driving one kind's
 # registers as the other's.
 
 import driver_abi.boot {
     DriverBoot, DriverWindow, DRIVER_BOOT_MAGIC, NIC_KIND_VIRTIO, NIC_KIND_E1000E, NIC_KIND_IGB,
     NIC_KIND_WIFI_SIM, E1000E_WINDOW_BAR0, E1000E_BAR0_LEN, IGB_WINDOW_BAR0, IGB_BAR0_LEN,
+    NIC_KIND_ENA, ENA_WINDOW_REGS, ENA_WINDOW_LLQ, ENA_REGS_LEN,
 }
 import driver_abi.dma { DmaMode }
 import nic.virtio { BootWindows, BootBad, boot_windows }
@@ -22,6 +23,12 @@ pub enum NicChoice
     E1000e(DriverWindow)             # BAR0, whole
     Igb(DriverWindow)                # the physical function's BAR0, whole
     WifiSim(BootWindows)             # a virtio-net's, driven as the simulated radio
+    Ena(EnaBootWindows)              # BAR0's registers and BAR2's LLQ
+
+# An ENA's two windows (driver_abi.boot ENA_WINDOW_REGS and ENA_WINDOW_LLQ).
+pub struct EnaBootWindows
+    regs: DriverWindow               # BAR0 from its first byte, below its MSI-X table
+    llq: DriverWindow                # BAR2, whole
 
 # Why netd will not drive what the record describes. It exits.
 pub enum BootRefused
@@ -29,7 +36,9 @@ pub enum BootRefused
     Virtio(BootBad)                  # a virtio-net record nic.virtio refuses
     Magic                            # an e1000e or igb record the kernel did not write
     # An e1000e or igb record that is not one window of its kind's cfg_type
-    # from BAR0's first byte, its kind's BAR0 length long.
+    # from BAR0's first byte, its kind's BAR0 length long; an ENA record
+    # that is not one register window and one LLQ window, each from its
+    # BAR's first byte, the register window ENA_REGS_LEN long at least.
     Window
     Dma                              # DriverBoot.dma is no DmaMode
 
@@ -41,6 +50,7 @@ pub fn nic_choice(b: DriverBoot) -> Result<NicChoice, BootRefused>
             Ok(NicChoice.E1000e(bar0_window(b, E1000E_WINDOW_BAR0, E1000E_BAR0_LEN)?))
         NIC_KIND_IGB => Ok(NicChoice.Igb(bar0_window(b, IGB_WINDOW_BAR0, IGB_BAR0_LEN)?))
         NIC_KIND_WIFI_SIM => Ok(NicChoice.WifiSim(virtio_windows(b)?))
+        NIC_KIND_ENA => Ok(NicChoice.Ena(ena_windows(b)?))
         _ => Err(BootRefused.Kind)
 
 # How the NIC's DMA reaches memory, as the record names it.
@@ -63,5 +73,28 @@ fn bar0_window(b: DriverBoot, kind: u8, len: u32) -> Result<DriverWindow, BootRe
         return Err(BootRefused.Window)
     let w: DriverWindow = b.windows[0]
     if w.cfg_type != kind or w.offset != 0 or w.length < len
+        return Err(BootRefused.Window)
+    Ok(w)
+
+# An ENA's register and LLQ windows, in either order.
+fn ena_windows(b: DriverBoot) -> Result<EnaBootWindows, BootRefused>
+    if b.magic != DRIVER_BOOT_MAGIC
+        return Err(BootRefused.Magic)
+    if b.window_count != 2
+        return Err(BootRefused.Window)
+    let regs: DriverWindow = ena_window(b, ENA_WINDOW_REGS, ENA_REGS_LEN)?
+    let llq: DriverWindow = ena_window(b, ENA_WINDOW_LLQ, 1)?
+    Ok(EnaBootWindows { regs: regs, llq: llq })
+
+# The one of `b`'s two windows of cfg_type `kind`: from its BAR's first byte,
+# at least `len` long.
+fn ena_window(b: DriverBoot, kind: u8, len: u32) -> Result<DriverWindow, BootRefused>
+    let first: DriverWindow = b.windows[0]
+    let second: DriverWindow = b.windows[1]
+    let in_first: bool = first.cfg_type == kind
+    if in_first == (second.cfg_type == kind)
+        return Err(BootRefused.Window)
+    let w: DriverWindow = if in_first then first else second
+    if w.offset != 0 or w.length < len
         return Err(BootRefused.Window)
     Ok(w)

@@ -1,0 +1,245 @@
+# drivers/ena/ring1.ritz - the ENA for /bin/netd (docs/ENA.md,
+# docs/RING1_DRIVER.md sections 8-9)
+#
+# netd drives an ENA (nic/src/ena.ritz) as it drives a virtio-net: the
+# kernel keeps PCI, bus mastering, the MSI-X table and, where a unit
+# translates, the NIC's private domain; on a machine without translation
+# (an EC2 instance) netd is trusted with the NIC's DMA (DmaMode.Trusted,
+# RING1_DRIVER.md "Trusted DMA"). This probe resets the function, records
+# BAR0's registers below its MSI-X table (drivers/ena/window.ritz) and BAR2's
+# low-latency queue as netd's two windows, aims MSI-X entries 0-2 at one
+# vector on the BSP and hands net/ring1.ritz the grant. The kernel's own
+# driver (drivers/ena/device.ritz) then never touches the function:
+# netdev_init asks ena_ring1_boot first.
+
+import klog { klog, klog_dec, klog_hex }
+import io { cpu_pause }
+import serial { StrView }
+import ritzlib.option
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import mm.vmm { vmm_map_mmio }
+import drivers.pci {
+    PciDevice, pci_find_ena, pci_dev_sid, pci_dma_requesters, pci_enable_memory,
+    pci_enable_bus_master, pci_disable_bus_master,
+}
+import drivers.msix { MsixInfo, MsixRanges, msix_ranges }
+import drivers.virtio.window { phys_range, vio_window_add, vio_window_find, vio_window_guarded }
+import drivers.iommu.ir { dma_translation_on }
+import drivers.nic {
+    DeviceBus, DeviceGrant, DeviceIrq, DeviceReset, NIC_MSIX_ENTRIES, klog_bdf, nic_ring1_refused,
+    device_private_domain, device_ring1_allowed, nic_msix_bsp,
+}
+import drivers.ena.regs {
+    ENA_REGS_CAPS_OFF, ENA_REGS_CAPS_RESET_TIMEOUT_MASK, ENA_REGS_CAPS_RESET_TIMEOUT_SHIFT,
+    ENA_REGS_DEV_CTL_OFF, ENA_REGS_DEV_CTL_DEV_RESET_MASK, ENA_REGS_DEV_CTL_RESET_REASON_SHIFT,
+    ENA_REGS_DEV_STS_OFF, ENA_REGS_DEV_STS_READY_MASK, ENA_REGS_DEV_STS_RESET_IN_PROGRESS_MASK,
+    ENA_REGS_RESET_NORMAL,
+}
+import drivers.ena.window { ena_regs_window_len }
+import driver_abi.boot { NIC_KIND_ENA, ENA_WINDOW_REGS, ENA_WINDOW_LLQ, ENA_REGS_LEN }
+import driver_abi.dma { DmaMode }
+
+# A register read when no device answers.
+const ENA_READ_FAILED: u32 = 0xFFFFFFFF
+# CAPS.RESET_TIMEOUT counts 100 ms units. A device that names fewer than
+# ENA_RESET_MIN_UNITS gets that many, as the kernel's own driver does.
+const ENA_RESET_UNIT_US: u64 = 100000
+const ENA_RESET_MIN_UNITS: u64 = 10
+# The BAR that holds the low-latency queue's device memory.
+const ENA_LLQ_BAR: i32 = 2
+
+# How the ENA's reset ended (ena_reset).
+pub enum EnaReset
+    Done                             # RESET_IN_PROGRESS rose and fell, then READY
+    Gone                             # DEV_STS read all ones: no device behind BAR0
+    NotStarted                       # RESET_IN_PROGRESS never rose
+    NotFinished                      # ... never fell
+    NotReady                         # READY never rose after it
+
+impl EnaReset
+    # The text of the kernel's log line for how the reset ended.
+    pub fn name(self: EnaReset) -> StrView
+        match self
+            EnaReset.Done => "reset"
+            EnaReset.Gone => "DEV_STS reads all ones"
+            EnaReset.NotStarted => "DEV_STS.RESET_IN_PROGRESS never set"
+            EnaReset.NotFinished => "DEV_STS.RESET_IN_PROGRESS never cleared"
+            EnaReset.NotReady => "DEV_STS.READY never set"
+
+fn rd(regs: u64, off: u32) -> u32
+    volatile_load((regs + off as u64) as *u32)
+
+fn wr(regs: u64, off: u32, v: u32)
+    volatile_store((regs + off as u64) as *u32, v)
+
+# Wait up to `us` for DEV_STS's `mask` bits to read `want`.
+fn sts_reads(regs: u64, mask: u32, want: u32, us: u64) -> bool
+    let deadline: u64 = deadline_after_us(us)
+    while not deadline_passed(deadline)
+        if (rd(regs, ENA_REGS_DEV_STS_OFF) & mask) == want
+            return true
+        cpu_pause()
+    (rd(regs, ENA_REGS_DEV_STS_OFF) & mask) == want
+
+# Reset the ENA whose BAR0 the kernel maps at `regs` (Linux ena_com_dev_reset):
+# DEV_CTL.DEV_RESET with the normal reason, RESET_IN_PROGRESS up, DEV_CTL
+# cleared, RESET_IN_PROGRESS down, READY up, each wait the CAPS reset
+# timeout. Done only when every wait succeeded: the device then holds no
+# queue and does no DMA.
+pub fn ena_reset(regs: u64) -> EnaReset
+    if rd(regs, ENA_REGS_DEV_STS_OFF) == ENA_READ_FAILED
+        return EnaReset.Gone
+    let caps: u32 = rd(regs, ENA_REGS_CAPS_OFF)
+    let field: u32 = (caps & ENA_REGS_CAPS_RESET_TIMEOUT_MASK) >> ENA_REGS_CAPS_RESET_TIMEOUT_SHIFT
+    var units: u64 = field as u64
+    if units < ENA_RESET_MIN_UNITS
+        units = ENA_RESET_MIN_UNITS
+    let us: u64 = units * ENA_RESET_UNIT_US
+    let reason: u32 = (ENA_REGS_RESET_NORMAL as u32) << ENA_REGS_DEV_CTL_RESET_REASON_SHIFT
+    wr(regs, ENA_REGS_DEV_CTL_OFF, ENA_REGS_DEV_CTL_DEV_RESET_MASK | reason)
+    let busy: u32 = ENA_REGS_DEV_STS_RESET_IN_PROGRESS_MASK
+    if not sts_reads(regs, busy, busy, us)
+        wr(regs, ENA_REGS_DEV_CTL_OFF, 0)
+        return EnaReset.NotStarted
+    wr(regs, ENA_REGS_DEV_CTL_OFF, 0)
+    if not sts_reads(regs, busy, 0, us)
+        return EnaReset.NotFinished
+    let ready: u32 = ENA_REGS_DEV_STS_READY_MASK
+    if not sts_reads(regs, ready, ready, us)
+        return EnaReset.NotReady
+    EnaReset.Done
+
+# An ENA was found for the ring-1 driver: netdev_init leaves it alone,
+# whether or not the probe then handed it over (a refused NIC has no owner
+# on that boot).
+var ena_ring1: bool = false
+var ena_ring1_msix: MsixInfo
+
+pub fn ena_ring1_boot() -> bool
+    ena_ring1
+
+# The function's DMA made safe for its owner: isolated in its private domain
+# (its domain, then bus master), or, without translation, reset with bus
+# master off and then turned on for a trusted owner. Its domain (0 when
+# trusted), or None, logged, when it can be neither.
+fn ena_prepare(dev: *PciDevice, regs: u64, mode: DmaMode) -> Option<u32>
+    let dom: u32 = match mode
+        Isolated =>
+            match device_private_domain(dev)
+                Some(d) => d
+                None =>
+                    nic_ring1_refused("the NIC is not isolated")
+                    return None
+        Trusted => 0
+    let reset: EnaReset = ena_reset(regs)
+    match reset
+        EnaReset.Done => pass
+        _ =>
+            klog("[ena] reset: ")
+            klog(reset.name())
+            klog("\n")
+            nic_ring1_refused("the NIC did not reset")
+            return None
+    match mode
+        Isolated =>
+            if not device_ring1_allowed(dev, dom)
+                nic_ring1_refused("translation, remapping or blocked compatibility format is off")
+                return None
+        Trusted => pci_enable_bus_master(dev)
+    Some(dom)
+
+# One window of `len` bytes at `phys`, every byte of it queue registers
+# (BAR0's base and doorbell registers, BAR2's descriptors), that holds no
+# page of the MSI-X table or PBA. Its object id, or None.
+fn ena_window(phys: u64, len: u64, guard: @MsixRanges, sid: u32) -> Option<u64>
+    let queue_regs = phys_range(phys, len)
+    let id: u64 = match vio_window_add(phys, len, 0, guard.table, guard.pba, queue_regs, sid)
+        Some(i) => i
+        None => return None
+    match vio_window_find(id)
+        Some(w) => if vio_window_guarded(w) then None else Some(id)
+        None => None
+
+# The probe: the ENA's grant, or None when there is no ENA, when DMA is not
+# translated and `trust_ok` is false (a crash-export boot: the kernel's own
+# driver keeps it), or when the NIC is refused (logged).
+pub fn ena_ring1_probe(trust_ok: bool) -> Option<DeviceGrant>
+    let dev: *PciDevice = pci_find_ena()
+    if dev == 0 as *PciDevice
+        return None
+    let mode: DmaMode = if dma_translation_on() then DmaMode.Isolated else DmaMode.Trusted
+    if mode == DmaMode.Trusted and not trust_ok
+        klog("[nic-dma] no DMA translation and crash-export: the kernel keeps the ENA\n")
+        return None
+    ena_ring1 = true
+    klog("\n[ena] Probing ")
+    klog_bdf(dev)
+    klog(" for the ring-1 driver\n")
+    pci_disable_bus_master(dev)
+    let bar0: u64 = dev.bar[0]
+    let bar0_len: u64 = dev.bar_size[0]
+    if dev.bar_is_io[0] != 0 or bar0 == 0 or bar0_len < ENA_REGS_LEN as u64
+        return nic_ring1_refused("BAR0 is not the ENA's registers in memory")
+    let llq: u64 = dev.bar[ENA_LLQ_BAR]
+    let llq_len: u64 = dev.bar_size[ENA_LLQ_BAR]
+    if dev.bar_is_io[ENA_LLQ_BAR] != 0 or llq == 0 or llq_len == 0
+        return nic_ring1_refused("BAR2 is not the low-latency queue's memory")
+    pci_enable_memory(dev)
+    let regs: u64 = vmm_map_mmio(bar0, bar0_len)
+    if regs == 0
+        return nic_ring1_refused("BAR0 did not map")
+    let dom: u32 = match ena_prepare(dev, regs, mode)
+        Some(d) => d
+        None => return None
+    let vector: u8 = match nic_msix_bsp(dev, @ena_ring1_msix, "ena", "admin, rx and tx")
+        Some(v) => v
+        None => return nic_ring1_refused("MSI-X is not on at the BSP")
+    let guard: MsixRanges = msix_ranges(dev)
+    let sid: u32 = pci_dev_sid(dev)
+    let regs_len: u64 = ena_regs_window_len(phys_range(bar0, bar0_len), guard.table, guard.pba)
+    if regs_len < ENA_REGS_LEN as u64
+        return nic_ring1_refused("BAR0's registers share a page with its MSI-X table or PBA")
+    let regs_window: u64 = match ena_window(bar0, regs_len, @guard, sid)
+        Some(id) => id
+        None => return nic_ring1_refused("BAR0 could not be recorded as a window")
+    let llq_window: u64 = match ena_window(llq, llq_len, @guard, sid)
+        Some(id) => id
+        None => return nic_ring1_refused("BAR2 could not be recorded as a window")
+    klog("[ena] BAR0 0x")
+    klog_hex(bar0)
+    klog(": ")
+    klog_dec((regs_len / 1024) as i64)
+    klog(" KiB of registers granted, the MSI-X table kept; BAR2 0x")
+    klog_hex(llq)
+    klog(": ")
+    klog_dec((llq_len / 1024) as i64)
+    klog(" KiB of LLQ granted\n")
+    match mode
+        Isolated =>
+            klog("[nic-dma] ring-1 owner allowed: translation on, remapping on, ")
+            klog("compatibility format blocked (read from the unit), NIC isolated; ")
+            klog("the owner is /bin/netd\n")
+        Trusted =>
+            klog("[nic-dma] ring-1 owner trusted: no DMA translation on this machine; ")
+            klog("the owner is /bin/netd and aims the NIC's DMA at physical addresses\n")
+    var grant: DeviceGrant = DeviceGrant {
+        kind: NIC_KIND_ENA,
+        pci_device: dev.device_id,
+        vector: vector,
+        requesters: pci_dma_requesters(dev),
+        dom: dom,
+        dma: mode,
+        bus: DeviceBus.Pci(dev),
+        reset: DeviceReset.Ena(regs),
+        irq: DeviceIrq.Msix(ena_ring1_msix.table_virt, NIC_MSIX_ENTRIES as u32),
+        msix: @ena_ring1_msix,
+        window_count: 2,
+        window_ids: [0, 0, 0, 0, 0, 0, 0, 0],
+        window_types: [0, 0, 0, 0, 0, 0, 0, 0],
+        vf_count: 0
+    }
+    grant.window_ids[0] = regs_window
+    grant.window_types[0] = ENA_WINDOW_REGS
+    grant.window_ids[1] = llq_window
+    grant.window_types[1] = ENA_WINDOW_LLQ
+    Some(grant)

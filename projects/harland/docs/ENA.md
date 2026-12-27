@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Ticket | AGAST #6243 (F9, under the fast-path epic #6181; decision IH-D6 in `NETWORK_FASTPATH.md`) |
-| Status | The driver and its host tests landed (`nic/src/ena.ritz`, the device's records in `ena_admin.ritz` and `ena_io.ritz`, `nic/test/test_ena.ritz`). The EC2 run waits for harland booting on EC2 (B4) |
+| Status | The driver and its host tests landed (`nic/src/ena.ritz`, the device's records in `ena_admin.ritz` and `ena_io.ritz`, `nic/test/test_ena.ritz`), and netd runs it ("Owner" below). QEMU has no ENA: only an EC2 boot runs it on the device |
 | Depends on | F1, the `Queue` and `NicControl` traits in `projects/harland/nic/src/nic.ritz` |
 | Hardware | ENA (1d0f:ec20 and kin) on any Nitro instance; a `.metal` instance for tier 3 |
 
@@ -75,6 +75,32 @@ for `IrqOn.RxAndTx`.
 Not done: offloads, RSS and more than one queue pair, interrupt moderation,
 the readless register-read mode, and a reset on a keep-alive timeout.
 
+## Owner
+
+netd owns the ENA as it owns a virtio-net (`RING1_DRIVER.md` sections 8-9).
+`net_ring1_prepare` probes it last, after a virtio-net, an e1000e and an igb
+(`kernel/src/drivers/ena/ring1.ritz` `ena_ring1_probe`): bus master off, its
+reset read back, then its private DMA domain where a unit translates, or,
+without translation (every EC2 instance), bus master on for a trusted owner
+(`RING1_DRIVER.md` "Trusted DMA"). MSI-X entries 0-2 go to one vector on the
+BSP; the queue pair interrupts on entry 1, the boot record's RX entry.
+
+netd gets two windows (`driver_abi.boot`): `ENA_WINDOW_REGS`, BAR0 from its
+first byte up to the first page of its MSI-X table or PBA, which the kernel
+keeps (`kernel/src/drivers/ena/window.ritz`), and `ENA_WINDOW_LLQ`, BAR2
+whole. `DrvMmioMap` maps both uncached: the LLQ is not write-combined yet,
+which costs TX speed, not correctness. netd matches `NIC_KIND_ENA` once
+(`system/src/nicboot.ritz`), allocates the eight runs and runs its loop on
+`EnaNic`. It never frees a run while it holds the device: a trusted run goes
+only after the reset at its exit.
+
+The kernel's own driver (`kernel/src/drivers/ena/device.ritz`) runs only when
+the probe did not find the function for netd: on an untranslated
+`crash-export` boot, whose panic path sends the crash ring. One owner a boot.
+When netd dies, quiesce resets the ENA (`ena_reset`) and, if the reset does
+not read back, quarantines its runs and turns a trusted ENA's bus mastering
+off.
+
 ## Tests
 
 `nic/test/test_ena.ritz` runs the driver over a model of the device:
@@ -85,5 +111,10 @@ complete them), RX (fill the next posted buffer) and the AENQ. Every
 bring-up error is reached, each admin step held silent, refused and
 answered with the wrong id, and both rings run past three phase laps.
 
-On EC2, after B4: DHCP and `rperf` over an ENA function, then two apps on
-two ENIs reachable at once.
+`test/test_ena_window.ritz` holds the register window's bound,
+`system/test/test_nicboot.ritz` the record netd accepts, and
+`ritz0/tests/test_harland_ena_ring1.py` the probe's order and the one-owner
+rule. No QEMU boot reaches the device.
+
+On EC2: `ssh indium@<ip> uname -a` over netd's ENA (R6's launch check), then
+DHCP and `rperf`, then two apps on two ENIs reachable at once.
