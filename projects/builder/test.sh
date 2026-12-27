@@ -64,7 +64,7 @@ done
 ROOT="$(git -C "$(dirname "${BASH_SOURCE[0]}")" rev-parse --show-toplevel)"
 commit="$(git -C "$ROOT" rev-parse --verify "$rev^{commit}")"
 LLVM_MAJOR=21   # CI's CLANG_VERSION (.github/workflows/main.yml)
-BUDGET_MIB=430  # unpacked; README.md, "Size"
+BUDGET_MIB=450  # unpacked; README.md, "Size"
 
 fails=0
 ok()  { echo "ok   - $1"; }

@@ -639,9 +639,10 @@ plus this directory:
 | `/rz`: rz, Python modules, Ritz sources, ritz1 (2.5 MB) | 9.6 MB |
 | git (`collect_git.sh`), the `openssl` CLI and `ca-certificates`, added later | ~20 MB: git, `git-http-backend` and `git-remote-http` 8.5 MB, curl's closure ~10 MB, openssl and the CA bundle ~2 MB |
 
-**Budget: 430 MiB unpacked**. The image had grown to 396 MiB by the time
-git joined it (AGAST #6361) and is about 416 MiB with it, so 430 leaves
-about 3%. `test.sh` prints the measurement and fails above the budget. The budget is on the unpacked size measured inside the image
+**Budget: 450 MiB unpacked**. The image was 422 MiB at 774e8600012d and is
+432 MiB at e176a93f6292: the Ritz sources, `ritz1` and producers in `/rz` grew
+by about 7 MiB, and `git-daemon` (AGAST #7275) added about 2 MiB. 450 leaves
+about 4%. `test.sh` prints the measurement and fails above the budget. The budget is on the unpacked size measured inside the image
 because `docker image inspect`'s `.Size` is the compressed size under the
 containerd image store and the unpacked size under overlay2, so it means
 different things on different hosts.
