@@ -15,6 +15,7 @@ import ritzlib.fd {
 import ritzlib.fs { unlink }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.harland.abi { Syscall }
+import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -35,6 +36,8 @@ const STARTED: i64 = 0x1_0000_0000
 const CALL_BYTES: i64 = 262144
 const CALLS_MAX: i64 = 32
 const HERE: i64 = -1
+# Step 9's rounds.
+const ORDER_ROUNDS: i64 = 5
 
 enum Kind: i64
     Read = 0
@@ -436,6 +439,52 @@ fn refuses_calls_on(raw: i64, buf: i64) -> bool
             return false
     true
 
+# What one call came to: whether FileStart answered it under way, its
+# result, and the time from the call to its result.
+struct Timed
+    going: bool
+    result: i64
+    us: i64
+
+# A write or sync of `file` at its position, waited for.
+fn timed_start(file: @Fd, kind: Kind, bytes: [u8]) -> Timed
+    let asked: Instant = Instant.now()
+    let started: Start = start(file, kind, bytes, HERE)
+    let going: bool = is_going(@started)
+    let result: i64 = finish(started, bytes.to(0))
+    Timed { going: going, result: result, us: asked.elapsed().as_micros() }
+
+# 9: FileStart answers before the pool's thread starts the call, so one that
+# needs no disk comes back under way too: a short write, a sync of the bytes
+# it left dirty and a sync with nothing left to flush, in every round. The
+# mean time each takes to its result is printed.
+fn answers_before_the_thread() -> i32
+    var file: Fd = match open_new(PATH, 0)
+        Some(f) => f
+        None => return fail(9, "open")
+    var bytes: [512]u8
+    var write_us: i64 = 0
+    var flush_us: i64 = 0
+    var clean_us: i64 = 0
+    for round in 0..ORDER_ROUNDS
+        fill(@bytes, round)
+        let wrote: Timed = timed_start(@file, Kind.Write, @bytes)
+        let flushed: Timed = timed_start(@file, Kind.Sync, @bytes)
+        let clean: Timed = timed_start(@file, Kind.Sync, @bytes)
+        if not (wrote.going and flushed.going and clean.going)
+            return fail(9, "a call was made before FileStart answered")
+        if wrote.result != bytes.len or flushed.result != 0 or clean.result != 0
+            return fail(9, "a call's result")
+        write_us += wrote.us
+        flush_us += flushed.us
+        clean_us += clean.us
+    file.close()
+    let w: i64 = write_us / ORDER_ROUNDS
+    let f: i64 = flush_us / ORDER_ROUNDS
+    let c: i64 = clean_us / ORDER_ROUNDS
+    print("[file_start_test] write {w} us, sync {f} us, sync of nothing {c} us\n")
+    0
+
 # This program run as `mode`: its exit code.
 fn run_child(mode: StrView) -> i32
     let args: [2]StrView = [SELF, mode]
@@ -463,6 +512,8 @@ fn run_steps() -> i32
         step = leaves_no_calls()
     if step == 0
         step = refuses_arguments()
+    if step == 0
+        step = answers_before_the_thread()
     step
 
 pub fn main(args: Span<StrView>) -> i32

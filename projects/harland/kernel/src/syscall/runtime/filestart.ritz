@@ -8,15 +8,12 @@ import cap.types { CAP_TYPE_NAMESPACE, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
 import fs.file_op { FileOpKind }
 import fs.seek { Whence }
 import fs.syscall {
-    OpAsk, fs_op_is_done, fs_op_result, fs_op_start, is_fs_fd, is_op_fd, sys_close, sys_fsync,
-    sys_lseek
+    OpAsk, fs_op_start, is_fs_fd, is_op_fd, sys_fsync, sys_lseek
 }
 import mm.uptr { uptr_check_read, uptr_check_write }
 import mm.userlease { user_lease_release }
-import proc.sched { sched_yield }
-import proc.table { BLOCK_POOL, proc_lend }
+import proc.table { BLOCK_POOL, proc_wake }
 import ritzlib.option { Option }
-import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr }
 import syscall.errno { Errno, errno_rc }
 import syscall.runtime.file { sys_read_now_handler, sys_write_now_handler }
@@ -38,8 +35,8 @@ import syscall.runtime.process { current_pid }
 #
 # The bytes of a write are the caller's again when this returns, and those of
 # a read come with its result. The call goes on whatever becomes of the
-# caller, the file's fd or the new one. A call that needs no disk is made
-# here, and one there is no memory or fd to start is too, and waits.
+# caller, the file's fd or the new one. A read the fd's own copy answers is
+# made here, and so is a call there is no memory or fd to start, which waits.
 pub fn sys_file_start_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let fd: i32 = (rdi & 0xFFFF_FFFF) as i32
     # First: the read path below would answer an op's fd with its result.
@@ -79,38 +76,16 @@ pub fn sys_file_start_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         None => return file_in_place(fd, kind, rsi, count, at)
     # Nothing of the caller's is held while others run.
     user_lease_release()
-    # The thread runs first: a call the disk is not needed for is done when it
-    # gives the CPU back.
-    if proc_lend(BLOCK_POOL)
-        sched_yield()
-    if not fs_op_is_done(op_fd)
-        return FILE_STARTED | op_fd as i64
-    let result: i64 = finished_now(fd, op_fd, kind, buf, at)
-    # The file was at another call: the new fd says so, as it does later on.
-    if result == Errno.Busy as i64
-        return FILE_STARTED | op_fd as i64
-    let _closed: i64 = sys_close(op_fd)
-    result
+    # Woken, not lent the CPU: the caller has its answer before the thread,
+    # which runs on this CPU, the BSP, starts the call.
+    proc_wake(BLOCK_POOL)
+    FILE_STARTED | op_fd as i64
 
 # file_start's result has this bit when the call is under way.
 const FILE_STARTED: i64 = 0x1_0000_0000
 
 fn at_of(at: i64) -> Option<u64>
     if at < 0 then None else Some(at as u64)
-
-# The result of a call that was done before file_start returned. When a
-# read's buffer went away meanwhile the read is undone: Fault.
-fn finished_now(fd: i32, op_fd: i32, kind: FileOpKind, buf: [u8], at: i64) -> i64
-    if kind != FileOpKind.Read
-        return rax_of(fs_op_result(op_fd, buf.to(0)))
-    let n: i64 = match fs_op_result(op_fd, buf.to(0))
-        Ok(got) => got
-        Err(e) => return e as i64
-    if n > 0 and uptr_check_write(buf.as_ptr(), n as u64) != 0
-        if at < 0
-            let _ = sys_lseek(fd, -n, Whence.Cur as i32)
-        return Errno.Fault as i64
-    rax_of(fs_op_result(op_fd, buf.to(n)))
 
 # The same call made here, by the caller. A stream is never waited for.
 fn file_in_place(fd: i32, kind: FileOpKind, buf: u64, count: i64, at: i64) -> i64
@@ -135,9 +110,3 @@ fn in_place_here(fd: i32, kind: FileOpKind, buf: u64, count: i64) -> i64
     if kind == FileOpKind.Read
         return sys_read_now_handler(fd as u64, buf, count as u64, 0)
     sys_write_now_handler(fd as u64, buf, count as u64, 0)
-
-# A count-or-Errno as the handler's rax: the count, or -errno.
-fn rax_of(r: Result<i64, Errno>) -> i64
-    match r
-        Ok(n) => n
-        Err(e) => e as i64

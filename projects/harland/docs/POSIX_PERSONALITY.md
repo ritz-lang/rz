@@ -173,13 +173,13 @@ and a file's `read`, `write` and `fsync` do not wait for the disk:
   ring (`libvm.hyring`: input, room or a timer, on 16 slots), gives the vCPU
   to another task, and runs the call again once the wait is over. A blocking
   write keeps the count it has written across those runs.
-- a call on a host file uses `FileStart` (§5.1). One the disk holds up comes
-  back as an fd that has input once the call is done: lxk posts a wait for
-  it on the ring and runs the call again then, for its result. The ring slot
-  owns that fd and lxk closes it when the slot is over, also when the task
-  was killed meanwhile. The bytes travel in kernel memory, so nothing of the
-  guest's is touched while the disk is at work, and lxk copies a read's out
-  when its task runs again.
+- a call on a host file uses `FileStart` (§5.1). One the pool's thread
+  makes comes back as an fd that has input once the call is done: lxk posts
+  a wait for it on the ring and runs the call again then, for its result.
+  The ring slot owns that fd and lxk closes it when the slot is over, also
+  when the task was killed meanwhile. The bytes travel in kernel memory, so
+  nothing of the guest's is touched while the disk is at work, and lxk
+  copies a read's out when its task runs again.
 - one task at a time has a call under way on an open host file. The others,
   and a `close`, `dup2`, `lseek` or `ftruncate` of it, wait for their turn.
   A call's runs of 64 KiB follow each other with nothing of the same open
@@ -320,9 +320,11 @@ never waits for input: a pipe, a pty or the console with none is `-EAGAIN`.
 
 `FileStart(fd | kind << 32, buf, len, at)` reads (kind 0), writes (1) or syncs
 (2) a file without waiting for the disk. `at` is where in the file, or -1 for
-its position, which the call then moves. A call that is done at once returns
-its count, as `Read` and `Write` do. Any other returns `1 << 32 | op`: `op` is
-a new fd, readable for `Poll` and `ShmWait` once the call is done. Then
+its position, which the call then moves. A call made in place, a read the
+open file's own copy answers or one on a stream, returns its count, as `Read`
+and `Write` do. Any other goes to the pool's thread and returns `1 << 32 | op`
+as soon as it is queued, before the thread starts it: `op` is a new fd,
+readable for `Poll` and `ShmWait` once the call is done. Then
 `ReadNow(op, buf, len)` gives the result and a read's bytes (`-EAGAIN` before),
 and `Close(op)` lets go of it.
 
