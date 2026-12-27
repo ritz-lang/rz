@@ -351,12 +351,13 @@ SMP_FS_OK = "[smp-user] fs OK: cpu 3 lstat forwarded 0, read forwarded 0, close 
 SMP_POOL_OK = ("[smp-user] pool fs OK: cpu 3 lstat forwarded 2 of 8, read forwarded 1 of 5,"
                " fstat forwarded 1 of 5, close forwarded 0\n")
 SMP_LOCK_OK = "[smp-user] home lock OK: an open file's copy wiped\n"
+SMP_LOCK_LATER_OK = "[smp-user] owed home lock OK: made at the pool's thread's turn\n"
 # A thread pinned to the isolated cpu 1 took no tick and no interrupt in 10 s,
 # while two sharing cpu 3 preempted each other (docs/NETWORK_FASTPATH.md F5).
 ISOLATED_OK = ("[isolated-core] OK: cpu 1 max gap 40 us, 0 long; shared cpu 3 max gap 10050 us,"
                " 998 long; cpu 1 ticks 0\n")
 ISOLATED_SKIP = "[isolated-core] skipped: no started AP is isolated\n"
-SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_COUNTERS_OK + SMP_WAKE_OK + SMP_CPUTIME_OK + SMP_CLOCK_OK + SMP_DISPLAY_OK + SMP_FS_OK + SMP_POOL_OK + SMP_LOCK_OK + ISOLATED_OK
+SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_COUNTERS_OK + SMP_WAKE_OK + SMP_CPUTIME_OK + SMP_CLOCK_OK + SMP_DISPLAY_OK + SMP_FS_OK + SMP_POOL_OK + SMP_LOCK_OK + SMP_LOCK_LATER_OK + ISOLATED_OK
 PREEMPT_OK = TIMER_OK + BUSY_OK + SCHED_OK
 # The native ESP carries \\harland\\klog-dump, so the kernel dumps its crash
 # ring before init: the dump must be exactly the kernel's serial output up to
@@ -953,10 +954,11 @@ def test_a_spinning_ap_must_read_busy_and_a_quiet_one_idle(tree, line, verdict):
         (SMP_POOL_OK, SMP_POOL_OK.replace("read forwarded 1", "read forwarded 5"),
          "no pool fs verdict for cpu 3"),
         (SMP_LOCK_OK, "", "no home lock verdict"),
+        (SMP_LOCK_LATER_OK, "", "no owed home lock verdict"),
     ],
     ids=["clock-silent", "clock-realtime-local",
          "display-silent", "display-another-cpu", "fs-silent", "fs-another-cpu",
-         "pool-silent", "pool-reads-forwarded", "lock-silent"],
+         "pool-silent", "pool-reads-forwarded", "lock-silent", "lock-later-silent"],
 )
 def test_an_ap_clock_and_fs_verdict_is_required(tree, ok, line, verdict):
     """The smp-user boot's AP-local ClockGettime and file calls: monotonic

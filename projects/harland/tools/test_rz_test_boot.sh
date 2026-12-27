@@ -17,8 +17,9 @@
 # projects/indium/rz_test_native.list, the packages whose tests pass on
 # Harland (projects/indium/docs/ROOM_HOST.md, "The native-passing set"): one
 # package a line, `PACKAGE SECS`, SECS the boot's timeout; `#` starts a
-# comment. --plan checks LIST and prints `PACKAGE SECS` a line, booting
-# nothing.
+# comment. Then it makes the --ends boot too, its row `ends-check`, so the
+# gate that runs --set holds rz test's limit and end. --plan checks LIST and
+# prints `PACKAGE SECS` a line, booting nothing.
 #
 # --ends boots once with `-- run=/test/rz_end_check PACKAGE` on the
 # work tree's projects/rz/testdata/fixtures/harland-spin, whose one test file
@@ -151,7 +152,7 @@ work_tree_need_goliath2
 for name in rz ritz1 rllvm rld; do
     [ -f "$INITRAMFS_BIN/$name.elf" ] || { echo "FAIL: not in the packaged image: /bin/$name"; exit 1; }
 done
-if [ "$MODE" = ends ]; then
+if [ "$MODE" = ends ] || [ "$MODE" = set ]; then
     ls "$INITRAMFS_TEST"/rz_end_check* >/dev/null 2>&1 \
         || { echo "FAIL: not in the packaged image: /test/rz_end_check"; exit 1; }
 fi
@@ -186,6 +187,12 @@ done
 # lays the disks out; device 0 is the ESP the firmware boots. Packed once;
 # each boot writes to a copy of its own.
 work_tree_disk "$WORK/src/src.tar" "$WORK/data.pristine.img" 1G || exit 1
+
+# ends_boot LOG: the --ends boot, its serial log in LOG; 0 when it passed.
+ends_boot() {
+    boot_one "rz_end_check" "$(accel_timeout "${BOOT_TIMEOUT:-600}")" "$1" \
+        /test/rz_end_check "$WORK_TREE/$ENDS_FIXTURE"
+}
 
 # boot_one LABEL TIMEOUT LOG PROGRAM [ARGS...]: one boot in which init runs
 # PROGRAM ARGS..., its serial log in LOG. Prints the guest's output and the
@@ -254,8 +261,7 @@ boot_one() {
 }
 
 if [ "$MODE" = ends ]; then
-    boot_one "rz_end_check" "$(accel_timeout "${BOOT_TIMEOUT:-600}")" "$WORK/rz_test.log" \
-        /test/rz_end_check "$WORK_TREE/$ENDS_FIXTURE" || exit 1
+    ends_boot "$WORK/rz_test.log" || exit 1
     echo "PASS: the guest's rz test ends a spinning test at its limit and when rz is killed ($ACCEL)"
     exit 0
 fi
@@ -276,13 +282,16 @@ for i in "${!PACKAGES[@]}"; do
         /bin/rz test "$WORK_TREE/$pkg" || { verdict=FAIL; failed=$((failed + 1)); }
     printf '%s\t%s\t%s\n' "$pkg" "$verdict" "$WALL" >> "$WORK/rz_test.tsv"
 done
+verdict=PASS
+ends_boot "$WORK/rz_test.ends-check.log" || { verdict=FAIL; failed=$((failed + 1)); }
+printf '%s\t%s\t%s\n' ends-check "$verdict" "$WALL" >> "$WORK/rz_test.tsv"
 echo "----- rz test on Harland, ${#PACKAGES[@]} package(s) ($ACCEL) -----"
 while IFS=$'\t' read -r pkg verdict wall; do
     echo "$verdict $pkg ${wall}s"
 done < "$WORK/rz_test.tsv"
 if [ "$failed" -ne 0 ]; then
-    echo "FAIL: $failed of ${#PACKAGES[@]} package(s) failed rz test on Harland"
+    echo "FAIL: $failed of ${#PACKAGES[@]} package(s) and the ends check failed rz test on Harland"
     exit 1
 fi
-echo "PASS: the guest's rz test passed in all ${#PACKAGES[@]} package(s) ($ACCEL)"
+echo "PASS: the guest's rz test passed in all ${#PACKAGES[@]} package(s) and ended a spinning test ($ACCEL)"
 exit 0

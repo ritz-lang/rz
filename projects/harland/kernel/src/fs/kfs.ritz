@@ -798,7 +798,8 @@ pub fn kfs_work_due() -> bool
     storage_work_due() or staged_commit_due()
 
 # What the pools have due, a turn of their thread (fs/pool_thread.ritz):
-# the root pool's commit; then the storage pool's open group's commit, the
+# the root pool's commit; then the storage pool's owed homes lock
+# (kfs_homes_lock_later), its open group's commit, the
 # next scrub step (Persist.scrub_later) and a step of sealing an open
 # home's records again (Persist.reseal_later). The pool reports a step that
 # fails; one the deep stack turned away stays due.
@@ -807,6 +808,7 @@ pub fn kfs_work()
         staged_commit()
     if not storage_work_due()
         return
+    pay_owed_homes_lock()
     kfs_group_commit()
     let _ = g_kfs_persist.scrub_later()
     let _ = g_kfs_persist.reseal_later()
@@ -1475,12 +1477,33 @@ pub fn kfs_home_unlock(home: StrView, key: [u8]) -> Result<(), Errno>
     Ok(())
 
 # Lock every home whose key no session holds any more (fs/home_keys.ritz).
+# It may sleep, at the save gate and on the disk.
 pub fn kfs_homes_lock()
     if not kfs_has_storage()
         return
     let locked: Result<i64, Errno> = match pool_of(Tree.Persist)
         Ok(p) => p.lock_homes(home_keys_is_loaded)
         Err(e) => Err(e)
+    log_homes_locked(locked)
+
+# kfs_homes_lock, made by the pool's thread (kfs_work) at its next turn: for
+# a caller that wiped a key where nothing may sleep, a process's exit past
+# its zombie state. Takes nothing and never waits.
+pub fn kfs_homes_lock_later()
+    if kfs_has_storage()
+        g_kfs_persist.owe_homes_lock()
+
+# The pool's thread's kfs_homes_lock, if one is owed. Again from the gate
+# leaves it owed for the next turn, unlogged.
+fn pay_owed_homes_lock()
+    match g_kfs_persist.lock_owed_homes(home_keys_is_loaded)
+        Ok(n) => log_homes_locked(Ok(n))
+        Err(e) =>
+            if e != Errno.Again
+                log_homes_locked(Err(e))
+
+# "kfs: N home(s) locked", or why they could not be.
+fn log_homes_locked(locked: Result<i64, Errno>)
     match locked
         Ok(n) =>
             if n > 0

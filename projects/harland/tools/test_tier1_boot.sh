@@ -1220,7 +1220,10 @@ tlb_owner_unmap() {
 # and one Fstat after another process wrote to it: "[smp-user] pool fs OK: cpu K
 # lstat forwarded 2 of 8, read forwarded 1 of 5, fstat forwarded 1 of 5,
 # close forwarded 0". Locking a home zeroes the copy an open fd holds of a
-# file in it: "[smp-user] home lock OK: an open file's copy wiped".
+# file in it: "[smp-user] home lock OK: an open file's copy wiped". A
+# homes lock owed where nothing may sleep (a tied group's end on the exit
+# path) locks nothing at once and is made at the pool's thread's turn:
+# "[smp-user] owed home lock OK: made at the pool's thread's turn".
 # With three CPUs or more the boot isolates cpu ISOLATE_CPU, and a thread
 # pinned there must have taken no timer tick and no interrupt in 10 s, while
 # two sharing the last AP preempted each other: "[isolated-core] OK: cpu 1 max gap
@@ -1298,6 +1301,11 @@ smp_user() {
     if ! grep -aqF "[smp-user] home lock OK: an open file's copy wiped" "$WORK/$1.log"; then
         smp_user_lines "$1" | head -8
         echo "FAIL ($1): no home lock verdict"
+        return 1
+    fi
+    if ! grep -aqE "\[smp-user\] owed home lock OK: made at the pool's thread's turn" "$WORK/$1.log"; then
+        smp_user_lines "$1" | head -8
+        echo "FAIL ($1): no owed home lock verdict"
         return 1
     fi
     if [ -n "$ISOLATE_WORD" ]; then

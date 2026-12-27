@@ -302,6 +302,9 @@ pub struct Persist
     stepping: Option<*SystemJob>    # what change_system hands its body on the `deep` stack
     dev: *BlockDevice           # the device the volume is on, to open it again
     reopen_due: bool            # a commit failed: open the volume again first
+    # A home key was wiped where nothing may sleep (owe_homes_lock): the
+    # pool's thread locks the homes no key is left for.
+    homes_lock_owed: bool
     gate: SaveGate
     pending: bool               # a change is published but not yet committed
     saved_at: Option<u64>       # when the last save ended, Ok or not
@@ -472,6 +475,7 @@ pub fn persist_new(vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate, clock:
         stepping: None,
         dev: dev,
         reopen_due: false,
+        homes_lock_owed: false,
         gate: gate,
         pending: false,
         saved_at: None,
@@ -1113,6 +1117,33 @@ impl Persist
             return Ok(0)
         self.gate.enter()?
         defer self.gate.leave()
+        self.lock_homes_held(held)
+
+    # Have the pool's thread lock the homes no key is left for (lock_homes),
+    # for a caller that has wiped a key and may not sleep: a process's exit
+    # past its zombie state. Sets a flag and nothing else, so it never waits
+    # for the gate or the disk.
+    pub fn owe_homes_lock(self: @&Persist)
+        self.homes_lock_owed = true
+
+    # Whether a lock_homes is owed (owe_homes_lock) and not yet made.
+    pub fn homes_lock_owed(self: @Persist) -> bool
+        self.homes_lock_owed
+
+    # The owed lock_homes, if one is: what the pool's thread calls. How many
+    # were locked, 0 with none owed. The flag clears under the gate, before
+    # `held` is asked, so a key wiped meanwhile owes the next turn's. Again
+    # when the gate turns the thread away; the lock stays owed.
+    pub fn lock_owed_homes(self: @&Persist, held: fn(home: StrView) -> bool) -> Result<i64, Errno>
+        if not self.homes_lock_owed or self.vol == 0 as *KernelVolume
+            return Ok(0)
+        self.gate.enter()?
+        defer self.gate.leave()
+        self.homes_lock_owed = false
+        self.lock_homes_held(held)
+
+    # lock_homes, for a caller holding the gate.
+    fn lock_homes_held(self: @&Persist, held: fn(home: StrView) -> bool) -> Result<i64, Errno>
         let vol: *KernelVolume = self.vol
         let names: Vec<String> = vol.v.loaded()
         var locked: i64 = 0
@@ -1223,16 +1254,16 @@ impl Persist
                 elapsed(clock(), at) >= window_ns
             None => true
 
-    # Whether the pool's thread has something to do: an owed commit whose
-    # window has passed, or a scrub or reseal step due. False while the gate
-    # is held: its holder is served first. Reads a few words and takes
-    # nothing, so the timer interrupt may ask; a word it catches half
-    # written costs one needless or late wake, since the thread checks again
-    # under the gate and the next tick asks again.
+    # Whether the pool's thread has something to do: an owed homes lock, an
+    # owed commit whose window has passed, or a scrub or reseal step due.
+    # False while the gate is held: its holder is served first. Reads a few
+    # words and takes nothing, so the timer interrupt may ask; a word it
+    # catches half written costs one needless or late wake, since the thread
+    # checks again under the gate and the next tick asks again.
     pub fn work_due(self: @Persist, window_ns: u64) -> bool
         if self.vol == 0 as *KernelVolume or self.gate.held
             return false
-        if self.commit_due(window_ns)
+        if self.homes_lock_owed or self.commit_due(window_ns)
             return true
         let clock: fn() -> u64 = self.clock
         self.scrub_due() or self.reseal_pace.is_due(clock())

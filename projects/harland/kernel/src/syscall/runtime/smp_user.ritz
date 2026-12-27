@@ -135,8 +135,9 @@ import ritzlib.string { String, string_with_cap }
 import syscall.runtime.process { process_spawn_image_on, process_spawn_image_ns, process_spawn_program_on, process_wait }
 import fs.kfs {
     kfs_get, kfs_write, kfs_unlink, kfs_has_storage, kfs_persist_write, kfs_held_bytes,
-    kfs_home_unlock, kfs_homes_lock, kfs_pool_open, kfs_pool_close, kfs_pool_hold,
-    kfs_held_read, kfs_held_free, kfs_pool_kept, kfs_pool_keep, kfs_pool_names
+    kfs_home_unlock, kfs_homes_lock, kfs_homes_lock_later, kfs_pool_open, kfs_pool_close,
+    kfs_pool_hold, kfs_held_read, kfs_held_free, kfs_pool_kept, kfs_pool_keep, kfs_pool_names,
+    kfs_work, kfs_work_due
 }
 import fs.held_file { HeldFile }
 import fs.route { Tree }
@@ -1104,6 +1105,37 @@ fn home_lock() -> bool
         klog("[smp-user] home lock OK: an open file's copy wiped\n")
     wiped
 
+# Whether LOCK_FILE opens: its home is unlocked.
+fn lock_file_opens() -> bool
+    match kfs_pool_open(LOCK_FILE)
+        Ok(h) =>
+            let _ = kfs_pool_close(Tree.Persist, h)
+            true
+        Err(_) => false
+
+# A homes lock owed where nothing may sleep (kfs_homes_lock_later, a tied
+# group's end on the exit path) locks nothing at once, wakes the pool's
+# thread, and is made at its turn (kfs_work). The boot tests run before the
+# thread starts, so the test takes the turn itself.
+fn home_lock_later() -> bool
+    if not kfs_has_storage()
+        return true
+    var key: [32]u8
+    for i in 0..32
+        key[i] = i as u8
+    if kfs_home_unlock(LOCK_HOME, @key).is_err()
+        return fail("the owed lock's home did not open")
+    kfs_homes_lock_later()
+    if not lock_file_opens()
+        return fail("owing a homes lock locked the home at once")
+    if not kfs_work_due()
+        return fail("an owed homes lock did not wake the pool's thread")
+    kfs_work()
+    if lock_file_opens()
+        return fail("an owed homes lock was not made at the pool's thread's turn")
+    klog("[smp-user] owed home lock OK: made at the pool's thread's turn\n")
+    true
+
 # The smp-user boot test, as pid 1 on its own kernel stack.
 pub fn smp_user_selftest() -> bool
     klog("\nTesting user processes on APs...\n")
@@ -1123,7 +1155,8 @@ pub fn smp_user_selftest() -> bool
         ok = single_cpu()
     else
         ok = clock_local(ap) and display_local(ap) and fs_local(ap) and pool_local(ap) and
-            home_lock() and concurrent(ap) and cross_wake(ap) and cpu_time(ap)
+            home_lock() and home_lock_later() and concurrent(ap) and cross_wake(ap) and
+            cpu_time(ap)
     smp_active = false
     ok
 

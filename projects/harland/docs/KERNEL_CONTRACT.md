@@ -576,7 +576,10 @@ exited and been collected too.
   SYS_KILL, a fault, Ctrl-C, the end of its job), as SYS_GROUP_KILL would
   end it, nested groups and jobs included, but with nobody waiting: its
   processes are marked to exit (137) as the creator exits, and once none is
-  left alive the kernel frees the group. `ritzlib.command`'s
+  left alive the kernel frees the group. A home key held for a job inside
+  it is wiped as the group ends; the home locks a moment later, when the
+  storage pool's thread next runs, since the group ends on an exit path
+  that may not wait for the disk. `ritzlib.command`'s
   `Command.own_tree` asks for it, so a tool run for someone else never
   outlives whoever ran it. A group may not take the last
   64 of the 256 slots, so a burst of groups never stops a login or a

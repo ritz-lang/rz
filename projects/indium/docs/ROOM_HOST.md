@@ -627,7 +627,9 @@ given. `projects/indium/rz_test_native.list` is the same list, and CI
 proves it on every train: `harland/tools/test_rz_test_boot.sh --set` boots
 the dev box once per package, each with a fresh work tree, and every
 `rz test` must exit 0 (main.yml, "Boot the dev box and run rz test on each
-package of the native-passing set"). `projects/indium/test/test_rz_test_native.py`
+package of the native-passing set"). One more boot, the ends check, has
+`rz test` end a test that spins at `RITZ_TEST_TIMEOUT` and when `rz` is
+killed under it. `projects/indium/test/test_rz_test_native.py`
 keeps this table, the list and the workflow naming one set.
 
 Measured 2026-12-26 on huburght, KVM, `-smp 4 -m 2G`, three boots at
