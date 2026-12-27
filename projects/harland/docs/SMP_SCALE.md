@@ -1,0 +1,331 @@
+# Harland SMP at scale: no special CPU
+
+Status: direction agreed (Aaron, 2026-12-27). It replaces the BSP-owner
+model of [SMP_USER.md](SMP_USER.md) section 2 for everything except what
+that document still records as history. Where the two disagree, this one
+wins, and SMP_USER.md is amended when each phase lands.
+
+Related: milestone #6520 (build throughput), the storage milestone #7143
+([STORAGE_SERVICE.md](STORAGE_SERVICE.md)), [SYSTEM.md](SYSTEM.md).
+
+## 1. The problem, measured
+
+On a 16-CPU KVM guest running six Adele agents (kernel
+1.0.0-dev+e1a01832119c, with #7037's batch class), the build load was
+about 45 compilers (`ritz1`, `rllvm`, `rld`) from five concurrent `rz test`
+and gate runs. Each `rz` runs at the default `-j` of the CPU count.
+
+| CPU | busy (5-10 s samples) | busy since boot | forwards/s |
+|---|---|---|---|
+| 0 (BSP) | 89-91% | 57% | serves them |
+| 1 | ~31% | | ~1,100 |
+| 2-15 | 1-7% | 3-9% | up to ~100 |
+
+The compilers are class `batch` with their home on an AP, yet
+`/sys/proc/<pid>/cpu` reads 0: they spend their time on the BSP, inside
+forwarded system calls. A compile makes about 1,000-1,600 system calls,
+roughly a third of them forwarded, for 0.1-0.2 s of CPU time. Each forward
+costs two IPIs, two switches and two CR3 loads, about 13 us
+(STORAGE_SERVICE.md section 1.3), and while it waits, the AP has nothing
+else to run. The result is fifteen idle CPUs queued behind one.
+
+#6520 removed the worst individual causes: Lstat probes, the record cache,
+pool reads on an AP, shared ELF pages and the batch class. The shape of the
+problem remains, because it is the design.
+
+## 2. Why the BSP-owner model was chosen
+
+SMP_USER.md (#4874, 2026-11-27) put user processes on the APs with these
+aims:
+
+- **Latency isolation, not throughput.** The driver was netd on a dedicated
+  core. A few pinned services needed their own CPU; nobody expected
+  dozens of compilers.
+- **Keep the single-CPU reasoning.** Every structure that had been safe
+  "because there is one CPU" stayed safe by staying on one CPU: the kernel
+  heap, the process table, channels, pipes, ptys, shm, cap grants, the
+  `/home` pool and block device, and RAM-tree writes. No locks had to be
+  designed.
+- **Deadlock freedom by construction.** Only the BSP waits for another
+  CPU's answer, so no cycle of waits can form.
+- **Small numbers.** `MAX_PROCS` was 8, so a mailbox of MAX_PROCS+2 slots
+  could never fill.
+
+That was the right first step, and it is the wrong destination. The
+assumptions no longer hold:
+
+- `MAX_PROCS` is 512 (proc/table.ritz:93) but `MBOX_SLOTS` is 64
+  (sync/mbox.ritz:130). The "never full" argument is void, and
+  `[mbox] full` has been seen.
+- The heap belongs to the BSP and has no lock (mm/heap.ritz), so **any
+  system call that allocates must forward.** This one rule causes most of
+  the forwards.
+- The workload is now many build processes per agent across many agents,
+  which is a throughput load and the reverse of the workload the model
+  was designed for.
+- New work inherits the model: ST8's Clean, Evict, Revoke and reclaim
+  (STORAGE_SERVICE.md section 4.2, rule 3) were written to run on the boot
+  CPU.
+
+## 3. Principles
+
+1. **No special CPU.** After boot, the BSP is a CPU like the others. Any
+   work that can run only on CPU 0 is a bug against this document, except
+   for a short list of device interrupts until they are routed to other
+   CPUs.
+2. **Every object has an owner or a lock.** An object is owned by one CPU
+   (per-CPU data, found without a lock), or it is a leaf-locked object any
+   CPU may touch (one lock, held briefly, never while waiting), or it is
+   read-mostly and published with epoch-based reclamation. "It lives on the
+   BSP" stops being an answer.
+3. **A system call runs where its caller is.** Forwarding becomes the
+   exception, used when the caller needs state another CPU owns, and the
+   request goes to that owner, which is not always CPU 0.
+4. **Waiting is allowed anywhere, under one rule** (section 4.4).
+5. **Bounded non-preemptible work.** No kernel path holds a CPU for longer
+   than a fixed budget without a point where it can switch.
+6. **Measured, then ratcheted.** Each phase lands with a number, and CI
+   keeps the number from going back (section 4.9).
+
+## 4. The pillars
+
+### 4.1 Per-CPU kernel heap (the keystone)
+
+Today there is one first-fit arena (`g_arena`) plus `g_large` VRanges for
+blocks of 128 KiB and up, in a 512 GiB window at PML4[258]. It is owned by
+the BSP; `heap_lend` and `heap_note_use` cover narrow AP uses.
+
+The replacement is **not** a fixed carve-out of RAM per CPU. Memory stays
+global and elastic, and only the fast path is per CPU:
+
+- **Pages:** the physical memory manager already keeps per-CPU frame
+  caches (SMP_USER.md "Per-CPU frame caches") and stays the one source of
+  pages.
+- **Size classes:** small allocations (up to 32 KiB, for example) come
+  from per-CPU slabs for each class: a CPU's current slab plus a magazine
+  of free objects, in the style of SLUB and mimalloc. Allocating from the
+  CPU's own slab takes no lock and no atomic. An empty magazine takes a
+  partial slab from the class's shared depot (one lock) or new pages from
+  the PMM.
+- **Frees from another CPU** push the object onto its slab's remote-free
+  list with one atomic. The owner takes the whole list the next time it
+  allocates from that slab. A free never waits.
+- **Large blocks** (from 128 KiB) take pages directly, as now. They are
+  mapped in the window and freed by any CPU under the VRange lock.
+- **Return:** fully empty slabs above a per-CPU high-water mark go back to
+  the PMM, so a burst on one CPU does not pin memory there for good.
+- **Address tells owner:** the 512 GiB window is split into per-CPU
+  sub-windows (8 GiB each for 64 CPUs), so a free finds the owning CPU
+  and slab from the pointer alone, with no header lookup.
+- **Userspace too:** ritzlib's malloc takes its slabs from the kernel heap
+  on the kernel side, and its user-side allocator gets the same per-thread
+  shape when threads exist (section 4.8).
+
+When this lands, "it allocates" stops being a reason to forward. Every
+row of the `SYS_LOCAL` allowlist (syscall/runtime/entry.ritz ~370-419)
+gets reviewed again, and most calls that were forwarded only to reach the
+heap become local.
+
+#### How much memory the kernel needs
+
+On this guest `/sys/mem` reports heap_used at 486 MiB out of 10 GiB. The
+kernel's own structures are small. For each process: a kernel stack, page
+tables, the fd table, the cap table and the SIMD area, from tens of KiB up
+to about 100 KiB. For each CPU: run queue, mailbox, frame cache and
+magazines, a few hundred KiB. A thousand processes come to roughly 100 MiB.
+Linux's slab use is typically tens to hundreds of MB, most of it dentry and
+inode caches.
+
+Most of the 486 MiB is file data kept in the heap: RAM-tree blobs (/tmp,
+/run, /etc, /boot), held copies of pool files (up to 4 MiB each), goliath
+caches and the node arena. That data belongs in memory objects and the page
+cache (ST8 and ST9 of #7143), which take frames from the PMM and give them
+back under pressure. It does not belong in the kernel heap. A measurement
+card splits heap_used by use so this can be confirmed.
+
+### 4.2 Pipes, ptys and channels as objects any CPU may touch
+
+Today they are BSP rows (`MAX_CHANNELS` = 256). The new rule:
+
+- A **pipe** is a ring with a leaf lock: a writer and a reader on
+  different CPUs each take the lock briefly and wake the other through the
+  atomic wakes of SMP_USER.md section 4. Single-producer,
+  single-consumer pipes get a lock-free SPSC fast path.
+- A **pty** follows the same rule. Line discipline runs under the pty's
+  lock, on the writer's CPU.
+- **Channels** are slab-allocated objects, found through the caller's cap
+  table, with leaf locks. The fixed tables and their limits go away; the
+  limit becomes memory and a per-process quota.
+- **shm** regions are refcounted objects. Mapping one is an address-space
+  change on the mapper's own CPU, and unmapping uses owner-side unmap
+  (SMP_USER.md section 3).
+
+### 4.3 Process lifecycle off the BSP
+
+- **Pids** come from per-CPU ranges, refilled in batches from a global
+  counter, so allocating one takes no lock.
+- **Proc slots** are sharded: the table becomes a slab of proc objects,
+  and a pid-to-proc map (radix, read under epoch) replaces the scan.
+- **Spawn** runs on the CPU chosen for the child's home: it loads the
+  image (shared ELF pages, #7041), builds the address space and links the
+  child to its parent with one atomic publish. The parent's CPU forwards
+  to the child's home only when they differ, and SPAWN_BATCH (#6524)
+  spreads a batch across homes.
+- **Exit and teardown** run on the process's home: unmapping, freeing
+  frames into that CPU's cache and closing fds (each close goes to the
+  object's lock, never to CPU 0).
+- **Wait** parks the parent on its own CPU and is woken through the atomic
+  wakes. Reaping takes the child's lock, not the BSP.
+
+### 4.4 A general cross-CPU wait rule
+
+This replaces "only the BSP waits":
+
+> A CPU may wait for another CPU's answer only in a loop that, on every
+> turn, serves every **non-blocking** request kind addressed to it (unmap,
+> protect, flush, cap insert and revoke, wake, steal), and holds no lock.
+> A request handler never waits.
+
+The deadlock argument: handlers never wait, and every waiting CPU keeps
+running handlers, so every request is answered in bounded time, whatever
+cycle the waiters form. The host model in test_smp_proto.ritz is extended
+with N waiting CPUs that send requests to each other, and must pass every
+interleaving before any kernel code relies on the rule.
+
+Mailbox sizing changes with it. The MAX_PROCS+2 bound is replaced by
+credit: each sender holds at most K outstanding requests per destination,
+so a mailbox of `K × CPUs` slots cannot fill. A full mailbox is then a bug
+that panics with the sender's name, not a silent retry.
+
+Under this rule ST8's rounds (rule 3) run on the CPU of whoever asks: the
+pager for Clean, the reclaimer for reclaim (one per NUMA node or CPU group),
+and the revoker for Revoke. The object's lock and its round marker
+serialize two rounds on one object.
+
+### 4.5 Storage that scales out
+
+goliathd is one process with one thread serving every pool
+(STORAGE_SERVICE.md section 3.1). Cached reads already avoid it through
+memory objects. Opens, metadata, writes and commits all go through it.
+Three possible shapes, to be decided:
+
+- **(a) Sharded by dataset:** one goliathd instance per dataset (each
+  agent's `/home/<agent>` its own dataset), with the pool's space map and
+  commit ordering coordinated by a pool owner.
+- **(b) Pool owner plus workers:** one service, N worker processes on
+  different CPUs; metadata trees locked per dataset; commits batched by
+  the owner.
+- **(c) Both:** workers first, then shards when one pool owner saturates.
+
+The RAM tree (/tmp, /run, /etc) moves to epoch-based reclamation: lookups
+take no lock on any CPU, writers take a per-directory lock, and freed
+nodes wait for a grace period. Its file data moves to memory objects
+(section 4.1).
+
+### 4.6 Per-CPU run queues, work stealing and migration
+
+Pinning (SMP_USER.md decision 1) becomes a preference:
+
+- Each CPU has its own run queue with the classes of #7037 (interactive,
+  normal, batch).
+- An idle CPU steals batch work from the busiest queue. A batch process
+  migrates by changing its home; with per-process SIMD state (#5617) and
+  no per-CPU kernel state in a parked process, that costs one atomic and a
+  cold cache.
+- Interactive and pinned processes (netd, Prism) never migrate without
+  being asked.
+- Spawn placement stays least-loaded (#5941) but counts queued batch work,
+  not only process count.
+
+### 4.7 Bounded non-preemptible work
+
+The kernel is not preemptible, so long paths stall a CPU: exec copies,
+teardown of a large address space, a goliath commit or check, hashing a
+128 KiB record (about 9.5 ms under TCG, #7311). Each is cut into chunks of
+at most a fixed budget (100 us on hardware) with a switch point between
+chunks. A per-CPU `/sys` counter records the longest non-preemptible
+stretch and its call site, and the ratchet (section 4.9) holds it.
+
+### 4.8 Threads: later, and ready for them
+
+Kernel threads mean several execution contexts sharing one address space,
+cap table and fd table, running on several CPUs at once. Supporting them
+requires:
+
+- **Shared tables become concurrent.** The fd, cap and mm tables can no
+  longer be owned by "the CPU the process is on", so they need locks or
+  epoch reads. This is the same work as sections 4.2 and 4.3, which is
+  why the decision belongs here.
+- **User-space TLB shootdown** on munmap and mprotect to every CPU running
+  a thread of the process (today only kernel-half shootdowns exist).
+- **Per-thread state:** kernel stack, registers, SIMD area (per process
+  today) and FS base for TLS.
+- **Futexes:** a wait/wake on a user address, hashed to a kernel queue.
+- **Semantics:** exit of a thread versus the process, kill, wait, exec
+  from a threaded process, signals or their Harland equivalent.
+- **The scheduler unit becomes the thread.**
+- **ritzlib:** a thread API, Mutex, Condvar, atomics, TLS, a thread-aware
+  malloc.
+- **The language:** Ritz needs data-race rules (what may cross a thread,
+  what may be shared) before threads are safe to hand out.
+
+The alternative is today's model: helper processes plus shm and channels.
+It gives isolation and crash containment for the price of explicit shared
+arenas. The lx personality already runs Linux threads on its vCPUs and
+does not need kernel threads.
+
+**Decision (Aaron, 2026-12-27):** async and helper processes for now;
+threads later, and not necessarily shaped like Linux's. Phases 1-3 keep
+them cheap to add by building the shapes below now, each with one
+instance per process:
+
+- **Split the execution context out of the process now.** Kernel stack,
+  registers, SIMD area, FS base, home CPU, run-queue link and wait state
+  live in a context struct that the process points to. The scheduler
+  runs contexts. Today each process has exactly one (#7449).
+- **The fd, cap and mm tables are refcounted objects the process points
+  to**, not rows inside it, so a second context shares them by holding
+  the pointer (#7447, #7449).
+- **Owner-side unmap targets a set of CPUs**, the CPUs the address space
+  is live on, rather than one owner (SMP_USER.md section 3).
+- **Tables are read under epochs**, so a read never needs the owner's
+  CPU.
+
+The likely shape when threads come is one kernel context per CPU, with
+the async runtime multiplexing tasks on each (thread per core), rather
+than one kernel thread per task.
+
+### 4.9 The scaling ratchet (CI)
+
+A boot test on 16 CPUs runs a fixed `-j 16` build and asserts:
+
+- **CPU 0 share:** CPU 0's busy time is at most `1/N + 10%` of the total
+  (starting at today's value and tightened each phase until it reaches
+  that).
+- **Throughput curve:** the same build at 1, 2, 4, 8 and 16 CPUs. The
+  speedup at 16 must not go below the last recorded value.
+- **Longest non-preemptible stretch** under its budget.
+- **Forwards per system call** for the build, falling each phase.
+
+The numbers are stored in the repository and a regression fails the gate.
+
+## 5. Phases, in order of CPU 0 demand removed
+
+| Phase | Work | Removes |
+|---|---|---|
+| 0 | Measure: forwards per system call during a build, heap_used split by use | (guides the rest) |
+| 1 | Per-CPU heap (4.1); review SYS_LOCAL again | most forwards: anything that allocates |
+| 2 | Pipes, ptys, channels, shm as objects (4.2); mailbox credit (4.4) | IPC and tty forwards; the `[mbox] full` class |
+| 3 | Process lifecycle off the BSP (4.3) | spawn, exit and wait storms of a build |
+| 4 | General wait rule (4.4); ST8 rule 3 off the boot CPU | storage rounds, cap grants |
+| 5 | Storage sharding (4.5), RAM tree epochs | open, metadata and commit queues |
+| 6 | Run queues and stealing (4.6) | idle APs beside busy ones |
+| 7 | Bounded work (4.7) | latency spikes (Prism's frame pace) |
+| 8 | Threads, later (4.8) | |
+
+The ratchet (4.9) lands with phase 0, so every later phase moves a number
+CI checks.
+
+Interim mitigation while the phases land: cap build parallelism per agent
+(`rz -j 2`, `[build] max_jobs = 2` or `RITZ_BUILD_JOBS`), stagger gates, and
+build in /tmp.
