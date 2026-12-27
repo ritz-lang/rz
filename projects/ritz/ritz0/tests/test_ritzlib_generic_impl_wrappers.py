@@ -240,6 +240,38 @@ GLOBAL_SHAPES = {
 }
 
 
+# A local bound, un-annotated, to a field whose type is a generic instance
+# (`let reg = cmd.reg` of an `Option<i32>` field).  ritz1 left the local
+# untracked, so `reg.unwrap_or(..)` / `v.get(..)` / `r.unwrap_or(..)`
+# specialised at every Option / Vec / Result instance in the program, and
+# refused the move-only ones.
+FIELDS = """\
+import ritzlib.result
+
+struct Cmd
+    count: i64
+    reg: Option<i32>
+    items: Vec<i32>
+    res: Result<i32, i32>
+
+fn reg_of(cmd: Cmd) -> i32
+    let reg = cmd.reg
+    return reg.unwrap_or(0)
+
+"""
+
+FIELD_SHAPES = {
+    "field_of_local": ("""\
+    let rm: Result<Res, i32> = Err(1)
+    let n = reg_of(Cmd { count: 0, reg: Some(3), items: mk(), res: Ok(0) })
+    let c = Cmd { count: 0, reg: None, items: mk(), res: Ok(4) }
+    let v = c.items
+    let r = c.res
+    return n + v.get(0) + r.unwrap_or(0) + 5
+""", 17),
+}
+
+
 def _shape_program(body: str, prelude: str = "") -> str:
     return (MOVE_ONLY + prelude + "pub fn main() -> i32\n"
             "    var mo: Vec<Res> = vec_new<Res>()\n"
@@ -283,6 +315,8 @@ ROWS = ([Row(f"receiver[{name}]", COMPILERS, Run(_shape_program(body), code))
          for name, (body, code) in SHAPES.items()]
         + [Row(f"receiver[{name}]", COMPILERS, Run(_shape_program(body, GLOBALS), code))
            for name, (body, code) in GLOBAL_SHAPES.items()]
+        + [Row(f"receiver[{name}]", COMPILERS, Run(_shape_program(body, FIELDS), code))
+           for name, (body, code) in FIELD_SHAPES.items()]
         + [Row("every_method", COMPILERS, Run(EVERY_METHOD, EVERY_METHOD_EXIT))])
 
 
