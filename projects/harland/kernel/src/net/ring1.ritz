@@ -2,19 +2,20 @@
 # PR 8, docs/RING2_NET.md "Drivers inside netd (D9)", docs/E1000E.md "Kernel
 # side", ring plan T29)
 #
-# On every boot with a ring NIC and a translated DMA domain the NIC's
-# queues belong to /bin/netd, a CPL-3 process the kernel spawns that runs
-# the NIC's driver as a library beside the network stack (D9), and
-# virtio_net_init never runs (D7: the boot picks the owner, not a marker
-# file). The ring NIC is one per boot: a virtio-net, else an e1000e
-# (drivers/nic.ritz), and DriverBoot names its kind so netd runs that
-# driver. An untranslated boot keeps virtio_net_init and spawns nothing
-# (it has no e1000e driver at all).
+# On every boot with a ring NIC the NIC's queues belong to /bin/netd, a
+# CPL-3 process the kernel spawns that runs the NIC's driver as a library
+# beside the network stack (D9), and virtio_net_init never runs (D7: the
+# boot picks the owner, not a marker file). The ring NIC is one per boot: a
+# virtio-net, else an e1000e (drivers/nic.ritz), and DriverBoot names its
+# kind so netd runs that driver. Its DMA is isolated in a private domain
+# where a unit translates and trusted where none does (DriverBoot.dma,
+# docs/RING1_DRIVER.md "Trusted DMA"); only an untranslated crash-export
+# boot keeps virtio_net_init (NicWords.kernel_keeps).
 # kernel_main runs steps 1-4 before postinit_diagnostics and run_init,
 # whether or not \harland\net-selftest is set:
 #
 #   1. net_ring1_prepare: the probe (virtio_net_ring1_probe, else
-#      e1000e_ring1_probe: the NIC isolated in its private domain, MSI-X
+#      e1000e_ring1_probe: the NIC isolated in its private domain or trusted, MSI-X
 #      entries 0-2 on one vector at the BSP, its windows recorded), the
 #      device's row and IRQ object (drv_device_record), then
 #      process_create_init. Pid 1
@@ -117,7 +118,9 @@ import drivers.virtio.net { virtio_net_ring1_probe }
 import drivers.e1000e { e1000e_ring1_probe }
 import drivers.igb { IgbVfRecord, igb_ring1_probe, igb_vf }
 import syscall.stack { kstack_top }
-import boot_abi.handoff { HARLAND_BOOT_FLAG_NIC_MSI, HARLAND_BOOT_FLAG_WIFI_SIM }
+import boot_abi.handoff {
+    HARLAND_BOOT_FLAG_NIC_MSI, HARLAND_BOOT_FLAG_WIFI_SIM, HARLAND_BOOT_FLAG_CRASH_EXPORT,
+}
 import driver_abi.boot { netd_poll_us, DriverBoot, DRV_RING_BASE, NIC_KIND_E1000E, NIC_KIND_IGB, NIC_KIND_VIRTIO, NIC_KIND_WIFI_SIM }
 import driver_abi.boot { ServiceBoot, service_boot_at, HandedExchanges }
 
@@ -160,12 +163,17 @@ var ring1_spin: bool = false
 pub struct NicWords
     msi: bool                    # nic-msi: plain MSI for an e1000e
     wifi_sim: bool               # wifi-sim: a virtio-net is the simulated radio's wire
+    # crash-export: the panic path sends the crash ring, which only a NIC
+    # the kernel owns can do, so a NIC netd could have only trusted stays
+    # the kernel's.
+    kernel_keeps: bool
 
 # Those words in `flags`, the boot options' HARLAND_BOOT_FLAG_* bits.
 pub fn nic_words(flags: u32) -> NicWords
     NicWords {
         msi: (flags & HARLAND_BOOT_FLAG_NIC_MSI) != 0,
         wifi_sim: (flags & HARLAND_BOOT_FLAG_WIFI_SIM) != 0,
+        kernel_keeps: (flags & HARLAND_BOOT_FLAG_CRASH_EXPORT) != 0,
     }
 
 # The ring NIC's row in the devices' table, None on a boot that handed no
@@ -189,7 +197,7 @@ pub fn net_ring1_boot(tail: fn(), words: NicWords)
 # Step 1. True when the NIC goes to the ring-1 driver: it is in the
 # devices' table and pid 1 exists (process_create_init).
 fn net_ring1_prepare(words: NicWords) -> bool
-    let probed: Option<DeviceGrant> = match virtio_net_ring1_probe()
+    let probed: Option<DeviceGrant> = match virtio_net_ring1_probe(not words.kernel_keeps)
         Some(g) => Some(g)
         None =>
             match e1000e_ring1_probe(words.msi)

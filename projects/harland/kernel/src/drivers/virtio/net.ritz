@@ -36,7 +36,11 @@ import io { memory_barrier, read_barrier, interrupts_enabled, cpu_pause }
 import ritzlib.option
 import ritzlib.span
 import drivers.irq_wait { irq_wait_vector }
-import drivers.pci { PciDevice, pci_find_virtio, pci_dev_sid, pci_dma_requesters, VIRTIO_DEVICE_NET }
+import drivers.pci {
+    PciDevice, pci_find_virtio, pci_dev_sid, pci_dma_requesters, pci_enable_bus_master,
+    VIRTIO_DEVICE_NET,
+}
+import driver_abi.dma { DmaMode }
 import drivers.nic { DeviceGrant, DeviceReset, DeviceIrq, NIC_MSIX_ENTRIES, NIC_PROBE_LEN, klog_bdf, nic_ring1_refused, device_private_domain, nic_faults_drain, nic_fault_seen, device_ring1_allowed, nic_msix_bsp }
 import driver_abi.boot { NIC_KIND_VIRTIO }
 import mm.vmm { phys_to_virt }
@@ -394,6 +398,38 @@ fn virtio_net_isolate(pci_dev: *PciDevice, vdev: *VirtioDevice) -> bool
     vio_add_status(vdev, VIRTIO_STATUS_DRIVER)
     return true
 
+# The NIC with no DMA translation on this machine, for a trusted owner
+# (DmaMode.Trusted): reset, ACKNOWLEDGE | DRIVER, then bus master, so
+# nothing it held from before the reset is aimed anywhere. False when the
+# reset never reads back.
+fn virtio_net_trust(pci_dev: *PciDevice, vdev: *VirtioDevice) -> bool
+    if vio_get_status(vdev) != 0 and not virtio_net_reset_done(vdev)
+        return false
+    vio_add_status(vdev, VIRTIO_STATUS_ACKNOWLEDGE)
+    vio_add_status(vdev, VIRTIO_STATUS_DRIVER)
+    pci_enable_bus_master(pci_dev)
+    true
+
+# The NIC isolated for its owner, or trusted on a machine without
+# translation; false (logged) when it can be neither.
+fn virtio_net_prepare(pci_dev: *PciDevice, vdev: *VirtioDevice, mode: DmaMode) -> bool
+    match mode
+        Isolated =>
+            if not virtio_net_isolate(pci_dev, vdev)
+                vio_add_status(vdev, VIRTIO_STATUS_FAILED)
+                nic_ring1_refused("the NIC is not isolated")
+                return false
+            if not net_ring1_allowed()
+                nic_ring1_refused("translation, remapping or blocked compatibility format is off")
+                return false
+            true
+        Trusted =>
+            if not virtio_net_trust(pci_dev, vdev)
+                vio_add_status(vdev, VIRTIO_STATUS_FAILED)
+                nic_ring1_refused("the NIC's reset never read back")
+                return false
+            true
+
 # Could a ring-1 driver own the NIC (drivers/nic.ritz device_ring1_allowed)?
 pub fn net_ring1_allowed() -> bool
     device_ring1_allowed(virtio_net.pci_dev, virtio_net_dom)
@@ -577,29 +613,35 @@ fn virtio_net_fail(vdev: *VirtioDevice, why: StrView) -> i32
 # The ring-1 owner's probe (docs/RING1_DRIVER.md sections 8-9)
 # ============================================================================
 #
-# On a boot that translates DMA the NIC's owner is /bin/netd (D9:
-# the driver is a library in it), never virtio_net_init (D7: the boot
-# chooses, not a marker file). The kernel
+# The NIC's owner is /bin/netd (D9: the driver is a library in it), never
+# virtio_net_init (D7: the boot chooses, not a marker file). The kernel
 # keeps PCI, bus mastering, the MSI-X table and the private domain: this
 # probe finds the device, isolates it (virtio_net_isolate: its domain, then
-# bus master, then the fault probe), records its capability windows and
+# bus master, then the fault probe) or, on a machine without translation,
+# trusts its owner (virtio_net_trust: DmaMode.Trusted, docs/RING1_DRIVER.md
+# "Trusted DMA"), records its capability windows and
 # points MSI-X table entries 0-2 (config, RX, TX) at one vector on the BSP.
 # It allocates no virtqueue for the device to use and never sets
 # DRIVER_OK: the driver does, after its own reset. net/ring1.ritz records
 # the device and spawns the driver from what this returns.
 
-# A virtio-net was found on a translating boot: its owner is the ring-1
-# driver, so netdev_init leaves it alone, whether or not the probe below
-# then handed it over (a refused NIC has no owner on that boot).
+# A virtio-net was found for the ring-1 driver: netdev_init leaves it
+# alone, whether or not the probe below then handed it over (a refused NIC
+# has no owner on that boot).
 var virtio_net_ring1: bool = false
 pub fn virtio_net_ring1_boot() -> bool
     virtio_net_ring1
 
 # The probe (above): the NIC's grant, or None when there is no virtio-net,
-# DMA is not translated (virtio_net_init owns it), or the NIC is refused.
-pub fn virtio_net_ring1_probe() -> Option<DeviceGrant>
+# when DMA is not translated and `trust_ok` is false (virtio_net_init owns
+# it), or when the NIC is refused.
+pub fn virtio_net_ring1_probe(trust_ok: bool) -> Option<DeviceGrant>
     let pci_dev: *PciDevice = pci_find_virtio(VIRTIO_DEVICE_NET)
-    if pci_dev == 0 as *PciDevice or not dma_translation_on()
+    if pci_dev == 0 as *PciDevice
+        return None
+    let mode: DmaMode = if dma_translation_on() then DmaMode.Isolated else DmaMode.Trusted
+    if mode == DmaMode.Trusted and not trust_ok
+        klog("[nic-dma] no DMA translation and crash-export: the kernel keeps the NIC\n")
         return None
     virtio_net_ring1 = true
     klog("\n[virtio-net] Probing device at ")
@@ -617,17 +659,19 @@ pub fn virtio_net_ring1_probe() -> Option<DeviceGrant>
     if (*vdev).transport != VIO_TRANSPORT_MMIO
         return nic_ring1_refused("a legacy-only virtio-net, and /bin/netd drives the modern transport")
     klog("[virtio-net] Transport: modern (MMIO)\n")
-    if not virtio_net_isolate(pci_dev, vdev)
-        vio_add_status(vdev, VIRTIO_STATUS_FAILED)
-        return nic_ring1_refused("the NIC is not isolated")
-    if not net_ring1_allowed()
-        return nic_ring1_refused("translation, remapping or blocked compatibility format is off")
+    if not virtio_net_prepare(pci_dev, vdev, mode)
+        return None
     let vector: u8 = match nic_msix_bsp(pci_dev, @virtio_net_msix, "virtio-net", "config, rx and tx")
         Some(v) => v
         None => return nic_ring1_refused("MSI-X is not on at the BSP")
     vio_note_msix_on(vdev)
-    klog("[nic-dma] ring-1 owner allowed: translation on, remapping on, compatibility format blocked (read from the unit), NIC isolated; the owner is /bin/netd\n")
-    var grant: DeviceGrant = DeviceGrant { kind: NIC_KIND_VIRTIO, pci_device: (*pci_dev).device_id, vector: vector, requesters: pci_dma_requesters(pci_dev), dom: virtio_net_dom, reset: DeviceReset.Virtio(vio_status_va(vdev)), irq: DeviceIrq.Msix(virtio_net_msix.table_virt, NIC_MSIX_ENTRIES as u32), msix: @virtio_net_msix, window_count: (*vdev).window_count, window_ids: [0, 0, 0, 0, 0, 0, 0, 0], window_types: [0, 0, 0, 0, 0, 0, 0, 0], vf_count: 0 }
+    match mode
+        Isolated =>
+            klog("[nic-dma] ring-1 owner allowed: translation on, remapping on, compatibility format blocked (read from the unit), NIC isolated; the owner is /bin/netd\n")
+        Trusted =>
+            klog("[nic-dma] ring-1 owner trusted: no DMA translation on this machine; ")
+            klog("the owner is /bin/netd and aims the NIC's DMA at physical addresses\n")
+    var grant: DeviceGrant = DeviceGrant { kind: NIC_KIND_VIRTIO, pci_device: (*pci_dev).device_id, vector: vector, requesters: pci_dma_requesters(pci_dev), dom: virtio_net_dom, dma: mode, reset: DeviceReset.Virtio(vio_status_va(vdev)), irq: DeviceIrq.Msix(virtio_net_msix.table_virt, NIC_MSIX_ENTRIES as u32), msix: @virtio_net_msix, window_count: (*vdev).window_count, window_ids: [0, 0, 0, 0, 0, 0, 0, 0], window_types: [0, 0, 0, 0, 0, 0, 0, 0], vf_count: 0 }
     for i in 0..8
         grant.window_ids[i] = (*vdev).window_ids[i]
         grant.window_types[i] = (*vdev).window_types[i]

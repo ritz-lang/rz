@@ -58,10 +58,7 @@
 #   - "[virtio-blk] Device 0 caches writes; flushes them on request" and
 #     "[virtio-blk] flush: ok": the disk's write-back cache is negotiated
 #     and a flush request completes;
-#   - on the pc run (the in-kernel owner), "[msix] virtio-net rx waits: W,
-#     halted: H" has W > 0 and H > 0: the DHCP window slept on the NIC's RX
-#     vector between polls instead of spinning a fixed delay;
-#     the vtd run's owner parks instead (below);
+#   - every run's owner, /bin/netd, parks in DrvIrqWait (below);
 #   - the kernel took no exception, and init's Tier-1 suite still reports
 #     ALL TESTS PASSED with the NIC and NVMe attached;
 #   - on every boot, vmm_free_pml4's lazy-CR3 assert ("[vmm] vmm_free_pml4:
@@ -70,8 +67,15 @@
 #
 # It boots twice, with the same devices and the same checks
 # (docs/RING1_DRIVER.md "DMA domain", PR 5b):
-#   - "pc": the pc machine, no IOMMU. PCI stays on port I/O ("[pci] no
-#     MCFG: segment 0 only, port I/O"), and DMA is not translated;
+#   - "pc": the pc machine, no IOMMU, as an EC2 instance has none. PCI
+#     stays on port I/O ("[pci] no MCFG: segment 0 only, port I/O"), DMA is
+#     not translated, and /bin/netd owns the NIC with trusted DMA
+#     (RING1_DRIVER.md "Trusted DMA": "[nic-dma] ring-1 owner trusted"):
+#     netd negotiates no ACCESS_PLATFORM ("[virtio-net] DMA trusted"), every
+#     DrvDmaAlloc run is at its physical address ("[nic-dma] DrvDmaAlloc:
+#     pid P, N page(s) trusted at phys 0xA") and the first frame lands in
+#     one; netd parks, takes the seat and answers the busy-BSP window as
+#     on the translating boots;
 #   - "vtd", the translating boot: q35 with kernel-irqchip=split and
 #     -device intel-iommu,intremap=on,eim=on, the NIC with iommu_platform=on so
 #     QEMU puts its DMA behind the IOMMU. The kernel turns interrupt
@@ -90,8 +94,7 @@
 #     SID", and the unit's record for it), a received frame lands in a
 #     granted IOVA of domain D above every RAM address ("device DMA"), and
 #     net_ring1_allowed holds ("ring-1 owner allowed ... the owner is
-#     /bin/netd"). The pc run must give the NIC no domain and refuse a
-#     ring-1 owner.
+#     /bin/netd"). The pc run must give the NIC no domain.
 #   - "amdvi", the AMD machine: the vtd machine with
 #     -device amd-iommu,intremap=on,xtsup=on,dma-remap=on instead. AMD-Vi
 #     remaps interrupts ("Interrupt remapping: AMD-Vi on"), turns its event
@@ -128,7 +131,7 @@
 # the kernel spawns nothing; it tries one DHCPRELEASE and hands the seat to
 # the netd it spawned at step 2 ("[net] seat -> netd pid P", the same P as
 # the "[net-ring1]" line); netd runs DHCP itself and logs "[netd]
-# configured A" after that line. The pc run spawns no netd.
+# configured A" after that line.
 # Before that, netd on a dedicated AP (docs/SMP_USER.md
 # section 5, RING2_NET.md "Polling on a dedicated core"): at -smp 4 the
 # kernel spawns netd held, grants it the NIC, aims the NIC's MSI-X entries
@@ -144,7 +147,6 @@
 # BSP-aimed interrupt) can. The e1000e boot runs the same checks, and so
 # do the e1000e-msi boots, their one MSI message re-aimed at
 # netd's AP through its IRTE ("[msix] NIC MSI aimed at cpu 3").
-# The pc run keeps the in-kernel driver and every check it had.
 #
 # Then the ring-3 networking acceptance (M2.10; docs/
 # RING2_NET.md "Ring-3 tools"): a third boot, "vtd-shell", is the same
@@ -288,8 +290,7 @@ printf '%s\n' "-- mode=shell services-log=console" > "$WORK/esp-shell/harland/cm
 # other boot script leaves it out, so a misbehaving NIC can't keep rzsh from
 # starting there; here the NIC coverage below runs.
 : > "$WORK/esp/harland/net-selftest"
-# And the busy-BSP echo window: a no-op on the pc boot, which spawns no
-# netd.
+# And the busy-BSP echo window.
 : > "$WORK/esp/harland/netd-busy"
 # The NVMe disk is block device 1 and holds a pattern: kfs formats it only
 # with storage-format.
@@ -381,26 +382,23 @@ qemu_cmd() {
 # with NIC (qemu_cmd) and ESP (default: the boot-option ESP), its serial
 # port written to SERIAL.
 #
-# A translating boot also runs the busy-BSP echo window: the
+# Every boot also runs the busy-BSP echo window: the
 # NIC is on a hub with net_latency_wire.py's dgram end, which waits for the
 # "[net-latency] ready owner=netd-busy" line and pings netd through the
 # window; its JSON verdict goes to $WORK/busy-NAME.json (busy_checks).
 boot() {
-    local name="$1" serial="$2" nic="${3:-virtio}" esp="${4:-$WORK/esp}" wire="" wire_pid=""
+    local name="$1" serial="$2" nic="${3:-virtio}" esp="${4:-$WORK/esp}" wire wire_pid ports
     : > "$serial"
-    if [ "$name" != pc ]; then
-        local ports
-        ports=$(python3 -I -c '
+    ports=$(python3 -I -c '
 import socket
 s = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
 for x in s: x.bind(("127.0.0.1", 0))
 print(*(x.getsockname()[1] for x in s))')
-        wire="${ports% *}:${ports#* }"
-        python3 -I "$SCRIPT_DIR/net_latency_wire.py" --serial "$serial" --owner netd-busy \
-            --listen "${ports#* }" --qemu "${ports% *}" --count "$BUSY_COUNT" --warmup 2 \
-            --interval-ms 100 --ready-timeout "$TIMEOUT" > "$WORK/busy-$name.json" 2>&1 &
-        wire_pid=$!
-    fi
+    wire="${ports% *}:${ports#* }"
+    python3 -I "$SCRIPT_DIR/net_latency_wire.py" --serial "$serial" --owner netd-busy \
+        --listen "${ports#* }" --qemu "${ports% *}" --count "$BUSY_COUNT" --warmup 2 \
+        --interval-ms 100 --ready-timeout "$TIMEOUT" > "$WORK/busy-$name.json" 2>&1 &
+    wire_pid=$!
     qemu_cmd "$name" "$esp" "$WORK/initramfs.qcow2" "" "$nic" "$wire"
     timeout "$TIMEOUT" "${qemu[@]}" -serial "file:$serial" >/dev/null 2>&1 &
     local pid=$!
@@ -842,6 +840,54 @@ translated_checks() {
     fi
 }
 
+# trusted_checks NAME SERIAL: the boot with no IOMMU: /bin/netd owns the
+# virtio-net with trusted DMA (RING1_DRIVER.md "Trusted DMA"), every run
+# it is given is at its physical address and the first frame lands in one,
+# and it parks, takes the seat and answers the busy-BSP window as on a
+# translating boot. Sets rc=1 on any failure.
+trusted_checks() {
+    local name="$1" SERIAL="$2" dma addr run base pages inside=""
+    if grep -aqF "[nic-dma] ring-1 owner trusted: no DMA translation on this machine; the owner is /bin/netd" "$SERIAL"; then
+        echo "PASS: no translation: the NIC goes to /bin/netd with trusted DMA"
+    else
+        grep -a "\[nic-dma\] ring-1" "$SERIAL" | head -3
+        echo "FAIL: no \"[nic-dma] ring-1 owner trusted\" on the machine without an IOMMU"
+        rc=1
+    fi
+    if grep -aqF "[virtio-net] DMA trusted: no translation, the rings hold physical addresses" "$SERIAL"; then
+        echo "PASS: netd brought the NIC up trusted, without ACCESS_PLATFORM"
+    else
+        grep -a "ACCESS_PLATFORM\|DMA trusted" "$SERIAL" | head -3
+        echo "FAIL: netd did not bring the NIC up trusted"
+        rc=1
+    fi
+    dma=$(grep -aoE "\[virtio-net\] device DMA: [0-9]+ bytes received into granted IOVA [0-9]+" "$SERIAL" | head -1)
+    addr=$(echo "$dma" | sed -nE 's/.*granted IOVA ([0-9]+)$/\1/p')
+    if [ -z "$addr" ]; then
+        grep -a "device DMA" "$SERIAL" | head -3
+        echo "FAIL: no device DMA into a trusted run"
+        rc=1
+    else
+        while read -r run; do
+            base=$(echo "$run" | sed -nE 's/.* trusted at phys 0x([0-9A-Fa-f]+)$/\1/p')
+            pages=$(echo "$run" | sed -nE 's/.*, ([0-9]+) page\(s\) trusted.*/\1/p')
+            [ -n "$base" ] && [ -n "$pages" ] || continue
+            if [ "$addr" -ge $((16#$base)) ] && [ "$addr" -lt $((16#$base + pages * 4096)) ]; then
+                inside="$base"
+            fi
+        done < <(grep -aoE "\[nic-dma\] DrvDmaAlloc: pid [0-9]+, [0-9]+ page\(s\) trusted at phys 0x[0-9A-Fa-f]+" "$SERIAL")
+        if [ -n "$inside" ]; then
+            echo "PASS: the NIC DMA'd a frame to physical $(printf '0x%X' "$addr"), inside netd's trusted run at 0x$inside"
+        else
+            echo "FAIL: the NIC's DMA at $(printf '0x%X' "$addr") is in no trusted run DrvDmaAlloc gave netd"
+            rc=1
+        fi
+    fi
+    ring1_checks "$SERIAL" virtio-net
+    seat_checks "$SERIAL"
+    busy_checks "$name" "$SERIAL"
+}
+
 # check NAME SERIAL: the verdicts for one boot; sets rc=1 on any failure.
 # The NIC's own lines are its kind's: virtio-net's transport and queue cap,
 # or the e1000e probe's BAR0 grant; every NIC-neutral check
@@ -1029,22 +1075,6 @@ check() {
         rc=1
     fi
     if [ "$name" = pc ]; then
-        # The in-kernel owner sleeps on the RX vector
-        nrx=$(grep -aoE "\[msix\] virtio-net rx waits: [0-9]+, halted: [0-9]+" "$SERIAL" | tail -1)
-        nrx_waits=$(echo "$nrx" | sed -nE 's/.*rx waits: ([0-9]+),.*/\1/p')
-        nrx_halts=$(echo "$nrx" | sed -nE 's/.*halted: ([0-9]+)$/\1/p')
-        if [ -z "$nrx" ]; then
-            echo "FAIL: no virtio-net RX wait count logged ([msix] virtio-net rx waits: W, halted: H)"
-            rc=1
-        elif [ "$nrx_waits" -eq 0 ]; then
-            echo "FAIL: the DHCP window never waited on the RX vector: it busy-polls"
-            rc=1
-        elif [ "$nrx_halts" -eq 0 ]; then
-            echo "FAIL: virtio-net RX waits ($nrx_waits) never halted: they spin instead of sleeping"
-            rc=1
-        else
-            echo "PASS: virtio-net RX waited on its vector $nrx_waits times, halted $nrx_halts"
-        fi
         # QEMU's pc machine has no MCFG: PCI stays on port I/O, segment 0 only
         # (tools/test_irq_dest_boot.sh boots q35 through ECAM).
         if grep -aqF "[pci] no MCFG: segment 0 only, port I/O" "$SERIAL"; then
@@ -1054,31 +1084,17 @@ check() {
             echo "FAIL: no \"[pci] no MCFG: segment 0 only, port I/O\" on the pc machine"
             rc=1
         fi
-        # The in-kernel owner keeps its stack: no netd (D7)
-        if grep -aqE "\[net\] seat -> netd" "$SERIAL"; then
-            echo "FAIL: the pc machine handed the frame seat to netd: an untranslated boot spawns none"
-            rc=1
-        fi
-        if grep -aqE "\[net\] netd " "$SERIAL"; then
-            echo "FAIL: a netd died on the pc machine: an untranslated boot has none"
-            rc=1
-        fi
         # No IOMMU on pc: nothing may claim DMA is translated
         if grep -aqE "\[(vtd|amdvi)\] translation on" "$SERIAL"; then
             echo "FAIL: DMA translation on on the pc machine, which has no IOMMU"
             rc=1
         fi
-        # ... nor give the NIC a domain, nor allow a ring-1 owner
+        # ... nor give the NIC a domain
         if grep -aqF "[nic-dma] private domain" "$SERIAL"; then
             echo "FAIL: a private NIC DMA domain on the pc machine, which has no IOMMU"
             rc=1
-        elif grep -aqF "[nic-dma] ring-1 owner refused" "$SERIAL"; then
-            echo "PASS: no IOMMU: the NIC stays on physical addresses and a ring-1 owner is refused"
-        else
-            grep -a "\[nic-dma\]" "$SERIAL" | head -3
-            echo "FAIL: no \"[nic-dma] ring-1 owner refused\" on the pc machine"
-            rc=1
         fi
+        trusted_checks "$name" "$SERIAL"
     elif [ "$name" = amdvi ]; then
         # The AMD machine: AMD-Vi remaps interrupts and the NIC's DMA goes
         # through its private domain; every other requester passes through

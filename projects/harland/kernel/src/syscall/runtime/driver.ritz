@@ -158,10 +158,12 @@ import drivers.virtio.window {
 }
 import drivers.iommu.vtd { VtdEnter }
 import drivers.iommu.ir {
-    dma_requester_isolated, dma_domain_iova_alloc, dma_domain_enter_at, dma_domain_leave, dma_domain_entry_count
+    dma_requester_isolated, dma_domain_iova_alloc, dma_domain_enter_at, dma_domain_leave,
+    dma_domain_entry_count, dma_translation_on,
 }
 import driver_abi.boot { DRIVER_BOOT_WINDOWS }
-import driver_abi.dma { DmaAlloc, DMA_ALLOC_MAX }
+import driver_abi.dma { DmaAlloc, DmaMode, DMA_ALLOC_MAX }
+import drivers.dma_trust { DeviceView, dma_view, queue_regs_mappable, lends_queues }
 import klog { klog, klog_dec, klog_hex }
 import drivers.msix { msix_mask_entries, msix_unmask_entries, msi_off, msi_on }
 import drivers.virtio.common { vio_status_reset }
@@ -546,8 +548,9 @@ pub fn sys_drv_notify_wait_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i6
 #                the window is a device's whose IRQ it does not own (it let
 #                go of the device, or handed it over), or
 #                a page of the window holds the device's queue-address
-#                registers (COMMON_CFG) and the device is not in a private
-#                DMA domain with every alias named: those
+#                registers (COMMON_CFG) and the device is neither in a
+#                private DMA domain with every alias named nor trusted
+#                (drivers/dma_trust.ritz queue_regs_mappable): those
 #                registers would let it DMA anywhere its requester reaches
 #   Errno.Inval  the object is no recorded window, or a page of it holds the
 #                MSI-X table or PBA: nothing is mapped
@@ -559,9 +562,11 @@ pub fn sys_drv_notify_wait_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i6
 # caller's DMA window (DRV_DMA_BASE, PML4[252]). It returns the run's VA and
 # copies out { iova, size }. When the IRQ object's device has a private DMA
 # domain (irq_object_bind_domain) the run is mapped read-write
-# into it first, and iova is where the device sees the run; otherwise
-# nothing the device can use is published: iova is 0, and the run is for
-# the CPU only. The VA and IOVA are the front of a range this process and
+# into it first, and iova is where the device sees the run. A trusted
+# device (DmaMode.Trusted: a machine without translation) has no domain,
+# and iova is the run's physical address. Otherwise nothing the device can
+# use is published: iova is 0, and the run is for the CPU only
+# (drivers/dma_trust.ritz dma_view). The VA and IOVA are the front of a range this process and
 # device freed (mm/dma_runs.ritz), else fresh: past every such range and
 # never handed out before. The run is not a DmaRegion: the PML4 owns it,
 # exit frees it once (no PTE_DEVICE), and it is recorded live for
@@ -661,7 +666,8 @@ pub fn drv_mmio_map(pid: u32, pml4: u64, mmio_handle: u64) -> i64
         return Errno.Perm as i64
     if vio_window_guarded(window)
         return Errno.Inval as i64
-    if vio_window_queue_regs(window) and not dma_requester_isolated(window.sid)
+    let isolated: bool = dma_requester_isolated(window.sid)
+    if vio_window_queue_regs(window) and not queue_regs_mappable(drv_device_dma(window.device), isolated)
         return Errno.Perm as i64
     let pages: u64 = vio_window_pages(window)
     let vaddr: u64 = match window_room(pml4, DRV_MMIO_BASE, pages)
@@ -732,8 +738,11 @@ fn drv_dma_alloc(pid: u32, pml4: u64, irq_handle: u64, size: u64, out: *DmaAlloc
     let object_id: u64 = match held_object(pid, irq_handle, CAP_TYPE_IRQ)
         Some(id) => id
         None => return Errno.Perm as i64
-    if cap_irq_owner(object_id) != pid
-        return Errno.Perm as i64
+    let dom: u32 = irq_object_domain(object_id)
+    let owner: u32 = cap_irq_owner(object_id)
+    let view: DeviceView = match dma_view(pid, owner, dom, drv_device_dma(object_id))
+        Ok(v) => v
+        Err(_) => return Errno.Perm as i64
     if size == 0
         return Errno.Inval as i64
     if size > DMA_ALLOC_MAX
@@ -744,7 +753,6 @@ fn drv_dma_alloc(pid: u32, pml4: u64, irq_handle: u64, size: u64, out: *DmaAlloc
     if not dma_run_room(object_id)
         return Errno.NoMem as i64
     let pages: u64 = (size + PAGE_SIZE - 1) / PAGE_SIZE
-    let dom: u32 = irq_object_domain(object_id)
     let range: DmaRange = match dma_hole_take(pid, object_id, pages, dom != 0)
         Some(r) => r
         None => match fresh_range(pid, pml4, dom, pages)
@@ -784,24 +792,36 @@ fn drv_dma_alloc(pid: u32, pml4: u64, irq_handle: u64, size: u64, out: *DmaAlloc
             dma_quarantine_iova(phys, pages, iova)
         return Errno.NoMem as i64
     dma_run_add(run)                    # room was checked above
-    if dom != 0
-        # The evidence tools/test_msix_boot.sh matches a received frame's
-        # IOVA against: a run in the device's private domain,
-        # and the leaves the domain maps it with.
-        klog("[nic-dma] DrvDmaAlloc: pid ")
-        klog_dec(pid as i64)
-        klog(", ")
-        klog_dec(pages as i64)
-        klog(" page(s) at IOVA 0x")
-        klog_hex(iova)
-        klog(" in domain ")
-        klog_dec(dom as i64)
-        klog(" phys 0x")
-        klog_hex(phys)
-        klog(", ")
-        klog_dec(dma_domain_entry_count(dom, iova, pages).unwrap_or(0) as i64)
-        klog(" IOMMU entries\n")
-    (*out).iova = iova                  # 0: no private domain, the run is the CPU's only
+    let published: u64 = match view
+        Domain(_) =>
+            # The evidence tools/test_msix_boot.sh matches a received frame's
+            # IOVA against: a run in the device's private domain,
+            # and the leaves the domain maps it with.
+            klog("[nic-dma] DrvDmaAlloc: pid ")
+            klog_dec(pid as i64)
+            klog(", ")
+            klog_dec(pages as i64)
+            klog(" page(s) at IOVA 0x")
+            klog_hex(iova)
+            klog(" in domain ")
+            klog_dec(dom as i64)
+            klog(" phys 0x")
+            klog_hex(phys)
+            klog(", ")
+            klog_dec(dma_domain_entry_count(dom, iova, pages).unwrap_or(0) as i64)
+            klog(" IOMMU entries\n")
+            iova
+        Physical =>
+            klog("[nic-dma] DrvDmaAlloc: pid ")
+            klog_dec(pid as i64)
+            klog(", ")
+            klog_dec(pages as i64)
+            klog(" page(s) trusted at phys 0x")
+            klog_hex(phys)
+            klog("\n")
+            phys
+        CpuOnly => 0
+    (*out).iova = published
     (*out).size = pages * PAGE_SIZE
     run.vaddr as i64
 
@@ -926,9 +946,12 @@ const DEVICE_OBJECT_BASE: u64 = 1 << 40
 # object, latched by the grant's vector and bound to its DMA domain, its row
 # (a None class: only VfGrant gives it) and each of its MMIO windows bound
 # to the object, so QueueGrant lends its doorbells under its IRQ only. The
-# object id, or None when any of it is not made.
+# object id, or None when any of it is not made, or when `g` asks for trust
+# it may not have (trust_fits).
 pub fn drv_device_record(class: Option<DeviceClass>, g: DeviceGrant) -> Option<u64>
     let obj: u64 = DEVICE_OBJECT_BASE | g.sid() as u64
+    if not trust_fits(g)
+        return None
     if not irq_object_register(obj, g.vector) or not irq_object_bind_domain(obj, g.dom)
         return None
     if not devices.add(obj, g.sid(), class, g)
@@ -938,6 +961,14 @@ pub fn drv_device_record(class: Option<DeviceClass>, g: DeviceGrant) -> Option<u
             devices.remove(obj)
             return None
     Some(obj)
+
+# A device is trusted only on a machine without DMA translation, and then
+# with no domain: where a unit translates, every device it hands out is
+# isolated.
+fn trust_fits(g: DeviceGrant) -> bool
+    match g.dma
+        Trusted => g.dom == 0 and not dma_translation_on()
+        Isolated => true
 
 # The device behind IRQ object `object_id` may go to a new owner: every
 # quiesce of it confirmed its reset and quarantined nothing. False for an
@@ -952,8 +983,17 @@ pub fn drv_device_fit(object_id: u64) -> bool
 # sector.
 pub fn drv_device_lends_queues(object_id: u64) -> bool
     match devices.find(object_id)
-        Some(i) => not devices.is_class(i, DeviceClass.Block)
+        Some(i) =>
+            not devices.is_class(i, DeviceClass.Block) and lends_queues(devices.rows[i].hw.dma)
         None => true
+
+# How the device behind IRQ object `object_id` reaches memory; Isolated for
+# an object with no device record (a self-test's), which has no domain
+# either and so is given nothing a device can use.
+fn drv_device_dma(object_id: u64) -> DmaMode
+    match devices.find(object_id)
+        Some(i) => devices.rows[i].hw.dma
+        None => DmaMode.Isolated
 
 # Unmask the device's interrupt for its next owner (DeviceAssign):
 # driver_quiesce masked its MSI-X entries, or turned its MSI off.

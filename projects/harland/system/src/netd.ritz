@@ -123,7 +123,8 @@ import nic.igbvf { VfLease, VF_LEASE_BYTES }
 import nic.simradio { SimRadio }
 import system.radio_relay { MaybeRadio, RadioKernel, RadioRelay, relay_pass }
 import system.vflease { VfFail, VfKernel, lease_vf, vf_config }
-import system.nicboot { NicChoice, BootRefused, nic_choice }
+import driver_abi.dma { DmaMode }
+import system.nicboot { NicChoice, BootRefused, nic_choice, boot_dma }
 import system.netsvc {
     NetSvc, NtpFallback, AppNotify, AppWake, QueueRequest, VfRequest, HandedApp, Adopted,
     tcp_hold_map, tcp_prefault,
@@ -239,6 +240,8 @@ fn clock_apply<N: Queue + NicControl>(svc: @&NetSvc<N, NetdClock, ShmWake>)
 # ============================================================================
 
 var g_boot: DriverBoot
+# How the NIC's DMA reaches memory, read from g_boot once (step 1).
+var g_dma_mode: DmaMode
 var g_service: ServiceBoot
 # The service on its NIC: one of the two runs, chosen at bring-up.
 type VirtioSvc = NetSvc<VirtioNic, NetdClock, ShmWake>
@@ -368,6 +371,9 @@ fn bring_up() -> Result<NicChoice, InitError>
     let choice: NicChoice = match nic_choice(g_boot)
         Ok(c) => c
         Err(why) => return Err(InitError.Boot(why))
+    g_dma_mode = match boot_dma(g_boot)
+        Ok(m) => m
+        Err(why) => return Err(InitError.Boot(why))
     # 2. The link page is the record's page; the frame object, while the
     # kernel holds the seat.
     match shm_map(g_boot.link)
@@ -441,10 +447,13 @@ fn virtio_device_up(nic: @&VirtioNic, w: BootWindows) -> Result<(), InitError>
         Ok(m) => m
         Err(e) => return Err(init_of(e))
     let msix = VirtioMsix { config: g_boot.msix_config, rx: g_boot.msix_rx, tx: g_boot.msix_tx }
-    let up: VirtioUp = match nic.up(regs, runs, msix, Some(mq))
+    let up: VirtioUp = match nic.up(regs, runs, msix, Some(mq), g_dma_mode)
         Ok(u) => u
         Err(e) => return Err(InitError.Up(e))
-    print("[virtio-net] VIRTIO_F_ACCESS_PLATFORM negotiated: DMA through the IOMMU\n")
+    let how: StrView = match g_dma_mode
+        Isolated => "VIRTIO_F_ACCESS_PLATFORM negotiated: DMA through the IOMMU"
+        Trusted => "DMA trusted: no translation, the rings hold physical addresses"
+    print("[virtio-net] {how}\n")
     log_queue(0, up.rx_num, up.rx_max)
     log_queue(1, up.tx_num, up.tx_max)
     if up.pairs > 1
@@ -899,9 +908,9 @@ fn log_first_dma<N: Queue + NicControl + FirstDma + LinkLog + NicGrants + SwapNi
     let first: FirstRx = match svc.nic.first_dma()
         Some(f) => f
         None => return
-    # The device wrote it through the NIC's domain into a DrvDmaAlloc run:
-    # the kernel logged that run's IOVAs, so the boot test can place this
-    # one in it.
+    # The device wrote it into a DrvDmaAlloc run, through the NIC's domain
+    # or, trusted, at its physical address: the kernel logged that run's
+    # addresses, so the boot test can place this one in it.
     g_dma_logged = true
     let n: u32 = first.len
     let iova: u64 = first.iova

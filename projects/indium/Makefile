@@ -220,16 +220,25 @@ QEMU_ACCEL = $(eval QEMU_ACCEL := $(or $(shell bash $(CURDIR)/tools/qemu_accel.s
 # The debug machines stay on TCG: `-d int` logs only there.
 QEMU_DEBUG_ACCEL = -accel tcg -cpu $(QEMU_TCG_CPU)
 
-# The translating machine. Ring-3 networking (/bin/netd, and so
-# `ping`) only starts when the NIC sits behind a translating IOMMU
+# The translating machine: /bin/netd owns the NIC in its private DMA domain
 # (../harland/docs/RING2_NET.md; ../harland/docs/RING1_DRIVER.md "DMA
-# domain"); without one the guest keeps the in-kernel stack and `ping
-# 10.0.2.2` answers "NetAttach: Errno.NoDev". This is test_msix_boot.sh's
-# vtd-shell machine. NET_DEV is the one NIC line: that boot script's virtio
-# NIC is pinned to it by tools/test_ci_indium_run.py, so the two cannot drift.
+# domain"). This is test_msix_boot.sh's vtd-shell machine. NET_DEV is the
+# one NIC line: that boot script's virtio NIC is pinned to it by
+# tools/test_ci_indium_run.py, so the two cannot drift.
+#
+# IOMMU=off is the same machine with no IOMMU, as an EC2 instance is:
+# netd owns the NIC with trusted DMA (RING1_DRIVER.md "Trusted DMA"), and
+# the NIC does not ask for translation it would not get.
+IOMMU ?= on
 QEMU_MACHINE = -machine q35,kernel-irqchip=split
+NET_DEV_BASE = virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024
+ifeq ($(IOMMU),off)
+QEMU_IOMMU =
+NET_DEV = $(NET_DEV_BASE)
+else
 QEMU_IOMMU = -device intel-iommu,intremap=on,eim=on
-NET_DEV = virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on
+NET_DEV = $(NET_DEV_BASE),iommu_platform=on
+endif
 # The NIC's netdev options. print-shell-qemu with NETDEV set to
 # "user,id=net0,hostfwd=udp:127.0.0.1:@PORT@-:@PORT@" drives the same machine
 # through tools/shell_session.py --net (which fills in @PORT@).
