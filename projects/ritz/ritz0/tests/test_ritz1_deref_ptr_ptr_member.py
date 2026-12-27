@@ -82,3 +82,30 @@ def test_member_of_deref_ptr_ptr_param(run_with, compiler):
     """A `**S` param, and `(*qq).b` (no arithmetic) on the same local: 7 + 3 * 10."""
     prog = _program("annotated", "via_param(qq) + (*qq).b * 10")
     assert run_with(compiler, "param", prog) == 37
+
+
+# A field `r: @*U` / `@&*U` is a `**U` at runtime: `*h.r` is the pointer,
+# `**h.r` its U.  ritz1 read `*h.r` as a byte and loaded through it.
+REF_TO_PTR_FIELDS = {
+    "shared_to_a_scalar": ("struct H\n    r: @*i32\n\n",
+                           "    let h: H = H { r: @p }\n    return **h.r + 4\n"),
+    "mutable_to_a_scalar": ("struct H\n    r: @&*i32\n\n",
+                            "    var y: i32 = 7\n    let h: H = H { r: @&p }\n    *h.r = @&y\n    return *p\n"),
+    # A byte beside another: a wider load than the pointee's shows.
+    "shared_to_a_byte": ("struct H\n    r: @*u8\n\n",
+                         "    let bs: [2]u8 = [7, 9]\n    let q: *u8 = @bs[0]\n    let h: H = H { r: @q }\n"
+                         "    return (**h.r) as i32\n"),
+    "shared_to_a_struct": ("struct H\n    r: @*S\n\n",
+                           "    var s: S\n    s.b = 7\n    var q: *S = @&s\n    let h: H = H { r: @q }\n"
+                           "    return (**h.r).b\n"),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("shape", sorted(REF_TO_PTR_FIELDS))
+def test_deref_of_a_reference_to_a_pointer_field(run_with, compiler, shape):
+    holder, body = REF_TO_PTR_FIELDS[shape]
+    prog = (PRELUDE + holder
+            + "pub fn main() -> i32\n    var x: i32 = 3\n    var p: *i32 = @&x\n" + body)
+    assert run_with(compiler, shape, prog) == 7

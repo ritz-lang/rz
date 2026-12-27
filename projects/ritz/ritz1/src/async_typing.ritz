@@ -19,6 +19,7 @@ import ast
 import async_ast       # its node builders and names
 import compile_arena
 import diag
+import ast_expr_syntax  # tr_ptr_ptr_inner_pointee, tr_inner_ref: a `-> **T`'s T
 
 # ---------------------------------------------------------------------------
 # The module's async fns and methods
@@ -297,7 +298,7 @@ pub struct AlLocal
     # A held future whose result is a slot: an `await` of it moves the result
     # out, so it is awaited once.
     once: bool
-    unsupported: bool   # a type no field of a future holds yet: a reference to a pointer, a local pointer to an array
+    unsupported: bool   # a type al_field_of has no shape for (al_holds_none)
     span: SrcSpan
     next: *AlLocal
     # A reference param's referent, for an `@T` / `@&T` / `name:& T` param:
@@ -317,6 +318,9 @@ pub struct AlLocal
     # A `*[N]T`, `@[N]T` or `@&[N]T`'s type, as the param or reference that
     # declares it holds it; null for any other type.
     ptr_array: *Param
+    # U of a reference to a pointer (`@*U`, `@&*U`; ref_inner is then
+    # TypeKind.Ptr, and a struct U is named by type_name); TypeKind.Void otherwise.
+    ref_ptr_to: TypeKind
 
 # An await (or a short-circuit `&&` / `||`) a state drove, and the field its
 # value is stored in.
@@ -535,6 +539,8 @@ pub fn al_set_scalar(l: *AlLocal, ty: TypeKind)
     l.elem_pointee = TypeKind.Void
     l.shape = null
     l.fn_sig = null
+    l.ptr_array = null
+    l.ref_ptr_to = TypeKind.Void
 
 pub fn al_set_struct(l: *AlLocal, name_sv: StrView)
     al_set_scalar(l, TypeKind.Struct)
@@ -554,6 +560,8 @@ pub fn al_copy_type(dst: *AlLocal, src: *AlLocal)
     dst.elem_pointee = src.elem_pointee
     dst.shape = src.shape
     dst.fn_sig = src.fn_sig
+    dst.ptr_array = src.ptr_array
+    dst.ref_ptr_to = src.ref_ptr_to
 
 # A primitive type's kind from its name (`i64`), as a `-> *i64` return names
 # its pointee; 0 for any other name (a struct's).
@@ -571,11 +579,27 @@ pub fn al_prim_of(name_sv: StrView) -> TypeKind
     TypeKind.Void
 
 # `l` holds async fn f's result, of its declared type (LARB R78): true; false
-# for a unit fn, or a result ritz1 can't hold in a future yet (an array, a
-# reference, a fn).
+# for a unit fn, or a result al_field_of has no shape for.
 pub fn al_set_ret(l: *AlLocal, f: *FnDef) -> bool
     let t: TypeKind = f.return_type
-    if t == TypeKind.Void or f.ret_fn_sig != null or f.ret_ref != null or f.ret_array != null or f.ret_ptr_array != null
+    if t == TypeKind.Void
+        return false
+    al_set_scalar(l, t)
+    if f.ret_fn_sig != null
+        l.ty = TypeKind.Ptr
+        l.pointee = TypeKind.Void
+        l.fn_sig = f.ret_fn_sig
+        return true
+    if f.ret_ref != null
+        al_type_of_param(l, f.ret_ref)
+        return not l.unsupported
+    if f.ret_ptr_array != null
+        al_type_of_param(l, f.ret_ptr_array)
+        return not l.unsupported
+    if f.ret_array_param != null
+        al_type_of_param(l, f.ret_array_param)
+        return not l.unsupported
+    if f.ret_array != null
         return false
     match t
         TypeKind.Struct =>
@@ -584,7 +608,6 @@ pub fn al_set_ret(l: *AlLocal, f: *FnDef) -> bool
         TypeKind.Ptr =>
             if f.return_type_name.ptr == null
                 return false
-            al_set_scalar(l, TypeKind.Ptr)
             let pt: TypeKind = al_prim_of(f.return_type_name)
             if pt != TypeKind.Void
                 l.pointee = pt
@@ -592,11 +615,18 @@ pub fn al_set_ret(l: *AlLocal, f: *FnDef) -> bool
                 l.pointee = TypeKind.Struct
                 l.type_name = f.return_type_name
             return true
+        TypeKind.PtrPtr =>
+            # `-> **T`: T is in the chain, which a generic's instance drops.
+            if f.ret_ptr_ptr == null
+                return false
+            l.pointee = TypeKind.Ptr
+            l.inner_pointee = tr_ptr_ptr_inner_pointee(f.ret_ptr_ptr)
+            l.inner_ref = tr_inner_ref(f.ret_ptr_ptr)
+            if ptr_ptr_slot_inner(l.inner_pointee) == TypeKind.Struct
+                l.type_name = f.return_type_name
+            return true
         _ => pass
-    if t == TypeKind.PtrPtr or al_type_unsupported(t, TypeKind.Void)
-        return false
-    al_set_scalar(l, t)
-    true
+    not al_type_unsupported(t, TypeKind.Void)
 
 pub fn al_type_unsupported(ty: TypeKind, pointee: TypeKind) -> bool
     if ty == TypeKind.Array or ty == TypeKind.Ref or ty == TypeKind.MutRef
@@ -612,21 +642,78 @@ fn al_points_at_array(p: *Param) -> bool
         return false
     p.param_type == TypeKind.Ptr or p.param_type == TypeKind.Ref or p.param_type == TypeKind.MutRef
 
-fn al_ptr_to_array(ty: TypeKind, pointee: TypeKind) -> bool
-    (ty == TypeKind.Ptr or ty == TypeKind.PtrPtr) and pointee == TypeKind.Array
+# The `*[N]T` declaration `s` declares, as param_of_type records one: what a
+# field of that type holds (ptr_array).  None when it records no N.
+fn al_ptr_array_of_decl(s: *Stmt) -> Option<*Param>
+    if s.var_pointee_type != TypeKind.Array or s.var_pointee_array_size <= 0
+        return None
+    let p: *Param = compile_new<Param>()
+    p.param_type = TypeKind.Ptr
+    p.param_type_name = s.var_pointee_array_elem_name
+    p.param_pointee_type = TypeKind.Array
+    p.param_inner_pointee_type = TypeKind.Void as i32
+    p.param_inner_ref = InnerRef.Plain
+    p.param_pointee_array_size = s.var_pointee_array_size
+    p.param_pointee_array_elem_type = s.var_pointee_array_elem_type
+    p.param_pointee_array_elem_pointee = s.var_pointee_array_elem_pointee
+    p.param_pointee_array_shape = s.var_pointee_array_shape
+    p.param_ref_ptr_pointee = TypeKind.Void
+    Some(p)
 
-pub fn al_local_of_param(a: *AlFn, p: *Param)
-    let l: *AlLocal = al_local(a, p.name, p.name_span)
+# Whether al_field_of has no shape for `l`'s type: a pointer to a pointer to
+# an array, a reference to a pointer to a pointer or to a fn.
+fn al_holds_none(l: *AlLocal) -> bool
+    match l.ty
+        TypeKind.Ptr | TypeKind.PtrPtr =>
+            return l.pointee == TypeKind.Array and l.ptr_array == null
+        TypeKind.Ref | TypeKind.MutRef =>
+            if l.ptr_array != null
+                return false
+            if l.ref_inner == TypeKind.Ptr
+                return l.ref_ptr_to == TypeKind.Void
+            return l.ref_inner == TypeKind.Void
+        _ => false
+
+# `l` refers to what the reference `p` (a param, a `let r: @T`'s var_ref, a
+# `-> @T`'s ret_ref) refers to.
+fn al_set_referent(l: *AlLocal, p: *Param)
+    if al_points_at_array(p)
+        l.ptr_array = p
+        return
+    l.ref_inner = al_referent(p)
+    if p.param_pointee_type == TypeKind.Ptr and p.fn_sig == null
+        let u: TypeKind = p.param_ref_ptr_pointee
+        if (u == TypeKind.Struct and p.param_type_name.len > 0) or al_prim_name(u).len > 0
+            l.ref_inner = TypeKind.Ptr
+            l.ref_ptr_to = u
+
+# `l` is of the type `p` declares.
+fn al_type_of_param(l: *AlLocal, p: *Param)
     al_set_scalar(l, p.param_type)
-    l.is_param = true
     l.type_name = p.param_type_name
     l.pointee = p.param_pointee_type
     l.inner_pointee = p.param_inner_pointee_type
     l.inner_ref = p.param_inner_ref
-    l.unsupported = al_ptr_to_array(p.param_type, p.param_pointee_type)
-    if al_points_at_array(p)
-        l.ptr_array = p
-        l.unsupported = false
+    match p.param_type
+        TypeKind.Ref | TypeKind.MutRef =>
+            al_set_referent(l, p)
+        TypeKind.Ptr =>
+            if al_points_at_array(p)
+                l.ptr_array = p
+            l.fn_sig = p.fn_sig
+        TypeKind.Array =>
+            l.array_size = p.param_array_size
+            l.elem = p.param_array_elem_type
+            l.elem_pointee = p.param_array_elem_pointee
+            l.shape = p.param_array_shape
+            l.fn_sig = p.elem_fn_sig
+        _ => pass
+    l.unsupported = al_holds_none(l)
+
+pub fn al_local_of_param(a: *AlFn, p: *Param)
+    let l: *AlLocal = al_local(a, p.name, p.name_span)
+    al_type_of_param(l, p)
+    l.is_param = true
     if p.is_self_borrow and p.param_type == TypeKind.Struct
         # A bare `self:&` names no type: it is the impl's, lent.
         l.ty = TypeKind.MutRef
@@ -635,29 +722,16 @@ pub fn al_local_of_param(a: *AlFn, p: *Param)
         l.ref_inner = TypeKind.Struct
         l.lent = true
         return
-    match p.param_type
-        TypeKind.Ref | TypeKind.MutRef =>
-            # A borrow the future holds: a reference field, as a
-            # struct's `r: @T` is, to the caller's struct or scalar.  The
-            # caller's value outlives the future (it is lent for the call).
-            l.ref_inner = al_referent(p)
-            l.lent = p.is_borrow or p.is_self_borrow
-            l.unsupported = l.ref_inner == TypeKind.Void and l.ptr_array == null
-        TypeKind.Array =>
-            l.array_size = p.param_array_size
-            l.elem = p.param_array_elem_type
-            l.elem_pointee = p.param_array_elem_pointee
-            l.shape = p.param_array_shape
-            l.fn_sig = p.elem_fn_sig
-        TypeKind.Ptr =>
-            l.fn_sig = p.fn_sig
-        _ => pass
+    # A borrow the future holds is a reference field, as a struct's `r: @T`
+    # is: the caller's value outlives the future (it is lent for the call).
+    if p.param_type == TypeKind.Ref or p.param_type == TypeKind.MutRef
+        l.lent = p.is_borrow or p.is_self_borrow
 
 # What the reference `p` records (a param, or a `let r: @T`'s var_ref) refers
 # to, if a struct field can hold the reference: a struct (named by
 # p.param_type_name) or a primitive scalar.  TypeKind.Void for anything else
-# (an array, a pointer, a fn), which stays refused.  The flat facts answer,
-# not the parsed chain: a specialisation substitutes only those.
+# (an array, a pointer, a fn), which al_set_referent tells apart.  The flat
+# facts answer, not the parsed chain: a specialisation substitutes only those.
 pub fn al_referent(p: *Param) -> TypeKind
     let rt: TypeKind = p.param_pointee_type
     if rt == TypeKind.Struct
@@ -675,15 +749,12 @@ pub fn al_type_of_decl(l: *AlLocal, s: *Stmt)
     l.pointee = s.var_pointee_type
     l.inner_pointee = s.var_inner_pointee_type
     l.inner_ref = s.var_inner_ref
-    l.unsupported = al_ptr_to_array(s.var_type, s.var_pointee_type)
     match s.var_type
         TypeKind.Ref | TypeKind.MutRef =>
-            l.unsupported = true
-            if s.var_ref != null
-                l.ref_inner = al_referent(s.var_ref)
-                if al_points_at_array(s.var_ref)
-                    l.ptr_array = s.var_ref
-                l.unsupported = l.ref_inner == TypeKind.Void and l.ptr_array == null
+            if s.var_ref == null
+                l.unsupported = true
+                return
+            al_set_referent(l, s.var_ref)
         TypeKind.Array =>
             l.array_size = s.var_array_size
             l.elem = s.var_array_elem_type
@@ -692,10 +763,14 @@ pub fn al_type_of_decl(l: *AlLocal, s: *Stmt)
             l.fn_sig = s.var_fn_sig
             # `[N]*[M]T`: no field keeps what its elements point at.
             let rec: *ArrayElem = s.var_array
-            l.unsupported = rec != null and (rec.ptr_array != null or rec.ptr_plane != null)
+            if rec != null and (rec.ptr_array != null or rec.ptr_plane != null)
+                l.unsupported = true
+                return
         TypeKind.Ptr =>
             l.fn_sig = s.var_fn_sig
+            l.ptr_array = al_ptr_array_of_decl(s).unwrap_or(null)
         _ => pass
+    l.unsupported = al_holds_none(l)
 
 # The first error only, as ritz0 stops at its first.
 pub fn al_refuse(ctx: @&ParseCtx, a: *AlFn, m: @&String, span: SrcSpan)

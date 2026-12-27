@@ -298,6 +298,19 @@ fn al_is_lent(a: *AlFn, name_sv: StrView) -> bool
         Some(l) => l.lent
         None => false
 
+# The field the fn pointer that call `e` calls is read from: a local's or
+# param's, or an arm's binding's; None for a call of a declared fn.
+fn al_held_fn(lower: *AsyncLower, a: *AlFn, e: *Expr) -> Option<*Expr>
+    match al_rename_of(a, e.func_name)
+        Some(r) =>
+            if r.field.ptr == null or r.local == null or r.local.fn_sig == null
+                return None
+            return Some(al_self_field(r.field, e.span))
+        None => pass
+    if al_is_field(a, e.func_name) and al_calls_local(lower, a, e)
+        return Some(al_field_place(a, e.func_name, e.span))
+    None
+
 # `e` rewritten; a replacement takes over e's place in its list.
 fn al_rw_expr(lower: *AsyncLower, a: *AlFn, e: *Expr) -> *Expr
     if e == null
@@ -359,10 +372,13 @@ fn al_rw_expr(lower: *AsyncLower, a: *AlFn, e: *Expr) -> *Expr
         ExprKind.Call =>
             if e.func_name.ptr == null
                 e.left = al_rw_expr(lower, a, e.left)
-            else if al_is_field(a, e.func_name) and al_calls_local(lower, a, e)
-                # A fn pointer the future holds is called through its field.
-                e.left = al_field_place(a, e.func_name, e.span)
-                e.func_name = strview_empty()
+            else
+                match al_held_fn(lower, a, e)
+                    Some(place) =>
+                        # A fn pointer the future holds is called through its field.
+                        e.left = place
+                        e.func_name = strview_empty()
+                    None => pass
             e.args = al_rw_list(lower, a, e.args)
         ExprKind.Method =>
             e.left = al_rw_expr(lower, a, e.left)
@@ -2081,6 +2097,14 @@ fn al_field_of(l: *AlLocal) -> *StructField
             f.ptr_array = l.ptr_array
             if l.ptr_array != null
                 return f
+            if l.ref_inner == TypeKind.Ptr
+                # `@*U` / `@&*U`, as field_new makes one: a struct U named,
+                # the `**U` it is at runtime keeping U as its inner pointee.
+                f.field_ref_ptr_pointee = l.ref_ptr_to
+                f.inner_pointee_type = l.ref_ptr_to as i32
+                if l.ref_ptr_to == TypeKind.Struct
+                    f.field_type_name = l.type_name
+                return f
             if l.ref_inner == TypeKind.Struct
                 f.field_type_name = l.type_name
             else
@@ -2296,9 +2320,13 @@ fn al_poll(lower: *AsyncLower, a: *AlFn, name_sv: StrView, fut_sv: StrView) -> *
 fn al_analyse(lower: *AsyncLower, a: *AlFn) -> i32
     let f: *FnDef = a.f
     var res: AlLocal
-    # open #7256: `__result` is a field of the shapes al_set_ret knows.
     if f.return_type != TypeKind.Void and not al_set_ret(@res, f)
-        diag_error_name(lower.ctx, a.file, diag_span(f.line, f.col), "ritz1 can't yet hold `", fn_display_name(f), "`'s result type in a future: an array, reference or fn type")
+        # open #7399: al_set_ret has no shape for these.
+        diag_error_name(lower.ctx, a.file, diag_span(f.line, f.col), "ritz1 can't yet hold `", fn_display_name(f), "`'s result type in a future: a reference to a pointer to a pointer or to a fn, or a `-> **T` in a generic's instance")
+        return 1
+    if f.return_type != TypeKind.Void and ao_move_only_array(lower, @res)
+        # open #7399: no slot holds an array of move-only elements.
+        diag_error_name(lower.ctx, a.file, diag_span(f.line, f.col), "ritz1 can't yet hold `", fn_display_name(f), "`'s result in a future: an array of move-only elements")
         return 1
     al_note_placeholders(lower.ctx, f.body)
     al_name_locals(f)
@@ -2323,9 +2351,8 @@ fn al_analyse(lower: *AsyncLower, a: *AlFn) -> i32
         var errs: i32 = 0
         var l: *AlLocal = a.locals
         while l != null
-            # open #7256: no field shape yet for these two.
             if l.is_param and l.unsupported
-                diag_error_name(lower.ctx, a.file, l.span, "ritz1 can't yet hold `", l.name, "`'s type in a future: a reference to a pointer, or a local pointer to an array")
+                al_report_unheld(lower, a, l)
                 errs += 1
             l = l.next
         return errs
@@ -2348,17 +2375,21 @@ fn al_analyse(lower: *AsyncLower, a: *AlFn) -> i32
     var errs: i32 = 0
     var l: *AlLocal = a.locals
     while l != null
-        # open #7256: no field shape yet for these two.
         if l.unsupported
-            diag_error_name(lower.ctx, a.file, l.span, "ritz1 can't yet hold `", l.name, "`'s type in a future: a reference to a pointer, or a local pointer to an array")
+            al_report_unheld(lower, a, l)
             errs += 1
-        else if l.ty == TypeKind.Array and l.elem == TypeKind.Struct and al_is_field(a, l.name) and ao_move_only(lower, l.type_name)
-            # open #7256: a slot holds one struct or enum; an array of them
+        else if al_is_field(a, l.name) and ao_move_only_array(lower, l)
+            # open #7399: a slot holds one struct or enum; an array of them
             # would be dropped with the future, not where its block ends.
             diag_error_name(lower.ctx, a.file, l.span, "ritz1 can't yet keep `", l.name, "`, an array of move-only elements, across an `await`: its elements would be dropped with the future, not where its block ends")
             errs += 1
         l = l.next
     errs
+
+# `l`'s type, one no field of a future holds (AlLocal.unsupported), refused.
+fn al_report_unheld(lower: *AsyncLower, a: *AlFn, l: *AlLocal)
+    # open #7399: al_field_of has no shape for these.
+    diag_error_name(lower.ctx, a.file, l.span, "ritz1 can't yet hold `", l.name, "`'s type in a future: a reference to a pointer to a pointer or to a fn, a pointer to a pointer to an array, or an array of pointers to arrays")
 
 # Async fn `g`, readied for the lowering: each `?` the match it stands for,
 # whose `return` the state machine makes the future's Ready (before the
