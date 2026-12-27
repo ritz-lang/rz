@@ -36,7 +36,8 @@
 # waited longer than the longest blackout plus 250 ms of slack (the echo
 # shares the guest's CPUs with the stream's checker);
 # every read of /sys/net/version answered;
-# netd was started once and never restarted, and no adopt failed. Under
+# netd was started once and never restarted, no adopt failed, and no netd
+# let go of a radio (none is asked for here). Under
 # KVM the guest reads steal time, which keeps its idle CPUs from polling
 # while a loaded host has vCPUs waiting (kernel/src/proc/idlepoll.ritz), and
 # each blackout, less CPU 0's steal inside it, is held to the 20 ms budget
@@ -394,6 +395,9 @@ grep -aE "^\[svcd\] swapped netd" "$LOG" | sed 's/^/  /'
 started=$(grep -ac "^\[svcd\] started netd pid " "$LOG")
 [ "$started" -eq 1 ] || fail "svcd started netd $started time(s), not once"
 grep -aqE "^\[svcd\] (restarting netd|netd exited)" "$LOG" && fail "svcd restarted netd"
+# Nothing in this boot asks for a radio, so netd has none to let go: a
+# print in the successor's first pass is a forwarded call in the blackout.
+grep -aqE "^\[netd\] radio: " "$LOG" && fail "netd let go of a radio nobody held: $(grep -aE -m1 "^\[netd\] radio: " "$LOG")"
 
 # The kernel registered for KVM's steal time: over a whole boot the host
 # keeps a vCPU waiting at least once.
