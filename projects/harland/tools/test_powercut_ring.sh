@@ -4,12 +4,12 @@
 # each verdict is checked. test_g2_powercut_boot.sh runs this before its lanes,
 # so the rule a gate applies is the rule proved here.
 #
-#   accept   the newest txg in 3 of 4 labels, the 4th still the slot's older
-#            txg (or zeroes, before the ring has turned once); a scrub of a
-#            copy then checks clean; the disk is not written
-#   refuse   a slot whose bytes do not verify; a zeroed slot; a second finding beside the
-#            copies line; two copies short; a scrub that leaves the copy
-#            damaged; a scrub that fails
+#   accept   the newest txg in 3, 2 or 1 of 4 labels, the rest still the
+#            slot's older txg (or zeroes, before the ring has turned once); a
+#            scrub of a copy then checks clean; the disk is not written
+#   refuse   a slot whose bytes do not verify, with one or two copies short;
+#            a zeroed slot; a second finding beside the copies line; a scrub
+#            that leaves the copy damaged; a scrub that fails
 #
 # Usage: tools/test_powercut_ring.sh [GOLIATH2]   (default: goliath's debug build)
 # Exit: 0 = every verdict as expected; 1 = one is not.
@@ -83,7 +83,7 @@ cp "$WORK/a.raw" "$WORK/young.raw"
 "$GOLIATH2" scrub "$WORK/young.raw" >/dev/null || die "goliath2 scrub of a fresh pool failed"
 dd if=/dev/zero of="$WORK/young.raw" bs=$BLOCK count=1 conv=notrunc status=none \
     seek=$(( ($(label_at "$WORK/young.raw" 3) + RING_IN_LABEL + $(newest "$WORK/young.raw") % SLOTS * BLOCK) / BLOCK ))
-expect accept "3 of 4 copies before the ring wraps" "$WORK/young.raw" "$GOLIATH2" "one uberblock copy short"
+expect accept "3 of 4 copies before the ring wraps" "$WORK/young.raw" "$GOLIATH2" "uberblock copies short"
 
 # Past one turn of the ring, so every slot has held a txg before.
 for _ in $(seq 1 $((SLOTS + 2))); do
@@ -98,19 +98,31 @@ slot=$((n % SLOTS))
 # The cut after three copies: label 3 still has slot's txg from a turn ago.
 cp "$WORK/a.raw" "$WORK/torn.raw"
 put_slot "$WORK/before.raw" "$WORK/torn.raw" 3 "$slot"
-expect accept "3 of 4 copies" "$WORK/torn.raw" "$GOLIATH2" "one uberblock copy short"
+expect accept "3 of 4 copies" "$WORK/torn.raw" "$GOLIATH2" "uberblock copies short"
 "$GOLIATH2" check "$WORK/torn.raw" | grep -qx "uberblock: 3 of 4 copies verify" ||
     die "the torn image is not the gate's finding"
 
-# Two copies short.
+# The cut after two copies, and after one.
 cp "$WORK/torn.raw" "$WORK/two.raw"
 put_slot "$WORK/before.raw" "$WORK/two.raw" 2 "$slot"
-expect refuse "2 of 4 copies" "$WORK/two.raw" "$GOLIATH2" "more than one copy is missing"
+expect accept "2 of 4 copies" "$WORK/two.raw" "$GOLIATH2" "uberblock copies short"
+cp "$WORK/two.raw" "$WORK/one.raw"
+put_slot "$WORK/before.raw" "$WORK/one.raw" 1 "$slot"
+expect accept "1 of 4 copies" "$WORK/one.raw" "$GOLIATH2" "uberblock copies short"
+
+# Two copies short, and one of the short slots garbage.
+cp "$WORK/two.raw" "$WORK/two-garbage.raw"
+poke "$WORK/two-garbage.raw" $(( $(label_at "$WORK/a.raw" 2) + RING_IN_LABEL + slot * BLOCK + 100 )) "garbage"
+expect refuse "2 of 4 copies, one short slot garbage" "$WORK/two-garbage.raw" "$GOLIATH2" "holds bytes that do not verify"
 
 # Label 3's slot holds bytes that are no uberblock.
 cp "$WORK/a.raw" "$WORK/garbage.raw"
 poke "$WORK/garbage.raw" $(( $(label_at "$WORK/a.raw" 3) + RING_IN_LABEL + slot * BLOCK + 100 )) "garbage"
 expect refuse "a slot that does not verify" "$WORK/garbage.raw" "$GOLIATH2" "holds bytes that do not verify"
+if python3 "$RING" judge "$GOLIATH2" "$WORK/garbage.raw" | grep -q "wrapped past it"; then
+    echo "FAIL (powercut ring, a slot that does not verify): the verdict calls the slot empty"
+    failed=1
+fi
 
 # The torn copy and a label header that does not verify.
 cp "$WORK/torn.raw" "$WORK/header.raw"
@@ -135,4 +147,4 @@ expect refuse "not clean after the scrub" "$WORK/torn.raw" "$WORK/idle-scrub" "c
 expect refuse "a scrub that fails" "$WORK/torn.raw" "$WORK/failing-scrub" "the scrub of a copy fails"
 
 [ "$failed" -eq 0 ] || exit 1
-echo "PASS: powercut_ring.py accepts one torn uberblock copy and refuses every other state"
+echo "PASS: powercut_ring.py accepts a commit cut between its uberblock copies and refuses every other state"

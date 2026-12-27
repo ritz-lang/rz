@@ -9,10 +9,11 @@ some labels and the slot's older txg in the rest, and `check` reports exactly
 one finding: `uberblock: F of W copies verify`. The slots are 4 KiB-aligned
 pages, so no copy can be half written.
 
-`judge` accepts exactly that, for one torn copy, and nothing more:
+`judge` accepts exactly that, however many copies the cut left, and nothing
+more:
 
-  - the only finding is the copies line, and it counts one copy short;
-  - in every label, the newest txg's slot holds that txg, or (in the one label
+  - the only finding is the copies line, whatever its count;
+  - in every label, the newest txg's slot holds that txg, or (in a label
     short of it) an older txg that verifies, or zeroes when the ring has not
     yet wrapped to that slot;
   - no slot holds bytes that do not verify;
@@ -100,11 +101,6 @@ def judge_ring(check_lines: list[str], ring: Ring, read_slot: SlotReader) -> Ver
         why.append(f"check prints {len(copies)} copies lines, want 1")
     if why:
         return Verdict(False, why)
-    verify, written = int(copies[0][1]), int(copies[0][2])
-    if verify != written - 1:
-        why.append(
-            f"{verify} of {written} copies verify: more than one copy is missing"
-        )
     newest = ring.newest()
     if newest is None:
         why.append("no uberblock verifies")
@@ -201,7 +197,7 @@ def judge(goliath2: str, disk: str) -> Verdict:
         verdict.accepted = not verdict.why
     if verdict.accepted:
         verdict.why = [
-            f"one uberblock copy short of the newest commit ({out.strip()}); "
+            f"uberblock copies short of the newest commit ({out.strip()}); "
             "a scrubbed copy of the disk checks clean"
         ]
     return verdict
