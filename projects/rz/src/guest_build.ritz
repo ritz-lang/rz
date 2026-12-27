@@ -7,7 +7,9 @@
 # its entry module's import closure (src.imports) is compiled to a .ll
 # and assembled by rllvm, and rld links the objects with the start object. A
 # [[lib]] compiles each of its modules to an object, then src.archive writes
-# them into `lib<name>.a`. A [[bin]] for another system is skipped. A test
+# them into `lib<name>.a`. A kernel, a freestanding [[bin]] with no runtime,
+# has objects of its own (src.object_kind) and its own linker script, and no
+# start object. A [[bin]] for another system is skipped. A test
 # file (plan_test_binary) is the same plan: that file is compiled with
 # --test-table, and ritzunit's bin_main.ritz is linked in so its main runs
 # the table. plan_build does not.
@@ -61,13 +63,14 @@ import ritzlib.os.env { env_get_or }
 import ritzlib.path { path_below }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_hex }
-import ritzlib.span { Span, span_from_vec }
+import ritzlib.span { Span, span_empty, span_from_vec }
 import ritzlib.string { String, contains_text, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { Duration }
 import lib.cache { ArtifactStore }
 import lib.cache_key { SourceDigests }
 import lib.manifest { Manifest }
+import lib.manifest_plan { BinaryTarget, bin_target }
 import lib.manifest_sources { discover_sources, resolve_entry_point }
 import lib.manifest_types { Bin, Lib, OnlyFor, Package, Profile, span_at, string_at }
 import lib.object_cache { Keyed, ObjectCache }
@@ -76,27 +79,19 @@ import src.guest_progress { HOST_BIN, Progress }
 import src.deps { Dependencies, DepsError, dependency_order, import_namespaces }
 import src.imports { ImportGraph, ImportSearch }
 import src.file_digests { FileDigests }
-import src.gc_sections { GC_SECTIONS_FLAG, SECTION_FLAGS }
-import src.opt_level { OptLevelError, harland_opt_level, opt_level_flag }
+import src.free_target { ELF_SUFFIX, FreeTarget, free_target }
+import src.gc_sections { GC_SECTIONS_FLAG }
+import src.object_kind { GUEST_OS, GUEST_TRIPLE, ObjectKind }
+import src.opt_level { OptLevelError }
 import src.system_libs { LibraryError, SystemLibraries }
 
-const GUEST_TRIPLE: StrView = "x86_64-unknown-none"
-# The system every program the guest builds runs on.
-pub const GUEST_OS: StrView = "harland"
 const ARCHIVE_SUFFIX: StrView = ".a"
 # ritzunit's main, under the system workspace. It calls the test table.
 const RITZUNIT_MAIN: StrView = "projects/ritzunit/src/bin_main.ritz"
-# The compiler flag that makes a module a test binary's entry: it emits the
-# `[[test]]` table (ModuleRole.TestEntry).
-const TEST_TABLE_FLAG: StrView = "--test-table"
-const TABLE_LL: StrView = ".table.ll"
-const TABLE_OBJECT: StrView = ".table.o"
 # rld's flag for an input whose clashing names stay its own.
 const PRIVATE_FLAG: StrView = "--private"
 # A package's source directory when its manifest names none.
 const DEFAULT_SOURCES: StrView = "src"
-# The profile whose opt-level is at least a Harland program's.
-const RELEASE_PROFILE: StrView = "release"
 # `<output><suffix>` holds Plan.step_digests' digest for the step that wrote
 # `<output>`.
 const RECORD_SUFFIX: StrView = ".inputs"
@@ -174,45 +169,15 @@ pub struct Archive
     members: Vec<String>    # each module's object
 
 # The two steps that make one module's object.
-# What a module is compiled as. A test binary's entry is compiled with its
-# `[[test]]` table, so its object is not the plain one a package build makes
-# of the same file: it is named and keyed apart.
-pub enum ModuleRole
-    Plain
-    TestEntry
-
-impl ModuleRole
-    # The compiler flags that change what the module's object holds, and so
-    # its cache key.
-    pub fn compile_flags(self: ModuleRole) -> Vec<StrView>
-        var flags: Vec<StrView> = vec_new<StrView>()
-        match self
-            Plain => pass
-            TestEntry => flags.push(TEST_TABLE_FLAG)
-        flags
-
-    # The suffix of the module's `.ll` under the build directory.
-    pub fn ll_suffix(self: ModuleRole) -> StrView
-        match self
-            Plain => ".ll"
-            TestEntry => TABLE_LL
-
-    # The suffix of the module's object under the build directory.
-    pub fn object_suffix(self: ModuleRole) -> StrView
-        match self
-            Plain => ".o"
-            TestEntry => TABLE_OBJECT
-
 pub struct ModuleSteps
     source: String
     compile: i64            # its inputs: the compiler, then the import closure
     assemble: i64           # its output: the object
-    role: ModuleRole
+    flags: Vec<String>      # every flag of the two, for the object's cache key
 
 # Everything a package's build runs, in order.
 pub struct Plan
     out_dir: String         # <package>/build/<profile>, made before the first step
-    assemble_flags: Vec<String>  # rllvm's before the .ll: -c, SECTION_FLAGS, then the profile's -O<n>
     search_path: String     # ritz1's `-I` value for every module
     steps: Vec<Step>
     programs: Vec<String>   # each [[bin]]'s linked program, in manifest order
@@ -379,32 +344,35 @@ fn add_source_root(search: @&ImportSearch, pkg_dir: StrView, source: StrView)
 # One test file's steps, once `graph` resolves every import it reaches.
 fn plan_one_test(pkg: @Package, graph: @&ImportGraph, tools: @Toolchain, profile: @Profile,
                  test_source: StrView) -> Result<Plan, PlanError>
-    var plan: Plan = empty_plan(pkg, profile, @graph.search)?
+    let plain: ObjectKind = plain_kind(profile)?
+    let tabled: ObjectKind = plain.with_test_table()
+    var plan: Plan = empty_plan(pkg, profile, @graph.search)
     var objects: Vec<String> = vec_new<String>()
-    plan_closure(@&plan, graph, pkg.dir(), tools, test_source, test_source, @&objects)
+    plan_closure(@&plan, graph, pkg.dir(), tools, test_source, @tabled, @plain, @&objects)
     let main_path: String = path_join(tools.system_workspace.as_view(), RITZUNIT_MAIN)
     var runner: Vec<String> = vec_new<String>()
-    plan_closure(@&plan, graph, pkg.dir(), tools, main_path.as_view(), "", @&runner)
+    plan_closure(@&plan, graph, pkg.dir(), tools, main_path.as_view(), @plain, @plain,
+                 @&runner)
     var runner_only: Vec<String> = vec_new<String>()
     for i in 0..runner.len
         if not contains_text(@objects, runner[i].as_view())
             runner_only.push(string_from(runner[i].as_view()))
     let stem: String = object_stem(test_source, pkg.dir(), @graph.search)
-    link_program(@&plan, stem.as_view(), @objects, @runner_only, tools)
+    let program: LinkShape = program_shape(tools)
+    link_program(@&plan, stem.as_view(), @program, @objects, @runner_only, tools)
     Ok(plan)
 
-# Compile and assemble `entry`'s closure. `--test-table` is set on
-# `table_root` only, and only when that view is not empty.
+# Compile and assemble `entry`'s closure: the entry as `entry_kind`, each
+# module it imports as `kind`. `objects` gets each object once.
 fn plan_closure(plan: @&Plan, graph: @&ImportGraph, pkg_dir: StrView, tools: @Toolchain,
-                entry: StrView, table_root: StrView, objects: @&Vec<String>)
+                entry: StrView, entry_kind: @ObjectKind, kind: @ObjectKind,
+                objects: @&Vec<String>)
     let modules: Vec<String> = graph.closure(entry)
     for i in 0..modules.len
         let module: StrView = modules[i].as_view()
         let stem: String = object_stem(module, pkg_dir, @graph.search)
-        var role: ModuleRole = ModuleRole.Plain
-        if table_root.len > 0 and module.eq(table_root)
-            role = ModuleRole.TestEntry
-        let object: String = plan_module(plan, graph, module, stem.as_view(), tools, role)
+        let module_kind: @ObjectKind = if module.eq(entry) then entry_kind else kind
+        let object: String = plan_module(plan, graph, module, stem.as_view(), tools, module_kind)
         push_unique(objects, object.as_view())
 
 fn push_unique(objects: @&Vec<String>, path: StrView)
@@ -440,18 +408,21 @@ fn plan_resolved(manifest: @Manifest, tools: @Toolchain, profile: @Profile,
 fn plan_targets(pkg: @Package, graph: @&ImportGraph, tools: @Toolchain, profile: @Profile,
                 targets: Targets) -> Result<Plan, PlanError>
     let bins: Span<Bin> = pkg.bins()
-    var plan: Plan = empty_plan(pkg, profile, @graph.search)?
+    let plain: ObjectKind = plain_kind(profile)?
+    var plan: Plan = empty_plan(pkg, profile, @graph.search)
     match targets
         Every =>
             for i in 0..bins.len
-                plan_bin(@&plan, graph, span_at<Bin>(@bins, i), pkg.dir(), tools)?
+                plan_bin(@&plan, graph, span_at<Bin>(@bins, i), pkg.dir(), tools, @plain,
+                         profile)?
             let libs: Span<Lib> = pkg.libs()
             if plan.programs.len == 0 and libs.len == 0
                 return Err(PlanError.NoneForHarland)
             for i in 0..libs.len
-                plan_lib(@&plan, graph, span_at<Lib>(@libs, i), pkg.dir(), tools)
+                plan_lib(@&plan, graph, span_at<Lib>(@libs, i), pkg.dir(), tools, @plain)
         OneBin(index) =>
-            plan_bin(@&plan, graph, span_at<Bin>(@bins, index), pkg.dir(), tools)?
+            plan_bin(@&plan, graph, span_at<Bin>(@bins, index), pkg.dir(), tools, @plain,
+                     profile)?
     Ok(plan)
 
 # The index of the [[bin]] named `name`, if there is one.
@@ -463,88 +434,130 @@ fn bin_named(bins: Span<Bin>, name: StrView) -> Option<i64>
 
 # A plan of `profile` with no steps yet, writing below `pkg`'s
 # build/<profile>, its imports searched for as `search` does.
-fn empty_plan(pkg: @Package, profile: @Profile, search: @ImportSearch) -> Result<Plan, PlanError>
+fn empty_plan(pkg: @Package, profile: @Profile, search: @ImportSearch) -> Plan
     let build_dir: String = path_join(pkg.dir(), "build")
-    Ok(Plan {
+    Plan {
         out_dir: path_join(build_dir.as_view(), profile.name()),
-        assemble_flags: assemble_flags(profile)?,
         search_path: search.include_path(),
         steps: vec_new<Step>(),
         programs: vec_new<String>(),
         archives: vec_new<Archive>(),
         modules: vec_new<ModuleSteps>(),
         skipped: vec_new<SkippedBin>(),
-    })
+    }
 
-# rllvm's flags for an object of `profile`: -c, a section a function and a
-# data object for the link to collect (src.gc_sections), then the -O<n> of
-# the profile's opt-level, which for release is at least a Harland program's.
-fn assemble_flags(profile: @Profile) -> Result<Vec<String>, PlanError>
-    var level: i64 = profile.opt_level()
-    if profile.name().eq(RELEASE_PROFILE)
-        level = harland_opt_level(level)
-    var flags: Vec<String> = vec_new<String>()
-    flags.push(string_from("-c"))
-    for own_section in SECTION_FLAGS
-        flags.push(string_from(own_section))
-    match opt_level_flag(level)
-        Ok(flag) =>
-            match flag
-                Some(f) => flags.push(string_from(f))
-                None => pass
-        Err(e) =>
-            match e
-                OutOfRange(n) => return Err(PlanError.OptLevel(n))
-    Ok(flags)
+# What a program's and a library's modules are compiled as in `profile`.
+fn plain_kind(profile: @Profile) -> Result<ObjectKind, PlanError>
+    match ObjectKind.plain(profile)
+        Ok(kind) => Ok(kind)
+        Err(e) => Err(level_error(e))
 
-# Compile and assemble each module of one [[bin]]'s import closure, then
-# link the objects. A module another target already planned is not planned
-# twice. A [[bin]] for another system is only recorded in `plan.skipped`.
+fn level_error(error: OptLevelError) -> PlanError
+    match error
+        OutOfRange(level) => PlanError.OptLevel(level)
+
+# Compile and assemble each module of one [[bin]]'s import closure, as
+# `plain` unless it is a kernel, then link the objects. A module another
+# target already planned is not planned twice. A [[bin]] for another system
+# is only recorded in `plan.skipped`.
 fn plan_bin(plan: @&Plan, graph: @&ImportGraph, bin: @Bin, pkg_dir: StrView,
-            tools: @Toolchain) -> Result<(), PlanError>
+            tools: @Toolchain, plain: @ObjectKind, profile: @Profile) -> Result<(), PlanError>
     let name: StrView = bin.name()
     if not bin.target_os().eq(GUEST_OS)
         plan.skipped.push(SkippedBin {
             name: string_from(name), target_os: string_from(bin.target_os()),
         })
         return Ok(())
+    if is_kernel(bin)
+        return plan_kernel(plan, graph, bin, pkg_dir, tools, profile)
     let source: String = match bin_source(bin, pkg_dir)
         Some(path) => path
         None => return Err(PlanError.NoEntry(name))
-    let modules: Vec<String> = graph.closure(source.as_view())
     var objects: Vec<String> = vec_new<String>()
-    for i in 0..modules.len
-        let module: StrView = modules[i].as_view()
-        let stem: String = object_stem(module, pkg_dir, @graph.search)
-        objects.push(plan_module(plan, graph, module, stem.as_view(), tools, ModuleRole.Plain))
-
+    plan_closure(plan, graph, pkg_dir, tools, source.as_view(), plain, plain, @&objects)
+    let shape: LinkShape = program_shape(tools)
     let no_private: Vec<String> = vec_new<String>()
-    link_program(plan, name, @objects, @no_private, tools)
+    link_program(plan, name, @shape, @objects, @no_private, tools)
     Ok(())
 
-# Link the start object, `objects` and the `private` ones into
-# `<out_dir>/<name>`, less the sections `_start` does not reach
-# (src.gc_sections). A name a private object defines and a public one
-# defines too binds, for the private objects, to their own definition (rld
-# --private): ritzunit's runner is private to a test binary, so its
-# `parse_args` is not the program's.
-fn link_program(plan: @&Plan, name: StrView, objects: @Vec<String>, private: @Vec<String>,
-                tools: @Toolchain)
-    let program: String = out_path(plan, name, "")
+# True for a [[bin]] no runtime starts: a kernel, or a program that is its
+# own entry.
+fn is_kernel(bin: @Bin) -> bool
+    bin.freestanding() and not bin.link_runtime()
+
+# Compile and link a kernel as the host's build does (src.free_target): as
+# objects of its own, for its own flags, with its own linker script and no
+# start object, into `<name>.elf`.
+fn plan_kernel(plan: @&Plan, graph: @&ImportGraph, bin: @Bin, pkg_dir: StrView,
+               tools: @Toolchain, profile: @Profile) -> Result<(), PlanError>
+    let name: StrView = bin.name()
+    let declared: BinaryTarget = match bin_target(pkg_dir, bin)
+        Some(found) => found
+        None => return Err(PlanError.NoEntry(name))
+    let target: FreeTarget = match free_target(@declared, profile.opt_level())
+        Ok(chosen) => chosen
+        Err(e) => return Err(level_error(e))
+    let kind: ObjectKind = ObjectKind.kernel(name, @target)
+    var objects: Vec<String> = vec_new<String>()
+    plan_closure(plan, graph, pkg_dir, tools, declared.src_path(), @kind, @kind, @&objects)
+    let shape: LinkShape = LinkShape {
+        suffix: ELF_SUFFIX,
+        mode: target.link_mode(),
+        script: declared.linker_script(),
+        start_object: None,
+    }
+    let no_private: Vec<String> = vec_new<String>()
+    link_program(plan, name, @shape, @objects, @no_private, tools)
+    Ok(())
+
+# What a [[bin]] is linked with besides its objects, and the name it gets.
+struct LinkShape
+    suffix: StrView                 # of the linked file, after the [[bin]]'s name
+    mode: Vec<StrView>              # rld's mode flags
+    script: Option<StrView>         # the -T script
+    start_object: Option<StrView>   # the object that starts it, linked first
+
+# How a program is linked: a PIE the runtime's `_start` starts, less the
+# sections that does not reach (src.gc_sections).
+fn program_shape(tools: @Toolchain) -> LinkShape
+    var mode: Vec<StrView> = vec_new<StrView>()
+    mode.push("--pie")
+    mode.push("--no-dynamic-linker")
+    mode.push(GC_SECTIONS_FLAG)
+    LinkShape {
+        suffix: "",
+        mode: mode,
+        script: Some(tools.linker_script.as_view()),
+        start_object: Some(tools.start_object.as_view()),
+    }
+
+# Link `objects` and the `private` ones into `<out_dir>/<name><suffix>` as
+# `shape` says. A name a private object defines and a public one defines too
+# binds, for the private objects, to their own definition (rld --private):
+# ritzunit's runner is private to a test binary, so its `parse_args` is not
+# the program's.
+fn link_program(plan: @&Plan, name: StrView, shape: @LinkShape, objects: @Vec<String>,
+                private: @Vec<String>, tools: @Toolchain)
+    let program: String = out_path(plan, name, shape.suffix)
     var link: Vec<String> = vec_new<String>()
-    link.push(string_from(tools.linker.as_view()))
-    link.push(string_from("--pie"))
-    link.push(string_from("--no-dynamic-linker"))
-    link.push(string_from(GC_SECTIONS_FLAG))
-    link.push(string_from("-T"))
-    link.push(string_from(tools.linker_script.as_view()))
-    link.push(string_from("-o"))
-    link.push(string_from(program.as_view()))
-    link.push(string_from(tools.start_object.as_view()))
     var inputs: Vec<String> = vec_new<String>()
+    link.push(string_from(tools.linker.as_view()))
     inputs.push(string_from(tools.linker.as_view()))
-    inputs.push(string_from(tools.linker_script.as_view()))
-    inputs.push(string_from(tools.start_object.as_view()))
+    for i in 0..shape.mode.len
+        link.push(string_from(shape.mode[i]))
+    match shape.script
+        Some(script) =>
+            link.push(string_from("-T"))
+            link.push(string_from(script))
+            inputs.push(string_from(script))
+        None => pass
+    link.push(string_from("-o"))
+    link.push(program.clone())
+    match shape.start_object
+        Some(start) =>
+            link.push(string_from(start))
+            inputs.push(string_from(start))
+        None => pass
     var after: Vec<i64> = vec_new<i64>()
     for i in 0..objects.len
         link_input(plan, objects[i].as_view(), @&link, @&inputs, @&after)
@@ -570,7 +583,8 @@ fn link_input(plan: @Plan, object: StrView, link: @&Vec<String>, inputs: @&Vec<S
 # Compile and assemble each module of one [[lib]], then plan the archive
 # that holds them. A module an `only_for` entry names for another OS is not
 # built.
-fn plan_lib(plan: @&Plan, graph: @&ImportGraph, lib: @Lib, pkg_dir: StrView, tools: @Toolchain)
+fn plan_lib(plan: @&Plan, graph: @&ImportGraph, lib: @Lib, pkg_dir: StrView, tools: @Toolchain,
+            plain: @ObjectKind)
     let files: Vec<String> = discover_sources(pkg_dir, lib.sources())
     var objects: Vec<String> = vec_new<String>()
     for i in 0..files.len
@@ -578,7 +592,7 @@ fn plan_lib(plan: @&Plan, graph: @&ImportGraph, lib: @Lib, pkg_dir: StrView, too
         if excluded_for_os(lib, source, pkg_dir)
             continue
         let stem: String = object_stem(source, pkg_dir, @graph.search)
-        objects.push(plan_module(plan, graph, source, stem.as_view(), tools, ModuleRole.Plain))
+        objects.push(plan_module(plan, graph, source, stem.as_view(), tools, plain))
     var name: String = string_from("lib")
     name.push_str(lib.name())
     name.push_str(ARCHIVE_SUFFIX)
@@ -601,50 +615,47 @@ fn excluded_for_os(lib: @Lib, source: StrView, pkg_dir: StrView) -> bool
                 return true
     false
 
-# The steps that make `source`'s object, `<out_dir>/<stem>.o`, unless they
-# are planned already. Returns the object's path.
+# The steps that make `source`'s object of `kind`, `<out_dir>/<stem>.o` for
+# the plain one, unless they are planned already. Returns the object's path.
 fn plan_module(plan: @&Plan, graph: @&ImportGraph, source: StrView, stem: StrView,
-               tools: @Toolchain, role: ModuleRole) -> String
-    let ll: String = out_path(plan, stem, role.ll_suffix())
-    let obj: String = out_path(plan, stem, role.object_suffix())
+               tools: @Toolchain, kind: @ObjectKind) -> String
+    let name: String = kind.name_of(stem)
+    let ll: String = out_path(plan, name.as_view(), ".ll")
+    let obj: String = out_path(plan, name.as_view(), ".o")
     if plan.step_making(obj.as_view()).is_none()
         let closure: Vec<String> = graph.closure(source)
-        plan.steps.push(compile_step(source, @closure, ll.as_view(), stem, @graph.search, tools,
-                                     role))
+        plan.steps.push(compile_step(source, @closure, ll.as_view(), name.as_view(),
+                                     @graph.search, tools, kind))
         let compile: i64 = plan.steps.len - 1
-        let assemble: Step = assemble_step(ll.as_view(), obj.as_view(), stem, compile, tools,
-                                           @plan.assemble_flags)
+        let assemble: Step = assemble_step(ll.as_view(), obj.as_view(), name.as_view(), compile,
+                                           tools, @kind.assemble_flags)
         plan.steps.push(assemble)
         plan.modules.push(ModuleSteps {
             source: string_from(source), compile: compile, assemble: compile + 1,
-            role: role,
+            flags: kind.key_flags(),
         })
     obj
 
 # The object cache a guest build of `plan` with `tools` keeps in `store`:
-# keyed on the compiler's and the assembler's bytes, the plan's assemble
-# flags, the guest target and the names the plan's import search path gives
-# the sources, so a debug and a release object never share a key. None when
-# either tool cannot be read; then every module compiles. The tools are read
-# through `files`, the memo to run the plan with.
+# keyed on the compiler's and the assembler's bytes and the names the plan's
+# import search path gives the sources, and for each module on the flags of
+# its kind (ModuleSteps.flags), so a debug and a release object, or a
+# kernel's and a program's, never share a key. None when either tool cannot
+# be read; then every module compiles. The tools are read through `files`,
+# the memo to run the plan with.
 pub fn guest_object_cache(tools: @Toolchain, plan: @Plan, store: ArtifactStore,
                           files: @&FileDigests) -> Option<ObjectCache>
     let compiler: StrView = files.of(tools.compiler.as_view())?
     let assembler: StrView = files.of(tools.assembler.as_view())?
     var producer: String = string_from("rllvm:")
     producer.push_str(assembler)
-    var flags: Vec<StrView> = vec_new<StrView>()
-    for i in 0..plan.assemble_flags.len
-        flags.push(plan.assemble_flags[i].as_view())
-    let target: [4]StrView = ["--target", GUEST_TRIPLE, "--target-os", GUEST_OS]
-    flags.push_span(@target)
     let plan_path: StrView = plan.search_path.as_view()
     let inherited: StrView = env_get_or("RITZ_PATH", "")
     var search_path: String = string_new()
     format_into(@&search_path, "{plan_path}:{inherited}")
     var cache: ObjectCache = ObjectCache.new(store, path_basename(tools.compiler.as_view()),
                                              compiler, GUEST_TRIPLE,
-                                             producer.as_view(), span_from_vec<StrView>(@flags),
+                                             producer.as_view(), span_empty<StrView>(),
                                              search_path.as_view())
     cache.use_interfaces(tools.compiler.as_view())
     Some(cache)
@@ -679,25 +690,20 @@ fn bin_source(bin: @Bin, pkg_dir: StrView) -> Option<String>
 
 # Compile `source`, which reads each file of `closure`, to `ll`.
 fn compile_step(source: StrView, closure: @Vec<String>, ll: StrView, stem: StrView,
-                search: @ImportSearch, tools: @Toolchain, role: ModuleRole) -> Step
+                search: @ImportSearch, tools: @Toolchain, kind: @ObjectKind) -> Step
     var argv: Vec<String> = vec_new<String>()
     argv.push(string_from(tools.compiler.as_view()))
     argv.push(string_from(source))
     argv.push(string_from("-o"))
     argv.push(string_from(ll))
-    argv.push(string_from("--target"))
-    argv.push(string_from(GUEST_TRIPLE))
-    argv.push(string_from("--target-os"))
-    argv.push(string_from(GUEST_OS))
+    for i in 0..kind.compile_flags.len
+        argv.push(string_from(kind.compile_flags[i].as_view()))
     argv.push(string_from("-I"))
     argv.push(search.include_path())
     let deps: Vec<String> = search.dependency_arguments()
     for i in 0..deps.len
         argv.push(string_from("--dep"))
         argv.push(string_from(deps[i].as_view()))
-    let flags: Vec<StrView> = role.compile_flags()
-    for i in 0..flags.len
-        argv.push(string_from(flags[i]))
     var inputs: Vec<String> = vec_new<String>()
     inputs.push(string_from(tools.compiler.as_view()))
     for i in 0..closure.len
@@ -985,10 +991,12 @@ impl Plan
             var closure: Vec<StrView> = vec_new<StrView>()
             for j in 1..inputs.len
                 closure.push(inputs[j].as_view())
-            let compile_flags: Vec<StrView> = m.role.compile_flags()
+            var flags: Vec<StrView> = vec_new<StrView>()
+            for j in 0..m.flags.len
+                flags.push(m.flags[j].as_view())
             let module: Keyed = match cache.material_with(m.source.as_view(),
                                                              span_from_vec<StrView>(@closure),
-                                                             span_from_vec<StrView>(@compile_flags),
+                                                             span_from_vec<StrView>(@flags),
                                                              @&digests)
                 Ok(material) => Keyed.of(material)
                 Err(_) =>
