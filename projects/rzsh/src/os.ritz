@@ -21,6 +21,10 @@ import ritzlib.term { Errno }
 import ritzlib.tty { Stdout }
 import ritzlib.termsession { TermOut, TermState, term_out, term_state_raw }
 import parse { Envp, envp_ptr }
+import shebang {
+    Runner, ScriptRunner, bad_interpreter_message, binary_message, read_head, runner_of,
+}
+import ritzlib.errno { errno_from_raw }
 import rawio { out_str, err_str, in_read }
 import ritzlib.result
 import ritzlib.gvec
@@ -189,7 +193,7 @@ fn not_found(cmd: StrView)
 # Why os_spawn_start started nothing; the message is reported already.
 pub enum SpawnError
     NotFound    # no candidate on the search path starts
-    NotStarted  # the process couldn't be created
+    NotStarted  # the process couldn't be created, or a script found can't run
     NoLauncher  # the command is a Linux program, and LX_LAUNCHER is missing
 
 # The shell exit status for a failed start: 127 not found, 126 found and
@@ -213,50 +217,95 @@ pub fn no_launcher_message(cmd: StrView) -> String
 
 # Runs `args` (args[0] names it, found on `search`) and waits for it: its
 # exit status, or spawn_error_status when it doesn't start. The child's
-# environment is `env`.
-pub fn os_spawn_search(args: Span<StrView>, search: StrView, env: @Envp) -> i32
-    return match os_spawn_start(args, search, env, false)
+# environment is `env`; a script found that rzsh runs is run by `scripts`
+# on Linux (shebang.ritz).
+pub fn os_spawn_search(
+    args: Span<StrView>, search: StrView, env: @Envp, scripts: ScriptRunner
+) -> i32
+    return match os_spawn_start(args, search, env, false, scripts)
         Ok(pid) => os_wait(pid)
         Err(e) => spawn_error_status(e)
 
 # Starts `args` for os_spawn_search, or as a background job (`cmd &`): its
 # pid for os_wait.
-# Linux: fork, then the child tries each candidate with execve; a command
-# that isn't found is the child's exit 127. A fork never blocks, so
+# Linux: fork, then the child runs exec_child. A fork never blocks, so
 # `background` changes nothing here.
 [[target_os = "linux"]]
 pub fn os_spawn_start(
-    args: Span<StrView>, search: StrView, env: @Envp, background: bool
+    args: Span<StrView>, search: StrView, env: @Envp, background: bool, scripts: ScriptRunner
 ) -> Result<i32, SpawnError>
-    let cmd: StrView = args[0]
     let envp: **u8 = envp_ptr(env)
     let argv: CArgv = cargv_build(args)
-    var path: String = string_new()
     let pid: i32 = sys_fork()
     if pid < 0
         return Err(SpawnError.NotStarted)
-
     if pid == 0
-        if has_slash(cmd)
-            path.push_str(cmd)
-            sys_execve(path.as_ptr(), argv.ptrs.data, envp)
-        else
-            var pos: i64 = 0
-            while pos >= 0
-                pos = next_candidate(search, pos, cmd, @&path)
-                if pos >= 0
-                    sys_execve(path.as_ptr(), argv.ptrs.data, envp)
-        not_found(cmd)
-        sys_exit(127)
-
+        sys_exit(exec_child(args, search, @argv, envp, scripts))
     return Ok(pid)
+
+# The forked child's work: execve args[0], or each candidate for it on
+# `search`. Returns only when none of them became the program: the status
+# of a script run_if_script ran or refused, else 127, named not found.
+[[target_os = "linux"]]
+fn exec_child(
+    args: Span<StrView>, search: StrView, argv: @CArgv, envp: **u8, scripts: ScriptRunner
+) -> i32
+    let cmd: StrView = args[0]
+    var path: String = string_new()
+    if has_slash(cmd)
+        path.push_str(cmd)
+        let refused: i32 = sys_execve(path.as_ptr(), argv.ptrs.data, envp)
+        match run_if_script(path.as_view(), refused, args, scripts)
+            Some(status) => return status
+            None => pass
+    else
+        var pos: i64 = 0
+        while pos >= 0
+            pos = next_candidate(search, pos, cmd, @&path)
+            if pos >= 0
+                let refused: i32 = sys_execve(path.as_ptr(), argv.ptrs.data, envp)
+                match run_if_script(path.as_view(), refused, args, scripts)
+                    Some(status) => return status
+                    None => pass
+    not_found(cmd)
+    127
+
+# The child's turn at `path` after execve refused it (`refused`, the
+# -errno): a file the kernel could not start (ENOEXEC) or whose `#!`
+# program is missing (ENOENT) is read as a script. rzsh's own are run by
+# `scripts`, given the path and the arguments after args[0], and its status
+# returned; any other is named, 126. None, for the search to go on, for a
+# file that can't be read or another refusal.
+[[target_os = "linux"]]
+fn run_if_script(
+    path: StrView, refused: i32, args: Span<StrView>, scripts: ScriptRunner
+) -> Option<i32>
+    match errno_from_raw(refused)
+        NoExec => pass
+        NoEnt => pass
+        _ => return None
+    let head: String = match read_head(path)
+        Ok(read) => read
+        Err(_) => return None
+    match runner_of(head.as_view())
+        Some(runner) =>
+            match runner
+                Rzsh =>
+                    var words: Vec<StrView> = vec_new<StrView>()
+                    words.push(path)
+                    words.push_span(args.from(1))
+                    return Some(scripts(span_from_vec(@words)))
+                Program(program, _) => err_str(bad_interpreter_message(path, program).as_view())
+        None => err_str(binary_message(path).as_view())
+    Some(spawn_error_status(SpawnError.NotStarted))
 
 # Harland: try each candidate until one starts, the child sharing rzsh's
 # fds 0-2 and holding the session's DISPLAY. It runs while rzsh waits in
-# os_wait (a background job is waited for later).
+# os_wait (a background job is waited for later). A script found is started
+# as launch_script says; `scripts` is Linux's.
 [[target_os = "harland"]]
 pub fn os_spawn_start(
-    args: Span<StrView>, search: StrView, env: @Envp, background: bool
+    args: Span<StrView>, search: StrView, env: @Envp, background: bool, scripts: ScriptRunner
 ) -> Result<i32, SpawnError>
     return os_spawn_io(args, search, env, 0, 1, 2)
 
@@ -295,13 +344,15 @@ pub fn os_spawn_io(
                     let message: String = no_launcher_message(cmd)
                     err_str(message.as_view())
                     Err(SpawnError.NoLauncher)
+                PathError.Refused => Err(SpawnError.NotStarted)
 
 # Why one resolved path started nothing (Harland's search).
 enum PathError
     NotHere     # nothing runnable at the path: the search goes on
     NoLauncher  # a Linux program, and LX_LAUNCHER would not start
+    Refused     # a script that can't run, or a binary; reported already
 
-# True once a candidate started, or named a Linux program lx can't run.
+# True once a candidate started, or named a file that can't be run.
 [[target_os = "harland"]]
 fn search_done(started: @Result<i32, PathError>) -> bool
     match *started
@@ -309,6 +360,7 @@ fn search_done(started: @Result<i32, PathError>) -> bool
         Err(e) =>
             match e
                 PathError.NoLauncher => true
+                PathError.Refused => true
                 PathError.NotHere => false
 
 # Kernel ENOTNATIVE: the file is a Linux ELF, so LX_LAUNCHER runs it.
@@ -391,9 +443,45 @@ fn spawn_io_path(
     match spawn_configured(absolute.as_view(), args, entries, stdin_fd, stdout_fd, stderr_fd)
         Ok(pid) => Ok(pid)
         Err(e) =>
-            if e.code() != NOT_NATIVE
-                return Err(PathError.NotHere)
-            launch_foreign(absolute.as_view(), args, entries, stdin_fd, stdout_fd, stderr_fd)
+            let resolved: StrView = absolute.as_view()
+            if e.code() == NOT_NATIVE
+                return launch_foreign(resolved, args, entries, stdin_fd, stdout_fd, stderr_fd)
+            match e
+                NoExec => launch_script(resolved, args, entries, stdin_fd, stdout_fd, stderr_fd)
+                _ => Err(PathError.NotHere)
+
+# What runs a script on Harland, whose kernel starts only programs.
+[[target_os = "harland"]]
+const RZSH_PROGRAM: StrView = "/bin/rzsh"
+[[target_os = "harland"]]
+const RZSH_NAME: StrView = "rzsh"
+
+# The file at `path` the kernel refused as no program (ENOEXEC), as a
+# script: RZSH_PROGRAM runs rzsh's, its `#!` program any other, given the
+# path and the arguments after args[0]. NotHere for a file that can't be read, so the search goes
+# on; Refused, named, for a binary or a `#!` program that won't start.
+[[target_os = "harland"]]
+fn launch_script(
+    path: StrView, args: Span<StrView>, entries: [StrView],
+    stdin_fd: i32, stdout_fd: i32, stderr_fd: i32
+) -> Result<i32, PathError>
+    let head: String = match read_head(path)
+        Ok(read) => read
+        Err(_) => return Err(PathError.NotHere)
+    let runner: Runner = match runner_of(head.as_view())
+        Some(found) => found
+        None =>
+            err_str(binary_message(path).as_view())
+            return Err(PathError.Refused)
+    let program: StrView = match runner
+        Rzsh => RZSH_PROGRAM
+        Program(named, _) => named
+    let words: Vec<StrView> = runner.words(RZSH_NAME, path, args.from(1))
+    match spawn_configured(program, span_from_vec(@words), entries, stdin_fd, stdout_fd, stderr_fd)
+        Ok(pid) => Ok(pid)
+        Err(_) =>
+            err_str(bad_interpreter_message(path, program).as_view())
+            Err(PathError.Refused)
 
 # ============================================================================
 # Process and file-descriptor control (pipes, redirection)

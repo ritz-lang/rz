@@ -275,6 +275,8 @@ REPLIES = {
     "env | cat": "TMPDIR=/tmp\nRZSH_SEEN=exported\n",
     # A script run with two arguments, the second holding a space.
     "rzsh /tmp/args.sh room-1 'two words'": "2 room-1\ntwo words\n",
+    # The same script run by its name: its `#!/bin/rzsh` line picks rzsh.
+    "/tmp/args.sh room-1 'two words'": "2 room-1\ntwo words\n",
     "cat /tmp/sortb": "b\n",
     "sort /tmp/sorta /tmp/sortb": "a\nb\n",
     "cat /tmp/sorted": "a\n",

@@ -1,0 +1,119 @@
+# shebang.ritz - what runs a script: its `#!` line, or rzsh
+#
+# Harland's kernel starts only programs, and Linux's starts a script only
+# when its `#!` line names a program that is there. A file neither starts is
+# read here: no `#!` line, or one naming rzsh, means rzsh runs it; `#!PROGRAM
+# [ARG]` means PROGRAM [ARG] FILE ARGS...; a first line holding a NUL is a
+# binary, which nothing here runs.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, O_RDONLY }
+import ritzlib.fs { path_basename }
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string
+import ritzlib.strview { StrView, strview_from_bytes }
+
+# How much of a file's start is read for its `#!` line: Linux's limit.
+const HEAD_MAX: i64 = 256
+
+const SHEBANG: StrView = "#!"
+const SHELL_NAME: StrView = "rzsh"
+# `#!/usr/bin/env rzsh` names rzsh through env.
+const ENV_NAME: StrView = "env"
+
+# Runs a script started by name in the child made for it: the words are its
+# path and arguments, the value its status.
+pub type ScriptRunner = fn(Span<StrView>) -> i32
+
+# What runs a script.
+pub enum Runner
+    Rzsh
+    Program(StrView, Option<StrView>)   # `#!PROGRAM [ARG]`, views into the head
+
+# What runs a file whose first bytes are `head`; None for a binary.
+pub fn runner_of(head: StrView) -> Option<Runner>
+    let line: StrView = head.take(head.find_byte('\n'))
+    if line.find_byte(0) < line.len
+        return None
+    if not line.starts_with(SHEBANG)
+        return Some(Runner.Rzsh)
+    let named: StrView = line.skip(SHEBANG.len).trim()
+    if named.len == 0
+        return Some(Runner.Rzsh)
+    let blank: i64 = first_blank(named)
+    let program: StrView = named.take(blank)
+    let rest: StrView = named.skip(blank).trim()
+    let arg: Option<StrView> = if rest.len == 0 then None else Some(rest)
+    if names_rzsh(program, arg)
+        return Some(Runner.Rzsh)
+    Some(Runner.Program(program, arg))
+
+# The index of the first space or tab in `s`, or s.len.
+fn first_blank(s: StrView) -> i64
+    for i in 0..s.len
+        let c: u8 = s.get(i)
+        if c == ' ' or c == '\t'
+            return i
+    s.len
+
+# True for `#!.../rzsh` and `#!.../env rzsh`.
+fn names_rzsh(program: StrView, arg: Option<StrView>) -> bool
+    let name: StrView = path_basename(program)
+    if name.eq(SHELL_NAME)
+        return true
+    if not name.eq(ENV_NAME)
+        return false
+    match arg
+        Some(a) => a.eq(SHELL_NAME)
+        None => false
+
+impl Runner
+    # The words that run the script at `path`, given the arguments after the
+    # command's name, `args`: `rzsh`, or PROGRAM [ARG], then the path and
+    # `args`. They view `rzsh`, `path`, `args` and this runner's head.
+    pub fn words(self: Runner, rzsh: StrView, path: StrView, args: [StrView]) -> Vec<StrView>
+        var words: Vec<StrView> = vec_new<StrView>()
+        match self
+            Rzsh => words.push(rzsh)
+            Program(program, arg) =>
+                words.push(program)
+                match arg
+                    Some(a) => words.push(a)
+                    None => pass
+        words.push(path)
+        for a in args
+            words.push(a)
+        words
+
+# The first HEAD_MAX bytes of the file at `path`, or fewer when it is
+# shorter; the open's or the read's error.
+pub fn read_head(path: StrView) -> Result<String, Errno>
+    var file: Fd = fd_open(path, O_RDONLY, 0)?
+    defer file.close_quiet()
+    var buf: [HEAD_MAX]u8
+    let room: [u8] = @buf
+    var got: i64 = 0
+    loop
+        let n: i64 = file.read(room[got..HEAD_MAX])?
+        if n == 0
+            break
+        got += n
+        if got == HEAD_MAX
+            break
+    Ok(string_from(strview_from_bytes(room[0..got])))
+
+# The line naming a script whose `#!` program is not on this system.
+pub fn bad_interpreter_message(path: StrView, program: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "rzsh: {path}: no interpreter {program} on this system")
+    format_into(@&out, " (a script with no #! line, or #!/bin/rzsh, runs in rzsh)\n")
+    out
+
+# The line naming a file that is neither a program nor a script.
+pub fn binary_message(path: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "rzsh: {path}: cannot run a binary file\n")
+    out

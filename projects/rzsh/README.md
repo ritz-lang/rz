@@ -39,6 +39,15 @@ The shell provides basic interactive use: a prompt, command history, line editin
     up on PATH. The status is the last line's; a missing file is 127 and an
     unreadable one 126, named on stderr; a file that sources itself stops 32
     levels down with an error.
+  - A script runs by its name too (`./start.sh room-1`, or a name found on
+    PATH), in a shell of its own that holds only exported variables. rzsh
+    reads its first line when the kernel won't start it: Harland's never
+    starts a script, and Linux's only when its `#!` program is there. No
+    `#!` line, or one naming rzsh (`#!/bin/rzsh`, `#!/usr/bin/env rzsh`), and
+    rzsh runs it; another `#!PROGRAM [ARG]` runs PROGRAM [ARG] FILE ARGS if
+    that program is on the system, else the error names it (status 126), as
+    it does a binary that is not a program. A script on Linux still needs
+    its execute bit.
   - `set -a` exports every later assignment until `set +a`, so a plain
     `KEY=VALUE` env file can be exported in one line, and `set -- ARGS`
     replaces the arguments:

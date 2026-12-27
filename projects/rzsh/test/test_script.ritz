@@ -5,7 +5,7 @@
 # a captured child that owns a ShellState, enters that directory and runs
 # lines through run_line, so nothing leaks between cases.
 
-import ritzlib.fs { chdir, mkdir, unlink, write_file }
+import ritzlib.fs { chdir, chmod, mkdir, unlink, write_file }
 import ritzlib.string
 import ritzlib.strview { StrView, strview_from_bytes }
 import ritzlib.testlib { Captured, buf_eq, buf_contains, capture, sandbox_path }
@@ -292,4 +292,82 @@ fn test_run_script_gives_the_script_its_name_and_arguments() -> i32
     put("args.sh", "echo $0\necho $# $1\necho \"$2\"\nexit 3")
     expect(script_with_args, "./args.sh\n2 room-1\ntwo words\n", 3)
     tidy(["args.sh"])
+    0
+
+# ----------------------------------------------------------------------------
+# A script run by name
+# ----------------------------------------------------------------------------
+
+const RUNNABLE: i32 = 493          # 0755
+const NOT_RUNNABLE: i32 = 420      # 0644
+
+# Write `text` to the scratch file `name`, with permission bits `mode`.
+[[test_helper]]
+fn put_mode(name: StrView, text: StrView, mode: i32)
+    put(name, text)
+    let path: String = scratch_file(name)
+    match chmod(path.as_view(), mode)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the scratch file's mode is set"
+
+fn by_name() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line("./byname.sh room-1 'two words'")
+
+[[test]]
+fn test_a_script_with_no_shebang_runs_by_name_with_its_arguments() -> i32
+    put_mode("byname.sh", "echo $0 $#\necho \"$2\"\nexit 4", RUNNABLE)
+    expect(by_name, "./byname.sh 2\ntwo words\n", 4)
+    tidy(["byname.sh"])
+    0
+
+fn on_path() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    var line: String = string_new()
+    format_into(@&line, "PATH=/nowhere:{dir_view()} ; onpath x ; onpath-bg y & wait")
+    run_line(line.as_view())
+
+[[test]]
+fn test_a_script_on_path_runs_by_name_and_in_the_background() -> i32
+    put_mode("onpath", "#!/bin/rzsh\necho on path $1", RUNNABLE)
+    put_mode("onpath-bg", "echo in the background $1", RUNNABLE)
+    expect(on_path, "on path x\nin the background y\n", 0)
+    tidy(["onpath", "onpath-bg"])
+    0
+
+fn fresh_shell() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line("LOCAL=l ; export EXP=e ; set -a ; ./fresh.sh a ; echo back $# $INNER")
+
+[[test]]
+fn test_a_script_by_name_gets_a_fresh_shell_of_its_own() -> i32
+    # Only exported variables reach it, and nothing it sets comes back.
+    put_mode("fresh.sh", "echo [$LOCAL] [$EXP] $#\nINNER=leak\necho [$INNER]", RUNNABLE)
+    expect(fresh_shell, "[] [e] 1\n[leak]\nback 0\n", 0)
+    tidy(["fresh.sh"])
+    0
+
+fn refused_scripts() -> i32
+    var st: ShellState = shell_state_new()
+    enter(@&st)
+    run_line("./elsewhere.sh ; echo $? ; ./blob ; echo $? ; ./notes.txt")
+
+[[test]]
+fn test_a_script_rzsh_cannot_run_is_refused_and_named() -> i32
+    put_mode("elsewhere.sh", "#!/no/such/interpreter -x\necho ran", RUNNABLE)
+    put_mode("blob", "\x00\x01binary", RUNNABLE)
+    put_mode("notes.txt", "echo ran", NOT_RUNNABLE)
+    match capture(refused_scripts)
+        Ok(c) =>
+            assert buf_eq(c.output(), "126\n126\n"), "neither ran"
+            assert c.status.exit_code != 0, "a file not marked runnable is not run"
+            assert buf_contains(c.err_output(), "/no/such/interpreter"), "names the interpreter"
+            assert buf_contains(c.err_output(), "binary"), "says it is a binary"
+        Err(_) =>
+            assert false, "capture"
+    tidy(["elsewhere.sh", "blob", "notes.txt"])
     0
