@@ -74,6 +74,8 @@ pub enum SynthHit
     NotSynth                # outside them: the host's path
     Missing                 # inside one, and not a node
     Found(Node)
+    FdInfo(i64)             # a descriptor's /proc/<pid>/fdinfo file, open or not
+    Pts(i64)                # a pseudo-terminal's slave, /dev/pts/N, there or not
 
 struct Entry
     path: StrView
@@ -199,7 +201,37 @@ impl SynthFs
             Sysfs => 0x6265_6572
             Cgroup2 => 0x6367_7270
 
+# The device node each numbered node of /dev is, as st_rdev packs it.
+struct Device
+    node: Node
+    number: u32
+
+const DEVICES: [7]Device = [
+    Device { node: Node.DevNull, number: 0x103 },
+    Device { node: Node.DevZero, number: 0x105 },
+    Device { node: Node.DevFull, number: 0x107 },
+    Device { node: Node.DevRandom, number: 0x108 },
+    Device { node: Node.DevUrandom, number: 0x109 },
+    Device { node: Node.DevTty, number: 0x500 },
+    Device { node: Node.DevPtmx, number: 0x502 },
+]
+
+# The node character device `number` opens, or None when lxk has no such
+# device.
+pub fn node_of_device(number: u32) -> Option<Node>
+    for device in DEVICES
+        if device.number == number
+            return Some(device.node)
+    None
+
 impl Node
+    # The st_rdev of a device node; None for any other.
+    pub fn device(self: Node) -> Option<u32>
+        for device in DEVICES
+            if (device.node as u8) == (self as u8)
+                return Some(device.number)
+        None
+
     # The file system the node is on; None for an account file, which is on
     # the root's.
     pub fn file_system(self: Node) -> Option<SynthFs>
@@ -253,6 +285,12 @@ pub fn synth_lookup(path: StrView) -> SynthHit
     for e in ENTRIES
         if e.path.eq(bare)
             return SynthHit.Found(e.node)
+    match number_under(bare, "/proc/self/fdinfo/")
+        Some(fd) => return SynthHit.FdInfo(fd)
+        None => pass
+    match number_under(bare, "/dev/pts/")
+        Some(number) => return SynthHit.Pts(number)
+        None => pass
     for root in TREES
         if under(bare, root)
             return SynthHit.Missing
@@ -273,7 +311,7 @@ fn names_accounts(hit: SynthHit) -> bool
             match node
                 EtcPasswd | EtcGroup => true
                 _ => false
-        NotSynth | Missing => false
+        NotSynth | Missing | FdInfo | Pts => false
 
 fn dirent_type(class: NodeClass) -> u8
     match class
@@ -297,6 +335,30 @@ pub fn synth_dirents(dir: Node, out: [u8]) -> Result<i64, FitError>
                     if at == 0
                         return Err(FitError.Tight)
                     return Ok(at)
+    Ok(at)
+
+# The inode of /dev/pts/`number`, as devpts numbers them: past its root's
+# and ptmx's.
+pub fn pts_ino(number: i64) -> u64
+    (number + 3) as u64
+
+# The st_rdev of /dev/pts/`number`: a UNIX 98 slave's major, 136.
+pub fn pts_device(number: i64) -> u32
+    (136 << 8) | (number as u32)
+
+# The records of /dev/pts: a device for each `live[number]`. Err(Tight)
+# when the first does not fit `out`.
+pub fn pts_dirents(live: [bool], out: [u8]) -> Result<i64, FitError>
+    var at: i64 = 0
+    var digits: [FMT_DEC_MAX]u8
+    for number in 0..live.len
+        if live[number]
+            let name: StrView = fmt_i64_into(@digits, number)
+            match write_dirent(out, at, pts_ino(number), number + 1, DT_CHR, name)
+                Some(n) =>
+                    at += n
+                None =>
+                    return if at == 0 then Err(FitError.Tight) else Ok(at)
     Ok(at)
 
 # The records of /proc/self/fd: one link per open descriptor, named by its
@@ -536,7 +598,34 @@ fn pid_node(inner: StrView) -> SynthHit
         "" => SynthHit.Found(Node.ProcSelf)
         "/stat" => SynthHit.Found(Node.ProcStat)
         "/status" => SynthHit.Found(Node.ProcStatus)
-        _ => SynthHit.Missing
+        _ =>
+            match number_under(inner, "/fdinfo/")
+                Some(fd) => SynthHit.FdInfo(fd)
+                None => SynthHit.Missing
+
+# The number N of a path `<dir>N`, as its listing writes it: decimal, with
+# no sign and no leading zero.
+fn number_under(path: StrView, dir: StrView) -> Option<i64>
+    if not path.starts_with(dir)
+        return None
+    let digits: StrView = path.skip(dir.len)
+    for b in digits
+        if b < '0' or b > '9'
+            return None
+    if digits.len > 1 and digits.get(0) == '0'
+        return None
+    digits.parse_i64()
+
+# /proc/<pid>/fdinfo/N: the descriptor's position, its open flags as fcntl
+# F_GETFL and its close-on-exec flag give them, and its mount in MOUNTINFO.
+pub fn write_fdinfo(out: @&Fill, pos: i64, flags: u64, mount: u64)
+    format_into(out, "pos:\t{pos}\nflags:\t0")
+    var shift: i64 = 18
+    while shift >= 0
+        let digit: u64 = (flags >> (shift as u64)) & 7
+        format_into(out, "{digit}")
+        shift -= 3
+    format_into(out, "\nmnt_id:\t{mount}\n")
 
 # The fd number named by `/proc/self/fd/N`. None when `path` is not that
 # form, or the text after the prefix is not a whole decimal.
@@ -576,6 +665,7 @@ pub fn readlink_bytes(path: StrView, pid: i64, exe: StrView, out: [u8]) -> Resul
     match synth_lookup(path)
         NotSynth => Err(LinkError.Host)
         Missing => Err(LinkError.Missing)
+        FdInfo | Pts => Err(LinkError.NotLink)
         Found(node) =>
             match node
                 ProcSelf =>

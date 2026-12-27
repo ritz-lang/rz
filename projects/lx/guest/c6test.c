@@ -41,6 +41,7 @@ typedef unsigned int u32;
 #define SYS_ioctl 16
 #define SYS_socketpair 53
 #define FIONBIO 0x5421
+#define SYS_getsockopt 55
 #define SYS_getrlimit 97
 #define SYS_getuid 102
 #define SYS_setuid 105
@@ -118,7 +119,14 @@ typedef unsigned int u32;
 #define SYS_setpriority 141
 #define SYS_fadvise64 221
 #define SYS_waitid 247
+#define SYS_mknod 133
+#define SYS_dup 32
+#define SYS_lseek 8
+#define SYS_fstat 5
+#define SYS_link 86
+#define SYS_fchmod 91
 #define ECHILD 10
+#define ENXIO 6
 #define ESPIPE 29
 
 #define PROT_RW 3
@@ -2113,6 +2121,623 @@ static void test_eof_after_a_child(void) {
     eof_on_an_inherited_listener();
 }
 
+/* The type and permission bits of `path`, or an errno. */
+static i64 mode_of(const char *path) {
+    u64 st[18];
+    i64 r = sys2(SYS_stat, path, st);
+    return r < 0 ? r : (i64)(st[3] & 0xFFFFFFFF);
+}
+
+#define O_WR 1
+#define O_RDWR_ 2
+#define O_NB 04000
+#define S_FIFO 010000
+#define FIFO "/tmp/c6fifo"
+
+struct pollfd64 {
+    int fd;
+    short events;
+    short revents;
+};
+
+/* poll's revents for `fd` now. */
+static i64 ready_now(i64 fd, short events) {
+    struct pollfd64 p = {(int)fd, events, 0};
+    i64 r = sys3(SYS_poll, &p, 1, 0);
+    return r < 0 ? r : p.revents;
+}
+
+/* The exit status of a child that ended by itself, else -1. */
+static int exit_of(i64 child) {
+    int status = -1;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    return (status & 127) == 0 ? (status >> 8) & 255 : -1;
+}
+
+static void test_fifo_file(void) {
+    sys1(SYS_unlink, FIFO);
+    i64 r = sys3(SYS_mknod, FIFO, S_FIFO | 0622, 0);
+    check("mknod makes a FIFO", r == 0, r);
+    r = sys3(SYS_mknod, FIFO, S_FIFO | 0622, 0);
+    check("mknod over a name", r == -EEXIST, r);
+    u64 st[18];
+    r = sys2(SYS_stat, FIFO, st);
+    check("a FIFO's stat", r == 0 && (st[3] & 0170000) == S_FIFO && st[6] == 0, st[3] & 0xFFFFFFFF);
+    r = sys2(SYS_chmod, FIFO, 0600);
+    i64 mode = mode_of(FIFO);
+    check("a FIFO's chmod", r == 0 && mode == (S_FIFO | 0600), mode);
+    r = sys2(SYS_truncate, FIFO, 0);
+    check("truncate of a FIFO", r == -EINVAL, r);
+    r = sys3(SYS_open, FIFO, O_WR | O_NB, 0);
+    check("a FIFO with no reader refuses a nonblocking writer", r == -ENXIO, r);
+
+    i64 rd = sys3(SYS_open, FIFO, O_NB, 0);
+    check("a nonblocking reader opens alone", rd >= 0, rd);
+    r = ready_now(rd, 1);
+    check("no hangup before the first writer", r == 0, r);
+    char got[8];
+    r = sys3(SYS_read, rd, got, sizeof got);
+    check("a FIFO with no writer reads its end", r == 0, r);
+    i64 wr = sys3(SYS_open, FIFO, O_WR | 01000, 0); /* O_TRUNC */
+    check("a writer joins the reader", wr >= 0, wr);
+    r = sys3(SYS_read, rd, got, sizeof got);
+    check("an empty FIFO with a writer would block", r == -EAGAIN, r);
+    /* A second reader, blocking: O_NONBLOCK belongs to each open. */
+    i64 rd2 = sys3(SYS_open, FIFO, 0, 0);
+    r = sys2(SYS_fcntl, rd2, 3);
+    check("each open has its own O_NONBLOCK", rd2 >= 0 && (r & O_NB) == 0, r);
+    r = sys2(SYS_fcntl, rd, 3);
+    check("and keeps it", (r & O_NB) != 0, r);
+    r = sys3(SYS_write, wr, "abc", 3);
+    i64 k = sys3(SYS_read, rd2, got, sizeof got);
+    check("one FIFO, two opens", r == 3 && k == 3 && got[0] == 'a' && got[2] == 'c', k);
+    i64 wr2 = sys1(SYS_dup, wr);
+    sys1(SYS_close, wr);
+    r = ready_now(rd, 1);
+    check("a dup keeps the writer", r == 0, r);
+    sys1(SYS_close, wr2);
+    r = ready_now(rd, 1);
+    check("the last writer's close hangs up", (r & 16) != 0, r);
+
+    u64 open_st[18];
+    r = sys2(SYS_fstat, rd, open_st);
+    check("fstat of a FIFO is its file's", r == 0 && open_st[1] == st[1] && (open_st[3] & 0xFFFFFFFF) == (S_FIFO | 0600),
+          open_st[3] & 0xFFFFFFFF);
+    r = sys2(SYS_fchmod, rd, 0640);
+    mode = mode_of(FIFO);
+    check("fchmod of a FIFO", r == 0 && mode == (S_FIFO | 0640), mode);
+    r = sys3(SYS_lseek, rd, 0, 0);
+    check("a FIFO does not seek", r == -ESPIPE, r);
+    r = sys1(SYS_fsync, rd);
+    check("fsync of a FIFO", r == -EINVAL, r);
+
+    sys2(SYS_link, FIFO, FIFO "2");
+    wr = sys3(SYS_open, FIFO "2", O_WR | O_NB, 0);
+    check("a hard link is the same FIFO", wr >= 0, wr);
+    sys1(SYS_close, wr);
+    sys2(SYS_rename, FIFO "2", FIFO "3");
+    sys1(SYS_unlink, FIFO);
+    wr = sys3(SYS_open, FIFO "3", O_WR | O_NB, 0);
+    check("and so is a renamed one", wr >= 0, wr);
+    sys1(SYS_close, wr);
+    sys1(SYS_unlink, FIFO "3");
+    sys3(SYS_mknod, FIFO "3", S_FIFO | 0600, 0);
+    wr = sys3(SYS_open, FIFO "3", O_WR | O_NB, 0);
+    check("a new FIFO is not the unlinked one", wr == -ENXIO, wr);
+    sys1(SYS_unlink, FIFO "3");
+    sys1(SYS_close, rd);
+    sys1(SYS_close, rd2);
+}
+
+static void on_alarm(int sig) { (void)sig; }
+
+/* open(2)'s rendezvous, and the ends a dead or interrupted opener gives up. */
+static void test_fifo_opens(void) {
+    sys1(SYS_unlink, FIFO);
+    sys3(SYS_mknod, FIFO, S_FIFO | 0600, 0);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sleep_ms(100);
+        i64 wr = sys3(SYS_open, FIFO, O_WR, 0);
+        i64 w = sys3(SYS_write, wr, "hi", 2);
+        sys1(SYS_exit, w == 2 ? 3 : 4);
+    }
+    char got[8];
+    i64 rd = sys3(SYS_open, FIFO, 0, 0);
+    i64 r = sys3(SYS_read, rd, got, sizeof got);
+    check("a reader waits for its writer", rd >= 0 && r == 2 && got[1] == 'i', r);
+    r = sys3(SYS_read, rd, got, sizeof got);
+    int code = exit_of(child);
+    check("and reads the end after it", r == 0 && code == 3, code);
+    sys1(SYS_close, rd);
+
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sleep_ms(100);
+        i64 brief = sys3(SYS_open, FIFO, O_NB, 0);
+        sys1(SYS_exit, brief >= 0 ? 5 : 6);
+    }
+    i64 wr = sys3(SYS_open, FIFO, O_WR, 0);
+    code = exit_of(child);
+    check("a writer waits for its reader, however brief", wr >= 0 && code == 5, wr);
+    sys1(SYS_close, wr);
+
+    /* A killed opener leaves no end behind. */
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, sys3(SYS_open, FIFO, 0, 0));
+    }
+    sleep_ms(100);
+    wr = sys3(SYS_open, FIFO, O_WR | O_NB, 0);
+    check("a waiting reader counts as one", wr >= 0, wr);
+    sys1(SYS_close, wr);
+    exit_of(child);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, sys3(SYS_open, FIFO, 0, 0));
+    }
+    sleep_ms(100);
+    sys2(SYS_kill, child, 9);
+    exit_of(child);
+    wr = sys3(SYS_open, FIFO, O_WR | O_NB, 0);
+    check("a killed one does not", wr == -ENXIO, wr);
+
+    /* Nor does one a signal interrupts. */
+    i64 me = sys0(SYS_getpid);
+    set_handler(14, (u64)on_alarm, 0);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sleep_ms(100);
+        sys2(SYS_kill, me, 14);
+        sys1(SYS_exit, 0);
+    }
+    rd = sys3(SYS_open, FIFO, 0, 0);
+    exit_of(child);
+    set_default(14);
+    check("a signal ends a waiting open", rd == -EINTR, rd);
+    wr = sys3(SYS_open, FIFO, O_WR | O_NB, 0);
+    check("and gives its end back", wr == -ENXIO, wr);
+
+    i64 both = sys3(SYS_open, FIFO, O_RDWR_, 0);
+    r = sys3(SYS_write, both, "xyz", 3);
+    i64 k = sys3(SYS_read, both, got, sizeof got);
+    check("one open of both ends talks to itself", both >= 0 && r == 3 && k == 3, k);
+    int kind = 0;
+    int kind_len = 4;
+    r = sys6(SYS_getsockopt, both, 1, 3, (i64)&kind, (i64)&kind_len, 0);
+    check("and is no socket", r == -88, r);
+    r = ready_now(both, 1 | 4);
+    check("it polls writable and not readable", r == 4, r);
+    sys1(SYS_close, both);
+    rd = sys3(SYS_open, FIFO, O_NB, 0);
+    r = sys3(SYS_read, rd, got, sizeof got);
+    check("its last close empties the FIFO", r == 0, r);
+    sys1(SYS_close, rd);
+    sys1(SYS_unlink, FIFO);
+}
+
+/* mknod's other types. A device node needs CAP_MKNOD. */
+#define NODE "/tmp/c6node"
+static void test_nodes(void) {
+    sys1(SYS_unlink, NODE);
+    i64 r = sys3(SYS_mknod, NODE, 0600, 0);
+    i64 mode = mode_of(NODE);
+    check("mknod of no type makes a file", r == 0 && mode == (0100000 | 0600), mode);
+    sys1(SYS_unlink, NODE);
+    r = sys3(SYS_mknod, NODE, 0140000 | 0600, 0);
+    mode = mode_of(NODE);
+    check("mknod makes a socket nobody serves", r == 0 && mode == (0140000 | 0600), mode);
+    r = sys3(SYS_open, NODE, 0, 0);
+    check("which does not open", r == -ENXIO, r);
+    sys1(SYS_unlink, NODE);
+    r = sys3(SYS_mknod, NODE, 0040000 | 0600, 0);
+    check("mknod makes no directory", r == -EPERM, r);
+    r = sys3(SYS_mknod, NODE, 0030000 | 0600, 0);
+    check("nor a type there is not", r == -EINVAL, r);
+    r = sys3(SYS_mknod, NODE, 0020000 | 0666, 0x105);
+    if (sys0(SYS_getuid) != 0) {
+        check("a device node needs privilege", r == -EPERM, r);
+        return;
+    }
+    u64 st[18];
+    sys2(SYS_stat, NODE, st);
+    check("mknod makes a device node", r == 0 && (st[3] & 0170000) == 0020000 && st[5] == 0x105, st[5]);
+    char got[4] = {1, 1, 1, 1};
+    i64 fd = sys3(SYS_open, NODE, 0, 0);
+    r = sys3(SYS_read, fd, got, 4);
+    check("node 1:5 is /dev/zero", r == 4 && got[3] == 0, r);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, NODE);
+}
+
+#define SYS_setsid 112
+#define SYS_setpgid 109
+#define EIO 5
+#define ENOTTY 25
+#define ESRCH 3
+#define TCGETS 0x5401
+#define TCSETS 0x5402
+#define TIOCSCTTY 0x540E
+#define TIOCGPGRP 0x540F
+#define TIOCSPGRP 0x5410
+#define TIOCGWINSZ 0x5413
+#define TIOCSWINSZ 0x5414
+#define TIOCNOTTY 0x5422
+#define TIOCGSID 0x5429
+#define TIOCGPTN 0x80045430
+#define TIOCSPTLCK 0x40045431
+#define TIOCGPTPEER 0x5441
+#define O_NOCTTY_ 0400
+
+struct ktermios {
+    u32 iflag, oflag, cflag, lflag;
+    unsigned char line;
+    unsigned char cc[19];
+};
+
+/* A terminal: its two ends, and the slave's path. */
+struct pty {
+    i64 master;
+    i64 slave;
+    int number;
+    char path[16];
+};
+
+/* A new terminal with its slave unlocked and not yet open. */
+static i64 pty_new(struct pty *p) {
+    p->slave = -1;
+    p->master = sys3(SYS_open, "/dev/ptmx", O_RDWR_ | O_NOCTTY_, 0);
+    if (p->master < 0) {
+        return p->master;
+    }
+    i64 r = sys3(SYS_ioctl, p->master, TIOCGPTN, &p->number);
+    int zero = 0;
+    if (r == 0) {
+        r = sys3(SYS_ioctl, p->master, TIOCSPTLCK, &zero);
+    }
+    const char *dir = "/dev/pts/";
+    int n = 0;
+    while (dir[n] != 0) {
+        p->path[n] = dir[n];
+        n++;
+    }
+    if (p->number >= 100) {
+        p->path[n++] = (char)('0' + p->number / 100);
+    }
+    if (p->number >= 10) {
+        p->path[n++] = (char)('0' + p->number / 10 % 10);
+    }
+    p->path[n++] = (char)('0' + p->number % 10);
+    p->path[n] = 0;
+    return r;
+}
+
+/* That, and its slave open: not as the caller's controlling terminal. */
+static i64 pty_pair(struct pty *p) {
+    i64 r = pty_new(p);
+    if (r < 0) {
+        return r;
+    }
+    p->slave = sys3(SYS_open, p->path, O_RDWR_ | O_NOCTTY_, 0);
+    return p->slave;
+}
+
+static void pty_close(struct pty *p) {
+    sys1(SYS_close, p->slave);
+    sys1(SYS_close, p->master);
+}
+
+/* A read of `fd` that must give exactly `want`. */
+static int reads(i64 fd, const char *want) {
+    char got[64];
+    i64 n = sys3(SYS_read, fd, got, sizeof got);
+    if (n != (i64)len(want)) {
+        return 0;
+    }
+    for (i64 i = 0; i < n; i++) {
+        if (got[i] != want[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static void type(i64 fd, const char *text) { sys3(SYS_write, fd, text, len(text)); }
+
+/* The signal that ended `child`, 0 if none did. */
+static i64 killer_of(i64 child) {
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    return status & 127;
+}
+
+static void test_pty_names(void) {
+    i64 m = sys3(SYS_open, "/dev/ptmx", O_RDWR_ | O_NOCTTY_, 0);
+    int number = -1;
+    i64 r = sys3(SYS_ioctl, m, TIOCGPTN, &number);
+    check("/dev/ptmx opens a new terminal", m >= 0 && r == 0 && number >= 0, r);
+    sys1(SYS_close, m);
+    struct pty p;
+    r = pty_new(&p);
+    int one = 1;
+    sys3(SYS_ioctl, p.master, TIOCSPTLCK, &one);
+    r = sys3(SYS_open, p.path, O_RDWR_ | O_NOCTTY_, 0);
+    check("a locked slave does not open", r == -EIO, r);
+    int zero = 0;
+    sys3(SYS_ioctl, p.master, TIOCSPTLCK, &zero);
+    p.slave = sys3(SYS_open, p.path, O_RDWR_ | O_NOCTTY_, 0);
+    check("an unlocked one does", p.slave >= 0, p.slave);
+    u64 st[18];
+    u64 fst[18];
+    r = sys2(SYS_stat, p.path, st);
+    check("a slave is device 136:N", r == 0 && (st[3] & 0170000) == 0020000 && st[5] == (u64)(0x8800 | p.number), st[5]);
+    r = sys2(SYS_fstat, p.slave, fst);
+    check("its fstat agrees", r == 0 && fst[1] == st[1] && fst[0] == st[0] && fst[5] == st[5], fst[1]);
+    check("/dev/pts lists it", lists("/dev/pts", p.path + 9), p.number);
+    r = sys2(SYS_chmod, p.path, 0600);
+    check("chmod of a slave", r == 0 && (mode_of(p.path) & 07777) == 0600, mode_of(p.path));
+    struct pty q;
+    r = pty_pair(&q);
+    check("two terminals have two numbers", r >= 0 && q.number != p.number, q.number);
+    pty_close(&q);
+    r = sys3(SYS_ioctl, p.master, TIOCGPTPEER, O_RDWR_ | O_NOCTTY_);
+    type(p.master, "x\n");
+    check("TIOCGPTPEER opens the slave", r >= 0 && reads(r, "x\n"), r);
+    sys1(SYS_close, r);
+    sys1(SYS_close, p.master);
+    r = sys3(SYS_open, p.path, O_RDWR_ | O_NOCTTY_, 0);
+    check("a closed master's slave has no name", r == -ENOENT || r == -EIO, r);
+    sys1(SYS_close, p.slave);
+}
+
+static void test_pty_lines(void) {
+    struct pty p;
+    i64 r = pty_pair(&p);
+    type(p.master, "hix\177\r");
+    check("a typed line is read edited", r >= 0 && reads(p.slave, "hi\n"), r);
+    check("and echoed", reads(p.master, "hix\b \b\r\n"), 0);
+    type(p.slave, "a\nb");
+    check("output newlines go as CR LF", reads(p.master, "a\r\nb"), 0);
+    type(p.master, "ab\004\004");
+    check("^D ends a line with no newline", reads(p.slave, "ab"), 0);
+    check("and an empty one is the end", reads(p.slave, ""), 0);
+    r = ready_now(p.slave, 1 | 4);
+    check("poll of an idle slave", r == 4, r);
+    type(p.master, "z");
+    r = ready_now(p.slave, 1 | 4);
+    check("half a line is not readable", r == 4, r);
+    type(p.master, "\n");
+    r = ready_now(p.slave, 1 | 4);
+    check("a line is", r == 5, r);
+    reads(p.slave, "z\n");
+
+    struct ktermios t;
+    r = sys3(SYS_ioctl, p.slave, TCGETS, &t);
+    check("a terminal's first attributes", r == 0 && t.iflag == 0x500 && t.oflag == 5 && t.lflag == 0x8a3b && t.cc[4] == 4, t.lflag);
+    t.lflag = 0;
+    t.iflag = 0;
+    t.oflag = 0;
+    t.cc[5] = 1;
+    t.cc[6] = 0;
+    r = sys3(SYS_ioctl, p.master, TCSETS, &t);
+    i64 before = now_ms();
+    int nothing = reads(p.slave, "");
+    i64 took = now_ms() - before;
+    check("VTIME ends a read of nothing", r == 0 && nothing && took >= 90, took);
+    t.cc[5] = 0;
+    t.cc[6] = 1;
+    sys3(SYS_ioctl, p.slave, TCSETS, &t);
+    while (ready_now(p.master, 1) & 1) {
+        char junk[64];
+        sys3(SYS_read, p.master, junk, sizeof junk);
+    }
+    type(p.master, "\003\r");
+    check("a raw terminal reads what is typed", reads(p.slave, "\003\r"), 0);
+    r = ready_now(p.master, 1);
+    check("and echoes none of it", r == 0, r);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sleep_ms(50);
+        type(p.master, "late");
+        sys1(SYS_exit, 0);
+    }
+    check("a read waits for its byte", reads(p.slave, "late"), 0);
+    exit_of(child);
+
+    sys3(SYS_fcntl, p.slave, 4, O_NB | O_RDWR_);
+    char got[8];
+    r = sys3(SYS_read, p.slave, got, sizeof got);
+    check("a nonblocking read of nothing", r == -EAGAIN, r);
+    type(p.slave, "bye");
+    sys1(SYS_close, p.slave);
+    r = ready_now(p.master, 1);
+    check("the last slave's close hangs up", (r & 16) != 0, r);
+    check("behind what it wrote", reads(p.master, "bye"), 0);
+    r = sys3(SYS_read, p.master, got, sizeof got);
+    check("then the master reads EIO", r == -EIO, r);
+    sys1(SYS_close, p.master);
+}
+
+/* A child that leads a session on `p`, and opens its /dev/tty. */
+static i64 on_terminal(struct pty *p) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_close, p->master);
+        sys0(SYS_setsid);
+        sys3(SYS_ioctl, p->slave, TIOCSCTTY, 0);
+    }
+    return child;
+}
+
+static volatile int winches;
+static void on_winch(int sig) {
+    (void)sig;
+    winches++;
+}
+
+static void test_controlling_terminal(void) {
+    struct pty p;
+    pty_pair(&p);
+    int group = 0;
+    i64 r = sys3(SYS_ioctl, p.slave, TIOCGPGRP, &group);
+    check("a terminal not the caller's has no group for it", r == -ENOTTY, r);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        i64 me = sys0(SYS_setsid);
+        int g = 0, s = 0;
+        int code = sys3(SYS_open, "/dev/tty", O_RDWR_, 0) == -ENXIO ? 0 : 1;
+        if (code == 0 && sys3(SYS_ioctl, p.slave, TIOCSCTTY, 0) != 0) {
+            code = 2;
+        }
+        i64 tty = sys3(SYS_open, "/dev/tty", O_RDWR_, 0);
+        if (code == 0 && (tty < 0 || sys3(SYS_write, tty, "own", 3) != 3)) {
+            code = 3;
+        }
+        if (code == 0 && (sys3(SYS_ioctl, tty, TIOCGPGRP, &g) != 0 || g != me)) {
+            code = 4;
+        }
+        if (code == 0 && (sys3(SYS_ioctl, tty, TIOCGSID, &s) != 0 || s != me)) {
+            code = 5;
+        }
+        i64 kid = sys0(SYS_fork);
+        if (kid == 0) {
+            sys1(SYS_exit, sys3(SYS_open, "/dev/tty", O_RDWR_, 0) >= 0 ? 0 : 1);
+        }
+        if (exit_of(kid) != 0 && code == 0) {
+            code = 6;
+        }
+        set_handler(1, 1, 0); /* TIOCNOTTY hangs up the leader's own group */
+        if (code == 0 && sys3(SYS_ioctl, tty, TIOCNOTTY, 0) != 0) {
+            code = 7;
+        }
+        if (code == 0 && sys3(SYS_open, "/dev/tty", O_RDWR_, 0) != -ENXIO) {
+            code = 8;
+        }
+        if (code == 0 && (sys3(SYS_open, p.path, O_RDWR_, 0) < 0 || sys3(SYS_open, "/dev/tty", O_RDWR_, 0) < 0)) {
+            code = 9; /* a session leader's plain open takes the terminal */
+        }
+        sys1(SYS_exit, code);
+    }
+    int code = exit_of(child);
+    check("a session takes and leaves its terminal", code == 0, code);
+    check("/dev/tty is that terminal", reads(p.master, "own"), 0);
+
+    child = on_terminal(&p);
+    if (child == 0) {
+        type(p.slave, "up");
+        sys1(SYS_pause, 0);
+        sys1(SYS_exit, 0);
+    }
+    reads(p.master, "up");
+    r = sys3(SYS_ioctl, p.slave, TIOCSCTTY, 0);
+    check("another session's terminal is not for taking", r == -EPERM, r);
+    type(p.master, "\003");
+    r = killer_of(child);
+    check("^C ends the foreground group", r == 2, r);
+
+    reads(p.master, "^C");
+    child = on_terminal(&p);
+    if (child == 0) {
+        set_handler(28, (u64)on_winch, 0);
+        type(p.slave, "up");
+        while (winches == 0) {
+            sleep_ms(5);
+        }
+        unsigned short size[4] = {0, 0, 0, 0};
+        sys3(SYS_ioctl, p.slave, TIOCGWINSZ, size);
+        sys1(SYS_exit, size[0] == 41 && size[1] == 99 ? 0 : 1);
+    }
+    reads(p.master, "up");
+    unsigned short size[4] = {41, 99, 0, 0};
+    sys3(SYS_ioctl, p.master, TIOCSWINSZ, size);
+    code = exit_of(child);
+    check("a new window size is told to the foreground", code == 0, code);
+
+    child = on_terminal(&p);
+    if (child == 0) {
+        type(p.slave, "up");
+        sys1(SYS_pause, 0);
+        sys1(SYS_exit, 0);
+    }
+    reads(p.master, "up");
+    sys1(SYS_close, p.master);
+    r = killer_of(child);
+    check("the master's close hangs up the session", r == 1, r);
+    r = ready_now(p.slave, 1);
+    check("poll says the slave is hung up", (r & 16) != 0, r);
+    check("which reads its end", reads(p.slave, ""), 0);
+    r = sys3(SYS_write, p.slave, "x", 1);
+    check("and takes no writes", r == -EIO, r);
+    sys1(SYS_close, p.slave);
+}
+
+/* A leader with a background child that reads the terminal. */
+static int job_control(i64 slave) {
+    i64 job = sys0(SYS_fork);
+    if (job == 0) {
+        sys2(SYS_setpgid, 0, 0);
+        sys1(SYS_exit, reads(slave, "go\n") ? 7 : 8);
+    }
+    int status = 0;
+    sys4(SYS_wait4, job, &status, 2, 0); /* WUNTRACED */
+    if (status != ((21 << 8) | 0x7f)) {
+        return 1; /* SIGTTIN stops it */
+    }
+    int group = (int)job;
+    if (sys3(SYS_ioctl, slave, TIOCSPGRP, &group) != 0) {
+        return 2;
+    }
+    type(slave, "fg");
+    sys2(SYS_kill, -job, 18);
+    if (exit_of(job) != 7) {
+        return 3; /* its read goes on after the continue */
+    }
+    group = (int)sys0(SYS_getpid);
+    set_handler(22, 1, 0); /* SIGTTOU: a background tcsetpgrp */
+    if (sys3(SYS_ioctl, slave, TIOCSPGRP, &group) != 0) {
+        return 4;
+    }
+    group = 1;
+    i64 r = sys3(SYS_ioctl, slave, TIOCSPGRP, &group);
+    return r == -EPERM || r == -ESRCH ? 0 : 5;
+}
+
+static void test_job_control(void) {
+    struct pty p;
+    pty_pair(&p);
+    i64 child = on_terminal(&p);
+    if (child == 0) {
+        sys1(SYS_exit, job_control(p.slave));
+    }
+    sys1(SYS_close, p.slave);
+    reads(p.master, "fg");
+    type(p.master, "go\n");
+    int code = exit_of(child);
+    check("a background read stops until the group is foreground", code == 0, code);
+    sys1(SYS_close, p.master);
+
+    pty_pair(&p);
+    i64 ends[2];
+    sys1(SYS_pipe, ends);
+    int *fds = (int *)ends;
+    child = on_terminal(&p);
+    if (child == 0) {
+        if (sys0(SYS_fork) == 0) {
+            sys1(SYS_pause, 0);
+            sys1(SYS_exit, 0);
+        }
+        sleep_ms(20);
+        sys1(SYS_exit, 0);
+    }
+    sys1(SYS_close, fds[1]);
+    exit_of(child);
+    char got[4];
+    i64 r = sys3(SYS_read, fds[0], got, sizeof got); /* ends with the orphan */
+    check("a leader's exit hangs up its foreground group", r == 0, r);
+    sys1(SYS_close, fds[0]);
+    pty_close(&p);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -2144,6 +2769,13 @@ int main(void) {
     test_a_threads_child();
     test_eof_after_a_child();
     test_watch_ends_with_its_file();
+    test_fifo_file();
+    test_fifo_opens();
+    test_nodes();
+    test_pty_names();
+    test_pty_lines();
+    test_controlling_terminal();
+    test_job_control();
     out("c6: done ");
     out_num(passed);
     out("/");

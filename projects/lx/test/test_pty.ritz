@@ -1,0 +1,344 @@
+# The line discipline of a pseudo-terminal, checked against what N_TTY does.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.pipebuf { POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT }
+import lib.pty {
+    PTY_BYTES, Pty, PtySide, ReadStep, SIGINT, SIGQUIT, SIGTSTP, SlaveError, Terminal, Typed,
+    WINSIZE_BYTES, WinSize,
+}
+import lib.termios { ECHO, ECHOKE, ICANON, IUTF8, NOFLSH, OPOST, SetWhen, Termios, VMIN, VTIME }
+
+const NOW: u64 = 5000000000
+const DECISECOND: u64 = 100000000
+
+fn terminal() -> Pty
+    var pty: Pty = Pty.opened(1000, 5, 0x190)
+    pty.locked = false
+    pty.hold_slave()
+    pty
+
+# Type `text`: how many bytes went in, and the last signal, 0 for none.
+struct Typing
+    taken: i64
+    signal: i64
+
+fn type_text(pty: @&Pty, text: StrView) -> Typing
+    var done: Typing = Typing { taken: 0, signal: 0 }
+    for b in text
+        match pty.type_byte(b, NOW)
+            Taken =>
+                done.taken += 1
+            Signal(sig) =>
+                done.taken += 1
+                done.signal = sig
+            Full => return done
+    done
+
+fn reads(pty: @&Pty, text: StrView) -> bool
+    var buf: [256]u8
+    let n: i64 = pty.take(@buf)
+    let got: [u8] = @buf
+    strview_from_bytes(got[0..n]).eq(text)
+
+fn shows(pty: @&Pty, text: StrView) -> bool
+    var buf: [256]u8
+    let n: i64 = pty.read_output(@buf)
+    let got: [u8] = @buf
+    strview_from_bytes(got[0..n]).eq(text)
+
+# Whether a read of the slave would sleep now.
+fn waits(pty: @Pty) -> bool
+    match pty.read_step(256, NOW)
+        Take => false
+        Wait | WaitUntil | WaitFor => true
+
+# The terminal's local flags without `flags`.
+fn without(pty: @&Pty, flags: u32)
+    var next: Termios = pty.termios
+    next.lflag = next.lflag & (flags ^ 0xFFFFFFFF)
+    pty.set_termios(next, SetWhen.Now)
+
+fn raw_mode(pty: @&Pty, least: u8, time: u8)
+    without(pty, ICANON | ECHO)
+    pty.termios.cc[VMIN] = least
+    pty.termios.cc[VTIME] = time
+
+[[test]]
+fn test_a_line_is_read_once_it_ends_and_is_echoed_as_typed() -> i32
+    var pty: Pty = terminal()
+    type_text(@&pty, "ab")
+    assert waits(@pty), "a line under way"
+    type_text(@&pty, "c\rnext\n")
+    assert not waits(@pty), "a line"
+    assert reads(@&pty, "abc\n"), "its return is a newline"
+    assert reads(@&pty, "next\n"), "one line a read"
+    assert waits(@pty), "and no more"
+    assert shows(@&pty, "abc\r\nnext\r\n"), "both echoed, newlines as CR LF"
+    0
+
+[[test]]
+fn test_a_short_read_leaves_the_rest_of_the_line() -> i32
+    var pty: Pty = terminal()
+    type_text(@&pty, "hello\n")
+    var two: [2]u8
+    assert pty.take(@two) == 2 and two[1] == 'e', "two bytes"
+    assert reads(@&pty, "llo\n"), "then the rest"
+    0
+
+[[test]]
+fn test_end_of_file_ends_a_read_and_is_no_data() -> i32
+    var pty: Pty = terminal()
+    type_text(@&pty, "\x04")
+    assert not waits(@pty), "an end of file"
+    assert reads(@&pty, ""), "reads nothing"
+    assert waits(@pty), "once"
+    type_text(@&pty, "ab\x04")
+    var two: [2]u8
+    assert pty.take(@two) == 2, "a line it ends"
+    assert waits(@pty), "takes it along"
+    assert shows(@&pty, "ab"), "and it is not echoed"
+    0
+
+[[test]]
+fn test_editing_characters_change_the_line_under_way() -> i32
+    var pty: Pty = terminal()
+    type_text(@&pty, "abx\x7f\n")
+    assert reads(@&pty, "ab\n"), "erase"
+    assert shows(@&pty, "abx\x08 \x08\r\n"), "off the screen too"
+    type_text(@&pty, "one two  \x17\n")
+    assert reads(@&pty, "one \n"), "erase a word and the blanks after it"
+    pty.flush_output()
+    type_text(@&pty, "abc\x15z\n")
+    assert reads(@&pty, "z\n"), "kill"
+    assert shows(@&pty, "abc\x08 \x08\x08 \x08\x08 \x08z\r\n"), "each byte off the screen"
+    type_text(@&pty, "\x7f\x15\x17\n")
+    assert reads(@&pty, "\n"), "an empty line has nothing to erase"
+    without(@&pty, ECHOKE)
+    pty.flush_output()
+    type_text(@&pty, "ab\x15\n")
+    assert shows(@&pty, "ab^U\r\n\r\n"), "without ECHOKE a kill starts a new row"
+    0
+
+[[test]]
+fn test_a_line_ended_is_past_editing() -> i32
+    var pty: Pty = terminal()
+    type_text(@&pty, "ab\n\x7f\x7fc\n")
+    assert reads(@&pty, "ab\n"), "whole"
+    assert reads(@&pty, "c\n"), "the next one"
+    0
+
+[[test]]
+fn test_a_control_byte_shows_with_a_caret_and_goes_as_two() -> i32
+    var pty: Pty = terminal()
+    type_text(@&pty, "\x01\x7f\n")
+    assert shows(@&pty, "^A\x08 \x08\x08 \x08\r\n")
+    0
+
+[[test]]
+fn test_a_utf8_character_is_erased_whole() -> i32
+    var pty: Pty = terminal()
+    pty.termios.iflag = pty.termios.iflag | IUTF8
+    type_text(@&pty, "aé\x7f\n")
+    assert reads(@&pty, "a\n"), "both of its bytes"
+    assert shows(@&pty, "aé\x08 \x08\r\n"), "and its one column"
+    0
+
+[[test]]
+fn test_a_literal_next_byte_is_data() -> i32
+    var pty: Pty = terminal()
+    assert type_text(@&pty, "\x16\x03\n").signal == 0, "no signal"
+    assert reads(@&pty, "\x03\n"), "the byte itself"
+    0
+
+[[test]]
+fn test_signal_characters_signal_and_drop_what_was_typed() -> i32
+    var pty: Pty = terminal()
+    assert type_text(@&pty, "abc\x03").signal == SIGINT, "INTR"
+    type_text(@&pty, "\n")
+    assert reads(@&pty, "\n"), "the line is gone"
+    assert shows(@&pty, "^C\r\n"), "and its echo"
+    assert type_text(@&pty, "\x1c").signal == SIGQUIT, "QUIT"
+    assert type_text(@&pty, "\x1a").signal == SIGTSTP, "SUSP"
+    pty.termios.lflag = pty.termios.lflag | NOFLSH
+    type_text(@&pty, "de\x03f\n")
+    assert reads(@&pty, "def\n"), "NOFLSH keeps the line"
+    0
+
+[[test]]
+fn test_stop_holds_output_until_start() -> i32
+    var pty: Pty = terminal()
+    type_text(@&pty, "\x13")
+    assert pty.write("x".as_bytes()) == 0, "stopped"
+    assert (pty.revents(PtySide.Slave) & POLL_OUT) == 0, "poll says so"
+    type_text(@&pty, "\x11")
+    assert pty.write("x".as_bytes()) == 1, "started"
+    assert shows(@&pty, "x"), "neither character echoed"
+    0
+
+[[test]]
+fn test_output_is_processed_only_with_opost() -> i32
+    var pty: Pty = terminal()
+    assert pty.write("a\nb".as_bytes()) == 3, "counted as written"
+    assert shows(@&pty, "a\r\nb"), "ONLCR"
+    pty.termios.oflag = pty.termios.oflag & (OPOST ^ 0xFFFFFFFF)
+    pty.write("a\n".as_bytes())
+    assert shows(@&pty, "a\n"), "raw"
+    0
+
+[[test]]
+fn test_a_full_terminal_makes_its_writers_wait() -> i32
+    var pty: Pty = terminal()
+    without(@&pty, ECHO)
+    let block: [PTY_BYTES + 100]u8 = ['x'; PTY_BYTES + 100]
+    assert pty.write(@block) == PTY_BYTES, "what fits"
+    assert pty.write("y".as_bytes()) == 0, "then none"
+    type_text(@&pty, "line\n")
+    var taken: i64 = 0
+    for b in block
+        match pty.type_byte(b, NOW)
+            Taken =>
+                taken += 1
+            Signal | Full => pass
+    assert taken < block.len, "behind an unread line, the master waits"
+    assert reads(@&pty, "line\n"), "the line is whole"
+    assert type_text(@&pty, "\n").taken == 1, "a line longer than the terminal can still end"
+    0
+
+[[test]]
+fn test_raw_reads_wait_for_vmin_and_vtime() -> i32
+    var pty: Pty = terminal()
+    raw_mode(@&pty, 1, 0)
+    assert waits(@pty), "nothing typed"
+    type_text(@&pty, "\r")
+    assert not waits(@pty), "one byte is enough"
+    pty.termios.cc[VMIN] = 3
+    assert waits(@pty), "three are not there"
+    assert (pty.revents(PtySide.Slave) & POLL_IN) == 0, "nor for poll"
+    match pty.read_step(1, NOW)
+        Take => pass
+        Wait | WaitUntil | WaitFor =>
+            assert false, "a read of one byte has it"
+    pty.termios.cc[VTIME] = 2
+    match pty.read_step(256, NOW + DECISECOND)
+        WaitUntil(end) =>
+            assert end == NOW + 2 * DECISECOND, "two tenths after the last byte"
+        Take | Wait | WaitFor =>
+            assert false, "the time runs from the last byte"
+    match pty.read_step(256, NOW + 2 * DECISECOND)
+        Take => pass
+        Wait | WaitUntil | WaitFor =>
+            assert false, "then what is there"
+    0
+
+[[test]]
+fn test_raw_reads_with_no_minimum_poll_or_time_out() -> i32
+    var pty: Pty = terminal()
+    raw_mode(@&pty, 0, 0)
+    assert not waits(@pty), "MIN 0 and TIME 0 never wait"
+    assert reads(@&pty, ""), "for nothing"
+    pty.termios.cc[VTIME] = 5
+    match pty.read_step(256, NOW)
+        WaitFor(ns) =>
+            assert ns == 5 * DECISECOND, "half a second"
+        Take | Wait | WaitUntil =>
+            assert false, "the time runs from the read"
+    0
+
+[[test]]
+fn test_leaving_canonical_mode_frees_the_line_under_way() -> i32
+    var pty: Pty = terminal()
+    type_text(@&pty, "ab")
+    raw_mode(@&pty, 1, 0)
+    assert reads(@&pty, "ab"), "as it stands"
+    type_text(@&pty, "cd")
+    pty.set_termios(Termios.usual(), SetWhen.Now)
+    assert reads(@&pty, "cd"), "and what was raw is one line"
+    type_text(@&pty, "ef\n")
+    pty.set_termios(Termios.usual(), SetWhen.Flush)
+    assert waits(@pty), "TCSETSF drops unread input"
+    0
+
+[[test]]
+fn test_the_slave_opens_unlocked_while_the_master_is_open() -> i32
+    var pty: Pty = Pty.opened(1000, 5, 0x190)
+    match pty.may_open()
+        Ok(_) => return 1
+        Err(e) =>
+            assert e == SlaveError.Locked, "until TIOCSPTLCK"
+    pty.locked = false
+    assert pty.may_open().is_ok(), "unlocked"
+    pty.hold_slave()
+    pty.hang_up()
+    match pty.may_open()
+        Ok(_) => return 2
+        Err(e) =>
+            assert e == SlaveError.Gone, "its name went with the master"
+    assert pty.is_live(), "the open slave keeps its number"
+    pty.release_slave()
+    assert not pty.is_live(), "then it is free"
+    0
+
+[[test]]
+fn test_poll_tells_each_side_of_the_others_close() -> i32
+    var pty: Pty = Pty.opened(1000, 5, 0x190)
+    assert pty.revents(PtySide.Master) == POLL_OUT, "no hangup before the first slave"
+    pty.hold_slave()
+    pty.write("bye".as_bytes())
+    assert not pty.is_abandoned(), "a slave is open"
+    pty.release_slave()
+    assert pty.is_abandoned(), "the last one closed"
+    assert pty.revents(PtySide.Master) == (POLL_IN | POLL_OUT | POLL_HUP), "with bytes left to read"
+    pty.hold_slave()
+    assert (pty.revents(PtySide.Master) & POLL_HUP) == 0, "a new slave ends it"
+    pty.hang_up()
+    let every: u8 = POLL_IN | POLL_OUT | POLL_ERR | POLL_HUP
+    assert pty.revents(PtySide.Slave) == every, "the master's close"
+    0
+
+[[test]]
+fn test_a_resize_to_the_same_size_changes_nothing() -> i32
+    var pty: Pty = terminal()
+    let size: WinSize = WinSize { rows: 40, columns: 100, width: 0, height: 0 }
+    assert pty.resize(size), "a new size"
+    assert not pty.resize(size), "the same one"
+    let wider: WinSize = WinSize { rows: 40, columns: 100, width: 800, height: 0 }
+    assert pty.resize(wider), "as many cells of more pixels"
+    0
+
+[[test]]
+fn test_a_controlling_terminal_is_one_of_three() -> i32
+    let unset: Terminal = Terminal.Unset
+    assert unset.is_unset() and not unset.is_console() and not unset.is_pts(0), "none"
+    let console: Terminal = Terminal.Console
+    assert console.is_console() and not console.is_unset() and not console.is_pts(0), "the console"
+    let pts: Terminal = Terminal.Pts(3)
+    assert pts.is_pts(3) and not pts.is_pts(0), "only its own number"
+    assert not pts.is_unset() and not pts.is_console(), "a pseudo-terminal"
+    0
+
+[[test]]
+fn test_winsize_is_four_little_endian_halves() -> i32
+    let raw: [WINSIZE_BYTES]u8 = [24, 0, 80, 1, 3, 2, 5, 4]
+    let size: WinSize = WinSize.read(raw)
+    assert size.rows == 24 and size.columns == 0x150, "the cells"
+    assert size.width == 0x203 and size.height == 0x405, "the pixels"
+    let back: [WINSIZE_BYTES]u8 = size.bytes()
+    for i in 0..WINSIZE_BYTES
+        assert back[i] == raw[i], "the same bytes"
+    0
+
+[[test]]
+fn test_a_flush_drops_one_direction() -> i32
+    var pty: Pty = Pty.opened(0, 0, 0)
+    let _typed: Typed = pty.type_byte('a', 0)
+    let _ended: Typed = pty.type_byte('\n', 0)
+    assert pty.waiting(PtySide.Slave) == 2, "the line"
+    assert pty.waiting(PtySide.Master) == 3, "its echo"
+    pty.flush_input()
+    assert pty.waiting(PtySide.Slave) == 0, "the line is dropped"
+    assert pty.waiting(PtySide.Master) == 3, "the echo stays"
+    pty.flush_output()
+    assert pty.waiting(PtySide.Master) == 0, "then it goes too"
+    0

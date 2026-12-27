@@ -1,0 +1,113 @@
+# nodefile: the host file that stands for a node mknod(2) makes.
+#
+# The guest's files are the host's, and the host has no FIFOs, sockets or
+# device nodes. lxk makes each as a plain file of one fixed-length line:
+#
+#     !<lxnode> c 00000105
+#
+# its type as the letter ls shows, then its device number in hex, zero for
+# a FIFO or a socket. stat and open know such a file by its length, then by
+# its text, so a guest that writes the line itself has made the node.
+
+import ritzlib.fmt.digits { FMT_HEX_MAX, fmt_u64_hex_into }
+import ritzlib.ascii { ascii_hex_value }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+const MAGIC: StrView = "!<lxnode> "
+const DIGITS: i64 = 8
+const TYPE_AT: i64 = 10
+const DEVICE_AT: i64 = 12
+# The length of every node file: MAGIC, the type, a space, DIGITS, a newline.
+pub const NODE_FILE_BYTES: i64 = 21
+
+# A mode word's type bits and the types mknod takes.
+pub const S_IFMT: u64 = 0xF000
+const S_IFIFO: u64 = 0x1000
+const S_IFCHR: u64 = 0x2000
+const S_IFDIR: u64 = 0x4000
+const S_IFBLK: u64 = 0x6000
+const S_IFREG: u64 = 0x8000
+const S_IFSOCK: u64 = 0xC000
+
+# A node that is no plain file. A device carries its number as st_rdev
+# packs it: the major above the minor's low eight bits.
+pub enum NodeFile
+    Fifo
+    Socket
+    Character(u32)
+    Block(u32)
+
+# What mknod's mode asks for.
+pub enum NodeAsk
+    Plain                   # an empty regular file
+    Special(NodeFile)
+    Directory               # EPERM: mkdir makes those
+    Unknown                 # EINVAL
+
+# The node mknod(2) makes for `mode` and `device`.
+pub fn node_asked(mode: u64, device: u32) -> NodeAsk
+    match mode & S_IFMT
+        0 | S_IFREG => NodeAsk.Plain
+        S_IFIFO => NodeAsk.Special(NodeFile.Fifo)
+        S_IFSOCK => NodeAsk.Special(NodeFile.Socket)
+        S_IFCHR => NodeAsk.Special(NodeFile.Character(device))
+        S_IFBLK => NodeAsk.Special(NodeFile.Block(device))
+        S_IFDIR => NodeAsk.Directory
+        _ => NodeAsk.Unknown
+
+# The st_rdev of device `major`:`minor`, both below 256.
+pub fn device_number(major: u32, minor: u32) -> u32
+    (major << 8) | minor
+
+impl NodeFile
+    fn letter(self: NodeFile) -> u8
+        match self
+            Fifo => 'p'
+            Socket => 's'
+            Character(_) => 'c'
+            Block(_) => 'b'
+
+    # Its st_rdev: zero for a FIFO or a socket.
+    pub fn device(self: NodeFile) -> u32
+        match self
+            Fifo | Socket => 0
+            Character(device) => device
+            Block(device) => device
+
+    # True for a node only a privileged task may make.
+    pub fn is_device(self: NodeFile) -> bool
+        match self
+            Fifo | Socket => false
+            Character | Block => true
+
+    # The bytes of its file.
+    pub fn file_bytes(self: NodeFile) -> [NODE_FILE_BYTES]u8
+        var out: [NODE_FILE_BYTES]u8 = ['0'; NODE_FILE_BYTES]
+        for i in 0..MAGIC.len
+            out[i] = MAGIC.get(i)
+        out[TYPE_AT] = self.letter()
+        out[TYPE_AT + 1] = ' '
+        var digits: [FMT_HEX_MAX]u8
+        let shown: StrView = fmt_u64_hex_into(@digits, self.device() as u64)
+        for i in 0..shown.len
+            out[DEVICE_AT + DIGITS - shown.len + i] = shown.get(i)
+        out[NODE_FILE_BYTES - 1] = '\n'
+        out
+
+# The node a file holding `text` stands for, or None for any other file.
+pub fn parse_node_file(text: [u8]) -> Option<NodeFile>
+    let line: StrView = strview_from_bytes(text)
+    if line.len != NODE_FILE_BYTES or not line.starts_with(MAGIC) or not line.ends_with("\n")
+        return None
+    if line.get(TYPE_AT + 1) != ' '
+        return None
+    var device: u32 = 0
+    for i in 0..DIGITS
+        device = (device << 4) | (ascii_hex_value(line.get(DEVICE_AT + i))? as u32)
+    match line.get(TYPE_AT)
+        'p' => Some(NodeFile.Fifo)
+        's' => Some(NodeFile.Socket)
+        'c' => Some(NodeFile.Character(device))
+        'b' => Some(NodeFile.Block(device))
+        _ => None

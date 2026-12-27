@@ -1,0 +1,549 @@
+# pty: the guest's pseudo-terminals.
+#
+# What the master writes is typed at the slave: it goes through the line
+# discipline into `input`, echoed to `output`. What the slave writes goes to
+# `output`, where the master reads it. lxk moves the bytes between these
+# and the tasks, sends the signals and does the waiting.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.pipebuf { POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT }
+import lib.termios {
+    ECHO, ECHOCTL, ECHOE, ECHOK, ECHOKE, ECHONL, ICANON, ICRNL, IEXTEN, IGNCR, INLCR, ISIG,
+    ISTRIP, IUTF8, IXANY, IXON, NOFLSH, OCRNL, ONLCR, OPOST, SetWhen, Termios, VEOF, VEOL, VEOL2,
+    VERASE, VINTR, VKILL, VLNEXT, VMIN, VQUIT, VREPRINT, VSTART, VSTOP, VSUSP, VTIME, VWERASE,
+}
+
+# The pseudo-terminals the guest has at once.
+pub const PTY_CAP: i64 = 32
+# Bytes each way: N_TTY's buffer.
+pub const PTY_BYTES: i64 = 4096
+const MARK_BYTES: i64 = PTY_BYTES / 8
+
+pub const SIGINT: i64 = 2
+pub const SIGQUIT: i64 = 3
+pub const SIGTSTP: i64 = 20
+
+const DEL: u8 = 0x7F
+const NS_PER_DECISECOND: u64 = 100000000
+
+# One end of a pseudo-terminal.
+pub enum PtySide
+    Master
+    Slave
+
+# An open description of one end. `access` is the open's access mode.
+pub struct PtyOpen
+    pty: i64
+    side: PtySide
+    access: i64
+
+# A process's controlling terminal.
+pub enum Terminal
+    Unset
+    Console                 # the one the guest was started on
+    Pts(i64)                # /dev/pts/N
+
+impl Terminal
+    pub fn is_unset(self: Terminal) -> bool
+        match self
+            Unset => true
+            Console | Pts => false
+
+    pub fn is_console(self: Terminal) -> bool
+        match self
+            Console => true
+            Unset | Pts => false
+
+    # Whether it is the slave of terminal `number`.
+    pub fn is_pts(self: Terminal, number: i64) -> bool
+        match self
+            Pts(held) => held == number
+            Unset | Console => false
+
+# What became of a byte the master wrote.
+pub enum Typed
+    Taken
+    Signal(i64)             # taken: the foreground group gets this signal
+    Full                    # no room: the write waits for a read
+
+# What a read of the slave does now.
+pub enum ReadStep
+    Take                    # Pty.take has its answer
+    Wait                    # until something is typed
+    WaitUntil(u64)          # that, or the time
+    WaitFor(u64)            # that, or so many ns from the read's start
+
+# Why an open of the slave is refused.
+pub enum SlaveError
+    Gone                    # no such terminal, or its master is closed
+    Locked                  # TIOCSPTLCK holds it
+
+# struct winsize.
+pub struct WinSize
+    rows: u16
+    columns: u16
+    width: u16              # in pixels, as are heights
+    height: u16
+
+pub const WINSIZE_BYTES: i64 = 8
+
+impl WinSize
+    # The struct winsize in `raw`.
+    pub fn read(raw: [WINSIZE_BYTES]u8) -> WinSize
+        var parts: [4]u16
+        for i in 0..4
+            parts[i] = (raw[2 * i] as u16) | ((raw[2 * i + 1] as u16) << 8)
+        WinSize { rows: parts[0], columns: parts[1], width: parts[2], height: parts[3] }
+
+    pub fn bytes(self: WinSize) -> [WINSIZE_BYTES]u8
+        let parts: [4]u16 = [self.rows, self.columns, self.width, self.height]
+        var raw: [WINSIZE_BYTES]u8
+        for i in 0..4
+            raw[2 * i] = (parts[i] & 0xFF) as u8
+            raw[2 * i + 1] = (parts[i] >> 8) as u8
+        raw
+
+struct Ring
+    data: [PTY_BYTES]u8
+    head: i64
+    len: i64
+
+impl Ring
+    fn at(self: @Ring, i: i64) -> i64
+        (self.head + i) % PTY_BYTES
+
+    fn room(self: @Ring) -> i64
+        PTY_BYTES - self.len
+
+    fn push(self: @&Ring, byte: u8)
+        self.data[self.at(self.len)] = byte
+        self.len += 1
+
+    fn pop(self: @&Ring) -> u8
+        let byte: u8 = self.data[self.head]
+        self.head = self.at(1)
+        self.len -= 1
+        byte
+
+    fn last(self: @Ring) -> u8
+        self.data[self.at(self.len - 1)]
+
+    fn clear(self: @&Ring)
+        self.head = 0
+        self.len = 0
+
+pub struct Pty
+    master: bool            # its master is open
+    slaves: i64             # open descriptions of its slave
+    used: bool              # a slave has been opened
+    locked: bool
+    termios: Termios
+    window: WinSize
+    uid: u32                # the owner, group and permission bits of /dev/pts/N
+    gid: u32
+    perm: u32
+    session: i64            # the session whose controlling terminal it is, 0 for none
+    foreground: i64         # that session's foreground process group
+    # What was typed. The last `editing` bytes are the line under way, which
+    # no read sees. A mark ends a line at its byte; the byte of an end of
+    # file (VEOF) is 0, which is no data.
+    input: Ring
+    marks: [MARK_BYTES]u8
+    editing: i64
+    literal: bool           # VLNEXT was typed: the next byte is data
+    typed_at: u64           # when a byte last came, for VTIME
+    output: Ring
+    stopped: bool           # by VSTOP
+
+impl Pty
+    # A terminal as an open of /dev/ptmx makes it: its master open, its slave
+    # locked and `uid`'s.
+    pub fn opened(uid: u32, gid: u32, perm: u32) -> Pty
+        var pty: Pty = Pty {}
+        pty.master = true
+        pty.locked = true
+        pty.termios = Termios.usual()
+        pty.uid = uid
+        pty.gid = gid
+        pty.perm = perm
+        pty
+
+    # False when neither end is open: its number is free.
+    pub fn is_live(self: @Pty) -> bool
+        self.master or self.slaves > 0
+
+    # Whether the slave may be opened, by its name or from the master.
+    pub fn may_open(self: @Pty) -> Result<(), SlaveError>
+        if not self.master
+            return Err(SlaveError.Gone)
+        if self.locked
+            return Err(SlaveError.Locked)
+        Ok(())
+
+    pub fn hold_slave(self: @&Pty)
+        self.slaves += 1
+        self.used = true
+
+    pub fn release_slave(self: @&Pty)
+        self.slaves -= 1
+
+    # The master is closed: the slave is hung up.
+    pub fn hang_up(self: @&Pty)
+        self.master = false
+        self.session = 0
+        self.foreground = 0
+
+    # Whether every slave opened so far is closed again: the master reads
+    # what is left, then EIO.
+    pub fn is_abandoned(self: @Pty) -> bool
+        self.used and self.slaves <= 0
+
+    fn canonical(self: @Pty) -> bool
+        self.termios.local(ICANON)
+
+    fn is_marked(self: @Pty, at: i64) -> bool
+        (self.marks[at / 8] & ((1 as u8) << ((at % 8) as u8))) != 0
+
+    fn set_mark(self: @&Pty, at: i64, on: bool)
+        let bit: u8 = (1 as u8) << ((at % 8) as u8)
+        let others: u8 = self.marks[at / 8] & (bit ^ 0xFF)
+        self.marks[at / 8] = if on then others | bit else others
+
+    fn push_input(self: @&Pty, byte: u8, ends: bool)
+        self.set_mark(self.input.at(self.input.len), ends)
+        self.input.push(byte)
+
+    # Bytes a read may see: whole lines in canonical mode, else every one.
+    fn readable_bytes(self: @Pty) -> i64
+        self.input.len - self.editing
+
+    # Room for the master to write. While a canonical line is under way with
+    # none before it, there always is: what does not fit the line is lost,
+    # since a full terminal could be typed no newline.
+    fn has_input_room(self: @Pty) -> bool
+        self.input.room() > 1 or (self.canonical() and self.readable_bytes() == 0)
+
+    # A byte typed at `now`, as the master writes it.
+    pub fn type_byte(self: @&Pty, typed: u8, now: u64) -> Typed
+        if not self.has_input_room()
+            return Typed.Full
+        self.typed_at = now
+        var byte: u8 = if self.termios.input(ISTRIP) then typed & 0x7F else typed
+        if self.literal
+            self.literal = false
+            self.accept(byte)
+            return Typed.Taken
+        if self.termios.input(IXON)
+            if self.termios.is_control(VSTART, byte)
+                self.stopped = false
+                return Typed.Taken
+            if self.termios.is_control(VSTOP, byte)
+                self.stopped = true
+                return Typed.Taken
+        if self.stopped and self.termios.input(IXANY)
+            self.stopped = false
+        if self.termios.local(ISIG)
+            match self.signal_of(byte)
+                Some(sig) =>
+                    self.interrupt(byte)
+                    return Typed.Signal(sig)
+                None => pass
+        if byte == '\r'
+            if self.termios.input(IGNCR)
+                return Typed.Taken
+            if self.termios.input(ICRNL)
+                byte = '\n'
+        else if byte == '\n' and self.termios.input(INLCR)
+            byte = '\r'
+        if self.canonical() and self.edit(byte)
+            return Typed.Taken
+        self.accept(byte)
+        Typed.Taken
+
+    fn signal_of(self: @Pty, byte: u8) -> Option<i64>
+        if self.termios.is_control(VINTR, byte)
+            return Some(SIGINT)
+        if self.termios.is_control(VQUIT, byte)
+            return Some(SIGQUIT)
+        if self.termios.is_control(VSUSP, byte)
+            return Some(SIGTSTP)
+        None
+
+    # A signal character: what was typed and written before it is dropped,
+    # unless NOFLSH keeps it.
+    fn interrupt(self: @&Pty, byte: u8)
+        if not self.termios.local(NOFLSH)
+            self.flush_input()
+            self.flush_output()
+        self.stopped = false
+        if self.termios.local(ECHO)
+            self.echo(byte)
+
+    # An editing or line-ending byte of canonical mode. False for any other,
+    # which is data.
+    fn edit(self: @&Pty, byte: u8) -> bool
+        let extended: bool = self.termios.local(IEXTEN)
+        if self.termios.is_control(VERASE, byte)
+            self.erase_char()
+            return true
+        if self.termios.is_control(VKILL, byte)
+            self.erase_line(byte)
+            return true
+        if extended and self.termios.is_control(VWERASE, byte)
+            self.erase_word()
+            return true
+        if extended and self.termios.is_control(VLNEXT, byte)
+            self.literal = true
+            if self.termios.local(ECHO) and self.termios.local(ECHOCTL)
+                self.emit_raw('^')
+                self.emit_raw(8)
+            return true
+        if extended and self.termios.local(ECHO) and self.termios.is_control(VREPRINT, byte)
+            self.reprint(byte)
+            return true
+        if self.termios.is_control(VEOF, byte)
+            self.end_line(0)
+            return true
+        if byte == '\n'
+            if self.termios.local(ECHO) or self.termios.local(ECHONL)
+                self.emit('\n')
+            self.end_line(byte)
+            return true
+        let ends: bool = self.termios.is_control(VEOL, byte)
+        if ends or (extended and self.termios.is_control(VEOL2, byte))
+            if self.termios.local(ECHO)
+                self.echo(byte)
+            self.end_line(byte)
+            return true
+        false
+
+    # A line's last byte. One place is kept for it (has_input_room).
+    fn end_line(self: @&Pty, byte: u8)
+        if self.input.room() > 0
+            self.push_input(byte, true)
+        self.editing = 0
+
+    # A byte of data.
+    fn accept(self: @&Pty, byte: u8)
+        if self.input.room() <= 1
+            return
+        self.push_input(byte, false)
+        if self.canonical()
+            self.editing += 1
+        if self.termios.local(ECHO)
+            self.echo(byte)
+
+    fn is_shown_as_control(self: @Pty, byte: u8) -> bool
+        (byte < ' ' and byte != '\t' and byte != '\n') or byte == DEL
+
+    fn echo(self: @&Pty, byte: u8)
+        if self.is_shown_as_control(byte) and self.termios.local(ECHOCTL)
+            self.emit_raw('^')
+            self.emit_raw(byte ^ 0x40)
+        else
+            self.emit(byte)
+
+    # The line's last byte goes. The columns it took on the screen: none for
+    # a later byte of a UTF-8 character.
+    fn drop_last(self: @&Pty) -> i64
+        self.input.len -= 1
+        self.editing -= 1
+        let byte: u8 = self.input.data[self.input.at(self.input.len)]
+        if self.is_shown_as_control(byte)
+            return if self.termios.local(ECHOCTL) then 2 else 0
+        if self.termios.input(IUTF8) and is_continuation(byte) then 0 else 1
+
+    fn erase_char(self: @&Pty)
+        if self.editing == 0
+            return
+        if self.termios.input(IUTF8)
+            while self.editing > 1 and is_continuation(self.input.last())
+                self.drop_last()
+        self.erase_shown(self.drop_last())
+
+    fn erase_shown(self: @&Pty, columns: i64)
+        if not self.termios.local(ECHO)
+            return
+        if not self.termios.local(ECHOE)
+            self.echo(self.termios.cc[VERASE])
+            return
+        for _ in 0..columns
+            self.emit_raw(8)
+            self.emit_raw(' ')
+            self.emit_raw(8)
+
+    # VWERASE: the blanks at the line's end, then the word before them.
+    fn erase_word(self: @&Pty)
+        var in_word: bool = false
+        while self.editing > 0
+            let part: bool = is_word_byte(self.input.last())
+            if in_word and not part
+                return
+            in_word = part
+            self.erase_char()
+
+    fn erase_line(self: @&Pty, byte: u8)
+        let on_screen: bool = self.termios.local(ECHOE) and self.termios.local(ECHOKE)
+        if self.termios.local(ECHO) and on_screen
+            while self.editing > 0
+                self.erase_char()
+            return
+        self.input.len -= self.editing
+        self.editing = 0
+        if self.termios.local(ECHO)
+            self.echo(byte)
+            if self.termios.local(ECHOK)
+                self.emit('\n')
+
+    fn reprint(self: @&Pty, byte: u8)
+        self.echo(byte)
+        self.emit('\n')
+        for i in self.readable_bytes()..self.input.len
+            self.echo(self.input.data[self.input.at(i)])
+
+    # One byte of output as the terminal shows it (OPOST). False, and none of
+    # it out, when there is no room.
+    fn emit(self: @&Pty, byte: u8) -> bool
+        if not self.termios.output(OPOST)
+            return self.emit_raw(byte)
+        if byte == '\n' and self.termios.output(ONLCR)
+            if self.output.room() < 2
+                return false
+            self.output.push('\r')
+            self.output.push('\n')
+            return true
+        let shown: u8 = if byte == '\r' and self.termios.output(OCRNL) then '\n' else byte
+        self.emit_raw(shown)
+
+    fn emit_raw(self: @&Pty, byte: u8) -> bool
+        if self.output.room() < 1
+            return false
+        self.output.push(byte)
+        true
+
+    # The slave writes `bytes`: how many of them went, 0 when the write
+    # waits for the master to read or for VSTART.
+    pub fn write(self: @&Pty, bytes: [u8]) -> i64
+        if self.stopped
+            return 0
+        for i in 0..bytes.len
+            if not self.emit(bytes[i])
+                return i
+        bytes.len
+
+    # The master reads into `dest`: how many bytes, 0 when there are none.
+    pub fn read_output(self: @&Pty, dest: [u8]) -> i64
+        let n: i64 = if self.output.len < dest.len then self.output.len else dest.len
+        for i in 0..n
+            dest[i] = self.output.pop()
+        n
+
+    # What a read of up to `count` bytes from the slave does at `now`.
+    pub fn read_step(self: @Pty, count: i64, now: u64) -> ReadStep
+        let ready: i64 = self.readable_bytes()
+        if self.canonical()
+            return if ready > 0 then ReadStep.Take else ReadStep.Wait
+        let least: i64 = self.termios.cc[VMIN] as i64
+        let time: u64 = (self.termios.cc[VTIME] as u64) * NS_PER_DECISECOND
+        if least == 0
+            if ready > 0 or time == 0
+                return ReadStep.Take
+            return ReadStep.WaitFor(time)
+        if ready >= (if count < least then count else least)
+            return ReadStep.Take
+        if ready == 0 or time == 0
+            return ReadStep.Wait
+        let end: u64 = self.typed_at + time
+        if now >= end then ReadStep.Take else ReadStep.WaitUntil(end)
+
+    # What was typed into `dest`, no further than the line's end in
+    # canonical mode: how many bytes, 0 for an end of file.
+    pub fn take(self: @&Pty, dest: [u8]) -> i64
+        let lines: bool = self.canonical()
+        var n: i64 = 0
+        while self.readable_bytes() > 0
+            let marked: bool = lines and self.is_marked(self.input.head)
+            let ends_file: bool = marked and self.input.data[self.input.head] == 0
+            if ends_file
+                self.input.pop()
+                return n
+            if n == dest.len
+                return n
+            dest[n] = self.input.pop()
+            n += 1
+            if marked
+                return n
+        n
+
+    # New attributes. What is typed so far becomes readable when canonical
+    # mode goes, and one line when it comes.
+    pub fn set_termios(self: @&Pty, next: Termios, when: SetWhen)
+        let was: bool = self.canonical()
+        self.termios = next
+        if when == SetWhen.Flush
+            self.flush_input()
+        if was != self.canonical()
+            self.marks = [0; MARK_BYTES]
+            self.editing = 0
+            self.literal = false
+            if self.input.len > 0
+                self.set_mark(self.input.at(self.input.len - 1), true)
+        if not self.termios.input(IXON)
+            self.stopped = false
+
+    pub fn flush_input(self: @&Pty)
+        self.input.clear()
+        self.marks = [0; MARK_BYTES]
+        self.editing = 0
+
+    pub fn flush_output(self: @&Pty)
+        self.output.clear()
+
+    # Bytes a read of `side` would find (FIONREAD).
+    pub fn waiting(self: @Pty, side: PtySide) -> i64
+        match side
+            Master => self.output.len
+            Slave => self.readable_bytes()
+
+    # Whether new size `next` is another one, which the foreground group is
+    # told of (SIGWINCH).
+    pub fn resize(self: @&Pty, next: WinSize) -> bool
+        let was: WinSize = self.window
+        self.window = next
+        let same_cells: bool = next.rows == was.rows and next.columns == was.columns
+        not (same_cells and next.width == was.width and next.height == was.height)
+
+    # All poll can report of `side`.
+    pub fn revents(self: @Pty, side: PtySide) -> u8
+        var got: u8 = 0
+        match side
+            Master =>
+                if self.output.len > 0
+                    got = got | POLL_IN
+                if self.has_input_room()
+                    got = got | POLL_OUT
+                if self.is_abandoned()
+                    got = got | POLL_HUP
+            Slave =>
+                if not self.master
+                    return POLL_IN | POLL_OUT | POLL_ERR | POLL_HUP
+                if self.is_readable()
+                    got = got | POLL_IN
+                if not self.stopped and self.output.room() > 1
+                    got = got | POLL_OUT
+        got
+
+    # Whether poll calls the slave readable: VMIN bytes, unless VTIME would
+    # end the read sooner.
+    fn is_readable(self: @Pty) -> bool
+        let least: i64 = self.termios.cc[VMIN] as i64
+        let several: bool = not self.canonical() and self.termios.cc[VTIME] == 0 and least > 1
+        self.readable_bytes() >= (if several then least else 1)
+
+fn is_continuation(byte: u8) -> bool
+    (byte & 0xC0) == 0x80
+
+fn is_word_byte(byte: u8) -> bool
+    '0' <= byte <= '9' or 'a' <= byte <= 'z' or 'A' <= byte <= 'Z' or byte == '_' or byte >= 0x80

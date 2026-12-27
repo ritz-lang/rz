@@ -1,0 +1,153 @@
+# fifo: the named pipes the guest has open.
+#
+# A FIFO's bytes go through one of lxk's pipes, which it takes with its
+# first open and gives back with its last close. Row N of the table says
+# which file pipe N belongs to, and how often each end has been opened:
+# open(2) waits for the other end by that count, so an end that opens and
+# closes again while the waiter sleeps still meets it.
+
+import ritzlib.option { Option }
+
+import lib.memplan { PIPE_SLOTS }
+import lib.pipebuf { PIPE_BOTH, PIPE_READ, PIPE_WRITE }
+
+const O_ACCMODE: u64 = 3
+
+# What fstat(2) reports of an open FIFO's file.
+pub struct FifoFile
+    ino: u64
+    perm: u32
+    sec: i64                # when it was last modified
+    nsec: i64
+
+struct Row
+    live: bool
+    named: bool             # false once its last name is unlinked
+    file: FifoFile
+    read_opens: u64
+    write_opens: u64
+
+# An open description of a FIFO. `quiet` is the count of write opens at a
+# nonblocking read open with no writer: poll reports no hangup until one
+# has come.
+pub struct FifoOpen
+    pipe: i64
+    end: i64
+    quiet: Option<u64>
+
+# An open(2) that holds its end and waits for the other one.
+pub struct Opening
+    pipe: i64
+    end: i64
+    met_at: u64             # opens of the other end it has already seen
+
+# What an open of one end comes to.
+pub enum OpenStep
+    Ready(FifoOpen)
+    Wait(Opening)
+    NoReader                # ENXIO: a nonblocking write open
+
+# How open(2) treats a FIFO whose other end nobody holds.
+pub enum OpenWait
+    Block
+    NoWait                  # O_NONBLOCK
+
+# The ends open(2)'s `flags` ask for; None for access mode 3.
+pub fn end_of_flags(flags: u64) -> Option<i64>
+    match flags & O_ACCMODE
+        0 => Some(PIPE_READ)
+        1 => Some(PIPE_WRITE)
+        2 => Some(PIPE_BOTH)
+        _ => None
+
+pub struct FifoTable
+    rows: [PIPE_SLOTS]Row
+
+impl FifoTable
+    fn is_fifo(self: @FifoTable, pipe: i64) -> bool
+        0 <= pipe < PIPE_SLOTS and self.rows[pipe].live
+
+    # The pipe of the open FIFO with inode `ino`.
+    pub fn find(self: @FifoTable, ino: u64) -> Option<i64>
+        for pipe in 0..PIPE_SLOTS
+            let row: @Row = @self.rows[pipe]
+            if row.live and row.named and row.file.ino == ino
+                return Some(pipe)
+        None
+
+    # Pipe `pipe`, below PIPE_SLOTS, now carries `file`.
+    pub fn attach(self: @&FifoTable, pipe: i64, file: FifoFile)
+        self.rows[pipe] = Row { live: true, named: true, file: file, read_opens: 0, write_opens: 0 }
+
+    # Pipe `pipe` has no end open: it carries no FIFO any more.
+    pub fn detach(self: @&FifoTable, pipe: i64)
+        if self.is_fifo(pipe)
+            self.rows[pipe].live = false
+
+    # The file of pipe `pipe`, or None when it is no FIFO's.
+    pub fn file_of(self: @FifoTable, pipe: i64) -> Option<FifoFile>
+        if self.is_fifo(pipe) then Some(self.rows[pipe].file) else None
+
+    # True when the file of `pipe` still has a name.
+    pub fn is_named(self: @FifoTable, pipe: i64) -> bool
+        self.is_fifo(pipe) and self.rows[pipe].named
+
+    # The last name of inode `ino` is gone. Those who hold the FIFO keep
+    # it; a new file with the same number is another one.
+    pub fn unlink(self: @&FifoTable, ino: u64)
+        match self.find(ino)
+            Some(pipe) => self.rows[pipe].named = false
+            None => pass
+
+    # Inode `from` is `to` now, in place of any file that was.
+    pub fn rename(self: @&FifoTable, from: u64, to: u64)
+        if from == to
+            return
+        self.unlink(to)
+        match self.find(from)
+            Some(pipe) => self.rows[pipe].file.ino = to
+            None => pass
+
+    # Inode `ino` has permission bits `perm` now.
+    pub fn chmod(self: @&FifoTable, ino: u64, perm: u32)
+        match self.find(ino)
+            Some(pipe) => self.rows[pipe].file.perm = perm
+            None => pass
+
+    # Open end `end` of FIFO `pipe`, whose pipe has `readers` and `writers`
+    # without this open. Ready and Wait count the open; the caller then
+    # holds the end, before anything else looks.
+    pub fn open(
+        self: @&FifoTable, pipe: i64, end: i64, readers: i64, writers: i64, wait: OpenWait
+    ) -> OpenStep
+        let nowait: bool = wait == OpenWait.NoWait
+        if end == PIPE_WRITE and readers <= 0 and nowait
+            return OpenStep.NoReader
+        if end != PIPE_WRITE
+            self.rows[pipe].read_opens += 1
+        if end != PIPE_READ
+            self.rows[pipe].write_opens += 1
+        let present: i64 = if end == PIPE_READ then writers else readers
+        let alone: bool = end != PIPE_BOTH and present <= 0
+        let others: u64 = self.other_opens(pipe, end)
+        if alone and not nowait
+            return OpenStep.Wait(Opening { pipe: pipe, end: end, met_at: others })
+        let quiet: Option<u64> = if alone then Some(others) else None
+        OpenStep.Ready(FifoOpen { pipe: pipe, end: end, quiet: quiet })
+
+    fn other_opens(self: @FifoTable, pipe: i64, end: i64) -> u64
+        if end == PIPE_WRITE then self.rows[pipe].read_opens else self.rows[pipe].write_opens
+
+    # The open description of a waiting open once the other end has been
+    # opened; None while it has not.
+    pub fn met(self: @FifoTable, opening: Opening) -> Option<FifoOpen>
+        if self.other_opens(opening.pipe, opening.end) == opening.met_at
+            return None
+        Some(FifoOpen { pipe: opening.pipe, end: opening.end, quiet: None })
+
+    # True when poll does not report that `open` has no writer: none has
+    # come since it was opened.
+    pub fn is_quiet(self: @FifoTable, open: FifoOpen) -> bool
+        match open.quiet
+            Some(seen) => self.rows[open.pipe].write_opens == seen
+            None => false

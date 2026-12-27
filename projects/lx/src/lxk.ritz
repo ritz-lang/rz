@@ -67,6 +67,12 @@ import lib.uring {
     IoRing, PendingRead, ring_entries, write_probe, ENTRIES_OFFSET, RING_HEADER,
     SQE_BYTES, CQE_BYTES, PROBE_BYTES_MAX, PROBE_OPS_MAX,
 }
+import lib.fifo { FifoFile, FifoOpen, FifoTable, OpenStep, OpenWait, Opening, end_of_flags }
+import lib.nodefile { NODE_FILE_BYTES, NodeAsk, NodeFile, node_asked, parse_node_file }
+import lib.pty {
+    PTY_CAP, Pty, PtyOpen, PtySide, ReadStep, Terminal, Typed, WINSIZE_BYTES, WinSize,
+}
+import lib.termios { ECHO, ICANON, TERMIOS2_BYTES, TOSTOP, Termios, TermiosCall, termios_call }
 import lib.fdobj {
     EventFd, EventMode, MemoryFile, Obj, ObjError, ObjTable, SIGINFO_BYTES, TimerArm, TimerFd, TimerSetting,
     signal_to_take, write_siginfo,
@@ -88,7 +94,8 @@ import lib.owners {
 import lib.synth {
     PID_LIMIT, MapRow, Node, NodeClass, PidRecords, SynthFs, SynthHit, TaskView, fd_dirents,
     pid_dirents, proc_self_fd, readlink_bytes, synth_dirents,
-    synth_lookup_for, synth_text, proc_pid_path, ProcState, write_children, write_maps,
+    node_of_device, pts_device, pts_dirents, pts_ino, synth_lookup_for, synth_text,
+    proc_pid_path, ProcState, write_children, write_fdinfo, write_maps,
     write_meminfo, write_net_dev, write_stat, write_status, write_uptime,
 }
 import lib.layout {
@@ -126,7 +133,8 @@ import lib.layout {
     LINUX_FTRUNCATE, NATIVE_FTRUNCATE, LINUX_PREAD64, LINUX_PWRITE64, LINUX_READV, LINUX_MREMAP,
     LINUX_MADVISE, LINUX_RT_SIGSUSPEND, LINUX_IO_SETUP, LINUX_PREADV, LINUX_PWRITEV, LINUX_PREADV2,
     LINUX_PWRITEV2, LINUX_PIDFD_OPEN, LINUX_IO_URING_SETUP, EINTR, LINUX_GETCWD, LINUX_LSEEK,
-    LINUX_MKDIR, LINUX_MKDIRAT, LINUX_READLINK, LINUX_READLINKAT, LINUX_SYMLINK, LINUX_SYMLINKAT,
+    LINUX_MKDIR, LINUX_MKDIRAT, LINUX_MKNOD, LINUX_MKNODAT,
+    LINUX_READLINK, LINUX_READLINKAT, LINUX_SYMLINK, LINUX_SYMLINKAT,
     LINUX_RENAME, LINUX_RENAMEAT, LINUX_SYSINFO, LINUX_UNLINK, LINUX_UNLINKAT, LINUX_CLOCK_GETTIME,
     LINUX_GETRANDOM, LINUX_ACCESS, LINUX_FACCESSAT, LINUX_FSTATFS, LINUX_LINKAT, LINUX_UMASK,
     LINUX_UTIMENSAT, LOG_GPA, MAP_ANONYMOUS, MAP_FIXED, MAP_PRIVATE, MAP_SHARED, MSR_FS_BASE,
@@ -139,7 +147,10 @@ import lib.layout {
     O_CLOEXEC, STATFS_BYTES, SAVE_NR, SAVE_R10, SAVE_R11, SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX,
     SAVE_RIP, SAVE_RFLAGS, NATIVE_VM_TIMER,
     USER_FLAG_BITS, SAVE_RDI, SAVE_RDX, SAVE_RSI, SAVE_RSP, SESSION_UID, SFMASK, STACK_HI,
-    EXEC_STACK_LO, STACK_LO, STAR, TCGETS, TCSETS, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ, I64_MAX,
+    EXEC_STACK_LO, STACK_LO, STAR, TIOCGPGRP, TIOCSPGRP, TIOCGWINSZ, I64_MAX,
+    FIONREAD, TCFLSH, TCSBRK, TCSBRKP, TCXONC,
+    TIOCGETD, TIOCGPTLCK, TIOCGPTN, TIOCGPTPEER, TIOCGSID,
+    TIOCNOTTY, TIOCOUTQ, TIOCSCTTY, TIOCSPTLCK, TIOCSWINSZ,
     U32_MAX, IMAGE_HI, USER_HI, USER_LO, USER_RFLAGS, WNOHANG, FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET,
     FX_QWORDS, PC_CPU, PC_CUR, PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF,
     PC_TABLES, PC_TLB_SEEN, PC_USER_SAVE, kstack_top, MSR_GS_BASE, MSR_KERNEL_GS_BASE,
@@ -149,7 +160,8 @@ import lib.layout {
 import lib.linux {
     class_perm, creation_mode,
     LINUX_STAT_BYTES, SYSINFO_BYTES, UNAME_BYTES, LinkError, StatClass,
-    bytes_view, drop_dirent, join_path, path_ino, put_stat_owner, stat_class, host_dirents,
+    bytes_view, drop_dirent, join_path, path_ino, put_stat_device, put_stat_owner, stat_class,
+    host_dirents,
     write_dirent, DT_DIR,
     write_linux_stat, write_statx, write_sysinfo, write_uname,
     FitError,
@@ -221,7 +233,7 @@ import lib.proc {
     status_signaled, status_stopped, child_signal, c_int, wait_target, ChildSignal, ChildState,
     NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, WaitTarget, WaitBy, STATUS_CONTINUED,
 }
-import lib.ttyline { is_terminal, line_event, LFLAG_ECHO, LFLAG_ICANON, LineEvent }
+import lib.ttyline { is_terminal, line_event, LineEvent }
 import driver_abi.wait { EVENT_DATA }
 
 extern var __bss_start: u8
@@ -314,6 +326,14 @@ struct Task
     prots: ProtMap          # mmap's and mprotect's, kept there too
     held: HeldWait          # the wait a stop interrupted, for the continue
     affinity: u64           # sched_setaffinity's CPUs; 0 for every one
+    terminal: Terminal      # its process's controlling terminal
+    opening: Option<HeldOpening>   # the FIFO's end an open(2) under way holds
+
+# An open(2) of a FIFO that waits for its other end, made `depth` signal
+# handlers deep: a handler's own calls are not it.
+struct HeldOpening
+    opening: Opening
+    depth: i64
 
 # What a task's call on a host file waits for. Such a call is not
 # interrupted: a handler waits until it is over, as Linux's disk waits have it.
@@ -382,6 +402,7 @@ var g_tmp: i64
 var g_argc: i64
 # The pipes' buffers and the message queues are in the pool (lib.memplan).
 var g_pipes: *PipeBuf
+var g_ptys: [Pty]
 var g_cur: i64
 var g_next_pid: i64
 var g_yield: bool
@@ -422,7 +443,9 @@ var g_slice_ends: SliceEnds
 # one of these three, which file it again in g_runq.
 fn set_kind(slot: i64, kind: RunKind)
     match kind
-        RunKind.Zombie | RunKind.Free => drop_file_call(slot)
+        RunKind.Zombie | RunKind.Free =>
+            drop_file_call(slot)
+            drop_opening(slot)
         RunKind.Ready | RunKind.Running | RunKind.Waiting => pass
     g_run[slot].kind = kind
     refile(slot)
@@ -496,6 +519,7 @@ const SYNTH_BYTES: i64 = TASK_CAP * 8
 # A synthesized file's bytes, made afresh for each read.
 var g_synth: [SYNTH_BYTES]u8
 var g_objs: ObjTable
+var g_fifos: FifoTable
 var g_ptimers: TimerTable
 var g_wall: WallClock
 # Zeroed, as TscClock.new() makes it: no host reading yet.
@@ -566,7 +590,10 @@ const SIGSTOP_NUM: i64 = 19
 const SIGKILL_NUM: i64 = 9
 const SIGPIPE_NUM: i64 = 13
 const SIGINT_NUM: i64 = 2
+const SIGHUP_NUM: i64 = 1
 const SIGTTIN_NUM: i64 = 21
+const SIGTTOU_NUM: i64 = 22
+const SIGWINCH_NUM: i64 = 28
 const SIGCONT_NUM: i64 = 18
 const IOV_CAP: u64 = 16
 const SIGSET_BYTES: u64 = 8
@@ -927,6 +954,7 @@ fn release_pipe(id: i64, end: i64) -> bool
         left = g_pipes[id].writers
     if g_pipes[id].readers <= 0 and g_pipes[id].writers <= 0
         g_pipes[id].live = false
+        g_fifos.detach(id)
     if end == PIPE_READ
         if left <= 0
             abandon_flights(id)
@@ -1142,6 +1170,11 @@ fn linux_write_pipe(slot: i64, va: u64, count: u64) -> i64
     let id: i64 = if end == PIPE_BOTH then out else g_fds.pipe_id(slot)
     if (end != PIPE_WRITE and end != PIPE_BOTH) or id < 0 or id >= PIPE_SLOTS
         return EBADF
+    write_pipe(id, end == PIPE_WRITE, pipe_nonblock(slot), va, count)
+
+# Write `count` bytes at `va` to pipe `id`: `whole`, up to PIPE_CAP of them
+# go in together or the call waits.
+fn write_pipe(id: i64, whole: bool, nonblock: bool, va: u64, count: u64) -> i64
     if g_pipes[id].datagram and count > PIPE_CAP as u64
         return EMSGSIZE
     if count == 0 and not g_pipes[id].datagram
@@ -1151,8 +1184,8 @@ fn linux_write_pipe(slot: i64, va: u64, count: u64) -> i64
     let want: i64 = if count > PIPE_CAP as u64 then PIPE_CAP else count as i64
     if copy_from_user(va, buf, want) < 0
         return EFAULT
-    let flags: u64 = if pipe_nonblock(slot) then SPLICE_F_NONBLOCK else 0
-    if end == PIPE_WRITE and g_pipes[id].readers > 0 and want > PIPE_CAP - g_pipes[id].len
+    let flags: u64 = if nonblock then SPLICE_F_NONBLOCK else 0
+    if whole and g_pipes[id].readers > 0 and want > PIPE_CAP - g_pipes[id].len
         return tee_block(flags)
     write_pipe_bytes(id, buf.to(want), flags)
 
@@ -1161,7 +1194,10 @@ fn linux_read_pipe(slot: i64, va: u64, count: u64) -> i64
     let end: i64 = g_fds.pipe_end(slot)
     if (end != PIPE_READ and end != PIPE_BOTH) or id < 0 or id >= PIPE_SLOTS
         return EBADF
-    if count != 0 and pipe_nonblock(slot) and g_pipes[id].revents(PIPE_READ) == 0
+    read_pipe(id, pipe_nonblock(slot), va, count)
+
+fn read_pipe(id: i64, nonblock: bool, va: u64, count: u64) -> i64
+    if count != 0 and nonblock and g_pipes[id].revents(PIPE_READ) == 0
         return EAGAIN
     read_pipe_bytes(id, va, count)
 
@@ -1852,18 +1888,47 @@ fn save_owners()
             return
     log_text("lxk: the island's owner table could not be written\n")
 
-fn stat_to_user(statbuf: StatTarget) -> i64
+# The node the file g_stat describes, on the host at `host`, stands for;
+# None for a file that is its own.
+fn node_at(host: @PathBuf) -> Option<NodeFile>
+    if g_stat.kind != FileKind.File or g_stat.size != (NODE_FILE_BYTES as u64)
+        return None
+    let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, 0, 0)
+    if fd < 0
+        return None
+    var text: [NODE_FILE_BYTES]u8 = [0; NODE_FILE_BYTES]
+    let got: i64 = hypercall(NATIVE_READ, fd, @text[0] as i64, text.len, 0)
+    close_native(fd)
+    if got == text.len then parse_node_file(@text) else None
+
+fn node_class(node: NodeFile) -> StatClass
+    match node
+        Fifo => StatClass.Fifo
+        Socket => StatClass.Sock
+        Character(_) => StatClass.Chr
+        Block(_) => StatClass.Blk
+
+# g_stat, whose file stands for `node`, as the guest's stat.
+fn stat_to_user(statbuf: StatTarget, node: Option<NodeFile>) -> i64
     let kind: FileKind = g_stat.kind
-    let size: u64 = g_stat.size
+    let size: u64 = if node.is_some() then 0 else g_stat.size
+    let class: StatClass = match node
+        Some(special) => node_class(special)
+        None => stat_class(kind)
     let ino: u64 = g_names.inode(g_stat.ino)
     let sec: i64 = g_stat.modified.tv_sec
     let nsec: i64 = g_stat.modified.tv_nsec
     var raw: [144]u8 = [0; 144]
-    if not write_linux_stat(@raw, stat_class(kind), Some(g_stat.perm), ino, size, sec, nsec)
+    if not write_linux_stat(@raw, class, Some(g_stat.perm), ino, size, sec, nsec)
         return EFAULT
     let owner: Owner = owner_of(ino)
     if not put_stat_owner(@raw, owner.uid, owner.gid)
         return EFAULT
+    match node
+        Some(special) =>
+            if not put_stat_device(@raw, special.device())
+                return EFAULT
+        None => pass
     match g_names.access(ino)
         Some(ns) => put_timespec(@raw, 72, ns)
         None => pass
@@ -1895,6 +1960,11 @@ fn synth_stat(node: Node, statbuf: StatTarget) -> i64
         Some(fs) =>
             let buf: [u8] = @raw
             put_u64_bytes(buf[0..8], fs.dev())
+        None => pass
+    match node.device()
+        Some(device) =>
+            if not put_stat_device(@raw, device)
+                return EFAULT
         None => pass
     deliver_stat(statbuf, @raw)
 
@@ -1933,7 +2003,7 @@ fn host_stat(nr: i64, n: i64, statbuf: StatTarget) -> i64
         return got
     if g_stat.ino == 0
         g_stat.ino = if nr == NATIVE_STAT then followed_ino(n) else path_ino(@g_path, n)
-    stat_to_user(statbuf)
+    stat_to_user(statbuf, node_at(@host))
 
 fn host_fstat(host: i64, statbuf: StatTarget, path: [u8], path_n: i64) -> i64
     let got: i64 = hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0)
@@ -1941,7 +2011,115 @@ fn host_fstat(host: i64, statbuf: StatTarget, path: [u8], path_n: i64) -> i64
         return got
     if g_stat.ino == 0 and path_n > 0
         g_stat.ino = path_ino(path, path_n)
-    stat_to_user(statbuf)
+    let node: Option<NodeFile> = match host_of_view(bytes_view(path, path_n))
+        Ok(named) => node_at(@named)
+        Err(_) => None
+    stat_to_user(statbuf, node)
+
+const FDINFO_PERM: u32 = 0x124
+
+# stat of /proc/<pid>/fdinfo/`fd`.
+fn fdinfo_stat(fd: i64, statbuf: StatTarget) -> i64
+    var raw: [144]u8 = [0; 144]
+    let ino: u64 = Node.ProcFd.ino() + 1 + (FD_CAP + fd) as u64
+    if not write_linux_stat(@raw, StatClass.File, Some(FDINFO_PERM), ino, 0, 0, 0)
+        return EFAULT
+    let buf: [u8] = @raw
+    put_u64_bytes(buf[0..8], SynthFs.Proc.dev())
+    deliver_stat(statbuf, @raw)
+
+# The mount of what descriptor `fd` names, by its number in
+# /proc/self/mountinfo; 0 for what is on none, as a pipe.
+fn mount_of(fd: i64) -> u64
+    match g_fds.kind_of(fd)
+        FdKind.Synth =>
+            match g_fds.node_of(fd)
+                Some(node) => mount_of_node(node)
+                None => 0
+        FdKind.Host | FdKind.Stdio => ROOT_MOUNT
+        FdKind.Object => mount_of_object(fd)
+        FdKind.Empty | FdKind.Pipe | FdKind.Socket | FdKind.Epoll => 0
+
+fn mount_of_node(node: Node) -> u64
+    match node.file_system()
+        Some(fs) => fs.dev()
+        None => ROOT_MOUNT
+
+# mount_of for a descriptor of an object: only a FIFO and a terminal have a
+# file.
+fn mount_of_object(fd: i64) -> u64
+    match fifo_at(fd)
+        Some(_) => return ROOT_MOUNT
+        None => pass
+    match pty_at(fd)
+        Some(open) =>
+            match open.side
+                Master => SynthFs.Devtmpfs.dev()
+                Slave => SynthFs.Devpts.dev()
+        None => 0
+
+# The root's row in /proc/self/mountinfo.
+const ROOT_MOUNT: u64 = 1
+
+# A descriptor for /proc/<pid>/fdinfo/`fd`, whose text is what it says now.
+fn open_fdinfo(fd: i64, n: i64, flags: u64) -> i64
+    if (flags & (O_WRONLY | O_RDWR)) != 0
+        return EACCES
+    if (flags & O_DIRECTORY) != 0
+        return ENOTDIR
+    let here: i64 = linux_lseek(fd as u64, 0, 1)
+    if g_yield              # another task has a call on the file: this one runs again
+        return 0
+    var shown: u64 = linux_fcntl(fd as u64, F_GETFL, 0) as u64
+    if g_fds.cloexec_of(fd)
+        shown = shown | O_CLOEXEC
+    var text: Fill = fill_into(@g_synth)
+    write_fdinfo(@&text, if here < 0 then 0 else here, shown, mount_of(fd))
+    let bytes: StrView = text.view()
+    var file: MemoryFile = MemoryFile.new()
+    let page: u64 = memory_page(@&file, 0, true)
+    if page == 0
+        release_memory(file)
+        return ENOMEM
+    span_at(page, bytes.len).copy_from(bytes.as_bytes())
+    file.size = bytes.len as u64
+    install_opened(Obj.Memory(file), n, flags)
+
+# fstat of an open FIFO: its file's, which it may have outlived.
+fn fifo_stat(file: FifoFile, named: bool, statbuf: StatTarget) -> i64
+    var raw: [144]u8 = [0; 144]
+    if not write_linux_stat(@raw, StatClass.Fifo, Some(file.perm), file.ino, 0, file.sec, file.nsec)
+        return EFAULT
+    let owner: Owner = owner_of(file.ino)
+    if not put_stat_owner(@raw, owner.uid, owner.gid)
+        return EFAULT
+    let buf: [u8] = @raw
+    put_u64_bytes(buf[16..24], if named then g_names.links(file.ino) else 0)
+    deliver_stat(statbuf, @raw)
+
+# fstat of the object `slot` names: a FIFO's or a terminal's file, or a
+# file with no name.
+fn object_stat(slot: i64, statbuf: StatTarget) -> i64
+    match fifo_at(slot)
+        Some(fifo) =>
+            return match g_fifos.file_of(fifo.pipe)
+                Some(file) => fifo_stat(file, g_fifos.is_named(fifo.pipe), statbuf)
+                None => EBADF
+        None => pass
+    match pty_at(slot)
+        Some(open) =>
+            return match open.side
+                Master => synth_stat(Node.DevPtmx, statbuf)
+                Slave => pts_stat(open.pty, statbuf)
+        None => pass
+    var raw: [144]u8 = [0; 144]
+    let id: i64 = g_fds.object_of(slot).unwrap_or(-1)
+    let size: u64 = match memory_file(id)
+        Some(file) => file.size
+        None => 0
+    if not write_linux_stat(@raw, StatClass.File, Some(ANON_PERM), 1, size, 0, 0)
+        return EFAULT
+    deliver_stat(statbuf, @raw)
 
 fn fstat_fd(fd: u64, statbuf: StatTarget) -> i64
     let slot: i64 = fd_slot(fd)
@@ -1961,15 +2139,7 @@ fn fstat_fd(fd: u64, statbuf: StatTarget) -> i64
             match g_fds.node_of(slot)
                 Some(node) => synth_stat(node, statbuf)
                 None => EBADF
-        FdKind.Object | FdKind.Epoll =>
-            var raw: [144]u8 = [0; 144]
-            let id: i64 = g_fds.object_of(slot).unwrap_or(-1)
-            let size: u64 = match memory_file(id)
-                Some(file) => file.size
-                None => 0
-            if not write_linux_stat(@raw, StatClass.File, Some(ANON_PERM), 1, size, 0, 0)
-                return EFAULT
-            deliver_stat(statbuf, @raw)
+        FdKind.Object | FdKind.Epoll => object_stat(slot, statbuf)
         FdKind.Stdio | FdKind.Host =>
             var remembered: [GUEST_PATH_CAP]u8
             let remembered_n: i64 = match g_fds.copy_path(slot, @remembered)
@@ -1994,6 +2164,8 @@ fn stat_copied(nr: i64, n: i64, statbuf: StatTarget) -> i64
         SynthHit.Missing => ENOENT
         SynthHit.NotSynth => host_stat(nr, n, statbuf)
         SynthHit.Found(node) => synth_stat(node, statbuf)
+        SynthHit.FdInfo(fd) => fdinfo_stat(fd, statbuf)
+        SynthHit.Pts(number) => pts_stat(number, statbuf)
 
 fn stat_user(nr: i64, va: u64, statbuf: StatTarget) -> i64
     let n: i64 = match guest_user_path(va)
@@ -2095,7 +2267,7 @@ fn adjusted_flags(n: i64, host: @PathBuf, flags: u64) -> Result<u64, i64>
         return Ok(plain_flags(flags))
     match g_stat.kind
         FileKind.Dir =>
-            if (flags & O_WRONLY) != 0 or (flags & O_RDWR) != 0
+            if (flags & (O_WRONLY | O_RDWR | O_CREAT)) != 0
                 return Err(EISDIR)
             if (flags & O_PATH) == 0 and not file_allows(n, g_stat.perm, Target.Directory, R_OK)
                 return Err(EACCES)
@@ -2194,6 +2366,10 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     let use: u64 = match adjusted_flags(n, @host, flags)
         Ok(f) => f
         Err(e) => return e
+    if not exclusive and made_in.is_none() and (flags & O_PATH) == 0
+        match node_at(@host)
+            Some(node) => return open_special(node, n, flags, mode)
+            None => pass
     let flag_n: i64 = match fits_i64(use)
         Some(v) => v
         None => return EINVAL
@@ -2216,17 +2392,143 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     match made_in
         Some(dir) => record_created(n, dir)
         None => pass
-    match g_fds.install_host(got, bytes_view(@g_path, n), access_of_flags(use))
+    install_host_file(got, n, use)
+
+# A descriptor for the host's `file`, opened with `flags` as g_path[0..n].
+# The file is closed when this fails.
+fn install_host_file(file: i64, n: i64, flags: u64) -> i64
+    match g_fds.install_host(file, bytes_view(@g_path, n), access_of_flags(flags))
         Ok(fd) =>
-            g_host_refs.hold(got)
-            g_cache.opened(got, g_names.inode(path_ino(@g_path, n)))
-            g_fds.set_cloexec(fd, (use & O_CLOEXEC) != 0)
+            g_host_refs.hold(file)
+            g_cache.opened(file, g_names.inode(path_ino(@g_path, n)))
+            g_fds.set_cloexec(fd, (flags & O_CLOEXEC) != 0)
             fd
         Err(fail) =>
-            let closed: i64 = hypercall(NATIVE_CLOSE, got, 0, 0, 0)
+            let closed: i64 = hypercall(NATIVE_CLOSE, file, 0, 0, 0)
             if closed < 0
                 return closed
             fd_errno(fail)
+
+# Open the node g_path[0..n] stands for, whose file is in g_stat.
+fn open_special(node: NodeFile, n: i64, flags: u64, mode: u64) -> i64
+    match node
+        Fifo => open_fifo(n, flags)
+        Character(number) =>
+            match node_of_device(number)
+                Some(device) => open_node(device, n, flags, mode)
+                None => ENXIO
+        Socket | Block => ENXIO
+
+fn hold_fifo(pipe: i64, end: i64)
+    if end != PIPE_WRITE
+        hold_pipe(pipe, PIPE_READ)
+    if end != PIPE_READ
+        hold_pipe(pipe, PIPE_WRITE)
+
+fn release_fifo(pipe: i64, end: i64)
+    if end != PIPE_WRITE
+        let _reader: bool = release_pipe(pipe, PIPE_READ)
+    if end != PIPE_READ
+        let _writer: bool = release_pipe(pipe, PIPE_WRITE)
+    wake_retry()
+
+# The pipe of the FIFO with inode `ino`, whose file is in g_stat: the one
+# its opens share, or a new one. None when every pipe is taken.
+fn fifo_pipe(ino: u64) -> Option<i64>
+    match g_fifos.find(ino)
+        Some(pipe) => return Some(pipe)
+        None => pass
+    let pipe: i64 = alloc_pipe()
+    if pipe < 0
+        return None
+    g_pipes[pipe] = PipeBuf.unopened()
+    g_fifos.attach(pipe, FifoFile {
+        ino: ino, perm: g_stat.perm, sec: g_stat.modified.tv_sec, nsec: g_stat.modified.tv_nsec,
+    })
+    Some(pipe)
+
+# open(2) of the FIFO at g_path[0..n]. One that must wait for the other end
+# holds its own meanwhile, and open_copied takes it up again.
+fn open_fifo(n: i64, flags: u64) -> i64
+    let end: i64 = match end_of_flags(flags)
+        Some(asked) => asked
+        None => return EINVAL
+    let pipe: i64 = match fifo_pipe(owner_key_at(n, true))
+        Some(found) => found
+        None => return ENFILE
+    let wait: OpenWait = if (flags & O_NONBLOCK_FLAG) != 0 then OpenWait.NoWait else OpenWait.Block
+    let step: OpenStep = g_fifos.open(pipe, end, g_pipes[pipe].readers, g_pipes[pipe].writers, wait)
+    # An end held for the moment, so that a refused open leaves no pipe.
+    hold_fifo(pipe, end)
+    match step
+        NoReader =>
+            release_fifo(pipe, end)
+            ENXIO
+        Wait(opening) =>
+            drop_opening(g_cur)
+            let depth: i64 = g_tasks[g_cur].nesting
+            g_tasks[g_cur].opening = Some(HeldOpening { opening: opening, depth: depth })
+            wake_retry()
+            g_yield = true
+            0
+        Ready(open) =>
+            wake_retry()
+            install_opened(Obj.Fifo(open), n, flags)
+
+# A descriptor for `obj`, opened with `flags` as g_path[0..n]. What the
+# object holds is its own from here, and given back when this fails.
+fn install_opened(obj: Obj, n: i64, flags: u64) -> i64
+    let nonblocking: bool = (flags & O_NONBLOCK_FLAG) != 0
+    let id: i64 = match g_objs.create(obj, nonblocking)
+        Ok(made) => made
+        Err(_) =>
+            give_back(obj)
+            return ENFILE
+    match g_fds.install_named(id, bytes_view(@g_path, n))
+        Ok(fd) =>
+            g_fds.set_cloexec(fd, (flags & O_CLOEXEC) != 0)
+            fd
+        Err(fail) =>
+            let _freed: bool = release_object(id)
+            fd_errno(fail)
+
+# The FIFO open `slot` names, or None when it is no FIFO's descriptor.
+fn fifo_at(slot: i64) -> Option<FifoOpen>
+    let id: i64 = g_fds.object_of(slot)?
+    let obj: Obj = g_objs.get(id)?
+    match obj
+        Fifo(open) => Some(open)
+        Memory | Event | Timer | Signal | Mqueue | Uring | Pty => None
+
+# Task `slot`'s open of a FIFO under way, given up: its end goes.
+fn drop_opening(slot: i64)
+    match g_tasks[slot].opening
+        Some(held) =>
+            g_tasks[slot].opening = None
+            release_fifo(held.opening.pipe, held.opening.end)
+        None => pass
+
+# The current task's call is over: so is the wait for a FIFO it made.
+fn end_opening()
+    match g_tasks[g_cur].opening
+        Some(held) =>
+            if held.depth == g_tasks[g_cur].nesting
+                drop_opening(g_cur)
+        None => pass
+
+# The current task's open of a FIFO that waited, run again with g_path[0..n]
+# its path; None when it made none.
+fn resume_opening(n: i64, flags: u64) -> Option<i64>
+    let held: HeldOpening = g_tasks[g_cur].opening?
+    if held.depth != g_tasks[g_cur].nesting
+        return None
+    match g_fifos.met(held.opening)
+        Some(open) =>
+            g_tasks[g_cur].opening = None
+            Some(install_opened(Obj.Fifo(open), n, flags))
+        None =>
+            g_yield = true
+            Some(0)
 
 # Undo an exclusive create the directory refuses: close the host's `fd`,
 # remove the file it made at `host`, and answer `refused`, or the errno the
@@ -2252,10 +2554,15 @@ fn host_has(host: @PathBuf) -> bool
 fn open_copied(n: i64, flags: u64, mode: u64) -> i64
     if n <= 0
         return ENOENT
+    match resume_opening(n, flags)
+        Some(opened) => return opened
+        None => pass
     match lookup_path(bytes_view(@g_path, n))
         SynthHit.Missing => ENOENT
         SynthHit.NotSynth => open_host_or_link(n, flags, mode)
         SynthHit.Found(node) => open_node(node, n, flags, mode)
+        SynthHit.FdInfo(fd) => open_fdinfo(fd, n, flags)
+        SynthHit.Pts(number) => open_pts(number, n, flags)
 
 # Open g_path[0..n] on the host. A link whose target is one of lxk's own
 # nodes (an image's `access.log -> /dev/stdout`) opens that node instead,
@@ -2291,7 +2598,7 @@ fn linked_node(n: i64) -> Option<LinkedNode>
         Err(_) => return None
     match lookup_path(target.view())
         SynthHit.Found(node) => Some(LinkedNode { node: node, path: target })
-        SynthHit.Missing | SynthHit.NotSynth => None
+        SynthHit.Missing | SynthHit.NotSynth | SynthHit.FdInfo | SynthHit.Pts => None
 
 fn open_linked(hit: @LinkedNode, flags: u64, mode: u64) -> i64
     let kept: i64 = keep_path(@hit.path)
@@ -2429,6 +2736,9 @@ fn dents_synth(fd: i64, va: u64, count: u64) -> i64
                     FdKind.Stdio | FdKind.Host | FdKind.Synth | FdKind.Pipe | FdKind.Socket | FdKind.Object | FdKind.Epoll =>
                         open[i] = true
             fd_dirents(@open, @raw)
+        DevPts =>
+            let live: [PTY_CAP]bool = live_ptys()
+            pts_dirents(@live, @raw)
         _ => synth_dirents(node, @raw)
     let total: i64 = match listed
         Ok(n) => n
@@ -3973,6 +4283,9 @@ fn access_copied(n: i64, mode: u64, flags: u64) -> i64
             let class: StatClass = stat_class_of(node.class())
             let directory: bool = class == StatClass.Dir
             permits(synth_owner(), class_perm(class), target_of(directory), mode, flags)
+        SynthHit.FdInfo(_) => permits(synth_owner(), FDINFO_PERM, Target.File, mode, flags)
+        SynthHit.Pts(number) =>
+            permits(pts_owner(number), g_ptys[number].perm, Target.File, mode, flags)
         SynthHit.NotSynth =>
             let host: PathBuf = match host_of(n)
                 Ok(hp) => hp
@@ -4070,6 +4383,7 @@ fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
         g_names.unlink(path_ino(@g_path, n))
         g_shm.forget(bytes_view(@g_path, n))
         if last
+            g_fifos.unlink(key)
             g_owners.forget(key)
             g_cache.unnamed(key)
     rc
@@ -4168,6 +4482,7 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
                 g_cache.unnamed(over)
             g_cache.renamed(before, g_names.inode(dst))
             g_owners.rename(before, g_names.inode(dst))
+            g_fifos.rename(before, g_names.inode(dst))
             g_shm.forget_all()
     rc
 
@@ -4294,7 +4609,14 @@ fn linux_fchmod(fd: u64, mode: u64) -> i64
             if allowed < 0
                 return allowed
             hypercall(NATIVE_FCHMOD, host, mode_kept(n, mode) as i64, 0, 0)
-        SyncPlan.Nothing => EOPNOTSUPP
+        SyncPlan.Nothing =>
+            match slave_at(fd_slot(fd))
+                Some(number) => return chmod_pts(number, mode)
+                None => pass
+            if fifo_at(fd_slot(fd)).is_none()
+                return EOPNOTSUPP
+            let n: i64 = path_of_fd(fd as i64, @g_path)
+            if n < 0 then n else chmod_path(n, mode)
         SyncPlan.Bad => EBADF
 
 # 0 when the task may change the mode of the file at g_path[0..n]: root
@@ -4323,15 +4645,29 @@ fn linux_chmod_at(dirfd: u64, path_va: u64, mode: u64, flags: u64) -> i64
         if (flags & AT_EMPTY_PATH) != 0
             return linux_fchmod(dirfd, mode)
         return ENOENT
+    match lookup_path(bytes_view(@g_path, n))
+        SynthHit.Pts(number) => return chmod_pts(number, mode)
+        SynthHit.Missing | SynthHit.Found | SynthHit.NotSynth | SynthHit.FdInfo => pass
     let host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
     if (flags & AT_SYMLINK_NOFOLLOW) != 0 and is_link(@host)
         return EOPNOTSUPP
+    chmod_path(n, mode)
+
+# chmod of the file at g_path[0..n], past a final link.
+fn chmod_path(n: i64, mode: u64) -> i64
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
     let allowed: i64 = may_chmod(n, true)
     if allowed < 0
         return allowed
-    hypercall(NATIVE_CHMOD, @host.bytes[0] as i64, host.len, mode_kept(n, mode) as i64, 0)
+    let bits: u64 = mode_kept(n, mode)
+    let done: i64 = hypercall(NATIVE_CHMOD, @host.bytes[0] as i64, host.len, bits as i64, 0)
+    if done == 0
+        g_fifos.chmod(owner_key_at(n, true), bits as u32)
+    done
 
 # chown, lchown and fchownat: the owner and group lxk keeps for the file,
 # ID_KEEP leaving one as it is. A change of either takes the set-user-ID
@@ -4361,28 +4697,43 @@ fn linux_fchown(fd: u64, uid: u64, gid: u64) -> i64
             if n < 0
                 return n
             chown_path(n, false, uid, gid)
+        FdKind.Object =>
+            match slave_at(fd_slot(fd))
+                Some(number) => return chown_pts(number, uid, gid)
+                None => pass
+            if fifo_at(fd_slot(fd)).is_none()
+                return 0
+            let n: i64 = path_of_fd(fd as i64, @g_path)
+            if n < 0 then n else chown_path(n, true, uid, gid)
         FdKind.Stdio | FdKind.Synth | FdKind.Pipe => 0
-        FdKind.Socket | FdKind.Object | FdKind.Epoll => 0
+        FdKind.Socket | FdKind.Epoll => 0
 
 # Give the file at g_path[0..n], past a final link when `follow`, the
 # owner `uid` and group `gid` (the guest's u32 ids; ID_KEEP keeps one).
 fn chown_path(n: i64, follow: bool, uid: u64, gid: u64) -> i64
     let new_uid: u32 = (uid & 0xFFFFFFFF) as u32
     let new_gid: u32 = (gid & 0xFFFFFFFF) as u32
+    match lookup_path(bytes_view(@g_path, n))
+        SynthHit.Pts(number) => return chown_pts(number, uid, gid)
+        SynthHit.Missing | SynthHit.Found | SynthHit.NotSynth | SynthHit.FdInfo => pass
     let key: u64 = owner_key_at(n, follow)
     let was: Owner = owner_of(key)
     if not g_tasks[g_cur].creds.may_chown(was, new_uid, new_gid)
         return EPERM
     if new_uid == ID_KEEP and new_gid == ID_KEEP
         return 0
-    let owner: Owner = Owner {
-        uid: if new_uid == ID_KEEP then was.uid else new_uid,
-        gid: if new_gid == ID_KEEP then was.gid else new_gid,
-    }
+    let owner: Owner = kept_owner(was, new_uid, new_gid)
     match g_owners.set(key, owner)
         Ok(_) => pass
         Err(_) => return ENOSPC
     drop_set_id_bits(n, follow)
+
+# `was` with the ids a chown gives, ID_KEEP leaving one as it is.
+fn kept_owner(was: Owner, uid: u32, gid: u32) -> Owner
+    Owner {
+        uid: if uid == ID_KEEP then was.uid else uid,
+        gid: if gid == ID_KEEP then was.gid else gid,
+    }
 
 # A file whose owner changed loses set-user-ID, and set-group-ID when its
 # group may run it. A directory keeps both.
@@ -4441,6 +4792,8 @@ fn statfs_copied(n: i64, va: u64) -> i64
             match node.file_system()
                 Some(fs) => return synth_statfs(fs, va)
                 None => pass
+        SynthHit.FdInfo(_) => return synth_statfs(SynthFs.Proc, va)
+        SynthHit.Pts(_) => return synth_statfs(SynthFs.Devpts, va)
         SynthHit.Missing => return ENOENT
         SynthHit.NotSynth => pass
     let host: PathBuf = match host_of(n)
@@ -4897,6 +5250,15 @@ fn default_action() -> SigAction
 const SI_CODE_AT: i64 = 8
 const SI_ADDR_AT: i64 = 16
 
+# A handler runs before task `slot`'s open of a FIFO goes on: the open gives
+# up its end, to start over after the handler, unless the other end has come.
+fn yield_opening(slot: i64)
+    match g_tasks[slot].opening
+        Some(held) =>
+            if g_fifos.met(held.opening).is_none()
+                drop_opening(slot)
+        None => pass
+
 # A signal enters its handler at a syscall boundary, in the recipient's
 # address space. Preserve the AMD64 red zone and align as for a call.
 # A signal a fault raised names it in the siginfo: its code and address.
@@ -4916,6 +5278,7 @@ fn enter_handler(slot: i64, sig: i64, cause: Option<Fault>) -> bool
         g_tasks[slot].regs.rax = EINTR as u64
         g_tasks[slot].retry = false
         g_tasks[slot].mq_receiver = None
+    yield_opening(slot)
     var saved: TaskRegs = g_tasks[slot].regs
     # A call that runs again shows as stopped at its `syscall` instruction,
     # as on Linux: pthread_cancel's handler tells by it that the call has
@@ -5165,6 +5528,7 @@ fn exit_process(slot: i64, code: u64) -> i64
         set_kind(slot, RunKind.Zombie)
         g_tasks[slot].retry = false
         orphan_children(slot)
+        end_session(slot)
         wake_parent(slot)
         wake_retry()
         return 0
@@ -5567,7 +5931,7 @@ fn guest_translate(va: u64, len: u64) -> Option<u64>
     if off > PAGE - len
         return None
     if not page_present(read_cr3(), va & PTE_ADDR)
-        let _backed: bool = touched(va)
+        let _backed: bool = grow_stack(va) or touched(va)
     match find_leaf(read_cr3(), va)
         None => None
         Some(leaf) =>
@@ -6432,6 +6796,7 @@ fn finish(result: i64)
                 g_tasks[g_cur].wait_deadline = None
                 g_tasks[g_cur].write_done = 0
                 drop_file_call(g_cur)
+                end_opening()
                 g_tasks[g_cur].sig_wait = 0
                 g_tasks[g_cur].regs.rax = result as u64
                 g_tasks[g_cur].retry = false
@@ -6473,7 +6838,7 @@ fn tty_pop() -> u8
     b
 
 fn tty_line_len() -> i64
-    let canon: bool = (term_lflag() & LFLAG_ICANON) != 0
+    let canon: bool = (term_lflag() & ICANON) != 0
     if not canon
         if g_tty_len > 0
             return g_tty_len
@@ -6495,7 +6860,7 @@ fn accept_byte(b: u8)
     match line_event(term_lflag(), byte)
         LineEvent.Data(d) =>
             tty_push(d)
-            if (term_lflag() & LFLAG_ECHO) != 0
+            if (term_lflag() & ECHO) != 0
                 g_inb[0] = d
                 let _echoed: i64 = write_host_now(1, @g_inb[0] as u64, 1)
         LineEvent.Signal(sig) => signal_line_group(g_fg, sig)
@@ -6618,9 +6983,10 @@ fn slot_is_tty(slot: i64) -> bool
 fn linux_read_tty(va: u64, count: u64) -> i64
     if count == 0
         return 0
-    if task_ok(g_cur) and g_tasks[g_cur].pgid != g_fg
-        apply_sig(g_cur, SIGTTIN_NUM)
-        return 0
+    if g_tasks[g_cur].terminal.is_console()
+        match background_call(g_fg, SIGTTIN_NUM)
+            Some(result) => return result
+            None => pass
     let lined: i64 = tty_line_len()
     if lined < 0
         if g_tty_eof
@@ -6696,6 +7062,7 @@ fn kill_task(slot: i64, sig: i64)
         let _ended: i64 = end_guest(signal_exit_code(sig) as u64)
     if not g_tasks[slot].thread
         orphan_children(slot)
+        end_session(slot)
     wake_parent(slot)
 
 # What a stopped task was waiting for: a rerun, and a sleep's end.
@@ -7207,6 +7574,7 @@ fn linux_setsid() -> i64
         return EPERM
     g_tasks[g_cur].sid = pid
     g_tasks[g_cur].pgid = pid
+    set_terminal(self_tgid(), Terminal.Unset)
     pid
 
 # A C int argument, sign-extended back into the u64 the handlers take.
@@ -7468,6 +7836,8 @@ fn linux_truncate(path_va: u64, length: i64) -> i64
     let host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
+    if node_at(@host).is_some()
+        return EINVAL
     let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, O_WRONLY as i64, 0)
     if fd < 0
         return fd
@@ -8118,7 +8488,7 @@ fn read_exec_strings(vec_va: u64) -> i64
 # Whether g_path[0..n] names a directory, past a final link.
 fn is_directory(n: i64) -> bool
     match lookup_path(bytes_view(@g_path, n))
-        SynthHit.Missing => false
+        SynthHit.Missing | SynthHit.FdInfo | SynthHit.Pts => false
         SynthHit.Found(node) => stat_class_of(node.class()) == StatClass.Dir
         SynthHit.NotSynth =>
             match host_of(n)
@@ -8245,10 +8615,20 @@ fn ioctl_tty(request: u64, arg: u64) -> i64
         raw[0] = 24 as u8
         raw[2] = 80 as u8
         return copy_to_user_at(arg, @raw, 0, 8)
-    if request == TCGETS
-        return copy_to_user_at(arg, @g_termios, 0, TERM_BYTES)
-    if request == TCSETS
-        return copy_from_user(arg, @g_termios, TERM_BYTES)
+    match termios_call(request)
+        Some(call) =>
+            return match call
+                Get(size) => console_attributes(arg, size)
+                Set(_, _) => copy_from_user(arg, @g_termios, TERM_BYTES)
+        None => pass
+    if request == TIOCSCTTY
+        return take_console(arg)
+    if request == TIOCNOTTY
+        return if g_tasks[g_cur].terminal.is_console() then leave_terminal() else ENOTTY
+    if request == TIOCGSID
+        if not g_tasks[g_cur].terminal.is_console()
+            return ENOTTY
+        return store_user_i32(arg, g_tasks[g_cur].sid)
     if request == TIOCGPGRP
         var pgrp: [4]u8 = [0; 4]
         put_i32(@pgrp, 0, g_fg)
@@ -8261,6 +8641,13 @@ fn ioctl_tty(request: u64, arg: u64) -> i64
         g_fg = i32_at(@pgrp, 0)
         return 0
     EINVAL
+
+fn console_attributes(va: u64, size: i64) -> i64
+    match Termios.read(@g_termios)
+        Some(now) =>
+            let raw: [TERMIOS2_BYTES]u8 = now.bytes()
+            copy_to_user_at(va, @raw, 0, size)
+        None => unreachable("g_termios holds a struct termios")
 
 fn boot_task(exe: @PathBuf)
     g_cur = 0
@@ -8292,6 +8679,7 @@ fn boot_task(exe: @PathBuf)
     g_tasks[0].forker = 0
     g_tasks[0].pgid = 1
     g_tasks[0].sid = 1
+    g_tasks[0].terminal = Terminal.Console
     g_tasks[0].thread = false
     g_tasks[0].unwaited = false
     g_tasks[0].clear_tid = 0
@@ -11662,27 +12050,62 @@ fn make_sock_file(name: StrView, addr: Inet4) -> i64
     let n: i64 = keep_path(@path)
     if n < 0
         return n
+    let marked: [u8] = @text
+    let made: i64 = make_marked(n, marked[0..size], SOCK_FILE_PERM)
+    if made == EEXIST then EADDRINUSE else made
+
+# Exclusively create the file g_path[0..n] with `text` in it and mode
+# `perm` less the umask: 0, or the errno.
+fn make_marked(n: i64, text: [u8], perm: u64) -> i64
     let host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
     let create: i64 = (O_WRONLY | O_CREAT | O_EXCL) as i64
-    let mode: i64 = creation_mode(SOCK_FILE_PERM, g_tasks[g_cur].umask) as i64
+    let mode: i64 = creation_mode(perm, g_tasks[g_cur].umask) as i64
     let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, create, mode)
-    if fd == EEXIST
-        return EADDRINUSE
     if fd < 0
         return fd
     let dir: DirInfo = match creatable(n)
         Ok(d) => d
         Err(e) => return unmake(@host, fd, e)
-    let wrote: i64 = hypercall(NATIVE_WRITE, fd, @text[0] as i64, size, 0)
-    if wrote != size
+    var wrote: i64 = 0
+    if text.len > 0
+        wrote = hypercall(NATIVE_WRITE, fd, text.ptr as i64, text.len, 0)
+    if wrote != text.len
         return unmake(@host, fd, if wrote < 0 then wrote else EIO)
     let closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
     if closed < 0
         return closed
     record_created(n, dir)
     0
+
+# mknodat: a node of lib.nodefile, or an empty file when `mode` names no
+# other type.
+fn linux_mknodat(dirfd: u64, path_va: u64, mode: u64, device: u64) -> i64
+    let node: Option<NodeFile> = match node_asked(mode, device as u32)
+        Plain => None
+        Special(asked) => Some(asked)
+        Directory => return EPERM
+        Unknown => return EINVAL
+    let n: i64 = resolve_user(dirfd, path_va)
+    if n < 0
+        return n
+    if n == 0
+        return ENOENT
+    match lookup_path(bytes_view(@g_path, n))
+        SynthHit.Missing => return EACCES
+        SynthHit.Found | SynthHit.FdInfo | SynthHit.Pts => return EEXIST
+        SynthHit.NotSynth => pass
+    let special: NodeFile = match node
+        Some(asked) => asked
+        None => return make_marked(n, "".as_bytes(), mode)
+    let host: PathBuf = match host_of(n)
+        Ok(hp) => hp
+        Err(e) => return e
+    if special.is_device() and not host_has(@host) and not g_tasks[g_cur].creds.privileged()
+        return EPERM
+    let text: [NODE_FILE_BYTES]u8 = special.file_bytes()
+    make_marked(n, @text, mode)
 
 # Bind V6ONLY socket `id` to `port` of every address, a free one when it is
 # 0. Nothing reaches it, so netd is not told, and an IPv4 socket may have
@@ -12250,8 +12673,17 @@ fn subject_of(fd: i64) -> Option<i64>
 fn lookup_path(path: StrView) -> SynthHit
     match proc_pid_path(path)
         Some(p) =>
-            if task_ok(find_pid(p.pid)) then p.hit else SynthHit.Missing
-        None => synth_lookup_for(path, g_accounts)
+            if task_ok(find_pid(p.pid)) then present(p.hit, p.pid) else SynthHit.Missing
+        None => present(synth_lookup_for(path, g_accounts), self_tgid())
+
+# `hit` in process `pid`, Missing when the numbered thing it names is not
+# there. Only the caller's own descriptors have an fdinfo, and a
+# pseudo-terminal whose master is closed has no name.
+fn present(hit: SynthHit, pid: i64) -> SynthHit
+    match hit
+        FdInfo(fd) => if pid == self_tgid() and live_fd(fd) then hit else SynthHit.Missing
+        Pts(number) => if number < PTY_CAP and g_ptys[number].master then hit else SynthHit.Missing
+        Found | Missing | NotSynth => hit
 
 # lx maps 4 KiB user pages eagerly and has no swap. Count the present
 # user leaves of this address space, including shared mappings only once
@@ -12403,23 +12835,27 @@ fn seek_synth(fd: i64, offset: u64, whence: u64) -> i64
     g_fds.set_pos(fd, base + off)
     base + off
 
-# A new descriptor for the first tty among 0, 1 and 2: the controlling
-# terminal. ENXIO when the task has none.
-fn open_tty() -> i64
-    for fd in 0..3
-        if slot_is_tty(fd)
-            return linux_dup(fd as u64)
-    ENXIO
+# A new descriptor for the controlling terminal: for the console, the first
+# tty among 0, 1 and 2. ENXIO when the task has none.
+fn open_tty(n: i64, flags: u64) -> i64
+    match g_tasks[g_cur].terminal
+        Unset => ENXIO
+        Pts(number) => install_slave(number, n, flags | O_NOCTTY)
+        Console =>
+            for fd in 0..3
+                if slot_is_tty(fd)
+                    return linux_dup(fd as u64)
+            ENXIO
 
 fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
     match node
         EtcPasswd => install_node(Node.EtcPasswd, n)
         EtcGroup => install_node(Node.EtcGroup, n)
-        DevTty => open_tty()
+        DevTty => open_tty(n, flags)
         DevStdin => linux_dup(0)
         DevStdout => linux_dup(1)
         DevStderr => linux_dup(2)
-        DevPtmx => ENODEV
+        DevPtmx => open_ptmx(n, flags)
         ProcExe =>
             let kept: i64 = keep_path(@g_tasks[g_cur].exe)
             if kept <= 0
@@ -12455,6 +12891,7 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].locks = LockSet.empty()
     g_tasks[child].prots = g_tasks[g_tasks[parent].vm].prots
     g_tasks[child].umask = g_tasks[parent].umask
+    g_tasks[child].terminal = g_tasks[parent].terminal
     g_tasks[child].creds = g_tasks[parent].creds
     g_tasks[child].persona = g_tasks[parent].persona
     g_tasks[child].persona.pdeathsig = 0
@@ -12540,7 +12977,7 @@ fn memory_file(id: i64) -> Option<MemoryFile>
     let obj: Obj = g_objs.get(id)?
     match obj
         Memory(file) => Some(file)
-        Event | Timer | Signal | Mqueue | Uring => None
+        Event | Timer | Signal | Mqueue | Uring | Fifo | Pty => None
 
 # The page of `file` holding byte `at`, below MEMORY_LIMIT: 0 when there
 # is none. With `allocate`, a missing page is made, the file holding one
@@ -12596,7 +13033,6 @@ fn shrink_memory(root: u64, size: u64, owner: Option<i64>)
                 free_cow(table)
 
 fn release_object(id: i64) -> bool
-    let prior: Option<MemoryFile> = memory_file(id)
     let object: Option<Obj> = g_objs.get(id)
     if not g_objs.release(id)
         return false
@@ -12609,14 +13045,21 @@ fn release_object(id: i64) -> bool
                         g_queues[q].subscriber = 0
                     g_queues[q].release()
                     reclaim_queue(q)
-                _ => pass
-        None => pass
-    match prior
-        Some(file) =>
-            g_maps.forget_object(id)
-            release_memory(file)
+                Memory =>
+                    g_maps.forget_object(id)
+                    give_back(obj)
+                Fifo | Pty | Event | Timer | Signal => give_back(obj)
         None => pass
     true
+
+# Release the memory or the pipe ends that `obj`, which no descriptor names
+# any more, holds.
+fn give_back(obj: Obj)
+    match obj
+        Memory(file) => release_memory(file)
+        Fifo(open) => release_fifo(open.pipe, open.end)
+        Pty(open) => release_pty(open)
+        Uring | Mqueue | Event | Timer | Signal => pass
 
 # A file's hold on its page `gpa`, at offset `off`, dropped: the mappings
 # of memfd `owner` fault with SIGBUS on it from now on.
@@ -13206,7 +13649,7 @@ fn timer_of(fd: u64) -> Result<(i64, TimerFd), i64>
         Some(obj) =>
             match obj
                 Timer(t) => Ok((id, t))
-                Event | Signal | Memory | Mqueue | Uring => Err(EINVAL)
+                Event | Signal | Memory | Mqueue | Uring | Fifo | Pty => Err(EINVAL)
         None => Err(EBADF)
 
 fn timespec_ns(raw: [u8], at: i64) -> Option<u64>
@@ -13501,7 +13944,7 @@ fn linux_signalfd(fd: u64, mask_va: u64, size: u64, flags: u64) -> i64
         Some(obj) =>
             match obj
                 Signal => g_objs.set(id, Obj.Signal(mask))
-                Event | Timer | Memory | Mqueue | Uring => return EINVAL
+                Event | Timer | Memory | Mqueue | Uring | Fifo | Pty => return EINVAL
         None => return EBADF
     fd as i64
 
@@ -13606,6 +14049,11 @@ fn read_object(slot: i64, va: u64, count: u64) -> i64
                 None => would_block(id)
         Memory(file) => memory_io(id, file, va, count, false)
         Mqueue | Uring => EINVAL
+        Fifo(open) =>
+            if open.end == PIPE_WRITE
+                return EBADF
+            read_pipe(open.pipe, g_objs.nonblocking(id), va, count)
+        Pty(open) => read_pty(id, open, va, count)
         Signal(mask) => read_signal(id, mask, va, count)
 
 fn write_object(slot: i64, va: u64, count: u64) -> i64
@@ -13634,6 +14082,11 @@ fn write_object(slot: i64, va: u64, count: u64) -> i64
                         ObjError.WouldBlock => would_block(id)
         Memory(file) => memory_io(id, file, va, count, true)
         Timer | Signal | Mqueue | Uring => EINVAL
+        Fifo(open) =>
+            if open.end == PIPE_READ
+                return EBADF
+            write_pipe(open.pipe, true, g_objs.nonblocking(id), va, count)
+        Pty(open) => write_pty(id, open, va, count)
 
 # What poll sees on an object: (readable, writable).
 fn object_ready(id: i64) -> (bool, bool)
@@ -13648,12 +14101,40 @@ fn object_ready(id: i64) -> (bool, bool)
                 Signal(mask) =>
                     let pending: u64 = if task_ok(g_cur) then g_tasks[g_cur].pending else 0
                     (signal_to_take(pending, mask).is_some(), false)
+                Fifo | Pty =>
+                    let got: u8 = stream_revents(obj)
+                    ((got & POLLIN_BIT) != 0, (got & POLLOUT_BIT) != 0)
         None => (false, false)
 
-# poll's revents for object `id`, of the `events` asked for.
+# All that poll can report of a FIFO's `open`.
+fn fifo_revents(open: FifoOpen) -> u8
+    var got: u8 = 0
+    if open.end != PIPE_WRITE
+        got = g_pipes[open.pipe].revents(PIPE_READ)
+        if g_fifos.is_quiet(open)
+            got = got & (POLL_HUP_BIT ^ 0xFF)
+    if open.end != PIPE_READ
+        got = got | g_pipes[open.pipe].revents(PIPE_WRITE)
+    got
+
+# All that poll can report of a FIFO's or a terminal's open; 0 for an object
+# with no other end.
+fn stream_revents(obj: Obj) -> u8
+    match obj
+        Fifo(open) => fifo_revents(open)
+        Pty(open) => g_ptys[open.pty].revents(open.side)
+        Memory | Mqueue | Uring | Event | Timer | Signal => 0
+
+# The hangup and error bits of object `id`, which poll reports unasked.
+fn object_hangup(id: i64) -> u8
+    match g_objs.get(id)
+        Some(obj) => stream_revents(obj) & (POLL_ERR_BIT | POLL_HUP_BIT)
+        None => 0
+
+# poll's revents for object `id`: of the `events` asked for, and a hangup.
 fn object_revents(id: i64, events: u8) -> u8
     let (readable, writable) = object_ready(id)
-    var revents: u8 = 0
+    var revents: u8 = object_hangup(id)
     if readable
         revents = revents | (events & POLLIN_BIT)
     if writable
@@ -13683,7 +14164,7 @@ fn poll_timer_ns(nfds: i64, unwatched: bool) -> Option<u64>
                                         if better
                                             soonest = Some(ns)
                                     None => pass
-                            Event | Signal | Memory | Mqueue | Uring => pass
+                            Event | Signal | Memory | Mqueue | Uring | Fifo | Pty => pass
                     None => pass
             None => pass
     soonest
@@ -13695,7 +14176,10 @@ fn object_fcntl(id: i64, cmd: u64, arg: u64) -> Option<i64>
             Some(obj) =>
                 match obj
                     Mqueue(_, access) => return Some((access as i64) | nb)
-                    _ => pass
+                    # An end's number is its access mode.
+                    Fifo(open) => return Some(open.end | nb)
+                    Pty(open) => return Some(open.access | nb)
+                    Memory | Uring | Event | Timer | Signal => pass
             None => pass
         return Some(O_RDWR_FLAG | nb)
     if cmd == F_SETFL
@@ -13705,12 +14189,492 @@ fn object_fcntl(id: i64, cmd: u64, arg: u64) -> Option<i64>
 
 fn object_ioctl(id: i64, request: u64, arg: u64) -> i64
     if request != FIONBIO
-        return ENOTTY
+        return match pty_of(id)
+            Some(open) => pty_ioctl(open, request, arg)
+            None => ENOTTY
     match read_user_int(arg)
         Ok(on) =>
             g_objs.set_nonblocking(id, on != 0)
             0
         Err(e) => e
+
+# Pseudo-terminals (lib.pty): the bytes between them and the tasks, the
+# waiting, and job control.
+
+const O_NOCTTY: u64 = 0x100
+# The group and mode of a new /dev/pts/N: tty's, and only it may write.
+const TTY_GID: u32 = 5
+const PTS_PERM: u32 = 0x190
+const PTY_IO_BYTES: i64 = 4096
+
+# The terminals /dev/pts lists: those whose master is open.
+fn live_ptys() -> [PTY_CAP]bool
+    var live: [PTY_CAP]bool = [false; PTY_CAP]
+    for number in 0..PTY_CAP
+        live[number] = g_ptys[number].master
+    live
+
+fn pty_of(id: i64) -> Option<PtyOpen>
+    let obj: Obj = g_objs.get(id)?
+    match obj
+        Pty(open) => Some(open)
+        Memory | Event | Timer | Signal | Mqueue | Uring | Fifo => None
+
+# The terminal's end `slot` names, or None for any other descriptor.
+fn pty_at(slot: i64) -> Option<PtyOpen>
+    pty_of(g_fds.object_of(slot)?)
+
+# The number of the slave `slot` names.
+fn slave_at(slot: i64) -> Option<i64>
+    let open: PtyOpen = pty_at(slot)?
+    match open.side
+        Slave => Some(open.pty)
+        Master => None
+
+fn pts_owner(number: i64) -> Owner
+    Owner { uid: g_ptys[number].uid, gid: g_ptys[number].gid }
+
+fn pts_stat(number: i64, statbuf: StatTarget) -> i64
+    var raw: [144]u8 = [0; 144]
+    let perm: u32 = g_ptys[number].perm
+    if not write_linux_stat(@raw, StatClass.Chr, Some(perm), pts_ino(number), 0, 0, 0)
+        return EFAULT
+    let owner: Owner = pts_owner(number)
+    if not put_stat_owner(@raw, owner.uid, owner.gid)
+        return EFAULT
+    if not put_stat_device(@raw, pts_device(number))
+        return EFAULT
+    let buf: [u8] = @raw
+    put_u64_bytes(buf[0..8], SynthFs.Devpts.dev())
+    deliver_stat(statbuf, @raw)
+
+fn chmod_pts(number: i64, mode: u64) -> i64
+    if not g_tasks[g_cur].creds.may_chmod(pts_owner(number))
+        return EPERM
+    g_ptys[number].perm = (mode & 511) as u32
+    0
+
+fn chown_pts(number: i64, uid: u64, gid: u64) -> i64
+    let new_uid: u32 = (uid & 0xFFFFFFFF) as u32
+    let new_gid: u32 = (gid & 0xFFFFFFFF) as u32
+    let was: Owner = pts_owner(number)
+    if not g_tasks[g_cur].creds.may_chown(was, new_uid, new_gid)
+        return EPERM
+    let owner: Owner = kept_owner(was, new_uid, new_gid)
+    g_ptys[number].uid = owner.uid
+    g_ptys[number].gid = owner.gid
+    0
+
+fn pty_open(number: i64, side: PtySide, flags: u64) -> PtyOpen
+    PtyOpen { pty: number, side: side, access: (flags & O_ACCMODE) as i64 }
+
+# open(2) of /dev/ptmx: the master of a new terminal. ENOSPC when every
+# number is taken.
+fn open_ptmx(n: i64, flags: u64) -> i64
+    for number in 0..PTY_CAP
+        if not g_ptys[number].is_live()
+            g_ptys[number] = Pty.opened(g_tasks[g_cur].creds.euid, TTY_GID, PTS_PERM)
+            return install_opened(Obj.Pty(pty_open(number, PtySide.Master, flags)), n, flags)
+    ENOSPC
+
+# open(2) of /dev/pts/`number` as g_path[0..n].
+fn open_pts(number: i64, n: i64, flags: u64) -> i64
+    if (flags & O_DIRECTORY) != 0
+        return ENOTDIR
+    let creds: Creds = g_tasks[g_cur].creds
+    let owner: Owner = pts_owner(number)
+    let perm: u32 = g_ptys[number].perm
+    if not creds.may_access(owner, perm, Target.File, open_wants(flags), Ids.Effective)
+        return EACCES
+    install_slave(number, n, flags)
+
+# A descriptor for the slave of terminal `number`, named g_path[0..n]. A
+# session leader with no terminal takes it as its own, unless O_NOCTTY.
+fn install_slave(number: i64, n: i64, flags: u64) -> i64
+    match g_ptys[number].may_open()
+        Ok(_) => pass
+        Err(_) => return EIO
+    g_ptys[number].hold_slave()
+    let open: PtyOpen = pty_open(number, PtySide.Slave, flags)
+    let fd: i64 = install_opened(Obj.Pty(open), n, flags)
+    let takes: bool = (flags & O_NOCTTY) == 0 and open.access != O_WRONLY_FLAG
+    if fd >= 0 and takes and may_take_terminal()
+        if g_ptys[number].session == 0
+            take_pts(number)
+    fd
+
+# TIOCGPTPEER: a descriptor for the slave of terminal `number`, opened with
+# `flags` whatever its name or permissions.
+fn open_peer(number: i64, flags: u64) -> i64
+    var name: Fill = fill_into(@g_path)
+    format_into(@&name, "/dev/pts/{number}")
+    install_slave(number, name.view().len, flags | O_NOCTTY)
+
+# No descriptor names `open` any more.
+fn release_pty(open: PtyOpen)
+    match open.side
+        Slave => g_ptys[open.pty].release_slave()
+        Master => hang_up(open.pty)
+    wake_retry()
+
+# Terminal `number`'s master is closed: its session loses it, and the
+# leader is told.
+fn hang_up(number: i64)
+    let session: i64 = g_ptys[number].session
+    g_ptys[number].hang_up()
+    if session == 0
+        return
+    clear_terminal(session)
+    let _hup: bool = to_process(session, SIGHUP_NUM, None)
+    let _cont: bool = to_process(session, SIGCONT_NUM, None)
+
+# Every task of process `group` has the controlling terminal `terminal`.
+fn set_terminal(group: i64, terminal: Terminal)
+    for i in 0..g_task_top
+        if g_tasks[i].tgid == group
+            g_tasks[i].terminal = terminal
+
+# No process of session `sid` has a controlling terminal.
+fn clear_terminal(sid: i64)
+    for i in 0..g_task_top
+        if g_tasks[i].sid == sid
+            g_tasks[i].terminal = Terminal.Unset
+
+fn leads_session(slot: i64) -> bool
+    g_tasks[slot].tgid == g_tasks[slot].sid
+
+# Whether the caller leads a session that has no terminal yet.
+fn may_take_terminal() -> bool
+    leads_session(g_cur) and g_tasks[g_cur].terminal.is_unset()
+
+fn take_pts(number: i64)
+    g_ptys[number].session = g_tasks[g_cur].sid
+    g_ptys[number].foreground = g_tasks[g_cur].pgid
+    set_terminal(self_tgid(), Terminal.Pts(number))
+
+# TIOCSCTTY's right to a terminal that session `held` has: root's, with 1
+# for its argument.
+fn may_steal(held: i64, arg: u64) -> bool
+    held == 0 or (arg == 1 and g_tasks[g_cur].creds.privileged())
+
+fn take_terminal(number: i64, arg: u64) -> i64
+    let held: i64 = g_ptys[number].session
+    if leads_session(g_cur) and held == g_tasks[g_cur].sid
+        return 0
+    if not may_take_terminal() or not may_steal(held, arg)
+        return EPERM
+    if held != 0
+        clear_terminal(held)
+    take_pts(number)
+    0
+
+# The session whose controlling terminal the console is, 0 for none.
+fn console_session() -> i64
+    for i in 0..g_task_top
+        if task_live(i) and g_tasks[i].terminal.is_console()
+            return g_tasks[i].sid
+    0
+
+fn take_console(arg: u64) -> i64
+    let held: i64 = console_session()
+    if leads_session(g_cur) and held == g_tasks[g_cur].sid
+        return 0
+    if not may_take_terminal() or not may_steal(held, arg)
+        return EPERM
+    if held != 0
+        clear_terminal(held)
+    set_terminal(self_tgid(), Terminal.Console)
+    g_fg = g_tasks[g_cur].pgid
+    0
+
+# TIOCNOTTY on the controlling terminal: the caller's process gives it up,
+# and with its leader the whole session.
+fn leave_terminal() -> i64
+    let terminal: Terminal = g_tasks[g_cur].terminal
+    if not leads_session(g_cur)
+        set_terminal(self_tgid(), Terminal.Unset)
+        return 0
+    clear_terminal(g_tasks[g_cur].sid)
+    match terminal
+        Pts(number) =>
+            let group: i64 = g_ptys[number].foreground
+            g_ptys[number].session = 0
+            g_ptys[number].foreground = 0
+            signal_line_group(group, SIGHUP_NUM)
+            signal_line_group(group, SIGCONT_NUM)
+        Console | Unset => pass
+    0
+
+# Process `slot` is dead. The leader of a pseudo-terminal's session leaves
+# it, and the foreground group hears of it.
+fn end_session(slot: i64)
+    if not leads_session(slot)
+        return
+    match g_tasks[slot].terminal
+        Pts(number) =>
+            let group: i64 = g_ptys[number].foreground
+            clear_terminal(g_tasks[slot].sid)
+            g_ptys[number].session = 0
+            g_ptys[number].foreground = 0
+            signal_line_group(group, SIGHUP_NUM)
+        Console | Unset => pass
+
+# A call on the caller's controlling terminal that only group `foreground`
+# may make: None when it goes on, else its result for now. A background
+# group gets `sig`, which stops it, and makes the call again after; one that
+# would not stop reads EIO, and may write.
+fn background_call(foreground: i64, sig: i64) -> Option<i64>
+    let group: i64 = g_tasks[g_cur].pgid
+    if foreground == 0 or group == foreground
+        return None
+    let ignored: bool = g_tasks[sighand_of(g_cur)].actions[sig].entry == SIG_IGN
+    if masked_on(g_cur, sig) or ignored
+        return if sig == SIGTTIN_NUM then Some(EIO) else None
+    if is_orphaned(group)
+        return Some(EIO)
+    signal_line_group(group, sig)
+    if g_tasks[g_cur].stopped
+        g_tasks[g_cur].held = HeldWait { retry: true, sleep_until: 0 }
+        return Some(0)
+    g_yield = true
+    g_rerun = true
+    Some(0)
+
+# Whether no process of `group` has its parent in the same session and
+# another group: nobody would continue the group once it stops.
+fn is_orphaned(group: i64) -> bool
+    for i in 0..g_task_top
+        let member: bool = task_live(i) and not g_tasks[i].thread and g_tasks[i].pgid == group
+        if member and has_shell(i)
+            return false
+    true
+
+# Whether process `slot`'s parent is in its session and another group.
+fn has_shell(slot: i64) -> bool
+    match group_target(g_tasks[slot].ppid)
+        Some(parent) =>
+            g_tasks[parent].pgid != g_tasks[slot].pgid and g_tasks[parent].sid == g_tasks[slot].sid
+        None => false
+
+# background_call for a call on the slave of terminal `number`, which is
+# only held to it when that is the caller's controlling terminal.
+fn background_pts(number: i64, sig: i64) -> Option<i64>
+    if not g_tasks[g_cur].terminal.is_pts(number)
+        return None
+    background_call(g_ptys[number].foreground, sig)
+
+# The bytes one call moves of the `count` it asks for.
+fn pty_count(count: u64) -> i64
+    let want: i64 = as_count(count)
+    if want < PTY_IO_BYTES then want else PTY_IO_BYTES
+
+fn read_pty(id: i64, open: PtyOpen, va: u64, count: u64) -> i64
+    if open.access == O_WRONLY_FLAG
+        return EBADF
+    let number: i64 = open.pty
+    let want: i64 = pty_count(count)
+    if want == 0
+        return 0
+    var raw: [PTY_IO_BYTES]u8
+    let buf: [u8] = @raw
+    var got: i64 = 0
+    match open.side
+        Master =>
+            got = g_ptys[number].read_output(buf[0..want])
+            if got == 0
+                return if g_ptys[number].is_abandoned() then EIO else would_block(id)
+        Slave =>
+            if not g_ptys[number].master
+                return 0
+            match background_pts(number, SIGTTIN_NUM)
+                Some(result) => return result
+                None => pass
+            match pts_wait(id, number, want)
+                Some(result) => return result
+                None => got = g_ptys[number].take(buf[0..want])
+    wake_retry()
+    let copied: i64 = copy_to_user_at(va, buf, 0, got)
+    if copied < 0 then copied else got
+
+# The result, for now, of a read of slave `number` that waits; None when it
+# has its answer.
+fn pts_wait(id: i64, number: i64, want: i64) -> Option<i64>
+    let now: u64 = now_ns(CLOCK_MONOTONIC)
+    let end: u64 = match g_ptys[number].read_step(want, now)
+        Take => return None
+        Wait => return Some(would_block(id))
+        WaitUntil(at) => at
+        WaitFor(ns) => g_tasks[g_cur].wait_deadline.unwrap_or(now + ns)
+    if g_objs.nonblocking(id)
+        return Some(EAGAIN)
+    if now >= end
+        return None
+    g_tasks[g_cur].wait_deadline = Some(end)
+    sleep_then_rerun(end - now)
+    Some(0)
+
+fn write_pty(id: i64, open: PtyOpen, va: u64, count: u64) -> i64
+    if open.access == O_RDONLY_FLAG
+        return EBADF
+    let number: i64 = open.pty
+    let want: i64 = pty_count(count)
+    match open.side
+        Master => pass
+        Slave =>
+            if not g_ptys[number].master
+                return EIO
+            if g_ptys[number].termios.local(TOSTOP)
+                match background_pts(number, SIGTTOU_NUM)
+                    Some(result) => return result
+                    None => pass
+    if want == 0
+        return 0
+    var raw: [PTY_IO_BYTES]u8
+    let buf: [u8] = @raw
+    if copy_from_user(va, buf, want) < 0
+        return EFAULT
+    let sent: i64 = match open.side
+        Master => type_at(number, buf[0..want])
+        Slave => g_ptys[number].write(buf[0..want])
+    if sent == 0
+        return would_block(id)
+    wake_retry()
+    sent
+
+# Type `bytes` at terminal `number`, its signals sent as they come: how many
+# went in.
+fn type_at(number: i64, bytes: [u8]) -> i64
+    let now: u64 = now_ns(CLOCK_MONOTONIC)
+    for i in 0..bytes.len
+        match g_ptys[number].type_byte(bytes[i], now)
+            Taken => pass
+            Signal(sig) => signal_line_group(g_ptys[number].foreground, sig)
+            Full => return i
+    bytes.len
+
+fn pty_ioctl(open: PtyOpen, request: u64, arg: u64) -> i64
+    let number: i64 = open.pty
+    if not g_ptys[number].master
+        return if request == TIOCSPGRP then ENOTTY else EIO
+    match termios_call(request)
+        Some(call) => return attributes_ioctl(open, call, arg)
+        None => pass
+    match open.side
+        Master =>
+            match master_ioctl(number, request, arg)
+                Some(result) => return result
+                None => pass
+        Slave => pass
+    match request
+        TIOCSCTTY => take_terminal(number, arg)
+        TIOCNOTTY => if g_tasks[g_cur].terminal.is_pts(number) then leave_terminal() else ENOTTY
+        TIOCGPGRP | TIOCGSID =>
+            if open.side == PtySide.Slave and not g_tasks[g_cur].terminal.is_pts(number)
+                return ENOTTY
+            let pty: @Pty = @g_ptys[number]
+            store_user_i32(arg, if request == TIOCGSID then pty.session else pty.foreground)
+        TIOCSPGRP => set_foreground(number, arg)
+        TIOCGWINSZ =>
+            let window: WinSize = g_ptys[number].window
+            let raw: [WINSIZE_BYTES]u8 = window.bytes()
+            copy_to_user_at(arg, @raw, 0, WINSIZE_BYTES)
+        TIOCSWINSZ =>
+            var raw: [WINSIZE_BYTES]u8
+            if copy_from_user(arg, @raw, WINSIZE_BYTES) < 0
+                return EFAULT
+            if g_ptys[number].resize(WinSize.read(raw))
+                signal_line_group(g_ptys[number].foreground, SIGWINCH_NUM)
+            0
+        FIONREAD => store_user_i32(arg, g_ptys[number].waiting(open.side))
+        # The other end has every byte as soon as it is written.
+        TIOCOUTQ | TIOCGETD => store_user_i32(arg, 0)
+        TCSBRK | TCSBRKP => 0
+        TCFLSH => flush_pty(open, arg)
+        TCXONC => flow_pty(number, arg)
+        _ => ENOTTY
+
+# The ioctls only a master takes; None for any other.
+fn master_ioctl(number: i64, request: u64, arg: u64) -> Option<i64>
+    match request
+        TIOCGPTN => Some(store_user_i32(arg, number))
+        TIOCGPTLCK => Some(store_user_i32(arg, if g_ptys[number].locked then 1 else 0))
+        TIOCSPTLCK =>
+            match read_user_int(arg)
+                Ok(on) =>
+                    g_ptys[number].locked = on != 0
+                    Some(0)
+                Err(e) => Some(e)
+        TIOCGPTPEER => Some(open_peer(number, arg))
+        _ => None
+
+fn attributes_ioctl(open: PtyOpen, call: TermiosCall, arg: u64) -> i64
+    var raw: [TERMIOS2_BYTES]u8 = g_ptys[open.pty].termios.bytes()
+    match call
+        Get(size) => copy_to_user_at(arg, @raw, 0, size)
+        Set(when, size) =>
+            if open.side == PtySide.Slave
+                match background_pts(open.pty, SIGTTOU_NUM)
+                    Some(result) => return result
+                    None => pass
+            if copy_from_user(arg, @raw, size) < 0
+                return EFAULT
+            match Termios.read(@raw)
+                Some(next) => g_ptys[open.pty].set_termios(next, when)
+                None => unreachable("raw holds a struct termios2")
+            wake_retry()
+            0
+
+# tcsetpgrp on terminal `number`: a group of the caller's session, which
+# has the terminal.
+fn set_foreground(number: i64, arg: u64) -> i64
+    if not g_tasks[g_cur].terminal.is_pts(number)
+        return ENOTTY
+    match background_pts(number, SIGTTOU_NUM)
+        Some(result) => return result
+        None => pass
+    let group: i64 = match read_user_int(arg)
+        Ok(asked) => asked
+        Err(e) => return e
+    if group < 0
+        return EINVAL
+    for i in 0..g_task_top
+        if g_run[i].kind != RunKind.Free and g_tasks[i].pgid == group
+            if g_tasks[i].sid != g_tasks[g_cur].sid
+                return EPERM
+            g_ptys[number].foreground = group
+            return 0
+    ESRCH
+
+const TCIFLUSH: u64 = 0
+const TCOFLUSH: u64 = 1
+const TCIOFLUSH: u64 = 2
+const TCOOFF: u64 = 0
+const TCOON: u64 = 1
+const TCION: u64 = 3
+
+# tcflush: what the end has yet to read is its input, what the other has
+# yet to read its output.
+fn flush_pty(open: PtyOpen, which: u64) -> i64
+    if which > TCIOFLUSH
+        return EINVAL
+    let typed: bool = which == TCIOFLUSH or (which == TCIFLUSH) == (open.side == PtySide.Slave)
+    let shown: bool = which == TCIOFLUSH or (which == TCOFLUSH) == (open.side == PtySide.Slave)
+    if typed
+        g_ptys[open.pty].flush_input()
+    if shown
+        g_ptys[open.pty].flush_output()
+    wake_retry()
+    0
+
+# tcflow: output held or let go. There is no line to send VSTOP or VSTART
+# down for TCIOFF and TCION.
+fn flow_pty(number: i64, action: u64) -> i64
+    if action > TCION
+        return EINVAL
+    if action == TCOOFF or action == TCOON
+        g_ptys[number].stopped = action == TCOOFF
+        wake_retry()
+    0
 
 fn cred_errno(e: CredError) -> i64
     match e
@@ -14713,6 +15677,10 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_mkdir(a1, a2)
     if nr == LINUX_MKDIRAT
         return linux_mkdirat(a1, a2, a3)
+    if nr == LINUX_MKNOD
+        return linux_mknodat(cwd_fd(), a1, a2, a3)
+    if nr == LINUX_MKNODAT
+        return linux_mknodat(a1, a2, a3, a4)
     if nr == LINUX_UNLINK
         return linux_unlink(a1)
     if nr == LINUX_UNLINKAT
@@ -15101,6 +16069,7 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_tasks = plan.task_gpa as *Task
     g_pipes = plan.pipes_gpa as *PipeBuf
     g_queues = plan.queues_gpa as *Queue
+    g_ptys = span_from_ptr<Pty>(plan.ptys_gpa as *Pty, PTY_CAP)
     # Empty, as the image's zeroed globals were.
     var page: u64 = plan.pipes_gpa
     while page < plan.refs_gpa
@@ -15124,6 +16093,7 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_flight_fds = FdTable.over(g_fd_chunks)
     for slot in 0..plan.tasks
         g_tasks[slot].fds = FdTable.over(g_fd_chunks)
+        g_tasks[slot].opening = None
     true
 
 # The per-task tables, one after another in the plan's `tasks` scheduler

@@ -17,6 +17,9 @@ pub const UNAME_FIELD: i64 = 65
 pub const DIRENT_NAME: i64 = 19
 const STAT_UID_AT: i64 = 28
 const STAT_GID_AT: i64 = 32
+const STAT_RDEV_AT: i64 = 40
+const STATX_BASIC_STATS: u64 = 0x7FF
+const STATX_MNT_ID: u64 = 0x1000
 pub const DT_DIR: u8 = 4
 pub const DT_REG: u8 = 8
 
@@ -35,6 +38,7 @@ const MODE_TYPE_BITS: u32 = 0xF000
 const PERM_BITS: u32 = 0xFFF
 const MODE_DIR: u32 = 16877
 const MODE_CHR: u32 = 8630
+const MODE_BLK: u32 = 0x61B0
 const MODE_FIFO: u32 = 4534
 const MODE_SOCK: u32 = 49663
 # S_IFLNK | 0777: a link's own permission bits are never checked.
@@ -47,6 +51,7 @@ pub enum StatClass
     File
     Dir
     Chr
+    Blk
     Fifo
     Sock
     Link
@@ -140,6 +145,7 @@ fn class_mode(kind: StatClass) -> u32
         File => MODE_FILE
         Dir => MODE_DIR
         Chr => MODE_CHR
+        Blk => MODE_BLK
         Fifo => MODE_FIFO
         Sock => MODE_SOCK
         Link => MODE_LINK
@@ -159,7 +165,7 @@ fn stat_mode(kind: StatClass, perm: Option<u32>) -> u32
 fn class_nlink(kind: StatClass) -> u64
     match kind
         Dir => 2
-        File | Chr | Fifo | Sock | Link | Empty => 1
+        File | Chr | Blk | Fifo | Sock | Link | Empty => 1
 
 # The Linux file class of a Harland file kind.
 pub fn stat_class(kind: FileKind) -> StatClass
@@ -186,7 +192,7 @@ pub fn write_linux_stat(out: [u8], kind: StatClass, perm: Option<u32>, ino: u64,
         i += 1
     let dev: u64 = match kind
         Empty => 0
-        File | Dir | Chr | Fifo | Sock | Link => HOST_DEV
+        File | Dir | Chr | Blk | Fifo | Sock | Link => HOST_DEV
     put_bytes(out, 0, dev, 8)
     put_bytes(out, 8, ino, 8)
     put_bytes(out, 16, class_nlink(kind), 8)
@@ -288,6 +294,26 @@ pub fn put_stat_owner(out: [u8], uid: u32, gid: u32) -> bool
     put_bytes(out, STAT_GID_AT, gid as u64, 4)
     true
 
+# The device a special file's stat record names, after write_linux_stat:
+# st_rdev's packed number. False when `out` is short of LINUX_STAT_BYTES.
+pub fn put_stat_device(out: [u8], device: u32) -> bool
+    if out.len < LINUX_STAT_BYTES
+        return false
+    put_bytes(out, STAT_RDEV_AT, device as u64, 8)
+    true
+
+fn device_of(raw: [u8]) -> u64
+    var device: u64 = 0
+    for i in 0..8
+        device = (device << 8) | (raw[STAT_RDEV_AT + 7 - i] as u64)
+    device
+
+fn device_major(device: u64) -> u64
+    (device >> 8) & 0xFFF
+
+fn device_minor(device: u64) -> u64
+    (device & 0xFF) | ((device >> 12) & 0xFFF00)
+
 # Linux `struct sysinfo`. `total` and `free` are bytes; mem_unit is 1.
 # `procs` is the process count. False when `out` is short of 112 bytes or
 # `procs` does not fit in a u16. The loads, swap and high fields stay zero.
@@ -351,7 +377,7 @@ pub fn write_statx(raw: [u8], out: [u8]) -> bool
     if raw.len < LINUX_STAT_BYTES or out.len < 256
         return false
     out[0..256].fill(0)
-    put_bytes(out, 0, 0x7ff, 4)
+    put_bytes(out, 0, STATX_BASIC_STATS | STATX_MNT_ID, 4)
     out[4..8].copy_from(raw[56..60])
     out[16..20].copy_from(raw[16..20])
     out[20..28].copy_from(raw[28..36])
@@ -362,8 +388,12 @@ pub fn write_statx(raw: [u8], out: [u8]) -> bool
     out[64..76].copy_from(raw[72..84])
     out[96..108].copy_from(raw[104..116])
     out[112..124].copy_from(raw[88..100])
-    # write_linux_stat assigns device 0:1 and no special device.
+    let special: u64 = device_of(raw)
+    put_bytes(out, 128, device_major(special), 4)
+    put_bytes(out, 132, device_minor(special), 4)
+    # Every st_dev is 0:N, N the mount's id in /proc/self/mountinfo.
     out[140] = raw[0]
+    out[144] = raw[0]
     true
 
 # The host stores the nine access bits. Set-id and sticky bits have no

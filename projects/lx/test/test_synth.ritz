@@ -10,8 +10,8 @@ import lib.synth {
     DT_CHR, DT_LNK, MapRow, Node, NodeClass, PidPath, ProcState, SynthHit, TaskView,
     fd_dirents, pid_dirents, proc_pid_path, proc_self_fd,
     readlink_bytes, synth_dirents, synth_lookup, synth_lookup_for, synth_text,
-    write_children, write_maps, write_meminfo, write_net_dev, write_stat, write_status,
-    write_uptime,
+    node_of_device, pts_device, pts_dirents, write_children, write_fdinfo, write_maps,
+    write_meminfo, write_net_dev, write_stat, write_status, write_uptime,
 }
 import lib.nic { Nic }
 
@@ -19,19 +19,19 @@ import lib.nic { Nic }
 fn found(path: StrView) -> Node
     match synth_lookup(path)
         Found(node) => node
-        NotSynth | Missing =>
+        NotSynth | Missing | FdInfo | Pts =>
             assert false, "a synthesized path"
             Node.ProcRoot
 
 fn is_missing(path: StrView) -> bool
     match synth_lookup(path)
         Missing => true
-        NotSynth | Found => false
+        NotSynth | Found | FdInfo | Pts => false
 
 fn is_host(path: StrView) -> bool
     match synth_lookup(path)
         NotSynth => true
-        Missing | Found => false
+        Missing | Found | FdInfo | Pts => false
 
 fn bytes_text(buf: [u8], n: i64) -> StrView
     strview_from_bytes(buf.to(n))
@@ -357,6 +357,68 @@ fn test_proc_self_fd_reads_the_number() -> i32
     0
 
 
+[[test_helper]]
+fn fdinfo_of(hit: SynthHit) -> i64
+    match hit
+        FdInfo(fd) => fd
+        NotSynth | Missing | Found | Pts => -1
+
+[[test]]
+fn test_fdinfo_paths_name_the_descriptor() -> i32
+    assert fdinfo_of(synth_lookup("/proc/self/fdinfo/7")) == 7, "the caller's"
+    assert fdinfo_of(pid_path("/proc/25/fdinfo/12").hit) == 12, "a pid's"
+    assert is_missing("/proc/self/fdinfo/"), "no number"
+    assert is_missing("/proc/self/fdinfo/07"), "a leading zero"
+    assert is_missing("/proc/self/fdinfo/7a"), "trailing text"
+    assert is_missing("/proc/self/fdinfo/-1"), "a sign"
+    0
+
+[[test]]
+fn test_pts_paths_name_the_terminal() -> i32
+    match synth_lookup("/dev/pts/12")
+        Pts(number) =>
+            assert number == 12, "the slave"
+        NotSynth | Missing | Found | FdInfo =>
+            assert false, "a slave's name"
+    assert found("/dev/pts") == Node.DevPts, "the directory"
+    assert is_missing("/dev/pts/x"), "no number"
+    assert is_missing("/dev/pts/1/2"), "nothing below one"
+    assert pts_device(12) == 0x880C, "136:12"
+    0
+
+[[test]]
+fn test_pts_lists_the_terminals_there_are() -> i32
+    let live: [4]bool = [false, true, false, true]
+    var out: [128]u8
+    let total: i64 = pts_dirents(@live, @out).unwrap_or(0)
+    assert total == 48, "two records"
+    assert dirent_name(@out, 0).eq("1") and dirent_name(@out, 24).eq("3"), "by number"
+    assert out[18] == DT_CHR, "a device"
+    assert out[8] == 2 and out[32] == 4, "where the next record would start"
+    let small: [u8] = @out
+    assert pts_dirents(@live, small[0..20]).is_err(), "no room for the first"
+    0
+
+[[test]]
+fn test_fdinfo_tells_position_flags_and_mount() -> i32
+    var buf: [128]u8
+    var out: Fill = fill_into(@buf)
+    write_fdinfo(@&out, 10, 0x80802, 1)
+    assert out.view().eq("pos:\t10\nflags:\t02004002\nmnt_id:\t1\n"), "as Linux writes it"
+    0
+
+[[test]]
+fn test_a_device_number_names_its_node() -> i32
+    match node_of_device(0x105)
+        Some(node) =>
+            assert node == Node.DevZero, "1:5"
+        None =>
+            assert false, "1:5 is /dev/zero"
+    assert node_of_device(0x801).is_none(), "8:1 is no device of lxk's"
+    assert Node.DevPtmx.device().unwrap_or(0) == 0x502, "5:2"
+    assert Node.ProcStat.device().is_none(), "a file has none"
+    0
+
 [[test]]
 fn test_posix_shared_memory_names_use_guest_storage() -> i32
     assert is_host("/dev/shm")
@@ -420,16 +482,16 @@ fn test_proc_pid_path_names_the_pid_and_its_node() -> i32
     match stat.hit
         Found(node) =>
             assert node == Node.ProcStat, "its stat"
-        NotSynth | Missing =>
+        NotSynth | Missing | FdInfo | Pts =>
             assert false, "stat is there"
     match pid_path("/proc/25").hit
         Found(node) =>
             assert node == Node.ProcSelf, "the directory"
-        NotSynth | Missing =>
+        NotSynth | Missing | FdInfo | Pts =>
             assert false, "the directory is there"
     match pid_path("/proc/25/maps").hit
         Missing => pass
-        NotSynth | Found =>
+        NotSynth | Found | FdInfo | Pts =>
             assert false, "another process's maps are not given"
     assert proc_pid_path("/proc/self/stat").is_none(), "self is not a pid"
     assert proc_pid_path("/proc/25x/stat").is_none(), "nor is 25x"
@@ -440,16 +502,16 @@ fn test_proc_pid_path_names_the_pid_and_its_node() -> i32
 fn test_an_image_keeps_its_own_account_files() -> i32
     match synth_lookup_for("/etc/passwd", Accounts.Image)
         NotSynth => pass
-        Missing | Found =>
+        Missing | Found | FdInfo | Pts =>
             assert false, "an image's /etc/passwd is its own"
     match synth_lookup_for("/etc/group", Accounts.Image)
         NotSynth => pass
-        Missing | Found =>
+        Missing | Found | FdInfo | Pts =>
             assert false, "an image's /etc/group is its own"
     match synth_lookup_for("/dev/null", Accounts.Image)
         Found(node) =>
             assert (node as u8) == (Node.DevNull as u8), "the rest stay synthesized"
-        NotSynth | Missing =>
+        NotSynth | Missing | FdInfo | Pts =>
             assert false, "/dev/null is synthesized"
     0
 
@@ -458,7 +520,7 @@ fn test_the_session_accounts_are_synthesized() -> i32
     match synth_lookup_for("/etc/passwd", Accounts.Session)
         Found(node) =>
             assert (node as u8) == (Node.EtcPasswd as u8), "the session's passwd"
-        NotSynth | Missing =>
+        NotSynth | Missing | FdInfo | Pts =>
             assert false, "synthesized for the session"
     0
 

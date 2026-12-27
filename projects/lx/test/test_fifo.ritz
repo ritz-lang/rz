@@ -1,0 +1,134 @@
+# Named pipes: which pipe a file has, and open(2)'s rendezvous.
+import ritzlib.option { Option }
+
+import lib.fifo { FifoFile, FifoOpen, FifoTable, OpenStep, OpenWait, Opening, end_of_flags }
+import lib.pipebuf { PIPE_BOTH, PIPE_READ, PIPE_WRITE }
+
+const PIPE: i64 = 5
+const INO: u64 = 77
+
+fn file(ino: u64) -> FifoFile
+    FifoFile { ino: ino, perm: 420, sec: 9, nsec: 1 }
+
+fn one_fifo() -> FifoTable
+    var table: FifoTable = FifoTable {}
+    table.attach(PIPE, file(INO))
+    table
+
+[[test_helper]]
+fn waits(step: OpenStep) -> Opening
+    match step
+        Wait(opening) => opening
+        Ready | NoReader =>
+            assert false, "the open waits"
+            Opening { pipe: PIPE, end: PIPE_READ, met_at: 0 }
+
+[[test_helper]]
+fn ready(step: OpenStep) -> FifoOpen
+    match step
+        Ready(open) => open
+        Wait | NoReader =>
+            assert false, "the open returns at once"
+            FifoOpen { pipe: PIPE, end: PIPE_READ, quiet: None }
+
+[[test]]
+fn test_a_fifo_is_found_by_its_inode_until_its_pipe_is_given_back() -> i32
+    var table: FifoTable = one_fifo()
+    assert table.find(INO).unwrap_or(-1) == PIPE, "open"
+    assert table.find(INO + 1).is_none(), "another file"
+    assert table.file_of(PIPE).is_some(), "its file"
+    assert table.file_of(PIPE + 1).is_none(), "an unnamed pipe"
+    assert table.file_of(-1).is_none(), "no pipe"
+    table.detach(PIPE)
+    assert table.find(INO).is_none(), "closed"
+    assert table.file_of(PIPE).is_none(), "the pipe is free for another use"
+    0
+
+[[test]]
+fn test_an_unlinked_fifo_is_not_the_next_file_of_that_name() -> i32
+    var table: FifoTable = one_fifo()
+    table.unlink(INO)
+    assert table.find(INO).is_none(), "a new file is not joined to the old pipe"
+    assert table.file_of(PIPE).is_some(), "its holders still fstat it"
+    assert not table.is_named(PIPE), "with no link left"
+    0
+
+[[test]]
+fn test_a_rename_moves_the_fifo_and_replaces_the_one_there() -> i32
+    var table: FifoTable = one_fifo()
+    table.attach(PIPE + 1, file(INO + 1))
+    table.rename(INO, INO + 1)
+    assert table.find(INO).is_none(), "the old name"
+    assert table.find(INO + 1).unwrap_or(-1) == PIPE, "the new one"
+    assert not table.is_named(PIPE + 1), "the replaced FIFO has no name"
+    table.rename(INO + 1, INO + 1)
+    assert table.is_named(PIPE), "a rename onto itself changes nothing"
+    0
+
+[[test]]
+fn test_a_chmod_shows_in_fstat() -> i32
+    var table: FifoTable = one_fifo()
+    table.chmod(INO, 384)
+    match table.file_of(PIPE)
+        Some(found) =>
+            assert found.perm == 384, "the new bits"
+        None =>
+            assert false, "still open"
+    0
+
+[[test]]
+fn test_each_end_waits_for_the_other() -> i32
+    var table: FifoTable = one_fifo()
+    let reader: Opening = waits(table.open(PIPE, PIPE_READ, 0, 0, OpenWait.Block))
+    assert table.met(reader).is_none(), "nobody writes"
+    let writer: FifoOpen = ready(table.open(PIPE, PIPE_WRITE, 1, 0, OpenWait.Block))
+    assert writer.end == PIPE_WRITE, "the waiting reader is one"
+    assert table.met(reader).is_some(), "and it has met the writer"
+    0
+
+[[test]]
+fn test_a_waiter_meets_an_end_that_has_closed_again() -> i32
+    var table: FifoTable = one_fifo()
+    let writer: Opening = waits(table.open(PIPE, PIPE_WRITE, 0, 0, OpenWait.Block))
+    let _brief: FifoOpen = ready(table.open(PIPE, PIPE_READ, 0, 1, OpenWait.NoWait))
+    assert table.met(writer).is_some(), "a reader came, whether or not it stayed"
+    0
+
+[[test]]
+fn test_an_end_of_the_same_kind_is_not_the_other_end() -> i32
+    var table: FifoTable = one_fifo()
+    let first: Opening = waits(table.open(PIPE, PIPE_READ, 0, 0, OpenWait.Block))
+    let _second: Opening = waits(table.open(PIPE, PIPE_READ, 1, 0, OpenWait.Block))
+    assert table.met(first).is_none(), "two readers wait together"
+    0
+
+[[test]]
+fn test_nonblocking_opens_never_wait() -> i32
+    var table: FifoTable = one_fifo()
+    match table.open(PIPE, PIPE_WRITE, 0, 0, OpenWait.NoWait)
+        NoReader => pass
+        Ready | Wait =>
+            assert false, "a write open with no reader is ENXIO"
+    let reader: FifoOpen = ready(table.open(PIPE, PIPE_READ, 0, 0, OpenWait.NoWait))
+    assert table.is_quiet(reader), "no hangup before the first writer"
+    let _writer: FifoOpen = ready(table.open(PIPE, PIPE_WRITE, 1, 0, OpenWait.NoWait))
+    assert not table.is_quiet(reader), "one has come: its leaving is a hangup"
+    0
+
+[[test]]
+fn test_an_open_for_both_ends_never_waits() -> i32
+    var table: FifoTable = one_fifo()
+    let both: FifoOpen = ready(table.open(PIPE, PIPE_BOTH, 0, 0, OpenWait.Block))
+    assert both.end == PIPE_BOTH and not table.is_quiet(both), "it is its own other end"
+    let reader: Opening = Opening { pipe: PIPE, end: PIPE_READ, met_at: 0 }
+    let writer: Opening = Opening { pipe: PIPE, end: PIPE_WRITE, met_at: 0 }
+    assert table.met(reader).is_some() and table.met(writer).is_some(), "and everyone else's"
+    0
+
+[[test]]
+fn test_access_modes_name_their_ends() -> i32
+    assert end_of_flags(0x800).unwrap_or(-1) == PIPE_READ, "O_RDONLY | O_NONBLOCK"
+    assert end_of_flags(1).unwrap_or(-1) == PIPE_WRITE, "O_WRONLY"
+    assert end_of_flags(2).unwrap_or(-1) == PIPE_BOTH, "O_RDWR"
+    assert end_of_flags(3).is_none(), "access mode 3 reads and writes nothing"
+    0
