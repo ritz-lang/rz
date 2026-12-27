@@ -3,7 +3,8 @@
 `self.reply = None` in an async method dropped nothing, in ritz0 and ritz1:
 steven kept every connection it opened, until Harland had no stream left to
 give it.  Each row is one body, run as a plain fn and as an `async fn`: both
-must leave the same log of drops, the one the row names.
+must leave the same log of drops, the one the row names.  The rows of
+OPERANDS are the locals and `defer`s of an arm that is an operand.
 """
 
 from __future__ import annotations
@@ -130,6 +131,34 @@ STORES = {
     "moved_field_not_assigned_again": (_LOCAL, _H + _T + "    eat(x.a)\n" + _T + "    note(x.n.d.id)\n", 12345),
 }
 
+# An `if` or `match` that is an operand is emitted whole, inside one state: its arm's locals and
+# `defer`s go before what the future holds, where the arm ends or returns.
+_OPERAND = "    let t: D = d(1)\n    let n: i32 = await tick()\n    let v: i32 = n + match n\n        1 =>\n"
+_WHOLE = "        _ => n\n    eat(d(4))\n" + _T
+_SEVEN = "            defer g_log = g_log * 10 + 7\n"
+_SIX = "            defer g_log = g_log * 10 + 6\n"
+_TWO = "            let u: D = d(2)\n"
+OPERANDS = {
+    "arm_with_a_local": (_LOCAL, _OPERAND + _TWO + "            n\n" + _WHOLE, 241),
+    "arm_with_a_local_that_returns": (_LOCAL, _OPERAND + _TWO + "            return\n" + _WHOLE, 21),
+    "arm_with_a_defer_that_returns": (_LOCAL, _OPERAND + _SEVEN + "            return\n" + _WHOLE, 71),
+    "local_between_two_defers": (_LOCAL, _OPERAND + _SIX + _TWO + _SEVEN + "            n\n" + _WHOLE, 72641),
+    "local_between_two_defers_returns": (_LOCAL, _OPERAND + _SIX + _TWO + _SEVEN + "            return\n" + _WHOLE,
+                                         7261),
+    "return_past_a_defer_after_a_move": (_LOCAL, _OPERAND + _SEVEN + "            eat(t)\n            return\n" + _WHOLE,
+                                         17),
+    "return_from_an_operand_in_an_operand": (
+        _LOCAL, _OPERAND + _SIX + _TWO + "            let w: i32 = n + match n\n                1 =>\n"
+        "                    let s: D = d(3)\n                    defer g_log = g_log * 10 + 7\n"
+        "                    return\n                _ => n\n            w\n" + _WHOLE, 73261),
+    "arm_in_a_loop": (_LOCAL, "    let t: D = d(1)\n    for i in 0..2\n        let n: i32 = await tick()\n"
+                      "        let v: i32 = n + match n\n            1 =>\n                let u: D = d(2)\n"
+                      "                n\n            _ => n\n        eat(d(4))\n", 24241),
+    # One name for a local of the arm and one of the fn's own, which the future holds.
+    "name_used_again_outside": (_LOCAL, _OPERAND + _TWO + "            n\n" + _WHOLE + "    let u: D = d(3)\n" + _T
+                                + "    note(u.id)\n", 2431),
+}
+
 # A future dropped at its first await, after the store: the caller's body and the drops.
 SUSPENDED = {
     "suspended_after_a_store_through_a_reference": (
@@ -166,9 +195,10 @@ def _suspended(fn: str, body: str, log: int) -> str:
 
 
 ROWS = {name: (_program(*row), 0) for name, row in STORES.items()}
+ROWS |= {name: (_program(*row), 0) for name, row in OPERANDS.items()}
 ROWS |= {name: (_suspended(*row), 0) for name, row in SUSPENDED.items()}
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_store_drops_what_the_same_plain_fn_drops(compiler, tmp_path):
+def test_an_async_fn_drops_what_the_same_plain_fn_drops(compiler, tmp_path):
     assert_runs(compiler, tmp_path, ROWS, GAPS[compiler.split("_")[0]])

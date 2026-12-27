@@ -68,7 +68,7 @@ How a poll answers (Pending / Ready) is PollAbi's alone.
 import copy
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
-from typing import List, Dict, Set, Optional, Tuple, Union
+from typing import Iterator, List, Dict, Set, Optional, Tuple, Union
 import ritz_ast as rast
 from const_eval import fold_literal_i64
 from monomorph_core import mangle_generic_name
@@ -120,6 +120,9 @@ class AsyncFnAnalysis:
     # The futures this fn's future holds: each awaited async fn or method,
     # and each future kept in a local, by symbol, with where it is asked for.
     contains: List[Tuple[str, Optional[rast.Span]]] = field(default_factory=list)
+    # The locals each `if` or `match` emitted whole for its value declares, by
+    # the node's id: the poll's own (AsyncAnalyzer._poll_locals).
+    operand_locals: Dict[int, Set[str]] = field(default_factory=dict)
 
 
 class UntypedAsyncLocal(Exception):
@@ -639,6 +642,7 @@ class AsyncAnalyzer:
         self.current_locals = {}
         self.await_index = 0
         self.untyped: List[Tuple[str, Optional[rast.Span]]] = []
+        self.operand_locals: Dict[int, Set[str]] = {}
         self.contains: List[Tuple[str, Optional[rast.Span]]] = []
 
         # Add parameters as locals
@@ -669,6 +673,7 @@ class AsyncAnalyzer:
             all_locals=dict(self.current_locals),
             cross_await_locals=cross_await,
             contains=self.contains,
+            operand_locals=self.operand_locals,
         )
 
     def _poll_locals(self, body: rast.Block) -> Set[str]:
@@ -680,9 +685,14 @@ class AsyncAnalyzer:
         each run overwrites the last value and nothing drops it.  One that
         is dead before any state boundary in the same activation crosses no
         `await` and can stay a poll local: the emitter's normal block-end
-        drop then frees it once per run.  A local anywhere else, or one live
-        across a boundary, stays a field as before."""
+        drop then frees it once per run.
+
+        So does a local of an `if` or a `match` that is an operand and awaits
+        nothing: the operand is emitted whole, in one state, and no block of
+        the lowering would drop a field for it.  A local anywhere else, or
+        one live across a boundary, stays a field."""
         ok: Dict[str, bool] = {}
+        self.operand_locals = {}
 
         def record(name: str, reentered: bool, crosses: bool):
             ok[name] = ok.get(name, True) and reentered and not crosses
@@ -718,7 +728,14 @@ class AsyncAnalyzer:
                 walk_block(node.body, True, None)
             else:
                 for child in _child_nodes(node):
-                    walk_node(child, reentered, deferred)
+                    if _is_whole_operand(node, child):
+                        own = set(_declared_names(child))
+                        if own:
+                            self.operand_locals[id(child)] = own
+                        for name in own:
+                            ok.setdefault(name, True)
+                    else:
+                        walk_node(child, reentered, deferred)
 
         if body is not None:
             walk_block(body, False, False)
@@ -1164,6 +1181,29 @@ def _defers_return(node, deferred: Optional[bool]) -> bool:
     return bool(deferred) or _has_defer(node)
 
 
+def _is_whole_operand(parent, child) -> bool:
+    """Whether `child` of `parent` is an `if` or a `match` emitted whole for
+    its value: an operand, a condition or a scrutinee, that holds no `await`.
+    One that is a statement, a statement's whole value or the value of a
+    block or an arm is not: the lowering may give its blocks states."""
+    if not isinstance(child, (rast.If, rast.Match)) or _has_await(child):
+        return False
+    if isinstance(parent, rast.If):
+        return child is parent.cond
+    if isinstance(parent, rast.Match):
+        return child is parent.expr
+    return not isinstance(parent, (rast.Stmt, rast.Block, rast.MatchArm, rast.ReturnExpr,
+                                   rast.Grouped))
+
+
+def _declared_names(node) -> Iterator[str]:
+    """The name of each `let` and `var` in `node`."""
+    if isinstance(node, (rast.LetStmt, rast.VarStmt)) and node.name != DISCARD:
+        yield node.name
+    for child in _child_nodes(node):
+        yield from _declared_names(child)
+
+
 def _lowered(node, deferred: Optional[bool]) -> bool:
     """Whether `node` may be lowered rather than kept whole: it holds an
     `await`, a jump, or a `return` that runs a `defer`.  A jump lowers what
@@ -1294,7 +1334,7 @@ class SimpleBodyTransformer:
     def __init__(self, fields: Set[str], local_fields: Set[str], abi: PollAbi, unit: bool,
                  await_results: Optional[Dict[int, str]] = None, borrows: Optional[Set[str]] = None):
         self.fields = set(fields)
-        self.local_fields = local_fields
+        self.local_fields = set(local_fields)
         # The `name:& T` params: each field holds the caller's
         # place as an `@&T`, so the name reads and writes `*(*self).name`.
         self.borrows = borrows if borrows is not None else set()
@@ -1336,12 +1376,13 @@ class SimpleBodyTransformer:
         # a local stays its own until the call or literal is complete (§13.6).
         self.takers: List[int] = []
         self.limbo: Dict[int, List[str]] = {}
+        # The locals each `if` or `match` emitted whole for its value declares
+        # (AsyncFnAnalysis.operand_locals): the poll's own, though the future
+        # may hold another of the name.
+        self.operand_locals: Dict[int, Set[str]] = {}
         # What a `return` rewritten in place leaves behind: the drops of the
         # owned locals in scope, from the lowering that knows the scopes.
         self.leaving = None
-        # How many `defer`s of blocks kept whole are active where the
-        # rewrite is: the emitter runs those, at the poll's own `return`.
-        self.own_defers = 0
         # An awaited value nothing takes, by its await's id: the poll local
         # that owns it where it is read (_CfgBuilder._bind_awaited).
         self.await_locals: Dict[int, str] = {}
@@ -1461,19 +1502,15 @@ class SimpleBodyTransformer:
         value moved on one branch stays live on the other."""
         new = copy.copy(node)
         self._enter()
-        outer_defers = self.own_defers
         new.stmts = []
         for stmt in node.stmts:
             out = self.rewrite(stmt)
             new.stmts.extend(self.take_clears(stmt.span))
             if out is not None:
                 new.stmts.append(out)
-            if isinstance(stmt, rast.DeferStmt):
-                self.own_defers += 1
         if node.expr is not None:
             new.expr = self.rewrite(node.expr)
             new.stmts.extend(self.take_clears(node.expr.span))
-        self.own_defers = outer_defers
         self._leave()
         return new
 
@@ -1500,11 +1537,26 @@ class SimpleBodyTransformer:
             return tuple(self.rewrite(n) for n in node)
         if not isinstance(node, rast.Node) or isinstance(node, (rast.Type, rast.Pattern)):
             return node
-        with self.taking(node):
+        with self.taking(node), self._operand_scope(node):
             new = self._rewrite_node(node)
         if new is not node and type(new) is type(node) and isinstance(node, rast.Expr):
             self.same_type(node, new)
         return new
+
+    @contextmanager
+    def _operand_scope(self, node: rast.Node):
+        """While `node` is rewritten, a name it declares as an operand emitted
+        whole is no field.  Nothing else can be meant by it there: a local
+        can't reuse a name bound earlier in scope ("No shadowing")."""
+        own = self.operand_locals.get(id(node), set())
+        fields_, locals_ = own & self.fields, own & self.local_fields
+        self.fields -= fields_
+        self.local_fields -= locals_
+        try:
+            yield
+        finally:
+            self.fields |= fields_
+            self.local_fields |= locals_
 
     @contextmanager
     def taking(self, node: rast.Node):
@@ -1628,13 +1680,6 @@ class SimpleBodyTransformer:
         drops = tuple(self.leaving(span)) if self.leaving is not None else ()
         if not drops:
             return drops
-        if self.own_defers:
-            # The emitter would run that `defer` after these drops, which
-            # belong to blocks further out.  A statement is lowered instead
-            # (_needs_lowering); an operand has no state of its own.
-            raise AsyncLoweringError(
-                "a `return` after a `defer` of its own block, inside an expression of an async fn that "
-                "awaits, is not supported yet: make the block a statement", span)
         revived = [self.set_flag(flag, True, span)
                    for key in self.takers for flag in self.limbo.get(key, ())]
         self.exits.append((revived, [(level, len(level)) for level in (*self.enclosing, self.clears)], span))
@@ -2632,6 +2677,7 @@ class TrueAsyncGenerator:
         rewriter = SimpleBodyTransformer(set(param_names) | local_fields, local_fields, self.abi,
                                          unit=self.fn_def.ret_type is None,
                                          borrows={p.name for p in self.fn_def.params if _is_mut_borrow(p)})
+        rewriter.operand_locals = self.analysis.operand_locals
         retype = getattr(self.fn_sigs, 'retype', None)
         if retype is not None:
             rewriter.same_type = lambda old, new: retype(self.fn_def, old, new)
@@ -2688,7 +2734,8 @@ class TrueAsyncGenerator:
         The flags are told by declarations alone: a module that imports the
         fn lays its future out from the same text, without the move
         checker's word on its body.  So a name declared more than once has
-        none (one field serves every declaration), and is not dropped; and a
+        none (one field serves every declaration, but for one in an operand
+        emitted whole, which is the poll's own), and is not dropped; and a
         name with a field moved out of it, which only the move checker
         knows, has a flag the poll leaves alone, and is not dropped either."""
         declared: Dict[str, int] = {p.name: 1 for p in self.fn_def.params}
@@ -2697,7 +2744,7 @@ class TrueAsyncGenerator:
             at = todo.pop()
             if isinstance(at, (rast.LetStmt, rast.VarStmt)):
                 declared[at.name] = declared.get(at.name, 0) + 1
-            todo.extend(_child_nodes(at))
+            todo.extend(child for child in _child_nodes(at) if id(child) not in self.analysis.operand_locals)
         held = {p.name: p.type for p in self._owned_params()}
         for name in sorted(local_fields):
             ty = self.analysis.all_locals.get(name)

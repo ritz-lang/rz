@@ -19,7 +19,7 @@ import pytest
 import fast_link
 from ritz0_inproc import run_ritz0
 from test_imported_async_fn import RITZ_ROOT
-from test_table_rows import assert_refusals, assert_runs
+from test_table_rows import assert_runs
 
 pytestmark = pytest.mark.integration
 
@@ -982,39 +982,6 @@ pub fn main() -> i32
 
 def test_a_local_the_future_holds_is_dropped_whichever_way_control_went(tmp_path):
     assert_runs("ritz0", tmp_path, LOCALS)
-
-
-# A `defer` runs before the drops of the blocks around its own.  A block that
-# is a statement is lowered, so it does; one that is an operand has no state
-# of its own, and its `return` is refused rather than run in the wrong order.
-REFUSALS = {
-    "a_return_after_a_defer_in_an_operand": (PRELUDE + """\
-var g_seen: i32 = 0
-
-fn note(t: @Tracked)
-    g_seen = g_drops * 10 + t.id
-
-async fn operand(c: bool) -> i32
-    let t: Tracked = await make()
-    let n: i32 = await tick()
-    let v: i32 = n + match c
-        true =>
-            defer note(@t)
-            ^return 5
-        false => 1
-    v
-
-pub fn main() -> i32
-    await operand(true)
-""",
-                                             "a `return` after a `defer` of its own block, inside an expression "
-                                             "of an async fn that awaits, is not supported yet: make the block a "
-                                             "statement"),
-}
-
-
-def test_a_return_that_would_run_a_defer_out_of_order_is_refused(tmp_path):
-    assert_refusals("ritz0", tmp_path, REFUSALS)
 
 
 # A local of a loop pass that no later state reads stays the poll's own, and
