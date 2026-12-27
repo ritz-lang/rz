@@ -387,6 +387,7 @@ enum {
     SENT = 40,                                      /* blocks */
     FILL_SAID = 1024,                               /* blocks between the fill's lines */
     SPIN_US = 2000000, LATE_MAX = 25, OPS_MIN = 40,               /* percent */
+    SLICE_US = 500000,                              /* SPIN_US in four, each side */
     /* The disk makes 50 transfers a second and a sync or a read takes two or
      * more, 40 ms. The CPU a read costs the host, checking 128 KiB under
      * emulation, is a gap too, of about 10 ms: not one this counts. */
@@ -399,6 +400,40 @@ static long disk_ops;
  * far in they are: a serial log that stops names where, and the gaps time
  * each, which keeps the boot's silence limit for a guest that is stuck. */
 static struct timespec disk_from;
+
+/* The io thread stops between calls while `disk_pause` is set: `disk_idle`
+ * says its call in flight has ended and it waits, not spinning. */
+static pthread_mutex_t disk_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t disk_cv = PTHREAD_COND_INITIALIZER;
+static int disk_pause, disk_idle;
+
+/* The io thread, between two calls: wait out a pause. */
+static void disk_wait_paused(void) {
+    pthread_mutex_lock(&disk_mu);
+    while (disk_pause && !__atomic_load_n(&disk_stop, __ATOMIC_ACQUIRE)) {
+        if (!disk_idle) disk_idle = 1, pthread_cond_broadcast(&disk_cv);
+        pthread_cond_wait(&disk_cv, &disk_mu);
+    }
+    disk_idle = 0;
+    pthread_mutex_unlock(&disk_mu);
+}
+
+/* The io thread, ending: a pause asked for now must not wait on it. */
+static void disk_gone(void) {
+    pthread_mutex_lock(&disk_mu);
+    disk_idle = 1;
+    pthread_cond_broadcast(&disk_cv);
+    pthread_mutex_unlock(&disk_mu);
+}
+
+/* Pause the io thread, once its call in flight has ended, or resume it. */
+static void disk_set_paused(int pause) {
+    pthread_mutex_lock(&disk_mu);
+    disk_pause = pause;
+    pthread_cond_broadcast(&disk_cv);
+    while (pause && !disk_idle) pthread_cond_wait(&disk_cv, &disk_mu);
+    pthread_mutex_unlock(&disk_mu);
+}
 
 /* Block `n`: noise, which the host cannot compress and so cache whole. */
 static void disk_fill(char *block, long n) {
@@ -414,13 +449,16 @@ static void *disk_syncer(void *arg) {
     int fd = open(disk_path, O_RDWR);
     (void)arg;
     if (fd < 0) disk_failed = 1;
-    while (!disk_failed && !__atomic_load_n(&disk_stop, __ATOMIC_ACQUIRE)) {
+    for (;;) {
+        disk_wait_paused();
+        if (disk_failed || __atomic_load_n(&disk_stop, __ATOMIC_ACQUIRE)) break;
         long at = disk_ops % 16;
         disk_fill(block, at);
         if (pwrite(fd, block, sizeof block, at * DISK_BLOCK) != sizeof block || fsync(fd)) disk_failed = 2;
         disk_ops++;
     }
     close(fd);
+    disk_gone();
     return 0;
 }
 
@@ -429,51 +467,87 @@ static void *disk_reader(void *arg) {
     int fd = open(disk_path, O_RDONLY);
     (void)arg;
     if (fd < 0) disk_failed = 3;
-    while (!disk_failed && !__atomic_load_n(&disk_stop, __ATOMIC_ACQUIRE)) {
+    for (;;) {
+        disk_wait_paused();
+        if (disk_failed || __atomic_load_n(&disk_stop, __ATOMIC_ACQUIRE)) break;
         long n = disk_ops * STRIDE % DISK_BLOCKS;
         disk_fill(want, n);
         if (pread(fd, got, sizeof got, n * DISK_BLOCK) != sizeof got || memcmp(got, want, sizeof got)) disk_failed = 4;
         disk_ops++;
     }
     close(fd);
+    disk_gone();
     return 0;
 }
 
-/* The percent of SPIN_US that went in gaps longer than GAP_US between two
- * turns of a loop that computes, or that makes host calls. */
-static long late_percent(int host_calls) {
+/* A loop that computes, or that makes host calls, for `us`: the time that
+ * went in gaps longer than GAP_US between two turns, -1 when a call failed. */
+static long late_us(int host_calls, long us, long *ran) {
     struct timespec from;
     struct stat root;
     long last = 0, late = 0;
     clock_gettime(CLOCK_MONOTONIC, &from);
-    while (last < SPIN_US) {
-        if (host_calls && stat("/", &root)) return 100;
+    while (last < us) {
+        if (host_calls && stat("/", &root)) return -1;
         long now = elapsed_us(&from);
         if (now - last > GAP_US) late += now - last;
         last = now;
     }
-    return late * 100 / last;
+    *ran = last;
+    return late;
 }
 
+/* The computing loop's late percent of SPIN_US, the io thread working. */
+static long computing_late(void) {
+    long ran, late = late_us(0, SPIN_US, &ran);
+    return late * 100 / ran;
+}
+
+/* The calling loop's late percent with the io thread working and, its
+ * control at the same load, idle: SLICE_US turns about, SPIN_US each side.
+ * A host as loaded as the disk is slow makes both late, which the host's
+ * check (harland tools/suite_checks.py) names INCONCLUSIVE. */
+static int calling_late(long *with_io, long *without) {
+    long late[2] = {0}, ran[2] = {0};
+    for (long i = 0; i < 2 * SPIN_US / SLICE_US; i++) {
+        int idle = i % 2;
+        long slice;
+        disk_set_paused(idle);
+        long got = late_us(1, SLICE_US, &slice);
+        if (got < 0) return -1;
+        late[idle] += got, ran[idle] += slice;
+    }
+    disk_set_paused(0);
+    *with_io = late[0] * 100 / ran[0];
+    *without = late[1] * 100 / ran[1];
+    return 0;
+}
+
+/* The guest's other threads beside `io`'s disk calls: the computing loop
+ * is judged here, strictly; the calling loop by the host, from its line. */
 static int runs_beside(const char *name, void *(*io)(void *)) {
     pthread_t th;
     disk_stop = 0;
     disk_ops = 0;
+    disk_pause = disk_idle = 0;
     struct timespec from;
     clock_gettime(CLOCK_MONOTONIC, &from);
     start(&th, io, 0);
-    long computing = late_percent(0), calling = late_percent(1);
+    long computing = computing_late(), with_io = 0, without = 0;
+    int called = calling_late(&with_io, &without);
     __atomic_store_n(&disk_stop, 1, __ATOMIC_RELEASE);
-    if (pthread_join(th, 0)) return 81;
+    disk_set_paused(0);
+    if (pthread_join(th, 0) || called) return 81;
     long ms = elapsed_us(&from) / 1000;
-    printf("l4: beside %s late %ld%% computing %ld%% calling, %ld ops in %ld ms\n", name, computing, calling, disk_ops, ms);
+    printf("l4: beside %s late %ld%% computing, %ld ops in %ld ms\n", name, computing, disk_ops, ms);
+    printf("l4: beside %s calling late %ld%% with I/O, %ld%% without, limit %d%%\n", name, with_io, without, LATE_MAX);
     if (disk_failed || !disk_ops) {
         printf("l4: %s failed at step %d\n", name, disk_failed);
         return 81;
     }
-    /* The disk has time for 64 reads or 96 syncs. */
+    /* The disk has time for 64 reads or 96 syncs while the io thread works. */
     if (disk_ops < OPS_MIN) return 82;
-    return computing > LATE_MAX || calling > LATE_MAX ? 82 : 0;
+    return computing > LATE_MAX ? 82 : 0;
 }
 
 static int shared_fd;
