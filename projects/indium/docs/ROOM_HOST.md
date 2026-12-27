@@ -690,11 +690,8 @@ package's tests needed QEMU.
 
 | Package | Needs | Why |
 |---|---|---|
-| `projects/ritz/ritzlib` | gap #7266 | rllvm refuses `rep movsb` in ritzlib.filepager |
-| `projects/harland/tier1` | gap #7266 | the same `movsb` |
-| `projects/rperf` | gap #7266 | the same `movsb` |
-| `projects/lx` | gap #7266 | rllvm refuses `vmmcall`; then an SVM guest |
-| `projects/wx` | gap #7266 | rllvm refuses `vmmcall` |
+| `projects/lx` | gap #7345 | rz links its kernel, lxk, as a program: `undefined symbol: main`; then an SVM guest |
+| `projects/wx` | gap #7345 | the same, for its kernel, ntk |
 | `projects/ritz/ritzlib/tests` | gap #7264 | test_arena's `mmap` panics the kernel (overflow at memory.ritz:272); then `fork` tests |
 | `projects/goliath` | gap #7267 | its `src` reads Linux `Stat` fields: does not build |
 | `projects/mausoleum` | gap #7267 | its `lib` reads `st_size`; then sockets |
@@ -722,6 +719,7 @@ package's tests needed QEMU.
 | `projects/ritz-c` | Linux | runs the host's `c89` and its driver |
 | `projects/ritzunit` | Linux | `mmap_anon_shared` |
 | `projects/rllvm` | Linux | its tests are test.sh against clang; on the guest it finds none |
+| `projects/rperf` | Linux | `fork`; asserts Linux has no `/sys/proc/<pid>/home` and maps no shared object |
 | `projects/rz` | Python | `python3` key and resolver references; Linux `RangeLocks` |
 | `projects/rzsh` | Linux | `fork`, `pipe`, `wait4`; timed out at 480 s |
 | `projects/sage` | Linux | test_cli and test_corpus spawn `./sage`, its Linux binary |
@@ -737,6 +735,8 @@ package's tests needed QEMU.
 | `projects/z8` | Linux | test_cli and test_test262_runner fork |
 | `projects/zloc` | Linux | Unix mode bits (an unreadable directory); spawns its binary |
 | `projects/harland/proftools` | no tests | builds; nothing to run |
+| `projects/harland/tier1` | no tests | builds; its programs run in harland's boot tests |
+| `projects/ritz/ritzlib` | no tests | builds; its tests are `projects/ritz/ritzlib/tests` |
 | `projects/ritz/tools/crc32-gen` | no tests | builds; nothing to run |
 
 A package joins the set when its row's cause is fixed: add it to the list

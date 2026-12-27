@@ -408,3 +408,54 @@ entry:
 }
 """
     same_as_clang(rllvm_bin, tmp_path, "rep", text)
+
+
+def test_a_byte_copy_with_a_named_fault_address_runs_as_clang(rllvm_bin, tmp_path):
+    """ritzlib.filepager's copy: `rep movsb` under a label whose address the
+    block hands out, so the kernel knows the one instruction that may fault."""
+    text = HEAD + PRINTF + r"""
+@src = global [8 x i8] c"abcdefgh"
+@dst = global [8 x i8] zeroinitializer
+define i64 @copy(i64 %d, i64 %s, i64 %n) naked noinline {
+entry:
+  call void asm sideeffect "testq %rdi, %rdi\0Ajz 2f\0Amovq %rdx, %rcx\0Axorl %eax, %eax\0A1:\0Arep movsb\0Aretq\0A2:\0Aleaq 1b(%rip), %rax\0Aretq", "~{memory},~{dirflag},~{fpsr},~{flags}"()
+  unreachable
+}
+define i32 @main() {
+entry:
+  %d = ptrtoint ptr @dst to i64
+  %s = ptrtoint ptr @src to i64
+  %r = call i64 @copy(i64 %d, i64 %s, i64 7)
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %r)
+  %v = load i64, ptr @dst
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %v)
+  %at = call i64 @copy(i64 0, i64 0, i64 0)
+  %p = inttoptr i64 %at to ptr
+  %code = load i16, ptr %p
+  %wide = zext i16 %code to i64
+  call i32 (ptr, ...) @printf(ptr @fmt, i64 %wide)
+  ret i32 0
+}
+"""
+    same_as_clang(rllvm_bin, tmp_path, "bytes", text)
+
+
+def test_string_instructions_and_hypercalls_assemble_as_clang(rllvm_bin, tmp_path):
+    """Every width of `rep movs` and `rep stos`, and both vendors' hypercalls."""
+    lines = [f"rep {op}{width}" for op in ("movs", "stos") for width in "bwlq"] + ["vmmcall", "vmcall", "retq"]
+    src = tmp_path / "strings.ll"
+    src.write_text(HEAD + """
+define void @f() naked {
+entry:
+  call void asm sideeffect "%s", "~{memory}"()
+  unreachable
+}
+""" % r"\0A".join(lines))
+
+    def instructions(compiler, name: str) -> list[str]:
+        obj = compile_obj(compiler, src, tmp_path / f"{name}.o", FREESTANDING)
+        return re.findall(r"^\s+[0-9a-f]+:\t(.*?)\s*$", objdump(obj, "f"), re.M)[:len(lines)]
+
+    ours = instructions(rllvm_bin, "rllvm")
+    assert len(ours) == len(lines)
+    assert ours == instructions("clang", "clang")
