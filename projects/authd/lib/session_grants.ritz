@@ -15,7 +15,7 @@
 import ritzlib.cap {
     CAP_RIGHT_CREATE, CAP_RIGHT_DERIVE, CAP_RIGHT_EXECUTE, CAP_RIGHT_GRANT, CAP_RIGHT_INHERIT,
     CAP_RIGHT_INSPECT, CAP_RIGHT_WRITE, CAP_TYPE_CLOCK, CAP_TYPE_HYPERVISOR, CAP_TYPE_POWER,
-    CAP_TYPE_SERVICE, CapHandle, seed_of_type,
+    CAP_TYPE_SERVICE, CapHandle, NET_SERVICE_OBJECT, seed_of_object, seed_of_type,
 }
 import ritzlib.command { Command }
 import ritzlib.errno { Errno }
@@ -25,22 +25,41 @@ import ritzlib.result { Result }
 
 import lib.grants { Bundle, GRANTS, Grant }
 
-# A capability a session holds: its type and rights.
+# A capability a session holds: its type, its rights, and the object it is
+# on when a session builder may hold more than one of that type (svcd holds
+# its registry SERVICE beside netd's). None: any of the type.
 pub struct SessionCap
     cap_type: u8
     rights: u32
+    object: Option<u64>
 
 # The capability a session of an account granted `grant` holds: the right to
 # use it, to grant it on, and to pass it to every process it starts.
 pub fn session_cap(grant: Grant) -> SessionCap
     let pass_on: u32 = CAP_RIGHT_GRANT | CAP_RIGHT_INHERIT
     match grant
-        Power => SessionCap { cap_type: CAP_TYPE_POWER, rights: CAP_RIGHT_EXECUTE | pass_on }
-        Clock => SessionCap { cap_type: CAP_TYPE_CLOCK, rights: CAP_RIGHT_WRITE | pass_on }
-        Hypervisor =>
-            SessionCap { cap_type: CAP_TYPE_HYPERVISOR, rights: CAP_RIGHT_CREATE | pass_on }
-        # The one SERVICE a session builder holds is netd's.
-        Capture => SessionCap { cap_type: CAP_TYPE_SERVICE, rights: CAP_RIGHT_INSPECT | pass_on }
+        Power => SessionCap {
+            cap_type: CAP_TYPE_POWER, rights: CAP_RIGHT_EXECUTE | pass_on, object: None,
+        }
+        Clock => SessionCap {
+            cap_type: CAP_TYPE_CLOCK, rights: CAP_RIGHT_WRITE | pass_on, object: None,
+        }
+        Hypervisor => SessionCap {
+            cap_type: CAP_TYPE_HYPERVISOR, rights: CAP_RIGHT_CREATE | pass_on, object: None,
+        }
+        Capture => SessionCap {
+            cap_type: CAP_TYPE_SERVICE, rights: CAP_RIGHT_INSPECT | pass_on,
+            object: Some(NET_SERVICE_OBJECT),
+        }
+
+impl SessionCap
+    # The caller's seed that copies of this are narrowed from: the first of
+    # its type, or the one on its object. None when the caller was not
+    # given it, and on Linux.
+    pub fn source(self: @SessionCap) -> Option<CapHandle>
+        match self.object
+            Some(id) => seed_of_object(self.cap_type, id)
+            None => seed_of_type(self.cap_type)
 
 # Every capability `bundle` grants a session, in GRANTS' order.
 pub fn session_caps(bundle: Bundle) -> Vec<SessionCap>
@@ -56,15 +75,15 @@ pub fn source_rights(grant: Grant) -> u32
     session_cap(grant).rights | CAP_RIGHT_DERIVE
 
 # Seed into `cmd`, a session's first process, every capability `bundle`
-# grants, each narrowed from the caller's own seed of its type. The
-# narrowed handles go in `held`, for the caller to revoke when the session
-# ends. One the caller was not given is reported and left out.
+# grants, each narrowed from its source. The narrowed handles go in
+# `held`, for the caller to revoke when the session ends. One the caller was
+# not given is reported and left out.
 pub fn seed_session_caps(cmd: @&Command, bundle: Bundle,
                          held: @&Vec<CapHandle>) -> Result<(), Errno>
     let caps: Vec<SessionCap> = session_caps(bundle)
     for i in 0..caps.len()
         let cap: SessionCap = caps[i]
-        match seed_of_type(cap.cap_type)
+        match cap.source()
             Some(source) =>
                 let copy: CapHandle = source.narrow(cap.rights)?
                 if not held.push(copy)
