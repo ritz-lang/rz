@@ -1,6 +1,10 @@
 # Host descriptors shared by guest slots: closed with the last slot.
-import lib.fd { ClosePlan, FdAccess, FdFail, FdTable, HostRefs, FD_CAP, FD_CHUNK, FD_CHUNKS, HOST_FD_CAP, SyncPlan }
-import lib.pipebuf { PIPE_BOTH }
+import lib.fd {
+    ClosePlan, FdAccess, FdFail, FdTable, HostRefs, SyncPlan,
+    FD_CAP, FD_CHUNK, FD_CHUNKS, HOST_FD_CAP,
+}
+import lib.filekey { FileKey }
+import lib.pipebuf { PIPE_BOTH, PIPE_READ }
 import test.support.fdpool { FdBacking, stdio_table }
 
 [[test]]
@@ -521,4 +525,72 @@ fn test_fd_dup_across_copies_a_descriptor_into_another_table() -> i32
             assert false, "a free descriptor is refused"
         Err(fail) =>
             assert fail == FdFail.Bad, "as a bad descriptor"
+    0
+
+# The descriptor tables of a process and its forked child, by their owners'
+# task slots.
+const PARENT: i64 = 1
+const CHILD: i64 = 2
+
+[[test_helper]]
+fn opened(got: Result<i64, FdFail>) -> i64
+    match got
+        Ok(fd) => fd
+        Err(_) =>
+            assert false, "a free descriptor"
+            -1
+
+[[test_helper]]
+fn file_at(table: @FdTable, fd: i64, owner: i64) -> FileKey
+    match table.file_of(fd, owner)
+        Some(key) => key
+        None =>
+            assert false, "a live descriptor"
+            FileKey.Own(-1, -1)
+
+# A dup and a forked copy name the file the original names, whichever table
+# or number holds them, and so does the close of any of them. A stdio slot
+# shares no file: each table's is its own.
+[[test]]
+fn test_fd_file_of_names_one_file_across_dup_and_fork() -> i32
+    var backing: FdBacking = FdBacking.new()
+    var parent: FdTable = stdio_table(backing.chunks())
+    var child: FdTable = stdio_table(backing.chunks())
+    let rd: i64 = opened(parent.install_pipe(5, PIPE_READ))
+    let other: i64 = opened(parent.install_pipe(6, PIPE_READ))
+    let key: FileKey = file_at(@parent, rd, PARENT)
+    assert not file_at(@parent, other, PARENT).same(key), "another pipe is another file"
+    let again: i64 = opened(parent.dup(rd))
+    assert file_at(@parent, again, PARENT).same(key), "a dup"
+    match child.copy_from(@parent)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the pool has chunks for the copy"
+    assert file_at(@child, rd, CHILD).same(key), "a forked copy at the same number"
+    match child.dup2(rd, 1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "dup2 onto stdout"
+    match child.close(1)
+        Ok(plan) =>
+            assert plan.file(CHILD, 1).same(key), "its close names the file"
+        Err(_) =>
+            assert false, "a live descriptor closes"
+    let childs_stderr: FileKey = file_at(@child, 2, CHILD)
+    assert not file_at(@parent, 2, PARENT).same(childs_stderr), "stdio is each table's own"
+    assert not file_at(@parent, 0, PARENT).same(file_at(@parent, 2, PARENT)), "and each number's"
+    assert parent.file_of(9, PARENT).is_none(), "an empty slot names no file"
+    0
+
+# A file is its variant and every id in it: the same number under another
+# variant, or a pipe's other end, is another file.
+[[test]]
+fn test_file_key_is_its_variant_and_ids() -> i32
+    assert FileKey.Socket(3).same(FileKey.Socket(3)), "itself"
+    assert not FileKey.Socket(3).same(FileKey.Object(3)), "another variant"
+    assert not FileKey.Socket(3).same(FileKey.Socket(4)), "another id"
+    assert not FileKey.Pipe(5, PIPE_READ).same(FileKey.Pipe(5, 1)), "the other end"
+    assert not FileKey.Pair(5, 6).same(FileKey.Pair(6, 5)), "a socketpair's other end"
+    assert not FileKey.Own(1, 0).same(FileKey.Own(2, 0)), "another table's stdio"
+    assert not FileKey.Host(7).same(FileKey.Epoll(7)), "a host file is not an instance"
     0

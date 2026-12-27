@@ -8,6 +8,8 @@ import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
+import lib.filekey { FileKey }
+
 pub const LINUX_EPOLL_CREATE: u64 = 213
 pub const LINUX_EPOLL_WAIT: u64 = 232
 pub const LINUX_EPOLL_CTL: u64 = 233
@@ -59,8 +61,13 @@ impl EpollError
             Full => EMFILE
             BadOp => EINVAL
 
-# One watched descriptor: what it asks for, and the caller's data.
+# One watched descriptor: its file and number, what it asks for, and the
+# caller's data. A watch is its file and number together, as Linux keys
+# one: an instance shared across a fork holds a watch on each process's
+# descriptor 6 when they are two files, and the watch on a file outlives
+# the descriptor it was added through until the file's last is closed.
 pub struct Watch
+    file: FileKey
     fd: i64
     events: u32
     data: u64
@@ -92,7 +99,7 @@ pub struct EpollTable
     instances: [EPOLL_CAP]Instance
 
 fn no_watch() -> Watch
-    Watch { fd: -1, events: 0, data: 0 }
+    Watch { file: FileKey.Own(-1, -1), fd: -1, events: 0, data: 0 }
 
 impl EpollTable
     # A table with no instance open.
@@ -133,14 +140,16 @@ impl EpollTable
         self.open[id] = false
         true
 
-    fn slot_of(self: @EpollTable, id: i64, fd: i64) -> Option<i64>
+    # The place in instance `id` of the watch on `file` at number `fd`.
+    fn slot_of(self: @EpollTable, id: i64, file: FileKey, fd: i64) -> Option<i64>
         for w in 0..EPOLL_WATCH
-            if self.instances[id].used[w] and self.instances[id].watches[w].fd == fd
+            let watch: @Watch = @self.instances[id].watches[w]
+            if self.instances[id].used[w] and watch.file.same(file) and watch.fd == fd
                 return Some(w)
         None
 
     fn add(self: @&EpollTable, id: i64, watch: Watch) -> Result<(), EpollError>
-        match self.slot_of(id, watch.fd)
+        match self.slot_of(id, watch.file, watch.fd)
             Some(_) => return Err(EpollError.Exists)
             None => pass
         for w in 0..EPOLL_WATCH
@@ -158,7 +167,7 @@ impl EpollTable
             return self.add(id, watch)
         if op != EPOLL_CTL_MOD and op != EPOLL_CTL_DEL
             return Err(EpollError.BadOp)
-        let w: i64 = match self.slot_of(id, watch.fd)
+        let w: i64 = match self.slot_of(id, watch.file, watch.fd)
             Some(n) => n
             None => return Err(EpollError.Missing)
         if op == EPOLL_CTL_MOD
@@ -176,20 +185,19 @@ impl EpollTable
             return None
         Some(self.instances[id].watches[n])
 
-    # A one-shot watch on `fd` reported: it asks for nothing until a MOD.
-    pub fn reported(self: @&EpollTable, id: i64, fd: i64)
-        if not self.is_open(id)
+    # Watch `n` of instance `id` reported: a one-shot one asks for nothing
+    # until a MOD.
+    pub fn reported(self: @&EpollTable, id: i64, n: i64)
+        if not self.is_open(id) or n < 0 or n >= EPOLL_WATCH or not self.instances[id].used[n]
             return
-        match self.slot_of(id, fd)
-            Some(w) =>
-                if (self.instances[id].watches[w].events & EPOLLONESHOT) != 0
-                    self.instances[id].watches[w].events = EPOLLONESHOT
-            None => pass
+        if (self.instances[id].watches[n].events & EPOLLONESHOT) != 0
+            self.instances[id].watches[n].events = EPOLLONESHOT
 
-    # `fd` closed: no instance watches it any more.
-    pub fn forget(self: @&EpollTable, fd: i64)
+    # The last descriptor of `file` was closed: no instance watches it any
+    # more, whichever table or number held it.
+    pub fn forget(self: @&EpollTable, file: FileKey)
         for id in 0..EPOLL_CAP
             if self.open[id]
-                match self.slot_of(id, fd)
-                    Some(w) => self.instances[id].used[w] = false
-                    None => pass
+                for w in 0..EPOLL_WATCH
+                    if self.instances[id].used[w] and self.instances[id].watches[w].file.same(file)
+                        self.instances[id].used[w] = false

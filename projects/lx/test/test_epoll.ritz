@@ -2,6 +2,8 @@
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
+import lib.filekey { FileKey }
+import lib.pipebuf { PIPE_READ }
 import lib.epoll {
     EpollError, EpollTable, Watch, EPOLL_CAP, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD,
     EPOLL_EVENT_BYTES, EPOLL_WATCH, EPOLLIN, EPOLLONESHOT, EPOLLOUT,
@@ -15,8 +17,25 @@ fn created(table: @&EpollTable) -> i64
             assert false, "a free instance"
             -1
 
+# The read end of pipe `id`: a file every copy of its descriptor names.
+fn pipe(id: i64) -> FileKey
+    FileKey.Pipe(id, PIPE_READ)
+
+# A watch on descriptor `fd`, whose file is the pipe of the same number.
 fn watch(fd: i64, events: u32) -> Watch
-    Watch { fd: fd, events: events, data: (fd as u64) * 100 }
+    on(pipe(fd), fd, events)
+
+# A watch on descriptor `fd` naming `file`.
+fn on(file: FileKey, fd: i64, events: u32) -> Watch
+    Watch { file: file, fd: fd, events: events, data: (fd as u64) * 100 }
+
+[[test_helper]]
+fn watched_at(table: @EpollTable, ep: i64, n: i64) -> Watch
+    match table.watch_at(ep, n)
+        Some(w) => w
+        None =>
+            assert false, "a watch in that place"
+            watch(-1, 0)
 
 [[test_helper]]
 fn ok(r: Result<(), EpollError>)
@@ -90,8 +109,8 @@ fn test_epoll_one_shot_asks_for_nothing_once_reported() -> i32
     let ep: i64 = created(@&table)
     ok(table.control(ep, EPOLL_CTL_ADD, watch(3, EPOLLIN | EPOLLONESHOT)))
     ok(table.control(ep, EPOLL_CTL_ADD, watch(4, EPOLLIN)))
-    table.reported(ep, 3)
-    table.reported(ep, 4)
+    table.reported(ep, 0)
+    table.reported(ep, 1)
     match table.watch_at(ep, 0)
         Some(w) =>
             assert w.poll_events() == 0, "disarmed"
@@ -105,20 +124,61 @@ fn test_epoll_one_shot_asks_for_nothing_once_reported() -> i32
     0
 
 [[test]]
-fn test_epoll_forgets_a_closed_descriptor() -> i32
+fn test_epoll_forgets_a_closed_file() -> i32
     var table: EpollTable = EpollTable.new()
     let a: i64 = created(@&table)
     let b: i64 = created(@&table)
     ok(table.control(a, EPOLL_CTL_ADD, watch(6, EPOLLIN)))
     ok(table.control(b, EPOLL_CTL_ADD, watch(6, EPOLLIN)))
-    table.forget(6)
+    table.forget(pipe(6))
     assert table.watch_at(a, 0).is_none() and table.watch_at(b, 0).is_none(), "no instance watches it"
+    0
+
+# A parent watches its descriptor 6, forks, and closes 6 without a DEL; the
+# child's copy, at 6 or dup'd onto 1, is the file's last descriptor. Its
+# close ends the parent's watch, as on Linux: the file is gone, whichever
+# table or number closed it. Another file at either number stays watched.
+[[test]]
+fn test_epoll_forgets_a_file_whichever_descriptor_closed_it_last() -> i32
+    var table: EpollTable = EpollTable.new()
+    let parents: i64 = created(@&table)
+    let childs: i64 = created(@&table)
+    ok(table.control(parents, EPOLL_CTL_ADD, on(pipe(9), 6, EPOLLIN)))
+    ok(table.control(childs, EPOLL_CTL_ADD, on(pipe(9), 1, EPOLLIN)))
+    ok(table.control(childs, EPOLL_CTL_ADD, on(pipe(4), 6, EPOLLIN)))
+    table.forget(pipe(9))
+    assert table.watch_at(parents, 0).is_none(), "the parent's watch on number 6 goes"
+    assert table.watch_at(childs, 0).is_none(), "and the child's on number 1"
+    assert watched_at(@table, childs, 1).file.same(pipe(4)), "another file at 6 stays"
+    ok(table.control(parents, EPOLL_CTL_ADD, on(pipe(5), 6, EPOLLIN)))
+    assert watched_at(@table, parents, 0).file.same(pipe(5)), "number 6 is free for a new file"
+    0
+
+# One instance shared across a fork: each process's descriptor 6 is a
+# watch of its own, found by its file and number, as Linux's are.
+[[test]]
+fn test_epoll_finds_a_watch_by_its_file_and_number() -> i32
+    var table: EpollTable = EpollTable.new()
+    let ep: i64 = created(@&table)
+    ok(table.control(ep, EPOLL_CTL_ADD, on(pipe(9), 6, EPOLLIN)))
+    ok(table.control(ep, EPOLL_CTL_ADD, on(pipe(4), 6, EPOLLIN)))
+    assert refusal(table.control(ep, EPOLL_CTL_ADD, on(pipe(9), 6, EPOLLOUT))) == -17, "EEXIST"
+    ok(table.control(ep, EPOLL_CTL_MOD, on(pipe(4), 6, EPOLLOUT)))
+    assert watched_at(@table, ep, 0).poll_events() == EPOLLIN, "the other file's watch is left"
+    assert watched_at(@table, ep, 1).poll_events() == EPOLLOUT, "this one is modified"
+    ok(table.control(ep, EPOLL_CTL_DEL, on(pipe(4), 6, 0)))
+    assert watched_at(@table, ep, 0).file.same(pipe(9)), "DEL leaves the other file's"
+    assert table.watch_at(ep, 1).is_none(), "and deletes this one"
+    assert refusal(table.control(ep, EPOLL_CTL_DEL, on(pipe(4), 6, 0))) == -2, "ENOENT"
+    let elsewhere: Watch = on(pipe(9), 7, 0)
+    assert refusal(table.control(ep, EPOLL_CTL_DEL, elsewhere)) == -2, "the file at another number"
     0
 
 [[test]]
 fn test_epoll_event_is_packed_little_endian() -> i32
     var out: [12]u8 = [0; 12]
-    let w: Watch = Watch { fd: 3, events: EPOLLIN, data: 0x0102030405060708 }
+    var w: Watch = on(pipe(3), 3, EPOLLIN)
+    w.data = 0x0102030405060708
     assert w.write_event(EPOLLIN, @out), "fits"
     assert out[0] == 1 and out[1] == 0, "events first"
     assert out[4] == 8 and out[11] == 1, "then the data, unaligned"

@@ -1665,6 +1665,7 @@ static void test_shared_file_stores(void) {
  * can end, reaps it. Go forks on one thread and waits on another. */
 #define CLONE_THREAD_FLAGS 0x50F00 /* VM, FS, FILES, SIGHAND, THREAD, SYSVSEM */
 #define WNOTHREAD 0x20000000
+#define WNOWAIT 0x01000000
 static volatile i64 forked_child;
 static volatile int forker_state; /* 1 forked, 2 told to end, 3 ending */
 static i64 group_pid;
@@ -1714,7 +1715,8 @@ static void test_a_threads_child(void) {
     forker_state = 2;
     int ended = forker_reached(3);
     sleep_ms(50);
-    r = sys4(SYS_waitid, 1, child, info, 4 | 1 | WNOTHREAD);
+    /* WNOWAIT: a child that has exited already stays for the wait4 below. */
+    r = sys4(SYS_waitid, 1, child, info, 4 | 1 | WNOTHREAD | WNOWAIT);
     check("__WNOTHREAD: an ended thread's child is main's", ended && r == 0, r);
     int status = -1;
     r = sys4(SYS_wait4, child, &status, 0, 0);
@@ -1722,6 +1724,393 @@ static void test_a_threads_child(void) {
     check("the child's getppid is the process, not the thread", ((status >> 8) & 255) == 7, status);
     r = sys4(SYS_waitid, 0, 0, info, 4 | 1);
     check("no child is left after", r == -ECHILD, r);
+}
+
+/* When a child ends, the ends of the pipes and sockets it held close, and
+ * the parent reads them to end of file. Started as Go's os/exec starts a
+ * program, which is how terraform starts a provider: clone with CLONE_VM
+ * and CLONE_VFORK, dup2 the pipe's write end onto fd 1 (and a listening
+ * socket onto fd 3), exec. The parent watches each end edge-triggered, as
+ * Go's poller does. A missed end of file is a failed check, not a hang. */
+#define SYS_dup2 33
+#define SYS_socket 41
+#define SYS_connect 42
+#define SYS_accept 43
+#define SYS_bind 49
+#define SYS_listen 50
+#define SYS_exit_group 231
+#define SYS_pipe2 293
+#define EPOLLOUT 4u
+#define EPOLLRDHUP 0x2000u
+#define EPOLLET (1u << 31)
+#define O_NONBLOCK 04000
+#define O_CLOEXEC 02000000
+#define CLONE_VM_VFORK 0x4111 /* CLONE_VM | CLONE_VFORK | SIGCHLD */
+#define SIGKILL 9
+
+static const char eof_sock[] = "/tmp/c6eof";
+
+struct sockaddr_unix {
+    unsigned short family;
+    char path[108];
+};
+
+static i64 eof_addr(struct sockaddr_unix *at) {
+    at->family = 1;
+    u64 n = len(eof_sock);
+    for (u64 i = 0; i <= n; i++) {
+        at->path[i] = eof_sock[i];
+    }
+    return 2 + n + 1;
+}
+
+/* Read `fd` to end of file, watched by epoll as Go's poller watches it,
+ * edge-triggered, for up to 3 s. The bytes read before it; -1 when epoll
+ * never said it came: Go reads again only when epoll wakes it. */
+static i64 read_to_eof(i64 fd) {
+    char into[64];
+    i64 got = 0;
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    epoll_add(ep, 1, fd, EPOLLIN | EPOLLOUT | EPOLLRDHUP | EPOLLET, 1);
+    i64 deadline = now_ms() + 3000;
+    for (;;) {
+        i64 r = sys3(SYS_read, fd, into, sizeof into);
+        if (r > 0) {
+            got += r;
+            continue;
+        }
+        if (r == 0 || r != -EAGAIN) {
+            sys1(SYS_close, ep);
+            return r == 0 ? got : r;
+        }
+        i64 left = deadline - now_ms();
+        if (left <= 0) {
+            sys1(SYS_close, ep);
+            return -1;
+        }
+        struct epoll_event64 ev[4];
+        if (sys4(SYS_epoll_wait, ep, ev, 4, left) <= 0) {
+            sys1(SYS_close, ep);
+            return -1;
+        }
+    }
+}
+
+/* c6test in `mode`, started as Go starts a program: `out` on fd 1, `err`
+ * (or nothing, when -1) on fd 2, as os/exec's StdoutPipe and StderrPipe
+ * place them. */
+static i64 start_like_go(i64 out, i64 err, const char *mode) {
+    static char self[] = "c6test";
+    static char word[] = "eof-child";
+    static char *envp[] = {0};
+    char *argv[] = {self, word, (char *)mode, 0};
+    static const char exe[] = "/proc/self/exe";
+    i64 child;
+    register i64 r12 __asm__("r12") = out;
+    register i64 r13 __asm__("r13") = err;
+    register i64 r14 __asm__("r14") = (i64)argv;
+    register i64 r15 __asm__("r15") = (i64)exe;
+    register i64 rbx __asm__("rbx") = (i64)envp;
+    i64 flags = CLONE_VM_VFORK, stack = 0, ptid = 0;
+    /* The child shares this stack until its exec, so it runs in here and
+     * touches no memory. */
+    __asm__ __volatile__(
+        "syscall\n test %%rax, %%rax\n jnz 1f\n"
+        "mov $33, %%eax\n mov %%r12, %%rdi\n mov $1, %%esi\n syscall\n"
+        "mov $33, %%eax\n mov %%r13, %%rdi\n mov $2, %%esi\n syscall\n"
+        "mov $59, %%eax\n mov %%r15, %%rdi\n mov %%r14, %%rsi\n mov %%rbx, %%rdx\n syscall\n"
+        "mov $60, %%eax\n mov $127, %%edi\n syscall\n 1:"
+        : "=a"(child), "+D"(flags), "+S"(stack), "+d"(ptid)
+        : "a"((u64)SYS_clone), "r"(r12), "r"(r13), "r"(r14), "r"(r15), "r"(rbx)
+        : "rcx", "r11", "r10", "r8", "memory");
+    return child;
+}
+
+/* A thread that only waits: the child ends with it still in a call. */
+static u64 idler_stack[512] __attribute__((aligned(16)));
+
+static void idler(void) {
+    for (;;) {
+        sys0(SYS_pause);
+    }
+}
+
+static void start_thread(u64 *stack_top, void (*body)(void)) {
+    i64 tid;
+    __asm__ __volatile__("syscall\n test %%rax, %%rax\n jnz 1f\n call *%%rbx\n ud2\n 1:"
+                         : "=a"(tid)
+                         : "a"((u64)SYS_clone), "D"((u64)CLONE_THREAD_FLAGS), "S"(stack_top), "d"(0),
+                           "b"(body)
+                         : "rcx", "r11", "memory");
+}
+
+/* The listening socket at eof_sock; its error when there is none. */
+static i64 eof_listener(void) {
+    struct sockaddr_unix at;
+    i64 size = eof_addr(&at);
+    sys1(SYS_unlink, eof_sock);
+    i64 l = sys3(SYS_socket, 1, 1 | O_CLOEXEC, 0);
+    i64 r = sys3(SYS_bind, l, &at, size);
+    r = r == 0 ? sys2(SYS_listen, l, 4) : r;
+    return r == 0 ? l : r;
+}
+
+/* "by a thread": a thread, not the leader, writes and ends the process,
+ * while the leader waits in a futex, as a Go program's os.Exit runs. */
+static volatile int never;
+
+static void ender(void) {
+    sleep_ms(20);
+    sys3(SYS_write, 1, "hi", 2);
+    sys1(SYS_exit_group, 0);
+}
+
+/* The exec'd child. "pipe" writes to fd 1 and ends; "thread" first starts
+ * a thread; "linger" writes and waits to be killed; "by a thread" ends from
+ * a thread. "serve" is a plugin as go-plugin's: it listens on eof_sock,
+ * says so on fd 1, accepts, writes to the connection and ends with a
+ * thread; "serve-linger" waits for its kill. "inherited" accepts on the
+ * listener it was given as fd 2. */
+static int eof_child(const char *mode) {
+    u64 n = len(mode);
+    if (has(mode, n, "by a thread")) {
+        start_thread(&idler_stack[512], ender);
+        for (;;) {
+            sys6(SYS_futex, (i64)&never, 0, 0, 0, 0, 0);
+        }
+    }
+    int serve = has(mode, n, "serve");
+    int inherited = has(mode, n, "inherited");
+    if (has(mode, n, "thread") || serve || inherited) {
+        start_thread(&idler_stack[512], idler);
+        sleep_ms(20);
+    }
+    i64 to = 1;
+    if (serve) {
+        i64 l = eof_listener();
+        sys3(SYS_write, 1, "L", 1);
+        to = sys3(SYS_accept, l, 0, 0);
+    } else if (inherited) {
+        to = sys3(SYS_accept, 2, 0, 0);
+    }
+    sys3(SYS_write, to, "hi", 2);
+    if (has(mode, n, "linger")) {
+        for (;;) {
+            sys0(SYS_pause);
+        }
+    }
+    sys1(SYS_exit_group, 0);
+    return 0;
+}
+
+/* Go's Process.Wait without a pidfd, on a thread of its own as Go's wait
+ * runs: waitid WEXITED|WNOWAIT until the child can be reaped, then wait4
+ * with a rusage. */
+static u64 waiter_stack[512] __attribute__((aligned(16)));
+static volatile i64 go_wait_child;
+static volatile i64 go_wait_status;
+static volatile int go_wait_done;
+
+static void go_waiter(void) {
+    int info[32];
+    u64 usage[18];
+    int status = -1;
+    i64 r = sys6(SYS_waitid, 1, go_wait_child, (i64)info, 4 | WNOWAIT, 0, 0);
+    if (r == 0) {
+        r = sys4(SYS_wait4, go_wait_child, &status, 0, usage);
+    }
+    go_wait_status = r == go_wait_child ? status : -2;
+    go_wait_done = 1;
+    sys1(SYS_exit, 0);
+}
+
+/* Up to 3 s for Go's wait of `child`; the status it reaped, or -1. */
+static i64 go_wait(i64 child) {
+    go_wait_child = child;
+    go_wait_done = 0;
+    start_thread(&waiter_stack[512], go_waiter);
+    for (int i = 0; i < 300 && !go_wait_done; i++) {
+        sleep_ms(10);
+    }
+    return go_wait_done ? go_wait_status : -1;
+}
+
+/* "<case>: <what>", the name of a check of one case. */
+static char eof_name[96];
+
+static const char *eof_check(const char *name, const char *what) {
+    u64 at = 0;
+    for (const char *p = name; *p != 0 && at < 40; p++) {
+        eof_name[at++] = *p;
+    }
+    eof_name[at++] = ':';
+    eof_name[at++] = ' ';
+    for (const char *p = what; *p != 0 && at < sizeof eof_name - 1; p++) {
+        eof_name[at++] = *p;
+    }
+    eof_name[at] = 0;
+    return eof_name;
+}
+
+/* Up to 3 s for one byte on `fd`, watched by epoll; the byte or -1. */
+static i64 read_one(i64 fd) {
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    epoll_add(ep, 1, fd, EPOLLIN | EPOLLRDHUP | EPOLLET, 1);
+    char c = 0;
+    i64 r = -EAGAIN;
+    for (i64 deadline = now_ms() + 3000; r == -EAGAIN && now_ms() < deadline;) {
+        r = sys3(SYS_read, fd, &c, 1);
+        if (r == -EAGAIN) {
+            struct epoll_event64 ev[4];
+            if (sys4(SYS_epoll_wait, ep, ev, 4, deadline - now_ms()) <= 0) {
+                break;
+            }
+        }
+    }
+    sys1(SYS_close, ep);
+    return r == 1 ? c : -1;
+}
+
+static void eof_reaped(const char *name, i64 child, int kill) {
+    i64 status = go_wait(child);
+    check(eof_check(name, "Go's wait reaps the child"), status == (kill ? SIGKILL : 0), status);
+}
+
+/* A child's stdout and stderr pipes read to end of file once it has ended
+ * as `mode` does. go-plugin reads a plugin's stderr to its end before it
+ * waits for the plugin. */
+static void eof_on_a_pipe(const char *name, const char *mode, int kill) {
+    int out[2] = {-1, -1};
+    int err[2] = {-1, -1};
+    sys2(SYS_pipe2, out, O_CLOEXEC | O_NONBLOCK);
+    sys2(SYS_pipe2, err, O_CLOEXEC | O_NONBLOCK);
+    i64 child = start_like_go(out[1], err[1], mode);
+    sys1(SYS_close, out[1]);
+    sys1(SYS_close, err[1]);
+    if (kill) {
+        sleep_ms(200);
+        sys2(SYS_kill, child, SIGKILL);
+    }
+    i64 got = read_to_eof(err[0]);
+    check(eof_check(name, "its stderr reads to end of file"), got == 0, got);
+    got = read_to_eof(out[0]);
+    check(eof_check(name, "its stdout reads to end of file"), got == 2, got);
+    eof_reaped(name, child, kill);
+    sys1(SYS_close, out[0]);
+    sys1(SYS_close, err[0]);
+}
+
+/* A plugin as terraform starts one: it listens and says so on its stdout
+ * pipe, the parent connects. Once it has ended, both the connection and
+ * the pipe read to end of file. */
+static void eof_on_a_socket(const char *name, const char *mode, int kill) {
+    int ends[2] = {-1, -1};
+    sys2(SYS_pipe2, ends, O_CLOEXEC | O_NONBLOCK);
+    i64 child = start_like_go(ends[1], -1, mode);
+    sys1(SYS_close, ends[1]);
+    i64 said = read_one(ends[0]);
+    check(eof_check(name, "the plugin says it listens"), said == 'L', said);
+    struct sockaddr_unix at;
+    i64 size = eof_addr(&at);
+    i64 s = sys3(SYS_socket, 1, 1 | O_CLOEXEC | O_NONBLOCK, 0);
+    i64 r = sys3(SYS_connect, s, &at, size);
+    check(eof_check(name, "connected"), r == 0, r);
+    if (kill) {
+        sleep_ms(200);
+        sys2(SYS_kill, child, SIGKILL);
+    }
+    i64 got = read_to_eof(s);
+    check(eof_check(name, "the connection reads to end of file"), got == 2, got);
+    got = read_to_eof(ends[0]);
+    check(eof_check(name, "its stdout reads to end of file"), got == 0, got);
+    eof_reaped(name, child, kill);
+    sys1(SYS_close, s);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_unlink, eof_sock);
+}
+
+/* A listener handed to the child as fd 2 still listens once the parent
+ * has closed its own descriptor of it: the child's is the same socket. */
+static void eof_on_an_inherited_listener(void) {
+    const char *name = "inherited listener";
+    i64 l = eof_listener();
+    check(eof_check(name, "listening"), l >= 0, l);
+    i64 child = start_like_go(1, l, "inherited");
+    sys1(SYS_close, l);
+    struct sockaddr_unix at;
+    i64 size = eof_addr(&at);
+    i64 s = sys3(SYS_socket, 1, 1 | O_CLOEXEC | O_NONBLOCK, 0);
+    i64 r = sys3(SYS_connect, s, &at, size);
+    check(eof_check(name, "connected"), r == 0, r);
+    i64 got = read_to_eof(s);
+    check(eof_check(name, "the connection reads to end of file"), got == 2, got);
+    if (r != 0) {
+        sys2(SYS_kill, child, SIGKILL);
+    }
+    eof_reaped(name, child, r != 0);
+    sys1(SYS_close, s);
+    sys1(SYS_unlink, eof_sock);
+}
+
+/* A watch outlives its descriptor only while its file does. The parent
+ * watches its pipe's read end, forks, and closes that end without a DEL;
+ * the child's copy, left at its number or moved onto `at`, is the file's
+ * last. Once the child has exited the file is gone and so is the watch:
+ * epoll_wait finds nothing, and the number takes a new watch. */
+static void watch_ends_with_its_file(const char *name, i64 at) {
+    int p[2] = {-1, -1};
+    int go[2] = {-1, -1};
+    sys2(SYS_pipe2, p, O_CLOEXEC);
+    sys2(SYS_pipe2, go, O_CLOEXEC);
+    i64 ep = sys1(SYS_epoll_create1, O_CLOEXEC);
+    epoll_add(ep, 1, p[0], EPOLLIN, 1);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        if (at >= 0) {
+            sys2(SYS_dup2, p[0], at);
+            sys1(SYS_close, p[0]);
+        }
+        char c = 0;
+        sys3(SYS_read, go[0], &c, 1);
+        sys1(SYS_exit, 0);
+    }
+    i64 number = p[0];
+    sys1(SYS_close, p[0]);
+    sys1(SYS_close, p[1]);
+    sys3(SYS_write, go[1], "g", 1);
+    i64 status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    struct epoll_event64 got[4];
+    i64 n = sys4(SYS_epoll_wait, ep, got, 4, 0);
+    check(eof_check(name, "epoll_wait finds nothing"), n == 0, n);
+    int q[2] = {-1, -1};
+    sys2(SYS_pipe2, q, O_CLOEXEC);
+    sys2(SYS_dup2, q[0], number);
+    i64 a = epoll_add(ep, 1, number, EPOLLIN, 2);
+    check(eof_check(name, "its number takes a new watch"), a == 0, a);
+    n = sys4(SYS_epoll_wait, ep, got, 4, 0);
+    check(eof_check(name, "and the new file is quiet"), n == 0, n);
+    sys1(SYS_close, number);
+    sys1(SYS_close, q[0]);
+    sys1(SYS_close, q[1]);
+    sys1(SYS_close, go[0]);
+    sys1(SYS_close, go[1]);
+    sys1(SYS_close, ep);
+}
+
+static void test_watch_ends_with_its_file(void) {
+    watch_ends_with_its_file("watch, child's copy", -1);
+    watch_ends_with_its_file("watch, child's copy on 1", 1);
+}
+
+static void test_eof_after_a_child(void) {
+    eof_on_a_pipe("exit", "pipe", 0);
+    eof_on_a_pipe("exit with a thread", "thread", 0);
+    eof_on_a_pipe("killed", "linger", 1);
+    eof_on_a_pipe("ended by a thread", "by a thread", 0);
+    eof_on_a_socket("plugin", "serve", 0);
+    eof_on_a_socket("plugin killed", "serve-linger", 1);
+    eof_on_an_inherited_listener();
 }
 
 int main(void) {
@@ -1753,6 +2142,8 @@ int main(void) {
     test_handlers();
     test_sigchld();
     test_a_threads_child();
+    test_eof_after_a_child();
+    test_watch_ends_with_its_file();
     out("c6: done ");
     out_num(passed);
     out("/");
@@ -1766,6 +2157,9 @@ void start_c(u64 *sp) {
     char **argv = (char **)(sp + 1);
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "exec-check")) {
         sys1(SYS_exit, exec_check());
+    }
+    if (sp[0] > 2 && has(argv[1], len(argv[1]), "eof-child")) {
+        sys1(SYS_exit, eof_child(argv[2]));
     }
     sys1(SYS_exit, main());
 }
