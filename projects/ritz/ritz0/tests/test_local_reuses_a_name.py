@@ -195,6 +195,14 @@ REFUSED = {
         "fn f(o: Option<i32>) -> i32\n    let v: i32 = 1\n    return 1 + match o\n"
         "        Some(v) => v\n        _ => 2\nfn main() -> i32\n    f(Some(5))\n",
         (4, 14), (2, 9), "v"),
+    "let_in_assert_match_operand": (
+        "[[test]]\nfn test_g() -> i32\n    let u: i32 = 1\n    assert 7 == u + match u\n"
+        "        1 =>\n            let u: i32 = 6\n            u\n        _ => 0\n    0\n",
+        (6, 17), (3, 9), "u"),
+    "let_in_assert_if_operand": (
+        "[[test]]\nfn test_g() -> i32\n    let v: i32 = 1\n    assert 2 == v + if v > 0\n"
+        "        let v: i32 = 1\n        v\n    else\n        0\n    0\n",
+        (5, 13), (3, 9), "v"),
     # A generic fn is judged though nothing instantiates it.
     "generic_fn_never_called": (
         "fn g<T>(x: T) -> i32\n    let n: i32 = 3\n    let n: i32 = 4\n    n\n"
