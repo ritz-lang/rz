@@ -84,7 +84,7 @@ def test_harland_store_key_differs_from_the_native_one(buildpy, tmp_path):
 @pytest.mark.unit
 def test_a_none_elf_kernel_gets_the_harland_baseline(buildpy, tmp_path):
     # The kernel is `x86_64-none-elf` with no target_os. rz's
-    # build_free.ritz gives it the baseline; rz0 must too, or a boot
+    # free_target.ritz gives it the baseline; rz0 must too, or a boot
     # script's own build (RZ_IMPL=rz0) makes a kernel that takes #UD on a
     # VEX struct copy under TCG's qemu64.
     flags = buildpy.freestanding_target(

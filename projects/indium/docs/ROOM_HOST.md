@@ -690,8 +690,6 @@ package's tests needed QEMU.
 
 | Package | Needs | Why |
 |---|---|---|
-| `projects/lx` | gap #7345 | rz links its kernel, lxk, as a program: `undefined symbol: main`; then an SVM guest |
-| `projects/wx` | gap #7345 | the same, for its kernel, ntk |
 | `projects/ritz/ritzlib/tests` | gap #7264 | test_arena's `mmap` panics the kernel (overflow at memory.ritz:272); then `fork` tests |
 | `projects/goliath` | gap #7267 | its `src` reads Linux `Stat` fields: does not build |
 | `projects/mausoleum` | gap #7267 | its `lib` reads `st_size`; then sockets |
@@ -711,6 +709,7 @@ package's tests needed QEMU.
 | `projects/jamz` | Linux | expects Linux's "no device"; forks a child |
 | `projects/larb/tools/ritz-stats` | Linux | spawns its Linux binary |
 | `projects/ls` | Linux | spawns its Linux binary |
+| `projects/lx` | Linux | 64 of 67 files pass; test_hostpty uses terminal ioctls, test_port runs `/bin/sh`, test_rootfs compares inode numbers |
 | `projects/nexus` | Linux | sockets |
 | `projects/oci` | Linux | `HOME` for its fixture cache; `Stat` fields |
 | `projects/prism` | Linux | `/bin/sh`, sockets, a Linux frame budget |
@@ -732,6 +731,7 @@ package's tests needed QEMU.
 | `projects/valet` | Linux | sockets |
 | `projects/vulkan-samples` | Linux | test_memprobe forks |
 | `projects/zeus` | Linux | `parent_process_id` and `map_shared`, Linux only in ritzlib |
+| `projects/wx` | Linux | 8 of 9 files pass; test_ntkrun asserts Linux makes no VM |
 | `projects/z8` | Linux | test_cli and test_test262_runner fork |
 | `projects/zloc` | Linux | Unix mode bits (an unreadable directory); spawns its binary |
 | `projects/harland/proftools` | no tests | builds; nothing to run |

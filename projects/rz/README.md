@@ -283,10 +283,12 @@ the runtime's start object and linker script in `/lib`
 `[[lib]]` builds an object per module. `build`, `test` and `clean` also take
 `--all`. A rebuild runs the steps whose inputs' content changed, whatever the
 files' times say (an image's all have one): `<output>.inputs` beside each
-output records what it was made from. The guest builds the debug profile only, so `--release` is refused.
-`clean` removes `build/`. `test` builds the package
-but cannot run its test files: ritzunit's runner needs Linux process APIs,
-so a package with tests reports a setup error (exit 3) rather than a pass.
+output records what it was made from, the step's flags included. A kernel (a
+freestanding `[[bin]]` with no `link_runtime`) builds as it does on Linux: its
+own flags and linker script, no start object, and `<name>.elf`. The modules it
+shares with a program are compiled again for it, as `<module>@<name>.o`.
+`clean` removes `build/`. `test` builds the package, then builds and runs each
+of its test files, in the debug profile only: `test --release` is refused.
 There is no silent fallback and no hang, and the routing is in the binary.
 
 On Linux, `rz build --image-root DIR PACKAGE` runs that same guest build,
