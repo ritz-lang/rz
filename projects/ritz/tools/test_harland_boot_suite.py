@@ -383,33 +383,36 @@ def test_a_checks_skips_inconclusive_notes_and_judged_loops(capsys):
          (_the_smp_speed_up_is_skipped_only_where_lx_ran_the_vcpus_here,)),
         ("vCPUs in turn on the smp machine are a problem, not a skip",
          (_vcpus_in_turn_on_the_smp_machine_are_a_problem_not_a_skip,)),
-        ("the disk calling loop fails only when late with I/O and on time without",
-         (_the_disk_calling_loop_fails_only_when_late_with_io_and_on_time_without,)),
-        ("a disk log without its calling lines is a problem",
-         (_a_disk_log_without_its_calling_lines_is_a_problem,)),
+        ("each disk loop fails only when late with I/O and on time without",
+         (_each_disk_loop_fails_only_when_late_with_io_and_on_time_without,)),
+        ("a disk log without its loops' lines is a problem",
+         (_a_disk_log_without_its_loops_lines_is_a_problem,)),
         ("an inconclusive check leaves the test passed and says so",
          (lambda: _an_inconclusive_check_leaves_the_test_passed_and_says_so(capsys),)),
     ])
 
 
-def _disk_log(fsync_calling: tuple[int, int], read_calling: tuple[int, int] = (3, 2)) -> list[str]:
-    """l4test disk's lines: each calling loop late `(with I/O, without)` percent."""
-    def calling(kind, late):
-        return f"l4: beside {kind} calling late {late[0]}% with I/O, {late[1]}% without, limit 25%"
+def _disk_log(fsync_calling: tuple[int, int], read_calling: tuple[int, int] = (3, 2),
+              fsync_computing: tuple[int, int] = (4, 2)) -> list[str]:
+    """l4test disk's lines: each loop late `(with I/O, without)` percent."""
+    def late(kind, loop, pair):
+        return f"l4: beside {kind} {loop} late {pair[0]}% with I/O, {pair[1]}% without, limit 25%"
     return ["l4: disk step fill at 0 ms",
-            "l4: beside fsync late 4% computing, 96 ops in 6100 ms", calling("fsync", fsync_calling),
-            "l4: beside read late 2% computing, 70 ops in 6100 ms", calling("read", read_calling),
+            "l4: beside fsync ops 24 beside the loop, 26 with it asleep, limit 33%",
+            late("fsync", "computing", fsync_computing), late("fsync", "calling", fsync_calling),
+            "l4: beside read ops 30 beside the loop, 31 with it asleep, limit 33%",
+            late("read", "computing", (2, 1)), late("read", "calling", read_calling),
             "l4: disk whole", "l4: disk ok"]
 
 
-def _the_disk_calling_loop_fails_only_when_late_with_io_and_on_time_without():
-    """The calling loop beside a disk call is judged against its own control,
-    the same loop with the io thread idle: late with I/O and on time without
-    is the disk call's doing, a FAIL; late both ways is the host's, not
-    judged, so INCONCLUSIVE with both numbers, never a pass and never a
-    failure. On time with I/O passes whatever the control did."""
-    def judged(fsync, read, want):
-        got = suite_checks.CHECKS["lx/disk4"](_disk_log(fsync, read))
+def _each_disk_loop_fails_only_when_late_with_io_and_on_time_without():
+    """Each loop beside a disk call, computing and calling, is judged against
+    its own control, the same loop with the io thread idle: late with I/O and
+    on time without is the disk call's doing, a FAIL; late both ways is the
+    host's, not judged, so INCONCLUSIVE with both numbers, never a pass and
+    never a failure. On time with I/O passes whatever the control did."""
+    def judged(fsync, read, want, computing=(4, 2)):
+        got = suite_checks.CHECKS["lx/disk4"](_disk_log(fsync, read, computing))
         assert [str(f) for f in got] == want, got
 
     late_alone = "the calling loop beside fsync was late 40% of its time with I/O and 10% without, over 25%"
@@ -425,16 +428,29 @@ def _the_disk_calling_loop_fails_only_when_late_with_io_and_on_time_without():
         ("late both ways is inconclusive", ((40, 30), (3, 2), [unjudged])),
         ("each kind judged apart", ((40, 30), (50, 5), [
             unjudged, "the calling loop beside read was late 50% of its time with I/O and 5% without, over 25%"])),
+        ("the computing loop late with I/O alone fails", ((3, 2), (3, 2), [
+            "the computing loop beside fsync was late 38% of its time with I/O and 4% without, over 25%"],
+            (38, 4))),
+        ("the computing loop late both ways is inconclusive", ((3, 2), (3, 2), [
+            "INCONCLUSIVE the computing loop beside fsync: late 38% with I/O and 30% without, "
+            "over 25% both ways, so the host was too slow to judge it"], (38, 30))),
     ])
     assert isinstance(suite_checks.CHECKS["lx/disk1"](_disk_log((40, 30)))[0], suite_checks.Inconclusive)
 
 
-def _a_disk_log_without_its_calling_lines_is_a_problem():
+def _a_disk_log_without_its_loops_lines_is_a_problem():
     """A guest that printed no control, or lost a line, is never judged on
-    time: each kind's calling line is required, in order."""
-    log = [line for line in _disk_log((3, 2)) if "read calling" not in line]
-    assert suite_checks.CHECKS["lx/disk4"](log) == [
-        "no line 'l4: beside read calling late .*' after the marks before it"]
+    time: each kind's ops, computing and calling lines are required, in order."""
+    def missing(lost, want):
+        log = [line for line in _disk_log((3, 2)) if lost not in line]
+        assert suite_checks.CHECKS["lx/disk4"](log) == [want]
+
+    assert_rows(missing, [
+        ("calling", ("read calling", "no line 'l4: beside read calling late .*' after the marks before it")),
+        ("computing", ("fsync computing",
+                       "no line 'l4: beside fsync computing late .*' after the marks before it")),
+        ("ops", ("read ops", "no line 'l4: beside read ops .*' after the marks before it")),
+    ])
 
 
 def _an_inconclusive_check_leaves_the_test_passed_and_says_so(capsys):

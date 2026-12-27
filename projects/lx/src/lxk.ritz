@@ -42,6 +42,7 @@ import lib.args {
 }
 import lib.filekey { FileKey }
 import lib.fileturn { AtFile, Tickets, TurnAt, TurnLine }
+import lib.hostout { lock_hold, LockHold, OutCall }
 import lib.fd {
     ClosePlan, DupResult, FdChunks, FdFail, FdKind, FdSlot, FdTable, HostRefs, SyncPlan,
     access_of_flags, FD_CAP, FD_CHUNK,
@@ -489,10 +490,13 @@ struct CpuState
     slice_armed: bool       # its own host slice timer is armed and has not fired
     fs_live: Option<u64>    # the FS base its MSR holds, once lxk has written it
     rt_budget: RtBudget     # the time realtime tasks have run on it this period
+    out: OutCall            # its host call made with the kernel lock dropped (host_call_out)
 
 impl CpuState
     fn fresh() -> CpuState
-        CpuState { slice_armed: false, fs_live: None, rt_budget: RtBudget.fresh() }
+        CpuState {
+            slice_armed: false, fs_live: None, rt_budget: RtBudget.fresh(), out: OutCall.none(),
+        }
 
 var g_cpus: [VCPU_MAX]CpuState
 # Changes lxk has made to page tables. invlpg drops a stale entry only on
@@ -1251,6 +1255,12 @@ fn close_call_fd(call: FileCall)
     if call.end != CallEnd.OnRing
         close_native(call.fd)
 
+# close_call_fd for the current task's call, its result taken, with the
+# kernel lock dropped: the close goes to the host's boot CPU (host_call_out).
+fn close_told_fd(call: FileCall)
+    if call.end != CallEnd.OnRing
+        let _closed: i64 = host_call_out(NATIVE_CLOSE, call.fd, 0, 0, 0)
+
 # Task `slot` waits for `wait` next. One that leaves its place at a file lets
 # the tasks in line there look again.
 fn move_wait(slot: i64, wait: FileWait)
@@ -1375,12 +1385,17 @@ fn file_call(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> Option<i64
             if call.end == CallEnd.OnRing
                 g_yield = true
                 return None
-            let got: i64 = hypercall(NATIVE_READ_NOW, call.fd, gpa as i64, n as i64, 0)
-            if got == EAGAIN
+            let got: i64 = host_call_out(NATIVE_READ_NOW, call.fd, gpa as i64, n as i64, 0)
+            if got == EAGAIN and not doomed()
                 sleep_then_rerun(HOST_RETRY_NS)
                 return None
-            close_call_fd(call)
+            # The task leaves the call before its fd goes: the host may give
+            # the fd's number to a sibling's call while the close is out, and
+            # that call's end must not find this one.
             move_wait(g_cur, FileWait.Turn(TurnAt { host: call.host, ticket: call.ticket }))
+            close_told_fd(call)
+            if doomed()
+                return Some(EINTR)
             if got != EBUSY
                 return Some(got)
             # The host file was at a call nobody waits for any more, a killed
@@ -1396,10 +1411,15 @@ fn file_call(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> Option<i64
                 host: host, fd: -1, kind: kind, len: n, at: at, end: CallEnd.Asked, ticket: ticket
             }
     let packed: i64 = ask.host | ((ask.kind as i64) << 32)
-    let asked: i64 = hypercall(NATIVE_FILE_START, packed, gpa as i64, n as i64, ask.at)
+    let asked: i64 = host_call_out(NATIVE_FILE_START, packed, gpa as i64, n as i64, ask.at)
     if asked < FILE_STARTED
-        return Some(asked)
+        return Some(if doomed() then EINTR else asked)
     ask.fd = asked - FILE_STARTED
+    # The kill that doomed the task meanwhile closes the call's fd as it
+    # drops the wait.
+    if doomed()
+        move_wait(g_cur, FileWait.Call(ask))
+        return Some(EINTR)
     if post_host_slot(OP_INPUT, ask.fd, WAIT_FOREVER, FILE_RING_TASK)
         ask.end = CallEnd.OnRing
         g_yield = true
@@ -1410,6 +1430,53 @@ fn file_call(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> Option<i64
 
 # NATIVE_FILE_START's result for a call under way, less its host fd.
 const FILE_STARTED: i64 = 0x1_0000_0000
+
+# What the current call has decided so far about how it ends: another vCPU
+# that takes the kernel lock starts its own call with these cleared.
+struct CallMarks
+    yields: bool
+    rerun: bool
+    sleep_ms: i64
+    wall_wake: Option<u64>
+    sleep_end: SleepEnd
+    handed: bool
+
+impl CallMarks
+    fn now() -> CallMarks
+        CallMarks {
+            yields: g_yield, rerun: g_rerun, sleep_ms: g_sleep_ms, wall_wake: g_wall_wake,
+            sleep_end: g_sleep_end, handed: g_handed,
+        }
+
+    fn restore(self: @CallMarks)
+        g_yield = self.yields
+        g_rerun = self.rerun
+        g_sleep_ms = self.sleep_ms
+        g_wall_wake = self.wall_wake
+        g_sleep_end = self.sleep_end
+        g_handed = self.handed
+
+# Host call `nr` for the current task, with the kernel lock dropped around
+# it when lock_hold says the call may wait on the host's disk pool. The task
+# stays Running here, as a task in ring 3 does: another vCPU may doom it,
+# and its stop waits in this vCPU's OutCall for the call's end (finish).
+# The vCPU's tables stay loaded, since a Running task's are never freed
+# under it, but it stays out of shoot_down's wait (no tables in ring 3) and
+# catches up as it takes the lock back. After the call the globals are this
+# vCPU's again and the call's marks are its own; the caller looks at
+# doomed().
+fn host_call_out(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64
+    match lock_hold(nr, concurrent())
+        LockHold.Held => return hypercall(nr, a1, a2, a3, a4)
+        LockHold.Dropped => pass
+    let marks: CallMarks = CallMarks.now()
+    g_cpus[g_cpu].out.go_out(g_cur)
+    release_kernel(0)
+    let result: i64 = hypercall(nr, a1, a2, a3, a4)
+    lock_kernel()
+    g_cpus[g_cpu].out.come_back()
+    marks.restore()
+    result
 
 # file_call made in place, waiting for the disk.
 fn file_call_here(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> i64
@@ -1482,7 +1549,7 @@ fn walk_run(how: RunWalk, buf: UserBuf, skip: u64, want: u64) -> u64
     while done < want and here.settle().unwrap_or(false)
         let left: u64 = want - done
         let ask: u64 = if here.piece.len < left then here.piece.len else left
-        let run: u64 = g_plan.run_gpa + done
+        let run: u64 = g_plan.run_of(g_cpu) + done
         let n: u64 = match how
             Room => user_span(here.piece.base, ask, true)
             Gather => user_span(here.piece.base, ask, false)
@@ -1528,9 +1595,9 @@ fn transfer(
                 (off + done) as i64
             None => -1
         let moved: i64 = match wait
-            Here => file_call_here(kind, host, g_plan.run_gpa, n, place)
+            Here => file_call_here(kind, host, g_plan.run_of(g_cpu), n, place)
             Yield =>
-                match file_call(kind, host, g_plan.run_gpa, n, place)
+                match file_call(kind, host, g_plan.run_of(g_cpu), n, place)
                     Some(result) => result
                     None =>
                         g_tasks[g_cur].write_done = done
@@ -4588,7 +4655,8 @@ fn from_path(dirfd: u64, path_va: u64, dest: [u8]) -> i64
 # kernel's errno.
 fn linux_fsync(fd: u64) -> i64
     match g_fds.sync_plan(fd_slot(fd))
-        SyncPlan.Host(host) => file_call(HostCall.Sync, host, g_plan.run_gpa, 0, -1).unwrap_or(0)
+        SyncPlan.Host(host) =>
+            file_call(HostCall.Sync, host, g_plan.run_of(g_cpu), 0, -1).unwrap_or(0)
         SyncPlan.Nothing => EINVAL
         SyncPlan.Bad => EBADF
 
@@ -6976,6 +7044,7 @@ fn finish(result: i64)
     if not task_ok(g_cur)
         return
     if g_handed
+        take_deferred_stop()
         schedule()
         return
     match g_run[g_cur].kind
@@ -7006,7 +7075,19 @@ fn finish(result: i64)
                 g_tasks[g_cur].regs.rax = result as u64
                 g_tasks[g_cur].retry = false
                 set_kind(g_cur, RunKind.Running)
+    take_deferred_stop()
     schedule()
+
+# The current task stops now that its call has ended, when a stop came while
+# the call was out (host_call_out): the stop keeps what the call left, a
+# result or a wait to run it again.
+fn take_deferred_stop()
+    match g_cpus[g_cpu].out.take_stop(g_cur)
+        Some(sig) =>
+            match g_run[g_cur].kind
+                RunKind.Running | RunKind.Ready | RunKind.Waiting => stop_task(g_cur, sig)
+                RunKind.Free | RunKind.Zombie => pass
+        None => pass
 
 fn termios_init()
     g_stdin_tty = host_tty(0)
@@ -7277,6 +7358,8 @@ struct HeldWait
 
 fn stop_task(slot: i64, sig: i64)
     let elsewhere: bool = running_elsewhere(slot)
+    if elsewhere and g_cpus[g_run[slot].vcpu].out.defers_stop(slot, sig)
+        return
     let waiting: bool = match g_run[slot].kind
         RunKind.Waiting => not g_tasks[slot].stopped
         RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => false
@@ -7299,6 +7382,7 @@ fn stop_task(slot: i64, sig: i64)
 # its deadline, as Linux's restarted nanosleep does, and a call that waits
 # to rerun waits again.
 fn cont_task(slot: i64)
+    g_cpus[g_run[slot].vcpu].out.cancel_stop(slot)
     if g_tasks[slot].stopped
         g_tasks[slot].stopped = false
         let held: HeldWait = g_tasks[slot].held
@@ -11967,11 +12051,12 @@ fn raw_received(head: @StageHead) -> i64
         None => LOOPBACK_IP
     raw_packet(stage_data(g_cur), head.result, head.addr, ours).unwrap_or(EIO)
 
-# sendfile(2) to a connected stream socket over netd: up to `want` bytes
-# of host file `host`, from its position, read straight into the stage.
-# Like send(2) it runs again for its answer; the caller restores the
-# file's position on every run and advances it only by what was accepted.
-fn sendfile_to_socket(id: i64, host: i64, want: u64, start: i64) -> i64
+# sendfile(2) to a connected stream socket over netd, socket `id` of
+# descriptor `fd`: up to `want` bytes of host file `host`, from its
+# position, read straight into the stage. Like send(2) it runs again for its
+# answer; the caller restores the file's position on every run and advances
+# it only by what was accepted.
+fn sendfile_to_socket(fd: u64, id: i64, host: i64, want: u64, start: i64) -> i64
     if netlink_port(id).is_some() or g_loopback[id].stream.is_some()
         return EINVAL
     let target: SendTo = match send_step(id, None, g_socks.nonblock_of(id))
@@ -11983,8 +12068,25 @@ fn sendfile_to_socket(id: i64, host: i64, want: u64, start: i64) -> i64
     let stage: [u8] = stage_data(g_cur)
     let room: i64 = if want > (stage.len as u64) then stage.len else want as i64
     match file_call(HostCall.Read, host, @stage[0] as u64, room as u64, start)
-        Some(got) => if got <= 0 then got else send_staged(id, target, got)
+        Some(got) => if got <= 0 then got else send_read(fd, id, got)
         None => 0
+
+# Send the `got` bytes a sendfile read into the stage on socket `id`, as its
+# descriptor `fd` names it now. The read may have dropped the kernel lock
+# (host_call_out), and a sibling may have closed the socket meanwhile, so
+# the target is worked out again.
+fn send_read(fd: u64, id: i64, got: i64) -> i64
+    let now: i64 = match sock_id(fd)
+        Ok(found) => found
+        Err(e) => return e
+    if now != id
+        return EBADF
+    match send_step(id, None, g_socks.nonblock_of(id))
+        SendStep.Done(result) => result
+        SendStep.Post(target) =>
+            match target.kind
+                SockKind.Stream => send_staged(id, target, got)
+                SockKind.Dgram | SockKind.Ping | SockKind.Raw => EINVAL
 
 fn stage_recv(id: i64, kind: SockKind, max: u64) -> i64
     var head: StageHead = StageHead.ask(NetVerb.Recv, id, kind)
@@ -15898,7 +16000,7 @@ fn linux_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64
     let done: i64 = match g_fds.kind_of(output)
         Socket =>
             match sock_id(out_fd)
-                Ok(id) => sendfile_to_socket(id, host, count, start)
+                Ok(id) => sendfile_to_socket(out_fd, id, host, count, start)
                 Err(e) => e
         Empty | Stdio | Pipe | Synth | Host | Epoll | Object =>
             sendfile_chunk(output, host, count, start)
@@ -16452,7 +16554,12 @@ pub fn lxk_on_syscall() -> i64
     g_tasks[g_cur].mq_receiver = None
     g_tasks[g_cur].sleep_rem = 0
     let result: i64 = linux_syscall(nr, a1, a2, a3, a4, a5, a6)
-    finish(result)
+    # Killed from another vCPU while a host call was out (host_call_out).
+    if doomed()
+        let _stop: Option<i64> = g_cpus[g_cpu].out.take_stop(g_cur)
+        end_doomed()
+    else
+        finish(result)
     arm_slice()
     unlock_kernel()
     0
@@ -16535,7 +16642,7 @@ fn read_run(host: i64, off: u64, end: u64) -> Result<FileRun, i64>
     let seek: i64 = hypercall(NATIVE_LSEEK, host, at, SEEK_SET, 0)
     if seek < 0
         return Err(seek)
-    let base: u64 = g_plan.run_gpa
+    let base: u64 = g_plan.run_of(g_cpu)
     var got: u64 = 0
     while got < want
         let n: i64 = hypercall(NATIVE_READ, host, (base + got) as i64, (want - got) as i64, 0)
@@ -16564,7 +16671,7 @@ fn fill_from_run(run: @&FileRun, host: i64, off: u64, end: u64, dest: u64, n: u6
             match run.piece(host, off, n)
                 Some(p) => p
                 None => return EIO
-    copy_gpa(dest, g_plan.run_gpa + piece.at, piece.got)
+    copy_gpa(dest, g_plan.run_of(g_cpu) + piece.at, piece.got)
     piece.got as i64
 
 fn zero_span(start: u64, end: u64)
