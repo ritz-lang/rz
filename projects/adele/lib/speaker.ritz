@@ -15,8 +15,8 @@ import lib.capabilities { Init, init_of }
 import lib.events { json_ping, restart_note, thinking_error }
 import lib.history { Seed }
 import lib.model {
-    Model, child_env, env_views, model_drain, model_exited, model_read, model_report, model_start,
-    model_write,
+    Model, StderrLines, child_env, env_views, model_drain, model_exited, model_read, model_report,
+    model_start, model_write,
 }
 import lib.redact { redact }
 import lib.room { Room }
@@ -35,6 +35,7 @@ pub struct Speaker
     asked: String
     model_name: String
     lines: Lines
+    stderr: StderrLines      # Steven's stderr, cut into lines for --debug
     queue: Vec<String>
     heard: Instant           # Steven's last output, or the turn's start
     pinged: Instant
@@ -55,6 +56,7 @@ impl Speaker
             asked: string_new(),
             model_name: string_new(),
             lines: Lines { pending: string_new() },
+            stderr: StderrLines.new(),
             queue: vec_new<String>(),
             heard: Instant.now(),
             pinged: Instant.now(),
@@ -95,6 +97,7 @@ impl Speaker
             Ok(model) =>
                 self.model = Some(model)
                 self.lines.pending = string_new()
+                self.stderr = StderrLines.new()
                 self.greeted = false
                 self.resumed = resuming
                 self.seeding = not resuming
@@ -165,14 +168,17 @@ impl Speaker
     # limit. A Steven that exits between turns is restarted by the next.
     pub fn listen(self: @&Speaker, room: @Room) -> Vec<String>
         var ended: bool = false
+        var said: String = string_new()
         match @&self.model
             Some(model) =>
-                model_drain(model)
+                said = model_drain(model)
                 let pulled: Pulled = pull_model(model, @&self.lines)
                 if pulled.any
                     self.heard = Instant.now()
                 ended = pulled.ended or model_exited(model)
             None => return vec_new<String>()
+        if room.debug
+            self.echo(room, said.as_view())
         var out: Vec<String> = self.speak_lines(room)
         if ended
             if self.busy() and self.resumed and not self.greeted
@@ -192,9 +198,16 @@ impl Speaker
                 self.answer(room, settled, @&out)
             None => pass
         match self.overdue(room)
-            Some(seconds) => out.push(self.stop_hung(seconds))
+            Some(seconds) => out.push(self.stop_hung(room, seconds))
             None => pass
         out
+
+    # Log each line of Steven's stderr that `said` finishes, redacted.
+    fn echo(self: @&Speaker, room: @Room, said: StrView)
+        let lines: Vec<String> = self.stderr.push(said)
+        for i in 0..lines.len
+            let shown: String = room.scrub(lines[i].as_view())
+            eprint("steven: {shown.as_view()}\n")
 
     # The room's silence limit in seconds, when Steven has been silent past
     # it in a turn; None while it has not, when a card is what it waits for,
@@ -205,11 +218,17 @@ impl Speaker
         let limit: i64 = room.hung_ms?
         if self.heard.elapsed().as_millis() > limit then Some(limit / MS_PER_S) else None
 
-    # Stop a Steven silent for `seconds`, and its turn; the error frame.
-    fn stop_hung(self: @&Speaker, seconds: i64) -> String
+    # Stop a Steven silent for `seconds`, and its turn, logging the last
+    # of its stderr; the error frame.
+    fn stop_hung(self: @&Speaker, room: @Room, seconds: i64) -> String
         var why: String = string_new()
         format_into(@&why, "it was silent for {seconds} s")
         eprint("adele: steven did not answer: {why.as_view()}, stopped\n")
+        let report: String = match @&self.model
+            Some(model) => model_report(model)
+            None => string_from("steven exited")
+        let shown: String = room.scrub(report.as_view())
+        eprint("adele: {shown.as_view()}\n")
         self.why = why
         self.model = None
         self.turn = None

@@ -3,7 +3,8 @@
 # The binary is the one the caller names. Stdout and stderr are read with a
 # zero timeout (poll, then one read) so the room loop can service the socket
 # between lines. The access token is not part of the child's environment.
-# The end of stderr is kept, so when Steven exits the room is told why.
+# The end of stderr is kept, so when Steven exits the room is told why;
+# with --debug, every line of it is logged as it comes.
 # Steven leads a process group of its own: stopping it stops what its tools
 # started too, such as a build.
 import ritzlib.command { Child, Command, find_command }
@@ -39,6 +40,9 @@ pub const DEFAULT_MODEL: StrView = "opus"
 # How much of stderr is kept, and how many of its last lines a report gives.
 const TAIL_BYTES: i64 = 2048
 const TAIL_LINES: i64 = 4
+
+# The longest stderr line --debug holds back waiting for its end.
+const ECHO_LINE_BYTES: i64 = 4096
 
 # How long a steven whose pipes have ended is given to exit, and how often
 # it is looked for meanwhile.
@@ -105,6 +109,33 @@ impl ExitTail
                 out.push('\n')
             out.push_str(lines[i])
         out
+
+# A child's stderr cut into lines, for --debug: a line is given once its
+# `\n` or `\r` comes, or in pieces of ECHO_LINE_BYTES when it does not.
+pub struct StderrLines
+    pending: String
+
+impl StderrLines
+    pub fn new() -> StderrLines
+        StderrLines { pending: string_new() }
+
+    # The lines `text` finishes, oldest first, without their ends. Blank
+    # lines are dropped.
+    pub fn push(self: @&StderrLines, text: StrView) -> Vec<String>
+        var out: Vec<String> = vec_new<String>()
+        for b in text
+            if b == '\n' or b == '\r'
+                self.flush(@&out)
+            else
+                self.pending.push(b)
+                if self.pending.len() >= ECHO_LINE_BYTES
+                    self.flush(@&out)
+        out
+
+    fn flush(self: @&StderrLines, out: @&Vec<String>)
+        if self.pending.len() != 0
+            out.push(string_from(self.pending.as_view()))
+            self.pending = string_new()
 
 # Why Steven exited, for the room and the log: its status, when it was
 # collected, and the last lines of its stderr. The caller redacts it.
@@ -331,9 +362,11 @@ pub fn model_read(self: @&Model, buf: [u8]) -> Result<Option<i64>, RunError>
         Err(_) => Err(steven_err("steven's output could not be read"))
 
 # Read whatever stderr has queued into the tail, so a full pipe cannot
-# stall steven. A missing or closed stderr is the same as an empty one: the
-# next stdout read is what reports that steven is gone.
-pub fn model_drain(self: @&Model)
+# stall steven, and give what was read. A missing or closed stderr is the
+# same as an empty one: the next stdout read is what reports that steven
+# is gone.
+pub fn model_drain(self: @&Model) -> String
+    var said: String = string_new()
     var buf: [1024]u8
     loop
         match read_timeout(@self.err_child, @buf, 0)
@@ -341,11 +374,14 @@ pub fn model_drain(self: @&Model)
                 match got
                     TimedRead.Read(n) =>
                         if n == 0
-                            return
+                            return said
                         let all: [u8] = @buf
-                        self.tail.push(all[0..n])
-                    TimedRead.TimedOut => return
-            Err(_) => return
+                        let read: [u8] = all[0..n]
+                        self.tail.push(read)
+                        for b in read
+                            said.push(b)
+                    TimedRead.TimedOut => return said
+            Err(_) => return said
 
 # True once steven has exited. Its status is kept for the report.
 pub fn model_exited(self: @&Model) -> bool
@@ -371,7 +407,7 @@ fn exited_in_grace(self: @&Model) -> bool
 pub fn model_report(self: @&Model) -> String
     if not exited_in_grace(self)
         self.child.stop_group()
-    model_drain(self)
+    let _last: String = model_drain(self)
     exit_report(self.status, @self.tail)
 
 # The child's environment: this process's, filtered by `child_env_of`.
