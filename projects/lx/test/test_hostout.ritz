@@ -1,0 +1,95 @@
+# Host calls made with lxk's kernel lock dropped, and a stop asked for while
+# a vCPU is out in one.
+
+import ritzlib.option { Option }
+
+import lib.hostout { lock_hold, LockHold, OutCall }
+import lib.layout { NATIVE_CLOSE, NATIVE_FILE_START, NATIVE_FSYNC, NATIVE_READ, NATIVE_READ_NOW }
+
+const SIGSTOP: i64 = 19
+const SIGTSTP: i64 = 20
+
+# True when lxk drops its kernel lock around host call `nr`.
+fn drops(nr: i64, concurrent: bool) -> bool
+    match lock_hold(nr, concurrent)
+        LockHold.Dropped => true
+        LockHold.Held => false
+
+[[test]]
+fn test_lock_hold_drops_for_the_calls_that_wait_on_the_disk_pool() -> i32
+    assert drops(NATIVE_FILE_START, true), "a file start hands the CPU to the disk pool"
+    assert drops(NATIVE_READ_NOW, true), "a file call's result"
+    assert drops(NATIVE_CLOSE, true), "a file call's fd, closed on the boot CPU behind the pool"
+    0
+
+[[test]]
+fn test_lock_hold_keeps_the_lock_while_the_vcpus_take_turns() -> i32
+    assert not drops(NATIVE_FILE_START, false), "nothing else runs meanwhile"
+    assert not drops(NATIVE_READ_NOW, false), "nothing else runs meanwhile"
+    assert not drops(NATIVE_CLOSE, false), "nothing else runs meanwhile"
+    0
+
+[[test]]
+fn test_lock_hold_keeps_the_lock_through_every_other_call() -> i32
+    assert not drops(NATIVE_READ, true), "a read in place"
+    assert not drops(NATIVE_FSYNC, true), "a sync in place"
+    0
+
+[[test]]
+fn test_out_call_defers_a_stop_of_the_task_out_until_its_call_ends() -> i32
+    var cpu: OutCall = OutCall.none()
+    cpu.go_out(3)
+    assert cpu.defers_stop(3, SIGSTOP), "the task out keeps running its call"
+    cpu.come_back()
+    match cpu.take_stop(3)
+        Some(sig) => assert sig == SIGSTOP, "the stop asked for"
+        None => assert false, "the stop waits for the call's end"
+    assert cpu.take_stop(3).is_none(), "taken once"
+    0
+
+[[test]]
+fn test_out_call_leaves_a_stop_of_any_other_task_to_the_caller() -> i32
+    var cpu: OutCall = OutCall.none()
+    assert not cpu.defers_stop(3, SIGSTOP), "a vCPU in ring 3 or under the lock"
+    cpu.go_out(3)
+    assert not cpu.defers_stop(4, SIGSTOP), "another task"
+    cpu.come_back()
+    assert not cpu.defers_stop(3, SIGSTOP), "back under the lock"
+    assert cpu.take_stop(3).is_none(), "nothing deferred"
+    0
+
+[[test]]
+fn test_out_call_a_continue_cancels_the_deferred_stop() -> i32
+    var cpu: OutCall = OutCall.none()
+    cpu.go_out(3)
+    assert cpu.defers_stop(3, SIGTSTP), "deferred"
+    cpu.cancel_stop(4)
+    assert cpu.take_stop(3).is_some(), "another task's continue"
+    assert cpu.defers_stop(3, SIGTSTP), "deferred again"
+    cpu.cancel_stop(3)
+    cpu.come_back()
+    assert cpu.take_stop(3).is_none(), "continued before its call ended"
+    0
+
+[[test]]
+fn test_out_call_keeps_a_deferred_stop_across_the_next_call_out() -> i32
+    var cpu: OutCall = OutCall.none()
+    cpu.go_out(3)
+    assert cpu.defers_stop(3, SIGSTOP), "deferred"
+    cpu.come_back()
+    cpu.go_out(3)
+    cpu.come_back()
+    match cpu.take_stop(3)
+        Some(sig) => assert sig == SIGSTOP, "the first stop"
+        None => assert false, "a transfer's next run keeps it"
+    0
+
+[[test]]
+fn test_out_call_never_gives_a_stop_to_another_task() -> i32
+    var cpu: OutCall = OutCall.none()
+    cpu.go_out(3)
+    assert cpu.defers_stop(3, SIGSTOP), "deferred"
+    cpu.come_back()
+    assert cpu.take_stop(5).is_none(), "the next task on the vCPU"
+    assert cpu.take_stop(3).is_none(), "dropped by the look"
+    0

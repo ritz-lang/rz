@@ -209,38 +209,39 @@ def _player(*paths: str) -> Check:
                         + in_order(log, [re.escape(f"jamz: played {p}") for p in paths]))
 
 
-# l4test disk's calling loop, a host call a turn, beside each kind of disk
-# call: late percent in slices with the io thread working and, its control,
-# in slices with it idle, at the same load.
-_CALLING = re.compile(r"l4: beside (\w+) calling late (\d+)% with I/O, (\d+)% without, limit (\d+)%")
+# l4test disk's loops beside each kind of disk call, the computing loop and
+# the calling loop (a host call a turn): late percent in slices with the io
+# thread working and, its control, in slices with it idle, at the same load.
+_BESIDE = re.compile(r"l4: beside (\w+) (computing|calling) late (\d+)% with I/O, (\d+)% without, limit (\d+)%")
 
 
-def beside_calling(log: Sequence[str]) -> list[str | Inconclusive]:
-    """The calling loop beside each disk call: late with I/O and on time
-    without is the disk call holding the guest's other threads, a problem.
-    Late without I/O too is the host's load, which the control cannot tell
-    from the disk's, so INCONCLUSIVE with both numbers. l4test judges its
-    computing loop itself, strictly."""
+def beside_loops(log: Sequence[str]) -> list[str | Inconclusive]:
+    """Each loop beside each disk call: late with I/O and on time without is
+    the disk call holding the guest's other threads, a problem. Late without
+    I/O too is the host's load, which the control cannot tell from the
+    disk's, so INCONCLUSIVE with both numbers."""
     found: list[str | Inconclusive] = []
-    for m in filter(None, map(_CALLING.fullmatch, log)):
-        kind, with_io, without, limit = m[1], int(m[2]), int(m[3]), int(m[4])
+    for m in filter(None, map(_BESIDE.fullmatch, log)):
+        kind, loop, with_io, without, limit = m[1], m[2], int(m[3]), int(m[4]), int(m[5])
         if with_io <= limit:
             continue
         if without <= limit:
-            found.append(f"the calling loop beside {kind} was late {with_io}% of its time with I/O "
+            found.append(f"the {loop} loop beside {kind} was late {with_io}% of its time with I/O "
                          f"and {without}% without, over {limit}%")
         else:
-            found.append(Inconclusive(f"the calling loop beside {kind}",
+            found.append(Inconclusive(f"the {loop} loop beside {kind}",
                                       f"late {with_io}% with I/O and {without}% without, over {limit}% "
                                       "both ways, so the host was too slow to judge it"))
     return found
 
 
 def _lx_disk(log: list[str]) -> list[str | Inconclusive]:
-    marks = [r"l4: beside fsync late .*", r"l4: beside fsync calling late .*",
-             r"l4: beside read late .*", r"l4: beside read calling late .*",
+    marks = [r"l4: beside fsync ops .*", r"l4: beside fsync computing late .*",
+             r"l4: beside fsync calling late .*",
+             r"l4: beside read ops .*", r"l4: beside read computing late .*",
+             r"l4: beside read calling late .*",
              r"l4: disk whole", r"l4: disk ok"]
-    return [*absent(log, _LX_BAD), *in_order(log, marks), *beside_calling(log)]
+    return [*absent(log, _LX_BAD), *in_order(log, marks), *beside_loops(log)]
 
 
 _WC = r" *1 +1 +6"

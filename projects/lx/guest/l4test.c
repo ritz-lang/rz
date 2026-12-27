@@ -387,8 +387,11 @@ enum {
     CALLS = 4,                                      /* outlives_threads' threaded calls */
     SENT = 40,                                      /* blocks */
     FILL_SAID = 1024,                               /* blocks between the fill's lines */
-    SPIN_US = 2000000, LATE_MAX = 25, OPS_MIN = 40,               /* percent */
+    SPIN_US = 2000000, LATE_MAX = 25,               /* percent */
     SLICE_US = 500000,                              /* SPIN_US in four, each side */
+    /* Disk ops beside the computing loop, as a percent of those with it
+     * asleep: under it the loop starves the io thread. */
+    OPS_SHARE = 33,
     /* The disk makes 50 transfers a second and a sync or a read takes two or
      * more, 40 ms. The CPU a read costs the host, checking 128 KiB under
      * emulation, is a gap too, of about 10 ms: not one this counts. */
@@ -498,10 +501,38 @@ static long late_us(int host_calls, long us, long *ran) {
     return late;
 }
 
-/* The computing loop's late percent of SPIN_US, the io thread working. */
-static long computing_late(void) {
-    long ran, late = late_us(0, SPIN_US, &ran);
-    return late * 100 / ran;
+/* What the computing loop's slices found: its late percent with the io
+ * thread working and, its control at the same load, with it idle; and the
+ * disk ops the io thread finished beside it and, with the loop asleep, alone. */
+struct computing {
+    long with_io, without, ops_beside, ops_alone;
+};
+
+/* The computing loop and the io thread, SLICE_US turns about through three:
+ * both, the loop alone (the io thread idle), the io thread alone (the loop
+ * asleep). SPIN_US of each. */
+static struct computing computing_late(void) {
+    enum { BOTH, LOOP, DISK, TURNS };
+    long late[TURNS] = {0}, ran[TURNS] = {0}, ops[TURNS] = {0};
+    for (long i = 0; i < TURNS * SPIN_US / SLICE_US; i++) {
+        int turn = i % TURNS;
+        disk_set_paused(turn == LOOP);
+        long ops_from = __atomic_load_n(&disk_ops, __ATOMIC_ACQUIRE);
+        if (turn == DISK) {
+            struct timespec nap = {0, SLICE_US * 1000L};
+            nanosleep(&nap, 0);
+        } else {
+            long slice;
+            late[turn] += late_us(0, SLICE_US, &slice);
+            ran[turn] += slice;
+        }
+        ops[turn] += __atomic_load_n(&disk_ops, __ATOMIC_ACQUIRE) - ops_from;
+    }
+    disk_set_paused(0);
+    return (struct computing){
+        .with_io = late[BOTH] * 100 / ran[BOTH], .without = late[LOOP] * 100 / ran[LOOP],
+        .ops_beside = ops[BOTH], .ops_alone = ops[DISK],
+    };
 }
 
 /* The calling loop's late percent with the io thread working and, its
@@ -524,35 +555,35 @@ static int calling_late(long *with_io, long *without) {
     return 0;
 }
 
-/* The guest's other threads beside `io`'s disk calls: the computing loop
- * is judged here, strictly; the calling loop by the host, from its line. */
+/* The guest's other threads beside `io`'s disk calls. The host judges both
+ * loops' lateness, each against its control, from their lines; here, that
+ * the computing loop left the io thread its share of the disk. */
 static int runs_beside(const char *name, void *(*io)(void *)) {
     pthread_t th;
     disk_stop = 0;
     disk_ops = 0;
     disk_pause = disk_idle = 0;
-    struct timespec from;
-    clock_gettime(CLOCK_MONOTONIC, &from);
     start(&th, io, 0);
-    long computing = computing_late(), with_io = 0, without = 0;
+    struct computing computing = computing_late();
+    long with_io = 0, without = 0;
     int called = calling_late(&with_io, &without);
     __atomic_store_n(&disk_stop, 1, __ATOMIC_RELEASE);
     disk_set_paused(0);
     if (pthread_join(th, 0) || called) return 81;
-    long ms = elapsed_us(&from) / 1000;
-    printf("l4: beside %s late %ld%% computing, %ld ops in %ld ms\n", name, computing, disk_ops, ms);
+    printf("l4: beside %s ops %ld beside the loop, %ld with it asleep, limit %d%%\n", name,
+           computing.ops_beside, computing.ops_alone, OPS_SHARE);
+    printf("l4: beside %s computing late %ld%% with I/O, %ld%% without, limit %d%%\n", name,
+           computing.with_io, computing.without, LATE_MAX);
     printf("l4: beside %s calling late %ld%% with I/O, %ld%% without, limit %d%%\n", name, with_io, without, LATE_MAX);
     if (disk_failed) {
         printf("l4: %s failed at step %d\n", name, disk_failed);
         return 81;
     }
-    if (!disk_ops) {
-        printf("l4: %s: no op finished in %ld ms\n", name, ms);
+    if (!computing.ops_alone) {
+        printf("l4: %s: no op finished in %ld ms with the loop asleep\n", name, (long)SPIN_US / 1000);
         return 81;
     }
-    /* The disk has time for 64 reads or 96 syncs while the io thread works. */
-    if (disk_ops < OPS_MIN) return 82;
-    return computing > LATE_MAX ? 82 : 0;
+    return computing.ops_beside * 100 < OPS_SHARE * computing.ops_alone ? 82 : 0;
 }
 
 static int shared_fd;

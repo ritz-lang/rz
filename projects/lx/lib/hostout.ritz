@@ -1,0 +1,82 @@
+# hostout: the host calls lxk makes with its kernel lock dropped, and what a
+# sibling vCPU may do meanwhile to the task whose call is out.
+#
+# A file start hands the host's CPU to its disk pool before it answers, so
+# its vCPU can stay out of the guest for as long as the pool works. Held
+# through it, the kernel lock would make every other vCPU's syscall, a clock
+# read included, wait behind the disk. The task stays Running on its vCPU
+# while its call is out: to the other vCPUs it is a task in ring 3 there,
+# which they may doom but whose kind they leave alone. A stop is the one
+# change made to such a task's kind, so it waits for the call's end, as
+# Linux's stop waits for the return to user.
+
+import ritzlib.option { Option }
+
+import lib.layout { NATIVE_CLOSE, NATIVE_FILE_START, NATIVE_READ_NOW }
+
+# How lxk holds its kernel lock through a host call.
+pub enum LockHold
+    Held                # through the call
+    Dropped             # around it: the call may wait on the host's disk pool
+
+# The hold for host call `nr` made for a file call. A file start and its
+# result wait on the pool, and a close of the call's fd goes to the host's
+# boot CPU, where the pool runs. While the vCPUs take turns nothing else
+# runs meanwhile, so the lock is held through every call.
+pub fn lock_hold(nr: i64, concurrent: bool) -> LockHold
+    if not concurrent
+        return LockHold.Held
+    if nr == NATIVE_FILE_START or nr == NATIVE_READ_NOW or nr == NATIVE_CLOSE
+        return LockHold.Dropped
+    LockHold.Held
+
+# One vCPU's host call made with the lock dropped, and the stop asked for
+# while it was out. Read and written under the kernel lock only.
+pub struct OutCall
+    task: Option<i64>       # the task slot whose call is out; None under the lock or in ring 3
+    stop: Option<Stop>      # the stop that task takes at its call's end
+
+# A stop of task `slot` by signal `sig`.
+struct Stop
+    slot: i64
+    sig: i64
+
+impl OutCall
+    pub fn none() -> OutCall
+        OutCall { task: None, stop: None }
+
+    # Task `slot`'s call goes out. A stop deferred by an earlier call of the
+    # same syscall stays.
+    pub fn go_out(self: @&OutCall, slot: i64)
+        self.task = Some(slot)
+
+    pub fn come_back(self: @&OutCall)
+        self.task = None
+
+    # True when task `slot` has a call out here: its stop by `sig` waits for
+    # the call's end. False leaves the stop to the caller, made at once.
+    pub fn defers_stop(self: @&OutCall, slot: i64, sig: i64) -> bool
+        if not self.is_out(slot)
+            return false
+        self.stop = Some(Stop { slot: slot, sig: sig })
+        true
+
+    # A continue of task `slot` drops the stop its call out deferred.
+    pub fn cancel_stop(self: @&OutCall, slot: i64)
+        if self.is_out(slot)
+            self.stop = None
+
+    # The signal of task `slot`'s deferred stop, for it to take now that its
+    # call has ended. Any stop deferred here is dropped by the look, so one
+    # meant for another task never reaches the task asking.
+    pub fn take_stop(self: @&OutCall, slot: i64) -> Option<i64>
+        let stop: Option<Stop> = self.stop
+        self.stop = None
+        match stop
+            Some(held) => if held.slot == slot then Some(held.sig) else None
+            None => None
+
+    fn is_out(self: @OutCall, slot: i64) -> bool
+        match self.task
+            Some(out) => out == slot
+            None => false
