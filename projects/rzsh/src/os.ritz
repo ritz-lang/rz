@@ -22,7 +22,8 @@ import ritzlib.tty { Stdout }
 import ritzlib.termsession { TermOut, TermState, term_out, term_state_raw }
 import parse { Envp, envp_ptr }
 import shebang {
-    Runner, ScriptRunner, bad_interpreter_message, binary_message, read_head, runner_of,
+    Runner, ScriptRunner, bad_interpreter_message, binary_message, is_program_file, read_head,
+    runner_of, starts_as_program,
 }
 import ritzlib.errno { errno_from_raw }
 import rawio { out_str, err_str, in_read }
@@ -431,7 +432,10 @@ fn launch_foreign(
         Ok(pid) => Ok(pid)
         Err(_) => Err(PathError.NoLauncher)
 
-# The spawn_io call a resolved `path` makes.
+# The spawn_io call a resolved `path` makes. Only an ELF goes to the kernel
+# (a foreign one comes back NOT_NATIVE, for LX_LAUNCHER); anything else is
+# a script, which the kernel would try to load and log. NotHere for a file
+# that can't be read, so the search goes on.
 [[target_os = "harland"]]
 fn spawn_io_path(
     path: StrView, args: Span<StrView>, entries: [StrView],
@@ -440,14 +444,22 @@ fn spawn_io_path(
     var absolute: String = match path_absolute(path)
         Ok(resolved) => resolved
         Err(_) => return Err(PathError.NotHere)
-    match spawn_configured(absolute.as_view(), args, entries, stdin_fd, stdout_fd, stderr_fd)
+    let resolved: StrView = absolute.as_view()
+    let read: String = match read_head(resolved)
+        Ok(bytes) => bytes
+        Err(_) => return Err(PathError.NotHere)
+    let head: StrView = read.as_view()
+    if not starts_as_program(head)
+        return launch_script(resolved, head, args, entries, stdin_fd, stdout_fd, stderr_fd)
+    match spawn_configured(resolved, args, entries, stdin_fd, stdout_fd, stderr_fd)
         Ok(pid) => Ok(pid)
         Err(e) =>
-            let resolved: StrView = absolute.as_view()
             if e.code() == NOT_NATIVE
                 return launch_foreign(resolved, args, entries, stdin_fd, stdout_fd, stderr_fd)
             match e
-                NoExec => launch_script(resolved, args, entries, stdin_fd, stdout_fd, stderr_fd)
+                # An ELF the kernel won't load, named a binary.
+                NoExec =>
+                    launch_script(resolved, head, args, entries, stdin_fd, stdout_fd, stderr_fd)
                 _ => Err(PathError.NotHere)
 
 # What runs a script on Harland, whose kernel starts only programs.
@@ -456,19 +468,16 @@ const RZSH_PROGRAM: StrView = "/bin/rzsh"
 [[target_os = "harland"]]
 const RZSH_NAME: StrView = "rzsh"
 
-# The file at `path` the kernel refused as no program (ENOEXEC), as a
-# script: RZSH_PROGRAM runs rzsh's, its `#!` program any other, given the
-# path and the arguments after args[0]. NotHere for a file that can't be read, so the search goes
-# on; Refused, named, for a binary or a `#!` program that won't start.
+# The file at `path`, whose first bytes are `head`, as a script:
+# RZSH_PROGRAM runs rzsh's, its `#!` program any other, given the path and
+# the arguments after args[0]. Refused, named, for a binary, or a `#!`
+# program that is no ELF (missing, or itself a script) or won't start.
 [[target_os = "harland"]]
 fn launch_script(
-    path: StrView, args: Span<StrView>, entries: [StrView],
+    path: StrView, head: StrView, args: Span<StrView>, entries: [StrView],
     stdin_fd: i32, stdout_fd: i32, stderr_fd: i32
 ) -> Result<i32, PathError>
-    let head: String = match read_head(path)
-        Ok(read) => read
-        Err(_) => return Err(PathError.NotHere)
-    let runner: Runner = match runner_of(head.as_view())
+    let runner: Runner = match runner_of(head)
         Some(found) => found
         None =>
             err_str(binary_message(path).as_view())
@@ -476,6 +485,9 @@ fn launch_script(
     let program: StrView = match runner
         Rzsh => RZSH_PROGRAM
         Program(named, _) => named
+    if not is_program_file(program)
+        err_str(bad_interpreter_message(path, program).as_view())
+        return Err(PathError.Refused)
     let words: Vec<StrView> = runner.words(RZSH_NAME, path, args.from(1))
     match spawn_configured(program, span_from_vec(@words), entries, stdin_fd, stdout_fd, stderr_fd)
         Ok(pid) => Ok(pid)

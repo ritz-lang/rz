@@ -186,6 +186,12 @@ def marker_name(marker) -> str:
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 
+# rzsh's bad_interpreter_message for /tmp/nested.sh, whose `#!` names the
+# script /tmp/args.sh.
+NESTED_REFUSAL = ("rzsh: /tmp/nested.sh: no interpreter /tmp/args.sh on this system"
+                  " (a script with no #! line, or #!/bin/rzsh, runs in rzsh)")
+
+
 def _listing(lines: list[str]) -> list[str]:
     # Non-empty lines only, with the console's colour escapes removed: ls
     # colours when its stdout is a terminal, and the serial console is one.
@@ -443,7 +449,13 @@ SESSION = [
      lambda ls: _listing(ls) == ["2 room-1", "two words"]),
     ("/tmp/args.sh room-1 'two words'", "the script runs by its name, with both arguments",
      lambda ls: _listing(ls) == ["2 room-1", "two words"]),
-    ("rm /tmp/src.env /tmp/args.sh", "rm removes the env file and the script", _no_error("rm:")),
+    # A `#!` program that is itself a script is refused by name, 126, before
+    # the kernel is asked to load it (and would log the failed ELF load).
+    ("echo '#!/tmp/args.sh' > /tmp/nested.sh ; /tmp/nested.sh ; echo nested=$?",
+     "a script whose #! program is a script is refused by name",
+     lambda ls: _listing(ls) == [NESTED_REFUSAL, "nested=126"]),
+    ("rm /tmp/src.env /tmp/args.sh /tmp/nested.sh", "rm removes the env file and the scripts",
+     _no_error("rm:")),
     # The staged coreutils do real work on the guest, not just appear in
     # /bin: sort ranks redirected input, cp copies it, and rm
     # removes the copy.

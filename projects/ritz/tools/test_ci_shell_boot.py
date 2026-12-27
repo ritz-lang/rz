@@ -32,7 +32,6 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -277,6 +276,10 @@ REPLIES = {
     "rzsh /tmp/args.sh room-1 'two words'": "2 room-1\ntwo words\n",
     # The same script run by its name: its `#!/bin/rzsh` line picks rzsh.
     "/tmp/args.sh room-1 'two words'": "2 room-1\ntwo words\n",
+    # A script whose `#!` program is itself a script: refused by name, 126.
+    "echo '#!/tmp/args.sh' > /tmp/nested.sh ; /tmp/nested.sh ; echo nested=$?": (
+        "rzsh: /tmp/nested.sh: no interpreter /tmp/args.sh on this system"
+        " (a script with no #! line, or #!/bin/rzsh, runs in rzsh)\nnested=126\n"),
     "cat /tmp/sortb": "b\n",
     "sort /tmp/sorta /tmp/sortb": "a\nb\n",
     "cat /tmp/sorted": "a\n",

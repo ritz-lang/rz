@@ -8272,6 +8272,7 @@ shared object or PIE.
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `elf_defined_symbols` | `fn(image: [u8]) -> Vec<StrView>` | The defined global and weak names, as an `ar` index lists them; empty for an image `ElfReader.open` refuses |
+| `elf_starts_with_magic` | `fn(bytes: [u8]) -> bool` | True when `bytes` start with `\x7fELF`: meant as an ELF file, which only `ElfReader.open` says is sound |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
