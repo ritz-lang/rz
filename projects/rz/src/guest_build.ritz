@@ -26,7 +26,10 @@
 # The plan is data (plan_build), so a host test pins every argv. Each step
 # names the file it writes, the files it reads and the steps that make them:
 # a compile reads its module's import closure, so an edit recompiles the
-# modules that import the edited file, transitively, and no others.
+# modules that import the edited file, transitively, and no others. An edit
+# is a change of content: the files of an image all have one time, so a newer
+# image's library is no newer than the objects built from the last one's.
+# Beside each output is a record of what its step read (RECORD_SUFFIX).
 # Plan.stale_steps says which steps must run; Plan.run starts those with
 # this process's stdio, `jobs` at a time, each once the steps it follows
 # have finished, then writes each archive a rebuilt object is part of,
@@ -48,17 +51,20 @@
 import ritzlib.command { Child, Command, command, wait_any }
 import ritzlib.errno { Errno }
 import ritzlib.fmt
-import ritzlib.fs { is_dir, mkdir_all, path_basename, path_join, stat, unlink }
+import ritzlib.fs {
+    discard_file, is_dir, mkdir_all, path_basename, path_join, read_file, stat, unlink, write_file,
+}
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get_or }
 import ritzlib.path { path_below }
 import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_hex }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, contains_text, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { Duration }
-import lib.cache { ArtifactStore, file_sha256 }
+import lib.cache { ArtifactStore }
 import lib.cache_key { SourceDigests }
 import lib.manifest { Manifest }
 import lib.manifest_sources { discover_sources, resolve_entry_point }
@@ -68,6 +74,7 @@ import src.archive { ArchiveError, write_archive }
 import src.guest_progress { HOST_BIN, Progress }
 import src.deps { Dependencies, DepsError, dependency_order, import_namespaces }
 import src.imports { ImportGraph, ImportSearch }
+import src.file_digests { FileDigests }
 import src.gc_sections { GC_SECTIONS_FLAG, SECTION_FLAGS }
 import src.opt_level { OptLevelError, harland_opt_level, opt_level_flag }
 import src.system_libs { LibraryError, SystemLibraries }
@@ -89,6 +96,11 @@ const PRIVATE_FLAG: StrView = "--private"
 const DEFAULT_SOURCES: StrView = "src"
 # The profile whose opt-level is at least a Harland program's.
 const RELEASE_PROFILE: StrView = "release"
+# `<output><suffix>` holds Plan.input_digests' digest for the step that wrote
+# `<output>`.
+const RECORD_SUFFIX: StrView = ".inputs"
+# What stands in that digest for a file that cannot be read.
+const UNREADABLE: StrView = "-"
 
 # Where the tools and the link inputs a guest build runs are.
 pub struct Toolchain
@@ -122,13 +134,37 @@ pub struct Step
     label: String           # what it makes, for the progress line
     argv: Vec<String>
     output: String          # the file it writes
-    inputs: Vec<String>     # the files it reads: a newer one makes `output` stale
+    inputs: Vec<String>     # the files it reads: a changed one makes `output` stale
     after: Vec<i64>         # the steps that make its inputs, by index
 
 impl Step
     # The program this step runs.
     pub fn program(self: @Step) -> StrView
         string_at(@self.argv, 0)
+
+    # Where the record of what this step read is.
+    fn record_path(self: @Step) -> String
+        var path: String = string_from(self.output.as_view())
+        path.push_str(RECORD_SUFFIX)
+        path
+
+    # Record that `output` was made from inputs whose digest is `digest`. A
+    # record that is not written only costs running the step again.
+    pub fn record(self: @Step, digest: StrView)
+        match write_file(self.record_path().as_view(), digest)
+            Ok(_) => pass
+            Err(_) => pass
+
+    # Drop the record: `output` is about to be replaced, and a build cut
+    # short must leave it stale.
+    fn forget_record(self: @Step)
+        discard_file(self.record_path().as_view())
+
+    # True when `output`'s record says it was made from inputs of `digest`.
+    fn recorded(self: @Step, digest: StrView) -> bool
+        match read_file(self.record_path().as_view())
+            Ok(made_from) => made_from.eq(digest)
+            Err(_) => false
 
 # One archive the build writes after its steps: `lib<name>.a` and the
 # object files, in the order they were compiled.
@@ -588,17 +624,14 @@ fn plan_module(plan: @&Plan, graph: @&ImportGraph, source: StrView, stem: StrVie
 # keyed on the compiler's and the assembler's bytes, the plan's assemble
 # flags, the guest target and the names the plan's import search path gives
 # the sources, so a debug and a release object never share a key. None when
-# either tool cannot be read; then every module compiles.
-pub fn guest_object_cache(tools: @Toolchain, plan: @Plan,
-                          store: ArtifactStore) -> Option<ObjectCache>
-    let compiler: String = match file_sha256(tools.compiler.as_view())
-        Ok(d) => d
-        Err(_) => return None
-    let assembler: String = match file_sha256(tools.assembler.as_view())
-        Ok(d) => d
-        Err(_) => return None
+# either tool cannot be read; then every module compiles. The tools are read
+# through `files`, the memo to run the plan with.
+pub fn guest_object_cache(tools: @Toolchain, plan: @Plan, store: ArtifactStore,
+                          files: @&FileDigests) -> Option<ObjectCache>
+    let compiler: StrView = files.of(tools.compiler.as_view())?
+    let assembler: StrView = files.of(tools.assembler.as_view())?
     var producer: String = string_from("rllvm:")
-    producer.push_str(assembler.as_view())
+    producer.push_str(assembler)
     var flags: Vec<StrView> = vec_new<StrView>()
     for i in 0..plan.assemble_flags.len
         flags.push(plan.assemble_flags[i].as_view())
@@ -609,7 +642,7 @@ pub fn guest_object_cache(tools: @Toolchain, plan: @Plan,
     var search_path: String = string_new()
     format_into(@&search_path, "{plan_path}:{inherited}")
     var cache: ObjectCache = ObjectCache.new(store, path_basename(tools.compiler.as_view()),
-                                             compiler.as_view(), GUEST_TRIPLE,
+                                             compiler, GUEST_TRIPLE,
                                              producer.as_view(), span_from_vec<StrView>(@flags),
                                              search_path.as_view())
     cache.use_interfaces(tools.compiler.as_view())
@@ -767,26 +800,57 @@ impl Plan
                 return Some(i)
         None
 
-    # Which steps must run, one bool per step: a step is stale when its
-    # output is missing, an input is newer than it, or a step it runs after
-    # is stale. An input that does not exist is not judged: running the
-    # step that reads it reports it.
-    pub fn stale_steps(self: @Plan) -> Vec<bool>
-        var served: Vec<bool> = vec_new<bool>()
-        for _ in 0..self.steps.len
-            served.push(false)
-        self.stale_besides(@served)
+    # The digest of what each step reads that no step of the plan makes: the
+    # path and content of each source, tool and link input, read through
+    # `files`.
+    pub fn input_digests(self: @Plan, files: @&FileDigests) -> Vec<String>
+        var digests: Vec<String> = vec_new<String>()
+        var listing: String = string_new()
+        for i in 0..self.steps.len
+            let step: @Step = @self.steps[i]
+            listing.clear()
+            for j in 0..step.inputs.len
+                let path: StrView = step.inputs[j].as_view()
+                if not self.follows_maker_of(step, path)
+                    let digest: StrView = files.of(path).unwrap_or(UNREADABLE)
+                    format_into(@&listing, "{digest} {path}\n")
+            digests.push(sha256_hex(listing.as_view()))
+        digests
 
-    # stale_steps, with each step `served` marks current: its output came
-    # from the store.
-    fn stale_besides(self: @Plan, served: @Vec<bool>) -> Vec<bool>
+    # True when a step that `step` runs after makes `path`.
+    fn follows_maker_of(self: @Plan, step: @Step, path: StrView) -> bool
+        for k in step.after
+            if self.steps[k].output.eq(path)
+                return true
+        false
+
+    # Which steps must run, one bool per step: a step is stale when its
+    # output is missing, was not made from the inputs there are now, is older
+    # than an input another step made, or follows a step that is stale.
+    pub fn stale_steps(self: @Plan) -> Vec<bool>
+        var files: FileDigests = FileDigests.new()
+        let digests: Vec<String> = self.input_digests(@&files)
+        let none: Vec<bool> = self.no_steps()
+        self.stale_besides(@digests, @none)
+
+    # One false per step.
+    fn no_steps(self: @Plan) -> Vec<bool>
+        var none: Vec<bool> = vec_new<bool>()
+        for _ in 0..self.steps.len
+            none.push(false)
+        none
+
+    # stale_steps for inputs of `digests`, with each step `served` marks
+    # current: its output came from the store.
+    fn stale_besides(self: @Plan, digests: @Vec<String>, served: @Vec<bool>) -> Vec<bool>
         var stale: Vec<bool> = vec_new<bool>()
         for i in 0..self.steps.len
-            stale.push(not served[i] and self.step_is_stale(i, @stale))
+            stale.push(not served[i] and self.step_is_stale(i, digests[i].as_view(), @stale))
         stale
 
-    # Step `i`'s staleness, given each earlier step's in `stale`.
-    fn step_is_stale(self: @Plan, i: i64, stale: @Vec<bool>) -> bool
+    # Step `i`'s staleness for inputs of `digest`, given each earlier step's
+    # in `stale`.
+    fn step_is_stale(self: @Plan, i: i64, digest: StrView, stale: @Vec<bool>) -> bool
         let step: @Step = @self.steps[i]
         let written: i64 = match modified(step.output.as_view())
             Some(t) => t
@@ -794,13 +858,12 @@ impl Plan
         for k in step.after
             if k < i and stale[k]
                 return true
-        for j in 0..step.inputs.len
-            match modified(step.inputs[j].as_view())
+            match modified(self.steps[k].output.as_view())
                 Some(t) =>
                     if t > written
                         return true
                 None => pass
-        false
+        not step.recorded(digest)
 
     # Make the output directory, then run each stale step with this
     # process's stdin, stdout and stderr, at most `jobs` at once, each after
@@ -812,33 +875,41 @@ impl Plan
     # made, and an up-to-date line for each one that was current.
     pub fn run(self: @Plan, jobs: i64, progress: @&Progress) -> Result<RunReport, RunError>
         let none: Option<ObjectCache> = None
-        self.execute(jobs, @none, progress)
+        var files: FileDigests = FileDigests.new()
+        self.execute(jobs, @none, @&files, progress)
 
     # run, with each stale module's object copied from `cache` when it holds
-    # one, and each object assembled stored in it.
-    pub fn run_through(self: @Plan, jobs: i64, cache: ObjectCache,
+    # one, and each object assembled stored in it. `files` holds what of the
+    # plan's inputs was read already, for `cache`.
+    pub fn run_through(self: @Plan, jobs: i64, cache: ObjectCache, files: @&FileDigests,
                        progress: @&Progress) -> Result<RunReport, RunError>
         let some: Option<ObjectCache> = Some(cache)
-        self.execute(jobs, @some, progress)
+        self.execute(jobs, @some, files, progress)
 
-    fn execute(self: @Plan, jobs: i64, cache: @Option<ObjectCache>,
+    fn execute(self: @Plan, jobs: i64, cache: @Option<ObjectCache>, files: @&FileDigests,
                progress: @&Progress) -> Result<RunReport, RunError>
         match mkdir_all(self.out_dir.as_view())
             Ok(_) => pass
             Err(e) => return Err(RunError.CreateFailed(self.out_dir.as_view(), e))
-        var served: Vec<bool> = vec_new<bool>()
-        for _ in 0..self.steps.len
-            served.push(false)
+        # Read before any step starts, so that an edit made while one runs
+        # is a change to the next build.
+        let digests: Vec<String> = self.input_digests(files)
+        var served: Vec<bool> = self.no_steps()
+        let outdated: Vec<bool> = self.stale_besides(@digests, @served)
         var keyed: Vec<Option<Keyed>> = vec_new<Option<Keyed>>()
         var cached: i64 = 0
         match cache
-            Some(c) => cached = self.serve_from(@c, @&served, @&keyed)
+            Some(c) => cached = self.serve_from(@c, @outdated, @&served, @&keyed)
             None => pass
         if cached > 0
             print("  ♻ {cached} of {self.modules.len} module object(s) from the shared cache\n")
-        let stale: Vec<bool> = self.stale_besides(@served)
+        var stale: Vec<bool> = outdated
+        if cached > 0
+            stale = self.stale_besides(@digests, @served)
         var states: Vec<StepState> = vec_new<StepState>()
         for i in 0..stale.len
+            if stale[i]
+                self.steps[i].forget_record()
             states.push(if stale[i] then StepState.Waiting else StepState.Done)
         var running: Vec<Running> = vec_new<Running>()
         var failure: Option<RunError> = None
@@ -852,7 +923,9 @@ impl Plan
             let finished: Finished = reap_one(@&running)
             states.set(finished.step, StepState.Done)
             match self.check_exit(@finished)
-                Ok(_) => self.made(finished.step, progress)
+                Ok(_) =>
+                    self.steps[finished.step].record(digests[finished.step].as_view())
+                    self.made(finished.step, progress)
                 Err(e) =>
                     if failure.is_none()
                         failure = Some(e)
@@ -888,20 +961,22 @@ impl Plan
             progress.done(archive_target(file), path)
         Ok(RunReport { ran: stale, archives_written: written, cached: cached })
 
-    # Copy each stale module's object from `cache` when it holds one,
+    # Copy each `outdated` module's object from `cache` when it holds one,
     # marking its compile and assemble `served`. `keyed` gets each module's
     # key, or None for one served, current or unkeyed. Returns how many
-    # objects were copied.
-    fn serve_from(self: @Plan, cache: @ObjectCache, served: @&Vec<bool>,
-                  keyed: @&Vec<Option<Keyed>>) -> i64
-        let fresh: Vec<bool> = self.stale_steps()
+    # objects were copied. One copied has no record from then on: the `.ll`
+    # beside it is an earlier source's, or missing.
+    fn serve_from(self: @Plan, cache: @ObjectCache, outdated: @Vec<bool>,
+                  served: @&Vec<bool>, keyed: @&Vec<Option<Keyed>>) -> i64
         var digests: SourceDigests = cache.digests()
         var copied: i64 = 0
         for i in 0..self.modules.len
             let m: @ModuleSteps = @self.modules[i]
-            if not fresh[m.assemble]
+            if not outdated[m.assemble]
                 keyed.push(None)
                 continue
+            self.steps[m.compile].forget_record()
+            self.steps[m.assemble].forget_record()
             let inputs: @Vec<String> = @self.steps[m.compile].inputs
             var closure: Vec<StrView> = vec_new<StrView>()
             for j in 1..inputs.len

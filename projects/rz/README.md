@@ -281,7 +281,9 @@ the runtime's start object and linker script in `/lib`
 (`/lib/ritz_start.o`, `/lib/linker_pie.ld`) and ritzlib's sources under
 `/share`, hard links into the monorepo the image ships at `/src/rz`; a
 `[[lib]]` builds an object per module. `build`, `test` and `clean` also take
-`--all`. The guest builds the debug profile only, so `--release` is refused.
+`--all`. A rebuild runs the steps whose inputs' content changed, whatever the
+files' times say (an image's all have one): `<output>.inputs` beside each
+output records what it was made from. The guest builds the debug profile only, so `--release` is refused.
 `clean` removes `build/`. `test` builds the package
 but cannot run its test files: ritzunit's runner needs Linux process APIs,
 so a package with tests reports a setup error (exit 3) rather than a pass.

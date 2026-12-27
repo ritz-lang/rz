@@ -9,7 +9,7 @@
 import ritzlib.fmt
 import ritzlib.fs {
     FileTime, chmod, cwd, is_dir, is_file, mkdir, mkdir_all, path_dirname, path_join, read_file,
-    remove_dir_all, set_times, write_file
+    remove_dir_all, set_times, unlink, write_file
 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -22,6 +22,7 @@ import lib.cache { ArtifactStore }
 import lib.manifest { manifest_load }
 import lib.manifest_types { Profile, string_at }
 import lib.object_cache { ObjectCache }
+import src.file_digests { FileDigests }
 import src.guest_build {
     Archive, ModuleSteps, Plan, RunError, RunReport, SkippedBin, Step, Toolchain,
     guest_object_cache, harland_toolchain, image_toolchain, plan_build, plan_one_bin, run_program,
@@ -1110,7 +1111,7 @@ fn plan_for_profile(dir: StrView, tools: @Toolchain, profile: StrView) -> Plan
     empty_plan()
 
 # Leave `plan` built: every input dated SOURCE_TIME, then every step's output
-# written and dated BUILD_TIME.
+# written, dated BUILD_TIME and recorded.
 [[test_helper]]
 fn mark_built(plan: @Plan)
     for i in 0..plan.steps.len
@@ -1122,6 +1123,10 @@ fn mark_built(plan: @Plan)
         let output: StrView = plan.steps[i].output.as_view()
         assert write_file(output, "built").is_ok(), "an output"
         date(output, BUILD_TIME)
+    var files: FileDigests = FileDigests.new()
+    let digests: Vec<String> = plan.input_digests(@&files)
+    for i in 0..plan.steps.len
+        plan.steps[i].record(digests[i].as_view())
 
 # The labels of the steps `plan` would run, comma-separated.
 fn stale_labels(plan: @Plan) -> String
@@ -1196,10 +1201,10 @@ fn test_stale_steps_after_an_edit_runs_the_modules_whose_closure_it_is_in() -> i
     let tools: Toolchain = toolchain_at(share.as_view())
     let plan: Plan = plan_for(dir.as_view(), @tools)
     mark_built(@plan)
-    date(path_join(dir.as_view(), "src/greeting.ritz").as_view(), EDIT_TIME)
+    write_file(path_join(dir.as_view(), "src/greeting.ritz").as_view(), "# edited\n")
     let edited_helper: String = stale_labels(@plan)
     mark_built(@plan)
-    date(path_join(share.as_view(), "ritzlib/strview.ritz").as_view(), EDIT_TIME)
+    write_file(path_join(share.as_view(), "ritzlib/strview.ritz").as_view(), "# edited\n")
     let edited_ritzlib: String = stale_labels(@plan)
     remove_dir_all(root.as_view())
 
@@ -1232,6 +1237,139 @@ fn test_stale_steps_reruns_what_follows_an_output_newer_than_its_reader() -> i32
 
     let want: StrView = "assemble ritzlib.span, link hello"
     assert labels.as_view().eq(want), "the .ll's reader, then the link"
+    0
+
+# The labels `plan` would run after `path` is rewritten as `text`, its time
+# still SOURCE_TIME: a file of an image, where every file has one time.
+fn labels_after_rewrite(plan: @Plan, path: StrView, text: StrView) -> String
+    write_file(path, text)
+    date(path, SOURCE_TIME)
+    stale_labels(plan)
+
+[[test]]
+fn test_stale_steps_sees_a_library_changed_under_the_same_time() -> i32
+    let root: String = fresh_root("sametime")
+    let share: String = stub_ritzlib(root.as_view())
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let tools: Toolchain = toolchain_at(share.as_view())
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    mark_built(@plan)
+    let library: String = path_join(share.as_view(), "ritzlib/strview.ritz")
+    let labels: String = labels_after_rewrite(@plan, library.as_view(), "# STRVIEW\n")
+    remove_dir_all(root.as_view())
+
+    let importers: [7]StrView = [
+        "compile src.main", "assemble src.main",
+        "compile ritzlib.strview", "assemble ritzlib.strview",
+        "compile src.greeting", "assemble src.greeting", "link hello",
+    ]
+    let want: String = joined(@importers)
+    assert labels.as_view().eq(want.as_view()), "the modules that import it, and no others"
+    0
+
+# The image's tools have its files' one time too.
+[[test]]
+fn test_stale_steps_sees_a_tool_changed_under_the_same_time() -> i32
+    let root: String = fresh_root("newtool")
+    let share: String = stub_ritzlib(root.as_view())
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let bin: String = path_join(root.as_view(), "bin")
+    let tools: Toolchain = fake_toolchain(bin.as_view(), share.as_view())
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    mark_built(@plan)
+    let new_linker: String = labels_after_rewrite(@plan, tools.linker.as_view(), "new")
+    mark_built(@plan)
+    let new_compiler: String = labels_after_rewrite(@plan, tools.compiler.as_view(), "new")
+    let every: String = every_label(@plan)
+    remove_dir_all(root.as_view())
+
+    assert new_linker.as_view().eq("link hello"), "only the link runs the linker"
+    assert new_compiler.as_view().eq(every.as_view()), "every object is the compiler's"
+    0
+
+# Every step's label, comma-separated.
+fn every_label(plan: @Plan) -> String
+    var labels: Vec<StrView> = vec_new<StrView>()
+    for i in 0..plan.steps.len
+        labels.push(plan.steps[i].label.as_view())
+    joined(span_from_vec<StrView>(@labels))
+
+[[test]]
+fn test_stale_steps_reuses_what_a_rewrite_with_the_same_text_left_current() -> i32
+    let root: String = fresh_root("touched")
+    let share: String = stub_ritzlib(root.as_view())
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let tools: Toolchain = toolchain_at(share.as_view())
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    mark_built(@plan)
+    date(path_join(share.as_view(), "ritzlib/strview.ritz").as_view(), EDIT_TIME)
+    let labels: String = stale_labels(@plan)
+    remove_dir_all(root.as_view())
+
+    assert labels.as_view().eq(""), "its content is what the objects were made from"
+    0
+
+# A build directory from before outputs were recorded may already mix two
+# images' objects.
+[[test]]
+fn test_stale_steps_runs_a_step_whose_output_has_no_record() -> i32
+    let root: String = fresh_root("norecord")
+    let share: String = stub_ritzlib(root.as_view())
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let tools: Toolchain = toolchain_at(share.as_view())
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    mark_built(@plan)
+    unlink(out(dir.as_view(), "ritzlib.span.ll.inputs").as_view())
+    let labels: String = stale_labels(@plan)
+    remove_dir_all(root.as_view())
+
+    let want: StrView = "compile ritzlib.span, assemble ritzlib.span, link hello"
+    assert labels.as_view().eq(want), "the unrecorded output's step, then what follows it"
+    0
+
+# A build killed while a step writes its output leaves the half-written file.
+[[test]]
+fn test_plan_run_drops_a_steps_record_before_starting_it() -> i32
+    let root: String = fresh_root("cutshort")
+    let d: StrView = root.as_view()
+    var plan: Plan = plan_of(d, span_empty<StrView>())
+    var script: String = string_new()
+    format_into(@&script, "[ ! -e {d}/half.ll.inputs ] && echo whole > {d}/half.ll")
+    plan.steps.push(sh_step(d, "half.ll", script.as_view(), span_empty<i64>()))
+    plan.steps[0].record("an earlier build's")
+    var progress: Progress = quiet_progress()
+    let ran = plan.run(1, @&progress)
+    let labels: String = stale_labels(@plan)
+    remove_dir_all(root.as_view())
+
+    assert ran.is_ok(), "the step finds no record beside its output"
+    assert labels.as_view().eq(""), "its record is back once it has finished"
+    0
+
+# The compiler here edits greeting.ritz as it compiles it.
+[[test]]
+fn test_plan_run_leaves_a_source_edited_during_its_compile_stale() -> i32
+    let root: String = fresh_root("lateedit")
+    let share: String = stub_ritzlib(root.as_view())
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let bin: String = path_join(root.as_view(), "bin")
+    var tools: Toolchain = fake_toolchain(bin.as_view(), share.as_view())
+    var body: String = string_from("echo ll > \"$3\"\n")
+    body.push_str("case $1 in *greeting.ritz) echo '# late' >> \"$1\";; esac")
+    tools.compiler = fake_tool(bin.as_view(), "compile", body.as_view())
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    var progress: Progress = quiet_progress()
+    let ran = plan.run(1, @&progress)
+    let labels: String = stale_labels(@plan)
+    remove_dir_all(root.as_view())
+
+    assert ran.is_ok(), "the first build"
+    let importers: [5]StrView = [
+        "compile src.main", "assemble src.main", "compile src.greeting", "assemble src.greeting",
+        "link hello",
+    ]
+    let want: String = joined(@importers)
+    assert labels.as_view().eq(want.as_view()), "greeting.ritz changed after the build read it"
     0
 
 # ============================================================================
@@ -1474,10 +1612,11 @@ fn runs_of(bin: StrView, name: StrView) -> i64
         rest = if end < rest.len then rest.skip(end + 1) else rest.skip(rest.len)
     n
 
-# The object cache of `plan` built with `tools` in the store at `store`.
+# The object cache of `plan` built with `tools` in the store at `store`, the
+# tools read through `files`.
 [[test_helper]]
-fn cache_in(tools: @Toolchain, plan: @Plan, store: StrView) -> ObjectCache
-    match guest_object_cache(tools, plan, ArtifactStore.with_root(store))
+fn cache_in(tools: @Toolchain, plan: @Plan, store: StrView, files: @&FileDigests) -> ObjectCache
+    match guest_object_cache(tools, plan, ArtifactStore.with_root(store), files)
         Some(cache) => cache
         None =>
             assert false, "the fake tools are read"
@@ -1488,7 +1627,9 @@ fn cache_in(tools: @Toolchain, plan: @Plan, store: StrView) -> ObjectCache
 [[test_helper]]
 fn run_cached(plan: @Plan, tools: @Toolchain, store: StrView) -> RunReport
     var progress: Progress = quiet_progress()
-    match plan.run_through(2, cache_in(tools, plan, store), @&progress)
+    var files: FileDigests = FileDigests.new()
+    let cache: ObjectCache = cache_in(tools, plan, store, @&files)
+    match plan.run_through(2, cache, @&files, @&progress)
         Ok(report) => report
         Err(_) =>
             assert false, "the build runs"
@@ -1504,7 +1645,9 @@ fn test_a_guest_cache_digests_imports_by_interface() -> i32
     let bin: String = path_join(root.as_view(), "bin")
     let tools: Toolchain = fake_toolchain(bin.as_view(), share.as_view())
     let plan: Plan = plan_for(dir.as_view(), @tools)
-    let cache: ObjectCache = cache_in(@tools, @plan, path_join(root.as_view(), "cas").as_view())
+    var files: FileDigests = FileDigests.new()
+    let store: String = path_join(root.as_view(), "cas")
+    let cache: ObjectCache = cache_in(@tools, @plan, store.as_view(), @&files)
     remove_dir_all(root.as_view())
     match @cache.interfaces
         Some(digester) =>
@@ -1604,4 +1747,36 @@ fn test_plan_run_through_misses_after_the_compiler_changes() -> i32
 
     assert rebuilt.cached == 0, "no object of the old compiler"
     assert rebuilt.steps_run() == 11, "everything compiled again"
+    0
+
+# The `.ll` beside an object the store served is an earlier source's. Its
+# source coming back must not make it current: the object is not its.
+[[test]]
+fn test_plan_run_through_rebuilds_an_object_the_store_replaced() -> i32
+    let root: String = fresh_root("cas_replaced")
+    let share: String = stub_ritzlib(root.as_view())
+    let dir: String = scaffold(root.as_view(), "hello", Kind.Bin)
+    let bin: String = path_join(root.as_view(), "bin")
+    let store: String = path_join(root.as_view(), "cas")
+    var tools: Toolchain = fake_toolchain(bin.as_view(), share.as_view())
+    tools.compiler = fake_tool(bin.as_view(), "compile", "cat \"$1\" > \"$3\"")
+    let plan: Plan = plan_for(dir.as_view(), @tools)
+    let source: String = path_join(share.as_view(), "ritzlib/span.ritz")
+    write_file(source.as_view(), "# one\n")
+    run_cached(@plan, @tools, store.as_view())
+    write_file(source.as_view(), "# two\n")
+    run_cached(@plan, @tools, store.as_view())
+    write_file(source.as_view(), "# one\n")
+    let served: RunReport = run_cached(@plan, @tools, store.as_view())
+    write_file(source.as_view(), "# two\n")
+    run_cached(@plan, @tools, store.as_view())
+    let object = read_file(out(dir.as_view(), "ritzlib.span.o").as_view())
+    remove_dir_all(root.as_view())
+
+    assert served.steps_run() == 1, "only the link: the first source's objects are the store's"
+    match object
+        Ok(text) =>
+            assert text.eq("# two\n"), "the object is the source's there is now"
+        Err(_) =>
+            assert false, "the object is there"
     0
