@@ -13,7 +13,11 @@ it. The NIC is modern-only with a 1024-entry RX queue (AGAST #3576), so it
 must also come up over the MMIO transport, cap that queue at 256 and get a
 DHCP lease. It boots twice (AGAST #4723): pc, then q35 with intel-iommu and
 the NIC behind it, where every check holds again with DMA translated
-("[vtd] translation on") and the NIC on VIRTIO_F_ACCESS_PLATFORM.
+("[vtd] translation on") and the NIC on VIRTIO_F_ACCESS_PLATFORM. On pc,
+which has no IOMMU, /bin/netd owns the NIC with trusted DMA (AGAST #7327):
+the kernel logs the trusted owner, every DrvDmaAlloc run at its physical
+address and the first frame inside one, and netd parks, takes the seat and
+answers the busy-BSP window as on the translating boots.
 
 It is a build-all step after the Tier-1 boot, so every room's gate runs it.
 Like that boot (test_ci_harland_boot.py), these tests pin:
@@ -338,26 +342,15 @@ def blk_waits(n: int = 17, waited: int = 8, data: str = "same",
 
 
 def net_rx_waits(waits: int = 880, halts: int = 880) -> str:
+    """The in-kernel owner's RX-wait count: no boot keeps that owner since
+    AGAST #7327, and its halts are no proof that netd parks."""
     return rf"[msix] virtio-net rx waits: {waits}, halted: {halts}\n"
 
 
-WAITS_OK = BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + net_rx_waits()
+WAITS_OK = BLK_MODERN + BLK_ON + INPUT_ON + blk_waits()
 
-# without an IOMMU the NIC stays on physical addresses and a
-# ring-1 owner is refused (both boots log a verdict; the vtd fixture adds
-# the allowed one).
+# The pre-#7327 verdict without an IOMMU: the owner stayed in the kernel.
 NIC_REFUSED = r"[nic-dma] ring-1 owner refused: the NIC is not isolated on this boot; the owner stays in the kernel\n"
-
-PASSED = (
-    NVME_TABLE
-    + MODERN_OK
-    + NIC_ON
-    + interrupts(8)
-    + NVME_OK
-    + WAITS_OK
-    + NIC_REFUSED
-    + SUITE_PASSED
-)
 
 # The translating boot's own lines: interrupt remapping, TE
 # with identity contexts, and the NIC's bit 33.
@@ -475,6 +468,44 @@ SYS_NETD_E1000E = r"[sys_test] pci 0000:00:04.0 driver netd vendor 0x8086\n"
 # sys_net_test read its counters, pinged the gateway and saw
 # rx_packets grow.
 SYS_NET_TEST = r"[sys_net_test] PASS: /sys/net rx_packets 3 -> 4\n"
+
+# The pc boot, no IOMMU (AGAST #7327, RING1_DRIVER.md "Trusted DMA"):
+# /bin/netd owns the NIC with trusted DMA. The kernel says so, netd brings
+# the NIC up without ACCESS_PLATFORM, every DrvDmaAlloc run is logged at its
+# physical address, and the first frame lands in one (decimal: 0x7F6000 +
+# 0x800). netd parks, takes the seat and answers the busy-BSP window as on
+# the translating boots.
+NIC_TRUSTED = (
+    r"[nic-dma] ring-1 owner trusted: no DMA translation on this machine; the owner is /bin/netd\n"
+)
+NET_TRUSTED = r"[virtio-net] DMA trusted: no translation, the rings hold physical addresses\n"
+DMA_TRUSTED_RING = r"[nic-dma] DrvDmaAlloc: pid 2, 3 page(s) trusted at phys 0x7F3000\n"
+DMA_TRUSTED_POOL = r"[nic-dma] DrvDmaAlloc: pid 2, 16 page(s) trusted at phys 0x7F6000\n"
+PC_NIC_DMA = r"[virtio-net] device DMA: 602 bytes received into granted IOVA 8349696\n"
+PC_NETD_OK = (
+    NIC_TRUSTED
+    + DMA_TRUSTED_RING
+    + DMA_TRUSTED_POOL
+    + RING1_PARKED
+    + NET_TRUSTED
+    + DRIVER_UP
+    + PC_NIC_DMA
+    + driver_parks(41)
+    + SEAT_OK
+    + NETD_AP_OK
+)
+
+PASSED = (
+    NVME_TABLE
+    + MODERN_OK
+    + NIC_ON
+    + interrupts(8)
+    + NVME_OK
+    + WAITS_OK
+    + PC_NETD_OK
+    + SUITE_PASSED
+)
+
 VTD_OK = (
     NVME_TABLE.replace(PCI_PORT_IO, "")
     + IR_ON
@@ -811,6 +842,7 @@ def test_all_checks_pass_and_the_serial_log_is_kept(tree):
         "9 bytes from 10.0.2.2: icmp_seq=1" in (keep / "msix-vtd-shell.log").read_text()
     )
     assert "PASS: VT-d DMA translation is on" in r.stdout
+    assert "PASS: no translation: the NIC goes to /bin/netd with trusted DMA" in r.stdout
 
 
 @pytest.mark.integration
@@ -827,7 +859,9 @@ def test_a_test_runs_only_the_boot_it_asks_for_by_default(tree):
 
 
 @pytest.mark.integration
-def test_boot_attaches_a_nic_on_user_net_and_an_nvme(tree):
+def test_boot_attaches_a_nic_on_user_net_through_the_wire_hub_and_an_nvme(tree):
+    """The pc boot's NIC is on the hub with slirp and the busy-BSP wire too
+    (AGAST #7327): its netd answers that window."""
     r = _run(tree, PASSED)
     assert r.returncode == 0, r.stdout + r.stderr
     argv = (tree["tmp"] / "stub.log").read_text()
@@ -835,7 +869,8 @@ def test_boot_attaches_a_nic_on_user_net_and_an_nvme(tree):
         "virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024"
         in argv
     )
-    assert "-netdev user,id=net0" in argv
+    assert "-netdev hubport,id=net0,hubid=0 -netdev user,id=slirp0 " in argv
+    assert "-netdev user,id=net0" not in argv
     assert "-device nvme," in argv
     # Modern-only disk and keyboard: their MSI-X goes through common_cfg
     assert "virtio-blk-pci,drive=initramfs,disable-legacy=on" in argv
@@ -966,23 +1001,24 @@ def test_boots_pc_then_q35_with_the_nic_behind_intel_iommu(tree):
         "-device nvme,serial=harland-msix",
     ):
         assert dev in pc and dev in vtd, dev
-    assert "-netdev user,id=net0" in pc
+    assert "-netdev user,id=slirp0" in pc
 
 
 @pytest.mark.integration
-def test_translating_boots_put_the_nic_on_a_hub_with_the_wire(tree):
+def test_every_tier1_boot_puts_the_nic_on_a_hub_with_the_wire(tree):
     """AGAST #4877: the vtd, e1000e and e1000e-msi (#4895) boots' NIC sits
     on a QEMU hub with slirp and a dgram netdev, the busy-BSP window's wire,
     which is told the same two ports and waits for the netd-busy ready line.
-    The pc boot and the shell boots keep the plain user netdev."""
+    Since #7327 the pc boot's netd answers that window too. The shell boots
+    keep the plain user netdev."""
     r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
     pc, vtd, shell, e1k, e1k_shell, msi, msi_shell = (
         (tree["tmp"] / "stub.log").read_text().splitlines()
     )
     wires = (tree["tmp"] / "wire.log").read_text().splitlines()
-    assert len(wires) == 3
-    for boot, wire in ((vtd, wires[0]), (e1k, wires[1]), (msi, wires[2])):
+    assert len(wires) == 4
+    for boot, wire in ((pc, wires[0]), (vtd, wires[1]), (e1k, wires[2]), (msi, wires[3])):
         assert "-netdev hubport,id=net0,hubid=0 " in boot
         assert (
             "-netdev user,id=slirp0 -netdev hubport,id=hp1,hubid=0,netdev=slirp0 "
@@ -996,7 +1032,7 @@ def test_translating_boots_put_the_nic_on_a_hub_with_the_wire(tree):
         assert m, boot
         assert f"--listen {m.group(2)} --qemu {m.group(1)} " in wire
         assert "--owner netd-busy " in wire
-    for boot in (pc, shell, e1k_shell, msi_shell):
+    for boot in (shell, e1k_shell, msi_shell):
         assert "dgram" not in boot and "-netdev user,id=net0" in boot
 
 
@@ -1184,20 +1220,8 @@ def test_nvme_interrupts_pass(tree):
 def test_nvme_commands_that_never_halted_still_pass(tree):
     """Every command's interrupt beat its wait's first check (H = 0): legal,
     the idle wait still proves the wait sleeps (AGAST #4246)"""
-    serial = (
-        NVME_TABLE
-        + MODERN_OK
-        + NIC_ON
-        + interrupts(8)
-        + NVME_ON
-        + NVME_READ
-        + nvme_interrupts(5)
-        + r"[msix] nvme waits halted: 0\n"
-        + nvme_idle(1)
-        + WAITS_OK
-        + NIC_REFUSED
-        + SUITE_PASSED
-    )
+    serial = PASSED.replace(NVME_HALTED, r"[msix] nvme waits halted: 0\n")
+    assert serial != PASSED
     r = _run(tree, serial)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "PASS: NVMe idle interrupt wait slept" in r.stdout
@@ -1289,59 +1313,50 @@ def test_virtio_waits_pass(tree):
         in r.stdout
     )
     assert "PASS: virtio-input is in MSI-X mode" in r.stdout
-    assert "PASS: virtio-net RX waited on its vector 880 times, halted 880" in r.stdout
+    # No boot keeps the in-kernel NIC owner (AGAST #7327): netd's parks
+    # (ring1_checks) replace its RX-wait count on pc too.
+    assert "RX waited on its vector" not in r.stdout
+    assert "PASS: netd parked 41 times in DrvIrqWait" in r.stdout
 
 
 # test_virtio_wait_check_fails: (row id, waits, want).
 VIRTIO_WAIT_BREAKS = [
     (
         "blk-legacy",
-        BLK_ON + INPUT_ON + blk_waits() + net_rx_waits(),
+        BLK_ON + INPUT_ON + blk_waits(),
         "virtio-blk was not driven over the modern (MMIO) transport",
     ),
     (
         "blk-polled",
-        BLK_MODERN + INPUT_ON + blk_waits() + net_rx_waits(),
+        BLK_MODERN + INPUT_ON + blk_waits(),
         "virtio-blk did not come up in MSI-X mode",
     ),
     # Requests polled although the vector fired
     (
         "blk-never-waited",
-        BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(waited=0) + net_rx_waits(),
+        BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(waited=0),
         "no virtio-blk request waited",
     ),
     (
         "blk-wrong-data",
-        BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(data="DIFFERENT") + net_rx_waits(),
+        BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(data="DIFFERENT"),
         "returned data: DIFFERENT",
     ),
     (
         "input-polled",
-        BLK_MODERN + BLK_ON + blk_waits() + net_rx_waits(),
+        BLK_MODERN + BLK_ON + blk_waits(),
         "virtio-input did not come up in MSI-X mode",
     ),
     # The flush feature refused, or its request failing
     (
         "blk-no-flush",
-        BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(caches="") + net_rx_waits(),
+        BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(caches=""),
         "virtio-blk did not negotiate VIRTIO_BLK_F_FLUSH",
     ),
     (
         "blk-flush-failed",
-        BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(flush="FAILED") + net_rx_waits(),
+        BLK_MODERN + BLK_ON + INPUT_ON + blk_waits(flush="FAILED"),
         "flush request did not complete ok",
-    ),
-    # The DHCP window back on a fixed delay
-    (
-        "net-no-rx-wait",
-        BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + net_rx_waits(0, 0),
-        "never waited on the RX vector",
-    ),
-    # Waits that spin on the counter instead of hlt
-    (
-        "net-rx-spins",
-        BLK_MODERN + BLK_ON + INPUT_ON + blk_waits() + net_rx_waits(880, 0),
-        "never halted: they spin",
     ),
 ]
 
@@ -1350,15 +1365,7 @@ VIRTIO_WAIT_BREAKS = [
 def test_virtio_wait_check_fails(tmp_path):
     def check(work, waits, want):
         tree = _make_tree(work)
-        serial = (
-            NVME_TABLE
-            + MODERN_OK
-            + NIC_ON
-            + interrupts(8)
-            + NVME_OK
-            + waits
-            + SUITE_PASSED
-        )
+        serial = PASSED.replace(WAITS_OK, waits)
         r = _run(tree, serial)
         assert r.returncode == 1, r.stdout + r.stderr
         assert want in r.stdout, r.stdout
@@ -1468,29 +1475,167 @@ def test_nic_private_domain_passes_on_the_translating_boot(tree):
         "PASS: the NIC DMA'd a frame into granted IOVA 0x1000007800 (domain 2, the driver's DrvDmaAlloc run "
         "at 0x1000007000)"
     ) in r.stdout
-    assert "PASS: no IOMMU: the NIC stays on physical addresses" in r.stdout
     assert (
         "PASS: 1 DrvDmaAlloc run(s) of whole 2 MiB leaves: 1024 pages in 2 IOMMU entries"
         in r.stdout
     )
+    # pc has no domain: its NIC is netd's with trusted DMA (AGAST #7327)
+    pc = r.stdout.split("===== msix boot (vtd) =====")[0]
+    assert "private DMA domain" not in pc and "granted IOVA" not in pc
+    assert (
+        "PASS: the NIC DMA'd a frame to physical 0x7F6800, inside netd's trusted run at 0x7F6000"
+        in pc
+    )
+
+
+# --------------------------------------------------------------------------
+# Trusted DMA: netd owns the NIC on the pc boot, which has no IOMMU
+# (AGAST #7327, RING1_DRIVER.md "Trusted DMA")
+# --------------------------------------------------------------------------
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize(
-    "pc, want",
-    [
-        (PASSED + NIC_DOMAIN, "a private NIC DMA domain on the pc machine"),
-        (
-            PASSED.replace(NIC_REFUSED, ""),
-            'no "[nic-dma] ring-1 owner refused" on the pc machine',
+def test_netd_owns_the_nic_with_trusted_dma_on_pc(tree):
+    r = _run(tree, PASSED)
+    assert r.returncode == 0, r.stdout + r.stderr
+    for want in (
+        "PASS: no translation: the NIC goes to /bin/netd with trusted DMA",
+        "PASS: netd brought the NIC up trusted, without ACCESS_PLATFORM",
+        "PASS: the NIC DMA'd a frame to physical 0x7F6800, inside netd's trusted run at 0x7F6000",
+        "PASS: the kernel spawned /bin/netd (pid 2) and it parked with generation 2 published",
+        "PASS: virtio_net_init did not run: netd is the NIC's only owner",
+        "PASS: netd parked 41 times in DrvIrqWait",
+        "PASS: the seat went to the netd the kernel spawned at boot (pid 2): no second spawn",
+        "PASS: netd configured 10.0.2.15 itself, after the handoff",
+        "PASS: netd on cpu 3 answered 10/10 echoes while the BSP spun with interrupts off",
+    ):
+        assert want in r.stdout, want
+
+
+# test_trusted_boot_check_fails: (row id, pc serial, wire, want). Each claim
+# of the pc boot's trusted owner, broken one at a time.
+TRUSTED_BOOT_BREAKS = [
+    (
+        "no-trusted-owner",
+        PASSED.replace(NIC_TRUSTED, ""),
+        None,
+        'no "[nic-dma] ring-1 owner trusted" on the machine without an IOMMU',
+    ),
+    # the pre-#7327 verdict: the owner stayed in the kernel
+    (
+        "owner-refused",
+        PASSED.replace(NIC_TRUSTED, NIC_REFUSED),
+        None,
+        'no "[nic-dma] ring-1 owner trusted" on the machine without an IOMMU',
+    ),
+    (
+        "not-up-trusted",
+        PASSED.replace(NET_TRUSTED, ""),
+        None,
+        "netd did not bring the NIC up trusted",
+    ),
+    # ACCESS_PLATFORM with nothing to translate: the device would fail DMA
+    (
+        "access-platform-instead",
+        PASSED.replace(NET_TRUSTED, NET_PLATFORM),
+        None,
+        "netd did not bring the NIC up trusted",
+    ),
+    (
+        "no-device-dma",
+        PASSED.replace(PC_NIC_DMA, ""),
+        None,
+        "no device DMA into a trusted run",
+    ),
+    (
+        "dma-outside-the-trusted-runs",
+        PASSED.replace(DMA_TRUSTED_POOL, ""),
+        None,
+        "FAIL: the NIC's DMA at 0x7F6800 is in no trusted run DrvDmaAlloc gave netd",
+    ),
+    # a run at the same address but not trusted: an IOVA is no physical one
+    (
+        "run-not-trusted",
+        PASSED.replace(
+            DMA_TRUSTED_POOL,
+            r"[nic-dma] DrvDmaAlloc: pid 2, 16 page(s) at IOVA 0x7F6000 in domain 2\n",
         ),
-    ],
-    ids=["domain-on-pc", "no-refusal-on-pc"],
-)
-def test_nic_private_domain_on_pc_fails(tree, pc, want):
-    r = _run(tree, pc)
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert want in r.stdout
+        None,
+        "is in no trusted run DrvDmaAlloc gave netd",
+    ),
+    (
+        "domain-on-pc",
+        PASSED + NIC_DOMAIN,
+        None,
+        "a private NIC DMA domain on the pc machine",
+    ),
+    (
+        "netd-not-parked",
+        PASSED.replace(RING1_PARKED, ""),
+        None,
+        "/bin/netd was not spawned, or did not park",
+    ),
+    # one owner a boot: the in-kernel driver beside netd
+    (
+        "kernel-driver-too",
+        PASSED.replace(DRIVER_UP, DRIVER_UP + KERNEL_NETDEV + KERNEL_NIC_UP),
+        None,
+        "ran beside netd",
+    ),
+    (
+        "never-parked",
+        PASSED.replace(driver_parks(41), driver_parks(0)),
+        None,
+        "never parked in DrvIrqWait",
+    ),
+    # the in-kernel owner's halts are no proof netd parks
+    (
+        "halts-instead-of-parks",
+        PASSED.replace(driver_parks(41), net_rx_waits()),
+        None,
+        "no NIC owner park count logged",
+    ),
+    (
+        "no-seat-handoff",
+        PASSED.replace(SEAT_NETD, ""),
+        None,
+        "the kernel did not hand the frame seat to /bin/netd",
+    ),
+    (
+        "no-netd-lease",
+        PASSED.replace(NETD_CONFIGURED, ""),
+        None,
+        "netd logged no lease of its own",
+    ),
+    (
+        "netd-on-the-bsp",
+        PASSED.replace(NETD_ON_AP, r"[net-ring1] /bin/netd pid 2 on cpu 0\n"),
+        None,
+        "netd was not pinned to an AP",
+    ),
+    (
+        "echoes-lost-while-the-bsp-is-busy",
+        PASSED,
+        BUSY_ANSWERED.replace('"received": 10, "lost": 0', '"received": 0, "lost": 10'),
+        "netd did not answer every echo while the BSP was busy",
+    ),
+]
+
+
+@pytest.mark.integration
+def test_trusted_boot_check_fails(tmp_path):
+    """AGAST #7327: the pc boot requires netd with trusted DMA, and each part
+    of it is its own verdict."""
+
+    def check(work, pc, wire, want):
+        assert pc != PASSED or wire is not None, "the row breaks nothing"
+        tree = _make_tree(work)
+        extra = {} if wire is None else {"FAKE_BUSY_JSON": wire}
+        r = _run(tree, pc, env_extra=extra)
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert want in r.stdout, r.stdout
+
+    assert_rows(check, _isolated(tmp_path, TRUSTED_BOOT_BREAKS))
 
 
 # --------------------------------------------------------------------------
@@ -1500,21 +1645,22 @@ def test_nic_private_domain_on_pc_fails(tree, pc, want):
 
 
 @pytest.mark.integration
-def test_ring1_owner_passes_on_the_translating_boot(tree):
+def test_ring1_owner_passes_on_the_trusted_and_the_translating_boot(tree):
+    """Since AGAST #7327 netd owns the NIC on pc too: the same ring-1 owner
+    verdicts on both boots, and no in-kernel RX-wait check on either."""
     r = _run(tree, PASSED, boots="pc vtd")
     assert r.returncode == 0, r.stdout + r.stderr
-    vtd = r.stdout.split("===== msix boot (vtd) =====")[1]
-    assert (
-        "PASS: the kernel spawned /bin/netd (pid 2) and it parked with generation 2 published"
-        in vtd
-    )
-    assert "PASS: no /bin/virtio-net: the driver is netd's library" in vtd
-    assert "PASS: netd's virtio-net library brought the NIC up" in vtd
-    assert "PASS: virtio_net_init did not run: netd is the NIC's only owner" in vtd
-    assert "PASS: netd parked 41 times in DrvIrqWait" in vtd
-    # the in-kernel owner's RX-wait check is the pc run's alone
-    assert "RX waited on its vector" not in vtd
-    assert "PASS: virtio-net RX waited on its vector 880 times, halted 880" in r.stdout
+    pc, vtd = r.stdout.split("===== msix boot (vtd) =====")
+    for boot in (pc, vtd):
+        assert (
+            "PASS: the kernel spawned /bin/netd (pid 2) and it parked with generation 2 published"
+            in boot
+        )
+        assert "PASS: no /bin/virtio-net: the driver is netd's library" in boot
+        assert "PASS: netd's virtio-net library brought the NIC up" in boot
+        assert "PASS: virtio_net_init did not run: netd is the NIC's only owner" in boot
+        assert "PASS: netd parked 41 times in DrvIrqWait" in boot
+        assert "RX waited on its vector" not in boot
 
 
 # test_ring1_owner_check_fails: (row id, vtd, want).
@@ -1586,13 +1732,15 @@ def test_ring1_owner_check_fails(tmp_path):
 
 
 @pytest.mark.integration
-def test_ring1_checks_are_the_translating_boots_alone(tree):
-    """The pc run keeps the in-kernel owner: its banners are not a failure
-    there, and it needs no park count."""
+def test_ring1_checks_hold_on_the_pc_boot_too(tree):
+    """AGAST #7327: the pc run no longer keeps the in-kernel owner. Its
+    banners fail there as on vtd, under the pc header, and vtd still
+    passes."""
     r = _run(tree, PASSED + KERNEL_NETDEV + KERNEL_NIC_UP, boots="pc vtd")
-    assert r.returncode == 0, r.stdout + r.stderr
-    pc = r.stdout.split("===== msix boot (vtd) =====")[0]
-    assert "PASS: the kernel spawned /bin/netd" not in pc and "netd parked" not in pc
+    assert r.returncode == 1, r.stdout + r.stderr
+    pc, vtd = r.stdout.split("===== msix boot (vtd) =====")
+    assert "FAIL: the in-kernel virtio-net driver ran beside netd: one owner per boot" in pc
+    assert "FAIL" not in vtd
 
 
 @pytest.mark.integration
@@ -1659,24 +1807,12 @@ def test_the_release_is_best_effort(tree):
 
 
 @pytest.mark.integration
-def test_an_untranslated_boot_spawns_no_netd(tree):
-    r = _run(tree, PASSED + SEAT_NETD)
+def test_an_untranslated_boot_hands_the_seat_to_the_netd_it_spawned(tree):
+    """AGAST #7327: pc spawns netd and hands it the seat; a seat that went
+    to another pid is a second spawn there too."""
+    r = _run(tree, PASSED.replace(SEAT_NETD, SEAT_NETD.replace("pid 2", "pid 3")))
     assert r.returncode == 1, r.stdout + r.stderr
-    assert (
-        "FAIL: the pc machine handed the frame seat to netd: an untranslated boot spawns none"
-        in r.stdout
-    )
-
-
-@pytest.mark.integration
-def test_an_untranslated_boot_loses_no_netd(tree):
-    r = _run(
-        tree,
-        PASSED
-        + r"[net] netd pid 2 died (status 137): NetAddr NoDev, its NIC reset and its attachments retired\n",
-    )
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert "FAIL: a netd died on the pc machine: an untranslated boot has none" in r.stdout
+    assert "FAIL: the seat went to pid 3, not the netd spawned at boot (pid 2)" in r.stdout
 
 
 @pytest.mark.unit

@@ -1288,8 +1288,11 @@ def test_nic_bus_master_waits_for_its_private_domain():
     bm = nicd.index("pci_enable_bus_master(dev)")
     assert named < dom < bm, nicd
     assert nicd[named:dom].count("return None") == 1 and nicd[dom:bm].count("return None") == 1
-    # bus master is set nowhere else in either NIC's kernel code
-    assert "pci_enable_bus_master(" not in net
+    # bus master is set nowhere else in either NIC's kernel code but the
+    # trusted path (#7327), which a translating boot never takes
+    # (test_harland_net_cutover.py: virtio_net_prepare's Trusted arm)
+    assert net.count("pci_enable_bus_master(") == 1
+    assert "pci_enable_bus_master(pci_dev)" in _body(net, "virtio_net_trust")
     assert "pci_enable_bus_master(" not in _code(E1000E)
 
 

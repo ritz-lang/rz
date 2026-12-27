@@ -228,12 +228,15 @@ def test_a_full_table_is_an_error_naming_the_device():
     assert "pci_dev.log()" in none_arm
 
 
-def test_queue_register_grant_needs_an_isolated_device():
-    """AGAST #4724: DrvMmioMap maps a page holding the queue-address
+def test_queue_register_grant_needs_an_isolated_or_trusted_device():
+    """AGAST #4724, #7327: DrvMmioMap maps a page holding the queue-address
     registers only for a device whose requester is in a private DMA domain,
-    and refuses it (Errno.Perm) before mapping anything."""
+    or a trusted one (drivers/dma_trust.ritz queue_regs_mappable, its rule
+    host-tested in harland's test_dma_trust.ritz), and refuses it
+    (Errno.Perm) before mapping anything."""
     body = _body(DRIVER.read_text(), "drv_mmio_map")
-    m = re.search(r"if vio_window_queue_regs\(window\) and not dma_requester_isolated\(window\.sid\)\s+return Errno\.Perm", body)
+    assert "let isolated: bool = dma_requester_isolated(window.sid)" in body
+    m = re.search(r"if vio_window_queue_regs\(window\) and not queue_regs_mappable\(drv_device_dma\(window\.device\), isolated\)\s+return Errno\.Perm", body)
     assert m, body
     assert body.index("vio_window_queue_regs") < body.index("map_run(")
 
@@ -252,7 +255,10 @@ def test_dma_alloc_enters_the_holders_domain():
     assert re.search(r"VtdEnter\.Refused =>\s+dma_free_pages\(phys", body)
     assert re.search(r"VtdEnter\.Stuck =>\s+dma_quarantine_iova\(phys, pages, range\.iova\)", body)
     assert re.search(r"if run_left_domain\(run\)\s+dma_free_pages\(phys, pages as u32\)\s+dma_hole_put\(pid, object_id, range\)\s+else\s+dma_quarantine_iova\(phys, pages, iova\)", body)
-    assert "(*out).iova = iova" in body
+    # The device's address: the IOVA in a domain, the physical address of a
+    # trusted device's run (#7327), else 0 (drivers/dma_trust.ritz dma_view).
+    assert re.search(r"Domain\(_\) =>.*?\n\s+iova\n\s+Physical =>.*?\n\s+phys\n\s+CpuOnly => 0", body, re.S), body
+    assert "(*out).iova = published" in body
 
 
 def test_mmio_leaves_are_uncached_device_user_nx():

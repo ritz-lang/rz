@@ -26,6 +26,10 @@
 #              indium, the machine has the instance's name, another key does
 #              not log in
 #   cloud2     the same disk with no metadata service: the key still logs in
+#   cloud3     the same disk on a machine with no IOMMU, as an EC2 instance
+#              is: /bin/netd owns the NIC with trusted DMA, /sys/boot/dma
+#              says `trusted` (`isolated` on the first two), and the key
+#              still logs in
 #
 # Usage: tools/test_setup_boot.sh   (or `make -C projects/indium setup-boot-test`)
 #        SKIP_BUILD=1      consume the existing out/<compiler>/<profile>/ image
@@ -187,10 +191,12 @@ CLOUD_NET="user,id=net0,net=169.254.169.0/24"
 SSH=(ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
      -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=60 -o LogLevel=ERROR)
 
-# cloud_boot SESSION NETDEV_OPTIONS: boot the EC2 disk, its -netdev ending
-# with NETDEV_OPTIONS (",opt=..."), and log in with the launch key.
+# cloud_boot SESSION NETDEV_OPTIONS IOMMU: boot the EC2 disk, its -netdev
+# ending with NETDEV_OPTIONS (",opt=..."), on the machine with an IOMMU or
+# without one (IOMMU on|off), and log in with the launch key.
 cloud_boot() {
-    local log="$LOGS/setup-$1.log" port got name netdev i
+    local log="$LOGS/setup-$1.log" port got name netdev i dma want_dma=isolated
+    [ "$3" = off ] && want_dma=trusted
     echo "--- boot: $1"
     port=$(python3 -I -c 'import socket
 s = socket.socket()
@@ -198,7 +204,7 @@ s.bind(("127.0.0.1", 0))
 print(s.getsockname()[1])')
     netdev="$CLOUD_NET,hostfwd=tcp:127.0.0.1:$port-:22"
     mapfile -t MACHINE < <(indium_make print-shell-qemu OVMF_CODE="$OVMF_CODE" SHELL_BOOT="$ESP" \
-        SHELL_STORAGE="$CLOUD_DISK" NETDEV="$netdev")
+        SHELL_STORAGE="$CLOUD_DISK" NETDEV="$netdev" IOMMU="$3")
     [ "${#MACHINE[@]}" -gt 0 ] || fail "make print-shell-qemu gave no machine"
     # Added after make, which splits words on the command's spaces.
     for i in "${!MACHINE[@]}"; do
@@ -219,6 +225,11 @@ print(s.getsockname()[1])')
     [ "$got" -eq 0 ] && [ "$name" = "$CLOUD_NAME" ] \
         || { echo "FAIL: the launch key's login exited $got and named the machine '$name'"; checked "$log" 1; }
     echo "PASS: the launch key logs in as indium to $name"
+    dma=$(timeout 120 "${SSH[@]}" -p "$port" -i "$WORK/launch" indium@127.0.0.1 cat /sys/boot/dma)
+    [ "$dma" = "$want_dma" ] || { echo "FAIL: /sys/boot/dma says '$dma', not $want_dma"; checked "$log" 1; }
+    grep -aqF "[nic-dma] ring-1 owner $( [ "$want_dma" = trusted ] && echo trusted || echo allowed)" "$log" \
+        || { echo "FAIL: the NIC was not given to /bin/netd $want_dma"; checked "$log" 1; }
+    echo "PASS: /bin/netd owns the NIC, its DMA $want_dma"
     timeout 120 "${SSH[@]}" -p "$port" -i "$WORK/other" indium@127.0.0.1 true 2>/dev/null
     [ "$?" -eq 255 ] || { echo "FAIL: another key logged in"; checked "$log" 1; }
     echo "PASS: another key does not"
@@ -226,7 +237,7 @@ print(s.getsockname()[1])')
     checked "$log" 0
 }
 
-cloud_boot cloud ",guestfwd=tcp:169.254.169.254:80-cmd:$IMDS_CMD"
+cloud_boot cloud ",guestfwd=tcp:169.254.169.254:80-cmd:$IMDS_CMD" on
 cat > "$WORK/imds.want" <<EOF
 PUT /latest/api/token 200
 GET /latest/meta-data/public-keys/0/openssh-key 200
@@ -234,6 +245,7 @@ GET /latest/meta-data/local-hostname 200
 EOF
 cmp "$WORK/imds.want" "$IMDS_LOG" || fail "setup did not make the three IMDSv2 requests"
 echo "PASS: setup made the three IMDSv2 requests"
-cloud_boot cloud2 ""
+cloud_boot cloud2 "" on
+cloud_boot cloud3 "" off
 
 echo "PASS: first-boot setup from an answer file, by a person after an interruption, and on EC2 ($MODE)"

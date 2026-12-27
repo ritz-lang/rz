@@ -455,11 +455,14 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
 | Display | the UEFI GOP framebuffer and console, virtio-gpu scanout, the NVIDIA display claim ([`NVIDIA.md`](NVIDIA.md)) |
 | Network | virtio-net and ENA, for the in-kernel stack only |
 
-**In ring 3: the network.** On a boot whose IOMMU translates DMA, the kernel
-hands the one NIC (virtio-net, else e1000e) to `/bin/netd`, which it spawns
-itself ([`K/drivers/nic.ritz`](../kernel/src/drivers/nic.ritz),
+**In ring 3: the network.** The kernel hands the one NIC (virtio-net, else
+e1000e) to `/bin/netd`, which it spawns itself ([`K/drivers/nic.ritz`](../kernel/src/drivers/nic.ritz),
 [`K/net/ring1.ritz`](../kernel/src/net/ring1.ritz)). netd holds the NIC's MMIO,
-IRQ and DMA capabilities. The driver is a library linked into it
+IRQ and DMA capabilities: in the NIC's private DMA domain where the IOMMU
+translates, and with DMA it is trusted to aim where nothing translates (a
+legacy BIOS boot, EC2: [`RING1_DRIVER.md`](RING1_DRIVER.md) "Trusted DMA";
+`/sys/boot/dma` says `isolated` or `trusted`). The driver is a library
+linked into it
 ([`../nic/src/`](../nic/src/)), and netd runs the TCP/IP stack
 ([`../netstack/src/`](../netstack/src/): IPv4/IPv6, ARP/NDP, DHCP, SLAAC,
 ICMP, UDP, TCP). Applications reach it through
@@ -468,10 +471,11 @@ ICMP, UDP, TCP). Applications reach it through
 [`TCP.md`](TCP.md), [`E1000E.md`](E1000E.md), [`ENA.md`](ENA.md),
 [`WIFI.md`](WIFI.md) (so far `wifid` scans, on a simulated radio).
 
-**Without DMA translation** (a legacy BIOS boot, or ENA), the kernel keeps its
-own small stack instead: eth, ARP, IP, ICMP, UDP and DHCP, with no TCP
-([`K/net/`](../kernel/src/net/)). That stack also carries crash export.
-`ping` then fails with `NetAttach: NoDev`.
+**The kernel's own stack** (eth, ARP, IP, ICMP, UDP and DHCP, with no TCP:
+[`K/net/`](../kernel/src/net/)) still drives an ENA, which netd has no
+driver for yet, and a virtio-net on an untranslated `crash-export` boot,
+whose panic path sends the crash ring. `ping` there fails with
+`NetAttach: NoDev`.
 
 ## 5. How POSIX fits
 
