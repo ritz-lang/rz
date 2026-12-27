@@ -4246,6 +4246,7 @@ that is empty, longer than 64 bytes or not printable ASCII without spaces is
 ```ritz
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
 import ritzlib.ipc { Client, Message, Watch, recv_within, send }
 import ritzlib.result { Result }
 import ritzlib.service { service_connect_within, service_serve }
@@ -4256,7 +4257,8 @@ fn serve_echo() -> Result<(), Errno>
     let _ = service_serve("echo")?
     let watch: Watch = Watch.new()
     loop
-        for client in watch.wait_clients(duration_secs(60))?
+        let clients: Vec<Client> = watch.wait_clients(duration_secs(60))?
+        for client in clients
             answer(@client)
 
 fn answer(client: @Client)
