@@ -68,7 +68,7 @@ How a poll answers (Pending / Ready) is PollAbi's alone.
 import copy
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields
-from typing import List, Dict, Set, Optional, Tuple
+from typing import List, Dict, Set, Optional, Tuple, Union
 import ritz_ast as rast
 from const_eval import fold_literal_i64
 from monomorph_core import mangle_generic_name
@@ -1424,7 +1424,7 @@ class SimpleBodyTransformer:
         return rast.AssignStmt(span=span, target=self.self_field(flag, span),
                                value=rast.BoolLit(span=span, value=live))
 
-    def live_flag(self, stmt: rast.AssignStmt) -> Optional[rast.Expr]:
+    def live_flag(self, stmt: Union[rast.AssignStmt, rast.AssignExpr]) -> Optional[rast.Expr]:
         """The live flag of the owned local `stmt` assigns to, as a place;
         None when it assigns to anything else."""
         target = stmt.target
@@ -1433,6 +1433,27 @@ class SimpleBodyTransformer:
         if isinstance(target, rast.Ident) and target.name in self.fields and target.name in self.flags:
             return self.self_field(self.flags[target.name], stmt.span)
         return None
+
+    def mark_part(self, written: rast.Expr, target: rast.Expr) -> None:
+        """Give the rewritten store target `target` the flag its old value's
+        drop reads, when `written` names a part of an owned local."""
+        flag = self.part_live_flag(written)
+        if flag is not None:
+            _ungroup(target).live_flag = flag
+
+    def part_live_flag(self, target: rast.Expr) -> Optional[rast.Expr]:
+        """The live flag of the local that the store `target` writes a part
+        of (`x.f = v`, `x.xs[i] = v`), as a place; None when the poll drops
+        no such local.  A step through a reference or a pointer is the
+        emitter's to tell: it reads the flag only for the local's own
+        storage."""
+        root = _ungroup(target)
+        while isinstance(root, (rast.Field, rast.Index)):
+            root = _ungroup(root.expr)
+        if root is target or not isinstance(root, rast.Ident):
+            return None
+        flag = self._flag_of(root.name)
+        return None if flag is None else self.self_field(flag, target.span)
 
     def _rewrite_block(self, node: rast.Block) -> rast.Block:
         """A block kept whole: each statement, and before it the clearing
@@ -1550,11 +1571,12 @@ class SimpleBodyTransformer:
             return self._rewrite_block(node)
         if isinstance(node, rast.BinOp) and node.op in ('&&', '||', 'and', 'or') and (self.flags or self.arm_flags):
             return self._rewrite_short_circuit(node)
-        if isinstance(node, rast.AssignStmt):
+        if isinstance(node, (rast.AssignStmt, rast.AssignExpr)):
             new = self._rewrite_fields(node)
             live = self.live_flag(node)
             if live is not None:
                 new.live_flag = live
+            self.mark_part(node.target, new.target)
             return new
         if isinstance(node, rast.ForStmt):
             new = copy.copy(node)
@@ -2015,6 +2037,7 @@ class _CfgBuilder:
                 self._own(stmt.name, stmt.span)
         elif isinstance(stmt, rast.AssignStmt):
             target = self.hoist(stmt.target)
+            self.rw.mark_part(stmt.target, target)
             self.lower_value(stmt.value, ('assign', stmt, target), loop)
         elif isinstance(stmt, rast.ReturnStmt):
             if stmt.value is None:
