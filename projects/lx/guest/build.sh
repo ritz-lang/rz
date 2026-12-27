@@ -15,8 +15,8 @@
 # alpine:3.20 with gcc, musl-dev, make and linux-headers: allnoconfig plus
 # STATIC, LFS, ASH, SH_IS_ASH, ASH_OPTIMIZE_FOR_SIZE, ASH_INTERNAL_GLOB,
 # ASH_ECHO, ASH_PRINTF, ASH_TEST, ASH_JOB_CONTROL, FEATURE_SH_STANDALONE,
-# FEATURE_PREFER_APPLETS, CAT, ECHO, ENV, FALSE, HEAD, KILL, LN, LS, MKDIR,
-# PRINTF, SLEEP, TEST, TRUE, UNAME and WC.
+# FEATURE_PREFER_APPLETS, CAT, CUT, ECHO, ENV, FALSE, GREP, HEAD, KILL, LN,
+# LS, MKDIR, PRINTF, SETSID, SLEEP, TEST, TOUCH, TRUE, UNAME and WC.
 #   make CFLAGS_busybox='-static -no-pie' EXTRA_CFLAGS=-fno-pie LDFLAGS=-no-pie
 #
 # iperf3-musl is iperf 3.17.1 (iperf-3.17.1.tar.gz from downloads.es.net,

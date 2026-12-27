@@ -87,8 +87,8 @@ import lib.owners {
 import lib.synth {
     PID_LIMIT, MapRow, Node, NodeClass, PidRecords, SynthFs, SynthHit, TaskView, fd_dirents,
     pid_dirents, proc_self_fd, readlink_bytes, synth_dirents,
-    synth_lookup_for, synth_text, proc_pid_path, ProcState, write_maps, write_meminfo,
-    write_net_dev, write_stat, write_status, write_uptime,
+    synth_lookup_for, synth_text, proc_pid_path, ProcState, write_children, write_maps,
+    write_meminfo, write_net_dev, write_stat, write_status, write_uptime,
 }
 import lib.layout {
     ACCOUNT_FILE_BYTES, GROUP_GPA, PASSWD_GPA,
@@ -98,6 +98,7 @@ import lib.layout {
     ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG, EBUSY, ENODEV, ENOENT, ENOLCK, ENOMEM,
     ENOSYS, ENOTDIR, ENOTTY, ESPIPE, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX, FIONCLEX, F_GETFD,
     F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA, IDTR_GPA, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE,
+    LINUX_CLOSE_RANGE,
     LINUX_DUP, LINUX_DUP2, LINUX_DUP3, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL,
     LINUX_FLOCK, LINUX_FSYNC, LINUX_FDATASYNC, LINUX_FORK, LINUX_TKILL, LINUX_TGKILL, LINUX_VFORK,
     LINUX_SETUID, LINUX_SETGID, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID,
@@ -489,8 +490,10 @@ var g_tty_gone: bool
 # Whether the host's stdin is a terminal, which the line buffer reads. Any
 # other stdin is read only by the guest's own reads of it.
 var g_stdin_tty: bool
+# Room for the longest: TASK_CAP children, a pid of 7 digits and its space each.
+const SYNTH_BYTES: i64 = TASK_CAP * 8
 # A synthesized file's bytes, made afresh for each read.
-var g_synth: [4096]u8
+var g_synth: [SYNTH_BYTES]u8
 var g_objs: ObjTable
 var g_ptimers: TimerTable
 var g_wall: WallClock
@@ -2327,6 +2330,39 @@ fn linux_close(fd: u64) -> i64
             drop_file_locks(file)
             close_slot(slot, plan)
         Err(_) => EBADF
+
+const CLOSE_RANGE_UNSHARE: u64 = 2
+const CLOSE_RANGE_CLOEXEC: u64 = 4
+
+# Close the descriptors `first` to `last`, or with CLOSE_RANGE_CLOEXEC have
+# exec close them. A number that is not open is passed over. A table that
+# other threads use is not unshared: ENOSYS.
+fn linux_close_range(first: u64, last: u64, flags: u64) -> i64
+    if first > last or (flags & (CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC)) != flags
+        return EINVAL
+    if (flags & CLOSE_RANGE_UNSHARE) != 0 and shares_files(g_cur)
+        return ENOSYS
+    let end: u64 = if last < FD_SLOTS then last + 1 else FD_SLOTS
+    for fd in first..end
+        if (flags & CLOSE_RANGE_CLOEXEC) != 0
+            g_fds.set_cloexec(fd as i64, true)
+            continue
+        # A wait runs the call again, which passes over those already closed.
+        if not may_close(fd as i64)
+            return 0
+        linux_close(fd)
+    0
+
+# Whether another live task uses the descriptor table `slot` does.
+fn shares_files(slot: i64) -> bool
+    let owner: i64 = files_owner(slot)
+    for i in 0..g_task_top
+        match g_run[i].kind
+            RunKind.Free | RunKind.Zombie => pass
+            RunKind.Ready | RunKind.Running | RunKind.Waiting =>
+                if i != slot and files_owner(i) == owner
+                    return true
+    false
 
 # Where /proc's listing puts its processes, past its fixed entries: pid P
 # is at PID_POS + P.
@@ -12233,6 +12269,32 @@ fn render_maps(out: @&Fill)
     row[0] = MapRow { lo: STACK_LO, hi: STACK_HI, read: true, write: true, exec: false, name: "[stack]" }
     write_maps(out, @row)
 
+# The children thread `forker` has, by pid: those it forked and those it
+# adopted, each until it is waited for.
+fn render_children(out: @&Fill, forker: i64)
+    var one: [1]i64 = [0]
+    loop
+        match child_after(forker, one[0])
+            Some(pid) =>
+                one[0] = pid
+                write_children(out, @one)
+            None => return
+
+# The lowest pid above `pid` of a child of thread `forker`. A zombie that
+# nobody waits for is already gone.
+fn child_after(forker: i64, pid: i64) -> Option<i64>
+    var best: Option<i64> = None
+    for i in 0..g_task_top
+        match g_run[i].kind
+            RunKind.Free => pass
+            RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie =>
+                let task: @Task = @g_tasks[i]
+                if task.pid != task.tgid or task.forker != forker or task.unwaited
+                    continue
+                if pid < task.pid < best.unwrap_or(I64_MAX)
+                    best = Some(task.pid)
+    best
+
 # The bytes of `node` as the calling task sees them, in g_synth: the
 # count, or EFBIG's stand-in EFAULT when they do not fit.
 fn render(node: Node, slot: i64) -> i64
@@ -12250,8 +12312,9 @@ fn render(node: Node, slot: i64) -> i64
                 ProcMeminfo => write_meminfo(@&out, pool_bytes(), pool_free_bytes())
                 ProcUptime => write_uptime(@&out, (now_ns(CLOCK_MONOTONIC) / (NS_PER_MS as u64)) as i64)
                 ProcNetDev => write_net_dev(@&out, g_nic)
+                ProcChildren => render_children(@&out, g_tasks[slot].pid)
                 ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups => unreachable("fixed text renders above")
-                ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory does not render")
+                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory does not render")
                 Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory does not render")
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
                 DevNull | DevZero | DevFull | DevRandom | DevUrandom => unreachable("a device does not render")
@@ -12296,9 +12359,9 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         DevNull => 0
         DevZero | DevFull => read_zeros(va, count)
         DevRandom | DevUrandom => linux_getrandom(va, count, 0)
-        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev => read_rendered(fd, node, va, count)
+        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => read_rendered(fd, node, va, count)
         ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups => read_rendered(fd, node, va, count)
-        ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory is EISDIR above")
+        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory is EISDIR above")
         Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory is EISDIR above")
         ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
 
@@ -12310,9 +12373,9 @@ fn write_synth(fd: i64, count: u64) -> i64
             match node
                 DevNull | DevZero | DevRandom | DevUrandom => as_count(count)
                 DevFull => ENOSPC
-                ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev => EBADF
+                ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => EBADF
                 ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | EtcPasswd | EtcGroup => EBADF
-                ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
+                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
                 Dev | DevPts | Sys | SysFs | SysCgroup => EBADF
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
         None => EBADF
@@ -12349,9 +12412,9 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
             if kept <= 0
                 return ENOENT
             host_open(kept, flags, mode)
-        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev => install_node(node, n)
+        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => install_node(node, n)
         ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups => install_node(node, n)
-        ProcRoot | ProcSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n)
+        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n)
         Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n)
         DevNull | DevZero | DevFull | DevRandom | DevUrandom => install_node(node, n)
 
@@ -14481,6 +14544,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_dup2(a1, a2)
     if nr == LINUX_DUP3
         return linux_dup3(a1, a2, a3)
+    if nr == LINUX_CLOSE_RANGE
+        return linux_close_range(a1 & U32_MAX, a2 & U32_MAX, a3 & U32_MAX)
     if nr == LINUX_GETDENTS
         return linux_getdents(a1, a2, a3)
     if nr == LINUX_OPENAT
