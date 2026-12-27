@@ -21,7 +21,7 @@ from pathlib import Path
 
 import pytest
 
-from test_ref_into_value import COMPILERS, RITZ1_BUILD
+from test_ref_into_value import COMPILERS, RITZ1_BUILD, _batch_compile, _emit, _link
 from test_table_rows import assert_runs
 
 pytestmark = pytest.mark.integration
@@ -124,6 +124,51 @@ GAPS = {"ritz0": {"a_suspended_chain_drops_each_level_once": 7293,
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_values_are_dropped_once_on_every_path(compiler, tmp_path):
     assert_runs(compiler, tmp_path, ROWS, GAPS.get(compiler))
+
+
+# ---- a mask wider than 64 bits, through rllvm ----------------------------
+#
+# A partly moved binding's glue fn takes its moved-field mask, one bit per
+# movable path. Past 64 paths the mask is an i96 or wider, which rllvm
+# splits into words but cannot take as a parameter. Harland has no clang to
+# fall back to, so these rows are compiled by rllvm alone and run.
+
+WIDE_FIELDS = 70
+
+WIDE = ("struct Wide\n" + "".join(f"    w{i}: Inner\n" for i in range(WIDE_FIELDS)) + "\n"
+        "fn wide() -> Wide\n    Wide { "
+        + ", ".join(f"w{i}: Inner {{ id: {i} }}" for i in range(WIDE_FIELDS)) + " }\n\n" + EAT)
+
+WIDE_ROWS = {
+    "a_wide_partly_moved_struct_drops_the_rest_once": (
+        held_across_returns("    let o: Wide = wide()\n    let got: i64 = eat(o.w67)\n",
+                            WIDE_FIELDS, WIDE), 0),
+    "a_wide_struct_moved_from_on_one_path_drops_the_rest_once": (
+        held_across_returns("    let o: Wide = wide()\n    if n == 1\n        let got: i64 = eat(o.w3)\n",
+                            WIDE_FIELDS, WIDE), 0),
+}
+
+
+def _rllvm_build(rllvm: Path):
+    """assert_runs's `build`: the module compiled by rllvm, never clang; clang
+    only links the object."""
+    def build(compiler, path, work):
+        ll = work / "main.ll"
+        comp = _emit(compiler, path, ll, work)
+        if comp.returncode != 0 or not ll.exists():
+            return False, comp.stdout + comp.stderr, None
+        obj = work / "main.o"
+        cc = subprocess.run([str(rllvm), "-c", str(ll), "-o", str(obj)],
+                            capture_output=True, text=True, timeout=300, check=False)
+        if cc.returncode != 0:
+            return False, cc.stderr, None
+        return _link(compiler, obj, work)[0].returncode == 0, "", work / "main"
+    return build
+
+
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
+def test_a_wide_mask_reaches_its_glue_fn_through_rllvm(compiler, rllvm, tmp_path):
+    assert_runs(compiler, tmp_path, WIDE_ROWS, build=_rllvm_build(rllvm), compile=_batch_compile)
 
 
 # ---- IR: the work does not grow with the drop sites ----------------------

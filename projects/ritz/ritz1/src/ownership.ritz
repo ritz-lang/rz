@@ -424,19 +424,26 @@ fn own_type_binding(s: @&EmitterState, name: StrView) -> OwnBinding
     b.paths = own_keep_paths(s.own, own_build_paths(s, name))
     b
 
-# The width of the mask parameter of `name`'s masked glue fn.
-pub fn own_glue_mask_width(s: @&EmitterState, name: StrView) -> i32
+# The IR type of the mask parameter of `name`'s masked glue fn: the mask
+# (`iN`), or `ptr` to it when it is too wide to pass (own_mask_by_address).
+pub fn own_glue_mask_param(s: @&EmitterState, name: StrView) -> String
     let b: OwnBinding = own_type_binding(s, name)
-    own_mask_width(@b)
+    let width: i32 = own_mask_width(@b)
+    if own_mask_by_address(width) then string_from("ptr") else own_mask_type(width)
 
 # The body of glue fn `g`: the value is the register `value`, and a masked
-# one's mask the register `mask`.
+# one's mask parameter the register `mask` (own_glue_mask_param).
 pub fn own_emit_glue_fn_body(s: @&EmitterState, g: GlueTurn, value: i32, mask: i32)
     if not g.masked
         own_emit_glue_body(s, value, g.name)
         return
     var b: OwnBinding = own_type_binding(s, g.name)
-    own_emit_masked_glue(s, value, @b, 0 - 1, mask)
+    let width: i32 = own_mask_width(@b)
+    var bits: i32 = mask
+    if own_mask_by_address(width)
+        bits = s.next_reg()
+        format_into(s, "  %.{bits} = load i{width}, ptr %.{mask}\n")
+    own_emit_masked_glue(s, value, @b, 0 - 1, bits)
 
 # The number of variants of the tagged enum `name` whose payload can be
 # move-only: Result's Ok and Err, Option's Some.
@@ -539,9 +546,29 @@ fn own_emit_binding_glue(s: @&EmitterState, b: *OwnBinding, ptr: i32, mask: i32)
         own_note_glue(s.own, name, true)
         let callee: String = ir_name(own_glue_symbol(name, true).as_view())
         let width: i32 = own_mask_width(b)
-        format_into(s, "  call void @{callee.as_view()}(ptr %.{ptr}, i{width} %.{mask})\n")
+        if own_mask_by_address(width)
+            let spill: i32 = own_entry_alloca(s, own_mask_type(width).as_view(), "glue mask")
+            format_into(s, "  store i{width} %.{mask}, ptr %.{spill}\n")
+            format_into(s, "  call void @{callee.as_view()}(ptr %.{ptr}, ptr %.{spill})\n")
+        else
+            format_into(s, "  call void @{callee.as_view()}(ptr %.{ptr}, i{width} %.{mask})\n")
     else
         own_emit_value_glue(s, ptr, own_binding_type(b), b.count)
+
+# The widest mask a glue fn takes by value. A wider one is split into words
+# by rllvm, which can load and store it but not pass it, so its glue fn takes
+# the address of a copy.
+const MASK_BY_VALUE_BITS: i32 = 64
+
+# True when a glue fn takes a mask `width` bits wide by address.
+fn own_mask_by_address(width: i32) -> bool
+    width > MASK_BY_VALUE_BITS
+
+# `iN`, the IR type of a mask `width` bits wide.
+fn own_mask_type(width: i32) -> String
+    var ty: String = string_new()
+    format_into(@&ty, "i{width}")
+    ty
 
 # the run-time mask is an integer of whole 32-bit words, one
 # bit per path (an i32 up to 32 paths, an i64 up to 64, ...): its width.
