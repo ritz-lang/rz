@@ -25,7 +25,11 @@
 #              the first scrub pass repairs it.
 #
 # Each boot that gets as far must mount /var read-write, and after each cut
-# `goliath2 check` must find the pool clean.
+# `goliath2 check` must find the pool clean, or one uberblock copy short of
+# the newest commit: a cut between the commit's four copy writes leaves that,
+# and the next mount rewrites the ring. tools/powercut_ring.py judges such a
+# disk (everything else clean, and a scrub of a copy checks clean);
+# tools/test_powercut_ring.sh, run first, proves its verdicts.
 #
 # A SIGKILLed QEMU keeps every write the guest issued, flushed or not. A
 # device that loses, reorders or tears unflushed writes, lies about a flush
@@ -103,6 +107,7 @@ done
 # The host's reader of the pool, built with the OS by build_os.sh.
 GOLIATH2="$PROJECTS_DIR/goliath/build/debug/goliath2"
 [ -x "$GOLIATH2" ] || setup_error "goliath2 not built: $GOLIATH2 (indium/tools/build_os.sh builds it)"
+bash "$SCRIPT_DIR/test_powercut_ring.sh" "$GOLIATH2" || exit 1
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
@@ -169,12 +174,25 @@ boot() {
     fi
 }
 
-# pool NAME clean|damaged: goliath2 check of the storage disk says so.
+# pool NAME clean|damaged: goliath2 check of the storage disk says so. A
+# disk one uberblock copy short counts as clean when powercut_ring.py accepts
+# it. Any failure prints the per-label txgs.
 pool() {
     local out got=clean
     out="$("$GOLIATH2" check "$DISK" 2>&1)" || got=damaged
+    if [ "$got" = damaged ] && [ "$2" = clean ]; then
+        if out="$(python3 "$SCRIPT_DIR/powercut_ring.py" judge "$GOLIATH2" "$DISK" 2>&1)"; then
+            echo "$out" | sed "s/^/  ($1) /"
+            echo "PASS ($1): goliath2 check finds the storage disk one uberblock copy short, which the next mount rewrites"
+            return
+        fi
+        echo "$out" | sed "s/^/  ($1) /"
+        echo "FAIL ($1): goliath2 check finds the storage disk damaged, want clean"
+        exit 1
+    fi
     if [ "$got" != "$2" ]; then
         echo "$out" | head -30 | sed "s/^/  ($1) /"
+        python3 "$SCRIPT_DIR/powercut_ring.py" txgs "$GOLIATH2" "$DISK" 2>&1 | sed "s/^/  ($1) /"
         echo "FAIL ($1): goliath2 check finds the storage disk $got, want $2"
         exit 1
     fi
