@@ -201,6 +201,10 @@
 #   mode 42 (QUIESCE_REVOKE): step 2, then 3 CapRevoke of the IRQ handle
 #                   is 0 (the kernel quiesces the device there), 4
 #                   DrvDmaFree of the run is then Errno.Perm. Exit.
+#   mode 43 (QUIESCE_TRUSTED): step 2 on a trusted device, then 3
+#                   DrvDmaFree of the run is Errno.Busy, 4 the run is
+#                   still mapped: written again (a #PF would kill the
+#                   process, status 142). Exit.
 #   modes 50-51: the process's SIMD state survives preemption and a
 #                   trap. Both derive a pattern P from their pid and put it
 #                   in the low 64-bit halves of xmm0 and xmm2 (P+1); MOVQ
@@ -267,6 +271,7 @@
 .equ DRIVER_STUB_QUIESCE, 40
 .equ DRIVER_STUB_QUIESCE_DMA, 41
 .equ DRIVER_STUB_QUIESCE_REVOKE, 42
+.equ DRIVER_STUB_QUIESCE_TRUSTED, 43
 .equ DRIVER_STUB_SIMD_SPIN, 50
 .equ DRIVER_STUB_SIMD_TRAP, 51
 .equ DRIVER_STUB_VM_CREATE, 60
@@ -311,6 +316,7 @@
 .equ EVENT_DATA,      1
 .equ ERRNO_PERM,      -1
 .equ ERRNO_INVAL,     -22
+.equ ERRNO_BUSY,      -16
 .equ KEPT_COUNT,      0x5A        # out_count before a call that must not write it
 # Mode 6 (postinit.ritz SHM_TEST_*): a WaitSource after the two out slots,
 # the stub's handles (index | generation << 32, a fresh table's second and
@@ -422,7 +428,7 @@ driver_stub_start:
     je .Ldriver_stub_dma_free
     cmpq $DRIVER_STUB_QUIESCE, %r12
     jb .Ldriver_stub_not_quiesce
-    cmpq $DRIVER_STUB_QUIESCE_REVOKE, %r12
+    cmpq $DRIVER_STUB_QUIESCE_TRUSTED, %r12
     jbe .Ldriver_stub_quiesce
 .Ldriver_stub_not_quiesce:
     cmpq $DRIVER_STUB_CONSOLE_POLL, %r12
@@ -1629,7 +1635,7 @@ driver_stub_start:
 .Lretire_wait_done:
     ret
 
-# Modes 40-42. r14 = the DmaAlloc, on the user stack; r15 = the failing
+# Modes 40-43. r14 = the DmaAlloc, on the user stack; r15 = the failing
 # step; r13 = the IRQ handle.
 .Ldriver_stub_quiesce:
     subq $16, %rsp
@@ -1655,6 +1661,8 @@ driver_stub_start:
     cmpq %rcx, %rax
     jne .Lquiesce_fail
     movq $-1, (%rax)
+    cmpq $DRIVER_STUB_QUIESCE_TRUSTED, %r12
+    je .Lquiesce_trusted
     cmpq $DRIVER_STUB_QUIESCE_REVOKE, %r12
     jne .Lquiesce_pass
     movl $3, %r15d                       # 3: let go of the device
@@ -1672,6 +1680,20 @@ driver_stub_start:
     cmpq $ERRNO_PERM, %rax
     jne .Lquiesce_fail
 .Lquiesce_pass:
+    xorl %r15d, %r15d
+    jmp .Lquiesce_fail
+.Lquiesce_trusted:
+    movl $3, %r15d                       # 3: a trusted run is not freed live
+    movq $SYS_DRV_DMA_FREE, %rax
+    movq %r13, %rdi
+    movabsq $DRV_DMA_BASE, %rsi
+    movl $DMA_TEST_SIZE, %edx
+    syscall
+    cmpq $ERRNO_BUSY, %rax
+    jne .Lquiesce_fail
+    movl $4, %r15d                       # 4: and stays mapped
+    movabsq $DRV_DMA_BASE, %rcx
+    movq $-2, (%rcx)
     xorl %r15d, %r15d
 .Lquiesce_fail:
     movl %r15d, %edi

@@ -18,7 +18,7 @@ kernel PML4 and before vmm_free_pml4:
    DRIVER_GONE on the consumer.
 
 The behaviour is the drv-quiesce boot test (postinit.ritz, stub modes
-40-42). These source checks pin the order it can't observe, and the run
+40-43). These source checks pin the order it can't observe, and the run
 table's per-device take is host-tested with the real mm/dma_runs.ritz in
 test_harland_dma_free.py.
 """
@@ -145,11 +145,37 @@ def test_dropping_the_last_irq_handle_quiesces_before_the_owner_goes():
 
 
 @pytest.mark.unit
-def test_boot_test_is_listed_and_its_stub_modes_are_40_to_42():
+def test_boot_test_is_listed_and_its_stub_modes_are_40_to_43():
     src = POSTINIT.read_text()
     assert 'boot_test_result("drv-quiesce", drv_quiesce_self_test())' in src
+    assert "trusted = quiesce_trusted(page, reset, irq)" in _fn_body(src, "drv_quiesce_self_test")
     stub = STUB.read_text()
-    for name, num in (("QUIESCE", 40), ("QUIESCE_DMA", 41), ("QUIESCE_REVOKE", 42)):
+    for name, num in (("QUIESCE", 40), ("QUIESCE_DMA", 41), ("QUIESCE_REVOKE", 42),
+                      ("QUIESCE_TRUSTED", 43)):
         assert re.search(rf"^\.equ DRIVER_STUB_{name},\s+{num}$", stub, re.M), name
         assert re.search(rf"^const DRIVER_STUB_{name}: u64 = {num}$", src, re.M), name
     assert " drv-quiesce" in BOOT_SH.read_text()
+
+
+@pytest.mark.unit
+def test_a_trusted_run_is_not_freed_live_and_the_refusal_changes_nothing():
+    """A trusted device reaches its runs at their physical addresses: DrvDmaFree
+    answers Errno.Busy before it takes the run or revokes a queue lent from it,
+    so the run stays recorded and mapped for the quiesce to free."""
+    body = _fn_body(DRIVER.read_text(), "drv_dma_free")
+    refuse = body.index("if not frees_runs_live(drv_device_dma(object_id))")
+    assert body.index("return Errno.Busy as i64", refuse) < body.index("dma_run_take(")
+    assert refuse < body.index("queue_revoke_run(")
+
+
+@pytest.mark.unit
+def test_a_stuck_trusted_reset_turns_bus_mastering_off_before_the_runs_go():
+    """Nothing else stops a trusted device's DMA: when its reset is not read
+    back, bus mastering goes off (read back) before its runs are quarantined."""
+    src = DRIVER.read_text()
+    dev = _fn_body(src, "quiesce_device")
+    stop = dev.index("if not reset_ok and not frees_runs_live(dev.hw.dma)")
+    assert dev.index("device_reset(dev.hw.reset)") < stop < dev.index("dma_run_take_device(")
+    assert "trusted_bus_stop(pid, dev.hw.bus)" in dev
+    off = _fn_body(src, "bus_master_off")
+    assert "pci_disable_bus_master(dev)" in off and "not pci_bus_master_on(dev)" in off

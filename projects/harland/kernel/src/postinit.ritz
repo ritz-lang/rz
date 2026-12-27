@@ -35,7 +35,8 @@ import ipc.message { Message, MSG_FLAG_NONE }
 import ipc.channel { ChannelEndpoint, ChannelPair, channel_create, channel_send, channel_recv, channel_close, channel_debug_print }
 import ipc.cap_selftest { ipc_cap_selftest }
 import syscall.errno { Errno }
-import drivers.pci { pci_print_all_devices }
+import drivers.pci { PCI_CMD_BUS_MASTER, PCI_CMD_MEMORY_SPACE, pci_print_all_devices }
+import driver_abi.dma { DmaMode }
 import drivers.msix { msix_print_all, msix_vector_alloc, msix_vector_count }
 import drivers.virtio.net { virtio_net_msix_enabled, virtio_net_irq_count, virtio_net_rx_wait_count, virtio_net_rx_halt_count }
 import drivers.ahci.ahci { ahci_enable_msi, ahci_msi_read_check, ahci_irq_count, ahci_irq_wait_count, ahci_irq_missed_count }
@@ -147,8 +148,8 @@ import mm.shm { shm_live, shm_retire }
 import proc.waitset { waitset_inbox_len, shm_latch_post }
 import driver_abi.wait { DEVICE_WAIT_MS, EVENT_DRIVER_GONE, SHM_DETACH_TIMEOUT_MS }
 import drivers.virtio.window { phys_range, phys_range_none, vio_window_add, vio_window_remove }
-import syscall.runtime.driver { devices }
-import drivers.device_grant { DeviceGrant, DeviceIrq, DeviceReset }
+import syscall.runtime.driver { devices, drv_device_fit }
+import drivers.device_grant { DeviceBus, DeviceGrant, DeviceIrq, DeviceReset }
 import ritzlib.harland.device { DeviceClass }
 import net.ring1 { net_ring1_vector, net_ring1_nic_name }
 import drivers.virtio.common { VIRTIO_RESET_TIMEOUT_US, vio_reset_force_stuck }
@@ -2709,9 +2710,20 @@ fn frame_ring_self_test() -> bool
 #   * The driver drops its IRQ handle (mode 42): the device is quiesced
 #     there, while the process lives (its exit no longer owns the device),
 #     and the run is freed once by its exit.
+# Then the same double recorded trusted (DmaMode.Trusted, RING1_DRIVER.md
+# "Trusted DMA"), its PCI COMMAND word at QUIESCE_COMMAND_OFF:
+#   * Reset reads back 0 (mode 43): DrvDmaFree of the live run is
+#     Errno.Busy and the run stays mapped; the exit frees it once, bus
+#     mastering stays on and the device stays fit.
+#   * A double that never reads 0 (mode 41): the run is quarantined and
+#     nothing freed, bus mastering reads back off (memory space kept), and
+#     the device is unfit.
 const DRIVER_STUB_QUIESCE: u64 = 40
 const DRIVER_STUB_QUIESCE_DMA: u64 = 41
 const DRIVER_STUB_QUIESCE_REVOKE: u64 = 42
+const DRIVER_STUB_QUIESCE_TRUSTED: u64 = 43
+const QUIESCE_COMMAND_OFF: u64 = 0x04        # the PCI COMMAND register's offset
+const QUIESCE_COMMAND_ON: u16 = PCI_CMD_MEMORY_SPACE | PCI_CMD_BUS_MASTER
 const QUIESCE_TEST_IRQ: u64 = 0xFFFF4733A
 const QUIESCE_TEST_SID: u32 = 0xFFFF_FFFF       # ffff:ff:1f.7: no real function
 const QUIESCE_STATUS_OFF: u64 = 0x14         # virtio_pci_common_cfg.device_status
@@ -2879,6 +2891,85 @@ fn quiesce_revoked(page: u64) -> bool
     klog("\n")
     driver == 0 and status == 0 and masked and window.kept() == 0 and newly == 0
 
+fn quiesce_command(page: u64) -> *u16
+    phys_to_virt(page + QUIESCE_COMMAND_OFF) as *u16
+
+# The trusted double as a live device: quiesce_arm, memory space and bus
+# mastering on.
+fn quiesce_arm_trusted(page: u64)
+    quiesce_arm(page)
+    volatile_store(quiesce_command(page), QUIESCE_COMMAND_ON)
+
+# A trusted double whose reset reads back 0: the live run is not freed
+# (mode 43), the exit frees it once, and bus mastering is left alone.
+fn quiesce_trusted_clean(page: u64) -> bool
+    quiesce_arm_trusted(page)
+    let quarantined: u64 = dma_quarantined_pages()
+    let before: PageMark = page_mark()
+    let driver: i64 = quiesce_run_driver(DRIVER_STUB_QUIESCE_TRUSTED, 0)
+    let window = PageWindow { before: before, after: page_mark() }
+    let newly: u64 = dma_quarantined_pages() - quarantined
+    let status: u8 = quiesce_status(page)
+    let command: u16 = volatile_load(quiesce_command(page))
+    let fit: bool = drv_device_fit(QUIESCE_TEST_IRQ)
+    klog("  trusted, reset reads 0: driver ")
+    klog_dec(driver)
+    klog(", status ")
+    klog_dec(status as i64)
+    klog(", ")
+    window.log()
+    if command != QUIESCE_COMMAND_ON
+        klog(", the COMMAND word changed")
+    if not fit
+        klog(", the device is unfit")
+    klog("\n")
+    let device_kept: bool = quiesce_masked(page) and command == QUIESCE_COMMAND_ON and fit
+    driver == 0 and status == 0 and device_kept and window.kept() == 0 and newly == 0
+
+# A trusted double that never reads 0: the run is quarantined, bus
+# mastering goes off and reads back off, and the device is unfit.
+fn quiesce_trusted_stuck(page: u64) -> bool
+    quiesce_arm_trusted(page)
+    vio_reset_force_stuck(phys_to_virt(page + QUIESCE_STATUS_OFF))
+    let quarantined: u64 = dma_quarantined_pages()
+    let before: PageMark = page_mark()
+    let driver: i64 = quiesce_run_driver(DRIVER_STUB_QUIESCE_DMA, 0)
+    vio_reset_force_stuck(0)
+    let window = PageWindow { before: before, after: page_mark() }
+    let newly: u64 = dma_quarantined_pages() - quarantined
+    let command: u16 = volatile_load(quiesce_command(page))
+    let fit: bool = drv_device_fit(QUIESCE_TEST_IRQ)
+    klog("  trusted, reset never reads 0: driver ")
+    klog_dec(driver)
+    klog(", ")
+    klog_dec(newly as i64)
+    klog(" pages quarantined, ")
+    window.log()
+    if (command & PCI_CMD_BUS_MASTER) != 0
+        klog(", bus mastering is still on")
+    if (command & PCI_CMD_MEMORY_SPACE) == 0
+        klog(", memory space went off too")
+    if fit
+        klog(", the device is still fit")
+    klog("\n")
+    let stopped: bool = command == PCI_CMD_MEMORY_SPACE and not fit
+    let held: bool = newly == QUIESCE_RUN_PAGES and window.kept() == QUIESCE_RUN_PAGES as i64
+    driver == 0 and stopped and held
+
+# The double recorded again, trusted, with its COMMAND word: both trusted
+# cases on a fresh (fit) row.
+fn quiesce_trusted(page: u64, reset: DeviceReset, irq: DeviceIrq) -> bool
+    devices.remove(QUIESCE_TEST_IRQ)
+    var double: DeviceGrant = DeviceGrant.bare(QUIESCE_TEST_SID, reset, irq)
+    double.dma = DmaMode.Trusted
+    double.bus = DeviceBus.Command(quiesce_command(page) as u64)
+    if not devices.add(QUIESCE_TEST_IRQ, QUIESCE_TEST_SID, Some(DeviceClass.Net), double)
+        klog("  trusted device not recorded\n")
+        return false
+    let clean: bool = quiesce_trusted_clean(page)
+    let stuck: bool = quiesce_trusted_stuck(page)
+    clean and stuck
+
 fn drv_quiesce_self_test() -> bool
     klog("\nTesting driver_quiesce on a device double...\n")
     let page: u64 = pmm_alloc_page()
@@ -2899,17 +2990,19 @@ fn drv_quiesce_self_test() -> bool
     var clean: bool = false
     var stuck: bool = false
     var revoked: bool = false
+    var trusted: bool = false
     if bound
         clean = quiesce_clean(page)
         stuck = quiesce_stuck(page)
         revoked = quiesce_revoked(page)
+        trusted = quiesce_trusted(page, reset, irq)
     else
         klog("  device not recorded\n")
     sched_stop()
     devices.remove(QUIESCE_TEST_IRQ)
     irq_object_unregister(QUIESCE_TEST_IRQ)
     pmm_free_page(page)
-    clean and stuck and revoked
+    clean and stuck and revoked and trusted
 
 const DRIVER_STUB_VM_CREATE: u64 = 60
 const DRIVER_STUB_VM_HOLD: u64 = 61
