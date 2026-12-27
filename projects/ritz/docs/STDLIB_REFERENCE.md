@@ -3327,9 +3327,9 @@ fn serve(args: Span<StrView>, turns: i64)
 | `Supervised.answer(clients: u64)` | answer the waiting request, if any: a Ping with Pong and `clients`, any other op `UnknownOp` |
 | `pong_to(op: Option<ControlOp>, clients: u64) -> Result<u64, ControlRefusal>` | that answer, for a service serving the page itself |
 | `control_at(bytes: [u8]) -> Option<Control>` | a view of a mapping at least `CONTROL_BYTES` long |
-| `Control.ask(op, buf_handle, buf_bytes, arg) -> u32` | svcd: ask, the request's sequence |
+| `Control.ask(op, buf_handle, buf_bytes, arg) -> Result<u32, AskError>` | svcd: ask, the request's sequence; `PingUnanswered(seq)`, the page untouched, while a Ping waits |
 | `Control.answer_of(seq) -> Option<Result<u64, AnswerError>>` | svcd: the answer, `None` until written |
-| `Control.settled(seq) -> bool` | svcd: request `seq`, or a later one, is answered |
+| `Control.ponged(seq) -> bool` | svcd: request `seq` is answered and not refused, or a later one is answered |
 | `Control.unanswered() -> Option<u32>` | svcd: the request still waiting, if any |
 | `Control.said_ready() -> bool` / `Control.say_ready()` | the Ready word, read and set |
 | `Control.next_asked() -> Option<Asked>` / `Control.answer(seq, outcome, took_us)` | the service: the waiting request, and its answer |

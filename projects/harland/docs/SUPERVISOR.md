@@ -327,8 +327,11 @@ swap's successor, which maps nothing before it holds the device, says it
 with a bare DATA instead, and svcd counts it ready once it has adopted.
 `Ping`, `Activate` and `Drain` are three more ops on it; the answer to `Ping`
 is `Pong`, and to `Drain`, `Drained`. The page holds one request at a time,
-so svcd sends no `Ping` while another op is unanswered, and an answer to a
-later op counts as the Pong. A service without a control page is not pinged
+so svcd sends no `Ping` while another op is unanswered, asks no op over an
+unanswered `Ping` (the service may be reading it; svcd waits for its answer
+within the op's own limit), and an answer to a later op counts as the Pong.
+A refused `Ping` is no Pong: a frozen netd refuses it `WrongState`, and
+serves nothing. A service without a control page is not pinged
 or drained; §15.3 says when it is ready. A service answers through
 `Supervised` (`say_ready`, then `answer(clients)` each turn of its loop);
 netd, authd and resolvd do. Built (O3): `Ready`, `Ping` and `health_ms`
@@ -344,7 +347,7 @@ those services are not started; the others are. A service not `Ready` within
 ### 5.3 Restart on crash
 
 A crash is: the job's first process exits non-zero or faults; three
-`Ping`s in a row unanswered (each after 1 s); or `Ready` not sent within
+`Ping`s in a row unanswered or refused (each after 1 s); or `Ready` not sent within
 `health_ms`. On a crash svcd:
 
 1. kills the whole job, so no helper outlives it;

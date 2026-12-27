@@ -20,6 +20,11 @@
 # Each sequence store follows a fence(), so the plain fields written before
 # it are visible to whoever loads that sequence (LANGUAGE_SPEC §18.5).
 #
+# svcd asks nothing over a Ping the service has not answered: the service
+# may have loaded the Ping's sequence and not yet read its op, and would
+# take the new op for the Ping's. A request svcd itself gave up on may be
+# overtaken, as a Thaw overtakes the Freeze it cancels.
+#
 # svcd names the page on the service's command line, `--control SEED`,
 # with the seed index it put the page at. A service never guesses it from
 # its seeds' types: one the kernel spawns (netd) holds SHM seeds of its own,
@@ -137,6 +142,10 @@ pub enum AnswerError
     Refused(ControlRefusal)
     BadStatus(u32)              # a status no refusal has
 
+# Why svcd could not ask a request.
+pub enum AskError
+    PingUnanswered(u32)         # this Ping's sequence: ask again once it is answered
+
 # The page's layout. `asked`, `answered` and `ready` are read and written
 # only through the atomics below; the rest are plain.
 pub struct ControlPage
@@ -224,16 +233,24 @@ impl Control
 
     # svcd: ask `op`, with the buffer the service holds as `buf_handle`,
     # `buf_bytes` long (0 for none), and the op's argument. The request's
-    # sequence.
-    pub fn ask(self: @Control, op: ControlOp, buf_handle: u64, buf_bytes: u64, arg: u64) -> u32
+    # sequence; PingUnanswered, the page untouched, while a Ping waits.
+    pub fn ask(
+        self: @Control, op: ControlOp, buf_handle: u64, buf_bytes: u64, arg: u64,
+    ) -> Result<u32, AskError>
         self.ask_by(op, buf_handle, buf_bytes, arg, 0)
 
     # svcd: ask as `ask` does, with a deadline on CLOCK_MONOTONIC: a Freeze
     # the service cannot finish by then is refused Late, nothing frozen.
     pub fn ask_by(
         self: @Control, op: ControlOp, buf_handle: u64, buf_bytes: u64, arg: u64, deadline_ns: u64,
-    ) -> u32
+    ) -> Result<u32, AskError>
         let p = self.page
+        # svcd alone writes `op`, so its own earlier store reads back whole.
+        match self.unanswered()
+            Some(waiting) =>
+                if p.op == ControlOp.Ping as u32
+                    return Err(AskError.PingUnanswered(waiting))
+            None => pass
         # The sequence only has to differ from the last one answered.
         let seq: u32 = self.load_word(ASKED_OFF) +% 1
         p.op = op as u32
@@ -247,7 +264,7 @@ impl Control
         p.deadline_ns = deadline_ns
         fence()
         self.store_word(ASKED_OFF, seq)
-        seq
+        Ok(seq)
 
     # svcd: the answer to request `seq`, None until the service has written
     # it. Ok(the bytes written), or why it refused.
@@ -262,9 +279,15 @@ impl Control
             Some(r) => Some(Err(AnswerError.Refused(r)))
             None => Some(Err(AnswerError.BadStatus(p.status)))
 
-    # svcd: true once request `seq`, or one asked after it, is answered.
-    pub fn settled(self: @Control, seq: u32) -> bool
-        (self.load_word(ANSWERED_OFF) -% seq) < SEQ_HALF
+    # svcd: true once request `seq` is answered and not refused, or one
+    # asked after it is answered: the Pong to a Ping. A refusal is no Pong,
+    # since a service refusing Pings (a frozen netd) serves nothing.
+    pub fn ponged(self: @Control, seq: u32) -> bool
+        let answered: u32 = self.load_word(ANSWERED_OFF)
+        if answered != seq
+            return (answered -% seq) < SEQ_HALF
+        fence()
+        (*self.page).status == 0
 
     # svcd: the sequence of the request the service has not answered yet;
     # None when every request is answered.

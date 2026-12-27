@@ -222,7 +222,7 @@ done
 hung=$(grep -ac "^\[svcd\] health_mute hung: not ready in 500 ms" "$LOG")
 [ "$hung" -eq 6 ] || fail "health_mute was ended $hung time(s) for not saying Ready in 500 ms, not six"
 has "[svcd] health_mute is ready" && fail "health_mute never said Ready and was made ready"
-hung=$(grep -ac "^\[svcd\] health_deaf hung: 3 pings in a row unanswered" "$LOG")
+hung=$(grep -ac "^\[svcd\] health_deaf hung: 3 pings in a row without a pong" "$LOG")
 [ "$hung" -eq 6 ] || fail "health_deaf was ended $hung time(s) for three unanswered Pings, not six"
 [ "$(grep -ac "^\[health_probe\] deaf from now on" "$LOG")" -eq 6 ] \
     || fail "health_deaf did not answer its first Ping in each run"

@@ -108,6 +108,7 @@ pub enum CopyError
     Notify(Errno)               # the service could not be woken
     NoAnswer(i64)               # nothing within this many ms
     Answer(AnswerError)         # the service refused, or answered nonsense
+    Busy(i64)                   # a Ping still unanswered after this many ms: nothing asked
 
 impl CopyError
     # Why the service refused: None when it did not answer with a refusal.
@@ -120,6 +121,18 @@ impl CopyError
             Buffer(_) => None
             Notify(_) => None
             NoAnswer(_) => None
+            Busy(_) => None
+
+    # True when the service may have done what was asked though svcd saw no
+    # answer: only silence, since a refused or never-asked request did
+    # nothing.
+    pub fn maybe_acted(self: @CopyError) -> bool
+        match *self
+            NoAnswer(_) => true
+            Buffer(_) => false
+            Notify(_) => false
+            Answer(_) => false
+            Busy(_) => false
 
     pub fn describe(self: @CopyError) -> String
         var out: String = string_new()
@@ -127,6 +140,7 @@ impl CopyError
             Buffer(e) => format_into(@&out, "no buffer for the copy: {e.name()}")
             Notify(e) => format_into(@&out, "could not wake the service: {e.name()}")
             NoAnswer(ms) => format_into(@&out, "the service did not answer in {ms} ms")
+            Busy(ms) => format_into(@&out, "a ping was still unanswered after {ms} ms")
             Answer(e) =>
                 match e
                     Refused(why) => format_into(@&out, "the service refused: {why.name()}")
@@ -149,11 +163,11 @@ impl ControlShm
         self: @ControlShm, op: ControlOp, theirs: u64, bytes: u64, arg: u64, deadline_ns: u64,
         limit_us: i64,
     ) -> Result<u64, CopyError>
-        let seq: u32 = self.page.ask_by(op, theirs, bytes, arg, deadline_ns)
+        let started: Instant = Instant.now()
+        let seq: u32 = self.ask_when_free(op, theirs, bytes, arg, deadline_ns, limit_us)?
         match shm_notify(self.shm.handle as u64, CONTROL_EVENT_DATA)
             Ok(_) => pass
             Err(e) => return Err(CopyError.Notify(e))
-        let started: Instant = Instant.now()
         loop
             match self.page.answer_of(seq)
                 Some(answered) =>
@@ -164,6 +178,25 @@ impl ControlShm
             let left_us: i64 = limit_us - started.elapsed().as_micros()
             if left_us <= 0
                 return Err(CopyError.NoAnswer(limit_us / US_PER_MS))
+            let _ = self.park((left_us + US_PER_MS - 1) / US_PER_MS)
+
+    # Ask `op` once the page is free, waiting out a Ping the service has not
+    # answered (it may be reading it) at most `limit_us`, parked between
+    # looks: the request's sequence, or Busy with nothing asked.
+    fn ask_when_free(
+        self: @ControlShm, op: ControlOp, theirs: u64, bytes: u64, arg: u64, deadline_ns: u64,
+        limit_us: i64,
+    ) -> Result<u32, CopyError>
+        let started: Instant = Instant.now()
+        loop
+            match self.page.ask_by(op, theirs, bytes, arg, deadline_ns)
+                Ok(seq) => return Ok(seq)
+                Err(e) =>
+                    match e
+                        PingUnanswered(_) => pass
+            let left_us: i64 = limit_us - started.elapsed().as_micros()
+            if left_us <= 0
+                return Err(CopyError.Busy(limit_us / US_PER_MS))
             let _ = self.park((left_us + US_PER_MS - 1) / US_PER_MS)
 
     # How long the service said it spent on its last answer.
@@ -181,9 +214,13 @@ impl ControlShm
         match self.page.unanswered()
             Some(seq) => return seq
             None => pass
-        let seq: u32 = self.page.ask(ControlOp.Ping, 0, 0, 0)
-        let _ = shm_notify(self.shm.handle as u64, CONTROL_EVENT_DATA)
-        seq
+        match self.page.ask(ControlOp.Ping, 0, 0, 0)
+            Ok(seq) =>
+                let _ = shm_notify(self.shm.handle as u64, CONTROL_EVENT_DATA)
+                seq
+            Err(e) =>
+                match e
+                    PingUnanswered(waiting) => waiting
 
     # The page's view, for svcd to read Ready and Pongs on.
     pub fn view(self: @ControlShm) -> Control
@@ -234,7 +271,8 @@ fn ask_copy(
     let theirs: i64 = match buffer.grant_to(pid, SHM_RIGHT_READ | SHM_RIGHT_WRITE)
         Ok(h) => h
         Err(e) => return Err(CopyError.Buffer(e))
-    let seq: u32 = control.page.ask(op, theirs as u64, buffer.size() as u64, 0)
+    let limit_us: i64 = COPY_LIMIT_MS * US_PER_MS
+    let seq: u32 = control.ask_when_free(op, theirs as u64, buffer.size() as u64, 0, 0, limit_us)?
     match shm_notify(control.shm.handle as u64, CONTROL_EVENT_DATA)
         Ok(_) => Ok(seq)
         Err(e) => Err(CopyError.Notify(e))
