@@ -251,8 +251,10 @@ session grants it a copy holding WRITE alone when the app registry lists
 `gpu` stage shows both on a virtio-gpu with `/bin/gpu-probe`. A program
 in a terminal pane holds no line of its own: it prints `gpu <its pid>` as
 a session-control OSC, prismterm relays it, and types the session's answer
-back into the pane as `ESC ] 5466 ; gpu ; granted <handle>` or `refused
-<why>` (`term/request_osc.ritz`, `request_gpu_in_pane`). The session
+back into the pane as `ESC ] 5466 ; gpu ; <pid> ; granted <handle>` or
+`refused <why>` (`term/request_osc.ritz`, `request_gpu_in_pane`). Whoever
+waits for an answer skips one that names another pid: it is late, and its
+handle is in that process's table. The session
 grants it when the pid descends from that terminal and the terminal's
 registry entry lists `gpu`; the built-in `prismterm` entry does.
 `vulkan-samples` asks so before it opens the device, and the `gpu` stage's
