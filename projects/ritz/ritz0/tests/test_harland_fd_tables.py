@@ -327,10 +327,24 @@ pub fn ns_stub_link(to: StrView) -> u64
         g_linked = add(to.ptr, to.len, c"", 0)
     STUB_FILE
 
-pub fn namespace_name_of(ns: *Namespace, file: u64, out: [u8]) -> Option<StrView>
+pub enum NameOfError
+    Unnamed     # no entry has the identity
+    TooLong     # an entry has it, but no path to one fits the buffer
+
+# Paths here are 16 bytes, so no name can outgrow a real buffer: burying
+# stands for a move of a directory above every name of STUB_FILE that took
+# them all past AT_PATH_MAX (goliath's own tests build that tree).
+var g_buried: bool = false
+
+pub fn ns_stub_bury()
+    g_buried = true
+
+pub fn namespace_name_of(ns: *Namespace, file: u64, out: [u8]) -> Result<StrView, NameOfError>
     if file != STUB_FILE or g_linked == 0
-        return None
-    Some(StrView { ptr: @g_paths[g_linked][0], len: g_lens[g_linked] })
+        return Err(NameOfError.Unnamed)
+    if g_buried or g_lens[g_linked] > out.len
+        return Err(NameOfError.TooLong)
+    Ok(StrView { ptr: @g_paths[g_linked][0], len: g_lens[g_linked] })
 
 pub fn namespace_identify(ns: @&Namespace, path: StrView) -> Result<u64, ErrorCode>
     Err(ErrorCode.NotFound)
@@ -1363,6 +1377,59 @@ LINK_CLAIMS = {1: "init gets a table", 2: "open /a for writing as 3, dup as 4",
 def test_a_link_reaches_every_fd_open_on_its_name(compiler, tmp_path):
     rc = _run(compiler, tmp_path, LINK, FS_MODULES)
     assert rc == 0, f"{compiler}: {LINK_CLAIMS.get(rc, f'exit {rc}')}"
+
+
+# A linked file whose every name a directory move has taken past AT_PATH_MAX
+# still exists, so its bytes are owed somewhere: fsync and close answer
+# ENAMETOOLONG (fs_commit_target) and write nothing.
+BURIED = FS_PRELUDE + """\
+import serial { StrView }
+import ritzlib.result
+import goliath.namespace { ns_stub_bury }
+
+# Whether `r` is the Err `want`.
+fn fails_with(r: Result<(), Errno>, want: Errno) -> bool
+    match r
+        Ok(_) => false
+        Err(e) => e as i64 == want as i64
+
+fn main() -> i32
+    let base: i64 = heap_live()
+    if fs_process_start(1) != 0
+        return 1
+    if open_path("/a", O_WRONLY, 420) != 3 or sys_fs_write(3, c"kid", 3) != 3
+        return 2
+    let from: StrView = StrView { ptr: c"/a", len: 2 }
+    let to: StrView = StrView { ptr: c"/l", len: 2 }
+    if sys_link(from, to).is_err()
+        return 3
+    ns_stub_bury()
+    let writes: i32 = stub_writes()
+    if not fails_with(sys_fsync(3), Errno.NameTooLong)
+        return 4
+    if stub_writes() != writes or stub_holds(c"/l", 2, c"kid", 3)
+        return 5
+    if sys_close(3) != Errno.NameTooLong as i64
+        return 6
+    if stub_writes() != writes or is_fs_fd(3)
+        return 7
+    if fs_process_end() != 0 or heap_live() != base or stub_open_holds() != 0
+        return 8
+    0
+"""
+
+BURIED_CLAIMS = {1: "init gets a table", 2: "open /a for writing as 3 and write",
+                 3: "link /a to /l", 4: "fsync is ENAMETOOLONG, not 0",
+                 5: "the failed fsync wrote nothing", 6: "close is ENAMETOOLONG, not 0",
+                 7: "the failed close wrote nothing, and the fd is gone",
+                 8: "exit leaks nothing"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_linked_file_named_past_path_max_fails_fsync_and_close(compiler, tmp_path):
+    rc = _run(compiler, tmp_path, BURIED, FS_MODULES)
+    assert rc == 0, f"{compiler}: {BURIED_CLAIMS.get(rc, f'exit {rc}')}"
 
 
 # --- where the process layer calls fs ---------------------------------------------

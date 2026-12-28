@@ -1420,7 +1420,8 @@ pub fn namespace_identify(ns: @&Namespace, path: StrView) -> Result<u64, ErrorCo
 # as namespace_chmod would at its path. `hint` is where to look first (the
 # path it was opened by); when the entry there is another, the tree is
 # walked for it. NotFound when no entry has `file`, and always for 0, which
-# is no identity.
+# is no identity; PathTooLong when one has it, but a move above it has made
+# its path longer than GOLIATH_PATH_MAX.
 pub fn namespace_chmod_file(
     ns: @&Namespace, file: u64, mode: u32, hint: StrView
 ) -> Result<(), ErrorCode>
@@ -1436,47 +1437,79 @@ pub fn namespace_chmod_file(
     if room.len == 0
         return Err(ErrorCode.OutOfMemory)
     match namespace_name_of(ns, file, span_from_vec<u8>(@room))
-        Some(path) => code_result(namespace_chmod(ns, path, mode))
-        None => Err(ErrorCode.NotFound)
+        Ok(path) => code_result(namespace_chmod(ns, path, mode))
+        Err(why) =>
+            match why
+                Unnamed => Err(ErrorCode.NotFound)
+                TooLong => Err(ErrorCode.PathTooLong)
 
 fn code_result(code: ErrorCode) -> Result<(), ErrorCode>
     match code
         Ok => Ok(())
         _ => Err(code)
 
-# A path naming the file (or directory) `file`, written into `out`: a view
-# of `out`. None when no entry names it (every name is gone, or `file` is 0),
-# or when every name is too long for `out`.
-pub fn namespace_name_of(ns: *Namespace, file: u64, out: [u8]) -> Option<StrView>
-    if file == 0
-        return None
-    let len: i64 = name_below(ns, @ns.root, file, out, 0)?
-    Some(StrView { ptr: out.ptr, len: len })
+# Why namespace_name_of gives no path.
+pub enum NameOfError
+    Unnamed     # no entry has the identity (every name is gone, or it is 0)
+    TooLong     # an entry has it, but no path to one fits the buffer
 
-# Below directory `dir`, whose path is `out[0..at]`: the length of the first
-# path of an entry naming `file`, written into `out`.
-fn name_below(ns: *Namespace, dir: *BlobId, file: u64, out: [u8], at: i64) -> Option<i64>
+# A path naming the file (or directory) `file`, written into `out`: a view
+# of `out`. A name too long for `out` is passed over for one that fits.
+pub fn namespace_name_of(ns: *Namespace, file: u64, out: [u8]) -> Result<StrView, NameOfError>
+    if file == 0
+        return Err(NameOfError.Unnamed)
+    match name_below(ns, @ns.root, file, out, 0)
+        Named(len) => Ok(StrView { ptr: out.ptr, len: len })
+        Absent => Err(NameOfError.Unnamed)
+        TooLong => Err(NameOfError.TooLong)
+
+# What a search below a directory found for an identity.
+enum Naming
+    Named(i64)      # the length of the path written into `out`
+    Absent          # no entry below has it
+    TooLong         # an entry below has it, at no path that fits `out`
+
+# Below directory `dir`, whose path is `out[0..at]`: the first path of an
+# entry naming `file` that fits `out`, written into `out`.
+fn name_below(ns: *Namespace, dir: *BlobId, file: u64, out: [u8], at: i64) -> Naming
+    var too_long: bool = false
     let count: i32 = read_dir_count(ns, dir)
     var i: i32 = 0
     while i < count
         var entry: NsEntry = read_dir_entry(ns, dir, i)
         i = i + 1
-        let name: StrView = dir_entry_name(@entry)
-        let end: i64 = at + 1 + name.len
-        if end > out.len
-            continue
         let named: bool = entry.metadata.file == file
         let is_dir: bool = dir_entry_is_dir(@entry)
         if not named and not is_dir
             continue
+        let name: StrView = dir_entry_name(@entry)
+        let end: i64 = at + 1 + name.len
+        if end > out.len
+            if named or holds_file(ns, @entry.blob_id, file)
+                too_long = true
+            continue
         out[at] = '/'
         out.slice(at + 1, end).copy_from(span_from_strview(name))
         if named
-            return Some(end)
+            return Naming.Named(end)
         match name_below(ns, @entry.blob_id, file, out, end)
-            Some(found) => return Some(found)
-            None => pass
-    None
+            Named(found) => return Naming.Named(found)
+            Absent => pass
+            TooLong => too_long = true
+    if too_long then Naming.TooLong else Naming.Absent
+
+# Whether an entry below directory `dir` has identity `file`.
+fn holds_file(ns: *Namespace, dir: *BlobId, file: u64) -> bool
+    let count: i32 = read_dir_count(ns, dir)
+    var i: i32 = 0
+    while i < count
+        var entry: NsEntry = read_dir_entry(ns, dir, i)
+        i = i + 1
+        if entry.metadata.file == file
+            return true
+        if dir_entry_is_dir(@entry) and holds_file(ns, @entry.blob_id, file)
+            return true
+    false
 
 # ============================================================================
 # Metadata
