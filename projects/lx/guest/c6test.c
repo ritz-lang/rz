@@ -4,6 +4,10 @@
  * exactly what nginx's and python's musl send. Each check prints
  * "c6: <name> ok" or "c6: <name> FAIL <detail>"; the last line is
  * "c6: done <passed>/<checks>" and the exit status is 0 only when all pass.
+ * `c6test root`, run as root, is the pass of the checks that need root; it
+ * ends "c6: root done <passed>/<checks>". A row only root can run is named
+ * in the other pass as "c6: skipped <row>: needs root", and in root's as
+ * "c6: ran <row> as root", so a skip can't pass for a pass.
  *
  * gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 \
  *     -fno-stack-protector -ffreestanding -o c6test c6test.c
@@ -1370,9 +1374,6 @@ static int search_unprivileged(i64 shut_fd) {
 /* Path lookup needs search (x) permission on every directory on the way,
    and chdir on the directory itself; root needs none. */
 static void test_search_permission(void) {
-    if (sys0(SYS_getuid) != 0) {
-        return;
-    }
     sys2(SYS_mkdir, SEARCH_TOP, 0777);
     sys2(SYS_chmod, SEARCH_TOP, 0777);
     sys2(SYS_mkdir, SEARCH_SHUT, 0777);
@@ -1703,17 +1704,21 @@ static void test_fchmod_dir(void) {
     int wrong = fchmod_wrong(got, want, 7);
     check("fchmod of a directory fd: fstat agrees, and a move doesn't redirect it", wrong == 0, wrong);
     sys1(SYS_rmdir, FCHMOD_MOVED);
-    if (sys0(SYS_getuid) == 0) {
-        sys3(SYS_chown, FCHMOD_DIR, 65534, FCHMOD_GROUP);
-        i64 child = sys0(SYS_fork);
-        if (child == 0) {
-            sys1(SYS_exit, fchmod_unprivileged());
-        }
-        int status = status_of(child);
-        check("fchmod of a directory: nobody outside its group can't set set-group-ID", status == 0, status);
-    }
     sys1(SYS_rmdir, FCHMOD_DIR);
     sys1(SYS_umask, old);
+}
+
+/* nobody's directory in a group it is not in (fchmod05): root's row. */
+static void test_fchmod_group(void) {
+    sys2(SYS_mkdir, FCHMOD_DIR, 0755);
+    sys3(SYS_chown, FCHMOD_DIR, 65534, FCHMOD_GROUP);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, fchmod_unprivileged());
+    }
+    int status = status_of(child);
+    check("fchmod of a directory: nobody outside its group can't set set-group-ID", status == 0, status);
+    sys1(SYS_rmdir, FCHMOD_DIR);
 }
 
 /* RLIMIT_FSIZE in a child: growing a file past it is EFBIG, with SIGXFSZ
@@ -2208,9 +2213,6 @@ static int creation_unprivileged(void) {
    (open01, creat08, open10); in a set-group-ID directory it takes the
    directory's group, and root keeps set-group-ID there. */
 static void test_creation_bits(void) {
-    if (sys0(SYS_getuid) != 0) {
-        return;
-    }
     i64 old = sys1(SYS_umask, 022);
     sys2(SYS_mkdir, MODE_TOP, 0777);
     sys2(SYS_chmod, MODE_TOP, 0777);
@@ -2265,9 +2267,6 @@ static int noatime_unprivileged(const char *roots, const char *secret, const cha
 }
 
 static void test_noatime(void) {
-    if (sys0(SYS_getuid) != 0) {
-        return;
-    }
     const char *roots = "/tmp/c6-noatime";
     const char *secret = "/tmp/c6-noatime-secret";
     sys1(SYS_close, sys3(SYS_open, roots, 01102, 0644));
@@ -2332,14 +2331,19 @@ static void test_leases(void) {
     sys1(SYS_close, sys3(SYS_open, file, 01102, 0644));
     int wrong = lease_answers(file);
     check("leases Linux refuses are refused as on Linux", wrong == 0, wrong);
-    if (sys0(SYS_getuid) == 0) {
-        i64 child = sys0(SYS_fork);
-        if (child == 0) {
-            sys1(SYS_exit, lease_unprivileged(file));
-        }
-        int status = status_of(child);
-        check("leases: nobody may not lease root's file", status == 0, status);
+    sys1(SYS_unlink, file);
+}
+
+/* nobody may not lease root's file: root's row. */
+static void test_lease_owner(void) {
+    const char *file = "/tmp/c6-lease-owner";
+    sys1(SYS_close, sys3(SYS_open, file, 01102, 0644));
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, lease_unprivileged(file));
     }
+    int status = status_of(child);
+    check("leases: nobody may not lease root's file", status == 0, status);
     sys1(SYS_unlink, file);
 }
 
@@ -4655,8 +4659,11 @@ static void test_a_threads_fault(void) {
     check("which its parent hears of once", r == -ECHILD, r);
 }
 
-static int tally(void) {
-    out("c6: done ");
+/* "c6: <pass>done <passed>/<checks>"; 0 when every check passed. */
+static int tally(const char *pass) {
+    out("c6: ");
+    out(pass);
+    out("done ");
     out_num(passed);
     out("/");
     out_num(checks);
@@ -4664,9 +4671,40 @@ static int tally(void) {
     return passed == checks ? 0 : 1;
 }
 
-/* The checks that need root, run apart: the memory calls, as lx lets no
-   one else lock, and the long paths, whose tree root makes. */
-static int memory_checks(void) {
+/* The rows only root can run: they make files for nobody, chown, or
+   compare root's answers with nobody's. */
+struct root_row {
+    const char *name;
+    void (*run)(void);
+};
+
+static const struct root_row root_rows[] = {
+    {"search", test_search_permission},
+    {"creation", test_creation_bits},
+    {"noatime", test_noatime},
+    {"lease-owner", test_lease_owner},
+    {"fchmod-group", test_fchmod_group},
+};
+
+/* Run each of root_rows as root, naming it; otherwise name it skipped,
+   for the suite's check to find in root's pass. */
+static void root_only_rows(void) {
+    int root = sys0(SYS_getuid) == 0;
+    for (u64 i = 0; i < sizeof root_rows / sizeof root_rows[0]; i++) {
+        out(root ? "c6: ran " : "c6: skipped ");
+        out(root_rows[i].name);
+        out(root ? " as root\n" : ": needs root\n");
+        if (root) {
+            root_rows[i].run();
+        }
+    }
+}
+
+/* The checks that need root, run apart: the rows only root can run, the
+   memory calls, as lx lets no one else lock, and the long paths, whose
+   tree root makes. */
+static int root_checks(void) {
+    root_only_rows();
     test_long_paths();
     test_break_is_exact();
     test_mmap_calls();
@@ -4677,7 +4715,7 @@ static int memory_checks(void) {
     test_wipe_on_fork();
     test_mremap();
     test_mremap_of_a_shared_file();
-    return tally();
+    return tally("root ");
 }
 
 int main(void) {
@@ -4701,7 +4739,7 @@ int main(void) {
     test_paths();
     test_link_inodes();
     test_xattr();
-    test_search_permission();
+    root_only_rows();
     test_sticky_mkdir();
     test_fchmod_dir();
     test_file_size_limit();
@@ -4710,8 +4748,6 @@ int main(void) {
     test_iovec_checks();
     test_lock_arguments();
     test_exec_no_format();
-    test_creation_bits();
-    test_noatime();
     test_leases();
     test_fallocate_keep_size();
     test_chdir_through_link();
@@ -4737,7 +4773,7 @@ int main(void) {
     test_pty_lines();
     test_controlling_terminal();
     test_job_control();
-    return tally();
+    return tally("");
 }
 
 #define AT_EXECFN 31
@@ -4778,8 +4814,8 @@ void start_c(u64 *sp) {
     if (sp[0] > 2 && has(argv[1], len(argv[1]), "eof-child")) {
         sys1(SYS_exit, eof_child(argv[2]));
     }
-    if (sp[0] > 1 && has(argv[1], len(argv[1]), "memory")) {
-        sys1(SYS_exit, memory_checks());
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "root")) {
+        sys1(SYS_exit, root_checks());
     }
     sys1(SYS_exit, main());
 }

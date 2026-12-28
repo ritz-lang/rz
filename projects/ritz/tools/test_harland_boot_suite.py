@@ -235,6 +235,10 @@ STALL = ["l4: host call us 41", "l4: ran on", "l4: fed ok", "l4: unstuck ok", "s
 SMP_LOG = SMP_IDLE + SMP_SLICE + SMP_ONE + SMP_FOUR + STALL
 # c6test's timed walks, which lx/calls requires.
 WALKS = ["c6: short paths: worst walk took 640 us", "c6: long paths: worst walk took 701 us"]
+# c6test's root pass, which lx/calls requires after the user's: one row the
+# user pass skipped, run as root, and root's tally.
+ROOT = ["c6: ran search as root", "c6: root done 12/12"]
+CALLS = [*WALKS, "c6: skipped search: needs root", "c6: done 60/60", *ROOT]
 VM_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in suite_checks._VM_TESTS] + [
     "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
 # On VMX the kernel runs only the vm tests both backends have.
@@ -296,14 +300,20 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("a vCPU vmx could not program", (checks["lx/hello"],
                                           [*hello, "[vm] vmx program failed: vcpu 1, VMPTRLD of its VMCS"],
                                           "vmx program failed")),
-        ("all calls", (checks["lx/calls"], [*WALKS, "c6: done 60/60"], "")),
-        ("a failed call", (checks["lx/calls"], ["c6: done 59/60"], "59 of 60")),
-        ("a short list", (checks["lx/calls"], ["c6: done 9/9"], "at least 50")),
-        ("no such call", (checks["lx/calls"], ["enosys 41", "c6: done 60/60"], "enosys 41")),
-        ("no walk times", (checks["lx/calls"], ["c6: done 60/60"], "short paths")),
-        ("no long walk time", (checks["lx/calls"], [WALKS[0], "c6: done 60/60"], "long paths")),
-        ("no short walk time", (checks["lx/calls"], [WALKS[1], "c6: done 60/60"], "short paths")),
+        ("all calls", (checks["lx/calls"], CALLS, "")),
+        ("a failed call", (checks["lx/calls"], [*WALKS, "c6: done 59/60", *ROOT], "59 of 60")),
+        ("a short list", (checks["lx/calls"], [*WALKS, "c6: done 9/9", *ROOT], "at least 50")),
+        ("no such call", (checks["lx/calls"], ["enosys 41", *CALLS], "enosys 41")),
+        ("no walk times", (checks["lx/calls"], CALLS[2:], "short paths")),
+        ("no long walk time", (checks["lx/calls"], CALLS[:1] + CALLS[2:], "long paths")),
+        ("no short walk time", (checks["lx/calls"], CALLS[1:], "short paths")),
         ("calls cut off", (checks["lx/calls"], [], "did not finish")),
+        ("no root pass", (checks["lx/calls"], CALLS[:-2], "root pass did not finish")),
+        ("a failed root call", (checks["lx/calls"], [*CALLS[:-1], "c6: root done 11/12"], "11 of 12")),
+        ("a short root list", (checks["lx/calls"], [*CALLS[:-1], "c6: root done 3/3"], "at least 10")),
+        ("a skip root never ran", (checks["lx/calls"],
+                                   [*CALLS[:-2], "c6: ran creation as root", CALLS[-1]],
+                                   "'search' skipped for its uid and never run as root")),
         ("smp", (checks["lx/smp"], SMP_LOG, "")),
         ("a shared vCPU", (checks["lx/smp"], _without(SMP_LOG, 11, "smp: spread 0 1 1 3"), "four vCPUs")),
         ("no scaling", (checks["lx/smp"], _without(SMP_LOG, 15, "smp: work 4 4 186000"), "500 per mille")),
