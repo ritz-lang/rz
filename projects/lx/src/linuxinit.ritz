@@ -65,8 +65,6 @@ const FIRST_POLLS: i64 = 30000
 const TOOL_INSTALL_POLLS: i64 = 100000
 const POLLS: i64 = 6000
 const CTRL_C: u8 = 3
-# Ctrl-C presses before a job must have ended, each given a tenth of POLLS.
-const CTRL_C_TRIES: i64 = 4
 
 const RZSH: StrView = "/bin/rzsh"
 # rzsh's prompt in HOME, where spawn_rzsh starts it: "~", then "> ".
@@ -392,45 +390,37 @@ fn run_line_within(
         return false
     seen.wait_count(master, PROMPT, prompts + 1, polls)
 
-# Ctrl-C the foreground job until the shell prompts again: true when it
-# does. Until the job's child has set its own SIGINT action, a Ctrl-C is
-# the shell's, which ash's forked child takes and ignores, as on Linux; a
-# user presses again, and so does this.
-fn interrupt_job(guest: @Guest, seen: @&Transcript, typed: @Instant) -> bool
-    let master: @Fd = guest.pty.master_fd()
-    let prompts: i64 = seen.count(PROMPT)
-    for i in 0..CTRL_C_TRIES
-        if not send_byte(@guest.pty, CTRL_C)
-            return false
-        log_press(typed, i + 1)
-        if seen.wait_count(master, PROMPT, prompts + 1, POLLS / 10)
-            log_prompt(typed, i + 1)
-            return true
-    false
-
-# The serial line's record of how late a Ctrl-C'd job ends: when press
-# `press` was sent, and when the prompt after it was seen, in milliseconds
-# since the job was typed (`typed`).
-fn log_press(typed: @Instant, press: i64)
+# The serial line's record of how late a Ctrl-C'd job ends: when the press
+# was sent, and when the prompt after it was seen, in milliseconds since
+# the job was typed (`typed`).
+fn log_press(typed: @Instant)
     let ms: i64 = typed.elapsed().as_millis()
-    eprint("\nlinuxinit: ctrl-c {press} sent at +{ms} ms\n")
+    eprint("\nlinuxinit: ctrl-c sent at +{ms} ms\n")
 
-fn log_prompt(typed: @Instant, press: i64)
+fn log_prompt(typed: @Instant)
     let ms: i64 = typed.elapsed().as_millis()
-    eprint("\nlinuxinit: prompt after ctrl-c {press} at +{ms} ms\n")
+    eprint("\nlinuxinit: prompt after ctrl-c at +{ms} ms\n")
 
-# Start a busy loop, wait for its marker, then Ctrl-C it: true when the
-# shell prompts again.
-fn run_spin(guest: @Guest, seen: @&Transcript) -> bool
+# Type `job`, wait for the line `mark` it prints, then Ctrl-C it once: true
+# when the shell prompts again. The mark must be the job's own output, not
+# in the echo of `job`: ash's line editor reads with ISIG off and turns it
+# back on only after echoing the newline, so a Ctrl-C sent on the echo is
+# a byte of the next line, not a signal.
+fn interrupt_job(guest: @Guest, seen: @&Transcript, job: StrView, mark: StrView) -> bool
     let master: @Fd = guest.pty.master_fd()
-    if not send(@guest.pty, "sh -c 'echo spin-$((6 * 7)); while :; do :; done'\n")
+    let typed: Instant = Instant.now()
+    if not send(@guest.pty, job)
         return false
-    if not seen.wait_line(master, "spin-42", POLLS)
+    if not seen.wait_line(master, mark, POLLS)
         return false
     let prompts: i64 = seen.count(PROMPT)
     if not send_byte(@guest.pty, CTRL_C)
         return false
-    seen.wait_count(master, PROMPT, prompts + 1, POLLS)
+    log_press(@typed)
+    if not seen.wait_count(master, PROMPT, prompts + 1, POLLS)
+        return false
+    log_prompt(@typed)
+    true
 
 fn shell() -> i32
     var words: [1]StrView = ["linux"]
@@ -448,16 +438,14 @@ fn shell() -> i32
     # A loop with no syscalls, in a process forked onto the other vCPU when
     # the vCPUs run at once: Ctrl-C must reach it in ring 3. The marker is
     # its output, not the echo of the line, so the loop has started.
-    if not run_spin(@guest, @&seen)
+    let spin_job: StrView = "sh -c 'echo spin-$((6 * 7)); while :; do :; done'\n"
+    if not interrupt_job(@guest, @&seen, spin_job, "spin-42")
         return fail("busy loop outlived Ctrl-C")
     if not run_line(@guest, @&seen, "echo spin-status-$?\n", "spin-status-130")
         return fail("status after Ctrl-C of a busy loop")
-    let typed: Instant = Instant.now()
-    if not send(@guest.pty, "sleep 30\n")
-        return fail("type sleep")
-    if not seen.wait_text(master, "sleep 30\n", POLLS)
-        return fail("sleep not echoed")
-    if not interrupt_job(@guest, @&seen, @typed)
+    # A job asleep in nanosleep: the signal must wake it, not only reach it.
+    let sleep_job: StrView = "sh -c 'echo sleep-$((6 * 7)); exec sleep 30'\n"
+    if not interrupt_job(@guest, @&seen, sleep_job, "sleep-42")
         return fail("sleep outlived Ctrl-C")
     if not run_line(@guest, @&seen, "echo status-$?\n", "status-130")
         return fail("status after Ctrl-C")
@@ -593,10 +581,10 @@ fn rzsh_runs_linux() -> Result<(), InitError>
     let prompts: i64 = seen.count(RZSH_PROMPT)
     if not send_byte(@sh.pty, CTRL_C)
         return Err(InitError.Step("Ctrl-C"))
-    log_press(@typed, 1)
+    log_press(@typed)
     if not seen.wait_count(master, RZSH_PROMPT, prompts + 1, POLLS)
         return Err(InitError.Step("sleep outlived Ctrl-C"))
-    log_prompt(@typed, 1)
+    log_prompt(@typed)
     if not rzsh_line(@sh, @&seen, "echo status-$?\n") or not seen.has_text("status-130")
         return Err(InitError.Step("rzsh: Ctrl-C's status"))
     eprint("\nlinuxinit: rzsh ctrl-c ok\n")
