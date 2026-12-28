@@ -18,11 +18,14 @@ pub enum PathError
     NoCwd               # a relative path, and the working directory is not absolute
     TooManyBinds        # more than BINDS_MAX
     BindsRoot           # a bind over the guest's `/`, which is the root's
+    TooManyLookups      # a long walk past LONG_WALK_LOOKUPS_MAX names
 
 # The longest guest path, as Linux paths are copied in.
 pub const GUEST_PATH_CAP: i64 = 192
 # The longest path a PathBuf holds: a root and a guest path under it.
 pub const PATH_BUF_CAP: i64 = 256
+# Linux's PATH_MAX: a path a call names is shorter, its NUL counted.
+pub const LINUX_PATH_MAX: i64 = 4096
 # The most binds a guest has.
 pub const BINDS_MAX: i64 = 8
 
@@ -248,6 +251,12 @@ pub enum FinalLink
 # The most links one path follows, Linux's MAXSYMLINKS.
 pub const LINKS_MAX: i64 = 40
 
+# The most names a long walk looks up, a followed link's included; `.` and
+# `..` cost none. Each is a host call made under lxk's kernel lock, so this
+# is what a guest path of one-letter names already costs: a long path holds
+# the lock at most as long as a short one can.
+pub const LONG_WALK_LOOKUPS_MAX: i64 = GUEST_PATH_CAP / 2
+
 # Whether a task may search a directory: look up the names in it. lxk asks
 # the directory's permission bits; a test's is a table.
 pub trait DirSearch
@@ -259,10 +268,11 @@ pub trait DirSearch
 pub enum Walk
     Reached(PathBuf)    # the path, with its links followed as resolved_path follows them
     Unsearchable        # a directory on the way that the task may not search
-    Looped(PathBuf)     # the path as it stood after LINKS_MAX links, the rest not walked
+    Looped(Option<PathBuf>) # the path as it stood after LINKS_MAX links, when it fits
 
-# A search that every directory allows: the walk of resolved_path.
-struct AnyDir
+# A search that every directory allows: the walk of resolved_path, and
+# root's.
+pub struct AnyDir
 
 impl DirSearch for AnyDir
     fn may_search(self: @&AnyDir, dir: StrView) -> bool
@@ -278,38 +288,137 @@ pub fn resolved_path<R: LinkReader>(
     var every = AnyDir {}
     match walk_path(links, @&every, path, last)?
         Walk.Reached(whole) => Ok(whole)
-        Walk.Looped(whole) => Ok(whole)
+        Walk.Looped(stood) =>
+            match stood
+                Some(whole) => Ok(whole)
+                None => Err(PathError.TooLong)
         Walk.Unsearchable => unreachable("AnyDir searches every directory")
 
 # resolved_path, asking `search` about each directory before a name in it
 # is looked up, the directories a followed link leads through included:
 # Unsearchable at the first it refuses. Naming a directory needs only its
-# parents, so `/` is asked about only for a name in it.
+# parents, so `/` is asked about only for a name in it. `path` is folded
+# first, so it must fit a guest path; walk_long_path takes a longer one.
 pub fn walk_path<R: LinkReader, S: DirSearch>(
     links: @&R, search: @&S, path: StrView, last: FinalLink
+) -> Result<Walk, PathError>
+    let whole: PathBuf = guest_absolute("/", path)?
+    var room: [PATH_BUF_CAP]u8
+    let rest: Rest = Rest.holding(@room, whole.view())?
+    walk_rest(links, search, rest, last, None)
+
+# walk_path of `path` against the absolute `base`, for a path of up to
+# LINUX_PATH_MAX bytes. Nothing is folded first: `..` goes to the parent of
+# the directory the walk has reached, a link's target included, as on Linux.
+# Err(TooLong) when a target and the rest outgrow PATH_MAX, or the path
+# reached does not fit a PathBuf; Err(TooManyLookups) at a name past
+# LONG_WALK_LOOKUPS_MAX, before it is looked up.
+pub fn walk_long_path<R: LinkReader, S: DirSearch>(
+    links: @&R, search: @&S, base: StrView, path: StrView, last: FinalLink
+) -> Result<Walk, PathError>
+    var room: [LINUX_PATH_MAX]u8
+    var rest: Rest = Rest.holding(@room, path)?
+    if not path.starts_with("/")
+        if not base.starts_with("/")
+            return Err(PathError.NoCwd)
+        rest.prepend(base)?
+    walk_rest(links, search, rest, last, Some(LONG_WALK_LOOKUPS_MAX))
+
+# The part of a path not walked yet, at the end of a caller's buffer so a
+# link's target goes in front of it without moving it.
+struct Rest
+    room: [u8]
+    start: i64
+
+impl Rest
+    # `text` at the end of `room`. Err(TooLong) when it does not fit.
+    fn holding(room: [u8], text: StrView) -> Result<Rest, PathError>
+        if text.len > room.len
+            return Err(PathError.TooLong)
+        let start: i64 = room.len - text.len
+        room[start..room.len].copy_from(span_from_strview(text))
+        Ok(Rest { room: room, start: start })
+
+    fn view(self: @Rest) -> StrView
+        strview_from_bytes(self.room[self.start..self.room.len])
+
+    # True when only slashes, or nothing, are left.
+    fn is_done(self: @Rest) -> bool
+        let left: StrView = self.view()
+        for b in left
+            if b != '/'
+                return false
+        true
+
+    # The next component, taken off the front with the slashes before it.
+    fn take(self: @&Rest) -> StrView
+        let left: StrView = self.view()
+        var skipped: i64 = 0
+        while skipped < left.len and left.get(skipped) == '/'
+            skipped += 1
+        let part: StrView = left.skip(skipped)
+        let name: StrView = part.take(part.find_byte('/'))
+        self.start += skipped + name.len
+        name
+
+    # Put `text` and a slash in front. Err(TooLong) past the buffer.
+    fn prepend(self: @&Rest, text: StrView) -> Result<(), PathError>
+        if text.len + 1 > self.start
+            return Err(PathError.TooLong)
+        self.start -= 1
+        self.room[self.start] = '/'
+        self.start -= text.len
+        self.room[self.start..(self.start + text.len)].copy_from(span_from_strview(text))
+        Ok(())
+
+# `rest` folded onto `at`, or None when that does not fit a PathBuf.
+fn joined(at: @PathBuf, rest: StrView) -> Option<PathBuf>
+    var whole: PathBuf = *at
+    match whole.fold(rest)
+        Ok(_) => Some(whole)
+        Err(_) => None
+
+# The walk of walk_path and walk_long_path from `/`: `at` holds the
+# directories walked, with no link left in them, and `rest` what follows.
+# Err(TooManyLookups) at a name past `lookups_max`, when there is one.
+fn walk_rest<R: LinkReader, S: DirSearch>(
+    links: @&R, search: @&S, rest: Rest, last: FinalLink, lookups_max: Option<i64>
 ) -> Result<Walk, PathError>
     let keep_last: bool = match last
         Follow => false
         Keep => true
-    var whole: PathBuf = guest_absolute("/", path)?
+    var left: Rest = rest
+    var at: PathBuf = PathBuf.slash()
     var hops: i64 = 0
-    var start: i64 = 1
-    while start < whole.len
-        let view: StrView = whole.view()
-        let parent: StrView = if start == 1 then "/" else view.take(start - 1)
-        if not search.may_search(parent)
+    var lookups: i64 = 0
+    while not left.is_done()
+        if not search.may_search(at.view())
             return Ok(Walk.Unsearchable)
-        let end: i64 = start + view.skip(start).find_byte('/')
-        if end >= whole.len and keep_last
-            break
-        match links.read_link(view.take(end))
+        let before: i64 = left.start
+        let name: StrView = left.take()
+        if name.eq(".")
+            continue
+        if name.eq("..")
+            at.pop_component()
+            continue
+        lookups += 1
+        match lookups_max
+            Some(most) =>
+                if lookups > most
+                    return Err(PathError.TooManyLookups)
+            None => pass
+        var named: PathBuf = at
+        named.fold(name)?
+        if keep_last and left.is_done()
+            return Ok(Walk.Reached(named))
+        match links.read_link(named.view())
             Some(target) =>
                 if hops >= LINKS_MAX
-                    return Ok(Walk.Looped(whole))
+                    left.start = before
+                    return Ok(Walk.Looped(joined(@at, left.view())))
                 hops += 1
-                var next: PathBuf = link_destination(view.take(end), target.view())?
-                next.push_str(view.skip(end))?
-                whole = guest_absolute("/", next.view())?
-                start = 1
-            None => start = end + 1
-    Ok(Walk.Reached(whole))
+                left.prepend(target.view())?
+                if target.view().starts_with("/")
+                    at = PathBuf.slash()
+            None => at = named
+    Ok(Walk.Reached(at))

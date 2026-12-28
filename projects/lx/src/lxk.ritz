@@ -170,7 +170,7 @@ import lib.xattr {
     check_name, check_set_flags, check_value_size,
 }
 import lib.linux {
-    class_perm, creation_mode,
+    class_perm, creation_mode, dir_creation_mode,
     LINUX_STAT_BYTES, SYSINFO_BYTES, UNAME_BYTES, LinkError, StatClass,
     bytes_view, drop_dirent, join_path, path_ino, put_stat_device, put_stat_owner, stat_class,
     host_dirents,
@@ -179,9 +179,10 @@ import lib.linux {
     FitError,
 }
 import lib.guestpath {
-    Binds, DirSearch, FinalLink, LinkReader, PathBuf, PathError, Walk, GUEST_PATH_CAP, PATH_BUF_CAP,
+    AnyDir, Binds, DirSearch, FinalLink, LinkReader, PathBuf, PathError, Walk, GUEST_PATH_CAP,
+    LINUX_PATH_MAX, PATH_BUF_CAP,
     guest_absolute, guest_link_target, host_link_target, host_path, link_destination,
-    resolved_path, walk_path,
+    resolved_path, walk_long_path, walk_path,
 }
 import lib.fcache { FileCache, LineSync }
 import lib.names { FileNames }
@@ -849,15 +850,34 @@ fn cwd_view() -> StrView
 
 # The user path at `va`, made absolute against the working directory, as
 # searched_from with the effective ids. An empty path is the empty PathBuf.
-# Err is the errno: the copy's, ENAMETOOLONG or EACCES.
+# Err is the errno: the copy's, ENAMETOOLONG, ELOOP or EACCES.
 fn guest_user_path(va: u64, last: FinalLink) -> Result<PathBuf, i64>
-    let given: PathBuf = guest_user_text(va)?
-    if given.len == 0
-        return Ok(PathBuf.empty())
-    searched_from(cwd_view(), given.view(), last, Ids.Effective)
+    user_path_at(cwd_fd(), va, last, Ids.Effective)
+
+# The path at user address `va` against `dirfd`, as searched_from asking as
+# `ids`. An empty path is the empty PathBuf. Err is an errno. Every path a
+# call names is copied in here.
+fn user_path_at(dirfd: u64, va: u64, last: FinalLink, ids: Ids) -> Result<PathBuf, i64>
+    var local: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
+    let n: i64 = copy_user_cstr(va, @local)
+    if n == ENAMETOOLONG
+        return long_user_path_at(dirfd, va, last, ids)
+    if n < 0
+        return Err(n)
+    path_at(dirfd, bytes_view(@local, n), last, ids)
+
+# user_path_at for a path longer than a guest path, copied into this frame's
+# own buffer so that a short path's frame stays small. ENAMETOOLONG at
+# LINUX_PATH_MAX bytes without a NUL.
+fn long_user_path_at(dirfd: u64, va: u64, last: FinalLink, ids: Ids) -> Result<PathBuf, i64>
+    var text: [LINUX_PATH_MAX]u8
+    let n: i64 = copy_user_cstr(va, @text)
+    if n < 0
+        return Err(n)
+    path_at(dirfd, bytes_view(@text, n), last, ids)
 
 # The path at user address `va` as the program wrote it, not made absolute.
-# Err is an errno.
+# Err is an errno: ENAMETOOLONG past a guest path.
 fn guest_user_text(va: u64) -> Result<PathBuf, i64>
     var local: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
     let n: i64 = copy_user_cstr(va, @local)
@@ -867,18 +887,40 @@ fn guest_user_text(va: u64) -> Result<PathBuf, i64>
         Ok(p) => Ok(p)
         Err(_) => Err(ENAMETOOLONG)
 
-# `path` against `base`, as guest_absolute; Err is ENAMETOOLONG.
-fn absolute_from(base: StrView, path: StrView) -> Result<PathBuf, i64>
-    match guest_absolute(base, path)
-        Ok(p) => Ok(p)
-        Err(_) => Err(ENAMETOOLONG)
+# `text` against `dirfd`, as searched_from asking as `ids`; an absolute
+# path ignores `dirfd`. The empty path is the empty PathBuf.
+fn path_at(dirfd: u64, text: StrView, last: FinalLink, ids: Ids) -> Result<PathBuf, i64>
+    if text.len == 0
+        return Ok(PathBuf.empty())
+    let at_cwd: bool = ((dirfd as i32) as i64) == AT_FDCWD
+    if at_cwd or text.starts_with("/")
+        return searched_from(cwd_view(), text, last, ids)
+    let slot: i64 = fd_slot(dirfd)
+    match g_fds.kind_of(slot)
+        FdKind.Empty => Err(EBADF)
+        FdKind.Stdio | FdKind.Pipe | FdKind.Socket | FdKind.Object | FdKind.Epoll => Err(ENOTDIR)
+        FdKind.Synth | FdKind.Host =>
+            if not slot_is_dir(slot)
+                return Err(ENOTDIR)
+            var dirbuf: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
+            let dn: i64 = match g_fds.copy_path(slot, @dirbuf)
+                Ok(k) => k
+                Err(_) => return Err(EFAULT)
+            searched_from(bytes_view(@dirbuf, dn), text, last, ids)
 
 # `path` against `base`, as absolute_from, when the task, asking as `ids`,
 # may search every directory on the way to it: Err(EACCES) when it may not,
 # ELOOP past LINKS_MAX links, ENAMETOOLONG when a link's target does not
 # fit a guest path. Every guest path a call names is looked up through here.
 fn searched_from(base: StrView, path: StrView, last: FinalLink, ids: Ids) -> Result<PathBuf, i64>
-    let whole: PathBuf = absolute_from(base, path)?
+    let whole: PathBuf = match guest_absolute(base, path)
+        Ok(p) => p
+        Err(e) =>
+            match e
+                PathError.TooLong => return long_searched_from(base, path, last, ids)
+                PathError.NoCwd | PathError.TooManyBinds | PathError.BindsRoot =>
+                    return Err(ENAMETOOLONG)
+                PathError.TooManyLookups => unreachable("guest_absolute walks no path")
     if g_tasks[g_cur].creds.searches_every_dir(ids)
         return Ok(whole)
     var links = HostLinks {}
@@ -887,6 +929,27 @@ fn searched_from(base: StrView, path: StrView, last: FinalLink, ids: Ids) -> Res
         Ok(walk) =>
             match walk
                 Walk.Reached(_) => Ok(whole)
+                Walk.Unsearchable => Err(EACCES)
+                Walk.Looped(_) => Err(ELOOP)
+        Err(_) => Err(ENAMETOOLONG)
+
+# searched_from for a path that is no guest path as written: past
+# GUEST_PATH_CAP until the walk follows its links and `..`s, as LTP's
+# loops are. Root walks too, refused nothing.
+fn long_searched_from(
+    base: StrView, path: StrView, last: FinalLink, ids: Ids
+) -> Result<PathBuf, i64>
+    var links = HostLinks {}
+    let walked: Result<Walk, PathError> = if g_tasks[g_cur].creds.searches_every_dir(ids)
+        var every = AnyDir {}
+        walk_long_path(@&links, @&every, base, path, last)
+    else
+        var search = GuestSearch { ids: ids }
+        walk_long_path(@&links, @&search, base, path, last)
+    match walked
+        Ok(walk) =>
+            match walk
+                Walk.Reached(at) => if at.len > GUEST_PATH_CAP then Err(ENAMETOOLONG) else Ok(at)
                 Walk.Unsearchable => Err(EACCES)
                 Walk.Looped(_) => Err(ELOOP)
         Err(_) => Err(ENAMETOOLONG)
@@ -2391,29 +2454,9 @@ fn resolve_user(dirfd: u64, va: u64, last: FinalLink) -> i64
 # final link names under Follow). A negative result is an errno. Zero is
 # an empty path.
 fn resolve_user_as(dirfd: u64, va: u64, last: FinalLink, ids: Ids) -> i64
-    var local: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
-    let n: i64 = copy_user_cstr(va, @local)
-    if n <= 0
-        return n
-    let at_cwd: bool = ((dirfd as i32) as i64) == AT_FDCWD
-    if at_cwd or local[0] == '/'
-        return match searched_from(cwd_view(), bytes_view(@local, n), last, ids)
-            Ok(p) => keep_path(@p)
-            Err(e) => e
-    let slot: i64 = fd_slot(dirfd)
-    match g_fds.kind_of(slot)
-        FdKind.Empty => EBADF
-        FdKind.Stdio | FdKind.Pipe | FdKind.Socket | FdKind.Object | FdKind.Epoll => ENOTDIR
-        FdKind.Synth | FdKind.Host =>
-            if not slot_is_dir(slot)
-                return ENOTDIR
-            var dirbuf: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
-            let dn: i64 = match g_fds.copy_path(slot, @dirbuf)
-                Ok(k) => k
-                Err(_) => return EFAULT
-            match searched_from(bytes_view(@dirbuf, dn), bytes_view(@local, n), last, ids)
-                Ok(p) => keep_path(@p)
-                Err(e) => e
+    match user_path_at(dirfd, va, last, ids)
+        Ok(p) => if p.len == 0 then 0 else keep_path(@p)
+        Err(e) => e
 
 # The errno a descriptor-table failure answers.
 fn fd_errno(fail: FdFail) -> i64
@@ -4696,7 +4739,7 @@ fn linux_mkdirat(dirfd: u64, path_va: u64, mode: u64) -> i64
     if made < 0
         return made
     record_created(n, dir)
-    var bits: u64 = creation_mode(mode, g_tasks[g_cur].umask)
+    var bits: u64 = dir_creation_mode(mode, g_tasks[g_cur].umask)
     if (dir.perm & S_ISGID) != 0
         bits = bits | (S_ISGID as u64)
     hypercall(NATIVE_CHMOD, @host.bytes[0] as i64, host.len, bits as i64, 0)
@@ -8262,9 +8305,35 @@ fn linux_truncate(path_va: u64, length: i64) -> i64
     let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, O_WRONLY as i64, 0)
     if fd < 0
         return fd
-    let cut: i64 = hypercall(NATIVE_FTRUNCATE, fd, length, 0, 0)
+    let cut: i64 = truncate_host(fd, length)
     close_native(fd)
     cut
+
+const SIGXFSZ_NUM: i64 = 25
+
+# Whether host file `host` may become `size` bytes long. Past RLIMIT_FSIZE
+# it may not grow: Err(EFBIG), with SIGXFSZ to the caller, as on Linux, or
+# the host's errno when it cannot say how long the file is.
+fn growth_allowed(host: i64, size: u64) -> Result<(), i64>
+    let limits: @Limits = @g_tasks[g_cur].limits
+    if limits.allows_growth(0, size)
+        return Ok(())
+    let got: i64 = hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0)
+    if got < 0
+        return Err(got)
+    if limits.allows_growth(g_stat.size, size)
+        return Ok(())
+    apply_sig(g_cur, SIGXFSZ_NUM)
+    Err(EFBIG)
+
+# truncate and ftruncate of host file `host` to `length` bytes. The host
+# refuses a negative length itself.
+fn truncate_host(host: i64, length: i64) -> i64
+    if length >= 0
+        match growth_allowed(host, length as u64)
+            Ok(_) => pass
+            Err(e) => return e
+    hypercall(NATIVE_FTRUNCATE, host, length, 0, 0)
 
 # fallocate: a file at least `off + len` long. The host gives its blocks as
 # they are written, so there is nothing to keep free for it, and the modes
@@ -8281,7 +8350,7 @@ fn linux_fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64
     if end > I64_MAX as u64
         return EFBIG
     match g_fds.kind_of(slot)
-        FdKind.Host => grow_file(g_fds.host_of(slot), end)
+        FdKind.Host => if g_fds.may_write(slot) then grow_file(g_fds.host_of(slot), end) else EBADF
         FdKind.Object =>
             match object_id(fd)
                 Ok(id) =>
@@ -8302,9 +8371,10 @@ fn grow_file(host: i64, size: u64) -> i64
         return got
     if g_stat.size >= size
         return 0
-    let grown: i64 = hypercall(NATIVE_FTRUNCATE, host, size as i64, 0, 0)
-    # The host's word for a descriptor that may not write.
-    if grown == EINVAL then EBADF else grown
+    match growth_allowed(host, size)
+        Ok(_) => pass
+        Err(e) => return e
+    hypercall(NATIVE_FTRUNCATE, host, size as i64, 0, 0)
 
 # posix_fadvise: advice lxk checks and has no use for.
 fn linux_fadvise(fd: u64, length: i64, advice: u64) -> i64
@@ -8990,14 +9060,18 @@ fn is_directory(n: i64) -> bool
                 Err(_) => false
 
 fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
-    let given: PathBuf = match guest_user_text(path_va)
+    let found: PathBuf = match guest_user_path(path_va, FinalLink.Follow)
         Ok(p) => p
         Err(e) => return e
-    if given.len == 0
+    if found.len == 0
         return ENOENT
-    let n: i64 = match searched_from(cwd_view(), given.view(), FinalLink.Follow, Ids.Effective)
-        Ok(p) => keep_path(@p)
-        Err(e) => e
+    let given: PathBuf = match guest_user_text(path_va)
+        Ok(p) => p
+        Err(e) =>
+            if e != ENAMETOOLONG
+                return e
+            found
+    let n: i64 = keep_path(@found)
     if n < 0
         return n
     g_words.clear()
@@ -16518,7 +16592,11 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
             None => pass
         return match g_fds.sync_plan(fd_slot(a1))
             SyncPlan.Host(host) =>
-                if has_turn(host) then hypercall(NATIVE_FTRUNCATE, host, a2 as i64, 0, 0) else 0
+                # Linux refuses a descriptor not open for writing before it
+                # looks at the size, so SIGXFSZ never comes first.
+                if not g_fds.may_write(fd_slot(a1))
+                    return EINVAL
+                if has_turn(host) then truncate_host(host, a2 as i64) else 0
             SyncPlan.Nothing => EINVAL
             SyncPlan.Bad => EBADF
     if nr == LINUX_TRUNCATE
