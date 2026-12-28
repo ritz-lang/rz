@@ -1,0 +1,95 @@
+# What the counter tools share: reading a /sys-shaped tree of numbered
+# directories, and the flags that place their window.
+import ritzlib.fs { mkdir_all, path_join, remove_dir_all, write_file }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import trace_abi.report { syscall_label }
+import tracetools.counters
+import tracetools.forwards { CallRead, CpuRead }
+
+# `<root>/<id>/<leaf>` holding `text`, its directory made first.
+fn put_leaf(root: StrView, id: StrView, leaf: StrView, text: StrView)
+    let dir = path_join(root, id)
+    let _ = mkdir_all(dir.as_view())
+    let path = path_join(dir.as_view(), leaf)
+    let _ = write_file(path.as_view(), text)
+
+# Only numeric directories are objects; a leaf reads trimmed, as a number
+# when it is one, and None when it is missing or is not one.
+[[test]]
+fn test_ids_and_leaves_of_a_counter_tree() -> i32
+    let root: String = sandbox_path("counters", "sys")
+    put_leaf(root.as_view(), "2", "count", "17\n")
+    put_leaf(root.as_view(), "9", "count", "x\n")
+    put_leaf(root.as_view(), "table", "count", "3\n")
+    let ids: Vec<i64> = ids_under(root.as_view())
+    let count2: Option<i64> = leaf_number(root.as_view(), 2, "count")
+    let count9: Option<i64> = leaf_number(root.as_view(), 9, "count")
+    let gone: Option<String> = leaf_text(root.as_view(), 4, "count")
+    let _ = remove_dir_all(root.as_view())
+    assert ids.len() == 2, "2 and 9; `table` is not a number"
+    assert count2.unwrap_or(-1) == 17, "trimmed and parsed"
+    assert count9.is_none(), "x is not a number"
+    assert gone.is_none(), "no object 4"
+    assert ids_under("/nonexistent/r7443").len() == 0, "an unreadable root has none"
+    0
+
+# A syscall reads as its two counts and strace's name for it; a CPU needs
+# its three counts, its stretch line being optional.
+[[test]]
+fn test_call_and_cpu_reads_of_a_counter_tree() -> i32
+    let calls_root: String = sandbox_path("counters", "syscall")
+    put_leaf(calls_root.as_view(), "0", "count", "40\n")
+    put_leaf(calls_root.as_view(), "0", "forwarded", "3\n")
+    put_leaf(calls_root.as_view(), "1", "count", "9\n")
+    let cpus_root: String = sandbox_path("counters", "cpu")
+    put_leaf(cpus_root.as_view(), "0", "busy_ns", "100\n")
+    put_leaf(cpus_root.as_view(), "0", "idle_ns", "900\n")
+    put_leaf(cpus_root.as_view(), "0", "forwards", "0\n")
+    put_leaf(cpus_root.as_view(), "0", "stretch", "ns=5 site=kernel\n")
+    put_leaf(cpus_root.as_view(), "1", "busy_ns", "7\n")
+    let calls: Vec<CallRead> = call_reads(calls_root.as_view())
+    let cpus: Vec<CpuRead> = cpu_reads(cpus_root.as_view())
+    let _ = remove_dir_all(calls_root.as_view())
+    let _ = remove_dir_all(cpus_root.as_view())
+    assert calls.len() == 1, "syscall 1 has no forwarded count"
+    assert calls[0].calls == 40 and calls[0].forwarded == 3
+    let label: String = syscall_label(0)
+    assert calls[0].name.as_view().eq(label.as_view()), "strace's name for 0"
+    assert cpus.len() == 1, "CPU 1 has only busy_ns"
+    assert cpus[0].busy_ns == 100 and cpus[0].idle_ns == 900
+    match cpus[0].stretch
+        Some(line) => assert line.as_view().eq("ns=5 site=kernel"), "trimmed"
+        None => assert false, "CPU 0's stretch line"
+    0
+
+# Whole numbers above 0 only.
+[[test]]
+fn test_positive_refuses_zero_and_words() -> i32
+    assert positive("30").unwrap_or(0) == 30
+    assert positive("0").is_none(), "0"
+    assert positive("-2").is_none(), "negative"
+    assert positive("ten").is_none(), "a word"
+    0
+
+# Both flags, in either order, before the first other argument; a flag
+# without its value, or a delay that is not a count, refuses.
+[[test]]
+fn test_flags_of_reads_after_and_out_in_either_order() -> i32
+    let both: [StrView] = ["fwdrate", "--out", "/tmp/r", "--after", "5", "30", "8"]
+    match flags_of(both)
+        Some(f) =>
+            assert f.delay == 5 and f.first == 5, "SECONDS at index 5"
+            assert f.out.unwrap_or("").eq("/tmp/r"), "the report's file"
+        None =>
+            assert false, "both flags parse"
+    let none: [StrView] = ["fwdrate", "30"]
+    match flags_of(none)
+        Some(f) => assert f.delay == 0 and f.first == 1 and f.out.is_none(), "defaults"
+        None => assert false, "no flags parse"
+    let bad: [StrView] = ["fwdrate", "--after", "soon", "30"]
+    assert flags_of(bad).is_none(), "a delay that is not a count"
+    0

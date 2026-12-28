@@ -19,6 +19,11 @@
 #                     compare
 #   saved             the ELF written to /var/BIN and synced, and how long
 #                     that took
+#   counters          the build's window as /bin/fwdrate reports one (the
+#                     calls forwarded to the BSP, each CPU's busy share and
+#                     longest stretch), the largest heap_used sampled, and
+#                     /sys/mem/heap_uses at the end (docs/SMP_SCALE.md
+#                     section 1); a line each, after `[selfbuild] counters `
 #
 # Exit 0 (init's exit powers the machine off) once the ELF is on the disk;
 # "[selfbuild] FAIL <why>" and exit 1 otherwise.
@@ -37,6 +42,8 @@ import ritzlib.sys { DT_DIR }
 import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_nanos }
 import read_only_probe { ProbeError, create_is_refused, mkdir_is_refused }
+import tracetools.counters { CPU_ROOT, SYSCALL_ROOT, call_reads, cpu_reads }
+import tracetools.forwards { CallRead, CpuRead, calls_moved, cpus_moved, forward_report }
 
 # The persistent disk, where the host reads the ELF after power-off.
 const VAR: StrView = "/var"
@@ -51,6 +58,11 @@ const ARG_COUNT: i64 = 3
 const RELEASE: StrView = "release"
 # How often the build steps' CPUs are sampled while rz runs.
 const SAMPLE_MS: i64 = 100
+# The syscalls the counters report lists, most forwarded first.
+const REPORT_TOP: i64 = 16
+const HEAP_USED: StrView = "/sys/mem/heap_used"
+const HEAP_USES: StrView = "/sys/mem/heap_uses"
+const COUNTERS: StrView = "[selfbuild] counters "
 
 # The build profile rz builds.
 enum Profile
@@ -189,11 +201,58 @@ impl Placements
             return Err(Failure.OnBsp(self.on_bsp))
         Ok(())
 
+# The counters at the build's start, and the largest heap_used since.
+struct Window
+    calls: Vec<CallRead>
+    cpus: Vec<CpuRead>
+    start_ns: i64
+    heap_peak: i64
+
+impl Window
+    # The counters now.
+    fn open() -> Window
+        let calls: Vec<CallRead> = call_reads(SYSCALL_ROOT)
+        let cpus: Vec<CpuRead> = cpu_reads(CPU_ROOT)
+        Window { calls: calls, cpus: cpus, start_ns: now_nanos(), heap_peak: 0 }
+
+    # Keep heap_used if it is the largest yet.
+    fn sample(self: @&Window)
+        let used: i64 = read_number(HEAP_USED).unwrap_or(0)
+        if used > self.heap_peak
+            self.heap_peak = used
+
+    # Print what the window's counters did, then the heap's peak and split,
+    # each line after COUNTERS.
+    fn report(self: @Window)
+        let calls_now: Vec<CallRead> = call_reads(SYSCALL_ROOT)
+        let cpus_now: Vec<CpuRead> = cpu_reads(CPU_ROOT)
+        let calls = calls_moved(@self.calls, @calls_now)
+        let cpus = cpus_moved(@self.cpus, @cpus_now)
+        let text: String = forward_report(@calls, @cpus, elapsed_ms(self.start_ns), REPORT_TOP)
+        print_counter_lines(text.as_view())
+        print("{COUNTERS}heap_used_peak {self.heap_peak}\n")
+        match read_file(HEAP_USES)
+            Ok(uses) => print("{COUNTERS}heap_uses {uses.as_view().trim()}\n")
+            Err(_) => print("{COUNTERS}heap_uses none\n")
+
+# Each line of `text` after COUNTERS.
+fn print_counter_lines(text: StrView)
+    var rest: StrView = text
+    loop
+        match rest.split_once('\n')
+            Some(pair) =>
+                print("{COUNTERS}{pair.before}\n")
+                rest = pair.after
+            None => break
+    if rest.len > 0
+        print("{COUNTERS}{rest}\n")
+
 # Run `rz build PACKAGE --bin BIN`, with --release for the release profile,
 # with this process's console, sampling where its build steps run until it
-# exits.
+# exits, and report the counters over its window.
 fn build(target: @Target) -> Result<(), Failure>
     var seen: Placements = Placements { pids: vec_new<i64>(), on_bsp: 0 }
+    var window: Window = Window.open()
     let debug: [5]StrView = ["rz", "build", target.package, "--bin", target.bin]
     let release: [6]StrView = ["rz", "build", target.package, "--bin", target.bin, "--release"]
     let cmd: Command = match target.profile
@@ -208,11 +267,13 @@ fn build(target: @Target) -> Result<(), Failure>
             Err(e) => return Err(Failure.Wait(e.code()))
         match exited
             Some(code) =>
+                window.report()
                 if code != 0
                     return Err(Failure.Build(code))
                 return seen.verdict()
             None => pass
         seen.sample()
+        window.sample()
         sleep_ms(SAMPLE_MS)
 
 # Write `elf` to /var/BIN and save /var to the disk.

@@ -71,6 +71,14 @@
 #        KEEP_WORK=DIR   copy the serial log (selfbuild.log), the host's
 #                        reference (BIN.reference) and the guest's BIN into
 #                        DIR
+#        SMP=N           the guest's CPUs (default 4); the guest's rz runs
+#                        as many build steps at once
+#        GUEST_MEM=M     the guest's memory (default 2G)
+#        PEAK_BUDGET_MIB=N  the most the boot may use at once (default 640)
+#        REFERENCE=0     no host reference build and no hash check: a
+#                        measurement boot (SMP_SCALE.md section 1) whose
+#                        numbers are the `[selfbuild] counters` lines, with
+#                        no host build beside it to skew them
 #        OVMF_CODE=F     OVMF firmware (default: search the usual paths)
 #
 # Exit: 0 pass (or the REQUIRE_KVM skip); 1 a check or a build failed; 3 a
@@ -130,8 +138,10 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 # texts in /var/cache/ritz/cas; without that store every step parses every
 # import whole (up to 400 MiB a step). With it the boot peaks at 425-459 MiB
 # (KVM, -smp 4); the budget leaves the run-to-run spread, about 180 MiB.
-GUEST_MEM=2G
-PEAK_BUDGET_MIB=640
+GUEST_MEM="${GUEST_MEM:-2G}"
+PEAK_BUDGET_MIB="${PEAK_BUDGET_MIB:-640}"
+SMP="${SMP:-4}"
+REFERENCE="${REFERENCE:-1}"
 
 # The OS image in out/<compiler>/<profile>/, built once per compiler per
 # gate by indium/tools/build_os.sh and consumed read-only here.
@@ -152,7 +162,7 @@ for name in rz ritz1 rllvm rld; do
 done
 [ -f "$INITRAMFS_TEST/selfbuild_check.elf" ] \
     || { echo "FAIL: not in the packaged image: /test/selfbuild_check"; exit 1; }
-guest_reference_need
+[ "$REFERENCE" = 0 ] || guest_reference_need
 
 # Seconds since the step started, at each phase's end.
 PHASES=()
@@ -174,7 +184,7 @@ if [ "$src_rc" -ne 0 ]; then
 fi
 phase stage
 
-guest_reference_start "$WORK/src/src.tar" "$WORK" "$PACKAGE" "$BIN" "$PROFILE"
+[ "$REFERENCE" = 0 ] || guest_reference_start "$WORK/src/src.tar" "$WORK" "$PACKAGE" "$BIN" "$PROFILE"
 
 INITRAMFS="$WORK/initramfs.tar"
 printf '%s\n' "-- run=/test/selfbuild_check $WORK_TREE/$PACKAGE $BIN$GUEST_PROFILE" > "$WORK/cmdline"
@@ -208,7 +218,7 @@ phase image
 LOG="$WORK/selfbuild.log"
 echo "--- boot: selfbuild_check $PACKAGE $BIN $PROFILE (timeout ${TIMEOUT}s)"
 started=$(date +%s)
-timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m "$GUEST_MEM" \
+timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp "$SMP" -m "$GUEST_MEM" \
     -display none -vga none -no-reboot -monitor none -serial "file:$LOG" \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "file=$ESP_IMG,format=raw,if=none,id=esp" \
@@ -219,11 +229,13 @@ qrc=$?
 wall=$(( $(date +%s) - started ))
 phase boot
 
-guest_reference_wait || exit 1
-phase reference
+if [ "$REFERENCE" != 0 ]; then
+    guest_reference_wait || exit 1
+    phase reference
+fi
 
 rc=0
-echo "guest memory: -m $GUEST_MEM; the kernel's PMM at boot:"
+echo "guest: -smp $SMP -m $GUEST_MEM; the kernel's PMM at boot:"
 grep -aE "Total pages:|Free pages:" "$LOG" | head -2 | tr -d '\r'
 boot_free=$(grep -aoE "Free pages: +[0-9]+" "$LOG" | head -1 | grep -oE "[0-9]+$")
 low_water=$(grep -aoE "\[exit\] free pages low water [0-9]+" "$LOG" | head -1 | grep -oE "[0-9]+$")
@@ -265,7 +277,11 @@ if [ "$rc" -eq 0 ] && [ "$(head -c 4 "$GUEST_ELF" | od -An -tx1 | tr -d ' ')" !=
     echo "FAIL: the copied $BIN is not an ELF"
     rc=1
 fi
-guest_reference_verdict "harland/tools/test_selfbuild_boot.sh $SHA_CHECK" "$LOG" "$GUEST_ELF" || rc=1
+if [ "$REFERENCE" = 0 ]; then
+    IDENTICAL="its hash unchecked (REFERENCE=0)"
+else
+    guest_reference_verdict "harland/tools/test_selfbuild_boot.sh $SHA_CHECK" "$LOG" "$GUEST_ELF" || rc=1
+fi
 phase checks
 echo "selfbuild: $BIN boot wall ${wall}s ($ACCEL)"
 echo "selfbuild: phases (seconds since the start, at each end): ${PHASES[*]}"

@@ -27,34 +27,25 @@ import arch.x86_64.cpu_map { MAX_CPUS }
 import proc.table { MAX_PROCS, proc_current_slot, proc_current_pid }
 
 # What a stretch was for.
-pub enum SiteKind: u8
-    Kernel      # no user cause: a kernel thread, a process's first entry
-    Syscall     # a system call; the site's code is its number
-    Vector      # an interrupt or exception taken from user mode; the code is its vector
-
-# A stretch's cause: its kind and, for a syscall or a vector, its number.
-pub struct Site
-    kind: SiteKind
-    code: u64
+pub enum Site
+    Kernel          # no user cause: a kernel thread, a process's first entry
+    Syscall(u64)    # a system call, by number
+    Vector(u64)     # an interrupt or exception taken from user mode, by vector
 
 impl Site
-    # A cause with no number.
-    pub fn kernel() -> Site
-        Site { kind: SiteKind.Kernel, code: 0 }
-
-    # The name /sys gives the kind: `kernel`, `syscall` or `vector`.
+    # The name /sys gives its kind: `kernel`, `syscall` or `vector`.
     pub fn kind_name(self: @Site) -> StrView
-        match self.kind
-            SiteKind.Kernel => "kernel"
-            SiteKind.Syscall => "syscall"
-            SiteKind.Vector => "vector"
+        match *self
+            Site.Kernel => "kernel"
+            Site.Syscall(_) => "syscall"
+            Site.Vector(_) => "vector"
 
-    # Whether the site has a number to print after its kind.
-    pub fn has_code(self: @Site) -> bool
-        match self.kind
-            SiteKind.Kernel => false
-            SiteKind.Syscall => true
-            SiteKind.Vector => true
+    # Its syscall number or vector; None for a kernel site.
+    pub fn number(self: @Site) -> Option<u64>
+        match *self
+            Site.Kernel => None
+            Site.Syscall(nr) => Some(nr)
+            Site.Vector(v) => Some(v)
 
 # One finished stretch: how long it held the CPU, and why.
 pub struct Stretch
@@ -77,7 +68,8 @@ fn cycles_between(earlier: u64, later: u64) -> u64
 impl StretchClock
     # A CPU with no stretch open and none recorded.
     pub fn new() -> StretchClock
-        StretchClock { open: false, since: 0, site: Site.kernel(), longest: Stretch { cycles: 0, site: Site.kernel() } }
+        let none = Stretch { cycles: 0, site: Site.Kernel }
+        StretchClock { open: false, since: 0, site: Site.Kernel, longest: none }
 
     # A stretch for `site` begins at `now`. One still open ends there first.
     pub fn begin(self: @&StretchClock, now: u64, site: Site)
@@ -86,10 +78,10 @@ impl StretchClock
         self.since = now
         self.site = site
 
-    # The open stretch is for `site`; nothing when none is open.
+    # The open stretch is for `site`. With none open, the next begin sets
+    # its own.
     pub fn name(self: @&StretchClock, site: Site)
-        if self.open
-            self.site = site
+        self.site = site
 
     # The open stretch ends at `now`, and is the longest if it is longer
     # than every one before; nothing when none is open.
@@ -102,7 +94,8 @@ impl StretchClock
             self.longest = Stretch { cycles: cycles, site: self.site }
 
 # The last site each process slot's process gave a stretch, and that
-# process's pid: a new pid in the slot has none until its own.
+# process's pid: a new pid in the slot has none until its own, and a
+# kernel thread (pid 0) never has one.
 struct ProcSite
     pid: u64
     site: Site
@@ -121,13 +114,13 @@ pub fn stretch_reset()
     for cpu in 0..MAX_CPUS
         g_clocks[cpu] = StretchClock.new()
     for slot in 0..MAX_PROCS
-        g_proc_sites[slot] = ProcSite { pid: 0, site: Site.kernel() }
+        g_proc_sites[slot] = ProcSite { pid: 0, site: Site.Kernel }
 
 # CPU `cpu` entered the kernel from user mode at `now`. Its cause is named
 # by the handler (stretch_name); until then it is a kernel one.
 pub fn stretch_enter(cpu: i32, now: u64)
     if known_cpu(cpu)
-        g_clocks[cpu].begin(now, Site.kernel())
+        g_clocks[cpu].begin(now, Site.Kernel)
 
 # The stretch open on CPU `cpu` is for `site`, on behalf of process `pid`
 # in `slot`, which remembers it for the stretch that resumes it.
@@ -156,7 +149,7 @@ pub fn stretch_switch(cpu: i32, now: u64, slot: i32, pid: u64)
         g_clocks[cpu].end(now)
         return
     let kept: ProcSite = g_proc_sites[slot]
-    let site: Site = if kept.pid == pid then kept.site else Site.kernel()
+    let site: Site = if pid != 0 and kept.pid == pid then kept.site else Site.Kernel
     g_clocks[cpu].begin(now, site)
 
 # CPU `cpu`'s longest finished stretch since boot; none for an index
