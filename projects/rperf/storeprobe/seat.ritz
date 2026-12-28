@@ -11,7 +11,9 @@ import ritzlib.option { Option }
 import ritzlib.os.pid { process_id }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_new }
-import ritzlib.strview { StrView }
+import ritzlib.span { Span }
+import ritzlib.strview { SplitIter, SplitPair, StrView }
+import ritzlib.gvec { Vec, vec_with_cap }
 
 # How many CPUs the kernel runs: a file of /sys, held in RAM.
 pub const CPU_COUNT_FILE: StrView = "/sys/cpu/count"
@@ -112,6 +114,82 @@ pub fn cpu_idle_ns(cpu: i64) -> Count
     var path: String = string_new()
     format_into(@&path, "/sys/cpu/{cpu}/idle_ns")
     counted(sys_number(path.as_view()))
+
+# The nanoseconds the hypervisor has kept CPU `cpu` from running when it
+# could: what a loaded host takes from a guest.
+pub fn cpu_steal_ns(cpu: i64) -> Count
+    var path: String = string_new()
+    format_into(@&path, "/sys/cpu/{cpu}/steal_ns")
+    counted(sys_number(path.as_view()))
+
+# The words of /sys/cpu/<n>/wakes: the path each wake of a process on the
+# CPU took there (run next on a CPU its waker lent, a kick to pick again at
+# once, or nothing until the CPU's next pick).
+pub const WAKE_PATHS: [3]StrView = ["switch", "kick", "wait"]
+# The words of /sys/cpu/<n>/kicks: the kick IPIs the CPU took by where each
+# landed, and the nanoseconds from the sender's ICR write to the handler.
+pub const KICK_LANDINGS: [6]StrView = ["user", "user_ns", "idle", "idle_ns", "kernel", "kernel_ns"]
+
+# A /sys file of `name=N` words, read as one count per name it is asked for.
+pub struct Counters
+    names: Span<StrView>
+    counts: Vec<Count>
+
+impl Counters
+    # How far each count moved from this reading to `later`, a reading of the
+    # same names.
+    pub fn until(self: @Counters, later: @Counters) -> Counters
+        var moved: Vec<Count> = vec_with_cap<Count>(self.counts.len())
+        for i in 0..self.counts.len()
+            moved.push(self.counts[i].until(later.counts[i]))
+        Counters { names: self.names, counts: moved }
+
+    # The count of `name`; unknown for a name it was not asked for.
+    pub fn get(self: @Counters, name: StrView) -> Count
+        for i in 0..self.names.len
+            if self.names[i].eq(name)
+                return self.counts[i]
+        unknown()
+
+    # Append ` <prefix>_<name>=N` for each name to `out`.
+    pub fn push_onto(self: @Counters, prefix: StrView, out: @&String)
+        for i in 0..self.names.len
+            let name: StrView = self.names[i]
+            format_into(out, " {prefix}_{name}=")
+            self.counts[i].push_onto(out)
+
+# The counts `names` asks for in `text`, `name=N` words a space apart: a name
+# with no word, or a word with no number, is unknown.
+pub fn counters_of_text(text: StrView, names: Span<StrView>) -> Counters
+    var counts: Vec<Count> = vec_with_cap<Count>(names.len)
+    for _ in 0..names.len
+        counts.push(unknown())
+    var words: SplitIter = text.trim().split(' ')
+    loop
+        match words.next()
+            Some(word) => take_word(names, @&counts, word)
+            None => return Counters { names: names, counts: counts }
+
+# One `name=N` word into the count of its name, if `names` has it.
+fn take_word(names: Span<StrView>, counts: @&Vec<Count>, word: StrView)
+    let pair: SplitPair = match word.split_once('=')
+        Some(p) => p
+        None => return
+    for i in 0..names.len
+        if names[i].eq(pair.before)
+            counts.set(i, Count { known: pair.after.parse_i64() })
+
+# The counts `names` asks for in /sys/cpu/<cpu>/<leaf>; all unknown when
+# /sys does not say.
+pub fn cpu_counters(cpu: i64, leaf: StrView, names: Span<StrView>) -> Counters
+    var path: String = string_new()
+    format_into(@&path, "/sys/cpu/{cpu}/{leaf}")
+    match read_file(path.as_view())
+        Ok(text) => counters_of_text(text.as_view(), names)
+        Err(_) => counters_of_text("", names)
+
+fn unknown() -> Count
+    Count { known: None }
 
 # The number in /sys/proc/<pid>/<leaf>.
 fn proc_number(pid: i32, leaf: StrView) -> Result<i64, SysError>

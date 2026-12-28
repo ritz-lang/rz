@@ -8,7 +8,7 @@ import klog {
     klog_serial_drain, klog_emergency, klog_crash_export
 }
 import drivers.display.fbcon { fbcon_panic_begin, fbcon_write, fbcon_rows_left }
-import io { halt_loop }
+import io { halt_loop, rdtsc }
 import arch.x86_64.percpu { cpu_index }
 import arch.x86_64.cpu_map { MAX_CPUS }
 import fs.key_end { MachineEnd, keys_wipe_at_end }
@@ -33,6 +33,8 @@ import syscall.stack { syscall_stack_guard_hit }
 import proc.sched { sched_tick, sched_deadline_fired, sched_user_safe_point, sched_user_irq_end }
 import proc.waitq { waitq_wake_irq }
 import sync.mbox { mbox_kick_irq }
+import sync.idle { cpu_is_idle }
+import sync.kicktime { KickLanding, kick_taken }
 import arch.x86_64.sysret_catch { sysret_selftest_catch }
 import arch.x86_64.nmi_probe { ist_nest_catch, nmi_probe_catch }
 import arch.x86_64.simd { simd_trap_catch }
@@ -614,6 +616,13 @@ pub fn irq_handler(frame: *InterruptFrame)
     if (frame.cs & 3) != 0
         sched_user_irq_end()
 
+# Where a kick IRQ found this CPU: user code, the idle context, or other
+# kernel code, which may have held interrupts off.
+fn kick_landing(from_user: bool) -> KickLanding
+    if from_user
+        return KickLanding.User
+    if cpu_is_idle(cpu_index()) then KickLanding.Idle else KickLanding.Kernel
+
 fn irq_serve(frame: *InterruptFrame)
     irq_vector_tally((*frame).vector)
     let irq_num: u64 = (*frame).vector - 32
@@ -675,6 +684,7 @@ fn irq_serve(frame: *InterruptFrame)
         # done, and the stub runs on the process's kernel stack (no IST),
         # so the drain may switch to a process it brought here. A pinned
         # process spinning in user mode still answers an UNMAP.
+        kick_taken(cpu_index(), rdtsc(), kick_landing(((*frame).cs & 3) != 0))
         mbox_kick_irq()
         if ((*frame).cs & 3) != 0
             sched_user_safe_point()
