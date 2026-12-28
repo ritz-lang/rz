@@ -59,7 +59,7 @@ import lib.sigframe {
     FRAME_MCONTEXT, FRAME_SIGINFO, FRAME_STACK, STACK_T_BYTES,
 }
 import lib.fastclock { FastClock, KernelLock, Unlocked, read_without_waiting }
-import lib.tscclock { Reading, TscClock }
+import lib.tscclock { Count, Reading, TscClock }
 import lib.prot { ProtError, ProtMap, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE }
 import lib.reclock { LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range, open_owner }
 import lib.rights { Flights, FLIGHT_CAP, MESSAGE_FDS_MAX, NO_PIPE }
@@ -266,6 +266,11 @@ const SYSCALL_LEN: u64 = 2
 # another may have the vCPU. Harland caps the wait it grants.
 const TIMER_VECTOR: i64 = 32
 const SLICE_CYCLES: i64 = 10000000
+# The timer armed again when a slice end finds the kernel lock held, a
+# twentieth of a slice (0.17-0.5 ms at 1-3 GHz): a holder's long call
+# ends within a few retries of it, and each lost try costs one host exit,
+# so the task interrupted still runs over 99% of its time.
+const SLICE_RETRY_CYCLES: i64 = 500000
 
 # What a handler interrupted: rt_sigreturn takes the x87/SSE state from
 # here and the rest from the frame, where the handler may have changed it.
@@ -505,6 +510,38 @@ impl CpuState
         }
 
 var g_cpus: [VCPU_MAX]CpuState
+
+# How long one vCPU's entries waited on the kernel lock. Each vCPU writes
+# only its own row, with or without the lock.
+struct LockWaits
+    tick_spin: u64          # the longest a slice end spun for it, in TSC ticks
+    ipi_spin: u64           # the longest a sibling's IPI spun for it
+    put_off: u64            # slice ends put off since one last took it
+    put_off_most: u64       # the most slice ends put off in a row
+    put_off_all: u64        # every slice end put off
+
+impl LockWaits
+    fn spun_tick(self: @&LockWaits, ticks: u64)
+        if ticks > self.tick_spin
+            self.tick_spin = ticks
+
+    fn spun_ipi(self: @&LockWaits, ticks: u64)
+        if ticks > self.ipi_spin
+            self.ipi_spin = ticks
+
+    fn lost(self: @&LockWaits)
+        self.put_off += 1
+        self.put_off_all += 1
+        if self.put_off > self.put_off_most
+            self.put_off_most = self.put_off
+
+    fn won(self: @&LockWaits)
+        self.put_off = 0
+
+var g_lock_waits: [VCPU_MAX]LockWaits
+
+# A spin past this is reported when the guest ends.
+const LOCK_WAIT_REPORT_NS: u64 = 1000000
 # Changes lxk has made to page tables. invlpg drops a stale entry only on
 # the vCPU that runs it, and every vCPU runs as one guest address space: one
 # whose TLB has seen fewer (its PC_TLB_SEEN) reloads CR3 before it runs a
@@ -953,6 +990,30 @@ fn log_text(text: StrView)
 # pool cannot place shows up here: `fu` is a full slot table, `rm` is the
 # address range, `pt` is a page table that would not grow.
 fn log_dec(tag0: u8, tag1: u8, n: u64)
+    put_byte(LOG_GPA, tag0)
+    put_byte(LOG_GPA + 1, tag1)
+    put_byte(LOG_GPA + 2, ' ')
+    let nd: i64 = put_dec(LOG_GPA + 3, n)
+    put_byte(LOG_GPA + 3 + (nd as u64), '\n')
+    let _wrote: i64 = write_host_now(2, LOG_GPA, 4 + nd)
+
+# `label`, a space, the decimal and a newline, the label cut so the line
+# fits LOG_BYTES.
+fn log_count(label: StrView, n: u64)
+    let room: i64 = (LOG_BYTES as i64) - DEC_MAX - 2
+    let len: i64 = if label.len < room then label.len else room
+    for i in 0..len
+        put_byte(LOG_GPA + (i as u64), label.get(i))
+    put_byte(LOG_GPA + (len as u64), ' ')
+    let nd: i64 = put_dec(LOG_GPA + 1 + (len as u64), n)
+    put_byte(LOG_GPA + 1 + ((len + nd) as u64), '\n')
+    let _wrote: i64 = write_host_now(2, LOG_GPA, len + nd + 2)
+
+# The most digits a u64 has.
+const DEC_MAX: i64 = 20
+
+# `n` in decimal at `at`; the digits written.
+fn put_dec(at: u64, n: u64) -> i64
     var tmp: [20]u8
     var x: u64 = n
     var nd: i64 = 0
@@ -963,15 +1024,9 @@ fn log_dec(tag0: u8, tag1: u8, n: u64)
         tmp[nd] = (((x % 10) + ('0' as u64)) as u8)
         nd += 1
         x = x / 10
-    put_byte(LOG_GPA, tag0)
-    put_byte(LOG_GPA + 1, tag1)
-    put_byte(LOG_GPA + 2, ' ')
-    var i: i64 = 0
-    while i < nd
-        put_byte(LOG_GPA + 3 + (i as u64), tmp[nd - 1 - i])
-        i += 1
-    put_byte(LOG_GPA + 3 + (nd as u64), '\n')
-    let _wrote: i64 = write_host_now(2, LOG_GPA, 4 + nd)
+    for i in 0..nd
+        put_byte(at + (i as u64), tmp[nd - 1 - i])
+    nd
 
 # One descriptor fewer names end `end` of pipe `id`. True when it was that
 # end's last.
@@ -5838,11 +5893,34 @@ fn end_forged_root(slot: i64, cr3: u64)
 # The guest is over, with `code` as its exit code.
 fn end_guest(code: u64) -> i64
     save_owners()
+    report_lock_waits()
     if g_argc == 0
         return hypercall(NATIVE_EXIT, code as i64, 0, 0, 0)
     store_u64(EXIT_GPA, EXIT_MAGIC)
     store_u64(EXIT_GPA + 8, code)
     stop()
+
+# The longest any vCPU's slice end or IPI spun on the kernel lock, and the
+# most slice ends put off in a row, on stderr when a spin passed
+# LOCK_WAIT_REPORT_NS or a slice end was put off.
+fn report_lock_waits()
+    var most: LockWaits = LockWaits { tick_spin: 0, ipi_spin: 0, put_off: 0, put_off_most: 0, put_off_all: 0 }
+    for cpu in 0..VCPU_MAX
+        let row: @LockWaits = @g_lock_waits[cpu]
+        most.spun_tick(row.tick_spin)
+        most.spun_ipi(row.ipi_spin)
+        if row.put_off_most > most.put_off_most
+            most.put_off_most = row.put_off_most
+        most.put_off_all += row.put_off_all
+    let count: Count = g_tsc_mono.count()
+    let tick_ns: u64 = count.ns_of_ticks(most.tick_spin).unwrap_or(0)
+    let ipi_ns: u64 = count.ns_of_ticks(most.ipi_spin).unwrap_or(0)
+    if tick_ns < LOCK_WAIT_REPORT_NS and ipi_ns < LOCK_WAIT_REPORT_NS and most.put_off_all == 0
+        return
+    log_count("lxk: longest slice end spin on the kernel lock, us", tick_ns / 1000)
+    log_count("lxk: longest IPI spin on the kernel lock, us", ipi_ns / 1000)
+    log_count("lxk: slice ends put off for the kernel lock", most.put_off_all)
+    log_count("lxk: most slice ends put off in a row", most.put_off_most)
 
 # End every other thread of the caller's thread group. One running on the
 # other vCPU is left a zombie thread, freed when that vCPU next schedules.
@@ -9316,6 +9394,18 @@ fn lock_kernel()
         asm x86_64:
             pause
     became_holder(page)
+
+# lock_kernel, and the TSC ticks it took.
+fn lock_kernel_timed() -> u64
+    let from: u64 = read_tsc()
+    lock_kernel()
+    let to: u64 = read_tsc()
+    if to > from then to - from else 0
+
+# This vCPU's row of g_lock_waits, found from its page: valid before it
+# holds the lock.
+fn own_lock_waits() -> @&LockWaits
+    @&g_lock_waits[load_u64(cpu_page() + PC_CPU) as i64]
 
 # Take the kernel lock only if it is free: false, with nothing changed,
 # while another vCPU holds it. PC_TABLES stays as it was until the lock is
@@ -16561,7 +16651,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
 # The running task's slice ended: it goes to the back of the ready tasks,
 # and host completions and expired sleeps are taken before choosing.
 pub fn lxk_on_tick() -> i64
-    lock_kernel()
+    if not tick_takes_lock()
+        return 0
     g_yield = false
     g_rerun = false
     g_sleep_ms = 0
@@ -16596,7 +16687,7 @@ pub fn lxk_on_tick() -> i64
 # here gets the slice that will preempt for it. The value is ipi_entry's
 # calling convention, as lxk_on_tick's is: always 0.
 pub fn lxk_on_ipi() -> i64
-    lock_kernel()
+    own_lock_waits().spun_ipi(lock_kernel_timed())
     g_yield = false
     g_sleep_ms = 0
     g_wall_wake = None
@@ -16619,6 +16710,32 @@ pub fn lxk_on_ipi() -> i64
     arm_slice()
     unlock_kernel()
     0
+
+# Take the kernel lock for a slice end, or put the slice end off: while
+# another vCPU holds it, the task interrupted runs on and the timer fires
+# again SLICE_RETRY_CYCLES later. A slice end that spun instead stopped the
+# task, and with it the clock reads of a task alone in ring 3, for the
+# whole of the holder's call. If the host will not arm the timer, it spins.
+#
+# A lost try returns before capture() and writes nothing but this vCPU's
+# row of g_lock_waits. enter_scheduled then reloads the page slots
+# timer_entry spilled (the registers, rip, rflags, rsp and the fxsave
+# image), which only capture() and plant() read or write, and
+# try_lock_kernel left PC_TABLES as it was, so the task resumes on its own
+# tables exactly as interrupted. hypercall touches only the page's own
+# scratch slots, 0x80-0xA8. g_cpus' slice_armed stays true: the re-armed
+# timer stands for the one that fired.
+fn tick_takes_lock() -> bool
+    let waits: @&LockWaits = own_lock_waits()
+    if try_lock_kernel()
+        waits.won()
+        return true
+    if hypercall(NATIVE_VM_TIMER, TIMER_VECTOR, SLICE_RETRY_CYCLES, 0, 0) >= 0
+        waits.lost()
+        return false
+    waits.spun_tick(lock_kernel_timed())
+    waits.won()
+    true
 
 # True when the running task must be interrupted: another task could use
 # the vCPU, now or once a sleep or a host call ends, or a timer is armed,

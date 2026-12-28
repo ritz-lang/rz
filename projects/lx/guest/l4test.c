@@ -589,10 +589,21 @@ static int runs_beside(const char *name, void *(*io)(void *)) {
 /* --- clock beside a lock holder: one thread reads the clock in a loop
  * while another keeps lxk's kernel lock in long calls, mapping memory with
  * MAP_POPULATE, whose every page lxk brings in under the lock. A clock read
- * never takes the lock, so no gap between two reads is long. */
+ * never takes the lock, so no gap between two reads is long. A third
+ * thread sleeps in short naps throughout: with a sleeper, lxk arms the
+ * reader's slice timer, and a slice end must not wait out the holder's
+ * call with the reader stopped. */
 enum { HELD_BYTES = 32 << 20, CLOCK_SPIN_US = 500000 };
 static int holder_stop;
 static long holder_longest_us, holder_calls;
+
+enum { NAP_NS = 1000000 };
+static void *napper(void *arg) {
+    struct timespec nap = { .tv_nsec = NAP_NS };
+    while (!__atomic_load_n(&holder_stop, __ATOMIC_ACQUIRE))
+        if (nanosleep(&nap, 0)) return 0;
+    return arg;
+}
 
 static void *lock_holder(void *arg) {
     while (!__atomic_load_n(&holder_stop, __ATOMIC_ACQUIRE)) {
@@ -609,11 +620,12 @@ static void *lock_holder(void *arg) {
 }
 
 static int clock_beside_lock_holder(void) {
-    pthread_t holder;
-    void *held;
+    pthread_t holder, sleeper;
+    void *held, *napped;
     struct timespec from;
     long last = 0, gap = 0;
     holder_stop = 0;
+    start(&sleeper, napper, &holder_stop);
     start(&holder, lock_holder, &holder_stop);
     clock_gettime(CLOCK_MONOTONIC, &from);
     while (last < CLOCK_SPIN_US) {
@@ -623,6 +635,7 @@ static int clock_beside_lock_holder(void) {
     }
     __atomic_store_n(&holder_stop, 1, __ATOMIC_RELEASE);
     if (pthread_join(holder, &held) || !held || !holder_calls) return 60;
+    if (pthread_join(sleeper, &napped) || !napped) return 60;
     printf("l4: clock beside lock gap %ld us, %ld calls held up to %ld us, limit %d us\n",
            gap, holder_calls, holder_longest_us, GAP_US);
     fflush(stdout);
