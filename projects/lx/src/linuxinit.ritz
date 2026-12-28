@@ -40,6 +40,7 @@
 import ritzlib.command { Child, Command, command }
 import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.fs { chdir, copy_file, mkdir_all, read_file, write_file }
+import ritzlib.instant { Instant }
 import ritzlib.int_ops { parse_int }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -395,15 +396,28 @@ fn run_line_within(
 # does. Until the job's child has set its own SIGINT action, a Ctrl-C is
 # the shell's, which ash's forked child takes and ignores, as on Linux; a
 # user presses again, and so does this.
-fn interrupt_job(guest: @Guest, seen: @&Transcript) -> bool
+fn interrupt_job(guest: @Guest, seen: @&Transcript, typed: @Instant) -> bool
     let master: @Fd = guest.pty.master_fd()
     let prompts: i64 = seen.count(PROMPT)
-    for _ in 0..CTRL_C_TRIES
+    for i in 0..CTRL_C_TRIES
         if not send_byte(@guest.pty, CTRL_C)
             return false
+        log_press(typed, i + 1)
         if seen.wait_count(master, PROMPT, prompts + 1, POLLS / 10)
+            log_prompt(typed, i + 1)
             return true
     false
+
+# The serial line's record of how late a Ctrl-C'd job ends: when press
+# `press` was sent, and when the prompt after it was seen, in milliseconds
+# since the job was typed (`typed`).
+fn log_press(typed: @Instant, press: i64)
+    let ms: i64 = typed.elapsed().as_millis()
+    eprint("\nlinuxinit: ctrl-c {press} sent at +{ms} ms\n")
+
+fn log_prompt(typed: @Instant, press: i64)
+    let ms: i64 = typed.elapsed().as_millis()
+    eprint("\nlinuxinit: prompt after ctrl-c {press} at +{ms} ms\n")
 
 # Start a busy loop, wait for its marker, then Ctrl-C it: true when the
 # shell prompts again.
@@ -438,11 +452,12 @@ fn shell() -> i32
         return fail("busy loop outlived Ctrl-C")
     if not run_line(@guest, @&seen, "echo spin-status-$?\n", "spin-status-130")
         return fail("status after Ctrl-C of a busy loop")
+    let typed: Instant = Instant.now()
     if not send(@guest.pty, "sleep 30\n")
         return fail("type sleep")
     if not seen.wait_text(master, "sleep 30\n", POLLS)
         return fail("sleep not echoed")
-    if not interrupt_job(@guest, @&seen)
+    if not interrupt_job(@guest, @&seen, @typed)
         return fail("sleep outlived Ctrl-C")
     if not run_line(@guest, @&seen, "echo status-$?\n", "status-130")
         return fail("status after Ctrl-C")
@@ -570,6 +585,7 @@ fn rzsh_runs_linux() -> Result<(), InitError>
         return Err(InitError.Step("rzsh: a Linux exit code"))
     eprint("\nlinuxinit: rzsh exit code ok\n")
     let marks: i64 = seen.count(LINUX_MARK)
+    let typed: Instant = Instant.now()
     if not send(@sh.pty, "sleep 30\n")
         return Err(InitError.Step("type sleep"))
     if not seen.wait_count(master, LINUX_MARK, marks + 1, POLLS)
@@ -577,8 +593,10 @@ fn rzsh_runs_linux() -> Result<(), InitError>
     let prompts: i64 = seen.count(RZSH_PROMPT)
     if not send_byte(@sh.pty, CTRL_C)
         return Err(InitError.Step("Ctrl-C"))
+    log_press(@typed, 1)
     if not seen.wait_count(master, RZSH_PROMPT, prompts + 1, POLLS)
         return Err(InitError.Step("sleep outlived Ctrl-C"))
+    log_prompt(@typed, 1)
     if not rzsh_line(@sh, @&seen, "echo status-$?\n") or not seen.has_text("status-130")
         return Err(InitError.Step("rzsh: Ctrl-C's status"))
     eprint("\nlinuxinit: rzsh ctrl-c ok\n")
