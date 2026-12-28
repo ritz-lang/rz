@@ -2278,6 +2278,91 @@ static void test_flock_waits(void) {
     sys1(SYS_unlink, file);
 }
 
+#define LOCK_ID_FILE "/tmp/c6-lockid"
+#define LOCK_ID_MOVED "/tmp/c6-lockid-moved"
+#define LOCK_ID_SYM "/tmp/c6-lockid-sym"
+#define LOCK_ID_HARD "/tmp/c6-lockid-hard"
+
+/* An exclusive, non-blocking flock through a fresh open of `name`. */
+static i64 flock_fresh(const char *name, int creat) {
+    i64 fd = sys3(SYS_open, name, creat ? 0102 : 02, 0600);
+    if (fd < 0)
+        return fd;
+    i64 got = sys2(SYS_flock, fd, LOCK_EX_ | LOCK_NB_);
+    sys1(SYS_close, fd);
+    return got;
+}
+
+/* F_SETLK of a whole-file write lock through a fresh open of `name`. */
+static i64 setlk_fresh(const char *name, int creat) {
+    i64 fd = sys3(SYS_open, name, creat ? 0102 : 02, 0600);
+    if (fd < 0)
+        return fd;
+    struct flock64 whole = {1, 0, 0, 0, 0};
+    i64 got = sys3(SYS_fcntl, fd, F_SETLK_, &whole);
+    sys1(SYS_close, fd);
+    return got;
+}
+
+/* A child's F_SETLK of the locked file by each name it now has (bit set
+   when granted), then of the new file at its first name (bit set when
+   refused). */
+static int setlk_identity_child(void) {
+    int wrong = 0;
+    wrong |= setlk_fresh(LOCK_ID_SYM, 0) != -EAGAIN ? 1 : 0;
+    wrong |= setlk_fresh(LOCK_ID_HARD, 0) != -EAGAIN ? 2 : 0;
+    wrong |= setlk_fresh(LOCK_ID_MOVED, 0) != -EAGAIN ? 4 : 0;
+    wrong |= setlk_fresh(LOCK_ID_FILE, 1) != 0 ? 8 : 0;
+    return wrong;
+}
+
+/* A lock names the file, not the name it was opened by: a symlink, a
+   hard link and the file's name after a rename all reach the locked file
+   and conflict; a new file at its old name, after an unlink or a rename,
+   is another file and is granted, even in the process holding the lock. */
+static int lock_identity_answers(void) {
+    i64 want[] = {0, -EAGAIN, -EAGAIN, -EAGAIN, 0, 0, 0, 0};
+    i64 got[8];
+    i64 held = sys3(SYS_open, LOCK_ID_FILE, 0102, 0600);
+    sys2(SYS_symlink, LOCK_ID_FILE, LOCK_ID_SYM);
+    sys2(SYS_link, LOCK_ID_FILE, LOCK_ID_HARD);
+    got[0] = sys2(SYS_flock, held, LOCK_EX_ | LOCK_NB_);
+    got[1] = flock_fresh(LOCK_ID_SYM, 0);
+    got[2] = flock_fresh(LOCK_ID_HARD, 0);
+    sys2(SYS_rename, LOCK_ID_FILE, LOCK_ID_MOVED);
+    got[3] = flock_fresh(LOCK_ID_MOVED, 0);
+    got[4] = flock_fresh(LOCK_ID_FILE, 1);
+    sys1(SYS_unlink, LOCK_ID_FILE);
+    sys1(SYS_unlink, LOCK_ID_SYM);
+    sys1(SYS_unlink, LOCK_ID_HARD);
+    sys1(SYS_unlink, LOCK_ID_MOVED);
+    got[5] = flock_fresh(LOCK_ID_MOVED, 1);
+    sys1(SYS_close, held);
+    sys1(SYS_unlink, LOCK_ID_MOVED);
+
+    held = sys3(SYS_open, LOCK_ID_FILE, 0102, 0600);
+    struct flock64 whole = {1, 0, 0, 0, 0};
+    got[6] = sys3(SYS_fcntl, held, F_SETLK_, &whole);
+    sys2(SYS_rename, LOCK_ID_FILE, LOCK_ID_MOVED);
+    sys2(SYS_symlink, LOCK_ID_MOVED, LOCK_ID_SYM);
+    sys2(SYS_link, LOCK_ID_MOVED, LOCK_ID_HARD);
+    i64 child = sys0(SYS_fork);
+    if (child == 0)
+        sys1(SYS_exit, setlk_identity_child());
+    got[7] = (status_of(child) >> 8) & 0xff;
+    sys1(SYS_close, held);
+    sys1(SYS_unlink, LOCK_ID_FILE);
+    sys1(SYS_unlink, LOCK_ID_SYM);
+    sys1(SYS_unlink, LOCK_ID_HARD);
+    sys1(SYS_unlink, LOCK_ID_MOVED);
+    return first_wrong("lock identity", got, want, 8);
+}
+
+static void test_lock_identity(void) {
+    int wrong = lock_identity_answers();
+    check("a lock names the file, not the name it was opened by", wrong == 0, wrong);
+}
+
 /* A file no format takes is ENOEXEC, an empty one included; execve
    returns, so nothing is replaced. */
 static void test_exec_no_format(void) {
@@ -4890,6 +4975,7 @@ int main(void) {
     test_lock_arguments();
     test_flock_open_files();
     test_flock_waits();
+    test_lock_identity();
     test_exec_no_format();
     test_leases();
     test_fallocate_keep_size();
