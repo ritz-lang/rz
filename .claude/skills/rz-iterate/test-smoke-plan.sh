@@ -435,7 +435,7 @@ eq "$(targets "$toml^..HEAD")" "smoke doc-examples suite-count ritz1-bootstrap t
     "a range plans every commit in it"
 has "$(bash "$SP" plan)" "^unit	make -C projects/ritz unit$" "plan prints each target's command, tab-separated"
 # The matrix runs all three compilers: matrix-quick (ritz1_bootstrap alone)
-# missed a ritz0-only row that went red on the train (#7293).
+# missed a ritz0-only row that went red on the train.
 has "$(bash "$SP" plan)" "^matrix	make -C projects/ritz matrix-full$" "matrix runs ritz0, ritz1_bootstrap and ritz1 (matrix-full)"
 
 # ritz1-bootstrap runs before every target that runs ritz1 or
