@@ -337,6 +337,18 @@ change projects/nexus/src/m.ritz >/dev/null
 eq "$(targets)" "smoke tools-ratchets ritz1-bootstrap pkg:nexus" "nor does another package"
 git reset -q --hard "$mark"
 
+# razm's tests hold a copy of harland's .s files and its kernel linker script
+# (projects/razm/tests/corpus, test_corpus_matches_the_tree), so a change to
+# one runs pkg:razm: a car changed ap_trampoline.s, planned pkg:harland alone,
+# and the train gate was the first to see the stale copy (0a4f2383b5fa).
+mark="$(git rev-parse HEAD)"
+mkdir -p projects/razm; echo x > projects/razm/.keep; git add -A; git commit -qm razm
+for f in kernel/ap_trampoline.s boot/uefi_entry.s kernel/linker.ld; do
+    change "projects/harland/$f" >/dev/null
+    eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit pkg:harland pkg:razm" "harland's $f runs razm's tests, which hold a copy"
+done
+git reset -q --hard "$mark"
+
 # Three suite-cap reds on 2026-11-28 (one at +23 tests) passed room smoke and were first caught by
 # `train.sh precheck`: neither unit nor tools-ratchets checks the ritz0
 # suite's test-count cap.  Whatever plans unit (the ritz0 suite) also plans

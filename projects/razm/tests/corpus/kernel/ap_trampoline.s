@@ -16,6 +16,13 @@
 .set AP_STACK_OFFSET, 0xFF8         # 0x8FF8
 .set AP_ENTRY_OFFSET, 0x1000        # 0x9000
 
+# CR0 for protected mode, written whole: INIT leaves CR0 at 0x60000010, CD
+# and NW set (caching off), so adding PE to it would run the AP uncached.
+# PE, MP, ET and NE as on the BSP; CD, NW, EM and TS clear. Paging adds PG
+# below and vmm_cpu_init adds WP (cpu_state.ritz CR0_AP_PROTECTED).
+.set AP_CR0_PROTECTED, 0x00000033
+.set AP_CR0_PG, 0x80000000
+
 # ============================================================================
 # 16-bit Real Mode Entry (this is where SIPI jumps to)
 # ============================================================================
@@ -45,9 +52,8 @@ ap_trampoline_start:
     # Load 32-bit GDT
     lgdt (ap_gdt32_ptr - ap_trampoline_start + AP_TRAMPOLINE_BASE)
 
-    # Enable protected mode
-    movl %cr0, %eax
-    orl $0x01, %eax
+    # Enable protected mode, with caching on
+    movl $AP_CR0_PROTECTED, %eax
     movl %eax, %cr0
 
     # Far jump to protected mode
@@ -85,8 +91,7 @@ ap_pm32:
     wrmsr
 
     # Enable paging
-    movl %cr0, %eax
-    orl $(1 << 31), %eax
+    movl $(AP_CR0_PROTECTED | AP_CR0_PG), %eax
     movl %eax, %cr0
 
     # Load 64-bit GDT
