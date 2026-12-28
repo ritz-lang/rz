@@ -232,7 +232,9 @@ import lib.netmap { Doorbell, GuestLink, MapRecord, MAP_RECORD_BYTES, SPIN_MS, m
 import lib.netsvc { NetService, PostedWait, WAIT_SLICE_MS, look_wait, net_close, net_serve, wants_room }
 import lib.dgram { Inbox, Taken }
 import lib.icmp { raw_packet }
-import lib.flock { FlockResult, FlockRow, FlockTable, FLOCK_ROWS }
+import lib.flock {
+    flock_ask, FlockAsk, FlockOutcome, FlockResult, FlockRow, FlockTable, LockedFile, FLOCK_ROWS,
+}
 import lib.loopsock { Backlog, LoopSock, LoopStream }
 import lib.sockfile {
     GUEST_KEY, KEY_BYTES, SOCKADDR_UN_MAX, SOCK_FILE_MAX, SockFile, UnixName, parse_sock_file,
@@ -1241,11 +1243,12 @@ fn apply_close(plan: ClosePlan) -> Closed
 # descriptor, in whichever table and at whichever number each was added.
 # The close's result.
 fn close_slot(owner: i64, slot: i64, plan: ClosePlan) -> i64
-    g_flock.clear(slot)
     let file: FileKey = plan.file(owner, slot)
     let done: Closed = apply_close(plan)
     if done.last
         g_epolls.forget(file)
+        if g_flock.release(file)
+            wake_retry()
     done.rc
 
 const SPLICE_F_NONBLOCK: u64 = 2
@@ -5660,19 +5663,29 @@ fn report_lock(va: u64, raw: [u8], held: Option<RecordLock>) -> i64
             put_i32(raw, FLOCK_PID, if l.owner < 0 then -1 else l.owner)
     copy_to_user_at(va, raw, 0, FLOCK_STRUCT_BYTES)
 
+# flock(2) on the open file descriptor `fd` names. Without LOCK_NB a
+# conflict waits and the call runs again when a lock is released.
 fn linux_flock(fd: u64, bits: u64) -> i64
     let slot: i64 = fd_slot(fd)
-    match g_fds.kind_of(slot)
-        FdKind.Empty => return EBADF
-        FdKind.Synth | FdKind.Stdio | FdKind.Host | FdKind.Pipe | FdKind.Socket | FdKind.Object | FdKind.Epoll => pass
-    var path: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
-    let path_n: i64 = match g_fds.copy_path(slot, @path)
-        Ok(n) => n
-        Err(_) => 0
-    match g_flock.apply(slot, @path, path_n, bits)
+    let open: FileKey = match g_fds.file_of(slot, files_owner(g_cur))
+        Some(key) => key
+        None => return EBADF
+    let ask: FlockAsk = match flock_ask(bits)
+        Some(a) => a
+        None => return EINVAL
+    let file: LockedFile = match file_key(slot)
+        Some(ino) => LockedFile.Inode(ino)
+        None => LockedFile.Own
+    let got: FlockOutcome = g_flock.apply(open, file, ask)
+    if got.freed
+        wake_retry()
+    match got.result
         FlockResult.Granted => 0
-        FlockResult.Again => EAGAIN
-        FlockResult.BadOp => EINVAL
+        FlockResult.Busy => EAGAIN
+        FlockResult.Waits =>
+            g_yield = true
+            0
+        FlockResult.Full => ENOLCK
 
 fn zero_user(va: u64, n: i64) -> i64
     if va == 0

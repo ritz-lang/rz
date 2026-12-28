@@ -1,4 +1,6 @@
-# flock: Linux flock(2) advisory locks, one row per guest descriptor.
+# flock: Linux flock(2) advisory locks. A lock belongs to an open file, as
+# on Linux: every descriptor of it (dup, fork) holds it, any of them
+# unlocks it, and it goes with the last of them.
 #
 # The rows are the caller's: lxk keeps them in the guest memory its plan
 # gives them (lib/memplan.ritz), not in its own image.
@@ -6,6 +8,7 @@
 import ritzlib.option { Option }
 
 import lib.fd { FD_CAP }
+import lib.filekey { FileKey }
 
 # Linux flock(2). FLOCK_NB may be combined with one of the other three.
 pub const FLOCK_SH: u64 = 1
@@ -15,9 +18,9 @@ pub const FLOCK_UN: u64 = 8
 
 const FLOCK_MODE: u64 = FLOCK_SH | FLOCK_EX | FLOCK_UN
 const FLOCK_KNOWN: u64 = FLOCK_MODE | FLOCK_NB
-const FLOCK_PATH: i64 = 128
 
-# The rows a whole table has: one per descriptor slot.
+# The rows a whole table has: one per open file holding a lock, as many as
+# one descriptor table can name.
 pub const FLOCK_ROWS: i64 = FD_CAP
 
 # One legal flock operation.
@@ -26,106 +29,128 @@ pub enum FlockOp
     Exclusive
     Unlock
 
+# A flock call's request.
+pub struct FlockAsk
+    op: FlockOp
+    waits: bool             # no LOCK_NB: a conflict waits for a release
+
+# What an open file's lock is on.
+pub enum LockedFile
+    Inode(u64)              # a host file: every open of it is the same file
+    Own                     # a file no other open file shares
+
 # What applying a flock did.
 pub enum FlockResult
     Granted
-    Again
-    BadOp
+    Busy                    # a conflict, and the caller does not wait: EWOULDBLOCK
+    Waits                   # a conflict: ask again once a lock is released
+    Full                    # no row for another open file: ENOLCK
 
-# The lock one descriptor holds. All zero is no lock.
+# What applying a flock did, and whether it dropped a lock the open file
+# held: a conversion or an unlock, after which a waiter may go on.
+pub struct FlockOutcome
+    result: FlockResult
+    freed: bool
+
+# The lock one open file holds. A row not held is free.
 pub struct FlockRow
     held: bool
     exclusive: bool
-    path_n: i64
-    path: [FLOCK_PATH]u8
+    open: FileKey
+    file: LockedFile
 
-# Advisory locks over the caller's rows. Two descriptors conflict when they
-# name the same path and one of them is exclusive. A conflict does not
-# sleep: the holder is another descriptor of this same guest, and waiting
-# for it would not run.
+# Advisory locks over the caller's rows. Two open files conflict when their
+# locks are on one inode and either is exclusive.
 pub struct FlockTable
     rows: [FlockRow]
 
-# The operation in `bits`, or None when it is not exactly one of shared,
+# The request in `bits`, or None when it is not exactly one of shared,
 # exclusive, or unlock. The non-blocking bit may be set beside that one.
-pub fn flock_op(bits: u64) -> Option<FlockOp>
+pub fn flock_ask(bits: u64) -> Option<FlockAsk>
     if (bits & FLOCK_KNOWN) != bits
         return None
     let mode: u64 = bits & FLOCK_MODE
-    if mode == FLOCK_SH
-        return Some(FlockOp.Shared)
-    if mode == FLOCK_EX
-        return Some(FlockOp.Exclusive)
-    if mode == FLOCK_UN
-        return Some(FlockOp.Unlock)
-    None
+    let op: FlockOp = if mode == FLOCK_SH
+        FlockOp.Shared
+    else if mode == FLOCK_EX
+        FlockOp.Exclusive
+    else if mode == FLOCK_UN
+        FlockOp.Unlock
+    else
+        return None
+    Some(FlockAsk { op: op, waits: (bits & FLOCK_NB) == 0 })
 
-fn flock_len(path: [u8], path_n: i64) -> i64
-    var n: i64 = path_n
-    if n > path.len
-        n = path.len
-    if n > FLOCK_PATH
-        n = FLOCK_PATH
-    if n < 0
-        n = 0
-    n
-
-fn flock_same(table: @FlockTable, index: i64, path: [u8], path_n: i64) -> bool
-    if table.rows[index].path_n <= 0 or path_n <= 0 or table.rows[index].path_n != path_n
-        return false
-    if path_n > path.len or path_n > FLOCK_PATH
-        return false
-    for i in 0..path_n
-        if table.rows[index].path[i] != path[i]
-            return false
-    true
+impl LockedFile
+    # Whether a lock on `self` and one on `other` lock one file. A file
+    # only its own open names is never another's.
+    pub fn same(self: LockedFile, other: LockedFile) -> bool
+        match self
+            Inode(ino) =>
+                match other
+                    Inode(o) => ino == o
+                    Own => false
+            Own => false
 
 impl FlockTable
-    # A table over `rows`, every one of them unlocked: a descriptor slot
-    # past the last row is outside the table.
+    # A table over `rows`, every one of them free.
     pub fn over(rows: [FlockRow]) -> FlockTable
-        var table: FlockTable = FlockTable { rows: rows }
-        for slot in 0..rows.len
-            table.clear(slot)
-        table
+        for i in 0..rows.len
+            rows[i].held = false
+        FlockTable { rows: rows }
 
-    # Forget the lock on `slot`. A slot outside the table is ignored.
-    pub fn clear(self: @&FlockTable, slot: i64)
-        if slot < 0 or slot >= self.rows.len
-            return
-        self.rows[slot].held = false
-        self.rows[slot].exclusive = false
-        self.rows[slot].path_n = 0
-
-    fn blocked(self: @FlockTable, slot: i64, path: [u8], path_n: i64, exclusive: bool) -> bool
+    # The row of the lock `open` holds, if it holds one.
+    fn held_by(self: @FlockTable, open: FileKey) -> Option<i64>
         for i in 0..self.rows.len
-            if i != slot and self.rows[i].held and (exclusive or self.rows[i].exclusive)
-                if flock_same(self, i, path, path_n)
-                    return true
+            if self.rows[i].held and self.rows[i].open.same(open)
+                return Some(i)
+        None
+
+    fn free_row(self: @FlockTable) -> Option<i64>
+        for i in 0..self.rows.len
+            if not self.rows[i].held
+                return Some(i)
+        None
+
+    # Whether a held lock on `file` is in the way of one that is exclusive
+    # when `exclusive` is. The caller has dropped its own first.
+    fn blocked(self: @FlockTable, file: LockedFile, exclusive: bool) -> bool
+        for row in self.rows
+            if row.held and (exclusive or row.exclusive) and row.file.same(file)
+                return true
         false
 
-    fn grant(self: @&FlockTable, slot: i64, path: [u8], path_n: i64, exclusive: bool) -> FlockResult
-        if self.blocked(slot, path, path_n, exclusive)
-            return FlockResult.Again
-        let n: i64 = flock_len(path, path_n)
-        self.rows[slot].held = true
-        self.rows[slot].exclusive = exclusive
-        self.rows[slot].path_n = n
-        for i in 0..n
-            self.rows[slot].path[i] = path[i]
-        FlockResult.Granted
+    # The open file `open` is closed: its lock, if any, goes. Whether it
+    # held one, so a waiter may now take it.
+    pub fn release(self: @&FlockTable, open: FileKey) -> bool
+        match self.held_by(open)
+            Some(at) =>
+                self.rows[at].held = false
+                true
+            None => false
 
-    # Apply `bits` for `slot` on `path`. `Again` is a conflict. `BadOp` is
-    # an operation Linux rejects, or a slot outside the table.
-    pub fn apply(self: @&FlockTable, slot: i64, path: [u8], path_n: i64, bits: u64) -> FlockResult
-        if slot < 0 or slot >= self.rows.len
-            return FlockResult.BadOp
-        match flock_op(bits)
-            None => FlockResult.BadOp
-            Some(op) =>
-                match op
-                    FlockOp.Unlock =>
-                        self.clear(slot)
-                        FlockResult.Granted
-                    FlockOp.Shared => self.grant(slot, path, path_n, false)
-                    FlockOp.Exclusive => self.grant(slot, path, path_n, true)
+    # Apply `ask` for open file `open`, whose lock would be on `file`. A
+    # lock of the kind already held is kept. A conversion drops the old
+    # lock before it looks for a conflict, as Linux does, so one that is
+    # refused or waits leaves `open` holding nothing.
+    pub fn apply(self: @&FlockTable, open: FileKey, file: LockedFile, ask: FlockAsk) -> FlockOutcome
+        let exclusive: bool = match ask.op
+            FlockOp.Unlock =>
+                let gone: bool = self.release(open)
+                return FlockOutcome { result: FlockResult.Granted, freed: gone }
+            FlockOp.Shared => false
+            FlockOp.Exclusive => true
+        let freed: bool = match self.held_by(open)
+            Some(at) =>
+                if self.rows[at].exclusive == exclusive
+                    return FlockOutcome { result: FlockResult.Granted, freed: false }
+                self.rows[at].held = false
+                true
+            None => false
+        if self.blocked(file, exclusive)
+            let waits: FlockResult = if ask.waits then FlockResult.Waits else FlockResult.Busy
+            return FlockOutcome { result: waits, freed: freed }
+        let at: i64 = match self.free_row()
+            Some(i) => i
+            None => return FlockOutcome { result: FlockResult.Full, freed: freed }
+        self.rows[at] = FlockRow { held: true, exclusive: exclusive, open: open, file: file }
+        FlockOutcome { result: FlockResult.Granted, freed: freed }
