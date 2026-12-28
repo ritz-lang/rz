@@ -789,3 +789,77 @@ def any_number_of_private_twins_coexist(compiler, tmp_path):
     calls = " + ".join(f"f{k}()" for k in range(n))
     files["main"] = f"{imports}\nfn main() -> i32\n    {calls}\n"
     assert _run(compiler, tmp_path, files) == sum(range(n))
+
+
+# A struct gated to one target beside an ungated one of its name in another
+# file (ritzlib.sys's Linux `Termios`, lx's own): they coexist on that target
+# only, so the visibility rule decides there as for two ungated ones.  So for
+# a private fn, `h`.
+GATED = """\
+[[target_os = "linux"]]
+pub struct Term
+    a: i32
+
+[[target_os = "harland"]]
+pub struct Term
+    a: i64
+
+[[target_os = "linux"]]
+fn h() -> i32
+    1
+
+pub fn ga() -> i32
+    let t = Term { a: 3 }
+    t.a as i32 + h()
+"""
+
+UNGATED = """\
+pub struct Term
+    x: i64
+    y: i32
+
+fn h() -> i32
+    2
+
+pub fn gb() -> i32
+    let t = Term { x: 10, y: 4 }
+    t.x as i32 + t.y + h()
+"""
+
+
+@_row
+def a_gated_twin_no_file_sees_with_another_coexists(compiler, tmp_path):
+    """t reaches ga and gb only through wa's and wb's plain imports, as lx's
+    vmrun reaches ritzlib.sys and lib.termios: no file sees both Terms or
+    both hs, in either order of import, and each reaches its own.  Importing both into one file is refused on the gate's target."""
+    for order in ("wa wb", "wb wa"):
+        imports = "".join(f"import {m} {{ {m} }}\n" for m in order.split())
+        row_dir = tmp_path / order.replace(" ", "_")
+        row_dir.mkdir()
+        files = {"ga": GATED, "gb": UNGATED,
+                 "wa": "import ga\n\npub fn wa() -> i32\n    ga()\n",
+                 "wb": "import gb\n\npub fn wb() -> i32\n    gb()\n",
+                 "t": f"{imports}\nfn main() -> i32\n    wa() + wb()\n"}
+        assert _run(compiler, row_dir, files) == 20
+    # gq's own gated `h` beside gp's `pub` one, which gp's generic calls from
+    # its instance emitted in gq's object; gq reaches gp only through gm.
+    generic = tmp_path / "generic"
+    generic.mkdir()
+    files = {"gp": "pub fn h() -> i32\n    100\n\npub fn call<T>(x: T) -> i32\n    h()\n",
+             "gm": "import gp { call }\n\npub fn via<T>(x: T) -> i32\n    call<T>(x)\n",
+             "gq": ("import gm { via }\n\n[[target_os = \"linux\"]]\nfn h() -> i32\n    1\n\n"
+                    "pub fn gq() -> i32\n    h() + via<i32>(0)\n"),
+             "t": "import gq { gq }\n\nfn main() -> i32\n    gq()\n"}
+    assert _run(compiler, generic, files) == 101
+    both = tmp_path / "both"
+    both.mkdir()
+    main = "import ga { Term }\nimport gb { Term, gb }\n\nfn main() -> i32\n    gb()\n"
+    _refused(compiler, both, {"ga": GATED, "gb": UNGATED, "t": main}, "t",
+             "Conflicting struct definition for 'Term'")
+    # An enum of the name meets the gated struct on every target the
+    # struct exists on: refused whatever the target.
+    kinds = tmp_path / "kinds"
+    kinds.mkdir()
+    main = "import ga { Term }\nimport ge { Term }\n\nfn main() -> i32\n    0\n"
+    _refused(compiler, kinds, {"ga": GATED, "ge": "pub enum Term\n    On\n", "t": main},
+             "t", "Conflicting")

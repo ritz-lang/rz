@@ -8480,8 +8480,9 @@ a private one and a `pub` one its file doesn't import. Bodies are not compared:
 an import is seen through its interface, so two `pub` definitions conflict even
 if their bodies are identical. A conflict is an error naming both files, not a
 silent choice of one. A `[[target_os]]` variant beside an ungated fn of the
-same name is a conflict on the variant's target (§17.2), and `extern fn`
-declarations are not definitions (AGAST #2148, #1858, #4270).
+same name meets it on the variant's target only (§17.2), where the two follow
+this rule as two ungated fns do, and `extern fn` declarations are not
+definitions (AGAST #2148, #1858, #4270, #7506).
 
 ```ritz expect-error="Conflicting function definition for 'area'"
 fn area() -> i32
@@ -9755,9 +9756,11 @@ picks one of them. Two such fns conflict even if they are identical. Two
 such structs conflict unless their fields are identical, in which case the
 repeat is dropped, as for ungated structs. How a gated variant relates to
 an ungated definition of the same name is set out in
-[§15.3](#153-qualified-access) for fns. A struct gated variant may stand
-beside an ungated struct only if the two are identical, and this is checked
-only on the variant's own target. A variant gated by OS alone and one gated
+[§15.3](#153-qualified-access) for fns. A gated struct variant meets an
+ungated struct of its name, or one gated otherwise, on the targets both
+admit, and only there: on such a target the two follow §15.3's rule for
+types, conflicting unless identical in a file that sees both. A variant
+gated by OS alone and one gated
 by arch alone are different variants.
 
 ```ritz expect-error="Conflicting function definition for 'get_platform_id'"

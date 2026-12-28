@@ -59,6 +59,22 @@ def target_key(item) -> tuple:
     return (item.get_attr_value('target_os'), item.get_attr_value('target_arch'))
 
 
+def targets_overlap(a: tuple, b: tuple) -> bool:
+    """Is there a target both gates `a` and `b` (target_key pairs) admit:
+    each of os and arch ungated on one side or the same on both?"""
+    return all(x is None or y is None or x == y for x, y in zip(a, b))
+
+
+def _always_together(a: list[rast.Item], b: list[rast.Item]) -> bool:
+    """Do two files' definitions of one name always meet: one of each gated
+    alike (both ungated included), or not both structs?  Else they are
+    struct variants that meet on some targets only, which
+    resolve_struct_variants judges after target filtering."""
+    if not all(isinstance(x, rast.StructDef) for x in a + b):
+        return True
+    return any(target_key(x) == target_key(y) for x in a for y in b)
+
+
 def file_digest(path: str) -> str:
     """The 8 hex digits a twin type's internal name carries (AGAST #4609):
     sha256 of symbol_file_key, as a private fn's symbol (AGAST #1858).  Only
@@ -1519,44 +1535,52 @@ class ImportResolver:
         return not self._sees(private.source_file, public)
 
     def _keep_one_fn(self, source_path: str) -> None:
-        """Of the ungated fns of one name _fns_coexist let through, keep the
-        one the file being compiled sees: its own, or else the `pub` one.
+        """Of the fns of one name _fns_coexist let through, keep those the
+        file being compiled sees: its own, or else the `pub` ones.  A file's
+        fns of a name are its target variants of one fn (an ungated one is
+        the variant for every target), so they are kept or dropped together.
 
         A merged module has one flat namespace, so a private fn that must
         stay beside the kept one moves to a name unique to its file, with
         its file's uses rewritten (_rename_private_fn):
 
         - the compiled file's own private fn, when another file has a `pub`
-          one (AGAST #5627).  The `pub` one keeps the name, because imported
-          generic bodies emitted here call it by it (§15.1); otherwise the
-          private fn captured an imported generic's call (session's `start`
-          shadowed transport's).
+          one it coexists with (AGAST #5627).  The `pub` one keeps the name,
+          because imported generic bodies emitted here call it by it
+          (§15.1); otherwise the private fn captured an imported generic's
+          call (session's `start` shadowed transport's).
         - another file's private fn that a generic of its file names, since
           the instance emitted here must reach it, not the kept one (#1858).
 
         The other fns are other files' private fns, which this file can't
         call (§15.2) and whose objects define them (internal linkage); one
-        is kept only for §15.2's error at a call."""
+        is kept only for §15.2's error at a call.  Two `pub` fns never
+        coexist: where both survive target filtering, resolve_fn_variants
+        refuses them."""
         for name, fns in list(self.functions.items()):
-            ungated = [f for f in fns if target_key(f) == (None, None)]
-            if len(ungated) < 2:
+            units: dict[str, list[rast.FnDef]] = {}
+            for fn in fns:
+                units.setdefault(fn.source_file, []).append(fn)
+            if len(units) < 2:
                 continue
-            own = next((f for f in ungated if f.source_file == source_path), None)
-            public = next((f for f in ungated if f.is_pub), None)
-            if own is not None and public is not None and not own.is_pub:
-                keep = public
-                moved = [self._rename_private_fn(name, own)]
-            else:
-                keep = own or public or ungated[0]
-                moved = []
-            for dropped in ungated:
-                if (dropped is not keep and dropped is not own
-                        and self._generic_uses(dropped.source_file, name)):
-                    moved.append(self._rename_private_fn(name, dropped))
+            own = units.get(source_path, [])
+            public = [fn for fn in fns if fn.is_pub and fn.source_file != source_path]
+            private = [f for f, unit in units.items() if f != source_path
+                       and not any(fn.is_pub for fn in unit)]
+            moved = []
+            if (own and public and not any(fn.is_pub for fn in own)
+                    and all(self._fns_coexist(o, p) for o in own for p in public)):
+                moved = [self._rename_private_fn(name, fn) for fn in own]
+                own = []
+            # Another file's private fns stay only where nothing else does.
+            dropped = private if own or public else private[1:]
+            for f in dropped:
+                if self._generic_uses(f, name):
+                    moved += [self._rename_private_fn(name, fn) for fn in units[f]]
             for renamed in moved:
-                self.functions[renamed.name] = [renamed]
-            self.functions[name] = [f for f in fns
-                                    if f is keep or f not in ungated]
+                self.functions.setdefault(renamed.name, []).append(renamed)
+            gone = {f for f in dropped} | ({source_path} if not own else set())
+            self.functions[name] = [fn for fn in fns if fn.source_file not in gone]
 
     def _rename_private_fn(self, name: str, fn: rast.FnDef) -> rast.FnDef:
         """Name the private fn `name` after its file, and rewrite its uses in
@@ -1635,7 +1659,7 @@ class ImportResolver:
             if other.source_file == source_file:
                 continue
             if isinstance(item, rast.StructDef):
-                if (target_key(other) != target_key(item)
+                if (not targets_overlap(target_key(other), target_key(item))
                         or self._one_type(other, item, self._structs_equal)):
                     continue
             self._type_twins.setdefault(item.name, []).append(item)
@@ -1725,16 +1749,24 @@ class ImportResolver:
             copies = self._type_copies.get(name, set())
             first_file = kept[0].source_file
             files_of = {f: ({f} | copies if f == first_file else {f}) for f in groups}
+            # A file that sees two only gated apart leaves both standing:
+            # resolve_struct_variants judges them on the compiled target.
+            meet_by_target = False
             for path in sorted(self.processed_files):
                 seen = [f for f in groups if self._type_sees(path, name, files_of[f])]
-                if len(seen) >= 2:
+                together = [(a, b) for i, a in enumerate(seen) for b in seen[i + 1:]
+                            if _always_together(groups[a], groups[b])]
+                if len(seen) >= 2 and not together:
+                    meet_by_target = True
+                elif together:
+                    seen = list(together[0])
                     kind = {rast.StructDef: 'struct', rast.EnumDef: 'enum',
                             rast.TypeAlias: 'type alias'}[type(groups[seen[0]][0])]
                     where = '' if path in seen else f"; {path} sees both"
                     raise ImportError(
                         f"Conflicting {kind} definition for '{name}': "
                         f"defined in both {seen[0]} and {seen[1]}{where}")
-            if rename:
+            if rename and not meet_by_target:
                 # A built-in's ritzlib declaration (`struct Span<T>`) is the
                 # type `[T]` and R36's concrete impls name in every file, so
                 # it keeps its name even where its twin is the one seen.
@@ -1958,8 +1990,9 @@ class ImportResolver:
             # target pair. Two that always coexist --
             # both ungated, or both gated to the same pair -- must be
             # identical (an identical repeat is dropped). A gated variant
-            # beside an ungated one coexists only on its own target;
-            # resolve_struct_variants decides that after target filtering.
+            # beside an ungated one coexists only on its own target: another
+            # file's is a twin (_twin_of), and where a file sees both,
+            # resolve_struct_variants decides after target filtering.
             if self._cross_kind_twin(item, source_file):
                 return
             item_target = target_key(item)

@@ -29,10 +29,10 @@ Two `[[target_os]]` variants gated to the same target are rejected too
 and run it.  Rejected whatever the target being compiled, as for structs and
 consts: in one file, across two imports, and gated to another target.
 
-A `[[target_os]]` fn beside an ungated one of the same name conflicts on the
-gated target (AGAST #4270), as for structs (#4054/#4111): after target_os
-filtering at most one definition of a name may survive.  Onto another target
-the gated one is filtered out, so nothing conflicts.
+A `[[target_os]]` fn beside an ungated one of the same name meets it on the
+gated target only (AGAST #4270), where the rule for two ungated fns judges
+them: two `pub` ones conflict there.  Onto another target the gated one is
+filtered out, so nothing conflicts.
 
 Accepted, and still running correctly: a diamond import (one module reached
 twice is registered once), the same name as `extern fn` in two modules, and
@@ -310,16 +310,17 @@ def test_extern_fn_in_two_modules_runs(compiler, tmp_path):
 @pytest.mark.parametrize("first,second", [("ma", "mb"), ("mb", "ma")],
                          ids=["gated_first", "ungated_first"])
 def test_gated_vs_ungated_rejected(compiler, tmp_path, first, second):
-    """A [[target_os]] fn beside an ungated one conflicts on its own target
-    (AGAST #4270), as for structs: at most one definition survives filtering.
+    """A `pub` [[target_os]] fn beside an ungated `pub` one conflicts on its
+    own target (AGAST #4270), as two ungated `pub` ones do.  Private ones
+    coexist there (test_type_twins.py's gated-twin row).
 
     Onto another target the gated one is filtered out, so there is nothing to
     compare and the ungated one is accepted.
     """
     _write(tmp_path, {
-        "ma": '[[target_os = "linux"]]\nfn helper() -> i32\n    1\n\n'
+        "ma": '[[target_os = "linux"]]\npub fn helper() -> i32\n    1\n\n'
               "pub fn fa() -> i32\n    helper()\n",
-        "mb": _helper_module("fb", 2),
+        "mb": _helper_module("fb", 2, pub="pub "),
         "t": f"import {first}\nimport {second}\n\n"
              "fn main() -> i32\n    fa() * 10 + fb()\n"})
     _assert_rejected(compiler, tmp_path,
