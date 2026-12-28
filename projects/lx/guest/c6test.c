@@ -114,6 +114,7 @@ typedef unsigned int u32;
 #define ERANGE 34
 #define ENODATA 61
 #define EBADF 9
+#define EIO 5
 #define SYS_rename 82
 #define SYS_unlink 87
 #define SYS_msync 26
@@ -215,6 +216,30 @@ static void check(const char *name, int ok, i64 got) {
     out(" FAIL ");
     out_num(got);
     out("\n");
+}
+
+/* Compare `n` answers with what Linux gives. Each wrong one is printed as
+   "c6: <what> answer <index> got <got> want <want>", so a red row says
+   which call differed and how. The first wrong index plus one, or 0. */
+static int first_wrong(const char *what, const i64 *got, const i64 *want, int n) {
+    int first = 0;
+    for (int i = 0; i < n; i++) {
+        if (got[i] != want[i]) {
+            out("c6: ");
+            out(what);
+            out(" answer ");
+            out_num(i);
+            out(" got ");
+            out_num(got[i]);
+            out(" want ");
+            out_num(want[i]);
+            out("\n");
+            if (first == 0) {
+                first = i + 1;
+            }
+        }
+    }
+    return first;
 }
 
 static int has(const char *hay, i64 n, const char *needle) {
@@ -537,9 +562,13 @@ static void put(unsigned char *at, u64 v, int bytes) {
 
 /* An executable whose interpreter is not there: execve is ENOENT and the
  * caller lives on. */
-static void test_exec_missing_interpreter(void) {
+/* Write `path` as an x86-64 executable whose PT_INTERP names `interp`, run
+   it in a child, and give execve's answer: 0 if it ran (the child dies
+   then), else the negated errno, or -1 when the program could not be
+   written. */
+static i64 exec_with_interp(const char *path, const char *interp) {
     static unsigned char elf[4096];
-    static const char interp[] = "/no/such/ld.so";
+    u64 interp_len = len(interp) + 1;
     put(elf, 0x464c457f, 4);
     put(elf + 4, 0x010102, 3);
     put(elf + 16, 2, 2);            /* ET_EXEC */
@@ -555,8 +584,8 @@ static void test_exec_missing_interpreter(void) {
     put(ph + 4, 4, 4);
     put(ph + 8, 0x180, 8);
     put(ph + 16, 0x400180, 8);
-    put(ph + 32, sizeof interp, 8);
-    put(ph + 40, sizeof interp, 8);
+    put(ph + 32, interp_len, 8);
+    put(ph + 40, interp_len, 8);
     ph += 56;
     put(ph, 1, 4);                  /* PT_LOAD, R+X */
     put(ph + 4, 5, 4);
@@ -564,24 +593,38 @@ static void test_exec_missing_interpreter(void) {
     put(ph + 32, sizeof elf, 8);
     put(ph + 40, sizeof elf, 8);
     put(ph + 48, 4096, 8);
-    for (u64 i = 0; i < sizeof interp; i++) {
+    for (u64 i = 0; i < interp_len; i++) {
         elf[0x180 + i] = (unsigned char)interp[i];
     }
-    const char *path = "/tmp/c6-no-interp";
-    i64 fd = sys3(SYS_open, path, 0101, 0755);
+    i64 fd = sys3(SYS_open, path, 01101, 0755);
     i64 w = sys3(SYS_write, fd, elf, sizeof elf);
     sys1(SYS_close, fd);
-    check("write the program", w == (i64)sizeof elf, w);
+    if (w != (i64)sizeof elf) {
+        return -1;
+    }
     char *argv[2] = {(char *)path, 0};
     char *envp[1] = {0};
     i64 child = sys0(SYS_fork);
     if (child == 0) {
-        sys1(SYS_exit, sys3(SYS_execve, path, argv, envp) == -ENOENT ? 7 : 8);
+        sys1(SYS_exit, -sys3(SYS_execve, path, argv, envp));
     }
     int status = 0;
     sys4(SYS_wait4, child, &status, 0, 0);
-    check("execve with no interpreter there is ENOENT", status == 7 << 8, status);
     sys1(SYS_unlink, path);
+    return (status & 0x7f) == 0 ? -(i64)((status >> 8) & 0xff) : 0;
+}
+
+/* An interpreter that is not there is ENOENT; one that is empty has no
+   header to read, EIO. Both before the program is replaced. */
+static void test_exec_missing_interpreter(void) {
+    i64 r = exec_with_interp("/tmp/c6-no-interp", "/no/such/ld.so");
+    check("execve with no interpreter there is ENOENT", r == -ENOENT, r);
+    const char *empty = "/tmp/c6-empty-ld.so";
+    i64 fd = sys3(SYS_open, empty, 01101, 0755);
+    sys1(SYS_close, fd);
+    r = exec_with_interp("/tmp/c6-empty-interp", empty);
+    check("execve with an empty interpreter is EIO", r == -EIO, r);
+    sys1(SYS_unlink, empty);
 }
 
 /* struct shmid64_ds's attach count. */
@@ -1716,22 +1759,7 @@ static int write_size_answers(const char *file, const char *src) {
     got[14] = xfsz_count;
     sys1(SYS_close, in);
     sys1(SYS_close, fd);
-    int first = 0;
-    for (int i = 0; i < 15; i++) {
-        if (got[i] != want[i]) {
-            out("c6: write size answer ");
-            out_num(i);
-            out(" got ");
-            out_num(got[i]);
-            out(" want ");
-            out_num(want[i]);
-            out("\n");
-            if (first == 0) {
-                first = i + 1;
-            }
-        }
-    }
-    return first;
+    return first_wrong("write size", got, want, 15);
 }
 
 /* A sendfile of `src`'s 4096 bytes from 7000 in `file`, with the limit at
@@ -1887,6 +1915,185 @@ static void test_path_fds(void) {
     sys1(SYS_close, fd);
     sys1(SYS_unlink, file);
     sys1(SYS_rmdir, dir_name);
+}
+
+#define SYS_preadv2 327
+#define EISDIR 21
+#define EPIPE 32
+#define ENOEXEC 8
+#define SIGPIPE 13
+#define O_DIRECTORY_ 0200000
+#define F_GETLK_ 5
+#define F_SETLK_ 6
+#define IOV_MAX_ 1024
+/* An address past the top of user space: no iovec may name it. */
+#define KERNEL_HALF ((void *)-4096L)
+
+/* What readv, writev, preadv, pwritev and their 2 forms refuse before they
+   move a byte, as Linux does: a count past IOV_MAX or below zero, an
+   iov_len above SSIZE_MAX (EINVAL, wherever it is in the array, ahead of
+   any EFAULT), a segment past the top of user space (EFAULT), a negative
+   offset (EINVAL; only the 2 forms take -1, as "the current position"),
+   a descriptor that is not open for the direction (EBADF), a directory
+   (EISDIR) and a pipe given an offset (ESPIPE). `fd` is open for reading
+   and writing on a file of 4096 bytes. */
+static int iovec_answers(i64 fd, i64 dir, i64 rd, i64 wr) {
+    struct iovec64 one = {buf, 8};
+    struct iovec64 huge = {buf, (u64)-1};
+    struct iovec64 huge_second[2] = {{buf, 8}, {buf, (u64)-1}};
+    struct iovec64 high = {KERNEL_HALF, 8};
+    struct iovec64 high_then_huge[2] = {{KERNEL_HALF, 8}, {buf, (u64)-1}};
+    struct iovec64 null_base = {0, 8};
+    struct iovec64 empty_tail[3] = {{buf, 8}, {0, 0}, {0, 0}};
+    int ends[2] = {-1, -1};
+    sys1(SYS_pipe, ends);
+    i64 want[] = {-EINVAL, -EINVAL, -EINVAL, -EINVAL, 0, -EINVAL, -EINVAL, 8,
+                  -EINVAL, -EFAULT, -EINVAL, -EFAULT, 8, -EISDIR, -EBADF,
+                  -EBADF, -EBADF, -ESPIPE, -ESPIPE};
+    i64 got[19];
+    got[0] = sys3(SYS_readv, fd, &huge, 1);
+    got[1] = sys3(SYS_writev, fd, huge_second, 2);
+    got[2] = sys3(SYS_readv, fd, &one, -1);
+    got[3] = sys3(SYS_writev, fd, &one, IOV_MAX_ + 1);
+    got[4] = sys3(SYS_writev, fd, &one, 0);
+    got[5] = sys5(SYS_preadv, fd, &one, 1, -1, 0);
+    got[6] = sys5(SYS_pwritev, fd, &one, 1, -1, 0);
+    sys3(SYS_lseek, fd, 0, 0);
+    got[7] = sys6(SYS_preadv2, fd, (i64)&one, 1, -1, 0, 0);
+    got[8] = sys6(SYS_pwritev2, fd, (i64)&one, 1, -2, 0, 0);
+    got[9] = sys3(SYS_readv, fd, &high, 1);
+    got[10] = sys3(SYS_writev, fd, high_then_huge, 2);
+    sys3(SYS_lseek, fd, 0, 0);
+    got[11] = sys3(SYS_readv, fd, &null_base, 1);
+    got[12] = sys3(SYS_writev, fd, empty_tail, 3);
+    got[13] = sys3(SYS_readv, dir, &one, 1);
+    got[14] = sys3(SYS_writev, -1, &one, 1);
+    got[15] = sys5(SYS_preadv, wr, &one, 1, 0, 0);
+    got[16] = sys5(SYS_pwritev, rd, &one, 1, 0, 0);
+    got[17] = sys5(SYS_preadv, ends[0], &one, 1, 0, 0);
+    got[18] = sys5(SYS_pwritev, ends[1], &one, 1, 0, 0);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_close, ends[1]);
+    return first_wrong("iovec", got, want, 19);
+}
+
+/* writev to a pipe whose reader has gone is EPIPE, with SIGPIPE (ignored
+   here). The answer as the exit status: 0 for EPIPE. */
+static int closed_pipe_writev(void) {
+    struct ksigaction ignore = {1, SA_RESTORER, (u64)c6_restore, 0};
+    sys4(SYS_rt_sigaction, SIGPIPE, &ignore, 0, 8);
+    int ends[2] = {-1, -1};
+    sys1(SYS_pipe, ends);
+    sys1(SYS_close, ends[0]);
+    struct iovec64 one = {buf, 8};
+    i64 r = sys3(SYS_writev, ends[1], &one, 1);
+    return r == -EPIPE ? 0 : 1;
+}
+
+static void test_iovec_checks(void) {
+    const char *file = "/tmp/c6-iov";
+    const char *dir_name = "/tmp/c6-iov-dir";
+    i64 fd = sys3(SYS_open, file, 01102, 0644);
+    for (int i = 0; i < 4096; i += 8) {
+        sys3(SYS_write, fd, "iovecs..", 8);
+    }
+    sys2(SYS_mkdir, dir_name, 0755);
+    i64 dir = sys3(SYS_open, dir_name, O_DIRECTORY_, 0);
+    i64 rd = sys3(SYS_open, file, 0, 0);
+    i64 wr = sys3(SYS_open, file, 01, 0);
+    int wrong = iovec_answers(fd, dir, rd, wr);
+    check("iovec counts, lengths, offsets and segments refused as on Linux", wrong == 0, wrong);
+    sys1(SYS_close, wr);
+    sys1(SYS_close, rd);
+    sys1(SYS_close, dir);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, file);
+    sys1(SYS_rmdir, dir_name);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, closed_pipe_writev());
+    }
+    int status = -1;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    check("writev to a pipe with no reader is EPIPE", status == 0, status);
+}
+
+struct flock64 {
+    short type;
+    short whence;
+    i64 start;
+    i64 len;
+    int pid;
+};
+
+/* The record-lock calls read their struct flock before they look at the
+   descriptor's file: a bad pointer is EFAULT even on standard output, and
+   an l_whence that names no base is EINVAL. An unknown command is EINVAL
+   and a bad descriptor EBADF. `fd` is open for writing on a file. */
+static int lock_argument_answers(i64 fd) {
+    struct flock64 bad_whence = {1, -1, 0, 0, 0};
+    i64 want[] = {-EFAULT, -EFAULT, -EINVAL, -EINVAL, -EINVAL, -EBADF};
+    i64 got[6];
+    got[0] = sys3(SYS_fcntl, 1, F_SETLK_, 0);
+    got[1] = sys3(SYS_fcntl, fd, F_SETLK_, 0);
+    got[2] = sys3(SYS_fcntl, 1, F_SETLK_, &bad_whence);
+    got[3] = sys3(SYS_fcntl, fd, F_SETLK_, &bad_whence);
+    got[4] = sys3(SYS_fcntl, 1, 999, &bad_whence);
+    got[5] = sys3(SYS_fcntl, -1, F_GETLK_, &bad_whence);
+    return first_wrong("lock arguments", got, want, 6);
+}
+
+static void test_lock_arguments(void) {
+    const char *file = "/tmp/c6-lockargs";
+    i64 fd = sys3(SYS_open, file, 01102, 0644);
+    int wrong = lock_argument_answers(fd);
+    check("record-lock arguments refused as on Linux", wrong == 0, wrong);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, file);
+}
+
+/* A file no format takes is ENOEXEC, an empty one included; execve
+   returns, so nothing is replaced. */
+static void test_exec_no_format(void) {
+    const char *empty = "/tmp/c6-exec-empty";
+    const char *text = "/tmp/c6-exec-text";
+    i64 fd = sys3(SYS_open, empty, 01102, 0755);
+    sys1(SYS_close, fd);
+    fd = sys3(SYS_open, text, 01102, 0755);
+    sys3(SYS_write, fd, "no format\n", 10);
+    sys1(SYS_close, fd);
+    const char *argv[2] = {empty, 0};
+    i64 r = sys3(SYS_execve, empty, argv, 0);
+    check("execve of an empty file is ENOEXEC", r == -ENOEXEC, r);
+    argv[0] = text;
+    r = sys3(SYS_execve, text, argv, 0);
+    check("execve of a file in no format is ENOEXEC", r == -ENOEXEC, r);
+    sys1(SYS_unlink, empty);
+    sys1(SYS_unlink, text);
+}
+
+static char slashes[4097];
+
+/* A path of slashes names `/` at every length below PATH_MAX; at PATH_MAX
+   bytes it has no room for its NUL and is ENAMETOOLONG. The first length
+   that is refused, or 0. */
+static int slash_paths(void) {
+    for (int n = 1; n < 4096; n++) {
+        slashes[n - 1] = '/';
+        slashes[n] = 0;
+        if (sys1(SYS_chdir, slashes) != 0) {
+            return n;
+        }
+    }
+    slashes[4095] = '/';
+    slashes[4096] = 0;
+    return sys1(SYS_chdir, slashes) == -ENAMETOOLONG ? 0 : 4096;
+}
+
+static void test_slash_paths(void) {
+    int wrong = slash_paths();
+    sys1(SYS_chdir, "/");
+    check("chdir to 1 to 4095 slashes reaches /, 4096 is ENAMETOOLONG", wrong == 0, wrong);
 }
 
 /* splice and copy_file_range are declined: ENOSYS, which their callers
@@ -3264,7 +3471,6 @@ static void test_nodes(void) {
 
 #define SYS_setsid 112
 #define SYS_setpgid 109
-#define EIO 5
 #define ENOTTY 25
 #define ESRCH 3
 #define TCGETS 0x5401
@@ -4173,6 +4379,10 @@ int main(void) {
     test_file_size_limit();
     test_write_size_limit();
     test_path_fds();
+    test_iovec_checks();
+    test_lock_arguments();
+    test_exec_no_format();
+    test_slash_paths();
     test_declined_copies();
     test_control_buffer();
     test_sockets_sent_to_themselves();

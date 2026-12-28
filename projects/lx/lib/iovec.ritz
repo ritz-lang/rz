@@ -1,0 +1,79 @@
+# iovec: the checks Linux makes of a user's iovec array before readv,
+# writev, preadv, pwritev or their 2 forms moves a byte (import_iovec).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+# Linux's UIO_MAXIOV: the most segments one call takes.
+pub const IOV_MAX: u64 = 1024
+# The largest segment: iov_len is taken as an ssize_t.
+const SEGMENT_MAX: u64 = 0x7FFFFFFFFFFFFFFF
+# preadv2's and pwritev2's offset -1: the descriptor's position.
+const CURRENT_POSITION: u64 = 0xFFFFFFFFFFFFFFFF
+# Linux's TASK_SIZE_MAX: no user buffer reaches past it.
+const USER_TOP: u64 = 0x7FFFFFFFF000
+
+const EFAULT: i64 = -14
+const EINVAL: i64 = -22
+
+# Which call takes an offset: the 2 forms also take -1.
+pub enum VectorForm
+    Plain                       # preadv, pwritev
+    Two                         # preadv2, pwritev2: -1 is the descriptor's position
+
+# Why an iovec array is refused.
+pub enum IovError
+    Invalid                     # too many segments, or one too long
+    Fault                       # the array, or a segment, is not the user's
+
+impl IovError
+    # The negative Linux errno the guest sees.
+    pub fn errno(self: IovError) -> i64
+        match self
+            Invalid => EINVAL
+            Fault => EFAULT
+
+# One segment of the array: a user buffer and its length.
+pub struct IovSegment
+    base: u64
+    len: u64
+
+# The user's iovec array, read one segment at a time.
+pub trait IovSource
+    # Segment `i`, or None when the array can't be read there.
+    fn segment(self: @Self, i: u64) -> Option<IovSegment>
+
+# Whether `count` segments of `array` may be used, in Linux's order: a count
+# past IOV_MAX is Invalid; then the whole array is read, and any segment
+# that can't be is Fault; then any iov_len past SSIZE_MAX is Invalid; then
+# any segment that runs past user space is Fault. So a bad length anywhere
+# beats a bad address anywhere. A segment's bytes are not touched here.
+pub fn check_iovecs<S: IovSource>(array: @S, count: u64) -> Result<(), IovError>
+    if count > IOV_MAX
+        return Err(IovError.Invalid)
+    var too_long: bool = false
+    var past_user_space: bool = false
+    for i in 0..count
+        let seg: IovSegment = match array.segment(i)
+            Some(s) => s
+            None => return Err(IovError.Fault)
+        if seg.len > SEGMENT_MAX
+            too_long = true
+        else if seg.base > USER_TOP or seg.len > USER_TOP - seg.base
+            past_user_space = true
+    if too_long
+        return Err(IovError.Invalid)
+    if past_user_space
+        return Err(IovError.Fault)
+    Ok(())
+
+# The offset `form` takes: any that is not negative, and for the 2 forms
+# also -1, as the descriptor's position. None for any other: EINVAL, before
+# the descriptor is looked at.
+pub fn vector_offset(off: u64, form: VectorForm) -> Option<u64>
+    match form
+        Two =>
+            if off == CURRENT_POSITION
+                return Some(off)
+        Plain => pass
+    if (off as i64) < 0 then None else Some(off)
