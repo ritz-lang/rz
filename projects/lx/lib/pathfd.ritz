@@ -1,0 +1,72 @@
+# pathfd: the calls an O_PATH descriptor may not make.
+#
+# An O_PATH descriptor names a file and is open for nothing. Linux answers
+# EBADF to every call that would read, write or change the file through
+# one, before the call's own checks; fstat, fstatfs, close, dup, fchdir,
+# the descriptor flags and use as an *at call's directory still work.
+
+import lib.layout {
+    F_DUPFD, F_DUPFD_CLOEXEC, F_GETFD, F_GETFL, F_SETFD, LINUX_FADVISE, LINUX_FALLOCATE,
+    LINUX_FCHMOD, LINUX_FCHOWN, LINUX_FCNTL, LINUX_FDATASYNC, LINUX_FLOCK, LINUX_FSYNC,
+    LINUX_FTRUNCATE, LINUX_GETDENTS, LINUX_IOCTL, LINUX_LSEEK, LINUX_MMAP, LINUX_PREAD64,
+    LINUX_PREADV, LINUX_PREADV2, LINUX_PWRITE64, LINUX_PWRITEV, LINUX_PWRITEV2, LINUX_READ,
+    LINUX_READV, LINUX_SENDFILE, LINUX_WRITE, LINUX_WRITEV, MAP_ANONYMOUS,
+}
+import lib.xattr { XattrCall, XattrForm }
+
+# The descriptors a call reaches its file through.
+pub enum OpenedFds
+    Neither
+    One(u64)
+    Two(u64, u64)
+
+# Argument `i` of `args`, 0 when the caller passed fewer.
+fn arg(args: [u64], i: i64) -> u64
+    if i < args.len then args[i] else 0
+
+# The calls whose first argument is a descriptor they read, write or
+# change the file through.
+fn opens_first(nr: u64) -> bool
+    let calls: []u64 = [
+        LINUX_READ, LINUX_WRITE, LINUX_PREAD64, LINUX_PWRITE64, LINUX_READV, LINUX_WRITEV,
+        LINUX_PREADV, LINUX_PWRITEV, LINUX_PREADV2, LINUX_PWRITEV2, LINUX_IOCTL, LINUX_FCHMOD,
+        LINUX_FCHOWN, LINUX_FSYNC, LINUX_FDATASYNC, LINUX_GETDENTS, LINUX_FALLOCATE, LINUX_LSEEK,
+        LINUX_FLOCK, LINUX_FADVISE,
+    ]
+    for call in calls
+        if call == nr
+            return true
+    false
+
+# Whether fcntl command `cmd` acts on the descriptor alone.
+fn descriptor_command(cmd: u64) -> bool
+    cmd == F_DUPFD or cmd == F_DUPFD_CLOEXEC or cmd == F_GETFD or cmd == F_SETFD or cmd == F_GETFL
+
+# The descriptor arguments of call `nr`, made with argument registers
+# `args`, that must be open for more than naming a file: EBADF when one
+# was opened with O_PATH.
+pub fn opened_fds(nr: u64, args: [u64]) -> OpenedFds
+    let first: u64 = arg(args, 0)
+    if opens_first(nr)
+        return OpenedFds.One(first)
+    if nr == LINUX_SENDFILE
+        return OpenedFds.Two(first, arg(args, 1))
+    if nr == LINUX_MMAP
+        if (arg(args, 3) & MAP_ANONYMOUS) != 0
+            return OpenedFds.Neither
+        return OpenedFds.One(arg(args, 4))
+    if nr == LINUX_FCNTL
+        if descriptor_command(arg(args, 1))
+            return OpenedFds.Neither
+        return OpenedFds.One(first)
+    # A negative length is EINVAL before the descriptor is looked at.
+    if nr == LINUX_FTRUNCATE
+        if (arg(args, 1) as i64) < 0
+            return OpenedFds.Neither
+        return OpenedFds.One(first)
+    match XattrCall.of(nr)
+        Some(call) =>
+            match call.form
+                Fd => OpenedFds.One(first)
+                Path | Link => OpenedFds.Neither
+        None => OpenedFds.Neither
