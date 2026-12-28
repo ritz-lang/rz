@@ -1,0 +1,80 @@
+# Harland - the processor state every CPU must hold alike: CR0's cache and
+# x87 bits, the page attribute table and the MTRRs.
+#
+# Host-testable comparison only; cpu_state_boot.ritz reads the registers.
+# INIT leaves an AP's CR0 at 0x60000010, caching disabled (CD and NW set,
+# Intel SDM Vol. 3A 10.1.1, table 10-1), so the AP trampoline writes the
+# whole of CR0 rather than adding bits to that value. Every CPU must hold
+# the same PAT (SDM 11.12.4) and the same MTRRs (SDM 11.11.8); the firmware
+# programs the MTRRs and the kernel never writes them.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+# CR0 bits (SDM Vol. 3A 2.5).
+pub const CR0_PE: u64 = 0x1                # protected mode
+pub const CR0_MP: u64 = 0x2                # WAIT/FWAIT honour TS
+pub const CR0_EM: u64 = 0x4                # x87 emulation: must be clear
+pub const CR0_TS: u64 = 0x8                # task switched
+pub const CR0_ET: u64 = 0x10               # extension type, reads 1
+pub const CR0_NE: u64 = 0x20               # x87 errors as #MF, not FERR#
+pub const CR0_WP: u64 = 0x1_0000           # ring 0 honours read-only pages
+pub const CR0_AM: u64 = 0x4_0000           # alignment checks with EFLAGS.AC
+pub const CR0_NW: u64 = 0x2000_0000        # not write-through
+pub const CR0_CD: u64 = 0x4000_0000        # cache disable
+pub const CR0_PG: u64 = 0x8000_0000        # paging
+
+# Either bit set turns caching off on that CPU (SDM 11.5.3).
+pub const CR0_CACHE_OFF: u64 = CR0_CD | CR0_NW
+
+# The protection, paging and x87 bits the kernel sets up on every CPU.
+pub const CR0_SETUP: u64 = CR0_PE | CR0_MP | CR0_EM | CR0_ET | CR0_NE | CR0_WP | CR0_PG
+
+# The CR0 bits every CPU must hold as the BSP does. TS and AM are left out:
+# they describe what a CPU is doing, not how it was set up.
+pub const CR0_SHARED: u64 = CR0_SETUP | CR0_CACHE_OFF
+
+# The CR0 the AP trampoline loads to enter protected mode: PE with the x87
+# set up as on the BSP, caching on, no emulation, TS clear.
+pub const CR0_AP_PROTECTED: u64 = CR0_PE | CR0_MP | CR0_ET | CR0_NE
+
+# What one CPU holds. The MTRR words are 0 on a CPU without MTRRs.
+pub struct CpuState
+    cr0: u64
+    pat: u64
+    mtrr_def_type: u64          # IA32_MTRR_DEF_TYPE
+    mtrr_ranges: u64            # FNV-1a over the fixed and variable ranges, in MSR order
+
+impl CpuState
+    # None when this CPU holds what it must beside the BSP's `bsp`, else the
+    # first difference. The BSP compared with itself checks its own caching.
+    pub fn mismatch(self: @CpuState, bsp: @CpuState) -> Option<CpuStateMismatch>
+        if (self.cr0 & CR0_CACHE_OFF) != 0
+            return Some(CpuStateMismatch.CachingOff)
+        if (self.cr0 & CR0_SHARED) != (bsp.cr0 & CR0_SHARED)
+            return Some(CpuStateMismatch.Cr0)
+        if self.pat != bsp.pat
+            return Some(CpuStateMismatch.Pat)
+        if self.mtrr_def_type != bsp.mtrr_def_type
+            return Some(CpuStateMismatch.MtrrDefType)
+        if self.mtrr_ranges != bsp.mtrr_ranges
+            return Some(CpuStateMismatch.MtrrRanges)
+        None
+
+# The first way a CPU differs from what it must hold.
+pub enum CpuStateMismatch
+    CachingOff                  # CR0.CD or CR0.NW set
+    Cr0                         # a CR0_SHARED bit differs from the BSP's
+    Pat
+    MtrrDefType
+    MtrrRanges
+
+impl CpuStateMismatch
+    # The name the boot test logs.
+    pub fn name(self: @CpuStateMismatch) -> StrView
+        match *self
+            CpuStateMismatch.CachingOff => "caching off (CR0.CD/NW)"
+            CpuStateMismatch.Cr0 => "CR0"
+            CpuStateMismatch.Pat => "IA32_PAT"
+            CpuStateMismatch.MtrrDefType => "IA32_MTRR_DEF_TYPE"
+            CpuStateMismatch.MtrrRanges => "MTRR ranges"
