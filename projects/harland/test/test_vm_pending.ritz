@@ -1,0 +1,103 @@
+# vm/pending.ritz and vm/inject.ritz's external_entry: every vector sent to
+# a vCPU goes in, one per entry, and an entry that leaves one waiting asks
+# for the guest's interrupt window, so the next goes in at the first point
+# the guest can take it, not at whatever exit comes next.
+
+import ritzlib.option { Option }
+
+import vm.inject { ExternalEntry, ExternalVectors, external_entry }
+import vm.pending { PendingVectors, sent_vector }
+import vm.vtimer { GuestIrq }
+
+const OPEN: GuestIrq = GuestIrq { interrupts_on: true, shadowed: false }
+const CLI: GuestIrq = GuestIrq { interrupts_on: false, shadowed: false }
+
+const KICK: u8 = 0xF0
+const TLB: u8 = 0xF1
+const LOW: u8 = 0x21
+
+[[test_helper]]
+fn nothing_waits() -> PendingVectors
+    PendingVectors { words: [0, 0, 0, 0] }
+
+[[test]]
+fn test_two_different_vectors_sent_before_one_entry_both_go_in() -> i32
+    var waiting = nothing_waits()
+    waiting.post(KICK)
+    waiting.post(TLB)
+    let first: ExternalEntry = external_entry(@&waiting, OPEN)
+    assert first.vector == TLB as u32, "the higher vector first, as a local APIC takes it"
+    assert first.window, "the kick still waits: the entry asks for the window"
+    let second: ExternalEntry = external_entry(@&waiting, OPEN)
+    assert second.vector == KICK as u32, "the window's entry takes the kick"
+    assert not second.window, "nothing waits after it"
+    assert not waiting.any(), "both taken"
+    0
+
+[[test]]
+fn test_one_vector_sent_twice_before_an_entry_goes_in_once() -> i32
+    var waiting = nothing_waits()
+    waiting.post(KICK)
+    waiting.post(KICK)
+    let entry: ExternalEntry = external_entry(@&waiting, OPEN)
+    assert entry.vector == KICK as u32, "the kick"
+    assert not entry.window, "no second kick"
+    assert external_entry(@&waiting, OPEN).vector == 0, "nothing more"
+    0
+
+[[test]]
+fn test_a_guest_with_interrupts_off_takes_nothing_and_gets_the_window() -> i32
+    var waiting = nothing_waits()
+    waiting.post(LOW)
+    waiting.post(KICK)
+    let entry: ExternalEntry = external_entry(@&waiting, CLI)
+    assert entry.vector == 0, "IF clear: nothing goes in"
+    assert entry.window, "the window"
+    assert waiting.take() == KICK as u32, "still waiting, highest first"
+    assert waiting.take() == LOW as u32, "then the low one, from another word"
+    assert waiting.take() == 0, "then none"
+    0
+
+[[test]]
+fn test_every_vector_from_1_to_255_is_kept_apart() -> i32
+    var waiting = nothing_waits()
+    for v in 1..256
+        waiting.post(v as u8)
+    var expect: i64 = 255
+    while expect >= 1
+        assert waiting.take() == expect as u32, "each vector once, highest first"
+        expect -= 1
+    assert not waiting.any(), "all taken"
+    0
+
+[[test]]
+fn test_clear_forgets_every_vector() -> i32
+    var waiting = nothing_waits()
+    waiting.post(LOW)
+    waiting.post(TLB)
+    waiting.clear()
+    assert not waiting.any(), "cleared"
+    assert waiting.take() == 0, "nothing to take"
+    0
+
+[[test]]
+fn test_an_entry_with_nothing_waiting_asks_for_no_window() -> i32
+    var waiting = nothing_waits()
+    let entry: ExternalEntry = external_entry(@&waiting, OPEN)
+    assert entry.vector == 0 and not entry.window, "nothing to do"
+    0
+
+[[test_helper]]
+fn refused(raw: u64) -> bool
+    match sent_vector(raw)
+        Some(_) => false
+        None => true
+
+[[test]]
+fn test_a_sent_vector_is_1_to_255_and_nothing_is_cut_to_fit() -> i32
+    assert refused(0), "0 names no vector"
+    assert refused(256), "past 255"
+    assert refused(0x1F1), "would be 0xF1 cut to a byte"
+    assert sent_vector(1).unwrap() == 1, "the lowest"
+    assert sent_vector(255).unwrap() == 255, "the highest"
+    0

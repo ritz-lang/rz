@@ -61,7 +61,8 @@ import vm.error { VmError }
 import vm.hcall { HyperArgs, HyperDeny, hypercall_allowed, ud_event, vmx_ss_cpl }
 import vm.ids { slot_id, id_slot }
 import vm.vtimer { GuestIrq, redelivery, timer_fires }
-import vm.inject { Delivery, EventKind, svm_irq }
+import vm.inject { ExternalEntry, ExternalVectors, external_entry, svm_irq }
+import vm.pending { PendingVectors, sent_vector }
 import vm.guest { GUEST_GDT_AT, GUEST_GDT_LIMIT, GUEST_IDT_AT, GUEST_IDT_LIMIT, GUEST_STACK_AT, guest_hyper_op }
 import vm.limits {
     VM_GUEST_BYTES_MAX, NPT_PER_VM, NPT_INDEX_PAGES, MSRPM_PAGES, VM_CAP, VCPU_CAP,
@@ -256,7 +257,7 @@ struct VcpuObj
     ordinal: i64                    # its VM's vCPUs in the order they were made, from 0
     run_word: u64                   # vm/runner.ritz's RunnerState, moved by CAS only (run_move)
     runner_cpu: i32                 # the CPU that runs it once started, -1 before
-    ipi_vector: u64                 # a sibling's VmIpi not yet injected, 0 for none (atomic)
+    ipi_pending: PendingVectors     # siblings' VmIpis and runners' injects not yet taken
     irq: Option<BoundIrq>           # the device whose interrupts go in (vcpu_bind_irq)
     irq_vector: u64                 # the vector they go in as
     irq_pending: u64                # irq_vector while one waits to go in, else 0 (atomic)
@@ -866,7 +867,7 @@ fn vcpu_alloc_locked(vm_id: i64) -> Result<i64, VmError>
     g_vm[vm].vcpus_made += 1
     atomic_store(@g_vcpu[i].run_word, runner_word(RunnerState.Owner))
     g_vcpu[i].runner_cpu = -1
-    atomic_store(@g_vcpu[i].ipi_vector, 0)
+    g_vcpu[i].ipi_pending.clear()
     g_vcpu[i].irq = None
     g_vcpu[i].irq_vector = 0
     atomic_store(@g_vcpu[i].irq_pending, 0)
@@ -978,13 +979,14 @@ pub fn vcpu_last_cpu(id: i64) -> Option<i32>
         return None
     Some(g_vcpu[vi].last_cpu)
 
-# Inject `vector` into vCPU `id`. One on a runner takes it as a sibling's
+# Inject vector `raw` into vCPU `id`. One on a runner takes it as a sibling's
 # VmIpi: it wakes from VmIdle, or leaves the guest and enters again. One its
 # owner runs takes it at its next vmrun. False when the vector or the vCPU
 # is not usable, or its owner's vcpu_run is inside it.
-pub fn vcpu_inject(id: i64, vector: u64) -> bool
-    if vector < 1 or vector > 255
-        return false
+pub fn vcpu_inject(id: i64, raw: u64) -> bool
+    let vector: u8 = match sent_vector(raw)
+        Some(v) => v
+        None => return false
     let g: SpinGuard = spin_lock(@g_vm_lock)
     let vi: i64 = vcpu_index(id)
     let sent: Injected = if vi < 0 then Injected.Refused else inject(vi, vector)
@@ -1003,7 +1005,7 @@ enum Injected
     Refused
 
 # The caller holds g_vm_lock.
-fn inject(vi: i64, vector: u64) -> Injected
+fn inject(vi: i64, vector: u8) -> Injected
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm < 0 or g_vm[vm].dead
         return Injected.Refused
@@ -1394,16 +1396,17 @@ fn arm_tlb(vi: i64, cpu: i32)
 # again first (an interrupt exit can land mid-delivery), then a #UD for an
 # undefined hypercall, then a vector take_vector gives. Those two go in
 # whatever the guest's state. An external vector goes in only when the guest
-# can take an interrupt (vm/inject.ritz); otherwise, or when the event slot
-# is taken, it stays pending and the entry asks for the window exit
+# can take an interrupt (vm/inject.ritz external_entry). While one still
+# waits after this entry's event, the entry asks for the window exit
 # (SVM_EXIT_VINTR), whose next entry injects it. The guest's interrupt
 # shadow is its own: only stepping past an instruction ends it.
 fn arm_inject(vi: i64)
     let base: u64 = g_vcpu[vi].vmcb_virt
     let guest: GuestIrq = svm_irq(ld64(base, VMCB_RFLAGS), ld64(base, VMCB_SHADOW))
+    var waiting = VcpuVectors { vi: vi, guest: guest }
     st32(base, VMCB_CLEAN, 0)
     st64(base, VMCB_EVENT, 0)
-    var held: bool = vector_pending(vi)
+    var window: bool = waiting.any()
     let cut_short: Option<u64> = redelivery(ld64(base, VMCB_EXITINTINFO))
     match cut_short
         Some(event) => st64(base, VMCB_EVENT, event)
@@ -1411,23 +1414,28 @@ fn arm_inject(vi: i64)
             if g_vcpu[vi].raise_ud
                 st32(base, VMCB_EVENT, ud_event())
                 g_vcpu[vi].raise_ud = false
-            else if held
-                held = not inject_external(vi, base, guest)
-    svm_window(base, held)
+            else
+                let entry: ExternalEntry = external_entry(@&waiting, guest)
+                if entry.vector != 0
+                    st32(base, VMCB_EVENT, entry.vector | SVM_EVENT_VALID)
+                window = entry.window
+    svm_window(base, window)
     let vm: i64 = vm_index(g_vcpu[vi].vm)
     if vm >= 0
         st64(base, VMCB_NCR3, g_vm[vm].nested_cr3)
 
-# Put `vi`'s pending external vector into the VMCB's event slot when the
-# guest (`guest`) can take it. True when it went in.
-fn inject_external(vi: i64, base: u64, guest: GuestIrq) -> bool
-    match EventKind.External.delivery(guest)
-        Delivery.Now => pass
-        Delivery.Window => return false
-    let vector: u32 = take_vector(vi, guest)
-    if vector != 0
-        st32(base, VMCB_EVENT, vector | SVM_EVENT_VALID)
-    true
+# Every external vector waiting for vCPU `vi`, as an entry into a guest in
+# state `guest` takes them.
+struct VcpuVectors
+    vi: i64
+    guest: GuestIrq
+
+impl ExternalVectors for VcpuVectors
+    fn any(self: @VcpuVectors) -> bool
+        vector_pending(self.vi)
+
+    fn take(self: @&VcpuVectors) -> u32
+        take_vector(self.vi, self.guest)
 
 # Ask for the guest's interrupt window, or stop asking.
 fn svm_window(base: u64, want: bool)
@@ -1442,7 +1450,7 @@ fn svm_window(base: u64, want: bool)
 # True when another CPU sent `vi` a vector: a sibling's VmIpi, or the
 # interrupt vcpu_bind_irq gave it.
 fn sent_pending(vi: i64) -> bool
-    atomic_load(@g_vcpu[vi].ipi_vector) != 0 or atomic_load(@g_vcpu[vi].irq_pending) != 0
+    g_vcpu[vi].ipi_pending.any() or atomic_load(@g_vcpu[vi].irq_pending) != 0
 
 # True when an external vector waits for `vi`: its owner's vcpu_inject, its
 # timer past its deadline, a sibling's VmIpi or a device's interrupt.
@@ -1453,7 +1461,8 @@ fn vector_pending(vi: i64) -> bool
 
 # The vector to inject at `vi`'s next entry, 0 for none: its owner's
 # vcpu_inject or its timer first, then a sibling's VmIpi, then a device's
-# interrupt; what is left waits for the entry after. An armed timer
+# interrupt; what is left goes in at the guest's next interrupt window
+# (external_entry). An armed timer
 # whose deadline has passed fires at any entry the guest can take it, not
 # only after a halt: a guest that never halts is still interrupted.
 fn take_vector(vi: i64, guest: GuestIrq) -> u32
@@ -1463,9 +1472,9 @@ fn take_vector(vi: i64, guest: GuestIrq) -> u32
     if timer_fires(g_vcpu[vi].timer_armed, g_vcpu[vi].timer_deadline, rdtsc(), guest)
         g_vcpu[vi].timer_armed = false
         return g_vcpu[vi].timer_vector
-    let sent: u64 = atomic_xchg(@g_vcpu[vi].ipi_vector, 0)
+    let sent: u32 = g_vcpu[vi].ipi_pending.take()
     if sent != 0
-        return sent as u32
+        return sent
     let device: u64 = atomic_xchg(@g_vcpu[vi].irq_pending, 0)
     if device != 0 and not g_irq_injected
         g_irq_injected = true
@@ -1729,25 +1738,21 @@ fn vmx_run_loop(vi: i64) -> i64
 
 # The event VMX vCPU `vi` enters with, as arm_inject does for SVM: one an
 # exit cut short again, then a #UD, both whatever the guest's state; an
-# external vector only when the guest can take it, else the
-# interrupt-window exit (VMX_EXIT_INTR_WINDOW) asked for. False when a
+# external vector only when the guest can take it, and the interrupt-window
+# exit (VMX_EXIT_INTR_WINDOW) asked for while one still waits. False when a
 # VMCS write fails.
 fn vmx_arm_inject(vi: i64) -> bool
-    var held: bool = vector_pending(vi)
+    let held: bool = vector_pending(vi)
     if g_vcpu[vi].launched and vmx_redeliver()
         return vmx_window(held)
     if g_vcpu[vi].raise_ud
         g_vcpu[vi].raise_ud = false
         return vmx_set_event(ud_event()) and vmx_window(held)
-    var vector: u32 = 0
-    if held
-        let guest: GuestIrq = vmx_guest_irq()
-        match EventKind.External.delivery(guest)
-            Delivery.Now =>
-                vector = take_vector(vi, guest)
-                held = false
-            Delivery.Window => pass
-    vmx_set_entry(vector, held)
+    if not held
+        return vmx_set_entry(0, false)
+    var waiting = VcpuVectors { vi: vi, guest: vmx_guest_irq() }
+    let entry: ExternalEntry = external_entry(@&waiting, waiting.guest)
+    vmx_set_entry(entry.vector, entry.window)
 
 # CPUID, which VMX exits on whatever the controls say: the guest reads
 # the CPU's own leaves, as an SVM guest does, whose CPUID is not
@@ -2058,19 +2063,20 @@ pub fn vm_runner_step(cpu: i32) -> bool
 # Leave `vector` for vCPU slot `t` to take at its next entry, waking it from
 # VmIdle: the CPU to kick, so a guest running there takes it now. The caller
 # holds g_vm_lock.
-fn post_ipi(t: i64, vector: u64) -> i32
+fn post_ipi(t: i64, vector: u8) -> i32
     # The vector before the wake: a runner that moves the target to Sleeping
     # re-checks it after the move (vm_runner_step).
-    atomic_store(@g_vcpu[t].ipi_vector, vector)
+    g_vcpu[t].ipi_pending.post(vector)
     run_move(t, RunnerEvent.Wake)
     g_vcpu[t].runner_cpu
 
-# VmIpi from `vi`: inject `vector` into its VM's vCPU `ordinal`, waking it
+# VmIpi from `vi`: inject vector `raw` into its VM's vCPU `ordinal`, waking it
 # from VmIdle or kicking its CPU out of the guest. Inval for a vector
 # outside 1..255 or no such sibling.
-fn send_ipi(vi: i64, ordinal: u64, vector: u64) -> Result<(), Errno>
-    if vector < 1 or vector > 255
-        return Err(Errno.Inval)
+fn send_ipi(vi: i64, ordinal: u64, raw: u64) -> Result<(), Errno>
+    let vector: u8 = match sent_vector(raw)
+        Some(v) => v
+        None => return Err(Errno.Inval)
     let g: SpinGuard = spin_lock(@g_vm_lock)
     var cpu: i32 = -1
     var found: bool = false

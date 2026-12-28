@@ -1,0 +1,103 @@
+# lib.shootbatch: leaf changes over a range share one TLB shootdown per
+# batch, and no page an unmapped leaf held is let go before the shootdown
+# that keeps the other vCPUs from reaching it.
+import lib.shootbatch {
+    SHOOT_BATCH, ShootBatch, TlbShooter, batch_changed, batch_flush, batch_open, batch_unmapped,
+}
+
+const EVENTS: i64 = 1024
+const SHOT: u64 = 0                 # an event: a shootdown; any other value is a page let go
+
+# Records, in order, the shootdowns and the pages let go.
+struct Recorder
+    events: [1024]u64
+    count: i64
+
+impl TlbShooter for Recorder
+    fn flush_others(self: @&Recorder)
+        self.note(SHOT)
+
+    fn release(self: @&Recorder, raw: u64)
+        self.note(raw)
+
+impl Recorder
+    fn note(self: @&Recorder, event: u64)
+        if self.count < EVENTS
+            self.events[self.count] = event
+            self.count += 1
+
+    fn shots(self: @Recorder) -> i64
+        var n: i64 = 0
+        for i in 0..self.count
+            if self.events[i] == SHOT
+                n += 1
+        n
+
+[[test_helper]]
+fn recorder() -> Recorder
+    Recorder { events: [0; 1024], count: 0 }
+
+[[test]]
+fn test_pages_unmapped_in_a_batch_are_let_go_only_after_one_shootdown() -> i32
+    var batch = ShootBatch.new()
+    var rec = recorder()
+    batch_unmapped(@&batch, 0x1007, @&rec)
+    batch_unmapped(@&batch, 0x2007, @&rec)
+    batch_unmapped(@&batch, 0x3007, @&rec)
+    assert rec.count == 0, "nothing shot down or let go before the flush"
+    batch_flush(@&batch, @&rec)
+    assert rec.count == 4, "one shootdown and three pages"
+    assert rec.events[0] == SHOT, "the shootdown first"
+    assert rec.events[1] == 0x1007 and rec.events[2] == 0x2007 and rec.events[3] == 0x3007, "then the pages, in order"
+    0
+
+[[test]]
+fn test_a_full_batch_shoots_down_and_lets_go_before_taking_more() -> i32
+    var batch = ShootBatch.new()
+    var rec = recorder()
+    for i in 0..SHOOT_BATCH
+        batch_unmapped(@&batch, ((i + 1) as u64) << 12, @&rec)
+    assert rec.shots() == 1, "a full batch: one shootdown"
+    assert rec.count == SHOOT_BATCH + 1, "and every page it held let go"
+    assert rec.events[0] == SHOT, "the shootdown before the pages"
+    batch_unmapped(@&batch, 0x9999000, @&rec)
+    batch_flush(@&batch, @&rec)
+    assert rec.shots() == 2, "the next page, its own shootdown"
+    assert rec.events[rec.count - 2] == SHOT and rec.events[rec.count - 1] == 0x9999000, "in order"
+    0
+
+[[test]]
+fn test_a_changed_leaf_with_nothing_unmapped_still_gets_its_shootdown() -> i32
+    var batch = ShootBatch.new()
+    var rec = recorder()
+    batch_changed(@&batch)
+    batch_changed(@&batch)
+    batch_flush(@&batch, @&rec)
+    assert rec.count == 1 and rec.events[0] == SHOT, "one shootdown, no page"
+    0
+
+[[test]]
+fn test_a_flush_with_no_change_shoots_nothing() -> i32
+    var batch = ShootBatch.new()
+    var rec = recorder()
+    batch_flush(@&batch, @&rec)
+    batch_unmapped(@&batch, 0x1000, @&rec)
+    batch_flush(@&batch, @&rec)
+    batch_flush(@&batch, @&rec)
+    assert rec.shots() == 1, "a second flush finds nothing changed"
+    0
+
+[[test]]
+fn test_a_batch_is_open_from_its_first_change_until_its_flush() -> i32
+    var batch = ShootBatch.new()
+    var rec = recorder()
+    assert not batch_open(@batch), "a new batch holds nothing"
+    batch_changed(@&batch)
+    assert batch_open(@batch), "a change waits for its shootdown"
+    batch_flush(@&batch, @&rec)
+    assert not batch_open(@batch), "flushed"
+    batch_unmapped(@&batch, 0x5000, @&rec)
+    assert batch_open(@batch), "a page waits to be let go"
+    batch_flush(@&batch, @&rec)
+    assert not batch_open(@batch), "flushed again"
+    0

@@ -629,6 +629,87 @@ static int clock_beside_lock_holder(void) {
     return gap < GAP_US ? 0 : 61;
 }
 
+/* --- ring 3 beside munmap: one thread spins in ring 3 reading the TSC, no
+ * syscall, while another on another vCPU write-protects, then unmaps,
+ * populated memory under lxk's kernel lock. Each sends the spinning
+ * thread's vCPU TLB shootdowns, which reload CR3 and return: the thread
+ * never waits out the call, so no gap between two TSC reads is long. */
+enum { UNMAP_BYTES = 64 << 20, UNMAPS = 3, CALIBRATE_US = 20000, PLACE_TRIES = 4 };
+static int unmapper_done;
+/* 1: the unmapper runs off the reader's vCPU; 2: it landed beside it. */
+static int placed;
+static unsigned reader_cpu, unmapper_cpu;
+static long unmaps, unmap_longest_us, protect_longest_us;
+
+static void *unmapper(void *arg) {
+    if (syscall(SYS_getcpu, &unmapper_cpu, 0, 0) || unmapper_cpu == reader_cpu) {
+        __atomic_store_n(&placed, 2, __ATOMIC_RELEASE);
+        return 0;
+    }
+    __atomic_store_n(&placed, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < UNMAPS; i++) {
+        void *held = mmap(NULL, UNMAP_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+        if (held == MAP_FAILED) break;
+        struct timespec from;
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        if (mprotect(held, UNMAP_BYTES, PROT_READ)) break;
+        long took = elapsed_us(&from);
+        if (took > protect_longest_us) protect_longest_us = took;
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        if (munmap(held, UNMAP_BYTES)) break;
+        took = elapsed_us(&from);
+        if (took > unmap_longest_us) unmap_longest_us = took;
+        unmaps++;
+    }
+    __atomic_store_n(&unmapper_done, 1, __ATOMIC_RELEASE);
+    return arg;
+}
+
+/* Start an unmapper on a vCPU other than this thread's: lxk gives each new
+ * thread the next vCPU in turn, so one that lands beside it ends and the
+ * next try lands elsewhere. False when every try landed beside it. */
+static int start_unmapper(pthread_t *th) {
+    for (int i = 0; i < PLACE_TRIES; i++) {
+        int where;
+        __atomic_store_n(&placed, 0, __ATOMIC_RELAXED);
+        start(th, unmapper, &unmapper_done);
+        while (!(where = __atomic_load_n(&placed, __ATOMIC_ACQUIRE))) {}
+        if (where == 1) return 1;
+        if (pthread_join(*th, 0)) return 0;
+    }
+    return 0;
+}
+
+static int ring3_beside_munmap(void) {
+    pthread_t th;
+    void *done;
+    struct timespec from;
+    if (syscall(SYS_getcpu, &reader_cpu, 0, 0)) return 62;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    unsigned long long t0 = rdtsc();
+    long calibrated;
+    while ((calibrated = elapsed_us(&from)) < CALIBRATE_US) {}
+    unsigned long long per_us = (rdtsc() - t0) / (unsigned long long)calibrated;
+    if (!per_us) return 62;
+    if (!start_unmapper(&th)) {
+        printf("l4: ring 3 beside munmap: no unmapper off vcpu %u\n", reader_cpu);
+        return 63;
+    }
+    unsigned long long last = rdtsc(), gap = 0;
+    while (!__atomic_load_n(&unmapper_done, __ATOMIC_ACQUIRE)) {
+        unsigned long long now = rdtsc();
+        if (now - last > gap) gap = now - last;
+        last = now;
+    }
+    if (pthread_join(th, &done) || !done || unmaps != UNMAPS) return 64;
+    long gap_us = (long)(gap / per_us);
+    printf("l4: ring 3 beside munmap gap %ld us, %ld unmaps up to %ld us, mprotects up to %ld us, "
+           "vcpus %u and %u, limit %d us\n",
+           gap_us, unmaps, unmap_longest_us, protect_longest_us, reader_cpu, unmapper_cpu, GAP_US);
+    fflush(stdout);
+    return gap_us < GAP_US ? 0 : 65;
+}
+
 static int shared_fd;
 static void *disk_writer(void *arg) {
     static char records[2][RECORD];
@@ -1024,6 +1105,8 @@ int main(int argc, char **argv) {
     wr("l4: resumed ok\n");
     int clock_status = clock_beside_lock_holder();
     if (clock_status) return clock_status;
+    int unmap_status = ring3_beside_munmap();
+    if (unmap_status) return unmap_status;
 
     start(&worker, other, 0);
     n = (int)read(0, buf, 4);
