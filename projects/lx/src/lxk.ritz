@@ -250,7 +250,7 @@ import lib.proc {
     status_signaled, status_stopped, child_signal, c_int, wait_target, ChildSignal, ChildState,
     NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, WaitTarget, WaitBy, STATUS_CONTINUED,
 }
-import lib.ttyline { is_terminal, line_event, LineEvent }
+import lib.ttyline { is_terminal, line_event, LineEvent, LineNews }
 import driver_abi.wait { EVENT_DATA }
 
 extern var __bss_start: u8
@@ -522,6 +522,7 @@ var g_tty: [1024]u8
 var g_tty_head: i64
 var g_tty_len: i64
 var g_tty_eof: bool
+var g_tty_news: LineNews
 var g_termios: [TERM_BYTES]u8
 var g_poll: [8]u8
 var g_inb: [1]u8
@@ -7265,11 +7266,14 @@ fn accept_byte(b: u8)
     match line_event(term_lflag(), byte)
         LineEvent.Data(d) =>
             tty_push(d)
+            g_tty_news.hear()
             if (term_lflag() & ECHO) != 0
                 g_inb[0] = d
                 let _echoed: i64 = write_host_now(1, @g_inb[0] as u64, 1)
         LineEvent.Signal(sig) => signal_line_group(g_fg, sig)
-        LineEvent.End => g_tty_eof = true
+        LineEvent.End =>
+            g_tty_eof = true
+            g_tty_news.hear()
 
 fn pump_tty()
     if not g_stdin_tty
@@ -7283,6 +7287,7 @@ fn pump_tty()
         if got <= 0
             g_tty_eof = true
             g_tty_gone = true
+            g_tty_news.hear()
             return
         accept_byte(g_inb[0])
         spins += 1
@@ -7333,8 +7338,11 @@ fn anyone_sleeping() -> bool
             RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
     false
 
+# Wake the terminal's readers on news a read can take. Unread input left
+# queued is no news: a wake for it on every idle pass would keep the idle
+# loop from the park that shows the host the ring's requests.
 fn note_line()
-    if tty_line_len() >= 0 or g_tty_eof
+    if g_tty_news.wakes(tty_readable_now())
         wake_retry()
 
 # The current task sleeps g_sleep_ms. A call that runs again when the sleep
@@ -9103,7 +9111,9 @@ fn ioctl_tty(request: u64, arg: u64) -> i64
         Some(call) =>
             return match call
                 Get(size) => console_attributes(arg, size)
-                Set(_, _) => copy_from_user(arg, @g_termios, TERM_BYTES)
+                Set(_, _) =>
+                    g_tty_news.hear()
+                    copy_from_user(arg, @g_termios, TERM_BYTES)
         None => pass
     if request == TIOCSCTTY
         return take_console(arg)
@@ -9916,6 +9926,10 @@ fn linux_ppoll(fds_va: u64, nfds_u: u64, tmo_va: u64) -> i64
 # line, or any byte with ICANON off, or the end of input.
 fn tty_readable() -> bool
     pump_tty()
+    tty_readable_now()
+
+# Whether a read of the terminal returns now, without asking the host.
+fn tty_readable_now() -> bool
     tty_line_len() >= 0 or g_tty_eof
 
 # Poll the guest terminal through lxk's line buffer. The underlying host
