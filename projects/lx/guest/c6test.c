@@ -1640,12 +1640,12 @@ static void test_sticky_mkdir(void) {
 #define SYS_chown 92
 #define SYS_setgid 106
 #define FCHMOD_DIR "/tmp/c6-fchmod"
-/* open #7312: in Harland's RAM tree (/tmp) a directory fd is known only by
-   its blob id, which a move-and-remake or a create inside it replaces, so
-   fchmod there answers ENOENT. The move half runs on the pool instead:
-   /home is the storage pool in lx/calls' machine. */
+#define FCHMOD_MOVED "/tmp/c6-fchmod-moved"
+#define FCHMOD_FILE "/tmp/c6-fchmod-file"
+/* /home is the storage pool in lx/calls' machine; /tmp is Harland's RAM
+   tree. A moved directory is found differently in each. */
 #define FCHMOD_POOL_DIR "/home/c6-fchmod"
-#define FCHMOD_MOVED "/home/c6-fchmod-moved"
+#define FCHMOD_POOL_MOVED "/home/c6-fchmod-moved"
 #define FCHMOD_GROUP 12346          /* a group nobody is not in */
 
 
@@ -1698,23 +1698,57 @@ static void test_fchmod_dir(void) {
 
 /* Moved, a directory is still the one its fd changes: a new directory at
    its old name is left alone. */
-static void test_fchmod_moved_dir(void) {
+static void test_fchmod_moved_dir(const char *dir, const char *moved, const char *name) {
     i64 old = sys1(SYS_umask, 022);
-    sys2(SYS_mkdir, FCHMOD_POOL_DIR, 0755);
-    i64 fd = sys3(SYS_open, FCHMOD_POOL_DIR, 0200000, 0);
-    i64 want[] = {0, 0, 0, 0700, 0755};
-    i64 got[5];
-    got[0] = sys2(SYS_rename, FCHMOD_POOL_DIR, FCHMOD_MOVED);
-    got[1] = sys2(SYS_mkdir, FCHMOD_POOL_DIR, 0755);
+    sys2(SYS_mkdir, dir, 0755);
+    i64 fd = sys3(SYS_open, dir, 0200000, 0);
+    i64 want[] = {0, 0, 0, 0700, 0755, 0700};
+    i64 got[6];
+    got[0] = sys2(SYS_rename, dir, moved);
+    got[1] = sys2(SYS_mkdir, dir, 0755);
     got[2] = sys2(SYS_fchmod, fd, 0700);
-    got[3] = path_mode(FCHMOD_MOVED);
-    got[4] = path_mode(FCHMOD_POOL_DIR);
+    got[3] = path_mode(moved);
+    got[4] = path_mode(dir);
+    got[5] = fd_mode(fd);
     sys1(SYS_close, fd);
-    int wrong = first_wrong("fchmod of a moved directory fd", got, want, 5);
-    check("fchmod of a moved directory fd: a new dir at its old name is left alone", wrong == 0, wrong);
-    sys1(SYS_rmdir, FCHMOD_MOVED);
-    sys1(SYS_rmdir, FCHMOD_POOL_DIR);
+    int wrong = first_wrong(name, got, want, 6);
+    check(name, wrong == 0, wrong);
+    sys1(SYS_rmdir, moved);
+    sys1(SYS_rmdir, dir);
     sys1(SYS_umask, old);
+}
+
+/* A file made inside a directory after its open leaves it the fd's. */
+static void test_fchmod_dir_after_create(void) {
+    i64 old = sys1(SYS_umask, 022);
+    sys2(SYS_mkdir, FCHMOD_DIR, 0755);
+    i64 fd = sys3(SYS_open, FCHMOD_DIR, 0200000, 0);
+    sys1(SYS_close, sys3(SYS_open, FCHMOD_DIR "/x", 0101, 0644));
+    i64 want[] = {0, 0700, 0700};
+    i64 got[3];
+    got[0] = sys2(SYS_fchmod, fd, 0700);
+    got[1] = path_mode(FCHMOD_DIR);
+    got[2] = fd_mode(fd);
+    sys1(SYS_close, fd);
+    int wrong = first_wrong("fchmod after a create inside", got, want, 3);
+    check("fchmod of a directory fd after a create inside it", wrong == 0, wrong);
+    sys1(SYS_unlink, FCHMOD_DIR "/x");
+    sys1(SYS_rmdir, FCHMOD_DIR);
+    sys1(SYS_umask, old);
+}
+
+/* open #7312: in Harland's RAM tree a file fd is known by its blob, which a
+   write through another fd replaces, so its fchmod is ENOENT; Linux
+   answers 0. The row checks lx's answer, so it fails on Linux. */
+static void test_fchmod_file_after_another_write(void) {
+    i64 fd = sys3(SYS_open, FCHMOD_FILE, 0102, 0644);
+    i64 other = sys2(SYS_open, FCHMOD_FILE, 01);
+    sys3(SYS_write, other, "x", 1);
+    sys1(SYS_close, other);
+    i64 r = sys2(SYS_fchmod, fd, 0600);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, FCHMOD_FILE);
+    check("fchmod of a file fd after a write through another fd is ENOENT under lx (open #7312)", r == -ENOENT, r);
 }
 
 /* nobody's directory in a group it is not in (fchmod05): root's row. */
@@ -4977,7 +5011,10 @@ int main(void) {
     root_only_rows();
     test_sticky_mkdir();
     test_fchmod_dir();
-    test_fchmod_moved_dir();
+    test_fchmod_moved_dir(FCHMOD_DIR, FCHMOD_MOVED, "fchmod of a moved directory fd in the RAM tree");
+    test_fchmod_moved_dir(FCHMOD_POOL_DIR, FCHMOD_POOL_MOVED, "fchmod of a moved directory fd in the pool");
+    test_fchmod_dir_after_create();
+    test_fchmod_file_after_another_write();
     test_file_size_limit();
     test_write_size_limit();
     test_path_fds();

@@ -25,7 +25,7 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_is_persist, kfs_is_durable, kfs_is_read_only, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_ram_check, kfs_pool_stat }
+import fs.kfs { KFS_OK, kfs_get, kfs_is_persist, kfs_is_durable, kfs_is_read_only, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_chmod_dir, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_ram_check, kfs_pool_stat }
 import fs.parked { ParkedHolds, ParkedPool }
 import fs.pool_list { PoolFill, pool_dirent_fill }
 import fs.pool_fd {
@@ -49,7 +49,7 @@ import fs.sysdata { SYS_DIR_PERM }
 import fs.sysdata { sys_is_dir, sys_snapshot, sys_stat_of, sys_dirent_fill, SysSnapshot }
 import goliath.namespace {
     Namespace, NsStat, namespace_resolve, namespace_store, namespace_hold, namespace_unhold,
-    namespace_stat, namespace_name_of
+    namespace_stat, namespace_name_of, namespace_identify
 }
 import ritzlib.result
 import ritzlib.option
@@ -116,6 +116,9 @@ struct FsFile
     op: Option<i32>         # The call the pool's thread makes on it (fs/file_op.ritz):
                             # until that is done and settled, `pool`, `position`
                             # and `sync_mark` are the operation's
+    dir_file: u64           # A runtime-tree directory fd's: the directory's identity
+                            # (namespace_identify), which fchmod finds it by after
+                            # a move; 0 for none
 
 # A rename's change to one writable fd's path (sys_rename), held between
 # reserving it and committing or undoing it.
@@ -212,7 +215,9 @@ fn fs_file(p: *FsProc, fd: i32) -> *FsFile
 fn fs_new_file(p: *FsProc) -> Result<i32, Errno>
     let fd: i32 = p.fds.alloc()?
     match p.fds.data(fd)
-        Some(d) => d.file.op = None
+        Some(d) =>
+            d.file.op = None
+            d.file.dir_file = 0
         None => unreachable("alloc opened the fd")
     Ok(fd)
 
@@ -834,6 +839,16 @@ fn fs_open_null(p: *FsProc, flags: i32) -> Result<i32, Errno>
         Ok(_) => Ok(fd)
         Err(_) => unreachable("alloc opened the fd")
 
+# The identity an fd on the runtime tree's directory `path` keeps, which
+# fchmod finds the directory by after a move (FsFile.dir_file). The shipped
+# image's directories never change, so they get none. One that can't be
+# given (the root, no memory) is 0: the open still succeeds, and fchmod
+# falls back to the path.
+fn open_dir_identity(ns: @&Namespace, path: StrView) -> u64
+    if kfs_is_read_only(path)
+        return 0
+    namespace_identify(ns, path).unwrap_or(0)
+
 # open(O_DIRECTORY): an fd on the directory at `path` in `ns`, for
 # getdents64. The fd or an Errno as i64, because it is sys_open's return
 # (the open syscall's register, as every branch of sys_open). It holds the directory's blob, so it lists the directory as it
@@ -852,6 +867,7 @@ fn fs_open_dir(p: *FsProc, ns: *Namespace, path: StrView, flags: i32) -> i64
     var blob_id: BlobId = namespace_resolve(ns, path)
     if not namespace_hold(ns, @blob_id)
         return Errno.NoEnt as i64
+    let dir_file: u64 = open_dir_identity(ns, path)
     let copy: *u8 = kalloc(path.len as u64 + 1)
     if copy == 0 as *u8
         namespace_unhold(ns, @blob_id)
@@ -887,6 +903,7 @@ fn fs_open_dir(p: *FsProc, ns: *Namespace, path: StrView, flags: i32) -> i64
     (*f).sys = false
     (*f).entries = DirSource.Held
     (*f).sync_mark = kfs_sync_mark()
+    f.dir_file = dir_file
     fd as i64
 
 # The absolute path of the directory the current process's fd names, or None
@@ -2156,7 +2173,17 @@ pub fn sys_fchmod(fd: i32, mode: u32) -> Result<(), Errno>
         NotPool => pass
     if fs_deferred(f)
         (*f).create = WriteMode.Set(mode & MODE_BITS)
+    else if f.dir and f.dir_file != 0
+        match kfs_chmod_dir(f.dir_file, path, mode & MODE_BITS)
+            Ok(_) => pass
+            Err(e) =>
+                # NoEnt: the directory was removed. As on Linux, its fd still
+                # takes the mode, which its fstat shows.
+                if e != Errno.NoEnt
+                    return Err(e)
     else
+        # open #7312: a file's blob changes with a write through another fd,
+        # so this refuses (NoEnt) a file that is still there.
         # Do not change an unrelated replacement at the original path.
         let current: BlobId = namespace_resolve(f.ns, path)
         if not blob_id_eq(@current, @(*f).blob_id)
