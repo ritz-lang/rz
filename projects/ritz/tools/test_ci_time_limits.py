@@ -53,7 +53,7 @@ def _job_minutes(job: str) -> float:
 
 def _parity_timeout_seconds() -> float:
     """rz's test.sh runs test/parity.py with `--timeout N`: each
-    implementation's run of a case, deckard's whole build among them."""
+    implementation's run of a case, its real packages' builds among them."""
     m = re.search(r"parity\.py.*?--timeout (\d+)", RZ_TEST_SH.read_text(), re.S)
     assert m, "rz test.sh runs parity.py with no --timeout"
     return float(m.group(1))
@@ -91,17 +91,16 @@ LIMITS = [
         29.5,
         (49113781177, 48144118320, 48395248496, 49142880311),
     ),
-    # parity's build-real-bin: rz0's `build deckard --compiler ritz0
-    # --no-cache`, then rz's, each under --timeout.  The case's slowest
-    # passing total was 1774.8 s (49113781177); rz0 takes 53% of the pair's
-    # CPU time (1743 s against rz's 1542 s, measured on one host), so ~940 s.
-    # rz0's run passed 1200 s on 843286f4da86 (49137371241).
+    # parity's slowest case is build-real-lib: rz0's `build dns --compiler
+    # ritz0 --no-cache`, then rz's, each under --timeout. Its slowest
+    # passing pair was 574.9 s (52230249709; 303-409 s on the others), taken
+    # whole as one implementation's run. build-real-bin (rld) is faster.
     Limit(
-        "rz test.sh parity --timeout (deckard build, per implementation)",
+        "rz test.sh parity --timeout (slowest case, per implementation)",
         _parity_timeout_seconds,
         "s",
-        940.0,
-        (49113781177, 49143962603, 49000536992),
+        574.9,
+        (52230249709, 51863267529, 51768517098, 51723639686),
     ),
 ]
 

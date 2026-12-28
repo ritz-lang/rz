@@ -1650,12 +1650,12 @@ part_parity() {
 # copy of testdata/fixtures/workspace, and compare exit status, normalised
 # output and produced files.
 #
-# `build-real-bin` builds the whole deckard package twice with `--no-cache`
-# (once per implementation), which is minutes of compilation, not seconds:
-# the 300 s per-run default reddened under a loaded gate and hid the real
-# error behind a timeout. rz0's deckard build takes ~900 s on
-# a GitHub runner and passed 1200 s on a slow one: the limit is
-# 1.5x its slowest pass or more (projects/ritz/tools/test_ci_time_limits.py).
+# The build-real cases build real packages twice with `--no-cache` (once per
+# implementation), which is minutes of compilation, not seconds: the 300 s
+# per-run default reddened under a loaded gate and hid the real error behind
+# a timeout. The limit is 1.5x to 3x the slowest case's slowest pass
+# (projects/ritz/tools/test_ci_time_limits.py), so a case that outgrows it
+# is replaced by a smaller real package, not given a longer limit.
 if [ "$PARITY_COMPILER" != ritz0 ]; then
     skip_parity parity
 elif [ ! -x "$PYRZ" ]; then
@@ -1664,7 +1664,7 @@ elif ! command -v python3 >/dev/null 2>&1; then
     echo "FAIL: parity: python3 not found"; fails=$((fails+1))
 elif python3 "$PWD/test/parity.py" "$PYRZ" "$BIN" \
         --cases "$PWD/test/parity-cases.txt" --fixtures "$PWD/testdata/fixtures" \
-        --timeout 1800 -j "${RZ_PARITY_JOBS:-4}"; then
+        --timeout 900 -j "${RZ_PARITY_JOBS:-4}"; then
     echo "ok: parity"
 else
     echo "FAIL: parity: a case differs"; fails=$((fails+1))
