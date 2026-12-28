@@ -286,6 +286,21 @@ var proc_rank_to_beat: [64]u32
 var proc_next_by_cpu: [64]i32
 # Ticks in a row this CPU's processes have waited.
 var proc_waited: [64]Waits
+# How the wakes of the processes on each CPU were served (/sys/cpu/<n>/wakes).
+var proc_wake_paths_by_cpu: [64]WakePaths
+
+# The wakes of processes on one CPU since boot, by how each reached the CPU.
+# Any CPU wakes, so each count is an atomic word.
+pub struct WakePaths
+    switch: u64     # a service its CPU's running process woke: it ran next, on the lent CPU
+    kick: u64       # the CPU ran a lesser class: asked at once to pick again
+    wait: u64       # neither: found at the CPU's next pick, which a busy CPU makes at its tick
+
+# How one wake reached its process's CPU.
+enum WakePath
+    Switch
+    Kick
+    Wait
 
 # The CPU each job is owed, per CPU and class (docs/SUPERVISOR.md 26.4): a
 # stride share. A job is charged the TSC cycles its processes ran, times
@@ -373,13 +388,36 @@ fn wake_word(i: i32, w: u64) -> bool
         return false
     let cpu: i32 = proc_on(i)
     share_arrival(cpu)
-    if procs[i].class == SchedClass.Service and cpu == cpu_index()
+    let lent: bool = procs[i].class == SchedClass.Service and cpu == cpu_index()
+    if lent
         lend_cpu_to(i, cpu)
-    if procs[i].class.rank() < atomic_load(@proc_rank_to_beat[cpu])
+    let kicked: bool = procs[i].class.rank() < atomic_load(@proc_rank_to_beat[cpu])
+    if kicked
         ask_repick(cpu)
     else
         cpu_kick_if_idle(cpu)
+    let path: WakePath = if lent then WakePath.Switch else if kicked then WakePath.Kick else WakePath.Wait
+    note_wake_path(cpu, path)
     true
+
+fn note_wake_path(cpu: i32, path: WakePath)
+    let counts: @&WakePaths = @&proc_wake_paths_by_cpu[cpu]
+    match path
+        Switch => atomic_fetch_add(@counts.switch, 1)
+        Kick => atomic_fetch_add(@counts.kick, 1)
+        Wait => atomic_fetch_add(@counts.wait, 1)
+
+# The wakes of processes on CPU `cpu` since boot; none for a CPU outside the
+# table.
+pub fn proc_wake_paths(cpu: i32) -> WakePaths
+    if not (0 <= cpu < PROC_MAX_CPUS)
+        return WakePaths { switch: 0, kick: 0, wait: 0 }
+    let counts: @WakePaths = @proc_wake_paths_by_cpu[cpu]
+    WakePaths {
+        switch: atomic_load(@counts.switch),
+        kick: atomic_load(@counts.kick),
+        wait: atomic_load(@counts.wait),
+    }
 
 # The running process of CPU `cpu`, this one, has woken service `i`, also on
 # it: the service runs next, and hands the CPU back when it sleeps.
@@ -453,6 +491,7 @@ pub fn proc_table_reset()
         atomic_store(@proc_rank_to_beat[c], 0)
         proc_next_by_cpu[c] = 0
         proc_waited[c] = Waits { behind_service: 0, batch: 0 }
+        proc_wake_paths_by_cpu[c] = WakePaths { switch: 0, kick: 0, wait: 0 }
         share_due[c] = 0
         atomic_store(@share_arrived[c], 0)
         c = c + 1

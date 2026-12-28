@@ -977,6 +977,21 @@ ECHO = ("echo INCONCLUSIVE: over 259 ms with a CPU over 2.5 times the fastest, 1
         "9291 us, steal 170 us, reference 41748 and 69540 ticks")
 
 
+CALL = ("call under load INCONCLUSIVE: a call took 35733 ns, over 2 x 8459 ns bare, and an "
+        "unmarked call over batch loops took 34000 ns: the kick to a busy CPU costs this host "
+        "that much")
+
+
+def test_a_call_the_host_made_slow_is_listed_in_the_summary_and_fails_nothing(capsys):
+    """harland tools/service_sched_rows.py's line for a loaded call its
+    control kept pace with (test_service_sched_boot.sh, AGAST #7511)."""
+    rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["boots"],
+                          "train", output=f"[boots] {CALL}\n{CALL}\n")
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    assert out.count(f"  - {CALL}") == 1, out
+
+
 def test_unjudged_checks_are_listed_in_the_summary_and_fail_nothing(capsys):
     """A live-swap boot whose CPUs all ran too slow (harland
     tools/blackout_judge.py, its blackouts or its late echoes) and a boot test whose check could not judge it

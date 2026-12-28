@@ -43,7 +43,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count and table |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
 | `/sys/cpu/table` | File | CpuTable | one line per CPU: cpu, apic_id, started, busy_ns, idle_ns, tab-separated |
-| `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns, steal_ns, isolated, forwards |
+| `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns, steal_ns, isolated, forwards, wakes |
 | `/sys/cpu/<n>/apic_id` | File | CpuApicId | that CPU's Local APIC ID |
 | `/sys/cpu/<n>/started` | File | CpuStarted | 1 once the CPU has started, else 0 |
 | `/sys/cpu/<n>/busy_ns` | File | CpuBusyNs | ns busy since the CPU joined the scheduler |
@@ -51,6 +51,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/cpu/<n>/steal_ns` | File | CpuStealNs | ns the hypervisor kept the CPU from running when it could; 0 where none counts it |
 | `/sys/cpu/<n>/isolated` | File | CpuIsolated | 1 if the boot line isolated the CPU (isolate=), else 0 |
 | `/sys/cpu/<n>/forwards` | File | CpuForwards | syscalls made on it that were forwarded to the BSP; 0 on the BSP |
+| `/sys/cpu/<n>/wakes` | File | CpuWakes | `switch=N kick=N wait=N`: the wakes of processes on it since boot, by path: run next on a CPU the waker lent, a kick to pick again at once, or none until its next pick |
 | `/sys/mem` | Dir | Dir | the memory counters |
 | `/sys/mem/free_pages` | File | MemFreePages | pages free now |
 | `/sys/mem/total_pages` | File | MemTotalPages | pages the allocator manages |

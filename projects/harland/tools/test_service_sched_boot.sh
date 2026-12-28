@@ -9,7 +9,12 @@
 #   - a call to the parked service 100 us after the last one, with a busy
 #     loop on every CPU, takes at most twice what a parked round trip after
 #     the same quiet takes with no loops (medians): a kick that waited for
-#     the tick would take milliseconds;
+#     the tick would take milliseconds. Over that, a call within twice an
+#     unmarked call over batch loops (the same kick under the same load, the
+#     control) is INCONCLUSIVE, named in the last line: the host makes the
+#     kick cost that (service_sched_rows.py);
+#   - every wake of either loaded pong sent its busy CPU a kick
+#     (/sys/cpu/<n>/wakes), held on any host;
 #   - a round trip with the service on the caller's own CPU takes less than
 #     one between two unmarked processes on that CPU (medians);
 #   - every row was measured, and the machine powered off cleanly.
@@ -105,7 +110,16 @@ grep -aqF "[init] run /bin/storeprobe exited 0" "$LOG" \
 
 HOLD=1
 [ "$ACCEL" = kvm ] && [ "$(nproc)" -ge "$CPUS" ] || HOLD=0
-python3 "$SCRIPT_DIR/service_sched_rows.py" --hold "$HOLD" "$LOG" || rc=1
+ROWS="$WORK/rows.txt"
+python3 "$SCRIPT_DIR/service_sched_rows.py" --hold "$HOLD" "$LOG" > "$ROWS"
+case $? in
+    0) unjudged="" ;;
+    4) unjudged=$(grep -a "^call under load INCONCLUSIVE: " "$ROWS") ;;
+    *) rc=1 ;;
+esac
+grep -av "^call under load INCONCLUSIVE: " "$ROWS"
 
-[ "$rc" -eq 0 ] && echo "PASS: a request to a marked service runs it next"
-exit "$rc"
+[ "$rc" -eq 0 ] || exit "$rc"
+echo "PASS: a request to a marked service runs it next"
+[ -z "$unjudged" ] || echo "$unjudged"
+exit 0
