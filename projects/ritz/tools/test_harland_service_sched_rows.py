@@ -74,7 +74,7 @@ LOADED = [
     # Twice the bare round trip passes on any host; one more is judged.
     (20000, 10000, 2000, ROUNDS, [], []),
     (20001, 10000, 0, ROUNDS, 1, []),
-    # GitHub's nested KVM, AGAST #7511, run 52288777475: every call kicked,
+    # GitHub's nested KVM, run 52288777475: every call kicked,
     # and the kick's delivery to a busy vCPU accounts for the excess.
     (25261, 5754, 14122, ROUNDS, [], inconclusive(25261, 5754, 14122)),
     (26164, 5883, 16087, ROUNDS, [], inconclusive(26164, 5883, 16087)),
