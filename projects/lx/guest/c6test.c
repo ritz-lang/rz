@@ -2072,6 +2072,253 @@ static void test_exec_no_format(void) {
     sys1(SYS_unlink, text);
 }
 
+#define SYS_getcwd 79
+#define SYS_chown 92
+#define SYS_setgid 106
+#define O_NOATIME_ 01000000
+#define F_SETLEASE_ 1024
+#define F_GETLEASE_ 1025
+#define FALLOC_FL_KEEP_SIZE_ 1
+#define MODE_TOP "/tmp/c6-mode"
+#define MODE_SGID MODE_TOP "/sgid"
+#define SGID_GROUP 12345            /* a group nobody is not in */
+
+/* The set-id and sticky bits and group of the file at `path`, packed as
+   mode | gid << 16 so one answer says both; the errno when it isn't there. */
+static i64 mode_and_group(const char *path) {
+    u64 st[18];
+    i64 r = sys2(SYS_stat, path, st);
+    if (r < 0) {
+        return r;
+    }
+    return (i64)(st[3] & 07777) | (i64)((st[4] & 0xffffffff) << 16);
+}
+
+/* Create `path` exclusively with `mode`: its mode_and_group. */
+static i64 created(const char *path, i64 mode) {
+    i64 fd = sys3(SYS_open, path, 0302, mode);
+    if (fd < 0) {
+        return fd;
+    }
+    sys1(SYS_close, fd);
+    return mode_and_group(path);
+}
+
+/* Files nobody creates: set-group-ID kept in its own group, and in a
+   set-group-ID directory of another group taken off a program (02777)
+   but kept on a file its group can't run (02744). The mode asked for
+   decides, before the umask: 02770 under umask 010 loses set-group-ID
+   though the umask leaves its group no execute. */
+static int creation_unprivileged(void) {
+    sys2(SYS_setgroups, 0, 0);
+    sys1(SYS_setgid, 65534);
+    sys1(SYS_setuid, 65534);
+    i64 want[] = {02755 | (65534L << 16), 0755 | ((i64)SGID_GROUP << 16),
+                  02744 | ((i64)SGID_GROUP << 16), 0760 | ((i64)SGID_GROUP << 16)};
+    i64 got[4];
+    got[0] = created(MODE_TOP "/nobody-own", 02777);
+    got[1] = created(MODE_SGID "/nobody-program", 02777);
+    got[2] = created(MODE_SGID "/nobody-file", 02744);
+    sys1(SYS_umask, 010);
+    got[3] = created(MODE_SGID "/nobody-masked", 02770);
+    return first_wrong("creation bits, nobody", got, want, 4);
+}
+
+/* A new file keeps the set-id and sticky bits it asks for, less the umask
+   (open01, creat08, open10); in a set-group-ID directory it takes the
+   directory's group, and root keeps set-group-ID there. */
+static void test_creation_bits(void) {
+    if (sys0(SYS_getuid) != 0) {
+        return;
+    }
+    i64 old = sys1(SYS_umask, 022);
+    sys2(SYS_mkdir, MODE_TOP, 0777);
+    sys2(SYS_chmod, MODE_TOP, 0777);
+    sys2(SYS_mkdir, MODE_SGID, 0777);
+    sys3(SYS_chown, MODE_SGID, 0, SGID_GROUP);
+    sys2(SYS_chmod, MODE_SGID, 02777);
+    i64 want[] = {01444, 02755, 02755 | ((i64)SGID_GROUP << 16)};
+    i64 got[3];
+    got[0] = created(MODE_TOP "/sticky", 01444);
+    got[1] = created(MODE_TOP "/root-program", 02777);
+    got[2] = created(MODE_SGID "/root-program", 02777);
+    int wrong = first_wrong("creation bits", got, want, 3);
+    check("creation keeps set-id and sticky bits less the umask", wrong == 0, wrong);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, creation_unprivileged());
+    }
+    int status = status_of(child);
+    check("creation: nobody loses set-group-ID only on another group's program", status == 0, status);
+    const char *made[] = {MODE_TOP "/sticky", MODE_TOP "/root-program", MODE_TOP "/nobody-own",
+                          MODE_SGID "/root-program", MODE_SGID "/nobody-program",
+                          MODE_SGID "/nobody-file", MODE_SGID "/nobody-masked"};
+    for (int i = 0; i < 7; i++) {
+        sys1(SYS_unlink, made[i]);
+    }
+    sys1(SYS_rmdir, MODE_SGID);
+    sys1(SYS_rmdir, MODE_TOP);
+    sys1(SYS_umask, old);
+}
+
+/* 0 for a descriptor, which is closed; the errno otherwise. */
+static i64 opened(i64 fd) {
+    if (fd < 0) {
+        return fd;
+    }
+    sys1(SYS_close, fd);
+    return 0;
+}
+
+/* O_NOATIME as nobody: EPERM on root's file, after the permission check;
+   granted on its own file and under O_PATH, which drops it (open02). */
+static int noatime_unprivileged(const char *roots, const char *secret, const char *own) {
+    sys1(SYS_setuid, 65534);
+    i64 want[] = {-EPERM, -EACCES, 0, 0};
+    i64 got[4];
+    got[0] = opened(sys3(SYS_open, roots, O_NOATIME_, 0));
+    got[1] = opened(sys3(SYS_open, secret, O_NOATIME_, 0));
+    got[2] = opened(sys3(SYS_open, own, 0102 | O_NOATIME_, 0644));
+    got[3] = opened(sys3(SYS_open, roots, O_PATH_ | O_NOATIME_, 0));
+    sys1(SYS_unlink, own);
+    return first_wrong("O_NOATIME, nobody", got, want, 4);
+}
+
+static void test_noatime(void) {
+    if (sys0(SYS_getuid) != 0) {
+        return;
+    }
+    const char *roots = "/tmp/c6-noatime";
+    const char *secret = "/tmp/c6-noatime-secret";
+    sys1(SYS_close, sys3(SYS_open, roots, 01102, 0644));
+    sys1(SYS_close, sys3(SYS_open, secret, 01102, 0600));
+    i64 r = opened(sys3(SYS_open, roots, O_NOATIME_, 0));
+    check("O_NOATIME: root opens any file", r == 0, r);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, noatime_unprivileged(roots, secret, "/tmp/c6-noatime-own"));
+    }
+    int status = status_of(child);
+    check("O_NOATIME: nobody only on its own file", status == 0, status);
+    sys1(SYS_unlink, roots);
+    sys1(SYS_unlink, secret);
+}
+
+/* The leases Linux refuses, as Linux refuses them (fcntl27): a read lease
+   on a file open for writing, a release with none held, a lock type that
+   is none, a directory, a pipe, an O_PATH descriptor. F_GETLEASE answers
+   F_UNLCK. A lease Linux would grant is not asked for: lx grants none. */
+static int lease_answers(const char *file) {
+    i64 rw = sys3(SYS_open, file, 02, 0);
+    i64 wr = sys3(SYS_open, file, 01, 0);
+    i64 rd = sys3(SYS_open, file, 0, 0);
+    i64 dir = sys3(SYS_open, "/tmp", O_DIRECTORY_, 0);
+    i64 path = sys3(SYS_open, file, O_PATH_, 0);
+    int ends[2] = {-1, -1};
+    sys1(SYS_pipe, ends);
+    i64 want[] = {-EAGAIN, -EAGAIN, -EAGAIN, -EINVAL, 2, -EINVAL, -EINVAL, -EBADF};
+    i64 got[8];
+    got[0] = sys3(SYS_fcntl, rw, F_SETLEASE_, 0);
+    got[1] = sys3(SYS_fcntl, wr, F_SETLEASE_, 0);
+    got[2] = sys3(SYS_fcntl, rd, F_SETLEASE_, 2);
+    got[3] = sys3(SYS_fcntl, rd, F_SETLEASE_, 5);
+    got[4] = sys3(SYS_fcntl, rd, F_GETLEASE_, 0);
+    got[5] = sys3(SYS_fcntl, dir, F_SETLEASE_, 0);
+    got[6] = sys3(SYS_fcntl, ends[0], F_SETLEASE_, 0);
+    got[7] = sys3(SYS_fcntl, path, F_SETLEASE_, 0);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_close, ends[1]);
+    sys1(SYS_close, path);
+    sys1(SYS_close, dir);
+    sys1(SYS_close, rd);
+    sys1(SYS_close, wr);
+    sys1(SYS_close, rw);
+    return first_wrong("leases", got, want, 8);
+}
+
+/* Not the file's owner: EACCES before anything else. */
+static int lease_unprivileged(const char *file) {
+    sys1(SYS_setuid, 65534);
+    i64 fd = sys3(SYS_open, file, 0, 0);
+    i64 want[] = {-EACCES};
+    i64 got[1];
+    got[0] = sys3(SYS_fcntl, fd, F_SETLEASE_, 0);
+    sys1(SYS_close, fd);
+    return first_wrong("leases, nobody", got, want, 1);
+}
+
+static void test_leases(void) {
+    const char *file = "/tmp/c6-lease";
+    sys1(SYS_close, sys3(SYS_open, file, 01102, 0644));
+    int wrong = lease_answers(file);
+    check("leases Linux refuses are refused as on Linux", wrong == 0, wrong);
+    if (sys0(SYS_getuid) == 0) {
+        i64 child = sys0(SYS_fork);
+        if (child == 0) {
+            sys1(SYS_exit, lease_unprivileged(file));
+        }
+        int status = status_of(child);
+        check("leases: nobody may not lease root's file", status == 0, status);
+    }
+    sys1(SYS_unlink, file);
+}
+
+/* fallocate with FALLOC_FL_KEEP_SIZE succeeds and leaves the length; a
+   descriptor not open for writing is EBADF before an end past the largest
+   file is EFBIG; a mode bit Linux doesn't know is EOPNOTSUPP; mode 0
+   still grows the file (fallocate02, fallocate03). */
+static int keep_size_answers(const char *file) {
+    i64 rw = sys3(SYS_open, file, 01102, 0644);
+    i64 rd = sys3(SYS_open, file, 0, 0);
+    i64 far = 0x7ffffffffffff000;
+    u64 st[18];
+    i64 want[] = {0, 0, -EBADF, -EBADF, -EFBIG, -EOPNOTSUPP, 0, 8192};
+    i64 got[8];
+    got[0] = sys4(SYS_fallocate, rw, FALLOC_FL_KEEP_SIZE_, 0, 4096);
+    got[1] = sys2(SYS_fstat, rw, st) < 0 ? -1 : (i64)st[6];
+    got[2] = sys4(SYS_fallocate, rd, FALLOC_FL_KEEP_SIZE_, 0, 4096);
+    got[3] = sys4(SYS_fallocate, rd, FALLOC_FL_KEEP_SIZE_, far, 0x2000);
+    got[4] = sys4(SYS_fallocate, rw, FALLOC_FL_KEEP_SIZE_, far, 0x2000);
+    got[5] = sys4(SYS_fallocate, rw, 0x8000, 0, 4096);
+    got[6] = sys4(SYS_fallocate, rw, 0, 0, 8192);
+    got[7] = sys2(SYS_fstat, rw, st) < 0 ? -1 : (i64)st[6];
+    sys1(SYS_close, rd);
+    sys1(SYS_close, rw);
+    return first_wrong("fallocate", got, want, 8);
+}
+
+static void test_fallocate_keep_size(void) {
+    const char *file = "/tmp/c6-fallocate";
+    int wrong = keep_size_answers(file);
+    check("fallocate keep-size, descriptor and mode answers as on Linux", wrong == 0, wrong);
+    sys1(SYS_unlink, file);
+}
+
+/* chdir through a link makes the link's target the working directory:
+   getcwd names it, not the link (getcwd03). */
+static void test_chdir_through_link(void) {
+    const char *top = "/tmp/c6-cwd";
+    const char *real = "/tmp/c6-cwd/real";
+    const char *link = "/tmp/c6-cwd/link";
+    sys2(SYS_mkdir, top, 0755);
+    sys2(SYS_mkdir, real, 0755);
+    sys2(SYS_symlink, "real", link);
+    i64 back = sys3(SYS_open, ".", O_DIRECTORY_, 0);
+    i64 r = sys1(SYS_chdir, link);
+    char cwd[64];
+    i64 n = r == 0 ? sys2(SYS_getcwd, cwd, sizeof cwd) : r;
+    int same = n == 17;
+    for (int i = 0; same && i < 17; i++) {
+        same = cwd[i] == real[i];
+    }
+    check("chdir through a link: getcwd names its target", same, n);
+    sys1(SYS_fchdir, back);
+    sys1(SYS_close, back);
+    sys1(SYS_unlink, link);
+    sys1(SYS_rmdir, real);
+    sys1(SYS_rmdir, top);
+}
+
 static char slashes[4097];
 
 /* A path of slashes names `/` at every length below PATH_MAX; at PATH_MAX
@@ -4382,6 +4629,11 @@ int main(void) {
     test_iovec_checks();
     test_lock_arguments();
     test_exec_no_format();
+    test_creation_bits();
+    test_noatime();
+    test_leases();
+    test_fallocate_keep_size();
+    test_chdir_through_link();
     test_slash_paths();
     test_declined_copies();
     test_control_buffer();

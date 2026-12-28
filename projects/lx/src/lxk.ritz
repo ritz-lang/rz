@@ -62,6 +62,7 @@ import lib.fastclock { FastClock, KernelLock, Unlocked, read_without_waiting }
 import lib.ringroom { Poster }
 import lib.tscclock { Reading, TscClock }
 import lib.prot { ProtError, ProtMap, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE }
+import lib.lease { LeaseFile, NO_LEASE, lease_ask }
 import lib.reclock {
     LockFrom, LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range, open_owner,
 }
@@ -181,7 +182,7 @@ import lib.xattr {
     check_name, check_set_flags, check_value_size,
 }
 import lib.linux {
-    class_perm, creation_mode, dir_creation_mode,
+    class_perm, creation_mode, dir_creation_mode, setgid_needs_group,
     LINUX_STAT_BYTES, SYSINFO_BYTES, UNAME_BYTES, LinkError, StatClass,
     bytes_view, drop_dirent, join_path, path_ino, put_stat_device, put_stat_owner, stat_class,
     host_dirents,
@@ -1990,6 +1991,25 @@ fn record_created(n: i64, dir: DirInfo)
         Ok(_) => pass
         Err(_) => pass
 
+# The bits a file the task creates at g_path[0..n] with `mode` gets: the
+# umask's cut, less set-group-ID when the directory hands the file its
+# group and the task is neither in that group nor root. As in Linux's
+# vfs_prepare_mode, that is judged on the mode asked for, before the umask
+# (mode_strip_sgid, then mode_strip_umask). Where the directory can't be
+# read the bit goes too; the open fails there.
+fn created_mode(n: i64, mode: u64) -> u64
+    let bits: u64 = creation_mode(mode, g_tasks[g_cur].umask)
+    if not setgid_needs_group(mode)
+        return bits
+    let without: u64 = bits & ((S_ISGID as u64) ^ U64_MAX)
+    let dir: DirInfo = match parent_dir(n)
+        Ok(d) => d
+        Err(_) => return without
+    let creds: Creds = g_tasks[g_cur].creds
+    if (dir.perm & S_ISGID) == 0 or creds.privileged() or creds.in_group(dir.owner.gid)
+        return bits
+    without
+
 # The directory a guest path is in: its owner and permission bits.
 struct DirInfo
     owner: Owner
@@ -2505,6 +2525,7 @@ fn slot_is_dir(slot: i64) -> bool
 # until a later link of /proc/self/fd/N.
 const O_TMPFILE: u64 = 0x400000
 const O_PATH: u64 = 0x200000
+const O_NOATIME: u64 = 0x40000
 const O_APPEND: u64 = 0x400
 const O_DIRECTORY: u64 = 65536
 const O_NOFOLLOW: u64 = 0x20000
@@ -2527,7 +2548,8 @@ fn plain_flags(flags: u64) -> u64
 # O_NOFOLLOW refuses a final symlink: ENOTDIR with O_DIRECTORY, else
 # ELOOP, unless O_PATH asks for the link itself. O_CREAT with O_EXCL is
 # left to the host's open, which answers EEXIST for any name that is
-# taken, a symlink included.
+# taken, a symlink included. O_NOATIME on a file that is there is EPERM
+# after the permission check, unless the task owns it or is root.
 fn adjusted_flags(n: i64, host: @PathBuf, flags: u64) -> Result<u64, i64>
     if (flags & O_CREAT) != 0 and (flags & O_EXCL) != 0
         return Ok(plain_flags(flags))
@@ -2536,7 +2558,7 @@ fn adjusted_flags(n: i64, host: @PathBuf, flags: u64) -> Result<u64, i64>
     let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
     if got < 0
         return Ok(plain_flags(flags))
-    match g_stat.kind
+    let kept: u64 = match g_stat.kind
         FileKind.Dir =>
             if (flags & (O_WRONLY | O_RDWR | O_CREAT)) != 0
                 return Err(EISDIR)
@@ -2545,22 +2567,27 @@ fn adjusted_flags(n: i64, host: @PathBuf, flags: u64) -> Result<u64, i64>
             var keep: u64 = O_DIRECTORY
             if (flags & O_CLOEXEC) != 0
                 keep = keep | O_CLOEXEC
-            Ok(keep)
+            keep
         FileKind.File =>
             if (flags & O_DIRECTORY) != 0
                 return Err(ENOTDIR)
             let allowed: bool = file_allows(n, g_stat.perm, Target.File, open_wants(flags))
             if (flags & O_PATH) == 0 and not allowed
                 return Err(EACCES)
-            Ok(plain_flags(flags))
+            plain_flags(flags)
         FileKind.None | FileKind.Console | FileKind.Pipe | FileKind.Pty | FileKind.Null =>
             if (flags & O_DIRECTORY) != 0
                 return Err(ENOTDIR)
-            Ok(plain_flags(flags))
+            plain_flags(flags)
         FileKind.Symlink =>
             if (flags & O_DIRECTORY) != 0
                 return Err(ENOTDIR)
-            Ok(plain_flags(flags))
+            plain_flags(flags)
+    if (flags & (O_NOATIME | O_PATH)) == O_NOATIME
+        let refused: i64 = may_chmod(n, true)
+        if refused < 0
+            return Err(refused)
+    Ok(kept)
 
 # Whether the task may `want` the file at g_path[0..n], past a final link,
 # whose permission bits are `perm`.
@@ -2644,7 +2671,7 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     let flag_n: i64 = match fits_i64(use)
         Some(v) => v
         None => return EINVAL
-    let mode_n: i64 = creation_mode(mode, g_tasks[g_cur].umask) as i64
+    let mode_n: i64 = created_mode(n, mode) as i64
     let got: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, flag_n, mode_n)
     if got == EEXIST
         g_shm.learn(bytes_view(@g_path, n))
@@ -5269,7 +5296,8 @@ fn linux_getcwd(va: u64, size: u64) -> i64
         return copied
     need
 
-# Make the guest directory g_path[0..n] the task's working directory.
+# Make the guest directory g_path[0..n] the task's working directory, by
+# its one name: reached through a link, getcwd names where the link leads.
 # ENOTDIR when it names anything else, EACCES when the task may not search
 # it.
 fn enter_dir(n: i64) -> i64
@@ -5285,7 +5313,11 @@ fn enter_dir(n: i64) -> i64
         FileKind.Pty | FileKind.Symlink | FileKind.Null => return ENOTDIR
     if not file_allows(n, g_stat.perm, Target.Directory, X_OK)
         return EACCES
-    match g_tasks[g_cur].cwd.set(bytes_view(@g_path, n))
+    var links = HostLinks {}
+    let one: PathBuf = match resolved_path(@&links, bytes_view(@g_path, n), FinalLink.Follow)
+        Ok(p) => p
+        Err(_) => return ENAMETOOLONG
+    match g_tasks[g_cur].cwd.set(one.view())
         Ok(_) => 0
         Err(_) => ENAMETOOLONG
 
@@ -5484,7 +5516,33 @@ fn fd_fcntl(slot: i64, cmd: u64, arg: u64) -> i64
         return record_lock(slot, cmd, arg, self_tgid())
     if cmd == F_OFD_GETLK or cmd == F_OFD_SETLK or cmd == F_OFD_SETLKW
         return record_lock(slot, cmd - OFD_FORM, arg, open_owner(g_fds.host_of(slot)))
+    if cmd == F_SETLEASE
+        return set_lease(slot, arg)
+    if cmd == F_GETLEASE
+        return NO_LEASE
     EINVAL
+
+const F_SETLEASE: u64 = 1024
+const F_GETLEASE: u64 = 1025
+
+# F_SETLEASE on the descriptor in `slot`: refused, as lib.lease says.
+fn set_lease(slot: i64, arg: u64) -> i64
+    match lease_ask(arg)
+        Some(ask) => lease_file(slot).refuse(ask).errno()
+        None => EINVAL
+
+# What a lease on the descriptor in `slot` depends on. Only a host file
+# can be regular; the task owns any other descriptor it holds. A file with
+# no path left is the default owner's.
+fn lease_file(slot: i64) -> LeaseFile
+    if g_fds.kind_of(slot) != FdKind.Host
+        return LeaseFile { owned: true, regular: false, writable: false }
+    let got: i64 = hypercall(NATIVE_FSTAT, g_fds.host_of(slot), @g_stat as i64, 0, 0)
+    let regular: bool = got >= 0 and g_stat.kind == FileKind.File
+    let n: i64 = path_of_fd(slot, @g_path)
+    let owner: Owner = if n < 0 then g_default_owner else owner_of(owner_key_at(n, true))
+    let owned: bool = g_tasks[g_cur].creds.may_chmod(owner)
+    LeaseFile { owned: owned, regular: regular, writable: g_fds.may_write(slot) }
 
 const F_GETLK: u64 = 5
 const F_SETLK: u64 = 6
@@ -8469,31 +8527,62 @@ fn truncate_host(host: i64, length: i64) -> i64
             Err(e) => return e
     hypercall(NATIVE_FTRUNCATE, host, length, 0, 0)
 
-# fallocate: a file at least `off + len` long. The host gives its blocks as
-# they are written, so there is nothing to keep free for it, and the modes
-# that keep the length, punch or move are EOPNOTSUPP.
+# fallocate: a file at least `off + len` long, or with FALLOC_FL_KEEP_SIZE
+# its length unchanged. The host gives its blocks as they are written, so
+# there is nothing to keep free for it, and keep-size has nothing to do.
+# The modes that punch, collapse, zero, insert or unshare are EOPNOTSUPP.
+# The checks run in vfs_fallocate's order: the range, the mode, an open
+# for writing, the file's type, then the end past the largest file.
 fn linux_fallocate(fd: u64, mode: u64, off: u64, len: u64) -> i64
     let slot: i64 = fd_slot(fd)
     if not fd_open(fd)
         return EBADF
     if (off as i64) < 0 or (len as i64) <= 0
         return EINVAL
-    if mode != 0
-        return EOPNOTSUPP
+    let how: Fallocate = match fallocate_mode(mode)
+        Some(h) => h
+        None => return EOPNOTSUPP
     let end: u64 = off + len
-    if end > I64_MAX as u64
-        return EFBIG
     match g_fds.kind_of(slot)
-        FdKind.Host => if g_fds.may_write(slot) then grow_file(g_fds.host_of(slot), end) else EBADF
+        FdKind.Host =>
+            if not g_fds.may_write(slot)
+                return EBADF
+            if end > I64_MAX as u64
+                return EFBIG
+            match how
+                Grow => grow_file(g_fds.host_of(slot), end)
+                KeepSize => 0
         FdKind.Object =>
             match object_id(fd)
-                Ok(id) =>
-                    match memory_file(id)
-                        Some(file) => if file.size >= end then 0 else truncate_memory(id, end)
-                        None => ENODEV
+                Ok(id) => fallocate_memory(id, end, how)
                 Err(e) => e
         FdKind.Pipe => ESPIPE
         FdKind.Empty | FdKind.Stdio | FdKind.Synth | FdKind.Socket | FdKind.Epoll => ENODEV
+
+# What a fallocate mode lx takes does.
+enum Fallocate
+    Grow                        # mode 0: the file at least the range's end long
+    KeepSize                    # FALLOC_FL_KEEP_SIZE: nothing to reserve
+
+const FALLOC_FL_KEEP_SIZE: u64 = 1
+
+# The fallocate `mode` asks for; None for one that punches, collapses,
+# zeroes, inserts, unshares or is unknown.
+fn fallocate_mode(mode: u64) -> Option<Fallocate>
+    if mode == 0
+        return Some(Fallocate.Grow)
+    if mode == FALLOC_FL_KEEP_SIZE then Some(Fallocate.KeepSize) else None
+
+# fallocate of the memory file `id` (memfd, shm) to `end`.
+fn fallocate_memory(id: i64, end: u64, how: Fallocate) -> i64
+    let file: MemoryFile = match memory_file(id)
+        Some(f) => f
+        None => return ENODEV
+    if end > I64_MAX as u64
+        return EFBIG
+    match how
+        Grow => if file.size >= end then 0 else truncate_memory(id, end)
+        KeepSize => 0
 
 # Make host file `host` at least `size` long; a call that must wait for its
 # turn at the file runs again.
