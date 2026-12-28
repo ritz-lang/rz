@@ -188,9 +188,27 @@ This replaces "only the BSP waits":
 
 The deadlock argument: handlers never wait, and every waiting CPU keeps
 running handlers, so every request is answered in bounded time, whatever
-cycle the waiters form. The host model in test_smp_proto.ritz is extended
-with N waiting CPUs that send requests to each other, and must pass every
-interleaving before any kernel code relies on the rule.
+cycle the waiters form.
+
+The host model (`test_smp_proto.ritz`, `case_wait`) checks this under
+every interleaving before any kernel code relies on it. Two CPUs wait on
+each other, three wait in a ring, and three each wait on both others. Each
+handler takes a leaf lock for its edit. Every run ends with each wait over
+and no request left unanswered. Each part of the rule has a mutation that
+turns it red (a final state with a CPU still waiting):
+
+- **A wait that sets owner requests aside for later**, as
+  `mbox_kept_request` does today. This is sound while only one CPU waits,
+  and for two CPUs that ask each other only for flushes, which every wait
+  already answers. Two CPUs that ask each other for owner edits deadlock.
+- **A wait that answers nothing** deadlocks even on flushes.
+- **A lock held across the wait** deadlocks with one waiter, because the
+  CPU that must answer spins on it.
+- **A handler that waits** deadlocks two mutual waiters.
+
+In the kernel the rule is one wait primitive (SMP_USER.md section 2, "No
+deadlock"). Every reply wait goes through it, and it replaces the guards
+that keep a wait, or the request that starts one, on the BSP.
 
 Mailbox sizing changes with it, and has: the MAX_PROCS+2 bound is replaced
 by credit. Each sender holds at most `MBOX_CREDIT` (8) messages in any one

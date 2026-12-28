@@ -6,7 +6,9 @@
 # exercise the real code. Each virtual CPU runs a short op list that
 # transcribes the kernel's steps, and the checker explores every
 # interleaving of CPU steps and store-buffer drains by depth-first search,
-# with a visited set, so it ends.
+# with a visited set, so it ends. Ops that touch only their own CPU's
+# registers and pc run at once after the step before them (run_local): they
+# commute with everything the other CPUs do.
 #
 # The TSO rules the model implements:
 # - Every CPU has a FIFO store buffer. A plain store goes into it.
@@ -53,6 +55,14 @@
 # - CPU idle: idle.announce (IF=0, `xchg pc_idle, 1`), idle.recheck (a
 #   RUNNING process on this CPU or a non-empty mailbox: pc_idle = 0 and run
 #   it), idle.sleep (`sti; hlt`; on wake pc_idle = 0 and loop).
+# - The cross-CPU wait rule (SMP_SCALE.md 4.4): wait.post (a request to
+#   another CPU, a locked op), then the wait loop: wait.answer (take the
+#   answers that came), wait.serve (take each request addressed to this CPU
+#   and run its handler), wait.pause (the `cpu_pause` spin, until the mailbox
+#   holds something), and wait.done once every answer is in. The handler:
+#   serve.lock (a leaf lock), serve.edit, serve.unlock, serve.answer. It
+#   never waits. Under a Keep mutation the wait sets a request aside
+#   (wait.keep) and answers it after (wait.kept), as `mbox_kept_request` does.
 # - Lesser-class pick (proc/table.ritz announce_best): pick.announce (`xchg`
 #   the rank to beat), pick.recheck (a process of a better class on this CPU
 #   RUNNING: announce that class and run it), else run the lesser one in user
@@ -86,8 +96,9 @@ const BLOCKED: i64 = 2
 const SEEN: i64 = 0         # the seq the sleeper last saw (ShmWait's `seen`)
 
 # ---------------------------------------------------------------------------
-# A state is 68 bytes: memory, then each CPU's pc, flags, registers and
-# store buffer, then the "a check failed" flag, then the moves case's words.
+# A state is 90 bytes: memory, then each CPU's pc, flags, registers and
+# store buffer, then the "a check failed" flag, then the moves case's words,
+# then the wait-rule case's.
 # Every value fits a byte.
 
 const NCPU: i64 = 3
@@ -107,10 +118,19 @@ const ON0: i64 = 62         # the moved processes' `on` words: 1 once on CPU 0
 const ON1: i64 = 63
 const ON2: i64 = 64
 const WAKE: i64 = 65        # CPU 1's wake bit in CPU 0's mailbox
-const SW: i64 = 68
+
+# The wait-rule case's words. CPU i's mailbox is MB_W words at WMB + i * MB_W:
+# word j holds CPU j's request to i (its kind, 0 for none), word NCPU + j
+# CPU j's answer to i's request to it. A request kind is one word, so one
+# request per pair, and the ring's own protocol is case_mailbox's.
+const WMB: i64 = 68
+const MB_W: i64 = 6         # 2 * NCPU
+const LOCK: i64 = 86        # a leaf lock the request handlers take
+const FIN0: i64 = 87        # FIN0 + i: 1 once CPU i's own wait ended
+const SW: i64 = 90
 
 struct St
-    w: [68]u8
+    w: [90]u8
 
 const NOREG: i64 = -1
 
@@ -143,11 +163,13 @@ enum K
     StiHlt
     Hlt
     Record
+    AwaitAny
 
 # One op. `step` is the kernel step it transcribes. Load/Xchg/Cas/Xadd put
 # their result in reg[r] (Cas: 1 if it swapped). Cas swaps `v` in if memory
-# holds `e`. Await blocks until the word at `a` is `e`. Beq/Bne compare
-# reg[r] with `e`. Kick targets CPU v.imm. Record checks one taken message.
+# holds `e`. Await blocks until the word at `a` is `e`; AwaitAny until one of
+# the v.imm words from `a` is nonzero. Beq/Bne compare reg[r] with `e`. Kick
+# targets CPU v.imm. Record checks one taken message.
 struct Op
     kind: K
     step: StrView
@@ -170,6 +192,10 @@ enum Mut
     PickAnnounceStore      # plain store for pick.announce
     NoCoalesce              # a post per move, no move.claim
     ClearAfterPick          # wake.clear after the pick instead of before it
+    KeepOwnerRequests       # a wait answers flushes only and keeps the rest for after it
+    KeepAllRequests         # a wait answers nothing and keeps every request for after it
+    LockWhileWaiting        # a wait holds the leaf lock the handlers take
+    HandlerWaits            # a handler waits for its own CPU's wait to end
 
 enum Verdict
     Holds
@@ -186,13 +212,14 @@ struct Run
 # ---------------------------------------------------------------------------
 # The programs.
 
-const MAXOPS: i64 = 40
-var g_prog: [120]Op         # NCPU * MAXOPS
+const MAXOPS: i64 = 80
+var g_prog: [240]Op         # NCPU * MAXOPS
 var g_nops: [3]i64
 var g_cur: i64              # the CPU being written
 var g_init: St
 var g_want_mask: i64        # the consumer's mask at the end, or 0: no consumer
 var g_never_full: bool      # a producer waiting in post.wait_free is a failure
+var g_wait_rule: bool       # the end is every wait ended and every request answered
 
 fn at(base: i64) -> Addr
     Addr { base: base, ix: NOREG }
@@ -261,6 +288,9 @@ fn o_addi(step: StrView, r: i64, k: i64) -> i64
 
 fn o_kick(step: StrView, cpu: i64) -> i64
     emit(K.Kick, step, 0, at(0), imm(cpu), imm(0), 0)
+
+fn o_await_any(step: StrView, a: Addr, words: i64) -> i64
+    emit(K.AwaitAny, step, 0, a, imm(words), imm(0), 0)
 
 fn o_flag(kind: K, step: StrView) -> i64
     emit(kind, step, 0, at(0), imm(0), imm(0), 0)
@@ -420,6 +450,105 @@ fn mover_owner_prog(m: Mut)
     o_jmp("idle.sleep", top)
     patch(all, here())
 
+# A cross-CPU wait (SMP_SCALE.md 4.4). A request's kind: a flush
+# (KERNEL_INVLPG, which every wait answers today) or an owner's edit (UNMAP,
+# OBJECT, CAP_INSERT, a revoke, a steal), which a wait today sets aside.
+const KIND_FLUSH: i64 = 1
+const KIND_OWNER: i64 = 2
+const WAIT_OVER: i64 = 9    # reg 1 once the CPU's own wait ended
+
+# One request a waiter sends: to `cpu`, of `kind`.
+struct Ask
+    cpu: i64
+    kind: i64
+
+fn req(to: i64, from: i64) -> Addr
+    at(WMB + to * MB_W + from)
+
+fn answer(to: i64, from: i64) -> Addr
+    at(WMB + to * MB_W + NCPU + from)
+
+# The register that holds a request from `from` kept for after the wait.
+fn kept_reg(me: i64, from: i64) -> i64
+    let lower: i64 = if me == 0 then 1 else 0
+    if from == lower then 2 else 3
+
+# The leaf lock: wait for it free, then take it with a CAS. Scratch: r0.
+fn lock_prog(step: StrView)
+    let top: i64 = o_await(step, at(LOCK), imm(0))
+    o_cas(step, 0, at(LOCK), imm(0), imm(1))
+    o_beq(step, 0, imm(0), top)
+
+# A handler answering `from`'s request: a leaf lock held for the edit alone,
+# then the answer. It never waits for another CPU.
+fn answer_prog(m: Mut, me: i64, from: i64)
+    if m == Mut.HandlerWaits
+        o_await("serve.wait", at(FIN0 + me), imm(1))
+    lock_prog("serve.lock")
+    o_nop("serve.edit")
+    o_xchg("serve.unlock", 0, at(LOCK), imm(0))
+    o_xadd("serve.answer", 0, answer(from, me), imm(1))
+
+# The request from `from` just taken, its kind in r0: answered at once, or
+# under a Keep mutation set aside in its kept register while the wait lasts.
+fn serve_prog(m: Mut, me: i64, from: i64)
+    if m == Mut.KeepOwnerRequests or m == Mut.KeepAllRequests
+        let over: i64 = o_beq("wait.keep", 1, imm(WAIT_OVER), 0)
+        var flush: i64 = -1
+        if m == Mut.KeepOwnerRequests
+            flush = o_beq("wait.keep", 0, imm(KIND_FLUSH), 0)
+        o_addi("wait.keep", kept_reg(me, from), 1)
+        let kept: i64 = o_jmp("wait.keep", 0)
+        patch(over, here())
+        if flush >= 0
+            patch(flush, here())
+        answer_prog(m, me, from)
+        patch(kept, here())
+    else
+        answer_prog(m, me, from)
+
+# CPU `me` (the one being written) posts `asks`, then waits for their answers
+# in the one loop the rule allows: each turn takes the answers that came,
+# serves every request addressed to it and pauses until its mailbox holds
+# something. A `cpu_pause` spin is fair, so it is modelled as that pause, and
+# a final state with a CPU still waiting is a deadlock. Once its wait ends the
+# same loop is the CPU's safe point, which serves requests for good.
+# Answers counted: r1; scratch r0; kept requests r2, r3.
+fn waiter_prog(m: Mut, asks: [Ask])
+    let me: i64 = g_cur
+    if m == Mut.LockWhileWaiting
+        lock_prog("wait.lock")
+    for a in asks
+        o_xadd("wait.post", 0, req(a.cpu, me), imm(a.kind))
+    let top: i64 = o_beq("wait.answer", 1, imm(WAIT_OVER), 0)
+    for a in asks
+        o_xchg("wait.answer", 0, answer(me, a.cpu), imm(0))
+        let none: i64 = o_beq("wait.answer", 0, imm(0), 0)
+        o_addi("wait.answer", 1, 1)
+        patch(none, here())
+    let more: i64 = o_bne("wait.answer", 1, imm(asks.len), 0)
+    o_xchg("wait.done", 0, at(FIN0 + me), imm(1))
+    o_addi("wait.done", 1, WAIT_OVER - asks.len)
+    if m == Mut.LockWhileWaiting
+        o_xchg("wait.unlock", 0, at(LOCK), imm(0))
+    for from in 0..NCPU
+        if from != me
+            let r: i64 = kept_reg(me, from)
+            let none: i64 = o_beq("wait.kept", r, imm(0), 0)
+            o_addi("wait.kept", r, -1)
+            answer_prog(m, me, from)
+            patch(none, here())
+    patch(top, here())
+    patch(more, here())
+    for from in 0..NCPU
+        if from != me
+            o_xchg("wait.serve", 0, req(me, from), imm(0))
+            let none: i64 = o_beq("wait.serve", 0, imm(0), 0)
+            serve_prog(m, me, from)
+            patch(none, here())
+    o_await_any("wait.pause", at(WMB + me * MB_W), MB_W)
+    o_jmp("wait.pause", top)
+
 # ---------------------------------------------------------------------------
 # The machine.
 
@@ -497,6 +626,12 @@ fn kick_pending(s: *St, c: i64) -> bool
 fn if_on(s: *St, c: i64) -> bool
     get(s, cf(c, F_IF)) != 0
 
+fn any_set(s: *St, c: i64, a: i64, words: i64) -> bool
+    for k in 0..words
+        if load(s, c, a + k) != 0
+            return true
+    false
+
 fn can_step(s: *St, c: i64) -> bool
     if done(s, c)
         return false
@@ -508,6 +643,7 @@ fn can_step(s: *St, c: i64) -> bool
     match o.kind
         K.Store => get(s, cf(c, F_BUFN)) < NBUF
         K.Await => load(s, c, addr(s, c, o.a)) == val(s, c, o.e)
+        K.AwaitAny => any_set(s, c, addr(s, c, o.a), o.v.imm)
         _ => true
 
 # The consumer took body {b0, b1}: a whole message, not taken before, after
@@ -565,6 +701,7 @@ fn step(s: *St, c: i64)
             set_rg(s, c, o.r, old)
         K.Fence => flush(s, c)
         K.Await => next = pc + 1
+        K.AwaitAny => next = pc + 1
         K.Beq =>
             if rg(s, c, o.r) == val(s, c, o.e)
                 next = o.target
@@ -588,13 +725,49 @@ fn step(s: *St, c: i64)
             next = pc
         K.Record => record(s, c, rg(s, c, o.r), rg(s, c, o.v.reg))
     put(s, cf(c, F_PC), next)
+    run_local(s, c)
+
+# An op that reads and writes only its own CPU's registers and pc.
+fn is_local(k: K) -> bool
+    match k
+        K.Nop => true
+        K.Beq => true
+        K.Bne => true
+        K.Jmp => true
+        K.Addi => true
+        _ => false
+
+# Run CPU c's local ops at once. They commute with every other CPU's steps,
+# drains and kicks (a pending kick is taken just as well before the next
+# shared op), so leaving them out of the interleaving loses no outcome.
+fn run_local(s: *St, c: i64)
+    var budget: i64 = MAXOPS
+    while budget > 0 and not done(s, c)
+        let pc: i64 = get(s, cf(c, F_PC))
+        let o: Op = op_at(c, pc)
+        if not is_local(o.kind)
+            return
+        var next: i64 = pc + 1
+        match o.kind
+            K.Beq =>
+                if rg(s, c, o.r) == val(s, c, o.e)
+                    next = o.target
+            K.Bne =>
+                if rg(s, c, o.r) != val(s, c, o.e)
+                    next = o.target
+            K.Jmp => next = o.target
+            K.Addi => set_rg(s, c, o.r, rg(s, c, o.r) + o.v.imm)
+            _ => pass
+        put(s, cf(c, F_PC), next)
+        budget -= 1
 
 # ---------------------------------------------------------------------------
 # The search.
 
-const TAB: i64 = 65536      # visited-set slots (a power of two; the largest case visits ~7600)
-var g_tab: [65536]St
-var g_used: [65536]bool
+# Visited-set slots, a power of two. The largest case, Shape.All, visits ~190000.
+const TAB: i64 = 524288
+var g_tab: [524288]St
+var g_used: [524288]bool
 var g_states: i64
 var g_verdict: Verdict
 
@@ -649,6 +822,8 @@ fn state_ok(s: *St) -> Verdict
 
 # A final state (no step and no drain left): every CPU ran to its end.
 fn final_ok(s: *St) -> Verdict
+    if g_wait_rule
+        return wait_rule_final_ok(s)
     var c: i64 = 0
     while c < NCPU
         if not done(s, c)
@@ -656,6 +831,22 @@ fn final_ok(s: *St) -> Verdict
         c += 1
     if g_want_mask != 0 and rg(s, 0, 3) != g_want_mask
         return Verdict.Lost
+    Verdict.Holds
+
+# The wait-rule case's end: every CPU sits in its safe point with its own
+# wait ended, and no request is left in a mailbox or kept in a register.
+fn wait_rule_final_ok(s: *St) -> Verdict
+    for c in 0..NCPU
+        if g_nops[c] > 0
+            if get(s, FIN0 + c) != 1
+                return Verdict.Stuck
+            if rg(s, c, 2) != 0 or rg(s, c, 3) != 0
+                return Verdict.Lost
+    for k in 0..NCPU * MB_W
+        if get(s, WMB + k) != 0
+            return Verdict.Lost
+    if get(s, LOCK) != 0
+        return Verdict.Stuck
     Verdict.Holds
 
 fn explore(s: *St)
@@ -704,6 +895,7 @@ fn machine_reset()
         k += 1
     g_want_mask = 0
     g_never_full = false
+    g_wait_rule = false
 
 fn on_cpu(c: i64)
     g_cur = c
@@ -802,6 +994,48 @@ fn case_moves(m: Mut) -> Run
     move_prog(m, ON2)
     check()
 
+# Who asks whom in a wait-rule case.
+enum Shape
+    Lone        # CPU 0 waits on CPUs 1 and 2, which only serve: only-the-BSP-waits
+    Pair        # CPUs 0 and 1 wait on each other
+    Ring        # CPU 0 waits on 1, 1 on 2, 2 on 0
+    All         # every CPU waits on both others
+
+# The rule of SMP_SCALE.md 4.4: waiters that ask each other, every request of
+# `kind`, under every interleaving.
+fn case_wait(m: Mut, shape: Shape, kind: i64) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, RUNNING)
+    g_wait_rule = true
+    match shape
+        Shape.Lone =>
+            on_cpu(0)
+            waiter_prog(m, [Ask { cpu: 1, kind: kind }, Ask { cpu: 2, kind: kind }])
+            on_cpu(1)
+            waiter_prog(m, [])
+            on_cpu(2)
+            waiter_prog(m, [])
+        Shape.Pair =>
+            on_cpu(0)
+            waiter_prog(m, [Ask { cpu: 1, kind: kind }])
+            on_cpu(1)
+            waiter_prog(m, [Ask { cpu: 0, kind: kind }])
+        Shape.Ring =>
+            on_cpu(0)
+            waiter_prog(m, [Ask { cpu: 1, kind: kind }])
+            on_cpu(1)
+            waiter_prog(m, [Ask { cpu: 2, kind: kind }])
+            on_cpu(2)
+            waiter_prog(m, [Ask { cpu: 0, kind: kind }])
+        Shape.All =>
+            on_cpu(0)
+            waiter_prog(m, [Ask { cpu: 1, kind: kind }, Ask { cpu: 2, kind: kind }])
+            on_cpu(1)
+            waiter_prog(m, [Ask { cpu: 2, kind: kind }, Ask { cpu: 0, kind: kind }])
+            on_cpu(2)
+            waiter_prog(m, [Ask { cpu: 0, kind: kind }, Ask { cpu: 1, kind: kind }])
+    check()
+
 fn holds(r: Run) -> bool
     r.states > 0 and r.verdict == Verdict.Holds
 
@@ -849,6 +1083,27 @@ fn test_mailbox_whole_fifo_exactly_once() -> i32
 [[test]]
 fn test_moves_from_one_cpu_never_fill_the_ring() -> i32
     assert holds(case_moves(Mut.Clean))
+    0
+
+[[test]]
+fn test_wait_rule_two_cpus_waiting_on_each_other_both_finish() -> i32
+    assert holds(case_wait(Mut.Clean, Shape.Pair, KIND_OWNER)), "owner edits"
+    assert holds(case_wait(Mut.Clean, Shape.Pair, KIND_FLUSH)), "flushes"
+    0
+
+[[test]]
+fn test_wait_rule_a_ring_of_three_waiters_finishes() -> i32
+    assert holds(case_wait(Mut.Clean, Shape.Ring, KIND_OWNER))
+    0
+
+[[test]]
+fn test_wait_rule_three_cpus_each_waiting_on_both_others_finish() -> i32
+    assert holds(case_wait(Mut.Clean, Shape.All, KIND_OWNER))
+    0
+
+[[test]]
+fn test_wait_rule_a_lone_waiter_finishes() -> i32
+    assert holds(case_wait(Mut.Clean, Shape.Lone, KIND_OWNER))
     0
 
 # ---------------------------------------------------------------------------
@@ -956,4 +1211,37 @@ fn test_mut_post_per_move_fills_the_ring() -> i32
 [[test]]
 fn test_mut_wake_clear_after_pick_is_caught() -> i32
     assert red(case_moves(Mut.ClearAfterPick), Verdict.Stuck)
+    0
+
+# A wait that keeps owner requests for after it, as mbox_kept_request does:
+# sound while only one CPU waits, and for mutual flushes; two CPUs that wait
+# on each other's owner edits each keep the other's request for good.
+[[test]]
+fn test_mut_keep_owner_requests_deadlocks_mutual_waiters() -> i32
+    assert holds(case_wait(Mut.KeepOwnerRequests, Shape.Lone, KIND_OWNER)), "only the BSP waits"
+    assert holds(case_wait(Mut.KeepOwnerRequests, Shape.Pair, KIND_FLUSH)), "mutual flushes"
+    assert red(case_wait(Mut.KeepOwnerRequests, Shape.Pair, KIND_OWNER), Verdict.Stuck), "pair"
+    assert red(case_wait(Mut.KeepOwnerRequests, Shape.Ring, KIND_OWNER), Verdict.Stuck), "ring"
+    0
+
+# A wait that serves nothing deadlocks even on flushes.
+[[test]]
+fn test_mut_keep_all_requests_deadlocks_mutual_waiters() -> i32
+    assert holds(case_wait(Mut.KeepAllRequests, Shape.Lone, KIND_FLUSH)), "only the BSP waits"
+    assert red(case_wait(Mut.KeepAllRequests, Shape.Pair, KIND_FLUSH), Verdict.Stuck)
+    0
+
+# A lock held across the wait: the CPU that must answer spins on it, even
+# with one waiter.
+[[test]]
+fn test_mut_lock_held_while_waiting_is_caught() -> i32
+    assert red(case_wait(Mut.LockWhileWaiting, Shape.Lone, KIND_OWNER), Verdict.Stuck)
+    0
+
+# A handler that waits: each of two mutual waiters serves the other's
+# request and blocks in the handler until its own wait ends.
+[[test]]
+fn test_mut_handler_that_waits_is_caught() -> i32
+    assert holds(case_wait(Mut.HandlerWaits, Shape.Lone, KIND_OWNER)), "nobody waits on the waiter"
+    assert red(case_wait(Mut.HandlerWaits, Shape.Pair, KIND_OWNER), Verdict.Stuck)
     0
