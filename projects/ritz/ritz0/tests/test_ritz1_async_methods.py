@@ -2058,6 +2058,46 @@ DROP_ROWS = {
         "async fn go() -> i32\n    var p = makes(1)\n    let b: Loud = Loud { id: 2 }\n"
         "    let a: Loud = await p\n    note(8)\n    a.id\n",
         "    let r: i32 = await go()\n", 812),
+    # An array of move-only elements is a slot: dropped where its block ends, in index order.
+    "array_slot_dropped_where_its_block_ends": (
+        "async fn go() -> i32\n    if g_n >= 0\n        let xs: [2]Loud = [Loud { id: 1 }, Loud { id: 2 }]\n"
+        "        let t: i32 = await tick()\n        note(8)\n    note(7)\n    0\n",
+        "    let r: i32 = await go()\n", 8127),
+    "array_slot_moved_whole": (
+        "fn eat2(xs: [2]Loud) -> i32\n    note(5)\n    xs[0].id + xs[1].id\n\n"
+        "async fn go() -> i32\n    let xs: [2]Loud = [Loud { id: 1 }, Loud { id: 2 }]\n"
+        "    let t: i32 = await tick()\n    note(8)\n    let r: i32 = eat2(xs)\n    note(7)\n    r\n",
+        "    let r: i32 = await go()\n", 85127),
+    "array_slot_stored_over": (
+        "async fn go() -> i32\n    var xs: [2]Loud = [Loud { id: 1 }, Loud { id: 2 }]\n"
+        "    let t: i32 = await tick()\n    xs = [Loud { id: 3 }, Loud { id: 4 }]\n    note(8)\n    xs[1].id\n",
+        "    let r: i32 = await go()\n", 12834),
+    "arm_keeps_an_array_of_move_only_elements": (
+        "enum Got\n    Many([2]Loud)\n    Nothing\n\n"
+        "async fn go() -> i32\n    let g: Got = Got.Many([Loud { id: 1 }, Loud { id: 2 }])\n    match g\n"
+        "        Many(xs) =>\n            let t: i32 = await tick()\n            note(8)\n        Nothing => pass\n"
+        "    note(7)\n    0\n",
+        "    let r: i32 = await go()\n", 8127),
+    "result_array_of_move_only_elements": (
+        "async fn two() -> [2]Loud\n    let t: i32 = await tick()\n    [Loud { id: 1 }, Loud { id: 2 }]\n\n"
+        "async fn go() -> i32\n    let xs: [2]Loud = await two()\n    note(8)\n    xs[0].id\n",
+        "    let r: i32 = await go()\n", 812),
+    "arm_moves_an_array_of_move_only_elements_on": (
+        "fn eat2(xs: [2]Loud) -> i32\n    note(5)\n    xs[0].id + xs[1].id\n\n"
+        "enum Got\n    Many([2]Loud)\n    Nothing\n\n"
+        "async fn go() -> i32\n    let g: Got = Got.Many([Loud { id: 1 }, Loud { id: 2 }])\n    var r: i32 = 0\n"
+        "    match g\n        Many(xs) =>\n            let t: i32 = await tick()\n            r = eat2(xs)\n"
+        "            note(8)\n        Nothing => pass\n    note(7)\n    r\n",
+        "    let r: i32 = await go()\n", 51287),
+    "param_array_of_move_only_elements": (
+        "async fn keep(xs: [2]Loud) -> i32\n    let t: i32 = await tick()\n    note(8)\n    xs[1].id\n\n"
+        "async fn go() -> i32\n    let r: i32 = await keep([Loud { id: 1 }, Loud { id: 2 }])\n    note(7)\n    r\n",
+        "    let r: i32 = await go()\n", 8127),
+    "param_array_of_move_only_elements_no_await": (
+        "async fn keep(xs: [2]Loud) -> i32\n    note(8)\n    xs[1].id\n\n"
+        "async fn go() -> i32\n    let t: i32 = await tick()\n"
+        "    let r: i32 = await keep([Loud { id: 1 }, Loud { id: 2 }])\n    note(7)\n    r\n",
+        "    let r: i32 = await go()\n", 8127),
 }
 
 
@@ -2170,11 +2210,22 @@ MOVE_REFUSALS = {
         "async fn go() -> i32\n    let a: Loud = Loud { id: 1 }\n    let t: i32 = await tick()\n"
         "    await src(a)\n",
         "`a` is moved into a poll source, which is called again at each poll", "a)"),
-    # No slot holds an array yet: refused, not dropped late with the future.
-    "array_of_move_only_elements": (
-        "async fn go() -> i32\n    if g_n >= 0\n        let xs: [2]Loud = [Loud { id: 1 }, Loud { id: 2 }]\n"
-        "        let t: i32 = await tick()\n        note(8)\n    note(7)\n    0\n",
-        "ritz1 can't yet keep `xs`, an array of move-only elements, across an `await`", "let xs"),
+    # An arm's binding of an array of move-only elements owns them: moved once.
+    "arm_binding_array_moved_twice": (
+        "fn eat2(xs: [2]Loud) -> i32\n    xs[0].id\n\n"
+        "enum Got\n    Many([2]Loud)\n    Nothing\n\n"
+        "async fn go() -> i32\n    let t: i32 = await tick()\n    let g: Got = Got.Many([Loud { id: 1 }, Loud { id: 2 }])\n"
+        "    match g\n        Many(xs) =>\n            let a: i32 = eat2(xs)\n            eat2(xs) + a\n"
+        "        Nothing => 0\n",
+        "use of moved value: `xs` (moved at ", "xs) + a"),
+    "option_array_binding_moved_twice": (
+        "import ritzlib.option { Option }\n\n"
+        "fn eat2(xs: [2]Loud) -> i32\n    xs[0].id\n\n"
+        "fn some2() -> Option<[2]Loud>\n    Some([Loud { id: 1 }, Loud { id: 2 }])\n\n"
+        "async fn go() -> i32\n    let t: i32 = await tick()\n"
+        "    match some2()\n        Some(xs) =>\n            let a: i32 = eat2(xs)\n            eat2(xs) + a\n"
+        "        None => 0\n",
+        "use of moved value: `xs` (moved at ", "xs) + a"),
     # open #7399: no field keeps a reference to a fn, to a pointer to a pointer or to an array pointer.
     "lent_fn_across_an_await": (
         "fn one(x: i32) -> i32\n    x\n\n"
@@ -2183,18 +2234,6 @@ MOVE_REFUSALS = {
         "        Call(f, n) =>\n            let t: i32 = await tick()\n            (*f)(t)\n        Nothing => 0\n",
         "ritz1 can't yet keep `f`, a pointer to a pointer, a fn, a pointer to an array or an array of fns this arm lends out of the place its `match @&` matches, across the arm's states",
         "f, n)"),
-    # open #7399: nor an arm's binding of one, nor a result.
-    "arm_binds_an_array_of_move_only_elements": (
-        "enum Got\n    Many([2]Loud)\n    Nothing\n\n"
-        "async fn go() -> i32\n    let g: Got = Got.Many([Loud { id: 1 }, Loud { id: 2 }])\n    match g\n"
-        "        Many(xs) =>\n            let t: i32 = await tick()\n            note(8)\n        Nothing => pass\n    0\n",
-        "ritz1 can't yet keep `xs`, an array of move-only elements this arm binds, across the arm's states",
-        "xs) =>"),
-    "result_array_of_move_only_elements": (
-        "async fn two() -> [2]Loud\n    let t: i32 = await tick()\n    [Loud { id: 1 }, Loud { id: 2 }]\n\n"
-        "async fn go() -> i32\n    0\n",
-        "ritz1 can't yet hold `two`'s result in a future: an array of move-only elements",
-        "async fn two"),
     # open #7399: al_field_of has no shape for these.
     "reference_to_a_fn": (
         "fn one(x: i32) -> i32\n    x\n\n"

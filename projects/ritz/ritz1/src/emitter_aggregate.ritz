@@ -121,7 +121,8 @@ const ND_SHAPE_MISMATCH: StrView = "multi-dimensional array initializer's shape 
 # Returns 1 once handled (copied or diagnosed).  Anything else fails
 # closed: emit_expr has no whole-array value, and a generic
 # path stored an ADDRESS into the field.
-fn emit_array_field_copy_from(s: @&EmitterState, field_ptr: i32, field: *StructField, value: *Expr)
+fn emit_array_field_copy_from(s: @&EmitterState, field_ptr: i32, field: *StructField, value: *Expr,
+                              reach: OwnReach)
     var src_ptr: i32 = -1
     var src_size: i32 = -1
     var src_et: TypeKind = TypeKind.Void
@@ -181,6 +182,8 @@ fn emit_array_field_copy_from(s: @&EmitterState, field_ptr: i32, field: *StructF
         return
     if not array_store_fits(s, value, src_et, src_name, field.array_elem_type, field.array_elem_type_name)
         return
+    if reach == OwnReach.Ref
+        own_drop_old_ref_field(s, field_ptr, field)
     emit_array_field_copy(s, field, src_ptr, field_ptr)
 
 # the reverse of emit_array_field_copy_from.  A local `[N]T`
@@ -554,15 +557,20 @@ fn emit_array_arm_into(s: @&EmitterState, dst_ptr: i32, dst_size: i32, dst_et: T
 #
 # A literal whose length differs from the field's fails closed (ritz0
 # rejects it too).
-pub fn emit_array_field_whole_assign(s: @&EmitterState, field_ptr: i32, field: *StructField, value: *Expr)
+#
+# `reach`: how the field is reached.  Through a reference its old elements
+# drop after the value, before it is stored (LARB R58).
+pub fn emit_array_field_whole_assign(s: @&EmitterState, field_ptr: i32, field: *StructField,
+                                     value: *Expr, reach: OwnReach)
     if value.kind != ExprKind.ArrayLit and value.kind != ExprKind.ArrayFill
-        emit_array_field_copy_from(s, field_ptr, field, value)
+        emit_array_field_copy_from(s, field_ptr, field, value, reach)
         return
     if not array_len_matches(s, value, array_literal_len(value), field.array_size, "array literal length does not match the struct field's array length")
         return
     let et: TypeKind = field.array_elem_type
     let et_name: StrView = field.array_elem_type_name
     if value.kind == ExprKind.ArrayFill
+        # `[v; N]` copies v, so its elements are no move-only values.
         emit_array_fill_into(s, field_ptr, field.array_size, et, et_name, value.left)
         return
     # Build in a temporary (a fixed-size alloca, written into the entry-block
@@ -573,6 +581,8 @@ pub fn emit_array_field_whole_assign(s: @&EmitterState, field_ptr: i32, field: *
     format_into(s, "\n")
     s.entry_alloca_reg_end()
     emit_array_lit_into(s, tmp, field.array_size, et, et_name, value)
+    if reach == OwnReach.Ref
+        own_drop_old_ref_field(s, field_ptr, field)
     emit_array_field_copy(s, field, tmp, field_ptr)
 
 # The LLVM spelling of a scalar `[N]elem_ty` element in memory, a local array
@@ -966,7 +976,8 @@ pub fn emit_struct_lit_field_store(s: @&EmitterState, st: *StructDef, field_idx:
     # exactly as `h.a = a` assigns it. A `[..]` / `[v; N]` value was written in
     # place by emit_struct_lit_array_fill_field before this is reached.
     if field.field_type == TypeKind.Array
-        emit_array_field_whole_assign(s, struct_lit_field_ptr(s, st, base_reg, field_idx), field, value)
+        let arr_ptr: i32 = struct_lit_field_ptr(s, st, base_reg, field_idx)
+        emit_array_field_whole_assign(s, arr_ptr, field, value, OwnReach.Owned)
         return
     if field.field_type == TypeKind.Struct and struct_ret_uses_sret(s, TypeKind.Struct, field_ty_sv)
         let large_ptr: i32 = struct_lit_field_ptr(s, st, base_reg, field_idx)

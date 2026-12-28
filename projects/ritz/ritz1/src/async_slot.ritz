@@ -5,11 +5,12 @@
 # and Sema's move check follow a binding of the fn being compiled, and see
 # neither.  This module gives such a value an owner the two can follow.
 #
-# A slot is a field of the future that holds a move-only struct or enum by
-# value: a param, a local the machine keeps across states, an await's stored
-# result, the fn's result.  Beside it the future has `__live$<name>: bool`,
-# true while the slot holds a value.  The future does not own a slot through
-# its fields (StructField.unowned): its generated `Drop` drops the live ones.
+# A slot is a field of the future that holds a move-only struct or enum, or
+# an array of them, by value: a param, a local the machine keeps across
+# states, an await's stored result, the fn's result.  Beside it the future
+# has `__live$<name>: bool`, true while the slot holds a value.  The future
+# does not own a slot through its fields (StructField.unowned): its
+# generated `Drop` drops the live ones.
 #
 #   - a store sets the flag; a store over a live named slot drops the old
 #     value first (`<T>$put`);
@@ -51,17 +52,26 @@ pub fn ao_move_only(lower: *AsyncLower, ty: StrView) -> bool
     own_type_is_move_only_in(lower.ctx, lower.module, null, ty)
 
 # Whether `l` holds what a slot holds: a struct or enum by value that some
-# drop must run for.  Not a future, which drops what it holds itself.
+# drop must run for, or a one-dimensional array of them.  Not a future, which
+# drops what it holds itself.
 pub fn ao_slot_type(lower: *AsyncLower, l: *AlLocal) -> bool
-    if l.ty != TypeKind.Struct or l.lent or l.type_name.len <= 0
+    if l.lent or l.type_name.len <= 0
         return false
-    if al_ends_with(l.type_name, "$Future")
-        return false
-    ao_move_only(lower, l.type_name)
+    let elems_move: bool = ao_move_only(lower, l.type_name)
+    match l.ty
+        TypeKind.Struct => elems_move and not al_ends_with(l.type_name, "$Future")
+        TypeKind.Array => elems_move and l.elem == TypeKind.Struct and l.shape == null
+        _ => false
 
-# Whether `l` is an array of move-only elements, which no slot holds.
-pub fn ao_move_only_array(lower: *AsyncLower, l: *AlLocal) -> bool
-    l.ty == TypeKind.Array and l.elem == TypeKind.Struct and ao_move_only(lower, l.type_name)
+# The type slot `l` holds.
+fn ao_ty_of(l: *AlLocal) -> AoSlotTy
+    AoSlotTy { name: l.type_name, size: if l.ty == TypeKind.Array then l.array_size else 0 }
+
+fn ao_struct_ty(name: StrView) -> AoSlotTy
+    AoSlotTy { name: name, size: 0 }
+
+fn ao_same_ty(x: AoSlotTy, y: AoSlotTy) -> bool
+    x.size == y.size and al_eq(x.name, y.name)
 
 # The slot named `name`: a param or local, or a field the machine added.
 # None when `name` is no slot.
@@ -220,7 +230,7 @@ fn ao_struct(m: *Module, ty: StrView) -> Option<*StructDef>
 # type that implements Drop has none: no field leaves it (§13).
 fn ao_note_parts(lower: *AsyncLower, l: *AlLocal)
     l.parts = null
-    if not l.slot or l.loaded
+    if not l.slot or l.loaded or l.ty != TypeKind.Struct
         return
     let st: *StructDef = match ao_struct(lower.module, l.type_name)
         Some(found) => found
@@ -267,7 +277,7 @@ pub fn ao_mark(lower: *AsyncLower, a: *AlFn)
         l.once = false
         if a.npoints > 0 and l.ty == TypeKind.Struct and al_ends_with(l.type_name, "$Future")
             l.once = match al_find_async(lower, l.type_name.take(l.type_name.len - 7))
-                Some(g) => ao_result_type(lower, g.f).len > 0
+                Some(g) => ao_result_type(lower, g.f).is_some()
                 None => false
         if ao_slot_type(lower, l)
             if l.is_param
@@ -322,21 +332,60 @@ fn ao_store(name: StrView, v: *Expr, span: SrcSpan) -> *Stmt
     s.assign_value = v
     s
 
-fn ao_slot_params(ty: StrView, span: SrcSpan) -> *Param
-    let p: *Param = ao_param("p", TypeKind.Ptr, TypeKind.Struct, ty, span)
+# `p: *T` for a slot of struct or enum T, or `p: *[N]T` for an array.
+fn ao_place_param(name: StrView, ty: AoSlotTy, span: SrcSpan) -> *Param
+    if ty.size == 0
+        return ao_param(name, TypeKind.Ptr, TypeKind.Struct, ty.name, span)
+    let p: *Param = ao_param(name, TypeKind.Ptr, TypeKind.Array, ty.name, span)
+    p.param_inner_pointee_type = TypeKind.Void as i32
+    p.param_inner_ref = InnerRef.Plain
+    p.param_pointee_array_size = ty.size
+    p.param_pointee_array_elem_type = TypeKind.Struct
+    p.param_pointee_array_elem_pointee = TypeKind.Void
+    p.param_ref_ptr_pointee = TypeKind.Void
+    p
+
+# `v: T`, or `v: [N]T` for an array.
+fn ao_value_param(name: StrView, ty: AoSlotTy, span: SrcSpan) -> *Param
+    if ty.size == 0
+        return ao_param(name, TypeKind.Struct, TypeKind.Void, ty.name, span)
+    let p: *Param = ao_param(name, TypeKind.Array, TypeKind.Void, ty.name, span)
+    p.param_array_size = ty.size
+    p.param_array_elem_type = TypeKind.Struct
+    p.param_array_elem_pointee = TypeKind.Void
+    p
+
+# `<T>$<verb>`, or `<T>$<N>$<verb>` for an array.
+fn ao_fn_name(ty: AoSlotTy, verb: StrView) -> StrView
+    if ty.size == 0
+        return compile_join2(ty.name, verb)
+    compile_join2(al_numbered(compile_join2(ty.name, "$"), ty.size), verb)
+
+fn ao_slot_params(ty: AoSlotTy, span: SrcSpan) -> *Param
+    let p: *Param = ao_place_param("p", ty, span)
     p.next = ao_param("live", TypeKind.Ptr, TypeKind.Bool, strview_empty(), span)
     p
 
 # `fn <T>$take(p: *T, live: *bool) -> T`: the slot's value, moved out, and
-# its flag cleared.
-fn ao_take_fn(ty: StrView, span: SrcSpan) -> *FnDef
+# its flag cleared.  An array's returns `[N]T`.
+fn ao_take_fn(ty: AoSlotTy, span: SrcSpan) -> *FnDef
     let body: *Stmt = ao_store("live", al_false(span), span)
     body.next = al_expr_stmt(ao_deref("p", span))
-    ao_fn(compile_join2(ty, "$take"), ao_slot_params(ty, span), TypeKind.Struct, ty, body, span)
+    let name: StrView = ao_fn_name(ty, "$take")
+    if ty.size == 0
+        return ao_fn(name, ao_slot_params(ty, span), TypeKind.Struct, ty.name, body, span)
+    let f: *FnDef = ao_fn(name, ao_slot_params(ty, span), TypeKind.Array, ty.name, body, span)
+    let elem: *ArrayElem = compile_new<ArrayElem>()
+    elem.elem = TypeKind.Struct
+    elem.pointee = TypeKind.Void
+    elem.name = ty.name
+    f.ret_array = elem
+    f.ret_array_param = ao_value_param(strview_empty(), ty, span)
+    f
 
 # `fn <T>$put(p: *T, live: *bool, v: T)`: `v` moved into the slot, whose
 # old value, if it holds one, is dropped first: the take's discarded result.
-fn ao_put_fn(ty: StrView, take: *FnDef, span: SrcSpan) -> *FnDef
+fn ao_put_fn(ty: AoSlotTy, take: *FnDef, span: SrcSpan) -> *FnDef
     let args: *Expr = al_ident("p", span)
     args.next = al_ident("live", span)
     let body: *Stmt = al_if(ao_deref("live", span), al_expr_stmt(al_call(take.name, args, span)), span)
@@ -344,8 +393,8 @@ fn ao_put_fn(ty: StrView, take: *FnDef, span: SrcSpan) -> *FnDef
     body.next = store
     store.next = ao_store("live", al_true(span), span)
     let params: *Param = ao_slot_params(ty, span)
-    params.next.next = ao_param("v", TypeKind.Struct, TypeKind.Void, ty, span)
-    ao_fn(compile_join2(ty, "$put"), params, TypeKind.Void, strview_empty(), body, span)
+    params.next.next = ao_value_param("v", ty, span)
+    ao_fn(ao_fn_name(ty, "$put"), params, TypeKind.Void, strview_empty(), body, span)
 
 # `fn <T>$lift(p: *T, gone: *bool) -> T`: a field's value, moved out of the
 # slot that holds it, and the field's flag set.
@@ -356,20 +405,22 @@ fn ao_lift_fn(ty: StrView, span: SrcSpan) -> *FnDef
     params.next = ao_param("gone", TypeKind.Ptr, TypeKind.Bool, strview_empty(), span)
     ao_fn(compile_join2(ty, "$lift"), params, TypeKind.Struct, ty, body, span)
 
-fn ao_fns(lower: *AsyncLower, ty: StrView, span: SrcSpan) -> *AlSlotFns
+fn ao_fns(lower: *AsyncLower, ty: AoSlotTy, span: SrcSpan) -> *AlSlotFns
     var cur: *AlSlotFns = lower.slot_fns
     while cur != null
-        if al_eq(cur.ty, ty)
+        if ao_same_ty(cur.ty, ty)
             return cur
         cur = cur.next
     let made: *AlSlotFns = compile_new<AlSlotFns>()
     made.ty = ty
     made.take = ao_take_fn(ty, span)
     made.put = ao_put_fn(ty, made.take, span)
-    made.lift = ao_lift_fn(ty, span)
     module_append_fn(lower.module, made.take)
     module_append_fn(lower.module, made.put)
-    module_append_fn(lower.module, made.lift)
+    made.lift = null
+    if ty.size == 0
+        made.lift = ao_lift_fn(ty.name, span)
+        module_append_fn(lower.module, made.lift)
     made.next = lower.slot_fns
     lower.slot_fns = made
     made
@@ -392,16 +443,18 @@ fn ao_slot_args(slot: *Expr, flag: *Expr) -> *Expr
     args
 
 # `<ty>$take(@<slot>, @<flag>)`: the value of the slot `slot`, moved out.
-pub fn ao_take(lower: *AsyncLower, ty: StrView, slot: *Expr, flag: *Expr, span: SrcSpan) -> *Expr
+pub fn ao_take(lower: *AsyncLower, ty: AoSlotTy, slot: *Expr, flag: *Expr, span: SrcSpan) -> *Expr
     al_call(ao_fns(lower, ty, span).take.name, ao_slot_args(slot, flag), span)
 
 # The value of `self$`'s slot `l`, moved out.
 pub fn ao_take_self(lower: *AsyncLower, l: *AlLocal, span: SrcSpan) -> *Expr
-    ao_take(lower, l.type_name, al_self_field(l.name, span), al_self_field(ao_live_name(l.name), span), span)
+    let live: *Expr = al_self_field(ao_live_name(l.name), span)
+    ao_take(lower, ao_ty_of(l), al_self_field(l.name, span), live, span)
 
 # `if holder.__live$<name> { <ty>$take(..) }`: drop the slot's value, if it
 # holds one.  `holder` is asked for afresh for each of the three mentions.
-fn ao_drop_of(lower: *AsyncLower, holder: StrView, name: StrView, ty: StrView, span: SrcSpan) -> *Stmt
+fn ao_drop_of(lower: *AsyncLower, holder: StrView, name: StrView, ty: AoSlotTy,
+              span: SrcSpan) -> *Stmt
     let live: StrView = ao_live_name(name)
     let taken: *Expr = ao_take(lower, ty, ao_member(al_ident(holder, span), name, span), ao_member(al_ident(holder, span), live, span), span)
     al_if(ao_member(al_ident(holder, span), live, span), al_expr_stmt(taken), span)
@@ -438,7 +491,9 @@ fn ao_drop_rest(lower: *AsyncLower, holder: StrView, l: *AlLocal, span: SrcSpan)
     while part != null
         let place: *Expr = ao_member(ao_member(al_ident(holder, span), l.name, span), part.part_field, span)
         # The take's second argument is a flag to clear: the slot's, which is.
-        var st: *Stmt = al_expr_stmt(ao_take(lower, part.type_name, place, ao_member(al_ident(holder, span), live, span), span))
+        let flag: *Expr = ao_member(al_ident(holder, span), live, span)
+        let part_ty: AoSlotTy = ao_struct_ty(part.type_name)
+        var st: *Stmt = al_expr_stmt(ao_take(lower, part_ty, place, flag, span))
         if part.part_used
             let there: *Stmt = st
             st = al_if(ao_member(al_ident(holder, span), part.part_flag, span), ao_assign(holder, part.part_flag, al_false(span), span), span)
@@ -459,9 +514,11 @@ fn ao_drop_rest(lower: *AsyncLower, holder: StrView, l: *AlLocal, span: SrcSpan)
 fn ao_drop_local(lower: *AsyncLower, holder: StrView, l: *AlLocal, span: SrcSpan) -> *Stmt
     let gone: *Expr = ao_any_gone(holder, l, span)
     if gone == null
-        return ao_drop_of(lower, holder, l.name, l.type_name, span)
+        return ao_drop_of(lower, holder, l.name, ao_ty_of(l), span)
     let live: StrView = ao_live_name(l.name)
-    let whole: *Expr = ao_take(lower, l.type_name, ao_member(al_ident(holder, span), l.name, span), ao_member(al_ident(holder, span), live, span), span)
+    let place: *Expr = ao_member(al_ident(holder, span), l.name, span)
+    let flag: *Expr = ao_member(al_ident(holder, span), live, span)
+    let whole: *Expr = ao_take(lower, ao_ty_of(l), place, flag, span)
     let split: *Stmt = al_if(gone, ao_drop_rest(lower, holder, l, span), span)
     split.if_else = al_expr_stmt(whole)
     al_if(ao_member(al_ident(holder, span), live, span), split, span)
@@ -476,7 +533,7 @@ pub fn ao_drop_self(lower: *AsyncLower, l: *AlLocal, span: SrcSpan) -> *Stmt
 #     <F>$lift(@self.fired.refusal, @self.__gone$fired$refusal)
 pub fn ao_lift_self(lower: *AsyncLower, l: *AlLocal, part: *AlLocal, span: SrcSpan) -> *Expr
     let args: *Expr = ao_slot_args(ao_member(al_self_field(l.name, span), part.part_field, span), al_self_field(part.part_flag, span))
-    al_call(ao_fns(lower, part.type_name, span).lift.name, args, span)
+    al_call(ao_fns(lower, ao_struct_ty(part.type_name), span).lift.name, args, span)
 
 # `self$.__live$<name> = true`
 pub fn ao_set_live(name: StrView, span: SrcSpan) -> *Stmt
@@ -494,7 +551,7 @@ pub fn ao_set_live(name: StrView, span: SrcSpan) -> *Stmt
 pub fn ao_put_self(lower: *AsyncLower, l: *AlLocal, v: *Expr, span: SrcSpan) -> *Stmt
     let args: *Expr = ao_slot_args(al_self_field(l.name, span), al_self_field(ao_live_name(l.name), span))
     v.next = null
-    let put: StrView = ao_fns(lower, l.type_name, span).put.name
+    let put: StrView = ao_fns(lower, ao_ty_of(l), span).put.name
     if ao_any_gone(AL_SELF, l, span) == null
         args.next.next = v
         return al_expr_stmt(al_call(put, args, span))
@@ -507,20 +564,20 @@ pub fn ao_put_self(lower: *AsyncLower, l: *AlLocal, v: *Expr, span: SrcSpan) -> 
     known
 
 # The type of async fn `f`'s result when its future keeps it in a slot;
-# empty otherwise.
-pub fn ao_result_type(lower: *AsyncLower, f: *FnDef) -> StrView
+# None otherwise.
+pub fn ao_result_type(lower: *AsyncLower, f: *FnDef) -> Option<AoSlotTy>
     var res: AlLocal
     if al_set_ret(@res, f) and ao_slot_type(lower, @res)
-        return res.type_name
-    strview_empty()
+        return Some(ao_ty_of(@res))
+    None
 
 # The result of the future `holder` names, as an awaiting fn reads it: moved
 # out of its slot, when async fn `f` keeps it in one.  `holder` is used for
 # the first mention, and `again`, the same place, for the second.
 pub fn ao_result_of(lower: *AsyncLower, f: *FnDef, holder: *Expr, again: *Expr, span: SrcSpan) -> *Expr
-    let ty: StrView = ao_result_type(lower, f)
-    if ty.len == 0
-        return ao_member(holder, "__result", span)
+    let ty: AoSlotTy = match ao_result_type(lower, f)
+        Some(found) => found
+        None => return ao_member(holder, "__result", span)
     ao_take(lower, ty, ao_member(holder, "__result", span), ao_member(again, ao_live_name("__result"), span), span)
 
 # The statements that store `v` as `a`'s result.
@@ -531,9 +588,15 @@ pub fn ao_store_result(a: *AlFn, v: *Expr, span: SrcSpan) -> *Stmt
     st
 
 # Slot param `l` of a fn with no await, moved into a local of the poll:
-# `var <l>: T = <T>$take(..)`.
+# `var <l>: T = <T>$take(..)`, or `var <l>: [N]T = ..`.
 pub fn ao_load(lower: *AsyncLower, a: *AlFn, l: *AlLocal, span: SrcSpan) -> *Stmt
-    al_decl(l.name, TypeKind.Struct, l.type_name, ao_take_self(lower, l, span), false, a.file, span)
+    let taken: *Expr = ao_take_self(lower, l, span)
+    let s: *Stmt = al_decl(l.name, l.ty, l.type_name, taken, false, a.file, span)
+    if l.ty == TypeKind.Array
+        s.var_array_size = l.array_size
+        s.var_array_elem_type = TypeKind.Struct
+        s.var_array_elem_pointee = TypeKind.Void
+    s
 
 # ---------------------------------------------------------------------------
 # The future's fields and its drop
@@ -571,8 +634,9 @@ pub fn ao_drop_impl(lower: *AsyncLower, a: *AlFn, fut: StrView) -> Option<*ImplB
             return None
     let span: SrcSpan = SrcSpan { line: a.f.line, col: a.f.col }
     var body: *Stmt = null
-    if a.result_slot
-        body = ao_drop_of(lower, "self", "__result", ao_result_type(lower, a.f), span)
+    match ao_result_type(lower, a.f)
+        Some(ty) => body = ao_drop_of(lower, "self", "__result", ty, span)
+        None => pass
     # Each list is in declaration order, and a statement goes before the
     # ones made so far: the params first, so last.
     body = ao_drop_all(lower, a.locals, true, body, span)
