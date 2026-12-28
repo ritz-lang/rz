@@ -22,6 +22,8 @@ const O_ACCMODE: u64 = 3
 const O_RDONLY: u64 = 0
 const O_WRONLY: u64 = 1
 const O_RDWR: u64 = 2
+const O_APPEND: u64 = 0x400
+const O_PATH: u64 = 0x200000
 
 # What a guest slot refers to.
 pub enum FdKind
@@ -40,9 +42,12 @@ pub enum FdAccess
     Read
     Write
     ReadWrite
+    PathOnly            # O_PATH: it names the file and is open for nothing
 
 # The access mode of open `flags`.
 pub fn access_of_flags(flags: u64) -> FdAccess
+    if (flags & O_PATH) != 0
+        return FdAccess.PathOnly
     let mode: u64 = flags & O_ACCMODE
     if mode == O_RDONLY
         return FdAccess.Read
@@ -114,6 +119,7 @@ pub struct FdSlot
     epoll: i64
     cloexec: bool
     access: FdAccess
+    append: bool            # O_APPEND: a host file's every write goes at its end
     path_len: i64
     path: [GUEST_PATH_CAP]u8
 
@@ -122,7 +128,8 @@ impl FdSlot
     pub fn empty() -> FdSlot
         FdSlot {
             kind: FdKind.Empty, host: 0, node: 0, pos: 0, pipe_id: 0, pipe_end: 0, pipe_out: 0,
-            sock: 0, obj: 0, epoll: 0, cloexec: false, access: FdAccess.Neither, path_len: 0,
+            sock: 0, obj: 0, epoll: 0, cloexec: false, access: FdAccess.Neither, append: false,
+            path_len: 0,
             path: [0; GUEST_PATH_CAP],
         }
 
@@ -511,11 +518,13 @@ impl FdTable
         let slot: @FdSlot = @self.chunks.store[at]
         match slot.kind
             Host =>
-                match slot.access
-                    Read => O_RDONLY as i64
-                    Write => O_WRONLY as i64
-                    ReadWrite => O_RDWR as i64
-                    Neither => O_ACCMODE as i64
+                let mode: u64 = match slot.access
+                    Read => O_RDONLY
+                    Write => O_WRONLY
+                    ReadWrite => O_RDWR
+                    Neither => O_ACCMODE
+                    PathOnly => O_PATH
+                (mode | (if slot.append then O_APPEND else 0)) as i64
             Pipe => slot.pipe_end
             Stdio => if slot.host == 0 then O_RDONLY as i64 else O_WRONLY as i64
             Empty | Synth | Socket | Object | Epoll => O_RDONLY as i64
@@ -531,7 +540,7 @@ impl FdTable
             Host => self.chunks.store[at].access
             Empty | Stdio | Synth | Pipe | Socket | Object | Epoll => FdAccess.Neither
         match access
-            Neither | Write => Err(MapDenied.NotReadable)
+            Neither | Write | PathOnly => Err(MapDenied.NotReadable)
             Read =>
                 if shared and writable
                     return Err(MapDenied.NotWritable)
@@ -549,7 +558,28 @@ impl FdTable
             Empty | Stdio | Synth | Pipe | Socket | Object | Epoll => FdAccess.Neither
         match access
             Write | ReadWrite => true
-            Neither | Read => false
+            Neither | Read | PathOnly => false
+
+    # Whether `fd` was opened with O_PATH, and so may only be named:
+    # fstat, the descriptor flags, dup, close, fchdir and *at calls.
+    pub fn is_path_only(self: @FdTable, fd: i64) -> bool
+        let at: i64 = match self.at(fd)
+            Some(i) => i
+            None => return false
+        match self.chunks.store[at].access
+            PathOnly => true
+            Neither | Read | Write | ReadWrite => false
+
+    # Whether `fd` is a host file opened with O_APPEND.
+    pub fn appends(self: @FdTable, fd: i64) -> bool
+        match self.at(fd)
+            Some(at) => self.chunks.store[at].append
+            None => false
+
+    pub fn set_append(self: @&FdTable, fd: i64, on: bool)
+        match self.live(fd)
+            Some(at) => self.chunks.store[at].append = on
+            None => pass
 
     pub fn cloexec_of(self: @FdTable, fd: i64) -> bool
         match self.at(fd)

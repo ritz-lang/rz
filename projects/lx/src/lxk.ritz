@@ -66,7 +66,11 @@ import lib.reclock { LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_r
 import lib.rights { Flights, FLIGHT_CAP, MESSAGE_FDS_MAX, NO_PIPE }
 import lib.spans { Span64, SpanSet }
 import lib.memlock { LockAll, LockError, LockSet, lock_all_from }
-import lib.rlimit { CpuCheck, Limit, LimitError, Limits, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLIMIT_STACK }
+import lib.rlimit {
+    CpuCheck, Limit, LimitError, Limits, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLIMIT_STACK, SignalOwed,
+    WriteRoom,
+}
+import lib.pathfd { OpenedFds, opened_fds }
 import lib.mqueue { Queue, Message, QUEUE_CAP, MESSAGE_BYTES, PRIORITIES, queue_limits }
 import lib.uring {
     IoRing, PendingRead, ring_entries, write_probe, ENTRIES_OFFSET, RING_HEADER,
@@ -131,7 +135,7 @@ import lib.layout {
     LINUX_SCHED_SETPARAM, LINUX_SCHED_GET_PRIORITY_MAX, LINUX_SCHED_GET_PRIORITY_MIN,
     LINUX_SCHED_RR_GET_INTERVAL, LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
     LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC,
-    LINUX_MINCORE, LINUX_FALLOCATE, LINUX_GETRLIMIT,
+    LINUX_MINCORE, LINUX_FALLOCATE, LINUX_SENDFILE, LINUX_FADVISE, LINUX_GETRLIMIT,
     LINUX_SETREUID, LINUX_SETREGID, LINUX_GETGROUPS, LINUX_SETGROUPS, LINUX_SETRESUID,
     LINUX_GETRESUID, LINUX_SETRESGID, LINUX_GETRESGID, LINUX_SETFSUID, LINUX_SETFSGID, LINUX_PRCTL,
     LINUX_SETRLIMIT, LINUX_SCHED_GETAFFINITY, LINUX_SCHED_SETAFFINITY, LINUX_SIGNALFD,
@@ -328,6 +332,8 @@ struct Task
     exe: PathBuf            # the program it runs, as /proc/self/exe names it
     stage: StageState
     write_done: u64         # bytes a call that waits on a host file or stream has moved so far
+    write_cap: u64          # the bytes RLIMIT_FSIZE let that call write, while its host call is out
+    xfsz: SignalOwed        # SIGXFSZ the call has earned, sent when it ends
     file_wait: FileWait     # the host file's call it has under way
     net_since: i64          # when a Wait over the mapped exchange began, in ms
     net_limit: u64          # that Wait's limit in ms, WAIT_NO_LIMIT for none
@@ -2496,6 +2502,7 @@ fn slot_is_dir(slot: i64) -> bool
 # until a later link of /proc/self/fd/N.
 const O_TMPFILE: u64 = 0x400000
 const O_PATH: u64 = 0x200000
+const O_APPEND: u64 = 0x400
 const O_DIRECTORY: u64 = 65536
 const O_NOFOLLOW: u64 = 0x20000
 const O_RDWR: u64 = 2
@@ -2653,18 +2660,20 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     match made_in
         Some(dir) => record_created(n, dir)
         None => pass
-    install_host_file(got, n, use)
+    install_host_file(got, n, use, flags)
 
 # A descriptor for the host's `file`, opened with `flags` as g_path[0..n]
 # and remembered by its one name (ino_of), so that fstat agrees with stat.
-# The file is closed when this fails.
-fn install_host_file(file: i64, n: i64, flags: u64) -> i64
+# What it may do comes from the guest's `asked` flags: the host has no
+# O_PATH. The file is closed when this fails.
+fn install_host_file(file: i64, n: i64, flags: u64, asked: u64) -> i64
     let last: FinalLink = if (flags & O_NOFOLLOW) != 0 then FinalLink.Keep else FinalLink.Follow
     var links = HostLinks {}
     let failed: i64 = match resolved_path(@&links, bytes_view(@g_path, n), last)
         Ok(name) =>
-            match g_fds.install_host(file, name.view(), access_of_flags(flags))
+            match g_fds.install_host(file, name.view(), access_of_flags(asked))
                 Ok(fd) =>
+                    g_fds.set_append(fd, (asked & O_APPEND) != 0)
                     g_host_refs.hold(file)
                     g_cache.opened(file, g_names.inode(path_ino(@name.bytes, name.len)))
                     g_fds.set_cloexec(fd, (flags & O_CLOEXEC) != 0)
@@ -7303,6 +7312,15 @@ fn idle_in_turn()
         post_timer()
     let _parked: i64 = park_halt(PARK_IDLE)
 
+# Whether the current task's call ends in finish, not waiting, sleeping or
+# yielding to run again.
+fn call_ends() -> bool
+    if g_sleep_ms > 0 or g_yield
+        return false
+    match g_run[g_cur].kind
+        RunKind.Free | RunKind.Ready | RunKind.Running => true
+        RunKind.Waiting | RunKind.Zombie => false
+
 fn finish(result: i64)
     if not task_ok(g_cur)
         return
@@ -7310,6 +7328,9 @@ fn finish(result: i64)
         take_deferred_stop()
         schedule()
         return
+    # Before the match, so a default action that ends the task ends it here.
+    if call_ends() and g_tasks[g_cur].xfsz.take()
+        apply_sig(g_cur, SIGXFSZ_NUM)
     match g_run[g_cur].kind
         RunKind.Zombie =>
             if g_tasks[g_cur].thread
@@ -8390,7 +8411,6 @@ enum ForkKind
     Borrow(u64)
 
 const LINUX_TRUNCATE: u64 = 76
-const LINUX_FADVISE: u64 = 221
 const FADV_NOREUSE: u64 = 5
 
 fn linux_truncate(path_va: u64, length: i64) -> i64
@@ -8417,18 +8437,18 @@ fn linux_truncate(path_va: u64, length: i64) -> i64
 const SIGXFSZ_NUM: i64 = 25
 
 # Whether host file `host` may become `size` bytes long. Past RLIMIT_FSIZE
-# it may not grow: Err(EFBIG), with SIGXFSZ to the caller, as on Linux, or
+# it may not grow: Err(EFBIG), with SIGXFSZ owed to the caller, as on Linux, or
 # the host's errno when it cannot say how long the file is.
 fn growth_allowed(host: i64, size: u64) -> Result<(), i64>
     let limits: @Limits = @g_tasks[g_cur].limits
     if limits.allows_growth(0, size)
         return Ok(())
-    let got: i64 = hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0)
-    if got < 0
-        return Err(got)
-    if limits.allows_growth(g_stat.size, size)
+    let now: i64 = host_size(host)
+    if now < 0
+        return Err(now)
+    if limits.allows_growth(now as u64, size)
         return Ok(())
-    apply_sig(g_cur, SIGXFSZ_NUM)
+    g_tasks[g_cur].xfsz.owe()
     Err(EFBIG)
 
 # truncate and ftruncate of host file `host` to `length` bytes. The host
@@ -9347,6 +9367,8 @@ fn boot_task(exe: @PathBuf)
     g_tasks[0].mq_receiver = None
     g_tasks[0].wait_deadline = None
     g_tasks[0].write_done = 0
+    g_tasks[0].write_cap = 0
+    g_tasks[0].xfsz = SignalOwed.new()
     g_tasks[0].file_wait = FileWait.Nothing
     g_tasks[0].pid = 1
     g_tasks[0].tgid = 1
@@ -13812,6 +13834,8 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].mq_receiver = None
     g_tasks[child].wait_deadline = None
     g_tasks[child].write_done = 0
+    g_tasks[child].write_cap = 0
+    g_tasks[child].xfsz = SignalOwed.new()
     g_tasks[child].file_wait = FileWait.Nothing
     g_tasks[child].pending = 0
     g_tasks[child].shared = SharedPending.empty()
@@ -16012,11 +16036,69 @@ fn synth_at(slot: i64, off: u64, va: u64, count: u64, write: bool) -> i64
 # Read or write `buf` in slot `slot`'s host file, at `off` or, for
 # OFFSET_CURRENT, at its position.
 fn host_io(slot: i64, buf: UserBuf, off: u64, write: bool, wait: DiskWait) -> i64
-    let count: u64 = match user_len(buf)
+    let asked: u64 = match user_len(buf)
         Ok(n) => n
         Err(e) => return e
     let at: Option<u64> = if off == OFFSET_CURRENT then None else Some(off)
+    var count: u64 = asked
+    if write
+        match size_limited(slot, asked, at)
+            Bytes(n) => count = n
+            Refused => return EFBIG
+            Waits => return 0
     transfer(g_fds.host_of(slot), buf, count, at, write, wait)
+
+# What RLIMIT_FSIZE lets a write to a host file do.
+enum WriteLimit
+    Bytes(u64)              # write this many
+    Refused                 # none: EFBIG, and SIGXFSZ is owed
+    Waits                   # for the task's turn at the file; the call runs again
+
+# How much of a `count`-byte write to slot `slot`'s host file RLIMIT_FSIZE
+# lets through (Limits.write_room). It starts at `at`, or for None at the
+# descriptor's position, or the file's end when it appends. That end is the
+# size this open sees, which misses another open's uncommitted writes. A call that
+# runs again is measured from where its first run started, write_done bytes
+# back. While its host call is out the host answers nothing else about the
+# file, and the bytes its first run was let write still hold. A host file
+# that has no position, a stream, has no size limit.
+fn size_limited(slot: i64, count: u64, at: Option<u64>) -> WriteLimit
+    let limits: @Limits = @g_tasks[g_cur].limits
+    if not limits.limits_file_size()
+        return WriteLimit.Bytes(count)
+    match own_call()
+        Some(_) => return WriteLimit.Bytes(g_tasks[g_cur].write_cap)
+        None => pass
+    let done: u64 = g_tasks[g_cur].write_done
+    let start: u64 = match at
+        Some(off) => off
+        None =>
+            let host: i64 = g_fds.host_of(slot)
+            if not has_turn(host)
+                return WriteLimit.Waits
+            let now: i64 = if g_fds.appends(slot)
+                host_size(host)
+            else
+                hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
+            if now < 0
+                return WriteLimit.Bytes(count)
+            if (now as u64) < done then 0 else (now as u64) - done
+    let allowed: u64 = match limits.write_room(start, count)
+        All => count
+        Upto(n) => n
+        Refused =>
+            # A call that has written some ends with those.
+            if done != 0
+                return WriteLimit.Bytes(done)
+            g_tasks[g_cur].xfsz.owe()
+            return WriteLimit.Refused
+    g_tasks[g_cur].write_cap = allowed
+    WriteLimit.Bytes(allowed)
+
+# The size of host file `host`, or the host's errno.
+fn host_size(host: i64) -> i64
+    let got: i64 = hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0)
+    if got < 0 then got else g_stat.size as i64
 
 # One iovec array read into or written from: at `off` and on from it, or at
 # the descriptor's position when `off` is OFFSET_CURRENT. On a stream the
@@ -16367,7 +16449,6 @@ fn caught_on(slot: i64, sig: i64) -> bool
     let handler: u64 = g_tasks[sighand_of(slot)].actions[sig].entry
     handler != 0 and handler != 1
 
-const LINUX_SENDFILE: u64 = 40
 
 fn send_chunk(slot: i64, bytes: Span<u8>) -> i64
     match g_fds.kind_of(slot)
@@ -16383,7 +16464,11 @@ fn send_chunk(slot: i64, bytes: Span<u8>) -> i64
         Host | Stdio =>
             let target: i64 = g_fds.host_of(slot)
             let from: u64 = @bytes[0] as u64
-            let sent: i64 = match file_call(HostCall.Write, target, from, bytes.len as u64, -1)
+            let len: u64 = match sendfile_room(slot, bytes.len as u64)
+                Bytes(n) => n
+                Refused => return EFBIG
+                Waits => return 0
+            let sent: i64 = match file_call(HostCall.Write, target, from, len, -1)
                 Some(wrote) => wrote
                 None => return 0
             if sent == EAGAIN
@@ -16392,6 +16477,22 @@ fn send_chunk(slot: i64, bytes: Span<u8>) -> i64
             sent
         Synth => write_synth(slot, bytes.len as u64)
         Socket | Epoll | Object => EINVAL
+
+# What RLIMIT_FSIZE lets sendfile write of `len` bytes to `slot`, as
+# size_limited. Linux writes what it read piece by piece: once one is cut,
+# the next starts at the limit and earns SIGXFSZ, though the call returns
+# the bytes written. A rerun is let write its first run's cut, so only the
+# first run sees the cut. Only a host file has a size limit.
+fn sendfile_room(slot: i64, len: u64) -> WriteLimit
+    if g_fds.kind_of(slot) != FdKind.Host
+        return WriteLimit.Bytes(len)
+    let limit: WriteLimit = size_limited(slot, len, None)
+    match limit
+        Bytes(n) =>
+            if n < len
+                g_tasks[g_cur].xfsz.owe()
+        Refused | Waits => pass
+    limit
 
 # Up to a page of host file `host`, from `start`, written to `slot`.
 fn sendfile_chunk(slot: i64, host: i64, count: u64, start: i64) -> i64
@@ -16635,7 +16736,17 @@ fn net_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) ->
         return Some(linux_socketpair(a1, a2, a3, a4))
     None
 
+# Whether call `nr` would read, write or change a file through a
+# descriptor opened with O_PATH: Linux answers EBADF before anything else.
+fn refuses_path_fd(nr: u64, args: [u64]) -> bool
+    match opened_fds(nr, args)
+        Neither => false
+        One(fd) => g_fds.is_path_only(fd_slot(fd))
+        Two(a, b) => g_fds.is_path_only(fd_slot(a)) or g_fds.is_path_only(fd_slot(b))
+
 fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64
+    if refuses_path_fd(nr, [a1, a2, a3, a4, a5, a6])
+        return EBADF
     if nr == LINUX_IO_URING_SETUP
         return setup_ring(a1, a2)
     if nr == LINUX_RING_ENTER
@@ -17183,6 +17294,7 @@ pub fn lxk_on_syscall() -> i64
     let a6: u64 = load_u64(save_slot(SAVE_R9))
     g_tasks[g_cur].mq_receiver = None
     g_tasks[g_cur].sleep_rem = 0
+    g_tasks[g_cur].xfsz.start_call(g_tasks[g_cur].retry)
     let result: i64 = linux_syscall(nr, a1, a2, a3, a4, a5, a6)
     # Killed from another vCPU while a host call was out (host_call_out).
     if doomed()

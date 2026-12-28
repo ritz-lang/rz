@@ -187,7 +187,8 @@ static void out(const char *s) {
 static void out_num(i64 v) {
     char tmp[24];
     int n = 0;
-    u64 u = v < 0 ? (u64)(-v) : (u64)v;
+    /* Negate in u64: -v overflows for INT64_MIN. */
+    u64 u = v < 0 ? (u64)0 - (u64)v : (u64)v;
     if (v < 0) {
         out("-");
     }
@@ -1656,6 +1657,236 @@ static void test_file_size_limit(void) {
     status = status_of(child);
     check("RLIMIT_FSIZE: a read-only fd is refused before SIGXFSZ", status == 0, status);
     sys1(SYS_unlink, file);
+}
+
+#define SYS_writev 20
+#define SYS_sendfile 40
+#define SYS_pwritev 296
+#define O_APPEND_ 02000
+
+static volatile int xfsz_count;
+
+static void on_xfsz(int sig) {
+    (void)sig;
+    xfsz_count++;
+}
+
+/* RLIMIT_FSIZE on writes, in a child with the limit at 8192 and a handler
+   counting SIGXFSZ: a write that starts below the limit is cut to end at
+   it, one that starts at or past it is EFBIG with SIGXFSZ, and an empty
+   one is 0 wherever it starts. sendfile writes a chunk at a time, so one
+   that is cut also tries the next chunk at the limit and sends SIGXFSZ:
+   six signals in all. `src` holds 4096 bytes. Only one descriptor is open
+   for writing at a time: under lx a second open does not see the first's
+   writes until it closes (cause 2 of #7312). Each wrong answer is printed
+   with its index; the first one's index plus one is the exit status. */
+static int write_size_answers(const char *file, const char *src) {
+    set_handler(SIGXFSZ, (u64)on_xfsz, 0);
+    i64 fd = sys3(SYS_open, file, 01102, 0644);
+    i64 in = sys3(SYS_open, src, 0, 0);
+    u64 lim[2] = {8192, 8192};
+    sys4(SYS_prlimit64, 0, RLIMIT_FSIZE, lim, 0);
+    struct iovec64 two[2] = {{buf, 3000}, {buf, 3000}};
+    struct iovec64 pair[2] = {{buf, 1000}, {buf, 1000}};
+    i64 want[] = {2048, -EFBIG, -EFBIG, 0, 192, -EFBIG, 4192, 1192, 0, 192, -EFBIG,
+                  1192, -EFBIG, 0, 6};
+    i64 got[15];
+    got[0] = sys4(SYS_pwrite64, fd, buf, 4096, 6144);
+    got[1] = sys4(SYS_pwrite64, fd, buf, 10, 8192);
+    got[2] = sys4(SYS_pwrite64, fd, buf, 10, 9000);
+    got[3] = sys4(SYS_pwrite64, fd, buf, 0, 9000);
+    sys3(SYS_lseek, fd, 8000, 0);
+    got[4] = sys3(SYS_write, fd, buf, 4096);
+    got[5] = sys3(SYS_write, fd, buf, 1);
+    sys3(SYS_lseek, fd, 4000, 0);
+    got[6] = sys3(SYS_writev, fd, two, 2);
+    got[7] = sys6(SYS_pwritev, fd, (i64)pair, 2, 7000, 0, 0);
+    got[8] = sys2(SYS_ftruncate, fd, 8000);
+    sys1(SYS_close, fd);
+    i64 app = sys3(SYS_open, file, 01 | O_APPEND_, 0);
+    got[9] = sys3(SYS_write, app, buf, 4096);
+    got[10] = sys3(SYS_write, app, buf, 1);
+    sys1(SYS_close, app);
+    fd = sys3(SYS_open, file, 02, 0);
+    sys3(SYS_lseek, fd, 7000, 0);
+    got[11] = sys4(SYS_sendfile, fd, in, 0, 4096);
+    got[12] = sys4(SYS_sendfile, fd, in, 0, 4096);
+    struct stat64 st;
+    got[13] = sys2(SYS_fstat, fd, &st) == 0 && st.size == 8192 ? 0 : 1;
+    got[14] = xfsz_count;
+    sys1(SYS_close, in);
+    sys1(SYS_close, fd);
+    int first = 0;
+    for (int i = 0; i < 15; i++) {
+        if (got[i] != want[i]) {
+            out("c6: write size answer ");
+            out_num(i);
+            out(" got ");
+            out_num(got[i]);
+            out(" want ");
+            out_num(want[i]);
+            out("\n");
+            if (first == 0) {
+                first = i + 1;
+            }
+        }
+    }
+    return first;
+}
+
+/* A sendfile of `src`'s 4096 bytes from 7000 in `file`, with the limit at
+   8192 and SIGXFSZ at its default action: the write is cut at the limit and
+   the signal ends the process once the bytes are in the file. */
+static void cut_sendfile(const char *file, const char *src) {
+    i64 fd = sys3(SYS_open, file, 01102, 0644);
+    i64 in = sys3(SYS_open, src, 0, 0);
+    u64 lim[2] = {8192, 8192};
+    sys4(SYS_prlimit64, 0, RLIMIT_FSIZE, lim, 0);
+    sys3(SYS_lseek, fd, 7000, 0);
+    sys4(SYS_sendfile, fd, in, 0, 4096);
+}
+
+static void test_write_size_limit(void) {
+    const char *file = "/tmp/c6-wsize";
+    const char *src = "/tmp/c6-wsrc";
+    i64 fd = sys3(SYS_open, src, 01102, 0644);
+    sys3(SYS_write, fd, buf, 4096);
+    sys1(SYS_close, fd);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, write_size_answers(file, src));
+    }
+    int status = status_of(child);
+    check("RLIMIT_FSIZE cuts writes at the limit and refuses them past it", status == 0, status);
+    sys1(SYS_unlink, file);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        cut_sendfile(file, src);
+        sys1(SYS_exit, 0);
+    }
+    status = status_of(child);
+    check("RLIMIT_FSIZE: SIGXFSZ ends a cut sendfile", (status & 0x7f) == SIGXFSZ, status);
+    fd = sys3(SYS_open, file, 0, 0);
+    struct stat64 st;
+    int size_ok = sys2(SYS_fstat, fd, &st) == 0 && st.size == 8192;
+    sys1(SYS_close, fd);
+    check("RLIMIT_FSIZE: the cut bytes land first", size_ok, (int)st.size);
+    fd = sys3(SYS_open, file, 01, 0);
+    i64 wrote = sys4(SYS_pwrite64, fd, buf, 16, 0);
+    sys1(SYS_close, fd);
+    check("RLIMIT_FSIZE: the file takes writes after the kill", wrote == 16, (int)wrote);
+    sys1(SYS_unlink, file);
+    sys1(SYS_unlink, src);
+}
+
+#define O_PATH_ 010000000
+#define SYS_fstatfs 138
+#define SYS_openat 257
+#define SYS_fchown 93
+#define SYS_flock 73
+#define SYS_fdatasync 75
+#define F_DUPFD_ 0
+#define F_SETFL_ 4
+#define F_GETFD_ 1
+#define F_SETFD_ 2
+#define F_GETFL_ 3
+
+/* An O_PATH descriptor names a file without opening it for anything: the
+   calls that read, write or change the file refuse it with EBADF, ahead
+   of their own checks (a bad buffer, a negative length), and so does a
+   dup of it. The index of the first wrong answer, or 0. */
+static int path_fd_refusals(i64 fd, i64 dir) {
+    struct iovec64 one = {buf, 8};
+    char names[64];
+    i64 want = -EBADF;
+    i64 dup = sys1(SYS_dup, fd);
+    i64 got[] = {
+        sys3(SYS_read, fd, buf, 8),
+        sys3(SYS_read, fd, 0, 8),
+        sys3(SYS_write, fd, buf, 8),
+        sys4(SYS_pread64, fd, buf, 8, 0),
+        sys4(SYS_pwrite64, fd, buf, 8, 0),
+        sys3(SYS_readv, fd, &one, 1),
+        sys3(SYS_writev, fd, &one, 1),
+        sys4(SYS_fgetxattr, fd, "user.c6", buf, 64),
+        sys3(SYS_flistxattr, fd, names, sizeof names),
+        sys2(SYS_fchmod, fd, 0600),
+        sys3(SYS_fchown, fd, -1, -1),
+        sys1(SYS_fsync, fd),
+        sys2(SYS_ftruncate, fd, 0),
+        sys3(SYS_getdents64, dir, buf, sizeof buf),
+        sys6(SYS_mmap, 0, 4096, PROT_READ, MAP_PRIVATE, fd, 0),
+        sys3(SYS_lseek, fd, 0, 0),
+        sys4(SYS_fallocate, fd, 0, 0, 4096),
+        sys2(SYS_flock, fd, 2),
+        sys1(SYS_fdatasync, fd),
+        sys4(SYS_fadvise64, fd, 0, 0, 0),
+        sys3(SYS_ioctl, fd, FIONBIO, (i64)names),
+        sys6(SYS_pwritev, fd, (i64)&one, 1, 0, 0, 0),
+        sys4(SYS_sendfile, 1, fd, 0, 8),
+        sys3(SYS_fcntl, fd, F_SETFL_, 0),
+        sys3(SYS_read, dup, buf, 8),
+    };
+    sys1(SYS_close, dup);
+    for (int i = 0; i < (int)(sizeof got / sizeof got[0]); i++) {
+        if (got[i] != want) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+/* What still works on an O_PATH descriptor: fstat, fstatfs, the
+   descriptor flags, F_GETFL (which reports O_PATH), dup, close, fchdir
+   to a directory and use as the directory of an *at call. The index of
+   the first wrong answer, or 0. */
+static int path_fd_uses(i64 fd, i64 dir) {
+    struct stat64 st;
+    char fs[120];
+    i64 dup = sys1(SYS_dup, fd);
+    i64 above = sys3(SYS_fcntl, fd, F_DUPFD_, 20);
+    i64 inner = sys4(SYS_openat, dir, "f", 0, 0);
+    i64 flags = sys2(SYS_fcntl, fd, F_GETFL_);
+    i64 got[] = {
+        sys2(SYS_fstat, fd, &st) == 0 && st.size == 6 ? 0 : 1,
+        sys2(SYS_fstatfs, fd, fs),
+        sys3(SYS_fcntl, fd, F_SETFD_, 1),
+        sys2(SYS_fcntl, fd, F_GETFD_) == 1 ? 0 : 1,
+        flags >= 0 && (flags & O_PATH_) != 0 ? 0 : 1,
+        dup >= 0 ? 0 : 1,
+        sys1(SYS_close, dup),
+        above >= 20 ? sys1(SYS_close, above) : 1,
+        inner >= 0 && sys3(SYS_read, inner, buf, 8) == 6 ? 0 : 1,
+        sys1(SYS_fchdir, dir),
+    };
+    sys1(SYS_chdir, "/");
+    sys1(SYS_close, inner);
+    for (int i = 0; i < (int)(sizeof got / sizeof got[0]); i++) {
+        if (got[i] != 0) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+static void test_path_fds(void) {
+    const char *dir_name = "/tmp/c6-opath";
+    const char *file = "/tmp/c6-opath/f";
+    sys2(SYS_mkdir, dir_name, 0755);
+    i64 w = sys3(SYS_open, file, 01102, 0644);
+    sys3(SYS_write, w, "opath\n", 6);
+    sys1(SYS_close, w);
+    i64 fd = sys3(SYS_open, file, O_PATH_, 0);
+    i64 dir = sys3(SYS_open, dir_name, O_PATH_, 0);
+    check("O_PATH opens a file and a directory", fd >= 0 && dir >= 0, fd < 0 ? fd : dir);
+    int wrong = path_fd_refusals(fd, dir);
+    check("O_PATH: read, write, xattrs, fchmod, mmap, lseek and the rest are EBADF", wrong == 0, wrong);
+    wrong = path_fd_uses(fd, dir);
+    check("O_PATH: fstat, fcntl, dup, fchdir and *at still work", wrong == 0, wrong);
+    sys1(SYS_close, dir);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, file);
+    sys1(SYS_rmdir, dir_name);
 }
 
 /* splice and copy_file_range are declined: ENOSYS, which their callers
@@ -3940,6 +4171,8 @@ int main(void) {
     test_search_permission();
     test_sticky_mkdir();
     test_file_size_limit();
+    test_write_size_limit();
+    test_path_fds();
     test_declined_copies();
     test_control_buffer();
     test_sockets_sent_to_themselves();
