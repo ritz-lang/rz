@@ -33,6 +33,42 @@ else to run. The result is fifteen idle CPUs queued behind one.
 pool reads on an AP, shared ELF pages and the batch class. The shape of the
 problem remains, because it is the design.
 
+### One fresh self-build, measured with the counters
+
+`tools/test_selfbuild_boot.sh` with `REFERENCE=0` builds `ritz1.harland`
+once in the guest, from cold, and prints the build's window as
+`/bin/fwdrate` reports one ([TRACING.md](TRACING.md) "Forwarded calls").
+Kernel 80d384c91 on train base 55d4d5a451d7, KVM, the host otherwise
+quiet but for Aaron's VM:
+
+| Run | calls | forwarded | per 1,000 calls | CPU 0 busy | CPU 0 share of all busy time |
+|---|---|---|---|---|---|
+| `-smp 16`, 1 | 2,146,507 | 73,627 | 34 | 63.0% | 7.3% |
+| `-smp 16`, 2 | 2,146,415 | 73,583 | 34 | 63.6% | 7.4% |
+| `-smp 4` | 2,150,047 | 71,953 | 33 | 20.6% | 7.4% |
+
+Open and Read make 88% of the forwards between them: 92% of Opens and
+20% of Reads are forwarded. In the `-smp 16` runs CPU 1 forwards about
+three times as much as any other AP.
+
+What this does and does not show:
+
+- In one build of one binary CPU 0 is not overloaded: its share is close
+  to the fair 1/16 (6.25%) and far from the 89-91% busy above.
+- It does not cover the six-agent load above. Either the changes since
+  that measurement fixed it, or one `rz build` is not that load; one build
+  cannot tell which. A boot that runs several `rz` at once
+  (`LOAD=tools/load_jobs/six.txt`) is the test that can.
+- A low busy share does not show that waiting for a forward is cheap: the
+  caller's AP waits whether or not CPU 0 is busy.
+- The windows are short (9-21 s). The host's load was read every 30 s,
+  so the two `-smp 16` boots have start and end readings only (6.40 to
+  8.19 and 6.37 to 6.75); no other room's work ran beside any of the
+  three.
+- The longest-stretch figures of these runs are since boot, not since the
+  window opened, and every AP's included its idle time from bring-up to
+  its first process (section 4.7). They are not reported here.
+
 ## 2. Why the BSP-owner model was chosen
 
 SMP_USER.md (#4874, 2026-11-27) put user processes on the APs with these
@@ -58,8 +94,17 @@ assumptions no longer hold:
   "never full" argument was void and `[mbox] full` was seen. Mailboxes
   are now sized by credit (section 4.4).
 - The heap belongs to the BSP and has no lock (mm/heap.ritz), so **any
-  system call that allocates must forward.** This one rule causes most of
-  the forwards.
+  system call that allocates must forward.** It is not what forwards Open
+  and Read, the calls behind most of a build's forwards (section 1). Open
+  is not on the `SYS_LOCAL` allowlist (syscall/runtime/entry.ritz) because
+  of what it touches: `sys_open_view` (fs/syscall.ritz) resolves and holds
+  a runtime-tree path's blob in the BSP's namespace
+  (`namespace_resolve`, `namespace_hold`, `kfs_persist_create` for a
+  create), and opens a durable path in the BSP's pool (`fs_open_pool`).
+  A Read is forwarded (syscall/callsite.ritz, `fs_read_is_local`) when its
+  fd is not a file (a pipe, a pty, the console) or is a pool file whose fd
+  holds no current copy. A per-CPU heap alone makes almost none of those
+  local.
 - The workload is now many build processes per agent across many agents,
   which is a throughput load and the reverse of the workload the model
   was designed for.
@@ -320,7 +365,7 @@ The numbers are stored in the repository and a regression fails the gate.
 | Phase | Work | Removes |
 |---|---|---|
 | 0 | Measure: forwards per system call during a build, heap_used split by use | (guides the rest) |
-| 1 | Per-CPU heap (4.1); review SYS_LOCAL again | most forwards: anything that allocates |
+| 1 | Per-CPU heap (4.1); review SYS_LOCAL again | the forwards made only to allocate; not Open's or Read's (section 2) |
 | 2 | Pipes, ptys, channels, shm as objects (4.2); mailbox credit (4.4) | IPC and tty forwards; the `[mbox] full` class |
 | 3 | Process lifecycle off the BSP (4.3) | spawn, exit and wait storms of a build |
 | 4 | General wait rule (4.4); ST8 rule 3 off the boot CPU | storage rounds, cap grants |

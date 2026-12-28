@@ -34,3 +34,24 @@ work_tree_disk() {
     [ "$rc" -eq 0 ] || echo "FAIL: packing the monorepo into the storage disk at $WORK_TREE failed"
     return "$rc"
 }
+
+# work_tree_disk_copies LAYER DISK SIZE N: as work_tree_disk, with N
+# copies of LAYER's /src/rz at WORK_TREE-1 .. WORK_TREE-N: the load mode's
+# one copy a job (tier1/src/build_load.ritz). The pool stores a content
+# once however many paths hold it, so each copy's .ritz sources end in a
+# comment naming the copy: no two copies share a source blob, and the
+# guest reads each copy's sources from the disk, as separate clones would.
+work_tree_disk_copies() {
+    local root="$2.root" rc=0 k
+    for k in $(seq 1 "$4"); do
+        mkdir -p "$root$WORK_TREE-$k" \
+            && tar -xf "$1" -C "$root$WORK_TREE-$k" --strip-components=3 ./src/rz \
+            && find "$root$WORK_TREE-$k" -type f -name '*.ritz' -print0 \
+                | xargs -0 -r -n 256 bash -c 'for f; do [ -z "$(tail -c 1 "$f")" ] || echo >> "$f"; printf "# load copy %s\n" "$0" >> "$f"; done' "$k" \
+            || { rc=1; break; }
+    done
+    [ "$rc" -eq 0 ] && { "$GOLIATH2" pack "$2" --size "$3" --pool-id "$WORK_TREE_POOL_ID" "$root" >/dev/null || rc=1; }
+    rm -rf "$root"
+    [ "$rc" -eq 0 ] || echo "FAIL: packing $4 copies of the monorepo into the storage disk failed"
+    return "$rc"
+}

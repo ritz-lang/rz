@@ -9,7 +9,19 @@ fn call(nr: i64, name: StrView, calls: i64, forwarded: i64) -> CallRead
     CallRead { nr: nr, name: String.from(name), calls: calls, forwarded: forwarded }
 
 fn cpu(index: i64, busy_ns: i64, idle_ns: i64, forwards: i64) -> CpuRead
-    CpuRead { cpu: index, busy_ns: busy_ns, idle_ns: idle_ns, forwards: forwards, stretch: None }
+    CpuRead {
+        cpu: index, busy_ns: busy_ns, idle_ns: idle_ns, steal_ns: 0, forwards: forwards,
+        buckets: vec_new<Bucket>(), kinds: vec_new<KindCount>()
+    }
+
+fn moved_cpu(index: i64, busy_ns: i64, idle_ns: i64, forwards: i64) -> CpuMoved
+    CpuMoved {
+        cpu: index, busy_ns: busy_ns, idle_ns: idle_ns, steal_ns: 0, forwards: forwards,
+        buckets: vec_new<Bucket>(), kinds: vec_new<KindCount>()
+    }
+
+fn bucket(from_ns: i64, count: i64, site: StrView) -> Bucket
+    Bucket { from_ns: from_ns, count: count, site: String.from(site) }
 
 fn call_reads() -> [2]Vec<CallRead>
     var before: Vec<CallRead> = vec_new<CallRead>()
@@ -89,7 +101,7 @@ fn test_cpus_moved_pairs_cpus_by_index() -> i32
     back.push(cpu(0, 999, 20000, 0))
     back.push(cpu(1, 800, 3200, 99))
     assert cpus_moved(@after, @back).len() == 0, "busy time, then forwards, below the first read"
-    let still = CpuMoved { cpu: 3, busy_ns: 0, idle_ns: 0, forwards: 0, stretch: None }
+    let still = moved_cpu(3, 0, 0, 0)
     assert still.busy_tenths() == 0, "no time, no share"
     0
 
@@ -97,30 +109,141 @@ fn test_cpus_moved_pairs_cpus_by_index() -> i32
 [[test]]
 fn test_cpu0_share_of_busy_time() -> i32
     var moved: Vec<CpuMoved> = vec_new<CpuMoved>()
-    moved.push(CpuMoved { cpu: 0, busy_ns: 900, idle_ns: 100, forwards: 0, stretch: None })
-    moved.push(CpuMoved { cpu: 1, busy_ns: 300, idle_ns: 700, forwards: 12, stretch: None })
-    moved.push(CpuMoved { cpu: 2, busy_ns: 300, idle_ns: 700, forwards: 3, stretch: None })
+    moved.push(moved_cpu(0, 900, 100, 0))
+    moved.push(moved_cpu(1, 300, 700, 12))
+    moved.push(moved_cpu(2, 300, 700, 3))
     assert cpu0_share_tenths(@moved) == 600, "900 of 1500 busy ns is 60.0%"
     let idle: Vec<CpuMoved> = vec_new<CpuMoved>()
     assert cpu0_share_tenths(@idle) == 0, "no CPUs, no share"
     0
 
-# The whole report: the window, the totals, a line per CPU with its
-# stretch when the kernel gave one, and the most forwarded syscalls.
+# The whole report: the window, the totals, a line per CPU with its steal
+# and the window's stretches, and the most forwarded syscalls.
 [[test]]
 fn test_forward_report_text() -> i32
     let reads = call_reads()
     let calls = calls_moved(@reads[0], @reads[1])
     var cpus: Vec<CpuMoved> = vec_new<CpuMoved>()
-    let stretch: Option<String> = Some(String.from("ns=41000 site=syscall:2"))
-    cpus.push(CpuMoved { cpu: 0, busy_ns: 900, idle_ns: 100, forwards: 0, stretch: stretch })
-    cpus.push(CpuMoved { cpu: 1, busy_ns: 300, idle_ns: 700, forwards: 320, stretch: None })
+    var cpu0: CpuMoved = moved_cpu(0, 900, 100, 0)
+    cpu0.steal_ns = 7
+    cpu0.buckets.push(bucket(0, 50, "syscall:0"))
+    cpu0.buckets.push(bucket(100000, 2, "vector:14"))
+    cpu0.buckets.push(bucket(200000, 0, "kernel"))
+    cpu0.buckets.push(bucket(400000, 1, "syscall:2"))
+    cpus.push(cpu0)
+    cpus.push(moved_cpu(1, 300, 700, 320))
     let text = forward_report(@calls, @cpus, 5000, 10)
     var want: String = String.from("FWDRATE 5000 ms\n")
     want.push_str("calls 900 forwarded 320 per_mille 355 cpu0_share 75.0%\n")
     want.push_str("CPUS\n")
-    want.push_str("0 busy 90.0% forwards 0 stretch ns=41000 site=syscall:2\n")
-    want.push_str("1 busy 30.0% forwards 320\n")
+    want.push_str("0 busy 90.0% forwards 0 steal_ns 7 stretches 53 over_budget 3 top from_ns=400000 site=syscall:2 100000:2 400000:1\n")
+    want.push_str("1 busy 30.0% forwards 320 steal_ns 0 stretches 0 over_budget 0\n")
+    want.push_str("KINDS\nopen counted 0 forwarded 300 difference 300\n")
     want.push_str("FORWARDED\nopen 300 of 300\nread 20 of 600\n")
     assert text.as_view().eq(want.as_view()), "the report"
+    0
+
+# A stretches line reads as its edge, count and site; a line missing a
+# field or with a bad number is refused, and a file reads in its order.
+[[test]]
+fn test_bucket_lines_parse_and_bad_ones_are_refused() -> i32
+    match bucket_of_line("from_ns=100000 count=3 site=vector:14")
+        Some(b) =>
+            assert b.from_ns == 100000 and b.count == 3
+            assert b.site.as_view().eq("vector:14")
+        None => assert false, "a whole line"
+    assert bucket_of_line("from_ns=0 count=3").is_none(), "no site"
+    assert bucket_of_line("from_ns=0 count=x site=kernel").is_none(), "a bad count"
+    assert bucket_of_line("from_ns=0 count 3 site=kernel").is_none(), "a word without ="
+    match buckets_of_text("from_ns=0 count=9 site=kernel\nfrom_ns=100000 count=0 site=kernel\n")
+        Some(all) => assert all.len() == 2 and all[1].from_ns == 100000
+        None => assert false, "two lines"
+    assert buckets_of_text("from_ns=0 count=9 site=kernel\nfrom_ns=1\n").is_none(), "one bad line"
+    0
+
+# Over a window a bucket counts its difference with the later read's site;
+# a 60 ms stretch before the window leaves its bucket at 0, a bucket new in
+# the later read counts from 0, and a count that went back drops the CPU.
+[[test]]
+fn test_window_buckets_are_the_difference_of_two_reads() -> i32
+    var before: Vec<CpuRead> = vec_new<CpuRead>()
+    var b0: CpuRead = cpu(0, 0, 0, 0)
+    b0.buckets.push(bucket(0, 100, "kernel"))
+    b0.buckets.push(bucket(100000, 0, "kernel"))
+    b0.buckets.push(bucket(51200000, 1, "kernel"))
+    before.push(b0)
+    var after: Vec<CpuRead> = vec_new<CpuRead>()
+    var a0: CpuRead = cpu(0, 10, 10, 0)
+    a0.steal_ns = 5
+    a0.buckets.push(bucket(0, 160, "syscall:0"))
+    a0.buckets.push(bucket(100000, 1, "syscall:2"))
+    a0.buckets.push(bucket(51200000, 1, "kernel"))
+    a0.buckets.push(bucket(102400000, 0, "kernel"))
+    after.push(a0)
+    let moved = cpus_moved(@before, @after)
+    assert moved.len() == 1
+    let c: @CpuMoved = @moved[0]
+    assert c.steal_ns == 5
+    assert c.stretches() == 61, "60 under budget and 1 over"
+    assert c.over_budget() == 1, "the 60 ms one is before the window"
+    match c.top_bucket()
+        Some(top) => assert top.from_ns == 100000 and top.site.as_view().eq("syscall:2"), "open, in the window"
+        None => assert false, "a bucket rose"
+    var back: Vec<CpuRead> = vec_new<CpuRead>()
+    var k0: CpuRead = cpu(0, 20, 20, 0)
+    k0.steal_ns = 5
+    k0.buckets.push(bucket(0, 1, "kernel"))
+    back.push(k0)
+    assert cpus_moved(@after, @back).len() == 0, "a bucket below its first read"
+    let quiet = moved_cpu(1, 0, 0, 0)
+    assert quiet.top_bucket().is_none() and quiet.over_budget() == 0, "nothing counted"
+    0
+
+fn kind(call: StrView, name: StrView, count: i64) -> KindCount
+    KindCount { call: String.from(call), kind: String.from(name), count: count }
+
+# A forward_kinds file reads as call, kind and count a line; a line short
+# of a field or with a bad count is refused.
+[[test]]
+fn test_kind_lines_parse_and_bad_ones_are_refused() -> i32
+    match kinds_of_text("read pipe 12\nopen pool 3\n")
+        Some(all) =>
+            assert all.len() == 2
+            assert all[0].call.as_view().eq("read") and all[0].kind.as_view().eq("pipe") and all[0].count == 12
+            assert all[1].count == 3
+        None => assert false, "two lines"
+    assert kinds_of_text("read pipe\n").is_none(), "no count"
+    assert kinds_of_text("read pipe x\n").is_none(), "a bad count"
+    0
+
+# The window's kinds are each CPU's difference, added over the CPUs; each
+# count's share is of its own call's, and the opens counted by branch are
+# checked against the Open and Openat forward counters.
+[[test]]
+fn test_kinds_add_over_cpus_and_opens_are_checked() -> i32
+    var before: Vec<CpuRead> = vec_new<CpuRead>()
+    var b1: CpuRead = cpu(1, 0, 0, 0)
+    b1.kinds.push(kind("read", "pipe", 10))
+    b1.kinds.push(kind("read", "pool_file", 0))
+    before.push(b1)
+    before.push(cpu(0, 0, 0, 0))
+    var after: Vec<CpuRead> = vec_new<CpuRead>()
+    var a1: CpuRead = cpu(1, 1, 1, 0)
+    a1.kinds.push(kind("read", "pipe", 13))
+    a1.kinds.push(kind("read", "pool_file", 1))
+    after.push(a1)
+    var a0: CpuRead = cpu(0, 1, 1, 0)
+    a0.kinds.push(kind("read", "pipe", 0))
+    a0.kinds.push(kind("open", "pool", 4))
+    after.push(a0)
+    let moved = cpus_moved(@before, @after)
+    let totals = kind_totals(@moved)
+    assert totals.len() == 3
+    assert totals[0].count == 3 and totals[1].count == 1 and totals[2].count == 4, "pipe, pool_file, pool"
+    var calls: Vec<CallMoved> = vec_new<CallMoved>()
+    calls.push(CallMoved { nr: 0, name: String.from("open"), calls: 6, forwarded: 4 })
+    calls.push(CallMoved { nr: 1, name: String.from("openat"), calls: 1, forwarded: 1 })
+    let text = forward_report(@calls, @moved, 1000, 0)
+    assert text.as_view().contains("KINDS\nread pipe 3 75.0%\nread pool_file 1 25.0%\nopen pool 4 100.0%\n")
+    assert text.as_view().contains("open counted 4 forwarded 5 difference 1\n"), "one openat not counted"
     0

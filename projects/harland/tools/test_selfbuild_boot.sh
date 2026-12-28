@@ -80,6 +80,16 @@
 #                        numbers are the `[selfbuild] counters` lines, with
 #                        no host build beside it to skew them
 #        OVMF_CODE=F     OVMF firmware (default: search the usual paths)
+#        LOAD=JOBFILE    the load mode instead of the build (SMP_SCALE.md
+#                        section 1): JOBFILE's lines are `/home/harland/rz-K
+#                        RZARGS...`, the disk carries one copy of the
+#                        monorepo per job (rz-1 .. rz-N, LOAD_DISK, default
+#                        4G), and the guest runs every job at once
+#                        (`selfbuild_check load`). TARGET is ignored; there
+#                        is no ELF, reference or memory budget. A job that
+#                        exits non-zero, or an `[oom]`, out-of-memory,
+#                        `[mbox]` or panic line makes it a FAIL: an invalid
+#                        run, not a result
 #
 # Exit: 0 pass (or the REQUIRE_KVM skip); 1 a check or a build failed; 3 a
 # required tool or input is missing (SETUP ERROR).
@@ -142,6 +152,14 @@ GUEST_MEM="${GUEST_MEM:-2G}"
 PEAK_BUDGET_MIB="${PEAK_BUDGET_MIB:-640}"
 SMP="${SMP:-4}"
 REFERENCE="${REFERENCE:-1}"
+LOAD="${LOAD:-}"
+LOAD_JOBS=0
+if [ -n "$LOAD" ]; then
+    [ -f "$LOAD" ] || setup_error "no job file: $LOAD"
+    REFERENCE=0
+    LOAD_JOBS=$(grep -cvE '^[[:space:]]*(#|$)' "$LOAD")
+    [ "$LOAD_JOBS" -gt 0 ] || setup_error "$LOAD names no job"
+fi
 
 # The OS image in out/<compiler>/<profile>/, built once per compiler per
 # gate by indium/tools/build_os.sh and consumed read-only here.
@@ -187,8 +205,15 @@ phase stage
 [ "$REFERENCE" = 0 ] || guest_reference_start "$WORK/src/src.tar" "$WORK" "$PACKAGE" "$BIN" "$PROFILE"
 
 INITRAMFS="$WORK/initramfs.tar"
-printf '%s\n' "-- run=/test/selfbuild_check $WORK_TREE/$PACKAGE $BIN$GUEST_PROFILE" > "$WORK/cmdline"
+LOAD_FILES=()
+if [ -n "$LOAD" ]; then
+    printf '%s\n' "-- run=/test/selfbuild_check load /etc/load_jobs" > "$WORK/cmdline"
+    LOAD_FILES=(--file "$LOAD:/etc/load_jobs")
+else
+    printf '%s\n' "-- run=/test/selfbuild_check $WORK_TREE/$PACKAGE $BIN$GUEST_PROFILE" > "$WORK/cmdline"
+fi
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
+    "${LOAD_FILES[@]}" \
     --file "$SHIM:/lib/ritz_start.o" \
     --file "$LINK_SCRIPT:/lib/linker_pie.ld" \
     --layer "$WORK/src/src.tar" \
@@ -212,11 +237,19 @@ done
 
 # kfs keeps /var and /home on virtio-blk device 1, a sparse disk; device 0 is
 # the ESP the firmware boots.
-work_tree_disk "$WORK/src/src.tar" "$WORK/data.img" 1G || exit 1
+if [ -n "$LOAD" ]; then
+    work_tree_disk_copies "$WORK/src/src.tar" "$WORK/data.img" "${LOAD_DISK:-4G}" "$LOAD_JOBS" || exit 1
+else
+    work_tree_disk "$WORK/src/src.tar" "$WORK/data.img" 1G || exit 1
+fi
 phase image
 
 LOG="$WORK/selfbuild.log"
-echo "--- boot: selfbuild_check $PACKAGE $BIN $PROFILE (timeout ${TIMEOUT}s)"
+if [ -n "$LOAD" ]; then
+    echo "--- boot: selfbuild_check load, $LOAD_JOBS jobs from $LOAD (timeout ${TIMEOUT}s)"
+else
+    echo "--- boot: selfbuild_check $PACKAGE $BIN $PROFILE (timeout ${TIMEOUT}s)"
+fi
 started=$(date +%s)
 timeout "$TIMEOUT" qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp "$SMP" -m "$GUEST_MEM" \
     -display none -vga none -no-reboot -monitor none -serial "file:$LOG" \
@@ -239,6 +272,11 @@ echo "guest: -smp $SMP -m $GUEST_MEM; the kernel's PMM at boot:"
 grep -aE "Total pages:|Free pages:" "$LOG" | head -2 | tr -d '\r'
 boot_free=$(grep -aoE "Free pages: +[0-9]+" "$LOG" | head -1 | grep -oE "[0-9]+$")
 low_water=$(grep -aoE "\[exit\] free pages low water [0-9]+" "$LOG" | head -1 | grep -oE "[0-9]+$")
+if grep -aqF "[steal] KVM steal time counted" "$LOG"; then
+    echo "steal: KVM counts it (steal_ns in the counters is real)"
+else
+    echo "steal: not offered to the guest (every steal_ns reads 0)"
+fi
 grep -a '\[selfbuild\]' "$LOG" | tr -d '\r'
 if [ "$qrc" -eq 124 ]; then
     echo "FAIL: the boot did not power off within ${TIMEOUT}s"
@@ -257,8 +295,12 @@ if grep -aqF "[fault]" "$LOG"; then
 fi
 if [ -n "$boot_free" ] && [ -n "$low_water" ]; then
     peak_mib=$(( (boot_free - low_water) * 4 / 1024 ))
-    echo "peak use: ${peak_mib} MiB of $(( boot_free * 4 / 1024 )) MiB free at boot (budget ${PEAK_BUDGET_MIB} MiB)"
-    if [ "$peak_mib" -ge "$PEAK_BUDGET_MIB" ]; then
+    if [ -n "$LOAD" ]; then
+        echo "peak use: ${peak_mib} MiB of $(( boot_free * 4 / 1024 )) MiB free at boot (no budget: the load mode measures it)"
+    else
+        echo "peak use: ${peak_mib} MiB of $(( boot_free * 4 / 1024 )) MiB free at boot (budget ${PEAK_BUDGET_MIB} MiB)"
+    fi
+    if [ -z "$LOAD" ] && [ "$peak_mib" -ge "$PEAK_BUDGET_MIB" ]; then
         echo "FAIL: the boot used ${peak_mib} MiB at its peak, over the ${PEAK_BUDGET_MIB} MiB budget"
         rc=1
     fi
@@ -266,24 +308,37 @@ else
     echo "FAIL: no \"Free pages:\" or \"[exit] free pages low water\" line on the serial console"
     rc=1
 fi
-grep -aqF "[selfbuild] /src is read-only" "$LOG" || { echo "FAIL: a change under /src was not refused EROFS"; rc=1; }
+if [ -n "$LOAD" ]; then
+    if grep -aqE '\[oom\]|out of memory|\[mbox\]' "$LOG"; then
+        echo "FAIL: an invalid run: $(grep -aE '\[oom\]|out of memory|\[mbox\]' "$LOG" | head -1 | tr -d '\r')"
+        rc=1
+    fi
+else
+    grep -aqF "[selfbuild] /src is read-only" "$LOG" || { echo "FAIL: a change under /src was not refused EROFS"; rc=1; }
+fi
 grep -aqF "[selfbuild] ALL PASSED" "$LOG" || { echo "FAIL: selfbuild_check did not report ALL PASSED"; rc=1; }
 grep -aqF "[init] run /test/selfbuild_check exited 0" "$LOG" \
     || { echo "FAIL: init's run mode did not report selfbuild_check's exit 0"; rc=1; }
 GUEST_ELF="$WORK/$BIN"
-python3 "$SCRIPT_DIR/selfbuild_copyout.py" "$LOG" "$WORK/data.img" "$GUEST_ELF" \
-    --goliath2 "$GOLIATH2" --name "$BIN" || rc=1
-if [ "$rc" -eq 0 ] && [ "$(head -c 4 "$GUEST_ELF" | od -An -tx1 | tr -d ' ')" != "7f454c46" ]; then
-    echo "FAIL: the copied $BIN is not an ELF"
-    rc=1
+if [ -z "$LOAD" ]; then
+    python3 "$SCRIPT_DIR/selfbuild_copyout.py" "$LOG" "$WORK/data.img" "$GUEST_ELF" \
+        --goliath2 "$GOLIATH2" --name "$BIN" || rc=1
+    if [ "$rc" -eq 0 ] && [ "$(head -c 4 "$GUEST_ELF" | od -An -tx1 | tr -d ' ')" != "7f454c46" ]; then
+        echo "FAIL: the copied $BIN is not an ELF"
+        rc=1
+    fi
 fi
-if [ "$REFERENCE" = 0 ]; then
+if [ -n "$LOAD" ]; then
+    IDENTICAL="no ELF (the load mode)"
+elif [ "$REFERENCE" = 0 ]; then
     IDENTICAL="its hash unchecked (REFERENCE=0)"
 else
     guest_reference_verdict "harland/tools/test_selfbuild_boot.sh $SHA_CHECK" "$LOG" "$GUEST_ELF" || rc=1
 fi
 phase checks
-echo "selfbuild: $BIN boot wall ${wall}s ($ACCEL)"
+WHAT="$BIN"
+[ -n "$LOAD" ] && WHAT="load of $LOAD_JOBS jobs"
+echo "selfbuild: $WHAT boot wall ${wall}s ($ACCEL)"
 echo "selfbuild: phases (seconds since the start, at each end): ${PHASES[*]}"
 if [ "$rc" -ne 0 ]; then
     echo "----- serial tail -----"
@@ -291,6 +346,10 @@ if [ "$rc" -ne 0 ]; then
     echo
     echo "-----------------------"
     exit 1
+fi
+if [ -n "$LOAD" ]; then
+    echo "PASS: the guest ran $LOAD_JOBS rz jobs at once, every one exited 0 ($ACCEL)"
+    exit 0
 fi
 echo "PASS: the guest built $BIN ($PROFILE) with ritz1 -> rllvm -> rld, $IDENTICAL ($ACCEL)"
 exit 0

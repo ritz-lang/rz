@@ -1,5 +1,5 @@
-# Harland's longest non-preemptible stretch per CPU (/sys/cpu/<n>/stretch,
-# docs/SMP_SCALE.md 4.7)
+# Harland's non-preemptible stretches per CPU (/sys/cpu/<n>/stretch and
+# /sys/cpu/<n>/stretches, docs/SMP_SCALE.md 4.7)
 #
 # The kernel is not preemptible: from the moment a CPU enters it from user
 # mode, or switches onto a process's kernel context, until it returns to
@@ -14,6 +14,17 @@
 # site. A process's site is remembered, so the stretch that resumes it
 # (a forwarded call running on the BSP, a call that blocked) carries the
 # site of the call it is finishing.
+#
+# Each finished stretch is also counted in one of STRETCH_BUCKETS duration
+# buckets, which keep the site of the last stretch counted in them. Counts
+# only rise, so a reader takes a window's buckets as the difference of two
+# reads: a bucket whose count rose has a last site from inside the window,
+# and the highest such bucket bounds the window's longest stretch. Bucket 0
+# holds the stretches under the budget, bucket k the ones from budget
+# * 2^(k-1) up to budget * 2^k, and the last has no upper edge; so the
+# stretches over budget are a count, not an estimate. The budget is set in
+# TSC cycles once the TSC is calibrated (stretch_set_budget); a stretch that
+# ends before then is in no bucket.
 #
 # Each CPU writes only its own clock, and a process's site is written only
 # by the CPU running it, with plain stores. A reader on another CPU can see
@@ -52,12 +63,49 @@ pub struct Stretch
     cycles: u64
     site: Site
 
+# The budget a stretch should stay under (SMP_SCALE.md 4.7): bucket 1's
+# lower edge.
+pub const STRETCH_BUDGET_US: u64 = 100
+const NS_PER_US: u64 = 1000
+
+# The duration buckets each CPU counts its stretches in.
+pub const STRETCH_BUCKETS: i64 = 16
+
+# One duration bucket: the stretches counted in it since boot, and the site
+# of the last one (Site.Kernel while the count is 0).
+pub struct StretchBucket
+    count: u64
+    last: Site
+
+# The bucket a stretch of `cycles` falls in when the budget is `budget`
+# cycles (above 0): 0 under it, then k for budget * 2^(k-1) <= cycles <
+# budget * 2^k, the last bucket open above.
+pub fn stretch_bucket_of(cycles: u64, budget: u64) -> i64
+    if cycles < budget
+        return 0
+    var bucket: i64 = 1
+    var edge: u64 = budget
+    # cycles >= 2 * edge, without forming 2 * edge.
+    while bucket < STRETCH_BUCKETS - 1 and cycles / 2 >= edge
+        edge = edge * 2
+        bucket += 1
+    bucket
+
+# Bucket `bucket`'s lower edge in ns: 0, then the budget times a power of
+# two. Exact, as the budget is a whole number of microseconds.
+pub fn stretch_bucket_floor_ns(bucket: i64) -> u64
+    if bucket <= 0
+        return 0
+    (STRETCH_BUDGET_US * NS_PER_US) << ((bucket - 1) as u64)
+
 # One CPU's stretch record, in TSC cycles.
 pub struct StretchClock
     open: bool          # a stretch began at `since` and has not ended
     since: u64
     site: Site          # the open stretch's cause
     longest: Stretch    # the longest finished stretch since boot
+    budget: u64         # bucket 1's lower edge in cycles; 0: not yet known
+    buckets: [16]StretchBucket      # STRETCH_BUCKETS
 
 # `later - earlier`, or 0 if `later` reads before `earlier`.
 fn cycles_between(earlier: u64, later: u64) -> u64
@@ -66,10 +114,17 @@ fn cycles_between(earlier: u64, later: u64) -> u64
     later - earlier
 
 impl StretchClock
-    # A CPU with no stretch open and none recorded.
-    pub fn new() -> StretchClock
+    # A CPU with no stretch open and none recorded, bucketing against
+    # `budget` cycles (0: count none until it is set).
+    pub fn new(budget: u64) -> StretchClock
         let none = Stretch { cycles: 0, site: Site.Kernel }
-        StretchClock { open: false, since: 0, site: Site.Kernel, longest: none }
+        StretchClock { open: false, since: 0, site: Site.Kernel, longest: none, budget: budget }
+
+    # Bucket `bucket`'s record; an empty one for an index outside the table.
+    pub fn bucket(self: @StretchClock, bucket: i64) -> StretchBucket
+        if not (0 <= bucket < STRETCH_BUCKETS)
+            return StretchBucket { count: 0, last: Site.Kernel }
+        self.buckets[bucket]
 
     # A stretch for `site` begins at `now`. One still open ends there first.
     pub fn begin(self: @&StretchClock, now: u64, site: Site)
@@ -83,8 +138,9 @@ impl StretchClock
     pub fn name(self: @&StretchClock, site: Site)
         self.site = site
 
-    # The open stretch ends at `now`, and is the longest if it is longer
-    # than every one before; nothing when none is open.
+    # The open stretch ends at `now`: it is counted in its bucket, and is
+    # the longest if it is longer than every one before. Nothing when none
+    # is open.
     pub fn end(self: @&StretchClock, now: u64)
         if not self.open
             return
@@ -92,6 +148,10 @@ impl StretchClock
         let cycles: u64 = cycles_between(self.since, now)
         if cycles > self.longest.cycles
             self.longest = Stretch { cycles: cycles, site: self.site }
+        if self.budget == 0
+            return
+        let at: i64 = stretch_bucket_of(cycles, self.budget)
+        self.buckets[at] = StretchBucket { count: self.buckets[at].count + 1, last: self.site }
 
 # The last site each process slot's process gave a stretch, and that
 # process's pid: a new pid in the slot has none until its own, and a
@@ -102,6 +162,7 @@ struct ProcSite
 
 var g_clocks: [64]StretchClock          # MAX_CPUS
 var g_proc_sites: [512]ProcSite         # MAX_PROCS
+var g_budget: u64 = 0                   # every clock's budget, in cycles
 
 fn known_cpu(cpu: i32) -> bool
     0 <= cpu < MAX_CPUS
@@ -109,12 +170,21 @@ fn known_cpu(cpu: i32) -> bool
 fn known_slot(slot: i32) -> bool
     0 <= slot < MAX_PROCS
 
-# Every CPU and slot back to no record: a host test's fresh start.
+# Every CPU and slot back to no record, keeping the budget: a host test's
+# fresh start.
 pub fn stretch_reset()
     for cpu in 0..MAX_CPUS
-        g_clocks[cpu] = StretchClock.new()
+        g_clocks[cpu] = StretchClock.new(g_budget)
     for slot in 0..MAX_PROCS
         g_proc_sites[slot] = ProcSite { pid: 0, site: Site.Kernel }
+
+# The budget is `cycles` TSC cycles on every CPU from now on: the TSC
+# calibration's STRETCH_BUDGET_US (arch/x86_64/tsc_boot.ritz), before any
+# AP starts.
+pub fn stretch_set_budget(cycles: u64)
+    g_budget = cycles
+    for cpu in 0..MAX_CPUS
+        g_clocks[cpu].budget = cycles
 
 # CPU `cpu` entered the kernel from user mode at `now`. Its cause is named
 # by the handler (stretch_name); until then it is a kernel one.
@@ -158,3 +228,10 @@ pub fn stretch_longest(cpu: i32) -> Option<Stretch>
     if not known_cpu(cpu) or g_clocks[cpu].longest.cycles == 0
         return None
     Some(g_clocks[cpu].longest)
+
+# CPU `cpu`'s bucket `bucket` (0 to STRETCH_BUCKETS - 1); None for either
+# index outside its table.
+pub fn stretch_bucket(cpu: i32, bucket: i64) -> Option<StretchBucket>
+    if not known_cpu(cpu) or not (0 <= bucket < STRETCH_BUCKETS)
+        return None
+    Some(g_clocks[cpu].bucket(bucket))

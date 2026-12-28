@@ -43,7 +43,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count and table |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
 | `/sys/cpu/table` | File | CpuTable | one line per CPU: cpu, apic_id, started, busy_ns, idle_ns, tab-separated |
-| `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns, steal_ns, isolated, forwards, wakes, kicks, stretch |
+| `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns, steal_ns, isolated, forwards, wakes, kicks, stretch, stretches, forward_kinds |
 | `/sys/cpu/<n>/apic_id` | File | CpuApicId | that CPU's Local APIC ID |
 | `/sys/cpu/<n>/started` | File | CpuStarted | 1 once the CPU has started, else 0 |
 | `/sys/cpu/<n>/busy_ns` | File | CpuBusyNs | ns busy since the CPU joined the scheduler |
@@ -54,6 +54,8 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/cpu/<n>/wakes` | File | CpuWakes | `switch=N kick=N wait=N`: the wakes of processes on it since boot, by path: run next on a CPU the waker lent, a kick to pick again at once, or none until its next pick |
 | `/sys/cpu/<n>/kicks` | File | CpuKicks | `user=N user_ns=N idle=N idle_ns=N kernel=N kernel_ns=N`: kick IPIs taken since boot and their summed time from the sender's ICR write to the handler, by where each landed; kernel ones may include time with interrupts off |
 | `/sys/cpu/<n>/stretch` | File | CpuStretch | `ns=N site=S`: the longest stretch since boot the CPU ran kernel code without a switch point, from an entry from user mode or a switch onto a process until its return to user mode, its next switch or idle, and what it was for: `syscall:<nr>`, `vector:<n>` (an interrupt or exception from user mode) or `kernel`; a resumed process's stretch carries the site of the call it resumes, and time in a guest counts; `ns=0 site=kernel` before the first |
+| `/sys/cpu/<n>/stretches` | File | CpuStretches | one line a duration bucket, `from_ns=F count=N site=S`: the stretches (as in stretch) since boot whose length is at least F ns and under the next line's F, the last line's unbounded; S is the site of the last one counted, `kernel` while N is 0. The second line's F is the 100 us budget and each line after doubles it, so the lines from the second count the stretches over budget; counts only rise, and a window's are the difference of two reads |
+| `/sys/cpu/<n>/forward_kinds` | File | CpuForwardKinds | one line a count, `<call> <kind> N`: the Reads, Writes and Closes made on the CPU and forwarded to the BSP, by the kind of fd each named (`console`, `pipe`, `pty`, `null`, `pool_op`, `pool_file`, `pool_dir`, `sys`, `runtime_file`, `closed`), then `open <branch> N` on the BSP's file only: the forwarded Opens and Openats by the branch of the open they took (`refused`, `passage`, `null`, `sys`, `pool`, `runtime_dir`, `runtime_create`, `runtime_file`); counts only rise |
 | `/sys/mem` | Dir | Dir | the memory counters |
 | `/sys/mem/free_pages` | File | MemFreePages | pages free now |
 | `/sys/mem/total_pages` | File | MemTotalPages | pages the allocator manages |

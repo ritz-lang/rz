@@ -1,12 +1,16 @@
-# Harland's longest non-preemptible stretch per CPU (kernel/src/proc/
-# stretch.ritz): the record behind /sys/cpu/<n>/stretch, run on the host
-# with made-up TSC readings.
+# Harland's non-preemptible stretches per CPU (kernel/src/proc/
+# stretch.ritz): the records behind /sys/cpu/<n>/stretch and stretches, run
+# on the host with made-up TSC readings.
 
 import ritzlib.option { Option }
 import proc.stretch {
-    Site, Stretch, StretchClock, stretch_reset, stretch_enter, stretch_name, stretch_name_current,
-    stretch_leave, stretch_switch, stretch_longest
+    STRETCH_BUCKETS, Site, Stretch, StretchBucket, StretchClock, stretch_bucket_of,
+    stretch_bucket_floor_ns, stretch_reset, stretch_set_budget, stretch_enter, stretch_name,
+    stretch_name_current, stretch_leave, stretch_switch, stretch_longest, stretch_bucket
 }
+
+# A made-up budget in cycles: 100 us at 10 MHz.
+const BUDGET: u64 = 1000
 
 # proc.table reaches the CPU through these hooks (arch/x86_64/percpu.ritz,
 # sync/idle.ritz in the kernel); nothing here runs them.
@@ -39,7 +43,7 @@ fn longest(cpu: i32) -> Stretch
 # it ended; a shorter one after it changes nothing.
 [[test]]
 fn test_clock_keeps_the_longest_stretch_and_its_site() -> i32
-    var c = StretchClock.new()
+    var c = StretchClock.new(0)
     c.begin(100, Site.Kernel)
     c.name(syscall(2))
     c.end(400)              # 300, open
@@ -55,7 +59,7 @@ fn test_clock_keeps_the_longest_stretch_and_its_site() -> i32
 # nothing.
 [[test]]
 fn test_clock_closes_an_open_stretch_on_begin_and_ignores_strays() -> i32
-    var c = StretchClock.new()
+    var c = StretchClock.new(0)
     c.end(50)
     c.name(syscall(9))
     assert c.longest.cycles == 0, "nothing was open"
@@ -151,4 +155,119 @@ fn test_name_current_names_the_cpus_stretch() -> i32
     stretch_name_current(0, syscall(39))
     stretch_leave(0, 70)
     assert number(longest(0).site) == 39, "getpid's number"
+    0
+
+# CPU `cpu`'s bucket `k`. Fails the calling test for an index outside the
+# tables.
+[[test_helper]]
+fn bucket(cpu: i32, k: i64) -> StretchBucket
+    match stretch_bucket(cpu, k)
+        Some(b) => b
+        None =>
+            assert false, "a bucket in the table"
+            StretchBucket { count: 0, last: Site.Kernel }
+
+# Bucket 0 is under the budget, bucket k from budget * 2^(k-1) up to
+# budget * 2^k, and the last is open above.
+[[test]]
+fn test_bucket_edges_double_from_the_budget() -> i32
+    assert stretch_bucket_of(0, BUDGET) == 0
+    assert stretch_bucket_of(BUDGET - 1, BUDGET) == 0, "just under budget"
+    assert stretch_bucket_of(BUDGET, BUDGET) == 1, "at budget is over it"
+    assert stretch_bucket_of(2 * BUDGET - 1, BUDGET) == 1
+    assert stretch_bucket_of(2 * BUDGET, BUDGET) == 2
+    assert stretch_bucket_of(4 * BUDGET - 1, BUDGET) == 2
+    assert stretch_bucket_of(4 * BUDGET, BUDGET) == 3
+    assert stretch_bucket_of((BUDGET << 14) - 1, BUDGET) == 14
+    assert stretch_bucket_of(BUDGET << 14, BUDGET) == STRETCH_BUCKETS - 1, "the open top"
+    assert stretch_bucket_of(BUDGET << 40, BUDGET) == STRETCH_BUCKETS - 1, "far above"
+    0
+
+# The edges in ns: 0, then 100 us times a power of two, exactly.
+[[test]]
+fn test_bucket_floors_are_the_budget_times_powers_of_two() -> i32
+    assert stretch_bucket_floor_ns(0) == 0
+    assert stretch_bucket_floor_ns(1) == 100000, "the 100 us budget"
+    assert stretch_bucket_floor_ns(2) == 200000
+    assert stretch_bucket_floor_ns(3) == 400000
+    assert stretch_bucket_floor_ns(STRETCH_BUCKETS - 1) == 1638400000, "100 us * 2^14"
+    0
+
+# Each finished stretch is counted in its bucket, which keeps the site of
+# the last one counted; the longest is kept beside them.
+[[test]]
+fn test_clock_counts_each_stretch_with_its_bucket_last_site() -> i32
+    var c = StretchClock.new(BUDGET)
+    c.begin(0, syscall(0))
+    c.end(10)                   # 10: under budget
+    c.begin(100, syscall(2))
+    c.end(1600)                 # 1500: bucket 1
+    c.begin(2000, Site.Vector(14))
+    c.end(3200)                 # 1200: bucket 1, the last there
+    c.begin(4000, syscall(57))
+    c.end(9000)                 # 5000: bucket 3
+    assert c.bucket(0).count == 1 and number(c.bucket(0).last) == 0, "read"
+    assert c.bucket(1).count == 2, "two over budget, under twice it"
+    assert c.bucket(1).last.kind_name().eq("vector") and number(c.bucket(1).last) == 14, "the later one"
+    assert c.bucket(2).count == 0
+    assert c.bucket(3).count == 1 and number(c.bucket(3).last) == 57, "spawn"
+    assert c.longest.cycles == 5000
+    assert c.bucket(-1).count == 0 and c.bucket(STRETCH_BUCKETS).count == 0, "outside the table"
+    0
+
+# Before the budget is known no stretch is bucketed; the longest is still
+# kept.
+[[test]]
+fn test_clock_without_a_budget_counts_no_bucket() -> i32
+    var c = StretchClock.new(0)
+    c.begin(0, syscall(1))
+    c.end(5000)
+    for k in 0..STRETCH_BUCKETS
+        assert c.bucket(k).count == 0
+    assert c.longest.cycles == 5000
+    0
+
+# A window is two reads: a long stretch before it leaves its bucket's count
+# unchanged across the window, while the since-boot longest still shows
+# it; the buckets that rose hold the window's stretches and their sites.
+[[test]]
+fn test_a_stretch_before_the_window_does_not_show_in_it() -> i32
+    stretch_set_budget(BUDGET)
+    stretch_reset()
+    stretch_enter(2, 0)
+    stretch_name(2, 4, 40, syscall(2))
+    stretch_leave(2, 600 * BUDGET)          # 60 ms: bucket 10
+    let opened: StretchBucket = bucket(2, 10)
+    let over_before: u64 = bucket(2, 1).count
+    stretch_enter(2, 700 * BUDGET)
+    stretch_name(2, 4, 40, syscall(0))
+    stretch_leave(2, 700 * BUDGET + 1500)   # 150 us: bucket 1
+    stretch_enter(2, 800 * BUDGET)
+    stretch_leave(2, 800 * BUDGET + 20)     # under budget
+    assert bucket(2, 10).count - opened.count == 0, "the 60 ms one is before the window"
+    assert bucket(2, 1).count - over_before == 1, "one over budget in the window"
+    assert number(bucket(2, 1).last) == 0, "and it was a read"
+    assert bucket(2, 0).count == 1
+    assert longest(2).cycles == 600 * BUDGET, "since boot, the 60 ms one"
+    assert stretch_bucket(2, STRETCH_BUCKETS).is_none() and stretch_bucket(64, 0).is_none(), "outside"
+    stretch_set_budget(0)
+    0
+
+# An AP's bring-up: the self-test's SYSCALL opens a stretch that never
+# returns to user; sched_ap_enter's switch to idle closes it, so the idle
+# time up to the AP's first process is not counted. Only the first part
+# is a stretch.
+[[test]]
+fn test_an_ap_entering_idle_closes_its_self_test_stretch() -> i32
+    stretch_set_budget(BUDGET)
+    stretch_reset()
+    stretch_enter(5, 0)                         # the self-test's SYSCALL
+    stretch_switch(5, 300, -1, 0)               # sched_ap_enter
+    stretch_switch(5, 15000 * BUDGET, 3, 30)    # 1.5 s later, its first process
+    stretch_leave(5, 15000 * BUDGET + 40)
+    assert longest(5).cycles == 300, "the self-test, not the idle 1.5 s"
+    assert bucket(5, 0).count == 2, "both under budget"
+    for k in 1..STRETCH_BUCKETS
+        assert bucket(5, k).count == 0, "none over"
+    stretch_set_budget(0)
     0

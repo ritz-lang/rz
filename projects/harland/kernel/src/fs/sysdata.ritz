@@ -39,7 +39,7 @@ import fs.sys {
     sys_storage_child, sys_syscall_child, sys_job_child, sys_pool_child, fmt_limit_line,
     state_name, fmt_u64_line, fmt_hex_prefixed_line, fmt_text_line, fmt_pci_addr, pci_addr_view,
     ProcRow, CpuRow, fmt_proc_row, fmt_cpu_row, fmt_pool_line, fmt_named_counts, NamedCount,
-    fmt_stretch_line
+    fmt_stretch_line, fmt_stretch_buckets, BucketLine, fmt_forward_kinds, KindLine
 }
 import fs.stat { FileKind, Stat, stat_record }
 import fs.persist { SaveStats }
@@ -52,7 +52,14 @@ import fs.dirent { DirentFill, dirent_put, DT_REG, DT_DIR }
 import fs.pipe { PIPE_MAX, pipe_count }
 import mm.heap { kalloc, kfree, heap_get_used, heap_get_free, heap_held_for }
 import mm.heap_use { HeapUse, HeapCounts, HeapSplit }
-import proc.stretch { Stretch, stretch_longest }
+import proc.fwd_kinds {
+    FD_CALLS, FD_CLASSES, OPEN_BRANCHES, fd_call_name, fd_class_name, open_branch_name,
+    fwd_kinds_fd, fwd_kinds_open
+}
+import proc.stretch {
+    STRETCH_BUCKETS, Site, Stretch, StretchBucket, stretch_bucket, stretch_bucket_floor_ns,
+    stretch_longest
+}
 import mm.pmm { PAGE_SIZE, pmm_get_free_pages, pmm_get_total_pages, pmm_free_low_water }
 import mm.vmm { vmm_resident_pages }
 import mm.shm { MAX_SHM_OBJECTS, shm_object_count }
@@ -77,7 +84,7 @@ import drivers.pci { PciDevice, pci_get_device_count, pci_get_device, pci_dev_si
 import proc.job { JobUsage, MAX_JOBS, g_jobs }
 import proc.table {
     PROC_ZOMBIE, MAX_PROCS, proc_at, proc_live_count, proc_state, proc_name, proc_cwd_of,
-    proc_cmdline, proc_last_cpu, proc_job,
+    proc_cmdline, proc_last_cpu, proc_job, PROC_BSP_CPU,
     proc_home, proc_io_bytes, proc_syscalls, proc_class, IoDir, PROC_FREE, WakePaths,
     proc_wake_paths
 }
@@ -560,6 +567,8 @@ fn snapshot_cpu(index: i32, field: CpuField) -> Result<SysSnapshot, Errno>
         CpuField.Wakes => snapshot_wakes(proc_wake_paths(index))
         CpuField.Kicks => snapshot_kicks(kick_times(index))
         CpuField.Stretch => snapshot_stretch(stretch_longest(index))
+        CpuField.Stretches => snapshot_stretches(index)
+        CpuField.ForwardKinds => snapshot_forward_kinds(index)
 
 # A /sys/cpu/<n>/stretch file: the longest stretch in ns and its site.
 fn snapshot_stretch(longest: Option<Stretch>) -> Result<SysSnapshot, Errno>
@@ -572,6 +581,45 @@ fn snapshot_stretch(longest: Option<Stretch>) -> Result<SysSnapshot, Errno>
         None => fmt_stretch_line(0, "kernel", None, out)
     match line
         Some(n) => copy_snapshot(out, n)
+        None => Err(Errno.Range)
+
+# A /sys/cpu/<n>/stretches file: CPU `index`'s duration buckets, a line each.
+fn snapshot_stretches(index: i32) -> Result<SysSnapshot, Errno>
+    var lines: [16]BucketLine       # STRETCH_BUCKETS
+    for k in 0..STRETCH_BUCKETS
+        let none = StretchBucket { count: 0, last: Site.Kernel }
+        let b: StretchBucket = stretch_bucket(index, k).unwrap_or(none)
+        lines[k] = BucketLine {
+            from_ns: stretch_bucket_floor_ns(k), count: b.count, kind: b.last.kind_name(),
+            code: b.last.number()
+        }
+    var buf: [1536]u8
+    let out: Span<u8> = @buf
+    match fmt_stretch_buckets(@lines, out)
+        Some(n) => copy_snapshot(out, n)
+        None => Err(Errno.Range)
+
+# A /sys/cpu/<n>/forward_kinds file: CPU `index`'s forwarded fd calls by
+# call and fd kind, then on the BSP its forwarded opens by branch.
+fn snapshot_forward_kinds(index: i32) -> Result<SysSnapshot, Errno>
+    var lines: [38]KindLine         # FD_CALLS * FD_CLASSES + OPEN_BRANCHES
+    var n: i64 = 0
+    for call in 0..FD_CALLS
+        for class in 0..FD_CLASSES
+            let count: u64 = fwd_kinds_fd(index, call, class)
+            let kind: StrView = fd_class_name(class)
+            lines[n] = KindLine { call: fd_call_name(call), kind: kind, count: count }
+            n += 1
+    if index == PROC_BSP_CPU
+        for branch in 0..OPEN_BRANCHES
+            let count: u64 = fwd_kinds_open(index, branch)
+            lines[n] = KindLine { call: "open", kind: open_branch_name(branch), count: count }
+            n += 1
+    var buf: [1536]u8
+    let out: Span<u8> = @buf
+    let shown: [KindLine] = @lines
+    match fmt_forward_kinds(shown.slice(0, n), out)
+        Some(len) => copy_snapshot(out, len)
         None => Err(Errno.Range)
 
 # CPU `index`'s busy and idle TSC cycles as of this read.
@@ -991,6 +1039,10 @@ fn cpu_dir_child(cpu: i32, index: i32, out: Span<u8>) -> i64
         return copy_name(out, "kicks")
     if index == 9
         return copy_name(out, "stretch")
+    if index == 10
+        return copy_name(out, "stretches")
+    if index == 11
+        return copy_name(out, "forward_kinds")
     0
 
 # The `index`th registered syscall's number, as a name.
