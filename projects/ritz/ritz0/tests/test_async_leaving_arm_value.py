@@ -15,10 +15,9 @@ value" in the local's field, and the emitter crashed on the store
 (`'_Undefined' object has no attribute 'type'`).
 
 The rows: the reported program; `break`, `continue` and `return` in the
-inner match; the inner match as a statement; an owned scrutinee.  The owned
-row checks values only: the payload an inner `match next` takes out of the
-outer arm's binding is not dropped when the scrutinee is an await's result,
-in a match emitted whole as well as in a lowered one.  ritz0 only.
+inner match; the inner match as a statement; an owned scrutinee, whose
+payload an inner `match next` takes out of the outer arm's binding: each is
+dropped once (LANGUAGE_SPEC §16.5).  ritz0 only.
 """
 
 from __future__ import annotations
@@ -194,8 +193,12 @@ fn main() -> i32
         return 3
     if run(3, -1) != 6 or run(3, 1) != -40
         return 4
-    if run(4, -1) != 6 or run(4, 1) != -40
+    g_drops = 0
+    if run(4, -1) != 6 or g_drops != 3
         return 5
+    g_drops = 0
+    if run(4, 1) != -40 or g_drops != 2
+        return 6
     0
 """,
 }

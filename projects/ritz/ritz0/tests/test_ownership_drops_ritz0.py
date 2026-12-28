@@ -639,11 +639,12 @@ fn f(c: bool)
     peek(@m.d.t)
     look(@m.d)
 """, "true", 123),
-    # As for `make().t`: no partial drops of a temporary.
+    # The rest of the temporary drops at the end of the statement, `u` at
+    # the end of the fn.
     "temporary_nested_field": ("""\
 fn f(c: bool)
     var u = mid().d.t
-""", "true", 1),
+""", "true", 231),
 }
 
 # name -> (body defining `fn f()`, the moved path the error names).

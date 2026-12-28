@@ -738,11 +738,32 @@ class MoveWalk:
         elif self._check_global_move_out(expr):
             pass
         elif self.types.is_move_only(self._field_path_type(expr)):
-            # Moving a move-only field out of a temporary: the rest of
-            # the temporary isn't dropped either (no partial drops).
-            while isinstance(expr, rast.Field):
-                expr = expr.expr
-            self._unmark_temporary(expr)
+            self._move_out_of_temporary(expr)
+
+    def _move_out_of_temporary(self, moved: rast.Field) -> None:
+        """`f().a.b` moves a move-only field out of a temporary: the
+        temporary is still dropped at the end of its statement, all but the
+        part moved out (`temp_moved`, its paths), as a binding's is (§13.6).
+        A part of a type with its own `drop` is not taken apart: that drop
+        would see a half-moved value, so the whole is left undropped."""
+        fields: List[str] = []
+        temp = moved
+        while isinstance(temp, rast.Field):
+            fields.append(temp.field)
+            temp = temp.expr
+        fields.reverse()
+        while isinstance(temp, rast.Grouped):
+            temp = temp.expr
+        if getattr(temp, 'drop_temp', None) is None:
+            return
+        owner = self.types.resolve(temp.drop_temp)
+        for name in fields:
+            if owner is None or self.types.has_own_drop(owner):
+                self._unmark_temporary(temp)
+                return
+            owner = self.types.resolve(self._part_type(owner, name))
+        temp.temp_moved = getattr(temp, 'temp_moved', set()) | {'.'.join(fields)}
+        moved.moves_field = True
 
     def _expr_index(self, expr: rast.Index, is_move_context: bool) -> None:
         self._check_expr(expr.expr, is_move_context=False)

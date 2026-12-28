@@ -104,7 +104,8 @@ class StmtEmitter:
             return False
 
         elif isinstance(stmt, rast.DropPlace):
-            self._emit_drop_glue(self._emit_lvalue_addr(stmt.place), stmt.type)
+            parts = {path: self._emit_lvalue_addr(flag) for path, flag in (stmt.field_flags or {}).items()}
+            self._emit_drop_glue(self._emit_lvalue_addr(stmt.place), stmt.type, field_flags=parts or None)
             return False
 
         elif isinstance(stmt, rast.AsmStmt):
@@ -805,12 +806,16 @@ class StmtEmitter:
         cont_block = self.current_fn.append_basic_block("drop.old_local.cont")
         self.builder.cbranch(owns, drop_block, cont_block)
         self.builder.position_at_end(drop_block)
-        self._emit_drop_glue(place, ty)
+        # The parts moved out of the old value (`stmt.part_flags`) are not
+        # its to drop; `v` is whole.
+        parts = getattr(stmt, 'part_flags', None) or {}
+        self._emit_drop_glue(place, ty, field_flags={p: self._emit_lvalue_addr(f) for p, f in parts.items()} or None)
         self.builder.branch(cont_block)
         self.builder.position_at_end(cont_block)
         self.builder.store(val, place)
-        self._emit_stmt(rast.AssignStmt(span=stmt.span, target=live,
-                                        value=rast.BoolLit(span=stmt.span, value=True)))
+        for flag in [live, *parts.values()]:
+            self._emit_stmt(rast.AssignStmt(span=stmt.span, target=flag,
+                                            value=rast.BoolLit(span=stmt.span, value=True)))
 
     def _emit_expr_stmt(self, stmt: rast.ExprStmt) -> Union[bool, ir.Value, None]:
         """Emit an expression statement whose value is discarded (#2137)."""

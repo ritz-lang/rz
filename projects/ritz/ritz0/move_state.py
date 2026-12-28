@@ -218,6 +218,14 @@ class MoveTypes:
     def _is_param(self, ty: rast.Type | None) -> bool:
         return isinstance(ty, rast.NamedType) and not ty.args and ty.name in self.params
 
+    def add_drop_types(self, names) -> None:
+        """Types implementing `Drop` that the module's items don't name yet
+        (an async fn's future, added as it is lowered).  Every cached answer
+        may change."""
+        self.drop_types.update(names)
+        self._caches.clear()
+        self._cache = self._caches.setdefault(self.params, {})
+
     def has_own_drop(self, ty: rast.Type) -> bool:
         return isinstance(ty, rast.NamedType) and ty.name in self.drop_types
 

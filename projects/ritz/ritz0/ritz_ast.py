@@ -14,7 +14,7 @@ RERITZ Extensions:
 
 from dataclasses import dataclass, field
 from enum import Enum, auto
-from typing import List, Optional, Any, Tuple, Union
+from typing import Dict, List, Optional, Any, Tuple, Union
 from tokens import Span
 
 
@@ -844,6 +844,9 @@ class DropPlace(Stmt):
     """
     place: Expr
     type: Type
+    # The live flag of each field path moved out of the value on some path,
+    # as a place: the drop skips a part whose flag is clear.
+    field_flags: Optional[Dict[str, Expr]] = None
 
 
 @dataclass

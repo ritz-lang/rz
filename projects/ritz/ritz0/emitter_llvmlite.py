@@ -3451,6 +3451,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Methods and enums too: a poll source's `Option<T>`.
         fn_sigs = DeclSigs.of_module(module)
         fn_sigs.move_only = self.move_types.is_move_only
+        fn_sigs.part_type = self._part_of_type
         fn_sigs.retype = self._retype_rewritten
 
         # First pass: every async fn and async method, by symbol, before any
@@ -3484,6 +3485,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 raise EmitError(str(e), e.span) from None
             except Exception as e:
                 raise self._unlowered(fn, e) from e
+        # Every future drops what it holds (its `impl Drop`, drop_impl), so
+        # each is move-only, a future another holds too.
+        self.move_types.add_drop_types(future_type_name(symbol) for _, _, symbol in found)
         cycle = self_await([(symbol, fn.name.split('$', 1)[0], analyses[id(fn)].contains)
                             for _, fn, symbol in found if id(fn) in analyses])
         if cycle is not None:
@@ -3508,13 +3512,17 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if source is None and owner is not fn:
                 source = getattr(owner, 'source_file', None)
             sm.future_struct.future_of = (symbol, bool(getattr(fn, 'is_monomorphized', False)))
-            for gen in (sm.future_struct, sm.constructor_fn, sm.poll_fn):
+            drop_fn = sm.drop_impl.methods[0]
+            for gen in (sm.future_struct, sm.constructor_fn, sm.poll_fn, sm.drop_impl, drop_fn):
                 if source is not None:
                     gen.source_file = source
                 gen.is_pub = getattr(fn, 'is_pub', False)
             for gen in (sm.constructor_fn, sm.poll_fn):
                 if getattr(fn, 'is_monomorphized', False):
                     gen.is_monomorphized = True
+            # Each object that lays the future out defines its own drop, as
+            # ritz1 does: two files' private `step` each have a `step$Future`.
+            drop_fn.generated = True
             return sm
 
         symbols = {id(fn): symbol for _, fn, symbol in found}
@@ -3522,6 +3530,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if isinstance(item, rast.FnDef) and getattr(item, 'is_async', False):
                 sm = lowered(item, item, item.name)
                 new_items.append(sm.future_struct)     # The Future struct
+                new_items.append(sm.drop_impl)
                 # Special handling for async main: rename constructor, add wrapper
                 if item.name == 'main':
                     # Rename constructor: main -> __main_future
@@ -3551,6 +3560,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                             setattr(ctor, attr, getattr(method, attr))
                     impl.methods.append(ctor)
                     new_items.append(sm.future_struct)
+                    new_items.append(sm.drop_impl)
                     new_items.append(sm.poll_fn)
                 new_items.append(impl)
             else:
@@ -3558,6 +3568,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # Return modified module
         return rast.Module(items=new_items, span=module.span)
+
+    def _part_of_type(self, ty: Optional[rast.Type], name: str) -> Optional[rast.Type]:
+        """The type of field `name` of the struct `ty`, or None."""
+        ty = self.move_types.resolve(ty)
+        if not isinstance(ty, rast.NamedType):
+            return None
+        return dict(self.move_types.struct_fields(ty)).get(name)
 
     @staticmethod
     def _unlowered(fn: rast.FnDef, error: Exception) -> InternalError:
@@ -4325,6 +4342,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 # Preserve is_monomorphized for weak linkage
                 if getattr(method, 'is_monomorphized', False):
                     mangled_method.is_monomorphized = True
+                # A future's drop: every object's own (TrueAsyncGenerator).
+                if getattr(method, 'generated', False):
+                    mangled_method.generated = True
                 # The field paths the move checker saw it move out of a
                 # binding: without them no field gets a drop flag, and
                 # `return self.v` leaves `self` dropping `v`.
@@ -5337,6 +5357,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         flag = self._new_drop_flag("tmp")
         self.builder.store(ir.Constant(self.i1, 1), flag)
         self.drop_flags[id(slot)] = flag
+        # The parts moved out of it where it was made (`f().a`): clear, so
+        # its drop skips them.
+        moved = sorted(getattr(expr, 'temp_moved', None) or ())
+        if moved:
+            self.field_drop_flags[id(slot)] = {path: self._new_drop_flag(f"tmp.{path}") for path in moved}
         self._drop_seq += 1
         self._temp_frames[-1].append((slot, flag, ty, self._drop_seq))
         self._last_temp = (id(expr), slot)
@@ -7606,6 +7631,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if (isinstance(stmt, rast.AssignStmt)
                     and getattr(stmt.target, 'reowns_field', False)):
                 self._set_field_flag(stmt.target, 1)
+            reowned = getattr(stmt.target, 'reowns_part', None) if isinstance(stmt, rast.AssignStmt) else None
+            if reowned is not None and not self.builder.block.is_terminated:
+                # A part of a local an async fn's future holds (§16.5).
+                self._emit_stmt(rast.AssignStmt(span=stmt.span, target=reowned,
+                                                value=rast.BoolLit(span=stmt.span, value=True)))
             frame = self._temp_frames[-1]
             if frame and self.builder.block is not None and not self.builder.block.is_terminated:
                 self._drop_temp_frame(frame)

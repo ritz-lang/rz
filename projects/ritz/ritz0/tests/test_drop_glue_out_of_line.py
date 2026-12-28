@@ -116,9 +116,7 @@ ROWS = {
 
 
 # Row -> the ticket of what the compiler still gets wrong.
-GAPS = {"ritz0": {"a_suspended_chain_drops_each_level_once": 7293,
-                  "a_suspended_future_drops_its_locals_then_its_parameter": 7293,
-                  "a_future_never_polled_drops_its_parameter": 7293}}
+GAPS: dict = {}
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)

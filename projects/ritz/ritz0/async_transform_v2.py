@@ -73,6 +73,7 @@ import ritz_ast as rast
 from const_eval import fold_literal_i64
 from monomorph_core import mangle_generic_name
 from tail_value import never_completes
+from move_state import field_path
 
 
 # The names of the items an async fn generates.  `$` is not an identifier
@@ -877,6 +878,8 @@ class AsyncStateMachine:
     constructor_fn: rast.FnDef
     poll_fn: rast.FnDef
     num_states: int
+    # `impl Drop for NAME$Future`: what a future dropped unfinished holds.
+    drop_impl: Optional[rast.ImplBlock] = None
 
 
 class AsyncLoweringError(Exception):
@@ -1352,6 +1355,10 @@ class SimpleBodyTransformer:
         # The live flag of each owned local the future holds (§16.5), by the
         # local's name: a field that is true while the local owns a value.
         self.flags: Dict[str, str] = {}
+        # The live flag of each field path moved out of an owned local on
+        # some path (the move checker's `field_moves`), by local and path:
+        # true while the local still owns that part.
+        self.part_flags: Dict[str, Dict[str, str]] = {}
         # The same for what a lowered `match` arm binds, by binding: the
         # flag of the scrutinee the arm's names are parts of.
         self.arm_flags: Dict[str, str] = {}
@@ -1423,6 +1430,34 @@ class SimpleBodyTransformer:
         if key in self.takers:
             self.limbo.setdefault(key, []).append(flag)
 
+    def _note_part_move(self, node: rast.Field):
+        """A use that moves a field out of an owned local (the move
+        checker's `moves_field`): that part's live flag goes."""
+        path = field_path(node)
+        if path is None or path[0] in self.renames or path[0] not in self.fields:
+            return
+        flag = self.part_flags.get(path[0], {}).get(path[1])
+        if flag is None:
+            return
+        if flag not in self.clears:
+            self.clears.append(flag)
+        key = getattr(node, 'moves_late', None)
+        if key in self.takers:
+            self.limbo.setdefault(key, []).append(flag)
+
+    def parts_of(self, name: str, span) -> Dict[str, rast.Expr]:
+        """The part flags of the owned local `name`, as places, by path."""
+        return {path: self.self_field(flag, span) for path, flag in self.part_flags.get(name, {}).items()}
+
+    def mark_whole(self, stmt, new) -> None:
+        """`x = v` of an owned local: the store's drop of the old value
+        skips the parts moved out of it, and `x` then owns all of `v`."""
+        target = _ungroup(stmt.target)
+        if isinstance(target, rast.Ident) and target.name in self.fields and target.name in self.flags:
+            parts = self.parts_of(target.name, stmt.span)
+            if parts:
+                new.part_flags = parts
+
     def _enter(self):
         """Code that runs only on some paths (a block, an arm, a
         short-circuit operand) clears its own flags, so a value moved on one
@@ -1479,8 +1514,17 @@ class SimpleBodyTransformer:
         """Give the rewritten store target `target` the flag its old value's
         drop reads, when `written` names a part of an owned local."""
         flag = self.part_live_flag(written)
-        if flag is not None:
-            _ungroup(target).live_flag = flag
+        if flag is None:
+            return
+        path = field_path(_ungroup(written))
+        part = self.part_flags.get(path[0], {}).get(path[1]) if path is not None else None
+        if part is not None:
+            # A part moved out holds no old value to drop, and is the
+            # local's again once stored.
+            part_place = self.self_field(part, written.span)
+            flag = rast.BinOp(span=written.span, op='and', left=flag, right=part_place)
+            _ungroup(target).reowns_part = self.self_field(part, written.span)
+        _ungroup(target).live_flag = flag
 
     def part_live_flag(self, target: rast.Expr) -> Optional[rast.Expr]:
         """The live flag of the local that the store `target` writes a part
@@ -1599,6 +1643,8 @@ class SimpleBodyTransformer:
             return node
         if isinstance(node, rast.Await):
             return self.rewrite(node.expr)
+        if isinstance(node, rast.Field) and getattr(node, 'moves_field', False):
+            self._note_part_move(node)
         if isinstance(node, (rast.LetStmt, rast.VarStmt)) and node.name in self.local_fields:
             # The local lives in the future struct.  One with no value is
             # zeroed if a scalar, as it always was (ritz1 alike); an array or
@@ -1628,6 +1674,7 @@ class SimpleBodyTransformer:
             live = self.live_flag(node)
             if live is not None:
                 new.live_flag = live
+                self.mark_whole(node, new)
             self.mark_part(node.target, new.target)
             return new
         if isinstance(node, rast.ForStmt):
@@ -1705,7 +1752,9 @@ class _Owned:
     place: str   # the field holding the value
     type: rast.Type
     span: Optional[rast.Span]
-    flag: str    # the field holding its live flag
+    flag: Optional[str]    # the field holding its live flag; None: always holds one
+    # The live flag of each field path the body may move out of it, by path.
+    parts: Dict[str, str] = field(default_factory=dict)
 
 
 @dataclass
@@ -1713,6 +1762,11 @@ class _Loop:
     head: int   # the state that tests the condition: `continue` goes here
     exit: int   # the state after the loop: `break` goes here
     scope: int = 0  # the loop body's defer-scope index: `break`/`continue` run from it
+
+
+def _part_places(rw: 'SimpleBodyTransformer', owned: _Owned) -> Optional[Dict[str, rast.Expr]]:
+    """The part flags of `owned`, as places, by path; None when it has none."""
+    return {path: rw.self_field(flag, owned.span) for path, flag in owned.parts.items()} or None
 
 
 class _CfgBuilder:
@@ -1766,9 +1820,18 @@ class _CfgBuilder:
         # await results, short-circuit values, range-`for` vars and ends and
         # binding `match`es' scrutinees, in the order lowering meets them.
         self.extra_fields: List[Tuple[str, rast.Type]] = []
+        # Each value the future may hold, by its live flag (or its field, when
+        # it has none), in the order the
+        # lowering first meets it: the future's own drop (drop_impl) drops
+        # the live ones in reverse.
+        self.held: Dict[str, _Owned] = {}
         for flag in gen.flags.values():
             self._add_field(flag, self._bool())
+        for parts in gen.part_flags.values():
+            for flag in parts.values():
+                self._add_field(flag, self._bool())
         self.rw.flags = {name: gen.flags[name] for name in self.owned}
+        self.rw.part_flags = {name: gen.part_flags[name] for name in self.owned if name in gen.part_flags}
 
     # -- states ------------------------------------------------------------
 
@@ -1901,7 +1964,7 @@ class _CfgBuilder:
         the first exit that finds it live, and by no other."""
         span = owned.span
         drop = rast.DropPlace(span=span, place=self.rw.self_field(owned.place, span),
-                              type=copy.deepcopy(owned.type))
+                              type=copy.deepcopy(owned.type), field_flags=_part_places(self.rw, owned))
         return rast.ExprStmt(span=span, expr=rast.If(
             span=span, cond=self.rw.self_field(owned.flag, span),
             then_block=rast.Block(span=span, stmts=[drop, self.rw.set_flag(owned.flag, False, span)], expr=None),
@@ -1918,7 +1981,15 @@ class _CfgBuilder:
         the block being lowered: `live`, with a value."""
         flag = self.rw.flags[name]
         self.emit(self.rw.set_flag(flag, live, span))
-        self.defer_scopes[-1].append(_Owned(name, self.owned[name], span, flag))
+        parts = self.rw.part_flags.get(name, {})
+        for part in parts.values():
+            self.emit(self.rw.set_flag(part, True, span))
+        self.defer_scopes[-1].append(self._hold(_Owned(name, self.owned[name], span, flag, dict(parts))))
+
+    def _hold(self, owned: _Owned) -> _Owned:
+        """Note `owned` as a value the future may hold where it suspends."""
+        self.held.setdefault(owned.flag or owned.place, owned)
+        return owned
 
     def _declares_owned(self, node) -> bool:
         """Does `node` declare a local the future owns in a block of its
@@ -2309,7 +2380,7 @@ class _CfgBuilder:
         for i, arm in enumerate(m.arms):
             first = len(self.blocks)
             self.cur = entries[i]
-            held = _Owned(slot, ty, arm.span, live) if live is not None else None
+            held = self._hold(_Owned(slot, ty, arm.span, live)) if live is not None else None
             outer_flags = dict(self.rw.arm_flags)
             if held is not None and names[i]:
                 self.defer_scopes.append([held])
@@ -2368,6 +2439,7 @@ class _CfgBuilder:
             live = self.rw.live_flag(stmt)
             if live is not None:
                 new.live_flag = live
+                self.rw.mark_whole(stmt, new)
             self.emit(new)
 
     def hoist(self, expr: rast.Expr) -> rast.Expr:
@@ -2389,6 +2461,9 @@ class _CfgBuilder:
                 local = f"__awaited_{k}"
                 self.rw.await_locals[id(node)] = local
                 self._unbound[local] = (tmp, ty, node.span)
+                # A part moved out of it (`(await f()).a`) is moved out of
+                # the local: the poll keeps a flag for that path.
+                self.gen.await_moves |= {(local, path) for path in getattr(node, 'temp_moved', None) or ()}
             return
         if isinstance(node, rast.If):
             if under is None and node.else_block is not None and _has_await(node):
@@ -2547,7 +2622,8 @@ class _CfgBuilder:
                 value=_taking_as(inner, rast.MethodCall(
                     span=inner.span, expr=recv, method=inner.method, args=args,
                     name_span=inner.name_span)))))
-            self._resume_on(symbol, decl.name, self.rw.self_field(fut, self.span), aw, dest, built=True)
+            self._resume_on(symbol, decl.name, self.rw.self_field(fut, self.span), aw, dest,
+                            built=self._hold_future(fut, symbol, aw.span))
             return
         if self.gen._is_async_call(inner):
             fn_name = inner.func.name
@@ -2565,7 +2641,8 @@ class _CfgBuilder:
                 span=aw.span, target=self.rw.self_field(fut, self.span),
                 value=_taking_as(inner, rast.Call(
                     span=inner.span, func=rast.Ident(span=inner.func.span, name=fn_name), args=args)))))
-            self._resume_on(fn_name, fn_name, self.rw.self_field(fut, self.span), aw, dest, built=True)
+            self._resume_on(fn_name, fn_name, self.rw.self_field(fut, self.span), aw, dest,
+                            built=self._hold_future(fut, fn_name, aw.span))
             return
         source_type, _ = self.gen._poll_source(inner, aw)
         answer = f"__poll_{k}"
@@ -2588,6 +2665,14 @@ class _CfgBuilder:
         taken = rast.Ident(span=self.span, name=answer)
         taken.moves_binding = True
         self.deliver(self.abi.expr_value(taken), dest)
+
+    def _hold_future(self, fut: str, symbol: str, span) -> bool:
+        """The future an await builds into `fut`: one dropped while it waits
+        drops it.  It needs no flag of its own: zeroed by the constructor
+        until built, and emptied by its own poll once finished, it then
+        holds nothing to drop."""
+        self._hold(_Owned(fut, self.gen._make_named_type(future_type_name(symbol)), span, None))
+        return True
 
     def _resume_on(self, symbol: str, fn_name: str, fut: rast.Expr, aw: rast.Await, dest,
                    built: bool = False):
@@ -2685,16 +2770,28 @@ class TrueAsyncGenerator:
         extra: List[Tuple[str, rast.Type]] = []
         self.owned: Dict[str, rast.Type] = {}
         self.flags: Dict[str, str] = {}
+        self.part_flags: Dict[str, Dict[str, str]] = {}
+        # The field paths moved out of the poll's locals that hold awaited
+        # values (_CfgBuilder._hoist).
+        self.await_moves: Set[Tuple[str, str]] = set()
+        # What the future holds, each with its live flag, in the order the
+        # body declares it; its drop drops the live ones in reverse.
+        held: List[_Owned] = []
         if not self.analysis.await_points:
             body = self._straight_body(rewriter)
             num_states = 1
+            for p in self._owned_params():
+                self.flags[p.name] = f"__live_{p.name}"
+                extra.append((self.flags[p.name], rast.NamedType(span=p.span, name='bool')))
+                held.append(_Owned(p.name, p.type, p.span, self.flags[p.name]))
         else:
-            self.owned, self.flags = self._owned_locals(local_fields)
+            self.owned, self.flags, self.part_flags = self._owned_locals(local_fields)
             cfg = _CfgBuilder(self, rewriter)
             cfg.lower_body(self.fn_def.body)
             body = cfg.dispatch()
             extra = cfg.extra_fields
             num_states = len(cfg.blocks)
+            held = list(cfg.held.values())
 
         fields_ = PollAbi.header(self.dummy_span)
         if self.fn_def.ret_type is not None:
@@ -2709,13 +2806,46 @@ class TrueAsyncGenerator:
         future_name = future_type_name(self.symbol)
         future_struct = rast.StructDef(span=self.dummy_span, name=future_name, fields=fields_)
 
+        flags = [name for name, _ in extra if name.startswith('__live')]
         return AsyncStateMachine(
             original_fn=self.fn_def,
             future_struct=future_struct,
-            constructor_fn=self._generate_constructor(future_name),
+            constructor_fn=self._generate_constructor(future_name, flags),
             poll_fn=self._generate_poll_fn(future_name, body),
-            num_states=num_states
+            num_states=num_states,
+            drop_impl=self._generate_drop_impl(future_name, rewriter, held),
         )
+
+    def _generate_drop_impl(self, future_name: str, rw: SimpleBodyTransformer,
+                            held: List[_Owned]) -> rast.ImplBlock:
+        """`impl Drop for NAME$Future` (LANGUAGE_SPEC §16.5): a future
+        dropped before it finishes drops what it holds, once.  With an await,
+        that is each value whose live flag is set, the last met first, so the
+        locals live at its suspension point go before its params.  A body
+        with no await runs whole in its first poll, which takes its params
+        and clears their flags: one never polled holds only them.  A
+        finished future holds nothing: its poll dropped all of it, and
+        `await` takes its result."""
+        span = self.dummy_span
+        stmts: List[rast.Stmt] = []
+
+        for owned in reversed(held):
+            # Located at the value: a drop is a call, which needs a line.
+            at = owned.span or self.fn_def.span
+            gone = rast.DropPlace(span=at, place=rw.self_field(owned.place, at), type=copy.deepcopy(owned.type),
+                                  field_flags=_part_places(rw, owned))
+            if owned.flag is None:
+                stmts.append(gone)
+                continue
+            stmts.append(rast.ExprStmt(span=at, expr=rast.If(
+                span=at, cond=rw.self_field(owned.flag, at),
+                then_block=rast.Block(span=at, stmts=[gone], expr=None), else_block=None)))
+        self_param = rast.Param(span=span, name='self', type=rast.PtrType(
+            span=span, inner=self._make_named_type(future_name), mutable=True))
+        method = rast.FnDef(span=self.fn_def.span, name='drop', params=[self_param], ret_type=None,
+                            body=rast.Block(span=span, stmts=stmts, expr=None), is_async=False)
+        return rast.ImplBlock(span=span, trait_name='Drop', type_name=future_name, methods=[method],
+                              impl_type=self._make_named_type(future_name))
 
     def _move_only(self, ty: Optional[rast.Type]) -> bool:
         judge = getattr(self.fn_sigs, 'move_only', None)
@@ -2726,18 +2856,18 @@ class TrueAsyncGenerator:
         return [p for p in self.fn_def.params
                 if not _is_mut_borrow(p) and self._move_only(p.type)]
 
-    def _owned_locals(self, local_fields: Set[str]) -> Tuple[Dict[str, rast.Type], Dict[str, str]]:
+    def _owned_locals(self, local_fields: Set[str]) -> Tuple[Dict[str, rast.Type], Dict[str, str],
+                                                            Dict[str, Dict[str, str]]]:
         """The locals and by-value params of a move-only type that live in
         the future and that the poll drops (§16.5), by name with their
-        types; and the live flag of each, a `bool` field of the future.
+        types; the live flag of each, a `bool` field of the future; and the
+        flag of each part it may move out (_movable_parts), by local and path.
 
         The flags are told by declarations alone: a module that imports the
         fn lays its future out from the same text, without the move
         checker's word on its body.  So a name declared more than once has
         none (one field serves every declaration, but for one in an operand
-        emitted whole, which is the poll's own), and is not dropped; and a
-        name with a field moved out of it, which only the move checker
-        knows, has a flag the poll leaves alone, and is not dropped either."""
+        emitted whole, which is the poll's own), and is not dropped."""
         declared: Dict[str, int] = {p.name: 1 for p in self.fn_def.params}
         todo = [self.fn_def.body]
         while todo:
@@ -2751,9 +2881,36 @@ class TrueAsyncGenerator:
             if self._move_only(ty):
                 held[name] = ty
         held = {name: ty for name, ty in held.items() if declared.get(name) == 1}
-        parted = {name for name, _ in getattr(self.fn_def, 'field_moves', None) or ()}
-        owned = {name: ty for name, ty in held.items() if name not in parted}
-        return owned, {name: f"__live_{name}" for name in held}
+        parts: Dict[str, Dict[str, str]] = {}
+        for name, path in sorted(self._movable_parts(held)):
+            parts.setdefault(name, {})[path] = f"__live_{name}${path.replace('.', '$')}"
+        return held, {name: f"__live_{name}" for name in held}, parts
+
+    def _movable_parts(self, held: Dict[str, rast.Type]) -> Set[Tuple[str, str]]:
+        """Each field path the body names on a `held` local whose type is
+        move-only: the parts it may move out, each with a live flag.  Told by
+        the text and the declarations, as the layout is: an importer's move
+        checker can't see the callees private to the fn's file, so it would
+        miss a move into one.  A part never moved keeps its flag set."""
+        part_type = getattr(self.fn_sigs, 'part_type', None)
+        found: Set[Tuple[str, str]] = set()
+        if part_type is None:
+            return found
+        todo = [self.fn_def.body]
+        while todo:
+            at = todo.pop()
+            todo.extend(_child_nodes(at))
+            path = field_path(at) if isinstance(at, rast.Field) else None
+            if path is None or path[0] not in held:
+                continue
+            ty: Optional[rast.Type] = held[path[0]]
+            steps = path[1].split('.')
+            for i, step in enumerate(steps):
+                ty = part_type(ty, step)
+                if not self._move_only(ty):
+                    break
+                found.add((path[0], '.'.join(steps[:i + 1])))
+        return found
 
     def _make_named_type(self, name: str) -> rast.NamedType:
         return rast.NamedType(span=self.dummy_span, name=name)
@@ -2822,35 +2979,39 @@ class TrueAsyncGenerator:
             return expr.func.name in self.async_functions
         return False
 
-    def _generate_constructor(self, future_name: str) -> rast.FnDef:
-        """The fn itself: its future, in state 0 with its params.  The other
-        fields (locals, inner futures) are written before they are read."""
+    def _generate_constructor(self, future_name: str, flags: List[str]) -> rast.FnDef:
+        """The fn itself: its future, in state 0 with its params, holding
+        only its owned params (their live `flags` set).  Every other field
+        is zeroed, as ritz1 builds it: a flag clear, a future it awaits not
+        built yet, so a future dropped before its first poll drops only its
+        params.  The locals are written before they are read."""
         span = self.dummy_span
         fut = '__fut'
-
-        def fut_field(name):
-            return rast.Field(span=span, expr=self._make_ident(fut), field=name)
-
-        # The future is the fn's result, built where the caller wants it:
-        # a frame's copy of it would be as large as everything it holds.
-        building = rast.VarStmt(span=span, name=fut, type=self._make_named_type(future_name), value=None)
-        building.is_result = True
-        stmts: List[rast.Stmt] = [building]
-        stmts.append(rast.AssignStmt(span=span, target=fut_field(PollAbi.POLL),
-                                     value=self._make_ident(poll_fn_name(self.symbol))))
-        stmts.append(rast.AssignStmt(span=span, target=fut_field('__state'), value=rast.IntLit(span=span, value=0)))
+        parts: List[Tuple[str, rast.Expr]] = [
+            (PollAbi.POLL, self._make_ident(poll_fn_name(self.symbol))),
+            ('__state', rast.IntLit(span=span, value=0))]
         for param in self.fn_def.params:
-            value: rast.Expr = self._make_ident(param.name)
+            # Located at the param: the drop the emitter keeps for a param
+            # that is not moved on some path is a call, which needs a line.
+            value: rast.Expr = rast.Ident(span=param.span, name=param.name)
             if _is_mut_borrow(param):
                 # The caller's place, not a copy of its value.
-                value = rast.UnaryOp(span=span, op='@&', operand=value)
+                value = rast.UnaryOp(span=param.span, op='@&', operand=value)
             else:
                 # A by-value param moves into the future, which owns it from
                 # here: the constructor must not drop it on its way out.
                 value.moves_binding = True
-            # Located at the param: the drop the emitter keeps for a param
-            # that is not moved on some path is a call, which needs a line.
-            stmts.append(rast.AssignStmt(span=param.span, target=fut_field(param.name), value=value))
+            parts.append((param.name, value))
+        owned = [p.name for p in self._owned_params() if p.name in self.flags]
+        holds = {self.flags[name] for name in owned}
+        holds |= {flag for name in owned for flag in self.part_flags.get(name, {}).values()}
+        parts += [(flag, rast.BoolLit(span=span, value=True)) for flag in flags if flag in holds]
+        # The future is the fn's result, built where the caller wants it:
+        # a frame's copy of it would be as large as everything it holds.
+        building = rast.VarStmt(span=span, name=fut, type=self._make_named_type(future_name),
+                                value=rast.StructLit(span=span, name=future_name, fields=parts))
+        building.is_result = True
+        stmts: List[rast.Stmt] = [building]
 
         # The constructor stands for the async fn itself, so it carries its
         # declaration span: a privacy refusal's note points there.
@@ -2883,7 +3044,7 @@ class TrueAsyncGenerator:
         )
         # The locals the poll keeps as its own are the fn's: the field paths
         # the move checker saw moved out of them hold for the poll too.
-        poll.field_moves = getattr(self.fn_def, 'field_moves', None) or set()
+        poll.field_moves = (getattr(self.fn_def, 'field_moves', None) or set()) | self.await_moves
         return poll
 
     def _straight_body(self, rewriter: SimpleBodyTransformer) -> rast.Block:
@@ -2894,13 +3055,17 @@ class TrueAsyncGenerator:
 
         The body runs once, in one poll, so an owned param moves out of the
         future into a local of the poll at its start: the emitter then drops
-        it, or not, as it does any local of a fn (§16.5)."""
+        it, or not, as it does any local of a fn (§16.5).  Its flag goes as
+        it moves: the future no longer holds it."""
         owned = self._owned_params()
         rewriter.fields -= {p.name for p in owned}
         transformed = rewriter.rewrite(self.fn_def.body)
-        transformed.stmts[:0] = [
-            rast.VarStmt(span=p.span, name=p.name, type=p.type,
-                         value=rewriter.self_field(p.name, p.span)) for p in owned]
+        taken: List[rast.Stmt] = []
+        for p in owned:
+            taken.append(rast.VarStmt(span=p.span, name=p.name, type=p.type,
+                                      value=rewriter.self_field(p.name, p.span)))
+            taken.append(rewriter.set_flag(f"__live_{p.name}", False, p.span))
+        transformed.stmts[:0] = taken
         tail = transformed.expr
         if tail is not None and not rast.is_noop_pass(tail):
             if self.fn_def.ret_type is not None:
