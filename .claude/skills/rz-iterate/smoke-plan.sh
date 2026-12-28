@@ -217,7 +217,7 @@ cmd_of() {
         smoke)            echo "make -C projects/ritz smoke" ;;
         unit)             echo "make -C projects/ritz unit" ;;
         ritz1-bootstrap)  echo "make -C projects/ritz ritz1-bootstrap" ;;
-        matrix)           echo "make -C projects/ritz matrix-quick" ;;
+        matrix)           echo "make -C projects/ritz matrix-full" ;;
         tools-unit)       echo "make -C projects/ritz tools-unit" ;;
         tools-ratchets)   echo "make -C projects/ritz tools-ratchets" ;;
         suite-count)      echo "make -C projects/ritz suite-count" ;;

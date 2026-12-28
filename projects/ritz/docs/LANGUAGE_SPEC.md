@@ -6621,8 +6621,8 @@ field out of the binding, and only that field. Afterwards `h.t` and `h` as a
 whole can't be used until `h.t` (or `h`) is assigned again, but `h`'s other
 fields can. A type that implements `Drop` itself can't have a field moved
 out, because its `drop` would see a half-moved value. Moving a field out of
-a temporary (`make().t`) takes the field, and the rest of the temporary isn't
-dropped.
+a temporary (`make().t`) takes the field, and the rest of the temporary is
+dropped at the end of the statement, like any temporary (below).
 
 ```ritz expect-error="use of moved value: `r`"
 struct Resource
