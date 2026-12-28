@@ -1636,6 +1636,86 @@ static void test_sticky_mkdir(void) {
     sys1(SYS_umask, old);
 }
 
+#define SYS_chown 92
+#define SYS_setgid 106
+#define FCHMOD_DIR "/tmp/c6-fchmod"
+#define FCHMOD_MOVED "/tmp/c6-fchmod-moved"
+#define FCHMOD_GROUP 12346          /* a group nobody is not in */
+
+/* The index of the first of `n` answers that differs from Linux's, plus
+   one; 0 when all agree. */
+static int fchmod_wrong(const i64 *got, const i64 *want, int n) {
+    for (int i = 0; i < n; i++) {
+        if (got[i] != want[i]) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+/* The set-id, sticky and access bits of the file `fd` has open, or the
+   errno. */
+static i64 fd_mode(i64 fd) {
+    u64 st[18];
+    i64 r = sys2(SYS_fstat, fd, st);
+    return r < 0 ? r : (i64)(st[3] & 07777);
+}
+
+static i64 path_mode(const char *path) {
+    u64 st[18];
+    i64 r = sys2(SYS_stat, path, st);
+    return r < 0 ? r : (i64)(st[3] & 07777);
+}
+
+/* nobody, owning a directory of a group it is not in: fchmod to 043777
+   (S_IFDIR with 03777, as fchmod05 asks) keeps all but set-group-ID, and
+   fstat says so. */
+static int fchmod_unprivileged(void) {
+    sys2(SYS_setgroups, 0, 0);
+    sys1(SYS_setgid, 65534);
+    sys1(SYS_setuid, 65534);
+    i64 fd = sys3(SYS_open, FCHMOD_DIR, 0200000, 0);
+    i64 want[] = {0, 01777};
+    i64 got[2];
+    got[0] = sys2(SYS_fchmod, fd, 043777);
+    got[1] = fd_mode(fd);
+    sys1(SYS_close, fd);
+    return fchmod_wrong(got, want, 2);
+}
+
+/* fchmod of a directory fd sets the directory's mode, and fstat of the fd
+   shows it (fchmod04). Moved, the directory is still the one the fd
+   changes: a new directory at its old name is left alone. */
+static void test_fchmod_dir(void) {
+    i64 old = sys1(SYS_umask, 022);
+    sys2(SYS_mkdir, FCHMOD_DIR, 0755);
+    i64 fd = sys3(SYS_open, FCHMOD_DIR, 0200000, 0);
+    i64 want[] = {0, 01777, 0, 0, 0, 0700, 0755};
+    i64 got[7];
+    got[0] = sys2(SYS_fchmod, fd, 01777);
+    got[1] = fd_mode(fd);
+    got[2] = sys2(SYS_rename, FCHMOD_DIR, FCHMOD_MOVED);
+    got[3] = sys2(SYS_mkdir, FCHMOD_DIR, 0755);
+    got[4] = sys2(SYS_fchmod, fd, 0700);
+    got[5] = path_mode(FCHMOD_MOVED);
+    got[6] = path_mode(FCHMOD_DIR);
+    sys1(SYS_close, fd);
+    int wrong = fchmod_wrong(got, want, 7);
+    check("fchmod of a directory fd: fstat agrees, and a move doesn't redirect it", wrong == 0, wrong);
+    sys1(SYS_rmdir, FCHMOD_MOVED);
+    if (sys0(SYS_getuid) == 0) {
+        sys3(SYS_chown, FCHMOD_DIR, 65534, FCHMOD_GROUP);
+        i64 child = sys0(SYS_fork);
+        if (child == 0) {
+            sys1(SYS_exit, fchmod_unprivileged());
+        }
+        int status = status_of(child);
+        check("fchmod of a directory: nobody outside its group can't set set-group-ID", status == 0, status);
+    }
+    sys1(SYS_rmdir, FCHMOD_DIR);
+    sys1(SYS_umask, old);
+}
+
 /* RLIMIT_FSIZE in a child: growing a file past it is EFBIG, with SIGXFSZ
    (ignored here); shrinking one already past it is not. The index of the
    first wrong answer as its exit status. */
@@ -4623,6 +4703,7 @@ int main(void) {
     test_xattr();
     test_search_permission();
     test_sticky_mkdir();
+    test_fchmod_dir();
     test_file_size_limit();
     test_write_size_limit();
     test_path_fds();
