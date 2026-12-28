@@ -9,10 +9,9 @@
 #   - a call to the parked service 100 us after the last one, with a busy
 #     loop on every CPU, takes at most twice what a parked round trip after
 #     the same quiet takes with no loops (medians): a kick that waited for
-#     the tick would take milliseconds. Over that, a call within twice an
-#     unmarked call over batch loops (the same kick under the same load, the
-#     control) is INCONCLUSIVE, named in the last line: the host makes the
-#     kick cost that (service_sched_rows.py);
+#     the tick would take milliseconds. Over that, an excess within 1.5
+#     times the same rally's mean kick IPI delivery into user code is the
+#     host's: INCONCLUSIVE, named in the last line (service_sched_rows.py);
 #   - every wake of either loaded pong sent its busy CPU a kick
 #     (/sys/cpu/<n>/wakes), held on any host;
 #   - a round trip with the service on the caller's own CPU takes less than

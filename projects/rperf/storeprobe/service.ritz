@@ -6,11 +6,6 @@
 # those are read against. And the caller shares the service's CPU, so each
 # request lends it that CPU: the caller asks an unmarked pong there too, in
 # turn with the service, so a busy spell of the host falls on both.
-#
-# A third arrangement is the first one's control: the busy loops are batch
-# work and the pong is unmarked, so each request takes the pong's CPU by the
-# kick an unmarked wake already sent a CPU running batch work, under the
-# same load: what this host makes that kick cost.
 
 import ritzlib.command { Child, Command }
 import ritzlib.cpu { cpu_relax }
@@ -114,16 +109,6 @@ impl Drop for BusyLoop
 impl BusyLoop
     fn start() -> Result<BusyLoop, Errno>
         var cmd: Command = Command.new(STOREPROBE)
-        BusyLoop.launch(@&cmd)
-
-    # A busy loop as batch work, which an unmarked wake takes the CPU from
-    # at once. The kernel never homes one on the boot CPU.
-    fn start_batch() -> Result<BusyLoop, Errno>
-        var cmd: Command = Command.new(STOREPROBE)
-        cmd.batch()
-        BusyLoop.launch(@&cmd)
-
-    fn launch(cmd: @&Command) -> Result<BusyLoop, Errno>
         cmd.arg(Part.Spin.word())
         let child: Child = cmd.spawn()?
         let home: i64 = home_of_pid(child.pid())?
@@ -136,23 +121,12 @@ fn busy_everywhere(cpus: i64) -> Result<Vec<BusyLoop>, Errno>
     var loops: Vec<BusyLoop> = vec_new<BusyLoop>()
     for _ in 0..2 * cpus
         loops.push(BusyLoop.start()?)
-        if covers(@loops, BOOT_CPU, cpus)
+        if covers(@loops, cpus)
             return Ok(loops)
     Err(Errno.Again)
 
-# A batch busy loop on each AP: Err(Again) when some AP has none after two
-# for each CPU.
-fn batch_on_every_ap(cpus: i64) -> Result<Vec<BusyLoop>, Errno>
-    var loops: Vec<BusyLoop> = vec_new<BusyLoop>()
-    for _ in 0..2 * cpus
-        loops.push(BusyLoop.start_batch()?)
-        if covers(@loops, BOOT_CPU + 1, cpus)
-            return Ok(loops)
-    Err(Errno.Again)
-
-# Every CPU from `first` up to `cpus` has a loop.
-fn covers(loops: @Vec<BusyLoop>, first: i64, cpus: i64) -> bool
-    for cpu in first..cpus
+fn covers(loops: @Vec<BusyLoop>, cpus: i64) -> bool
+    for cpu in 0..cpus
         if not has_loop_on(loops, cpu)
             return false
     true
@@ -219,30 +193,9 @@ fn call_on_one_cpu(seat: @Seat, cpus: i64) -> Result<(), Errno>
         return Ok(())
     Err(Errno.Again)
 
-# The control for call_under_load: this process calls an unmarked pong on an
-# AP, with a batch busy loop on every AP. The pong is placed while this
-# process runs, off the boot CPU, which this process or a busy loop holds.
-# Err(Again) when the kernel put it there anyway.
-fn call_over_batch_loops(clock: @TscClock, seat: @Seat, cpus: i64) -> Result<(), Errno>
-    let holds_boot_cpu: Option<BusyLoop> = busy_unless_home(seat, BOOT_CPU)?
-    let table: Table = Table.lay()?
-    var court: Court = table.court()?
-    var pong: Peer = Peer.start(Part.Round(Side.Pong))?
-    pong.admit(@table.shm)?
-    court.seat(Side.Ping, seat.home)
-    let pong_home: i64 = sleep_until_seated(@court, Side.Pong)?
-    if pong_home == BOOT_CPU
-        return Err(Errno.Again)
-    let loops: Vec<BusyLoop> = batch_on_every_ap(cpus)?
-    rally_as("unmarked-call-idle", @&court, clock, seat, pong_home, AFTER_QUIET)
-    send_away(@&court)
-    pong.finish()
-    Ok(())
-
-# Every arrangement in turn. Each says why when it was not measured, as in a
+# Both arrangements in turn. Each says why when it was not measured, as in a
 # job that may start no marked service.
-pub fn probe_service(clock: @TscClock, seat: @Seat)
+pub fn probe_service(seat: @Seat)
     let cpus: i64 = cpu_count().or_zero()
     report_pairing("service-under-load", call_under_load(cpus))
     report_pairing("service-on-one-cpu", call_on_one_cpu(seat, cpus))
-    report_pairing("unmarked-over-batch-loops", call_over_batch_loops(clock, seat, cpus))

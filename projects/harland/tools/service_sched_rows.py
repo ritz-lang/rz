@@ -2,31 +2,33 @@
 """Judge storeprobe's marked-service rows (tools/test_service_sched_boot.sh).
 
 Reads a serial log, prints each figure beside the row it is held against and
-exits 1 when a row is missing, when a loaded call's wakes missed their kick,
-or, with --hold 1, when a figure is over its limit.
+exits 1 when a row is missing, when the loaded call's wakes missed their
+kick, or, with --hold 1, when a figure is over its limit.
 
-A call under load is a round trip whose request wakes a pong on a CPU that
-runs a busy loop: the wake takes that CPU by a kick (proc/table.ritz
-wake_word) and pays for the kick's interrupt there. Two rows of it:
+The call under load (service-call-idle) is a round trip whose request wakes
+a marked service on a CPU that runs a busy loop: the wake takes that CPU by
+#7155's kick (proc/table.ritz wake_word), an IPI. The row carries the wakes
+on the service's CPU during the rally by path (/sys/cpu/<n>/wakes) and the
+kick IPIs it took, timed from the sender's TSC just before the ICR write to
+the handler's entry, by where each landed (/sys/cpu/<n>/kicks).
 
-- service-call-idle: a marked service over unmarked loops, #7155's kick;
-- unmarked-call-idle: an unmarked pong over batch loops, the kick an
-  unmarked wake already sent a CPU running batch work. The control: the same
-  load and the same path, without the mark.
+- A wake that sent no kick to a busy CPU waits for its tick, milliseconds
+  later, so more than one in a hundred of them is a missed path: a FAIL on
+  any host, timed or not.
+- The call is held to twice the bare round trip (shm-pingpong-park-idle, two
+  CPUs, no load), which pays no IPI: the polling pong sees the request.
+- Over that, the host is the cause only when the kick's delivery accounts
+  for the excess: call - 2 x bare within KICK_FACTOR x the rally's mean kick
+  into user code (interrupts were on there, so that time is the host's
+  delivery of an IPI to a running vCPU, none of this kernel's). That is
+  INCONCLUSIVE, one `call under load INCONCLUSIVE:` line printed last, which
+  the gate's summary lists, and the exit is EXIT_INCONCLUSIVE. Otherwise a
+  FAIL. AGAST #7511: on a GitHub runner's nested KVM a call took 25 us
+  against 5.8 us bare, every call kicked, each kick 14 us to deliver.
 
-Each row carries the wakes on pong's CPU during the rally by the path each
-took (/sys/cpu/<n>/wakes). A wake that sent no kick to a busy CPU waits for
-its tick, milliseconds later, so more than one in a hundred of them is a
-missed path: a FAIL on any host, timed or not.
-
-The call is held to twice the bare round trip (shm-pingpong-park-idle, two
-CPUs, no load), which pays no kick: a polling CPU sees the request. Over
-that, a call within twice the control's took no slower a path than the
-control did: the host makes the kick cost that much (AGAST #7511: 35.7 us
-against 8.5 us bare under nested KVM on a GitHub runner, every call kicked).
-That is INCONCLUSIVE, one `call under load INCONCLUSIVE:` line printed last,
-which the gate's summary lists, and the exit is EXIT_INCONCLUSIVE. Over twice
-the control as well is a FAIL.
+What this cannot tell: a delay this kernel adds to every kick before the
+TSC is read slows the bare round trip too, which then raises its own limit,
+and a delay between the ICR write and the read counts as the host's.
 """
 
 import argparse
@@ -41,6 +43,12 @@ LOADED_FACTOR = 2
 # Wakes on a loaded pong's CPU, in a hundred, that may send no kick: a wake
 # that raced the pong's own way to sleep, or one of the kernel's.
 UNKICKED_PER_HUNDRED = 1
+# How many times its mean kick delivery the call's excess over its limit may
+# be and still be the host's, as a fraction. Each kick also costs the target
+# its interrupt's entry and EOI, which the delivery time does not show; on
+# GitHub's nested KVM (run 52288777475) the excess was 0.89 to 1.01 times
+# the delivery.
+KICK_FACTOR = (3, 2)
 EXIT_INCONCLUSIVE = 4
 PATHS = ("switch", "kick", "wait")
 
@@ -63,13 +71,31 @@ class Row:
             return None
         return {p: int(v) for p, v in counts.items()}
 
+    def kicks(self, landing):
+        """(taken, ns in all) of the kicks into `landing` on pong's CPU; None when unread."""
+        taken = self.extra.get(f"pong_kicks_{landing}", "")
+        ns = self.extra.get(f"pong_kicks_{landing}_ns", "")
+        if not (taken.isdigit() and ns.isdigit()):
+            return None
+        return int(taken), int(ns)
+
+    def kick_mean(self):
+        """The mean ns of a kick into user code on pong's CPU; None when none was."""
+        user = self.kicks("user")
+        if user is None or user[0] == 0:
+            return None
+        return user[1] // user[0]
+
     def paths(self):
         w = self.wakes()
+        wakes = "unread" if w is None else f"switch {w['switch']}, kick {w['kick']}, wait {w['wait']}"
+        landed = []
+        for landing, words in (("user", "into user code"), ("kernel", "into the kernel")):
+            k = self.kicks(landing)
+            landed.append(f"{words} ?" if k is None else
+                          f"{words} {k[0]} x {k[1] // k[0] if k[0] else 0} ns")
         steal = f"{self.extra.get('ping_steal_ns', '?')}/{self.extra.get('pong_steal_ns', '?')}"
-        if w is None:
-            return f"{self.name}: unread, steal {steal} ns"
-        return (f"{self.name}: switch {w['switch']}, kick {w['kick']}, wait {w['wait']}, "
-                f"steal {steal} ns")
+        return f"wake paths on pong's CPU: {wakes}; kicks {', '.join(landed)}; steal ping/pong {steal} ns"
 
     def __str__(self):
         return (f"{self.name} median {self.median} ns, p10 {self.extra.get('p10_ns', '?')} ns, "
@@ -110,21 +136,35 @@ def check_kicked(v, row):
         v.wrong.append(f"{row.name}: {w['wait']} of {woken} wakes on pong's CPU sent no kick")
 
 
-def judge_loaded(v, called, bare, control):
-    v.report.append(f"under load, after 100 us: {called}; bare: {bare}; control: {control}")
-    v.report.append(f"wake paths on pong's CPU, steal ping/pong: {called.paths()}; {control.paths()}")
+def judge_loaded(v, called, bare):
+    v.report.append(f"under load, after 100 us: {called}; bare: {bare}")
+    v.report.append(called.paths())
     check_kicked(v, called)
-    check_kicked(v, control)
-    if called.median <= LOADED_FACTOR * bare.median:
+    if called.kicks("user") is None:
+        v.missing.append(f"kick times of {called.name}")
         return
-    if called.median <= LOADED_FACTOR * control.median:
+    limit = LOADED_FACTOR * bare.median
+    excess = called.median - limit
+    kick = called.kick_mean()
+    num, den = KICK_FACTOR
+    if kick is None:
+        ratio = "no kick into user code"
+    else:
+        ratio = f"excess/kick {excess / kick:.2f}" if kick else "excess/kick -"
+    shown = "?" if kick is None else kick
+    v.report.append(f"call {called.median} ns, bare {bare.median} ns, kick {shown} ns, {ratio}")
+    if excess <= 0:
+        return
+    over = f"a call under load took {called.median} ns, {excess} ns over {LOADED_FACTOR} x {bare.median} ns bare"
+    if kick is None:
+        v.over.append(f"{over}, and no kick into user code timed the host's delivery")
+    elif excess * den <= num * kick:
         v.inconclusive.append(
-            f"call under load INCONCLUSIVE: a call took {called.median} ns, over {LOADED_FACTOR} x "
-            f"{bare.median} ns bare, and an unmarked call over batch loops took {control.median} ns: "
-            f"the kick to a busy CPU costs this host that much")
-        return
-    v.over.append(f"a call under load took {called.median} ns, over {LOADED_FACTOR} x {bare.median} ns "
-                  f"bare and {LOADED_FACTOR} x {control.median} ns for an unmarked call over batch loops")
+            f"call under load INCONCLUSIVE: a call took {called.median} ns, {excess} ns over "
+            f"{LOADED_FACTOR} x {bare.median} ns bare, within {num / den:g} x the {kick} ns this host "
+            f"took to deliver each kick to a busy CPU")
+    else:
+        v.over.append(f"{over}, more than {num / den:g} x the {kick} ns each kick took to reach a busy CPU")
 
 
 def judge(rows):
@@ -139,10 +179,8 @@ def judge(rows):
                   best(rows, "service-call-idle", think_ns=SHORT_QUIET_NS))
     bare = need("shm-pingpong-park-idle on two CPUs",
                 best(rows, "shm-pingpong-park-idle", together=False, think_ns=SHORT_QUIET_NS))
-    control = need("unmarked-call-idle after 100 us",
-                   best(rows, "unmarked-call-idle", think_ns=SHORT_QUIET_NS))
-    if called and bare and control:
-        judge_loaded(v, called, bare, control)
+    if called and bare:
+        judge_loaded(v, called, bare)
 
     late = need("service-call-idle after 2 ms",
                 best(rows, "service-call-idle", think_ns=LONG_QUIET_NS))
