@@ -1,9 +1,11 @@
 # Guest paths made absolute, and placed under the guest's root.
+import ritzlib.option { Option }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.guestpath {
-    Binds, PathBuf, PathError, BINDS_MAX, GUEST_PATH_CAP, PATH_BUF_CAP, guest_absolute,
-    guest_link_target, host_link_target, host_path, link_destination,
+    Binds, FinalLink, LinkReader, PathBuf, PathError, BINDS_MAX, GUEST_PATH_CAP, LINKS_MAX,
+    PATH_BUF_CAP, guest_absolute, guest_link_target, host_link_target, host_path,
+    link_destination, resolved_path,
 }
 
 const ROOT: StrView = "/home/.linux/alpine"
@@ -263,4 +265,82 @@ fn test_link_destination_is_relative_to_the_links_directory() -> i32
     assert link_destination("/srv/sub/link", "../file").unwrap().view().eq("/srv/file")
     assert link_destination("/link", "file").unwrap().view().eq("/file")
     assert link_destination("/srv/link", "/other").unwrap().view().eq("/other")
+    0
+
+# One link of a fake tree: its own path and its target as stored.
+struct FakeLink
+    at: StrView
+    to: StrView
+
+# A guest tree's links, as lxk would read them from the host.
+struct FakeLinks
+    links: [4]FakeLink
+    reads: i64                  # how many links it was asked to read
+
+impl LinkReader for FakeLinks
+    fn read_link(self: @&FakeLinks, guest: StrView) -> Option<PathBuf>
+        self.reads += 1
+        for link in self.links
+            if link.at.eq(guest)
+                return PathBuf.from(link.to).ok()
+        None
+
+# Ubuntu's merged /usr: /lib is `usr/lib`, /etc/os-release is
+# `../usr/lib/os-release`, and /loop is a link to itself.
+[[test_helper]]
+fn ubuntu_links() -> FakeLinks
+    FakeLinks {
+        links: [
+            FakeLink { at: "/lib", to: "usr/lib" },
+            FakeLink { at: "/etc/os-release", to: "../usr/lib/os-release" },
+            FakeLink { at: "/loop", to: "/loop" },
+            FakeLink { at: "/usr/lib/abs", to: "/etc" },
+        ],
+        reads: 0,
+    }
+
+# True when `resolved_path` of `path` is `want`.
+fn resolves_to(links: @&FakeLinks, path: StrView, last: FinalLink, want: StrView) -> bool
+    match resolved_path(links, path, last)
+        Ok(buf) => buf.view().eq(want)
+        Err(_) => false
+
+[[test]]
+fn test_resolved_path_follows_a_final_link() -> i32
+    var links = ubuntu_links()
+    let release: StrView = "/etc/os-release"
+    assert resolves_to(@&links, release, FinalLink.Follow, "/usr/lib/os-release"), "followed"
+    assert resolves_to(@&links, release, FinalLink.Keep, release), "kept"
+    0
+
+[[test]]
+fn test_resolved_path_follows_a_link_in_a_parent_directory() -> i32
+    var links = ubuntu_links()
+    let libc: StrView = "/lib/x86_64-linux-gnu/libc.so.6"
+    let usr_libc: StrView = "/usr/lib/x86_64-linux-gnu/libc.so.6"
+    assert resolves_to(@&links, libc, FinalLink.Keep, usr_libc), "parent"
+    assert resolves_to(@&links, "/lib", FinalLink.Keep, "/lib"), "a kept final link"
+    let via_lib: StrView = "/lib/os-release"
+    assert resolves_to(@&links, via_lib, FinalLink.Follow, "/usr/lib/os-release"), "through /lib"
+    0
+
+[[test]]
+fn test_resolved_path_follows_an_absolute_target_through_further_links() -> i32
+    var links = ubuntu_links()
+    let via_abs: StrView = "/lib/abs/os-release"
+    let release: StrView = "/usr/lib/os-release"
+    assert resolves_to(@&links, via_abs, FinalLink.Follow, release), "/lib/abs is /etc"
+    0
+
+[[test]]
+fn test_resolved_path_stops_a_loop_after_links_max() -> i32
+    var links = ubuntu_links()
+    assert resolves_to(@&links, "/loop/x", FinalLink.Follow, "/loop/x"), "a loop is left as named"
+    assert links.reads <= LINKS_MAX + 2, "the walk ends"
+    0
+
+[[test]]
+fn test_resolved_path_makes_a_relative_path_absolute_first() -> i32
+    var links = ubuntu_links()
+    assert resolves_to(@&links, "/usr/./lib/../lib/", FinalLink.Follow, "/usr/lib"), "folded"
     0

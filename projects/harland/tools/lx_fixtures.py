@@ -8,6 +8,12 @@
                                              hosted Ritz tests built with
                                              ritz1, their reports from this
                                              host, and BUSYBOX
+  lx_fixtures.py ubuntu TREE                 the root suite lx-alpine's `ubuntu` runs:
+                                             of Ubuntu's image, pinned by
+                                             digest, the Rust coreutils ls
+                                             and cat, GNU cp, gnuls and
+                                             gnucat, dash, what they load,
+                                             and /suite/run
   lx_fixtures.py alpine TREE HELLO           into an unpacked Alpine tree:
                                              l5init's python script and the
                                              file it must not change, the
@@ -20,6 +26,8 @@
 from __future__ import annotations
 
 import io
+import json
+import posixpath
 import shutil
 import subprocess
 import sys
@@ -28,6 +36,7 @@ import tempfile
 from pathlib import Path
 
 import lx_hosted
+import oci_registry_fixture
 
 OS_RELEASE = b'NAME="Alpine Linux"\nID=alpine\nPRETTY_NAME="island rootfs"\n'
 
@@ -97,12 +106,130 @@ def _apk(tree: Path) -> Path:
     raise SystemExit(f"{tree}: no apk")
 
 
+# Ubuntu 26.04.1. Its ls and cat are uutils, one Rust multicall binary;
+# cp is GNU's, and stats a source by path and by descriptor.
+UBUNTU = "library/ubuntu:26.04@sha256:a8417def3fc37c2d8cf513fe69ef871d415a45a27847779fae461c5047710edd"
+_UBUNTU_LIBS = "usr/lib/x86_64-linux-gnu/"
+# The names kept; a link's target is kept with it. A name ending in `/`
+# keeps the directory's files.
+UBUNTU_KEEP = (
+    "bin", "lib", "lib64", "usr/lib64/ld-linux-x86-64.so.2",
+    "etc/os-release", "usr/lib/os-release",
+    "usr/bin/sh", "usr/bin/ls", "usr/bin/cat", "usr/bin/cp", "usr/bin/gnuls", "usr/bin/gnucat",
+    "usr/share/coreutils/locales/ls/", "usr/share/coreutils/locales/cat/",
+    "usr/share/coreutils/locales/uucore/",
+    *(_UBUNTU_LIBS + lib for lib in (
+        "ld-linux-x86-64.so.2", "libc.so.6", "libm.so.6", "libgcc_s.so.1", "libselinux.so.1",
+        "libpcre2-8.so.0", "libsystemd.so.0", "libacl.so.1", "libattr.so.1")),
+)
+# Each a line `<program>-exit <status>` after its output, which
+# suite_checks.py's lx/ubuntu reads.
+UBUNTU_RUN = """\
+ls /; echo "ls-exit $?"
+ls -la /; echo "ls-la-exit $?"
+cat /etc/os-release; echo "cat-exit $?"
+cp /etc/os-release /tmp/ && gnucat /tmp/os-release; echo "cp-exit $?"
+gnuls /usr/bin; echo "gnuls-exit $?"
+echo ubuntu-complete
+"""
+
+
+def _kept(members: dict[str, tarfile.TarInfo]) -> set[str]:
+    """UBUNTU_KEEP's names in `members`, with the target of every symbolic
+    link that is not a directory. A hard link's data is read through it."""
+    want = [name for name in members
+            if any(name == keep or (keep.endswith("/") and name.startswith(keep))
+                   for keep in UBUNTU_KEEP)]
+    kept: set[str] = set()
+    while want:
+        name = want.pop()
+        if name in kept:
+            continue
+        kept.add(name)
+        info = members[name]
+        if not info.issym():
+            continue
+        target = posixpath.normpath(posixpath.join(posixpath.dirname(name), info.linkname))
+        if target in members and not members[target].isdir():
+            want.append(target)
+    missing = [keep for keep in UBUNTU_KEEP if keep.rstrip("/") not in kept
+               and not any(name.startswith(keep) for name in kept)]
+    if missing:
+        raise SystemExit(f"{UBUNTU}: not in the image: {', '.join(missing)}")
+    return kept
+
+
+def _merged(layers: list[tarfile.TarFile]) -> dict[str, tuple[tarfile.TarFile, tarfile.TarInfo]]:
+    """Each name the layers leave, bottom first, with the layer that holds
+    it: a later layer's entry replaces an earlier one, and its whiteout
+    (`.wh.NAME`) removes NAME and what is below it."""
+    merged: dict[str, tuple[tarfile.TarFile, tarfile.TarInfo]] = {}
+    for layer in layers:
+        for info in layer.getmembers():
+            name = info.name.removeprefix("./").rstrip("/")
+            base = posixpath.basename(name)
+            if base.startswith(".wh."):
+                gone = posixpath.join(posixpath.dirname(name), base.removeprefix(".wh."))
+                for old in [n for n in merged if n == gone or n.startswith(gone + "/")]:
+                    del merged[old]
+                continue
+            merged[name] = (layer, info)
+    return merged
+
+
+def stage_layers(layers: list[tarfile.TarFile], tree: Path) -> None:
+    """UBUNTU_KEEP from `layers` into `tree`: hard links to one file stay
+    one file, and a link that leaves the tree is refused."""
+    merged = _merged(layers)
+    written: dict[str, Path] = {}
+    for name in sorted(_kept({n: info for n, (_, info) in merged.items()})):
+        layer, info = merged[name]
+        dest = tree / name
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if info.issym():
+            if info.linkname.startswith("/") or posixpath.normpath(
+                    posixpath.join(posixpath.dirname(name), info.linkname)).startswith(".."):
+                raise SystemExit(f"{UBUNTU}: {name} links out of the root")
+            dest.symlink_to(info.linkname)
+        elif info.islnk() and info.linkname in written:
+            dest.hardlink_to(written[info.linkname])
+        elif info.isfile() or info.islnk():
+            written[info.linkname if info.islnk() else name] = dest
+            source = layer.extractfile(info)
+            if source is None:
+                raise SystemExit(f"{UBUNTU}: {name} has no data")
+            dest.write_bytes(source.read())
+            dest.chmod(info.mode & 0o755)
+        elif info.isdir():
+            dest.mkdir(exist_ok=True)
+
+
+def ubuntu(tree: Path) -> None:
+    name, _, digest = oci_registry_fixture.split_image(UBUNTU)
+    docs = oci_registry_fixture.image_docs(digest, oci_registry_fixture.DockerHub(name).blob)
+    manifest = next(json.loads(body) for kind, body in docs.values()
+                    if kind in oci_registry_fixture.MANIFEST_TYPES)
+    layers = [tarfile.open(fileobj=io.BytesIO(docs[part["digest"]][1]))
+              for part in manifest["layers"]]
+    try:
+        stage_layers(layers, tree)
+    finally:
+        for layer in layers:
+            layer.close()
+    (tree / "tmp").mkdir()
+    (tree / "suite").mkdir()
+    (tree / "suite/run").write_text(UBUNTU_RUN)
+
+
 def main(argv: list[str]) -> int:
     if len(argv) == 4 and argv[1] == "island":
         island(Path(argv[2]), Path(argv[3]))
         return 0
     if len(argv) == 4 and argv[1] == "hosted":
         lx_hosted.stage_gate(Path(argv[2]), Path(argv[3]))
+        return 0
+    if len(argv) == 3 and argv[1] == "ubuntu":
+        ubuntu(Path(argv[2]))
         return 0
     if len(argv) == 4 and argv[1] == "alpine":
         alpine(Path(argv[2]), Path(argv[3]))

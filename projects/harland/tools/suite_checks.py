@@ -284,6 +284,11 @@ CHECKS: dict[str, Check] = {
     "lx-alpine/apk": _lx([r"\(1/1\) Installing l6hello \(1\.0\.0-r0\)", r"l6: apk ok",
                           r"hello", r"l6: hello ok"]),
     "lx-alpine/tcc": _lx([r"l8: tcc ok", r"l8-hello", r"l8: hello ok"]),
+    # lx_fixtures.py's UBUNTU_RUN; gnuls lists /usr/bin, where ls is.
+    "lx-alpine/ubuntu": _lx([r"(.*\s)?lib64(\s.*)?", r"ls-exit 0", r"lrwxrwxrwx .* bin -> usr/bin",
+                             r"ls-la-exit 0", r"ID=ubuntu", r"cat-exit 0", r"ID=ubuntu", r"cp-exit 0",
+                             r"(.*\s)?ls(\s.*)?", r"gnuls-exit 0", r"ubuntu-complete"],
+                            bad=["enosys ", "Segmentation fault"]),
 }
 CHECKS |= {
     "prismd/jamz-mp3": _player("/test/jamz/song.mp3"),
@@ -294,16 +299,23 @@ CHECKS |= {
     "prismd/jamz-window": _client(r"jamz: play 0 one", r"jamz: play 1 two", r"jamz: end"),
 }
 
-# The vm boot self-tests the SVM backend must pass.
-_VM_TESTS = ("vm", "vm-grant", "vm-exit", "vm-rdtscp", "vm-smp", "vm-masked", "vm-hlt-iret", "vm-smp-intr",
-             "vm-ap-timer", "vm-runner-stop", "vm-runner-wake", "vm-runner")
+# The vm boot self-tests the kernel runs on both backends
+# (postinit.ritz's vm_process_tests), then those it runs on SVM only.
+_VM_TESTS_BOTH = ("vm", "vm-grant", "vm-exit", "vm-rdtscp")
+_VM_TESTS_SVM = ("vm-smp", "vm-masked", "vm-hlt-iret", "vm-smp-intr", "vm-ap-timer", "vm-runner-stop",
+                 "vm-runner-wake", "vm-runner")
+_VM_TESTS = _VM_TESTS_BOTH + _VM_TESTS_SVM
 
 
-def vm_self_tests(log: list[str]) -> list[str]:
-    """The kernel's vm self-tests on `log`: each passed, the guest's own two
-    lines reached the console, and none of the kernel's self-tests failed."""
+def vm_self_tests(log: list[str], backend: str | None = None) -> list[str]:
+    """The kernel's vm self-tests on `log`: each one `backend` runs passed,
+    the guest's own two lines reached the console, and none of the kernel's
+    self-tests failed. `backend` is suite_machine.sh's LX_BACKEND, svm or
+    vmx, the machine's own when not given."""
+    backend = backend or os.environ.get("LX_BACKEND", "svm")
+    wanted = _VM_TESTS if backend == "svm" else _VM_TESTS_BOTH
     text = "\n".join(log)
-    problems = [f"no [boot-test] PASS {t}" for t in _VM_TESTS
+    problems = [f"no [boot-test] PASS {t}" for t in wanted
                 if re.search(rf"\[boot-test\] PASS {t}$", text, re.M) is None]
     problems += [f"no {w!r}" for w in ("vm-guest", "vm-woke", "[vm] owner survived")
                  if w not in text]

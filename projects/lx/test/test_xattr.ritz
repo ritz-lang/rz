@@ -1,0 +1,262 @@
+# What lxk answers for the extended-attribute calls. Every expected value
+# is what Linux 7.0 answered on ramfs, a file system without xattrs, as
+# root and as nobody.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.creds { Creds }
+import lib.layout { E2BIG, EACCES, EFAULT, EINVAL, ENAMETOOLONG, ENODATA, EPERM, ERANGE }
+import lib.linux { StatClass, put_stat_owner, write_linux_stat }
+import lib.netcall { EOPNOTSUPP }
+import lib.xattr {
+    XATTR_NAME_MAX, XattrCall, XattrError, XattrFile, XattrForm, XattrOp, XattrSubject,
+    check_name, check_set_flags, check_value_size,
+}
+
+const NOBODY: u32 = 65534
+
+# The call `nr` names. Fails the calling test when it names none.
+[[test_helper]]
+fn call_of(nr: u64) -> XattrCall
+    match XattrCall.of(nr)
+        Some(call) => call
+        None =>
+            assert false, "an xattr call"
+            XattrCall { op: XattrOp.List, form: XattrForm.Path }
+
+# The file root's stat record of `class` and `perm` describes, as `creds`
+# sees it.
+[[test_helper]]
+fn roots(class: StatClass, perm: u32, creds: @Creds) -> XattrFile
+    var raw: [144]u8 = [0; 144]
+    assert write_linux_stat(@raw, class, Some(perm), 9, 0, 0, 0)
+    assert put_stat_owner(@raw, 0, 0)
+    match XattrFile.of(@raw, creds)
+        Some(file) => file
+        None =>
+            assert false, "a whole record"
+            as_root(XattrSubject.Other)
+
+# A file of `subject` as root sees it.
+fn as_root(subject: XattrSubject) -> XattrFile
+    XattrFile {
+        subject: subject, sticky: false, owned: true, readable: true, writable: true,
+        privileged: true,
+    }
+
+# A file of `subject` that nobody owns, as nobody sees it.
+fn nobodys(subject: XattrSubject) -> XattrFile
+    XattrFile {
+        subject: subject, sticky: false, owned: true, readable: true, writable: true,
+        privileged: false,
+    }
+
+# Root's file of `class` and `perm`, as nobody sees it.
+fn seen_by_nobody(class: StatClass, perm: u32) -> XattrFile
+    let nobody: Creds = Creds.of(NOBODY, NOBODY)
+    roots(class, perm, @nobody)
+
+# Why `file` refuses `op` on `name`. Fails the calling test when it does not.
+[[test_helper]]
+fn refusal(file: XattrFile, op: XattrOp, name: StrView) -> XattrError
+    match file.answer(op, name)
+        Ok(_) =>
+            assert false, "a refusal"
+            XattrError.Fault
+        Err(e) => e
+
+# The length `file` answers a list with. Fails the calling test on a refusal.
+[[test_helper]]
+fn listed(file: XattrFile) -> i64
+    match file.answer(XattrOp.List, "")
+        Ok(n) => n
+        Err(_) =>
+            assert false, "a list"
+            -1
+
+[[test]]
+fn test_xattr_call_names_all_twelve_by_linux_number() -> i32
+    let setxattr: XattrCall = call_of(188)
+    assert setxattr.op == XattrOp.Set and setxattr.form == XattrForm.Path, "setxattr"
+    let lsetxattr: XattrCall = call_of(189)
+    assert lsetxattr.op == XattrOp.Set and lsetxattr.form == XattrForm.Link, "lsetxattr"
+    let fsetxattr: XattrCall = call_of(190)
+    assert fsetxattr.op == XattrOp.Set and fsetxattr.form == XattrForm.Fd, "fsetxattr"
+    let getxattr: XattrCall = call_of(191)
+    assert getxattr.op == XattrOp.Get and getxattr.form == XattrForm.Path, "getxattr"
+    let lgetxattr: XattrCall = call_of(192)
+    assert lgetxattr.op == XattrOp.Get and lgetxattr.form == XattrForm.Link, "lgetxattr"
+    let fgetxattr: XattrCall = call_of(193)
+    assert fgetxattr.op == XattrOp.Get and fgetxattr.form == XattrForm.Fd, "fgetxattr"
+    let listxattr: XattrCall = call_of(194)
+    assert listxattr.op == XattrOp.List and listxattr.form == XattrForm.Path, "listxattr"
+    let llistxattr: XattrCall = call_of(195)
+    assert llistxattr.op == XattrOp.List and llistxattr.form == XattrForm.Link, "llistxattr"
+    let flistxattr: XattrCall = call_of(196)
+    assert flistxattr.op == XattrOp.List and flistxattr.form == XattrForm.Fd, "flistxattr"
+    let removexattr: XattrCall = call_of(197)
+    assert removexattr.op == XattrOp.Remove and removexattr.form == XattrForm.Path, "removexattr"
+    let lremovexattr: XattrCall = call_of(198)
+    assert lremovexattr.op == XattrOp.Remove and lremovexattr.form == XattrForm.Link, "lremove"
+    let fremovexattr: XattrCall = call_of(199)
+    assert fremovexattr.op == XattrOp.Remove and fremovexattr.form == XattrForm.Fd, "fremove"
+    0
+
+[[test]]
+fn test_xattr_call_is_none_for_the_neighbours() -> i32
+    assert XattrCall.of(187).is_none(), "readahead"
+    assert XattrCall.of(200).is_none(), "tkill"
+    assert XattrCall.of(0).is_none(), "read"
+    0
+
+[[test]]
+fn test_xattr_subject_reads_the_file_type_from_st_mode() -> i32
+    assert XattrSubject.of(0x81A4) == XattrSubject.Regular, "S_IFREG 0644"
+    assert XattrSubject.of(0x43FF) == XattrSubject.Directory, "S_IFDIR 1777"
+    assert XattrSubject.of(0xA1FF) == XattrSubject.Other, "S_IFLNK"
+    assert XattrSubject.of(0x11A4) == XattrSubject.Other, "S_IFIFO"
+    assert XattrSubject.of(0x21B6) == XattrSubject.Other, "S_IFCHR"
+    assert XattrSubject.of(0xC1FF) == XattrSubject.Other, "S_IFSOCK"
+    0
+
+[[test]]
+fn test_xattr_error_gives_linux_errnos() -> i32
+    assert XattrError.Fault.errno() == EFAULT, "EFAULT"
+    assert XattrError.BadName.errno() == ERANGE, "ERANGE"
+    assert XattrError.BadFlags.errno() == EINVAL, "EINVAL"
+    assert XattrError.TooBig.errno() == E2BIG, "E2BIG"
+    assert XattrError.NoValue.errno() == ENODATA, "ENODATA, 61"
+    assert XattrError.NotPermitted.errno() == EPERM, "EPERM"
+    assert XattrError.Denied.errno() == EACCES, "EACCES"
+    assert XattrError.NotSupported.errno() == EOPNOTSUPP, "EOPNOTSUPP, 95"
+    0
+
+[[test]]
+fn test_check_name_refuses_empty_long_and_unmapped_names() -> i32
+    assert check_name(6).unwrap_or(0) == 6, "user.x"
+    assert check_name(XATTR_NAME_MAX).unwrap_or(0) == XATTR_NAME_MAX, "255 bytes fit"
+    match check_name(0)
+        Ok(_) => assert false, "an empty name"
+        Err(e) => assert e == XattrError.BadName, "an empty name"
+    match check_name(XATTR_NAME_MAX + 1)
+        Ok(_) => assert false, "256 bytes"
+        Err(e) => assert e == XattrError.BadName, "256 bytes"
+    match check_name(ENAMETOOLONG)
+        Ok(_) => assert false, "no NUL in the buffer"
+        Err(e) => assert e == XattrError.BadName, "no NUL in the buffer"
+    match check_name(EFAULT)
+        Ok(_) => assert false, "a name not mapped"
+        Err(e) => assert e == XattrError.Fault, "a name not mapped"
+    0
+
+[[test]]
+fn test_set_refuses_unknown_flags_and_oversized_values() -> i32
+    assert check_set_flags(0).is_ok(), "no flags"
+    assert check_set_flags(1).is_ok(), "XATTR_CREATE"
+    assert check_set_flags(2).is_ok(), "XATTR_REPLACE"
+    assert check_set_flags(3).is_ok(), "both: the file system decides"
+    match check_set_flags(4)
+        Ok(_) => assert false, "an unknown flag"
+        Err(e) => assert e == XattrError.BadFlags, "an unknown flag"
+    assert check_value_size(65536).is_ok(), "XATTR_SIZE_MAX"
+    match check_value_size(65537)
+        Ok(_) => assert false, "one past it"
+        Err(e) => assert e == XattrError.TooBig, "one past it"
+    0
+
+[[test]]
+fn test_xattr_file_reads_type_sticky_owner_and_permission() -> i32
+    let file: XattrFile = seen_by_nobody(StatClass.File, 420)
+    assert file.subject == XattrSubject.Regular, "0644 is regular"
+    assert file.readable and not file.writable, "nobody reads 0644, may not write"
+    assert not file.owned and not file.sticky and not file.privileged, "root's, not sticky"
+    let tmp: XattrFile = seen_by_nobody(StatClass.Dir, 1023)
+    assert tmp.subject == XattrSubject.Directory and tmp.sticky, "1777 is a sticky directory"
+    assert tmp.writable and not tmp.owned, "anyone writes /tmp, root owns it"
+    assert not seen_by_nobody(StatClass.File, 384).readable, "nobody may not read 0600"
+    assert seen_by_nobody(StatClass.Link, 511).subject == XattrSubject.Other, "a link"
+    let root: Creds = Creds.of(0, 0)
+    let secret: XattrFile = roots(StatClass.File, 384, @root)
+    assert secret.owned and secret.readable and secret.writable, "root owns and uses anything"
+    assert secret.privileged, "root has CAP_SYS_ADMIN"
+    var short: [143]u8 = [0; 143]
+    assert XattrFile.of(@short, @root).is_none(), "a short record"
+    0
+
+[[test]]
+fn test_xattr_answer_lists_nothing_and_supports_nothing() -> i32
+    assert listed(as_root(XattrSubject.Regular)) == 0, "list of a file"
+    assert listed(nobodys(XattrSubject.Other)) == 0, "list of a link"
+    assert listed(seen_by_nobody(StatClass.File, 384)) == 0, "list needs no permission"
+    let unsupported: XattrError = XattrError.NotSupported
+    let file: XattrFile = as_root(XattrSubject.Regular)
+    assert refusal(file, XattrOp.Get, "user.x") == unsupported, "get"
+    assert refusal(file, XattrOp.Get, "x") == unsupported, "no namespace"
+    assert refusal(file, XattrOp.Set, "trusted.x") == unsupported, "root sets trusted"
+    let dir: XattrFile = as_root(XattrSubject.Directory)
+    assert refusal(dir, XattrOp.Get, "user.x") == unsupported, "get of a dir"
+    let link: XattrFile = as_root(XattrSubject.Other)
+    assert refusal(link, XattrOp.Get, "security.x") == unsupported, "security of a link"
+    assert refusal(link, XattrOp.Remove, "security.x") == unsupported, "root, security"
+    let mine: XattrFile = nobodys(XattrSubject.Regular)
+    assert refusal(mine, XattrOp.Set, "user.x") == unsupported, "set"
+    let roots_file: XattrFile = seen_by_nobody(StatClass.File, 420)
+    assert refusal(roots_file, XattrOp.Get, "user.x") == unsupported, "nobody reads root's file"
+    let tmp: XattrFile = seen_by_nobody(StatClass.Dir, 1023)
+    assert refusal(tmp, XattrOp.Get, "user.x") == unsupported, "nobody reads /tmp"
+    0
+
+[[test]]
+fn test_xattr_answer_keeps_user_names_to_files_and_directories() -> i32
+    let link: XattrFile = as_root(XattrSubject.Other)
+    assert refusal(link, XattrOp.Get, "user.x") == XattrError.NoValue, "get of a link"
+    assert refusal(link, XattrOp.Set, "user.x") == XattrError.NotPermitted, "set of a FIFO"
+    assert refusal(link, XattrOp.Remove, "user.x") == XattrError.NotPermitted, "remove of a link"
+    let secret: XattrFile = seen_by_nobody(StatClass.File, 384)
+    assert refusal(secret, XattrOp.Get, "user.x") != XattrError.NoValue, "a file has its own"
+    0
+
+[[test]]
+fn test_xattr_answer_keeps_trusted_and_security_changes_to_root() -> i32
+    let file: XattrFile = seen_by_nobody(StatClass.File, 420)
+    assert refusal(file, XattrOp.Get, "trusted.x") == XattrError.NoValue, "get trusted"
+    assert refusal(file, XattrOp.Get, "security.x") == XattrError.NotSupported, "get security"
+    assert refusal(file, XattrOp.Set, "trusted.x") == XattrError.NotPermitted, "set trusted"
+    assert refusal(file, XattrOp.Set, "security.x") == XattrError.NotPermitted, "set security"
+    let link: XattrFile = nobodys(XattrSubject.Other)
+    let security: XattrError = refusal(link, XattrOp.Remove, "security.x")
+    assert security == XattrError.NotPermitted, "security of a link"
+    let dir: XattrFile = nobodys(XattrSubject.Directory)
+    assert refusal(dir, XattrOp.Remove, "trusted.x") == XattrError.NotPermitted, "remove trusted"
+    0
+
+[[test]]
+fn test_xattr_answer_needs_the_files_permission() -> i32
+    let file: XattrFile = seen_by_nobody(StatClass.File, 420)
+    assert refusal(file, XattrOp.Set, "user.x") == XattrError.Denied, "set without write"
+    assert refusal(file, XattrOp.Remove, "x") == XattrError.Denied, "no namespace, without write"
+    let secret: XattrFile = seen_by_nobody(StatClass.File, 384)
+    assert refusal(secret, XattrOp.Get, "user.x") == XattrError.Denied, "get without read"
+    let blind = XattrFile {
+        subject: XattrSubject.Regular, sticky: false, owned: false, readable: false,
+        writable: false, privileged: true,
+    }
+    let security: XattrError = refusal(blind, XattrOp.Set, "security.x")
+    assert security == XattrError.NotSupported, "security asks no permission"
+    0
+
+[[test]]
+fn test_xattr_answer_keeps_a_sticky_directorys_user_names_to_its_owner() -> i32
+    let tmp: XattrFile = seen_by_nobody(StatClass.Dir, 1023)
+    assert refusal(tmp, XattrOp.Set, "user.x") == XattrError.NotPermitted, "nobody sets on /tmp"
+    assert refusal(tmp, XattrOp.Remove, "user.x") == XattrError.NotPermitted, "nobody removes"
+    let mine = XattrFile {
+        subject: XattrSubject.Directory, sticky: true, owned: true, readable: true,
+        writable: true, privileged: false,
+    }
+    assert refusal(mine, XattrOp.Set, "user.x") == XattrError.NotSupported, "the owner may"
+    let open_dir: XattrFile = seen_by_nobody(StatClass.Dir, 511)
+    let open: XattrError = refusal(open_dir, XattrOp.Set, "user.x")
+    assert open == XattrError.NotSupported, "not sticky: write is enough"
+    0

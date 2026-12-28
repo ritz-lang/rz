@@ -1,5 +1,9 @@
 # The Linux initial stack: argc, the arguments, the environment, auxv.
 #
+# AT_EXECFN names the program: an exec's path, or argv[0] for the image lxk
+# boots, which has no other. Linux always gives it, and programs read it
+# without a check (uutils calls strlen on it).
+#
 # write_at_random fills the sixteen AT_RANDOM bytes with 0, 1, ... 15, a
 # fixed pattern for tests; lxk overwrites them from the host's CSPRNG. The
 # argument is the text hello.
@@ -13,9 +17,10 @@ import lib.args { ARGV_CAP, ENV_CAP }
 import lib.execwords { ExecWords, WORDS_CAP }
 
 const PAGE: i64 = 4096
-const VECTOR_BYTES: i64 = 256
+const VECTOR_BYTES: i64 = 272
 const ARG_LEN: i64 = 6
 const RANDOM_LEN: i64 = 16
+const AT_EXECFN: u64 = 31
 
 # Why the stack page could not be written.
 pub enum StackError
@@ -78,26 +83,39 @@ pub fn write_linux_stack(page: [u8], stack_top: u64, entry: u64, phdr: u64, phen
     w = put_pair(page, w, 16, 0)
     w = put_pair(page, w, 23, 0)
     w = put_pair(page, w, 25, random_addr)
+    w = put_pair(page, w, AT_EXECFN, arg_addr)
     w = put_pair(page, w, 0, 0)
     Ok(page_base + (vector_at as u64))
 
-const AUX_BYTES: i64 = 224
+const AUX_BYTES: i64 = 240
 
-fn write_aux(page: [u8], at: i64, entry: u64, phdr: u64, phent: u64, phnum: u64, random_addr: u64, base: u64)
+# What the aux vector tells a program about itself, each a guest address
+# but the program header's entry size and count.
+struct AuxFacts
+    entry: u64
+    phdr: u64
+    phent: u64
+    phnum: u64
+    base: u64                   # the interpreter's load address, 0 if none
+    random: u64                 # the sixteen AT_RANDOM bytes
+    execfn: u64                 # the program's name and its NUL
+
+fn write_aux(page: [u8], at: i64, facts: @AuxFacts)
     var w: i64 = at
-    w = put_pair(page, w, 3, phdr)
-    w = put_pair(page, w, 4, phent)
-    w = put_pair(page, w, 5, phnum)
+    w = put_pair(page, w, 3, facts.phdr)
+    w = put_pair(page, w, 4, facts.phent)
+    w = put_pair(page, w, 5, facts.phnum)
     w = put_pair(page, w, 6, 4096)
-    w = put_pair(page, w, 7, base)
-    w = put_pair(page, w, 9, entry)
+    w = put_pair(page, w, 7, facts.base)
+    w = put_pair(page, w, 9, facts.entry)
     w = put_pair(page, w, 11, 0)
     w = put_pair(page, w, 12, 0)
     w = put_pair(page, w, 13, 0)
     w = put_pair(page, w, 14, 0)
     w = put_pair(page, w, 16, 0)
     w = put_pair(page, w, 23, 0)
-    w = put_pair(page, w, 25, random_addr)
+    w = put_pair(page, w, 25, facts.random)
+    w = put_pair(page, w, AT_EXECFN, facts.execfn)
     w = put_pair(page, w, 0, 0)
 
 # The bytes `strings` take with a NUL after each, or None past `PAGE`.
@@ -177,8 +195,11 @@ pub fn write_linux_argv(page: [u8], stack_top: u64, entry: u64, phdr: u64, phent
         w += 8
     endian_write_u64_le(page, w, 0)
     w += 8
-    let random_addr: u64 = page_base + (random_at as u64)
-    write_aux(page, w, entry, phdr, phent, phnum, random_addr, base)
+    let facts: AuxFacts = AuxFacts {
+        entry: entry, phdr: phdr, phent: phent, phnum: phnum, base: base,
+        random: page_base + (random_at as u64), execfn: arg_ptrs[0],
+    }
+    write_aux(page, w, @facts)
     Ok(page_base + (vector_at as u64))
 
 # The most bytes an exec's vector takes: argc, a pointer per string, the
@@ -186,30 +207,40 @@ pub fn write_linux_argv(page: [u8], stack_top: u64, entry: u64, phdr: u64, phent
 pub const EXEC_VECTOR_BYTES: i64 = 8 * (WORDS_CAP + 3) + AUX_BYTES
 
 # Where an exec's initial stack lies below its top: the sixteen AT_RANDOM
-# bytes at the top, under them the strings end to end, then the vector
-# (argc, argv, envp, auxv) at the stack pointer. It may span many pages.
+# bytes at the top, under them the exec's path and its NUL, under that the
+# strings end to end, then the vector (argc, argv, envp, auxv) at the stack
+# pointer. It may span many pages.
 pub struct StackPlan
     sp: u64
     strings: u64
     random: u64
+    execfn: u64                 # the path AT_EXECFN points at
     vector_len: i64
 
-# The plan for `words` under `stack_top`, in the `room` bytes below it.
-# Err(Short) when there is no argument or the room cannot hold them.
-# Err(Align) when `stack_top` is not a page address.
-pub fn plan_exec_stack(stack_top: u64, room: u64, words: @ExecWords) -> Result<StackPlan, StackError>
+# The plan for `words` under `stack_top`, in the `room` bytes below it, for
+# a program exec'd as `execfn`. Err(Short) when there is no argument or the
+# room cannot hold them. Err(Align) when `stack_top` is not a page address.
+pub fn plan_exec_stack(
+    stack_top: u64, room: u64, words: @ExecWords, execfn: StrView
+) -> Result<StackPlan, StackError>
     if (stack_top & 4095) != 0
         return Err(StackError.Align)
     if words.args() < 1 or room > stack_top
         return Err(StackError.Short)
     let vector_len: i64 = 8 * (words.count() + 3) + AUX_BYTES
-    let need: u64 = (RANDOM_LEN + words.bytes().len + vector_len + 15) as u64
+    let name_len: i64 = execfn.len + 1
+    let need: u64 = (RANDOM_LEN + name_len + words.bytes().len + vector_len + 15) as u64
     if need > room
         return Err(StackError.Short)
     let random: u64 = stack_top - (RANDOM_LEN as u64)
-    let strings: u64 = random - (words.bytes().len as u64)
+    let name_at: u64 = random - (name_len as u64)
+    let strings: u64 = name_at - (words.bytes().len as u64)
     let raw: u64 = strings - (vector_len as u64)
-    Ok(StackPlan { sp: raw - (raw % 16), strings: strings, random: random, vector_len: vector_len })
+    let sp: u64 = raw - (raw % 16)
+    let plan: StackPlan = StackPlan {
+        sp: sp, strings: strings, random: random, execfn: name_at, vector_len: vector_len,
+    }
+    Ok(plan)
 
 # Write the vector `plan` places at its stack pointer into `vector`, its
 # first plan.vector_len bytes; `words` go at plan.strings. `base` is the
@@ -232,7 +263,21 @@ pub fn write_exec_vector(vector: [u8], plan: @StackPlan, entry: u64, phdr: u64, 
         w += 8
     endian_write_u64_le(vector, w, 0)
     w += 8
-    write_aux(vector, w, entry, phdr, phent, phnum, plan.random, base)
+    let facts: AuxFacts = AuxFacts {
+        entry: entry, phdr: phdr, phent: phent, phnum: phnum, base: base,
+        random: plan.random, execfn: plan.execfn,
+    }
+    write_aux(vector, w, @facts)
+    Ok(())
+
+# `execfn` and its NUL, the bytes that go at the plan's `execfn`, in the
+# first execfn.len + 1 bytes of `dest`. Err(Short) when they do not fit.
+pub fn write_execfn(dest: [u8], execfn: StrView) -> Result<(), StackError>
+    if dest.len <= execfn.len
+        return Err(StackError.Short)
+    for i in 0..execfn.len
+        dest[i] = execfn.get(i)
+    dest[execfn.len] = 0
     Ok(())
 
 # The sixteen AT_RANDOM bytes: 0, 1, ... 15.
