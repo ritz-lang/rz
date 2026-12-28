@@ -220,6 +220,20 @@ def test_what_shares_the_console_with_prismds_client_prints_whole_lines(source):
     assert [p for p in printed if not p.endswith("\\n")] == []
 
 
+@pytest.mark.unit
+def test_the_session_names_its_shell_before_the_shell_runs():
+    """login_session.py reads `session: shell is pid P` from the login's
+    output up to the shell's first prompt. The session prints it with the
+    shell made and held, before one instruction of it runs, so the line
+    can't land inside what the shell prints."""
+    text = (Path(__file__).resolve().parents[2] / "prism/src/usersession/main.ritz").read_text()
+    body = re.search(r"^fn run_console\(\).*?(?=^\S)", text, re.M | re.S)
+    assert body, "no run_console in usersession"
+    steps = [m.group(0) for m in re.finditer(r"\.spawn_held\(\)|\.spawn\(\)|session: shell is pid|\.start\(\)",
+                                             body.group(0))]
+    assert steps == [".spawn_held()", "session: shell is pid", ".start()"], steps
+
+
 # `smptest idle` and `smptest slice` on two vCPUs, `smptest work` on one, then
 # all of smptest on four, on the SVM gate: lx prints the exits, its net tier
 # and its drive at the end of the idle run and the four-vCPU one.
