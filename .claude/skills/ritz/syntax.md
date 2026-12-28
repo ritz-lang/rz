@@ -144,7 +144,8 @@ pub fn main(args: Span<StrView>) -> i32
   `{expr}` takes any expression; `{x:?}` is Debug; `{{` prints a brace. The
   width and radix specs (`{x:08x}`) are parsed and refused for now: build the
   text with `string_from_hex` or `push_i64`. A non-literal goes through
-  `prints(s)` / `eprints(s)`.
+  `prints(s)` / `eprints(s)`, except under harland and indium, which take
+  `print("{s}")` (text.md, Printing).
 
 ## What the compiler says, and what it wants
 

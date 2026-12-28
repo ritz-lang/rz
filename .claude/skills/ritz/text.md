@@ -129,6 +129,11 @@ nothing. Errors and diagnostics go to `eprint`. A value that is already a
 `Result<(), Errno>`: use `?` when a failed write should stop the function,
 as it should for a tool whose output is its product.
 
+Under `projects/harland` and `projects/indium`, write `print("{s}")`, never
+`prints(s)`: `projects/ritz/tools/test_harland_indium_print.py` refuses
+ritzlib.io's legacy printers there, because on Harland `print` lowers to an
+inline formatter and a raw write with no ritzlib import.
+
 ## At a C boundary
 
 The wrapper takes a `StrView` and makes the NUL-terminated copy itself, so no

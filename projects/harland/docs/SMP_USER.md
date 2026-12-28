@@ -228,7 +228,7 @@ slot: seq u64 | kind u32 | from u16 | flags u16 | pid u64 | arg[5] u64
 
 #### The AP call on the mailbox (the survey's point 2)
 
-`apcall.ritz ap_call_one` posts `CALL{kind}` and waits for its reply. The callee (today `nvme_ap_probe`) uses BSP-owned state: the heap, the NVMe queue state and the serial log. So the BSP *lends* those rows for the call: its wait loop touches nothing but its own mailbox and `cpu_pause`, as it does today. Under a big lock the BSP would have had to release the lock for the wait, and "0 contended" in the boot log would depend on timing. Here there is no lock, so nothing can contend.
+`apcall.ritz ap_call_one` posts `CALL{kind}` and waits for its reply. The callee (today `nvme_ap_probe`) uses BSP-owned state: the heap and the NVMe queue state. So the BSP *lends* those rows for the call: its wait (`sync/mbox_req.ritz mbox_wait_reply_until`) touches neither. It takes from its own mailbox, flushes its own TLB for a `KERNEL_INVLPG`, logs a stray message under `klog_lock` (a leaf, which the callee's log lines take too) and runs `cpu_pause`. Under a big lock the BSP would have had to release the lock for the wait, and "0 contended" in the boot log would depend on timing. Here there is no lock, so nothing can contend.
 
 #### Non-local exits (the survey's point 3)
 
