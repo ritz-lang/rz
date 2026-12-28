@@ -58,7 +58,12 @@ What this does and does not show:
 - It does not cover the six-agent load above. Either the changes since
   that measurement fixed it, or one `rz build` is not that load; one build
   cannot tell which. A boot that runs several `rz` at once
-  (`LOAD=tools/load_jobs/six.txt`) is the test that can.
+  (`LOAD=tools/load_jobs/six.txt`) is the test that can. Each of its
+  jobs runs in a full copy of the tree of its own; the copies are the
+  same bytes, so the pool shares their source blobs, as the agents'
+  worktrees of nearly one commit did. Unlike the load above as far as it
+  is recorded, each job has its own empty `RITZ_CACHE_DIR`: whether the
+  six agents shared one artifact cache was not recorded.
 - A low busy share does not show that waiting for a forward is cheap: the
   caller's AP waits whether or not CPU 0 is busy.
 - The windows are short (9-21 s). The host's load was read every 30 s,

@@ -6,14 +6,19 @@
 #
 # Writers: syscall/callsite.ritz notes an fd call on the caller's CPU as it
 # decides to forward it, and that CPU's row is written only by it. Every
-# Open runs on the BSP (it is not SYS_LOCAL): sys_open_view names its
-# branch (fwd_open_branch) and syscall/runtime/entry.ritz counts it on the
-# BSP's row once the handler returns, when the call was forwarded. Plain
-# stores; a reader on another CPU sees a racy snapshot that is right by the
-# next read. No hardware access: the host tests run it as is
+# Open runs on the BSP (it is not SYS_LOCAL), but not to the end in one
+# go: an open that reaches the pool can park on the save gate
+# (fs/persist.ritz) while another process's Open runs. So the branch is
+# kept in the caller's process-slot row: syscall/runtime/entry.ritz starts
+# it at Refused before dispatch (fwd_open_begin), sys_open_view names the
+# branch it takes (fwd_open_branch_current), and entry counts the slot's
+# branch on the BSP's row once the handler returns, when the call was
+# forwarded. Plain stores; a reader on another CPU sees a racy snapshot
+# that is right by the next read. No hardware access: the host tests run it as is
 # (test/test_fwd_kinds.ritz).
 import ritzlib.strview { StrView }
 import arch.x86_64.cpu_map { MAX_CPUS }
+import proc.table { MAX_PROCS, proc_current_slot }
 
 # The fd calls counted: what a forwarded Read, Write or Close named.
 pub enum FdCall
@@ -36,7 +41,7 @@ pub enum FdClass
 
 # The branch of sys_open_view an Open took.
 pub enum OpenBranch
-    Refused         # an error before any branch: a bad path, no right
+    Refused         # an error before any branch: a bad path pointer, no memory, no right
     Passage         # through a passage capability
     Null
     Sys
@@ -108,18 +113,21 @@ struct KindCounts
     open: [8]u64            # OPEN_BRANCHES
 
 var g_counts: [64]KindCounts            # MAX_CPUS
-# The branch the Open running on the BSP took: set by sys_open_view, read
-# when its handler returns. Opens run only on the BSP, one at a time.
-var g_open_branch: OpenBranch = OpenBranch.Refused
+# The branch each process slot's Open in flight has taken so far.
+var g_open_branches: [512]OpenBranch    # MAX_PROCS
 
 fn known_cpu(cpu: i32) -> bool
     0 <= cpu < MAX_CPUS
+
+fn known_slot(slot: i32) -> bool
+    0 <= slot < MAX_PROCS
 
 # Every count back to 0: a host test's fresh start.
 pub fn fwd_kinds_reset()
     for cpu in 0..MAX_CPUS
         g_counts[cpu] = KindCounts {}
-    g_open_branch = OpenBranch.Refused
+    for slot in 0..MAX_PROCS
+        g_open_branches[slot] = OpenBranch.Refused
 
 # CPU `cpu` forwards `call` of an fd of `class`.
 pub fn fwd_kinds_note_fd(cpu: i32, call: FdCall, class: FdClass)
@@ -128,17 +136,28 @@ pub fn fwd_kinds_note_fd(cpu: i32, call: FdCall, class: FdClass)
     let at: i64 = call.index() * FD_CLASSES + class.index()
     g_counts[cpu].fd[at] = g_counts[cpu].fd[at] + 1
 
-# The Open now running takes `branch`. sys_open_view names Refused first,
-# so an Open that fails before a branch is not counted under the last one.
-pub fn fwd_open_branch(branch: OpenBranch)
-    g_open_branch = branch
+# The process in `slot` starts an Open: until it names a branch, it is
+# refused, so an Open that fails before sys_open_view is not counted
+# under its slot's last one.
+pub fn fwd_open_begin(slot: i32)
+    if known_slot(slot)
+        g_open_branches[slot] = OpenBranch.Refused
 
-# The forwarded Open that just returned on CPU `cpu` is counted under the
-# branch it took.
-pub fn fwd_kinds_note_open(cpu: i32)
-    if not known_cpu(cpu)
+# The Open of the process in `slot` takes `branch`.
+pub fn fwd_open_branch(slot: i32, branch: OpenBranch)
+    if known_slot(slot)
+        g_open_branches[slot] = branch
+
+# The Open of the running process takes `branch`.
+pub fn fwd_open_branch_current(branch: OpenBranch)
+    fwd_open_branch(proc_current_slot(), branch)
+
+# The forwarded Open of the process in `slot` returned on CPU `cpu`, and
+# is counted under the branch it took.
+pub fn fwd_kinds_note_open(cpu: i32, slot: i32)
+    if not known_cpu(cpu) or not known_slot(slot)
         return
-    let at: i64 = g_open_branch.index()
+    let at: i64 = g_open_branches[slot].index()
     g_counts[cpu].open[at] = g_counts[cpu].open[at] + 1
 
 # CPU `cpu`'s forwarded `call`s (an index of FdCall) on fds of `class`
