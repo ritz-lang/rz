@@ -1,0 +1,81 @@
+# Harland kick timing (/sys/cpu/<n>/kicks): how long a kick IPI
+# (sync/mbox.ritz KICK_VECTOR) took from the TSC its sender read just before
+# the ICR write to its handler's entry on the target, by where it landed.
+#
+# A kick that lands in user code met interrupts on, so its time is the
+# host's delivery of the IPI to a running vCPU and nothing of this kernel's.
+# One that lands in the idle context is a halted or polling vCPU's wake. One
+# that lands in other kernel code may have waited out a stretch with
+# interrupts off, so it is kept apart.
+#
+# Each target keeps the TSC of the last kick sent to it: a kick sent before
+# the last one was taken is timed from the later send. The TSCs of two CPUs
+# are compared, which holds where the TSC is invariant and synchronised (KVM
+# keeps every vCPU's offset equal); a taken TSC before the sent one is not
+# timed. Senders store with an atomic word; the counts are written only by
+# the target, in its handler, and read racily.
+#
+# Pure, so the host tests (test/test_kicktime.ritz) run it as is.
+
+import arch.x86_64.cpu_map { MAX_CPUS }
+
+# Where a kick's handler found its CPU.
+pub enum KickLanding
+    User            # running user code: interrupts were on
+    Idle            # in the idle context, halted or polling
+    Kernel          # in other kernel code, which may have held interrupts off
+
+# Kicks taken in one landing, and the TSC cycles they took in all.
+pub struct KickTally
+    taken: u64
+    cycles: u64
+
+impl KickTally
+    fn add(self: @&KickTally, cycles: u64)
+        self.taken = self.taken + 1
+        self.cycles = self.cycles + cycles
+
+pub struct KickTimes
+    user: KickTally
+    idle: KickTally
+    kernel: KickTally
+
+const NO_KICKS: KickTally = KickTally { taken: 0, cycles: 0 }
+const NONE_TAKEN: KickTimes = KickTimes { user: NO_KICKS, idle: NO_KICKS, kernel: NO_KICKS }
+
+# The TSC of the last kick sent to each CPU and not yet taken; 0: none.
+var kick_sent_at: [MAX_CPUS]u64
+var kick_times_by_cpu: [MAX_CPUS]KickTimes
+
+fn is_cpu(cpu: i32) -> bool
+    0 <= cpu < MAX_CPUS
+
+# A kick is about to be sent to CPU `cpu`, the sender's TSC `tsc`.
+pub fn kick_sent(cpu: i32, tsc: u64)
+    if is_cpu(cpu)
+        atomic_store(@kick_sent_at[cpu], tsc)
+
+# CPU `cpu`, this one, entered its kick handler at TSC `tsc`, `landing`.
+pub fn kick_taken(cpu: i32, tsc: u64, landing: KickLanding)
+    if not is_cpu(cpu)
+        return
+    let sent: u64 = atomic_xchg(@kick_sent_at[cpu], 0)
+    if sent == 0 or tsc < sent
+        return
+    let times: @&KickTimes = @&kick_times_by_cpu[cpu]
+    match landing
+        User => times.user.add(tsc - sent)
+        Idle => times.idle.add(tsc - sent)
+        Kernel => times.kernel.add(tsc - sent)
+
+# The kicks CPU `cpu` has timed since boot; none for a CPU outside the map.
+pub fn kick_times(cpu: i32) -> KickTimes
+    if not is_cpu(cpu)
+        return NONE_TAKEN
+    kick_times_by_cpu[cpu]
+
+# No kick sent or timed on any CPU (boot; the host tests).
+pub fn kick_times_reset()
+    for cpu in 0..MAX_CPUS
+        atomic_store(@kick_sent_at[cpu], 0)
+        kick_times_by_cpu[cpu] = NONE_TAKEN

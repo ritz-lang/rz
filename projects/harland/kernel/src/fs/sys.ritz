@@ -73,6 +73,7 @@ pub enum SysFormat
     CpuIsolated         # 1 for a CPU the boot line isolated, 0 otherwise
     CpuForwards         # syscalls processes on it forwarded to the BSP
     CpuWakes            # the wakes of processes on it, by the path each took
+    CpuKicks            # the kick IPIs it took, and their delivery time, by where each landed
     MemFreePages        # pages free now (bitmap pool + per-CPU caches)
     MemTotalPages       # pages the allocator manages
     MemFreeBytes        # MemFreePages * 4 KiB
@@ -133,9 +134,9 @@ pub struct SysEntry
 
 # The row count (array lengths must be literals; the doc check keeps this
 # and the table's declared length in step).
-pub const SYS_TABLE_LEN: i64 = 92
+pub const SYS_TABLE_LEN: i64 = 93
 
-pub const SYS_TABLE: [92]SysEntry = [
+pub const SYS_TABLE: [93]SysEntry = [
     SysEntry { path: "/sys", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the kernel view's root" },
     SysEntry { path: "/sys/klog", kind: SysKind.File, format: SysFormat.Klog, doc: "the whole kernel log ring, oldest first (dmesg)" },
     SysEntry { path: "/sys/proc", kind: SysKind.Dir, format: SysFormat.Dir, doc: "table, then one directory per live process, named by pid" },
@@ -160,7 +161,7 @@ pub const SYS_TABLE: [92]SysEntry = [
     SysEntry { path: "/sys/cpu", kind: SysKind.Dir, format: SysFormat.Dir, doc: "one directory per CPU, plus count and table" },
     SysEntry { path: "/sys/cpu/count", kind: SysKind.File, format: SysFormat.CpuCount, doc: "the CPUs the MADT recorded" },
     SysEntry { path: "/sys/cpu/table", kind: SysKind.File, format: SysFormat.CpuTable, doc: "one line per CPU: cpu, apic_id, started, busy_ns, idle_ns, tab-separated" },
-    SysEntry { path: "/sys/cpu/<n>", kind: SysKind.Dir, format: SysFormat.Dir, doc: "a CPU's files: apic_id, started, busy_ns, idle_ns, steal_ns, isolated, forwards, wakes" },
+    SysEntry { path: "/sys/cpu/<n>", kind: SysKind.Dir, format: SysFormat.Dir, doc: "a CPU's files: apic_id, started, busy_ns, idle_ns, steal_ns, isolated, forwards, wakes, kicks" },
     SysEntry { path: "/sys/cpu/<n>/apic_id", kind: SysKind.File, format: SysFormat.CpuApicId, doc: "that CPU's Local APIC ID" },
     SysEntry { path: "/sys/cpu/<n>/started", kind: SysKind.File, format: SysFormat.CpuStarted, doc: "1 once the CPU has started, else 0" },
     SysEntry { path: "/sys/cpu/<n>/busy_ns", kind: SysKind.File, format: SysFormat.CpuBusyNs, doc: "ns busy since the CPU joined the scheduler" },
@@ -169,6 +170,7 @@ pub const SYS_TABLE: [92]SysEntry = [
     SysEntry { path: "/sys/cpu/<n>/isolated", kind: SysKind.File, format: SysFormat.CpuIsolated, doc: "1 if the boot line isolated the CPU (isolate=), else 0" },
     SysEntry { path: "/sys/cpu/<n>/forwards", kind: SysKind.File, format: SysFormat.CpuForwards, doc: "syscalls made on it that were forwarded to the BSP; 0 on the BSP" },
     SysEntry { path: "/sys/cpu/<n>/wakes", kind: SysKind.File, format: SysFormat.CpuWakes, doc: "`switch=N kick=N wait=N`: the wakes of processes on it since boot, by path: run next on a CPU the waker lent, a kick to pick again at once, or none until its next pick" },
+    SysEntry { path: "/sys/cpu/<n>/kicks", kind: SysKind.File, format: SysFormat.CpuKicks, doc: "`user=N user_ns=N idle=N idle_ns=N kernel=N kernel_ns=N`: kick IPIs taken since boot and their summed time from the sender's ICR write to the handler, by where each landed; kernel ones may include time with interrupts off" },
     SysEntry { path: "/sys/mem", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the memory counters" },
     SysEntry { path: "/sys/mem/free_pages", kind: SysKind.File, format: SysFormat.MemFreePages, doc: "pages free now" },
     SysEntry { path: "/sys/mem/total_pages", kind: SysKind.File, format: SysFormat.MemTotalPages, doc: "pages the allocator manages" },
@@ -361,6 +363,7 @@ pub enum CpuField
     Isolated
     Forwards
     Wakes
+    Kicks
 
 # The files under /sys/mem/.
 pub enum MemField
@@ -506,6 +509,7 @@ pub fn sys_format_of(p: SysPath) -> Option<SysFormat>
                 CpuField.Isolated => Some(SysFormat.CpuIsolated)
                 CpuField.Forwards => Some(SysFormat.CpuForwards)
                 CpuField.Wakes => Some(SysFormat.CpuWakes)
+                CpuField.Kicks => Some(SysFormat.CpuKicks)
         MemRoot => Some(SysFormat.Dir)
         MemField(f) =>
             match f
@@ -633,6 +637,8 @@ pub fn cpu_field_of(name: StrView) -> Option<CpuField>
         return Some(CpuField.Forwards)
     if name.eq("wakes")
         return Some(CpuField.Wakes)
+    if name.eq("kicks")
+        return Some(CpuField.Kicks)
     None
 
 pub fn job_field_of(name: StrView) -> Option<JobField>
@@ -1146,6 +1152,7 @@ pub struct CpuRow
 
 const TAB: u8 = 9
 const SPACE: u8 = 32
+const EQUALS: u8 = 61
 
 fn put_u64(out: Span<u8>, at: i64, v: u64) -> i64
     var buf: [64]u8
@@ -1202,11 +1209,19 @@ pub fn fmt_pool_line(in_use: u64, cap: u64, out: Span<u8>) -> Option<i64>
     at = put_u64(out, at, cap)
     line_end(out, at)
 
-# /sys/cpu/<n>/wakes: `switch=N kick=N wait=N` and its newline.
-pub fn fmt_wakes_line(switch: u64, kick: u64, wait: u64, out: Span<u8>) -> Option<i64>
-    var at: i64 = put_u64(out, put(out, 0, "switch="), switch)
-    at = put_u64(out, put(out, at, " kick="), kick)
-    at = put_u64(out, put(out, at, " wait="), wait)
+# A count and the word it goes by in a `name=N name=N` line.
+pub struct NamedCount
+    name: StrView
+    count: u64
+
+# `counts` as one line, `name=N` a space apart, and its newline
+# (/sys/cpu/<n>/wakes and kicks).
+pub fn fmt_named_counts(counts: [NamedCount], out: Span<u8>) -> Option<i64>
+    var at: i64 = 0
+    for i in 0..counts.len
+        if i > 0
+            at = put_byte(out, at, SPACE)
+        at = put_u64(out, put_byte(out, put(out, at, counts[i].name), EQUALS), counts[i].count)
     line_end(out, at)
 
 # A table line's newline after the `at` bytes written, and the line's
