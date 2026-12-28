@@ -38,18 +38,21 @@ import fs.sys {
     SYS_ROOT_CHILDREN_LEN, sys_root_child, sys_vm_child, sys_proc_child,
     sys_storage_child, sys_syscall_child, sys_job_child, sys_pool_child, fmt_limit_line,
     state_name, fmt_u64_line, fmt_hex_prefixed_line, fmt_text_line, fmt_pci_addr, pci_addr_view,
-    ProcRow, CpuRow, fmt_proc_row, fmt_cpu_row, fmt_pool_line, fmt_named_counts, NamedCount
+    ProcRow, CpuRow, fmt_proc_row, fmt_cpu_row, fmt_pool_line, fmt_named_counts, NamedCount,
+    fmt_stretch_line
 }
 import fs.stat { FileKind, Stat, stat_record }
 import fs.persist { SaveStats }
 import fs.storage_io { storage_io_text }
 import fs.kfs {
     ScrubReport, kfs_save_stats, kfs_has_storage, kfs_storage_state, kfs_scrub_report, kfs_damage,
-    kfs_storage_device
+    kfs_storage_device, kfs_ram_file_bytes, kfs_pool_cache_bytes
 }
 import fs.dirent { DirentFill, dirent_put, DT_REG, DT_DIR }
 import fs.pipe { PIPE_MAX, pipe_count }
-import mm.heap { kalloc, kfree, heap_get_used }
+import mm.heap { kalloc, kfree, heap_get_used, heap_get_free }
+import mm.heap_use { HeapUse, HeapCounts, HeapSplit, heap_use_bytes, heap_split }
+import proc.stretch { Stretch, stretch_longest }
 import mm.pmm { PAGE_SIZE, pmm_get_free_pages, pmm_get_total_pages, pmm_free_low_water }
 import mm.vmm { vmm_resident_pages }
 import mm.shm { MAX_SHM_OBJECTS, shm_object_count }
@@ -116,6 +119,9 @@ extern fn vm_backend() -> Backend
 # syscall/runtime/net.ritz's pool count (/sys/pool/exchanges); declared
 # because that module sits above the process layer.
 extern fn net_exchanges_live() -> i32
+# fs/root_pool.ritz's cache use (/sys/mem/heap_uses); declared because
+# that module's imports reach the process layer.
+extern fn root_pool_cache_bytes() -> u64
 # syscall/runtime/job.ritz's job_authority: the job a process reports, its
 # group looked through; declared for the same reason.
 extern fn job_authority(job: u64) -> u64
@@ -287,7 +293,7 @@ fn snapshot_kicks(times: KickTimes) -> Result<SysSnapshot, Errno>
     snapshot_named(@counts)
 
 fn snapshot_named(counts: [NamedCount]) -> Result<SysSnapshot, Errno>
-    var buf: [192]u8
+    var buf: [384]u8
     let out: Span<u8> = @buf
     match fmt_named_counts(counts, out)
         Some(n) => copy_snapshot(out, n)
@@ -553,6 +559,20 @@ fn snapshot_cpu(index: i32, field: CpuField) -> Result<SysSnapshot, Errno>
         CpuField.Forwards => snapshot_u64(forwards_of_cpu(index))
         CpuField.Wakes => snapshot_wakes(proc_wake_paths(index))
         CpuField.Kicks => snapshot_kicks(kick_times(index))
+        CpuField.Stretch => snapshot_stretch(stretch_longest(index))
+
+# A /sys/cpu/<n>/stretch file: the longest stretch in ns and its site.
+fn snapshot_stretch(longest: Option<Stretch>) -> Result<SysSnapshot, Errno>
+    var buf: [96]u8
+    let out: Span<u8> = @buf
+    let line: Option<i64> = match longest
+        Some(s) =>
+            let code: Option<u64> = if s.site.has_code() then Some(s.site.code) else None
+            fmt_stretch_line(tsc_cycles_to_ns(tsc_hz(), s.cycles), s.site.kind_name(), code, out)
+        None => fmt_stretch_line(0, "kernel", None, out)
+    match line
+        Some(n) => copy_snapshot(out, n)
+        None => Err(Errno.Range)
 
 # CPU `index`'s busy and idle TSC cycles as of this read.
 fn cputime_now(index: i32) -> CpuTime
@@ -600,6 +620,33 @@ fn snapshot_mem(field: MemField) -> Result<SysSnapshot, Errno>
         MemField.FreeBytes => snapshot_u64(pmm_get_free_pages() * SECTOR_BYTES)
         MemField.HeapUsed => snapshot_u64(heap_get_used())
         MemField.LowWater => snapshot_u64(pmm_free_low_water())
+        MemField.HeapUses => snapshot_heap_uses()
+
+# /sys/mem/heap_uses: heap_used split by what holds it.
+fn snapshot_heap_uses() -> Result<SysSnapshot, Errno>
+    let s: HeapSplit = heap_split(HeapCounts {
+        used: heap_get_used(),
+        free: heap_get_free(),
+        ram_tree: heap_use_bytes(HeapUse.RamTree),
+        ram_files: kfs_ram_file_bytes(),
+        boot_files: heap_use_bytes(HeapUse.BootFiles),
+        held_files: heap_use_bytes(HeapUse.HeldFiles),
+        ritzlib: heap_use_bytes(HeapUse.Ritzlib),
+        goliath: kfs_pool_cache_bytes() + root_pool_cache_bytes(),
+        tables: heap_use_bytes(HeapUse.Tables),
+    })
+    let counts: []NamedCount = [
+        NamedCount { name: "ram_files", count: s.ram_files },
+        NamedCount { name: "ram_nodes", count: s.ram_nodes },
+        NamedCount { name: "boot_files", count: s.boot_files },
+        NamedCount { name: "held_files", count: s.held_files },
+        NamedCount { name: "goliath", count: s.goliath },
+        NamedCount { name: "ritzlib", count: s.ritzlib },
+        NamedCount { name: "tables", count: s.tables },
+        NamedCount { name: "other", count: s.other },
+        NamedCount { name: "free", count: s.free },
+    ]
+    snapshot_named(@counts)
 
 fn snapshot_pool(field: PoolField) -> Result<SysSnapshot, Errno>
     match field
@@ -941,6 +988,8 @@ fn cpu_dir_child(cpu: i32, index: i32, out: Span<u8>) -> i64
         return copy_name(out, "wakes")
     if index == 8
         return copy_name(out, "kicks")
+    if index == 9
+        return copy_name(out, "stretch")
     0
 
 # The `index`th registered syscall's number, as a name.
@@ -975,6 +1024,8 @@ fn mem_root_child(index: i32, out: Span<u8>) -> i64
         return copy_name(out, "heap_used")
     if index == 4
         return copy_name(out, "low_water")
+    if index == 5
+        return copy_name(out, "heap_uses")
     0
 
 fn pci_root_child(index: i32, out: Span<u8>) -> i64

@@ -1,0 +1,167 @@
+# Harland's longest non-preemptible stretch per CPU (/sys/cpu/<n>/stretch,
+# docs/SMP_SCALE.md 4.7)
+#
+# The kernel is not preemptible: from the moment a CPU enters it from user
+# mode, or switches onto a process's kernel context, until it returns to
+# user mode, switches again or goes idle, nothing else runs there. That is
+# one stretch. Interrupts taken in kernel mode lengthen the stretch they
+# land in, as they delay what it was doing.
+#
+# Hooks: arch/x86_64/simd.ritz opens a stretch on every entry from user
+# mode and closes it on every return; proc/sched.ritz closes it at each
+# switch and opens the next one unless the CPU goes idle. The syscall,
+# interrupt and exception handlers name what the stretch is for: its
+# site. A process's site is remembered, so the stretch that resumes it
+# (a forwarded call running on the BSP, a call that blocked) carries the
+# site of the call it is finishing.
+#
+# Each CPU writes only its own clock, and a process's site is written only
+# by the CPU running it, with plain stores. A reader on another CPU can see
+# a record half-written; the next read is right. Times are TSC cycles: the
+# reader converts. No hardware access: the host tests run it as is
+# (test/test_stretch.ritz).
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import arch.x86_64.cpu_map { MAX_CPUS }
+import proc.table { MAX_PROCS, proc_current_slot, proc_current_pid }
+
+# What a stretch was for.
+pub enum SiteKind: u8
+    Kernel      # no user cause: a kernel thread, a process's first entry
+    Syscall     # a system call; the site's code is its number
+    Vector      # an interrupt or exception taken from user mode; the code is its vector
+
+# A stretch's cause: its kind and, for a syscall or a vector, its number.
+pub struct Site
+    kind: SiteKind
+    code: u64
+
+impl Site
+    # A cause with no number.
+    pub fn kernel() -> Site
+        Site { kind: SiteKind.Kernel, code: 0 }
+
+    # The name /sys gives the kind: `kernel`, `syscall` or `vector`.
+    pub fn kind_name(self: @Site) -> StrView
+        match self.kind
+            SiteKind.Kernel => "kernel"
+            SiteKind.Syscall => "syscall"
+            SiteKind.Vector => "vector"
+
+    # Whether the site has a number to print after its kind.
+    pub fn has_code(self: @Site) -> bool
+        match self.kind
+            SiteKind.Kernel => false
+            SiteKind.Syscall => true
+            SiteKind.Vector => true
+
+# One finished stretch: how long it held the CPU, and why.
+pub struct Stretch
+    cycles: u64
+    site: Site
+
+# One CPU's stretch record, in TSC cycles.
+pub struct StretchClock
+    open: bool          # a stretch began at `since` and has not ended
+    since: u64
+    site: Site          # the open stretch's cause
+    longest: Stretch    # the longest finished stretch since boot
+
+# `later - earlier`, or 0 if `later` reads before `earlier`.
+fn cycles_between(earlier: u64, later: u64) -> u64
+    if later < earlier
+        return 0
+    later - earlier
+
+impl StretchClock
+    # A CPU with no stretch open and none recorded.
+    pub fn new() -> StretchClock
+        StretchClock { open: false, since: 0, site: Site.kernel(), longest: Stretch { cycles: 0, site: Site.kernel() } }
+
+    # A stretch for `site` begins at `now`. One still open ends there first.
+    pub fn begin(self: @&StretchClock, now: u64, site: Site)
+        self.end(now)
+        self.open = true
+        self.since = now
+        self.site = site
+
+    # The open stretch is for `site`; nothing when none is open.
+    pub fn name(self: @&StretchClock, site: Site)
+        if self.open
+            self.site = site
+
+    # The open stretch ends at `now`, and is the longest if it is longer
+    # than every one before; nothing when none is open.
+    pub fn end(self: @&StretchClock, now: u64)
+        if not self.open
+            return
+        self.open = false
+        let cycles: u64 = cycles_between(self.since, now)
+        if cycles > self.longest.cycles
+            self.longest = Stretch { cycles: cycles, site: self.site }
+
+# The last site each process slot's process gave a stretch, and that
+# process's pid: a new pid in the slot has none until its own.
+struct ProcSite
+    pid: u64
+    site: Site
+
+var g_clocks: [64]StretchClock          # MAX_CPUS
+var g_proc_sites: [512]ProcSite         # MAX_PROCS
+
+fn known_cpu(cpu: i32) -> bool
+    0 <= cpu < MAX_CPUS
+
+fn known_slot(slot: i32) -> bool
+    0 <= slot < MAX_PROCS
+
+# Every CPU and slot back to no record: a host test's fresh start.
+pub fn stretch_reset()
+    for cpu in 0..MAX_CPUS
+        g_clocks[cpu] = StretchClock.new()
+    for slot in 0..MAX_PROCS
+        g_proc_sites[slot] = ProcSite { pid: 0, site: Site.kernel() }
+
+# CPU `cpu` entered the kernel from user mode at `now`. Its cause is named
+# by the handler (stretch_name); until then it is a kernel one.
+pub fn stretch_enter(cpu: i32, now: u64)
+    if known_cpu(cpu)
+        g_clocks[cpu].begin(now, Site.kernel())
+
+# The stretch open on CPU `cpu` is for `site`, on behalf of process `pid`
+# in `slot`, which remembers it for the stretch that resumes it.
+pub fn stretch_name(cpu: i32, slot: i32, pid: u64, site: Site)
+    if known_cpu(cpu)
+        g_clocks[cpu].name(site)
+    if known_slot(slot)
+        g_proc_sites[slot] = ProcSite { pid: pid, site: site }
+
+# The stretch open on CPU `cpu` is for `site`, on behalf of the process
+# running there.
+pub fn stretch_name_current(cpu: i32, site: Site)
+    stretch_name(cpu, proc_current_slot(), proc_current_pid(), site)
+
+# CPU `cpu` returned to user mode at `now`.
+pub fn stretch_leave(cpu: i32, now: u64)
+    if known_cpu(cpu)
+        g_clocks[cpu].end(now)
+
+# CPU `cpu` switched at `now` to process `pid` in `slot`, or to its idle
+# context for a slot below 0, where no stretch runs.
+pub fn stretch_switch(cpu: i32, now: u64, slot: i32, pid: u64)
+    if not known_cpu(cpu)
+        return
+    if not known_slot(slot)
+        g_clocks[cpu].end(now)
+        return
+    let kept: ProcSite = g_proc_sites[slot]
+    let site: Site = if kept.pid == pid then kept.site else Site.kernel()
+    g_clocks[cpu].begin(now, site)
+
+# CPU `cpu`'s longest finished stretch since boot; none for an index
+# outside the table or a CPU that never had one.
+pub fn stretch_longest(cpu: i32) -> Option<Stretch>
+    if not known_cpu(cpu) or g_clocks[cpu].longest.cycles == 0
+        return None
+    Some(g_clocks[cpu].longest)

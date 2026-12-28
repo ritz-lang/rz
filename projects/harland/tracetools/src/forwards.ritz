@@ -1,0 +1,193 @@
+# forwards: where the system calls of a window went, from two reads of the
+# kernel's counters (/sys/syscall/<nr>/{count,forwarded} and
+# /sys/cpu/<n>/{busy_ns,idle_ns,forwards,stretch}): the calls forwarded to
+# the BSP, each CPU's busy share, and CPU 0's share of all the busy time
+# (docs/SMP_SCALE.md section 1 and 4.9). The counters count one forward per
+# forwarded dispatch, the move of the caller to the BSP, whatever messages
+# the move took.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import tracetools.rates { push_tenths }
+
+# Tenths of a percent in one: a share's unit.
+const PER_MILLE: i64 = 1000
+
+# One syscall's counters at one read: its dispatches since boot and those
+# forwarded to the BSP. `nr` is its number, `name` strace's name for it.
+pub struct CallRead
+    nr: i64
+    name: String
+    calls: i64
+    forwarded: i64
+
+# One syscall's dispatches and forwards over the window.
+pub struct CallMoved
+    nr: i64
+    name: String
+    calls: i64
+    forwarded: i64
+
+impl CallMoved
+    # The same row, with its own copy of the name.
+    pub fn copy(self: @CallMoved) -> CallMoved
+        CallMoved { nr: self.nr, name: self.name.clone(), calls: self.calls, forwarded: self.forwarded }
+
+# Every syscall's dispatches and forwards over the window, added up.
+pub struct CallTotals
+    calls: i64
+    forwarded: i64
+
+impl CallTotals
+    # Forwards per thousand dispatches, rounded down; 0 with no dispatch.
+    pub fn per_mille(self: @CallTotals) -> i64
+        if self.calls <= 0
+            return 0
+        self.forwarded * PER_MILLE / self.calls
+
+# One CPU's counters at one read: ns busy and idle since it joined the
+# scheduler, the forwards made on it, and its /sys/cpu/<n>/stretch line as
+# the kernel wrote it, None where it has none.
+pub struct CpuRead
+    cpu: i64
+    busy_ns: i64
+    idle_ns: i64
+    forwards: i64
+    stretch: Option<String>
+
+# One CPU over the window, with its stretch line from the second read: the
+# longest since boot, not since the window opened.
+pub struct CpuMoved
+    cpu: i64
+    busy_ns: i64
+    idle_ns: i64
+    forwards: i64
+    stretch: Option<String>
+
+impl CpuMoved
+    # Its busy share of the window in tenths of a percent; 0 with no time.
+    pub fn busy_tenths(self: @CpuMoved) -> i64
+        let total: i64 = self.busy_ns + self.idle_ns
+        if total <= 0
+            return 0
+        self.busy_ns * PER_MILLE / total
+
+fn find_call(reads: @Vec<CallRead>, nr: i64) -> Option<i64>
+    for i in 0..reads.len()
+        if reads[i].nr == nr
+            return Some(i)
+    None
+
+fn find_cpu(reads: @Vec<CpuRead>, cpu: i64) -> Option<i64>
+    for i in 0..reads.len()
+        if reads[i].cpu == cpu
+            return Some(i)
+    None
+
+# Each syscall in both reads: what it did between them, in the order of
+# `after`. One in a single read, or with a counter below its first read,
+# has no row.
+pub fn calls_moved(before: @Vec<CallRead>, after: @Vec<CallRead>) -> Vec<CallMoved>
+    var out: Vec<CallMoved> = vec_new<CallMoved>()
+    for i in 0..after.len()
+        let now: @CallRead = @after[i]
+        match find_call(before, now.nr)
+            Some(k) =>
+                let calls: i64 = now.calls - before[k].calls
+                let forwarded: i64 = now.forwarded - before[k].forwarded
+                if calls >= 0 and forwarded >= 0
+                    out.push(CallMoved { nr: now.nr, name: now.name.clone(), calls: calls, forwarded: forwarded })
+            None => pass
+    out
+
+# Every row's dispatches and forwards, added up.
+pub fn call_totals(moved: @Vec<CallMoved>) -> CallTotals
+    var total = CallTotals { calls: 0, forwarded: 0 }
+    for i in 0..moved.len()
+        total.calls += moved[i].calls
+        total.forwarded += moved[i].forwarded
+    total
+
+# Whether `a` ranks above `b`: more forwards, then more dispatches.
+fn forwards_more(a: @CallMoved, b: @CallMoved) -> bool
+    if a.forwarded != b.forwarded
+        return a.forwarded > b.forwarded
+    a.calls > b.calls
+
+# The syscalls that forwarded most first, at most `limit` of them, and none
+# that forwarded nothing.
+pub fn most_forwarded(moved: @Vec<CallMoved>, limit: i64) -> Vec<CallMoved>
+    var left: Vec<CallMoved> = vec_new<CallMoved>()
+    for i in 0..moved.len()
+        if moved[i].forwarded > 0
+            left.push(moved[i].copy())
+    var out: Vec<CallMoved> = vec_new<CallMoved>()
+    while out.len() < limit and left.len() > 0
+        var top: i64 = 0
+        for i in 1..left.len()
+            if forwards_more(@left[i], @left[top])
+                top = i
+        out.push(left.remove(top))
+    out
+
+# Each CPU in both reads: its time and forwards between them, in the order
+# of `after`, with the stretch line of `after`. A CPU in one read only, or
+# with a counter below its first read, has no row.
+pub fn cpus_moved(before: @Vec<CpuRead>, after: @Vec<CpuRead>) -> Vec<CpuMoved>
+    var out: Vec<CpuMoved> = vec_new<CpuMoved>()
+    for i in 0..after.len()
+        let now: @CpuRead = @after[i]
+        match find_cpu(before, now.cpu)
+            Some(k) =>
+                let busy: i64 = now.busy_ns - before[k].busy_ns
+                let idle: i64 = now.idle_ns - before[k].idle_ns
+                let forwards: i64 = now.forwards - before[k].forwards
+                if busy >= 0 and idle >= 0 and forwards >= 0
+                    let stretch: Option<String> = match now.stretch
+                        Some(line) => Some(line.clone())
+                        None => None
+                    out.push(CpuMoved { cpu: now.cpu, busy_ns: busy, idle_ns: idle, forwards: forwards, stretch: stretch })
+            None => pass
+    out
+
+# CPU 0's share of every CPU's busy time over the window, in tenths of a
+# percent; 0 when no CPU was busy.
+pub fn cpu0_share_tenths(moved: @Vec<CpuMoved>) -> i64
+    var busy: i64 = 0
+    var cpu0: i64 = 0
+    for i in 0..moved.len()
+        busy += moved[i].busy_ns
+        if moved[i].cpu == 0
+            cpu0 = moved[i].busy_ns
+    if busy <= 0
+        return 0
+    cpu0 * PER_MILLE / busy
+
+# The report of a window `ms` long: `FWDRATE <ms> ms`; the totals with the
+# forwards per thousand calls and CPU 0's busy share; under `CPUS` one
+# `<cpu> busy <share>% forwards <n>[ stretch <line>]` a CPU; under
+# `FORWARDED` the `limit` most forwarded syscalls, `<name> <forwards> of
+# <calls>`.
+pub fn forward_report(calls: @Vec<CallMoved>, cpus: @Vec<CpuMoved>, ms: i64, limit: i64) -> String
+    var out: String = string_new()
+    let total: CallTotals = call_totals(calls)
+    let per_mille: i64 = total.per_mille()
+    format_into(@&out, "FWDRATE {ms} ms\ncalls {total.calls} forwarded {total.forwarded} per_mille {per_mille} cpu0_share ")
+    push_tenths(@&out, cpu0_share_tenths(cpus))
+    out.push_str("%\nCPUS\n")
+    for i in 0..cpus.len()
+        let c: @CpuMoved = @cpus[i]
+        format_into(@&out, "{c.cpu} busy ")
+        push_tenths(@&out, c.busy_tenths())
+        format_into(@&out, "% forwards {c.forwards}")
+        match c.stretch
+            Some(line) => format_into(@&out, " stretch {line.as_view()}")
+            None => pass
+        out.push_str("\n")
+    out.push_str("FORWARDED\n")
+    let top = most_forwarded(calls, limit)
+    for i in 0..top.len()
+        let r: @CallMoved = @top[i]
+        format_into(@&out, "{r.name.as_view()} {r.forwarded} of {r.calls}\n")
+    out

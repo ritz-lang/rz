@@ -277,6 +277,36 @@ or N for those named NAME, and ends `SYSRATE OK` or `SYSRATE OVER` with
 the processes over (exit 1). The report goes to FILE, or to stdout. Prism's
 `idle` boot stage runs it over an idle desktop.
 
+### Forwarded calls
+
+`/bin/fwdrate [--after DELAY] [--out FILE] SECONDS [TOP]` reads every
+`/sys/syscall/<nr>/{count,forwarded}` and every CPU's
+`/sys/cpu/<n>/{busy_ns,idle_ns,forwards,stretch}` at the start and the end
+of a window SECONDS long, opening DELAY seconds after it starts, and prints
+where the window's system calls went ([SMP_SCALE.md](SMP_SCALE.md)
+section 1):
+
+```text
+FWDRATE 30004 ms
+calls 412833 forwarded 139020 per_mille 336 cpu0_share 58.1%
+CPUS
+0 busy 90.2% forwards 0 stretch ns=9512000 site=syscall:2
+1 busy 30.7% forwards 33017 stretch ns=1210000 site=vector:14
+FORWARDED
+open 41200 of 41200
+```
+
+The second line is the window's calls, those forwarded to the BSP, the
+forwards per thousand calls and CPU 0's share of all the CPUs' busy time.
+Under `CPUS`, each CPU's busy share of the window, the forwards made on
+it, and its longest non-preemptible stretch since boot (not since the
+window opened) with its site as `/sys/cpu/<n>/stretch` gives it. Under
+`FORWARDED`, the TOP (default 16) syscalls that forwarded most, named as
+strace names them. A forward is one move of the caller to the BSP, however
+many mailbox messages the move took; one `Poll` can forward more than once.
+fwdrate's own reads of `/sys`, which forward, land partly inside the
+window. Reading `/sys` needs `CAP_TYPE_NAMESPACE` with `READ`.
+
 ### Dash syscalls column
 
 dash draws one more column, `CALLS/s`, after `NET` and before `COMMAND`: the

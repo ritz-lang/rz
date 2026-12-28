@@ -1,0 +1,123 @@
+# Harland's longest non-preemptible stretch per CPU (kernel/src/proc/
+# stretch.ritz): the record behind /sys/cpu/<n>/stretch, run on the host
+# with made-up TSC readings.
+
+import ritzlib.option { Option }
+import proc.stretch {
+    Site, SiteKind, Stretch, StretchClock, stretch_reset, stretch_enter, stretch_name,
+    stretch_leave, stretch_switch, stretch_longest
+}
+
+# proc.table reaches the CPU through these hooks (arch/x86_64/percpu.ritz,
+# sync/idle.ritz in the kernel); nothing here runs them.
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick(cpu: i32)
+    return
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+fn syscall(nr: u64) -> Site
+    Site { kind: SiteKind.Syscall, code: nr }
+
+# CPU `cpu`'s longest stretch. Fails the calling test when it has none.
+[[test_helper]]
+fn longest(cpu: i32) -> Stretch
+    match stretch_longest(cpu)
+        Some(s) => s
+        None =>
+            assert false, "a stretch was recorded"
+            Stretch { cycles: 0, site: Site.kernel() }
+
+# The longest finished stretch is kept with the site that was open when
+# it ended; a shorter one after it changes nothing.
+[[test]]
+fn test_clock_keeps_the_longest_stretch_and_its_site() -> i32
+    var c = StretchClock.new()
+    c.begin(100, Site.kernel())
+    c.name(syscall(2))
+    c.end(400)              # 300, open
+    c.begin(500, Site.kernel())
+    c.name(syscall(0))
+    c.end(550)              # 50, read
+    assert c.longest.cycles == 300
+    assert c.longest.site.code == 2, "open's"
+    0
+
+# A begin while one is open ends that one first; an end or a name with
+# none open changes nothing.
+[[test]]
+fn test_clock_closes_an_open_stretch_on_begin_and_ignores_strays() -> i32
+    var c = StretchClock.new()
+    c.end(50)
+    c.name(syscall(9))
+    assert c.longest.cycles == 0, "nothing was open"
+    c.begin(100, syscall(1))
+    c.begin(700, syscall(3))    # the first ran 600
+    c.end(750)
+    assert c.longest.cycles == 600
+    assert c.longest.site.code == 1
+    0
+
+# Entry from user opens a stretch the handler names; the return closes it.
+[[test]]
+fn test_enter_name_leave_records_the_syscall() -> i32
+    stretch_reset()
+    assert stretch_longest(1).is_none(), "no stretch yet"
+    stretch_enter(1, 1000)
+    stretch_name(1, 4, 77, syscall(57))
+    stretch_leave(1, 6000)
+    let s: Stretch = longest(1)
+    assert s.cycles == 5000
+    assert s.site.kind_name().eq("syscall") and s.site.code == 57, "spawn's number"
+    assert stretch_longest(0).is_none(), "CPU 0 ran nothing"
+    0
+
+# A forwarded call: the caller leaves its AP at a switch, and the stretch
+# that resumes it on the BSP carries the call's site, not a kernel one.
+[[test]]
+fn test_a_resumed_process_carries_its_call_site() -> i32
+    stretch_reset()
+    stretch_enter(3, 0)
+    stretch_name(3, 7, 900, syscall(2))
+    stretch_switch(3, 100, -1, 0)           # AP 3 idles: the move
+    stretch_switch(0, 200, 7, 900)          # the BSP picks the caller
+    stretch_switch(0, 9200, -1, 0)          # it runs 9000, then goes home
+    let s: Stretch = longest(0)
+    assert s.cycles == 9000
+    assert s.site.code == 2, "open, forwarded"
+    assert longest(3).cycles == 100, "the AP's half"
+    0
+
+# A new process in a slot does not inherit the last one's site, and idle
+# time is never a stretch.
+[[test]]
+fn test_a_new_pid_starts_with_a_kernel_site_and_idle_is_not_counted() -> i32
+    stretch_reset()
+    stretch_enter(2, 0)
+    stretch_name(2, 5, 10, syscall(60))
+    stretch_switch(2, 10, -1, 0)            # 10, exit
+    stretch_switch(2, 5000, 5, 11)          # 4990 idle, then pid 11 in slot 5
+    stretch_leave(2, 5100)                  # 100, its first entry to user
+    let s: Stretch = longest(2)
+    assert s.cycles == 100, "the idle 4990 is not a stretch"
+    assert s.site.kind_name().eq("kernel") and not s.site.has_code(), "pid 11 made no call yet"
+    0
+
+# Indexes outside the tables are ignored, not stored.
+[[test]]
+fn test_out_of_range_cpu_and_slot_are_ignored() -> i32
+    stretch_reset()
+    stretch_enter(-1, 0)
+    stretch_enter(64, 0)
+    stretch_name(64, 512, 1, syscall(1))
+    stretch_leave(64, 100)
+    stretch_switch(-1, 100, 3, 1)
+    assert stretch_longest(-1).is_none() and stretch_longest(64).is_none(), "no CPU -1 or 64"
+    stretch_enter(0, 0)
+    stretch_name(0, 512, 1, syscall(1))     # slot past the table: the CPU still names it
+    stretch_leave(0, 30)
+    assert longest(0).site.code == 1
+    0

@@ -43,7 +43,7 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/cpu` | Dir | Dir | one directory per CPU, plus count and table |
 | `/sys/cpu/count` | File | CpuCount | the CPUs the MADT recorded |
 | `/sys/cpu/table` | File | CpuTable | one line per CPU: cpu, apic_id, started, busy_ns, idle_ns, tab-separated |
-| `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns, steal_ns, isolated, forwards, wakes, kicks |
+| `/sys/cpu/<n>` | Dir | Dir | a CPU's files: apic_id, started, busy_ns, idle_ns, steal_ns, isolated, forwards, wakes, kicks, stretch |
 | `/sys/cpu/<n>/apic_id` | File | CpuApicId | that CPU's Local APIC ID |
 | `/sys/cpu/<n>/started` | File | CpuStarted | 1 once the CPU has started, else 0 |
 | `/sys/cpu/<n>/busy_ns` | File | CpuBusyNs | ns busy since the CPU joined the scheduler |
@@ -53,12 +53,14 @@ and this page name the same files, kinds, formats and one-line descriptions.
 | `/sys/cpu/<n>/forwards` | File | CpuForwards | syscalls made on it that were forwarded to the BSP; 0 on the BSP |
 | `/sys/cpu/<n>/wakes` | File | CpuWakes | `switch=N kick=N wait=N`: the wakes of processes on it since boot, by path: run next on a CPU the waker lent, a kick to pick again at once, or none until its next pick |
 | `/sys/cpu/<n>/kicks` | File | CpuKicks | `user=N user_ns=N idle=N idle_ns=N kernel=N kernel_ns=N`: kick IPIs taken since boot and their summed time from the sender's ICR write to the handler, by where each landed; kernel ones may include time with interrupts off |
+| `/sys/cpu/<n>/stretch` | File | CpuStretch | `ns=N site=S`: the longest stretch since boot the CPU ran kernel code without a switch point, from an entry from user mode or a switch onto a process until its return to user mode, its next switch or idle, and what it was for: `syscall:<nr>`, `vector:<n>` (an interrupt or exception from user mode) or `kernel`; a resumed process's stretch carries the site of the call it resumes, and time in a guest counts; `ns=0 site=kernel` before the first |
 | `/sys/mem` | Dir | Dir | the memory counters |
 | `/sys/mem/free_pages` | File | MemFreePages | pages free now |
 | `/sys/mem/total_pages` | File | MemTotalPages | pages the allocator manages |
 | `/sys/mem/free_bytes` | File | MemFreeBytes | free_pages times 4096 |
 | `/sys/mem/heap_used` | File | MemHeapUsed | kernel heap bytes mapped |
 | `/sys/mem/low_water` | File | MemLowWater | the fewest pages free at once since boot |
+| `/sys/mem/heap_uses` | File | MemHeapUses | heap_used split by what holds it, `name=bytes` a space apart: ram_files (RAM-tree file and directory contents), ram_nodes (the rest of the RAM tree's store: its slot table, index, name cells and scratch), boot_files (initramfs files adopted in place), held_files (copies of pool files held open), goliath (the pools' record caches and loaded tree nodes, at 16 KiB a node), ritzlib (the rest of ritzlib's heap: kernel Vecs, Strings and maps, its slabs' free room included), tables (per-process fs state, fd tables, cap tables), other (every other block, freed arena space not yet trimmed included) and free (arena bytes free now) |
 | `/sys/pool` | Dir | Dir | the kernel's fixed-size pools, one file each: `<in use> <cap>` |
 | `/sys/pool/pipes` | File | PoolPipes | pipes open, and the most there can be |
 | `/sys/pool/procs` | File | PoolProcs | process slots taken, zombies included, and the most there can be |

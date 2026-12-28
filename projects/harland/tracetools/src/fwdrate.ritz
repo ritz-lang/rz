@@ -1,0 +1,169 @@
+# fwdrate: where a window's system calls went, from the kernel's counters
+# (docs/TRACING.md "Forwarded calls"): the calls forwarded to the BSP and
+# the syscalls that made them, and each CPU's busy share, forwards and
+# longest non-preemptible stretch.
+#
+# Usage: fwdrate [--after DELAY] [--out FILE] SECONDS [TOP]
+#
+# The window opens DELAY seconds from the start (default 0) and the report
+# goes to FILE, or to stdout. TOP (default 16) is how many syscalls the
+# FORWARDED section lists. Reading /sys needs CAP_TYPE_NAMESPACE READ.
+import ritzlib.fs { DirIter, dir_open, path_join, read_file, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from_i64 }
+import ritzlib.strview { StrView }
+import ritzlib.sys { DT_DIR }
+import ritzlib.time { sleep_ms }
+import trace_abi.report { syscall_label }
+import tracetools.forwards
+
+const SYSCALL_ROOT: StrView = "/sys/syscall"
+const CPU_ROOT: StrView = "/sys/cpu"
+const MS_PER_SECOND: i64 = 1000
+const DEFAULT_TOP: i64 = 16
+
+const EXIT_USAGE: i32 = 2
+const USAGE: StrView = "usage: fwdrate [--after DELAY] [--out FILE] SECONDS [TOP]\n"
+const AFTER_FLAG: StrView = "--after"
+const OUT_FLAG: StrView = "--out"
+
+# The numeric directory names under `root`.
+fn ids_under(root: StrView) -> Vec<i64>
+    var ids: Vec<i64> = vec_new<i64>()
+    var it: DirIter = match dir_open(root)
+        Ok(opened) => opened
+        Err(_) => return ids
+    loop
+        let entry = match it.next_entry()
+            Some(found) => found
+            None => break
+        if entry.kind != DT_DIR
+            continue
+        match entry.name.parse_i64()
+            Some(n) => ids.push(n)
+            None => pass
+    it.close()
+    ids
+
+# `<root>/<id>/<leaf>`'s trimmed text, or None when it can't be read.
+fn leaf_text(root: StrView, id: i64, leaf: StrView) -> Option<String>
+    let num = string_from_i64(id)
+    let dir = path_join(root, num.as_view())
+    let path = path_join(dir.as_view(), leaf)
+    match read_file(path.as_view())
+        Ok(text) => Some(String.from(text.as_view().trim()))
+        Err(_) => None
+
+fn leaf_number(root: StrView, id: i64, leaf: StrView) -> Option<i64>
+    match leaf_text(root, id, leaf)
+        Some(text) => text.as_view().parse_i64()
+        None => None
+
+# Every syscall's dispatches and forwards now, named as strace names them.
+fn call_reads() -> Vec<CallRead>
+    var out: Vec<CallRead> = vec_new<CallRead>()
+    let nrs = ids_under(SYSCALL_ROOT)
+    for i in 0..nrs.len()
+        let calls: i64 = match leaf_number(SYSCALL_ROOT, nrs[i], "count")
+            Some(n) => n
+            None => continue
+        match leaf_number(SYSCALL_ROOT, nrs[i], "forwarded")
+            Some(f) =>
+                out.push(CallRead { nr: nrs[i], name: syscall_label(nrs[i] as u64), calls: calls, forwarded: f })
+            None => pass
+    out
+
+# One CPU's counters now, or None when a file can't be read.
+fn cpu_read(cpu: i64) -> Option<CpuRead>
+    let busy: i64 = leaf_number(CPU_ROOT, cpu, "busy_ns")?
+    let idle: i64 = leaf_number(CPU_ROOT, cpu, "idle_ns")?
+    let forwards: i64 = leaf_number(CPU_ROOT, cpu, "forwards")?
+    Some(CpuRead { cpu: cpu, busy_ns: busy, idle_ns: idle, forwards: forwards, stretch: leaf_text(CPU_ROOT, cpu, "stretch") })
+
+# Every CPU's counters now.
+fn cpu_reads() -> Vec<CpuRead>
+    var out: Vec<CpuRead> = vec_new<CpuRead>()
+    let cpus = ids_under(CPU_ROOT)
+    for i in 0..cpus.len()
+        match cpu_read(cpus[i])
+            Some(r) => out.push(r)
+            None => pass
+    out
+
+# Whole numbers above 0, or None.
+fn positive(text: StrView) -> Option<i64>
+    match text.parse_i64()
+        Some(n) => if n > 0 then Some(n) else None
+        None => None
+
+# The leading flags: the window's delay, the report's file, and where
+# SECONDS is.
+struct Flags
+    delay: i64
+    out: Option<StrView>
+    first: i64
+
+# `--after DELAY` and `--out FILE`, in either order, before SECONDS; None
+# for a flag without its value, or a DELAY that is not a count.
+fn flags_of(args: Span<StrView>) -> Option<Flags>
+    var flags = Flags { delay: 0, out: None, first: 1 }
+    while flags.first + 1 < args.len
+        let flag: StrView = args[flags.first]
+        let value: StrView = args[flags.first + 1]
+        if flag.eq(AFTER_FLAG)
+            flags.delay = positive(value)?
+        else if flag.eq(OUT_FLAG)
+            flags.out = Some(value)
+        else
+            break
+        flags.first += 2
+    Some(flags)
+
+# SECONDS and TOP from the arguments after the flags; None when either is
+# not a whole number above 0, or there are more.
+struct Window
+    seconds: i64
+    top: i64
+
+fn window_of(rest: Span<StrView>) -> Option<Window>
+    if rest.len == 0 or rest.len > 2
+        return None
+    let seconds: i64 = positive(rest[0])?
+    let top: i64 = if rest.len == 2 then positive(rest[1])? else DEFAULT_TOP
+    Some(Window { seconds: seconds, top: top })
+
+pub fn main(args: Span<StrView>) -> i32
+    let flags: Flags = match flags_of(args)
+        Some(f) => f
+        None =>
+            eprint("{USAGE}")
+            return EXIT_USAGE
+    let window: Window = match window_of(args.from(flags.first))
+        Some(w) => w
+        None =>
+            eprint("{USAGE}")
+            return EXIT_USAGE
+    sleep_ms(flags.delay * MS_PER_SECOND)
+    let calls_before = call_reads()
+    let cpus_before = cpu_reads()
+    let started = Instant.now()
+    sleep_ms(window.seconds * MS_PER_SECOND)
+    let cpus_after = cpu_reads()
+    let ms: i64 = started.elapsed().as_millis()
+    let calls_after = call_reads()
+    let calls = calls_moved(@calls_before, @calls_after)
+    let cpus = cpus_moved(@cpus_before, @cpus_after)
+    let text: String = forward_report(@calls, @cpus, ms, window.top)
+    match flags.out
+        Some(path) =>
+            match write_file(path, text.as_view())
+                Ok(_) => pass
+                Err(e) =>
+                    let why: StrView = e.message()
+                    eprint("fwdrate: {path}: {why}\n")
+                    return EXIT_USAGE
+        None => print("{text.as_view()}")
+    0

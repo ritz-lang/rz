@@ -1,0 +1,114 @@
+# fwdrate's arithmetic: what each syscall and CPU did between two reads,
+# the most forwarded calls, and the report's text.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import tracetools.forwards
+
+fn call(nr: i64, name: StrView, calls: i64, forwarded: i64) -> CallRead
+    CallRead { nr: nr, name: String.from(name), calls: calls, forwarded: forwarded }
+
+fn cpu(index: i64, busy_ns: i64, idle_ns: i64, forwards: i64) -> CpuRead
+    CpuRead { cpu: index, busy_ns: busy_ns, idle_ns: idle_ns, forwards: forwards, stretch: None }
+
+fn call_reads() -> [2]Vec<CallRead>
+    var before: Vec<CallRead> = vec_new<CallRead>()
+    before.push(call(0, "read", 1000, 10))
+    before.push(call(2, "open", 500, 500))
+    before.push(call(9, "mmap", 40, 40))
+    var after: Vec<CallRead> = vec_new<CallRead>()
+    after.push(call(0, "read", 1600, 30))
+    after.push(call(2, "open", 800, 800))
+    after.push(call(9, "mmap", 40, 40))
+    after.push(call(57, "spawn", 7, 7))
+    [before, after]
+
+# A syscall in both reads moves by the difference of each counter; one in
+# a single read has no row, and neither has a counter that went backwards.
+[[test]]
+fn test_calls_moved_keeps_only_syscalls_in_both_reads() -> i32
+    let reads = call_reads()
+    let moved = calls_moved(@reads[0], @reads[1])
+    assert moved.len() == 3, "read, open, mmap: spawn was not in the first read"
+    assert moved[0].calls == 600 and moved[0].forwarded == 20, "read"
+    assert moved[1].calls == 300 and moved[1].forwarded == 300, "open"
+    assert moved[2].calls == 0 and moved[2].forwarded == 0, "mmap did nothing"
+    var back: Vec<CallRead> = vec_new<CallRead>()
+    back.push(call(0, "read", 1, 0))
+    assert calls_moved(@reads[1], @back).len() == 0, "a counter below its first read"
+    0
+
+# Totals add every row, and the forwards per thousand calls round down.
+[[test]]
+fn test_call_totals_and_forwards_per_mille() -> i32
+    let reads = call_reads()
+    let moved = calls_moved(@reads[0], @reads[1])
+    let total: CallTotals = call_totals(@moved)
+    assert total.calls == 900 and total.forwarded == 320, "600 + 300 calls, 20 + 300 forwards"
+    assert total.per_mille() == 355, "320 of 900 is 355.5 per mille, rounded down"
+    let none = CallTotals { calls: 0, forwarded: 0 }
+    assert none.per_mille() == 0, "no calls, no share"
+    0
+
+# The most forwarded come first, at most `limit`, and none that forwarded
+# nothing; a tie goes to the busier syscall.
+[[test]]
+fn test_most_forwarded_orders_by_forwards_then_calls() -> i32
+    var moved: Vec<CallMoved> = vec_new<CallMoved>()
+    moved.push(CallMoved { nr: 0, name: String.from("read"), calls: 600, forwarded: 20 })
+    moved.push(CallMoved { nr: 1, name: String.from("write"), calls: 50, forwarded: 0 })
+    moved.push(CallMoved { nr: 2, name: String.from("open"), calls: 300, forwarded: 300 })
+    moved.push(CallMoved { nr: 3, name: String.from("close"), calls: 900, forwarded: 20 })
+    let top = most_forwarded(@moved, 10)
+    assert top.len() == 3, "write forwarded nothing"
+    assert top[0].nr == 2, "open: 300 forwards"
+    assert top[1].nr == 3, "close ties read at 20, with more calls"
+    assert top[2].nr == 0, "read"
+    assert most_forwarded(@moved, 1).len() == 1, "the limit holds"
+    0
+
+# A CPU's busy and idle time and its forwards move between reads; a CPU
+# in one read only has no row.
+[[test]]
+fn test_cpus_moved_pairs_cpus_by_index() -> i32
+    var before: Vec<CpuRead> = vec_new<CpuRead>()
+    before.push(cpu(0, 1000, 9000, 0))
+    before.push(cpu(1, 500, 500, 70))
+    var after: Vec<CpuRead> = vec_new<CpuRead>()
+    after.push(cpu(0, 10000, 10000, 0))
+    after.push(cpu(1, 800, 3200, 100))
+    after.push(cpu(2, 5, 5, 5))
+    let moved = cpus_moved(@before, @after)
+    assert moved.len() == 2, "CPU 2 was not in the first read"
+    assert moved[0].busy_tenths() == 900, "9000 busy of 10000 ns is 90.0%"
+    assert moved[1].busy_tenths() == 100, "300 busy of 3000 ns is 10.0%"
+    assert moved[1].forwards == 30, "forwards over the window"
+    let still = CpuMoved { cpu: 3, busy_ns: 0, idle_ns: 0, forwards: 0, stretch: None }
+    assert still.busy_tenths() == 0, "no time, no share"
+    0
+
+# CPU 0's share of all the busy time: the number SMP_SCALE.md 4.9 holds.
+[[test]]
+fn test_cpu0_share_of_busy_time() -> i32
+    var moved: Vec<CpuMoved> = vec_new<CpuMoved>()
+    moved.push(CpuMoved { cpu: 0, busy_ns: 900, idle_ns: 100, forwards: 0, stretch: None })
+    moved.push(CpuMoved { cpu: 1, busy_ns: 300, idle_ns: 700, forwards: 12, stretch: None })
+    moved.push(CpuMoved { cpu: 2, busy_ns: 300, idle_ns: 700, forwards: 3, stretch: None })
+    assert cpu0_share_tenths(@moved) == 600, "900 of 1500 busy ns is 60.0%"
+    let idle: Vec<CpuMoved> = vec_new<CpuMoved>()
+    assert cpu0_share_tenths(@idle) == 0, "no CPUs, no share"
+    0
+
+# The whole report: the window, the totals, a line per CPU with its
+# stretch when the kernel gave one, and the most forwarded syscalls.
+[[test]]
+fn test_forward_report_text() -> i32
+    let reads = call_reads()
+    let calls = calls_moved(@reads[0], @reads[1])
+    var cpus: Vec<CpuMoved> = vec_new<CpuMoved>()
+    cpus.push(CpuMoved { cpu: 0, busy_ns: 900, idle_ns: 100, forwards: 0, stretch: Some(String.from("ns=41000 site=syscall:2")) })
+    cpus.push(CpuMoved { cpu: 1, busy_ns: 300, idle_ns: 700, forwards: 320, stretch: None })
+    let text = forward_report(@calls, @cpus, 5000, 10)
+    let want: StrView = "FWDRATE 5000 ms\ncalls 900 forwarded 320 per_mille 355 cpu0_share 75.0%\nCPUS\n0 busy 90.0% forwards 0 stretch ns=41000 site=syscall:2\n1 busy 30.0% forwards 320\nFORWARDED\nopen 300 of 300\nread 20 of 600\n"
+    assert text.as_view().eq(want), "the report"
+    0
