@@ -107,6 +107,8 @@ typedef unsigned int u32;
 #define EFAULT 14
 #define ENOTDIR 20
 #define ELOOP 40
+#define ENAMETOOLONG 36
+#define EFBIG 27
 #define EOPNOTSUPP 95
 #define E2BIG 7
 #define ERANGE 34
@@ -1273,8 +1275,6 @@ static void test_xattr(void) {
     sys1(SYS_unlink, file);
 }
 
-/* splice and copy_file_range are declined: ENOSYS, which their callers
-   (Rust cat, GNU and Rust cp) take as "read and write instead". */
 #define SYS_access 21
 #define SYS_lstat 6
 #define SYS_fchdir 81
@@ -1359,6 +1359,307 @@ static void test_search_permission(void) {
     sys1(SYS_rmdir, SEARCH_TOP);
 }
 
+#define SYS_umask 95
+#define RLIMIT_FSIZE 1
+#define SIGXFSZ 25
+#define LOOP_TOP "/tmp/c6-loop"
+#define LOOP_NAME "/c6-loop"
+#define LOOP_DEEP "/tmp/c6-deep"
+
+static char long_path[4097];
+
+/* LOOP_TOP and `repeats` LOOP_NAMEs, each a link back to LOOP_TOP, then
+   `tail`, in long_path. */
+static const char *loop_path(int repeats, const char *tail) {
+    char *at = long_path;
+    for (const char *s = LOOP_TOP; *s; s++) *at++ = *s;
+    for (int i = 0; i < repeats; i++) {
+        for (const char *s = LOOP_NAME; *s; s++) *at++ = *s;
+    }
+    for (const char *s = tail; *s; s++) *at++ = *s;
+    *at = 0;
+    return long_path;
+}
+
+/* The answers on paths past lx's own guest path: the index of the first
+   wrong one, 0 when all are right. */
+static int long_path_answers(void) {
+    i64 want[] = {-ELOOP, -ELOOP, 0, 0, -ENOENT, 0, -ENAMETOOLONG};
+    i64 got[7];
+    got[0] = sys2(SYS_stat, loop_path(43, ""), buf);
+    got[1] = sys2(SYS_lstat, loop_path(43, ""), buf);
+    got[2] = sys2(SYS_stat, loop_path(30, ""), buf);
+    /* LOOP_TOP/up is a link to LOOP_DEEP/inner: `..` leaves the target. */
+    got[3] = sys2(SYS_stat, loop_path(30, "/up/../marker"), buf);
+    got[4] = sys2(SYS_stat, loop_path(30, "/marker"), buf);
+    /* 4095 bytes and the NUL name `/`; 4096 bytes without one, nothing. */
+    long_path[0] = '/';
+    for (int i = 1; i < 4095; i += 2) {
+        long_path[i] = '.';
+        long_path[i + 1] = '/';
+    }
+    long_path[4095] = 0;
+    got[5] = sys2(SYS_stat, long_path, buf);
+    for (int i = 0; i < 4096; i++) long_path[i] = 'a';
+    long_path[4096] = 0;
+    got[6] = sys2(SYS_stat, long_path, buf);
+    for (int i = 0; i < 7; i++) {
+        if (got[i] != want[i]) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+/* lx's long route looks up at most this many names (`.` and `..` free),
+   what a guest path of one-letter names can ask for. */
+#define WALK_LOOKUPS 96
+#define SHORT_TOP "/tmp/s"
+#define SHORT_DEPTH 92 /* SHORT_TOP's two names and these: 94 lookups in 190 bytes */
+#define WALK_ROUNDS 5
+
+/* The slowest long walk within lx's budget, in long_path: 23 links, two
+   lookups each, so that the path is past lx's guest path even with its
+   `..`s folded, then `/d/..` (one lookup each) to WALK_LOOKUPS. It names
+   LOOP_TOP. */
+static void long_walk_path(void) {
+    loop_path(23, "");
+    char *at = long_path;
+    while (*at) at++;
+    for (int i = 2 + 2 * 23; i < WALK_LOOKUPS; i++) {
+        for (const char *s = "/d/.."; *s; s++) *at++ = *s;
+    }
+    *at = 0;
+}
+
+/* The slowest short walk: SHORT_TOP and SHORT_DEPTH directories `a`, each
+   in the last, one lookup per name. */
+static char short_path[192];
+static void short_walk_path(void) {
+    char *at = short_path;
+    for (const char *s = SHORT_TOP; *s; s++) *at++ = *s;
+    for (int i = 0; i < SHORT_DEPTH; i++) {
+        *at++ = '/';
+        *at++ = 'a';
+    }
+    *at = 0;
+}
+
+/* Make (`make` 1) or remove (0) SHORT_TOP and its SHORT_DEPTH `a`s, each
+   directory the path up to one of its slashes. */
+static void short_tree(int make) {
+    int top = sizeof(SHORT_TOP) - 1;
+    short_walk_path();
+    for (int i = 0; i <= SHORT_DEPTH; i++) {
+        int depth = make ? i : SHORT_DEPTH - i;
+        char *cut = short_path + top + 2 * depth;
+        char keep = *cut;
+        *cut = 0;
+        if (make) {
+            sys2(SYS_mkdir, short_path, 0755);
+        } else {
+            sys1(SYS_rmdir, short_path);
+        }
+        *cut = keep;
+    }
+}
+
+static i64 elapsed_us(const u64 *start, const u64 *end) {
+    return (i64)(end[0] - start[0]) * 1000000 + (i64)(end[1] / 1000) - (i64)(start[1] / 1000);
+}
+
+/* How long stat of `path` takes, in us; -1 when it fails. */
+static i64 timed_stat(const char *path) {
+    u64 start[2], end[2];
+    sys2(SYS_clock_gettime, 1, start);
+    i64 r = sys2(SYS_stat, path, buf);
+    sys2(SYS_clock_gettime, 1, end);
+    return r == 0 ? elapsed_us(start, end) : -1;
+}
+
+static void sort_us(i64 *v, int n) {
+    for (int i = 1; i < n; i++) {
+        for (int j = i; j > 0 && v[j - 1] > v[j]; j--) {
+            i64 t = v[j];
+            v[j] = v[j - 1];
+            v[j - 1] = t;
+        }
+    }
+}
+
+/* The slowest short and long walks, as nobody, timed in turn WALK_ROUNDS
+   times so host load falls on both alike; prints each median. Every walk
+   holds lx's kernel lock throughout, so these are how long any process can
+   stall the other vCPUs. The exit status is 0 when every stat named its
+   directory. */
+static int worst_walks(void) {
+    i64 shorts[WALK_ROUNDS], longs[WALK_ROUNDS];
+    short_walk_path();
+    long_walk_path();
+    for (int i = 0; i < WALK_ROUNDS; i++) {
+        shorts[i] = timed_stat(short_path);
+        longs[i] = timed_stat(long_path);
+        if (shorts[i] < 0 || longs[i] < 0) {
+            return 1;
+        }
+    }
+    sort_us(shorts, WALK_ROUNDS);
+    sort_us(longs, WALK_ROUNDS);
+    out("c6: short paths: worst walk took ");
+    out_num(shorts[WALK_ROUNDS / 2]);
+    out(" us\n");
+    out("c6: long paths: worst walk took ");
+    out_num(longs[WALK_ROUNDS / 2]);
+    out(" us\n");
+    return 0;
+}
+
+/* open #7519: lx refuses a long walk past WALK_LOOKUPS names, as each is
+   looked up under its kernel lock; Linux walks `d/..` to PATH_MAX and names
+   the directory. The exit status is 0 when lx answers ENAMETOOLONG. */
+static int path_max_walk(void) {
+    char *at = long_path;
+    loop_path(23, "");
+    while (*at) at++;
+    while (at + 5 < long_path + 4095) {
+        for (const char *s = "/d/.."; *s; s++) *at++ = *s;
+    }
+    *at = 0;
+    i64 r = sys2(SYS_stat, long_path, buf);
+    return r == -ENAMETOOLONG ? 0 : 1;
+}
+
+/* A path longer than lx keeps is walked, its links and `..`s as Linux
+   takes them: LTP's loop of 43 links is ELOOP, for root and for nobody.
+   Root's pass runs it, as root makes the tree and forks nobody. */
+static void test_long_paths(void) {
+    i64 uid = sys0(SYS_getuid);
+    check("long paths: run as root", uid == 0, uid);
+    if (uid != 0) {
+        return;
+    }
+    sys2(SYS_mkdir, LOOP_TOP, 0777);
+    sys2(SYS_symlink, ".." LOOP_NAME, LOOP_TOP LOOP_NAME);
+    sys2(SYS_mkdir, LOOP_DEEP, 0777);
+    sys2(SYS_mkdir, LOOP_DEEP "/inner", 0777);
+    sys1(SYS_close, sys3(SYS_open, LOOP_DEEP "/marker", 0102, 0644));
+    sys2(SYS_symlink, LOOP_DEEP "/inner", LOOP_TOP "/up");
+    int wrong = long_path_answers();
+    check("long paths: root", wrong == 0, wrong);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_setuid, 65534);
+        sys1(SYS_exit, long_path_answers());
+    }
+    int status = status_of(child);
+    check("long paths: nobody", status == 0, status);
+    sys2(SYS_mkdir, LOOP_TOP "/d", 0777);
+    short_tree(1);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_setuid, 65534);
+        sys1(SYS_exit, worst_walks());
+    }
+    status = status_of(child);
+    check("long paths: the slowest walks within budget name their directories", status == 0, status);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_setuid, 65534);
+        sys1(SYS_exit, path_max_walk());
+    }
+    status = status_of(child);
+    check("long paths: `d/../` to PATH_MAX is ENAMETOOLONG under lx (open #7519)", status == 0, status);
+    short_tree(0);
+    sys1(SYS_rmdir, LOOP_TOP "/d");
+    sys1(SYS_unlink, LOOP_TOP "/up");
+    sys1(SYS_unlink, LOOP_TOP LOOP_NAME);
+    sys1(SYS_rmdir, LOOP_TOP);
+    sys1(SYS_unlink, LOOP_DEEP "/marker");
+    sys1(SYS_rmdir, LOOP_DEEP "/inner");
+    sys1(SYS_rmdir, LOOP_DEEP);
+}
+
+/* mkdir keeps the sticky bit, which the umask never takes. */
+static void test_sticky_mkdir(void) {
+    const char *dir = "/tmp/c6-sticky";
+    i64 old = sys1(SYS_umask, 022);
+    i64 r = sys2(SYS_mkdir, dir, 01777);
+    u64 st[18];
+    i64 got = r == 0 ? sys2(SYS_stat, dir, st) : r;
+    i64 mode = got == 0 ? (i64)(st[3] & 07777) : got;
+    check("mkdir 01777 under umask 022 is 01755", mode == 01755, mode);
+    sys1(SYS_rmdir, dir);
+    sys1(SYS_umask, old);
+}
+
+/* RLIMIT_FSIZE in a child: growing a file past it is EFBIG, with SIGXFSZ
+   (ignored here); shrinking one already past it is not. The index of the
+   first wrong answer as its exit status. */
+static int file_size_answers(const char *file) {
+    struct ksigaction ignore = {1, SA_RESTORER, (u64)c6_restore, 0};
+    sys4(SYS_rt_sigaction, SIGXFSZ, &ignore, 0, 8);
+    i64 fd = sys3(SYS_open, file, 0102, 0644);
+    sys2(SYS_ftruncate, fd, 16384);
+    u64 lim[2] = {8192, 8192};
+    i64 want[] = {0, -EFBIG, -EFBIG, 0, 0, 0};
+    i64 got[6];
+    got[0] = sys4(SYS_prlimit64, 0, RLIMIT_FSIZE, lim, 0);
+    got[1] = sys2(SYS_truncate, file, 32768);
+    got[2] = sys2(SYS_ftruncate, fd, 32768);
+    got[3] = sys2(SYS_ftruncate, fd, 12288);
+    got[4] = sys2(SYS_truncate, file, 4096);
+    got[5] = sys2(SYS_ftruncate, fd, 8192);
+    sys1(SYS_close, fd);
+    for (int i = 0; i < 6; i++) {
+        if (got[i] != want[i]) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+#define SYS_fallocate 285
+
+/* Growth past RLIMIT_FSIZE through a descriptor not open for writing:
+   Linux refuses the descriptor first, ftruncate EINVAL and fallocate EBADF,
+   and sends no SIGXFSZ, which here keeps its default action and would end
+   the child. The index of the first wrong answer as its exit status. */
+static int read_only_growth_answers(const char *file) {
+    i64 fd = sys3(SYS_open, file, 0, 0);
+    u64 lim[2] = {8192, 8192};
+    sys4(SYS_prlimit64, 0, RLIMIT_FSIZE, lim, 0);
+    i64 want[] = {-EINVAL, -EBADF};
+    i64 got[2];
+    got[0] = sys2(SYS_ftruncate, fd, 32768);
+    got[1] = sys4(SYS_fallocate, fd, 0, 0, 32768);
+    sys1(SYS_close, fd);
+    for (int i = 0; i < 2; i++) {
+        if (got[i] != want[i]) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+static void test_file_size_limit(void) {
+    const char *file = "/tmp/c6-fsize";
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, file_size_answers(file));
+    }
+    int status = status_of(child);
+    check("RLIMIT_FSIZE stops truncate growing a file", status == 0, status);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, read_only_growth_answers(file));
+    }
+    status = status_of(child);
+    check("RLIMIT_FSIZE: a read-only fd is refused before SIGXFSZ", status == 0, status);
+    sys1(SYS_unlink, file);
+}
+
+/* splice and copy_file_range are declined: ENOSYS, which their callers
+   (Rust cat, GNU and Rust cp) take as "read and write instead". */
 static void test_declined_copies(void) {
     const char *file = "/tmp/c6-copy";
     i64 fd = sys3(SYS_open, file, 0102, 0644);
@@ -3599,8 +3900,10 @@ static int tally(void) {
     return passed == checks ? 0 : 1;
 }
 
-/* The memory calls, run apart and as root: lx lets no one else lock. */
+/* The checks that need root, run apart: the memory calls, as lx lets no
+   one else lock, and the long paths, whose tree root makes. */
 static int memory_checks(void) {
+    test_long_paths();
     test_break_is_exact();
     test_mmap_calls();
     test_fixed_mappings();
@@ -3635,6 +3938,8 @@ int main(void) {
     test_link_inodes();
     test_xattr();
     test_search_permission();
+    test_sticky_mkdir();
+    test_file_size_limit();
     test_declined_copies();
     test_control_buffer();
     test_sockets_sent_to_themselves();

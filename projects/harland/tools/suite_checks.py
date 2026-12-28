@@ -76,6 +76,10 @@ _FOUR_DRIVE = re.compile(r"^smp: work 4 4 \d+\n(?:smp: .*\n)*lx: vm exits \d+ ne
 IDLE_EXITS_MAX = 3000
 # Fewer checks than this and c6test stopped short of its list.
 CALLS_MIN = 50
+# c6test's root pass times the slowest short and long path walks, each a
+# stall of every vCPU as a walk holds the kernel lock. A run without them
+# skipped the long paths.
+_WORST_WALKS = ("short", "long")
 
 
 def in_order(log: Sequence[str], marks: Sequence[str]) -> list[str]:
@@ -116,6 +120,9 @@ def _lx(marks: Sequence[str], bad: Sequence[str] = ()) -> Check:
 
 def _lx_calls(log: list[str]) -> list[str]:
     problems = absent(log, [*_LX_BAD, "enosys ", " FAIL "])
+    for walk in _WORST_WALKS:
+        if not any(re.fullmatch(rf"c6: {walk} paths: worst walk took \d+ us", line) for line in log):
+            problems.append(f"no `c6: {walk} paths: worst walk took N us` line: c6test skipped the long paths")
     done = next((m for line in log if (m := re.fullmatch(r"c6: done (\d+)/(\d+)", line))), None)
     if done is None:
         return [*problems, "c6test did not finish"]

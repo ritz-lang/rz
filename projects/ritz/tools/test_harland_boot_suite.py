@@ -233,6 +233,8 @@ SMP_FOUR = ["smp: spread 0 1 2 3", "smp: futex 10000 5 6", "smp: shootdown ok",
 # Last, l4test's stall: host calls beside threads stuck on host pipes.
 STALL = ["l4: host call us 41", "l4: ran on", "l4: fed ok", "l4: unstuck ok", "smpinit: stall ok"]
 SMP_LOG = SMP_IDLE + SMP_SLICE + SMP_ONE + SMP_FOUR + STALL
+# c6test's timed walks, which lx/calls requires.
+WALKS = ["c6: short paths: worst walk took 640 us", "c6: long paths: worst walk took 701 us"]
 VM_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in suite_checks._VM_TESTS] + [
     "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
 # On VMX the kernel runs only the vm tests both backends have.
@@ -294,10 +296,13 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("a vCPU vmx could not program", (checks["lx/hello"],
                                           [*hello, "[vm] vmx program failed: vcpu 1, VMPTRLD of its VMCS"],
                                           "vmx program failed")),
-        ("all calls", (checks["lx/calls"], ["c6: done 60/60"], "")),
+        ("all calls", (checks["lx/calls"], [*WALKS, "c6: done 60/60"], "")),
         ("a failed call", (checks["lx/calls"], ["c6: done 59/60"], "59 of 60")),
         ("a short list", (checks["lx/calls"], ["c6: done 9/9"], "at least 50")),
         ("no such call", (checks["lx/calls"], ["enosys 41", "c6: done 60/60"], "enosys 41")),
+        ("no walk times", (checks["lx/calls"], ["c6: done 60/60"], "short paths")),
+        ("no long walk time", (checks["lx/calls"], [WALKS[0], "c6: done 60/60"], "long paths")),
+        ("no short walk time", (checks["lx/calls"], [WALKS[1], "c6: done 60/60"], "short paths")),
         ("calls cut off", (checks["lx/calls"], [], "did not finish")),
         ("smp", (checks["lx/smp"], SMP_LOG, "")),
         ("a shared vCPU", (checks["lx/smp"], _without(SMP_LOG, 11, "smp: spread 0 1 1 3"), "four vCPUs")),
