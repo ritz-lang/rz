@@ -310,7 +310,7 @@ else
 fi
 if [ -n "$LOAD" ]; then
     # The boot's own `[mbox] round trip OK` self-test line is health, not a fault.
-    bad=$(grep -aE '\[oom\]|out of memory|\[mbox\]' "$LOG" | grep -av '\[mbox\] round trip OK' | head -1 | tr -d '\r')
+    bad=$(grep -aE '\[oom\]|out of memory|\[mbox\]' "$LOG" | grep -av '^\[ *[0-9.]*\] \[mbox\] round trip OK: ' | head -1 | tr -d '\r')
     if [ -n "$bad" ]; then
         echo "FAIL: an invalid run: $bad"
         rc=1
