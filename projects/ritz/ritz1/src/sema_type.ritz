@@ -408,6 +408,20 @@ pub fn sema_elem_ty(sm: @&Sema, b: *Expr, t: *SemaTy) -> TypeKind
     sema_expr_ty(sm, b, @bt)
     if bt.kind == TypeKind.Array
         return sema_arr_elem(@bt, t)
+    # `(*r)[i]` / `(**r)[i]` with `r: **[N]T`: the `[N]T` `*r` points at.
+    match sx_ptr_ptr_array_local(sm, b)
+        Some(r) =>
+            var ra: SemaTy
+            sema_arr_ty(@ra, r.index_elem, r.type_name, r.shape)
+            return sema_arr_elem(@ra, t)
+        None => pass
+    # `h.rows[i][j]` / `(*h.rows[i])[j]` over a field `rows: [N]*[M]T`.
+    match sx_field_pointed_array(sm, b)
+        Some(arr) =>
+            var fa: SemaTy
+            sema_arr_ty(@fa, arr.elem.kind, arr.elem.name, null)
+            return sema_arr_elem(@fa, t)
+        None => pass
     if b.kind == ExprKind.Ident
         # A `*[N]T` (`@[N]T`, `@&[N]T`): its `[N]T`'s element.
         match sema_find_local(sm, b.ident)
@@ -441,6 +455,41 @@ pub fn sema_elem_ty(sm: @&Sema, b: *Expr, t: *SemaTy) -> TypeKind
     if bt.kind == TypeKind.Ptr and primitive_name_len(bt.pointee) > 0
         return sema_ty_set(t, bt.pointee, strview_empty(), TypeKind.Void, null)
     sema_ty_none(t)
+
+# The `r: **[N]T` local of `b`, `*r` or `**r`: both index the `[N]T` `*r`
+# points at (the emitter's deref_array_view).  None for any other base.
+fn sx_ptr_ptr_array_local(sm: @&Sema, b: *Expr) -> Option<*SemaVar>
+    if b.kind != ExprKind.Unary or b.op != OpKind.Deref or b.operand == null
+        return None
+    var r: *Expr = b.operand
+    if r.kind == ExprKind.Unary and r.op == OpKind.Deref and r.operand != null
+        r = r.operand
+    if r.kind != ExprKind.Ident
+        return None
+    let v: *SemaVar = sema_find_local(sm, r.ident)?
+    if v.kind != TypeKind.PtrPtr or v.index_elem == TypeKind.Void
+        return None
+    Some(v)
+
+# The `[M]T` that `b`, `h.rows[i]` or `*h.rows[i]` of a field
+# `rows: [N]*[M]T`, points at, from the field's type as written (the
+# emitter's field_element_array_view).  None for any other base.
+fn sx_field_pointed_array(sm: @&Sema, b: *Expr) -> Option<*TypeRef>
+    var x: *Expr = b
+    if x.kind == ExprKind.Unary and x.op == OpKind.Deref and x.operand != null
+        x = x.operand
+    if x.kind != ExprKind.Index or x.left == null or x.left.kind != ExprKind.Member
+        return None
+    if x.right != null and x.right.kind == ExprKind.Range
+        return None
+    let f: *StructField = sx_member_field(sm, x.left)?
+    let tr: *TypeRef = f.field_ty
+    if tr == null or tr.kind != TypeKind.Array or tr.elem == null or tr.elem.kind != TypeKind.Ptr
+        return None
+    let arr: *TypeRef = tr.elem.pointee
+    if arr == null or arr.kind != TypeKind.Array or arr.elem == null or arr.shape != null
+        return None
+    Some(arr)
 
 # What `for x in b` binds `x` to: `b`'s element, but Unknown for a pointer to
 # one struct, which `p[i]` indexes and no `for` walks.
@@ -1388,6 +1437,11 @@ pub fn sema_index_note_param(sm: @&Sema, p: *Param)
         v.shape = p.param_array_shape
         v.elem_pointee = p.param_array_elem_pointee
     else if (p.param_type == TypeKind.Ptr or p.param_type == TypeKind.Ref or p.param_type == TypeKind.MutRef) and p.param_pointee_type == TypeKind.Array
+        v.index_elem = p.param_pointee_array_elem_type
+        v.shape = p.param_pointee_array_shape
+        v.elem_pointee = p.param_pointee_array_elem_pointee
+    else if p.param_type == TypeKind.PtrPtr and p.param_pointee_array_size > 0
+        # a `**[N]T`, as a `let` of one: the `[N]T` `*r` points at.
         v.index_elem = p.param_pointee_array_elem_type
         v.shape = p.param_pointee_array_shape
         v.elem_pointee = p.param_pointee_array_elem_pointee

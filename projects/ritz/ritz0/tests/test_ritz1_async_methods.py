@@ -2226,6 +2226,14 @@ MOVE_REFUSALS = {
         "    match some2()\n        Some(xs) =>\n            let a: i32 = eat2(xs)\n            eat2(xs) + a\n"
         "        None => 0\n",
         "use of moved value: `xs` (moved at ", "xs) + a"),
+    # The same unimported: `Option$arr2_Loud` is move-only through its argument's spelling.
+    "option_array_binding_moved_twice_unimported": (
+        "fn eat2(xs: [2]Loud) -> i32\n    xs[0].id\n\n"
+        "fn some2() -> Option<[2]Loud>\n    Some([Loud { id: 1 }, Loud { id: 2 }])\n\n"
+        "async fn go() -> i32\n    let t: i32 = await tick()\n"
+        "    match some2()\n        Some(xs) =>\n            let a: i32 = eat2(xs)\n            eat2(xs) + a\n"
+        "        None => 0\n",
+        "use of moved value: `xs` (moved at ", "xs) + a"),
     # open #7399: no field keeps a reference to a fn, to a pointer to a pointer or to an array pointer.
     "lent_fn_across_an_await": (
         "fn one(x: i32) -> i32\n    x\n\n"

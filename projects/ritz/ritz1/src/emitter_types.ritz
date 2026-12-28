@@ -3012,6 +3012,21 @@ fn sees_through_deref(loc: *LocalVar) -> bool
         return false
     name_is_indexable(lv_name(loc))
 
+# `**r` with `r: **[N]T` is the array `*r` points at, so `(**r)[i]` is the
+# place `(*r)[i]` is: deref_array_view's view of `*r`.  None for any other
+# base.
+fn deref_deref_array_view(s: @&EmitterState, base: *Expr) -> Option<*LocalVar>
+    if base == null or base.kind != ExprKind.Unary or base.op != OpKind.Deref
+        return None
+    let ptr: *Expr = base.operand
+    if ptr == null or ptr.kind != ExprKind.Unary or ptr.op != OpKind.Deref
+        return None
+    let r: *Expr = ptr.operand
+    if r == null or r.kind != ExprKind.Ident
+        return None
+    let loc: *LocalVar = s.find_local_struct_name(r.ident)?
+    s.deref_array_view(ptr, loc)
+
 # The local `e` indexes through, or None.  `p[lo..hi]` is monomorph's
 # `p.slice(lo, hi)` or through_slice_refused's error, and a slice of the value itself
 # keeps its own lowering.
@@ -3030,6 +3045,9 @@ pub fn index_through(s: @&EmitterState, e: *Expr) -> Option<*LocalVar>
     let root: *Expr = through_root(e.left)
     if root == null
         return None
+    match deref_deref_array_view(s, e.left)   # `(**r)[i]`
+        Some(dv) => return Some(dv)
+        None => pass
     if root.kind != ExprKind.Ident
         match element_array_view(s, root)   # `(*pg[i])[j]`
             Some(ev) => return Some(ev)
@@ -3216,14 +3234,18 @@ fn indexable_element(s: @&EmitterState, name: StrView) -> Option<*LocalVar>
     lv_loc_init(@s.fcx.through_elem, no_name(), TypeKind.Struct, name, TypeKind.I64, 0, TypeKind.Void)
     Some(@s.fcx.through_elem)
 
-# `b` = `pg[i]`, an element of a `var pg: [N]*[M]T` local, as the view
-# of the array it points at, or None.  Under R9 the element is a pointer to one
-# array, so `pg[i][j]` and `(*pg[i])[j]` are element j at stride T, as `p[j]` is on
-# a `*[M]T` local.  through_spill evaluates `pg[i]` once.
+# `b` = `pg[i]`, an element of a `var pg: [N]*[M]T` local or field, as the
+# view of the array it points at, or None.  Under R9 the element is a pointer to
+# one array, so `pg[i][j]` and `(*pg[i])[j]` are element j at stride T, as `p[j]`
+# is on a `*[M]T` local.  through_spill evaluates `pg[i]` once.
 fn element_array_view(s: @&EmitterState, b: *Expr) -> Option<*LocalVar>
-    if b == null or b.kind != ExprKind.Index or b.left == null or b.left.kind != ExprKind.Ident
+    if b == null or b.kind != ExprKind.Index or b.left == null
         return None
     if b.right == null or b.right.kind == ExprKind.Range
+        return None
+    if b.left.kind == ExprKind.Member
+        return field_element_array_view(s, b)
+    if b.left.kind != ExprKind.Ident
         return None
     let loc: *LocalVar = s.find_local_struct_name(b.left.ident)?
     if lv_var_type(loc) != TypeKind.Array
@@ -3233,6 +3255,23 @@ fn element_array_view(s: @&EmitterState, b: *Expr) -> Option<*LocalVar>
     if pa == null or rec.ptr_array_size <= 0
         return None
     s.unscoped_array_view(b, pa.elem, pa.name, pa.pointee)
+
+# element_array_view of `h.rows[i]`, a field `rows: [N]*[M]T`: the field's
+# type as written says what an element points at, as a local's ArrayElem does.
+# None for any other field, and for a `*[M][K]T` element (a plane pointer).
+fn field_element_array_view(s: @&EmitterState, b: *Expr) -> Option<*LocalVar>
+    let f: *StructField = resolve_member_chain_field(s, b.left)?
+    let tr: *TypeRef = f.field_ty
+    if tr == null or tr.kind != TypeKind.Array or tr.elem == null or tr.elem.kind != TypeKind.Ptr
+        return None
+    let arr: *TypeRef = tr.elem.pointee
+    if arr == null or arr.kind != TypeKind.Array or arr.elem == null or arr.shape != null
+        return None
+    let leaf: *TypeRef = arr.elem
+    var leaf_pointee: TypeKind = TypeKind.Void
+    if leaf.kind == TypeKind.Ptr and leaf.pointee != null
+        leaf_pointee = leaf.pointee.kind
+    s.unscoped_array_view(b, leaf.kind, leaf.name, leaf_pointee)
 
 # `m` is the field `name` of `base`; `name` is a literal, so it outlives `m`.
 fn through_member(m: *Expr, e: *Expr, base: *Expr, name: StrView)

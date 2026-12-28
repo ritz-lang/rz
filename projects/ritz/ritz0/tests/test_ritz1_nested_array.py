@@ -1637,6 +1637,20 @@ pub fn main() -> i32
     let e: E = E.B(1)
     return 0
 """, ":2:", "multi-dimensional array type is not supported as an enum variant payload"),
+    # open #7514: nor has an Option's or Result's.  A literal would be stored
+    # as the addresses of its rows, and the drop glue would drop those.
+    "option_payload": ("""\
+struct S
+    x: i64
+
+fn mk() -> Option<[2][2]S>
+    Some([ [S { x: 1 }, S { x: 2 }], [S { x: 3 }, S { x: 4 }] ])
+
+pub fn main() -> i32
+    match mk()
+        Some(_) => 0
+        None => 1
+""", ":5:", "multi-dimensional array type is not supported as an Option or Result payload"),
     # A row of a struct field is no more a value than a row
     # of a local.
     "field_row_as_value": ("""\
