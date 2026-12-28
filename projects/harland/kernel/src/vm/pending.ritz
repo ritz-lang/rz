@@ -1,0 +1,60 @@
+# pending: the vectors other CPUs have sent one vCPU (a sibling's VmIpi, a
+# vcpu_inject on a runner) and the vCPU has yet to take, as a set. A
+# vector sent twice before an entry goes in once; two different vectors
+# both go in, one per entry, highest first as a local APIC takes them.
+#
+# Any CPU posts (an atomic OR of the vector's bit); only the vCPU's runner
+# takes (an atomic AND that clears the bit it found). A post that races a
+# take either lands before the AND, and is taken now, or after it, and
+# stays for the next entry: no vector is lost.
+
+import ritzlib.option { Option }
+
+import vm.inject { ExternalVectors }
+
+const BITS: u64 = 64
+const WORDS: i64 = 4
+
+# `raw`, a vector from a hypercall or a host caller, as one a vCPU can be
+# sent (1..255); None for any other value.
+pub fn sent_vector(raw: u64) -> Option<u8>
+    if 1 <= raw <= 255 then Some(raw as u8) else None
+
+pub struct PendingVectors
+    words: [4]u64               # bit v % 64 of word v / 64: vector v waits (atomic)
+
+impl PendingVectors
+    # Leave `vector` (1..255) for the vCPU's next entry.
+    pub fn post(self: @&PendingVectors, vector: u8)
+        let v: u64 = vector as u64
+        atomic_fetch_or(@&self.words[(v / BITS) as i64], 1 << (v % BITS))
+
+    # Forget every vector left.
+    pub fn clear(self: @&PendingVectors)
+        for w in 0..WORDS
+            atomic_store(@&self.words[w], 0)
+
+impl ExternalVectors for PendingVectors
+    fn any(self: @PendingVectors) -> bool
+        for w in 0..WORDS
+            if atomic_load(@self.words[w]) != 0
+                return true
+        false
+
+    fn take(self: @&PendingVectors) -> u32
+        var w: i64 = WORDS - 1
+        while w >= 0
+            let word: u64 = atomic_load(@self.words[w])
+            if word != 0
+                let bit: u64 = highest_bit(word)
+                atomic_fetch_and(@&self.words[w], ~(1 << bit))
+                return ((w as u64) * BITS + bit) as u32
+            w -= 1
+        0
+
+# The index of the highest set bit of `word`, which is not 0.
+fn highest_bit(word: u64) -> u64
+    var bit: u64 = BITS - 1
+    while (word >> bit) == 0
+        bit -= 1
+    bit

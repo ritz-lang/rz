@@ -197,14 +197,133 @@ fn test_fast_clock_gives_up_on_a_publish_that_does_not_finish() -> i32
     0
 
 [[test]]
-fn test_fast_clock_leaves_a_count_behind_an_earlier_answer_to_the_locked_path() -> i32
+fn test_fast_clock_repeats_an_earlier_answer_over_a_count_that_stepped_back() -> i32
     var c: TscClock = calibrated()
     var fast: FastClock = published(@c)
-    let quick: Option<u64> = read_held(@&fast, tick_after(200))
-    assert quick.is_some(), "counted without the lock"
-    let _held: u64 = host_reads(@&fast, @&c, 201, 6 * SECOND + 100 * MS)
-    let stepped_back: Option<u64> = read_held(@&fast, tick_after(205))
-    assert stepped_back.is_none(), "the count stepped back: the locked path runs on"
+    let quick: u64 = read_held(@&fast, tick_after(200)).unwrap_or(0)
+    assert quick == 6 * SECOND + 200 * MS, "counted without the lock"
+    let held: u64 = host_reads(@&fast, @&c, 201, 6 * SECOND + 100 * MS)
+    match read_held(@&fast, tick_after(205))
+        Some(ns) =>
+            assert ns == held, "the count stepped back: the latest answer again, not an earlier one"
+        None =>
+            assert false, "behind an earlier answer, a read does not wait for the holder"
+    0
+
+[[test]]
+fn test_fast_clock_repeats_another_readers_later_answer_while_the_lock_is_held() -> i32
+    let c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    # Another vCPU read its counter later and answered first: this reader's
+    # stale count is a microsecond behind that answer.
+    let later: u64 = match read_held(@&fast, tick_after(1000) + 3000)
+        Some(ns) => ns
+        None =>
+            assert false, "a stale count counts on while the lock is held"
+            return 1
+    match read_held(@&fast, tick_after(1000))
+        Some(ns) =>
+            assert ns == later, "the other reader's answer again, without waiting for the holder"
+        None =>
+            assert false, "a count just behind an earlier answer does not wait for the lock"
+    0
+
+[[test]]
+fn test_fast_clock_runs_on_past_a_floored_locked_read_while_the_lock_is_held() -> i32
+    var c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    let quick: u64 = read_held(@&fast, tick_after(100)).unwrap_or(0)
+    # A vCPU whose counter lags reads on the locked path: floored to the
+    # fast answer, it runs on from there, ahead of the published count.
+    let _floored: u64 = fast.locked_read(@&c, tick_after(95)).unwrap_or(0)
+    let locked: u64 = fast.locked_read(@&c, tick_after(96)).unwrap_or(0)
+    assert locked > quick, "the locked path ran on past the fast answer"
+    let ahead: u64 = locked - quick
+    # Less than `ahead` past the fast answer's counter, the count is still
+    # behind: the locked answer again. Past it, the count's own time.
+    let within: u64 = tick_after(100) + ahead * GHZ3 / 2
+    match read_held(@&fast, within)
+        Some(ns) =>
+            assert ns == locked, "within the lead, the locked answer again"
+        None =>
+            assert false, "within the lead: no wait for the holder"
+    let past: u64 = tick_after(100) + 2 * ahead * GHZ3
+    match read_held(@&fast, past)
+        Some(ns) =>
+            assert ns > locked, "past the lead, later than the locked answer"
+            assert ns == 6 * SECOND + 100 * MS + 2 * ahead, "counted from the published reading"
+        None =>
+            assert false, "past the lead: a fresh count answers"
+    0
+
+# A fast clock that has answered 200 ms on, read again by a vCPU whose
+# counter is 100 ms behind that answer: its fresh count is behind.
+fn answered_ahead(c: @TscClock) -> FastClock
+    var fast: FastClock = published(c)
+    let _ahead: Option<u64> = read_held(@&fast, tick_after(200))
+    fast
+
+[[test]]
+fn test_fast_clock_fresh_count_behind_an_answer_takes_a_free_lock() -> i32
+    let c: TscClock = calibrated()
+    var fast: FastClock = answered_ahead(@c)
+    var lock: FakeLock = free_lock()
+    # A host clock stepped back reads behind for as long as its count is
+    # fresh: with nobody holding the lock, the locked path slews it on.
+    match read_without_waiting(@&fast, @&lock, tick_after(100))
+        Time(_) =>
+            assert false, "behind an earlier answer with the lock free: the locked path"
+        Taken =>
+            assert lock.held, "the caller holds the lock"
+        Wait =>
+            assert false, "the lock was free: nothing to wait for"
+    0
+
+[[test]]
+fn test_fast_clock_fresh_count_behind_an_answer_repeats_it_while_the_lock_is_held() -> i32
+    let c: TscClock = calibrated()
+    var fast: FastClock = answered_ahead(@c)
+    var lock: FakeLock = held_lock()
+    match read_without_waiting(@&fast, @&lock, tick_after(100))
+        Time(ns) =>
+            assert ns == 6 * SECOND + 200 * MS, "the earlier answer again"
+        Taken =>
+            assert false, "a held lock is not taken"
+        Wait =>
+            assert false, "no wait for the holder"
+    assert lock.tries == 1, "the lock was tried once"
+    0
+
+[[test]]
+fn test_fast_clock_stale_count_behind_an_answer_tries_the_lock_once() -> i32
+    let c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    let later: u64 = read_held(@&fast, tick_after(1000) + 3000).unwrap_or(0)
+    var lock: FakeLock = held_lock()
+    match read_without_waiting(@&fast, @&lock, tick_after(1000))
+        Time(ns) =>
+            assert ns == later, "the other reader's answer again"
+        Taken =>
+            assert false, "a held lock is not taken"
+        Wait =>
+            assert false, "no wait for the holder"
+    assert lock.tries == 1, "the stale branch's try is the only one"
+    0
+
+[[test]]
+fn test_fast_clock_count_equal_to_the_latest_answer_leaves_the_lock_alone() -> i32
+    let c: TscClock = calibrated()
+    var fast: FastClock = published(@c)
+    let first: u64 = read_held(@&fast, tick_after(150)).unwrap_or(0)
+    var lock: FakeLock = free_lock()
+    match read_without_waiting(@&fast, @&lock, tick_after(150))
+        Time(ns) =>
+            assert ns == first, "the same counter: the same time"
+        Taken =>
+            assert false, "not behind: no host reading"
+        Wait =>
+            assert false, "a fresh count answers"
+    assert lock.tries == 0, "nor a try of the lock"
     0
 
 [[test]]

@@ -10,9 +10,13 @@
 # counts on, so a reader never waits for a holder and drifts from the host
 # for at most one hold (read_without_waiting). One word, the
 # latest time answered on either path, keeps every answer at or past every
-# earlier one, whichever vCPU and path gave it. That hold is on the host's
-# clock; the island's wall clock, published beside the count, is applied
-# after it, so a clock set back reads back.
+# earlier one, whichever vCPU and path gave it. A count behind it, from a
+# counter read before another vCPU answered or from a host reading that
+# stepped back, goes to the locked path while the lock is free, which slews
+# the clock on; while the lock is held it answers that latest time again,
+# so a host clock stepped back reads flat for the length of the hold. That
+# hold is on the host's clock; the island's wall clock, published beside
+# the count, is applied after it, so a clock set back reads back.
 import ritzlib.option { Option }
 import lib.clocks { WallClock }
 import lib.tscclock { Count, Reading, TscClock }
@@ -29,7 +33,7 @@ pub trait KernelLock
 pub enum Unlocked
     Time(u64)               # the island's time, answered without the lock
     Taken                   # the lock was free and the caller holds it now
-    Wait                    # only the locked path can answer: wait for the lock
+    Wait                    # nothing to count from, or a publish overlapped every try
 
 pub struct FastClock
     seq: u64                # odd while a publish is under way
@@ -116,13 +120,6 @@ impl FastClock
                 return Some((count, wall))
         None
 
-    # Answer `ns` if it is past every earlier answer: `ns`, or a later time
-    # another reader answered meanwhile. None when it is not past them.
-    fn answer_past(self: @&FastClock, ns: u64) -> Option<u64>
-        if ns <= atomic_load(@self.latest_ns as *u64)
-            return None
-        Some(self.settle(ns))
-
     # Raise the latest answer to `ns`; the answer to give, `ns` or later.
     fn settle(self: @&FastClock, ns: u64) -> u64
         var latest: u64 = atomic_load(@self.latest_ns as *u64)
@@ -136,22 +133,28 @@ impl FastClock
         latest
 
 
-# The island's time at counter `tsc`, without waiting for `lock`: from a
-# fresh count, Taken for a stale or untimed one while the lock is free, and
-# a stale one counted on while it is held. Wait for a publish that
-# overlapped every try, and for a count at or behind an earlier answer.
+# The island's time at counter `tsc`, without waiting for `lock`. A fresh
+# count answers. Taken, while the lock is free, for a count that is stale,
+# untimed, or strictly behind an answer already given: the locked path
+# reads the host or slews the clock on. While the lock is held, a stale
+# count is counted on, and one behind repeats the latest answer, so a host
+# clock stepped back reads flat for as long as the hold lasts. The lock is
+# tried at most once. Wait for a publish that overlapped every try, and for
+# a counter not yet timed while the lock is held.
 pub fn read_without_waiting<L: KernelLock>(clock: @&FastClock, lock: @&L, tsc: u64) -> Unlocked
     let (count, wall) = match clock.published()
         Some(copy) => copy
         None => return Unlocked.Wait
+    var tried: bool = false
     let ns: u64 = match count.at(tsc)
         Some(fresh) => fresh
         None =>
             if lock.try_take()
                 return Unlocked.Taken
+            tried = true
             match count.run_on(tsc)
                 Some(counted) => counted
                 None => return Unlocked.Wait
-    match clock.answer_past(ns)
-        Some(host) => Unlocked.Time(wall.read(host))
-        None => Unlocked.Wait
+    if not tried and ns < atomic_load(@clock.latest_ns as *u64) and lock.try_take()
+        return Unlocked.Taken
+    Unlocked.Time(wall.read(clock.settle(ns)))

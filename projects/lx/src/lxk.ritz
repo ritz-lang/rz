@@ -103,6 +103,9 @@ import lib.synth {
     proc_pid_path, ProcState, write_children, write_fdinfo, write_maps,
     write_meminfo, write_net_dev, write_smaps, write_stat, write_status, write_uptime,
 }
+import lib.shootbatch {
+    SHOOT_BATCH, ShootBatch, TlbShooter, batch_changed, batch_flush, batch_open, batch_unmapped,
+}
 import lib.layout {
     ACCOUNT_FILE_BYTES, GROUP_GPA, PASSWD_GPA,
     ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH, AT_FDCWD,
@@ -161,7 +164,8 @@ import lib.layout {
     TIOCNOTTY, TIOCOUTQ, TIOCSCTTY, TIOCSPTLCK, TIOCSWINSZ,
     U32_MAX, IMAGE_HI, USER_HI, USER_LO, USER_RFLAGS, WNOHANG, FX_FCW_RESET, FX_MXCSR_OFF, FX_MXCSR_RESET,
     FX_QWORDS, PC_CPU, PC_CUR, PC_FX, PC_KSTACK, PC_PF_CR2, PC_PF_ERR, PC_PF_RIP, PC_SAVE, PC_SELF,
-    PC_TABLES, PC_TLB_SEEN, PC_USER_SAVE, kstack_top, MSR_GS_BASE, MSR_KERNEL_GS_BASE,
+    PC_PT_CHANGES, PC_TABLES, PC_TLB_SEEN, PC_USER_SAVE, kstack_top,
+    MSR_GS_BASE, MSR_KERNEL_GS_BASE,
     EXCHANGE_GPA, NATIVE_SHM_NOTIFY, NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA,
     LOG_BYTES, VF_SETUP_GPA, VF_STACK_TOP,
 }
@@ -270,6 +274,9 @@ const SYSCALL_LEN: u64 = 2
 # another may have the vCPU. Harland caps the wait it grants.
 const TIMER_VECTOR: i64 = 32
 const SLICE_CYCLES: i64 = 10000000
+# A sibling's shoot_down: reload CR3, nothing more (tlb_entry). Above
+# IPI_VECTOR, so of the two Harland injects it first.
+const TLB_VECTOR: i64 = 0xF1
 
 # What a handler interrupted: rt_sigreturn takes the x87/SSE state from
 # here and the rest from the frame, where the handler may have changed it.
@@ -3158,6 +3165,7 @@ fn take_place(at: u64, bytes: u64) -> Result<u64, i64>
 # Zero the backed pages of a new anonymous mapping, its own by now
 # (take_place).
 fn clear_mapping(start: u64, bytes: u64, shared: bool) -> bool
+    defer flush_shoot()
     var at: u64 = start
     while at < start + bytes
         let leaf: LeafRef = match find_leaf(read_cr3(), at)
@@ -3169,7 +3177,7 @@ fn clear_mapping(start: u64, bytes: u64, shared: bool) -> bool
         zero_page(page)
         if shared
             pte_store(leaf.table, leaf.slot, pte_untouched(page))
-            invlpg(at)
+            defer_invlpg(at)
         at += PAGE
     true
 
@@ -3242,6 +3250,7 @@ fn refill_file(
 fn fill_pages(
     dest: u64, bytes: u64, off: u64, host: i64, ino: u64, shared: bool, sync: LineSync
 ) -> bool
+    defer flush_shoot()
     var page_off: u64 = off
     var va: u64 = dest
     var left: u64 = bytes
@@ -3286,7 +3295,7 @@ fn fill_pages(
                         LineSync.WriteTo(_) => false
                     pte_store(leaf.table, leaf.slot, pte_file_shared(leaf.raw, sealed))
                     # A TLB that has the page as dirty would not mark a store.
-                    invlpg(va)
+                    defer_invlpg(va)
                 else
                     pte_store(leaf.table, leaf.slot, leaf.raw | PTE_FILE)
             None => return false
@@ -3407,6 +3416,7 @@ fn place_backed(bytes: u64, placing: Placing) -> Result<u64, i64>
 # A page wholly past its end keeps its fresh page and faults with SIGBUS.
 # False when memory runs out.
 fn map_memory(start: u64, bytes: u64, file: @&MemoryFile, off: u64, shared: bool) -> bool
+    defer flush_shoot()
     let cr3: u64 = read_cr3()
     for n in 0..(bytes / PAGE) as i64
         let done: u64 = (n as u64) * PAGE
@@ -3424,7 +3434,7 @@ fn map_memory(start: u64, bytes: u64, file: @&MemoryFile, off: u64, shared: bool
         if inside
             raw = if shared then leaf.raw | PTE_SHARED else pte_share(leaf.raw) | PTE_FILE
         pte_store(leaf.table, leaf.slot, raw)
-        invlpg(va)
+        defer_invlpg(va)
     true
 
 # The address space a page-table root names, whatever flags the root
@@ -3438,6 +3448,7 @@ fn space_of(cr3: u64) -> u64
 # mapping holds is in the file even when the host's size lags it: the host
 # shows one open's unflushed writes to no other open.
 fn mark_past_eof(start: u64, bytes: u64, off: u64, host: i64, ino: u64, shared: bool)
+    defer flush_shoot()
     if hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0) < 0
         return
     let size: u64 = g_stat.size
@@ -3451,7 +3462,7 @@ fn mark_past_eof(start: u64, bytes: u64, off: u64, host: i64, ino: u64, shared: 
             match find_leaf(read_cr3(), va)
                 Some(leaf) =>
                     pte_store(leaf.table, leaf.slot, past_eof(leaf.raw))
-                    invlpg(va)
+                    defer_invlpg(va)
                 None => pass
 
 # How many mappings share file `ino`'s page at `off`.
@@ -3823,13 +3834,14 @@ fn fd_open(fd: u64) -> bool
 # Give each page of [start, end) its memory now, as mlock does. False when
 # memory runs out. A page under PROT_NONE has none.
 fn bring_in(start: u64, end: u64) -> bool
+    defer flush_shoot()
     for page in 0..((end - start) / PAGE) as i64
         let va: u64 = start + (page as u64) * PAGE
         match present_leaf(va)
             Some(leaf) =>
                 if user_leaf(leaf.raw) and not in_memory(leaf.raw)
                     change_leaf(leaf, leaf.raw | PTE_ACCESSED)
-                    invlpg(va)
+                    defer_invlpg(va)
             None =>
                 if not grow_stack(va)
                     match first_touch(va)
@@ -3874,8 +3886,9 @@ fn restrict_leaves(start: u64, end: u64, prot: u64)
                 let raw: u64 = pte_protect(leaf.raw, prot)
                 if raw != leaf.raw
                     change_leaf(leaf, raw)
-                    invlpg(va)
+                    defer_invlpg(va)
             None => pass
+    flush_shoot()
 
 fn map_any(
     placing: Placing, bytes: u64, prot: u64, flags: u64, shared: bool, fd: u64, off: u64
@@ -3982,18 +3995,39 @@ const MS_ASYNC: u64 = 1
 const MS_INVALIDATE: u64 = 2
 const MS_SYNC: u64 = 4
 
-# Write the file page at `va` back if its leaf says it was stored to. It is
-# clean before the write, so a store made meanwhile marks it again, and
-# dirty still when the write fails: false.
-fn sync_leaf(leaf: LeafRef, va: u64) -> bool
-    if not owes_file(leaf.raw)
-        return true
+# The pages an msync has made clean, to write back after g_shoot's
+# shootdown: a sibling's stale dirty entry could otherwise store after the
+# write read the page, and that store would be marked nowhere. Clean before
+# the write, so a store made meanwhile marks the page again; dirty again
+# when its write fails. Global for the reason g_shoot is.
+var g_syncing: [512]u64
+var g_syncing_count: i64
+
+# Make the file page at `va` clean, to write it back with the rest held.
+# False when the batch was full and one of its writes failed.
+fn hold_for_sync(leaf: LeafRef, va: u64) -> bool
     clear_dirty(leaf)
-    invlpg(va)
-    let written: bool = write_page(leaf.raw)
-    if not written
-        mark_dirty(leaf)
-    written
+    defer_invlpg(va)
+    g_syncing[g_syncing_count] = va
+    g_syncing_count += 1
+    if g_syncing_count < SHOOT_BATCH
+        return true
+    write_held()
+
+# Shoot down, then write back every page held. False when a write failed.
+fn write_held() -> bool
+    flush_shoot()
+    let cr3: u64 = read_cr3()
+    var all: bool = true
+    for i in 0..g_syncing_count
+        match find_leaf(cr3, g_syncing[i])
+            Some(leaf) =>
+                if not write_page(leaf.raw)
+                    mark_dirty(leaf)
+                    all = false
+            None => pass
+    g_syncing_count = 0
+    all
 
 # Write back the shared pages this address space stored to. Any other page,
 # and a page with no cache line, stays as it is. Both sync modes write. A
@@ -4019,16 +4053,16 @@ fn linux_msync(addr: u64, len: u64, flags: u64) -> i64
     let end: u64 = addr + bytes
     while va < end
         if not resident(va)
-            return ENOMEM
+            return if write_held() then ENOMEM else EFAULT
         match find_leaf(read_cr3(), va)
             None => pass
             Some(leaf) =>
-                if not sync_leaf(leaf, va)
+                if owes_file(leaf.raw) and not hold_for_sync(leaf, va)
                     return EFAULT
         if va > U64_MAX - PAGE
-            return EINVAL
+            return if write_held() then EINVAL else EFAULT
         va += PAGE
-    0
+    if write_held() then 0 else EFAULT
 
 # Leaf `raw` maps its page no more. A file's page is written back if it was
 # stored to through this leaf, and its line goes with the last mapping.
@@ -4051,10 +4085,13 @@ fn drop_user_page(raw: u64)
                 None => pass
             free_cow(gpa)
 
+# Unmap `leaf` at `va`; its page is let go after g_shoot's shootdown. The
+# leaf is taken whole, so a dirty mark set since it was read is kept.
 fn unmap_leaf(leaf: LeafRef, va: u64)
-    pte_store(leaf.table, leaf.slot, 0)
-    invlpg(va)
-    drop_user_page(leaf.raw)
+    let raw: u64 = atomic_xchg(leaf_word(leaf), 0)
+    drop_local(va)
+    var siblings = SiblingTlbs { tables: read_cr3() }
+    batch_unmapped(@&g_shoot, raw, @&siblings)
 
 # Unmap the shared pages at `start`, which a new mapping takes the place
 # of: others may still map them, so it cannot reuse them.
@@ -4066,6 +4103,7 @@ fn unmap_shared(start: u64, bytes: u64)
                 if user_leaf(leaf.raw) and (leaf.raw & PTE_SHARED) != 0
                     unmap_leaf(leaf, va)
             None => pass
+    flush_shoot()
 
 fn unmap_pages(span: AnonRange)
     let cr3: u64 = read_cr3()
@@ -4077,13 +4115,15 @@ fn unmap_pages(span: AnonRange)
                     unmap_leaf(leaf, va)
             None => pass
         va += PAGE
+    flush_shoot()
     release_empty_tables(cr3, span.start, span.end)
 
 # The arena leaf tables of [start, end) that map nothing now go back to the
 # arena: a thread stack's table is otherwise kept, and copied by every fork,
-# long after the stack is gone. The table caches are flushed when one went.
+# long after the stack is gone. Each is unlinked first and freed only after
+# the shootdown, so no vCPU walks it through a cached directory entry.
 fn release_empty_tables(cr3: u64, start: u64, end: u64)
-    var released: bool = false
+    var siblings = SiblingTables { tables: cr3 }
     var va: u64 = start & ~(LARGE_PAGE - 1)
     while va < end
         match find_directory(cr3, va)
@@ -4091,12 +4131,10 @@ fn release_empty_tables(cr3: u64, start: u64, end: u64)
                 let table: u64 = entry.raw & PTE_ADDR
                 if (entry.raw & PTE_PS) == 0 and in_arena(table) and table_empty(table)
                     pte_store(entry.table, entry.slot, 0)
-                    free_table(table)
-                    released = true
+                    batch_unmapped(@&g_shoot_tables, table, @&siblings)
             None => pass
         va += LARGE_PAGE
-    if released
-        write_cr3(cr3)
+    batch_flush(@&g_shoot_tables, @&siblings)
 
 fn linux_munmap(addr: u64, len: u64) -> i64
     let bytes: u64 = match anon_bytes(len)
@@ -6141,15 +6179,71 @@ fn write_cr3(value: u64)
 # every other vCPU's that runs ring 3 on the same tables. The rest learn of
 # it from g_pt_changes.
 fn invlpg(va: u64)
+    drop_local(va)
+    bump_changes()
+    shoot_down(read_cr3())
+
+# Drop page `va` from this vCPU's TLB only.
+fn drop_local(va: u64)
     asm x86_64:
         movq {va}, %rax
         invlpg (%rax)
+
+# Count the table writes made so far as one change, after the last of them:
+# a count tlb_entry reads covers every write before it. This vCPU, already
+# current, stays so; its own changed pages it has dropped (drop_local).
+fn bump_changes()
     let seen: *u64 = tlb_seen_of(g_cpu)
     let current: bool = atomic_load(seen) == g_pt_changes
     atomic_store(@g_pt_changes, g_pt_changes + 1)
     if current
         atomic_store(seen, g_pt_changes)
-    shoot_down(read_cr3())
+
+# Leaf changes over a range wait in g_shoot for one shootdown per batch, and
+# the pages unmapped leaves held are let go only after it; emptied tables
+# wait in g_shoot_tables the same way. Globals, not the kernel stack's: one
+# holder at a time fills them, and nothing a flush lets go of drops the
+# kernel lock (write_page and apply_close are plain hypercalls). A flush
+# nested inside another range's batch only shoots down sooner.
+var g_shoot: ShootBatch
+var g_shoot_tables: ShootBatch
+
+# The other vCPUs' TLBs for `tables`, as g_shoot's flush reaches them.
+struct SiblingTlbs
+    tables: u64
+
+impl TlbShooter for SiblingTlbs
+    fn flush_others(self: @&SiblingTlbs)
+        bump_changes()
+        shoot_down(self.tables)
+
+    fn release(self: @&SiblingTlbs, raw: u64)
+        drop_user_page(raw)
+
+# The same for g_shoot_tables: a CR3 reload drops this vCPU's cached
+# directory entries too, and each table goes back to the arena after it.
+struct SiblingTables
+    tables: u64
+
+impl TlbShooter for SiblingTables
+    fn flush_others(self: @&SiblingTables)
+        bump_changes()
+        write_cr3(self.tables)
+        shoot_down(self.tables)
+
+    fn release(self: @&SiblingTables, raw: u64)
+        release_table(raw & PTE_ADDR)
+
+# Drop page `va` from this vCPU's TLB now and from the others' at
+# g_shoot's next flush. Nothing its old leaf held may be let go before then.
+fn defer_invlpg(va: u64)
+    drop_local(va)
+    batch_changed(@&g_shoot)
+
+# Shoot down what g_shoot holds, then let go of its pages.
+fn flush_shoot()
+    var siblings = SiblingTlbs { tables: read_cr3() }
+    batch_flush(@&g_shoot, @&siblings)
 
 # Where vCPU `cpu` records how many of g_pt_changes its TLB has seen.
 fn tlb_seen_of(cpu: i64) -> *u64
@@ -6158,9 +6252,9 @@ fn tlb_seen_of(cpu: i64) -> *u64
         None => unreachable("every vCPU below VCPU_MAX has a page")
 
 # Wait until no other vCPU runs ring 3 on `tables` with a TLB older than
-# lxk's last change. Each one that does gets the IPI, which brings it into
-# lxk (lock_kernel), where its TLB is brought up to date before it touches
-# user memory again.
+# lxk's last change. Each one that does gets TLB_VECTOR, whose stub
+# (tlb_entry) reloads CR3 and records the change it has seen without the
+# kernel lock, so the task there runs on and never waits out this call.
 fn shoot_down(tables: u64)
     if not concurrent()
         return
@@ -6171,7 +6265,7 @@ fn shoot_down(tables: u64)
                 Some(p) => p
                 None => unreachable("every vCPU below VCPU_MAX has a page")
             if stale_in_user(page, tables, changes)
-                kick_vcpu(cpu)
+                flush_vcpu_tlb(cpu)
                 while stale_in_user(page, tables, changes)
                     asm x86_64:
                         pause
@@ -6193,8 +6287,10 @@ fn tlb_catch_up(page: u64)
         atomic_store(seen, changes)
 
 # A page table changed in a way only a CR3 reload makes every vCPU see.
+# Stored after the table writes, which tlb_entry relies on: a count it reads
+# covers every change written before it.
 fn tables_changed()
-    g_pt_changes += 1
+    atomic_store(@g_pt_changes, g_pt_changes + 1)
 
 fn zero_page(gpa: u64)
     var i: u64 = 0
@@ -6225,10 +6321,14 @@ fn in_arena(gpa: u64) -> bool
 # A table freed may come back as another's, even as an address space's
 # root at the same address: no vCPU may keep entries it cached from it.
 fn free_table(gpa: u64)
+    release_table(gpa)
+    tables_changed()
+
+# Table `gpa` goes back to the arena, no vCPU reaching it any more.
+fn release_table(gpa: u64)
     match g_plan.arena_slot(gpa)
         Some(idx) => g_arena_used[idx] = 0
         None => pass
-    tables_changed()
 
 # Next fit: an exec takes hundreds of pages in a row, and a scan from the
 # start would pass every page already taken each time.
@@ -7559,6 +7659,11 @@ fn doom_task(slot: i64, sig: i64)
 # Send the IPI that brings vCPU `cpu`'s task in ring 3 into lxk.
 fn kick_vcpu(cpu: i64)
     let _sent: i64 = hypercall(Syscall.VmIpi as i64, cpu, IPI_VECTOR as i64, 0, 0)
+
+# Send the vector that makes vCPU `cpu` reload CR3 where it is (tlb_entry).
+# Harland keeps it apart from IPI_VECTOR, so neither hides the other.
+fn flush_vcpu_tlb(cpu: i64)
+    let _sent: i64 = hypercall(Syscall.VmIpi as i64, cpu, TLB_VECTOR, 0, 0)
 
 # End this vCPU's task, killed from another vCPU (Task.doom), and plant the
 # next one.
@@ -9339,12 +9444,14 @@ fn install_idt()
     write_gate(6, ud_entry as u64)
     write_gate(TIMER_VECTOR, timer_entry as u64)
     write_gate(IPI_VECTOR as i64, ipi_entry as u64)
+    write_gate(TLB_VECTOR, tlb_entry as u64)
     put_byte(IDTR_GPA, 0xFF as u8)
     put_byte(IDTR_GPA + 1, 0x0F as u8)
     store_u64(IDTR_GPA + 2, IDT_GPA)
 
 # Fill every vCPU's page: its own address and number, the top of its kernel
-# stack, and a task state whose ring-0 stack is that stack.
+# stack, a task state whose ring-0 stack is that stack, and where
+# tlb_entry reads g_pt_changes.
 fn init_percpu()
     for cpu in 0..VCPU_MAX
         let page: u64 = match percpu_page(cpu)
@@ -9357,6 +9464,7 @@ fn init_percpu()
         store_u64(page + PC_SELF, page)
         store_u64(page + PC_CPU, cpu as u64)
         store_u64(page + PC_KSTACK, top)
+        store_u64(page + PC_PT_CHANGES, @g_pt_changes as u64)
         store_u64(page + PC_TSS + TSS_RSP0, top + 8)
         put_byte(page + PC_TSS + TSS_IOMAP, TSS_BYTES as u8)
 
@@ -9429,6 +9537,10 @@ fn unlock_kernel()
 # that now has a task to run, record `tables` as the ones it runs ring 3 on
 # (0 for none), then drop the kernel lock.
 fn release_kernel(tables: u64)
+    if batch_open(@g_shoot) or batch_open(@g_shoot_tables) or g_syncing_count != 0
+        # The next holder's flush would shoot down its own tables and
+        # clear this batch's changes, leaving stale entries to ours.
+        unreachable("a TLB batch is open as the kernel lock goes")
     store_u64(cpu_page() + PC_CUR, g_cur as u64)
     if concurrent()
         wake_vcpus()
@@ -15902,6 +16014,7 @@ fn linux_madvise(addr: u64, len: u64, advice: u64) -> i64
                 if discardable(leaf.raw)
                     unmap_leaf(leaf, va)
             None => pass
+    flush_shoot()
     0
 
 # A fork's child finds [addr, addr + bytes) zeroed. EINVAL unless all of it
@@ -16090,6 +16203,7 @@ fn carry_spans(from: u64, bytes: u64, to: u64) -> bool
 # Move the pages mapped in the `bytes` at `from` to `to`, where none are.
 # False when a table for them finds no memory: then none has moved.
 fn move_pages(from: u64, bytes: u64, to: u64) -> bool
+    defer flush_shoot()
     let cr3: u64 = read_cr3()
     for page in 0..(bytes / PAGE) as i64
         let at: u64 = (page as u64) * PAGE
@@ -16101,11 +16215,11 @@ fn move_pages(from: u64, bytes: u64, to: u64) -> bool
             let _back: bool = move_pages(to, at, from)
             return false
         let raw: u64 = atomic_xchg(leaf_word(leaf), 0)
-        invlpg(from + at)
+        defer_invlpg(from + at)
         match find_leaf(cr3, to + at)
             Some(landed) => pte_store(landed.table, landed.slot, raw)
             None => unreachable("map_leaf made this leaf")
-        invlpg(to + at)
+        defer_invlpg(to + at)
         let idx: i64 = ref_slot(raw & PTE_ADDR)
         if idx >= 0
             g_refs[idx] -= 1
@@ -16885,7 +16999,7 @@ fn time_without_waiting(clock: i64) -> Unlocked
 # How a system call fared before the kernel lock.
 enum ClockPath
     Answered                # a clock call, its result in the task's rax
-    Taken                   # a clock call whose count was stale: this vCPU took the free lock
+    Taken                   # a stale or behind count: this vCPU took the free lock
     Waits                   # a clock call only the locked path answers
     NotClock                # not a clock call
 
@@ -17761,6 +17875,35 @@ pub fn ipi_entry()
         movq %gs:0xF8, %rsp
         call lxk_on_ipi
         jmp enter_scheduled
+
+# A sibling's shoot_down (TLB_VECTOR), taken in ring 3: read g_pt_changes
+# (PC_PT_CHANGES), reload CR3, then record that count as seen
+# (PC_TLB_SEEN). In that order, the count recorded covers only table writes
+# made before the reload, so the sibling stops waiting only once the stale
+# entries are gone. The task runs on with no kernel lock taken. Pure asm:
+# rax and rdx go on the ring-0 stack the IDT switched to, flags come back
+# with iretq, and nothing else is touched, SIMD state included. In ring 0
+# lxk is already on its way to the lock, whose taking catches the TLB up
+# (became_holder), so the stub returns touching nothing.
+[[naked]]
+pub fn tlb_entry()
+    asm x86_64:
+        testb $3, 8(%rsp)
+        jnz 1f
+        iretq
+        1:
+        swapgs
+        pushq %rax
+        pushq %rdx
+        movq %gs:0x190, %rax
+        movq (%rax), %rax
+        movq %cr3, %rdx
+        movq %rdx, %cr3
+        movq %rax, %gs:0x188
+        popq %rdx
+        popq %rax
+        swapgs
+        iretq
 
 # Return to the selected task with iretq: every register as the task left
 # it, at its rip with its flags, after a syscall, a tick, a resume or a

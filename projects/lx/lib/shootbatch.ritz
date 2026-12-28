@@ -1,0 +1,57 @@
+# shootbatch: leaf changes over a range (munmap, mprotect, madvise) that
+# share one TLB shootdown per batch, and the pages unmapped leaves held.
+#
+# lxk drops each changed page from its own TLB at once, and the other
+# vCPUs' at the batch's flush. Until then a sibling in ring 3 may still
+# reach an unmapped page through a stale entry, so no page is let go (freed,
+# its reference dropped) before the shootdown: a page reused before it could
+# be written through that entry. A batch is flushed when it is full and at
+# the end of the range, before the call returns or anything is allocated.
+
+# Unmapped leaves one batch holds: 4 KiB, and one shootdown per 2 MiB
+# unmapped.
+pub const SHOOT_BATCH: i64 = 512
+
+# What a flush does.
+pub trait TlbShooter
+    # Bring every other vCPU's TLB up to the changes made so far.
+    fn flush_others(self: @&Self)
+    # Let go of what `raw` held (a leaf's page, an emptied table).
+    fn release(self: @&Self, raw: u64)
+
+pub struct ShootBatch
+    held: [512]u64              # entries whose pages or tables wait for the shootdown
+    count: i64
+    changed: bool               # a leaf changed since the last shootdown
+
+impl ShootBatch
+    pub fn new() -> ShootBatch
+        ShootBatch { held: [0; 512], count: 0, changed: false }
+
+# A leaf changed, already dropped from this vCPU's TLB.
+pub fn batch_changed(batch: @&ShootBatch)
+    batch.changed = true
+
+# Leaf `raw` was unmapped, already dropped from this vCPU's TLB: its page
+# is let go after the shootdown. A full batch is flushed now.
+pub fn batch_unmapped<S: TlbShooter>(batch: @&ShootBatch, raw: u64, shooter: @&S)
+    batch.changed = true
+    batch.held[batch.count] = raw
+    batch.count += 1
+    if batch.count == SHOOT_BATCH
+        batch_flush(batch, shooter)
+
+# Shoot down every change since the last flush, then let go of the pages
+# held. Nothing to do when nothing changed.
+pub fn batch_flush<S: TlbShooter>(batch: @&ShootBatch, shooter: @&S)
+    if batch.changed
+        shooter.flush_others()
+        batch.changed = false
+    for i in 0..batch.count
+        shooter.release(batch.held[i])
+    batch.count = 0
+
+# True while `batch` holds a change not yet shot down or an entry not yet
+# let go.
+pub fn batch_open(batch: @ShootBatch) -> bool
+    batch.changed or batch.count != 0

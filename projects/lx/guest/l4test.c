@@ -629,6 +629,162 @@ static int clock_beside_lock_holder(void) {
     return gap < GAP_US ? 0 : 61;
 }
 
+/* --- ring 3 beside munmap: one thread spins in ring 3 reading the TSC, no
+ * syscall, while another on another vCPU maps populated memory, then
+ * write-protects and unmaps it, all under lxk's kernel lock. Each mprotect
+ * and munmap sends the spinning thread's vCPU TLB shootdowns, which reload
+ * CR3 and return: the thread never waits out the call.
+ *
+ * The case judges each mprotect and munmap by the reader's longest stall
+ * inside it, clipped to it: an op is waited out when that stall is half its
+ * length or more, and 3 of the 6 waited out fail the case, as a kick taken
+ * under the kernel lock does on every one. One op waited out, as by a slice
+ * tick left armed on the reader's vCPU, passes. What is left of each gap
+ * outside every op fails at GAP_US. A tick waiting behind an mmap's populate
+ * is not judged here: that is the populate's hold of the lock (#7516). */
+enum {
+    UNMAP_BYTES = 64 << 20, UNMAPS = 3, CALIBRATE_US = 20000, PLACE_TRIES = 4,
+    /* Each round's mmap, mprotect and munmap. */
+    OP_MMAP = 0, OP_MPROTECT = 1, OP_MUNMAP = 2, OP_KINDS = 3,
+    JUDGED_OPS = UNMAPS * 2, WAITED_OUT_FAILS = 3,
+    /* Gaps of 1 ms and more are kept, up to MAX_GAPS. */
+    KEPT_GAP_US = 1000, MAX_GAPS = 64,
+};
+static const char *const op_name[OP_KINDS] = { "mmap", "mprotect", "munmap" };
+struct span { unsigned long long from, to; };
+static int unmapper_done;
+/* 1: the unmapper runs off the reader's vCPU; 2: it landed beside it. */
+static int placed;
+static unsigned reader_cpu, unmapper_cpu;
+static long unmaps;
+/* Every op's TSC span, by round and kind, and every gap the reader kept. */
+static struct span ops[UNMAPS][OP_KINDS], gaps[MAX_GAPS];
+
+static void *unmapper(void *arg) {
+    if (syscall(SYS_getcpu, &unmapper_cpu, 0, 0) || unmapper_cpu == reader_cpu) {
+        __atomic_store_n(&placed, 2, __ATOMIC_RELEASE);
+        return 0;
+    }
+    __atomic_store_n(&placed, 1, __ATOMIC_RELEASE);
+    for (int i = 0; i < UNMAPS; i++) {
+        ops[i][OP_MMAP].from = rdtsc();
+        void *held = mmap(NULL, UNMAP_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+        ops[i][OP_MMAP].to = rdtsc();
+        if (held == MAP_FAILED) break;
+        ops[i][OP_MPROTECT].from = rdtsc();
+        if (mprotect(held, UNMAP_BYTES, PROT_READ)) break;
+        ops[i][OP_MPROTECT].to = ops[i][OP_MUNMAP].from = rdtsc();
+        if (munmap(held, UNMAP_BYTES)) break;
+        ops[i][OP_MUNMAP].to = rdtsc();
+        unmaps++;
+    }
+    __atomic_store_n(&unmapper_done, 1, __ATOMIC_RELEASE);
+    return arg;
+}
+
+/* Start an unmapper on a vCPU other than this thread's: lxk gives each new
+ * thread the next vCPU in turn, so one that lands beside it ends and the
+ * next try lands elsewhere. False when every try landed beside it. */
+static int start_unmapper(pthread_t *th) {
+    for (int i = 0; i < PLACE_TRIES; i++) {
+        int where;
+        __atomic_store_n(&placed, 0, __ATOMIC_RELAXED);
+        start(th, unmapper, &unmapper_done);
+        while (!(where = __atomic_load_n(&placed, __ATOMIC_ACQUIRE))) {}
+        if (where == 1) return 1;
+        if (pthread_join(*th, 0)) return 0;
+    }
+    return 0;
+}
+
+/* The TSC cycles two spans share. */
+static unsigned long long overlap(struct span a, struct span b) {
+    unsigned long long from = a.from > b.from ? a.from : b.from, to = a.to < b.to ? a.to : b.to;
+    return to > from ? to - from : 0;
+}
+
+static long longest_op_us(int kind, unsigned long long per_us) {
+    unsigned long long longest = 0;
+    for (int i = 0; i < UNMAPS; i++)
+        if (ops[i][kind].to - ops[i][kind].from > longest) longest = ops[i][kind].to - ops[i][kind].from;
+    return (long)(longest / per_us);
+}
+
+/* Judge the ops and the kept gaps, print the verdict, return the status. */
+static int judge_ring3(int kept, unsigned long long per_us) {
+    int waited_out = 0;
+    for (int i = 0; i < UNMAPS; i++)
+        for (int kind = OP_MPROTECT; kind <= OP_MUNMAP; kind++) {
+            unsigned long long stall = 0, length = ops[i][kind].to - ops[i][kind].from;
+            for (int g = 0; g < kept; g++)
+                if (overlap(gaps[g], ops[i][kind]) > stall) stall = overlap(gaps[g], ops[i][kind]);
+            if (2 * stall >= length) waited_out++;
+            printf("l4: ring 3 beside munmap round %d %s %ld us, stalled %ld us\n", i, op_name[kind],
+                   (long)(length / per_us), (long)(stall / per_us));
+        }
+    unsigned long long largest = 0, largest_left = 0;
+    const char *largest_over = "no op";
+    for (int g = 0; g < kept; g++) {
+        unsigned long long length = gaps[g].to - gaps[g].from, inside = 0, by_kind[OP_KINDS] = {0};
+        for (int i = 0; i < UNMAPS; i++)
+            for (int kind = 0; kind < OP_KINDS; kind++) by_kind[kind] += overlap(gaps[g], ops[i][kind]);
+        for (int kind = 0; kind < OP_KINDS; kind++) inside += by_kind[kind];
+        if (length - inside > largest_left) largest_left = length - inside;
+        if (length <= largest) continue;
+        int most = 0;
+        for (int kind = 1; kind < OP_KINDS; kind++)
+            if (by_kind[kind] > by_kind[most]) most = kind;
+        largest = length;
+        largest_over = by_kind[most] ? op_name[most] : "no op";
+    }
+    long left_us = (long)(largest_left / per_us);
+    printf("l4: ring 3 beside munmap waited out %d of %d, largest gap %ld us over %s, mmap up to %ld us, "
+           "mprotect up to %ld us, munmap up to %ld us, largest outside the ops %ld us, vcpus %u and %u, "
+           "fails at %d of %d or %d us\n",
+           waited_out, JUDGED_OPS, (long)(largest / per_us), largest_over, longest_op_us(OP_MMAP, per_us),
+           longest_op_us(OP_MPROTECT, per_us), longest_op_us(OP_MUNMAP, per_us), left_us, reader_cpu,
+           unmapper_cpu, WAITED_OUT_FAILS, JUDGED_OPS, GAP_US);
+    fflush(stdout);
+    if (waited_out >= WAITED_OUT_FAILS) return 65;
+    return left_us < GAP_US ? 0 : 66;
+}
+
+static int ring3_beside_munmap(void) {
+    pthread_t th;
+    void *done;
+    struct timespec from;
+    if (syscall(SYS_getcpu, &reader_cpu, 0, 0)) return 62;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    unsigned long long t0 = rdtsc();
+    long calibrated;
+    while ((calibrated = elapsed_us(&from)) < CALIBRATE_US) {}
+    unsigned long long per_us = (rdtsc() - t0) / (unsigned long long)calibrated;
+    if (!per_us) return 62;
+    /* Fault the tables in now, so the reader takes no fault of its own. */
+    memset(ops, 0, sizeof ops);
+    memset(gaps, 0, sizeof gaps);
+    if (!start_unmapper(&th)) {
+        printf("l4: ring 3 beside munmap: no unmapper off vcpu %u\n", reader_cpu);
+        return 63;
+    }
+    unsigned long long last = rdtsc(), kept_gap = (unsigned long long)KEPT_GAP_US * per_us;
+    int kept = 0, full = 0;
+    while (!__atomic_load_n(&unmapper_done, __ATOMIC_ACQUIRE)) {
+        unsigned long long now = rdtsc();
+        if (now - last >= kept_gap) {
+            if (kept < MAX_GAPS) gaps[kept++] = (struct span){ last, now };
+            else full = 1;
+        }
+        last = now;
+    }
+    if (pthread_join(th, &done) || !done || unmaps != UNMAPS) return 64;
+    if (full) {
+        printf("l4: ring 3 beside munmap: more than %d gaps of %d us, the table is full\n", MAX_GAPS, KEPT_GAP_US);
+        return 67;
+    }
+    return judge_ring3(kept, per_us);
+}
+
 static int shared_fd;
 static void *disk_writer(void *arg) {
     static char records[2][RECORD];
@@ -1024,6 +1180,8 @@ int main(int argc, char **argv) {
     wr("l4: resumed ok\n");
     int clock_status = clock_beside_lock_holder();
     if (clock_status) return clock_status;
+    int unmap_status = ring3_beside_munmap();
+    if (unmap_status) return unmap_status;
 
     start(&worker, other, 0);
     n = (int)read(0, buf, 4);
