@@ -138,6 +138,8 @@ def test_the_controller_builds_the_producers_once_before_any_test(monkeypatch, n
     monkeypatch.setattr(conftest, "build_ritz1_artifacts", lambda: "")
     monkeypatch.setattr(conftest, "build_producer",
                         lambda name: built.append(name) or f"no {name}")
+    monkeypatch.setattr(conftest.runner_warm, "start", lambda compiler: None)
+    monkeypatch.setattr(conftest, "_WARMERS", [])
     first = _controller_node(no_build)
     second = SimpleNamespace(config=first.config, workerinput={})
     for node in (first, second):

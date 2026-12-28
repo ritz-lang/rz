@@ -172,6 +172,17 @@ AGAST #1392. Two things live here, and they are independent.
    worker starts; a serial run builds each on first use.  A test that runs
    rllvm asks for the `rllvm` fixture and never calls `producers.tool`
    (test_ritz1_session_build.py checks).  No test needs razm.
+
+17. Runner warm (AGAST #7501, ritz0/harness/runner_warm.py) — a test binary
+   links ritzunit's 58-module closure, compiled into the session's store
+   (item 3).  Cold, that is ~86 CPU-s under ritz0 and ~26 under each ritz1,
+   more than one file's budget, and it was billed to whichever file built a
+   test binary first.  The xdist controller starts one background warmer per
+   compiler before any worker runs a test (ritz1_bootstrap's once item 4 has
+   built it; ritz1 if the gate built it), each holding a lock that a
+   worker's `test_runner.build_runner_objects` waits on.  A test that needs
+   the runner waits without spending CPU and then hits the store.  Serial
+   and `--no-ritz1-build` sessions warm nothing.
 """
 
 import os
@@ -214,6 +225,7 @@ import batching  # noqa: E402
 import fast_link  # noqa: E402
 import ritz0_inproc  # noqa: E402
 import refusal_capture  # noqa: E402
+import runner_warm  # noqa: E402
 
 # warnings_gate: pytest's collection warnings are errors.
 pytest_plugins = ["spawn_guard", "cost_meter", "only_files", "read_guard",
@@ -249,6 +261,10 @@ _PRODUCER_KEY = "ritz_producer_"
 _producer_verdicts = pytest.StashKey[dict]()
 
 _SESSION_CACHE = None
+# Item 17: the lock directory this session made, and its warmers.
+_WARM_DIR = None
+_WARMERS = []
+_warm_started = pytest.StashKey[bool]()
 
 # The smoke tier's files (item 7), relative to ritz0/.  In-process tests of the
 # front end and of the build/test tooling: no compiler subprocess, no ritz1.
@@ -461,13 +477,20 @@ def _warm_process_memos() -> None:
 
 
 def pytest_configure(config):
-    global _SESSION_CACHE
+    global _SESSION_CACHE, _WARM_DIR
     # with RITZ_REFUSAL_CAPTURE set, record the in-process
     # sources the ritz0-only test files lex (ritz0/harness/refusal_capture.py).
     refusal_capture.install_lexer_hook()
     if not os.environ.get("RITZ_CACHE_DIR"):
         _SESSION_CACHE = tempfile.mkdtemp(prefix="ritz-test-cache-")
         os.environ["RITZ_CACHE_DIR"] = _SESSION_CACHE
+    # Item 17: set before xdist spawns a worker, so the workers inherit it.
+    # A nested session keeps its parent's, and waits on its parent's warmers.
+    if not os.environ.get(runner_warm.WARM_DIR_ENV):
+        _WARM_DIR = tempfile.mkdtemp(prefix="ritz-runner-warm-")
+        os.environ[runner_warm.WARM_DIR_ENV] = _WARM_DIR
+    if hasattr(config, "workerinput"):
+        runner_warm.install()
     config.addinivalue_line(
         "markers", "unit: fast, in-process test with no compiler subprocess"
     )
@@ -531,14 +554,31 @@ def pytest_configure_node(node):
     Runs on the controller while it sets up each worker, before any worker
     executes a test; the first call builds, later ones reuse the verdict.
     """
-    node.workerinput[_BUILD_KEY] = _session_verdict(node.config)
+    first = not node.config.stash.get(_warm_started, False)
+    node.config.stash[_warm_started] = True
+    warm = first and not node.config.getoption("--no-ritz1-build")
+    # Item 17: ritz0 and a built ritz1 warm while item 4's make runs.
+    if warm:
+        _start_warmers(["ritz0"] + (["ritz1"] if RITZ1_SELFHOSTED.exists() else []))
+    node.workerinput[_BUILD_KEY] = verdict = _session_verdict(node.config)
+    if warm and not verdict:
+        _start_warmers(["ritz1_bootstrap"])
     for name in SESSION_PRODUCERS:
         node.workerinput[_PRODUCER_KEY + name] = _producer_verdict(node.config, name)
 
 
+def _start_warmers(compilers: list[str]) -> None:
+    for compiler in compilers:
+        _WARMERS.append(runner_warm.start(compiler))
+
+
 def pytest_unconfigure(config):
+    while _WARMERS:
+        runner_warm.stop(_WARMERS.pop())
     if _SESSION_CACHE is not None:
         shutil.rmtree(_SESSION_CACHE, ignore_errors=True)
+    if _WARM_DIR is not None:
+        shutil.rmtree(_WARM_DIR, ignore_errors=True)
 
 
 @pytest.fixture(scope="session")

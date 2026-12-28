@@ -239,6 +239,9 @@ HARNESS = Step(
            "projects/ritz/ritz0/harness/integration_without_spawn.txt",
            "projects/ritz/ritz0/harness/ritz0_inproc.py",
            "projects/ritz/ritz0/harness/refusal_capture.py",
+           # Imported by conftest.py; it imports test_runner only in an
+           # xdist worker, and the self-test runs pytest without one.
+           "projects/ritz/ritz0/harness/runner_warm.py",
            "projects/ritz/ritz0/harness/spawn_guard.py",
            # A conftest.py plugin; the read-set audit requires it
            # to be listed.
