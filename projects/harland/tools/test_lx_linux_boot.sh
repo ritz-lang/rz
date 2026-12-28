@@ -5,7 +5,9 @@
 #
 #   linux uname -a                 the first run makes the Alpine root
 #   linux sh -c 'echo hi > ~/x'    then ~/x is read natively, on the host
-#   linux                          an interactive ash: ls, uname -m, a busy
+#   linux                          an interactive ash: ls, uname -m, a key
+#                                  typed with the terminal raw and left
+#                                  unread across a write to ~/raw, a busy
 #                                  loop and then a sleep that Ctrl-C ends
 #                                  (status 130), exit
 #   linux id ada                   the last account of the image's authd
@@ -570,7 +572,7 @@ PY
 if wants install; then
     boot install install || exit 1
     check install install || exit 1
-    echo "PASS (install): linux uname, a note in ~ read natively, ash with Ctrl-C, apk add $PACKAGE from the mirror once its CA is trusted, $PACKAGE ran, rzsh ran Linux wc, sh and sleep by name"
+    echo "PASS (install): linux uname, a note in ~ read natively, ash with a raw key left unread and Ctrl-C, apk add $PACKAGE from the mirror once its CA is trusted, $PACKAGE ran, rzsh ran Linux wc, sh and sleep by name"
 fi
 if wants reboot; then
     boot reboot persisted || exit 1

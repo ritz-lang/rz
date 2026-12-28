@@ -48,6 +48,7 @@ import ritzlib.span { Span, span_from_strview }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.term { Pty }
+import ritzlib.time { sleep_ms }
 
 import boot_abi.cmdline { CmdlineWords, cmdline_init_words, word_value }
 import lib.hostpty { guest_pty }
@@ -58,6 +59,10 @@ const HOME: StrView = "/home/harland"
 # `linux` and the `lx` rzsh runs must share it.
 const LOGIN_ENV: [2]StrView = ["HOME=/home/harland", "TERM=xterm"]
 const NOTE: StrView = "/home/harland/x"
+const RAW_NOTE: StrView = "/home/harland/raw"
+# Half-way through RAW_JOB's `sleep 3`, measured from its `raw-42`.
+const RAW_KEY_AFTER_MS: i64 = 1500
+const RAW_JOB: StrView = "stty -icanon -echo; echo raw-$((6 * 7)); sleep 3; echo hi >~/raw; head -c 1 >/dev/null; stty icanon echo; echo raw-done\n"
 const LINUX: StrView = "/bin/linux"
 const PROMPT: StrView = "alpine:~# "
 # Polls of 20 ms. Unpacking the root under TCG is the slow step.
@@ -394,12 +399,42 @@ fn run_line_within(
 # was sent, and when the prompt after it was seen, in milliseconds since
 # the job was typed (`typed`).
 fn log_press(typed: @Instant)
-    let ms: i64 = typed.elapsed().as_millis()
-    eprint("\nlinuxinit: ctrl-c sent at +{ms} ms\n")
+    log_since(typed, "ctrl-c sent")
 
 fn log_prompt(typed: @Instant)
-    let ms: i64 = typed.elapsed().as_millis()
-    eprint("\nlinuxinit: prompt after ctrl-c at +{ms} ms\n")
+    log_since(typed, "prompt after ctrl-c")
+
+# The serial line's record of `what`, in milliseconds since `since`.
+fn log_since(since: @Instant, what: StrView)
+    let ms: i64 = since.elapsed().as_millis()
+    eprint("\nlinuxinit: {what} at +{ms} ms\n")
+
+# A key typed while ash sleeps with the terminal raw, left unread until
+# after a write to a host file: lxk must still show the host the write, and
+# the write must reach the host. head takes the key, so the next line
+# starts clean. The key goes mid-sleep, once the guest is idle with its
+# terminal wait posted, so the host's answer to that wait brings it in; a
+# key sent while `sleep` is still starting is read by a tick instead.
+fn raw_key_left_unread(guest: @Guest, seen: @&Transcript) -> bool
+    let master: @Fd = guest.pty.master_fd()
+    let prompts: i64 = seen.count(PROMPT)
+    if not send(@guest.pty, RAW_JOB)
+        return false
+    if not seen.wait_line(master, "raw-42", POLLS)
+        return false
+    let marked: Instant = Instant.now()
+    sleep_ms(RAW_KEY_AFTER_MS)
+    if not send_byte(@guest.pty, 'k')
+        return false
+    log_since(@marked, "raw key sent")
+    if not seen.wait_line(master, "raw-done", POLLS)
+        return false
+    log_since(@marked, "raw-done seen")
+    if not seen.wait_count(master, PROMPT, prompts + 1, POLLS)
+        return false
+    match read_file(RAW_NOTE)
+        Ok(text) => text.as_view().eq("hi\n")
+        Err(_) => false
 
 # Type `job`, wait for the line `mark` it prints, then Ctrl-C it once: true
 # when the shell prompts again. The mark must be the job's own output, not
@@ -435,6 +470,8 @@ fn shell() -> i32
         return fail("ls")
     if not run_line(@guest, @&seen, "uname -m; echo mark-uname\n", "mark-uname") or not seen.has_line("x86_64")
         return fail("uname -m")
+    if not raw_key_left_unread(@guest, @&seen)
+        return fail("write after a raw key left unread")
     # A loop with no syscalls, in a process forked onto the other vCPU when
     # the vCPUs run at once: Ctrl-C must reach it in ring 3. The marker is
     # its output, not the echo of the line, so the loop has started.
