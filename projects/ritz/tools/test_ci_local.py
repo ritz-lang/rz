@@ -3369,6 +3369,60 @@ def test_parallel_raises_a_running_jobs_share_as_others_exit(
     assert "START=6/6" in out and "WIDENED=12" in out, out
 
 
+QUIET_BOOT_WF = """\
+jobs:
+  timing:
+    steps:
+      - name: Build image
+        run: echo build >> {log}
+      - name: Boot timed
+        run: echo timed >> {log}
+        env:
+          GATE_QUIET: '1'
+      - name: Boot other
+        run: echo other >> {log}
+      - name: E2E
+        run: echo e2e >> {log}
+  slow:
+    steps:
+      - name: Slow
+        run: |
+          timeout 30 bash -c 'until grep -q e2e {log}; do sleep 0.02; done'
+          sleep 0.5
+          echo slow >> {log}
+"""
+
+
+@pytest.mark.integration
+def test_a_quiet_boot_runs_last_and_alone(tmp_path, monkeypatch, capsys):
+    """A GATE_QUIET boot judges how late work runs, so load fails it: it runs
+    after its job's other steps and, under --parallel, once every other job
+    has exited.  A second job with one could wait for the first for ever, so
+    that gate is refused."""
+    log = tmp_path / "log"
+    wf = tmp_path / "main.yml"
+    wf.write_text(QUIET_BOOT_WF.format(log=log))
+    monkeypatch.setattr(ci_local, "WORKFLOW", wf)
+    monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
+    monkeypatch.setenv("RZ_BOOT_POOL", "2")
+    assert ci_local.main(["--job", "timing"]) == 0
+    assert log.read_text().split() == ["build", "other", "e2e", "timed"]
+    log.unlink()
+    assert ci_local.main(["--parallel", "--job", "timing", "--job", "slow"]) == 0
+    assert log.read_text().split() == ["build", "other", "e2e", "slow", "timed"]
+    assert "[boot pool] Boot timed: the host is quiet after" in capsys.readouterr().out
+    wf.write_text(wf.read_text().replace(
+        "      - name: Slow\n", "      - name: Boot slow\n        env: {GATE_QUIET: '1'}\n"))
+    with pytest.raises(SystemExit, match="GATE_QUIET.*slow, timing|GATE_QUIET.*timing, slow"):
+        ci_local.main(["--parallel", "--job", "timing", "--job", "slow"])
+
+
+@pytest.mark.unit
+def test_the_lx_suite_is_the_one_quiet_boot():
+    quiet = [s.run for s in ci_local.load_steps() if ci_local.is_quiet_boot(s)]
+    assert len(quiet) == 1 and quiet[0].endswith("boot_suite.sh lx"), quiet
+
+
 @pytest.mark.unit
 def test_write_share_replaces_the_file_whole(tmp_path):
     # rz reads the file while the gate rewrites it: a reader sees the old

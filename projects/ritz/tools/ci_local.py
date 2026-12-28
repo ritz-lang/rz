@@ -189,7 +189,8 @@ without KVM, exactly the old serial run). A boot step's `timeout-minutes` is
 enforced, so a stalled OVMF/QEMU guest ends as rc 124, not a hang. When
 `--diff-base` says the boots' read set is reachable, they run right after the
 steps that build their image, before the rest of their job (AGAST #5064):
-a change that breaks a boot goes red early instead of after the suite.
+a change that breaks a boot goes red early instead of after the suite.  A boot
+step whose `env:` sets GATE_QUIET runs last, once every other job has exited.
 
 `--shard-plan N` runs nothing: it prints the jobs this run would select as
 at most N sets for N hosts, balanced by each job's recorded cost
@@ -491,6 +492,33 @@ def is_boot_step(name: str) -> bool:
     matrix" is the compiler bootstrap, not a boot: it starts "Bootstrap", no
     trailing space."""
     return name.startswith("Boot ")
+
+
+# A boot step whose `env:` sets this judges how late work runs, so the rest of
+# the gate beside it fails it: it runs last in its job, by itself, and under
+# --parallel once every other job has exited.  GitHub gives a shard a runner
+# of its own and ignores it.
+QUIET_ENV = "GATE_QUIET"
+# The file `_run_jobs_parallel` makes for a job once no other job is running.
+QUIET_FILE_ENV = "RZ_GATE_QUIET_FILE"
+
+
+def is_quiet_boot(step: Step) -> bool:
+    """Whether `step` is a boot that must have the host to itself."""
+    return is_boot_step(step.name) and step.env.get(QUIET_ENV) == "1"
+
+
+def wait_for_quiet(step: Step) -> None:
+    """Wait until no other job of this gate runs beside `step`.  A job run on
+    its own has no quiet file and nothing to wait for."""
+    path = os.environ.get(QUIET_FILE_ENV)
+    if not path:
+        return
+    t0 = time.monotonic()
+    while not Path(path).exists():
+        time.sleep(0.1)
+    print(f"[boot pool] {step.name}: the host is quiet after "
+          f"{time.monotonic() - t0:.0f}s", flush=True)
 
 
 class Step:
@@ -1297,8 +1325,14 @@ def plan_boot_order(steps: list[Step], boot_names: set[str], *,
     (`likely`), those prerequisites run, then the boots, then everything
     else -- so a kernel change that breaks a boot goes red early instead of
     after the job's whole suite.  Without a likely verdict the declared order
-    stands: a gate that cannot name the cause reorders nothing.
+    stands: a gate that cannot name the cause reorders nothing.  A quiet boot
+    (QUIET_ENV) runs after every other step either way.
     """
+    quiet = [s for s in steps if s.name in boot_names and is_quiet_boot(s)]
+    if quiet:
+        boot_names = boot_names - {s.name for s in quiet}
+        steps = [s for s in steps if s not in quiet]
+        return plan_boot_order(steps, boot_names, likely=likely) + quiet
     if not likely or not boot_names:
         return list(steps)
     jobs = jobs_in(steps)
@@ -1323,11 +1357,15 @@ def plan_boot_groups(order: list[Step], boot_by_name: dict[str, Step],
                      costs: dict[str, float]) -> list[list[Step]]:
     """The pool's groups: each run of consecutive pooled boots in `order`,
     longest first by `costs` (tools/boot_costs.py), so a long boot never
-    starts last and adds its whole length to the pool's wall."""
+    starts last and adds its whole length to the pool's wall.  A quiet boot
+    is a group of its own."""
     groups: list[list[Step]] = []
     current: list[Step] = []
     for s in order:
-        if s.name in boot_by_name:
+        if s.name in boot_by_name and is_quiet_boot(s):
+            groups.extend(g for g in (current, [boot_by_name[s.name]]) if g)
+            current = []
+        elif s.name in boot_by_name:
             current.append(boot_by_name[s.name])
         elif current:
             groups.append(current)
@@ -1527,6 +1565,8 @@ def run_job(job: str, job_steps: list[Step], args, scoped_out: list[str],
     ran_boots: set[str] = set()
 
     def run_boot_group(group: list[Step]) -> None:
+        if is_quiet_boot(group[0]):
+            wait_for_quiet(group[0])
         print(f"\n{'=' * 70}", flush=True)
         print(f"[boot pool] {len(group)} boot step(s) from "
               f"{', '.join(dict.fromkeys(s.job for s in group))}", flush=True)
@@ -2032,6 +2072,10 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
     """
     needs = needs or {}
     by_job = {job: [s for s in chosen if s.job == job] for job in selected}
+    quiet_jobs = [job for job in selected if any(map(is_quiet_boot, by_job[job]))]
+    if len(quiet_jobs) > 1:
+        raise SystemExit(f"{QUIET_ENV} boots in more than one job would wait "
+                         f"for each other: {', '.join(quiet_jobs)}")
     total_jobs = gate_jobs_total()
     boot_shares = boot_pool_shares(boot_pool.pool_width(),
                                    _boot_counts(selected, chosen, args, plan_skip))
@@ -2057,6 +2101,7 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
         jobs_file = tmp / f"{job}.jobs"
         write_share(jobs_file, share)
         env[JOBS_FILE_ENV] = str(jobs_file)
+        env[QUIET_FILE_ENV] = str(tmp / f"{job}.quiet")
         if job in boot_shares:
             env["RZ_BOOT_POOL"] = str(boot_shares[job])
         spec_path.write_text(json.dumps({
@@ -2099,11 +2144,17 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
 
     def reshare() -> None:
         """Every running job's jobs file to its share of the jobs running
-        now: a job left alone on the host may take all of it."""
+        now: a job left alone on the host may take all of it, and its quiet
+        file says so.  Any job still waiting then needs that one, so nothing
+        starts beside it; a job whose exit `on_exit` has yet to handle may
+        still start others, so it counts as running."""
         alive = [job for job, (p, _, _) in procs.items() if p.poll() is None]
         share = job_share(total_jobs, len(alive))
         for job in alive:
             write_share(tmp / f"{job}.jobs", share)
+        unfinished = [job for job in procs if job not in outcomes]
+        if len(unfinished) == 1:
+            (tmp / f"{unfinished[0]}.quiet").touch()
 
     def on_exit(job: str, rc: int) -> dict[str, subprocess.Popen]:
         running = sum(1 for p, _, _ in procs.values() if p.poll() is None)
@@ -2116,6 +2167,7 @@ def _run_jobs_parallel(selected: list[str], chosen: list[Step], args,
 
     try:
         start_ready(0)
+        reshare()
         grace = float(os.environ.get("RZ_CI_LOCAL_KILL_GRACE_S", KILL_GRACE_S))
         gave_up = _reap_jobs(procs, args, outcomes, killed, grace, on_exit)
         wall = time.monotonic() - t0
