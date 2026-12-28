@@ -278,6 +278,10 @@ pub fn value_fn_sig(s: @&EmitterState, c: *Expr) -> Option<*FnDef>
                 match s.find_local_struct_name(c.ident)
                     Some(lv) => return lv_fn_sig(lv)
                     None => return s.find_fn(c.ident)
+            # `(*r)(..)` through a reference to a fn: the fn's.
+            ExprKind.Unary =>
+                if c.op == OpKind.Deref
+                    return tr_referent_fn_sig(written_place_tref(s, c.operand)?)
             _ => pass
     if c.kind == ExprKind.Index and c.left != null
         var vec_name: StrView = no_name()
@@ -290,6 +294,18 @@ pub fn value_fn_sig(s: @&EmitterState, c: *Expr) -> Option<*FnDef>
             vec_name = resolve_expr_struct_name(s, c.left)
         return vec_elem_fn_sig(s, vec_name)
     None
+
+# The type as written of `x`, a local or a field (`r`, `h.r`); None for any
+# other expression.
+fn written_place_tref(s: @&EmitterState, x: *Expr) -> Option<*TypeRef>
+    match x.kind
+        ExprKind.Ident =>
+            let lv: *LocalVar = s.find_local_struct_name(x.ident)?
+            nonnull(lv.ty)
+        ExprKind.Member =>
+            let f: *StructField = member_field_def(s, x)?
+            nonnull(f.field_ty)
+        _ => None
 
 # The signature of a `Vec<fn(..) -> T>`'s element, from the Vec's mangled
 # name; None for any other name.
@@ -3022,10 +3038,37 @@ fn deref_deref_array_view(s: @&EmitterState, base: *Expr) -> Option<*LocalVar>
     if ptr == null or ptr.kind != ExprKind.Unary or ptr.op != OpKind.Deref
         return None
     let r: *Expr = ptr.operand
-    if r == null or r.kind != ExprKind.Ident
+    if r == null
+        return None
+    if r.kind == ExprKind.Member
+        let arr: *TypeRef = field_pointed_pointed_array(s, r)?
+        return s.unscoped_array_view(ptr, arr.elem.kind, arr.elem.name, referent_kind(arr.elem))
+    if r.kind != ExprKind.Ident
         return None
     let loc: *LocalVar = s.find_local_struct_name(r.ident)?
     s.deref_array_view(ptr, loc)
+
+# The `[N]T` a field `q: **[N]T` reaches through both its levels, from its type
+# as written; None for any other field, and for a `**[N][M]T`.
+fn field_pointed_pointed_array(s: @&EmitterState, m: *Expr) -> Option<*TypeRef>
+    let f: *StructField = member_field_def(s, m)?
+    let tr: *TypeRef = f.field_ty
+    if tr == null or (tr.kind != TypeKind.Ptr and tr.kind != TypeKind.PtrPtr) or tr.pointee == null
+        return None
+    let one: *TypeRef = tr.pointee
+    if (one.kind != TypeKind.Ptr and one.kind != TypeKind.PtrPtr) or one.pointee == null
+        return None
+    let arr: *TypeRef = one.pointee
+    if arr.kind != TypeKind.Array or arr.elem == null or arr.shape != null
+        return None
+    Some(arr)
+
+# What a pointer element `e` points at, for a view's element pointee; Void
+# for any element that is no pointer.
+fn referent_kind(e: *TypeRef) -> TypeKind
+    if e.kind == TypeKind.Ptr and e.pointee != null
+        return e.pointee.kind
+    TypeKind.Void
 
 # The local `e` indexes through, or None.  `p[lo..hi]` is monomorph's
 # `p.slice(lo, hi)` or through_slice_refused's error, and a slice of the value itself
@@ -3267,11 +3310,7 @@ fn field_element_array_view(s: @&EmitterState, b: *Expr) -> Option<*LocalVar>
     let arr: *TypeRef = tr.elem.pointee
     if arr == null or arr.kind != TypeKind.Array or arr.elem == null or arr.shape != null
         return None
-    let leaf: *TypeRef = arr.elem
-    var leaf_pointee: TypeKind = TypeKind.Void
-    if leaf.kind == TypeKind.Ptr and leaf.pointee != null
-        leaf_pointee = leaf.pointee.kind
-    s.unscoped_array_view(b, leaf.kind, leaf.name, leaf_pointee)
+    s.unscoped_array_view(b, arr.elem.kind, arr.elem.name, referent_kind(arr.elem))
 
 # `m` is the field `name` of `base`; `name` is a literal, so it outlives `m`.
 fn through_member(m: *Expr, e: *Expr, base: *Expr, name: StrView)

@@ -1,0 +1,182 @@
+# ritz1/src/fn_ref_slot.ritz - a reference to a fn fits the slot it lands in
+#
+#     fn other(x: i64) -> i64
+#         x
+#
+#     let k: fn(i64) -> i64 = other
+#     let r: @fn(i32) -> i32 = @k    # error: cannot initialize
+#                                    # @fn(i32) -> i32 with @fn(i64) -> i64
+#
+# fn_slot judges a fn value against a fn-typed slot; this is the same rule one
+# level up, as ritz0's _types_compatible compares the referents of two
+# references: an `@fn(..)` / `@&fn(..)` slot takes a reference to a fn whose
+# signature fits (fs_sig_fits), and the words are fn_slot's with the reference
+# written.  Only the signatures are judged here; ref_value judges `@` against
+# `@&`, and `@x` of a value that is no fn.  An argument is call_check's, in its
+# own words (fn_ref_misfits).  What either side can't type stays unjudged.
+import ritzlib.io
+import ritzlib.strview
+
+import ast
+import ast_helpers     # tr_referent_fn_sig
+import ast_query       # eprint_bytes, field_named
+import sema
+import bool_check      # sbk_member_field
+import fn_slot         # the signature rule, and its spelling
+import written_type    # sema_expr_tref
+
+# A reference or pointer to a fn of signature `sig`.
+struct FnRef
+    kind: TypeKind
+    sig: *FnDef
+
+# A slot's reference to a fn, and the value's that doesn't fit it.
+struct FnRefMisfit
+    want: FnRef
+    got: FnRef
+
+fn fr_of_tref(tr: *TypeRef) -> Option<FnRef>
+    if tr == null
+        return None
+    let sig: *FnDef = tr_referent_fn_sig(tr)?
+    Some(FnRef { kind: tr.kind, sig: sig })
+
+# What `v` is when it is a reference to a fn: one declared so (a local, a
+# field), or `@f` / `@&f` of a fn value.
+fn fr_value(sm: @&Sema, v: *Expr) -> Option<FnRef>
+    if v == null
+        return None
+    match sema_expr_tref(sm, v)
+        Some(tr) =>
+            match fr_of_tref(tr)
+                Some(r) => return Some(r)
+                None => pass
+        None => pass
+    if v.kind != ExprKind.Unary or v.operand == null
+        return None
+    if v.op != OpKind.Addr and v.op != OpKind.AddrMut
+        return None
+    let sig: *FnDef = fs_value_sig(sm, v.operand)?
+    Some(FnRef { kind: if v.op == OpKind.AddrMut then TypeKind.MutRef else TypeKind.Ref, sig: sig })
+
+# `v` against the slot typed `slot`: both references to fns, of signatures
+# that don't fit.  None when they fit, or either is unknown.
+fn fr_misfit(sm: @&Sema, v: *Expr, slot: *TypeRef) -> Option<FnRefMisfit>
+    let want: FnRef = fr_of_tref(slot)?
+    let got: FnRef = fr_value(sm, v)?
+    if got.sig == want.sig
+        return None
+    if fs_sig_ok(sm, got.sig) == 0 or fs_sig_ok(sm, want.sig) == 0
+        return None
+    if fs_sig_fits(sm, got.sig, want.sig)
+        return None
+    Some(FnRefMisfit { want: want, got: got })
+
+# True when `v` doesn't fit the reference to a fn `slot` is: call_check reports
+# an argument in its own words.
+pub fn fn_ref_misfits(sm: @&Sema, v: *Expr, slot: *TypeRef) -> bool
+    fr_misfit(sm, v, slot).is_some()
+
+fn fr_print(sm: @&Sema, r: FnRef)
+    match r.kind
+        TypeKind.MutRef => eprints("@&")
+        TypeKind.Ref => eprints("@")
+        _ => eprints("*")
+    fs_print_sig(sm, r.sig)
+
+# `<head><first><mid><second>` at (line, col): the slot's reference first, or
+# with `value_first` the value's.
+fn fr_say(sm: @&Sema, m: FnRefMisfit, at: SrcSpan, head: StrView, mid: StrView, value_first: bool)
+    fs_report(sm, at.line, at.col)
+    eprints(head)
+    fr_print(sm, if value_first then m.got else m.want)
+    eprints(mid)
+    fr_print(sm, if value_first then m.want else m.got)
+    eprints("\n")
+
+# `let r: @fn(..) = v` / `var`: "cannot initialize S with V".
+pub fn fn_ref_slot_decl(sm: @&Sema, st: *Stmt)
+    if st.var_init == null
+        return
+    if st.var_declared_type != TypeKind.Ref and st.var_declared_type != TypeKind.MutRef
+        return
+    match fr_misfit(sm, st.var_init, st.var_ty)
+        Some(m) => fr_say(sm, m, st.span, "cannot initialize ", " with ", false)
+        None => pass
+
+# The type as written of the place `target = ..` writes: a local or a field.
+fn fr_target(sm: @&Sema, st: *Stmt) -> Option<*TypeRef>
+    if st.kind != StmtKind.Assign
+        return None
+    if st.assign_target.len != 0
+        let v: *SemaVar = sema_find_local(sm, st.assign_target)?
+        return v.tref
+    let target: *Expr = st.if_cond as *Expr
+    if target == null or target.kind != ExprKind.Member
+        return None
+    let f: *StructField = sbk_member_field(sm, target)?
+    nonnull(f.field_ty)
+
+# `target = v`: "cannot assign V to S".
+pub fn fn_ref_slot_assign(sm: @&Sema, st: *Stmt)
+    let tr: *TypeRef = match fr_target(sm, st)
+        Some(found) => found
+        None => return
+    match fr_misfit(sm, st.assign_value, tr)
+        Some(m) => fr_say(sm, m, st.span, "cannot assign ", " to ", true)
+        None => pass
+
+# `S { r: v, .. }`: "field 'r': expected S, got V".
+pub fn fn_ref_slot_struct_lit(sm: @&Sema, e: *Expr)
+    let sd: *StructDef = match sema_find_struct(sm, e.ident)
+        Some(found) => found
+        None => return
+    if sd.type_params != null
+        return
+    var fi: *FieldInit = e.args as *FieldInit
+    while fi != null
+        match field_named(sd, fi.name)
+            Some(f) => fr_field(sm, fi, f.field_ty)
+            None => pass
+        fi = fi.next
+
+fn fr_field(sm: @&Sema, fi: *FieldInit, slot: *TypeRef)
+    let m: FnRefMisfit = match fr_misfit(sm, fi.value, slot)
+        Some(found) => found
+        None => return
+    fs_report(sm, fi.value.span.line, fi.value.span.col)
+    eprints("field '")
+    eprint_bytes(fi.name)
+    eprints("': expected ")
+    fr_print(sm, m.want)
+    eprints(", got ")
+    fr_print(sm, m.got)
+    eprints("\n")
+
+# `-> @fn(..)` as written, when the fn being walked returns a reference to a
+# fn.
+fn fr_ret(sm: @&Sema) -> Option<*TypeRef>
+    let f: *FnDef = sm.cur_fn
+    if f == null or f.ret_ref == null
+        return None
+    nonnull(f.ret_ref.param_ty)
+
+# `return v`: "return type V doesn't match expected S".
+pub fn fn_ref_slot_return(sm: @&Sema, st: *Stmt)
+    let tr: *TypeRef = match fr_ret(sm)
+        Some(found) => found
+        None => return
+    match fr_misfit(sm, st.return_value, tr)
+        Some(m) => fr_say(sm, m, st.span, "return type ", " doesn't match expected ", true)
+        None => pass
+
+# The fn's last statement, its value: "block expression has type V, expected S".
+pub fn fn_ref_slot_tail(sm: @&Sema, st: *Stmt)
+    if st.kind != StmtKind.Expr
+        return
+    let tr: *TypeRef = match fr_ret(sm)
+        Some(found) => found
+        None => return
+    match fr_misfit(sm, st.expr, tr)
+        Some(m) => fr_say(sm, m, st.expr.span, "block expression has type ", ", expected ", true)
+        None => pass

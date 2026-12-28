@@ -338,6 +338,11 @@ empty. A note that belongs to a move goes on that check's own entry.
   `uitofp` (`float_slot_unsigned`, #3510). `pointer_into_float` still runs
   mid-lowering (#3892).
 
+- `fn_ref_slot` — a reference to a fn fits the slot it lands in: an
+  `@fn(..)` / `@&fn(..)` slot takes one only with a signature that fits
+  (fn_slot's rule one level up), in fn_slot's words with the reference written
+  (an argument in call_check's).
+
 - `fn_slot` — a fn value fits the fn-typed slot it lands in: arity, each
   param and the return, as ritz0's `_types_compatible` (#4310).  A global's
   fn signature and a fn type's `-> *T` / `-> @T` pointee are kept in the AST,

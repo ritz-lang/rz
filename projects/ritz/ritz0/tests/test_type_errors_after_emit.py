@@ -17,6 +17,7 @@ from pathlib import Path
 import pytest
 
 import ritz0
+import test_table_rows as table_rows
 from emitter.fn_cache import sig_path_for
 from test_typing_pass_only import compile_typing_only
 
@@ -410,7 +411,55 @@ FN_SLOT_ACCEPTED = {
                         "fn main() -> i32\n    let s = S { n: 1 }\n    s.run(f)\n"),
 }
 
+# A reference to a fn fits only a reference to a fn of a signature that fits,
+# in the same words with the reference written.  ritz1 compared no signatures
+# through a reference, and laid out no `@fn(..)` field at all.
+REF_FN = ("fn one(x: i32) -> i32\n    x + 1\n\n"
+          "fn other(x: i64) -> i64\n    x\n\n"
+          "struct H\n    r: @fn(i32) -> i32\n    m: @&fn(i32) -> i32\n\n"
+          "fn take(r: @fn(i32) -> i32) -> i32\n    (*r)(4)\n\n")
+REF_FN_MAIN = ("pub fn main() -> i32\n    var f: fn(i32) -> i32 = one\n"
+               "    var k: fn(i64) -> i64 = other\n    let x: i32 = 3\n")
+REF_FN_SLOT_REFUSED = {
+    "let": (REF_FN + REF_FN_MAIN + "    ^let r: @fn(i32) -> i32 = @k\n    0\n",
+            "cannot initialize @fn(i32) -> i32 with @fn(i64) -> i64"),
+    "assign": (REF_FN + REF_FN_MAIN + "    var r: @fn(i32) -> i32 = @f\n    ^r = @k\n    0\n",
+               "cannot assign @fn(i64) -> i64 to @fn(i32) -> i32"),
+    "field": (REF_FN + REF_FN_MAIN + "    let h: H = H { r: ^@k, m: @&f }\n    0\n",
+              "field 'r': expected @fn(i32) -> i32, got @fn(i64) -> i64"),
+    "mut_field": (REF_FN + REF_FN_MAIN + "    let h: H = H { r: @f, m: ^@&k }\n    0\n",
+                  "field 'm': expected @&fn(i32) -> i32, got @&fn(i64) -> i64"),
+    "argument": (REF_FN + REF_FN_MAIN + "    take(^@k)\n",
+                 ("argument 1 of `take` has the wrong type: parameter `r` is declared "
+                  "`@fn(i32) -> i32` but its argument is a `@fn(i64) -> i64`")),
+    "tail": (REF_FN + "fn give(k: @fn(i64) -> i64) -> @fn(i32) -> i32\n    ^k\n\n"
+             "pub fn main() -> i32\n    0\n",
+             "block expression has type @fn(i64) -> i64, expected @fn(i32) -> i32"),
+    "return": (REF_FN + "fn give(k: @fn(i64) -> i64) -> @fn(i32) -> i32\n    ^return k\n\n"
+               "pub fn main() -> i32\n    0\n",
+               "return type @fn(i64) -> i64 doesn't match expected @fn(i32) -> i32"),
+    # A reference to no fn at all: refused in each compiler's own words.
+    "field_not_a_fn": (REF_FN + REF_FN_MAIN + "    let h: H = H { r: ^@x, m: @&f }\n    0\n", None),
+}
+# An `@**T` field takes a reference to a `**T` and nothing else.  ritz1 laid
+# out none of a scalar T; where the words differ, each compiler's own.
+REF_PP = ("struct H\n    r: @**i32\n\n"
+          "pub fn main() -> i32\n    var x: i32 = 7\n    var q: i64 = 8\n    var p: *i32 = @&x\n"
+          "    var pq0: *i64 = @&q\n    var pq: **i64 = @&pq0\n")
+REF_FN_SLOT_REFUSED.update({
+    "ptr_ptr_field_other_leaf": (REF_PP + "    let h: H = H { r: ^@pq }\n    0\n", None),
+    "ptr_ptr_field_not_a_pointer": (REF_PP + "    let h: H = H { r: ^@x }\n    0\n",
+                                    "a reference to one type doesn't fit a reference to another: cast it with `as`"),
+    "ptr_ptr_field_one_level": (REF_PP + "    let h: H = H { r: ^@p }\n    0\n", None),
+})
+
 COMPILERS = ["ritz0", "ritz1_bootstrap", "ritz1"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_reference_field_or_slot_of_another_type_is_refused(ritz1_bin, tmp_path, compiler):
+    table_rows.assert_refusals(compiler, tmp_path, REF_FN_SLOT_REFUSED)
 
 
 def _compile_with(request, compiler, tmp_path, source):

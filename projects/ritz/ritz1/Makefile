@@ -196,6 +196,7 @@ SOURCES = \
 	store_slot \
 	float_slot \
 	fn_slot \
+	fn_ref_slot \
 	slot_narrowing \
 	struct_cast \
 	float_compare \

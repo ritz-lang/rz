@@ -415,6 +415,13 @@ pub fn sema_elem_ty(sm: @&Sema, b: *Expr, t: *SemaTy) -> TypeKind
             sema_arr_ty(@ra, r.index_elem, r.type_name, r.shape)
             return sema_arr_elem(@ra, t)
         None => pass
+    # `(*h.q)[i]` / `(**h.q)[i]` with a field `q: **[N]T`.
+    match sx_field_ptr_ptr_array(sm, b)
+        Some(qa) =>
+            var qt: SemaTy
+            sema_arr_ty(@qt, qa.elem.kind, qa.elem.name, null)
+            return sema_arr_elem(@qt, t)
+        None => pass
     # `h.rows[i][j]` / `(*h.rows[i])[j]` over a field `rows: [N]*[M]T`.
     match sx_field_pointed_array(sm, b)
         Some(arr) =>
@@ -470,6 +477,29 @@ fn sx_ptr_ptr_array_local(sm: @&Sema, b: *Expr) -> Option<*SemaVar>
     if v.kind != TypeKind.PtrPtr or v.index_elem == TypeKind.Void
         return None
     Some(v)
+
+# The `[N]T` that `b`, `*h.q` or `**h.q` of a field `q: **[N]T`, indexes, from
+# the field's type as written (the emitter's field_pointed_pointed_array).
+# None for any other base.
+fn sx_field_ptr_ptr_array(sm: @&Sema, b: *Expr) -> Option<*TypeRef>
+    if b.kind != ExprKind.Unary or b.op != OpKind.Deref or b.operand == null
+        return None
+    var m: *Expr = b.operand
+    if m.kind == ExprKind.Unary and m.op == OpKind.Deref and m.operand != null
+        m = m.operand
+    if m.kind != ExprKind.Member
+        return None
+    let f: *StructField = sx_member_field(sm, m)?
+    let tr: *TypeRef = f.field_ty
+    if tr == null or (tr.kind != TypeKind.Ptr and tr.kind != TypeKind.PtrPtr) or tr.pointee == null
+        return None
+    let one: *TypeRef = tr.pointee
+    if (one.kind != TypeKind.Ptr and one.kind != TypeKind.PtrPtr) or one.pointee == null
+        return None
+    let arr: *TypeRef = one.pointee
+    if arr.kind != TypeKind.Array or arr.elem == null or arr.shape != null
+        return None
+    Some(arr)
 
 # The `[M]T` that `b`, `h.rows[i]` or `*h.rows[i]` of a field
 # `rows: [N]*[M]T`, points at, from the field's type as written (the
@@ -2432,6 +2462,12 @@ pub fn sx_value_fn_sig(sm: @&Sema, c: *Expr) -> Option<*FnDef>
                         return nonnull(f.fn_sig)
                 None => pass
             return None
+        # `(*r)(..)` through a reference to a fn: the fn's, from the type as
+        # written (the emitter's value_fn_sig).
+        ExprKind.Unary =>
+            if c.op == OpKind.Deref and c.operand != null
+                return tr_referent_fn_sig(sx_place_tref(sm, c.operand)?)
+            return None
         _ => pass
     if c.kind == ExprKind.Call
         match sx_call_fn(sm, c)
@@ -2440,6 +2476,18 @@ pub fn sx_value_fn_sig(sm: @&Sema, c: *Expr) -> Option<*FnDef>
                     return nonnull(fd.ret_fn_sig)
             None => pass
     None
+
+# The type as written of `x`, a local or a field (`r`, `h.r`); None for any
+# other expression.
+fn sx_place_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
+    match x.kind
+        ExprKind.Ident =>
+            let v: *SemaVar = sema_find_local(sm, x.ident)?
+            v.tref
+        ExprKind.Member =>
+            let f: *StructField = sx_member_field(sm, x)?
+            nonnull(f.field_ty)
+        _ => None
 
 # The signature of an element of `vec`, a `Vec<fn(..) -> T>`, as the emitter's
 # vec_elem_fn_sig reads it from the Vec's mangled name; None for any other
@@ -2769,7 +2817,9 @@ pub fn sx_ptr_levels_into(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
             let f: *StructField = match sx_member_field(sm, x)
                 Some(found) => found
                 None => return None
-            if f.field_type != TypeKind.PtrPtr
+            # as lower_ref_fields will lay it out: an `@*S` or `@**T` field is
+            # a `**S` / `***T`, its levels packed in the slot.
+            if lowered_field_type(f) != TypeKind.PtrPtr
                 return None
             slot = f.inner_pointee_type
             name = f.field_type_name

@@ -2999,69 +2999,81 @@ fn clone_and_specialize_struct(mono: @&MonoCtx, m: *Module, template: *StructDef
 
     return specialized
 
-# The struct leaf T of a field written `[N]*[M]T`, which the emitter reads
-# from the field's type as written (field_element_array_view); the empty view
-# for any other field.
-fn ptr_array_field_leaf_name(tr: *TypeRef) -> StrView
-    match ptr_array_field_leaf(tr)
-        Some(leaf) => if leaf.kind == TypeKind.Struct then leaf.name else strview_empty()
-        None => strview_empty()
-
-fn ptr_array_field_leaf(tr: *TypeRef) -> Option<*TypeRef>
-    if tr == null or tr.kind != TypeKind.Array or tr.elem == null or tr.elem.kind != TypeKind.Ptr
-        return None
-    let arr: *TypeRef = tr.elem.pointee
-    if arr == null or arr.kind != TypeKind.Array or arr.elem == null
-        return None
-    Some(arr.elem)
-
 # A field's type as written, `tr`, at the instance binding `type_param` to
-# (subst_type, subst_name), spelled `suffix`.  Only an `[N]*[M]T` field's is
-# read after monomorph (field_element_array_view), so only its leaf is
-# substituted; any other is shared as it was.
+# (subst_type, subst_name), spelled `suffix`: each leaf that names the
+# parameter, or a generic over it, as the instance's, and a fn type's
+# signature cloned, so what reads the written type after monomorph
+# (field_element_array_view, `(**h.q)[i]`, `(*h.r)(..)`) sees the instance.
+# Nodes that change are copied; the template's own are shared by every
+# instance.  A parameter bound to a pointer (`T = *X`) is left as written,
+# which no reader takes for a type.
 fn field_ty_at_instance(mono: @&MonoCtx, tr: *TypeRef, type_param: StrView, subst_type: TypeKind,
         subst_name: StrView, suffix: StrView) -> *TypeRef
-    let leaf_name: StrView = ptr_array_field_leaf_name(tr)
-    if leaf_name.eq(type_param)
-        return ptr_array_field_ty_with_leaf(tr, subst_type, subst_name)
-    if not name_is_mangled(leaf_name)
-        return tr
-    let leaf_inst: StrView = substitute_type_param_in_name(mono, leaf_name, type_param, suffix)
-    ptr_array_field_ty_with_leaf(tr, TypeKind.Struct, leaf_inst)
+    if tr == null
+        return null
+    let pointee: *TypeRef = field_ty_at_instance(mono, tr.pointee, type_param, subst_type, subst_name, suffix)
+    let elem: *TypeRef = field_ty_at_instance(mono, tr.elem, type_param, subst_type, subst_name, suffix)
+    var sig: *FnDef = tr.fn_sig
+    if sig != null
+        sig = clone_fn_sig(mono, sig, type_param, subst_type, subst_name, suffix)
+    var kind: TypeKind = tr.kind
+    var name: StrView = tr.name
+    if tr.kind == TypeKind.Struct and tr.name.eq(type_param) and subst_type != TypeKind.Ptr
+        kind = subst_type
+        name = subst_name
+    else if tr.kind == TypeKind.Struct and name_is_mangled(tr.name)
+        name = substitute_type_param_in_name(mono, tr.name, type_param, suffix)
+    tref_with(tr, kind, name, pointee, elem, sig)
 
 # field_ty_at_instance at an instance of a template with the parameters `tp`,
 # bound to `args`.
 fn field_ty_at_instance_multi(mono: @&MonoCtx, tr: *TypeRef, tp: *TypeParam,
         args: @Vec<StrView>) -> *TypeRef
-    let leaf_name: StrView = ptr_array_field_leaf_name(tr)
-    match type_param_index(tp, leaf_name)
-        Some(li) =>
-            let arg: StrView = args.get(li as i64)
-            let kind: TypeKind = parse_type_from_suffix(arg)
-            return ptr_array_field_ty_with_leaf(tr, kind, get_type_name_from_suffix(arg))
-        None => pass
-    if not name_is_mangled(leaf_name)
-        return tr
-    let leaf_inst: StrView = substitute_params_in_mangled(mono, tp, args, leaf_name)
-    ptr_array_field_ty_with_leaf(tr, TypeKind.Struct, leaf_inst)
+    if tr == null
+        return null
+    let pointee: *TypeRef = field_ty_at_instance_multi(mono, tr.pointee, tp, args)
+    let elem: *TypeRef = field_ty_at_instance_multi(mono, tr.elem, tp, args)
+    var sig: *FnDef = tr.fn_sig
+    if sig != null
+        for b in param_binds(tp, args)
+            let b_ty: TypeKind = parse_type_from_suffix(b.arg)
+            sig = clone_fn_sig(mono, sig, b.param, b_ty, get_type_name_from_suffix(b.arg), b.arg)
+    var kind: TypeKind = tr.kind
+    var name: StrView = tr.name
+    if tr.kind == TypeKind.Struct
+        match type_param_index(tp, tr.name)
+            Some(li) =>
+                let arg: StrView = args.get(li as i64)
+                let arg_kind: TypeKind = parse_type_from_suffix(arg)
+                if arg_kind != TypeKind.Ptr
+                    kind = arg_kind
+                    name = get_type_name_from_suffix(arg)
+            None =>
+                if name_is_mangled(tr.name)
+                    name = substitute_params_in_mangled(mono, tp, args, tr.name)
+    tref_with(tr, kind, name, pointee, elem, sig)
 
-# A copy of `[N]*[M]T`, `tr`, with T the instance's (kind, name): the
-# template's own is shared by every instance.
-fn ptr_array_field_ty_with_leaf(tr: *TypeRef, kind: TypeKind, name: StrView) -> *TypeRef
-    let outer: *TypeRef = compile_new<TypeRef>()
-    *outer = *tr
-    let ptr: *TypeRef = compile_new<TypeRef>()
-    *ptr = *tr.elem
-    let arr: *TypeRef = compile_new<TypeRef>()
-    *arr = *tr.elem.pointee
-    let leaf: *TypeRef = compile_new<TypeRef>()
-    *leaf = *arr.elem
-    leaf.kind = kind
-    leaf.name = name
-    arr.elem = leaf
-    ptr.pointee = arr
-    outer.elem = ptr
-    outer
+# `tr` with these parts: `tr` itself when none differs, else a copy.
+fn tref_with(tr: *TypeRef, kind: TypeKind, name: StrView, pointee: *TypeRef, elem: *TypeRef,
+        sig: *FnDef) -> *TypeRef
+    let same_name: bool = name.ptr == tr.name.ptr and name.len == tr.name.len
+    if kind == tr.kind and same_name and pointee == tr.pointee and elem == tr.elem and sig == tr.fn_sig
+        return tr
+    let c: *TypeRef = compile_new<TypeRef>()
+    *c = *tr
+    c.kind = kind
+    c.name = name
+    c.pointee = pointee
+    c.elem = elem
+    c.fn_sig = sig
+    c
+
+# An `@**T` / `@&**T` field, which lower_ref_fields lays out as the `***T` its
+# slot packs: at an instance its T is substituted as a `**T` field's is, depth
+# kept, not as the one level an `@T` has.
+fn ref_field_is_deep(f: *StructField) -> bool
+    let is_ref: bool = f.field_type == TypeKind.Ref or f.field_type == TypeKind.MutRef
+    is_ref and ptr_ptr_slot_levels(f.inner_pointee_type) >= 3
 
 # primitive_type_from_name lives in ast_helpers (the emitter's
 # let path needs it too).
@@ -3127,7 +3139,10 @@ fn clone_struct_fields(mono: @&MonoCtx, fields: *StructField, type_param_sv: Str
     # `Vec$Token.data + i` striding by 1 byte instead of sizeof(Token).
     if fields.field_type == TypeKind.Ptr or fields.field_type == TypeKind.Ref or fields.field_type == TypeKind.MutRef
         if fields.field_type_name.ptr != null and fields.field_type_name.eq(type_param_sv)
-            subst_pointee_field(cloned, subst_type, subst_name_sv)
+            if ref_field_is_deep(fields)
+                subst_ptr_ptr_field(cloned, subst_type, subst_name_sv)
+            else
+                subst_pointee_field(cloned, subst_type, subst_name_sv)
         if fields.field_type_name.ptr != null and name_is_mangled(fields.field_type_name)
             # a generic pointee, `b: *Box<T>` is `*Box$T`:
             # rewrite its `$T`, as the by-value `b: Box<T>` above.  Copied as
@@ -3200,7 +3215,7 @@ fn clone_struct_fields_multi(mono: @&MonoCtx, fields: *StructField, tp: *TypePar
     var by_value: i32 = 0
     if ft == TypeKind.Struct
         by_value = 1
-    let deep: bool = ft == TypeKind.PtrPtr
+    let deep: bool = ft == TypeKind.PtrPtr or ref_field_is_deep(fields)
     var by_ptr: i32 = 0
     if ft == TypeKind.Ptr or ft == TypeKind.Ref or ft == TypeKind.MutRef or deep
         by_ptr = 1
