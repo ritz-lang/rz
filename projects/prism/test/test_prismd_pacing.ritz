@@ -7,14 +7,21 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.span { span_from_vec }
 import api.display_protocol { FrameCallback }
+import prismd.carousel { CAROUSEL_FRAMES }
 import prismd.pacing {
-    FRAME_PERIOD_US, FramePacer, FrameStats, Owed, OwedCallbacks, Visibility, take_shown,
+    FRAME_PERIOD_US, FramePacer, FrameStats, Owed, OwedCallbacks, Playing, Visibility,
+    frame_presented, take_shown,
 }
 import prismd.scene { ROLE_TOPLEVEL, Scene, SurfaceView }
+import prismd.switch { Switch, SwitchTo, Transition }
 
 const SECOND_US: i64 = 1000000
 # One turn of the simulated server loop.
 const TURN_US: i64 = 1000
+# What the simulated server parks for at rest.
+const BACKSTOP_US: i64 = 100000
+# What a simulated composite costs: about what a carousel frame costs on KVM.
+const COMPOSITE_US: i64 = 8000
 
 # The surfaces a test says are on screen, by connection and surface id.
 struct Shown
@@ -36,6 +43,23 @@ fn wait_of(pacer: @FramePacer, now: i64) -> i64
         None =>
             assert false, "a frame is wanted"
             0
+
+[[test]]
+fn test_pacer_parks_for_the_backstop_with_no_frame_wanted() -> i32
+    let pacer: FramePacer = FramePacer.new(FRAME_PERIOD_US)
+    assert pacer.park_us(SECOND_US, BACKSTOP_US) == BACKSTOP_US
+    0
+
+[[test]]
+fn test_pacer_parks_only_until_a_wanted_frame_is_due() -> i32
+    var pacer: FramePacer = FramePacer.new(FRAME_PERIOD_US)
+    pacer.request(SECOND_US)
+    pacer.presented(SECOND_US + 2000)
+    pacer.request(SECOND_US + 3000)
+    assert pacer.park_us(SECOND_US + 3000, BACKSTOP_US) == FRAME_PERIOD_US - 3000
+    assert pacer.park_us(SECOND_US + 3000, 1000) == 1000, "never past the backstop"
+    assert pacer.park_us(SECOND_US + FRAME_PERIOD_US, BACKSTOP_US) == 0, "due now"
+    0
 
 [[test]]
 fn test_pacer_wants_no_frame_until_asked() -> i32
@@ -209,4 +233,62 @@ fn test_scene_shows_a_surface_on_the_active_desktop_and_on_screen() -> i32
     assert scene.set_visible(id, false), "the surface exists"
     assert not scene.is_shown(id), "an invisible surface is hidden"
     assert not scene.is_shown(99), "an unknown surface is not shown"
+    0
+
+
+# Motion with a fixed number of frames left.
+struct Frames
+    left: i64
+
+impl Playing for Frames
+    fn playing(self: @Frames) -> bool
+        self.left > 0
+
+[[test]]
+fn test_presenting_playing_motion_wants_its_next_frame_at_the_next_deadline() -> i32
+    var pacer: FramePacer = FramePacer.new(FRAME_PERIOD_US)
+    pacer.request(SECOND_US)
+    frame_presented(@&pacer, SECOND_US + COMPOSITE_US, @Frames { left: 3 })
+    assert pacer.park_us(SECOND_US + COMPOSITE_US, BACKSTOP_US) == FRAME_PERIOD_US - COMPOSITE_US
+    frame_presented(@&pacer, SECOND_US + FRAME_PERIOD_US + COMPOSITE_US, @Frames { left: 0 })
+    assert pacer.wait(SECOND_US + FRAME_PERIOD_US + COMPOSITE_US).is_none(), "motion over: no frame"
+    0
+
+# How a carousel turn went, served by a loop with no client and no input.
+struct Served
+    frames: i64                 # composites while the switch ran
+    longest_park_us: i64        # the longest park while the switch ran
+    rest_park_us: i64           # the park once the switch ended
+
+# One carousel turn on an empty scene, served the way prismd's loop serves
+# it with nothing else to wake it: each turn asks for a frame while the
+# switch runs, composites when one is due, then sleeps for as long as the
+# pacer says it may park.
+fn serve_carousel_turn() -> Served
+    var scene: Scene = Scene.new(64, 48)
+    var pacer: FramePacer = FramePacer.new(FRAME_PERIOD_US)
+    var switch: Switch = Switch.begin(@&scene, SwitchTo.new(1, Transition.Carousel))
+    var served: Served = Served { frames: 0, longest_park_us: 0, rest_park_us: 0 }
+    var now: i64 = SECOND_US
+    while switch.running() and now < 2 * SECOND_US
+        if switch.playing()
+            pacer.request(now)
+        if pacer.is_due(now)
+            switch.advance_at(@&scene, now)
+            now += COMPOSITE_US
+            frame_presented(@&pacer, now, @switch)
+            served.frames += 1
+        let park: i64 = pacer.park_us(now, BACKSTOP_US)
+        if switch.running() and park > served.longest_park_us
+            served.longest_park_us = park
+        now += park
+    served.rest_park_us = pacer.park_us(now, BACKSTOP_US)
+    served
+
+[[test]]
+fn test_a_switch_with_no_client_drawing_runs_at_the_full_frame_rate() -> i32
+    let served: Served = serve_carousel_turn()
+    assert served.longest_park_us <= FRAME_PERIOD_US, "a running switch parks at most a period"
+    assert served.frames >= CAROUSEL_FRAMES - 1, "a half-second turn draws every refresh"
+    assert served.rest_park_us == BACKSTOP_US, "at rest the loop parks for the backstop"
     0

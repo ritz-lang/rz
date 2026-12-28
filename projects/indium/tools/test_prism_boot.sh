@@ -157,7 +157,9 @@
 #           takes the keyboard back, the strip reads Calculator and its
 #           close button ends calc and takes the frame away; each M3 chord
 #           reaches prism-wm once and tiles, focuses, moves or switches
-#           desktops; last, from Alt+`: `doom` starts DOOM, Ctrl+Enter on
+#           desktops, Alt+2's carousel turn losing no more than a frame
+#           period or so between composites (SWITCH; INCONCLUSIVE when the
+#           composites alone fill the turn); last, from Alt+`: `doom` starts DOOM, Ctrl+Enter on
 #           hello.txt opens it in Buddhafinger from the "Open with"
 #           chooser, `e1m1` lists DOOM's WAD from prism-wm's file index and
 #           Enter opens it in DOOM, and `echo m6-ok` runs in a terminal pane
@@ -1696,7 +1698,7 @@ app_markers() {
         launch) printf '%s\n' "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "TITLE " "CLOSE " "BACK " \
             "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " \
             "VIEW CLICK " "VIEW WHEEL " "VIEW DRAG " "VIEW DOUBLE " \
-            "CHORD Alt+Enter" "OVERLAY Alt+Space " "OVERLAY Alt+\\ " "CHORD Alt+2 changed" "CHORD Alt+1 changed" "CHORD 24 chords" \
+            "CHORD Alt+Enter" "OVERLAY Alt+Space " "OVERLAY Alt+\\ " "CHORD Alt+2 changed" "SWITCH Alt+2: " "CHORD Alt+1 changed" "CHORD 24 chords" \
             "DOOM DOOM's game is up" "DOOM Escape and the menu's QUIT ended DOOM" \
             "FIND hello.txt " "CHOOSE Ctrl+Enter " "CHOOSE Enter " "CHOOSE buddhafinger " "CHOOSE :q " \
             "FIND e1m1 " "OPEN Enter " "OPEN DOOM's game is up" "OPEN Escape and the menu's QUIT ended DOOM" \

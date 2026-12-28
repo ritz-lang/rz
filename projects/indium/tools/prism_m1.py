@@ -102,6 +102,10 @@ one login, each from a cleared terminal. `shell`:
           Alt+Shift+Up and Alt+Shift+Down swap the focused row with them,
           Alt+2..Alt+0 show each empty desktop (the screen
           changes on the first) and Alt+1 brings desktop 1's panes back.
+  SWITCH  Alt+2's carousel turn, judged by the time prismd lost between
+          its composites (from the chord to the settled screen), not by
+          the host's speed: over SWITCH_GAP_MAX_US a frame fails, and
+          composites that alone use up the turn are INCONCLUSIVE.
   OVERLAY Alt+Space and Alt+\\ each put the new layout's name over the
           tiles, and it goes, leaving the tiles under it whole. A pane
           that has not drawn its first frame shows the wallpaper, so a
@@ -736,6 +740,17 @@ _WM_CHORD = re.compile(r"prism-wm: chord (\d+)$", re.M)
 # cut short of its focus would read as a desktop with none.
 _WM_SHOWN = re.compile(r"prism-wm: desktop (\d+) (\w+), (\d+) panes(?:, focus (\d+) of (\d+))?\r?\n")
 TERMINAL_ASKED = "prism-wm: asked the session: launch prismterm"
+# prismd's line for each composite (src/prismd.ritz paint), with its cost.
+_PRISMD_FRAME = re.compile(r"^prismd: frame \d+ composite (\d+)us", re.M)
+# A carousel turn's length: CAROUSEL_FRAMES (src/prismd/carousel.ritz) at
+# 60 Hz.
+SWITCH_TURN_US = 500_000
+# The most a turn may lose, on average, between one composite and the next.
+# prismd waits at most a 16.7 ms period for the next deadline; parked for
+# its 100 ms idle backstop instead, it loses about that. The line between
+# them is half the backstop, so a loaded host's scheduling delay is not
+# taken for a park.
+SWITCH_GAP_MAX_US = 50_000
 # The launcher's file leg: prism-wm's line once its file index answered the
 # search for the typed text, and the request Enter on the WAD's row sends.
 FIND_QUERY = "e1m1"
@@ -802,6 +817,45 @@ class Shown:
     layout: str
     panes: int
     focus: tuple[int, int] | None       # (surface, client)
+
+
+def composites_us(text: str) -> list[int]:
+    """What each composite prismd logged in `text` cost, in microseconds.
+    A line the guest is still writing is not counted."""
+    return [int(us) for us in _PRISMD_FRAME.findall(text)]
+
+
+@dataclass
+class SwitchTurn:
+    """A carousel turn, judged by the time it lost between composites, not
+    by the host's speed."""
+    frames: int
+    drawing_us: int                     # the composites' cost, summed
+
+    def verdict(self) -> str:
+        """PASS, FAIL (the turn had room for its frames and prismd parked
+        instead of drawing them) or INCONCLUSIVE (the composites alone use
+        up the turn, so it had no room to lose)."""
+        if self.drawing_us >= SWITCH_TURN_US:
+            return "INCONCLUSIVE"
+        if self.gap_us() > SWITCH_GAP_MAX_US:
+            return "FAIL"
+        return "PASS"
+
+    def gap_us(self) -> int:
+        """The turn's time not spent drawing, per composite."""
+        return (SWITCH_TURN_US - self.drawing_us) // max(self.frames, 1)
+
+    def numbers(self) -> str:
+        return (f"{self.frames} composites in a {SWITCH_TURN_US // 1000} ms turn, "
+                f"{self.drawing_us // 1000} ms drawing, {self.gap_us() // 1000} ms lost "
+                f"between frames (limit {SWITCH_GAP_MAX_US // 1000} ms)")
+
+
+def switch_turn(text: str) -> SwitchTurn:
+    """The carousel turn whose composites `text` logs."""
+    costs = composites_us(text)
+    return SwitchTurn(len(costs), sum(costs))
 
 
 def chords_fired(text: str) -> list[int]:
@@ -2139,6 +2193,24 @@ def selftest() -> int:
         print("FAIL: selftest leaked text")
         return EXIT_FAIL
 
+    turn = ("prismd: frame 7 composite 8123us regions 1\nprism-wm: chord 9\n"
+            "prismd: frame 8 composite 9001us regions 2\nprismd: frame 9 compos")
+    if switch_turn(turn) != SwitchTurn(2, 17124):
+        print("FAIL: selftest composites read from a log cut mid-line")
+        return EXIT_FAIL
+    switch_cases = [
+        (SwitchTurn(30, 30 * 8_000), "PASS"),           # every refresh, at speed
+        (SwitchTurn(5, 5 * 8_000), "FAIL"),             # parked 100 ms between frames
+        (SwitchTurn(4, 4 * 30_000), "FAIL"),            # parked, and slow composites
+        (SwitchTurn(18, 18 * 25_000), "PASS"),          # every deadline a slow host could make
+        (SwitchTurn(11, 11 * 48_000), "INCONCLUSIVE"),  # the composites fill the turn
+        (SwitchTurn(0, 0), "FAIL"),                     # nothing drawn
+    ]
+    for turn_case, want in switch_cases:
+        if turn_case.verdict() != want:
+            print(f"FAIL: selftest switch turn {turn_case.numbers()}: want {want}")
+            return EXIT_FAIL
+
     kvm_cases = [
         (["-cpu", "Haswell-v1"], False),
         (["-enable-kvm"], True),
@@ -2544,7 +2616,7 @@ def selftest() -> int:
             or home_moved(moved_log, "/home/jimmy") is not None):
         print(f"FAIL: selftest home moved {moved_log!r}")
         return EXIT_FAIL
-    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, the apps on the image, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, its places under the mouse, the GIF's frames, edit window, the note's cells, cursor, selection and serial marks, clipboard copy and paste, launcher files, launcher frame, doom's menu, a window's face, music opens, a home moved, tiled borders)")
+    print("PASS: M1.5 harness selftest (ready line, prismd pid, readback, echo/clear/tab/colour, glass over the wallpaper, doom launch and connection, session lock, the apps on the image, key budget, gpu verdict, pane gpu verdict, calc float, calc's button centres, picture area, the gate BMP's corners and pan, its places under the mouse, the GIF's frames, edit window, the note's cells, cursor, selection and serial marks, clipboard copy and paste, launcher files, launcher frame, switch frame rate, doom's menu, a window's face, music opens, a home moved, tiled borders)")
     return 0
 
 
@@ -4441,6 +4513,7 @@ def _chords(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
             desktop_one = _settled(state, qmp, "desktop 1 to settle")
             if desktop_one is None:
                 return False
+        turn_mark = len(_serial(state.serial_path))
         now = _chord(state, qmp, step, since, history)
         if now is None:
             return False
@@ -4455,6 +4528,14 @@ def _chords(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
                 print("FAIL: CHORD Alt+2 left the screen as desktop 1 showed it")
                 return False
             print("CHORD Alt+2 changed the screen: desktop 1's panes are gone")
+            turn = switch_turn(_serial_since(state, turn_mark))
+            verdict = turn.verdict()
+            if verdict == "FAIL":
+                print(f"FAIL: SWITCH Alt+2: prismd parked between frames: {turn.numbers()}")
+                return False
+            if verdict == "INCONCLUSIVE":
+                print(f"prism/switch: INCONCLUSIVE the composites alone use up the turn: {turn.numbers()}")
+            print(f"SWITCH Alt+2: {verdict.lower()}, {turn.numbers()}")
         if step.label == "Alt+1":
             back = _settled(state, qmp, "desktop 1 to settle again", unlike=empty)
             if back is None:
