@@ -699,6 +699,10 @@ impl PoolOpen
     pub fn close(self: PoolOpen, path: StrView, flags: i32, commits: bool) -> Result<(), Errno>
         Err(Errno.Io)
 
+impl PoolList
+    pub fn chmod(self: @PoolList, mode: u32) -> Result<(), Errno>
+        Err(Errno.Io)
+
 pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errno>
     Err(Errno.NoDev)
 
