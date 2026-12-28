@@ -76,6 +76,8 @@ _FOUR_DRIVE = re.compile(r"^smp: work 4 4 \d+\n(?:smp: .*\n)*lx: vm exits \d+ ne
 IDLE_EXITS_MAX = 3000
 # Fewer checks than this and c6test stopped short of its list.
 CALLS_MIN = 50
+# The same for c6test's root pass (`c6test root`, run by c6init as root).
+ROOT_CALLS_MIN = 10
 # c6test's root pass times the slowest short and long path walks, each a
 # stall of every vCPU as a walk holds the kernel lock. A run without them
 # skipped the long paths.
@@ -128,7 +130,20 @@ def _lx_calls(log: list[str]) -> list[str]:
         return [*problems, "c6test did not finish"]
     if done[1] != done[2] or int(done[2]) < CALLS_MIN:
         problems.append(f"c6test passed {done[1]} of {done[2]}, of at least {CALLS_MIN}")
-    return problems
+    root = next((m for line in log if (m := re.fullmatch(r"c6: root done (\d+)/(\d+)", line))), None)
+    if root is None:
+        return [*problems, "c6test's root pass did not finish"]
+    if root[1] != root[2] or int(root[2]) < ROOT_CALLS_MIN:
+        problems.append(f"c6test's root pass passed {root[1]} of {root[2]}, of at least {ROOT_CALLS_MIN}")
+    return problems + _skips_never_run(log)
+
+
+def _skips_never_run(log: Sequence[str]) -> list[str]:
+    """A problem for each row c6test's user pass skipped for its uid that
+    its root pass did not run, so a skip can't pass for a pass."""
+    ran = {m[1] for line in log if (m := re.fullmatch(r"c6: ran (\S+) as root", line))}
+    skipped = [m[1] for line in log if (m := re.fullmatch(r"c6: skipped (\S+): needs root", line))]
+    return [f"{name!r} skipped for its uid and never run as root" for name in skipped if name not in ran]
 
 
 def _lx_smp(log: list[str]) -> list[str | Skip]:
