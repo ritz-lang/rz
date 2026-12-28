@@ -157,6 +157,16 @@ def _lines(out: bytes) -> list[str]:
     return [ln.strip() for ln in text.split("\n")[1:]]
 
 
+def _after_echo(lines: list[str], out: bytes, cmd: str) -> list[str]:
+    """_lines(out) for a typed `cmd`. A daemon can log between the prompt and
+    the typed line; the echo is then a line of its own, still in `lines`, and
+    what the command printed starts after it."""
+    first = out.decode(errors="replace").split("\n", 1)[0]
+    if cmd not in first and cmd in lines:
+        return lines[lines.index(cmd) + 1:]
+    return lines
+
+
 def has_prompt(data: bytes) -> bool:
     """Whether rzsh has prompted somewhere in data (a whole stream: its
     first byte starts a line)."""
@@ -1418,7 +1428,8 @@ def play_steps(con, steps, timeout: float) -> tuple[int, bool]:
         if out is None:
             print(f"FAIL: `{cmd}`: no {marker_name(prompt)} prompt afterwards within {wait:.0f}s")
             return 1, False
-        lines = _lines(before_prompt(out, prompt))
+        out = before_prompt(out, prompt)
+        lines = _after_echo(_lines(out), out, cmd)
         if check(lines):
             margin = "" if own is None else f" ({took:.1f}s of {own:.0f}s)"
             print(f"PASS: `{cmd}`: {what}{margin}")

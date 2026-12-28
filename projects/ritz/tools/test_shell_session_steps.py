@@ -102,3 +102,19 @@ def test_a_step_with_its_own_prompt_waits_for_that_prompt():
         True,
     )
     assert seen == [b"$ "]
+
+
+@pytest.mark.unit
+def test_a_daemons_line_before_the_echo_is_not_the_commands_output():
+    """A daemon can log between the prompt and the typed line, so the echo is
+    then a line of its own. The command's output starts after it, and holds
+    every later line, one that repeats the command included."""
+
+    class Chatty(FakeConsole):
+        def expect(self, marker, timeout):
+            return b"[resolvd] lease servers: 10.0.2.3:53\r\n" + super().expect(marker, timeout)
+
+    seen = []
+    con = Chatty({"cat state": b"mounted\r\ncat state\r\n"})
+    assert ss.play_steps(con, [("cat state", "reads", lambda ls: seen.append(ls) or True)], 180) == (0, True)
+    assert seen == [["mounted", "cat state", ""]]
