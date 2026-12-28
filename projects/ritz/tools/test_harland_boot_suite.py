@@ -272,9 +272,19 @@ def _without(log, i, *instead):
     return [*log[:i], *instead, *log[i + 1:]]
 
 
+def _no_control() -> int:
+    raise AssertionError("the host's control was taken for a speed-up under the limit")
+
+
+def _smp_problems(log):
+    """lx/smp's findings but its speed-up figure, judged with the host's
+    four busy processes at a perfect 250 per mille, should it be taken."""
+    return [f for f in suite_checks.lx_smp(lambda: 250)(log) if not isinstance(f, suite_checks.Figure)]
+
+
 @pytest.mark.unit
 def test_the_lx_checks_refuse_what_an_exit_status_hides():
-    checks = suite_checks.CHECKS
+    checks = {**suite_checks.CHECKS, "lx/smp": _smp_problems}
 
     def problems(check, log, want):
         got = check(log)
@@ -399,6 +409,42 @@ def _a_check_that_skips_leaves_the_test_passed_and_names_the_skip(capsys):
     assert "s/a: skipped the speed-up: one vCPU at a time" in capsys.readouterr().out
 
 
+def _smp_four(work_us: int) -> list[str]:
+    """SMP_LOG with the four-vCPU run taking `work_us`, of the one-vCPU
+    run's 372000: 186000 is 500 per mille."""
+    return _without(SMP_LOG, 15, f"smp: work 4 4 {work_us}")
+
+
+def _the_speed_up_is_a_figure_on_a_pass_and_takes_no_control():
+    """Under the limit the speed-up passes and says what it was, without
+    timing the host."""
+    load = "host load"
+    got = suite_checks.lx_smp(_no_control)(_smp_four(100000))
+    assert len(got) == 1 and isinstance(got[0], suite_checks.Figure), got
+    assert str(got[0]).startswith("the four-worker speed-up: four workers on four vCPUs took 268 per mille "
+                                  "of their time on one, under 500 per mille ("), got
+    assert load in str(got[0])
+
+
+def _over_the_limit_the_speed_up_is_judged_against_the_host(work_us, host, want):
+    """Over the limit the host's four busy processes are timed: under twice
+    their figure the host was too slow to judge, INCONCLUSIVE; at twice or
+    more, a FAIL. At TURNS_LIMIT or over, a FAIL whatever the host, without
+    timing it: one vCPU running all four workers measures 1000."""
+    got = suite_checks.lx_smp(lambda: host if host else _no_control())(_smp_four(work_us))
+    assert len(got) == 1, got
+    kind = {suite_checks.Inconclusive: "INCONCLUSIVE", str: "FAIL"}.get(type(got[0]), type(got[0]).__name__)
+    assert (kind, *[w for w in want[1:] if w not in str(got[0])]) == (want[0],), got
+
+
+def _the_control_is_four_busy_processes_against_one(monkeypatch):
+    """host_four_cpus is the four processes' time per mille of four times
+    one's, as smptest's figure is, the median of its runs."""
+    secs = iter([1.0, 1.8, 1.0, 4.0, 1.0, 1.6])
+    monkeypatch.setattr(suite_checks, "_busy_secs", lambda n: next(secs))
+    assert suite_checks.host_four_cpus() == 450
+
+
 def _the_smp_speed_up_is_skipped_only_where_lx_ran_the_vcpus_here():
     """VMX: four vCPUs that took turns on lx's own thread (drive here, as
     VcpuStart is not there) cannot beat one, so the four-worker speed-up is
@@ -408,10 +454,10 @@ def _the_smp_speed_up_is_skipped_only_where_lx_ran_the_vcpus_here():
     here = _without(slow, 17, "lx: vm exits 900 net 1g drive here")
     skip = suite_checks.Skip("the four-worker speed-up",
                              "lx drove the four vCPUs one at a time (drive here), so four take as long as one")
-    assert suite_checks.CHECKS["lx/smp"](here) == [skip]
-    assert suite_checks.CHECKS["lx/smp"](_without(here, 13)) == ["no line 'smp: shootdown ok'", skip]
+    assert _smp_problems(here) == [skip]
+    assert _smp_problems(_without(here, 13)) == ["no line 'smp: shootdown ok'", skip]
     # The SVM gate: the same times with the vCPUs at once fail.
-    assert "500 per mille" in "; ".join(map(str, suite_checks.CHECKS["lx/smp"](slow)))
+    assert "500 per mille" in "; ".join(map(str, _smp_problems(slow)))
 
 
 def _vcpus_in_turn_on_the_smp_machine_are_a_problem_not_a_skip():
@@ -419,11 +465,33 @@ def _vcpus_in_turn_on_the_smp_machine_are_a_problem_not_a_skip():
     its own, so drive in-turn there means runner placement regressed: a
     problem that names it, whatever the times, never a skip."""
     in_turn = _without(SMP_LOG, 17, "lx: vm exits 900 net 1g drive in-turn")
-    assert suite_checks.CHECKS["lx/smp"](in_turn) == [
+    assert _smp_problems(in_turn) == [
         "lx drove the four vCPUs in turn: the runners had fewer CPUs than the four vCPUs, "
         "on a machine sized to give each its own"]
     slow = _without(in_turn, 15, "smp: work 4 4 372000")
-    assert not any(isinstance(p, suite_checks.Skip) for p in suite_checks.CHECKS["lx/smp"](slow))
+    assert not any(isinstance(p, suite_checks.Skip) for p in _smp_problems(slow))
+
+
+@pytest.mark.unit
+def test_the_smp_speed_up_against_the_limit_and_the_host(monkeypatch):
+    """One row per case; a failure names each row that failed."""
+    turns = ("FAIL", "1000 per mille", "as vCPUs that took turns do")
+    assert_rows(_over_the_limit_the_speed_up_is_judged_against_the_host, [
+        ("GitHub's 616 on a host whose four processes took 450",
+         (229152, 450, ("INCONCLUSIVE", "616 per mille", "took 450, 1.37x that, limit 2x", "too slow"))),
+        ("616 on a host that gave its four processes four CPUs", (229152, 250, ("FAIL", "took 250, 2.46x"))),
+        ("at the limit on a perfect host fails", (186000, 250, ("FAIL", "500 per mille", "2.00x"))),
+        ("just under twice the host is inconclusive", (186000, 251, ("INCONCLUSIVE", "1.99x"))),
+        ("under the turns limit is judged", (315828, 450, ("INCONCLUSIVE", "849 per mille"))),
+        ("the turns limit fails whatever the host", (316200, 0, ("FAIL", "850 per mille", "took turns"))),
+        ("four workers on one vCPU fail whatever the host", (372000, 0, turns)),
+    ])
+    assert_rows(lambda case: case(), [
+        ("the speed-up is a figure on a pass and takes no control",
+         (_the_speed_up_is_a_figure_on_a_pass_and_takes_no_control,)),
+        ("the control is four busy processes against one",
+         (lambda: _the_control_is_four_busy_processes_against_one(monkeypatch),)),
+    ])
 
 
 @pytest.mark.unit
@@ -442,6 +510,8 @@ def test_a_checks_skips_inconclusive_notes_and_judged_loops(capsys):
          (_a_disk_log_without_its_loops_lines_is_a_problem,)),
         ("an inconclusive check leaves the test passed and says so",
          (lambda: _an_inconclusive_check_leaves_the_test_passed_and_says_so(capsys),)),
+        ("a figure leaves the test passed and says what it was",
+         (lambda: _a_figure_leaves_the_test_passed_and_says_what_it_was(capsys),)),
     ])
 
 
@@ -519,6 +589,19 @@ def _an_inconclusive_check_leaves_the_test_passed_and_says_so(capsys):
     assert run.boot.suites[0].tests[0].log == [
         "hi", "[host] INCONCLUSIVE the loop: late 40% with I/O and 30% without"]
     assert "s/a: INCONCLUSIVE the loop: late 40% with I/O and 30% without" in capsys.readouterr().out
+
+
+def _a_figure_leaves_the_test_passed_and_says_what_it_was(capsys):
+    """A Figure, what a passing check measured, fails nothing: the test
+    stays a PASS and the figure is printed and ends the test's log."""
+    log = "SUITE s BOOT secs=1.0\nTEST a START\nhi\nTEST a PASS secs=0.1\nSUITE s DONE\n"
+    figure = suite_checks.Figure("the speed-up", "268 per mille")
+    capsys.readouterr()
+    run = boot_suite.run_suites(lambda w: boot_suite.BootLog(log, "off"), ["s"], {},
+                                checks={"s/a": lambda log: [figure]}, boot_checks={})
+    assert [(r.key, r.verdict, r.ok) for r in run.results] == [("s/a", "PASS", True)]
+    assert run.boot.suites[0].tests[0].log == ["hi", "[host] the speed-up: 268 per mille"]
+    assert "s/a: the speed-up: 268 per mille" in capsys.readouterr().out
 
 
 @pytest.mark.unit

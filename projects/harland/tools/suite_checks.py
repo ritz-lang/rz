@@ -16,6 +16,10 @@ from __future__ import annotations
 
 import os
 import re
+import statistics
+import subprocess
+import sys
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -46,15 +50,34 @@ class Inconclusive:
         return f"INCONCLUSIVE {self.what}: {self.why}"
 
 
+@dataclass(frozen=True)
+class Figure:
+    """A measurement a passing check reports: the host prints it under the
+    test's key and ends the test's log with it, and it fails nothing."""
+    what: str
+    value: str
+
+    def __str__(self) -> str:
+        return f"{self.what}: {self.value}"
+
+
 # A test's log to what the host finds wrong with it, and what it skipped or
 # could not judge.
-Check = Callable[[list[str]], list["str | Skip | Inconclusive"]]
+Check = Callable[[list[str]], list["str | Skip | Inconclusive | Figure"]]
 
 # smptest: four CPU-bound workers on four vCPUs take under this per mille of
 # their time on one. 250 is a perfect quarter and vCPUs that took turns
 # measure 1000. Each vCPU is a QEMU thread, and one of them can run ~1.7x
 # slower than the rest on a loaded or hybrid host.
 SCALE_LIMIT = 500
+# Over SCALE_LIMIT, the guest is judged against the host's control
+# (host_four_cpus): within CONTROL_FACTOR times what four busy host processes
+# took, the limit's own slack over a perfect 250, the host was too slow to
+# judge it. GitHub's runners, four CPUs on two cores, measure 440 to 520 there.
+CONTROL_FACTOR = 2
+# Four workers at or over this per mille fail whatever the host: vCPUs that
+# took turns, as one vCPU running all four does, measure 1000.
+TURNS_LIMIT = 850
 # A worker on four vCPUs does a quarter of the one-vCPU run's work. One that
 # took under a third of its share, 3x for the host's core speeds, was timed by
 # a guest clock running at another rate.
@@ -70,6 +93,41 @@ HERE = "here"
 IN_TURN = "in-turn"
 # The four-vCPU run's report: its `smp: work 4 4`, smptest's last lines, then lx's.
 _FOUR_DRIVE = re.compile(r"^smp: work 4 4 \d+\n(?:smp: .*\n)*lx: vm exits \d+ net \w+ drive (\S+)$", re.M)
+# host_four_cpus: each busy process counts to this, about half a second on
+# one CPU of a runner, and the figure is the median of this many runs.
+_CONTROL_COUNT = 8_000_000
+_CONTROL_RUNS = 3
+# One busy process: sleeps until the start time in argv[1], counts to argv[2],
+# prints how long the count took.
+_BUSY = """import sys, time
+time.sleep(max(0.0, float(sys.argv[1]) - time.time()))
+t = time.perf_counter()
+n = 0
+for i in range(int(sys.argv[2])):
+    n += i
+print(time.perf_counter() - t)
+"""
+
+
+def _busy_secs(processes: int) -> float:
+    """The longest any of `processes` busy processes, started together, took."""
+    start = repr(time.time() + 0.3)
+    procs = [subprocess.Popen([sys.executable, "-I", "-c", _BUSY, start, str(_CONTROL_COUNT)],
+                              stdout=subprocess.PIPE, text=True) for _ in range(processes)]
+    return max(float(p.communicate()[0]) for p in procs)
+
+
+def host_four_cpus() -> int:
+    """What four busy processes beside each other on this host take, per
+    mille of their time one after another, as smptest's figure is: 250 is
+    four CPUs of their own, 1000 is one. The median of _CONTROL_RUNS runs."""
+    runs = []
+    for _ in range(_CONTROL_RUNS):
+        alone = _busy_secs(1)
+        runs.append(round(_busy_secs(4) * 1000 / (4 * alone)))
+    return int(statistics.median(runs))
+
+
 # VM exits of `smptest idle`, all vCPUs together. A vCPU asleep makes none, so
 # the count is the test's own calls and IPIs, ~950 whatever the host's load;
 # one vCPU kept awake by an IPI it never takes makes over ten thousand.
@@ -146,8 +204,14 @@ def _skips_never_run(log: Sequence[str]) -> list[str]:
     return [f"{name!r} skipped for its uid and never run as root" for name in skipped if name not in ran]
 
 
-def _lx_smp(log: list[str]) -> list[str | Skip]:
-    problems = absent(log, [*_LX_BAD, "enosys ", "smp: FAIL"])
+def lx_smp(control: Callable[[], int]) -> Check:
+    """lx/smp's check, with `control` the host's figure for four busy
+    processes (host_four_cpus), taken only to judge a speed-up over the limit."""
+    return lambda log: _lx_smp(log, control)
+
+
+def _lx_smp(log: list[str], control: Callable[[], int]) -> list[str | Skip | Inconclusive | Figure]:
+    problems: list[str | Skip | Inconclusive | Figure] = absent(log, [*_LX_BAD, "enosys ", "smp: FAIL"])
     problems += in_order(log, [r"smp: spread .*"]) + in_order(log, [r"smp: futex 10000 \d+ \d+.*"])
     problems += in_order(log, [r"smp: shootdown ok"]) + in_order(log, [r"smp: done"])
     problems += in_order(log, [r"smp: slice 100"])
@@ -156,7 +220,7 @@ def _lx_smp(log: list[str]) -> list[str | Skip]:
         cpus = m[1].split()
         if len(cpus) != 4 or len(set(cpus)) != 4:
             problems.append(f"the workers did not run on four vCPUs: {m[1]}")
-    problems += _smp_idle(text) + _smp_times(text)
+    problems += _smp_idle(text) + _smp_times(text, control)
     problems += in_order(log, [r"l4: host call us \d+", r"smpinit: stall ok"])
     if [text.count(line) for line in ("smp: done", "smpinit: lx exited 0")] != [4, 4]:
         problems.append("smptest did not finish, or lx did not exit 0, in all four runs")
@@ -174,11 +238,11 @@ def _smp_idle(text: str) -> list[str]:
     return []
 
 
-def _smp_times(text: str) -> list[str | Skip]:
+def _smp_times(text: str, control: Callable[[], int]) -> list[str | Skip | Inconclusive | Figure]:
     """What is wrong with the workers' times, on one vCPU and then on four:
     each run's `smp: workers` lines come before its `smp: work`, and the
     four-vCPU run ends with lx's report of how it drove them: at-once is
-    held to the speed-up limit, here (VMX) skips it, in-turn is a problem."""
+    judged by _speed_up, here (VMX) skips it, in-turn is a problem."""
     total: dict[int, int] = {}          # vCPUs: the four workers' time, us
     fastest: dict[int, int] = {}        # vCPUs: the least time one took, ms
     each: list[int] = []
@@ -205,10 +269,27 @@ def _smp_times(text: str) -> list[str | Skip]:
                 "on a machine sized to give each its own"]
     if drive[1] != AT_ONCE:
         return [f"lx drove the four vCPUs by a drive the check does not know: drive {drive[1]!r}"]
-    if total[4] * 1000 >= SCALE_LIMIT * total[1]:
-        return [f"four workers on four vCPUs took {total[4] * 1000 // total[1]} per mille of their time "
-                f"on one; the limit is {SCALE_LIMIT} per mille (host load {os.getloadavg()[0]:.1f})"]
-    return []
+    return [_speed_up(total[4] * 1000 // total[1], control)]
+
+
+def _speed_up(guest: int, control: Callable[[], int]) -> str | Inconclusive | Figure:
+    """The four-worker speed-up, `guest` per mille: under SCALE_LIMIT a
+    figure; at TURNS_LIMIT or over a problem; between them judged against
+    `control`, the host's four busy processes timed now, and INCONCLUSIVE
+    when within CONTROL_FACTOR of it."""
+    took = f"four workers on four vCPUs took {guest} per mille of their time on one"
+    load = f"host load {os.getloadavg()[0]:.1f}"
+    if guest < SCALE_LIMIT:
+        return Figure("the four-worker speed-up", f"{took}, under {SCALE_LIMIT} per mille ({load})")
+    if guest >= TURNS_LIMIT:
+        return (f"{took}, as vCPUs that took turns do; the limit is {SCALE_LIMIT} per mille "
+                f"and {TURNS_LIMIT} whatever the host ({load})")
+    host = control()
+    against = (f"{took}, over {SCALE_LIMIT}; four busy processes on the host took {host}, "
+               f"{guest / host:.2f}x that, limit {CONTROL_FACTOR}x ({load})")
+    if guest < CONTROL_FACTOR * host:
+        return Inconclusive("the four-worker speed-up", f"{against}, so the host was too slow to judge it")
+    return against
 
 
 # Kernel lines no passing boot prints: a program built for another syscall
@@ -303,7 +384,7 @@ CHECKS: dict[str, Check] = {
         r"island: relative link refused", r"island-bound", r"island: bind written",
         r"island: guest done", r"island: host sees the bind's write", r"island: all done"],
         bad=["island: FAIL", "island-secret"]),
-    "lx/smp": _lx_smp,
+    "lx/smp": lx_smp(host_four_cpus),
     "lx/hosted": lambda log: absent(log, _LX_BAD) + lx_hosted.gate_problems("\n".join(log)),
     "lx-alpine/python": _lx([r"l5-busybox", r"l5: busybox ok", r"1",
                              r"l5-mmap eacces keep", r"l5: python ok"]),
