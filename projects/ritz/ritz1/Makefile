@@ -354,10 +354,11 @@ endif
 # A build is named by the seed that produced it.  Its mtime moves only when
 # the mode or the seed key changes, so switching `SEED=ritz0` <=> a key
 # rebuilds; an identical seed does not, and the incremental build stays
-# incremental.
+# incremental.  A ritz0 build is `ritz0` whichever word chose it: `SEED=ritz0`,
+# or `auto` with nothing published.
 SEED_STAMP = $(BUILD_DIR)/seed.stamp
 $(SEED_STAMP): FORCE | $(BUILD_DIR)
-	@printf '%s %s\n' '$(SEED_MODE)' '$(SEED)' > $@.tmp; \
+	@printf '%s\n' '$(if $(filter seed,$(SEED_MODE)),seed $(SEED),ritz0)' > $@.tmp; \
 	  cmp -s $@.tmp $@ 2>/dev/null || mv $@.tmp $@; \
 	  rm -f $@.tmp
 	@$(if $(SEED_PINNED),:,rm -rf $(SEED_PIN_DIR))

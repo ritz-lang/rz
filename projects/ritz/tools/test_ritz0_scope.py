@@ -25,6 +25,9 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "indium" / "tools"))
+
+import indium_build
 import ritz0_scope
 from case_table import assert_rows
 
@@ -929,7 +932,16 @@ def test_the_real_tree_closes_the_boot_seed_over_its_libraries():
     for pkg in ("harland", "indium", "rzsh", "buddhafinger", "prism", "rperf",
                 "ritz-lsp", "goliath", "cryptosec", "angelo", "imaging", "squeeze", "http"):
         assert pkg in named, sorted(named)
-    assert not named & {"valet", "tome"}, sorted(named)
+    assert not named & {"nexus", "tome"}, sorted(named)
+
+    # A boot runs what the image ships, and builds and tests the native set
+    # on Harland: a change to any of them reaches the boots.
+    shipped = {p.name.split("/")[0] for p in indium_build.make_plan(repo).packages}
+    native = {line.split()[0].split("/")[1]
+              for line in (repo / "projects/indium/rz_test_native.list").read_text().splitlines()
+              if line.strip() and not line.startswith("#")}
+    missing = (shipped | native) - named - {"ritz"}
+    assert not missing, f"add to ritz0_scope.BOOT_SEED: {sorted(missing)}"
 
 
 # --------------------------------------------------------------------------

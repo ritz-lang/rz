@@ -251,6 +251,20 @@ def test_ritz0_change_rebuilds_every_module(tree: Path) -> None:
     assert _make(tree) == []
 
 
+@pytest.mark.integration
+def test_a_ritz0_build_is_current_however_ritz0_was_chosen(tree: Path) -> None:
+    # The toolchain job builds with SEED=ritz0 when nothing is published, and
+    # the jobs it hands the build to run make with the default, `auto`, which
+    # finds nothing either.  The seed stamp named the word and not the
+    # compiler, so those jobs rebuilt what they were handed.
+    log = tree / "compiled.log"
+    log.unlink(missing_ok=True)
+    for extra in (("SEED=ritz0",), ("SEED=auto",), ("SEED=ritz0",)):
+        proc = _make_proc(tree, *extra)
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert not log.exists(), (extra, log.read_text().split())
+
+
 def _seeded_make(tree: Path, *extra: str) -> subprocess.CompletedProcess:
     """`make -C ritz1 <extra>` with the fakes and FAKE_SEED as the compiler
     seed-compiler.sh resolves any key to (its RZ_SEED_COMPILER source)."""

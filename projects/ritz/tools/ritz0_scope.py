@@ -337,7 +337,20 @@ REGRESSION = Step(
 # the packages they boot, so the source scan above cannot see them.
 # `lists_packages` False: a boot step does not list every package's directory,
 # so a file added or deleted in a package it never builds cannot reach it.
-BOOT_SEED = ("harland", "indium", "rzsh", "buddhafinger", "prism", "ritz-lsp", "rperf")
+#
+# BOOT_SEED is the OS itself, every package whose programs the image ships
+# (Harland's rz, ld and the apps run in the boots), and every package of
+# projects/indium/rz_test_native.list, built and tested on Harland by one boot
+# step.  test_ritz0_scope.py checks it against the image's plan and that list.
+BOOT_SEED = (
+    "harland", "indium", "rzsh", "buddhafinger", "prism", "ritz-lsp", "rperf",
+    # the image's other programs
+    "adele", "authd", "calc", "coreutils", "dash", "deckard", "dns", "doom",
+    "grab", "hexdump", "imgview", "jamz", "ls", "lx", "panic-panda", "razm",
+    "richtext", "rld", "rllvm", "rythoz", "rz", "sage", "ssh", "steven",
+    "tempest", "valet", "vidz", "vulkan-samples", "wx",
+    # the native set's libraries
+    "audio", "fakelan", "iris-preview", "lexis", "media")
 BOOT_READS = ("projects/ritz/ritzlib/", "projects/ritz/ritz0/",
               "projects/ritz/ritz1/", "projects/ritz/grammars/",
               "projects/ritz/runtime/",
