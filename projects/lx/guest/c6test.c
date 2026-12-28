@@ -36,6 +36,7 @@ typedef unsigned int u32;
 #define SYS_exit 60
 #define SYS_kill 62
 #define SYS_readlink 89
+#define SYS_chdir 80
 #define SYS_fcntl 72
 #define SYS_pipe 22
 #define SYS_ioctl 16
@@ -74,6 +75,7 @@ typedef unsigned int u32;
 #define SYS_pwritev2 328
 #define SYS_io_setup 206
 #define SYS_pidfd_open 434
+#define SYS_rseq 334
 #define SYS_shmget 29
 #define SYS_shmat 30
 #define SYS_shmctl 31
@@ -106,6 +108,10 @@ typedef unsigned int u32;
 #define ENOTDIR 20
 #define ELOOP 40
 #define EOPNOTSUPP 95
+#define E2BIG 7
+#define ERANGE 34
+#define ENODATA 61
+#define EBADF 9
 #define SYS_rename 82
 #define SYS_unlink 87
 #define SYS_msync 26
@@ -159,6 +165,7 @@ static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
 #define sys2(n, a, b) sys6(n, (i64)(a), (i64)(b), 0, 0, 0, 0)
 #define sys3(n, a, b, c) sys6(n, (i64)(a), (i64)(b), (i64)(c), 0, 0, 0)
 #define sys4(n, a, b, c, d) sys6(n, (i64)(a), (i64)(b), (i64)(c), (i64)(d), 0, 0)
+#define sys5(n, a, b, c, d, e) sys6(n, (i64)(a), (i64)(b), (i64)(c), (i64)(d), (i64)(e), 0)
 
 static int checks;
 static int passed;
@@ -890,6 +897,34 @@ static void test_paths(void) {
     sys1(SYS_unlink, dirlink);
 }
 
+/* One file has one inode number however it is named: GNU cp stats the
+   source, opens it, fstats the descriptor and refuses when they differ. */
+static void test_link_inodes(void) {
+    const char *file = "/tmp/c6-ino";
+    const char *link = "/tmp/c6-ino-link";
+    const char *dirlink = "/tmp/c6-ino-dir";
+    u64 by_name[18], by_link[18], by_fd[18], through_dir[18];
+    i64 fd = sys3(SYS_open, file, 0101, 0644);
+    check("make a file to link", fd >= 0, fd);
+    sys1(SYS_close, fd);
+    i64 r = sys2(SYS_symlink, "c6-ino", link);
+    check("a relative link to it", r == 0, r);
+    r = sys2(SYS_symlink, "/tmp", dirlink);
+    check("a link to its directory", r == 0, r);
+    sys2(SYS_stat, file, by_name);
+    r = sys2(SYS_stat, link, by_link);
+    check("stat through a link is the file's inode", r == 0 && by_link[1] == by_name[1], (i64)by_link[1]);
+    fd = sys3(SYS_open, link, 0, 0);
+    r = sys2(SYS_fstat, fd, by_fd);
+    check("fstat of what a link opened is stat's inode", r == 0 && by_fd[1] == by_link[1], (i64)by_fd[1]);
+    sys1(SYS_close, fd);
+    r = sys2(SYS_stat, "/tmp/c6-ino-dir/c6-ino", through_dir);
+    check("a link in a directory gives the same inode", r == 0 && through_dir[1] == by_name[1], (i64)through_dir[1]);
+    sys1(SYS_unlink, link);
+    sys1(SYS_unlink, dirlink);
+    sys1(SYS_unlink, file);
+}
+
 static void test_limits(void) {
     u64 lim[2] = {0, 0};
     i64 r = sys2(SYS_getrlimit, 7, lim);
@@ -995,6 +1030,10 @@ static void test_startup(void) {
     check("io_setup probe answers", r == -ENOSYS || r == 0, r);
     r = sys2(SYS_pidfd_open, sys0(SYS_getpid), 0);
     check("pidfd_open probe answers", r == -ENOSYS || r >= 0, r);
+    /* As glibc registers each thread: a 32-byte area and its signature. */
+    static u64 rseq_area[4] __attribute__((aligned(32)));
+    r = sys4(SYS_rseq, (i64)rseq_area, 32, 0, 0x53053053);
+    check("rseq probe answers", r == -ENOSYS || r == 0, r);
 
     struct ksigaction act = {(u64)on_usr2, SA_RESTORER, (u64)c6_restore, 0};
     r = sys4(SYS_rt_sigaction, 12, &act, 0, 8);
@@ -1049,6 +1088,261 @@ static int status_of(i64 child) {
     int status = 0;
     sys4(SYS_wait4, child, &status, 0, 0);
     return status;
+}
+
+/* lx keeps no extended attributes, so each call answers as Linux 7.0 does
+   on ramfs, which has none. Bad pointers, names, flags, paths and fds come
+   first, in Linux's order; then a list is empty, get/set/remove are
+   EOPNOTSUPP, and the namespace rules of xattr_permission() hold. */
+#define SYS_setxattr 188
+#define SYS_lsetxattr 189
+#define SYS_fsetxattr 190
+#define SYS_getxattr 191
+#define SYS_lgetxattr 192
+#define SYS_fgetxattr 193
+#define SYS_listxattr 194
+#define SYS_llistxattr 195
+#define SYS_flistxattr 196
+#define SYS_removexattr 197
+#define SYS_lremovexattr 198
+#define SYS_fremovexattr 199
+#define SYS_splice 275
+#define SYS_copy_file_range 326
+
+/* The non-root answers, in a child that drops to nobody: the index of the
+   first wrong one as its exit status, 0 when all are right. `file` is
+   root's, 0644, in root's sticky /tmp; `secret` is root's, 0600. */
+static int xattr_unprivileged(const char *file, const char *secret) {
+    sys1(SYS_setuid, 65534);
+    i64 want[] = {-ENODATA, -EOPNOTSUPP, -EPERM, -EPERM, -EPERM,
+                  -EACCES, -EOPNOTSUPP, -EACCES, -EACCES, -EPERM, -EOPNOTSUPP, 0};
+    i64 got[] = {
+        sys4(SYS_getxattr, file, "trusted.x", buf, 64),
+        sys4(SYS_getxattr, file, "security.x", buf, 64),
+        sys5(SYS_setxattr, file, "trusted.x", "v", 1, 0),
+        sys5(SYS_setxattr, file, "security.x", "v", 1, 0),
+        sys2(SYS_removexattr, file, "security.x"),
+        sys5(SYS_setxattr, file, "user.x", "v", 1, 0),
+        sys4(SYS_getxattr, file, "user.x", buf, 64),
+        sys2(SYS_removexattr, file, "x"),
+        sys4(SYS_getxattr, secret, "user.x", buf, 64),
+        sys5(SYS_setxattr, "/tmp", "user.x", "v", 1, 0),
+        sys4(SYS_getxattr, "/tmp", "user.x", buf, 64),
+        sys3(SYS_listxattr, secret, buf, 64),
+    };
+    for (int i = 0; i < (int)(sizeof want / sizeof want[0]); i++) {
+        if (got[i] != want[i]) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+static void test_xattr(void) {
+    const char *file = "/tmp/c6-xattr";
+    const char *link = "/tmp/c6-xattr-link";
+    const char *dangling = "/tmp/c6-xattr-dangling";
+    const char *secret = "/tmp/c6-xattr-secret";
+    char name256[257];
+    void *bad = (void *)1;
+    for (int i = 0; i < 256; i++) {
+        name256[i] = 'a';
+    }
+    name256[0] = 'u', name256[1] = 's', name256[2] = 'e', name256[3] = 'r', name256[4] = '.';
+    name256[256] = 0;
+    i64 fd = sys3(SYS_open, file, 0102, 0644);
+    check("xattr: make a file", fd >= 0, fd);
+    sys2(SYS_symlink, "c6-xattr", link);
+    sys2(SYS_symlink, "c6-xattr-none", dangling);
+    int fds[2] = {-1, -1};
+    sys1(SYS_pipe, fds);
+    i64 root = sys0(SYS_getuid) == 0;
+
+    i64 r = sys4(SYS_getxattr, file, "user.x", buf, 64);
+    check("getxattr is not supported", r == -EOPNOTSUPP, r);
+    r = sys4(SYS_getxattr, "/tmp", "user.x", 0, 0);
+    check("getxattr of a directory, asking the size", r == -EOPNOTSUPP, r);
+    r = sys4(SYS_getxattr, link, "user.x", buf, 64);
+    check("getxattr follows a link", r == -EOPNOTSUPP, r);
+    r = sys4(SYS_lgetxattr, link, "user.x", buf, 64);
+    check("lgetxattr of a link has no user value", r == -ENODATA, r);
+    r = sys4(SYS_lgetxattr, link, "security.x", buf, 64);
+    check("lgetxattr security of a link", r == -EOPNOTSUPP, r);
+    r = sys4(SYS_fgetxattr, fd, "user.x", buf, 64);
+    check("fgetxattr is not supported", r == -EOPNOTSUPP, r);
+    r = sys4(SYS_fgetxattr, fds[0], "user.x", buf, 64);
+    check("fgetxattr of a pipe has no user value", r == -ENODATA, r);
+    r = sys4(SYS_getxattr, file, "user.x", bad, 64);
+    check("getxattr never writes the value", r == -EOPNOTSUPP, r);
+    r = sys4(SYS_getxattr, "/tmp/c6-xattr-none", "user.x", buf, 64);
+    check("getxattr of a missing file", r == -ENOENT, r);
+    r = sys4(SYS_getxattr, dangling, "user.x", buf, 64);
+    check("getxattr through a dangling link", r == -ENOENT, r);
+    r = sys4(SYS_lgetxattr, dangling, "user.x", buf, 64);
+    check("lgetxattr of a dangling link", r == -ENODATA, r);
+    r = sys4(SYS_getxattr, "/tmp/c6-xattr/below", "user.x", buf, 64);
+    check("getxattr below a file", r == -ENOTDIR, r);
+    r = sys4(SYS_getxattr, "", "user.x", buf, 64);
+    check("getxattr of an empty path", r == -ENOENT, r);
+    r = sys4(SYS_getxattr, bad, "user.x", buf, 64);
+    check("getxattr of a bad path", r == -EFAULT, r);
+    r = sys4(SYS_getxattr, "/tmp/c6-xattr-none", bad, buf, 64);
+    check("a bad name comes before a missing file", r == -EFAULT, r);
+    r = sys4(SYS_getxattr, "/tmp/c6-xattr-none", "", buf, 64);
+    check("an empty name comes before a missing file", r == -ERANGE, r);
+    r = sys4(SYS_getxattr, file, name256, buf, 64);
+    check("a 256-byte name", r == -ERANGE, r);
+    name256[255] = 0;
+    r = sys4(SYS_getxattr, file, name256, buf, 64);
+    check("a 255-byte name", r == -EOPNOTSUPP, r);
+    r = sys4(SYS_fgetxattr, 999, "user.x", buf, 64);
+    check("fgetxattr of a closed fd", r == -EBADF, r);
+    r = sys4(SYS_fgetxattr, 999, bad, buf, 64);
+    check("a bad name comes before a bad fd", r == -EFAULT, r);
+
+    r = sys3(SYS_listxattr, file, buf, 64);
+    check("listxattr is empty", r == 0, r);
+    r = sys3(SYS_listxattr, "/tmp", 0, 0);
+    check("listxattr of a directory, asking the size", r == 0, r);
+    r = sys3(SYS_listxattr, file, bad, 64);
+    check("listxattr never writes the list", r == 0, r);
+    r = sys3(SYS_llistxattr, dangling, buf, 64);
+    check("llistxattr of a dangling link", r == 0, r);
+    r = sys3(SYS_flistxattr, fds[0], buf, 64);
+    check("flistxattr of a pipe", r == 0, r);
+    r = sys3(SYS_listxattr, dangling, buf, 64);
+    check("listxattr through a dangling link", r == -ENOENT, r);
+    r = sys3(SYS_listxattr, bad, buf, 64);
+    check("listxattr of a bad path", r == -EFAULT, r);
+    r = sys3(SYS_flistxattr, 999, buf, 64);
+    check("flistxattr of a closed fd", r == -EBADF, r);
+
+    r = sys5(SYS_setxattr, file, "user.x", "v", 1, 0);
+    check("setxattr is not supported", r == -EOPNOTSUPP, r);
+    r = sys5(SYS_setxattr, file, "user.x", "v", 1, 3);
+    check("setxattr with both flags", r == -EOPNOTSUPP, r);
+    r = sys5(SYS_setxattr, "/tmp/c6-xattr-none", "user.x", "v", 1, 4);
+    check("an unknown flag comes before a missing file", r == -EINVAL, r);
+    r = sys5(SYS_setxattr, "/tmp/c6-xattr-none", "user.x", buf, 65537, 0);
+    check("a value past 64 KiB comes before a missing file", r == -E2BIG, r);
+    r = sys5(SYS_setxattr, "/tmp/c6-xattr-none", "user.x", bad, 8, 0);
+    check("a bad value comes before a missing file", r == -EFAULT, r);
+    r = sys5(SYS_setxattr, file, "user.x", 0, 0, 0);
+    check("setxattr of an empty value", r == -EOPNOTSUPP, r);
+    r = sys5(SYS_setxattr, "/tmp/c6-xattr-none", "user.x", "v", 1, 0);
+    check("setxattr of a missing file", r == -ENOENT, r);
+    r = sys5(SYS_lsetxattr, link, "user.x", "v", 1, 0);
+    check("lsetxattr user of a link", r == -EPERM, r);
+    r = sys5(SYS_fsetxattr, fd, "user.x", "v", 1, 0);
+    check("fsetxattr is not supported", r == -EOPNOTSUPP, r);
+    r = sys5(SYS_fsetxattr, fds[1], "user.x", "v", 1, 0);
+    check("fsetxattr user of a pipe", r == -EPERM, r);
+    r = sys5(SYS_fsetxattr, 999, "user.x", "v", 1, 0);
+    check("fsetxattr of a closed fd", r == -EBADF, r);
+    r = sys5(SYS_setxattr, file, "trusted.x", "v", 1, 0);
+    check("setxattr trusted", r == (root ? -EOPNOTSUPP : -EPERM), r);
+
+    r = sys2(SYS_removexattr, file, "user.x");
+    check("removexattr is not supported", r == -EOPNOTSUPP, r);
+    r = sys2(SYS_removexattr, "/tmp/c6-xattr-none", "user.x");
+    check("removexattr of a missing file", r == -ENOENT, r);
+    r = sys2(SYS_removexattr, file, "");
+    check("removexattr of an empty name", r == -ERANGE, r);
+    r = sys2(SYS_lremovexattr, link, "user.x");
+    check("lremovexattr user of a link", r == -EPERM, r);
+    r = sys2(SYS_fremovexattr, fd, "user.x");
+    check("fremovexattr is not supported", r == -EOPNOTSUPP, r);
+    r = sys2(SYS_fremovexattr, 999, "user.x");
+    check("fremovexattr of a closed fd", r == -EBADF, r);
+
+    if (root) {
+        i64 child = sys0(SYS_fork);
+        if (child == 0) {
+            sys1(SYS_close, sys3(SYS_open, secret, 0102, 0600));
+            sys1(SYS_exit, xattr_unprivileged(file, secret));
+        }
+        int status = status_of(child);
+        check("xattr: nobody's namespaces and permissions", status == 0, status);
+        sys1(SYS_unlink, secret);
+    }
+    sys1(SYS_close, fds[0]);
+    sys1(SYS_close, fds[1]);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, link);
+    sys1(SYS_unlink, dangling);
+    sys1(SYS_unlink, file);
+}
+
+/* splice and copy_file_range are declined: ENOSYS, which their callers
+   (Rust cat, GNU and Rust cp) take as "read and write instead". */
+static void test_declined_copies(void) {
+    const char *file = "/tmp/c6-copy";
+    i64 fd = sys3(SYS_open, file, 0102, 0644);
+    int fds[2] = {-1, -1};
+    sys1(SYS_pipe, fds);
+    i64 r = sys6(SYS_splice, fd, 0, fds[1], 0, 64, 0);
+    check("splice is declined", r == -ENOSYS, r);
+    r = sys6(SYS_copy_file_range, fd, 0, fd, 0, 64, 0);
+    check("copy_file_range is declined", r == -ENOSYS, r);
+    sys1(SYS_close, fds[0]);
+    sys1(SYS_close, fds[1]);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, file);
+}
+
+/* The status of a child that runs `path` as argv and changes to `dir`
+ * first when it is not 0. */
+static int exec_status(const char *dir, const char *path, char **argv) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        char *envp[] = {0};
+        if (dir != 0) {
+            sys1(SYS_chdir, dir);
+        }
+        sys3(SYS_execve, path, argv, envp);
+        sys1(SYS_exit, 9);
+    }
+    return status_of(child);
+}
+
+/* AT_EXECFN is the path execve was given, as given: not argv[0], not the
+ * file /proc/self/exe names, not a script's interpreter. uutils calls
+ * strlen on it unchecked. The child, `c6test execfn-is WANT`, compares. */
+static void test_execfn(void) {
+    char *self_argv[] = {"c6test", "execfn-is", "/proc/self/exe", 0};
+    int status = exec_status(0, "/proc/self/exe", self_argv);
+    check("AT_EXECFN names /proc/self/exe, not the program", status == 0, status);
+
+    char self[128];
+    i64 n = sys3(SYS_readlink, "/proc/self/exe", self, sizeof(self) - 16);
+    check("readlink /proc/self/exe", n > 0, n);
+    if (n <= 0) {
+        return;
+    }
+    static char line[160];
+    u64 at = 0;
+    line[at++] = '#';
+    line[at++] = '!';
+    for (i64 i = 0; i < n; i++) {
+        line[at++] = self[i];
+    }
+    const char *word = " execfn-is\n";
+    for (u64 i = 0; word[i] != 0; i++) {
+        line[at++] = word[i];
+    }
+    const char *script = "/tmp/c6-execfn";
+    i64 fd = sys3(SYS_open, script, 0101, 0755);
+    i64 w = sys3(SYS_write, fd, line, at);
+    sys1(SYS_close, fd);
+    check("write the script", w == (i64)at, w);
+    /* The kernel hands the script its path as given: argv[2] is WANT. */
+    char *abs_argv[] = {(char *)script, 0};
+    status = exec_status(0, script, abs_argv);
+    check("AT_EXECFN names the script, not its interpreter", status == 0, status);
+    char *rel_argv[] = {"c6-execfn", 0};
+    status = exec_status("/tmp", "./c6-execfn", rel_argv);
+    check("AT_EXECFN is the path as given, not made absolute", status == 0, status);
+    sys1(SYS_unlink, script);
 }
 
 /* Fork a child that waits 50 ms, sends SIGUSR1 to its parent, waits
@@ -1138,6 +1432,8 @@ static void test_handlers(void) {
     }
     status = status_of(child);
     check("exec keeps an ignored signal and resets a caught one", status == 0, status);
+
+    test_execfn();
 
     set_handler(10, (u64)on_info, SA_SIGINFO);
     i64 me = sys0(SYS_getpid);
@@ -2746,7 +3042,6 @@ static void test_job_control(void) {
 #define SYS_mlockall 151
 #define SYS_munlockall 152
 #define SYS_mlock2 325
-#define EBADF 9
 #define ENOMEM 12
 #define PAGE 4096
 #define PROT_NONE 0
@@ -3253,6 +3548,9 @@ int main(void) {
     test_dev();
     test_proc();
     test_paths();
+    test_link_inodes();
+    test_xattr();
+    test_declined_copies();
     test_control_buffer();
     test_sockets_sent_to_themselves();
     test_wait_and_priority();
@@ -3276,9 +3574,38 @@ int main(void) {
     return tally();
 }
 
+#define AT_EXECFN 31
+
+/* The value of aux entry `key` after argv and envp at `sp`, 0 if none. */
+static u64 aux_value(u64 *sp, u64 key) {
+    u64 *p = sp + 1 + sp[0] + 1;
+    while (*p != 0) {
+        p++;
+    }
+    for (p++; p[0] != 0; p += 2) {
+        if (p[0] == key) {
+            return p[1];
+        }
+    }
+    return 0;
+}
+
+/* 0 when AT_EXECFN is exactly `want`, 1 when there is none, 2 when it
+ * names something else. */
+static int execfn_is(u64 *sp, const char *want) {
+    const char *name = (const char *)aux_value(sp, AT_EXECFN);
+    if (name == 0) {
+        return 1;
+    }
+    return len(name) == len(want) && has(name, len(name), want) ? 0 : 2;
+}
+
 /* argc, then argv, at the stack pointer the kernel starts with. */
 void start_c(u64 *sp) {
     char **argv = (char **)(sp + 1);
+    if (sp[0] > 2 && has(argv[1], len(argv[1]), "execfn-is")) {
+        sys1(SYS_exit, execfn_is(sp, argv[2]));
+    }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "exec-check")) {
         sys1(SYS_exit, exec_check());
     }

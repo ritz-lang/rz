@@ -1,0 +1,189 @@
+# xattr: lxk's answers to the twelve extended-attribute calls. lx keeps no
+# extended attributes, so each call answers as Linux does on a file system
+# without them (ramfs): a list is empty and get, set and remove are not
+# supported, once the checks Linux makes first have passed, in its order:
+# set's flags, the name, set's value size, the path or descriptor, then
+# xattr_permission()'s namespace and permission rules.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.creds { Creds, Ids, R_OK, Target, W_OK }
+import lib.layout { E2BIG, EACCES, EFAULT, EINVAL, ENODATA, EPERM, ERANGE }
+import lib.linux { StatAccess, stat_access }
+import lib.netcall { EOPNOTSUPP }
+import lib.owners { Owner }
+
+# Linux XATTR_NAME_MAX: a name is 1 to 255 bytes.
+pub const XATTR_NAME_MAX: i64 = 255
+# Linux XATTR_SIZE_MAX: the largest value a set may give.
+pub const XATTR_SIZE_MAX: u64 = 65536
+# XATTR_CREATE | XATTR_REPLACE, the only flags a set takes.
+const XATTR_SET_FLAGS: u64 = 3
+
+# setxattr .. fremovexattr: four operations, three forms of each.
+const FIRST_XATTR_CALL: u64 = 188
+const LAST_XATTR_CALL: u64 = 199
+const XATTR_FORMS: u64 = 3
+
+const MODE_TYPE: u32 = 0xF000
+const MODE_REGULAR: u32 = 0x8000
+const MODE_DIRECTORY: u32 = 0x4000
+const MODE_STICKY: u32 = 0x200
+# The permission, setuid, setgid and sticky bits.
+const MODE_PERMISSION: u32 = 0xFFF
+
+pub enum XattrOp
+    Set
+    Get
+    List
+    Remove
+
+# How a call names its file.
+pub enum XattrForm
+    Path        # follows a final link
+    Link        # the l* form: a final link is the file
+    Fd
+
+# Why an xattr call is refused, each as Linux answers it.
+pub enum XattrError
+    Fault           # a name or value not mapped: EFAULT
+    BadName         # an empty name, or one past XATTR_NAME_MAX: ERANGE
+    BadFlags        # a set flag other than XATTR_CREATE or XATTR_REPLACE: EINVAL
+    TooBig          # a value past XATTR_SIZE_MAX: E2BIG
+    NoValue         # a name the caller may not read here: ENODATA
+    NotPermitted    # a name the caller may not change here: EPERM
+    Denied          # the file's permission bits refuse: EACCES
+    NotSupported    # lx keeps no extended attributes: EOPNOTSUPP
+
+impl XattrError
+    # The Linux errno, negative, as a syscall returns it.
+    pub fn errno(self: XattrError) -> i64
+        match self
+            Fault => EFAULT
+            BadName => ERANGE
+            BadFlags => EINVAL
+            TooBig => E2BIG
+            NoValue => ENODATA
+            NotPermitted => EPERM
+            Denied => EACCES
+            NotSupported => EOPNOTSUPP
+
+pub struct XattrCall
+    op: XattrOp
+    form: XattrForm
+
+impl XattrCall
+    # The xattr call Linux x86-64 numbers `nr`, or None for any other call.
+    pub fn of(nr: u64) -> Option<XattrCall>
+        if not (FIRST_XATTR_CALL <= nr <= LAST_XATTR_CALL)
+            return None
+        let k: u64 = nr - FIRST_XATTR_CALL
+        let op: XattrOp = match k / XATTR_FORMS
+            0 => XattrOp.Set
+            1 => XattrOp.Get
+            2 => XattrOp.List
+            3 => XattrOp.Remove
+            _ => unreachable("twelve calls are four operations")
+        let form: XattrForm = match k % XATTR_FORMS
+            0 => XattrForm.Path
+            1 => XattrForm.Link
+            2 => XattrForm.Fd
+            _ => unreachable("a remainder of three")
+        Some(XattrCall { op: op, form: form })
+
+# The file's type, as far as xattr_permission() cares.
+pub enum XattrSubject
+    Regular
+    Directory
+    Other       # a link, a FIFO, a pipe, a socket, a device
+
+impl XattrSubject
+    # The subject a Linux st_mode describes.
+    pub fn of(mode: u32) -> XattrSubject
+        match mode & MODE_TYPE
+            MODE_REGULAR => XattrSubject.Regular
+            MODE_DIRECTORY => XattrSubject.Directory
+            _ => XattrSubject.Other
+
+# A file as one caller sees it: all an xattr call needs to answer.
+pub struct XattrFile
+    subject: XattrSubject
+    sticky: bool        # S_ISVTX
+    owned: bool         # the caller owns it, or is root (CAP_FOWNER)
+    readable: bool      # the caller may read it
+    writable: bool      # the caller may write it
+    privileged: bool    # the caller has CAP_SYS_ADMIN, which lx gives root
+
+impl XattrFile
+    # The file the Linux stat record `stat` describes, as `creds` sees it,
+    # or None when the record is short.
+    pub fn of(stat: [u8], creds: @Creds) -> Option<XattrFile>
+        let access: StatAccess = match stat_access(stat)
+            Some(a) => a
+            None => return None
+        let subject: XattrSubject = XattrSubject.of(access.mode)
+        let target: Target = match subject
+            Directory => Target.Directory
+            Regular | Other => Target.File
+        let owner = Owner { uid: access.uid, gid: access.gid }
+        let perm: u32 = access.mode & MODE_PERMISSION
+        Some(XattrFile {
+            subject: subject,
+            sticky: (access.mode & MODE_STICKY) != 0,
+            owned: creds.privileged() or creds.euid == access.uid,
+            readable: creds.may_access(owner, perm, target, R_OK, Ids.Effective),
+            writable: creds.may_access(owner, perm, target, W_OK, Ids.Effective),
+            privileged: creds.privileged(),
+        })
+
+    # Linux's answer to `op` on name `name` of this file, once the
+    # arguments are good: a list's length, 0, or why the call is refused.
+    # Changing a security.* name needs privilege; every other refusal
+    # before NotSupported is xattr_permission()'s.
+    pub fn answer(self: @XattrFile, op: XattrOp, name: StrView) -> Result<i64, XattrError>
+        if op == XattrOp.List
+            return Ok(0)
+        self.permit(op, name)?
+        if op != XattrOp.Get and not self.privileged and name.starts_with("security.")
+            return Err(XattrError.NotPermitted)
+        Err(XattrError.NotSupported)
+
+    # Linux xattr_permission(): security.* and system.* are left to the
+    # security module. trusted.* is privileged. user.* belongs to regular
+    # files and directories, and on a sticky directory only its owner
+    # changes one. Then the file's own read or write permission. A name
+    # refused to a reader has no value; refused to a changer, it is EPERM.
+    fn permit(self: @XattrFile, op: XattrOp, name: StrView) -> Result<(), XattrError>
+        if name.starts_with("security.") or name.starts_with("system.")
+            return Ok(())
+        let change: bool = op != XattrOp.Get
+        let hidden: XattrError = if change then XattrError.NotPermitted else XattrError.NoValue
+        if name.starts_with("trusted.") and not self.privileged
+            return Err(hidden)
+        if name.starts_with("user.")
+            if self.subject == XattrSubject.Other
+                return Err(hidden)
+            if self.subject == XattrSubject.Directory and self.sticky and change and not self.owned
+                return Err(XattrError.NotPermitted)
+        let allowed: bool = if change then self.writable else self.readable
+        if allowed then Ok(()) else Err(XattrError.Denied)
+
+# A set's flags: BadFlags for any but XATTR_CREATE and XATTR_REPLACE.
+pub fn check_set_flags(flags: u64) -> Result<(), XattrError>
+    if (flags & XATTR_SET_FLAGS) == flags then Ok(()) else Err(XattrError.BadFlags)
+
+# A name copied from the guest: its length, or why it is refused.
+# `copied` is the guest copy's answer for a buffer of XATTR_NAME_MAX + 1
+# bytes, the name's length or a negative errno: ENAMETOOLONG when the
+# buffer holds no NUL, EFAULT when the name is not mapped.
+pub fn check_name(copied: i64) -> Result<i64, XattrError>
+    if copied < 0
+        return Err(if copied == EFAULT then XattrError.Fault else XattrError.BadName)
+    if copied == 0 or copied > XATTR_NAME_MAX
+        return Err(XattrError.BadName)
+    Ok(copied)
+
+# A set's value size: TooBig past XATTR_SIZE_MAX.
+pub fn check_value_size(size: u64) -> Result<(), XattrError>
+    if size <= XATTR_SIZE_MAX then Ok(()) else Err(XattrError.TooBig)

@@ -65,6 +65,10 @@ DOCKER_STATIC_MEMBER = "docker/docker"
 IMAGE_PATH = "share/linux/alpine-minirootfs.tar.gz"
 
 
+class Gone(SystemExit):
+    """A fetch the mirror answered 404 or 410: the file is not there."""
+
+
 def cache_dir():
     base = os.environ.get("XDG_CACHE_HOME") or os.path.join(os.path.expanduser("~"), ".cache")
     path = os.path.join(base, "ritz", "alpine")
@@ -75,7 +79,8 @@ def cache_dir():
 def fetch(url, dest):
     """`dest`, fetched from `url` unless it is already there. A connection
     that stalls for FETCH_TIMEOUT, or a 5xx, is retried; after FETCH_TRIES
-    tries (or any other error) it exits 1, leaving no partial file."""
+    tries (or any other error) it exits 1, leaving no partial file: by Gone
+    when the mirror says the file is not there."""
     if os.path.exists(dest):
         return dest
     print("fetch", url, file=sys.stderr, flush=True)
@@ -99,14 +104,31 @@ def fetch(url, dest):
             error = e
             with contextlib.suppress(FileNotFoundError):
                 os.remove(part)
+            if isinstance(e, urllib.error.HTTPError) and e.code in (404, 410):
+                raise Gone("fetch %s: %s" % (url, e)) from e
             if isinstance(e, urllib.error.HTTPError) and e.code < 500:
                 break
     raise SystemExit("fetch %s: %s" % (url, error))
 
 
+def index_url(repo):
+    return MIRROR + repo + "/" + ARCH + "/APKINDEX.tar.gz"
+
+
+def index_path(repo):
+    return os.path.join(cache_dir(), "APKINDEX-" + repo + ".tar.gz")
+
+
+def refetch_indexes():
+    """Replace each cached index with the mirror's. Each is fetched beside
+    the cache and renamed over it, so a reader sees the old or the new."""
+    for repo in REPOS:
+        fresh = "%s.%d.fresh" % (index_path(repo), os.getpid())
+        os.replace(fetch(index_url(repo), fresh), index_path(repo))
+
+
 def read_index(repo):
-    path = fetch(MIRROR + repo + "/" + ARCH + "/APKINDEX.tar.gz",
-                 os.path.join(cache_dir(), "APKINDEX-" + repo + ".tar.gz"))
+    path = fetch(index_url(repo), index_path(repo))
     with tarfile.open(path, "r:gz") as tar:
         member = tar.extractfile("APKINDEX")
         if member is None:
@@ -170,11 +192,28 @@ def closure(seeds):
     return want
 
 
-def unpack_packages(dest, seeds):
-    os.makedirs(dest, exist_ok=True)
+def fetch_packages(seeds):
+    """The cached files of `seeds` and their dependencies, as the index
+    names them."""
+    paths = []
     for pkg in closure(seeds):
         name = pkg["P"][0] + "-" + pkg["V"][0] + ".apk"
-        path = fetch(MIRROR + pkg["repo"] + "/" + ARCH + "/" + name, os.path.join(cache_dir(), name))
+        paths.append(fetch(MIRROR + pkg["repo"] + "/" + ARCH + "/" + name, os.path.join(cache_dir(), name)))
+    return paths
+
+
+def unpack_packages(dest, seeds):
+    """Unpack `seeds` and their dependencies into `dest`. The cached index
+    of latest-stable goes stale as Alpine moves on: when a package it names
+    is gone, the index is fetched again, once, before anything is unpacked."""
+    os.makedirs(dest, exist_ok=True)
+    try:
+        paths = fetch_packages(seeds)
+    except Gone as gone:
+        print("stale index (%s): fetching it again" % gone, file=sys.stderr, flush=True)
+        refetch_indexes()
+        paths = fetch_packages(seeds)
+    for path in paths:
         with tarfile.open(path, "r:gz") as tar:
             members = [m for m in tar.getmembers() if not m.name.startswith(".")]
             tar.extractall(dest, members=members, filter="tar")

@@ -16,7 +16,7 @@ import ritzlib.harland.stat { Stat }
 import ritzlib.int_ops { checked_add, checked_mul, checked_sub }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.span { Span, span_from_ptr }
+import ritzlib.span { Span, span_from_ptr, span_from_strview }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import boot_abi.portio { interrupt_window }
@@ -136,8 +136,8 @@ import lib.layout {
     LINUX_TIMER_DELETE, LINUX_SIGNALFD4, LINUX_EVENTFD2, LINUX_PRLIMIT64, ENXIO, ENOSPC, EOVERFLOW,
     LINUX_RT_SIGPENDING, LINUX_RT_SIGQUEUEINFO, LINUX_RT_SIGTIMEDWAIT, LINUX_STATFS, LINUX_CREAT,
     LINUX_FTRUNCATE, NATIVE_FTRUNCATE, LINUX_PREAD64, LINUX_PWRITE64, LINUX_READV, LINUX_MREMAP,
-    LINUX_MADVISE, LINUX_RT_SIGSUSPEND, LINUX_IO_SETUP, LINUX_PREADV, LINUX_PWRITEV, LINUX_PREADV2,
-    LINUX_PWRITEV2, LINUX_PIDFD_OPEN, LINUX_IO_URING_SETUP, EINTR, LINUX_GETCWD, LINUX_LSEEK,
+    LINUX_MADVISE, LINUX_RT_SIGSUSPEND, LINUX_PREADV, LINUX_PWRITEV, LINUX_PREADV2,
+    LINUX_PWRITEV2, LINUX_IO_URING_SETUP, declined, EINTR, LINUX_GETCWD, LINUX_LSEEK,
     LINUX_MKDIR, LINUX_MKDIRAT, LINUX_MKNOD, LINUX_MKNODAT,
     LINUX_READLINK, LINUX_READLINKAT, LINUX_SYMLINK, LINUX_SYMLINKAT,
     LINUX_RENAME, LINUX_RENAMEAT, LINUX_SYSINFO, LINUX_UNLINK, LINUX_UNLINKAT, LINUX_CLOCK_GETTIME,
@@ -164,6 +164,10 @@ import lib.layout {
     EXCHANGE_GPA, NATIVE_SHM_NOTIFY, NET_MAP_GPA, NET_STATE_BYTES, NET_STATE_GPA,
     LOG_BYTES,
 }
+import lib.xattr {
+    XATTR_NAME_MAX, XattrCall, XattrError, XattrFile, XattrForm, XattrOp,
+    check_name, check_set_flags, check_value_size,
+}
 import lib.linux {
     class_perm, creation_mode,
     LINUX_STAT_BYTES, SYSINFO_BYTES, UNAME_BYTES, LinkError, StatClass,
@@ -174,8 +178,8 @@ import lib.linux {
     FitError,
 }
 import lib.guestpath {
-    Binds, PathBuf, PathError, GUEST_PATH_CAP, PATH_BUF_CAP, guest_absolute, guest_link_target,
-    host_link_target, host_path, link_destination,
+    Binds, FinalLink, LinkReader, PathBuf, PathError, GUEST_PATH_CAP, PATH_BUF_CAP, guest_absolute,
+    guest_link_target, host_link_target, host_path, link_destination, resolved_path,
 }
 import lib.fcache { FileCache, LineSync }
 import lib.names { FileNames }
@@ -185,7 +189,8 @@ import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
 import lib.readrun { FileRun, RunPiece, RUN_BYTES, run_span }
 import lib.execwords { ExecWords }
 import lib.stack {
-    EXEC_VECTOR_BYTES, StackPlan, plan_exec_stack, write_exec_vector, write_linux_argv, write_linux_stack,
+    EXEC_VECTOR_BYTES, StackPlan, plan_exec_stack, write_exec_vector, write_execfn,
+    write_linux_argv, write_linux_stack,
 }
 import lib.pipebuf { PIPE_CAP, PipeBuf, Xfer, PIPE_BOTH, PIPE_READ, PIPE_WRITE }
 import lib.cow {
@@ -843,13 +848,21 @@ fn cwd_view() -> StrView
 # An empty path is the empty PathBuf. Err is the errno: the copy's, or
 # ENAMETOOLONG.
 fn guest_user_path(va: u64) -> Result<PathBuf, i64>
+    let given: PathBuf = guest_user_text(va)?
+    if given.len == 0
+        return Ok(PathBuf.empty())
+    absolute_from(cwd_view(), given.view())
+
+# The path at user address `va` as the program wrote it, not made absolute.
+# Err is an errno.
+fn guest_user_text(va: u64) -> Result<PathBuf, i64>
     var local: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
     let n: i64 = copy_user_cstr(va, @local)
     if n < 0
         return Err(n)
-    if n == 0
-        return Ok(PathBuf.empty())
-    absolute_from(cwd_view(), bytes_view(@local, n))
+    match PathBuf.from(bytes_view(@local, n))
+        Ok(p) => Ok(p)
+        Err(_) => Err(ENAMETOOLONG)
 
 # `path` against `base`, as guest_absolute; Err is ENAMETOOLONG.
 fn absolute_from(base: StrView, path: StrView) -> Result<PathBuf, i64>
@@ -1806,10 +1819,18 @@ const LINUX_STATX: u64 = 332
 enum StatTarget
     Basic(u64)
     Extended(u64)
+    Held            # g_held_stat, for lxk's own use
+
+# The last record a stat delivered to StatTarget.Held.
+var g_held_stat: [LINUX_STAT_BYTES]u8
 
 fn deliver_stat(target: StatTarget, raw: [u8]) -> i64
     match target
         Basic(va) => copy_to_user_at(va, raw, 0, LINUX_STAT_BYTES)
+        Held =>
+            for i in 0..LINUX_STAT_BYTES
+                g_held_stat[i] = raw[i]
+            0
         Extended(va) =>
             var out: [256]u8
             if not write_statx(raw, @out)
@@ -1842,7 +1863,7 @@ fn owner_of(key: u64) -> Owner
 
 # The key of the file at g_path[0..n]: past a final link when `follow`.
 fn owner_key_at(n: i64, follow: bool) -> u64
-    g_names.inode(if follow then followed_ino(n) else path_ino(@g_path, n))
+    g_names.inode(name_ino(n, if follow then FinalLink.Follow else FinalLink.Keep))
 
 fn same_owner(a: Owner, b: Owner) -> bool
     a.uid == b.uid and a.gid == b.gid
@@ -1884,7 +1905,7 @@ fn parent_dir(n: i64) -> Result<DirInfo, i64>
         return Err(got)
     if st.kind != FileKind.Dir
         return Err(ENOTDIR)
-    let key: u64 = g_names.inode(path_ino(parent.as_bytes(), parent.len))
+    let key: u64 = g_names.inode(ino_of(parent, FinalLink.Follow))
     Ok(DirInfo { owner: owner_of(key), perm: st.perm })
 
 # 0 when the task may add a name to the directory `dir`, else EACCES.
@@ -2097,30 +2118,35 @@ fn synth_stat(node: Node, statbuf: StatTarget) -> i64
         None => pass
     deliver_stat(statbuf, @raw)
 
-# The host stat already checked the path. When it has no inode number,
-# follow final symlinks before deriving one so that stat of the link
-# agrees with stat of its target. lstat keeps the link's own number.
-fn followed_ino(n: i64) -> u64
-    var path: PathBuf = match guest_absolute("/", bytes_view(@g_path, n))
-        Ok(p) => p
-        Err(_) => return path_ino(@g_path, n)
-    for depth in 0..40
-        let host: PathBuf = match host_of_view(path.view())
+# The guest's links, read from the host.
+struct HostLinks
+
+impl LinkReader for HostLinks
+    fn read_link(self: @&HostLinks, guest: StrView) -> Option<PathBuf>
+        let host: PathBuf = match host_of_view(guest)
             Ok(hp) => hp
-            Err(_) => break
+            Err(_) => return None
         var stored: PathBuf = PathBuf.empty()
         let at: i64 = @stored.bytes[0] as i64
         let got: i64 = hypercall(NATIVE_READLINK, @host.bytes[0] as i64, host.len, at, PATH_BUF_CAP)
         if got <= 0 or got > PATH_BUF_CAP
-            break
+            return None
         stored.len = got
-        let target: PathBuf = match guest_link_target(g_root.view(), @g_binds, stored.view())
-            Ok(t) => t
-            Err(_) => break
-        match link_destination(path.view(), target.view())
-            Ok(next) => path = next
-            Err(_) => break
-    path_ino(@path.bytes, path.len)
+        guest_link_target(g_root.view(), @g_binds, stored.view()).ok()
+
+# The host has no inode numbers, so a file's is the hash of its one name,
+# its guest path with the links in it followed: a link in a directory, or a
+# final one under Follow, does not give the file a second number. A path
+# whose resolution does not fit a guest path hashes as given.
+fn ino_of(path: StrView, last: FinalLink) -> u64
+    var links = HostLinks {}
+    match resolved_path(@&links, path, last)
+        Ok(one) => path_ino(@one.bytes, one.len)
+        Err(_) => path_ino(span_from_strview(path), path.len)
+
+# ino_of g_path[0..n].
+fn name_ino(n: i64, last: FinalLink) -> u64
+    ino_of(bytes_view(@g_path, n), last)
 
 # `nr` is NATIVE_STAT, which follows a final link, or NATIVE_LSTAT.
 fn host_stat(nr: i64, n: i64, statbuf: StatTarget) -> i64
@@ -2131,7 +2157,7 @@ fn host_stat(nr: i64, n: i64, statbuf: StatTarget) -> i64
     if got < 0
         return got
     if g_stat.ino == 0
-        g_stat.ino = if nr == NATIVE_STAT then followed_ino(n) else path_ino(@g_path, n)
+        g_stat.ino = name_ino(n, if nr == NATIVE_STAT then FinalLink.Follow else FinalLink.Keep)
     stat_to_user(statbuf, node_at(@host))
 
 fn host_fstat(host: i64, statbuf: StatTarget, path: [u8], path_n: i64) -> i64
@@ -2523,20 +2549,24 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
         None => pass
     install_host_file(got, n, use)
 
-# A descriptor for the host's `file`, opened with `flags` as g_path[0..n].
+# A descriptor for the host's `file`, opened with `flags` as g_path[0..n]
+# and remembered by its one name (ino_of), so that fstat agrees with stat.
 # The file is closed when this fails.
 fn install_host_file(file: i64, n: i64, flags: u64) -> i64
-    match g_fds.install_host(file, bytes_view(@g_path, n), access_of_flags(flags))
-        Ok(fd) =>
-            g_host_refs.hold(file)
-            g_cache.opened(file, g_names.inode(path_ino(@g_path, n)))
-            g_fds.set_cloexec(fd, (flags & O_CLOEXEC) != 0)
-            fd
-        Err(fail) =>
-            let closed: i64 = hypercall(NATIVE_CLOSE, file, 0, 0, 0)
-            if closed < 0
-                return closed
-            fd_errno(fail)
+    let last: FinalLink = if (flags & O_NOFOLLOW) != 0 then FinalLink.Keep else FinalLink.Follow
+    var links = HostLinks {}
+    let failed: i64 = match resolved_path(@&links, bytes_view(@g_path, n), last)
+        Ok(name) =>
+            match g_fds.install_host(file, name.view(), access_of_flags(flags))
+                Ok(fd) =>
+                    g_host_refs.hold(file)
+                    g_cache.opened(file, g_names.inode(path_ino(@name.bytes, name.len)))
+                    g_fds.set_cloexec(fd, (flags & O_CLOEXEC) != 0)
+                    return fd
+                Err(fail) => fd_errno(fail)
+        Err(_) => ENAMETOOLONG
+    let closed: i64 = hypercall(NATIVE_CLOSE, file, 0, 0, 0)
+    if closed < 0 then closed else failed
 
 # Open the node g_path[0..n] stands for, whose file is in g_stat.
 fn open_special(node: NodeFile, n: i64, flags: u64, mode: u64) -> i64
@@ -4381,7 +4411,7 @@ fn host_readlink(n: i64, dest: Span<u8>) -> i64
         return got
     if got > PATH_BUF_CAP
         return EFAULT
-    let ino: u64 = g_names.inode(path_ino(@g_path, n))
+    let ino: u64 = g_names.inode(name_ino(n, FinalLink.Keep))
     if g_names.access(ino).is_none()
         g_names.touch(ino, now_ns(CLOCK_REALTIME))
     stored.len = got
@@ -4634,7 +4664,7 @@ fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
     let last: bool = g_names.links(key) <= 1
     let rc: i64 = hypercall(NATIVE_UNLINK, @host.bytes[0] as i64, host.len, 0, 0)
     if rc == 0
-        g_names.unlink(path_ino(@g_path, n))
+        g_names.unlink(name_ino(n, FinalLink.Keep))
         g_shm.forget(bytes_view(@g_path, n))
         if last
             g_fifos.unlink(key)
@@ -4715,8 +4745,8 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
     let to_host: PathBuf = match host_of(to_n)
         Ok(hp) => hp
         Err(e) => return e
-    let src: u64 = path_ino(@g_dest, kept)
-    let dst: u64 = path_ino(@g_path, to_n)
+    let src: u64 = ino_of(bytes_view(@g_dest, kept), FinalLink.Keep)
+    let dst: u64 = name_ino(to_n, FinalLink.Keep)
     if nr == NATIVE_LINK and not g_names.can_link(src)
         return ENFILE
     let allowed: i64 = may_name(nr, kept, to_n, @to_host)
@@ -4850,7 +4880,10 @@ fn set_times(n: i64, times_va: u64, flags: u64) -> i64
         rc = 0
     if rc == 0
         match stamp
-            Some(ns) => g_names.touch(g_names.inode(path_ino(@g_path, n)), ns)
+            Some(ns) =>
+                let nofollow: bool = (flags & AT_SYMLINK_NOFOLLOW) != 0
+                let last: FinalLink = if nofollow then FinalLink.Keep else FinalLink.Follow
+                g_names.touch(g_names.inode(name_ino(n, last)), ns)
             None => pass
     rc
 
@@ -8629,10 +8662,12 @@ fn fail_exec() -> i64
         kill_task(g_cur, SIGKILL_NUM)
     0
 
-# The new image's initial stack, g_words on it, in the top pages
-# map_stack_top mapped. The stack pointer, or 0 when it does not fit.
-fn write_exec_stack(image: @Image, base: u64) -> u64
-    let plan: StackPlan = match plan_exec_stack(STACK_HI, STACK_HI - EXEC_STACK_LO, @g_words)
+# The new image's initial stack, g_words on it and `given`, the path execve
+# was given, as AT_EXECFN, in the top pages map_stack_top mapped. The stack
+# pointer, or 0 when it does not fit.
+fn write_exec_stack(image: @Image, base: u64, given: @PathBuf) -> u64
+    let room: u64 = STACK_HI - EXEC_STACK_LO
+    let plan: StackPlan = match plan_exec_stack(STACK_HI, room, @g_words, given.view())
         Ok(p) => p
         Err(_) => return 0
     var vector: [EXEC_VECTOR_BYTES]u8 = [0; EXEC_VECTOR_BYTES]
@@ -8646,6 +8681,12 @@ fn write_exec_stack(image: @Image, base: u64) -> u64
     if copy_to_user_at(plan.random, @random, 0, AT_RANDOM_BYTES) != 0
         return 0
     if copy_to_user_at(plan.strings, strings, 0, strings.len) != 0
+        return 0
+    var name: [PATH_BUF_CAP + 1]u8 = [0; PATH_BUF_CAP + 1]
+    match write_execfn(@name, given.view())
+        Ok(_) => pass
+        Err(_) => return 0
+    if copy_to_user_at(plan.execfn, @name, 0, given.len + 1) != 0
         return 0
     if copy_to_user_at(plan.sp, @vector, 0, plan.vector_len) != 0
         return 0
@@ -8739,9 +8780,9 @@ fn image_bytes(image: @Image) -> u64
     bytes
 
 # Replace the running task's memory with `program`, whose file is `exe` and
-# whose layout is `image`. An errno before that point leaves the task as it
-# was; past it a failure kills the task.
-fn commit_image(program: @Program, exe: @PathBuf, image: Image) -> i64
+# whose layout is `image`, exec'd as `given`. An errno before that point
+# leaves the task as it was; past it a failure kills the task.
+fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image) -> i64
     match image.within(USER_LO, IMAGE_HI)
         Ok(_) => pass
         Err(_) => return EINVAL
@@ -8774,7 +8815,7 @@ fn commit_image(program: @Program, exe: @PathBuf, image: Image) -> i64
         None => return fail_exec()
     if not map_stack_top(cr3)
         return fail_exec()
-    let sp: u64 = write_exec_stack(@image, planted.base)
+    let sp: u64 = write_exec_stack(@image, planted.base, given)
     if sp == 0
         return fail_exec()
     close_cloexec()
@@ -8872,13 +8913,16 @@ fn is_directory(n: i64) -> bool
                 Err(_) => false
 
 fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
-    let n: i64 = match guest_user_path(path_va)
+    let given: PathBuf = match guest_user_text(path_va)
+        Ok(p) => p
+        Err(e) => return e
+    if given.len == 0
+        return ENOENT
+    let n: i64 = match absolute_from(cwd_view(), given.view())
         Ok(p) => keep_path(@p)
         Err(e) => e
     if n < 0
         return n
-    if n == 0
-        return ENOENT
     g_words.clear()
     let args_read: i64 = read_exec_strings(argv_va)
     if args_read < 0
@@ -8905,7 +8949,7 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let head: [u8] = program.head()
     match parse_shebang(head[0..line])
         Some(sb) =>
-            let placed: i64 = script_argv(@sb, exe_n)
+            let placed: i64 = script_argv(@sb, given.view())
             if placed < 0
                 return placed
             exe_n = sb.interp.len
@@ -8929,18 +8973,17 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let image: Image = match plan_with(program.head(), program.file_len, bias)
         Ok(parsed) => parsed
         Err(_) => return EINVAL
-    commit_image(@program, @exe, image)
+    commit_image(@program, @exe, @given, image)
 
 # Put the argument words a `#!` script runs with in g_words, as Linux
 # builds them: the interpreter, its argument if the line has one, the
-# script's path (g_path's first `script_n` bytes), then the words after
-# the caller's argv[0]. 0, or an errno. A script must be an absolute
-# interpreter that fits a guest path; one that is itself a script is not
-# followed.
-fn script_argv(sb: @Shebang, script_n: i64) -> i64
+# script's path as execve was given it (relative stays relative, as in
+# AT_EXECFN), then the words after the caller's argv[0]. 0, or an errno.
+# A script must be an absolute interpreter that fits a guest path; one
+# that is itself a script is not followed.
+fn script_argv(sb: @Shebang, script: StrView) -> i64
     if sb.interp.len == 0 or sb.interp.get(0) != '/' or sb.interp.len > GUEST_PATH_CAP
         return ENOEXEC
-    let script: StrView = bytes_view(@g_path, script_n)
     let drop: i64 = if g_words.args() > 0 then 1 else 0
     let placed: bool = match sb.arg
         Some(a) =>
@@ -15954,13 +15997,6 @@ fn caught_on(slot: i64, sig: i64) -> bool
     let handler: u64 = g_tasks[sighand_of(slot)].actions[sig].entry
     handler != 0 and handler != 1
 
-# Calls whose Linux answer, on some kernels, is ENOSYS, and which callers
-# probe for and do without: native AIO (a kernel without CONFIG_AIO),
-# and pidfd_open (before 5.3). lxk gives
-# that answer on purpose, so these are not logged as missing.
-fn declined(nr: u64) -> bool
-    nr == LINUX_IO_SETUP or nr == LINUX_PIDFD_OPEN
-
 const LINUX_SENDFILE: u64 = 40
 
 fn send_chunk(slot: i64, bytes: Span<u8>) -> i64
@@ -16054,6 +16090,57 @@ fn linux_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64
         store_user_u64(offset, (start + done) as u64)
     if moved < 0 then moved else done
 
+# Whether the guest may read `n` bytes at `va`.
+fn user_readable(va: u64, n: u64) -> bool
+    var done: u64 = 0
+    while done < n
+        if va > U64_MAX - done
+            return false
+        let at: u64 = va + done
+        let chunk: u64 = cap_len(at, n - done)
+        if guest_translate(at, chunk).is_none()
+            return false
+        done += chunk
+    true
+
+const XATTR_NAME_BUF: i64 = XATTR_NAME_MAX + 1
+
+# One of the twelve extended-attribute calls, whose answers lib.xattr
+# gives, as the syscall returns it. `target` is the path or descriptor;
+# `name_va` is the list buffer of a list, which is never written.
+# `value_va`, `size` and `flags` are a set's.
+fn linux_xattr(
+    call: XattrCall, target: u64, name_va: u64, value_va: u64, size: u64, flags: u64
+) -> i64
+    if call.op == XattrOp.Set
+        match check_set_flags(flags)
+            Ok(_) => pass
+            Err(e) => return e.errno()
+    var name: [XATTR_NAME_BUF]u8 = [0; XATTR_NAME_BUF]
+    var name_len: i64 = 0
+    if call.op != XattrOp.List
+        match check_name(copy_user_cstr(name_va, @name))
+            Ok(n) => name_len = n
+            Err(e) => return e.errno()
+    if call.op == XattrOp.Set and size > 0
+        match check_value_size(size)
+            Ok(_) => pass
+            Err(e) => return e.errno()
+        if not user_readable(value_va, size)
+            return XattrError.Fault.errno()
+    let held: i64 = match call.form
+        XattrForm.Path => stat_user(NATIVE_STAT, target, StatTarget.Held)
+        XattrForm.Link => stat_user(NATIVE_LSTAT, target, StatTarget.Held)
+        XattrForm.Fd => fstat_fd(target, StatTarget.Held)
+    if held < 0
+        return held
+    let file: XattrFile = match XattrFile.of(@g_held_stat, @g_tasks[g_cur].creds)
+        Some(f) => f
+        None => unreachable("g_held_stat is a whole record")
+    match file.answer(call.op, bytes_view(@name, name_len))
+        Ok(n) => n
+        Err(e) => e.errno()
+
 fn io_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<i64>
     if nr == LINUX_SENDFILE
         return Some(linux_sendfile(a1, a2, a3, a4))
@@ -16079,6 +16166,9 @@ fn io_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<i6
         return Some(linux_sigtimedwait(a1, a2, a3, a4))
     if nr == LINUX_RT_SIGSUSPEND
         return Some(linux_sigsuspend(a1, a2))
+    match XattrCall.of(nr)
+        Some(call) => return Some(linux_xattr(call, a1, a2, a3, a4, a5))
+        None => pass
     if declined(nr)
         return Some(ENOSYS)
     None

@@ -106,27 +106,28 @@ def test_only_whole_lines_are_protocol():
 
 
 @pytest.mark.unit
-def test_judge_passes_a_clean_boot_and_an_expected_failure_but_not_one_that_never_ran():
-    boot = boot_suite.split(SMOKE_LOG.replace("TIMEOUT secs=10.001", "PASS secs=0.100"))
-    results = boot_suite.judge(boot, ["smoke", "core"], {"smoke/fail": "FAIL"})
-    assert [(r.key, r.verdict, r.ok) for r in results] == [
-        ("smoke/pass", "PASS", True), ("smoke/fail", "FAIL", True),
-        ("core/hello", "PASS", True), ("core/stuck", "PASS", True)]
-    boot = boot_suite.split("SUITE smoke BOOT secs=1.000\nSUITE smoke DONE\n")
-    results = boot_suite.judge(boot, ["smoke"], {"smoke/fail": "FAIL"})
-    assert [(r.key, r.verdict, r.ok) for r in results] == [("smoke/fail", "NOT RUN", False)]
+def test_judge_passes_a_clean_boot_and_an_expected_failure_and_fails_the_rest():
+    def judged(log, suites, expected, want):
+        results = boot_suite.judge(boot_suite.split(log), suites, expected)
+        assert [(r.key, r.verdict, r.ok) for r in results] == want
 
-
-@pytest.mark.unit
-def test_judge_fails_a_failure_a_timeout_and_an_unexpected_pass():
-    boot = boot_suite.split(SMOKE_LOG)
-    results = boot_suite.judge(boot, ["smoke", "core"], {})
-    assert {r.key: r.ok for r in results} == {
-        "smoke/pass": True, "smoke/fail": False, "core/hello": True, "core/stuck": False}
-    flipped = boot_suite.split(SMOKE_LOG.replace("TEST fail FAIL", "TEST fail PASS"))
-    (r,) = [r for r in boot_suite.judge(flipped, ["smoke"], {"smoke/fail": "FAIL"})
-            if r.key == "smoke/fail"]
-    assert not r.ok
+    fail = {"smoke/fail": "FAIL"}
+    assert_rows(judged, [
+        ("a clean boot and an expected failure",
+         (SMOKE_LOG.replace("TIMEOUT secs=10.001", "PASS secs=0.100"), ["smoke", "core"], fail,
+          [("smoke/pass", "PASS", True), ("smoke/fail", "FAIL", True),
+           ("core/hello", "PASS", True), ("core/stuck", "PASS", True)])),
+        ("an expected failure that never ran",
+         ("SUITE smoke BOOT secs=1.000\nSUITE smoke DONE\n", ["smoke"], fail,
+          [("smoke/fail", "NOT RUN", False)])),
+        ("a failure and a timeout",
+         (SMOKE_LOG, ["smoke", "core"], {},
+          [("smoke/pass", "PASS", True), ("smoke/fail", "FAIL", False),
+           ("core/hello", "PASS", True), ("core/stuck", "TIMEOUT", False)])),
+        ("an unexpected pass",
+         (SMOKE_LOG.replace("TEST fail FAIL", "TEST fail PASS"), ["smoke"], fail,
+          [("smoke/pass", "PASS", True), ("smoke/fail", "PASS", False)])),
+    ])
 
 
 @pytest.mark.unit
@@ -234,6 +235,17 @@ STALL = ["l4: host call us 41", "l4: ran on", "l4: fed ok", "l4: unstuck ok", "s
 SMP_LOG = SMP_IDLE + SMP_SLICE + SMP_ONE + SMP_FOUR + STALL
 VM_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in suite_checks._VM_TESTS] + [
     "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
+# On VMX the kernel runs only the vm tests both backends have.
+VMX_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in ("vm", "vm-grant", "vm-exit", "vm-rdtscp")] + [
+    "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
+
+
+def _svm(log):
+    return suite_checks.vm_self_tests(log, "svm")
+
+
+def _vmx(log):
+    return suite_checks.vm_self_tests(log, "vmx")
 
 
 def _without(log, i, *instead):
@@ -255,7 +267,17 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
     caps = ["cap: start", "cap: fds 1024 then EMFILE", "cap: tasks 1024 then EAGAIN",
             "cap: memory 762 MiB held", "cap: done", "", "cap: memory refused ENOMEM",
             "cap: memory toucher killed", "cap: done", "", "cap: all done"]
+    release = ["PRETTY_NAME=\"Ubuntu 26.04.1 LTS\"", "ID=ubuntu"]
+    ubuntu = ["bin", "lib64", "ls-exit 0", "total 20", "lrwxrwxrwx 1 0 0 7 Dec 28 06:59 bin -> usr/bin",
+              "ls-la-exit 0", *release, "cat-exit 0", *release, "cp-exit 0", "cat", "ls",
+              "gnuls-exit 0", "ubuntu-complete"]
     assert_rows(problems, [
+        ("ubuntu", (checks["lx-alpine/ubuntu"], ubuntu, "")),
+        ("a rust program that crashed", (checks["lx-alpine/ubuntu"],
+                                         [*ubuntu[:2], "Segmentation fault", "ls-exit 139", *ubuntu[3:]],
+                                         "Segmentation fault")),
+        ("rseq logged", (checks["lx-alpine/ubuntu"], ["enosys 334", *ubuntu], "enosys 334")),
+        ("a refused copy", (checks["lx-alpine/ubuntu"], _without(ubuntu, 11, "cp-exit 1"), "cp-exit 0")),
         ("hello", (checks["lx/hello"], hello, "")),
         ("out of order", (checks["lx/hello"], hello[::-1], "no line 'hello'")),
         ("a kernel that stopped", (checks["lx/hello"],
@@ -305,12 +327,14 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("no host call time", (checks["lx/smp"], _without(SMP_LOG, 19), "host call us")),
         ("island", (checks["lx/island"], island, "")),
         ("a leak", (checks["lx/island"], [*island, "island-secret"], "island-secret")),
-        ("vm", (suite_checks.BOOT_CHECKS["lx"], VM_LOG, "")),
-        ("vm-runner is not vm-runner-stop", (suite_checks.BOOT_CHECKS["lx"],
-                                             _without(VM_LOG, 10), "PASS vm-runner")),
-        ("the owner died", (suite_checks.BOOT_CHECKS["lx"], VM_LOG[:-1], "owner survived")),
-        ("a self-test failed", (suite_checks.BOOT_CHECKS["lx"],
-                                [*VM_LOG, "[boot-test] FAIL heap"], "FAIL heap")),
+        ("vm", (_svm, VM_LOG, "")),
+        ("vm-runner is not vm-runner-stop", (_svm, _without(VM_LOG, 10), "PASS vm-runner")),
+        ("the owner died", (_svm, VM_LOG[:-1], "owner survived")),
+        ("a self-test failed", (_svm, [*VM_LOG, "[boot-test] FAIL heap"], "FAIL heap")),
+        ("svm still runs its own vm tests", (_svm, VMX_LOG, "PASS vm-masked")),
+        ("vmx runs the vm tests both backends have", (_vmx, VMX_LOG, "")),
+        ("vmx still runs vm-rdtscp", (_vmx, _without(VMX_LOG, 3), "PASS vm-rdtscp")),
+        ("the owner died on vmx", (_vmx, VMX_LOG[:-1], "owner survived")),
     ])
     keys = set(boot_suite.manifest_keys())
     assert set(checks) <= keys, "a check of no test"

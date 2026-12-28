@@ -1,24 +1,44 @@
 # An exec's initial stack: the plan below the top, and its vector.
 import ritzlib.endian { endian_read_u64_le }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.execwords { ExecWords, WORDS_BYTES }
-import lib.stack { EXEC_VECTOR_BYTES, StackPlan, plan_exec_stack, write_at_random, write_exec_vector }
+import lib.stack {
+    EXEC_VECTOR_BYTES, StackPlan, plan_exec_stack, write_at_random, write_exec_vector, write_execfn,
+}
 
 const TOP: u64 = 0x20800000
 const ROOM: u64 = 65536
+const AT_EXECFN: u64 = 31
 
 var g_words: ExecWords
 var g_long: [1000]u8
 
 [[test_helper]]
 fn planned(words: @ExecWords) -> StackPlan
-    match plan_exec_stack(TOP, ROOM, words)
+    planned_for(words, "/bin/true")
+
+[[test_helper]]
+fn planned_for(words: @ExecWords, execfn: StrView) -> StackPlan
+    match plan_exec_stack(TOP, ROOM, words, execfn)
         Ok(plan) => plan
         Err(_) =>
             assert false, "the strings fit the room"
-            StackPlan { sp: 0, strings: 0, random: 0, vector_len: 0 }
+            StackPlan { sp: 0, strings: 0, random: 0, execfn: 0, vector_len: 0 }
+
+# The value of aux entry `key` in `vector`, whose aux vector starts at `at`.
+fn aux_value(vector: [u8], at: i64, key: u64) -> Option<u64>
+    var w: i64 = at
+    while w + 16 <= vector.len
+        let k: u64 = endian_read_u64_le(vector, w)
+        if k == key
+            return Some(endian_read_u64_le(vector, w + 8))
+        if k == 0
+            return None
+        w += 16
+    None
 
 [[test]]
 fn test_the_strings_sit_under_the_random_bytes() -> i32
@@ -26,10 +46,11 @@ fn test_the_strings_sit_under_the_random_bytes() -> i32
     assert g_words.push("ls")
     g_words.seal_args()
     assert g_words.push("HOME=/")
-    let plan: StackPlan = planned(@g_words)
+    let plan: StackPlan = planned_for(@g_words, "/bin/ls")
     assert plan.random == TOP - 16
-    assert plan.strings == plan.random - 10, "ls and HOME=/ with their NULs"
-    assert plan.vector_len == 8 * 5 + 224
+    assert plan.execfn == plan.random - 8, "/bin/ls and its NUL"
+    assert plan.strings == plan.execfn - 10, "ls and HOME=/ with their NULs"
+    assert plan.vector_len == 8 * 5 + 240
     assert (plan.sp & 15) == 0, "aligned"
     assert plan.sp + (plan.vector_len as u64) <= plan.strings, "the vector stops under the strings"
     0
@@ -59,6 +80,24 @@ fn test_the_vector_points_at_each_string() -> i32
     assert endian_read_u64_le(@vector, 64) == 0x400040
     assert endian_read_u64_le(@vector, 120) == 7, "AT_BASE"
     assert endian_read_u64_le(@vector, 128) == 0x7f0000
+    0
+
+[[test]]
+fn test_the_aux_vector_names_the_exec_path() -> i32
+    g_words.clear()
+    assert g_words.push("cat")
+    g_words.seal_args()
+    let plan: StackPlan = planned_for(@g_words, "/usr/bin/cat")
+    var vector: [EXEC_VECTOR_BYTES]u8 = [0; EXEC_VECTOR_BYTES]
+    match write_exec_vector(@vector, @plan, 0, 0, 0, 0, 0, @g_words)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the vector fits"
+    match aux_value(@vector, 32, AT_EXECFN)
+        Some(addr) =>
+            assert addr == plan.execfn, "AT_EXECFN points at the planned path"
+        None =>
+            assert false, "uutils reads AT_EXECFN and calls strlen on it unchecked"
     0
 
 [[test]]
@@ -101,12 +140,12 @@ fn test_a_plan_needs_an_argument_room_and_a_page_top() -> i32
     g_words.clear()
     g_words.seal_args()
     assert g_words.push("E=1")
-    assert plan_exec_stack(TOP, ROOM, @g_words).is_err(), "no argument"
+    assert plan_exec_stack(TOP, ROOM, @g_words, "/bin/true").is_err(), "no argument"
     g_words.clear()
     assert g_words.push("ls")
     g_words.seal_args()
-    assert plan_exec_stack(TOP + 8, ROOM, @g_words).is_err(), "a misaligned top"
-    assert plan_exec_stack(TOP, 64, @g_words).is_err(), "a room too small"
+    assert plan_exec_stack(TOP + 8, ROOM, @g_words, "/bin/ls").is_err(), "a misaligned top"
+    assert plan_exec_stack(TOP, 64, @g_words, "/bin/ls").is_err(), "a room too small"
     0
 
 [[test]]
@@ -116,4 +155,18 @@ fn test_the_random_bytes_count_up() -> i32
     assert random[0] == 0 and random[15] == 15
     var short: [8]u8 = [0; 8]
     assert write_at_random(@short).is_err()
+    0
+
+[[test]]
+fn test_the_exec_path_is_written_with_its_nul() -> i32
+    var name: [16]u8 = [0xff; 16]
+    assert write_execfn(@name, "/usr/bin/cat").is_ok()
+    assert name[0] == '/' and name[11] == 't', "the path"
+    assert name[12] == 0, "its NUL"
+    assert name[13] == 0xff, "nothing past the NUL"
+    var exact: [3]u8 = [0xff; 3]
+    assert write_execfn(@exact, "ls").is_ok(), "the path and its NUL fill the buffer"
+    assert exact[2] == 0
+    var short: [2]u8 = [0; 2]
+    assert write_execfn(@short, "ls").is_err(), "no room for the NUL"
     0

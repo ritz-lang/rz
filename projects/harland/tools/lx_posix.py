@@ -12,10 +12,10 @@ from pathlib import Path
 import alpine_tree
 import lx_gate
 
-# The glibc the suite runs on: Debian trixie's, which targets the baseline
-# x86-64 the guest CPU has. The host's may not (Ubuntu 26.04's ld.so uses
-# AVX unconditionally). Build the suite against this release too (see
-# lx_suites.md), or a newer host glibc's symbol versions will not resolve.
+# The glibc the suite runs on: Debian trixie's, pinned so that a result
+# does not move with the host's glibc. Build the suite against this release
+# too (see lx_suites.md), or a newer host glibc's symbol versions will not
+# resolve.
 SNAPSHOT = "https://snapshot.debian.org/archive/debian/"
 GLIBC_DEBS = (
     ("libc6", SNAPSHOT + "20261214T144816Z/pool/main/g/glibc/libc6_2.41-12%2Bdeb13u6_amd64.deb",

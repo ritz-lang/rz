@@ -6,7 +6,9 @@
 #   default   KVM where it works, 2 CPUs, 2 GiB: any suite not named below
 #   lx        TCG on a CPU with SVM and rdrand, 6 CPUs, 2 GiB, and a
 #             storage disk of 100 requests a second: lx's guests on
-#             harland's SVM backend. Suites lx and lx-alpine
+#             harland's SVM backend. Suites lx and lx-alpine. With
+#             LX_BACKEND=vmx: KVM on the host's CPU, so the guests run on
+#             the VMX backend; SKIP without KVM or VMX
 #   prismd    q35 with the desktop's devices (VGA, virtio keyboard and
 #             tablet, HD Audio), 4 CPUs, 2 GiB, and the QMP socket,
 #             sound file and trace suite_drivers.py works by. Suite prismd
@@ -50,7 +52,11 @@ suite_machine_setup() {
     MACHINE_WORDS=""
     case "$MACHINE" in
         lx)
-            accel_tcg "the svm backend: no host CPU here has SVM" "$HARLAND_SVM_CPU,+rdrand"
+            case "${LX_BACKEND:-svm}" in
+                svm) accel_tcg "the svm backend: no host CPU here has SVM" "$HARLAND_SVM_CPU,+rdrand" ;;
+                vmx) accel_vmx ;;
+                *) echo "FAIL: LX_BACKEND is svm or vmx, not '$LX_BACKEND'" >&2; exit 1 ;;
+            esac
             MACHINE_WORDS=vm-test
             ;;
         *) accel_setup ;;
@@ -129,12 +135,14 @@ lx_image() {
     )
 }
 
-# Alpine's packages at /, with what l5init, l6init and l8init feed them.
+# Alpine's packages at /, with what l5init, l6init and l8init feed them,
+# and part of Ubuntu's image at /ubuntu.
 lx_alpine_image() {
     local tree="$1/alpine"
     python3 "$HARLAND_DIR/tools/alpine_tree.py" packages "$tree" \
         busybox musl python3 apk-tools zlib tcc musl-dev >/dev/null \
         && python3 "$HARLAND_DIR/tools/lx_fixtures.py" alpine "$tree" "$LX_GUEST_DIR/hello-musl" \
-        || { echo "FAIL: the Alpine tree" >&2; exit 1; }
-    IMAGE_ARGS+=(--dir "$tree:/")
+        && python3 "$HARLAND_DIR/tools/lx_fixtures.py" ubuntu "$1/ubuntu" \
+        || { echo "FAIL: the Alpine and Ubuntu trees" >&2; exit 1; }
+    IMAGE_ARGS+=(--dir "$tree:/" --dir "$1/ubuntu:/ubuntu")
 }

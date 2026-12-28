@@ -38,8 +38,8 @@ binaries. A diagnostic group only reports that group.
 
 One LTP release has both the syscall programs and the Open POSIX suite. The
 guest runs them on a pinned Debian trixie glibc (`GLIBC_DEBS` in
-`lx_posix.py`), not the host's: a host ld.so may use instructions the guest
-CPU lacks. So build them in that release:
+`lx_posix.py`), not the host's, so that a result does not move with the
+host's glibc. So build them in that release:
 
 ```sh
 docker run --rm -v "$PWD/$tools:/tools:ro" -v "$work:/out" debian:trixie \
@@ -105,7 +105,10 @@ The `lx` suite is one boot: the kernel's vm self-tests, then a static ELF,
 BusyBox, a job-controlled shell, threads, container calls, the caps, an
 island, hosted Ritz tests and one process's threads on four vCPUs at once,
 a result per test
-(`boot_suites.md`). `lx-alpine` runs Alpine's python, apk and tcc the same
-way; no gate runs it, since its packages are fetched. The network test uses three boots on one scratch disk. Its mirror serves signed Alpine
+(`boot_suites.md`). `lx-alpine` runs Alpine's python, apk and tcc, and
+Ubuntu's Rust ls and cat and GNU cp from its image pinned by digest, the
+same way; no gate runs it, since its packages and image are fetched. Both boot on
+the SVM backend under TCG; `LX_BACKEND=vmx` boots them on the VMX backend
+under KVM. The network test uses three boots on one scratch disk. Its mirror serves signed Alpine
 packages. Its local HTTPS fixture serves the C project and probes the guest
 listener. The boot driver uses a pseudo-terminal.
