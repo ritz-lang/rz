@@ -2137,6 +2137,147 @@ static void test_lock_arguments(void) {
     sys1(SYS_unlink, file);
 }
 
+#define LOCK_SH_ 1
+#define LOCK_EX_ 2
+#define LOCK_NB_ 4
+#define LOCK_UN_ 8
+#define SYS_setitimer 38
+#define SIGALRM_ 14
+
+/* A flock belongs to an open file (flock03, flock04): a dup or a forked
+   child holds the parent's lock and may lock again, another open of the
+   file conflicts with it even in the same process, and the lock goes with
+   the last descriptor of the open file. */
+static int flock_open_answers(const char *file) {
+    i64 a = sys3(SYS_open, file, 0102, 0600);
+    i64 d = sys1(SYS_dup, a);
+    i64 b = sys3(SYS_open, file, 02, 0);
+    i64 want[] = {0, 0, -EAGAIN, -EAGAIN, 0, -EAGAIN, 0, -EINVAL, 0};
+    i64 got[9];
+    got[0] = sys2(SYS_flock, a, LOCK_EX_ | LOCK_NB_);
+    got[1] = sys2(SYS_flock, d, LOCK_EX_ | LOCK_NB_);
+    got[2] = sys2(SYS_flock, b, LOCK_EX_ | LOCK_NB_);
+    got[3] = sys2(SYS_flock, b, LOCK_SH_ | LOCK_NB_);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        i64 own = sys3(SYS_open, file, 02, 0);
+        int shares = sys2(SYS_flock, a, LOCK_EX_ | LOCK_NB_) == 0;
+        int refused = sys2(SYS_flock, own, LOCK_EX_ | LOCK_NB_) == -EAGAIN;
+        sys1(SYS_exit, (shares ? 0 : 1) | (refused ? 0 : 2));
+    }
+    got[4] = (status_of(child) >> 8) & 0xff;
+    sys1(SYS_close, a);
+    got[5] = sys2(SYS_flock, b, LOCK_EX_ | LOCK_NB_);
+    sys1(SYS_close, d);
+    got[6] = sys2(SYS_flock, b, LOCK_EX_ | LOCK_NB_);
+    got[7] = sys2(SYS_flock, b, 16);
+    got[8] = sys2(SYS_flock, b, LOCK_UN_);
+    sys1(SYS_close, b);
+    return first_wrong("flock open files", got, want, 9);
+}
+
+static void test_flock_open_files(void) {
+    const char *file = "/tmp/c6-flock";
+    int wrong = flock_open_answers(file);
+    check("flock belongs to the open file", wrong == 0, wrong);
+    sys1(SYS_unlink, file);
+}
+
+struct timeval64 {
+    i64 sec;
+    i64 usec;
+};
+
+struct itimerval64 {
+    struct timeval64 interval;
+    struct timeval64 value;
+};
+
+static volatile int flock_alarms;
+static volatile i64 flock_go_fd;
+
+static void on_flock_alarm(int sig) {
+    (void)sig;
+    flock_alarms++;
+}
+
+/* The handler lets the holder go, so the flock it interrupted is granted
+   once it runs again. */
+static void on_flock_alarm_release(int sig) {
+    (void)sig;
+    flock_alarms++;
+    sys3(SYS_write, flock_go_fd, "g", 1);
+}
+
+/* A child that holds an exclusive flock on `file` through its own open
+   until a byte arrives on go[1]. Its pid, once it holds the lock. */
+static i64 flock_holder(const char *file, int *go) {
+    int ready[2] = {-1, -1};
+    sys1(SYS_pipe, ready);
+    sys1(SYS_pipe, go);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        i64 fd = sys3(SYS_open, file, 02, 0);
+        char ok = sys2(SYS_flock, fd, LOCK_EX_ | LOCK_NB_) == 0 ? 'y' : 'n';
+        sys3(SYS_write, ready[1], &ok, 1);
+        char c;
+        sys3(SYS_read, go[0], &c, 1);
+        sys1(SYS_exit, 0);
+    }
+    char c = 'n';
+    sys3(SYS_read, ready[0], &c, 1);
+    sys1(SYS_close, ready[0]);
+    sys1(SYS_close, ready[1]);
+    return c == 'y' ? child : -1;
+}
+
+/* An alarm after 50ms, once. */
+static void flock_alarm_soon(void) {
+    struct itimerval64 soon = {{0, 0}, {0, 50000}};
+    sys3(SYS_setitimer, 0, &soon, 0);
+}
+
+/* A blocking flock waits for the holder (flock07): a handler without
+   SA_RESTART ends the wait with EINTR; under SA_RESTART the call runs
+   again and is granted once the holder exits. */
+static int flock_wait_answers(const char *file) {
+    i64 fd = sys3(SYS_open, file, 0102, 0600);
+    int go[2] = {-1, -1};
+    i64 want[] = {1, -EINTR, 1, 0, 0, 1, 0};
+    i64 got[7];
+    i64 holder = flock_holder(file, go);
+    got[0] = holder > 0;
+    flock_alarms = 0;
+    set_handler(SIGALRM_, (u64)on_flock_alarm, 0);
+    flock_alarm_soon();
+    got[1] = sys2(SYS_flock, fd, LOCK_EX_);
+    got[2] = flock_alarms;
+    sys3(SYS_write, go[1], "g", 1);
+    got[3] = status_of(holder);
+    sys1(SYS_close, go[0]);
+    sys1(SYS_close, go[1]);
+    holder = flock_holder(file, go);
+    flock_go_fd = go[1];
+    flock_alarms = 0;
+    set_handler(SIGALRM_, (u64)on_flock_alarm_release, SA_RESTART);
+    flock_alarm_soon();
+    got[4] = sys2(SYS_flock, fd, LOCK_EX_);
+    got[5] = flock_alarms;
+    got[6] = status_of(holder);
+    set_default(SIGALRM_);
+    sys1(SYS_close, go[0]);
+    sys1(SYS_close, go[1]);
+    sys1(SYS_close, fd);
+    return first_wrong("flock waits", got, want, 7);
+}
+
+static void test_flock_waits(void) {
+    const char *file = "/tmp/c6-flock-wait";
+    int wrong = flock_wait_answers(file);
+    check("blocking flock waits, and a handler ends or restarts it", wrong == 0, wrong);
+    sys1(SYS_unlink, file);
+}
+
 /* A file no format takes is ENOEXEC, an empty one included; execve
    returns, so nothing is replaced. */
 static void test_exec_no_format(void) {
@@ -4747,6 +4888,8 @@ int main(void) {
     test_path_fds();
     test_iovec_checks();
     test_lock_arguments();
+    test_flock_open_files();
+    test_flock_waits();
     test_exec_no_format();
     test_leases();
     test_fallocate_keep_size();
