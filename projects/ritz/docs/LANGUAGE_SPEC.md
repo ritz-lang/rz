@@ -9522,8 +9522,7 @@ a second `await` of it is a use of a moved value.
 
 **A future dropped before it finishes** drops what it holds, once: the
 locals live at its suspension point, in reverse declaration order, then its
-by-value parameters.  One never polled holds only its parameters.  ritz0
-drops nothing here yet (AGAST #7293).
+by-value parameters.  One never polled holds only its parameters.
 
 ```ritz
 var g_dropped: i64 = 0
@@ -9564,7 +9563,7 @@ A local moved on one path only is dropped on the others, one assigned again
 drops the value it held, and a `?` that leaves from inside a statement drops
 what the statement had not yet handed on (§13.6), as in any fn.  ritz0 leaves
 these undropped, and drops none of them twice: a name declared twice in one
-async fn; a local with a field moved out of it; of the scrutinee of a `match`
+async fn; of the scrutinee of a `match`
 whose arms `await`, the rest of it once the arm taken has moved one of several
 parts it binds; and a local declared in an `if` or a `match` that holds no
 `await` and is an operand of a larger expression.  In an async fn ritz0 may

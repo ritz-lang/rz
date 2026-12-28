@@ -2681,9 +2681,9 @@ fn f(r: (Result<T, i32>, i32)) -> Result<i32, i32>
     def test_element_of_a_temporary_binding(self):
         self.assert_moved(self.body("var x = mk().0\neat(x)\neat(x)"), "x")
 
-    def test_element_of_a_temporary_takes_the_temporary(self):
+    def test_element_of_a_temporary_leaves_the_rest_to_drop(self):
         call = self.fn_f("eat(mk().0)").body.stmts[0].expr.args[0].expr
-        assert getattr(call, "drop_temp", None) is None
+        assert call.drop_temp is not None and call.temp_moved == {"0"}
 
     def test_copy_element_of_a_temporary_leaves_it_a_temporary(self):
         call = self.fn_f("eat_i(mk().1)").body.stmts[0].expr.args[0].expr

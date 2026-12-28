@@ -1228,16 +1228,19 @@ def test_x01_an_imported_async_method_trait_and_generic(tmp_path):
     main_ll, feed_ll = _package(tmp_path)
     main_ir = main_ll.read_text()
     # The importer declares the imported methods' constructors and polls,
-    # which feed's object defines; its own implementer's it defines.
+    # which feed's object defines; its own implementer's it defines.  A
+    # future's drop is each object's own that lays the future out.
     for method in ("Canned_next__", "Canned_skip__"):
-        heads = _heads(main_ir, method)
+        drops = _heads(main_ir, method + r"\w+\$Future_drop")
+        assert len(drops) == 1 and drops[0].startswith("define internal"), drops
+        heads = [h for h in _heads(main_ir, method) if h not in drops]
         assert len(heads) == 2 and all(h.startswith("declare") for h in heads), heads
-        assert len(_heads(feed_ll.read_text(), method)) == 2
+        assert len(_heads(feed_ll.read_text(), method)) == 3
     assert all(h.startswith("define") for h in _heads(main_ir, "Fixed_next__"))
-    # One future per instantiation, each object's own.
+    # One future per instantiation (constructor, poll, drop), each object's own.
     for instance in (r"drain\$Canned", r"drain\$Fixed"):
         heads = _heads(main_ir, instance)
-        assert len(heads) == 2 and all(h.startswith("define internal") for h in heads), heads
+        assert len(heads) == 3 and all(h.startswith("define internal") for h in heads), heads
     assert _link_and_run(tmp_path, [main_ll, feed_ll]) == 0
 
 

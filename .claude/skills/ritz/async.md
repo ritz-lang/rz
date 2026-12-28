@@ -127,8 +127,7 @@ fn main() -> i32
   of the cycle an ordinary fn that awaits the next in place.
 - **Drops run where the block is left**, as in any fn, awaits in between
   included. A future dropped before it finishes drops the locals it holds,
-  then its by-value parameters (§16.5); ritz0 still drops nothing there
-  (AGAST #7293).
+  then its by-value parameters (§16.5).
 - **An awaited value moves like a call's**: `await send(buf)` takes `buf`,
   and what the `await` gives is its taker's, or a temporary dropped once.
 - **Keep the future in a local.** A future has no nameable type, so it can't
