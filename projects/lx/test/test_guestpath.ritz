@@ -3,9 +3,9 @@ import ritzlib.option { Option }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.guestpath {
-    Binds, FinalLink, LinkReader, PathBuf, PathError, BINDS_MAX, GUEST_PATH_CAP, LINKS_MAX,
-    PATH_BUF_CAP, guest_absolute, guest_link_target, host_link_target, host_path,
-    link_destination, resolved_path,
+    Binds, DirSearch, FinalLink, LinkReader, PathBuf, PathError, Walk, BINDS_MAX, GUEST_PATH_CAP,
+    LINKS_MAX, PATH_BUF_CAP, guest_absolute, guest_link_target, host_link_target, host_path,
+    link_destination, resolved_path, walk_path,
 }
 
 const ROOT: StrView = "/home/.linux/alpine"
@@ -343,4 +343,117 @@ fn test_resolved_path_stops_a_loop_after_links_max() -> i32
 fn test_resolved_path_makes_a_relative_path_absolute_first() -> i32
     var links = ubuntu_links()
     assert resolves_to(@&links, "/usr/./lib/../lib/", FinalLink.Follow, "/usr/lib"), "folded"
+    0
+
+# A task's view of a fake tree: the directories it may not search.
+struct FakeDirs
+    refused: [2]StrView
+    asked: i64                  # how many directories it was asked about
+
+impl DirSearch for FakeDirs
+    fn may_search(self: @&FakeDirs, dir: StrView) -> bool
+        self.asked += 1
+        for no in self.refused
+            if no.eq(dir)
+                return false
+        true
+
+fn refusing(a: StrView, b: StrView) -> FakeDirs
+    FakeDirs { refused: [a, b], asked: 0 }
+
+# Ubuntu's links, with /pub/l a link to /secret/file and /pub/d one to
+# /secret/sub.
+fn secret_links() -> FakeLinks
+    FakeLinks {
+        links: [
+            FakeLink { at: "/lib", to: "usr/lib" },
+            FakeLink { at: "/pub/l", to: "/secret/file" },
+            FakeLink { at: "/pub/d", to: "../secret/sub" },
+            FakeLink { at: "/usr/lib/abs", to: "/etc" },
+        ],
+        reads: 0,
+    }
+
+# True when walk_path of `path` stops at a directory it may not search.
+fn walk_refused(links: @&FakeLinks, dirs: @&FakeDirs, path: StrView, last: FinalLink) -> bool
+    match walk_path(links, dirs, path, last)
+        Ok(walk) =>
+            match walk
+                Walk.Reached(_) => false
+                Walk.Unsearchable => true
+                Walk.Looped(_) => false
+        Err(_) => false
+
+# True when walk_path of `path` reaches `want`.
+fn walk_reaches(
+    links: @&FakeLinks, dirs: @&FakeDirs, path: StrView, last: FinalLink, want: StrView
+) -> bool
+    match walk_path(links, dirs, path, last)
+        Ok(walk) =>
+            match walk
+                Walk.Reached(buf) => buf.view().eq(want)
+                Walk.Unsearchable | Walk.Looped => false
+        Err(_) => false
+
+[[test]]
+fn test_walk_path_refuses_a_name_in_a_directory_it_may_not_search() -> i32
+    var links = secret_links()
+    var dirs = refusing("/secret", "/none")
+    assert walk_refused(@&links, @&dirs, "/secret/file", FinalLink.Keep), "a file in it"
+    assert walk_refused(@&links, @&dirs, "/secret/sub/deeper", FinalLink.Follow), "below it"
+    let named: bool = walk_reaches(@&links, @&dirs, "/secret", FinalLink.Follow, "/secret")
+    assert named, "naming it needs only /"
+    assert walk_reaches(@&links, @&dirs, "/pub/x", FinalLink.Keep, "/pub/x"), "elsewhere"
+    0
+
+[[test]]
+fn test_walk_path_refuses_a_root_it_may_not_search() -> i32
+    var links = secret_links()
+    var dirs = refusing("/", "/none")
+    assert walk_refused(@&links, @&dirs, "/file", FinalLink.Keep), "a name in /"
+    assert walk_reaches(@&links, @&dirs, "/", FinalLink.Follow, "/"), "/ itself"
+    0
+
+[[test]]
+fn test_walk_path_refuses_a_final_link_into_it_only_when_followed() -> i32
+    var links = secret_links()
+    var dirs = refusing("/secret", "/none")
+    assert walk_refused(@&links, @&dirs, "/pub/l", FinalLink.Follow), "followed"
+    assert walk_reaches(@&links, @&dirs, "/pub/l", FinalLink.Keep, "/pub/l"), "kept"
+    0
+
+[[test]]
+fn test_walk_path_refuses_a_directory_reached_through_a_link() -> i32
+    var links = secret_links()
+    var dirs = refusing("/secret/sub", "/none")
+    assert walk_refused(@&links, @&dirs, "/pub/d/file", FinalLink.Keep), "a link in a parent"
+    let linked: bool = walk_reaches(@&links, @&dirs, "/pub/d", FinalLink.Follow, "/secret/sub")
+    assert linked, "the link itself"
+    0
+
+[[test]]
+fn test_walk_path_reads_no_link_past_a_refused_directory() -> i32
+    var links = secret_links()
+    var dirs = refusing("/pub", "/none")
+    assert walk_refused(@&links, @&dirs, "/pub/l/x", FinalLink.Follow), "refused at /pub"
+    assert links.reads == 1, "only /pub is read, never /pub/l"
+    0
+
+[[test]]
+fn test_resolved_path_asks_no_permission() -> i32
+    var links = secret_links()
+    assert resolves_to(@&links, "/pub/l", FinalLink.Follow, "/secret/file"), "followed"
+    0
+
+[[test]]
+fn test_walk_path_reports_a_loop_rather_than_walking_past_it() -> i32
+    var links = ubuntu_links()
+    var dirs = refusing("/none", "/none")
+    match walk_path(@&links, @&dirs, "/loop/x", FinalLink.Follow)
+        Ok(walk) =>
+            match walk
+                Walk.Looped(whole) => assert whole.view().eq("/loop/x"), "as it stood"
+                Walk.Reached | Walk.Unsearchable => assert false, "a loop is no path"
+        Err(_) =>
+            assert false, "a loop fits"
     0

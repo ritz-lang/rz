@@ -1275,6 +1275,90 @@ static void test_xattr(void) {
 
 /* splice and copy_file_range are declined: ENOSYS, which their callers
    (Rust cat, GNU and Rust cp) take as "read and write instead". */
+#define SYS_access 21
+#define SYS_lstat 6
+#define SYS_fchdir 81
+#define SYS_faccessat 269
+#define SYS_statfs 137
+#define SYS_rmdir 84
+#define SEARCH_TOP "/tmp/c6-search"
+#define SEARCH_SHUT SEARCH_TOP "/shut"
+
+/* Nobody's answers through SEARCH_SHUT, a directory of root's it may read
+   and write but not search, in a child that drops to nobody: the index of
+   the first wrong one as its exit status, 0 when all are right. `shut_fd`
+   is SEARCH_SHUT, opened by root. A name in it is refused before it is
+   looked up, so a missing one is EACCES too; naming SEARCH_SHUT itself, or
+   a link to it without following the link, needs only its parents. */
+static int search_unprivileged(i64 shut_fd) {
+    sys1(SYS_setuid, 65534);
+    const char *file = SEARCH_SHUT "/file";
+    i64 want[] = {-EACCES, -EACCES, -EACCES, -EACCES, -EACCES, -EACCES, -EACCES, -EACCES,
+                  -EACCES, -EACCES, -EACCES, -EACCES, -EACCES, 0, 0, -EACCES, 0, 0};
+    i64 got[] = {
+        sys2(SYS_access, file, 0),
+        sys4(SYS_faccessat, AT_FDCWD, file, 0, 0),
+        sys2(SYS_stat, file, buf),
+        sys2(SYS_lstat, file, buf),
+        sys3(SYS_open, file, 0, 0),
+        sys3(SYS_open, SEARCH_SHUT "/missing", 0, 0),
+        sys2(SYS_statfs, file, buf),
+        sys2(SYS_truncate, file, 0),
+        sys1(SYS_rmdir, SEARCH_SHUT "/sub"),
+        sys3(SYS_readlink, SEARCH_SHUT "/link", buf, 64),
+        sys1(SYS_chdir, SEARCH_SHUT),
+        sys1(SYS_fchdir, shut_fd),
+        sys2(SYS_stat, SEARCH_TOP "/to-file", buf),
+        sys2(SYS_lstat, SEARCH_TOP "/to-file", buf),
+        sys2(SYS_stat, SEARCH_SHUT, buf),
+        sys2(SYS_access, SEARCH_TOP "/to-shut/file", 0),
+        sys2(SYS_access, SEARCH_TOP, 0),
+        sys1(SYS_chdir, SEARCH_TOP),
+    };
+    for (int i = 0; i < (int)(sizeof want / sizeof want[0]); i++) {
+        if (got[i] != want[i]) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+/* Path lookup needs search (x) permission on every directory on the way,
+   and chdir on the directory itself; root needs none. */
+static void test_search_permission(void) {
+    if (sys0(SYS_getuid) != 0) {
+        return;
+    }
+    sys2(SYS_mkdir, SEARCH_TOP, 0777);
+    sys2(SYS_chmod, SEARCH_TOP, 0777);
+    sys2(SYS_mkdir, SEARCH_SHUT, 0777);
+    sys2(SYS_mkdir, SEARCH_SHUT "/sub", 0777);
+    sys1(SYS_close, sys3(SYS_open, SEARCH_SHUT "/file", 0102, 0666));
+    sys2(SYS_symlink, "file", SEARCH_SHUT "/link");
+    sys2(SYS_symlink, "shut/file", SEARCH_TOP "/to-file");
+    sys2(SYS_symlink, "shut", SEARCH_TOP "/to-shut");
+    i64 r = sys2(SYS_chmod, SEARCH_SHUT, 0666);
+    check("search: a directory nobody may not search", r == 0, r);
+    r = sys2(SYS_stat, SEARCH_SHUT "/file", buf);
+    check("search: root needs no search permission", r == 0, r);
+    i64 shut_fd = sys3(SYS_open, SEARCH_SHUT, 0200000, 0);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, search_unprivileged(shut_fd));
+    }
+    int status = status_of(child);
+    check("search: nobody reaches nothing through an unsearchable directory", status == 0, status);
+    sys1(SYS_close, shut_fd);
+    sys2(SYS_chmod, SEARCH_SHUT, 0777);
+    sys1(SYS_unlink, SEARCH_SHUT "/link");
+    sys1(SYS_unlink, SEARCH_SHUT "/file");
+    sys1(SYS_rmdir, SEARCH_SHUT "/sub");
+    sys1(SYS_rmdir, SEARCH_SHUT);
+    sys1(SYS_unlink, SEARCH_TOP "/to-file");
+    sys1(SYS_unlink, SEARCH_TOP "/to-shut");
+    sys1(SYS_rmdir, SEARCH_TOP);
+}
+
 static void test_declined_copies(void) {
     const char *file = "/tmp/c6-copy";
     i64 fd = sys3(SYS_open, file, 0102, 0644);
@@ -3550,6 +3634,7 @@ int main(void) {
     test_paths();
     test_link_inodes();
     test_xattr();
+    test_search_permission();
     test_declined_copies();
     test_control_buffer();
     test_sockets_sent_to_themselves();

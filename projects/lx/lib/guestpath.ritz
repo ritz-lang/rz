@@ -248,6 +248,26 @@ pub enum FinalLink
 # The most links one path follows, Linux's MAXSYMLINKS.
 pub const LINKS_MAX: i64 = 40
 
+# Whether a task may search a directory: look up the names in it. lxk asks
+# the directory's permission bits; a test's is a table.
+pub trait DirSearch
+    # Whether the walk may look up a name in the directory at the absolute
+    # guest path `dir`, which holds no link.
+    fn may_search(self: @&Self, dir: StrView) -> bool
+
+# Where a walk through a guest path ended.
+pub enum Walk
+    Reached(PathBuf)    # the path, with its links followed as resolved_path follows them
+    Unsearchable        # a directory on the way that the task may not search
+    Looped(PathBuf)     # the path as it stood after LINKS_MAX links, the rest not walked
+
+# A search that every directory allows: the walk of resolved_path.
+struct AnyDir
+
+impl DirSearch for AnyDir
+    fn may_search(self: @&AnyDir, dir: StrView) -> bool
+        true
+
 # `path` made absolute and normalised, with every link in its directories
 # followed, and in its last component too under Follow: the one name of a
 # file however it is reached. A path still holding a link after LINKS_MAX
@@ -255,6 +275,19 @@ pub const LINKS_MAX: i64 = 40
 pub fn resolved_path<R: LinkReader>(
     links: @&R, path: StrView, last: FinalLink
 ) -> Result<PathBuf, PathError>
+    var every = AnyDir {}
+    match walk_path(links, @&every, path, last)?
+        Walk.Reached(whole) => Ok(whole)
+        Walk.Looped(whole) => Ok(whole)
+        Walk.Unsearchable => unreachable("AnyDir searches every directory")
+
+# resolved_path, asking `search` about each directory before a name in it
+# is looked up, the directories a followed link leads through included:
+# Unsearchable at the first it refuses. Naming a directory needs only its
+# parents, so `/` is asked about only for a name in it.
+pub fn walk_path<R: LinkReader, S: DirSearch>(
+    links: @&R, search: @&S, path: StrView, last: FinalLink
+) -> Result<Walk, PathError>
     let keep_last: bool = match last
         Follow => false
         Keep => true
@@ -263,17 +296,20 @@ pub fn resolved_path<R: LinkReader>(
     var start: i64 = 1
     while start < whole.len
         let view: StrView = whole.view()
+        let parent: StrView = if start == 1 then "/" else view.take(start - 1)
+        if not search.may_search(parent)
+            return Ok(Walk.Unsearchable)
         let end: i64 = start + view.skip(start).find_byte('/')
         if end >= whole.len and keep_last
             break
         match links.read_link(view.take(end))
             Some(target) =>
                 if hops >= LINKS_MAX
-                    break
+                    return Ok(Walk.Looped(whole))
                 hops += 1
                 var next: PathBuf = link_destination(view.take(end), target.view())?
                 next.push_str(view.skip(end))?
                 whole = guest_absolute("/", next.view())?
                 start = 1
             None => start = end + 1
-    Ok(whole)
+    Ok(Walk.Reached(whole))
