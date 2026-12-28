@@ -1640,19 +1640,14 @@ static void test_sticky_mkdir(void) {
 #define SYS_chown 92
 #define SYS_setgid 106
 #define FCHMOD_DIR "/tmp/c6-fchmod"
-#define FCHMOD_MOVED "/tmp/c6-fchmod-moved"
+/* open #7312: in Harland's RAM tree (/tmp) a directory fd is known only by
+   its blob id, which a move-and-remake or a create inside it replaces, so
+   fchmod there answers ENOENT. The move half runs on the pool instead:
+   /home is the storage pool in lx/calls' machine. */
+#define FCHMOD_POOL_DIR "/home/c6-fchmod"
+#define FCHMOD_MOVED "/home/c6-fchmod-moved"
 #define FCHMOD_GROUP 12346          /* a group nobody is not in */
 
-/* The index of the first of `n` answers that differs from Linux's, plus
-   one; 0 when all agree. */
-static int fchmod_wrong(const i64 *got, const i64 *want, int n) {
-    for (int i = 0; i < n; i++) {
-        if (got[i] != want[i]) {
-            return i + 1;
-        }
-    }
-    return 0;
-}
 
 /* The set-id, sticky and access bits of the file `fd` has open, or the
    errno. */
@@ -1681,30 +1676,44 @@ static int fchmod_unprivileged(void) {
     got[0] = sys2(SYS_fchmod, fd, 043777);
     got[1] = fd_mode(fd);
     sys1(SYS_close, fd);
-    return fchmod_wrong(got, want, 2);
+    return first_wrong("fchmod by nobody", got, want, 2);
 }
 
 /* fchmod of a directory fd sets the directory's mode, and fstat of the fd
-   shows it (fchmod04). Moved, the directory is still the one the fd
-   changes: a new directory at its old name is left alone. */
+   shows it (fchmod04). */
 static void test_fchmod_dir(void) {
     i64 old = sys1(SYS_umask, 022);
     sys2(SYS_mkdir, FCHMOD_DIR, 0755);
     i64 fd = sys3(SYS_open, FCHMOD_DIR, 0200000, 0);
-    i64 want[] = {0, 01777, 0, 0, 0, 0700, 0755};
-    i64 got[7];
+    i64 want[] = {0, 01777};
+    i64 got[2];
     got[0] = sys2(SYS_fchmod, fd, 01777);
     got[1] = fd_mode(fd);
-    got[2] = sys2(SYS_rename, FCHMOD_DIR, FCHMOD_MOVED);
-    got[3] = sys2(SYS_mkdir, FCHMOD_DIR, 0755);
-    got[4] = sys2(SYS_fchmod, fd, 0700);
-    got[5] = path_mode(FCHMOD_MOVED);
-    got[6] = path_mode(FCHMOD_DIR);
     sys1(SYS_close, fd);
-    int wrong = fchmod_wrong(got, want, 7);
-    check("fchmod of a directory fd: fstat agrees, and a move doesn't redirect it", wrong == 0, wrong);
-    sys1(SYS_rmdir, FCHMOD_MOVED);
+    int wrong = first_wrong("fchmod of a directory fd", got, want, 2);
+    check("fchmod of a directory fd: fstat agrees", wrong == 0, wrong);
     sys1(SYS_rmdir, FCHMOD_DIR);
+    sys1(SYS_umask, old);
+}
+
+/* Moved, a directory is still the one its fd changes: a new directory at
+   its old name is left alone. */
+static void test_fchmod_moved_dir(void) {
+    i64 old = sys1(SYS_umask, 022);
+    sys2(SYS_mkdir, FCHMOD_POOL_DIR, 0755);
+    i64 fd = sys3(SYS_open, FCHMOD_POOL_DIR, 0200000, 0);
+    i64 want[] = {0, 0, 0, 0700, 0755};
+    i64 got[5];
+    got[0] = sys2(SYS_rename, FCHMOD_POOL_DIR, FCHMOD_MOVED);
+    got[1] = sys2(SYS_mkdir, FCHMOD_POOL_DIR, 0755);
+    got[2] = sys2(SYS_fchmod, fd, 0700);
+    got[3] = path_mode(FCHMOD_MOVED);
+    got[4] = path_mode(FCHMOD_POOL_DIR);
+    sys1(SYS_close, fd);
+    int wrong = first_wrong("fchmod of a moved directory fd", got, want, 5);
+    check("fchmod of a moved directory fd: a new dir at its old name is left alone", wrong == 0, wrong);
+    sys1(SYS_rmdir, FCHMOD_MOVED);
+    sys1(SYS_rmdir, FCHMOD_POOL_DIR);
     sys1(SYS_umask, old);
 }
 
@@ -4968,6 +4977,7 @@ int main(void) {
     root_only_rows();
     test_sticky_mkdir();
     test_fchmod_dir();
+    test_fchmod_moved_dir();
     test_file_size_limit();
     test_write_size_limit();
     test_path_fds();
