@@ -225,5 +225,4 @@ def test_a_part_written_on_every_path_reads_and_drops_once(compiler, tmp_path):
 
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_an_unwritten_part_is_refused(compiler, tmp_path):
-    assert_refusals(compiler, tmp_path, REFUSALS | test_read_before_write_rows.refused_rows(),
-                    gaps=test_read_before_write_rows.refused_gaps(compiler))
+    assert_refusals(compiler, tmp_path, REFUSALS | test_read_before_write_rows.refused_rows())

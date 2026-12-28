@@ -1,0 +1,308 @@
+# ritz1/src/async_source.ritz - an async fn as written, kept for Sema's checks
+#
+# view_life judges a fn by its bindings and the paths through it (§13.5,
+# §13.6).  The lowering makes an async fn's locals fields of its future and its
+# body a dispatch loop over states, where neither is left.  So each async fn's
+# body is copied whole before the lowering touches it: the copy is a sync fn of
+# the declared result type, which Module.sources holds, which Sema walks last
+# and which nothing emits.  Each `await` in it becomes what Sema already types:
+#
+#     await g(args)     g(args).__result    g is its future's constructor by then
+#     await fut         fut.__result        a held future
+#     await src(args)   match src(args)     a poll source
+#                           Some(v) => v
+#                           None => unreachable()
+#
+# An await of a unit fn is the call alone.  Which of these an await is,
+# async_await's al_awaited says of the original's await, with the original's
+# locals typed (async_lower's al_prepare); the copy keeps the names as written.
+
+import ritzlib.hashmap
+import ritzlib.option
+
+import ast
+import async_ast       # al_expr, al_ident, al_call, al_numbered
+import async_await     # al_awaited, AwaitKind
+import async_typing    # AsyncLower, AlAsync, AlFn
+import compile_arena   # compile_new
+
+# An await of the original and its copy.
+struct SourceAwait
+    from: *Expr
+    to: *Expr
+    next: *SourceAwait
+
+# An async fn's copy, and its awaits.
+pub struct SourceFn
+    g: *AlAsync
+    copy: *FnDef
+    awaits: *SourceAwait
+    next: *SourceFn
+
+# A copy in progress: what each node of the original became, so a node two
+# parents share (`b` of `a < b < c`, the target of `x += v`) stays shared.
+struct SourceCopy
+    made: HashMapI64
+    awaits: *SourceAwait
+
+impl SourceCopy
+    fn expr(self: @&SourceCopy, e: *Expr) -> *Expr
+        if e == null
+            return e
+        let key: i64 = e as i64
+        match self.made.get(key)
+            Some(done) => return done as *Expr
+            None => pass
+        let c: *Expr = compile_new<Expr>()
+        *c = *e
+        c.next = null
+        self.made.insert(key, c as i64)
+        match e.kind
+            ExprKind.Binary | ExprKind.Index | ExprKind.Range =>
+                c.left = self.expr(e.left)
+                c.right = self.expr(e.right)
+            ExprKind.Unary =>
+                c.operand = self.expr(e.operand)
+            ExprKind.Await =>
+                c.operand = self.expr(e.operand)
+                let pair: *SourceAwait = compile_new<SourceAwait>()
+                pair.from = e
+                pair.to = c
+                pair.next = self.awaits
+                self.awaits = pair
+            ExprKind.Call =>
+                if e.func_name.len == 0
+                    c.left = self.expr(e.left)
+                c.args = self.list(e.args)
+            ExprKind.Method =>
+                c.left = self.expr(e.left)
+                c.args = self.list(e.args)
+            ExprKind.Member | ExprKind.Cast | ExprKind.ArrayFill | ExprKind.Try =>
+                c.left = self.expr(e.left)
+            ExprKind.StructLit =>
+                c.args = self.fields(e.args as *FieldInit) as *Expr
+            ExprKind.Match | ExprKind.If =>
+                c.left = self.expr(e.left)
+                c.args = self.arms(e.args as *MatchArm) as *Expr
+            ExprKind.ArrayLit =>
+                c.args = self.list(e.args)
+            ExprKind.StringLit =>
+                c.interp = self.interp(e.interp)
+            _ => pass
+        c
+
+    fn list(self: @&SourceCopy, e: *Expr) -> *Expr
+        if e == null
+            return e
+        let c: *Expr = self.expr(e)
+        c.next = self.list(e.next)
+        c
+
+    fn fields(self: @&SourceCopy, fi: *FieldInit) -> *FieldInit
+        if fi == null
+            return fi
+        let c: *FieldInit = compile_new<FieldInit>()
+        c.name = fi.name
+        c.value = self.expr(fi.value)
+        c.next = self.fields(fi.next)
+        c
+
+    fn interp(self: @&SourceCopy, ip: *InterpParse) -> *InterpParse
+        if ip == null
+            return ip
+        let c: *InterpParse = compile_new<InterpParse>()
+        c.at = ip.at
+        c.expr = self.expr(ip.expr)
+        c.next = self.interp(ip.next)
+        c
+
+    # An or-pattern's alternatives hold patterns alone, and stay shared.
+    fn arms(self: @&SourceCopy, arm: *MatchArm) -> *MatchArm
+        if arm == null
+            return arm
+        let c: *MatchArm = compile_new<MatchArm>()
+        *c = *arm
+        c.body = self.expr(arm.body)
+        c.body_stmts = self.stmts(arm.body_stmts)
+        c.next = self.arms(arm.next)
+        c
+
+    fn stmts(self: @&SourceCopy, s: *Stmt) -> *Stmt
+        var head: *Stmt = null
+        var last: *Stmt = null
+        var cur: *Stmt = s
+        while cur != null
+            let c: *Stmt = self.stmt(cur)
+            if last == null
+                head = c
+            else
+                last.next = c
+            last = c
+            cur = cur.next
+        head
+
+    fn stmt(self: @&SourceCopy, s: *Stmt) -> *Stmt
+        let c: *Stmt = compile_new<Stmt>()
+        *c = *s
+        c.next = null
+        match s.kind
+            StmtKind.Expr =>
+                c.expr = self.expr(s.expr)
+            StmtKind.Return =>
+                c.return_value = self.expr(s.return_value)
+            StmtKind.VarDecl | StmtKind.TupleDecl =>
+                c.var_init = self.expr(s.var_init)
+            StmtKind.Assign =>
+                c.assign_value = self.expr(s.assign_value)
+                if s.assign_target.len == 0
+                    c.if_cond = self.expr(s.if_cond)
+            StmtKind.If =>
+                c.if_cond = self.expr(s.if_cond)
+                c.if_then = self.stmts(s.if_then)
+                c.if_else = self.stmts(s.if_else)
+            StmtKind.While =>
+                c.while_cond = self.expr(s.while_cond)
+                c.while_body = self.stmts(s.while_body)
+            StmtKind.For =>
+                c.for_start = self.expr(s.for_start)
+                c.for_end = self.expr(s.for_end)
+                c.for_body = self.stmts(s.for_body)
+            StmtKind.Loop | StmtKind.Defer | StmtKind.Unsafe =>
+                c.while_body = self.stmts(s.while_body)
+            StmtKind.IndexAssign | StmtKind.LocalFieldIndexAssign =>
+                c.while_cond = self.expr(s.while_cond)
+                c.assign_value = self.expr(s.assign_value)
+            StmtKind.MemberAssign =>
+                c.if_cond = self.expr(s.if_cond)
+                c.assign_value = self.expr(s.assign_value)
+            StmtKind.MemberIndexAssign =>
+                c.if_cond = self.expr(s.if_cond)
+                c.while_cond = self.expr(s.while_cond)
+                c.assign_value = self.expr(s.assign_value)
+            StmtKind.LocalFieldAssign =>
+                c.assign_value = self.expr(s.assign_value)
+            StmtKind.Assert =>
+                c.if_cond = self.expr(s.if_cond)
+            StmtKind.Match =>
+                c.if_cond = self.expr(s.if_cond)
+                c.if_then = self.arms(s.if_then as *MatchArm) as *Stmt
+            StmtKind.Break | StmtKind.Continue | StmtKind.Stripped => pass
+            StmtKind.Asm | StmtKind.Unset => pass
+        c
+
+# A copy as written of each async fn Sema walks, in source order.
+pub fn source_copies(lower: *AsyncLower) -> *SourceFn
+    var head: *SourceFn = null
+    var last: *SourceFn = null
+    var g: *AlAsync = lower.fns
+    while g != null
+        if g.f.is_local and g.f.body != null and g.f.type_params == null
+            let s: *SourceFn = source_copy(g)
+            if last == null
+                head = s
+            else
+                last.next = s
+            last = s
+        g = g.next
+    head
+
+# The impl block whose methods include `f`; None for a free fn.
+fn source_impl_of(m: *Module, f: *FnDef) -> Option<*ImplBlock>
+    var ib: *ImplBlock = m.impls
+    while ib != null
+        var method: *FnDef = ib.methods
+        while method != null
+            if method == f
+                return Some(ib)
+            method = method.next
+        ib = ib.next
+    None
+
+# The copies, on Module.sources for Sema, each method's with its impl.
+pub fn source_keep(m: *Module, sources: *SourceFn)
+    var last: *FnDef = null
+    var s: *SourceFn = sources
+    while s != null
+        let copy: *FnDef = s.copy
+        match source_impl_of(m, copy.source_of)
+            Some(ib) => copy.source_impl = ib
+            None => pass
+        if last == null
+            m.sources = copy
+        else
+            last.next = copy
+        last = copy
+        s = s.next
+
+# Async fn `g` copied as written, before anything lowers it.  The copy's
+# awaits are rewritten by source_awaits, once `g` is analysed.
+fn source_copy(g: *AlAsync) -> *SourceFn
+    var sc: SourceCopy = SourceCopy { made: hashmap_i64_with_cap(256), awaits: null }
+    let f: *FnDef = g.f
+    let copy: *FnDef = compile_new<FnDef>()
+    *copy = *f
+    copy.next = null
+    copy.is_async = false
+    copy.source_of = f
+    copy.body = sc.stmts(f.body)
+    let s: *SourceFn = compile_new<SourceFn>()
+    s.g = g
+    s.copy = copy
+    s.awaits = sc.awaits
+    s.next = null
+    s
+
+# Each await of `s`'s copy as Sema types it, from what its original awaits.
+pub fn source_awaits(lower: *AsyncLower, s: *SourceFn)
+    var k: i32 = 0
+    var pair: *SourceAwait = s.awaits
+    while pair != null
+        let w: AlAwaited = al_awaited(lower, s.g.a, pair.from.operand)
+        source_await(pair.to, w, k)
+        k += 1
+        pair = pair.next
+
+fn source_await(e: *Expr, w: AlAwaited, k: i32)
+    let op: *Expr = e.operand
+    e.awaited = true
+    match w.kind
+        AwaitKind.Future | AwaitKind.Held =>
+            if w.callee.f.return_type == TypeKind.Void
+                let after: *Expr = e.next
+                *e = *op
+                e.next = after
+                e.awaited = true
+                return
+            e.kind = ExprKind.Member
+            e.left = op
+            e.ident = "__result"
+            e.bracket = e.span
+            e.operand = null
+        AwaitKind.Source =>
+            e.kind = ExprKind.Match
+            e.left = op
+            e.args = source_ready_arms(al_numbered("__ready$", k), e.span) as *Expr
+            e.operand = null
+        AwaitKind.Untyped => pass   # refused by the lowering, which stops first
+
+# `Some(<name>) => <name>`, `None => unreachable()`: a poll source's value,
+# where no Pending can be seen.
+fn source_ready_arms(name: StrView, span: SrcSpan) -> *MatchArm
+    let ready: *MatchArm = compile_new<MatchArm>()
+    ready.pattern_kind = PatKind.Variant
+    ready.pattern_name = "Some"
+    ready.pattern_inner_kind = PatKind.Ident
+    ready.pattern_inner_name = name
+    ready.pattern_inner_span = span
+    ready.pattern_bind_count = 1
+    ready.head_span = span
+    ready.body = al_ident(name, span)
+    ready.body.awaited = true
+    let pending: *MatchArm = compile_new<MatchArm>()
+    pending.pattern_kind = PatKind.Ident
+    pending.pattern_name = "None"
+    pending.pattern_span = span
+    pending.head_span = span
+    pending.body = al_call("unreachable", null, span)
+    ready.next = pending
+    ready

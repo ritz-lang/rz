@@ -43,6 +43,12 @@ _TRAIT = ("trait T\n"
 
 # name -> (source, 1-based line the diagnostic must point at)
 REJECTED = {
+    # An async fn is judged as written, not as its poll (§16.1).
+    "async_tail_while": (
+        "async fn f(n: i64) -> i64\n"
+        "    var i: i64 = 0\n"
+        "    while i < n\n"
+        "        i = i + 1\n", 3),
     "tail_if_no_else": (
         "fn f(n: i64) -> i64\n"
         "    if n > 0\n"
@@ -282,6 +288,12 @@ _SHADOWED = ("fn g(n: i64)\n"
              "    n\n")
 
 ACCEPTED = {
+    "async_tail_value": (
+        "async fn f(n: i64) -> i64\n"
+        "    var i: i64 = 0\n"
+        "    while i < n\n"
+        "        i = i + 1\n"
+        "    i\n"),
     "tail_call_through_a_local_that_shadows_a_procedure": (
         _SHADOWED + "fn f(n: i64) -> i64\n"
         "    let g: fn(i64) -> i64 = h\n"

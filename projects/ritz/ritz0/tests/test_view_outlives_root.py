@@ -513,7 +513,6 @@ def test_a_view_read_while_its_root_lives_runs(ritz1_bin, tmp_path, compiler):
 def test_a_view_that_leaves_without_its_root_is_refused(compile_with, ritz1_bin, tmp_path, compiler):
     _assert_refused(compile_with, compiler, READ_BACK | ESCAPES, _escape_program)
     table_rows.assert_refusals(compiler, tmp_path, test_view_escapes_rows.refused_rows(),
-                               gaps=test_view_escapes_rows.refused_gaps(compiler),
                                build=table_rows.ritzlib_build(ritz1_bin))
 
 

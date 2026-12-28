@@ -206,6 +206,8 @@ TICK = "fn tick() -> Option<i32>\n    Some(1)\n\n"
 
 VIEW_OF = "async fn view_of(t: @Token) -> StrView\n    text_of(t)\n\n"
 
+POLL_TEXT = "fn poll_text(t: @Token) -> Option<StrView>\n    Some(text_of(t))\n\n"
+
 ASYNC_REFUSED = {
     "async_view_of_a_param_with_no_await": (
         "async fn f(t: Token) -> StrView\n    StrView { ptr: @^t.value[0], len: t.len }\n", "t", True),
@@ -217,11 +219,10 @@ ASYNC_REFUSED = {
         "t", False),
     "async_awaited_call_lent_a_local": (
         VIEW_OF + "async fn f() -> StrView\n    let t = token()\n    await view_of(@^t)\n", "t", False),
+    # A poll source's await is its `Some` payload.
+    "async_awaited_poll_source_lent_a_local": (
+        POLL_TEXT + "async fn f() -> StrView\n    let t = token()\n    await poll_text(@^t)\n", "t", False),
 }
-
-# ritz1 checks an async fn after lowering, where its params and kept locals
-# are fields of the future.
-RITZ1_ASYNC_GAPS = {name: 7350 for name in ASYNC_REFUSED}
 
 ASYNC_LEGAL = {
     "async_view_of_a_lent_param": (
@@ -229,6 +230,9 @@ ASYNC_LEGAL = {
         "    let t = token()\n    let v: StrView = await f(@t)\n    v.len as i32\n", 3),
     "async_awaited_call_lent_a_param": (
         VIEW_OF + "async fn f(t: @Token) -> StrView\n    await view_of(t)\n",
+        "    let t = token()\n    let v: StrView = await f(@t)\n    v.len as i32\n", 3),
+    "async_awaited_poll_source_lent_a_param": (
+        POLL_TEXT + "async fn f(t: @Token) -> StrView\n    await poll_text(t)\n",
         "    let t = token()\n    let v: StrView = await f(@t)\n    v.len as i32\n", 3),
     "async_owned_text": (
         TICK + "async fn f() -> String\n    let n: i32 = await tick()\n    string_from(\"abcd\")\n",
@@ -244,11 +248,6 @@ def refused_rows() -> dict:
     """Each view of the fn's own value returned, sync and async: {name:
     (program with `^`, message)}."""
     return {name: _refusal(*row) for name, row in (REFUSED | ASYNC_REFUSED).items()}
-
-
-def refused_gaps(compiler) -> dict:
-    """The refused rows `compiler` lets through: {name: AGAST task}."""
-    return {} if compiler == "ritz0" else RITZ1_ASYNC_GAPS
 
 
 def legal_rows() -> dict:

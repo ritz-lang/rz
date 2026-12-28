@@ -340,14 +340,14 @@ _OWNED_LOCAL_ROWS = {
     # values, each must drop once.
     "loop_body_owned_local_drops_per_pass": (_TRACKED + _DBL +
         "async fn go(n: i32) -> i32\n    var i: i32 = 0\n    while i < n\n"
-        "        i += 1\n        let inner: Tracked = tracked(i)\n        await dbl(i)\n"
+        "        i += 1\n        let inner: Tracked = tracked(i)\n        await dbl(i)\n    i\n"
         + _POLL_IN_BLOCK.format(tail="DROPS"), 3),
     # ...and the same in a `defer` body, which runs once per pass:
     # MARKS counts its runs (3), DROPS its owned locals' frees (3).
     "defer_body_owned_local_drops_per_run": (_TRACKED + _DBL +
         "async fn go(n: i32) -> i32\n    var i: i32 = 0\n    while i < n\n"
         "        i += 1\n        defer\n            let inner: Tracked = tracked(i)\n"
-        "            MARKS = MARKS + 1\n        await dbl(i)\n"
+        "            MARKS = MARKS + 1\n        await dbl(i)\n    i\n"
         + _POLL_IN_BLOCK.format(tail="MARKS * 4 + DROPS"), 15),
 }
 

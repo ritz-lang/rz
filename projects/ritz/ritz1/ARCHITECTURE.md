@@ -66,6 +66,7 @@ input.ritz
   │         method, a generic's instance) becomes its `<f>$Future` struct,
   │         constructor and `<f>$poll` state machine, and every `await` is
   │         lowered; async_cycle refuses an async fn that awaits itself.
+  │         async_source keeps each async fn as written, for Sema alone.
   │         value_cycle then refuses a type that contains itself by value
   ▼
 [sema]      sema_walk runs the checks registered on Sema (sema, sema_type,
@@ -194,6 +195,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | `async_check` | The bare-call rule (§16.2) for async fns and async methods, before monomorphisation so a generic's body is judged once, used or not (a bound's method is async when its trait declares it so), and again per instance after it; and the built-in `Future` / `future_poll` declared where the module names them. |
 | `async_cycle` | An async fn whose future would contain itself: a cycle in the graph of which async fn awaits which (`AlAsync.awaits`, recorded as each fn is analysed), reported at an await on the cycle, per instance. |
 | `async_trait` | A trait's `async fn` and its impls agree: an impl's method is async exactly when the trait's is, refused at the impl's method. Run by main before monomorphisation. |
+| `async_source` | Each async fn as written, for the checks that read a fn's bindings and paths (`view_life`): copied whole before `async_lower` touches it, a sync fn of the declared result type on `Module.sources`, each `await` the expression Sema types (`g(args).__result`, `fut.__result`, a poll source's `Some(v) => v` match). Sema walks the copies last, on a clean module, and skips `view_life` on a poll; nothing emits them. |
 | `async_try` | `?` in an async fn (AGAST #5022): before `async_lower` builds the state machine, each `e?` in an async fn's body becomes the §14.2 match (`Ok(v) => v`, `Err(e) => return Err(e)`; the `Some` / `None` form for an Option-returning fn), in place, so its `return` is the future's Ready through the active defers. Its first arm carries the declared result type, which `emitter_try_check` checks the scrutinee's carrier against. |
 | `async_ast` | `async_lower`'s node builders and names: the AST nodes the lowering writes (`self.<field>`, `let`, `if`, a call, a generated fn) and the names it makes (`<f>$Future`, `<f>$poll`, the poll's `self$`), a poll source's match (`Some(v) => v`, `None => return false`). Leaf code, reading only `ast`. |
 | `named_variants` | A struct variant's named forms (§10.3, #4187): `V { b, a } =>` gets its bindings in field order and the literal `V { a: 1, b: 2 }` becomes the call `V(1, 2)`, in place, from the forms the parser noted (`named_form_note`); a missing, unknown or repeated field is refused at the name. Run by main once, after imports merge. |
@@ -570,7 +572,8 @@ empty. A note that belongs to a move goes on that check's own entry.
   locals or by-value parameters (§13.5); a local read before every path has
   written it (§13.6). Hooks note each node's view class while Sema's scope is
   live; after the move check, a second, flow-sensitive walk of the fn's body
-  (loops re-walked to a fixed point) mirrors ritz0's `view_life.py`. Its
+  (loops re-walked to a fixed point) mirrors ritz0's `view_life.py`. An async
+  fn is walked as written, by its copy (`async_source`), not as its poll. Its
   errors are printed after the move check's.
 
 - `wrapping` — `+%` / `-%` / `*%` wrap an integer: a float or a pointer

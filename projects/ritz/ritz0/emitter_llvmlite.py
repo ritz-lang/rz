@@ -3477,6 +3477,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # itself before any layout is asked for.
         analyses: Dict[int, object] = {}
         for _, fn, _ in found:
+            # As written: its poll returns a bool, and the body's value its
+            # future's result.
+            self._reject_missing_tail_value(fn)
             try:
                 analyses[id(fn)] = analyze_for_lowering(fn, self.async_functions, fn_sigs)
             except (UntypedAsyncLocal, AsyncLoweringError) as e:

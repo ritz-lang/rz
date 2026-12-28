@@ -158,15 +158,14 @@ ASYNC_REFUSED = {
         "    var a: [4]i32\n    a[0] = await later(n)\n    let b = ^a\n    b[0]\n", "a", "", True),
 }
 
-# ritz1 checks an async fn after lowering, where a local kept across an
-# await is a field of the future: it catches only the fn with none.
-RITZ1_ASYNC_GAPS = {name: 7350 for name in ASYNC_REFUSED if name != "no_await"}
-
 ASYNC_LEGAL = {
     "written_by_an_await": ("    var x: i32\n    x = await ready(n)\n    x\n", 3),
     "written_on_every_branch_across_an_await": (
         "    var x: i32\n    if known(n)\n        x = await later(n)\n    else\n        x = 0\n"
         "    let y: i32 = await ready(1)\n    x + y\n", 4),
+    # A discarded await does something, whatever it awaits.
+    "written_after_discarded_awaits": (
+        "    var x: i32\n    await ready(1)\n    await later(n)\n    x = 2\n    x\n", 2),
     "lent_to_write_then_awaited": (
         "    var p: Point\n    fill(@&p)\n    let y: i32 = await later(p.x)\n    p.y + y\n", 7),
 }
@@ -226,11 +225,6 @@ def refused_rows() -> dict:
             | {name: _refused(_async, row) for name, row in ASYNC_REFUSED.items()}
             | {"lent_through_a_bound": (_generic("    var p: Point\n    p.x = 1\n    s.see(@^p)\n"),
                                         read_before_write("p", Part("y", False)))})
-
-
-def refused_gaps(compiler) -> dict:
-    """The refused rows `compiler` lets through: {name: AGAST task}."""
-    return {} if compiler == "ritz0" else RITZ1_ASYNC_GAPS
 
 
 def legal_rows() -> dict:

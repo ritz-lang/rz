@@ -1431,10 +1431,11 @@ async fn f(grid: @&[4]i32) -> i32
     let first: @P = @ps[0]
     var rows: [2][2]i32
     rows[1][0] = 7
+    let seven: @i32 = @rows[1][0]
     let t: i32 = await tick()
     grid[1] = 3
     let r: i32 = await apply(dbl, first.x + ps[2].x)
-    r + rows[1][0] + grid[1]
+    r + *seven + grid[1]
 
 pub fn main() -> i32
     var grid: [4]i32
@@ -1656,7 +1657,7 @@ def test_imported_async_method_trait_and_generic(ritz1_bin, tmp_path):
     assert _pkg_run(pkg, cache) == (0, "")
     assert _pkg_run(pkg, cache) == (0, "")
     grown = LIB.replace("        let was: i32 = self.n\n",
-                        "        let was: i32 = self.n\n        var pad: [64]i32\n        pad[63] = was\n")
+                        "        let was: i32 = self.n\n        var pad: [64]i32 = [0; 64]\n        pad[63] = was\n")
     grown = grown.replace("        self.n = 0\n        was\n", "        self.n = 0\n        pad[63]\n")
     assert grown != LIB
     (pkg / "lib.ritz").write_text(grown)
@@ -4058,20 +4059,20 @@ FRAME_CHAIN = r"""async fn tick() -> i32
     1
 
 async fn leaf(n: i32) -> i32
-    var buf: [65536]u8
+    var buf: [65536]u8 = [0; 65536]
     buf[0] = n as u8
     buf[65535] = 2
     let t: i32 = await tick()
     (buf[0] as i32) + (buf[65535] as i32) + t
 
 async fn mid(n: i32) -> i32
-    var buf: [65536]u8
+    var buf: [65536]u8 = [0; 65536]
     buf[1] = 3
     let a: i32 = await leaf(n)
     a + (buf[1] as i32)
 
 async fn top(n: i32) -> i32
-    var buf: [65536]u8
+    var buf: [65536]u8 = [0; 65536]
     buf[2] = 4
     let a: i32 = await mid(n)
     a + (buf[2] as i32)
