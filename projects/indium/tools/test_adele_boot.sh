@@ -125,7 +125,10 @@ fi
 
 scenario_args=()
 case "$ADELE_SCENARIO" in
-    live) scenario_args=(--script "$SCRIPT_DIR/adele_live/script.json") ;;
+    live)
+        python3 -I "$SCRIPT_DIR/adele_session.py" live-script > "$WORK/live-script.json" \
+            || { echo "FAIL: rendering adele_live/script.json"; exit 1; }
+        scenario_args=(--script "$WORK/live-script.json") ;;
     silent-api) scenario_args=(--silent-port-file "$WORK/silent-port") ;;
     kill-tool) scenario_args=(--tool-command "$HANGING_TOOL" --tool-timeout-ms 5000) ;;
     kill-steven) scenario_args=(--tool-command "$HANGING_TOOL" --tool-background --stall-after-tool) ;;

@@ -95,6 +95,30 @@ LIVE_ROOM = "live"
 LIVE_FIRST = "MEND the bell"    # adele_live/script.json has this chat's calls
 LIVE_DIR = "/tmp/live"          # the room's workspace, and where its state file is
 LIVE_STATE = f"{LIVE_DIR}/adele.state"
+LIVE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adele_live", "script.json")
+# A state file that names a session; both `rg` in the guest and Python read it
+LIVE_SESSION = r'"session": "[0-9]+"'
+# What the MEND turn's Bash call prints of the state file mid-turn
+LIVE_WORKING = re.compile(r'"connected": true, "turn": "working", ' + LIVE_SESSION)
+# adele writes its state file once per pass of its room loop, and a pass can
+# hold a read slice (1 s), so the session can reach the file after steven's
+# turn starts. The MEND call's @WAIT_FOR_SESSION@ waits out that lag: up to
+# LIVE_WAIT_TRIES tries a second apart, each a list of its own (rzsh has no
+# loop), and a try after the session is there returns at once.
+LIVE_WAIT_TRIES = 10
+LIVE_WAIT_MARK = "@WAIT_FOR_SESSION@"
+
+
+def live_script(path: str = LIVE_SCRIPT) -> dict:
+    """adele_live/script.json, with the MEND call's wait for the session."""
+    with open(path, encoding="utf-8") as f:
+        script = json.load(f)
+    tries = "; ".join([f"rg -q '{LIVE_SESSION}' adele.state || sleep 1"] * LIVE_WAIT_TRIES)
+    marked = [c for c in script["MEND"] if LIVE_WAIT_MARK in c["input"].get("command", "")]
+    if len(marked) != 1:
+        raise ValueError(f"{path}: want one MEND call holding {LIVE_WAIT_MARK}, got {len(marked)}")
+    marked[0]["input"]["command"] = marked[0]["input"]["command"].replace(LIVE_WAIT_MARK, tries)
+    return script
 PROC_NAME = 10                  # /sys/proc/table's name column; the pid is the first
 NO_TOOL = "NO_TOOL"     # the stand-in answers such a chat at once, with no tool call
 # Longer than one turn takes, shorter than steven's 120 s connect timeout
@@ -264,7 +288,7 @@ def live_room(run, standin: Standin) -> int:
     told = results[-1] if results else ""
     rc |= _ok("now: The bell is mended." in told and "caught" in told and "lost" not in told,
               "steven's compound command ran `&&`, `||` and `$(...)` as written", told.encode())
-    rc |= _ok(re.search(r'"connected": true, "turn": "working", "session": "\d+"', told) is not None,
+    rc |= _ok(LIVE_WORKING.search(told) is not None,
               "in the turn, the state file says connected, working and the session", told.encode())
     shown = run(f"cat {LIVE_DIR}/bell.txt", None) or []
     rc |= _ok("The bell is mended." in shown, "the file holds the edit", str(shown).encode())
@@ -410,8 +434,14 @@ def session(run, standin: Standin) -> int:
 
 
 def main(argv: list[str]) -> int:
+    if argv == ["live-script"]:
+        json.dump(live_script(), sys.stdout, indent=2)
+        print()
+        return 0
     if len(argv) < 6 or argv[4] != "--":
-        print("usage: adele_session.py LOG TIMEOUT PORT CA_PEM -- QEMU_ARGV...", file=sys.stderr)
+        print("usage: adele_session.py LOG TIMEOUT PORT CA_PEM -- QEMU_ARGV...\n"
+              "       adele_session.py live-script   (the live room's stand-in script)",
+              file=sys.stderr)
         return 2
     log_path, timeout = argv[0], float(argv[1])
     standin = Standin(int(argv[2]), argv[3])

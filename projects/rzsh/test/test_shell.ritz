@@ -22,7 +22,7 @@ import ritzlib.span { Span, span_from_vec }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.string
 import ritzlib.strview { StrView, strview_from_bytes }
-import ritzlib.testlib { buf_eq, capture, sandbox_path }
+import ritzlib.testlib { buf_eq, capture, expect_write, sandbox_path }
 
 import src.parse {
     Envp, EnvpVars, envp_drop, g_environ, var_set, var_unset, vars_build_envp, vars_build_envp_of,
@@ -893,4 +893,68 @@ fn test_poweroff_refused_is_a_failed_command() -> i32
     sh_state.install()
     assert run("poweroff ; echo $?") == 0
     assert out_differs("1\n") == 0
+    0
+
+# ----------------------------------------------------------------------------
+# A bounded wait with no loop: `TEST || sleep 1` tries joined by `;`, then the
+# read. A try after TEST holds returns at once; the read runs whatever TEST
+# found. indium's adele_live script waits for adele's state file this way.
+
+const WAIT_TRIES: i64 = 4
+const NO_SESSION: StrView = "{\"turn\": \"working\", \"session\": \"\"}\n"
+const SESSION: StrView = "{\"turn\": \"working\", \"session\": \"17984\"}\n"
+
+# WAIT_TRIES tries for a session in `state`, then `cat state`.
+fn wait_line(state: @String) -> String
+    var line: String = string_from("")
+    for _ in 0..WAIT_TRIES
+        line.push_str("grep -qE '\"session\": \"[0-9]+\"' ")
+        line.push_string(state)
+        line.push_str(" || sleep 1; ")
+    line.push_str("cat ")
+    line.push_string(state)
+    line
+
+# A shell that, a second in, copies SESSION over `state` from a file beside it.
+[[test_helper]]
+fn late_writer(state: @String) -> Child
+    var later: String = state.clone()
+    later.push_str(".later")
+    expect_write(later.as_view(), SESSION)
+    var script: String = string_from("sleep 1; mv ")
+    script.push_string(@later)
+    script.push_str(" ")
+    script.push_string(state)
+    let args: [3]StrView = ["sh", "-c", script.as_view()]
+    match command("/bin/sh", @args).spawn()
+        Ok(child) => child
+        Err(_) =>
+            assert false, "/bin/sh starts"
+            unreachable("the assert stopped the test")
+
+[[test]]
+fn test_unrolled_wait_shows_what_arrives_while_it_waits() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    let state: String = sandbox_path("rzsh_wait_late", ".state")
+    expect_write(state.as_view(), NO_SESSION)
+    var writer: Child = late_writer(@state)
+    let st: i32 = run(wait_line(@state).as_view())
+    let wrote: i32 = exit_status(@&writer)
+    let _ = unlink(state.as_view())
+    assert wrote == 0, "the writer ran"
+    assert st == 0, "cat's status"
+    assert out_differs(SESSION) == 0, "the read shows the session written a second in"
+    0
+
+[[test]]
+fn test_unrolled_wait_reads_what_is_there_when_nothing_arrives() -> i32
+    var sh_state: ShellState = shell_state_new()
+    sh_state.install()
+    let state: String = sandbox_path("rzsh_wait_never", ".state")
+    expect_write(state.as_view(), NO_SESSION)
+    let st: i32 = run(wait_line(@state).as_view())
+    let _ = unlink(state.as_view())
+    assert st == 0, "the last try's failure does not stop the read"
+    assert out_differs(NO_SESSION) == 0, "the read still shows no session"
     0
