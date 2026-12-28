@@ -1100,7 +1100,9 @@ def test_console_input_wakes_console_watchers():
     """#4829: console input (COM1's receive interrupt, and since #4888 every
     keyboard, all through tty_console_input) wakes the BLOCK_TTY readers and
     the wait sets watching the console (a timed poll on fd 0)."""
-    body = _fn_body(CONSOLE.read_text(), "tty_console_input")
+    assert "held.input(" in _fn_body(CONSOLE.read_text(), "tty_console_input")
+    rx = (CONSOLE.parent / "rx.ritz").read_text()
+    body = rx[rx.index("    pub fn input("):rx.index("    pub fn intr_due(")]
     assert "proc_wake(BLOCK_TTY)" in body and "waitset_console_ready()" in body, body
 
 

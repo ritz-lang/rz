@@ -1,0 +1,164 @@
+# The console's input side: its line discipline, the echo, and the drain of
+# a receive FIFO into them
+#
+# Input arrives on every CPU (COM1's IRQ 4, the PS/2 and USB keyboards, and
+# a read, poll or sleep on fd 0 draining COM1 itself), so this state has one
+# lock that holds across CPUs. A drain holds it from the first byte it takes
+# out of the FIFO until that burst is in the line discipline and echoed: two
+# drains never split a burst, and bytes reach the line in FIFO order.
+#
+# Lock order: this lock, then the framebuffer console's and the input
+# queue's leaf locks; proc_wake and the wait set's fires take none. It is
+# never held across sched_block or a process kill (tty/console.ritz).
+#
+# Free of scheduling and asm, so a hosted test drives it with a scripted
+# FIFO (test/test_console_rx.ritz).
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import serial { serial_data_available, serial_read_byte_nonblock, serial_out_byte }
+import drivers.display.fbcon { fbcon_write }
+import sync.spin { SpinLock, SpinGuard, spin_lock, spin_unlock, spin_set_irqsave, spin_is_held }
+import tty.fg { tty_fg_is_current, tty_fg_named, tty_fg_mark_exit }
+import tty.ldisc { Ldisc, TTY_INTR_STATUS }
+import proc.table { BLOCK_TTY, proc_wake }
+import proc.waitset { waitset_console_ready, waitset_input_changed }
+
+# A 16550's receive FIFO holds 16 bytes; a drain hands the line discipline
+# up to this many at a time.
+const RX_BURST: i64 = 64
+const ECHO_CHUNK: i64 = 64
+
+# Where a drain takes received bytes from.
+pub trait RxFifo
+    # The next byte the FIFO holds, or None once it is empty.
+    fn next_byte(self: @&Self) -> Option<u8>
+
+# COM1's receive FIFO: always empty on a machine with no COM1 (serial.ritz).
+pub struct Com1Fifo
+
+impl RxFifo for Com1Fifo
+    fn next_byte(self: @&Com1Fifo) -> Option<u8>
+        if not serial_data_available()
+            return None
+        let c: i32 = serial_read_byte_nonblock()
+        if c < 0 then None else Some(c as u8)
+
+# The console's terminal state, separate from every pseudo-terminal's.
+struct ConsoleRx
+    ldisc: Ldisc
+    echo: [ECHO_CHUNK]u8
+
+var g_rx: ConsoleRx
+var g_rx_lock: SpinLock = SpinLock {
+    next: 0, serving: 0, irqsave: true, _pad: [0, 0, 0, 0, 0, 0, 0]
+}
+
+# The console's lock, held: what touches the console's state while it is.
+# Taking it saves and clears IF (sync/spin.ritz).
+pub struct RxHeld
+    guard: SpinGuard
+
+# Take the console's lock, waiting for any CPU that holds it.
+pub fn rx_hold() -> RxHeld
+    RxHeld { guard: spin_lock(@g_rx_lock) }
+
+# Whether taking the lock saves and clears IF: a hosted test, where `cli`
+# faults, turns it off.
+pub fn rx_lock_irqsave(on: bool)
+    spin_set_irqsave(@g_rx_lock, on)
+
+# Some CPU holds the console's lock (or waits for it): for the tests.
+pub fn rx_busy() -> bool
+    spin_is_held(@g_rx_lock)
+
+# A Ctrl-C may be waiting: read without the lock, so the end of every
+# syscall (tty_console_check_intr) takes no lock when none is. A stale
+# answer costs one look under the lock, where RxHeld.intr_due settles it.
+pub fn rx_intr_hint() -> bool
+    g_rx.ldisc.intr_pending()
+
+impl RxHeld
+    # Let the console's lock go, IF back as it was.
+    pub fn release(self)
+        spin_unlock(@g_rx_lock, self.guard)
+
+    # The console's line discipline.
+    pub fn ldisc(self: @RxHeld) -> @&Ldisc
+        @&g_rx.ldisc
+
+    # Received bytes, from any keyboard or FIFO, into the line discipline
+    # (docs/USB.md "Data path"), so echo, wake and Ctrl-C do not depend on
+    # where a byte came from. Then a reader blocked in read(0), a timed poll
+    # watching the console and a wait under WAIT_INPUT look again.
+    # `from_user`: the interrupt came from a process (any non-zero CPL).
+    # True if the caller must send its EOI and call tty_console_irq_kill: a
+    # process to kill for a Ctrl-C.
+    pub fn input(self: @RxHeld, bytes: StrView, from_user: bool) -> bool
+        # No session owns the console: dropped at the source, so nothing is
+        # queued for a later reader and no reader or poll is woken.
+        if not g_rx.ldisc.is_attached()
+            return false
+        for i in 0..bytes.len
+            g_rx.ldisc.input(bytes.get(i))
+        self.send_echo()
+        proc_wake(BLOCK_TTY)
+        waitset_console_ready()
+        waitset_input_changed()
+        # A named foreground's Ctrl-C is settled here even from the kernel
+        # or the idle loop: its process may run on another CPU, where
+        # nothing of this one would ever see the Ctrl-C.
+        let due: bool = (from_user or tty_fg_named()) and self.intr_due()
+        from_user and due
+
+    # A Ctrl-C is waiting and the running process is in the foreground to
+    # take it. Otherwise the Ctrl-C is taken here (the line already was)
+    # and a named foreground's processes are marked to exit, wherever they
+    # run.
+    pub fn intr_due(self: @RxHeld) -> bool
+        if not g_rx.ldisc.intr_pending()
+            return false
+        if not tty_fg_is_current()
+            g_rx.ldisc.take_intr()
+            tty_fg_mark_exit(TTY_INTR_STATUS)
+            return false
+        true
+
+    # The echo the line discipline queued, straight to COM1: this runs in
+    # IRQ handlers, which must not touch the TX ring a syscall they
+    # interrupted may be filling. The framebuffer console shows it too.
+    fn send_echo(self: @RxHeld)
+        var n: i64 = g_rx.ldisc.take_echo(@g_rx.echo[0], ECHO_CHUNK)
+        while n > 0
+            for i in 0..n
+                serial_out_byte(g_rx.echo[i])
+            fbcon_write(StrView { ptr: @g_rx.echo[0], len: n })
+            n = g_rx.ldisc.take_echo(@g_rx.echo[0], ECHO_CHUNK)
+
+# Every byte `fifo` holds into the line discipline, a burst at a time. True
+# if a burst had a Ctrl-C to deliver (RxHeld.input).
+pub fn rx_drain<F: RxFifo>(held: @RxHeld, fifo: @&F, from_user: bool) -> bool
+    var kill: bool = false
+    var burst: [RX_BURST]u8
+    var more: bool = true
+    while more
+        var n: i64 = 0
+        while n < RX_BURST and more
+            match fifo.next_byte()
+                Some(b) =>
+                    burst[n] = b
+                    n += 1
+                None => more = false
+        if n == 0
+            return kill
+        if held.input(StrView { ptr: @burst[0], len: n }, from_user)
+            kill = true
+    kill
+
+# rx_drain under the lock, for a caller that holds nothing else of the
+# console: COM1's IRQ.
+pub fn rx_pull<F: RxFifo>(fifo: @&F, from_user: bool) -> bool
+    let held: RxHeld = rx_hold()
+    let kill: bool = rx_drain(@held, fifo, from_user)
+    held.release()
+    kill

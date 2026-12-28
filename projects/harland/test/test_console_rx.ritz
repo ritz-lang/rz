@@ -1,0 +1,147 @@
+# Hosted tests for the console's input side (tty/rx.ritz): two CPUs that
+# take input at once, COM1's IRQ on one and a read of fd 0 draining the same
+# FIFO on another, or a keyboard's IRQ beside a drain.
+#
+# A hosted test has one thread, so the second CPU runs from inside the
+# first's drain: the scripted FIFO, after handing out its first byte, lets
+# the other CPU in. If the console is held, the other CPU would spin on its
+# lock, so it runs once the first drain has let go, as it would on the
+# machine; if it is not held, it runs there and then.
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import tty.ldisc { Ldisc, TTY_ISIG }
+import tty.rx { RxFifo, RxHeld, rx_busy, rx_hold, rx_intr_hint, rx_lock_irqsave, rx_pull }
+
+# What the typist sent: one line, as the net/grab harness types it.
+const TYPED: StrView = "typed\r"
+const KEY: StrView = "x"
+const CTRL_C: StrView = "\x03"
+
+# The proc and wait-set hooks the kernel's other modules define. One CPU.
+pub fn cpu_index() -> i32
+    0
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    return
+
+pub fn cpu_kick(cpu: i32)
+    return
+
+pub fn cap_irq_owner(object_id: u64) -> u32
+    0
+
+pub fn channel_object_bits(object_id: u64) -> u32
+    0
+
+# What the second CPU does when it gets in.
+enum Other
+    Drains          # a read of fd 0: drains the same FIFO
+    Types           # a keyboard's IRQ: feeds KEY
+
+# COM1's FIFO, shared by both CPUs, holding `bytes`. After its first byte
+# the other CPU takes its turn: now, or once the console is let go.
+struct SharedFifo
+    bytes: StrView
+    at: i64
+    other: Other
+    other_ran: bool
+    other_waits: bool
+
+impl SharedFifo
+    fn holding(bytes: StrView, other: Other) -> SharedFifo
+        SharedFifo { bytes: bytes, at: 0, other: other, other_ran: false, other_waits: false }
+
+impl RxFifo for SharedFifo
+    fn next_byte(self: @&SharedFifo) -> Option<u8>
+        if self.at == 1 and not self.other_ran
+            self.other_ran = true
+            if rx_busy()
+                self.other_waits = true
+            else
+                run_other(self)
+        if self.at >= self.bytes.len
+            return None
+        let b: u8 = self.bytes.get(self.at)
+        self.at += 1
+        Some(b)
+
+# The other CPU's turn, on the same FIFO.
+fn run_other(fifo: @&SharedFifo)
+    match fifo.other
+        Other.Drains =>
+            rx_pull(fifo, false)
+        Other.Types =>
+            let held: RxHeld = rx_hold()
+            held.input(KEY, false)
+            held.release()
+
+# The first CPU's drain, then the other CPU's turn if it was waiting for
+# the console.
+fn drain_beside_other(fifo: @&SharedFifo)
+    rx_pull(fifo, false)
+    if fifo.other_waits
+        fifo.other_waits = false
+        run_other(fifo)
+
+# A raw console with no echo: bytes are queued as they come, and nothing is
+# written to COM1, which a hosted test cannot reach.
+fn fresh()
+    rx_lock_irqsave(false)
+    let held: RxHeld = rx_hold()
+    let ld: @&Ldisc = held.ldisc()
+    ld.reset()
+    ld.set_flags(0)
+    held.release()
+
+# What the line discipline holds for a reader, all of it.
+[[test_helper]]
+fn assert_line(want: StrView)
+    var got: [32]u8
+    let held: RxHeld = rx_hold()
+    let n: i64 = held.ldisc().read(@got[0], 32)
+    held.release()
+    let line: StrView = StrView { ptr: @got[0], len: n }
+    assert line.eq(want), "each byte once, in the order it left the FIFO"
+
+[[test]]
+fn test_two_drains_of_one_fifo_deliver_each_byte_once_in_order() -> i32
+    fresh()
+    var fifo: SharedFifo = SharedFifo.holding(TYPED, Other.Drains)
+    drain_beside_other(@&fifo)
+    assert fifo.other_ran, "the other CPU took its turn"
+    assert_line(TYPED)
+    0
+
+[[test]]
+fn test_a_key_typed_during_a_drain_follows_the_drained_bytes() -> i32
+    fresh()
+    var fifo: SharedFifo = SharedFifo.holding(TYPED, Other.Types)
+    drain_beside_other(@&fifo)
+    assert fifo.other_ran, "the keyboard took its turn"
+    assert_line("typed\rx")
+    0
+
+[[test]]
+fn test_the_console_is_free_after_a_drain_and_after_input() -> i32
+    fresh()
+    var fifo: SharedFifo = SharedFifo.holding(TYPED, Other.Types)
+    drain_beside_other(@&fifo)
+    assert not rx_busy(), "every taker let go"
+    0
+
+[[test]]
+fn test_the_unlocked_ctrl_c_hint_follows_the_line_discipline() -> i32
+    fresh()
+    assert not rx_intr_hint(), "no Ctrl-C typed"
+    let held: RxHeld = rx_hold()
+    held.ldisc().set_flags(TTY_ISIG)
+    # Typed at the kernel with no foreground named: left for the syscall's end.
+    held.input(CTRL_C, false)
+    held.release()
+    assert rx_intr_hint(), "a Ctrl-C under ISIG is waiting"
+    let taker: RxHeld = rx_hold()
+    taker.ldisc().take_intr()
+    taker.release()
+    assert not rx_intr_hint(), "taken"
+    0

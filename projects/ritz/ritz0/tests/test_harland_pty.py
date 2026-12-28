@@ -327,13 +327,13 @@ def test_pty_pair(tmp_path):
 
 def test_pty_is_the_only_pty_state():
     """The console's line discipline and each pty's are separate instances
-    (#5300): console.ritz owns one, tty/pty.ritz owns one per pair, and no
-    ldisc globals remain."""
+    (#5300): the console's input side (tty/rx.ritz) owns one, tty/pty.ritz
+    owns one per pair, and no ldisc globals remain."""
     ldisc = LDISC.read_text()
     assert "var g_ldisc_flags" not in ldisc, "the line discipline has no globals"
     assert "pub struct Ldisc" in ldisc
-    console = (KERNEL_SRC / "tty" / "console.ritz").read_text()
-    assert "var g_ldisc: Ldisc" in console
+    rx = (KERNEL_SRC / "tty" / "rx.ritz").read_text()
+    assert "ldisc: Ldisc" in rx and "var g_rx: ConsoleRx" in rx
     pty = PTY.read_text()
     assert "ld: Ldisc" in pty, "a pty owns its own line discipline"
 
@@ -430,8 +430,8 @@ def test_console_line_discipline_is_cooked_at_boot():
     main = (KERNEL_SRC / "main.ritz").read_text()
     assert "tty_console_init()" in _fn(KERNEL_SRC / "main.ritz", "init_ipc_and_capabilities")
     console = KERNEL_SRC / "tty" / "console.ritz"
-    assert "g_ldisc.reset()" in _fn(console, "tty_console_init")
-    assert "var g_ldisc: Ldisc" in console.read_text()
+    assert "held.ldisc().reset()" in _fn(console, "tty_console_init")
+    assert "var g_rx: ConsoleRx" in (KERNEL_SRC / "tty" / "rx.ritz").read_text()
 
 
 def test_pty_ctrl_c_reaches_its_foreground():

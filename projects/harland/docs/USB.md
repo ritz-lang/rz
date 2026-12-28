@@ -171,10 +171,10 @@ key press -> device -> interrupt-IN transfer event (event ring, MSI-X to BSP)
   -> proc_wake(BLOCK_TTY) + waitset_console_ready -> rzsh's read(0) returns
 ```
 
-- **One console input entry.** `tty/console.ritz` gets
-  `tty_console_input(bytes: StrView, from_user: bool) -> bool`, the shared
-  body of COM1's receive half. `tty_console_pull` (COM1) and `hid_kbd` both
-  call it. Echo, wake and Ctrl-C semantics are unchanged and do not depend on
+- **One console input entry.** `tty/rx.ritz` `rx_input` is the shared body
+  of COM1's receive half, under the console's lock: COM1's drain
+  (`rx_drain`) calls it, and `hid_kbd` reaches it through
+  `tty/console.ritz` `tty_console_input(bytes: StrView, from_user: bool) -> bool`. Echo, wake and Ctrl-C semantics are unchanged and do not depend on
   where the byte came from.
 - **Keymap.** US layout. Shift and Caps Lock (with the LED set by Set Report),
   Ctrl+letter gives the control byte, so Ctrl-C reaches the ldisc as 3, Ctrl-D

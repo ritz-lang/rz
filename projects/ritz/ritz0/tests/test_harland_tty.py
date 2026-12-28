@@ -52,6 +52,7 @@ PROJECTS = RITZ_ROOT.parent
 KERNEL_SRC = PROJECTS / "harland" / "kernel" / "src"
 LDISC = KERNEL_SRC / "tty" / "ldisc.ritz"
 CONSOLE = KERNEL_SRC / "tty" / "console.ritz"
+RX = KERNEL_SRC / "tty" / "rx.ritz"
 FILE_RT = KERNEL_SRC / "syscall" / "runtime" / "file.ritz"
 EXCEPTIONS = KERNEL_SRC / "arch" / "x86_64" / "exceptions.ritz"
 ENTRY = KERNEL_SRC / "syscall" / "runtime" / "entry.ritz"
@@ -392,8 +393,14 @@ def _code(path):
 
 
 def _body(code, name):
-    m = re.search(rf"^(?:pub )?fn {name}\(.*?(?=^\S)", code + "\nEND", re.S | re.M)
+    m = re.search(rf"^(?:pub )?fn {name}(?:<[^>]*>)?\(.*?(?=^\S)", code + "\nEND", re.S | re.M)
     assert m, f"fn {name} not found"
+    return m.group(0)
+
+
+def _method(code, name):
+    m = re.search(rf"^    (?:pub )?fn {name}\(.*?(?=^    \S|^\S)", code + "\nEND", re.S | re.M)
+    assert m, f"method {name} not found"
     return m.group(0)
 
 
@@ -413,23 +420,50 @@ def test_read_zero_sleeps_on_the_console():
     assert "yield" not in loop and "cpu_pause" not in loop
     # COM1's interrupt, and every keyboard, wake it through the one console
     # input entry.
-    assert "tty_console_pull(" in _body(_code(CONSOLE), "tty_console_irq")
-    assert "tty_console_input(" in _body(_code(CONSOLE), "tty_console_pull")
-    entry = _body(_code(CONSOLE), "tty_console_input")
+    assert "rx_pull(" in _body(_code(CONSOLE), "tty_console_irq")
+    assert "held.input(" in _body(_code(RX), "rx_drain")
+    assert "held.input(" in _body(_code(CONSOLE), "tty_console_input")
+    entry = _method(_code(RX), "input")
     assert "proc_wake(BLOCK_TTY)" in entry, "console input wakes the reader"
+
+
+def test_a_reader_blocks_before_it_lets_the_console_go():
+    """Input is fed under the console's lock (tty/rx.ritz) on whichever CPU
+    took it. A reader that found nothing announces its block while it still
+    holds the lock, so input fed by another CPU after the check finds it
+    BLOCKED and wakes it; the lock is let go before the scheduler runs."""
+    for name, block in (("tty_console_read", "proc_block(BLOCK_TTY, 0)"),
+                        ("tty_console_wait", "proc_block(BLOCK_WAIT, 0)")):
+        body = _body(_code(CONSOLE), name)
+        at = body.index(block)
+        after = body[at:]
+        assert "held.release()" in after and "sched_block()" in after, name
+        assert after.index("held.release()") < after.index("sched_block()"), \
+            f"{name}: the lock goes after the block is announced, before the switch"
+        before = body[:at]
+        hold = max(before.rfind("rx_hold()"), before.rfind("hold_drained()"))
+        assert hold >= 0, f"{name}: the block is announced under the console's lock"
+        lines = [ln.strip() for ln in before[hold:].splitlines() if ln.strip()]
+        for i, ln in enumerate(lines):
+            if ln.startswith("held.release(") or ln.startswith("return take_into("):
+                assert i + 1 < len(lines) and lines[i + 1].split()[0] in ("break", "return") \
+                    or ln.startswith("return"), \
+                    f"{name}: only a path that leaves lets the lock go before the block"
 
 
 def test_irq4_feeds_the_line_discipline_and_delivers_ctrl_c():
     irq = _body(_code(EXCEPTIONS), "irq_serve")
     assert "tty_console_irq(" in irq
     assert "serial_poll" not in irq
-    pull = _body(_code(CONSOLE), "tty_console_pull")
-    assert "tty_console_input(" in pull
-    assert "g_ldisc.input(" in _body(_code(CONSOLE), "tty_console_input")
-    kill = _body(_code(CONSOLE), "tty_console_kill_foreground")
+    pull = _body(_code(RX), "rx_drain")
+    assert "held.input(" in pull
+    assert "g_rx.ldisc.input(" in _method(_code(RX), "input")
+    kill = _body(_code(CONSOLE), "kill_foreground")
     assert "process_kill_current(TTY_INTR_STATUS)" in kill
+    assert kill.index("held.release()") < kill.index("process_kill_current("), \
+        "the console's lock is let go before the kill, which never returns"
     assert re.search(r"TTY_INTR_STATUS: i32 = 130\b", _code(LDISC))
-    due = _body(_code(CONSOLE), "tty_console_intr_due")
+    due = _method(_code(RX), "intr_due")
     assert "tty_fg_is_current()" in due, "only the foreground; init never (tty/fg.ritz)"
 
 
@@ -463,10 +497,10 @@ def test_console_input_is_attached_to_a_session():
         "the console is attached from boot: a key sent before init reads it is init's"
     attach = _body(_code(CONSOLE), "tty_console_attach")
     assert "tty_restore_set_attach" in attach, "attachment is saved for its owner's death"
-    assert "g_ldisc.flush()" in attach, "a session claiming the console starts clean"
+    assert "ld.flush()" in attach, "a session claiming the console starts clean"
     assert "g_attach_writers.forget(pid)" in _body(_code(RESTORE), "tty_restore_exit")
     # Every device path goes through the console's one input source.
-    assert "tty_console_input(" in _body(_code(CONSOLE), "tty_console_pull"), "COM1"
+    assert "held.input(" in _body(_code(RX), "rx_drain"), "COM1"
     assert "tty_console_input(" in _body(_code(I8042), "i8042_irq"), "PS/2"
     assert "tty_console_input(" in _body(_code(HID_KBD), "deliver"), "xHCI HID"
     # Entering raw mode claims the input; Prism enters it after the splash.
@@ -509,7 +543,7 @@ def test_input_events_are_attached_with_the_console():
         assert "tty_console_attached()" in body, f"{name} asks whether a session owns input"
         assert "virtio_input_discard()" in body, f"{name} drops events while detached"
         assert "pointer_discard()" in body, f"{name} drops the USB mouse's records too"
-    assert "g_ldisc.is_attached()" in _body(_code(CONSOLE), "tty_console_attached")
+    assert "held.ldisc().is_attached()" in _body(_code(CONSOLE), "tty_console_attached")
     attach = _body(_code(CONSOLE), "tty_console_attach")
     assert "virtio_input_discard()" in attach, "a change of owner drains the device"
     assert "pointer_discard()" in attach, "and the USB mouse's queued records"
@@ -532,7 +566,7 @@ def test_tty_syscalls_numbered_and_registered():
     get = _body(_code(FILE_RT), "sys_tty_getattr_handler")
     assert "uptr_check_write(rsi as *u8, 8)" in get, "TtyAttrs is 8 bytes: flags, overruns"
     assert "tty_console_overruns()" in get
-    assert "g_ldisc.overruns()" in _body(_code(CONSOLE), "tty_console_overruns")
+    assert "held.ldisc().overruns()" in _body(_code(CONSOLE), "tty_console_overruns")
     attrs = re.search(r"pub struct TtyAttrs\n((?:    .*\n)+)", sys + "\n").group(1)
     assert re.findall(r"^    (\w+): u32", attrs, re.M) == ["flags", "overruns"]
     ts = _code(TERMSESSION)
@@ -700,9 +734,9 @@ def test_foreground_group(tmp_path):
 
 
 def test_ctrl_c_goes_only_to_the_foreground():
-    due = _body(_code(CONSOLE), "tty_console_intr_due")
+    due = _method(_code(RX), "intr_due")
     assert "tty_fg_is_current()" in due, "the console asks tty/fg.ritz whose Ctrl-C it is"
-    assert "g_ldisc.take_intr()" in due, "a Ctrl-C outside the foreground is dropped"
+    assert "g_rx.ldisc.take_intr()" in due, "a Ctrl-C outside the foreground is dropped"
     assert "proc." not in _code(FG).replace("import proc.table", ""), \
         "fg.ritz keeps pids, not Proc pointers (#3629 rewrites the table)"
 
@@ -947,17 +981,22 @@ def test_console_restored_when_its_setter_dies(tmp_path):
 
 def test_every_exit_path_restores_the_console():
     """The host program calls tty_restore_exit itself; the kernel's one call
-    is in sys_exit_impl, which exit, a Ctrl-C's kill and PROC_REAP all reach,
-    and the tty syscalls write through tty/restore.ritz, never past it."""
+    is the console's tty_console_exit, under its lock, from sys_exit_impl,
+    which exit, a Ctrl-C's kill and PROC_REAP all reach, and the tty
+    syscalls write through tty/restore.ritz, never past it."""
     process = _code(PROCESS_RT)
     exit_body = _body(process, "sys_exit_impl")
-    assert "tty_restore_exit(me.pid)" in exit_body
-    assert exit_body.index("tty_restore_exit(") < exit_body.index("proc_exit_current("), \
+    assert "tty_console_exit(me.pid)" in exit_body
+    assert exit_body.index("tty_console_exit(") < exit_body.index("proc_exit_current("), \
         "restored before the parent can run"
+    on_exit = _body(_code(CONSOLE), "tty_console_exit")
+    assert on_exit.index("rx_hold()") < on_exit.index("tty_restore_exit(pid)") < on_exit.index("held.release()"), \
+        "the restore runs under the console's lock"
     assert "sys_exit_impl(status)" in _body(process, "process_kill_current")
     assert "sys_exit_impl(proc_reap_status_current())" in _body(process, "process_reap_exit")
     console = _code(CONSOLE)
-    assert "tty_restore_set_attrs(@&g_ldisc, flags)" in _body(console, "tty_console_set_flags")
+    assert "tty_restore_set_attrs(held.ldisc(), flags)" in _body(console, "tty_console_set_flags")
     assert "tty_restore_set_fg(mode, pid)" in _body(console, "tty_console_set_fg")
-    assert ".set_flags(" not in console and "tty_fg_set" not in console, \
+    rx = _code(RX)
+    assert ".set_flags(" not in console + rx and "tty_fg_set" not in console + rx, \
         "every console write is saved for its writer's death"
