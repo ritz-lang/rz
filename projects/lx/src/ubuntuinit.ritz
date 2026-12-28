@@ -1,0 +1,103 @@
+# ubuntuinit: Aaron's session, as he typed it. Its `registry=` word is the
+# host port of tools/oci_registry_fixture.py serving the pinned Ubuntu
+# 26.04.1 as library/ubuntu:latest. Init names it lx's mirror, runs
+# `lx run -ti ubuntu:latest` on a terminal (the image's own bash, its own
+# ~/.bashrc), and types each command at the prompt. Each prints a line
+# `rN-exit STATUS` after its output; the echo of the typed line shows
+# `rN""-exit`, so only the run's own line matches.
+#
+# Every step runs whatever the one before printed: this is a repro, and
+# it reports what each command did. `ubu: FAIL` is a session that never
+# reached a prompt or never ended.
+
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.container { ContainerStore }
+import lib.initrun { Input, LX, PtyRun, set_mirror, spawn_lx }
+import lib.transcript { Transcript }
+
+# Polls of 20 ms: the pull and unpack of 30 MB of layers comes first.
+const PULL_POLLS: i64 = 60000
+const POLLS: i64 = 3000
+const PROMPT: StrView = "# "
+
+struct Step
+    tag: StrView
+    line: StrView
+
+# The ticket's order, GNU first, after the checks that tell causes
+# apart: the binary as unpacked (its sha256 is f84e76ea...), whether
+# .bashrc's dircolors ran (LS_COLORS), and a Rust program with its stdout
+# a pipe or /dev/null rather than the terminal.
+const STEPS: [13]Step = [
+    Step { tag: "r1", line: "gnusha256sum /usr/bin/coreutils /usr/lib/cargo/bin/coreutils/ls" },
+    Step { tag: "r2", line: "gnuls -li /usr/bin/coreutils /usr/lib/cargo/bin/coreutils/ls" },
+    Step { tag: "r3", line: "printf '%s' \"$LS_COLORS\" | gnuwc -c" },
+    Step { tag: "r4", line: "gnuls /usr/bin | gnuhead -3" },
+    Step { tag: "r5", line: "gnucat /etc/os-release" },
+    Step { tag: "r6", line: "cat /etc/os-release | gnucat" },
+    Step { tag: "r7", line: "/usr/bin/cat /etc/os-release > /dev/null" },
+    Step { tag: "r8", line: "cat /etc/os-release" },
+    Step { tag: "r9", line: "ls" },
+    Step { tag: "ra", line: "ls -la /" },
+    Step { tag: "rb", line: "cp /etc/os-release /tmp/" },
+    Step { tag: "rc", line: "LD_DEBUG=files /usr/bin/cat /etc/os-release 2>&1 | gnutail -3" },
+    Step { tag: "rd", line: "dircolors -b | gnuhead -c 40" },
+]
+
+fn send(run: @&PtyRun, text: StrView) -> Result<(), StrView>
+    match run.pty.master_fd().write_all(span_from_strview(text))
+        Ok(_) => Ok(())
+        Err(_) => Err("write to the terminal")
+
+# Type `step`'s line and wait for its exit line.
+fn type_step(run: @&PtyRun, seen: @&Transcript, step: @Step) -> Result<(), StrView>
+    var typed: String = string_new()
+    format_into(@&typed, "{step.line}; echo \"{step.tag}\"\"-exit $?\"\n")
+    send(run, typed.as_view())?
+    var mark: String = string_new()
+    format_into(@&mark, "{step.tag}-exit ")
+    if not seen.wait_text(run.pty.master_fd(), mark.as_view(), POLLS)
+        return Err(step.tag)
+    seen.drain(run.pty.master_fd(), 10)
+    var ok: String = string_new()
+    format_into(@&ok, "{step.tag}-exit 0")
+    let status: StrView = if seen.has_line(ok.as_view()) then "0" else "not 0"
+    eprint("\nubu: {step.tag} {step.line} -> {status}\n")
+    Ok(())
+
+fn session() -> Result<(), StrView>
+    var argv: [4]StrView = [LX, "run", "-ti", "ubuntu:latest"]
+    var run: PtyRun = match spawn_lx(@argv, Input.Terminal)
+        Some(r) => r
+        None => return Err("spawn lx run -ti ubuntu:latest")
+    var seen: Transcript = Transcript.new()
+    if not seen.wait_text(run.pty.master_fd(), PROMPT, PULL_POLLS)
+        return Err("no bash prompt")
+    eprint("\nubu: bash prompt\n")
+    for step in STEPS
+        type_step(@&run, @&seen, @step)?
+    send(@&run, "exit 0\n")?
+    seen.drain(run.pty.master_fd(), 50)
+    match run.child.wait()
+        Ok(code) => eprint("\nubu: lx run exited {code}\n")
+        Err(_) => return Err("wait for lx run")
+    Ok(())
+
+pub fn main(_args: Span<StrView>) -> i32
+    let store: ContainerStore = ContainerStore.of_caller()
+    eprint("ubu: start, store {store.root()}\n")
+    match set_mirror()
+        Ok(port) => eprint("\nubu: mirror http://10.0.2.2:{port}\n")
+        Err(what) =>
+            eprint("\nubu: FAIL {what}\n")
+            return 1
+    match session()
+        Ok(_) =>
+            eprint("ubu: all done\n")
+            0
+        Err(what) =>
+            eprint("\nubu: FAIL {what}\n")
+            1
