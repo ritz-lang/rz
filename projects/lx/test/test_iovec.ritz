@@ -1,0 +1,120 @@
+# The checks Linux makes of an iovec array before readv, writev, preadv or
+# pwritev moves a byte.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.iovec {
+    IovError, IovSegment, IovSource, IOV_MAX, VectorForm, check_iovecs, vector_offset,
+}
+
+const BUF: u64 = 0x10000
+const SSIZE_MAX: u64 = 0x7FFFFFFFFFFFFFFF
+const KERNEL_HALF: u64 = 0xFFFFFFFFFFFFF000
+const USER_TOP: u64 = 0x7FFFFFFFF000
+
+# A user's iovec array: `count` segments, of which `unreadable`, when below
+# `count`, can't be read.
+struct FakeIovecs
+    bases: [4]u64
+    lens: [4]u64
+    unreadable: u64
+
+impl IovSource for FakeIovecs
+    fn segment(self: @FakeIovecs, i: u64) -> Option<IovSegment>
+        if i == self.unreadable or i >= 4
+            return None
+        Some(IovSegment { base: self.bases[i], len: self.lens[i] })
+
+fn iovecs(bases: [4]u64, lens: [4]u64) -> FakeIovecs
+    FakeIovecs { bases: bases, lens: lens, unreadable: 99 }
+
+[[test_helper]]
+fn refused(array: @FakeIovecs, count: u64) -> IovError
+    match check_iovecs(array, count)
+        Ok(_) =>
+            assert false, "refused"
+            IovError.Invalid
+        Err(e) => e
+
+[[test]]
+fn test_check_iovecs_takes_ordinary_segments_and_empty_ones() -> i32
+    let array = iovecs([BUF, 0, 0, BUF + 8], [8, 0, 0, USER_TOP - BUF - 8])
+    assert check_iovecs(@array, 4).is_ok(), "a null base with no length, a segment to the top"
+    assert check_iovecs(@array, 0).is_ok(), "no segments"
+    0
+
+[[test]]
+fn test_check_iovecs_refuses_a_count_past_iov_max() -> i32
+    let array = iovecs([BUF, BUF, BUF, BUF], [8, 8, 8, 8])
+    assert refused(@array, IOV_MAX + 1) == IovError.Invalid, "one past"
+    assert refused(@array, 0xFFFFFFFFFFFFFFFF) == IovError.Invalid, "a negative int count"
+    0
+
+[[test]]
+fn test_check_iovecs_refuses_a_length_past_ssize_max() -> i32
+    let array = iovecs([BUF, BUF, BUF, BUF], [8, SSIZE_MAX + 1, 8, 8])
+    assert refused(@array, 4) == IovError.Invalid, "the second segment"
+    let first_only = iovecs([BUF, BUF, BUF, BUF], [0xFFFFFFFFFFFFFFFF, 8, 8, 8])
+    assert refused(@first_only, 1) == IovError.Invalid, "an iov_len of -1"
+    0
+
+[[test]]
+fn test_check_iovecs_refuses_a_segment_past_user_space() -> i32
+    let high = iovecs([KERNEL_HALF, BUF, BUF, BUF], [8, 8, 8, 8])
+    assert refused(@high, 1) == IovError.Fault, "a kernel address"
+    let over = iovecs([USER_TOP - 8, BUF, BUF, BUF], [9, 8, 8, 8])
+    assert refused(@over, 1) == IovError.Fault, "one byte over the top"
+    let to_top = iovecs([USER_TOP - 8, BUF, BUF, BUF], [8, 8, 8, 8])
+    assert check_iovecs(@to_top, 1).is_ok(), "up to the top"
+    0
+
+[[test]]
+fn test_check_iovecs_puts_a_bad_length_before_a_bad_address() -> i32
+    let array = iovecs([KERNEL_HALF, BUF, BUF, BUF], [8, SSIZE_MAX + 1, 8, 8])
+    assert refused(@array, 2) == IovError.Invalid, "EINVAL later in the array still wins"
+    0
+
+[[test]]
+fn test_check_iovecs_faults_on_an_array_it_cannot_read() -> i32
+    var array = iovecs([BUF, BUF, BUF, BUF], [SSIZE_MAX + 1, 8, 8, 8])
+    array.unreadable = 2
+    assert refused(@array, 3) == IovError.Fault, "the copy of the array fails first"
+    assert refused(@array, 2) == IovError.Invalid, "the unreadable one is not asked for"
+    0
+
+[[test]]
+fn test_iov_error_answers_linux_errnos() -> i32
+    assert IovError.Invalid.errno() == -22, "EINVAL"
+    assert IovError.Fault.errno() == -14, "EFAULT"
+    0
+
+# The offset vector_offset takes `off` as. Fails the calling test when it
+# is refused.
+[[test_helper]]
+fn taken(off: u64, form: VectorForm) -> u64
+    match vector_offset(off, form)
+        Some(at) => at
+        None =>
+            assert false, "taken"
+            0
+
+[[test]]
+fn test_vector_offset_takes_any_offset_that_is_not_negative() -> i32
+    assert taken(0, VectorForm.Plain) == 0, "the start"
+    assert taken(SSIZE_MAX, VectorForm.Plain) == SSIZE_MAX, "the largest"
+    assert taken(4096, VectorForm.Two) == 4096, "a 2 form too"
+    0
+
+[[test]]
+fn test_vector_offset_takes_minus_one_only_in_a_2_form() -> i32
+    let minus_one: u64 = 0xFFFFFFFFFFFFFFFF
+    assert taken(minus_one, VectorForm.Two) == minus_one, "preadv2: the descriptor's position"
+    assert vector_offset(minus_one, VectorForm.Plain).is_none(), "preadv: EINVAL"
+    0
+
+[[test]]
+fn test_vector_offset_refuses_any_other_negative() -> i32
+    assert vector_offset(0xFFFFFFFFFFFFFFFE, VectorForm.Two).is_none(), "-2 in a 2 form"
+    assert vector_offset(SSIZE_MAX + 1, VectorForm.Plain).is_none(), "the most negative"
+    0

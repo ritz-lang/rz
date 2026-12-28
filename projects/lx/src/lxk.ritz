@@ -24,7 +24,7 @@ import libvm.hyring {
     OP_INPUT, OP_ROOM, OP_TIMER, WAIT_FOREVER, ring_has_done, ring_pending, ring_posted,
     ring_submit, ring_take_done,
 }
-import libvm.load { plan_with, load_bias, Image }
+import libvm.load { plan_with, load_bias, Image, ImageError }
 import libvm.machine {
     CONCURRENT_GPA, EXIT_GPA, EXIT_MAGIC, GDT_GPA, GDT_LEN, IPI_VECTOR, LARGE_PAGE, MAIL_GPA,
     MAIL_LEN, PAGE, PARK_GPA, PARK_IDLE, PARK_READY, PC_IDLE, PC_PARK, PC_TSS, PT_GPA, PT_PAGES,
@@ -62,7 +62,9 @@ import lib.fastclock { FastClock, KernelLock, Unlocked, read_without_waiting }
 import lib.ringroom { Poster }
 import lib.tscclock { Reading, TscClock }
 import lib.prot { ProtError, ProtMap, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE }
-import lib.reclock { LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range, open_owner }
+import lib.reclock {
+    LockFrom, LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range, open_owner,
+}
 import lib.rights { Flights, FLIGHT_CAP, MESSAGE_FDS_MAX, NO_PIPE }
 import lib.spans { Span64, SpanSet }
 import lib.memlock { LockAll, LockError, LockSet, lock_all_from }
@@ -70,6 +72,7 @@ import lib.rlimit {
     CpuCheck, Limit, LimitError, Limits, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLIMIT_STACK, SignalOwed,
     WriteRoom,
 }
+import lib.iovec { IovSegment, IovSource, VectorForm, check_iovecs, vector_offset }
 import lib.pathfd { OpenedFds, opened_fds }
 import lib.mqueue { Queue, Message, QUEUE_CAP, MESSAGE_BYTES, PRIORITIES, queue_limits }
 import lib.uring {
@@ -5516,16 +5519,14 @@ fn drop_file_locks(file: Option<u64>)
             wake_retry()
         None => pass
 
-# Where struct flock's l_whence counts from: the start, the descriptor's
-# offset, or the file's end.
-fn lock_base(slot: i64, whence: i64) -> Result<u64, i64>
-    if whence == SEEK_SET
-        return Ok(0)
-    if whence != SEEK_CUR and whence != SEEK_END
-        return Err(EINVAL)
+# The offset `from` names in host file `slot`.
+fn lock_base(slot: i64, from: LockFrom) -> Result<u64, i64>
+    match from
+        LockFrom.Start => return Ok(0)
+        LockFrom.Position | LockFrom.End => pass
     let host: i64 = g_fds.host_of(slot)
     let was: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
-    if was < 0 or whence == SEEK_CUR
+    if was < 0 or from == LockFrom.Position
         return if was < 0 then Err(was) else Ok(was as u64)
     let end: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_END, 0)
     let back: i64 = hypercall(NATIVE_LSEEK, host, was, SEEK_SET, 0)
@@ -5536,17 +5537,22 @@ fn lock_base(slot: i64, whence: i64) -> Result<u64, i64>
 # F_GETLK, F_SETLK and F_SETLKW, and their F_OFD_ forms, on a host file for
 # `owner` (lib.reclock). A blocked F_SETLKW waits and runs again when a lock
 # is released. An open's lock names no process, so its l_pid must be 0.
+# The struct is read and checked before the descriptor's file, as on Linux:
+# a bad pointer is EFAULT and a bad l_whence EINVAL on any descriptor.
 fn record_lock(slot: i64, cmd: u64, va: u64, owner: i64) -> i64
-    let file: u64 = match file_key(slot)
-        Some(key) => key
-        None => return EINVAL
     var raw: [FLOCK_STRUCT_BYTES]u8 = [0; FLOCK_STRUCT_BYTES]
     if copy_from_user(va, @raw, raw.len) < 0
         return EFAULT
     if owner < 0 and i32_at(@raw, FLOCK_PID) != 0
         return EINVAL
+    let from: LockFrom = match LockFrom.of(i16_at(@raw, 2))
+        Some(f) => f
+        None => return EINVAL
+    let file: u64 = match file_key(slot)
+        Some(key) => key
+        None => return EINVAL
     let kind: i64 = i16_at(@raw, 0)
-    let base: u64 = match lock_base(slot, i16_at(@raw, 2))
+    let base: u64 = match lock_base(slot, from)
         Ok(b) => b
         Err(e) => return e
     let span: (u64, u64) = match lock_range(base, u64_at(@raw, 8) as i64, u64_at(@raw, 16) as i64)
@@ -5843,6 +5849,9 @@ fn deliver_unmasked(slot: i64)
             apply_sig(slot, bit + 1)
 
 fn linux_writev(fd: u64, iov: u64, count: u64) -> i64
+    match vector_refused(fd, iov, count)
+        Some(e) => return e
+        None => pass
     match sock_id(fd)
         Ok(id) => return sock_send(id, UserBuf.Vec(iov, count), None, 0)
         Err(_) => pass
@@ -9007,10 +9016,7 @@ fn open_program(path: StrView) -> Result<Program, i64>
     let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, 0, 0)
     if fd < 0
         return Err(fd)
-    let program: Program = program_of(fd)?
-    if program.file_len == 0
-        return Err(ENOENT)
-    Ok(program)
+    program_of(fd)
 
 # The interpreter `image` of `program` names, open, or None when it names
 # none. ENOEXEC for a name that is no path, else why it does not open.
@@ -9243,13 +9249,33 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let exe: PathBuf = match PathBuf.from(bytes_view(@g_path, exe_n))
         Ok(kept) => kept
         Err(_) => return ENAMETOOLONG
-    let bias: u64 = match load_bias(program.head(), program.file_len, USER_LO)
-        Some(b) => b
-        None => return EINVAL
-    let image: Image = match plan_with(program.head(), program.file_len, bias)
-        Ok(parsed) => parsed
-        Err(_) => return EINVAL
+    let image: Image = match plan_program(@program)
+        Ok(planned) => planned
+        Err(e) => return e
     commit_image(@program, @exe, @given, image)
+
+# The layout of `program`, placed at USER_LO. Err is the errno: why libvm
+# will not plan it (image_errno), or EINVAL for one that plans but can't
+# be placed there.
+fn plan_program(program: @Program) -> Result<Image, i64>
+    let head: [u8] = program.head()
+    let bias: u64 = match load_bias(head, program.file_len, USER_LO)
+        Some(b) => b
+        None =>
+            return match plan_with(head, program.file_len, 0)
+                Ok(_) => Err(EINVAL)
+                Err(e) => Err(image_errno(e))
+    match plan_with(head, program.file_len, bias)
+        Ok(parsed) => Ok(parsed)
+        Err(e) => Err(image_errno(e))
+
+# What execve answers for an image libvm will not plan. A file that is no
+# x86-64 ELF executable, an empty one included, is in no format Linux
+# runs: ENOEXEC. One that is but does not fit a guest is EINVAL.
+fn image_errno(e: ImageError) -> i64
+    match e
+        Truncated | BadMagic | NotElf64 | NotLittle | NotExec | BadMachine | BadPhdr => ENOEXEC
+        NoLoad | TooMany | Interp | Outside | BadReloc => EINVAL
 
 # Put the argument words a `#!` script runs with in g_words, as Linux
 # builds them: the interpreter, its argument if the line has one, the
@@ -12111,6 +12137,25 @@ fn write_sockaddr(id: i64, va: u64, len_va: u64, addr: Inet4) -> i64
         if wrote < 0
             return wrote
     store_user_i32(len_va, size)
+
+# A user's iovec array at `iov`, as lib.iovec reads it.
+struct UserIovecs
+    iov: u64
+
+impl IovSource for UserIovecs
+    fn segment(self: @UserIovecs, i: u64) -> Option<IovSegment>
+        match iov_entry(self.iov, i)
+            Ok(ent) => Some(IovSegment { base: ent.base, len: ent.len })
+            Err(_) => None
+
+# What a vectored call on `fd` answers before it moves a byte, as Linux
+# checks it: the descriptor, then the iovec array. None when it may go on.
+fn vector_refused(fd: u64, iov: u64, count: u64) -> Option<i64>
+    if g_fds.kind_of(fd_slot(fd)) == FdKind.Empty
+        return Some(EBADF)
+    match check_iovecs(@UserIovecs { iov: iov }, count)
+        Ok(_) => None
+        Err(e) => Some(e.errno())
 
 fn iov_entry(iov: u64, i: u64) -> Result<IoVec, i64>
     if i > (U64_MAX / IOVEC_BYTES) or iov > U64_MAX - i * IOVEC_BYTES
@@ -16007,7 +16052,6 @@ const MREMAP_FIXED: u64 = 2
 const F_SETOWN: u64 = 8
 const F_GETOWN: u64 = 9
 const FIOASYNC: u64 = 0x5452
-const IOV_MAX: u64 = 1024
 const OFFSET_CURRENT: u64 = 0xFFFFFFFFFFFFFFFF
 
 # Read or write at `off`, leaving the descriptor's position where it was.
@@ -16106,8 +16150,9 @@ fn host_size(host: i64) -> i64
 # a blocked call is rerun from the start, repeating what the earlier
 # segments did.
 fn vectored(fd: u64, iov: u64, count: u64, off: u64, write: bool) -> i64
-    if count > IOV_MAX
-        return EINVAL
+    match vector_refused(fd, iov, count)
+        Some(e) => return e
+        None => pass
     if off == OFFSET_CURRENT
         match sock_id(fd)
             Ok(id) =>
@@ -16117,8 +16162,6 @@ fn vectored(fd: u64, iov: u64, count: u64, off: u64, write: bool) -> i64
             Err(_) => pass
     let stream: bool = match g_fds.kind_of(fd_slot(fd))
         FdKind.Host =>
-            if off != OFFSET_CURRENT and (off as i64) < 0
-                return EINVAL
             return host_io(fd_slot(fd), UserBuf.Vec(iov, count), off, write, DiskWait.Yield)
         FdKind.Empty | FdKind.Stdio | FdKind.Synth | FdKind.Pipe | FdKind.Socket | FdKind.Object | FdKind.Epoll => true
     var total: i64 = 0
@@ -16621,10 +16664,14 @@ fn io_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<i6
         return Some(at_offset(a1, a4, a2, a3, true))
     if nr == LINUX_READV
         return Some(vectored(a1, a2, a3, OFFSET_CURRENT, false))
-    if nr == LINUX_PREADV or nr == LINUX_PREADV2
-        return Some(vectored(a1, a2, a3, a4, false))
-    if nr == LINUX_PWRITEV or nr == LINUX_PWRITEV2
-        return Some(vectored(a1, a2, a3, a4, true))
+    if nr == LINUX_PREADV or nr == LINUX_PREADV2 or nr == LINUX_PWRITEV or nr == LINUX_PWRITEV2
+        let write: bool = nr == LINUX_PWRITEV or nr == LINUX_PWRITEV2
+        let two: bool = nr == LINUX_PREADV2 or nr == LINUX_PWRITEV2
+        let form: VectorForm = if two then VectorForm.Two else VectorForm.Plain
+        let answer: i64 = match vector_offset(a4, form)
+            Some(off) => vectored(a1, a2, a3, off, write)
+            None => EINVAL
+        return Some(answer)
     if nr == LINUX_MADVISE
         return Some(linux_madvise(a1, a2, a3))
     if nr == LINUX_MREMAP
@@ -17457,12 +17504,16 @@ fn load_segment(fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bo
     true
 
 # The interpreter whose NUL-terminated path is `name`. ENOEXEC when the path
-# is empty or not terminated, else why the file does not open.
+# is empty or not terminated, else why the file does not open; EIO for an
+# empty file, whose header Linux fails to read before the exec commits.
 fn open_interp(name: [u8]) -> Result<Program, i64>
     let n: i64 = name.len - 1
     if n < 1 or name[n] != 0
         return Err(ENOEXEC)
-    open_program(bytes_view(name, n))
+    let interp: Program = open_program(bytes_view(name, n))?
+    if interp.file_len == 0
+        return Err(EIO)
+    Ok(interp)
 
 # Where the interpreter was planted. `base` is the address of its vaddr 0.
 struct Planted
