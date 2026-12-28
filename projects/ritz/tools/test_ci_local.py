@@ -972,21 +972,27 @@ BESIDE = ("lx/disk4: INCONCLUSIVE the calling loop beside fsync: late 40% with I
           "without, over 25% both ways, so the host was too slow to judge it")
 
 
+ECHO = ("echo INCONCLUSIVE: over 259 ms with a CPU over 2.5 times the fastest, 18795 ticks: "
+        "an echo waited 285 ms from 30.104 s, after the last swap, at 12.410 s: slow beside it, "
+        "9291 us, steal 170 us, reference 41748 and 69540 ticks")
+
+
 def test_unjudged_checks_are_listed_in_the_summary_and_fail_nothing(capsys):
     """A live-swap boot whose CPUs all ran too slow (harland
-    tools/blackout_judge.py) and a boot test whose check could not judge it
+    tools/blackout_judge.py, its blackouts or its late echoes) and a boot test whose check could not judge it
     (boot_suite.py, under the test's key) pass their other checks and say so
     in one line each: the summary names them apart from the failures, each
     once, the last line counts them, and the exit stays 0."""
-    output = f"[build-all] {INCONCLUSIVE}\n{INCONCLUSIVE}\n[test-all] {BESIDE}\n{BESIDE}\n"
+    output = (f"[build-all] {INCONCLUSIVE}\n{INCONCLUSIVE}\n[test-all] {BESIDE}\n{BESIDE}\n"
+              f"[build-all] {ECHO}\n")
     rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["build-all"],
                           "train", output=output)
     out = capsys.readouterr().out
     assert rc == 0, out
-    assert "⚠ INCONCLUSIVE: 2 check(s)" in out, out
-    assert out.count(f"  - {INCONCLUSIVE}") == 1 and out.count(f"  - {BESIDE}") == 1, out
+    assert "⚠ INCONCLUSIVE: 3 check(s)" in out, out
+    assert all(out.count(f"  - {line}") == 1 for line in (INCONCLUSIVE, BESIDE, ECHO)), out
     last = out.strip().splitlines()[-1]
-    assert last.startswith("✓ all steps passed") and "2 INCONCLUSIVE" in last, last
+    assert last.startswith("✓ all steps passed") and "3 INCONCLUSIVE" in last, last
     # A judged blackout adds no heading.
     rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["build-all"],
                           "train", output="  a blackout of 4000 us: judged\n")

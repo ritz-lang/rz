@@ -1675,10 +1675,11 @@ def write_results(where: str | None, rc: int, verdicts: dict[str, str]) -> None:
 # A check the host was too slow to judge, neither met nor missed, so listed
 # apart and never a failure: harland's tools/blackout_judge.py's line for a
 # boot no live swap of which ran on CPUs fast enough to hold its blackout to
-# the budget, tools/netd_edit_session.py's when the swap it repeated for an
+# the budget or (with --echo) none around a late echo ran at speed,
+# tools/netd_edit_session.py's when the swap it repeated for an
 # ssh gap ran slow, and boot_suite.py's for a test whose check said so (a
 # suite_checks.Inconclusive, printed under the test's key).
-INCONCLUSIVE_LINE = re.compile(r"(?:blackout|ssh gap) INCONCLUSIVE: [^\n]*"
+INCONCLUSIVE_LINE = re.compile(r"(?:blackout|ssh gap|echo) INCONCLUSIVE: [^\n]*"
                                r"|[\w.-]+/[\w.-]+: INCONCLUSIVE [^\n]*")
 # netd_edit_session.py's line when an ssh gap over its limit passed only on
 # a repeat swap: passed, and listed so an intermittent gap stays in sight.

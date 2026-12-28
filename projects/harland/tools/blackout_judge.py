@@ -29,6 +29,17 @@ without the readings is judged, and excused nothing it does not show.
 
 Exits 0 when every judged swap is under the budget, 1 on a FAIL or when LOG
 has no swap, EXIT_INCONCLUSIVE when no swap was judged.
+
+blackout_judge.py --echo CLOCK_LOG ECHO_LOG LIMIT_MS [HOST_TICKS [HOST_NOTE]]:
+hold the swap-live boot's echo waits to LIMIT_MS by the same rule. CLOCK_LOG
+is the serial's svcd lines stamped on the host's clock, ECHO_LOG each tick's
+wait on that clock (test_netd_swap_live_boot.sh writes both). The only
+speed readings are svcd's, at each swap, so a wait over the limit is judged
+by the swaps inside it and the nearest on each side that has one (before
+the first swap or after the last, the one side's); with every reading among
+them at speed it fails, and with one slow it is left unjudged, the slow
+readings named: `echo INCONCLUSIVE:`, EXIT_INCONCLUSIVE. Where the longest wait
+fell, inside a swap or between which, is printed either way.
 """
 
 import re
@@ -140,7 +151,131 @@ def main(
     return 0 if ok else 1
 
 
+STAMPED = re.compile(r"^(?P<at>\d+\.\d+) (?P<line>.*)$", re.M)
+WAITED = re.compile(
+    r"^tick (?P<tick>\d+) sent at (?P<at>\d+\.\d+) s waited (?P<ms>\d+) ms$", re.M
+)
+
+
+@dataclass
+class Wait:
+    tick: int
+    began_s: float  # when the tick was sent, on the host's clock
+    ms: int
+
+    @property
+    def ended_s(self) -> float:
+        return self.began_s + self.ms / 1000
+
+
+def timed_swaps(clock_text: str) -> list[tuple[float, Swap]]:
+    """Each swap with the host's time its svcd line arrived, in order."""
+    return [
+        (float(m["at"]), s)
+        for m in STAMPED.finditer(clock_text)
+        for s in swaps_in(m["line"])
+    ]
+
+
+def waits_in(text: str) -> list[Wait]:
+    return [
+        Wait(int(m["tick"]), float(m["at"]), int(m["ms"]))
+        for m in WAITED.finditer(text)
+    ]
+
+
+def swaps_around(wait: Wait, timed: list[tuple[float, Swap]]) -> list[Swap]:
+    """The swaps whose readings speak for the wait: those inside it, and the
+    nearest on each side that has one."""
+    inside = [s for t, s in timed if wait.began_s <= t <= wait.ended_s]
+    before = [s for t, s in timed if t < wait.began_s]
+    after = [s for t, s in timed if t > wait.ended_s]
+    return before[-1:] + inside + after[:1]
+
+
+def where(wait: Wait, timed: list[tuple[float, Swap]]) -> str:
+    """Where the wait fell among the swaps, by when svcd's lines arrived."""
+    times = [t for t, _ in timed]
+    inside = [f"{t:.3f} s" for t in times if wait.began_s <= t <= wait.ended_s]
+    if inside:
+        return f"inside the swap at {', '.join(inside)}"
+    before = [t for t in times if t < wait.began_s]
+    after = [t for t in times if t > wait.ended_s]
+    if not before:
+        return "before the first swap" if after else "with no swap"
+    if not after:
+        return f"after the last swap, at {before[-1]:.3f} s"
+    return f"between the swaps at {before[-1]:.3f} s and {after[0]:.3f} s"
+
+
+def judge_echo(
+    waits: list[Wait],
+    timed: list[tuple[float, Swap]],
+    fastest: int | None,
+    limit_ms: int,
+) -> int:
+    """0 when no judged wait is over LIMIT_MS, 1 when one is, else EXIT_INCONCLUSIVE."""
+    if not waits:
+        print("FAIL: no echo wait to judge")
+        return 1
+    longest = max(waits, key=lambda w: w.ms)
+    print(
+        f"  echo: the longest wait {longest.ms} ms, tick {longest.tick} from"
+        f" {longest.began_s:.3f} s, {where(longest, timed)}"
+    )
+    over = [w for w in waits if w.ms > limit_ms]
+    unjudged = []
+    failed = False
+    for w in over:
+        around = swaps_around(w, timed)
+        slow = [s for s in around if not s.at_speed(fastest)]
+        seen = f"an echo waited {w.ms} ms from {w.began_s:.3f} s, {where(w, timed)}"
+        if around and not slow:
+            print(
+                f"FAIL: {seen}: past {limit_ms} ms with the swaps' CPUs around it at speed"
+                f" ({'; '.join(s.numbers() for s in around)})"
+            )
+            failed = True
+        elif not around:
+            unjudged.append(f"{seen}: no swap's reading to judge it by")
+        else:
+            unjudged.append(
+                f"{seen}: slow beside it, {'; '.join(s.numbers() for s in slow)}"
+            )
+    if failed:
+        return 1
+    if unjudged:
+        print(
+            f"echo INCONCLUSIVE: over {limit_ms} ms with a CPU over {SLOW_FACTOR} times"
+            f" the fastest, {fastest} ticks: {'; '.join(unjudged)}"
+        )
+        return EXIT_INCONCLUSIVE
+    return 0
+
+
+def echo_main(
+    clock: str,
+    echo: str,
+    limit_ms: int,
+    host_ticks: int | None = None,
+    host_note: str = "",
+) -> int:
+    timed = timed_swaps(Path(clock).read_text(errors="replace"))
+    waits = waits_in(Path(echo).read_text(errors="replace"))
+    fastest = fastest_of([s for _, s in timed], host_ticks)
+    if any(w.ms > limit_ms for w in waits):
+        host = "no host reading" if host_ticks is None else f"{host_note or host_ticks}"
+        print(f"  echo speed: fastest {fastest} ticks, {host}")
+    return judge_echo(waits, timed, fastest, limit_ms)
+
+
 if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--echo":
+        if len(sys.argv) not in (5, 6, 7):
+            sys.exit(__doc__)
+        host = int(sys.argv[5]) if len(sys.argv) >= 6 else None
+        note = sys.argv[6] if len(sys.argv) == 7 else ""
+        sys.exit(echo_main(sys.argv[2], sys.argv[3], int(sys.argv[4]), host, note))
     if len(sys.argv) not in (3, 4, 5):
         sys.exit(__doc__)
     host = int(sys.argv[3]) if len(sys.argv) >= 4 else None

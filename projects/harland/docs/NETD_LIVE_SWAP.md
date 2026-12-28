@@ -347,6 +347,13 @@ byte-exact, and no connection resets.
 three swaps, to the same build, to one a field newer and back, under a 1 GiB byte-checked stream and a
 100 ms ticker echoed through netd (the longest echo wait measured on the
 host), with `/sys/net/version` read nonstop, every blackout under 20 ms.
+Every tick must come back, at any speed. A wait over the worst blackout plus
+250 ms is judged as a blackout is: the host stamps svcd's serial lines on the
+ticker's clock, and `blackout_judge.py --echo` reads the speed of the swaps
+inside the wait and the nearest on each side that has one. With all at speed
+the wait fails; with one slow it is `echo INCONCLUSIVE:`, listed in the
+gate's summary. Measured, 20-168 ms on a quiet host, the longest as often
+between swaps as inside one.
 `tools/test_netd_edit_swap_boot.sh` covers the SSH session and the swap to a
 guest build: the host's OpenSSH client is logged in to Indium's own sshd,
 the other way round from the test above, and types a `date` every 100 ms.

@@ -47,33 +47,83 @@ def verdict(tmp_path, capsys):
     return run
 
 
+PASS, FAIL, UNJUDGED = 0, 1, blackout_judge.EXIT_INCONCLUSIVE
+LIMIT_MS = 259
+
+
+@pytest.fixture
+def echo_verdict(tmp_path, capsys):
+    """The swap-live boot's echo judge: SWAPS are (host s, blackout us,
+    budget), WAITS (host s, ms), each tick 100 ms after the last."""
+
+    def run(swaps, waits) -> tuple[int, str]:
+        clock = tmp_path / "serial.clock.log"
+        clock.write_text(
+            "".join(f"{at:.3f} {swapped(b, 0, budget)}" for at, b, budget in swaps)
+        )
+        echo = tmp_path / "echo.log"
+        echo.write_text(
+            "".join(
+                f"tick {n} sent at {at:.3f} s waited {ms} ms\n"
+                for n, (at, ms) in enumerate(waits)
+            )
+        )
+        status = blackout_judge.echo_main(str(clock), str(echo), LIMIT_MS)
+        return status, capsys.readouterr().out
+
+    return run
+
+
+AT_SPEED = [(4.0, 4000, JUDGED), (6.0, 3300, JUDGED), (8.0, 2900, JUDGED)]
+QUIET = [(t / 10, 90) for t in range(30, 120)]
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize(
-    "swaps, passes",
+    "swaps, waits, status",
     [
-        ([(4000, 0), (4100, 0), (3900, 0)], True),
+        ([(4000, 0), (4100, 0), (3900, 0)], None, PASS),
         # One slow swap, the host's steal inside it covering the excess.
-        ([(4000, 0), (28_600, 8_601), (4100, 0)], True),
+        ([(4000, 0), (28_600, 8_601), (4100, 0)], None, PASS),
         # One slow swap on a quiet host: netd's own.
-        ([(4000, 0), (28_600, 0), (4100, 0)], False),
+        ([(4000, 0), (28_600, 0), (4100, 0)], None, FAIL),
         # The steal leaves the swap at the budget.
-        ([(4000, 0), (28_600, 8_600), (4100, 0)], False),
+        ([(4000, 0), (28_600, 8_600), (4100, 0)], None, FAIL),
         # Every swap slowed by the host, each by what it stole: a loaded host.
-        ([(24_491, 9_000), (25_859, 10_000), (20_751, 2_000)], True),
+        ([(24_491, 9_000), (25_859, 10_000), (20_751, 2_000)], None, PASS),
         # A slow netd at full speed: what is left after the steal is over.
-        ([(31_000, 9_000), (32_000, 9_000), (30_500, 9_000)], False),
+        ([(31_000, 9_000), (32_000, 9_000), (30_500, 9_000)], None, FAIL),
         # The budget itself is over.
-        ([(4000, 0), (20_000, 0), (4100, 0)], False),
+        ([(4000, 0), (20_000, 0), (4100, 0)], None, FAIL),
         # The edit-swap boot's one swap.
-        ([(27_346, 12_000)], True),
-        ([(27_346, 0)], False),
+        ([(27_346, 12_000)], None, PASS),
+        ([(27_346, 0)], None, FAIL),
+        # The echo. Every wait within the limit passes, at any speed.
+        ([(4.0, 4000, SLOW), (6.0, 3300, SLOW)], QUIET, PASS),
+        # A late echo while the host ran at speed fails: one with a swap
+        # inside it, one between two swaps; one late echo at speed fails
+        # beside another left unjudged.
+        (AT_SPEED, QUIET + [(5.9, 285)], FAIL),
+        (AT_SPEED, QUIET + [(7.0, 285)], FAIL),
+        (AT_SPEED + [(10.0, 3000, SLOW)], QUIET + [(9.0, 400), (5.0, 285)], FAIL),
+        # Before the first swap or after the last, the one side's swap judges it.
+        (AT_SPEED, QUIET + [(10.5, 285)], FAIL),
+        (AT_SPEED, QUIET + [(3.0, 285)], FAIL),
+        # A slow swap before a late echo, inside it, or after it, leaves it
+        # unjudged.
+        ([(4.0, 4000, SLOW), (6.0, 3300, JUDGED)], QUIET + [(5.0, 285)], UNJUDGED),
+        (AT_SPEED + [(5.1, 3000, SLOW)], QUIET + [(5.0, 285)], UNJUDGED),
+        ([(4.0, 4000, JUDGED), (6.0, 3300, SLOW)], QUIET + [(5.0, 285)], UNJUDGED),
     ],
 )
-def test_judge(verdict, swaps, passes):
-    status, said = verdict("".join(swapped(*s) for s in swaps))
-    assert status == (0 if passes else 1), said
-    assert ("FAIL:" in said) != passes
-    assert "INCONCLUSIVE" not in said
+def test_judge(verdict, echo_verdict, swaps, waits, status):
+    if waits is None:
+        got, said = verdict("".join(swapped(*s) for s in swaps))
+    else:
+        got, said = echo_verdict(swaps, waits)
+    assert got == status, said
+    assert ("FAIL:" in said) == (status == FAIL), said
+    assert ("INCONCLUSIVE:" in said) == (status == UNJUDGED), said
 
 
 @pytest.mark.unit

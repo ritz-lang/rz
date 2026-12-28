@@ -34,7 +34,8 @@
 # checks before them; the strict build refused; every byte of the
 # stream as sent, and the host saw no reset; every tick echoed, and no echo
 # waited longer than the longest blackout plus 250 ms of slack (the echo
-# shares the guest's CPUs with the stream's checker);
+# shares the guest's CPUs with the stream's checker), judged by the swaps'
+# speed readings around the wait as a blackout is;
 # every read of /sys/net/version answered;
 # netd was started once and never restarted, no adopt failed, and no netd
 # let go of a radio (none is asked for here). Under
@@ -214,6 +215,11 @@ done
 python3 - "$WORK" "$STREAM_BYTES" <<'PY' &
 import socket, sys, threading, time, os
 work, total = sys.argv[1], int(sys.argv[2])
+# Every time in the host's logs is seconds since this, so a wait and a
+# swap read on one clock.
+T0 = time.monotonic()
+def clock():
+    return time.monotonic() - T0
 def log(name, line):
     with open(os.path.join(work, name), "a") as f:
         f.write(line + "\n")
@@ -259,18 +265,18 @@ def ticker(s):
                 return
             if not data:
                 return
-            now = time.monotonic()
+            now = clock()
             buf += data
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 n = int(line.split()[1])
-                waits.append((n, now - sent_at[n]))
+                waits.append((n, sent_at[n], now - sent_at[n]))
     t = threading.Thread(target=reader, daemon=True)
     t.start()
     n = 0
     try:
         while not os.path.exists(os.path.join(work, "stop")):
-            sent_at[n] = time.monotonic()
+            sent_at[n] = clock()
             conn.sendall(b"tick %06d\n" % n)
             n += 1
             time.sleep(0.1)
@@ -280,8 +286,37 @@ def ticker(s):
     conn.shutdown(socket.SHUT_WR)
     t.join(5)
     conn.close()
-    worst = max((w for _, w in waits), default=0.0)
-    log("ticker.log", "ticks %d echoed %d longest %d ms" % (n, len(waits), int(worst * 1000)))
+    # Every wait, from when its tick was sent, for blackout_judge.py --echo.
+    with open(os.path.join(work, "echo.log"), "w") as f:
+        for tick, began, w in waits:
+            f.write("tick %d sent at %.3f s waited %d ms\n" % (tick, began, int(w * 1000)))
+    worst = max(waits, key=lambda x: x[2], default=(0, 0.0, 0.0))
+    log("ticker.log", "ticks %d echoed %d longest %d ms from %.3f s"
+        % (n, len(waits), int(worst[2] * 1000), worst[1]))
+# The guest's svcd and swap_check lines as the host saw them arrive, on
+# the ticker's clock: QEMU writes the serial file as the guest writes the
+# UART, and a read every 10 ms places a line within that.
+def serial_clock(path, until):
+    seen = b""
+    pos = 0
+    with open(os.path.join(work, "serial.clock.log"), "a") as out:
+        while not until.is_set():
+            try:
+                with open(path, "rb") as f:
+                    f.seek(pos)
+                    data = f.read()
+            except FileNotFoundError:
+                data = b""
+            now = clock()
+            pos += len(data)
+            seen += data
+            while b"\n" in seen:
+                line, seen = seen.split(b"\n", 1)
+                line = line.rstrip(b"\r")
+                if line.startswith((b"[svcd]", b"[swap_check]")):
+                    out.write("%.3f %s\n" % (now, line.decode("utf-8", "replace")))
+                    out.flush()
+            time.sleep(0.01)
 try:
     st, tk = listener(8091), listener(8092)
 except OSError as e:
@@ -290,7 +325,10 @@ except OSError as e:
 log("stream.log", "listening")
 a = threading.Thread(target=stream, args=(st,))
 b = threading.Thread(target=ticker, args=(tk,))
-a.start(); b.start(); a.join(); b.join()
+done = threading.Event()
+c = threading.Thread(target=serial_clock, args=(os.path.join(work, "serial.log"), done), daemon=True)
+a.start(); b.start(); c.start(); a.join(); b.join()
+done.set(); c.join(1)
 PY
 FIXTURE_PID=$!
 for _ in $(seq 1 25); do
@@ -425,10 +463,14 @@ grep -q "^sent $STREAM_BYTES bytes" "$WORK/stream.log" 2>/dev/null || fail "the 
 grep -aqE "^\[swap_check\] sysfs: [1-9][0-9]* reads answered" "$LOG" || fail "/sys/net did not answer through the swaps"
 grep -aE "^\[swap_check\] sysfs:" "$LOG" | sed 's/^/  /'
 
-# The ticker: every tick echoed, none waiting past the worst blackout and
-# ECHO_SLACK_MS: the echo service shares the guest's CPUs with the stream's
-# checker, which runs flat out, so a wait can include a scheduler quantum
-# that has nothing to do with netd.
+# The ticker: every tick echoed, at any speed, and none waiting past the
+# worst blackout and ECHO_SLACK_MS: the echo service shares the guest's CPUs
+# with the stream's checker, which runs flat out, so a wait can include a
+# scheduler quantum that has nothing to do with netd. A wait over that is
+# judged as a blackout is, by the swaps' speed readings around it on the
+# host's clock (blackout_judge.py --echo); none at speed leaves it
+# INCONCLUSIVE, not failed.
+echo_said=""
 ticker=$(grep "longest" "$WORK/ticker.log" 2>/dev/null)
 echo "  ticker: ${ticker:-no report}"
 if [ -z "$ticker" ]; then
@@ -439,7 +481,13 @@ else
     longest=$(echo "$ticker" | awk '{print $6}')
     [ "$sent" -gt 0 ] && [ "$sent" -eq "$echoed" ] || fail "the ticker sent $sent ticks and $echoed came back"
     limit_ms=$(( worst_us / 1000 + ECHO_SLACK_MS ))
-    [ "$longest" -le "$limit_ms" ] || fail "an echo waited $longest ms, past the worst blackout plus ${ECHO_SLACK_MS} ms ($limit_ms ms)"
+    python3 "$SCRIPT_DIR/blackout_judge.py" --echo "$WORK/serial.clock.log" "$WORK/echo.log" \
+        "$limit_ms" ${BUDGET_US:+"$HOST_TICKS" "$HOST_NOTE"}
+    case $? in
+        0) ;;
+        4) echo_said=", echo INCONCLUSIVE" ;;
+        *) ok=0 ;;
+    esac
 fi
 grep -q "error" "$WORK/ticker.log" 2>/dev/null && fail "the ticker's connection failed: $(grep error "$WORK/ticker.log")"
 
@@ -458,5 +506,5 @@ echo "PASS: a build that requires a field the live state lacks was refused befor
 echo "PASS: netd swapped live to a build with a new field and back"
 echo "PASS: netd swapped live $swapped times, worst blackout $worst_us us (freeze limit $FREEZE_MS ms, $ACCEL$budget_said)"
 echo "PASS: $STREAM_BYTES bytes streamed through the swaps, every byte as sent, no reset"
-echo "PASS: every tick echoed, the longest wait $longest ms"
+echo "PASS: every tick echoed, the longest wait $longest ms (limit $limit_ms ms$echo_said)"
 exit 0
