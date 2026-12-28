@@ -420,6 +420,8 @@ class Session:
         home_key = self.home_key.search(out)
         self.check(started is not None, "login reports `login: session job J started`", out)
         self.check(session is not None, "the session reports `session: job J console`", out)
+        self.check(shell is not None, "the session names its shell (`session: shell is pid P`) "
+                   "before the shell's first prompt", out)
         job = started.group(1) if started else None
         if session is not None and job is not None:
             self.check(session.group(1) == job,
