@@ -1256,6 +1256,30 @@ def run_timeout() -> int:
     return int(os.environ.get(RUN_TIMEOUT_ENV, str(RUN_TIMEOUT_DEFAULT)))
 
 
+def run_as_group(cmd, *, timeout: int, cwd: str | None = None) -> subprocess.CompletedProcess:
+    """subprocess.run(cmd, capture_output=True, timeout=timeout), with the
+    child leading a process group of its own that is SIGKILLed as a whole on
+    a timeout or an exception here (Ctrl-C): subprocess.run would kill the
+    child alone and leave what it started running.
+
+    Raises subprocess.TimeoutExpired, as subprocess.run does.
+    """
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            cwd=cwd, process_group=0)
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except BaseException:
+        # The leader is not reaped yet, so its pid still names this group
+        # and no other.
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
 def run_test_binary(exe_path: str, cwd: Optional[str] = None,
                     update_snapshots: bool = False,
                     snapshot_state: Optional[str] = None,
@@ -1273,9 +1297,9 @@ def run_test_binary(exe_path: str, cwd: Optional[str] = None,
     """
     timeout = run_timeout()
     try:
-        result = subprocess.run(
+        result = run_as_group(
             [exe_path] + runner_args(update_snapshots, snapshot_state, name_filter),
-            capture_output=True, timeout=timeout, cwd=cwd)
+            timeout=timeout, cwd=cwd)
     except subprocess.TimeoutExpired:
         return FileResult(0, 1, [f"test binary timed out after {timeout}s"],
                           binary_ms=timeout * 1000, timed_out_s=timeout)

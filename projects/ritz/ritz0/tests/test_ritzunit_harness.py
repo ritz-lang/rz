@@ -478,3 +478,117 @@ def test_runner_args_hand_the_test_filter_to_ritzunit():
     args = test_runner.runner_args(name_filter="handshake")
     assert args[args.index("-f") + 1] == "handshake"
     assert "-f" not in test_runner.runner_args(name_filter="")
+
+
+# What a process left behind looks like: its cmdline starts with the test
+# binary's path, which is unique to the test's tmp_path. Zombies are dead.
+def _live_pids_running(exe: str) -> list:
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            argv0 = Path(f"/proc/{entry}/cmdline").read_bytes().split(b"\0", 1)[0]
+            stat = Path(f"/proc/{entry}/stat").read_text()
+        except OSError:
+            continue
+        state = stat.rsplit(")", 1)[1].split()[0]
+        if argv0 == exe.encode() and state not in ("Z", "X"):
+            pids.append(int(entry))
+    return pids
+
+
+def _wait_until_gone(pids_of, within_s: float) -> list:
+    """Poll `pids_of()` until it is empty or `within_s` passes; what is left."""
+    deadline = time.monotonic() + within_s
+    left = pids_of()
+    while left and time.monotonic() < deadline:
+        time.sleep(0.02)
+        left = pids_of()
+    return left
+
+
+def _kill_all(pids):
+    for pid in pids:
+        try:
+            os.kill(pid, 9)
+        except ProcessLookupError:
+            pass
+
+
+_SPINS = """\
+    [[test]]
+    fn spins() -> i32
+        loop
+            let x: i32 = 0
+    """
+
+
+@pytest.mark.integration
+def test_a_killed_runner_takes_its_test_child_with_it(package, tmp_path):
+    """AGAST #7467: the runner SIGKILLed while a test spins leaves no process
+    of that test running a second later."""
+    exe = _binary(package(_SPINS), tmp_path)
+    extra = ["-j", str(_jobs)] if _jobs is not None else []
+    runner = subprocess.Popen([exe, "--json", "-t", "60000", *extra],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.monotonic() + 10
+        while not [p for p in _live_pids_running(exe) if p != runner.pid]:
+            assert time.monotonic() < deadline, "the runner never forked the test"
+            time.sleep(0.02)
+        runner.kill()
+        runner.wait()
+        left = _wait_until_gone(lambda: _live_pids_running(exe), 1.0)
+        assert left == [], f"test child outlived its runner: {left}"
+    finally:
+        runner.kill()
+        runner.wait()
+        _kill_all(_live_pids_running(exe))
+
+
+@pytest.mark.integration
+def test_a_timed_out_binary_leaves_no_process(package, tmp_path, monkeypatch):
+    """AGAST #7467: RITZ_TEST_TIMEOUT ends the runner and the test it was
+    running, not just the runner."""
+    if _jobs is not None:
+        pytest.skip("one run is enough: -j does not change who is killed")
+    exe = _binary(package(_SPINS), tmp_path)
+    monkeypatch.setenv("RITZ_TEST_TIMEOUT", "1")
+    monkeypatch.setattr(test_runner, "TEST_TIMEOUT_MS", 60000)
+    try:
+        result = test_runner.run_test_binary(exe)
+        assert result.timed_out_s == 1
+        left = _wait_until_gone(lambda: _live_pids_running(exe), 1.0)
+        assert left == [], f"left running after the timeout: {left}"
+    finally:
+        _kill_all(_live_pids_running(exe))
+
+
+@pytest.mark.integration
+def test_a_timed_out_binary_takes_its_whole_process_group(tmp_path, monkeypatch):
+    """AGAST #7467: a test binary that is not ritzunit, and whose child asked
+    for no parent-death signal, is still ended with it on a timeout."""
+    if _jobs is not None:
+        pytest.skip("not a ritzunit binary: -j does not apply")
+    pidfile = tmp_path / "grandchild.pid"
+    wedged = tmp_path / "wedged"
+    wedged.write_text(f"#!/bin/sh\nsleep 30 &\necho $! > {pidfile}\nexec sleep 30\n")
+    wedged.chmod(0o755)
+    monkeypatch.setenv("RITZ_TEST_TIMEOUT", "1")
+    try:
+        result = test_runner.run_test_binary(str(wedged))
+        assert result.timed_out_s == 1
+        grandchild = int(pidfile.read_text())
+
+        def alive():
+            try:
+                stat = Path(f"/proc/{grandchild}/stat").read_text()
+            except OSError:
+                return []
+            return [] if stat.rsplit(")", 1)[1].split()[0] in ("Z", "X") else [grandchild]
+
+        assert _wait_until_gone(alive, 1.0) == [], "the background sleep outlived the timeout"
+    finally:
+        if pidfile.exists() and pidfile.read_text().strip():
+            _kill_all([int(pidfile.read_text())])

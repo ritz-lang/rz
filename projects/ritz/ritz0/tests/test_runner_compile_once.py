@@ -121,6 +121,14 @@ def run(tmp_path_factory):
         test_file = tmp_path / "test" / "test_compile_once.ritz"
         test_file.write_text(TEST_SOURCE)
         mp.setattr(test_runner.subprocess, "run", recording_run)
+        real_group = test_runner.run_as_group
+
+        def recording_group(cmd, *args, **kwargs):
+            """The test binary's run, which is not a subprocess.run."""
+            calls.append(list(map(str, cmd)))
+            return real_group(cmd, *args, **kwargs)
+
+        mp.setattr(test_runner, "run_as_group", recording_group)
         result = test_runner.run_test_file(str(test_file))
     return calls, result
 

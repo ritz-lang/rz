@@ -41,7 +41,8 @@ import ritzlib.os.env
 import ritzlib.fd { Fd, fd_adopt, SEEK_SET, SEEK_END, memfd_create }
 import ritzlib.process {
     fork, kill, wait_pid, try_wait_any, Reaped, ProcessResult, SigSet,
-    sigset_empty, sigset_of, set_dumpable, RlimitKind,
+    sigset_empty, sigset_of, set_dumpable, RlimitKind, process_id,
+    parent_process_id, set_parent_death_signal,
 }
 import ritzlib.timer { now_micros, now_millis }
 import ritzunit.wait_status
@@ -71,6 +72,10 @@ pub fn ritz_test_at(slot: *RitzTest, name: StrView, run: fn() -> i32)
 # ============================================================================
 
 const MFD_CLOEXEC: i32 = 1
+
+# What a test child exits with when its runner died before the child could
+# ask to die with it. Nobody reads it: the child's new parent reaps it.
+const ORPHANED_STATUS: i32 = 125
 
 # The pool and signal_name are compiled on both targets. Harland does not
 # fork, and ritzlib.sys keeps these Linux signal numbers off that target.
@@ -250,6 +255,22 @@ fn child_disable_core(opts: @RunOptions)
         Ok(_) => pass
         Err(_) => pass
 
+# A test child dies with its runner: nothing else would end a test that
+# never returns once the runner, which enforces its deadline, is gone.
+# False when the runner died before the request, which then arms nothing.
+# A refused request leaves the test to run as before.
+[[target_os = "linux"]]
+fn child_dies_with_runner(runner: i32) -> bool
+    match set_parent_death_signal(SIGKILL)
+        Ok(_) => pass
+        Err(_) => pass
+    parent_process_id() == runner
+
+# Harland's runner does not fork.
+[[target_os = "harland"]]
+fn child_dies_with_runner(runner: i32) -> bool
+    true
+
 # Run a test directly in the current process (no isolation).
 fn run_test_direct(test: *RitzTest) -> i32
     snapshot_set_context(test.name)
@@ -317,11 +338,14 @@ fn pool_launch(opts: @RunOptions, slot: @&PoolSlot, test: *RitzTest, pos: i64, o
     # must be there first. With one, the report stays buffered.
     if not slot.capture_fd.valid()
         out_flush()
+    let runner: i32 = process_id()
     var pid: i32 = 0
     match fork()
         Ok(side) =>
             match side
                 Child =>
+                    if not child_dies_with_runner(runner)
+                        sys_exit(ORPHANED_STATUS)
                     # === Child: the test sees the signal mask the runner started with ===
                     match old_mask.set_mask()
                         Ok(_) => pass
