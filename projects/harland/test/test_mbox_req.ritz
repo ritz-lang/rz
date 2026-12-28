@@ -1,0 +1,154 @@
+# sync/mbox_req.ritz's waits with a deadline and its silent CPUs, on one
+# thread: the BSP is CPU 0, and the stub clock runs CPU 1's safe point
+# whenever the BSP looks at it, unless CPU 1 is playing dead.
+
+import ritzlib.option
+import klog { klog_serial }
+import arch.x86_64.cpu_map { cpu_apic_ids }
+import sync.mbox { MboxMsg, MBOX_CREDIT, MBOX_CALL, MBOX_CALL_DONE, MBOX_FORWARD, mbox_msg, mbox_owed }
+import sync.mbox { mbox_post, mbox_take, mbox_stray_count }
+import sync.mbox { mbox_init, mbox_install, mbox_drain }
+import sync.mbox_req { PING_WINDOW, mbox_req_init, cpu_is_silent }
+import sync.mbox_req { mbox_request, mbox_wait_reply_until, ping_round }
+
+const BSP: i32 = 0
+const AP: i32 = 1
+const PINGS: u64 = 64
+
+var g_me: i32 = 0
+# CPU 1 runs its safe point when the clock is read; false: it never does.
+var g_ap_answers: bool = true
+var g_clock_reads: u64 = 0
+
+pub fn cpu_index() -> i32
+    g_me
+
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    pass
+
+pub fn lapic_eoi()
+    pass
+
+pub fn ap_call_run(kind: u32) -> i32
+    0
+
+pub fn tlb_serve(kind: u32, pml4: u64, vaddr: u64, pages: u64, mode: u64) -> u64
+    0
+
+pub fn cap_insert_serve(pid: u64, cap_type: u32, rights: u32, object_id: u64) -> u64
+    0
+
+pub fn net_publish_serve(pid: u64, handle: u64)
+    pass
+
+pub fn object_round_serve(pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
+    0
+
+# The clock: every read is a moment in which CPU 1 may serve its mailbox.
+# A silent CPU 1 lets the deadline pass at once.
+pub fn deadline_passed(deadline: u64) -> bool
+    g_clock_reads = g_clock_reads + 1
+    if not g_ap_answers
+        return true
+    let was: i32 = g_me
+    g_me = AP
+    mbox_drain()
+    g_me = was
+    false
+
+var g_mbox_mem: [2097152]u8
+
+fn fresh(ap_answers: bool)
+    klog_serial(false)
+    mbox_install(@g_mbox_mem[0])
+    mbox_init()
+    mbox_req_init()
+    g_me = BSP
+    g_ap_answers = ap_answers
+    g_clock_reads = 0
+    cpu_apic_ids[AP] = 11
+
+fn call() -> MboxMsg
+    var m: MboxMsg = mbox_msg(MBOX_CALL)
+    m.arg[1] = 1
+    m
+
+[[test]]
+fn test_ping_round_counts_every_pong_from_a_cpu_that_answers() -> i32
+    fresh(true)
+    assert ping_round(AP, PINGS, 0) == PINGS
+    assert not cpu_is_silent(AP)
+    assert mbox_owed(AP, BSP) == 0, "every ping taken"
+    assert mbox_owed(BSP, AP) == 0, "every pong taken"
+    0
+
+[[test]]
+fn test_request_to_a_cpu_that_answers_is_posted() -> i32
+    fresh(true)
+    assert mbox_request(AP, call())
+    assert mbox_owed(AP, BSP) == 1
+    0
+
+# A CPU that takes nothing: the ping round ends in no answer, and every call
+# after it is refused unsent, so the BSP never goes past its credit there
+# (which would stop the kernel) however many it tries.
+[[test]]
+fn test_silent_cpu_pinged_then_called_ends_in_no_answer_within_credit() -> i32
+    fresh(false)
+    assert ping_round(AP, PINGS, 0) == 0
+    assert cpu_is_silent(AP)
+    for k in 0..(MBOX_CREDIT * 2)
+        assert not mbox_request(AP, call()), "nothing more is sent"
+    assert mbox_owed(AP, BSP) == PING_WINDOW, "only the first window is left"
+    assert PING_WINDOW < MBOX_CREDIT
+    0
+
+# One unanswered call is enough: the CPU is silent from its timeout on.
+[[test]]
+fn test_unanswered_call_makes_the_cpu_silent() -> i32
+    fresh(false)
+    assert mbox_request(AP, call())
+    match mbox_wait_reply_until(AP, MBOX_CALL_DONE, 0, 0)
+        Some(_) => assert false, "no reply from a silent CPU"
+        None => pass
+    assert cpu_is_silent(AP)
+    assert not mbox_request(AP, call())
+    assert mbox_owed(AP, BSP) == 1
+    0
+
+[[test]]
+fn test_init_forgets_silent_cpus() -> i32
+    fresh(false)
+    assert ping_round(AP, PINGS, 0) == 0
+    mbox_req_init()
+    assert not cpu_is_silent(AP)
+    0
+
+# A wait with a deadline spends a FORWARD it meets as a wake (not a stray:
+# the sender's next move posts again), drops a late reply of its kind, and
+# returns its own reply.
+[[test]]
+fn test_reply_wait_until_spends_moves_and_drops_late_replies() -> i32
+    fresh(false)
+    g_me = AP
+    mbox_post(BSP, mbox_msg(MBOX_FORWARD))
+    var late: MboxMsg = mbox_msg(MBOX_CALL_DONE)
+    late.arg[0] = 6
+    mbox_post(BSP, late)
+    var mine: MboxMsg = mbox_msg(MBOX_CALL_DONE)
+    mine.arg[0] = 7
+    mbox_post(BSP, mine)
+    g_me = BSP
+    g_ap_answers = true
+    match mbox_wait_reply_until(AP, MBOX_CALL_DONE, 7, 0)
+        Some(m) => assert m.arg[0] == 7, "its own reply"
+        None => assert false, "the reply was in the box"
+    assert mbox_stray_count(BSP) == 1, "the late reply dropped"
+    assert not cpu_is_silent(AP)
+    g_me = AP
+    mbox_post(BSP, mbox_msg(MBOX_FORWARD))
+    g_me = BSP
+    match mbox_take(BSP)
+        Some(m) => assert m.kind == MBOX_FORWARD, "a fresh wake after the wait"
+        None => assert false, "the wake was spent, so this one posts"
+    0

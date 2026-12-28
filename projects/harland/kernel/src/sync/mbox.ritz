@@ -13,17 +13,29 @@
 # published it, `t + MBOX_SLOTS` once the owner took it (the next lap's free
 # value). Order is FIFO by ticket, so FIFO per producer.
 #
-# Sized so a producer never waits: the widest burst an owner's
-# ring takes is a KERNEL_INVLPG shootdown, which posts one request to every
-# started CPU at once and can hold every ack in flight before the BSP drains
-# them - up to MAX_CPUS - 1 acks. The boot ping keeps at most PING_WINDOW
-# pongs in flight, and each process has at most one FORWARD or RETURN in
-# flight, so MBOX_SLOTS = MAX_CPUS leaves room for all of it. A
-# producer that finds its slot taken logs `[mbox] full` and waits: an
-# assertion, not a path (rate-limited to one line per episode, below).
-# NET_PUBLISH adds at most one more: its own caller (net.ritz) gates a
-# second post while the first is still undrained, so it never grows past
-# one in flight regardless of how often after_pass calls it.
+# Sized by credit (SMP_SCALE.md 4.4), so a ring cannot fill: a sender holds
+# at most MBOX_CREDIT messages in any one CPU's ring, charged at the post
+# and refunded at the take, and a ring has MBOX_CREDIT slots for every CPU.
+# A post past its credit is a kernel bug: it logs `[mbox] over credit`
+# naming the sender, its destination and the kind, and stops. What one
+# sender can have in one ring at once:
+#
+#   requests  1: UNMAP, KERNEL_INVLPG, CAP_INSERT and OBJECT are each waited
+#             for with no timeout. CALL and the boot ping's PING_WINDOW
+#             PINGs time out (sync/mbox_req.ritz), and a CPU that misses
+#             one is sent nothing more, so a timeout leaves at most the
+#             PING_WINDOW it waited on
+#   replies   1 (the destination waits for one at a time), or PING_WINDOW pongs
+#   wake      1: FORWARD and RETURN only wake the receiver, whose pick finds
+#             every move from the `on` words, so a sender with a wake still
+#             in the ring posts no second one (move.claim, wake.clear)
+#   publish   1 NET_PUBLISH machine-wide (net.ritz gates the second post)
+#
+# The ping and the pong go opposite ways. The worst pair is a sender with a
+# timed-out ping window left in a silent CPU's ring that then sends it a
+# no-timeout request: PING_WINDOW + 1 request + 1 reply + 1 wake + 1 publish
+# = 8, exactly MBOX_CREDIT, with no slack. A new message kind, or a wider
+# PING_WINDOW, needs MBOX_CREDIT raised with it.
 #
 # test/test_smp_proto.ritz models the post and take steps below on TSO; each
 # step's comment names its step in that model ("post.reserve", ...).
@@ -125,16 +137,18 @@ struct MboxSlot
     seq: u64
     msg: MboxMsg
 
-# Slots per ring. Sized to MAX_CPUS so a KERNEL_INVLPG shootdown (one request
-# per started CPU, all acks possibly in flight at once) cannot fill it; the
-# seq arithmetic needs a power of two, and MAX_CPUS is 64.
-pub const MBOX_SLOTS: u64 = 64
+# Messages one sender may have in one CPU's ring at once.
+pub const MBOX_CREDIT: u64 = 8
+
+# Slots per ring: every CPU's credit. The seq arithmetic needs a power of
+# two, and MAX_CPUS is 64.
+pub const MBOX_SLOTS: u64 = MBOX_CREDIT * (MAX_CPUS as u64)
 
 # Every CPU's ring: CPU c's slots are [c * MBOX_SLOTS, c * MBOX_SLOTS + MBOX_SLOTS).
-# Not in .bss: MAX_CPUS * MBOX_SLOTS of these is 256 KiB, and that alone
-# puts the image past the physical 8 MiB OVMF keeps ACPI NVS in
-# (kernel/linker.ld). The boot installs the bytes from the kernel heap
-# (mbox_install) before mbox_init. A host test installs its own buffer.
+# Not in .bss: MAX_CPUS * MBOX_SLOTS of these is 2 MiB the image would
+# carry (tools/kernel_headroom.py). The boot installs the bytes from the
+# kernel heap (mbox_install) before mbox_init. A host test installs its own
+# buffer.
 var mbox_slots: *MboxSlot = null
 # The next ticket a producer draws (lock xadd from any CPU).
 var mbox_tail: [64]u64
@@ -148,16 +162,15 @@ var mbox_kicks: [64]u64
 var mbox_draining: [64]bool
 # Replies nobody waited for (a late answer after a timeout): the owner's count.
 var mbox_strays: [64]u64
-# FORWARD and RETURN messages each CPU took (the owner's count).
+# Moves posted to each CPU, one per FORWARD or RETURN asked for, posted or
+# covered by a wake already in flight (senders add atomically).
 var mbox_moves_in: [64]u64
-# CPU `c`'s ring is in a "full" episode (an atomic word: set by the first
-# producer that waited, cleared by the first producer after it that did
-# not), and how many enqueues waited during it. The "[mbox]
-# full" warning is one line per episode, not per producer, so a burst of
-# overruns cannot evict klog's crash ring; the line names the overrun's
-# message kind and sender, and the clear line its count.
-var mbox_full_episode: [64]u32
-var mbox_full_waits: [64]u64
+# Credit spent: messages CPU `from` has in CPU `to`'s ring, at
+# owed_index(to, from). The sender adds, the owner subtracts.
+var mbox_owed_count: [4096]u32
+# Bit `from` of CPU `to`'s word: a FORWARD or RETURN from `from` is in `to`'s
+# ring, not yet taken.
+var mbox_wake_from: [64]u64
 # A NET_PUBLISH a reply wait took, kept for this CPU's next drain (the owner
 # alone). One per CPU is enough: its sender (net.ritz) keeps at most one in
 # flight across the machine.
@@ -184,7 +197,16 @@ fn slot_of(cpu: i32, ticket: u64) -> *MboxSlot
     mbox_slots + (index as i64)
 
 fn valid_cpu(cpu: i32) -> bool
-    cpu >= 0 and cpu < MAX_CPUS
+    0 <= cpu < MAX_CPUS
+
+fn owed_index(to: i32, from: i32) -> i64
+    (to as i64) * (MAX_CPUS as i64) + (from as i64)
+
+fn is_wake(kind: u32) -> bool
+    kind == MBOX_FORWARD or kind == MBOX_RETURN
+
+fn wake_bit(from: i32) -> u64
+    (1 as u64) << (from as u64)
 
 # Empty every ring: slot i's seq is i, so ticket i finds it free. Call once
 # on the BSP before any CPU posts (main.ritz init_smp, before ap_boot_all).
@@ -197,8 +219,9 @@ pub fn mbox_init()
         mbox_draining[cpu] = false
         mbox_strays[cpu] = 0
         mbox_moves_in[cpu] = 0
-        mbox_full_episode[cpu] = 0
-        mbox_full_waits[cpu] = 0
+        mbox_wake_from[cpu] = 0
+        for from in 0..MAX_CPUS
+            mbox_owed_count[owed_index(cpu, from)] = 0
         mbox_kept_publish[cpu] = None
         mbox_kept_request[cpu] = None
         var i: u64 = 0
@@ -234,35 +257,19 @@ fn mbox_enqueue(to: i32, msg: MboxMsg)
     let t: u64 = atomic_fetch_add(@mbox_tail[to], 1)
     let slot: *MboxSlot = slot_of(to, t)
     # post.wait_free: the slot is ours once the owner freed lap t - MBOX_SLOTS.
+    # Every sender within its credit (mbox_charge) leaves it free: a ring
+    # holds every CPU's credit.
     if atomic_load(@(*slot).seq) != t
-        # The ring is full: an assertion, not a path. Log one line per
-        # episode (the first waiter), naming the overrun, and count the
-        # waits; the enqueue after the ring drains logs the count.
-        if atomic_cmpxchg(@mbox_full_episode[to], 0, 1) == 0
-            atomic_store(@mbox_full_waits[to], 0)
-            klog("[mbox] full: cpu ")
-            klog_dec(to as i64)
-            klog(" ticket ")
-            klog_dec(t as i64)
-            klog(" kind ")
-            klog_dec(msg.kind as i64)
-            klog(" from cpu ")
-            klog_dec(msg.from as i64)
-            klog("\n")
-        atomic_fetch_add(@mbox_full_waits[to], 1)
-        while atomic_load(@(*slot).seq) != t
-            cpu_pause()
-    else if atomic_cmpxchg(@mbox_full_episode[to], 1, 0) == 1
-        # The ring drained: close the episode with its wait count. Only the
-        # first enqueue after the drain closes it (the cmpxchg), so one
-        # episode is two lines at most.
-        let waits: u64 = atomic_load(@mbox_full_waits[to])
-        atomic_store(@mbox_full_waits[to], 0)
-        klog("[mbox] full cleared: cpu ")
+        klog("[mbox] full: cpu ")
         klog_dec(to as i64)
-        klog(" after ")
-        klog_dec(waits as i64)
-        klog(" waits\n")
+        klog(" ticket ")
+        klog_dec(t as i64)
+        klog(" kind ")
+        klog_dec(msg.kind as i64)
+        klog(" from cpu ")
+        klog_dec(msg.from as i64)
+        klog("\n")
+        unreachable("a mailbox ring filled with every sender within its credit")
     # post.body: the plain stores of the body.
     (*slot).msg = msg
     # post.publish: TSO retires stores in order, so a plain store of seq
@@ -271,11 +278,39 @@ fn mbox_enqueue(to: i32, msg: MboxMsg)
     compiler_barrier()
     volatile_store(@(*slot).seq, t + 1)
 
+# Spend one of `msg.from`'s credits in CPU `to`'s ring; past MBOX_CREDIT the
+# sender broke its bound, and the kernel stops naming it.
+fn mbox_charge(to: i32, msg: MboxMsg)
+    let from: i32 = msg.from as i32
+    if not valid_cpu(from)
+        unreachable("a mailbox message names no CPU as its sender")
+    let owed: u32 = atomic_fetch_add(@mbox_owed_count[owed_index(to, from)], 1)
+    if owed as u64 >= MBOX_CREDIT
+        klog("[mbox] over credit: cpu ")
+        klog_dec(from as i64)
+        klog(" to cpu ")
+        klog_dec(to as i64)
+        klog(" kind ")
+        klog_dec(msg.kind as i64)
+        klog("\n")
+        unreachable("a mailbox sender went past its credit")
+
 # Post `msg` to CPU `to`'s mailbox, then kick it (unless `to` is this CPU).
-# Mailbox posts always kick: they are rare (SMP_USER.md §4).
+# Mailbox posts always kick: they are rare (SMP_USER.md §4). A FORWARD or
+# RETURN whose sender already has one in `to`'s ring is counted and not
+# posted: the receiver has not taken that one yet, and its pick, after the
+# take, finds this move too.
 pub fn mbox_post(to: i32, msg: MboxMsg)
     if not valid_cpu(to)
         return
+    if is_wake(msg.kind)
+        atomic_fetch_add(@mbox_moves_in[to], 1)
+        # move.claim: the caller published the move (the `on` word) first;
+        # the locked or orders that store before the receiver's wake.clear.
+        let bit: u64 = wake_bit(msg.from as i32)
+        if (atomic_fetch_or(@mbox_wake_from[to], bit) & bit) != 0
+            return
+    mbox_charge(to, msg)
     mbox_enqueue(to, msg)
     mbox_kick(to)
 
@@ -296,6 +331,13 @@ pub fn mbox_take(cpu: i32) -> Option<MboxMsg>
     compiler_barrier()
     volatile_store(@(*slot).seq, head + MBOX_SLOTS)
     mbox_head[cpu] = head + 1
+    # The refund is locked, so a sender that sees it sees take.free too.
+    let from: i32 = msg.from as i32
+    atomic_fetch_sub(@mbox_owed_count[owed_index(cpu, from)], 1)
+    if is_wake(msg.kind)
+        # wake.clear: before the pick reads the `on` words, so a move
+        # published after that read finds the bit clear and posts.
+        atomic_fetch_and(@mbox_wake_from[cpu], ~wake_bit(from))
     Some(msg)
 
 # Work for CPU `cpu`'s safe point: a published message at the head, a kick
@@ -346,28 +388,21 @@ pub fn mbox_stray_count(cpu: i32) -> u64
         return 0
     mbox_strays[cpu]
 
-# FORWARD and RETURN messages CPU `cpu` has taken: on the BSP, the
-# forwarded syscalls it served.
+# Moves posted to CPU `cpu`: on the BSP, the forwarded syscalls it served.
 pub fn mbox_moves_in_count(cpu: i32) -> u64
     if not valid_cpu(cpu)
         return 0
-    mbox_moves_in[cpu]
+    atomic_load(@mbox_moves_in[cpu])
 
-# Enqueues to CPU `cpu` that found its ring full and waited (counted since
-# mbox_init). For test/test_mbox.ritz.
-pub fn mbox_full_waits_count(cpu: i32) -> u64
-    if not valid_cpu(cpu)
+# Messages CPU `from` has in CPU `to`'s ring, posted and not yet taken: the
+# credit it has spent there. 0 when either is no CPU.
+pub fn mbox_owed(to: i32, from: i32) -> u64
+    if not valid_cpu(to) or not valid_cpu(from)
         return 0
-    atomic_load(@mbox_full_waits[cpu])
+    atomic_load(@mbox_owed_count[owed_index(to, from)]) as u64
 
-# A FORWARD or RETURN taken: the move is published already, so this CPU's
-# next pick runs the process. Counted on this CPU.
-fn count_move()
-    let me: i32 = cpu_index()
-    mbox_moves_in[me] = mbox_moves_in[me] + 1
-
-# A message a reply wait took that is not its reply: a FORWARD or RETURN is
-# the move it is (a process forwarded to this CPU while it waited); a
+# A message a reply wait took that is not its reply: a FORWARD or RETURN
+# needs nothing more (the take spent its wake; the pick runs the process); a
 # NET_PUBLISH is kept for the next drain, as the wait runs inside kernel code
 # that is no safe point to serve it, and dropping it would leave its
 # sender's gate shut. A KERNEL_INVLPG is answered here: its sender waits for
@@ -376,9 +411,7 @@ fn count_move()
 # request is kept for the next drain, as it changes state this code may be
 # halfway through. What is left is a stray.
 pub fn mbox_set_aside(msg: MboxMsg)
-    if msg.kind == MBOX_FORWARD or msg.kind == MBOX_RETURN
-        count_move()
-    else if msg.kind == MBOX_NET_PUBLISH
+    if msg.kind == MBOX_NET_PUBLISH
         let me: i32 = cpu_index()
         if valid_cpu(me)
             mbox_kept_publish[me] = Some(msg)
@@ -386,7 +419,7 @@ pub fn mbox_set_aside(msg: MboxMsg)
         mbox_handle(msg)
     else if is_kept_request(msg.kind)
         mbox_keep_request(msg)
-    else
+    else if not is_wake(msg.kind)
         mbox_drop_stray(msg)
 
 fn is_kept_request(kind: u32) -> bool
@@ -465,15 +498,14 @@ fn mbox_handle(msg: MboxMsg)
         done.arg[0] = msg.arg[0]
         done.arg[1] = object_round_serve(msg.arg[1], msg.arg[2], msg.arg[3], msg.arg[4])
         mbox_post(msg.from as i32, done)
-    else if msg.kind == MBOX_FORWARD or msg.kind == MBOX_RETURN
-        count_move()
     else if msg.kind == MBOX_NET_PUBLISH
         # No reply: the sender left before this ran (NetPublishAsync).
         net_publish_serve(msg.pid, msg.arg[0])
-    else
+    else if not is_wake(msg.kind)
         # CALL_DONE, PONG, UNMAP_DONE and KERNEL_INVLPG_DONE are taken by
         # their waiter (apcall.ritz, mm/tlb.ritz); one that reaches the
-        # drain came after its waiter gave up.
+        # drain came after its waiter gave up. A FORWARD or RETURN needs
+        # nothing: its take spent the wake.
         mbox_drop_stray(msg)
 
 # Drain this CPU's mailbox at a safe point: clear the pending kick, serve a

@@ -44,6 +44,12 @@
 #   latch's seq), notify.wake (`lock cmpxchg` the waiter BLOCKED -> RUNNING;
 #   a failed CAS means nothing to do), notify.kick (read the waiter CPU's
 #   pc_idle; kick it if 1).
+# - Moves (proc/sched.ritz sched_finish_move, sync/mbox.ritz mbox_post and
+#   mbox_take): move.publish (store the process's `on` word), move.claim
+#   (set the sender's wake bit with a locked op: the kernel's `lock or`, a
+#   CAS here; already set means a wake from this CPU is in flight, so no
+#   post), then the post; on the owner, wake.clear (`lock and` the bit off)
+#   after take.free and before the pick reads the `on` words.
 # - CPU idle: idle.announce (IF=0, `xchg pc_idle, 1`), idle.recheck (a
 #   RUNNING process on this CPU or a non-empty mailbox: pc_idle = 0 and run
 #   it), idle.sleep (`sti; hlt`; on wake pc_idle = 0 and loop).
@@ -80,8 +86,9 @@ const BLOCKED: i64 = 2
 const SEEN: i64 = 0         # the seq the sleeper last saw (ShmWait's `seen`)
 
 # ---------------------------------------------------------------------------
-# A state is 64 bytes: memory, then each CPU's pc, flags, registers and
-# store buffer, then the "a check failed" flag. Every value fits a byte.
+# A state is 68 bytes: memory, then each CPU's pc, flags, registers and
+# store buffer, then the "a check failed" flag, then the moves case's words.
+# Every value fits a byte.
 
 const NCPU: i64 = 3
 const NREG: i64 = 4
@@ -96,10 +103,14 @@ const F_REG: i64 = 4        # NREG registers
 const F_BUFN: i64 = 8       # store-buffer depth
 const F_BUF: i64 = 9        # NBUF (address, value) pairs, oldest first
 const W_BAD: i64 = 61       # CPU0 + NCPU * CPU_W
-const SW: i64 = 64
+const ON0: i64 = 62         # the moved processes' `on` words: 1 once on CPU 0
+const ON1: i64 = 63
+const ON2: i64 = 64
+const WAKE: i64 = 65        # CPU 1's wake bit in CPU 0's mailbox
+const SW: i64 = 68
 
 struct St
-    w: [64]u8
+    w: [68]u8
 
 const NOREG: i64 = -1
 
@@ -157,6 +168,8 @@ enum Mut
     StiBeforeRecheck        # (f) `sti` before idle.recheck, then a plain `hlt`
     NoKickFence             # post.kick without kick.fence
     PickAnnounceStore      # plain store for pick.announce
+    NoCoalesce              # a post per move, no move.claim
+    ClearAfterPick          # wake.clear after the pick instead of before it
 
 enum Verdict
     Holds
@@ -164,6 +177,7 @@ enum Verdict
     Torn        # the consumer took a message lost, twice, torn or out of order
     BadState    # the state word holds neither RUNNING nor BLOCKED
     Lost        # the consumer finished without every message
+    Full        # a producer found its slot taken (only where the case forbids it)
 
 struct Run
     states: i64
@@ -178,6 +192,7 @@ var g_nops: [3]i64
 var g_cur: i64              # the CPU being written
 var g_init: St
 var g_want_mask: i64        # the consumer's mask at the end, or 0: no consumer
+var g_never_full: bool      # a producer waiting in post.wait_free is a failure
 
 fn at(base: i64) -> Addr
     Addr { base: base, ix: NOREG }
@@ -362,6 +377,48 @@ fn consumer_prog(m: Mut, count: i64)
     o_record("check", 1, 2)
     o_addi("take.next", 0, 1)
     o_bne("take.next", 0, imm(count), top)
+
+# CPU 1 moving the process whose `on` word is `on` to CPU 0, then waking
+# CPU 0 for it. Claim result: r1.
+fn move_prog(m: Mut, on: i64)
+    o_store("move.publish", at(on), imm(1))
+    var claimed: i64 = -1
+    if m != Mut.NoCoalesce
+        o_cas("move.claim", 1, at(WAKE), imm(0), imm(1))
+        claimed = o_beq("move.claim", 1, imm(0), 0)
+    post_prog(m, 1)
+    post_kick_prog(m)
+    if claimed >= 0
+        patch(claimed, here())
+
+# CPU 0 at its safe point: take every message, clearing the sender's wake
+# bit with each, then pick; it ends once all three moved processes are on
+# it, and otherwise halts until a kick. head: r0, scratch: r1.
+fn mover_owner_prog(m: Mut)
+    let top: i64 = o_flag(K.Cli, "drain.begin")
+    let check: i64 = o_load("take.check", 1, slot(SEQ, 0))
+    let empty: i64 = o_bne("take.check", 1, regp(0, 1), 0)
+    o_store("take.free", slot(SEQ, 0), regp(0, RING))
+    o_addi("take.next", 0, 1)
+    if m != Mut.ClearAfterPick
+        o_xchg("wake.clear", 1, at(WAKE), imm(0))
+    o_jmp("take.next", check)
+    patch(empty, here())
+    o_load("pick", 1, at(ON0))
+    let miss0: i64 = o_bne("pick", 1, imm(1), 0)
+    o_load("pick", 1, at(ON1))
+    let miss1: i64 = o_bne("pick", 1, imm(1), 0)
+    o_load("pick", 1, at(ON2))
+    let miss2: i64 = o_bne("pick", 1, imm(1), 0)
+    let all: i64 = o_jmp("pick", 0)
+    patch(miss0, here())
+    patch(miss1, here())
+    patch(miss2, here())
+    if m == Mut.ClearAfterPick
+        o_xchg("wake.clear", 1, at(WAKE), imm(0))
+    o_flag(K.StiHlt, "idle.sleep")
+    o_jmp("idle.sleep", top)
+    patch(all, here())
 
 # ---------------------------------------------------------------------------
 # The machine.
@@ -571,9 +628,20 @@ fn visit(s: *St) -> bool
     g_states += 1
     true
 
+# CPU `c` is in post.wait_free with its slot not yet free.
+fn waits_for_slot(s: *St, c: i64) -> bool
+    if done(s, c)
+        return false
+    let o: Op = op_at(c, get(s, cf(c, F_PC)))
+    o.kind == K.Await and o.step.eq("post.wait_free") and not can_step(s, c)
+
 fn state_ok(s: *St) -> Verdict
     if get(s, W_BAD) != 0
         return Verdict.Torn
+    if g_never_full
+        for c in 0..NCPU
+            if waits_for_slot(s, c)
+                return Verdict.Full
     let st: i64 = get(s, PSTATE)
     if st != RUNNING and st != BLOCKED
         return Verdict.BadState
@@ -635,6 +703,7 @@ fn machine_reset()
         put(@g_init, SLOT0 + k * SLOT_W + SEQ, k)
         k += 1
     g_want_mask = 0
+    g_never_full = false
 
 fn on_cpu(c: i64)
     g_cur = c
@@ -717,6 +786,22 @@ fn case_mailbox(m: Mut) -> Run
     g_want_mask = 30            # ids 1..4
     check()
 
+# Many processes on one AP forwarding at once: CPU 1 moves three to CPU 0,
+# whose ring has two slots, and no producer may find its slot taken. Each
+# move's wake is the mailbox's credit unit, so the ring must hold one wake
+# per sender, not one per process.
+fn case_moves(m: Mut) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, RUNNING)
+    g_never_full = true
+    on_cpu(0)
+    mover_owner_prog(m)
+    on_cpu(1)
+    move_prog(m, ON0)
+    move_prog(m, ON1)
+    move_prog(m, ON2)
+    check()
+
 fn holds(r: Run) -> bool
     r.states > 0 and r.verdict == Verdict.Holds
 
@@ -759,6 +844,11 @@ fn test_idle_cpu_wakes_for_a_post() -> i32
 fn test_mailbox_whole_fifo_exactly_once() -> i32
     if not holds(case_mailbox(Mut.Clean))
         return 1
+    0
+
+[[test]]
+fn test_moves_from_one_cpu_never_fill_the_ring() -> i32
+    assert holds(case_moves(Mut.Clean))
     0
 
 # ---------------------------------------------------------------------------
@@ -851,4 +941,19 @@ fn test_mut_sti_before_recheck_is_caught() -> i32
 fn test_mut_kick_without_fence_is_caught() -> i32
     if not red(case_idle_producer(Mut.NoKickFence), Verdict.Stuck)
         return 1
+    0
+
+# A post per move: three moves fill a two-slot ring, the overflow the
+# MAX_PROCS + 2 sizing argument claimed could not happen.
+[[test]]
+fn test_mut_post_per_move_fills_the_ring() -> i32
+    assert red(case_moves(Mut.NoCoalesce), Verdict.Full)
+    0
+
+# wake.clear after the pick: a move published after the pick read its `on`
+# word finds the bit still set and posts nothing, and the owner halts with
+# the process on it.
+[[test]]
+fn test_mut_wake_clear_after_pick_is_caught() -> i32
+    assert red(case_moves(Mut.ClearAfterPick), Verdict.Stuck)
     0

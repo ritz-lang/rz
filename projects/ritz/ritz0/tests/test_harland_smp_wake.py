@@ -32,7 +32,6 @@ WAITQ = SRC / "proc" / "waitq.ritz"
 CAP_TABLE = SRC / "cap" / "table.ritz"
 MBOX = SRC / "sync" / "mbox.ritz"
 TLB = SRC / "mm" / "tlb.ritz"
-APCALL = SRC / "arch" / "x86_64" / "apcall.ritz"
 DRIVER = SRC / "syscall" / "runtime" / "driver.ritz"
 SCHED = SRC / "proc" / "sched.ritz"
 SHM = SRC / "mm" / "shm.ritz"
@@ -89,16 +88,12 @@ def test_a_grant_is_written_by_the_cpu_its_process_is_on():
     assert "irq_owner_release(" in grant
 
 
-def test_a_reply_wait_keeps_the_moves_it_meets():
-    code = _code(MBOX)
-    aside = _body(code, "mbox_set_aside")
-    assert "MBOX_FORWARD" in aside and "MBOX_RETURN" in aside and "mbox_drop_stray(" in aside
-    wait = _body(code, "mbox_wait_reply")
-    assert "mbox_set_aside(" in wait and "mbox_drop_stray(" in wait
-    # The existing reply waits set other kinds aside too.
-    for path, name in ((TLB, "tlb_next_reply"), (APCALL, "ap_wait_reply")):
-        body = _body(_code(path), name)
-        assert "mbox_set_aside(" in body, (path, body)
+def test_the_tlb_reply_wait_sets_other_kinds_aside():
+    # mbox_wait_reply and mbox_req's wait are host-tested (test_mbox.ritz,
+    # test_mbox_req.ritz: moves spent, late replies dropped); TLB's wait
+    # must go through the same mbox_set_aside.
+    body = _body(_code(TLB), "tlb_next_reply")
+    assert "mbox_set_aside(" in body, body
 
 
 def test_only_the_bsp_sweeps_the_detach_timeout():

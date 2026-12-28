@@ -54,9 +54,9 @@ aims:
 That was the right first step, and it is the wrong destination. The
 assumptions no longer hold:
 
-- `MAX_PROCS` is 512 (proc/table.ritz:93) but `MBOX_SLOTS` is 64
-  (sync/mbox.ritz:130). The "never full" argument is void, and
-  `[mbox] full` has been seen.
+- `MAX_PROCS` is 512 (proc/table.ritz) but `MBOX_SLOTS` was 64, so the
+  "never full" argument was void and `[mbox] full` was seen. Mailboxes
+  are now sized by credit (section 4.4).
 - The heap belongs to the BSP and has no lock (mm/heap.ritz), so **any
   system call that allocates must forward.** This one rule causes most of
   the forwards.
@@ -192,10 +192,16 @@ cycle the waiters form. The host model in test_smp_proto.ritz is extended
 with N waiting CPUs that send requests to each other, and must pass every
 interleaving before any kernel code relies on the rule.
 
-Mailbox sizing changes with it. The MAX_PROCS+2 bound is replaced by
-credit: each sender holds at most K outstanding requests per destination,
-so a mailbox of `K × CPUs` slots cannot fill. A full mailbox is then a bug
-that panics with the sender's name, not a silent retry.
+Mailbox sizing changes with it, and has: the MAX_PROCS+2 bound is replaced
+by credit. Each sender holds at most `MBOX_CREDIT` (8) messages in any one
+CPU's ring, charged at the post and refunded at the take, so a ring of
+`MBOX_CREDIT × MAX_CPUS` slots cannot fill. FORWARD and RETURN are wakes,
+not work: the move is published in the process's `on` word, so a sender
+with a wake still in the ring posts no second one, and many processes on
+one CPU moving at once cost one slot. A post past its credit is a bug that
+logs `[mbox] over credit` with the sender's name and stops the kernel, not
+a silent retry. `test_smp_proto.ritz`'s moves case checks the wake under
+TSO; `test_mbox.ritz` checks the credit.
 
 Under this rule ST8's rounds (rule 3) run on the CPU of whoever asks: the
 pager for Clean, the reclaimer for reclaim (one per NUMA node or CPU group),

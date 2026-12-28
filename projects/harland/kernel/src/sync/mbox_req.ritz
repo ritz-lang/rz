@@ -1,0 +1,83 @@
+# Requests over the mailbox that wait for their reply until a deadline, and
+# the CPUs that stopped answering one (sync/mbox.ritz's credit).
+#
+# A wait that gives up leaves its request in the other CPU's ring, where it
+# keeps one of the sender's MBOX_CREDIT slots until that CPU takes it. A CPU
+# that leaves one request unanswered is marked silent, and mbox_request sends
+# it nothing more, so a CPU that never answers costs at most one wait's
+# worth of credit (PING_WINDOW) instead of stopping the kernel.
+#
+# The clock is an `extern` hook, as sync/mbox.ritz's cpu_index is: the kernel
+# supplies it (arch/x86_64/tsc.ritz) and test/test_mbox_req.ritz stubs it.
+
+import ritzlib.option
+import io { cpu_pause }
+import arch.x86_64.cpu_map { MAX_CPUS }
+import sync.mbox { MboxMsg, MBOX_PING, MBOX_PONG, mbox_msg, mbox_post, mbox_take, mbox_set_aside }
+
+# percpu.ritz: this CPU's cpu_map index.
+extern fn cpu_index() -> i32
+# tsc.ritz: whether the TSC is past `deadline`.
+extern fn deadline_passed(deadline: u64) -> bool
+
+# Pings in flight to one CPU at once in a ping round: within the sender's
+# credit with room for its other messages (sync/mbox.ritz's table), and over
+# one, so order is tested.
+pub const PING_WINDOW: u64 = 4
+
+# CPU `c` left a request unanswered (written by the CPU that waited). A boot
+# starts with none: this is .bss.
+var silent: [64]bool
+
+# Forget every silent CPU: a host test's reset between cases.
+pub fn mbox_req_init()
+    for cpu in 0..MAX_CPUS
+        silent[cpu] = false
+
+# Whether `cpu` left a request unanswered; false for no CPU.
+pub fn cpu_is_silent(cpu: i32) -> bool
+    0 <= cpu < MAX_CPUS and silent[cpu]
+
+# Post `msg` to `cpu`, unless `cpu` is silent: then nothing is sent and the
+# answer is false.
+pub fn mbox_request(cpu: i32, msg: MboxMsg) -> bool
+    if cpu_is_silent(cpu)
+        return false
+    mbox_post(cpu, msg)
+    true
+
+# Wait on this CPU's mailbox for a `kind` reply from `from` whose arg[0] is
+# `tag`, until `deadline`. Other messages are set aside (mbox_set_aside). None
+# when the deadline passes, and `from` is silent from then on.
+pub fn mbox_wait_reply_until(from: i32, kind: u32, tag: u64, deadline: u64) -> Option<MboxMsg>
+    let me: i32 = cpu_index()
+    while not deadline_passed(deadline)
+        match mbox_take(me)
+            Some(m) =>
+                if m.kind == kind and m.from as i32 == from and m.arg[0] == tag
+                    return Some(m)
+                mbox_set_aside(m)
+            None => cpu_pause()
+    if 0 <= from < MAX_CPUS
+        silent[from] = true
+    None
+
+# Ping `cpu` `count` times, PING_WINDOW in flight, until `deadline`: how many
+# pongs came back in order, each echoing its ping's number, before the first
+# miss. A silent CPU gets no ping.
+pub fn ping_round(cpu: i32, count: u64, deadline: u64) -> u64
+    var sent: u64 = 0
+    var answered: u64 = 0
+    while answered < count
+        while sent < count and sent - answered < PING_WINDOW
+            var ping: MboxMsg = mbox_msg(MBOX_PING)
+            ping.arg[0] = sent
+            if not mbox_request(cpu, ping)
+                return answered
+            sent = sent + 1
+        # The next pong must echo `answered`: one that echoes anything else
+        # is out of order (or lost one) and is dropped, and the wait runs out.
+        match mbox_wait_reply_until(cpu, MBOX_PONG, answered, deadline)
+            Some(_) => answered = answered + 1
+            None => return answered
+    answered
