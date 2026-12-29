@@ -521,8 +521,8 @@ fn emit_nd_elem_store(s: @&EmitterState, stmt: *Stmt, dst: *NdIndexPtr)
         store_val = s.emit_array_elem_narrow(val, sh.leaf_type, ty)
     s.emit_store_typed(ty, store_val, dst.reg)
 
-# `p[i] = v` with `p` a local.  True when it took `stmt`: it's
-# `*(p.data + i) = v`, or refused.
+# `p[i] = v` with `p` a local.  True when it took `stmt`: it's the
+# expression store `p[i] = v` (emit_assign_to_expr), or refused.
 fn emit_through_index_assign(s: @&EmitterState, stmt: *Stmt) -> bool
     var root: Expr = Expr { kind: ExprKind.Ident, span: stmt.span, ident: stmt.assign_target }
     var target: Expr = Expr {
@@ -530,13 +530,10 @@ fn emit_through_index_assign(s: @&EmitterState, stmt: *Stmt) -> bool
     }
     if through_slice_refused(s, @target)
         return true
-    let through: *LocalVar = match index_through(s, @target)
-        Some(t) => t
-        None => return false
-    var th: ThroughIndex
-    index_through_fill(s, @target, through_spill(s, through), @th)
+    if index_through(s, @target).is_none()
+        return false
     var store: Stmt = Stmt {
-        kind: StmtKind.Assign, span: stmt.span, if_cond: @th.deref, assign_value: stmt.assign_value
+        kind: StmtKind.Assign, span: stmt.span, if_cond: @target, assign_value: stmt.assign_value
     }
     emit_assign(s, @store)
     true
@@ -986,7 +983,11 @@ fn reject_untyped_store(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr, reas
     s.emit_ir_error_sv(stmt.span, msg.as_view())
 
 # The generic store: evaluate the place's address and the value, store at its type.
-fn assign_to_expr_generic(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr, orig_target: *Expr, orig_reach: OwnReach)
+#
+# `elem_of`: the array an element of which is stored, when the target, as
+# written, indexes an array view (`xs[i]` with `xs: @&[N]T`); null otherwise.
+fn assign_to_expr_generic(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr, orig_target: *Expr,
+                          orig_reach: OwnReach, elem_of: *Expr)
     # Determine the store type. For `*ptr = value` we want the POINTEE
     # type of `ptr` (the destination slot's type), not the value's type.
     # Otherwise storing an i64 RHS into an i32 slot writes 4 extra bytes.
@@ -1158,9 +1159,13 @@ fn assign_to_expr_generic(s: @&EmitterState, stmt: *Stmt, target_expr: *Expr, or
     # old value after v, before the store.  Only a literal `*p` target --
     # not an index the rewrites restated as a deref -- and never through
     # a `*T`, whose pointee may be uninitialised.
-    if orig_reach == OwnReach.Ref and orig_target.kind == ExprKind.Unary and orig_target.op == OpKind.Deref
-        if value_type == TypeKind.Struct and struct_name.len > 0
+    if value_type == TypeKind.Struct and struct_name.len > 0
+        let deref: bool = orig_target.kind == ExprKind.Unary and orig_target.op == OpKind.Deref
+        if orig_reach == OwnReach.Ref and deref
             own_drop_old_ref_value(s, ptr, struct_name)
+        else if elem_of != null
+            # LARB R39: an element of an array view, as of an array.
+            own_drop_old_elem(s, elem_of, ptr, struct_name)
     # Store based on value type
     if value_type == TypeKind.Struct and struct_name.len > 0
         # Struct store - emit: store %StructName %val, ptr %ptr
@@ -1227,9 +1232,13 @@ fn emit_assign_to_expr(s: @&EmitterState, stmt: *Stmt)
 
     # `(*p)[i] = v`, as `p[i] = v`.
     var th: ThroughIndex
+    var elem_of: *Expr = null
     match index_through(s, target_expr)
         Some(through) =>
-            index_through_fill(s, target_expr, through_spill(s, through), @th)
+            let view: *LocalVar = through_spill(s, through)
+            if target_expr == orig_target and lv_is_array_view(view)
+                elem_of = orig_target.left
+            index_through_fill(s, target_expr, view, @th)
             target_expr = @th.deref
         None => pass
 
@@ -1279,7 +1288,7 @@ fn emit_assign_to_expr(s: @&EmitterState, stmt: *Stmt)
         return
     if assign_to_deref(s, stmt, target_expr)
         return
-    assign_to_expr_generic(s, stmt, target_expr, orig_target, orig_reach)
+    assign_to_expr_generic(s, stmt, target_expr, orig_target, orig_reach, elem_of)
 
 
 # `ret i1` of a `-> bool` fn's value `e`: its condition, so `return a or b`

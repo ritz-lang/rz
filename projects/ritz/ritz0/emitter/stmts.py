@@ -651,7 +651,9 @@ class StmtEmitter:
             if isinstance(val.type, ir.ArrayType) and not isinstance(elem, ir.ArrayType):
                 raise EmitError(array_rules.ELEMENT_NOT_ARRAY, stmt.span)
             ptr = self.builder.gep(base, [ir.Constant(self.i32, 0), index])
-            self.builder.store(self._convert_type(val, elem, stmt.value), ptr)
+            val = self._convert_type(val, elem, stmt.value)
+            self._drop_old_element(stmt.target, ptr)
+            self.builder.store(val, ptr)
         elif isinstance(base.type, ir.PointerType):
             ptr = self.builder.gep(base, [index])
             val = self._convert_type(val, base.type.pointee)

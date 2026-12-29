@@ -83,6 +83,8 @@ STORES = {
     "nested_field": (_REF, _T + "    h.n.d = d(9)\n" + _T, 219345),
     "struct_field": (_REF, _T + "    h.n = Pair { d: d(8), e: d(9) }\n" + _T, 2318945),
     "element": (_REF, _T + "    h.xs[1] = d(9)\n" + _T, 512349),
+    "element_through_an_array_reference": (("xs: @&[2]D", "    var a: [2]D = [d(4), d(5)]\n", "@&a"),
+                                           _T + "    xs[1] = d(9)\n" + _T, 549),
     "whole_value": (_REF, _T + "    *h = H { a: d(6), n: Pair { d: d(7), e: d(8) }, xs: [d(9), d(9)] }\n" + _T,
                     1234567899),
     "option_field": (("m: @&Maybe", "    var x: Maybe = Maybe { held: Some(d(1)) }\n", "@&x"),
@@ -186,8 +188,7 @@ AWAITED = {
 
 # Row -> the ticket of what the compiler still gets wrong.
 GAPS = {
-    "ritz1": {"moved_field_assigned_again": 7349, "field_moved_on_one_path": 7349,
-              "moved_field_not_assigned_again": 7349, "field_of_a_temporary_moved_out": 7521,
+    "ritz1": {"field_of_a_temporary_moved_out": 7521,
               "part_of_a_part_of_a_temporary_moved_out": 7521,
               "field_of_an_awaited_value_moved_out": 7521, "part_of_an_awaited_value_moved_out": 7521},
 }

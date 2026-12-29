@@ -405,6 +405,21 @@ fn ao_lift_fn(ty: StrView, span: SrcSpan) -> *FnDef
     params.next = ao_param("gone", TypeKind.Ptr, TypeKind.Bool, strview_empty(), span)
     ao_fn(compile_join2(ty, "$lift"), params, TypeKind.Struct, ty, body, span)
 
+# `fn <F>$refill(p: *F, gone: *bool, v: F)`: `v` moved into a field a move
+# may have taken out, whose old value, if it is there, is dropped first.
+fn ao_refill_fn(ty: StrView, lift: *FnDef, span: SrcSpan) -> *FnDef
+    let args: *Expr = al_ident("p", span)
+    args.next = al_ident("gone", span)
+    let held: *Expr = al_unary(OpKind.Not, ao_deref("gone", span))
+    let body: *Stmt = al_if(held, al_expr_stmt(al_call(lift.name, args, span)), span)
+    let store: *Stmt = ao_store("p", al_ident("v", span), span)
+    body.next = store
+    store.next = ao_store("gone", al_false(span), span)
+    let params: *Param = ao_param("p", TypeKind.Ptr, TypeKind.Struct, ty, span)
+    params.next = ao_param("gone", TypeKind.Ptr, TypeKind.Bool, strview_empty(), span)
+    params.next.next = ao_value_param("v", ao_struct_ty(ty), span)
+    ao_fn(compile_join2(ty, "$refill"), params, TypeKind.Void, strview_empty(), body, span)
+
 fn ao_fns(lower: *AsyncLower, ty: AoSlotTy, span: SrcSpan) -> *AlSlotFns
     var cur: *AlSlotFns = lower.slot_fns
     while cur != null
@@ -418,9 +433,12 @@ fn ao_fns(lower: *AsyncLower, ty: AoSlotTy, span: SrcSpan) -> *AlSlotFns
     module_append_fn(lower.module, made.take)
     module_append_fn(lower.module, made.put)
     made.lift = null
+    made.refill = null
     if ty.size == 0
         made.lift = ao_lift_fn(ty.name, span)
         module_append_fn(lower.module, made.lift)
+        made.refill = ao_refill_fn(ty.name, made.lift, span)
+        module_append_fn(lower.module, made.refill)
     made.next = lower.slot_fns
     lower.slot_fns = made
     made
@@ -480,28 +498,57 @@ fn ao_any_gone(holder: StrView, l: *AlLocal, span: SrcSpan) -> *Expr
         part = part.part_next
     gone
 
-# Drop what is left of `holder`'s slot `l` once a part of it is moved out:
-# each part that is still there, in the fields' order; a moved one's flag is
-# cleared for the slot's next value.
+# The type of field `f` when it is a one-dimensional array of move-only
+# structs, which is no part: a move never takes it out by itself.
+fn ao_array_field_ty(lower: *AsyncLower, f: *StructField) -> Option<AoSlotTy>
+    let flat: bool = f.field_type == TypeKind.Array and f.array_shape == null
+    if not flat or f.array_elem_type != TypeKind.Struct
+        return None
+    if f.array_elem_type_name.len <= 0 or not ao_move_only(lower, f.array_elem_type_name)
+        return None
+    Some(AoSlotTy { name: f.array_elem_type_name, size: f.array_size })
+
+# Drop what is left of `holder`'s slot `l` once a part of it is moved out,
+# in the fields' order: each part that is still there, and each array of
+# move-only values; a moved part's flag is cleared for the slot's next value.
 fn ao_drop_rest(lower: *AsyncLower, holder: StrView, l: *AlLocal, span: SrcSpan) -> *Stmt
     let live: StrView = ao_live_name(l.name)
     let head: *Stmt = ao_assign(holder, live, al_false(span), span)
+    let st: *StructDef = match ao_struct(lower.module, l.type_name)
+        Some(found) => found
+        None => return head
     var last: *Stmt = head
-    var part: *AlLocal = l.parts
-    while part != null
-        let place: *Expr = ao_member(ao_member(al_ident(holder, span), l.name, span), part.part_field, span)
-        # The take's second argument is a flag to clear: the slot's, which is.
-        let flag: *Expr = ao_member(al_ident(holder, span), live, span)
-        let part_ty: AoSlotTy = ao_struct_ty(part.type_name)
-        var st: *Stmt = al_expr_stmt(ao_take(lower, part_ty, place, flag, span))
-        if part.part_used
-            let there: *Stmt = st
-            st = al_if(ao_member(al_ident(holder, span), part.part_flag, span), ao_assign(holder, part.part_flag, al_false(span), span), span)
-            st.if_else = there
-        last.next = st
-        last = st
-        part = part.part_next
+    var f: *StructField = st.fields
+    while f != null
+        match ao_drop_field(lower, holder, l, f, span)
+            Some(drop) =>
+                last.next = drop
+                last = drop
+            None => pass
+        f = f.next
     head
+
+# Drop field `f` of `holder`'s slot `l` for ao_drop_rest: a part, unless a
+# move took it out, or an array of move-only values; None for any other.
+fn ao_drop_field(lower: *AsyncLower, holder: StrView, l: *AlLocal, f: *StructField,
+                 span: SrcSpan) -> Option<*Stmt>
+    let place: *Expr = ao_member(ao_member(al_ident(holder, span), l.name, span), f.name, span)
+    # The take's second argument is a flag to clear: the slot's, which is.
+    let flag: *Expr = ao_member(al_ident(holder, span), ao_live_name(l.name), span)
+    let part: *AlLocal = match ao_part(l, f.name)
+        Some(found) => found
+        None =>
+            match ao_array_field_ty(lower, f)
+                Some(ty) => return Some(al_expr_stmt(ao_take(lower, ty, place, flag, span)))
+                None => return None
+    let there: *Stmt = al_expr_stmt(ao_take(lower, ao_struct_ty(part.type_name), place, flag, span))
+    if not part.part_used
+        return Some(there)
+    let gone: *Expr = ao_member(al_ident(holder, span), part.part_flag, span)
+    let cleared: *Stmt = ao_assign(holder, part.part_flag, al_false(span), span)
+    let drop: *Stmt = al_if(gone, cleared, span)
+    drop.if_else = there
+    Some(drop)
 
 # Drop `holder`'s slot `l`, if it holds a value: the whole of it, or what a
 # move of one of its parts left.
@@ -534,6 +581,17 @@ pub fn ao_drop_self(lower: *AsyncLower, l: *AlLocal, span: SrcSpan) -> *Stmt
 pub fn ao_lift_self(lower: *AsyncLower, l: *AlLocal, part: *AlLocal, span: SrcSpan) -> *Expr
     let args: *Expr = ao_slot_args(ao_member(al_self_field(l.name, span), part.part_field, span), al_self_field(part.part_flag, span))
     al_call(ao_fns(lower, ao_struct_ty(part.type_name), span).lift.name, args, span)
+
+# `<F>$refill(@self$.<l>.<f>, @self$.__gone$<l>$<f>, v)`: `l.f = v` for
+# the part `part` of slot `l`, which a move may have taken out.
+pub fn ao_refill_self(lower: *AsyncLower, l: *AlLocal, part: *AlLocal, v: *Expr,
+                      span: SrcSpan) -> *Stmt
+    let field: *Expr = ao_member(al_self_field(l.name, span), part.part_field, span)
+    let args: *Expr = ao_slot_args(field, al_self_field(part.part_flag, span))
+    v.next = null
+    args.next.next = v
+    let refill: StrView = ao_fns(lower, ao_struct_ty(part.type_name), span).refill.name
+    al_expr_stmt(al_call(refill, args, span))
 
 # `self$.__live$<name> = true`
 pub fn ao_set_live(name: StrView, span: SrcSpan) -> *Stmt
