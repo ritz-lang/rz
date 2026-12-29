@@ -352,3 +352,16 @@ def test_apic_x2apic_mode():
     # Every AP switches its own LAPIC to x2APIC before it reads its ID.
     entry = _body(code, "ap_entry")
     assert entry.index("x2apic_enable_local()") < entry.index("lapic_id()"), entry
+
+
+def test_bsp_is_cpu_0_whatever_the_madt_order():
+    """BSP_CPU is 0, so the BSP is renumbered to index 0 as soon as its APIC
+    ID is read, before the I/O APIC routes to it or an AP's boot is opened;
+    the behaviour is test/test_cpu_map.ritz."""
+    select = _body(_code(APIC), "apic_select_mode")
+    recorded = select.index("bsp_apic_id = lapic_id()")
+    renumbered = select.index("cpu_map_put_bsp_first(bsp_apic_id)")
+    assert recorded < renumbered < select.index("irq_ext_dest_detect()"), select
+    smp = _body(_code(KERNEL_SRC / "main.ritz"), "init_smp")
+    assert "cpu_gs_init(BSP_CPU)" in smp, "the BSP takes an index other than BSP_CPU"
+    assert "cpu_index_of_apic_id" not in smp, "the BSP is looked up by MADT position"
