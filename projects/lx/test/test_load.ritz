@@ -15,7 +15,7 @@ import libvm.machine {
 
 import lib.launch { launch_error }
 import lib.layout {
-    ACCOUNT_FILE_BYTES, GROUP_GPA, PASSWD_GPA,
+    ACCOUNT_FILE_BYTES, GROUP_GPA, HEAP_ROOM, PASSWD_GPA,
     ELF_FILE_GPA, ELF_FILE_MAX, KERNEL_SS, KSTACK_RSP, LOG_GPA, SAVE_NR, SAVE_R10, SAVE_R11,
     SAVE_R8, SAVE_R9, SAVE_RAX, SAVE_RCX, SAVE_RIP, SAVE_RFLAGS, SAVE_RDX, SAVE_RDI, SAVE_RSI,
     SAVE_RSP, SFMASK, STACK_HI, STACK_LO, EXEC_STACK_LO, STAR, USER_CS, USER_HI, USER_LO, IMAGE_HI, LOW_END,
@@ -112,7 +112,8 @@ fn test_layout_matches_the_machine_code() -> i32
     assert STACK_HI - STACK_LO == (8388608 as u64), "the stack matches RLIMIT_STACK"
     assert STACK_HI - EXEC_STACK_LO == (0x10000 as u64), "exec copies the top 64 KiB"
     assert EXEC_STACK_LO > STACK_LO, "the exec stack sits inside the initial one"
-    assert STACK_HI == (0x20800000 as u64), "stack top"
+    assert STACK_HI == (0x80800000 as u64), "stack top"
+    assert IMAGE_HI + HEAP_ROOM <= STACK_LO, "the largest image's break stops at the stack"
     assert WINDOW_GPA == (GDT_GPA & ~(PAGE - 1)), "the window starts at the GDT's page"
     0
 
@@ -306,7 +307,7 @@ fn test_a_static_program_past_64_mib_is_in_the_image_range() -> i32
 # What check_program says of a program whose load is `[start, end)`.
 fn checked(start: u64, end: u64) -> Result<(), ImageError>
     let file: [ONE_LOAD_BYTES]u8 = static_program(start, end)
-    check_program(@file)
+    check_program(@file, ONE_LOAD_BYTES as u64)
 
 [[test_helper]]
 fn assert_outside(start: u64, end: u64)
@@ -315,6 +316,33 @@ fn assert_outside(start: u64, end: u64)
             assert false, "outside the range"
         Err(e) =>
             assert e.describe().eq(ImageError.Outside.describe()), "and named as that"
+
+# hashicorp/aws 6.75.0's provider: three loads from 0x400000, the last
+# ending at 0x32f2df98, 815 MiB in.
+[[test]]
+fn test_a_static_program_past_512_mib_is_in_the_image_range() -> i32
+    assert checked(USER_LO, 0x32F2DF98).is_ok(), "the provider's loads fit"
+    0
+
+# Linux loads a fixed-address program of a gibibyte and more.
+[[test]]
+fn test_a_static_program_of_over_a_gibibyte_is_in_the_image_range() -> i32
+    assert checked(USER_LO, USER_LO + 0x48000000).is_ok(), "1.125 GiB of loads fit"
+    0
+
+# The host stages a program's head; its loads lie in the rest of the file.
+[[test]]
+fn test_check_program_plans_a_staged_head_against_the_files_length() -> i32
+    var head: [ONE_LOAD_BYTES]u8 = static_program(USER_LO, 0x32F2DF98)
+    let filesz: u64 = 0x182A4B11
+    endian_write_u64_le(@head, EHDR_BYTES + 32, filesz)
+    assert check_program(@head, filesz).is_ok(), "the file holds the load"
+    match check_program(@head, ONE_LOAD_BYTES as u64)
+        Ok(_) =>
+            assert false, "the head alone does not"
+        Err(e) =>
+            assert e.describe().eq(ImageError.Truncated.describe()), "and is named short"
+    0
 
 [[test]]
 fn test_check_program_takes_loads_up_to_the_image_range_and_no_further() -> i32
@@ -328,9 +356,9 @@ fn test_a_program_that_cannot_load_is_named_with_a_fix() -> i32
     let outside: LinuxError = launch_error(RunError.Program(ImageError.Outside))
     let why: String = outside.describe()
     assert why.as_view().eq("the program loads outside the memory it may use"), "what"
-    assert outside.fix().contains("between 0x400000 and 0x1fc00000"), "the range"
-    assert USER_LO == 0x400000 and IMAGE_HI == 0x1fc00000, "which is lxk's"
-    match check_program("#!/bin/sh")
+    assert outside.fix().contains("between 0x400000 and 0x7fc00000"), "the range"
+    assert USER_LO == 0x400000 and IMAGE_HI == 0x7fc00000, "which is lxk's"
+    match check_program("#!/bin/sh", 9)
         Ok(_) =>
             assert false, "a script is no program image"
         Err(e) =>

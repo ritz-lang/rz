@@ -5163,6 +5163,141 @@ static int root_checks(void) {
     return tally("root ");
 }
 
+#define ETXTBSY 26
+#define WIDE_PAGE 4096
+#define WIDE_LOADS 4
+
+/* A program of four one-page loads spread over 768 MiB: its image ends past
+ * 512 MiB, while its file is four pages. It checks the bytes at its start
+ * (0x400180), middle (0x10001000) and end (0x30003fff), writes its start's
+ * byte to stdout, waits for a byte on stdin, then checks a page it has not
+ * touched (0x20002000), and exits with a bit for each byte that was wrong:
+ *
+ *     xor %ebx,%ebx; cmpb $'S',0x400180; setne %al; or %al,%bl
+ *     cmpb $'M',0x10001000; setne %al; shl $1,%al; or %al,%bl
+ *     cmpb $'E',0x30003fff; setne %al; shl $2,%al; or %al,%bl
+ *     write(1, 0x400180, 1); read(0, -8(%rsp), 1)
+ *     cmpb $'L',0x20002000; setne %al; shl $3,%al; or %al,%bl
+ *     exit(%ebx)
+ */
+static const unsigned char wide_code[] = {
+    0x31, 0xdb, 0x80, 0x3c, 0x25, 0x80, 0x01, 0x40, 0x00, 0x53, 0x0f, 0x95,
+    0xc0, 0x08, 0xc3, 0x80, 0x3c, 0x25, 0x00, 0x10, 0x00, 0x10, 0x4d, 0x0f,
+    0x95, 0xc0, 0xd0, 0xe0, 0x08, 0xc3, 0x80, 0x3c, 0x25, 0xff, 0x3f, 0x00,
+    0x30, 0x45, 0x0f, 0x95, 0xc0, 0xc0, 0xe0, 0x02, 0x08, 0xc3, 0xb8, 0x01,
+    0x00, 0x00, 0x00, 0xbf, 0x01, 0x00, 0x00, 0x00, 0xbe, 0x80, 0x01, 0x40,
+    0x00, 0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05, 0x31, 0xc0, 0x31, 0xff,
+    0x48, 0x8d, 0x74, 0x24, 0xf8, 0xba, 0x01, 0x00, 0x00, 0x00, 0x0f, 0x05,
+    0x80, 0x3c, 0x25, 0x00, 0x20, 0x00, 0x20, 0x4c, 0x0f, 0x95, 0xc0, 0xc0,
+    0xe0, 0x03, 0x08, 0xc3, 0xb8, 0x3c, 0x00, 0x00, 0x00, 0x89, 0xdf, 0x0f,
+    0x05
+};
+
+/* Write the wide program to `path`: its untouched page holds `late`, and its
+ * last load starts at `last`. 0, or the open's errno. */
+static i64 write_wide(const char *path, char late, u64 last) {
+    static unsigned char file[WIDE_LOADS * WIDE_PAGE];
+    const u64 vaddr[WIDE_LOADS] = {0x400000, 0x10001000, 0x20002000, last};
+    for (u64 i = 0; i < sizeof file; i++) {
+        file[i] = 0;
+    }
+    file[0] = 0x7f;
+    file[1] = 'E';
+    file[2] = 'L';
+    file[3] = 'F';
+    file[4] = 2;                                /* ELFCLASS64 */
+    file[5] = 1;                                /* little-endian */
+    file[6] = 1;                                /* EV_CURRENT */
+    *(unsigned short *)(file + 16) = 2;         /* ET_EXEC */
+    *(unsigned short *)(file + 18) = 62;        /* EM_X86_64 */
+    *(u32 *)(file + 20) = 1;
+    *(u64 *)(file + 24) = 0x400200;             /* e_entry: wide_code */
+    *(u64 *)(file + 32) = 64;                   /* e_phoff */
+    *(unsigned short *)(file + 52) = 64;
+    *(unsigned short *)(file + 54) = 56;
+    *(unsigned short *)(file + 56) = WIDE_LOADS;
+    for (int i = 0; i < WIDE_LOADS; i++) {
+        unsigned char *ph = file + 64 + 56 * i;
+        *(u32 *)ph = 1;                         /* PT_LOAD */
+        *(u32 *)(ph + 4) = 5;                   /* PF_R | PF_X */
+        *(u64 *)(ph + 8) = (u64)i * WIDE_PAGE;
+        *(u64 *)(ph + 16) = vaddr[i];
+        *(u64 *)(ph + 24) = vaddr[i];
+        *(u64 *)(ph + 32) = WIDE_PAGE;
+        *(u64 *)(ph + 40) = WIDE_PAGE;
+        *(u64 *)(ph + 48) = WIDE_PAGE;
+    }
+    file[0x180] = 'S';
+    for (u64 i = 0; i < sizeof wide_code; i++) {
+        file[0x200 + i] = wide_code[i];
+    }
+    file[WIDE_PAGE] = 'M';
+    file[2 * WIDE_PAGE] = late;
+    file[4 * WIDE_PAGE - 1] = 'E';
+    i64 fd = sys3(SYS_open, path, 01101, 0755);
+    if (fd < 0) {
+        return fd;
+    }
+    i64 n = sys3(SYS_write, fd, file, sizeof file);
+    sys1(SYS_close, fd);
+    return n == (i64)sizeof file ? 0 : -1;
+}
+
+/* A program of a gibibyte and more loads as on Linux: its pages come from
+ * its file as it touches them. Its file is not written while it runs
+ * (ETXTBSY), and one put in its place leaves it the pages of the first.
+ * One that runs into lx's stack, which Linux has elsewhere, answers ENOMEM. */
+static void test_wide_program(void) {
+    static const char path[] = "/tmp/c6-wide";
+    static const char next[] = "/tmp/c6-wide-next";
+    static const char far[] = "/tmp/c6-wide-far";
+    int written = write_wide(path, 'L', 0x30003000) == 0 && write_wide(next, 'N', 0x30003000) == 0;
+    int to_child[2] = {-1, -1};
+    int from_child[2] = {-1, -1};
+    sys1(SYS_pipe, to_child);
+    sys1(SYS_pipe, from_child);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys2(SYS_dup2, to_child[0], 0);
+        sys2(SYS_dup2, from_child[1], 1);
+        const char *argv[2] = {path, 0};
+        sys3(SYS_execve, path, argv, 0);
+        sys1(SYS_exit, 99);
+    }
+    sys1(SYS_close, to_child[0]);
+    sys1(SYS_close, from_child[1]);
+    char ready = 0;
+    i64 got = sys3(SYS_read, from_child[0], &ready, 1);
+    check("wide program: an image ending 768 MiB in runs, its start, middle and end its file's",
+          written && got == 1 && ready == 'S', got == 1 ? ready : got);
+    i64 w = sys3(SYS_open, path, 01, 0);
+    check("wide program: its file does not open for writing as it runs (ETXTBSY)", w == -ETXTBSY, w);
+    if (w >= 0) {
+        sys1(SYS_close, w);
+    }
+    i64 cut = sys2(SYS_truncate, path, 0);
+    check("wide program: nor truncate", cut == -ETXTBSY, cut);
+    i64 moved = sys2(SYS_rename, next, path);
+    sys3(SYS_write, to_child[1], "g", 1);
+    int status = status_of(child);
+    check("wide program: a file put in its place leaves it the first file's pages",
+          moved == 0 && status == 0, status);
+    sys1(SYS_close, to_child[1]);
+    sys1(SYS_close, from_child[0]);
+    w = sys3(SYS_open, path, 01, 0);
+    check("wide program: its file opens for writing once it has gone", w >= 0, w);
+    if (w >= 0) {
+        sys1(SYS_close, w);
+    }
+    i64 placed = write_wide(far, 'L', 0x80003000);
+    const char *argv[2] = {far, 0};
+    i64 r = sys3(SYS_execve, far, argv, 0);
+    check("wide program: an image that runs into lx's stack, at 2 GiB, is ENOMEM", placed == 0 && r == -ENOMEM, r);
+    sys1(SYS_unlink, path);
+    sys1(SYS_unlink, next);
+    sys1(SYS_unlink, far);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -5207,6 +5342,7 @@ int main(void) {
     test_wait_and_priority();
     test_read_ahead_coherence();
     test_kept_program_pages();
+    test_wide_program();
     test_file_calls();
     test_shared_file_stores();
     test_limits();
