@@ -1,0 +1,106 @@
+# What the kernel heap's bytes hold (/sys/mem/heap_uses, docs/SMP_SCALE.md
+# 4.1 "How much memory the kernel needs")
+#
+# The heap's big users allocate through mm/heap.ritz kalloc_for and
+# kfree_for, which count the bytes asked for against a HeapUse in the
+# heap's HeapUses; every other kalloc is uncounted. HeapCounts.split turns
+# the counts, heap_used, the arena's free bytes and two finer counts (the
+# RAM tree's file contents, goliath's caches inside ritzlib's heap) into
+# the split /sys reports.
+#
+# The heap has one owner at a time (mm/heap.ritz "Ownership"), so the
+# counts take plain stores, as the heap's own state does. No hardware
+# access: the host tests run it as is (test/test_heap_use.ritz).
+
+# A counted user of the heap.
+pub enum HeapUse: u8
+    RamTree     # the RAM tree's store: file and directory blobs, its slot table and index
+    BootFiles   # initramfs files the RAM tree adopts in place
+    HeldFiles   # copies of pool files held for open fds
+    Ritzlib     # ritzlib's global heap: its slabs and large blocks
+    Tables      # per-process fs state, fd tables, cap tables
+
+# The bytes held for each HeapUse.
+pub struct HeapUses
+    bytes: [5]u64       # by index_of
+
+fn index_of(use: HeapUse) -> i64
+    match use
+        HeapUse.RamTree => 0
+        HeapUse.BootFiles => 1
+        HeapUse.HeldFiles => 2
+        HeapUse.Ritzlib => 3
+        HeapUse.Tables => 4
+
+impl HeapUses
+    # Nothing held for any use.
+    pub fn new() -> HeapUses
+        HeapUses { bytes: [0, 0, 0, 0, 0] }
+
+    # `bytes` more held for `use`.
+    pub fn add(self: @&HeapUses, use: HeapUse, bytes: u64)
+        let i: i64 = index_of(use)
+        self.bytes[i] = self.bytes[i] + bytes
+
+    # `bytes` held for `use` given back. A free of more than was counted
+    # leaves 0 rather than wrapping.
+    pub fn sub(self: @&HeapUses, use: HeapUse, bytes: u64)
+        let i: i64 = index_of(use)
+        self.bytes[i] = if self.bytes[i] < bytes then 0 else self.bytes[i] - bytes
+
+    # The bytes held for `use` now.
+    pub fn held(self: @HeapUses, use: HeapUse) -> u64
+        self.bytes[index_of(use)]
+
+# What the split works from, in bytes.
+pub struct HeapCounts
+    used: u64           # heap_used: the arena's extent and the large blocks' pages
+    free: u64           # the arena's free bytes
+    ram_tree: u64       # held for HeapUse.RamTree
+    ram_files: u64      # the RAM tree's blob bytes, a part of ram_tree
+    boot_files: u64     # HeapUse.BootFiles
+    held_files: u64     # HeapUse.HeldFiles
+    ritzlib: u64        # HeapUse.Ritzlib
+    goliath: u64        # goliath's caches, a part of ritzlib
+    tables: u64         # HeapUse.Tables
+
+# heap_used split by what holds it. The fields add up to heap_used, unless
+# the counts are more than it (a racy read): then `other` is 0.
+pub struct HeapSplit
+    ram_files: u64
+    ram_nodes: u64      # the rest of the RAM tree's store
+    boot_files: u64
+    held_files: u64
+    goliath: u64
+    ritzlib: u64        # the rest of ritzlib's heap
+    tables: u64
+    other: u64          # uncounted blocks, headers and freed space not yet trimmed
+    free: u64
+
+# `a - b`, or 0 when `b` is more.
+fn less(a: u64, b: u64) -> u64
+    if b > a then 0 else a - b
+
+# The smaller of two counts.
+fn least(a: u64, b: u64) -> u64
+    if a < b then a else b
+
+impl HeapCounts
+    # The split of `used`: a part is never more than the whole it is part
+    # of.
+    pub fn split(self: @HeapCounts) -> HeapSplit
+        let ram_files: u64 = least(self.ram_files, self.ram_tree)
+        let goliath: u64 = least(self.goliath, self.ritzlib)
+        let counted: u64 = self.ram_tree + self.boot_files + self.held_files + self.ritzlib +
+            self.tables + self.free
+        HeapSplit {
+            ram_files: ram_files,
+            ram_nodes: self.ram_tree - ram_files,
+            boot_files: self.boot_files,
+            held_files: self.held_files,
+            goliath: goliath,
+            ritzlib: self.ritzlib - goliath,
+            tables: self.tables,
+            other: less(self.used, counted),
+            free: self.free,
+        }

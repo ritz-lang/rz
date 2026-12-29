@@ -15,6 +15,7 @@ import fs.vfs {
     O_NONBLOCK, O_CLOEXEC
 }
 import fs.fd { FdKind, FdMemory, FdTable, fd_table_new }
+import proc.fwd_kinds { FdClass, OpenBranch, fwd_open_branch_current }
 import fs.pipe { PipeEnd, PipeSide, pipe_create, pipe_reader, pipe_writer, pipe_hold, pipe_release, pipe_read, pipe_write }
 import tty.pty {
     PtyEnd, PtySide, PtyWinsize, pty_create, pty_master, pty_slave,
@@ -57,7 +58,8 @@ import ritzlib.span { Span, span_from_ptr, span_from_strview, span_from_vec }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import goliath.blob_id { blob_id_eq, BlobId, blob_id_zero, blob_id_is_zero, blob_id_copy }
 import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size }
-import mm.heap { kalloc, kfree }
+import mm.heap { kalloc, kfree, kalloc_for, kfree_for }
+import mm.heap_use { HeapUse }
 import cap.namespace { cap_ns_allows, cap_ns_view }
 import cap.types { CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE }
 
@@ -142,11 +144,11 @@ struct KernelHeap
 
 impl FdMemory for KernelHeap
     fn take(self: @&KernelHeap, bytes: u64) -> Option<*u8>
-        let p: *u8 = kalloc(bytes)
+        let p: *u8 = kalloc_for(bytes, HeapUse.Tables)
         if p == null then None else Some(p)
 
-    fn give(self: @&KernelHeap, ptr: *u8)
-        kfree(ptr)
+    fn give(self: @&KernelHeap, ptr: *u8, bytes: u64)
+        let _ = kfree_for(ptr, bytes, HeapUse.Tables)
 
 struct FsProc
     pid: u64
@@ -372,13 +374,13 @@ pub fn fs_process_start(pid: u64) -> i32
         slot += 1
     if slot == FS_MAX_PROCS
         return Errno.Again as i32
-    let p: *FsProc = kalloc(sizeof(FsProc) as u64) as *FsProc
+    let p: *FsProc = kalloc_for(sizeof(FsProc) as u64, HeapUse.Tables) as *FsProc
     if p == null
         return Errno.NoMem as i32
     p.fds = match fd_table_new<FsFd, KernelHeap>(KernelHeap {})
         Ok(t) => t
         Err(e) =>
-            kfree(p as *u8)
+            let _ = kfree_for(p as *u8, sizeof(FsProc) as u64, HeapUse.Tables)
             return e as i32
     p.pid = pid
     p.parent = fs_current()
@@ -420,7 +422,7 @@ pub fn fs_process_end() -> i32
     fs_procs[fs_current()] = null
     fs_set_current(p.parent)
     p.fds.release()
-    kfree(p as *u8)
+    let _ = kfree_for(p as *u8, sizeof(FsProc) as u64, HeapUse.Tables)
     closed
 
 # Make process `pid`'s FsProc current: the scheduler switched to it
@@ -633,12 +635,14 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
     match cap_ns_view(p.pid as u32, path, open_rights(flags))
         Reached => pass
         Passage =>
+            fwd_open_branch_current(OpenBranch.Passage)
             return match fs_open_passage(p, path, flags)
                 Ok(fd) => fd as i64
                 Err(e) => e as i64
         Outside => return Errno.Perm as i64
 
     if route_is_null(path)
+        fwd_open_branch_current(OpenBranch.Null)
         return match fs_open_null(p, flags)
             Ok(fd) => fd as i64
             Err(e) => e as i64
@@ -646,6 +650,7 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
     # /sys is the kernel's own view (fs/sysdata.ritz): generated on
     # read, never stored, and never written.
     if route_is_sys(path)
+        fwd_open_branch_current(OpenBranch.Sys)
         return sys_open_sys(p, path, flags)
 
     # The shipped image and the root pool are read-only; a create there is
@@ -657,12 +662,15 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
     # directories) is opened in it (fs/kfs.ritz). Everything else is the
     # runtime tree.
     if kfs_is_durable(path)
+        fwd_open_branch_current(OpenBranch.Pool)
         return fs_open_pool(p, path, flags, mode)
     let ns: *Namespace = kfs_get()
     if ns == 0 as *Namespace
         return Errno.Inval as i64
     if (flags & O_DIRECTORY) != 0
+        fwd_open_branch_current(OpenBranch.RuntimeDir)
         return fs_open_dir(p, ns, path, flags)
+    fwd_open_branch_current(OpenBranch.RuntimeFile)
 
     # Resolve the path to a blob ID, and decide what O_CREAT / O_EXCL do
     # about it (fs/open_plan.ritz): in the runtime tree a create happens
@@ -674,6 +682,7 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
     var create: WriteMode = WriteMode.Keep
     match plan
         CreateNow =>
+            fwd_open_branch_current(OpenBranch.RuntimeCreate)
             # Create the file with empty content and the caller's mode
             let create_result: i32 = kfs_persist_create(path, mode)
             if create_result != 0
@@ -2228,6 +2237,38 @@ pub fn fs_read_is_local(fd: i32) -> bool
         NotPool => true
         File(o) => o.is_local()
         Dir(_) => true
+
+# The kind of fd `fd` is in the current process, for the forwarded-call
+# counts (proc/fwd_kinds.ritz): what its table says, and for a file, its
+# row's pool, /sys or runtime-tree origin.
+pub fn fs_fd_class(fd: i32) -> FdClass
+    let p: *FsProc = fs_current_proc()
+    if p == 0 as *FsProc
+        return FdClass.Closed
+    let kind: FdKind = match p.fds.kind(fd)
+        Some(k) => k
+        None => return FdClass.Closed
+    match kind
+        Stdio => FdClass.Console
+        Pipe => FdClass.Pipe
+        Pty => FdClass.Pty
+        Null => FdClass.Null
+        Op => FdClass.PoolOp
+        File =>
+            match p.fds.data(fd)
+                Some(d) => file_class(@d.file)
+                None => FdClass.Closed
+
+# A file fd's kind: a pool call in flight, a pool file or directory, a /sys
+# snapshot or a runtime-tree file.
+fn file_class(f: @FsFile) -> FdClass
+    match f.op
+        Some(_) => return FdClass.PoolOp
+        None => pass
+    match f.pool
+        NotPool => if f.sys then FdClass.Sys else FdClass.RuntimeFile
+        File(_) => FdClass.PoolFile
+        Dir(_) => FdClass.PoolDir
 
 # Whether closing `fd` touches only this process's rows, so an AP may
 # serve it: a runtime-tree file with nothing to publish or free, or a pool
