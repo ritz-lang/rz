@@ -41,7 +41,7 @@ import ritzlib.span
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option
 import ritzlib.os.pid { process_id }
-import ritzlib.process { ForkResult, fork, wait_pid }
+import ritzlib.process { ForkResult, fork, signal_ignore, sigset_of, wait_pid }
 import ritzlib.result
 import ritzlib.command
 import ritzlib.errno { Errno }
@@ -51,7 +51,7 @@ import ritzlib.job { Job }
 import ritzlib.fs { cwd, is_dir, path_exists, read_file, symlink, unlink }
 import ritzlib.os.user { ROOT_USER_ID, user_id }
 import ritzlib.time { Duration, duration_ms, duration_secs, sleep_ms }
-import ritzlib.testlib { sandbox_path }
+import ritzlib.testlib { capture, sandbox_path }
 import ritzlib.async.runtime { Runtime, deadline_in, pause }
 import ritzlib.instant { Instant }
 
@@ -1285,4 +1285,42 @@ fn test_run_as_is_unsupported_on_harland() -> i32
     var cmd: Command = Command.new("/bin/true")
     cmd.run_as(NOBODY, NOBODY)
     assert spawn_errno(cmd.spawn()) == Errno.NoSys.code(), "Harland has no users to run as"
+    0
+
+# A parent's SIGPIPE ignored and SIGUSR1 blocked, as a server sets them for
+# itself; cat shows the signal state its spawn gave it.
+const SIGUSR1_FOR_TEST: i32 = 10
+const SIGPIPE_HEX_DIGIT: i64 = 4            # SigIgn's bit 12 is in its 4th hex digit from the right
+const ODD_HEX_DIGITS: StrView = "13579bdf"  # those with the low bit, SIGPIPE's, set
+
+[[target_os = "linux"]]
+fn spawn_under_server_signals() -> i32
+    if signal_ignore(SIGPIPE).is_err() or sigset_of(SIGUSR1_FOR_TEST).block().is_err()
+        return 2
+    let cat: String = find_command("cat").unwrap_or(string_from("/bin/cat"))
+    var cmd: Command = Command.new(cat.as_view())
+    cmd.arg("/proc/self/status")
+    match cmd.spawn()
+        Ok(child) =>
+            var running: Child = child
+            exit_of(@&running)
+        Err(_) => 3
+
+[[target_os = "linux"]]
+[[test]]
+fn test_spawn_starts_the_child_with_no_signal_blocked_and_sigpipe_default() -> i32
+    match capture(spawn_under_server_signals)
+        Ok(got) =>
+            assert got.status.exit_code == 0, "cat ran under the server's signal state"
+            let text: String = string_from_bytes(got.output())
+            let status: StrView = text.as_view()
+            let blocked: StrView = status_field(status, "SigBlk")
+            assert blocked.eq("0000000000000000"), "nothing is blocked in the child"
+            let ignored: StrView = status_field(status, "SigIgn")
+            assert ignored.len == 16, "SigIgn is a 64-bit mask"
+            let digit: u8 = ignored.get(ignored.len - SIGPIPE_HEX_DIGIT)
+            let pipe_ignored: bool = ODD_HEX_DIGITS.find_byte(digit) < ODD_HEX_DIGITS.len
+            assert not pipe_ignored, "SIGPIPE is not ignored in the child"
+        Err(_) =>
+            assert false, "the body ran"
     0

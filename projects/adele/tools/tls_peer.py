@@ -9,7 +9,8 @@
 # with a card: `allow` or `deny` an approval card, answer a
 # question card `blue`, or `none` (leave every card unanswered). Chats after
 # the first say `--later` when it is given. With `--kill-pidfile PATH`, the
-# process named in PATH is killed before each later chat is sent.
+# process named in PATH is killed before each later chat is sent. With
+# `--wait-file PATH`, the first human chat waits until PATH exists.
 # GET /api/conversations/<room>/messages/ answers HISTORY, whose answer
 # carries `--secret`, and records the request's Authorization header in
 # history_auth. Each connection is served on a thread of its own, so the
@@ -58,6 +59,13 @@ def history_body(room, secret):
     ]
     return json.dumps({"room_id": room, "count": len(messages), "offset": 0,
                        "limit": 50, "messages": messages})
+
+
+def wait_for(path, limit_s=30):
+    waited = 0.0
+    while not os.path.exists(path) and waited < limit_s:
+        time.sleep(0.05)
+        waited += 0.05
 
 
 def kill_named(pidfile):
@@ -275,7 +283,8 @@ def lamp_out(value):
     return value.get("type") == "claude_thinking" and value.get("status") in ("complete", "error")
 
 
-def do_websocket(conn, head, target, directory, sentence, ignored, turns, answer, later, kill_pidfile):
+def do_websocket(conn, head, target, directory, sentence, ignored, turns, answer, later, kill_pidfile,
+                 wait_file):
     write_file(os.path.join(directory, "ws_target"), target)
     key = header(head, "sec-websocket-key")
     accept = accept_value(key)
@@ -289,6 +298,8 @@ def do_websocket(conn, head, target, directory, sentence, ignored, turns, answer
     conn.sendall(preface.encode("ascii"))
     conn.sendall(join_frame())
     conn.sendall(chat_frame(ignored, False, "claude", "adele-linux"))
+    if wait_file != "":
+        wait_for(wait_file)
     conn.sendall(chat_frame(sentence, None))
     left = turns
     conn.settimeout(45)
@@ -329,7 +340,8 @@ def do_websocket(conn, head, target, directory, sentence, ignored, turns, answer
     return False
 
 
-def handle(conn, directory, sentence, minted, short, ignored, turns, answer, later, kill_pidfile, secret):
+def handle(conn, directory, sentence, minted, short, ignored, turns, answer, later, kill_pidfile, secret,
+           wait_file):
     parsed = read_http(conn)
     if parsed is None:
         return False
@@ -343,7 +355,7 @@ def handle(conn, directory, sentence, minted, short, ignored, turns, answer, lat
     path = target.split("?", 1)[0]
     if method == "GET" and path.startswith("/ws/"):
         return do_websocket(conn, head, target, directory, sentence, ignored, turns, answer,
-                            later, kill_pidfile)
+                            later, kill_pidfile, wait_file)
     if method == "GET" and path.startswith("/api/conversations/") and path.endswith("/messages/"):
         append_file(os.path.join(directory, "history_auth"), header(head, "authorization") + "\n")
         room = path[len("/api/conversations/"):-len("/messages/")]
@@ -377,7 +389,7 @@ def listen(directory):
 
 
 def serve_room(directory, sentence, minted, short, deadline_s, ignored, turns, answer,
-               later, kill_pidfile, secret):
+               later, kill_pidfile, secret, wait_file):
     cert, key = ensure_cert(directory)
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
@@ -395,7 +407,7 @@ def serve_room(directory, sentence, minted, short, deadline_s, ignored, turns, a
             return
         try:
             if handle(tls, directory, sentence, minted, short, ignored, turns, answer,
-                      later, kill_pidfile, secret):
+                      later, kill_pidfile, secret, wait_file):
                 done.set()
         except OSError:
             pass
@@ -487,8 +499,9 @@ def main():
     later = arg("--later", "")
     kill_pidfile = arg("--kill-pidfile", "")
     secret = arg("--secret", "")
+    wait_file = arg("--wait-file", "")
     serve_room(directory, sentence, minted, short, deadline_s, ignored, turns, answer,
-               later, kill_pidfile, secret)
+               later, kill_pidfile, secret, wait_file)
     return 0
 
 

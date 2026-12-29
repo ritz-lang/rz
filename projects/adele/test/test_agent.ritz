@@ -9,7 +9,8 @@
 # A fresh Steven's first chat carries the room's earlier messages, fetched
 # with the room's token and scrubbed of it. A tool that runs past the
 # silence limit, with Steven printing its progress, finishes its turn; a
-# Steven killed between turns resumes its session; a Steven silent past the
+# Steven killed between turns resumes its session, and one that cannot, even
+# gone before its chat is written, is replaced; a Steven silent past the
 # limit is stopped, with what it started, and the room is told.
 import ritzlib.command { Child, Command, find_command }
 import ritzlib.errno { Errno }
@@ -162,10 +163,21 @@ struct Told
     frames: String              # what the room was sent
     asked: String               # Steven's requests, one a line
 
+# How one_room runs Steven: the built one, or a fixture that wraps it; and
+# the file the room peer waits for before it chats, or "".
+struct Stevens
+    fixture: StrView
+    wait_file: StrView
+
+fn plain_steven() -> Stevens
+    Stevens { fixture: "", wait_file: "" }
+
 # Start adele on `state`, let the room chat `sentence` once, and wait for
 # adele to end with the room. Steven looks at the state file in its turn.
 [[test_helper]]
-fn one_room(dir: StrView, workspace: StrView, state: StrView, sentence: StrView) -> Told
+fn one_room(
+    dir: StrView, workspace: StrView, state: StrView, sentence: StrView, how: Stevens
+) -> Told
     let adele: String = built_bin("adele", "adele")
     let steven: String = built_bin("steven", "steven")
     assert mkdir_all(dir).is_ok(), "the room's directory was made"
@@ -174,7 +186,10 @@ fn one_room(dir: StrView, workspace: StrView, state: StrView, sentence: StrView)
     let account: String = path_join(workspace, "account.env")
     expect_write(replies.as_view(), look_replies(state).as_view())
     expect_write(account.as_view(), "CLAUDE_CODE_OAUTH_TOKEN=unused\n")
-    let peer: PeerArgs = PeerArgs { sentence: sentence, later: "", turns: 1, answer: "none", kill_pidfile: "", secret: TOKEN }
+    let peer: PeerArgs = PeerArgs {
+        sentence: sentence, later: "", turns: 1, answer: "none", kill_pidfile: "", secret: TOKEN,
+        wait_file: how.wait_file,
+    }
     var room: Running = match spawn_peer(python_bin().as_view(), peer_script().as_view(), "room", dir, @peer)
         Ok(proc) => proc
         Err(_) =>
@@ -183,7 +198,15 @@ fn one_room(dir: StrView, workspace: StrView, state: StrView, sentence: StrView)
     defer room.cleanup()
     let port: String = wait_text(path_join(dir, "port").as_view(), 10000)
     var extra: Vec<String> = vec_new<String>()
-    push_kv(@&extra, "STEVEN_BIN", steven.as_view())
+    if how.fixture.is_empty()
+        push_kv(@&extra, "STEVEN_BIN", steven.as_view())
+    else
+        # The fixture starts in Steven's workspace, not here.
+        let local: String = fixture(how.fixture)
+        let wrapper: String = path_absolute(local.as_view()).unwrap_or(string_from(local.as_view()))
+        let real: String = path_absolute(steven.as_view()).unwrap_or(string_from(steven.as_view()))
+        push_kv(@&extra, "STEVEN_BIN", wrapper.as_view())
+        push_kv(@&extra, "REAL_STEVEN", real.as_view())
     push_kv(@&extra, "STEVEN_SCRIPTED", replies.as_view())
     push_kv(@&extra, "STEVEN_REQUEST_LOG", requests.as_view())
     push_kv(@&extra, "STEVEN_ACCOUNT", account.as_view())
@@ -217,14 +240,18 @@ fn test_agent_started_again_resumes_the_session_its_state_names() -> i32
     let base: String = sandbox_path("adele", "restart")
     defer remove_dir_all(base.as_view())
     let state: String = path_join(base.as_view(), "adele.state")
-    let first: Told = one_room(path_join(base.as_view(), "one").as_view(), base.as_view(), state.as_view(), SENTENCE)
+    let first_dir: String = path_join(base.as_view(), "one")
+    let first: Told = one_room(
+        first_dir.as_view(), base.as_view(), state.as_view(), SENTENCE, plain_steven())
     assert first.frames.as_view().contains("\\\"connected\\\": true, \\\"turn\\\": \\\"working\\\""), "in its turn the state says connected and working"
     let left: AgentState = state_in(state.as_view())
     assert not left.connected and left.work == Work.Idle, "after its room, neither"
     assert not left.session.is_empty(), "the state names steven's session"
     assert not first.log.as_view().contains("resuming session"), "the first adele resumed nothing"
 
-    let second: Told = one_room(path_join(base.as_view(), "two").as_view(), base.as_view(), state.as_view(), LATER)
+    let second_dir: String = path_join(base.as_view(), "two")
+    let second: Told = one_room(
+        second_dir.as_view(), base.as_view(), state.as_view(), LATER, plain_steven())
     assert second.log.as_view().contains("resuming session"), "the second resumes"
     assert second.asked.as_view().contains(SENTENCE), "steven still has the first adele's turn"
     assert second.asked.as_view().contains(LATER), "and is asked the new one"
@@ -236,16 +263,30 @@ fn test_agent_started_again_resumes_the_session_its_state_names() -> i32
 fn test_agent_replaces_a_session_that_is_gone() -> i32
     let base: String = sandbox_path("adele", "gone")
     defer remove_dir_all(base.as_view())
-    assert mkdir_all(base.as_view()).is_ok(), "the scratch directory was made"
-    let state: String = path_join(base.as_view(), "adele.state")
-    let stale: AgentState = AgentState { connected: true, work: Work.Working, session: string_from("42") }
-    expect_write(state.as_view(), stale.to_json().as_view())
+    let state: String = stale_state(base.as_view())
     let dir: String = path_join(base.as_view(), "one")
-    let told: Told = one_room(dir.as_view(), base.as_view(), state.as_view(), SENTENCE)
+    let told: Told = one_room(
+        dir.as_view(), base.as_view(), state.as_view(), SENTENCE, plain_steven())
     assert told.log.as_view().contains("session 42 could not be resumed"), "the log says so"
     assert told.log.as_view().contains("adele: replied The bell was heard."), "the chat is answered"
     let left: AgentState = state_in(state.as_view())
     assert not left.session.is_empty() and not left.session.eq("42"), "the state names the new session"
+    0
+
+# The Steven resuming a session that is gone has stopped reading before the
+# room's chat is written: the write fails, and a fresh Steven answers.
+[[test]]
+fn test_agent_replaces_a_resumed_steven_gone_before_its_chat() -> i32
+    let base: String = sandbox_path("adele", "deaf")
+    defer remove_dir_all(base.as_view())
+    let state: String = stale_state(base.as_view())
+    let deaf: String = path_join(base.as_view(), "deaf")
+    let how: Stevens = Stevens { fixture: "deaf_steven.sh", wait_file: deaf.as_view() }
+    let dir: String = path_join(base.as_view(), "one")
+    let told: Told = one_room(dir.as_view(), base.as_view(), state.as_view(), SENTENCE, how)
+    assert told.log.as_view().contains("session 42 could not be resumed"), "the log says so"
+    assert told.log.as_view().contains("adele: replied The bell was heard."), "the chat is answered"
+    assert not told.frames.as_view().contains("\"status\": \"error\""), "the turn did not fail"
     0
 
 # Killed while connected, adele leaves a state that says so. The next one
@@ -254,10 +295,7 @@ fn test_agent_replaces_a_session_that_is_gone() -> i32
 fn test_agent_that_cannot_connect_says_so_in_its_state() -> i32
     let base: String = sandbox_path("adele", "refused")
     defer remove_dir_all(base.as_view())
-    assert mkdir_all(base.as_view()).is_ok(), "the scratch directory was made"
-    let state: String = path_join(base.as_view(), "adele.state")
-    let stale: AgentState = AgentState { connected: true, work: Work.Working, session: string_from("42") }
-    expect_write(state.as_view(), stale.to_json().as_view())
+    let state: String = stale_state(base.as_view())
     let adele: String = built_bin("adele", "adele")
     let args: []StrView = ["agent", "--room", ROOM, "--server", "wss://127.0.0.1:1", "--state", state.as_view()]
     let env: []StrView = ["ADELE_TOKEN=unused"]
@@ -270,6 +308,17 @@ fn test_agent_that_cannot_connect_says_so_in_its_state() -> i32
     assert not left.connected and left.work == Work.Idle, "not connected, not working"
     assert left.session.eq("42"), "its session kept"
     0
+
+# The state file, in a new directory `base`, of an adele killed while it
+# worked in session 42.
+[[test_helper]]
+fn stale_state(base: StrView) -> String
+    assert mkdir_all(base).is_ok(), "the scratch directory was made"
+    let state: String = path_join(base, "adele.state")
+    let session: String = string_from("42")
+    let stale: AgentState = AgentState { connected: true, work: Work.Working, session: session }
+    expect_write(state.as_view(), stale.to_json().as_view())
+    state
 
 [[test_helper]]
 fn state_in(path: StrView) -> AgentState
@@ -394,7 +443,10 @@ fn run_agent(mode: Mode) -> i32
     let pidfile: String = if resume then path_join(room_dir.as_view(), "steven.pid") else string_new()
     let secret: StrView = if login then MINTED else TOKEN
     let later: StrView = if resume then LATER else ""
-    let peer: PeerArgs = PeerArgs { sentence: SENTENCE, later: later, turns: turns, answer: answer_of(mode), kill_pidfile: pidfile.as_view(), secret: secret }
+    let peer: PeerArgs = PeerArgs {
+        sentence: SENTENCE, later: later, turns: turns, answer: answer_of(mode),
+        kill_pidfile: pidfile.as_view(), secret: secret, wait_file: "",
+    }
     var room: Running = match spawn_peer(python.as_view(), script.as_view(), "room", room_dir.as_view(), @peer)
         Ok(proc) => proc
         Err(_) =>
@@ -815,9 +867,13 @@ struct PeerArgs
     answer: StrView
     kill_pidfile: StrView       # who is killed before each later chat, or ""
     secret: StrView             # carried in the room's history
+    wait_file: StrView          # what the first chat waits for, or ""
 
 fn trap_args() -> PeerArgs
-    PeerArgs { sentence: "", later: "", turns: 1, answer: "none", kill_pidfile: "", secret: "" }
+    PeerArgs {
+        sentence: "", later: "", turns: 1, answer: "none", kill_pidfile: "", secret: "",
+        wait_file: "",
+    }
 
 fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, args: @PeerArgs) -> Result<Running, Errno>
     var turns_text: String = string_new()
@@ -844,6 +900,8 @@ fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, arg
     cmd.arg(turns_text.as_view())
     cmd.arg("--answer")
     cmd.arg(args.answer)
+    cmd.arg("--wait-file")
+    cmd.arg(args.wait_file)
     start_child(@&cmd)
 
 fn wait_text(path: StrView, limit_ms: i64) -> String
