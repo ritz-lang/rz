@@ -61,7 +61,8 @@ import cap.types {
     cap_type_is_device, cap_type_is_kernel_granted,
 }
 import ipc.channel {
-    ChannelEndpoint, channel_ref, channel_ref_copy, channel_unref, channel_from_object,
+    ChannelEndpoint, channel_ref, channel_ref_copy, channel_unref, channel_close,
+    channel_from_object,
 }
 import proc.job { JobTable, ROOT_JOB }
 
@@ -230,7 +231,7 @@ pub fn cap_table_free(table: *CapTable) -> i32
     for i in 0..CAP_TABLE_SIZE as i64
         let entry: *CapEntry = @table.entries[i as i32]
         if entry.cap_type == CAP_TYPE_CHANNEL and entry.object_id != 0
-            channel_unref(channel_from_object(entry.object_id))
+            unref_endpoint(entry.object_id)
             entry.cap_type = CAP_TYPE_NONE
             entry.rights = 0
             entry.object_id = 0
@@ -239,6 +240,23 @@ pub fn cap_table_free(table: *CapTable) -> i32
     (*table).active_count = 0
     cap_tables_count = cap_tables_count - 1
     return 0
+
+# An object's end waits out the insert windows open at its last drop, so no
+# copier counts a copy on what reuses its slot (SMP_USER.md §2, case_reuse).
+
+# Retire anonymous shm object `object_id`, whose last handle process `pid`
+# dropped, once the open insert windows have closed.
+fn retire_last_holder(object_id: u64, pid: u32)
+    settle_insert_windows()
+    shm_retire(object_id, pid as u64, 0)
+
+# Drop one entry's reference on the endpoint `object_id` names; the last
+# closes it, once the open insert windows have closed.
+fn unref_endpoint(object_id: u64)
+    let endpoint: *ChannelEndpoint = channel_from_object(object_id)
+    if channel_unref(endpoint)
+        settle_insert_windows()
+        channel_close(endpoint)
 
 # True when `entry` is a handle for an anonymous shm object (ShmCreate's).
 fn anonymous_shm(entry: *CapEntry) -> bool
@@ -272,7 +290,7 @@ fn release_anonymous_handles(table: *CapTable)
     for i in 0..CAP_ENTRIES
         let entry: *CapEntry = @table.entries[i]
         if anonymous_shm(entry) and shm_handle_gone(entry.object_id)
-            shm_retire(entry.object_id, table.pid as u64, 0)
+            retire_last_holder(entry.object_id, table.pid)
 
 # True if `table` holds any handle of `cap_type`.
 fn cap_table_holds_type(table: *CapTable, cap_type: u8) -> bool
@@ -1274,7 +1292,7 @@ fn cap_last_handle_dropped(pid: u32, cap_type: u8, object_id: u64, last_holder: 
             # An anonymous buffer is retired only when no other table holds
             # a handle: the holder that leaves does not take another's.
             if last_holder
-                shm_retire(object_id, pid as u64, 0)
+                retire_last_holder(object_id, pid)
         else if shm_closes_on_drop(object_id)
             shm_retire(object_id, pid as u64, EVENT_PEER_CLOSE)
         shm_unmap(pid, object_id)
@@ -1430,7 +1448,7 @@ fn take_where_on(held: EntryRef) -> Option<Taken>
 fn after_drop(pid: u32, taken: Taken)
     require_bsp("a capability drop's follow-up")
     if taken.cap_type == CAP_TYPE_CHANNEL and taken.object_id != 0
-        channel_unref(channel_from_object(taken.object_id))
+        unref_endpoint(taken.object_id)
     if cap_type_is_kernel_granted(taken.cap_type) and taken.last
         cap_last_handle_dropped(pid, taken.cap_type, taken.object_id, taken.last_holder)
 

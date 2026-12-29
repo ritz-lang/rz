@@ -81,7 +81,9 @@
 #   An anonymous buffer's handle count (mm/shm.ritz): count.try (raise it
 #   unless it is 0, by CAS) after insert.check and before insert.write;
 #   count.gone (`lock xadd` -1) after drop.owner, and count.retire by the one
-#   that takes it to 0.
+#   that takes it to 0. The reuse case: count.lookup (load the slot's object
+#   before count.try); the last drop's end.settle (window.settle), then
+#   slot.reuse and count.first.
 # - Lesser-class pick (proc/table.ritz announce_best): pick.announce (`xchg`
 #   the rank to beat), pick.recheck (a process of a better class on this CPU
 #   RUNNING: announce that class and run it), else run the lesser one in user
@@ -115,10 +117,10 @@ const BLOCKED: i64 = 2
 const SEEN: i64 = 0         # the seq the sleeper last saw (ShmWait's `seen`)
 
 # ---------------------------------------------------------------------------
-# A state is 122 bytes: memory, then each CPU's pc, flags, registers and
+# A state is 123 bytes: memory, then each CPU's pc, flags, registers and
 # store buffer, then the "a check failed" flag, then the moves case's words,
 # then the wait-rule case's, the chase case's, the revoke cases' and the
-# count case's.
+# count cases'.
 # Every value fits a byte.
 
 const NCPU: i64 = 3
@@ -173,10 +175,13 @@ const RDONE: i64 = 119      # workers finished
 # (mm/shm.ritz holders), and the times it was retired.
 const HOLD: i64 = 120
 const RETIRED: i64 = 121
-const SW: i64 = 122
+# The reuse case's word: the object in the counted slot, 1 until the slot
+# is reused for object 2.
+const SLOT_OBJ: i64 = 122
+const SW: i64 = 123
 
 struct St
-    w: [122]u8
+    w: [123]u8
 
 const NOREG: i64 = -1
 
@@ -256,6 +261,7 @@ enum Mut
     TrustScan               # a revoker acts on what its scan saw, not on the owner's answer
     CountAfterWrite         # an owner counts a copy's handle after writing it
     CountUndone             # an owner counts first, then undoes the count when the check refuses
+    NoEndSettle             # the last drop ends the object and its slot is reused with windows open
 
 enum Verdict
     Holds
@@ -267,7 +273,8 @@ enum Verdict
     Chased      # an edit was posted more often than its bound (the chase case)
     Survived    # a copy outlived the revoke of its source (the revoke cases)
     Twice       # an entry's last-handle hook ran twice, or a buffer was retired twice
-    Retired     # a buffer was retired while a handle held it, or left with none (the count case)
+    Retired     # a buffer was retired while a handle held it, or left with none (the count cases)
+    Leaked      # a copy of an ended object raised the count of the object that reused its slot
 
 struct Run
     states: i64
@@ -289,7 +296,8 @@ var g_revoke: bool          # the end is every copy gone and each hook run once
 var g_workers: i64          # the revoke cases' CPUs that finish work before stop
 var g_hooked: i64           # mask of the entries whose hook must run exactly once
 var g_copy_src: i64         # the entry a copy is made from
-var g_count: bool           # copies and drops count the buffer's handles (the count case)
+var g_count: bool           # copies and drops count the buffer's handles (the count cases)
+var g_reuse: bool           # the last drop's CPU reuses the slot (the reuse case)
 
 fn at(base: i64) -> Addr
     Addr { base: base, ix: NOREG }
@@ -771,8 +779,14 @@ fn insert_prog(m: Mut, me: i64)
         o_load("insert.check", 1, entry(g_copy_src))
         refused = o_beq("insert.check", 1, imm(0), 0)
     var uncounted: i64 = -1
+    var unknown: i64 = -1
+    if g_reuse
+        o_load("count.lookup", 1, at(SLOT_OBJ))
+        unknown = o_bne("count.lookup", 1, imm(1), 0)
     if g_count and m != Mut.CountAfterWrite and not undo
         uncounted = count_try_prog()
+    if unknown >= 0
+        patch(unknown, here())
     o_store("insert.write", entry(me), imm(ENTRY_LIVE))
     if g_count and m == Mut.CountAfterWrite
         o_xadd("count.add", 1, at(HOLD), imm(1))
@@ -813,6 +827,23 @@ fn count_drop_prog(me: i64)
     o_xchg("drop.owner", 0, entry(me), imm(0))
     let none: i64 = o_beq("drop.owner", 0, imm(0), 0)
     count_gone_prog()
+    patch(none, here())
+
+# CPU `me` drops its own entry as count_drop_prog does; when that was the
+# last handle it settles every open insert window (end.settle), retires the
+# object, and reuses its slot for object 2 with that object's first handle
+# (slot.reuse, count.first). Scratch: r0, r1.
+fn reuse_drop_prog(m: Mut, me: i64)
+    o_xchg("drop.owner", 0, entry(me), imm(0))
+    let none: i64 = o_beq("drop.owner", 0, imm(0), 0)
+    o_xadd("count.gone", 1, at(HOLD), imm(-1))
+    let more: i64 = o_bne("count.gone", 1, imm(1), 0)
+    if m != Mut.NoEndSettle
+        settle_prog(m, me)
+    o_xadd("count.retire", 1, at(RETIRED), imm(1))
+    o_store("slot.reuse", at(SLOT_OBJ), imm(2))
+    o_xadd("count.first", 1, at(HOLD), imm(1))
+    patch(more, here())
     patch(none, here())
 
 # copy.mark, before the copier inserts or posts: a CAS of the source from
@@ -1234,6 +1265,8 @@ fn final_ok(s: *St) -> Verdict
         return wait_rule_final_ok(s)
     if g_revoke
         return revoke_final_ok(s)
+    if g_reuse
+        return reuse_final_ok(s)
     if g_count
         return count_final_ok(s)
     var c: i64 = 0
@@ -1295,6 +1328,27 @@ fn count_final_ok(s: *St) -> Verdict
         return Verdict.Retired
     Verdict.Holds
 
+# The reuse case's end: every CPU stopped; once the slot holds object 2 its
+# count is its own first handle alone and object 1 was retired once, else
+# the count is object 1's handles left and nothing was retired.
+fn reuse_final_ok(s: *St) -> Verdict
+    for c in 0..NCPU
+        if not done(s, c)
+            return Verdict.Stuck
+    if get(s, SLOT_OBJ) == 2
+        if get(s, HOLD) != 1
+            return Verdict.Leaked
+        if get(s, RETIRED) != 1
+            return Verdict.Retired
+        return Verdict.Holds
+    var live: i64 = 0
+    for k in 0..NCPU
+        if get(s, ENT + k) != 0
+            live += 1
+    if get(s, HOLD) != live or get(s, RETIRED) != 0
+        return Verdict.Retired
+    Verdict.Holds
+
 fn explore(s: *St)
     if g_verdict != Verdict.Holds
         return
@@ -1348,6 +1402,7 @@ fn machine_reset()
     g_hooked = 0
     g_copy_src = 0
     g_count = false
+    g_reuse = false
 
 fn on_cpu(c: i64)
     g_cur = c
@@ -1642,6 +1697,32 @@ fn case_count(m: Mut) -> Run
     rserver_prog(m, 2)
     check()
 
+# CPU 1 drops entry 1, object 1's one handle, and reuses the slot for object
+# 2 once it was the last, while CPU 2 copies entry 1, looking the object up
+# by id before it counts the copy (shm_handle_copied): the copy never
+# raises object 2's count.
+fn case_reuse(m: Mut) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, RUNNING)
+    put(@g_init, ENT + 1, ENTRY_LIVE)
+    put(@g_init, HOLD, 1)
+    put(@g_init, SLOT_OBJ, 1)
+    g_count = true
+    g_reuse = true
+    g_workers = 2
+    g_copy_src = 1
+    on_cpu(0)
+    rserver_prog(m, 0)
+    on_cpu(1)
+    reuse_drop_prog(m, 1)
+    rfinish_prog()
+    rserver_prog(m, 1)
+    on_cpu(2)
+    local_copier_prog(m, 2)
+    rfinish_prog()
+    rserver_prog(m, 2)
+    check()
+
 fn holds(r: Run) -> bool
     r.states > 0 and r.verdict == Verdict.Holds
 
@@ -1748,6 +1829,11 @@ fn test_revoke_overlapping_trees_drop_each_entry_once() -> i32
 [[test]]
 fn test_count_a_copy_made_while_its_source_drops_is_kept_counted_or_refused() -> i32
     assert holds(case_count(Mut.Clean))
+    0
+
+[[test]]
+fn test_count_a_copy_never_raises_the_count_of_an_object_that_reused_the_slot() -> i32
+    assert holds(case_reuse(Mut.Clean))
     0
 
 [[test]]
@@ -1986,4 +2072,12 @@ fn test_mut_count_after_write_retires_a_held_buffer() -> i32
 [[test]]
 fn test_mut_count_undone_after_a_refusal_retires_twice() -> i32
     assert red(case_count(Mut.CountUndone), Verdict.Twice)
+    0
+
+# A last drop that ends the object and reuses its slot without waiting out
+# the open insert windows: a copier that looked object 1 up before the end
+# raises object 2's count, which then never comes back to 0.
+[[test]]
+fn test_mut_end_without_settle_leaks_the_reused_slot() -> i32
+    assert red(case_reuse(Mut.NoEndSettle), Verdict.Leaked)
     0
