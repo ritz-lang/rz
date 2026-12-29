@@ -9,22 +9,36 @@
 # request (sync/mbox.ritz), from any CPU: the sender waits for
 # CAP_INSERT_DONE in mbox_wait, and the owner writes the entry, with the
 # entry it was copied from, in its own wait or at its next safe point
-# (cap_insert_serve). A process that left the CPU before the request was
-# served is not written there: the reply says it moved, and the sender asks
-# the CPU it is on now.
+# (cap_insert_serve). A drop from a table on another CPU is a CAP_REVOKE
+# the same way (cap_revoke_serve). A process that left the CPU before the
+# request was served is not written there: the reply says it moved, and the
+# sender asks the CPU it is on now. What a drop changes beyond the table (a
+# channel's reference, the last-handle hook) is the BSP's, which runs it
+# (after_drop).
+#
+# A revoke orders itself against a copy of what it revokes by SMP_USER.md §2
+# "A revoke against a copy": the source dropped first (revoke_copies' caller),
+# the copy's source checked inside an insert window (table_put), and every
+# window open at the drop waited out before the scan.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.strview { StrView }
 import klog { klog, klog_dec }
 import mm.heap { kalloc_for }
 import mm.heap_use { HeapUse }
 import mm.shm { shm_unmap, shm_forget_pid, shm_retire, shm_closes_on_drop, shm_is_anonymous }
+import mm.shm { shm_handle_made, shm_handle_gone, shm_handles }
+import io { compiler_barrier }
+import cap.head { Head, head_from }
+import cap.insert_window { InsertWindow, settle_insert_windows }
 import driver_abi.wait { EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
 import proc.waitset { shm_latch_create, shm_latch_drop, shm_latch_held, waitset_forget_pid }
 import proc.table { MAX_PROCS, proc_on_cpu }
 import sync.mbox { MboxMsg, EditChase, MBOX_CAP_INSERT, MBOX_CAP_INSERT_DONE, MBOX_MOVED }
+import sync.mbox { MBOX_CAP_REVOKE, MBOX_CAP_REVOKE_DONE }
 import sync.mbox { mbox_msg, mbox_post, mbox_wait_reply }
-import arch.x86_64.cpu_map { MAX_CPUS, cpu_map_started }
+import arch.x86_64.cpu_map { MAX_CPUS, BSP_CPU, cpu_map_started }
 # The kernel's is arch/x86_64/percpu.ritz cpu_index (SMP_USER.md §2 "The
 # cpu-index hook").
 extern fn cpu_index() -> i32
@@ -114,6 +128,24 @@ fn live_table(i: i32) -> *CapTable
         return null
     table
 
+# An entry's head word (cap/head.ritz): its first eight bytes.
+fn head_word(entry: *CapEntry) -> *u64
+    entry as *u64
+
+fn head_of(entry: *CapEntry) -> Head
+    head_from(atomic_load(head_word(entry)))
+
+# The table whose serial is `serial`. Serials are never reused, and a table
+# being freed has serial 0.
+fn table_of_serial(serial: u64) -> Option<*CapTable>
+    if serial == 0 or cap_tables == null
+        return None
+    for i in 0..MAX_CAP_TABLES
+        let table: *CapTable = slot(i)
+        if atomic_load(@table.serial) == serial
+            return Some(table)
+    None
+
 # ============================================================================
 # Initialization
 # ============================================================================
@@ -147,12 +179,12 @@ pub fn cap_table_alloc(pid: u32) -> *CapTable
             continue
         table.pid = pid
         cap_table_serials = cap_table_serials + 1
-        table.serial = cap_table_serials
         table.next_generation = 1
         table.active_count = 0
         table.in_use = true
         for j in 0..CAP_ENTRIES
             table.entries[j] = cap_entry_init()
+        atomic_store(@table.serial, cap_table_serials)
         cap_tables_count = cap_tables_count + 1
         return table
     null
@@ -165,20 +197,27 @@ pub fn cap_table_free(table: *CapTable) -> i32
     if not (*table).in_use
         return -1
 
+    # Its serial goes first: from here on no copy of its entries is written
+    # (source_live) and nothing is put into it (table_put). Only the BSP
+    # frees a table, and it is in this call, so `table` stays this table
+    # across the revokes' waits; each entry is read again after them.
+    let serial: u64 = table.serial
+    atomic_store(@table.serial, 0)
     # Everything copied from this table goes with it, transitively, but the
     # copies of an anonymous shm handle: that object lives while any table
     # holds a handle for it (cap_retire_held_shm), so a holder it was granted
-    # to keeps it, mapped, until that holder lets it go.
+    # to keeps it, mapped, until that holder lets it go. An entry never
+    # marked copied has no copy to look for.
     for i in 0..CAP_ENTRIES
-        let held: *CapEntry = @table.entries[i]
-        if held.cap_type != CAP_TYPE_NONE and not anonymous_shm(held)
-            revoke_copies(table.serial, i as u32, held.generation)
-    table.serial = 0
+        let held: Head = head_of(@table.entries[i])
+        if held.copied() and not anonymous_shm(@table.entries[i])
+            let source = CapSource { serial: serial, index: i as u32, generation: held.generation }
+            revoke_copies(source)
     irq_owner_release_pid((*table).pid)
     # An anonymous object no other table holds goes with the last holder
     # here, so a spawn undone before it ran (cap_retire_held_shm not called)
     # frees what it was given, not just this process's mapping
-    cap_retire_anonymous_table(table.pid)
+    release_anonymous_handles(table)
     # Its shm mappings end with it; its PML4's teardown leaves their frames
     # to the objects
     shm_forget_pid((*table).pid)
@@ -224,18 +263,14 @@ pub fn cap_retire_held_shm(pid: u32)
             if not shm_is_anonymous(entry.object_id) or not cap_held_by_other(pid, entry.object_id)
                 shm_retire(entry.object_id, pid as u64, bits)
 
-# Retire every anonymous object `pid`'s table holds that no other table
-# holds a handle for, so cap_table_free frees the last holder's buffer
-# wherever the table goes (exit, or a spawn undone).
-fn cap_retire_anonymous_table(pid: u32)
-    let table: *CapTable = cap_table_get(pid)
-    if table == 0 as *CapTable
-        return
-    for i in 0..CAP_TABLE_SIZE as i64
+# Each anonymous shm handle `table` holds leaves its object's count, and an
+# object whose last handle that was is retired, so cap_table_free frees the
+# last holder's buffer wherever the table goes (exit, or a spawn undone).
+fn release_anonymous_handles(table: *CapTable)
+    for i in 0..CAP_ENTRIES
         let entry: *CapEntry = @table.entries[i]
-        if entry.cap_type == CAP_TYPE_SHM and shm_is_anonymous(entry.object_id)
-            if not cap_held_by_other(pid, entry.object_id)
-                shm_retire(entry.object_id, pid as u64, 0)
+        if anonymous_shm(entry) and shm_handle_gone(entry.object_id)
+            shm_retire(entry.object_id, table.pid as u64, 0)
 
 # True if `table` holds any handle of `cap_type`.
 fn cap_table_holds_type(table: *CapTable, cap_type: u8) -> bool
@@ -278,7 +313,46 @@ fn no_source() -> CapSource
     CapSource { serial: 0, index: 0, generation: 0 }
 
 fn source_of(table: *CapTable, handle: CapHandle) -> CapSource
-    CapSource { serial: table.serial, index: handle.index, generation: handle.generation }
+    let serial: u64 = atomic_load(@table.serial)
+    CapSource { serial: serial, index: handle.index, generation: handle.generation }
+
+# The source's head word, in its table; None when the table is gone or the
+# index is out of range.
+fn source_word(src: CapSource) -> Option<*u64>
+    if src.index >= CAP_TABLE_SIZE
+        return None
+    let table: *CapTable = table_of_serial(src.serial)?
+    Some(head_word(@table.entries[src.index as i32]))
+
+# Entry `src` is still held: its head, read as one word, has a type and the
+# generation, and its table still has the serial after that read. True for
+# no source.
+fn source_live(src: CapSource) -> bool
+    if src.serial == 0
+        return true
+    match source_word(src)
+        Some(word) =>
+            let head: Head = head_from(atomic_load(word))
+            head.live_as(src.generation) and table_of_serial(src.serial).is_some()
+        None => false
+
+# Mark entry `src` copied (CAP_FLAG_COPIED), before a copy of it is posted
+# or written, so a revoke of it, or its table's end, walks for the copy.
+# False when it is no longer held. True for no source.
+fn mark_copied(src: CapSource) -> bool
+    if src.serial == 0
+        return true
+    let word: *u64 = match source_word(src)
+        Some(w) => w
+        None => return false
+    while true
+        let seen: u64 = atomic_load(word)
+        let head: Head = head_from(seen)
+        if not head.live_as(src.generation)
+            return false
+        if head.copied() or atomic_cmpxchg(word, seen, head.marked_word()) == seen
+            break
+    table_of_serial(src.serial).is_some()
 
 # CAP_INSERT's arguments: arg[1] the rights above the type, arg[2] the
 # source's table serial, arg[3] the object, arg[4] the source's index above
@@ -289,35 +363,38 @@ const INDEX_SHIFT: u64 = 32
 const LOW_MASK: u64 = 0xFFFF_FFFF
 
 # Write the entry, copied from `src`, into `table`'s first free slot, on the
-# CPU that owns it.
+# CPU that owns it. Refused when the table is being freed or `src` is no
+# longer held: the check and the write are inside one insert window, with
+# no wait and no request served between them (insert.check, insert.write).
 fn table_put(
     table: *CapTable, cap_type: u8, rights: u32, object_id: u64, src: CapSource,
 ) -> CapHandle
     if table == 0 as *CapTable
         return cap_handle_invalid()
-    var i: i32 = 0
-    while i < CAP_ENTRIES
-        if (*table).entries[i].cap_type == CAP_TYPE_NONE
-            (*table).entries[i].cap_type = cap_type
-            (*table).entries[i].rights = rights
-            (*table).entries[i].object_id = object_id
-            (*table).entries[i].generation = (*table).next_generation
-            (*table).entries[i].flags = 0
-            table.entries[i].src_serial = src.serial
-            table.entries[i].src_index = src.index
-            table.entries[i].src_generation = src.generation
-
-            let gen: u32 = (*table).next_generation
-            (*table).next_generation = (*table).next_generation + 1
-            (*table).active_count = (*table).active_count + 1
-
-            # A channel entry names an endpoint: it owns one reference on it.
-            # The ambient channel entry (object_id 0) names none.
-            if cap_type == CAP_TYPE_CHANNEL and object_id != 0
-                channel_ref(channel_from_object(object_id))
-
-            return cap_handle_init(i as u32, gen)
-        i = i + 1
+    for i in 0..CAP_ENTRIES
+        let entry: *CapEntry = @table.entries[i]
+        if entry.cap_type != CAP_TYPE_NONE
+            continue
+        let window = InsertWindow.open()
+        if atomic_load(@table.serial) == 0 or not source_live(src)
+            return cap_handle_invalid()
+        entry.rights = rights
+        entry.object_id = object_id
+        entry.src_serial = src.serial
+        entry.src_index = src.index
+        entry.src_generation = src.generation
+        let gen: u32 = table.next_generation
+        table.next_generation = gen + 1
+        table.active_count = table.active_count + 1
+        let head = Head { cap_type: cap_type, flags: 0, generation: gen }
+        atomic_store(head_word(entry), head.word())
+        if cap_type == CAP_TYPE_SHM
+            shm_handle_made(object_id)
+        # A channel entry names an endpoint: it owns one reference on it.
+        # The ambient channel entry (object_id 0) names none.
+        if cap_type == CAP_TYPE_CHANNEL and object_id != 0
+            channel_ref(channel_from_object(object_id))
+        return cap_handle_init(i as u32, gen)
     cap_handle_invalid()
 
 # CAP_INSERT to `cpu`, the CPU process `pid` was on, and its reply's handle;
@@ -381,6 +458,8 @@ fn insert_copy(
     if table == 0 as *CapTable
         return cap_handle_invalid()
     let pid: u32 = (*table).pid
+    if not mark_copied(src)
+        return cap_handle_invalid()
 
     # A shm handle comes with its holder's latch for the object, made here
     # so a notify reaches a peer that has not mapped it (RING1_DRIVER.md
@@ -435,24 +514,6 @@ pub fn cap_table_lookup(table: *CapTable, handle: CapHandle) -> *CapEntry
         return 0 as *CapEntry
 
     return entry
-
-# Remove a capability from the table
-pub fn cap_table_remove(table: *CapTable, handle: CapHandle) -> i32
-    let entry: *CapEntry = cap_table_lookup(table, handle)
-    if entry == 0 as *CapEntry
-        return -1
-
-    # The entry's reference on a channel endpoint goes; the last one closes
-    # the endpoint.
-    if entry.cap_type == CAP_TYPE_CHANNEL and entry.object_id != 0
-        channel_unref(channel_from_object(entry.object_id))
-
-    (*entry).cap_type = CAP_TYPE_NONE
-    (*entry).rights = 0
-    (*entry).object_id = 0
-    # Keep generation so old handles are detected as stale
-    (*table).active_count = (*table).active_count - 1
-    return 0
 
 # ============================================================================
 # Capability Derivation
@@ -894,13 +955,17 @@ fn cap_inherit_session(from: *CapTable, to: *CapTable) -> Result<(), InheritErro
         let entry: *CapEntry = @from.entries[i as i32]
         if is_session_kind(entry) and inherits_in_session(entry.rights)
             let rights: u32 = session_rights(entry.cap_type, entry.rights)
-            let added: CapHandle = cap_table_insert(to, entry.cap_type, rights, entry.object_id)
-            let copy: *CapEntry = cap_table_lookup(to, added)
-            if copy == null
+            let granted = CapSource {
+                serial: entry.src_serial, index: entry.src_index, generation: entry.src_generation,
+            }
+            var added: CapHandle = insert_copy(to, entry.cap_type, rights, entry.object_id, granted)
+            if is_invalid(added) and granted.serial != 0
+                # What was granted into the session was closed, which leaves
+                # its copies: this one hangs off the parent's instead.
+                let parent = source_of(from, cap_handle_init(i as u32, entry.generation))
+                added = insert_copy(to, entry.cap_type, rights, entry.object_id, parent)
+            if is_invalid(added)
                 return Err(InheritError.TableFull)
-            copy.src_serial = entry.src_serial
-            copy.src_index = entry.src_index
-            copy.src_generation = entry.src_generation
     Ok(())
 
 # Give a new child the capabilities its parent passes on implicitly: CHANNEL
@@ -1091,7 +1156,7 @@ pub fn cap_kernel_take_back(pid: u32, handle: CapHandle) -> bool
     let table: *CapTable = cap_table_get(pid)
     if table == null
         return false
-    drop_entry(table, handle)
+    drop_entry(table, handle).is_some()
 
 # True if process `pid` holds a handle of `cap_type` for `object_id`
 # (false for a pid with no table). NetAttach asks it of the app (one live
@@ -1114,25 +1179,40 @@ pub fn cap_kernel_hand_off_shm(pid: u32, object_id: u64)
     let table: *CapTable = cap_table_get(pid)
     if table == null
         return
+    let serial: u64 = atomic_load(@table.serial)
     for i in 0..CAP_ENTRIES
         let entry: *CapEntry = @table.entries[i]
-        if entry.cap_type == CAP_TYPE_SHM and entry.object_id == object_id
-            let handle: CapHandle = cap_handle_init(i as u32, entry.generation)
-            if cap_table_remove(table, handle) == 0
-                revoke_copies(table.serial, handle.index, handle.generation)
+        let head: Head = head_of(entry)
+        if head.cap_type == CAP_TYPE_SHM and entry.object_id == object_id
+            let held = EntryRef {
+                pid: pid, serial: serial, index: i as u32, generation: head.generation,
+            }
+            hand_off(held)
     shm_unmap(pid, object_id)
     shm_latch_drop(object_id, pid as u64)
 
+# One handle cap_kernel_hand_off_shm gives up, taken where its table is
+# owned with no last-handle hook, and its copies revoked if it had any.
+fn hand_off(held: EntryRef)
+    match take_where_on(held)
+        Some(taken) =>
+            if taken.copied
+                revoke_copies(held.source())
+        None => pass
+
 # True if a capability table other than `pid`'s holds a CAP_TYPE_SHM
-# handle for `object_id`. Anonymous objects use it to tell their last
+# handle for anonymous object `object_id`: the object counts more handles
+# than `pid`'s table holds. Anonymous objects use it to tell their last
 # holder from a holder that is only leaving.
 fn cap_held_by_other(pid: u32, object_id: u64) -> bool
-    for i in 0..MAX_CAP_TABLES
-        let table: *CapTable = live_table(i)
-        let elsewhere: bool = table != null and table.pid != pid
-        if elsewhere and cap_table_holds_object(table, CAP_TYPE_SHM, object_id)
-            return true
-    return false
+    let table: *CapTable = cap_table_get(pid)
+    var mine: u32 = 0
+    if table != null
+        for i in 0..CAP_ENTRIES
+            let entry: *CapEntry = @table.entries[i]
+            if entry.cap_type == CAP_TYPE_SHM and entry.object_id == object_id
+                mine = mine + 1
+    shm_handles(object_id) > mine
 
 # True if `table` still holds a handle of `cap_type` for `object_id`.
 fn cap_table_holds_object(table: *CapTable, cap_type: u8, object_id: u64) -> bool
@@ -1144,77 +1224,282 @@ fn cap_table_holds_object(table: *CapTable, cap_type: u8, object_id: u64) -> boo
         i = i + 1
     return false
 
-# The CapRevoke hook: `table`'s process dropped its last handle of
-# `cap_type` for `object_id`. An IRQ owner stops owning the device's IRQ,
-# once a device recorded for it is quiesced. A shm object is
-# unmapped from that process only, and its latch for
-# the object goes. MMIO leaves are
-# unmapped here once a later ring-1 task maps them (docs/RING1_DRIVER.md,
-# Grants); today nothing maps them. Other types have no per-process
-# mapping. Another process's handles and mappings are never touched.
-fn cap_last_handle_dropped(table: *CapTable, cap_type: u8, object_id: u64)
+# Stops the kernel unless this is the BSP: `what` changes state the BSP owns.
+fn require_bsp(what: StrView)
+    let me: i32 = cpu_index()
+    if me != BSP_CPU
+        klog("[cap] ")
+        klog(what)
+        klog(" on cpu ")
+        klog_dec(me as i64)
+        klog("\n")
+        unreachable("capability state the BSP owns changed on another CPU")
+
+# The CapRevoke hook, on the BSP: process `pid` dropped its last handle of
+# `cap_type` for `object_id`, and `last_holder` when no table holds one any
+# more. An IRQ owner stops owning the device's IRQ, once a device recorded
+# for it is quiesced. A shm object is unmapped from that process only, and
+# its latch for the object goes; an anonymous one is retired with its last
+# holder. MMIO leaves are unmapped here once a later ring-1 task maps them
+# (docs/RING1_DRIVER.md, Grants); today nothing maps them. Other types have
+# no per-process mapping. Another process's handles and mappings are never
+# touched.
+fn cap_last_handle_dropped(pid: u32, cap_type: u8, object_id: u64, last_holder: bool)
+    require_bsp("a last-handle hook")
     if cap_type == CAP_TYPE_IRQ
         # While it is still the owner: driver_quiesce_object checks that.
-        driver_quiesce_object((*table).pid, object_id)
-        irq_owner_release(object_id, (*table).pid)
+        driver_quiesce_object(pid, object_id)
+        irq_owner_release(object_id, pid)
     else if cap_type == CAP_TYPE_SHM
         if shm_is_anonymous(object_id)
             # An anonymous buffer is retired only when no other table holds
             # a handle: the holder that leaves does not take another's.
-            if not cap_held_by_other(table.pid, object_id)
-                shm_retire(object_id, table.pid as u64, 0)
+            if last_holder
+                shm_retire(object_id, pid as u64, 0)
         else if shm_closes_on_drop(object_id)
-            shm_retire(object_id, (*table).pid as u64, EVENT_PEER_CLOSE)
-        shm_unmap((*table).pid, object_id)
-        shm_latch_drop(object_id, (*table).pid as u64)
+            shm_retire(object_id, pid as u64, EVENT_PEER_CLOSE)
+        shm_unmap(pid, object_id)
+        shm_latch_drop(object_id, pid as u64)
 
-# Remove `handle` from `table` and, when the process holds no other handle
-# for the same object, run the hook. False for a handle it does not hold.
-fn drop_entry(table: *CapTable, handle: CapHandle) -> bool
-    let idx: u32 = handle.index
-    let gen: u32 = handle.generation
-    let entry: *CapEntry = cap_table_lookup(table, cap_handle_init(idx, gen))
-    if entry == 0 as *CapEntry
-        return false
-    let cap_type: u8 = (*entry).cap_type
-    let object_id: u64 = (*entry).object_id
-    if cap_table_remove(table, cap_handle_init(idx, gen)) != 0
-        return false
-    if cap_type_is_kernel_granted(cap_type) and not cap_table_holds_object(table, cap_type, object_id)
-        cap_last_handle_dropped(table, cap_type, object_id)
-    return true
+# One entry a drop names: entry (`index`, `generation`) of the table with
+# serial `serial`, process `pid`'s.
+struct EntryRef
+    pid: u32
+    serial: u64
+    index: u32
+    generation: u32
 
-# Revoke every entry, in any table, copied from entry (`serial`, `index`,
-# `generation`), and the copies of those. Copies are always younger than their
-# source, so the chain ends; each level removes one entry per scan hit before
-# descending, so an entry is never visited twice.
-fn revoke_copies(serial: u64, index: u32, generation: u32)
+impl EntryRef
+    # The entry as a source, which its copies name.
+    fn source(self: @EntryRef) -> CapSource
+        CapSource { serial: self.serial, index: self.index, generation: self.generation }
+
+# What the owner's drop of an entry took (take_here).
+struct Taken
+    cap_type: u8
+    object_id: u64
+    copied: bool                # a copy of it was posted or written
+    last: bool                  # its table holds no other handle of the type for the object
+    last_holder: bool           # it was an anonymous object's last handle in any table
+
+# CAP_REVOKE_DONE's arg[1]: the type, then these bits; arg[2] the object.
+const TAKEN_COPIED: u64 = 0x100
+const TAKEN_LAST: u64 = 0x200
+const TAKEN_LAST_HOLDER: u64 = 0x400
+const TAKEN_ANY: u64 = 0x800        # set when the owner took the entry
+
+impl Taken
+    fn packed(self: @Taken) -> u64
+        var bits: u64 = TAKEN_ANY | self.cap_type as u64
+        if self.copied
+            bits = bits | TAKEN_COPIED
+        if self.last
+            bits = bits | TAKEN_LAST
+        if self.last_holder
+            bits = bits | TAKEN_LAST_HOLDER
+        bits
+
+fn taken_from(bits: u64, object_id: u64) -> Option<Taken>
+    if (bits & TAKEN_ANY) == 0
+        return None
+    Some(Taken {
+        cap_type: (bits & TYPE_MASK) as u8,
+        object_id: object_id,
+        copied: (bits & TAKEN_COPIED) != 0,
+        last: (bits & TAKEN_LAST) != 0,
+        last_holder: (bits & TAKEN_LAST_HOLDER) != 0,
+    })
+
+# Take entry `held` out of its table, on the CPU that owns the table: one
+# xchg of the head, which moves the generation on, so a reused slot never
+# looks like the entry. None when the entry is no longer held. Never waits:
+# a CAP_REVOKE handler runs it.
+fn take_here(held: EntryRef) -> Option<Taken>
+    let table: *CapTable = table_of_serial(held.serial)?
+    if table.pid != held.pid or held.index >= CAP_TABLE_SIZE
+        return None
+    let entry: *CapEntry = @table.entries[held.index as i32]
+    if not head_of(entry).live_as(held.generation)
+        return None
+    let gone: Head = Head.after_free(held.generation)
+    let old: Head = head_from(atomic_xchg(head_word(entry), gone.word()))
+    let object_id: u64 = entry.object_id
+    entry.rights = 0
+    entry.object_id = 0
+    table.active_count = table.active_count - 1
+    Some(Taken {
+        cap_type: old.cap_type,
+        object_id: object_id,
+        copied: old.copied(),
+        last: not cap_table_holds_object(table, old.cap_type, object_id),
+        last_holder: old.cap_type == CAP_TYPE_SHM and shm_handle_gone(object_id),
+    })
+
+# The id of the last CAP_REVOKE each CPU sent (the sender alone writes its
+# own): a reply carrying another is a late one. It counts the requests too.
+var cap_revoke_ids: [64]u64
+
+# CAP_REVOKEs CPU `cpu` has sent: the cross-CPU messages its revokes and
+# exits cost, a reply each besides.
+pub fn cap_revokes_sent(cpu: i32) -> u64
+    if cpu < 0 or cpu >= MAX_CPUS
+        return 0
+    cap_revoke_ids[cpu]
+
+# How a CAP_REVOKE came back.
+enum RemoteDrop
+    Took(Taken)
+    NotHeld
+    Moved                       # the process left `cpu` first
+
+# CAP_REVOKE of `held` to `cpu`, the CPU its process was on, and the reply.
+fn revoke_remote(cpu: i32, held: EntryRef) -> RemoteDrop
+    let me: i32 = cpu_index()
+    if not (0 <= me < MAX_CPUS)
+        unreachable("a CAP_REVOKE sent from no CPU")
+    let id: u64 = cap_revoke_ids[me] + 1
+    cap_revoke_ids[me] = id
+    var req: MboxMsg = mbox_msg(MBOX_CAP_REVOKE)
+    req.pid = held.pid as u64
+    req.arg = [id, held.serial, ((held.index as u64) << INDEX_SHIFT) | held.generation as u64, 0, 0]
+    mbox_post(cpu, req)
+    let done: MboxMsg = mbox_wait_reply(MBOX_CAP_REVOKE_DONE, cpu, id)
+    if (done.flags & MBOX_MOVED) != 0
+        return RemoteDrop.Moved
+    match taken_from(done.arg[1], done.arg[2])
+        Some(t) => RemoteDrop.Took(t)
+        None => RemoteDrop.NotHeld
+
+# sync/mbox.ritz's handler for CAP_REVOKE `req`, on the CPU its process is
+# on (its `extern` hook): the entry taken out, and the CAP_REVOKE_DONE reply
+# saying what was taken. What follows the drop is the sender's.
+pub fn cap_revoke_serve(req: @MboxMsg) -> MboxMsg
+    var done: MboxMsg = mbox_msg(MBOX_CAP_REVOKE_DONE)
+    done.pid = req.pid
+    done.arg[0] = req.arg[0]
+    let held = EntryRef {
+        pid: req.pid as u32,
+        serial: req.arg[1],
+        index: (req.arg[2] >> INDEX_SHIFT) as u32,
+        generation: (req.arg[2] & LOW_MASK) as u32,
+    }
+    match take_here(held)
+        Some(t) =>
+            done.arg[1] = t.packed()
+            done.arg[2] = t.object_id
+        None => pass
+    done
+
+# Take entry `held` out where its table is owned: here, or a CAP_REVOKE to
+# the CPU its process is on, asked again where the process went on each
+# MOVED. None when it was no longer held.
+fn take_where_on(held: EntryRef) -> Option<Taken>
+    let me: i32 = cpu_index()
+    var chase = EditChase.new(held.pid as u64)
+    while true
+        let owner: i32 = proc_on_cpu(held.pid as u64)
+        if owner == me or cpu_map_started(owner) == 0
+            return take_here(held)
+        match revoke_remote(owner, held)
+            RemoteDrop.Took(t) => return Some(t)
+            RemoteDrop.NotHeld => return None
+            RemoteDrop.Moved => chase.moved()
+
+# What follows process `pid`'s drop of `taken`, on the BSP, which owns
+# every row it touches: the entry's reference on a channel endpoint (the
+# last closes it) and the last-handle hook.
+fn after_drop(pid: u32, taken: Taken)
+    require_bsp("a capability drop's follow-up")
+    if taken.cap_type == CAP_TYPE_CHANNEL and taken.object_id != 0
+        channel_unref(channel_from_object(taken.object_id))
+    if cap_type_is_kernel_granted(taken.cap_type) and taken.last
+        cap_last_handle_dropped(pid, taken.cap_type, taken.object_id, taken.last_holder)
+
+# Remove `handle` from `table` where the table is owned and, when the
+# process holds no other handle for the same object, run the hook. None for
+# a handle it does not hold.
+fn drop_entry(table: *CapTable, handle: CapHandle) -> Option<Taken>
+    if table == null
+        return None
+    let held = EntryRef {
+        pid: table.pid, serial: atomic_load(@table.serial), index: handle.index,
+        generation: handle.generation,
+    }
+    let taken: Taken = take_where_on(held)?
+    after_drop(held.pid, taken)
+    Some(taken)
+
+# Entry `i` of table slot `t` when it is a live copy of `src`, read with no
+# pointer kept past the call: its head, then its source fields, then its
+# head and its table's serial again, so a slot freed and reused meanwhile is
+# not taken for it. A copier's mark between the two reads changes only the
+# flags.
+fn copy_at(t: i32, i: i32, src: CapSource) -> Option<EntryRef>
+    let table: *CapTable = live_table(t)
+    if table == null
+        return None
+    let serial: u64 = atomic_load(@table.serial)
+    if serial == 0
+        return None
+    let entry: *CapEntry = @table.entries[i]
+    let head: Head = head_of(entry)
+    if head.cap_type == CAP_TYPE_NONE
+        return None
+    compiler_barrier()
+    let names: bool = entry.src_serial == src.serial and entry.src_index == src.index
+    let same_source: bool = names and entry.src_generation == src.generation
+    let pid: u32 = table.pid
+    compiler_barrier()
+    let again: Head = head_of(entry)
+    let unchanged: bool = again.live_as(head.generation) and again.cap_type == head.cap_type
+    if not same_source or not unchanged or atomic_load(@table.serial) != serial
+        return None
+    Some(EntryRef { pid: pid, serial: serial, index: i as u32, generation: head.generation })
+
+# Revoke every entry, in any table, copied from entry `src`, and the copies
+# of those, once `src` itself was dropped and found marked copied
+# (mark_copied). The windows open at the drop settle before the scan
+# (settle_insert_windows), and each copy is dropped by the CPU that owns its
+# table (take_where_on). Copies are always younger than their source, so the
+# chain ends; each level drops one entry per scan hit before descending, so
+# an entry is never visited twice. Nothing is kept pointing into a table
+# across a wait: each entry is read again.
+fn revoke_copies(src: CapSource)
+    settle_insert_windows()
     for t in 0..MAX_CAP_TABLES
-        let table: *CapTable = live_table(t)
-        if table == null
-            continue
         for i in 0..CAP_ENTRIES
-            let entry: *CapEntry = @table.entries[i]
-            if entry.cap_type == CAP_TYPE_NONE or entry.src_serial != serial
-                continue
-            if entry.src_index != index or entry.src_generation != generation
-                continue
-            let copy: CapHandle = cap_handle_init(i as u32, entry.generation)
-            if drop_entry(table, copy)
-                revoke_copies(table.serial, i as u32, copy.generation)
+            match copy_at(t, i, src)
+                Some(copy) => revoke_copy(copy)
+                None => pass
+
+# Drop `copy`, one copy revoke_copies found, where its table is owned and,
+# if it was still held, follow its drop and revoke its own copies, if any
+# were made.
+fn revoke_copy(copy: EntryRef)
+    match take_where_on(copy)
+        Some(taken) =>
+            after_drop(copy.pid, taken)
+            if taken.copied
+                revoke_copies(copy.source())
+        None => pass
 
 # CapClose: remove `handle` from `table` and, when the process holds no other
 # handle for the same object, run the hook. The copies granted or seeded
 # from it stay with their holders. False for a handle it does not hold.
 pub fn cap_close(table: *CapTable, handle: CapHandle) -> bool
-    drop_entry(table, handle)
+    drop_entry(table, handle).is_some()
 
 # CapRevoke: remove `handle` from `table` and, when the caller holds no other
 # handle for the same object, run the hook. Every copy of the entry (grant
 # or seed), and every copy of those, goes too, from whichever table
 # holds it. False for a handle the caller does not hold.
 pub fn cap_revoke(table: *CapTable, handle: CapHandle) -> bool
-    if not drop_entry(table, handle)
+    if table == null
         return false
-    revoke_copies(table.serial, handle.index, handle.generation)
-    return true
+    let source: CapSource = source_of(table, handle)
+    match drop_entry(table, handle)
+        Some(taken) =>
+            if taken.copied
+                revoke_copies(source)
+            true
+        None => false

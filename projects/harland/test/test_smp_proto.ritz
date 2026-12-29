@@ -71,6 +71,13 @@
 #   The owner: serve.take, serve.owner (MOVED unless the process is on it),
 #   serve.answer; then move.mine, move.hold (no move while a sender chases
 #   the process), move.publish.
+# - A revoke against a copy (cap/table.ritz revoke_copies, table_put,
+#   mark_copied): copy.mark (CAS the source to copied), insert.post (a
+#   CAP_INSERT), window.open (a locked op), insert.check (load the source),
+#   insert.write, window.close; the revoker's drop.owner (the owner's xchg,
+#   or drop.post to it and wait.answer), drop.done, drop.hook (once per
+#   entry taken), drop.copied, window.settle (wait out every window open
+#   now), walk.scan (load a copy), then drop the copy the same way.
 # - Lesser-class pick (proc/table.ritz announce_best): pick.announce (`xchg`
 #   the rank to beat), pick.recheck (a process of a better class on this CPU
 #   RUNNING: announce that class and run it), else run the lesser one in user
@@ -104,9 +111,9 @@ const BLOCKED: i64 = 2
 const SEEN: i64 = 0         # the seq the sleeper last saw (ShmWait's `seen`)
 
 # ---------------------------------------------------------------------------
-# A state is 95 bytes: memory, then each CPU's pc, flags, registers and
+# A state is 120 bytes: memory, then each CPU's pc, flags, registers and
 # store buffer, then the "a check failed" flag, then the moves case's words,
-# then the wait-rule case's, then the chase case's.
+# then the wait-rule case's, the chase case's and the revoke cases'.
 # Every value fits a byte.
 
 const NCPU: i64 = 3
@@ -145,10 +152,22 @@ const FIN0: i64 = 87        # FIN0 + i: 1 once CPU i's own wait ended
 const P_ON: i64 = 90
 const CHASE: i64 = 91
 const CREPLY: i64 = 92
-const SW: i64 = 95
+
+# The revoke cases' words. CPU c's box is RBW words at RB + c * RBW: word j
+# holds CPU j's request to c (RQ_DROP or RQ_INSERT, 0 for none), then the one
+# answer c waits for, then the stop word. Entry k is the one entry of the
+# table CPU k owns; its insert window, and the times its last-handle hook
+# ran, follow.
+const RB: i64 = 95
+const RBW: i64 = 5          # NCPU requests, the answer, stop
+const ENT: i64 = 110
+const WIN: i64 = 113
+const HOOK: i64 = 116
+const RDONE: i64 = 119      # workers finished
+const SW: i64 = 120
 
 struct St
-    w: [95]u8
+    w: [120]u8
 
 const NOREG: i64 = -1
 
@@ -220,6 +239,12 @@ enum Mut
     GrowUnlocked            # the grower swaps the base and frees without the LiveFile's lock
     ReadUnlocked            # a reader copies without the LiveFile's lock
     BaseAcrossChunks        # a reader keeps the base it loaded for its first chunk
+    NoCopyMark              # a copier inserts without marking its source copied
+    NoWindowSettle          # a revoker scans without waiting out open insert windows
+    NoSourceCheck           # an owner writes a copy without checking its source is live
+    ScanBeforeDrop          # a revoker scans for copies before it drops the source
+    DirectRevoke            # the revoker edits every table itself, as revoke_copies did
+    TrustScan               # a revoker acts on what its scan saw, not on the owner's answer
 
 enum Verdict
     Holds
@@ -229,6 +254,8 @@ enum Verdict
     Lost        # the consumer finished without every message
     Full        # a producer found its slot taken (only where the case forbids it)
     Chased      # an edit was posted more often than its bound (the chase case)
+    Survived    # a copy outlived the revoke of its source (the revoke cases)
+    Twice       # an entry's last-handle hook ran twice (the revoke cases)
 
 struct Run
     states: i64
@@ -237,8 +264,8 @@ struct Run
 # ---------------------------------------------------------------------------
 # The programs.
 
-const MAXOPS: i64 = 80
-var g_prog: [240]Op         # NCPU * MAXOPS
+const MAXOPS: i64 = 160
+var g_prog: [480]Op         # NCPU * MAXOPS
 var g_nops: [3]i64
 var g_cur: i64              # the CPU being written
 var g_init: St
@@ -246,6 +273,10 @@ var g_want_mask: i64        # the consumer's mask at the end, or 0: no consumer
 var g_never_full: bool      # a producer waiting in post.wait_free is a failure
 var g_wait_rule: bool       # the end is every wait ended and every request answered
 var g_chase: bool           # the sender's post count (CPU 0's reg 2) is bounded
+var g_revoke: bool          # the end is every copy gone and each hook run once
+var g_workers: i64          # the revoke cases' CPUs that finish work before stop
+var g_hooked: i64           # mask of the entries whose hook must run exactly once
+var g_copy_src: i64         # the entry a copy is made from
 
 fn at(base: i64) -> Addr
     Addr { base: base, ix: NOREG }
@@ -683,6 +714,189 @@ fn live_read_prog(m: Mut)
             o_xchg("read.unlock", 0, at(LOCK), imm(0))
 
 # ---------------------------------------------------------------------------
+# Revoke against a copy being made (cap/table.ritz revoke_copies, table_put,
+# mark_copied). Entry k is the one entry of the table CPU k owns: 0 once
+# gone, else ENTRY_LIVE, plus ENTRY_COPIED once a copier marked it. Entry
+# k + 1, when it exists, is a copy of entry k. Only an entry's owner writes
+# it, but the copier's mark, a locked op on a live word.
+const ENTRY_LIVE: i64 = 1
+const ENTRY_COPIED: i64 = 2
+const RQ_DROP: i64 = 1
+const RQ_INSERT: i64 = 2
+# A drop's answer: the entry's old value + 1, so never 0.
+const ANSWER_GONE: i64 = 1
+const ANSWER_COPIED: i64 = 4    # ENTRY_LIVE + ENTRY_COPIED + 1
+
+fn rbox(c: i64) -> i64
+    RB + c * RBW
+
+fn rreq(to: i64, from: i64) -> Addr
+    at(rbox(to) + from)
+
+fn ranswer(c: i64) -> Addr
+    at(rbox(c) + NCPU)
+
+fn rstop(c: i64) -> Addr
+    at(rbox(c) + NCPU + 1)
+
+fn entry(k: i64) -> Addr
+    at(ENT + k)
+
+# CPU `me`'s entry written as a copy of entry g_copy_src (table_put): the
+# window opens, the source is checked live, the copy is written, the window
+# closes. No wait inside, and no request is served inside. Scratch: r1, r2.
+fn insert_prog(m: Mut, me: i64)
+    let window: bool = m != Mut.DirectRevoke
+    if window
+        o_xchg("window.open", 2, at(WIN + me), imm(1))
+    var refused: i64 = -1
+    if m != Mut.NoSourceCheck and m != Mut.DirectRevoke
+        o_load("insert.check", 1, entry(g_copy_src))
+        refused = o_beq("insert.check", 1, imm(0), 0)
+    o_store("insert.write", entry(me), imm(ENTRY_LIVE))
+    if refused >= 0
+        patch(refused, here())
+    if window
+        o_store("window.close", at(WIN + me), imm(0))
+
+# copy.mark, before the copier inserts or posts: a CAS of the source from
+# ENTRY_LIVE to ENTRY_LIVE | ENTRY_COPIED. The pc of the branch taken when
+# the source is already gone (the copier gives up), or -1 with no mark.
+# Scratch: r1.
+fn mark_prog(m: Mut) -> i64
+    if m == Mut.NoCopyMark or m == Mut.DirectRevoke
+        return -1
+    o_cas("copy.mark", 1, entry(g_copy_src), imm(ENTRY_LIVE), imm(ENTRY_LIVE + ENTRY_COPIED))
+    o_beq("copy.mark", 1, imm(0), 0)
+
+# CPU `me` serving the request from `from`, if one is there: a DROP is the
+# owner's xchg of its entry, answered with the old value + 1; an INSERT is
+# insert_prog, answered. Scratch: r1, r2.
+fn rserve_prog(m: Mut, me: i64, from: i64)
+    o_xchg("serve.take", 1, rreq(me, from), imm(0))
+    let none: i64 = o_beq("serve.take", 1, imm(0), 0)
+    let is_insert: i64 = o_beq("serve.take", 1, imm(RQ_INSERT), 0)
+    o_xchg("drop.owner", 2, entry(me), imm(0))
+    o_store("drop.answer", ranswer(from), regp(2, 1))
+    let answered: i64 = o_jmp("drop.answer", 0)
+    patch(is_insert, here())
+    insert_prog(m, me)
+    o_store("insert.answer", ranswer(from), imm(1))
+    patch(answered, here())
+    patch(none, here())
+
+# The wait for CPU `me`'s one answer, into r0, serving every request that
+# comes meanwhile (sync/mbox.ritz mbox_wait at the edit level). Scratch: r1,
+# r2.
+fn rwait_prog(m: Mut, me: i64)
+    let top: i64 = o_xchg("wait.answer", 0, ranswer(me), imm(0))
+    let got: i64 = o_bne("wait.answer", 0, imm(0), 0)
+    for from in 0..NCPU
+        if from != me
+            rserve_prog(m, me, from)
+    o_await_any("wait.pause", at(rbox(me)), NCPU + 1)
+    o_jmp("wait.pause", top)
+    patch(got, here())
+
+# CPU `me`'s safe point, serving requests until every worker has finished.
+# Scratch: r1, r2.
+fn rserver_prog(m: Mut, me: i64)
+    let top: i64 = o_load("serve.stop", 1, rstop(me))
+    let stop: i64 = o_bne("serve.stop", 1, imm(0), 0)
+    for from in 0..NCPU
+        if from != me
+            rserve_prog(m, me, from)
+    o_await_any("serve.pause", at(rbox(me)), RBW)
+    o_jmp("serve.pause", top)
+    patch(stop, here())
+
+# A worker is done; the last one stops every CPU's safe point. Scratch: r1.
+fn rfinish_prog()
+    o_xadd("work.done", 1, at(RDONE), imm(1))
+    let more: i64 = o_bne("work.done", 1, imm(g_workers - 1), 0)
+    for c in 0..NCPU
+        o_store("work.stop", rstop(c), imm(1))
+    patch(more, here())
+
+# CPU `me` drops entry `k`: its own with an xchg, another CPU's by a DROP to
+# that owner and the wait for its answer. r0: the old value + 1. Scratch: r1,
+# r2.
+fn drop_prog(m: Mut, me: i64, k: i64)
+    if k == me or m == Mut.DirectRevoke
+        o_xchg("drop.owner", 0, entry(k), imm(0))
+        o_addi("drop.owner", 0, 1)
+    else
+        o_xchg("drop.post", 1, rreq(k, me), imm(RQ_DROP))
+        rwait_prog(m, me)
+
+# window.settle: for every other CPU's insert window open now, wait until it
+# closes. Scratch: r1.
+fn settle_prog(m: Mut, me: i64)
+    if m == Mut.NoWindowSettle or m == Mut.DirectRevoke
+        return
+    for c in 0..NCPU
+        if c != me
+            o_load("window.settle", 1, at(WIN + c))
+            let shut: i64 = o_beq("window.settle", 1, imm(0), 0)
+            o_await("window.settle", at(WIN + c), imm(0))
+            patch(shut, here())
+
+# One step of a revoke: drop entry `k`, found by the scan (`scanned`) or
+# named by the caller. Ends (a pc in `ends`) unless the owner's answer says
+# this CPU took a live entry; then the hook runs, once per entry. With
+# `more`, the walk goes on only if that entry was copied, after the windows
+# settle. r0: the answer, r3: the scan.
+fn revoke_step(m: Mut, me: i64, k: i64, scanned: bool, more: bool, ends: @&[8]i64, n: @&i64)
+    if scanned
+        o_load("walk.scan", 3, entry(k))
+        (*ends)[*n] = o_beq("walk.scan", 3, imm(0), 0)
+        *n = *n + 1
+    drop_prog(m, me, k)
+    if not (m == Mut.TrustScan and scanned)
+        (*ends)[*n] = o_beq("drop.done", 0, imm(ANSWER_GONE), 0)
+        *n = *n + 1
+    o_xadd("drop.hook", 1, at(HOOK + k), imm(1))
+    if more
+        if m != Mut.DirectRevoke
+            (*ends)[*n] = o_bne("drop.copied", 0, imm(ANSWER_COPIED), 0)
+            *n = *n + 1
+        settle_prog(m, me)
+
+# CPU `me` revokes entry chain[0]: drops it, then walks to its copy
+# chain[1], that copy's copy chain[2], and so on.
+fn revoke_prog(m: Mut, me: i64, chain: [i64])
+    var ends: [8]i64 = [-1, -1, -1, -1, -1, -1, -1, -1]
+    var n: i64 = 0
+    if m == Mut.ScanBeforeDrop
+        revoke_step(m, me, chain[1], true, false, @&ends, @&n)
+        for p in 0..n
+            patch(ends[p], here())
+        n = 0
+        revoke_step(m, me, chain[0], false, false, @&ends, @&n)
+    else
+        for level in 0..chain.len
+            revoke_step(m, me, chain[level], level > 0, level + 1 < chain.len, @&ends, @&n)
+    for p in 0..n
+        patch(ends[p], here())
+
+# CPU `me` copies entry g_copy_src into its own table: it marks the source,
+# then inserts, unless the source was already gone.
+fn local_copier_prog(m: Mut, me: i64)
+    let gone: i64 = mark_prog(m)
+    insert_prog(m, me)
+    if gone >= 0
+        patch(gone, here())
+
+# CPU `me` copies entry g_copy_src into CPU `to`'s table: it marks the
+# source, then posts an INSERT and waits for the answer.
+fn remote_copier_prog(m: Mut, me: i64, to: i64)
+    let gone: i64 = mark_prog(m)
+    o_xchg("insert.post", 1, rreq(to, me), imm(RQ_INSERT))
+    rwait_prog(m, me)
+    if gone >= 0
+        patch(gone, here())
+
+# ---------------------------------------------------------------------------
 # The machine.
 
 fn get(s: *St, i: i64) -> i64
@@ -962,6 +1176,8 @@ fn state_ok(s: *St) -> Verdict
 fn final_ok(s: *St) -> Verdict
     if g_wait_rule
         return wait_rule_final_ok(s)
+    if g_revoke
+        return revoke_final_ok(s)
     var c: i64 = 0
     while c < NCPU
         if not done(s, c)
@@ -985,6 +1201,23 @@ fn wait_rule_final_ok(s: *St) -> Verdict
             return Verdict.Lost
     if get(s, LOCK) != 0
         return Verdict.Stuck
+    Verdict.Holds
+
+# The revoke cases' end: every CPU stopped, no entry left (a live copy
+# survived its source's revoke), and each entry's hook run once if it was
+# live at the start, never twice.
+fn revoke_final_ok(s: *St) -> Verdict
+    for c in 0..NCPU
+        if not done(s, c)
+            return Verdict.Stuck
+    for k in 0..NCPU
+        let hooks: i64 = get(s, HOOK + k)
+        if hooks > 1
+            return Verdict.Twice
+        if get(s, ENT + k) != 0
+            return Verdict.Survived
+        if (g_hooked & (1 << k)) != 0 and hooks != 1
+            return Verdict.Lost
     Verdict.Holds
 
 fn explore(s: *St)
@@ -1035,6 +1268,10 @@ fn machine_reset()
     g_never_full = false
     g_wait_rule = false
     g_chase = false
+    g_revoke = false
+    g_workers = 0
+    g_hooked = 0
+    g_copy_src = 0
 
 fn on_cpu(c: i64)
     g_cur = c
@@ -1246,6 +1483,66 @@ fn case_live_grow(m: Mut) -> Run
     live_read_prog(m)
     check()
 
+# Who makes the copy in the revoke-against-insert case.
+enum Copier
+    Local       # the copy's owner, into its own table (a seed, a narrowing)
+    Remote      # the source's owner, by CAP_INSERT to the copy's owner
+
+# The BSP (CPU 0) revokes entry 1, which CPU 1 owns, while a copy of it is
+# made into CPU 2's table, at any point: before the revoke, during its walk,
+# or after it.
+fn case_revoke_insert(m: Mut, copier: Copier) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, RUNNING)
+    put(@g_init, ENT + 1, ENTRY_LIVE)
+    g_revoke = true
+    g_workers = 2
+    g_hooked = 2
+    g_copy_src = 1
+    on_cpu(0)
+    revoke_prog(m, 0, [1, 2])
+    rfinish_prog()
+    rserver_prog(m, 0)
+    on_cpu(1)
+    match copier
+        Copier.Local => pass
+        Copier.Remote =>
+            remote_copier_prog(m, 1, 2)
+            rfinish_prog()
+    rserver_prog(m, 1)
+    on_cpu(2)
+    match copier
+        Copier.Local =>
+            local_copier_prog(m, 2)
+            rfinish_prog()
+        Copier.Remote => pass
+    rserver_prog(m, 2)
+    check()
+
+# Two revokers whose trees overlap: CPU 0 revokes entry 0, whose copy is
+# entry 1, whose copy is entry 2; CPU 1 revokes entry 1 at the same time.
+# Each entry goes once, and its hook runs once.
+fn case_revoke_overlap(m: Mut) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, RUNNING)
+    put(@g_init, ENT + 0, ENTRY_LIVE + ENTRY_COPIED)
+    put(@g_init, ENT + 1, ENTRY_LIVE + ENTRY_COPIED)
+    put(@g_init, ENT + 2, ENTRY_LIVE)
+    g_revoke = true
+    g_workers = 2
+    g_hooked = 7
+    on_cpu(0)
+    revoke_prog(m, 0, [0, 1, 2])
+    rfinish_prog()
+    rserver_prog(m, 0)
+    on_cpu(1)
+    revoke_prog(m, 1, [1, 2])
+    rfinish_prog()
+    rserver_prog(m, 1)
+    on_cpu(2)
+    rserver_prog(m, 2)
+    check()
+
 fn holds(r: Run) -> bool
     r.states > 0 and r.verdict == Verdict.Holds
 
@@ -1332,6 +1629,21 @@ fn test_wait_levels_the_bsps_call_finishes_against_any_wait() -> i32
 [[test]]
 fn test_chase_an_edit_whose_process_keeps_moving_ends_within_three_posts() -> i32
     assert holds(case_chase(Mut.Clean))
+    0
+
+[[test]]
+fn test_revoke_leaves_no_copy_made_locally_at_any_point() -> i32
+    assert holds(case_revoke_insert(Mut.Clean, Copier.Local))
+    0
+
+[[test]]
+fn test_revoke_leaves_no_copy_inserted_by_its_sources_owner() -> i32
+    assert holds(case_revoke_insert(Mut.Clean, Copier.Remote))
+    0
+
+[[test]]
+fn test_revoke_overlapping_trees_drop_each_entry_once() -> i32
+    assert holds(case_revoke_overlap(Mut.Clean))
     0
 
 [[test]]
@@ -1512,4 +1824,47 @@ fn test_mut_live_read_unlocked_is_caught() -> i32
 [[test]]
 fn test_mut_live_base_kept_across_chunks_is_caught() -> i32
     assert red(case_live_grow(Mut.BaseAcrossChunks), Verdict.Torn)
+    0
+
+# A copier that does not mark its source: the revoker sees an uncopied
+# source and walks nowhere, past a copy made before the drop.
+[[test]]
+fn test_mut_copy_without_mark_survives_the_revoke() -> i32
+    assert red(case_revoke_insert(Mut.NoCopyMark, Copier.Local), Verdict.Survived)
+    0
+
+# A revoker that scans while an owner's insert window is open: the owner
+# checked the source live before the drop and writes after the scan.
+[[test]]
+fn test_mut_scan_past_an_open_window_misses_the_copy() -> i32
+    assert red(case_revoke_insert(Mut.NoWindowSettle, Copier.Local), Verdict.Survived)
+    assert red(case_revoke_insert(Mut.NoWindowSettle, Copier.Remote), Verdict.Survived)
+    0
+
+# An owner that writes a copy without checking its source: a copy marked
+# before the drop and written after the scan survives.
+[[test]]
+fn test_mut_insert_without_source_check_survives_the_revoke() -> i32
+    assert red(case_revoke_insert(Mut.NoSourceCheck, Copier.Local), Verdict.Survived)
+    0
+
+# A revoker that scans before it drops the source: a copy made between the
+# scan and the drop survives.
+[[test]]
+fn test_mut_scan_before_drop_misses_the_copy() -> i32
+    assert red(case_revoke_insert(Mut.ScanBeforeDrop, Copier.Local), Verdict.Survived)
+    0
+
+# The revoke as revoke_copies did it, the BSP writing every table, the owner
+# inserting unchecked: a copy written after the scan survives.
+[[test]]
+fn test_mut_direct_revoke_leaves_a_copy() -> i32
+    assert red(case_revoke_insert(Mut.DirectRevoke, Copier.Local), Verdict.Survived)
+    0
+
+# A revoker that trusts its scan over the owner's answer runs the hook of an
+# entry the other revoker already took.
+[[test]]
+fn test_mut_trusting_the_scan_runs_a_hook_twice() -> i32
+    assert red(case_revoke_overlap(Mut.TrustScan), Verdict.Twice)
     0

@@ -1,0 +1,263 @@
+# cap/table.ritz's revoke against a copy being made (SMP_USER.md §2 "A
+# revoke against a copy"): a copy names its source and is refused once that
+# source is gone, the copier marks the source copied, the owner alone takes
+# an entry out of its table, a revoke reaches a table on another CPU only by
+# CAP_REVOKE.
+#
+# The cap tables and the mailbox rings outlive each test function, so each
+# test uses pids of its own.
+
+import ritzlib.option { Option }
+import klog { klog_serial }
+import arch.x86_64.cpu_map { cpu_map_mark_cpu_started }
+import sync.mbox { MboxMsg, MBOX_CAP_INSERT, MBOX_CAP_REVOKE, MBOX_CAP_REVOKE_DONE }
+import sync.mbox { mbox_install, mbox_init, mbox_msg, mbox_post, mbox_take, mbox_drain }
+import proc.table { MAX_PROCS, proc_table_reset, proc_enter_init, proc_new_child, proc_set_on }
+import proc.table { proc_at }
+import cap.head { Head, head_from }
+import cap.insert_window { InsertWindow, insert_window_open, settle_insert_windows }
+import cap.table {
+    CapTable, cap_table_install, cap_table_alloc, cap_table_get, cap_table_insert, cap_table_lookup,
+    cap_insert_serve, cap_revoke_serve, cap_revokes_sent, cap_grant, cap_close, cap_revoke,
+    cap_table_free, cap_kernel_grant,
+}
+import cap.types {
+    CapHandle, CapEntry, CAP_FLAG_COPIED, CAP_TYPE_NAMESPACE, CAP_TYPE_CLOCK, CAP_RIGHT_READ,
+    CAP_RIGHT_GRANT, cap_handle_pack, cap_entry_init,
+}
+
+# The tables the kernel takes from its heap, and the rings.
+var g_cap_tables: [MAX_PROCS]CapTable
+var g_mbox_mem: [2359296]u8
+
+# arch/x86_64/percpu.ritz cpu_index: the CPU the test says it runs on.
+var g_cpu: i32 = 0
+
+pub fn cpu_index() -> i32
+    g_cpu
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    pass
+
+pub fn cpu_kick(cpu: i32)
+    pass
+
+# The hooks the mailbox and the cap table declare `extern`: no device, no
+# IPI, no AP call, no network and no page round on the host.
+pub fn driver_quiesce_object(pid: u32, object_id: u64)
+    pass
+
+pub fn net_publish_serve(pid: u64, handle: u64)
+    pass
+
+pub fn object_round_serve(pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
+    0
+
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    pass
+
+pub fn lapic_eoi()
+    pass
+
+pub fn ap_call_run(kind: u32) -> i32
+    -1
+
+fn fresh()
+    klog_serial(false)
+    g_cpu = 0
+    cap_table_install(@g_cap_tables[0])
+    mbox_install(@g_mbox_mem[0])
+    mbox_init()
+
+# A table for `pid` with one READ|GRANT NAMESPACE entry in it, and its handle.
+fn holding(pid: u32) -> CapHandle
+    let table: *CapTable = cap_table_alloc(pid)
+    cap_table_insert(table, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ | CAP_RIGHT_GRANT, 0)
+
+fn entry_of(pid: u32, h: CapHandle) -> *CapEntry
+    cap_table_lookup(cap_table_get(pid), h)
+
+fn insert_copy_of(pid: u32, source_pid: u32, h: CapHandle) -> MboxMsg
+    var req: MboxMsg = mbox_msg(MBOX_CAP_INSERT)
+    req.pid = pid as u64
+    let rights: u64 = (CAP_RIGHT_READ as u64) << 8
+    let serial: u64 = cap_table_get(source_pid).serial
+    let names: u64 = ((h.index as u64) << 32) | h.generation as u64
+    req.arg = [1, rights | CAP_TYPE_NAMESPACE as u64, serial, 0, names]
+    req
+
+fn refused(packed: u64) -> bool
+    (packed & 0xFFFFFFFF) == 0xFFFFFFFF
+
+# The owner writes a copy only while its source is held: a source closed, a
+# stale generation and a table freed are each refused.
+[[test]]
+fn test_insert_of_a_copy_is_refused_once_its_source_is_gone()
+    fresh()
+    let source: CapHandle = holding(301)
+    cap_table_alloc(302)
+    let req: MboxMsg = insert_copy_of(302, 301, source)
+    assert not refused(cap_insert_serve(@req)), "a live source is copied"
+    var stale: MboxMsg = req
+    stale.arg[4] = stale.arg[4] + 1
+    assert refused(cap_insert_serve(@stale)), "another generation is not the source"
+    assert cap_close(cap_table_get(301), source), "the source closes"
+    assert refused(cap_insert_serve(@req)), "a closed source is not copied"
+    let again: CapHandle = holding(303)
+    let from_freed: MboxMsg = insert_copy_of(302, 303, again)
+    assert cap_table_free(cap_table_get(303)) == 0, "the source's table is freed"
+    assert refused(cap_insert_serve(@from_freed)), "nor one whose table was freed"
+
+# A grant marks its source copied before it writes the copy; an entry
+# nothing was copied from stays unmarked.
+[[test]]
+fn test_a_grant_marks_its_source_copied()
+    fresh()
+    let source: CapHandle = holding(311)
+    let table: *CapTable = cap_table_get(311)
+    let other: CapHandle = cap_table_insert(table, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ, 0)
+    cap_table_alloc(312)
+    let made: CapHandle = cap_grant(cap_table_get(311), source, cap_table_get(312), CAP_RIGHT_READ)
+    assert made.index != 0xFFFFFFFF, "granted"
+    assert (entry_of(311, source).flags & CAP_FLAG_COPIED) != 0, "the source is marked"
+    assert (entry_of(311, other).flags & CAP_FLAG_COPIED) == 0, "an uncopied entry is not"
+    assert (entry_of(312, made).flags & CAP_FLAG_COPIED) == 0, "nor the copy"
+
+# A slot freed moves its generation on, so the old handle never finds the
+# entry that reuses the slot.
+[[test]]
+fn test_a_freed_entry_moves_its_generation()
+    fresh()
+    let h: CapHandle = holding(321)
+    let index: i32 = h.index as i32
+    assert cap_close(cap_table_get(321), h), "closed"
+    let slot: *CapEntry = @cap_table_get(321).entries[index]
+    assert slot.generation != h.generation, "the freed slot's generation moved"
+    let table: *CapTable = cap_table_get(321)
+    let reused: CapHandle = cap_table_insert(table, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ, 0)
+    assert reused.index == h.index, "the slot is reused"
+    assert reused.generation != h.generation, "under a new generation"
+    assert cap_table_lookup(cap_table_get(321), h) == null, "the old handle finds nothing"
+
+# The owner's side of CAP_REVOKE: the entry named by its table's serial,
+# index and generation is taken and the reply says so with its object;
+# a stale generation or another pid takes nothing.
+[[test]]
+fn test_revoke_serve_takes_only_the_entry_it_names()
+    fresh()
+    let h: CapHandle = cap_kernel_grant(holding_table(331), CAP_TYPE_CLOCK, CAP_RIGHT_READ, 0x77)
+    assert h.index != 0xFFFFFFFF, "granted"
+    var req: MboxMsg = mbox_msg(MBOX_CAP_REVOKE)
+    req.pid = 332
+    req.arg = [5, cap_table_get(331).serial, ((h.index as u64) << 32) | h.generation as u64, 0, 0]
+    assert cap_revoke_serve(@req).arg[1] == 0, "another pid's table is not this one"
+    req.pid = 331
+    req.arg[2] = req.arg[2] + 1
+    assert cap_revoke_serve(@req).arg[1] == 0, "a stale generation takes nothing"
+    req.arg[2] = req.arg[2] - 1
+    let done: MboxMsg = cap_revoke_serve(@req)
+    assert done.kind == MBOX_CAP_REVOKE_DONE and done.arg[0] == 5, "the reply names the request"
+    assert done.arg[1] != 0 and done.arg[2] == 0x77, "it took the entry, and says its object"
+    assert entry_of(331, h) == null, "the entry is gone"
+    assert cap_revoke_serve(@req).arg[1] == 0, "taken once"
+
+fn holding_table(pid: u32) -> u32
+    cap_table_alloc(pid)
+    pid
+
+# A revoke reaches a copy in the table of a process on another CPU only by
+# CAP_REVOKE to that CPU: the BSP never writes it. The owner's reply is
+# posted ahead, since one host thread cannot be both CPUs.
+[[test]]
+fn test_revoke_takes_a_copy_on_another_cpu_only_by_its_owner()
+    fresh()
+    proc_table_reset()
+    proc_enter_init(0)
+    let child: i32 = proc_new_child()
+    let pid: u32 = proc_at(child).pid as u32
+    let source: CapHandle = holding(341)
+    cap_table_alloc(pid)
+    let copy: CapHandle = cap_grant(cap_table_get(341), source, cap_table_get(pid), CAP_RIGHT_READ)
+    assert copy.index != 0xFFFFFFFF, "the copy made while the child is on the BSP"
+    proc_set_on(child, 1)
+    cpu_map_mark_cpu_started(1)
+    var nothing: MboxMsg = mbox_msg(MBOX_CAP_REVOKE_DONE)
+    nothing.from = 1
+    nothing.arg[0] = cap_revokes_sent(0) + 1
+    mbox_post(0, nothing)
+    assert cap_revoke(cap_table_get(341), source), "revoked"
+    assert entry_of(341, source) == null, "the source, on the BSP, is gone"
+    assert entry_of(pid, copy) != null, "the copy on CPU 1 was not written by the BSP"
+    match mbox_take(1)
+        Some(req) =>
+            assert req.kind == MBOX_CAP_REVOKE and req.pid == pid as u64, "CPU 1 is asked"
+            assert req.arg[1] == cap_table_get(pid).serial, "for the copy's table"
+            let named: u64 = ((copy.index as u64) << 32) | copy.generation as u64
+            assert req.arg[2] == named, "and entry"
+            mbox_post(1, req)
+        None => assert false, "a CAP_REVOKE went to CPU 1"
+    g_cpu = 1
+    mbox_drain()
+    assert entry_of(pid, copy) == null, "CPU 1, the owner, took it"
+
+# A head is CapEntry's first eight bytes: the type, the flags and the
+# generation an entry's fields hold read back from that word, and back.
+[[test]]
+fn test_a_head_is_the_entrys_first_word()
+    var entry: CapEntry = cap_entry_init()
+    entry.cap_type = CAP_TYPE_CLOCK
+    entry.flags = CAP_FLAG_COPIED
+    entry.generation = 0x1234_5678
+    let at: *CapEntry = @entry
+    let word: u64 = *(at as *u64)
+    let head: Head = head_from(word)
+    assert head.cap_type == CAP_TYPE_CLOCK and head.generation == 0x1234_5678, "type and generation"
+    assert head.copied() and head.word() == word, "the flags, and the same word back"
+
+# A freed head names no capability, under a generation past the old one;
+# a mark sets the copied flag alone.
+[[test]]
+fn test_a_freed_head_moves_on_and_a_mark_sets_only_copied()
+    let live = Head { cap_type: CAP_TYPE_CLOCK, flags: 0, generation: 7 }
+    assert live.live_as(7) and not live.live_as(8), "live as its own generation only"
+    let freed: Head = Head.after_free(7)
+    assert not freed.live_as(7) and not freed.live_as(8), "a freed head is live as nothing"
+    assert freed.generation == 8, "its generation moved on"
+    let marked: Head = head_from(live.marked_word())
+    assert marked.copied() and marked.live_as(7), "marked, still the same entry"
+    assert not live.copied(), "an unmarked head is not copied"
+
+fn settle_inside_a_window() -> bool
+    let window = InsertWindow.open()
+    settle_insert_windows()
+    insert_window_open(0)
+
+# A window is open while its value lives, and a settle on its own CPU does
+# not wait for it.
+[[test]]
+fn test_an_insert_window_is_open_while_it_lives()
+    fresh()
+    assert not insert_window_open(0), "none open"
+    assert settle_inside_a_window(), "open, and its own CPU's settle passes it"
+    assert not insert_window_open(0), "closed once dropped"
+    assert not insert_window_open(64), "no CPU has none open"
+
+# A revoke walks only from an entry marked copied, as every copy path marks
+# it first: an entry written by the owner's side alone, naming a source
+# that was never marked, is not looked for, and no message goes out.
+[[test]]
+fn test_a_revoke_of_an_entry_never_marked_copied_walks_nothing()
+    fresh()
+    let source: CapHandle = holding(361)
+    cap_table_alloc(362)
+    let req: MboxMsg = insert_copy_of(362, 361, source)
+    let packed: u64 = cap_insert_serve(@req)
+    assert not refused(packed), "written with the source named"
+    let sent: u64 = cap_revokes_sent(0)
+    assert cap_revoke(cap_table_get(361), source), "revoked"
+    let unmarked = CapHandle {
+        index: (packed & 0xFFFFFFFF) as u32, generation: (packed >> 32) as u32,
+    }
+    assert entry_of(362, unmarked) != null, "no walk from an unmarked source"
+    assert cap_revokes_sent(0) == sent, "and no message"
+

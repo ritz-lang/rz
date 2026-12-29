@@ -1,0 +1,55 @@
+# cap/insert_window: the window around an owner's check of a copy's source
+# and its write (cap/table.ritz table_put), and a revoker's wait for every
+# window open when it dropped the source (SMP_USER.md §2 "A revoke against
+# a copy"; test/test_smp_proto.ritz case_revoke_insert).
+import arch.x86_64.cpu_map { MAX_CPUS }
+import io { memory_barrier }
+import sync.mbox { mbox_wait_turn }
+
+# The kernel's is arch/x86_64/percpu.ritz cpu_index (SMP_USER.md §2 "The
+# cpu-index hook").
+extern fn cpu_index() -> i32
+
+# CPU c's count: odd while c has a window open. Only c writes it, any CPU
+# reads it. Opening is a locked add, so the count is out before the source
+# is read (window.open); closing is one too, after the entry's stores
+# (window.close).
+var insert_windows: [64]u64
+
+# An insert window, open while this value lives. Nothing inside it waits or
+# serves a request.
+pub struct InsertWindow
+    cpu: i32
+
+impl InsertWindow
+    pub fn open() -> InsertWindow
+        let me: i32 = cpu_index()
+        if not (0 <= me < MAX_CPUS)
+            unreachable("a capability written on no CPU")
+        atomic_fetch_add(@insert_windows[me], 1)
+        InsertWindow { cpu: me }
+
+impl Drop for InsertWindow
+    fn drop(self: @&InsertWindow)
+        atomic_fetch_add(@insert_windows[self.cpu], 1)
+
+# Whether CPU `cpu` has an insert window open now; false for no CPU.
+pub fn insert_window_open(cpu: i32) -> bool
+    if not (0 <= cpu < MAX_CPUS)
+        return false
+    (atomic_load(@insert_windows[cpu]) & 1) == 1
+
+# Wait out every insert window open on another CPU now, so a copy whose
+# source check passed before the caller dropped the source is in its table
+# before the caller scans (window.settle). A window never waits, but the
+# wait serves this CPU's mailbox anyway, as every cross-CPU wait does.
+pub fn settle_insert_windows()
+    memory_barrier()
+    let me: i32 = cpu_index()
+    for cpu in 0..MAX_CPUS
+        if cpu == me
+            continue
+        let seen: u64 = atomic_load(@insert_windows[cpu])
+        if (seen & 1) == 1
+            while atomic_load(@insert_windows[cpu]) == seen
+                mbox_wait_turn()

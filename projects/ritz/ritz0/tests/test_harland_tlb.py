@@ -54,6 +54,10 @@ pub fn ap_call_run(kind: u32) -> i32
 pub fn cap_insert_serve(req: @MboxMsg) -> u64
     0xFFFFFFFF
 
+# cap/table.ritz's CAP_REVOKE hook: nothing here holds a capability.
+pub fn cap_revoke_serve(req: @MboxMsg) -> MboxMsg
+    *req
+
 # proc/table.ritz's hook: no process here is on another CPU.
 pub fn proc_on_cpu(pid: u64) -> i32
     0

@@ -15,6 +15,7 @@ import sync.mbox { mbox_kick_self, mbox_kicks_taken }
 import sync.mbox { MBOX_CREDIT, mbox_owed }
 import sync.mbox { MBOX_NET_PUBLISH, MBOX_OBJECT, MBOX_OBJECT_DONE, MBOX_MOVED }
 import sync.mbox { EditChase, mbox_settle_chases }
+import sync.mbox { MBOX_CAP_REVOKE, MBOX_CAP_REVOKE_DONE, mbox_wait_turn }
 import sync.spin { SpinLock, spin_new, spin_lock, spin_set_irqsave }
 import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_is_idle, cpu_kick, cpu_kick_if_idle }
 
@@ -87,6 +88,21 @@ pub fn cap_insert_serve(req: @MboxMsg) -> u64
     g_cap_cpu = g_me
     g_cap_args = [req.pid, req.arg[1], req.arg[2], req.arg[3], req.arg[4]]
     g_cap_answer
+
+# cap/table.ritz's CAP_REVOKE hook, on the owner: its reply names the
+# request and carries REVOKE_TAKEN.
+var g_revoke_calls: i32 = 0
+var g_revoke_cpu: i32 = -1
+const REVOKE_TAKEN: u64 = 0x1_0000_0003
+
+pub fn cap_revoke_serve(req: @MboxMsg) -> MboxMsg
+    g_revoke_calls = g_revoke_calls + 1
+    g_revoke_cpu = g_me
+    var done: MboxMsg = mbox_msg(MBOX_CAP_REVOKE_DONE)
+    done.pid = req.pid
+    done.arg[0] = req.arg[0]
+    done.arg[1] = REVOKE_TAKEN
+    done
 
 # proc/table.ritz's hook: every process is on the CPU that asks, but
 # g_moved_pid, which is on CPU MOVED_TO. Pid 0 is no process, and is on the
@@ -386,7 +402,8 @@ fn test_edit_for_a_process_that_moved_is_answered_moved()
     g_cap_calls = 0
     g_round_calls = 0
     g_moved_pid = 6
-    for kind in [MBOX_UNMAP, MBOX_CAP_INSERT, MBOX_OBJECT]
+    g_revoke_calls = 0
+    for kind in [MBOX_UNMAP, MBOX_CAP_INSERT, MBOX_OBJECT, MBOX_CAP_REVOKE]
         var req: MboxMsg = mbox_msg(kind)
         req.pid = 6
         req.arg[0] = kind as u64 + 100
@@ -394,7 +411,8 @@ fn test_edit_for_a_process_that_moved_is_answered_moved()
     g_me = 2
     mbox_drain()
     assert g_tlb_calls == 0 and g_cap_calls == 0 and g_round_calls == 0, "nothing edited"
-    for kind in [MBOX_UNMAP_DONE, MBOX_CAP_INSERT_DONE, MBOX_OBJECT_DONE]
+    assert g_revoke_calls == 0, "nothing dropped"
+    for kind in [MBOX_UNMAP_DONE, MBOX_CAP_INSERT_DONE, MBOX_OBJECT_DONE, MBOX_CAP_REVOKE_DONE]
         let done: MboxMsg = take(0)
         assert done.kind == kind, "each answered in order"
         assert done.flags == MBOX_MOVED, "as moved"
@@ -410,7 +428,8 @@ fn test_edit_for_no_process_is_served_where_it_was_sent()
     fresh()
     g_cap_calls = 0
     g_round_calls = 0
-    for kind in [MBOX_UNMAP, MBOX_CAP_INSERT, MBOX_OBJECT]
+    g_revoke_calls = 0
+    for kind in [MBOX_UNMAP, MBOX_CAP_INSERT, MBOX_OBJECT, MBOX_CAP_REVOKE]
         var req: MboxMsg = mbox_msg(kind)
         req.arg[0] = kind as u64 + 100
         mbox_post(2, req)
@@ -419,10 +438,56 @@ fn test_edit_for_no_process_is_served_where_it_was_sent()
     assert g_tlb_calls == 1 and g_tlb_cpu == 2, "the unmap done on the CPU it was sent to"
     assert g_cap_calls == 1 and g_cap_cpu == 2, "the insert done there"
     assert g_round_calls == 1 and g_round_cpu == 2, "the round done there"
-    for kind in [MBOX_UNMAP_DONE, MBOX_CAP_INSERT_DONE, MBOX_OBJECT_DONE]
+    assert g_revoke_calls == 1 and g_revoke_cpu == 2, "the drop done there"
+    for kind in [MBOX_UNMAP_DONE, MBOX_CAP_INSERT_DONE, MBOX_OBJECT_DONE, MBOX_CAP_REVOKE_DONE]
         let done: MboxMsg = take(0)
         assert done.kind == kind, "each answered in order"
         assert done.flags == 0, "as done, not moved"
+
+# The owner's drain serves a CAP_REVOKE through cap/table.ritz's hook and
+# posts the reply the hook made back to the sender.
+[[test]]
+fn test_drain_serves_cap_revoke_and_posts_the_owners_reply()
+    fresh()
+    g_revoke_calls = 0
+    var req: MboxMsg = mbox_msg(MBOX_CAP_REVOKE)
+    req.pid = 9
+    req.arg[0] = 45
+    mbox_post(3, req)
+    g_me = 3
+    mbox_drain()
+    assert g_revoke_calls == 1 and g_revoke_cpu == 3, "dropped on the owner"
+    let done: MboxMsg = take(0)
+    assert done.kind == MBOX_CAP_REVOKE_DONE and done.from == 3, "answered by the owner"
+    assert done.arg[0] == 45 and done.arg[1] == REVOKE_TAKEN, "with what the hook took"
+
+# A flush wait keeps a CAP_REVOKE for the drain, as it keeps every edit; a
+# wait turn (cap/table.ritz's settle) serves it.
+[[test]]
+fn test_a_revoke_is_kept_by_a_flush_wait_and_served_by_a_wait_turn()
+    fresh()
+    g_revoke_calls = 0
+    g_me = 1
+    var req: MboxMsg = mbox_msg(MBOX_CAP_REVOKE)
+    req.arg[0] = 46
+    mbox_post(3, req)
+    g_me = 0
+    var ack: MboxMsg = mbox_msg(MBOX_KERNEL_INVLPG_DONE)
+    ack.arg[0] = 6
+    mbox_post(3, ack)
+    g_me = 3
+    let _ = mbox_wait_reply(MBOX_KERNEL_INVLPG_DONE, 0, 6)
+    assert g_revoke_calls == 0, "no drop inside a flush wait"
+    mbox_drain()
+    assert g_revoke_calls == 1, "the drain drops it"
+    assert take(1).arg[0] == 46, "and answers it"
+    g_me = 1
+    req.arg[0] = 47
+    mbox_post(3, req)
+    g_me = 3
+    mbox_wait_turn()
+    assert g_revoke_calls == 2, "a wait turn serves an edit"
+    assert take(1).arg[0] == 47, "and answers it"
 
 fn unmap_for(pid: u64, id: u64) -> MboxMsg
     var req: MboxMsg = mbox_msg(MBOX_UNMAP)

@@ -20,7 +20,7 @@
 # naming the sender, its destination and the kind, and stops. What one
 # sender can have in one ring at once:
 #
-#   requests  1: UNMAP, KERNEL_INVLPG, CAP_INSERT and OBJECT are each waited
+#   requests  1: UNMAP, KERNEL_INVLPG, CAP_INSERT, CAP_REVOKE and OBJECT are each waited
 #             for with no timeout, and a CPU runs one wait at a time: a
 #             handler never waits (mbox_wait stops if one does), and a drain
 #             runs outside any wait. CALL and the boot ping's PING_WINDOW
@@ -84,6 +84,9 @@ extern fn tlb_serve(kind: u32, pml4: u64, vaddr: u64, pages: u64, mode: u64) -> 
 # process's table, which this CPU owns (the process is on it); the packed
 # handle, index 0xFFFFFFFF when refused.
 extern fn cap_insert_serve(req: @MboxMsg) -> u64
+# cap/table.ritz: drop the entry CAP_REVOKE `req` names from its process's
+# table, which this CPU owns; the CAP_REVOKE_DONE reply. Never waits.
+extern fn cap_revoke_serve(req: @MboxMsg) -> MboxMsg
 # proc/table.ritz: the CPU process `pid` is on.
 extern fn proc_on_cpu(pid: u64) -> i32
 # syscall/runtime/net.ritz: run process `pid`'s NetPublish of `handle` as
@@ -104,7 +107,7 @@ pub const MBOX_CALL: u32 = 1        # run AP call arg[1]; reply CALL_DONE
 pub const MBOX_CALL_DONE: u32 = 2   # arg[0] the request id, arg[1] the status (i64)
 pub const MBOX_PING: u32 = 3        # reply PONG echoing arg[0]
 pub const MBOX_PONG: u32 = 4        # arg[0] the PING's arg[0]
-# An UNMAP, CAP_INSERT or OBJECT reply may carry MBOX_MOVED.
+# An UNMAP, CAP_INSERT, CAP_REVOKE or OBJECT reply may carry MBOX_MOVED.
 # Owner-side unmap (SMP_USER.md §3, mm/tlb.ritz): clear `pages` leaves from
 # arg[2] in PML4 arg[1] (arg[4]: TLB_CLEAR or TLB_QUARANTINE), flushing
 # them if that space is loaded here; reply UNMAP_DONE. pid names the process.
@@ -140,6 +143,13 @@ pub const MBOX_NET_PUBLISH: u32 = 13
 # what to do arg[4]. Reply OBJECT_DONE once the leaves are flushed.
 pub const MBOX_OBJECT: u32 = 14
 pub const MBOX_OBJECT_DONE: u32 = 15     # arg[0] the request id, arg[1] leaves changed
+# A drop of one entry from the table of process `pid`, which is on the
+# receiver (SMP_USER.md §2, cap/table.ritz revoke_copies): the table's
+# serial arg[1], the entry's index above its generation arg[2]. The
+# receiver, the table's owner, takes the entry; reply CAP_REVOKE_DONE with
+# what it took (cap_revoke_serve).
+pub const MBOX_CAP_REVOKE: u32 = 16
+pub const MBOX_CAP_REVOKE_DONE: u32 = 17    # arg[0] the request id, arg[1..2] what was taken
 
 # A reply's flag: the process the request named had left this CPU before it
 # was served, so nothing was done; the sender asks the CPU it is on now. Only
@@ -456,14 +466,14 @@ pub fn mbox_owed(to: i32, from: i32) -> u64
 # rest for the drain.
 enum Level
     Flush       # touches only this CPU's TLB, or nothing: PING, KERNEL_INVLPG
-    Edit        # changes owner state: UNMAP, OBJECT, CAP_INSERT
+    Edit        # changes owner state: UNMAP, OBJECT, CAP_INSERT, CAP_REVOKE
     SafePoint   # served only by a drain: CALL, NET_PUBLISH
 
 # The level of request `kind`; None for a reply or a wake.
 fn level_of(kind: u32) -> Option<Level>
     match kind
         MBOX_PING | MBOX_KERNEL_INVLPG => Some(Level.Flush)
-        MBOX_UNMAP | MBOX_OBJECT | MBOX_CAP_INSERT => Some(Level.Edit)
+        MBOX_UNMAP | MBOX_OBJECT | MBOX_CAP_INSERT | MBOX_CAP_REVOKE => Some(Level.Edit)
         MBOX_CALL | MBOX_NET_PUBLISH => Some(Level.SafePoint)
         _ => None
 
@@ -584,6 +594,16 @@ pub fn mbox_wait(kind: u32, until: Option<u64>) -> Option<MboxMsg>
                     klog("\n")
                 cpu_pause()
 
+# One turn of a wait for something other than a reply (cap/table.ritz
+# settle_insert_windows): serve the next message as an edit wait would, or
+# pause when there is none. Stops the kernel, as mbox_wait does, inside a
+# handler or with a lock held.
+pub fn mbox_wait_turn()
+    let me: i32 = waiting_cpu()
+    match mbox_take(me)
+        Some(m) => met_in_wait(me, Level.Edit, m)
+        None => cpu_pause()
+
 # Wait (mbox_wait) for the `kind` reply from CPU `from` to request `id`, as
 # long as it takes; a `kind` reply to another request is a late one, dropped.
 pub fn mbox_wait_reply(kind: u32, from: i32, id: u64) -> MboxMsg
@@ -669,6 +689,7 @@ fn edit_reply_kind(kind: u32) -> Option<u32>
         MBOX_UNMAP => Some(MBOX_UNMAP_DONE)
         MBOX_OBJECT => Some(MBOX_OBJECT_DONE)
         MBOX_CAP_INSERT => Some(MBOX_CAP_INSERT_DONE)
+        MBOX_CAP_REVOKE => Some(MBOX_CAP_REVOKE_DONE)
         _ => None
 
 # Handle one message on its owner. Short and never blocking. An edit whose
@@ -708,6 +729,8 @@ fn mbox_handle(msg: MboxMsg)
         done.arg[0] = msg.arg[0]
         done.arg[1] = cap_insert_serve(@msg)
         mbox_post(msg.from as i32, done)
+    else if msg.kind == MBOX_CAP_REVOKE
+        mbox_post(msg.from as i32, cap_revoke_serve(@msg))
     else if msg.kind == MBOX_OBJECT
         var done: MboxMsg = mbox_msg(MBOX_OBJECT_DONE)
         done.pid = msg.pid
