@@ -10,12 +10,19 @@
 #     grown a few pages at a time, its free pages released every
 #     ARENA_TRIM_BYTES freed.
 #   * large blocks, HEAP_LARGE_MIN and up: pages of their own, mapped at
-#     kalloc.
+#     kalloc, HOLD_PAGES at a time.
 #
 # The arena and the large blocks share g_lock. Nothing under it waits on
 # another CPU or frees a frame. Mapping a page under it may take the PMM's
 # lock (pmm_lock), and nothing else: the PMM never calls the heap, so the
-# order is always g_lock, then pmm_lock.
+# order is always g_lock, then pmm_lock. g_lock also serializes building
+# the bands' page tables, which the VMM does not lock.
+#
+# Every hold is bounded, whatever the request: an arena request maps at most
+# its own pages (under HEAP_LARGE_MIN), and a large block, the drain's
+# quarantine and its frame take each walk at most HOLD_PAGES pages before
+# dropping the lock. Interrupts come back on between holds, unless the
+# caller had them off.
 #
 # Giving a page back. A frame may go back to the PMM only once no CPU's
 # TLB can still reach it, and that takes a shootdown, which only the BSP
@@ -55,16 +62,15 @@ import sync.spin {
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_get_free_pages }
 import mm.vmm {
     PTE_WRITABLE, vmm_map_page, vmm_init_kernel_slot, vmm_kernel_pml4, vmm_quarantine_leaf_in,
-    vmm_take_quarantined_in
+    vmm_take_quarantined_in, vmm_tables_missing
 }
-import mm.heap_arena { HeapArena, ArenaPages, ArenaFreeError, ARENA_HEADER }
+import mm.heap_arena { HeapArena, ArenaPages, ArenaFreeError, Trimmed, ARENA_HEADER }
 import mm.heap_layout {
     HeapBand, SlabFallback, HEAP_START, HEAP_END, HEAP_ARENA_BASE, HEAP_LARGE_BASE,
     heap_slab_window, heap_band, heap_band_at, heap_slab_fallback
 }
 import mm.heap_pages {
-    heap_slab_pages, heap_flush_everywhere, heap_flush_is_local, heap_grown_add, heap_tables_for,
-    heap_map_range
+    heap_slab_pages, heap_flush_everywhere, heap_flush_is_local, heap_grown_add, heap_map_range
 }
 import mm.heap_return { ReturnSeq, Ask }
 import mm.heap_runs { PageRuns, PageRun, RunKind, RunOps }
@@ -99,7 +105,11 @@ const LARGE_HEADER: u64 = 64
 # The arena grows by at least this many pages at a time.
 const ARENA_GROWTH_MIN_PAGES: u64 = 4
 
-# The most arena and large pages one drain gives back after its flush.
+# The most pages any one g_lock hold walks, mapping, quarantining or
+# taking frames.
+const HOLD_PAGES: i64 = 64
+# The most arena and large pages one drain quarantines, and the most it
+# gives back after its flush.
 pub const HEAP_DRAIN_PAGES: i64 = 512
 # Returning slabs past which a CPU's frees ask for a drain, and how often
 # (in slab frees on that CPU) it looks.
@@ -126,16 +136,15 @@ var g_lock: SpinLock
 var heap_end: u64 = 0           # past the arena's last mapped page
 var g_arena: HeapArena
 var g_large: VRanges
-var g_large_mapped_high: u64 = HEAP_LARGE_BASE
 # Quarantined runs waiting for a flush; a trim that finds the set full
 # leaves its pages mapped, which loses nothing.
 var g_runs: PageRuns
 var g_large_freed: u64 = 0      # the first freed large block, 0 for none
 
 # BSP only, inside a drain: the frames one batch of runs gave up, freed
-# once the lock is dropped.
-const FRAME_BATCH: i64 = 64
-var g_drain_frames: [64]u64     # FRAME_BATCH
+# once the lock is dropped. One drain at a time (heap_drain), so a batch is
+# never refilled before it is freed.
+var g_drain_frames: [64]u64     # HOLD_PAGES
 var g_drain_kept: i64 = 0
 
 # Atomic: pages the large blocks hold, headers included, until they settle.
@@ -218,11 +227,11 @@ fn arena_commit(start: u64, end: u64) -> bool
         return false
     heap_map_range(start, end)
 
-# Quarantine the mapped pages of [start, end) into a run for the drain;
-# with no run free, they stay mapped.
-fn arena_release(start: u64, end: u64)
+# Quarantine the mapped pages of [start, end) into a run for the drain:
+# false, and they stay mapped, when no run is free.
+fn arena_release(start: u64, end: u64) -> bool
     if g_runs.is_full()
-        return
+        return false
     let pml4: u64 = vmm_kernel_pml4()
     var quarantined: u64 = 0
     for page in 0..(end - start) / PAGE_SIZE
@@ -232,6 +241,7 @@ fn arena_release(start: u64, end: u64)
             None => pass
     if quarantined > 0
         g_runs.push(PageRun.of(RunKind.Arena, start, end, 0))
+    true
 
 # Map up to `pages` new pages at heap_end for the arena; the count actually
 # mapped. None past the arena's band or past the PMM's free frames; fewer
@@ -243,13 +253,20 @@ fn heap_expand(pages: u64) -> u64
         let phys: u64 = pmm_alloc_page()
         if phys == 0
             return i
-        let virt: u64 = heap_end
-        if vmm_map_page(virt, phys, PTE_WRITABLE) != 0
+        if not map_counting_tables(heap_end, phys)
             pmm_free_page(phys)
             return i
         heap_end = heap_end + PAGE_SIZE
-        heap_grown_add(1 + heap_tables_for(virt, HEAP_ARENA_BASE))
+        heap_grown_add(1)
     pages
+
+# Map `phys` at `virt`, under g_lock, counting the page tables the map
+# builds, even one that fails part way: false when it fails.
+fn map_counting_tables(virt: u64, phys: u64) -> bool
+    let missing: i64 = vmm_tables_missing(virt)
+    let mapped: bool = vmm_map_page(virt, phys, PTE_WRITABLE) == 0
+    heap_grown_add(missing - vmm_tables_missing(virt))
+    mapped
 
 # ============================================================================
 # Allocation
@@ -309,33 +326,30 @@ fn arena_alloc(size: u64) -> *u8
         Some(p) => p
         None => null
 
+# A large block: its own pages, its header on the first. Its addresses are
+# taken in one hold and mapped HOLD_PAGES to a hold: no other CPU maps
+# them, and g_lock serializes the page tables beside them.
 fn locked_large_alloc(size: u64) -> *u8
-    let g: SpinGuard = spin_lock(@g_lock)
-    let p: *u8 = large_alloc(size)
-    spin_unlock(@g_lock, g)
-    p
-
-# A large block: its own pages, mapped now, its header on the first.
-fn large_alloc(size: u64) -> *u8
     let pages: u64 = (size + LARGE_HEADER + PAGE_SIZE - 1) / PAGE_SIZE
     if pages > pmm_get_free_pages()
         return null
-    let start: u64 = match g_large.take(pages)
+    var g: SpinGuard = spin_lock(@g_lock)
+    let taken: Option<u64> = g_large.take(pages)
+    spin_unlock(@g_lock, g)
+    let start: u64 = match taken
         Some(a) => a
         None => return null
-    for i in 0..pages
-        let virt: u64 = start + i * PAGE_SIZE
-        let phys: u64 = pmm_alloc_page()
-        if phys == 0 or vmm_map_page(virt, phys, PTE_WRITABLE) != 0
-            if phys != 0
-                pmm_free_page(phys)
-            # Never reached through a pointer: its pages queue as a run.
-            atomic_fetch_add(@g_large_pages, i)
-            large_queue_run(start, i, pages)
+    var mapped: u64 = 0
+    while mapped < pages
+        let hold: u64 = HOLD_PAGES as u64
+        let to: u64 = if pages - mapped < hold then pages else mapped + hold
+        g = spin_lock(@g_lock)
+        let reached: u64 = large_map(start, mapped, to)
+        spin_unlock(@g_lock, g)
+        if reached < to
+            large_abandon(start, reached, pages)
             return null
-        if virt >= g_large_mapped_high
-            heap_grown_add(heap_tables_for(virt, HEAP_LARGE_BASE))
-            g_large_mapped_high = virt + PAGE_SIZE
+        mapped = to
     atomic_fetch_add(@g_large_pages, pages)
     let h: *LargeHeader = start as *LargeHeader
     h.pages = pages
@@ -346,27 +360,39 @@ fn large_alloc(size: u64) -> *u8
     h.mapped = pages
     (start + LARGE_HEADER) as *u8
 
-# Quarantine `mapped` pages of a large block of `pages` at `start` into a
-# run; its addresses go back once they settle. With no run free, the block
-# goes on g_large_freed for a later drain instead, its header on its first
-# page; with no page mapped, its addresses go back now.
-fn large_queue_run(start: u64, mapped: u64, pages: u64)
+# Map pages [from, to) of the block at `start`, under g_lock: the page
+# reached, `to` when all were mapped.
+fn large_map(start: u64, from: u64, to: u64) -> u64
+    for i in from..to
+        let phys: u64 = pmm_alloc_page()
+        if phys == 0
+            return i
+        if not map_counting_tables(start + i * PAGE_SIZE, phys)
+            pmm_free_page(phys)
+            return i
+    to
+
+# A block of `pages` the PMM cut short at `mapped`: never reached through a
+# pointer. Its addresses go back now when nothing was mapped; otherwise it
+# goes on g_large_freed, like a freed block, for the drain.
+fn large_abandon(start: u64, mapped: u64, pages: u64)
     if mapped == 0
+        let g: SpinGuard = spin_lock(@g_lock)
         large_give_addresses(start, pages)
+        spin_unlock(@g_lock, g)
         return
-    if g_runs.is_full()
-        let h: *LargeHeader = start as *LargeHeader
-        h.pages = pages
-        h.magic = LARGE_MAGIC
-        h.flags = LARGE_FREED
-        h.mapped = mapped
-        h.next = g_large_freed
-        g_large_freed = start
-        return
-    let pml4: u64 = vmm_kernel_pml4()
-    for i in 0..mapped
-        vmm_quarantine_leaf_in(pml4, start + i * PAGE_SIZE)
-    g_runs.push(PageRun.of(RunKind.Large, start, start + mapped * PAGE_SIZE, pages))
+    atomic_fetch_add(@g_large_pages, mapped)
+    let h: *LargeHeader = start as *LargeHeader
+    h.pages = pages
+    h.size = 0
+    h.magic = LARGE_MAGIC
+    h.flags = LARGE_FREED
+    h.mapped = mapped
+    let g: SpinGuard = spin_lock(@g_lock)
+    h.next = g_large_freed
+    g_large_freed = start
+    spin_unlock(@g_lock, g)
+    ask_for_return(cpu_index())
 
 fn large_give_addresses(start: u64, pages: u64)
     match g_large.give(start, pages)
@@ -449,17 +475,18 @@ fn slab_free(ptr: *u8) -> Result<(), HeapFreeError>
 fn locked_arena_free(ptr: *u8) -> Result<(), HeapFreeError>
     let g: SpinGuard = spin_lock(@g_lock)
     let freed: Result<(), ArenaFreeError> = g_arena.free(ptr)
-    var released: bool = false
+    var drain_due: bool = false
     match freed
         Ok(_) =>
             if g_arena.trim_due()
-                released = g_arena.trim()
+                let t: Trimmed = g_arena.trim(HOLD_PAGES)
+                drain_due = t.released or t.more
         Err(_) => pass
     spin_unlock(@g_lock, g)
     match freed
         Ok(_) => pass
         Err(why) => return Err(HeapFreeError.Arena(why))
-    if released
+    if drain_due
         ask_for_return(cpu_index())
     Ok(())
 
@@ -525,7 +552,7 @@ fn pages_waiting() -> bool
     if g_slabs.slabs_returning() > 0
         return true
     let g: SpinGuard = spin_lock(@g_lock)
-    let waiting: bool = not g_runs.is_empty() or g_large_freed != 0
+    let waiting: bool = not g_runs.is_empty() or g_large_freed != 0 or g_arena.trim_due()
     spin_unlock(@g_lock, g)
     waiting
 
@@ -541,16 +568,15 @@ fn wait_for_return() -> bool
     heap_drain_here(ask.ticket)
 
 # The BSP drains in place until `ticket` is covered, while its flush is
-# its own (no AP started): false on an AP, while this CPU holds a lock, or
-# once the flush reaches other CPUs, when only the SMP layer's wait knows
-# whether this context may wait on them.
+# its own (no AP started): false on an AP, while this CPU holds a lock,
+# inside a drain (an interrupt between its holds), or once the flush reaches
+# other CPUs, when only the SMP layer's wait knows whether this context may
+# wait on them.
 pub fn heap_drain_here(ticket: u64) -> bool
     let cpu: i32 = cpu_index()
     if cpu != BSP_CPU or spin_held_count(cpu) != 0 or not heap_flush_is_local()
         return false
-    while not g_return.covers(ticket)
-        heap_drain()
-    true
+    g_return.drain_until(ticket, heap_drain)
 
 # The BSP, at a safe point (no lock held, not in a handler): run the drain
 # it asked for itself, if it did.
@@ -558,18 +584,32 @@ pub fn heap_safe_point()
     if g_self_asked
         heap_drain()
 
-# The BSP runs a drain request an AP posted.
+# Whether a drain is running on the BSP: a wait for one there, from an
+# interrupt between its holds, must give up rather than wait inside it.
+pub fn heap_draining() -> bool
+    g_return.is_draining()
+
+# The BSP runs a drain request an AP posted. Inside a drain it keeps the
+# request for its next safe point instead.
 pub fn heap_return_serve()
+    if not g_return.enter()
+        g_self_asked = true
+        return
     drain_numbered(g_return.begin())
+    g_return.leave()
 
 # One drain on the BSP, no lock held: the request it holds itself, if any,
-# else one no request asked for.
+# else one no request asked for. Nothing inside a drain: an interrupt in
+# its middle must not reuse its frame batch or mark the runs it is building.
 pub fn heap_drain()
+    if not g_return.enter()
+        return
     if g_self_asked
         g_self_asked = false
         drain_numbered(g_return.begin())
     else
         drain_numbered(g_return.begin_unasked())
+    g_return.leave()
 
 fn drain_numbered(n: u64)
     let slabs: SlabsReturned = g_slabs.return_pages(SLAB_RETURN_BATCH)
@@ -579,28 +619,48 @@ fn drain_numbered(n: u64)
     if not emptied
         ask_for_return(BSP_CPU)
 
-# Give back up to `cap` pages of quarantined arena and large runs, with one
-# flush; whether any are left.
+# Quarantine up to `cap` pages of freed large blocks, then give back up to
+# `cap` pages of arena and large runs, with one flush for the runs new to
+# it; whether any are left. HOLD_PAGES pages to a hold.
 fn drain_runs(cap: i64) -> bool
-    # Freed large blocks become runs, and every run now is marked: the flush
-    # below covers exactly the marked ones.
+    # A trim that stopped at its cap carries on, its pages joining the runs.
+    var budget: i64 = cap
+    while budget > 0
+        let held: SpinGuard = spin_lock(@g_lock)
+        let more: bool = g_arena.trim_due() and g_arena.trim(hold_of(budget)).more
+        spin_unlock(@g_lock, held)
+        if not more
+            break
+        budget -= hold_of(budget)
+    # A freed large block becomes a run with its leaves still mapped.
     var g: SpinGuard = spin_lock(@g_lock)
     while g_large_freed != 0 and not g_runs.is_full()
         let block: u64 = g_large_freed
         let h: *LargeHeader = block as *LargeHeader
         g_large_freed = h.next
         h.magic = 0
-        large_queue_run(block, h.mapped, h.pages)
+        g_runs.push(PageRun.to_quarantine(block, block + h.mapped * PAGE_SIZE, h.pages))
+    spin_unlock(@g_lock, g)
+    budget = cap
+    while budget > 0
+        g = spin_lock(@g_lock)
+        let walked: i64 = g_runs.quarantine_next(hold_of(budget), run_ops())
+        spin_unlock(@g_lock, g)
+        if walked == 0
+            break
+        budget -= walked
+    # Every run wholly quarantined now is marked: the flush below covers
+    # exactly those, and one marked before needs none.
+    g = spin_lock(@g_lock)
     let marked: i64 = g_runs.mark_flushed()
     spin_unlock(@g_lock, g)
     if marked > 0
         heap_flush_everywhere(HEAP_START, 0)
-    var budget: i64 = cap
+    budget = cap
     while budget > 0
         g = spin_lock(@g_lock)
         g_drain_kept = 0
-        let batch: i64 = if budget < FRAME_BATCH then budget else FRAME_BATCH
-        let walked: i64 = g_runs.take_frames(batch, run_ops())
+        let walked: i64 = g_runs.take_frames(hold_of(budget), run_ops())
         spin_unlock(@g_lock, g)
         for i in 0..g_drain_kept
             pmm_free_page(g_drain_frames[i])
@@ -608,18 +668,27 @@ fn drain_runs(cap: i64) -> bool
             break
         budget -= walked
     g = spin_lock(@g_lock)
-    let left: bool = not g_runs.is_empty() or g_large_freed != 0
+    let left: bool = not g_runs.is_empty() or g_large_freed != 0 or g_arena.trim_due()
     spin_unlock(@g_lock, g)
     left
 
+# One hold's pages out of what `budget` has left.
+fn hold_of(budget: i64) -> i64
+    if budget < HOLD_PAGES then budget else HOLD_PAGES
+
 # What the runs do to the kernel's page table, under g_lock.
 fn run_ops() -> RunOps
-    RunOps { take: run_take, keep: run_keep, done: run_done }
+    RunOps { quarantine: run_quarantine, take: run_take, keep: run_keep, done: run_done }
+
+# A page with no leaf (one an arena commit never mapped) has none to
+# quarantine: nothing to do.
+fn run_quarantine(at: u64)
+    vmm_quarantine_leaf_in(vmm_kernel_pml4(), at)
 
 fn run_take(at: u64) -> Option<u64>
     vmm_take_quarantined_in(vmm_kernel_pml4(), at)
 
-# At most FRAME_BATCH frames per batch: take_frames walks no more pages.
+# At most HOLD_PAGES frames per batch: take_frames walks no more pages.
 fn run_keep(frame: u64, kind: RunKind)
     g_drain_frames[g_drain_kept] = frame
     g_drain_kept += 1
@@ -640,6 +709,8 @@ fn run_done(run: PageRun)
 pub fn heap_drain_all()
     if not heap_initialized or cpu_index() != BSP_CPU or spin_held_count(BSP_CPU) != 0
         return
+    if g_return.is_draining()
+        return
     while pages_waiting()
         heap_drain()
 
@@ -648,8 +719,9 @@ pub fn heap_drain_all()
 pub fn heap_trim()
     if not heap_initialized
         return
+    # One hold here; the drains carry the trim on until it is done.
     let g: SpinGuard = spin_lock(@g_lock)
-    g_arena.trim()
+    g_arena.trim(HOLD_PAGES)
     spin_unlock(@g_lock, g)
     heap_drain_all()
 

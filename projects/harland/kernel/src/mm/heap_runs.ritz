@@ -2,12 +2,15 @@
 # that lets their frames go back (mm/heap.ritz "Giving a page back").
 #
 # A run is pages whose leaves are quarantined: unmapped everywhere once a
-# flush has run, their frames still held. mark_flushed marks every run
-# queued so far, before the flush that covers them; take_frames then takes
-# the frames of marked runs only, a capped number of pages at a time, so a
-# run queued after the flush began waits for the next one. A run whose every
-# page is taken leaves the set; `done` hears of it, so a large block's
-# addresses go back only once all its frames have.
+# flush has run, their frames still held. An arena trim's run is queued
+# quarantined; a freed large block's is queued with its leaves still mapped,
+# and quarantine_next quarantines them a capped number at a time, carrying
+# on at the next call. mark_flushed marks every run queued so far whose
+# every page is quarantined, before the flush that covers them; take_frames
+# then takes the frames of marked runs only, a capped number of pages at a
+# time, so a run queued, or finished, after the flush began waits for the
+# next one. A run whose every page is taken leaves the set; `done` hears of
+# it, so a large block's addresses go back only once all its frames have.
 #
 # The caller holds the heap's lock around every call. No hardware access:
 # the page table is behind RunOps, so the host tests run it with a fake
@@ -28,16 +31,32 @@ pub struct PageRun
     kind: RunKind
     block: u64                  # where the run began
     pages: u64                  # a large block's pages of address space
+    quarantined: u64            # the next page to quarantine: `end` once all are
     flushed: bool               # marked before the flush that covers it
 
 impl PageRun
-    # A run of [start, end), not yet marked; `pages` of address space for a
-    # large block.
+    # A run of [start, end), quarantined and not yet marked; `pages` of
+    # address space for a large block.
     pub fn of(kind: RunKind, start: u64, end: u64, pages: u64) -> PageRun
-        PageRun { start: start, end: end, kind: kind, block: start, pages: pages, flushed: false }
+        PageRun {
+            start: start, end: end, kind: kind, block: start, pages: pages, quarantined: end,
+            flushed: false
+        }
+
+    # A freed large block's mapped pages [start, end), of `pages` of address
+    # space, none of them quarantined yet.
+    pub fn to_quarantine(start: u64, end: u64, pages: u64) -> PageRun
+        PageRun {
+            start: start, end: end, kind: RunKind.Large, block: start, pages: pages,
+            quarantined: start, flushed: false
+        }
+
+    fn is_quarantined(self: @PageRun) -> bool
+        self.quarantined == self.end
 
 # What take_frames does to the page table and with what it takes.
 pub struct RunOps
+    quarantine: fn(u64)             # quarantine a mapped page's leaf
     take: fn(u64) -> Option<u64>    # the frame quarantined at a page, its leaf cleared
     keep: fn(u64, RunKind)          # a frame taken: the caller frees it outside the lock
     done: fn(PageRun)               # a run with every page taken, out of the set
@@ -77,12 +96,30 @@ impl PageRuns
                 RunKind.Large => pass
         false
 
-    # Mark every run queued now, just before the flush that covers them:
-    # how many.
-    pub fn mark_flushed(self: @&PageRuns) -> i64
+    # Quarantine the leaves of queued runs, at most `most`: how many. A run
+    # cut short by the cap carries on at the next call.
+    pub fn quarantine_next(self: @&PageRuns, most: i64, ops: RunOps) -> i64
+        let quarantine: fn(u64) = ops.quarantine
+        var walked: i64 = 0
         for i in 0..self.count
-            self.runs[i].flushed = true
-        self.count
+            while self.runs[i].quarantined < self.runs[i].end and walked < most
+                quarantine(self.runs[i].quarantined)
+                self.runs[i].quarantined = self.runs[i].quarantined + PAGE
+                walked += 1
+            if walked == most
+                return walked
+        walked
+
+    # Mark every run queued now and wholly quarantined, just before the
+    # flush that covers them: how many were not marked before, so the caller
+    # flushes only when a run is new to it.
+    pub fn mark_flushed(self: @&PageRuns) -> i64
+        var marked: i64 = 0
+        for i in 0..self.count
+            if not self.runs[i].flushed and self.runs[i].is_quarantined()
+                self.runs[i].flushed = true
+                marked += 1
+        marked
 
     # Take the frames of marked runs, at most `most` pages walked: the pages
     # walked. A run cut short by the cap carries on at the next call.

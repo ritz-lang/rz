@@ -1,17 +1,21 @@
 # The kernel heap's small-block arena (mm/heap_arena.ritz): freed blocks
 # merge with free neighbours, so memory given back serves a larger request
 # without growing the arena, and a trim gives the whole pages inside free
-# blocks back, which an allocation takes again before it uses them.
+# blocks back, which an allocation takes again before it uses them. A trim
+# walks at most the pages it is given, carries on where it stopped, and
+# releases a block's pages once, until they are mapped again.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import mm.heap_arena {
-    HeapArena, ArenaPages, ArenaFreeError, ARENA_HEADER, ARENA_MIN_BLOCK, ARENA_TRIM_BYTES
+    HeapArena, ArenaPages, ArenaFreeError, Trimmed, ARENA_HEADER, ARENA_MIN_BLOCK, ARENA_TRIM_BYTES
 }
 
 const ARENA_BYTES: u64 = 524288
 const PAGE: u64 = 4096
 const ARENA_PAGES: i64 = 128               # ARENA_BYTES / PAGE
+# A trim cap past every page the arena has.
+const ALL: i64 = ARENA_PAGES
 # The arena and a page to align it with.
 var g_mem: [66048]u64
 const POISON: u8 = 0xDD
@@ -23,6 +27,10 @@ var g_committed: [128]bool                 # ARENA_PAGES
 var g_commits: i64 = 0
 var g_releases: i64 = 0
 var g_refuse_commit: bool = false
+# Commit maps the pages, then fails: the PMM ran out part way.
+var g_commit_then_refuse: bool = false
+var g_refuse_release: bool = false
+var g_released_pages: i64 = 0
 
 fn page_of(addr: u64) -> i64
     ((addr - g_base) / PAGE) as i64
@@ -33,15 +41,20 @@ fn fake_commit(start: u64, end: u64) -> bool
     g_commits += 1
     for i in page_of(start)..page_of(end)
         g_committed[i] = true
-    true
+    not g_commit_then_refuse
 
 # Released pages are poisoned, so metadata the arena kept in one is caught.
-fn fake_release(start: u64, end: u64)
+# Refused (no run free) changes nothing.
+fn fake_release(start: u64, end: u64) -> bool
+    if g_refuse_release
+        return false
     g_releases += 1
+    g_released_pages += page_of(end) - page_of(start)
     for i in page_of(start)..page_of(end)
         g_committed[i] = false
     for a in start..end
         *(a as *u8) = POISON
+    true
 
 fn arena_of(bytes: u64) -> HeapArena
     g_base = (@g_mem[0] as u64 + PAGE - 1) / PAGE * PAGE
@@ -50,6 +63,9 @@ fn arena_of(bytes: u64) -> HeapArena
     g_commits = 0
     g_releases = 0
     g_refuse_commit = false
+    g_commit_then_refuse = false
+    g_refuse_release = false
+    g_released_pages = 0
     let pages = ArenaPages { commit: fake_commit, release: fake_release }
     HeapArena.over(g_base, bytes, pages)
 
@@ -205,7 +221,7 @@ fn test_heap_arena_trim_gives_back_the_pages_inside_free_blocks() -> i32
     let kept: *u8 = got(@&arena, 100)
     for i in 0..64
         give(@&arena, blocks[i])
-    assert arena.trim(), "the trim released pages, for the caller to settle"
+    assert arena.trim(ALL).released, "the trim released pages, for the caller to settle"
     # What stays: the kept block's page, and each free block's header and
     # footer pages.
     assert committed_pages(ARENA_PAGES) <= 4
@@ -222,7 +238,7 @@ fn test_heap_arena_alloc_commits_the_pages_it_takes() -> i32
     var arena = arena_of(ARENA_BYTES)
     let first: *u8 = got(@&arena, PAGE_ENDED_BLOCK)
     give(@&arena, first)
-    arena.trim()
+    arena.trim(ALL)
     let again: *u8 = got(@&arena, PAGE_ENDED_BLOCK)
     assert all_committed(again, PAGE_ENDED_BLOCK), "every page of the block"
     let tail: u64 = again as u64 + PAGE_ENDED_BLOCK
@@ -239,7 +255,7 @@ fn test_heap_arena_alloc_commits_the_pages_it_takes() -> i32
 [[test]]
 fn test_heap_arena_alloc_refused_a_page_changes_nothing() -> i32
     var arena = arena_of(ARENA_BYTES)
-    arena.trim()
+    arena.trim(ALL)
     let before: u64 = arena.free_bytes()
     g_refuse_commit = true
     assert arena.alloc(200000).is_none(), "no page for the block"
@@ -256,7 +272,7 @@ fn test_heap_arena_trim_leaves_blocks_with_no_whole_page_inside() -> i32
         blocks[i] = got(@&arena, 3000)
     let rest: *u8 = got(@&arena, ARENA_BYTES - 3 * 3040 - 4 * ARENA_HEADER)
     give(@&arena, blocks[1])
-    assert not arena.trim(), "nothing released, nothing to settle"
+    assert not arena.trim(ALL).released, "nothing released, nothing to settle"
     assert g_releases == 0, "a 3 KB free block holds no whole page"
     give(@&arena, blocks[0])
     give(@&arena, blocks[2])
@@ -272,7 +288,7 @@ fn test_heap_arena_trim_falls_due_after_enough_frees() -> i32
         let p: *u8 = got(@&arena, 4000)
         give(@&arena, p)
     assert arena.trim_due(), "after ARENA_TRIM_BYTES freed"
-    arena.trim()
+    arena.trim(ALL)
     assert not arena.trim_due(), "a trim starts the count again"
     0
 
@@ -328,9 +344,92 @@ fn test_heap_arena_trim_after_a_repeated_free_keeps_every_listed_header() -> i32
     give(@&arena, b)
     let x: *u8 = got(@&arena, 100)
     let again: Result<(), ArenaFreeError> = arena.free(b)
-    arena.trim()
+    arena.trim(ALL)
     assert arena.check(), "no listed header was in a released page"
     assert again.is_err(), "the repeated free is refused"
     give(@&arena, x)
+    give(@&arena, kept)
+    0
+
+# The arena of arena_of(ARENA_BYTES) with every block freed but `kept`, a
+# small one at its start: one free block of nearly every page.
+fn one_big_free_block(arena: @&HeapArena) -> *u8
+    let kept: *u8 = got(arena, 100)
+    let big: *u8 = got(arena, ARENA_BYTES - 4096)
+    give(arena, big)
+    kept
+
+[[test]]
+fn test_heap_arena_trim_releases_a_block_once() -> i32
+    var arena = arena_of(ARENA_BYTES)
+    let kept: *u8 = one_big_free_block(@&arena)
+    assert arena.trim(ALL).released, "the first trim releases the block's pages"
+    let pages: i64 = g_released_pages
+    assert pages > 100, "nearly all of them"
+    let again: Trimmed = arena.trim(ALL)
+    assert not again.released, "nothing new to release"
+    assert g_released_pages == pages, "no page walked twice"
+    give(@&arena, kept)
+    0
+
+[[test]]
+fn test_heap_arena_trim_walks_at_most_its_cap_and_carries_on() -> i32
+    var arena = arena_of(ARENA_BYTES)
+    let kept: *u8 = one_big_free_block(@&arena)
+    let first: Trimmed = arena.trim(10)
+    assert first.released and first.more, "ten pages, and more to go"
+    assert g_released_pages == 10, "no more than the cap"
+    assert arena.trim_due(), "a trim with more to go stays due"
+    var calls: i64 = 1
+    var last: Trimmed = first
+    while last.more
+        last = arena.trim(10)
+        calls += 1
+        assert g_released_pages <= calls * 10, "never past the cap"
+    assert not arena.trim_due(), "due no more once done"
+    assert not arena.trim(ALL).released, "every page released, each once"
+    assert arena.check(), "the free list survives the poison"
+    give(@&arena, kept)
+    0
+
+[[test]]
+fn test_heap_arena_a_refused_release_is_tried_again() -> i32
+    var arena = arena_of(ARENA_BYTES)
+    let kept: *u8 = one_big_free_block(@&arena)
+    g_refuse_release = true
+    let refused: Trimmed = arena.trim(ALL)
+    assert not refused.released, "nothing released"
+    assert refused.more, "so the pages are still to go"
+    assert committed_pages(ARENA_PAGES) == ARENA_PAGES, "every page still mapped"
+    g_refuse_release = false
+    assert arena.trim(ALL).released, "the next trim releases them"
+    assert committed_pages(ARENA_PAGES) <= 3, "all but the kept and edge pages"
+    give(@&arena, kept)
+    0
+
+[[test]]
+fn test_heap_arena_pages_mapped_by_a_refused_commit_trim_again() -> i32
+    var arena = arena_of(ARENA_BYTES)
+    let kept: *u8 = one_big_free_block(@&arena)
+    arena.trim(ALL)
+    g_commit_then_refuse = true
+    assert arena.alloc(200000).is_none(), "the commit mapped pages, then ran out"
+    g_commit_then_refuse = false
+    assert committed_pages(ARENA_PAGES) > 40, "the pages it mapped stay mapped"
+    assert arena.trim(ALL).released, "the block's pages are released again"
+    assert committed_pages(ARENA_PAGES) <= 3, "all of them"
+    give(@&arena, kept)
+    0
+
+[[test]]
+fn test_heap_arena_a_block_freed_into_a_released_one_trims_again() -> i32
+    var arena = arena_of(ARENA_BYTES)
+    let kept: *u8 = one_big_free_block(@&arena)
+    arena.trim(ALL)
+    let p: *u8 = got(@&arena, 40000)
+    assert all_committed(p, 40000), "the block's pages mapped again"
+    give(@&arena, p)
+    assert arena.trim(ALL).released, "merged back, its pages are released again"
+    assert committed_pages(ARENA_PAGES) <= 3, "all of them"
     give(@&arena, kept)
     0

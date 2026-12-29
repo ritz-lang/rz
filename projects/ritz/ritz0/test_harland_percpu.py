@@ -131,10 +131,23 @@ def test_each_cpu_brings_up_its_own_state_before_use():
     percpu = PERCPU.read_text()
     bring = _body(percpu, "cpu_bringup")
     order = ["cpu_stack_alloc(cpu_idx)", "gdt_init_cpu(cpu_idx, ktop,",
-             "idt_load_current()", "wrmsr(GS_BASE_MSR, area)", "syscall_msr_init()",
-             "kstack_set_current(ktop)"]
+             "idt_load_current()", "syscall_msr_init()", "kstack_set_current(ktop)"]
     idx = [bring.index(s) for s in order]
     assert idx == sorted(idx), bring
+    # GS first, on its own: cpu_index reads it, and a spin lock calls
+    # cpu_index, so nothing before it may take one. cpu_gs_init stops the
+    # kernel if cpu_index then names another CPU.
+    gs = _body(percpu, "cpu_gs_init")
+    assert gs.index("wrmsr(GS_BASE_MSR, area)") < gs.index("if cpu_index() != cpu_idx")
+    assert "unreachable(" in gs
+    assert "wrmsr(GS_BASE_MSR" not in bring, "GS is set once, before the bring-up"
+    for code, name, cpu in ((APIC.read_text(), "ap_entry", "my_index"),
+                            (MAIN.read_text(), "init_smp", "BSP_CPU")):
+        body = _body(code, name)
+        first = body.index(f"cpu_gs_init({cpu})")
+        assert first < body.index(f"cpu_bringup({cpu})"), name
+        for reach in ("spin_lock(", "cpu_index(", "klog(", "klog_dec(", "pmm_"):
+            assert reach not in body[:first], f"{name}: {reach} before its GS"
     # The stacks are mapped in the kernel half: every user PML4 shares it.
     assert "CPU_STACK_VA_BASE: u64 = 0xFFFF960000000000" in percpu
     alloc = _body(percpu, "cpu_stack_alloc")

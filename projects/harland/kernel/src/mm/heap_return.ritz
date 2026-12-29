@@ -23,6 +23,12 @@
 #   t = started                         read the queue, return up to the cap
 #   if ask(): post the request          end: emptied = n if nothing was left
 #   wait until emptied > t                   else ask() and post again
+#
+# One drain at a time. The BSP's drain drops the heap's lock between its
+# holds, so an interrupt handler's kalloc can run out of memory in the
+# middle of one. It must not drain again there: the inner drain would reuse
+# the outer's frame batch and mark runs the outer is still building. enter
+# refuses a drain while one runs, and drain_until refuses to wait for one.
 
 # What a waiter whose pages are queued does next (ReturnSeq.enqueued).
 pub struct Ask
@@ -33,11 +39,12 @@ pub struct ReturnSeq
     started: u64                # atomic: the last drain begun
     emptied: u64                # atomic: the last drain that left nothing
     asked: u32                  # atomic: 1 while a request is posted or kept
+    draining: bool              # the BSP's alone: a drain is running
 
 impl ReturnSeq
     # No drain yet, none asked.
     pub fn new() -> ReturnSeq
-        ReturnSeq { started: 0, emptied: 0, asked: 0 }
+        ReturnSeq { started: 0, emptied: 0, asked: 0, draining: false }
 
     # The ticket of a waiter whose pages are queued: a drain numbered past
     # it began after them.
@@ -80,3 +87,28 @@ impl ReturnSeq
     # Whether a drain begun after `ticket` has returned everything.
     pub fn covers(self: @ReturnSeq, ticket: u64) -> bool
         atomic_load(@self.emptied) > ticket
+
+    # The BSP begins a drain: false, and nothing begun, while one is running
+    # (this is an interrupt in its middle).
+    pub fn enter(self: @&ReturnSeq) -> bool
+        if self.draining
+            return false
+        self.draining = true
+        true
+
+    # The drain enter let begin is over.
+    pub fn leave(self: @&ReturnSeq)
+        self.draining = false
+
+    # Whether a drain is running on the BSP.
+    pub fn is_draining(self: @ReturnSeq) -> bool
+        self.draining
+
+    # The BSP runs `drain` until a drain covers `ticket`: true then, false at
+    # once while a drain is running, which this would only spin inside.
+    pub fn drain_until(self: @&ReturnSeq, ticket: u64, drain: fn()) -> bool
+        if self.draining
+            return false
+        while not self.covers(ticket)
+            drain()
+        true
