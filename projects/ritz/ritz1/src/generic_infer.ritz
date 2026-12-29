@@ -189,12 +189,24 @@ pub fn gi_array_spell(size: i32, elem: TypeKind, elem_name: StrView, elem_pointe
     # Kept for the life of the compile, NUL-terminated for the emitter.
     Some(gi_new(TypeKind.Array, name.into_view(), TypeKind.Void))
 
+# The `[N]E` a pointer points at, or with `shape` the whole `[N][M]..E` it
+# was declared at (N, E then the flat count and the leaf), as gi_array_spell
+# spells it.
+fn gi_pointee_array_spell(size: i32, elem: TypeKind, elem_name: StrView, elem_pointee: TypeKind,
+                          shape: *ArrayShape) -> Option<GiType>
+    if shape == null
+        return gi_array_spell(size, elem, elem_name, elem_pointee)
+    var t: GiType = gi_array_spell(shape.dims[shape.rank - 1], shape.leaf_type, shape.leaf_name,
+                                   shape.leaf_pointee)?
+    for i in 1..shape.rank
+        t = gi_array_spell(shape.dims[shape.rank - 1 - i], TypeKind.Array, t.name, TypeKind.Void)?
+    Some(t)
+
 # A `@[N]E` / `@&[N]E` / `*[N]E` (kind) as `@a` types one: the pointee
-# spelled by gi_array_spell, so a `[T]` param binds T to E.  A pointee
+# spelled (gi_pointee_array_spell), so a `[T]` param binds T to E.  A pointee
 # a suffix can't spell types as the bare pointer, binding nothing.
-fn gi_ref_to_array(kind: TypeKind, size: i32, elem: TypeKind, elem_name: StrView,
-                   elem_pointee: TypeKind) -> GiType
-    match gi_array_spell(size, elem, elem_name, elem_pointee)
+fn gi_ref_to_array(kind: TypeKind, pointee: Option<GiType>) -> GiType
+    match pointee
         Some(a) => gi_new(kind, a.name, TypeKind.Array)
         None => gi_new(kind, strview_empty(), TypeKind.Void)
 
@@ -406,11 +418,18 @@ fn gi_field_type(f: *StructField) -> Option<GiType>
     # ptr_pointee, a struct T's name field_type_name.
     gi_field_ptr_type(f)
 
-# The pointer field `f` holds; None for one to an array or a fn, and for any
-# other field.
+# The pointer field `f` holds; None for one to a fn, to an array a suffix
+# can't spell, and for any other field.
 fn gi_field_ptr_type(f: *StructField) -> Option<GiType>
-    if f.ptr_array != null or f.fn_sig != null
+    if f.fn_sig != null
         return None
+    if f.ptr_array != null
+        let pa: *Param = f.ptr_array
+        let a: GiType = gi_pointee_array_spell(pa.param_pointee_array_size,
+                                               pa.param_pointee_array_elem_type, pa.param_type_name,
+                                               pa.param_pointee_array_elem_pointee,
+                                               pa.param_pointee_array_shape)?
+        return Some(gi_ref_to_array(f.field_type, Some(a)))
     if f.field_type == TypeKind.PtrPtr
         return gi_deep_ptr(TypeKind.Ptr, f.inner_pointee_type, f.field_type_name)
     if not gi_is_ptr_kind(f.field_type)
@@ -836,7 +855,8 @@ fn gi_spell(t: GiType) -> StrView
         return t.name
     if gi_is_ptr_kind(t.kind)
         var pointee: StrView = t.name
-        if t.pointee != TypeKind.Struct and t.pointee != TypeKind.Ptr
+        let named: bool = t.pointee == TypeKind.Struct or t.pointee == TypeKind.Ptr
+        if not named and t.pointee != TypeKind.Array
             pointee = match primitive_arg_spelling(t.pointee)
                 Some(sp) => sp
                 None => return strview_empty()
@@ -1254,10 +1274,12 @@ fn gi_note_decl(gi: *GiWalk, mono: @&MonoCtx, m: *Module, s: *Stmt)
             gi_add_local(gi, s.var_name, t)
             return
         if gi_is_ptr_kind(s.var_type) and s.var_pointee_type == TypeKind.Array
-            gi_add_local(gi, s.var_name, gi_ref_to_array(s.var_type, s.var_pointee_array_size,
-                                                     s.var_pointee_array_elem_type,
-                                                     s.var_pointee_array_elem_name,
-                                                     s.var_pointee_array_elem_pointee))
+            let a: Option<GiType> = gi_pointee_array_spell(s.var_pointee_array_size,
+                                                           s.var_pointee_array_elem_type,
+                                                           s.var_pointee_array_elem_name,
+                                                           s.var_pointee_array_elem_pointee,
+                                                           s.var_pointee_array_shape)
+            gi_add_local(gi, s.var_name, gi_ref_to_array(s.var_type, a))
             return
         gi_add_local(gi, s.var_name, gi_decl_type(s))
         return
@@ -1949,8 +1971,9 @@ fn gi_walk_fn(gi: *GiWalk, mono: @&MonoCtx, m: *Module, f: *FnDef, impl_name_sv:
                 Some(lent) => t = gi_pointee(lent)
                 None => t = gi_new(p.param_pointee_type, strview_empty(), TypeKind.Void)
         else if gi_is_ptr_kind(p.param_type) and p.param_pointee_type == TypeKind.Array
-            t = gi_ref_to_array(p.param_type, p.param_pointee_array_size, p.param_pointee_array_elem_type,
-                                p.param_type_name, p.param_pointee_array_elem_pointee)
+            t = gi_ref_to_array(p.param_type, gi_pointee_array_spell(p.param_pointee_array_size,
+                                p.param_pointee_array_elem_type, p.param_type_name,
+                                p.param_pointee_array_elem_pointee, p.param_pointee_array_shape))
         else if gi_points_at_ptr(p.param_type, p.param_pointee_type)
             t = gi_param_ptr_type(p).unwrap_or(t)
         else

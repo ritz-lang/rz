@@ -174,6 +174,47 @@ RUNS = {
     "explicit_args": ("", "    let n: Node<u8> = text<u8>(2)\n    return n.tag - 2\n"),
 }
 
+# A pointer to an array, `@&p` / `@p` with p a `*[N]E` (or `*[M][N]E`) local,
+# param or field, binds a `**T`'s T to the array and a `*T`'s to the pointer;
+# a `-> **T` / `-> *T` at an array T is read through, `(*f<[3]i32>(..))[1]`.
+ARRAY_FNS = """\
+struct Row
+    p: *[3]i32
+
+struct Plane
+    p: *[2][3]i32
+
+fn hop<T>(q: **T) -> **T
+    q
+
+fn put<T>(q: *T) -> *T
+    q
+
+fn hop2<A, B>(a: A, q: **B) -> **B
+    q
+
+"""
+ROW = "    var xs: [3]i32 = [1, 20, 300]\n    var p: *[3]i32 = @&xs\n"
+PLANE = "    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n    var p: *[2][3]i32 = @&g\n"
+RUNS.update({
+    "array_pointee_local": (ARRAY_FNS, ROW + "    let a: *[3]i32 = *hop(@&p)\n    let b: *[3]i32 = *hop(@p)\n"
+                                            "    let c: *[3]i32 = *put(@&p)\n    let d: *[3]i32 = *put(@p)\n"
+                                            "    return a[0] + b[1] + c[2] + d[2] - 621\n"),
+    "array_pointee_param": (ARRAY_FNS + "fn row(p: *[3]i32) -> i32\n    let a: *[3]i32 = *hop(@p)\n"
+                                        "    let b: *[3]i32 = *put(@p)\n    a[1] + b[2]\n\n",
+                            ROW + "    return row(p) - 320\n"),
+    "array_pointee_field": (ARRAY_FNS, ROW + "    var r: Row = Row { p: p }\n    let a: *[3]i32 = *hop(@&r.p)\n"
+                                            "    let b: *[3]i32 = *put(@r.p)\n    return a[1] + b[0] - 21\n"),
+    "array_pointee_plane": (ARRAY_FNS + "fn plane(p: *[2][3]i32) -> i32\n    let a: *[2][3]i32 = *hop(@p)\n"
+                                        "    a[1][1]\n\n",
+                            PLANE + "    let a: *[2][3]i32 = *hop(@&p)\n    var h: Plane = Plane { p: p }\n"
+                                    "    let b: *[2][3]i32 = *hop(@&h.p)\n"
+                                    "    let c: i32 = (*hop<[2][3]i32>(@&p))[1][0] + (*hop(@&p))[0][1]\n"
+                                    "    return a[1][2] + plane(p) + b[0][2] + c - 20\n"),
+    "array_result_index": (ARRAY_FNS, ROW + "    let a: i32 = (*hop<[3]i32>(@&p))[1] + (*put<[3]i32>(@&xs))[2]\n"
+                                           "    return a + (*hop2<u8, [3]i32>(1, @&p))[0] - 321\n"),
+})
+
 
 @pytest.mark.parametrize("compiler", COMPILERS)
 @pytest.mark.parametrize("name", sorted(RUNS))
