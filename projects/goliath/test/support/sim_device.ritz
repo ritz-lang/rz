@@ -27,6 +27,7 @@ pub enum IoError
     Offline
     OutOfRange
     Failed
+    Pending                     # the read is queued and not done: a storage service's cache miss
 
 # How long a read failure lasts.
 pub enum Lasting
@@ -43,6 +44,7 @@ struct BadRead
     first: i64
     count: i64
     lasting: Lasting
+    why: IoError                # what a read that touches it returns
 
 # A write call that lands at `to` instead of its own sector.
 struct Misdirect
@@ -168,7 +170,17 @@ impl SimDevice
     # Fail reads that touch the `count` sectors from `first` with
     # IoError.Failed, once or for good.
     pub fn fail_reads(self: @&SimDevice, first: i64, count: i64, lasting: Lasting)
-        self.bad_reads.push(BadRead { first: first, count: count, lasting: lasting })
+        let bad = BadRead { first: first, count: count, lasting: lasting, why: IoError.Failed }
+        self.bad_reads.push(bad)
+
+    # The next read that touches the `count` sectors from `first` is
+    # IoError.Pending: queued, as a gather pass's miss is; the one after
+    # reads.
+    pub fn pend_reads(self: @&SimDevice, first: i64, count: i64)
+        let bad = BadRead {
+            first: first, count: count, lasting: Lasting.Once, why: IoError.Pending,
+        }
+        self.bad_reads.push(bad)
 
     # Every sector reads again.
     pub fn clear_read_faults(self: @&SimDevice)
@@ -196,15 +208,16 @@ impl SimDevice
         self.lied = false
         self.offline = false
 
-    # True when a read of `count` sectors from `lba` touches a bad run; a
-    # Once run it touches reads again afterwards.
-    fn read_fails(self: @&SimDevice, lba: i64, count: i64) -> bool
-        var failed: bool = false
+    # The error of the first bad run a read of `count` sectors from `lba`
+    # touches, or None; a Once run it touches reads again afterwards.
+    fn read_fails(self: @&SimDevice, lba: i64, count: i64) -> Option<IoError>
+        var failed: Option<IoError> = None
         var i: i64 = 0
         while i < self.bad_reads.len()
             let bad: BadRead = self.bad_reads[i]
             if bad.first < lba + count and lba < bad.first + bad.count
-                failed = true
+                if failed.is_none()
+                    failed = Some(bad.why)
                 match bad.lasting
                     Lasting.Once =>
                         self.bad_reads.remove_at(i)
@@ -290,8 +303,9 @@ impl SimDevice
         let count: i64 = into.len / SIM_SECTOR_SIZE
         if lba > self.sectors - count
             return Err(IoError.OutOfRange)
-        if self.read_fails(lba, count)
-            return Err(IoError.Failed)
+        match self.read_fails(lba, count)
+            Some(why) => return Err(why)
+            None => pass
         let base: i64 = lba * SIM_SECTOR_SIZE
         into.copy_from(self.cache[base..base + into.len])
         self.reads += 1
