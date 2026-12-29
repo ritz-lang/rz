@@ -1,0 +1,117 @@
+# heap_runs: the kernel heap's quarantined page runs, waiting for the flush
+# that lets their frames go back (mm/heap.ritz "Giving a page back").
+#
+# A run is pages whose leaves are quarantined: unmapped everywhere once a
+# flush has run, their frames still held. mark_flushed marks every run
+# queued so far, before the flush that covers them; take_frames then takes
+# the frames of marked runs only, a capped number of pages at a time, so a
+# run queued after the flush began waits for the next one. A run whose every
+# page is taken leaves the set; `done` hears of it, so a large block's
+# addresses go back only once all its frames have.
+#
+# The caller holds the heap's lock around every call. No hardware access:
+# the page table is behind RunOps, so the host tests run it with a fake
+# (test/test_heap_runs.ritz).
+
+import ritzlib.option { Option }
+
+pub const RUNS: i64 = 64
+const PAGE: u64 = 4096
+
+pub enum RunKind
+    Arena
+    Large                       # a block's pages: its addresses go back when done
+
+pub struct PageRun
+    start: u64                  # the next page to take
+    end: u64
+    kind: RunKind
+    block: u64                  # where the run began
+    pages: u64                  # a large block's pages of address space
+    flushed: bool               # marked before the flush that covers it
+
+impl PageRun
+    # A run of [start, end), not yet marked; `pages` of address space for a
+    # large block.
+    pub fn of(kind: RunKind, start: u64, end: u64, pages: u64) -> PageRun
+        PageRun { start: start, end: end, kind: kind, block: start, pages: pages, flushed: false }
+
+# What take_frames does to the page table and with what it takes.
+pub struct RunOps
+    take: fn(u64) -> Option<u64>    # the frame quarantined at a page, its leaf cleared
+    keep: fn(u64, RunKind)          # a frame taken: the caller frees it outside the lock
+    done: fn(PageRun)               # a run with every page taken, out of the set
+
+# The runs. Large: fill it in place with clear.
+pub struct PageRuns
+    runs: [64]PageRun           # RUNS
+    count: i64
+
+impl PageRuns
+    # No runs.
+    pub fn clear(self: @&PageRuns)
+        self.count = 0
+
+    pub fn is_full(self: @PageRuns) -> bool
+        self.count == RUNS
+
+    pub fn is_empty(self: @PageRuns) -> bool
+        self.count == 0
+
+    # Queue `run`; false, and nothing queued, when the set is full.
+    pub fn push(self: @&PageRuns, run: PageRun) -> bool
+        if self.is_full()
+            return false
+        self.runs[self.count] = run
+        self.count += 1
+        true
+
+    # Whether [start, end) touches an arena run's pages not yet taken.
+    pub fn overlaps_arena(self: @PageRuns, start: u64, end: u64) -> bool
+        for i in 0..self.count
+            let r: PageRun = self.runs[i]
+            match r.kind
+                RunKind.Arena =>
+                    if start < r.end and r.start < end
+                        return true
+                RunKind.Large => pass
+        false
+
+    # Mark every run queued now, just before the flush that covers them:
+    # how many.
+    pub fn mark_flushed(self: @&PageRuns) -> i64
+        for i in 0..self.count
+            self.runs[i].flushed = true
+        self.count
+
+    # Take the frames of marked runs, at most `most` pages walked: the pages
+    # walked. A run cut short by the cap carries on at the next call.
+    pub fn take_frames(self: @&PageRuns, most: i64, ops: RunOps) -> i64
+        var walked: i64 = 0
+        var i: i64 = 0
+        while i < self.count and walked < most
+            if not self.runs[i].flushed
+                i += 1
+                continue
+            walked += self.take_run(i, most - walked, ops)
+            if self.runs[i].start < self.runs[i].end
+                break
+            let finished: PageRun = self.runs[i]
+            self.count -= 1
+            self.runs[i] = self.runs[self.count]
+            let done: fn(PageRun) = ops.done
+            done(finished)
+        walked
+
+    # Up to `most` pages of run `i`, each one's frame kept: the pages walked.
+    fn take_run(self: @&PageRuns, i: i64, most: i64, ops: RunOps) -> i64
+        let take: fn(u64) -> Option<u64> = ops.take
+        let keep: fn(u64, RunKind) = ops.keep
+        var walked: i64 = 0
+        while self.runs[i].start < self.runs[i].end and walked < most
+            match take(self.runs[i].start)
+                Some(frame) => keep(frame, self.runs[i].kind)
+                None => pass
+            self.runs[i].start = self.runs[i].start + PAGE
+            walked += 1
+        walked
