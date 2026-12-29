@@ -31,9 +31,11 @@ def test_every_kernel_module_is_reachable():
     proc = _check(HARLAND)
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "0 orphaned" in proc.stdout, proc.stdout
-    # mm/dma.ritz is reached from the HDA driver, so nothing is allowlisted.
-    # A new exemption has to be named here.
-    assert "0 allowlisted" in proc.stdout, proc.stdout
+    # mm/dma.ritz is reached from the HDA driver. The two allowlisted are
+    # the slab heap's modules, mm/slab.ritz and mm/slab_heap.ritz, host-tested
+    # until the kernel's heap switches to them. A new exemption has to be
+    # named here.
+    assert "2 allowlisted" in proc.stdout, proc.stdout
 
 
 def test_liveness_check_catches_a_planted_orphan(tmp_path):

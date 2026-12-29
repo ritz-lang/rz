@@ -1,0 +1,356 @@
+# slab: one slab of the kernel heap's small blocks (docs/SMP_SCALE.md
+# §4.1): SLAB_BYTES of objects of one size class, its SlabHead at the
+# start. mm/slab_heap.ritz keeps a CPU's slabs and the depots.
+#
+# A slab is aligned to SLAB_BYTES, so a pointer names its slab by rounding
+# down. Its owner, the CPU named in `owner` or the depot's lock holder, is
+# the only one to touch its lists, `free`, its counts and its live bits.
+# Any CPU may push onto `remote` and set a bit in `remote_bits`.
+#
+# The remote-free protocol, step by step:
+#   freer: 1. atomic_fetch_or the object's remote bit; already set means a
+#             second free, refused.
+#          2. read whatever it needs from the head (owner, class).
+#          3. link the object to `remote`'s first entry through its first
+#             word and compare-and-swap it in; retry from the new first.
+#          After 3 the object may be collected and the slab given back, so
+#          the freer touches neither again.
+#   owner: 1. atomic_xchg `remote` with 0, taking the whole list: no single
+#             entry is ever popped, so a recycled object cannot cause ABA.
+#          2. for each object: read its link, clear its remote bit, put it
+#             on `free`.
+#
+# The owner writes `live_bits` plainly and a remote free reads them with
+# atomic_load. The bit a correct remote free tests was set before the
+# object reached that CPU and cannot change until the object is freed, so
+# the read sees a settled value; only a double free races with the owner.
+# Ritz has only sequentially consistent atomics, and an atomic store on x86
+# is a locked instruction, which the allocation path must not pay.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+pub const SLAB_BYTES: u64 = 0x20000                # 128 KiB
+pub const SLAB_MAX_OBJECT: u64 = 0x8000            # 32 KiB
+pub const SLAB_CLASSES: i64 = 22
+
+const CLASS_SIZES: [SLAB_CLASSES]u64 = [
+    16, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
+    1536, 2048, 3072, 4096, 6144, 8192, 12288, 16384, 24576, 32768
+]
+# The classes up to here are CLASS_STEP apart.
+const EVEN_CLASS_MAX: u64 = 64
+const CLASS_STEP: u64 = 16
+const FIRST_UNEVEN_CLASS: i64 = 4
+const OBJECT_ALIGN: u64 = 64
+const SLAB_MAGIC: u64 = 0x534C4142534C4142
+const WORD_BITS: u64 = 64
+const BIT_WORDS: i64 = 128                         # SLAB_BYTES / 16 / WORD_BITS
+const ALL_BITS: u64 = 0xFFFFFFFFFFFFFFFF
+
+# Which list a slab is on.
+pub enum SlabList
+    Partial
+    Full
+    Empty
+    Depot
+    Returning                   # all free, waiting for its pages to go back
+
+struct SlabHead
+    magic: u64
+    size: u64                   # the class's object size
+    class: i64
+    capacity: i64
+    # The owning CPU plus one, or 0 in the depot: one atomic word, read
+    # through owner() as an Option.
+    holder: i32
+    list: SlabList
+    next: u64                   # the list's next slab, 0 at the end
+    prev: u64
+    free: u64                   # free objects, linked through their first word
+    carved: i64                 # objects [0, carved) were handed out at least once
+    live: i64                   # handed out and not yet back on `free`
+    remote: u64                 # atomic: objects other CPUs freed, linked the same way
+    live_bits: [BIT_WORDS]u64
+    remote_bits: [BIT_WORDS]u64
+
+# Why an address is not one of a slab's objects.
+pub enum ObjectError
+    NotAnObject                 # not the start of an object
+    NotLive                     # never handed out, or already freed
+
+# A slab, by its address. A copy type: the memory is the heap's.
+pub struct Slab
+    at: u64
+
+# Slabs linked through their heads, newest at the head, oldest at the tail.
+pub struct SlabRing
+    head: u64
+    tail: u64
+    count: i64
+
+# ============================================================================
+# Size classes
+# ============================================================================
+
+# The class a request of `size` bytes takes; None past SLAB_MAX_OBJECT.
+pub fn slab_class_of(size: u64) -> Option<i64>
+    if size > SLAB_MAX_OBJECT
+        return None
+    if size <= EVEN_CLASS_MAX
+        return Some(if size == 0 then 0 else ((size - 1) / CLASS_STEP) as i64)
+    var k: i64 = FIRST_UNEVEN_CLASS
+    while CLASS_SIZES[k] < size
+        k += 1
+    Some(k)
+
+# Where a slab's objects start: past its head, cache-line aligned.
+fn objects_start() -> u64
+    (sizeof(SlabHead) as u64 + OBJECT_ALIGN - 1) / OBJECT_ALIGN * OBJECT_ALIGN
+
+fn capacity_of(class: i64) -> i64
+    ((SLAB_BYTES - objects_start()) / CLASS_SIZES[class]) as i64
+
+# The object size a request of `size` bytes gets; None past SLAB_MAX_OBJECT.
+pub fn slab_class_size(size: u64) -> Option<u64>
+    let k: i64 = slab_class_of(size)?
+    Some(CLASS_SIZES[k])
+
+# How many objects of `size`'s class one slab holds; None past
+# SLAB_MAX_OBJECT.
+pub fn slab_capacity(size: u64) -> Option<i64>
+    let k: i64 = slab_class_of(size)?
+    Some(capacity_of(k))
+
+fn bit_of(index: i64) -> u64
+    1 << ((index as u64) % WORD_BITS)
+
+fn word_of(index: i64) -> i64
+    index / (WORD_BITS as i64)
+
+# ============================================================================
+# A slab
+# ============================================================================
+
+impl Slab
+    # The slab holding `addr`, which must lie in a committed slab.
+    pub fn holding(addr: u64) -> Slab
+        Slab { at: addr - addr % SLAB_BYTES }
+
+    fn head(self: Slab) -> *SlabHead
+        self.at as *SlabHead
+
+    # Lay a fresh slab of `class` out, owned by `cpu`. Its pages hold
+    # whatever they held: every field and bit is written.
+    pub fn format(self: Slab, class: i64, cpu: i32)
+        let h: *SlabHead = self.head()
+        h.magic = SLAB_MAGIC
+        h.size = CLASS_SIZES[class]
+        h.class = class
+        h.capacity = capacity_of(class)
+        h.holder = cpu + 1
+        h.list = SlabList.Partial
+        h.next = 0
+        h.prev = 0
+        h.free = 0
+        h.carved = 0
+        h.live = 0
+        h.remote = 0
+        for w in 0..BIT_WORDS
+            h.live_bits[w] = 0
+            h.remote_bits[w] = 0
+
+    # The slab is about to go back to the pages: a stale pointer into it
+    # no longer finds a slab.
+    pub fn unformat(self: Slab)
+        let h: *SlabHead = self.head()
+        h.magic = 0
+
+    pub fn is_formatted(self: Slab) -> bool
+        self.head().magic == SLAB_MAGIC
+
+    pub fn class(self: Slab) -> i64
+        self.head().class
+
+    pub fn list(self: Slab) -> SlabList
+        self.head().list
+
+    pub fn next(self: Slab) -> u64
+        self.head().next
+
+    # Objects handed out and not yet collected or freed by the owner.
+    pub fn live(self: Slab) -> i64
+        self.head().live
+
+    # The CPU that owns the slab, or None while the depot or the returning
+    # list holds it.
+    pub fn owner(self: Slab) -> Option<i32>
+        let h: *SlabHead = self.head()
+        let holder: i32 = atomic_load(@h.holder)
+        if holder == 0 then None else Some(holder - 1)
+
+    pub fn is_owned_by(self: Slab, cpu: i32) -> bool
+        match self.owner()
+            Some(o) => o == cpu
+            None => false
+
+    # Give the slab to `cpu`. Only the depot's lock holder handing it out
+    # calls this.
+    pub fn give_to(self: Slab, cpu: i32)
+        let h: *SlabHead = self.head()
+        atomic_store(@h.holder, cpu + 1)
+
+    # The owner gives the slab up, to the depot or the returning list.
+    pub fn give_up(self: Slab)
+        let h: *SlabHead = self.head()
+        atomic_store(@h.holder, 0)
+
+    pub fn has_remote(self: Slab) -> bool
+        let h: *SlabHead = self.head()
+        atomic_load(@h.remote) != 0
+
+    fn object_at(self: Slab, index: i64) -> u64
+        self.at + objects_start() + (index as u64) * self.head().size
+
+    # The index of the object starting at `addr`.
+    pub fn index_of(self: Slab, addr: u64) -> Result<i64, ObjectError>
+        let first: u64 = self.object_at(0)
+        let size: u64 = self.head().size
+        if addr < first or (addr - first) % size != 0
+            return Err(ObjectError.NotAnObject)
+        let index: i64 = ((addr - first) / size) as i64
+        if index >= self.head().capacity
+            return Err(ObjectError.NotAnObject)
+        Ok(index)
+
+    # One object from the free list, else one never handed out; None when
+    # the slab has neither. The owner calls it.
+    pub fn take(self: Slab) -> Option<u64>
+        let h: *SlabHead = self.head()
+        var obj: u64 = h.free
+        if obj != 0
+            h.free = *(obj as *u64)
+        else
+            if h.carved == h.capacity
+                return None
+            obj = self.object_at(h.carved)
+            h.carved += 1
+        let index: i64 = ((obj - self.object_at(0)) / h.size) as i64
+        h.live_bits[word_of(index)] = h.live_bits[word_of(index)] | bit_of(index)
+        h.live += 1
+        Some(obj)
+
+    fn put(self: Slab, obj: u64, index: i64)
+        let h: *SlabHead = self.head()
+        h.live_bits[word_of(index)] = h.live_bits[word_of(index)] & (ALL_BITS ^ bit_of(index))
+        *(obj as *u64) = h.free
+        h.free = obj
+        h.live -= 1
+
+    # Free object `index`, at `obj`, as its owner.
+    pub fn free_local(self: Slab, obj: u64, index: i64) -> Result<(), ObjectError>
+        let h: *SlabHead = self.head()
+        let bit: u64 = bit_of(index)
+        let w: i64 = word_of(index)
+        if (h.live_bits[w] & bit) == 0 or (atomic_load(@h.remote_bits[w]) & bit) != 0
+            return Err(ObjectError.NotLive)
+        self.put(obj, index)
+        Ok(())
+
+    # Mark object `index` freed by another CPU: the protocol's steps 1.
+    # Push it with push_remote once whatever else is needed has been read.
+    pub fn claim_remote(self: Slab, index: i64) -> Result<(), ObjectError>
+        let h: *SlabHead = self.head()
+        let bit: u64 = bit_of(index)
+        let w: i64 = word_of(index)
+        if (atomic_load(@h.live_bits[w]) & bit) == 0
+            return Err(ObjectError.NotLive)
+        if (atomic_fetch_or(@h.remote_bits[w], bit) & bit) != 0
+            return Err(ObjectError.NotLive)
+        Ok(())
+
+    # Push `obj` onto the remote list (step 3); whether the list was empty.
+    # The slab may be gone once this returns.
+    pub fn push_remote(self: Slab, obj: u64) -> bool
+        let h: *SlabHead = self.head()
+        loop
+            let first: u64 = atomic_load(@h.remote)
+            *(obj as *u64) = first
+            if atomic_cmpxchg(@h.remote, first, obj) == first
+                return first == 0
+
+    # Put every object other CPUs freed on the free list. The owner calls it.
+    pub fn collect(self: Slab)
+        let h: *SlabHead = self.head()
+        if atomic_load(@h.remote) == 0
+            return
+        var obj: u64 = atomic_xchg(@h.remote, 0)
+        while obj != 0
+            let next: u64 = *(obj as *u64)
+            let index: i64 = ((obj - self.object_at(0)) / h.size) as i64
+            atomic_fetch_and(@h.remote_bits[word_of(index)], ALL_BITS ^ bit_of(index))
+            self.put(obj, index)
+            obj = next
+
+# ============================================================================
+# Lists of slabs
+# ============================================================================
+
+impl SlabRing
+    pub fn new() -> SlabRing
+        SlabRing { head: 0, tail: 0, count: 0 }
+
+    # The newest slab, if any.
+    pub fn first(self: @SlabRing) -> Option<Slab>
+        if self.head == 0 then None else Some(Slab { at: self.head })
+
+    # The oldest slab, if any.
+    pub fn last(self: @SlabRing) -> Option<Slab>
+        if self.tail == 0 then None else Some(Slab { at: self.tail })
+
+    # Put `s`, on no list, at the head, marked as on `list`.
+    pub fn push(self: @&SlabRing, s: Slab, list: SlabList)
+        let h: *SlabHead = s.head()
+        h.list = list
+        h.prev = 0
+        h.next = self.head
+        if self.head != 0
+            let old: *SlabHead = Slab { at: self.head }.head()
+            old.prev = s.at
+        else
+            self.tail = s.at
+        self.head = s.at
+        self.count += 1
+
+    # Take `s`, which is on this list, off it.
+    pub fn unlink(self: @&SlabRing, s: Slab)
+        let h: *SlabHead = s.head()
+        if h.prev != 0
+            let before: *SlabHead = Slab { at: h.prev }.head()
+            before.next = h.next
+        else
+            self.head = h.next
+        if h.next != 0
+            let after: *SlabHead = Slab { at: h.next }.head()
+            after.prev = h.prev
+        else
+            self.tail = h.prev
+        h.next = 0
+        h.prev = 0
+        self.count -= 1
+
+    # Move `s` from this list to the head of `to`, marked as on `list`.
+    pub fn move_to(self: @&SlabRing, s: Slab, to: @&SlabRing, list: SlabList)
+        self.unlink(s)
+        to.push(s, list)
+
+    # Move every slab whose objects are all free, once collected, to `to`.
+    # The list's owner calls it.
+    pub fn take_all_free(self: @&SlabRing, to: @&SlabRing)
+        var at: u64 = self.head
+        while at != 0
+            let s: Slab = Slab { at: at }
+            at = s.next()
+            s.collect()
+            if s.live() == 0
+                self.move_to(s, to, SlabList.Empty)

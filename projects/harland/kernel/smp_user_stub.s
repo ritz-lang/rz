@@ -32,8 +32,11 @@
 #
 # MODE_FS: Lstats /tmp/smp-fs four times, opens it and Reads it four times,
 # Closes it, then asks for the file's refcount on the BSP (OP_FS_HOLDS on
-# SmpUser). A read of zero (EOF) is success. Exits 0 when open, every
-# lstat, every read, the close and the forwarded call succeeded.
+# SmpUser). A read of zero (EOF) is success. Then it opens /dev/null
+# read-only, Reads it four times, Fstats it and Writes 16 bytes to it, and
+# opens it write-only and Writes 16 bytes again; exit closes both. Exits 0
+# when every call succeeded, every read of /dev/null returned 0 and both
+# writes returned 16: a null fd drops a write whatever its open flags.
 #
 # MODE_POOL_READ: Lstats /home/smp-fs and then /home/smp-no, which is not
 # there, four times each, opens the first, and Reads four bytes of it and
@@ -94,6 +97,9 @@
 .equ MODE_POOL_WRITE,     9
 .equ MODE_DISPLAY,        10
 .equ FS_N,                4
+.equ NULL_PATH_LEN,       9
+.equ NULL_WRITE,          16
+.equ O_WRONLY,            1
 .equ POOL_PATH_LEN,       12
 .equ POOL_READ,           4
 .equ POOL_APPEND,         9
@@ -428,8 +434,69 @@ smp_user_stub_start:
     syscall
     testq %rax, %rax
     jnz .Lsmp_fs_bad
+    call .Lsmp_null_path
+    .ascii "/dev/null"
+    .byte 0
+.Lsmp_null_path:
+    popq %r15
+    movl $SYS_OPEN, %eax
+    movq %r15, %rdi
+    movl $NULL_PATH_LEN, %esi
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    syscall
+    testq %rax, %rax
+    js .Lsmp_fs_bad
+    movq %rax, %r12
+    movl $FS_N, %r13d
+.Lsmp_null_read:
+    subq $16, %rsp
+    movl $SYS_READ, %eax
+    movl %r12d, %edi
+    movq %rsp, %rsi
+    movl $16, %edx
+    syscall
+    addq $16, %rsp
+    testq %rax, %rax
+    jnz .Lsmp_fs_bad
+    decq %r13
+    jnz .Lsmp_null_read
+    subq $STAT_BYTES, %rsp
+    movl $SYS_FSTAT, %eax
+    movl %r12d, %edi
+    movq %rsp, %rsi
+    syscall
+    addq $STAT_BYTES, %rsp
+    testq %rax, %rax
+    jnz .Lsmp_fs_bad
+    movl %r12d, %edi
+    call .Lsmp_null_write
+    movl $SYS_OPEN, %eax
+    movq %r15, %rdi
+    movl $NULL_PATH_LEN, %esi
+    movl $O_WRONLY, %edx
+    xorl %r10d, %r10d
+    syscall
+    testq %rax, %rax
+    js .Lsmp_fs_bad
+    movl %eax, %edi
+    call .Lsmp_null_write
     xorl %r14d, %r14d
     jmp .Lsmp_user_exit
+# Write NULL_WRITE bytes to fd EDI; to .Lsmp_fs_bad unless all are taken.
+.Lsmp_null_write:
+    subq $NULL_WRITE, %rsp
+    movl $SYS_WRITE, %eax
+    movq %rsp, %rsi
+    movl $NULL_WRITE, %edx
+    syscall
+    addq $NULL_WRITE, %rsp
+    cmpq $NULL_WRITE, %rax
+    jne .Lsmp_null_write_bad
+    ret
+.Lsmp_null_write_bad:
+    addq $8, %rsp
+    jmp .Lsmp_fs_bad
 .Lsmp_fs_bad:
     movl $1, %r14d
     jmp .Lsmp_user_exit

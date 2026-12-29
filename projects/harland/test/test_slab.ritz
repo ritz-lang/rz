@@ -1,0 +1,217 @@
+# One slab of the kernel heap (mm/slab.ritz): requests round up to their
+# size class, a slab holds as many objects as fit past its head, an object
+# is taken once until it is freed, a free from another CPU is collected
+# back, and the lists link and unlink slabs in order.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import mm.slab {
+    Slab, SlabRing, SlabList, ObjectError, SLAB_BYTES, SLAB_MAX_OBJECT, slab_class_of,
+    slab_class_size, slab_capacity
+}
+
+const BIGGEST: u64 = 32768
+const SMALL: u64 = 64
+const CPU: i32 = 1
+# Three slabs, and one to align them with.
+var g_mem: [65536]u64
+
+fn slab_n(n: u64) -> Slab
+    let base: u64 = (@g_mem[0] as u64 + SLAB_BYTES - 1) / SLAB_BYTES * SLAB_BYTES
+    Slab { at: base + n * SLAB_BYTES }
+
+# A slab of `size`'s class, laid out over memory that held anything.
+fn fresh_slab(n: u64, size: u64) -> Slab
+    let s: Slab = slab_n(n)
+    for a in s.at..s.at + SLAB_BYTES
+        *(a as *u8) = 0xDD
+    s.format(slab_class_of(size).unwrap_or(0), CPU)
+    s
+
+[[test_helper]]
+fn taken(s: Slab) -> u64
+    match s.take()
+        Some(obj) => obj
+        None =>
+            assert false, "the slab has an object"
+            0
+
+[[test_helper]]
+fn index_in(s: Slab, obj: u64) -> i64
+    match s.index_of(obj)
+        Ok(i) => i
+        Err(_) =>
+            assert false, "an object of the slab"
+            0
+
+# The class `size` rounds to, 0 for none.
+fn class_of(size: u64) -> u64
+    slab_class_size(size).unwrap_or(0)
+
+# ============================================================================
+# Size classes
+# ============================================================================
+
+[[test]]
+fn test_slab_class_size_rounds_up_to_the_next_class() -> i32
+    assert class_of(0) == 16
+    assert class_of(1) == 16
+    assert class_of(16) == 16
+    assert class_of(17) == 32
+    assert class_of(65) == 96
+    assert class_of(97) == 128
+    assert class_of(1025) == 1536
+    assert class_of(24577) == 32768
+    assert class_of(SLAB_MAX_OBJECT) == SLAB_MAX_OBJECT
+    assert slab_class_size(SLAB_MAX_OBJECT + 1).is_none(), "past the biggest class"
+    assert slab_class_of(SLAB_MAX_OBJECT + 1).is_none()
+    0
+
+[[test]]
+fn test_slab_capacity_fills_a_slab_less_its_header() -> i32
+    let small: i64 = slab_capacity(16).unwrap_or(0)
+    assert slab_capacity(BIGGEST).unwrap_or(0) == 3, "three of the biggest class beside the head"
+    assert (small as u64) * 16 < SLAB_BYTES, "the head takes room"
+    assert (small as u64) * 16 > SLAB_BYTES - 4096, "and no more than a page of it"
+    assert slab_capacity(SLAB_MAX_OBJECT + 1).is_none(), "no class, no capacity"
+    0
+
+# ============================================================================
+# A slab
+# ============================================================================
+
+[[test]]
+fn test_slab_take_hands_out_each_object_once_then_none() -> i32
+    let s: Slab = fresh_slab(0, BIGGEST)
+    assert s.is_formatted() and s.is_owned_by(CPU) and s.live() == 0
+    let a: u64 = taken(s)
+    let b: u64 = taken(s)
+    let c: u64 = taken(s)
+    assert a != b and b != c and a != c
+    assert b - a == BIGGEST and c - b == BIGGEST, "laid out one after another"
+    assert s.take().is_none(), "three is all a slab of the biggest class holds"
+    assert s.live() == 3
+    assert Slab.holding(c + 100).at == s.at, "an address names its slab"
+    0
+
+[[test]]
+fn test_slab_owner_is_none_once_given_up_and_any_cpu_once_given() -> i32
+    let s: Slab = fresh_slab(0, SMALL)
+    assert s.owner().unwrap_or(-1) == CPU, "format names its owner"
+    s.give_up()
+    assert s.owner().is_none(), "the depot's slab has no owner"
+    assert not s.is_owned_by(CPU)
+    s.give_to(0)
+    assert s.owner().unwrap_or(-1) == 0, "CPU 0 is an owner, not the depot"
+    assert s.is_owned_by(0) and not s.is_owned_by(CPU)
+    0
+
+[[test]]
+fn test_slab_unformat_leaves_no_slab_to_find() -> i32
+    let s: Slab = fresh_slab(0, SMALL)
+    s.unformat()
+    assert not s.is_formatted(), "a stale pointer into it finds no slab"
+    s.format(0, CPU)
+    assert s.is_formatted(), "formatting it again makes it a slab"
+    0
+
+[[test]]
+fn test_slab_free_local_refuses_what_is_not_live() -> i32
+    let s: Slab = fresh_slab(0, SMALL)
+    let a: u64 = taken(s)
+    let i: i64 = index_in(s, a)
+    match s.index_of(a + 8)
+        Ok(_) => assert false, "inside an object"
+        Err(e) => assert e == ObjectError.NotAnObject
+    match s.index_of(s.at)
+        Ok(_) => assert false, "the head"
+        Err(e) => assert e == ObjectError.NotAnObject
+    match s.free_local(a + SMALL, i + 1)
+        Ok(_) => assert false, "never handed out"
+        Err(e) => assert e == ObjectError.NotLive
+    match s.free_local(a, i)
+        Ok(_) => pass
+        Err(_) => assert false, "live"
+    match s.free_local(a, i)
+        Ok(_) => assert false, "freed twice"
+        Err(e) => assert e == ObjectError.NotLive
+    assert taken(s) == a, "the object freed comes back first"
+    0
+
+[[test]]
+fn test_slab_remote_free_is_refused_twice_and_collected_once() -> i32
+    let s: Slab = fresh_slab(1, SMALL)
+    let a: u64 = taken(s)
+    let b: u64 = taken(s)
+    let ia: i64 = index_in(s, a)
+    let ib: i64 = index_in(s, b)
+    match s.claim_remote(ia)
+        Ok(_) => pass
+        Err(_) => assert false, "a live object"
+    assert s.push_remote(a), "the remote list was empty"
+    match s.claim_remote(ia)
+        Ok(_) => assert false, "freed twice from away"
+        Err(e) => assert e == ObjectError.NotLive
+    match s.free_local(a, ia)
+        Ok(_) => assert false, "freed away, then by the owner"
+        Err(e) => assert e == ObjectError.NotLive
+    match s.claim_remote(ib)
+        Ok(_) => pass
+        Err(_) => assert false, "a live object"
+    assert not s.push_remote(b), "the list already held one"
+    assert s.has_remote() and s.live() == 2, "nothing counted back until collected"
+    s.collect()
+    assert not s.has_remote() and s.live() == 0
+    let x: u64 = taken(s)
+    let y: u64 = taken(s)
+    assert (x == a and y == b) or (x == b and y == a), "each collected once"
+    match s.claim_remote(index_in(s, x))
+        Ok(_) => pass
+        Err(_) => assert false, "live again, so freeable again"
+    0
+
+# ============================================================================
+# Lists of slabs
+# ============================================================================
+
+[[test]]
+fn test_slab_ring_keeps_newest_first_and_unlinks_anywhere() -> i32
+    let a: Slab = fresh_slab(0, SMALL)
+    let b: Slab = fresh_slab(1, SMALL)
+    let c: Slab = fresh_slab(2, SMALL)
+    var r: SlabRing = SlabRing.new()
+    var to: SlabRing = SlabRing.new()
+    assert r.first().is_none() and r.last().is_none()
+    r.push(a, SlabList.Partial)
+    r.push(b, SlabList.Partial)
+    r.push(c, SlabList.Partial)
+    assert r.count == 3
+    assert r.first().unwrap_or(a).at == c.at, "newest first"
+    assert r.last().unwrap_or(c).at == a.at, "oldest last"
+    r.move_to(b, @&to, SlabList.Full)
+    assert b.list() == SlabList.Full and to.count == 1 and r.count == 2
+    assert c.next() == a.at, "the middle one unlinked"
+    r.unlink(a)
+    assert r.last().unwrap_or(a).at == c.at and r.count == 1
+    r.unlink(c)
+    assert r.first().is_none() and r.last().is_none() and r.count == 0
+    0
+
+[[test]]
+fn test_slab_ring_take_all_free_moves_only_free_slabs() -> i32
+    let busy: Slab = fresh_slab(0, SMALL)
+    let idle: Slab = fresh_slab(1, SMALL)
+    taken(busy)
+    let obj: u64 = taken(idle)
+    match idle.claim_remote(index_in(idle, obj))
+        Ok(_) => pass
+        Err(_) => assert false, "live"
+    assert idle.push_remote(obj), "the first remote free"
+    var r: SlabRing = SlabRing.new()
+    var out: SlabRing = SlabRing.new()
+    r.push(busy, SlabList.Partial)
+    r.push(idle, SlabList.Full)
+    r.take_all_free(@&out)
+    assert out.count == 1 and out.first().unwrap_or(busy).at == idle.at, "free once collected"
+    assert r.count == 1 and r.first().unwrap_or(idle).at == busy.at, "a live object keeps it"
+    0

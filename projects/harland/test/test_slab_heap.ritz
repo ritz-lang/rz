@@ -1,0 +1,561 @@
+# The kernel heap's per-CPU slabs (mm/slab_heap.ritz), modelled across CPUs:
+# each call names the CPU it runs on, so a test interleaves several. A CPU
+# allocates from its own slabs, a free from another CPU comes back to the
+# owner, empty slabs past the keep wait for the BSP's return_pages (no
+# other call gives a page back), partial slabs past the keep go to the
+# depot for any CPU, and a churn of every kind of call ends with every page
+# given back.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import mm.slab { Slab, SLAB_BYTES, SLAB_MAX_OBJECT, slab_capacity, slab_class_of }
+import mm.slab_heap {
+    SlabHeap, SlabPages, SlabWindow, LockIrq, SlabInitError, SlabAllocError, SlabFreeError,
+    SlabReclaimError, SLAB_MAX_CPUS, SLAB_CPU_SPAN, SLAB_EMPTY_KEEP, SLAB_PARTIAL_KEEP
+}
+
+const CPUS: i32 = 4
+const SLOTS: i64 = 64                      # slab slots in each CPU's sub-window
+const SPAN: u64 = 0x800000                 # SLOTS * SLAB_BYTES
+const ALL_SLOTS: i64 = 256                 # CPUS * SLOTS
+# The window, and a slab's worth of u64s to align it with.
+var g_mem: [4210688]u64
+const POISON: u8 = 0xDD
+const BIGGEST: u64 = 32768
+
+var g_heap: SlabHeap
+
+# The fake's view of the window's slots, and how often each call came.
+var g_base: u64 = 0
+var g_committed: [256]bool                 # ALL_SLOTS
+var g_commits: i64 = 0
+var g_releases: i64 = 0
+var g_refuse_commit: bool = false
+var g_bad_range: bool = false
+# Set only while the test, as the BSP, runs return_pages.
+var g_returning: bool = false
+var g_release_off_bsp: bool = false
+# An object another CPU frees while its slab's pages are going back, and
+# what that free answered.
+var g_racing_free: u64 = 0
+var g_racing_result: Option<SlabFreeError> = None
+
+fn slot_of(addr: u64) -> i64
+    ((addr - g_base) / SLAB_BYTES) as i64
+
+# Each range is one whole slab: anything else is a bug the test reports.
+fn fake_commit(start: u64, end: u64) -> bool
+    if g_refuse_commit
+        return false
+    let whole: bool = end - start == SLAB_BYTES and (start - g_base) % SLAB_BYTES == 0
+    if not whole or g_committed[slot_of(start)]
+        g_bad_range = true
+        return false
+    g_commits += 1
+    g_committed[slot_of(start)] = true
+    # Fresh frames are not zeroed: the slab must not trust them.
+    for a in start..start + SLAB_BYTES
+        *(a as *u8) = POISON
+    true
+
+# Released memory is poisoned, so a slab the heap still uses is caught.
+fn fake_release(start: u64, end: u64)
+    if not g_returning
+        g_release_off_bsp = true
+    if end - start != SLAB_BYTES or not g_committed[slot_of(start)]
+        g_bad_range = true
+        return
+    if g_racing_free != 0 and slot_of(g_racing_free) == slot_of(start)
+        match g_heap.free(1, g_racing_free as *u8)
+            Ok(_) => g_racing_result = None
+            Err(e) => g_racing_result = Some(e)
+    g_releases += 1
+    g_committed[slot_of(start)] = false
+    for a in start..end
+        *(a as *u8) = POISON
+
+fn fake_pages() -> SlabPages
+    SlabPages { commit: fake_commit, release: fake_release }
+
+fn window(base: u64, cpus: i32, span: u64) -> SlabWindow
+    SlabWindow { base: base, cpus: cpus, span: span }
+
+fn window_base() -> u64
+    (@g_mem[0] as u64 + SLAB_BYTES - 1) / SLAB_BYTES * SLAB_BYTES
+
+fn fresh()
+    g_base = window_base()
+    for i in 0..ALL_SLOTS
+        g_committed[i] = false
+    g_commits = 0
+    g_releases = 0
+    g_refuse_commit = false
+    g_bad_range = false
+    g_returning = false
+    g_release_off_bsp = false
+    g_racing_free = 0
+    g_racing_result = None
+    match g_heap.init(window(g_base, CPUS, SPAN), fake_pages(), LockIrq.LeaveAlone)
+        Ok(_) => pass
+        Err(_) => g_bad_range = true
+
+fn committed_slots() -> i64
+    var n: i64 = 0
+    for i in 0..ALL_SLOTS
+        if g_committed[i]
+            n += 1
+    n
+
+# The CPU whose sub-window holds `p`.
+fn origin_of(p: u64) -> i32
+    ((p - g_base) / SPAN) as i32
+
+[[test_helper]]
+fn got(cpu: i32, size: u64) -> u64
+    match g_heap.alloc(cpu, size)
+        Ok(p) => p as u64
+        Err(_) =>
+            assert false, "the heap has room"
+            0
+
+[[test_helper]]
+fn freed(cpu: i32, p: u64)
+    match g_heap.free(cpu, p as *u8)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a live object is freed"
+
+[[test_helper]]
+fn free_refused(cpu: i32, p: u64) -> SlabFreeError
+    match g_heap.free(cpu, p as *u8)
+        Ok(_) =>
+            assert false, "the free is refused"
+            SlabFreeError.NotLive
+        Err(e) => e
+
+# The BSP's pass: every returning slab's pages back; the count.
+fn returned() -> i64
+    g_returning = true
+    let n: i64 = g_heap.return_pages()
+    g_returning = false
+    n
+
+fn fill(p: u64, size: u64, tag: u8)
+    for a in p..p + size
+        *(a as *u8) = tag
+
+fn intact(p: u64, size: u64, tag: u8) -> bool
+    for a in p..p + size
+        if *(a as *u8) != tag
+            return false
+    true
+
+# ============================================================================
+# Setting up
+# ============================================================================
+
+# Set the heap up over `w`: the error, which the test expects.
+[[test_helper]]
+fn init_refused(w: SlabWindow) -> SlabInitError
+    match g_heap.init(w, fake_pages(), LockIrq.LeaveAlone)
+        Ok(_) =>
+            assert false, "the window is refused"
+            SlabInitError.BadBase
+        Err(e) => e
+
+[[test]]
+fn test_slab_init_refuses_a_bad_window() -> i32
+    let base: u64 = window_base()
+    let off_boundary: u64 = base + 8
+    assert init_refused(window(off_boundary, CPUS, SPAN)) == SlabInitError.BadBase, "off a boundary"
+    assert init_refused(window(base, 0, SPAN)) == SlabInitError.BadCpuCount, "no CPUs"
+    assert init_refused(window(base, SLAB_MAX_CPUS + 1, SPAN)) == SlabInitError.BadCpuCount
+    let ragged: u64 = SPAN + 4096
+    assert init_refused(window(base, CPUS, ragged)) == SlabInitError.BadSpan, "not whole slabs"
+    let too_wide: u64 = SLAB_CPU_SPAN + SLAB_BYTES
+    assert init_refused(window(base, CPUS, too_wide)) == SlabInitError.BadSpan, "past a sub-window"
+    let near_top: u64 = 0xFFFFFFFFFFE00000
+    assert init_refused(window(near_top, CPUS, SPAN)) == SlabInitError.BadBase, "past the top"
+    0
+
+# ============================================================================
+# One CPU
+# ============================================================================
+
+[[test]]
+fn test_slab_alloc_hands_out_distinct_aligned_objects_in_the_cpus_window() -> i32
+    fresh()
+    var ps: [64]u64 = [0; 64]
+    for i in 0..64
+        ps[i] = got(2, 100)
+        assert origin_of(ps[i]) == 2, "from CPU 2's sub-window"
+        assert ps[i] % 16 == 0, "16-byte aligned"
+        fill(ps[i], 100, i as u8)
+    for i in 0..64
+        assert intact(ps[i], 100, i as u8), "no object overlaps another"
+    assert g_commits == 1, "one slab holds them all"
+    assert not g_bad_range
+    0
+
+[[test]]
+fn test_slab_local_free_is_reused_first() -> i32
+    fresh()
+    let a: u64 = got(0, 40)
+    let b: u64 = got(0, 40)
+    freed(0, a)
+    assert got(0, 40) == a, "the object freed last comes back first"
+    freed(0, b)
+    assert got(0, 48) == b, "a request of the same class reuses it"
+    assert g_commits == 1
+    0
+
+[[test]]
+fn test_slab_alloc_refuses_what_it_cannot_serve() -> i32
+    fresh()
+    match g_heap.alloc(0, SLAB_MAX_OBJECT + 1)
+        Ok(_) => assert false, "past the biggest class"
+        Err(e) => assert e == SlabAllocError.TooBig
+    match g_heap.alloc(CPUS, 16)
+        Ok(_) => assert false, "a CPU past the heap's"
+        Err(e) => assert e == SlabAllocError.NoSuchCpu
+    match g_heap.alloc(-1, 16)
+        Ok(_) => assert false, "a negative CPU"
+        Err(e) => assert e == SlabAllocError.NoSuchCpu
+    g_refuse_commit = true
+    match g_heap.alloc(0, 16)
+        Ok(_) => assert false, "no pages for a first slab"
+        Err(e) => assert e == SlabAllocError.NoPages
+    g_refuse_commit = false
+    let p: u64 = got(0, 16)
+    assert origin_of(p) == 0, "served once pages come back, from the slot it gave back"
+    assert p - g_base < SLAB_BYTES
+    0
+
+[[test]]
+fn test_slab_full_sub_window_refuses_only_that_cpu() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(BIGGEST).unwrap_or(0)
+    for _ in 0..SLOTS * per_slab
+        got(1, BIGGEST)
+    match g_heap.alloc(1, BIGGEST)
+        Ok(_) => assert false, "CPU 1's sub-window is full"
+        Err(e) => assert e == SlabAllocError.WindowFull
+    assert origin_of(got(3, BIGGEST)) == 3, "CPU 3 still has its own"
+    0
+
+# ============================================================================
+# Frees the heap refuses
+# ============================================================================
+
+[[test]]
+fn test_slab_free_refuses_a_pointer_it_did_not_hand_out() -> i32
+    fresh()
+    let p: u64 = got(0, 64)
+    assert free_refused(0, g_base - 16) == SlabFreeError.OutOfWindow
+    assert free_refused(0, g_base + (CPUS as u64) * SPAN) == SlabFreeError.OutOfWindow
+    assert free_refused(0, g_base + SPAN + 4096) == SlabFreeError.NoSlab, "a slot never committed"
+    assert free_refused(0, p + 8) == SlabFreeError.NotAnObject, "inside an object"
+    assert free_refused(0, p - p % SLAB_BYTES) == SlabFreeError.NotAnObject, "the slab's header"
+    assert free_refused(0, p + 64) == SlabFreeError.NotLive, "an object never handed out"
+    assert free_refused(CPUS, p) == SlabFreeError.NoSuchCpu
+    freed(0, p)
+    0
+
+[[test]]
+fn test_slab_free_refuses_every_double_free() -> i32
+    fresh()
+    let a: u64 = got(0, 32)
+    let b: u64 = got(0, 32)
+    let c: u64 = got(0, 32)
+    let d: u64 = got(0, 32)
+    freed(0, a)
+    assert free_refused(0, a) == SlabFreeError.NotLive, "local then local"
+    assert free_refused(1, a) == SlabFreeError.NotLive, "local then remote"
+    freed(1, b)
+    assert free_refused(2, b) == SlabFreeError.NotLive, "remote then remote"
+    assert free_refused(0, b) == SlabFreeError.NotLive, "remote then local, not yet collected"
+    freed(2, c)
+    freed(0, d)
+    # Every list is whole: the three objects come back once each.
+    let x: u64 = got(0, 32)
+    let y: u64 = got(0, 32)
+    let z: u64 = got(0, 32)
+    assert x != y and y != z and x != z
+    0
+
+[[test]]
+fn test_slab_free_refuses_a_returning_and_a_released_slab() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(BIGGEST).unwrap_or(0)
+    var ps: [30]u64 = [0; 30]
+    for i in 0..(SLAB_EMPTY_KEEP + 2) * per_slab
+        ps[i] = got(0, BIGGEST)
+    for i in 0..(SLAB_EMPTY_KEEP + 2) * per_slab
+        freed(0, ps[i])
+    # The first slab emptied is the first past the keep.
+    assert g_committed[slot_of(ps[0])], "returning, still mapped"
+    assert free_refused(0, ps[0]) == SlabFreeError.NotLive
+    assert free_refused(1, ps[0]) == SlabFreeError.NotLive
+    returned()
+    assert not g_committed[slot_of(ps[0])], "released"
+    assert free_refused(0, ps[0]) == SlabFreeError.NoSlab
+    assert not g_release_off_bsp
+    0
+
+# In the kernel a slot's pages are unmapped once released, so free answers
+# from the slot map and never reads a header there: stale bytes that still
+# look like a slab are not one.
+[[test]]
+fn test_slab_free_never_reads_a_slot_it_has_not_committed() -> i32
+    fresh()
+    got(0, 64)
+    let stale: u64 = g_base + SPAN + 2 * SLAB_BYTES
+    match slab_class_of(64)
+        Some(k) => Slab.holding(stale).format(k, 1)
+        None => assert false, "64 bytes has a class"
+    let obj: u64 = stale + SLAB_BYTES - 64 * 8
+    assert free_refused(1, obj) == SlabFreeError.NoSlab, "an uncommitted slot"
+    assert free_refused(0, obj) == SlabFreeError.NoSlab, "from any CPU"
+    0
+
+# A free racing return_pages, after the slab's head is wiped and before its
+# slot is given back, finds no slab rather than an object that is not live.
+[[test]]
+fn test_slab_free_refuses_a_slab_being_released() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(BIGGEST).unwrap_or(0)
+    var ps: [30]u64 = [0; 30]
+    for i in 0..(SLAB_EMPTY_KEEP + 1) * per_slab
+        ps[i] = got(0, BIGGEST)
+    for i in 0..(SLAB_EMPTY_KEEP + 1) * per_slab
+        freed(0, ps[i])
+    g_racing_free = ps[0]
+    assert returned() == 1, "the slab past the keep goes back"
+    match g_racing_result
+        Some(e) => assert e == SlabFreeError.NoSlab, "the slab is going, not live"
+        None => assert false, "the racing free ran and was refused"
+    0
+
+# ============================================================================
+# Several CPUs
+# ============================================================================
+
+[[test]]
+fn test_slab_remote_free_comes_back_to_the_owner() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(BIGGEST).unwrap_or(0)
+    var ps: [3]u64 = [0; 3]
+    for i in 0..per_slab
+        ps[i] = got(0, BIGGEST)
+    for i in 0..per_slab
+        freed(1, ps[i])
+    for _ in 0..per_slab
+        let p: u64 = got(0, BIGGEST)
+        assert p == ps[0] or p == ps[1] or p == ps[2], "CPU 1's frees serve CPU 0"
+    assert g_commits == 1, "and no new slab was taken"
+    0
+
+[[test]]
+fn test_slab_remote_free_into_a_full_slab_is_found() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(BIGGEST).unwrap_or(0)
+    var first: [3]u64 = [0; 3]
+    for i in 0..per_slab
+        first[i] = got(0, BIGGEST)
+    # The next takes a second slab, and the first goes on the full list.
+    got(0, BIGGEST)
+    for i in 0..per_slab
+        freed(3, first[i])
+    for _ in 1..per_slab
+        got(0, BIGGEST)
+    # The second slab is exhausted: the full one CPU 3 freed into serves.
+    let p: u64 = got(0, BIGGEST)
+    assert p == first[0] or p == first[1] or p == first[2]
+    assert g_commits == 2, "two slabs, never a third"
+    0
+
+[[test]]
+fn test_slab_empty_slabs_past_the_keep_go_back() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(BIGGEST).unwrap_or(0)
+    let slabs: i64 = SLAB_EMPTY_KEEP + 6
+    var ps: [30]u64 = [0; 30]
+    for i in 0..slabs * per_slab
+        ps[i] = got(0, BIGGEST)
+    assert g_commits == slabs
+    for i in 0..slabs * per_slab
+        freed(0, ps[i])
+    assert g_releases == 0, "no free gives a page back"
+    assert g_heap.slabs_returning() == slabs - SLAB_EMPTY_KEEP, "all but the keep wait"
+    assert g_heap.slabs_committed() == slabs
+    assert returned() == slabs - SLAB_EMPTY_KEEP
+    assert g_releases == slabs - SLAB_EMPTY_KEEP
+    assert g_heap.slabs_committed() == SLAB_EMPTY_KEEP
+    for _ in 0..SLAB_EMPTY_KEEP * per_slab
+        got(0, BIGGEST)
+    assert g_commits == slabs, "the kept slabs serve before a new one"
+    assert not g_bad_range
+    assert not g_release_off_bsp
+    0
+
+[[test]]
+fn test_slab_returning_slabs_serve_before_new_pages() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(BIGGEST).unwrap_or(0)
+    let slabs: i64 = SLAB_EMPTY_KEEP + 3
+    var ps: [15]u64 = [0; 15]
+    for i in 0..slabs * per_slab
+        ps[i] = got(0, BIGGEST)
+    for i in 0..slabs * per_slab
+        freed(0, ps[i])
+    assert g_heap.slabs_returning() == 3
+    # Another CPU, another class: the returning slabs serve, reformatted.
+    for _ in 0..3 * slab_capacity(64).unwrap_or(0)
+        assert origin_of(got(2, 64)) == 0, "a returning slab of CPU 0's"
+    assert g_heap.slabs_returning() == 0
+    assert g_commits == slabs, "no new pages"
+    assert g_releases == 0
+    0
+
+[[test]]
+fn test_slab_released_slots_are_reused() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(BIGGEST).unwrap_or(0)
+    let slabs: i64 = SLAB_EMPTY_KEEP + 3
+    var ps: [15]u64 = [0; 15]
+    for _ in 0..200
+        for i in 0..slabs * per_slab
+            ps[i] = got(1, BIGGEST)
+        for i in 0..slabs * per_slab
+            freed(1, ps[i])
+        returned()
+    for i in 0..ALL_SLOTS
+        if g_committed[i]
+            assert SLOTS <= i < SLOTS + slabs, "the sub-window never walked"
+    assert g_commits == slabs + 199 * 3
+    0
+
+[[test]]
+fn test_slab_partial_slabs_past_the_keep_go_to_the_depot() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(BIGGEST).unwrap_or(0)
+    let slabs: i64 = SLAB_PARTIAL_KEEP + 2
+    var ps: [30]u64 = [0; 30]
+    for i in 0..slabs * per_slab
+        ps[i] = got(0, BIGGEST)
+    # One object back from each slab: each goes from full to partial.
+    for s in 0..slabs
+        freed(0, ps[s * per_slab])
+    assert g_heap.depot_slabs(BIGGEST).unwrap_or(-1) == 2, "the two past the keep"
+    let committed: i64 = g_commits
+    let q: u64 = got(1, BIGGEST)
+    assert origin_of(q) == 0, "CPU 1 adopted a slab CPU 0 made"
+    assert g_commits == committed, "instead of making its own"
+    assert g_heap.depot_slabs(BIGGEST).unwrap_or(-1) == 1
+    # CPU 0's free into the adopted slab is a remote one now.
+    var mate: u64 = 0
+    for i in 0..slabs * per_slab
+        if ps[i] != q and ps[i] / SLAB_BYTES == q / SLAB_BYTES and i % per_slab != 0
+            mate = ps[i]
+    freed(0, mate)
+    var back: bool = false
+    for _ in 0..per_slab
+        if got(1, BIGGEST) == mate
+            back = true
+    assert back, "CPU 1 collects it"
+    assert g_heap.depot_slabs(SLAB_MAX_OBJECT + 1).is_none()
+    0
+
+[[test]]
+fn test_slab_reclaim_gives_every_free_slab_back() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(BIGGEST).unwrap_or(0)
+    let slabs: i64 = SLAB_PARTIAL_KEEP + 2
+    var ps: [30]u64 = [0; 30]
+    for i in 0..slabs * per_slab
+        ps[i] = got(0, BIGGEST)
+    for s in 0..slabs
+        freed(0, ps[s * per_slab])
+    # Everything else freed from CPU 2: remote into CPU 0's and the depot's.
+    for i in 0..slabs * per_slab
+        if i % per_slab != 0
+            freed(2, ps[i])
+    assert g_heap.slabs_committed() == slabs, "nothing collected yet"
+    match g_heap.reclaim(0)
+        Ok(n) => assert n == slabs, "CPU 0's and the depot's"
+        Err(_) => assert false, "CPU 0 exists"
+    assert g_releases == 0, "reclaim gives no page back itself"
+    assert g_heap.slabs_returning() == slabs
+    assert returned() == slabs
+    assert g_heap.slabs_committed() == 0
+    assert committed_slots() == 0
+    assert not g_release_off_bsp
+    match g_heap.reclaim(CPUS)
+        Ok(_) => assert false, "no such CPU"
+        Err(e) => assert e == SlabReclaimError.NoSuchCpu
+    0
+
+# ============================================================================
+# The N-CPU model: churn, then nothing leaks
+# ============================================================================
+
+const LIVE_MAX: i64 = 256
+const CHURN_STEPS: i64 = 40000
+# The BSP gives returning slabs' pages back this often.
+const RETURN_EVERY: i64 = 997
+const CHURN_SIZES: [8]u64 = [8, 24, 100, 200, 700, 3000, 9000, 32768]
+
+struct Held
+    at: u64
+    size: u64
+    tag: u8
+
+var g_held: [256]Held                      # LIVE_MAX
+var g_rng: u64 = 0x9E3779B97F4A7C15
+
+fn next_rand() -> u64
+    g_rng = g_rng ^ (g_rng << 13)
+    g_rng = g_rng ^ (g_rng >> 7)
+    g_rng = g_rng ^ (g_rng << 17)
+    g_rng
+
+fn rand_below(n: u64) -> u64
+    next_rand() % n
+
+[[test]]
+fn test_slab_churn_across_cpus_leaks_nothing() -> i32
+    fresh()
+    for i in 0..LIVE_MAX
+        g_held[i] = Held { at: 0, size: 0, tag: 0 }
+    for step in 0..CHURN_STEPS
+        let slot: i64 = rand_below(LIVE_MAX as u64) as i64
+        let cpu: i32 = rand_below(CPUS as u64) as i32
+        let h: Held = g_held[slot]
+        if h.at == 0
+            let size: u64 = CHURN_SIZES[rand_below(8) as i64] - rand_below(8)
+            let p: u64 = got(cpu, size)
+            assert origin_of(p) < CPUS
+            let tag: u8 = (step % 251) as u8 + 1
+            fill(p, size, tag)
+            g_held[slot] = Held { at: p, size: size, tag: tag }
+        else
+            assert intact(h.at, h.size, h.tag), "no other object was handed out over it"
+            freed(cpu, h.at)
+            g_held[slot] = Held { at: 0, size: 0, tag: 0 }
+        if step % RETURN_EVERY == 0
+            returned()
+    for i in 0..LIVE_MAX
+        if g_held[i].at != 0
+            assert intact(g_held[i].at, g_held[i].size, g_held[i].tag)
+            freed(rand_below(CPUS as u64) as i32, g_held[i].at)
+    for cpu in 0..CPUS
+        match g_heap.reclaim(cpu)
+            Ok(_) => pass
+            Err(_) => assert false, "every CPU exists"
+    returned()
+    assert g_heap.slabs_committed() == 0, "every slab back"
+    assert committed_slots() == 0
+    assert g_commits == g_releases
+    assert not g_bad_range, "every page call was one whole slab"
+    assert not g_release_off_bsp, "every page went back in the BSP's pass"
+    0

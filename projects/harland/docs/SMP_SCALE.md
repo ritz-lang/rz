@@ -245,9 +245,15 @@ global and elastic, and only the fast path is per CPU:
   mapped in the window and freed by any CPU under the VRange lock.
 - **Return:** fully empty slabs above a per-CPU high-water mark go back to
   the PMM, so a burst on one CPU does not pin memory there for good.
-- **Address tells owner:** the 512 GiB window is split into per-CPU
-  sub-windows (8 GiB each for 64 CPUs), so a free finds the owning CPU
-  and slab from the pointer alone, with no header lookup.
+- **Address tells slab:** the 512 GiB window is split into per-CPU
+  sub-windows (8 GiB each for 64 CPUs), where each CPU makes its slabs
+  without a shared lock. A slab is aligned to its size, so a free finds
+  the slab from the pointer by rounding down, and reads the owning CPU
+  from the slab's head. The owner is kept there rather than implied by the
+  sub-window because a partial slab can move through the depot to another
+  CPU. Only the owner can make the field name itself or stop naming
+  itself, so a CPU that reads its own number there owns the slab. The
+  code is `mm/slab.ritz`.
 - **Userspace too:** ritzlib's malloc takes its slabs from the kernel heap
   on the kernel side, and its user-side allocator gets the same per-thread
   shape when threads exist (section 4.8).

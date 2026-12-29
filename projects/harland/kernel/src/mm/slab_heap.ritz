@@ -1,0 +1,506 @@
+# slab_heap: the kernel heap's small blocks from per-CPU slabs, so any CPU
+# allocates and frees without the BSP (docs/SMP_SCALE.md §4.1; one slab is
+# mm/slab.ritz).
+#
+# The window is split into one sub-window for each CPU. A CPU makes its
+# slabs in its own, and reserves a slab's slot in that CPU's slot map while
+# the slab is committed, so a free can tell a committed slab from a hole
+# before it reads a head.
+#
+# Allocation pops the current slab (the head of the CPU's partial list),
+# with no lock and no atomic. When that slab is exhausted, the CPU takes
+# what other CPUs freed into it, then tries its other partial slabs, a kept
+# empty one, the full slabs a remote free has reached (the class's
+# remote_hint says when to look), a partial slab from the class's depot,
+# and last a new slab.
+#
+# A free by the slab's owner goes on its free list. A free from any other
+# CPU goes on the slab's remote list (mm/slab.ritz has the protocol), and
+# the first one onto an empty list bumps the owner's hint.
+#
+# A slab whose objects are all free goes on its owner's empty list; past
+# SLAB_EMPTY_KEEP of those, the oldest goes on the heap's returning list.
+# Past SLAB_PARTIAL_KEEP partial slabs, the oldest goes to the class's
+# depot, where any CPU can adopt it: that is why a slab's owner is in its
+# head and not implied by its sub-window. reclaim puts every free slab of a
+# CPU's and of the depots on the returning list.
+#
+# Giving pages back takes their translations out of every CPU's TLB, and
+# only the BSP sends that shootdown. So no alloc, free or reclaim releases
+# a page. A returning slab stays mapped, its slot reserved, until
+# return_pages, which the BSP runs, gives its pages back; until then a CPU
+# that needs a new slab takes a returning one before it commits pages.
+#
+# The caller's contract: each CPU passes its own number and runs its calls
+# with interrupts off, since an IRQ that allocated on the same CPU in the
+# middle of an allocation would find its lists half changed.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import sync.spin { SpinLock, SpinGuard, spin_new, spin_lock, spin_unlock, spin_set_irqsave }
+import mm.slab {
+    Slab, SlabRing, SlabList, ObjectError, SLAB_BYTES, SLAB_CLASSES, slab_class_of
+}
+
+pub const SLAB_MAX_CPUS: i32 = 64
+# A sub-window's size in the kernel's window: 64 of them fill its 512 GiB.
+pub const SLAB_CPU_SPAN: u64 = 0x200000000         # 8 GiB
+# Empty slabs a CPU keeps for each class before it gives them back.
+pub const SLAB_EMPTY_KEEP: i64 = 2
+# Partial slabs a CPU keeps for each class before the depot gets them.
+pub const SLAB_PARTIAL_KEEP: i64 = 8
+
+const WORD_BITS: u64 = 64
+# A sub-window's slot map: SLAB_CPU_SPAN / SLAB_BYTES bits.
+const SLOT_WORDS: i64 = 1024
+const ALL_BITS: u64 = 0xFFFFFFFFFFFFFFFF
+const ADDRESS_TOP: u64 = 0xFFFFFFFFFFFFFFFF
+
+# Where slabs' pages come from. Ranges are one whole slab. commit runs on
+# any CPU; release runs only inside return_pages.
+pub struct SlabPages
+    commit: fn(u64, u64) -> bool    # make [start, end) usable; false when out of memory
+    release: fn(u64, u64)           # [start, end) goes back; no CPU may reach it after
+
+# The heap's window: CPU c's sub-window is the `span` from base + c * span.
+pub struct SlabWindow
+    base: u64
+    cpus: i32
+    span: u64
+
+# What the heap's locks do with IF.
+pub enum LockIrq
+    SaveAndClear                # the kernel
+    LeaveAlone                  # a hosted test, where cli faults
+
+pub enum SlabInitError
+    BadBase                     # not slab-aligned, or the window passes the top
+    BadCpuCount                 # none, or more than SLAB_MAX_CPUS
+    BadSpan                     # not whole slabs, none, or past SLAB_CPU_SPAN
+
+pub enum SlabAllocError
+    TooBig                      # past SLAB_MAX_OBJECT: the caller's large path
+    NoSuchCpu
+    WindowFull                  # the CPU's sub-window has no free slot
+    NoPages                     # the pages refused a new slab
+
+# Why free refused a pointer. Nothing changed.
+pub enum SlabFreeError
+    NoSuchCpu
+    OutOfWindow
+    NoSlab                      # no slab is committed there
+    NotAnObject                 # not the start of one of the slab's objects
+    NotLive                     # never handed out, or already freed
+
+pub enum SlabReclaimError
+    NoSuchCpu
+
+struct ClassCache
+    partial: SlabRing           # the head is the current slab
+    full: SlabRing
+    empty: SlabRing
+    remote_hint: u64            # atomic: a remote free may have reached a full slab
+
+struct CpuSlabs
+    classes: [SLAB_CLASSES]ClassCache
+    slot_lock: SpinLock         # the slot map: taken by this CPU, given back by any
+    slots: [SLOT_WORDS]u64       # a bit set while its slot is committed
+    slot_hint: i64              # no slot below it is free
+
+# A list of slabs no CPU owns, under its lock.
+struct LockedRing
+    lock: SpinLock
+    slabs: SlabRing
+
+# The heap. Large: set it up in place with init, never copy it.
+pub struct SlabHeap
+    window: SlabWindow
+    slots_per_cpu: i64
+    pages: SlabPages
+    committed: i64              # atomic: slabs committed now
+    depots: [SLAB_CLASSES]LockedRing
+    returning: LockedRing       # all free, mapped, for return_pages
+    percpu: [SLAB_MAX_CPUS]CpuSlabs
+
+fn bit_of(slot: i64) -> u64
+    1 << ((slot as u64) % WORD_BITS)
+
+fn word_of(slot: i64) -> i64
+    slot / (WORD_BITS as i64)
+
+fn free_error(e: ObjectError) -> SlabFreeError
+    match e
+        ObjectError.NotAnObject => SlabFreeError.NotAnObject
+        ObjectError.NotLive => SlabFreeError.NotLive
+
+impl SlabHeap
+    # Set the heap up over `window`, nothing committed, its slabs' pages
+    # from `pages`.
+    pub fn init(
+        self: @&SlabHeap, window: SlabWindow, pages: SlabPages, irq: LockIrq
+    ) -> Result<(), SlabInitError>
+        if window.base % SLAB_BYTES != 0
+            return Err(SlabInitError.BadBase)
+        if not (1 <= window.cpus <= SLAB_MAX_CPUS)
+            return Err(SlabInitError.BadCpuCount)
+        if window.span == 0 or window.span % SLAB_BYTES != 0 or window.span > SLAB_CPU_SPAN
+            return Err(SlabInitError.BadSpan)
+        if ADDRESS_TOP - window.base < (window.cpus as u64) * window.span
+            return Err(SlabInitError.BadBase)
+        let irqsave: bool = match irq
+            LockIrq.SaveAndClear => true
+            LockIrq.LeaveAlone => false
+        self.window = window
+        self.slots_per_cpu = (window.span / SLAB_BYTES) as i64
+        self.pages = pages
+        atomic_store(@self.committed, 0)
+        self.returning.lock = spin_new()
+        spin_set_irqsave(@self.returning.lock, irqsave)
+        self.returning.slabs = SlabRing.new()
+        for k in 0..SLAB_CLASSES
+            self.depots[k].lock = spin_new()
+            spin_set_irqsave(@self.depots[k].lock, irqsave)
+            self.depots[k].slabs = SlabRing.new()
+        for c in 0..SLAB_MAX_CPUS
+            for k in 0..SLAB_CLASSES
+                self.percpu[c].classes[k].partial = SlabRing.new()
+                self.percpu[c].classes[k].full = SlabRing.new()
+                self.percpu[c].classes[k].empty = SlabRing.new()
+                atomic_store(@self.percpu[c].classes[k].remote_hint, 0)
+            self.percpu[c].slot_lock = spin_new()
+            spin_set_irqsave(@self.percpu[c].slot_lock, irqsave)
+            for w in 0..SLOT_WORDS
+                atomic_store(@self.percpu[c].slots[w], 0)
+            self.percpu[c].slot_hint = 0
+        Ok(())
+
+    # Slabs committed now, wherever they are, returning ones included.
+    pub fn slabs_committed(self: @SlabHeap) -> i64
+        atomic_load(@self.committed)
+
+    # Slabs waiting for return_pages.
+    pub fn slabs_returning(self: @&SlabHeap) -> i64
+        let g: SpinGuard = spin_lock(@self.returning.lock)
+        let n: i64 = self.returning.slabs.count
+        spin_unlock(@self.returning.lock, g)
+        n
+
+    # Slabs in the depot of `size`'s class; None past SLAB_MAX_OBJECT.
+    pub fn depot_slabs(self: @&SlabHeap, size: u64) -> Option<i64>
+        let k: i64 = slab_class_of(size)?
+        let g: SpinGuard = spin_lock(@self.depots[k].lock)
+        let n: i64 = self.depots[k].slabs.count
+        spin_unlock(@self.depots[k].lock, g)
+        Some(n)
+
+    fn has_cpu(self: @SlabHeap, cpu: i32) -> bool
+        0 <= cpu < self.window.cpus
+
+    # ------------------------------------------------------------------------
+    # Slots and pages
+    # ------------------------------------------------------------------------
+
+    # A free slot of `cpu`'s sub-window, reserved; None when it is full.
+    # A scan: a word with every slot taken is skipped whole.
+    fn slot_take(self: @&SlabHeap, cpu: i32) -> Option<i64>
+        let g: SpinGuard = spin_lock(@self.percpu[cpu].slot_lock)
+        var found: Option<i64> = None
+        var slot: i64 = self.percpu[cpu].slot_hint
+        while slot < self.slots_per_cpu
+            let taken: u64 = atomic_load(@self.percpu[cpu].slots[word_of(slot)])
+            if taken == ALL_BITS
+                slot = (word_of(slot) + 1) * (WORD_BITS as i64)
+            else if (taken & bit_of(slot)) == 0
+                atomic_fetch_or(@self.percpu[cpu].slots[word_of(slot)], bit_of(slot))
+                found = Some(slot)
+                break
+            else
+                slot += 1
+        self.percpu[cpu].slot_hint = slot
+        spin_unlock(@self.percpu[cpu].slot_lock, g)
+        found
+
+    fn slot_give(self: @&SlabHeap, cpu: i32, slot: i64)
+        let g: SpinGuard = spin_lock(@self.percpu[cpu].slot_lock)
+        atomic_fetch_and(@self.percpu[cpu].slots[word_of(slot)], ALL_BITS ^ bit_of(slot))
+        if slot < self.percpu[cpu].slot_hint
+            self.percpu[cpu].slot_hint = slot
+        spin_unlock(@self.percpu[cpu].slot_lock, g)
+
+    # A new slab of class `k`, owned by `cpu`, on no list: a returning one
+    # if there is one, else fresh pages in `cpu`'s sub-window.
+    fn slab_new(self: @&SlabHeap, cpu: i32, k: i64) -> Result<Slab, SlabAllocError>
+        let g: SpinGuard = spin_lock(@self.returning.lock)
+        let reused: Option<Slab> = self.returning.slabs.first()
+        match reused
+            Some(s) => self.returning.slabs.unlink(s)
+            None => pass
+        spin_unlock(@self.returning.lock, g)
+        match reused
+            Some(s) =>
+                s.format(k, cpu)
+                return Ok(s)
+            None => pass
+        let slot: i64 = match self.slot_take(cpu)
+            Some(s) => s
+            None => return Err(SlabAllocError.WindowFull)
+        let w: SlabWindow = self.window
+        let at: u64 = w.base + (cpu as u64) * w.span + (slot as u64) * SLAB_BYTES
+        let commit: fn(u64, u64) -> bool = self.pages.commit
+        if not commit(at, at + SLAB_BYTES)
+            self.slot_give(cpu, slot)
+            return Err(SlabAllocError.NoPages)
+        let s: Slab = Slab { at: at }
+        s.format(k, cpu)
+        atomic_fetch_add(@self.committed, 1)
+        Ok(s)
+
+    # Give a slab on no list, with no live object, back to the pages, then
+    # its slot to the CPU whose sub-window holds it.
+    fn slab_release(self: @&SlabHeap, s: Slab)
+        s.unformat()
+        let release: fn(u64, u64) = self.pages.release
+        release(s.at, s.at + SLAB_BYTES)
+        let offset: u64 = s.at - self.window.base
+        let origin: i32 = (offset / self.window.span) as i32
+        self.slot_give(origin, ((offset % self.window.span) / SLAB_BYTES) as i64)
+        atomic_fetch_sub(@self.committed, 1)
+
+    # Put `s`, on no list, with no live object, on the returning list.
+    fn retire(self: @&SlabHeap, s: Slab)
+        let g: SpinGuard = spin_lock(@self.returning.lock)
+        s.give_up()
+        self.returning.slabs.push(s, SlabList.Returning)
+        spin_unlock(@self.returning.lock, g)
+
+    fn retire_all(self: @&SlabHeap, ring: @&SlabRing)
+        loop
+            let s: Slab = match ring.first()
+                Some(x) => x
+                None => break
+            ring.unlink(s)
+            self.retire(s)
+
+    # Give every returning slab's pages back; the count. The pages' release
+    # takes their translations out of every CPU's TLB, so only a CPU that
+    # may send that shootdown calls this: in the kernel, the BSP.
+    pub fn return_pages(self: @&SlabHeap) -> i64
+        let g: SpinGuard = spin_lock(@self.returning.lock)
+        var out: SlabRing = self.returning.slabs
+        self.returning.slabs = SlabRing.new()
+        spin_unlock(@self.returning.lock, g)
+        let released: i64 = out.count
+        loop
+            let s: Slab = match out.first()
+                Some(x) => x
+                None => break
+            out.unlink(s)
+            self.slab_release(s)
+        released
+
+    # ------------------------------------------------------------------------
+    # The depot
+    # ------------------------------------------------------------------------
+
+    fn depot_give(self: @&SlabHeap, s: Slab)
+        let k: i64 = s.class()
+        let g: SpinGuard = spin_lock(@self.depots[k].lock)
+        s.give_up()
+        self.depots[k].slabs.push(s, SlabList.Depot)
+        spin_unlock(@self.depots[k].lock, g)
+
+    # A slab from the depot of class `k`, owned by `cpu` now, on no list.
+    fn depot_take(self: @&SlabHeap, cpu: i32, k: i64) -> Option<Slab>
+        let g: SpinGuard = spin_lock(@self.depots[k].lock)
+        let got: Option<Slab> = self.depots[k].slabs.first()
+        match got
+            Some(s) =>
+                self.depots[k].slabs.unlink(s)
+                s.give_to(cpu)
+            None => pass
+        spin_unlock(@self.depots[k].lock, g)
+        got
+
+    # ------------------------------------------------------------------------
+    # Allocation
+    # ------------------------------------------------------------------------
+
+    # `size` bytes, 16-byte aligned, for `cpu`, from its own slabs. Freed
+    # with free, from any CPU.
+    pub fn alloc(self: @&SlabHeap, cpu: i32, size: u64) -> Result<*u8, SlabAllocError>
+        if not self.has_cpu(cpu)
+            return Err(SlabAllocError.NoSuchCpu)
+        let k: i64 = match slab_class_of(size)
+            Some(c) => c
+            None => return Err(SlabAllocError.TooBig)
+        match self.percpu[cpu].classes[k].partial.first()
+            Some(s) =>
+                match s.take()
+                    Some(obj) => return Ok(obj as *u8)
+                    None => pass
+            None => pass
+        let obj: u64 = self.alloc_slow(cpu, k)?
+        Ok(obj as *u8)
+
+    # Make `s`, on no list, the current slab and take from it.
+    fn take_from(self: @&SlabHeap, cpu: i32, k: i64, s: Slab) -> Option<u64>
+        self.percpu[cpu].classes[k].partial.push(s, SlabList.Partial)
+        s.take()
+
+    fn alloc_slow(self: @&SlabHeap, cpu: i32, k: i64) -> Result<u64, SlabAllocError>
+        # The partial slabs, each with what other CPUs freed into it; one
+        # with nothing goes on the full list.
+        loop
+            let s: Slab = match self.percpu[cpu].classes[k].partial.first()
+                Some(x) => x
+                None => break
+            s.collect()
+            match s.take()
+                Some(obj) => return Ok(obj)
+                None =>
+                    let c: @&ClassCache = @&self.percpu[cpu].classes[k]
+                    c.partial.move_to(s, @&c.full, SlabList.Full)
+        match self.percpu[cpu].classes[k].empty.first()
+            Some(s) =>
+                self.percpu[cpu].classes[k].empty.unlink(s)
+                match self.take_from(cpu, k, s)
+                    Some(obj) => return Ok(obj)
+                    None => unreachable("an empty slab has every object free")
+            None => pass
+        if atomic_xchg(@self.percpu[cpu].classes[k].remote_hint, 0) != 0
+            match self.collect_full(cpu, k)
+                Some(obj) => return Ok(obj)
+                None => pass
+        loop
+            let s: Slab = match self.depot_take(cpu, k)
+                Some(x) => x
+                None => break
+            s.collect()
+            match self.take_from(cpu, k, s)
+                Some(obj) => return Ok(obj)
+                None =>
+                    let c: @&ClassCache = @&self.percpu[cpu].classes[k]
+                    c.partial.move_to(s, @&c.full, SlabList.Full)
+        let fresh: Slab = self.slab_new(cpu, k)?
+        match self.take_from(cpu, k, fresh)
+            Some(obj) => Ok(obj)
+            None => unreachable("a new slab has every object free")
+
+    # Every full slab of `cpu`'s class `k` that a remote free reached
+    # becomes partial; an object from the current slab, if it has one.
+    fn collect_full(self: @&SlabHeap, cpu: i32, k: i64) -> Option<u64>
+        let c: @&ClassCache = @&self.percpu[cpu].classes[k]
+        var at: u64 = c.full.head
+        while at != 0
+            let s: Slab = Slab { at: at }
+            at = s.next()
+            if s.has_remote()
+                s.collect()
+                c.full.move_to(s, @&c.partial, SlabList.Partial)
+        match c.partial.first()
+            Some(s) => s.take()
+            None => None
+
+    # ------------------------------------------------------------------------
+    # Deallocation
+    # ------------------------------------------------------------------------
+
+    # The slab holding `addr`, if one is committed there.
+    fn slab_holding(self: @SlabHeap, addr: u64) -> Result<Slab, SlabFreeError>
+        let w: SlabWindow = self.window
+        if not (w.base <= addr < w.base + (w.cpus as u64) * w.span)
+            return Err(SlabFreeError.OutOfWindow)
+        let offset: u64 = addr - w.base
+        let origin: i64 = (offset / w.span) as i64
+        let slot: i64 = ((offset % w.span) / SLAB_BYTES) as i64
+        if (atomic_load(@self.percpu[origin].slots[word_of(slot)]) & bit_of(slot)) == 0
+            return Err(SlabFreeError.NoSlab)
+        let s: Slab = Slab.holding(addr)
+        if not s.is_formatted()
+            return Err(SlabFreeError.NoSlab)
+        Ok(s)
+
+    # Give back an object alloc returned, from `cpu`, whichever CPU took
+    # it. Nothing changes on an error. Refusing a stale pointer is best
+    # effort: one into a slab that return_pages is giving back at that
+    # moment may read the slab's head after its pages have gone.
+    pub fn free(self: @&SlabHeap, cpu: i32, ptr: *u8) -> Result<(), SlabFreeError>
+        if not self.has_cpu(cpu)
+            return Err(SlabFreeError.NoSuchCpu)
+        let addr: u64 = ptr as u64
+        let s: Slab = self.slab_holding(addr)?
+        let index: i64 = match s.index_of(addr)
+            Ok(i) => i
+            Err(e) => return Err(free_error(e))
+        if s.is_owned_by(cpu)
+            return self.free_local(cpu, s, addr, index)
+        self.free_remote(s, addr, index)
+
+    fn free_local(
+        self: @&SlabHeap, cpu: i32, s: Slab, addr: u64, index: i64
+    ) -> Result<(), SlabFreeError>
+        match s.free_local(addr, index)
+            Ok(_) => pass
+            Err(e) => return Err(free_error(e))
+        let c: @&ClassCache = @&self.percpu[cpu].classes[s.class()]
+        match s.list()
+            SlabList.Full => c.full.move_to(s, @&c.partial, SlabList.Partial)
+            SlabList.Partial => pass
+            SlabList.Empty => unreachable("an empty slab has no live object")
+            SlabList.Depot => unreachable("the owner's slab is not in the depot")
+            SlabList.Returning => unreachable("a returning slab has no owner")
+        if s.live() == 0
+            c.partial.move_to(s, @&c.empty, SlabList.Empty)
+            if c.empty.count > SLAB_EMPTY_KEEP
+                match c.empty.last()
+                    Some(oldest) =>
+                        c.empty.unlink(oldest)
+                        self.retire(oldest)
+                    None => unreachable("a list past its keep has a last slab")
+        else if c.partial.count > SLAB_PARTIAL_KEEP
+            match c.partial.last()
+                Some(oldest) =>
+                    c.partial.unlink(oldest)
+                    self.depot_give(oldest)
+                None => unreachable("a list past its keep has a last slab")
+        Ok(())
+
+    fn free_remote(self: @&SlabHeap, s: Slab, addr: u64, index: i64) -> Result<(), SlabFreeError>
+        match s.claim_remote(index)
+            Ok(_) => pass
+            Err(e) => return Err(free_error(e))
+        # Read before the push: once it is on the list, the owner may
+        # collect the object and retire the slab.
+        let owner: Option<i32> = s.owner()
+        let k: i64 = s.class()
+        let first: bool = s.push_remote(addr)
+        match owner
+            Some(o) =>
+                if first and self.has_cpu(o)
+                    atomic_fetch_add(@self.percpu[o].classes[k].remote_hint, 1)
+            None => pass
+        Ok(())
+
+    # ------------------------------------------------------------------------
+    # Reclaim
+    # ------------------------------------------------------------------------
+
+    # Put every slab of `cpu`'s, and of every depot, whose objects are all
+    # free, other CPUs' frees included, on the returning list; the count.
+    # `cpu` calls it, as it would alloc. return_pages gives their pages back.
+    pub fn reclaim(self: @&SlabHeap, cpu: i32) -> Result<i64, SlabReclaimError>
+        if not self.has_cpu(cpu)
+            return Err(SlabReclaimError.NoSuchCpu)
+        var retired: i64 = 0
+        for k in 0..SLAB_CLASSES
+            var out: SlabRing = SlabRing.new()
+            let c: @&ClassCache = @&self.percpu[cpu].classes[k]
+            c.partial.take_all_free(@&out)
+            c.full.take_all_free(@&out)
+            c.empty.take_all_free(@&out)
+            let g: SpinGuard = spin_lock(@self.depots[k].lock)
+            self.depots[k].slabs.take_all_free(@&out)
+            spin_unlock(@self.depots[k].lock, g)
+            retired += out.count
+            self.retire_all(@&out)
+        Ok(retired)

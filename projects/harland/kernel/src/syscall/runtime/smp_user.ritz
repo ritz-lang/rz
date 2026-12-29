@@ -76,7 +76,9 @@
 #     blob's refcount is what it was before the spawn. Open and Exit still
 #     forward. The Lstats run before the Open, so they walk /tmp unindexed:
 #     a lookup there keeps no index from the AP, and nothing used the heap
-#     from the AP (heap_foreign_uses).
+#     from the AP (heap_foreign_uses). Then it reads, fstats and writes
+#     /dev/null through a read-only fd and writes it through a write-only
+#     one: Read's, Fstat's and Write's forwarded counts do not move either.
 #   [smp-user] pool fs OK: cpu K lstat forwarded 2 of 8, read forwarded 1
 #   of 5, fstat forwarded 1 of 5, close forwarded 0
 #     the stub's MODE_POOL_READ and MODE_POOL_WRITE. The kernel plants
@@ -905,29 +907,39 @@ fn fs_file_refs() -> i32
 fn fs_forwarded(call: Syscall) -> Option<u64>
     syscall_file(call, "forwarded")
 
+# The forwarded counts of the calls the fs test makes from its AP.
+struct FsForwards
+    close: u64
+    lstat: u64
+    read: u64
+    fstat: u64
+    write: u64
+
+fn fs_forwards() -> Option<FsForwards>
+    let close: u64 = fs_forwarded(Syscall.Close)?
+    let lstat: u64 = fs_forwarded(Syscall.Lstat)?
+    let read: u64 = fs_forwarded(Syscall.Read)?
+    let fstat: u64 = fs_forwarded(Syscall.Fstat)?
+    let write: u64 = fs_forwarded(Syscall.Write)?
+    Some(FsForwards { close: close, lstat: lstat, read: read, fstat: fstat, write: write })
+
 fn spawn_fs(cpu: i32) -> u64
-    match process_spawn_image_ns(stub(), MODE_FS, 0, cpu, CAP_RIGHT_READ)
+    match process_spawn_image_ns(stub(), MODE_FS, 0, cpu, CAP_RIGHT_READ | CAP_RIGHT_WRITE)
         Ok(p) => p
         Err(_) => 0
 
 # An AP's four cache-hit Lstats, four Reads of an open file and its Close
 # forward nothing, and the close's hold is released by the process's next
-# forwarded call.
+# forwarded call. Nor do its Reads, Fstat and Writes of /dev/null.
 fn fs_local(ap: i32) -> bool
     if not plant_fs_file() or not plant_tmp_pads()
         return fail("the fs-test files were not planted")
     defer remove_tmp_pads()
     let foreign_before: u64 = heap_foreign_uses()
     let refs_before: i32 = fs_file_refs()
-    let close_before: u64 = match fs_forwarded(Syscall.Close)
-        Some(n) => n
-        None => return fail("Close's forwarded count did not read")
-    let lstat_before: u64 = match fs_forwarded(Syscall.Lstat)
-        Some(n) => n
-        None => return fail("Lstat's forwarded count did not read")
-    let read_before: u64 = match fs_forwarded(Syscall.Read)
-        Some(n) => n
-        None => return fail("Read's forwarded count did not read")
+    let before: FsForwards = match fs_forwards()
+        Some(f) => f
+        None => return fail("a forwarded count did not read before the spawn")
     # Last before the spawn: a BSP lookup in /tmp builds the index again.
     drop_tmp_index()
     sched_start(proc_current_slot())
@@ -936,22 +948,20 @@ fn fs_local(ap: i32) -> bool
     if pid != 0
         status = process_wait(pid as i32)
     sched_stop()
-    let lstat_after: u64 = match fs_forwarded(Syscall.Lstat)
-        Some(n) => n
-        None => return fail("Lstat's forwarded count did not read")
-    let read_after: u64 = match fs_forwarded(Syscall.Read)
-        Some(n) => n
-        None => return fail("Read's forwarded count did not read")
+    let after: FsForwards = match fs_forwards()
+        Some(f) => f
+        None => return fail("a forwarded count did not read after the spawn")
     if pid == 0 or status != 0
-        return fail("the fs-test process did not read the planted file")
-    if lstat_after != lstat_before
+        return fail("the fs-test process failed a call: the planted file or /dev/null")
+    if after.lstat != before.lstat
         return fail("an AP cache-hit Lstat was forwarded")
-    if read_after != read_before
-        return fail("an AP Read of an open file was forwarded")
-    let close_after: u64 = match fs_forwarded(Syscall.Close)
-        Some(n) => n
-        None => return fail("Close's forwarded count did not read")
-    if close_after != close_before
+    if after.read != before.read
+        return fail("an AP Read of an open file or of /dev/null was forwarded")
+    if after.fstat != before.fstat
+        return fail("an AP Fstat of /dev/null was forwarded")
+    if after.write != before.write
+        return fail("an AP Write to /dev/null was forwarded")
+    if after.close != before.close
         return fail("an AP Close of a read-only file was forwarded")
     if fs_holds_seen != refs_before
         return fail("an AP Close's hold was not released before its next forwarded call")
