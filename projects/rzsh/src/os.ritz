@@ -14,7 +14,7 @@ import ritzlib.sys {
     # Harland-specific (only used when target_os=harland)
     sys_readdir, sys_wait,
     sys_tty_setfg, TTY_FG_CHILDREN,
-    sys_close,
+    sys_close, Stat,
 }
 
 import ritzlib.term { Errno }
@@ -37,7 +37,7 @@ import ritzlib.os.env { env_get, env_iter }
 import ritzlib.string
 import ritzlib.strview { StrView }
 import ritzlib.fd { Fd, fd_adopt, fd_borrow, fd_open, fd_stdin, fd_stdout }
-import ritzlib.fd { O_WRONLY, O_CREAT, O_TRUNC, O_APPEND }
+import ritzlib.fd { O_WRONLY, O_CREAT, O_APPEND }
 import ritzlib.cap { CapHandle, CAP_TYPE_CHANNEL, CAP_TYPE_DISPLAY, SPAWN_SEEDS_MAX, seeded_handle }
 import ritzlib.command { Command, command }
 
@@ -532,16 +532,35 @@ pub fn os_close(fd: i32)
     var f: Fd = fd_adopt(fd)
     let _ = f.close()
 
+# The fd `>` or `>>` writes `path` through, on both targets. Emptied after
+# the open, not with O_TRUNC: an O_TRUNC open on Harland replaces the file
+# only at its last close, and `>` is watched as it grows. Only a regular
+# file is emptied: a device such as /dev/null, a pipe or a terminal has no
+# length to cut. None when the open, the fstat or the emptying fails.
+fn open_redirect_target(path: StrView, append: bool) -> Option<i32>
+    let flags: i32 = if append then O_WRONLY | O_CREAT | O_APPEND else O_WRONLY | O_CREAT
+    var file: Fd = match fd_open(path, flags, 420)
+        Ok(fd) => fd
+        Err(_) => return None
+    if not append
+        match empty_if_regular(@file)
+            Ok(_) => pass
+            Err(_) =>
+                file.close_quiet()
+                return None
+    Some(file.raw())
+
+fn empty_if_regular(file: @Fd) -> Result<(), Errno>
+    let st: Stat = file.stat()?
+    if st.is_file()
+        file.truncate(0)?
+    Ok(())
+
 # A relative path resolves against the cwd; both platforms' fd_open differ
 # only in how they name the path to the kernel.
 [[target_os = "linux"]]
 pub fn os_open_write(path: StrView, append: bool) -> Option<i32>
-    var flags: i32 = O_WRONLY | O_CREAT | O_TRUNC
-    if append
-        flags = O_WRONLY | O_CREAT | O_APPEND
-    match fd_open(path, flags, 420)
-        Ok(fd) => Some(fd.raw())
-        Err(_) => None
+    open_redirect_target(path, append)
 
 [[target_os = "linux"]]
 pub fn os_open_read(path: StrView) -> Option<i32>
@@ -576,19 +595,7 @@ pub fn os_open_write(path: StrView, append: bool) -> Option<i32>
     var absolute: String = match path_absolute(path)
         Ok(resolved) => resolved
         Err(_) => return None
-    # Emptied after the open, not with O_TRUNC: an O_TRUNC open on Harland
-    # replaces the file only at its last close, and `>` is watched as it grows.
-    let flags: i32 = if append then O_WRONLY | O_CREAT | O_APPEND else O_WRONLY | O_CREAT
-    var file: Fd = match fd_open(absolute.as_view(), flags, 420)
-        Ok(fd) => fd
-        Err(_) => return None
-    if not append
-        match file.truncate(0)
-            Ok(_) => pass
-            Err(_) =>
-                file.close_quiet()
-                return None
-    Some(file.raw())
+    open_redirect_target(absolute.as_view(), append)
 
 [[target_os = "harland"]]
 pub fn os_open_read(path: StrView) -> Option<i32>
