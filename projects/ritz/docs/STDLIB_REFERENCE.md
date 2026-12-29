@@ -828,11 +828,13 @@ block it handed out is live, because the header points at it.
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `allocator_of` | `fn(p: *u8) -> *Allocator` | `p`'s owner; null for the global heap and for null |
+| `global_allocator_clear` | `fn()` | Stop serving `malloc` from the global allocator: the bins serve it again. Its blocks still go back to it when freed |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `a.malloc(size)` | `fn(size: i64) -> *u8` | `size` bytes owned by `a` (null `a`: `malloc`) |
 | `a.calloc(count, size)` | `fn(count: i64, size: i64) -> *u8` | `count * size` zeroed bytes owned by `a`; null on overflow or a negative (null `a`: `calloc`) |
+| `a.make_global()` | `fn()` | Serve every `malloc` (`calloc`, `realloc`, `heap e`) from `a`, replacing any global allocator before; its blocks name `a`, so `free` routes them back. A block the bins gave out earlier still goes back to the bins: install before anything allocates, and before a second thread of control can call `malloc`. A kernel whose CPUs share `malloc` installs its own heap here. A refusal calls the out-of-memory hook. With none installed, `malloc` costs what it did |
 | `src.allocator()` | `fn() -> Allocator` | Each block its own whole-page mapping from `src`, unmapped there |
 | `h.init(src)` | `fn(src: PageSource)` | Fill `h` as a size-class heap whose slabs and large blocks map from `src` |
 | `h.allocator()` | `fn() -> Allocator` | Small blocks from `h`'s 64 KiB slabs, freed into its bins; over 2 KiB, its own mapping |

@@ -1,0 +1,209 @@
+# The global allocator: an Allocator made global serves every malloc
+#
+# A kernel whose CPUs share malloc makes its own (locked or per-CPU) heap
+# global, so ritzlib's bins, which belong to one thread of control, are never
+# touched. Every block malloc hands out then names that Allocator as its
+# owner, and free and realloc already route an owned block back to it. A
+# block malloc gave out before the install stays on the bins and goes back
+# there. These tests share one process, so each one clears the global
+# allocator before it returns.
+
+import ritzlib.bump
+import ritzlib.memory
+import ritzlib.option
+import ritzlib.gvec
+
+# An arena behind a counting Allocator, its blocks left full of 0xAA as
+# reused memory is. ctx points at one of these.
+struct CountingArena
+    arena: BumpArena
+    allocs: i64
+    frees: i64
+    live_bytes: i64
+
+const DIRTY: u8 = 0xAA
+
+fn counting_alloc(ctx: *u8, len: i64) -> *u8
+    let c: *CountingArena = ctx as *CountingArena
+    match arena_slice<u8>(@&c.arena, len)
+        Some(block) =>
+            block.fill(DIRTY)
+            c.allocs += 1
+            c.live_bytes += len
+            block.ptr
+        None => null
+
+fn counting_free(ctx: *u8, p: *u8, len: i64) -> i32
+    let c: *CountingArena = ctx as *CountingArena
+    c.frees += 1
+    c.live_bytes -= len
+    0
+
+# The allocator and its arena stay put while any block of theirs is live:
+# a block's header points at its Allocator.
+var g_counting: CountingArena
+var g_counting_alloc: Allocator
+
+const ARENA_BYTES: i64 = 1048576
+
+# g_counting_alloc over a fresh arena, made global. Fails the calling test when the
+# arena doesn't map.
+[[test_helper]]
+fn install_counting() -> *Allocator
+    match arena_new(ARENA_BYTES)
+        Some(a) => g_counting.arena = a
+        None => assert false, "the arena maps"
+    g_counting.allocs = 0
+    g_counting.frees = 0
+    g_counting.live_bytes = 0
+    g_counting_alloc = Allocator {
+        ctx: @g_counting as *u8, alloc: counting_alloc, free: counting_free
+    }
+    g_counting_alloc.make_global()
+    @g_counting_alloc
+
+fn uninstall_counting()
+    global_allocator_clear()
+    g_counting.arena.destroy()
+
+[[test]]
+fn test_global_allocator_serves_malloc() -> i32
+    let a: *Allocator = install_counting()
+    let mallocs: u64 = malloc_count()
+    let p: *u8 = malloc(40)
+    assert p != null, "the global allocator has room"
+    assert allocator_of(p) == a, "the block names the global allocator"
+    assert g_counting.allocs == 1, "one block from the allocator"
+    assert malloc_count() == mallocs, "an Allocator's blocks are not the bins'"
+    free(p)
+    assert g_counting.frees == 1, "free gives it back to the allocator"
+    assert g_counting.live_bytes == 0, "all of it"
+    uninstall_counting()
+    0
+
+[[test]]
+fn test_global_allocator_serves_large_blocks_and_realloc() -> i32
+    let a: *Allocator = install_counting()
+    let p: *u8 = malloc(16)
+    for i in 0..16
+        *(p + i) = i as u8
+    # Past the bins' largest class: still the global allocator's.
+    let q: *u8 = realloc(p, 8192)
+    assert q != null, "the grown block"
+    assert allocator_of(q) == a, "a large block names the global allocator too"
+    for i in 0..16
+        assert *(q + i) == i as u8, "realloc kept the bytes"
+    assert g_counting.frees == 1, "the old block went back to the allocator"
+    free(q)
+    assert g_counting.allocs == g_counting.frees, "nothing left live"
+    uninstall_counting()
+    0
+
+[[test]]
+fn test_global_allocator_calloc_zeroes_every_size() -> i32
+    install_counting()
+    # One block a bin would have served, one the page source would have.
+    let small: *u8 = calloc(4, 8)
+    let large: *u8 = calloc(1024, 8)
+    assert small != null and large != null, "both blocks"
+    for i in 0..32
+        assert *(small + i) == 0, "the small block is zeroed"
+    for i in 0..8192
+        assert *(large + i) == 0, "the large block is zeroed"
+    free(small)
+    free(large)
+    uninstall_counting()
+    0
+
+# A plain Vec, dropped before the helper returns, so before its arena goes.
+[[test_helper]]
+fn grow_a_plain_vec(a: *Allocator)
+    var v: Vec<i64> = vec_new<i64>()
+    for i in 0..100
+        assert v.push(i), "push"
+    assert allocator_of(v.data as *u8) == a, "a plain Vec grows in the global allocator"
+
+[[test]]
+fn test_global_allocator_backs_vec_and_heap() -> i32
+    let a: *Allocator = install_counting()
+    grow_a_plain_vec(a)
+    assert g_counting.allocs == g_counting.frees, "the Vec's blocks all went back"
+    let boxed: *i64 = heap 7
+    assert allocator_of(boxed as *u8) == a, "`heap e` does too"
+    free(boxed as *u8)
+    uninstall_counting()
+    0
+
+[[test]]
+fn test_block_from_before_the_install_goes_back_to_the_bins() -> i32
+    let before: *u8 = malloc(24)
+    let frees: u64 = free_count()
+    install_counting()
+    assert allocator_of(before) == null, "a bins block names no allocator"
+    free(before)
+    assert free_count() == frees + 1, "it went back to the bins"
+    assert g_counting.frees == 0, "the global allocator never saw it"
+    uninstall_counting()
+    0
+
+[[test]]
+fn test_cleared_global_allocator_leaves_malloc_on_the_bins() -> i32
+    install_counting()
+    let routed: *u8 = malloc(24)
+    global_allocator_clear()
+    let mallocs: u64 = malloc_count()
+    let p: *u8 = malloc(24)
+    assert allocator_of(p) == null, "after the clear, the bins again"
+    assert malloc_count() == mallocs + 1, "counted as the bins' block"
+    free(p)
+    # A block from while it was installed still goes back to it.
+    free(routed)
+    assert g_counting.frees == 1, "the routed block went back to its allocator"
+    g_counting.arena.destroy()
+    0
+
+[[test]]
+fn test_make_global_replaces_the_one_before() -> i32
+    install_counting()
+    var second: CountingArena
+    match arena_new(ARENA_BYTES)
+        Some(a) => second.arena = a
+        None => assert false, "the second arena maps"
+    second.allocs = 0
+    second.frees = 0
+    second.live_bytes = 0
+    var b: Allocator = Allocator { ctx: @second as *u8, alloc: counting_alloc, free: counting_free }
+    b.make_global()
+    let p: *u8 = malloc(8)
+    assert allocator_of(p) == @b, "the later install wins"
+    assert g_counting.allocs == 0, "the first saw nothing"
+    free(p)
+    global_allocator_clear()
+    second.arena.destroy()
+    g_counting.arena.destroy()
+    0
+
+# A global allocator with no memory, and the size the out-of-memory hook saw.
+fn none_alloc(ctx: *u8, len: i64) -> *u8
+    null
+
+fn none_free(ctx: *u8, p: *u8, len: i64) -> i32
+    0
+
+var g_refused_size: i64 = 0
+
+fn note_refused(size: i64)
+    g_refused_size = size
+
+[[test]]
+fn test_a_refusing_global_allocator_calls_the_out_of_memory_hook() -> i32
+    var empty: Allocator = Allocator { ctx: null, alloc: none_alloc, free: none_free }
+    empty.make_global()
+    out_of_memory_hook_set(note_refused)
+    g_refused_size = 0
+    let p: *u8 = malloc(48)
+    out_of_memory_hook_clear()
+    global_allocator_clear()
+    assert p == null, "nothing to hand out"
+    assert g_refused_size == 48, "the hook saw the request"
+    0
