@@ -105,6 +105,8 @@ pub fn klog_hex_prefix(n: u64) -> i32
 # so a test can see that a process's FsProc, path copies and write buffers
 # all go back.
 HEAP_STUB = """\
+import mm.heap_use { HeapUse }
+
 var g_arena: [16777216]u8
 var g_top: u64 = 0
 var g_live: i64 = 0
@@ -130,6 +132,12 @@ pub fn kalloc(size: u64) -> *u8
 pub fn kfree(ptr: *u8) -> i32
     g_live = g_live - 1
     0
+
+pub fn kalloc_for(size: u64, use: HeapUse) -> *u8
+    kalloc(size)
+
+pub fn kfree_for(ptr: *u8, size: u64, use: HeapUse) -> bool
+    kfree(ptr) == 0
 
 pub fn heap_live() -> i64
     g_live
@@ -740,8 +748,30 @@ pub fn kfs_gate_park() -> bool
     false
 """
 
+
+
+def _enum_text(rel, name):
+    """`pub enum <name>` and its variants, as the kernel module declares it."""
+    lines = (KERNEL_SRC / rel).read_text().splitlines()
+    start = lines.index(f"pub enum {name}")
+    end = start + 1
+    while end < len(lines) and lines[end].startswith("    "):
+        end += 1
+    return "\n".join(lines[start:end]) + "\n"
+
+
+# fs/syscall.ritz classes fds and notes the Open branch it takes; the real
+# module keeps them per CPU and per process slot (proc.table), which these
+# programs don't link. The enums are the kernel's own, so they can't drift.
+FWD_KINDS_STUB = (_enum_text("proc/fwd_kinds.ritz", "FdClass") + "\n"
+                  + _enum_text("proc/fwd_kinds.ritz", "OpenBranch") + """
+pub fn fwd_open_branch_current(branch: OpenBranch)
+    pass
+""")
+
 STUBS = {
     "serial.ritz": SERIAL_STUB,
+    "proc/fwd_kinds.ritz": FWD_KINDS_STUB,
     "cap/namespace.ritz": CAP_NAMESPACE_STUB,
     "fs/links.ritz": LINKS_STUB,
     "klog.ritz": KLOG_STUB,
@@ -759,7 +789,7 @@ STUBS = {
     "fs/pool_list.ritz": POOL_LIST_STUB,
     "fs/pool_glue.ritz": POOL_GLUE_STUB,
 }
-REAL = ["cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/file_op.ritz", "fs/held_file.ritz", "fs/op_table.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
+REAL = ["mm/heap_use.ritz", "cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/file_op.ritz", "fs/held_file.ritz", "fs/op_table.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
 
 
 def _compile(compiler, tmp_path, path, name, extra=()):
@@ -797,7 +827,7 @@ def _run(compiler, tmp_path, src, modules):
     return subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
 
 
-FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "goliath/blob_id.ritz", "goliath/blob_store.ritz",
+FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "mm/heap_use.ritz", "proc/fwd_kinds.ritz", "goliath/blob_id.ritz", "goliath/blob_store.ritz",
               "goliath/error.ritz", "goliath/namespace.ritz", "fs/kfs.ritz", "fs/links.ritz", "fs/dirent.ritz", "fs/fd.ritz",
               "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz",
               "fs/open_plan.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/parked.ritz",

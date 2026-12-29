@@ -119,6 +119,8 @@ pub fn cpu_index() -> i32
 # A 32 MB bump arena (frees are dropped): each write stores a copy of every
 # directory on its path.
 HEAP_STUB = """\
+import mm.heap_use { HeapUse }
+
 var g_arena: [33554432]u8
 var g_top: u64 = 0
 
@@ -132,6 +134,12 @@ pub fn kalloc(size: u64) -> *u8
 
 pub fn kfree(ptr: *u8) -> i32
     0
+
+pub fn kalloc_for(size: u64, use: HeapUse) -> *u8
+    kalloc(size)
+
+pub fn kfree_for(ptr: *u8, size: u64, use: HeapUse) -> bool
+    kfree(ptr) == 0
 
 pub fn heap_get_free() -> u64
     33554432 - g_top
@@ -272,7 +280,7 @@ STUBS = {
     "arch/x86_64/tsc.ritz": TSC_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "arch/x86_64/kernel_vectors.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/path_stats.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/storage_setup.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/system_sets.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/sealed_pool.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz"]
+REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "arch/x86_64/kernel_vectors.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/path_stats.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/storage_setup.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/system_sets.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/sealed_pool.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz", "mm/heap_use.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`
