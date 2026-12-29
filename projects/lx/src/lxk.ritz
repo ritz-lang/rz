@@ -220,7 +220,7 @@ import lib.names { FileNames }
 import lib.shmnames { ShmNames }
 import lib.space { AnonRange, anon_bytes, AnonError, AnonSpace, GuestBreak }
 import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
-import lib.readrun { FileRun, RunPiece, RUN_BYTES, fault_waits, run_span }
+import lib.readrun { FdUse, FileRun, RunPiece, RUN_BYTES, fault_waits, run_span }
 import lib.execwords { ExecWords }
 import lib.stack {
     EXEC_VECTOR_BYTES, SavedAuxv, StackPlan, plan_exec_stack, write_exec_vector, write_execfn,
@@ -3834,7 +3834,9 @@ fn fill_pages(
     if off > U64_MAX - bytes
         return false
     let file_end: u64 = off + bytes
-    var run: FileRun = FileRun.empty()
+    # A mapping's host fd may be the guest's too, its position moved by
+    # others' calls between this fill's reads.
+    var run: FileRun = FileRun.empty(FdUse.Shared)
     while left > 0
         match g_cache.find(ino, page_off)
             Some(line) =>
@@ -7404,7 +7406,7 @@ fn first_touch(va: u64, wait: DiskWait) -> Touch
 fn image_touch(page: u64, wait: DiskWait) -> Touch
     if vm_prots().first_touch(page).is_none()
         return Touch.NotLazy
-    var run: FileRun = FileRun.empty()
+    var run: FileRun = FileRun.empty(FdUse.Shared)
     # A read that came short leaves its page missed again: that one is read in
     # place, which finds why.
     var reads: i64 = if waits_its_turn(wait) then FAULT_READS else 0
@@ -7500,7 +7502,7 @@ fn fault_read(run: @&FileRun) -> bool
         return false
     drop_file_call(g_cur)
     if got > 0
-        *run = FileRun.read(ask.host, ask.off, got as u64, got as u64)
+        *run = FileRun.read(run.fd, ask.host, ask.off, got as u64, got as u64)
     true
 
 # Whether the fault being handled waited for its file, in this entry or one
@@ -9963,7 +9965,7 @@ fn reload_page(host: i64, gpa: u64)
     let was: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
     if was < 0
         return
-    var run: FileRun = FileRun.empty()
+    var run: FileRun = FileRun.empty(FdUse.Shared)
     let got: i64 = fill_from_run(@&run, host, off, off + PAGE, gpa, PAGE)
     if got >= 0
         span_at(gpa + (got as u64), (PAGE as i64) - got).zero()
@@ -11403,7 +11405,8 @@ fn place_seg_fd(
     let first: u64 = vaddr & PTE_ADDR
     let last: u64 = (vaddr + (memsz - 1)) & PTE_ADDR
     let aligned: bool = (vaddr & (PAGE - 1)) == (offset & (PAGE - 1))
-    var run: FileRun = FileRun.empty()
+    # The program's fd is the exec's own: only this load moves it.
+    var run: FileRun = FileRun.empty(FdUse.Sole)
     var p: u64 = first
     loop
         let lo: u64 = if p < vaddr then vaddr else p
@@ -21705,14 +21708,16 @@ fn span_len(n: u64) -> i64
 
 # Host file `host` from `off` into the plan's file run, as much as one host read
 # moves and no further than `end`: the run it holds, or the host's errno.
-fn read_run(host: i64, off: u64, end: u64) -> Result<FileRun, i64>
+# `last` is the run before it, which may have left the fd at `off` already.
+fn read_run(last: @FileRun, host: i64, off: u64, end: u64) -> Result<FileRun, i64>
     let at: i64 = match fits_i64(off)
         Some(v) => v
         None => return Err(EINVAL)
     let want: u64 = run_span(off, end)
-    let seek: i64 = hypercall(NATIVE_LSEEK, host, at, SEEK_SET, 0)
-    if seek < 0
-        return Err(seek)
+    if last.needs_seek(host, off)
+        let seek: i64 = hypercall(NATIVE_LSEEK, host, at, SEEK_SET, 0)
+        if seek < 0
+            return Err(seek)
     let base: u64 = g_plan.run_of(g_cpu)
     var got: u64 = 0
     while got < want
@@ -21722,7 +21727,7 @@ fn read_run(host: i64, off: u64, end: u64) -> Result<FileRun, i64>
         if n == 0
             break
         got += n as u64
-    Ok(FileRun.read(host, off, want, got))
+    Ok(FileRun.read(last.fd, host, off, want, got))
 
 # The `n` bytes at `off` of host file `host` (n at most RUN_BYTES) into
 # guest-physical `dest`, from `run`, which is read again at `off` when it
@@ -21736,7 +21741,7 @@ fn fill_from_run(run: @&FileRun, host: i64, off: u64, end: u64, dest: u64, n: u6
     let piece: RunPiece = match run.piece(host, off, n)
         Some(p) => p
         None =>
-            match read_run(host, off, stop)
+            match read_run(run, host, off, stop)
                 Ok(fresh) => *run = fresh
                 Err(e) => return e
             match run.piece(host, off, n)
