@@ -1319,17 +1319,36 @@ def test_the_regression_audit_still_names_an_undeclared_excluded_listing():
         "projects/ritz/ritzlib/tests/ (listed)"]
 
 
+def _conftest_path_dirs() -> list[Path]:
+    """The directories ritz0/conftest.py appends to sys.path (ritz0/ and its
+    subdirectories), read from its own text so a new one is searched too."""
+    ritz0 = REAL / "projects/ritz/ritz0"
+    text = (ritz0 / "conftest.py").read_text()
+    subs = re.findall(r'Path\(RITZ0_DIR\) / "([A-Za-z0-9_]+)"\)', text)
+    assert "sys.path.append(RITZ0_DIR)" in text and "harness" in subs, \
+        ("conftest's sys.path moved", subs)
+    return [ritz0] + [ritz0 / s for s in subs]
+
+
 @pytest.mark.parametrize("step", ritz0_scope.STEPS[1:], ids=lambda s: s.name)
 def test_every_python_input_imports_only_inputs(real_scopes, step):
     """A Python file the step reads finds its siblings on sys.path[0]: each
-    sibling module it can import is in the read set.  (cache.py's lazy
+    sibling module it can import is in the read set.  Under ritz0/, pytest
+    loads conftest.py first, which also puts ritz0/, harness/ and tests/ on
+    sys.path, so a module-level import there resolves in those too
+    (conftest's `import build_jobs` is ritz0/harness/build_jobs.py).  (cache.py's lazy
     ritz0 import is not a sibling and is not checked here; the harness does
     take that read and declares it explicitly, AGAST #4380.)"""
     import ast
+    ritz0 = REAL / "projects/ritz/ritz0"
+    conftest_dirs = _conftest_path_dirs()
     for rel in ritz0_scope.step_files(REAL, step):
         if not rel.endswith(".py") or "/examples/" in rel:
             continue
         src = REAL / rel
+        dirs = [src.parent]
+        if src.is_relative_to(ritz0):
+            dirs += [d for d in conftest_dirs if d != src.parent]
         try:
             tree = ast.parse(src.read_text())
         except SyntaxError:
@@ -1338,8 +1357,16 @@ def test_every_python_input_imports_only_inputs(real_scopes, step):
                 for a in n.names}
         mods |= {n.module.split(".")[0] for n in ast.walk(tree)
                  if isinstance(n, ast.ImportFrom) and n.module and not n.level}
+        # Through conftest's sys.path, only what loading the file imports:
+        # a function's import runs when it is called, which the trace
+        # audit judges (refusal_capture's lexer, ritz0_inproc's ritz0).
+        top = {a.name.split(".")[0] for n in tree.body if isinstance(n, ast.Import)
+               for a in n.names}
+        top |= {n.module.split(".")[0] for n in tree.body
+                if isinstance(n, ast.ImportFrom) and n.module and not n.level}
         for m in mods:
-            for cand in (src.parent / f"{m}.py", src.parent / m / "__init__.py"):
+            here = [src.parent] if m not in top else dirs
+            for cand in (c for d in here for c in (d / f"{m}.py", d / m / "__init__.py")):
                 if cand.is_file():
                     crel = cand.relative_to(REAL).as_posix()
                     why = _real(step, "M", crel, real_scopes)

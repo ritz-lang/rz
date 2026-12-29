@@ -234,6 +234,8 @@ HARNESS = Step(
            "projects/ritz/ritz0/only_files.py",
            "projects/ritz/ritz0/read_guard.py",
            "projects/ritz/ritz0/harness/batching.py",
+           # Imported by conftest.py.
+           "projects/ritz/ritz0/harness/build_jobs.py",
            "projects/ritz/ritz0/harness/fast_link.py",
            # spawn_guard's allowlist, read by conftest.py.
            "projects/ritz/ritz0/harness/integration_without_spawn.txt",
