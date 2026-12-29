@@ -1,0 +1,189 @@
+# The kernel heap's large blocks (kernel/src/mm/heap_large.ritz): a block's
+# pages are mapped LARGE_HOLD_PAGES to a hold of the heap's lock, never more;
+# a block the PMM cuts short waits on the freed list, as a freed one does,
+# and its addresses come back only once its frames have; one cut short
+# before any page gives its addresses back at once; and a free that is not
+# a live block's is refused, changing nothing.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import sync.spin { SpinLock, SpinGuard, spin_new, spin_lock, spin_unlock, spin_set_irqsave }
+import mm.heap_large {
+    LargeBlocks, LargeOps, LargeAllocError, LargeFreeError, LARGE_HOLD_PAGES, LARGE_HEADER
+}
+import mm.heap_runs { PageRun, RunKind }
+
+# sync/spin.ritz counts held locks by the kernel's cpu_index.
+pub fn cpu_index() -> i32
+    0
+
+const PAGE: u64 = 4096
+const WINDOW_PAGES: u64 = 300
+# The window, and a page to align it with.
+var g_mem: [154112]u64          # (WINDOW_PAGES + 1) * PAGE / 8
+
+var g_lock: SpinLock
+var g_holds: i64 = 0
+var g_maps_this_hold: u64 = 0
+var g_most_maps_in_a_hold: u64 = 0
+var g_maps: u64 = 0
+# Maps the fake allows before it runs out; past it each map fails.
+var g_frames_left: u64 = 0
+var g_frames_free: u64 = 0
+
+fn fake_lock() -> SpinGuard
+    g_holds += 1
+    g_maps_this_hold = 0
+    spin_lock(@g_lock)
+
+fn fake_unlock(g: SpinGuard)
+    spin_unlock(@g_lock, g)
+
+fn fake_map(at: u64) -> bool
+    if g_frames_left == 0
+        return false
+    g_frames_left -= 1
+    g_maps += 1
+    g_maps_this_hold += 1
+    if g_maps_this_hold > g_most_maps_in_a_hold
+        g_most_maps_in_a_hold = g_maps_this_hold
+    true
+
+fn fake_frames_free() -> u64
+    g_frames_free
+
+fn base() -> u64
+    (@g_mem[0] as u64 + PAGE - 1) / PAGE * PAGE
+
+# Large blocks over the window, with `frames` frames to map.
+fn blocks(frames: u64) -> LargeBlocks
+    g_lock = spin_new()
+    spin_set_irqsave(@g_lock, false)
+    g_holds = 0
+    g_maps = 0
+    g_most_maps_in_a_hold = 0
+    g_frames_left = frames
+    g_frames_free = frames
+    let ops = LargeOps {
+        lock: fake_lock, unlock: fake_unlock, map: fake_map, frames_free: fake_frames_free
+    }
+    LargeBlocks.new(base(), base() + WINDOW_PAGES * PAGE, ops)
+
+[[test_helper]]
+fn allocated(b: @&LargeBlocks, size: u64) -> *u8
+    match b.alloc(size)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the block is allocated"
+            null
+
+# Why alloc refused `size`. Fails the calling test when it gave a block.
+[[test_helper]]
+fn refused(b: @&LargeBlocks, size: u64) -> LargeAllocError
+    match b.alloc(size)
+        Ok(_) =>
+            assert false, "alloc refuses"
+            LargeAllocError.NoAddresses
+        Err(e) => e
+
+fn is_short_of_frames(e: LargeAllocError) -> bool
+    match e
+        LargeAllocError.ShortOfFrames => true
+        _ => false
+
+fn is_too_few_frames(e: LargeAllocError) -> bool
+    match e
+        LargeAllocError.TooFewFrames => true
+        _ => false
+
+fn is_no_addresses(e: LargeAllocError) -> bool
+    match e
+        LargeAllocError.NoAddresses => true
+        _ => false
+
+[[test_helper]]
+fn freed_run(b: @&LargeBlocks) -> PageRun
+    match b.next_freed()
+        Some(run) => run
+        None =>
+            assert false, "a block waits on the freed list"
+            PageRun.to_quarantine(0, 0, 0)
+
+[[test]]
+fn test_a_block_maps_at_most_a_hold_of_pages_under_the_lock() -> i32
+    var b = blocks(WINDOW_PAGES)
+    let p: *u8 = allocated(@&b, 200 * PAGE)
+    assert p as u64 == base() + LARGE_HEADER, "the payload follows the header"
+    assert g_maps == 201, "every page, the header's included"
+    assert g_most_maps_in_a_hold == LARGE_HOLD_PAGES, "no hold maps more than its cap"
+    assert g_holds == 1 + 4, "the addresses in one hold, the pages in four"
+    assert b.held_pages() == 201, "and the block holds them"
+    0
+
+[[test]]
+fn test_a_block_cut_short_waits_on_the_freed_list_until_its_frames_settle() -> i32
+    var b = blocks(WINDOW_PAGES)
+    g_frames_left = 70
+    assert is_short_of_frames(refused(@&b, 100 * PAGE)), "the PMM ran out part way: short of frames"
+    assert b.held_pages() == 70, "the pages mapped are held until they settle"
+    assert b.has_freed(), "the block waits for the drain"
+    let run: PageRun = freed_run(@&b)
+    assert run.start == base() and run.end == base() + 70 * PAGE, "its mapped pages"
+    assert run.pages == 101, "and all its addresses"
+    assert not b.has_freed(), "taken off the list once"
+    assert b.next_freed().is_none(), "nothing else waits"
+    g_frames_left = WINDOW_PAGES
+    let other: *u8 = allocated(@&b, PAGE)
+    assert other as u64 >= base() + 101 * PAGE, "its addresses wait until they settle"
+    assert b.give_back(run).is_ok(), "the run settled"
+    assert b.held_pages() == 2, "only the other block's pages"
+    let again: *u8 = allocated(@&b, 100 * PAGE)
+    assert again as u64 == base() + LARGE_HEADER, "then its addresses serve again"
+    0
+
+[[test]]
+fn test_a_block_cut_short_before_any_page_gives_its_addresses_back_at_once() -> i32
+    var b = blocks(WINDOW_PAGES)
+    g_frames_left = 0
+    assert is_short_of_frames(refused(@&b, 10 * PAGE)), "no frame: short of frames"
+    assert not b.has_freed(), "nothing mapped, nothing to drain"
+    assert b.held_pages() == 0, "nothing held"
+    g_frames_left = WINDOW_PAGES
+    let p: *u8 = allocated(@&b, 10 * PAGE)
+    assert p as u64 == base() + LARGE_HEADER, "the same addresses serve at once"
+    0
+
+[[test]]
+fn test_too_few_frames_free_changes_nothing() -> i32
+    var b = blocks(WINDOW_PAGES)
+    g_frames_free = 5
+    assert is_too_few_frames(refused(@&b, 10 * PAGE)), "refused before an address is taken"
+    assert g_maps == 0 and g_holds == 0, "no hold, no map"
+    0
+
+[[test]]
+fn test_a_size_past_any_block_is_refused() -> i32
+    var b = blocks(WINDOW_PAGES)
+    assert is_no_addresses(refused(@&b, 0xFFFF_FFFF_FFFF_FFFF)), "no block that large"
+    g_frames_free = 2 * WINDOW_PAGES
+    assert is_no_addresses(refused(@&b, WINDOW_PAGES * PAGE)), "a page past the window"
+    0
+
+[[test]]
+fn test_free_refuses_what_is_not_a_live_block() -> i32
+    var b = blocks(WINDOW_PAGES)
+    let p: *u8 = allocated(@&b, 3 * PAGE)
+    match b.free(p as u64 + 8)
+        Ok(_) => assert false, "not a block's payload"
+        Err(e) => assert e == LargeFreeError.NotALargeStart, "not a block's start"
+    assert b.free(p as u64).is_ok(), "the block frees"
+    assert b.has_freed(), "and waits for the drain"
+    match b.free(p as u64)
+        Ok(_) => assert false, "freed twice"
+        Err(e) => assert e == LargeFreeError.NotLive, "already freed"
+    let run: PageRun = freed_run(@&b)
+    assert run.end - run.start == 4 * PAGE, "all four pages to quarantine"
+    match b.free(p as u64)
+        Ok(_) => assert false, "freed once its run was made"
+        Err(e) => assert e == LargeFreeError.NotLive, "no block there"
+    0
