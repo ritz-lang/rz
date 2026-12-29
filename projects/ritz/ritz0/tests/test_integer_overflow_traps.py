@@ -249,21 +249,22 @@ def test_arithmetic_overflow_stops_the_program(tmp_path, compiler, name):
 
 
 # `op=` follows its operator: the same trap, same message.
-@pytest.mark.parametrize("ty,op", [
-    ("i8", "+"), ("u32", "-"), ("i64", "*"), ("u8", "*"),
-])
-def test_compound_assignment_traps_like_its_operator(tmp_path, compiler, ty, op):
-    a, b = _operand(ty)[op]
-    marked = (f"fn f(a: {ty}, b: {ty}) -> i32\n"
-              f"    var r = a\n"
-              f"    ^r {op}= b\n"
-              f"    r as i32\n"
-              f"\npub fn main() -> i32\n"
-              f"    f({a}, {b})\n")
-    src, where = _located(marked)
-    got = _compile_run(tmp_path, f"{ty}_{op}_eq", src, compiler)
-    assert got.returncode == 1, got.stderr
-    assert f"{where}: integer overflow in `{op}`" in got.stderr, got.stderr
+COMPOUND = [("i8", "+"), ("u32", "-"), ("i64", "*"), ("u8", "*")]
+
+
+def test_compound_assignment_traps_like_its_operator(tmp_path, compiler):
+    for ty, op in COMPOUND:
+        a, b = _operand(ty)[op]
+        marked = (f"fn f(a: {ty}, b: {ty}) -> i32\n"
+                  f"    var r = a\n"
+                  f"    ^r {op}= b\n"
+                  f"    r as i32\n"
+                  f"\npub fn main() -> i32\n"
+                  f"    f({a}, {b})\n")
+        src, where = _located(marked)
+        got = _compile_run(tmp_path, f"{ty}_{op}_eq", src, compiler)
+        assert got.returncode == 1, f"{ty} {op}=: {got.stderr}"
+        assert f"{where}: integer overflow in `{op}`" in got.stderr, f"{ty} {op}=: {got.stderr}"
 
 
 # --- a wider slot: the operation runs, and is checked, at the slot's type ---------
@@ -293,17 +294,39 @@ def test_a_wider_slot_is_checked_at_its_type(tmp_path, compiler, name):
     assert got.returncode == 3, f"{name}: got {got.returncode}\n{got.stderr}"
 
 
-def test_a_wider_slot_still_stops_outside_its_type(tmp_path, compiler):
-    """255 * 255 * 255 is a u16 multiply in a u16 slot, and leaves u16."""
-    marked = ("fn f(a: u8) -> i32\n"
-              "    let r: u16 = ^a * a * a\n"
-              "    r as i32\n"
-              "\npub fn main() -> i32\n"
-              "    f(255)\n")
-    src, where = _located(marked)
-    got = _compile_run(tmp_path, "u16_slot", src, compiler)
-    assert got.returncode == 1, got.stderr
-    assert f"{where}: integer overflow in `*`" in got.stderr, got.stderr
+# name -> (source, operator): each stops at the `^`, at the type its slot is.
+STOPS = {
+    # 255 * 255 * 255 is a u16 multiply in a u16 slot, and leaves u16.
+    "u16_slot": ("fn f(a: u8) -> i32\n"
+                 "    let r: u16 = ^a * a * a\n"
+                 "    r as i32\n"
+                 "\npub fn main() -> i32\n"
+                 "    f(255)\n", "*"),
+    # `p[i]` on a `*[N]i32` is an i32 (§7.8): no wider slot, so `+` is at i32.
+    "array_pointer_elem": ("pub fn main() -> i32\n"
+                           "    var a: [3]i32 = [0; 3]\n"
+                           "    a[1] = 2147483647\n"
+                           "    let p: *[3]i32 = @&a\n"
+                           "    var n = ^p[1] + 1\n"
+                           "    n - 1\n", "+"),
+    # and so is an untyped `let` of one, through a global `*[N]i32`.
+    "global_array_pointer_elem": ("var G: [3]i32 = [0; 3]\n"
+                                  "var GP: *[3]i32 = null\n"
+                                  "\npub fn main() -> i32\n"
+                                  "    G[1] = 2147483647\n"
+                                  "    GP = @&G\n"
+                                  "    let y = GP[1]\n"
+                                  "    let n = ^y + 1\n"
+                                  "    n - 1\n", "+"),
+}
+
+
+def test_a_slot_stops_outside_its_type(tmp_path, compiler):
+    for name, (marked, op) in STOPS.items():
+        src, where = _located(marked)
+        got = _compile_run(tmp_path, name, src, compiler)
+        assert got.returncode == 1, f"{name}: {got.stderr}"
+        assert f"{where}: integer overflow in `{op}`" in got.stderr, f"{name}: {got.stderr}"
 
 
 # --- wrapping operators stay wrapping ----------------------------------------------

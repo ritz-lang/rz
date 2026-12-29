@@ -397,10 +397,10 @@ pub fn sema_buffer_ty(sm: @&Sema, bt: *SemaTy, t: *SemaTy) -> TypeKind
     sema_ty_set(t, TypeKind.Ptr, f.field_type_name, pointee, null)
 
 # The element of `b` (`b[i]`, or what `for x in b` binds): of an array local,
-# global or field (a row of an N-D one), of the `[N]T` a `*[N]T` local's view
-# reads, of a Vec, Span or String (or a pointer to one), of a literal (or an
-# unannotated `let` of one) whose first element is a struct, or what a `*T`
-# points at.  Unknown for any other.
+# global or field (a row of an N-D one), of the `[N]T` a `*[N]T` local,
+# global, field or call points at, of a Vec, Span or String (or a pointer to
+# one), of a literal (or an unannotated `let` of one) whose first element is a
+# struct, or what a `*T` points at.  Unknown for any other.
 pub fn sema_elem_ty(sm: @&Sema, b: *Expr, t: *SemaTy) -> TypeKind
     if b == null
         return sema_ty_none(t)
@@ -440,16 +440,14 @@ pub fn sema_elem_ty(sm: @&Sema, b: *Expr, t: *SemaTy) -> TypeKind
                 if sema_let_struct_array(v)
                     return sema_ty_set(t, TypeKind.Struct, v.let_name, TypeKind.Void, null)
             None => pass
-    if b.kind == ExprKind.Member
-        # A field that holds one.
-        match sx_member_field(sm, b)
-            Some(f) =>
-                if f.ptr_array != null
-                    let pa: *Param = f.ptr_array
-                    var a: SemaTy
-                    sema_arr_ty(@a, pa.param_pointee_array_elem_type, pa.param_type_name, pa.param_pointee_array_shape)
-                    return sema_arr_elem(@a, t)
-            None => pass
+    # A global, field or call that holds one.
+    match sx_base_ptr_array(sm, b)
+        Some(pa) =>
+            var a: SemaTy
+            let elem: TypeKind = pa.param_pointee_array_elem_type
+            sema_arr_ty(@a, elem, pa.param_type_name, pa.param_pointee_array_shape)
+            return sema_arr_elem(@a, t)
+        None => pass
     if b.kind == ExprKind.ArrayLit and b.args != null
         var first: SemaTy
         if sema_expr_ty(sm, b.args, @first) == TypeKind.Struct and first.name.len > 0
@@ -1977,7 +1975,7 @@ pub fn sema_index_slot_pointee(sm: @&Sema, x: *Expr) -> TypeKind
     TypeKind.Void
 
 # The slot of `x[i]` where `x` is a local: an array's element (a float leaf
-# keeps its width, an integer one is i64), a `*[N]T` view's element, a Vec /
+# keeps its width, an integer one is i64), a `*[N]T` view's element (exact), a Vec /
 # Span / String element (exact), a `*T`'s pointee (int and float exact, else
 # u8), a `**T`'s `*T`.
 fn sx_local_index_slot_ty(sm: @&Sema, v: *SemaVar, kind: TypeKind) -> TypeKind
@@ -2000,10 +1998,7 @@ fn sx_local_index_slot_ty(sm: @&Sema, v: *SemaVar, kind: TypeKind) -> TypeKind
     if v.index_elem != TypeKind.Void and (v.kind == TypeKind.Ptr or v.kind == TypeKind.Ref or v.kind == TypeKind.MutRef)
         if v.shape != null and v.shape.rank >= 2
             return TypeKind.I64
-        # a lent `[N]S`'s element is its S, as synth_slot_ty's deref reads it.
-        if v.index_elem == TypeKind.F32 or v.index_elem == TypeKind.F64 or v.index_elem == TypeKind.Struct
-            return v.index_elem
-        return TypeKind.I64
+        return v.index_elem
     let th: TypeKind = sema_through_elem(sm, v.kind, v.pointee, v.type_name)
     if th != TypeKind.Void
         return th
@@ -2080,48 +2075,35 @@ fn sx_member_index_slot_ty(sm: @&Sema, base: *Expr, kind: TypeKind) -> TypeKind
         return th
     TypeKind.I64
 
-# T of the `[N]T` that a `*[N]T` / `@[N]T` / `@&[N]T` return names, or VOID.
-fn sx_fn_array_elem(fd: *FnDef) -> TypeKind
-    if fd == null or fd.ret_ptr_array == null
-        return TypeKind.Void
-    let p: *Param = fd.ret_ptr_array
-    if p.param_pointee_array_size <= 0
-        return TypeKind.Void
-    return p.param_pointee_array_elem_type
-
-# T of the `[N]T` that `base` (a field, a global or a call of `*[N]T` /
-# `@[N]T` / `@&[N]T`) points at -- `h.r[i]`, `g[i]`, `f()[i]` -- or
-# TypeKind.Void.  ref_check's rs_base_array_kind, for the slot typer.  A local's
-# view is sx_local_index_slot_ty's (its index_elem).
-fn sx_base_array_elem(sm: @&Sema, base: *Expr) -> TypeKind
-    if base == null
-        return TypeKind.Void
+# The `*[N]T` / `@[N]T` / `@&[N]T` that `base`, a global, a field or a call,
+# holds -- `g[i]`, `h.r[i]`, `f()[i]` -- or None.  A local's is its SemaVar's
+# index_elem.
+fn sx_base_ptr_array(sm: @&Sema, base: *Expr) -> Option<*Param>
     match base.kind
         ExprKind.Ident =>
             if sema_find_local(sm, base.ident).is_some()
-                return TypeKind.Void
-            let g: *GlobalVarDef = match module_global(sm.module, base.ident)
-                Some(found) => found
-                None => return TypeKind.Void
-            if g.ptr_array == null or g.ptr_array.param_pointee_array_size <= 0
-                return TypeKind.Void
-            return g.ptr_array.param_pointee_array_elem_type
+                return None
+            let g: *GlobalVarDef = module_global(sm.module, base.ident)?
+            nonnull(g.ptr_array)
         ExprKind.Member =>
-            let f: *StructField = match sx_member_field(sm, base)
-                Some(found) => found
-                None => return TypeKind.Void
-            if f.ptr_array == null or f.ptr_array.param_pointee_array_size <= 0
-                return TypeKind.Void
-            return f.ptr_array.param_pointee_array_elem_type
+            let f: *StructField = sx_member_field(sm, base)?
+            nonnull(f.ptr_array)
         ExprKind.Call =>
-            match sx_call_fn(sm, base)
-                Some(fd) => return sx_fn_array_elem(fd)
-                None => return TypeKind.Void
+            let fd: *FnDef = sx_call_fn(sm, base)?
+            nonnull(fd.ret_ptr_array)
         ExprKind.Method =>
-            match sema_method_call_fn(sm, base)
-                Some(fd) => return sx_fn_array_elem(fd)
-                None => return TypeKind.Void
-        _ => pass
+            let fd: *FnDef = sema_method_call_fn(sm, base)?
+            nonnull(fd.ret_ptr_array)
+        _ => None
+
+# T of the `[N]T` that sx_base_ptr_array's `base` points at, or TypeKind.Void.
+# ref_check's rs_base_array_kind, for the slot typer.
+fn sx_base_array_elem(sm: @&Sema, base: *Expr) -> TypeKind
+    match sx_base_ptr_array(sm, base)
+        Some(pa) =>
+            if pa.param_pointee_array_size > 0
+                return pa.param_pointee_array_elem_type
+        None => pass
     TypeKind.Void
 
 # The slot `x[i]` reads.
@@ -2143,13 +2125,10 @@ fn sx_index_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
                 if nd.shape.leaf_type == TypeKind.F32 or nd.shape.leaf_type == TypeKind.F64
                     return nd.shape.leaf_type
         None => pass
-    # `h.r[i]` / `g[i]` / `f()[i]` over a pointer to an array: its element,
-    # a pointer (a fn) as the emitter's view loads one.
+    # `h.r[i]` / `g[i]` / `f()[i]` over a pointer to an array: its element.
     let ae: TypeKind = sx_base_array_elem(sm, base)
     if ae != TypeKind.Void
-        if ae == TypeKind.F32 or ae == TypeKind.F64 or ae == TypeKind.Ptr
-            return ae
-        return TypeKind.I64
+        return ae
     # `p[i]` through a `*E`, E a user (unit) enum, loads the
     # `%E` (emitter_core's ptr_index_user_enum; emit_expr_index lowers it
     # `*(p + i)`), the struct-kind slot synth_slot_ty names.

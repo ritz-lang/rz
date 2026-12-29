@@ -176,6 +176,53 @@ def test_a_print_placeholder_still_prints(request, tmp_path, compiler):
         f"{compiler}: a placeholder's post-walk cast lost its slot:\n{out}"
 
 
+# name -> source: `p[i]` on a `*[N]T` / `@[N]T` / `@&[N]T` is a T (LANGUAGE_SPEC
+# §7.8), on every base Sema types; the probe runs them beside the corpus.
+ARRAY_POINTER_INDEX = {
+    "local": """\
+pub fn main() -> i32
+    var a: [3]i32 = [0; 3]
+    a[1] = 8
+    let q: *[3]i32 = @&a
+    let n = q[1]
+    let w: i32 = q[1]
+    if q[1] == 8
+        return n + w - 16
+    return 1
+""",
+    "param_field_global_call": """\
+struct H
+    r: *[3]i32
+
+var G: [3]i32 = [0; 3]
+var GP: *[3]i32 = null
+
+fn f(q: *[3]i32) -> *[3]i32
+    q
+
+fn by_ptr(p: *[3]i32) -> i32
+    p[1]
+
+fn by_ref(p: @[3]i32) -> i32
+    p[1]
+
+fn by_mut(p: @&[3]i32) -> i32
+    p[1]
+
+pub fn main() -> i32
+    var a: [3]i32 = [0; 3]
+    a[1] = 8
+    let q: *[3]i32 = @&a
+    let h: H = H { r: q }
+    let x = h.r[1]
+    G[1] = 8
+    GP = @&G
+    let y = GP[1]
+    let z = f(q)[1]
+    by_ptr(q) + by_ref(@a) + by_mut(@&a) + x + y + z - 48
+""",
+}
+
 SLOT_SUMMARY = re.compile(r"sema-probe-slot: (\d+) compared, (\d+) mismatched, "
                           r"(\d+) lenient")
 SLOT_CORPUS_FLOOR = 15000
@@ -185,7 +232,7 @@ SLOT_CORPUS_FLOOR = 15000
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_sema_slot_agrees_with_the_emitter_on_the_matrix_corpus(request, tmp_path, compiler):
     """The whole former get_expr_type rule, checked against the emitter's own
-    typer on every expression it lowers.  This is the slot half of the probe's
+    typer on every expression it lowers, and on ARRAY_POINTER_INDEX.  This is the slot half of the probe's
     coverage; test_ritz1_sema_type.py holds the source-type half."""
     request.getfixturevalue("ritz1_bin")
     binary = RITZ1_BUILD / compiler
@@ -197,7 +244,12 @@ def test_sema_slot_agrees_with_the_emitter_on_the_matrix_corpus(request, tmp_pat
     compared = 0
     mismatches = []
     unsummarised = []
-    for src in sorted((RITZ_ROOT / "ritz0" / "test").glob("*.ritz")):
+    rows = tmp_path / "rows"
+    rows.mkdir()
+    for name, text in ARRAY_POINTER_INDEX.items():
+        (rows / f"{name}.ritz").write_text(text)
+    corpus = sorted((RITZ_ROOT / "ritz0" / "test").glob("*.ritz")) + sorted(rows.glob("*.ritz"))
+    for src in corpus:
         comp = subprocess.run([str(binary), str(src), "-o", str(tmp_path / "out.ll")],
                               cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
         out = comp.stdout + comp.stderr

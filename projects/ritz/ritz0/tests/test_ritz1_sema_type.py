@@ -174,6 +174,18 @@ fn elems(pb: *u8, bs: [2]bool) -> i32
     if f
         return 1
     a + c as i32
+
+var GA: [3]i32 = [0; 3]
+var GP: *[3]i32 = null
+
+fn arr_ptr(q: *[3]i32) -> *[3]i32
+    q
+
+fn through_array_pointers(q: *[3]i32) -> i32
+    GP = @&GA
+    let y = GP[1]
+    let z = arr_ptr(q)[1]
+    y + z
 """
 
 # (line, col, expr kind, Sema's type kind[, name]): what the dump must say.
@@ -238,6 +250,8 @@ WANTED = [
     (109, 17, E_INDEX, U8),           # pb[3] through a *u8
     (110, 19, E_INDEX, BOOL),         # bs[1]
     (111, 14, E_INDEX, ARRAY),        # cube[1], a [2][3]i32 plane
+    (124, 13, E_INDEX, I32),          # GP[1] through a global *[3]i32
+    (125, 13, E_INDEX, I32),          # arr_ptr(q)[1] through a -> *[3]i32
 ]
 
 # Shapes Sema leaves unknown: a `for` variable over a range, a catch-all arm binding and a
