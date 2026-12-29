@@ -1,0 +1,267 @@
+import ritzlib.option { Option }
+
+import lib.pagecache { Confirmed, Insert, PC_FILES, PC_MOST, PageCache, TakenPage, file_ident }
+import lib.readahead { Stamp }
+
+const PATH: u64 = 7
+const OTHER: u64 = 8
+const STAMP: Stamp = Stamp { size: 1048576, sec: 1767000000, nsec: 5000 }
+
+fn frame(n: u64) -> u64
+    0x10000000 + n * 4096
+
+# The ident `cache` gives the file at `path` under STAMP, when it has to
+# drain nothing for it. Fails the calling test otherwise.
+[[test_helper]]
+fn named(cache: @&PageCache, path: u64) -> u64
+    let got: Confirmed = cache.confirm(path, STAMP)
+    assert got.drain.is_none(), "nothing to drain"
+    got.ident
+
+# The frame `cache` holds for page `page` of `file`. Fails the calling test
+# when it holds none.
+[[test_helper]]
+fn held(cache: @&PageCache, file: u64, page: u64) -> u64
+    match cache.find(file, page)
+        Some(gpa) => gpa
+        None =>
+            assert false, "the page is held"
+            0
+
+[[test_helper]]
+fn kept(cache: @&PageCache, file: u64, page: u64, gpa: u64)
+    match cache.insert(file, page, gpa)
+        Kept => pass
+        KeptEvicting(_) => assert false, "nothing evicted"
+        Refused => assert false, "the page is kept"
+
+# How many frames of `file` the cache gives back.
+fn drained(cache: @&PageCache, file: u64) -> i64
+    var at: i64 = 0
+    var n: i64 = 0
+    loop
+        match cache.take_file(file, at)
+            Some(t) =>
+                n += 1
+                at = t.at
+            None => return n
+
+[[test]]
+fn test_pagecache_finds_what_it_keeps_and_misses_the_rest() -> i32
+    var cache: PageCache = PageCache.empty()
+    let file: u64 = named(@&cache, PATH)
+    let other: u64 = named(@&cache, OTHER)
+    kept(@&cache, file, 0, frame(1))
+    kept(@&cache, file, 5, frame(2))
+    assert held(@&cache, file, 0) == frame(1), "page 0"
+    assert held(@&cache, file, 5) == frame(2), "page 5"
+    assert cache.find(file, 1).is_none(), "page 1 was never kept"
+    assert cache.find(other, 0).is_none(), "another file's page 0"
+    0
+
+[[test]]
+fn test_pagecache_confirm_names_the_file_by_path_and_stamp() -> i32
+    var cache: PageCache = PageCache.empty()
+    let file: u64 = named(@&cache, PATH)
+    assert file == file_ident(PATH, @STAMP), "the path and its stamp"
+    assert named(@&cache, PATH) == file, "the same file again"
+    0
+
+[[test]]
+fn test_pagecache_refuses_a_page_of_a_file_never_confirmed() -> i32
+    var cache: PageCache = PageCache.empty()
+    let _file: u64 = named(@&cache, PATH)
+    let stranger: u64 = file_ident(OTHER, @STAMP)
+    match cache.insert(stranger, 0, frame(1))
+        Refused => pass
+        _ => assert false, "an unconfirmed file's page is refused"
+    assert cache.find(stranger, 0).is_none(), "and not kept"
+    0
+
+[[test]]
+fn test_pagecache_keeps_the_first_frame_of_a_page() -> i32
+    var cache: PageCache = PageCache.empty()
+    let file: u64 = named(@&cache, PATH)
+    kept(@&cache, file, 3, frame(1))
+    match cache.insert(file, 3, frame(2))
+        Refused => pass
+        _ => assert false, "a second frame of a page is refused"
+    assert held(@&cache, file, 3) == frame(1), "the first stays"
+    0
+
+[[test]]
+fn test_pagecache_a_changed_file_drains_the_pages_read_before() -> i32
+    var cache: PageCache = PageCache.empty()
+    let file: u64 = named(@&cache, PATH)
+    let other: u64 = named(@&cache, OTHER)
+    for p in 0..10
+        kept(@&cache, file, p as u64, frame(p as u64))
+    kept(@&cache, other, 0, frame(99))
+    let grown = Stamp { size: STAMP.size + 1, sec: STAMP.sec, nsec: STAMP.nsec }
+    let now: Confirmed = cache.confirm(PATH, grown)
+    assert now.ident != file, "the changed file has another name"
+    match now.drain
+        Some(gone) => assert gone == file, "the old file drains"
+        None => assert false, "a new size drains the old pages"
+    match cache.insert(file, 10, frame(10))
+        Refused => pass
+        _ => assert false, "the old file takes no more pages"
+    assert drained(@&cache, file) == 10, "every old page comes back"
+    assert cache.find(file, 0).is_none(), "none is left"
+    assert held(@&cache, other, 0) == frame(99), "the other file keeps its page"
+    kept(@&cache, now.ident, 0, frame(50))
+    let touched = Stamp { size: grown.size, sec: grown.sec, nsec: grown.nsec + 1 }
+    match cache.confirm(PATH, touched).drain
+        Some(gone) => assert gone == now.ident, "a new time drains it too"
+        None => assert false, "a new time drains the file"
+    0
+
+[[test]]
+fn test_pagecache_a_changed_file_with_no_pages_drains_nothing() -> i32
+    var cache: PageCache = PageCache.empty()
+    let _file: u64 = named(@&cache, PATH)
+    let grown = Stamp { size: STAMP.size + 1, sec: STAMP.sec, nsec: STAMP.nsec }
+    assert cache.confirm(PATH, grown).drain.is_none(), "nothing was read"
+    kept(@&cache, file_ident(PATH, @grown), 0, frame(1))
+    let again = Stamp { size: grown.size + 1, sec: grown.sec, nsec: grown.nsec }
+    assert cache.confirm(PATH, again).drain.is_some(), "the page read since drains"
+    let third = Stamp { size: again.size + 1, sec: again.sec, nsec: again.nsec }
+    assert cache.confirm(PATH, third).drain.is_none(), "nothing read since the drain"
+    0
+
+[[test]]
+fn test_pagecache_a_new_path_past_the_last_entry_drains_the_oldest() -> i32
+    var cache: PageCache = PageCache.empty()
+    var first: u64 = 0
+    var second: u64 = 0
+    for f in 0..PC_FILES
+        let ident: u64 = named(@&cache, 100 + f as u64)
+        if f == 0
+            first = ident
+        if f == 1
+            second = ident
+    kept(@&cache, second, 0, frame(1))
+    assert named(@&cache, 100) == first, "path 100 confirmed again"
+    match cache.confirm(500, STAMP).drain
+        Some(gone) => assert gone == second, "the least recently confirmed path"
+        None => assert false, "a full table gives one up"
+    assert drained(@&cache, second) == 1, "its page comes back"
+    kept(@&cache, file_ident(500, @STAMP), 0, frame(2))
+    0
+
+[[test]]
+fn test_pagecache_full_evicts_a_page_at_its_limit() -> i32
+    var cache: PageCache = PageCache.empty()
+    let file: u64 = named(@&cache, PATH)
+    var evicted: Option<u64> = None
+    var p: u64 = 0
+    while evicted.is_none()
+        match cache.insert(file, p, frame(p))
+            Kept => pass
+            KeptEvicting(gpa) => evicted = Some(gpa)
+            Refused => assert false, "every page is kept"
+        p += 1
+    assert p == (PC_MOST as u64) + 1, "it evicts at its limit"
+    let gone: u64 = evicted.unwrap_or(0)
+    assert cache.find(file, (gone - frame(0)) / 4096).is_none(), "the evicted page is gone"
+    0
+
+[[test]]
+fn test_pagecache_evicts_the_one_page_not_used_since_the_hand_passed() -> i32
+    var cache: PageCache = PageCache.empty()
+    let file: u64 = named(@&cache, PATH)
+    var p: u64 = 0
+    var first: u64 = 0
+    loop
+        match cache.insert(file, p, frame(p))
+            Kept => pass
+            KeptEvicting(gpa) =>
+                first = gpa
+                break
+            Refused => assert false, "kept"
+        p += 1
+    let unused: u64 = if first == frame(0) then 1 else 0
+    for q in 0..(p + 1)
+        if q != unused and frame(q) != first
+            let _hit: u64 = held(@&cache, file, q)
+    match cache.insert(file, p + 1, frame(p + 1))
+        KeptEvicting(gpa) => assert gpa == frame(unused), "every other page was used"
+        Kept => assert false, "a full cache evicts"
+        Refused => assert false, "kept"
+    assert held(@&cache, file, p) == frame(p), "a used page is spared"
+    0
+
+[[test]]
+fn test_pagecache_evict_one_gives_back_a_frame_until_empty() -> i32
+    var cache: PageCache = PageCache.empty()
+    let file: u64 = named(@&cache, PATH)
+    assert cache.evict_one().is_none(), "nothing to give from an empty cache"
+    kept(@&cache, file, 0, frame(1))
+    kept(@&cache, file, 1, frame(2))
+    var back: i64 = 0
+    loop
+        match cache.evict_one()
+            Some(_) =>
+                back += 1
+            None => break
+    assert back == 2, "both frames"
+    assert cache.find(file, 0).is_none(), "page 0 gone"
+    assert drained(@&cache, file) == 0, "nothing left to drain"
+    0
+
+[[test]]
+fn test_pagecache_pages_stay_found_as_others_are_taken_when_full() -> i32
+    var cache: PageCache = PageCache.empty()
+    let file: u64 = named(@&cache, PATH)
+    let other: u64 = named(@&cache, OTHER)
+    # Two files interleaved to the limit, three quarters of the slots, so
+    # their probe runs mix and wrap past the last slot; taking one file must
+    # leave the other's every page reachable.
+    let each: u64 = (PC_MOST / 2) as u64
+    for p in 0..each
+        kept(@&cache, file, p, frame(p))
+        kept(@&cache, other, p, frame(100000 + p))
+    assert drained(@&cache, file) == (each as i64), "every page of the file"
+    for p in 0..each
+        assert held(@&cache, other, p) == frame(100000 + p), "the other file's page"
+    0
+
+[[test]]
+fn test_pagecache_take_file_refuses_a_slot_before_the_first() -> i32
+    var cache: PageCache = PageCache.empty()
+    let file: u64 = named(@&cache, PATH)
+    kept(@&cache, file, 0, frame(1))
+    assert cache.take_file(file, -1).is_none(), "no slot -1"
+    assert drained(@&cache, file) == 1, "the page is still there"
+    0
+
+[[test]]
+fn test_pagecache_a_lower_limit_evicts_sooner_and_0_keeps_nothing() -> i32
+    var cache: PageCache = PageCache.empty()
+    let file: u64 = named(@&cache, PATH)
+    cache.set_limit(3)
+    for p in 0..3
+        kept(@&cache, file, p as u64, frame(p as u64))
+    match cache.insert(file, 3, frame(3))
+        KeptEvicting(_) => pass
+        _ => assert false, "the fourth page evicts one"
+    cache.set_limit(0)
+    match cache.insert(file, 4, frame(4))
+        Refused => pass
+        _ => assert false, "a limit of 0 keeps nothing"
+    cache.set_limit(PC_MOST + 1)
+    kept(@&cache, file, 4, frame(4))
+    0
+
+[[test]]
+fn test_pagecache_file_ident_tells_apart_each_change_of_a_file() -> i32
+    let same: u64 = file_ident(PATH, @STAMP)
+    let size = Stamp { size: STAMP.size + 1, sec: STAMP.sec, nsec: STAMP.nsec }
+    let sec = Stamp { size: STAMP.size, sec: STAMP.sec + 1, nsec: STAMP.nsec }
+    let nsec = Stamp { size: STAMP.size, sec: STAMP.sec, nsec: STAMP.nsec + 1 }
+    assert file_ident(PATH, @STAMP) == same, "the same file, the same name"
+    assert file_ident(OTHER, @STAMP) != same, "another path"
+    assert file_ident(PATH, @size) != same, "another size"
+    assert file_ident(PATH, @sec) != same, "another second"
+    assert file_ident(PATH, @nsec) != same, "another nanosecond"
+    0
