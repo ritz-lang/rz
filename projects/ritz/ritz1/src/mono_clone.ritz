@@ -20,6 +20,8 @@ import ritzlib.memory
 import ritzlib.string
 import ritzlib.gvec    # an instance's args, Vec<StrView> (split_mangled_args)
 import ritzlib.option
+import ritzlib.ascii { ascii_is_digit }
+import ast_type_syntax { mangled_ref_prefix }   # a reference's type-argument spelling
 import monomorph
 import param_pass    # binding a multi-parameter template's arguments
 import compile_arena
@@ -1939,12 +1941,14 @@ fn specialize_fn_one_param(mono: @&MonoCtx, m: *Module, template: *FnDef, type_p
     specialized.ret_array = null   # `[N]T` keeps T's own name; left unjudged
     specialized.ret_array_param = clone_params_with_suffix(mono, template.ret_array_param, type_param_name_sv, subst_type, subst_type_name, suffix)
     specialized.ret_ptr_array = ptr_array_unless_generic(template.ret_ptr_array).unwrap_or(null)
-    # A `-> **T` keeps its whole type at the instance, as a field's does; at
-    # T = `*U` it is left unrecorded, which no reader takes for a type.
+    # A `-> **T` keeps its whole type at the instance, as a field's does.
     specialized.ret_ptr_ptr = null
     if template.ret_ptr_ptr != null and subst_type != TypeKind.Ptr
         specialized.ret_ptr_ptr = field_ty_at_instance(mono, template.ret_ptr_ptr, type_param_name_sv,
             subst_type, subst_type_name, suffix)
+    else if template.ret_ptr_ptr != null
+        specialized.ret_ptr_ptr = ptr_ptr_at_pointer(template.ret_ptr_ptr, type_param_name_sv,
+                                                     subst_type_name).unwrap_or(null)
     specialized.def_file = template.def_file   # names the diagnostic's file
     specialized.is_pub = true   # an instance has no declaration to mark `pub`
     specialized.col = template.col
@@ -2004,7 +2008,10 @@ fn specialize_fn_one_param(mono: @&MonoCtx, m: *Module, template: *FnDef, type_p
         # And `-> **T`'s T, as ret_ptr_ptr records it.
         TypeKind.PtrPtr =>
             let names_t: bool = specialized.return_type_name.eq(type_param_name_sv)
-            if specialized.ret_ptr_ptr != null and names_t
+            if specialized.ret_ptr_ptr != null and names_t and subst_type == TypeKind.Ptr
+                # A `ptr_` per level past two, as Sema's sx_ptr_levels_into reads it.
+                specialized.return_type_name = compile_join2("ptr_", subst_type_name)
+            else if specialized.ret_ptr_ptr != null and names_t
                 specialized.return_type_name = subst_type_name
         _ => pass
 
@@ -3048,6 +3055,47 @@ fn clone_and_specialize_struct(mono: @&MonoCtx, m: *Module, template: *StructDef
 # Nodes that change are copied; the template's own are shared by every
 # instance.  A parameter bound to a pointer (`T = *X`) is left as written,
 # which no reader takes for a type.
+# A `-> **T`, written `tr`, at T = `*U`, U spelled `name` as a pointer type
+# argument spells what it points at: `-> **T` at T = `*i32` is a `***i32`.
+# None when `tr` is no bare `**T` or ptr_arg_tref reads no U in `name`.
+fn ptr_ptr_at_pointer(tr: *TypeRef, type_param: StrView, name: StrView) -> Option<*TypeRef>
+    let mid: *TypeRef = nonnull(tr.pointee)?
+    let leaf: *TypeRef = nonnull(mid.pointee)?
+    if leaf.kind != TypeKind.Struct or not leaf.name.eq(type_param)
+        return None
+    let at: *TypeRef = ptr_arg_tref(name)?
+    # Each level over a pointer is a PtrPtr, as type_ptr_nd makes it.
+    let inner: *TypeRef = tref_with(mid, TypeKind.PtrPtr, mid.name, at, mid.elem, mid.fn_sig)
+    Some(tref_with(tr, tr.kind, tr.name, inner, tr.elem, tr.fn_sig))
+
+# The `*U` whose U is spelled `name`: `ptr_` per further level, then a
+# primitive or a struct's name.  None for any other spelling (an array's, a
+# reference's).
+fn ptr_arg_tref(name: StrView) -> Option<*TypeRef>
+    var rest: StrView = name
+    var levels: i32 = 1
+    while rest.starts_with("ptr_")
+        rest = rest.skip(4)
+        levels += 1
+    if rest.len == 0 or mangled_ref_prefix(rest) > 0 or names_an_array_arg(rest)
+        return None
+    var t: *TypeRef = compile_new<TypeRef>()   # zeroed
+    t.kind = primitive_type_from_name(rest)
+    if t.kind == TypeKind.Void
+        t.kind = TypeKind.Struct
+        t.name = rest
+    for level in 0..levels
+        let up: *TypeRef = compile_new<TypeRef>()
+        let over_ptr: bool = t.kind == TypeKind.Ptr or t.kind == TypeKind.PtrPtr
+        up.kind = if over_ptr then TypeKind.PtrPtr else TypeKind.Ptr
+        up.pointee = t
+        t = up
+    Some(t)
+
+# `name` spells an array type argument: "arr", then its N.
+fn names_an_array_arg(name: StrView) -> bool
+    name.len > 3 and name.starts_with("arr") and ascii_is_digit(name.get(3))
+
 fn field_ty_at_instance(mono: @&MonoCtx, tr: *TypeRef, type_param: StrView, subst_type: TypeKind,
         subst_name: StrView, suffix: StrView) -> *TypeRef
     if tr == null
