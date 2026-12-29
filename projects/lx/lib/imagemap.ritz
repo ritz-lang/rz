@@ -1,0 +1,223 @@
+# imagemap: the loads of a program's image, whose pages are read from the
+# program's file on their first touch rather than at exec.
+#
+# An address space keeps one ImageMap: the loads of its program and of the
+# interpreter the program names, each naming the file its bytes come from.
+# A page of a load is absent from the page tables until a fault or a system
+# call touches it; `lazy` holds the pages the loads still back, so a munmap,
+# a MAP_FIXED map over them or an exec leaves no load behind to fill a page
+# it no longer owns. Each file's host descriptor stays open while the map
+# names it: lxk counts it in its host references, once for every address
+# space that holds the map.
+import ritzlib.int_ops { int_max, int_min }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import libvm.machine { PAGE }
+
+import lib.readrun { RUN_BYTES }
+import lib.spans { SPAN_CAP, Span64, SpanSet }
+
+# The files one image reads: the program and its interpreter.
+pub const IMAGE_FILES: i64 = 2
+# Loads of both: libvm's Image has at most eight each.
+pub const IMAGE_LOADS: i64 = 16
+# The bytes a fault fills: the aligned window around the page it touched,
+# one host read of its file.
+pub const FAULT_AROUND: u64 = RUN_BYTES
+
+# Why a file or a load was not added.
+pub enum ImageMapError
+    Full                    # no room for another file, load or range
+    BadLoad                 # its file bytes exceed its memory, or an end wraps
+    NoFile                  # the load names a file the map does not have
+
+# A file the loads read.
+pub struct ImageFile
+    host: i64               # the host descriptor its pages are read through
+    key: u64                # g_names' inode of its host path: no guest may write it
+    kept: bool              # whether its whole pages may go in the page cache
+    cache_as: u64           # the page cache's name for it, when kept
+
+# One PT_LOAD: `memsz` bytes at `vaddr`, the first `filesz` of them the
+# file's from `offset`, the rest zero.
+pub struct ImageLoad
+    file: i64
+    vaddr: u64
+    offset: u64
+    filesz: u64
+    memsz: u64
+
+# The part of one page a load fills from its file: user bytes [lo, hi),
+# which are the file's from offset `at`, in a load whose file bytes end at
+# offset `end`. Empty (lo == hi) on a page of the load's zeroed tail.
+pub struct PagePart
+    file: i64
+    lo: u64
+    hi: u64
+    at: u64
+    end: u64
+
+pub struct ImageMap
+    files: [IMAGE_FILES]ImageFile
+    file_count: i64
+    loads: [IMAGE_LOADS]ImageLoad
+    load_count: i64
+    lazy: SpanSet
+
+impl ImageLoad
+    # [first page, page past the last) of the load's memory.
+    fn pages(self: @ImageLoad) -> Span64
+        Span64 { start: self.vaddr & ~(PAGE - 1), end: page_end(self.vaddr + self.memsz) }
+
+    fn covers(self: @ImageLoad, page: u64) -> bool
+        let span: Span64 = self.pages()
+        span.start <= page < span.end
+
+impl ImageMap
+    # A map that backs nothing.
+    pub fn empty() -> ImageMap
+        let none = ImageFile { host: -1, key: 0, kept: false, cache_as: 0 }
+        let no_load = ImageLoad { file: 0, vaddr: 0, offset: 0, filesz: 0, memsz: 0 }
+        ImageMap {
+            files: [none; IMAGE_FILES], file_count: 0,
+            loads: [no_load; IMAGE_LOADS], load_count: 0, lazy: SpanSet.empty(),
+        }
+
+    # Read loads from host descriptor `host`, the file whose path has inode
+    # `key`, its whole pages kept as `cache_as` when that is Some. The
+    # file's index, for add_load.
+    pub fn add_file(
+        self: @&ImageMap, host: i64, key: u64, cache_as: Option<u64>,
+    ) -> Result<i64, ImageMapError>
+        if self.file_count >= IMAGE_FILES
+            return Err(ImageMapError.Full)
+        let file = match cache_as
+            Some(name) => ImageFile { host: host, key: key, kept: true, cache_as: name }
+            None => ImageFile { host: host, key: key, kept: false, cache_as: 0 }
+        self.files[self.file_count] = file
+        self.file_count += 1
+        Ok(self.file_count - 1)
+
+    # Back the pages of a load of file `file` with it. An empty load backs
+    # nothing. On an error the map is unchanged.
+    pub fn add_load(
+        self: @&ImageMap, file: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64,
+    ) -> Result<(), ImageMapError>
+        if not (0 <= file < self.file_count)
+            return Err(ImageMapError.NoFile)
+        if filesz > memsz or vaddr > U64_TOP - memsz or offset > U64_TOP - filesz
+            return Err(ImageMapError.BadLoad)
+        if page_end(vaddr + memsz) < vaddr + memsz
+            return Err(ImageMapError.BadLoad)
+        if memsz == 0
+            return Ok(())
+        if self.load_count >= IMAGE_LOADS
+            return Err(ImageMapError.Full)
+        let load = ImageLoad {
+            file: file, vaddr: vaddr, offset: offset, filesz: filesz, memsz: memsz,
+        }
+        let span: Span64 = load.pages()
+        match self.lazy.add(span.start, span.end)
+            Ok(_) => pass
+            Err(_) => return Err(ImageMapError.Full)
+        self.loads[self.load_count] = load
+        self.load_count += 1
+        Ok(())
+
+    # The file at `idx`, which add_file gave.
+    pub fn file(self: @ImageMap, idx: i64) -> ImageFile
+        self.files[idx]
+
+    # How many files the map names.
+    pub fn files_named(self: @ImageMap) -> i64
+        self.file_count
+
+    # Whether a load still backs absent page `page`.
+    pub fn backs(self: @ImageMap, page: u64) -> bool
+        self.lazy.holds(page) and self.first_load(page).is_some()
+
+    # Whether a load reads the file whose path has inode `key`.
+    pub fn reads(self: @ImageMap, key: u64) -> bool
+        for i in 0..self.file_count
+            if self.files[i].key == key
+                return true
+        false
+
+    # Back nothing of [start, end) any more: it was unmapped or mapped over.
+    # Err(Full) when cutting a range out of the middle needs a row the set
+    # does not have; the map is unchanged then.
+    pub fn cut(self: @&ImageMap, start: u64, end: u64) -> Result<(), ImageMapError>
+        match self.lazy.cut(start, end)
+            Ok(_) => Ok(())
+            Err(_) => Err(ImageMapError.Full)
+
+    # Load `idx`'s part of page `page`, or None when the load does not cover
+    # it.
+    pub fn part(self: @ImageMap, idx: i64, page: u64) -> Option<PagePart>
+        if not (0 <= idx < self.load_count)
+            return None
+        let load: ImageLoad = self.loads[idx]
+        if not load.covers(page)
+            return None
+        let file_end: u64 = load.vaddr + load.filesz
+        let lo: u64 = if page < load.vaddr then load.vaddr else page
+        var hi: u64 = if page + PAGE < file_end then page + PAGE else file_end
+        if hi < lo
+            hi = lo
+        Some(PagePart {
+            file: load.file, lo: lo, hi: hi, at: load.offset + (lo - load.vaddr),
+            end: load.offset + load.filesz,
+        })
+
+    # The load whose file bytes fill all of page `page` when no other load
+    # covers it: such a page is the file's own page, which the page cache
+    # may hold and share.
+    pub fn sole_whole(self: @ImageMap, page: u64) -> Option<i64>
+        let first: i64 = self.first_load(page)?
+        for i in (first + 1)..self.load_count
+            if self.loads[i].covers(page)
+                return None
+        let load: ImageLoad = self.loads[first]
+        let aligned: bool = (load.vaddr & (PAGE - 1)) == (load.offset & (PAGE - 1))
+        let whole: bool = load.vaddr <= page and page + PAGE <= load.vaddr + load.filesz
+        if aligned and whole then Some(first) else None
+
+    # The pages a fault at `page` fills: the FAULT_AROUND window around it,
+    # inside the pages of the first load that covers it and the range of
+    # `lazy` that holds it. Just `page` when another load covers it too, or
+    # an empty range when nothing backs it.
+    pub fn around(self: @ImageMap, page: u64) -> Span64
+        let first: i64 = match self.first_load(page)
+            Some(i) => i
+            None => return Span64 { start: page, end: page }
+        if not self.lazy.holds(page)
+            return Span64 { start: page, end: page }
+        for i in (first + 1)..self.load_count
+            if self.loads[i].covers(page)
+                return Span64 { start: page, end: page + PAGE }
+        let pages: Span64 = self.loads[first].pages()
+        let window_lo: u64 = page & ~(FAULT_AROUND - 1)
+        var lo: u64 = int_max(window_lo, pages.start)
+        var hi: u64 = int_min(window_lo + FAULT_AROUND, pages.end)
+        for r in 0..SPAN_CAP
+            match self.lazy.at(r)
+                Some(row) =>
+                    if row.start <= page < row.end
+                        lo = int_max(row.start, lo)
+                        hi = int_min(row.end, hi)
+                None => pass
+        Span64 { start: lo, end: hi }
+
+    fn first_load(self: @ImageMap, page: u64) -> Option<i64>
+        for i in 0..self.load_count
+            if self.loads[i].covers(page)
+                return Some(i)
+        None
+
+const U64_TOP: u64 = 0xFFFFFFFFFFFFFFFF
+
+# `addr` rounded up to a page; past the last page it wraps to 0, which
+# add_load refuses.
+fn page_end(addr: u64) -> u64
+    (addr +% (PAGE - 1)) & ~(PAGE - 1)

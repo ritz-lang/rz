@@ -44,8 +44,8 @@ import lib.filekey { FileKey }
 import lib.fileturn { AtFile, Tickets, TurnAt, TurnLine }
 import lib.hostout { lock_hold, LockHold, OutCall }
 import lib.fd {
-    ClosePlan, DupResult, FdChunks, FdFail, FdKind, FdSlot, FdTable, HostRefs, SyncPlan,
-    access_of_flags, FD_CAP, FD_CHUNK,
+    ClosePlan, DupResult, FdAccess, FdChunks, FdFail, FdKind, FdSlot, FdTable, HostRefs,
+    SyncPlan, access_of_flags, FD_CAP, FD_CHUNK,
 }
 import lib.sigqueue { sig_bit, Dispositions, Notice, SharedPending, SignalQueue, SIG_DFL, SIG_IGN }
 import lib.ptimer { Notify, TimerError, TimerEvent, TimerTable, parse_sigevent, PTIMER_CAP }
@@ -68,6 +68,7 @@ import lib.reclock {
 }
 import lib.rights { Flights, FLIGHT_CAP, MESSAGE_FDS_MAX, NO_PIPE }
 import lib.spans { Span64, SpanSet }
+import lib.imagemap { IMAGE_LOADS, ImageFile, ImageMap, PagePart }
 import lib.memlock { LockAll, LockError, LockSet, lock_all_from }
 import lib.rlimit {
     CpuCheck, Limit, LimitError, Limits, RLIMIT_MEMLOCK, RLIMIT_NOFILE, RLIMIT_STACK, SignalOwed,
@@ -121,9 +122,9 @@ import lib.layout {
     AT_SYMLINK_NOFOLLOW, E2BIG, ERANGE, LINUX_CHDIR, LINUX_FCHDIR, EAGAIN, EBADF, ECHILD, EALREADY,
     EDEADLK, EEXIST, EFAULT, EINPROGRESS, ELOOP, EPERM, EPIPE, EINVAL, EISDIR, ELF_FILE_GPA,
     ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG, EBUSY, ENODEV, ENOENT, ENOLCK, ENOMEM,
-    ENOSYS, ENOTDIR, ENOTTY, ESPIPE, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX, FIONCLEX, F_GETFD,
-    F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA, IDTR_GPA, LINUX_ARCH_PRCTL, LINUX_BRK, LINUX_CLOSE,
-    LINUX_CLOSE_RANGE,
+    ENOSYS, ENOTDIR, ENOTTY, ETXTBSY, ESPIPE, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX, FIONCLEX,
+    F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA, IDTR_GPA, LINUX_ARCH_PRCTL, LINUX_BRK,
+    LINUX_CLOSE, LINUX_CLOSE_RANGE,
     LINUX_DUP, LINUX_DUP2, LINUX_DUP3, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL,
     LINUX_FLOCK, LINUX_FSYNC, LINUX_FDATASYNC, LINUX_FORK, LINUX_TKILL, LINUX_TGKILL, LINUX_VFORK,
     LINUX_SETUID, LINUX_SETGID, LINUX_FSTAT, LINUX_FUTEX, LINUX_GETDENTS, LINUX_GETEGID,
@@ -367,6 +368,7 @@ struct Task
     prots: ProtMap          # mmap's and mprotect's, kept there too
     wipes: SpanSet          # what a fork's child finds zeroed (MADV_WIPEONFORK), there too
     grows: SpanSet          # the mappings a fault below grows (MAP_GROWSDOWN), there too
+    image: ImageMap         # the loads its absent image pages are read from, there too
     held: HeldWait          # the wait a stop interrupted, for the continue
     affinity: u64           # sched_setaffinity's CPUs; 0 for every one
     terminal: Terminal      # its process's controlling terminal
@@ -2848,6 +2850,8 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     let host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
+    if opens_for_write(flags) and runs_image(@host)
+        return ETXTBSY
     var made_in: Option<DirInfo> = None
     if (flags & O_CREAT) != 0 and not exclusive and not host_has(@host)
         match creatable(n)
@@ -2889,6 +2893,26 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
         Some(dir) => record_created(n, dir)
         None => pass
     install_host_file(got, n, use, flags)
+
+# Whether open flags `flags` may change the file: write access, or O_TRUNC.
+fn opens_for_write(flags: u64) -> bool
+    match access_of_flags(flags)
+        FdAccess.Write | FdAccess.ReadWrite => true
+        FdAccess.Read | FdAccess.Neither => (flags & O_TRUNC) != 0
+        FdAccess.PathOnly => false
+
+# Whether a running program's image reads the file at host path `host`.
+# Linux refuses to write such a file (ETXTBSY): a page read on its first
+# touch must be the page the program started with.
+fn runs_image(host: @PathBuf) -> bool
+    let key: u64 = g_names.inode(path_ino(@host.bytes, host.len))
+    for slot in 0..g_task_top
+        let live: bool = match g_run[slot].kind
+            RunKind.Ready | RunKind.Running | RunKind.Waiting => true
+            RunKind.Free | RunKind.Zombie => false
+        if live and g_tasks[slot].vm == slot and g_tasks[slot].image.reads(key)
+            return true
+    false
 
 # A descriptor for the host's `file`, opened with `flags` as g_path[0..n]
 # and remembered by its one name (ino_of), so that fstat agrees with stat.
@@ -4128,7 +4152,7 @@ fn bring_in(start: u64, end: u64) -> bool
                 if not grow_stack(va)
                     match first_touch(va)
                         Touch.Backed | Touch.NotLazy => pass
-                        Touch.NoMemory => return false
+                        Touch.NoMemory | Touch.Unread => return false
     true
 
 fn present_leaf(va: u64) -> Option<LeafRef>
@@ -4442,6 +4466,8 @@ fn drop_range(addr: u64, bytes: u64) -> i64
     if vm.locks.unlock(addr, end).is_err() or vm.prots.clear(addr, end).is_err()
         return ENOMEM
     if vm.wipes.cut(addr, end).is_err() or vm.grows.cut(addr, end).is_err()
+        return ENOMEM
+    if vm.image.cut(addr, end).is_err()
         return ENOMEM
     for i in 0..g_anon.len()
         match g_anon.range_at(i)
@@ -6826,11 +6852,14 @@ enum Touch
     Backed
     NotLazy           # no unbacked private page here
     NoMemory
+    Unread            # an image page whose file did not read
 
 fn first_touch(va: u64) -> Touch
     let page: u64 = va & PTE_ADDR
     if page_present(read_cr3(), page)
         return Touch.NotLazy
+    if vm_image().backs(page)
+        return image_touch(page)
     # The heap's pages are absent only where a fork wiped them.
     if not g_break.holds(page, PAGE) and not g_anon.contains(page, PAGE) and not grow_down(page)
         return Touch.NotLazy
@@ -6841,6 +6870,82 @@ fn first_touch(va: u64) -> Touch
         return Touch.NoMemory
     restrict_leaves(page, page + PAGE, prot)
     Touch.Backed
+
+# Read absent image page `page` from the image's files (lib.imagemap), and
+# the absent pages of its fault-around window with it. NotLazy under
+# PROT_NONE, which faults as an unbacked page does.
+fn image_touch(page: u64) -> Touch
+    if vm_prots().first_touch(page).is_none()
+        return Touch.NotLazy
+    let map: @ImageMap = vm_image()
+    let window: Span64 = map.around(page)
+    let cr3: u64 = read_cr3()
+    var run: FileRun = FileRun.empty()
+    var own: Touch = Touch.Backed
+    for i in 0..((window.end - window.start) / PAGE)
+        let p: u64 = window.start + i * PAGE
+        if p == page
+            own = touch_image_page(cr3, @&run, map, p)
+        else if map.backs(p) and not page_present(cr3, p)
+            let _around: Touch = touch_image_page(cr3, @&run, map, p)
+    own
+
+# Fill absent image page `page` under the protection mmap gave it.
+fn touch_image_page(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64) -> Touch
+    let prot: u64 = match vm_prots().first_touch(page)
+        Some(p) => p
+        None => return Touch.NotLazy
+    let filled: Touch = fill_image_page(cr3, run, map, page)
+    match filled
+        Touch.Backed =>
+            if prot != (PROT_READ | PROT_WRITE | PROT_EXEC)
+                restrict_leaves(page, page + PAGE, prot)
+        Touch.NotLazy | Touch.NoMemory | Touch.Unread => pass
+    filled
+
+# Fill image page `page`: the page cache's frame of its file, mapped
+# copy-on-write, when it is one load's whole page of a file the cache may
+# hold; else a private page with each load's part of it.
+fn fill_image_page(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64) -> Touch
+    match kept_part(map, page)
+        Some(part) =>
+            let file: ImageFile = map.file(part.file)
+            match place_kept(cr3, run, file.host, file.cache_as, @page_load(page, @part))
+                Mapped => return Touch.Backed
+                NoMemory => return Touch.NoMemory
+                Unread => return Touch.Unread
+                Private => pass
+        None => pass
+    for i in 0..IMAGE_LOADS
+        match map.part(i, page)
+            Some(part) =>
+                let placed: Touch = fill_private_part(cr3, run, map, page, @part)
+                match placed
+                    Touch.Backed => pass
+                    Touch.NotLazy | Touch.NoMemory | Touch.Unread => return placed
+            None => pass
+    Touch.Backed
+
+# Read one load's part of image page `page` into its private page, which
+# goes again when the file does not read.
+fn fill_private_part(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64, part: @PagePart) -> Touch
+    match place_private(cr3, run, map.file(part.file).host, @page_load(page, part))
+        Mapped => Touch.Backed
+        NoMemory => Touch.NoMemory
+        Unread =>
+            unmap_pages(AnonRange { start: page, end: page + PAGE })
+            Touch.Unread
+        Private => unreachable("place_private places the page")
+
+# The part of page `page` that is one load's whole page of a file the page
+# cache may hold.
+fn kept_part(map: @ImageMap, page: u64) -> Option<PagePart>
+    let load: i64 = map.sole_whole(page)?
+    let part: PagePart = map.part(load, page)?
+    if map.file(part.file).kept then Some(part) else None
+
+fn page_load(page: u64, part: @PagePart) -> PageLoad
+    PageLoad { va: page, lo: part.lo, hi: part.hi, at: part.at, end: part.end }
 
 # Linux's stack_guard_gap: how near a growing mapping may come to one with
 # access below it.
@@ -6880,7 +6985,7 @@ fn grow_down(page: u64) -> bool
 fn touched(va: u64) -> bool
     match first_touch(va)
         Touch.Backed => true
-        Touch.NotLazy | Touch.NoMemory => false
+        Touch.NotLazy | Touch.NoMemory | Touch.Unread => false
 
 fn break_cow(va: u64) -> bool
     fix_fault(va) or grow_stack(va) or touched(va)
@@ -8748,6 +8853,8 @@ fn linux_truncate(path_va: u64, length: i64) -> i64
         Err(e) => return e
     if node_at(@host).is_some()
         return EINVAL
+    if runs_image(@host)
+        return ETXTBSY
     let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, O_WRONLY as i64, 0)
     if fd < 0
         return fd
@@ -8945,6 +9052,8 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     g_tasks[child].files = child
     g_tasks[child].sighand = child
     g_tasks[child].vm = child
+    g_tasks[child].image = g_tasks[g_tasks[g_cur].vm].image
+    hold_image(@g_tasks[child].image)
     set_vcpu(child, process_vcpu(how))
     g_tasks[child].retry = false
     g_tasks[child].stopped = false
@@ -9020,6 +9129,7 @@ fn release_task(idx: i64) -> i64
         drop_mappings(gone, g_tasks[idx].tgid)
         drop_level(gone & PTE_ADDR, 0)
         free_tree(gone & PTE_ADDR, 0)
+    release_image(idx)
     set_kind(idx, RunKind.Free)
     g_tasks[idx].pid = 0
     g_tasks[idx].ppid = 0
@@ -9241,12 +9351,12 @@ fn place_seg_fd(
             Some(file) =>
                 if whole then place_kept(cr3, @&run, program.fd, file, @page) else Placed.Private
             None => Placed.Private
-        match placed
+        let done: Placed = match placed
+            Private => place_private(cr3, @&run, program.fd, @page)
+            Mapped | NoMemory | Unread => placed
+        match done
             Mapped => pass
-            Failed => return false
-            Private =>
-                if not place_private(cr3, @&run, program.fd, @page)
-                    return false
+            Private | NoMemory | Unread => return false
         if p == last
             return true
         if p > U64_MAX - PAGE
@@ -9262,22 +9372,25 @@ struct PageLoad
     at: u64
     end: u64
 
-# Place `page` in a private page, read through `run`: false when the pool is
-# spent or the file does not read.
-fn place_private(cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad) -> bool
+# Place `page` in a private page, read through `run`: Mapped, NoMemory when
+# the pool is spent, or Unread when the file does not read, the page mapped
+# with what it got.
+fn place_private(cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad) -> Placed
     let gpa: u64 = private_page(cr3, page.va)
     if gpa == 0
-        return false
+        return Placed.NoMemory
     if page.lo >= page.hi
-        return true
+        return Placed.Mapped
     let want: u64 = page.hi - page.lo
-    fill_from_run(run, fd, page.at, page.end, gpa + (page.lo - page.va), want) == (want as i64)
+    let got: i64 = fill_from_run(run, fd, page.at, page.end, gpa + (page.lo - page.va), want)
+    if got == (want as i64) then Placed.Mapped else Placed.Unread
 
-# What place_kept did with a page.
+# What placing a page did.
 enum Placed
     Mapped                  # it is mapped, from the cache or read and kept there
     Private                 # not for the cache: the caller places it
-    Failed                  # out of memory, or the file did not read
+    NoMemory                # the pool or the arena is spent
+    Unread                  # the file did not read: it is short, or the host failed
 
 # Map `page`, a whole page of the file, from the page cache as `file`, or
 # read through `run` and kept there.
@@ -9287,18 +9400,19 @@ fn place_kept(cr3: u64, run: @&FileRun, fd: i64, file: u64, page: @PageLoad) -> 
     match g_pc.find(file, index)
         Some(gpa) =>
             if not map_leaf(cr3, va, gpa, true)
-                return Placed.Failed
+                return Placed.NoMemory
             protect_kept(cr3, va)
             return Placed.Mapped
         None => pass
     let gpa: u64 = alloc_cow()
     if gpa == 0
-        return Placed.Failed
+        return Placed.NoMemory
+    if fill_from_run(run, fd, page.at, page.end, gpa, PAGE) != (PAGE as i64)
+        free_cow(gpa)
+        return Placed.Unread
     if not map_leaf(cr3, va, gpa, true)
         free_cow(gpa)
-        return Placed.Failed
-    if fill_from_run(run, fd, page.at, page.end, gpa, PAGE) != (PAGE as i64)
-        return Placed.Failed
+        return Placed.NoMemory
     match g_pc.insert(file, index, gpa)
         Kept => keep_ref(cr3, va, gpa)
         KeptEvicting(gone) =>
@@ -9402,11 +9516,14 @@ fn write_exec_stack(image: @Image, base: u64, given: @PathBuf) -> u64
         return 0
     plan.sp
 
-# A program file open on the host, its first bytes in g_hdr.
+# A program file open on the host, its first bytes in g_hdr. It holds one
+# of the descriptor's host references; an image map that reads the file
+# holds another, so the file stays open as long as either needs it.
 struct Program
     fd: i64
     file_len: u64
     head_len: i64
+    key: u64                # g_names' inode of its host path, 0 when it has none
     cache_as: Option<u64>   # the page cache's name for the file, when its pages may be kept
 
 impl Program
@@ -9418,12 +9535,14 @@ impl Program
 
 impl Drop for Program
     fn drop(self: @&Program)
-        close_native(self.fd)
+        if g_host_refs.release(self.fd)
+            close_native(self.fd)
 
 # The file open on `fd`, taken over: closed with the Program. An errno when
 # it does not read.
 fn program_of(fd: i64) -> Result<Program, i64>
-    var program = Program { fd: fd, file_len: 0, head_len: 0, cache_as: None }
+    g_host_refs.hold(fd)
+    var program = Program { fd: fd, file_len: 0, head_len: 0, key: 0, cache_as: None }
     let end: i64 = hypercall(NATIVE_LSEEK, fd, 0, SEEK_END, 0)
     if end < 0
         return Err(end)
@@ -9447,7 +9566,9 @@ fn open_program(path: StrView) -> Result<Program, i64>
     if fd < 0
         return Err(fd)
     var program: Program = program_of(fd)?
-    program.cache_as = cache_name(fd, path_ino(@host.bytes, host.len))
+    let path_key: u64 = path_ino(@host.bytes, host.len)
+    program.key = g_names.inode(path_key)
+    program.cache_as = cache_name(fd, path_key)
     Ok(program)
 
 # The page cache's name for the program open on host descriptor `fd`, whose
@@ -9505,18 +9626,89 @@ fn named_interp(program: @Program, image: @Image) -> Result<Option<Program>, i64
         return Err(EIO)
     Ok(Some(open_interp(store[0..(image.interp_len as i64)])?))
 
-# `image`, read from `program`, and `interp`, the interpreter it names, in
-# private pages under `cr3`.
+# What an exec put in place: where the program starts, and the loads its
+# absent pages are read from, for the address space to keep.
+struct Loaded
+    planted: Planted
+    map: ImageMap
+
+# `image`, read from `program`, and `interp`, the interpreter it names, under
+# `cr3`. Their pages are read on first touch through the files the map
+# holds; one the map cannot hold is read into private pages now. None, with
+# nothing held, when a load is unusable or memory runs out.
 fn load_program(
     cr3: u64, program: @Program, image: @Image, interp: Option<Program>, brk_floor: u64
-) -> Option<Planted>
+) -> Option<Loaded>
+    var map: ImageMap = ImageMap.empty()
+    if not back_loads(@&map, cr3, program, image)
+        release_files(@map)
+        return None
+    let planted: Planted = match interp
+        Some(found) =>
+            match back_interp(@&map, cr3, @found, brk_floor)
+                Some(placed) => placed
+                None =>
+                    release_files(@map)
+                    return None
+        None => Planted { entry: image.entry, base: 0, brk: brk_floor }
+    Some(Loaded { planted: planted, map: map })
+
+# The interpreter's loads, placed above `brk_floor`, backed in `map`.
+fn back_interp(map: @&ImageMap, cr3: u64, interp: @Program, brk_floor: u64) -> Option<Planted>
+    let plan: InterpPlan = interp_plan(interp, round_up_page(brk_floor))?
+    if back_loads(map, cr3, interp, @plan.image) then Some(plan.planted()) else None
+
+# Back `image`'s loads in `map` with `program`'s file, a host reference to
+# which the map then holds; or, when the map can't name the file, read them
+# into private pages now.
+fn back_loads(map: @&ImageMap, cr3: u64, program: @Program, image: @Image) -> bool
+    match lazy_file(map, program)
+        Some(file) => return add_loads(map, file, image)
+        None => pass
     for s in 0..image.loads
         let seg = image.segs[s]
         if not place_seg_fd(cr3, program, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
-            return None
-    match interp
-        Some(found) => place_interp(cr3, @found, round_up_page(brk_floor))
-        None => Some(Planted { entry: image.entry, base: 0, brk: brk_floor })
+            return false
+    true
+
+# `program`'s file added to `map`, which holds a host reference to it; None
+# when the map can't name it.
+fn lazy_file(map: @&ImageMap, program: @Program) -> Option<i64>
+    if not g_host_refs.tracks(program.fd)
+        return None
+    match map.add_file(program.fd, program.key, program.cache_as)
+        Ok(file) =>
+            g_host_refs.hold(program.fd)
+            Some(file)
+        Err(_) => None
+
+# `image`'s loads, read from file `file` of `map`.
+fn add_loads(map: @&ImageMap, file: i64, image: @Image) -> bool
+    for s in 0..image.loads
+        let seg = image.segs[s]
+        if map.add_load(file, seg.vaddr, seg.offset, seg.filesz, seg.memsz).is_err()
+            return false
+    true
+
+# The image map of the running task's address space.
+fn vm_image() -> @ImageMap
+    @g_tasks[g_tasks[g_cur].vm].image
+
+# One more address space holds `map`'s files.
+fn hold_image(map: @ImageMap)
+    for i in 0..map.files_named()
+        g_host_refs.hold(map.file(i).host)
+
+# Task `slot`'s address space reads its image no more: each file closes
+# with its last holder.
+fn release_image(slot: i64)
+    let map: ImageMap = g_tasks[slot].image
+    g_tasks[slot].image = ImageMap.empty()
+    release_files(@map)
+
+fn release_files(map: @ImageMap)
+    for i in 0..map.files_named()
+        let _closed: Closed = apply_close(ClosePlan.Host(map.file(i).host))
 
 # The address space an image's loads take, in whole pages.
 fn image_bytes(image: @Image) -> u64
@@ -9532,7 +9724,7 @@ fn image_bytes(image: @Image) -> u64
 fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image) -> i64
     match image.within(USER_LO, IMAGE_HI)
         Ok(_) => pass
-        Err(_) => return EINVAL
+        Err(_) => return unplaced(@image)
     let brk_floor: u64 = match image.program_break()
         Some(b) => b
         None => return EINVAL
@@ -9557,8 +9749,12 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
         drop_level(cr3 & PTE_ADDR, 0)
         tables_changed()
         seat_supervisor(PT_GPA, cr3)
+    let vm: i64 = g_tasks[g_cur].vm
+    release_image(vm)
     let planted: Planted = match load_program(cr3, program, @image, interp, brk_floor)
-        Some(placed) => placed
+        Some(loaded) =>
+            g_tasks[vm].image = loaded.map
+            loaded.planted
         None => return fail_exec()
     if not map_stack_top(cr3)
         return fail_exec()
@@ -9581,6 +9777,14 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
     if borrowed
         move_on_exec()
     0
+
+# What execve answers for an image that lies outside the range lxk loads
+# images in, as Linux answers a program it cannot map: ENOMEM. The log says
+# where the image ends.
+fn unplaced(image: @Image) -> i64
+    log_text("lxk: exec: the image does not fit below the stack\n")
+    log_dec('i', 'e', image.program_break().unwrap_or(0))
+    ENOMEM
 
 # A vfork child that exec'd has tables of its own: when the vCPUs run at
 # once it goes to the next vCPU, as a copying fork does, and that vCPU
@@ -9606,18 +9810,6 @@ fn round_up_page(addr: u64) -> u64
     if addr > U64_MAX - (PAGE - 1)
         return addr & PTE_ADDR
     (addr + (PAGE - 1)) & (U64_MAX ^ (PAGE - 1))
-
-# The interpreter's loads in private pages above `floor`. None when the
-# file or its loads are unusable.
-fn place_interp(cr3: u64, interp: @Program, floor: u64) -> Option<Planted>
-    let plan: InterpPlan = interp_plan(interp, floor)?
-    var s: i64 = 0
-    while s < plan.image.loads
-        let seg = plan.image.segs[s]
-        if not place_seg_fd(cr3, interp, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
-            return None
-        s += 1
-    Some(plan.planted())
 
 # Append the NULL-ended user string vector at `vec_va` to g_words. 0, or
 # a negative errno: E2BIG past WORDS_BYTES or WORDS_CAP, as Linux bounds
@@ -9932,6 +10124,11 @@ fn user_page_fault(err: u64, cr2: u64, write: bool) -> i64
             Touch.NoMemory =>
                 if task_ok(g_cur)
                     return SIGKILL_NUM
+            Touch.Unread =>
+                # As Linux answers a page of a mapped file that does not read.
+                if task_ok(g_cur)
+                    g_fault = Fault { addr: cr2, code: BUS_ADRERR }
+                    return SIGBUS_NUM
             Touch.NotLazy => pass
     if write and fix_fault(cr2)
         return 0
@@ -10453,6 +10650,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].files = files
             g_tasks[child].sighand = sighand_of(g_cur)
             g_tasks[child].vm = g_tasks[g_cur].vm
+            g_tasks[child].image = ImageMap.empty()
             set_vcpu(child, thread_vcpu())
             g_tasks[child].retry = false
             g_tasks[child].stopped = false
@@ -18120,6 +18318,15 @@ fn adopt_binds(setup_page: Span<u8>) -> bool
 # The first image and its interpreter in the boot tables. One that lies
 # inside the user window comes from `file`, the staged bytes, into identity
 # pages; a larger one is read from the host's file into private pages.
+# The first program's image under the boot tables, its pages read on first
+# touch through the map task 0 keeps.
+fn boot_loaded(
+    program: @Program, image: @Image, interp: Option<Program>, brk_floor: u64,
+) -> Option<Planted>
+    let loaded: Loaded = load_program(PT_GPA, program, image, interp, brk_floor)?
+    g_tasks[0].image = loaded.map
+    Some(loaded.planted)
+
 fn boot_image(
     tables: @&Tables, exe: @PathBuf, file: [u8], file_len: u64, image: @Image, brk_floor: u64
 ) -> Option<Planted>
@@ -18133,7 +18340,7 @@ fn boot_image(
         match open_program(exe.view())
             Ok(program) =>
                 match named_interp(@program, image)
-                    Ok(interp) => return load_program(PT_GPA, @program, image, interp, brk_floor)
+                    Ok(interp) => return boot_loaded(@program, image, interp, brk_floor)
                     Err(_) => return None
             Err(_) => return None
     let dest: Span<u8> = span_at(USER_LO, (USER_HI - USER_LO) as i64)
@@ -18216,6 +18423,10 @@ fn boot_guest() -> i64
                 Ok(path) => path
                 Err(_) => return stop_at(BootStep.Launch)
         Err(_) => return stop_at(BootStep.Launch)
+    # The first image's pages are read on first touch, the entry's below.
+    g_tasks[0].vm = 0
+    g_tasks[0].prots = ProtMap.empty()
+    g_tasks[0].image = ImageMap.empty()
     let planted: Planted = match boot_image(@&tables, @exe, file, mail.elf_len, @image, brk_floor)
         Some(placed) => placed
         None => return stop_at(BootStep.Load)

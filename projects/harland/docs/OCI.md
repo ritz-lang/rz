@@ -277,7 +277,7 @@ than the default. So is `docker rm -f` of a running container; there is no
 - **The CLI.** Alpine's `docker-cli` package (a PIE, 26.1.5 in the boot test)
   runs, and so does Docker's own static binary where it is linked at
   `0x400000` (29.10.2 in the boot test). lxk loads fixed-address programs
-  between `0x400000` and `0x1fc00000`; Docker's 29.0 to 29.9 static binaries
+  between `0x400000` and `0x7fc00000`; Docker's 29.0 to 29.9 static binaries
   are linked at `0x200000`, where lxk itself is, and `lx` refuses them by name.
 
 Boot test: `tools/test_lx_docker_boot.sh`.

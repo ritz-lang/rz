@@ -1,0 +1,242 @@
+# The loads an exec backs on first touch: which pages they back, what each
+# page holds, and how far a fault reads around it.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import libvm.machine { PAGE }
+
+import lib.imagemap { FAULT_AROUND, IMAGE_FILES, IMAGE_LOADS, ImageMap, ImageMapError, PagePart }
+import lib.spans { Span64 }
+
+const HOST: i64 = 7
+const KEY: u64 = 0x5EED
+
+# hashicorp/aws 6.75.0's provider, as `readelf -lW` gives its loads.
+const TEXT_VADDR: u64 = 0x400000
+const TEXT_BYTES: u64 = 0x182A4B11
+const RODATA_VADDR: u64 = 0x186A5000
+const RODATA_OFFSET: u64 = 0x182A5000
+const RODATA_BYTES: u64 = 0x18429150
+const DATA_VADDR: u64 = 0x30ACF000
+const DATA_OFFSET: u64 = 0x306CF000
+const DATA_FILESZ: u64 = 0x1D9280
+const DATA_MEMSZ: u64 = 0x245EF98
+
+[[test_helper]]
+fn added(map: @&ImageMap, file: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64)
+    match map.add_load(file, vaddr, offset, filesz, memsz)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the load is added"
+
+[[test_helper]]
+fn provider() -> ImageMap
+    var map: ImageMap = ImageMap.empty()
+    let file: i64 = match map.add_file(HOST, KEY, Some(0xCAC4E))
+        Ok(idx) => idx
+        Err(_) =>
+            assert false, "the first file is added"
+            0
+    added(@&map, file, TEXT_VADDR, 0, TEXT_BYTES, TEXT_BYTES)
+    added(@&map, file, RODATA_VADDR, RODATA_OFFSET, RODATA_BYTES, RODATA_BYTES)
+    added(@&map, file, DATA_VADDR, DATA_OFFSET, DATA_FILESZ, DATA_MEMSZ)
+    map
+
+[[test_helper]]
+fn part_of(map: @ImageMap, load: i64, page: u64) -> PagePart
+    match map.part(load, page)
+        Some(found) => found
+        None =>
+            assert false, "the load covers the page"
+            PagePart { file: -1, lo: 0, hi: 0, at: 0, end: 0 }
+
+[[test]]
+fn test_an_image_map_backs_every_page_of_its_loads_and_no_other() -> i32
+    let map: ImageMap = provider()
+    assert map.backs(TEXT_VADDR), "the first page"
+    assert map.backs(0x19000000), "a page in the middle, past 512 MiB"
+    assert map.backs(0x32F2D000), "the last page of the bss, 815 MiB in"
+    assert not map.backs(0x32F2E000), "the page past the end"
+    assert not map.backs(TEXT_VADDR - PAGE), "the page before the start"
+    assert map.backs(0x30ACE000) and map.backs(DATA_VADDR), "the rodata runs on into the data"
+    0
+
+[[test]]
+fn test_a_page_of_text_is_one_whole_page_of_the_file() -> i32
+    let map: ImageMap = provider()
+    let part: PagePart = part_of(@map, 0, 0x412000)
+    assert part.lo == 0x412000 and part.hi == 0x413000, "all of the page"
+    assert part.at == 0x12000, "from the file at the same distance from the load"
+    assert part.end == TEXT_BYTES, "the load's file bytes end there"
+    match map.sole_whole(0x412000)
+        Some(load) =>
+            assert load == 0, "the text load's own page, for the page cache"
+        None =>
+            assert false, "a whole page of one load"
+    0
+
+[[test]]
+fn test_the_last_file_page_of_a_load_is_part_file_part_zero() -> i32
+    let map: ImageMap = provider()
+    let page: u64 = 0x30CA8000
+    let part: PagePart = part_of(@map, 2, page)
+    assert part.lo == page and part.hi == 0x30CA8280, "the file's bytes stop inside the page"
+    assert part.at == 0x308A8000, "from the data load's offset"
+    assert map.sole_whole(page).is_none(), "not the file's whole page"
+    0
+
+[[test]]
+fn test_a_page_of_the_zeroed_tail_reads_nothing() -> i32
+    let map: ImageMap = provider()
+    let part: PagePart = part_of(@map, 2, 0x31000000)
+    assert part.lo == part.hi, "no file bytes"
+    assert map.sole_whole(0x31000000).is_none(), "nothing to keep"
+    assert map.part(0, 0x31000000).is_none(), "the text load does not cover it"
+    0
+
+[[test]]
+fn test_a_fault_fills_the_aligned_window_inside_its_load() -> i32
+    let map: ImageMap = provider()
+    let mid: Span64 = map.around(0x412000)
+    assert mid.start == 0x410000 and mid.end == 0x410000 + FAULT_AROUND, "the window"
+    let first: Span64 = map.around(TEXT_VADDR)
+    assert first.start == TEXT_VADDR and first.end == 0x410000, "from the load's first page"
+    let last: Span64 = map.around(0x186A4000)
+    assert last.start == 0x186A0000 and last.end == RODATA_VADDR, "up to the load's last page"
+    let next: Span64 = map.around(RODATA_VADDR)
+    assert next.start == RODATA_VADDR, "the next load's window starts with it"
+    let none: Span64 = map.around(0x32F2E000)
+    assert none.start == none.end, "nothing past the end"
+    0
+
+[[test]]
+fn test_a_cut_range_is_backed_no_more_and_bounds_the_window() -> i32
+    var map: ImageMap = provider()
+    match map.cut(0x410000, 0x418000)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the set has room for the split"
+    assert not map.backs(0x412000), "unmapped"
+    assert map.backs(0x418000) and map.backs(0x40F000), "either side"
+    let after: Span64 = map.around(0x419000)
+    assert after.start == 0x418000 and after.end == 0x420000, "stops at the cut"
+    let gone: Span64 = map.around(0x412000)
+    assert gone.start == gone.end, "nothing fills an unmapped page"
+    0
+
+# Two loads that share a page: the end of one and the start of the next.
+[[test]]
+fn test_a_page_two_loads_share_is_filled_alone_and_never_kept() -> i32
+    var map: ImageMap = ImageMap.empty()
+    let file: i64 = map.add_file(HOST, KEY, None).unwrap_or(-1)
+    added(@&map, file, 0x401000, 0x1000, 0x800, 0x800)
+    added(@&map, file, 0x401800, 0x1800, 0x1800, 0x1800)
+    assert map.sole_whole(0x401000).is_none(), "two loads fill it"
+    let shared: Span64 = map.around(0x401000)
+    assert shared.start == 0x401000 and shared.end == 0x402000, "the page alone"
+    let second: PagePart = part_of(@map, 1, 0x401000)
+    assert second.lo == 0x401800 and second.hi == 0x402000 and second.at == 0x1800, "its half"
+    0
+
+# A later load over part of an earlier load's whole page takes that page
+# from the cache's reach: the page is no longer the file's own.
+[[test]]
+fn test_a_whole_page_a_later_load_covers_is_never_kept() -> i32
+    var map: ImageMap = ImageMap.empty()
+    let file: i64 = map.add_file(HOST, KEY, Some(3)).unwrap_or(-1)
+    added(@&map, file, 0x500000, 0x100000, 0x2000, 0x2000)
+    added(@&map, file, 0x501800, 0x3800, 0x800, 0x800)
+    match map.sole_whole(0x500000)
+        Some(load) => assert load == 0, "the first page is the first load's alone"
+        None => assert false, "the first page is whole"
+    assert map.sole_whole(0x501000).is_none(), "the second load covers half of it"
+    0
+
+# A load whose address and offset differ within a page can't map the
+# file's pages as they are.
+[[test]]
+fn test_a_load_off_its_file_pages_is_never_kept() -> i32
+    var map: ImageMap = ImageMap.empty()
+    let file: i64 = map.add_file(HOST, KEY, Some(1)).unwrap_or(-1)
+    added(@&map, file, 0x400000, 0x10, 0x4000, 0x4000)
+    assert map.sole_whole(0x401000).is_none(), "the page straddles two of the file's"
+    let part: PagePart = part_of(@map, 0, 0x401000)
+    assert part.at == 0x1010, "read from where the bytes are"
+    0
+
+[[test]]
+fn test_an_image_map_names_the_files_it_reads() -> i32
+    var map: ImageMap = ImageMap.empty()
+    assert not map.reads(KEY), "an empty map reads nothing"
+    let program: i64 = map.add_file(HOST, KEY, Some(3)).unwrap_or(-1)
+    let interp: i64 = map.add_file(HOST + 1, KEY + 1, None).unwrap_or(-1)
+    assert map.reads(KEY) and map.reads(KEY + 1), "both"
+    assert not map.reads(KEY + 2), "and no other"
+    assert map.files_named() == IMAGE_FILES, "two files"
+    assert map.file(program).host == HOST and map.file(program).kept, "the program's"
+    assert map.file(program).cache_as == 3, "with its page cache name"
+    assert map.file(interp).host == HOST + 1 and not map.file(interp).kept, "the interpreter's"
+    0
+
+[[test]]
+fn test_an_image_map_refuses_a_third_file() -> i32
+    var map: ImageMap = ImageMap.empty()
+    for i in 0..IMAGE_FILES
+        assert map.add_file(HOST + i, KEY, None).is_ok(), "room for the program and interpreter"
+    match map.add_file(HOST, KEY, None)
+        Ok(_) =>
+            assert false, "no room"
+        Err(e) =>
+            match e
+                ImageMapError.Full => pass
+                ImageMapError.BadLoad | ImageMapError.NoFile =>
+                    assert false, "Full"
+    0
+
+[[test_helper]]
+fn refused(
+    map: @&ImageMap, file: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64,
+) -> ImageMapError
+    match map.add_load(file, vaddr, offset, filesz, memsz)
+        Ok(_) =>
+            assert false, "the load is refused"
+            ImageMapError.Full
+        Err(e) => e
+
+[[test_helper]]
+fn is_bad(e: ImageMapError) -> bool
+    match e
+        ImageMapError.BadLoad => true
+        ImageMapError.Full | ImageMapError.NoFile => false
+
+[[test]]
+fn test_an_image_map_refuses_loads_that_are_not_well_formed() -> i32
+    var map: ImageMap = ImageMap.empty()
+    match refused(@&map, 0, 0x400000, 0, PAGE, PAGE)
+        ImageMapError.NoFile => pass
+        ImageMapError.Full | ImageMapError.BadLoad =>
+            assert false, "no file yet"
+    let file: i64 = map.add_file(HOST, KEY, None).unwrap_or(-1)
+    assert is_bad(refused(@&map, file, 0x400000, 0, PAGE + 1, PAGE)), "more file than memory"
+    assert is_bad(refused(@&map, file, 0xFFFFFFFFFFFFF000, 0, 0, 0x2000)), "the end wraps"
+    assert is_bad(refused(@&map, file, 0xFFFFFFFFFFFFE001, 0, 0, 0x1000)), "its last page wraps"
+    let late: u64 = 0xFFFFFFFFFFFFFF00
+    assert is_bad(refused(@&map, file, 0x400000, late, 0x200, 0x200)), "the offset wraps"
+    assert not map.backs(0x400000), "nothing was added"
+    assert map.add_load(file, 0x400000, 0, 0, 0).is_ok(), "an empty load is fine"
+    assert not map.backs(0x400000), "and backs nothing"
+    0
+
+[[test]]
+fn test_an_image_map_refuses_a_load_past_its_table() -> i32
+    var map: ImageMap = ImageMap.empty()
+    let file: i64 = map.add_file(HOST, KEY, None).unwrap_or(-1)
+    for i in 0..IMAGE_LOADS
+        let at: u64 = 0x400000 + (i as u64) * 0x10000
+        added(@&map, file, at, 0, PAGE, PAGE)
+    match refused(@&map, file, 0x8000000, 0, PAGE, PAGE)
+        ImageMapError.Full => pass
+        ImageMapError.BadLoad | ImageMapError.NoFile =>
+            assert false, "Full"
+    assert not map.backs(0x8000000), "and backs nothing there"
+    0
