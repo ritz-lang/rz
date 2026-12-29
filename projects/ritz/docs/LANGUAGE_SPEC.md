@@ -478,7 +478,16 @@ plain literal and for the interpolated `println`, `eprintln`, `write` and
 gather the literal text and each placeholder's `Display` into a fixed stack
 buffer and write them in one `write` at the end, so a concurrent writer cannot
 split the line (AGAST #5054); a line past the buffer goes out in buffer-sized
-writes. `Ok(())` means every byte was accepted. The value is `ritzlib.errno`'s
+writes. A plain literal needs no buffer and is one `write` at any length. A
+short write is retried.
+
+A print's values are evaluated before its line is written, as a call's
+arguments are. In `print("n={f()}\n")`, what `f` prints comes first, and if `f`
+exits or panics the line is not written. Once a line is over the buffer size,
+what is already out stays out. A `show` that fails stops the print, and the
+text before it is still written.
+
+`Ok(())` means every byte was accepted. The value is `ritzlib.errno`'s
 `errno_check` of that write's return: a write that fails stops the call, and
 its errno — the kernel's, or `Errno.Io` when the write made no progress — is
 the `Err`. A program without `ritzlib.errno` has no `Errno` to build, so there

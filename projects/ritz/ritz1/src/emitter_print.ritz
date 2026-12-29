@@ -1,7 +1,7 @@
 # ritz1/src/emitter_print.ritz - lowering of the print builtin
 #
-# `print("a={a} b={f(b)}\n")` becomes a write of "a=", the value of `a`, a
-# write of " b=", the value of `f(b)`, and a write of "\n". This is ritz0's
+# `print("a={a} b={f(b)}\n")` gathers "a=", the value of `a`, " b=", the value
+# of `f(b)` and "\n" in a stack buffer, then writes it once. This is ritz0's
 # `_emit_interp_string_print` / `_emit_print_value`, and the output must be
 # byte-identical to ritz0's.
 #
@@ -25,7 +25,7 @@
 #
 # print passes fd 1, eprint fd 2.
 #
-# The module helpers (`@__ritz_print_*`, the implicit Writer's fd sink) are
+# The module helpers (`@__ritz_print_write`, the implicit Writer's fd sink) are
 # defined once per module that uses them, by emit_print_helpers.
 #
 # interp_text.ritz holds the placeholder rules.  The emitter parses no
@@ -309,7 +309,7 @@ fn member_view_of(s: @&EmitterState, e: *Expr) -> ViewOf
 
 # Where a print statement's bytes go.
 enum SinkKind
-    Fd        # the implicit fd: a write syscall per piece
+    Fd        # the implicit fd: gathered in a stack buffer, written once
     Writer    # the Writer the program passed to write/writeln
 
 # `arg` is the Writer argument the impl methods take, built once; for an Fd
@@ -803,6 +803,23 @@ fn fmt_check_count(s: @&EmitterState, sink: *PrintSink, got: i32)
     format_into(s, "  %.{failed} = icmp slt i64 %.{got}, 0\n")
     fmt_stop_if(s, failed, tail)
 
+# fmt_check_count of a self-contained program's own `show`: an fd print writes
+# the text before a refused value, as the shown tail does.
+fn fmt_check_own_count(s: @&EmitterState, sink: *PrintSink, got: i32)
+    if sink.kind == SinkKind.Writer
+        fmt_check_count(s, sink, got)
+        return
+    let tail: i32 = fmt_store_count(s, sink, got)
+    let failed: i32 = s.next_reg()
+    format_into(s, "  %.{failed} = icmp slt i64 %.{got}, 0\n")
+    let refused: i32 = s.next_label()
+    let accepted: i32 = s.next_label()
+    format_into(s, "  br i1 %.{failed}, label %L{refused}, label %L{accepted}\n")
+    s.begin_block(refused)
+    fmt_flush_line(s, sink)
+    format_into(s, "  br label %L{tail}\n")
+    s.begin_block(accepted)
+
 # Stop the print at the register `got`, a show's Result named `result_name`,
 # if it is an Err (tag 1).
 fn fmt_check_shown(s: @&EmitterState, sink: *PrintSink, got: i32, result_name: StrView)
@@ -826,15 +843,20 @@ fn print_result_type(s: @&EmitterState) -> String
         Some(sig) => ir_type_ref(sig.return_type_name)
         None => unreachable("a print has a Result to keep only when it has a Writer")
 
+# Write an fd print's gathered text; the register of
+# @__ritz_fmt_line_flush's answer.
+fn fmt_flush_line(s: @&EmitterState, sink: *PrintSink) -> i32
+    s.ir.line_helpers_used = 1
+    let got: i32 = s.next_reg()
+    format_into(s, "  %.{got} = call i64 @__ritz_fmt_line_flush(")
+    format_into(s, "ptr %.{sink.line}, i64 {sink.fd})\n")
+    got
+
 # The tail the print ends in once every piece is accepted: an fd print's is
 # its one write's; a Writer print's is a kept answer's, which is then Ok.
 fn fmt_final_label(s: @&EmitterState, sink: *PrintSink) -> i32
     if sink.kind == SinkKind.Fd
-        s.ir.line_helpers_used = 1
-        let got: i32 = s.next_reg()
-        format_into(s, "  %.{got} = call i64 @__ritz_fmt_line_flush(")
-        format_into(s, "ptr %.{sink.line}, i64 {sink.fd})\n")
-        return fmt_store_count(s, sink, got)
+        return fmt_store_count(s, sink, fmt_flush_line(s, sink))
     match sink.wrote
         Some(wrote) => return wrote.label
         None => pass
@@ -859,6 +881,9 @@ fn fmt_end_checks(s: @&EmitterState, sink: *PrintSink, span: SrcSpan) -> i32
     match sink.shown
         Some(shown) =>
             s.begin_block(shown.label)
+            if sink.kind == SinkKind.Fd
+                # A show refused: the text before it is still written.
+                fmt_flush_line(s, sink)
             value = shown_result(s, shown.slot, span)
             end_tail(s, meet, value)
         None => pass
@@ -1078,7 +1103,7 @@ fn fmt_call_show(s: @&EmitterState, receiver: *Expr, sink: *PrintSink, span: Src
     let got: i32 = emit_expr_method(s, fmt_method_expr(s, receiver, method, w, span))
     match s.find_fn(FMT_RESULT_FN)
         Some(convert) => fmt_check_shown(s, sink, got, convert.params.param_type_name)
-        None => fmt_check_count(s, sink, got)
+        None => fmt_check_own_count(s, sink, got)
     got
 
 # ---- Derived Debug (LANGUAGE_SPEC §2.6) ----------------------------------
@@ -1557,6 +1582,32 @@ fn refuse_cstr_placeholder(s: @&EmitterState, lit: *Expr, dest: PieceDest) -> bo
     emit_print_error(s, lit, cstr_placeholder_msg(dest))
     true
 
+# Write the compile-time bytes `data` to `fd`; the register of
+# @__ritz_print_write's answer.
+fn print_write_const(s: @&EmitterState, fd: i64, data: StrView) -> i32
+    s.ir.print_helpers_used = 1
+    let idx: i32 = s.add_string(data)
+    let got: i32 = s.next_reg()
+    format_into(s, "  %.{got} = call i64 @__ritz_print_write(")
+    format_into(s, "i64 {fd}, ptr @.str.{idx}, i64 {data.len})\n")
+    got
+
+# An fd print of a literal with no placeholder: its bytes go out from where they
+# are, in one write at any length.
+fn emit_plain_print(s: @&EmitterState, sink: *PrintSink, lit: *Expr) -> i32
+    let body: StrView = raw_body(lit)
+    var out: Pieces = Pieces { dest: PieceDest.Print, sink: sink, k: null, values: 0 }
+    let text: StrView = if lit.kind == ExprKind.CstringLit or unnamed(body)
+        cooked_text(lit)
+    else
+        split_literal(s, @out, lit, body)
+    let count: i32 = fmt_store_count(s, sink, print_write_const(s, sink.fd, text))
+    format_into(s, "  br label %L{count}\n")
+    s.begin_block(count)
+    match sink.count
+        Some(kept) => print_result(s, kept.slot, lit.span)
+        None => unreachable("fmt_store_count keeps the count")
+
 # Lower an interpolated print: literal parts, then each placeholder's
 # Display/Debug, then a newline for println/writeln.  Returns the call's
 # Result<(), Errno> (fmt_end_checks): the first piece that fails stops it.
@@ -1564,6 +1615,8 @@ fn emit_interp_print(s: @&EmitterState, sink: *PrintSink, lit: *Expr, newline: b
     if refuse_cstr_placeholder(s, lit, PieceDest.Print)
         return emit_print_zero(s)
     if sink.kind == SinkKind.Fd
+        if not interp_lit_has_placeholder(lit)
+            return emit_plain_print(s, sink, lit)
         fmt_line_begin(s, sink)
     let body: StrView = raw_body(lit)
     if lit.kind == ExprKind.CstringLit or unnamed(body)
@@ -1612,51 +1665,9 @@ pub fn emit_print_helpers(s: @&EmitterState)
     if s.ir.print_helpers_used == 0 and s.ir.line_helpers_used == 0 and
         not s.ir.fmt_writer_used and not s.ir.sink_write_used
         return
-    let write: StrView = syscall_write_asm()
-    let write_nr: i64 = s.hosted_write_nr()
     format_into(s, "\n; print interpolation helpers (AGAST #1521, #4381), as ritz0's _emit_print_value\n")
-    # A StrView's bytes: one write of exactly len bytes.
-    format_into(s, "define internal void @__ritz_print_bytes(i64 %fd, i64 %p, i64 %n)")
-    s.emit_no_red_zone_attr()
-    format_into(s, " {{\n")
-    format_into(s, "entry:\n")
-    format_into(s, "  %r = {write}(i64 {write_nr}, i64 %fd, i64 %p, i64 %n)\n")
-    format_into(s, "  ret void\n")
-    format_into(s, "}}\n\n")
-    # NUL-terminated bytes at a pointer: strlen, then one write.
-    format_into(s, "define internal void @__ritz_print_cstr(i64 %fd, i64 %p)")
-    s.emit_no_red_zone_attr()
-    format_into(s, " {{\n")
-    format_into(s, "entry:\n")
-    format_into(s, "  %ptr = inttoptr i64 %p to ptr\n")
-    format_into(s, "  br label %scan\n")
-    format_into(s, "scan:\n")
-    format_into(s, "  %n = phi i64 [ 0, %entry ], [ %n1, %next ]\n")
-    format_into(s, "  %cp = getelementptr i8, ptr %ptr, i64 %n\n")
-    format_into(s, "  %c = load i8, ptr %cp\n")
-    format_into(s, "  %nul = icmp eq i8 %c, 0\n")
-    format_into(s, "  br i1 %nul, label %done, label %next\n")
-    format_into(s, "next:\n")
-    format_into(s, "  %n1 = add i64 %n, 1\n")
-    format_into(s, "  br label %scan\n")
-    format_into(s, "done:\n")
-    format_into(s, "  %r = {write}(i64 {write_nr}, i64 %fd, i64 %p, i64 %n)\n")
-    format_into(s, "  ret void\n")
-    format_into(s, "}}\n\n")
-    # bool: `true` or `false`.
-    format_into(s, "@.ritz_print_true = private unnamed_addr constant [4 x i8] c\"true\"\n")
-    format_into(s, "@.ritz_print_false = private unnamed_addr constant [5 x i8] c\"false\"\n")
-    format_into(s, "define internal void @__ritz_print_bool(i64 %fd, i64 %b)")
-    s.emit_no_red_zone_attr()
-    format_into(s, " {{\n")
-    format_into(s, "entry:\n")
-    format_into(s, "  %t = icmp ne i64 %b, 0\n")
-    format_into(s, "  %ptr = select i1 %t, ptr @.ritz_print_true, ptr @.ritz_print_false\n")
-    format_into(s, "  %len = select i1 %t, i64 4, i64 5\n")
-    format_into(s, "  %pi = ptrtoint ptr %ptr to i64\n")
-    format_into(s, "  %r = {write}(i64 {write_nr}, i64 %fd, i64 %pi, i64 %len)\n")
-    format_into(s, "  ret void\n")
-    format_into(s, "}}\n")
+    if s.ir.line_helpers_used == 1 or s.ir.fmt_writer_used or s.ir.print_helpers_used == 1
+        emit_print_write_helper(s)
     if s.ir.line_helpers_used == 1 or s.ir.fmt_writer_used
         emit_line_push_helper(s)
         emit_line_flush_helper(s)
@@ -1708,46 +1719,56 @@ fn emit_line_push_helper(s: @&EmitterState)
     format_into(s, "}}\n\n")
 
 # The buffered print's flush: @__ritz_fmt_line_flush(st, fd) writes `st`'s
-# gathered bytes in one write (retrying a short one), empties the buffer and
-# returns the byte count, the write's -errno, or -EIO when it made no
-# progress (ritzlib's fd_sink, ritzlib.fmt.line's write_out).
+# gathered bytes and returns @__ritz_print_write's answer.  The buffer is empty
+# after a failure too, so a later flush of the same print writes nothing.
 fn emit_line_flush_helper(s: @&EmitterState)
-    let write: StrView = syscall_write_asm()
-    let write_nr: i64 = s.hosted_write_nr()
     format_into(s, "define internal i64 @__ritz_fmt_line_flush(ptr %st, i64 %fd)")
     s.emit_no_red_zone_attr()
     format_into(s, " {{\n")
     format_into(s, "entry:\n")
     format_into(s, "  %posp = getelementptr {{i64, [256 x i8]}}, ptr %st, i32 0, i32 0\n")
-    format_into(s, "  %pos = load i64, ptr %posp\n")
     format_into(s, "  %bufp = getelementptr {{i64, [256 x i8]}}, ptr %st, i32 0, i32 1, i32 0\n")
-    format_into(s, "  br label %flush\n")
-    format_into(s, "flush:\n")
-    format_into(s, "  %done = phi i64 [ 0, %entry ], [ %nd, %advance ]\n")
-    format_into(s, "  %more = icmp slt i64 %done, %pos\n")
-    format_into(s, "  br i1 %more, label %write, label %emptied\n")
+    format_into(s, "  %pos = load i64, ptr %posp\n")
+    format_into(s, "  store i64 0, ptr %posp\n")
+    format_into(s, "  %r = call i64 @__ritz_print_write(i64 %fd, ptr %bufp, i64 %pos)\n")
+    format_into(s, "  ret i64 %r\n")
+    format_into(s, "}}\n\n")
+
+# Where a print's bytes leave: @__ritz_print_write(fd, data, len) writes all
+# `len` bytes, retrying a short write.  Returns `len`, the write's -errno, or
+# -EIO when a write made no progress (ritzlib's fd_sink, ritzlib.fmt.line's
+# write_out).
+fn emit_print_write_helper(s: @&EmitterState)
+    let write: StrView = syscall_write_asm()
+    let write_nr: i64 = s.hosted_write_nr()
+    format_into(s, "define internal i64 @__ritz_print_write(i64 %fd, ptr %data, i64 %len)")
+    s.emit_no_red_zone_attr()
+    format_into(s, " {{\n")
+    format_into(s, "entry:\n")
+    format_into(s, "  br label %loop\n")
+    format_into(s, "loop:\n")
+    format_into(s, "  %done = phi i64 [ 0, %entry ], [ %next, %advance ]\n")
+    format_into(s, "  %more = icmp slt i64 %done, %len\n")
+    format_into(s, "  br i1 %more, label %write, label %written\n")
     format_into(s, "write:\n")
-    format_into(s, "  %off = getelementptr i8, ptr %bufp, i64 %done\n")
-    format_into(s, "  %count = sub i64 %pos, %done\n")
-    format_into(s, "  %pi = ptrtoint ptr %off to i64\n")
-    format_into(s, "  %n = {write}(i64 {write_nr}, i64 %fd, i64 %pi, i64 %count)\n")
+    format_into(s, "  %at = getelementptr i8, ptr %data, i64 %done\n")
+    format_into(s, "  %left = sub i64 %len, %done\n")
+    format_into(s, "  %pi = ptrtoint ptr %at to i64\n")
+    format_into(s, "  %n = {write}(i64 {write_nr}, i64 %fd, i64 %pi, i64 %left)\n")
     format_into(s, "  %neg = icmp slt i64 %n, 0\n")
-    format_into(s, "  br i1 %neg, label %fail, label %zerop\n")
-    format_into(s, "emptied:\n")
-    format_into(s, "  store i64 0, ptr %posp\n")
-    format_into(s, "  ret i64 %done\n")
-    format_into(s, "fail:\n")
-    format_into(s, "  store i64 0, ptr %posp\n")
-    format_into(s, "  ret i64 %n\n")
-    format_into(s, "eio:\n")
-    format_into(s, "  store i64 0, ptr %posp\n")
-    format_into(s, "  ret i64 -5\n")
-    format_into(s, "advance:\n")
-    format_into(s, "  %nd = add i64 %done, %n\n")
-    format_into(s, "  br label %flush\n")
-    format_into(s, "zerop:\n")
+    format_into(s, "  br i1 %neg, label %failed, label %wrote\n")
+    format_into(s, "wrote:\n")
     format_into(s, "  %zero = icmp eq i64 %n, 0\n")
     format_into(s, "  br i1 %zero, label %eio, label %advance\n")
+    format_into(s, "advance:\n")
+    format_into(s, "  %next = add i64 %done, %n\n")
+    format_into(s, "  br label %loop\n")
+    format_into(s, "written:\n")
+    format_into(s, "  ret i64 %len\n")
+    format_into(s, "failed:\n")
+    format_into(s, "  ret i64 %n\n")
+    format_into(s, "eio:\n")
+    format_into(s, "  ret i64 -5\n")
     format_into(s, "}}\n\n")
 
 # The implicit print Writer's sink: append through @__ritz_fmt_line_push,
@@ -1895,11 +1916,8 @@ fn assert_file_str(s: @&EmitterState) -> i32
 
 # write(2, data, len) for bytes known at compile time.
 fn assert_write(s: @&EmitterState, data: StrView)
-    if data.len <= 0
-        return
-    let idx: i32 = s.add_string(data)
-    s.ir.print_helpers_used = 1
-    format_into(s, "  call void @__ritz_print_bytes(i64 2, i64 ptrtoint (ptr @.str.{idx} to i64), i64 {data.len})\n")
+    if data.len > 0
+        print_write_const(s, 2, data)
 
 # The value in i64 register `reg`, printed as `kind` says.
 fn assert_write_reg(s: @&EmitterState, reg: i32, kind: AssertVal)
@@ -2088,11 +2106,12 @@ fn assert_write_site_loc(s: @&EmitterState, line: i32)
     format_into(s, "  br i1 %.{has_r}, label %L{l_site}, label %L{l_own}\n")
     s.begin_block(l_site)
     let fp_r: i32 = s.next_reg()
-    format_into(s, "  %.{fp_r} = load i64, ptr @__ritz_assert_site_file\n")
+    format_into(s, "  %.{fp_r} = load ptr, ptr @__ritz_assert_site_file\n")
     let fl_r: i32 = s.next_reg()
     format_into(s, "  %.{fl_r} = load i64, ptr @__ritz_assert_site_file_len\n")
     s.ir.print_helpers_used = 1
-    format_into(s, "  call void @__ritz_print_bytes(i64 2, i64 %.{fp_r}, i64 %.{fl_r})\n")
+    let got: i32 = s.next_reg()
+    format_into(s, "  %.{got} = call i64 @__ritz_print_write(i64 2, ptr %.{fp_r}, i64 %.{fl_r})\n")
     assert_write(s, ":")
     assert_write_reg(s, line_r, AssertVal.Signed)
     assert_write(s, ": ")

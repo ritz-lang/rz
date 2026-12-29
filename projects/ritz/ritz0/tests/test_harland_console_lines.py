@@ -261,16 +261,19 @@ def test_a_console_line_is_one_write_and_one_take(tmp_path):
     assert not any("serial_drain_output(" in ln for ln in inside), put
 
     # The builtin's lowering, under every compiler: the pieces append
-    # through a helper that holds no syscall, the flush is the one write, and
-    # main itself writes nothing.
+    # through a helper that holds no syscall, the flush hands them to the one
+    # write, and main itself writes nothing.
     for compiler in COMPILERS:
         ir = _compile_ll(compiler, tmp_path, PROGRAM, "one_write")
         push = _ir_fn_body(ir, "__ritz_fmt_line_push")
         assert "(i64 1, " not in push, \
             f"{compiler}: the append helper writes per piece:\n{push}"
         flush = _ir_fn_body(ir, "__ritz_fmt_line_flush")
-        assert flush.count("(i64 1, ") == 1, \
-            f"{compiler}: want one write in the flush:\n{flush}"
+        assert flush.count("__ritz_print_write") == 1 and "(i64 1, " not in flush, \
+            f"{compiler}: want one __ritz_print_write in the flush:\n{flush}"
+        write = _ir_fn_body(ir, "__ritz_print_write")
+        assert write.count("(i64 1, ") == 1, \
+            f"{compiler}: want one write syscall:\n{write}"
         main = _ir_fn_body(ir, "main")
         assert "(i64 1, " not in main, f"{compiler}: main writes directly:\n{main}"
 

@@ -72,8 +72,8 @@ fn main() -> i32
   (`ritzlib.sort`). Don't re-scan from the start for each item.
 - **Batch output.** A syscall per byte or per line dominates everything else.
   Build the output in a `String` or a `Vec<u8>` and write it once
-  (`fd.write_all`), or use a `LineBuf` (`ritzlib.fmt.line`). `print("...")`
-  of one whole line is one write; `print_char` in a loop is one per byte.
+  (`fd.write_all`), or use a `LineBuf` (`ritzlib.fmt.line`). One `print`
+  or `println` call is one write (up to 256 bytes); `print_char` in a loop is one per byte.
 - **Read whole files, once**: `read_file(path)` gives a `String`; parse views
   out of it.
 - **Tables are data.** A `const` array is in read-only memory at no start-up

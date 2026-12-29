@@ -8538,6 +8538,24 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self._fmt_stop_if(
             self.builder.icmp_signed('<', got, ir.Constant(self.i64, 0)), tail)
 
+    def _fmt_check_own_count(self, sink, got: ir.Value) -> None:
+        """_fmt_check_count of a self-contained program's own `show`: an fd
+        print writes the text before a refused value, as the shown tail does."""
+        if sink['kind'] != 'fd':
+            self._fmt_check_count(sink, got)
+            return
+        got = self._convert_type(got, self.i64)
+        slot, tail = self._fmt_outcome(sink, 'count', self.i64)
+        self.builder.store(got, slot)
+        refused = self.current_fn.append_basic_block("fmt.refused")
+        self._fmt_stop_if(
+            self.builder.icmp_signed('<', got, ir.Constant(self.i64, 0)), refused)
+        cont = self.builder.block
+        self.builder.position_at_end(refused)
+        self._fmt_flush_line(sink)
+        self.builder.branch(tail)
+        self.builder.position_at_end(cont)
+
     def _fmt_check_shown(self, sink, got: ir.Value) -> None:
         """Stop the print at a show's Result `got` if it is an Err (tag 1)."""
         slot, tail = self._fmt_outcome(sink, 'shown', got.type)
@@ -8548,14 +8566,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
     def _fmt_end_checks(self, sink, span) -> ir.Value:
         """The print's value, once every piece is accepted or one has failed:
-        an fd print's is its one write's; a Writer print's is a kept answer,
-        which is Ok unless it stopped the print."""
+        an fd print's is its one write's, or a failed show's; a Writer print's
+        is a kept answer, which is Ok unless it stopped the print."""
         outcomes = sink['outcomes']
         if sink['kind'] == 'fd':
             slot, end = self._fmt_outcome(sink, 'count', self.i64)
-            self.builder.store(self.builder.call(
-                self._fmt_line_flush_fn(),
-                [sink['line'], ir.Constant(self.i64, sink['fd'])]), slot)
+            self.builder.store(self._fmt_flush_line(sink), slot)
         elif 'wrote' in outcomes:
             _, end = outcomes['wrote']
         elif 'shown' in outcomes:
@@ -8570,6 +8586,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if kind == 'count':
                 value = self._print_result(self.builder.load(slot), span)
             elif kind == 'shown':
+                if sink['kind'] == 'fd':
+                    # A show refused: the text before it is still written.
+                    self._fmt_flush_line(sink)
                 value = self._emit_shown_result(slot, span)
             else:
                 value = self.builder.load(slot)
@@ -8587,6 +8606,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         for value, block in values:
             merged.add_incoming(value, block)
         return merged
+
+    def _fmt_flush_line(self, sink) -> ir.Value:
+        """Write an fd print's held text; `_fmt_line_flush_fn`'s answer."""
+        return self.builder.call(self._fmt_line_flush_fn(),
+                                 [sink['line'], ir.Constant(self.i64, sink['fd'])])
 
     def _emit_shown_result(self, slot, span) -> ir.Value:
         """`__fmt_result(@slot)`: a show's kept Result as the print's."""
@@ -8739,7 +8763,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if self._display_returns_result(type_name, method, span):
             self._fmt_check_shown(sink, got)
         else:
-            self._fmt_check_count(sink, got)
+            self._fmt_check_own_count(sink, got)
         return got
 
     def _display_returns_result(self, type_name: str, method: str, span) -> bool:
@@ -9024,8 +9048,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
     def _fmt_line_flush_fn(self):
         """@__ritz_fmt_line_flush(st, fd): write `st`'s buffer once, then empty it.
 
-        Returns the byte count, the write's -errno, or -EIO when the write
-        made no progress (ritzlib's fd_sink, ritzlib.fmt.line's write_out).
+        Returns `_print_write_fn`'s answer. The buffer is empty after a
+        failure too, so a later flush of the same print writes nothing.
         """
         name = "__ritz_fmt_line_flush"
         if name in self.module.globals:
@@ -9035,48 +9059,60 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                          ir.FunctionType(self.i64, [st_ty.as_pointer(), self.i64]),
                          name=name)
         fn.linkage = "internal"
-        entry = fn.append_basic_block("entry")
-        flush_b = fn.append_basic_block("flush")
-        write_b = fn.append_basic_block("write")
-        emptied = fn.append_basic_block("emptied")
-        failed = fn.append_basic_block("fail")
-        eio = fn.append_basic_block("eio")
-        advance = fn.append_basic_block("advance")
-        zerop = fn.append_basic_block("zerop")
-        b = ir.IRBuilder(entry)
+        b = ir.IRBuilder(fn.append_basic_block("entry"))
         stt, fd = fn.args
-        posp = b.gep(stt, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])
+        zero = ir.Constant(self.i32, 0)
+        posp = b.gep(stt, [zero, zero])
+        bufp = b.gep(stt, [zero, ir.Constant(self.i32, 1), zero])
         pos = b.load(posp)
-        bufp = b.gep(stt, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 1),
-                           ir.Constant(self.i32, 0)])
-        b.branch(flush_b)
-        b.position_at_end(flush_b)
+        b.store(ir.Constant(self.i64, 0), posp)
+        b.ret(b.call(self._print_write_fn(), [fd, bufp, pos]))
+        return fn
+
+    def _print_write_fn(self):
+        """@__ritz_print_write(fd, data, len): where a print's bytes leave.
+
+        Writes all `len` bytes, retrying a short write. Returns `len`, the
+        write's -errno, or -EIO when a write made no progress (ritzlib's
+        fd_sink, ritzlib.fmt.line's write_out).
+        """
+        name = "__ritz_print_write"
+        if name in self.module.globals:
+            return self.module.globals[name]
+        fn = ir.Function(self.module,
+                         ir.FunctionType(self.i64, [self.i64, self.i8.as_pointer(),
+                                                    self.i64]),
+                         name=name)
+        fn.linkage = "internal"
+        fd, data, length = fn.args
+        entry, loop, write_b, wrote, advance, done_b, failed, eio = (
+            fn.append_basic_block(role) for role in
+            ("entry", "loop", "write", "wrote", "advance", "done", "failed", "eio"))
+        zero = ir.Constant(self.i64, 0)
+        b = ir.IRBuilder(entry)
+        b.branch(loop)
+        b.position_at_end(loop)
         done = b.phi(self.i64)
-        done.add_incoming(ir.Constant(self.i64, 0), entry)
-        b.cbranch(b.icmp_signed('<', done, pos), write_b, emptied)
+        done.add_incoming(zero, entry)
+        b.cbranch(b.icmp_signed('<', done, length), write_b, done_b)
         b.position_at_end(write_b)
-        off = b.gep(bufp, [done])
         saved = self.builder
         self.builder = b
         try:
-            n = self._emit_write_syscall(fd, off, b.sub(pos, done))
+            n = self._emit_write_syscall(fd, b.gep(data, [done]), b.sub(length, done))
         finally:
             self.builder = saved
-        b.cbranch(b.icmp_signed('<', n, ir.Constant(self.i64, 0)), failed, zerop)
-        b.position_at_end(zerop)
-        b.cbranch(b.icmp_unsigned('==', n, ir.Constant(self.i64, 0)), eio, advance)
+        b.cbranch(b.icmp_signed('<', n, zero), failed, wrote)
+        b.position_at_end(wrote)
+        b.cbranch(b.icmp_unsigned('==', n, zero), eio, advance)
         b.position_at_end(advance)
-        nd = b.add(done, n)
-        done.add_incoming(nd, advance)
-        b.branch(flush_b)
-        b.position_at_end(emptied)
-        b.store(ir.Constant(self.i64, 0), posp)
-        b.ret(done)
+        done.add_incoming(b.add(done, n), advance)
+        b.branch(loop)
+        b.position_at_end(done_b)
+        b.ret(length)
         b.position_at_end(failed)
-        b.store(ir.Constant(self.i64, 0), posp)
         b.ret(n)
         b.position_at_end(eio)
-        b.store(ir.Constant(self.i64, 0), posp)
         b.ret(ir.Constant(self.i64, -5))
         return fn
 

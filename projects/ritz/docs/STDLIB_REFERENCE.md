@@ -4388,6 +4388,10 @@ High-level console I/O functions. Numbers and Strings print through the
 `println_cstr`, `print_int`, `print_hex` and `print_string` were deleted
 (AGAST #4565).
 
+Each call is one `write`, except a `println` or `eprintln` of 256 bytes or
+more, which is two: the text, then its newline. A short write is retried.
+These functions return nothing, so an error ends the write.
+
 **Output to stdout**:
 
 | Function | Signature | Description |

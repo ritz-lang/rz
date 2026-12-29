@@ -324,8 +324,12 @@ BAD_SINKS = {
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("shape", sorted(BAD_SINKS))
-def test_a_writer_of_another_sink_type_is_refused(tmp_path, compiler, shape):
+def test_a_writer_of_another_sink_type_is_refused(tmp_path, compiler):
+    for shape in sorted(BAD_SINKS):
+        _refuses_the_sink(tmp_path, compiler, shape)
+
+
+def _refuses_the_sink(tmp_path, compiler, shape):
     # `show` writes nothing: the print is what must be refused.
     show = POINT.replace('raw_write(w, "POINT")', "0")
     start = SHAPE.index("fn raw_write")

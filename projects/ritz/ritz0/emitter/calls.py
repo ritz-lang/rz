@@ -341,12 +341,11 @@ class CallEmitter:
                     # the literal is 3 bytes; sizing it by
                     # characters drops the tail.
                     length = self._utf8_len(s)
-                    # write(out_fd, ptr, length) via syscall; its value is
-                    # the Result of that one write.
-                    got = self._emit_write_syscall(ir.Constant(self.i64, out_fd), ptr, ir.Constant(self.i64, length))
-                    zero = ir.Constant(self.i64, 0)
-                    status = self.builder.select(
-                        self.builder.icmp_signed('<', got, zero), got, zero)
+                    # The bytes are all there already, so they go out from
+                    # where they are, in one write at any length.
+                    status = self.builder.call(
+                        self._print_write_fn(),
+                        [ir.Constant(self.i64, out_fd), ptr, ir.Constant(self.i64, length)])
                     return self._print_result(status, getattr(call, "span", None))
                 elif isinstance(arg, rast.InterpString):
                     # Handle interpolated string - desugar to Display calls
