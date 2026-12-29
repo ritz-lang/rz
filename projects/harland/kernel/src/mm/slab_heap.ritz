@@ -30,6 +30,10 @@
 # a page. A returning slab stays mapped, its slot reserved, until
 # return_pages, which the BSP runs, gives its pages back; until then a CPU
 # that needs a new slab takes a returning one before it commits pages.
+# return_pages takes at most a capped batch off the returning list, unmaps
+# them all, settles once (one flush, then the frames), and only then gives
+# their slots back: a slot is committed again only once no CPU can still
+# reach its old frames.
 #
 # The caller's contract: each CPU passes its own number and runs its calls
 # with interrupts off, since an IRQ that allocated on the same CPU in the
@@ -49,6 +53,8 @@ pub const SLAB_CPU_SPAN: u64 = 0x200000000         # 8 GiB
 pub const SLAB_EMPTY_KEEP: i64 = 2
 # Partial slabs a CPU keeps for each class before the depot gets them.
 pub const SLAB_PARTIAL_KEEP: i64 = 8
+# The most slabs one return_pages gives back (8 MiB).
+pub const SLAB_RETURN_BATCH: i64 = 64
 
 const WORD_BITS: u64 = 64
 # A sub-window's slot map: SLAB_CPU_SPAN / SLAB_BYTES bits.
@@ -57,10 +63,11 @@ const ALL_BITS: u64 = 0xFFFFFFFFFFFFFFFF
 const ADDRESS_TOP: u64 = 0xFFFFFFFFFFFFFFFF
 
 # Where slabs' pages come from. Ranges are one whole slab. commit runs on
-# any CPU; release runs only inside return_pages.
+# any CPU; release and settle run only inside return_pages.
 pub struct SlabPages
     commit: fn(u64, u64) -> bool    # make [start, end) usable; false when out of memory
-    release: fn(u64, u64)           # [start, end) goes back; no CPU may reach it after
+    release: fn(u64, u64)           # unmap [start, end); its frames wait for settle
+    settle: fn()                    # one flush everywhere, then every released frame back
 
 # The heap's window: CPU c's sub-window is the `span` from base + c * span.
 pub struct SlabWindow
@@ -94,6 +101,11 @@ pub enum SlabFreeError
 
 pub enum SlabReclaimError
     NoSuchCpu
+
+# What one return_pages gave back.
+pub struct SlabsReturned
+    slabs: i64
+    more: bool                  # returning slabs are left past the cap
 
 struct ClassCache
     partial: SlabRing           # the head is the current slab
@@ -257,11 +269,9 @@ impl SlabHeap
 
     # Give a slab on no list, with no live object, back to the pages, then
     # its slot to the CPU whose sub-window holds it.
-    fn slab_release(self: @&SlabHeap, s: Slab)
-        s.unformat()
-        let release: fn(u64, u64) = self.pages.release
-        release(s.at, s.at + SLAB_BYTES)
-        let offset: u64 = s.at - self.window.base
+    # The slot of the slab at `at`, whose pages have settled, free again.
+    fn slot_return(self: @&SlabHeap, at: u64)
+        let offset: u64 = at - self.window.base
         let origin: i32 = (offset / self.window.span) as i32
         self.slot_give(origin, ((offset % self.window.span) / SLAB_BYTES) as i64)
         atomic_fetch_sub(@self.committed, 1)
@@ -281,22 +291,35 @@ impl SlabHeap
             ring.unlink(s)
             self.retire(s)
 
-    # Give every returning slab's pages back; the count. The pages' release
-    # takes their translations out of every CPU's TLB, so only a CPU that
-    # may send that shootdown calls this: in the kernel, the BSP.
-    pub fn return_pages(self: @&SlabHeap) -> i64
+    # Give up to `cap` returning slabs' pages back (at most
+    # SLAB_RETURN_BATCH). Their settle takes their translations out of
+    # every CPU's TLB, so only a CPU that may send that shootdown calls
+    # this: in the kernel, the BSP.
+    pub fn return_pages(self: @&SlabHeap, cap: i64) -> SlabsReturned
+        let most: i64 = if cap < SLAB_RETURN_BATCH then cap else SLAB_RETURN_BATCH
+        var taken: [SLAB_RETURN_BATCH]u64 = [0; SLAB_RETURN_BATCH]
+        var n: i64 = 0
         let g: SpinGuard = spin_lock(@self.returning.lock)
-        var out: SlabRing = self.returning.slabs
-        self.returning.slabs = SlabRing.new()
-        spin_unlock(@self.returning.lock, g)
-        let released: i64 = out.count
-        loop
-            let s: Slab = match out.first()
+        while n < most
+            let s: Slab = match self.returning.slabs.first()
                 Some(x) => x
                 None => break
-            out.unlink(s)
-            self.slab_release(s)
-        released
+            self.returning.slabs.unlink(s)
+            taken[n] = s.at
+            n += 1
+        let more: bool = self.returning.slabs.first().is_some()
+        spin_unlock(@self.returning.lock, g)
+        let release: fn(u64, u64) = self.pages.release
+        for i in 0..n
+            let s: Slab = Slab.holding(taken[i])
+            s.unformat()
+            release(s.at, s.at + SLAB_BYTES)
+        if n > 0
+            let settle: fn() = self.pages.settle
+            settle()
+        for i in 0..n
+            self.slot_return(taken[i])
+        SlabsReturned { slabs: n, more: more }
 
     # ------------------------------------------------------------------------
     # The depot

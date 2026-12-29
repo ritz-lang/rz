@@ -11,7 +11,8 @@ import ritzlib.result { Result }
 import mm.slab { Slab, SLAB_BYTES, SLAB_MAX_OBJECT, slab_capacity, slab_class_of }
 import mm.slab_heap {
     SlabHeap, SlabPages, SlabWindow, LockIrq, SlabInitError, SlabAllocError, SlabFreeError,
-    SlabReclaimError, SLAB_MAX_CPUS, SLAB_CPU_SPAN, SLAB_EMPTY_KEEP, SLAB_PARTIAL_KEEP
+    SlabReclaimError, SlabsReturned, SLAB_MAX_CPUS, SLAB_CPU_SPAN, SLAB_EMPTY_KEEP,
+    SLAB_PARTIAL_KEEP, SLAB_RETURN_BATCH
 }
 
 # sync/spin.ritz counts each CPU's held locks by the kernel's
@@ -46,6 +47,13 @@ var g_release_off_bsp: bool = false
 # what that free answered.
 var g_racing_free: u64 = 0
 var g_racing_result: Option<SlabFreeError> = None
+# Slots whose pages release unmapped and settle has not yet given back,
+# how often settle came, and a CPU that allocates while settle runs: the
+# window between the unmap and the frames' return.
+var g_quarantined: [256]bool               # ALL_SLOTS
+var g_settles: i64 = 0
+var g_settle_alloc_cpu: i32 = -1
+var g_settle_alloc: u64 = 0
 
 fn slot_of(addr: u64) -> i64
     ((addr - g_base) / SLAB_BYTES) as i64
@@ -77,12 +85,31 @@ fn fake_release(start: u64, end: u64)
             Ok(_) => g_racing_result = None
             Err(e) => g_racing_result = Some(e)
     g_releases += 1
-    g_committed[slot_of(start)] = false
-    for a in start..end
-        *(a as *u8) = POISON
+    g_quarantined[slot_of(start)] = true
+
+# One flush, then every quarantined slot's frames back, poisoned. Until
+# here each such slot is still committed, so a commit of it is caught.
+fn fake_settle()
+    if not g_returning
+        g_release_off_bsp = true
+    g_settles += 1
+    if g_settle_alloc_cpu >= 0
+        g_settle_alloc = got_or_zero(g_settle_alloc_cpu, BIGGEST)
+    for i in 0..ALL_SLOTS
+        if g_quarantined[i]
+            g_quarantined[i] = false
+            g_committed[i] = false
+            let start: u64 = g_base + (i as u64) * SLAB_BYTES
+            for a in start..start + SLAB_BYTES
+                *(a as *u8) = POISON
+
+fn got_or_zero(cpu: i32, size: u64) -> u64
+    match g_heap.alloc(cpu, size)
+        Ok(p) => p as u64
+        Err(_) => 0
 
 fn fake_pages() -> SlabPages
-    SlabPages { commit: fake_commit, release: fake_release }
+    SlabPages { commit: fake_commit, release: fake_release, settle: fake_settle }
 
 fn window(base: u64, cpus: i32, span: u64) -> SlabWindow
     SlabWindow { base: base, cpus: cpus, span: span }
@@ -102,6 +129,11 @@ fn fresh()
     g_release_off_bsp = false
     g_racing_free = 0
     g_racing_result = None
+    for i in 0..ALL_SLOTS
+        g_quarantined[i] = false
+    g_settles = 0
+    g_settle_alloc_cpu = -1
+    g_settle_alloc = 0
     match g_heap.init(window(g_base, CPUS, SPAN), fake_pages(), LockIrq.LeaveAlone)
         Ok(_) => pass
         Err(_) => g_bad_range = true
@@ -140,10 +172,16 @@ fn free_refused(cpu: i32, p: u64) -> SlabFreeError
             SlabFreeError.NotLive
         Err(e) => e
 
-# The BSP's pass: every returning slab's pages back; the count.
+# The BSP's passes, each capped at a batch, until no returning slab is
+# left: how many slabs' pages came back.
 fn returned() -> i64
     g_returning = true
-    let n: i64 = g_heap.return_pages()
+    var n: i64 = 0
+    loop
+        let r: SlabsReturned = g_heap.return_pages(SLAB_RETURN_BATCH)
+        n += r.slabs
+        if not r.more
+            break
     g_returning = false
     n
 
@@ -565,4 +603,60 @@ fn test_slab_churn_across_cpus_leaks_nothing() -> i32
     assert g_commits == g_releases
     assert not g_bad_range, "every page call was one whole slab"
     assert not g_release_off_bsp, "every page went back in the BSP's pass"
+    0
+
+# A capped pass gives back at most its cap, says what is left, and settles
+# once for the whole batch.
+[[test]]
+fn test_return_pages_is_capped_and_settles_once_per_pass() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(BIGGEST).unwrap_or(0)
+    let slabs: i64 = SLAB_EMPTY_KEEP + 3
+    var ps: [30]u64 = [0; 30]
+    for i in 0..slabs * per_slab
+        ps[i] = got(0, BIGGEST)
+    for i in 0..slabs * per_slab
+        freed(0, ps[i])
+    assert g_heap.slabs_returning() == 3, "the empties past the keep wait"
+    g_returning = true
+    let first: SlabsReturned = g_heap.return_pages(2)
+    assert first.slabs == 2, "the cap"
+    assert first.more, "one is left"
+    assert g_settles == 1, "one settle for the batch"
+    let second: SlabsReturned = g_heap.return_pages(2)
+    g_returning = false
+    assert second.slabs == 1, "the rest"
+    assert not second.more, "nothing left"
+    assert g_settles == 2, "one settle more"
+    assert g_heap.slabs_committed() == SLAB_EMPTY_KEEP, "the keep"
+    assert not g_bad_range, "every range whole and committed"
+    0
+
+# A CPU that needs a new slab while the BSP's settle runs gets one, but
+# never by committing a slot whose pages are still unmapping: those slots
+# stay reserved until their frames are back.
+[[test]]
+fn test_a_slot_under_return_is_not_committed_again_before_settle() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(BIGGEST).unwrap_or(0)
+    let slabs: i64 = SLAB_EMPTY_KEEP + 2
+    var ps: [30]u64 = [0; 30]
+    for i in 0..slabs * per_slab
+        ps[i] = got(1, BIGGEST)
+    for i in 0..slabs * per_slab
+        freed(1, ps[i])
+    assert g_heap.slabs_returning() == 2, "two to return"
+    # Fill CPU 1's kept empties, so its next slab is a fresh commit.
+    var kept: [30]u64 = [0; 30]
+    for i in 0..SLAB_EMPTY_KEEP * per_slab
+        kept[i] = got(1, BIGGEST)
+    let commits: i64 = g_commits
+    g_settle_alloc_cpu = 1
+    g_returning = true
+    let r: SlabsReturned = g_heap.return_pages(SLAB_RETURN_BATCH)
+    g_returning = false
+    assert r.slabs == 2, "both returned"
+    assert g_settle_alloc != 0, "the CPU got its object"
+    assert g_commits == commits + 1, "from a new slab"
+    assert not g_bad_range, "not one in a slot under return"
     0
