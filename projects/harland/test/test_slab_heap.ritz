@@ -8,11 +8,11 @@
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import mm.slab { Slab, SLAB_BYTES, SLAB_MAX_OBJECT, slab_capacity, slab_class_of }
+import mm.slab { Slab, SLAB_BYTES, SLAB_MAX_OBJECT, SLAB_CLASSES, slab_capacity, slab_class_of }
 import mm.slab_heap {
     SlabHeap, SlabPages, SlabWindow, LockIrq, SlabInitError, SlabAllocError, SlabFreeError,
     SlabReclaimError, SlabsReturned, SLAB_MAX_CPUS, SLAB_CPU_SPAN, SLAB_EMPTY_KEEP,
-    SLAB_PARTIAL_KEEP, SLAB_RETURN_BATCH
+    SLAB_PARTIAL_KEEP, SLAB_RETURN_BATCH, SLAB_CACHE_MAX, SLAB_CACHE_BYTES, slab_cache_cap
 }
 
 # sync/spin.ritz counts each CPU's held locks by the kernel's
@@ -149,10 +149,14 @@ fn committed_slots() -> i64
 fn origin_of(p: u64) -> i32
     ((p - g_base) / SPAN) as i32
 
+# An object for `cpu`, from a slab `cpu` owns: only the owner writes a
+# slab's live bits, its cache included.
 [[test_helper]]
 fn got(cpu: i32, size: u64) -> u64
     match g_heap.alloc(cpu, size)
-        Ok(p) => p as u64
+        Ok(p) =>
+            assert Slab.holding(p as u64).is_owned_by(cpu), "from a slab the CPU owns"
+            p as u64
         Err(_) =>
             assert false, "the heap has room"
             0
@@ -541,6 +545,151 @@ fn test_slab_reclaim_gives_every_free_slab_back() -> i32
     0
 
 # ============================================================================
+# The per-CPU cache of freed objects
+# ============================================================================
+
+# Objects in `cpu`'s cache now.
+[[test_helper]]
+fn cached_on(cpu: i32) -> i64
+    match g_heap.cached(cpu)
+        Some(n) => n
+        None =>
+            assert false, "the CPU exists"
+            -1
+
+# Empty `cpu`'s cache: how many objects went back to their slabs.
+[[test_helper]]
+fn flushed(cpu: i32) -> i64
+    match g_heap.flush_cache(cpu)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the CPU exists"
+            -1
+
+[[test]]
+fn test_slab_cache_cap_is_bounded_by_count_and_bytes() -> i32
+    assert slab_cache_cap(16).unwrap_or(-1) == SLAB_CACHE_MAX, "a small class: the count bounds it"
+    assert slab_cache_cap(200).unwrap_or(-1) == SLAB_CACHE_MAX, "200 bytes is the 256 class"
+    assert slab_cache_cap(4096).unwrap_or(-1) == (SLAB_CACHE_BYTES / 4096) as i64, "the bytes bound it"
+    assert slab_cache_cap(16384).unwrap_or(-1) == 1
+    assert slab_cache_cap(BIGGEST).unwrap_or(-1) == 0, "the biggest classes are never cached"
+    assert slab_cache_cap(SLAB_MAX_OBJECT + 1).is_none(), "no class"
+    0
+
+# A cached object is not live: a second free of it, from any CPU, is refused
+# at that free, and the object comes back from alloc once.
+[[test]]
+fn test_slab_cache_refuses_a_double_free_at_the_free() -> i32
+    fresh()
+    let a: u64 = got(0, 200)
+    freed(0, a)
+    assert cached_on(0) == 1, "the free went to the cache"
+    assert free_refused(0, a) == SlabFreeError.NotLive, "local then local"
+    assert free_refused(1, a) == SlabFreeError.NotLive, "local then remote"
+    assert cached_on(0) == 1, "the refusals cached nothing"
+    assert got(0, 200) == a, "the cache serves first"
+    assert got(0, 200) != a, "and only once"
+    assert cached_on(0) == 0
+    freed(0, a)
+    assert cached_on(0) == 1, "handed out again, it is live again"
+    0
+
+[[test]]
+fn test_slab_cache_refuses_a_free_inside_an_object() -> i32
+    fresh()
+    let a: u64 = got(0, 200)
+    assert free_refused(0, a + 16) == SlabFreeError.NotAnObject, "while live"
+    freed(0, a)
+    assert free_refused(0, a + 16) == SlabFreeError.NotAnObject, "while cached"
+    assert free_refused(0, a + 8) == SlabFreeError.NotAnObject, "not even 16-aligned"
+    assert cached_on(0) == 1
+    0
+
+# A free from another CPU takes the remote path: no cache holds an object of
+# a slab its CPU does not own.
+[[test]]
+fn test_slab_cache_takes_only_the_cpus_own_slabs() -> i32
+    fresh()
+    let a: u64 = got(0, 200)
+    freed(1, a)
+    assert cached_on(1) == 0, "not CPU 1's slab"
+    assert cached_on(0) == 0, "and not CPU 0's cache either: CPU 0 collects it"
+    assert free_refused(0, a) == SlabFreeError.NotLive, "freed once already"
+    0
+
+[[test]]
+fn test_slab_cache_is_bounded_and_spills_a_batch() -> i32
+    fresh()
+    let cap: i64 = slab_cache_cap(200).unwrap_or(0)
+    var ps: [40]u64 = [0; 40]
+    for i in 0..cap + 1
+        ps[i] = got(0, 200)
+    for i in 0..cap
+        freed(0, ps[i])
+    assert cached_on(0) == cap, "full"
+    freed(0, ps[cap])
+    assert cached_on(0) == cap - cap / 2 + 1, "the oldest half spilled, the newest kept"
+    let big: u64 = got(0, BIGGEST)
+    freed(0, big)
+    assert cached_on(0) == cap - cap / 2 + 1, "a class with no cache goes to its slab"
+    match g_heap.cached(CPUS)
+        Some(_) => assert false, "no such CPU"
+        None => pass
+    0
+
+# The cache holds its objects' slabs: flushing it lets an emptied slab go
+# back, and reclaim flushes it first.
+[[test]]
+fn test_slab_cache_flush_lets_its_slabs_empty() -> i32
+    fresh()
+    let a: u64 = got(0, 200)
+    freed(0, a)
+    assert g_heap.slabs_committed() == 1
+    assert flushed(0) == 1
+    assert cached_on(0) == 0
+    assert flushed(0) == 0, "nothing left"
+    let b: u64 = got(0, 200)
+    freed(0, b)
+    match g_heap.reclaim(0)
+        Ok(n) => assert n == 1, "the slab, its one object flushed back to it"
+        Err(_) => assert false, "CPU 0 exists"
+    assert cached_on(0) == 0
+    assert returned() == 1
+    assert g_heap.slabs_committed() == 0
+    match g_heap.flush_cache(CPUS)
+        Ok(_) => assert false, "no such CPU"
+        Err(e) => assert e == SlabReclaimError.NoSuchCpu
+    0
+
+const MANY: i64 = 6000
+var g_many: [6000]u64                       # MANY
+
+# A slab given up to the depot takes its cached objects with it: none is
+# left in the cache of a CPU that no longer owns the slab.
+[[test]]
+fn test_slab_cache_objects_leave_with_a_slab_given_to_the_depot() -> i32
+    fresh()
+    let per_slab: i64 = slab_capacity(200).unwrap_or(0)
+    let slabs: i64 = SLAB_PARTIAL_KEEP + 2
+    assert slabs * per_slab <= MANY, "room for every object"
+    for i in 0..slabs * per_slab
+        g_many[i] = got(0, 200)
+    # A few objects of every slab freed, round the slabs, until the cache
+    # has spilled into them often enough to send some to the depot.
+    var round: i64 = 0
+    while g_heap.depot_slabs(200).unwrap_or(0) == 0
+        assert round < per_slab, "the depot gets a slab"
+        for s in 0..slabs
+            freed(0, g_many[s * per_slab + round])
+        round += 1
+    # CPU 1 adopts the depot's slabs; CPU 0's cache serves only its own.
+    while g_heap.depot_slabs(200).unwrap_or(0) > 0
+        got(1, 200)
+    for _ in 0..SLAB_CACHE_MAX + 1
+        got(0, 200)
+    0
+
+# ============================================================================
 # The N-CPU model: churn, then nothing leaks
 # ============================================================================
 
@@ -548,6 +697,8 @@ const LIVE_MAX: i64 = 256
 const CHURN_STEPS: i64 = 40000
 # The BSP gives returning slabs' pages back this often.
 const RETURN_EVERY: i64 = 997
+# A CPU, at random, empties its cache (its idle point) this often.
+const FLUSH_EVERY: i64 = 389
 const CHURN_SIZES: [8]u64 = [8, 24, 100, 200, 700, 3000, 9000, 32768]
 
 struct Held
@@ -587,6 +738,9 @@ fn test_slab_churn_across_cpus_leaks_nothing() -> i32
             assert intact(h.at, h.size, h.tag), "no other object was handed out over it"
             freed(cpu, h.at)
             g_held[slot] = Held { at: 0, size: 0, tag: 0 }
+        assert cached_on(cpu) <= SLAB_CACHE_MAX * SLAB_CLASSES, "every class's cache within its cap"
+        if step % FLUSH_EVERY == 0
+            flushed(rand_below(CPUS as u64) as i32)
         if step % RETURN_EVERY == 0
             returned()
     for i in 0..LIVE_MAX
@@ -597,6 +751,7 @@ fn test_slab_churn_across_cpus_leaks_nothing() -> i32
         match g_heap.reclaim(cpu)
             Ok(_) => pass
             Err(_) => assert false, "every CPU exists"
+        assert cached_on(cpu) == 0, "reclaim emptied the cache"
     returned()
     assert g_heap.slabs_committed() == 0, "every slab back"
     assert committed_slots() == 0
