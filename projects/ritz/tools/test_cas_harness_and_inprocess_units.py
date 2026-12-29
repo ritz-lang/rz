@@ -62,6 +62,48 @@ def test_runner():
     return importlib.import_module("test_runner")
 
 
+# The tests that compile share one closure_template; under `--dist loadgroup`
+# (main.yml's tools/ step) the group keeps them on one worker, so it is
+# compiled once per suite instead of once per test.
+closure_group = pytest.mark.xdist_group("cas_harness_closure")
+
+
+@pytest.fixture(scope="module")
+def closure_template(tmp_path_factory):
+    """A store holding the objects of ritzunit's and ritzlib's closure.
+
+    A cold closure costs ~40 CPU-s of ritz0 a test, and no test here asserts
+    on it. The seed package has another name, sources and test file, so this
+    file's harness and `b` still miss (module identities are package-relative:
+    the same package at another path would hit)."""
+    root = tmp_path_factory.mktemp("closure")
+    pkg = root / "seed"
+    (pkg / "src").mkdir(parents=True)
+    (pkg / "test").mkdir()
+    (pkg / "ritz.toml").write_text(
+        '[package]\nname = "seed"\nversion = "0.1.0"\nsources = ["src"]\n\n'
+        '[build]\ntest_only = true\n')
+    (pkg / "src" / "s.ritz").write_text("pub fn one() -> i32\n    1\n")
+    seed = pkg / "test" / "test_seed.ritz"
+    seed.write_text("import s\n\n[[test]]\nfn test_one() -> i32\n"
+                    "    assert one() == 1\n    0\n")
+    store = root / "cas"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv(cas.CAS_DIR_ENV, str(store))
+        mp.delenv(cas.STATS_LOG_ENV, raising=False)
+        mp.delenv("RITZ_NO_CAS", raising=False)
+        mp.setattr(cas, "STATS", cas.Stats())
+        assert importlib.import_module("test_runner").run_test_file(str(seed))[:2] == (1, 0)
+    return store
+
+
+@pytest.fixture
+def warm_store(private_store, closure_template):
+    """private_store, holding closure_template's entries."""
+    shutil.copytree(closure_template, private_store, dirs_exist_ok=True)
+    return private_store
+
+
 @pytest.fixture
 def buildpy(tmp_path):
     """A fresh build.py, so a monkeypatch cannot leak between tests."""
@@ -125,6 +167,8 @@ def _spy_obj_compiles(monkeypatch, test_runner):
 
 
 @pytest.mark.integration
+@closure_group
+@pytest.mark.usefixtures("warm_store")
 @needs_clang
 def test_the_harness_is_stored_warmed_and_recompiled_on_edit(
         tmp_path, monkeypatch, test_runner):
@@ -165,6 +209,8 @@ def test_the_harness_is_stored_warmed_and_recompiled_on_edit(
 
 
 @pytest.mark.integration
+@closure_group
+@pytest.mark.usefixtures("warm_store")
 @needs_clang
 def test_harness_is_keyed_on_import_interfaces_not_bodies(tmp_path, monkeypatch, test_runner):
     """A body-only edit to an import keeps the harness (its object changes);
@@ -185,17 +231,24 @@ def test_harness_is_keyed_on_import_interfaces_not_bodies(tmp_path, monkeypatch,
 
 
 @pytest.mark.integration
+@closure_group
+@pytest.mark.usefixtures("warm_store")
 @needs_clang
 def test_no_cas_compiles_the_harness_every_time(tmp_path, monkeypatch, test_runner):
+    """Under RITZ_NO_CAS the harness compiles even though the store holds it."""
     _pkg_dir, t = _pkg(tmp_path)
-    monkeypatch.setenv("RITZ_NO_CAS", "1")
     calls = _spy(monkeypatch, test_runner)
-    for _ in range(2):
-        assert test_runner.run_test_file(str(t))[:2] == (1, 0)
-    assert len(calls["harness"]) == 2
+    assert test_runner.run_test_file(str(t))[:2] == (1, 0)
+    assert len(calls["harness"]) == 1
+    calls["harness"].clear()
+    monkeypatch.setenv("RITZ_NO_CAS", "1")
+    assert test_runner.run_test_file(str(t))[:2] == (1, 0)
+    assert len(calls["harness"]) == 1, "RITZ_NO_CAS still served the harness from the store"
 
 
 @pytest.mark.integration
+@closure_group
+@pytest.mark.usefixtures("warm_store")
 @needs_clang
 def test_a_harness_that_does_not_compile_is_not_stored(tmp_path, monkeypatch, test_runner,
                                                        private_store):
@@ -207,8 +260,12 @@ def test_a_harness_that_does_not_compile_is_not_stored(tmp_path, monkeypatch, te
         with pytest.raises(test_runner.BuildFailedError, match="no_such_fn"):
             test_runner.run_test_file(str(t))
     assert len(calls["harness"]) == 2, "a failed harness compile was served from the store"
-    metas = [json.loads(m.read_text()) for m in private_store.rglob("meta/*/*.json")]
-    assert metas and not [m for m in metas if m["module"].endswith("#test-table")]
+    harnesses = {json.loads(m.read_text())["module"]
+                 for m in private_store.rglob("meta/*/*.json")}
+    harnesses = {h for h in harnesses if isinstance(h, str) and h.endswith("#test-table")}
+    # The seed's harness proves harnesses land in this store; this one did not.
+    assert harnesses, "no harness in the store at all: the check is vacuous"
+    assert cas.module_identity(t) + "#test-table" not in harnesses, harnesses
 
 
 @pytest.mark.unit
@@ -246,6 +303,8 @@ def test_harness_key_is_none_for_an_unparseable_import(tmp_path, buildpy, monkey
 
 
 @pytest.mark.integration
+@closure_group
+@pytest.mark.usefixtures("warm_store")
 @needs_clang
 def test_unit_file_runs_no_ritz0_test_subprocess(tmp_path, monkeypatch, buildpy, capsys):
     pkg, t = _pkg(tmp_path)
@@ -265,6 +324,8 @@ def test_unit_file_runs_no_ritz0_test_subprocess(tmp_path, monkeypatch, buildpy,
 
 
 @pytest.mark.integration
+@closure_group
+@pytest.mark.usefixtures("warm_store")
 @needs_clang
 def test_unit_filter_reaches_the_test_binary(tmp_path, monkeypatch, buildpy):
     """`--unit-filter EXPR` (`rz test PKG -k EXPR`) runs only what `-f EXPR` selects."""
@@ -281,6 +342,8 @@ def test_unit_filter_reaches_the_test_binary(tmp_path, monkeypatch, buildpy):
 
 
 @pytest.mark.integration
+@closure_group
+@pytest.mark.usefixtures("warm_store")
 @needs_clang
 @pytest.mark.parametrize("src, status, line", [
     (TEST_SRC.format(want=8), "fail", "✗ test_b.ritz — 0 passed, 1 failed"),
@@ -500,6 +563,8 @@ fn test_over_one_second() -> i32
 
 
 @pytest.mark.integration
+@closure_group
+@pytest.mark.usefixtures("warm_store")
 @needs_clang
 def test_file_line_names_wall_binary_suite_and_a_slow_test(tmp_path, buildpy, capsys):
     """The real verdict printer, fed by a real ritzunit JSON report.

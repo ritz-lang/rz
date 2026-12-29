@@ -639,8 +639,12 @@ def test_the_gate_boots_a_sealed_pool_to_the_greeter_both_ways():
     assert 'cmp "$WORK/before.raw" "$SEALED"' in script, "a refusal must not write"
 
 
-@pytest.mark.integration
-def test_the_prompt_is_not_the_greeter():
+def test_the_prompt_is_not_the_greeter(monkeypatch):
+    # Stub faces: the real ones build angelo (minutes on a host with no
+    # built compiler), and a frame that is not the art is refused before
+    # any glyph is read.
+    stub = (0, {"SMALL": (8, 16, {}), "LARGE": (16, 32, {})})
+    monkeypatch.setattr(fde_session.prism_m1, "_FACES_CACHE", stub)
     prompt = b"P6\n64 48\n255\n" + fde_session.PROMPT_BG * (64 * 48)
     assert not fde_session.is_login(prompt)
 

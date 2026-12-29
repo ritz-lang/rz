@@ -7,8 +7,9 @@ miscompiled (#1497: 30 bogus ritz0-unit failures after a rebase).
 
 These tests drive the *real* ritz1/Makefile against a scratch copy of ritz1/,
 ritzlib/ and runtime/, with RITZ0 overridden by a fake that records which
-sources it compiled and writes trivial IR.  So they check Make's dependency
-graph, not the compiler, and run in seconds.
+sources it compiled and writes trivial IR (and the CAS and clang's object
+step by fakes that copy one empty object).  So they check Make's dependency
+graph, not the compiler.
 """
 
 from __future__ import annotations
@@ -32,7 +33,8 @@ IMPORT_RE = re.compile(r"^\s*(?:pub\s+)?import\s+([A-Za-z_][\w.]*)", re.M)
 # was most of this file's cost in the tools/ budget. Same contract as the
 # python versions below had: record the source ritz0 (or the CAS) was asked
 # to compile, in the shape `_make` parses, and write trivial IR to `-o`'s
-# target.
+# target.  Parameter expansion, not basename/dirname: those were two more
+# processes per module.
 FAKE_RITZ0 = textwrap.dedent(
     """\
     #!/bin/sh
@@ -41,11 +43,11 @@ FAKE_RITZ0 = textwrap.dedent(
         [ "$prev" = "-o" ] && out="$a"
         prev="$a"
     done
-    name=$(basename "$src")
-    case "$(basename "$(dirname "$src")")" in
+    name=${src##*/}; dir=${src%/*}
+    case "${dir##*/}" in
         src) echo "$name" ;;
         *)   echo "ritzlib/$name" ;;
-    esac >> "$(dirname "$0")/compiled.log"
+    esac >> "${0%/*}/compiled.log"
     if [ "$name" = "main.ritz" ]; then
         printf '; fake\\ndefine i32 @main(i32 %%a, ptr %%b, ptr %%c) {\\n  ret i32 0\\n}\\n' > "$out"
     else
@@ -61,17 +63,46 @@ FAKE_CAS_OBJ = textwrap.dedent(
     """\
     #!/bin/sh
     src="$1"; out="$2"
-    echo "ritzlib/$(basename "$src")" >> "$(dirname "$0")/compiled.log"
+    echo "ritzlib/${src##*/}" >> "${0%/*}/compiled.log"
     ll="${out%.*}.ll"
     printf '; fake\\n' > "$ll"
-    exec clang -c "$ll" -o "$out"
+    exec cp "${0%/*}/empty.o" "$out"
     """
 )
 
-pytestmark = pytest.mark.skipif(
-    not (shutil.which("make") and shutil.which("clang") and shutil.which("ld")),
-    reason="needs make, clang and ld",
+# CLANG_OBJ: the fakes' IR is one line, so every module's object is the same
+# empty one, copied rather than compiled (a clang start per module was the
+# next cost after the shell's).  Real IR -- main's, the runtime shims' -- is
+# compiled, so ritz1_bootstrap still links.
+FAKE_CLANG_OBJ = textwrap.dedent(
+    """\
+    #!/bin/sh
+    out=""; in=""; prev=""
+    for a in "$@"; do
+        [ "$prev" = "-o" ] && out="$a"
+        case "$a" in *.ll) in="$a" ;; esac
+        prev="$a"
+    done
+    if [ -n "$in" ] && { IFS= read -r first && ! read -r _; } < "$in" \\
+            && [ "$first" = "; fake" ]; then
+        exec cp "${0%/*}/empty.o" "$out"
+    fi
+    exec clang --target=x86_64-unknown-linux-gnu "$@"
+    """
 )
+
+FAKES = {"fake_ritz0.sh": FAKE_RITZ0, "fake_cas_obj.sh": FAKE_CAS_OBJ,
+         "fake_clang_obj.sh": FAKE_CLANG_OBJ}
+
+pytestmark = [
+    pytest.mark.skipif(
+        not (shutil.which("make") and shutil.which("clang") and shutil.which("ld")),
+        reason="needs make, clang and ld",
+    ),
+    # One worker builds built_tree once: as a module fixture it was built
+    # again by every xdist worker that drew one of these tests.
+    pytest.mark.xdist_group("ritz1_incremental_deps"),
+]
 
 
 def _copy_sources(src: Path, dst: Path) -> None:
@@ -99,17 +130,10 @@ def _copy_sources(src: Path, dst: Path) -> None:
 @pytest.fixture(scope="module")
 def built_tree(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """A scratch projects/ritz with ritz1 fully built by the fake compiler."""
-    tmp_path = tmp_path_factory.mktemp("ritz") / "projects_ritz"
-    tmp_path.mkdir()
-    _copy_sources(ROOT, tmp_path)
-    for name, body in (("fake_ritz0.sh", FAKE_RITZ0), ("fake_cas_obj.sh", FAKE_CAS_OBJ)):
-        p = tmp_path / name
-        p.write_text(body)
-        p.chmod(0o755)
-    (tmp_path / "fake_ritz0.id").write_text("ritz0-v1\n")
-    _make(tmp_path)
-    assert (tmp_path / "ritz1" / "build" / "ritz1_bootstrap").exists()
-    return tmp_path
+    tree = _fresh_tree(tmp_path_factory.mktemp("ritz"))
+    _make(tree)
+    assert (tree / "ritz1" / "build" / "ritz1_bootstrap").exists()
+    return tree
 
 
 @pytest.fixture
@@ -120,22 +144,23 @@ def tree(built_tree: Path, tmp_path: Path) -> Path:
     return dst
 
 
+def _fake_vars(tree: Path) -> list[str]:
+    """The make variables that put the fakes in place of the compilers."""
+    return [
+        f"RITZ0={tree / 'fake_ritz0.sh'}",
+        f"CAS_OBJ={tree / 'fake_cas_obj.sh'}",
+        f"CLANG_OBJ={tree / 'fake_clang_obj.sh'}",
+        f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}",
+    ]
+
+
+def _make_args(tree: Path, *extra: str) -> list[str]:
+    return ["make", "-C", str(tree / "ritz1"), "ritz1_bootstrap", *_fake_vars(tree), *extra]
+
+
 def _make_proc(tree: Path, *extra: str) -> subprocess.CompletedProcess:
     """Run `make -C ritz1 ritz1_bootstrap` with the fakes, plus `extra` make arguments."""
-    return subprocess.run(
-        [
-            "make",
-            "-C",
-            str(tree / "ritz1"),
-            "ritz1_bootstrap",
-            f"RITZ0={tree / 'fake_ritz0.sh'}",
-            f"CAS_OBJ={tree / 'fake_cas_obj.sh'}",
-            f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}",
-            *extra,
-        ],
-        capture_output=True,
-        text=True,
-    )
+    return subprocess.run(_make_args(tree, *extra), capture_output=True, text=True)
 
 
 def _make(tree: Path) -> list[str]:
@@ -187,10 +212,11 @@ def test_a_module_the_compiler_skips_is_not_compiled_again(tree: Path) -> None:
     skipping = tree / "skipping_ritz0.sh"
     skipping.write_text(f'#!/bin/sh\necho "$1" >> {log}\n')
     skipping.chmod(0o755)
-    _make_newer(tree, tree / "ritz1" / "src" / "tokens_gen.ritz")
+    # main.ritz: no module imports it, so only it is asked again.
+    _make_newer(tree, tree / "ritz1" / "src" / "main.ritz")
     first = _make_proc(tree, f"RITZ0={skipping}")
     assert first.returncode == 0, first.stdout + first.stderr
-    assert "src/tokens_gen.ritz" in log.read_text().split()
+    assert log.read_text().split() == ["src/main.ritz"]
     log.unlink()
     second = _make_proc(tree, f"RITZ0={skipping}")
     assert second.returncode == 0, second.stdout + second.stderr
@@ -269,9 +295,7 @@ def _seeded_make(tree: Path, *extra: str) -> subprocess.CompletedProcess:
     """`make -C ritz1 <extra>` with the fakes and FAKE_SEED as the compiler
     seed-compiler.sh resolves any key to (its RZ_SEED_COMPILER source)."""
     return subprocess.run(
-        ["make", "-C", str(tree / "ritz1"), *extra,
-         f"RITZ0={tree / 'fake_ritz0.sh'}", f"CAS_OBJ={tree / 'fake_cas_obj.sh'}",
-         f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}",
+        ["make", "-C", str(tree / "ritz1"), *extra, *_fake_vars(tree),
          f"SEED_COMPILER_SH={tree / 'fake_seed' / 'resolve.sh'}"],
         capture_output=True, text=True,
         env={**os.environ, "RZ_SEED_COMPILER": str(tree / "fake_seed" / "ritz1"),
@@ -298,7 +322,7 @@ def test_a_base_seeded_build_keeps_its_seed(tree: Path) -> None:
     seed = tree / "fake_seed" / "ritz1"
     seed.parent.mkdir()
     seed.write_text(FAKE_RITZ0.replace(
-        '"$(dirname "$0")/compiled.log"', '"${FAKE_SEED_LOG:?}"'))
+        '"${0%/*}/compiled.log"', '"${FAKE_SEED_LOG:?}"'))
     seed.chmod(0o755)
     resolve = seed.parent / "resolve.sh"
     resolve.write_text('#!/bin/sh\nprintf "%s\\n" "$RZ_SEED_COMPILER"\n')
@@ -463,22 +487,15 @@ def _fresh_tree(tmp_path: Path) -> Path:
     tree = tmp_path / "projects_ritz"
     tree.mkdir()
     _copy_sources(ROOT, tree)
-    for name, body in (("fake_ritz0.sh", FAKE_RITZ0), ("fake_cas_obj.sh", FAKE_CAS_OBJ)):
+    for name, body in FAKES.items():
         p = tree / name
         p.write_text(body)
         p.chmod(0o755)
+    (tree / "fake.ll").write_text("; fake\n")
+    subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", "-c", str(tree / "fake.ll"),
+                    "-o", str(tree / "empty.o")], check=True, capture_output=True)
     (tree / "fake_ritz0.id").write_text("ritz0-v1\n")
     return tree
-
-
-def _make_args(tree: Path, *extra: str) -> list[str]:
-    return [
-        "make", "-C", str(tree / "ritz1"), "ritz1_bootstrap",
-        f"RITZ0={tree / 'fake_ritz0.sh'}",
-        f"CAS_OBJ={tree / 'fake_cas_obj.sh'}",
-        f"RITZ0_ID=cat {tree / 'fake_ritz0.id'}",
-        *extra,
-    ]
 
 
 @pytest.mark.integration

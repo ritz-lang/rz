@@ -64,7 +64,7 @@ def test_ritz0_half_runs_every_inproc_test():
 
 
 def test_incremental_deps_build_test_is_not_a_ratchet():
-    """test_ritz1_incremental_deps.py builds ritz1 four times (~50 s): a build
+    """test_ritz1_incremental_deps.py builds ritz1 seven times (~150 CPU-s): a build
     test, not a source ratchet (AGAST #4672).  It stays in tools-unit, which
     runs all of tools/."""
     tools = [ln for ln in _pytest_lines() if "tools/test_" in ln]
