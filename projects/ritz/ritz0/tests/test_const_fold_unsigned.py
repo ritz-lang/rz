@@ -73,6 +73,14 @@ def _rows():
                  "const D: u64 = C / 3 + E\n", 6148914691236517202 + 8))
     # A literal only a u64 can hold makes the fold unsigned.
     rows.append(("literal", "const D: u64 = 0xFFFFFFFFFFFFFFF8 % 10\n", 8))
+    # A computed u64 const past 2^63 is an operand of the next one: the
+    # kernel heap's window, one band's base named after the window's.
+    rows.append(("chain_alias", "const C: u64 = 0xFFFF810000000000\nconst E: u64 = C\n"
+                 "const D: u64 = E + 0x2000000000\n", _wrap(0xFFFF812000000000, 64, True)))
+    rows.append(("chain_not", "const C: u64 = ~7\nconst D: u64 = C - 1\n",
+                 _wrap(U64 - 1, 64, True)))
+    rows.append(("chain_sum", "const C: u64 = 0xFFFF810000000000\nconst E: u64 = C + 0\n"
+                 "const D: u64 = E + E % 16 + 1\n", _wrap(0xFFFF810000000001, 64, True)))
     return rows
 
 
