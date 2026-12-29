@@ -1,0 +1,380 @@
+# A read the device has queued and not finished (DeviceError.Pending, a
+# gather pass's cache miss in a storage service) on a Mirror(2) pool, or on
+# one device whose nodes are Dup. The operation stops with Pending and
+# leaves nothing behind: no finding, no damage record, no repair, no
+# change to the open group. Run again once the read has landed, it reads;
+# if the read lands bad (fails, or rotted), that is damage as ever.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import goliath.format { BLOCK_SIZE }
+import goliath.ref { Edge, Laddr }
+import goliath.pool { POOL_TREE }
+import goliath.pool_read { node_verified }
+import goliath.pool_finding { Finding }
+import goliath.pool_mount { PoolDevices }
+import goliath.pool_space { PoolSpace }
+import goliath.txg { Groups, TxgError }
+import goliath.tree { TreeError, StoreError }
+import goliath.tree_block { VerifiedNode }
+import goliath.tree_body { BranchEntry, decode_branch_body }
+import goliath.damage { Damage, DamageWhy, damage_list }
+import goliath.file_data { file_create, file_write, file_read }
+import goliath.file_records { FileError, extent_of }
+import test.support.sim_device { Lasting }
+import test.support.sim_labels { SimLabels }
+import test.support.file_volume { owner, at, bytes_of, same }
+import goliath.volume { Volume, VolumeError }
+import test.support.sim_pool { POOL_SECTORS, formatted_on, opened, checks_clean, small_records }
+
+type Pool = Groups<PoolDevices<SimLabels>, PoolSpace>
+type Vol = Volume<PoolDevices<SimLabels>, PoolSpace>
+
+# The volume's clock, in the tests' seconds.
+const T1: i64 = 1000
+
+# A byte inside a record's data.
+const RECORD_DAMAGE: i64 = 7
+
+# One record's file, and one long enough to split the tree's root.
+const ONE_RECORD_FILE: i64 = 5000
+const SPLITTING_FILE: i64 = 1048576
+
+[[test_helper]]
+fn file_of(g: @&Pool, ino: u64, len: i64, seed: i64)
+    match file_create(g, ino, @owner(), at(1))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "create"
+    let data: Vec<u8> = bytes_of(len, seed)
+    match file_write(g, ino, 0, data[0..len], at(2), small_records())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+[[test_helper]]
+fn commit(g: @&Pool)
+    match g.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+
+# A pool on `devices` devices of one region each holding file 2 of `len`
+# bytes, committed and opened again, so its reads go to the devices.
+[[test_helper]]
+fn pool_with(devices: i64, len: i64) -> Pool
+    var g: Pool = opened(formatted_on(devices, POOL_SECTORS))
+    file_of(@&g, 2, len, 1)
+    commit(@&g)
+    opened(g.close().close())
+
+[[test_helper]]
+fn record_at(g: @&Pool, index: u64) -> Laddr
+    match extent_of(g, 2, index)
+        Ok(found) =>
+            match found
+                Some(e) => e.hint.at
+                None =>
+                    assert false, "the record exists"
+                    Laddr { block: 0 }
+        Err(_) =>
+            assert false, "extent"
+            Laddr { block: 0 }
+
+# The first leaf below the root of a split tree; the open group holds the
+# root, so a read goes to the devices for the leaves.
+[[test_helper]]
+fn first_leaf(g: @&Pool) -> Laddr
+    let root: Edge = match g.last_committed()
+        Some(c) => c.root
+        None =>
+            assert false, "a committed state"
+            return Laddr { block: 0 }
+    let devs: [SimLabels] = g.device().all()
+    let node: VerifiedNode = match node_verified<SimLabels>(@&devs[0], @root, None)
+        Ok(n) => n
+        Err(_) =>
+            assert false, "the root verifies"
+            return Laddr { block: 0 }
+    match node.view(POOL_TREE)
+        Ok(view) =>
+            assert view.header.level > 0, "the root is a branch"
+            match decode_branch_body(view.body, view.places, view.header.count as i64)
+                Ok(children) =>
+                    let child: BranchEntry = children[0]
+                    child.hint.at
+                Err(_) =>
+                    assert false, "the root's items decode"
+                    Laddr { block: 0 }
+        Err(_) =>
+            assert false, "the root's view"
+            Laddr { block: 0 }
+
+fn read_back(g: @&Pool, len: i64) -> Result<Vec<u8>, FileError>
+    var out: Vec<u8> = vec_zeroed<u8>(len)
+    file_read(g, 2, 0, out[0..len])?
+    Ok(out)
+
+fn pending_store(why: StoreError) -> bool
+    match why
+        StoreError.Pending => true
+        _ => false
+
+# Whether a file read was refused because a read is pending, as a record's
+# own read (Store) or a node's on the way to it (Txg).
+fn refused_as_pending(why: FileError) -> bool
+    match why
+        FileError.Store(s) => pending_store(s)
+        FileError.Txg(e) =>
+            match e
+                TxgError.Tree(t) =>
+                    match t
+                        TreeError.Store(s) => pending_store(s)
+                        _ => false
+                _ => false
+        _ => false
+
+# A read of file 2 refused as pending.
+[[test_helper]]
+fn refused_pending(g: @&Pool, len: i64)
+    match read_back(g, len)
+        Ok(_) =>
+            assert false, "no bytes while a read is pending"
+        Err(why) =>
+            assert refused_as_pending(why), "Pending"
+
+# The whole of file 2, which reads.
+[[test_helper]]
+fn reads(g: @&Pool, len: i64, seed: i64)
+    match read_back(g, len)
+        Ok(got) =>
+            let want: Vec<u8> = bytes_of(len, seed)
+            same(@got, @want)
+        Err(_) =>
+            assert false, "the file reads"
+
+[[test_helper]]
+fn listed(g: @&Pool) -> Vec<Damage>
+    match damage_list(g)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the damage records list"
+            unreachable("the assert stops the test")
+
+# Nothing a pending read may leave: no finding, no repair queued, no
+# damage record, no change in the open group.
+[[test_helper]]
+fn untouched(g: @&Pool)
+    assert g.device().read_findings().len == 0, "no finding"
+    assert g.device().repairs_queued() == 0, "no repair"
+    assert not g.is_dirty(), "the open group is clean"
+    assert listed(g).len() == 0, "no damage record"
+
+fn rot(dev: @&SimLabels, block: Laddr)
+    dev.sim.damage_byte(block.block as i64 * BLOCK_SIZE + RECORD_DAMAGE, 0x01)
+
+[[test]]
+fn test_pending_record_read_stops_and_leaves_nothing() -> i32
+    for devices in 1..3
+        var g: Pool = pool_with(devices, ONE_RECORD_FILE)
+        let record: Laddr = record_at(@&g, 0)
+        g.device().device(0).pend_block_reads(record, 1)
+        refused_pending(@&g, ONE_RECORD_FILE)
+        untouched(@&g)
+        reads(@&g, ONE_RECORD_FILE, 1)
+        untouched(@&g)
+    0
+
+[[test]]
+fn test_pending_read_on_side_a_does_not_fall_back_to_side_b() -> i32
+    var g: Pool = pool_with(2, ONE_RECORD_FILE)
+    let record: Laddr = record_at(@&g, 0)
+    g.device().device(0).pend_block_reads(record, 1)
+    rot(g.device().device(1), record)
+    refused_pending(@&g, ONE_RECORD_FILE)
+    untouched(@&g)
+    0
+
+[[test]]
+fn test_pending_node_read_stops_and_leaves_nothing() -> i32
+    for devices in 1..3
+        var g: Pool = pool_with(devices, SPLITTING_FILE)
+        let leaf: Laddr = first_leaf(@&g)
+        g.device().device(0).pend_block_reads(leaf, 1)
+        refused_pending(@&g, 100)
+        untouched(@&g)
+        reads(@&g, SPLITTING_FILE, 1)
+        untouched(@&g)
+    0
+
+[[test]]
+fn test_pending_record_that_then_fails_everywhere_is_damaged_and_recorded() -> i32
+    var g: Pool = pool_with(2, ONE_RECORD_FILE)
+    let record: Laddr = record_at(@&g, 0)
+    g.device().device(0).pend_block_reads(record, 1)
+    refused_pending(@&g, ONE_RECORD_FILE)
+    for d in 0..2
+        g.device().device(d).fail_block_reads(record, 1, Lasting.ForGood)
+    match read_back(@&g, ONE_RECORD_FILE)
+        Ok(_) =>
+            assert false, "no copy reads"
+        Err(why) =>
+            match why
+                FileError.Damaged(lost) =>
+                    match lost.why
+                        DamageWhy.Unreadable => pass
+                        _ =>
+                            assert false, "unreadable"
+                _ =>
+                    assert false, "Damaged"
+    assert g.device().read_findings().len == 2, "one finding a side"
+    assert listed(@&g).len() == 1, "the record is noted"
+    0
+
+[[test]]
+fn test_pending_record_that_then_lands_rotted_heals_from_the_other_side() -> i32
+    var g: Pool = pool_with(2, ONE_RECORD_FILE)
+    let record: Laddr = record_at(@&g, 0)
+    g.device().device(0).pend_block_reads(record, 1)
+    refused_pending(@&g, ONE_RECORD_FILE)
+    rot(g.device().device(0), record)
+    reads(@&g, ONE_RECORD_FILE, 1)
+    let found: [Finding] = g.device().read_findings()
+    assert found.len == 1, "the rotted side is a finding"
+    match found[0]
+        Finding.Record(d, where) =>
+            assert d == 0, "side A"
+            assert where.block == record.block, "the record"
+        _ =>
+            assert false, "a record finding"
+    assert g.device().repairs_queued() == 1, "its rewrite is queued"
+    file_of(@&g, 3, 100, 2)
+    commit(@&g)
+    checks_clean(g.device().all())
+    0
+
+[[test]]
+fn test_pending_record_that_then_lands_rotted_on_both_sides_is_damaged() -> i32
+    var g: Pool = pool_with(2, ONE_RECORD_FILE)
+    let record: Laddr = record_at(@&g, 0)
+    g.device().device(0).pend_block_reads(record, 1)
+    refused_pending(@&g, ONE_RECORD_FILE)
+    for d in 0..2
+        rot(g.device().device(d), record)
+    match read_back(@&g, ONE_RECORD_FILE)
+        Ok(_) =>
+            assert false, "no side holds it"
+        Err(why) =>
+            match why
+                FileError.Damaged(lost) =>
+                    match lost.why
+                        DamageWhy.Unreadable =>
+                            assert false, "both sides read, and did not verify"
+                        _ => pass
+                _ =>
+                    assert false, "Damaged"
+    assert g.device().read_findings().len == 2, "one finding a side"
+    assert listed(@&g).len() == 1, "the record is noted"
+    0
+
+# Small files beside /f enough to split the tree's root.
+const SPLITTING_FILES: i64 = 300
+
+# A volume whose /f holds `len` bytes, beside `others` small files:
+# written, committed, and the pool opened again.
+[[test_helper]]
+fn volume_with_file(len: i64, others: i64) -> Vol
+    var v: Vol = match Volume.open(opened(formatted_on(2, POOL_SECTORS)), T1)
+        Ok(vol) => vol
+        Err(_) =>
+            assert false, "the volume opens"
+            unreachable("the assert stops the test")
+    let data: Vec<u8> = bytes_of(len, 1)
+    match v.write("/f", data[0..len], None, false, T1)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+    for i in 0..others
+        var path: String = string_new()
+        format_into(@&path, "/g{i}")
+        match v.write(path.as_view(), data[0..1], None, false, T1)
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "write"
+    match v.commit()
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "commit"
+    match Volume.open(opened(v.into_groups().close().close()), T1)
+        Ok(again) => again
+        Err(_) =>
+            assert false, "the volume opens again"
+            unreachable("the assert stops the test")
+
+# A read of /f, which the volume refuses as Pending.
+[[test_helper]]
+fn volume_refused_pending(v: @&Vol)
+    match v.read("/f")
+        Ok(_) =>
+            assert false, "no bytes while a read is pending"
+        Err(why) =>
+            match why
+                VolumeError.Pending => pass
+                _ =>
+                    assert false, "VolumeError.Pending"
+
+[[test]]
+fn test_pending_record_read_is_pending_through_the_volume() -> i32
+    var v: Vol = volume_with_file(ONE_RECORD_FILE, 0)
+    let ino: u64 = match v.stat("/f")
+        Ok(st) => st.ino
+        Err(_) =>
+            assert false, "stat"
+            0
+    let record: Laddr = match extent_of(v.groups(), ino, 0)
+        Ok(found) =>
+            match found
+                Some(e) => e.hint.at
+                None =>
+                    assert false, "the record exists"
+                    return 1
+        Err(_) =>
+            assert false, "extent"
+            return 1
+    v.groups().device().device(0).pend_block_reads(record, 1)
+    volume_refused_pending(@&v)
+    untouched(v.groups())
+    match v.read("/f")
+        Ok(got) =>
+            let want: Vec<u8> = bytes_of(ONE_RECORD_FILE, 1)
+            same(@got, @want)
+        Err(_) =>
+            assert false, "/f reads once the read has landed"
+    0
+
+# A stat of /f reads only nodes; with every node but the root shed, below
+# a root that is a branch, it reads a leaf first. Every block of device 0
+# is pending, once, so that read is.
+[[test]]
+fn test_pending_node_read_is_pending_through_the_volume() -> i32
+    var v: Vol = volume_with_file(ONE_RECORD_FILE, SPLITTING_FILES)
+    first_leaf(v.groups())
+    v.groups().set_node_budget(1)
+    let blocks: i64 = v.groups().device().device(0).byte_count() / BLOCK_SIZE
+    v.groups().device().device(0).pend_block_reads(Laddr { block: 0 }, blocks)
+    match v.stat("/f")
+        Ok(_) =>
+            assert false, "no stat while a node's read is pending"
+        Err(why) =>
+            match why
+                VolumeError.Pending => pass
+                _ =>
+                    assert false, "VolumeError.Pending"
+    untouched(v.groups())
+    match v.stat("/f")
+        Ok(st) =>
+            assert st.size == ONE_RECORD_FILE as u64, "/f's size"
+        Err(_) =>
+            assert false, "/f stats once the read has landed"
+    0
