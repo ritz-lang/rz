@@ -57,8 +57,8 @@ import proc.fwd_kinds {
     fwd_kinds_fd, fwd_kinds_open
 }
 import proc.stretch {
-    STRETCH_BUCKETS, Site, Stretch, StretchBucket, stretch_bucket, stretch_bucket_floor_ns,
-    stretch_longest
+    STRETCH_BUCKETS, Site, Stretch, StretchBucket, TimeParts, stretch_bucket,
+    stretch_bucket_floor_ns, stretch_longest, stretch_time, stretch_forward_cycles
 }
 import mm.pmm { PAGE_SIZE, pmm_get_free_pages, pmm_get_total_pages, pmm_free_low_water }
 import mm.vmm { vmm_resident_pages }
@@ -71,7 +71,9 @@ import arch.x86_64.tsc_calc { tsc_cycles_to_ns }
 import proc.cpu_clock { proc_cpu_ns_now }
 import proc.cputime { CpuTime, cputime_split }
 import proc.forwards { SyscallCounts, forwards_of_cpu, forwards_of_process, syscall_counts }
-import syscall.dispatch { syscall_has_handler, syscall_registered_at }
+import syscall.dispatch {
+    SYSCALL_TABLE_SIZE, syscall_has_handler, syscall_registered_at, syscall_slot_number
+}
 import io { rdtsc }
 import drivers.blk_stats { BlkStats }
 import driver_abi.dma { DmaMode }
@@ -569,6 +571,7 @@ fn snapshot_cpu(index: i32, field: CpuField) -> Result<SysSnapshot, Errno>
         CpuField.Stretch => snapshot_stretch(stretch_longest(index))
         CpuField.Stretches => snapshot_stretches(index)
         CpuField.ForwardKinds => snapshot_forward_kinds(index)
+        CpuField.Time => snapshot_time(index)
 
 # A /sys/cpu/<n>/stretch file: the longest stretch in ns and its site.
 fn snapshot_stretch(longest: Option<Stretch>) -> Result<SysSnapshot, Errno>
@@ -585,7 +588,7 @@ fn snapshot_stretch(longest: Option<Stretch>) -> Result<SysSnapshot, Errno>
 
 # A /sys/cpu/<n>/stretches file: CPU `index`'s duration buckets, a line each.
 fn snapshot_stretches(index: i32) -> Result<SysSnapshot, Errno>
-    var lines: [16]BucketLine       # STRETCH_BUCKETS
+    var lines: [STRETCH_BUCKETS]BucketLine
     for k in 0..STRETCH_BUCKETS
         let none = StretchBucket { count: 0, last: Site.Kernel }
         let b: StretchBucket = stretch_bucket(index, k).unwrap_or(none)
@@ -599,10 +602,13 @@ fn snapshot_stretches(index: i32) -> Result<SysSnapshot, Errno>
         Some(n) => copy_snapshot(out, n)
         None => Err(Errno.Range)
 
+# The most lines a forward_kinds file has: the BSP's, with its opens.
+const KIND_LINES: i64 = FD_CALLS * FD_CLASSES + OPEN_BRANCHES
+
 # A /sys/cpu/<n>/forward_kinds file: CPU `index`'s forwarded fd calls by
 # call and fd kind, then on the BSP its forwarded opens by branch.
 fn snapshot_forward_kinds(index: i32) -> Result<SysSnapshot, Errno>
-    var lines: [38]KindLine         # FD_CALLS * FD_CLASSES + OPEN_BRANCHES
+    var lines: [KIND_LINES]KindLine
     var n: i64 = 0
     for call in 0..FD_CALLS
         for class in 0..FD_CLASSES
@@ -621,6 +627,42 @@ fn snapshot_forward_kinds(index: i32) -> Result<SysSnapshot, Errno>
     match fmt_forward_kinds(shown.slice(0, n), out)
         Some(len) => copy_snapshot(out, len)
         None => Err(Errno.Range)
+
+# A /sys/cpu/<n>/time file: CPU `index`'s time by part, in ns, then on
+# the BSP each syscall's forwarded time.
+fn snapshot_time(index: i32) -> Result<SysSnapshot, Errno>
+    let t: TimeParts = match stretch_time(index)
+        Some(parts) => parts
+        None => return Err(Errno.NoEnt)
+    let hz: u64 = tsc_hz()
+    let parts: []NamedCount = [
+        NamedCount { name: "user", count: tsc_cycles_to_ns(hz, t.user) },
+        NamedCount { name: "syscall", count: tsc_cycles_to_ns(hz, t.syscall) },
+        NamedCount { name: "forward", count: tsc_cycles_to_ns(hz, t.forward) },
+        NamedCount { name: "vector", count: tsc_cycles_to_ns(hz, t.vector) },
+        NamedCount { name: "kernel", count: tsc_cycles_to_ns(hz, t.kernel) },
+        NamedCount { name: "irq", count: tsc_cycles_to_ns(hz, t.irq) },
+        NamedCount { name: "idle_irq", count: tsc_cycles_to_ns(hz, t.idle_irq) },
+    ]
+    var buf: [2048]u8
+    let out: Span<u8> = @buf
+    var at: i64 = match fmt_named_counts(@parts, out)
+        Some(n) => n
+        None => return Err(Errno.Range)
+    if index != PROC_BSP_CPU
+        return copy_snapshot(out, at)
+    for slot in 0..SYSCALL_TABLE_SIZE
+        let nr: u64 = syscall_slot_number(slot)
+        let cycles: u64 = stretch_forward_cycles(nr)
+        if cycles != 0
+            let call: []NamedCount = [
+                NamedCount { name: "call", count: nr },
+                NamedCount { name: "ns", count: tsc_cycles_to_ns(hz, cycles) },
+            ]
+            match fmt_named_counts(@call, out.slice(at, out.len))
+                Some(n) => at += n
+                None => return Err(Errno.Range)
+    copy_snapshot(out, at)
 
 # CPU `index`'s busy and idle TSC cycles as of this read.
 fn cputime_now(index: i32) -> CpuTime
@@ -1043,6 +1085,8 @@ fn cpu_dir_child(cpu: i32, index: i32, out: Span<u8>) -> i64
         return copy_name(out, "stretches")
     if index == 11
         return copy_name(out, "forward_kinds")
+    if index == 12
+        return copy_name(out, "time")
     0
 
 # The `index`th registered syscall's number, as a name.

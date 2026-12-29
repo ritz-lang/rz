@@ -281,7 +281,7 @@ the processes over (exit 1). The report goes to FILE, or to stdout. Prism's
 
 `/bin/fwdrate [--after DELAY] [--out FILE] SECONDS [TOP]` reads every
 `/sys/syscall/<nr>/{count,forwarded}` and every CPU's
-`/sys/cpu/<n>/{busy_ns,idle_ns,steal_ns,forwards,stretches}` at the start and the end
+`/sys/cpu/<n>/{busy_ns,idle_ns,steal_ns,forwards,stretches,forward_kinds,time}` at the start and the end
 of a window SECONDS long, opening DELAY seconds after it starts, and prints
 where the window's system calls went ([SMP_SCALE.md](SMP_SCALE.md)
 section 1):
@@ -292,6 +292,14 @@ calls 412833 forwarded 139020 per_mille 336 cpu0_share 58.1%
 CPUS
 0 busy 90.2% forwards 0 steal_ns 0 stretches 120411 over_budget 37 top from_ns=6400000 site=syscall:2 100000:30 200000:6 6400000:1
 1 busy 30.7% forwards 33017 steal_ns 0 stretches 98002 over_budget 4 top from_ns=800000 site=vector:14 100000:3 800000:1
+KINDS
+read pool_file 30210 84.0%
+open counted 41190 forwarded 41200 difference 10
+TIME
+0 user 6.1% syscall 2.0% forward 71.3% vector 0.8% kernel 1.2% irq 6.5% idle_irq 0.4% unaccounted 2.3%
+1 user 22.0% syscall 3.1% forward 2.4% vector 1.1% kernel 0.6% irq 1.0% idle_irq 0.2% unaccounted 0.5%
+FORWARD_TIME total_ns 21390000000 busy_share 79.0%
+Open 12100000000 56.5% per_forward_ns 293689
 FORWARDED
 open 41200 of 41200
 ```
@@ -306,7 +314,19 @@ highest duration bucket that counted one (the window's longest stretch is
 at least that edge and under twice it), and `<from_ns>:<count>` for each
 bucket at or over the budget that counted one. A stretch is TSC time, so
 a vCPU the host preempted lengthens it: read the steal beside it. The
-since-boot longest (`/sys/cpu/<n>/stretch`) is not in the report. Under
+since-boot longest (`/sys/cpu/<n>/stretch`) is not in the report.
+Under `KINDS`, the forwarded Reads, Writes and Closes by fd kind and the
+forwarded Opens by branch, each with its share of its call, then the
+opens counted by branch against the Open and Openat forward counters.
+Under `TIME`, each CPU's time from `/sys/cpu/<n>/time` as shares of the
+window: user mode, its own processes' system calls, forwarded ones,
+exceptions and interrupts from user mode, kernel work with no user cause,
+interrupt handlers, handlers on the idle context (part of idle), and the
+busy time none of them holds (spans still open at a read count when they
+end). `FORWARD_TIME` is CPU 0's time serving forwarded calls and its share
+of CPU 0's busy time, then the TOP calls by that time, each with its
+share and its mean per forward. The example's figures are illustrative.
+Under
 `FORWARDED`, the TOP (default 16) syscalls that forwarded most, named as
 strace names them. A forward is one move of the caller to the BSP, however
 many mailbox messages the move took; one `Poll` can forward more than once.

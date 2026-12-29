@@ -77,6 +77,7 @@ pub enum SysFormat
     CpuStretch          # its longest non-preemptible stretch and what it was for
     CpuStretches        # its stretches by duration bucket, each with its last site
     CpuForwardKinds     # its forwarded fd calls by fd kind, and forwarded opens by branch
+    CpuTime             # where its time went, and on the BSP its forwarded calls' time by number
     MemFreePages        # pages free now (bitmap pool + per-CPU caches)
     MemTotalPages       # pages the allocator manages
     MemFreeBytes        # MemFreePages * 4 KiB
@@ -137,7 +138,7 @@ pub struct SysEntry
     doc: StrView
 
 # The row count.
-pub const SYS_TABLE_LEN: i64 = 97
+pub const SYS_TABLE_LEN: i64 = 98
 
 pub const SYS_TABLE: [SYS_TABLE_LEN]SysEntry = [
     SysEntry { path: "/sys", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the kernel view's root" },
@@ -164,7 +165,7 @@ pub const SYS_TABLE: [SYS_TABLE_LEN]SysEntry = [
     SysEntry { path: "/sys/cpu", kind: SysKind.Dir, format: SysFormat.Dir, doc: "one directory per CPU, plus count and table" },
     SysEntry { path: "/sys/cpu/count", kind: SysKind.File, format: SysFormat.CpuCount, doc: "the CPUs the MADT recorded" },
     SysEntry { path: "/sys/cpu/table", kind: SysKind.File, format: SysFormat.CpuTable, doc: "one line per CPU: cpu, apic_id, started, busy_ns, idle_ns, tab-separated" },
-    SysEntry { path: "/sys/cpu/<n>", kind: SysKind.Dir, format: SysFormat.Dir, doc: "a CPU's files: apic_id, started, busy_ns, idle_ns, steal_ns, isolated, forwards, wakes, kicks, stretch, stretches, forward_kinds" },
+    SysEntry { path: "/sys/cpu/<n>", kind: SysKind.Dir, format: SysFormat.Dir, doc: "a CPU's files: apic_id, started, busy_ns, idle_ns, steal_ns, isolated, forwards, wakes, kicks, stretch, stretches, forward_kinds, time" },
     SysEntry { path: "/sys/cpu/<n>/apic_id", kind: SysKind.File, format: SysFormat.CpuApicId, doc: "that CPU's Local APIC ID" },
     SysEntry { path: "/sys/cpu/<n>/started", kind: SysKind.File, format: SysFormat.CpuStarted, doc: "1 once the CPU has started, else 0" },
     SysEntry { path: "/sys/cpu/<n>/busy_ns", kind: SysKind.File, format: SysFormat.CpuBusyNs, doc: "ns busy since the CPU joined the scheduler" },
@@ -177,6 +178,7 @@ pub const SYS_TABLE: [SYS_TABLE_LEN]SysEntry = [
     SysEntry { path: "/sys/cpu/<n>/stretch", kind: SysKind.File, format: SysFormat.CpuStretch, doc: "`ns=N site=S`: the longest stretch since boot the CPU ran kernel code without a switch point, from an entry from user mode or a switch onto a process until its return to user mode, its next switch or idle, and what it was for: `syscall:<nr>`, `vector:<n>` (an interrupt or exception from user mode) or `kernel`; a resumed process's stretch carries the site of the call it resumes, and time in a guest counts; `ns=0 site=kernel` before the first" },
     SysEntry { path: "/sys/cpu/<n>/stretches", kind: SysKind.File, format: SysFormat.CpuStretches, doc: "one line a duration bucket, `from_ns=F count=N site=S`: the stretches (as in stretch) since boot whose length is at least F ns and under the next line's F, the last line's unbounded; S is the site of the last one counted, `kernel` while N is 0. The second line's F is the 100 us budget and each line after doubles it, so the lines from the second count the stretches over budget; counts only rise, and a window's are the difference of two reads" },
     SysEntry { path: "/sys/cpu/<n>/forward_kinds", kind: SysKind.File, format: SysFormat.CpuForwardKinds, doc: "one line a count, `<call> <kind> N`: the Reads, Writes and Closes made on the CPU and forwarded to the BSP, by the kind of fd each named (`console`, `pipe`, `pty`, `null`, `pool_op`, `pool_file`, `pool_dir`, `sys`, `runtime_file`, `closed`), then `open <branch> N` on the BSP's file only: the forwarded Opens and Openats by the branch of the open they took (`refused`, `passage`, `null`, `sys`, `pool`, `runtime_dir`, `runtime_create`, `runtime_file`); counts only rise" },
+    SysEntry { path: "/sys/cpu/<n>/time", kind: SysKind.File, format: SysFormat.CpuTime, doc: "`user=N syscall=N forward=N vector=N kernel=N irq=N idle_irq=N`, in ns since boot: time in user mode, then in stretches (as in stretch) for its own processes' system calls, for forwarded ones, for exceptions and interrupts from user mode and for no user cause, each less the interrupt handlers inside it, which are irq; idle_irq is handlers on the idle context, which idle_ns includes. Only finished spans count. On the BSP's file, then one `call=<nr> ns=N` line per syscall with forwarded time: the part of forward serving that call; counts only rise" },
     SysEntry { path: "/sys/mem", kind: SysKind.Dir, format: SysFormat.Dir, doc: "the memory counters" },
     SysEntry { path: "/sys/mem/free_pages", kind: SysKind.File, format: SysFormat.MemFreePages, doc: "pages free now" },
     SysEntry { path: "/sys/mem/total_pages", kind: SysKind.File, format: SysFormat.MemTotalPages, doc: "pages the allocator manages" },
@@ -374,6 +376,7 @@ pub enum CpuField
     Stretch
     Stretches
     ForwardKinds
+    Time
 
 # The files under /sys/mem/.
 pub enum MemField
@@ -524,6 +527,7 @@ pub fn sys_format_of(p: SysPath) -> Option<SysFormat>
                 CpuField.Stretch => Some(SysFormat.CpuStretch)
                 CpuField.Stretches => Some(SysFormat.CpuStretches)
                 CpuField.ForwardKinds => Some(SysFormat.CpuForwardKinds)
+                CpuField.Time => Some(SysFormat.CpuTime)
         MemRoot => Some(SysFormat.Dir)
         MemField(f) =>
             match f
@@ -660,6 +664,8 @@ pub fn cpu_field_of(name: StrView) -> Option<CpuField>
         return Some(CpuField.Stretches)
     if name.eq("forward_kinds")
         return Some(CpuField.ForwardKinds)
+    if name.eq("time")
+        return Some(CpuField.Time)
     None
 
 pub fn job_field_of(name: StrView) -> Option<JobField>

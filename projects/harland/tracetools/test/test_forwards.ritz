@@ -11,13 +11,13 @@ fn call(nr: i64, name: StrView, calls: i64, forwarded: i64) -> CallRead
 fn cpu(index: i64, busy_ns: i64, idle_ns: i64, forwards: i64) -> CpuRead
     CpuRead {
         cpu: index, busy_ns: busy_ns, idle_ns: idle_ns, steal_ns: 0, forwards: forwards,
-        buckets: vec_new<Bucket>(), kinds: vec_new<KindCount>()
+        buckets: vec_new<Bucket>(), kinds: vec_new<KindCount>(), time: TimeRead.empty()
     }
 
 fn moved_cpu(index: i64, busy_ns: i64, idle_ns: i64, forwards: i64) -> CpuMoved
     CpuMoved {
         cpu: index, busy_ns: busy_ns, idle_ns: idle_ns, steal_ns: 0, forwards: forwards,
-        buckets: vec_new<Bucket>(), kinds: vec_new<KindCount>()
+        buckets: vec_new<Bucket>(), kinds: vec_new<KindCount>(), time: TimeRead.empty()
     }
 
 fn bucket(from_ns: i64, count: i64, site: StrView) -> Bucket
@@ -139,7 +139,7 @@ fn test_forward_report_text() -> i32
     want.push_str("0 busy 90.0% forwards 0 steal_ns 7 stretches 53 over_budget 3 top from_ns=400000 site=syscall:2 100000:2 400000:1\n")
     want.push_str("1 busy 30.0% forwards 320 steal_ns 0 stretches 0 over_budget 0\n")
     want.push_str("KINDS\nopen counted 0 forwarded 300 difference 300\n")
-    want.push_str("FORWARDED\nOpen 300 of 300\nread 20 of 600\n")
+    want.push_str("TIME\nFORWARDED\nOpen 300 of 300\nread 20 of 600\n")
     assert text.as_view().eq(want.as_view()), "the report"
     0
 
@@ -246,4 +246,56 @@ fn test_kinds_add_over_cpus_and_opens_are_checked() -> i32
     let text = forward_report(@calls, @moved, 1000, 0)
     assert text.as_view().contains("KINDS\nread pipe 3 75.0%\nread pool_file 1 25.0%\nopen pool 4 100.0%\n")
     assert text.as_view().contains("open counted 4 forwarded 5 difference 1\n"), "one openat not counted"
+    0
+
+# CPU `index`'s read with a time file of `text`. Fails the calling test when
+# the text does not parse.
+[[test_helper]]
+fn timed(index: i64, busy_ns: i64, idle_ns: i64, text: StrView) -> CpuRead
+    var r: CpuRead = cpu(index, busy_ns, idle_ns, 0)
+    match time_of_text(text)
+        Some(t) => r.time = t
+        None => assert false, "the time file parses"
+    r
+
+# A time file reads as its parts, then the BSP's `call=` rows; a word
+# without `=`, a bad number or a `call=` line without its ns is refused.
+[[test]]
+fn test_time_lines_parse_and_bad_ones_are_refused() -> i32
+    match time_of_text("user=5 syscall=6 forward=7 vector=1 kernel=2 irq=3 idle_irq=4\ncall=513 ns=70\n")
+        Some(t) =>
+            assert t.ns_of("forward") == 7 and t.ns_of("idle_irq") == 4
+            assert t.ns_of("steal") == 0, "a part it lacks"
+            assert t.calls.len() == 1 and t.call_ns(513) == 70
+        None => assert false, "a whole file"
+    assert time_of_text("user=5 syscall\n").is_none(), "a word without ="
+    assert time_of_text("user=x\n").is_none(), "a bad number"
+    assert time_of_text("user=1\ncall=513\n").is_none(), "a call without its ns"
+    assert time_of_text("user=1\ncall=513 count=2\n").is_none(), "a call whose second word is not ns"
+    0
+
+# Over a window each part and call row is the difference of two reads; the
+# TIME line gives each part's share of the window and what no part holds,
+# and FORWARD_TIME ranks CPU 0's forwarded calls by time, with the mean
+# per forward. A part that went back drops the CPU.
+[[test]]
+fn test_window_time_and_forward_time_report() -> i32
+    var before: Vec<CpuRead> = vec_new<CpuRead>()
+    before.push(timed(0, 1000, 0, "user=100 syscall=0 forward=200 vector=0 kernel=0 irq=0 idle_irq=0\ncall=513 ns=200\n"))
+    var after: Vec<CpuRead> = vec_new<CpuRead>()
+    after.push(timed(0, 1900, 100, "user=200 syscall=50 forward=800 vector=10 kernel=40 irq=100 idle_irq=20\ncall=513 ns=500\ncall=514 ns=300\n"))
+    let moved = cpus_moved(@before, @after)
+    assert moved.len() == 1
+    assert moved[0].time.ns_of("forward") == 600
+    assert moved[0].time.call_ns(513) == 300 and moved[0].time.call_ns(514) == 300
+    var calls: Vec<CallMoved> = vec_new<CallMoved>()
+    calls.push(CallMoved { nr: 513, name: String.from("Open"), calls: 10, forwarded: 3 })
+    calls.push(CallMoved { nr: 514, name: String.from("Read"), calls: 9, forwarded: 6 })
+    let text = forward_report(@calls, @moved, 1000, 5)
+    # Window 1000 ns: 900 busy, of which 100+50+600+10+40+100 = 900 in parts.
+    assert text.as_view().contains("TIME\n0 user 10.0% syscall 5.0% forward 60.0% vector 1.0% kernel 4.0% irq 10.0% idle_irq 2.0% unaccounted 0.0%\n")
+    assert text.as_view().contains("FORWARD_TIME total_ns 600 busy_share 66.6%\nOpen 300 50.0% per_forward_ns 100\nRead 300 50.0% per_forward_ns 50\n")
+    var back: Vec<CpuRead> = vec_new<CpuRead>()
+    back.push(timed(0, 2000, 100, "user=1 syscall=50 forward=800 vector=10 kernel=40 irq=100 idle_irq=20\n"))
+    assert cpus_moved(@after, @back).len() == 0, "user time below its first read"
     0

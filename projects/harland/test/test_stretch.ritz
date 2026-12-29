@@ -4,10 +4,13 @@
 
 import ritzlib.option { Option }
 import proc.stretch {
-    STRETCH_BUCKETS, Site, Stretch, StretchBucket, StretchClock, stretch_bucket_of,
+    STRETCH_BUCKETS, Site, Stretch, StretchBucket, StretchClock, TimeParts, stretch_bucket_of,
     stretch_bucket_floor_ns, stretch_reset, stretch_set_budget, stretch_enter, stretch_name,
-    stretch_name_current, stretch_leave, stretch_switch, stretch_longest, stretch_bucket
+    stretch_name_current, stretch_leave, stretch_switch, stretch_longest, stretch_bucket,
+    stretch_mark_forwarded, stretch_irq_enter, stretch_irq_leave, stretch_time,
+    stretch_forward_cycles
 }
+import syscall.numbers { Syscall }
 
 # A made-up budget in cycles: 100 us at 10 MHz.
 const BUDGET: u64 = 1000
@@ -270,4 +273,123 @@ fn test_an_ap_entering_idle_closes_its_self_test_stretch() -> i32
     for k in 1..STRETCH_BUCKETS
         assert bucket(5, k).count == 0, "none over"
     stretch_set_budget(0)
+    0
+
+# CPU `cpu`'s time parts. Fails the calling test for a CPU with none.
+[[test_helper]]
+fn parts(cpu: i32) -> TimeParts
+    match stretch_time(cpu)
+        Some(t) => t
+        None =>
+            assert false, "a known CPU has parts"
+            TimeParts {}
+
+# A stretch's time goes to its cause, and user time runs from a return to
+# user mode to the next entry.
+[[test]]
+fn test_stretches_and_user_time_go_to_their_parts() -> i32
+    stretch_reset()
+    stretch_enter(1, 100)
+    stretch_name(1, 4, 40, syscall(Syscall.Read as u64))
+    stretch_leave(1, 400)                       # 300 in its own call
+    stretch_enter(1, 1000)                      # 600 in user mode
+    stretch_name(1, 4, 40, Site.Vector(14))
+    stretch_leave(1, 1050)                      # 50 in a fault
+    stretch_enter(1, 1100)                      # 50 more in user mode
+    stretch_switch(1, 1300, -1, 0)              # 200 with no user cause
+    let t: TimeParts = parts(1)
+    assert t.syscall == 300, "the call"
+    assert t.user == 650, "both user spans"
+    assert t.vector == 50, "the fault"
+    assert t.kernel == 200, "the entry left unnamed"
+    assert t.forward == 0, "nothing forwarded"
+    0
+
+# An interrupt handler inside a stretch is irq, not the stretch's cause;
+# one on the idle context is idle_irq. The stretch's length, for its
+# bucket, still includes the handler.
+[[test]]
+fn test_interrupt_handlers_are_taken_off_the_stretch_they_land_in() -> i32
+    stretch_set_budget(BUDGET)
+    stretch_reset()
+    stretch_enter(2, 0)
+    stretch_name(2, 4, 40, syscall(Syscall.Read as u64))
+    stretch_irq_enter(2, 100)
+    stretch_irq_leave(2, 1300)                  # 1200 in the handler
+    stretch_leave(2, 1500)
+    stretch_irq_enter(2, 2000)                  # no stretch open: idle
+    stretch_irq_leave(2, 2070)
+    let t: TimeParts = parts(2)
+    assert t.irq == 1200, "the handler"
+    assert t.syscall == 300, "the call less the handler"
+    assert t.idle_irq == 70, "the idle handler"
+    assert bucket(2, 1).count == 1, "the 1500-cycle stretch is over budget"
+    stretch_set_budget(0)
+    0
+
+# A tick that preempts switches inside its handler: the handler ends at the
+# switch, and the late return of the preempted one adds nothing.
+[[test]]
+fn test_a_handler_that_switches_ends_at_the_switch() -> i32
+    stretch_reset()
+    stretch_enter(3, 0)                         # the tick, from user mode
+    stretch_irq_enter(3, 10)
+    stretch_switch(3, 50, 6, 60)                # preempted for slot 6
+    stretch_leave(3, 450)
+    stretch_enter(3, 500)
+    stretch_switch(3, 520, 4, 40)               # back to the preempted one
+    stretch_irq_leave(3, 530)                   # its handler returns
+    stretch_leave(3, 540)
+    let t: TimeParts = parts(3)
+    assert t.irq == 40, "10 to the switch at 50"
+    assert t.idle_irq == 0, "none counted as idle"
+    0
+
+# A forwarded call: the mark made on the AP rides with the process to the
+# BSP, whose stretches for it are forward time, by syscall number too.
+# Its next call, named on the AP, is its own again.
+[[test]]
+fn test_a_forwarded_call_is_forward_time_on_the_bsp_by_number() -> i32
+    stretch_reset()
+    let open: u64 = Syscall.Open as u64
+    stretch_enter(1, 0)
+    stretch_name(1, 4, 40, syscall(open))
+    stretch_mark_forwarded(1, 4)
+    stretch_switch(1, 20, -1, 0)                # sched_forward on the AP
+    stretch_switch(0, 30, 4, 40)                # the BSP runs it
+    stretch_switch(0, 330, -1, 0)               # it parks: 300
+    stretch_irq_enter(0, 400)
+    stretch_irq_leave(0, 450)                   # the BSP idle meanwhile
+    stretch_switch(0, 500, 4, 40)               # woken
+    stretch_irq_enter(0, 550)
+    stretch_irq_leave(0, 600)                   # a handler inside: not the call's
+    stretch_switch(0, 700, -1, 0)               # sched_return_home: 150 more
+    let bsp: TimeParts = parts(0)
+    assert bsp.forward == 450, "both BSP stretches, less the handler"
+    assert bsp.syscall == 0, "none of it the BSP's own"
+    assert bsp.irq == 50, "the handler inside"
+    assert bsp.idle_irq == 50, "the idle handler"
+    assert stretch_forward_cycles(open) == 450, "by number"
+    assert stretch_forward_cycles(Syscall.Read as u64) == 0, "no other number"
+    assert parts(1).forward == 20, "the AP's part before the move"
+    stretch_switch(1, 710, 4, 40)               # home again
+    stretch_leave(1, 720)
+    stretch_enter(1, 800)
+    stretch_name(1, 4, 40, syscall(Syscall.Read as u64))
+    stretch_leave(1, 900)
+    assert parts(1).forward == 30, "the return's 10 added"
+    assert parts(1).syscall == 100, "the next call is its own"
+    0
+
+# Only the BSP keeps time by number: an AP's forward part is not in it.
+[[test]]
+fn test_an_aps_forward_part_is_not_in_the_bsps_numbers() -> i32
+    stretch_reset()
+    let open: u64 = Syscall.Open as u64
+    stretch_enter(2, 0)
+    stretch_name(2, 5, 50, syscall(open))
+    stretch_mark_forwarded(2, 5)
+    stretch_leave(2, 100)
+    assert parts(2).forward == 100, "the AP's part"
+    assert stretch_forward_cycles(open) == 0, "not the BSP's"
     0

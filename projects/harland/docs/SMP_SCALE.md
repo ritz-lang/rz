@@ -29,6 +29,11 @@ costs two IPIs, two switches and two CR3 loads, about 13 us
 (STORAGE_SERVICE.md section 1.3), and while it waits, the AP has nothing
 else to run. The result is fifteen idle CPUs queued behind one.
 
+The six-job boot below measured part of that again and part of it not:
+CPU 0 is still close to saturated, but forwards were 3.7% of calls, not
+a third, and CPUs 2-15 were 35-56% busy, so "CPUs 2-15 idle" no longer
+holds.
+
 #6520 removed the worst individual causes: Lstat probes, the record cache,
 pool reads on an AP, shared ELF pages and the batch class. The shape of the
 problem remains, because it is the design.
@@ -55,15 +60,8 @@ What this does and does not show:
 
 - In one build of one binary CPU 0 is not overloaded: its share is close
   to the fair 1/16 (6.25%) and far from the 89-91% busy above.
-- It does not cover the six-agent load above. Either the changes since
-  that measurement fixed it, or one `rz build` is not that load; one build
-  cannot tell which. A boot that runs several `rz` at once
-  (`LOAD=tools/load_jobs/six.txt`) is the test that can. Each of its
-  jobs runs in a full copy of the tree of its own; the copies are the
-  same bytes, so the pool shares their source blobs, as the agents'
-  worktrees of nearly one commit did. Unlike the load above as far as it
-  is recorded, each job has its own empty `RITZ_CACHE_DIR`: whether the
-  six agents shared one artifact cache was not recorded.
+- It does not cover the six-agent load above; the six-job boot below
+  does.
 - A low busy share does not show that waiting for a forward is cheap: the
   caller's AP waits whether or not CPU 0 is busy.
 - The windows are short (9-21 s). The host's load was read every 30 s,
@@ -73,6 +71,51 @@ What this does and does not show:
 - The longest-stretch figures of these runs are since boot, not since the
   window opened, and every AP's included its idle time from bring-up to
   its first process (section 4.7). They are not reported here.
+
+### Six `rz` jobs at once, measured with the counters
+
+`tools/test_selfbuild_boot.sh` with `LOAD=tools/load_jobs/six.txt` runs
+six `rz` jobs at once at the default `-j`, two of them `rz test`, each in
+a full copy of the tree of its own. The copies are the same bytes, so
+the pool shares their source blobs, as the agents' worktrees of nearly
+one commit did. Unlike the load above as far as it is recorded, each job
+has its own empty `RITZ_CACHE_DIR`: whether the six agents shared one
+artifact cache was not recorded. The jobs' output goes to pipes the
+harness drains, as an agent's shell does. The window is from the start
+until the first job exits, all six running. Kernel be077b850 on train
+base 55d4d5a451d7, 16 vCPUs, 12 GiB; all six jobs exited 0:
+
+| | the six-agent load above | six jobs, first window |
+|---|---|---|
+| window | 5-10 s samples | 33.1 s |
+| CPU 0 busy | 89-91% | 87.5% |
+| CPU 1 busy | ~31% | 54.7% |
+| CPUs 2-15 busy | 1-7% | 34.5-55.7% |
+| CPU 0 share of all busy time | | 11.7% |
+| calls forwarded | about a third | 3.7% (290,964 of 7,800,142) |
+| compilers at once, peak / mean | about 45 | 96 / 47.4 |
+
+What CPU 0 served, by calls (the counters count calls, not time):
+
+- Open is 42.5% of the forwards and 96% of Opens are forwarded; 83% of the
+  forwarded Opens took the pool branch. Read is 27.3% of the forwards
+  (14% of Reads); 84% of the forwarded Reads and Writes named a pool
+  file and about 16% a pipe.
+- CPU 0 ran 62,863 stretches over the 100 us budget in the window, the
+  other CPUs 262-524 each; its longest were 51.2 ms or more, the last of
+  them in `mkdirat`. Steal was 0.15-0.4% of each vCPU's window.
+- The observer (the harness's own reads of `/sys`) made 17,487 of the
+  forwards, 6%.
+
+Caveats: the window is 33 s, under the 45 s asked for; two host load
+samples (2 s apart) were just over 4 CPUs busy outside the boot, from a
+desktop file indexer and a browser beside it. A first six-job boot with
+shorter jobs (15.4 s window) read 84.6% and 3.8%.
+
+Where CPU 0's 87.5% goes in time, not calls, is what `/sys/cpu/<n>/time`
+measures: its user, own-call, forwarded-call and interrupt time, and its
+forwarded time by syscall ([TRACING.md](TRACING.md) "Forwarded calls").
+The next six-job boot reports it.
 
 ## 2. Why the BSP-owner model was chosen
 
