@@ -17,7 +17,7 @@
 
 import boot_stage { boot_stage_apply }
 import klog { klog, klog_dec }
-import io { halt_loop, disable_interrupts, enable_interrupts }
+import io { halt_loop, disable_interrupts, enable_interrupts, interrupts_enabled }
 import serial { StrView, serial_flush }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_free_low_water, pmm_set_reclaim }
 import mm.vmm {
@@ -114,6 +114,9 @@ import drivers.display.mod { display_process_end }
 import syscall.runtime.gpu { gpu_process_end }
 
 extern fn syscall_stack_size() -> u64
+# syscall_entry.s: the running process exits with the status on its own
+# kernel stack's top, through process_fault_exit. Never returns.
+extern fn exit_on_own_stack(status: i32)
 
 # ============================================================================
 # spawn
@@ -783,6 +786,7 @@ fn sys_exit_impl(code: i32) -> i64
         # fd table, so none outlive it. Its pipe and pty ends go with it:
         # the other sides may be waiting for that (EOF, Pipe).
         let held_ptys: u64 = fs_process_ptys()
+        files_close_check(me.pid)
         fs_process_end()
         pipe_changed()
         ptys_changed(held_ptys)
@@ -867,6 +871,7 @@ fn sys_exit_impl(code: i32) -> i64
     # No parent - this is init exiting. Its fds are closed (and their writes
     # flushed) like any process's, then the machine powers off
     # through ACPI S5: under QEMU the VM exits instead of hanging.
+    files_close_check(current_pid() as u64)
     fs_process_end()
     # Its closes may have deferred a save; the machine is about to
     # lose RAM, so write the persistent subtree out now, after any save a
@@ -917,12 +922,31 @@ fn netd_died(pid: u64, code: i32)
         klog_dec(code as i64)
     klog("): NetAddr NoDev, its NIC reset and its attachments retired\n")
 
+# An exit's file commits copy and map whole files: with interrupts off, no
+# tick or IRQ is served for as long. kernel_complaints.sh fails a boot that
+# prints this line.
+fn files_close_check(pid: u64)
+    if interrupts_enabled()
+        return
+    klog("[exit] PID ")
+    klog_dec(pid as i64)
+    klog(" closes its files with interrupts off\n")
+
 # Terminate the running process with `status`, as if it had called
 # exit(status): its parent's wait sees it, or init's exit powers off. The
-# exception handler calls this for a fault taken in ring 3, the
-# console for Ctrl-C. Never returns.
-pub fn process_kill_current(status: i32) -> i64
-    return sys_exit_impl(status)
+# exception handler calls this for a fault taken in ring 3, the console for
+# Ctrl-C, each holding no lock. The frames the caller is on are left behind
+# (an exception's may be on an IST stack, with interrupts off): the exit runs
+# from the top of the process's own kernel stack with interrupts on, as
+# process_reap_exit's does. Never returns.
+pub fn process_kill_current(status: i32)
+    exit_on_own_stack(status)
+
+# exit_on_own_stack's body, at the top of the running process's kernel
+# stack. Never returns.
+pub fn process_fault_exit(status: i32)
+    enable_interrupts()
+    sys_exit_impl(status)
 
 # The kernel tells process `pid` to exit (RING1_DRIVER.md "Driver death").
 # Not process_kill_current: that exits the caller, and the caller here

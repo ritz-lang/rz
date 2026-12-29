@@ -706,6 +706,7 @@ def _make_tree(tmp_path: Path) -> dict:
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    shutil.copy(REPO / "projects/harland/tools/kernel_complaints.sh", tools / "kernel_complaints.sh")
     shutil.copy(REPO / "projects/harland/tools/qemu_epoll.sh", tools / "qemu_epoll.sh")
     (root / "projects/indium/tools").mkdir(parents=True, exist_ok=True)
     shutil.copy(

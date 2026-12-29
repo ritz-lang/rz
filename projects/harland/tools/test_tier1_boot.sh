@@ -868,10 +868,18 @@ saved_subtree() {
     echo "PASS ($1): saved image holds only /var and /home: $top"
 }
 
-# all_passed NAME: pass only if the kernel took no exception and the suite
-# reported ALL TESTS PASSED.
+# no_complaints NAME: fail on a kernel line a passing boot never prints
+# (kernel_complaints.sh), each named with its count.
+no_complaints() {
+    bash "$HARLAND_DIR/tools/kernel_complaints.sh" "$WORK/$1.log" && return 0
+    echo "FAIL ($1): the kernel complained on the serial console"
+    return 1
+}
+
+# all_passed NAME: pass only if the kernel took no exception, complained of
+# nothing, and the suite reported ALL TESTS PASSED.
 all_passed() {
-    if no_exception "$1" && grep -aq "ALL TESTS PASSED" "$WORK/$1.log"; then
+    if no_exception "$1" && no_complaints "$1" && grep -aq "ALL TESTS PASSED" "$WORK/$1.log"; then
         echo "PASS ($1): init Tier-1 suite: ALL TESTS PASSED"
     else
         grep -aq "ALL TESTS PASSED" "$WORK/$1.log" || echo "FAIL ($1): suite did not report ALL TESTS PASSED"

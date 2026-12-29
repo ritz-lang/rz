@@ -411,6 +411,21 @@ reap_if_marked:
     ud2                          # process_reap_exit does not return
 .size reap_if_marked, . - reap_if_marked
 
+# void exit_on_own_stack(i32 status): the running process exits with
+# `status` (syscall/runtime/process.ritz process_kill_current), as
+# reap_if_marked's process does: whatever frames the caller is on are
+# abandoned, RSP moves to the top of its own kernel stack (an exception from
+# ring 3 may be on an IST stack: #SS, NMI, #MC), and process_fault_exit runs
+# sys_exit_impl there with interrupts on. Called with GS on this CPU's area
+# and no lock held. EDI is the status, untouched on the way.
+.global exit_on_own_stack
+.type exit_on_own_stack, @function
+exit_on_own_stack:
+    movq %gs:PC_KSTACK_TOP, %rsp
+    call process_fault_exit
+    ud2                          # process_fault_exit does not return
+.size exit_on_own_stack, . - exit_on_own_stack
+
 # ============================================================================
 # Jump to Userspace (Initial Entry)
 # ============================================================================

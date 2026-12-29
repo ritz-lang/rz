@@ -406,6 +406,8 @@ def tree(tmp_path):
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
     # Its Monitor sends the boot's block_set_io_throttle.
     shutil.copy(REPO / "projects/harland/tools/stall_dump.py", tools / "stall_dump.py")
+    # Its verdict scans the serial log for kernel complaints.
+    shutil.copy(REPO / "projects/harland/tools/kernel_complaints.sh", tools / "kernel_complaints.sh")
     (root / "projects/ritz/tools").mkdir(parents=True)
     shutil.copy(REPO / "projects/ritz/tools/sock_dir.sh", root / "projects/ritz/tools/sock_dir.sh")
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
@@ -1198,10 +1200,26 @@ def test_exception_prints_its_register_dump(tree):
         assert line in out, r.stdout
 
 
+# (row, a line planted above a passing suite, lines the step must print).
+# fault_child and trunc_kill_child die of a ring-3 fault: an exit that closes
+# their files with interrupts off is a kernel complaint.
+FAILS_THOUGH_PASSED = (
+    ("an exception", r"EXCEPTION: #GP\nRIP=0x1\nCR2=0\n", ()),
+    ("a kernel complaint", r"[exit] PID 61 closes its files with interrupts off\n",
+     ("1 [exit] PID 61 closes its files with interrupts off",
+      "FAIL (native): the kernel complained on the serial console")),
+)
+
+
 @pytest.mark.integration
-def test_exception_fails_even_if_the_suite_passed(tree):
-    r = _run(tree, r"EXCEPTION: #GP\nRIP=0x1\nCR2=0\n" + PASSED)
-    assert r.returncode == 1, r.stdout + r.stderr
+def test_a_bad_kernel_line_fails_even_if_the_suite_passed(tree):
+    def check(planted, want):
+        r = _run(tree, planted + PASSED)
+        assert r.returncode == 1, r.stdout + r.stderr
+        for line in want:
+            assert line in r.stdout, r.stdout
+
+    assert_rows(check, [(name, (planted, want)) for name, planted, want in FAILS_THOUGH_PASSED])
 
 
 @pytest.mark.integration

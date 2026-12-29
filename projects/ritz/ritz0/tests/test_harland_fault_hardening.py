@@ -168,21 +168,22 @@ def test_user_mode_exception_kills_only_the_process():
     src = EXCEPTIONS.read_text()
     assert re.search(r"^import syscall\.runtime\.process \{ [^}]*process_kill_current", src, re.M)
 
-
-def test_every_process_predicate_is_any_nonzero_cpl():
-    """exception_handler, the tick's sched_tick argument and the console
-    IRQ's tty_console_irq argument treat CPL 1 as a process, like CPL 3
-    (RING1_DRIVER.md section 3, AGAST #4711): none tests for ring 3 alone."""
+    # exception_handler, the tick's sched_tick argument and the console
+    # IRQ's tty_console_irq argument treat CPL 1 as a process, like CPL 3
+    # (RING1_DRIVER.md section 3): none tests for ring 3 alone.
     code = "\n".join(line.split("#", 1)[0].rstrip() for line in EXCEPTIONS.read_text().splitlines())
     assert not re.search(r"cs & 3\) == 3", code), "a CPL test still means ring 3 only"
     irq = _fn(EXCEPTIONS, "irq_serve")
     assert "sched_tick(((*frame).cs & 3) != 0)" in irq, irq
     assert "tty_console_irq(((*frame).cs & 3) != 0)" in irq, irq
 
-
-def test_process_kill_current_is_exit():
-    body = _fn(PROCESS, "process_kill_current")
-    assert "sys_exit_impl(status)" in body, body
+    # A fault's frames may be on an IST stack with IF clear: the kill leaves
+    # them through syscall_entry.s exit_on_own_stack, whose body turns
+    # interrupts on before the exit's file commits.
+    kill = _fn(PROCESS, "process_kill_current")
+    assert "exit_on_own_stack(status)" in kill, kill
+    fault_exit = _fn(PROCESS, "process_fault_exit")
+    assert fault_exit.index("enable_interrupts()") < fault_exit.index("sys_exit_impl(status)"), fault_exit
 
 
 # --- init exiting powers off --------------------------------------------------------
@@ -208,8 +209,7 @@ def test_init_runs_the_fault_test_and_exits_to_poweroff():
     assert 'name = "fault_child"\nentry = "fault_child::main"' in toml
     assert (TIER1 / "src" / "fault_child.ritz").exists()
 
-
-def test_tier1_boot_requires_qemu_to_power_off():
+    # The tier-1 boot passes only when QEMU powers off by itself.
     script = TIER1_BOOT.read_text()
     assert "init exited with code" in script
     assert re.search(r'^powered_off\(\) \{', script, re.M), "no power-off check"

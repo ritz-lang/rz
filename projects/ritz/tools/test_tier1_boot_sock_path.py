@@ -133,6 +133,7 @@ def _tree(root: Path) -> Path:
     # socket-dir picker.
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
     shutil.copy(REPO / "projects/harland/tools/accel.sh", tools / "accel.sh")
+    shutil.copy(REPO / "projects/harland/tools/kernel_complaints.sh", tools / "kernel_complaints.sh")
     sock_dir_sh = root / "projects" / "ritz" / "tools" / SOCK_DIR_SH.name
     sock_dir_sh.parent.mkdir(parents=True)
     shutil.copy(SOCK_DIR_SH, sock_dir_sh)

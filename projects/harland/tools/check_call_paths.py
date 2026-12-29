@@ -10,6 +10,12 @@ Each rule names entry functions and a function none of them may reach:
   An IRQ that ends the process it interrupted (a Ctrl-C) marks it
   PROC_REAP; the interrupt's return to user exits it on the process's own
   kernel stack (syscall_entry.s reap_if_marked).
+- exception_handler runs with interrupts off (every exception vector is
+  an interrupt gate), and #SS, NMI and #MC on an IST stack. A process's
+  fault becomes its exit only through exit_on_own_stack (syscall_entry.s),
+  which leaves that stack for the top of the process's own kernel stack and
+  turns interrupts on, as reap_if_marked does: the exit's file commits copy
+  and map whole files, and must not do it with interrupts off.
 - Stat, Lstat and Readlink run on the caller's CPU, an AP too
   (syscall/callsite.ritz). The kernel heap is the BSP's and has no lock
   (docs/SMP_USER.md section 2), so their path stays on the stack:
@@ -33,12 +39,15 @@ class Rule(NamedTuple):
     entries: Tuple[str, ...]    # by name before the compiler's module suffix
     banned: str
     what: str                   # the FAIL line's words for a path found
+    through: Tuple[str, ...] = ()   # where the search stops: these make it safe
 
 
 RULES = (
     Rule(("irq_handler",), "sys_exit_impl", "an IRQ handler runs a process's exit"),
     Rule(("sys_stat_handler", "sys_lstat_handler", "sys_readlink_handler"), "user_path_in",
          "a call an AP runs puts its path on the BSP's heap"),
+    Rule(("exception_handler",), "sys_exit_impl", "a fault exits on the handler's stack with interrupts off",
+         through=("exit_on_own_stack",)),
 )
 
 _FN = re.compile(r"^[0-9a-f]+ <(.+)>:$")
@@ -74,7 +83,8 @@ def named(symbol: str, name: str) -> bool:
 
 def banned_paths(graph: Dict[str, Set[str]], rule: Rule) -> List[List[str]]:
     """The shortest call path from the rule's entries to each banned
-    function they reach. NoEntry when an entry is not in the binary."""
+    function they reach, not past the rule's `through`. NoEntry when an
+    entry is not in the binary."""
     starts: List[str] = []
     for entry in rule.entries:
         found = sorted(s for s in graph if named(s, entry))
@@ -91,6 +101,8 @@ def banned_paths(graph: Dict[str, Set[str]], rule: Rule) -> List[List[str]]:
             while came_from[path[-1]]:
                 path.append(came_from[path[-1]])
             paths.append(path[::-1])
+            continue
+        if any(named(fn, safe) for safe in rule.through):
             continue
         for callee in sorted(graph.get(fn, ())):
             if callee not in came_from:

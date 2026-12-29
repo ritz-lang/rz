@@ -787,6 +787,8 @@ COMPLAINT_SCANS = (
     (None, 0, ()),
     ("[syscall] unknown: 2817\r\n" * 3 + "[spawn_args] No child process slot\r\n", 1,
      ("3 [syscall] unknown: 2817", "1 No child process slot")),
+    ("[exit] PID 7 closes its files with interrupts off\r\n", 1,
+     ("1 [exit] PID 7 closes its files with interrupts off",)),
 )
 
 

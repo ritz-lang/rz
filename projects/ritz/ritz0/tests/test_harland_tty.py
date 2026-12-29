@@ -992,7 +992,8 @@ def test_every_exit_path_restores_the_console():
     on_exit = _body(_code(CONSOLE), "tty_console_exit")
     assert on_exit.index("rx_hold()") < on_exit.index("tty_restore_exit(pid)") < on_exit.index("held.release()"), \
         "the restore runs under the console's lock"
-    assert "sys_exit_impl(status)" in _body(process, "process_kill_current")
+    assert "exit_on_own_stack(status)" in _body(process, "process_kill_current")
+    assert "sys_exit_impl(status)" in _body(process, "process_fault_exit")
     assert "sys_exit_impl(proc_reap_status_current())" in _body(process, "process_reap_exit")
     console = _code(CONSOLE)
     assert "tty_restore_set_attrs(held.ldisc(), flags)" in _body(console, "tty_console_set_flags")

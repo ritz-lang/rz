@@ -1,6 +1,6 @@
 """The kernel calls nothing its call site cannot hold (projects/harland/tools/check_call_paths.py).
 
-Two rules, each read from the linked kernel's direct calls, so a path that
+Three rules, each read from the linked kernel's direct calls, so a path that
 grows fails the build whichever compiler made it:
 
 - No IRQ handler runs a process's exit. The handlers run on 4 KiB IST stacks
@@ -12,6 +12,10 @@ grows fails the build whichever compiler made it:
 - Stat, Lstat and Readlink, which run on the caller's AP, keep their path on
   the stack: the kernel heap is the BSP's and unlocked (docs/SMP_USER.md
   section 2), and user_path_in puts the path there.
+- A process's fault becomes its exit only through exit_on_own_stack: the
+  exception handler runs with interrupts off, on an IST stack for some
+  vectors, and an exit commits whole files. The trampoline moves to the top
+  of the process's own kernel stack and turns interrupts on first.
 """
 
 from __future__ import annotations
@@ -47,6 +51,15 @@ ffffffff80007500 <sys_mkdir_handler>:
 ffffffff80007500:\tcall   ffffffff80007600 <user_path_in>
 ffffffff80007600 <user_path_in>:
 ffffffff80007600:\tret
+""" + """
+ffffffff80008000 <exception_handler>:
+ffffffff80008000:\tcall   ffffffff80008100 <process_kill_current>
+ffffffff80008100 <process_kill_current>:
+ffffffff80008100:\tjmp    ffffffff80008200 <exit_on_own_stack>
+ffffffff80008200 <exit_on_own_stack>:
+ffffffff80008200:\tcall   ffffffff80008300 <process_fault_exit>
+ffffffff80008300 <process_fault_exit>:
+ffffffff80008300:\tcall   ffffffff80004000 <sys_exit_impl__b108f1bd>
 """
 
 # `objdump -d --no-show-raw-insn` of a kernel whose COM1 Ctrl-C exits the
@@ -92,36 +105,51 @@ ffffffff80004000:\tret
 STAT_ON_HEAP = MARKS_IN_IRQ.replace("call   ffffffff80007200 <user_path_following>",
                                     "call   ffffffff80007600 <user_path_in>")
 
-IRQ, AP_PATH = check_call_paths.RULES
+# The same, with the fault handler's kill calling the exit on its own stack.
+EXITS_IN_FAULT = MARKS_IN_IRQ.replace("jmp    ffffffff80008200 <exit_on_own_stack>",
+                                      "call   ffffffff80004000 <sys_exit_impl__b108f1bd>")
+
+IRQ, AP_PATH, FAULT = check_call_paths.RULES
 
 
 def paths(dis: str, rule: check_call_paths.Rule) -> list:
     return check_call_paths.banned_paths(check_call_paths.call_graph(dis), rule)
 
 
-@pytest.mark.unit
-def test_a_handler_that_reaches_the_exit_is_reported_with_its_path():
-    assert paths(EXITS_IN_IRQ, IRQ) == [["irq_handler", "tty_console_irq_kill", "process_kill_current",
-                                        "sys_exit_impl__b108f1bd"]]
+# The IRQ rule stops nowhere: an IRQ may interrupt the kernel, and
+# abandoning its frame for the top of the stack would drop what it
+# interrupted, so exit_on_own_stack is no way out for it.
+KILLS_IN_IRQ = MARKS_IN_IRQ.replace("call   ffffffff80005000 <proc_mark_exit_as>",
+                                    "call   ffffffff80008100 <process_kill_current>")
+
+# (row, disassembly, rule, the paths it reports).
+PATHS = (
+    ("an IRQ that exits", EXITS_IN_IRQ, IRQ,
+     [["irq_handler", "tty_console_irq_kill", "process_kill_current", "sys_exit_impl__b108f1bd"]]),
+    # The exit is reached from syscall_handler, never from irq_handler.
+    ("an IRQ that only marks", MARKS_IN_IRQ, IRQ, []),
+    ("an IRQ through the trampoline", KILLS_IN_IRQ, IRQ,
+     [["irq_handler", "tty_console_irq_kill", "process_kill_current", "exit_on_own_stack",
+       "process_fault_exit", "sys_exit_impl__b108f1bd"]]),
+    # The shortest path, found once: lstat shares stat's body.
+    ("an AP path on the heap", STAT_ON_HEAP, AP_PATH,
+     [["sys_stat_handler", "stat_body__b80e7c22", "user_path_in"]]),
+    # mkdir is forwarded to the BSP, so its user_path_in is no finding.
+    ("an AP path on the stack", MARKS_IN_IRQ, AP_PATH, []),
+    ("a fault exit on the handler's stack", EXITS_IN_FAULT, FAULT,
+     [["exception_handler", "process_kill_current", "sys_exit_impl__b108f1bd"]]),
+    # exit_on_own_stack leaves the handler's stack and turns interrupts on:
+    # the search stops there, though the exit is reached beyond it.
+    ("a fault exit through the trampoline", MARKS_IN_IRQ, FAULT, []),
+)
 
 
 @pytest.mark.unit
-def test_a_handler_that_only_marks_the_process_passes():
-    """The exit is reached from syscall_handler, never from irq_handler."""
-    assert paths(MARKS_IN_IRQ, IRQ) == []
+def test_each_rule_reports_the_shortest_path_to_what_it_bans():
+    def check(dis, rule, want):
+        assert paths(dis, rule) == want
 
-
-@pytest.mark.unit
-def test_an_ap_path_call_on_the_heap_is_reported_from_each_entry():
-    assert paths(STAT_ON_HEAP, AP_PATH) == [
-        ["sys_stat_handler", "stat_body__b80e7c22", "user_path_in"],
-    ], "the shortest path, found once: lstat shares stat's body"
-
-
-@pytest.mark.unit
-def test_an_ap_path_call_on_the_stack_passes_while_a_bsp_call_uses_the_heap():
-    """mkdir is forwarded to the BSP, so its user_path_in is no finding."""
-    assert paths(MARKS_IN_IRQ, AP_PATH) == []
+    assert_rows(check, [(name, (dis, rule, want)) for name, dis, rule, want in PATHS])
 
 
 @pytest.mark.unit
@@ -131,6 +159,8 @@ def test_a_kernel_missing_an_entry_is_an_error_not_a_pass():
         paths("ffffffff80006000 <syscall_handler>:\n", IRQ)
     with pytest.raises(check_call_paths.NoEntry):
         paths(MARKS_IN_IRQ.replace("sys_readlink_handler", "sys_readlink2"), AP_PATH)
+    with pytest.raises(check_call_paths.NoEntry):
+        paths(MARKS_IN_IRQ.replace("<exception_handler>", "<exception_handler2>"), FAULT)
 
 
 @pytest.mark.unit
@@ -142,6 +172,8 @@ def test_build_os_checks_the_staged_kernel():
 RUNS = (
     ("an IRQ exit", EXITS_IN_IRQ, 1, "FAIL: an IRQ handler runs a process's exit: irq_handler -> tty_console_irq_kill"),
     ("stat on the heap", STAT_ON_HEAP, 1, "FAIL: a call an AP runs puts its path on the BSP's heap: sys_stat_handler -> "),
+    ("a fault exit", EXITS_IN_FAULT, 1,
+     "FAIL: a fault exits on the handler's stack with interrupts off: exception_handler -> process_kill_current"),
     ("clean", MARKS_IN_IRQ, 0, "no entry reaches what its rule bans"),
 )
 
