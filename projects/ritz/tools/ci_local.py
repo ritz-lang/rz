@@ -193,7 +193,12 @@ and no base.  On a changed closure whose every moved path is a compiler
 test corpus (gate_scope.TEST_READERS), the compiler steps that read none
 of them are skipped, each with a `SKIPPED <step>: only the compiler's test
 corpora changed` line; the measured read sets above still keep a step
-they say is reached.
+they say is reached.  When the boots' read set is reached, each boot runs
+only for what its main.yml step declares it consumes (BOOT_PACKAGES over
+the workflow's BOOT_BASE_PACKAGES, with their dependencies) or for one of
+its own driver scripts; a path outside the packages (the compiler,
+ritzlib, the workflow, the root) runs them all, as do a release gate and
+`run`.
 
 The boots also run as one pool (AGAST #5063): each writes its own KEEP_WORK
 directory under the boot-logs root, and tools/boot_pool.py sizes the width
@@ -641,6 +646,25 @@ def apply_package_scope(steps: list[Step], scope: gate_scope.Scope) -> list[str]
     for s in steps:
         s.env[PACKAGES_ENV] = ",".join(scope.packages)
     return []
+
+
+def scope_boots(names: list[str], reach: list[str], tier: str,
+                mode: str, base: str | None = None) -> tuple[list[str], list[str]]:
+    """(boot steps to leave out, lines to print) when `reach`, the paths
+    that may reach the boots' read set, reaches some of them: each boot runs
+    for the packages main.yml declares it consumes, or its own driver
+    scripts (tools/gate_scope.py).  A release gate, `run` and a reach with
+    no paths named boot them all."""
+    if tier == "release" or mode != COMPILER_GATE_DEFAULT or not reach:
+        return [], []
+    needed = gate_scope.plan_boots(REPO_ROOT, reach, names, base)
+    out = [n for n in names if not needed.get(n)]
+    lines = [(f"boot scope: {len(names) - len(out)} of {len(names)} boots "
+              "(tools/gate_scope.py, main.yml BOOT_PACKAGES)")]
+    lines += [f"running {n}: {needed[n]}" for n in names if needed.get(n)]
+    lines += [(f"SKIPPED {n}: no change reaches the packages it consumes or its "
+               "drivers") for n in out]
+    return out, lines
 
 
 def _was_package(repo: Path, diff_base: str, d: Path) -> bool:
@@ -2610,9 +2634,15 @@ def _run_selected(args, steps: list[Step], selected: list[str],
             if decision.skip:
                 scoped_out.extend(boot_names)
             else:
+                left_out, lines = scope_boots(boot_names, decision.reach,
+                                              args.tier, args.compiler_gate,
+                                              args.diff_base)
+                if lines:
+                    print("\n".join(lines), flush=True)
+                scoped_out.extend(left_out)
                 # The read set is reachable: a boot may be the thing this
                 # change breaks, so run the boots first.
-                boots_likely = True
+                boots_likely = len(left_out) < len(boot_names)
     # one verdict for the compiler steps, the ritz0 OS image
     # among them, asked only when one of them is in this gate.
     asks = [s for s in chosen
