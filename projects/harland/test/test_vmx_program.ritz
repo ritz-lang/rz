@@ -1,10 +1,12 @@
 # Programming a VMX vCPU's guest state: each step that can fail is named,
-# so a VM the kernel ends for it says why in the kernel log.
+# so a VM the kernel ends for it says why in the kernel log. Ending a
+# hypercall steps RIP in the caller's own VMCS, whichever one a run made
+# current while the call slept.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
-import vm.vmx_program { GuestPlace, ProgramStep, VmcsProgram, program_guest }
+import vm.vmx_program { GuestPlace, ProgramStep, VmcsProgram, finish_call, program_guest }
 
 const U64_MAX: u64 = 18446744073709551615
 const BASE: u64 = 0x200000
@@ -34,6 +36,44 @@ impl VmcsProgram for FakeVmcs
     fn set_rip(self: @&FakeVmcs, rip: u64) -> bool
         self.rip = rip
         not self.refuses(ProgramStep.Rip)
+
+    fn skip(self: @&FakeVmcs, length: u32) -> bool
+        if self.refuses(ProgramStep.Skip)
+            return false
+        self.rip += length as u64
+        true
+
+const CALLER: i64 = 0
+const OTHER: i64 = 1
+const CALLER_RIP: u64 = 0x217b7f
+const OTHER_RIP: u64 = 0x295f04
+const VMCALL_LEN: u32 = 3
+
+# One CPU and two vCPUs' VMCSes. `me` is the caller's; `current` is the one
+# VMPTRLD last made current, which a read or write of RIP goes to.
+struct FakeCpu
+    me: i64
+    current: i64
+    rips: [2]u64
+    refuses_current: bool
+
+impl VmcsProgram for FakeCpu
+    fn make_current(self: @&FakeCpu) -> bool
+        if self.refuses_current
+            return false
+        self.current = self.me
+        true
+
+    fn write_guest(self: @&FakeCpu, base: u64) -> bool
+        true
+
+    fn set_rip(self: @&FakeCpu, rip: u64) -> bool
+        self.rips[self.current] = rip
+        true
+
+    fn skip(self: @&FakeCpu, length: u32) -> bool
+        self.rips[self.current] += length as u64
+        true
 
 [[test_helper]]
 fn fake(fails: Option<ProgramStep>) -> FakeVmcs
@@ -107,4 +147,38 @@ fn test_each_step_has_its_own_words() -> i32
     assert ProgramStep.Base.what().eq("a guest base with no room for its stack"), "base"
     assert ProgramStep.GuestState.what().eq("a write of its guest state"), "guest state"
     assert ProgramStep.Rip.what().eq("a write of its RIP"), "rip"
+    assert ProgramStep.Skip.what().eq("a step of its RIP past a hypercall"), "skip"
+    0
+
+# The caller's call slept, and the other vCPU's run made its VMCS current.
+[[test_helper]]
+fn after_a_sleep() -> FakeCpu
+    FakeCpu { me: CALLER, current: OTHER, rips: [CALLER_RIP, OTHER_RIP], refuses_current: false }
+
+[[test]]
+fn test_a_call_that_slept_steps_the_callers_rip_not_the_other_vcpus() -> i32
+    var cpu: FakeCpu = after_a_sleep()
+    match finish_call(@&cpu, VMCALL_LEN)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the call ends"
+    assert cpu.rips[CALLER] == CALLER_RIP + (VMCALL_LEN as u64), "the caller steps past its vmcall"
+    assert cpu.rips[OTHER] == OTHER_RIP, "the other vCPU's RIP is untouched"
+    assert cpu.current == CALLER, "the caller's VMCS is current for its next entry"
+    0
+
+[[test]]
+fn test_a_call_whose_vmcs_cannot_be_made_current_moves_no_rip() -> i32
+    var cpu: FakeCpu = after_a_sleep()
+    cpu.refuses_current = true
+    assert fails_at(finish_call(@&cpu, VMCALL_LEN), ProgramStep.Current), "VMPTRLD ends the run"
+    assert cpu.rips[CALLER] == CALLER_RIP, "the caller's RIP is untouched"
+    assert cpu.rips[OTHER] == OTHER_RIP, "the other vCPU's RIP is untouched"
+    0
+
+[[test]]
+fn test_a_call_whose_rip_cannot_step_names_the_skip() -> i32
+    var vmcs: FakeVmcs = fake(Some(ProgramStep.Skip))
+    assert fails_at(finish_call(@&vmcs, VMCALL_LEN), ProgramStep.Skip), "the skip ends the run"
+    assert vmcs.rip == 0, "RIP untouched"
     0
