@@ -78,6 +78,10 @@
 #   or drop.post to it and wait.answer), drop.done, drop.hook (once per
 #   entry taken), drop.copied, window.settle (wait out every window open
 #   now), walk.scan (load a copy), then drop the copy the same way.
+#   An anonymous buffer's handle count (mm/shm.ritz): count.try (raise it
+#   unless it is 0, by CAS) after insert.check and before insert.write;
+#   count.gone (`lock xadd` -1) after drop.owner, and count.retire by the one
+#   that takes it to 0.
 # - Lesser-class pick (proc/table.ritz announce_best): pick.announce (`xchg`
 #   the rank to beat), pick.recheck (a process of a better class on this CPU
 #   RUNNING: announce that class and run it), else run the lesser one in user
@@ -111,9 +115,10 @@ const BLOCKED: i64 = 2
 const SEEN: i64 = 0         # the seq the sleeper last saw (ShmWait's `seen`)
 
 # ---------------------------------------------------------------------------
-# A state is 120 bytes: memory, then each CPU's pc, flags, registers and
+# A state is 122 bytes: memory, then each CPU's pc, flags, registers and
 # store buffer, then the "a check failed" flag, then the moves case's words,
-# then the wait-rule case's, the chase case's and the revoke cases'.
+# then the wait-rule case's, the chase case's, the revoke cases' and the
+# count case's.
 # Every value fits a byte.
 
 const NCPU: i64 = 3
@@ -164,10 +169,14 @@ const ENT: i64 = 110
 const WIN: i64 = 113
 const HOOK: i64 = 116
 const RDONE: i64 = 119      # workers finished
-const SW: i64 = 120
+# The count case's words: an anonymous buffer's handles in every table
+# (mm/shm.ritz holders), and the times it was retired.
+const HOLD: i64 = 120
+const RETIRED: i64 = 121
+const SW: i64 = 122
 
 struct St
-    w: [120]u8
+    w: [122]u8
 
 const NOREG: i64 = -1
 
@@ -245,6 +254,8 @@ enum Mut
     ScanBeforeDrop          # a revoker scans for copies before it drops the source
     DirectRevoke            # the revoker edits every table itself, as revoke_copies did
     TrustScan               # a revoker acts on what its scan saw, not on the owner's answer
+    CountAfterWrite         # an owner counts a copy's handle after writing it
+    CountUndone             # an owner counts first, then undoes the count when the check refuses
 
 enum Verdict
     Holds
@@ -255,7 +266,8 @@ enum Verdict
     Full        # a producer found its slot taken (only where the case forbids it)
     Chased      # an edit was posted more often than its bound (the chase case)
     Survived    # a copy outlived the revoke of its source (the revoke cases)
-    Twice       # an entry's last-handle hook ran twice (the revoke cases)
+    Twice       # an entry's last-handle hook ran twice, or a buffer was retired twice
+    Retired     # a buffer was retired while a handle held it, or left with none (the count case)
 
 struct Run
     states: i64
@@ -277,6 +289,7 @@ var g_revoke: bool          # the end is every copy gone and each hook run once
 var g_workers: i64          # the revoke cases' CPUs that finish work before stop
 var g_hooked: i64           # mask of the entries whose hook must run exactly once
 var g_copy_src: i64         # the entry a copy is made from
+var g_count: bool           # copies and drops count the buffer's handles (the count case)
 
 fn at(base: i64) -> Addr
     Addr { base: base, ix: NOREG }
@@ -743,21 +756,64 @@ fn entry(k: i64) -> Addr
     at(ENT + k)
 
 # CPU `me`'s entry written as a copy of entry g_copy_src (table_put): the
-# window opens, the source is checked live, the copy is written, the window
-# closes. No wait inside, and no request is served inside. Scratch: r1, r2.
+# window opens, the source is checked live, the copy's handle is counted
+# (with g_count), the copy is written, the window closes. No wait inside,
+# and no request is served inside. Scratch: r1, r2.
 fn insert_prog(m: Mut, me: i64)
     let window: bool = m != Mut.DirectRevoke
     if window
         o_xchg("window.open", 2, at(WIN + me), imm(1))
+    let undo: bool = g_count and m == Mut.CountUndone
+    if undo
+        o_xadd("count.add", 1, at(HOLD), imm(1))
     var refused: i64 = -1
     if m != Mut.NoSourceCheck and m != Mut.DirectRevoke
         o_load("insert.check", 1, entry(g_copy_src))
         refused = o_beq("insert.check", 1, imm(0), 0)
+    var uncounted: i64 = -1
+    if g_count and m != Mut.CountAfterWrite and not undo
+        uncounted = count_try_prog()
     o_store("insert.write", entry(me), imm(ENTRY_LIVE))
+    if g_count and m == Mut.CountAfterWrite
+        o_xadd("count.add", 1, at(HOLD), imm(1))
+    var written: i64 = -1
+    if undo
+        written = o_jmp("insert.write", 0)
     if refused >= 0
         patch(refused, here())
+    if uncounted >= 0
+        patch(uncounted, here())
+    if undo
+        count_gone_prog()
+        patch(written, here())
     if window
         o_store("window.close", at(WIN + me), imm(0))
+
+# count.try (mm/shm.ritz shm_handle_copied): one more handle unless the
+# count is 0, so a count the last drop took to 0 is never raised again. The
+# pc of the branch taken at 0 (the copy is refused). Scratch: r1, r2.
+fn count_try_prog() -> i64
+    let top: i64 = o_load("count.try", 1, at(HOLD))
+    let zero: i64 = o_beq("count.try", 1, imm(0), 0)
+    o_cas("count.try", 2, at(HOLD), reg(1), regp(1, 1))
+    o_beq("count.try", 2, imm(0), top)
+    zero
+
+# count.gone (mm/shm.ritz shm_handle_gone): one handle less; the one that
+# takes the count to 0 retires the buffer. Scratch: r1.
+fn count_gone_prog()
+    o_xadd("count.gone", 1, at(HOLD), imm(-1))
+    let more: i64 = o_bne("count.gone", 1, imm(1), 0)
+    o_xadd("count.retire", 1, at(RETIRED), imm(1))
+    patch(more, here())
+
+# CPU `me` drops its own entry (take_here): the xchg, then count.gone if it
+# took a live one. Scratch: r0, r1.
+fn count_drop_prog(me: i64)
+    o_xchg("drop.owner", 0, entry(me), imm(0))
+    let none: i64 = o_beq("drop.owner", 0, imm(0), 0)
+    count_gone_prog()
+    patch(none, here())
 
 # copy.mark, before the copier inserts or posts: a CAS of the source from
 # ENTRY_LIVE to ENTRY_LIVE | ENTRY_COPIED. The pc of the branch taken when
@@ -1178,6 +1234,8 @@ fn final_ok(s: *St) -> Verdict
         return wait_rule_final_ok(s)
     if g_revoke
         return revoke_final_ok(s)
+    if g_count
+        return count_final_ok(s)
     var c: i64 = 0
     while c < NCPU
         if not done(s, c)
@@ -1218,6 +1276,23 @@ fn revoke_final_ok(s: *St) -> Verdict
             return Verdict.Survived
         if (g_hooked & (1 << k)) != 0 and hooks != 1
             return Verdict.Lost
+    Verdict.Holds
+
+# The count case's end: every CPU stopped, the count is the handles left,
+# and the buffer was retired exactly when none is left, once.
+fn count_final_ok(s: *St) -> Verdict
+    for c in 0..NCPU
+        if not done(s, c)
+            return Verdict.Stuck
+    var live: i64 = 0
+    for k in 0..NCPU
+        if get(s, ENT + k) != 0
+            live += 1
+    let retired: i64 = get(s, RETIRED)
+    if retired > 1
+        return Verdict.Twice
+    if get(s, HOLD) != live or (retired == 1) != (live == 0)
+        return Verdict.Retired
     Verdict.Holds
 
 fn explore(s: *St)
@@ -1272,6 +1347,7 @@ fn machine_reset()
     g_workers = 0
     g_hooked = 0
     g_copy_src = 0
+    g_count = false
 
 fn on_cpu(c: i64)
     g_cur = c
@@ -1543,6 +1619,29 @@ fn case_revoke_overlap(m: Mut) -> Run
     rserver_prog(m, 2)
     check()
 
+# CPU 1 drops entry 1, an anonymous buffer's one handle, while CPU 2 copies
+# it into its own table: the copy is either counted and kept, or refused and
+# the buffer retired, once.
+fn case_count(m: Mut) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, RUNNING)
+    put(@g_init, ENT + 1, ENTRY_LIVE)
+    put(@g_init, HOLD, 1)
+    g_count = true
+    g_workers = 2
+    g_copy_src = 1
+    on_cpu(0)
+    rserver_prog(m, 0)
+    on_cpu(1)
+    count_drop_prog(1)
+    rfinish_prog()
+    rserver_prog(m, 1)
+    on_cpu(2)
+    local_copier_prog(m, 2)
+    rfinish_prog()
+    rserver_prog(m, 2)
+    check()
+
 fn holds(r: Run) -> bool
     r.states > 0 and r.verdict == Verdict.Holds
 
@@ -1644,6 +1743,11 @@ fn test_revoke_leaves_no_copy_inserted_by_its_sources_owner() -> i32
 [[test]]
 fn test_revoke_overlapping_trees_drop_each_entry_once() -> i32
     assert holds(case_revoke_overlap(Mut.Clean))
+    0
+
+[[test]]
+fn test_count_a_copy_made_while_its_source_drops_is_kept_counted_or_refused() -> i32
+    assert holds(case_count(Mut.Clean))
     0
 
 [[test]]
@@ -1867,4 +1971,19 @@ fn test_mut_direct_revoke_leaves_a_copy() -> i32
 [[test]]
 fn test_mut_trusting_the_scan_runs_a_hook_twice() -> i32
     assert red(case_revoke_overlap(Mut.TrustScan), Verdict.Twice)
+    0
+
+# An owner that counts a copy after writing it: the source's drop between
+# the two takes the count to 0 and retires the buffer the copy holds.
+[[test]]
+fn test_mut_count_after_write_retires_a_held_buffer() -> i32
+    assert red(case_count(Mut.CountAfterWrite), Verdict.Retired)
+    0
+
+# An owner that counts first and undoes the count when the source check
+# refuses: a drop that took the count to 0 first retires the buffer, and
+# the undo takes it to 0 again and retires it twice.
+[[test]]
+fn test_mut_count_undone_after_a_refusal_retires_twice() -> i32
+    assert red(case_count(Mut.CountUndone), Verdict.Twice)
     0

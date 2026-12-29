@@ -28,7 +28,7 @@ import klog { klog, klog_dec }
 import mm.heap { kalloc_for }
 import mm.heap_use { HeapUse }
 import mm.shm { shm_unmap, shm_forget_pid, shm_retire, shm_closes_on_drop, shm_is_anonymous }
-import mm.shm { shm_handle_made, shm_handle_gone, shm_handles }
+import mm.shm { shm_handle_made, shm_handle_copied, shm_handle_gone, shm_handles }
 import io { compiler_barrier }
 import cap.head { Head, head_from }
 import cap.insert_window { InsertWindow, settle_insert_windows }
@@ -60,7 +60,9 @@ import cap.types {
     cap_handle_invalid, cap_handle_pack, cap_handle_unpack,
     cap_type_is_device, cap_type_is_kernel_granted,
 }
-import ipc.channel { channel_ref, channel_unref, channel_from_object }
+import ipc.channel {
+    ChannelEndpoint, channel_ref, channel_ref_copy, channel_unref, channel_from_object,
+}
 import proc.job { JobTable, ROOT_JOB }
 
 # ============================================================================
@@ -364,8 +366,9 @@ const LOW_MASK: u64 = 0xFFFF_FFFF
 
 # Write the entry, copied from `src`, into `table`'s first free slot, on the
 # CPU that owns it. Refused when the table is being freed or `src` is no
-# longer held: the check and the write are inside one insert window, with
-# no wait and no request served between them (insert.check, insert.write).
+# longer held, or its object's last holder has gone: the check, the count
+# and the write are inside one insert window, with no wait and no request
+# served between them (insert.check, count.try, insert.write).
 fn table_put(
     table: *CapTable, cap_type: u8, rights: u32, object_id: u64, src: CapSource,
 ) -> CapHandle
@@ -378,6 +381,8 @@ fn table_put(
         let window = InsertWindow.open()
         if atomic_load(@table.serial) == 0 or not source_live(src)
             return cap_handle_invalid()
+        if not hold_object(cap_type, object_id, src)
+            return cap_handle_invalid()
         entry.rights = rights
         entry.object_id = object_id
         entry.src_serial = src.serial
@@ -388,14 +393,28 @@ fn table_put(
         table.active_count = table.active_count + 1
         let head = Head { cap_type: cap_type, flags: 0, generation: gen }
         atomic_store(head_word(entry), head.word())
-        if cap_type == CAP_TYPE_SHM
-            shm_handle_made(object_id)
-        # A channel entry names an endpoint: it owns one reference on it.
-        # The ambient channel entry (object_id 0) names none.
-        if cap_type == CAP_TYPE_CHANNEL and object_id != 0
-            channel_ref(channel_from_object(object_id))
         return cap_handle_init(i as u32, gen)
     cap_handle_invalid()
+
+# One more holder on the count `cap_type`'s object keeps, taken before the
+# entry is written, so a drop of `src` on another CPU meanwhile never reads
+# its own as the last holder and ends what the new entry holds. A copy is
+# counted only while its object has a holder (sync/count.ritz): false, and
+# no entry, when the last one has gone.
+fn hold_object(cap_type: u8, object_id: u64, src: CapSource) -> bool
+    let copy: bool = src.serial != 0
+    if cap_type == CAP_TYPE_SHM
+        if copy
+            return shm_handle_copied(object_id)
+        shm_handle_made(object_id)
+    # A channel entry names an endpoint: it owns one reference on it. The
+    # ambient channel entry (object_id 0) names none.
+    if cap_type == CAP_TYPE_CHANNEL and object_id != 0
+        let endpoint: *ChannelEndpoint = channel_from_object(object_id)
+        if copy
+            return channel_ref_copy(endpoint)
+        channel_ref(endpoint)
+    true
 
 # CAP_INSERT to `cpu`, the CPU process `pid` was on, and its reply's handle;
 # None when the process moved off `cpu` before it was served.

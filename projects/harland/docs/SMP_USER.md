@@ -251,6 +251,8 @@ The source check reads the source's head, its type, flags and generation in one 
 
 The anonymous shm count follows the same idea. An anonymous object counts its handles in every table (`shm_handle_made`, `shm_handle_gone`), so its last handle is found by one atomic decrement, and when two owners drop the last two at once exactly one of them sees it.
 
+A new entry is counted before it is written, inside the insert window after the source check (`table_put` `hold_object`, step `count.try`). A copy raises the count only from a nonzero value (`sync/count.ritz` `count_up_from_held`, a CAS) and is refused at 0, so a drop of its source on another CPU in between never reads "last handle" while the copy holds the object, and a count a drop took to 0 is never raised again. Counting after the write retires a buffer the copy holds (`test_smp_proto.ritz` `case_count`, `CountAfterWrite`). So does counting first with a plain add and undoing it when the check refuses: the undo takes the count to 0 a second time and retires the buffer twice (`CountUndone`). There is nothing to undo, because the count is the window's last refusal. A channel endpoint's entry references follow the same rule (`channel_ref_copy`).
+
 Guards that stay: the shm detach sweep and `frames_keep_some` run only on the BSP because the shm rows and the reclaim's hand are the BSP's, not because they wait. `driver.ritz` and `shm.ritz` unmaps run there for the same reason.
 
 #### The AP call on the mailbox (the survey's point 2)
