@@ -812,7 +812,8 @@ STUBS = {
     "io.ritz": IO_STUB,
 }
 REAL = ["mm/heap_use.ritz", "cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/file_op.ritz", "fs/held_file.ritz", "fs/op_table.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz",
-        "fs/live_file.ritz", "fs/live_table.ritz", "fs/live_open.ritz", "sync/spin.ritz"]
+        "fs/live_file.ritz", "fs/live_table.ritz", "fs/live_open.ritz", "sync/spin.ritz",
+        "arch/x86_64/cpu_map.ritz"]
 
 
 def _compile(compiler, tmp_path, path, name, extra=()):
@@ -860,6 +861,7 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "mm/heap_use.ritz", "p
               "syscall/errno.ritz",
               # Every fd on a runtime-tree file shares one LiveFile.
               "fs/live_file.ritz", "fs/live_table.ritz", "fs/live_open.ritz", "sync/spin.ritz", "io.ritz",
+              "arch/x86_64/cpu_map.ritz",
               # fs/syscall.ritz's open and mkdirat ask the subtree gate.
               "cap/namespace.ritz", "cap/types.ritz",
               # fs/syscall.ritz binds pty ends.
