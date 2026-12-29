@@ -462,6 +462,24 @@ def test_a_reference_field_or_slot_of_another_type_is_refused(ritz1_bin, tmp_pat
     table_rows.assert_refusals(compiler, tmp_path, REF_FN_SLOT_REFUSED)
 
 
+# An index whose element no path of ritz1's types is refused there, located,
+# never read as a byte.  `(*q)[i]` through a generic's `-> **T` at an array T:
+# the instance records no element type for its `**T` (ritz0 runs it).
+UNTYPED_INDEX_REFUSED = {
+    "generic_result_at_an_array": (
+        "fn same<T>(q: **T) -> **T\n    q\n\n"
+        "pub fn main() -> i32\n    var xs: [3]i32 = [1, 20, 300]\n    var p: *[3]i32 = @&xs\n"
+        "    if (^*same<[3]i32>(@&p))[1] != 20\n        return 1\n    0\n",
+        "ritz1 cannot emit: the element this index reads has no type ritz1 knows here"),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", ["ritz1_bootstrap", "ritz1"])
+def test_an_index_ritz1_cannot_type_is_refused_not_read_as_a_byte(ritz1_bin, tmp_path, compiler):
+    table_rows.assert_refusals(compiler, tmp_path, UNTYPED_INDEX_REFUSED)
+
+
 def _compile_with(request, compiler, tmp_path, source):
     """(refused?, output, .ll path) of `compiler` on `source` as a.ritz."""
     src, ll = tmp_path / "a.ritz", tmp_path / "a.ll"

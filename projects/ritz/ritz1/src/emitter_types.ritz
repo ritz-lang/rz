@@ -96,6 +96,8 @@ pub fn base_ptr_array_row_size(s: @&EmitterState, e: *Expr) -> i64
 # for a local, but in no scope, holding `root` in array_base; None if it has none.
 pub fn base_array_view(s: @&EmitterState, root: *Expr) -> Option<*LocalVar>
     let pa: *Param = base_ptr_array(s, root)?
+    if pa.elem_fn_sig != null
+        return Some(s.unscoped_fn_array_view(root, pa.elem_fn_sig))
     s.unscoped_array_view(root, pa.param_pointee_array_elem_type, pa.param_type_name, pa.param_pointee_array_elem_pointee)
 
 # The FnDef a call expression names: `func_name` plus its generic suffix
@@ -244,6 +246,13 @@ pub fn call_callee_sig(s: @&EmitterState, e: *Expr) -> Option<*FnDef>
 pub fn value_fn_sig(s: @&EmitterState, c: *Expr) -> Option<*FnDef>
     if c == null
         return None
+    # an element of a `*[N]fn(..)` field, global or call, `h.fs[i](..)`.
+    if c.kind == ExprKind.Index and c.right != null and c.right.kind != ExprKind.Range
+        match base_ptr_array(s, c.left)
+            Some(pa) =>
+                if pa.elem_fn_sig != null
+                    return Some(pa.elem_fn_sig)
+            None => pass
     if c.kind == ExprKind.Index and c.left != null and c.left.kind == ExprKind.Ident
         match s.find_local_struct_name(c.left.ident)
             Some(lv) =>
@@ -1654,9 +1663,9 @@ pub fn ptr_levels_of(s: @&EmitterState, x: *Expr) -> PtrLevels
             slot = x.cast_ptr_kind
             name = x.ident
         ExprKind.Call | ExprKind.Method =>
-            # `f()` with `f() -> **S`.  The FnDef names S with a
-            # `ptr_` per level past two (monomorph's spelling); only a
-            # struct S is recorded by name, so a `-> **u8` answers 0.
+            # `f()` with `f() -> **T`.  The FnDef names T with a
+            # `ptr_` per level past two (monomorph's spelling), a struct
+            # or a primitive (`vec_as_ptr<*u8>`'s `**u8`).
             # `(*((w.as_ptr()) + 1)).b` roots the same `**S` at a
             # method call, which call_fn_def dispatches as it does a call.
             let fd: *FnDef = match call_fn_def(s, x)
@@ -1669,9 +1678,13 @@ pub fn ptr_levels_of(s: @&EmitterState, x: *Expr) -> PtrLevels
             while name.len > 4 and name.starts_with("ptr_")
                 name = name.skip(4)
                 extra = extra + 1
-            if s.find_struct(name).is_none()
-                return no_ptr_levels()
-            slot = ptr_slot_deepen((TypeKind.Struct as i32), extra)
+            let prim: TypeKind = primitive_type_from_name(name)
+            if prim != TypeKind.Void
+                slot = ptr_slot_deepen((prim as i32), extra)
+            else
+                if s.find_struct(name).is_none()
+                    return no_ptr_levels()
+                slot = ptr_slot_deepen((TypeKind.Struct as i32), extra)
         _ =>
             return no_ptr_levels()
     let levels: i32 = ptr_ptr_slot_levels(slot)
@@ -3040,20 +3053,44 @@ fn deref_deref_array_view(s: @&EmitterState, base: *Expr) -> Option<*LocalVar>
     let r: *Expr = ptr.operand
     if r == null
         return None
-    if r.kind == ExprKind.Member
-        let arr: *TypeRef = field_pointed_pointed_array(s, r)?
-        return s.unscoped_array_view(ptr, arr.elem.kind, arr.elem.name, referent_kind(arr.elem))
-    if r.kind != ExprKind.Ident
-        return None
-    let loc: *LocalVar = s.find_local_struct_name(r.ident)?
-    s.deref_array_view(ptr, loc)
+    if r.kind == ExprKind.Ident
+        match s.find_local_struct_name(r.ident)
+            Some(loc) => return s.deref_array_view(ptr, loc)
+            None => pass
+    held_array_ptr_view(s, ptr, r)
 
-# The `[N]T` a field `q: **[N]T` reaches through both its levels, from its type
-# as written; None for any other field, and for a `**[N][M]T`.
-fn field_pointed_pointed_array(s: @&EmitterState, m: *Expr) -> Option<*TypeRef>
-    let f: *StructField = member_field_def(s, m)?
-    let tr: *TypeRef = f.field_ty
-    if tr == null or (tr.kind != TypeKind.Ptr and tr.kind != TypeKind.PtrPtr) or tr.pointee == null
+# The view of `ptr`, the `*[N]T` that `*x` reads, `x` a field, global or call
+# of type `**[N]T` (a field `@*[N]T` or `@&*[N]T` too): `(*x)[i]` and
+# `(**x)[i]` index it.  None for anything else.
+fn held_array_ptr_view(s: @&EmitterState, ptr: *Expr, x: *Expr) -> Option<*LocalVar>
+    let arr: *TypeRef = held_pointed_pointed_array(s, x)?
+    s.unscoped_array_view(ptr, arr.elem.kind, arr.elem.name, referent_kind(arr.elem))
+
+# The type as written of `x`, a field, a global (a local of its name shadows
+# it) or a call's `-> **T`; None for anything else.
+fn held_tref(s: @&EmitterState, x: *Expr) -> Option<*TypeRef>
+    match x.kind
+        ExprKind.Member =>
+            let f: *StructField = member_field_def(s, x)?
+            nonnull(f.field_ty)
+        ExprKind.Ident =>
+            if s.find_local_struct_name(x.ident).is_some()
+                return None
+            let g: *GlobalVarDef = s.find_global(x.ident)?
+            nonnull(g.var_ty)
+        ExprKind.Call =>
+            let fd: *FnDef = find_call_fn(s, x)?
+            nonnull(fd.ret_ptr_ptr)
+        _ => None
+
+# The `[N]T` that `x` of type `**[N]T` (or a field `@*[N]T`, `@&*[N]T`)
+# reaches through both its levels, from its type as written (held_tref); None
+# for any other, and for a `**[N][M]T`.
+fn held_pointed_pointed_array(s: @&EmitterState, x: *Expr) -> Option<*TypeRef>
+    let tr: *TypeRef = held_tref(s, x)?
+    if tr.pointee == null
+        return None
+    if tr.kind != TypeKind.Ptr and tr.kind != TypeKind.PtrPtr and not tr_refers_to_array_ptr(tr)
         return None
     let one: *TypeRef = tr.pointee
     if (one.kind != TypeKind.Ptr and one.kind != TypeKind.PtrPtr) or one.pointee == null
@@ -3102,10 +3139,19 @@ pub fn index_through(s: @&EmitterState, e: *Expr) -> Option<*LocalVar>
             match call_result_view(s, root)   # `v[1..3][i]`
                 Some(cv) => return Some(cv)
                 None => pass
+        else   # `(*h.q)[i]`, `(*f())[i]` of a `**[N]T`
+            match held_array_ptr_view(s, e.left, root)
+                Some(hv) => return Some(hv)
+                None => pass
         return base_array_view(s, root)   # `h.r[i]`, `h(p)[i]`
     let loc: *LocalVar = match s.find_local_struct_name(root.ident)
         Some(l) => l
-        None => return base_array_view(s, root)   # `g[i]`
+        None =>
+            if root != e.left   # `(*g)[i]` of a `**[N]T` global
+                match held_array_ptr_view(s, e.left, root)
+                    Some(gv) => return Some(gv)
+                    None => pass
+            return base_array_view(s, root)   # `g[i]`
     # `v[i]` on the value itself, but not `(*v)[i]`.
     if root == e.left and indexes_itself(loc)
         return Some(loc)

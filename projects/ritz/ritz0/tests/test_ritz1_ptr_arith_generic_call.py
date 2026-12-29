@@ -30,6 +30,9 @@ S = "struct S\n    a: i64\n    b: i32\n\nfn mk(b: i32) -> S\n    var s: S\n    s
 # pointee -> (prelude, element type, three pushed values, read the element as an i32)
 POINTEES = {
     "ptr_u8": ("", "*u8", ('c"1"', 'c"2"', 'c"7"'), "(*{x})[0] as i32 - 48"),
+    # Element [1] of each `[2]i32` is read at i32 width, not as its low byte.
+    "ptr_i32": ("var g_a: [2]i32 = [1, 513]\nvar g_b: [2]i32 = [2, 514]\nvar g_c: [2]i32 = [3, 519]\n\n",
+                "*i32", ("@&g_a[0]", "@&g_b[0]", "@&g_c[0]"), "(*{x})[1] - 512"),
     "i64": ("", "i64", ("1", "2", "7"), "*{x} as i32"),
     "struct": (S, "S", ("mk(1)", "mk(2)", "mk(7)"), "(*{x}).b"),
 }
