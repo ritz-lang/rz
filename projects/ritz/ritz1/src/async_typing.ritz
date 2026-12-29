@@ -20,6 +20,7 @@ import async_ast       # its node builders and names
 import compile_arena
 import diag
 import ast_expr_syntax  # tr_ptr_ptr_inner_pointee, tr_inner_ref: a `-> **T`'s T
+import ast_helpers { tr_referent_fn_sig }   # a reference to a fn's signature
 
 # ---------------------------------------------------------------------------
 # The module's async fns and methods
@@ -310,7 +311,8 @@ pub struct AlLocal
     span: SrcSpan
     next: *AlLocal
     # A reference param's referent, for an `@T` / `@&T` / `name:& T` param:
-    # TypeKind.Struct or a primitive; TypeKind.Void for any other local.
+    # TypeKind.Struct or a primitive, TypeKind.PtrPtr for an `@**T` (its `**T`'s
+    # slot in inner_pointee); TypeKind.Void for any other local.
     ref_inner: TypeKind
     # 1 for a `name:& T` param: its field holds the caller's place, an `@&T`,
     # so `name` reads and writes `*self.name`.
@@ -328,7 +330,12 @@ pub struct AlLocal
     ptr_array: *Param
     # U of a reference to a pointer (`@*U`, `@&*U`; ref_inner is then
     # TypeKind.Ptr, and a struct U is named by type_name); TypeKind.Void otherwise.
+    # A reference to a fn (`@fn(..)`) has ref_inner TypeKind.Ptr, no U, and
+    # its fn's signature in fn_sig.
     ref_ptr_to: TypeKind
+    # The type as its declaration or param writes it, which the future's field
+    # keeps as a struct's does (StructField.field_ty); null when unwritten.
+    tref: *TypeRef
 
 # An await (or a short-circuit `&&` / `||`) a state drove, and the field its
 # value is stored in.
@@ -550,6 +557,7 @@ pub fn al_set_scalar(l: *AlLocal, ty: TypeKind)
     l.fn_sig = null
     l.ptr_array = null
     l.ref_ptr_to = TypeKind.Void
+    l.tref = null
 
 pub fn al_set_struct(l: *AlLocal, name_sv: StrView)
     al_set_scalar(l, TypeKind.Struct)
@@ -571,6 +579,7 @@ pub fn al_copy_type(dst: *AlLocal, src: *AlLocal)
     dst.fn_sig = src.fn_sig
     dst.ptr_array = src.ptr_array
     dst.ref_ptr_to = src.ref_ptr_to
+    dst.tref = src.tref
 
 # A primitive type's kind from its name (`i64`), as a `-> *i64` return names
 # its pointee; 0 for any other name (a struct's).
@@ -625,7 +634,8 @@ pub fn al_set_ret(l: *AlLocal, f: *FnDef) -> bool
                 l.type_name = f.return_type_name
             return true
         TypeKind.PtrPtr =>
-            # `-> **T`: T is in the chain, which a generic's instance drops.
+            # `-> **T`: T is in the chain, which an instance at a pointer T
+            # leaves unrecorded.
             if f.ret_ptr_ptr == null
                 return false
             l.pointee = TypeKind.Ptr
@@ -670,7 +680,7 @@ fn al_ptr_array_of_decl(s: *Stmt) -> Option<*Param>
     Some(p)
 
 # Whether al_field_of has no shape for `l`'s type: a pointer to a pointer to
-# an array, a reference to a pointer to a pointer or to a fn.
+# an array, a reference to a pointer to a pointer.
 fn al_holds_none(l: *AlLocal) -> bool
     match l.ty
         TypeKind.Ptr | TypeKind.PtrPtr =>
@@ -679,15 +689,37 @@ fn al_holds_none(l: *AlLocal) -> bool
             if l.ptr_array != null
                 return false
             if l.ref_inner == TypeKind.Ptr
-                return l.ref_ptr_to == TypeKind.Void
+                return l.ref_ptr_to == TypeKind.Void and l.fn_sig == null
             return l.ref_inner == TypeKind.Void
         _ => false
+
+# `l` is a reference to a fn, written `tr` (`@fn(..)`): true; false for any
+# other type.
+fn al_set_ref_to_fn(l: *AlLocal, tr: *TypeRef) -> bool
+    if tr == null
+        return false
+    let sig: *FnDef = match tr_referent_fn_sig(tr)
+        Some(found) => found
+        None => return false
+    l.ref_inner = TypeKind.Ptr
+    l.ref_ptr_to = TypeKind.Void
+    l.fn_sig = sig
+    true
 
 # `l` refers to what the reference `p` (a param, a `let r: @T`'s var_ref, a
 # `-> @T`'s ret_ref) refers to.
 fn al_set_referent(l: *AlLocal, p: *Param)
     if al_points_at_array(p)
         l.ptr_array = p
+        return
+    if al_set_ref_to_fn(l, p.param_ty)
+        return
+    # `@**T` / `@&**T` of a struct or primitive T: its inner_pointee is the
+    # `**T`'s slot, one level shallower than the field al_field_of makes.
+    if p.param_pointee_type == TypeKind.PtrPtr
+        let leaf: TypeKind = ptr_ptr_slot_inner(p.param_inner_pointee_type)
+        if (leaf == TypeKind.Struct and p.param_type_name.len > 0) or al_prim_name(leaf).len > 0
+            l.ref_inner = TypeKind.PtrPtr
         return
     l.ref_inner = al_referent(p)
     if p.param_pointee_type == TypeKind.Ptr and p.fn_sig == null
@@ -699,6 +731,7 @@ fn al_set_referent(l: *AlLocal, p: *Param)
 # `l` is of the type `p` declares.
 fn al_type_of_param(l: *AlLocal, p: *Param)
     al_set_scalar(l, p.param_type)
+    l.tref = p.param_ty
     l.type_name = p.param_type_name
     l.pointee = p.param_pointee_type
     l.inner_pointee = p.param_inner_pointee_type
@@ -754,25 +787,30 @@ pub fn al_referent(p: *Param) -> TypeKind
 # `l`'s type as `s`, a typed declaration, writes it.
 pub fn al_type_of_decl(l: *AlLocal, s: *Stmt)
     al_set_scalar(l, s.var_type)
+    l.tref = s.var_ty
     l.type_name = s.var_type_name
     l.pointee = s.var_pointee_type
     l.inner_pointee = s.var_inner_pointee_type
     l.inner_ref = s.var_inner_ref
     match s.var_type
         TypeKind.Ref | TypeKind.MutRef =>
-            if s.var_ref == null
+            if al_set_ref_to_fn(l, s.var_ty)
+                pass
+            else if s.var_ref == null
                 l.unsupported = true
                 return
-            al_set_referent(l, s.var_ref)
+            else
+                al_set_referent(l, s.var_ref)
         TypeKind.Array =>
             l.array_size = s.var_array_size
             l.elem = s.var_array_elem_type
             l.elem_pointee = s.var_array_elem_pointee
             l.shape = s.var_array_shape
             l.fn_sig = s.var_fn_sig
-            # `[N]*[M]T`: no field keeps what its elements point at.
+            # `[N]*[M]*..`: a field keeps what its elements point at only as
+            # written (field_element_array_view), and none a plane's.
             let rec: *ArrayElem = s.var_array
-            if rec != null and (rec.ptr_array != null or rec.ptr_plane != null)
+            if rec != null and (rec.ptr_plane != null or (rec.ptr_array != null and s.var_ty == null))
                 l.unsupported = true
                 return
         TypeKind.Ptr =>
