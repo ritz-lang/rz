@@ -1,6 +1,7 @@
 # What an AP's close lets go of but cannot release (docs/SMP_USER.md §2
-# "Open files"): a runtime file's hold on its blob, or a pool file's handle
-# and the memory its fd kept. A blob's refcount, the pool and the kernel
+# "Open files"): a runtime file's hold on its blob, its place among the fds
+# open on a shared runtime file (fs/live_table.ritz), or a pool file's
+# handle and the memory its fd kept. A blob's refcount, the pool and the kernel
 # heap are the BSP's, so the AP frees only its own fd row and parks the rest
 # here, in its process's FsProc. The BSP settles them the next time the
 # process is on it: before any forwarded call of that process runs, and at
@@ -11,6 +12,7 @@ import goliath.namespace { Namespace, namespace_unhold }
 import goliath.volume { FileHandle }
 import fs.held_file { HeldFile }
 import fs.route { Tree }
+import fs.live_table { LiveEntry }
 
 # Holds one process may park between two visits to the BSP. A close that
 # finds them all taken forwards and releases its hold there.
@@ -26,6 +28,7 @@ pub struct ParkedPool
 # One parked hold.
 pub enum ParkedHold
     Blob(*Namespace, BlobId)    # the blob the namespace keeps for a closed fd
+    Live(*LiveEntry)            # a read-only fd's place among those open on the file
     Pool(ParkedPool)
 
 # A process's parked holds, oldest first. Written only by the CPU the
@@ -59,6 +62,12 @@ impl ParkedHolds
     pub fn park_pool(self: @&ParkedHolds, file: ParkedPool) -> bool
         self.push(ParkedHold.Pool(file))
 
+    # Park a closed read-only fd's place among the fds open on a shared
+    # runtime file. False when the queue is full: it is still the caller's
+    # to release.
+    pub fn park_live(self: @&ParkedHolds, open: *LiveEntry) -> bool
+        self.push(ParkedHold.Live(open))
+
     fn push(self: @&ParkedHolds, hold: ParkedHold) -> bool
         if not self.has_room()
             return false
@@ -67,13 +76,17 @@ impl ParkedHolds
         true
 
     # Release every parked hold, oldest first, a pool file's by
-    # `release_pool`: how many. The BSP's alone, because a release may free
-    # the blob and edit its store.
-    pub fn settle(self: @&ParkedHolds, release_pool: fn(ParkedPool)) -> i32
+    # `release_pool` and a shared runtime file's by `release_live`: how
+    # many. The BSP's alone, because a release may free the blob and edit
+    # its store.
+    pub fn settle(
+        self: @&ParkedHolds, release_pool: fn(ParkedPool), release_live: fn(*LiveEntry)
+    ) -> i32
         let settled: i32 = self.count
         for i in 0..settled
             match self.holds[i]
                 Blob(ns, blob) => namespace_unhold(ns, @blob)
+                Live(open) => release_live(open)
                 Pool(file) => release_pool(file)
         self.count = 0
         settled

@@ -57,6 +57,8 @@ ASM_ALLOWED = {
         "HWINV.EFI, a UEFI application at ring 0: its fatal hook stops the CPU with cli; hlt",
     "projects/harland/tier1/src/fault_child.ritz":
         "a ring-3 read of address 0 the compiler can neither fold nor drop: the fault is the test",
+    "projects/harland/tier1/src/live_exit_child.ritz":
+        "a ring-3 read of address 0 the compiler can neither fold nor drop: the fault is the test",
     "projects/harland/tier1/src/trunc_kill_child.ritz":
         "a ring-3 read of address 0 the compiler can neither fold nor drop: the fault is the test",
     "projects/harland/tier1/src/span_args.ritz":

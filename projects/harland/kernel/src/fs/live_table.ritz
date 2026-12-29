@@ -1,0 +1,347 @@
+# live_table: the runtime-tree files open now, each one LiveFile shared by
+# every fd on it, found by the name its commits write to (fs/syscall.ritz,
+# "Live files").
+#
+# An entry is found by its path, or, for a file with more than one name, by
+# the file's identity (`linked`, goliath's NsStat.file), so every name of
+# one file reaches one entry. Its path follows a rename of the file or of a
+# directory above it, and goes when another file replaces it at that name
+# or the name is unlinked: the entry is detached then, and serves the fds
+# still open on it, but a new open of the name finds the new file.
+#
+# Two CPUs (docs/SMP_USER.md §2 "The leaf locks"). Only the BSP adds,
+# removes and renames entries, and it allocates and frees with no lock
+# held. `lock`, the live table's leaf lock, covers the buckets, the chains
+# and every entry's path, hash and linked identity while the BSP changes
+# them, so a stat on an AP (stamp_of) can walk them. Lock order: the live
+# table's lock, then a LiveFile's; nothing takes them the other way.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr, span_from_strview }
+import serial { StrView }
+import goliath.blob_id { BlobId }
+import sync.spin { SpinLock, SpinGuard, spin_new, spin_lock, spin_unlock }
+import fs.live_file { LiveError, LiveFile, LiveMemory, LiveStamp }
+
+pub const LIVE_BUCKETS: i64 = 256
+
+# What a rename does to an entry's path.
+enum Staged
+    Keep
+    Detach                  # the rename replaced its file
+    Move(StrView)           # its new path, a copy the table owns
+
+# One open file.
+pub struct LiveEntry
+    file: LiveFile
+    opens: u32              # FsFiles open on it: the BSP's
+    writers: u32            # the writable ones among them: the BSP's
+    blob: BlobId            # what the open borrowed, held while `borrows`
+    borrows: bool
+    saved_size: u64         # the size its last commit gave the file: what a RAM mount's cap counts
+    linked: u64             # the file's identity once it has a second name, else 0
+    path: Option<StrView>   # the name it commits to, a copy the table owns; None once detached
+    hash: u64               # path_hash of `path`
+    next: *LiveEntry        # its bucket's chain
+    all: *LiveEntry         # every entry, in no order
+    staged: Staged          # a rename's change, between live_stage_rename and live_finish_rename
+
+pub struct LiveTable
+    lock: SpinLock
+    buckets: [LIVE_BUCKETS]*LiveEntry
+    first: *LiveEntry       # the `all` chain
+    count: i64
+
+# The kernel's table: every runtime-tree file open now. Zeroed, it is an
+# empty table whose lock leaves IF alone; open_files_init gives it the
+# kernel's lock before the first process runs.
+var g_open_files: LiveTable
+
+# Make the kernel's table, before the first process runs.
+pub fn open_files_init()
+    g_open_files = LiveTable.new()
+
+# The kernel's table of open runtime-tree files.
+pub fn open_files() -> @&LiveTable
+    @&g_open_files
+
+# What a rename of `from` to `to` does to a file named `path`.
+pub enum Renamed
+    Keep
+    Detach                  # `to` was its name: the rename replaced it
+    Move                    # `from` was its name, or a directory above it
+
+# FNV-1a: where a path's entry is chained.
+fn path_hash(path: StrView) -> u64
+    var h: u64 = 0xCBF2_9CE4_8422_2325
+    for b in path
+        h = (h ^ b as u64) *% 0x0000_0100_0000_01B3
+    h
+
+fn bucket_of(hash: u64) -> i64
+    (hash % LIVE_BUCKETS as u64) as i64
+
+# Whether `path` is `dir` or below it.
+fn at_or_below(path: StrView, dir: StrView) -> bool
+    if not path.starts_with(dir)
+        return false
+    path.len == dir.len or path.get(dir.len) == '/'
+
+pub fn live_renamed(path: StrView, from: StrView, to: StrView) -> Renamed
+    if from.eq(to)
+        return Renamed.Keep
+    if at_or_below(path, from)
+        return Renamed.Move
+    if path.eq(to)
+        return Renamed.Detach
+    Renamed.Keep
+
+# `head` then `tail`, in one block from `mem`: None when it has none.
+fn copy_joined<M: LiveMemory>(mem: @&M, head: StrView, tail: StrView) -> Option<StrView>
+    let len: i64 = head.len + tail.len
+    if len == 0
+        return None
+    let p: *u8 = mem.take(len as u64)?
+    let out: Span<u8> = span_from_ptr<u8>(p, len)
+    out.to(head.len).copy_from(span_from_strview(head))
+    out.from(head.len).copy_from(span_from_strview(tail))
+    Some(StrView { ptr: p, len: len })
+
+# A name copy goes back to `mem`.
+fn give_name<M: LiveMemory>(mem: @&M, name: Option<StrView>)
+    match name
+        Some(n) => mem.give(n.ptr, n.len as u64)
+        None => pass
+
+impl LiveEntry
+    # A new entry for a file whose bytes `file` holds, with no fd and no name
+    # yet (live_insert names it).
+    pub fn new(file: LiveFile, blob: BlobId) -> LiveEntry
+        LiveEntry {
+            file: file, opens: 0, writers: 0, blob: blob, borrows: true,
+            saved_size: file.size, linked: 0,
+            path: None, hash: 0, next: null, all: null, staged: Staged.Keep
+        }
+
+    # The name it commits to, or None once detached.
+    pub fn name(self: @LiveEntry) -> Option<StrView>
+        self.path
+
+    # Whether its name is `path`.
+    fn named(self: @LiveEntry, hash: u64, path: StrView) -> bool
+        match self.path
+            Some(p) => self.hash == hash and p.eq(path)
+            None => false
+
+impl LiveTable
+    pub fn new() -> LiveTable
+        LiveTable { lock: spin_new(), buckets: [null; LIVE_BUCKETS], first: null, count: 0 }
+
+    # How many entries it holds.
+    pub fn len(self: @LiveTable) -> i64
+        self.count
+
+    # Under the lock: the entry named `path`, or the one for the linked
+    # file `file` (0: none).
+    fn lookup(self: @LiveTable, path: StrView, file: u64) -> Option<*LiveEntry>
+        let h: u64 = path_hash(path)
+        var e: *LiveEntry = self.buckets[bucket_of(h)]
+        while e != null
+            if e.named(h, path)
+                return Some(e)
+            e = e.next
+        if file == 0
+            return None
+        var any: *LiveEntry = self.first
+        while any != null
+            if any.linked == file
+                return Some(any)
+            any = any.all
+        None
+
+    # The entry for the file at `path`, whose NsStat.file is `file`: by
+    # path, or by `file` when the file has a second name. None when no fd
+    # has it open. Good until the BSP's next change to the table.
+    pub fn find(self: @&LiveTable, path: StrView, file: u64) -> Option<*LiveEntry>
+        let g: SpinGuard = spin_lock(@self.lock)
+        let e: Option<*LiveEntry> = self.lookup(path, file)
+        spin_unlock(@self.lock, g)
+        e
+
+    # The size and modified time of the open file at `path` (its NsStat.file
+    # `file`), or None when no fd has it open. Safe on any CPU.
+    pub fn stamp_of(self: @&LiveTable, path: StrView, file: u64) -> Option<LiveStamp>
+        let g: SpinGuard = spin_lock(@self.lock)
+        let st: Option<LiveStamp> = match self.lookup(path, file)
+            Some(e) => Some(e.file.stamp())
+            None => None
+        spin_unlock(@self.lock, g)
+        st
+
+    fn chain(self: @&LiveTable, e: *LiveEntry)
+        let b: i64 = bucket_of(e.hash)
+        e.next = self.buckets[b]
+        self.buckets[b] = e
+
+    fn unchain(self: @&LiveTable, e: *LiveEntry)
+        let b: i64 = bucket_of(e.hash)
+        if self.buckets[b] == e
+            self.buckets[b] = e.next
+            e.next = null
+            return
+        var at: *LiveEntry = self.buckets[b]
+        while at != null
+            if at.next == e
+                at.next = e.next
+                e.next = null
+                return
+            at = at.next
+
+    # Under the lock: `e` loses its name, which the caller gives back once
+    # the lock is let go.
+    fn take_name(self: @&LiveTable, e: *LiveEntry) -> Option<StrView>
+        let old: Option<StrView> = e.path
+        match old
+            Some(_) => self.unchain(e)
+            None => pass
+        e.path = None
+        old
+
+    # Under the lock: `e` is named `name`, a copy the table now owns.
+    fn give_entry_name(self: @&LiveTable, e: *LiveEntry, name: StrView)
+        e.path = Some(name)
+        e.hash = path_hash(name)
+        self.chain(e)
+
+    # The file at `path` has been given a second name: its entry, if any,
+    # is found by its identity `file` from now on.
+    pub fn link(self: @&LiveTable, path: StrView, file: u64)
+        let g: SpinGuard = spin_lock(@self.lock)
+        match self.lookup(path, 0)
+            Some(e) => e.linked = file
+            None => pass
+        spin_unlock(@self.lock, g)
+
+
+# Add `e`, named `path` and, when the file has a second name, linked as
+# `file`. NoMem for no copy of the path, with the table unchanged.
+pub fn live_insert<M: LiveMemory>(
+    t: @&LiveTable, mem: @&M, e: *LiveEntry, path: StrView, file: u64
+) -> Result<(), LiveError>
+    let copy: StrView = match copy_joined(mem, path, "")
+        Some(p) => p
+        None => return Err(LiveError.NoMem)
+    let g: SpinGuard = spin_lock(@t.lock)
+    t.give_entry_name(e, copy)
+    e.linked = file
+    e.all = t.first
+    t.first = e
+    t.count += 1
+    spin_unlock(@t.lock, g)
+    Ok(())
+
+# Take `e` out; the caller frees it. Its path copy goes back to `mem`.
+pub fn live_remove<M: LiveMemory>(t: @&LiveTable, mem: @&M, e: *LiveEntry)
+    let g: SpinGuard = spin_lock(@t.lock)
+    let old: Option<StrView> = t.take_name(e)
+    if t.first == e
+        t.first = e.all
+    else
+        var at: *LiveEntry = t.first
+        while at != null
+            if at.all == e
+                at.all = e.all
+                break
+            at = at.all
+    e.all = null
+    t.count -= 1
+    spin_unlock(@t.lock, g)
+    give_name(mem, old)
+
+# An unlink of `path`: the entry named so is detached. A file with another
+# name keeps its identity, so its commits still reach that name.
+pub fn live_detach<M: LiveMemory>(t: @&LiveTable, mem: @&M, path: StrView)
+    let g: SpinGuard = spin_lock(@t.lock)
+    var old: Option<StrView> = None
+    match t.lookup(path, 0)
+        Some(e) => old = t.take_name(e)
+        None => pass
+    spin_unlock(@t.lock, g)
+    give_name(mem, old)
+
+# What a rename of `from` to `to` does to an entry named `name`; NoMem for
+# no copy of a moved name.
+fn staged_for<M: LiveMemory>(
+    mem: @&M, name: StrView, from: StrView, to: StrView
+) -> Result<Staged, LiveError>
+    match live_renamed(name, from, to)
+        Keep => Ok(Staged.Keep)
+        Detach => Ok(Staged.Detach)
+        Move =>
+            match copy_joined(mem, to, name.skip(from.len))
+                Some(copy) => Ok(Staged.Move(copy))
+                None => Err(LiveError.NoMem)
+
+# Before a rename of `from` to `to`: each entry's new path, copied now,
+# so the rename can't fail half done. NoMem, with nothing staged, when a
+# copy can't be had.
+pub fn live_stage_rename<M: LiveMemory>(
+    t: @&LiveTable, mem: @&M, from: StrView, to: StrView
+) -> Result<(), LiveError>
+    var e: *LiveEntry = t.first
+    while e != null
+        match e.name()
+            Some(name) =>
+                match staged_for(mem, name, from, to)
+                    Ok(s) => e.staged = s
+                    Err(err) =>
+                        live_finish_rename(t, mem, false)
+                        return Err(err)
+            None => pass
+        e = e.all
+    Ok(())
+
+# After the rename: what live_stage_rename staged, applied when it was made
+# (`done`), else dropped.
+pub fn live_finish_rename<M: LiveMemory>(t: @&LiveTable, mem: @&M, done: bool)
+    var e: *LiveEntry = t.first
+    while e != null
+        let staged: Staged = e.staged
+        e.staged = Staged.Keep
+        match staged
+            Keep => pass
+            Detach =>
+                if done
+                    rename_entry(t, mem, e, None)
+            Move(copy) =>
+                if done
+                    rename_entry(t, mem, e, Some(copy))
+                else
+                    give_name(mem, Some(copy))
+        e = e.all
+
+# Give `e` the path `copy` (None: none), giving back the one it had.
+fn rename_entry<M: LiveMemory>(t: @&LiveTable, mem: @&M, e: *LiveEntry, copy: Option<StrView>)
+    let g: SpinGuard = spin_lock(@t.lock)
+    let old: Option<StrView> = t.take_name(e)
+    match copy
+        Some(name) => t.give_entry_name(e, name)
+        None => pass
+    spin_unlock(@t.lock, g)
+    give_name(mem, old)
+
+# The file at `path`, its NsStat.file `file`, was replaced whole under every
+# name it has (a save that wrote its own bytes and replaced the file): its
+# entry, if any, is detached from all of them. The fds on it keep the bytes
+# they had; a new open finds the new file.
+pub fn live_forget<M: LiveMemory>(t: @&LiveTable, mem: @&M, path: StrView, file: u64)
+    let g: SpinGuard = spin_lock(@t.lock)
+    var old: Option<StrView> = None
+    match t.lookup(path, file)
+        Some(e) =>
+            old = t.take_name(e)
+            e.linked = 0
+        None => pass
+    spin_unlock(@t.lock, g)
+    give_name(mem, old)

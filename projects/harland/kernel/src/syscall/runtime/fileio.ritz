@@ -9,9 +9,12 @@ import ritzlib.span { Span, span_from_vec }
 import arch.x86_64.percpu { cpu_index }
 import fs.seek { Whence }
 import fs.syscall {
-    DirPlace, fs_dir_place, fs_dir_put_back, fs_read_is_local, sys_fs_read, sys_fs_write,
-    sys_getdents64, sys_lseek
+    DirPlace, fs_dir_place, fs_dir_put_back, fs_read_is_local, fs_write_local, sys_fs_read,
+    sys_fs_write, sys_getdents64, sys_lseek
 }
+import proc.forwards { forwards_caller, forwards_note_late }
+import proc.sched { sched_forward, sched_return_home }
+import syscall.numbers { Syscall }
 import mm.uptr { uptr_check_read, uptr_check_write }
 import mm.userlease { user_lease_held, user_lease_release }
 import proc.table { PROC_BSP_CPU }
@@ -75,8 +78,19 @@ pub fn fd_read_to(fd: i32, out: [u8]) -> i64
     var caller = CallerPages { }
     rax_of(bounce_read(@&file, @&caller, out, span_from_vec<u8>(@room)))
 
-# write(fd, data): the bytes written, or -errno.
+# write(fd, data): the bytes written, or -errno. On an AP, a write that must
+# grow a shared file's buffer moves to the BSP (fs/syscall.ritz "Live
+# files"): entry counted it as local, so the forward is noted here.
 pub fn fd_write_from(fd: i32, data: [u8]) -> i64
+    if cpu_index() != PROC_BSP_CPU
+        match fs_write_local(fd, data)
+            Some(n) => return n
+            None => pass
+        forwards_note_late(Syscall.Write as u64, cpu_index(), forwards_caller())
+        sched_forward()
+        let n: i64 = fd_write_from(fd, data)
+        sched_return_home()
+        return n
     if goes_direct(fd)
         return sys_fs_write(fd, data.as_ptr(), data.len as u64)
     let room: Vec<u8> = match room_for(data.len)

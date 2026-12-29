@@ -126,6 +126,9 @@ const ON0: i64 = 62         # the moved processes' `on` words: 1 once on CPU 0
 const ON1: i64 = 63
 const ON2: i64 = 64
 const WAKE: i64 = 65        # CPU 1's wake bit in CPU 0's mailbox
+# The live-file case's word: which of two buffers a LiveFile's base points
+# at. Buffer i is in use while slot i's B0 word is 1, freed once it is 0.
+const LIVE_BASE: i64 = 66
 
 # The wait-rule case's words. CPU i's mailbox is MB_W words at WMB + i * MB_W:
 # word j holds CPU j's request to i (its kind, 0 for none), word NCPU + j
@@ -179,12 +182,14 @@ enum K
     Hlt
     Record
     AwaitAny
+    Expect
 
 # One op. `step` is the kernel step it transcribes. Load/Xchg/Cas/Xadd put
 # their result in reg[r] (Cas: 1 if it swapped). Cas swaps `v` in if memory
 # holds `e`. Await blocks until the word at `a` is `e`; AwaitAny until one of
 # the v.imm words from `a` is nonzero. Beq/Bne compare reg[r] with `e`. Kick
-# targets CPU v.imm. Record checks one taken message.
+# targets CPU v.imm. Record checks one taken message. Expect fails the run
+# unless reg[r] is `e`.
 struct Op
     kind: K
     step: StrView
@@ -212,6 +217,9 @@ enum Mut
     LockWhileWaiting        # a wait holds the leaf lock the handlers take
     HandlerWaits            # a handler waits for its own CPU's wait to end
     NoChaseHold             # a CPU moves a process that a sender is chasing
+    GrowUnlocked            # the grower swaps the base and frees without the LiveFile's lock
+    ReadUnlocked            # a reader copies without the LiveFile's lock
+    BaseAcrossChunks        # a reader keeps the base it loaded for its first chunk
 
 enum Verdict
     Holds
@@ -315,6 +323,9 @@ fn o_flag(kind: K, step: StrView) -> i64
 
 fn o_record(step: StrView, r0: i64, r1: i64) -> i64
     emit(K.Record, step, r0, at(0), reg(r1), imm(0), 0)
+
+fn o_expect(step: StrView, r: i64, e: Val) -> i64
+    emit(K.Expect, step, r, at(0), imm(0), e, 0)
 
 # The CPU idle loop (sync/idle.ritz) for the CPU being written, ending when
 # it finds work. Scratch: r1.
@@ -643,6 +654,34 @@ fn chase_owner_prog(m: Mut, me: i64)
     o_store("move.publish", at(P_ON), imm(3 - me))
     o_jmp("move.publish", top)
 
+# The BSP growing a LiveFile's buffer (fs/live_file.ritz live_make_room):
+# the new buffer is allocated and filled with no lock held, the base is
+# swapped under LiveFile.lock, and the old buffer is freed after the unlock.
+# The buffer numbers: r2 the new one (1), r3 the old one (0). Scratch: r0.
+fn live_grow_prog(m: Mut)
+    o_addi("grow.alloc", 2, 1)
+    o_store("grow.alloc", slot(B0, 2), imm(1))
+    if m != Mut.GrowUnlocked
+        lock_prog("grow.lock")
+    o_store("grow.swap", at(LIVE_BASE), imm(1))
+    if m != Mut.GrowUnlocked
+        o_xchg("grow.unlock", 0, at(LOCK), imm(0))
+    o_store("grow.free", slot(B0, 3), imm(0))
+
+# A reader on an AP copying from a LiveFile in two chunks, each under
+# LiveFile.lock: it loads the base, then a word of the buffer it names,
+# which must not have been freed. Base: r1; the word: r2; scratch: r0.
+fn live_read_prog(m: Mut)
+    for chunk in 0..2
+        if m != Mut.ReadUnlocked
+            lock_prog("read.lock")
+        if chunk == 0 or m != Mut.BaseAcrossChunks
+            o_load("read.base", 1, at(LIVE_BASE))
+        o_load("read.copy", 2, slot(B0, 1))
+        o_expect("read.copy", 2, imm(1))
+        if m != Mut.ReadUnlocked
+            o_xchg("read.unlock", 0, at(LOCK), imm(0))
+
 # ---------------------------------------------------------------------------
 # The machine.
 
@@ -818,6 +857,9 @@ fn step(s: *St, c: i64)
             put(s, cf(c, F_HALT), 1)
             next = pc
         K.Record => record(s, c, rg(s, c, o.r), rg(s, c, o.v.reg))
+        K.Expect =>
+            if rg(s, c, o.r) != val(s, c, o.e)
+                put(s, W_BAD, 1)
     put(s, cf(c, F_PC), next)
     run_local(s, c)
 
@@ -1192,6 +1234,18 @@ fn case_chase(m: Mut) -> Run
     chase_owner_prog(m, 2)
     check()
 
+# A LiveFile's buffer grown on the BSP (CPU 0) while an AP (CPU 1) reads
+# it in chunks: no chunk reads a freed buffer.
+fn case_live_grow(m: Mut) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, RUNNING)
+    put(@g_init, SLOT0 + B0, 1)
+    on_cpu(0)
+    live_grow_prog(m)
+    on_cpu(1)
+    live_read_prog(m)
+    check()
+
 fn holds(r: Run) -> bool
     r.states > 0 and r.verdict == Verdict.Holds
 
@@ -1283,6 +1337,11 @@ fn test_chase_an_edit_whose_process_keeps_moving_ends_within_three_posts() -> i3
 [[test]]
 fn test_wait_levels_calls_both_ways_deadlock() -> i32
     assert red(case_levels(Mut.Clean, Mix.CallBothWays), Verdict.Stuck)
+    0
+
+[[test]]
+fn test_live_file_grown_under_a_reader_is_never_read_freed() -> i32
+    assert holds(case_live_grow(Mut.Clean))
     0
 
 # ---------------------------------------------------------------------------
@@ -1433,4 +1492,24 @@ fn test_mut_handler_that_waits_is_caught() -> i32
 [[test]]
 fn test_mut_no_chase_hold_chases_forever() -> i32
     assert red(case_chase(Mut.NoChaseHold), Verdict.Chased)
+    0
+
+# A grow that swaps and frees without the LiveFile's lock frees the buffer
+# a reader is copying from.
+[[test]]
+fn test_mut_live_grow_unlocked_is_caught() -> i32
+    assert red(case_live_grow(Mut.GrowUnlocked), Verdict.Torn)
+    0
+
+# A reader that copies without the lock reads the old buffer after the free.
+[[test]]
+fn test_mut_live_read_unlocked_is_caught() -> i32
+    assert red(case_live_grow(Mut.ReadUnlocked), Verdict.Torn)
+    0
+
+# A reader that keeps its first chunk's base reads the old buffer after a
+# grow between its chunks.
+[[test]]
+fn test_mut_live_base_kept_across_chunks_is_caught() -> i32
+    assert red(case_live_grow(Mut.BaseAcrossChunks), Verdict.Torn)
     0

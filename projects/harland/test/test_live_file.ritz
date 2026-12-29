@@ -1,0 +1,381 @@
+# fs/live_file.ritz: one runtime-tree file's bytes, shared by every fd open
+# on it. Single-threaded: the cross-CPU protocol is test_smp_proto.ritz's
+# case_live_grow.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr, span_from_vec, span_from_strview }
+import ritzlib.strview { StrView }
+import sync.spin { spin_set_irqsave }
+import fs.live_file {
+    LIVE_CHUNK, LIVE_FIRST_CAP, LiveError, LiveFile, LiveMemory, LiveStamp, LiveWrite, Grew, Place,
+    Wrote,
+    live_grown_cap, live_make_room, live_release, live_resize, live_write
+}
+import fs.wcommit { WriteBuffer, WriteRun }
+
+const NO_LIMIT: i64 = 0x7FFF_FFFF_FFFF_FFFF
+const MIB: u64 = 0x10_0000
+
+# Host memory that gives `takes_left` blocks and then refuses, owning every
+# block it has given until it is given back.
+struct Budget
+    takes_left: i64
+    taken: i64              # takes ever
+    strays: i64             # gives of a block it never took, or of the wrong size
+    blocks: Vec<Vec<u8>>    # takes not yet given back
+
+impl Budget
+    # Blocks given and not yet given back.
+    fn live(self: @Budget) -> i64
+        self.blocks.len()
+
+impl LiveMemory for Budget
+    fn take(self: @&Budget, bytes: u64) -> Option<*u8>
+        if self.takes_left == 0
+            return None
+        # Not zeroed for the LiveFile: it zeroes what it must itself.
+        var block: Vec<u8> = vec_zeroed<u8>(bytes as i64)
+        if block.len() != bytes as i64
+            return None
+        span_from_vec<u8>(@block).fill(0xAA)
+        let start: *u8 = block.as_ptr()
+        if not self.blocks.push(block)
+            return None
+        self.takes_left -= 1
+        self.taken += 1
+        Some(start)
+
+    fn give(self: @&Budget, ptr: *u8, bytes: u64)
+        for i in 0..self.blocks.len()
+            let block: @Vec<u8> = self.blocks.get_ptr(i)
+            if block.as_ptr() == ptr
+                if block.len() != bytes as i64
+                    self.strays += 1
+                self.blocks.remove_at(i)
+                return
+        self.strays += 1
+
+fn budget(takes: i64) -> Budget
+    Budget { takes_left: takes, taken: 0, strays: 0, blocks: vec_new<Vec<u8>>() }
+
+fn unlimited() -> Budget
+    budget(NO_LIMIT)
+
+# A LiveFile borrowing `text`, its lock usable in ring 3.
+fn borrowing(text: StrView, modified: u64) -> LiveFile
+    var f: LiveFile = LiveFile.borrowing(span_from_strview(text), modified)
+    spin_set_irqsave(@f.lock, false)
+    f
+
+# The whole file as `f` reads it, into `room`.
+fn contents(f: @&LiveFile, room: @&Vec<u8>) -> StrView
+    let out: Span<u8> = span_from_vec<u8>(room)
+    let n: u64 = f.read_at(0, out)
+    StrView { ptr: out.ptr, len: n as i64 }
+
+# Write `text` at `place` on the BSP. Fails the calling test when it is not
+# written whole.
+[[test_helper]]
+fn put(f: @&LiveFile, mem: @&Budget, place: Place, text: StrView, now: u64) -> LiveWrite
+    match live_write(f, mem, place, span_from_strview(text), now)
+        Ok(w) =>
+            assert w.wrote.count == text.len as u64, "the whole write"
+            w
+        Err(_) =>
+            assert false, "a write the memory has room for"
+            LiveWrite { wrote: Wrote { at: 0, count: 0 }, grew: Grew.Had }
+
+[[test_helper]]
+fn reads_as(f: @&LiveFile, want: StrView)
+    var room: Vec<u8> = vec_zeroed<u8>(64)
+    let got: StrView = contents(f, @&room)
+    assert got.eq(want), "the file's bytes"
+
+[[test]]
+fn test_live_file_reads_the_blob_it_borrows() -> i32
+    var f: LiveFile = borrowing("hello", 7)
+    reads_as(@&f, "hello")
+    var out: Vec<u8> = vec_zeroed<u8>(8)
+    assert f.read_at(3, span_from_vec<u8>(@out)) == 2, "from an offset to the end"
+    assert f.read_at(5, span_from_vec<u8>(@out)) == 0, "at the end"
+    assert f.read_at(9, span_from_vec<u8>(@out)) == 0, "past the end"
+    let st: LiveStamp = f.stamp()
+    assert st.size == 5, "its size"
+    assert st.modified == 7, "the commit's time"
+    0
+
+[[test]]
+fn test_live_file_write_at_on_a_borrowed_blob_needs_the_bsp() -> i32
+    var f: LiveFile = borrowing("hello", 7)
+    let r: Result<Wrote, LiveError> = f.write_at(Place.At(0), span_from_strview("J"), 9)
+    match r
+        Ok(_) => assert false, "a borrowed blob is never written"
+        Err(e) => assert e == LiveError.NoRoom, "NoRoom"
+    reads_as(@&f, "hello")
+    assert f.stamp().modified == 7, "nothing changed"
+    assert not f.owns_buffer(), "still borrowing"
+    0
+
+[[test]]
+fn test_live_file_first_write_copies_the_blob_and_leaves_it_alone() -> i32
+    let blob: StrView = "hello"
+    var mem: Budget = unlimited()
+    var f: LiveFile = borrowing(blob, 7)
+    let w: LiveWrite = put(@&f, @&mem, Place.At(0), "J", 9)
+    assert w.grew == Grew.FromBlob, "the bytes left the blob"
+    reads_as(@&f, "Jello")
+    assert blob.eq("hello"), "the blob is the last commit's, unchanged"
+    assert f.owns_buffer(), "an owned buffer now"
+    live_release(@&f, @&mem)
+    assert mem.live() == 0, "released"
+    assert mem.strays == 0, "given back as taken"
+    0
+
+[[test]]
+fn test_live_file_a_write_inside_a_large_blob_copies_all_of_it() -> i32
+    # Past LIVE_FIRST_CAP, and written well short of its end: the owned
+    # buffer must still hold the whole file.
+    let len: i64 = (LIVE_FIRST_CAP * 3) as i64 + 5
+    var blob: Vec<u8> = vec_zeroed<u8>(len)
+    span_from_vec<u8>(@blob).fill(0x62)
+    var mem: Budget = unlimited()
+    var f: LiveFile = LiveFile.borrowing(span_from_vec<u8>(@blob), 7)
+    spin_set_irqsave(@f.lock, false)
+    let w: LiveWrite = put(@&f, @&mem, Place.At(0), "J", 9)
+    assert w.grew == Grew.FromBlob, "the bytes left the blob"
+    assert f.stamp().size == len as u64, "the size is the blob's"
+    var room: Vec<u8> = vec_zeroed<u8>(len)
+    let out: Span<u8> = span_from_vec<u8>(@room)
+    assert f.read_at(0, out) == len as u64, "every byte reads back"
+    assert out.get(0) == 0x4A, "the write"
+    assert out.get(1) == 0x62, "the blob after it"
+    assert out.get(len - 1) == 0x62, "the blob's last byte"
+    live_release(@&f, @&mem)
+    assert mem.strays == 0, "given back as taken"
+    0
+
+[[test]]
+fn test_live_file_a_write_moves_the_stamp() -> i32
+    var mem: Budget = unlimited()
+    var f: LiveFile = borrowing("hello", 7)
+    let _ = put(@&f, @&mem, Place.At(1), "E", 8)
+    let first: LiveStamp = f.stamp()
+    assert first.size == 5, "same size"
+    assert first.modified == 8, "modified when written"
+    # A write that fits, as an AP makes it.
+    match f.write_at(Place.At(5), span_from_strview("!"), 9)
+        Ok(w) => assert w.at == 5, "at the offset"
+        Err(_) => assert false, "it fits the buffer"
+    let second: LiveStamp = f.stamp()
+    assert second.size == 6, "grown"
+    assert second.modified == 9, "moved again"
+    reads_as(@&f, "hEllo!")
+    live_release(@&f, @&mem)
+    0
+
+[[test]]
+fn test_live_file_append_writes_at_the_end_as_it_is() -> i32
+    var mem: Budget = unlimited()
+    var f: LiveFile = borrowing("ab", 1)
+    let w: LiveWrite = put(@&f, @&mem, Place.End, "cd", 2)
+    assert w.wrote.at == 2, "at the old end"
+    let _ = put(@&f, @&mem, Place.At(0), "AB", 3)
+    let again: LiveWrite = put(@&f, @&mem, Place.End, "e", 4)
+    assert again.wrote.at == 4, "at the end another write left"
+    reads_as(@&f, "ABcde")
+    live_release(@&f, @&mem)
+    0
+
+[[test]]
+fn test_live_file_a_write_past_the_end_leaves_zeros_not_old_bytes() -> i32
+    var mem: Budget = unlimited()
+    var f: LiveFile = borrowing("", 1)
+    let _ = put(@&f, @&mem, Place.At(0), "abcdef", 2)
+    match live_resize(@&f, @&mem, 2, 3)
+        Ok(_) => pass
+        Err(_) => assert false, "a cut"
+    let _ = put(@&f, @&mem, Place.At(4), "Z", 4)
+    var room: Vec<u8> = vec_zeroed<u8>(16)
+    let got: StrView = contents(@&f, @&room)
+    assert got.len == 5, "to the write's end"
+    assert got.get(2) == 0 and got.get(3) == 0, "zeros where the cut bytes were"
+    assert got.get(4) == 'Z', "the write"
+    live_release(@&f, @&mem)
+    0
+
+[[test]]
+fn test_live_file_resize_cuts_and_extends_with_zeros() -> i32
+    var mem: Budget = unlimited()
+    var f: LiveFile = borrowing("hello", 1)
+    match live_resize(@&f, @&mem, 2, 2)
+        Ok(g) => assert g == Grew.Had, "a cut of a borrowed blob copies nothing"
+        Err(_) => assert false, "a cut"
+    assert mem.taken == 0, "nothing allocated"
+    reads_as(@&f, "he")
+    match live_resize(@&f, @&mem, 5, 3)
+        Ok(g) => assert g == Grew.FromBlob, "extending needs a buffer"
+        Err(_) => assert false, "an extension"
+    var room: Vec<u8> = vec_zeroed<u8>(16)
+    let got: StrView = contents(@&f, @&room)
+    assert got.len == 5, "extended"
+    assert got.get(1) == 'e', "the byte before the cut stays"
+    assert got.get(2) == 0 and got.get(4) == 0, "the blob's bytes past the cut are gone"
+    assert f.stamp().modified == 3, "a resize moves the stamp"
+    live_release(@&f, @&mem)
+    0
+
+[[test]]
+fn test_live_file_changes_are_owed_until_committed() -> i32
+    var mem: Budget = unlimited()
+    var f: LiveFile = borrowing("hello", 1)
+    assert f.changes().is_none(), "nothing written yet"
+    let _ = put(@&f, @&mem, Place.At(0), "J", 2)
+    let version: u64 = match f.changes()
+        Some(c) =>
+            assert StrView { ptr: c.bytes.ptr, len: c.bytes.len }.eq("Jello"), "the bytes to commit"
+            assert c.modified == 2, "and their time"
+            c.version
+        None =>
+            assert false, "a write is owed"
+            0
+    # A write between taking the bytes and the commit finishing.
+    let _ = put(@&f, @&mem, Place.At(1), "E", 3)
+    f.committed(version)
+    assert f.changes().is_some(), "the later write is still owed"
+    match f.changes()
+        Some(c) => f.committed(c.version)
+        None => pass
+    assert f.changes().is_none(), "all committed"
+    live_release(@&f, @&mem)
+    0
+
+[[test]]
+fn test_live_file_touch_moves_only_the_time() -> i32
+    var f: LiveFile = borrowing("hello", 1)
+    f.touch(42)
+    assert f.stamp().modified == 42, "the time given"
+    assert f.changes().is_none(), "no bytes owed"
+    0
+
+[[test]]
+fn test_live_file_no_memory_changes_nothing() -> i32
+    var mem: Budget = budget(0)
+    var f: LiveFile = borrowing("hello", 1)
+    match live_write(@&f, @&mem, Place.At(0), span_from_strview("J"), 2)
+        Ok(_) => assert false, "no memory to copy the blob into"
+        Err(e) => assert e == LiveError.NoMem, "NoMem"
+    match live_resize(@&f, @&mem, 9, 2)
+        Ok(_) => assert false, "no memory to extend into"
+        Err(e) => assert e == LiveError.NoMem, "NoMem"
+    reads_as(@&f, "hello")
+    assert f.stamp().modified == 1, "unchanged"
+    # A failed move leaves writes possible once memory returns.
+    mem.takes_left = 1
+    let _ = put(@&f, @&mem, Place.At(0), "J", 3)
+    reads_as(@&f, "Jello")
+    live_release(@&f, @&mem)
+    0
+
+[[test]]
+fn test_live_file_refuses_a_write_past_the_largest_offset() -> i32
+    var mem: Budget = unlimited()
+    var f: LiveFile = borrowing("", 1)
+    match live_write(@&f, @&mem, Place.At(0x7FFF_FFFF_FFFF_FFFF), span_from_strview("x"), 2)
+        Ok(_) => assert false, "past i64"
+        Err(e) => assert e == LiveError.TooBig, "TooBig"
+    match live_resize(@&f, @&mem, 0x8000_0000_0000_0000, 2)
+        Ok(_) => assert false, "past i64"
+        Err(e) => assert e == LiveError.TooBig, "TooBig"
+    assert mem.taken == 0, "nothing allocated"
+    0
+
+[[test]]
+fn test_live_file_growth_frees_the_buffer_it_leaves() -> i32
+    var mem: Budget = unlimited()
+    var f: LiveFile = borrowing("", 1)
+    let _ = put(@&f, @&mem, Place.At(0), "x", 2)
+    let big: Vec<u8> = vec_zeroed<u8>(10000)
+    match live_write(@&f, @&mem, Place.End, span_from_vec<u8>(@big), 3)
+        Ok(w) => assert w.grew == Grew.Moved, "a bigger buffer"
+        Err(_) => assert false, "room for it"
+    assert mem.taken == 2, "two buffers ever"
+    assert mem.live() == 1, "the first given back"
+    assert mem.strays == 0, "given back as taken"
+    live_release(@&f, @&mem)
+    assert mem.live() == 0, "released"
+    0
+
+[[test]]
+fn test_live_file_a_write_longer_than_a_chunk_reads_back_whole() -> i32
+    var mem: Budget = unlimited()
+    var f: LiveFile = borrowing("", 1)
+    let n: i64 = (LIVE_CHUNK * 3 + 17) as i64
+    var data: Vec<u8> = vec_zeroed<u8>(n)
+    for i in 0..n
+        data.set(i, (i % 251) as u8)
+    match live_write(@&f, @&mem, Place.At(0), span_from_vec<u8>(@data), 2)
+        Ok(w) => assert w.wrote.count == n as u64, "written whole"
+        Err(_) => assert false, "room for it"
+    var back: Vec<u8> = vec_zeroed<u8>(n)
+    assert f.read_at(0, span_from_vec<u8>(@back)) == n as u64, "read whole"
+    var same: bool = true
+    for i in 0..n
+        if back.get(i) != data.get(i)
+            same = false
+    assert same, "byte for byte"
+    live_release(@&f, @&mem)
+    0
+
+# The bytes growth copies for `writes` sequential writes of `each` bytes
+# into an empty file under the old per-fd write buffer (fs/wcommit.ritz):
+# each regrowth copies the run it had.
+fn old_buffer_copies(writes: u64, each: u64) -> u64
+    var buf: WriteBuffer = WriteBuffer { pos: 0, size: 0, cap: 0 }
+    var copied: u64 = 0
+    for i in 0..writes as i64
+        let end: u64 = (i as u64 + 1) * each
+        let run: WriteRun = WriteRun { start: 0, size: end, at: end - each, next: end }
+        if not buf.holds(run)
+            copied += buf.size
+            buf.cap = buf.grown_cap(run)
+        buf.size = end
+    copied
+
+# A one-writer file copies no more than the per-fd write buffer did: for
+# 64 MiB written 64 KiB at a time, growth copies the same bytes, and the
+# commit copies the file once either way (a run from 0 that covers the file
+# was committed without a merge).
+[[test]]
+fn test_live_file_a_large_sequential_write_copies_no_more_than_before() -> i32
+    var mem: Budget = unlimited()
+    var f: LiveFile = borrowing("", 1)
+    let each: u64 = 0x1_0000
+    let writes: u64 = 64 * MIB / each
+    let chunk: Vec<u8> = vec_zeroed<u8>(each as i64)
+    var copied: u64 = 0
+    for _ in 0..writes as i64
+        let before: u64 = f.stamp().size
+        match live_write(@&f, @&mem, Place.End, span_from_vec<u8>(@chunk), 2)
+            Ok(w) =>
+                match w.grew
+                    Had => pass
+                    _ =>
+                        copied += before
+            Err(_) => assert false, "room for it"
+    let old: u64 = old_buffer_copies(writes, each)
+    assert copied == old, "the same growth copies as before"
+    assert copied == 64 * MIB - each, "64 MiB less one write: each doubling copies what it has"
+    assert mem.live() == 1, "one buffer at the end"
+    live_release(@&f, @&mem)
+    0
+
+[[test]]
+fn test_live_grown_cap_doubles_and_never_falls_short() -> i32
+    assert live_grown_cap(0, 1) == 4096, "a first buffer"
+    assert live_grown_cap(4096, 4097) == 8192, "doubled"
+    assert live_grown_cap(4096, 100000) == 100000, "never under the end"
+    let top: u64 = 0x7000_0000_0000_0000
+    assert live_grown_cap(0x6000_0000_0000_0000, top) == top, "no overflow near the top"
+    0

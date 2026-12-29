@@ -1,0 +1,251 @@
+# fs/live_table.ritz: the open runtime-tree files, found by name or, for a
+# file with a second name, by its identity.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
+import goliath.blob_id { blob_id_zero }
+import sync.spin { spin_set_irqsave }
+import fs.live_file { LiveError, LiveFile, LiveMemory, LiveStamp }
+import fs.live_table {
+    LIVE_BUCKETS, LiveEntry, LiveTable, Renamed, live_detach, live_finish_rename, live_forget,
+    live_insert, live_remove, live_renamed, live_stage_rename
+}
+
+const NO_LIMIT: i64 = 0x7FFF_FFFF_FFFF_FFFF
+
+# Host memory for path copies: `takes_left` blocks, then refusal.
+struct Budget
+    takes_left: i64
+    strays: i64
+    blocks: Vec<Vec<u8>>
+
+impl Budget
+    fn live(self: @Budget) -> i64
+        self.blocks.len()
+
+impl LiveMemory for Budget
+    fn take(self: @&Budget, bytes: u64) -> Option<*u8>
+        if self.takes_left == 0
+            return None
+        var block: Vec<u8> = vec_zeroed<u8>(bytes as i64)
+        if block.len() != bytes as i64
+            return None
+        let start: *u8 = block.as_ptr()
+        if not self.blocks.push(block)
+            return None
+        self.takes_left -= 1
+        Some(start)
+
+    fn give(self: @&Budget, ptr: *u8, bytes: u64)
+        for i in 0..self.blocks.len()
+            let block: @Vec<u8> = self.blocks.get_ptr(i)
+            if block.as_ptr() == ptr
+                if block.len() != bytes as i64
+                    self.strays += 1
+                self.blocks.remove_at(i)
+                return
+        self.strays += 1
+
+fn budget(takes: i64) -> Budget
+    Budget { takes_left: takes, strays: 0, blocks: vec_new<Vec<u8>>() }
+
+fn table() -> LiveTable
+    var t: LiveTable = LiveTable.new()
+    spin_set_irqsave(@t.lock, false)
+    t
+
+# An entry whose file reads `text`, its locks usable in ring 3.
+fn entry(text: StrView) -> LiveEntry
+    var file: LiveFile = LiveFile.borrowing(span_from_strview(text), 5)
+    spin_set_irqsave(@file.lock, false)
+    LiveEntry.new(file, blob_id_zero())
+
+# Whether any bucket's chain still links `e`: one freed while chained
+# would be walked by every later lookup there.
+fn chained(t: @LiveTable, e: *LiveEntry) -> bool
+    for b in 0..LIVE_BUCKETS
+        var at: *LiveEntry = t.buckets[b]
+        while at != null
+            if at == e
+                return true
+            at = at.next
+    false
+
+# Whether `t` finds `e` for `path` and `file`.
+fn finds(t: @&LiveTable, path: StrView, file: u64, e: @&LiveEntry) -> bool
+    match t.find(path, file)
+        Some(got) => got == e as *LiveEntry
+        None => false
+
+[[test_helper]]
+fn add(t: @&LiveTable, mem: @&Budget, e: @&LiveEntry, path: StrView, file: u64)
+    match live_insert(t, mem, e as *LiveEntry, path, file)
+        Ok(_) => pass
+        Err(_) => assert false, "room for the path"
+
+[[test]]
+fn test_live_table_finds_an_open_file_by_its_path() -> i32
+    var mem: Budget = budget(NO_LIMIT)
+    var t: LiveTable = table()
+    var e: LiveEntry = entry("hello")
+    add(@&t, @&mem, @&e, "/run/a", 0)
+    assert finds(@&t, "/run/a", 0, @&e), "by its path"
+    assert t.find("/run/b", 0).is_none(), "not by another"
+    assert t.find("/run/ab", 0).is_none(), "not by a longer one"
+    match t.stamp_of("/run/a", 0)
+        Some(st) => assert st.size == 5, "its size"
+        None => assert false, "it is open"
+    assert t.stamp_of("/run/b", 0).is_none(), "nothing open there"
+    live_remove(@&t, @&mem, @&e as *LiveEntry)
+    assert t.find("/run/a", 0).is_none(), "removed"
+    assert t.len() == 0, "empty"
+    assert mem.live() == 0, "its path copy given back"
+    assert mem.strays == 0, "as taken"
+    0
+
+[[test]]
+fn test_live_table_reaches_one_entry_through_every_name_of_a_file() -> i32
+    var mem: Budget = budget(NO_LIMIT)
+    var t: LiveTable = table()
+    var e: LiveEntry = entry("hello")
+    add(@&t, @&mem, @&e, "/run/a", 0)
+    # link("/run/a", "/run/b") gave the file identity 9.
+    t.link("/run/a", 9)
+    assert finds(@&t, "/run/b", 9, @&e), "the other name, by the file's identity"
+    assert t.stamp_of("/run/b", 9).is_some(), "stat of the other name sees it"
+    assert t.find("/run/b", 0).is_none(), "a path alone does not"
+    var f: LiveEntry = entry("x")
+    add(@&t, @&mem, @&f, "/run/c", 4)
+    assert finds(@&t, "/run/d", 4, @&f), "opened when it already had two names"
+    live_remove(@&t, @&mem, @&f as *LiveEntry)
+    live_remove(@&t, @&mem, @&e as *LiveEntry)
+    0
+
+[[test]]
+fn test_live_table_a_detached_file_is_found_by_no_name() -> i32
+    var mem: Budget = budget(NO_LIMIT)
+    var t: LiveTable = table()
+    var e: LiveEntry = entry("old")
+    add(@&t, @&mem, @&e, "/run/a", 0)
+    live_detach(@&t, @&mem, "/run/a")
+    assert t.find("/run/a", 0).is_none(), "the name leads elsewhere now"
+    assert not chained(@t, @&e as *LiveEntry), "out of its bucket's chain"
+    assert e.name().is_none(), "it commits nowhere"
+    assert t.len() == 1, "but it stays for the fds on it"
+    assert mem.live() == 0, "its path copy given back"
+    live_detach(@&t, @&mem, "/run/zz")
+    live_remove(@&t, @&mem, @&e as *LiveEntry)
+    assert t.len() == 0, "removed"
+    0
+
+[[test]]
+fn test_live_table_a_linked_file_detached_from_one_name_keeps_the_other() -> i32
+    var mem: Budget = budget(NO_LIMIT)
+    var t: LiveTable = table()
+    var e: LiveEntry = entry("old")
+    add(@&t, @&mem, @&e, "/run/a", 9)
+    live_detach(@&t, @&mem, "/run/a")
+    assert finds(@&t, "/run/b", 9, @&e), "still found through the other name"
+    live_remove(@&t, @&mem, @&e as *LiveEntry)
+    0
+
+[[test]]
+fn test_live_renamed_says_what_a_rename_does_to_a_name() -> i32
+    assert live_renamed("/t/a", "/t/a", "/t/b") == Renamed.Move, "the file itself"
+    assert live_renamed("/t/d/f", "/t/d", "/t/e") == Renamed.Move, "below a moved directory"
+    assert live_renamed("/t/dx", "/t/d", "/t/e") == Renamed.Keep, "a longer name is not below"
+    assert live_renamed("/t/b", "/t/a", "/t/b") == Renamed.Detach, "replaced"
+    assert live_renamed("/t/a", "/t/a", "/t/a") == Renamed.Keep, "onto itself"
+    assert live_renamed("/t/c", "/t/a", "/t/b") == Renamed.Keep, "another file"
+    0
+
+[[test]]
+fn test_live_table_entries_follow_a_rename() -> i32
+    var mem: Budget = budget(NO_LIMIT)
+    var t: LiveTable = table()
+    var moved: LiveEntry = entry("new")
+    var replaced: LiveEntry = entry("old")
+    var below: LiveEntry = entry("f")
+    add(@&t, @&mem, @&moved, "/run/other", 0)
+    add(@&t, @&mem, @&replaced, "/run/f", 0)
+    add(@&t, @&mem, @&below, "/run/d/f", 0)
+    match live_stage_rename(@&t, @&mem, "/run/other", "/run/f")
+        Ok(_) => pass
+        Err(_) => assert false, "room for the new path"
+    assert finds(@&t, "/run/other", 0, @&moved), "nothing moves before the rename is made"
+    live_finish_rename(@&t, @&mem, true)
+    assert finds(@&t, "/run/f", 0, @&moved), "the moved file has the name"
+    assert t.find("/run/other", 0).is_none(), "and not its old one"
+    assert replaced.name().is_none(), "the replaced file is detached"
+    assert not chained(@t, @&replaced as *LiveEntry), "and out of its bucket's chain"
+    match live_stage_rename(@&t, @&mem, "/run/d", "/run/e")
+        Ok(_) => pass
+        Err(_) => assert false, "room for the new path"
+    live_finish_rename(@&t, @&mem, true)
+    assert finds(@&t, "/run/e/f", 0, @&below), "a file follows its directory"
+    live_remove(@&t, @&mem, @&moved as *LiveEntry)
+    live_remove(@&t, @&mem, @&replaced as *LiveEntry)
+    live_remove(@&t, @&mem, @&below as *LiveEntry)
+    assert mem.live() == 0, "every path copy given back"
+    assert mem.strays == 0, "as taken"
+    0
+
+[[test]]
+fn test_live_table_a_rename_refused_or_short_of_memory_changes_nothing() -> i32
+    var mem: Budget = budget(NO_LIMIT)
+    var t: LiveTable = table()
+    var a: LiveEntry = entry("a")
+    var b: LiveEntry = entry("b")
+    add(@&t, @&mem, @&a, "/run/d/a", 0)
+    add(@&t, @&mem, @&b, "/run/d/b", 0)
+    match live_stage_rename(@&t, @&mem, "/run/d", "/run/e")
+        Ok(_) => pass
+        Err(_) => assert false, "room for the new paths"
+    live_finish_rename(@&t, @&mem, false)
+    assert finds(@&t, "/run/d/a", 0, @&a), "a refused rename moves nothing"
+    assert mem.live() == 2, "the staged copies given back"
+    mem.takes_left = 1
+    match live_stage_rename(@&t, @&mem, "/run/d", "/run/e")
+        Ok(_) => assert false, "one copy short"
+        Err(e) => assert e == LiveError.NoMem, "NoMem"
+    assert mem.live() == 2, "the copy it did get given back"
+    assert finds(@&t, "/run/d/a", 0, @&a), "nothing moved"
+    assert finds(@&t, "/run/d/b", 0, @&b), "nothing moved"
+    live_remove(@&t, @&mem, @&a as *LiveEntry)
+    live_remove(@&t, @&mem, @&b as *LiveEntry)
+    0
+
+[[test]]
+fn test_live_table_insert_short_of_memory_adds_nothing() -> i32
+    var mem: Budget = budget(0)
+    var t: LiveTable = table()
+    var e: LiveEntry = entry("a")
+    match live_insert(@&t, @&mem, @&e as *LiveEntry, "/run/a", 0)
+        Ok(_) => assert false, "no room for the path"
+        Err(err) => assert err == LiveError.NoMem, "NoMem"
+    assert t.len() == 0, "nothing added"
+    assert t.find("/run/a", 0).is_none(), "not found"
+    0
+
+[[test]]
+fn test_live_table_a_file_replaced_whole_is_found_by_none_of_its_names() -> i32
+    var mem: Budget = budget(NO_LIMIT)
+    var t: LiveTable = table()
+    var e: LiveEntry = entry("old")
+    add(@&t, @&mem, @&e, "/run/a", 9)
+    live_forget(@&t, @&mem, "/run/a", 9)
+    assert t.find("/run/a", 9).is_none(), "not by the name it was saved through"
+    assert t.find("/run/b", 9).is_none(), "nor by its other name"
+    assert not chained(@t, @&e as *LiveEntry), "out of its bucket's chain"
+    assert t.len() == 1, "kept for the fds on it"
+    assert mem.live() == 0, "its path copy given back"
+    var f: LiveEntry = entry("x")
+    add(@&t, @&mem, @&f, "/run/c", 0)
+    live_forget(@&t, @&mem, "/run/b", 7)
+    assert finds(@&t, "/run/c", 0, @&f), "another file is left alone"
+    live_remove(@&t, @&mem, @&e as *LiveEntry)
+    live_remove(@&t, @&mem, @&f as *LiveEntry)
+    0

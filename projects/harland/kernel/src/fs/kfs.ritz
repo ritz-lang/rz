@@ -43,6 +43,8 @@ import drivers.rtc { realtime_ns_now }
 import fs.file_clock { FileClock }
 import mm.heap { kalloc, kfree, kalloc_for, kfree_for, heap_get_free }
 import mm.heap_use { HeapUse }
+import fs.live_file { LiveFile }
+import fs.live_table { open_files }
 import mm.pmm { PAGE_SIZE, pmm_get_total_pages, pmm_get_free_pages }
 pub import fs.space { KfsSpace }
 import fs.space { StoreFiles, KFS_SPACE_UNIT, memory_space, pool_space }
@@ -951,14 +953,15 @@ pub fn kfs_list(ns: *Namespace, path: StrView, entries: *NsEntry, max_entries: i
 # reading as its modified time, keeping its mode (0644 if it is new). Under
 # /var the save is owed (kfs_save_later). 0 or an Errno.
 pub fn kfs_persist_write(path: StrView, data: *u8, size: u64) -> i32
-    kfs_rc(kfs_commit(path, span_from_ptr<u8>(data, size as i64), WriteMode.Keep, false))
+    let bytes: Span<u8> = span_from_ptr<u8>(data, size as i64)
+    kfs_rc(kfs_commit(path, bytes, WriteMode.Keep, false, kfs_clock()))
 
 # Create (or replace) `path` as an empty file with permission bits `mode`,
 # where kfs_persist_write would write: what open(O_CREAT, mode) does when the
 # path is missing. 0 or an Errno.
 pub fn kfs_persist_create(path: StrView, mode: u32) -> i32
     var empty: u8 = 0
-    kfs_rc(kfs_commit(path, span_from_ptr<u8>(@empty, 0), WriteMode.Set(mode), false))
+    kfs_rc(kfs_commit(path, span_from_ptr<u8>(@empty, 0), WriteMode.Set(mode), false, kfs_clock()))
 
 # The durable commit of a whole file: under /var and /home with storage the
 # file is written and the log synced before this returns
@@ -968,16 +971,24 @@ pub fn kfs_persist_create(path: StrView, mode: u32) -> i32
 pub fn kfs_commit_durable(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Result<(), Errno>
     refuse_image(path)?
     if not kfs_is_durable(path)
-        return kfs_commit(path, data, mode, excl)
+        return kfs_commit(path, data, mode, excl, kfs_clock())
     let c: FileCommit = FileCommit { path: path, data: data, mode: mode, mtime: kfs_clock(), excl: excl }
     pool_at(path)?.write_file_durable(@c)
 
-# A plain commit: published now; under /var the save is owed. RoFs in the
-# shipped image; NoSpc, changing nothing, when the new size of a file in
-# /tmp or /run would take its mount past the cap.
-fn kfs_commit(path: StrView, data: Span<u8>, mode: WriteMode, excl: bool) -> Result<(), Errno>
+# The commit of an open runtime-tree file's bytes (fs/live_file.ritz),
+# keeping the modified time its last change gave it, so a stat after the
+# commit reports what a stat before it did. As kfs_persist_write otherwise.
+pub fn kfs_commit_live(path: StrView, data: Span<u8>, mtime: u64) -> Result<(), Errno>
+    kfs_commit(path, data, WriteMode.Keep, false, mtime)
+
+# A plain commit, modified at `mtime`: published now; under /var the save is
+# owed. RoFs in the shipped image; NoSpc, changing nothing, when the new
+# size of a file in /tmp or /run would take its mount past the cap.
+fn kfs_commit(
+    path: StrView, data: Span<u8>, mode: WriteMode, excl: bool, mtime: u64
+) -> Result<(), Errno>
     refuse_image(path)?
-    let c: FileCommit = FileCommit { path: path, data: data, mode: mode, mtime: kfs_clock(), excl: excl }
+    let c: FileCommit = FileCommit { path: path, data: data, mode: mode, mtime: mtime, excl: excl }
     if kfs_is_durable(path)
         return pool_at(path)?.write_file(@c)
     if excl and namespace_exists(kfs_get(), path)
@@ -1838,7 +1849,8 @@ impl Drop for ExecImage
 
 # The bytes of the program at `path`: NoEnt when nothing is there; for a
 # program a pool serves (/var, /home, the root pool's /bin) the whole file,
-# read from the pool (TooBig past EXEC_MAX).
+# read from the pool (TooBig past EXEC_MAX); for a runtime-tree file an fd
+# has open, a copy of the bytes it has now (fs/live_file.ritz).
 pub fn kfs_exec_image(path: StrView) -> Result<ExecImage, Errno>
     if kfs_is_durable(path)
         return pool_exec_image(path)
@@ -1848,8 +1860,25 @@ pub fn kfs_exec_image(path: StrView) -> Result<ExecImage, Errno>
     let id: BlobId = namespace_resolve(ns, path)
     if blob_id_is_zero(@id)
         return Err(Errno.NoEnt)
+    let file: u64 = match namespace_stat(ns, path)
+        Ok(st) => st.file
+        Err(_) => 0
+    match open_files().find(path, file)
+        Some(open) => return live_exec_image(@&open.file)
+        None => pass
     let bytes: [u8] = memory_store_get_span(namespace_store(ns), @id)
     Ok(ExecImage { ptr: bytes.ptr, len: bytes.len as u64, owned: false, blob: Some(id) })
+
+# What `live` holds now, copied into the kernel heap (TooBig past EXEC_MAX).
+fn live_exec_image(live: @&LiveFile) -> Result<ExecImage, Errno>
+    let size: u64 = live.stamp().size
+    if size > EXEC_MAX
+        return Err(Errno.TooBig)
+    let buf: *u8 = kalloc(if size == 0 then 1 else size)
+    if buf == null
+        return Err(Errno.NoMem)
+    let n: u64 = live.read_at(0, span_from_ptr<u8>(buf, size as i64))
+    Ok(ExecImage { ptr: buf, len: n, owned: true, blob: None })
 
 # The pool file at `path` read whole into the kernel heap.
 fn pool_exec_image(path: StrView) -> Result<ExecImage, Errno>

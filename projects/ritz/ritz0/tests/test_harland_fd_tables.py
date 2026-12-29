@@ -513,6 +513,11 @@ pub fn kfs_commit_durable(path: StrView, data: Span<u8>, mode: WriteMode, excl: 
     ns_stub_write(path, data.ptr, data.len as u64)
     Ok(())
 
+# A shared LiveFile's commit: the stub keeps no times.
+pub fn kfs_commit_live(path: StrView, data: Span<u8>, mtime: u64) -> Result<(), Errno>
+    ns_stub_write(path, data.ptr, data.len as u64)
+    Ok(())
+
 # The stub keeps no times: utimensat is NoEnt and statfs is empty. A link
 # names the namespace stand-in's one linked file (ns_stub_link).
 pub fn kfs_clock() -> u64
@@ -769,6 +774,22 @@ pub fn fwd_open_branch_current(branch: OpenBranch)
     pass
 """)
 
+# The live files' spin locks (sync/spin.ritz, real) on a host with no IF to
+# save: interrupts read as off, so a lock never touches them.
+IO_STUB = """\
+pub fn interrupts_enabled() -> bool
+    false
+
+pub fn disable_interrupts()
+    pass
+
+pub fn enable_interrupts()
+    pass
+
+pub fn cpu_pause()
+    pass
+"""
+
 STUBS = {
     "serial.ritz": SERIAL_STUB,
     "proc/fwd_kinds.ritz": FWD_KINDS_STUB,
@@ -788,8 +809,10 @@ STUBS = {
     "fs/pool_fd.ritz": POOL_FD_STUB,
     "fs/pool_list.ritz": POOL_LIST_STUB,
     "fs/pool_glue.ritz": POOL_GLUE_STUB,
+    "io.ritz": IO_STUB,
 }
-REAL = ["mm/heap_use.ritz", "cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/file_op.ritz", "fs/held_file.ritz", "fs/op_table.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz"]
+REAL = ["mm/heap_use.ritz", "cap/types.ritz", "fs/fd.ritz", "fs/file_gens.ritz", "fs/file_op.ritz", "fs/held_file.ritz", "fs/op_table.ritz", "fs/parked.ritz", "fs/pipe.ritz", "fs/seek.ritz", "fs/syscall.ritz", "fs/wcommit.ritz", "fs/vfs.ritz", "fs/stat.ritz", "fs/open_plan.ritz", "fs/route.ritz", "syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz",
+        "fs/live_file.ritz", "fs/live_table.ritz", "fs/live_open.ritz", "sync/spin.ritz"]
 
 
 def _compile(compiler, tmp_path, path, name, extra=()):
@@ -835,6 +858,8 @@ FS_MODULES = ["serial.ritz", "klog.ritz", "mm/heap.ritz", "mm/heap_use.ritz", "p
               "fs/route.ritz", "fs/passage_tree.ritz", "fs/sysdata.ritz", "fs/pool_fd.ritz", "fs/pool_list.ritz",
               "fs/file_op.ritz", "fs/op_table.ritz", "fs/pool_glue.ritz",
               "syscall/errno.ritz",
+              # Every fd on a runtime-tree file shares one LiveFile.
+              "fs/live_file.ritz", "fs/live_table.ritz", "fs/live_open.ritz", "sync/spin.ritz", "io.ritz",
               # fs/syscall.ritz's open and mkdirat ask the subtree gate.
               "cap/namespace.ritz", "cap/types.ritz",
               # fs/syscall.ritz binds pty ends.
@@ -1336,9 +1361,11 @@ def test_close_on_an_ap_parks_its_hold(compiler, tmp_path):
 
 
 # A link gives a file an identity: every fd already open on the
-# linked name, in any process, takes it, so its commit reaches the file's
-# names (here, the link /l) and not only the path it was opened by. A dup is
-# the same open file; an fd on another name keeps committing to its path.
+# linked name, in any process, shares one LiveFile that takes it, so the
+# commit reaches the file's names (here, the link /l) and not only the path
+# it was opened by. The fds share the bytes, and the last writable one to
+# close commits them. A dup is the same open file; an fd on another name
+# commits to its own path.
 LINK = FS_PRELUDE + """\
 import serial { StrView }
 
@@ -1358,13 +1385,13 @@ fn main() -> i32
     let to: StrView = StrView { ptr: c"/l", len: 2 }
     if sys_link(from, to).is_err()
         return 6
-    if sys_close(3) != 0 or not stub_holds(c"/l", 2, c"kid", 3)
+    if sys_close(3) != 0 or stub_holds(c"/l", 2, c"kid", 3)
         return 7
     if fs_process_end() != 0 or fs_process_pid() != 1
         return 8
     if sys_fs_write(4, c"hi", 2) != 2 or sys_close(4) != 0 or sys_close(3) != 0
         return 9
-    if not stub_holds(c"/l", 2, c"hi", 2) or stub_holds(c"/a", 2, c"hi", 2)
+    if not stub_holds(c"/l", 2, c"hid", 3) or stub_holds(c"/a", 2, c"hid", 3)
         return 10
     if sys_fs_write(5, c"yo", 2) != 2 or sys_close(5) != 0 or not stub_holds(c"/b", 2, c"yo", 2)
         return 11
@@ -1376,9 +1403,9 @@ fn main() -> i32
 LINK_CLAIMS = {1: "init gets a table", 2: "open /a for writing as 3, dup as 4",
                3: "open /b for writing as 5", 4: "a child opens /a for writing as its 3",
                5: "the child writes", 6: "link /a to /l",
-               7: "the child's fd, open before the link, commits to the file's name /l",
+               7: "the child's close commits nothing while init's writable fds are open",
                8: "the child exits", 9: "init writes through the dup and closes both",
-               10: "init's fd commits to /l, not /a", 11: "the fd on /b still commits to /b",
+               10: "the last close commits the shared bytes (the child's and init's) to /l, not /a", 11: "the fd on /b still commits to /b",
                12: "exit leaks nothing"}
 
 

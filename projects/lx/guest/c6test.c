@@ -3097,14 +3097,10 @@ static void test_wait_and_priority(void) {
     check("clone gives the child its stack", child > 0 && r == 0 && info[6] == 0, info[6]);
 }
 
-/* Reads that lxk's read-ahead runs serve see the changes lxk makes to the
- * file: a write and a truncate through another descriptor, once that
- * descriptor is closed, a write through the same descriptor, and a file
- * renamed over the name. Each change lands on a page the reads before it
- * have already read ahead.
- * open #7535: a descriptor opened while another writes the file sees its
- * bytes only once the writer closes, so each check reads through a
- * descriptor opened after the writer is closed. */
+/* Reads that lxk's read-ahead runs serve see every change lxk makes to the
+ * file: a write through another descriptor or the same one, a truncate, and
+ * a file renamed over the name. Each change lands on a page the reads before
+ * it have already read ahead. */
 #define RA_PAGE 4096
 
 static void ra_fill(char *page, char c) {
@@ -3158,27 +3154,25 @@ static void test_read_ahead_coherence(void) {
     i64 w = sys3(SYS_open, path, 01102, 0644);
     check("read-ahead: a file of pages", w >= 0, w);
     ra_write_pages(w, 16, 'a', 1);
-    sys1(SYS_close, w);
-
     i64 fd = sys3(SYS_open, path, 0, 0);
     int seen = ra_in_order(fd, 0, 3, 'a');
+    sys4(SYS_pwrite64, w, "W", 1, 3 * RA_PAGE);
+    char c = ra_next(fd);
+    check("read-ahead: a write through another descriptor is read", seen == 3 && c == 'W', c);
+
     i64 writer = sys3(SYS_open, path, 01, 0);
     sys4(SYS_pwrite64, writer, "N", 1, 3 * RA_PAGE);
     sys1(SYS_close, writer);
-    char c = ra_page_of(path, 3);
-    check("read-ahead: a page written through another descriptor is read anew",
-          seen == 3 && c == 'N', c);
+    c = ra_page_of(path, 3);
+    check("read-ahead: a page written through another descriptor is read anew once reopened",
+          c == 'N', c);
 
-    ra_next(fd);
     seen = ra_in_order(fd, 4, 2, 'a');
-    writer = sys3(SYS_open, path, 01, 0);
-    i64 r = sys2(SYS_ftruncate, writer, 5 * RA_PAGE);
-    sys1(SYS_close, writer);
-    c = ra_page_of(path, 5);
-    check("read-ahead: a page truncated away through another descriptor is gone",
-          seen == 2 && r == 0 && c == 0, c);
+    i64 r = sys2(SYS_ftruncate, w, 6 * RA_PAGE);
+    c = ra_next(fd);
+    check("read-ahead: a page truncated away is gone", seen == 2 && r == 0 && c == 0, c);
 
-    w = sys3(SYS_open, path, 02, 0);
+    sys3(SYS_lseek, w, 0, 0);
     seen = ra_in_order(w, 0, 3, 'a');
     sys4(SYS_pwrite64, w, "V", 1, 3 * RA_PAGE);
     c = ra_next(w);
@@ -3190,8 +3184,13 @@ static void test_read_ahead_coherence(void) {
     i64 old = sys3(SYS_open, path, 0, 0);
     seen = ra_in_order(old, 0, 3, 'a');
     r = sys2(SYS_rename, other, path);
-    c = ra_page_of(path, 3);
+    i64 fresh = sys3(SYS_open, path, 0, 0);
+    sys3(SYS_lseek, fresh, 3 * RA_PAGE, 0);
+    c = ra_next(fresh);
     check("read-ahead: a file renamed over the name is read anew", seen == 3 && r == 0 && c == 'Z', c);
+    c = ra_next(old);
+    check("read-ahead: a descriptor on the replaced file reads its own bytes", c == 'V', c);
+    sys1(SYS_close, fresh);
     sys1(SYS_close, old);
     sys1(SYS_close, fd);
     sys1(SYS_close, w);

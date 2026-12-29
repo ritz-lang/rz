@@ -1,0 +1,212 @@
+# shared_file_test: every fd open on a runtime-tree file sees one file
+# (kernel/src/fs/syscall.ritz, "Live files").
+#
+# A write through one fd is what a read through another returns at once,
+# and what fstat of any fd and stat of the path report, before any close.
+# Both names of a hard-linked file are one file: writes through each
+# survive. A save that replaces the file (write_file's O_TRUNC) leaves an fd
+# already open reading the old bytes, and a new open the new ones. A
+# process that dies, killed or by returning, with a writable fd still open
+# commits what it wrote.
+#
+# All on /tmp. Each exit code names the step that failed.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open, O_RDONLY, O_WRONLY, O_RDWR, SEEK_SET }
+import ritzlib.fs { read_file, write_file, hard_link, stat, unlink }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.span { Span, span_from_strview, span_from_vec }
+import ritzlib.strview { StrView }
+
+const FILE: StrView = "/tmp/shared-file"
+const NAME_A: StrView = "/tmp/shared-a"
+const NAME_B: StrView = "/tmp/shared-b"
+const NAME_C: StrView = "/tmp/shared-c"
+const NAME_D: StrView = "/tmp/shared-d"
+const KILLED: StrView = "/tmp/shared-killed"
+const EXITED: StrView = "/tmp/shared-exited"
+# A ring-3 page fault's exit status: 128 + vector 14.
+const KILLED_BY_FAULT: i32 = 142
+
+fn fail(step: i32, what: StrView) -> i32
+    print("[shared_file_test] FAIL step {step}: {what}\n")
+    step
+
+fn reads_back(path: StrView, want: StrView) -> bool
+    match read_file(path)
+        Ok(s) => s.eq(want)
+        Err(_) => false
+
+fn opened(path: StrView, flags: i32) -> Option<Fd>
+    match fd_open(path, flags, 0)
+        Ok(f) => Some(f)
+        Err(_) => None
+
+fn wrote(f: @Fd, text: StrView) -> bool
+    match f.write_all(span_from_strview(text))
+        Ok(_) => true
+        Err(_) => false
+
+# Whether `f` reads exactly `want` from offset `at` to the end.
+fn reads_from(f: @Fd, at: i64, want: StrView) -> bool
+    match f.seek(at, SEEK_SET)
+        Ok(_) => pass
+        Err(_) => return false
+    var room: Vec<u8> = vec_zeroed<u8>(64)
+    match f.read_full(span_from_vec<u8>(@room))
+        Ok(n) => StrView { ptr: room.as_ptr(), len: n }.eq(want)
+        Err(_) => false
+
+# Whether stat of `path` reports `size` bytes.
+fn path_has_size(path: StrView, size: u64) -> bool
+    match stat(path)
+        Ok(st) => st.size as u64 == size
+        Err(_) => false
+
+# Whether fstat of `f` reports `size` bytes.
+fn fd_has_size(f: @Fd, size: u64) -> bool
+    match f.stat()
+        Ok(st) => st.size as u64 == size
+        Err(_) => false
+
+# 1-6: two fds on one file, one writing, the other reading, neither closed.
+fn shared_writes() -> i32
+    match write_file(FILE, "abcdef")
+        Ok(_) => pass
+        Err(_) => return fail(1, "the file could not be made")
+    var r: Fd = match opened(FILE, O_RDONLY)
+        Some(f) => f
+        None => return fail(1, "a read fd")
+    var w: Fd = match opened(FILE, O_WRONLY)
+        Some(f) => f
+        None => return fail(1, "a write fd")
+    if not wrote(@w, "XY") or not reads_from(@r, 0, "XYcdef")
+        return fail(2, "a write through one fd was not read through another")
+    if not wrote(@w, "ghijklm")
+        return fail(3, "a write past the end")
+    if not fd_has_size(@r, 9)
+        return fail(3, "fstat of the other fd did not see the new size")
+    if not path_has_size(FILE, 9)
+        return fail(4, "stat of the path did not see the new size")
+    match w.truncate(4)
+        Ok(_) => pass
+        Err(_) => return fail(5, "ftruncate")
+    if not reads_from(@r, 0, "XYgh") or not path_has_size(FILE, 4)
+        return fail(5, "a truncate through one fd was not seen through the other")
+    match w.close()
+        Ok(_) => pass
+        Err(_) => return fail(6, "the writer's close, which commits")
+    let _ = r.close()
+    if not reads_back(FILE, "XYgh")
+        return fail(6, "the committed file is not what the fds saw")
+    0
+
+# 7-8: both names of one file, written through each.
+fn linked_names() -> i32
+    match write_file(NAME_A, "....")
+        Ok(_) => pass
+        Err(_) => return fail(7, "the file could not be made")
+    match hard_link(NAME_A, NAME_B)
+        Ok(_) => pass
+        Err(_) => return fail(7, "the second name")
+    var a: Fd = match opened(NAME_A, O_RDWR)
+        Some(f) => f
+        None => return fail(7, "an fd by the first name")
+    var b: Fd = match opened(NAME_B, O_RDWR)
+        Some(f) => f
+        None => return fail(7, "an fd by the second name")
+    if not wrote(@a, "A") or not reads_from(@b, 0, "A...")
+        return fail(7, "a write by one name was not read by the other")
+    let _ = b.seek(1, SEEK_SET)
+    if not wrote(@b, "B")
+        return fail(7, "a write by the second name")
+    let _ = a.close()
+    let _ = b.close()
+    if not reads_back(NAME_A, "AB..") or not reads_back(NAME_B, "AB..")
+        return fail(7, "a write through one name was lost")
+    # An fd opened before the second name existed.
+    match write_file(NAME_C, "....")
+        Ok(_) => pass
+        Err(_) => return fail(8, "the file could not be made")
+    var c: Fd = match opened(NAME_C, O_RDWR)
+        Some(f) => f
+        None => return fail(8, "an fd before the link")
+    match hard_link(NAME_C, NAME_D)
+        Ok(_) => pass
+        Err(_) => return fail(8, "the second name")
+    var d: Fd = match opened(NAME_D, O_RDWR)
+        Some(f) => f
+        None => return fail(8, "an fd by the new name")
+    let _ = d.seek(1, SEEK_SET)
+    if not wrote(@c, "C") or not wrote(@d, "D")
+        return fail(8, "the writes")
+    let _ = d.close()
+    let _ = c.close()
+    if not reads_back(NAME_C, "CD..") or not reads_back(NAME_D, "CD..")
+        return fail(8, "a write through one name was lost")
+    0
+
+# 9-10: a save that replaces the file under a reader.
+fn reader_across_a_save() -> i32
+    match write_file(FILE, "old!")
+        Ok(_) => pass
+        Err(_) => return fail(9, "the file could not be made")
+    var r: Fd = match opened(FILE, O_RDONLY)
+        Some(f) => f
+        None => return fail(9, "a read fd")
+    match write_file(FILE, "new text")
+        Ok(_) => pass
+        Err(_) => return fail(9, "the save")
+    if not reads_from(@r, 0, "old!")
+        return fail(9, "an fd open across a save did not keep the old bytes")
+    let _ = r.close()
+    if not reads_back(FILE, "new text")
+        return fail(10, "a new open did not read the saved file")
+    0
+
+# Run live_exit_child on `path` writing `text`, ending by `how`: its exit
+# status, or the Errno it could not start with.
+fn child_writes(path: StrView, text: StrView, how: StrView) -> Result<i32, Errno>
+    let argv: [4]StrView = ["live_exit_child", path, text, how]
+    let cmd: Command = command("/test/live_exit_child", @argv)
+    var child: Child = cmd.spawn()?
+    child.wait()
+
+# 11-12: a writable fd its process never closed commits at its death.
+fn commits_at_death(step: i32, path: StrView, how: StrView, want: i32) -> i32
+    match write_file(path, "0000")
+        Ok(_) => pass
+        Err(_) => return fail(step, "the file could not be made")
+    match child_writes(path, "1234", how)
+        Ok(code) =>
+            if code != want
+                print("[shared_file_test] live_exit_child exited {code}, want {want}\n")
+                return fail(step, "live_exit_child did not end as asked")
+        Err(_) => return fail(step, "live_exit_child did not start")
+    if not reads_back(path, "1234")
+        return fail(step, "a process's death did not commit its open fd's writes")
+    0
+
+pub fn main() -> i32
+    var r: i32 = shared_writes()
+    if r == 0
+        r = linked_names()
+    if r == 0
+        r = reader_across_a_save()
+    if r == 0
+        r = commits_at_death(11, KILLED, "kill", KILLED_BY_FAULT)
+    if r == 0
+        r = commits_at_death(12, EXITED, "exit", 0)
+    let _ = unlink(FILE)
+    let _ = unlink(NAME_A)
+    let _ = unlink(NAME_B)
+    let _ = unlink(NAME_C)
+    let _ = unlink(NAME_D)
+    let _ = unlink(KILLED)
+    let _ = unlink(EXITED)
+    if r != 0
+        return r
+    print("[shared_file_test] PASS: fds share one file, by every name, until their process dies\n")
+    0

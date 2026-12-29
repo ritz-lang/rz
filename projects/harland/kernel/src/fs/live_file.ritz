@@ -1,0 +1,367 @@
+# live_file: the bytes of one runtime-tree file as every fd open on it sees
+# them (fs/syscall.ritz, "Live files").
+#
+# Every fd on one runtime-tree file shares one LiveFile. A read, a write and
+# a resize go to its bytes in place, so what one fd writes is what the next
+# read through any other returns, and its stamp (size and modified time)
+# moves with every change. The bytes reach the namespace only when the
+# caller commits them (`changes`, then `committed`).
+#
+# A LiveFile reads the blob its file had at open, borrowed, until a change
+# needs room: then its bytes move into a buffer it owns, which grows
+# geometrically. In an owned buffer every byte past `size` is zero, so a
+# write past the end leaves zeros in the gap without writing them.
+#
+# Two CPUs (docs/SMP_USER.md §2 "The leaf locks"). `lock` is the LiveFile's
+# leaf lock: it covers every field but `writing`, which is atomic. A read,
+# or a write that fits the buffer, copies under it at most LIVE_CHUNK bytes
+# per hold, from or to user pages the handler has already leased, so nothing
+# under it faults, allocates or waits; it loads `base` afresh for each
+# chunk. Only the BSP moves the bytes (live_make_room, a shrink in
+# live_resize):
+#
+#   1. Under the lock it sets `moving`. From then on a write that would
+#      change the buffer is NoRoom, and its caller takes it to the BSP.
+#   2. It waits, with no lock held, for the writes already copying
+#      (`writing`) to finish their chunks.
+#   3. It allocates, copies and zeroes with no lock held. Nothing changes
+#      the old buffer now, and readers may go on reading it.
+#   4. Under the lock it swaps `base` and clears `moving`.
+#   5. After the unlock it frees the old buffer.
+#
+# A chunk holds the lock across its load of `base` and its copy, so it
+# copies wholly from the old buffer or wholly from the new one, never from a
+# freed one (test_smp_proto.ritz case_live_grow).
+
+import ritzlib.int_ops { int_max, int_min }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr }
+import io { cpu_pause }
+import sync.spin { SpinLock, SpinGuard, spin_new, spin_lock, spin_unlock }
+
+# The most bytes one hold of the lock copies or zeroes: a large write
+# leaves another CPU spinning for one chunk at most.
+pub const LIVE_CHUNK: u64 = 0x1_0000
+# The first buffer a LiveFile owns holds at least this much.
+pub const LIVE_FIRST_CAP: u64 = 4096
+# The largest file offset: lseek's i64.
+const LIVE_MAX_END: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
+# Where buffers come from: the kernel heap, or a host test's fake.
+pub trait LiveMemory
+    fn take(self: @&Self, bytes: u64) -> Option<*u8>
+    fn give(self: @&Self, ptr: *u8, bytes: u64)
+
+# Why a change was not made. Nothing changed in any case.
+pub enum LiveError
+    NoRoom          # it needs the buffer grown or moved: the BSP's work (live_make_room)
+    NoMem
+    TooBig          # it would end past LIVE_MAX_END
+
+# Where a write goes.
+pub enum Place
+    At(u64)
+    End             # the end of the file, as the write starts (O_APPEND)
+
+# A write made: `count` bytes from file offset `at`.
+pub struct Wrote
+    at: u64
+    count: u64
+
+# What stat reports of a LiveFile: its size and modified time.
+pub struct LiveStamp
+    size: u64
+    modified: u64
+
+# What a commit writes: the bytes, and the version and modified time they
+# are. `bytes` views the LiveFile's own buffer; it stays good while the
+# caller, on the BSP, neither moves nor releases the LiveFile.
+pub struct LiveBytes
+    bytes: Span<u8>
+    version: u64
+    modified: u64
+
+# What growing did to the bytes the LiveFile borrowed at open.
+pub enum Grew
+    Had             # the buffer already had room
+    FromBlob        # the bytes left the borrowed blob: the caller may let it go
+    Moved           # a bigger owned buffer replaced the old one, now freed
+
+pub struct LiveFile
+    lock: SpinLock
+    base: *u8               # the bytes: the borrowed blob's while cap is 0, else an owned buffer
+    size: u64
+    cap: u64                # the owned buffer's size; 0 while borrowing
+    modified: u64           # file-clock ns of the last change, or of the commit read at open
+    version: u64            # bumped by every change
+    saved: u64              # the version the last commit wrote
+    moving: bool            # the BSP is moving the bytes: writes are NoRoom
+    writing: u32            # writes copying now, between their first and last chunk
+
+# The capacity of the buffer that replaces one of `cap` (0: none) to hold
+# `end` bytes: at least double, so a stream of appends copies what it has
+# written a logarithmic number of times, and never under `end`.
+pub fn live_grown_cap(cap: u64, end: u64) -> u64
+    var grown: u64 = if cap == 0 then LIVE_FIRST_CAP else cap
+    if grown < end
+        grown = if grown > LIVE_MAX_END / 2 then end else grown * 2
+        if grown < end
+            grown = end
+    grown
+
+impl LiveFile
+    # A LiveFile reading `bytes`, the blob its file has, which the caller
+    # holds until `live_make_room` says FromBlob or the LiveFile is released.
+    pub fn borrowing(bytes: Span<u8>, modified: u64) -> LiveFile
+        LiveFile {
+            lock: spin_new(), base: bytes.ptr, size: bytes.len as u64, cap: 0,
+            modified: modified, version: 0, saved: 0, moving: false, writing: 0
+        }
+
+    # Up to out.len bytes from file offset `at` into `out`: how many, 0 at
+    # or past the end. Never waits for the BSP.
+    pub fn read_at(self: @&LiveFile, at: u64, out: Span<u8>) -> u64
+        var done: u64 = 0
+        let want: u64 = out.len as u64
+        while done < want
+            let g: SpinGuard = spin_lock(@self.lock)
+            let from: u64 = at + done
+            if from >= self.size
+                spin_unlock(@self.lock, g)
+                return done
+            let n: u64 = int_min<u64>(int_min<u64>(LIVE_CHUNK, want - done), self.size - from)
+            let src: Span<u8> = span_from_ptr<u8>(self.base + from, n as i64)
+            out.slice(done as i64, (done + n) as i64).copy_from(src)
+            spin_unlock(@self.lock, g)
+            done += n
+        done
+
+    # Write `data` at `place` into the buffer the LiveFile already has:
+    # Wrote, or NoRoom when the buffer is borrowed, too small or being moved
+    # (nothing is written then; live_write grows it), TooBig past the
+    # largest offset. Allocates nothing and never waits for the BSP.
+    pub fn write_at(
+        self: @&LiveFile, place: Place, data: Span<u8>, now: u64
+    ) -> Result<Wrote, LiveError>
+        let count: u64 = data.len as u64
+        let g: SpinGuard = spin_lock(@self.lock)
+        let at: u64 = match place
+            At(offset) => offset
+            End => self.size
+        if at > LIVE_MAX_END or count > LIVE_MAX_END - at
+            spin_unlock(@self.lock, g)
+            return Err(LiveError.TooBig)
+        if self.moving or at + count > self.cap
+            spin_unlock(@self.lock, g)
+            return Err(LiveError.NoRoom)
+        if count == 0
+            spin_unlock(@self.lock, g)
+            return Ok(Wrote { at: at, count: 0 })
+        atomic_fetch_add(@self.writing, 1)
+        spin_unlock(@self.lock, g)
+        # `moving` waits for this write to end, so the buffer has room for
+        # every chunk.
+        var done: u64 = 0
+        while done < count
+            let n: u64 = int_min<u64>(LIVE_CHUNK, count - done)
+            let held: SpinGuard = spin_lock(@self.lock)
+            let dst: Span<u8> = span_from_ptr<u8>(self.base + at + done, n as i64)
+            dst.copy_from(data.slice(done as i64, (done + n) as i64))
+            if at + done + n > self.size
+                self.size = at + done + n
+            self.version += 1
+            self.modified = now
+            spin_unlock(@self.lock, held)
+            done += n
+        atomic_fetch_sub(@self.writing, 1)
+        Ok(Wrote { at: at, count: count })
+
+    # Its size and modified time now.
+    pub fn stamp(self: @&LiveFile) -> LiveStamp
+        let g: SpinGuard = spin_lock(@self.lock)
+        let st: LiveStamp = LiveStamp { size: self.size, modified: self.modified }
+        spin_unlock(@self.lock, g)
+        st
+
+    # Give it modified time `modified` without changing a byte (utimensat).
+    pub fn touch(self: @&LiveFile, modified: u64)
+        let g: SpinGuard = spin_lock(@self.lock)
+        self.modified = modified
+        spin_unlock(@self.lock, g)
+
+    # Whether it owns a buffer, so a write that fits may run on an AP.
+    # A hint, read without the lock: write_at decides.
+    pub fn owns_buffer(self: @LiveFile) -> bool
+        atomic_load(@self.cap) != 0
+
+    # What a commit of it writes, or None when nothing changed since the
+    # last. The BSP's: only the BSP moves or frees the bytes `bytes` views.
+    pub fn changes(self: @&LiveFile) -> Option<LiveBytes>
+        let g: SpinGuard = spin_lock(@self.lock)
+        if self.version == self.saved
+            spin_unlock(@self.lock, g)
+            return None
+        let out: LiveBytes = LiveBytes {
+            bytes: span_from_ptr<u8>(self.base, self.size as i64),
+            version: self.version, modified: self.modified
+        }
+        spin_unlock(@self.lock, g)
+        Some(out)
+
+    # A commit wrote `version` (from `changes`): changes after it are still
+    # owed.
+    pub fn committed(self: @&LiveFile, version: u64)
+        let g: SpinGuard = spin_lock(@self.lock)
+        if version > self.saved
+            self.saved = version
+        spin_unlock(@self.lock, g)
+
+    # Step 1: writes from now on are NoRoom. The size then.
+    fn start_moving(self: @&LiveFile) -> u64
+        let g: SpinGuard = spin_lock(@self.lock)
+        if self.moving
+            unreachable("only the BSP moves a LiveFile's bytes, one call at a time")
+        self.moving = true
+        let size: u64 = self.size
+        spin_unlock(@self.lock, g)
+        size
+
+    # Step 2: the writes copying when `moving` was set have ended.
+    fn wait_for_writes(self: @LiveFile)
+        while atomic_load(@self.writing) != 0
+            cpu_pause()
+
+    fn stop_moving(self: @&LiveFile)
+        let g: SpinGuard = spin_lock(@self.lock)
+        self.moving = false
+        spin_unlock(@self.lock, g)
+
+# Zero `len` bytes at `at`, a chunk at a time. Only past the size, while
+# `moving` keeps writes out: readers read nothing there.
+fn zero_out(at: *u8, len: u64)
+    var done: u64 = 0
+    while done < len
+        let n: u64 = int_min<u64>(LIVE_CHUNK, len - done)
+        span_from_ptr<u8>(at + done, n as i64).zero()
+        done += n
+
+# Copy `len` bytes from `from` to `to`, a chunk at a time.
+fn copy_out(to: *u8, from: *u8, len: u64)
+    var done: u64 = 0
+    while done < len
+        let n: u64 = int_min<u64>(LIVE_CHUNK, len - done)
+        span_from_ptr<u8>(to + done, n as i64).copy_from(span_from_ptr<u8>(from + done, n as i64))
+        done += n
+
+# Give `f` an owned buffer of at least `end` bytes (steps 1-5 above). Had
+# when it has one, else FromBlob or Moved; NoMem when `mem` has none, TooBig
+# past the largest offset, with `f` unchanged. The BSP's alone.
+pub fn live_make_room<M: LiveMemory>(f: @&LiveFile, mem: @&M, end: u64) -> Result<Grew, LiveError>
+    if end > LIVE_MAX_END
+        return Err(LiveError.TooBig)
+    let g: SpinGuard = spin_lock(@f.lock)
+    let has_room: bool = f.cap != 0 and f.cap >= end
+    let cap: u64 = f.cap
+    spin_unlock(@f.lock, g)
+    if has_room
+        return Ok(Grew.Had)
+    let size: u64 = f.start_moving()
+    f.wait_for_writes()
+    # A borrowed blob may be longer than the write reaches.
+    let want: u64 = live_grown_cap(cap, int_max<u64>(end, size))
+    let fresh: *u8 = match mem.take(want)
+        Some(p) => p
+        None =>
+            f.stop_moving()
+            return Err(LiveError.NoMem)
+    copy_out(fresh, f.base, size)
+    zero_out(fresh + size, want - size)
+    let swap: SpinGuard = spin_lock(@f.lock)
+    let old: *u8 = f.base
+    f.base = fresh
+    f.cap = want
+    f.moving = false
+    spin_unlock(@f.lock, swap)
+    if cap == 0
+        return Ok(Grew.FromBlob)
+    mem.give(old, cap)
+    Ok(Grew.Moved)
+
+# Write `data` at `place`, growing the buffer when it must: what was
+# written and what growing did, or NoMem / TooBig with nothing written. The
+# BSP's; an AP calls `write_at` and brings a NoRoom here.
+pub fn live_write<M: LiveMemory>(
+    f: @&LiveFile, mem: @&M, place: Place, data: Span<u8>, now: u64
+) -> Result<LiveWrite, LiveError>
+    var grew: Grew = Grew.Had
+    loop
+        match f.write_at(place, data, now)
+            Ok(w) => return Ok(LiveWrite { wrote: w, grew: grew })
+            Err(e) =>
+                match e
+                    NoRoom => pass
+                    _ => return Err(e)
+        # An append's end is the size as it writes: room for it now.
+        let start: u64 = match place
+            At(offset) => offset
+            End => f.stamp().size
+        if start > LIVE_MAX_END or data.len as u64 > LIVE_MAX_END - start
+            return Err(LiveError.TooBig)
+        match live_make_room(f, mem, start + data.len as u64)?
+            Had => pass
+            FromBlob => grew = Grew.FromBlob
+            Moved =>
+                match grew
+                    Had => grew = Grew.Moved
+                    _ => pass
+
+# What live_write did.
+pub struct LiveWrite
+    wrote: Wrote
+    grew: Grew
+
+# Make `f` `len` bytes long, at modified time `now`: cut, or extended with
+# zeros. What growing did (Had for a cut), or NoMem / TooBig with `f`
+# unchanged. The BSP's alone.
+pub fn live_resize<M: LiveMemory>(
+    f: @&LiveFile, mem: @&M, len: u64, now: u64
+) -> Result<Grew, LiveError>
+    if len > LIVE_MAX_END
+        return Err(LiveError.TooBig)
+    var grew: Grew = Grew.Had
+    if len > f.stamp().size
+        grew = live_make_room(f, mem, len)?
+    let g: SpinGuard = spin_lock(@f.lock)
+    # Growing needs no zeros: an owned buffer is zero past its size. A
+    # borrowed blob keeps its bytes past a cut, and the move to an owned
+    # buffer copies only the size's worth.
+    if f.cap == 0 or len >= f.size
+        f.size = len
+        f.version += 1
+        f.modified = now
+        spin_unlock(@f.lock, g)
+        return Ok(grew)
+    spin_unlock(@f.lock, g)
+    let _ = f.start_moving()
+    f.wait_for_writes()
+    let cut: SpinGuard = spin_lock(@f.lock)
+    # A write that was copying may have taken it past where it was.
+    let high: u64 = f.size
+    f.size = len
+    f.version += 1
+    f.modified = now
+    spin_unlock(@f.lock, cut)
+    if high > len
+        zero_out(f.base + len, high - len)
+    f.stop_moving()
+    Ok(Grew.Had)
+
+# Free the buffer `f` owns, if any: the last fd on it has gone. The
+# borrowed blob, if it still borrows one, is the caller's to let go.
+pub fn live_release<M: LiveMemory>(f: @&LiveFile, mem: @&M)
+    if f.cap != 0
+        mem.give(f.base, f.cap)
+    f.base = null
+    f.cap = 0
+    f.size = 0

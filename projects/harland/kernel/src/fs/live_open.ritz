@@ -1,0 +1,223 @@
+# live_open: the LiveEntry every fd on one runtime-tree file shares, as the
+# kernel makes, writes, resizes, commits and lets go of it (fs/syscall.ritz,
+# "Live files"; the bytes are fs/live_file.ritz, the table
+# fs/live_table.ritz).
+#
+# All of it is the BSP's: it allocates from the kernel heap and changes the
+# table. An AP reads, stats and writes into a buffer that has room through
+# the LiveFile itself.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_ptr, span_from_vec }
+import serial { StrView }
+import syscall.errno { Errno }
+import mm.heap { kalloc_for, kfree_for }
+import mm.heap_use { HeapUse }
+import goliath.blob_id { BlobId, blob_id_copy }
+import goliath.blob_store { MemoryBlobStore, memory_store_get, memory_store_get_size }
+import goliath.namespace {
+    Namespace, NsStat, namespace_store, namespace_hold, namespace_unhold, namespace_stat,
+    namespace_name_of
+}
+import fs.kfs { kfs_get, kfs_clock, kfs_commit_live, kfs_ram_check }
+import fs.wcommit { commit_size }
+import fs.live_file {
+    LiveBytes, LiveError, LiveFile, LiveMemory, Grew, Place, Wrote,
+    live_release, live_resize, live_write
+}
+import fs.live_table {
+    LiveEntry, open_files, live_detach, live_finish_rename, live_forget, live_insert,
+    live_remove, live_stage_rename
+}
+
+# The longest name a linked file's commit is resolved to (the kernel's
+# PATH_MAX).
+const NAME_MAX_BYTES: i64 = 4096
+
+# Where live files' buffers and names come from.
+struct LiveHeap
+
+impl LiveMemory for LiveHeap
+    fn take(self: @&LiveHeap, bytes: u64) -> Option<*u8>
+        let p: *u8 = kalloc_for(bytes, HeapUse.RamTree)
+        if p == null then None else Some(p)
+
+    fn give(self: @&LiveHeap, ptr: *u8, bytes: u64)
+        let _ = kfree_for(ptr, bytes, HeapUse.RamTree)
+
+# The Errno a LiveFile's refusal is. NoRoom never reaches here: the BSP
+# grows the buffer itself, and an AP takes the write to the BSP.
+pub fn live_errno(e: LiveError) -> Errno
+    match e
+        NoRoom => unreachable("the BSP grows the buffer itself")
+        NoMem => Errno.NoMem
+        TooBig => Errno.Inval
+
+# The LiveEntry of the file at `path` in `ns` (its entry `meta`, its blob
+# `blob_id`): the one an fd already has, else a new one borrowing the blob,
+# held now. The caller counts its fd on it, or hands it to live_unused.
+# NoEnt when the blob went, NoMem for no room for the entry or its name.
+pub fn live_open(
+    ns: *Namespace, path: StrView, meta: NsStat, blob_id: BlobId
+) -> Result<*LiveEntry, Errno>
+    match open_files().find(path, meta.file)
+        Some(found) => return Ok(found)
+        None => pass
+    if not namespace_hold(ns, @blob_id)
+        return Err(Errno.NoEnt)
+    let store: *MemoryBlobStore = namespace_store(ns)
+    let bytes: Span<u8> = span_from_ptr<u8>(
+        memory_store_get(store, @blob_id), memory_store_get_size(store, @blob_id) as i64
+    )
+    let open: *LiveEntry = kalloc_for(sizeof(LiveEntry) as u64, HeapUse.Tables) as *LiveEntry
+    if open == null
+        namespace_unhold(ns, @blob_id)
+        return Err(Errno.NoMem)
+    *open = LiveEntry.new(LiveFile.borrowing(bytes, meta.modified), blob_id_copy(@blob_id))
+    var mem = LiveHeap {}
+    match live_insert(open_files(), @&mem, open, path, meta.file)
+        Ok(_) => Ok(open)
+        Err(_) =>
+            namespace_unhold(ns, @blob_id)
+            let _ = kfree_for(open as *u8, sizeof(LiveEntry) as u64, HeapUse.Tables)
+            Err(Errno.NoMem)
+
+# The LiveEntry of the runtime-tree file at `path`, or None when no fd has
+# it open.
+pub fn live_at(path: StrView) -> Option<*LiveEntry>
+    let ns: *Namespace = kfs_get()
+    if ns == null
+        return None
+    match namespace_stat(ns, path)
+        Ok(st) => open_files().find(path, st.file)
+        Err(_) => None
+
+# One fd on `open` has gone: the last frees it. An AP parks it instead.
+pub fn live_let_go(open: *LiveEntry)
+    if open.opens == 0
+        unreachable("each fd lets go of its file once")
+    open.opens -= 1
+    if open.opens == 0
+        live_free(open)
+
+# live_open gave `open` to an fd that could not be made: freed if no other
+# fd has it.
+pub fn live_unused(open: *LiveEntry)
+    if open.opens == 0
+        live_free(open)
+
+# Take `open`, which no fd has, out of the table and free it, its buffer and
+# its hold on the blob it borrowed.
+fn live_free(open: *LiveEntry)
+    var mem = LiveHeap {}
+    live_remove(open_files(), @&mem, open)
+    if open.borrows
+        namespace_unhold(kfs_get(), @open.blob)
+    live_release(@&open.file, @&mem)
+    let _ = kfree_for(open as *u8, sizeof(LiveEntry) as u64, HeapUse.Tables)
+
+# A change grew `open`'s buffer: once its bytes left the blob it borrowed,
+# that blob is let go.
+fn live_grew(open: *LiveEntry, grew: Grew)
+    match grew
+        FromBlob =>
+            if open.borrows
+                namespace_unhold(kfs_get(), @open.blob)
+                open.borrows = false
+        Had => pass
+        Moved => pass
+
+# Commit what `open`'s fds have changed since its last commit, through its
+# name, or through any name of a file with several. A file every name of
+# which is gone commits nowhere, as an unlinked file's bytes reach no file.
+# NoMem or the commit's Errno, with the namespace's file as it was.
+pub fn live_commit(open: *LiveEntry) -> Result<(), Errno>
+    let c: LiveBytes = match open.file.changes()
+        Some(changed) => changed
+        None => return Ok(())
+    var room: Vec<u8> = vec_new<u8>()
+    let target: Option<StrView> = if open.linked != 0
+        room = vec_zeroed<u8>(NAME_MAX_BYTES)
+        if room.len == 0
+            return Err(Errno.NoMem)
+        namespace_name_of(kfs_get(), open.linked, span_from_vec<u8>(@room))
+    else
+        open.name()
+    match target
+        Some(path) =>
+            kfs_commit_live(path, c.bytes, c.modified)?
+            open.saved_size = c.bytes.len as u64
+        None => pass
+    open.file.committed(c.version)
+    Ok(())
+
+# Whether `open`'s file may be `end` bytes long under its RAM mount's cap:
+# NoSpc past it. A file with no name counts against no mount.
+fn live_cap_check(open: *LiveEntry, end: u64) -> Result<(), Errno>
+    match open.name()
+        Some(name) => kfs_ram_check(name, open.saved_size, end)
+        None => Ok(())
+
+# write(2) of `data` at `place` in `open`: into the buffer it has, or grown
+# to hold it. NoSpc past a RAM mount's cap, NoMem, Inval past the largest
+# offset.
+pub fn live_write_grown(open: *LiveEntry, place: Place, data: Span<u8>) -> Result<Wrote, Errno>
+    match open.file.write_at(place, data, kfs_clock())
+        Ok(w) => return Ok(w)
+        Err(e) =>
+            match e
+                NoRoom => pass
+                _ => return Err(live_errno(e))
+    let start: u64 = match place
+        At(offset) => offset
+        End => open.file.stamp().size
+    let end: u64 = match commit_size(0, start, data.len as u64)
+        Some(n) => n
+        None => return Err(Errno.Inval)
+    live_cap_check(open, end)?
+    var mem = LiveHeap {}
+    match live_write(@&open.file, @&mem, place, data, kfs_clock())
+        Ok(w) =>
+            live_grew(open, w.grew)
+            Ok(w.wrote)
+        Err(e) => Err(live_errno(e))
+
+# ftruncate(2) of `open` to `len`, in place, as every fd on it sees it.
+# NoSpc past a RAM mount's cap, NoMem, Inval past the largest offset.
+pub fn live_truncate(open: *LiveEntry, len: u64) -> Result<(), Errno>
+    live_cap_check(open, len)?
+    var mem = LiveHeap {}
+    match live_resize(@&open.file, @&mem, len, kfs_clock())
+        Ok(grew) =>
+            live_grew(open, grew)
+            Ok(())
+        Err(e) => Err(live_errno(e))
+
+# `path` was unlinked: the file open by that name keeps its fds and, through
+# another name it has, its commits; a new open of the name finds no file.
+pub fn live_unlinked(path: StrView)
+    var mem = LiveHeap {}
+    live_detach(open_files(), @&mem, path)
+
+# The file at `path` (its NsStat.file `file`) was replaced whole by a save
+# that wrote its own bytes: fds open on the old file keep its bytes, and the
+# next open finds the saved one.
+pub fn live_replaced(path: StrView, file: u64)
+    var mem = LiveHeap {}
+    live_forget(open_files(), @&mem, path, file)
+
+# Before a rename of `from` to `to`: every open file's new name, ready, so
+# the rename can't fail half done. NoMem, with nothing staged.
+pub fn live_rename_start(from: StrView, to: StrView) -> Result<(), Errno>
+    var mem = LiveHeap {}
+    match live_stage_rename(open_files(), @&mem, from, to)
+        Ok(_) => Ok(())
+        Err(e) => Err(live_errno(e))
+
+# After the rename: the names live_rename_start readied, applied if the
+# rename was `done`, else dropped.
+pub fn live_rename_end(done: bool)
+    var mem = LiveHeap {}
+    live_finish_rename(open_files(), @&mem, done)

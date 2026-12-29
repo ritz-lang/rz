@@ -38,8 +38,16 @@ import fs.file_op {
 }
 import fs.pool_glue { kfs_gate_park }
 import fs.links { Follow }
-import fs.open_plan { WriteMode, OpenPlan, open_plan, link_rule }
+import fs.open_plan {
+    WriteMode, OpenPlan, RuntimeOpen, RuntimeShape, open_plan, link_rule, runtime_open
+}
 import fs.wcommit { rename_write, WriteRun, WriteBuffer, write_run, write_stays_in_buffer, commit_size, commit_merge, read_window }
+import fs.live_file { LiveStamp, Place }
+import fs.live_table { LiveEntry, open_files, open_files_init }
+import fs.live_open {
+    live_at, live_commit, live_errno, live_let_go, live_open, live_rename_end, live_rename_start,
+    live_replaced, live_truncate, live_unlinked, live_unused, live_write_grown
+}
 import fs.seek { Whence, seek_target }
 import fs.stat { PASSAGE_PERM, Stat, stat_of_entry, stat_of_pool_entry, stat_console, stat_null }
 import fs.stat { stat_pipe, stat_pty }
@@ -118,6 +126,9 @@ struct FsFile
     op: Option<i32>         # The call the pool's thread makes on it (fs/file_op.ritz):
                             # until that is done and settled, `pool`, `position`
                             # and `sync_mark` are the operation's
+    live: Option<*LiveEntry>    # A runtime-tree file every fd on it shares ("Live
+                                # files"): its bytes; the blob fields go unused.
+                                # None for any other
 
 # A rename's change to one writable fd's path (sys_rename), held between
 # reserving it and committing or undoing it.
@@ -191,6 +202,7 @@ pub fn fs_syscall_init()
     if fs_syscall_initialized
         return
     fs_syscall_initialized = true
+    open_files_init()
     klog("fs_syscall: initialized\n" as StrView)
 
 fn fs_current_proc() -> *FsProc
@@ -214,7 +226,9 @@ fn fs_file(p: *FsProc, fd: i32) -> *FsFile
 fn fs_new_file(p: *FsProc) -> Result<i32, Errno>
     let fd: i32 = p.fds.alloc()?
     match p.fds.data(fd)
-        Some(d) => d.file.op = None
+        Some(d) =>
+            d.file.op = None
+            d.file.live = None
         None => unreachable("alloc opened the fd")
     Ok(fd)
 
@@ -400,7 +414,7 @@ pub fn fs_process_end() -> i32
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
         return Errno.Srch as i32
-    let _ = p.parked.settle(pool_fd_release)
+    let _ = p.parked.settle(pool_fd_release, live_let_go)
     var closed: i32 = 0
     for fd in 0..p.fds.cap()
         if fs_is_pipe(p, fd)
@@ -694,6 +708,17 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
         CreateAtClose => create = WriteMode.Set(mode)
         Existing => pass
     let deferred: bool = plan == OpenPlan.CreateAtClose
+    let meta: NsStat = fs_open_meta(ns, path)
+    let shape: RuntimeShape = if meta.is_dir then RuntimeShape.Dir else RuntimeShape.File
+    let how: RuntimeOpen = match runtime_open(shape, flags, plan, kfs_is_read_only(path))
+        Ok(h) => h
+        Err(e) => return e as i64
+    match how
+        Live =>
+            return match fs_open_live(p, ns, path, flags, blob_id, meta)
+                Ok(fd) => fd as i64
+                Err(e) => e as i64
+        Own => pass
 
     # Allocate a file descriptor
     let fd: i32 = match fs_new_file(p)
@@ -1012,9 +1037,11 @@ fn fs_open_meta(ns: *Namespace, path: StrView) -> NsStat
 # sys_fstat - The status of an open fd
 # ============================================================================
 #
-# A file fd reports the file as it was when the fd opened it: its type, mode
-# and modified time then, and the size the fd reads including pending writes.
-# The path itself sees the new size when the file commits. A pipe end is
+# A live file's fd reports the size and modified time every fd on it sees
+# ("Live files"), and its type and mode at open. Any other file fd reports
+# the file as it was when the fd opened it: its type, mode and modified time
+# then, and the size the fd reads including pending writes; the path itself
+# sees the new size when the file commits. A pipe end is
 # a pipe, a pty end is a pty, and fds 0-2 that are neither are the console.
 # The Stat, or None for a number
 # that is neither (the handler's Errno.BadF); the handler writes it to the
@@ -1029,6 +1056,13 @@ pub fn sys_fstat(fd: i32) -> Option<Stat>
     let p: *FsProc = fs_current_proc()
     let f: *FsFile = fs_file(p, fd)
     if f != 0 as *FsFile
+        match f.live
+            Some(open) =>
+                let live: LiveStamp = open.file.stamp()
+                var meta: NsStat = f.meta
+                meta.modified = live.modified
+                return Some(stat_of_entry(meta, live.size))
+            None => pass
         match f.pool
             File(o) =>
                 return match o.stat()
@@ -1102,6 +1136,15 @@ pub fn sys_close_parked(fd: i32) -> i64
                 park_pool_fd(p, f, o)
         Dir(_) => pass
         NotPool => pass
+    match f.live
+        Some(open) =>
+            if p.fds.refs(fd) == 1
+                if not p.parked.park_live(open)
+                    unreachable("fs_close_is_local found room to park")
+                f.live = None
+                f.ns = 0 as *Namespace
+                f.position = 0
+        None => pass
     if p.fds.refs(fd) == 1 and f.ns != 0 as *Namespace and not blob_id_is_zero(@f.blob_id)
         if not p.parked.park(f.ns, @f.blob_id)
             unreachable("fs_close_is_local found room to park")
@@ -1130,7 +1173,7 @@ pub fn fs_settle_parked() -> i32
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
         return 0
-    p.parked.settle(pool_fd_release)
+    p.parked.settle(pool_fd_release, live_let_go)
 
 # Who closes an fd: the process's close(2), or its exit (fs_process_end).
 # Only the first commits an O_TRUNC fd that wrote nothing.
@@ -1153,6 +1196,12 @@ fn fs_close_file(p: *FsProc, fd: i32, by: CloseBy) -> i32
         File(o) => return fs_close_pool(p, fd, f, o, by)
         Dir(_) => return fs_close_pool_dir(p, fd, f)
         NotPool => pass
+    match f.live
+        Some(open) =>
+            return match fs_close_live(p, fd, f, open)
+                Ok(_) => 0
+                Err(e) => e as i32
+        None => pass
     # Whether closing this fd committed bytes to the persistent subtree, and
     # so owes the storage device a (debounced) save.
     let wrote: bool = fs_close_commits(f, by)
@@ -1183,6 +1232,22 @@ fn fs_close_file(p: *FsProc, fd: i32, by: CloseBy) -> i32
     if wrote and persist and not durable and flush_result == KFS_OK
         kfs_save_later()
     flush_result
+
+# The last close of a live file's fd: the file's last writable fd commits
+# it ("Live files"), by close(2) or exit alike. The commit's Errno, else
+# the fd table's; the fd is gone either way.
+fn fs_close_live(p: *FsProc, fd: i32, f: *FsFile, open: *LiveEntry) -> Result<(), Errno>
+    var committed: Result<(), Errno> = Ok(())
+    if writes_bytes(f.flags)
+        open.writers -= 1
+        if open.writers == 0
+            committed = live_commit(open)
+    f.live = None
+    f.ns = 0 as *Namespace
+    f.position = 0
+    live_let_go(open)
+    p.fds.free(fd)?
+    committed
 
 # The last close of a pool file fd (fs/pool_fd.ritz PoolOpen.close): its
 # shadow published through the fd's path, or dropped, under the rule of
@@ -1249,6 +1314,12 @@ pub fn sys_fs_read(fd: i32, buf: *u8, count: u64) -> i64
     if (flags & O_WRONLY) != 0 and (flags & O_RDWR) == 0
         return Errno.BadF as i64  # Write-only, can't read
 
+    match f.live
+        Some(open) =>
+            let n: u64 = open.file.read_at(f.position, span_from_ptr<u8>(buf, count as i64))
+            f.position = f.position + n
+            return n as i64
+        None => pass
     match f.pool
         File(o) =>
             return match o.read(f.position, span_from_ptr<u8>(buf, count as i64))
@@ -1422,6 +1493,9 @@ pub fn sys_fs_write(fd: i32, buf: *u8, count: u64) -> i64
         return Errno.BadF as i64  # Read-only
     if count == 0
         return 0  # a zero-byte write changes nothing, not even the position
+    match f.live
+        Some(open) => return fs_write_live(f, open, span_from_ptr<u8>(buf, count as i64))
+        None => pass
 
     match f.pool
         File(o) =>
@@ -1456,8 +1530,9 @@ pub fn sys_fs_write(fd: i32, buf: *u8, count: u64) -> i64
 # What close commits
 # ============================================================================
 #
-# A write fd's bytes go to a per-fd buffer, a run starting at the position of
-# its first write (the old size for O_APPEND), and the last close of the fd
+# A runtime-tree fd shares its file's bytes ("Live files") unless it is an
+# O_TRUNC write fd: its bytes go to a per-fd buffer, a run starting at the
+# position of its first write (the old size for O_APPEND), and the last close of the fd
 # (sys_close, or fs_process_end at exit) writes that run there, into the
 # bytes the file had at open (fs/wcommit.ritz). Close commits the buffer when
 #
@@ -1563,7 +1638,9 @@ fn fs_commit_to_path(f: *FsFile, path: StrView, bytes: Span<u8>) -> Result<(), E
         let excl: bool = ((*f).flags & O_EXCL) != 0 and fs_deferred(f)
         kfs_commit_durable(path, bytes, (*f).create, excl)
     else
-        fs_unit(kfs_persist_write(path, bytes.ptr, bytes.len as u64))
+        fs_unit(kfs_persist_write(path, bytes.ptr, bytes.len as u64))?
+        live_replaced(path, f.meta.file)
+        Ok(())
 
 # Commit f's write buffer to the namespace if fs_close_commits says so, and
 # free it: 0, or an Errno that sys_close returns.
@@ -1607,6 +1684,113 @@ fn fs_flush_write_buffer(f: *FsFile, by: CloseBy) -> i32
     if wbuf != 0 as *u8
         kfree(wbuf)
     result
+
+# ============================================================================
+# Live files
+# ============================================================================
+#
+# Every fd open on one runtime-tree file shares one LiveFile
+# (fs/live_file.ritz), found in the table of open files by the file's name
+# (fs/live_table.ritz). A read, a write and ftruncate go to its bytes in
+# place: a write through one fd is what the next read through any other
+# returns, and stat of the path, fstat of any fd and exec see it at once.
+# The bytes are committed to the namespace by fsync and when the file's
+# last writable fd closes, by close(2) or by its process's exit or kill. A
+# commit that fails (no memory, or past a RAM mount's cap) is that close's
+# or fsync's Errno and leaves the file's last commit in the namespace; the
+# bytes stay owed while any fd is open.
+#
+# An fd's position is its own; its LiveEntry counts it among `opens`, and
+# among `writers` when it can write. The last fd to go frees the entry. On
+# an AP a write that fits the buffer runs locally (fs_write_local); one
+# that must grow it is the BSP's. A read-only fd's close on an AP parks its
+# place (fs/parked.ritz) for the BSP to let go.
+#
+# Not here: an O_TRUNC open that writes, which keeps its own buffer and
+# replaces the file at its close ("What close commits"), and the shipped
+# image, which never changes.
+
+# open(2) of the runtime-tree file `path` in `ns`, whose blob is `blob_id`
+# and whose stat is `meta`:
+# an fd on the file's LiveEntry, made now if no fd has it open. NoEnt when
+# the blob went, NoMem, or the fd table's error.
+fn fs_open_live(
+    p: *FsProc, ns: *Namespace, path: StrView, flags: i32, blob_id: BlobId, meta: NsStat
+) -> Result<i32, Errno>
+    let open: *LiveEntry = live_open(ns, path, meta, blob_id)?
+    let fd: i32 = match fs_new_file(p)
+        Ok(n) => n
+        Err(e) =>
+            live_unused(open)
+            return Err(e)
+    open.opens += 1
+    if writes_bytes(flags)
+        open.writers += 1
+    let f: *FsFile = fs_file(p, fd)
+    f.ns = ns
+    f.blob_id = blob_id_zero()
+    f.data_ptr = null
+    f.size = 0
+    f.position = 0
+    f.flags = flags
+    f.pool = PoolFd.NotPool
+    f.wbuf = null
+    f.wbuf_pos = 0
+    f.wbuf_size = 0
+    f.wbuf_cap = 0
+    f.path = null
+    f.path_len = 0
+    f.meta = meta
+    f.create = WriteMode.Keep
+    f.dir = false
+    f.sys = false
+    f.entries = DirSource.Held
+    f.sync_mark = kfs_sync_mark()
+    f.live = Some(open)
+    if (flags & O_APPEND) != 0
+        f.position = open.file.stamp().size
+    Ok(fd)
+
+# Whether open `flags` give an fd that writes bytes: O_WRONLY or O_RDWR.
+fn writes_bytes(flags: i32) -> bool
+    (flags & (O_WRONLY | O_RDWR)) != 0
+
+# The place a write through `f` goes: the end for O_APPEND, else its
+# position.
+fn live_place(f: *FsFile) -> Place
+    if (f.flags & O_APPEND) != 0 then Place.End else Place.At(f.position)
+
+# write(2) of `data` through `f`, an fd on `open`, on the BSP: the count
+# written, or the Errno as live_write_grown gives it.
+fn fs_write_live(f: *FsFile, open: *LiveEntry, data: Span<u8>) -> i64
+    match live_write_grown(open, live_place(f), data)
+        Ok(w) =>
+            f.position = w.at + w.count
+            w.count as i64
+        Err(e) => e as i64
+
+# write(2) of `data` to `fd` on an AP, which fs_write_is_local admitted:
+# Some(what write returns), or None when the write must grow a live file's
+# buffer and the caller must take it to the BSP. Allocates nothing.
+pub fn fs_write_local(fd: i32, data: Span<u8>) -> Option<i64>
+    let f: *FsFile = fs_file_row(fs_current_proc(), fd)
+    if f == null
+        return Some(sys_fs_write(fd, data.ptr, data.len as u64))
+    let open: *LiveEntry = match f.live
+        Some(o) => o
+        None => return Some(sys_fs_write(fd, data.ptr, data.len as u64))
+    if not writes_bytes(f.flags)
+        return Some(Errno.BadF as i64)
+    if data.len == 0
+        return Some(0)
+    match open.file.write_at(live_place(f), data, kfs_clock())
+        Ok(w) =>
+            f.position = w.at + w.count
+            Some(w.count as i64)
+        Err(e) =>
+            match e
+                NoRoom => None
+                _ => Some(live_errno(e) as i64)
 
 # ============================================================================
 # sys_getdents64 - A directory fd's entries
@@ -1671,9 +1855,12 @@ pub fn fs_dir_put_back(fd: i32, place: DirPlace)
 # sys_lseek - Seek in a file
 # ============================================================================
 
-# The size SEEK_END counts from: a pool file's own, else the bytes the fd
-# reads, its unflushed writes included.
+# The size SEEK_END counts from: a pool file's or a live file's own, else
+# the bytes the fd reads, its unflushed writes included.
 fn seek_end(f: *FsFile) -> Result<u64, Errno>
+    match f.live
+        Some(open) => return Ok(open.file.stamp().size)
+        None => pass
     match f.pool
         File(o) => return o.size()
         Dir(_) => pass
@@ -1811,7 +1998,9 @@ pub fn sys_unlink(path: StrView) -> Result<(), Errno>
         return Err(Errno.Perm)
     if kfs_get() == 0 as *Namespace
         return Err(Errno.Inval)
-    fs_removed(path, kfs_unlink(path))
+    kfs_unlink(path)?
+    live_unlinked(path)
+    fs_removed(path, Ok(()))
 
 # Remove the empty directory at `path`: NotDir for a file, NotEmpty if it
 # holds anything.
@@ -1888,24 +2077,28 @@ fn finish_moves(p: *FsProc, apply: bool, len: i64)
 # caches so: <path>.tmp.<pid>, then a rename over <path>; deckard builds a
 # repository's `.git` in a staging directory and renames it into place. Within
 # one tree (Xdev between /var and the rest); under /var the save is owed. An
-# fd open on either keeps reading what it opened.
+# fd open on the moved file follows it; one open on the file it replaced
+# keeps reading that file's bytes.
 pub fn sys_rename(from: StrView, to: StrView) -> Result<(), Errno>
     if route_is_sys(from) or route_is_sys(to)
         return Err(Errno.Perm)
     if kfs_get() == 0 as *Namespace
         return Err(Errno.Inval)
     let p: *FsProc = fs_current_proc()
+    live_rename_start(from, to)?
     let result: Result<(), Errno> = match collect_moves(p, from, to)
         Ok(_) => fs_removed(from, kfs_rename(from, to))
         Err(e) => Err(e)
     finish_moves(p, result.is_ok(), to.len)
+    live_rename_end(result.is_ok())
     result
 
 # ============================================================================
 # sys_ftruncate - Resize an open file
 # ============================================================================
 #
-# kfs keeps a whole file per commit, so a resize is a rewrite: the bytes the
+# A live file is resized in place (fs_truncate_live). For an O_TRUNC write
+# fd, kfs keeps a whole file per commit, so a resize is a rewrite: the bytes the
 # fd sees (its pending write run merged into the blob it opened) cut to
 # `length`, or extended with zeros, through the fd's path as close would
 # write it. The fd then refers to the new blob at the new size, and a later
@@ -1937,6 +2130,12 @@ pub fn sys_ftruncate(fd: i32, length: i64) -> i64
                 Err(e) => e as i64
         Dir(_) => return Errno.IsDir as i64
         NotPool => pass
+    match f.live
+        Some(open) =>
+            return match live_truncate(open, length as u64)
+                Ok(_) => 0
+                Err(e) => e as i64
+        None => pass
     if (*f).path == 0 as *u8
         return Errno.Inval as i64
 
@@ -2040,14 +2239,15 @@ fn fs_commit_open(f: *FsFile, bytes: Span<u8>) -> Result<(), Errno>
 # sys_fsync - Commit an open file's writes now
 # ============================================================================
 #
-# What the fd's last close would commit (fs_close_commits), committed with
-# the fd still open, as fs_commit_open: a second open of the path, a link to
-# it or a rename of it sees the bytes, and the later close adds only what
-# was written after. A file in the persistent subtree is then made durable
-# by one intent-log flush (kfs_fsync), unless the fd is O_SYNC, whose commit
-# synced itself; a sync or a commit that failed since the fd opened or last
-# heard is EIO here. A directory or read-only fd commits nothing, but its subtree is
-# synced too.
+# A live file's fd commits what every fd on the file has changed
+# ("Live files"). Otherwise, what the fd's last close would commit
+# (fs_close_commits), committed with the fd still open, as fs_commit_open:
+# a second open of the path, a link to it or a rename of it sees the
+# bytes, and the later close adds only what was written after. A file in
+# the persistent subtree is then made durable by one intent-log flush
+# (kfs_fsync), unless the fd is O_SYNC, whose commit synced itself; a sync
+# or a commit that failed since the fd opened or last heard is EIO here. A
+# directory or read-only fd commits nothing, but its subtree is synced too.
 
 # fsync(2) of `fd`: Ok, or BadF for no open fd, Inval for a pipe, pty or
 # console fd (nothing to commit, as Linux), or the commit's or the save's
@@ -2072,6 +2272,9 @@ pub fn sys_fsync(fd: i32) -> Result<(), Errno>
             return synced
         Dir(list) => return kfs_fsync(list.tree, @&(*f).sync_mark)
         NotPool => pass
+    match f.live
+        Some(open) => return live_commit(open)
+        None => pass
     if fs_close_commits(f, CloseBy.Close)
         if (*f).path == 0 as *u8
             return Err(Errno.Io)
@@ -2103,6 +2306,7 @@ pub fn sys_link(from: StrView, to: StrView) -> Result<(), Errno>
     let file: u64 = kfs_link(from, to)?
     if not kfs_is_durable(from)
         fs_identify_open(kfs_get(), from, file)
+        open_files().link(from, file)
     if kfs_is_durable(to)
         kfs_save_later()
     Ok(())
@@ -2139,11 +2343,26 @@ pub fn sys_chmod(path: StrView, mode: u32) -> Result<(), Errno>
         kfs_save_later()
     Ok(())
 
+# fchmod(2) of a live file's fd `f`: through its name while it has one,
+# and in what fstat of every fd on it reports.
+fn fs_fchmod_live(p: *FsProc, f: *FsFile, open: *LiveEntry, mode: u32) -> Result<(), Errno>
+    match open.name()
+        Some(path) =>
+            if not cap_ns_allows(p.pid as u32, path, CAP_RIGHT_WRITE)
+                return Err(Errno.Perm)
+            sys_chmod(path, mode)?
+        None => pass
+    f.meta.mode = mode & MODE_BITS
+    Ok(())
+
 pub fn sys_fchmod(fd: i32, mode: u32) -> Result<(), Errno>
     let p: *FsProc = fs_current_proc()
     let f: *FsFile = fs_file(p, fd)
     if f == 0 as *FsFile
         return Err(Errno.BadF)
+    match f.live
+        Some(open) => return fs_fchmod_live(p, f, open, mode)
+        None => pass
     if f.path == 0 as *u8 or f.sys or f.entries != DirSource.Held
         return Err(Errno.Perm)
     let path: StrView = StrView { ptr: f.path, len: f.path_len as i64 }
@@ -2203,8 +2422,16 @@ pub fn sys_set_modified(path: StrView, when: SetModified) -> Result<(), Errno>
         SetModified.Omit =>
             changed = false
             kfs_check(path)
-    if changed and r.is_ok() and kfs_is_durable(path)
-        kfs_save_later()
+    if changed and r.is_ok()
+        if kfs_is_durable(path)
+            kfs_save_later()
+        match live_at(path)
+            Some(open) =>
+                match when
+                    SetModified.Now => open.file.touch(kfs_clock())
+                    SetModified.At(ns) => open.file.touch(ns as u64)
+                    SetModified.Omit => pass
+            None => pass
     r
 
 # ============================================================================
@@ -2288,6 +2515,8 @@ pub fn fs_close_is_local(fd: i32) -> bool
         NotPool => pass
         File(o) => return o.parts(f.path).is_some() and p.parked.has_room()
         Dir(_) => return false
+    if f.live.is_some()
+        return not writes_bytes(f.flags) and p.parked.has_room()
     f.path == 0 as *u8 and f.wbuf == 0 as *u8 and not f.sys and
         not fs_deferred(f) and p.parked.has_room()
 
@@ -2315,6 +2544,9 @@ pub fn fs_write_is_local(fd: i32, count: u64) -> bool
     let flags: i32 = f.flags
     if (flags & O_WRONLY) == 0 and (flags & O_RDWR) == 0
         return true
+    match f.live
+        Some(open) => return open.file.owns_buffer()
+        None => pass
     let buf: WriteBuffer = write_buffer_of(f)
     write_stays_in_buffer(f.size, @buf, f.position, count, (flags & O_APPEND) != 0)
 

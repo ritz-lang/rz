@@ -222,6 +222,7 @@ if TESTS_DIR not in sys.path:
     sys.path.append(TESTS_DIR)
 
 import batching  # noqa: E402
+import build_jobs  # noqa: E402
 import fast_link  # noqa: E402
 import ritz0_inproc  # noqa: E402
 import refusal_capture  # noqa: E402
@@ -478,6 +479,8 @@ def _warm_process_memos() -> None:
 
 def pytest_configure(config):
     global _SESSION_CACHE, _WARM_DIR
+    # A worker's builds take its share of the CPUs (ritz0/harness/build_jobs.py).
+    build_jobs.apply_worker_default(os.environ, os.cpu_count() or 1)
     # with RITZ_REFUSAL_CAPTURE set, record the in-process
     # sources the ritz0-only test files lex (ritz0/harness/refusal_capture.py).
     refusal_capture.install_lexer_hook()

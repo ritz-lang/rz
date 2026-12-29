@@ -3,6 +3,11 @@
 # before that (the boot's own /var commit runs ahead of the RTC read) it is
 # the image's newest time plus the uptime. Every reading is past the last, so
 # two commits never share a time. Pure: the host tests run it as is.
+#
+# Any CPU may take a reading: a write to a runtime-tree file stamps its
+# modified time on the CPU that makes it (fs/live_file.ritz). `last` moves
+# by compare-and-swap, so two readings on two CPUs still differ; `base` is
+# raised on the BSP only and read atomically.
 import ritzlib.int_ops { checked_add }
 import ritzlib.option { Option }
 
@@ -20,8 +25,8 @@ impl FileClock
     # Newer files than the clock knew of have appeared, the newest of them
     # `newest`: until the wall clock is set a reading is past that too.
     pub fn raise(self: @&FileClock, newest: u64)
-        if newest > self.base
-            self.base = newest
+        if newest > atomic_load(@self.base)
+            atomic_store(@self.base, newest)
 
     # The next reading: `wall` when the wall clock is set, else the base plus
     # `uptime_ns`; one past the last reading when that is not later. It stays
@@ -29,9 +34,11 @@ impl FileClock
     pub fn next(self: @&FileClock, wall: Option<u64>, uptime_ns: u64) -> u64
         let reading: u64 = match wall
             Some(ns) => ns
-            None => checked_add<u64>(self.base, uptime_ns).unwrap_or(U64_MAX)
-        var now: u64 = reading
-        if now <= self.last
-            now = checked_add<u64>(self.last, 1).unwrap_or(U64_MAX)
-        self.last = now
-        now
+            None => checked_add<u64>(atomic_load(@self.base), uptime_ns).unwrap_or(U64_MAX)
+        loop
+            let last: u64 = atomic_load(@self.last)
+            var now: u64 = reading
+            if now <= last
+                now = checked_add<u64>(last, 1).unwrap_or(U64_MAX)
+            if atomic_cmpxchg(@self.last, last, now) == last
+                return now
