@@ -27,7 +27,7 @@ ENTRY_RE = re.compile(
 )
 # One `| \`/sys/...\` | Dir | Dir | the description |` row.
 ROW_RE = re.compile(r"^\| `([^`]+)` \| (\w+) \| (\w+) \| (.+) \|$", re.MULTILINE)
-DECL_RE = re.compile(r"pub const SYS_TABLE: \[(\d+)\]SysEntry")
+DECL_RE = re.compile(r"pub const SYS_TABLE: \[SYS_TABLE_LEN\]SysEntry")
 LEN_RE = re.compile(r"pub const SYS_TABLE_LEN: i64 = (\d+)")
 
 
@@ -42,12 +42,12 @@ def doc_rows(path: Path) -> list[tuple[str, str, str, str]]:
 
 
 def test_module_table_is_the_whole_spec():
-    """The table's declared length, its rows and SYS_TABLE_LEN agree."""
+    """The table is declared SYS_TABLE_LEN long, and has that many rows."""
     text = SYS_MODULE.read_text()
-    declared = int(DECL_RE.search(text).group(1))
+    assert DECL_RE.search(text), "SYS_TABLE's length is SYS_TABLE_LEN"
     length = int(LEN_RE.search(text).group(1))
     rows = table_rows(SYS_MODULE)
-    assert len(rows) == declared == length
+    assert len(rows) == length
     assert len({r[0] for r in rows}) == len(rows), "a path is listed twice"
 
 

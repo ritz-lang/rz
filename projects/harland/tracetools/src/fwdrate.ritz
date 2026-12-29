@@ -1,0 +1,71 @@
+# fwdrate: where a window's system calls went, from the kernel's counters
+# (docs/TRACING.md "Forwarded calls"): the calls forwarded to the BSP and
+# the syscalls that made them, and each CPU's busy share, forwards, steal
+# and the window's non-preemptible stretches by duration bucket.
+#
+# Usage: fwdrate [--after DELAY] [--out FILE] SECONDS [TOP]
+#
+# The window opens DELAY seconds from the start (default 0) and the report
+# goes to FILE, or to stdout. TOP (default 16) is how many syscalls the
+# FORWARDED section lists. Reading /sys needs CAP_TYPE_NAMESPACE READ.
+import ritzlib.fs { write_file }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+import tracetools.counters { CPU_ROOT, SYSCALL_ROOT, Flags, call_reads, cpu_reads, flags_of, positive }
+import tracetools.forwards
+
+const MS_PER_SECOND: i64 = 1000
+const DEFAULT_TOP: i64 = 16
+
+const EXIT_USAGE: i32 = 2
+const USAGE: StrView = "usage: fwdrate [--after DELAY] [--out FILE] SECONDS [TOP]\n"
+
+# SECONDS and TOP from the arguments after the flags; None when either is
+# not a whole number above 0, or there are more.
+struct Window
+    seconds: i64
+    top: i64
+
+fn window_of(rest: Span<StrView>) -> Option<Window>
+    if rest.len == 0 or rest.len > 2
+        return None
+    let seconds: i64 = positive(rest[0])?
+    let top: i64 = if rest.len == 2 then positive(rest[1])? else DEFAULT_TOP
+    Some(Window { seconds: seconds, top: top })
+
+pub fn main(args: Span<StrView>) -> i32
+    let flags: Flags = match flags_of(args)
+        Some(f) => f
+        None =>
+            eprint("{USAGE}")
+            return EXIT_USAGE
+    let window: Window = match window_of(args.from(flags.first))
+        Some(w) => w
+        None =>
+            eprint("{USAGE}")
+            return EXIT_USAGE
+    sleep_ms(flags.delay * MS_PER_SECOND)
+    let calls_before = call_reads(SYSCALL_ROOT)
+    let cpus_before = cpu_reads(CPU_ROOT)
+    let started = Instant.now()
+    sleep_ms(window.seconds * MS_PER_SECOND)
+    let cpus_after = cpu_reads(CPU_ROOT)
+    let ms: i64 = started.elapsed().as_millis()
+    let calls_after = call_reads(SYSCALL_ROOT)
+    let calls = calls_moved(@calls_before, @calls_after)
+    let cpus = cpus_moved(@cpus_before, @cpus_after)
+    let text: String = forward_report(@calls, @cpus, ms, window.top)
+    match flags.out
+        Some(path) =>
+            match write_file(path, text.as_view())
+                Ok(_) => pass
+                Err(e) =>
+                    let why: StrView = e.message()
+                    eprint("fwdrate: {path}: {why}\n")
+                    return EXIT_USAGE
+        None => print("{text.as_view()}")
+    0

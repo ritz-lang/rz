@@ -1,0 +1,176 @@
+# Harland's forwarded calls by what they named (/sys/cpu/<n>/forward_kinds,
+# docs/SMP_SCALE.md section 1): a forwarded Read, Write or Close by the
+# kind of fd it named, and a forwarded Open by the branch of sys_open_view
+# it took. Pipes, ptys, storage and the heap each forward for their own
+# reasons, and these counts say which reason a build's forwards have.
+#
+# Writers: syscall/callsite.ritz notes an fd call on the caller's CPU as it
+# decides to forward it, and that CPU's row is written only by it. Every
+# Open runs on the BSP (it is not SYS_LOCAL), but not to the end in one
+# go: an open that reaches the pool can park on the save gate
+# (fs/persist.ritz) while another process's Open runs. So the branch is
+# kept in the caller's process-slot row: syscall/runtime/entry.ritz starts
+# it at Refused before dispatch (fwd_open_begin), sys_open_view names the
+# branch it takes (fwd_open_branch_current), and entry counts the slot's
+# branch on the BSP's row once the handler returns, when the call was
+# forwarded. Plain stores; a reader on another CPU sees a racy snapshot
+# that is right by the next read. No hardware access: the host tests run it as is
+# (test/test_fwd_kinds.ritz).
+import ritzlib.strview { StrView }
+import arch.x86_64.cpu_map { MAX_CPUS }
+import proc.table { MAX_PROCS, proc_current_slot }
+
+# The fd calls counted: what a forwarded Read, Write or Close named.
+pub enum FdCall
+    Read
+    Write
+    Close
+
+# The kind of fd a call named.
+pub enum FdClass
+    Console         # stdin, stdout or stderr on the console
+    Pipe
+    Pty
+    Null            # the null device
+    PoolOp          # a pool call in flight on it (fs/file_op.ritz)
+    PoolFile
+    PoolDir
+    Sys             # a /sys snapshot
+    RuntimeFile     # a runtime-tree file
+    Closed          # no open fd
+
+# The branch of sys_open_view an Open took.
+pub enum OpenBranch
+    Refused         # an error before any branch: a bad path pointer, no memory, no right
+    Passage         # through a passage capability
+    Null
+    Sys
+    Pool            # a path a pool serves
+    RuntimeDir      # a runtime-tree directory (O_DIRECTORY)
+    RuntimeCreate   # a runtime-tree file created now
+    RuntimeFile     # an existing runtime-tree file, or one created at close
+
+pub const FD_CALLS: i64 = 3
+pub const FD_CLASSES: i64 = 10
+pub const OPEN_BRANCHES: i64 = 8
+const FD_CELLS: i64 = FD_CALLS * FD_CLASSES
+
+impl FdCall
+    pub fn index(self: FdCall) -> i64
+        match self
+            Read => 0
+            Write => 1
+            Close => 2
+
+impl FdClass
+    pub fn index(self: FdClass) -> i64
+        match self
+            Console => 0
+            Pipe => 1
+            Pty => 2
+            Null => 3
+            PoolOp => 4
+            PoolFile => 5
+            PoolDir => 6
+            Sys => 7
+            RuntimeFile => 8
+            Closed => 9
+
+impl OpenBranch
+    pub fn index(self: OpenBranch) -> i64
+        match self
+            Refused => 0
+            Passage => 1
+            Null => 2
+            Sys => 3
+            Pool => 4
+            RuntimeDir => 5
+            RuntimeCreate => 6
+            RuntimeFile => 7
+
+# /sys's names, by index.
+const CALL_NAMES: [FD_CALLS]StrView = ["read", "write", "close"]
+const CLASS_NAMES: [FD_CLASSES]StrView = [
+    "console", "pipe", "pty", "null", "pool_op", "pool_file", "pool_dir", "sys", "runtime_file",
+    "closed"
+]
+const BRANCH_NAMES: [OPEN_BRANCHES]StrView = [
+    "refused", "passage", "null", "sys", "pool", "runtime_dir", "runtime_create", "runtime_file"
+]
+
+pub fn fd_call_name(call: i64) -> StrView
+    if 0 <= call < FD_CALLS then CALL_NAMES[call] else ""
+
+pub fn fd_class_name(class: i64) -> StrView
+    if 0 <= class < FD_CLASSES then CLASS_NAMES[class] else ""
+
+pub fn open_branch_name(branch: i64) -> StrView
+    if 0 <= branch < OPEN_BRANCHES then BRANCH_NAMES[branch] else ""
+
+# A CPU's counts: forwarded fd calls by call and class, forwarded opens by
+# branch.
+struct KindCounts
+    fd: [FD_CELLS]u64       # call-major
+    open: [OPEN_BRANCHES]u64
+
+var g_counts: [MAX_CPUS]KindCounts
+# The branch each process slot's Open in flight has taken so far.
+var g_open_branches: [MAX_PROCS]OpenBranch
+
+fn known_cpu(cpu: i32) -> bool
+    0 <= cpu < MAX_CPUS
+
+fn known_slot(slot: i32) -> bool
+    0 <= slot < MAX_PROCS
+
+# Every count back to 0: a host test's fresh start.
+pub fn fwd_kinds_reset()
+    for cpu in 0..MAX_CPUS
+        g_counts[cpu] = KindCounts {}
+    for slot in 0..MAX_PROCS
+        g_open_branches[slot] = OpenBranch.Refused
+
+# CPU `cpu` forwards `call` of an fd of `class`.
+pub fn fwd_kinds_note_fd(cpu: i32, call: FdCall, class: FdClass)
+    if not known_cpu(cpu)
+        return
+    let at: i64 = call.index() * FD_CLASSES + class.index()
+    g_counts[cpu].fd[at] = g_counts[cpu].fd[at] + 1
+
+# The process in `slot` starts an Open: until it names a branch, it is
+# refused, so an Open that fails before sys_open_view is not counted
+# under its slot's last one.
+pub fn fwd_open_begin(slot: i32)
+    if known_slot(slot)
+        g_open_branches[slot] = OpenBranch.Refused
+
+# The Open of the process in `slot` takes `branch`.
+pub fn fwd_open_branch(slot: i32, branch: OpenBranch)
+    if known_slot(slot)
+        g_open_branches[slot] = branch
+
+# The Open of the running process takes `branch`.
+pub fn fwd_open_branch_current(branch: OpenBranch)
+    fwd_open_branch(proc_current_slot(), branch)
+
+# The forwarded Open of the process in `slot` returned on CPU `cpu`, and
+# is counted under the branch it took.
+pub fn fwd_kinds_note_open(cpu: i32, slot: i32)
+    if not known_cpu(cpu) or not known_slot(slot)
+        return
+    let at: i64 = g_open_branches[slot].index()
+    g_counts[cpu].open[at] = g_counts[cpu].open[at] + 1
+
+# CPU `cpu`'s forwarded `call`s (an index of FdCall) on fds of `class`
+# (an index of FdClass); 0 for an index outside the tables.
+pub fn fwd_kinds_fd(cpu: i32, call: i64, class: i64) -> u64
+    if not known_cpu(cpu) or not (0 <= call < FD_CALLS) or not (0 <= class < FD_CLASSES)
+        return 0
+    g_counts[cpu].fd[call * FD_CLASSES + class]
+
+# CPU `cpu`'s forwarded Opens that took `branch` (an index of
+# OpenBranch); 0 for an index outside the tables.
+pub fn fwd_kinds_open(cpu: i32, branch: i64) -> u64
+    if not known_cpu(cpu) or not (0 <= branch < OPEN_BRANCHES)
+        return 0
+    g_counts[cpu].open[branch]
