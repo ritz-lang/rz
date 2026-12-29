@@ -285,6 +285,10 @@ cp -r "$WORK/esp" "$WORK/esp-shell"
 # services-log=console: the lines of svcd's netd on the serial log the
 # netd checks read.
 printf '%s\n' "-- mode=shell services-log=console" > "$WORK/esp-shell/harland/cmdline"
+# The shell boots' busy-BSP window is on svcd's netd: the kernel opens
+# "netd-busy-taken" once the netd that took the NIC over has a lease
+# (taken_checks).
+: > "$WORK/esp-shell/harland/netd-busy"
 # This ESP asks for the kernel's pre-init network self-tests:
 # the boot option is the presence of this marker on the boot volume. Every
 # other boot script leaves it out, so a misbehaving NIC can't keep rzsh from
@@ -709,6 +713,49 @@ takeover_checks() {
             echo "FAIL: svcd's netd logged no lease on the NIC it took"
             rc=1
         fi
+    fi
+}
+
+# taken_checks NAME SERIAL: svcd's netd, which took the NIC over from the
+# kernel's, kept the CPU the kernel pinned the NIC to (RING2_NET.md
+# "Polling on a dedicated core"): svcd's log names that CPU as its home,
+# the netd polls there, and in the "netd-busy-taken" window, the BSP
+# spinning with interrupts off, it answered every echo the wire sent. Sets
+# rc=1 on any failure.
+taken_checks() {
+    local name="$1" SERIAL="$2" cpu pid home json
+    cpu=$(grep -aoE "\[net-ring1\] /bin/netd pid [0-9]+ on cpu [0-9]+" "$SERIAL" | head -1 | sed -nE 's/.* on cpu ([0-9]+)$/\1/p')
+    pid=$(grep -aoE "\[svcd\] started netd pid [0-9]+" "$SERIAL" | head -1 | grep -oE "[0-9]+$")
+    home=$(grep -aoE "\[svcd\] netd pid ${pid:-none} is homed on cpu [0-9]+" "$SERIAL" | head -1 | grep -oE "[0-9]+$")
+    if [ -z "$cpu" ] || [ -z "$pid" ] || [ "$home" != "$cpu" ]; then
+        grep -a "\[svcd\] netd pid\|\[net-ring1\] /bin/netd pid" "$SERIAL" | head -3
+        echo "FAIL: $name: svcd's netd (pid ${pid:-none}) is homed on cpu ${home:-none}, not the NIC's cpu ${cpu:-none}"
+        rc=1
+        return
+    fi
+    echo "PASS: $name: svcd's netd pid $pid is homed on cpu $cpu, the CPU the kernel pinned the NIC to"
+    if [ "$(grep -acF "[netd] polling on cpu $cpu: parks after " "$SERIAL")" -ge 2 ]; then
+        echo "PASS: $name: svcd's netd polls on cpu $cpu, as the kernel's did"
+    else
+        grep -a "\[netd\] polling\|\[netd\] on cpu" "$SERIAL" | head -3
+        echo "FAIL: $name: svcd's netd did not report polling on cpu $cpu"
+        rc=1
+    fi
+    json=$(grep -a '^{' "$WORK/busy-taken-$name.json" 2>/dev/null | tail -1)
+    if ! grep -aqF "[net-busy] netd pid $pid on cpu $cpu: " "$SERIAL"; then
+        grep -a "net-busy\|netd-busy-taken" "$SERIAL" | head -3
+        echo "FAIL: $name: the netd-busy-taken window did not open on svcd's netd pid $pid on cpu $cpu"
+        rc=1
+    elif ! grep -aqE "\[net-latency\] done owner=netd-busy-taken " "$SERIAL"; then
+        echo "FAIL: $name: the netd-busy-taken window did not close"
+        rc=1
+    elif echo "$json" | grep -qE "\"sent\": $BUSY_COUNT, \"received\": $BUSY_COUNT,"; then
+        echo "PASS: $name: svcd's netd on cpu $cpu answered $BUSY_COUNT/$BUSY_COUNT echoes while the BSP spun with interrupts off"
+        echo "  wire: $json"
+    else
+        echo "  wire: ${json:-$(tail -c 300 "$WORK/busy-taken-$name.json" 2>/dev/null)}"
+        echo "FAIL: $name: svcd's netd missed echoes in the netd-busy-taken window"
+        rc=1
     fi
 }
 
@@ -1144,18 +1191,33 @@ check() {
 
 # net_shell_boot: the vtd-shell boot; rzsh drives ping,
 # udp-send and udp-recv against /bin/netd (shell_session.py --net, which
-# prints each check). Sets rc=1 on any failure.
+# prints each check). The NIC is also on net_latency_wire.py's hub, which
+# pings svcd's netd through the "netd-busy-taken" window
+# ($WORK/busy-taken-NAME.json, taken_checks). Sets rc=1 on any failure.
 net_shell_boot() {
-    local name="$1" nic="${2:-virtio}" esp="${3:-$WORK/esp-shell}" log src
+    local name="$1" nic="${2:-virtio}" esp="${3:-$WORK/esp-shell}" log src ports wire wire_pid
     log="$WORK/msix-$name.log"
     echo "===== msix boot ($name): ring-3 networking ====="
+    : > "$log"
+    ports=$(python3 -I -c '
+import socket
+s = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)]
+for x in s: x.bind(("127.0.0.1", 0))
+print(*(x.getsockname()[1] for x in s))')
+    wire="${ports% *}:${ports#* }"
+    python3 -I "$SCRIPT_DIR/net_latency_wire.py" --serial "$log" --owner netd-busy-taken \
+        --listen "${ports#* }" --qemu "${ports% *}" --count "$BUSY_COUNT" --warmup 2 \
+        --interval-ms 100 --ready-timeout "$TIMEOUT" > "$WORK/busy-taken-$name.json" 2>&1 &
+    wire_pid=$!
     # The hostfwd's port is shell_session.py's to claim: it puts the port in
     # place of @PORT@ and holds it until the session ends. A port probed
     # here and released before QEMU bound it could go to another session's
     # bind(0) in between. The guest binds the same number.
-    qemu_cmd "$name" "$esp" "$WORK/initramfs-shell.qcow2" ",hostfwd=udp:127.0.0.1:@PORT@-:@PORT@" "$nic"
+    qemu_cmd "$name" "$esp" "$WORK/initramfs-shell.qcow2" ",hostfwd=udp:127.0.0.1:@PORT@-:@PORT@" "$nic" "$wire"
     python3 "$SCRIPT_DIR/shell_session.py" --net auto "$log" "$TIMEOUT" -- "${qemu[@]}"
     src=$?
+    kill "$wire_pid" 2>/dev/null
+    wait "$wire_pid" 2>/dev/null
     [ "$src" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started ($name)"
     if [ "$src" -ne 0 ]; then
         echo "----- $name serial tail -----"
@@ -1185,6 +1247,7 @@ net_shell_boot() {
     ring1_pid=$(grep -aoE "\[net-ring1\] /bin/netd pid [0-9]+ parked" "$log" | head -1 | sed -nE 's/.*pid ([0-9]+) parked.*/\1/p')
     seat_checks "$log"
     takeover_checks "$log"
+    taken_checks "$name" "$log"
 }
 
 rc=0

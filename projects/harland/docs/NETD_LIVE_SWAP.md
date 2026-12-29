@@ -103,11 +103,12 @@ session sees a keystroke arrive a few ms late.
   a sandbox (section 4). A refusal ends the swap here, A untouched.
 - **Prepare.** svcd starts B, its own copy of PATH once PATH's signature
   holds (section 4), with `--adopt` and a control page, placed as a marked
-  service (`Command.service`) whatever its manifest says: an AP no other
-  marked service holds while there is one, shared with the fewest when every
-  AP is taken, the BSP only on a machine with no AP (`proc/place.ritz
-  place_service`). netd's manifest says `cpu = "service"`, so svcd's first
-  netd is placed the same way. On the BSP, the next swap's Freeze would wait
+  service (`Command.service`) whatever its manifest says. A marked service
+  holding a DEVICE capability with ASSIGN on the NIC goes to the CPU the
+  kernel keeps for it, beside A (`syscall/runtime/process.ritz
+  service_home`); any other to an AP no other marked service holds while
+  there is one (`proc/place.ritz place_service`). netd's manifest says
+  `cpu = "service"`, so svcd's first netd is placed the same way. On the BSP, the next swap's Freeze would wait
   behind everything CPU 0 runs. svcd logs each one's home (`[svcd] netd pid
   P is homed on cpu K`). B maps
   nothing: the kernel lays the device's link page at `DRV_RING_BASE`, a
@@ -118,13 +119,11 @@ session sees a keystroke arrive a few ms late.
   nowhere but DrvNotifyWait.
 - **Freeze.** svcd grants A a 1 MiB snapshot buffer (16 MiB when A says
   its state does not fit) and asks Freeze with a deadline on
-  `CLOCK_MONOTONIC`, 5 ms out. No netd that svcd runs polls: the kernel's
-  handover (`ring1_take`) grants it `Home.Shared`, which polls 0 us, so A
-  parks after every pass and the request's DATA on the control page wakes
-  it (#7465 would keep netd's polling core). A netd that does poll checks
-  the page after any pass that finds a request waiting (`Poller.asked`), not
-  only at its 100 ms check; no boot runs that path, only
-  `system/test/test_netpoll.ritz`. A writes its service records and its
+  `CLOCK_MONOTONIC`, 5 ms out. A polls on the CPU the kernel keeps for the
+  NIC, where its spawn homed it (RING2_NET.md, "Polling on a dedicated
+  core"), so it checks the page after any pass that finds a request waiting
+  (`Poller.asked`), not only at its 100 ms check; a parked A is woken by
+  the request's DATA on the control page. A writes its service records and its
   virtio-net's queues (`nic.virtio VirtioFrozen`, tag 0x80 in
   `system/src/nic_snapshot.ritz`), then calls DeviceFreeze, unless the
   deadline has passed, when it refuses `Late` with nothing frozen and

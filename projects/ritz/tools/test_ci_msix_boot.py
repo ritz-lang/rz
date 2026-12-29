@@ -441,6 +441,18 @@ def nic_reset(pid: int, status: int = 0) -> str:
 # from the kernel's (pid 2) once that one's death has reset it.
 NIC_TAKEN = r"[device] nic -> pid 4: a new owner, its reset checked\n"
 TAKEOVER_OK = nic_reset(2) + NIC_TAKEN + NETD_CONFIGURED
+# svcd's netd keeps the CPU the kernel pinned the NIC to: svcd logs its
+# home, it polls there as the kernel's netd did, and the busy-BSP window
+# opens on it ("netd-busy-taken") once it has a lease.
+SVCD_NETD = r"[svcd] started netd pid 4 job 3 from /bin/netd\n"
+SVCD_NETD_HOME = r"[svcd] netd pid 4 is homed on cpu 3\n"
+TAKEN_BUSY = r"[net-busy] netd pid 4 on cpu 3: the BSP spins with interrupts off\n"
+TAKEN_DONE = (
+    r"[net-latency] done owner=netd-busy-taken switches=13 cr3=0 syscalls=13 parks=13\n"
+)
+TAKEN_OK = (
+    NETD_ON_AP + NETD_POLLS + SVCD_NETD + SVCD_NETD_HOME + NETD_POLLS + TAKEN_BUSY + TAKEN_DONE
+)
 
 
 def driver_parks(p: int) -> str:
@@ -458,7 +470,7 @@ KERNEL_NIC_UP = r"[virtio-net] Initialization complete!\n"
 # handoff and netd's lease, which seat_checks and the net session wait for.
 # (The fixtures' r"\n" is for the serial stub's printf %b; this one is sent
 # as is.)
-SHELL_OK = (RING1_PARKED + SEAT_OK + TAKEOVER_OK).replace(r"\n", "\r\n")
+SHELL_OK = (RING1_PARKED + SEAT_OK + TAKEOVER_OK + TAKEN_OK).replace(r"\n", "\r\n")
 # /sys/pci reports the ring NIC's bound driver as netd; indium's
 # sys_test prints the device with its vendor ID, which separates the two NIC
 # kinds.
@@ -594,7 +606,9 @@ E1000E_OK = (
     + SYS_NET_TEST
     + SUITE_PASSED
 )
-SHELL_E1000E_OK = (RING1_PARKED + E1000E_UP + SEAT_OK + TAKEOVER_OK).replace(r"\n", "\r\n")
+SHELL_E1000E_OK = (
+    RING1_PARKED + E1000E_UP + SEAT_OK + TAKEOVER_OK + TAKEN_OK
+).replace(r"\n", "\r\n")
 
 # The e1000e-msi boots: the e1000e boots with nic-msi, on the
 # X99's APIC mode. The 82574L's one MSI message in place of its MSI-X
@@ -611,6 +625,7 @@ E1000E_MSI_OK = LAPIC_XAPIC + E1000E_OK.replace(E1000E_ON, E1000E_MSI_ON).replac
 )
 SHELL_E1000E_MSI_OK = (
     LAPIC_XAPIC + IR_ON + E1000E_MSI_ON + RING1_PARKED + E1000E_UP + SEAT_OK + TAKEOVER_OK
+    + TAKEN_OK
 ).replace(r"\n", "\r\n")
 
 
@@ -1009,21 +1024,22 @@ def test_every_tier1_boot_puts_the_nic_on_a_hub_with_the_wire(tree):
     """AGAST #4877: the vtd, e1000e and e1000e-msi (#4895) boots' NIC sits
     on a QEMU hub with slirp and a dgram netdev, the busy-BSP window's wire,
     which is told the same two ports and waits for the netd-busy ready line.
-    Since #7327 the pc boot's netd answers that window too. The shell boots
-    keep the plain user netdev."""
+    Since #7327 the pc boot's netd answers that window too. The shell boots'
+    NIC is on the hub as well, slirp keeping their hostfwd, and their wire
+    waits for the netd-busy-taken window on svcd's netd."""
     r = _run(tree, PASSED, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
     pc, vtd, shell, e1k, e1k_shell, msi, msi_shell = (
         (tree["tmp"] / "stub.log").read_text().splitlines()
     )
     wires = (tree["tmp"] / "wire.log").read_text().splitlines()
-    assert len(wires) == 4
-    for boot, wire in ((pc, wires[0]), (vtd, wires[1]), (e1k, wires[2]), (msi, wires[3])):
+    assert len(wires) == 7
+    boots = (pc, vtd, shell, e1k, e1k_shell, msi, msi_shell)
+    shells = (shell, e1k_shell, msi_shell)
+    for boot, wire in zip(boots, wires):
         assert "-netdev hubport,id=net0,hubid=0 " in boot
-        assert (
-            "-netdev user,id=slirp0 -netdev hubport,id=hp1,hubid=0,netdev=slirp0 "
-            in boot
-        )
+        assert "-netdev user,id=slirp0" in boot
+        assert "-netdev hubport,id=hp1,hubid=0,netdev=slirp0 " in boot
         m = re.search(
             r"dgram,id=wire0,local.type=inet,local.host=127.0.0.1,local.port=(\d+),"
             r"remote.type=inet,remote.host=127.0.0.1,remote.port=(\d+)",
@@ -1031,9 +1047,10 @@ def test_every_tier1_boot_puts_the_nic_on_a_hub_with_the_wire(tree):
         )
         assert m, boot
         assert f"--listen {m.group(2)} --qemu {m.group(1)} " in wire
-        assert "--owner netd-busy " in wire
-    for boot in (shell, e1k_shell, msi_shell):
-        assert "dgram" not in boot and "-netdev user,id=net0" in boot
+        owner = "netd-busy-taken" if boot in shells else "netd-busy"
+        assert f"--owner {owner} " in wire, wire
+    for boot in shells:
+        assert re.search(r"-netdev user,id=slirp0,hostfwd=udp:127\.0\.0\.1:\d+-:\d+ ", boot), boot
 
 
 # test_netd_on_its_ap_check_fails: (row id, serial, wire, want).
@@ -1977,6 +1994,67 @@ VTD_SHELL_BREAKS = [
         "FAIL: svcd's netd logged no lease on the NIC it took",
     ),
 ]
+
+
+# test_svcd_netd_keeps_the_nics_cpu_check_fails: (row id, env, want).
+TAKEN_BREAKS = [
+    (
+        "homed-off-the-nics-cpu",
+        {
+            "FAKE_SHELL_BANNER": SHELL_OK.replace(
+                crlf(SVCD_NETD_HOME), crlf(SVCD_NETD_HOME.replace("cpu 3", "cpu 2"))
+            )
+        },
+        "svcd's netd (pid 4) is homed on cpu 2, not the NIC's cpu 3",
+    ),
+    (
+        "no-polling",
+        {
+            "FAKE_SHELL_BANNER": SHELL_OK.replace(
+                crlf(SVCD_NETD_HOME + NETD_POLLS),
+                crlf(SVCD_NETD_HOME + r"[netd] on cpu 3: parks after every pass\n"),
+            )
+        },
+        "svcd's netd did not report polling on cpu 3",
+    ),
+    (
+        "window-on-the-kernels-netd",
+        {
+            "FAKE_SHELL_BANNER": SHELL_OK.replace(
+                crlf(TAKEN_BUSY), crlf(TAKEN_BUSY.replace("pid 4", "pid 2"))
+            )
+        },
+        "the netd-busy-taken window did not open on svcd's netd pid 4 on cpu 3",
+    ),
+    (
+        "window-not-closed",
+        {"FAKE_SHELL_BANNER": SHELL_OK.replace(crlf(TAKEN_DONE), "")},
+        "the netd-busy-taken window did not close",
+    ),
+    (
+        "echoes-lost",
+        {
+            "FAKE_BUSY_JSON": BUSY_ANSWERED.replace(
+                '"received": 10, "lost": 0', '"received": 7, "lost": 3'
+            )
+        },
+        "svcd's netd missed echoes in the netd-busy-taken window",
+    ),
+]
+
+
+@pytest.mark.integration
+def test_svcd_netd_keeps_the_nics_cpu_check_fails(tmp_path):
+    """Each part of svcd's netd keeping the NIC's pinned CPU is its own
+    verdict: its home, its polling there, and the busy-BSP window on it."""
+
+    def check(work, env, want):
+        tree = _make_tree(work)
+        r = _run(tree, PASSED, env_extra=env, boots="vtd-shell")
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert want in r.stdout, r.stdout
+
+    assert_rows(check, _isolated(tmp_path, TAKEN_BREAKS))
 
 
 @pytest.mark.integration

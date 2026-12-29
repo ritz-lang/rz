@@ -175,9 +175,9 @@ def test_spawn_grants_before_netd_runs_and_starts_the_scheduler_once():
     # deadline (test_harland_netd_ap.py).
     spawn = netd.index('process_spawn_program_held("/bin/netd")')
     detach = netd.index("proc_detach(pid)")
-    grant = netd.index("ring1_grant_to(i, pid, true, Home.Pinned)")
+    grant = netd.index("ring1_grant_to(i, pid, true, Home.Pinned(home))")
     start = netd.index("match process_start_on(pid, home)")
-    yields = netd.index("while not ring1_parked(pid) and not deadline_passed(deadline)\n        sched_yield()")
+    yields = netd.index("while not net_ring1_parked(pid) and not deadline_passed(deadline)\n        sched_yield()")
     assert spawn < detach < netd.index("devices.own(i, pid)") < grant < start < yields
     assert "sched_start(" not in netd
     # Step 4 once, after steps 2-3 whatever they did: pid 1 exists, so

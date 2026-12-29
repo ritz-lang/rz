@@ -474,16 +474,30 @@ grep -aqE "^\[svcd\] (restarting netd|netd exited)" "$LOG" && fail "svcd restart
 # Nothing in this boot asks for a radio, so netd has none to let go: a
 # print in the successor's first pass is a forwarded call in the blackout.
 grep -aqE "^\[netd\] radio: " "$LOG" && fail "netd let go of a radio nobody held: $(grep -aE -m1 "^\[netd\] radio: " "$LOG")"
-# netd is marked a service, so svcd's netd and each successor run on an AP
-# of their own: on the BSP, behind everything else, netd is late to the next
-# swap's Freeze. Only netd is marked here, so with more than one CPU an AP
-# is always free for it.
+# netd is marked a service holding the NIC's device capability, so svcd's
+# netd and each successor run on the AP the kernel pinned the NIC to: on
+# the BSP, behind everything else, netd is late to the next swap's Freeze.
 homed=$(grep -acE "^\[svcd\] netd pid [0-9]+ is homed on cpu [0-9]+" "$LOG")
 swapped=$(grep -acE "^\[svcd\] swapped netd pid " "$LOG")
 [ "$homed" -eq $((swapped + 1)) ] || fail "svcd named the home of $homed netd(s), not of its first and $swapped successor(s)"
 if [ "$GUEST_CPUS" -gt 1 ]; then
     on_bsp=$(grep -aE -m1 "^\[svcd\] netd pid [0-9]+ is homed on cpu 0\b" "$LOG")
     [ -z "$on_bsp" ] || fail "netd was placed on the BSP with an AP free: $on_bsp"
+    # And on the CPU the kernel pinned the NIC to, where the kernel's netd
+    # ran: each one polls there, and the NIC's MSI-X stays aimed at it.
+    pinned=$(grep -aoE "\[net-ring1\] /bin/netd pid [0-9]+ on cpu [0-9]+" "$LOG" | head -1 | grep -oE "[0-9]+$")
+    if [ -z "$pinned" ]; then
+        fail "the kernel named no CPU for its netd (\"[net-ring1] /bin/netd pid P on cpu K\")"
+    else
+        off_pin=$(grep -aE "^\[svcd\] netd pid [0-9]+ is homed on cpu [0-9]+" "$LOG" | grep -avE " on cpu $pinned\b" | head -1)
+        [ -z "$off_pin" ] || fail "a netd svcd started is off the NIC's cpu $pinned: $off_pin"
+        polling=$(grep -acF "[netd] polling on cpu $pinned: parks after " "$LOG")
+        [ "$polling" -ge $((homed + 1)) ] || fail "$polling netd(s) polled on cpu $pinned, not the kernel's and svcd's $homed"
+        parked=$(grep -aE -m1 "\[netd\] on cpu [0-9]+: parks after every pass" "$LOG")
+        [ -z "$parked" ] || fail "a netd did not poll: $parked"
+        aimed=$(grep -aE "\[msix\] NIC .* aimed at cpu [0-9]+" "$LOG" | grep -avE " aimed at cpu $pinned " | head -1)
+        [ -z "$aimed" ] || fail "the NIC's interrupt left netd's cpu $pinned: $aimed"
+    fi
 else
     grep -aqE "^\[svcd\] netd pid [0-9]+ is homed on cpu 0\b" "$LOG" \
         || fail "svcd did not home netd on cpu 0, the one CPU"

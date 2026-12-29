@@ -1,0 +1,237 @@
+# net/netd_windows.ritz - the boot windows that measure netd (RING2_NET.md
+# "Polling on a dedicated core", tools/net_latency.sh,
+# tools/test_msix_boot.sh): the latency windows of the
+# \harland\net-responder option, on netd's ICMP and then on a UDP echo
+# app, and the busy-BSP echo windows of \harland\netd-busy, on the netd
+# the kernel started and then on the netd that took the NIC over from it.
+# Each opens on the registered netd's address once it has a lease
+# (net/latency.ritz logs the ready and done lines the host scripts read).
+
+import klog { KlogLine, klog, klog_dec, klog_line }
+import serial { StrView }
+import ritzlib.option
+import ritzlib.result { Result }
+import arch.x86_64.tsc { deadline_after_us, deadline_passed }
+import boot_abi.handoff { HARLAND_BOOT_FLAG_NETD_BUSY, HARLAND_BOOT_FLAG_NET_RESPONDER }
+import driver_abi.link { NetAddr }
+import io { enable_interrupts, disable_interrupts, interrupts_enabled, cpu_pause }
+import mm.vmm { vmm_kernel_pml4 }
+import net.latency { LatencyMark, NET_LATENCY_WINDOW_US, latency_open, latency_close }
+import net.ring1 { net_ring1_parked, net_ring1_pid, net_ring1_spins, netd_cpu }
+import proc.sched { sched_block, sched_prepare_kernel, sched_yield }
+import proc.table {
+    BLOCK_WAIT, proc_block, proc_current_slot, proc_detach, proc_new_kernel, proc_start,
+}
+import proc.waitset { waitset_arm, waitset_disarm }
+import syscall.runtime.net { net_addr_configured_by, net_addr_snapshot, net_service_pid }
+import syscall.runtime.process { process_mark_exit, process_spawn_program }
+
+# The windows a boot asks for, by its boot words.
+pub struct NetdWindows
+    busy: bool          # \harland\netd-busy: the busy-BSP echo windows
+    latency: bool       # \harland\net-responder: the ICMP and UDP latency windows
+
+# Those windows in `flags`, the boot options' HARLAND_BOOT_FLAG_* bits.
+pub fn netd_windows(flags: u32) -> NetdWindows
+    NetdWindows {
+        busy: (flags & HARLAND_BOOT_FLAG_NETD_BUSY) != 0,
+        latency: (flags & HARLAND_BOOT_FLAG_NET_RESPONDER) != 0,
+    }
+
+# As pid 1 after the frame-seat handoff, before init (kernel_tail): the
+# busy-BSP window on the kernel's netd, the thread that opens it again on
+# the netd that takes the NIC over, then the latency windows, each only
+# when `asked` names it.
+pub fn net_netd_windows(asked: NetdWindows)
+    net_busy_bsp_window(asked.busy)
+    net_busy_taken_start(asked.busy)
+    net_latency_netd_window(asked.latency)
+
+# The busy-BSP echo window (\harland\netd-busy): how long the
+# BSP spins with interrupts off while the wire pings netd on its AP.
+pub const NETD_BUSY_WINDOW_US: u64 = 3000000
+
+# The caller (pid 1, or the netd-busy-taken thread) sleeps until TSC
+# `deadline`, parked on its own wait set, so a window's switches are the
+# driver's and netd's and none of them is a kernel waiter that yields in a
+# loop. A wake before the deadline (a latch on a handle pid 1 still holds)
+# parks it again.
+fn sleep_until(deadline: u64)
+    let was: bool = interrupts_enabled()
+    let slot: i32 = proc_current_slot()
+    disable_interrupts()
+    while not deadline_passed(deadline)
+        waitset_arm(slot, deadline)
+        proc_block(BLOCK_WAIT, 0)
+        sched_block()
+    waitset_disarm(slot)
+    if was
+        enable_interrupts()
+
+# As pid 1 after the handoff, before init (kernel_tail), when `enabled`: wait
+# for netd's lease, then open the latency window
+# (net/latency.ritz, owner "netd") on that address and sleep through it,
+# then the UDP window (owner "netd-udp", net_latency_udp_window).
+# Nothing on a boot with no netd.
+fn net_latency_netd_window(enabled: bool)
+    if not enabled or net_service_pid() == 0
+        return
+    let addr: NetAddr = match netd_leased()
+        Some(a) => a
+        None =>
+            klog("[net-latency] netd has no lease: no window\n")
+            return
+    let mark: LatencyMark = latency_open("netd", addr.address, NET_LATENCY_WINDOW_US)
+    sleep_until(deadline_after_us(NET_LATENCY_WINDOW_US))
+    latency_close("netd", mark)
+    net_latency_udp_window(addr.address)
+
+# netd `pid` is idle: parked in its wait, or under netd-spin, which never
+# parks, simply running (netd_settle gives it time to log).
+fn netd_idle(pid: u64) -> bool
+    net_ring1_parked(pid) or net_ring1_spins()
+
+# Under netd-spin, how long pid 1 lets netd finish logging its configured
+# line before a window opens on top of it: a parked netd has finished.
+const NETD_SETTLE_US: u64 = 200000
+
+fn netd_settle()
+    if net_ring1_spins()
+        sleep_until(deadline_after_us(NETD_SETTLE_US))
+
+# The busy-BSP echo window (\harland\netd-busy; the proof that
+# netd's echo path never needs the BSP): once netd has a lease, the
+# "netd-busy" latency window opens on its address and the BSP spins in the
+# kernel with interrupts off for NETD_BUSY_WINDOW_US. Nothing the BSP does is
+# served meanwhile: no kick, no forwarded syscall, no interrupt aimed at it.
+# Only a netd on its own AP, its NIC's MSI-X aimed there, answers the echoes
+# the wire sends (tools/test_msix_boot.sh, tools/net_latency.sh). The done
+# line follows with the window's counters. A no-op without a netd or the
+# option; at -smp 1 the window opens and nothing can answer, which the
+# boot test would fail on, so it boots with APs.
+fn net_busy_bsp_window(enabled: bool)
+    if not enabled or net_service_pid() == 0
+        return
+    let addr: NetAddr = match netd_leased()
+        Some(a) => a
+        None =>
+            klog("[net-latency] netd has no lease: no netd-busy window\n")
+            return
+    busy_bsp("netd-busy", net_service_pid() as u64, addr)
+
+# The window `owner` on netd `pid`'s address `addr`: logged "[net-busy] netd
+# pid P on cpu K: the BSP spins with interrupts off", then the BSP spins so
+# for NETD_BUSY_WINDOW_US.
+fn busy_bsp(owner: StrView, pid: u64, addr: NetAddr)
+    var line: KlogLine = klog_line()
+    line.text("[net-busy] netd pid ")
+    line.dec(pid as i64)
+    line.text(" on cpu ")
+    line.dec(netd_cpu(pid) as i64)
+    line.text(": the BSP spins with interrupts off\n")
+    klog(line.view())
+    let mark: LatencyMark = latency_open(owner, addr.address, NETD_BUSY_WINDOW_US)
+    let was: bool = interrupts_enabled()
+    let deadline: u64 = deadline_after_us(NETD_BUSY_WINDOW_US)
+    disable_interrupts()
+    while not deadline_passed(deadline)
+        cpu_pause()
+    if was
+        enable_interrupts()
+    latency_close(owner, mark)
+
+# How long the netd-busy-taken thread waits for a netd that took the NIC
+# over to have a lease: svcd starts its netd within seconds of init, and a
+# slow TCG boot takes far longer than KVM to get there.
+const NETD_TAKEN_US: u64 = 300000000
+# How often it looks.
+const NETD_TAKEN_POLL_US: u64 = 100000
+
+# The busy-BSP window again, on the first netd that took the NIC over from
+# the kernel's (svcd's, on a shell boot): the proof that the CPU kept for
+# the NIC went with it. On a \harland\netd-busy boot, a kernel thread on
+# the BSP, started before init, sleeps until such a netd is the registered
+# service, leased and idle, then opens the "netd-busy-taken" window
+# (busy_bsp). It gives up, logged, after NETD_TAKEN_US. A no-op without
+# the option or a netd of the kernel's.
+fn net_busy_taken_start(enabled: bool)
+    if not enabled or net_ring1_pid() == 0
+        return
+    match proc_new_kernel("knetbusy", vmm_kernel_pml4())
+        Some(slot) =>
+            sched_prepare_kernel(slot, busy_taken_main)
+            proc_start(slot)
+        None => klog("[net-busy] no process slot: no netd-busy-taken window\n")
+
+fn busy_taken_main()
+    # A thread is entered with IF=0; its sleeps wait for the tick.
+    enable_interrupts()
+    match netd_taken()
+        Some(pid) =>
+            match net_addr_snapshot()
+                Some(addr) => busy_bsp("netd-busy-taken", pid, addr)
+                None => klog("[net-latency] netd has no lease: no netd-busy-taken window\n")
+        None => klog("[net-latency] no netd took the NIC over: no netd-busy-taken window\n")
+    # Its work is done: parked on its own wait set, disarmed, which nothing
+    # fires again.
+    disable_interrupts()
+    loop
+        proc_block(BLOCK_WAIT, 0)
+        sched_block()
+
+# The registered netd once it is not the kernel's, has a lease and is idle,
+# waiting up to NETD_TAKEN_US; None when none came.
+fn netd_taken() -> Option<u64>
+    let give_up: u64 = deadline_after_us(NETD_TAKEN_US)
+    while not deadline_passed(give_up)
+        let pid: u64 = net_service_pid() as u64
+        let taken: bool = pid != 0 and pid != net_ring1_pid()
+        if taken and net_addr_configured_by(pid as u32) and netd_idle(pid)
+            netd_settle()
+            return Some(pid)
+        sleep_until(deadline_after_us(NETD_TAKEN_POLL_US))
+    None
+
+# How long pid 1 waits for netd's lease: slirp answers DHCP at once.
+const NETD_LEASE_US: u64 = 15000000
+
+# The registered netd's address once it has a lease and settled, waiting
+# up to NETD_LEASE_US; None without one.
+fn netd_leased() -> Option<NetAddr>
+    let leased: u64 = deadline_after_us(NETD_LEASE_US)
+    while not deadline_passed(leased)
+        let pid: u32 = net_service_pid()
+        if net_addr_configured_by(pid) and netd_idle(pid as u64)
+            netd_settle()
+            return net_addr_snapshot()
+        sched_yield()
+    None
+
+# How long /bin/udp-echo gets to attach and bind before the UDP window opens:
+# a bind is a few ring rounds, so this is slack, and the script's warm-up
+# datagrams cover a late one.
+const UDP_ECHO_SETTLE_US: u64 = 500000
+
+# The UDP round trip, right after netd's ICMP window:
+# spawn /bin/udp-echo (indium, port 7), let it bind, open the "netd-udp"
+# window on netd's address and sleep through it, then reap udp-echo. The
+# window's switches and syscalls are the driver's, netd's and udp-echo's,
+# so the script's per-round-trip counts carry the app hop the ICMP window
+# lacks.
+fn net_latency_udp_window(address: [4]u8)
+    let pid: u64 = match process_spawn_program("/bin/udp-echo")
+        Result.Ok(p) => p
+        Result.Err(e) =>
+            klog("[net-latency] /bin/udp-echo was not spawned (errno ")
+            klog_dec(e as i64)
+            klog("): no udp window\n")
+            return
+    # Nobody waits for it: its exit leaves no zombie.
+    proc_detach(pid)
+    sleep_until(deadline_after_us(UDP_ECHO_SETTLE_US))
+    let mark: LatencyMark = latency_open("netd-udp", address, NET_LATENCY_WINDOW_US)
+    sleep_until(deadline_after_us(NET_LATENCY_WINDOW_US))
+    latency_close("netd-udp", mark)
+    match process_mark_exit(pid)
+        Result.Ok(_) => sched_yield()
+        Result.Err(_) => klog("[net-latency] udp-echo exited inside its window\n")

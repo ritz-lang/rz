@@ -25,6 +25,7 @@ HARLAND = RITZ0_DIR.parent.parent / "harland"
 KERNEL_SRC = HARLAND / "kernel" / "src"
 MAIN = KERNEL_SRC / "main.ritz"
 RING1 = KERNEL_SRC / "net" / "ring1.ritz"
+WINDOWS = KERNEL_SRC / "net" / "netd_windows.ritz"
 PROCESS = KERNEL_SRC / "syscall" / "runtime" / "process.ritz"
 NIC = KERNEL_SRC / "drivers" / "nic.ritz"
 MSIX = KERNEL_SRC / "drivers" / "msix.ritz"
@@ -70,14 +71,14 @@ def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
     # nothing else on the BSP, so a count of them is no wait at all.
     body = _fn_body(_code(RING1), "ring1_spawn_netd")
     assert "FIRST_PARK_YIELDS" not in body
-    _in_order(body, "deadline_after_us(NETD_FIRST_PARK_US)", "ring1_parked(pid)",
+    _in_order(body, "deadline_after_us(NETD_FIRST_PARK_US)", "net_ring1_parked(pid)",
               "deadline_passed(", "sched_yield()")
     body = _fn_body(_code(RING1), "ring1_grant_to")
-    assert "boot.cpu = ring1_home as u32" in body
-    # A netd the kernel pinned to the home polls there; one that took the
-    # NIC with DeviceAssign runs on a shared CPU and never polls.
-    assert "Home.Pinned => netd_poll_us(ring1_home as u32, ring1_spin)" in body
-    assert "Home.Shared => 0" in body
+    assert "boot.cpu = home.cpu() as u32" in body
+    # A netd on the CPU the kernel keeps for the NIC polls there; one on a
+    # CPU it shares with other processes never polls.
+    assert "Pinned(cpu) => netd_poll_us(cpu as u32, ring1_spin)" in body
+    assert "Shared(_) => 0" in body
     src = _code(PROCESS)
     held = " ".join(_fn_body(src, "process_spawn_program_held").split())
     assert "spawn_stdio_inherit()" not in held
@@ -86,7 +87,8 @@ def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
     start = _fn_body(src, "process_start_on")
     _in_order(start, "proc_set_home(", "proc_start(")
     spawn = _fn_body(src, "spawn_process")
-    _in_order(spawn, "if start", "proc_set_home(slot, home)", "proc_start(slot)")
+    _in_order(spawn, "if start", "proc_set_home(slot, service_home(placement, child_pid, home))",
+              "proc_start(slot)")
     body = _fn_body(_code(NIC), "nic_msix_aim")
     _in_order(body, "msix_set_entry_to(", "msix_entry_dest(")
     # An e1000e on plain MSI has one message: re-aimed at netd's
@@ -104,11 +106,49 @@ def test_the_busy_bsp_window_runs_after_the_handoff_with_interrupts_off():
     # kick, no forwarded syscall and no BSP-aimed interrupt is served, so only
     # an echo path that never touches the BSP answers.
     tail = _fn_body(_code(MAIN), "kernel_tail")
-    _in_order(tail, "net_seat_handoff()", "net_busy_bsp_window(", "run_init()")
-    body = _fn_body(_code(RING1), "net_busy_bsp_window")
-    _in_order(body, 'latency_open("netd-busy"', "disable_interrupts()", "deadline_passed(",
-              "enable_interrupts()", 'latency_close("netd-busy"')
+    _in_order(tail, "net_seat_handoff()", "net_netd_windows(netd_windows(boot_flags))", "run_init()")
+    windows = _fn_body(_code(WINDOWS), "net_netd_windows")
+    _in_order(windows, "net_busy_bsp_window(asked.busy)", "net_busy_taken_start(asked.busy)",
+              "net_latency_netd_window(asked.latency)")
+    assert 'busy_bsp("netd-busy", ' in _fn_body(_code(WINDOWS), "net_busy_bsp_window")
+    body = _fn_body(_code(WINDOWS), "busy_bsp")
+    _in_order(body, "latency_open(owner", "disable_interrupts()", "deadline_passed(",
+              "enable_interrupts()", "latency_close(owner")
     assert "sched_yield()" not in body[body.index("disable_interrupts()"):body.index("enable_interrupts()")]
+
+
+@pytest.mark.unit
+def test_the_netd_that_takes_the_nic_over_keeps_its_pinned_cpu():
+    # The CPU goes with the NIC: the kernel pins the NIC to its netd's home,
+    # a marked service that may take the NIC is homed there, and the taker
+    # on that CPU is granted the poll budget and the NIC's interrupt.
+    spawn = _fn_body(_code(RING1), "ring1_spawn_netd")
+    _in_order(spawn, "place_pinned(-1)", "place_pin_device(DevicePin {",
+              'process_spawn_program_held("/bin/netd")')
+    assert "place_reserve(" not in spawn
+    take = _fn_body(_code(RING1), "ring1_take")
+    _in_order(take, "devices.own(i, pid)", "taker_home(pid)", "ring1_grant_to(i, pid, false, home)",
+              "ring1_aim(devices.rows[i].hw, home.cpu())", "net_service_register(")
+    assert "Home.Shared" not in take
+    home = _fn_body(_code(RING1), "taker_home")
+    _in_order(home, "netd_cpu(pid)", "place_device_pin()", "pin.cpu == cpu", "Home.Pinned(cpu)")
+    aim = _fn_body(_code(RING1), "ring1_aim")
+    _in_order(aim, "if home == ring1_aimed", "return", "ring1_aimed = home")
+    service = _fn_body(_code(PROCESS), "service_home")
+    _in_order(service, "placement != Placement.Service", "place_device_pin()",
+              "cap_device_covers(pid as u32, CAP_RIGHT_ASSIGN, pin.class, pin.sid)", "pin.cpu")
+    start = _fn_body(_code(PROCESS), "sys_spawn_start_handler")
+    assert "service_home(placement, rdi, spawn_home(false, placement))" in start
+    # And the busy-BSP window opens again on that netd, from a BSP thread
+    # that waits for it to be the leased, idle service.
+    taken = _fn_body(_code(WINDOWS), "netd_taken")
+    _in_order(taken, "pid != net_ring1_pid()", "net_addr_configured_by(pid as u32)", "netd_idle(pid)")
+    main = _fn_body(_code(WINDOWS), "busy_taken_main")
+    _in_order(main, "netd_taken()", 'busy_bsp("netd-busy-taken", pid, addr)')
+    # The thread sleeps on its wait set, and a kernel thread has no pid: the
+    # tick wakes it by its slot.
+    tick = _fn_body(_code(KERNEL_SRC / "proc" / "waitset.ritz"), "waitset_tick")
+    _in_order(tick, "if pid == 0", "proc_wake_kernel(slot, BLOCK_WAIT)", "proc_wake_pid(pid, BLOCK_WAIT)")
 
 
 @pytest.mark.unit
