@@ -487,6 +487,12 @@ exits or panics the line is not written. Once a line is over the buffer size,
 what is already out stays out. A `show` that fails stops the print, and the
 text before it is still written.
 
+In a program that uses ritzlib, "written" above means handed to its stdout
+buffer when the print goes to stdout: the bytes may reach fd 1 later, and a
+write that fails then is the `Err` of the print that made it, of
+`stdout_flush()`, or a failing exit status
+([STDLIB_REFERENCE](STDLIB_REFERENCE.md), "When printed text is written").
+
 `Ok(())` means every byte was accepted. The value is `ritzlib.errno`'s
 `errno_check` of that write's return: a write that fails stops the call, and
 its errno — the kernel's, or `Errno.Io` when the write made no progress — is

@@ -149,7 +149,9 @@ pub fn main() -> i32
     for _ in 0..300
         long.push('x')
     # print / println to a closed stdout: EBADF, whether or not the literal
-    # holds a placeholder; eprint still reaches stderr.
+    # holds a placeholder; eprint still reaches stderr. Raw, so that each
+    # print's write is its own; the flush reports the loss once more.
+    stdout_raw()
     if sys_close(1) < 0
         bad += fail("close")
     if code_of(print("n={n}\\n")) != 9
@@ -160,6 +162,8 @@ pub fn main() -> i32
         bad += fail("long print: not BadF")
     if code_of(println("n={n}")) != 9
         bad += fail("println: not BadF")
+    if code_of(stdout_flush()) != 9
+        bad += fail("flush: not BadF")
     if code_of(eprint("e={n}\\n")) != 0
         bad += fail("eprint")
     bad

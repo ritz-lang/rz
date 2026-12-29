@@ -369,8 +369,13 @@ _ODR_DEFINE = re.compile(
     + r'[^\n!{]*?)((?: !dbg !\d+)?(?: \{)?)$', re.M)
 
 
-def _add_odr_comdats(ir_str: str) -> str:
-    """Put every `linkonce_odr` / `weak_odr` *function* in its own comdat.
+_WEAK_DEFINE = re.compile(
+    _ODR_DEFINE.pattern.replace('(?:linkonce_odr|weak_odr)', 'weak'), re.M)
+
+
+def _add_odr_comdats(ir_str: str, coff: bool) -> str:
+    """Put every `linkonce_odr` / `weak_odr` *function* in its own comdat, and
+    for `coff` every `weak` one.
 
     A monomorph (and a generated `E__from`, #2160) is defined in every
     object that uses it, for the linker to keep one copy.  On ELF a linkonce
@@ -386,10 +391,24 @@ def _add_odr_comdats(ir_str: str) -> str:
     Globals are deliberately not matched: a group is matched by name across
     objects, and unrelated modules' globals share names (`g_out`).  See
     ritz1's emit_odr_comdat_start for the SIGSEGV that cost.
+
+    Nor is a `weak` fn (a stdout hook's default) on ELF, which needs no group
+    for it.  The ritzunit runner localizes its symbols: were its hook the
+    group's kept copy, a test's call to the discarded one would go to 0.
     """
+    if coff:
+        ir_str = _WEAK_DEFINE.sub(r'$\2 = comdat any\n\1 comdat\3', ir_str)
     def add(m: 're.Match') -> str:
         return f'${m.group(2)} = comdat any\n{m.group(1)} comdat{m.group(3)}'
     return _ODR_DEFINE.sub(add, ir_str)
+
+def _ret_nothing(fn: ir.Function, b: ir.IRBuilder) -> None:
+    """End `fn`, which has no result: an importer declares it as `i32`."""
+    if isinstance(fn.ftype.return_type, ir.VoidType):
+        b.ret_void()
+    else:
+        b.ret(ir.Constant(fn.ftype.return_type, 0))
+
 
 # instructions that cannot write memory.  A large-struct
 # `store (load src), dst` may become a copy from `src` only when everything
@@ -797,6 +816,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         self.stack_protector = False
         # --no-red-zone; see _add_no_red_zone.
         self.no_red_zone = False
+        # ritzlib.sys's stdout hooks this module calls; see _define_stdout_hooks.
+        self._stdout_hooks_called = set()
 
         # LLVM types - integers
         self.i8 = ir.IntType(8)
@@ -3173,6 +3194,9 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # modules' objects.
         self._emit_instance_callees()
 
+        # After every fn body: a module's own definition of a hook stands.
+        self._define_stdout_hooks()
+
         # Emit memset if we used the llvm.memset intrinsic (needed for -nostdlib
         # linking).  --no-runtime too: build.py compiles every
         # module that way, and a module with no ritzlib memset in its link
@@ -3201,7 +3225,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         ir_str = self._add_alignstack_to_all_functions(ir_str)
 
         # every ODR definition in its own comdat, for COFF.
-        ir_str = _add_odr_comdats(ir_str)
+        ir_str = _add_odr_comdats(ir_str, coff='-windows-' in self.target)
 
         # functions calling ISA-extension intrinsics declare
         # the CPU features those intrinsics need.
@@ -7405,9 +7429,18 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                          "    leaq 8(%rsi,%rdi,8), %rdx\n")
         asm_str = f"""
 {load_args}    movq %rdx, __ritz_envp(%rip)
+    movq %rdi, %rbx
+    movq %rsi, %r12
+    movq %rdx, %r13
     andq $$-16, %rsp
+    call ritz_platform_stdout_open
+    movq %rbx, %rdi
+    movq %r12, %rsi
+    movq %r13, %rdx
     call main
-    movq %rax, %rdi
+    movl %eax, %edi
+    call ritz_platform_stdout_finish
+    movl %eax, %edi
     movq $${exit_syscall}, %rax
     syscall
   """
@@ -7486,6 +7519,15 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             syscall(b, i64(write_syscall), i64(2), b.ptrtoint(nl, self.i64), i64(1))
             syscall(b, i64(exit_syscall), b.sext(fn.args[2], self.i64))
             b.unreachable()
+
+        # `_start` opens the stdout buffer before main and finishes it after;
+        # without ritzlib.sys there is none, and the status stands.
+        fn, b = hook("ritz_platform_stdout_open", self.void, [])
+        if fn is not None:
+            _ret_nothing(fn, b)
+        fn, b = hook("ritz_platform_stdout_finish", self.i32, [self.i32])
+        if fn is not None:
+            b.ret(fn.args[0])
 
         fn, b = hook("ritz_platform_random_key", self.i64, [self.i8_ptr, self.i64])
         if fn is not None:
@@ -9069,12 +9111,56 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         b.ret(b.call(self._print_write_fn(), [fd, bufp, pos]))
         return fn
 
+    def _stdout_write_hook(self):
+        """ritzlib.sys's `ritz_platform_stdout_write(data, len)`: the buffer."""
+        name = "ritz_platform_stdout_write"
+        self._stdout_hooks_called.add(name)
+        return self.module.globals.get(name) or ir.Function(
+            self.module, ir.FunctionType(self.i64, [self.i8.as_pointer(), self.i64]),
+            name=name)
+
+    def _emit_stdout_release(self, builder) -> None:
+        """Write out what ritzlib.sys's stdout buffer holds, before a hosted
+        write to stderr."""
+        name = "ritz_platform_stdout_release"
+        self._stdout_hooks_called.add(name)
+        fn = self.module.globals.get(name) or ir.Function(
+            self.module, ir.FunctionType(self.void, []), name=name)
+        builder.call(fn, [])
+
+    def _define_stdout_hooks(self) -> None:
+        """Weak copies of the two hooks above, for a program that does not
+        link ritzlib.sys: a print is written at once, and nothing is held.
+
+        Runs when every fn has its body, so a module that defines a hook
+        (ritzlib.sys) keeps its own. One that only declares it gets the copy
+        too: importing a module does not link it.
+        """
+        def undefined(name):
+            if name not in self._stdout_hooks_called:
+                return None
+            fn = self.module.globals[name]
+            if not fn.is_declaration:
+                return None
+            fn.linkage = "weak"
+            return fn
+
+        fn = undefined("ritz_platform_stdout_write")
+        if fn is not None:
+            entry = ir.IRBuilder(fn.append_basic_block("entry"))
+            self._write_loop(fn, entry, ir.Constant(self.i64, 1), *fn.args)
+        fn = undefined("ritz_platform_stdout_release")
+        if fn is not None:
+            _ret_nothing(fn, ir.IRBuilder(fn.append_basic_block("entry")))
+
     def _print_write_fn(self):
         """@__ritz_print_write(fd, data, len): where a print's bytes leave.
 
         Writes all `len` bytes, retrying a short write. Returns `len`, the
         write's -errno, or -EIO when a write made no progress (ritzlib's
-        fd_sink, ritzlib.fmt.line's write_out).
+        fd_sink, ritzlib.fmt.line's write_out). In a hosted program stdout's
+        go to ritzlib.sys's buffer, which answers the same way, and what it
+        holds is written before stderr's.
         """
         name = "__ritz_print_write"
         if name in self.module.globals:
@@ -9085,15 +9171,30 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                          name=name)
         fn.linkage = "internal"
         fd, data, length = fn.args
-        entry, loop, write_b, wrote, advance, done_b, failed, eio = (
+        b = ir.IRBuilder(fn.append_basic_block("entry"))
+        if not getattr(self, "is_freestanding", False):
+            buffered = fn.append_basic_block("buffered")
+            direct = fn.append_basic_block("direct")
+            b.cbranch(b.icmp_signed('==', fd, ir.Constant(self.i64, 1)), buffered, direct)
+            b.position_at_end(buffered)
+            b.ret(b.call(self._stdout_write_hook(), [data, length]))
+            b.position_at_end(direct)
+            self._emit_stdout_release(b)
+        self._write_loop(fn, b, fd, data, length)
+        return fn
+
+    def _write_loop(self, fn, b, fd, data, length) -> None:
+        """The rest of `fn` from `b`: write all `length` bytes at `data` to
+        `fd`, and return as `__ritz_print_write` does."""
+        loop, write_b, wrote, advance, done_b, failed, eio = (
             fn.append_basic_block(role) for role in
-            ("entry", "loop", "write", "wrote", "advance", "done", "failed", "eio"))
+            ("loop", "write", "wrote", "advance", "done", "failed", "eio"))
         zero = ir.Constant(self.i64, 0)
-        b = ir.IRBuilder(entry)
+        before = b.block
         b.branch(loop)
         b.position_at_end(loop)
         done = b.phi(self.i64)
-        done.add_incoming(zero, entry)
+        done.add_incoming(zero, before)
         b.cbranch(b.icmp_signed('<', done, length), write_b, done_b)
         b.position_at_end(write_b)
         saved = self.builder
@@ -9114,7 +9215,6 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         b.ret(n)
         b.position_at_end(eio)
         b.ret(ir.Constant(self.i64, -5))
-        return fn
 
     def _sink_write_ptr(self, sink, ptr: ir.Value, length: ir.Value):
         """Write `length` bytes at `ptr`, stopping the print if that fails.
@@ -10427,6 +10527,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return None
         head += "\n"
 
+        self._emit_stdout_release(self.builder)
         if self.in_test_helper:
             # The test's call site if one was recorded, else our own.
             file_g, len_g, line_g = self._assert_site_globals()

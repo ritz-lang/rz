@@ -955,6 +955,7 @@ class PatternEmitter:
                 ir.FunctionType(i64, [i64] * n), "syscall",
                 "=&{rax}," + ",".join(["{rax}", "{rdi}", "{rsi}", "{rdx}"][:n])
                 + ",~{rcx},~{r11},~{memory}", side_effect=True)
+            self._emit_stdout_release(b)
             b.call(asm(4), [c(self._hosted_write_nr()), c(2), b.ptrtoint(buf, i64), total])
             b.call(asm(2), [c(self._hosted_exit_nr()), c(1)])
         b.unreachable()

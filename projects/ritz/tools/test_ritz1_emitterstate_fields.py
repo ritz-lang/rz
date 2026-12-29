@@ -67,6 +67,8 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 # - ir.line_helpers_used, which flags a buffered fd print's
 #   @__ritz_fmt_line_push / @__ritz_fmt_line_flush helpers, which emit_module
 #   defines once when a print lowered to them;
+# - ir.stdout_hooks, which of ritzlib.sys's stdout hooks the module's helpers
+#   call, so the module tail gives each a weak copy;
 # - ir.dbg_*, the source-line metadata: the current fn's scope and statement
 #   location, the next node id, the module flag, and the fn/location records
 #   the module tail renders;
@@ -91,7 +93,7 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 # so moving a field between parts is not a new field, and a new one counts
 # wherever it lands.  A FnCtx name is one StrView, not a `*u8` + `_len` pair,
 # and so is Diag.unknown_struct_name.
-MEASURED_FIELDS = 118
+MEASURED_FIELDS = 119
 
 # EmitterState is these four parts (field -> struct), the
 # dispatch seam, the options and the hooks.  Each part is a struct in emitter_core.ritz.

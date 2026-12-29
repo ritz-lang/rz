@@ -22,6 +22,10 @@ import ritzlib.harland.abi { FileKind, Timespec }
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_ptr }
 import ritzlib.str { memset }
+import ritzlib.strview { StrView }
+import ritzlib.result { Result }
+import ritzlib.fmt.digits { fmt_i64_into }
+import ritzlib.stdout_buffer { StdoutBuffer, StdoutMode }
 
 # ============================================================================
 # Raw syscall interface
@@ -785,10 +789,12 @@ pub fn sys_getpid() -> i32
 # negative errno. Both processes run; sys_wait(pid) collects its exit code.
 [[target_os = "harland"]]
 pub fn sys_spawn_bg(path: *u8, argv: **u8, argc: i32) -> i64
+    stdout_release()
     return syscall3(SYS_SPAWN_BG, path as i64, argv as i64, argc as i64)
 
 [[target_os = "harland"]]
 pub fn sys_wait(pid: i32) -> i64
+    stdout_release()
     return syscall1(SYS_WAIT, pid as i64)
 
 # standard-exempt: raw-ptr-param: harland readdir(2) syscall ABI
@@ -1731,11 +1737,15 @@ const STDERR: i32 = 2
 # standard-exempt: raw-ptr-param: read(2) syscall ABI: buffer and count registers
 # standard-exempt: ptr-len-param: syscall ABI: the read(2) buffer and count registers
 pub fn sys_read(fd: i32, buf: *u8, count: i64) -> i64
+    if fd == STDIN
+        stdout_release()        # a prompt shows before the program waits for its answer
     return syscall3(SYS_READ, fd as i64, buf as i64, count)
 
 # standard-exempt: raw-ptr-param: write(2) syscall ABI: buffer and count registers
 # standard-exempt: ptr-len-param: syscall ABI: the write(2) buffer and count registers
 pub fn sys_write(fd: i32, buf: *u8, count: i64) -> i64
+    if fd == STDOUT or fd == STDERR
+        stdout_release()        # printed text comes before what is written past it
     return syscall3(SYS_WRITE, fd as i64, buf as i64, count)
 
 # getrandom(2): buffer, length and flags in registers; bytes written or
@@ -1778,14 +1788,20 @@ pub fn sys_openat(dirfd: i32, path: *u8, flags: i32, mode: i32) -> i32
     return syscall4(SYS_OPENAT, dirfd as i64, path as i64, flags as i64, mode as i64) as i32
 
 pub fn sys_close(fd: i32) -> i32
+    if fd == STDOUT
+        stdout_leave_fd()
     return syscall1(SYS_CLOSE, fd as i64) as i32
 
 pub fn sys_lseek(fd: i32, offset: i64, whence: i32) -> i64
+    if fd == STDOUT
+        stdout_release()
     return syscall3(SYS_LSEEK, fd as i64, offset, whence as i64)
 
 # ftruncate(2) on both targets. Each target supplies its own SYS_FTRUNCATE.
 # Harland's kernel rewrites the whole file.
 pub fn sys_ftruncate(fd: i32, length: i64) -> i32
+    if fd == STDOUT
+        stdout_release()
     return syscall2(SYS_FTRUNCATE, fd as i64, length) as i32
 
 # ============================================================================
@@ -1979,8 +1995,11 @@ const MAP_FIXED: i32 = 16
 
 # sys_exit works on both Linux and Harland (just different syscall numbers).
 # Linux's number ends only this thread.
+#
+# Every exit below writes out what was printed, and turns status 0 into 1
+# when printed text was lost (ritz_platform_stdout_finish).
 pub fn sys_exit(status: i32)
-    syscall1(SYS_EXIT, status as i64)
+    syscall1(SYS_EXIT, ritz_platform_stdout_finish(status) as i64)
 
 # End the whole process. Linux `exit` leaves other threads running, so a
 # driver thread keeps the process alive after main returns. `exit_group`
@@ -1992,11 +2011,183 @@ const SYS_EXIT_GROUP: i64 = 231
 [[target_os = "linux"]]
 [[target_arch = "x86_64"]]
 pub fn exit_process(status: i32)
-    syscall1(SYS_EXIT_GROUP, status as i64)
+    syscall1(SYS_EXIT_GROUP, ritz_platform_stdout_finish(status) as i64)
 
 [[target_os = "harland"]]
 pub fn exit_process(status: i32)
-    syscall1(SYS_EXIT, status as i64)
+    syscall1(SYS_EXIT, ritz_platform_stdout_finish(status) as i64)
+
+# ============================================================================
+# Standard output's buffer
+# ============================================================================
+# The program's one StdoutBuffer, over fd 1. Printed text is held here and
+# leaves when the mode says so, and before anything that would lose, repeat,
+# reorder or delay it: the wrappers in this file that end the program, start
+# another, read stdin, block, or use fd 1 or 2 directly call stdout_release.
+#
+# Only a program entered at the runtime's `_start` holds text, because that is
+# what writes it out when main returns. In a program with an entry of its own
+# every print is written at once.
+#
+# A signal that kills the program, or a memory fault, loses what is held.
+
+# Whether text may be held, and how the mode was chosen.
+enum StdoutState
+    Unopened        # no `_start` of ours, and nothing printed yet
+    Unheld          # no `_start` of ours: every print is written at once
+    Unasked         # ask what fd 1 is at the next print
+    Settled         # the buffer's mode stands
+
+struct HostedStdout
+    state: StdoutState
+    chosen: bool            # the program set the mode, so a new fd 1 keeps it
+    buffer: StdoutBuffer
+
+const STDOUT_LOCK_FREE: u32 = 0
+const STDOUT_LOCK_HELD: u32 = 1
+const STDOUT_LOCK_AWAITED: u32 = 2      # held, and a thread sleeps for it
+
+var g_stdout: HostedStdout
+var g_stdout_lock: u32 = 0
+
+fn stdout_lock()
+    let lock: *u32 = @g_stdout_lock
+    if atomic_cmpxchg(lock, STDOUT_LOCK_FREE, STDOUT_LOCK_HELD) == STDOUT_LOCK_FREE
+        return
+    while atomic_xchg(lock, STDOUT_LOCK_AWAITED) != STDOUT_LOCK_FREE
+        stdout_lock_sleep()
+
+fn stdout_unlock()
+    if atomic_xchg(@g_stdout_lock as *u32, STDOUT_LOCK_FREE) == STDOUT_LOCK_AWAITED
+        stdout_lock_wake()
+
+# futex(2), private to the process: sleep while the lock is awaited, and wake
+# one sleeper.
+[[target_os = "linux"]]
+const FUTEX_WAIT_PRIVATE: i64 = 128
+[[target_os = "linux"]]
+const FUTEX_WAKE_PRIVATE: i64 = 129
+
+[[target_os = "linux"]]
+fn stdout_lock_sleep()
+    syscall4(SYS_FUTEX, @g_stdout_lock as i64, FUTEX_WAIT_PRIVATE, STDOUT_LOCK_AWAITED as i64, 0)
+
+[[target_os = "linux"]]
+fn stdout_lock_wake()
+    syscall3(SYS_FUTEX, @g_stdout_lock as i64, FUTEX_WAKE_PRIVATE, 1)
+
+# A Harland process is one thread: the lock is never contended there.
+[[target_os = "harland"]]
+fn stdout_lock_sleep()
+    sys_yield()
+
+[[target_os = "harland"]]
+fn stdout_lock_wake()
+    pass
+
+# The buffer, made on first use in a program no `_start` of ours opened it
+# for. Called with the lock held.
+fn stdout_buffer() -> @&StdoutBuffer
+    if g_stdout.state == StdoutState.Unopened
+        g_stdout.buffer = StdoutBuffer.new(StdoutMode.Direct, stdout_write_fd)
+        g_stdout.state = StdoutState.Unheld
+    @&g_stdout.buffer
+
+fn stdout_write_fd(text: StrView) -> i64
+    syscall3(SYS_WRITE, STDOUT as i64, text.ptr as i64, text.len)
+
+[[target_os = "linux"]]
+fn stdout_is_terminal() -> bool
+    var attrs: [64]u8           # the kernel's struct termios is 36 bytes
+    syscall3(SYS_IOCTL, STDOUT as i64, TCGETS as i64, @attrs[0] as i64) >= 0
+
+[[target_os = "harland"]]
+fn stdout_is_terminal() -> bool
+    var attrs: TtyAttrs
+    sys_tty_getattr(STDOUT, @attrs) >= 0
+
+# The runtime's `_start` calls this before main: from here printed text may be
+# held, since the same `_start` calls ritz_platform_stdout_finish after it.
+pub fn ritz_platform_stdout_open()
+    g_stdout.buffer = StdoutBuffer.new(StdoutMode.Direct, stdout_write_fd)
+    g_stdout.state = StdoutState.Unasked
+
+# One print's bytes: written, or held to be written later. `len`, or -errno
+# when a write this call made failed.
+# standard-exempt: raw-ptr-param: platform stdout ABI: the bytes a print gathered
+# standard-exempt: ptr-len-param: platform stdout ABI: an extern entry point takes a raw range
+# standard-exempt: status-return: platform stdout ABI: write(2)'s count or -errno, as a print reads
+pub fn ritz_platform_stdout_write(text: *u8, len: i64) -> i64
+    stdout_lock()
+    let out: @&StdoutBuffer = stdout_buffer()
+    if g_stdout.state == StdoutState.Unasked
+        out.set_mode(if stdout_is_terminal() then StdoutMode.Line else StdoutMode.Full)
+        g_stdout.state = StdoutState.Settled
+    let done: Result<(), i32> = out.accept(StrView { ptr: text, len: len })
+    stdout_unlock()
+    match done
+        Ok(_) => len
+        Err(code) => -(code as i64)
+
+# The program is ending with `status`: write out what is held, and return the
+# status to end with. That is 1 in place of 0 when printed text was lost and
+# no flush reported it, with a line on stderr saying so, except when
+# the reader has gone (EPIPE): `prog | head` is not worth a message.
+# standard-exempt: status-return: platform stdout ABI: takes and returns an exit status
+pub fn ritz_platform_stdout_finish(status: i32) -> i32
+    match stdout_flush_raw()
+        Ok(_) => status
+        Err(code) =>
+            if code != EPIPE
+                stdout_report_loss(code)
+            if status == 0 then 1 else status
+
+fn stdout_report_loss(code: i32)
+    var digits: [20]u8
+    let number: StrView = fmt_i64_into(@digits, code as i64)
+    for part in ["stdout: write failed: errno ", number, "\n"]
+        syscall3(SYS_WRITE, STDERR as i64, part.ptr as i64, part.len)
+
+# Write out what is held. Err(errno) for the first write that failed since
+# the last flush. ritzlib.io's stdout_flush is this with an Errno.
+pub fn stdout_flush_raw() -> Result<(), i32>
+    stdout_lock()
+    let done: Result<(), i32> = stdout_buffer().flush()
+    stdout_unlock()
+    done
+
+# Write out what is held, before something that must come after it. Costs one
+# load when nothing is. A failure waits for the next flush, or the exit.
+pub fn stdout_release()
+    if atomic_load(@g_stdout.buffer.len as *i64) == 0
+        return
+    stdout_lock()
+    let _ = g_stdout.buffer.write_out()
+    stdout_unlock()
+
+# stdout_release under the name the compilers call: before a print to stderr,
+# and before the message of a check that stops the program.
+pub fn ritz_platform_stdout_release()
+    stdout_release()
+
+# Hold printed text as `mode` says from here on, whatever fd 1 is. A program
+# not entered at the runtime's `_start` stays Direct.
+pub fn stdout_set_mode(mode: StdoutMode)
+    stdout_lock()
+    if g_stdout.state == StdoutState.Unasked or g_stdout.state == StdoutState.Settled
+        g_stdout.buffer.set_mode(mode)
+        g_stdout.state = StdoutState.Settled
+        g_stdout.chosen = true
+    stdout_unlock()
+
+# fd 1 is about to be closed or replaced: what is held goes to the old one,
+# and the next print asks what the new one is.
+fn stdout_leave_fd()
+    stdout_lock()
+    let _ = stdout_buffer().write_out()
+    if g_stdout.state == StdoutState.Settled and not g_stdout.chosen
+        g_stdout.state = StdoutState.Unasked
+    stdout_unlock()
 
 # ============================================================================
 # Platform hooks for ritzlib's core
@@ -2195,16 +2386,26 @@ pub fn sys_getuid() -> i32
 
 [[target_os = "linux"]]
 pub fn sys_fork() -> i32
-    return syscall0(SYS_FORK) as i32
+    # The lock is held across the fork, so the child's copy is held by the
+    # one thread it has, never by a thread that did not come along.
+    stdout_lock()
+    let _ = stdout_buffer().write_out()
+    let pid: i32 = syscall0(SYS_FORK) as i32
+    if pid == 0
+        g_stdout.buffer.forget()
+    stdout_unlock()
+    pid
 
 # standard-exempt: raw-ptr-param: execve(2) syscall ABI
 [[target_os = "linux"]]
 pub fn sys_execve(path: *u8, argv: **u8, envp: **u8) -> i32
+    stdout_release()
     return syscall3(SYS_EXECVE, path as i64, argv as i64, envp as i64) as i32
 
 # standard-exempt: raw-ptr-param: wait4(2) syscall ABI
 [[target_os = "linux"]]
 pub fn sys_wait4(pid: i32, status: *i32, options: i32, rusage: *u8) -> i32
+    stdout_release()
     return syscall4(SYS_WAIT4, pid as i64, status as i64, options as i64, rusage as i64) as i32
 
 [[target_os = "linux"]]
@@ -2222,10 +2423,14 @@ pub fn sys_pipe(pipefd: *i32) -> i32
 
 [[target_os = "linux"]]
 pub fn sys_dup(oldfd: i32) -> i32
+    if oldfd == STDOUT
+        stdout_release()        # what goes through the copy follows what was printed
     return syscall1(SYS_DUP, oldfd as i64) as i32
 
 [[target_os = "linux"]]
 pub fn sys_dup2(oldfd: i32, newfd: i32) -> i32
+    if newfd == STDOUT
+        stdout_leave_fd()
     return syscall2(SYS_DUP2, oldfd as i64, newfd as i64) as i32
 
 # ============================================================================
@@ -2392,6 +2597,7 @@ const R_OK: i32 = 4         # Test for read permission
 
 # standard-exempt: raw-ptr-param: nanosleep(2) syscall ABI
 pub fn sys_nanosleep(req: *i64, rem: *i64) -> i32
+    stdout_release()
     return syscall2(SYS_NANOSLEEP, req as i64, rem as i64) as i32
 
 # Timeval structure for gettimeofday
@@ -2437,6 +2643,7 @@ pub const POLLNVAL: i16 = 32   # Invalid request (fd not open)
 # Returns: number of fds with events, 0 on timeout, negative errno on error
 # standard-exempt: free-fn-method: poll(2) takes an array of PollFd, so no one entry is its subject
 pub fn sys_poll(fds: *PollFd, nfds: i64, timeout: i32) -> i32
+    stdout_release()
     return syscall3(SYS_POLL, fds as i64, nfds, timeout as i64) as i32
 
 # ============================================================================
@@ -2453,6 +2660,8 @@ pub fn sys_poll(fds: *PollFd, nfds: i64, timeout: i32) -> i32
 [[target_os = "linux"]]
 # standard-exempt: ptr-len-param: false positive: `count` is the byte count, `offset` a file offset pointer
 pub fn sys_sendfile(out_fd: i32, in_fd: i32, offset: *i64, count: i64) -> i64
+    if out_fd == STDOUT
+        stdout_release()
     return syscall4(SYS_SENDFILE, out_fd as i64, in_fd as i64, offset as i64, count)
 
 # ============================================================================

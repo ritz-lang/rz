@@ -687,6 +687,7 @@ class ExprEmitter:
         if freestanding:
             self._emit_platform_fatal_stop(ptr, length)
             return
+        self._emit_stdout_release(self.builder)
         self._emit_write_syscall(ir.Constant(self.i64, 2), ptr, length)
         asm_ty = ir.FunctionType(self.i64, [self.i64, self.i64])
         asm_ir = ir.InlineAsm(asm_ty, "syscall",

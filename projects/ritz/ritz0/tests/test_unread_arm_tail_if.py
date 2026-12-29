@@ -109,7 +109,8 @@ def _run(tmp_path: Path, name: str, program: str) -> str:
     exe = tmp_path / name
     # ritzlib.io's print reports through ritzlib.errno, a separate unit,
     # with what errno itself calls.
-    errno = library_objects("ritz0", None, ("errno", "sys", "fmt/digits", "ascii"))
+    errno = library_objects("ritz0", None, ("errno", "sys", "fmt/digits", "ascii", "stdout_buffer",
+                                              "strview", "str"))
     link = fast_link.clang(["clang", str(ll), *errno, "-o", str(exe), "-nostdlib"],
                            cwd=tmp_path, capture_output=True, text=True)
     assert link.returncode == 0, (

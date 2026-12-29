@@ -4402,6 +4402,66 @@ These functions return nothing, so an error ends the write.
 | `print_size_human` | `fn(size: i64)` | Print human-readable size (K/M/G/T) |
 | `newline` | `fn()` | Print newline |
 
+**When printed text is written**:
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `stdout_flush` | `fn() -> Result<(), Errno>` | Write out what is held. `Err` for the first write that failed since the last flush |
+| `stdout_line_buffered` | `fn()` | From here on write at each newline, even to a file or a pipe |
+| `stdout_raw` | `fn()` | From here on write every print at once |
+
+A program holds up to 4096 bytes of printed text (`print`, `println` and the
+functions above), one buffer for the whole program. On a terminal it is
+written at each newline; to a file or a pipe, when the buffer is full. A print
+is written whole: one that doesn't fit beside what is held goes out after it,
+never cut in two, unless it is longer than the buffer. stderr is not buffered.
+
+ritzlib writes held text out before anything that would lose, repeat, reorder
+or delay it, so most programs never call `stdout_flush`:
+
+- when `main` returns, at `sys_exit` / `exit_process`, and before the message
+  of a failed check, a failed `assert` or `unreachable`;
+- before a fork, an exec or a spawn, so a child never repeats its parent's text;
+- before a read of stdin, a sleep, a poll or any other wait, so a prompt shows;
+- before a direct write to fd 1 (`Fd.write`, `sys_write`) and any write to
+  stderr, and before fd 1 is closed, replaced or copied.
+
+It is one load and a branch when nothing is held. What it does not cover:
+
+- **A signal that kills the program, or a memory fault, loses what is held**:
+  up to 4096 bytes on a file or a pipe, the unfinished line on a terminal.
+  A service, or any program whose log somebody reads while it runs, calls
+  `stdout_line_buffered()` first in `main`.
+- **A write through a copy of fd 1** made earlier (`dup`) or a raw `syscallN`
+  is not seen: `stdout_flush()` before it.
+- **A signal handler must not print, flush or end the program with
+  `sys_exit`**: the code it interrupted may be inside the buffer, and the
+  handler would wait for it forever. Set a flag, or write with `syscallN`.
+- **A program not entered at the runtime's `_start`** holds nothing, because
+  nothing would write it out when `main` returns.
+
+A failed write is the `Err` of the print or the `stdout_flush` that made it. If no
+`stdout_flush` reported it, the program says `stdout: write failed: errno N` on stderr
+when it ends and exits 1 instead of 0. When the reader is gone (`EPIPE`, as in
+`prog | head`) the status is 1 with no message. Prints and flushes on two
+threads never mix.
+
+```ritz
+import ritzlib.errno
+import ritzlib.io
+import ritzlib.result
+
+# A tool whose output is its product: say so when it could not be written.
+fn main() -> i32
+    for i in 0..3
+        print("row {i}\n")
+    match stdout_flush()
+        Ok(_) => 0
+        Err(e) =>
+            eprint("rows: cannot write: errno {e.code()}\n")
+            2
+```
+
 **Output to stderr**:
 
 | Function | Signature | Description |

@@ -1,0 +1,453 @@
+# The program's stdout buffer: every point where held text must be written.
+#
+# Each body runs in a forked child with stdout on a pipe, which the parent
+# reads to the end; ritz_platform_stdout_open gives it a fresh buffer. SIGKILL
+# gives a program no chance to write anything, so a body that ends in `die`
+# shows exactly what had been written by then.
+#
+# What needs a linked program (the return from main, the traps, an entry other
+# than the runtime's) is in projects/ritz/ritz0/tests/test_stdout_buffer.py.
+
+import ritzlib.errno
+import ritzlib.fd
+import ritzlib.futex
+import ritzlib.io
+import ritzlib.memory
+import ritzlib.option
+import ritzlib.process
+import ritzlib.result
+import ritzlib.span
+import ritzlib.stdout_buffer { STDOUT_BUFFER_CAP }
+import ritzlib.strview
+import ritzlib.sys
+import ritzlib.testlib
+
+const HELD: StrView = "held\n"
+
+fn die()
+    let _ = kill(process_id(), SIGKILL)
+
+# Print HELD into the open buffer, then run `step`, then die: what comes out
+# is HELD when `step` wrote it, and nothing when it did not.
+fn held_then(step: fn())
+    ritz_platform_stdout_open()
+    prints(HELD)
+    step()
+    die()
+
+[[test_helper]]
+fn expect_out(body: fn() -> i32, want: StrView)
+    match capture(body)
+        Ok(c) => assert buf_eq(c.output(), want.as_bytes())
+        Err(_) => assert false, "fork"
+
+# ============================================================================
+# Holding text
+# ============================================================================
+
+fn nothing()
+    pass
+
+fn body_nothing() -> i32
+    held_then(nothing)
+    0
+
+[[test]]
+fn test_a_pipe_holds_lines_and_a_kill_loses_them() -> i32
+    expect_out(body_nothing, "")
+    0
+
+fn body_line() -> i32
+    ritz_platform_stdout_open()
+    stdout_line_buffered()
+    prints("whole line\npart")
+    prints(" of the next")
+    die()
+    0
+
+[[test]]
+fn test_line_buffered_writes_each_line_to_a_pipe() -> i32
+    expect_out(body_line, "whole line\npart")
+    0
+
+fn body_raw() -> i32
+    ritz_platform_stdout_open()
+    stdout_raw()
+    prints("a")
+    prints("b")
+    die()
+    0
+
+[[test]]
+fn test_raw_writes_every_print() -> i32
+    expect_out(body_raw, "ab")
+    0
+
+# ============================================================================
+# Points that write it out
+# ============================================================================
+
+fn step_flush()
+    let _ = stdout_flush()
+
+fn step_read_stdin()
+    var byte: [1]u8
+    sys_read(0, @byte[0], 0)
+
+fn step_sleep()
+    var none: [2]i64 = [0; 2]
+    sys_nanosleep(@none[0], null)
+
+fn step_poll()
+    let _ = poll([], 0)
+
+fn step_wait()
+    var status: i32 = 0
+    sys_wait4(-1, @status, 0, null)
+
+fn step_close()
+    sys_close(1)
+
+fn step_dup()
+    sys_dup(1)
+
+fn step_dup2()
+    sys_dup2(2, 1)
+
+fn step_fork()
+    if sys_fork() == 0
+        die()
+
+fn body_flush() -> i32
+    held_then(step_flush)
+    0
+
+fn body_read_stdin() -> i32
+    held_then(step_read_stdin)
+    0
+
+fn body_sleep() -> i32
+    held_then(step_sleep)
+    0
+
+fn body_poll() -> i32
+    held_then(step_poll)
+    0
+
+fn body_wait() -> i32
+    held_then(step_wait)
+    0
+
+fn body_close() -> i32
+    held_then(step_close)
+    0
+
+fn body_dup() -> i32
+    held_then(step_dup)
+    0
+
+fn body_dup2() -> i32
+    held_then(step_dup2)
+    0
+
+fn body_fork() -> i32
+    held_then(step_fork)
+    0
+
+[[test]]
+fn test_flush_writes_it() -> i32
+    expect_out(body_flush, HELD)
+    0
+
+[[test]]
+fn test_a_read_of_stdin_writes_it_first() -> i32
+    expect_out(body_read_stdin, HELD)
+    0
+
+[[test]]
+fn test_calls_that_block_write_it_first() -> i32
+    expect_out(body_sleep, HELD)
+    expect_out(body_poll, HELD)
+    expect_out(body_wait, HELD)
+    0
+
+[[test]]
+fn test_replacing_or_copying_fd_1_writes_it_first() -> i32
+    expect_out(body_close, HELD)
+    expect_out(body_dup, HELD)
+    expect_out(body_dup2, HELD)
+    0
+
+[[test]]
+fn test_fork_writes_it_first() -> i32
+    expect_out(body_fork, HELD)
+    0
+
+fn body_exit() -> i32
+    ritz_platform_stdout_open()
+    prints(HELD)
+    sys_exit(0)
+    0
+
+fn body_exit_process() -> i32
+    ritz_platform_stdout_open()
+    prints(HELD)
+    exit_process(0)
+    0
+
+[[test]]
+fn test_exit_writes_it() -> i32
+    expect_out(body_exit, HELD)
+    expect_out(body_exit_process, HELD)
+    0
+
+fn body_fatal() -> i32
+    ritz_platform_stdout_open()
+    prints(HELD)
+    let why: StrView = "stop"
+    ritz_platform_fatal(why.ptr, why.len, 101)
+    0
+
+[[test]]
+fn test_a_fatal_stop_writes_it() -> i32
+    match capture(body_fatal)
+        Ok(c) =>
+            assert buf_eq(c.output(), HELD.as_bytes())
+            assert buf_eq(c.err_output(), "stop\n".as_bytes())
+            assert c.status.exit_code == 101
+        Err(_) => assert false, "fork"
+    0
+
+fn body_child_prints() -> i32
+    ritz_platform_stdout_open()
+    prints("parent ")
+    let pid: i32 = sys_fork()
+    if pid == 0
+        prints("child ")
+        sys_exit(0)
+    var status: i32 = 0
+    sys_wait4(pid, @status, 0, null)
+    prints("parent again\n")
+    0
+
+[[test]]
+fn test_a_forked_child_does_not_repeat_the_parents_text() -> i32
+    expect_out(body_child_prints, "parent child parent again\n")
+    0
+
+fn body_mixed() -> i32
+    sys_dup2(1, 2)              # stderr to the same pipe
+    ritz_platform_stdout_open()
+    prints("1")
+    eprints("2")
+    prints("3")
+    let direct: StrView = "4"
+    sys_write(1, direct.ptr, 1)
+    prints("5")
+    0
+
+[[test]]
+fn test_stderr_and_direct_writes_keep_their_place() -> i32
+    expect_out(body_mixed, "12345")
+    0
+
+# The compiler's print, not ritzlib.io's.
+fn body_builtin() -> i32
+    sys_dup2(1, 2)
+    ritz_platform_stdout_open()
+    let n: i64 = 2
+    print("1")
+    eprint("{n}")
+    print("{n + 1}")
+    eprint("4\n")
+    print("held")
+    die()
+    0
+
+[[test]]
+fn test_print_is_held_and_eprint_writes_it_first() -> i32
+    expect_out(body_builtin, "1234\n")
+    0
+
+# ============================================================================
+# Failed writes
+# ============================================================================
+
+const O_WRONLY_FULL: i32 = 1
+
+fn stdout_to_full_device()
+    match fd_open("/dev/full", O_WRONLY_FULL, 0)
+        Ok(full) => sys_dup2(full.raw(), 1)
+        Err(_) => sys_exit(99)
+
+fn body_lost() -> i32
+    ritz_platform_stdout_open()
+    stdout_to_full_device()
+    prints(HELD)
+    0
+
+[[test]]
+fn test_text_lost_at_exit_is_a_message_and_status_1() -> i32
+    match capture(body_lost)
+        Ok(c) =>
+            assert c.status.exit_code == 1
+            assert buf_eq(c.err_output(), "stdout: write failed: errno 28\n".as_bytes())
+        Err(_) => assert false, "fork"
+    0
+
+fn body_lost_and_told() -> i32
+    ritz_platform_stdout_open()
+    stdout_to_full_device()
+    prints(HELD)
+    match stdout_flush()
+        Ok(_) => 50
+        Err(e) => if e.code() == 28 then 0 else 51
+
+[[test]]
+fn test_a_failure_flush_returned_is_not_reported_again() -> i32
+    match capture(body_lost_and_told)
+        Ok(c) =>
+            assert c.status.exit_code == 0
+            assert c.err_output().len() == 0
+        Err(_) => assert false, "fork"
+    0
+
+fn body_reader_gone() -> i32
+    let _ = signal_ignore(SIGPIPE)
+    ritz_platform_stdout_open()
+    match pipe()
+        Ok(p) =>
+            sys_dup2(p.write.raw(), 1)
+            sys_close(p.read.raw())
+        Err(_) => sys_exit(99)
+    prints(HELD)
+    0
+
+[[test]]
+fn test_a_reader_that_left_is_status_1_without_a_message() -> i32
+    match capture(body_reader_gone)
+        Ok(c) =>
+            assert c.status.exit_code == 1
+            assert c.err_output().len() == 0
+        Err(_) => assert false, "fork"
+    0
+
+# ============================================================================
+# Threads
+# ============================================================================
+
+# CLONE_VM, FS, FILES, SIGHAND, THREAD, SYSVSEM and CHILD_CLEARTID: a thread
+# that zeroes and wakes `done` when it ends.
+const THREAD_FLAGS: i64 = 0x250F00
+const THREAD_STACK: i64 = 262144
+const THREAD_LINES: i64 = 10000
+const FORKS: i64 = 50
+
+# clone(2): `body` on a new thread whose stack ends at `top`. The thread
+# must leave through sys_exit.
+[[naked]]
+fn thread_clone(flags: i64, top: i64, body: i64, done: i64) -> i64
+    asm x86_64:
+        movq %rdx, %r9
+        movq %rcx, %r10
+        xorl %edx, %edx
+        xorl %r8d, %r8d
+        movl $56, %eax
+        syscall
+        testq %rax, %rax
+        jnz 1f
+        callq *%r9
+        ud2
+        1:
+        retq
+
+var g_done_a: i32 = 1
+var g_done_b: i32 = 1
+
+fn thread_start(body: fn(), done: *i32)
+    let stack: *u8 = sys_mmap_anon(THREAD_STACK)
+    let top: i64 = stack as i64 + THREAD_STACK
+    if thread_clone(THREAD_FLAGS, top, body as i64, done as i64) < 0
+        sys_exit(98)
+
+fn thread_join(done: @i32)
+    while atomic_load(done as *i32) != 0
+        let _ = futex_wait_shared(done, 1, None)
+
+const LINE_A: StrView = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n"
+const LINE_B: StrView = "bbbbbbbbbbbbbbbbbbbbbbbbbbb\n"
+
+fn thread_a()
+    for i in 0..THREAD_LINES
+        prints(LINE_A)
+    sys_exit(0)
+
+fn thread_b()
+    for i in 0..THREAD_LINES
+        prints(LINE_B)
+        if i % 100 == 0
+            let _ = stdout_flush()
+    sys_exit(0)
+
+fn body_two_threads() -> i32
+    ritz_platform_stdout_open()
+    thread_start(thread_a, @g_done_a as *i32)
+    thread_start(thread_b, @g_done_b as *i32)
+    thread_join(@g_done_a)
+    thread_join(@g_done_b)
+    exit_process(0)
+    0
+
+# `out` is THREAD_LINES whole copies of each line, in any order.
+[[test_helper]]
+fn expect_whole_lines(out: StrView)
+    var rest: StrView = out
+    var a: i64 = 0
+    var b: i64 = 0
+    while rest.len > 0
+        if rest.starts_with(LINE_A)
+            a += 1
+            rest = rest.skip(LINE_A.len)
+        else
+            assert rest.starts_with(LINE_B), "a torn line"
+            b += 1
+            rest = rest.skip(LINE_B.len)
+    assert a == THREAD_LINES
+    assert b == THREAD_LINES
+
+[[test]]
+fn test_two_threads_never_tear_a_line() -> i32
+    match capture(body_two_threads)
+        Ok(c) =>
+            assert c.status.exit_code == 0
+            expect_whole_lines(c.output().as_strview())
+        Err(_) => assert false, "fork"
+    0
+
+# Each child prints nothing but takes the lock: it hangs if it was forked
+# with the lock held by a thread it does not have.
+fn body_fork_beside_threads() -> i32
+    ritz_platform_stdout_open()
+    thread_start(thread_a, @g_done_a as *i32)
+    thread_start(thread_b, @g_done_b as *i32)
+    for i in 0..FORKS
+        let pid: i32 = sys_fork()
+        if pid == 0
+            sys_exit(0)
+        var status: i32 = 0
+        sys_wait4(pid, @status, 0, null)
+        if status != 0
+            exit_process(97)
+    thread_join(@g_done_a)
+    thread_join(@g_done_b)
+    exit_process(0)
+    0
+
+[[test]]
+fn test_a_fork_beside_printing_threads_neither_hangs_nor_repeats() -> i32
+    match capture(body_fork_beside_threads)
+        Ok(c) =>
+            assert c.status.exit_code == 0
+            expect_whole_lines(c.output().as_strview())
+        Err(_) => assert false, "fork"
+    0

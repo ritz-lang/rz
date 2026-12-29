@@ -177,6 +177,9 @@ RITZLIB_TEST_PINS = {
     "test_strview.ritz": 2,
     # time.sleep (exempt only as a free fn): its own tests.
     "test_time.ritz": 2,
+    # The syscall wrappers that write printed text out before they act: each
+    # is called with text held, so the call is the test.
+    "test_stdout_flush.ritz": 17,
     # toml_write (exempt only as a free fn, the document-level pair of
     # TomlValue.write_into): the writer's own tests call it.
     "test_toml.ritz": 3,

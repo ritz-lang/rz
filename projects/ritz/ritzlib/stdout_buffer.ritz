@@ -1,0 +1,120 @@
+# ritzlib/stdout_buffer.ritz - StdoutBuffer, the buffer behind print: when held output is written
+#
+#   StdoutBuffer.new(mode, write)      an empty buffer over a write function
+#   out.accept(text)                   print's bytes: held or written, by mode
+#   out.flush()                        everything held is written; any failure
+#   out.set_mode(mode)                 hold more or less from here on
+#
+# ritzlib.sys owns the program's one buffer, over fd 1, and calls write_out
+# wherever held bytes would otherwise be lost, repeated or late. This module
+# is only the rule, so sys can import it: it makes no syscall, and a failure
+# is the errno's number, which ritzlib.io turns into an Errno.
+#
+# It takes no lock: ritzlib.sys holds one around every call, so a print and a
+# flush on two threads never overlap.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.str { memcpy }
+import ritzlib.strview { StrView }
+
+# The most bytes held. Linux writes up to this many to a pipe in one piece
+# (PIPE_BUF), so two programs on one pipe don't cut into each other's prints.
+pub const STDOUT_BUFFER_CAP: i64 = 4096
+
+const MINUS_EINTR: i64 = -4
+const EIO_CODE: i32 = 5
+
+# When printed text is written.
+pub enum StdoutMode
+    Direct          # at once, every print: nothing is held
+    Line            # when a print ends or contains a line, or the buffer is full
+    Full            # when the buffer is full
+
+pub struct StdoutBuffer
+    mode: StdoutMode
+    write: fn(StrView) -> i64       # write(2): the bytes taken, or -errno
+    failed: Option<i32>             # the first failed write no flush has reported
+    len: i64                        # how many of `bytes` are held
+    bytes: [STDOUT_BUFFER_CAP]u8
+
+impl StdoutBuffer
+    # An empty buffer whose bytes leave through `write`.
+    pub fn new(mode: StdoutMode, write: fn(StrView) -> i64) -> StdoutBuffer
+        StdoutBuffer {
+            mode: mode,
+            write: write,
+            failed: None,
+            len: 0,
+            bytes: [0; STDOUT_BUFFER_CAP],
+        }
+
+    # How many bytes are held, not yet written.
+    pub fn pending(self: @StdoutBuffer) -> i64
+        self.len
+
+    # One print's text, written now or held as the mode says. Text that does
+    # not fit beside what is held goes after it in a write of its own, never
+    # split. Err(errno) when a write this call made failed: some output, this
+    # text's or earlier, is lost.
+    pub fn accept(self: @&StdoutBuffer, text: StrView) -> Result<(), i32>
+        var room: Result<(), i32> = Ok(())
+        if text.len > STDOUT_BUFFER_CAP - self.len
+            room = self.write_out()
+        if text.len > STDOUT_BUFFER_CAP
+            self.write_all(text)?
+            return room
+        memcpy(@self.bytes[self.len], text.ptr, text.len)
+        self.len += text.len
+        let due: bool = match self.mode
+            Direct => true
+            Line => text.find_byte('\n') < text.len
+            Full => false
+        if due
+            self.write_out()?
+        room
+
+    # Write what is held, for a caller that goes on whatever happens. A
+    # failure is returned, and also kept for the next flush. Bytes that could
+    # not be written are dropped, so none is written twice.
+    pub fn write_out(self: @&StdoutBuffer) -> Result<(), i32>
+        # `len` drops only once the bytes are out: ritzlib.sys reads it
+        # without the lock to see whether another thread's text still waits.
+        let done: Result<(), i32> = self.write_all(StrView { ptr: @self.bytes[0], len: self.len })
+        self.len = 0
+        done
+
+    # Forget what is held and any failure: a forked child's copy of the
+    # parent's, which the parent answers for.
+    pub fn forget(self: @&StdoutBuffer)
+        self.len = 0
+        self.failed = None
+
+    # Write what is held. Err(errno) for the first write that failed since
+    # the last flush, this one's or an earlier one's; it is reported once.
+    pub fn flush(self: @&StdoutBuffer) -> Result<(), i32>
+        let _ = self.write_out()
+        let failed: Option<i32> = self.failed
+        self.failed = None
+        match failed
+            Some(code) => Err(code)
+            None => Ok(())
+
+    # Write what is held, then hold text as `mode` says.
+    pub fn set_mode(self: @&StdoutBuffer, mode: StdoutMode)
+        let _ = self.write_out()
+        self.mode = mode
+
+    fn write_all(self: @&StdoutBuffer, text: StrView) -> Result<(), i32>
+        var rest: StrView = text
+        while rest.len > 0
+            let n: i64 = (self.write)(rest)
+            if n == MINUS_EINTR
+                continue
+            if n <= 0
+                let code: i32 = if n == 0 then EIO_CODE else (-n) as i32
+                if self.failed.is_none()
+                    self.failed = Some(code)
+                return Err(code)
+            rest = rest.skip(n)
+        Ok(())

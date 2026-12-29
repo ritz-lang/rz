@@ -38,7 +38,7 @@ from zero_init import zero
 # A `String`'s `string_new`/`String_drop` are linked from ritzlib/string, whose
 # byte Vec (and its Drop) come from gvec, as test_slice_value_local's
 # String rows already do.
-STRING_UNITS = ("string", "strview", "hash", "siphash")
+STRING_UNITS = ("string", "hash", "siphash")
 
 
 def _string_objects(compiler, ritz1_bin) -> tuple:

@@ -1,0 +1,195 @@
+# ritzlib.stdout_buffer: when buffered output is written, and what a failed
+# write leaves behind. The writes go to a fake that records them.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.stdout_buffer
+import ritzlib.string
+import ritzlib.strview { StrView }
+
+const EINTR_CODE: i64 = 4
+const EIO_CODE: i32 = 5
+const ENOSPC_CODE: i32 = 28
+
+# What the fake answers to the next write.
+enum Answer
+    All             # takes every byte
+    Short(i64)      # takes at most this many, then All
+    Interrupted     # -EINTR once, then All
+    Nothing         # takes no byte: 0
+    Full            # -ENOSPC, every time
+
+const RECORD_CAP: i64 = 8192
+
+var g_record: [RECORD_CAP]u8
+var g_recorded: i64 = 0
+var g_writes: i64 = 0
+var g_answer: Answer
+
+fn fake_write(data: StrView) -> i64
+    g_writes += 1
+    let taken: i64 = match g_answer
+        All => data.len
+        Short(most) => if most < data.len then most else data.len
+        Interrupted => -EINTR_CODE
+        Nothing => return 0
+        Full => return -(ENOSPC_CODE as i64)
+    g_answer = Answer.All
+    for i in 0..taken
+        g_record[g_recorded] = data.get(i)
+        g_recorded += 1
+    taken
+
+# Everything the fake took, in order.
+fn written() -> StrView
+    StrView { ptr: @g_record[0], len: g_recorded }
+
+fn buffer(mode: StdoutMode, answer: Answer) -> StdoutBuffer
+    g_recorded = 0
+    g_writes = 0
+    g_answer = answer
+    StdoutBuffer.new(mode, fake_write)
+
+# The errno `r` failed with, 0 when it did not.
+fn code_of(r: Result<(), i32>) -> i32
+    match r
+        Ok(_) => 0
+        Err(code) => code
+
+[[test]]
+fn test_full_mode_holds_lines_until_flush() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Full, Answer.All)
+    assert out.accept("one\n").is_ok()
+    assert out.accept("two\n").is_ok()
+    assert g_writes == 0
+    assert out.pending() == 8
+    assert out.flush().is_ok()
+    assert written().eq("one\ntwo\n")
+    assert g_writes == 1
+    assert out.pending() == 0
+    0
+
+[[test]]
+fn test_an_empty_flush_writes_nothing() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Full, Answer.All)
+    assert out.accept("").is_ok()
+    assert out.flush().is_ok()
+    assert g_writes == 0
+    0
+
+[[test]]
+fn test_line_mode_writes_at_a_newline() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Line, Answer.All)
+    assert out.accept("name: ").is_ok()
+    assert g_writes == 0
+    assert out.accept("ada\nage: ").is_ok()
+    assert g_writes == 1
+    assert written().eq("name: ada\nage: ")
+    0
+
+[[test]]
+fn test_direct_mode_writes_every_call() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Direct, Answer.All)
+    assert out.accept("a").is_ok()
+    assert out.accept("b").is_ok()
+    assert g_writes == 2
+    assert out.pending() == 0
+    0
+
+[[test]]
+fn test_changing_mode_writes_what_was_held_first() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Full, Answer.All)
+    assert out.accept("held ").is_ok()
+    out.set_mode(StdoutMode.Direct)
+    assert written().eq("held ")
+    assert out.accept("now").is_ok()
+    assert written().eq("held now")
+    0
+
+[[test]]
+fn test_text_that_does_not_fit_is_not_split() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Full, Answer.All)
+    for i in 0..(STDOUT_BUFFER_CAP - 2)
+        assert out.accept("x").is_ok()
+    assert g_writes == 0
+    assert out.accept("abc").is_ok()
+    assert g_writes == 1
+    assert written().len == STDOUT_BUFFER_CAP - 2
+    assert out.pending() == 3
+    0
+
+[[test]]
+fn test_text_that_just_fits_is_held() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Full, Answer.All)
+    for i in 0..(STDOUT_BUFFER_CAP - 3)
+        assert out.accept("x").is_ok()
+    assert out.accept("abc").is_ok()
+    assert g_writes == 0
+    assert out.pending() == STDOUT_BUFFER_CAP
+    0
+
+[[test]]
+fn test_text_over_the_capacity_goes_out_in_order() -> i32
+    var big: String = string_new()
+    for i in 0..(STDOUT_BUFFER_CAP + 1)
+        big.push_str("y")
+    var out: StdoutBuffer = buffer(StdoutMode.Full, Answer.All)
+    assert out.accept("first ").is_ok()
+    assert out.accept(big.as_view()).is_ok()
+    assert g_writes == 2
+    assert out.pending() == 0
+    assert written().take(7).eq("first y")
+    assert written().len == STDOUT_BUFFER_CAP + 7
+    0
+
+[[test]]
+fn test_a_short_write_is_finished() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Full, Answer.Short(2))
+    assert out.accept("abcdef").is_ok()
+    assert out.flush().is_ok()
+    assert written().eq("abcdef")
+    assert g_writes == 2
+    0
+
+[[test]]
+fn test_an_interrupted_write_is_retried() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Full, Answer.Interrupted)
+    assert out.accept("abc").is_ok()
+    assert out.flush().is_ok()
+    assert written().eq("abc")
+    0
+
+[[test]]
+fn test_a_write_that_takes_nothing_is_an_io_error() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Full, Answer.Nothing)
+    assert out.accept("abc").is_ok()
+    assert code_of(out.flush()) == EIO_CODE
+    0
+
+[[test]]
+fn test_flush_reports_a_failure_once_and_drops_the_bytes() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Full, Answer.Full)
+    assert out.accept("lost").is_ok()
+    assert code_of(out.flush()) == ENOSPC_CODE
+    assert out.pending() == 0
+    assert out.flush().is_ok()
+    0
+
+[[test]]
+fn test_a_print_returns_the_failure_it_met() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Line, Answer.Full)
+    assert code_of(out.accept("lost\n")) == ENOSPC_CODE
+    0
+
+# write_out is what a fork or an exit calls: nobody reads its answer there,
+# so the failure waits for the next flush.
+[[test]]
+fn test_a_failure_nobody_saw_waits_for_the_next_flush() -> i32
+    var out: StdoutBuffer = buffer(StdoutMode.Full, Answer.Full)
+    assert out.accept("lost").is_ok()
+    let _ = out.write_out()
+    g_answer = Answer.All
+    assert out.accept("kept").is_ok()
+    assert code_of(out.flush()) == ENOSPC_CODE
+    assert written().eq("kept")
+    0

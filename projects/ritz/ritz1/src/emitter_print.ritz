@@ -51,6 +51,7 @@ import emitter_decl { ctor_payload_spelling, match_scrutinee_type }
 import emitter_abi   # sret / byval moved out of emitter_core
 import emitter_types   # type inference moved out of emitter_core
 import emitter_ir
+import emitter_linkage { emit_weak_comdat, emit_weak_comdat_start }
 import diag   # diag_error_at, fn_display_name
 import lexer
 import interp_text   # placeholders' text rules and Sema's parse of them
@@ -1737,24 +1738,41 @@ fn emit_line_flush_helper(s: @&EmitterState)
 # Where a print's bytes leave: @__ritz_print_write(fd, data, len) writes all
 # `len` bytes, retrying a short write.  Returns `len`, the write's -errno, or
 # -EIO when a write made no progress (ritzlib's fd_sink, ritzlib.fmt.line's
-# write_out).
+# write_out).  In a hosted program stdout's go to ritzlib.sys's buffer, which
+# answers the same way, and what it holds is written before stderr's.
 fn emit_print_write_helper(s: @&EmitterState)
-    let write: StrView = syscall_write_asm()
-    let write_nr: i64 = s.hosted_write_nr()
+    let hosted: bool = not s.ir.platform_stop.freestanding
     format_into(s, "define internal i64 @__ritz_print_write(i64 %fd, ptr %data, i64 %len)")
     s.emit_no_red_zone_attr()
     format_into(s, " {{\n")
     format_into(s, "entry:\n")
+    if hosted
+        s.ir.stdout_hooks.write = true
+        format_into(s, "  %out = icmp eq i64 %fd, 1\n")
+        format_into(s, "  br i1 %out, label %buffered, label %direct\n")
+        format_into(s, "buffered:\n")
+        format_into(s, "  %held = call i64 @ritz_platform_stdout_write(ptr %data, i64 %len)\n")
+        format_into(s, "  ret i64 %held\n")
+        format_into(s, "direct:\n")
+        s.emit_stdout_release()
+    let before: StrView = if hosted then "direct" else "entry"
     format_into(s, "  br label %loop\n")
+    emit_write_loop(s, "%fd", before)
+
+# The rest of a helper whose block `before` has just branched to `loop`: write
+# all `%len` bytes at `%data` to `fd`, and return as @__ritz_print_write does.
+fn emit_write_loop(s: @&EmitterState, fd: StrView, before: StrView)
+    let write: StrView = syscall_write_asm()
+    let write_nr: i64 = s.hosted_write_nr()
     format_into(s, "loop:\n")
-    format_into(s, "  %done = phi i64 [ 0, %entry ], [ %next, %advance ]\n")
+    format_into(s, "  %done = phi i64 [ 0, %{before} ], [ %next, %advance ]\n")
     format_into(s, "  %more = icmp slt i64 %done, %len\n")
     format_into(s, "  br i1 %more, label %write, label %written\n")
     format_into(s, "write:\n")
     format_into(s, "  %at = getelementptr i8, ptr %data, i64 %done\n")
     format_into(s, "  %left = sub i64 %len, %done\n")
     format_into(s, "  %pi = ptrtoint ptr %at to i64\n")
-    format_into(s, "  %n = {write}(i64 {write_nr}, i64 %fd, i64 %pi, i64 %left)\n")
+    format_into(s, "  %n = {write}(i64 {write_nr}, i64 {fd}, i64 %pi, i64 %left)\n")
     format_into(s, "  %neg = icmp slt i64 %n, 0\n")
     format_into(s, "  br i1 %neg, label %failed, label %wrote\n")
     format_into(s, "wrote:\n")
@@ -1770,6 +1788,30 @@ fn emit_print_write_helper(s: @&EmitterState)
     format_into(s, "eio:\n")
     format_into(s, "  ret i64 -5\n")
     format_into(s, "}}\n\n")
+
+# Whether this .ll already defines or declares `name`.
+pub fn module_names(s: @&EmitterState, name: StrView) -> bool
+    if object_defines(s.sym.mono.pctx, s.sym.module, name)
+        return true
+    namelist_find(@s.ir.externs, name).is_some()
+
+# Weak copies of the stdout hooks the helpers above called, for a program
+# without ritzlib.sys: a print is written at once, and nothing is ever held.
+pub fn emit_stdout_hooks(s: @&EmitterState)
+    if s.ir.stdout_hooks.release and not module_names(s, "ritz_platform_stdout_release")
+        emit_weak_comdat_start(s, "ritz_platform_stdout_release")
+        format_into(s, "define weak void @ritz_platform_stdout_release()")
+        s.emit_no_red_zone_attr()
+        emit_weak_comdat(s)
+        format_into(s, " {{\nentry:\n  ret void\n}}\n")
+    if not s.ir.stdout_hooks.write or module_names(s, "ritz_platform_stdout_write")
+        return
+    emit_weak_comdat_start(s, "ritz_platform_stdout_write")
+    format_into(s, "define weak i64 @ritz_platform_stdout_write(ptr %data, i64 %len)")
+    s.emit_no_red_zone_attr()
+    emit_weak_comdat(s)
+    format_into(s, " {{\nentry:\n  br label %loop\n")
+    emit_write_loop(s, "1", "entry")
 
 # The implicit print Writer's sink: append through @__ritz_fmt_line_push,
 # so a Display method writes into the print's line buffer, not the fd.  A
@@ -2327,6 +2369,7 @@ pub fn emit_match_trap_helper(s: @&EmitterState)
     let write_nr: i64 = s.hosted_write_nr()
     let exit_nr: i64 = s.hosted_exit_nr()
     format_into(s, "  %bi = ptrtoint ptr %buf to i64\n")
+    s.emit_stdout_release()
     format_into(s, "  %w = {write}(i64 {write_nr}, i64 2, i64 %bi, i64 %len)\n")
     format_into(s, "  %x = {exit}(i64 {exit_nr}, i64 1)\n")
     format_into(s, "  unreachable\n")

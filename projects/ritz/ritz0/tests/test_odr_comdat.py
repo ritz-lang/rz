@@ -23,6 +23,7 @@ groups would match by name across unrelated modules (see the last test).
         v
 
 Each of a.o and b.o defines `ident$i64`; the UEFI link must accept both.
+(The real pair below also prints and checks an addition.)
 """
 
 import os
@@ -55,15 +56,17 @@ pub fn ident<T>(v: T) -> T
 A = """\
 import g
 
-pub fn a_val() -> i64
-    ident<i64>(20)
+pub fn a_val(n: i64) -> i64
+    print("a\\n")
+    ident<i64>(n + 20)
 """
 
 B = """\
 import g
 
-pub fn b_val() -> i64
-    ident<i64>(22)
+pub fn b_val(n: i64) -> i64
+    print("b\\n")
+    ident<i64>(n + 22)
 """
 
 MAIN = """\
@@ -71,7 +74,7 @@ import a
 import b
 
 pub fn efi_main(image: u64, table: *u8) -> u64
-    (a_val() + b_val()) as u64
+    (a_val(0) + b_val(0)) as u64
 """
 
 
@@ -92,14 +95,16 @@ def _build_uefi(pkg: Path, compiler: str) -> subprocess.CompletedProcess:
         cwd=pkg, env=env, capture_output=True, text=True, timeout=600, check=False)
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_a_monomorph_in_two_objects_links_for_uefi(tmp_path, compiler):
+def test_a_monomorph_in_two_objects_links_for_uefi(tmp_path):
+    """So do the weak stdout hooks each object's print and overflow check
+    bring (ritz_platform_stdout_write, ritz_platform_stdout_release)."""
     if find_llvm_tool("lld-link") is None:
         pytest.skip("lld-link not installed (the build reports it as a setup miss)")
-    proc = _build_uefi(tmp_path / "pkg", compiler)
-    out = proc.stdout + proc.stderr
-    assert "duplicate symbol" not in out, out[-3000:]
-    assert proc.returncode == 0, out[-3000:]
+    for compiler in COMPILERS:
+        proc = _build_uefi(tmp_path / compiler, compiler)
+        out = f"{compiler}: {(proc.stdout + proc.stderr)[-3000:]}"
+        assert "duplicate symbol" not in out, out
+        assert proc.returncode == 0, out
 
 
 def _emit_ir(compiler: str, src: Path, out: Path) -> str:
@@ -120,8 +125,7 @@ _ODR_DEFINE = re.compile(
 _ODR_GLOBAL = re.compile(r'^@("[^"]+"|[-\w.$]+) = (?:linkonce_odr|weak_odr) ([^\n]*)$', re.MULTILINE)
 
 
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_every_odr_definition_has_its_comdat(tmp_path, compiler):
+def test_every_odr_definition_has_its_comdat(tmp_path):
     """ritzlib.string instantiates Vec<u8>: its object carries its own copies,
     ritz0's internal and ritz1's one-definition.  Every ODR function is in its
     comdat.
@@ -133,6 +137,11 @@ def test_every_odr_definition_has_its_comdat(tmp_path, compiler):
     became 0 -- every capture test SIGSEGVd).  Since AGAST #5027 a global
     is not ODR at all: external or internal, in its own module only.
     """
+    for compiler in COMPILERS:
+        _check_comdats(tmp_path, compiler)
+
+
+def _check_comdats(tmp_path, compiler):
     ir = _emit_ir(compiler, RITZ_ROOT / "ritzlib" / "string.ritz", tmp_path / "string.ll")
     comdats = set(re.findall(r'^\$("[^"]+"|[-\w.$]+) = comdat any$', ir, re.MULTILINE))
     defines = _ODR_DEFINE.findall(ir)

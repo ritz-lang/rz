@@ -1,0 +1,170 @@
+# stdout_buffer_test: printed text on Harland is held, and written before
+# anything that would lose, reorder or delay it (ritzlib.sys, "Standard
+# output's buffer").
+#
+# It starts itself with a case's name as argument, stdout and stderr on one
+# pipe, and compares what came down the pipe. A case that ends in `die` reads
+# address 0: the kernel ends the process there, so only what had been written
+# by then arrives.
+
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Pipe, fd_stdout, pipe }
+import ritzlib.gvec
+import ritzlib.io { stdout_flush, stdout_line_buffered, stdout_raw }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { sys_exit, sys_poll }
+import ritzlib.time { duration_ms, sleep }
+
+const SELF: StrView = "/test/stdout_buffer_test"
+const MANY: i64 = 10000
+
+struct Case
+    name: StrView
+    want: StrView           # stdout and stderr, in the order they arrived
+    status: Option<i32>     # the exit status; None where the kernel ends it
+
+fn die()
+    let nowhere: *i64 = null
+    volatile_store(nowhere, 1)
+
+fn say_from_a_child() -> Result<i32, Errno>
+    let argv: []StrView = [SELF, "say"]
+    var cmd: Command = command(SELF, @argv)
+    cmd.stdout_to(@fd_stdout())
+    var child: Child = cmd.spawn()?
+    child.wait()
+
+# The body of case `name`, in the started process: its exit status.
+fn body(name: StrView) -> i32
+    match name
+        "say" => print("child ")
+        "held" =>
+            print("lost\n")
+            die()
+        "line" =>
+            stdout_line_buffered()
+            print("a log line\n")
+            print("part")
+            die()
+        "raw" =>
+            stdout_raw()
+            print("a")
+            print("b")
+            die()
+        "flush" =>
+            print("flushed")
+            let _ = stdout_flush()
+            die()
+        "sleep" =>
+            print("slept")
+            sleep(duration_ms(1))
+            die()
+        "poll" =>
+            print("polled")
+            sys_poll(null, 0, 0)
+            die()
+        "return" => print("returned\n")
+        "exit" =>
+            print("exited\n")
+            sys_exit(3)
+        "stop" =>
+            print("before ")
+            unreachable("stopped")
+        "stderr" =>
+            print("1")
+            eprint("2")
+            print("3")
+            let _ = fd_stdout().write_all("4".as_bytes())
+            print("5")
+        "spawn" =>
+            print("parent ")
+            match say_from_a_child()
+                Ok(_) => print("parent again")
+                Err(e) => print("spawn failed: {e.code()}")
+        "many" =>
+            for i in 0..MANY
+                print("line {i}\n")
+        _ => return 99
+    0
+
+struct Ran
+    out: String
+    status: i32
+
+fn run(name: StrView) -> Result<Ran, Errno>
+    var p: Pipe = pipe()?
+    let argv: []StrView = [SELF, name]
+    var cmd: Command = command(SELF, @argv)
+    cmd.stdout_to(@p.write)
+    cmd.stderr_to(@p.write)
+    var child: Child = cmd.spawn()?
+    p.write.close()?
+    var out: String = string_new()
+    p.read.read_to_end(@&out)?
+    p.read.close()?
+    let status: i32 = child.wait()?
+    Ok(Ran { out: out, status: status })
+
+fn passes(c: @Case) -> bool
+    let ran: Ran = match run(c.name)
+        Ok(r) => r
+        Err(e) =>
+            print("[stdout_buffer_test] FAIL {c.name}: could not run: {e.code()}\n")
+            return false
+    let ended: bool = match c.status
+        Some(want) => ran.status == want
+        None => ran.status != 0
+    if ended and ran.out.as_view().eq(c.want)
+        return true
+    print("[stdout_buffer_test] FAIL {c.name}: status {ran.status}, got `{ran.out.as_view()}`\n")
+    false
+
+# Every line of the long case arrived, whole and in order.
+fn many_arrive() -> bool
+    let ran: Ran = match run("many")
+        Ok(r) => r
+        Err(_) => return false
+    var want: String = string_new()
+    for i in 0..MANY
+        format_into(@&want, "line {i}\n")
+    ran.status == 0 and ran.out.as_view().eq(want.as_view())
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len > 1
+        return body(args[1])
+    let cases: [Case] = [
+        Case { name: "held", want: "", status: None },
+        Case { name: "line", want: "a log line\n", status: None },
+        Case { name: "raw", want: "ab", status: None },
+        Case { name: "flush", want: "flushed", status: None },
+        Case { name: "sleep", want: "slept", status: None },
+        Case { name: "poll", want: "polled", status: None },
+        Case { name: "return", want: "returned\n", status: Some(0) },
+        Case { name: "exit", want: "exited\n", status: Some(3) },
+        Case { name: "stderr", want: "12345", status: Some(0) },
+        Case { name: "spawn", want: "parent child parent again", status: Some(0) },
+    ]
+    var failed: i32 = 0
+    for i in 0..cases.len
+        if not passes(@cases[i])
+            failed += 1
+    match run("stop")
+        Ok(ran) =>
+            let text: StrView = ran.out.as_view()
+            if ran.status != 1 or not text.starts_with("before stdout_buffer_test.ritz:") or
+                not text.ends_with("unreachable: stopped\n")
+                print("[stdout_buffer_test] FAIL stop: status {ran.status}, got `{text}`\n")
+                failed += 1
+        Err(_) =>
+            failed += 1
+    if not many_arrive()
+        print("[stdout_buffer_test] FAIL many: {MANY} lines did not arrive whole\n")
+        failed += 1
+    if failed != 0
+        return 1
+    print("[stdout_buffer_test] PASS\n")
+    0

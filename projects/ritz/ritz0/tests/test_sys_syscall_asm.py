@@ -7,7 +7,7 @@ body for each into every module that named one (and `cpuid_raw` likewise).
 Now ritzlib.sys has the only bodies, and -O2 must make them what the shims
 were: one `asm sideeffect "syscall"` with the number in rax, the arguments in
 rdi, rsi, rdx, r10, r8, r9, the result in rax and rcx, r11 and memory
-clobbered. A wrapper in the module that calls one (`sys_write`) inlines it:
+clobbered. A wrapper in the module that calls one (`sys_openat`) inlines it:
 the bare `syscall`, no call left.
 """
 
@@ -100,6 +100,6 @@ def test_syscall_wrappers_are_the_bare_instruction_at_o2(request, tmp_path, comp
             assert clobber in parts, f"syscall{n} lacks {clobber}: {constraints}"
         assert "call " not in body.replace("call i64 asm", ""), f"syscall{n}:\n{body}"
     # A wrapper beside them inlines its syscall: the bare instruction.
-    body = _body(ir_text, "sys_write")
+    body = _body(ir_text, "sys_openat")
     assert [t for t, _ in _asm_calls(body)] == ["syscall"], body
     assert not re.search(r'call [^\n]*@"?syscall\d', body), body

@@ -38,9 +38,18 @@ entry:
     shlq $$3, %rax
     leaq 8(%rsp,%rax), %rdx
     movq %rdx, __ritz_envp(%rip)
+    movq %rdi, %rbx
+    movq %rsi, %r12
+    movq %rdx, %r13
     andq $$-16, %rsp
+    call ritz_platform_stdout_open
+    movq %rbx, %rdi
+    movq %r12, %rsi
+    movq %r13, %rdx
     call main
-    movq %rax, %rdi
+    movl %eax, %edi
+    call ritz_platform_stdout_finish
+    movl %eax, %edi
     movq $$60, %rax
     syscall
   ", "~{rax},~{rdi},~{rsi},~{rdx},~{rsp},~{rcx},~{r11},~{memory}"()
@@ -87,4 +96,18 @@ entry:
   %d = ptrtoint i8* %dest to i64
   %r = call i64 asm sideeffect "syscall", "={rax},{rax},{rdi},{rsi},{rdx},~{rcx},~{r11},~{memory}"(i64 318, i64 %d, i64 %len, i64 0)
   ret i64 %r
+}
+
+; Printed text (ritzlib.sys, "Standard output's buffer"): `_start` opens the
+; buffer before main and writes it out after, taking the exit status from it.
+; These weak copies stand in a program without ritzlib.sys, whose prints are
+; written at once.
+define weak void @ritz_platform_stdout_open() {
+entry:
+  ret void
+}
+
+define weak i32 @ritz_platform_stdout_finish(i32 %status) {
+entry:
+  ret i32 %status
 }

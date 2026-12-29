@@ -18,7 +18,8 @@ ORACLE
 
 The program's stdout and stderr are one SOCK_SEQPACKET socket: each write(2)
 arrives as one message, so the list of messages is both the count and the
-order across the two fds.
+order across the two fds. The programs call `stdout_raw()` first, so that a
+write is a print's own and not the stdout buffer's (test_stdout_buffer).
 """
 
 import resource
@@ -98,6 +99,7 @@ fn grow(s: @&String) -> i64
     s.len()
 
 pub fn main() -> i32
+    stdout_raw()
     let a: i64 = 7
     let p: Point = Point { x: 3, y: 4 }
     let pair: Pair = Pair { a: 1, b: true }
@@ -173,6 +175,7 @@ EXPECTED = [
 # before it is over the buffer.
 ENDS_PROGRAM = """\
 import ritzlib.fmt
+import ritzlib.io
 import ritzlib.strview
 import ritzlib.sys
 
@@ -184,6 +187,7 @@ fn ends(how: StrView) -> i64
     unreachable("ended")
 
 pub fn main(args: Span<StrView>) -> i32
+    stdout_raw()
     let how: StrView = args[1]
     print("before\\n")
     if args.len > 2
@@ -197,6 +201,7 @@ pub fn main(args: Span<StrView>) -> i32
 SHORT_PROGRAM = """\
 import ritzlib.errno
 import ritzlib.fmt
+import ritzlib.io
 import ritzlib.sys
 
 fn code_of(r: Result<(), Errno>) -> i32
@@ -205,6 +210,7 @@ fn code_of(r: Result<(), Errno>) -> i32
         Err(e) => e.code()
 
 pub fn main(args: Span<StrView>) -> i32
+    stdout_raw()
     let text: StrView = "@TEXT@"
     if args.len > 1
         return code_of(print("{text}{text}"))
