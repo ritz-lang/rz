@@ -1,0 +1,61 @@
+# heap_return: when the heap's freed pages go back, and how a CPU waits
+# for that (docs/SMP_SCALE.md §4.1).
+#
+# Pages freed on any CPU wait to go back until the BSP's drain, which sends
+# the one TLB shootdown that lets their frames be reused. A CPU asks for a
+# drain by posting one request to the BSP; at most one is asked at a time,
+# machine-wide, so the request costs one mailbox credit.
+#
+# Drains are numbered from 1. `started` is the number of the last drain to
+# begin; `emptied` the number of the last drain that returned everything
+# queued when it began. A drain that stops at its cap empties nothing and
+# asks again, so the next one carries on. A waiter takes `started` as its
+# ticket after its pages are queued: any drain numbered past the ticket
+# began after those pages were queued, so one of those that empties returns
+# them. No reply is sent, so a waiter that found a request already asked
+# loses nothing: it watches the counters, not a message.
+#
+# Order. Queue, then ticket, then ask: the drain's begin (asked cleared,
+# then started bumped) comes before it reads the queue. All are seq_cst.
+#
+#   waiter                              BSP drain n
+#   queue its pages                     begin: asked = 0; started = n
+#   t = started                         read the queue, return up to the cap
+#   if ask(): post the request          end: emptied = n if nothing was left
+#   wait until emptied > t                   else ask() and post again
+
+pub struct ReturnSeq
+    started: u64                # atomic: the last drain begun
+    emptied: u64                # atomic: the last drain that left nothing
+    asked: u32                  # atomic: 1 while a request is posted or kept
+
+impl ReturnSeq
+    # No drain yet, none asked.
+    pub fn new() -> ReturnSeq
+        ReturnSeq { started: 0, emptied: 0, asked: 0 }
+
+    # The ticket of a waiter whose pages are queued: a drain numbered past
+    # it began after them.
+    pub fn ticket(self: @ReturnSeq) -> u64
+        atomic_load(@self.started)
+
+    # Claim the one request: true when the caller must post it, false when
+    # one is already posted or kept.
+    pub fn ask(self: @&ReturnSeq) -> bool
+        atomic_cmpxchg(@self.asked, 0, 1) == 0
+
+    # The BSP, as it runs a request: let the next one be asked, then number
+    # this drain. Its number.
+    pub fn begin(self: @&ReturnSeq) -> u64
+        atomic_store(@self.asked, 0)
+        atomic_fetch_add(@self.started, 1) + 1
+
+    # Drain `n` is over, having returned everything queued when it began,
+    # or not (it stopped at its cap: the caller asks again).
+    pub fn end(self: @&ReturnSeq, n: u64, emptied: bool)
+        if emptied
+            atomic_store(@self.emptied, n)
+
+    # Whether a drain begun after `ticket` has returned everything.
+    pub fn covers(self: @ReturnSeq, ticket: u64) -> bool
+        atomic_load(@self.emptied) > ticket
