@@ -3988,13 +3988,17 @@ def test_one_package_test_sweep_in_the_gate():
     """AGAST #6104: every package's tests run once per gate, under ritz1, in
     test-all, which every gate runs (run-gate.sh's COMPILER_JOBS).  A second
     `rz test --all` would test the same packages with the same compiler.
-    A sweep narrowed by `--only` names another compiler (AGAST #7246)."""
+    A sweep narrowed by `--only` names another compiler (AGAST #7246),
+    except the gate's own sweep, which a gate narrows to the packages its
+    diff reaches (RZ_GATE_PACKAGES, AGAST #7359)."""
+    gate_scoped = f'--only "${ci_local.PACKAGES_ENV}"'
     sweeps = [s for s in ci_local.load_steps()
               if re.search(r"(^|\s)\./rz test --all\b", s.run)]
-    whole = [(s.job, s.name) for s in sweeps if "--only" not in s.run]
-    assert whole == [("test-all", "Test workspace")], whole
+    whole = [(s.job, s.name) for s in sweeps
+             if "--only" not in s.run.replace(gate_scoped, "")]
+    assert whole == [("test-all", ci_local.SWEEP_STEP)], whole
     for s in sweeps:
-        if "--only" in s.run:
+        if "--only" in s.run.replace(gate_scoped, ""):
             assert "--compiler ritz0" in s.run, (s.job, s.name)
     assert "selfhosted-test" not in ci_local.BOOTSTRAP_JOBS
 

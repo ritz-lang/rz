@@ -30,6 +30,8 @@ from pathlib import Path
 
 import pytest
 
+from case_table import assert_rows
+
 pytestmark = pytest.mark.integration  # every test starts a process
 
 HERE = Path(__file__).resolve().parent
@@ -507,9 +509,8 @@ def test_room_unit_child_sees_the_rooms_tmp_and_can_unshare_users(tmp_path: Path
     assert "USERNS_OK" in r.stdout
 
 
-@pytest.mark.parametrize(
-    "args",
-    [
+# Each would let a room command leave the room's unit, or is ambiguous.
+LEAVE_THE_ROOM = [
         ["--slice=user.slice", "--", "make"],
         ["--slice", "app.slice", "--", "make"],
         ["-p", "Slice=app.slice", "--", "make"],
@@ -530,12 +531,16 @@ def test_room_unit_child_sees_the_rooms_tmp_and_can_unshare_users(tmp_path: Path
         ["--property=StandardOutput=truncate:/tmp/x", "--", "true"],
         ["make"],  # no `--`: options and command must be unambiguous
         ["--"],  # no command
-    ],
-)
-def test_room_unit_refuses_anything_that_could_leave_the_room(tmp_path, args):
-    r = _unit(tmp_path, *args)
-    assert r.returncode == 2, (args, r.stdout, r.stderr)
-    assert r.stdout == ""
+]
+
+
+def test_room_unit_refuses_anything_that_could_leave_the_room(tmp_path):
+    def check(args):
+        r = _unit(tmp_path, *args)
+        assert r.returncode == 2, (args, r.stdout, r.stderr)
+        assert r.stdout == ""
+
+    assert_rows(check, [(" ".join(a) or "(none)", (a,)) for a in LEAVE_THE_ROOM])
 
 
 def test_room_unit_refuses_outside_a_room_unit(tmp_path: Path):

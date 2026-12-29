@@ -52,6 +52,7 @@ step; an unmarked new step joins it. The spec tier never gates a train. So:
 | `builder-watch` (when `builder-fleet` said Woodpecker, polls `ci.fucken.ninja` until this commit's pipeline starts; still pending 10 min after creation, the hosted `builder-packages` / `builder-matrix` run, their log saying why) | no (#4846: HTTP polling of `ci.fucken.ninja`, as `builder-fleet`) | yes |
 | `builder-packages` (computes the builder-matrix package list) | no (#4825: needs no toolchain, but is read by `builder-matrix`, which does need network) | yes |
 | `builder-image` (builds and tests the builder image of the commit, `projects/builder/test.sh`, for `builder-matrix`; for a push to main, publishes it as `ghcr.io/ritz-lang/rz-builder:<commit>`, the image of every `.woodpecker/builder.yml` step, #4846) | no (#4847: Docker and apt's network; smoke-plan.sh's `builder` target runs the same test.sh before a merge that touches `projects/builder`) | yes |
+| `full-run-report` (on the daily scheduled full run, files its red verdict as an AGAST task, deduplicated by the red jobs: `.github/scripts/report_full_run.py`, secret `AGAST_TOKEN`) | no (#7359: it reports a run on `main`, which only the schedule makes) | yes, when the scheduled run is red |
 | `release-seed` (on a `ritz1-v*` tag, attaches the commit's `toolchain-<key>` tarball to its GitHub release, so `SEED=<release>` can fetch it after the Actions cache evicts it; `projects/ritz/docs/RELEASE.md`) | no (#5074: a release upload, which only a tag does) | yes, on a `ritz1-v*` tag |
 | `builder-matrix` (one run per package in `builder-image`'s image, the checkout mounted as its workspace; buddhafinger is #4826's first opt-in; hosted only when `builder-fleet` finds Woodpecker down or `builder-watch` sees it not start the commit, else `.woodpecker/builder.yml` runs the same list on huburght, #4846) | no (#4825, #4826, #4847: runs Docker, which the room gate's sandbox doesn't give it) | yes, on a push to main |
 | `deckard-monorepo` (`projects/deckard/tools/monorepo_clone_check.sh`: deckard and git clone a localhost mirror of the commit; fsck, tree, index, refs and modes must match; both clones' time and peak RSS in the summary) | no (#6630, Aaron 2026-12-18: the monorepo clone is minutes, so it runs beside `builder-matrix`, not on every train) | yes, on a push to main |
@@ -96,6 +97,27 @@ that passed beside it are. In a sharded gate each shard records its own
 steps, and the shard that records last proves the key for planning. ritz0's OS image and its boot run only when
 ritz0's own sources moved. smoke-plan.sh and train.sh treat a proven key
 as no language change. `RZ_GATE_COMPILER=1` runs everything.
+
+**What a path gates** (#7359, `tools/gate_scope.py`, one rule with a
+table test). A train or spec gate with a base sweeps only the packages its
+diff reaches and the packages that read them (`rz test --all --only`,
+`RZ_GATE_PACKAGES`): a package's own files, a known-failures entry's
+`build`/`parity` package, a gate tool's naming packages; `.claude/`, docs
+and the compiler's docs reach none; the compiler, ritzlib, the build
+system, rz, `.github/`, the root and anything unknown reach every package.
+The compiler jobs (compiler-suites, selfhosted-build) run only for a
+change that reaches the compiler, ritzlib, the build system or a gate tool;
+a closure that moved only in the compiler's test corpora (ritz0's tests,
+ritz1's tests, examples: `TEST_READERS`) runs the suites that read them,
+in compiler-suites alone, and razm's corpus runs razm's sweep. The boots
+keep their own read set (`ritz0_scope.BOOTS`). A release gate,
+`--compiler-gate run` and `RZ_GATE_COMPILER=1` in run-gate.sh's
+environment run everything: a train's full tier by hand is
+`RZ_GATE_COMPILER=1 train.sh gate` on the train host (a remote
+`gate --next <host>` does not carry it). A miss lands on `main`, where
+main.yml's daily `schedule:` run (every package, every compiler step)
+catches it and `full-run-report` files the red run as an AGAST task
+(`.github/scripts/report_full_run.py`, deduplicated by its red jobs).
 
 **A budget-only gate verdict is terminal, and `rz` accepts that REAP.** A gate
 can end `EXIT=2` with the only failing step `[compiler-suites] ritz0 unit tests`, the

@@ -92,6 +92,8 @@ LOCAL_MODULES = {
     "python_deps",
     "ritz0_scope",  # tools/ritz0_scope.py, the gate's diff scope
     "compiler_scope",  # tools/compiler_scope.py, may a gate skip the bootstrap
+    "gate_scope",  # tools/gate_scope.py, what a path gates
+    "report_full_run",  # .github/scripts/report_full_run.py, a red scheduled run's task
     "ritz1_arch",
     "ritz1_ratchet",  # tools/ritz1_ratchet.py, the M1.3 thresholds
     "ritzlib_layers",

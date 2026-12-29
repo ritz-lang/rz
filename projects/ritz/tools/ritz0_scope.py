@@ -360,9 +360,14 @@ BOOT_READS = ("projects/ritz/ritzlib/", "projects/ritz/ritz0/",
               # The tier1 boot sources this for its QEMU monitor socket dir;
               # the only projects/ritz/tools/ file a boot step reads.
               "projects/ritz/tools/sock_dir.sh")
+# The compilers' own test corpora: their suites read them, no build of a
+# booted binary does (tools/gate_scope.py TEST_READERS).
+BOOT_EXCLUDES = ("projects/ritz/ritz0/tests/*", "projects/ritz/ritz0/test/*",
+                 "projects/ritz/ritz1/test/*")
 BOOTS = Step(
     "the harland boots",
     reads=BOOT_READS,
+    excludes=BOOT_EXCLUDES,
     label="boot step",
     packages=BOOT_SEED,
     lists_packages=False,

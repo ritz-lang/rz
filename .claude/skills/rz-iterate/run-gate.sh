@@ -456,8 +456,8 @@ fi
 # differentials when ritz1's build closure at HEAD hashes the same as at the
 # base (tools/compiler_closure.py, the rule smoke-plan.sh and train.sh's
 # planning share).  RZ_GATE_COMPILER=1 is the full compiler gate whatever the
-# diff (a bug hunt, a language-standard change): the toolchain jobs and every
-# compiler step.  RZ_GATE_COMPILER=0, or unset, is ci-local's
+# diff (a bug hunt, a language-standard change): the toolchain jobs, every
+# compiler step and every package's sweep (tools/gate_scope.py).  RZ_GATE_COMPILER=0, or unset, is ci-local's
 # default, auto (COMPILER_GATE_DEFAULT).  Every gate passes --ledger
 # (tools/compiler_ledger.py): it records each compiler step
 # that passes at its closure key, and auto skips a step already proven at
@@ -564,6 +564,25 @@ elif [[ -z "${RZ_GATE_CMD:-}" && -n "$BASE" \
     fi
 elif [[ "${RZ_GATE_ALWAYS_BOOTSTRAP:-0}" = 1 || "${RZ_GATE_COMPILER:-}" = 1 ]]; then
     COMPILER_SCOPE="forced"
+fi
+# The compiler jobs (compiler-suites, selfhosted-build) run only for a
+# change that reaches the compiler, ritzlib, the build system or the gate's
+# tools: tools/gate_scope.py's rule, which leaves them out of a diff whose
+# only compiler_scope.py hits are the gate's notes (.claude/), docs, or
+# known-failures entries for a boot or the package sweep; and a diff only
+# in the compiler's test corpora runs compiler-suites alone, whose suites
+# read them (exit 3).  The toolchain job still bootstraps (SEED_BASE
+# below): that is compiler_scope's call.  Any doubt, and a release gate,
+# keeps them.
+COMPILER_JOBS_NOTE=""
+if [[ "$COMPILER_SCOPE" == changed && "$TIER" != release \
+        && -f "$WT/projects/ritz/tools/gate_scope.py" ]]; then
+    jobs_rc=0
+    COMPILER_JOBS_NOTE="$(cd "$WT" && python3 projects/ritz/tools/gate_scope.py --compiler-jobs "$BASE" 2>&1)" || jobs_rc=$?
+    case "$jobs_rc" in
+        0) TOOLCHAIN_JOBS="$COMPILER_JOBS" ;;
+        3) TOOLCHAIN_JOBS="$COMPILER_JOBS --job compiler-suites" ;;
+    esac
 fi
 SEED_BASE=""
 if [[ "$TOOLCHAIN_FETCH" = 0 && "$COMPILER_SCOPE" != userland && -n "$BASE" ]]; then
@@ -686,6 +705,7 @@ fi
 # classifier's reason lines follow.
 printf 'JOBS=%s\nCOMPILER=%s\nTIER=%s\n' "$TOOLCHAIN_JOBS" "$COMPILER_SCOPE" "$TIER" >> "$LOG"
 [[ -z "$COMPILER_NOTE" ]] || printf '%s\n' "$COMPILER_NOTE" >> "$LOG"
+[[ -z "$COMPILER_JOBS_NOTE" ]] || printf '%s\n' "$COMPILER_JOBS_NOTE" >> "$LOG"
 
 # Source files the room's worktree has and the commit doesn't.
 # The gate can't see them (it runs on a checkout of the SHA), so a gate that

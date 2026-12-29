@@ -148,6 +148,7 @@ def test_a_change_in_the_closure_changes_it(repo):
         d = compiler_closure.decide(r, f"{tip}^")
         assert d.changed, (path, d.lines)
         assert f"  in the closure: {path}" in d.lines, (path, d.lines)
+        assert path in d.moved, (path, d.moved)
 
 
 def test_an_import_that_pulls_a_module_into_ritz1_changes_it(repo):

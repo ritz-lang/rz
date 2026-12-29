@@ -597,6 +597,28 @@ l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
 check 'grep -q -- "--job build-all --job test-all --job tools-tests --job toolchain --job rz-parity$" "$RZ_TEST_ORDER.make"' "a userland gate keeps the userland jobs, the toolchain job and rz-parity"
 check '! grep -q -- "--job selfhosted-build" "$RZ_TEST_ORDER.make"' "and drops the jobs with the compiler suites"
 check '! grep -q "^SEED_BASE=" "$l18"' "and builds no base seed: its ritz1 closure is the base's"
+# A diff compiler_scope keeps the bootstrap for, but whose hits are only the
+# gate's notes, docs or a boot's known failures (gate_scope.py --compiler-jobs
+# succeeds), drops the compiler jobs and still bootstraps from the base.
+printf '#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n' > "$W18/projects/ritz/tools/compiler_scope.py"
+printf '#!/usr/bin/env python3\nimport sys\nprint("compiler jobs: left out: stub")\nsys.exit(0)\n' > "$W18/projects/ritz/tools/gate_scope.py"
+rm -f "$RZ_TEST_ORDER.make"
+l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
+check 'grep -q -- "--job toolchain --job rz-parity$" "$RZ_TEST_ORDER.make" && grep -qx "COMPILER=changed" "$l18"' "gate_scope.py leaves the compiler jobs out of a diff that reaches none of the compiler (#7359)"
+check 'grep -q "^SEED_BASE=" "$l18" && grep -qx "compiler jobs: left out: stub" "$l18"' "and the toolchain still bootstraps; the log says why"
+rm -f "$RZ_TEST_ORDER.make"
+l18="$(RZ_GATE_TIER=release RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
+check 'grep -q -- "--job selfhosted-build --job ritz0-os$" "$RZ_TEST_ORDER.make"' "a release gate keeps them whatever gate_scope.py says"
+printf '#!/usr/bin/env python3\nimport sys\nsys.exit(3)\n' > "$W18/projects/ritz/tools/gate_scope.py"
+rm -f "$RZ_TEST_ORDER.make"
+l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
+check 'grep -q -- "--job rz-parity --job compiler-suites$" "$RZ_TEST_ORDER.make"' "a diff only in the compiler's test corpora runs compiler-suites alone"
+printf '#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n' > "$W18/projects/ritz/tools/gate_scope.py"
+rm -f "$RZ_TEST_ORDER.make"
+l18="$(RZ_GATE_BASE=HEAD gate_hdr "$W18" t18)"
+check 'grep -q -- "--job selfhosted-build$" "$RZ_TEST_ORDER.make"' "and a diff that reaches the compiler keeps them"
+rm -f "$W18/projects/ritz/tools/gate_scope.py"
+printf '#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n' > "$W18/projects/ritz/tools/compiler_scope.py"
 # RZ_GATE_COMPILER: 1 forces the full compiler gate, the toolchain
 # jobs even on a userland diff and every compiler step (--compiler-gate run);
 # 0 asks ci-local to skip the compiler steps on an unchanged ritz1 build

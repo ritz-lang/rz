@@ -135,6 +135,9 @@ class Decision:
     ritz0_key: str | None = None
     # Whether ritz0's own key moved from the base: True on any doubt.
     ritz0_moved: bool = True
+    # The closure's paths that differ from the base, when they are known
+    # (a changed closure keyed at both commits); None on any doubt.
+    moved: list[str] | None = None
 
 
 @dataclass(frozen=True)
@@ -289,7 +292,7 @@ def decide(repo: Path, base: str | None, tip: str = "HEAD",
     moved = sorted(p for p in base_files.keys() | tip_files.keys()
                    if base_files.get(p) != tip_files.get(p))
     return Decision(True, [f"compiler closure changed: {pair}",
-                           *(f"  in the closure: {p}" for p in moved)], **known)
+                           *(f"  in the closure: {p}" for p in moved)], moved=moved, **known)
 
 
 USAGE = ("usage: compiler_closure.py [--repo <dir>] [--tip <rev>] [--proven] <base>"

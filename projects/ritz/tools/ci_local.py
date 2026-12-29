@@ -182,6 +182,19 @@ and train.sh read (`compiler_closure.py --proven`).  ritz0's OS image and
 its boot are keyed by ritz0's own sources (compiler_closure.ritz0_key): a
 ritz1 or ritzlib change does not run them.  `run` reads no ledger.
 
+The package sweep and the test corpora (AGAST #7359, tools/gate_scope.py).
+A train or spec gate with a `--diff-base` and `--compiler-gate auto`
+sweeps only the packages its diff reaches and those that read them: the
+"Test workspace" step gets them as RZ_GATE_PACKAGES (`rz test --all
+--only`), and a diff that reaches none skips the step.  A change that may
+reach every package (the compiler, ritzlib, the build system, rz, the
+workflow, an unknown path) sweeps them all, as do a release gate, `run`
+and no base.  On a changed closure whose every moved path is a compiler
+test corpus (gate_scope.TEST_READERS), the compiler steps that read none
+of them are skipped, each with a `SKIPPED <step>: only the compiler's test
+corpora changed` line; the measured read sets above still keep a step
+they say is reached.
+
 The boots also run as one pool (AGAST #5063): each writes its own KEEP_WORK
 directory under the boot-logs root, and tools/boot_pool.py sizes the width
 from /dev/kvm, the CPU count and the cgroup's memory headroom (width 1
@@ -257,6 +270,7 @@ import boot_costs
 import boot_pool
 import compiler_closure
 import compiler_ledger
+import gate_scope
 import likely_tests
 import qemu_log
 import ritz0_scope
@@ -337,6 +351,14 @@ TIER_ENV = "RZ_GATE_TIER"
 # (touched_packages).  Unset when there is no base, and then the sweep runs
 # every package in full: a spec gate never vouches for code it did not test.
 SPEC_FULL_ENV = "RZ_SPEC_FULL"
+
+# The packages a train or spec gate's sweep runs, comma-separated, as `rz
+# test --all --only` takes them (tools/gate_scope.py): what the diff since
+# --diff-base touched and what reads it.  Unset, the sweep runs every
+# package: no base, a release gate, `--compiler-gate run`, or a change that
+# gates every package.  An empty scope skips the sweep step.
+PACKAGES_ENV = "RZ_GATE_PACKAGES"
+SWEEP_STEP = "Test workspace"
 
 # A step whose `if:` contains this string is release-only: it runs on a tag
 # (or a release dispatch), never on a main push or in the train gate.  The
@@ -596,6 +618,29 @@ def touched_packages(repo: Path, diff_base: str) -> list[str]:
                 out.add(d.relative_to(projects).as_posix())
             d = d.parent
     return sorted(out)
+
+
+def package_scope(diff_base: str | None, tier: str,
+                  mode: str) -> gate_scope.Scope | None:
+    """The package sweep's scope (tools/gate_scope.py), or None when this
+    gate sweeps every package whatever its diff: no base, the release
+    tier, or `--compiler-gate run` (RZ_GATE_COMPILER=1, the full gate by
+    hand)."""
+    if not diff_base or tier == "release" or mode != COMPILER_GATE_DEFAULT:
+        return None
+    return gate_scope.plan(REPO_ROOT, diff_base)
+
+
+def apply_package_scope(steps: list[Step], scope: gate_scope.Scope) -> list[str]:
+    """Hand `scope` to every step as PACKAGES_ENV; return the steps it
+    leaves out (the sweep, when it names no package)."""
+    if scope.packages is None:
+        return []
+    if not scope.packages:
+        return [SWEEP_STEP]
+    for s in steps:
+        s.env[PACKAGES_ENV] = ",".join(scope.packages)
+    return []
 
 
 def _was_package(repo: Path, diff_base: str, d: Path) -> bool:
@@ -1233,6 +1278,11 @@ def scope_compiler_steps(steps: list[Step], gate: compiler_closure.Decision | No
     if gate is None or not by_name:
         return [], []
     out, lines = [], list(gate.lines)
+    # A closure that moved only in the compiler's test corpora needs only
+    # the suites that read them (tools/gate_scope.py TEST_READERS); a
+    # release gate runs every step.
+    readers = gate_scope.compiler_steps_for(gate.moved) \
+        if gate.changed and tier != "release" else None
     for n, step in by_name.items():
         if gate.changed:
             if n in RITZ0_OS_STEPS and not gate.ritz0_moved:
@@ -1243,9 +1293,15 @@ def scope_compiler_steps(steps: list[Step], gate: compiler_closure.Decision | No
             key = gate.ritz0_key if n in RITZ0_OS_STEPS else gate.tip_key
             proof = (ledger.find(key, proof_names(step, tier), tier)
                      if ledger is not None and key else None)
-            if proof is None:
+            if proof is not None:
+                skipped = proof.skip_line(n)
+            elif readers is not None and n not in readers and not reach.get(n):
+                corpora = sorted({gate_scope.test_corpus(p) for p in gate.moved})
+                skipped = (f"SKIPPED {n}: only the compiler's test corpora changed "
+                           f"({', '.join(c + '/' for c in corpora)}), which it does "
+                           f"not read (tools/gate_scope.py)")
+            else:
                 continue
-            skipped = proof.skip_line(n)
         else:
             skipped = f"SKIPPED {n}: the compiler closure is unchanged (tools/compiler_closure.py)"
         why = _outside_input(n, diff_base, reach)
@@ -2433,6 +2489,17 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print("SPEC FULL: (no --diff-base: every package in full)", flush=True)
 
+    # The sweep runs the packages the diff reaches (tools/gate_scope.py).
+    args.package_scoped_out = []
+    sweeps = any(s.name == SWEEP_STEP and s.job in selected for s in steps)
+    scope = package_scope(args.diff_base, args.tier, args.compiler_gate) if sweeps else None
+    if scope is not None:
+        print("\n".join(scope.lines), flush=True)
+        args.package_scoped_out = apply_package_scope(steps, scope)
+        for name in args.package_scoped_out:
+            print(f"SKIPPED {name}: the diff reaches no package (tools/gate_scope.py)",
+                  flush=True)
+
     # one hand-off directory for the run, outside every job's
     # checkout, where the toolchain job packs its build and the jobs that
     # need it seed from (scripts/toolchain-handoff.sh).
@@ -2518,7 +2585,7 @@ def _run_selected(args, steps: list[Step], selected: list[str],
     # change can reach (ritz0 unit tests, the regression harness self-tests,
     # the differential corpus regression; each by its own measured inputs).
     # Only asked when the step would otherwise run; any doubt means run.
-    scoped_out: list[str] = []
+    scoped_out: list[str] = list(getattr(args, "package_scoped_out", []))
     boots_likely = False  # G8: --diff-base says a boot could break
     reach: dict[str, list[str]] = {}
     if args.diff_base:

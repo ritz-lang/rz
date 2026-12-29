@@ -91,6 +91,7 @@ NO_SETUP_JOBS = {
     ("main.yml", "builder-image"),
     ("main.yml", "builder-matrix"),
     ("main.yml", "release-seed"),
+    ("main.yml", "full-run-report"),
 }
 
 
@@ -192,7 +193,8 @@ def test_gate_coverage_is_documented_where_main_yml_points():
     # deckard-monorepo-guest is the same clone on a Harland guest.
     # ritz0-os builds the OS a second time, with ritz0: release tier only,
     # so run-gate.sh adds it only to a release-tier gate.
-    not_gated = {"ritz0-os", "release-seed", "read-set-audit", "gitea-push", "builder-fleet", "builder-watch",
+    # full-run-report files the scheduled run's red verdict, which no gate has.
+    not_gated = {"ritz0-os", "release-seed", "full-run-report", "read-set-audit", "gitea-push", "builder-fleet", "builder-watch",
                  "builder-packages", "builder-image", "builder-matrix",
                  "deckard-monorepo", "deckard-monorepo-guest"}
     for job, row in rows.items():

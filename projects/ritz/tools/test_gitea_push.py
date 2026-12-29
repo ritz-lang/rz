@@ -26,6 +26,11 @@ from pathlib import Path
 import pytest
 import yaml
 
+# The builder jobs run after any push, failed or skipped, but not on the
+# scheduled full run, which built no new commit.
+NOT_ON_SCHEDULE = "${{ !cancelled() && github.event_name != 'schedule' }}"
+
+
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parents[2]
 MAIN_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "main.yml"
@@ -80,7 +85,7 @@ def test_builder_fleet_says_hosted_unless_the_push_happened():
     push starts no Woodpecker run, so GitHub runs the matrix itself."""
     job = _jobs()["builder-fleet"]
     assert job["needs"] == ["gitea-push"]
-    assert job["if"] == "${{ !cancelled() }}"
+    assert job["if"] == NOT_ON_SCHEDULE
     [probe] = [s for s in job["steps"] if s.get("id") == "probe"]
     assert probe["env"] == {"PUSHED": "${{ needs.gitea-push.outputs.pushed }}"}
     run = probe["run"]

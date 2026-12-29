@@ -37,6 +37,11 @@ from pathlib import Path
 import pytest
 import yaml
 
+# The builder jobs run after any push, failed or skipped, but not on the
+# scheduled full run, which built no new commit.
+NOT_ON_SCHEDULE = "${{ !cancelled() && github.event_name != 'schedule' }}"
+
+
 TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
 import builder_matrix
@@ -508,7 +513,7 @@ def test_builder_watch_waits_for_this_commits_pipeline_only_when_routed_to_woodp
     failed): it passes that on at once and says why."""
     job = _main_jobs()["builder-watch"]
     assert job["needs"] == ["builder-fleet"]
-    assert job["if"] == "${{ !cancelled() }}"
+    assert job["if"] == NOT_ON_SCHEDULE
     assert job["outputs"] == {"hosted": "${{ steps.watch.outputs.hosted }}",
                               "why": "${{ steps.watch.outputs.why }}"}
     assert (woodpecker_fleet.FALLBACK_SECONDS // 60 + 2
@@ -549,7 +554,7 @@ def test_builder_image_always_builds_and_hands_over_the_image_only_when_hosted()
     final decision; Woodpecker's first step waits for the image, and the
     watch needs only the pipeline started, not the image."""
     job = _main_jobs()["builder-image"]
-    assert "if" not in job or job["if"] == "${{ !cancelled() }}"
+    assert job["if"] == NOT_ON_SCHEDULE
     assert job["needs"] == ["builder-watch"]
     handover = [s for s in job["steps"]
                 if "rz-builder:ci" in str(s.get("run", "")) or "upload-artifact" in str(s.get("uses", ""))]
