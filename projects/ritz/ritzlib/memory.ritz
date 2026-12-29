@@ -457,10 +457,47 @@ var g_heap_use_hook_installed: bool = false
 pub fn heap_use_hook_set(hook: fn())
     g_heap_use_hook = hook
     g_heap_use_hook_installed = true
+    malloc_divert_update()
 
 # Remove the hook: malloc and free call nothing.
 pub fn heap_use_hook_clear()
     g_heap_use_hook_installed = false
+    malloc_divert_update()
+
+# ============================================================================
+# The global allocator
+# ============================================================================
+# A program whose threads of control share malloc (a kernel's CPUs) makes an
+# Allocator of its own global (Allocator.make_global): every malloc then
+# comes from it, and the bins below are not touched. Its blocks name it as
+# their owner, so free and realloc route them back to it as they do any
+# Allocator's. A block the bins handed out before the install still goes
+# back to the bins, so install before anything allocates: a kernel does it
+# as its heap comes up, while one CPU runs.
+
+var g_global_allocator: *Allocator = null
+# A use hook or a global allocator is installed: one flag, so malloc's fast
+# path tests one thing, as it did for the hook alone.
+var g_malloc_diverted: bool = false
+
+fn malloc_divert_update()
+    g_malloc_diverted = g_heap_use_hook_installed or g_global_allocator != null
+
+# malloc from the global allocator; out of line, off the bins' fast path.
+[[noinline]]
+fn malloc_global(size: i64) -> *u8
+    let a: *Allocator = g_global_allocator
+    let p: *u8 = a.malloc(size)
+    if p == null
+        out_of_memory(size)
+    p
+
+# Stop serving malloc from the global allocator: the bins serve it again.
+# Blocks it handed out still go back to it when freed, so it must stay where
+# it is until they have.
+pub fn global_allocator_clear()
+    g_global_allocator = null
+    malloc_divert_update()
 
 fn heap_use()
     if not g_heap_use_hook_installed
@@ -473,7 +510,12 @@ fn heap_use()
 pub fn malloc(size: i64) -> *u8
     if size <= 0
         return null
-    heap_use()
+    # A program with neither a global allocator nor a use hook pays this one
+    # flag test.
+    if g_malloc_diverted
+        if g_global_allocator != null
+            return malloc_global(size)
+        heap_use()
 
     # The check is inline: alloc_init is a call, and malloc is the hot path.
     if g_alloc.initialized == 0
@@ -633,7 +675,9 @@ pub fn calloc(count: i64, size: i64) -> *u8
         return null
     let total: i64 = count * size
     let ptr: *u8 = malloc(total)
-    if ptr != null and get_size_class(total) >= 0
+    # An Allocator's block, the global allocator's included, may be reused
+    # memory whatever its size.
+    if ptr != null and (get_size_class(total) >= 0 or allocator_of(ptr) != null)
         memzero(ptr, total)
     return ptr
 
@@ -778,6 +822,15 @@ impl PageSource
         return Allocator { ctx: self as *u8, alloc: pages_allocator_alloc, free: pages_allocator_free }
 
 impl Allocator
+    # Serve every malloc (calloc, realloc and `heap e` through it) from
+    # `self`, replacing any global allocator before. `self` must stay where
+    # it is while any block it gave out is live. Install before a second
+    # thread of control can call malloc: the pointer is read without a
+    # fence.
+    pub fn make_global(self: @Allocator)
+        g_global_allocator = self
+        malloc_divert_update()
+
     # size bytes owned by `a`; free/realloc route them back there. A null `a` is
     # the global heap.
     # standard-exempt: null-return: allocation through an Allocator is the raw allocator boundary: null is out-of-memory

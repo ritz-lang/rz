@@ -43,10 +43,11 @@ PINS = {
     "indium": 3,
     "ritz/ritz0": 18,
     "ritz/ritz1": 5,
-    # ritzlib's own tests: test_memory (100) and test_allocator
-    # (15) test the allocator itself; test_string_into_view (6) frees
-    # what the buffer-handing String.into_view under test gives back.
-    "ritz/ritzlib": 121,
+    # ritzlib's own tests: test_memory (100), test_allocator (15) and
+    # test_global_allocator (19) test the allocator itself;
+    # test_string_into_view (6) frees what the buffer-handing
+    # String.into_view under test gives back.
+    "ritz/ritzlib": 140,
 }
 
 

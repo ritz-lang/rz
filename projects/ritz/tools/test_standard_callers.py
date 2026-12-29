@@ -153,6 +153,10 @@ RITZLIB_TEST_PINS = {
     # ritzlib.allocator: allocator_of / heap_alloc / heap_free and the raw
     # blocks they hand out, and Allocator.calloc.
     "test_allocator.ritz": 41,
+    # ritzlib.memory's global allocator: where malloc, free, realloc and
+    # calloc send a block once one is installed, and allocator_of to say
+    # which, each tested directly.
+    "test_global_allocator.ritz": 26,
     # ritzlib.cstr: strlen, streq, strview_from_cstr, cstr_of ... on
     # NUL-terminated input, the C-string boundary.
     "test_cstr.ritz": 19,
