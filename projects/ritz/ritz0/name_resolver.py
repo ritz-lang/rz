@@ -78,7 +78,7 @@ INT_OVERFLOW_PROBES = frozenset({
 # qualify an arm's variant with it (`Result.Err(e) =>`, `Option.None =>`).
 BUILTIN_ENUM_VARIANTS = {
     'Result': (('Ok', 0), ('Err', 1)),
-    'Option': (('Some', 0), ('None', None)),
+    'Option': (('None', None), ('Some', 0)),
 }
 BUILTIN_VARIANTS = frozenset(v for vs in BUILTIN_ENUM_VARIANTS.values() for v, _ in vs)
 BUILTIN_GENERICS = frozenset({*BUILTIN_ENUM_VARIANTS, 'Span'})

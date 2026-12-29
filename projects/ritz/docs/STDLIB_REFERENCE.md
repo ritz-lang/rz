@@ -219,9 +219,12 @@ Represents a value that may or may not be present.
 
 ```ritz
 enum Option<T>
-    Some(T)
     None
+    Some(T)
 ```
+
+`None` is declared first, so zeroed memory (a global with no initialiser,
+or an Option field of one) reads as `None` (LANGUAGE_SPEC §4.3, §10.1).
 
 **Functions**:
 

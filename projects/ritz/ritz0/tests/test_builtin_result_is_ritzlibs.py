@@ -25,9 +25,12 @@ ritz0's synthesized built-in takes its variants from
 name_resolver.BUILTIN_ENUM_VARIANTS, pinned here to ritzlib's declarations,
 so the two cannot drift.
 
-Every tag a compiler builds, tests, unwraps, propagates or drops an Option by
-is the declaration's, built-in or imported.  (The rows ride on the two tests
-above: the ritz0 suite is at its case cap.)
+`Option` declares `None` first, so its zero bytes are `None` (§4.3): a global
+with no initialiser, an Option field of a struct global and of each element
+of an array global start as `None`, across files both ways, on all three
+compilers; and every tag a compiler builds, tests, unwraps, propagates or
+drops an Option by is the declaration's, built-in or imported.  (The rows
+ride on the two tests above: the ritz0 suite is at its case cap.)
 """
 
 import os
@@ -121,6 +124,57 @@ fn main() -> i32
 MAIN_IMPORTS = "import ritzlib.result\nimport ritzlib.option\n" + ALONE
 
 
+# The zeroed globals: a bare Option, a struct field, an array's elements.
+GLOBALS = """\
+pub struct Slot
+    n: i32
+    held: Option<i64>
+
+pub var g_opt: Option<i32>
+pub var g_slot: Slot
+pub var g_slots: [4]Slot
+
+# 0 when every zeroed Option reads as None, else the first that doesn't.
+pub fn zeroed_by_match() -> i32
+    match g_opt
+        Some(_) => return 21
+        None => pass
+    match g_slot.held
+        Some(_) => return 22
+        None => pass
+    for i in 0..4
+        match g_slots[i].held
+            Some(_) => return 23
+            None => pass
+    0
+"""
+
+# ritzlib's methods on the same globals, and a write that makes one `Some`.
+READ_WITH_METHODS = """\
+pub fn zeroed_by_methods() -> i32
+    if g_opt.is_some() or not g_opt.is_none()
+        return 31
+    if g_slot.held.is_some()
+        return 32
+    if g_slots[3].held.unwrap_or(5) != 5
+        return 33
+    g_slot.held = Some(9)
+    if g_slot.held.unwrap_or(0) != 9
+        return 34
+    0
+"""
+
+MAIN_TAIL = """
+fn main() -> i32
+    let a: i32 = zeroed_by_match()
+    if a != 0
+        return a
+    let b: i32 = zeroed_by_methods()
+    if b != 0
+        return b
+    3
+"""
+
 # Each Option operation whose lowering reads or writes a tag, at payload
 # widths that take different paths (i8, u16, f64, a struct, a Drop type).
 SEMANTICS = """\
@@ -191,7 +245,7 @@ fn main() -> i32
     3
 """
 
-# An imported instance's `Some` is its declaration's variant, never its
+# An imported instance's `Some` is variant 1 of its declaration, never its
 # payload selector: the binding keeps its integer type ...
 NARROWED = """\
 import ritzlib.option
@@ -288,6 +342,16 @@ def test_a_value_built_without_the_import_is_the_imported_type(tmp_path, ritz1_b
     noimp, main = _instances(irs["noimp.ritz"]), _instances(irs["main.ritz"])
     assert set(noimp) == set(INSTANCES) and noimp == main, (noimp, main)
     assert _run(compiler, tmp_path, irs) == 11
+    # Zeroed globals of the built-in read by ritzlib's methods, and of
+    # ritzlib's read by a file without the import: None both ways.
+    for way, files in (
+            ("noimp_globals", {"noimp.ritz": GLOBALS, "main.ritz": "import ritzlib.option\nimport noimp\n\n"
+                                                               + READ_WITH_METHODS + MAIN_TAIL}),
+            ("imp_globals", {"withimp.ritz": "import ritzlib.option\n\n" + GLOBALS + "\n" + READ_WITH_METHODS,
+                             "main.ritz": "import withimp\n" + MAIN_TAIL})):
+        work = tmp_path / way
+        work.mkdir()
+        assert _run(compiler, work, _compile(compiler, work, files)) == 3, way
 
 
 @pytest.mark.integration

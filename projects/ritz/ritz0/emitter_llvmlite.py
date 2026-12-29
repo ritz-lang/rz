@@ -3899,7 +3899,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         For Some(42):
             1. Get the enum type (Option_i32)
-            2. Get the tag for Some (0)
+            2. Get Some's tag (its index in the declaration)
             3. Allocate stack space for the enum
             4. Store the tag
             5. Store the payload data
@@ -3907,7 +3907,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         For None:
             1. Get the enum type
-            2. Get the tag for None (1)
+            2. Get None's tag (its index in the declaration)
             3. Create enum value with just the tag
         """
         enum_name = self._bare_variant_enum(variant_name)
