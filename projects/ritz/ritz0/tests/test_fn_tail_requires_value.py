@@ -488,7 +488,13 @@ def test_reaching_the_end_without_a_value_is_rejected(tmp_path, name):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("name", sorted(ACCEPTED))
-def test_a_fn_that_cannot_fall_off_its_end_still_compiles(tmp_path, name):
-    rc, output = _compile(tmp_path, ACCEPTED[name])
-    assert rc == 0, f"{name} must compile:\n{output}"
+def test_a_fn_that_cannot_fall_off_its_end_still_compiles(tmp_path):
+    """Every ACCEPTED row, and every one that fails is named."""
+    refused = []
+    for name, source in ACCEPTED.items():
+        work = tmp_path / name
+        work.mkdir()
+        rc, output = _compile(work, source)
+        if rc != 0:
+            refused.append(f"{name} must compile:\n{output}")
+    assert not refused, "\n\n".join(refused)
