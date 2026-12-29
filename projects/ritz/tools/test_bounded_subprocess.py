@@ -16,6 +16,7 @@ import time
 from pathlib import Path
 
 import pytest
+from case_table import assert_rows
 
 PKG_DIR = Path(__file__).resolve().parents[1]
 REPO = PKG_DIR.parents[1]
@@ -58,11 +59,13 @@ def _unbounded_calls(path: Path) -> list[str]:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("rel", GUARDED + ["../../rz0"])
-def test_no_unbounded_subprocess(rel):
-    found = _unbounded_calls((PKG_DIR / rel).resolve())
-    assert not found, ("subprocess call with no timeout; use bounded_run.run "
-                       "(AGAST #3632):\n  " + "\n  ".join(found))
+def test_no_unbounded_subprocess():
+    def check(rel):
+        found = _unbounded_calls((PKG_DIR / rel).resolve())
+        assert not found, ("subprocess call with no timeout; use bounded_run.run "
+                           "(AGAST #3632):\n  " + "\n  ".join(found))
+
+    assert_rows(check, [(rel, (rel,)) for rel in GUARDED + ["../../rz0"]])
 
 
 @pytest.mark.unit

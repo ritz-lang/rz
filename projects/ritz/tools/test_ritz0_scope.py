@@ -1424,14 +1424,6 @@ def test_trace_fails_when_the_traced_command_fails(narrow, capsys):
 
 
 @needs_strace
-def test_trace_tells_the_step_it_is_traced(narrow):
-    """test-regression-parallel.sh's wall-clock checks skip under the trace:
-    strace -f stretches a declared server's 1 s budget past the 5 s bound."""
-    r, _ = narrow
-    assert _trace_main(r, "sh", "-c", 'test "$RITZ_TRACED" = 1') == 0
-
-
-@needs_strace
 def test_the_traced_command_does_not_hold_the_trace_pipe(narrow, capsys):
     """The command gets no copy of the pipe's write end: a leaked copy in a
     daemon the step leaves running would keep the audit from ever ending."""

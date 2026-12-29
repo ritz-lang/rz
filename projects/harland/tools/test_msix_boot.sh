@@ -209,7 +209,12 @@
 #
 # Usage: tools/test_msix_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
-#        BOOT_TIMEOUT=N seconds for the boot (default 120; TCG: x4)
+#        BOOT_STALL=N   fail a Tier-1 boot whose serial log is idle N seconds
+#                       (default 90; TCG: x4): a stuck guest
+#        BOOT_CAP=N     cap on a Tier-1 boot, however busy its log (default
+#                       600; TCG: x4): a guest that prints and never finishes
+#        BOOT_TIMEOUT=N seconds a shell boot waits for each prompt (default
+#                       120; TCG: x4)
 #        ACCEL=kvm|tcg  the accelerator (default: KVM where it works, else
 #                       TCG; tools/accel.sh)
 #        KEEP_WORK=DIR  copy the serial logs (msix.log, msix-vtd.log,
@@ -257,6 +262,11 @@ done
 . "$SCRIPT_DIR/accel.sh"
 accel_setup
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-120}")
+# A Tier-1 boot is judged by its progress, not its total time: a loaded host
+# runs the guest several times slower, and only silence tells a stuck guest
+# from a slow one.
+STALL=$(accel_timeout "${BOOT_STALL:-90}")
+CAP=$(accel_timeout "${BOOT_CAP:-600}")
 
 # Same packages as test_tier1_boot.sh, from the one list: init's suite
 # spawns them, and harland/system builds /bin/netd, the vtd boot's NIC
@@ -401,29 +411,59 @@ print(*(x.getsockname()[1] for x in s))')
     wire="${ports% *}:${ports#* }"
     python3 -I "$SCRIPT_DIR/net_latency_wire.py" --serial "$serial" --owner netd-busy \
         --listen "${ports#* }" --qemu "${ports% *}" --count "$BUSY_COUNT" --warmup 2 \
-        --interval-ms 100 --ready-timeout "$TIMEOUT" > "$WORK/busy-$name.json" 2>&1 &
+        --interval-ms 100 --ready-timeout "$CAP" > "$WORK/busy-$name.json" 2>&1 &
     wire_pid=$!
     qemu_cmd "$name" "$esp" "$WORK/initramfs.qcow2" "" "$nic" "$wire"
-    timeout "$TIMEOUT" "${qemu[@]}" -serial "file:$serial" >/dev/null 2>&1 &
-    local pid=$!
-    timed_out=1
-    for _ in $(seq 1 "$TIMEOUT"); do
+    # The loop below enforces $CAP; this only backs it up.
+    timeout "$((CAP + 30))" "${qemu[@]}" -serial "file:$serial" >/dev/null 2>&1 &
+    local pid=$! start=$SECONDS last_change=$SECONDS size last_size=-1
+    # How the boot ended, for check: verdict, exited (QEMU stopped first:
+    # the checks report what is missing), stall or cap.
+    boot_end=cap
+    # $SECONDS, not a count of passes: each takes over 1 s on a loaded host.
+    while [ $((SECONDS - start)) -lt "$CAP" ]; do
         sleep 1
-        grep -aqE "ALL TESTS PASSED|TESTS FAILED|KERNEL PANIC" "$serial" && { sleep 1; timed_out=0; break; }
-        kill -0 "$pid" 2>/dev/null || { timed_out=0; break; }
+        grep -aqE "ALL TESTS PASSED|TESTS FAILED|KERNEL PANIC" "$serial" && { sleep 1; boot_end=verdict; break; }
+        kill -0 "$pid" 2>/dev/null || { boot_end=exited; break; }
+        size=$(stat -c %s "$serial")
+        if [ "$size" != "$last_size" ]; then
+            last_size=$size
+            last_change=$SECONDS
+        elif [ $((SECONDS - last_change)) -ge "$STALL" ]; then
+            boot_end=stall
+            break
+        fi
     done
+    boot_secs=$((SECONDS - start))
     kill "$pid" 2>/dev/null
     wait "$pid" 2>/dev/null
-    # 124: `timeout` killed QEMU at TIMEOUT, which can come before the loop
-    # above has counted to it (each pass sleeps 1 s and greps). That QEMU
-    # exited is then no verdict either (such boots read as "did not report"
-    # alone).
-    [ $? -eq 124 ] && timed_out=1
     if [ -n "$wire_pid" ]; then
         kill "$wire_pid" 2>/dev/null
         wait "$wire_pid" 2>/dev/null
     fi
     return 0
+}
+
+# last_words SERIAL: the Tier-1 test running at the end of the serial log
+# SERIAL (init prints "[test] NAME ... ", then its PASS or FAIL result on that
+# line or a later one), and the log's last lines: the job log keeps them once
+# $WORK is gone.
+last_words() {
+    python3 -I - "$1" <<'EOF'
+import re, sys
+text = open(sys.argv[1], errors="replace").read().replace("\r", "")
+starts = list(re.finditer(r"\[test\] (.+?) \.\.\.", text))
+if not starts:
+    where = "no Tier-1 test had started"
+else:
+    last = starts[-1]
+    done = re.search(r"(^|\.\.\. )(PASS|FAIL)( \(|$)", text[last.end() - 3:], re.M)
+    name = last.group(1)
+    where = f"between Tier-1 tests, after {name}" if done else f"running Tier-1 test {name}"
+tail = text.splitlines()[-40:]
+print(f"--- {where}; the last {len(tail)} serial lines:")
+print("\n".join(f"  | {line}" for line in tail))
+EOF
 }
 
 # How many timed echoes the busy-BSP window's wire sends (after 2 warm-up
@@ -1183,7 +1223,14 @@ check() {
     if grep -aq "ALL TESTS PASSED" "$SERIAL"; then
         echo "PASS: init Tier-1 suite: ALL TESTS PASSED"
     else
-        [ "$timed_out" = 1 ] && echo "FAIL: no verdict within ${TIMEOUT}s (BOOT_TIMEOUT)"
+        case "$boot_end" in
+            stall)
+                echo "FAIL: hung: serial output stopped for ${STALL}s (BOOT_STALL), ${boot_secs}s into the boot"
+                last_words "$SERIAL" ;;
+            cap)
+                echo "FAIL: no verdict within ${CAP}s (BOOT_CAP), serial output still growing"
+                last_words "$SERIAL" ;;
+        esac
         echo "FAIL: init's Tier-1 suite did not report ALL TESTS PASSED"
         rc=1
     fi

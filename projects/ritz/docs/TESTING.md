@@ -590,8 +590,6 @@ Rules:
    CI's `read-set-audit` job (main.yml) runs that `--trace` on both steps
    on every push to main (AGAST #4315), so a read the trace finds and the
    read set lacks turns main red; add the path to the step's `reads`.
-   Under `--trace`, `RITZ_TRACED=1`: `test-regression-parallel.sh` skips
-   its wall-clock checks, which strace's overhead breaks.
 
 ### The tools/ suite has its own collected-test cap (AGAST #5629)
 

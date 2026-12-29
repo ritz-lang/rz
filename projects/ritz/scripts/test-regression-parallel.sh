@@ -98,16 +98,6 @@ check() {
         TESTS_FAILED=$((TESTS_FAILED + 1))
     fi
 }
-# A wall-clock bound: skipped under ritz0_scope.py --trace (RITZ_TRACED=1),
-# where strace -f stretches every fork and exec; the trace
-# audits what the step reads, and an untraced gate run still checks these.
-check_timing() {
-    if [[ "${RITZ_TRACED:-}" == 1 ]]; then
-        echo "  skip $1 (wall clock, under strace)"
-        return 0
-    fi
-    check "$@"
-}
 eq() { [[ "$1" == "$2" ]] || { echo "       want: $2"; echo "       got:  $1"; return 1; }; }
 has() { grep -qF -- "$2" "$1"; }
 hasnt() { ! grep -qF -- "$2" "$1"; }
@@ -277,19 +267,26 @@ check "a never-exiting server is reported as killed, as expected" \
 check "so is an infinite generator" \
     has "$SCRATCH/s1.out" "a09_yes (ran until killed, as expected)"
 check "no 'File size limit exceeded' noise" hasnt "$SCRATCH/s1.raw" "File size limit exceeded"
+# Proven by which budget ended the server, not wall time: a loaded host
+# stretches any wall-clock bound.  The server exits on its own after 60 s and
+# the full run budget is 120 s, so "killed" means the short budget ended it.
+# Had the full budget applied, the server would have exited on its own, and
+# that verdict is red.
 SAVED_EX="$EXAMPLES_DIR"
+SAVED_RUN_BUDGET="$RUN_BUDGET"
 EXAMPLES_DIR="$SCRATCH/nt_examples"
-make_example n1_server 'exec sleep 30'
+make_example n1_server 'exec sleep 60'
 make_example n2_exits  'echo bye'
 NONTERMINATING_EXAMPLES=(n1_server n2_exits n9_gone)
-reset_build; USE_BASELINE_CACHE=0
-t0=$(date +%s); run_stage nt run_stage1; t1=$(date +%s)
-check_timing "a declared server costs the short budget, not 5 s" \
-    test $((t1 - t0)) -lt 5
+RUN_BUDGET=120s
+reset_build; USE_BASELINE_CACHE=0; run_stage nt run_stage1
+check "a declared server is ended by the short budget, not the full one" \
+    has "$SCRATCH/nt.out" "n1_server (ran until killed, as expected)"
 check "a declared example that exits on its own is red" \
     has "$SCRATCH/nt.out" "n2_exits: declared non-terminating but exited on its own"
 check "a declared example missing from the corpus is red" \
     has "$SCRATCH/nt.out" "n9_gone: declared non-terminating but not in the corpus"
+RUN_BUDGET="$SAVED_RUN_BUDGET"
 EXAMPLES_DIR="$SAVED_EX"
 NONTERMINATING_EXAMPLES=(a07_server1 a08_server2 a09_yes)
 

@@ -95,11 +95,26 @@ case " $* " in *" intel-iommu,"*) log="$FAKE_SERIAL_VTD" ;; esac
 case " $* " in *" e1000e,netdev="*) log="$FAKE_SERIAL_E1000E" ;; esac
 # ... and the e1000e-msi boots (AGAST #4895), on the X99's APIC mode.
 case " $* " in *",eim=off "*) log="$FAKE_SERIAL_E1000E_MSI" ;; esac
-prev=""
+prev="" out=""
 for a in "$@"; do
-    if [ "$prev" = "-serial" ]; then printf '%b' "$log" > "${a#file:}"; fi
+    if [ "$prev" = "-serial" ]; then out="${a#file:}"; fi
     prev="$a"
 done
+if [ -n "$out" ]; then
+    : > "$out"
+    # $FAKE_SLOW "K:S": a slow guest, K lines S seconds apart before the log.
+    if [ -n "${FAKE_SLOW:-}" ]; then
+        for i in $(seq 1 "${FAKE_SLOW%%:*}"); do
+            echo "[slow] $i" >> "$out"
+            sleep "${FAKE_SLOW#*:}"
+        done
+    fi
+    printf '%b' "$log" >> "$out"
+    # $FAKE_CHATTER: a guest that never stops printing and never finishes.
+    if [ -n "${FAKE_CHATTER:-}" ]; then
+        while :; do echo "[chatter]" >> "$out"; sleep 0.5; done
+    fi
+fi
 sleep 30
 """
 # The vtd-shell boot's guest, for the real shell_session.py
@@ -782,6 +797,9 @@ def _run(
         "SKIP_BUILD": "1",
         "ACCEL": "kvm",
         "BOOT_TIMEOUT": "3",
+        # A boot with no verdict ends on silence: 2 s of it, not 90.
+        "BOOT_STALL": "2",
+        "BOOT_CAP": "20",
         "BOOTS": boots,
         "OVMF_CODE": str(tree["ovmf"]),
         "STUB_LOG": str(tree["tmp"] / "stub.log"),
@@ -944,14 +962,47 @@ def test_tx_burst_check_fails(tmp_path):
 
 
 @pytest.mark.integration
-def test_a_boot_that_times_out_says_so(tree):
-    # QEMU runs under `timeout BOOT_TIMEOUT`, which can kill it before
-    # the poll loop has counted that many seconds (each pass sleeps 1 s and
-    # greps). The kill is still a timeout, not a boot that stopped: the
-    # verdict says so instead of only "did not report".
-    r = _run(tree, NVME_TABLE + MODERN_OK)
+def test_a_slow_boot_whose_log_keeps_growing_passes(tree):
+    # A loaded gate host runs the guest 3x slower: a boot past
+    # BOOT_TIMEOUT that never goes quiet for BOOT_STALL is slow, not stuck.
+    r = _run(tree, PASSED, env_extra={"FAKE_SLOW": "10:0.5", "BOOT_STALL": "4"})
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "PASS: init Tier-1 suite: ALL TESTS PASSED" in r.stdout, r.stdout
+
+
+@pytest.mark.integration
+def test_a_stuck_boot_fails_on_silence_and_says_what_it_was_running(tree):
+    stuck = NVME_TABLE + MODERN_OK + r"[test] hello ... PASS (exit=0)\n[test] spin ... "
+    r = _run(tree, stuck)
     assert r.returncode == 1, r.stdout + r.stderr
-    assert "no verdict within 3s (BOOT_TIMEOUT)" in r.stdout, r.stdout
+    assert "FAIL: hung: serial output stopped for 2s (BOOT_STALL)" in r.stdout, r.stdout
+    assert "--- running Tier-1 test spin; the last " in r.stdout, r.stdout
+    assert "  | [test] spin ... " in r.stdout, r.stdout
+    assert "did not report ALL TESTS PASSED" in r.stdout
+
+
+@pytest.mark.integration
+def test_a_stuck_boot_between_tests_names_the_last_one(tree):
+    # A result on the [test] line or on a line of its own ends the test.
+    for done in (r"[test] hello ... PASS (exit=0)\n",
+                 r"[test] hello ... \n[hello] PASS: x\nFAIL (expected 0, got 1)\n"):
+        r = _run(tree, NVME_TABLE + done)
+        assert "--- between Tier-1 tests, after hello; " in r.stdout, r.stdout
+
+
+@pytest.mark.integration
+def test_a_stuck_boot_before_tier1_says_so(tree):
+    r = _run(tree, NVME_TABLE)
+    assert "--- no Tier-1 test had started; the last " in r.stdout, r.stdout
+
+
+@pytest.mark.integration
+def test_a_boot_that_never_stops_printing_hits_the_cap(tree):
+    r = _run(tree, NVME_TABLE, env_extra={"FAKE_CHATTER": "1", "BOOT_CAP": "4"})
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAIL: no verdict within 4s (BOOT_CAP), serial output still growing" in r.stdout, r.stdout
+    assert "  | [chatter]" in r.stdout, r.stdout
+    assert "BOOT_STALL" not in r.stdout, r.stdout
 
 
 @pytest.mark.integration

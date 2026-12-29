@@ -30,7 +30,7 @@ test_process_env.ritz, and examples/tier5_async/80_process.
 import re
 from pathlib import Path
 
-import pytest
+from case_table import assert_rows
 
 RITZ_ROOT = Path(__file__).resolve().parent.parent
 WORKSPACE = RITZ_ROOT.parent.parent
@@ -78,9 +78,11 @@ def _first_param_type(name: str) -> str:
     return m.group(1).strip()
 
 
-@pytest.mark.parametrize("name", MUTATING)
-def test_mutating_fn_takes_mut_ref(name):
-    assert _first_param_type(name) == "@&Process"
+def test_mutating_fns_take_mut_ref():
+    def check(name):
+        assert _first_param_type(name) == "@&Process"
+
+    assert_rows(check, [(name, (name,)) for name in MUTATING])
 
 
 def test_process_valid_takes_shared_ref():
@@ -111,10 +113,12 @@ RESULT_SIGNATURES = [
 ]
 
 
-@pytest.mark.parametrize("sig", RESULT_SIGNATURES, ids=lambda s: s.split("(")[0][7:])
-def test_errno_result_signature(sig):
-    name = sig.split("(")[0][len("pub fn "):]
-    assert _signature(name).rstrip() == sig
+def test_errno_result_signatures():
+    def check(sig):
+        name = sig.split("(")[0][len("pub fn "):]
+        assert _signature(name).rstrip() == sig
+
+    assert_rows(check, [(sig.split("(")[0][7:], (sig,)) for sig in RESULT_SIGNATURES])
 
 
 def _pub_fn_bodies():
@@ -146,10 +150,13 @@ def test_no_sentinel_return():
     assert offenders == []
 
 
-@pytest.mark.parametrize("name", DELETED)
-def test_wrapper_is_deleted(name):
+def test_wrappers_are_deleted():
     text = PROCESS.read_text()
-    assert not re.search(rf"^\s*(pub\s+)?fn {name}\(", text, re.MULTILINE)
+
+    def check(name):
+        assert not re.search(rf"^\s*(pub\s+)?fn {name}\(", text, re.MULTILINE), name
+
+    assert_rows(check, [(name, (name,)) for name in DELETED])
 
 
 IMPORTS_PROCESS = re.compile(r"^\s*import\s+ritzlib\.process\b", re.MULTILINE)

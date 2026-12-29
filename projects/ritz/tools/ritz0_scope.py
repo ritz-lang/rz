@@ -1034,11 +1034,8 @@ def trace(repo: Path, step: Step, cmd: list[str]) -> int:
     # own descriptor for /dev/fd/W is close-on-exec; this closes W itself.
     argv = [*STRACE, "-o", f"/dev/fd/{w}", "--",
             "bash", "-c", f'exec {w}>&-; exec "$@"', "ritz0_scope-trace", *cmd]
-    # RITZ_TRACED: test-regression-parallel.sh skips its wall-clock checks
-    # (strace -f stretches 8 parallel 1 s sleeps past its 4 s bound).
-    env = {**os.environ, "RITZ_TRACED": "1"}
     try:
-        proc = subprocess.Popen(argv, pass_fds=(w,), env=env)
+        proc = subprocess.Popen(argv, pass_fds=(w,))
     finally:
         os.close(w)
     lines = 0
