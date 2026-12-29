@@ -27,15 +27,26 @@ is refused too, as ritz0 refuses it; it crashed.
 Already fine before, kept as controls: #2555's rows (`@x[i]` on 2-D,
 `@x[i][j]` on 3-D, `@x[i][j][k]` on 4-D), a full element `@x[1][0][1]`, an
 annotated `let q: *i32 = @x[0][0][0]` and a direct `x[1][0][1]`.
-"""
 
-import re
+Every case is a row of one table, under its old test id less the compiler,
+checked by test_every_row 64 at a time per compiler (test_table_rows.py).
+"""
 
 import pytest
 
-from test_ritz1_array_ptr_element import (  # noqa: F401  (fixtures)
-    COMPILERS, RITZ1S, compile_with, run_with)
+import test_table_rows as table_rows
+from test_ref_into_value import _batch_build, _batch_compile
+from test_ritz1_array_ptr_element import COMPILERS, RITZ1S
+from test_table_rows import Prefix, Refused, Row, Run
 from zero_init import zero_locals
+
+ROWS: list = []  # every case; test_every_row below checks them
+
+
+def _rows(test: str, compilers, programs: dict) -> None:
+    """A row per entry of `programs` ({param id: program}), exiting 9."""
+    ROWS.extend(Row(f"{test}[{pid}]", tuple(compilers), Run(program, 9))
+                for pid, program in programs.items())
 
 # Where the array lives: its spelling, and what comes before main and at the
 # top of main (`{ty}` is the full array type).
@@ -49,8 +60,8 @@ BASES = {
 # dimensions; a row leaves exactly one.
 PLANES = {"3d_x0": ([2, 2, 3], 1), "4d_x0": ([2, 2, 2, 3], 1),
           "4d_x00": ([2, 2, 2, 3], 2)}
-ROWS = {"2d_x0": ([2, 3], 1), "3d_x00": ([2, 2, 3], 2),
-        "4d_x000": ([2, 2, 2, 3], 3)}
+ROW_SHAPES = {"2d_x0": ([2, 3], 1), "3d_x00": ([2, 2, 3], 2),
+              "4d_x000": ([2, 2, 2, 3], 3)}
 
 BINDERS = {"let_ref": "let q = @", "let_mut_ref": "let q = @&",
            "var_ref": "var q = @", "var_mut_ref": "var q = @&"}
@@ -98,44 +109,28 @@ def _program(dims, depth, base, binder, use):
     return program
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("binder", sorted(BINDERS))
-@pytest.mark.parametrize("base", sorted(BASES))
-@pytest.mark.parametrize("plane", sorted(PLANES))
-def test_ritz0_plane_walks(run_with, plane, base, binder):
-    """The oracle: ritz0 strides a whole plane (9 in every row)."""
-    dims, depth = PLANES[plane]
-    program = _program(dims, depth, base, BINDERS[binder], "walk")
-    assert run_with("ritz0", f"p0_{plane}_{base}_{binder}", program) == 9
+def _walks(table: dict, binders) -> dict:
+    """{plane-base-binder: the walk} over every entry of `table`, base and binder."""
+    return {f"{name}-{base}-{binder}":
+            _program(*table[name], base, BINDERS[binder], "walk")
+            for name in sorted(table) for base in sorted(BASES) for binder in binders}
 
+
+# The oracle: ritz0 strides a whole plane (9 in every row).
+_rows("ritz0_plane_walks", ["ritz0"], _walks(PLANES, sorted(BINDERS)))
 
 # The walk on every plane and base (the operand's emit path differs by base),
 # with `@` and `@&` (an i64 slot vs a ptr one); `var` adds nothing to either.
-@pytest.mark.integration
-@pytest.mark.parametrize("compiler", RITZ1S)
-@pytest.mark.parametrize("binder", ["let_ref", "let_mut_ref"])
-@pytest.mark.parametrize("base", sorted(BASES))
-@pytest.mark.parametrize("plane", sorted(PLANES))
-def test_ritz1_plane_walks_like_ritz0(run_with, plane, base, binder, compiler):
-    dims, depth = PLANES[plane]
-    program = _program(dims, depth, base, BINDERS[binder], "walk")
-    assert run_with(compiler, f"w_{plane}_{base}_{binder}", program) == 9
-
+_rows("ritz1_plane_walks_like_ritz0", RITZ1S, _walks(PLANES, ["let_mut_ref", "let_ref"]))
 
 # Every use of q on every plane shape, local, through `@&` (store needs it);
 # `var q = @` on one plane covers the remaining binder.
 USE_ROWS = ([(p, "let_mut_ref", u) for p in sorted(PLANES) for u in sorted(USES)
              if u != "walk"]
             + [("3d_x0", "var_ref", u) for u in sorted(USES) if u != "store"])
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("plane,binder,use", USE_ROWS)
-def test_plane_use_computes(run_with, plane, binder, use, compiler):
-    dims, depth = PLANES[plane]
-    program = _program(dims, depth, "local", BINDERS[binder], use)
-    assert run_with(compiler, f"u_{plane}_{binder}_{use}", program) == 9
+_rows("plane_use_computes", COMPILERS,
+      {f"{plane}-{binder}-{use}": _program(*PLANES[plane], "local", BINDERS[binder], use)
+       for plane, binder, use in USE_ROWS})
 
 
 _GRID = "pub fn main() -> i32\n    var x: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]\n    x[1][1][2] = 9\n"
@@ -154,53 +149,33 @@ OTHER_PLANES = {
 }
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("name", sorted(OTHER_PLANES))
-def test_other_plane_forms_compute(run_with, name, compiler):
-    assert run_with(compiler, f"o_{name}", OTHER_PLANES[name]) == 9
+_rows("other_plane_forms_compute", COMPILERS, dict(sorted(OTHER_PLANES.items())))
 
 
-# What ritz1 still can't carry: refused, located at the expression (or the
-# `let`), never a guess.
+# What ritz1 still can't carry: refused at the expression (or the `let`),
+# line and column, never a guess.
 _PLANE = "pub fn main() -> i32\n    var x: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]\n    x[0][1][2] = 9\n    let q = @&x[0]\n"
 REFUSED = {
     # A row as a value: ritz1 has no `[N]T` value for it.
-    "row_value": (_PLANE + "    return q[1]\n", 5,
+    "row_value": (_PLANE + "    return q[1]\n", (5, 12),
                   "a whole array is not a value here"),
     # A store to a whole row.
-    "row_store": (_PLANE + "    q[1] = 9\n    return 9\n", 5, "cannot store i64 to [3]i32: mismatching types"),
+    "row_store": (_PLANE + "    q[1] = 9\n    return 9\n", (5, 5),
+                  "cannot store i64 to [3]i32: mismatching types"),
     # A pointer to the plane pointer: `**[M][N]T` isn't carried.
-    "ref_to_plane": (_PLANE + "    let rr = @q\n    return 9\n", 5,
+    "ref_to_plane": (_PLANE + "    let rr = @q\n    return 9\n", (5, 5),
                      "a multi-dimensional array type is not supported as the pointee"),
     # More indices than the plane has dimensions (ritz0 refuses it too).  It
     # read past q and crashed.
-    "overindex": (_PLANE + "    return q[1][2][0]\n", 5,
-                  "indexes more dimensions than the plane"),
+    "overindex": (_PLANE + "    return q[1][2][0]\n", (5, 12),
+                  "this indexes more dimensions than the plane"),
 }
-
-
-@pytest.mark.integration
-@pytest.mark.parametrize("compiler", RITZ1S)
-@pytest.mark.parametrize("name", sorted(REFUSED))
-def test_ritz1_refuses_what_it_cannot_carry(compile_with, name, compiler):
-    program, line, msg = REFUSED[name]
-    comp, _, _ = compile_with(compiler, f"r_{name}", program)
-    assert comp.returncode != 0, f"{name}: ritz1 accepted it\n{comp.stderr[-1500:]}"
-    want = re.compile(rf"main\.ritz:{line}:\d+: .*{re.escape(msg)}")
-    assert want.search(comp.stderr), f"{name}: not a located refusal\n{comp.stderr[-1500:]}"
-
+ROWS.extend(Row(f"ritz1_refuses_what_it_cannot_carry[{name}]", tuple(RITZ1S),
+                Refused(program, Prefix(message), at=at))
+            for name, (program, at, message) in sorted(REFUSED.items()))
 
 # Controls: rows stay the typed `@[N]T`, on every base and binder.
-@pytest.mark.integration
-@pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("binder", sorted(BINDERS))
-@pytest.mark.parametrize("base", sorted(BASES))
-@pytest.mark.parametrize("row", sorted(ROWS))
-def test_inferred_row_still_walks(run_with, row, base, binder, compiler):
-    dims, depth = ROWS[row]
-    program = _program(dims, depth, base, BINDERS[binder], "walk")
-    assert run_with(compiler, f"row_{row}_{base}_{binder}", program) == 9
+_rows("inferred_row_still_walks", COMPILERS, _walks(ROW_SHAPES, sorted(BINDERS)))
 
 
 _HEAD = "pub fn main() -> i32\n    var x: [2][2][3]i32 = [ [ [0; 3]; 2]; 2]\n    x[1][0][1] = 9\n"
@@ -214,8 +189,16 @@ OTHER_CONTROLS = {
 }
 
 
+_rows("other_forms_unchanged", COMPILERS, dict(sorted(OTHER_CONTROLS.items())))
+
+for _c in COMPILERS:  # one row per id on each compiler
+    _ids = [r.id for r in table_rows.for_compiler(ROWS, _c)]
+    assert len(_ids) == len(set(_ids)), _c
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("name", sorted(OTHER_CONTROLS))
-def test_other_forms_unchanged(run_with, name, compiler):
-    assert run_with(compiler, f"ctl_{name}", OTHER_CONTROLS[name]) == 9
+@pytest.mark.parametrize("compiler,chunk", table_rows.chunks(ROWS),
+                         ids=[f"{c}-{i}" for c, i in table_rows.chunks(ROWS)])
+def test_every_row(ritz1_bin, tmp_path, compiler, chunk):
+    table_rows.assert_rows(compiler, table_rows.chunk(ROWS, compiler, chunk),
+                           build=_batch_build, compile=_batch_compile, work=tmp_path)
