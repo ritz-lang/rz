@@ -12,14 +12,18 @@ for each rule and each error.  ritz0 does not have the feature in this tree, so 
 code, stdout or message itself instead of asking ritz0.
 """
 
+import atexit
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 from functools import partial
 from pathlib import Path
 
 import pytest
 
+import fast_link
 import test_table_rows as table_rows
 from test_ritz1_async_fn import _compile
 
@@ -39,8 +43,8 @@ def _build(tmp_path: Path, name: str, program: str):
     assert comp.returncode == 0 and ll.exists(), f"{name}:\n{comp.stdout[-2000:]}\n{comp.stderr[-3000:]}"
     assert "warning" not in comp.stderr, comp.stderr
     exe = tmp_path / name
-    link = subprocess.run(["clang", str(ll), str(RITZ_START), "-o", str(exe), "-nostdlib"],
-                          cwd=tmp_path, capture_output=True, text=True, check=False)
+    link = fast_link.clang(["clang", str(ll), str(RITZ_START), "-o", str(exe), "-nostdlib"],
+                           cwd=tmp_path, capture_output=True, text=True, check=False)
     assert link.returncode == 0, f"{name} would not link:\n{link.stderr[-2000:]}"
     return exe, ll
 
@@ -74,29 +78,58 @@ def _pkg(tmp_path: Path, name: str, files: dict) -> Path:
     return pkg
 
 
+def _module_ll(pkg: Path, src: Path, ll: Path, env: dict) -> None:
+    """Compile one module of `pkg`'s closure with ritz1, as a package build does."""
+    comp = subprocess.run([str(RITZ1_BIN), str(src), "-o", str(ll), "-I", str(pkg), "-I", str(RITZ_ROOT)],
+                          cwd=pkg, env=env, capture_output=True, text=True, timeout=300, check=False)
+    assert comp.returncode == 0 and ll.exists(), f"{src}:\n{comp.stdout[-2000:]}\n{comp.stderr[-3000:]}"
+    assert "warning" not in comp.stderr, comp.stderr
+
+
+# ritzlib module -> its object, built once per process: its compile is the same
+# whatever package imports it, so the rows share it rather than each building it.
+_RITZLIB_OBJECTS: dict = {}
+_RITZLIB_WORK: list = []
+
+
+def _ritzlib_object(pkg: Path, src: Path, env: dict) -> str:
+    if src not in _RITZLIB_OBJECTS:
+        if not _RITZLIB_WORK:
+            _RITZLIB_WORK.append(Path(tempfile.mkdtemp(prefix="async_methods_ritzlib_")))
+            atexit.register(shutil.rmtree, _RITZLIB_WORK[0], True)
+        stem = _RITZLIB_WORK[0] / str(src.relative_to(RITZ_ROOT)).replace("/", "__")
+        ll, obj = stem.with_suffix(".ll"), stem.with_suffix(".o")
+        _module_ll(pkg, src, ll, env)
+        fast_link.clang(["clang", "-w", "-c", str(ll), "-o", str(obj)], check=True)
+        _RITZLIB_OBJECTS[src] = str(obj)
+    return _RITZLIB_OBJECTS[src]
+
+
 def _pkg_run(pkg: Path, cache: Path = None):
     """Compile `pkg`/main.ritz and every module it imports with ritz1, each to
     its own object as a package build does, link them and run: (exit code,
     stdout).  Not through build.py, whose import scan is ritz0's parser.
-    `cache` is the compiler's own cache directory, to build from a warm one."""
+    `cache` is the compiler's own cache directory, to build from a warm one;
+    without one, a ritzlib module's object is the process's shared one."""
     seen = {}
     _closure(pkg / "main.ritz", [pkg, RITZ_ROOT], seen)
     env = dict(os.environ, RITZ_PATH=f"{pkg}:{RITZ_ROOT}")
     if cache is not None:
         env["RITZ_CACHE_DIR"] = str(cache)
+    shared = cache is None and not (pkg / "ritzlib").exists()
     out = pkg / "out"
     out.mkdir(exist_ok=True)
-    lls = []
+    inputs = []
     for src in seen:
+        if shared and RITZ_ROOT / "ritzlib" in src.parents:
+            inputs.append(_ritzlib_object(pkg, src, env))
+            continue
         ll = out / (str(src.relative_to(pkg if pkg in src.parents else RITZ_ROOT)).replace("/", "__") + ".ll")
-        comp = subprocess.run([str(RITZ1_BIN), str(src), "-o", str(ll), "-I", str(pkg), "-I", str(RITZ_ROOT)],
-                              cwd=pkg, env=env, capture_output=True, text=True, timeout=300, check=False)
-        assert comp.returncode == 0 and ll.exists(), f"{src}:\n{comp.stdout[-2000:]}\n{comp.stderr[-3000:]}"
-        assert "warning" not in comp.stderr, comp.stderr
-        lls.append(str(ll))
+        _module_ll(pkg, src, ll, env)
+        inputs.append(str(ll))
     exe = out / "main"
-    link = subprocess.run(["clang", *lls, str(RITZ_START), "-o", str(exe), "-nostdlib"],
-                          cwd=pkg, capture_output=True, text=True, check=False)
+    link = fast_link.clang(["clang", *inputs, str(RITZ_START), "-o", str(exe), "-nostdlib"],
+                           cwd=pkg, capture_output=True, text=True, check=False)
     assert link.returncode == 0, f"{pkg.name} would not link:\n{link.stderr[-3000:]}"
     run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=60, check=False)
     return run.returncode, run.stdout
@@ -2275,8 +2308,7 @@ _FRESH = ("struct Counter\n    base: i32\n\nimpl Counter\n    pub async fn peek(
           "fn fresh() -> Counter\n    Counter { base: 40 }\n\n")
 
 
-@pytest.mark.integration
-def test_await_on_a_calls_result_is_refused_in_an_async_fn(ritz1_bin, tmp_path):
+def _await_on_a_calls_result_is_refused_in_an_async_fn(tmp_path):
     """LANGUAGE_SPEC 16.4: the future would keep a reference to a temporary of
     one poll.  An ordinary fn drives the future inside the statement, where
     the temporary still lives."""
@@ -2290,8 +2322,7 @@ def test_await_on_a_calls_result_is_refused_in_an_async_fn(ritz1_bin, tmp_path):
     assert _exit_code(tmp_path, "in_place", in_place) == 0
 
 
-@pytest.mark.integration
-def test_held_future_awaited_twice_in_place_is_refused(ritz1_bin, tmp_path):
+def _held_future_awaited_twice_in_place_is_refused(tmp_path):
     """An ordinary fn's `await p` of a future whose result is move-only moves
     the future into the drive, so a second await of it is a use after a move."""
     scenario = ("async fn makes(n: i32) -> Loud\n    let t: i32 = await tick()\n    Loud { id: n }\n\n"
@@ -3211,8 +3242,7 @@ TWO_LOCALS_ROWS = {
 
 
 # A local over a name still in scope stays refused, by the rule every fn has.
-@pytest.mark.integration
-def test_a_local_over_a_name_in_scope_stays_refused(ritz1_bin, tmp_path):
+def _a_local_over_a_name_in_scope_stays_refused(tmp_path):
     program = (TWO_LOCALS_HEAD + "async fn run(n: i32) -> i32\n    let x: i32 = n\n    await tick()\n"
                "    if n > 0\n        let x: i64 = 2\n        await tick()\n    x\n"
                "\nfn main() -> i32\n    await run(1)\n")
@@ -3395,8 +3425,7 @@ def test_return_from_a_for_over_an_iterable(ritz1_bin, tmp_path):
 
 
 # An await inside such a loop is still the open refusal.
-@pytest.mark.integration
-def test_await_in_a_for_over_an_iterable_is_refused(ritz1_bin, tmp_path):
+def _await_in_a_for_over_an_iterable_is_refused(tmp_path):
     program = (FOR_ITER_HEAD + "async fn run(n: i64) -> Result<i64, i64>\n    let got: Page = page_of(n)\n    var sum: i64 = 0\n"
                "    for x in got.items()\n        sum += await tick()\n    Ok(sum)\n"
                "\nfn main() -> i32\n    match await run(1)\n        Ok(_) => 0\n        Err(_) => 1\n")
@@ -4812,3 +4841,17 @@ def test_dropped_future_drops_what_it_holds(ritz1_bin, tmp_path):
         assert _exit_code(tmp_path, name, program) == 0
 
     _check_each(tmp_path, DROPPED_FUTURES, check)
+
+
+# Single-program checks, met one at a time: one test, whose failure names each.
+ONE_OFFS = {
+    "await_on_a_calls_result_is_refused_in_an_async_fn": _await_on_a_calls_result_is_refused_in_an_async_fn,
+    "held_future_awaited_twice_in_place_is_refused": _held_future_awaited_twice_in_place_is_refused,
+    "await_in_a_for_over_an_iterable_is_refused": _await_in_a_for_over_an_iterable_is_refused,
+    "a_local_over_a_name_in_scope_stays_refused": _a_local_over_a_name_in_scope_stays_refused,
+}
+
+
+@pytest.mark.integration
+def test_one_off(ritz1_bin, tmp_path):
+    _check_each(tmp_path, ONE_OFFS, lambda work, name: ONE_OFFS[name](work))
