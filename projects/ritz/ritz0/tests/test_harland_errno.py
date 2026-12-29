@@ -181,7 +181,7 @@ pub fn cpu_kick(cpu: i32)
 
 # The modules a channel program links: the channel, what it allocates from,
 # and the wait set its sends wake.
-CHANNEL_MODULES = ["syscall.errno", "ipc.channel", "ipc.message", "mm.heap", "mm.heap_arena",
+CHANNEL_MODULES = ["syscall.errno", "ipc.channel", "ipc.message", "mm.heap", "mm.heap_use", "mm.heap_arena",
                    "mm.vrange", "mm.pmm", "sync.spin",
                    "mm.vmm", "proc.job", "ritzlib.cpu", "proc.waitset", "proc.table", "proc.runclock", "arch.x86_64.tsc_calc", *SERIAL]
 

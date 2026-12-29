@@ -1,0 +1,617 @@
+# forwards: where the system calls of a window went, from two reads of the
+# kernel's counters (/sys/syscall/<nr>/{count,forwarded} and
+# /sys/cpu/<n>/{busy_ns,idle_ns,steal_ns,forwards,stretches,forward_kinds,
+# time}): the calls forwarded to the BSP, each CPU's busy share, CPU 0's
+# share of all the busy time, each CPU's non-preemptible stretches by
+# duration bucket, the forwarded fd calls by fd kind and opens by branch,
+# where each CPU's time went and the BSP's time serving each forwarded
+# call (docs/SMP_SCALE.md section 1, 4.7 and 4.9). The counters count one forward per
+# forwarded dispatch, the move of the caller to the BSP, whatever messages
+# the move took.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import tracetools.rates { push_tenths }
+
+# Tenths of a percent in one: a share's unit.
+const PER_MILLE: i64 = 1000
+
+# One syscall's counters at one read: its dispatches since boot and those
+# forwarded to the BSP. `nr` is its number, `name` strace's name for it.
+pub struct CallRead
+    nr: i64
+    name: String
+    calls: i64
+    forwarded: i64
+
+# One syscall's dispatches and forwards over the window.
+pub struct CallMoved
+    nr: i64
+    name: String
+    calls: i64
+    forwarded: i64
+
+impl CallMoved
+    # The same row, with its own copy of the name.
+    pub fn copy(self: @CallMoved) -> CallMoved
+        CallMoved {
+            nr: self.nr, name: self.name.clone(), calls: self.calls, forwarded: self.forwarded
+        }
+
+# Every syscall's dispatches and forwards over the window, added up.
+pub struct CallTotals
+    calls: i64
+    forwarded: i64
+
+impl CallTotals
+    # Forwards per thousand dispatches, rounded down; 0 with no dispatch.
+    pub fn per_mille(self: @CallTotals) -> i64
+        if self.calls <= 0
+            return 0
+        self.forwarded * PER_MILLE / self.calls
+
+# One duration bucket of a CPU's stretches (/sys/cpu/<n>/stretches): its
+# lower edge in ns, its count, and the site of the last stretch counted.
+# Over a window the count is the window's and the site is the last one's
+# only when the count is above 0.
+pub struct Bucket
+    from_ns: i64
+    count: i64
+    site: String
+
+impl Bucket
+    # The same bucket, with its own copy of the site.
+    pub fn copy(self: @Bucket) -> Bucket
+        Bucket { from_ns: self.from_ns, count: self.count, site: self.site.clone() }
+
+# One `from_ns=F count=N site=S` line of /sys/cpu/<n>/stretches; None when
+# a field is missing or a number is not one.
+pub fn bucket_of_line(line: StrView) -> Option<Bucket>
+    var from_ns: Option<i64> = None
+    var count: Option<i64> = None
+    var site: Option<StrView> = None
+    var words = line.trim().split(' ')
+    loop
+        let word: StrView = match words.next()
+            Some(w) => w
+            None => break
+        let pair = match word.split_once('=')
+            Some(p) => p
+            None => return None
+        if pair.before.eq("from_ns")
+            from_ns = Some(pair.after.parse_i64()?)
+        else if pair.before.eq("count")
+            count = Some(pair.after.parse_i64()?)
+        else if pair.before.eq("site")
+            site = Some(pair.after)
+    Some(Bucket { from_ns: from_ns?, count: count?, site: String.from(site?) })
+
+# Every bucket of a /sys/cpu/<n>/stretches file, in its order; None when a
+# line does not parse.
+pub fn buckets_of_text(text: StrView) -> Option<Vec<Bucket>>
+    var out: Vec<Bucket> = vec_new<Bucket>()
+    var lines = text.trim().split('\n')
+    loop
+        let line: StrView = match lines.next()
+            Some(l) => l
+            None => break
+        if line.trim().len > 0
+            out.push(bucket_of_line(line)?)
+    Some(out)
+
+# One `<call> <kind> N` line of /sys/cpu/<n>/forward_kinds: the forwarded
+# `call`s (read, write, close; open by branch) that named `kind`.
+pub struct KindCount
+    call: String
+    kind: String
+    count: i64
+
+impl KindCount
+    fn same(self: @KindCount, other: @KindCount) -> bool
+        let call: bool = self.call.as_view().eq(other.call.as_view())
+        call and self.kind.as_view().eq(other.kind.as_view())
+
+# Every line of a forward_kinds file, in order; None when one does not
+# parse.
+pub fn kinds_of_text(text: StrView) -> Option<Vec<KindCount>>
+    var out: Vec<KindCount> = vec_new<KindCount>()
+    var lines = text.trim().split('\n')
+    loop
+        let line: StrView = match lines.next()
+            Some(l) => l.trim()
+            None => break
+        if line.len == 0
+            continue
+        let first = line.split_once(' ')?
+        let second = first.after.split_once(' ')?
+        let count: i64 = second.after.parse_i64()?
+        let call = String.from(first.before)
+        out.push(KindCount { call: call, kind: String.from(second.before), count: count })
+    Some(out)
+
+# One part of a CPU's time (/sys/cpu/<n>/time's first line): `user`,
+# `syscall`, `forward`, `vector`, `kernel`, `irq` or `idle_irq`, in ns.
+pub struct Part
+    name: String
+    ns: i64
+
+# The BSP's ns serving forwarded calls of syscall `nr` (a `call=<nr> ns=N`
+# line of its time file).
+pub struct CallNs
+    nr: i64
+    ns: i64
+
+# A CPU's time file: its parts, and on the BSP its forwarded calls' time.
+pub struct TimeRead
+    parts: Vec<Part>
+    calls: Vec<CallNs>
+
+impl TimeRead
+    # No parts and no calls: a CPU whose file could not be read.
+    pub fn empty() -> TimeRead
+        TimeRead { parts: vec_new<Part>(), calls: vec_new<CallNs>() }
+
+    # The ns of the part named `name`; 0 for one it lacks.
+    pub fn ns_of(self: @TimeRead, name: StrView) -> i64
+        for i in 0..self.parts.len()
+            if self.parts[i].name.as_view().eq(name)
+                return self.parts[i].ns
+        0
+
+    # The ns of syscall `nr`'s row; 0 for none.
+    pub fn call_ns(self: @TimeRead, nr: i64) -> i64
+        for i in 0..self.calls.len()
+            if self.calls[i].nr == nr
+                return self.calls[i].ns
+        0
+
+# One `key=N` word of a time file, viewing the file's text.
+struct Pair
+    key: StrView
+    value: i64
+
+# The pairs of one time-file line; None when a word is not `key=N`.
+fn pairs_of_line(line: StrView) -> Option<Vec<Pair>>
+    var out: Vec<Pair> = vec_new<Pair>()
+    var words = line.split(' ')
+    loop
+        let word: StrView = match words.next()
+            Some(w) => w
+            None => break
+        let pair = word.split_once('=')?
+        out.push(Pair { key: pair.before, value: pair.after.parse_i64()? })
+    Some(out)
+
+# A /sys/cpu/<n>/time file: its parts, then the BSP's `call=<nr> ns=N`
+# rows. None when a word is not `key=N` or a `call=` line is not those two.
+pub fn time_of_text(text: StrView) -> Option<TimeRead>
+    var out = TimeRead.empty()
+    var lines = text.trim().split('\n')
+    loop
+        let line: StrView = match lines.next()
+            Some(l) => l.trim()
+            None => break
+        if line.len == 0
+            continue
+        let pairs: Vec<Pair> = pairs_of_line(line)?
+        if pairs.len() > 0 and pairs[0].key.eq("call")
+            if pairs.len() != 2 or not pairs[1].key.eq("ns")
+                return None
+            out.calls.push(CallNs { nr: pairs[0].value, ns: pairs[1].value })
+        else
+            for i in 0..pairs.len()
+                out.parts.push(Part { name: String.from(pairs[i].key), ns: pairs[i].value })
+    Some(out)
+
+# `now`'s parts and calls less `earlier`'s; one missing from `earlier`
+# counts from 0. None when one went back.
+fn time_moved(earlier: @TimeRead, now: @TimeRead) -> Option<TimeRead>
+    var out = TimeRead.empty()
+    for i in 0..now.parts.len()
+        let p: @Part = @now.parts[i]
+        let ns: i64 = p.ns - earlier.ns_of(p.name.as_view())
+        if ns < 0
+            return None
+        out.parts.push(Part { name: p.name.clone(), ns: ns })
+    for i in 0..now.calls.len()
+        let c: @CallNs = @now.calls[i]
+        let ns: i64 = c.ns - earlier.call_ns(c.nr)
+        if ns < 0
+            return None
+        out.calls.push(CallNs { nr: c.nr, ns: ns })
+    Some(out)
+
+# One CPU's counters at one read: ns busy and idle since it joined the
+# scheduler, ns of steal, the forwards made on it, its stretch buckets, its
+# forward kinds and its time file, each empty where it has none.
+pub struct CpuRead
+    cpu: i64
+    busy_ns: i64
+    idle_ns: i64
+    steal_ns: i64
+    forwards: i64
+    buckets: Vec<Bucket>
+    kinds: Vec<KindCount>
+    time: TimeRead
+
+# One CPU over the window: each counter's difference, and the buckets whose
+# counts are the window's.
+pub struct CpuMoved
+    cpu: i64
+    busy_ns: i64
+    idle_ns: i64
+    steal_ns: i64
+    forwards: i64
+    buckets: Vec<Bucket>
+    kinds: Vec<KindCount>
+    time: TimeRead
+
+impl CpuMoved
+    # Its busy share of the window in tenths of a percent; 0 with no time.
+    pub fn busy_tenths(self: @CpuMoved) -> i64
+        let total: i64 = self.busy_ns + self.idle_ns
+        if total <= 0
+            return 0
+        self.busy_ns * PER_MILLE / total
+
+    # The window's stretches, every bucket's count added up.
+    pub fn stretches(self: @CpuMoved) -> i64
+        var n: i64 = 0
+        for i in 0..self.buckets.len()
+            n += self.buckets[i].count
+        n
+
+    # The window's stretches at or over the budget: those of every bucket
+    # but the first (from_ns 0).
+    pub fn over_budget(self: @CpuMoved) -> i64
+        var n: i64 = 0
+        for i in 0..self.buckets.len()
+            if self.buckets[i].from_ns > 0
+                n += self.buckets[i].count
+        n
+
+    # The highest bucket the window counted in: its lower edge bounds the
+    # window's longest stretch from below, and its site names the last one
+    # there. None when the window counted none.
+    pub fn top_bucket(self: @CpuMoved) -> Option<Bucket>
+        var top: Option<Bucket> = None
+        var top_from: i64 = -1
+        for i in 0..self.buckets.len()
+            let b: @Bucket = @self.buckets[i]
+            if b.count > 0 and b.from_ns > top_from
+                top_from = b.from_ns
+                top = Some(b.copy())
+        top
+
+# A row a report finds by one number: a syscall's, a CPU's or a bucket's.
+trait Keyed
+    fn key(self: @Self) -> i64
+
+impl Keyed for CallRead
+    fn key(self: @CallRead) -> i64
+        self.nr
+
+impl Keyed for CpuRead
+    fn key(self: @CpuRead) -> i64
+        self.cpu
+
+impl Keyed for Bucket
+    fn key(self: @Bucket) -> i64
+        self.from_ns
+
+impl Keyed for CallMoved
+    fn key(self: @CallMoved) -> i64
+        self.nr
+
+impl Keyed for CpuMoved
+    fn key(self: @CpuMoved) -> i64
+        self.cpu
+
+# The index of the row whose key is `key`; None for no such row.
+fn index_of<T: Keyed>(rows: @Vec<T>, key: i64) -> Option<i64>
+    for i in 0..rows.len()
+        if rows[i].key() == key
+            return Some(i)
+    None
+
+# Each bucket of `now`'s with what it counted since `earlier`, and `now`'s
+# site; a bucket missing from `earlier` counts from 0. None when a count
+# went back.
+fn buckets_moved(earlier: @Vec<Bucket>, now: @Vec<Bucket>) -> Option<Vec<Bucket>>
+    var out: Vec<Bucket> = vec_new<Bucket>()
+    for i in 0..now.len()
+        let before: i64 = match index_of(earlier, now[i].from_ns)
+            Some(k) => earlier[k].count
+            None => 0
+        let count: i64 = now[i].count - before
+        if count < 0
+            return None
+        out.push(Bucket { from_ns: now[i].from_ns, count: count, site: now[i].site.clone() })
+    Some(out)
+
+# What a syscall did between two reads, or None when a counter went back.
+fn call_moved(earlier: @CallRead, now: @CallRead) -> Option<CallMoved>
+    let calls: i64 = now.calls - earlier.calls
+    let forwarded: i64 = now.forwarded - earlier.forwarded
+    if calls < 0 or forwarded < 0
+        return None
+    Some(CallMoved { nr: now.nr, name: now.name.clone(), calls: calls, forwarded: forwarded })
+
+# Each syscall in both reads: what it did between them, in the order of
+# `after`. One in a single read, or with a counter below its first read,
+# has no row.
+pub fn calls_moved(before: @Vec<CallRead>, after: @Vec<CallRead>) -> Vec<CallMoved>
+    var out: Vec<CallMoved> = vec_new<CallMoved>()
+    for i in 0..after.len()
+        let at: i64 = match index_of(before, after[i].nr)
+            Some(k) => k
+            None => continue
+        match call_moved(@before[at], @after[i])
+            Some(row) => out.push(row)
+            None => pass
+    out
+
+# Every row's dispatches and forwards, added up.
+pub fn call_totals(moved: @Vec<CallMoved>) -> CallTotals
+    var total = CallTotals { calls: 0, forwarded: 0 }
+    for i in 0..moved.len()
+        total.calls += moved[i].calls
+        total.forwarded += moved[i].forwarded
+    total
+
+# Whether `a` ranks above `b`: more forwards, then more dispatches.
+fn forwards_more(a: @CallMoved, b: @CallMoved) -> bool
+    if a.forwarded != b.forwarded
+        return a.forwarded > b.forwarded
+    a.calls > b.calls
+
+# The syscalls that forwarded most first, at most `limit` of them, and none
+# that forwarded nothing.
+pub fn most_forwarded(moved: @Vec<CallMoved>, limit: i64) -> Vec<CallMoved>
+    var left: Vec<CallMoved> = vec_new<CallMoved>()
+    for i in 0..moved.len()
+        if moved[i].forwarded > 0
+            left.push(moved[i].copy())
+    var out: Vec<CallMoved> = vec_new<CallMoved>()
+    while out.len() < limit and left.len() > 0
+        var top: i64 = 0
+        for i in 1..left.len()
+            if forwards_more(@left[i], @left[top])
+                top = i
+        out.push(left.remove(top))
+    out
+
+# Each of `now`'s kind counts less `earlier`'s; one missing from `earlier`
+# counts from 0. None when a count went back.
+fn kinds_moved(earlier: @Vec<KindCount>, now: @Vec<KindCount>) -> Option<Vec<KindCount>>
+    var out: Vec<KindCount> = vec_new<KindCount>()
+    for i in 0..now.len()
+        var before: i64 = 0
+        for j in 0..earlier.len()
+            if earlier[j].same(@now[i])
+                before = earlier[j].count
+        let count: i64 = now[i].count - before
+        if count < 0
+            return None
+        out.push(KindCount { call: now[i].call.clone(), kind: now[i].kind.clone(), count: count })
+    Some(out)
+
+# What a CPU did between two reads, or None when a counter went back.
+fn cpu_moved(earlier: @CpuRead, now: @CpuRead) -> Option<CpuMoved>
+    let busy: i64 = now.busy_ns - earlier.busy_ns
+    let idle: i64 = now.idle_ns - earlier.idle_ns
+    let steal: i64 = now.steal_ns - earlier.steal_ns
+    let forwards: i64 = now.forwards - earlier.forwards
+    if busy < 0 or idle < 0 or steal < 0 or forwards < 0
+        return None
+    let buckets: Vec<Bucket> = buckets_moved(@earlier.buckets, @now.buckets)?
+    let kinds: Vec<KindCount> = kinds_moved(@earlier.kinds, @now.kinds)?
+    let time: TimeRead = time_moved(@earlier.time, @now.time)?
+    Some(CpuMoved {
+        cpu: now.cpu, busy_ns: busy, idle_ns: idle, steal_ns: steal, forwards: forwards,
+        buckets: buckets, kinds: kinds, time: time
+    })
+
+# Each CPU in both reads: its time, steal, forwards and stretches between
+# them, in the order of `after`. A CPU in one read only, or with a counter
+# below its first read, has no row.
+pub fn cpus_moved(before: @Vec<CpuRead>, after: @Vec<CpuRead>) -> Vec<CpuMoved>
+    var out: Vec<CpuMoved> = vec_new<CpuMoved>()
+    for i in 0..after.len()
+        let at: i64 = match index_of(before, after[i].cpu)
+            Some(k) => k
+            None => continue
+        match cpu_moved(@before[at], @after[i])
+            Some(row) => out.push(row)
+            None => pass
+    out
+
+# CPU 0's share of every CPU's busy time over the window, in tenths of a
+# percent; 0 when no CPU was busy.
+pub fn cpu0_share_tenths(moved: @Vec<CpuMoved>) -> i64
+    var busy: i64 = 0
+    var cpu0: i64 = 0
+    for i in 0..moved.len()
+        busy += moved[i].busy_ns
+        if moved[i].cpu == 0
+            cpu0 = moved[i].busy_ns
+    if busy <= 0
+        return 0
+    cpu0 * PER_MILLE / busy
+
+# The report of a window `ms` long: `FWDRATE <ms> ms`; the totals with the
+# forwards per thousand calls and CPU 0's busy share; under `CPUS` one
+# line a CPU (push_cpu_line); under `KINDS` the window's forwards by fd
+# kind and open branch (push_kinds); under `TIME` where each CPU's time
+# went (push_time_line); under `FORWARD_TIME` CPU 0's time serving the
+# `limit` costliest forwarded syscalls (push_forward_time); under
+# `FORWARDED` the `limit` most forwarded syscalls, `<name> <forwards> of
+# <calls>`.
+pub fn forward_report(calls: @Vec<CallMoved>, cpus: @Vec<CpuMoved>, ms: i64, limit: i64) -> String
+    var out: String = string_new()
+    let total: CallTotals = call_totals(calls)
+    let per_mille: i64 = total.per_mille()
+    format_into(@&out, "FWDRATE {ms} ms\ncalls {total.calls} forwarded {total.forwarded} ")
+    format_into(@&out, "per_mille {per_mille} cpu0_share ")
+    push_tenths(@&out, cpu0_share_tenths(cpus))
+    out.push_str("%\nCPUS\n")
+    for i in 0..cpus.len()
+        let c: @CpuMoved = @cpus[i]
+        push_cpu_line(@&out, c)
+    push_kinds(@&out, calls, cpus)
+    out.push_str("TIME\n")
+    for i in 0..cpus.len()
+        push_time_line(@&out, @cpus[i])
+    push_forward_time(@&out, calls, cpus, limit)
+    out.push_str("FORWARDED\n")
+    let top = most_forwarded(calls, limit)
+    for i in 0..top.len()
+        let r: @CallMoved = @top[i]
+        format_into(@&out, "{r.name.as_view()} {r.forwarded} of {r.calls}\n")
+    out
+
+# A CPU's window: `<cpu> busy <share>% forwards <n> steal_ns <ns> stretches
+# <n> over_budget <n>`, then ` top from_ns=<F> site=<S>` for the highest
+# bucket the window counted in, and ` <F>:<n>` for each bucket over budget
+# that counted, and a newline.
+fn push_cpu_line(out: @&String, c: @CpuMoved)
+    format_into(out, "{c.cpu} busy ")
+    push_tenths(out, c.busy_tenths())
+    let stretches: i64 = c.stretches()
+    let over: i64 = c.over_budget()
+    format_into(out, "% forwards {c.forwards} steal_ns {c.steal_ns} ")
+    format_into(out, "stretches {stretches} over_budget {over}")
+    match c.top_bucket()
+        Some(top) => format_into(out, " top from_ns={top.from_ns} site={top.site.as_view()}")
+        None => pass
+    for i in 0..c.buckets.len()
+        let b: @Bucket = @c.buckets[i]
+        if b.from_ns > 0 and b.count > 0
+            format_into(out, " {b.from_ns}:{b.count}")
+    out.push_str("\n")
+
+# Every CPU's kind counts added up, in the order the first CPU lists them.
+pub fn kind_totals(cpus: @Vec<CpuMoved>) -> Vec<KindCount>
+    var out: Vec<KindCount> = vec_new<KindCount>()
+    for c in 0..cpus.len()
+        let kinds: @Vec<KindCount> = @cpus[c].kinds
+        for i in 0..kinds.len()
+            var found: bool = false
+            for j in 0..out.len()
+                if out[j].same(@kinds[i])
+                    out[j].count += kinds[i].count
+                    found = true
+            if not found
+                let k: @KindCount = @kinds[i]
+                out.push(KindCount { call: k.call.clone(), kind: k.kind.clone(), count: k.count })
+    out
+
+# The forwards of the syscalls named `name`.
+fn forwarded_named(calls: @Vec<CallMoved>, name: StrView) -> i64
+    var n: i64 = 0
+    for i in 0..calls.len()
+        if calls[i].name.as_view().eq(name)
+            n += calls[i].forwarded
+    n
+
+# `KINDS`, then `<call> <kind> <n> <share>%` for each count above 0, the
+# share of that call's counted forwards; then `open counted <n> forwarded
+# <m> difference <m - n>`: the opens counted by branch against the Open and
+# Openat forward counters, which should agree.
+fn push_kinds(out: @&String, calls: @Vec<CallMoved>, cpus: @Vec<CpuMoved>)
+    out.push_str("KINDS\n")
+    let totals = kind_totals(cpus)
+    var opens: i64 = 0
+    for i in 0..totals.len()
+        let k: @KindCount = @totals[i]
+        if k.call.as_view().eq("open")
+            opens += k.count
+        if k.count == 0
+            continue
+        var of_call: i64 = 0
+        for j in 0..totals.len()
+            if totals[j].call.as_view().eq(k.call.as_view())
+                of_call += totals[j].count
+        format_into(out, "{k.call.as_view()} {k.kind.as_view()} {k.count} ")
+        push_tenths(out, k.count * PER_MILLE / of_call)
+        out.push_str("%\n")
+    let forwarded: i64 = forwarded_named(calls, "Open") + forwarded_named(calls, "Openat")
+    let difference: i64 = forwarded - opens
+    format_into(out, "open counted {opens} forwarded {forwarded} difference {difference}\n")
+
+# The parts a CPU's busy time is split into, in report order. idle_irq is
+# idle time's.
+const BUSY_PART_COUNT: i64 = 6
+const BUSY_PARTS: [BUSY_PART_COUNT]StrView = [
+    "user", "syscall", "forward", "vector", "kernel", "irq"
+]
+
+# `part` ns as a share of `total`, in tenths of a percent; 0 with no total.
+fn share_tenths(part: i64, total: i64) -> i64
+    if total <= 0
+        return 0
+    part * PER_MILLE / total
+
+# A CPU's time over the window: `<cpu>`, then ` <part> <share>%` for each
+# busy part and idle_irq, each a share of the window's busy and idle time,
+# then ` unaccounted <share>%`: busy time no part holds, as a span still
+# open at a read counts only when it ends. Nothing for a CPU with no time
+# file.
+fn push_time_line(out: @&String, c: @CpuMoved)
+    if c.time.parts.len() == 0
+        return
+    let total: i64 = c.busy_ns + c.idle_ns
+    var parts: i64 = 0
+    format_into(out, "{c.cpu}")
+    for i in 0..BUSY_PART_COUNT
+        let part: StrView = BUSY_PARTS[i]
+        let ns: i64 = c.time.ns_of(part)
+        parts += ns
+        format_into(out, " {part} ")
+        push_tenths(out, share_tenths(ns, total))
+        out.push_str("%")
+    out.push_str(" idle_irq ")
+    push_tenths(out, share_tenths(c.time.ns_of("idle_irq"), total))
+    out.push_str("% unaccounted ")
+    push_tenths(out, share_tenths(c.busy_ns - parts, total))
+    out.push_str("%\n")
+
+# `FORWARD_TIME total_ns <ns> busy_share <share>%`, CPU 0's time serving
+# forwarded calls and its share of CPU 0's busy time; then the `limit`
+# costliest calls, `<name> <ns> <share>% per_forward_ns <ns>`, the share of
+# that total and the mean per forward. Nothing without CPU 0's time file.
+fn push_forward_time(out: @&String, calls: @Vec<CallMoved>, cpus: @Vec<CpuMoved>, limit: i64)
+    let at: i64 = match index_of(cpus, 0)
+        Some(k) => k
+        None => return
+    let bsp: @CpuMoved = @cpus[at]
+    if bsp.time.parts.len() == 0
+        return
+    let total: i64 = bsp.time.ns_of("forward")
+    format_into(out, "FORWARD_TIME total_ns {total} busy_share ")
+    push_tenths(out, share_tenths(total, bsp.busy_ns))
+    out.push_str("%\n")
+    var left: Vec<CallNs> = vec_new<CallNs>()
+    for i in 0..bsp.time.calls.len()
+        if bsp.time.calls[i].ns > 0
+            left.push(CallNs { nr: bsp.time.calls[i].nr, ns: bsp.time.calls[i].ns })
+    var shown: i64 = 0
+    while shown < limit and left.len() > 0
+        var top: i64 = 0
+        for i in 1..left.len()
+            if left[i].ns > left[top].ns
+                top = i
+        let c: CallNs = left.remove(top)
+        match index_of(calls, c.nr)
+            Some(k) =>
+                let r: @CallMoved = @calls[k]
+                format_into(out, "{r.name.as_view()} {c.ns} ")
+                push_tenths(out, share_tenths(c.ns, total))
+                let per: i64 = if r.forwarded > 0 then c.ns / r.forwarded else 0
+                format_into(out, "% per_forward_ns {per}\n")
+            None =>
+                format_into(out, "{c.nr} {c.ns} ")
+                push_tenths(out, share_tenths(c.ns, total))
+                out.push_str("% per_forward_ns 0\n")
+        shown += 1

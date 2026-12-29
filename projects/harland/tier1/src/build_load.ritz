@@ -1,0 +1,434 @@
+# build_load: selfbuild_check's load mode (docs/SMP_SCALE.md section 1).
+# Several `rz` runs at once, each in its own writable copy of the monorepo
+# with its own empty artifact cache, as several agents' builds and tests
+# load a guest. The copies hold the same bytes, so the pool shares their
+# source blobs, as worktrees of one commit in one pool do. The counters are
+# read when the jobs start, when the first one exits (every job still running: the headline window) and when the
+# last one exits, and each window is reported as /bin/fwdrate reports one,
+# with the compilers running at once, the lowest free memory and the
+# reader's own calls beside it.
+#
+# The job file has one job a line, `DIR RZARGS...`: rz runs in DIR with
+# RZARGS (`test projects/ssh`, `build projects/ritz/ritz1 --bin
+# ritz1.harland`) at its default -j, with RITZ_CACHE_DIR=DIR/.load-cache,
+# which no job shares and none has filled. A job's stdout and stderr go to
+# a pipe this reader drains every DRAIN_MS, as an agent's shell reads rz,
+# into memory; DIR/load.log is written only after the last counter read, so
+# no log write falls in a window. Blank lines and `#` lines are skipped.
+import ritzlib.command { Child, Command }
+import ritzlib.fd { Pipe, TryRead, pipe }
+import ritzlib.fs { DirEntry, DirIter, dir_open, path_join, read_file, write_file_bytes }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_iter }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from_i64, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.sys { DT_DIR }
+import ritzlib.time { sleep_ms }
+import ritzlib.timer { now_nanos }
+import tracetools.counters { CPU_ROOT, SYSCALL_ROOT, call_reads, cpu_reads }
+import tracetools.forwards { CallRead, CpuRead, calls_moved, cpus_moved, forward_report }
+import tracetools.rates { push_tenths }
+
+const RZ: StrView = "/bin/rz"
+const CACHE_DIR: StrView = ".load-cache"
+const CACHE_SETTING: StrView = "RITZ_CACHE_DIR="
+const PROC_ROOT: StrView = "/sys/proc"
+const FREE_BYTES: StrView = "/sys/mem/free_bytes"
+const LOAD: StrView = "[selfbuild] load "
+const NS_PER_MS: i64 = 1000000
+# How often the pipes are drained, how many drains make one look at the
+# jobs (about every 240 ms), and how many looks make a sample of the
+# compilers and free memory (about one a second).
+const DRAIN_MS: i64 = 20
+const DRAINS_PER_POLL: i64 = 12
+const POLLS_PER_SAMPLE: i64 = 4
+# Harland's PIPE_CAPACITY: a read this long found the pipe full, its writer
+# held up.
+const PIPE_CHUNK: i64 = 4096
+# How long the pipes may stay open after the last exit (a grandchild holding
+# one), in drains.
+const CLOSE_DRAINS: i64 = 250
+const LOG_FILE: StrView = "load.log"
+const TAIL_LINES: i64 = 40
+const REPORT_TOP: i64 = 16
+
+# One job: the copy rz runs in, its arguments, and its cache setting.
+pub struct Job
+    dir: String
+    args: Vec<String>
+    cache: String       # `RITZ_CACHE_DIR=DIR/.load-cache`
+
+# Why a job file is refused.
+pub enum JobsError
+    Empty               # no job in it
+    NoArgs(i64)         # the line, from 1, with a directory and nothing to run
+
+# The jobs of a job file's text, in order.
+pub fn jobs_of_text(text: StrView) -> Result<Vec<Job>, JobsError>
+    var jobs: Vec<Job> = vec_new<Job>()
+    var lines = text.split('\n')
+    var number: i64 = 0
+    loop
+        let line: StrView = match lines.next()
+            Some(l) => l.trim()
+            None => break
+        number += 1
+        if line.len == 0 or line.starts_with("#")
+            continue
+        var words = line.split(' ')
+        var dir: Option<StrView> = None
+        var args: Vec<String> = vec_new<String>()
+        loop
+            let word: StrView = match words.next()
+                Some(w) => w
+                None => break
+            if word.len == 0
+                continue
+            match dir
+                None => dir = Some(word)
+                Some(_) => args.push(String.from(word))
+        let at: StrView = dir.unwrap_or("")
+        if args.len() == 0
+            return Err(JobsError.NoArgs(number))
+        let cache_dir: String = path_join(at, CACHE_DIR)
+        var cache: String = String.from(CACHE_SETTING)
+        cache.push_str(cache_dir.as_view())
+        jobs.push(Job { dir: String.from(at), args: args, cache: cache })
+    if jobs.len() == 0
+        return Err(JobsError.Empty)
+    Ok(jobs)
+
+# The caller's environment with `cache` in place of any RITZ_CACHE_DIR.
+pub fn job_environment(env: Span<StrView>, cache: StrView) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    for i in 0..env.len
+        if not env[i].starts_with(CACHE_SETTING)
+            out.push(env[i])
+    out.push(cache)
+    out
+
+# Why the load did not run to the end, or ran invalid.
+enum LoadError
+    Jobs(JobsError)
+    Pipe(i64, i32)      # a job, and the errno making its output pipe failed with
+    Spawn(i64, i32)     # a job, and the errno rz did not start with
+    Wait(i64, i32)      # a job, and the errno waiting for it failed with
+    Failed(i64)         # how many jobs exited non-zero
+
+impl LoadError
+    # Print the "[selfbuild] FAIL" line the host reports; `path` is the job
+    # file's.
+    fn report(self: @LoadError, path: StrView)
+        match *self
+            Jobs(bad) =>
+                match bad
+                    Empty => print("[selfbuild] FAIL {path} names no job\n")
+                    NoArgs(n) => print("[selfbuild] FAIL {path} line {n}: nothing to run\n")
+            Pipe(i, errno) => print("[selfbuild] FAIL job {i}: its output pipe: errno {errno}\n")
+            Spawn(i, errno) => print("[selfbuild] FAIL job {i}: rz did not start: errno {errno}\n")
+            Wait(i, errno) => print("[selfbuild] FAIL job {i}: waiting for it: errno {errno}\n")
+            Failed(n) =>
+                print("[selfbuild] FAIL {n} jobs exited non-zero (DIR/{LOG_FILE} has each one's output)\n")
+
+fn elapsed_ms(since: i64) -> i64
+    (now_nanos() - since) / NS_PER_MS
+
+fn read_number(path: StrView) -> Option<i64>
+    match read_file(path)
+        Ok(s) => s.as_view().trim().parse_i64()
+        Err(_) => None
+
+# The build steps rz starts.
+fn is_compiler(name: StrView) -> bool
+    name.eq("ritz1") or name.eq("rllvm") or name.eq("rld")
+
+# The compilers alive in /sys/proc now.
+fn compilers_now() -> i64
+    var it: DirIter = match dir_open(PROC_ROOT)
+        Ok(d) => d
+        Err(_) => return 0
+    var n: i64 = 0
+    loop
+        let e: DirEntry = match it.next_entry()
+            Some(entry) => entry
+            None => break
+        if e.kind != DT_DIR
+            continue
+        let row: String = path_join(PROC_ROOT, e.name)
+        match read_file(path_join(row.as_view(), "name").as_view())
+            Ok(name) =>
+                if is_compiler(name.as_view().trim())
+                    n += 1
+            Err(_) => pass
+    it.close()
+    n
+
+# This process's syscalls and forwards (/sys/proc/<pid>/), its reading's
+# own cost; 0 for one that cannot be read.
+struct Observer
+    calls: i64
+    forwards: i64
+
+fn observer_now() -> Observer
+    let pid: String = string_from_i64(process_id() as i64)
+    let row: String = path_join(PROC_ROOT, pid.as_view())
+    let calls: i64 = read_number(path_join(row.as_view(), "syscalls").as_view()).unwrap_or(0)
+    let forwards: i64 = read_number(path_join(row.as_view(), "forwards").as_view()).unwrap_or(0)
+    Observer { calls: calls, forwards: forwards }
+
+# The compilers and free memory sampled over a window.
+struct Samples
+    count: i64
+    compilers: i64      # summed over the samples
+    peak: i64
+    free_min: i64       # -1 before the first readable sample
+
+impl Samples
+    fn new() -> Samples
+        Samples { count: 0, compilers: 0, peak: 0, free_min: -1 }
+
+    fn add(self: @&Samples, compilers: i64, free: Option<i64>)
+        self.count += 1
+        self.compilers += compilers
+        if compilers > self.peak
+            self.peak = compilers
+        let b: i64 = match free
+            Some(bytes) => bytes
+            None => return
+        if self.free_min < 0 or b < self.free_min
+            self.free_min = b
+
+# The counters when the jobs started.
+struct Start
+    calls: Vec<CallRead>
+    cpus: Vec<CpuRead>
+    observer: Observer
+    ns: i64
+
+# Print the window from `start` to now as `[selfbuild] load <name> ...`
+# lines: fwdrate's report, then the samples and the reader's own cost.
+fn report(name: StrView, start: @Start, samples: @Samples)
+    let cpus_now: Vec<CpuRead> = cpu_reads(CPU_ROOT)
+    let calls_now: Vec<CallRead> = call_reads(SYSCALL_ROOT)
+    let seen: Observer = observer_now()
+    let calls = calls_moved(@start.calls, @calls_now)
+    let cpus = cpus_moved(@start.cpus, @cpus_now)
+    let text: String = forward_report(@calls, @cpus, elapsed_ms(start.ns), REPORT_TOP)
+    var rest: StrView = text.as_view()
+    loop
+        match rest.split_once('\n')
+            Some(pair) =>
+                print("{LOAD}{name} {pair.before}\n")
+                rest = pair.after
+            None => break
+    var mean: String = string_new()
+    if samples.count > 0
+        push_tenths(@&mean, samples.compilers * 10 / samples.count)
+    print("{LOAD}{name} compilers peak {samples.peak} mean {mean.as_view()} ")
+    print("samples {samples.count} free_min {samples.free_min}\n")
+    let own_calls: i64 = seen.calls - start.observer.calls
+    let own_forwards: i64 = seen.forwards - start.observer.forwards
+    print("{LOAD}{name} observer calls {own_calls} forwarded {own_forwards}\n")
+
+# The last `count` lines of `text`, a final newline not counted as a line's
+# start; all of it when it has fewer.
+pub fn last_lines(text: [u8], count: i64) -> [u8]
+    var end: i64 = text.len
+    if end > 0 and text[end - 1] == '\n'
+        end -= 1
+    var seen: i64 = 0
+    var i: i64 = end
+    while i > 0
+        if text[i - 1] == '\n'
+            seen += 1
+            if seen == count
+                return text.slice(i, text.len)
+        i -= 1
+    text
+
+# One job's stdout and stderr: its pipe, the bytes read from it so far, and
+# how many drains found it full.
+struct Output
+    pipe: Pipe          # the write end is closed once the job has it
+    chunk: Vec<u8>      # one read's buffer
+    bytes: Vec<u8>
+    full: i64
+    open: bool          # false once the pipe is at its end
+
+impl Output
+    # Read what the pipe holds, without blocking, until it is empty.
+    fn drain(self: @&Output)
+        if not self.open
+            return
+        var first: bool = true
+        loop
+            let read: TryRead = match self.pipe.read.try_read(span_from_vec(@self.chunk))
+                Ok(r) => r
+                Err(_) =>
+                    self.open = false
+                    return
+            match read
+                Data(n) =>
+                    if first and n == PIPE_CHUNK
+                        self.full += 1
+                    first = false
+                    let got: [u8] = self.chunk[0..n]
+                    let _kept: bool = self.bytes.push_span(got)
+                Eof =>
+                    self.open = false
+                    return
+                WouldBlock => return
+
+# Start `job` (the `index`th) in its copy with its own cache, its stdout and
+# stderr into a pipe of its own, and add it to `run`.
+fn spawn_job(run: @&Running, job: @Job, index: i64, env: @Vec<StrView>) -> Result<(), LoadError>
+    var out: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return Err(LoadError.Pipe(index, e.code()))
+    var cmd: Command = Command.new(RZ)
+    for i in 0..job.args.len()
+        cmd.arg(job.args[i].as_view())
+    cmd.current_dir(job.dir.as_view())
+    cmd.environment(span_from_vec<StrView>(env))
+    cmd.stdout_to(@out.write)
+    cmd.stderr_to(@out.write)
+    let child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return Err(LoadError.Spawn(index, e.code()))
+    out.write.close_quiet()
+    match out.read.set_nonblocking(true)
+        Ok(_) => pass
+        Err(e) => return Err(LoadError.Pipe(index, e.code()))
+    run.children.push(child)
+    run.exits.push(None)
+    run.outputs.push(Output {
+        pipe: out, chunk: vec_zeroed<u8>(PIPE_CHUNK), bytes: vec_new<u8>(), full: 0, open: true
+    })
+    Ok(())
+
+# The jobs started, what each one's exit was once it came, and their output.
+struct Running
+    children: Vec<Child>
+    exits: Vec<Option<i32>>
+    outputs: Vec<Output>
+    left: i64           # still running
+    failed: i64         # exited non-zero
+
+impl Running
+    # Drain every job's pipe once; true while any is still open.
+    fn drain(self: @&Running) -> bool
+        var open: bool = false
+        for i in 0..self.outputs.len()
+            self.outputs[i].drain()
+            if self.outputs[i].open
+                open = true
+        open
+
+    # Write each job's output to DIR/load.log, print its size and full
+    # drains, and a failed job's last lines.
+    fn keep_output(self: @Running, jobs: @Vec<Job>)
+        for i in 0..self.outputs.len()
+            let out: @Output = @self.outputs[i]
+            let bytes: [u8] = span_from_vec(@out.bytes)
+            let dir: StrView = jobs[i].dir.as_view()
+            print("{LOAD}job {i} output {bytes.len} bytes, pipe full at {out.full} drains\n")
+            match write_file_bytes(path_join(dir, LOG_FILE).as_view(), bytes)
+                Ok(_) => pass
+                Err(e) => print("{LOAD}job {i} cannot write {dir}/{LOG_FILE}: errno {e.code()}\n")
+            match self.exits[i]
+                Some(code) =>
+                    if code != 0
+                        print("{LOAD}job {i} last {TAIL_LINES} lines:\n")
+                        print("{strview_from_bytes(last_lines(bytes, TAIL_LINES))}\n")
+                None => pass
+
+    # Look at every job still running once. The first exit takes the
+    # headline window's report before it is counted; each exit is printed.
+    fn poll(self: @&Running, jobs: @Vec<Job>, start: @Start,
+            first: @Samples) -> Result<(), LoadError>
+        for i in 0..self.children.len()
+            match self.exits[i]
+                Some(_) => continue
+                None => pass
+            let exited: Option<i32> = match self.children[i].try_wait()
+                Ok(state) => state
+                Err(e) => return Err(LoadError.Wait(i, e.code()))
+            let code: i32 = match exited
+                Some(c) => c
+                None => continue
+            if self.left == jobs.len()
+                report("first", start, first)
+            self.exits[i] = Some(code)
+            self.left -= 1
+            if code != 0
+                self.failed += 1
+            let dir: StrView = jobs[i].dir.as_view()
+            print("{LOAD}job {i} {dir} exit {code} at {elapsed_ms(start.ns)} ms\n")
+        Ok(())
+
+# Run every job at once and report both windows; Err when one did not
+# start or exited non-zero.
+fn run_jobs(jobs: @Vec<Job>) -> Result<(), LoadError>
+    let env: Span<StrView> = env_iter()
+    var envs: Vec<Vec<StrView>> = vec_new<Vec<StrView>>()
+    for i in 0..jobs.len()
+        envs.push(job_environment(env, jobs[i].cache.as_view()))
+    print("{LOAD}cache each job's own empty RITZ_CACHE_DIR=DIR/{CACHE_DIR}\n")
+    print("{LOAD}sources the copies' identical files share one blob each in the pool\n")
+    let start = Start {
+        calls: call_reads(SYSCALL_ROOT), cpus: cpu_reads(CPU_ROOT), observer: observer_now(),
+        ns: now_nanos()
+    }
+    var run = Running {
+        children: vec_new<Child>(), exits: vec_new<Option<i32>>(), outputs: vec_new<Output>(),
+        left: jobs.len(), failed: 0
+    }
+    for i in 0..jobs.len()
+        spawn_job(@&run, @jobs[i], i, @envs[i])?
+    var first = Samples.new()
+    var all = Samples.new()
+    var drains: i64 = 0
+    while run.left > 0
+        let _open: bool = run.drain()
+        if drains % (DRAINS_PER_POLL * POLLS_PER_SAMPLE) == 0
+            let compilers: i64 = compilers_now()
+            let free: Option<i64> = read_number(FREE_BYTES)
+            if run.left == jobs.len()
+                first.add(compilers, free)
+            all.add(compilers, free)
+        if drains % DRAINS_PER_POLL == 0
+            run.poll(jobs, @start, @first)?
+        drains += 1
+        if run.left > 0
+            sleep_ms(DRAIN_MS)
+    report("all", @start, @all)
+    var closing: i64 = 0
+    while run.drain() and closing < CLOSE_DRAINS
+        sleep_ms(DRAIN_MS)
+        closing += 1
+    run.keep_output(jobs)
+    if run.failed > 0
+        return Err(LoadError.Failed(run.failed))
+    Ok(())
+
+# Run the jobs file `path` names: true when every job started and exited 0.
+pub fn run_load(path: StrView) -> bool
+    let text: String = match read_file(path)
+        Ok(t) => t
+        Err(e) =>
+            print("[selfbuild] FAIL cannot read {path}: errno {e.code()}\n")
+            return false
+    let outcome: Result<(), LoadError> = match jobs_of_text(text.as_view())
+        Ok(jobs) =>
+            print("{LOAD}{jobs.len()} jobs at once\n")
+            run_jobs(@jobs)
+        Err(e) => Err(LoadError.Jobs(e))
+    match outcome
+        Ok(_) => true
+        Err(why) =>
+            why.report(path)
+            false

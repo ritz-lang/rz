@@ -1,0 +1,132 @@
+# counters: what the counter tools (sysrate, fwdrate, and the self-build
+# boot's selfbuild_check) share: reading the kernel's /sys counters, one
+# directory per numbered object, and the flags that place a window.
+import ritzlib.fs { DirIter, dir_open, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from_i64 }
+import ritzlib.strview { StrView }
+import ritzlib.sys { DT_DIR }
+import trace_abi.report { syscall_label }
+import tracetools.forwards {
+    Bucket, CallRead, CpuRead, KindCount, TimeRead, buckets_of_text, kinds_of_text, time_of_text
+}
+
+# Where the kernel serves its per-syscall and per-CPU counters.
+pub const SYSCALL_ROOT: StrView = "/sys/syscall"
+pub const CPU_ROOT: StrView = "/sys/cpu"
+const AFTER_FLAG: StrView = "--after"
+const OUT_FLAG: StrView = "--out"
+
+# The numeric directory names under `root`; none when it can't be read.
+pub fn ids_under(root: StrView) -> Vec<i64>
+    var ids: Vec<i64> = vec_new<i64>()
+    var it: DirIter = match dir_open(root)
+        Ok(opened) => opened
+        Err(_) => return ids
+    loop
+        let entry = match it.next_entry()
+            Some(found) => found
+            None => break
+        if entry.kind != DT_DIR
+            continue
+        match entry.name.parse_i64()
+            Some(n) => ids.push(n)
+            None => pass
+    it.close()
+    ids
+
+# `<root>/<id>/<leaf>`'s trimmed text, or None when it can't be read (the
+# object is gone).
+pub fn leaf_text(root: StrView, id: i64, leaf: StrView) -> Option<String>
+    let num = string_from_i64(id)
+    let dir = path_join(root, num.as_view())
+    let path = path_join(dir.as_view(), leaf)
+    match read_file(path.as_view())
+        Ok(text) => Some(String.from(text.as_view().trim()))
+        Err(_) => None
+
+# `<root>/<id>/<leaf>` as a number, or None when it can't be read or is not
+# one.
+pub fn leaf_number(root: StrView, id: i64, leaf: StrView) -> Option<i64>
+    match leaf_text(root, id, leaf)
+        Some(text) => text.as_view().parse_i64()
+        None => None
+
+# Every syscall's dispatches and forwards now, under `root` (SYSCALL_ROOT),
+# named as strace names them.
+pub fn call_reads(root: StrView) -> Vec<CallRead>
+    var out: Vec<CallRead> = vec_new<CallRead>()
+    let nrs = ids_under(root)
+    for i in 0..nrs.len()
+        let calls: i64 = match leaf_number(root, nrs[i], "count")
+            Some(n) => n
+            None => continue
+        match leaf_number(root, nrs[i], "forwarded")
+            Some(f) =>
+                let name: String = syscall_label(nrs[i] as u64)
+                out.push(CallRead { nr: nrs[i], name: name, calls: calls, forwarded: f })
+            None => pass
+    out
+
+# One CPU's counters now, or None when a file can't be read.
+fn cpu_read(root: StrView, cpu: i64) -> Option<CpuRead>
+    let busy: i64 = leaf_number(root, cpu, "busy_ns")?
+    let idle: i64 = leaf_number(root, cpu, "idle_ns")?
+    let steal: i64 = leaf_number(root, cpu, "steal_ns")?
+    let forwards: i64 = leaf_number(root, cpu, "forwards")?
+    let buckets: Vec<Bucket> = match leaf_text(root, cpu, "stretches")
+        Some(text) => buckets_of_text(text.as_view())?
+        None => vec_new<Bucket>()
+    let kinds: Vec<KindCount> = match leaf_text(root, cpu, "forward_kinds")
+        Some(text) => kinds_of_text(text.as_view())?
+        None => vec_new<KindCount>()
+    let time: TimeRead = match leaf_text(root, cpu, "time")
+        Some(text) => time_of_text(text.as_view())?
+        None => TimeRead.empty()
+    Some(CpuRead {
+        cpu: cpu, busy_ns: busy, idle_ns: idle, steal_ns: steal, forwards: forwards,
+        buckets: buckets, kinds: kinds, time: time
+    })
+
+# Every CPU's counters now, under `root` (CPU_ROOT); a CPU missing a
+# counter has no row.
+pub fn cpu_reads(root: StrView) -> Vec<CpuRead>
+    var out: Vec<CpuRead> = vec_new<CpuRead>()
+    let cpus = ids_under(root)
+    for i in 0..cpus.len()
+        match cpu_read(root, cpus[i])
+            Some(r) => out.push(r)
+            None => pass
+    out
+
+# A whole number above 0, or None.
+pub fn positive(text: StrView) -> Option<i64>
+    match text.parse_i64()
+        Some(n) => if n > 0 then Some(n) else None
+        None => None
+
+# The leading flags: the window's delay in seconds, the report's file, and
+# the index of the first argument after them.
+pub struct Flags
+    delay: i64
+    out: Option<StrView>
+    first: i64
+
+# `--after DELAY` and `--out FILE`, in either order, after the program's
+# name; None for a flag without its value, or a DELAY that is not a whole
+# number above 0.
+pub fn flags_of(args: Span<StrView>) -> Option<Flags>
+    var flags = Flags { delay: 0, out: None, first: 1 }
+    while flags.first + 1 < args.len
+        let flag: StrView = args[flags.first]
+        let value: StrView = args[flags.first + 1]
+        if flag.eq(AFTER_FLAG)
+            flags.delay = positive(value)?
+        else if flag.eq(OUT_FLAG)
+            flags.out = Some(value)
+        else
+            break
+        flags.first += 2
+    Some(flags)

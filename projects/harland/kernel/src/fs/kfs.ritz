@@ -41,7 +41,8 @@ import ritzlib.strview { strview_from_bytes }
 import arch.x86_64.tsc { time_ns }
 import drivers.rtc { realtime_ns_now }
 import fs.file_clock { FileClock }
-import mm.heap { kalloc, kfree, heap_get_free }
+import mm.heap { kalloc, kfree, kalloc_for, kfree_for, heap_get_free }
+import mm.heap_use { HeapUse }
 import mm.pmm { PAGE_SIZE, pmm_get_total_pages, pmm_get_free_pages }
 pub import fs.space { KfsSpace }
 import fs.space { StoreFiles, KFS_SPACE_UNIT, memory_space, pool_space }
@@ -57,7 +58,8 @@ import ritzlib.fmt.digits { fmt_u64_into }
 import ritzlib.memory { Allocator }
 import goliath.blob_store {
     MemoryBlobStore, memory_store_new_in, memory_store_count,
-    memory_store_capacity, memory_store_free, memory_store_get_span
+    memory_store_capacity, memory_store_free, memory_store_get_span, memory_store_total_size,
+    memory_store_borrowed_size
 }
 import goliath.namespace {
     Namespace, namespace_new, namespace_exists, namespace_read, namespace_write,
@@ -151,10 +153,10 @@ pub fn storage_mode(storage: *VirtioBlkDevice, first_boot: bool) -> StorageMode
 # ============================================================================
 
 fn kfs_alloc(ctx: *u8, len: i64) -> *u8
-    kalloc(len as u64)
+    kalloc_for(len as u64, HeapUse.RamTree)
 
 fn kfs_free(ctx: *u8, p: *u8, len: i64) -> i32
-    kfree(p)
+    if kfree_for(p, len as u64, HeapUse.RamTree) then 0 else -1
 
 fn kfs_allocator() -> Allocator
     Allocator { ctx: null, alloc: kfs_alloc, free: kfs_free }
@@ -1694,7 +1696,7 @@ pub fn kfs_pool_hold(tree: Tree, h: @FileHandle) -> Option<HeldFile>
         Ok(now) => now
         Err(_) => return None
     let place: i64 = g_pool_held.take(st.size)?
-    let room: *u8 = if st.size == 0 then null else kalloc(st.size)
+    let room: *u8 = if st.size == 0 then null else kalloc_for(st.size, HeapUse.HeldFiles)
     if room == null and st.size != 0
         g_pool_held.give(place)
         return None
@@ -1713,7 +1715,7 @@ pub fn kfs_pool_hold(tree: Tree, h: @FileHandle) -> Option<HeldFile>
 pub fn kfs_held_free(copy: HeldFile)
     g_pool_held.give(copy.place)
     if copy.bytes.len > 0
-        kfree(copy.bytes.ptr)
+        let _ = kfree_for(copy.bytes.ptr, copy.bytes.len as u64, HeapUse.HeldFiles)
 
 # Whether the file is still as `copy` has it. Any CPU.
 pub fn kfs_held_is_current(copy: @HeldFile) -> bool
@@ -1726,6 +1728,15 @@ pub fn kfs_held_read(copy: @HeldFile, off: u64, out: [u8]) -> Option<i64>
 # The bytes the copies of every open fd take.
 pub fn kfs_held_bytes() -> u64
     g_pool_held.used
+
+# The bytes of the RAM tree's file and directory contents its store owns:
+# not the initramfs files it borrows.
+pub fn kfs_ram_file_bytes() -> u64
+    memory_store_total_size(@g_kfs_store) - memory_store_borrowed_size(@g_kfs_store)
+
+# The memory the storage pool's caches hold (fs/persist.ritz cache_bytes).
+pub fn kfs_pool_cache_bytes() -> u64
+    g_kfs_persist.cache_bytes()
 
 # Whether this CPU may call the pool (kfs_pool_*): only the BSP.
 pub fn kfs_reaches_pool() -> bool

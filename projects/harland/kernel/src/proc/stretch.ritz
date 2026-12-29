@@ -1,0 +1,375 @@
+# Harland's non-preemptible stretches per CPU (/sys/cpu/<n>/stretch and
+# /sys/cpu/<n>/stretches, docs/SMP_SCALE.md 4.7)
+#
+# The kernel is not preemptible: from the moment a CPU enters it from user
+# mode, or switches onto a process's kernel context, until it returns to
+# user mode, switches again or goes idle, nothing else runs there. That is
+# one stretch. Interrupts taken in kernel mode lengthen the stretch they
+# land in, as they delay what it was doing.
+#
+# Hooks: arch/x86_64/simd.ritz opens a stretch on every entry from user
+# mode and closes it on every return; proc/sched.ritz closes it at each
+# switch and opens the next one unless the CPU goes idle. The syscall,
+# interrupt and exception handlers name what the stretch is for: its
+# site. A process's site is remembered, so the stretch that resumes it
+# (a forwarded call running on the BSP, a call that blocked) carries the
+# site of the call it is finishing.
+#
+# Each finished stretch is also counted in one of STRETCH_BUCKETS duration
+# buckets, which keep the site of the last stretch counted in them. Counts
+# only rise, so a reader takes a window's buckets as the difference of two
+# reads: a bucket whose count rose has a last site from inside the window,
+# and the highest such bucket bounds the window's longest stretch. Bucket 0
+# holds the stretches under the budget, bucket k the ones from budget
+# * 2^(k-1) up to budget * 2^k, and the last has no upper edge; so the
+# stretches over budget are a count, not an estimate. The budget is set in
+# TSC cycles once the TSC is calibrated (stretch_set_budget); a stretch that
+# ends before then is in no bucket.
+#
+# The same hooks say where a CPU's time goes (/sys/cpu/<n>/time). A
+# finished stretch's time, less the interrupt handlers that ran inside it,
+# goes to its cause: its own processes' system calls, a forwarded call
+# (proc/forwards.ritz turns the call's site into a forward one, which the
+# process keeps for the stretch that resumes it on the BSP), an exception
+# or interrupt from user mode, or no user cause. User time runs from a return to user
+# mode to the next entry. arch/x86_64/exceptions.ritz times each hardware
+# interrupt handler; one that switches away (the tick preempting) ends at
+# the switch. A handler on the idle context counts apart, as the idle time
+# (proc/cputime.ritz) includes it. The BSP also keeps its forwarded calls'
+# time by syscall number. The parts count finished spans only: a stretch,
+# a user span or a handler still open is counted when it ends.
+#
+# Each CPU writes only its own clock, and a process's site is written only
+# by the CPU running it, with plain stores. A reader on another CPU can see
+# a record half-written; the next read is right. Times are TSC cycles: the
+# reader converts. No hardware access: the host tests run it as is
+# (test/test_stretch.ritz).
+
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import arch.x86_64.cpu_map { MAX_CPUS }
+import proc.cputime { cycles_between }
+import proc.table { MAX_PROCS, PROC_BSP_CPU, proc_current_slot, proc_current_pid }
+import syscall.dispatch { SYSCALL_TABLE_SIZE, syscall_slot }
+
+# What a stretch was for.
+pub enum Site
+    Kernel          # no user cause: a kernel thread, a process's first entry
+    Syscall(u64)    # a system call made where it runs, by number
+    Forward(u64)    # a forwarded system call, by number
+    Vector(u64)     # an interrupt or exception taken from user mode, by vector
+
+impl Site
+    # The name /sys gives its kind: `kernel`, `syscall`, `forward` or
+    # `vector`.
+    pub fn kind_name(self: @Site) -> StrView
+        match *self
+            Site.Kernel => "kernel"
+            Site.Syscall(_) => "syscall"
+            Site.Forward(_) => "forward"
+            Site.Vector(_) => "vector"
+
+    # Its syscall number or vector; None for a kernel site.
+    pub fn number(self: @Site) -> Option<u64>
+        match *self
+            Site.Kernel => None
+            Site.Syscall(nr) => Some(nr)
+            Site.Forward(nr) => Some(nr)
+            Site.Vector(v) => Some(v)
+
+    # The same call, forwarded; any other site as it is.
+    pub fn forwarded(self: Site) -> Site
+        match self
+            Site.Syscall(nr) => Site.Forward(nr)
+            _ => self
+
+# One finished stretch: how long it held the CPU, and why.
+pub struct Stretch
+    cycles: u64
+    site: Site
+
+# The budget a stretch should stay under (SMP_SCALE.md 4.7): bucket 1's
+# lower edge.
+pub const STRETCH_BUDGET_US: u64 = 100
+const NS_PER_US: u64 = 1000
+
+# The duration buckets each CPU counts its stretches in.
+pub const STRETCH_BUCKETS: i64 = 16
+
+# One duration bucket: the stretches counted in it since boot, and the site
+# of the last one (Site.Kernel while the count is 0).
+pub struct StretchBucket
+    count: u64
+    last: Site
+
+# The bucket a stretch of `cycles` falls in when the budget is `budget`
+# cycles (above 0): 0 under it, then k for budget * 2^(k-1) <= cycles <
+# budget * 2^k, the last bucket open above.
+pub fn stretch_bucket_of(cycles: u64, budget: u64) -> i64
+    if cycles < budget
+        return 0
+    var bucket: i64 = 1
+    var edge: u64 = budget
+    # cycles >= 2 * edge, without forming 2 * edge.
+    while bucket < STRETCH_BUCKETS - 1 and cycles / 2 >= edge
+        edge = edge * 2
+        bucket += 1
+    bucket
+
+# Bucket `bucket`'s lower edge in ns: 0, then the budget times a power of
+# two. Exact, as the budget is a whole number of microseconds.
+pub fn stretch_bucket_floor_ns(bucket: i64) -> u64
+    if bucket <= 0
+        return 0
+    (STRETCH_BUDGET_US * NS_PER_US) << ((bucket - 1) as u64)
+
+# Where a CPU's time went since boot, in TSC cycles. A stretch's parts
+# exclude the interrupt handlers inside it, which are `irq`.
+pub struct TimeParts
+    user: u64           # user mode
+    syscall: u64        # its own processes' system calls
+    forward: u64        # forwarded system calls
+    vector: u64         # exceptions and interrupts from user mode, outside the handlers
+    kernel: u64         # stretches with no user cause
+    irq: u64            # interrupt handlers, outside the idle context
+    idle_irq: u64       # interrupt handlers on the idle context
+
+# One CPU's stretch record, in TSC cycles.
+pub struct StretchClock
+    open: bool          # a stretch began at `since` and has not ended
+    since: u64
+    site: Site          # the open stretch's cause
+    longest: Stretch    # the longest finished stretch since boot
+    budget: u64         # bucket 1's lower edge in cycles; 0: not yet known
+    buckets: [STRETCH_BUCKETS]StretchBucket
+    in_user: bool       # in user mode since `user_since`
+    user_since: u64
+    in_irq: bool        # in an interrupt handler since `irq_since`
+    irq_since: u64
+    irq_in_open: u64    # handler cycles inside the open stretch
+    parts: TimeParts
+
+impl StretchClock
+    # A CPU with no stretch open and none recorded, bucketing against
+    # `budget` cycles (0: count none until it is set).
+    pub fn new(budget: u64) -> StretchClock
+        let none = Stretch { cycles: 0, site: Site.Kernel }
+        StretchClock { open: false, since: 0, site: Site.Kernel, longest: none, budget: budget }
+
+    # Bucket `bucket`'s record; an empty one for an index outside the table.
+    pub fn bucket(self: @StretchClock, bucket: i64) -> StretchBucket
+        if not (0 <= bucket < STRETCH_BUCKETS)
+            return StretchBucket { count: 0, last: Site.Kernel }
+        self.buckets[bucket]
+
+    # A stretch for `site` begins at `now`. One still open ends there
+    # first, and so does user mode.
+    pub fn begin(self: @&StretchClock, now: u64, site: Site)
+        self.end(now)
+        if self.in_user
+            self.parts.user = self.parts.user + cycles_between(self.user_since, now)
+            self.in_user = false
+        self.open = true
+        self.since = now
+        self.site = site
+        self.irq_in_open = 0
+
+    # The open stretch is for `site`. With none open, the next begin sets
+    # its own.
+    pub fn name(self: @&StretchClock, site: Site)
+        self.site = site
+
+    # The CPU returns to user mode at `now`: the open stretch ends and user
+    # time begins.
+    fn leave(self: @&StretchClock, now: u64)
+        self.end(now)
+        self.in_user = true
+        self.user_since = now
+
+    # An interrupt handler starts at `now`. A nested one is part of the
+    # first.
+    fn irq_enter(self: @&StretchClock, now: u64)
+        if self.in_irq
+            return
+        self.in_irq = true
+        self.irq_since = now
+
+    # The interrupt handler ends at `now`, or switches away: its time is
+    # taken off the open stretch, or is idle time's when none is open.
+    # Nothing when no handler is running.
+    fn irq_leave(self: @&StretchClock, now: u64)
+        if not self.in_irq
+            return
+        self.in_irq = false
+        let cycles: u64 = cycles_between(self.irq_since, now)
+        if not self.open
+            self.parts.idle_irq = self.parts.idle_irq + cycles
+            return
+        self.parts.irq = self.parts.irq + cycles
+        self.irq_in_open = self.irq_in_open + cycles
+
+    # The open stretch's cycles up to `now`, less its interrupt handlers'.
+    fn own_cycles(self: @StretchClock, now: u64) -> u64
+        let cycles: u64 = cycles_between(self.since, now)
+        if self.irq_in_open >= cycles then 0 else cycles - self.irq_in_open
+
+    # `cycles` of the open stretch's own time, to its cause's part.
+    fn charge(self: @&StretchClock, cycles: u64)
+        match self.site
+            Site.Kernel => self.parts.kernel = self.parts.kernel + cycles
+            Site.Vector(_) => self.parts.vector = self.parts.vector + cycles
+            Site.Syscall(_) => self.parts.syscall = self.parts.syscall + cycles
+            Site.Forward(_) => self.parts.forward = self.parts.forward + cycles
+
+    # The open stretch ends at `now`: its own time goes to its cause, it is
+    # counted in its bucket, and is the longest if it is longer than every
+    # one before. Nothing when none is open.
+    pub fn end(self: @&StretchClock, now: u64)
+        if not self.open
+            return
+        self.charge(self.own_cycles(now))
+        self.open = false
+        let cycles: u64 = cycles_between(self.since, now)
+        if cycles > self.longest.cycles
+            self.longest = Stretch { cycles: cycles, site: self.site }
+        if self.budget == 0
+            return
+        let at: i64 = stretch_bucket_of(cycles, self.budget)
+        self.buckets[at] = StretchBucket { count: self.buckets[at].count + 1, last: self.site }
+
+# The last site each process slot's process gave a stretch, and that
+# process's pid: a new pid in the slot has none until its own, and a
+# kernel thread (pid 0) never has one.
+struct ProcSite
+    pid: u64
+    site: Site
+
+var g_clocks: [MAX_CPUS]StretchClock
+var g_proc_sites: [MAX_PROCS]ProcSite
+var g_budget: u64 = 0                   # every clock's budget, in cycles
+# The BSP's forwarded-call cycles, by syscall table slot (syscall_slot).
+var g_bsp_forward: [SYSCALL_TABLE_SIZE]u64
+
+fn known_cpu(cpu: i32) -> bool
+    0 <= cpu < MAX_CPUS
+
+fn known_slot(slot: i32) -> bool
+    0 <= slot < MAX_PROCS
+
+# Every CPU and slot back to no record, keeping the budget: a host test's
+# fresh start.
+pub fn stretch_reset()
+    for cpu in 0..MAX_CPUS
+        g_clocks[cpu] = StretchClock.new(g_budget)
+    for slot in 0..MAX_PROCS
+        g_proc_sites[slot] = ProcSite { pid: 0, site: Site.Kernel }
+    for i in 0..SYSCALL_TABLE_SIZE
+        g_bsp_forward[i] = 0
+
+# The budget is `cycles` TSC cycles on every CPU from now on: the TSC
+# calibration's STRETCH_BUDGET_US (arch/x86_64/tsc_boot.ritz), before any
+# AP starts.
+pub fn stretch_set_budget(cycles: u64)
+    g_budget = cycles
+    for cpu in 0..MAX_CPUS
+        g_clocks[cpu].budget = cycles
+
+# Before CPU `cpu`'s open stretch ends at `now`: on the BSP, a forwarded
+# call's own cycles go to its syscall's row too.
+fn note_serving(cpu: i32, now: u64)
+    let c: @StretchClock = @g_clocks[cpu]
+    if cpu != PROC_BSP_CPU or not c.open
+        return
+    match c.site
+        Site.Forward(nr) =>
+            match syscall_slot(nr)
+                Some(i) => g_bsp_forward[i] = g_bsp_forward[i] + c.own_cycles(now)
+                None => pass
+        _ => pass
+
+# CPU `cpu` entered the kernel from user mode at `now`. Its cause is named
+# by the handler (stretch_name); until then it is a kernel one.
+pub fn stretch_enter(cpu: i32, now: u64)
+    if known_cpu(cpu)
+        note_serving(cpu, now)
+        g_clocks[cpu].begin(now, Site.Kernel)
+
+# The stretch open on CPU `cpu` is for `site`, on behalf of process `pid`
+# in `slot`, which remembers it for the stretch that resumes it.
+pub fn stretch_name(cpu: i32, slot: i32, pid: u64, site: Site)
+    if known_cpu(cpu)
+        g_clocks[cpu].name(site)
+    if known_slot(slot)
+        g_proc_sites[slot] = ProcSite { pid: pid, site: site }
+
+# The stretch open on CPU `cpu` is for `site`, on behalf of the process
+# running there.
+pub fn stretch_name_current(cpu: i32, site: Site)
+    stretch_name(cpu, proc_current_slot(), proc_current_pid(), site)
+
+# The call the process in `slot` is making on CPU `cpu` is forwarded: its
+# site is a forward one until its next is named.
+pub fn stretch_mark_forwarded(cpu: i32, slot: i32)
+    if known_cpu(cpu) and g_clocks[cpu].open
+        g_clocks[cpu].site = g_clocks[cpu].site.forwarded()
+    if known_slot(slot)
+        g_proc_sites[slot].site = g_proc_sites[slot].site.forwarded()
+
+# CPU `cpu` returned to user mode at `now`.
+pub fn stretch_leave(cpu: i32, now: u64)
+    if known_cpu(cpu)
+        note_serving(cpu, now)
+        g_clocks[cpu].leave(now)
+
+# CPU `cpu` switched at `now` to process `pid` in `slot`, or to its idle
+# context for a slot below 0, where no stretch runs. An interrupt handler
+# that switched ends here.
+pub fn stretch_switch(cpu: i32, now: u64, slot: i32, pid: u64)
+    if not known_cpu(cpu)
+        return
+    g_clocks[cpu].irq_leave(now)
+    note_serving(cpu, now)
+    if not known_slot(slot)
+        g_clocks[cpu].end(now)
+        return
+    let kept: ProcSite = g_proc_sites[slot]
+    let site: Site = if pid != 0 and kept.pid == pid then kept.site else Site.Kernel
+    g_clocks[cpu].begin(now, site)
+
+# CPU `cpu` starts an interrupt handler at `now`.
+pub fn stretch_irq_enter(cpu: i32, now: u64)
+    if known_cpu(cpu)
+        g_clocks[cpu].irq_enter(now)
+
+# CPU `cpu`'s interrupt handler returns at `now`.
+pub fn stretch_irq_leave(cpu: i32, now: u64)
+    if known_cpu(cpu)
+        g_clocks[cpu].irq_leave(now)
+
+# CPU `cpu`'s longest finished stretch since boot; none for an index
+# outside the table or a CPU that never had one.
+pub fn stretch_longest(cpu: i32) -> Option<Stretch>
+    if not known_cpu(cpu) or g_clocks[cpu].longest.cycles == 0
+        return None
+    Some(g_clocks[cpu].longest)
+
+# CPU `cpu`'s bucket `bucket` (0 to STRETCH_BUCKETS - 1); None for either
+# index outside its table.
+pub fn stretch_bucket(cpu: i32, bucket: i64) -> Option<StretchBucket>
+    if not known_cpu(cpu) or not (0 <= bucket < STRETCH_BUCKETS)
+        return None
+    Some(g_clocks[cpu].bucket(bucket))
+
+# Where CPU `cpu`'s time went since boot, its finished spans only; None for
+# an index outside the table.
+pub fn stretch_time(cpu: i32) -> Option<TimeParts>
+    if not known_cpu(cpu)
+        return None
+    Some(g_clocks[cpu].parts)
+
+# The BSP's cycles serving forwarded calls of syscall `nr` since boot; 0
+# for a number the table cannot hold.
+pub fn stretch_forward_cycles(nr: u64) -> u64
+    match syscall_slot(nr)
+        Some(i) => g_bsp_forward[i]
+        None => 0
