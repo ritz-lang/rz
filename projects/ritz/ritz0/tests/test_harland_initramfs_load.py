@@ -15,6 +15,11 @@ serial, io, the kernel heap (an arena) and the virtio-blk driver: it serves a
 TAR this test writes and fails every 4th read once. Exit codes name the
 failed claim. The boot-level check is
 projects/harland/tools/test_tier1_boot.sh.
+
+The program is built as the kernel is, by ritz1: under ritz0 every module
+importing goliath re-emits its ~2,000 generic instances in Python, ~1,000
+CPU-s that timed out in a loaded unit suite (#7555). Its objects are
+unoptimized (rllvm): clang -O2 of the same IR cost ~160 CPU-s more.
 """
 
 import io
@@ -303,7 +308,8 @@ pub fn main(args: Span<StrView>) -> i32
 def _build(pkg, scenarios):
     """Build the stub tree, the REAL kernel modules and `scenarios` (module
     name -> source) as a package depending on boot_abi, goliath and
-    cryptosec (as harland's ritz.toml does): the executable."""
+    cryptosec (as harland's ritz.toml does), with ritz1 at opt-level 0: the
+    executable."""
     sources = dict(STUBS)
     for rel in REAL:
         sources[rel] = (KERNEL_SRC / rel).read_text()
@@ -326,9 +332,13 @@ cryptosec = {{ path = "{PROJECTS / 'cryptosec'}" }}
 [[bin]]
 name = "t"
 entry = "t::main"
+
+[bin.t.flags]
+opt-level = 0
 """)
     env = dict(os.environ, RITZ_PATH=str(RITZ_ROOT))
-    build = subprocess.run([sys.executable, str(RITZ_ROOT / "build.py"), "build", str(pkg)],
+    build = subprocess.run([sys.executable, str(RITZ_ROOT / "build.py"), "build", "--compiler", "ritz1",
+                            str(pkg)],
                            cwd=RITZ_ROOT, env=env, capture_output=True, text=True, timeout=600)
     exe = pkg / "build" / "debug" / "t"
     assert build.returncode == 0 and exe.exists(), f"build failed:\n{build.stdout[-3000:]}{build.stderr[-3000:]}"
@@ -336,7 +346,7 @@ entry = "t::main"
 
 
 @pytest.fixture(scope="module")
-def program(tmp_path_factory):
+def program(tmp_path_factory, ritz1, rllvm):
     """The one build every scenario in this file runs."""
     return _build(tmp_path_factory.mktemp("pkg"),
                   {SCENARIOS["initramfs"]: INITRAMFS, SCENARIOS["borrowed"]: KFS_BORROWED,
