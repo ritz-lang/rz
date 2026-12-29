@@ -5,6 +5,8 @@ set -uo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 SP="$HERE/smoke-plan.sh"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
+# Every run ends by trimming the compiler cache: never the host's store.
+export RITZ_CACHE_DIR="$T/cache/cas"
 fails=0
 ok()  { echo "ok   - $1"; }
 bad() { echo "FAIL - $1"; fails=$((fails + 1)); }
@@ -797,5 +799,57 @@ git checkout -q --detach "$base"; change docs/below.md >/dev/null
 git cherry-pick "$one" >/dev/null; publish "rz-train/picked" HEAD
 bash "$SP" check "$two" "$tip_q" >/dev/null; eq "$?" 0 "an earlier commit a train cherry-picked is not the car's"
 git checkout -q main
+
+# 5. Every run ends by trimming the compiler cache to its cap, as a full gate
+# does (ci_local.trim_cas), with the tree's own cas.py.  Last in this file:
+# the cas.py it copies in is untracked, and change() would commit it.
+# The store is $RITZ_CACHE_DIR, private to this file (top).
+export RZ_SMOKE_RUNNER="$T/runner" RITZ_CACHE_MAX_BYTES=300000
+# fill_store: ten 100 KB objects, oldest first: 1 MB against a 300 KB cap.
+fill_store() {
+    local i k
+    for i in 0 1 2 3 4 5 6 7 8 9; do
+        k="aa$i$(printf '%062d' 0)"; mkdir -p "$RITZ_CACHE_DIR/objects/aa"
+        head -c 100000 /dev/zero > "$RITZ_CACHE_DIR/objects/aa/$k.o"
+        touch -d "-$((10 - i)) min" "$RITZ_CACHE_DIR/objects/aa/$k.o"
+    done
+}
+store_bytes() { find "$RITZ_CACHE_DIR/objects" -type f -printf '%s\n' | awk '{ s += $1 } END { print s + 0 }'; }
+under_cap() { [[ "$(store_bytes)" -le "$RITZ_CACHE_MAX_BYTES" ]]; }
+quote_of() { echo "smoke $h12 [smoke tools-ratchets] EXIT=$1"; }
+git reset -q --hard "$(change docs/trim.md)"; h12="$(git rev-parse --short=12 HEAD)"
+mkdir -p projects/ritz; cp "$HERE/../../../projects/ritz/cas.py" projects/ritz/cas.py
+
+fill_store; out="$(bash "$SP" run 2>"$T/err")"; rc=$?
+under_cap && ok "a passing run ends with the store under its cap" || bad "a passing run ends with the store under its cap ($(store_bytes) bytes)"
+eq "$rc $out" "0 $(quote_of 0)" "the trim leaves a passing run's EXIT and quote alone (its output is on stderr)"
+has "$(cat "$T/err")" "freed 700000 bytes from $RITZ_CACHE_DIR" "the trim says what it freed"
+fill_store; out="$(RZ_TEST_FAIL=smoke bash "$SP" run 2>/dev/null)"; rc=$?
+under_cap && ok "a failing run trims too" || bad "a failing run trims too ($(store_bytes) bytes)"
+eq "$rc $out" "1 $(quote_of 1)" "and keeps its EXIT and quote"
+fill_store; out="$(bash "$SP" run 2>&1)"
+eq "$(tail -1 <<<"$out")" "$(quote_of 0)" "in a 2>&1 log the quote is still the last line"
+
+# A trim that fails is a warning: the run's verdict is its targets'.
+mv projects/ritz/cas.py "$T/cas.py"; printf 'import sys\nsys.exit(3)\n' > projects/ritz/cas.py
+out="$(bash "$SP" run 2>"$T/err")"; rc=$?
+eq "$rc $out" "0 $(quote_of 0)" "a failing trim leaves a passing run's EXIT at 0"
+has "$(cat "$T/err")" "^warning: .*not trimmed" "and warns on stderr"
+out="$(RZ_TEST_FAIL=smoke bash "$SP" run 2>/dev/null)"; rc=$?
+eq "$rc $out" "1 $(quote_of 1)" "and a failing run's at 1"
+mv "$T/cas.py" projects/ritz/cas.py
+
+# Rooms share one store: a trim already under way (the lock held) is
+# enough, and this run skips its own rather than wait or scan twice.
+fill_store; mkdir -p "$RITZ_CACHE_DIR"
+flock "$RITZ_CACHE_DIR/.smoke-gc.lock" sleep 60 & holder=$!
+until_true '! flock -n "$RITZ_CACHE_DIR/.smoke-gc.lock" true' || bad "the holder takes the trim lock"
+SECONDS=0; out="$(bash "$SP" run 2>"$T/err")"; rc=$?
+eq "$rc $out" "0 $(quote_of 0)" "a held trim lock leaves EXIT and quote alone"
+under_cap && bad "a held trim lock skips the trim (the store was trimmed)" || ok "a held trim lock skips the trim"
+has "$(cat "$T/err")" "trim .*skipped" "and says so"
+[[ $SECONDS -lt 30 ]] && ok "without waiting for the lock" || bad "without waiting for the lock (${SECONDS}s)"
+kill "$holder"; wait "$holder" 2>/dev/null
+unset RZ_SMOKE_RUNNER RITZ_CACHE_MAX_BYTES
 
 echo; [[ $fails -eq 0 ]] && echo "all passed" || { echo "$fails failed"; exit 1; }

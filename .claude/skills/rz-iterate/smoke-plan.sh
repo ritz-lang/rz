@@ -201,6 +201,13 @@
 # everything; `run` without --resume starts it afresh.  A target that passes
 # after ritz1-bootstrap failed is not recorded: it ran on old binaries.
 #
+# Cache trim: every run, red or green, ends by trimming the shared compiler
+# cache with the tree's own `cas.py gc` (cap $RITZ_CACHE_MAX_BYTES, default
+# 4 GiB of objects), as every full gate does, before it prints the quote.
+# ~3 s on toffee's 264k-file store (2.6 s with nothing to free, 6.6 s freeing
+# 4 GiB), so every run trims.  A trim held by another run is skipped, and a
+# failed one is a warning: neither changes EXIT.
+#
 # Env (tests): RZ_SMOKE_RUNNER, a program run as `<runner> <target>
 # <command>` instead of `bash -c <command>`; RZ_SMOKE_SLOT_DIR, where the slot
 # locks go (default /tmp/rz-smoke-slots); RZ_SMOKE_POLL, seconds between tries
@@ -570,6 +577,26 @@ take_slot() {
     done
 }
 
+# trim_cache: bound the shared compiler cache to its cap with the tree's own
+# `cas.py gc`, as every full gate ends (ci_local.trim_cas): a host that runs
+# rooms but few gates otherwise grows it without limit (104 GB on
+# omegalisk).  Its output goes to stderr and its failure is a warning: the
+# run's verdict is its targets'.  Rooms share the store, so a trim already
+# under way is enough: the lock is taken without waiting, and the loser skips.
+# The store is cas.default_root's.
+trim_cache() {
+    local store="${RITZ_CACHE_DIR:-$HOME/.cache/ritz/cas}" cas="$ROOT/projects/ritz/cas.py"
+    [[ -f "$cas" ]] || { echo "warning: no $cas: compiler cache not trimmed" >&2; return 0; }
+    mkdir -p "$store" 2>/dev/null || { echo "warning: can't create $store: compiler cache not trimmed" >&2; return 0; }
+    {
+        if ! flock -n 7; then
+            echo "smoke-plan: another run is trimming $store: trim skipped" >&2
+        elif ! (cd "$ROOT" && python3 "$cas" gc) 7>&- 8>&- 9>&- >&2; then
+            echo "warning: \`cas.py gc\` failed: compiler cache not trimmed" >&2
+        fi
+    } 7>>"$store/.smoke-gc.lock"
+}
+
 # cmd_run [--resume] [<rev-range>] [+<target>...]
 cmd_run() {
     local head t rc=0 r names=() failed=() lock slots a args=() resume="" record key stale=""
@@ -628,6 +655,7 @@ cmd_run() {
     done
     [[ "$(git -C "$ROOT" rev-parse HEAD)" == "$head" ]] || { rc=99; echo "HEAD moved during the run" >&2; }
     [[ ${#failed[@]} -eq 0 ]] || echo "FAILED: ${failed[*]}" >&2
+    trim_cache
     echo "smoke ${head:0:12} [${names[*]}] EXIT=$rc"
     return $rc
 }
