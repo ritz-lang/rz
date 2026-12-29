@@ -136,8 +136,11 @@ struct ClassCache
     full: SlabRing
     empty: SlabRing
     remote_hint: u64            # atomic: a remote free may have reached a full slab
-    cache: [SLAB_CACHE_MAX]CachedObject  # the oldest first
-    cached: i64                 # how many: the owner writes it, a count reads it
+    objects: [SLAB_CACHE_MAX]CachedObject  # the cache, the oldest first
+    # How many: the owner writes it plainly (an atomic store is a locked
+    # instruction the fast path must not pay), and cached() reads it with
+    # atomic_load for a recent count, as a remote free reads live_bits.
+    cached: i64
 
 struct CpuSlabs
     classes: [SLAB_CLASSES]ClassCache
@@ -230,7 +233,7 @@ impl SlabHeap
                 self.percpu[c].classes[k].full = SlabRing.new()
                 self.percpu[c].classes[k].empty = SlabRing.new()
                 atomic_store(@self.percpu[c].classes[k].remote_hint, 0)
-                atomic_store(@self.percpu[c].classes[k].cached, 0)
+                self.percpu[c].classes[k].cached = 0
             self.percpu[c].slot_lock = spin_new()
             spin_set_irqsave(@self.percpu[c].slot_lock, irqsave)
             for w in 0..SLOT_WORDS
@@ -411,8 +414,8 @@ impl SlabHeap
         let cache: @&ClassCache = @&self.percpu[cpu].classes[k]
         if cache.cached > 0
             let n: i64 = cache.cached - 1
-            let o: CachedObject = cache.cache[n]
-            atomic_store(@cache.cached, n)
+            let o: CachedObject = cache.objects[n]
+            cache.cached = n
             Slab.holding(o.at).unstash(o.index)
             return Ok(o.at as *u8)
         match self.percpu[cpu].classes[k].partial.first()
@@ -536,8 +539,8 @@ impl SlabHeap
             self.spill(cpu, k, (cap + 1) / 2)
         let c: @&ClassCache = @&self.percpu[cpu].classes[k]
         let n: i64 = c.cached
-        c.cache[n] = CachedObject { at: addr, index: index }
-        atomic_store(@c.cached, n + 1)
+        c.objects[n] = CachedObject { at: addr, index: index }
+        c.cached = n + 1
         Ok(())
 
     # `s`, which an object just went back to, onto the list its live count
@@ -579,13 +582,13 @@ impl SlabHeap
         let c: @&ClassCache = @&self.percpu[cpu].classes[s.class()]
         var kept: i64 = 0
         for i in 0..c.cached
-            let o: CachedObject = c.cache[i]
+            let o: CachedObject = c.objects[i]
             if Slab.holding(o.at).at == s.at
                 s.unstash_free(o.at, o.index)
             else
-                c.cache[kept] = o
+                c.objects[kept] = o
                 kept += 1
-        atomic_store(@c.cached, kept)
+        c.cached = kept
         if s.live() == 0
             self.keep_empty(cpu, s)
         else
@@ -598,10 +601,10 @@ impl SlabHeap
         let c: @&ClassCache = @&self.percpu[cpu].classes[k]
         var out: [SLAB_CACHE_MAX]CachedObject = [CachedObject { at: 0, index: 0 }; SLAB_CACHE_MAX]
         for i in 0..n
-            out[i] = c.cache[i]
+            out[i] = c.objects[i]
         for i in n..c.cached
-            c.cache[i - n] = c.cache[i]
-        atomic_store(@c.cached, c.cached - n)
+            c.objects[i - n] = c.objects[i]
+        c.cached = c.cached - n
         for i in 0..n
             let back: Slab = Slab.holding(out[i].at)
             if not back.is_owned_by(cpu)
