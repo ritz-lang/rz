@@ -197,6 +197,7 @@ import lib.guestpath {
     resolved_path, walk_long_path, walk_path,
 }
 import lib.fcache { FileCache, LineSync }
+import lib.pagecache { Confirmed, Insert, PageCache }
 import lib.readahead { Check, ReadAhead, RunHit, RunRead, Stamp }
 import lib.names { FileNames }
 import lib.shmnames { ShmNames }
@@ -462,6 +463,8 @@ var g_arena_used: *u8
 var g_refs: *i64
 var g_cache: *FileCache
 var g_ra: *ReadAhead
+# Programs' clean file pages, kept for the next exec of the same file.
+var g_pc: *PageCache
 # Counts the times a vCPU stopped for the host or a call waited: a read-ahead
 # run checked at another count is checked again before it serves.
 var g_ra_epoch: u64
@@ -6664,9 +6667,26 @@ fn release_table(gpa: u64)
         Some(idx) => g_arena_used[idx] = 0
         None => pass
 
+# A zeroed page of the copy pool, or 0 when none is left.
+fn alloc_cow() -> u64
+    let page: u64 = take_cow()
+    if page != 0
+        return page
+    # The pool is spent: the page cache gives frames back until one is free,
+    # a frame a mapping still holds staying with it. One pass over what it
+    # held at most: past that every frame it gave was a mapping's.
+    let held: i64 = g_pc.count
+    for _ in 0..held
+        match g_pc.evict_one()
+            Some(gpa) =>
+                if pc_release(gpa)
+                    return take_cow()
+            None => return 0
+    0
+
 # Next fit: an exec takes hundreds of pages in a row, and a scan from the
 # start would pass every page already taken each time.
-fn alloc_cow() -> u64
+fn take_cow() -> u64
     var n: i64 = 0
     var i: i64 = g_cow_hint
     while n < g_plan.cow_pages
@@ -6757,19 +6777,30 @@ fn fix_fault(va: u64) -> bool
                     pte_store(leaf.table, leaf.slot, pte_resolved(leaf.raw, gpa))
                     invlpg(va)
                     true
-                FaultPlan.Copy =>
-                    let fresh: u64 = alloc_cow()
-                    if fresh == 0
-                        return false
-                    copy_page(fresh, gpa)
-                    if idx >= 0 and g_refs[idx] > 0
-                        g_refs[idx] -= 1
-                    let new_idx: i64 = ref_slot(fresh)
-                    if new_idx >= 0
-                        g_refs[new_idx] = 1
-                    pte_store(leaf.table, leaf.slot, pte_resolved(leaf.raw, fresh))
-                    invlpg(va)
-                    true
+                FaultPlan.Copy => copy_on_write(leaf, va, gpa, idx)
+
+# Give the leaf at `va` a page of its own: `gpa` itself when the leaf is
+# its last holder, a copy otherwise. False when no page is left.
+fn copy_on_write(leaf: LeafRef, va: u64, gpa: u64, idx: i64) -> bool
+    let fresh: u64 = alloc_cow()
+    # Taking a page may have made the page cache let go of this one.
+    if idx >= 0 and g_refs[idx] <= 1
+        if fresh != 0
+            free_cow(fresh)
+        pte_store(leaf.table, leaf.slot, pte_resolved(leaf.raw, gpa))
+        invlpg(va)
+        return true
+    if fresh == 0
+        return false
+    copy_page(fresh, gpa)
+    if idx >= 0 and g_refs[idx] > 0
+        g_refs[idx] -= 1
+    let new_idx: i64 = ref_slot(fresh)
+    if new_idx >= 0
+        g_refs[new_idx] = 1
+    pte_store(leaf.table, leaf.slot, pte_resolved(leaf.raw, fresh))
+    invlpg(va)
+    true
 
 # A read into an untouched stack buffer can be the first access to a page.
 # Give kernel copies the same stack growth and COW rules as user stores.
@@ -9156,25 +9187,34 @@ fn path_is(n: i64, text: StrView) -> bool
     true
 
 # The private page that backs `va`: the one already mapped when an earlier
-# load shares this page, else a fresh zeroed one. 0 when the pool or the
-# arena is spent.
+# load shares this page, a copy of it when that one is the page cache's,
+# else a fresh zeroed one. 0 when the pool or the arena is spent.
 fn private_page(cr3: u64, va: u64) -> u64
+    var from: u64 = 0
     match find_leaf(cr3, va)
         Some(leaf) =>
-            if user_leaf(leaf.raw)
+            if user_leaf(leaf.raw) and (leaf.raw & PTE_COW) == 0
                 return leaf.raw & PTE_ADDR
+            if user_leaf(leaf.raw)
+                from = leaf.raw & PTE_ADDR
         None => pass
     let page: u64 = alloc_cow()
     if page == 0
         return 0
+    if from != 0
+        copy_page(page, from)
     if not map_leaf(cr3, va, page, true)
         free_cow(page)
         return 0
     page
 
-# One load of the file open on host descriptor `fd` into private pages,
-# read a run at a time (lib.readrun). The bytes past `filesz` stay zero.
-fn place_seg_fd(cr3: u64, fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bool
+# One load of `program`'s file into its pages, read a run at a time
+# (lib.readrun). The bytes past `filesz` stay zero. A page that is the
+# file's whole page, and nobody else's, comes from the page cache when the
+# program's file may be kept there, mapped copy-on-write: a store copies it.
+fn place_seg_fd(
+    cr3: u64, program: @Program, vaddr: u64, offset: u64, filesz: u64, memsz: u64
+) -> bool
     if memsz == 0
         return true
     if filesz > memsz or vaddr > U64_MAX - (memsz - 1) or offset > U64_MAX - filesz
@@ -9182,24 +9222,99 @@ fn place_seg_fd(cr3: u64, fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: 
     let file_end: u64 = vaddr + filesz
     let first: u64 = vaddr & PTE_ADDR
     let last: u64 = (vaddr + (memsz - 1)) & PTE_ADDR
+    let aligned: bool = (vaddr & (PAGE - 1)) == (offset & (PAGE - 1))
     var run: FileRun = FileRun.empty()
     var p: u64 = first
     loop
-        let page: u64 = private_page(cr3, p)
-        if page == 0
-            return false
         let lo: u64 = if p < vaddr then vaddr else p
         let hi: u64 = if p + PAGE < file_end then p + PAGE else file_end
-        if lo < hi
-            let at: u64 = offset + (lo - vaddr)
-            let want: u64 = hi - lo
-            if fill_from_run(@&run, fd, at, offset + filesz, page + (lo - p), want) != (want as i64)
-                return false
+        let at: u64 = offset + (lo - vaddr)
+        let whole: bool = aligned and lo == p and hi == p + PAGE and not page_present(cr3, p)
+        let page = PageLoad { va: p, lo: lo, hi: hi, at: at, end: offset + filesz }
+        let placed: Placed = match program.cache_as
+            Some(file) =>
+                if whole then place_kept(cr3, @&run, program.fd, file, @page) else Placed.Private
+            None => Placed.Private
+        match placed
+            Mapped => pass
+            Failed => return false
+            Private =>
+                if not place_private(cr3, @&run, program.fd, @page)
+                    return false
         if p == last
             return true
         if p > U64_MAX - PAGE
             return false
         p += PAGE
+
+# One page of a load: user page `va`, whose bytes from `lo` to `hi` are the
+# file's from byte `at`, in a load whose file bytes end at byte `end`.
+struct PageLoad
+    va: u64
+    lo: u64
+    hi: u64
+    at: u64
+    end: u64
+
+# Place `page` in a private page, read through `run`: false when the pool is
+# spent or the file does not read.
+fn place_private(cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad) -> bool
+    let gpa: u64 = private_page(cr3, page.va)
+    if gpa == 0
+        return false
+    if page.lo >= page.hi
+        return true
+    let want: u64 = page.hi - page.lo
+    fill_from_run(run, fd, page.at, page.end, gpa + (page.lo - page.va), want) == (want as i64)
+
+# What place_kept did with a page.
+enum Placed
+    Mapped                  # it is mapped, from the cache or read and kept there
+    Private                 # not for the cache: the caller places it
+    Failed                  # out of memory, or the file did not read
+
+# Map `page`, a whole page of the file, from the page cache as `file`, or
+# read through `run` and kept there.
+fn place_kept(cr3: u64, run: @&FileRun, fd: i64, file: u64, page: @PageLoad) -> Placed
+    let va: u64 = page.va
+    let index: u64 = page.at / PAGE
+    match g_pc.find(file, index)
+        Some(gpa) =>
+            if not map_leaf(cr3, va, gpa, true)
+                return Placed.Failed
+            protect_kept(cr3, va)
+            return Placed.Mapped
+        None => pass
+    let gpa: u64 = alloc_cow()
+    if gpa == 0
+        return Placed.Failed
+    if not map_leaf(cr3, va, gpa, true)
+        free_cow(gpa)
+        return Placed.Failed
+    if fill_from_run(run, fd, page.at, page.end, gpa, PAGE) != (PAGE as i64)
+        return Placed.Failed
+    match g_pc.insert(file, index, gpa)
+        Kept => keep_ref(cr3, va, gpa)
+        KeptEvicting(gone) =>
+            keep_ref(cr3, va, gpa)
+            let _freed: bool = pc_release(gone)
+        Refused => pass
+    Placed.Mapped
+
+# The page cache holds frame `gpa`, mapped at `va`, too.
+fn keep_ref(cr3: u64, va: u64, gpa: u64)
+    let idx: i64 = ref_slot(gpa)
+    if idx >= 0
+        g_refs[idx] += 1
+    protect_kept(cr3, va)
+
+# The leaf at `va` maps a frame the page cache holds: a store copies it.
+fn protect_kept(cr3: u64, va: u64)
+    match find_leaf(cr3, va)
+        Some(leaf) =>
+            pte_store(leaf.table, leaf.slot, pte_share(leaf.raw))
+            invlpg(va)
+        None => pass
 
 # The top 64 KiB only. A private address space copies each page, and the
 # copy pool cannot hold the initial image's whole mebibyte stack.
@@ -9286,6 +9401,7 @@ struct Program
     fd: i64
     file_len: u64
     head_len: i64
+    cache_as: Option<u64>   # the page cache's name for the file, when its pages may be kept
 
 impl Program
     # The bytes of g_hdr that are the file's. Another file read there ends
@@ -9301,7 +9417,7 @@ impl Drop for Program
 # The file open on `fd`, taken over: closed with the Program. An errno when
 # it does not read.
 fn program_of(fd: i64) -> Result<Program, i64>
-    var program = Program { fd: fd, file_len: 0, head_len: 0 }
+    var program = Program { fd: fd, file_len: 0, head_len: 0, cache_as: None }
     let end: i64 = hypercall(NATIVE_LSEEK, fd, 0, SEEK_END, 0)
     if end < 0
         return Err(end)
@@ -9324,7 +9440,46 @@ fn open_program(path: StrView) -> Result<Program, i64>
     let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, 0, 0)
     if fd < 0
         return Err(fd)
-    program_of(fd)
+    var program: Program = program_of(fd)?
+    program.cache_as = cache_name(fd, path_ino(@host.bytes, host.len))
+    Ok(program)
+
+# The page cache's name for the program open on host descriptor `fd`, whose
+# host path has key `path_key`, as the file is now; the pages of the file
+# that was there before it changed are let go. None when the host cannot
+# stamp it.
+fn cache_name(fd: i64, path_key: u64) -> Option<u64>
+    let stamp: Stamp = match host_stamp(fd)
+        Some(s) => s
+        None => return None
+    let named: Confirmed = g_pc.confirm(path_key, stamp)
+    match named.drain
+        Some(gone) => pc_drain(gone)
+        None => pass
+    Some(named.ident)
+
+# Give back every frame the page cache holds of `file`.
+fn pc_drain(file: u64)
+    var at: i64 = 0
+    loop
+        match g_pc.take_file(file, at)
+            Some(taken) =>
+                let _freed: bool = pc_release(taken.gpa)
+                at = taken.at
+            None => return
+
+# Drop the page cache's reference to frame `gpa`: true when that was the
+# last and the frame went back to the pool. A mapping still holding it keeps
+# it, as its only owner now.
+fn pc_release(gpa: u64) -> bool
+    let idx: i64 = ref_slot(gpa)
+    if idx < 0 or g_refs[idx] <= 0
+        return false
+    g_refs[idx] -= 1
+    if g_refs[idx] > 0
+        return false
+    free_cow(gpa)
+    true
 
 # The interpreter `image` of `program` names, open, or None when it names
 # none. ENOEXEC for a name that is no path, else why it does not open.
@@ -9351,7 +9506,7 @@ fn load_program(
 ) -> Option<Planted>
     for s in 0..image.loads
         let seg = image.segs[s]
-        if not place_seg_fd(cr3, program.fd, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
+        if not place_seg_fd(cr3, program, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
             return None
     match interp
         Some(found) => place_interp(cr3, @found, round_up_page(brk_floor))
@@ -9453,7 +9608,7 @@ fn place_interp(cr3: u64, interp: @Program, floor: u64) -> Option<Planted>
     var s: i64 = 0
     while s < plan.image.loads
         let seg = plan.image.segs[s]
-        if not place_seg_fd(cr3, interp.fd, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
+        if not place_seg_fd(cr3, interp, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
             return None
         s += 1
     Some(plan.planted())
@@ -17898,6 +18053,9 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_owners = plan.owners_gpa as *OwnerTable
     g_cache = plan.fcache_gpa as *FileCache
     g_ra = plan.ra_table_gpa as *ReadAhead
+    g_pc = plan.pc_table_gpa as *PageCache
+    # Half the copy pool at most: the rest is the programs' own memory.
+    g_pc.set_limit(plan.cow_pages / 2)
     g_objs = plan.objs_gpa as *ObjTable
     g_synth = span_at(plan.synth_gpa, SYNTH_BYTES)
     g_cow_used = plan.cow_map_gpa as *u8

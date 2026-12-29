@@ -1,0 +1,236 @@
+# pagecache: clean pages of programs' files kept after an exec loads them,
+# so that the next exec of the same file reads nothing from the host.
+#
+# A page is named by its file's ident (file_ident) and its index in the
+# file. It lives in a guest frame the table only names: lxk holds one
+# reference to each frame the table holds and gives it back when
+# the table lets the page go (insert's KeptEvicting, take_file, evict_one).
+#
+# Pages are only as good as their file's Stamp when they were read, so a
+# file is named by its path and its stamp (file_ident). `confirm` gives the
+# name the file at a path goes by now, and the name of the pages read there
+# before it changed, for lxk to drain.
+#
+# PC_PAGES slots, found by hashing with linear probing; a removal shifts
+# the probe run back, so a lookup never needs a tombstone. The table holds
+# at most its limit, three quarters of the slots or fewer as lxk sets it
+# from the memory it has; past it a clock hand sweeps the slots: a page used
+# since the hand last passed is spared once, the first that was not goes.
+import ritzlib.option { Option }
+
+import lib.readahead { Stamp }
+
+# Slots for 256 MiB of pages.
+pub const PC_PAGES: i64 = 65536
+# Files with pages held at once.
+pub const PC_FILES: i64 = 64
+const SLOT_MASK: u64 = (PC_PAGES - 1) as u64
+# PC_PAGES = 2^16: the top 16 bits of a mixed key are its home slot.
+const HOME_SHIFT: u64 = 48
+# The most pages held: a probe run stays short below three quarters full.
+pub const PC_MOST: i64 = PC_PAGES / 4 * 3
+const MIX_FILE: u64 = 0x9E3779B97F4A7C15
+const MIX_PAGE: u64 = 0xC2B2AE3D27D4EB4F
+
+# What insert did with a frame.
+pub enum Insert
+    Kept                    # the table holds it now
+    KeptEvicting(u64)       # and gave up this frame to make room
+    Refused                 # the caller keeps it: the page is held, or its file is not confirmed
+
+# What confirm gives: the name a file's pages go by now, and the name of
+# pages that must go first, with take_file, when there are any.
+pub struct Confirmed
+    ident: u64
+    drain: Option<u64>
+
+# A frame take_file gave back, and where its next call resumes.
+pub struct TakenPage
+    gpa: u64
+    at: i64
+
+# `live` and not an Option: lxk keeps the table in memory it zeroes, and a
+# zeroed Option is a Some.
+struct Slot
+    live: bool
+    file: u64               # the file's ident
+    page: u64
+    gpa: u64
+    used: bool              # found since the clock hand last passed
+
+# A path the table holds pages under, as the file there was last confirmed.
+struct FileEntry
+    live: bool
+    path_key: u64
+    ident: u64              # file_ident(path_key, the stamp it was confirmed with)
+    pages: i64              # how many pages of `ident` the table holds
+    confirmed: u64          # the table's clock at its last confirm
+
+pub struct PageCache
+    slots: [PC_PAGES]Slot
+    files: [PC_FILES]FileEntry
+    count: i64
+    limit: i64              # the most pages it holds now, up to PC_MOST
+    hand: i64
+    clock: u64
+
+# The name the table knows a file by: `path_key`, lxk's key for its path,
+# mixed with its Stamp, so a file replaced or rewritten under the same name
+# is another file here and the pages of the old one are never served for it.
+pub fn file_ident(path_key: u64, stamp: @Stamp) -> u64
+    var h: u64 = path_key *% MIX_FILE
+    h = (h ^ stamp.size) *% MIX_PAGE
+    h = (h ^ (stamp.sec as u64)) *% MIX_FILE
+    (h ^ (stamp.nsec as u64)) *% MIX_PAGE
+
+fn home(file: u64, page: u64) -> i64
+    (((file *% MIX_FILE) ^ (page *% MIX_PAGE)) >> HOME_SHIFT) as i64
+
+fn next_slot(i: i64) -> i64
+    ((i as u64 + 1) & SLOT_MASK) as i64
+
+impl PageCache
+    # A table holding nothing.
+    pub fn empty() -> PageCache
+        let free = Slot { live: false, file: 0, page: 0, gpa: 0, used: false }
+        let none = FileEntry { live: false, path_key: 0, ident: 0, pages: 0, confirmed: 0 }
+        PageCache {
+            slots: [free; PC_PAGES], files: [none; PC_FILES], count: 0, limit: PC_MOST, hand: 0,
+            clock: 0
+        }
+
+    # Hold at most `pages` pages from now on, PC_MOST at the most. Pages past
+    # it go at the next insert, one at a time.
+    pub fn set_limit(self: @&PageCache, pages: i64)
+        self.limit = if pages > PC_MOST then PC_MOST else pages
+
+    fn slot_of(self: @PageCache, file: u64, page: u64) -> Option<i64>
+        var i: i64 = home(file, page)
+        while self.slots[i].live
+            if self.slots[i].file == file and self.slots[i].page == page
+                return Some(i)
+            i = next_slot(i)
+        None
+
+    fn entry_named(self: @PageCache, ident: u64) -> Option<i64>
+        for f in 0..PC_FILES
+            if self.files[f].live and self.files[f].ident == ident
+                return Some(f)
+        None
+
+    fn entry_at(self: @PageCache, path_key: u64) -> Option<i64>
+        for f in 0..PC_FILES
+            if self.files[f].live and self.files[f].path_key == path_key
+                return Some(f)
+        None
+
+    # The frame holding page `page` of file `file`, an ident, or None.
+    pub fn find(self: @&PageCache, file: u64, page: u64) -> Option<u64>
+        match self.slot_of(file, page)
+            Some(i) =>
+                self.slots[i].used = true
+                Some(self.slots[i].gpa)
+            None => None
+
+    # Hold frame `gpa` as page `page` of file `file`, an ident confirm gave.
+    # Refused when the page is held already, `file` is not what its path was
+    # last confirmed as, or the limit is 0; at the limit, a page is evicted
+    # first and its frame given back.
+    pub fn insert(self: @&PageCache, file: u64, page: u64, gpa: u64) -> Insert
+        let f: i64 = match self.entry_named(file)
+            Some(index) => index
+            None => return Insert.Refused
+        if self.slot_of(file, page).is_some() or self.limit <= 0
+            return Insert.Refused
+        let evicted: Option<u64> = if self.count >= self.limit then self.evict_one() else None
+        var i: i64 = home(file, page)
+        while self.slots[i].live
+            i = next_slot(i)
+        self.slots[i] = Slot { live: true, file: file, page: page, gpa: gpa, used: false }
+        self.count += 1
+        self.files[f].pages += 1
+        match evicted
+            Some(gone) => Insert.KeptEvicting(gone)
+            None => Insert.Kept
+
+    # The file at path `path_key` as the host shows it now, `stamp`: its
+    # ident, and the ident whose pages must go first. That is the file read
+    # there before it changed, or, when the table was full, the least
+    # recently confirmed path's.
+    pub fn confirm(self: @&PageCache, path_key: u64, stamp: Stamp) -> Confirmed
+        self.clock +%= 1
+        let ident: u64 = file_ident(path_key, @stamp)
+        let f: i64 = match self.entry_at(path_key)
+            Some(index) => index
+            None => self.free_entry()
+        let was = self.files[f]
+        self.files[f] = FileEntry {
+            live: true, path_key: path_key, ident: ident, confirmed: self.clock,
+            pages: if was.live and was.ident == ident then was.pages else 0
+        }
+        if not was.live or was.ident == ident or was.pages == 0
+            return Confirmed { ident: ident, drain: None }
+        Confirmed { ident: ident, drain: Some(was.ident) }
+
+    # An entry to reuse: a free one, or the least recently confirmed.
+    fn free_entry(self: @PageCache) -> i64
+        var oldest: i64 = 0
+        for f in 0..PC_FILES
+            if not self.files[f].live
+                return f
+            if self.files[f].confirmed < self.files[oldest].confirmed
+                oldest = f
+        oldest
+
+    # The next frame of `file` the table holds, looking from slot `from`
+    # on, now given back; None once it holds none. A caller drains a file
+    # with `at` from each TakenPage, starting at 0.
+    pub fn take_file(self: @&PageCache, file: u64, from: i64) -> Option<TakenPage>
+        if from < 0
+            return None
+        for i in from..PC_PAGES
+            if self.slots[i].live and self.slots[i].file == file
+                let gpa: u64 = self.slots[i].gpa
+                self.remove_at(i)
+                return Some(TakenPage { gpa: gpa, at: i })
+        None
+
+    # Give back one frame, chosen by the clock, or None when the table is
+    # empty.
+    pub fn evict_one(self: @&PageCache) -> Option<u64>
+        if self.count == 0
+            return None
+        loop
+            let i: i64 = self.hand
+            self.hand = next_slot(i)
+            if not self.slots[i].live
+                continue
+            if self.slots[i].used
+                self.slots[i].used = false
+                continue
+            let gpa: u64 = self.slots[i].gpa
+            self.remove_at(i)
+            return Some(gpa)
+
+    # Empty slot `i` and shift back the run after it: an entry moves into
+    # the hole when the hole lies between its home slot and where it is.
+    fn remove_at(self: @&PageCache, i: i64)
+        match self.entry_named(self.slots[i].file)
+            Some(f) =>
+                self.files[f].pages -= 1
+            None => pass
+        self.count -= 1
+        var hole: i64 = i
+        var k: i64 = i
+        loop
+            k = next_slot(k)
+            if not self.slots[k].live
+                break
+            let start: u64 = home(self.slots[k].file, self.slots[k].page) as u64
+            let from_home: u64 = ((k as u64) -% start) & SLOT_MASK
+            let from_hole: u64 = ((k as u64) -% (hole as u64)) & SLOT_MASK
+            if from_home >= from_hole
+                self.slots[hole] = self.slots[k]
+                hole = k
+        self.slots[hole].live = false
+        self.slots[hole].used = false

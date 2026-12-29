@@ -3198,6 +3198,116 @@ static void test_read_ahead_coherence(void) {
     sys1(SYS_unlink, path);
 }
 
+/* A page of initialised data that is a whole page of the file: lxk keeps
+ * it in its page cache between execs and maps it copy-on-write. */
+static volatile char kept_page[4096] __attribute__((aligned(4096))) = {1, 2, 3};
+
+/* What a fresh exec of c6test finds first in kept_page. */
+static int kept_byte(void) {
+    return kept_page[0];
+}
+
+/* A fresh exec of c6test that stores into kept_page and exits. */
+static int kept_store(void) {
+    kept_page[0] = 6;
+    return 0;
+}
+
+/* The exit code of `path` run with the word `mode`. */
+static int run_mode(const char *path, char *mode) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        char *argv[] = {"c6test", mode, 0};
+        char *envp[] = {0};
+        sys3(SYS_execve, path, argv, envp);
+        sys1(SYS_exit, 99);
+    }
+    return (status_of(child) >> 8) & 0xff;
+}
+
+/* The exit code of `path` run as `kept-byte`. */
+static int kept_byte_of(const char *path) {
+    return run_mode(path, "kept-byte");
+}
+
+/* Copy the file open on `from` to a new file at `to`: 0, or -1. */
+static int copy_file_to(i64 from, const char *to) {
+    static char chunk[65536];
+    i64 out = sys3(SYS_open, to, 01101, 0755);
+    if (out < 0) {
+        return -1;
+    }
+    i64 n = 0;
+    while ((n = sys3(SYS_read, from, chunk, sizeof chunk)) > 0) {
+        if (sys3(SYS_write, out, chunk, n) != n) {
+            n = -1;
+            break;
+        }
+    }
+    sys1(SYS_close, out);
+    return n == 0 ? 0 : -1;
+}
+
+/* Where in the ELF file open on `fd` the byte loaded at `addr` lies: the
+ * file offset, or -1 when no load holds it in the file. */
+static i64 file_offset_of(i64 fd, u64 addr) {
+    unsigned char head[64];
+    if (sys4(SYS_pread64, fd, head, 64, 0) != 64) {
+        return -1;
+    }
+    u64 phoff = *(u64 *)(head + 32);
+    unsigned short phentsize = *(unsigned short *)(head + 54);
+    unsigned short phnum = *(unsigned short *)(head + 56);
+    for (unsigned short i = 0; i < phnum; i++) {
+        unsigned char ph[56];
+        if (sys4(SYS_pread64, fd, ph, 56, phoff + (u64)i * phentsize) != 56) {
+            return -1;
+        }
+        u64 offset = *(u64 *)(ph + 8);
+        u64 vaddr = *(u64 *)(ph + 16);
+        u64 filesz = *(u64 *)(ph + 32);
+        if (*(u32 *)ph == 1 && vaddr <= addr && addr < vaddr + filesz) {
+            return (i64)(offset + (addr - vaddr));
+        }
+    }
+    return -1;
+}
+
+/* Pages lxk keeps for the next exec of a program stay the file's: a store
+ * through a mapping copies the page, for a fork's parent and child alike,
+ * and a program rewritten on disk runs its new bytes. */
+static void test_kept_program_pages(void) {
+    int first = kept_page[0];
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        kept_page[0] = 7;
+        sys1(SYS_exit, kept_page[0]);
+    }
+    kept_page[0] = 5;
+    int theirs = (status_of(child) >> 8) & 0xff;
+    int fresh = kept_byte_of("/proc/self/exe");
+    check("kept pages: a parent and child each keep their own stores, and exec sees neither",
+          first == 1 && theirs == 7 && kept_page[0] == 5 && fresh == 1, fresh);
+    kept_page[0] = 1;
+    int stored = run_mode("/proc/self/exe", "kept-store");
+    fresh = kept_byte_of("/proc/self/exe");
+    check("kept pages: a program's own store stays its own", stored == 0 && fresh == 1, fresh);
+
+    static const char copy[] = "/tmp/c6-kept";
+    i64 me = sys3(SYS_open, "/proc/self/exe", 0, 0);
+    i64 at = file_offset_of(me, (u64)kept_page);
+    int copied = copy_file_to(me, copy);
+    sys1(SYS_close, me);
+    int before = kept_byte_of(copy);
+    i64 w = sys3(SYS_open, copy, 01, 0);
+    i64 wrote = sys4(SYS_pwrite64, w, "\x09", 1, at);
+    sys1(SYS_close, w);
+    int after = kept_byte_of(copy);
+    check("kept pages: a program rewritten between two execs runs its new bytes",
+          at > 0 && copied == 0 && before == 1 && wrote == 1 && after == 9, after);
+    sys1(SYS_unlink, copy);
+}
+
 static void test_file_calls(void) {
     static const char path[] = "/tmp/c6calls";
     i64 fd = sys3(SYS_open, path, 0102, 0644);
@@ -5097,6 +5207,7 @@ int main(void) {
     test_sockets_sent_to_themselves();
     test_wait_and_priority();
     test_read_ahead_coherence();
+    test_kept_program_pages();
     test_file_calls();
     test_shared_file_stores();
     test_limits();
@@ -5148,6 +5259,12 @@ void start_c(u64 *sp) {
     char **argv = (char **)(sp + 1);
     if (sp[0] > 2 && has(argv[1], len(argv[1]), "execfn-is")) {
         sys1(SYS_exit, execfn_is(sp, argv[2]));
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "kept-store")) {
+        sys1(SYS_exit, kept_store());
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "kept-byte")) {
+        sys1(SYS_exit, kept_byte());
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "exec-check")) {
         sys1(SYS_exit, exec_check());
