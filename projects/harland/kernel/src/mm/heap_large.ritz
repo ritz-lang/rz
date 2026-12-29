@@ -1,0 +1,196 @@
+# heap_large: the kernel heap's large blocks, HEAP_LARGE_MIN and up
+# (mm/heap.ritz): pages of their own, a header on the first.
+#
+# A block's addresses are taken in one hold of the heap's lock and its pages
+# mapped LARGE_HOLD_PAGES to a hold, so no hold's length grows with the
+# request: no other CPU maps those addresses, and the lock serializes the
+# page tables beside them. A freed block, and one the PMM cut short, stays
+# mapped on the freed list, its header on its first page, until the BSP's
+# drain makes it a run (next_freed); its addresses come back with give_back,
+# once its frames have.
+#
+# The lock and the page map are behind LargeOps, so the host tests count
+# what each hold does (test/test_heap_large.ritz).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import sync.spin { SpinGuard }
+import mm.vrange { VRanges, VRangeError }
+import mm.heap_runs { PageRun }
+
+const PAGE: u64 = 4096
+# The most pages one hold of the heap's lock maps.
+pub const LARGE_HOLD_PAGES: u64 = 64
+# The payload starts past the header, 16-byte aligned.
+pub const LARGE_HEADER: u64 = 64
+const LARGE_MAGIC: u64 = 0x4C41524745424C4B
+# The largest request whose page count can be worked out.
+const LARGE_SIZE_MAX: u64 = 0xFFFF_FFFF_FFFF_0000
+
+enum BlockState: u64
+    Allocated = 0
+    Freed = 1                   # on the freed list
+
+# A block's header, at the start of its first page.
+struct LargeHeader
+    pages: u64                  # its pages of address space
+    size: u64                   # the request; 0 for a block cut short
+    magic: u64                  # LARGE_MAGIC while it is a block
+    state: BlockState
+    next: u64                   # on the freed list: the next block, 0 at the end
+    mapped: u64                 # its pages mapped from the first
+
+# What the blocks need from the kernel.
+pub struct LargeOps
+    lock: fn() -> SpinGuard     # take the heap's lock
+    unlock: fn(SpinGuard)
+    map: fn(u64) -> bool        # a fresh frame at a page, under the lock; false when none
+    frames_free: fn() -> u64    # the PMM's free frames now, a hint
+
+# Why alloc gave no block.
+pub enum LargeAllocError
+    TooFewFrames                # fewer free frames than its pages: nothing changed
+    NoAddresses                 # no run of addresses holds it: nothing changed
+    ShortOfFrames               # the PMM ran out part way: its mapped pages wait for a drain
+    AddressesLost(u64)          # ran out before any page, and the list of free runs was full
+
+# Why free refused an address: a caller's bug. Nothing changed.
+pub enum LargeFreeError
+    NotALargeStart
+    NotLive                     # not a block, or one already freed
+
+pub struct LargeBlocks
+    ranges: VRanges             # under the lock
+    freed: u64                  # under the lock: the first freed block, 0 for none
+    held: u64                   # atomic: pages the blocks hold, freed ones until they settle
+    ops: LargeOps
+
+fn header(start: u64) -> *LargeHeader
+    start as *LargeHeader
+
+impl LargeBlocks
+    # Blocks over the page-aligned window [base, end), none taken.
+    pub fn new(base: u64, end: u64, ops: LargeOps) -> LargeBlocks
+        LargeBlocks { ranges: VRanges.new(base, end), freed: 0, held: 0, ops: ops }
+
+    # `size` bytes, 16-byte aligned, on pages of their own. Takes the lock
+    # itself; the caller holds none, or interrupts stay off for every hold.
+    pub fn alloc(self: @&LargeBlocks, size: u64) -> Result<*u8, LargeAllocError>
+        if size > LARGE_SIZE_MAX
+            return Err(LargeAllocError.NoAddresses)
+        let pages: u64 = (size + LARGE_HEADER + PAGE - 1) / PAGE
+        let frames_free: fn() -> u64 = self.ops.frames_free
+        if pages > frames_free()
+            return Err(LargeAllocError.TooFewFrames)
+        let lock: fn() -> SpinGuard = self.ops.lock
+        let unlock: fn(SpinGuard) = self.ops.unlock
+        var g: SpinGuard = lock()
+        let taken: Option<u64> = self.ranges.take(pages)
+        unlock(g)
+        let start: u64 = match taken
+            Some(a) => a
+            None => return Err(LargeAllocError.NoAddresses)
+        var mapped: u64 = 0
+        while mapped < pages
+            let left: u64 = pages - mapped
+            let to: u64 = mapped + (if left < LARGE_HOLD_PAGES then left else LARGE_HOLD_PAGES)
+            g = lock()
+            let reached: u64 = self.map_pages(start, mapped, to)
+            unlock(g)
+            if reached < to
+                return Err(self.abandon(start, reached, pages))
+            mapped = to
+        atomic_fetch_add(@self.held, pages)
+        let h: *LargeHeader = header(start)
+        h.pages = pages
+        h.size = size
+        h.magic = LARGE_MAGIC
+        h.state = BlockState.Allocated
+        h.next = 0
+        h.mapped = pages
+        Ok((start + LARGE_HEADER) as *u8)
+
+    # Map pages [from, to) of the block at `start`, under the lock: the
+    # page reached, `to` when all were mapped.
+    fn map_pages(self: @LargeBlocks, start: u64, from: u64, to: u64) -> u64
+        let map: fn(u64) -> bool = self.ops.map
+        for i in from..to
+            if not map(start + i * PAGE)
+                return i
+        to
+
+    # A block of `pages` the PMM cut short at `mapped`, never reached
+    # through a pointer: why alloc failed. With nothing mapped its addresses
+    # go back now; otherwise it goes on the freed list for the drain.
+    fn abandon(self: @&LargeBlocks, start: u64, mapped: u64, pages: u64) -> LargeAllocError
+        let lock: fn() -> SpinGuard = self.ops.lock
+        let unlock: fn(SpinGuard) = self.ops.unlock
+        if mapped == 0
+            let g: SpinGuard = lock()
+            let given: Result<(), VRangeError> = self.ranges.give(start, pages)
+            unlock(g)
+            return match given
+                Ok(_) => LargeAllocError.ShortOfFrames
+                Err(_) => LargeAllocError.AddressesLost(start)
+        atomic_fetch_add(@self.held, mapped)
+        let h: *LargeHeader = header(start)
+        h.pages = pages
+        h.size = 0
+        h.magic = LARGE_MAGIC
+        h.mapped = mapped
+        let g: SpinGuard = lock()
+        self.push_freed(start)
+        unlock(g)
+        LargeAllocError.ShortOfFrames
+
+    fn push_freed(self: @&LargeBlocks, start: u64)
+        let h: *LargeHeader = header(start)
+        h.state = BlockState.Freed
+        h.next = self.freed
+        self.freed = start
+
+    # Give back the block whose payload is at `addr`, from any CPU: it waits,
+    # still mapped, on the freed list for the drain. Takes the lock itself.
+    pub fn free(self: @&LargeBlocks, addr: u64) -> Result<(), LargeFreeError>
+        if addr < LARGE_HEADER or (addr - LARGE_HEADER) % PAGE != 0
+            return Err(LargeFreeError.NotALargeStart)
+        let start: u64 = addr - LARGE_HEADER
+        let lock: fn() -> SpinGuard = self.ops.lock
+        let unlock: fn(SpinGuard) = self.ops.unlock
+        let g: SpinGuard = lock()
+        let h: *LargeHeader = header(start)
+        let live: bool = h.magic == LARGE_MAGIC and h.state == BlockState.Allocated
+        if live
+            self.push_freed(start)
+        unlock(g)
+        if not live
+            return Err(LargeFreeError.NotLive)
+        Ok(())
+
+    # Under the lock: whether a block waits on the freed list.
+    pub fn has_freed(self: @LargeBlocks) -> bool
+        self.freed != 0
+
+    # Under the lock: the next freed block as a run of its mapped pages, its
+    # leaves still to quarantine. Its header stays Freed, so a stray free is
+    # refused until the run settles and the page is gone. None when no block
+    # waits.
+    pub fn next_freed(self: @&LargeBlocks) -> Option<PageRun>
+        if self.freed == 0
+            return None
+        let start: u64 = self.freed
+        let h: *LargeHeader = header(start)
+        self.freed = h.next
+        Some(PageRun.to_quarantine(start, start + h.mapped * PAGE, h.pages))
+
+    # Under the lock: a block's run has settled, every frame back; its
+    # addresses serve again. Err when the list of free runs is full and
+    # they are lost.
+    pub fn give_back(self: @&LargeBlocks, run: PageRun) -> Result<(), VRangeError>
+        atomic_fetch_sub(@self.held, (run.end - run.block) / PAGE)
+        self.ranges.give(run.block, run.pages)
+
+    # Pages the blocks hold now, headers included, freed ones until they
+    # settle.
+    pub fn held_pages(self: @LargeBlocks) -> u64
+        atomic_load(@self.held)
