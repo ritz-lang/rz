@@ -14,7 +14,6 @@
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.instant { Instant }
 import ritzlib.int_ops { int_clamp }
 import ritzlib.ipc { Watch }
 import ritzlib.option { Option }
@@ -43,8 +42,9 @@ import term.display {
 import types.hints { SizeHints }
 import types.rect { Rect, Size }
 
-# How long `open` waits for the handshake before giving up.
-const HANDSHAKE_MS: i64 = 2000
+# The longest park while the link waits for prismd to answer: a backstop,
+# since a frame or the peer closing wakes it.
+const ANSWER_PARK_MS: i64 = 1000
 
 # The longest park while the link waits for something that wakes nothing: a
 # clipboard transfer's own channel, or room in a full control channel.
@@ -71,6 +71,9 @@ pub trait FrameChannel
     # ready for ever, and a loop over the wait would spin.
     fn wait_with(self: @&Self, others: @&Watch, timeout: Duration)
 
+    # False once the peer is known to have closed its end.
+    fn is_open(self: @Self) -> bool
+
 # The shared-memory mappings prismd granted this process, by buffer id.
 pub trait BufferSource
     # The writable bytes of the buffer `grant` names, or None when this
@@ -81,7 +84,6 @@ pub trait BufferSource
 pub enum LinkError
     NoServer                # this process holds no display connection
     SessionRefused(Errno)   # it asked its session for one and got none
-    Timeout                 # prismd did not answer the handshake
     Channel(ChannelError)   # the connection failed while opening
     Refused(ClientError)    # prismd refused the handshake or the surface
 
@@ -91,7 +93,6 @@ impl LinkError
         match self
             NoServer => "no display: prismd has not granted this process a connection"
             SessionRefused(_) => "no display: the session gave this process no connection"
-            Timeout => "no display: prismd did not answer the handshake"
             Channel(_) => "no display: the connection to prismd failed"
             Refused(_) => "no display: prismd refused the surface"
 
@@ -133,13 +134,9 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
         }
 
     # Connect over the channel, wait for Welcome, and create the pane's
-    # surface as `spec` describes it.
+    # surface as `spec` describes it. A busy prismd is waited for as long as
+    # it holds the channel: Err(Channel(Closed)) once it closes it.
     pub fn open(self: @&DisplayLink<C, M>, spec: SurfaceSpec) -> Result<(), LinkError>
-        self.connect(spec, duration_ms(HANDSHAKE_MS))
-
-    # `open`, giving the handshake `patience` before Timeout.
-    pub fn connect(self: @&DisplayLink<C, M>, spec: SurfaceSpec,
-                   patience: Duration) -> Result<(), LinkError>
         var out: [MAX_CONTROL_MESSAGE]u8
         let buf: [u8] = @out
         let n: i64 = match self.client.connect(buf[0..MAX_CONTROL_MESSAGE], PROTOCOL_VERSION)
@@ -148,8 +145,7 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
         match self.channel.send(buf[0..n])
             Ok(_) => pass
             Err(e) => return Err(LinkError.Channel(e))
-        if not wait_welcome(@&self.client, @&self.channel, patience)
-            return Err(LinkError.Timeout)
+        wait_welcome(@&self.client, @&self.channel)?
         let created = match self.client.create_surface(buf[0..MAX_CONTROL_MESSAGE], spec)
             Ok(c) => c
             Err(e) => return Err(LinkError.Refused(e))
@@ -160,24 +156,21 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
         Ok(())
 
     # Read prismd's frames, queuing their events, until it has configured
-    # the surface, for at most `patience`. False when no Configure
-    # came: the surface keeps the size it asked for. The queued Configure is
-    # still delivered by poll, so the terminal acknowledges it as usual.
-    pub fn wait_configured(self: @&DisplayLink<C, M>, patience: Duration) -> bool
-        let started: Instant = Instant.now()
+    # the surface or refused it, for as long as it holds the channel. The
+    # queued Configure is still delivered by poll, so the terminal
+    # acknowledges it as usual. Err(Refused(SurfaceRefused)) when prismd
+    # made no surface, Err(Channel(Closed)) when it closed the channel.
+    pub fn wait_configured(self: @&DisplayLink<C, M>) -> Result<(), LinkError>
         loop
+            if self.client.is_surface_refused(self.surface)
+                return Err(LinkError.Refused(ClientError.SurfaceRefused(self.surface)))
             if self.surface != 0 and self.client.pending_configure(self.surface).is_some()
-                return true
-            let left: i64 = patience.as_millis() - started.elapsed().as_millis()
-            if left <= 0
-                return false
+                return Ok(())
             var frame: [MAX_CONTROL_MESSAGE]u8
             let received: [u8] = @frame
-            match self.channel.poll(received)
-                Some(n) =>
-                    if n > 0
-                        self.absorb(received[0..n])
-                None => self.channel.wait_with(@&Watch.new(), duration_ms(left))
+            match next_answer(@&self.channel, received)?
+                Some(n) => self.absorb(received[0..n])
+                None => pass
 
     # The surface prismd allocated for this pane, 0 before it exists.
     pub fn surface(self: @DisplayLink<C, M>) -> u32
@@ -321,25 +314,31 @@ impl<C: FrameChannel, M: BufferSource> DisplayLink<C, M>
             axis: p.axis,
         })))
 
-# Wait at most `patience` for Welcome to complete the handshake.
-fn wait_welcome<C: FrameChannel>(client: @&DisplayClient, channel: @&C,
-                                 patience: Duration) -> bool
-    let started: Instant = Instant.now()
+# Read prismd's frames until its Welcome, for as long as it holds the
+# channel: Err(Channel(Closed)) once it closes it. A frame the client
+# refuses before the Welcome is dropped.
+fn wait_welcome<C: FrameChannel>(client: @&DisplayClient, channel: @&C) -> Result<(), LinkError>
     loop
         if client.is_connected()
-            return true
-        let left: i64 = patience.as_millis() - started.elapsed().as_millis()
-        if left <= 0
-            return false
+            return Ok(())
         var frame: [MAX_CONTROL_MESSAGE]u8
         let received: [u8] = @frame
-        match channel.poll(received)
+        match next_answer(channel, received)?
             Some(n) =>
-                if n > 0
-                    match client.receive(received[0..n])
-                        Ok(_) => pass
-                        Err(_) => pass
-            None => channel.wait_with(@&Watch.new(), duration_ms(left))
+                let _ = client.receive(received[0..n])
+            None => pass
+
+# One frame from prismd into `frame`: its length, or None when none came
+# and the link parked for one. Err(Channel(Closed)) once prismd closed the
+# channel and nothing is left to read.
+fn next_answer<C: FrameChannel>(channel: @&C, frame: [u8]) -> Result<Option<i64>, LinkError>
+    match channel.poll(frame)
+        Some(n) => Ok(if n > 0 then Some(n) else None)
+        None =>
+            if not channel.is_open()
+                return Err(LinkError.Channel(ChannelError.Closed))
+            channel.wait_with(@&Watch.new(), duration_ms(ANSWER_PARK_MS))
+            Ok(None)
 
 # The modifiers a wire bitmask names.
 pub fn modifiers_from(bits: u32) -> Modifiers
@@ -376,6 +375,7 @@ fn display_error(e: ClientError) -> DisplayError
         ClientError.AlreadyConnected => DisplayError.NoDisplay
         ClientError.UnknownSurface(_) => DisplayError.Closed
         ClientError.SurfaceClosed(_) => DisplayError.Closed
+        ClientError.SurfaceRefused(_) => DisplayError.Closed
         ClientError.UnknownBuffer(_) => DisplayError.NoBuffer
         ClientError.DuplicateBuffer(_) => DisplayError.NoBuffer
         ClientError.InvalidBuffer(_) => DisplayError.NoBuffer

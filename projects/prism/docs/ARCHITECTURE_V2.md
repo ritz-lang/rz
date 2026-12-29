@@ -229,6 +229,7 @@ Receive { mime }                    # paste: ask for the selection as `mime`
 ```
 Welcome { client_id, seat }
 Configure { surface, width, height, scale, serial }
+SurfaceRefused { surface }          # no surface made for that CreateSurface
 FrameCallback { surface, serial }
 BufferRelease { buffer }
 Focus { surface, focused }          # when keys start or stop going to the surface

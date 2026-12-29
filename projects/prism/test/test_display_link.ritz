@@ -38,6 +38,8 @@ const SURFACE_H: u32 = 480
 const WAIT_MS: i64 = 5000
 const POLL_MS: i64 = 5
 const BG_WORD: u32 = 0xFF221F1E
+# How late a busy desktop answers in the slow-desktop test, in ms.
+const SLOW_DESKTOP_MS: i64 = 2100
 
 # A channel whose Welcome is already queued, so `open` completes.
 fn welcome_channel() -> MockChannel
@@ -62,6 +64,15 @@ fn attached_damage(channel: @&MockChannel, index: i64) -> Rect
 # The terminal pane's surface, the size the mock memory grants.
 fn pane_spec() -> SurfaceSpec
     SurfaceSpec.new("prismterm", "term", Role.Fullscreen, SURFACE_W, SURFACE_H)
+
+# Wait for `link`'s surface to be configured; fails the calling test otherwise.
+[[test_helper]]
+fn configured(link: @&DisplayLink<MockChannel, MockMemory>) -> bool
+    match link.wait_configured()
+        Ok(_) => true
+        Err(_) =>
+            assert false, "prismd configures the surface"
+            false
 
 # Open `link` as the terminal's surface; fails the calling test otherwise.
 [[test_helper]]
@@ -110,11 +121,10 @@ fn test_wait_configured_takes_the_size_and_keeps_the_event() -> i32
     let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
     var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
     assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
-    assert not link.wait_configured(duration_ms(3)), "no Configure yet"
     let _queued: bool = link.channel().deliver(ServerMessage.Configure(Configure {
         surface: 1, width: 1920, height: 1080, scale: 1, serial: 9,
     }))
-    assert link.wait_configured(duration_ms(WAIT_MS)), "the Configure arrived"
+    assert configured(@&link)
     let size: Size = link.size()
     assert size.width == 1920, "the configured width, not the one asked for"
     assert size.height == 1080, "the configured height"
@@ -606,18 +616,77 @@ fn test_a_frame_callback_reaches_the_loop_after_a_commit() -> i32
     0
 
 [[test]]
-fn test_open_times_out_without_a_welcome() -> i32
+fn test_open_waits_for_a_slow_desktop() -> i32
+    var channel = MockChannel.new()
+    let welcome = ServerMessage.Welcome(Welcome { client_id: 7, seat: "seat0" })
+    assert channel.deliver_late(welcome, SLOW_DESKTOP_MS), "the Welcome encodes"
+    let sized = ServerMessage.Configure(Configure {
+        surface: 1, width: SURFACE_W, height: SURFACE_H, scale: 1, serial: 1,
+    })
+    assert channel.deliver_late(sized, SLOW_DESKTOP_MS), "the Configure encodes"
     let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
-    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(MockChannel.new(), memory)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(channel, memory)
+    let started: i64 = now_millis()
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    assert configured(@&link)
+    assert now_millis() - started >= SLOW_DESKTOP_MS, "prismd answered late"
+    0
+
+[[test]]
+fn test_open_reports_prismd_closing_the_channel() -> i32
+    var channel = MockChannel.new()
+    channel.close()
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(channel, memory)
     assert link.acquire().is_none(), "no surface, no buffer"
-    match link.connect(pane_spec(), duration_ms(2))
+    match link.open(pane_spec())
         Ok(_) =>
             assert false, "prismd never answered"
         Err(e) =>
             match e
-                LinkError.Timeout => pass
+                LinkError.Channel(c) =>
+                    match c
+                        ChannelError.Closed => pass
+                        ChannelError.Full =>
+                            assert false, "the channel closed"
                 _ =>
-                    assert false, "an unanswered handshake times out"
+                    assert false, "a closed channel ends the handshake"
+    0
+
+[[test]]
+fn test_wait_configured_reports_a_refused_surface() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    let _queued: bool = link.channel().deliver(ServerMessage.SurfaceRefused(1))
+    match link.wait_configured()
+        Ok(_) =>
+            assert false, "prismd made no surface"
+        Err(e) =>
+            match e
+                LinkError.Refused(why) =>
+                    match why
+                        ClientError.SurfaceRefused(id) => assert id == 1, "the pane's surface"
+                        _ =>
+                            assert false, "the refusal names the surface"
+                _ =>
+                    assert false, "a refused surface is Refused"
+    0
+
+[[test]]
+fn test_wait_configured_reports_prismd_closing_the_channel() -> i32
+    let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
+    var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(welcome_channel(), memory)
+    assert opens(@&link, Size.new(SURFACE_W, SURFACE_H))
+    link.channel().close()
+    match link.wait_configured()
+        Ok(_) =>
+            assert false, "prismd is gone"
+        Err(e) =>
+            match e
+                LinkError.Channel(_) => pass
+                _ =>
+                    assert false, "a closed channel ends the wait"
     0
 
 [[test]]
@@ -626,7 +695,7 @@ fn test_open_reports_a_channel_that_cannot_send() -> i32
     channel.refuse()
     let memory: MockMemory = MockMemory.new(1, SURFACE_W, SURFACE_H)
     var link: DisplayLink<MockChannel, MockMemory> = DisplayLink.new(channel, memory)
-    match link.connect(pane_spec(), duration_ms(2))
+    match link.open(pane_spec())
         Ok(_) =>
             assert false, "a closed channel cannot open"
         Err(e) =>
@@ -641,9 +710,6 @@ fn test_each_link_error_names_its_failure() -> i32
     assert LinkError.NoServer.message().eq(
         "no display: prismd has not granted this process a connection"
     ), "no connection"
-    assert LinkError.Timeout.message().eq(
-        "no display: prismd did not answer the handshake"
-    ), "no welcome"
     assert LinkError.Channel(ChannelError.Full).message().eq(
         "no display: the connection to prismd failed"
     ), "channel full"
