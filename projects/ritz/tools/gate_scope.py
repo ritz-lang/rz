@@ -43,10 +43,17 @@ the suites that read it.  ci_local.py skips, on a closure that moved only
 in those corpora, every compiler step that reads none of them
 (`compiler_steps_for`).
 
+What a changed path gates, for the harland boots (`boots_needed`), once
+their read set (ritz0_scope.BOOTS, which leaves the test corpora out) says
+a change reaches them: every boot for a path outside the packages (the
+compiler, ritzlib, the workflow, the root); a boot for the packages its
+main.yml step declares it consumes (BOOT_PACKAGES, over the workflow's
+BOOT_BASE_PACKAGES) and their dependencies; a boot for one of its own
+driver scripts; a boot whose script a known-failures `boot` entry names.
+
 It fails safe: no base, a base git cannot resolve, an empty diff, an
 unreadable manifest or known-failures file, or any error gates every
-package and every compiler job.  The harland boots are judged by their own
-read set (ritz0_scope.BOOTS), which leaves the test corpora out.  A miss
+package, every compiler job and every boot.  A miss
 here lands a break on main, where the scheduled full run (main.yml
 `schedule:`, its red run filed as an AGAST task by
 .github/scripts/report_full_run.py) catches it.  RZ_GATE_COMPILER=1
@@ -75,9 +82,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import compiler_closure
 import compiler_scope
+import ritz0_scope
+
 import manifest
 import resolve
-import ritz0_scope
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -123,6 +131,18 @@ TEST_READERS = {
 # The job every TEST_READERS step runs in, and the compiler jobs whole.
 SUITES_JOB = "compiler-suites"
 COMPILER_JOBS = (SUITES_JOB, "selfhosted-build")
+
+# What each harland boot consumes, declared beside it in main.yml (the
+# workflow's BOOT_BASE_ENV and each boot step's BOOT_ENV), and the list a
+# `@native` entry expands to.
+WORKFLOW = ".github/workflows/main.yml"
+BOOT_BASE_ENV = "BOOT_BASE_PACKAGES"
+BOOT_ENV = "BOOT_PACKAGES"
+NATIVE_LIST = "projects/indium/rz_test_native.list"
+# A host-side driver script: a change to one runs the boots that run it,
+# not every boot that ships the package it lives in.
+DRIVER_SUFFIXES = (".sh", ".py")
+_SHARD = re.compile(r" \[shard \d+/\d+\]$")
 
 # main.yml's job that files a red scheduled full run as an AGAST task.
 SCHEDULE_REPORT_JOB = "full-run-report"
@@ -407,6 +427,134 @@ def compiler_jobs(paths: list[str], gates=None) -> tuple[frozenset[str], list[st
     return jobs, [("compiler jobs: left out: no change reaches the compiler, "
                    "ritzlib or the build tool (tools/gate_scope.py)"),
                   *(f"  {p}" for p, _, _ in why)]
+
+
+def boot_key(name: str) -> str:
+    """A boot step's name without its shard suffix: its key in main.yml's declarations."""
+    return _SHARD.sub("", name)
+
+
+@dataclass
+class BootPackages:
+    """What every boot consumes and each boot's own packages, as main.yml
+    declares them (top-level names under projects/; `@native`)."""
+
+    base: set[str]
+    boots: dict[str, list[str]]
+
+    def consumes(self, name: str, repo: Path = REPO_ROOT) -> set[str]:
+        """The packages boot `name` consumes, base included."""
+        out = set(self.base)
+        for item in self.boots.get(boot_key(name), []):
+            out |= _native_packages(repo) if item == "@native" else {item}
+        return out
+
+
+def _native_packages(repo: Path) -> set[str]:
+    """The top-level packages of the native-passing set."""
+    out = set()
+    for line in (repo / NATIVE_LIST).read_text().splitlines():
+        parts = line.split("#", 1)[0].split()
+        if parts and parts[0].startswith("projects/"):
+            out.add(PurePosixPath(parts[0]).parts[1])
+    return out
+
+
+def load_boot_packages(repo: Path = REPO_ROOT) -> BootPackages:
+    """main.yml's boot declarations; a boot step without BOOT_ENV has no
+    entry (test_gate_scope.py refuses one)."""
+    import yaml
+
+    spec = yaml.safe_load((repo / WORKFLOW).read_text())
+    boots = {}
+    for job in spec["jobs"].values():
+        for step in job.get("steps") or []:
+            env = step.get("env") or {}
+            if str(step.get("name", "")).startswith("Boot ") and BOOT_ENV in env:
+                boots[boot_key(step["name"])] = str(env[BOOT_ENV]).split()
+    return BootPackages(set(str(spec["env"][BOOT_BASE_ENV]).split()), boots)
+
+
+def _reaches_every_boot(path: str) -> bool:
+    """A reached path outside the packages: the compiler, ritzlib, the
+    workflow, the root.  Every boot builds or runs through it."""
+    parts = PurePosixPath(path).parts
+    return not (len(parts) >= 3 and parts[0] == "projects" and parts[1] != COMPILER_PACKAGE)
+
+
+def boots_needed(reach, names, decl: BootPackages, closure, drivers,
+                 excused=None) -> dict[str, str | None]:
+    """Why each boot step in `names` runs, or None, given the paths `reach`
+    that may reach the boots (ritz0_scope.BOOTS), `closure(packages)` (the
+    packages with their dependencies), `drivers[boot key]` (the files its
+    driver scripts read) and `excused[known-failures path]`: the boot
+    scripts its entries name, old and new (None: unread).  A known-failures
+    entry for a boot reaches the boots that run its script; one for another
+    gate reaches none."""
+    excused = excused or {}
+    kf = {p for p in reach if p.startswith(KNOWN_FAILURES + "/") and p.endswith(".toml")}
+    every = [p for p in reach if _reaches_every_boot(p)
+             and not (p in kf and excused.get(p) is not None)]
+    out: dict[str, str | None] = {}
+    for name in names:
+        if every:
+            out[name] = f"{every[0]} reaches every boot"
+            continue
+        own = drivers.get(boot_key(name), set())
+        consumed = closure(decl.consumes(name))
+        why = None
+        for p in reach:
+            if p in kf:
+                hit = excused[p] & own
+                if hit:
+                    why = f"{p} excuses a check of {min(hit)}"
+                    break
+                continue
+            if p.endswith(DRIVER_SUFFIXES) and any(p in d for d in drivers.values()):
+                if p in own:
+                    why = f"{p} is one of its drivers"
+                    break
+                continue
+            pkg = PurePosixPath(p).parts[1]
+            if pkg in consumed:
+                why = f"{p}: it consumes {pkg}"
+                break
+        out[name] = why
+    return out
+
+
+def _boot_scripts(repo: Path, base: str | None, path: str) -> set[str] | None:
+    """The boot scripts a known-failures file's `boot` entries name, at
+    `base` and in the work tree; None if either does not parse."""
+    now = repo / path
+    texts = [_show(repo, base, path) if base else None,
+             now.read_text() if now.is_file() else None]
+    entries = [_entries(x) for x in texts]
+    if any(e is None for e in entries):
+        return None
+    return {str(e.get("unit", "")).split()[0] for es in entries for e in es
+            if isinstance(e, dict) and e.get("gate") == "boot" and str(e.get("unit", "")).strip()}
+
+
+def plan_boots(repo: Path, reach, names, base: str | None = None) -> dict[str, str | None]:
+    """boots_needed for the work tree at `repo` against `base`; any doubt
+    runs every boot."""
+    try:
+        excused = {p: _boot_scripts(repo, base, p) for p in reach
+                   if p.startswith(KNOWN_FAILURES + "/") and p.endswith(".toml")}
+        decl = load_boot_packages(repo)
+        keys = {boot_key(n) for n in names}
+        drivers = ritz0_scope.drivers_each(repo, sorted(keys))
+        memo: dict[str, set[str]] = {}
+
+        def closure(pkgs) -> set[str]:
+            for p in pkgs:
+                if p not in memo:
+                    memo[p] = ritz0_scope.packages_closure(repo, (p,))
+            return set().union(*(memo[p] for p in pkgs))
+        return boots_needed(reach, names, decl, closure, drivers, excused)
+    except (Exception, SystemExit) as e:  # noqa: BLE001 -- any doubt runs every boot
+        return {n: f"could not plan the boots ({e})" for n in names}
 
 
 def _entries(text: str | None) -> list[dict] | None:

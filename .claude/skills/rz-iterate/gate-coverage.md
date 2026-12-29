@@ -109,8 +109,13 @@ The compiler jobs (compiler-suites, selfhosted-build) run only for a
 change that reaches the compiler, ritzlib, the build system or a gate tool;
 a closure that moved only in the compiler's test corpora (ritz0's tests,
 ritz1's tests, examples: `TEST_READERS`) runs the suites that read them,
-in compiler-suites alone, and razm's corpus runs razm's sweep. The boots
-keep their own read set (`ritz0_scope.BOOTS`). A release gate,
+in compiler-suites alone, and razm's corpus runs razm's sweep. When the
+boots' read set (`ritz0_scope.BOOTS`) is reached, each boot runs only for
+the packages its main.yml step declares in `BOOT_PACKAGES` (over the
+workflow's `BOOT_BASE_PACKAGES`: harland, indium, rzsh, coreutils, authd)
+and their dependencies, its own driver scripts, or a known-failures `boot`
+entry for its script; a compiler, ritzlib, workflow or root path boots
+them all. A new boot step needs a `BOOT_PACKAGES` (test_gate_scope.py). A release gate,
 `--compiler-gate run` and `RZ_GATE_COMPILER=1` in run-gate.sh's
 environment run everything: a train's full tier by hand is
 `RZ_GATE_COMPILER=1 train.sh gate` on the train host (a remote

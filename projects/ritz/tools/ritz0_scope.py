@@ -615,6 +615,11 @@ def _workflow_commands(repo: Path, prefix: str) -> list[str]:
     """The `run:` text of every main.yml step whose name starts `prefix`.
     Raises ValueError if the workflow will not parse: the drivers it names
     are unknown, so the step runs."""
+    return [run for name, run in _workflow_runs(repo) if name.startswith(prefix)]
+
+
+def _workflow_runs(repo: Path) -> list[tuple[str, str]]:
+    """(name, `run:` text) of every main.yml step; ValueError as above."""
     import yaml  # only the boots need it; read_guard imports this module
     try:
         spec = yaml.safe_load((repo / WORKFLOW).read_text())
@@ -623,10 +628,9 @@ def _workflow_commands(repo: Path, prefix: str) -> list[str]:
     jobs = spec.get("jobs") if isinstance(spec, dict) else None
     if not isinstance(jobs, dict):
         raise ValueError(f"{WORKFLOW} has no jobs mapping")
-    return [str(s["run"]) for job in jobs.values() if isinstance(job, dict)
-            for s in job.get("steps") or []
-            if isinstance(s, dict) and "run" in s
-            and str(s.get("name", "")).startswith(prefix)]
+    return [(str(s.get("name", "")), str(s["run"])) for job in jobs.values()
+            if isinstance(job, dict) for s in job.get("steps") or []
+            if isinstance(s, dict) and "run" in s]
 
 
 def drivers(repo: Path, prefix: str) -> frozenset[str]:
@@ -634,6 +638,11 @@ def drivers(repo: Path, prefix: str) -> frozenset[str]:
     commands name, and to a fixpoint every file a driver script (.sh, .py)
     names in its code: by basename in its own package
     (`"$SCRIPT_DIR/vidz_clip.py"`, `import vidz_clip`) or by path anywhere."""
+    return drivers_each(repo, [prefix])[prefix]
+
+
+def drivers_each(repo: Path, prefixes) -> dict[str, frozenset[str]]:
+    """`drivers` for each of `prefixes`, listing the tree once."""
     tracked = _git(repo, "ls-files", "-z", "--cached", "--others",
                    "--exclude-standard", "--", "projects").split("\0")
     by_pkg: dict[str, dict[str, list[str]]] = {}
@@ -642,31 +651,49 @@ def drivers(repo: Path, prefix: str) -> frozenset[str]:
         if len(parts) >= 3:
             by_pkg.setdefault(parts[1], {}).setdefault(parts[-1], []).append(rel)
     exists = {rel for rel in tracked if rel}
+    runs = _workflow_runs(repo)
+    named_by: dict[str, set[str]] = {}
+    return {prefix: _drivers_of([run for name, run in runs if name.startswith(prefix)],
+                                repo, by_pkg, exists, named_by)
+            for prefix in prefixes}
 
+
+def _drivers_of(commands, repo: Path, by_pkg, exists,
+                named_by: dict[str, set[str]]) -> frozenset[str]:
+    """drivers' fixpoint from the `run:` texts `commands`; `named_by` keeps
+    what each driver names, across calls."""
     found: set[str] = set()
-    frontier = {p for run in _workflow_commands(repo, prefix)
+    frontier = {p for run in commands
                 for p in _REPO_PATH.findall(run) if p in exists}
     while frontier:
         found |= frontier
         named: set[str] = set()
         for rel in frontier:
-            if PurePosixPath(rel).suffix not in _DRIVER_SUFFIXES:
-                continue  # read, but runs nothing: a leaf
-            try:
-                text = (repo / rel).read_text(errors="replace")
-            except OSError:
-                continue
-            code = _code(rel, text)
-            named |= {p for p in _REPO_PATH.findall(code) if p in exists}
-            names = by_pkg.get(rel.split("/")[1], {})
-            if names:
-                for base in _found(_refs(names), code):
-                    named.update(names[base])
-                if rel.endswith(".py"):
-                    for module in _IMPORT.findall(text):
-                        named.update(names.get(f"{module}.py", ()))
+            if rel not in named_by:
+                named_by[rel] = _named_by_driver(rel, repo, by_pkg, exists)
+            named |= named_by[rel]
         frontier = named - found
     return frozenset(found)
+
+
+def _named_by_driver(rel: str, repo: Path, by_pkg, exists) -> set[str]:
+    """The repo files driver `rel` names; none for a file that runs nothing."""
+    if PurePosixPath(rel).suffix not in _DRIVER_SUFFIXES:
+        return set()  # read, but runs nothing: a leaf
+    try:
+        text = (repo / rel).read_text(errors="replace")
+    except OSError:
+        return set()
+    code = _code(rel, text)
+    named = {p for p in _REPO_PATH.findall(code) if p in exists}
+    names = by_pkg.get(rel.split("/")[1], {})
+    if names:
+        for base in _found(_refs(names), code):
+            named.update(names[base])
+        if rel.endswith(".py"):
+            for module in _IMPORT.findall(text):
+                named.update(names.get(f"{module}.py", ()))
+    return named
 
 
 def scope(repo: Path, files=None, step: Step = RITZ0) -> Scope:

@@ -364,3 +364,64 @@ def test_plan_measures_known_failures_and_tool_readers(tmp_path):
 
     _write(tmp_path, {"known-failures/1.toml": "[[entry\n"})
     assert gate_scope.plan(tmp_path, "HEAD").packages is None, "an unreadable file sweeps all"
+
+
+def test_every_boot_declares_the_packages_it_consumes():
+    decl = gate_scope.load_boot_packages()
+    boots = {gate_scope.boot_key(s.name) for s in ci_local.load_steps()
+             if ci_local.is_boot_step(s.name)}
+    assert boots - set(decl.boots) == set(), \
+        f"a boot step with no {gate_scope.BOOT_ENV} in main.yml"
+    assert decl.base, gate_scope.BOOT_BASE_ENV
+    projects = ci_local.REPO_ROOT / "projects"
+    for name in boots:
+        for pkg in decl.consumes(name, ci_local.REPO_ROOT):
+            assert (projects / pkg).is_dir(), (name, pkg)
+
+
+def test_a_boot_runs_for_its_packages_its_drivers_and_what_every_boot_reads():
+    decl = gate_scope.BootPackages(base={"harland"},
+                                   boots={"Boot into Prism": ["prism", "doom"], "Boot lx": ["lx"],
+                                          "Boot netd": []})
+    names = ["Boot into Prism", "Boot lx [shard 1/2]", "Boot netd"]
+    closure = {"harland": {"harland", "squeeze"}, "prism": {"prism", "imaging"},
+               "doom": {"doom"}, "lx": {"lx"}}
+    drivers = {"Boot into Prism": {"projects/indium/tools/test_prism_boot.sh"},
+               "Boot lx": {"projects/harland/tools/test_lx_linux_boot.sh"}, "Boot netd": set()}
+
+    excused = {"known-failures/1.toml": {"projects/harland/tools/test_lx_linux_boot.sh"},
+               "known-failures/2.toml": set()}
+
+    def check(reach, want):
+        got = gate_scope.boots_needed(reach, names, decl,
+                                      lambda pkgs: set().union(*(closure[p] for p in pkgs)),
+                                      drivers, excused)
+        assert {n for n, why in got.items() if why} == set(want), got
+
+    assert_rows(check, [
+        ("an app", (["projects/doom/src/main.ritz"], ["Boot into Prism"])),
+        ("an app's library", (["projects/imaging/lib/png.ritz"], ["Boot into Prism"])),
+        ("the kernel", (["projects/harland/kernel/main.ritz"], names)),
+        ("a library every boot reads", (["projects/squeeze/lib/gzip.ritz"], names)),
+        ("a boot's own script", (["projects/harland/tools/test_lx_linux_boot.sh"],
+                                 ["Boot lx [shard 1/2]"])),
+        ("the compiler", (["projects/ritz/ritzlib/io.ritz"], names)),
+        ("the workflow", ([".github/workflows/main.yml"], names)),
+        ("nothing", ([], [])),
+        ("a boot's known failure", (["known-failures/1.toml"], ["Boot lx [shard 1/2]"])),
+        ("another gate's known failure", (["known-failures/2.toml"], [])),
+        ("unread known failures", (["known-failures/3.toml"], names)),
+    ])
+
+
+def test_ci_local_leaves_out_the_boots_a_change_does_not_reach(monkeypatch):
+    names = ["Boot into Prism", "Boot lx"]
+    monkeypatch.setattr(gate_scope, "plan_boots",
+                        lambda repo, reach, ns, base: {"Boot into Prism": "it consumes doom",
+                                                 "Boot lx": None})
+    out, lines = ci_local.scope_boots(names, ["projects/doom/a.ritz"], "train", "auto")
+    assert out == ["Boot lx"]
+    assert any(line.startswith("SKIPPED Boot lx: ") for line in lines)
+    assert ci_local.scope_boots(names, ["projects/doom/a.ritz"], "release", "auto") == ([], [])
+    assert ci_local.scope_boots(names, ["projects/doom/a.ritz"], "train", "run") == ([], [])
+    assert ci_local.scope_boots(names, [], "train", "auto") == ([], []), "no paths: boot them all"
