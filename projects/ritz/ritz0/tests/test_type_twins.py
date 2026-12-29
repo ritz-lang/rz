@@ -593,6 +593,141 @@ def a_file_that_imports_both_through_a_pub_import_is_refused(compiler, tmp_path)
         "t", "Conflicting enum definition for 'Tag'")
 
 
+# A trait's name and a type's are two names, so a file may see a renamed twin
+# of one kind beside a definition of the other kind: each spelling resolves
+# to its own.  `lib` sees its own `trait Hash` (renamed: `t` keeps its own,
+# whose method differs) and `hs`'s `struct Hash`, in a bound, an impl and a
+# literal; `lib_sum` is generic, so `t`'s compile checks its body.
+HASH_STRUCT_HS = """\
+pub struct Hash
+    v: i64
+"""
+
+HASH_TRAIT_LIB = """\
+import hs { Hash }
+
+pub trait Hash
+    fn mix(self: @Self) -> i64
+
+pub trait Named
+    fn named(self: @Self) -> bool
+
+pub struct Key
+    k: i64
+
+impl Hash for Key
+    fn mix(self: @Key) -> i64
+        self.k * 3
+
+impl Named for Key
+    fn named(self: @Key) -> bool
+        true
+
+fn digest<T: Named + Hash>(x: @T) -> i64
+    x.mix()
+
+pub fn lib_sum<T>(extra: Option<T>) -> i64
+    let h: Hash = Hash { v: 5 }
+    let key: Key = Key { k: 4 }
+    match extra
+        Some(_) => h.v + digest(@key)
+        None => 0
+"""
+
+HASH_TRAIT_T = """\
+import lib { lib_sum }
+
+trait Hash
+    fn hash(self: @Self) -> i64
+
+struct Item
+    n: i64
+
+impl Hash for Item
+    fn hash(self: @Item) -> i64
+        self.n + 1
+
+fn main() -> i32
+    let it: Item = Item { n: 20 }
+    (it.hash() + lib_sum<i64>(Some(1))) as i32
+"""
+
+
+@_row
+def a_renamed_trait_beside_a_type_of_its_name_resolves_each(compiler, tmp_path):
+    files = {"hs": HASH_STRUCT_HS, "lib": HASH_TRAIT_LIB, "t": HASH_TRAIT_T}
+    assert _run(compiler, tmp_path, files) == 38
+
+
+# The reverse: `lib`'s private `struct Hash` is renamed (`t` keeps its own)
+# and `tr`'s `trait Hash` is not; `impl Hash for Hash` spells both.
+HASH_TRAIT_TR = """\
+pub trait Hash
+    fn hash(self: @Self) -> i64
+"""
+
+HASH_TYPE_LIB = """\
+import tr { Hash }
+
+struct Hash
+    v: i64
+
+impl Hash for Hash
+    fn hash(self: @Hash) -> i64
+        self.v * 3
+
+fn digest<T: Hash>(x: @T) -> i64
+    x.hash()
+
+pub fn lib_sum() -> i64
+    let h: Hash = Hash { v: 4 }
+    digest(@h)
+"""
+
+HASH_TYPE_T = """\
+import lib { lib_sum }
+
+struct Hash
+    a: i64
+    b: i64
+
+fn main() -> i32
+    let h: Hash = Hash { a: 20, b: 1 }
+    (h.a + h.b + lib_sum()) as i32
+"""
+
+
+@_row
+def a_renamed_type_beside_a_trait_of_its_name_resolves_each(compiler, tmp_path):
+    files = {"tr": HASH_TRAIT_TR, "lib": HASH_TYPE_LIB, "t": HASH_TYPE_T}
+    assert _run(compiler, tmp_path, files) == 33
+
+
+@_row
+def a_pub_trait_leaves_a_private_type_of_its_name_private(compiler, tmp_path):
+    """Whether a file sees a type is asked of types alone, and a trait of
+    traits alone: `lib`'s `pub trait Hash` puts no `struct Hash` of `lib`'s
+    in `t`'s namespace, nor `lib2`'s `pub struct Mark` a `trait Mark` in
+    `t2`'s, so each private one is a twin renamed in its own file."""
+    lib = HASH_TYPE_LIB.replace("import tr { Hash }\n", HASH_TRAIT_TR)
+    assert _run(compiler, tmp_path, {"lib": lib, "t": HASH_TYPE_T}) == 33
+    marks = tmp_path / "marks"
+    marks.mkdir()
+    lib2 = ("pub struct Mark\n    v: i64\n\n"
+            "trait Mark\n    fn mark(self: @Self) -> i64\n\n"
+            "impl Mark for Mark\n    fn mark(self: @Mark) -> i64\n        self.v * 3\n\n"
+            "pub fn lib2_sum() -> i64\n    let m: Mark = Mark { v: 4 }\n    m.mark()\n")
+    t2 = ("import lib2\n\n"
+          "trait Mark\n    fn tag(self: @Self) -> i64\n\n"
+          "struct Item\n    n: i64\n\n"
+          "impl Mark for Item\n    fn tag(self: @Item) -> i64\n        self.n + 1\n\n"
+          "fn main() -> i32\n"
+          "    let m: Mark = Mark { v: 8 }\n"
+          "    let it: Item = Item { n: 20 }\n"
+          "    (it.tag() + m.v + lib2_sum()) as i32\n")
+    assert _run(compiler, marks, {"lib2": lib2, "t2": t2}) == 41
+
+
 @_row
 def twins_with_a_method_of_one_name_coexist(compiler, tmp_path):
     """Both Boxes define `get`: two symbols, one per defining file."""

@@ -31,36 +31,42 @@ Defined = Dict[str, Tuple[rast.Item, str]]
 
 _DECLARATIONS = (rast.FnDef, rast.ExternFn, rast.StructDef, rast.EnumDef,
                  rast.ConstDef, rast.VarDef, rast.TypeAlias, rast.TraitDef)
+# A trait's name and a type's are two names (LANGUAGE_SPEC §15.3): asking
+# which type, or which trait, a module defines looks at its own kind alone.
+TYPE_DECLARATIONS = (rast.StructDef, rast.EnumDef, rast.TypeAlias)
+TRAIT_DECLARATIONS = (rast.TraitDef,)
 
 
 class _Definitions:
-    """Memoised `defined(path)`: the names a module declares or re-exports."""
+    """Memoised `defined(path, kinds)`: the names a module declares or
+    re-exports, of the declarations `kinds` names."""
 
     def __init__(self, resolver):
         # A proxy: the resolver keeps this memo, and a strong reference back
         # would leave the closure's modules for a full collection to free.
         self.resolver = weakref.proxy(resolver)
-        self.memo: Dict[str, Defined] = {}
+        self.memo: Dict[Tuple[str, tuple], Defined] = {}
         self.active: set = set()
 
-    def defined(self, path: str) -> Defined:
-        if path in self.memo:
-            return self.memo[path]
-        if path in self.active:  # a `pub import` cycle: nothing more here
+    def defined(self, path: str, kinds: tuple = _DECLARATIONS) -> Defined:
+        key = (path, kinds)
+        if key in self.memo:
+            return self.memo[key]
+        if key in self.active:  # a `pub import` cycle: nothing more here
             return {}
-        self.active.add(path)
+        self.active.add(key)
         try:
-            names = self._collect(path)
+            names = self._collect(path, kinds)
         finally:
-            self.active.discard(path)
-        self.memo[path] = names
+            self.active.discard(key)
+        self.memo[key] = names
         return names
 
-    def _collect(self, path: str) -> Defined:
+    def _collect(self, path: str, kinds: tuple) -> Defined:
         names: Defined = {}
         module = self.resolver.load_module(path)
         for item in module.items:
-            if not isinstance(item, _DECLARATIONS):
+            if not isinstance(item, kinds):
                 continue
             # A private const is renamed for its own file; R54
             # counts it under the name its file wrote.
@@ -76,7 +82,7 @@ class _Definitions:
             target = self.resolver._resolve_import_path(item.path, path)
             if target is None:
                 continue  # `m`'s own compile reports the missing module
-            reexported = self.defined(target)
+            reexported = self.defined(target, kinds)
             wanted = item.items if item.items else list(reexported)
             for name in wanted:
                 # A name `m`'s `pub import t { x }` lists that `t` doesn't

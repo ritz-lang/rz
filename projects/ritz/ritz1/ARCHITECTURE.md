@@ -564,7 +564,8 @@ empty. A note that belongs to a move goes on that check's own entry.
   `builtin_types`) is renamed `Name__<hash>` in the tokens of the files that see it, before they are parsed, its
   methods keep their `T_m` symbols, and a bare variant is judged over the
   enums its file sees. A trait and a type of one name are two names, settled
-  apart; a file that sees a renamed one beside the other kind is refused.
+  apart, and a rename respells its own kind's name alone: a name is a
+  trait's after `trait`, in an impl's trait slot and in a bound.
 
 - `value_cycle` — a struct or enum may not contain itself by value
   (§9.1, #6782): "`A` contains itself by value through `b`", at the field's

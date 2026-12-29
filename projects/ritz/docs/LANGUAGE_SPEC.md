@@ -8687,6 +8687,12 @@ the namespace of the file it is written in. A selective import brings in only
 the names it lists. A file that has both is a compile error naming both
 files. Declarations that say the same are one trait.
 
+A trait's name and a type's are two names. A trait and a struct, enum or type
+alias of one name never conflict, and each is judged among its own kind: a
+file may see a trait of one module beside a type of that name from another,
+or declare both, and the name means the trait where a trait is written (after
+`trait`, in `impl Trait for`, in a bound) and the type everywhere else.
+
 ### 15.4 Re-exports
 
 ```ritz

@@ -1713,13 +1713,13 @@ class ImportResolver:
         or imports a module that defines it `pub` (§15.1), directly or by
         `pub import`?  A non-`pub` type is private to its file (AGAST #4963,
         §15.3), as a non-`pub` fn is: no importer sees it."""
-        from selective_import import _Definitions, _is_pub
+        from selective_import import TYPE_DECLARATIONS, _Definitions, _is_pub
         if path in files:
             return True
         if self._definitions is None:
             self._definitions = _Definitions(self)
         for target in self._import_targets(path):
-            entry = self._definitions.defined(target).get(name)
+            entry = self._definitions.defined(target, TYPE_DECLARATIONS).get(name)
             if entry is not None and entry[1] in files and _is_pub(entry[0]):
                 return True
         return False
@@ -1791,7 +1791,7 @@ class ImportResolver:
         module at `path`: declared there, or `pub` in a module it imports,
         directly or by `pub import`, whole or with `name` in the import's
         list (§15.1)?"""
-        from selective_import import _Definitions, _is_pub
+        from selective_import import TRAIT_DECLARATIONS, _Definitions, _is_pub
         if path in files:
             return True
         if self._definitions is None:
@@ -1800,7 +1800,7 @@ class ImportResolver:
             target = self._resolve_import_path(imp.path, path)
             if target is None or (imp.items and name not in imp.items):
                 continue
-            entry = self._definitions.defined(target).get(name)
+            entry = self._definitions.defined(target, TRAIT_DECLARATIONS).get(name)
             if entry is not None and entry[1] in files and _is_pub(entry[0]):
                 return True
         return False

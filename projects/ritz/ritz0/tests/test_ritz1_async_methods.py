@@ -4349,7 +4349,8 @@ def test_a_trait_and_a_type_of_one_name_are_two_names(ritz1_bin, tmp_path):
     _check_each(tmp_path, TRAIT_AND_TYPE_ROWS, check)
 
 
-# The limit: a renamed trait twin beside a type of its name in one file.
+# A renamed trait twin beside a type of its name in one file: the trait
+# and the type are renamed apart, each by its own kind.
 TRAIT_TWIN_BESIDE_A_TYPE = {
     "main.ritz": """import lib.keys
 import lib.words
@@ -4377,9 +4378,8 @@ pub fn word_hash() -> i32
 
 
 @pytest.mark.integration
-def test_a_renamed_trait_beside_a_type_of_its_name_is_refused_by_name(ritz1_bin, tmp_path):
-    said = _pkg_refused(_pkg(tmp_path, "beside", TRAIT_TWIN_BESIDE_A_TYPE))
-    assert "can't yet" in said and "'Hash'" in said and "rename one of them" in said, said
+def test_a_renamed_trait_beside_a_type_of_its_name_runs(ritz1_bin, tmp_path):
+    assert _pkg_run(_pkg(tmp_path, "beside", TRAIT_TWIN_BESIDE_A_TYPE))[0] == 0
 
 
 # Two traits of one name in two modules are two traits (LANGUAGE_SPEC §15.3,

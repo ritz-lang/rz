@@ -30,9 +30,10 @@
 #
 # A trait's name and a type's are two names: the traits of a name are
 # settled among themselves and its types among themselves (tt_same_space),
-# so `trait Hash` and `struct Hash` are never twins.  The rename is by
-# name, though, so a file that sees a renamed twin of one kind beside a
-# definition of the other kind is refused (tt_report_mixed).
+# so `trait Hash` and `struct Hash` are never twins.  A rename respells its
+# own kind's name alone (TwinRename.space): a file may see a renamed trait
+# beside a type of that name, or the reverse, and a name is a trait's where
+# the grammar reads a trait (SpaceScan).
 #
 # The renames and views live on the ParseCtx (ast.ritz TwinRename,
 # VariantView).  A module is its import_vis VisMod: one per canonical path,
@@ -157,24 +158,6 @@ fn tt_report(kind: TypeNote, name_sv: StrView, a: StrView, b: StrView, seer: *Vi
         msg.push_str(" sees both")
     eprintln_string(@msg)
 
-fn tt_report_mixed(kind: TypeNote, name_sv: StrView, twin: StrView, seer: *VisMod)
-    var msg: String = string_from("Error: ritz1 can't yet build ")
-    msg.push_str(seer.key)
-    msg.push_str(": it sees the ")
-    msg.push_str(tt_kind_word(kind))
-    msg.push_str(" '")
-    msg.push_str(name_sv)
-    msg.push_str("' of ")
-    msg.push_str(twin)
-    msg.push_str(", which another ")
-    msg.push_str(tt_kind_word(kind))
-    msg.push_str(" of that name shares, beside a ")
-    msg.push_str(if kind == TypeNote.Trait then "type" else "trait")
-    msg.push_str(" named '")
-    msg.push_str(name_sv)
-    msg.push_str("': rename one of them")
-    eprintln_string(@msg)
-
 
 # `name` renamed for group `g`: `Name__<tag>`, its file's tag as a private
 # fn's symbol carries it (diag_symbol_file_key), so the name does not depend
@@ -190,31 +173,18 @@ fn tt_new_name(ctx: @&ParseCtx, ts: *TwinSet, name_sv: StrView, g: i32) -> StrVi
 
 # A trait's name and a type's are two names: `trait Hash` and `struct Hash`
 # are no twins, and each is settled among its own kind.
+fn tt_space(kind: TypeNote) -> TwinSpace
+    match kind
+        Trait => TwinSpace.Trait
+        Struct | Enum | Alias => TwinSpace.Type
+
 fn tt_same_space(a: TypeNote, b: TypeNote) -> bool
-    (a == TypeNote.Trait) == (b == TypeNote.Trait)
+    tt_space(a) == tt_space(b)
 
 fn tt_list_rule(kind: TypeNote) -> ListRule
     match kind
         Trait => ListRule.Hides
         Struct | Enum | Alias => ListRule.Ignored
-
-# Whether the module `vm` sees a definition of the name noted from `first`
-# that is of the other kind than `kind`: a type where `kind` is a trait's,
-# a trait where it is a type's.
-fn tt_sees_other_space(ctx: @&ParseCtx, notes: @NameIndex<i64>, first: i64, kind: TypeNote, vm: *VisMod) -> bool
-    var place: Option<i64> = Some(first)
-    loop
-        match place
-            Some(at) =>
-                let b: *StructVariant = type_note_at(ctx, notes.at(at))
-                if not tt_same_space(kind, b.kind)
-                    let owner: *VisMod = tt_mod(ctx, b.file)
-                    let rule: ListRule = tt_list_rule(b.kind)
-                    if (owner == vm or b.is_pub) and vis_sees_def(vm, tt_name(b), owner, rule)
-                        return true
-                place = notes.following(at)
-            None => break
-    false
 
 # Settle the definitions of the name whose first note is at `first` of
 # `notes`, among those of the kind the note `lead` is (tt_same_space).  true
@@ -288,13 +258,13 @@ fn tt_settle_name(ctx: @&ParseCtx, notes: @NameIndex<i64>, first: i64, lead: i64
             var vm2: *VisMod = vis_mods_head(ctx)
             while vm2 != null
                 if tt_sees(@ts, vm2, name_sv, g3)
-                    if tt_sees_other_space(ctx, notes, first, a.kind, vm2)
-                        # open #7256: a twin is renamed in a file's tokens by
-                        # its name alone, so a file can't spell a renamed
-                        # trait beside a type of that name, or the reverse.
-                        tt_report_mixed(a.kind, name_sv, tt_group_file(ctx, @ts, g3), vm2)
-                        return true
-                    ctx.twin_renames.push(TwinRename { name: name_sv, new_name: new_name, seer: vm2.key })
+                    let r: TwinRename = TwinRename {
+                        name: name_sv,
+                        new_name: new_name,
+                        seer: vm2.key,
+                        space: tt_space(a.kind)
+                    }
+                    ctx.twin_renames.push(r)
                 vm2 = vm2.next
         g3 = g3 + 1
     false
@@ -342,12 +312,79 @@ fn tt_renames_seen(ctx: @&ParseCtx, seer: StrView) -> NameIndex<i64>
         i = i + 1
     seen
 
-# `text` as the module whose renames are `seen` spells it: its rename's new
-# name, or itself.
-fn tt_renamed(ctx: @&ParseCtx, seen: @NameIndex<i64>, text: StrView) -> StrView
-    match seen.first(text)
-        Some(place) => ctx.twin_renames.get_ptr(seen.at(place)).new_name
-        None => text
+# `text`, written in `space`, as the module whose renames are `seen` spells
+# it: the new name of its rename in that space, or itself.
+fn tt_renamed(ctx: @&ParseCtx, seen: @NameIndex<i64>, text: StrView, space: TwinSpace) -> StrView
+    var place: Option<i64> = seen.first(text)
+    loop
+        match place
+            Some(at) =>
+                let r: *TwinRename = ctx.twin_renames.get_ptr(seen.at(at))
+                if r.space == space
+                    return r.new_name
+                place = seen.following(at)
+            None => break
+    text
+
+# True if the `<` at `toks[i]` opens a generic parameter list, the only
+# place a bound is written: right after `impl`, or after the name a `fn`,
+# `struct`, `enum`, `trait` or `type` declares.
+fn tt_opens_params(toks: [Token], i: i64) -> bool
+    if i < 1
+        return false
+    let prev: i32 = toks[i - 1].kind
+    if prev == TOK_IMPL
+        return true
+    if prev != TOK_IDENT or i < 2
+        return false
+    let kw: i32 = toks[i - 2].kind
+    kw == TOK_FN or kw == TOK_STRUCT or kw == TOK_ENUM or kw == TOK_TRAIT or kw == TOK_TYPE
+
+# True if the impl whose first name is `toks[i]` is `impl Trait for Type`.
+fn tt_impl_names_trait(toks: [Token], i: i64) -> bool
+    var j: i64 = i + 1
+    while j < toks.len and toks[j].kind != TOK_NEWLINE
+        if toks[j].kind == TOK_FOR
+            return true
+        j = j + 1
+    false
+
+# Which space a name is written in, read token by token: a trait's after
+# `trait`, in an impl's trait slot (`impl Hash for Key`) and in a bound
+# (`<T: Named + Hash>`); a type's everywhere else.
+struct SpaceScan
+    params: i32         # depth of `<` in a generic parameter list; 0 outside
+    impl_slot: bool     # after `impl`, before its first name
+
+impl SpaceScan
+    fn new() -> SpaceScan
+        SpaceScan { params: 0, impl_slot: false }
+
+    # Read `toks[i]`; the space a name there is written in.
+    fn step(self: @&SpaceScan, toks: [Token], i: i64) -> TwinSpace
+        let kind: i32 = toks[i].kind
+        if kind == TOK_IMPL
+            self.impl_slot = true
+        else if kind == TOK_LT
+            if self.params > 0
+                self.params = self.params + 1
+            else if tt_opens_params(toks, i)
+                self.params = 1
+        else if kind == TOK_GT and self.params > 0
+            self.params = self.params - 1
+        else if kind == TOK_SHR and self.params > 0
+            self.params = if self.params > 2 then self.params - 2 else 0
+        else if kind == TOK_IDENT and i > 0
+            let prev: i32 = toks[i - 1].kind
+            if prev == TOK_TRAIT
+                return TwinSpace.Trait
+            if self.params == 1 and (prev == TOK_COLON or prev == TOK_PLUS)
+                return TwinSpace.Trait
+            if self.impl_slot and self.params == 0
+                self.impl_slot = false
+                if tt_impl_names_trait(toks, i)
+                    return TwinSpace.Trait
+        TwinSpace.Type
 
 # True if the name at `toks[i]` is a variant written bare with its payload,
 # `Key(k)` in a pattern or a constructor: a type's name is never followed by
@@ -366,7 +403,8 @@ pub fn twin_renames_seen(ctx: @&ParseCtx, path: StrView) -> bool
     false
 
 # Rename the twins the file at `path` sees in its tokens, before it is parsed
-# (closure_scan).  A name is a type's wherever it is written except after
+# (closure_scan), each by the rename of the space it is written in
+# (SpaceScan).  A name is renamed wherever it is written except after
 # a `.` (a field, a method, a variant), as a variant's name in an enum's
 # body, before a `(` (a bare variant with its payload), and in an import's
 # list (R54 reads that as written).
@@ -379,10 +417,12 @@ pub fn twin_rename_tokens(ctx: @&ParseCtx, path: StrView, toks: [Token])
     var enum_depth: i32 = 0
     var enum_pending: i32 = 0
     var in_import: bool = false
+    var spaces: SpaceScan = SpaceScan.new()
     var prev: i32 = TOK_NEWLINE
     var i: i64 = 0
     while i < toks.len
         let kind: i32 = toks[i].kind
+        let space: TwinSpace = spaces.step(toks, i)
         if kind == TOK_ENUM and enum_depth == 0
             enum_pending = 1
         else if kind == TOK_INDENT
@@ -400,7 +440,7 @@ pub fn twin_rename_tokens(ctx: @&ParseCtx, path: StrView, toks: [Token])
         else if kind == TOK_IDENT and not in_import and prev != TOK_DOT
             let variant_decl: bool = enum_depth == 1 and (prev == TOK_NEWLINE or prev == TOK_INDENT or prev == TOK_DEDENT)
             if not variant_decl and not tt_bare_variant(toks, i)
-                toks[i].text = tt_renamed(ctx, @seen, toks[i].text)
+                toks[i].text = tt_renamed(ctx, @seen, toks[i].text, space)
         prev = kind
         i = i + 1
 
