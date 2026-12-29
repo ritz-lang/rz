@@ -255,14 +255,16 @@ fn fs_new_file(p: *FsProc) -> Result<i32, Errno>
     Ok(fd)
 
 # The call under way on `f`, if any, is done, and `f` has what it left.
+# Each wake reads `f.op` again: another holder of a shared file may have
+# taken the call back while this one was parked, and its id may name
+# another call by then.
 fn settle_file(f: *FsFile)
-    match f.op
-        Some(id) =>
-            while not file_op_is_done(id)
-                if not kfs_gate_park()
-                    unreachable("only a process starts a file call, and it can park")
-        None => pass
-    take_back(f)
+    loop
+        take_back(f)
+        if f.op.is_none()
+            return
+        if not kfs_gate_park()
+            unreachable("only a process starts a file call, and it can park")
 
 # Give `f` what the call on it left, once that is done.
 fn take_back(f: *FsFile)
@@ -2078,14 +2080,32 @@ pub fn sys_rmdir(path: StrView) -> Result<(), Errno>
         return Err(Errno.Inval)
     fs_removed(path, kfs_rmdir(path))
 
+# Whether fd is the first of p's fds on its open file: no dup of an
+# earlier fd, and no later holder of a shared file p holds at a lower fd
+# too (a spawn may hand one file to a child's stdout and stderr).
+fn fs_first_holder(p: *FsProc, fd: i32) -> bool
+    if p.fds.owner(fd).unwrap_or(-1) != fd
+        return false
+    let s: *SharedFile = match fs_shared_of(p, fd)
+        Some(found) => found
+        None => return true
+    for earlier in 0..fd
+        match fs_shared_of(p, earlier)
+            Some(other) =>
+                if other == s
+                    return false
+            None => pass
+    true
+
 # Reserve each writable file's replacement path (its FsFd.change) before
 # changing the namespace, so the rename can't fail half done. Each open
-# file is visited once, at its owner fd, which holds its FsFile.
+# file is visited once, at its first fd, from 0: a spawn may hand a file to
+# a child's stdio.
 fn collect_moves(p: *FsProc, from: StrView, to: StrView) -> Result<(), Errno>
     if p == 0 as *FsProc
         return Ok(())
-    for fd in 3..p.fds.cap()
-        if p.fds.owner(fd).unwrap_or(-1) != fd
+    for fd in 0..p.fds.cap()
+        if not fs_first_holder(p, fd)
             continue
         let f: *FsFile = fs_file_row(p, fd)
         if f == null or f.path == 0 as *u8 or f.dir or f.sys
@@ -2116,7 +2136,7 @@ fn collect_moves(p: *FsProc, from: StrView, to: StrView) -> Result<(), Errno>
 fn finish_moves(p: *FsProc, apply: bool, len: i64)
     if p == 0 as *FsProc
         return
-    for fd in 3..p.fds.cap()
+    for fd in 0..p.fds.cap()
         let f: *FsFile = fs_file_row(p, fd)
         let d: @&FsFd = match p.fds.data(fd)
             Some(x) => x
@@ -2386,9 +2406,10 @@ fn fs_identify_open(ns: *Namespace, path: StrView, file: u64)
         let p: *FsProc = fs_procs[slot]
         if p == 0 as *FsProc
             continue
-        for fd in 3..p.fds.cap()
-            # A dup shares its owner's FsFile, so each file is seen once.
-            if p.fds.owner(fd).unwrap_or(-1) != fd
+        # From 0: a spawn may hand a file to a child's stdio. A file several
+        # processes share is seen at each, and given the same identity.
+        for fd in 0..p.fds.cap()
+            if not fs_first_holder(p, fd)
                 continue
             let f: *FsFile = fs_file(p, fd)
             if f == 0 as *FsFile or f.dir or f.sys or f.path == 0 as *u8

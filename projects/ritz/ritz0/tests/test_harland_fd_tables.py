@@ -826,10 +826,11 @@ def _compile(compiler, tmp_path, path, name, extra=()):
     return ll
 
 
-def _run(compiler, tmp_path, src, modules):
-    """Compile `src` and each module of the stub tree (own object each), link, run."""
+def _run(compiler, tmp_path, src, modules, stubs=None):
+    """Compile `src` and each module of the stub tree (own object each), link, run.
+    `stubs` replaces some of STUBS, by path, for one program."""
     tree = tmp_path / "tree"
-    sources = dict(STUBS)
+    sources = dict(STUBS, **(stubs or {}))
     for rel in REAL:
         sources[rel] = (KERNEL_SRC / rel).read_text()
     for rel, text in sources.items():

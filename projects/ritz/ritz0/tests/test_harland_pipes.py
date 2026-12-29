@@ -553,6 +553,229 @@ def test_spawn_hands_the_child_an_open_file(compiler, tmp_path):
     assert rc == 0, f"{compiler}: {FILE_STDIO_CLAIMS.get(rc, f'exit {rc}')}"
 
 
+# A pool file handed to a child while the pool's thread makes a call on it.
+# The thread works on a copy (fs/file_op.ritz) and never reaches the fd: the
+# open file takes the copy back, through whichever holder settles it first,
+# and the op id names a row of the one kernel-wide table, which the parent's
+# op fd and the open file each hold once. So the child may get the file with
+# the call in flight. Two holders can wait on that call at once; the one that
+# wakes second finds it taken back and its row maybe reused, so a holder's
+# wait must follow the file, not the id it started waiting on.
+POOL_STUBS = {
+    "fs/kfs.ritz": fdt.KFS_STUB.replace(
+        "pub fn kfs_is_durable(path: StrView) -> bool\n    false",
+        "pub fn kfs_is_durable(path: StrView) -> bool\n"
+        "    path.len > 5 and *path.ptr == 47 and *(path.ptr + 1) == 118 and *(path.ptr + 4) == 47"),
+    "fs/pool_fd.ritz": fdt.POOL_FD_STUB
+        .replace("pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errno>\n"
+                 "    Err(Errno.NoDev)",
+                 "pub fn pool_fd_open(path: StrView, flags: i32, mode: u32) -> Result<PoolFd, Errno>\n"
+                 "    Ok(PoolFd.File(PoolOpen { deferred: false, wrote: false }))")
+        .replace("    pub fn write(self: @&PoolOpen, off: u64, data: [u8], flags: i32, mark: @&SyncMark) -> Result<PoolWrite, Errno>\n"
+                 "        Err(Errno.Io)",
+                 "    pub fn write(self: @&PoolOpen, off: u64, data: [u8], flags: i32, mark: @&SyncMark) -> Result<PoolWrite, Errno>\n"
+                 "        if off + data.len as u64 > 64\n"
+                 "            return Err(Errno.NoSpc)\n"
+                 "        var i: i64 = 0\n"
+                 "        while i < data.len\n"
+                 "            g_pool[off as i64 + i] = data[i]\n"
+                 "            i += 1\n"
+                 "        if off + data.len as u64 > g_pool_size\n"
+                 "            g_pool_size = off + data.len as u64\n"
+                 "        self.wrote = true\n"
+                 "        Ok(PoolWrite { at: off, count: data.len as u64 })")
+        .replace("    pub fn close(self: PoolOpen, path: StrView, flags: i32, commits: bool) -> Result<(), Errno>\n"
+                 "        Err(Errno.Io)",
+                 "    pub fn close(self: PoolOpen, path: StrView, flags: i32, commits: bool) -> Result<(), Errno>\n"
+                 "        Ok(())")
+        + "\n# The one pool file's bytes: every /var path is it.\n"
+          "var g_pool: [64]u8\n"
+          "var g_pool_size: u64 = 0\n\n"
+          "pub fn pool_reset()\n"
+          "    g_pool_size = 0\n\n"
+          "pub fn pool_is(want: StrView) -> bool\n"
+          "    if g_pool_size != want.len as u64\n"
+          "        return false\n"
+          "    var i: i64 = 0\n"
+          "    while i < want.len\n"
+          "        if g_pool[i] != *(want.ptr + i)\n"
+          "            return false\n"
+          "        i += 1\n"
+          "    true\n",
+    "fs/pool_glue.ritz": "# A wait for the pool's thread is the test's (test_park).\n"
+                         "extern fn test_park() -> bool\n\n"
+                         "pub fn kfs_gate_park() -> bool\n"
+                         "    test_park()\n",
+}
+
+POOL_OP_STDIO = PIPE_FD_PRELUDE + """\
+import fs.file_op { FileOpKind, file_ops_serve, file_op_run_next, file_op_queued }
+import fs.pool_fd { pool_reset, pool_is }
+
+var g_parks: i32 = 0
+
+fn write_text(fd: i32, s: StrView) -> bool
+    sys_fs_write(fd, s.ptr, s.len() as u64) == s.len()
+
+fn spawn_from(parent: u64, pid: u64, map: SpawnStdio) -> bool
+    if fs_process_start(pid) != 0 or fs_process_select(parent) != 0
+        return false
+    match fs_process_give_stdio(pid, map)
+        Ok(_) => true
+        Err(_) => false
+
+# The current process's write of `s` to `fd`, handed to the pool's thread.
+fn start_write(fd: i32, s: StrView, owner: u32) -> Option<i32>
+    fs_op_start(fd, OpAsk { kind: FileOpKind.Write, data: span_from_strview(s), len: s.len(), at: None, owner: owner })
+
+# The scheduler, while a process waits for the pool's thread. The first wait
+# is the parent's: the child runs and waits on the same call. The second is
+# the child's: the thread makes the call and the child wakes first. A third
+# is a wait on a call already taken back, which would never end: false.
+pub fn test_park() -> bool
+    g_parks += 1
+    if g_parks == 1
+        if fs_process_select(2) != 0 or not write_text(1, "de")
+            return false
+        return fs_process_select(1) == 0
+    if g_parks == 2
+        return file_op_run_next()
+    false
+
+fn main() -> i32
+    let base: i64 = heap_live()
+    if fs_process_start(1) != 0
+        return 15
+    file_ops_serve()
+    # the call done but not taken back when the file is handed over
+    if open_path("/var/a", O_WRONLY | O_CREAT, 420) != 3
+        return 2
+    let op: i32 = start_write(3, "abc", 1).unwrap_or(-1)
+    if op != 4 or not file_op_run_next()
+        return 3
+    if not spawn_from(1, 2, SpawnStdio { stdin: 0, stdout: 3, stderr: 2 })
+        return 4
+    if fs_process_select(2) != 0 or not write_text(1, "de") or fs_process_end() != 1
+        return 5
+    if fs_process_select(1) != 0 or n_of(fs_op_result(op, inbox(64))) != 3 or sys_close(op) != 0
+        return 6
+    if not write_text(3, "XY") or sys_close(3) != 0 or not pool_is("abcdeXY")
+        return 7
+    # the call still running, its op fd closed, both holders waiting on it
+    pool_reset()
+    if open_path("/var/b", O_WRONLY | O_CREAT, 420) != 3
+        return 8
+    if start_write(3, "abc", 1).unwrap_or(-1) != 4 or sys_close(4) != 0
+        return 9
+    if not spawn_from(1, 2, SpawnStdio { stdin: 0, stdout: 3, stderr: 2 })
+        return 10
+    if not write_text(3, "XY") or g_parks != 2
+        return 11
+    if not pool_is("abcdeXY") or file_op_queued()
+        return 12
+    if fs_process_select(2) != 0 or fs_process_end() != 1 or fs_process_select(1) != 0
+        return 13
+    if sys_close(3) != 0 or fs_process_end() != 0 or heap_live() != base
+        return 14
+    0
+"""
+
+POOL_OP_STDIO_CLAIMS = {15: "init gets a table", 2: "open a pool file",
+                        3: "a write to it goes to the pool's thread, which makes it",
+                        4: "the file is handed to a child before it takes the call back",
+                        5: "the child takes it back and writes after it",
+                        6: "the parent's op fd still has the call's result",
+                        7: "the parent writes after the child: every byte in order",
+                        8: "open another", 9: "a write starts and its op fd is closed",
+                        10: "the file is handed to a child with the call running",
+                        11: "parent and child both wait on the call, and both wake",
+                        12: "the call's bytes, the child's, the parent's; nothing queued",
+                        13: "the child exits", 14: "nothing leaked",
+                        1: "a holder waited on a call another holder had taken back (unreachable)"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_file_handed_over_with_a_pool_call_in_flight(compiler, tmp_path):
+    rc = fdt._run(compiler, tmp_path, POOL_OP_STDIO, FS_MODULES, POOL_STUBS)
+    assert rc == 0, (f"{compiler}: " + POOL_OP_STDIO_CLAIMS.get(
+        rc, f"exit {rc}"))
+
+
+# A rename by a process that holds a shared file only at its stdio: the
+# file follows it, as an fd at 3 or above does, and the child's two fds on
+# it (stdout and stderr from one parent fd) are one file, renamed once.
+RENAME_STUBS = {
+    "fs/kfs.ritz": fdt.KFS_STUB.replace(
+        "pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>\n    Err(Errno.NoEnt)",
+        "pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>\n    Ok(())"),
+}
+
+RENAME_STDIO = PIPE_FD_PRELUDE + """\
+import fs.vfs { O_TRUNC }
+
+fn write_text(fd: i32, s: StrView) -> bool
+    sys_fs_write(fd, s.ptr, s.len() as u64) == s.len()
+
+fn spawn_from(parent: u64, pid: u64, map: SpawnStdio) -> bool
+    if fs_process_start(pid) != 0 or fs_process_select(parent) != 0
+        return false
+    match fs_process_give_stdio(pid, map)
+        Ok(_) => true
+        Err(_) => false
+
+fn file_is(path: StrView, want: StrView) -> bool
+    let fd: i64 = open_path(path, O_RDONLY, 420)
+    if fd < 0
+        return false
+    let got: i64 = sys_fs_read(fd as i32, @g_out[0], 64)
+    sys_close(fd as i32) == 0 and got == want.len() and inbox(got).as_strview().eq(want)
+
+fn main() -> i32
+    let base: i64 = heap_live()
+    if fs_process_start(1) != 0
+        return 15
+    if open_path("/o", O_WRONLY | O_CREAT | O_TRUNC, 420) != 3
+        return 2
+    if not spawn_from(1, 2, SpawnStdio { stdin: 0, stdout: 3, stderr: 3 }) or sys_close(3) != 0
+        return 3
+    if fs_process_select(2) != 0 or not write_text(1, "hi") or not write_text(2, "!")
+        return 4
+    match sys_rename("/o", "/n")
+        Ok(_) => pass
+        Err(_) => return 5
+    if fs_process_end() != 2 or fs_process_select(1) != 0
+        return 6
+    if not file_is("/n", "hi!")
+        return 7
+    if fs_process_end() != 0 or heap_live() != base
+        return 8
+    0
+"""
+
+RENAME_STDIO_CLAIMS = {15: "init gets a table", 2: "open an O_TRUNC save of /o",
+                       3: "hand it to a child's stdout and stderr; the parent closes its fd",
+                       4: "the child writes both", 5: "the child renames /o to /n",
+                       6: "the child exits", 7: "its exit committed the save at /n",
+                       8: "nothing leaked"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_a_rename_moves_a_file_held_at_stdio(compiler, tmp_path):
+    rc = fdt._run(compiler, tmp_path, RENAME_STDIO, FS_MODULES, RENAME_STUBS)
+    assert rc == 0, f"{compiler}: " + RENAME_STDIO_CLAIMS.get(rc, f"exit {rc}")
+
+
+def test_every_walk_of_open_files_reaches_fds_0_to_2():
+    # A spawn can hand a file to a child's 0-2, so a walk that changes every
+    # open file starts at 0; one held at two of a process's fds is changed
+    # at the first.
+    fs = KERNEL_SRC / "fs" / "syscall.ritz"
+    assert "in 3..p.fds.cap()" not in fs.read_text()
+    assert "fs_first_holder(p, fd)" in _fn(fs, "collect_moves")
+
+
 # --- O_NONBLOCK (fcntl) --------------------------------------------------------------
 
 # A pipe end's flag is the open file's: a child the end was handed to sees
