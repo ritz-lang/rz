@@ -102,7 +102,7 @@ pub enum LockIrq
 pub enum SlabInitError
     BadBase                     # not slab-aligned, or the window passes the top
     BadCpuCount                 # none, or more than SLAB_MAX_CPUS
-    BadSpan                     # not whole slabs, none, or past SLAB_CPU_SPAN
+    BadSpan                     # not a power of two of whole slabs, or past SLAB_CPU_SPAN
 
 pub enum SlabAllocError
     TooBig                      # past SLAB_MAX_OBJECT: the caller's large path
@@ -153,6 +153,7 @@ struct LockedRing
 # The heap. Large: set it up in place with init, never copy it.
 pub struct SlabHeap
     window: SlabWindow
+    span_shift: u64             # log2 of the window's span: a free divides by none
     slots_per_cpu: i64
     cache_caps: [SLAB_CLASSES]i64
     pages: SlabPages
@@ -177,6 +178,13 @@ pub fn slab_cache_cap(size: u64) -> Option<i64>
     let k: i64 = slab_class_of(size)?
     Some(cap_of(slab_class_bytes(k)?))
 
+# The power of two `n` is.
+fn log2_of(n: u64) -> u64
+    var shift: u64 = 0
+    while (1 << shift) < n
+        shift += 1
+    shift
+
 fn free_error(e: ObjectError) -> SlabFreeError
     match e
         ObjectError.NotAnObject => SlabFreeError.NotAnObject
@@ -192,7 +200,9 @@ impl SlabHeap
             return Err(SlabInitError.BadBase)
         if not (1 <= window.cpus <= SLAB_MAX_CPUS)
             return Err(SlabInitError.BadCpuCount)
-        if window.span == 0 or window.span % SLAB_BYTES != 0 or window.span > SLAB_CPU_SPAN
+        if window.span < SLAB_BYTES or window.span > SLAB_CPU_SPAN
+            return Err(SlabInitError.BadSpan)
+        if (window.span & (window.span - 1)) != 0
             return Err(SlabInitError.BadSpan)
         if ADDRESS_TOP - window.base < (window.cpus as u64) * window.span
             return Err(SlabInitError.BadBase)
@@ -200,6 +210,7 @@ impl SlabHeap
             LockIrq.SaveAndClear => true
             LockIrq.LeaveAlone => false
         self.window = window
+        self.span_shift = log2_of(window.span)
         self.slots_per_cpu = (window.span / SLAB_BYTES) as i64
         self.pages = pages
         atomic_store(@self.committed, 0)
@@ -313,8 +324,8 @@ impl SlabHeap
     # The slot of the slab at `at`, whose pages have settled, free again.
     fn slot_return(self: @&SlabHeap, at: u64)
         let offset: u64 = at - self.window.base
-        let origin: i32 = (offset / self.window.span) as i32
-        self.slot_give(origin, ((offset % self.window.span) / SLAB_BYTES) as i64)
+        let origin: i32 = (offset >> self.span_shift) as i32
+        self.slot_give(origin, ((offset & (self.window.span - 1)) / SLAB_BYTES) as i64)
         atomic_fetch_sub(@self.committed, 1)
 
     # Put `s`, on no list, with no live object, on the returning list.
@@ -482,8 +493,8 @@ impl SlabHeap
         if not (w.base <= addr < w.base + (w.cpus as u64) * w.span)
             return Err(SlabFreeError.OutOfWindow)
         let offset: u64 = addr - w.base
-        let origin: i64 = (offset / w.span) as i64
-        let slot: i64 = ((offset % w.span) / SLAB_BYTES) as i64
+        let origin: i64 = (offset >> self.span_shift) as i64
+        let slot: i64 = ((offset & (w.span - 1)) / SLAB_BYTES) as i64
         if (atomic_load(@self.percpu[origin].slots[word_of(slot)]) & bit_of(slot)) == 0
             return Err(SlabFreeError.NoSlab)
         let s: Slab = Slab.holding(addr)
