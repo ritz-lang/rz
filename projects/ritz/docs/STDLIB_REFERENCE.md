@@ -4421,7 +4421,12 @@ or delay it, so most programs never call `stdout_flush`:
 
 - when `main` returns, at `sys_exit` / `exit_process`, and before the message
   of a failed check, a failed `assert` or `unreachable`;
-- before a fork, an exec or a spawn, so a child never repeats its parent's text;
+- before a fork, an exec or a spawn, so a child never repeats its parent's text.
+  From a fork, or a spawn whose child runs beside this program, both sides
+  write each line as it ends, even to a file or a pipe (a buffer set to hold
+  until full holds only an unfinished line). They share fd 1: neither tears
+  the other's lines, and a line printed before a store, a wake or a signal
+  the other side acts on is written before that side's next line;
 - before a read of stdin, a sleep, a poll or any other wait, so a prompt shows;
 - before a direct write to fd 1 (`Fd.write`, `sys_write`) and any write to
   stderr, and before fd 1 is closed, replaced or copied.

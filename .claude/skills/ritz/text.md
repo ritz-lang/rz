@@ -133,8 +133,11 @@ Printed text is buffered: written at each newline on a terminal, when 4096
 bytes are held on a file or a pipe. ritzlib writes it out at every exit, fork,
 spawn, stdin read, wait, stderr write and direct write to fd 1, so don't
 sprinkle `stdout_flush()`. Call it (`ritzlib.io`) when the write's failure matters
-before the program ends. A service calls `stdout_line_buffered()` first in
-`main`, so a crash can't take its last lines; `stdout_raw()` holds nothing.
+before the program ends. Once a program forks, or spawns a child that runs
+beside it, both write each line as it ends, so processes sharing fd 1 keep
+their lines whole and in the order they take turns. A service calls
+`stdout_line_buffered()` first in `main`, so a crash can't take its last
+lines and each log line is one write; `stdout_raw()` holds nothing.
 
 Under `projects/harland` and `projects/indium`, write `print("{s}")`, never
 `prints(s)`: `projects/ritz/tools/test_harland_indium_print.py` refuses

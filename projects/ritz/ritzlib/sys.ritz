@@ -789,7 +789,7 @@ pub fn sys_getpid() -> i32
 # negative errno. Both processes run; sys_wait(pid) collects its exit code.
 [[target_os = "harland"]]
 pub fn sys_spawn_bg(path: *u8, argv: **u8, argc: i32) -> i64
-    stdout_release()
+    stdout_share()
     return syscall3(SYS_SPAWN_BG, path as i64, argv as i64, argc as i64)
 
 [[target_os = "harland"]]
@@ -2030,6 +2030,14 @@ pub fn exit_process(status: i32)
 # every print is written at once.
 #
 # A signal that kills the program, or a memory fault, loses what is held.
+#
+# Once the program starts another process that may write to the same fd 1
+# (a fork, a spawn that runs beside it), both write whole lines: Full becomes
+# Line. Their lines then never tear each other's, and a line printed before a
+# store or a wake the other side acts on is out before that side prints.
+# Ordering across processes is the sharing's rule, not each handover's: a
+# flush in futex_wake would be too late, since the peer may see the store
+# first.
 
 # Whether text may be held, and how the mode was chosen.
 enum StdoutState
@@ -2041,6 +2049,7 @@ enum StdoutState
 struct HostedStdout
     state: StdoutState
     chosen: bool            # the program set the mode, so a new fd 1 keeps it
+    shared: bool            # another process may write to fd 1: whole lines only
     buffer: StdoutBuffer
 
 const STDOUT_LOCK_FREE: u32 = 0
@@ -2111,6 +2120,7 @@ fn stdout_is_terminal() -> bool
 pub fn ritz_platform_stdout_open()
     g_stdout.buffer = StdoutBuffer.new(StdoutMode.Direct, stdout_write_fd)
     g_stdout.state = StdoutState.Unasked
+    g_stdout.shared = false
 
 # One print's bytes: written, or held to be written later. `len`, or -errno
 # when a write this call made failed.
@@ -2122,6 +2132,8 @@ pub fn ritz_platform_stdout_write(text: *u8, len: i64) -> i64
     let out: @&StdoutBuffer = stdout_buffer()
     if g_stdout.state == StdoutState.Unasked
         out.set_mode(if stdout_is_terminal() then StdoutMode.Line else StdoutMode.Full)
+        if g_stdout.shared
+            out.write_whole_lines()
         g_stdout.state = StdoutState.Settled
     let done: Result<(), i32> = out.accept(StrView { ptr: text, len: len })
     stdout_unlock()
@@ -2176,8 +2188,24 @@ pub fn stdout_set_mode(mode: StdoutMode)
     stdout_lock()
     if g_stdout.state == StdoutState.Unasked or g_stdout.state == StdoutState.Settled
         g_stdout.buffer.set_mode(mode)
+        if g_stdout.shared
+            g_stdout.buffer.write_whole_lines()
         g_stdout.state = StdoutState.Settled
         g_stdout.chosen = true
+    stdout_unlock()
+
+# Another process is about to share fd 1: write out what is held, and write
+# whole lines from here on. Called with the lock held.
+fn stdout_share_locked()
+    let _ = stdout_buffer().write_out()
+    g_stdout.shared = true
+    g_stdout.buffer.write_whole_lines()
+
+# stdout_share_locked for a wrapper that starts a process to run beside this
+# one: a fork's child, or a spawn that does not wait for its child.
+pub fn stdout_share()
+    stdout_lock()
+    stdout_share_locked()
     stdout_unlock()
 
 # fd 1 is about to be closed or replaced: what is held goes to the old one,
@@ -2389,7 +2417,7 @@ pub fn sys_fork() -> i32
     # The lock is held across the fork, so the child's copy is held by the
     # one thread it has, never by a thread that did not come along.
     stdout_lock()
-    let _ = stdout_buffer().write_out()
+    stdout_share_locked()
     let pid: i32 = syscall0(SYS_FORK) as i32
     if pid == 0
         g_stdout.buffer.forget()
