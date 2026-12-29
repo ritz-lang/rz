@@ -20,9 +20,16 @@ pub enum HeapUse: u8
     Ritzlib     # ritzlib's global heap: its slabs and large blocks
     Tables      # per-process fs state, fd tables, cap tables
 
-# The bytes held for each HeapUse.
+# CPU rows: one for each CPU index the kernel has (MAX_CPUS).
+pub const HEAP_USE_CPUS: i32 = 64
+const USES: i64 = 5
+
+# The bytes held for each HeapUse, in one row for each CPU. A CPU adds to
+# and takes from its own row only, so a count costs no shared cache line;
+# a block freed on another CPU than took it leaves the two rows apart, and
+# only their sum means anything. Large: fill it in place with clear.
 pub struct HeapUses
-    bytes: [5]u64       # by index_of
+    bytes: [HEAP_USE_CPUS][USES]i64     # atomic
 
 fn index_of(use: HeapUse) -> i64
     match use
@@ -32,25 +39,34 @@ fn index_of(use: HeapUse) -> i64
         HeapUse.Ritzlib => 3
         HeapUse.Tables => 4
 
+fn has_row(cpu: i32) -> bool
+    0 <= cpu < HEAP_USE_CPUS
+
 impl HeapUses
     # Nothing held for any use.
-    pub fn new() -> HeapUses
-        HeapUses { bytes: [0, 0, 0, 0, 0] }
+    pub fn clear(self: @&HeapUses)
+        for c in 0..HEAP_USE_CPUS
+            for u in 0..USES
+                atomic_store(@self.bytes[c][u], 0)
 
-    # `bytes` more held for `use`.
-    pub fn add(self: @&HeapUses, use: HeapUse, bytes: u64)
-        let i: i64 = index_of(use)
-        self.bytes[i] = self.bytes[i] + bytes
+    # `bytes` more held for `use`, counted on `cpu`; nothing for a CPU
+    # index with no row.
+    pub fn add(self: @&HeapUses, cpu: i32, use: HeapUse, bytes: u64)
+        if has_row(cpu)
+            atomic_fetch_add(@self.bytes[cpu][index_of(use)], bytes as i64)
 
-    # `bytes` held for `use` given back. A free of more than was counted
-    # leaves 0 rather than wrapping.
-    pub fn sub(self: @&HeapUses, use: HeapUse, bytes: u64)
-        let i: i64 = index_of(use)
-        self.bytes[i] = if self.bytes[i] < bytes then 0 else self.bytes[i] - bytes
+    # `bytes` held for `use` given back, on `cpu`.
+    pub fn sub(self: @&HeapUses, cpu: i32, use: HeapUse, bytes: u64)
+        if has_row(cpu)
+            atomic_fetch_sub(@self.bytes[cpu][index_of(use)], bytes as i64)
 
-    # The bytes held for `use` now.
+    # The bytes held for `use` now: every row's count, read one at a time.
+    # A free of more than was counted leaves 0 rather than wrapping.
     pub fn held(self: @HeapUses, use: HeapUse) -> u64
-        self.bytes[index_of(use)]
+        var sum: i64 = 0
+        for c in 0..HEAP_USE_CPUS
+            sum += atomic_load(@self.bytes[c][index_of(use)])
+        if sum < 0 then 0 else sum as u64
 
 # What the split works from, in bytes.
 pub struct HeapCounts
