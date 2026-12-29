@@ -174,6 +174,10 @@ class ConstEvaluator:
                 raise ConstEvalError(
                     f"Unknown constant '{name}' in constant expression"
                 )
+            # A folded u64 const is held in the emitter's signed form: read
+            # it back as the u64 it is, or `C + 1` past 2^63 is an overflow.
+            if name in self.u64_names:
+                return self.constants[name] & ((1 << 64) - 1)
             return self.constants[name]
 
         elif isinstance(expr, rast.UnaryOp):

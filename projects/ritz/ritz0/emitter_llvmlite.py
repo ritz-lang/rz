@@ -2661,7 +2661,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 if not isinstance(ty, (ir.IntType, ir.FloatType, ir.DoubleType)):
                     reason = "only numeric consts may have a computed value"
                 else:
-                    probe = ConstEvaluator(evaluator.constants,
+                    probe = ConstEvaluator(evaluator.constants, u64_names,
                                            float_constants=evaluator.float_constants)
                     try:
                         if isinstance(ty, ir.IntType):
