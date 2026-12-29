@@ -10,6 +10,9 @@
 #                                  unread across a write to ~/raw, a busy
 #                                  loop and then a sleep that Ctrl-C ends
 #                                  (status 130), exit
+#   linux sh -c RA_READER          a guest reads two files ahead, the
+#                                  host rewrites one and a second guest
+#                                  the other, and it reads the new bytes
 #   linux id ada                   the last account of the image's authd
 #                                  store, over 2048 bytes long, by its id
 #   linux sh -c 'echo ... > /etc/apk/repositories'
@@ -425,6 +428,7 @@ if stage == "install":
         b"x86_64",
         b"status-130",
         b"linuxinit: shell ok",
+        b"linuxinit: read-ahead ok",
         b"uid=1005(ada) gid=1005(ada)",
         b"linuxinit: accounts ok",
         b"repository-set",

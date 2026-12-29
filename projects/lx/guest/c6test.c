@@ -3097,6 +3097,107 @@ static void test_wait_and_priority(void) {
     check("clone gives the child its stack", child > 0 && r == 0 && info[6] == 0, info[6]);
 }
 
+/* Reads that lxk's read-ahead runs serve see the changes lxk makes to the
+ * file: a write and a truncate through another descriptor, once that
+ * descriptor is closed, a write through the same descriptor, and a file
+ * renamed over the name. Each change lands on a page the reads before it
+ * have already read ahead.
+ * open #7535: a descriptor opened while another writes the file sees its
+ * bytes only once the writer closes, so each check reads through a
+ * descriptor opened after the writer is closed. */
+#define RA_PAGE 4096
+
+static void ra_fill(char *page, char c) {
+    for (int i = 0; i < RA_PAGE; i++) {
+        page[i] = c;
+    }
+}
+
+/* The first byte of the next page `fd` reads; 0 at the end of the file, '?'
+ * for a short read or an error. */
+static char ra_next(i64 fd) {
+    char page[RA_PAGE];
+    page[0] = 0;
+    i64 r = sys3(SYS_read, fd, page, RA_PAGE);
+    if (r == 0) {
+        return 0;
+    }
+    return r == RA_PAGE ? page[0] : '?';
+}
+
+/* Read `count` pages of `fd` in order from page `first`: how many begin as
+ * ra_write_pages made them. */
+static int ra_in_order(i64 fd, int first, int count, char base) {
+    int seen = 0;
+    for (int p = first; p < first + count; p++) {
+        seen += ra_next(fd) == base + p;
+    }
+    return seen;
+}
+
+static void ra_write_pages(i64 fd, int pages, char base, int step) {
+    char page[RA_PAGE];
+    for (int p = 0; p < pages; p++) {
+        ra_fill(page, (char)(base + p * step));
+        sys3(SYS_write, fd, page, RA_PAGE);
+    }
+}
+
+/* The first byte of page `page` of `path`, through a descriptor opened now. */
+static char ra_page_of(const char *path, int page) {
+    i64 fd = sys3(SYS_open, path, 0, 0);
+    sys3(SYS_lseek, fd, page * RA_PAGE, 0);
+    char c = ra_next(fd);
+    sys1(SYS_close, fd);
+    return c;
+}
+
+static void test_read_ahead_coherence(void) {
+    static const char path[] = "/tmp/c6-ra";
+    static const char other[] = "/tmp/c6-ra-other";
+    i64 w = sys3(SYS_open, path, 01102, 0644);
+    check("read-ahead: a file of pages", w >= 0, w);
+    ra_write_pages(w, 16, 'a', 1);
+    sys1(SYS_close, w);
+
+    i64 fd = sys3(SYS_open, path, 0, 0);
+    int seen = ra_in_order(fd, 0, 3, 'a');
+    i64 writer = sys3(SYS_open, path, 01, 0);
+    sys4(SYS_pwrite64, writer, "N", 1, 3 * RA_PAGE);
+    sys1(SYS_close, writer);
+    char c = ra_page_of(path, 3);
+    check("read-ahead: a page written through another descriptor is read anew",
+          seen == 3 && c == 'N', c);
+
+    ra_next(fd);
+    seen = ra_in_order(fd, 4, 2, 'a');
+    writer = sys3(SYS_open, path, 01, 0);
+    i64 r = sys2(SYS_ftruncate, writer, 5 * RA_PAGE);
+    sys1(SYS_close, writer);
+    c = ra_page_of(path, 5);
+    check("read-ahead: a page truncated away through another descriptor is gone",
+          seen == 2 && r == 0 && c == 0, c);
+
+    w = sys3(SYS_open, path, 02, 0);
+    seen = ra_in_order(w, 0, 3, 'a');
+    sys4(SYS_pwrite64, w, "V", 1, 3 * RA_PAGE);
+    c = ra_next(w);
+    check("read-ahead: a write through the same descriptor is read", seen == 3 && c == 'V', c);
+
+    i64 o = sys3(SYS_open, other, 01102, 0644);
+    ra_write_pages(o, 8, 'Z', 0);
+    sys1(SYS_close, o);
+    i64 old = sys3(SYS_open, path, 0, 0);
+    seen = ra_in_order(old, 0, 3, 'a');
+    r = sys2(SYS_rename, other, path);
+    c = ra_page_of(path, 3);
+    check("read-ahead: a file renamed over the name is read anew", seen == 3 && r == 0 && c == 'Z', c);
+    sys1(SYS_close, old);
+    sys1(SYS_close, fd);
+    sys1(SYS_close, w);
+    sys1(SYS_unlink, path);
+}
+
 static void test_file_calls(void) {
     static const char path[] = "/tmp/c6calls";
     i64 fd = sys3(SYS_open, path, 0102, 0644);
@@ -4995,6 +5096,7 @@ int main(void) {
     test_control_buffer();
     test_sockets_sent_to_themselves();
     test_wait_and_priority();
+    test_read_ahead_coherence();
     test_file_calls();
     test_shared_file_stores();
     test_limits();

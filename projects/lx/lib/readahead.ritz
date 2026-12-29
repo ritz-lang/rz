@@ -1,0 +1,243 @@
+# readahead: runs of regular host files kept after a read, so the reads that
+# follow are served without a host call.
+#
+# A read the runs do not hold reads a window from its offset: what it asked
+# for, rounded up to a page, or more when the file is being read in order,
+# the window doubling with each read that starts where the last one ended,
+# up to one run (lib.readrun RUN_BYTES). A random read never reads ahead.
+#
+# A run is only as good as the host file it came from. Each one keeps the
+# file's size and modified time (its Stamp) and the moment they were last
+# checked (its Check): after a wait, or once REVALIDATE_NS pass, the run is
+# checked against the host again before it serves, and a file whose stamp
+# moved loses every run. lxk drops a file's runs itself whenever it writes,
+# truncates, renames or removes it, and at an open whose stamp differs.
+#
+# The table holds RA_RUNS runs and evicts the least recently used. Run
+# `index`'s bytes live in lxk's memory at index * RUN_BYTES from the base the
+# guest plan gives (lib.memplan); this table only says what they are.
+import ritzlib.option { Option }
+
+import lib.readrun { RUN_BYTES }
+
+# 4 MiB of runs.
+pub const RA_RUNS: i64 = 64
+# Files whose read order is followed at once.
+const STREAMS: i64 = 16
+const PAGE: u64 = 4096
+# How long a run serves without a wait before it is checked again.
+const REVALIDATE_NS: u64 = 20000000
+
+# What a host file looked like: its size and its modified time. The host's
+# file clock never gives two changes one time, so a change to the file moves
+# one or the other.
+pub struct Stamp
+    size: u64
+    sec: i64
+    nsec: i64
+
+# When a run was checked: lxk's wait count then, and the monotonic ns.
+pub struct Check
+    epoch: u64
+    ns: u64
+
+# A host read that made a run: `asked` bytes of `file` at `off`, through host
+# descriptor `host`, of which `got` came.
+pub struct RunRead
+    file: u64
+    host: i64
+    off: u64
+    asked: u64
+    got: u64
+
+# A read a run serves: from byte `at` of run `index`, `got` bytes.
+pub struct RunHit
+    index: i64
+    at: u64
+    got: u64
+
+# `live` and not an Option: the table lies in memory lxk zeroes, and a zeroed
+# Option is a Some.
+struct Run
+    live: bool
+    file: u64
+    off: u64
+    len: u64
+    ended: bool             # the file ended at off + len when it was read
+    host: i64               # the host descriptor it was read through
+    stamp: Stamp
+    checked: Check
+    used: u64               # the table's clock at its last use
+
+# Where a file's reads have got to and how far a miss there reads.
+struct Stream
+    live: bool
+    file: u64
+    next: u64
+    window: u64
+    used: u64
+
+pub struct ReadAhead
+    runs: [RA_RUNS]Run
+    streams: [STREAMS]Stream
+    clock: u64
+
+fn page_up(len: u64) -> u64
+    if len < PAGE
+        return PAGE
+    let pages: u64 = (len + (PAGE - 1)) / PAGE
+    pages * PAGE
+
+fn at_most_a_run(len: u64) -> u64
+    if len < RUN_BYTES then len else RUN_BYTES
+
+fn same_stamp(a: @Stamp, b: @Stamp) -> bool
+    a.size == b.size and a.sec == b.sec and a.nsec == b.nsec
+
+impl ReadAhead
+    # A table with no runs and no reads followed.
+    pub fn empty() -> ReadAhead
+        let no_run: Run = Run {
+            live: false, file: 0, off: 0, len: 0, ended: false, host: -1,
+            stamp: Stamp { size: 0, sec: 0, nsec: 0 }, checked: Check { epoch: 0, ns: 0 }, used: 0
+        }
+        let no_stream: Stream = Stream { live: false, file: 0, next: 0, window: 0, used: 0 }
+        ReadAhead { runs: [no_run; RA_RUNS], streams: [no_stream; STREAMS], clock: 0 }
+
+    fn tick(self: @&ReadAhead) -> u64
+        self.clock += 1
+        self.clock
+
+    # The run holding the `len` bytes at `off` of `file`, all of them or
+    # every one up to the end of the file. None when no run does: a read
+    # that starts at the end of the file is the host's to answer.
+    pub fn find(self: @&ReadAhead, file: u64, off: u64, len: u64) -> Option<RunHit>
+        for i in 0..RA_RUNS
+            let run: @Run = @self.runs[i]
+            if not run.live or run.file != file or off < run.off
+                continue
+            let at: u64 = off - run.off
+            if at >= run.len
+                continue
+            let left: u64 = run.len - at
+            if len > left and not run.ended
+                continue
+            self.runs[i].used = self.tick()
+            return Some(RunHit { index: i, at: at, got: if len < left then len else left })
+        None
+
+    fn stream_of(self: @ReadAhead, file: u64) -> Option<i64>
+        for i in 0..STREAMS
+            if self.streams[i].live and self.streams[i].file == file
+                return Some(i)
+        None
+
+    # How many bytes a miss of `len` at `off` of `file` reads from `off`.
+    pub fn window(self: @ReadAhead, file: u64, off: u64, len: u64) -> u64
+        let need: u64 = at_most_a_run(page_up(len))
+        match self.stream_of(file)
+            Some(i) =>
+                let s: @Stream = @self.streams[i]
+                if s.next == off and s.window > need then s.window else need
+            None => need
+
+    # A read of `len` at `off` of `file` was served: one that starts where
+    # the last ended doubles the file's window, any other sets it to the read.
+    pub fn note_read(self: @&ReadAhead, file: u64, off: u64, len: u64)
+        let need: u64 = at_most_a_run(page_up(len))
+        let now: u64 = self.tick()
+        let i: i64 = match self.stream_of(file)
+            Some(found) => found
+            None =>
+                let free: i64 = self.oldest_stream()
+                self.streams[free] = Stream {
+                    live: true, file: file, next: off, window: 0, used: now
+                }
+                free
+        let s: @&Stream = @&self.streams[i]
+        let in_order: bool = s.next == off and s.window > 0
+        let grown: u64 = if in_order then at_most_a_run(s.window * 2) else need
+        s.window = if grown > need then grown else need
+        s.next = off + len
+        s.used = now
+
+    fn oldest_stream(self: @ReadAhead) -> i64
+        var pick: i64 = 0
+        for i in 0..STREAMS
+            if not self.streams[i].live
+                return i
+            if self.streams[i].used < self.streams[pick].used
+                pick = i
+        pick
+
+    fn oldest_run(self: @ReadAhead) -> i64
+        var pick: i64 = 0
+        for i in 0..RA_RUNS
+            if not self.runs[i].live
+                return i
+            if self.runs[i].used < self.runs[pick].used
+                pick = i
+        pick
+
+    # The run `read` made, its file stamped `stamp` as of `now`, in place of
+    # the run used longest ago. Its index, whose bytes the caller copies in.
+    pub fn store(self: @&ReadAhead, read: @RunRead, stamp: Stamp, now: Check) -> i64
+        let i: i64 = self.oldest_run()
+        let came: u64 = if read.got < read.asked then read.got else read.asked
+        self.runs[i] = Run {
+            live: true, file: read.file, off: read.off, len: at_most_a_run(came),
+            ended: read.got < read.asked, host: read.host, stamp: stamp, checked: now,
+            used: self.tick()
+        }
+        i
+
+    # Whether run `index` must be checked against the host before it serves
+    # a read through host descriptor `host`: lxk has waited since it was
+    # checked, REVALIDATE_NS have passed, or another descriptor read it, which
+    # may have the file a name led to before the host renamed another over it.
+    pub fn must_check(self: @ReadAhead, index: i64, host: i64, now: Check) -> bool
+        let checked: @Check = @self.runs[index].checked
+        if self.runs[index].host != host or now.epoch != checked.epoch
+            return true
+        now.ns < checked.ns or now.ns - checked.ns >= REVALIDATE_NS
+
+    # The host says run `index`'s file is stamped `stamp` as of `now`. True
+    # when that is the run's stamp and it may serve; otherwise every run of
+    # the file goes and the read goes to the host.
+    pub fn confirm(self: @&ReadAhead, index: i64, stamp: Stamp, now: Check) -> bool
+        if same_stamp(@self.runs[index].stamp, @stamp)
+            self.runs[index].checked = now
+            return true
+        self.drop_file(self.runs[index].file)
+        false
+
+    # Whether any run holds bytes of `file`.
+    pub fn holds(self: @ReadAhead, file: u64) -> bool
+        for i in 0..RA_RUNS
+            if self.runs[i].live and self.runs[i].file == file
+                return true
+        false
+
+    # `file` was opened, stamped `stamp`: the runs read before it changed go.
+    pub fn opened(self: @&ReadAhead, file: u64, stamp: Stamp)
+        for i in 0..RA_RUNS
+            let run: @Run = @self.runs[i]
+            if run.live and run.file == file and not same_stamp(@run.stamp, @stamp)
+                self.drop_file(file)
+                return
+
+    # lxk changed `file`, or its name now leads elsewhere: its runs and its
+    # read order go.
+    pub fn drop_file(self: @&ReadAhead, file: u64)
+        for i in 0..RA_RUNS
+            if self.runs[i].file == file
+                self.runs[i].live = false
+        for i in 0..STREAMS
+            if self.streams[i].file == file
+                self.streams[i].live = false
+
+    # File `from` was renamed to `to`: the file `to` named is gone, and
+    # `from`'s runs are dropped with it rather than followed.
+    pub fn renamed(self: @&ReadAhead, from: u64, to: u64)
+        self.drop_file(from)
+        self.drop_file(to)

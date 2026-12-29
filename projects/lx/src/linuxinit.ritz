@@ -10,7 +10,9 @@
 #     from the image's minirootfs. Then: a one-shot `uname -a`; a shell that
 #     writes ~/x, which is read back natively; an interactive shell that
 #     runs two dynamic programs, loses a busy loop and then a `sleep` to
-#     Ctrl-C and exits; and `apk add` of a package from the test's mirror,
+#     Ctrl-C and exits; a guest that reads two files ahead and then reads
+#     the bytes the host and a second guest wrote over them; and `apk add`
+#     of a package from the test's mirror,
 #     refused until the guest trusts the mirror's CA, which then runs.
 #     Last, rzsh runs Linux programs by name, opted in by ~/.rzshrc: a
 #     native echo piped into Linux wc, an exit code and a Ctrl-C'd sleep
@@ -38,7 +40,7 @@
 # Every transcript is copied to the serial line.
 
 import ritzlib.command { Child, Command, command }
-import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fd { Fd, O_WRONLY, Pipe, SEEK_SET, fd_open, pipe }
 import ritzlib.fs { chdir, copy_file, mkdir_all, read_file, write_file }
 import ritzlib.instant { Instant }
 import ritzlib.int_ops { parse_int }
@@ -142,6 +144,20 @@ const STOCK_SITE: StrView = "grep -qF 'listen [::]:80' /etc/nginx/http.d/default
 # Ends once nginx has logged its answer: only the host asks it for a page.
 const AWAIT_FETCH: StrView = "until grep -q ' 404 ' /var/log/nginx/access.log; do sleep 1; done"
 const FETCH_LOCALHOST: StrView = "wget -O- http://localhost/ 2>&1 | grep -F '404 Not Found'"
+
+# Two files a guest reads in order, so that each one's fourth page is read
+# ahead, while the host rewrites the first and a second guest the second:
+# the waiting guest then reads the new bytes of both.
+const RA_FILE: StrView = "/home/harland/ra"
+const RB_FILE: StrView = "/home/harland/rb"
+const RA_GO: StrView = "/home/harland/go"
+const RA_PAGE: i64 = 4096
+const RA_PAGES: i64 = 8
+const RA_READER: StrView = "exec 3<~/ra 4<~/rb; dd bs=4096 count=3 <&3 >/dev/null 2>&1; dd bs=4096 count=3 <&4 >/dev/null 2>&1; echo ra-ready; while [ ! -e ~/go ]; do sleep 0.2; done; echo ra-page3=$(dd bs=4096 count=1 <&3 2>/dev/null | head -c 1) rb-page3=$(dd bs=4096 count=1 <&4 2>/dev/null | head -c 1)"
+const RA_READY: StrView = "ra-ready"
+const RB_WRITER: StrView = "printf G | dd of=$HOME/rb bs=1 seek=12288 conv=notrunc 2>/dev/null; echo rb-written"
+const RB_WRITTEN: StrView = "rb-written"
+const RA_SEEN: StrView = "ra-page3=H rb-page3=G"
 
 # The last account of the store the test's image carries, and what `id`
 # prints of it.
@@ -546,9 +562,68 @@ fn package_runs() -> bool
     var words: [3]StrView = ["linux", PACKAGE, "/etc/apk"]
     exited_with(one_shot(@words, PACKAGE_RAN, POLLS, @&seen), 0)
 
+# RA_PAGES pages, page p filled with 'a' + p, except page 3 with `third`.
+fn ra_pages(third: u8) -> String
+    var text: String = string_new()
+    for p in 0..RA_PAGES
+        let fill: u8 = if p == 3 then third else ('a' as u8) + (p as u8)
+        for _ in 0..RA_PAGE
+            let _pushed: bool = text.push(fill)
+    text
+
+fn write_pages(path: StrView, third: u8) -> Result<(), InitError>
+    let text: String = ra_pages(third)
+    match write_file(path, text.as_view())
+        Ok(_) => Ok(())
+        Err(_) => Err(InitError.Step("write a read-ahead file"))
+
+# Page 3 of `path` filled with `fill`, written in place as the second guest
+# writes its file: a truncate would give the reader's descriptor the old file.
+fn rewrite_third_page(path: StrView, fill: u8) -> Result<(), InitError>
+    var page: String = string_new()
+    for _ in 0..RA_PAGE
+        let _pushed: bool = page.push(fill)
+    let fd: Fd = match fd_open(path, O_WRONLY, 0)
+        Ok(f) => f
+        Err(_) => return Err(InitError.Step("open the read-ahead file"))
+    let wrote: bool = match fd.seek(3 * RA_PAGE, SEEK_SET)
+        Ok(_) => fd.write_all(span_from_strview(page.as_view())).is_ok()
+        Err(_) => false
+    if not wrote
+        return Err(InitError.Step("rewrite page 3 of the read-ahead file"))
+    Ok(())
+
+# A guest's read-ahead runs give way to the host's change and another
+# guest's.
+fn read_ahead_sees_changes() -> Result<(), InitError>
+    write_pages(RA_FILE, 'd' as u8)?
+    write_pages(RB_FILE, 'd' as u8)?
+    var seen: Transcript = Transcript.new()
+    let words: [4]StrView = ["linux", "sh", "-c", RA_READER]
+    var reader: Guest = match spawn_linux(@words, false)
+        Some(g) => g
+        None => return Err(InitError.Step("start the read-ahead reader"))
+    if not seen.wait_text(reader.pty.master_fd(), RA_READY, POLLS)
+        return Err(InitError.Step("the reader read ahead"))
+    rewrite_third_page(RA_FILE, 'H' as u8)?
+    var other: Transcript = Transcript.new()
+    let writer: [4]StrView = ["linux", "sh", "-c", RB_WRITER]
+    if not exited_with(one_shot(@writer, RB_WRITTEN, FIRST_POLLS, @&other), 0)
+        return Err(InitError.Step("a second guest writes rb"))
+    match write_file(RA_GO, "go")
+        Ok(_) => pass
+        Err(_) => return Err(InitError.Step("write ~/go"))
+    if not seen.wait_text(reader.pty.master_fd(), RA_SEEN, POLLS)
+        return Err(InitError.Step("the reader read the new bytes"))
+    if not exited_with(waited(@&reader.child), 0)
+        return Err(InitError.Step("the reader exits 0"))
+    eprint("\nlinuxinit: read-ahead ok\n")
+    Ok(())
+
 fn first_boot(mirror: u16) -> Result<(), InitError>
     if uname() != 0 or write_note() != 0 or shell() != 0
         return Err(InitError.Reported)
+    read_ahead_sees_changes()?
     accounts()?
     install_package(mirror)?
     if not package_runs()
