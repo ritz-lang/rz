@@ -4,8 +4,9 @@
 #
 # With it: ROUNDS times, start a capture that keeps ICMP, send the gateway
 # one ping, stop, and find exactly one echo request and one echo reply for
-# that ping in the ring, in that order, and nothing dropped. The second
-# round shows a stopped capture leaves room for another. Without it: netd
+# that ping in the ring, in that order, and nothing dropped; other ICMP is
+# passed over (capture_ping). The second round shows a stopped capture
+# leaves room for another. Without it: netd
 # refuses the capture. Each step prints a line the test reads; then it idles,
 # since svcd restarts a service that exits.
 #
@@ -14,18 +15,17 @@
 # it, as it does a session whose account is not granted capture.
 
 import ritzlib.cap { CapHandle, CAP_RIGHT_READ }
-import ritzlib.endian { endian_read_u16_be }
 import ritzlib.errno { Errno }
 import ritzlib.net_addr { Ipv4Addr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.shm { shm_map_handle }
 import ritzlib.span { Span, span_from_strview }
-import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
 import libnet.attach { wait_data }
-import libnet.capture_ring { CapturedFrame, CaptureNext, CaptureReader }
+import libnet.capture_ring { CaptureReader }
 import libnet.client { CaptureResult, CaptureStopResult, NetExchange, PingResult }
 import libnet.error { CaptureRefusal }
 import libnet.records { net_addr }
@@ -34,6 +34,7 @@ import libnet.session { Session }
 import net_abi.capture {
     CaptureFilter, CaptureGrant, CaptureStart, CAPTURE_SLOTS_DEFAULT, CAPTURE_SNAPLEN_DEFAULT,
 }
+import capture_ping { PingRingError, read_one_ping }
 import supervised_netd { wait_for_supervised_netd }
 
 const EXIT_FAIL: i32 = 1
@@ -48,20 +49,11 @@ const ROUNDS: i64 = 2
 
 const IPPROTO_ICMP: u8 = 1
 
-# Offsets in an Ethernet frame whose IPv4 header has no options, as an echo
-# netd builds, and QEMU's reply, have.
-const ICMP_TYPE_OFF: i64 = 34
-const ICMP_ID_OFF: i64 = 38
-const ICMP_DATA_OFF: i64 = 42
-const ECHO_REQUEST: u8 = 8
-const ECHO_REPLY: u8 = 0
-
 # The ping's payload: a frame carrying it is this program's.
 const PAYLOAD: StrView = "capture_check"
 
 # The attachment: a global, since NetExchange is over 1 MiB.
 var g_exchange: NetExchange
-var g_frame: [128]u8
 
 # Why the check failed.
 enum CheckFail
@@ -72,7 +64,7 @@ enum CheckFail
     Rights(u32)                 # the ring's handle has these rights, not READ alone
     Map(Errno)                  # the ring does not map
     NotARing                    # what was mapped is not a capture ring
-    Frame(StrView)              # the ring does not hold the one ping: how
+    Ring(PingRingError)         # the ring does not hold the one ping
 
 impl CheckFail
     # True when netd refused for want of INSPECT.
@@ -91,7 +83,7 @@ impl CheckFail
             Rights(rights) => print("[capture_check] FAIL: the ring's handle has rights {rights}\n")
             Map(e) => print("[capture_check] FAIL: the ring did not map: {e.name()}\n")
             NotARing => print("[capture_check] FAIL: no capture ring in the mapping\n")
-            Frame(how) => print("[capture_check] FAIL: {how}\n")
+            Ring(why) => print("[capture_check] FAIL: {why.describe().as_view()}\n")
 
 # An attachment to svcd's netd once it has a lease.
 fn attach_supervised() -> Result<Session, CheckFail>
@@ -173,56 +165,30 @@ fn open_ring(grant: @CaptureGrant) -> Result<CaptureReader, CheckFail>
                 None => Err(CheckFail.NotARing)
         Err(e) => Err(CheckFail.Map(e))
 
-# The next frame, in g_frame, which must be this program's ICMP echo of
-# type `kind`: its identifier.
-fn echo(reader: @&CaptureReader, kind: u8, missing: StrView) -> Result<u16, CheckFail>
-    let bytes: [u8] = @g_frame
-    let frame: CapturedFrame = match reader.next(bytes)
-        CaptureNext.Frame(f) => f
-        CaptureNext.Empty => return Err(CheckFail.Frame("the ring did not end"))
-        CaptureNext.Ended => return Err(CheckFail.Frame(missing))
-    let end: i64 = ICMP_DATA_OFF + PAYLOAD.len
-    if (frame.incl_len as i64) < end or frame.orig_len < frame.incl_len
-        return Err(CheckFail.Frame("a frame too short to be the ping"))
-    if frame.ts_sec == 0
-        return Err(CheckFail.Frame("a frame with no time"))
-    if bytes[ICMP_TYPE_OFF] != kind or not strview_from_bytes(bytes[ICMP_DATA_OFF..end]).eq(PAYLOAD)
-        return Err(CheckFail.Frame(missing))
-    Ok(endian_read_u16_be(bytes, ICMP_ID_OFF))
-
-# The whole ring: one request, its reply, the end, and no drop.
-fn read_one_ping(reader: @&CaptureReader) -> Result<(), CheckFail>
-    let sent: u16 = echo(reader, ECHO_REQUEST, "no echo request first")?
-    let answered: u16 = echo(reader, ECHO_REPLY, "no echo reply after the request")?
-    if sent != answered
-        return Err(CheckFail.Frame("the reply is not to the request"))
-    match reader.next(@g_frame)
-        CaptureNext.Ended => pass
-        CaptureNext.Frame(_) => return Err(CheckFail.Frame("a third frame"))
-        CaptureNext.Empty => return Err(CheckFail.Frame("the ring did not end"))
-    if reader.dropped() != 0
-        return Err(CheckFail.Frame("a frame was dropped"))
-    Ok(())
-
 # One capture around one ping, read after it ended: the ring outlives it.
-fn capture_ping(session: @Session) -> Result<(), CheckFail>
+# How many frames were passed over as not the ping's.
+fn capture_ping(session: @Session) -> Result<i64, CheckFail>
     let grant: CaptureGrant = start(session)?
     var reader: CaptureReader = open_ring(@grant)?
     let answered: bool = ping(session)
     stop(session)?
     if not answered
         return Err(CheckFail.NoReply)
-    read_one_ping(@&reader)?
+    let others: i64 = match read_one_ping(@&reader, PAYLOAD)
+        Ok(n) => n
+        Err(why) => return Err(CheckFail.Ring(why))
     let _ = CapHandle.from_packed(grant.handle).close()
-    Ok(())
+    Ok(others)
 
 fn run_allowed() -> Result<(), CheckFail>
     let session: Session = attach_supervised()?
     warm_up(@session)?
     for i in 0..ROUNDS
-        capture_ping(@session)?
+        let others: i64 = capture_ping(@session)?
         let round: i64 = i + 1
         print("[capture_check] capture {round}: one echo request, one echo reply\n")
+        if others > 0
+            print("[capture_check] capture {round}: {others} other ICMP frame(s) passed over\n")
     Ok(())
 
 fn run_denied() -> Result<(), CheckFail>
@@ -251,7 +217,8 @@ fn run_once() -> i32
 fn capture_once() -> Result<(), CheckFail>
     let session: Session = attach_configured()?
     warm_up(@session)?
-    capture_ping(@session)
+    capture_ping(@session)?
+    Ok(())
 
 pub fn main(args: Span<StrView>) -> i32
     if args.len > 1 and args[1].eq(ONCE_FLAG)

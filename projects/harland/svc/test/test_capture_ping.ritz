@@ -1,0 +1,221 @@
+# Host tests for capture_ping (src/capture_ping.ritz): a stopped capture
+# ring around one ping, with the ICMP port unreachable that slirp sends for
+# netd's SNTP query captured between the echo request and its reply.
+
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import libnet.capture_ring { CaptureReader, CaptureWriter }
+import net_abi.capture { capture_ring_bytes }
+import capture_ping { PingRingError, read_one_ping }
+
+const PAYLOAD: StrView = "capture_check"
+const SLOTS: u32 = 8
+const SNAPLEN: u32 = 128
+const RING_WORDS: i64 = 256
+const WALL_NS: u64 = 1_797_984_000_000_000_000
+
+const ECHO_REQUEST: u8 = 8
+const ECHO_REPLY: u8 = 0
+const DEST_UNREACHABLE: u8 = 3
+const PORT_UNREACHABLE: u8 = 3
+const IPPROTO_ICMP: u8 = 1
+const IPPROTO_UDP: u8 = 17
+const SNTP_PORT: u16 = 123
+
+const ETH_LEN: i64 = 14
+const IPV4_LEN: i64 = 20
+const ICMP_LEN: i64 = 8
+const UDP_LEN: i64 = 8
+
+const GUEST: [4]u8 = [10, 0, 2, 15]
+const GATEWAY: [4]u8 = [10, 0, 2, 2]
+const ID: u16 = 7
+
+var g_ring: [RING_WORDS]u64
+var g_frame: [128]u8
+var g_writer: CaptureWriter
+
+fn put_u16(at: i64, v: u16)
+    g_frame[at] = (v >> 8) as u8
+    g_frame[at + 1] = (v & 0xFF) as u8
+
+# An Ethernet header and an option-less IPv4 header at `at`, `protocol`
+# from `src` to `dst`, carrying `body` bytes.
+fn put_ipv4(at: i64, protocol: u8, src: [4]u8, dst: [4]u8, body: i64)
+    put_u16(at, 0x4500)
+    put_u16(at + 2, (IPV4_LEN + body) as u16)
+    g_frame[at + 8] = 64
+    g_frame[at + 9] = protocol
+    for i in 0..4
+        g_frame[at + 12 + i] = src[i]
+        g_frame[at + 16 + i] = dst[i]
+
+fn put_ethernet()
+    for i in 0..ETH_LEN
+        g_frame[i] = 0
+    put_u16(12, 0x0800)
+
+# An ICMP echo of `kind` with identifier `id` and data `data`.
+fn echo(kind: u8, id: u16, data: StrView) -> [u8]
+    put_ethernet()
+    let sent: bool = kind == ECHO_REQUEST
+    let src: [4]u8 = if sent then GUEST else GATEWAY
+    let dst: [4]u8 = if sent then GATEWAY else GUEST
+    put_ipv4(ETH_LEN, IPPROTO_ICMP, src, dst, ICMP_LEN + data.len)
+    let icmp: i64 = ETH_LEN + IPV4_LEN
+    g_frame[icmp] = kind
+    g_frame[icmp + 1] = 0
+    put_u16(icmp + 2, 0)
+    put_u16(icmp + 4, id)
+    put_u16(icmp + 6, 1)
+    for i in 0..data.len
+        g_frame[icmp + ICMP_LEN + i] = data.get(i)
+    let all: [u8] = @g_frame
+    all[0..(icmp + ICMP_LEN + data.len)]
+
+# The gateway's port unreachable for the guest's SNTP query: the query's
+# IPv4 header and UDP header quoted after the ICMP header.
+fn port_unreachable() -> [u8]
+    put_ethernet()
+    let quoted: i64 = IPV4_LEN + UDP_LEN
+    put_ipv4(ETH_LEN, IPPROTO_ICMP, GATEWAY, GUEST, ICMP_LEN + quoted)
+    let icmp: i64 = ETH_LEN + IPV4_LEN
+    g_frame[icmp] = DEST_UNREACHABLE
+    g_frame[icmp + 1] = PORT_UNREACHABLE
+    for i in 2..ICMP_LEN
+        g_frame[icmp + i] = 0
+    let inner: i64 = icmp + ICMP_LEN
+    put_ipv4(inner, IPPROTO_UDP, GUEST, GATEWAY, UDP_LEN)
+    put_u16(inner + IPV4_LEN, SNTP_PORT)
+    put_u16(inner + IPV4_LEN + 2, SNTP_PORT)
+    put_u16(inner + IPV4_LEN + 4, UDP_LEN as u16)
+    put_u16(inner + IPV4_LEN + 6, 0)
+    let all: [u8] = @g_frame
+    all[0..(inner + quoted)]
+
+# A running, empty ring of `slots` slots over g_ring.
+[[test_helper]]
+fn ring(slots: u32)
+    assert capture_ring_bytes(slots, SNAPLEN) <= sizeof([RING_WORDS]u64) as u64, "the ring fits"
+    for i in 0..RING_WORDS
+        g_ring[i] = 0
+    g_writer = CaptureWriter.new(@g_ring as u64, slots, SNAPLEN)
+
+fn wrote(frame: [u8])
+    g_writer.write(frame, WALL_NS)
+
+[[test_helper]]
+fn reader() -> CaptureReader
+    match CaptureReader.open(@g_ring as u64, sizeof([RING_WORDS]u64) as u64)
+        Some(r) => r
+        None =>
+            assert false, "the ring opens"
+            unreachable("the assert above failed")
+
+# The ring read to its end after the capture stopped.
+fn verdict() -> Result<i64, PingRingError>
+    g_writer.end()
+    var r: CaptureReader = reader()
+    read_one_ping(@&r, PAYLOAD)
+
+# A ring holding the ping's request, then the port unreachable.
+fn request_then_unreachable()
+    ring(SLOTS)
+    wrote(echo(ECHO_REQUEST, ID, PAYLOAD))
+    wrote(port_unreachable())
+
+[[test_helper]]
+fn fails_with(got: Result<i64, PingRingError>, want: StrView)
+    match got
+        Ok(_) => assert false, "the ring does not hold the one ping"
+        Err(e) => assert e.describe().as_view().eq(want), "the failure named"
+
+[[test]]
+fn test_read_one_ping_passes_over_a_port_unreachable_between_request_and_reply() -> i32
+    request_then_unreachable()
+    wrote(echo(ECHO_REPLY, ID, PAYLOAD))
+    match verdict()
+        Ok(others) => assert others == 1, "the port unreachable passed over"
+        Err(_) => assert false, "the request and its reply are the ping"
+    0
+
+[[test]]
+fn test_read_one_ping_passes_over_an_echo_without_the_programs_payload() -> i32
+    request_then_unreachable()
+    wrote(echo(ECHO_REQUEST, ID + 1, "someone else"))
+    wrote(echo(ECHO_REPLY, ID, PAYLOAD))
+    match verdict()
+        Ok(others) => assert others == 2, "the unreachable and the other echo"
+        Err(_) => assert false, "another program's echo is not the ping's"
+    0
+
+[[test]]
+fn test_read_one_ping_fails_when_the_reply_is_missing() -> i32
+    request_then_unreachable()
+    fails_with(verdict(), "the ring ended with no echo reply after the request")
+    0
+
+[[test]]
+fn test_read_one_ping_fails_on_a_duplicate_request() -> i32
+    request_then_unreachable()
+    wrote(echo(ECHO_REQUEST, ID, PAYLOAD))
+    wrote(echo(ECHO_REPLY, ID, PAYLOAD))
+    fails_with(verdict(), "a second echo request before the reply")
+    0
+
+[[test]]
+fn test_read_one_ping_fails_on_a_duplicate_reply() -> i32
+    request_then_unreachable()
+    wrote(echo(ECHO_REPLY, ID, PAYLOAD))
+    wrote(echo(ECHO_REPLY, ID, PAYLOAD))
+    fails_with(verdict(), "another echo after the reply")
+    0
+
+[[test]]
+fn test_read_one_ping_fails_on_a_reply_with_another_id() -> i32
+    request_then_unreachable()
+    wrote(echo(ECHO_REPLY, ID + 1, PAYLOAD))
+    fails_with(verdict(), "the reply is not to the request")
+    0
+
+[[test]]
+fn test_read_one_ping_fails_when_a_frame_was_dropped() -> i32
+    ring(4)
+    wrote(echo(ECHO_REQUEST, ID, PAYLOAD))
+    wrote(port_unreachable())
+    wrote(echo(ECHO_REPLY, ID, PAYLOAD))
+    for _ in 0..2
+        wrote(port_unreachable())
+    fails_with(verdict(), "1 frame(s) dropped")
+    0
+
+[[test]]
+fn test_read_one_ping_fails_when_the_reply_comes_first() -> i32
+    ring(SLOTS)
+    wrote(port_unreachable())
+    wrote(echo(ECHO_REPLY, ID, PAYLOAD))
+    wrote(echo(ECHO_REQUEST, ID, PAYLOAD))
+    fails_with(verdict(), "an echo reply before the request")
+    0
+
+[[test]]
+fn test_read_one_ping_fails_with_no_echo_at_all() -> i32
+    ring(SLOTS)
+    wrote(port_unreachable())
+    fails_with(verdict(), "the ring ended with no echo request")
+    0
+
+[[test]]
+fn test_read_one_ping_fails_while_the_capture_runs() -> i32
+    request_then_unreachable()
+    wrote(echo(ECHO_REPLY, ID, PAYLOAD))
+    var r: CaptureReader = reader()
+    fails_with(read_one_ping(@&r, PAYLOAD), "the ring did not end")
+    0
+
+[[test]]
+fn test_read_one_ping_fails_on_a_frame_with_no_time() -> i32
+    request_then_unreachable()
+    g_writer.write(echo(ECHO_REPLY, ID, PAYLOAD), 0)
+    fails_with(verdict(), "a frame with no time")
+    0

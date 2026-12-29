@@ -1,0 +1,168 @@
+# capture_ping: what capture_check requires of a stopped capture ring
+# around one ping. Pure, so test/ runs it on the host.
+#
+# The capture keeps every ICMP frame, so beside the ping's echo request and
+# reply it may hold ICMP of other traffic: under QEMU's slirp, netd's SNTP
+# query to the gateway comes back as a port unreachable. Those are passed
+# over. Of the program's own echoes (an IPv4 echo request or reply carrying
+# its payload) the ring must hold exactly a request, then the reply to it,
+# then end, with nothing dropped.
+
+import ritzlib.endian { endian_read_u16_be }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import libnet.capture_ring { CapturedFrame, CaptureNext, CaptureReader }
+
+const ETHERTYPE_OFF: i64 = 12
+const ETHERTYPE_IPV4: u16 = 0x0800
+const IPV4_OFF: i64 = 14
+const IPV4_HEADER_MIN: i64 = 20
+const IPV4_PROTOCOL_OFF: i64 = 9
+const IPPROTO_ICMP: u8 = 1
+
+# Within the ICMP message.
+const ICMP_ID_OFF: i64 = 4
+const ICMP_DATA_OFF: i64 = 8
+const ECHO_REQUEST: u8 = 8
+const ECHO_REPLY: u8 = 0
+
+# The most of a frame read: an echo of the program's payload fits.
+const FRAME_READ: i64 = 128
+
+# Why the ring does not hold the one ping.
+pub enum PingRingError
+    NotEnded                    # the capture still runs
+    Dropped(u64)                # frames the writer overwrote unread
+    Undated                     # a frame with no time
+    Overlong                    # a frame that kept more bytes than the wire carried
+    NoRequest                   # none of the program's echoes
+    ReplyFirst                  # its echo reply came before any request
+    NoReply                     # the ring ended after the request
+    SecondRequest               # a second echo request before the reply
+    WrongId                     # the reply's identifier is not the request's
+    ExtraEcho                   # another of its echoes after the reply
+
+impl PingRingError
+    # The failure in words, for a FAIL line.
+    pub fn describe(self: PingRingError) -> String
+        var out: String = string_new()
+        match self
+            NotEnded => format_into(@&out, "the ring did not end")
+            Dropped(n) => format_into(@&out, "{n} frame(s) dropped")
+            Undated => format_into(@&out, "a frame with no time")
+            Overlong => format_into(@&out, "a frame longer than it was on the wire")
+            NoRequest => format_into(@&out, "the ring ended with no echo request")
+            ReplyFirst => format_into(@&out, "an echo reply before the request")
+            NoReply => format_into(@&out, "the ring ended with no echo reply after the request")
+            SecondRequest => format_into(@&out, "a second echo request before the reply")
+            WrongId => format_into(@&out, "the reply is not to the request")
+            ExtraEcho => format_into(@&out, "another echo after the reply")
+        out
+
+# Which of the program's echoes a frame is.
+enum EchoKind
+    Request
+    Reply
+
+# One of the program's echoes: which, and its identifier.
+struct Echo
+    kind: EchoKind
+    id: u16
+
+# The program's echoes read so far: its request, the reply, and the first
+# way they broke the rule, if any.
+struct PingSeen
+    request: Option<u16>
+    reply: Option<u16>
+    fault: Option<PingRingError>
+
+impl PingSeen
+    fn see(self: @&PingSeen, echo: Echo)
+        if self.fault.is_some()
+            return
+        match echo.kind
+            Request =>
+                match self.request
+                    None =>
+                        self.request = Some(echo.id)
+                    Some(_) =>
+                        if self.reply.is_some()
+                            self.fault = Some(PingRingError.ExtraEcho)
+                        else
+                            self.fault = Some(PingRingError.SecondRequest)
+            Reply =>
+                let sent: u16 = match self.request
+                    Some(id) => id
+                    None =>
+                        self.fault = Some(PingRingError.ReplyFirst)
+                        return
+                if self.reply.is_some()
+                    self.fault = Some(PingRingError.ExtraEcho)
+                else if echo.id != sent
+                    self.fault = Some(PingRingError.WrongId)
+                else
+                    self.reply = Some(echo.id)
+
+# `frame`, the first bytes of a captured frame, as one of the program's
+# echoes: an IPv4 ICMP echo request or reply whose data is `payload`. None
+# for any other frame, a frame too short to say included.
+fn echo_of(frame: [u8], payload: StrView) -> Option<Echo>
+    if frame.len < IPV4_OFF + IPV4_HEADER_MIN
+        return None
+    if endian_read_u16_be(frame, ETHERTYPE_OFF) != ETHERTYPE_IPV4
+        return None
+    if frame[IPV4_OFF + IPV4_PROTOCOL_OFF] != IPPROTO_ICMP
+        return None
+    let header_len: i64 = (frame[IPV4_OFF] & 0x0F) as i64 * 4
+    if header_len < IPV4_HEADER_MIN
+        return None
+    let icmp: i64 = IPV4_OFF + header_len
+    let data: i64 = icmp + ICMP_DATA_OFF
+    if frame.len - payload.len < data
+        return None
+    let kind: EchoKind = match frame[icmp]
+        ECHO_REQUEST => EchoKind.Request
+        ECHO_REPLY => EchoKind.Reply
+        _ => return None
+    if not strview_from_bytes(frame[data..(data + payload.len)]).eq(payload)
+        return None
+    Some(Echo { kind: kind, id: endian_read_u16_be(frame, icmp + ICMP_ID_OFF) })
+
+# The bytes of `frame` that `out` holds after a read.
+fn read_part(out: [u8], frame: @CapturedFrame) -> [u8]
+    let kept: i64 = frame.incl_len as i64
+    if kept < out.len then out[0..kept] else out
+
+# Read the stopped ring behind `reader` to its end: Ok with how many frames
+# were passed over as not the program's echoes, when the rest is one echo
+# request with `payload`, its reply, and nothing dropped.
+pub fn read_one_ping(reader: @&CaptureReader, payload: StrView) -> Result<i64, PingRingError>
+    var buf: [FRAME_READ]u8 = [0; FRAME_READ]
+    let out: [u8] = @buf
+    var seen = PingSeen { request: None, reply: None, fault: None }
+    var others: i64 = 0
+    loop
+        let frame: CapturedFrame = match reader.next(out)
+            CaptureNext.Frame(f) => f
+            CaptureNext.Empty => return Err(PingRingError.NotEnded)
+            CaptureNext.Ended => break
+        if frame.ts_sec == 0
+            return Err(PingRingError.Undated)
+        if frame.orig_len < frame.incl_len
+            return Err(PingRingError.Overlong)
+        match echo_of(read_part(out, @frame), payload)
+            Some(e) => seen.see(e)
+            None =>
+                others += 1
+    if reader.dropped() != 0
+        return Err(PingRingError.Dropped(reader.dropped()))
+    match seen.fault
+        Some(why) => return Err(why)
+        None => pass
+    if seen.request.is_none()
+        return Err(PingRingError.NoRequest)
+    if seen.reply.is_none()
+        return Err(PingRingError.NoReply)
+    Ok(others)

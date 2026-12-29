@@ -6,8 +6,9 @@
 #
 #   - the holder captures under an icmp filter while it sends one ping to
 #     QEMU's gateway (10.0.2.2), and the ring holds exactly one echo request
-#     and one echo reply, twice over: a stopped capture makes room for the
-#     next;
+#     and one echo reply of that ping, twice over: a stopped capture makes
+#     room for the next. Other ICMP is passed over: slirp answers netd's
+#     SNTP query to the gateway with a port unreachable;
 #   - netd refuses the other: no capture without INSPECT;
 #   - netd started two captures, no more;
 #   - no panic, exception or kernel complaint.
