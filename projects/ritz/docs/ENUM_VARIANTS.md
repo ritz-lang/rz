@@ -128,12 +128,12 @@ Rejected because:
 
 ## 3. Memory layout
 
-An enum value is a tag followed by an opaque payload buffer sized for the
-largest variant:
+An enum value is a tag followed by a payload buffer sized for the largest
+variant, in a packed struct:
 
 ```
-{ i8 tag, [pad x i8]?, [max_payload x i8] data }
-   index 0    index 1        index 1 or 2
+<{ i8 tag, [pad x i8]?, [max_payload/W x iW] data }>
+    index 0    index 1        index 1 or 2
 ```
 
 - **Tag** is `i8` at struct index 0. The tag value is the variant's
@@ -145,8 +145,17 @@ largest variant:
   Its width is `(max_align - (1 % max_align)) % max_align`, i.e. enough to push
   the data buffer to `max_align`. When present the data buffer is at index 2,
   otherwise index 1.
-- **Data** is `[max_payload x i8]`, where `max_payload` is the maximum over all
-  variants of that variant's total field size (§3.1).
+- **Data** is `[max_payload/W x iW]`, where `max_payload` is the maximum over
+  all variants of that variant's total field size (§3.1) and the word `W` is
+  the largest power of two dividing both `max_payload` and `max_align`, so the
+  words cover the payload exactly. `Option<i64>` is
+  `<{ i8, [7 x i8], [1 x i64] }>`; a 5-byte payload that is 4-aligned stays
+  `[5 x i8]`. Typed words let -O2 store a payload as words, which the load
+  that reads it back can forward from; byte stores it could not.
+- **Packed**: the enum is 1-aligned, so its size is exactly
+  `1 + pad + max_payload` and a struct places it right after a byte. A struct
+  field that holds an enum, an array of enums and an enum nested in another's
+  payload are laid out from those bytes, not from the words' alignment.
 - An enum whose variants are all bare lowers to `{ i8 }` with no data buffer.
 
 Payloads are stored inline, by value; enum values are passed and returned by
@@ -198,7 +207,7 @@ pub enum Msg
 `max_align` = 8 (String), `max_payload` = 32 (ConsoleLog), so:
 
 ```llvm
-%enum.Msg = type { i8, [7 x i8], [32 x i8] }   ; 40 bytes
+%enum.Msg = type <{ i8, [7 x i8], [4 x i64] }>   ; 40 bytes
 ```
 
 `ConsoleLog` is constructed by storing tag `2` at index 0, then `level` at data
@@ -206,15 +215,19 @@ offset 0 and `message` at data offset 8.
 
 ### 3.3 Payload buffer GEP — a standing trap
 
-The data buffer has LLVM type `[N x i8]*`, a **pointer to an array**. Indexing
-a byte within it requires *two* GEP indices:
+The data buffer is an array of words, so a field's byte offset is taken on an
+`i8*` view of it (ritz0's `_enum_payload_at`; ritz1 GEPs `i8` from field 2):
 
 ```llvm
-; correct — byte `offset` within the array
-getelementptr [N x i8], [N x i8]* %data, i32 0, i32 <offset>
+; correct — byte `offset` within the buffer
+%bytes = bitcast [N x i64]* %data to i8*
+getelementptr i8, i8* %bytes, i32 <offset>
 
-; WRONG — strides by whole [N x i8] arrays; byte offset becomes N*<offset>
-getelementptr [N x i8], [N x i8]* %data, i32 <offset>
+; WRONG — strides by whole words; byte offset becomes 8*<offset>
+getelementptr [N x i64], [N x i64]* %data, i32 0, i32 <offset>
+
+; WRONG — strides by the whole array; byte offset becomes 8*N*<offset>
+getelementptr [N x i64], [N x i64]* %data, i32 <offset>
 ```
 
 The single-index form was the pre-existing bug that made every variant with
@@ -295,7 +308,7 @@ gated on closing part of that gap.
 | Struct variants | yes; named patterns and construction since #4187, qualified construction since #4275 | parsed and laid out (#1797); constructed and matched positionally (#1295) and by name, `V { a: 1 }` / `V { a } =>` (#4187), `E.V { a: 1 }` (#4275) |
 | Payload types retained by parser | yes | yes, in each `EnumDef`'s variants (#1797, #3994) |
 | Enum AST node | yes (`EnumDef`/`Variant`) | yes (`EnumDef`/`EnumVariant`, `Module.enums`, #3994) |
-| Payload sizing | exact, per enum | Result/Option: exact, ritz0's `{ i8, [P x i8], [N x i8] }` from the mangled type arguments (#1898; a fixed `[144 x i8]` before). Non-generic user enums: the same ritz0 layout from the recorded variant fields (#1797); all-unit stays `{ i8 }` |
+| Payload sizing | exact, per enum | Result/Option: exact, ritz0's `<{ i8, [P x i8], [N/W x iW] }>` from the mangled type arguments (#1898; a fixed `[144 x i8]` before). Non-generic user enums: the same ritz0 layout from the recorded variant fields (#1797); all-unit stays `{ i8 }` |
 | Payload load | per-field, typed | per-field at its offset in field 2 (#1295); scalars at their own width (#1898) |
 | Match bindings per pattern | N | N (#1295), names or `_`; no literals in fields |
 | Generic enum specialization | yes | instances from a typed slot (#2422); `Slot<T>` struct variants run |
@@ -303,7 +316,7 @@ gated on closing part of that gap.
 Three pre-existing defects were found while surveying, all masked by the fact
 that no code in the repo had ever used a variant with more than one field:
 
-1. **ritz0 payload GEP** (§3.3) — single-index GEP on `[N x i8]*`. Every field
+1. **ritz0 payload GEP** (§3.3) — single-index GEP on the buffer. Every field
    after the first was written and read `N × offset` bytes outside the enum.
    Both tests and construction agreed on the wrong address, so values sometimes
    survived while adjacent stack was destroyed. *Fixed.*

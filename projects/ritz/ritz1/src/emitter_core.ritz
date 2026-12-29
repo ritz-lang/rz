@@ -2891,16 +2891,19 @@ impl EmitterState
         strview_empty()
 
 # =============================================================================
-# Tagged-enum layout — byte-for-byte ritz0's _define_enum:
+# Tagged-enum layout — exactly ritz0's _set_enum_body:
 #
-#     %Result$T$E = type { i8 tag, [pad x i8], [N x i8] payload }
+#     %Result$T$E = type <{ i8 tag, [pad x i8], [N/W x iW] payload }>
 #
 # N is the largest payload (T, and E for Result), pad aligns the payload to
-# the most-aligned of them: Result<i64, i32> is { i8, [7 x i8], [8 x i8] },
-# Option<i32> is { i8, [3 x i8], [4 x i8] }.  ritz1 always emits the pad
-# field, as `[0 x i8]` when nothing needs aligning, so the payload is field
-# 2 everywhere; a zero-length array adds no bytes and no ABI element, so the
-# type stays identical to ritz0's at a call boundary.
+# the most-aligned of them, and W is enum_payload_word(N, that alignment):
+# Result<i64, i32> is <{ i8, [7 x i8], [1 x i64] }>, Option<i32> is
+# <{ i8, [3 x i8], [1 x i32] }>.  The payload is typed in words so -O2 stores
+# and loads a payload as its words; the struct is packed, so the enum stays
+# 1-aligned and its size and payload offset are its bytes'.  ritz1 always
+# emits the pad field, as `[0 x i8]` when nothing needs aligning, so the
+# payload is field 2 everywhere; a zero-length array adds no bytes and no ABI
+# element, so the type stays identical to ritz0's at a call boundary.
 #
 # ritz1 used one `{ i8, [144 x i8] }` for every instantiation.
 # Self-consistent, but the regression matrix links ritz1-compiled
@@ -2931,7 +2934,7 @@ impl EmitterState
         tagged_enum_arg_in(self.sym.mono.pctx, @self.sym.struct_map, self.sym.module, name_sv, variant)
 
 # is a mangled argument `unit`, the `()` type?  It is zero bytes,
-# 1-aligned: `Result<(), i32>` is { i8, [3 x i8], [4 x i8] }, as in ritz0.
+# 1-aligned: `Result<(), i32>` is <{ i8, [3 x i8], [1 x i32] }>, as in ritz0.
 pub fn is_unit_arg(name_sv: StrView) -> bool
     name_sv.eq("unit")
 
@@ -2989,24 +2992,45 @@ impl EmitterState
             return unmeasured
         self.struct_layout(name_sv)
 
-# An enum laid out as `{ i8 tag, [pad x i8], [payload x i8] }`.
+# An enum laid out as `<{ i8 tag, [pad x i8], [payload/word x i<8*word>] }>`.
 pub struct EnumLayout
     pad: i64                    # bytes between the tag and the payload
     payload: i64                # the largest variant's payload bytes
+    word: i64                   # bytes in each word the payload is typed as
 
 impl EnumLayout
     # The size with a 1-byte tag: tag, pad and payload.
     pub fn size(self: @EnumLayout) -> i64
         1 + self.pad + self.payload
 
+    # The payload field is `[words x i<word_bits>]`: `[0 x i8]` for none.
+    pub fn words(self: @EnumLayout) -> i64
+        self.payload / self.word
+
+    # The width in bits of each word of the payload field.
+    pub fn word_bits(self: @EnumLayout) -> i64
+        self.word * 8
+
+# The width of the words a `payload`-byte payload aligned to `align` (a power
+# of two) is typed as: the largest power of two dividing both, so the words
+# cover the payload exactly, with no padding.
+pub fn enum_payload_word(payload: i64, align: i64) -> i64
+    if payload <= 0
+        return 1
+    var word: i64 = align
+    while payload % word != 0
+        word = word / 2
+    word
+
 # The pad and payload aligned to the strictest payload's `align`.
 fn enum_layout_aligned(payload: i64, align: i64) -> EnumLayout
-    EnumLayout { pad: (align - (1 % align)) % align, payload: payload }
+    let pad: i64 = (align - (1 % align)) % align
+    EnumLayout { pad: pad, payload: payload, word: enum_payload_word(payload, align) }
 
 impl EmitterState
     # The layout of tagged enum `name`.  See the block comment above.
     pub fn tagged_enum_layout(self: @&EmitterState, name_sv: StrView) -> EnumLayout
-        let fallback: EnumLayout = EnumLayout { pad: 7, payload: TAGGED_ENUM_FALLBACK_BYTES }
+        let fallback: EnumLayout = enum_layout_aligned(TAGGED_ENUM_FALLBACK_BYTES, 8)
         let t: StrView = self.tagged_enum_arg(name_sv, 0)
         if t.ptr == null
             return fallback
@@ -3025,18 +3049,19 @@ impl EmitterState
         enum_layout_aligned(size, if err.align > ok.align then err.align else ok.align)
 
 # =============================================================================
-# User-enum layout — ritz0's _define_enum, as for Result/Option:
+# User-enum layout — ritz0's _set_enum_body, as for Result/Option:
 #
-#     %Opt = type { i8 tag, [pad x i8], [N x i8] payload }
+#     %Opt = type <{ i8 tag, [pad x i8], [N/W x iW] payload }>
 #
-# N is the largest variant payload, pad aligns it to the most-aligned one.
+# N is the largest variant payload, pad aligns it to the most-aligned one, W
+# is enum_payload_word.
 # A variant's payload is its fields laid out like a struct's (each at its
 # own alignment, the total rounded up to the strictest), ritz0's
 # _enum_variant_field_layout.  `enum Opt / Vacant / Holds(i32)` is
-# { i8, [3 x i8], [4 x i8] }.  As for tagged enums, ritz1 always writes the
+# <{ i8, [3 x i8], [1 x i32] }>.  As for tagged enums, ritz1 always writes the
 # pad field (`[0 x i8]` when nothing needs aligning) so the payload is field
 # 2; a zero-length array adds no bytes and no ABI element, so ritz0's
-# `{ i8, [N x i8] }` is the same type at a call boundary.  An enum with no
+# `<{ i8, [N/W x iW] }>` is the same type at a call boundary.  An enum with no
 # payload at all stays `{ i8 }`.
 #
 # Only non-generic enums are measured: a generic `enum Slot<T>` records `T`
@@ -3123,7 +3148,7 @@ impl EmitterState
                 max_align = vl.align
             v = v.next
         if max_size == 0
-            return EnumLayout { pad: 0, payload: 0 }
+            return EnumLayout { pad: 0, payload: 0, word: 1 }
         enum_layout_aligned(max_size, max_align)
 
     # Total byte size of user enum `ei`: a tag-only enum is its tag, 1 byte or

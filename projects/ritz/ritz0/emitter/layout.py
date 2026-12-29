@@ -10,6 +10,7 @@ evidence for that.
 """
 
 from dataclasses import dataclass
+from math import gcd
 from typing import List, Optional, Tuple
 
 from llvmlite import ir
@@ -20,6 +21,13 @@ from monomorph import resolve_alias_in
 from monomorph_core import note_instance_display
 from name_resolver import BUILTIN_ENUM_VARIANTS
 from emitter.common import EmitError, InternalError, SourceError
+
+
+def enum_payload_word(size: int, align: int) -> int:
+    """The byte width of the words an enum's payload is typed as: the largest
+    power of two dividing both its size and its (power-of-two) alignment, so
+    `size // word` words cover the payload exactly, with no padding."""
+    return gcd(size, align) if size > 0 else 1
 
 
 def _abi_size_align(ty: ir.Type) -> tuple:
@@ -747,14 +755,16 @@ class LayoutEmitter:
             return 64  # Default to 64 for unknown types
 
 
-    def _enum_payload_shape(self, variants) -> Tuple[int, int]:
-        """(padding, data_size) of an enum's `{ i8, [P x i8], [N x i8] }` body.
+    def _enum_payload_shape(self, variants) -> Tuple[int, int, int]:
+        """(padding, data_size, word) of an enum's
+        `<{ i8, [P x i8], [N/W x iW] }>` body.
 
         N is the largest variant payload; P pads the tag so the payload sits
-        at the strictest alignment any variant requires. N == 0 means a
-        tag-only enum, `{ i8 }`. The single source of the enum body: the
-        LLVM type (_set_enum_body) and its size (_enum_size_and_align) both
-        come from here, so sizeof cannot drift from the emitted type.
+        at the strictest alignment A any variant requires; W is
+        enum_payload_word(N, A).  N == 0 means a tag-only enum, `{ i8 }`. The
+        single source of the enum body: the LLVM type (_set_enum_body) and its
+        size (_enum_size_and_align) both come from here, so sizeof cannot
+        drift from the emitted type.
         """
         max_size = 0
         max_align = 1
@@ -764,39 +774,45 @@ class LayoutEmitter:
             max_align = max(max_align, variant_align)
             max_size = max(max_size, variant_size)
         if max_size == 0:
-            return 0, 0
-        return (max_align - (1 % max_align)) % max_align, max_size
+            return 0, 0, 1
+        return ((max_align - (1 % max_align)) % max_align, max_size,
+                enum_payload_word(max_size, max_align))
 
     def _set_enum_body(self, enum_type, variants, tag_type=None) -> None:
-        """Give an enum its `{ i8 tag, [P x i8] pad, [N x i8] data }` body.
+        """Give an enum its `<{ i8 tag, [P x i8] pad, [N/W x iW] data }>` body.
+
+        The payload is typed in words so a payload value is stored and loaded
+        as the words it is made of, and -O2 can forward a returned payload
+        from its stores. The struct is packed: the enum stays 1-aligned, and
+        its size and payload offset are those of the bytes it holds.
 
         `tag_type` is an `enum E: <int>`'s repr type (AGAST #4574): such an
         enum is fieldless and its body is `{ iN }`, holding the discriminant.
         """
-        padding, data_size = self._enum_payload_shape(variants)
+        padding, data_size, word = self._enum_payload_shape(variants)
         if not any(variant.fields for variant in variants):
             # all unit variants: just a tag
             enum_type.set_body(tag_type if tag_type is not None else self.i8)
-        elif data_size == 0:
+            return
+        if data_size == 0:
             # a payload of zero bytes (`Option<()>`) still has a
             # field, and `_get_enum_data_index` / construction / match binding
             # all GEP field 1 for it, so keep a zero-length data buffer there.
             # Layout-equal to ritz1's `{ i8, [0 x i8], [0 x i8] }`.
             enum_type.set_body(self.i8, ir.ArrayType(self.i8, 0))
-        elif padding > 0:
-            enum_type.set_body(self.i8, ir.ArrayType(self.i8, padding),
-                               ir.ArrayType(self.i8, data_size))
+            return
+        data = ir.ArrayType(ir.IntType(word * 8), data_size // word)
+        enum_type.packed = True
+        if padding > 0:
+            enum_type.set_body(self.i8, ir.ArrayType(self.i8, padding), data)
         else:
-            enum_type.set_body(self.i8, ir.ArrayType(self.i8, data_size))
+            enum_type.set_body(self.i8, data)
 
     def _enum_size_and_align(self, name: str) -> Optional[Tuple[int, int]]:
         """ABI (size, alignment) of enum `name`, or None if it is not one.
 
-        AGAST #1923: the body is all i8, so LLVM 1-aligns it and its size is
-        exactly 1 + P + N. This used to fall through to the unknown-type
-        (8, 8) guess, so `sizeof` of a struct with an enum field disagreed
-        with the `{ %Enum, ... }` type it emits (16 vs 40 for a 32-byte
-        enum), and an enum nested in another's payload got an 8-byte slot.
+        The body is packed (or all i8), so LLVM 1-aligns it and its size is
+        exactly 1 + P + N.
         Computed from the variants rather than the LLVM body because struct
         layouts are computed before enum bodies are set.
         """
@@ -808,7 +824,7 @@ class LayoutEmitter:
             # `enum E: iN` is laid out as its repr type.
             width = int(repr_name[1:]) // 8
             return (width, width)
-        padding, data_size = self._enum_payload_shape(entry[1])
+        padding, data_size, _ = self._enum_payload_shape(entry[1])
         return (1 + padding + data_size, 1)
 
     def _enum_variant_field_layout(self, variant):

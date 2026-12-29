@@ -16,13 +16,11 @@ import ast
 import sys
 from pathlib import Path
 
-import pytest
-
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from emitter import layout  # noqa: E402
 from emitter.layout import (FieldLayout, LayoutEmitter, StructLayout,  # noqa: E402
-                            StructRegistry)
+                            StructRegistry, enum_payload_word)
 from emitter_llvmlite import LLVMEmitter  # noqa: E402
 
 CC_LIMIT = 60
@@ -124,3 +122,15 @@ def test_abi_layout_helper_is_a_module_function():
 def test_sizeof_primitives_table_moved_with_the_lowering():
     assert "i32" in LayoutEmitter._SIZEOF_PRIMITIVES
     assert "_SIZEOF_PRIMITIVES" not in LLVMEmitter.__dict__
+
+
+# (payload size, its alignment) -> the word its payload is typed in.
+PAYLOAD_WORDS = {
+    (8, 8): 8, (24, 8): 8, (12, 4): 4, (32, 16): 16,
+    (5, 4): 1, (6, 4): 2, (16, 1): 1, (0, 8): 1,
+}
+
+
+def test_enum_payload_word_is_the_largest_power_of_two_dividing_both():
+    got = {key: enum_payload_word(*key) for key in PAYLOAD_WORDS}
+    assert got == PAYLOAD_WORDS

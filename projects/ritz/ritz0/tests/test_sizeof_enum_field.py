@@ -2,8 +2,8 @@
 """sizeof must equal the LLVM ABI size of the type ritz0 emits (AGAST #1923).
 
 ritz0 sized every enum-typed field as 8 bytes / 8-aligned (the unknown-type
-fallback of `_ritz_type_size_and_align`), but emits the enum as an all-i8
-struct `{ i8 tag, [P x i8], [N x i8] }` -- 1-aligned, `1 + P + N` bytes. So
+fallback of `_ritz_type_size_and_align`), but emits the enum as a packed
+struct `<{ i8 tag, [P x i8], [N/W x iW] }>` -- 1-aligned, `1 + P + N` bytes. So
 
     enum Mix
         Tiny(u8)
@@ -107,13 +107,13 @@ fn main() -> i32
 # The ticket's numbers, as a readable cross-check of the LLVM oracle.
 EXPECTED = {
     "Holder": 40,  # %Mix (32) + i64
-    "Mix": 32,  # { i8, [7 x i8], [24 x i8] }
+    "Mix": 32,  # <{ i8, [7 x i8], [3 x i64] }>
     "Heading": 8,  # %Dir (1) + pad 3 + i32
     "Dir": 1,  # { i8 }
-    "Wrap": 33,  # { i8, [32 x i8] } -- Mix is 1-aligned
+    "Wrap": 33,  # <{ i8, [32 x i8] }> -- Mix is 1-aligned
     "WrapHolder": 34,
-    "OptHolder": 17,  # Option<i64> (16, all-i8 so 1-aligned) + i8
-    "Small": 2,  # { i8, [1 x i8] }
+    "OptHolder": 17,  # Option<i64> (16, packed so 1-aligned) + i8
+    "Small": 2,  # <{ i8, [1 x i8] }>
     "SmallHolder": 4,  # %Small (2) + i16
 }
 
@@ -154,22 +154,19 @@ def _llvm_abi_sizes(ir_text):
     }
 
 
-@pytest.mark.parametrize("name", sorted(EXPECTED))
-def test_sizeof_matches_emitted_llvm_layout(compiled, name):
+def test_sizeof_matches_emitted_llvm_layout(compiled):
+    """sizeof of each type, against LLVM's size of the type ritz0 emits."""
     consts = _sizeof_constants(compiled)
     abi = _llvm_abi_sizes(compiled)
-    assert name in abi, f"no emitted type for {name}: {sorted(abi)}"
-    assert consts[name] == abi[name], (
-        f"sizeof({name}) = {consts[name]} but LLVM lays the emitted type out "
-        f"in {abi[name]} bytes"
-    )
-    assert consts[name] == EXPECTED[name]
+    sizeofs = {name: consts.get(name) for name in EXPECTED}
+    assert sizeofs == {name: abi.get(name) for name in EXPECTED}
+    assert sizeofs == EXPECTED
 
 
 def test_nested_enum_payload_buffer_holds_the_whole_enum(compiled):
     # Wrap.W(Mix): the payload buffer must be at least sizeof(Mix), or
     # constructing W(m) stores 32 bytes into an 8-byte buffer.
-    m = re.search(r'%"enum\.[^.]+\.Wrap" = type \{(.*)\}', compiled)
+    m = re.search(r'%"enum\.[^.]+\.Wrap" = type <?\{(.*)\}', compiled)
     assert m, "Wrap not emitted"
     arrays = [int(n) for n in re.findall(r"\[(\d+) x i8\]", m.group(1))]
     assert arrays and arrays[-1] >= 32, m.group(0)

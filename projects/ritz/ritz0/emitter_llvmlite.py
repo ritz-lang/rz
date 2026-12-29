@@ -434,6 +434,11 @@ def _cannot_write_memory(inst) -> bool:
     return inst.opname in _NO_WRITE_OPNAMES
 
 
+def _is_enum_body(ty) -> bool:
+    """Is `ty` an enum's identified struct (`enum.<module>.<name>`)?"""
+    return isinstance(ty, ir.IdentifiedStructType) and ty.name.startswith("enum.")
+
+
 def _in_packed_struct(ptr) -> bool:
     """AGAST #1918: does `ptr` address memory inside a `[[packed]]` struct?
 
@@ -446,6 +451,10 @@ def _in_packed_struct(ptr) -> bool:
     directly or via a base pointer that is itself inside one (`o.p.b`,
     `p.inner.x` for a normal Inner inside packed P).  A pointer LOADED from
     memory starts afresh: what it points at has its own alignment.
+
+    An enum's body is packed only so its payload words keep it 1-aligned
+    (_set_enum_body): its payload sits after the pad, at the payload's own
+    alignment, so a field inside it is addressed as in an unpacked struct.
     """
     while True:
         if isinstance(ptr, ir.CastInstr) and ptr.opname == 'bitcast':
@@ -456,7 +465,7 @@ def _in_packed_struct(ptr) -> bool:
         ty = ptr.source_etype
         for idx in ptr.operands[2:]:   # operands[1] steps over the base pointer
             if isinstance(ty, ir.BaseStructType):
-                if ty.packed:
+                if ty.packed and not _is_enum_body(ty):
                     return True
                 if not isinstance(idx, ir.Constant):
                     break
@@ -3997,13 +4006,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if arg_val.type != llvm_field_type and llvm_field_type == self.i8:
                 llvm_field_type = arg_val.type
 
-            # data_ptr is a `[N x i8]*`: index 0 steps through the pointer,
-            # the second index selects the byte.
-            field_ptr = self.builder.bitcast(
-                self.builder.gep(data_ptr, [ir.Constant(self.i32, 0),
-                                            ir.Constant(self.i32, field_offsets[i])]),
-                ir.PointerType(llvm_field_type)
-            )
+            field_ptr = self._enum_payload_at(data_ptr, field_offsets[i], llvm_field_type)
             if arg_val.type != llvm_field_type:
                 if (isinstance(arg_val.type, ir.LiteralStructType)
                         and isinstance(llvm_field_type, ir.IdentifiedStructType)
@@ -6068,11 +6071,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             for off, fty in zip(offsets, ftys):
                 if not self.move_types.is_move_only(fty):
                     continue
-                # Same addressing as match binding / the constructor.
-                fptr = self.builder.bitcast(
-                    self.builder.gep(data_ptr, [ir.Constant(self.i32, 0),
-                                                ir.Constant(self.i32, off)]),
-                    ir.PointerType(self._ritz_type_to_llvm(fty)))
+                fptr = self._enum_payload_at(data_ptr, off, self._ritz_type_to_llvm(fty))
                 self._emit_drop_glue(fptr, fty)
             self.builder.branch(done)
         self.builder.position_at_end(done)

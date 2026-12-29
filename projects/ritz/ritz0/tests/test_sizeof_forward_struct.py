@@ -90,9 +90,9 @@ fn main() -> i32
 # Readable cross-check of the LLVM oracle.
 EXPECTED = {
     "Early": 32,  # %Late (24) + i8, padded to 8
-    "HoldsEarly": 40,  # { i8, [7 x i8] pad to Early's 8-align, [32 x i8] }
+    "HoldsEarly": 40,  # <{ i8, [7 x i8] pad to Early's 8-align, [4 x i64] }>
     "EnumFirst": 25,  # %LateEnum (24, 1-aligned) + i8
-    "LateEnum": 24,  # { i8, [7 x i8], [16 x i8] }
+    "LateEnum": 24,  # <{ i8, [7 x i8], [2 x i64] }>
     "Chain": 40,  # %Mid (32) + i8, padded to 8
     "Mid": 32,
     "GenEarly": 32,  # %Box$Late (24) + i8, padded to 8
@@ -112,21 +112,19 @@ def compiled(tmp_path_factory):
     return out.read_text()
 
 
-@pytest.mark.parametrize("name", sorted(EXPECTED))
-def test_sizeof_matches_emitted_llvm_layout(compiled, name):
+def test_sizeof_matches_emitted_llvm_layout(compiled):
+    """sizeof of each type, against LLVM's size of the type ritz0 emits."""
     consts = _sizeof_constants(compiled)
     abi = _llvm_abi_sizes(compiled)
-    assert name in abi, f"no emitted type for {name}: {sorted(abi)}"
-    assert consts[name] == abi[name], (
-        f"sizeof({name}) = {consts[name]} but LLVM lays the emitted type out "
-        f"in {abi[name]} bytes"
-    )
-    assert consts[name] == EXPECTED[name]
+    sizeofs = {name: consts.get(name) for name in EXPECTED}
+    assert sizeofs == {name: abi.get(name) for name in EXPECTED}
+    assert sizeofs == EXPECTED
 
 
 def test_enum_payload_buffer_holds_forward_struct(compiled):
     # HoldsEarly.A(Early): the payload buffer must hold all 32 bytes of Early.
-    m = re.search(r'%"enum\.[^.]+\.HoldsEarly" = type \{(.*)\}', compiled)
+    m = re.search(r'%"enum\.[^.]+\.HoldsEarly" = type <?\{(.*)\}', compiled)
     assert m, "HoldsEarly not emitted"
-    arrays = [int(n) for n in re.findall(r"\[(\d+) x i8\]", m.group(1))]
+    # Each field's bytes: `[N x iW]` is N * W / 8.
+    arrays = [int(n) * int(w) // 8 for n, w in re.findall(r"\[(\d+) x i(\d+)\]", m.group(1))]
     assert arrays and arrays[-1] >= 32, m.group(0)

@@ -572,7 +572,7 @@ def test_ritz0_enum_variant_borrow_field_is_a_reference(tmp_path):
     assert comp.returncode == 0 and ll.exists(), comp.stdout[-2000:] + comp.stderr[-2000:]
     m = re.search(r'^%"enum\.[^"]*\.Msg" = type (.*)$', ll.read_text(), re.MULTILINE)
     assert m, "no Msg enum type in ritz0 IR"
-    assert m.group(1).replace(" ", "") == "{i8,[7xi8],[8xi8]}", (
+    assert m.group(1).replace(" ", "") == "<{i8,[7xi8],[1xi64]}>", (
         f"`channel:& C` should lower to a reference, got Msg = type {m.group(1)}"
     )
 

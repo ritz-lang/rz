@@ -145,7 +145,7 @@ def test_synthesized_option_string_body_uses_shared_layout(tmp_path):
     """The synthesized struct body must match the shared layout helper.
 
     String is `{ i8*, i64, i64 }`: size 24, align 8, so the enum layout is
-    tag (1) + padding to 8 (7) + payload (24). The pre-fix synthesizer
+    tag (1) + padding to 8 (7) + payload (24, three i64 words). The pre-fix synthesizer
     conflated alignment with size and padded to 24 instead::
 
         %"Option$String" = type {i8, [23 x i8], [24 x i8]}
@@ -163,6 +163,6 @@ def test_synthesized_option_string_body_uses_shared_layout(tmp_path):
     body = next((line for line in ll.splitlines()
                  if 'Option$StrLike" = type' in line), None)  # `enum.<module>.`
     assert body is not None, "synthesized Option$StrLike type not found in module"
-    assert "{i8, [7 x i8], [24 x i8]}" in body, (
+    assert "<{i8, [7 x i8], [3 x i64]}>" in body, (
         f"synthesized Option$String body drifted from shared layout: {body}"
     )

@@ -992,18 +992,22 @@ class PatternEmitter:
 
     def _enum_field_ptr(self, enum_ptr: ir.Value, data_index: int, offset: int,
                         field_type: ir.Type) -> ir.Value:
-        """A variant field's address in the enum at `enum_ptr`.
-
-        The data buffer is [N x i8]* (pointer to array), so the GEP needs two
-        indices -- 0 to step through the pointer, then the byte offset within
-        the array. A single index strides by whole arrays and reads past the
-        end of the enum. Must stay in lockstep with
-        _emit_enum_variant_constructor."""
+        """A variant field's address in the enum at `enum_ptr`."""
         data_ptr = self.builder.gep(enum_ptr, [ir.Constant(self.i32, 0),
                                                ir.Constant(self.i32, data_index)])
-        return self.builder.bitcast(
-            self.builder.gep(data_ptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, offset)]),
-            ir.PointerType(field_type))
+        return self._enum_payload_at(data_ptr, offset, field_type)
+
+    def _enum_payload_at(self, data_ptr: ir.Value, offset: int,
+                         field_type: ir.Type) -> ir.Value:
+        """A `field_type*` to the byte `offset` into the payload at `data_ptr`.
+
+        The payload field is typed in words (`[N x iW]`), so the offset is
+        taken on an `i8*` view of it: a GEP on the field itself would count
+        words. Construction, match binding and drop all address through
+        here, so they cannot disagree on where a field lives."""
+        byte = self.builder.gep(self.builder.bitcast(data_ptr, self.i8_ptr),
+                                [ir.Constant(self.i32, offset)])
+        return self.builder.bitcast(byte, ir.PointerType(field_type))
 
     def _emit_enum_switch(self, expr: rast.Match, tag: ir.Value, enum_name: str,
                           arm_blocks: list, unreachable_block) -> bool:

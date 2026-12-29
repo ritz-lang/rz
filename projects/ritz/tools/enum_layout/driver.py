@@ -76,9 +76,9 @@ _DEF = re.compile(r'^\s*(?P<name>%[-\w.$]+|%"[^"]+")\s*=\s*(?P<rhs>.*)$')
 _STORE = re.compile(
     rf"^\s*store\s+(?P<ty>{_TYPE})\s+(?P<val>.+?),\s*"
     rf'(?P<dest>{_TYPE}\*?)\s+(?P<dname>%[-\w.$]+|%"[^"]+")(?:\s*,.*)?$')
-# `%name = type { ... }`
+# `%name = type { ... }`, or packed, `<{ ... }>` (an enum with a payload)
 _TYPE_BODY = re.compile(
-    r'^\s*(?P<name>%[-\w.$]+|%"[^"]+")\s*=\s*type\s*\{(?P<body>[^}]*)\}\s*$')
+    r'^\s*(?P<name>%[-\w.$]+|%"[^"]+")\s*=\s*type\s*<?\{(?P<body>[^}]*)\}>?\s*$')
 _STRUCT_PREFIX = re.compile(r"^(?:struct|enum)\.")
 _MODULE_PREFIX = re.compile(r"^ritz_module_\d+\.")
 _INT_WIDTH = re.compile(r"^[iu](\d+)$")
@@ -242,7 +242,7 @@ def payload_stores(ir: str) -> tuple[tuple[str, int], ...]:
 
 
 def _type_bodies(ir: str) -> list[tuple[str, str]]:
-    """(raw name, first field type) for every `%name = type { ... }`."""
+    """(raw name, first field type) for every `%name = type { ... }` or `<{ ... }>`."""
     out: list[tuple[str, str]] = []
     for line in ir.splitlines():
         m = _TYPE_BODY.match(line.strip())
