@@ -2405,14 +2405,34 @@ def test_run_step_enforces_a_timeout_not_a_hang(tmp_path, monkeypatch, capfd):
     died at the SIGTERM before its child."""
     monkeypatch.setattr(ci_local, "REPO_ROOT", tmp_path)
     monkeypatch.setattr(ci_local, "STOP_GRACE_S", 3.0)
-    import time
+    import select
     pid_file = tmp_path / "child.pid"
+    # The step writes a byte to `ready` once its TERM handling is in place,
+    # and the 0.5 s timeout starts only then: a loaded host can take longer
+    # than that to start Python, and a TERM before the handler kills it
+    # silently.
+    ready_r, ready = os.pipe()
+    readied = []
+
+    class ReadyPopen(subprocess.Popen):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, pass_fds=(ready,), **kwargs)
+
+        def wait(self, timeout=None):
+            if timeout is not None and not readied:
+                assert select.select([ready_r], [], [], 60)[0], "the step never got ready"
+                os.read(ready_r, 1)
+                readied.append(time.monotonic())
+            return super().wait(timeout)
+
+    monkeypatch.setattr(ci_local.subprocess, "Popen", ReadyPopen)
 
     def child(on_term: str) -> str:
         prog = tmp_path / f"child{len(list(tmp_path.glob('child*.py')))}.py"
         prog.write_text("import os, signal, sys, time\n"
                         f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
                         f"{on_term}\n"
+                        f"os.write({ready}, b'.')\n"
                         "print('started', flush=True)\n"
                         "time.sleep(30)\n")
         return f"echo start; {sys.executable} {prog}; echo after"
@@ -2425,25 +2445,31 @@ def test_run_step_enforces_a_timeout_not_a_hang(tmp_path, monkeypatch, capfd):
 
     def stops(run, said, slowest):
         pid_file.unlink(missing_ok=True)
-        t0 = time.monotonic()
+        readied.clear()
         rc = ci_local.run_step(ci_local.Step("j", "Stalled boot", run, "."), timeout_s=0.5)
-        took = time.monotonic() - t0
+        took = time.monotonic() - readied[0]
         out, err = capfd.readouterr()
         assert rc == 124 and "TIMEOUT" in err and took < slowest, (rc, took, err)
         assert ("said its last words" in out) == said, out
         if pid_file.exists():
             assert not alive(int(pid_file.read_text())), "a child outlived the step"
 
-    assert_rows(stops, [
-        ("bash traps TERM and waits", ("trap 'echo said its last words; exit 0' TERM; sleep 30 & wait",
-                                       True, 3)),
-        ("bash ignores TERM: SIGKILL after the grace", ("trap '' TERM; sleep 30", False, 6)),
-        ("a child takes 1 s over its last words: they are out when run_step returns",
-         (child("signal.signal(signal.SIGTERM, lambda *a: (time.sleep(1), "
-                "print('said its last words', flush=True), sys.exit(0)))"), True, 3)),
-        ("a child ignores TERM under a bash that died: SIGKILL reaches it",
-         (child("signal.signal(signal.SIGTERM, signal.SIG_IGN)"), False, 6)),
-    ])
+    try:
+        assert_rows(stops, [
+            ("bash traps TERM and waits",
+             (f"trap 'echo said its last words; exit 0' TERM; echo >&{ready}; sleep 30 & wait",
+              True, 3)),
+            ("bash ignores TERM: SIGKILL after the grace",
+             (f"trap '' TERM; echo >&{ready}; sleep 30", False, 6)),
+            ("a child takes 1 s over its last words: they are out when run_step returns",
+             (child("signal.signal(signal.SIGTERM, lambda *a: (time.sleep(1), "
+                    "print('said its last words', flush=True), sys.exit(0)))"), True, 3)),
+            ("a child ignores TERM under a bash that died: SIGKILL reaches it",
+             (child("signal.signal(signal.SIGTERM, signal.SIG_IGN)"), False, 6)),
+        ])
+    finally:
+        os.close(ready_r)
+        os.close(ready)
 
 
 def test_private_keep_work_gives_each_boot_its_own_directory(tmp_path, monkeypatch):
