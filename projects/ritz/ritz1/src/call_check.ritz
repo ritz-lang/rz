@@ -78,6 +78,8 @@ import unreachable_call   # UNREACHABLE
 import check_state { ArgSlot, ArmSlot }
 import written_type       # sema_expr_tref, param_tref
 import fn_ref_slot { fn_ref_misfits }   # a reference to a fn of another signature
+import enum_as_int { eai_enum_of }      # the enum a value is
+import source_name { type_source_name }
 import ritzlib.memory
 import ritzlib.str
 import ritzlib.strview
@@ -510,7 +512,8 @@ fn cc_kind(sm: @&Sema, fname_sv: StrView, argno: i32, a: *Expr, p: *Param, num: 
             eprints(cc_not_a_struct(sm, a, p.param_type_name))
             eprint_char('\n')
         return
-    if fit.value_class == ValueClass.Struct and cc_kind_error(sm, a, fname_sv, argno, p)
+    let aggregate: bool = fit.value_class == ValueClass.Struct or fit.value_class == ValueClass.Enum
+    if aggregate and cc_kind_error(sm, a, fname_sv, argno, p)
         eprints("a `")
         eprint_bytes(fit.name)
         eprints("`\n")
@@ -528,11 +531,12 @@ fn cc_kind(sm: @&Sema, fname_sv: StrView, argno: i32, a: *Expr, p: *Param, num: 
 #   struct            an integer, float, `bool`, `null`, C string   Agg
 #                     or pointer (cc_not_a_struct)
 #   int/float/bool    a struct                                      Agg
+#   float             an enum                                       Agg
 #   int               a float or `null`; a pointer, but into an     Num
 #                     i64 / u64
 #   pointer           a struct, but one of its own pointee          Agg
 #                     (ref_check's) or a String / StrView into a
-#                     `*u8` (literal_slot's); a float
+#                     `*u8` (literal_slot's); an enum; a float
 #   pointer           an integer narrower than i64 / u64            Num
 #
 # A struct of another struct is let_check's (another_struct_source), said
@@ -543,7 +547,7 @@ fn cc_kind(sm: @&Sema, fname_sv: StrView, argno: i32, a: *Expr, p: *Param, num: 
 # What slot_kind_fit says of a value in its slot.
 pub enum SlotMisfit
     Fits
-    Agg    # a struct on one side, or a float / struct into a pointer
+    Agg    # a struct on one side, or a float / struct / enum into a pointer
     Num    # scalar into scalar: ritz0's type checker's words
 
 # What slot_kind_fit judges a slot as.
@@ -559,6 +563,7 @@ pub enum SlotClass
 pub enum ValueClass
     Unknown    # Sema can't type it here
     Struct
+    Enum       # a user enum's or an instance's; enum_as_int's in an int / bool slot
     Int
     Float
     Bool
@@ -694,9 +699,10 @@ fn skf_tref(sm: @&Sema, a: *Expr) -> Option<*TypeRef>
     match v.value_class
         Struct => Some(named_tref(TypeKind.Struct, v.name))
         Int | Float | Bool => Some(named_tref(primitive_type_from_name(v.name), strview_empty()))
-        Unknown | Null | Ptr => None
+        Unknown | Enum | Null | Ptr => None
 
-# A struct value `a`, by its type, its literal's name or what `*p` reads.
+# A struct value `a`, by its type, its literal's name or what `*p` reads; else
+# an enum value, by enum_as_int's reading.
 fn skf_struct_value(sm: @&Sema, a: *Expr) -> SlotFit
     var sv: StrView = cc_struct_value(sm, a)
     if sv.ptr == null and a.kind == ExprKind.StructLit and a.ident.len > 0 and sema_find_struct(sm, a.ident).is_some()
@@ -707,9 +713,11 @@ fn skf_struct_value(sm: @&Sema, a: *Expr) -> SlotFit
             sv = t.name
     if sv.ptr == null
         sv = struct_value(sm, a).unwrap_or(sv)
-    if sv.ptr == null
-        return skf_new(TypeKind.Void)
-    skf_named(ValueClass.Struct, sv)
+    if sv.ptr != null
+        return skf_named(ValueClass.Struct, sv)
+    match eai_enum_of(sm, a)
+        Some(en) => skf_named(ValueClass.Enum, en)
+        None => skf_new(TypeKind.Void)
 
 fn skf_is_view(name_sv: StrView) -> bool
     name_sv.eq("StrView") or name_sv.eq("Span$u8")
@@ -862,7 +870,8 @@ fn skf_scalar_slot(slot: @SlotFit, v: @SlotFit, t: TypeKind, name_sv: StrView) -
     match slot.slot_class
         Int => skf_into_int(v, t)
         Ptr => skf_into_ptr(v)
-        Unknown | Struct | Float | Bool => SlotMisfit.Fits
+        Float => if v.value_class == ValueClass.Enum then SlotMisfit.Agg else SlotMisfit.Fits
+        Unknown | Struct | Bool => SlotMisfit.Fits
 
 # A struct value into the scalar or pointer slot `slot`.
 fn skf_struct_into(slot: @SlotFit, v: @SlotFit, name_sv: StrView) -> SlotMisfit
@@ -882,7 +891,7 @@ fn skf_into_int(v: @SlotFit, t: TypeKind) -> SlotMisfit
     match v.value_class
         Float | Null => SlotMisfit.Num
         Ptr => skf_ptr_into_int(v, t)
-        Unknown | Struct | Int | Bool => SlotMisfit.Fits
+        Unknown | Struct | Enum | Int | Bool => SlotMisfit.Fits
 
 fn skf_ptr_into_int(v: @SlotFit, t: TypeKind) -> SlotMisfit
     # A pointer to the slot's own type is ref_value's ("write `*`").
@@ -896,7 +905,7 @@ fn skf_ptr_into_int(v: @SlotFit, t: TypeKind) -> SlotMisfit
 # A value into a pointer slot.
 pub fn skf_into_ptr(v: @SlotFit) -> SlotMisfit
     match v.value_class
-        Float => SlotMisfit.Agg
+        Float | Enum => SlotMisfit.Agg
         Int => if not skf_wide_int(v.name) then SlotMisfit.Num else SlotMisfit.Fits
         Unknown | Struct | Bool | Null | Ptr => SlotMisfit.Fits
 
@@ -921,8 +930,13 @@ pub fn sk_eprint_slot(t: TypeKind, name_sv: StrView, f: *SlotFit)
                 sk_eprint_kind(f.slot_pointee)
         Unknown | Int | Float | Bool => sk_eprint_kind(t)
 
-# The value's type: a struct's name, a pointer's `*T`, a scalar's or `null`.
-pub fn sk_eprint_value(f: *SlotFit)
+# The value's type: a struct's or an enum's name, a pointer's `*T`, a scalar's
+# or `null`.
+pub fn sk_eprint_value(sm: @&Sema, f: *SlotFit)
+    if f.value_class == ValueClass.Enum
+        let shown: String = type_source_name(sm.pctx, sm.module, f.name)
+        eprint_string(@shown)
+        return
     if f.value_class == ValueClass.Ptr
         var d: i32 = 0
         if f.value_ref == TypeKind.Ref or f.value_ref == TypeKind.MutRef
@@ -950,7 +964,7 @@ fn cc_num_error(sm: @&Sema, a: *Expr, argno: i32, p: *Param, fit: *SlotFit)
     eprints("'): expected ")
     sk_eprint_slot(p.param_type, p.param_type_name, fit)
     eprints(", got ")
-    sk_eprint_value(fit)
+    sk_eprint_value(sm, fit)
     eprint_char('\n')
 
 # Argument `value` of `arg`, against its param.
@@ -1830,7 +1844,7 @@ fn ca_scalar_ptr(sm: @&Sema, call: *Expr, fname_sv: StrView, argno: i32, arg: *E
     eprints(if p.param_type == TypeKind.MutRef then "` is declared `@&" else "` is declared `@")
     eprint_bytes(want)
     eprints("` but its argument is a `")
-    sk_eprint_value(@got)
+    sk_eprint_value(sm, @got)
     eprints("`\n")
 
 # A reference to a fn of another signature where an `@fn(..)` goes

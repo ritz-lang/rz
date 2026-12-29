@@ -14,8 +14,9 @@ words):
     int / float /   a struct
       bool
     int             a float, `null`; a pointer, unless the int is i64 / u64
-    pointer         a struct (other than its own pointee: ref_check's); a
-                    float; an int narrower than i64 / u64
+    pointer         a struct (other than its own pointee: ref_check's) or an
+                    enum; a float; an int narrower than i64 / u64
+    float           an enum
 
 Each row is the #4631 survey's, or a ritz0-only test's (named), on all three
 compilers.  The words are ritz0's where they are already Ritz-level; where
@@ -62,6 +63,22 @@ fn mk() -> P
 
 fn fl() -> f64
     1.5
+
+enum Color
+    Red
+    Green
+
+fn find(p: *P) -> Option<*P>
+    Some(p)
+
+fn hold(p: *P) -> i64
+    0
+
+fn col() -> Color
+    Color.Red
+
+struct Q
+    p: *P
 
 """
 
@@ -140,6 +157,41 @@ REFUSED = {
 }
 
 
+# An enum value (an Option, a user enum) into a pointer or float slot: ritz1
+# emitted IR clang refused.  ritz0 spells the Option `Option$ptr_P` in a store,
+# a field and an argument; only the head is held there.  One test per compiler
+# walks the table, so the rows cost no suite cases (test_budget.toml).
+ENUM_REFUSED = {
+    "let_option_into_ptr": ("fn f(p: *P) -> i32\n    »let q: *P = find(p)\n    0\n" + MAIN,
+                            "cannot initialize *P with Option<*P>"),
+    "let_option_local_into_ptr": ("fn f(p: *P) -> i32\n    let o = find(p)\n    »let q: *P = o\n    0\n" + MAIN,
+                                  "cannot initialize *P with Option<*P>"),
+    "let_option_param_into_ptr": ("fn f(o: Option<*P>) -> i32\n    »let q: *P = o\n    0\n" + MAIN,
+                                  "cannot initialize *P with Option<*P>"),
+    "let_enum_into_ptr": ("fn f() -> i32\n    »let q: *u8 = col()\n    0\n" + MAIN,
+                          "cannot initialize *u8 with Color"),
+    "assign_option_into_ptr": ("fn f(p: *P) -> i32\n    var q: *P = p\n    »q = find(p)\n    0\n" + MAIN,
+                               "cannot assign to `q`: cannot store "),
+    "return_option_into_ptr": ("fn f(p: *P) -> *P\n    »return find(p)\n" + MAIN,
+                               "return type Option<*P> doesn't match expected *P"),
+    "tail_option_into_ptr": ("fn f(p: *P) -> *P\n    »find(p)\n" + MAIN,
+                             "block expression has type Option<*P>, expected *P"),
+    "arg_option_into_ptr": ("fn f(p: *P) -> i64\n    hold(»find(p))\n" + MAIN,
+                            "argument 1 of `hold` has the wrong type: parameter `p` is declared `*P` "
+                            "but its argument is a `"),
+    "field_option_into_ptr": ("fn f(p: *P) -> i32\n    let q = Q { p: »find(p) }\n    0\n" + MAIN,
+                              "field `p` of `Q` is `*P`, not `"),
+    "let_option_into_float": ("fn f(p: *P) -> i32\n    »let x: f64 = find(p)\n    0\n" + MAIN,
+                              "`x` is declared `f64` but its initialiser has type `"),
+    # An int slot's enum is enum_as_int's, said once; a built-in Option is an
+    # enum with no `import ritzlib.option`.
+    "let_option_into_int": ("fn f(p: *P) -> i32\n    »let n: i64 = find(p)\n    0\n" + MAIN,
+                            "expected i64, found enum 'Option<*P>'; convert with `as`"),
+    "let_option_param_into_int": ("fn f(o: Option<i64>) -> i32\n    »let n: i64 = o\n    0\n" + MAIN,
+                                  "expected i64, found enum 'Option<i64>'; convert with `as`"),
+}
+
+
 def _where(program):
     """(line, col) of the `»` in HEAD + `program`, and the program without it."""
     text = HEAD + program
@@ -147,11 +199,8 @@ def _where(program):
     return (before.count("\n") + 1, len(before) - before.rfind("\n")), text.replace("»", "", 1)
 
 
-@pytest.mark.integration
-@pytest.mark.parametrize("compiler", COMPILERS)
-@pytest.mark.parametrize("name", sorted(REFUSED))
-def test_a_value_of_the_wrong_kind_is_refused(compile_with, name, compiler):
-    marked, message = REFUSED[name]
+def _refusal(compile_with, compiler, name, marked, message):
+    """Why `compiler` did not refuse row `name` once, at its `»`, in `message`; None if it did."""
     (line, col), program = _where(marked)
     where = f"{line}:{col}"
     batch = getattr(compile_with, "batch_compile", None)
@@ -161,10 +210,32 @@ def test_a_value_of_the_wrong_kind_is_refused(compile_with, name, compiler):
     else:
         comp, ll, _ = compile_with(compiler, name, program)
         out = comp.stdout + comp.stderr
-        assert comp.returncode != 0, f"{compiler} took {name}:\n{out[-1000:]}"
-        assert not ll.exists(), f"{compiler} wrote {ll.name} for {name}"
-    assert f"main.ritz:{where}: " in out and message in out, f"{name}: wanted {where}: {message}\n{out[-1500:]}"
-    assert out.count(f"main.ritz:{where}: ") == 1, f"{name}: refused more than once\n{out[-1500:]}"
+        if comp.returncode == 0:
+            return f"{compiler} took {name}:\n{out[-1000:]}"
+        if ll.exists():
+            return f"{compiler} wrote {ll.name} for {name}"
+    if f"main.ritz:{where}: " not in out or message not in out:
+        return f"{name}: wanted {where}: {message}\n{out[-1500:]}"
+    if out.count(f"main.ritz:{where}: ") != 1:
+        return f"{name}: refused more than once\n{out[-1500:]}"
+    return None
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("name", sorted(REFUSED))
+def test_a_value_of_the_wrong_kind_is_refused(compile_with, name, compiler):
+    marked, message = REFUSED[name]
+    failure = _refusal(compile_with, compiler, name, marked, message)
+    assert failure is None, failure
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_an_enum_value_is_refused_by_a_pointer_or_float_slot(compile_with, compiler):
+    failures = [f for name, (marked, message) in sorted(ENUM_REFUSED.items())
+                if (f := _refusal(compile_with, compiler, name, marked, message)) is not None]
+    assert not failures, "\n\n".join(failures)
 
 
 # Controls: each is a slot the rule must leave alone.
@@ -175,6 +246,10 @@ ACCEPTED = {
     "null_into_ptr": "fn main() -> i32\n    var p: *u8 = null\n    p = null\n    0\n",
     "string_lit_into_span": 'fn g() -> Span<u8>\n    "ab"\n' + MAIN,
     "struct_field_of_its_own": "fn main() -> i32\n    let h = H { f: 7, g: true }\n    h.f as i32\n",
+    "option_into_option": "fn keep(p: *P) -> i32\n    let o: Option<*P> = find(p)\n    0\n" + MAIN,
+    "option_payload_into_ptr": ("fn unwrap_to(p: *P) -> *P\n    match find(p)\n        Some(q) => return q\n"
+                                "        None => return p\n" + MAIN),
+    "enum_into_enum": "fn main() -> i32\n    var c: Color = col()\n    c = Color.Green\n    0\n",
 }
 
 
