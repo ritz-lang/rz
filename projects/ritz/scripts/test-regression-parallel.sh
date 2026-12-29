@@ -163,20 +163,35 @@ check "the summary counts it" has "$SCRATCH/s1_par.summary" "1 failed"
 
 # ---------------------------------------------------------------------------
 echo "2. the pool runs in parallel"
+# Proven by overlap, not wall time: a loaded host stretches any wall-clock
+# bound, but only a pool of 8 can have all 8 examples running at once.  Each
+# example drops its mark and waits for all 8 marks.  The wait is long, so a
+# slow host still meets it, and the first example to give up says so, so the
+# rest give up at once and a serial pool costs one wait, not eight.
 SAVED_EX="$EXAMPLES_DIR"
-EXAMPLES_DIR="$SCRATCH/slow_examples"
+SAVED_RUN_BUDGET="$RUN_BUDGET"
+EXAMPLES_DIR="$SCRATCH/barrier_examples"
+MARKS="$SCRATCH/barrier_marks"
+mkdir -p "$MARKS"
 for i in 1 2 3 4 5 6 7 8; do
-    d="$EXAMPLES_DIR/s$i"; mkdir -p "$d/src"
-    printf '[package]\nname = "s%s"\n' "$i" > "$d/ritz.toml"
-    echo 'fn main() -> i32' > "$d/src/main.ritz"
-    echo 'sleep 1; echo done' > "$d/src/prog.sh"
+    make_example "s$i" "touch '$MARKS/s$i'
+for ((k = 0; k < 600; k++)); do
+    [[ -e '$MARKS/gave-up' ]] && break
+    marks=('$MARKS'/s*)
+    (( \${#marks[@]} == 8 )) && { echo 'met all 8'; exit 0; }
+    sleep 0.1
+done
+touch '$MARKS/gave-up'
+echo 'waited alone'"
 done
 NONTERMINATING_EXAMPLES=()
-reset_build; REGRESSION_JOBS=8
-t0=$(date +%s.%N); run_stage slow run_stage1; t1=$(date +%s.%N)
-check_timing "8 one-second examples with 8 jobs take under 4 s" \
-    awk -v a="$t0" -v b="$t1" 'BEGIN { exit !((b - a) < 4) }'
-check "and all 8 pass" has "$SCRATCH/slow.summary" "8 passed, 0 failed"
+# The kill budget must outlast the 60 s wait, or a slow host fails on it.
+RUN_BUDGET=90s
+reset_build; REGRESSION_JOBS=8; run_stage barrier run_stage1
+met=$(cat "$BUILD_DIR"/stage1_s?.stdout 2>/dev/null | grep -c '^met all 8$')
+check "8 examples with 8 jobs all run at once" eq "$met" 8
+check "and all 8 pass" has "$SCRATCH/barrier.summary" "8 passed, 0 failed"
+RUN_BUDGET="$SAVED_RUN_BUDGET"
 EXAMPLES_DIR="$SAVED_EX"
 NONTERMINATING_EXAMPLES=(a07_server1 a08_server2 a09_yes)
 

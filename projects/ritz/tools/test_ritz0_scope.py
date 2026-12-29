@@ -1426,7 +1426,7 @@ def test_trace_fails_when_the_traced_command_fails(narrow, capsys):
 @needs_strace
 def test_trace_tells_the_step_it_is_traced(narrow):
     """test-regression-parallel.sh's wall-clock checks skip under the trace:
-    strace -f makes 8 parallel one-second sleeps take longer than 4 s."""
+    strace -f stretches a declared server's 1 s budget past the 5 s bound."""
     r, _ = narrow
     assert _trace_main(r, "sh", "-c", 'test "$RITZ_TRACED" = 1') == 0
 
