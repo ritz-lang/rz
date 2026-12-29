@@ -245,6 +245,8 @@ enum Mut
     ScanBeforeDrop          # a revoker scans for copies before it drops the source
     DirectRevoke            # the revoker edits every table itself, as revoke_copies did
     TrustScan               # a revoker acts on what its scan saw, not on the owner's answer
+    NoDrainGiveUp           # a drain wait keeps a request above Flush and waits on
+    DrainGiveUpOnArrival    # a drain wait gives up on a request that arrives, not on one already kept
 
 enum Verdict
     Holds
@@ -623,6 +625,90 @@ fn waiter_prog(m: Mut, asks: [Ask])
             patch(none, here())
     o_await_any("wait.pause", at(WMB + me * MB_W), MB_W)
     o_jmp("wait.pause", top)
+
+# A drain wait (sync/mbox.ritz mbox_wait_drain): an AP whose kalloc failed
+# asks the BSP for a drain, which only the BSP's safe point runs, so the ask
+# is kept like a CALL. The wait runs inside kalloc and serves flushes only.
+# It gives up, and kalloc takes its out-of-memory path, when it holds or
+# meets any request above Flush: the sender may be waiting on this CPU, and
+# then never reaches the safe point. A drain answered after the give-up is a
+# sequence moving on, which nobody needs to take (drain.late).
+const KIND_DRAIN: i64 = KIND_CALL
+
+# The scratch register a drain wait's outcome goes in: 1 drained, 2 gave up.
+const DRAIN_REG: i64 = 1
+
+# CPU `me` (the one being written) flush-waits on CPU `flush_first` (-1:
+# none), as a kfree's trim would, then drain-waits on CPU 0; then sits in its
+# safe point. Scratch r0; the flush wait's answers r1; kept requests r2, r3.
+fn drain_waiter_prog(m: Mut, flush_first: i64)
+    let me: i64 = g_cur
+    if flush_first >= 0
+        o_xadd("wait.post", 0, req(flush_first, me), imm(KIND_FLUSH))
+        let flush_top: i64 = here()
+        o_xchg("wait.answer", 0, answer(me, flush_first), imm(0))
+        let answered: i64 = o_bne("wait.answer", 0, imm(0), 0)
+        for from in 0..NCPU
+            if from != me
+                o_xchg("wait.serve", 0, req(me, from), imm(0))
+                let none: i64 = o_beq("wait.serve", 0, imm(0), 0)
+                serve_prog(m, me, from, KIND_FLUSH)
+                patch(none, here())
+        o_await_any("wait.pause", at(WMB + me * MB_W), MB_W)
+        o_jmp("wait.pause", flush_top)
+        patch(answered, here())
+    o_xadd("drain.ask", 0, req(0, me), imm(KIND_DRAIN))
+    var gave_up: [6]i64 = [-1, -1, -1, -1, -1, -1]
+    var n: i64 = 0
+    if m != Mut.NoDrainGiveUp and m != Mut.DrainGiveUpOnArrival
+        for from in 0..NCPU
+            if from != me
+                gave_up[n] = o_bne("drain.held", kept_reg(me, from), imm(0), 0)
+                n += 1
+    let top: i64 = here()
+    o_xchg("drain.answer", 0, answer(me, 0), imm(0))
+    let drained: i64 = o_bne("drain.answer", 0, imm(0), 0)
+    for from in 0..NCPU
+        if from != me
+            o_xchg("drain.serve", 0, req(me, from), imm(0))
+            let none: i64 = o_beq("drain.serve", 0, imm(0), 0)
+            let flush: i64 = o_beq("drain.serve", 0, imm(KIND_FLUSH), 0)
+            o_addi("drain.keep", kept_reg(me, from), 1)
+            if m != Mut.NoDrainGiveUp
+                gave_up[n] = o_jmp("drain.give_up", 0)
+                n += 1
+            let kept: i64 = o_jmp("drain.keep", 0)
+            patch(flush, here())
+            answer_prog(m, me, from)
+            patch(none, here())
+            patch(kept, here())
+    o_await_any("drain.pause", at(WMB + me * MB_W), MB_W)
+    o_jmp("drain.pause", top)
+    patch(drained, here())
+    o_addi("drain.done", DRAIN_REG, 1)
+    let out: i64 = o_jmp("drain.done", 0)
+    for pc in gave_up
+        if pc >= 0
+            patch(pc, here())
+    o_addi("drain.give_up", DRAIN_REG, 2)
+    patch(out, here())
+    o_xchg("drain.end", 0, at(FIN0 + me), imm(1))
+    for from in 0..NCPU
+        if from != me
+            let r: i64 = kept_reg(me, from)
+            let none: i64 = o_beq("wait.kept", r, imm(0), 0)
+            o_addi("wait.kept", r, -1)
+            answer_prog(m, me, from)
+            patch(none, here())
+    let safe: i64 = o_xchg("drain.late", 0, answer(me, 0), imm(0))
+    for from in 0..NCPU
+        if from != me
+            o_xchg("safe.serve", 0, req(me, from), imm(0))
+            let none: i64 = o_beq("safe.serve", 0, imm(0), 0)
+            answer_prog(m, me, from)
+            patch(none, here())
+    o_await_any("safe.pause", at(WMB + me * MB_W), MB_W)
+    o_jmp("safe.pause", safe)
 
 # An edit chasing its process across moves (sync/mbox.ritz EditChase,
 # mbox_settle_chases). The reply: served, or MOVED (the process left first).
@@ -1456,6 +1542,32 @@ fn case_levels(m: Mut, mix: Mix) -> Run
             waiter_prog(m, [Ask { cpu: 0, kind: KIND_CALL }])
     check()
 
+# What the BSP does while CPU 1 drain-waits on it.
+enum Bsp
+    Free            # serves requests at its safe point: the drain runs
+    EditWait        # waits on CPU 1 for an edit (UNMAP, CAP_INSERT, CAP_REVOKE)
+    CallWait        # waits on CPU 1 for a CALL
+    EditKeptBefore  # waits on CPU 1 for an edit, which CPU 1's flush wait on CPU 2 may keep first
+
+fn case_drain(m: Mut, bsp: Bsp) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, RUNNING)
+    g_wait_rule = true
+    on_cpu(0)
+    match bsp
+        Bsp.Free => waiter_prog(m, [])
+        Bsp.EditWait => waiter_prog(m, [Ask { cpu: 1, kind: KIND_OWNER }])
+        Bsp.CallWait => waiter_prog(m, [Ask { cpu: 1, kind: KIND_CALL }])
+        Bsp.EditKeptBefore => waiter_prog(m, [Ask { cpu: 1, kind: KIND_OWNER }])
+    on_cpu(1)
+    if bsp == Bsp.EditKeptBefore
+        drain_waiter_prog(m, 2)
+        on_cpu(2)
+        waiter_prog(m, [])
+    else
+        drain_waiter_prog(m, -1)
+    check()
+
 # An edit whose process CPUs 1 and 2 move between them without end: the
 # sender's posts stay within CHASE_POSTS, so the chase ends.
 fn case_chase(m: Mut) -> Run
@@ -1644,6 +1756,27 @@ fn test_revoke_leaves_no_copy_inserted_by_its_sources_owner() -> i32
 [[test]]
 fn test_revoke_overlapping_trees_drop_each_entry_once() -> i32
     assert holds(case_revoke_overlap(Mut.Clean))
+    0
+
+[[test]]
+fn test_drain_wait_finishes_against_any_bsp_wait() -> i32
+    assert holds(case_drain(Mut.Clean, Bsp.Free)), "the BSP free: the drain runs"
+    assert holds(case_drain(Mut.Clean, Bsp.EditWait)), "the BSP in an edit wait on it"
+    assert holds(case_drain(Mut.Clean, Bsp.CallWait)), "the BSP in its CALL wait on it"
+    assert holds(case_drain(Mut.Clean, Bsp.EditKeptBefore)), "the BSP's edit kept before the drain wait"
+    0
+
+[[test]]
+fn test_mut_drain_wait_without_give_up_deadlocks() -> i32
+    assert red(case_drain(Mut.NoDrainGiveUp, Bsp.EditWait), Verdict.Stuck), "an edit wait"
+    assert red(case_drain(Mut.NoDrainGiveUp, Bsp.CallWait), Verdict.Stuck), "a CALL wait"
+    assert holds(case_drain(Mut.NoDrainGiveUp, Bsp.Free)), "only a BSP waiting on it deadlocks"
+    0
+
+[[test]]
+fn test_mut_drain_wait_blind_to_a_kept_edit_deadlocks() -> i32
+    assert red(case_drain(Mut.DrainGiveUpOnArrival, Bsp.EditKeptBefore), Verdict.Stuck)
+    assert holds(case_drain(Mut.DrainGiveUpOnArrival, Bsp.EditWait)), "an edit arriving is still caught"
     0
 
 [[test]]
