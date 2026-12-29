@@ -112,13 +112,22 @@ def test_errno_matches_ritzlib_constants():
         assert -declared[variant] == lib[name], f"Errno.{variant} = {declared[variant]}, ritzlib {name} = {lib[name]}"
 
 
+# Every compiler, one table row each: the suite's case budget
+# (test_budget.toml) counts a parametrized compiler as three cases.
+def _each_compiler(tmp_path, check):
+    for compiler in COMPILERS:
+        work = tmp_path / compiler
+        work.mkdir()
+        check(compiler, work)
+
+
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_errno_discriminants(compiler, tmp_path):
+def test_errno_discriminants(tmp_path):
     cases = [(f"Errno.{k} as i64", -v) for k, v in LINUX.items()]
     # The i32 view (vfs, knamespace and uptr return i32) is the same number.
     cases += [("Errno.Fault as i32", -14), ("Errno.NoSys as i32", -38)]
-    _check(compiler, tmp_path, "import ritzlib.option\nimport syscall.errno\n", cases, ["syscall.errno"])
+    _each_compiler(tmp_path, lambda compiler, work: _check(
+        compiler, work, "import ritzlib.option\nimport syscall.errno\n", cases, ["syscall.errno"]))
 
 
 def test_kernel_contract_lists_the_enum():
@@ -182,7 +191,8 @@ pub fn cpu_kick(cpu: i32)
 # The modules a channel program links: the channel, what it allocates from,
 # and the wait set its sends wake.
 CHANNEL_MODULES = ["syscall.errno", "ipc.channel", "ipc.message", "mm.heap", "mm.heap_use", "mm.heap_arena",
-                   "mm.vrange", "mm.pmm", "sync.spin", "sync.count",
+                   "mm.heap_large", "mm.heap_layout", "mm.heap_pages", "mm.heap_return", "mm.heap_runs",
+                   "mm.slab", "mm.slab_heap", "mm.vrange", "mm.pmm", "sync.spin", "sync.count",
                    "mm.vmm", "proc.job", "ritzlib.cpu", "proc.waitset", "proc.table", "proc.runclock", "arch.x86_64.tsc_calc", *SERIAL]
 
 CHANNEL_PRELUDE = """\
@@ -261,13 +271,13 @@ def test_endpoint_state_is_what_a_wait_reads(compiler, tmp_path):
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("compiler", COMPILERS)
-def test_unknown_syscall_is_errno_nosys(compiler, tmp_path):
+def test_unknown_syscall_is_errno_nosys(tmp_path):
     cases = [("syscall_dispatch(5, 0, 0, 0, 0)", "Errno.NoSys as i64"),
              ("syscall_dispatch(0xFFFFFFFFFFFFFFFF, 0, 0, 0, 0)", "-38")]
     header = "import ritzlib.option\nimport syscall.errno\nimport syscall.numbers\nimport syscall.dispatch\n"
-    _check(compiler, tmp_path, header, cases, ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table", "proc.job", "proc.runclock",
-                                                "arch.x86_64.tsc_calc"])
+    modules = ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table", "proc.job", "proc.runclock",
+               "arch.x86_64.tsc_calc"]
+    _each_compiler(tmp_path, lambda compiler, work: _check(compiler, work, header, cases, modules))
 
 
 # --- the ELF loader has its own error type ------------------------------------------

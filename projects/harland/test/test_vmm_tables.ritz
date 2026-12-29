@@ -1,0 +1,96 @@
+# Harland - the page-table levels a mapping would build (mm/vmm.ritz
+# vmm_tables_missing): the heap counts a band's tables by asking before
+# each map, under the lock that serializes table building, whatever order
+# its CPUs map in.
+#
+# RAM is g_ram, reached through vmm_set_physmap_offset, and the walk PML4 is
+# a table in it. Every leaf here is kernel-only.
+
+import mm.pmm {
+    PAGE_SIZE, pmm_init, pmm_irqsave, pmm_mark_region_free, pmm_alloc_page, pmm_get_free_pages,
+    pmm_fail_allocs_off
+}
+import mm.vmm {
+    PTE_WRITABLE, PTE_NO_EXECUTE, vmm_set_physmap_offset, vmm_set_walk_pml4, vmm_map_page,
+    vmm_tables_missing
+}
+
+# The kernel's is arch/x86_64/percpu.ritz cpu_index.
+pub fn cpu_index() -> i32
+    0
+
+# 64 frames of RAM; frame 0 is never handed out.
+const PAGES: u64 = 64
+var g_bm: [16]u8
+const RAM_BYTES: i64 = 266240   # (PAGES + 1) * PAGE_SIZE: room to align
+var g_ram: [266240]u8
+const KERNEL_VA: u64 = 0xFFFF_8800_0000_0000
+const FLAGS: u64 = PTE_WRITABLE | PTE_NO_EXECUTE
+# The spans one page table, one page directory and one PDPT map.
+const PT_SPAN: u64 = 0x20_0000
+const PD_SPAN: u64 = 0x4000_0000
+const PDPT_SPAN: u64 = 0x80_0000_0000
+
+# Fresh RAM and a fresh walk PML4 in it, nothing mapped.
+[[test_helper]]
+fn fresh()
+    pmm_irqsave(false)
+    pmm_fail_allocs_off()
+    let base: u64 = ((@g_ram[0] as u64) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1)
+    for i in 0..RAM_BYTES
+        g_ram[i] = 0
+    vmm_set_physmap_offset(base)
+    pmm_init(@g_bm[0], PAGES)
+    pmm_mark_region_free(0, PAGES * PAGE_SIZE)
+    vmm_set_walk_pml4(pmm_alloc_page())
+
+# Map a fresh frame at `va`: the tables the map built, from the PMM's count.
+[[test_helper]]
+fn map_counting_tables(va: u64) -> i64
+    let frame: u64 = pmm_alloc_page()
+    assert frame != 0, "a frame to map"
+    let before: u64 = pmm_get_free_pages()
+    assert vmm_map_page(va, frame, FLAGS) == 0, "the map succeeds"
+    (before - pmm_get_free_pages()) as i64
+
+[[test]]
+fn test_nothing_mapped_misses_pdpt_pd_and_pt() -> i32
+    fresh()
+    assert vmm_tables_missing(KERNEL_VA) == 3, "an empty PML4 slot needs three tables"
+    0
+
+[[test]]
+fn test_the_count_is_what_the_map_builds() -> i32
+    fresh()
+    let spans: []u64 = [0, PAGE_SIZE, PT_SPAN, PT_SPAN + PAGE_SIZE, PD_SPAN, PDPT_SPAN]
+    for off in spans
+        let va: u64 = KERNEL_VA + off
+        let missing: i64 = vmm_tables_missing(va)
+        assert map_counting_tables(va) == missing, "the map builds exactly the levels missing"
+        assert vmm_tables_missing(va) == 0, "none missing once mapped"
+    0
+
+[[test]]
+fn test_each_level_counts_alone() -> i32
+    fresh()
+    assert map_counting_tables(KERNEL_VA) == 3, "the first map builds three"
+    assert vmm_tables_missing(KERNEL_VA + PAGE_SIZE) == 0, "the same page table"
+    assert vmm_tables_missing(KERNEL_VA + PT_SPAN) == 1, "a new page table only"
+    assert vmm_tables_missing(KERNEL_VA + PD_SPAN) == 2, "a new directory and table"
+    assert vmm_tables_missing(KERNEL_VA + PDPT_SPAN) == 3, "a new PDPT, directory and table"
+    0
+
+[[test]]
+fn test_mapping_out_of_order_still_counts_every_table() -> i32
+    fresh()
+    # Two blocks mapped interleaved, the higher first: a high-water mark
+    # would miss the lower block's new table.
+    var built: i64 = 0
+    var expected: i64 = 0
+    let order: []u64 = [3 * PT_SPAN, PT_SPAN, 3 * PT_SPAN + PAGE_SIZE, PT_SPAN + PAGE_SIZE]
+    for off in order
+        expected += vmm_tables_missing(KERNEL_VA + off)
+        built += map_counting_tables(KERNEL_VA + off)
+    assert built == expected, "asked before each map, the sum is every table built"
+    assert built == 4, "PDPT, directory and two page tables"
+    0

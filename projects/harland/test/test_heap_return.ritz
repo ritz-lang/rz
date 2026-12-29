@@ -1,0 +1,216 @@
+# The heap's drain sequence (kernel/src/mm/heap_return.ritz), modelled
+# across CPUs: APs queue pages, take a ticket and ask; the BSP runs each
+# posted request as a drain capped at CAP pages. Each step is one CPU's
+# action, so a test interleaves them as the machine could. A waiter must be
+# covered only by a drain that began after its pages were queued and
+# returned all it found, and at most one request is ever asked.
+
+import mm.heap_return { ReturnSeq, Ask }
+
+const CAP: u64 = 4
+
+# The machine: the queue, the posts in the BSP's ring, and what came back.
+struct Machine
+    seq: ReturnSeq
+    queued: u64                 # pages waiting for a drain
+    returned: u64               # pages a drain gave back
+    posts: u64                  # requests posted and not yet run
+    posted_ever: u64
+    most_posts: u64             # the most ever in the ring at once
+
+fn machine() -> Machine
+    Machine { seq: ReturnSeq.new(), queued: 0, returned: 0, posts: 0, posted_ever: 0, most_posts: 0 }
+
+# An AP frees `pages` and asks for them back: its ticket.
+fn ap_free_and_ask(m: @&Machine, pages: u64) -> u64
+    m.queued += pages
+    let ask: Ask = m.seq.enqueued()
+    if ask.post
+        post(m)
+    ask.ticket
+
+fn post(m: @&Machine)
+    m.posts += 1
+    m.posted_ever += 1
+    if m.posts > m.most_posts
+        m.most_posts = m.posts
+
+# The BSP takes one posted request and begins its drain: the drain's number
+# and the pages it found.
+fn bsp_begin(m: @&Machine) -> DrainRun
+    m.posts -= 1
+    let n: u64 = m.seq.begin()
+    DrainRun { n: n, found: m.queued }
+
+struct DrainRun
+    n: u64
+    found: u64                  # pages queued when the drain began
+
+# The BSP returns what its drain found, up to CAP, and ends it; a drain
+# left with pages asks again.
+fn bsp_finish(m: @&Machine, run: DrainRun)
+    let take: u64 = if run.found < CAP then run.found else CAP
+    m.queued -= take
+    m.returned += take
+    let emptied: bool = take == run.found
+    m.seq.end(run.n, emptied)
+    if not emptied and m.seq.ask()
+        post(m)
+
+# Run requests until none is posted: how many drains ran.
+fn bsp_run_all(m: @&Machine) -> u64
+    var drains: u64 = 0
+    while m.posts > 0
+        let run: DrainRun = bsp_begin(m)
+        bsp_finish(m, run)
+        drains += 1
+    drains
+
+[[test]]
+fn test_two_waiting_aps_share_one_request() -> i32
+    var m = machine()
+    let t1: u64 = ap_free_and_ask(@&m, 2)
+    let t2: u64 = ap_free_and_ask(@&m, 1)
+    assert m.posts == 1, "the second AP found the request asked and posted nothing"
+    assert not m.seq.covers(t1) and not m.seq.covers(t2), "nothing drained yet"
+    assert bsp_run_all(@&m) == 1, "one drain"
+    assert m.seq.covers(t1), "the first AP's pages are back"
+    assert m.seq.covers(t2), "and the second's, with no reply sent to either"
+    assert m.returned == 3, "every page"
+    0
+
+[[test]]
+fn test_a_drain_begun_before_the_request_does_not_cover_it() -> i32
+    var m = machine()
+    ap_free_and_ask(@&m, 1)
+    let early: DrainRun = bsp_begin(@&m)
+    # Between the drain's begin and its end, a second AP frees and asks.
+    let t2: u64 = ap_free_and_ask(@&m, 3)
+    assert m.posts == 1, "begin let it ask again"
+    bsp_finish(@&m, early)
+    assert not m.seq.covers(t2), "the drain began before its pages were queued"
+    assert m.queued == 3, "and did not return them"
+    assert bsp_run_all(@&m) == 1, "its own request runs the next drain"
+    assert m.seq.covers(t2), "which covers it"
+    assert m.queued == 0, "every page back"
+    0
+
+[[test]]
+fn test_a_capped_drain_asks_again_until_one_empties() -> i32
+    var m = machine()
+    let t1: u64 = ap_free_and_ask(@&m, 6)
+    let t2: u64 = ap_free_and_ask(@&m, 4)
+    let first: DrainRun = bsp_begin(@&m)
+    bsp_finish(@&m, first)
+    assert m.returned == CAP, "the first drain stops at its cap"
+    assert not m.seq.covers(t1) and not m.seq.covers(t2), "it emptied nothing"
+    assert m.posts == 1, "and asked again"
+    assert bsp_run_all(@&m) == 2, "two more drains: 4, then the last 2"
+    assert m.seq.covers(t1) and m.seq.covers(t2), "both waiters are covered"
+    assert m.returned == 10, "every page"
+    assert m.most_posts == 1, "never more than one request in the ring"
+    0
+
+[[test]]
+fn test_the_request_stays_asked_until_its_drain_runs() -> i32
+    var seq = ReturnSeq.new()
+    assert seq.ask(), "the first asker posts"
+    # The BSP's wait meets the request and keeps it: nothing runs it yet.
+    assert not seq.ask(), "a second AP must not post beside the kept one"
+    assert not seq.ask(), "nor a third"
+    let n: u64 = seq.begin()
+    assert n == 1, "drains are numbered from 1"
+    assert seq.ask(), "once the drain runs, the next request can be asked"
+    0
+
+[[test]]
+fn test_enqueued_asks_once_and_the_next_drain_covers_its_ticket() -> i32
+    var seq = ReturnSeq.new()
+    let first: Ask = seq.enqueued()
+    let second: Ask = seq.enqueued()
+    assert first.post, "the first waiter posts the request"
+    assert not second.post, "the second finds it asked"
+    # The posted request runs: the drain it begins covers both tickets.
+    let n: u64 = seq.begin()
+    seq.end(n, true)
+    assert seq.covers(first.ticket), "the drain began after the first ticket"
+    assert seq.covers(second.ticket), "and after the second"
+    0
+
+[[test]]
+fn test_an_unasked_drain_covers_without_clearing_a_posted_request() -> i32
+    var seq = ReturnSeq.new()
+    let ap: Ask = seq.enqueued()
+    assert ap.post, "an AP posts the request"
+    # The BSP drains for its own reasons while the AP's request is in its ring.
+    let n: u64 = seq.begin_unasked()
+    seq.end(n, true)
+    assert seq.covers(ap.ticket), "the BSP's own drain covers the AP"
+    assert not seq.ask(), "the AP's request is still posted: no second one beside it"
+    assert seq.begin() == n + 1, "running the posted request numbers the next drain"
+    assert seq.ask(), "and only then may one be asked"
+    0
+
+[[test]]
+fn test_covers_needs_a_drain_numbered_past_the_ticket() -> i32
+    var seq = ReturnSeq.new()
+    let t0: u64 = seq.ticket()
+    let one: u64 = seq.begin()
+    let t1: u64 = seq.ticket()
+    seq.end(one, true)
+    assert seq.covers(t0), "drain 1 began after ticket 0"
+    assert not seq.covers(t1), "ticket 1 was taken once drain 1 had begun"
+    let two: u64 = seq.begin()
+    seq.end(two, false)
+    assert not seq.covers(t1), "drain 2 stopped at its cap"
+    let three: u64 = seq.begin()
+    seq.end(three, true)
+    assert seq.covers(t1), "drain 3 emptied"
+    0
+
+# ----------------------------------------------------------------------------
+# One drain at a time on the BSP: an interrupt handler's kalloc that runs out
+# of memory while a drain is between its lock holds must not drain again
+# inside it.
+# ----------------------------------------------------------------------------
+
+var g_seq: ReturnSeq
+var g_drains: i64 = 0
+var g_nested_answer: bool = true
+var g_nested_entered: bool = true
+
+# A drain whose middle is interrupted by a kalloc that runs out: it asks for
+# a drain covering the current ticket and tries to begin one of its own.
+fn drain_interrupted()
+    if not g_seq.enter()
+        return
+    g_drains += 1
+    let n: u64 = g_seq.begin_unasked()
+    g_nested_answer = g_seq.drain_until(g_seq.ticket(), drain_interrupted)
+    g_nested_entered = g_seq.enter()
+    g_seq.end(n, true)
+    g_seq.leave()
+
+[[test]]
+fn test_a_drain_inside_a_drain_is_refused_at_once() -> i32
+    g_seq = ReturnSeq.new()
+    g_drains = 0
+    let ticket: u64 = g_seq.ticket()
+    assert g_seq.drain_until(ticket, drain_interrupted), "the outer wait is covered"
+    assert not g_nested_answer, "the nested wait refuses instead of spinning"
+    assert not g_nested_entered, "a nested drain may not begin"
+    assert g_drains == 1, "only the outer drain ran"
+    assert not g_seq.is_draining(), "and it is over"
+    0
+
+[[test]]
+fn test_a_drain_may_begin_again_once_the_last_has_left() -> i32
+    var seq = ReturnSeq.new()
+    assert not seq.is_draining(), "none yet"
+    assert seq.enter(), "the first drain begins"
+    assert seq.is_draining(), "and is running"
+    assert not seq.enter(), "a second is refused while it runs"
+    seq.leave()
+    assert seq.enter(), "the next one begins once it has left"
+    seq.leave()
+    0

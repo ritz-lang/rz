@@ -1,0 +1,83 @@
+# heap_layout: the kernel heap's window and the three bands it is split into
+# (docs/SMP_SCALE.md §4.1).
+#
+# The heap owns PML4[258], 512 GiB, as much as the physmap reaches: RAM
+# bounds the heap, never its window. From the bottom:
+#
+#   * slabs (mm/slab_heap.ritz): one sub-window for each CPU index, 2 GiB
+#     each. A sub-window is whole page directories, so CPUs that commit
+#     slabs at once never write the same page table or page directory.
+#   * the arena (mm/heap_arena.ritz): first fit for requests past the
+#     largest slab object and under HEAP_LARGE_MIN.
+#   * large blocks: pages of their own, from HEAP_LARGE_BASE.
+#
+# The slot's last page directory, past HEAP_END, is the VMM self-test's: it
+# maps there after the APs start, without the heap's lock, so it must share
+# no table with a band.
+
+import ritzlib.option { Option }
+import mm.slab { SLAB_MAX_OBJECT }
+import mm.slab_heap { SlabWindow, SlabAllocError, SLAB_MAX_CPUS }
+
+pub const KERNEL_VIRT_BASE: u64 = 0xFFFFFFFF80000000
+pub const HEAP_START: u64 = 0xFFFF810000000000
+pub const HEAP_MAX_SIZE: u64 = 0x7FC0000000         # 511 GiB
+pub const HEAP_END: u64 = HEAP_START + HEAP_MAX_SIZE
+
+# One CPU's slab sub-window: two page directories.
+pub const HEAP_CPU_SPAN: u64 = 0x80000000           # 2 GiB
+pub const HEAP_SLAB_BASE: u64 = HEAP_START
+pub const HEAP_SLAB_END: u64 = HEAP_SLAB_BASE + 0x2000000000    # 64 CPUs * HEAP_CPU_SPAN
+pub const HEAP_ARENA_BASE: u64 = HEAP_SLAB_END
+pub const HEAP_LARGE_BASE: u64 = HEAP_START + 0x4000000000      # 256 GiB in
+# The smallest request that gets pages of its own: a smaller one shares
+# arena pages, which go back only when a trim finds them free. Above a
+# Goliath record's buffer (128 KiB and its headers): one is taken and freed
+# for every record read or written, and a large block costs a page mapped
+# and unmapped for each 4 KiB and a TLB shootdown each time.
+pub const HEAP_LARGE_MIN: u64 = 0x100000            # 1 MiB
+
+# Where a block lives.
+pub enum HeapBand
+    Slab
+    Arena
+    Large
+
+# Where a small request goes when the slabs refuse it.
+pub enum SlabFallback
+    Arena                       # the arena serves it; kfree finds it there by address
+    OutOfMemory                 # no frames: the arena would find none either
+
+# The slab heap's window: every CPU index's sub-window.
+pub fn heap_slab_window() -> SlabWindow
+    SlabWindow { base: HEAP_SLAB_BASE, cpus: SLAB_MAX_CPUS, span: HEAP_CPU_SPAN }
+
+# The band a request of `size` bytes goes to; None for 0, or for more than
+# the large band holds.
+pub fn heap_band(size: u64) -> Option<HeapBand>
+    if size == 0 or size > HEAP_END - HEAP_LARGE_BASE
+        return None
+    if size <= SLAB_MAX_OBJECT
+        return Some(HeapBand.Slab)
+    if size < HEAP_LARGE_MIN
+        return Some(HeapBand.Arena)
+    Some(HeapBand.Large)
+
+# Where a small request the slabs refused with `e` goes. A CPU's full
+# sub-window costs it the arena's shared lock, not the request.
+pub fn heap_slab_fallback(e: SlabAllocError) -> SlabFallback
+    match e
+        SlabAllocError.WindowFull => SlabFallback.Arena
+        SlabAllocError.NoSuchCpu => SlabFallback.Arena
+        SlabAllocError.TooBig => SlabFallback.Arena
+        SlabAllocError.NoPages => SlabFallback.OutOfMemory
+
+# The band `addr` is in; None outside the heap's window.
+pub fn heap_band_at(addr: u64) -> Option<HeapBand>
+    if not (HEAP_START <= addr < HEAP_END)
+        return None
+    if addr < HEAP_SLAB_END
+        return Some(HeapBand.Slab)
+    if addr < HEAP_LARGE_BASE
+        return Some(HeapBand.Arena)
+    Some(HeapBand.Large)

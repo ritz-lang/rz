@@ -222,12 +222,14 @@ assumptions no longer hold:
 
 ### 4.1 Per-CPU kernel heap (the keystone)
 
-Today there is one first-fit arena (`g_arena`) plus `g_large` VRanges for
-blocks of 128 KiB and up, in a 512 GiB window at PML4[258]. It is owned by
-the BSP; `heap_lend` and `heap_note_use` cover narrow AP uses.
+The kernel heap (`mm/heap.ritz`) serves every CPU from a 512 GiB window at
+PML4[258], split into three bands (`mm/heap_layout.ritz`): a 2 GiB slab
+sub-window for each CPU index, a first-fit arena (`g_arena`), and large
+blocks of 1 MiB and up (`g_large`). Freed pages go back at the BSP's drain
+(`mm/heap_return.ritz`).
 
-The replacement is **not** a fixed carve-out of RAM per CPU. Memory stays
-global and elastic, and only the fast path is per CPU:
+It is **not** a fixed carve-out of RAM per CPU. Memory stays global and
+elastic, and only the fast path is per CPU:
 
 - **Pages:** the physical memory manager already keeps per-CPU frame
   caches (SMP_USER.md "Per-CPU frame caches") and stays the one source of

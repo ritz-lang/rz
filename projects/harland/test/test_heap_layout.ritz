@@ -1,0 +1,113 @@
+# The kernel heap's window, split into its three bands
+# (kernel/src/mm/heap_layout.ritz): per-CPU slabs, the arena, large
+# blocks. Each band is inside the heap's PML4 slot and apart from the
+# others; each CPU's slab sub-window has page directories of its own, so
+# CPUs committing slabs at once never share a page table; a request goes to
+# its band by size and a free by address.
+
+import ritzlib.option { Option }
+import mm.heap_layout {
+    HeapBand, SlabFallback, HEAP_START, HEAP_END, HEAP_SLAB_BASE, HEAP_SLAB_END,
+    HEAP_ARENA_BASE, HEAP_LARGE_BASE, HEAP_LARGE_MIN, HEAP_CPU_SPAN, heap_slab_window,
+    heap_band, heap_band_at, heap_slab_fallback
+}
+import mm.slab { SLAB_BYTES, SLAB_MAX_OBJECT }
+import mm.slab_heap { SlabWindow, SlabAllocError, SLAB_MAX_CPUS, SLAB_CPU_SPAN }
+
+# sync/spin.ritz, which mm/slab_heap.ritz imports, counts held locks by the
+# kernel's cpu_index; these tests take no lock.
+pub fn cpu_index() -> i32
+    0
+
+# One PML4 entry maps 512 GiB; one page directory 1 GiB.
+const PML4_SPAN: u64 = 0x8000000000
+const PD_SPAN: u64 = 0x40000000
+
+# The band `size` goes to. Fails the calling test when it has none.
+[[test_helper]]
+fn band(size: u64) -> HeapBand
+    match heap_band(size)
+        Some(b) => b
+        None =>
+            assert false, "the size has a band"
+            HeapBand.Large
+
+# The band address `addr` is in. Fails the calling test when it has none.
+[[test_helper]]
+fn band_at(addr: u64) -> HeapBand
+    match heap_band_at(addr)
+        Some(b) => b
+        None =>
+            assert false, "the address is in a band"
+            HeapBand.Large
+
+[[test]]
+fn test_heap_layout_bands_tile_the_slot_in_order() -> i32
+    assert HEAP_START % PML4_SPAN == 0, "the heap starts its PML4 slot"
+    assert HEAP_END <= HEAP_START + PML4_SPAN, "and stays inside it"
+    assert HEAP_SLAB_BASE == HEAP_START, "slabs first"
+    assert HEAP_SLAB_END == HEAP_ARENA_BASE, "the arena right after them"
+    assert HEAP_ARENA_BASE < HEAP_LARGE_BASE, "large blocks last"
+    assert HEAP_LARGE_BASE < HEAP_END, "with room"
+    0
+
+# The VMM self-test maps past HEAP_END after the APs start, without the
+# heap's lock. Ended on a page directory's boundary, the heap shares no
+# table with it: the self-test's directory, and so its table, is its own.
+[[test]]
+fn test_heap_layout_leaves_the_slot_last_page_directory_to_the_vmm_self_test() -> i32
+    assert HEAP_END % PD_SPAN == 0, "the heap ends on a page directory's boundary"
+    assert HEAP_START + PML4_SPAN - HEAP_END == PD_SPAN, "one whole directory short of the slot"
+    0
+
+[[test]]
+fn test_heap_layout_gives_every_cpu_its_own_page_directories() -> i32
+    let w: SlabWindow = heap_slab_window()
+    assert w.base == HEAP_SLAB_BASE, "the window's base"
+    assert w.cpus == SLAB_MAX_CPUS, "a sub-window for every CPU index"
+    assert w.span == HEAP_CPU_SPAN, "the sub-window's size"
+    assert w.span <= SLAB_CPU_SPAN, "what the slab heap takes"
+    assert w.span % PD_SPAN == 0, "whole page directories"
+    assert w.base % PD_SPAN == 0, "starting on one"
+    assert w.base + (w.cpus as u64) * w.span == HEAP_SLAB_END, "the sub-windows fill the band"
+    assert w.span % SLAB_BYTES == 0, "whole slabs"
+    0
+
+[[test]]
+fn test_heap_band_goes_by_size() -> i32
+    assert heap_band(0).is_none(), "nothing to give"
+    assert band(1) == HeapBand.Slab, "the smallest"
+    assert band(SLAB_MAX_OBJECT) == HeapBand.Slab, "the slabs' largest"
+    assert band(SLAB_MAX_OBJECT + 1) == HeapBand.Arena, "one past it"
+    assert band(HEAP_LARGE_MIN - 1) == HeapBand.Arena, "the arena's largest"
+    assert band(HEAP_LARGE_MIN) == HeapBand.Large, "pages of its own"
+    assert band(HEAP_END - HEAP_LARGE_BASE) == HeapBand.Large, "the whole large band"
+    assert heap_band(HEAP_END - HEAP_LARGE_BASE + 1).is_none(), "more than it can hold"
+    0
+
+[[test]]
+fn test_heap_band_at_goes_by_address() -> i32
+    assert heap_band_at(HEAP_START - 1).is_none(), "below the heap"
+    assert band_at(HEAP_SLAB_BASE) == HeapBand.Slab, "CPU 0's first slab"
+    assert band_at(HEAP_SLAB_END - 1) == HeapBand.Slab, "the last CPU's last byte"
+    assert band_at(HEAP_ARENA_BASE) == HeapBand.Arena, "the arena's first byte"
+    assert band_at(HEAP_LARGE_BASE - 1) == HeapBand.Arena, "its last"
+    assert band_at(HEAP_LARGE_BASE) == HeapBand.Large, "the large blocks' first"
+    assert band_at(HEAP_END - 1) == HeapBand.Large, "the heap's last byte"
+    assert heap_band_at(HEAP_END).is_none(), "past the heap"
+    assert heap_band_at(0).is_none(), "null"
+    0
+
+[[test]]
+fn test_a_full_slab_window_falls_back_to_the_arena_and_frees_there() -> i32
+    let arena = SlabFallback.Arena
+    assert heap_slab_fallback(SlabAllocError.WindowFull) == arena, "a full window"
+    assert heap_slab_fallback(SlabAllocError.NoSuchCpu) == arena, "a CPU with no window"
+    assert heap_slab_fallback(SlabAllocError.TooBig) == arena, "a size past the slabs"
+    let oom: SlabFallback = heap_slab_fallback(SlabAllocError.NoPages)
+    assert oom == SlabFallback.OutOfMemory, "no frames: the arena has none either"
+    # The arena's block lives in the arena's band, so kfree finds it there by
+    # address, whatever its size.
+    let slab_sized: u64 = HEAP_ARENA_BASE + SLAB_MAX_OBJECT
+    assert band_at(slab_sized) == HeapBand.Arena, "a slab-sized arena block frees to the arena"
+    0

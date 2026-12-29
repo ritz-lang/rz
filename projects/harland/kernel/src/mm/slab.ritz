@@ -47,6 +47,9 @@ const SLAB_MAGIC: u64 = 0x534C4142534C4142
 const WORD_BITS: u64 = 64
 const BIT_WORDS: i64 = 128                         # SLAB_BYTES / 16 / WORD_BITS
 const ALL_BITS: u64 = 0xFFFFFFFFFFFFFFFF
+# An ObjectDivisor's fixed point: offset * size < 2^RECIP_SHIFT for every
+# offset in a slab and every class (2^17 * 2^15), so the quotient is exact.
+const RECIP_SHIFT: u64 = 40
 
 # Which list a slab is on.
 pub enum SlabList
@@ -59,6 +62,7 @@ pub enum SlabList
 struct SlabHead
     magic: u64
     size: u64                   # the class's object size
+    divisor: ObjectDivisor      # offset / size, without a divide
     class: i64
     capacity: i64
     # The owning CPU plus one, or 0 in the depot: one atomic word, read
@@ -78,6 +82,12 @@ struct SlabHead
 pub enum ObjectError
     NotAnObject                 # not the start of an object
     NotLive                     # never handed out, or already freed
+
+# Division of an offset within a slab by an object size, as a multiply and
+# a shift: the free path's index needs one, and a divide by a value known
+# only at run time is the slowest instruction on it.
+pub struct ObjectDivisor
+    reciprocal: u64             # 2^RECIP_SHIFT / size, rounded up
 
 # A slab, by its address. A copy type: the memory is the heap's.
 pub struct Slab
@@ -116,6 +126,12 @@ pub fn slab_class_size(size: u64) -> Option<u64>
     let k: i64 = slab_class_of(size)?
     Some(CLASS_SIZES[k])
 
+# The object size of class `k`; None for no such class.
+pub fn slab_class_bytes(k: i64) -> Option<u64>
+    if not (0 <= k < SLAB_CLASSES)
+        return None
+    Some(CLASS_SIZES[k])
+
 # How many objects of `size`'s class one slab holds; None past
 # SLAB_MAX_OBJECT.
 pub fn slab_capacity(size: u64) -> Option<i64>
@@ -127,6 +143,15 @@ fn bit_of(index: i64) -> u64
 
 fn word_of(index: i64) -> i64
     index / (WORD_BITS as i64)
+
+impl ObjectDivisor
+    # The divisor for objects of `size` bytes, a class's size.
+    pub fn of(size: u64) -> ObjectDivisor
+        ObjectDivisor { reciprocal: (1 << RECIP_SHIFT) / size + 1 }
+
+    # `offset / size` for an offset below SLAB_BYTES.
+    pub fn quotient(self: ObjectDivisor, offset: u64) -> u64
+        (offset * self.reciprocal) >> RECIP_SHIFT
 
 # ============================================================================
 # A slab
@@ -146,6 +171,7 @@ impl Slab
         let h: *SlabHead = self.head()
         h.magic = SLAB_MAGIC
         h.size = CLASS_SIZES[class]
+        h.divisor = ObjectDivisor.of(CLASS_SIZES[class])
         h.class = class
         h.capacity = capacity_of(class)
         h.holder = cpu + 1
@@ -214,14 +240,19 @@ impl Slab
 
     # The index of the object starting at `addr`.
     pub fn index_of(self: Slab, addr: u64) -> Result<i64, ObjectError>
-        let first: u64 = self.object_at(0)
-        let size: u64 = self.head().size
-        if addr < first or (addr - first) % size != 0
+        let h: *SlabHead = self.head()
+        let first: u64 = self.at + objects_start()
+        if not (first <= addr < self.at + SLAB_BYTES)
             return Err(ObjectError.NotAnObject)
-        let index: i64 = ((addr - first) / size) as i64
-        if index >= self.head().capacity
+        let offset: u64 = addr - first
+        let q: u64 = h.divisor.quotient(offset)
+        if q * h.size != offset or q >= h.capacity as u64
             return Err(ObjectError.NotAnObject)
-        Ok(index)
+        Ok(q as i64)
+
+    # The index of `obj`, one of the slab's objects.
+    fn index_at(self: Slab, obj: u64) -> i64
+        self.head().divisor.quotient(obj - self.at - objects_start()) as i64
 
     # One object from the free list, else one never handed out; None when
     # the slab has neither. The owner calls it.
@@ -235,7 +266,7 @@ impl Slab
                 return None
             obj = self.object_at(h.carved)
             h.carved += 1
-        let index: i64 = ((obj - self.object_at(0)) / h.size) as i64
+        let index: i64 = self.index_at(obj)
         h.live_bits[word_of(index)] = h.live_bits[word_of(index)] | bit_of(index)
         h.live += 1
         Some(obj)
@@ -256,6 +287,28 @@ impl Slab
             return Err(ObjectError.NotLive)
         self.put(obj, index)
         Ok(())
+
+    # Object `index`, freed by its owner into the owner's cache: no longer
+    # live, so a second free of it is refused, yet still counted in `live`,
+    # so the slab cannot empty while a cache holds it.
+    pub fn stash(self: Slab, index: i64) -> Result<(), ObjectError>
+        let h: *SlabHead = self.head()
+        let bit: u64 = bit_of(index)
+        let w: i64 = word_of(index)
+        if (h.live_bits[w] & bit) == 0 or (atomic_load(@h.remote_bits[w]) & bit) != 0
+            return Err(ObjectError.NotLive)
+        h.live_bits[w] = h.live_bits[w] & (ALL_BITS ^ bit)
+        Ok(())
+
+    # Hand stashed object `index` out again. The owner calls it.
+    pub fn unstash(self: Slab, index: i64)
+        let h: *SlabHead = self.head()
+        h.live_bits[word_of(index)] = h.live_bits[word_of(index)] | bit_of(index)
+
+    # Put stashed object `index`, at `obj`, on the free list. The owner
+    # calls it.
+    pub fn unstash_free(self: Slab, obj: u64, index: i64)
+        self.put(obj, index)
 
     # Mark object `index` freed by another CPU: the protocol's steps 1.
     # Push it with push_remote once whatever else is needed has been read.
@@ -287,7 +340,7 @@ impl Slab
         var obj: u64 = atomic_xchg(@h.remote, 0)
         while obj != 0
             let next: u64 = *(obj as *u64)
-            let index: i64 = ((obj - self.object_at(0)) / h.size) as i64
+            let index: i64 = self.index_at(obj)
             atomic_fetch_and(@h.remote_bits[word_of(index)], ALL_BITS ^ bit_of(index))
             self.put(obj, index)
             obj = next
