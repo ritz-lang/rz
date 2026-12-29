@@ -15,7 +15,11 @@
 # freed, `trim` releases those pages of every free block through the
 # arena's ArenaPages; the caller then settles them once, with whatever else
 # it is giving back, so a run of frees costs one settle (in the kernel, one
-# TLB shootdown, sent outside the heap's lock) rather than one each. An
+# TLB shootdown, sent outside the heap's lock) rather than one each. A trim
+# walks at most the pages it is given and says whether more are left. Each
+# free block keeps a cursor, its first page not yet released, so no trim
+# walks a page twice; a block listed anew (a merge, a split, growth) starts
+# with none released, and so does one whose refused commit mapped pages. An
 # allocation commits the pages of the block it takes before it touches
 # them, and a commit refused leaves the arena as it was: the kernel refuses
 # a page that is released and not yet settled. mm/heap.ritz maps pages at
@@ -33,8 +37,9 @@ const FLAG_PREV_FREE: u64 = 2
 const ALIGN_MASK: u64 = 7
 const WORD: u64 = 8
 const PAGE: u64 = 4096
-# Bytes a free block keeps committed at its start: header and back link.
-const FREE_HEAD: u64 = ARENA_HEADER + WORD
+# Bytes a free block keeps committed at its start: header, back link and
+# trim cursor.
+const FREE_HEAD: u64 = ARENA_HEADER + 2 * WORD
 # Freed bytes between trims: some sixty Goliath record buffers to each TLB
 # shootdown.
 pub const ARENA_TRIM_BYTES: u64 = 0x800000         # 8 MiB
@@ -54,7 +59,8 @@ pub enum ArenaFreeError
 # Where the arena's pages come from. Ranges are page-aligned.
 pub struct ArenaPages
     commit: fn(u64, u64) -> bool    # make [start, end) usable; false when out of memory
-    release: fn(u64, u64)           # [start, end) may go back; the caller settles it
+    release: fn(u64, u64) -> bool   # [start, end) may go back, the caller settles it;
+                                    # false, and nothing released, when it can't take them
 
 pub struct HeapArena
     start: u64
@@ -63,13 +69,27 @@ pub struct HeapArena
     free_size: u64          # the free blocks' sizes, headers included
     free_count: u64
     freed: u64              # bytes freed since the last trim
+    trimming: bool          # the last trim stopped with pages left to release
     pages: ArenaPages
+
+# What a trim did.
+pub struct Trimmed
+    released: bool          # pages were released, for the caller to settle
+    more: bool              # pages are left to release: trim again
 
 fn header(addr: u64) -> *BlockHeader
     addr as *BlockHeader
 
 fn back_link(addr: u64) -> *u64
     (addr + ARENA_HEADER) as *u64
+
+# A free block's first page not yet released.
+fn trim_cursor(addr: u64) -> *u64
+    (addr + ARENA_HEADER + WORD) as *u64
+
+# A free block's first whole page: none released yet.
+fn first_page(addr: u64) -> u64
+    page_up(addr + FREE_HEAD)
 
 fn footer(addr: u64, size: u64) -> *u64
     (addr + size - WORD) as *u64
@@ -104,7 +124,7 @@ impl HeapArena
     pub fn over(start: u64, bytes: u64, pages: ArenaPages) -> HeapArena
         var arena = HeapArena {
             start: start, end: start + bytes, free_list: 0, free_size: 0, free_count: 0,
-            freed: 0, pages: pages
+            freed: 0, trimming: false, pages: pages
         }
         let first: u64 = start
         let fence: u64 = start + bytes - ARENA_HEADER
@@ -134,6 +154,7 @@ impl HeapArena
         let b: *BlockHeader = header(addr)
         b.next = self.free_list
         *back_link(addr) = 0
+        *trim_cursor(addr) = first_page(addr)
         if self.free_list != 0
             *back_link(self.free_list) = addr
         self.free_list = addr
@@ -192,6 +213,8 @@ impl HeapArena
         let used_end: u64 = if split then addr + total + FREE_HEAD else addr + b.size
         let commit: fn(u64, u64) -> bool = self.pages.commit
         if not commit(page_down(addr), page_up(used_end))
+            # The commit may have mapped some pages before it failed.
+            *trim_cursor(addr) = first_page(addr)
             return None
         self.unlink(addr)
         if split
@@ -236,25 +259,40 @@ impl HeapArena
         self.release(addr)
         Ok(())
 
-    # Whether ARENA_TRIM_BYTES have been freed since the last trim.
+    # Whether ARENA_TRIM_BYTES have been freed since the last trim, or the
+    # last one stopped with pages left.
     pub fn trim_due(self: @HeapArena) -> bool
-        self.freed >= ARENA_TRIM_BYTES
+        self.freed >= ARENA_TRIM_BYTES or self.trimming
 
-    # Release the whole pages inside every free block: whether it released
-    # any, which the caller then settles.
-    pub fn trim(self: @&HeapArena) -> bool
+    # Release the whole pages inside the free blocks not yet released,
+    # walking at most `most`. Whether it released any, which the caller then
+    # settles, and whether pages are left (the cap, or a release refused).
+    pub fn trim(self: @&HeapArena, most: i64) -> Trimmed
         self.freed = 0
-        let release: fn(u64, u64) = self.pages.release
+        let release: fn(u64, u64) -> bool = self.pages.release
+        var left: u64 = most as u64
         var released: bool = false
+        var more: bool = false
         var at: u64 = self.free_list
-        while at != 0
-            let first: u64 = page_up(at + FREE_HEAD)
+        while at != 0 and not more
+            let from: u64 = *trim_cursor(at)
             let last: u64 = page_down(at + header(at).size - WORD)
-            if last > first
-                release(first, last)
-                released = true
+            if last > from
+                if left == 0
+                    more = true
+                else
+                    let pages: u64 = (last - from) / PAGE
+                    let to: u64 = if pages > left then from + left * PAGE else last
+                    if release(from, to)
+                        *trim_cursor(at) = to
+                        released = true
+                        left -= (to - from) / PAGE
+                        more = to < last
+                    else
+                        more = true
             at = header(at).next
-        released
+        self.trimming = more
+        Trimmed { released: released, more: more }
 
     # `bytes` (a multiple of 8, at least ARENA_MIN_BLOCK) past `end` are
     # mapped now: they join the arena as free space, merged with a free last

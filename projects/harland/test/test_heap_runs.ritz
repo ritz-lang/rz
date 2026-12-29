@@ -2,7 +2,9 @@
 # run marked before a flush gives up its frames, at most a capped number of
 # pages at a time, carrying on where it stopped; a run whose every page is
 # taken leaves, a large one handed to `done` for its addresses; and the
-# arena refuses to commit a page any arena run still covers.
+# arena refuses to commit a page any arena run still covers. A freed large
+# block's run is quarantined a capped number of pages at a time, and no
+# flush marks it until every page is.
 
 import ritzlib.option { Option }
 import mm.heap_runs { PageRuns, PageRun, RunKind, RunOps, RUNS }
@@ -19,6 +21,7 @@ var g_kept_arena: i64 = 0
 var g_done: i64 = 0
 var g_done_block: u64 = 0
 var g_done_pages: u64 = 0
+var g_quarantine_calls: i64 = 0
 
 fn page(i: i64) -> u64
     BASE + (i as u64) * PAGE
@@ -36,6 +39,13 @@ fn fake_take(at: u64) -> Option<u64>
     g_quarantined[i] = 0
     Some(frame)
 
+# A mapped page's leaf quarantined: frame i + 1 at page i.
+fn fake_quarantine(at: u64)
+    let i: i64 = ((at - BASE) / PAGE) as i64
+    g_quarantine_calls += 1
+    if 0 <= i < PAGES
+        g_quarantined[i] = (i + 1) as u64
+
 fn fake_keep(frame: u64, kind: RunKind)
     g_kept += 1
     match kind
@@ -49,7 +59,7 @@ fn fake_done(run: PageRun)
     g_done_pages = run.pages
 
 fn ops() -> RunOps
-    RunOps { take: fake_take, keep: fake_keep, done: fake_done }
+    RunOps { quarantine: fake_quarantine, take: fake_take, keep: fake_keep, done: fake_done }
 
 fn reset()
     for i in 0..PAGES
@@ -59,9 +69,14 @@ fn reset()
     g_done = 0
     g_done_block = 0
     g_done_pages = 0
+    g_quarantine_calls = 0
 
 fn arena_run(from: i64, to: i64) -> PageRun
     PageRun.of(RunKind.Arena, page(from), page(to), 0)
+
+# A freed large block of pages [from, to), its leaves still mapped.
+fn freed_block(from: i64, to: i64) -> PageRun
+    PageRun.to_quarantine(page(from), page(to), (to - from) as u64)
 
 [[test]]
 fn test_only_a_run_marked_before_the_flush_gives_up_frames() -> i32
@@ -145,4 +160,49 @@ fn test_a_full_set_refuses_a_run_and_a_leaving_run_makes_room() -> i32
     runs.mark_flushed()
     runs.take_frames(1, ops())
     assert not runs.is_full(), "a run that left makes room"
+    0
+
+[[test]]
+fn test_mark_flushed_counts_only_the_runs_it_newly_marks() -> i32
+    reset()
+    var runs: PageRuns
+    runs.clear()
+    assert runs.push(arena_run(0, 2)), "a run"
+    assert runs.mark_flushed() == 1, "marked now"
+    assert runs.mark_flushed() == 0, "marked already: no second flush for it"
+    assert runs.push(arena_run(2, 4)), "a second run"
+    assert runs.mark_flushed() == 1, "only the new one"
+    0
+
+[[test]]
+fn test_a_run_not_fully_quarantined_is_never_marked() -> i32
+    reset()
+    var runs: PageRuns
+    runs.clear()
+    assert runs.push(freed_block(0, 10)), "a freed block's run"
+    assert runs.mark_flushed() == 0, "nothing quarantined: no mark"
+    assert runs.quarantine_next(4, ops()) == 4, "four leaves"
+    assert runs.mark_flushed() == 0, "part quarantined: still no mark"
+    assert runs.take_frames(100, ops()) == 0, "so no frame is taken"
+    assert g_kept == 0, "none kept while leaves are still present"
+    assert runs.quarantine_next(100, ops()) == 6, "the other six"
+    assert runs.mark_flushed() == 1, "whole: marked for the next flush"
+    assert runs.take_frames(100, ops()) == 10, "every frame"
+    assert g_done == 1, "and done once, its addresses with it"
+    0
+
+[[test]]
+fn test_quarantine_next_carries_on_under_its_cap_and_skips_quarantined_runs() -> i32
+    reset()
+    var runs: PageRuns
+    runs.clear()
+    quarantine(20, 22)
+    assert runs.push(arena_run(20, 22)), "an arena run, quarantined at the trim"
+    assert runs.push(freed_block(0, 3)), "a block of three"
+    assert runs.push(freed_block(10, 15)), "a block of five"
+    assert runs.quarantine_next(4, ops()) == 4, "stops at the cap, across runs"
+    assert runs.quarantine_next(4, ops()) == 4, "carries on where it stopped"
+    assert runs.quarantine_next(4, ops()) == 0, "nothing left"
+    assert g_quarantine_calls == 8, "each leaf once, the arena run's none"
+    assert runs.mark_flushed() == 3, "all three marked"
     0
