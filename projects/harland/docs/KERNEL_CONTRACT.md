@@ -89,7 +89,9 @@ fn sys_spawn_bg(path: *u8, argv: **u8, argc: i32) -> i64
   (syscall/runtime/argv.ritz `ARGV_COUNT_MAX`, `ARGV_BYTES_MAX`); past
   either the spawn is E2BIG and nothing starts.
 - The child's fds 0-2 are the caller's: a pipe or pty end there is shared
-  with it (AGAST #4955, #5300). It gets no other fd of the caller's.
+  with it (AGAST #4955, #5300), and so is an open file, with its offset
+  and its bytes, as dup shares one (AGAST #7530). It gets no other fd of
+  the caller's.
 
 #### SYS_PIPE (29)
 

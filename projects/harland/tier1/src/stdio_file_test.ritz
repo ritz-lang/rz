@@ -1,0 +1,227 @@
+# stdio_file_test: a file as a child's stdin, stdout or stderr is the
+# parent's open file, shared as dup shares it (kernel/src/fs/syscall.ritz,
+# "Shared open files").
+#
+# A child's stdout to a file reads back, committed by the child's exit even
+# when the parent closed its fd first. stdout and stderr to one file lose
+# no write and overwrite none, and the parent's own write lands after them.
+# An appending file gets each process's write at its end. A child's stdin
+# from a file goes on from where the parent's reads left it. And while a
+# child runs, another process sees its log grow.
+#
+# All on /tmp, through stdio_file_child. Each exit code names the step that
+# failed.
+
+import ritzlib.command { Child, Command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, fd_open, pipe, O_RDONLY, O_WRONLY, O_CREAT, O_TRUNC, O_APPEND }
+import ritzlib.fs { read_file, write_file, unlink }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
+
+const CHILD: StrView = "/test/stdio_file_child"
+const SAVED: StrView = "/tmp/stdio-saved"
+const BOTH: StrView = "/tmp/stdio-both"
+const APPENDED: StrView = "/tmp/stdio-appended"
+const INPUT: StrView = "/tmp/stdio-input"
+const ECHOED: StrView = "/tmp/stdio-echoed"
+const GROWING: StrView = "/tmp/stdio-growing"
+# How long a step waits for a running child's write to show: 10 s.
+const SHOW_TRIES: i32 = 1000
+const SHOW_PAUSE_MS: i64 = 10
+
+fn fail(step: i32, what: StrView) -> i32
+    print("[stdio_file_test] FAIL step {step}: {what}\n")
+    step
+
+fn reads_back(path: StrView, want: StrView) -> bool
+    match read_file(path)
+        Ok(s) => s.eq(want)
+        Err(_) => false
+
+# Whether `path` comes to read `want` within SHOW_TRIES looks.
+fn comes_to(path: StrView, want: StrView) -> bool
+    for _ in 0..SHOW_TRIES
+        if reads_back(path, want)
+            return true
+        sleep_ms(SHOW_PAUSE_MS)
+    false
+
+fn opened(path: StrView, flags: i32) -> Option<Fd>
+    match fd_open(path, flags, 420)
+        Ok(f) => Some(f)
+        Err(_) => None
+
+fn wrote(f: @Fd, text: StrView) -> bool
+    match f.write_all(span_from_strview(text))
+        Ok(_) => true
+        Err(_) => false
+
+# stdio_file_child with `args` after its name, not yet started.
+fn child_command(args: [StrView]) -> Command
+    var cmd: Command = Command.new(CHILD)
+    for a in args
+        cmd.arg(a)
+    cmd
+
+# Wait for `child`: whether it exited 0.
+fn exits_clean(child: @&Child) -> bool
+    match child.wait()
+        Ok(code) => code == 0
+        Err(_) => false
+
+# Start `cmd` and wait for it: whether it started and exited 0.
+fn runs_clean(cmd: @Command) -> bool
+    match cmd.spawn()
+        Ok(c) =>
+            var child: Child = c
+            exits_clean(@&child)
+        Err(_) => false
+
+# 1-2: stdout to a file, the parent's fd closed before the child writes.
+fn stdout_to_a_file() -> i32
+    match write_file(SAVED, "old")
+        Ok(_) => pass
+        Err(_) => return fail(1, "the file could not be made")
+    var out: Fd = match opened(SAVED, O_WRONLY | O_TRUNC)
+        Some(f) => f
+        None => return fail(1, "an O_TRUNC fd")
+    let say_hello: []StrView = ["say", "hello"]
+    var cmd: Command = child_command(@say_hello)
+    cmd.stdout_to(@out)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) =>
+            print("[stdio_file_test] spawn: errno {e.code()}\n")
+            return fail(1, "a file as stdout was refused")
+    let _ = out.close()
+    if not exits_clean(@&child)
+        return fail(2, "the child failed")
+    if not reads_back(SAVED, "hello")
+        return fail(2, "the child's exit did not commit its stdout")
+    0
+
+# 3-4: stdout and stderr to one file, then the parent's write after them.
+fn stdout_and_stderr_to_one_file() -> i32
+    let _ = unlink(BOTH)
+    var out: Fd = match opened(BOTH, O_WRONLY | O_CREAT)
+        Some(f) => f
+        None => return fail(3, "the file could not be made")
+    let both_args: []StrView = ["both"]
+    var cmd: Command = child_command(@both_args)
+    cmd.stdout_to(@out)
+    cmd.stderr_to(@out)
+    if not runs_clean(@cmd)
+        return fail(3, "the child failed")
+    if not wrote(@out, "p;")
+        return fail(4, "the parent's write")
+    let _ = out.close()
+    if not reads_back(BOTH, "o1;e1;o2;e2;p;")
+        return fail(4, "a write was lost or overwritten: the fds do not share one offset")
+    0
+
+# 5: an appending file, written by the parent, the child, the parent.
+fn append_from_both() -> i32
+    match write_file(APPENDED, "a;")
+        Ok(_) => pass
+        Err(_) => return fail(5, "the file could not be made")
+    var out: Fd = match opened(APPENDED, O_WRONLY | O_APPEND)
+        Some(f) => f
+        None => return fail(5, "an O_APPEND fd")
+    let say_b: []StrView = ["say", "b;"]
+    var cmd: Command = child_command(@say_b)
+    cmd.stdout_to(@out)
+    if not runs_clean(@cmd) or not wrote(@out, "c;")
+        return fail(5, "the writes")
+    let _ = out.close()
+    if not reads_back(APPENDED, "a;b;c;")
+        return fail(5, "a write did not land at the end")
+    0
+
+# 6-7: stdin from a file the parent has read some of.
+fn stdin_from_a_file() -> i32
+    match write_file(INPUT, "abc")
+        Ok(_) => pass
+        Err(_) => return fail(6, "the input could not be made")
+    let _ = unlink(ECHOED)
+    var input: Fd = match opened(INPUT, O_RDONLY)
+        Some(f) => f
+        None => return fail(6, "a read fd")
+    var out: Fd = match opened(ECHOED, O_WRONLY | O_CREAT)
+        Some(f) => f
+        None => return fail(6, "the output could not be made")
+    var first: [1]u8
+    match input.read(@first)
+        Ok(n) =>
+            if n != 1
+                return fail(6, "the parent's first read")
+        Err(_) => return fail(6, "the parent's first read")
+    let echo_args: []StrView = ["echo"]
+    var cmd: Command = child_command(@echo_args)
+    cmd.stdin_from(@input)
+    cmd.stdout_to(@out)
+    if not runs_clean(@cmd)
+        return fail(6, "the child failed")
+    let _ = out.close()
+    if not reads_back(ECHOED, "<bc>")
+        return fail(6, "the child did not read on from the parent's offset")
+    var rest: [4]u8
+    let left: Result<i64, Errno> = input.read(@rest)
+    let _ = input.close()
+    match left
+        Ok(n) =>
+            if n != 0
+                return fail(7, "the parent's fd is not at the end the child read to")
+        Err(_) => return fail(7, "the parent's read after the child")
+    0
+
+# 8-10: a running child's log, watched by the parent, which holds no fd on it.
+fn log_grows() -> i32
+    let _ = unlink(GROWING)
+    var log: Fd = match opened(GROWING, O_WRONLY | O_CREAT | O_APPEND)
+        Some(f) => f
+        None => return fail(8, "the log could not be made")
+    var feed: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return fail(8, "a pipe")
+    let echo_args: []StrView = ["echo"]
+    var cmd: Command = child_command(@echo_args)
+    cmd.stdin_from(@feed.read)
+    cmd.stdout_to(@log)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return fail(8, "the child did not start")
+    let _ = feed.read.close()
+    let _ = log.close()
+    if not comes_to(GROWING, "<")
+        return fail(8, "the running child's first write did not show")
+    if not wrote(@feed.write, "x") or not comes_to(GROWING, "<x")
+        return fail(9, "the running child's next write did not show")
+    let _ = feed.write.close()
+    if not exits_clean(@&child) or not reads_back(GROWING, "<x>")
+        return fail(10, "the log the child left")
+    0
+
+pub fn main() -> i32
+    var r: i32 = stdout_to_a_file()
+    if r == 0
+        r = stdout_and_stderr_to_one_file()
+    if r == 0
+        r = append_from_both()
+    if r == 0
+        r = stdin_from_a_file()
+    if r == 0
+        r = log_grows()
+    let _ = unlink(SAVED)
+    let _ = unlink(BOTH)
+    let _ = unlink(APPENDED)
+    let _ = unlink(INPUT)
+    let _ = unlink(ECHOED)
+    let _ = unlink(GROWING)
+    if r != 0
+        return r
+    print("[stdio_file_test] PASS: a child's stdio files are its parent's open files\n")
+    0

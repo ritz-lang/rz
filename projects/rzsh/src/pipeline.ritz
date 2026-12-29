@@ -2,16 +2,15 @@
 #
 # Harland has no fork/dup2, so a pipeline is spawn_io children joined by
 # pipes. A builtin stage runs in a child `rzsh -b`, so its output is a pipe
-# and it cannot hold the shell's fds and hang the pipeline. `>` and `>>`
-# (on stdout or stderr) drain a pipe into the file here, one pipe per file
-# however many descriptors share it; `2>&1` hands the child the same fd for
-# both; `< file` is fed by a child `cat`, so the
-# reader runs alongside instead of filling a pipe this process must block on.
+# and it cannot hold the shell's fds and hang the pipeline. `>`, `>>` and
+# `<` open the file here and hand it to the child as its stdio, one open
+# file however many descriptors share it, so `2>&1` and `> f 2> f` write
+# at one offset.
 # The children get the terminal as a plain command does (os_tty_suspend):
 # cooked, with Ctrl-C theirs, until the last of them is reaped.
 
 import os {
-    os_spawn_io, os_open_read, os_open_write, os_close, os_wait,
+    os_spawn_io, os_open_read, os_open_write, os_wait,
     os_default_path, os_tty_suspend, os_tty_resume, SpawnError
 }
 import parse { Envp, Tokens, envp_drop, var_lookup, vars_build_envp }
@@ -31,7 +30,7 @@ struct Feed
     close: Fd
 
 # A stage's stdout and stderr: the fds `out` and `err` to write to, the
-# pipe and file-sink write ends to close once the child is started, and
+# pipe write end and the files to close once the child is started, and
 # `next` (the read end) for the following stage.
 struct Sinks
     out: i32
@@ -47,26 +46,11 @@ impl Sinks
             Sink.Stage(fd) => if fd == 1 then stage_out else 2
             Sink.File(slot) => self.files[slot].raw()
 
-    # Close the write ends: the child holds its own copies.
+    # Close the write ends and files: the child holds its own copies.
     fn close_started(self: @&Sinks)
         self.pipe_write.close()
         for slot in 0..REDIRECT_FILES
             self.files[slot].close()
-
-# Copy `src` to EOF into `dst`.
-[[target_os = "harland"]]
-fn pump(src: Fd, dst: Fd)
-    var buf: [4096]u8
-    loop
-        match src.read(@buf)
-            Ok(n) =>
-                if n == 0
-                    return
-                let all: [u8] = @buf
-                match dst.write_all(all[0..n])
-                    Ok(_) => pass
-                    Err(_) => return
-            Err(_) => return
 
 # Report a redirection target that could not be used.
 [[target_os = "harland"]]
@@ -77,75 +61,19 @@ fn open_error(verb: StrView, path: StrView)
     err_str(path)
     err_str("\n")
 
-# A child `cat path` writes into a pipe whose read end feeds the stage; the
-# helper's pid is recorded so the caller waits for it.
+# The stdin a stage reads: a `< file` wins over `prev`. Takes ownership of
+# `prev`, closing it when the redirection replaces it.
 [[target_os = "harland"]]
-fn cat_feed(path: StrView, search: StrView, env: @Envp, helpers: @&Vec<i32>) -> Option<Fd>
-    match os_open_read(path)
-        Some(probe) => os_close(probe)
-        None =>
-            open_error("open", path)
-            return None
-    var cp: Pipe = match pipe()
-        Ok(found) => found
-        Err(_) =>
-            err_str("rzsh: pipe failed\n")
-            return None
-    var cat_args: Vec<StrView> = vec_new<StrView>()
-    if not cat_args.push("cat") or not cat_args.push(path)
-        err_str("rzsh: out of memory\n")
-        cp.close()
-        return None
-    let started: Option<i32> = match os_spawn_io(
-        span_from_vec(@cat_args), search, env, 0, cp.write.raw(), 2)
-        Ok(pid) => Some(pid)
-        Err(_) => None
-    cat_args.deinit()
-    cp.write.close()
-    match started
-        Some(pid) =>
-            helpers.push(pid)
-            return Some(cp.read)
-        None =>
-            cp.read.close()
-            return None
-
-# `path` opened for write/append plus a pipe whose read end drains into it.
-# Returns the write end for the stage's stdout.
-[[target_os = "harland"]]
-fn file_sink(
-    path: StrView, append: bool,
-    drain_reads: @&Vec<Fd>, drain_files: @&Vec<Fd>
-) -> Option<Fd>
-    var file: Fd = fd_adopt(-1)
-    match os_open_write(path, append)
-        Some(filefd) => file = fd_adopt(filefd)
-        None =>
-            open_error("create", path)
-            return None
-    var op: Pipe = match pipe()
-        Ok(found) => found
-        Err(_) =>
-            err_str("rzsh: pipe failed\n")
-            file.close()
-            return None
-    drain_reads.push(op.read)
-    drain_files.push(file)
-    return Some(op.write)
-
-# The stdin a stage reads: a `< file` is fed by cat and wins over `prev`.
-# Takes ownership of `prev`, closing it when the redirection replaces it.
-[[target_os = "harland"]]
-fn start_input(
-    r: Redirects, search: StrView, env: @Envp, helpers: @&Vec<i32>, prev: Fd
-) -> Option<Feed>
+fn start_input(r: Redirects, prev: Fd) -> Option<Feed>
     match r.in_path
         Some(p) =>
             if prev.raw() >= 0
                 prev.close()
-            match cat_feed(p, search, env, helpers)
-                Some(fed) => Some(Feed { fd: fed.raw(), close: fed })
-                None => None
+            match os_open_read(p)
+                Some(raw) => Some(Feed { fd: raw, close: fd_adopt(raw) })
+                None =>
+                    open_error("open", p)
+                    None
         None =>
             if prev.raw() >= 0
                 return Some(Feed { fd: prev.raw(), close: prev })
@@ -153,12 +81,9 @@ fn start_input(
 
 # Where a stage's stdout and stderr go: the next stage's pipe (made even
 # when stdout is redirected, so that stage reads an end of file) or the
-# console, then each file `r` writes to, drained from a pipe.
+# console, then each file `r` writes to.
 [[target_os = "harland"]]
-fn start_outputs(
-    r: Redirects, last: bool,
-    drain_reads: @&Vec<Fd>, drain_files: @&Vec<Fd>
-) -> Option<Sinks>
+fn start_outputs(r: Redirects, last: bool) -> Option<Sinks>
     var sinks: Sinks = Sinks {
         out: 1, err: 2, pipe_write: fd_adopt(-1), files: [fd_adopt(-1), fd_adopt(-1)],
         next: fd_adopt(-1)
@@ -176,9 +101,10 @@ fn start_outputs(
     for slot in 0..REDIRECT_FILES
         if r.uses_slot(slot)
             let file = r.files[slot]
-            match file_sink(file.path, file.append, drain_reads, drain_files)
-                Some(write) => sinks.files[slot] = write
+            match os_open_write(file.path, file.append)
+                Some(raw) => sinks.files[slot] = fd_adopt(raw)
                 None =>
+                    open_error("create", file.path)
                     sinks.close_started()
                     sinks.next.close()
                     return None
@@ -209,27 +135,15 @@ fn harland_spawn(
     argv.deinit()
     return started
 
-# Wait for every pid recorded in `pids`, and for each `cat` helper.
+# Wait for every pid recorded in `pids`: the last one's status.
 [[target_os = "harland"]]
-fn reap(helpers: @Vec<i32>, pids: @Vec<Option<i32>>) -> i32
-    for h in 0..helpers.len
-        os_wait(helpers.get(h))
+fn reap(pids: @Vec<Option<i32>>) -> i32
     var status: i32 = 0
     for k in 0..pids.len
         match pids.get(k)
             Some(pid) => status = os_wait(pid)
             None => status = 127
     status
-
-# Drain each output pipe into its file.
-[[target_os = "harland"]]
-fn drain_outputs(drain_reads: @Vec<Fd>, drain_files: @Vec<Fd>)
-    for d in 0..drain_reads.len
-        var dr: Fd = drain_reads.get(d)
-        var df: Fd = drain_files.get(d)
-        pump(dr, df)
-        dr.close()
-        df.close()
 
 # A single command with redirection.
 [[target_os = "harland"]]
@@ -239,19 +153,13 @@ pub fn run_redirected_harland(args: Span<StrView>, r: Redirects) -> i32
     defer envp_drop(@&env)
     let was_raw: bool = os_tty_suspend()
     defer os_tty_resume(was_raw)
-    var helpers: Vec<i32> = vec_new<i32>()
-    var feed: Feed = match start_input(r, search, @env, @&helpers, fd_adopt(-1))
+    var feed: Feed = match start_input(r, fd_adopt(-1))
         Some(found) => found
-        None =>
-            helpers.deinit()
-            return 1
-    var drain_reads: Vec<Fd> = vec_new<Fd>()
-    var drain_files: Vec<Fd> = vec_new<Fd>()
-    var sinks: Sinks = match start_outputs(r, true, @&drain_reads, @&drain_files)
+        None => return 1
+    var sinks: Sinks = match start_outputs(r, true)
         Some(found) => found
         None =>
             feed.close.close()
-            helpers.deinit()
             return 1
 
     var status: i32 = 0
@@ -262,19 +170,11 @@ pub fn run_redirected_harland(args: Span<StrView>, r: Redirects) -> i32
             Err(_) => None
     sinks.close_started()
     feed.close.close()
-    # Drain before waiting: a child writing more than a pipe holds would
-    # otherwise block forever while this process waits for it to exit.
-    drain_outputs(@drain_reads, @drain_files)
     match started
         Some(pid) => status = os_wait(pid)
         None =>
             if args.len > 0
                 status = 127
-    for h in 0..helpers.len
-        os_wait(helpers.get(h))
-    drain_reads.deinit()
-    drain_files.deinit()
-    helpers.deinit()
     return status
 
 # A pipeline: each stage a spawn_io child, joined by pipes.
@@ -286,9 +186,6 @@ pub fn run_stages_harland(tk: @Tokens, bounds: @Vec<i64>, stages: i64) -> i32
     let was_raw: bool = os_tty_suspend()
     defer os_tty_resume(was_raw)
     var prev: Fd = fd_adopt(-1)
-    var helpers: Vec<i32> = vec_new<i32>()
-    var drain_reads: Vec<Fd> = vec_new<Fd>()
-    var drain_files: Vec<Fd> = vec_new<Fd>()
     var pids: Vec<Option<i32>> = vec_new<Option<i32>>()
 
     for s in 0..stages
@@ -306,12 +203,12 @@ pub fn run_stages_harland(tk: @Tokens, bounds: @Vec<i64>, stages: i64) -> i32
                 prev.close()
                 return 1
         let args: Span<StrView> = span_from_vec(@words)
-        var feed: Feed = match start_input(r, search, @env, @&helpers, prev)
+        var feed: Feed = match start_input(r, prev)
             Some(found) => found
             None =>
                 words.deinit()
                 return 1
-        var sinks: Sinks = match start_outputs(r, last, @&drain_reads, @&drain_files)
+        var sinks: Sinks = match start_outputs(r, last)
             Some(found) => found
             None =>
                 feed.close.close()
@@ -331,10 +228,6 @@ pub fn run_stages_harland(tk: @Tokens, bounds: @Vec<i64>, stages: i64) -> i32
 
     if prev.raw() >= 0
         prev.close()
-    drain_outputs(@drain_reads, @drain_files)
-    let status: i32 = reap(@helpers, @pids)
-    helpers.deinit()
-    drain_reads.deinit()
-    drain_files.deinit()
+    let status: i32 = reap(@pids)
     pids.deinit()
     return status

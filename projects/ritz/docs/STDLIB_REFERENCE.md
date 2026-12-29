@@ -6524,7 +6524,8 @@ like ritz-lsp that runs a compiler and reads its output. `path` runs as given
 don't set is your own. The Fds are borrowed: close your copy of an end you
 handed over, or the EOF never comes. The child holds only fds 0-2: on
 Harland a child gets nothing else, on Linux `ritzlib.fd`'s `pipe` is
-close-on-exec. A file fd is a stream on Linux only (Harland: `Err(BadF)`).
+close-on-exec. A file fd is a stream on both: the child shares your open
+file and its offset, as dup does.
 On Linux the child starts with no signal blocked and SIGPIPE at its default,
 whatever the caller set for itself: a caller that ignores SIGPIPE, so its own
 writes to a gone reader are `Err(Pipe)`, does not pass that on.

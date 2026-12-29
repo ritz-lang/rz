@@ -91,6 +91,17 @@ import cap.types { CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_
 #
 # An FsProc and its fd table come from the kernel heap only while its
 # process lives, so the BSS holds just the FS_MAX_PROCS pointers.
+#
+# Shared open files. A spawn may hand a child an open file as its stdin,
+# stdout or stderr (fs_process_give_stdio). The file's FsFile then moves
+# from the parent's fd table to the kernel heap, as a SharedFile, and the
+# parent's entry and each child fd given it point there: one position, one
+# set of flags, one write buffer or LiveEntry hold, as dup gives within one
+# process. Its last holder's close is the file's close (fs_close_file), and
+# what that commits follows "What close commits" as if a close(2) made it
+# whenever any holder's close was a close(2). A file never shared keeps
+# its FsFile in its fd's entry. While two processes hold one, every call on
+# it runs on the BSP (fs_file_is_shared), and its record is freed there.
 
 # Where a directory fd's getdents64 entries come from, when it is no pool's.
 enum DirSource
@@ -142,9 +153,19 @@ struct OpEnd
     id: i32                 # fs/file_op.ritz's
     waits: bool             # not this fd's own call: the one its file is busy with
 
+# An open file a spawn handed to a child's stdio ("Shared open files"), on
+# the kernel heap: every fd-table entry that holds it, in any process, sees
+# one position, one set of flags and one write buffer, as dup gives within
+# one process. `holders` and `closed` are the BSP's.
+struct SharedFile
+    file: FsFile
+    holders: u32            # the fd-table entries (dups count once) that hold it
+    closed: bool            # a close(2) has let one of them go
+
 # What one open fd is: the field its FdKind names.
 struct FsFd
-    file: FsFile            # FdKind.File
+    file: FsFile            # FdKind.File, until a spawn shares it
+    shared: Option<*SharedFile>     # FdKind.File once a spawn has shared it: `file` goes unused
     pipe: PipeEnd           # FdKind.Pipe
     pty: PtyEnd             # FdKind.Pty
     op: OpEnd               # FdKind.Op
@@ -229,6 +250,7 @@ fn fs_new_file(p: *FsProc) -> Result<i32, Errno>
         Some(d) =>
             d.file.op = None
             d.file.live = None
+            d.shared = None
         None => unreachable("alloc opened the fd")
     Ok(fd)
 
@@ -261,8 +283,36 @@ fn fs_file_row(p: *FsProc, fd: i32) -> *FsFile
     if p == 0 as *FsProc or not fs_kind_is(p, fd, FdKind.File)
         return 0 as *FsFile
     match p.fds.data(fd)
-        Some(d) => @&d.file as *FsFile
+        Some(d) =>
+            match d.shared
+                Some(s) => @&s.file as *FsFile
+                None => @&d.file as *FsFile
         None => 0 as *FsFile
+
+# The shared open file p's file fd holds, or None when it holds a file of
+# its own (or is no file fd).
+fn fs_shared_of(p: *FsProc, fd: i32) -> Option<*SharedFile>
+    if p == null or not fs_kind_is(p, fd, FdKind.File)
+        return None
+    match p.fds.data(fd)
+        Some(d) => d.shared
+        None => None
+
+# Whether another process may be using fd's open file now, so a call on it
+# must run on the BSP. Only the BSP adds holders, and only a holder's own
+# spawn adds one to a file with a single holder, so a holder that reads 1
+# here reads it until its own next forwarded call.
+fn fs_file_is_shared(p: *FsProc, fd: i32) -> bool
+    match fs_shared_of(p, fd)
+        Some(s) => atomic_load(@s.holders) > 1
+        None => false
+
+# Free p's fd on a file whose state the caller has dealt with. fds 0-2 are
+# never freed (fs/fd.ritz): a closed one is the console again.
+fn fs_free_fd(p: *FsProc, fd: i32) -> Result<(), Errno>
+    if fd >= 3
+        return p.fds.free(fd)
+    p.fds.set_kind(fd, FdKind.Stdio)
 
 # Whether fd is open in p and is a `kind`.
 fn fs_kind_is(p: *FsProc, fd: i32, kind: FdKind) -> bool
@@ -1191,6 +1241,23 @@ fn fs_close_file(p: *FsProc, fd: i32, by: CloseBy) -> i32
         return match p.fds.free(fd)
             Ok(_) => 0
             Err(e) => e as i32
+    let s: *SharedFile = match fs_shared_of(p, fd)
+        Some(found) => found
+        None => return fs_close_own(p, fd, by)
+    if by == CloseBy.Close
+        s.closed = true
+    if s.holders > 1
+        atomic_fetch_sub(@s.holders, 1)
+        return match fs_free_fd(p, fd)
+            Ok(_) => 0
+            Err(e) => e as i32
+    let last_by: CloseBy = if s.closed then CloseBy.Close else by
+    let result: i32 = fs_close_own(p, fd, last_by)
+    let _ = kfree_for(s as *u8, sizeof(SharedFile) as u64, HeapUse.Tables)
+    result
+
+# Close fd, the last fd on its open file, and release the file's state.
+fn fs_close_own(p: *FsProc, fd: i32, by: CloseBy) -> i32
     let f: *FsFile = fs_file(p, fd)
     match (*f).pool
         File(o) => return fs_close_pool(p, fd, f, o, by)
@@ -1226,7 +1293,7 @@ fn fs_close_file(p: *FsProc, fd: i32, by: CloseBy) -> i32
     (*f).data_ptr = 0 as *u8
     (*f).position = 0
     (*f).create = WriteMode.Keep
-    match p.fds.free(fd)
+    match fs_free_fd(p, fd)
         Ok(_) => pass
         Err(e) => return e as i32
     if wrote and persist and not durable and flush_result == KFS_OK
@@ -1246,7 +1313,7 @@ fn fs_close_live(p: *FsProc, fd: i32, f: *FsFile, open: *LiveEntry) -> Result<()
     f.ns = 0 as *Namespace
     f.position = 0
     live_let_go(open)
-    p.fds.free(fd)?
+    fs_free_fd(p, fd)?
     committed
 
 # The last close of a pool file fd (fs/pool_fd.ritz PoolOpen.close): its
@@ -1273,7 +1340,7 @@ fn fs_close_pool(p: *FsProc, fd: i32, f: *FsFile, o: PoolOpen, by: CloseBy) -> i
     (*f).path = 0 as *u8
     (*f).path_len = 0
     (*f).pool = PoolFd.NotPool
-    match p.fds.free(fd)
+    match fs_free_fd(p, fd)
         Ok(_) => result
         Err(e) => e as i32
 
@@ -1284,7 +1351,7 @@ fn fs_close_pool_dir(p: *FsProc, fd: i32, f: *FsFile) -> i32
     (*f).path = 0 as *u8
     (*f).path_len = 0
     (*f).pool = PoolFd.NotPool
-    match p.fds.free(fd)
+    match fs_free_fd(p, fd)
         Ok(_) => 0
         Err(e) => e as i32
 
@@ -2448,21 +2515,23 @@ pub fn fs_sync() -> i32
 # Check if fd is a filesystem fd
 # ============================================================================
 
-# FDs 0, 1, 2 are stdin/stdout/stderr (serial), never filesystem fds.
+# Whether fd is an open file of the current process: fds 0-2 too, when a
+# spawn gave them one ("Shared open files").
 pub fn is_fs_fd(fd: i32) -> bool
     fs_file_row(fs_current_proc(), fd) != null
 
 # Whether a read or fstat of `fd` touches only this process's FsFile, so an
 # AP may serve it: the null device (it holds no state), a runtime-tree file,
 # a pool directory (its stat is the open's, its read is refused) or a pool
-# file whose fd holds a copy that is current. Any other read of a pool fd
-# reads the pool, which is the BSP's.
+# file whose fd holds a copy that is current, none of them held by another
+# process too. Any other read of a pool fd reads the pool, which is the
+# BSP's.
 pub fn fs_read_is_local(fd: i32) -> bool
     let p: *FsProc = fs_current_proc()
     if fs_is_null(p, fd)
         return true
     let f: *FsFile = fs_file_row(p, fd)
-    if f == null or f.op.is_some()
+    if f == null or f.op.is_some() or fs_file_is_shared(p, fd)
         return false
     match f.pool
         NotPool => true
@@ -2486,9 +2555,8 @@ pub fn fs_fd_class(fd: i32) -> FdClass
         Null => FdClass.Null
         Op => FdClass.PoolOp
         File =>
-            match p.fds.data(fd)
-                Some(d) => file_class(@d.file)
-                None => FdClass.Closed
+            let f: *FsFile = fs_file_row(p, fd)
+            if f == null then FdClass.Closed else file_class(@*f)
 
 # A file fd's kind: a pool call in flight, a pool file or directory, a /sys
 # snapshot or a runtime-tree file.
@@ -2504,12 +2572,12 @@ fn file_class(f: @FsFile) -> FdClass
 # Whether closing `fd` touches only this process's rows, so an AP may
 # serve it: a runtime-tree file with nothing to publish or free, or a pool
 # file its fd holds a copy of, whose hold can be parked. A writable fd
-# commits at its close, a /sys fd frees its snapshot and a directory fd its
-# path copy, so those stay on the BSP.
+# commits at its close, a /sys fd frees its snapshot, a directory fd its
+# path copy and a shared file its SharedFile, so those stay on the BSP.
 pub fn fs_close_is_local(fd: i32) -> bool
     let p: *FsProc = fs_current_proc()
     let f: *FsFile = fs_file_row(p, fd)
-    if f == null or f.op.is_some()
+    if f == null or f.op.is_some() or fs_shared_of(p, fd).is_some()
         return false
     match f.pool
         NotPool => pass
@@ -2528,14 +2596,14 @@ pub fn is_null_fd(fd: i32) -> bool
 # True when a write of `count` bytes to `fd` touches only this process's
 # FsFile: the null device, whatever its open flags (it drops the write), or
 # a file fd whose write changes nothing (a rejected or empty write) or fits
-# the buffer the fd already has. A write that must allocate, or that is not
-# a file, stays on the BSP.
+# the buffer the fd already has. A write that must allocate, that is not a
+# file, or to a file another process holds too, stays on the BSP.
 pub fn fs_write_is_local(fd: i32, count: u64) -> bool
     let p: *FsProc = fs_current_proc()
     if fs_is_null(p, fd)
         return true
     let f: *FsFile = fs_file_row(p, fd)
-    if f == null
+    if f == null or fs_file_is_shared(p, fd)
         return false
     match f.pool
         NotPool => pass
@@ -2850,14 +2918,48 @@ fn spawn_stdio_source(map: SpawnStdio, n: i32) -> i32
     map.stderr
 
 # Whether the current process's fd can be a child's stdio: a pipe or pty
-# end, the null device, or a console stdio fd. A file is not (its FsFile, position and write buffer
-# belong to one process).
+# end, the null device, an open file, or a console stdio fd. A file call
+# under way (FdKind.Op) is not.
 fn fs_stdio_source_ok(p: *FsProc, fd: i32) -> bool
-    fs_is_pipe(p, fd) or fs_is_pty(p, fd) or fs_is_null(p, fd) or fs_kind_is(p, fd, FdKind.Stdio)
+    fs_is_pipe(p, fd) or fs_is_pty(p, fd) or fs_is_null(p, fd) or
+        fs_kind_is(p, fd, FdKind.File) or fs_kind_is(p, fd, FdKind.Stdio)
+
+# p's file fd's open file as a SharedFile with one more holder: the one it
+# already is, or its own FsFile moved to the heap with two, p's and the one
+# the caller is about to give it to. Err(NoMem), and p's fd as it was, when
+# the heap has no room. The BSP's.
+fn fs_share_file(p: *FsProc, fd: i32) -> Result<*SharedFile, Errno>
+    let d: @&FsFd = match p.fds.data(fd)
+        Some(found) => found
+        None => return Err(Errno.BadF)
+    match d.shared
+        Some(s) =>
+            atomic_fetch_add(@s.holders, 1)
+            return Ok(s)
+        None => pass
+    let s: *SharedFile = kalloc_for(sizeof(SharedFile) as u64, HeapUse.Tables) as *SharedFile
+    if s == null
+        return Err(Errno.NoMem)
+    s.file = d.file
+    s.holders = 2
+    s.closed = false
+    d.shared = Some(s)
+    Ok(s)
+
+# Make c's fd `n` (0-2, always open) a holder of `s`, whose count the caller
+# has raised.
+fn fs_bind_shared(c: *FsProc, n: i32, s: *SharedFile) -> Result<(), Errno>
+    c.fds.set_kind(n, FdKind.File)?
+    match c.fds.data(n)
+        Some(d) =>
+            d.shared = Some(s)
+            Ok(())
+        None => unreachable("set_kind found the fd open")
 
 # Hand child fd `n` from parent fd `src`: a pipe or pty end is shared (one
-# more fd on it), the null device is the null device there too, and a
-# console stdio fd leaves the child's console fd.
+# more fd on it), an open file is shared (one more holder of it), the null
+# device is the null device there too, and a console stdio fd leaves the
+# child's console fd.
 fn fs_give_stdio_one(c: *FsProc, n: i32, src: i32) -> Result<(), Errno>
     let p: *FsProc = fs_current_proc()
     match fs_pipe_of(p, src)
@@ -2872,13 +2974,16 @@ fn fs_give_stdio_one(c: *FsProc, n: i32, src: i32) -> Result<(), Errno>
         None => pass
     if fs_is_null(p, src)
         return c.fds.set_kind(n, FdKind.Null)
+    if fs_kind_is(p, src, FdKind.File)
+        return fs_bind_shared(c, n, fs_share_file(p, src)?)
     Ok(())
 
 # Give process `child_pid` (just started by fs_process_start, nothing run
-# yet) its fds 0-2 from the current process under `map`: a pipe end is shared
-# (one more fd on it), a console fd leaves the child's console fd. Err(Srch)
+# yet) its fds 0-2 from the current process under `map`: a pipe end or an
+# open file is shared, a console fd leaves the child's console fd. Err(Srch)
 # without a current process or a child table; Err(BadF), and nothing given,
-# if any source is not open or is a file.
+# if any source is not open or is a file call under way; Err(NoMem) with the
+# heap full, the fds given so far the child's (its exit releases them).
 pub fn fs_process_give_stdio(child_pid: u64, map: SpawnStdio) -> Result<(), Errno>
     let p: *FsProc = fs_current_proc()
     var c: *FsProc = 0 as *FsProc

@@ -10,7 +10,7 @@ so Harland needs pipe(2) and a spawn that maps a child's fds 0-2.
 * fs/syscall.ritz binds ends to fds (FD_KIND_PIPE): fs_pipe_open makes the
   two, close and exit release them (fds 0-2 included), fstat says S_IFIFO,
   and fs_process_give_stdio hands a spawned child its 0-2 from the parent's
-  fds, sharing pipe ends, refusing files and unopened fds.
+  fds, sharing pipe ends and open files, refusing unopened fds.
 * the syscall layer: pipe is number 29, spawn_io (SpawnIo) takes the
   child's stdio map, read/write/close/poll route pipe fds before the
   console, a read or write that would block parks on BLOCK_PIPE, and every
@@ -326,7 +326,7 @@ def test_pipe_fds_open_close_and_exit(compiler, tmp_path):
 # write end (stdin and stderr inherited: the console). init closes its copy;
 # the child writes to its fd 1 and exits, and init reads the bytes, then EOF.
 # A grandchild started with the inherit map gets its parent's piped fd 1. A
-# map naming an unopened fd or a file is BadF and gives nothing. A child
+# map naming an unopened fd is BadF and gives nothing; a file is given. A child
 # whose stdin is the read end sees EOF once every writer (the parent's and
 # its own inherited copies) is gone.
 INHERIT = PIPE_FD_PRELUDE + """\
@@ -381,9 +381,9 @@ fn main() -> i32
     if open_path("/a", O_RDONLY, 420) != 4
         return 13
     let g: PipeFds = open_pipe()
-    if spawn_with(2, SpawnStdio { stdin: g.read, stdout: 4, stderr: 2 })
+    if not spawn_with(2, SpawnStdio { stdin: g.read, stdout: 4, stderr: 2 })
         return 14
-    if fs_process_select(2) != 0 or is_pipe_fd(0) or fs_process_end() != 0 or fs_process_select(1) != 0
+    if fs_process_select(2) != 0 or not is_pipe_fd(0) or not is_fs_fd(1) or fs_process_end() != 2 or fs_process_select(1) != 0
         return 15
     # stdin from the read end: EOF only once init's write end is closed too
     if not spawn_with(2, SpawnStdio { stdin: g.read, stdout: 1, stderr: g.read })
@@ -409,8 +409,8 @@ INHERIT_CLAIMS = {1: "init gets a table", 2: "spawn with stdout = the pipe's wri
                   5: "the child writes its stdout", 6: "a grandchild with the inherit map",
                   7: "inherits the piped fd 1", 8: "the grandchild exits", 9: "the child exits",
                   10: "the parent reads both writes, then EOF", 11: "an unopened fd is refused",
-                  12: "and the child got no pipe", 13: "open a file", 14: "a file fd is refused",
-                  15: "and nothing was given", 16: "stdin and stderr from the read end",
+                  12: "and the child got no pipe", 13: "open a file", 14: "a file fd is given too",
+                  15: "the child's stdin is the pipe, its stdout the file", 16: "stdin and stderr from the read end",
                   17: "the parent writes", 18: "the child reads its stdin; empty is Again",
                   19: "closing a redirected stdio fd", 20: "the parent closes its writer",
                   21: "then the child reads EOF", 22: "exit releases everything"}
@@ -421,6 +421,136 @@ INHERIT_CLAIMS = {1: "init gets a table", 2: "spawn with stdout = the pipe's wri
 def test_spawn_hands_the_child_its_stdio(compiler, tmp_path):
     rc = fdt._run(compiler, tmp_path, INHERIT, FS_MODULES)
     assert rc == 0, f"{compiler}: {INHERIT_CLAIMS.get(rc, f'exit {rc}')}"
+
+
+# A file as a child's stdio is the parent's open file, shared as dup shares
+# it: one offset, one set of bytes. stdout and stderr to one appending log
+# lose nothing and overwrite nothing, and the parent sees the running
+# child's log grow. Without O_APPEND the parent writes after the child,
+# stdin from a file goes on from where the parent's reads left it, and an
+# O_TRUNC save is committed by its last close, whichever process makes it.
+FILE_STDIO = PIPE_FD_PRELUDE + """\
+import fs.vfs { O_APPEND, O_TRUNC }
+
+fn spawn_from(parent: u64, pid: u64, map: SpawnStdio) -> bool
+    if fs_process_start(pid) != 0 or fs_process_select(parent) != 0
+        return false
+    match fs_process_give_stdio(pid, map)
+        Ok(_) => true
+        Err(_) => false
+
+fn write_text(fd: i32, s: StrView) -> bool
+    sys_fs_write(fd, s.ptr, s.len() as u64) == s.len()
+
+# One read of up to `n` bytes of fd yields exactly `want`.
+fn takes(fd: i32, n: u64, want: StrView) -> bool
+    let got: i64 = sys_fs_read(fd, @g_out[0], n)
+    if got != want.len()
+        return false
+    inbox(got).as_strview().eq(want)
+
+# A fresh read-only fd on `path` reads exactly `want`.
+fn file_is(path: StrView, want: StrView) -> bool
+    let fd: i64 = open_path(path, O_RDONLY, 420)
+    if fd < 0
+        return false
+    let same: bool = takes(fd as i32, 64, want) and takes(fd as i32, 64, "")
+    sys_close(fd as i32) == 0 and same
+
+fn main() -> i32
+    let base: i64 = heap_live()
+    if fs_process_start(1) != 0
+        return 1
+    if open_path("/log", O_WRONLY | O_CREAT | O_APPEND, 420) != 3 or not write_text(3, "p0;")
+        return 2
+    if not spawn_from(1, 2, SpawnStdio { stdin: 0, stdout: 3, stderr: 3 })
+        return 3
+    if fs_process_select(2) != 0 or not is_fs_fd(1) or not is_fs_fd(2) or is_fs_fd(0) or is_fs_fd(3)
+        return 4
+    if not write_text(1, "out;") or not write_text(2, "err;")
+        return 5
+    if fs_process_select(1) != 0 or not file_is("/log", "p0;out;err;")
+        return 6
+    if not write_text(3, "p1;")
+        return 7
+    if fs_process_select(2) != 0 or not write_text(1, "c1;")
+        return 8
+    if fs_process_end() != 2 or fs_process_select(1) != 0
+        return 9
+    if not write_text(3, "p2;") or sys_close(3) != 0
+        return 10
+    if not file_is("/log", "p0;out;err;p1;c1;p2;")
+        return 11
+    # one offset
+    if open_path("/o", O_WRONLY | O_CREAT, 420) != 3
+        return 12
+    if not spawn_from(1, 2, SpawnStdio { stdin: 0, stdout: 3, stderr: 2 })
+        return 13
+    if fs_process_select(2) != 0 or not write_text(1, "ab") or fs_process_end() != 1
+        return 14
+    if fs_process_select(1) != 0 or not write_text(3, "cd") or sys_close(3) != 0
+        return 15
+    if not file_is("/o", "abcd")
+        return 16
+    # stdin from a file, after the parent's reads
+    if open_path("/a", O_RDONLY, 420) != 3 or not takes(3, 2, "al")
+        return 17
+    if not spawn_from(1, 2, SpawnStdio { stdin: 3, stdout: 1, stderr: 2 })
+        return 18
+    if fs_process_select(2) != 0 or not takes(0, 64, "pha")
+        return 19
+    if sys_close(0) != 0 or is_fs_fd(0) or fs_process_end() != 0
+        return 20
+    if fs_process_select(1) != 0 or not takes(3, 64, "") or sys_close(3) != 0
+        return 21
+    # an O_TRUNC save: its last close commits, in whichever process
+    if open_path("/b", O_WRONLY | O_TRUNC, 420) != 3
+        return 22
+    if not spawn_from(1, 2, SpawnStdio { stdin: 0, stdout: 3, stderr: 2 })
+        return 23
+    if sys_close(3) != 0 or not file_is("/b", "bravo")
+        return 24
+    if fs_process_select(2) != 0 or not write_text(1, "new") or fs_process_end() != 1
+        return 25
+    if fs_process_select(1) != 0 or not file_is("/b", "new")
+        return 26
+    if open_path("/b", O_WRONLY | O_TRUNC, 420) != 3
+        return 27
+    if not spawn_from(1, 2, SpawnStdio { stdin: 0, stdout: 3, stderr: 2 }) or sys_close(3) != 0
+        return 28
+    if fs_process_select(2) != 0 or fs_process_end() != 1
+        return 29
+    if fs_process_select(1) != 0 or not file_is("/b", "")
+        return 30
+    if fs_process_end() != 0 or heap_live() != base or stub_open_holds() != 0
+        return 31
+    0
+"""
+
+FILE_STDIO_CLAIMS = {1: "init gets a table", 2: "open an appending log and write it",
+                     3: "spawn with stdout and stderr = the log", 4: "the child's fds 1 and 2 are the file",
+                     5: "the child writes both", 6: "the parent sees the running child's log grow",
+                     7: "the parent appends", 8: "the child appends after it",
+                     9: "the child's exit closes its two fds", 10: "the parent writes and closes",
+                     11: "the log has every write, in order", 12: "open a file without O_APPEND",
+                     13: "spawn with stdout = it", 14: "the child writes and exits",
+                     15: "the parent writes at the shared offset", 16: "the child's bytes, then the parent's",
+                     17: "the parent reads part of /a", 18: "spawn with stdin = it",
+                     19: "the child reads on from the parent's offset",
+                     20: "closing the child's fd 0 makes it the console again",
+                     21: "the parent's fd is at the end", 22: "an O_TRUNC save of /b",
+                     23: "spawn with stdout = it", 24: "the parent's close is not the last: /b as it was",
+                     25: "the child writes and exits", 26: "the child's exit committed the save",
+                     27: "another O_TRUNC save", 28: "handed to a child, closed by the parent",
+                     29: "the child writes nothing and exits", 30: "the save committed: /b is empty",
+                     31: "nothing leaked"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_spawn_hands_the_child_an_open_file(compiler, tmp_path):
+    rc = fdt._run(compiler, tmp_path, FILE_STDIO, FS_MODULES)
+    assert rc == 0, f"{compiler}: {FILE_STDIO_CLAIMS.get(rc, f'exit {rc}')}"
 
 
 # --- O_NONBLOCK (fcntl) --------------------------------------------------------------
@@ -553,6 +683,16 @@ def test_spawn_io_record_is_mirrored_field_for_field():
     # command.ritz checks the seed list against it.
     assert "SPAWN_SEEDS_MAX: u32 = 32" in (RITZLIB / "cap.ritz").read_text()
     assert "self.caps.count >= SPAWN_SEEDS_MAX" in lib
+
+
+def test_a_shared_open_file_stays_on_the_bsp():
+    # A file a spawn handed to a child is one FsFile two processes reach: an
+    # AP may read or write it only while one process holds it, and never
+    # closes it (the last close frees its record from the kernel heap).
+    fs = KERNEL_SRC / "fs" / "syscall.ritz"
+    assert "fs_file_is_shared(p, fd)" in _fn(fs, "fs_read_is_local")
+    assert "fs_file_is_shared(p, fd)" in _fn(fs, "fs_write_is_local")
+    assert "fs_shared_of(p, fd).is_some()" in _fn(fs, "fs_close_is_local")
 
 
 def test_pipe_syscalls_run_on_the_bsp():
