@@ -14,6 +14,8 @@ import libvm.machine { PAGE, PT_GPA, VCPU_MAX, WINDOW_GPA }
 import libvm.memory { GUEST_BYTES_MAX, memory_end, page_slot, pages_for }
 
 import lib.fcache { FileCache }
+import lib.fdobj { ObjTable }
+import lib.readahead { ReadAhead, RA_RUNS }
 import lib.fd { fd_chunk_bytes, FD_CHUNKS }
 import lib.flock { FlockRow, FLOCK_ROWS }
 import lib.layout {
@@ -102,6 +104,7 @@ pub struct GuestPlan
     # for one call only. A host call made with the kernel lock dropped
     # (lib.hostout) keeps its vCPU's run while another vCPU fills its own.
     run_gpa: u64
+    ra_gpa: u64             # RA_RUNS runs of RUN_BYTES: the bytes of the read-ahead runs
     task_gpa: u64           # tasks * TASK_SLOT_BYTES of task table
     fds_gpa: u64            # fd_chunks descriptor chunks
     fd_chunks: i64
@@ -115,6 +118,8 @@ pub struct GuestPlan
     names_gpa: u64          # the FileNames
     owners_gpa: u64         # the OwnerTable
     fcache_gpa: u64         # the FileCache
+    ra_table_gpa: u64       # the ReadAhead that says what the runs at ra_gpa hold
+    objs_gpa: u64           # the ObjTable of memfds, timers, rings and other objects
     synth_gpa: u64          # SYNTH_BYTES of synthesized file text, the kernel lock holder's
     # fd_chunks bools, true when a table holds the chunk. It lies between
     # pipes_gpa and refs_gpa, the range lxk zeroes at boot, so none is held.
@@ -170,7 +175,8 @@ pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
     let fd_chunks: i64 = if per_task > FD_CHUNKS_MIN then per_task else FD_CHUNKS_MIN
     let stage_gpa: u64 = POOL_GPA
     let run_gpa: u64 = stage_gpa + pages_for((tasks * STAGE_BYTES) as u64) * PAGE
-    let task_gpa: u64 = run_gpa + (VCPU_MAX as u64) * RUN_BYTES
+    let ra_gpa: u64 = run_gpa + (VCPU_MAX as u64) * RUN_BYTES
+    let task_gpa: u64 = ra_gpa + (RA_RUNS as u64) * RUN_BYTES
     let fds_gpa: u64 = task_gpa + (tasks as u64) * TASK_SLOT_BYTES
     let pipes_gpa: u64 = fds_gpa + pages_for((fd_chunks as u64) * fd_chunk_bytes()) * PAGE
     let pipe_bytes: u64 = (PIPE_SLOTS as u64) * (sizeof(PipeBuf) as u64)
@@ -185,7 +191,9 @@ pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
     let names_gpa: u64 = shm_gpa + pages_for(sizeof(ShmNames) as u64) * PAGE
     let owners_gpa: u64 = names_gpa + pages_for(sizeof(FileNames) as u64) * PAGE
     let fcache_gpa: u64 = owners_gpa + pages_for(sizeof(OwnerTable) as u64) * PAGE
-    let synth_gpa: u64 = fcache_gpa + pages_for(sizeof(FileCache) as u64) * PAGE
+    let ra_table_gpa: u64 = fcache_gpa + pages_for(sizeof(FileCache) as u64) * PAGE
+    let objs_gpa: u64 = ra_table_gpa + pages_for(sizeof(ReadAhead) as u64) * PAGE
+    let synth_gpa: u64 = objs_gpa + pages_for(sizeof(ObjTable) as u64) * PAGE
     let fd_map_gpa: u64 = synth_gpa + pages_for(SYNTH_BYTES as u64) * PAGE
     let refs_gpa: u64 = fd_map_gpa + pages_for(fd_chunks as u64) * PAGE
     let arena_map_gpa: u64 = refs_gpa + pages_for((ref_pages as u64) * REF_BYTES) * PAGE
@@ -199,12 +207,14 @@ pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
     if cow_pages < COW_MIN_PAGES
         return Err(PlanError.TooSmall)
     Ok(GuestPlan {
-        end: end, tasks: tasks, stage_gpa: stage_gpa, run_gpa: run_gpa, task_gpa: task_gpa,
+        end: end, tasks: tasks, stage_gpa: stage_gpa, run_gpa: run_gpa, ra_gpa: ra_gpa,
+        task_gpa: task_gpa,
         fds_gpa: fds_gpa, fd_chunks: fd_chunks, pipes_gpa: pipes_gpa, queues_gpa: queues_gpa,
         ptys_gpa: ptys_gpa, sched_gpa: sched_gpa,
         flock_gpa: flock_gpa, loop_gpa: loop_gpa, shm_gpa: shm_gpa,
         names_gpa: names_gpa, owners_gpa: owners_gpa, fcache_gpa: fcache_gpa,
-        synth_gpa: synth_gpa, fd_map_gpa: fd_map_gpa,
+        ra_table_gpa: ra_table_gpa, objs_gpa: objs_gpa, synth_gpa: synth_gpa,
+        fd_map_gpa: fd_map_gpa,
         refs_gpa: refs_gpa, ref_pages: ref_pages, arena_map_gpa: arena_map_gpa,
         cow_map_gpa: cow_map_gpa, arena_gpa: arena_gpa, arena_pages: arena_pages,
         cow_gpa: cow_gpa, cow_pages: cow_pages,

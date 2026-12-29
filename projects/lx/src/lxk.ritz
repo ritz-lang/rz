@@ -197,6 +197,7 @@ import lib.guestpath {
     resolved_path, walk_long_path, walk_path,
 }
 import lib.fcache { FileCache, LineSync }
+import lib.readahead { Check, ReadAhead, RunHit, RunRead, Stamp }
 import lib.names { FileNames }
 import lib.shmnames { ShmNames }
 import lib.space { AnonRange, anon_bytes, AnonError, AnonSpace, GuestBreak }
@@ -339,6 +340,7 @@ struct Task
     stage: StageState
     write_done: u64         # bytes a call that waits on a host file or stream has moved so far
     write_cap: u64          # the bytes RLIMIT_FSIZE let that call write, while its host call is out
+    ra_fill: Option<RaFill> # its read-ahead fill, while that host read is out
     xfsz: SignalOwed        # SIGXFSZ the call has earned, sent when it ends
     file_wait: FileWait     # the host file's call it has under way
     net_since: i64          # when a Wait over the mapped exchange began, in ms
@@ -459,6 +461,10 @@ var g_plan: GuestPlan
 var g_arena_used: *u8
 var g_refs: *i64
 var g_cache: *FileCache
+var g_ra: *ReadAhead
+# Counts the times a vCPU stopped for the host or a call waited: a read-ahead
+# run checked at another count is checked again before it serves.
+var g_ra_epoch: u64
 var g_segs: SegTable
 var g_maps: MapTable
 var g_names: *FileNames
@@ -562,7 +568,7 @@ var g_tty_gone: bool
 var g_stdin_tty: bool
 # A synthesized file's bytes: the plan's SYNTH_BYTES at synth_gpa.
 var g_synth: [u8]
-var g_objs: ObjTable
+var g_objs: *ObjTable
 var g_fifos: FifoTable
 var g_ptimers: TimerTable
 var g_wall: WallClock
@@ -1366,6 +1372,7 @@ fn read_pipe_bytes(id: i64, va: u64, count: u64) -> i64
 # file's line goes: another task may have its turn. The host finishes what it
 # has begun, a write whole, into and out of its own memory.
 fn drop_file_call(slot: i64)
+    g_tasks[slot].ra_fill = None
     match g_tasks[slot].file_wait
         Call(call) => close_call_fd(call)
         Turn(_) => pass
@@ -1502,6 +1509,8 @@ fn may_close(slot: i64) -> bool
 # back here, for the same bytes. One task at a time has a call on a file, so
 # one longer than a run is not cut into by another's.
 fn file_call(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> Option<i64>
+    if kind == HostCall.Write
+        ra_written(host)
     var ask: FileCall = match own_call()
         Some(call) =>
             if call.end == CallEnd.OnRing
@@ -1602,6 +1611,8 @@ fn host_call_out(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64
 
 # file_call made in place, waiting for the disk.
 fn file_call_here(kind: HostCall, host: i64, gpa: u64, n: u64, at: i64) -> i64
+    if kind == HostCall.Write
+        ra_written(host)
     let op: i64 = match kind
         Read => NATIVE_READ
         Write => NATIVE_WRITE
@@ -1686,6 +1697,163 @@ fn walk_run(how: RunWalk, buf: UserBuf, skip: u64, want: u64) -> u64
         here.advance(n)
     done
 
+# Where a read the runs serve goes: `off` of host file `host`, lxk's file
+# `file`.
+struct RaRead
+    host: i64
+    file: u64
+    off: u64
+    at: ReadAt
+
+# Whether a read names its offset or moves the descriptor's position. The runs
+# are read at an offset, so a read at the position seeks past what it took.
+enum ReadAt
+    Offset
+    Position
+
+# A read-ahead fill under way: `window` bytes for `read`, the file stamped
+# `stamp` before the host read went out.
+struct RaFill
+    read: RaRead
+    window: u64
+    stamp: Stamp
+
+# What cached_read did with one run of a transfer.
+enum RaStep
+    Served(u64)             # this many bytes came: fewer than asked at the end of the file
+    Fault                   # the user buffer took none of them
+    Failed(i64)             # the host's errno
+    Waits                   # the fill is out: the call runs again
+    Pass                    # not for the runs: the transfer reads the host itself
+
+fn waits_its_turn(wait: DiskWait) -> bool
+    match wait
+        Yield => true
+        Here => false
+
+fn ra_now() -> Check
+    Check { epoch: g_ra_epoch, ns: now_ns(CLOCK_MONOTONIC) }
+
+# Host file `host`'s size and modified time, or None when it is not a
+# regular file or the host can't say.
+fn host_stamp(host: i64) -> Option<Stamp>
+    if hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0) < 0
+        return None
+    if g_stat.kind != FileKind.File
+        return None
+    Some(Stamp { size: g_stat.size, sec: g_stat.modified.tv_sec, nsec: g_stat.modified.tv_nsec })
+
+# Where run `index`'s bytes are.
+fn ra_run_gpa(index: i64) -> u64
+    g_plan.ra_gpa + (index as u64) * RUN_BYTES
+
+# lxk is about to change host file `host`: the runs of it go.
+fn ra_written(host: i64)
+    match g_cache.file_of(host)
+        Some(file) => g_ra.drop_file(file)
+        None => pass
+
+# Host file `host`, file `file`, was opened: runs read before it changed go.
+fn ra_opened(host: i64, file: u64)
+    if not g_ra.holds(file)
+        return
+    match host_stamp(host)
+        Some(stamp) => g_ra.opened(file, stamp)
+        None => g_ra.drop_file(file)
+
+# Up to `want` bytes of host file `host` into `buf` from `done` on, at `at`
+# or the descriptor's position, from the read-ahead runs: a run that holds
+# them, checked against the host when it must be, or a new one read for
+# them. Pass when the file is not one the runs may hold.
+fn cached_read(host: i64, buf: UserBuf, done: u64, want: u64, at: Option<u64>) -> RaStep
+    match own_call()
+        Some(_) =>
+            return match g_tasks[g_cur].ra_fill
+                Some(fill) => finish_fill(buf, done, want, fill)
+                None => RaStep.Pass
+        None => g_tasks[g_cur].ra_fill = None
+    let file: u64 = match g_cache.file_of(host)
+        Some(f) => f
+        None => return RaStep.Pass
+    let place: ReadAt = match at
+        Some(_) => ReadAt.Offset
+        None => ReadAt.Position
+    # A read of a whole run reads no further than a miss of it would: the
+    # runs save it a host call only when one already holds its bytes, which
+    # a read at the position is not worth a seek to find out.
+    let whole: bool = want >= RUN_BYTES
+    if g_cache.maps_file(file) or (whole and place == ReadAt.Position) or not has_turn(host)
+        return RaStep.Pass
+    let off: u64 = match at
+        Some(start) =>
+            if start > I64_MAX - done
+                return RaStep.Pass
+            start + done
+        None =>
+            let pos: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
+            if pos < 0
+                return RaStep.Pass
+            pos as u64
+    let read = RaRead { host: host, file: file, off: off, at: place }
+    let now: Check = ra_now()
+    match g_ra.find(file, off, want)
+        Some(hit) =>
+            if not g_ra.must_check(hit.index, host, now) or run_confirmed(host, hit.index, now)
+                copy_gpa(g_plan.run_of(g_cpu), ra_run_gpa(hit.index) + hit.at, hit.got)
+                return served(@read, buf, done, hit.got)
+        None =>
+            if whole
+                return RaStep.Pass
+    let stamp: Stamp = match host_stamp(host)
+        Some(s) => s
+        None => return RaStep.Pass
+    let fill = RaFill { read: read, window: g_ra.window(file, off, want), stamp: stamp }
+    g_tasks[g_cur].ra_fill = Some(fill)
+    finish_fill(buf, done, want, fill)
+
+# Whether run `index` of host file `host` still matches the file.
+fn run_confirmed(host: i64, index: i64, now: Check) -> bool
+    match host_stamp(host)
+        Some(stamp) => g_ra.confirm(index, stamp, now)
+        None => false
+
+# The fill's host read, started or come back: once its bytes are in the
+# vCPU's file run they become a run of the table and the first `want` serve.
+fn finish_fill(buf: UserBuf, done: u64, want: u64, fill: RaFill) -> RaStep
+    let run: u64 = g_plan.run_of(g_cpu)
+    let read: @RaRead = @fill.read
+    let moved: i64 = match file_call(HostCall.Read, read.host, run, fill.window, read.off as i64)
+        Some(result) => result
+        None => return RaStep.Waits
+    g_tasks[g_cur].ra_fill = None
+    if moved < 0
+        return RaStep.Failed(moved)
+    let got: u64 = if (moved as u64) < fill.window then moved as u64 else fill.window
+    if got == 0
+        return RaStep.Served(0)
+    let made = RunRead {
+        file: read.file, host: read.host, off: read.off, asked: fill.window, got: got
+    }
+    let index: i64 = g_ra.store(@made, fill.stamp, ra_now())
+    copy_gpa(ra_run_gpa(index), run, got)
+    served(read, buf, done, if got < want then got else want)
+
+# The `n` bytes `read` asked for, now at the start of the vCPU's file run,
+# into `buf` from `done` on.
+fn served(read: @RaRead, buf: UserBuf, done: u64, n: u64) -> RaStep
+    let copied: u64 = walk_run(RunWalk.Scatter, buf, done, n)
+    if copied == 0
+        return RaStep.Fault
+    g_ra.note_read(read.file, read.off, copied)
+    match read.at
+        Offset => pass
+        Position =>
+            let past: i64 = (read.off + copied) as i64
+            let pos: i64 = hypercall(NATIVE_LSEEK, read.host, past, SEEK_SET, 0)
+            if pos < 0
+                return RaStep.Failed(pos)
+    RaStep.Served(copied)
+
 # How a transfer waits.
 enum DiskWait
     Yield                   # the task waits, and its call runs again
@@ -1710,6 +1878,23 @@ fn transfer(
         if n == 0
             drop_file_call(g_cur)
             return if done == 0 then EFAULT else done as i64
+        # The runs scatter into what the Room walk vouched for, and no more.
+        if not write and waits_its_turn(wait)
+            match cached_read(host, buf, done, n, at)
+                RaStep.Served(got) =>
+                    done += got
+                    if got < want
+                        break
+                    continue
+                RaStep.Fault =>
+                    drop_file_call(g_cur)
+                    return if done == 0 then EFAULT else done as i64
+                RaStep.Failed(e) =>
+                    return if done == 0 then e else done as i64
+                RaStep.Waits =>
+                    g_tasks[g_cur].write_done = done
+                    return 0
+                RaStep.Pass => pass
         let place: i64 = match at
             Some(off) =>
                 if off > I64_MAX - done
@@ -2708,7 +2893,9 @@ fn install_host_file(file: i64, n: i64, flags: u64, asked: u64) -> i64
                 Ok(fd) =>
                     g_fds.set_append(fd, (asked & O_APPEND) != 0)
                     g_host_refs.hold(file)
-                    g_cache.opened(file, g_names.inode(path_ino(@name.bytes, name.len)))
+                    let ino: u64 = g_names.inode(path_ino(@name.bytes, name.len))
+                    g_cache.opened(file, ino)
+                    ra_opened(file, ino)
                     g_fds.set_cloexec(fd, (flags & O_CLOEXEC) != 0)
                     return fd
                 Err(fail) => fd_errno(fail)
@@ -4072,6 +4259,7 @@ fn write_back(host: i64, gpa: u64, off: u64) -> bool
         return false
     if hypercall(NATIVE_LSEEK, host, off_i, SEEK_SET, 0) < 0
         return false
+    ra_written(host)
     let wrote: i64 = hypercall(NATIVE_WRITE, host, gpa_i, count, 0)
     let back: i64 = hypercall(NATIVE_LSEEK, host, was, SEEK_SET, 0)
     wrote == count and back >= 0
@@ -4868,12 +5056,14 @@ fn file_renamed(from: u64, to: u64)
     g_owners.rename(from, to)
     g_fifos.rename(from, to)
     g_cache.renamed(from, to)
+    g_ra.renamed(from, to)
     g_flock.renamed(from, to)
     g_reclocks.renamed(from, to)
 
 # File `ino` lost its last name: what is open or locked on it keeps it,
 # and a new file of the name is another file.
 fn file_unnamed(ino: u64)
+    g_ra.drop_file(ino)
     let key: u64 = g_cache.unnamed(ino)
     g_flock.renamed(ino, key)
     g_reclocks.renamed(ino, key)
@@ -7314,6 +7504,7 @@ fn wake_waiters(group: i64, target: i64)
 # running at once that word, not PARK_GPA, tells the host whose halt is a
 # park.
 fn park_halt(why: u64) -> i64
+    g_ra_epoch +%= 1
     store_u32(cpu_page() + PC_PARK, why as u32)
     g_ring_new = false
     unlock_kernel_idle()
@@ -7408,6 +7599,7 @@ fn idle_in_turn()
 # yielding to run again.
 fn call_ends() -> bool
     if g_sleep_ms > 0 or g_yield
+        g_ra_epoch +%= 1
         return false
     match g_run[g_cur].kind
         RunKind.Free | RunKind.Ready | RunKind.Running => true
@@ -8550,6 +8742,7 @@ fn truncate_host(host: i64, length: i64) -> i64
         match growth_allowed(host, length as u64)
             Ok(_) => pass
             Err(e) => return e
+    ra_written(host)
     hypercall(NATIVE_FTRUNCATE, host, length, 0, 0)
 
 # fallocate: a file at least `off + len` long, or with FALLOC_FL_KEEP_SIZE
@@ -8622,6 +8815,7 @@ fn grow_file(host: i64, size: u64) -> i64
     match growth_allowed(host, size)
         Ok(_) => pass
         Err(e) => return e
+    ra_written(host)
     hypercall(NATIVE_FTRUNCATE, host, size as i64, 0, 0)
 
 # posix_fadvise: advice lxk checks and has no use for.
@@ -9844,6 +10038,7 @@ fn idle_wait()
     if g_ring_out > 0 and ring_has_done(ring_mem(), RING_COUNT)
         store_u32(page + PC_IDLE, 0)
         return
+    g_ra_epoch +%= 1
     unlock_kernel_idle()
     let _woke: i64 = hypercall(Syscall.VmIdle as i64, 0, 0, 0, 0)
     interrupt_window()
@@ -17702,6 +17897,8 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_names = plan.names_gpa as *FileNames
     g_owners = plan.owners_gpa as *OwnerTable
     g_cache = plan.fcache_gpa as *FileCache
+    g_ra = plan.ra_table_gpa as *ReadAhead
+    g_objs = plan.objs_gpa as *ObjTable
     g_synth = span_at(plan.synth_gpa, SYNTH_BYTES)
     g_cow_used = plan.cow_map_gpa as *u8
     let slots: i64 = plan.fd_chunks * FD_CHUNK

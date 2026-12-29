@@ -1,0 +1,194 @@
+# The read-ahead runs: which reads a run serves, how far a miss reads, when a
+# run must be checked against the host again, and what drops it.
+import ritzlib.option { Option }
+
+import lib.readahead { Check, ReadAhead, RunHit, RunRead, Stamp, RA_RUNS }
+import lib.readrun { RUN_BYTES }
+
+const PAGE: u64 = 4096
+const FILE: u64 = 0x77
+const OTHER: u64 = 0x78
+const HOST: i64 = 9
+const STAMP: Stamp = Stamp { size: 1048576, sec: 1767000000, nsec: 5000 }
+
+fn at(epoch: u64, ns: u64) -> Check
+    Check { epoch: epoch, ns: ns }
+
+# The hit `ra` gives a read of `len` bytes at `off` of FILE. Fails the
+# calling test when it has none.
+[[test_helper]]
+fn hit(ra: @&ReadAhead, file: u64, off: u64, len: u64) -> RunHit
+    match ra.find(file, off, len)
+        Some(h) => h
+        None =>
+            assert false, "a run holds the bytes"
+            RunHit { index: -1, at: 0, got: 0 }
+
+fn read_of(file: u64, off: u64, asked: u64, got: u64) -> RunRead
+    RunRead { file: file, host: HOST, off: off, asked: asked, got: got }
+
+# A run of `len` bytes read at `off` of `file`, all of them there.
+fn stored(ra: @&ReadAhead, file: u64, off: u64, len: u64) -> i64
+    ra.store(@read_of(file, off, len, len), STAMP, at(1, 0))
+
+[[test]]
+fn test_readahead_serves_bytes_inside_a_run() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    let index: i64 = stored(@&ra, FILE, 65536, RUN_BYTES)
+    let first: RunHit = hit(@&ra, FILE, 65536, PAGE)
+    assert first.index == index
+    assert first.at == 0
+    assert first.got == PAGE
+    let inner: RunHit = hit(@&ra, FILE, 65536 + 8192, 32768)
+    assert inner.at == 8192
+    assert inner.got == 32768
+    0
+
+[[test]]
+fn test_readahead_misses_what_no_run_holds() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    let _index: i64 = stored(@&ra, FILE, 65536, RUN_BYTES)
+    assert ra.find(FILE, 0, PAGE).is_none(), "before the run"
+    assert ra.find(FILE, 65536 + RUN_BYTES, PAGE).is_none(), "past the run"
+    assert ra.find(FILE, 65536 + RUN_BYTES - 100, PAGE).is_none(), "running off its end"
+    assert ra.find(OTHER, 65536, PAGE).is_none(), "another file"
+    0
+
+[[test]]
+fn test_readahead_serves_a_short_run_to_the_end_of_the_file() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    let _index: i64 = ra.store(@read_of(FILE, 0, RUN_BYTES, 5000), STAMP, at(1, 0))
+    let tail: RunHit = hit(@&ra, FILE, 4096, PAGE)
+    assert tail.got == 904
+    assert ra.find(FILE, 5000, PAGE).is_none(), "the end of the file is the host's to report"
+    0
+
+[[test]]
+fn test_readahead_random_reads_read_only_what_they_ask_for() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    let offsets: [5]u64 = [409600, 8192, 9000000, 4096, 700000]
+    for off in offsets
+        assert ra.window(FILE, off, PAGE) == PAGE
+        ra.note_read(FILE, off, PAGE)
+    assert ra.window(FILE, 20000, 100) == PAGE, "a page at least"
+    0
+
+[[test]]
+fn test_readahead_window_grows_on_sequential_reads_to_one_run() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    var off: u64 = 0
+    var last: u64 = 0
+    for _ in 0..12
+        let w: u64 = ra.window(FILE, off, PAGE)
+        assert w >= last, "the window never shrinks while the reads go on in order"
+        assert w <= RUN_BYTES
+        last = w
+        ra.note_read(FILE, off, PAGE)
+        off += PAGE
+    assert last == RUN_BYTES, "twelve pages in order open the window to a run"
+    ra.note_read(FILE, 7 * PAGE, PAGE)
+    assert ra.window(FILE, 8 * PAGE, PAGE) == PAGE, "a jump starts the window again"
+    ra.note_read(FILE, 8 * PAGE, PAGE)
+    assert ra.window(FILE, 9 * PAGE, PAGE) == 2 * PAGE, "and it grows again from there"
+    assert ra.window(FILE, 0, PAGE) == PAGE, "a jump back reads a page"
+    0
+
+[[test]]
+fn test_readahead_window_is_per_file() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    for i in 0..8
+        ra.note_read(FILE, (i as u64) * PAGE, PAGE)
+    assert ra.window(FILE, 8 * PAGE, PAGE) == RUN_BYTES
+    assert ra.window(OTHER, 8 * PAGE, PAGE) == PAGE, "another file has not read in order"
+    0
+
+[[test]]
+fn test_readahead_large_reads_take_a_run_at_most() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    assert ra.window(FILE, 0, 3 * RUN_BYTES) == RUN_BYTES
+    assert ra.window(FILE, 0, 32768) == 32768
+    0
+
+[[test]]
+fn test_readahead_evicts_the_least_recently_used_run() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    for i in 0..RA_RUNS
+        let _index: i64 = stored(@&ra, FILE, (i as u64) * RUN_BYTES, RUN_BYTES)
+    let _touched: RunHit = hit(@&ra, FILE, 0, PAGE)
+    let newest: i64 = stored(@&ra, OTHER, 0, RUN_BYTES)
+    assert newest >= 0 and newest < RA_RUNS
+    assert ra.find(FILE, 0, PAGE).is_some(), "the run just read stays"
+    assert ra.find(FILE, RUN_BYTES, PAGE).is_none(), "the oldest untouched run went"
+    assert ra.find(OTHER, 0, PAGE).is_some(), "the new run is there"
+    var held: i64 = 0
+    for i in 0..RA_RUNS
+        if ra.find(FILE, (i as u64) * RUN_BYTES, PAGE).is_some()
+            held += 1
+    assert held == RA_RUNS - 1, "the table never holds more than RA_RUNS runs"
+    0
+
+[[test]]
+fn test_readahead_a_run_needs_no_check_until_a_wait_or_its_age() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    let index: i64 = ra.store(@read_of(FILE, 0, RUN_BYTES, RUN_BYTES), STAMP, at(3, 1000))
+    assert not ra.must_check(index, HOST, at(3, 1000)), "the same moment"
+    assert not ra.must_check(index, HOST, at(3, 1000 + 1000000)), "a millisecond on, no wait"
+    assert ra.must_check(index, HOST, at(4, 1000)), "after a wait"
+    assert ra.must_check(index, HOST, at(3, 1000 + 100000000)), "a tenth of a second on"
+    assert ra.must_check(index, HOST + 1, at(3, 1000)), "read through another descriptor"
+    0
+
+[[test]]
+fn test_readahead_a_checked_run_with_the_same_stamp_serves_on() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    let index: i64 = ra.store(@read_of(FILE, 0, RUN_BYTES, RUN_BYTES), STAMP, at(3, 0))
+    assert ra.confirm(index, STAMP, at(9, 50)), "the file did not change"
+    assert not ra.must_check(index, HOST, at(9, 50)), "checked at this wait"
+    assert ra.find(FILE, 0, PAGE).is_some()
+    0
+
+[[test]]
+fn test_readahead_a_changed_size_or_time_drops_every_run_of_the_file() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    let index: i64 = stored(@&ra, FILE, 0, RUN_BYTES)
+    let _second: i64 = stored(@&ra, FILE, RUN_BYTES, RUN_BYTES)
+    let _other: i64 = stored(@&ra, OTHER, 0, RUN_BYTES)
+    let grown: Stamp = Stamp { size: STAMP.size + 1, sec: STAMP.sec, nsec: STAMP.nsec }
+    assert not ra.confirm(index, grown, at(2, 0)), "a new size"
+    assert ra.find(FILE, 0, PAGE).is_none() and ra.find(FILE, RUN_BYTES, PAGE).is_none()
+    assert ra.find(OTHER, 0, PAGE).is_some(), "another file keeps its runs"
+    let again: i64 = stored(@&ra, FILE, 0, RUN_BYTES)
+    let touched: Stamp = Stamp { size: STAMP.size, sec: STAMP.sec, nsec: STAMP.nsec + 1 }
+    assert not ra.confirm(again, touched, at(2, 0)), "a new modified time"
+    assert ra.find(FILE, 0, PAGE).is_none()
+    0
+
+[[test]]
+fn test_readahead_open_drops_runs_of_a_file_that_changed() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    let _index: i64 = stored(@&ra, FILE, 0, RUN_BYTES)
+    assert ra.holds(FILE) and not ra.holds(OTHER)
+    ra.opened(FILE, STAMP)
+    assert ra.find(FILE, 0, PAGE).is_some(), "the same file opened again"
+    ra.opened(FILE, Stamp { size: 1, sec: STAMP.sec, nsec: STAMP.nsec })
+    assert ra.find(FILE, 0, PAGE).is_none(), "the file changed while closed"
+    assert not ra.holds(FILE)
+    0
+
+[[test]]
+fn test_readahead_a_write_or_rename_drops_the_files_runs() -> i32
+    var ra: ReadAhead = ReadAhead.empty()
+    let _a: i64 = stored(@&ra, FILE, 0, RUN_BYTES)
+    let _b: i64 = stored(@&ra, OTHER, 0, RUN_BYTES)
+    for i in 0..8
+        ra.note_read(FILE, (i as u64) * PAGE, PAGE)
+    assert ra.window(FILE, 8 * PAGE, PAGE) == RUN_BYTES, "read in order"
+    ra.drop_file(FILE)
+    assert ra.find(FILE, 0, PAGE).is_none(), "written"
+    assert ra.window(FILE, 8 * PAGE, PAGE) == PAGE, "and its read order forgotten"
+    assert ra.find(OTHER, 0, PAGE).is_some()
+    let _c: i64 = stored(@&ra, FILE, 0, RUN_BYTES)
+    ra.renamed(FILE, OTHER)
+    assert ra.find(FILE, 0, PAGE).is_none(), "the old name"
+    assert ra.find(OTHER, 0, PAGE).is_none(), "the file the rename replaced"
+    0
