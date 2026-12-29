@@ -104,7 +104,7 @@ The dispatch table gets a per-syscall flag, `SYS_LOCAL`. On the BSP every syscal
 |---|---|
 | Getpid, Yield | its own slot and its CPU's scheduler |
 | ShmWait, ShmNotify | the latch sequence and the state word are atomic (§4). The waiter registration is the waiter's own |
-| DrvIrqWait | its own cap table and its IRQ latch, owned by its home (MSI-X is aimed there, §5) |
+| DrvIrqWait | its own cap table and its IRQ latch, owned by its home (MSI-X is aimed there, §5). An ATTACH it hands back for an exchange already retired has its handle revoked before the wait returns, and a drop's follow-up is the BSP's: the wait carries its process to the BSP for those drops and back, as a forwarded call does (`syscall/runtime/stale_attach.ritz`). ShmWait and DrvNotifyWait collect the same way |
 | DrvNotifyWait | ShmNotify's posts (atomic latch bumps and CAS wakes, as ShmNotify), then DrvIrqWait's wait (#4876) |
 | CapInfo, CapCheck, CapDerive | its own cap table |
 | Mmap, Munmap | its own PML4, and frames from its CPU's cache. Only the CPU the process is on loads that PML4 (§3) |

@@ -1,0 +1,63 @@
+# The ATTACH records a wait hands back for an exchange that is already
+# retired (an app that went before the service mapped it): the record still
+# names the handle, and the handle goes before the wait returns
+# (RING1_DRIVER.md "Grants").
+#
+# A drop's follow-up changes rows the BSP owns (cap/table.ritz after_drop),
+# but the waits that collect these records run on the caller's own CPU
+# (DrvIrqWait, DrvNotifyWait and ShmWait are SYS_LOCAL). So on an AP the
+# process is carried to the BSP for the drops and back, as a forwarded
+# syscall is (SMP_USER.md §2 "Which syscalls run on the AP").
+
+import cap.types { CapEntry, CapHandle, CAP_TYPE_SHM, cap_handle_init }
+import cap.table { CapTable, cap_table_get, cap_table_lookup, cap_revoke }
+import mm.shm { shm_live }
+import proc.table { PROC_BSP_CPU }
+import proc.waitset { Collected }
+import driver_abi.wait { WaitEvent, EVENT_ATTACH }
+
+# The kernel's are arch/x86_64/percpu.ritz cpu_index and proc/sched.ritz
+# sched_forward and sched_return_home; the host tests supply their own, so
+# the move can be watched without a scheduler.
+extern fn cpu_index() -> i32
+extern fn sched_forward()
+extern fn sched_return_home()
+
+const HANDLE_INDEX_MASK: u64 = 0xFFFF_FFFF
+const HANDLE_GENERATION_SHIFT: u64 = 32
+
+# `event` is an ATTACH for a shm object `pid` holds a handle to, and that
+# object is retired.
+fn retired_attach(pid: u32, event: WaitEvent) -> bool
+    if (event.bits & EVENT_ATTACH) == 0
+        return false
+    let table: *CapTable = cap_table_get(pid)
+    if table == null
+        return false
+    let entry: *CapEntry = cap_table_lookup(table, handle_of(event))
+    entry != null and entry.cap_type == CAP_TYPE_SHM and not shm_live(entry.object_id)
+
+fn handle_of(event: WaitEvent) -> CapHandle
+    let index: u32 = (event.handle & HANDLE_INDEX_MASK) as u32
+    let generation: u32 = (event.handle >> HANDLE_GENERATION_SHIFT) as u32
+    cap_handle_init(index, generation)
+
+# Revoke the handle of each retired ATTACH among the records `got` copied out
+# for process `pid`, on the BSP: a caller on an AP goes there for them and
+# comes back. Nothing moves when no record names a retired exchange.
+pub fn drop_retired_attaches(pid: u32, got: @Collected)
+    var any: bool = false
+    for i in 0..got.count
+        if retired_attach(pid, got.events[i as i32])
+            any = true
+    if not any
+        return
+    let away: bool = cpu_index() != PROC_BSP_CPU
+    if away
+        sched_forward()
+    for i in 0..got.count
+        let event: WaitEvent = got.events[i as i32]
+        if retired_attach(pid, event)
+            cap_revoke(cap_table_get(pid), handle_of(event))
+    if away
+        sched_return_home()

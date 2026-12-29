@@ -1,0 +1,113 @@
+# syscall/runtime/stale_attach.ritz: a wait drops the handle of an ATTACH
+# whose exchange is already retired, and does it on the BSP, carrying a
+# caller on an AP there and back (the drop's follow-up is the BSP's).
+#
+# The cap tables outlive each test function, so each test uses pids of its
+# own.
+
+import cap.types { CapHandle, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
+import cap.table { CapTable, cap_table_install, cap_table_alloc, cap_table_get, cap_kernel_grant }
+import cap.table { cap_table_lookup }
+import proc.table { MAX_PROCS }
+import proc.waitset { Collected }
+import driver_abi.wait { EVENT_ATTACH, EVENT_DATA, WAIT_OUT_CAP }
+import syscall.runtime.stale_attach { drop_retired_attaches }
+
+var g_cap_tables: [MAX_PROCS]CapTable
+
+# arch/x86_64/percpu.ritz cpu_index: the CPU the test says it runs on.
+var g_cpu: i32 = 0
+# proc/sched.ritz's moves: the caller's home, and the moves made.
+var g_home: i32 = 0
+var g_forwards: i32 = 0
+var g_returns: i32 = 0
+
+pub fn cpu_index() -> i32
+    g_cpu
+
+pub fn sched_forward()
+    g_forwards = g_forwards + 1
+    g_cpu = 0
+
+pub fn sched_return_home()
+    g_returns = g_returns + 1
+    g_cpu = g_home
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    pass
+
+pub fn cpu_kick(cpu: i32)
+    pass
+
+# The hooks the mailbox and the cap table declare `extern`: no device, no
+# IPI, no AP call, no network and no page round on the host.
+pub fn driver_quiesce_object(pid: u32, object_id: u64)
+    pass
+
+pub fn net_publish_serve(pid: u64, handle: u64)
+    pass
+
+pub fn object_round_serve(pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
+    0
+
+pub fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
+    pass
+
+pub fn lapic_eoi()
+    pass
+
+pub fn ap_call_run(kind: u32) -> i32
+    -1
+
+# An shm object id no object has: a retired exchange, as shm_live sees it.
+const RETIRED_EXCHANGE: u64 = 0x7E7E
+
+fn on_cpu(cpu: i32)
+    g_cpu = cpu
+    g_home = cpu
+    g_forwards = 0
+    g_returns = 0
+
+# Process `pid`'s handle for the retired exchange, as an ATTACH gave it.
+fn attached(pid: u32) -> CapHandle
+    cap_table_install(@g_cap_tables[0])
+    cap_table_alloc(pid)
+    cap_kernel_grant(pid, CAP_TYPE_SHM, CAP_RIGHT_READ | CAP_RIGHT_WRITE, RETIRED_EXCHANGE)
+
+fn packed(h: CapHandle) -> u64
+    (h.index as u64) | ((h.generation as u64) << 32)
+
+fn held(pid: u32, h: CapHandle) -> bool
+    cap_table_lookup(cap_table_get(pid), h) != null
+
+[[test]]
+fn test_a_wait_on_an_ap_drops_a_retired_attach_on_the_bsp()
+    let h: CapHandle = attached(401)
+    assert held(401, h), "the service holds the exchange's handle"
+    on_cpu(2)
+    var got = Collected {}
+    assert got.add(packed(h), EVENT_ATTACH, WAIT_OUT_CAP), "one record"
+    drop_retired_attaches(401, @got)
+    assert not held(401, h), "the handle is gone"
+    assert g_forwards == 1 and g_returns == 1, "carried to the BSP and back once"
+    assert g_cpu == 2, "and back home"
+
+[[test]]
+fn test_a_wait_on_the_bsp_drops_in_place()
+    let h: CapHandle = attached(402)
+    on_cpu(0)
+    var got = Collected {}
+    assert got.add(packed(h), EVENT_ATTACH, WAIT_OUT_CAP), "one record"
+    drop_retired_attaches(402, @got)
+    assert not held(402, h), "the handle is gone"
+    assert g_forwards == 0 and g_returns == 0, "no move"
+
+[[test]]
+fn test_records_that_drop_nothing_move_nothing()
+    let h: CapHandle = attached(403)
+    on_cpu(2)
+    var got = Collected {}
+    assert got.add(packed(h), EVENT_DATA, WAIT_OUT_CAP), "a record that is no ATTACH"
+    drop_retired_attaches(403, @got)
+    assert held(403, h), "a DATA record leaves the handle"
+    assert g_forwards == 0, "and nothing moves"

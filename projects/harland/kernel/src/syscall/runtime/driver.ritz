@@ -108,10 +108,11 @@ import cap.types {
     CAP_TYPE_VM, CAP_RIGHT_CREATE, CAP_RIGHT_READ, CAP_RIGHT_RECV, cap_handle_init,
 }
 import cap.table {
-    CapTable, cap_process_has, cap_table_get, cap_table_lookup, cap_revoke, cap_irq_owner,
+    CapTable, cap_process_has, cap_table_get, cap_table_lookup, cap_irq_owner,
     cap_irq_owner_move,
 }
-import mm.shm { shm_live, shm_detach_expired }
+import mm.shm { shm_detach_expired }
+import syscall.runtime.stale_attach { drop_retired_attaches }
 import proc.table {
     BLOCK_WAIT, PROC_BSP_CPU, WAIT_SET_CHILDREN, proc_current, proc_current_pid, proc_current_slot,
     proc_block, proc_unblock_current, proc_reap_pending, proc_on_cpu, proc_child_exit_pending,
@@ -135,7 +136,7 @@ import syscall.runtime.poll {
 }
 import vm.svm { runner_has_news }
 import driver_abi.wait {
-    WaitRequest, WaitSource, WaitEvent, EVENT_ATTACH, EVENT_DATA, EVENT_INPUT, EVENT_STDIN,
+    WaitRequest, WaitSource, WaitEvent, EVENT_DATA, EVENT_INPUT, EVENT_STDIN,
     EVENT_CHILD,
     WAIT_FLAGS, SOURCE_CAP, SOURCE_FD, SOURCE_FD_ROOM, SOURCE_VM, EVENT_SPACE,
     WAIT_INPUT, WAIT_STDIN, WAIT_CHILD, WAIT_KEEP_INBOX,
@@ -355,21 +356,6 @@ fn copy_request(pid: u32, ureq: *WaitRequest, plan: @&WaitPlan) -> RequestCheck
         deadline_ms: req.deadline,
     })
 
-# An ATTACH record copied out for an object that is already retired (an
-# app that exited before the service mapped its exchange): the record still
-# names the handle, and the handle goes before the wait returns
-# (RING1_DRIVER.md "Grants"). Any other record, or a live object, is left.
-fn drop_if_retired(pid: u32, event: WaitEvent)
-    if (event.bits & EVENT_ATTACH) == 0
-        return
-    let object_id: u64 = match held_object(pid, event.handle, CAP_TYPE_SHM)
-        Some(id) => id
-        None => return
-    if not shm_live(object_id)
-        let index: u32 = (event.handle & 0xFFFFFFFF) as u32
-        let generation: u32 = (event.handle >> 32) as u32
-        cap_revoke(cap_table_get(pid), cap_handle_init(index, generation))
-
 # Collect for the calling process (`pid`) under `plan` into `out`, parking
 # on its wait set until something matches or TSC `deadline` passes: 0 (the IRQ
 # record was copied), 2 (events without the IRQ) or 1 (the deadline), with
@@ -407,8 +393,8 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, plan: @WaitPlan, out: RequestOut,
             var i: u32 = 0
             while i < got.count
                 *(out.out + i as u64) = got.events[i as i32]
-                drop_if_retired(pid, got.events[i as i32])
                 i = i + 1
+            drop_retired_attaches(pid, @got)
             (*ureq).out_count = got.count
             result = if got.irq then 0 else 2
             break
