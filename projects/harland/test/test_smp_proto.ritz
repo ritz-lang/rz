@@ -61,8 +61,16 @@
 #   and run its handler), wait.pause (the `cpu_pause` spin, until the mailbox
 #   holds something), and wait.done once every answer is in. The handler:
 #   serve.lock (a leaf lock), serve.edit, serve.unlock, serve.answer. It
-#   never waits. Under a Keep mutation the wait sets a request aside
-#   (wait.keep) and answers it after (wait.kept), as `mbox_kept_request` does.
+#   never waits. A wait sets aside each request above its level, and a CALL
+#   (wait.keep), and answers it after (wait.kept), as sync/mbox.ritz keep()
+#   does; the Keep mutations set aside more.
+# - An edit chasing its process (sync/mbox.ritz EditChase, the hold in
+#   mbox_settle_chases): chase.read (load the process's `on` word),
+#   chase.post (a locked op), chase.wait (take the reply), chase.mark (on
+#   the first MOVED, `xchg` the published chase), chase.clear once served.
+#   The owner: serve.take, serve.owner (MOVED unless the process is on it),
+#   serve.answer; then move.mine, move.hold (no move while a sender chases
+#   the process), move.publish.
 # - Lesser-class pick (proc/table.ritz announce_best): pick.announce (`xchg`
 #   the rank to beat), pick.recheck (a process of a better class on this CPU
 #   RUNNING: announce that class and run it), else run the lesser one in user
@@ -96,9 +104,9 @@ const BLOCKED: i64 = 2
 const SEEN: i64 = 0         # the seq the sleeper last saw (ShmWait's `seen`)
 
 # ---------------------------------------------------------------------------
-# A state is 90 bytes: memory, then each CPU's pc, flags, registers and
+# A state is 95 bytes: memory, then each CPU's pc, flags, registers and
 # store buffer, then the "a check failed" flag, then the moves case's words,
-# then the wait-rule case's.
+# then the wait-rule case's, then the chase case's.
 # Every value fits a byte.
 
 const NCPU: i64 = 3
@@ -127,10 +135,17 @@ const WMB: i64 = 68
 const MB_W: i64 = 6         # 2 * NCPU
 const LOCK: i64 = 86        # a leaf lock the request handlers take
 const FIN0: i64 = 87        # FIN0 + i: 1 once CPU i's own wait ended
-const SW: i64 = 90
+
+# The chase case's words: the CPU the chased process is on (1 or 2), the
+# sender's published chase, the one reply, then the owners' requests
+# (chase_req).
+const P_ON: i64 = 90
+const CHASE: i64 = 91
+const CREPLY: i64 = 92
+const SW: i64 = 95
 
 struct St
-    w: [90]u8
+    w: [95]u8
 
 const NOREG: i64 = -1
 
@@ -196,6 +211,7 @@ enum Mut
     KeepAllRequests         # a wait answers nothing and keeps every request for after it
     LockWhileWaiting        # a wait holds the leaf lock the handlers take
     HandlerWaits            # a handler waits for its own CPU's wait to end
+    NoChaseHold             # a CPU moves a process that a sender is chasing
 
 enum Verdict
     Holds
@@ -204,6 +220,7 @@ enum Verdict
     BadState    # the state word holds neither RUNNING nor BLOCKED
     Lost        # the consumer finished without every message
     Full        # a producer found its slot taken (only where the case forbids it)
+    Chased      # an edit was posted more often than its bound (the chase case)
 
 struct Run
     states: i64
@@ -220,6 +237,7 @@ var g_init: St
 var g_want_mask: i64        # the consumer's mask at the end, or 0: no consumer
 var g_never_full: bool      # a producer waiting in post.wait_free is a failure
 var g_wait_rule: bool       # the end is every wait ended and every request answered
+var g_chase: bool           # the sender's post count (CPU 0's reg 2) is bounded
 
 fn at(base: i64) -> Addr
     Addr { base: base, ix: NOREG }
@@ -450,11 +468,14 @@ fn mover_owner_prog(m: Mut)
     o_jmp("idle.sleep", top)
     patch(all, here())
 
-# A cross-CPU wait (SMP_SCALE.md 4.4). A request's kind: a flush
-# (KERNEL_INVLPG, which every wait answers today) or an owner's edit (UNMAP,
-# OBJECT, CAP_INSERT, a revoke, a steal), which a wait today sets aside.
+# A cross-CPU wait (SMP_SCALE.md 4.4). A request's kind, in levels: a flush
+# (KERNEL_INVLPG), an owner's edit (UNMAP, OBJECT, CAP_INSERT, a revoke), or
+# a CALL, which runs only at a safe point. A wait's level is the highest kind
+# it asks for; it serves every request up to its level but CALL, and keeps
+# the rest for after it (sync/mbox.ritz mbox_wait).
 const KIND_FLUSH: i64 = 1
 const KIND_OWNER: i64 = 2
+const KIND_CALL: i64 = 3
 const WAIT_OVER: i64 = 9    # reg 1 once the CPU's own wait ended
 
 # One request a waiter sends: to `cpu`, of `kind`.
@@ -489,23 +510,31 @@ fn answer_prog(m: Mut, me: i64, from: i64)
     o_xchg("serve.unlock", 0, at(LOCK), imm(0))
     o_xadd("serve.answer", 0, answer(from, me), imm(1))
 
+# Whether a wait of `level` sets a request of `kind` aside until it ends.
+fn kept_in_wait(m: Mut, level: i64, kind: i64) -> bool
+    match m
+        Mut.KeepAllRequests => true
+        Mut.KeepOwnerRequests => kind != KIND_FLUSH
+        _ => kind == KIND_CALL or kind > level
+
 # The request from `from` just taken, its kind in r0: answered at once, or
-# under a Keep mutation set aside in its kept register while the wait lasts.
-fn serve_prog(m: Mut, me: i64, from: i64)
-    if m == Mut.KeepOwnerRequests or m == Mut.KeepAllRequests
-        let over: i64 = o_beq("wait.keep", 1, imm(WAIT_OVER), 0)
-        var flush: i64 = -1
-        if m == Mut.KeepOwnerRequests
-            flush = o_beq("wait.keep", 0, imm(KIND_FLUSH), 0)
-        o_addi("wait.keep", kept_reg(me, from), 1)
-        let kept: i64 = o_jmp("wait.keep", 0)
-        patch(over, here())
-        if flush >= 0
-            patch(flush, here())
-        answer_prog(m, me, from)
-        patch(kept, here())
-    else
-        answer_prog(m, me, from)
+# set aside in its kept register while a wait of `level` lasts.
+fn serve_prog(m: Mut, me: i64, from: i64, level: i64)
+    let over: i64 = o_beq("wait.keep", 1, imm(WAIT_OVER), 0)
+    var keeps: [3]i64 = [-1, -1, -1]
+    for kind in KIND_FLUSH..KIND_CALL + 1
+        if kept_in_wait(m, level, kind)
+            keeps[kind - 1] = o_beq("wait.keep", 0, imm(kind), 0)
+    let serve: i64 = o_jmp("wait.keep", 0)
+    for pc in keeps
+        if pc >= 0
+            patch(pc, here())
+    o_addi("wait.keep", kept_reg(me, from), 1)
+    let kept: i64 = o_jmp("wait.keep", 0)
+    patch(over, here())
+    patch(serve, here())
+    answer_prog(m, me, from)
+    patch(kept, here())
 
 # CPU `me` (the one being written) posts `asks`, then waits for their answers
 # in the one loop the rule allows: each turn takes the answers that came,
@@ -516,6 +545,10 @@ fn serve_prog(m: Mut, me: i64, from: i64)
 # Answers counted: r1; scratch r0; kept requests r2, r3.
 fn waiter_prog(m: Mut, asks: [Ask])
     let me: i64 = g_cur
+    var level: i64 = 0
+    for a in asks
+        if a.kind > level
+            level = a.kind
     if m == Mut.LockWhileWaiting
         lock_prog("wait.lock")
     for a in asks
@@ -544,10 +577,71 @@ fn waiter_prog(m: Mut, asks: [Ask])
         if from != me
             o_xchg("wait.serve", 0, req(me, from), imm(0))
             let none: i64 = o_beq("wait.serve", 0, imm(0), 0)
-            serve_prog(m, me, from)
+            serve_prog(m, me, from, level)
             patch(none, here())
     o_await_any("wait.pause", at(WMB + me * MB_W), MB_W)
     o_jmp("wait.pause", top)
+
+# An edit chasing its process across moves (sync/mbox.ritz EditChase,
+# mbox_settle_chases). The reply: served, or MOVED (the process left first).
+const SERVED: i64 = 1
+const MOVED: i64 = 2
+
+# The posts the chase case allows the sender: the first, one more after the
+# MOVED that publishes the chase, and one after the move already past its
+# hold when the chase was published.
+const CHASE_POSTS: i64 = 3
+
+# The word holding owner `cpu`'s (1 or 2) one request.
+fn chase_req(cpu: i64) -> Addr
+    at(CREPLY + cpu)
+
+# CPU 0 sending one edit to the CPU its process is on, asking again where it
+# went on each MOVED, and publishing its chase (chase.mark) on the first.
+# The CPU read: r0, the reply: r1, the posts: r2, chasing: r3.
+fn chase_sender_prog()
+    let top: i64 = o_load("chase.read", 0, at(P_ON))
+    o_addi("chase.post", 2, 1)
+    let to2: i64 = o_bne("chase.post", 0, imm(1), 0)
+    o_xchg("chase.post", 1, chase_req(1), imm(1))
+    let posted: i64 = o_jmp("chase.post", 0)
+    patch(to2, here())
+    o_xchg("chase.post", 1, chase_req(2), imm(1))
+    patch(posted, here())
+    o_await_any("chase.wait", at(CREPLY), 1)
+    o_load("chase.wait", 1, at(CREPLY))
+    o_store("chase.wait", at(CREPLY), imm(0))
+    let served: i64 = o_beq("chase.wait", 1, imm(SERVED), 0)
+    o_bne("chase.mark", 3, imm(0), top)
+    o_xchg("chase.mark", 3, at(CHASE), imm(1))
+    o_addi("chase.mark", 3, 1)
+    o_jmp("chase.mark", top)
+    patch(served, here())
+    o_store("chase.clear", at(CHASE), imm(0))
+
+# CPU `me` (1 or 2) forever: at each safe point it serves its request, as
+# MOVED when the process is not on it; then, with the process on it, it
+# moves it to the other CPU at once, unless a sender chases it
+# (move.hold). The adversary: the process moves as often as any
+# interleaving allows. Scratch: r0, r1, r3.
+fn chase_owner_prog(m: Mut, me: i64)
+    let top: i64 = o_xchg("serve.take", 0, chase_req(me), imm(0))
+    let none: i64 = o_beq("serve.take", 0, imm(0), 0)
+    o_load("serve.owner", 1, at(P_ON))
+    let gone: i64 = o_bne("serve.owner", 1, imm(me), 0)
+    o_store("serve.answer", at(CREPLY), imm(SERVED))
+    let answered: i64 = o_jmp("serve.answer", 0)
+    patch(gone, here())
+    o_store("serve.answer", at(CREPLY), imm(MOVED))
+    patch(answered, here())
+    patch(none, here())
+    o_load("move.mine", 1, at(P_ON))
+    o_bne("move.mine", 1, imm(me), top)
+    if m != Mut.NoChaseHold
+        o_load("move.hold", 3, at(CHASE))
+        o_bne("move.hold", 3, imm(0), top)
+    o_store("move.publish", at(P_ON), imm(3 - me))
+    o_jmp("move.publish", top)
 
 # ---------------------------------------------------------------------------
 # The machine.
@@ -815,6 +909,8 @@ fn state_ok(s: *St) -> Verdict
         for c in 0..NCPU
             if waits_for_slot(s, c)
                 return Verdict.Full
+    if g_chase and rg(s, 0, 2) > CHASE_POSTS
+        return Verdict.Chased
     let st: i64 = get(s, PSTATE)
     if st != RUNNING and st != BLOCKED
         return Verdict.BadState
@@ -896,6 +992,7 @@ fn machine_reset()
     g_want_mask = 0
     g_never_full = false
     g_wait_rule = false
+    g_chase = false
 
 fn on_cpu(c: i64)
     g_cur = c
@@ -1036,6 +1133,65 @@ fn case_wait(m: Mut, shape: Shape, kind: i64) -> Run
             waiter_prog(m, [Ask { cpu: 0, kind: kind }, Ask { cpu: 1, kind: kind }])
     check()
 
+# Waits of different levels that ask each other.
+enum Mix
+    FlushMeetsOwner     # 0 asks 1 for an edit; 1 asks 0 for a flush
+    MixedRing           # 0 asks 1 for an edit, 1 asks 2 for a flush, 2 asks 0 for an edit
+    CallMeetsOwner      # 0 (the BSP) CALLs 1, which asks 0 for an edit
+    CallMeetsAll        # 0 CALLs 1; 1 asks 2 and 0 for edits; 2 asks 0 and 1 for flushes
+    CallBothWays        # 0 and 1 CALL each other: the cycle only the BSP sending CALL rules out
+
+fn case_levels(m: Mut, mix: Mix) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, RUNNING)
+    g_wait_rule = true
+    match mix
+        Mix.FlushMeetsOwner =>
+            on_cpu(0)
+            waiter_prog(m, [Ask { cpu: 1, kind: KIND_OWNER }])
+            on_cpu(1)
+            waiter_prog(m, [Ask { cpu: 0, kind: KIND_FLUSH }])
+        Mix.MixedRing =>
+            on_cpu(0)
+            waiter_prog(m, [Ask { cpu: 1, kind: KIND_OWNER }])
+            on_cpu(1)
+            waiter_prog(m, [Ask { cpu: 2, kind: KIND_FLUSH }])
+            on_cpu(2)
+            waiter_prog(m, [Ask { cpu: 0, kind: KIND_OWNER }])
+        Mix.CallMeetsOwner =>
+            on_cpu(0)
+            waiter_prog(m, [Ask { cpu: 1, kind: KIND_CALL }])
+            on_cpu(1)
+            waiter_prog(m, [Ask { cpu: 0, kind: KIND_OWNER }])
+        Mix.CallMeetsAll =>
+            on_cpu(0)
+            waiter_prog(m, [Ask { cpu: 1, kind: KIND_CALL }])
+            on_cpu(1)
+            waiter_prog(m, [Ask { cpu: 2, kind: KIND_OWNER }, Ask { cpu: 0, kind: KIND_OWNER }])
+            on_cpu(2)
+            waiter_prog(m, [Ask { cpu: 0, kind: KIND_FLUSH }, Ask { cpu: 1, kind: KIND_FLUSH }])
+        Mix.CallBothWays =>
+            on_cpu(0)
+            waiter_prog(m, [Ask { cpu: 1, kind: KIND_CALL }])
+            on_cpu(1)
+            waiter_prog(m, [Ask { cpu: 0, kind: KIND_CALL }])
+    check()
+
+# An edit whose process CPUs 1 and 2 move between them without end: the
+# sender's posts stay within CHASE_POSTS, so the chase ends.
+fn case_chase(m: Mut) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, RUNNING)
+    put(@g_init, P_ON, 1)
+    g_chase = true
+    on_cpu(0)
+    chase_sender_prog()
+    on_cpu(1)
+    chase_owner_prog(m, 1)
+    on_cpu(2)
+    chase_owner_prog(m, 2)
+    check()
+
 fn holds(r: Run) -> bool
     r.states > 0 and r.verdict == Verdict.Holds
 
@@ -1104,6 +1260,29 @@ fn test_wait_rule_three_cpus_each_waiting_on_both_others_finish() -> i32
 [[test]]
 fn test_wait_rule_a_lone_waiter_finishes() -> i32
     assert holds(case_wait(Mut.Clean, Shape.Lone, KIND_OWNER))
+    assert holds(case_wait(Mut.Clean, Shape.Lone, KIND_CALL)), "the BSP's CALL"
+    0
+
+[[test]]
+fn test_wait_levels_a_flush_wait_keeps_edits_and_still_finishes() -> i32
+    assert holds(case_levels(Mut.Clean, Mix.FlushMeetsOwner)), "pair"
+    assert holds(case_levels(Mut.Clean, Mix.MixedRing)), "ring"
+    0
+
+[[test]]
+fn test_wait_levels_the_bsps_call_finishes_against_any_wait() -> i32
+    assert holds(case_levels(Mut.Clean, Mix.CallMeetsOwner)), "an edit wait"
+    assert holds(case_levels(Mut.Clean, Mix.CallMeetsAll)), "edit and flush waits"
+    0
+
+[[test]]
+fn test_chase_an_edit_whose_process_keeps_moving_ends_within_three_posts() -> i32
+    assert holds(case_chase(Mut.Clean))
+    0
+
+[[test]]
+fn test_wait_levels_calls_both_ways_deadlock() -> i32
+    assert red(case_levels(Mut.Clean, Mix.CallBothWays), Verdict.Stuck)
     0
 
 # ---------------------------------------------------------------------------
@@ -1213,15 +1392,18 @@ fn test_mut_wake_clear_after_pick_is_caught() -> i32
     assert red(case_moves(Mut.ClearAfterPick), Verdict.Stuck)
     0
 
-# A wait that keeps owner requests for after it, as mbox_kept_request does:
-# sound while only one CPU waits, and for mutual flushes; two CPUs that wait
-# on each other's owner edits each keep the other's request for good.
+# An edit wait that keeps edits for after it: sound while only one CPU
+# waits, and for mutual flushes; two CPUs that wait on each other's edits
+# each keep the other's request for good, and so do the BSP's CALL wait and
+# the edit wait of the CPU it called.
 [[test]]
 fn test_mut_keep_owner_requests_deadlocks_mutual_waiters() -> i32
     assert holds(case_wait(Mut.KeepOwnerRequests, Shape.Lone, KIND_OWNER)), "only the BSP waits"
     assert holds(case_wait(Mut.KeepOwnerRequests, Shape.Pair, KIND_FLUSH)), "mutual flushes"
     assert red(case_wait(Mut.KeepOwnerRequests, Shape.Pair, KIND_OWNER), Verdict.Stuck), "pair"
     assert red(case_wait(Mut.KeepOwnerRequests, Shape.Ring, KIND_OWNER), Verdict.Stuck), "ring"
+    let call: Run = case_levels(Mut.KeepOwnerRequests, Mix.CallMeetsOwner)
+    assert red(call, Verdict.Stuck), "the BSP's CALL"
     0
 
 # A wait that serves nothing deadlocks even on flushes.
@@ -1244,4 +1426,11 @@ fn test_mut_lock_held_while_waiting_is_caught() -> i32
 fn test_mut_handler_that_waits_is_caught() -> i32
     assert holds(case_wait(Mut.HandlerWaits, Shape.Lone, KIND_OWNER)), "nobody waits on the waiter"
     assert red(case_wait(Mut.HandlerWaits, Shape.Pair, KIND_OWNER), Verdict.Stuck)
+    0
+
+# A CPU that moves a process a sender is chasing: the process can leave
+# each CPU before the edit reaches it, and the sender posts without end.
+[[test]]
+fn test_mut_no_chase_hold_chases_forever() -> i32
+    assert red(case_chase(Mut.NoChaseHold), Verdict.Chased)
     0

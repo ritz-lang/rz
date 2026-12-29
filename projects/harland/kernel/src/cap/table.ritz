@@ -6,13 +6,12 @@
 # A table is owned by the CPU its process is on (docs/SMP_USER.md §2:
 # proc/table.ritz proc_on_cpu), and only that CPU
 # writes its entries. A grant into a table on another CPU is a CAP_INSERT
-# request (sync/mbox.ritz): the BSP posts it and waits for CAP_INSERT_DONE,
-# and the owner writes the entry at its next safe point (cap_insert_serve).
-# Only the BSP waits on another CPU; every grant into another process's
-# table runs there (CapGrant and the kernel's grants are not SYS_LOCAL), so
-# an AP inserts only into the tables of processes on it. The process cannot
-# move meanwhile: a move to the BSP has to be run there, and a move off it
-# is the BSP's own, and it is busy waiting.
+# request (sync/mbox.ritz), from any CPU: the sender waits for
+# CAP_INSERT_DONE in mbox_wait, and the owner writes the entry, with the
+# entry it was copied from, in its own wait or at its next safe point
+# (cap_insert_serve). A process that left the CPU before the request was
+# served is not written there: the reply says it moved, and the sender asks
+# the CPU it is on now.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -22,8 +21,9 @@ import mm.heap_use { HeapUse }
 import mm.shm { shm_unmap, shm_forget_pid, shm_retire, shm_closes_on_drop, shm_is_anonymous }
 import driver_abi.wait { EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
 import proc.waitset { shm_latch_create, shm_latch_drop, shm_latch_held, waitset_forget_pid }
-import proc.table { MAX_PROCS, PROC_BSP_CPU, proc_on_cpu }
-import sync.mbox { MboxMsg, MBOX_CAP_INSERT, MBOX_CAP_INSERT_DONE, mbox_msg, mbox_post, mbox_wait_reply }
+import proc.table { MAX_PROCS, proc_on_cpu }
+import sync.mbox { MboxMsg, EditChase, MBOX_CAP_INSERT, MBOX_CAP_INSERT_DONE, MBOX_MOVED }
+import sync.mbox { mbox_msg, mbox_post, mbox_wait_reply }
 import arch.x86_64.cpu_map { MAX_CPUS, cpu_map_started }
 # The kernel's is arch/x86_64/percpu.ritz cpu_index (SMP_USER.md §2 "The
 # cpu-index hook").
@@ -258,17 +258,41 @@ pub fn cap_table_get(pid: u32) -> *CapTable
 # Capability Operations
 # ============================================================================
 
-# The id of the last CAP_INSERT the BSP sent: a reply carrying another is a
-# late one.
-var cap_insert_id: u64 = 0
+# The id of the last CAP_INSERT each CPU sent (the sender alone writes its
+# own): a reply carrying another is a late one.
+var cap_insert_ids: [64]u64
 # CAP_INSERTs each CPU has served (the owner's count).
 var cap_inserts_served: [64]u64
 
 fn is_invalid(h: CapHandle) -> bool
     h.index == 0xFFFFFFFF
 
-# Write the entry into `table`'s first free slot, on the CPU that owns it.
-fn table_put(table: *CapTable, cap_type: u8, rights: u32, object_id: u64) -> CapHandle
+# The entry a copy was made from (a grant, a seed, a narrowing): revoking it,
+# or freeing its table, revokes the copy. Serial 0 names none.
+struct CapSource
+    serial: u64
+    index: u32
+    generation: u32
+
+fn no_source() -> CapSource
+    CapSource { serial: 0, index: 0, generation: 0 }
+
+fn source_of(table: *CapTable, handle: CapHandle) -> CapSource
+    CapSource { serial: table.serial, index: handle.index, generation: handle.generation }
+
+# CAP_INSERT's arguments: arg[1] the rights above the type, arg[2] the
+# source's table serial, arg[3] the object, arg[4] the source's index above
+# its generation.
+const RIGHTS_SHIFT: u64 = 8
+const TYPE_MASK: u64 = 0xFF
+const INDEX_SHIFT: u64 = 32
+const LOW_MASK: u64 = 0xFFFF_FFFF
+
+# Write the entry, copied from `src`, into `table`'s first free slot, on the
+# CPU that owns it.
+fn table_put(
+    table: *CapTable, cap_type: u8, rights: u32, object_id: u64, src: CapSource,
+) -> CapHandle
     if table == 0 as *CapTable
         return cap_handle_invalid()
     var i: i32 = 0
@@ -279,7 +303,9 @@ fn table_put(table: *CapTable, cap_type: u8, rights: u32, object_id: u64) -> Cap
             (*table).entries[i].object_id = object_id
             (*table).entries[i].generation = (*table).next_generation
             (*table).entries[i].flags = 0
-            table.entries[i].src_serial = 0
+            table.entries[i].src_serial = src.serial
+            table.entries[i].src_index = src.index
+            table.entries[i].src_generation = src.generation
 
             let gen: u32 = (*table).next_generation
             (*table).next_generation = (*table).next_generation + 1
@@ -294,26 +320,47 @@ fn table_put(table: *CapTable, cap_type: u8, rights: u32, object_id: u64) -> Cap
         i = i + 1
     cap_handle_invalid()
 
-# CAP_INSERT to `cpu`, the CPU process `pid` is on, and its reply's handle.
-fn insert_remote(cpu: i32, pid: u32, cap_type: u8, rights: u32, object_id: u64) -> CapHandle
-    cap_insert_id = cap_insert_id + 1
+# CAP_INSERT to `cpu`, the CPU process `pid` was on, and its reply's handle;
+# None when the process moved off `cpu` before it was served.
+fn insert_remote(
+    cpu: i32, pid: u32, cap_type: u8, rights: u32, object_id: u64, src: CapSource,
+) -> Option<CapHandle>
+    let me: i32 = cpu_index()
+    if not (0 <= me < MAX_CPUS)
+        unreachable("a CAP_INSERT sent from no CPU")
+    let id: u64 = cap_insert_ids[me] + 1
+    cap_insert_ids[me] = id
     var req: MboxMsg = mbox_msg(MBOX_CAP_INSERT)
     req.pid = pid as u64
-    req.arg[0] = cap_insert_id
-    req.arg[1] = cap_type as u64
-    req.arg[2] = rights as u64
-    req.arg[3] = object_id
+    req.arg = [
+        id,
+        ((rights as u64) << RIGHTS_SHIFT) | cap_type as u64,
+        src.serial,
+        object_id,
+        ((src.index as u64) << INDEX_SHIFT) | src.generation as u64,
+    ]
     mbox_post(cpu, req)
-    cap_handle_unpack(mbox_wait_reply(MBOX_CAP_INSERT_DONE, cpu, cap_insert_id).arg[1])
+    let done: MboxMsg = mbox_wait_reply(MBOX_CAP_INSERT_DONE, cpu, id)
+    if (done.flags & MBOX_MOVED) != 0
+        return None
+    Some(cap_handle_unpack(done.arg[1]))
 
-# sync/mbox.ritz's handler for CAP_INSERT, on the CPU process `pid` is on
-# (its `extern` hook): the entry alone. The BSP made the shm latch before it
-# asked. The packed handle, index 0xFFFFFFFF when refused.
-pub fn cap_insert_serve(pid: u64, cap_type: u32, rights: u32, object_id: u64) -> u64
+# sync/mbox.ritz's handler for CAP_INSERT `req`, on the CPU its process is
+# on (its `extern` hook): the entry alone. The sender made the shm latch
+# before it asked. The packed handle, index 0xFFFFFFFF when refused.
+pub fn cap_insert_serve(req: @MboxMsg) -> u64
     let me: i32 = cpu_index()
     if me >= 0 and me < MAX_CPUS
         cap_inserts_served[me] = cap_inserts_served[me] + 1
-    cap_handle_pack(table_put(cap_table_get(pid as u32), cap_type as u8, rights, object_id))
+    let src = CapSource {
+        serial: req.arg[2],
+        index: (req.arg[4] >> INDEX_SHIFT) as u32,
+        generation: (req.arg[4] & LOW_MASK) as u32,
+    }
+    let cap_type: u8 = (req.arg[1] & TYPE_MASK) as u8
+    let rights: u32 = ((req.arg[1] >> RIGHTS_SHIFT) & LOW_MASK) as u32
+    let table: *CapTable = cap_table_get(req.pid as u32)
+    cap_handle_pack(table_put(table, cap_type, rights, req.arg[3], src))
 
 # CAP_INSERTs CPU `cpu` has served (the smp-user boot test).
 pub fn cap_inserts_served_count(cpu: i32) -> u64
@@ -323,9 +370,14 @@ pub fn cap_inserts_served_count(cpu: i32) -> u64
 
 # Insert a new capability into the table, on the CPU that owns it: here, or
 # a CAP_INSERT to the CPU its process is on. Returns a handle to the
-# capability, or invalid handle on failure (the table is full, or an AP
-# asked for a table on another CPU, which only the BSP may do).
+# capability, or invalid handle on failure (the table is full).
 pub fn cap_table_insert(table: *CapTable, cap_type: u8, rights: u32, object_id: u64) -> CapHandle
+    insert_copy(table, cap_type, rights, object_id, no_source())
+
+# cap_table_insert of a copy of `src`, which the entry records with it.
+fn insert_copy(
+    table: *CapTable, cap_type: u8, rights: u32, object_id: u64, src: CapSource,
+) -> CapHandle
     if table == 0 as *CapTable
         return cap_handle_invalid()
     let pid: u32 = (*table).pid
@@ -338,19 +390,30 @@ pub fn cap_table_insert(table: *CapTable, cap_type: u8, rights: u32, object_id: 
     if cap_type == CAP_TYPE_SHM and not shm_latch_create(object_id, pid as u64)
         return cap_handle_invalid()
 
-    let me: i32 = cpu_index()
-    let owner: i32 = proc_on_cpu(pid as u64)
-    var h: CapHandle = cap_handle_invalid()
-    if owner == me or cpu_map_started(owner) == 0
-        h = table_put(table, cap_type, rights, object_id)
-    else if me == PROC_BSP_CPU
-        h = insert_remote(owner, pid, cap_type, rights, object_id)
+    let h: CapHandle = put_where_on(table, cap_type, rights, object_id, src)
 
     # Refused: a latch made for this handle goes, unless an earlier handle
     # for the object holds it
     if is_invalid(h) and cap_type == CAP_TYPE_SHM and not had_latch
         shm_latch_drop(object_id, pid as u64)
     h
+
+# The entry written into `table` by the CPU its process is on: here, or a
+# CAP_INSERT there, asked again where the process went on each MOVED (the
+# chase ends with this call).
+fn put_where_on(
+    table: *CapTable, cap_type: u8, rights: u32, object_id: u64, src: CapSource,
+) -> CapHandle
+    let pid: u32 = (*table).pid
+    let me: i32 = cpu_index()
+    var chase = EditChase.new(pid as u64)
+    while true
+        let owner: i32 = proc_on_cpu(pid as u64)
+        if owner == me or cpu_map_started(owner) == 0
+            return table_put(table, cap_type, rights, object_id, src)
+        match insert_remote(owner, pid, cap_type, rights, object_id, src)
+            Some(made) => return made
+            None => chase.moved()
 
 # Look up a capability by handle
 # Returns pointer to entry or null if invalid
@@ -440,10 +503,8 @@ pub fn cap_grant(from_table: *CapTable, handle: CapHandle, to_table: *CapTable, 
     let effective_rights: u32 = grantable_rights(entry.cap_type, entry.rights) & new_rights
 
     # Insert into recipient's table
-    let copy: CapHandle = cap_table_insert(
-        to_table, entry.cap_type, effective_rights, entry.object_id)
-    note_source(to_table, copy, from_table, handle)
-    return copy
+    return insert_copy(
+        to_table, entry.cap_type, effective_rights, entry.object_id, source_of(from_table, handle))
 
 # A new capability in `table` of the type of its `source`, on `object_id`, a
 # narrower object the caller has checked `source` covers. Revoking `source`
@@ -454,21 +515,7 @@ pub fn cap_table_narrow(
     let entry: *CapEntry = cap_table_lookup(table, source)
     if entry == null
         return cap_handle_invalid()
-    let made: CapHandle = cap_table_insert(table, entry.cap_type, rights, object_id)
-    note_source(table, made, table, source)
-    made
-
-# Record in `copy`'s entry of `to` that it was copied from `source` of `from`,
-# so revoking `source` (or freeing `from`) revokes it. No-op for a refused insert.
-fn note_source(to: *CapTable, copy: CapHandle, from: *CapTable, source: CapHandle)
-    if is_invalid(copy)
-        return
-    let entry: *CapEntry = cap_table_lookup(to, copy)
-    if entry == null
-        return
-    entry.src_serial = from.serial
-    entry.src_index = source.index
-    entry.src_generation = source.generation
+    insert_copy(table, entry.cap_type, rights, object_id, source_of(table, source))
 
 # `asked` as a process of job `from` may ask it of a grant into one of job
 # `to`: without INHERIT inside one job. So what a session's processes inherit
@@ -520,9 +567,8 @@ pub fn cap_seed(from_table: *CapTable, handle: CapHandle, to_table: *CapTable) -
     if not cap_may_seed(entry.cap_type, entry.rights)
         return cap_handle_invalid()
     let rights: u32 = entry.rights & ~CAP_RIGHT_SEED
-    let copy: CapHandle = cap_table_insert(to_table, entry.cap_type, rights, entry.object_id)
-    note_source(to_table, copy, from_table, handle)
-    return copy
+    let src: CapSource = source_of(from_table, handle)
+    return insert_copy(to_table, entry.cap_type, rights, entry.object_id, src)
 
 # ============================================================================
 # Query Operations

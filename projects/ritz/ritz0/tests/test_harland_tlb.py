@@ -31,6 +31,7 @@ import ritzlib.option
 import mm.pmm { PAGE_SIZE, pmm_irqsave, pmm_init, pmm_mark_region_free, pmm_alloc_page }
 import mm.vmm { PTE_PRESENT, PTE_WRITABLE, PTE_DEVICE, PTE_ADDR_MASK, vmm_map_page_in, vmm_pte_in, vmm_free_pml4, vmm_pml4_loaded_on }
 import mm.tlb { TLB_CLEAR, TLB_QUARANTINE, tlb_unmap_on }
+import sync.mbox { MboxMsg }
 
 var g_mem: [266240]u8
 var g_bm: [65536]u8
@@ -50,8 +51,12 @@ pub fn ap_call_run(kind: u32) -> i32
     -1
 
 # cap/table.ritz's CAP_INSERT hook (AGAST #4881): nothing here inserts.
-pub fn cap_insert_serve(pid: u64, cap_type: u32, rights: u32, object_id: u64) -> u64
+pub fn cap_insert_serve(req: @MboxMsg) -> u64
     0xFFFFFFFF
+
+# proc/table.ritz's hook: no process here is on another CPU.
+pub fn proc_on_cpu(pid: u64) -> i32
+    0
 
 # syscall/runtime/net.ritz's NET_PUBLISH hook (AGAST #6076): nothing here publishes.
 pub fn net_publish_serve(pid: u64, handle: u64)

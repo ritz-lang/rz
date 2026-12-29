@@ -27,14 +27,17 @@ import mm.page_radix { NODE_PAGES }
 import mm.pager { pager_notify }
 import mm.pagewait { page_wait_ask_again, page_wait_refuse }
 import proc.table { proc_on_cpu }
-import sync.mbox { MBOX_OBJECT, MBOX_OBJECT_DONE, MboxMsg, mbox_msg, mbox_post, mbox_wait_reply }
+import sync.mbox {
+    MBOX_MOVED, EditChase, MBOX_OBJECT, MBOX_OBJECT_DONE, MboxMsg, mbox_msg, mbox_post
+}
+import sync.mbox { mbox_wait_reply }
 import syscall.errno { Errno }
 
 # The kernel's is arch/x86_64/percpu.ritz cpu_index.
 extern fn cpu_index() -> i32
 
-# The last request's id.
-var request_id: u64 = 0
+# The id of the last request each CPU sent (the sender alone writes its own).
+var request_ids: [64]u64
 
 # Put the pages of `run` of object `id` through `round`: how many changed.
 # On return every mapper's CPU has answered, and the frames of an Evict or a
@@ -69,18 +72,27 @@ fn tell_mappers(id: u64, part: PageRun, round: Round)
         serve_on(proc_on_cpu(m.pid as u64), m.pid as u64, ask)
 
 # Do `ask` on `cpu`, the CPU its process is on, and wait until it is done. A
-# process that moves here meanwhile has left its space unloaded there, and
-# runs nowhere until this CPU has its answer.
+# process that left `cpu` before the request was served is asked again on
+# the CPU it is on now (the reply carries MBOX_MOVED; EditChase bounds the
+# chase), or served here.
 fn serve_on(cpu: i32, pid: u64, ask: ServeAsk)
-    if cpu < 0 or cpu >= MAX_CPUS or cpu == cpu_index()
-        filemap_serve(ask)
-        return
-    request_id = request_id + 1
-    var req: MboxMsg = mbox_msg(MBOX_OBJECT)
-    req.pid = pid
-    req.arg = [request_id, ask.pml4, ask.vaddr, ask.object, packed(ask)]
-    mbox_post(cpu, req)
-    let _ = mbox_wait_reply(MBOX_OBJECT_DONE, cpu, request_id)
+    let me: i32 = cpu_index()
+    if not (0 <= me < MAX_CPUS)
+        unreachable("a page round asked from no CPU")
+    var chase = EditChase.new(pid)
+    var owner: i32 = cpu
+    while 0 <= owner < MAX_CPUS and owner != me
+        let id: u64 = request_ids[me] + 1
+        request_ids[me] = id
+        var req: MboxMsg = mbox_msg(MBOX_OBJECT)
+        req.pid = pid
+        req.arg = [id, ask.pml4, ask.vaddr, ask.object, packed(ask)]
+        mbox_post(owner, req)
+        if (mbox_wait_reply(MBOX_OBJECT_DONE, owner, id).flags & MBOX_MOVED) == 0
+            return
+        chase.moved()
+        owner = proc_on_cpu(pid)
+    filemap_serve(ask)
 
 # A request's pages and operation in one word: the first page (32 bits), how
 # many (16), the operation.

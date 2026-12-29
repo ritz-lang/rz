@@ -6,9 +6,9 @@ Slice 2 of #4881 drops the BSP-only gates and adds CAP_INSERT:
   waiters from any CPU (the lock-free CAS and kick of proc/table.ritz);
   proc/waitset.ritz's wakes are tested by behaviour in
   test_harland_waitset.py.
-* A grant into a process's table runs on the CPU that process is on: the
-  BSP posts CAP_INSERT and waits for CAP_INSERT_DONE with the handle, and
-  the AP writes its own table at its next safe point.
+* A grant into a process's table runs on the CPU that process is on: any
+  CPU posts CAP_INSERT and waits for CAP_INSERT_DONE with the handle, and
+  the owner writes its own table in its wait or at its next safe point.
 * A CPU waiting for a reply keeps a FORWARD or RETURN that arrives meanwhile
   as the move it is (counted), never as a dropped stray.
 * The shm detach sweep edits BSP-owned rows and may post UNMAP and wait, so
@@ -44,7 +44,9 @@ def _code(path):
 
 
 def _body(code, name):
-    m = re.search(rf"^(?:pub\s+)?fn {name}\(.*?(?=^\S)", code + "\nEND", re.M | re.S)
+    # The body runs to the next line that starts in column 0, but the close
+    # of a signature split over lines.
+    m = re.search(rf"^(?:pub\s+)?fn {name}\(.*?(?=^[^\s)])", code + "\nEND", re.M | re.S)
     assert m, f"fn {name} not found"
     return m.group(0)
 
@@ -60,24 +62,29 @@ def test_cap_insert_is_a_mailbox_request_and_reply():
     code = _code(MBOX)
     assert re.search(r"pub const MBOX_CAP_INSERT: u32 = 11\b", code)
     assert re.search(r"pub const MBOX_CAP_INSERT_DONE: u32 = 12\b", code)
-    assert "extern fn cap_insert_serve(pid: u64, cap_type: u32, rights: u32, object_id: u64) -> u64" in code
+    assert "extern fn cap_insert_serve(req: @MboxMsg) -> u64" in code
     handle = _body(code, "mbox_handle")
     branch = handle[handle.index("msg.kind == MBOX_CAP_INSERT"):]
     branch = branch[:branch.index("else")]
-    assert "cap_insert_serve(msg.pid" in branch and "mbox_msg(MBOX_CAP_INSERT_DONE)" in branch
+    assert "cap_insert_serve(@msg)" in branch and "mbox_msg(MBOX_CAP_INSERT_DONE)" in branch
     assert "mbox_post(msg.from as i32" in branch, branch
 
 
 def test_a_grant_is_written_by_the_cpu_its_process_is_on():
     code = _code(CAP_TABLE)
-    insert = _body(code, "cap_table_insert")
-    # The latch first (BSP-owned), then the owner: here, or a CAP_INSERT.
-    assert insert.index("shm_latch_create(") < insert.index("proc_on_cpu(")
-    assert "insert_remote(" in insert and "table_put(" in insert
+    insert = _body(code, "insert_copy")
+    # The latch first (BSP-owned), then the owner: here, or a CAP_INSERT,
+    # asked again where the process moved to.
+    assert insert.index("shm_latch_create(") < insert.index("put_where_on(")
+    where = _body(code, "put_where_on")
+    assert "proc_on_cpu(" in where and "EditChase" in where
+    assert "insert_remote(" in where and "table_put(" in where
+    assert "PROC_BSP_CPU" not in where
     remote = _body(code, "insert_remote")
     assert remote.index("mbox_post(") < remote.index("mbox_wait_reply(MBOX_CAP_INSERT_DONE")
-    # Only the BSP waits on another CPU (SMP_USER.md §2 "No deadlock").
-    assert "PROC_BSP_CPU" in _body(code, "cap_table_insert")
+    assert "MBOX_MOVED" in remote
+    # Any CPU inserts remotely (SMP_USER.md §2 "No deadlock").
+    assert "PROC_BSP_CPU" not in insert
     serve = _body(code, "cap_insert_serve")
     assert "table_put(" in serve and "shm_latch_create" not in serve
     # The IRQ grant claims first and releases on a refused insert: it never
@@ -88,12 +95,14 @@ def test_a_grant_is_written_by_the_cpu_its_process_is_on():
     assert "irq_owner_release(" in grant
 
 
-def test_the_tlb_reply_wait_sets_other_kinds_aside():
-    # mbox_wait_reply and mbox_req's wait are host-tested (test_mbox.ritz,
-    # test_mbox_req.ritz: moves spent, late replies dropped); TLB's wait
-    # must go through the same mbox_set_aside.
-    body = _body(_code(TLB), "tlb_next_reply")
-    assert "mbox_set_aside(" in body, body
+def test_the_tlb_waits_are_the_one_mailbox_wait():
+    # mbox_wait is host-tested (test_mbox.ritz, test_mbox_req.ritz: requests
+    # served or kept by level, moves spent, late replies dropped); TLB's
+    # waits must go through it, not a loop of their own.
+    code = _code(TLB)
+    assert "mbox_take(" not in code
+    assert "mbox_wait_reply(MBOX_UNMAP_DONE" in _body(code, "tlb_unmap_on")
+    assert "mbox_wait(MBOX_KERNEL_INVLPG_DONE" in _body(code, "tlb_kernel_shootdown")
 
 
 def test_only_the_bsp_sweeps_the_detach_timeout():

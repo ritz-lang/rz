@@ -334,18 +334,28 @@ handler takes a leaf lock for its edit. Every run ends with each wait over
 and no request left unanswered. Each part of the rule has a mutation that
 turns it red (a final state with a CPU still waiting):
 
-- **A wait that sets owner requests aside for later**, as
-  `mbox_kept_request` does today. This is sound while only one CPU waits,
-  and for two CPUs that ask each other only for flushes, which every wait
-  already answers. Two CPUs that ask each other for owner edits deadlock.
+- **A wait that sets owner edits aside for later.** This is sound while
+  only one CPU waits, and for two CPUs that ask each other only for
+  flushes, which every wait answers. Two CPUs that ask each other for
+  owner edits deadlock, and so does the BSP's CALL against an edit wait.
 - **A wait that answers nothing** deadlocks even on flushes.
 - **A lock held across the wait** deadlocks with one waiter, because the
   CPU that must answer spins on it.
 - **A handler that waits** deadlocks two mutual waiters.
 
-In the kernel the rule is one wait primitive (SMP_USER.md section 2, "No
-deadlock"). Every reply wait goes through it, and it replaces the guards
-that keep a wait, or the request that starts one, on the BSP.
+In the kernel the rule is one wait primitive, `mbox_wait` (SMP_USER.md
+section 2, "No deadlock"). Every reply wait goes through it. Requests have
+levels: flush, edit, and safe point (CALL, NET_PUBLISH). A wait serves
+every request up to the level of the reply it waits for and keeps the
+rest for the drain. So a flush wait inside a kfree never edits owner state
+under the code it interrupted, and a CALL, which may wait in its callee,
+runs only at a safe point. The model's `case_levels` checks the mix, and
+shows that two CPUs CALLing each other deadlock, which is why only the BSP
+sends CALL. An edit whose process moved off the CPU before it was served
+is answered `MBOX_MOVED` and sent again where the process is now. From
+that reply on, no CPU moves the process until the edit is served
+(`EditChase`, `mbox_settle_chases`), so the chase ends within three posts
+(`case_chase`).
 
 Mailbox sizing changes with it, and has: the MAX_PROCS+2 bound is replaced
 by credit. Each sender holds at most `MBOX_CREDIT` (8) messages in any one

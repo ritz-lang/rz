@@ -21,7 +21,9 @@
 # sender can have in one ring at once:
 #
 #   requests  1: UNMAP, KERNEL_INVLPG, CAP_INSERT and OBJECT are each waited
-#             for with no timeout. CALL and the boot ping's PING_WINDOW
+#             for with no timeout, and a CPU runs one wait at a time: a
+#             handler never waits (mbox_wait stops if one does), and a drain
+#             runs outside any wait. CALL and the boot ping's PING_WINDOW
 #             PINGs time out (sync/mbox_req.ritz), and a CPU that misses
 #             one is sent nothing more, so a timeout leaves at most the
 #             PING_WINDOW it waited on
@@ -35,10 +37,16 @@
 # timed-out ping window left in a silent CPU's ring that then sends it a
 # no-timeout request: PING_WINDOW + 1 request + 1 reply + 1 wake + 1 publish
 # = 8, exactly MBOX_CREDIT, with no slack. A new message kind, or a wider
-# PING_WINDOW, needs MBOX_CREDIT raised with it.
+# PING_WINDOW, needs MBOX_CREDIT raised with it. The bound holds whichever
+# CPUs send, so a ring never fills and a sender never retries a post: a post
+# past its credit stops instead.
 #
 # test/test_smp_proto.ritz models the post and take steps below on TSO; each
 # step's comment names its step in that model ("post.reserve", ...).
+#
+# A CPU waits for another's reply only in mbox_wait, which serves requests
+# while it waits (SMP_USER.md §2 "No deadlock"; test/test_smp_proto.ritz
+# case_wait and case_levels model it).
 #
 # The kick (KICK_VECTOR) only marks this CPU's `pc_kick_pending`. Messages
 # are handled at a safe point, never in the IRQ: the idle loop
@@ -53,13 +61,17 @@
 # so the ring runs as an ordinary host program.
 
 import ritzlib.option
+import ritzlib.strview { StrView }
 import klog { klog, klog_dec }
 import io { cpu_pause, compiler_barrier, memory_barrier, rdtsc }
 import sync.kicktime { kick_sent }
 import arch.x86_64.cpu_map { MAX_CPUS, cpu_apic_ids }
+import sync.spin { spin_held_count }
 
 # percpu.ritz: this CPU's cpu_map index.
 extern fn cpu_index() -> i32
+# tsc.ritz: whether the TSC is past `deadline`.
+extern fn deadline_passed(deadline: u64) -> bool
 # apic.ritz: a fixed IPI to one APIC ID, and this CPU's EOI.
 extern fn lapic_send_fixed_ipi(dest_apic: u32, vector: u8)
 extern fn lapic_eoi()
@@ -68,10 +80,12 @@ extern fn ap_call_run(kind: u32) -> i32
 # mm/tlb.ritz: serve an UNMAP or KERNEL_INVLPG on this CPU (the owner);
 # the reply's arg[1].
 extern fn tlb_serve(kind: u32, pml4: u64, vaddr: u64, pages: u64, mode: u64) -> u64
-# cap/table.ritz: write a capability into process `pid`'s table, which this
-# CPU owns (the process is on it); the packed handle, index 0xFFFFFFFF when
-# refused.
-extern fn cap_insert_serve(pid: u64, cap_type: u32, rights: u32, object_id: u64) -> u64
+# cap/table.ritz: write the capability CAP_INSERT `req` describes into its
+# process's table, which this CPU owns (the process is on it); the packed
+# handle, index 0xFFFFFFFF when refused.
+extern fn cap_insert_serve(req: @MboxMsg) -> u64
+# proc/table.ritz: the CPU process `pid` is on.
+extern fn proc_on_cpu(pid: u64) -> i32
 # syscall/runtime/net.ritz: run process `pid`'s NetPublish of `handle` as
 # the Net seat's owner. No reply: the caller already left.
 extern fn net_publish_serve(pid: u64, handle: u64)
@@ -83,12 +97,14 @@ extern fn object_round_serve(pml4: u64, vaddr: u64, object: u64, what: u64) -> u
 # Every mailbox post sends it.
 pub const KICK_VECTOR: u8 = 240
 
-# Message kinds. Requests come from the BSP, but KERNEL_INVLPG from any CPU
-# (a kfree on an AP can trim the heap); each reply goes to `from`.
+# Message kinds. Any CPU sends requests but CALL, which only the BSP sends
+# (apcall.ritz): no wait runs a CALL, so two CPUs that CALLed each other
+# would each wait for the other's drain. Each reply goes to `from`.
 pub const MBOX_CALL: u32 = 1        # run AP call arg[1]; reply CALL_DONE
 pub const MBOX_CALL_DONE: u32 = 2   # arg[0] the request id, arg[1] the status (i64)
 pub const MBOX_PING: u32 = 3        # reply PONG echoing arg[0]
 pub const MBOX_PONG: u32 = 4        # arg[0] the PING's arg[0]
+# An UNMAP, CAP_INSERT or OBJECT reply may carry MBOX_MOVED.
 # Owner-side unmap (SMP_USER.md §3, mm/tlb.ritz): clear `pages` leaves from
 # arg[2] in PML4 arg[1] (arg[4]: TLB_CLEAR or TLB_QUARANTINE), flushing
 # them if that space is loaded here; reply UNMAP_DONE. pid names the process.
@@ -125,6 +141,11 @@ pub const MBOX_NET_PUBLISH: u32 = 13
 pub const MBOX_OBJECT: u32 = 14
 pub const MBOX_OBJECT_DONE: u32 = 15     # arg[0] the request id, arg[1] leaves changed
 
+# A reply's flag: the process the request named had left this CPU before it
+# was served, so nothing was done; the sender asks the CPU it is on now. Only
+# the CPU a process is on moves it, so the check and the edit see one owner.
+pub const MBOX_MOVED: u16 = 1
+
 # A message body: 56 bytes, so with `seq` a slot is one 64-byte line.
 pub struct MboxMsg
     kind: u32
@@ -150,6 +171,11 @@ pub const MBOX_SLOTS: u64 = MBOX_CREDIT * (MAX_CPUS as u64)
 # kernel heap (mbox_install) before mbox_init. A host test installs its own
 # buffer.
 var mbox_slots: *MboxSlot = null
+# The edits a flush wait took and kept for the drain, after the rings in the
+# same bytes: CPU `from`'s kept by CPU `to` at owed_index(to, from) (the
+# owner alone). One per sender is enough: a sender runs one wait at a time,
+# so it has at most one edit in flight to a CPU.
+var mbox_kept_edit: *Option<MboxMsg> = null
 # The next ticket a producer draws (lock xadd from any CPU).
 var mbox_tail: [64]u64
 # The next ticket the owner takes (the owner alone).
@@ -171,26 +197,40 @@ var mbox_owed_count: [4096]u32
 # Bit `from` of CPU `to`'s word: a FORWARD or RETURN from `from` is in `to`'s
 # ring, not yet taken.
 var mbox_wake_from: [64]u64
-# A NET_PUBLISH a reply wait took, kept for this CPU's next drain (the owner
+# Edits kept in mbox_kept_edit, per CPU (the owner alone).
+var mbox_kept_edits: [64]u32
+# A NET_PUBLISH a wait took, kept for this CPU's next drain (the owner
 # alone). One per CPU is enough: its sender (net.ritz) keeps at most one in
 # flight across the machine.
 var mbox_kept_publish: [64]Option<MboxMsg>
-# A request a reply wait took, kept the same way. One per CPU is enough: only
-# the BSP sends the kinds kept here, one at a time.
-var mbox_kept_request: [64]Option<MboxMsg>
+# A CALL a wait took, kept the same way. One per CPU is enough: only the BSP
+# sends CALL, one at a time, and sends nothing more to a CPU that left one
+# unanswered (sync/mbox_req.ritz).
+var mbox_kept_call: [64]Option<MboxMsg>
+# The kind of the request whose handler this CPU runs (the owner alone): a
+# handler never waits, and mbox_wait checks it.
+var mbox_serving: [64]Option<u32>
+# The process each CPU's edit is chasing across moves (EditChase), 0 for
+# none. Written only by its CPU; read by a CPU about to move a process.
+var mbox_chasing: [64]u64
 
 # A message of `kind` from this CPU, arguments zero.
 pub fn mbox_msg(kind: u32) -> MboxMsg
     MboxMsg { kind: kind, from: cpu_index() as u16, flags: 0, pid: 0, arg: [0, 0, 0, 0, 0] }
 
-# Bytes mbox_install must provide: one cache line per slot, every CPU.
-pub fn mbox_storage_bytes() -> u64
+fn ring_bytes() -> u64
     (MAX_CPUS as u64) * MBOX_SLOTS * (sizeof(MboxSlot) as u64)
 
-# Point the rings at `mem`. `mem` stays for the life of the boot and holds
-# mbox_storage_bytes() bytes.
+# Bytes mbox_install must provide: one cache line per slot, every CPU, and
+# room for a kept edit per pair of CPUs.
+pub fn mbox_storage_bytes() -> u64
+    ring_bytes() + (MAX_CPUS as u64) * (MAX_CPUS as u64) * (sizeof(Option<MboxMsg>) as u64)
+
+# Point the rings and the kept edits at `mem`. `mem` stays for the life of
+# the boot and holds mbox_storage_bytes() bytes.
 pub fn mbox_install(mem: *u8)
     mbox_slots = mem as *MboxSlot
+    mbox_kept_edit = (mem + (ring_bytes() as i64)) as *Option<MboxMsg>
 
 fn slot_of(cpu: i32, ticket: u64) -> *MboxSlot
     let index: u64 = (cpu as u64) * MBOX_SLOTS + ticket % MBOX_SLOTS
@@ -201,6 +241,9 @@ fn valid_cpu(cpu: i32) -> bool
 
 fn owed_index(to: i32, from: i32) -> i64
     (to as i64) * (MAX_CPUS as i64) + (from as i64)
+
+fn kept_edit_of(to: i32, from: i32) -> *Option<MboxMsg>
+    mbox_kept_edit + owed_index(to, from)
 
 fn is_wake(kind: u32) -> bool
     kind == MBOX_FORWARD or kind == MBOX_RETURN
@@ -223,7 +266,12 @@ pub fn mbox_init()
         for from in 0..MAX_CPUS
             mbox_owed_count[owed_index(cpu, from)] = 0
         mbox_kept_publish[cpu] = None
-        mbox_kept_request[cpu] = None
+        mbox_kept_call[cpu] = None
+        mbox_kept_edits[cpu] = 0
+        mbox_serving[cpu] = None
+        mbox_chasing[cpu] = 0
+        for from in 0..MAX_CPUS
+            *kept_edit_of(cpu, from) = None
         var i: u64 = 0
         while i < MBOX_SLOTS
             (*slot_of(cpu, i)).seq = i
@@ -341,13 +389,15 @@ pub fn mbox_take(cpu: i32) -> Option<MboxMsg>
     Some(msg)
 
 # Work for CPU `cpu`'s safe point: a published message at the head, a kick
-# not drained since, or a message a reply wait kept.
+# not drained since, or a message a wait kept.
 pub fn mbox_has_work(cpu: i32) -> bool
     if not valid_cpu(cpu)
         return false
     if atomic_load(@pc_kick_pending[cpu]) != 0
         return true
-    if mbox_kept_publish[cpu].is_some() or mbox_kept_request[cpu].is_some()
+    if mbox_kept_publish[cpu].is_some() or mbox_kept_call[cpu].is_some()
+        return true
+    if mbox_kept_edits[cpu] != 0
         return true
     atomic_load(@(*slot_of(cpu, mbox_head[cpu])).seq) == mbox_head[cpu] + 1
 
@@ -401,71 +451,237 @@ pub fn mbox_owed(to: i32, from: i32) -> u64
         return 0
     atomic_load(@mbox_owed_count[owed_index(to, from)]) as u64
 
-# A message a reply wait took that is not its reply: a FORWARD or RETURN
-# needs nothing more (the take spent its wake; the pick runs the process); a
-# NET_PUBLISH is kept for the next drain, as the wait runs inside kernel code
-# that is no safe point to serve it, and dropping it would leave its
-# sender's gate shut. A KERNEL_INVLPG is answered here: its sender waits for
-# this CPU, which may be waiting for its sender, and the flush touches only
-# this CPU's TLB, so it is safe in the middle of kernel code. Any other
-# request is kept for the next drain, as it changes state this code may be
-# halfway through. What is left is a stray.
-pub fn mbox_set_aside(msg: MboxMsg)
-    if msg.kind == MBOX_NET_PUBLISH
-        let me: i32 = cpu_index()
-        if valid_cpu(me)
-            mbox_kept_publish[me] = Some(msg)
-    else if msg.kind == MBOX_KERNEL_INVLPG
-        mbox_handle(msg)
-    else if is_kept_request(msg.kind)
-        mbox_keep_request(msg)
-    else if not is_wake(msg.kind)
-        mbox_drop_stray(msg)
+# A request's level (test/test_smp_proto.ritz case_levels): a wait serves
+# every request up to the level of the reply it waits for, and keeps the
+# rest for the drain.
+enum Level
+    Flush       # touches only this CPU's TLB, or nothing: PING, KERNEL_INVLPG
+    Edit        # changes owner state: UNMAP, OBJECT, CAP_INSERT
+    SafePoint   # served only by a drain: CALL, NET_PUBLISH
 
-fn is_kept_request(kind: u32) -> bool
+# The level of request `kind`; None for a reply or a wake.
+fn level_of(kind: u32) -> Option<Level>
     match kind
-        MBOX_CALL | MBOX_PING | MBOX_UNMAP | MBOX_CAP_INSERT | MBOX_OBJECT => true
-        _ => false
+        MBOX_PING | MBOX_KERNEL_INVLPG => Some(Level.Flush)
+        MBOX_UNMAP | MBOX_OBJECT | MBOX_CAP_INSERT => Some(Level.Edit)
+        MBOX_CALL | MBOX_NET_PUBLISH => Some(Level.SafePoint)
+        _ => None
 
-fn mbox_keep_request(msg: MboxMsg)
+# The level of a wait for reply `kind`: a flush ack's wait may run in the
+# middle of any kernel code (a kfree that trims the heap), so it serves no
+# edit; every other wait sits where its caller expects owner edits.
+fn wait_level(kind: u32) -> Level
+    match kind
+        MBOX_KERNEL_INVLPG_DONE | MBOX_PONG => Level.Flush
+        _ => Level.Edit
+
+fn serves(wait: Level, request: Level) -> bool
+    match request
+        Flush => true
+        Edit => wait == Level.Edit
+        SafePoint => false
+
+# The line logged before the kernel stops on a broken wait rule.
+fn log_broken(what: StrView, value: i64)
+    klog("[mbox] ")
+    klog(what)
+    klog_dec(value)
+    klog("\n")
+
+# Run `msg`'s handler, marked as running so a wait inside it stops.
+fn serve(me: i32, msg: MboxMsg)
+    mbox_serving[me] = Some(msg.kind)
+    mbox_handle(msg)
+    mbox_serving[me] = None
+
+# Keep request `msg` for the drain: the one CALL, the one NET_PUBLISH, or
+# its sender's one edit. A second is a broken bound, and stops the kernel.
+fn keep(me: i32, msg: MboxMsg)
+    let from: i32 = msg.from as i32
+    if msg.kind == MBOX_NET_PUBLISH
+        mbox_kept_publish[me] = Some(msg)
+    else if msg.kind == MBOX_CALL
+        if mbox_kept_call[me].is_some()
+            log_broken("a second CALL to keep: from cpu ", from as i64)
+            unreachable("a CPU was sent two CALLs at once")
+        mbox_kept_call[me] = Some(msg)
+    else
+        let slot: *Option<MboxMsg> = kept_edit_of(me, from)
+        match *slot
+            Some(_) =>
+                klog("[mbox] a second edit to keep: kind ")
+                klog_dec(msg.kind as i64)
+                klog(" from cpu ")
+                klog_dec(from as i64)
+                klog("\n")
+                unreachable("a CPU had two edits in flight to one CPU")
+            None => pass
+        *slot = Some(msg)
+        mbox_kept_edits[me] = mbox_kept_edits[me] + 1
+
+# A message a wait of level `wait` took that is not its reply: a request it
+# serves runs now, one it does not is kept for the drain, a wake needs
+# nothing more (the take spent it; the pick runs the process), and a reply
+# nobody waits for is a stray.
+fn met_in_wait(me: i32, wait: Level, msg: MboxMsg)
+    match level_of(msg.kind)
+        Some(level) =>
+            if serves(wait, level)
+                serve(me, msg)
+            else
+                keep(me, msg)
+        None =>
+            if not is_wake(msg.kind)
+                mbox_drop_stray(msg)
+
+# Whether deadline `until` has passed; never for None.
+fn passed(until: Option<u64>) -> bool
+    match until
+        Some(deadline) => deadline_passed(deadline)
+        None => false
+
+# This CPU, about to wait for another: it stops the kernel if the wait is
+# inside a request handler or holds a lock.
+fn waiting_cpu() -> i32
     let me: i32 = cpu_index()
-    if not valid_cpu(me) or mbox_kept_request[me].is_some()
-        mbox_drop_stray(msg)
-        return
-    mbox_kept_request[me] = Some(msg)
+    if not valid_cpu(me)
+        unreachable("a mailbox wait on no CPU")
+    match mbox_serving[me]
+        Some(serving) =>
+            log_broken("a request handler waited: kind ", serving as i64)
+            unreachable("a request handler waited")
+        None => pass
+    if spin_held_count(me) != 0
+        log_broken("a wait with a lock held: cpu ", me as i64)
+        unreachable("a wait held a lock")
+    me
 
-# Spins of mbox_wait_reply before its one log line (several seconds).
+# Spins of mbox_wait before its one log line (several seconds).
 const WAIT_SLOW_SPINS: u64 = 0x40000000
 
-# Wait on this CPU's mailbox for the `kind` reply from CPU `from` to request
-# `id`, as long as it takes: the BSP's wait for an owner that serves its
-# mailbox at every safe point (SMP_USER.md §2 "No deadlock"). Other
-# messages are set aside (mbox_set_aside); a `kind` reply to another
-# request is a late one, dropped. Logs once if the owner is slow.
-pub fn mbox_wait_reply(kind: u32, from: i32, id: u64) -> MboxMsg
-    let me: i32 = cpu_index()
+# Wait on this CPU's mailbox for the next reply of `kind`, until `until`
+# passes (None: as long as it takes); None once it has passed. The caller
+# checks the reply's sender and id. Every turn serves the requests met up to
+# the wait's level and keeps the rest for the drain (SMP_USER.md §2 "No
+# deadlock"). Holds no lock and is never called from a handler: it stops the
+# kernel if either is broken. Logs once if the reply is slow.
+pub fn mbox_wait(kind: u32, until: Option<u64>) -> Option<MboxMsg>
+    let me: i32 = waiting_cpu()
     var spins: u64 = 0
     while true
         match mbox_take(me)
             Some(m) =>
-                if m.kind == kind and m.from as i32 == from and m.arg[0] == id
-                    return m
                 if m.kind == kind
-                    mbox_drop_stray(m)
-                else
-                    mbox_set_aside(m)
+                    return Some(m)
+                met_in_wait(me, wait_level(kind), m)
             None =>
+                if passed(until)
+                    return None
                 spins = spins + 1
                 if spins == WAIT_SLOW_SPINS
                     klog("[mbox] still waiting for a reply: kind ")
                     klog_dec(kind as i64)
-                    klog(" from cpu ")
-                    klog_dec(from as i64)
                     klog("\n")
                 cpu_pause()
 
-# Handle one message on its owner. Short and never blocking.
+# Wait (mbox_wait) for the `kind` reply from CPU `from` to request `id`, as
+# long as it takes; a `kind` reply to another request is a late one, dropped.
+pub fn mbox_wait_reply(kind: u32, from: i32, id: u64) -> MboxMsg
+    while true
+        match mbox_wait(kind, None)
+            Some(m) =>
+                if m.from as i32 == from and m.arg[0] == id
+                    return m
+                mbox_drop_stray(m)
+            None => unreachable("a wait with no deadline gave up")
+
+# An edit's sender chasing its process across moves (SMP_USER.md §2 "A move
+# during an edit"). On the first MBOX_MOVED reply the sender publishes the
+# process, and from then on no CPU moves it until the chase is dropped
+# (mbox_settle_chases). So an edit is posted at most three times: the first,
+# the one after the MOVED that published the chase, and one more if a move
+# was already past its hold then (test/test_smp_proto.ritz case_chase).
+# Dropping it withdraws what it published.
+pub struct EditChase
+    pid: u64
+    cpu: Option<i32>            # the CPU it published on; None until a MOVED
+
+impl EditChase
+    # A chase of an edit to process `pid`, published at its first MOVED.
+    pub fn new(pid: u64) -> EditChase
+        EditChase { pid: pid, cpu: None }
+
+    # The edit came back MOVED. Publishes the chase, once; the locked xchg
+    # orders it before the caller reads where the process is now, which the
+    # bound needs (chase.mark, then chase.read).
+    pub fn moved(self: @&EditChase)
+        if self.cpu.is_some()
+            return
+        let me: i32 = cpu_index()
+        if not valid_cpu(me)
+            unreachable("an edit chased from no CPU")
+        let _ = atomic_xchg(@mbox_chasing[me], self.pid)
+        self.cpu = Some(me)
+
+impl Drop for EditChase
+    fn drop(self: @&EditChase)
+        match self.cpu
+            Some(me) => atomic_store(@mbox_chasing[me], 0)
+            None => pass
+
+# Whether some CPU's edit is chasing process `pid`.
+fn chased(pid: u64) -> bool
+    for cpu in 0..MAX_CPUS
+        if atomic_load(@mbox_chasing[cpu]) == pid
+            return true
+    false
+
+# The hold before this CPU moves process `pid` away (proc/sched.ritz
+# sched_move; move.hold): while an edit chases the process, serve what
+# comes, as an edit wait does. The chased edit is on its way here, so the
+# hold lasts one round trip. Stops the kernel, as mbox_wait does, if it
+# must wait inside a handler or with a lock held.
+pub fn mbox_settle_chases(pid: u64)
+    if pid == 0 or not chased(pid)
+        return
+    let me: i32 = waiting_cpu()
+    while chased(pid)
+        match mbox_take(me)
+            Some(m) => met_in_wait(me, Level.Edit, m)
+            None => cpu_pause()
+
+# The reply of `kind` to edit `msg` when its process is on another CPU, or
+# None when it is on this one. An edit with pid 0 is of a space no process
+# owns, addressed to the CPU that has it loaded: it is done here, wherever
+# proc_on_cpu puts pid 0.
+fn moved_reply(msg: MboxMsg, kind: u32) -> Option<MboxMsg>
+    if msg.pid == 0 or proc_on_cpu(msg.pid) == cpu_index()
+        return None
+    var done: MboxMsg = mbox_msg(kind)
+    done.flags = MBOX_MOVED
+    done.pid = msg.pid
+    done.arg[0] = msg.arg[0]
+    Some(done)
+
+# The reply kind of edit `kind`; None for any other message.
+fn edit_reply_kind(kind: u32) -> Option<u32>
+    match kind
+        MBOX_UNMAP => Some(MBOX_UNMAP_DONE)
+        MBOX_OBJECT => Some(MBOX_OBJECT_DONE)
+        MBOX_CAP_INSERT => Some(MBOX_CAP_INSERT_DONE)
+        _ => None
+
+# Handle one message on its owner. Short and never blocking. An edit whose
+# process moved off this CPU gets the MBOX_MOVED reply instead.
 fn mbox_handle(msg: MboxMsg)
+    match edit_reply_kind(msg.kind)
+        Some(kind) =>
+            match moved_reply(msg, kind)
+                Some(done) =>
+                    mbox_post(msg.from as i32, done)
+                    return
+                None => pass
+        None => pass
     if msg.kind == MBOX_CALL
         var done: MboxMsg = mbox_msg(MBOX_CALL_DONE)
         done.arg[0] = msg.arg[0]
@@ -490,7 +706,7 @@ fn mbox_handle(msg: MboxMsg)
         var done: MboxMsg = mbox_msg(MBOX_CAP_INSERT_DONE)
         done.pid = msg.pid
         done.arg[0] = msg.arg[0]
-        done.arg[1] = cap_insert_serve(msg.pid, msg.arg[1] as u32, msg.arg[2] as u32, msg.arg[3])
+        done.arg[1] = cap_insert_serve(@msg)
         mbox_post(msg.from as i32, done)
     else if msg.kind == MBOX_OBJECT
         var done: MboxMsg = mbox_msg(MBOX_OBJECT_DONE)
@@ -508,19 +724,41 @@ fn mbox_handle(msg: MboxMsg)
         # nothing: its take spent the wake.
         mbox_drop_stray(msg)
 
-# Drain this CPU's mailbox at a safe point: clear the pending kick, serve a
-# kept request and NET_PUBLISH, then take and handle every message. The kick is cleared
-# first, so one that lands after the last take stays pending for the next
-# safe point. A drain reached from inside a handler returns at once.
+# Handle `msg` at a safe point: a CALL or NET_PUBLISH as it is (a CALL may
+# wait), anything else marked as a handler that never waits.
+fn drain_one(me: i32, msg: MboxMsg)
+    match level_of(msg.kind)
+        Some(level) =>
+            if level == Level.SafePoint
+                mbox_handle(msg)
+            else
+                serve(me, msg)
+        None => serve(me, msg)
+
+# Drain this CPU's mailbox at a safe point: clear the pending kick, serve
+# the kept edits (in sender order: each is older than anything its sender
+# has in the ring), CALL and NET_PUBLISH, then take and handle every message.
+# The kick is cleared first, so one that lands after the last take stays
+# pending for the next safe point. A drain reached from inside a handler
+# returns at once. Only a CALL's or NET_PUBLISH's handler may wait.
 pub fn mbox_drain()
     let me: i32 = cpu_index()
     if not valid_cpu(me) or mbox_draining[me]
         return
     mbox_draining[me] = true
     atomic_store(@pc_kick_pending[me], 0)
-    let request: Option<MboxMsg> = mbox_kept_request[me]
-    mbox_kept_request[me] = None
-    match request
+    if mbox_kept_edits[me] != 0
+        for from in 0..MAX_CPUS
+            let slot: *Option<MboxMsg> = kept_edit_of(me, from)
+            match *slot
+                Some(msg) =>
+                    *slot = None
+                    mbox_kept_edits[me] = mbox_kept_edits[me] - 1
+                    serve(me, msg)
+                None => pass
+    let call: Option<MboxMsg> = mbox_kept_call[me]
+    mbox_kept_call[me] = None
+    match call
         Some(msg) => mbox_handle(msg)
         None => pass
     let publish: Option<MboxMsg> = mbox_kept_publish[me]
@@ -530,6 +768,6 @@ pub fn mbox_drain()
         None => pass
     while true
         match mbox_take(me)
-            Some(msg) => mbox_handle(msg)
+            Some(msg) => drain_one(me, msg)
             None => break
     mbox_draining[me] = false

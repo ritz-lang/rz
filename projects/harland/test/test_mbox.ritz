@@ -10,9 +10,12 @@ import ritzlib.testlib { capture }
 import klog { klog_serial, klog_console }
 import arch.x86_64.cpu_map { MAX_CPUS, cpu_apic_ids }
 import sync.mbox { MboxMsg, KICK_VECTOR, MBOX_SLOTS, MBOX_CALL, MBOX_CALL_DONE, MBOX_PING, MBOX_PONG, MBOX_UNMAP, MBOX_UNMAP_DONE, MBOX_KERNEL_INVLPG, MBOX_KERNEL_INVLPG_DONE, MBOX_FORWARD, MBOX_RETURN, MBOX_CAP_INSERT, MBOX_CAP_INSERT_DONE, mbox_init, mbox_install, mbox_storage_bytes, mbox_msg, mbox_post, mbox_take, mbox_has_work, mbox_drain, mbox_kick_irq, mbox_stray_count, mbox_moves_in_count, mbox_wait_reply }
+import sync.mbox { mbox_wait }
 import sync.mbox { mbox_kick_self, mbox_kicks_taken }
 import sync.mbox { MBOX_CREDIT, mbox_owed }
-import sync.mbox { MBOX_NET_PUBLISH, MBOX_OBJECT, MBOX_OBJECT_DONE }
+import sync.mbox { MBOX_NET_PUBLISH, MBOX_OBJECT, MBOX_OBJECT_DONE, MBOX_MOVED }
+import sync.mbox { EditChase, mbox_settle_chases }
+import sync.spin { SpinLock, spin_new, spin_lock, spin_set_irqsave }
 import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_is_idle, cpu_kick, cpu_kick_if_idle }
 
 # The kernel hooks sync/mbox.ritz and sync/idle.ritz declare `extern`.
@@ -47,7 +50,26 @@ var g_tlb_kind: u32 = 0
 var g_tlb_args: [4]u64
 var g_tlb_answer: u64 = 0
 
+# Set, the hook waits for another CPU, as no handler may.
+var g_tlb_waits: bool = false
+
+# Set, the hook ends CPU 1's chase of process 6, as that sender's drop does
+# once it has its reply.
+var g_tlb_ends_chase: bool = false
+
+# A chase of process `pid` that CPU `cpu` publishes and drops.
+fn chase_and_drop(cpu: i32, pid: u64)
+    let was: i32 = g_me
+    g_me = cpu
+    var chase = EditChase.new(pid)
+    chase.moved()
+    g_me = was
+
 pub fn tlb_serve(kind: u32, pml4: u64, vaddr: u64, pages: u64, mode: u64) -> u64
+    if g_tlb_waits
+        let _ = mbox_wait(MBOX_PONG, None)
+    if g_tlb_ends_chase
+        chase_and_drop(1, 6)
     g_tlb_calls = g_tlb_calls + 1
     g_tlb_cpu = g_me
     g_tlb_kind = kind
@@ -57,14 +79,28 @@ pub fn tlb_serve(kind: u32, pml4: u64, vaddr: u64, pages: u64, mode: u64) -> u64
 # cap/table.ritz's CAP_INSERT hook, on the owner.
 var g_cap_calls: i32 = 0
 var g_cap_cpu: i32 = -1
-var g_cap_args: [4]u64
+var g_cap_args: [5]u64
 var g_cap_answer: u64 = 0
 
-pub fn cap_insert_serve(pid: u64, cap_type: u32, rights: u32, object_id: u64) -> u64
+pub fn cap_insert_serve(req: @MboxMsg) -> u64
     g_cap_calls = g_cap_calls + 1
     g_cap_cpu = g_me
-    g_cap_args = [pid, cap_type as u64, rights as u64, object_id]
+    g_cap_args = [req.pid, req.arg[1], req.arg[2], req.arg[3], req.arg[4]]
     g_cap_answer
+
+# proc/table.ritz's hook: every process is on the CPU that asks, but
+# g_moved_pid, which is on CPU MOVED_TO. Pid 0 is no process, and is on the
+# BSP, as in the kernel.
+var g_moved_pid: u64 = 0
+const MOVED_TO: i32 = 5
+const BSP: i32 = 0
+
+pub fn proc_on_cpu(pid: u64) -> i32
+    if pid == 0
+        return BSP
+    if pid == g_moved_pid
+        return MOVED_TO
+    g_me
 
 # mm/pageround.ritz's hook: records the round it was asked for, on which CPU,
 # and says how many leaves it changed.
@@ -91,8 +127,16 @@ pub fn net_publish_serve(pid: u64, handle: u64)
     g_net_publish_pid = pid
     g_net_publish_handle = handle
 
-# The rings the kernel takes from the heap. 64 CPUs, 512 slots, 64 bytes.
-var g_mbox_mem: [2097152]u8
+# arch/x86_64/tsc.ritz's hook: a clock that ticks once per look.
+var g_clock: u64 = 0
+
+pub fn deadline_passed(deadline: u64) -> bool
+    g_clock = g_clock + 1
+    g_clock > deadline
+
+# What the kernel takes from the heap: the rings (64 CPUs, 512 slots, 64
+# bytes) and a kept edit for every pair of CPUs.
+var g_mbox_mem: [2359296]u8
 
 fn fresh()
     # A hosted test has no COM1: the drop's log line goes to the ring only.
@@ -109,6 +153,9 @@ fn fresh()
     g_tlb_kind = 0
     g_tlb_args = [0, 0, 0, 0]
     g_tlb_answer = 0
+    g_tlb_waits = false
+    g_tlb_ends_chase = false
+    g_moved_pid = 0
     g_net_publish_calls = 0
     g_net_publish_cpu = -1
     g_net_publish_pid = 0
@@ -120,7 +167,9 @@ fn fresh()
 
 [[test]]
 fn test_mbox_storage_is_one_cache_line_per_slot() -> i32
-    assert mbox_storage_bytes() == 2097152, "64 cpus, 512 slots, 64 bytes"
+    let kept_edits: u64 = 64 * 64 * 64
+    let rings: u64 = 64 * 512 * 64
+    assert mbox_storage_bytes() == rings + kept_edits, "64 cpus of 512 slots, 64 x 64 kept edits"
     0
 
 fn ping(n: u64) -> MboxMsg
@@ -311,6 +360,7 @@ fn test_drain_serves_cap_insert_and_replies_the_handle() -> i32
     req.arg[1] = 9
     req.arg[2] = 3
     req.arg[3] = 0xAB
+    req.arg[4] = 0x7_0000_0002
     mbox_post(3, req)
     g_me = 3
     g_cap_answer = 0x500000002
@@ -319,12 +369,110 @@ fn test_drain_serves_cap_insert_and_replies_the_handle() -> i32
         return 1
     if g_cap_args[0] != 9 or g_cap_args[1] != 9 or g_cap_args[2] != 3 or g_cap_args[3] != 0xAB
         return 2
+    assert g_cap_args[4] == 0x7_0000_0002, "the source's index and generation"
     let done: MboxMsg = take(0)
     if done.kind != MBOX_CAP_INSERT_DONE or done.from != 3 or done.pid != 9
         return 3
     if done.arg[0] != 44 or done.arg[1] != 0x500000002
         return 4
     0
+
+# An edit for a process that left the CPU before the edit was served is not
+# done there: the reply carries MBOX_MOVED and the request id, so the sender
+# asks the CPU the process is on now.
+[[test]]
+fn test_edit_for_a_process_that_moved_is_answered_moved()
+    fresh()
+    g_cap_calls = 0
+    g_round_calls = 0
+    g_moved_pid = 6
+    for kind in [MBOX_UNMAP, MBOX_CAP_INSERT, MBOX_OBJECT]
+        var req: MboxMsg = mbox_msg(kind)
+        req.pid = 6
+        req.arg[0] = kind as u64 + 100
+        mbox_post(2, req)
+    g_me = 2
+    mbox_drain()
+    assert g_tlb_calls == 0 and g_cap_calls == 0 and g_round_calls == 0, "nothing edited"
+    for kind in [MBOX_UNMAP_DONE, MBOX_CAP_INSERT_DONE, MBOX_OBJECT_DONE]
+        let done: MboxMsg = take(0)
+        assert done.kind == kind, "each answered in order"
+        assert done.flags == MBOX_MOVED, "as moved"
+        assert done.arg[0] == kind as u64 + 99 and done.pid == 6, "naming its request"
+
+# An edit with pid 0 belongs to no process: it was addressed to the CPU that
+# has the space loaded (apcall.ritz's owner-unmap test, a test PML4 on an AP)
+# and is done there, never answered MOVED toward the BSP, where it would
+# clear the leaf but leave the CPU that has the space loaded with a stale
+# translation.
+[[test]]
+fn test_edit_for_no_process_is_served_where_it_was_sent()
+    fresh()
+    g_cap_calls = 0
+    g_round_calls = 0
+    for kind in [MBOX_UNMAP, MBOX_CAP_INSERT, MBOX_OBJECT]
+        var req: MboxMsg = mbox_msg(kind)
+        req.arg[0] = kind as u64 + 100
+        mbox_post(2, req)
+    g_me = 2
+    mbox_drain()
+    assert g_tlb_calls == 1 and g_tlb_cpu == 2, "the unmap done on the CPU it was sent to"
+    assert g_cap_calls == 1 and g_cap_cpu == 2, "the insert done there"
+    assert g_round_calls == 1 and g_round_cpu == 2, "the round done there"
+    for kind in [MBOX_UNMAP_DONE, MBOX_CAP_INSERT_DONE, MBOX_OBJECT_DONE]
+        let done: MboxMsg = take(0)
+        assert done.kind == kind, "each answered in order"
+        assert done.flags == 0, "as done, not moved"
+
+fn unmap_for(pid: u64, id: u64) -> MboxMsg
+    var req: MboxMsg = mbox_msg(MBOX_UNMAP)
+    req.pid = pid
+    req.arg[0] = id
+    req
+
+# A CPU about to move a process that no edit chases moves it at once: it
+# takes nothing from its mailbox.
+[[test]]
+fn test_settle_with_no_chase_takes_nothing()
+    fresh()
+    g_me = 1
+    mbox_post(2, unmap_for(6, 70))
+    g_me = 2
+    mbox_settle_chases(6)
+    assert mbox_has_work(2), "the edit still waits for the drain"
+    assert g_tlb_calls == 0, "nothing served"
+
+# move.hold: while CPU 1 chases process 6, CPU 2 holds the move and serves
+# the edits that come, an edit for another process too, until the chase ends.
+[[test]]
+fn test_settle_serves_edits_until_the_chase_ends()
+    fresh()
+    g_me = 1
+    var chase = EditChase.new(6)
+    chase.moved()
+    mbox_post(2, unmap_for(9, 71))
+    mbox_post(2, unmap_for(6, 72))
+    g_me = 2
+    g_tlb_ends_chase = true
+    mbox_settle_chases(6)
+    assert g_tlb_calls == 1, "the chase ended at the first edit served"
+    let first: MboxMsg = take(1)
+    assert first.kind == MBOX_UNMAP_DONE and first.arg[0] == 71, "answered"
+    assert mbox_has_work(2), "the rest waits for the drain"
+
+# A dropped chase withdraws what it published; one that never saw a MOVED
+# published nothing.
+[[test]]
+fn test_a_dropped_chase_no_longer_holds_a_move()
+    fresh()
+    chase_and_drop(1, 7)
+    g_me = 1
+    let unpublished = EditChase.new(6)
+    mbox_post(2, unmap_for(6, 73))
+    g_me = 2
+    mbox_settle_chases(6)
+    mbox_settle_chases(7)
+    assert g_tlb_calls == 0, "neither held"
 
 # NET_PUBLISH is one-way: posting it kicks the owner and the
 # sender has nothing to wait for, since the BSP's drain sends no reply.
@@ -388,10 +536,10 @@ fn test_object_round_is_served_by_its_cpu_and_answered()
     let done: MboxMsg = mbox_wait_reply(MBOX_OBJECT_DONE, 2, 77)
     assert done.arg[1] == ROUND_LEAVES, "the leaves it changed"
 
-# A round a reply wait meets is kept for the next drain: it changes page
-# tables the waiting code may be halfway through reading.
+# A round an edit wait meets is served inside it (SMP_USER.md §2, "No
+# deadlock"): its sender may be waiting on this CPU in turn.
 [[test]]
-fn test_reply_wait_keeps_an_object_round_for_the_next_drain()
+fn test_edit_wait_serves_an_object_round_inside_it()
     fresh()
     g_round_calls = 0
     g_me = 3
@@ -404,9 +552,37 @@ fn test_reply_wait_keeps_an_object_round_for_the_next_drain()
     g_me = 0
     let got: MboxMsg = mbox_wait_reply(MBOX_CAP_INSERT_DONE, 3, 7)
     assert got.arg[0] == 7, "the wait returns its own reply"
-    assert g_round_calls == 0, "not served inside the wait"
-    mbox_drain()
-    assert g_round_calls == 1, "served by the drain"
+    assert g_round_calls == 1 and g_round_cpu == 0, "served inside the wait, on the waiter"
+    let done: MboxMsg = take(3)
+    assert done.kind == MBOX_OBJECT_DONE and done.arg[0] == 78, "answered"
+    assert not mbox_has_work(0), "nothing left for the drain"
+
+# An edit wait serves an UNMAP, a CAP_INSERT and a PING inside it too, in
+# the order they came.
+[[test]]
+fn test_edit_wait_serves_unmap_cap_insert_and_ping_inside_it()
+    fresh()
+    g_cap_calls = 0
+    g_me = 2
+    var unmap: MboxMsg = mbox_msg(MBOX_UNMAP)
+    unmap.arg[0] = 31
+    mbox_post(0, unmap)
+    var insert: MboxMsg = mbox_msg(MBOX_CAP_INSERT)
+    insert.arg[0] = 32
+    mbox_post(0, insert)
+    mbox_post(0, ping(33))
+    var mine: MboxMsg = mbox_msg(MBOX_UNMAP_DONE)
+    mine.arg[0] = 9
+    mbox_post(0, mine)
+    g_me = 0
+    let got: MboxMsg = mbox_wait_reply(MBOX_UNMAP_DONE, 2, 9)
+    assert got.arg[0] == 9, "the wait returns its own reply"
+    assert g_tlb_calls == 1 and g_cap_calls == 1, "both edits served inside the wait"
+    assert take(2).kind == MBOX_UNMAP_DONE, "the unmap answered first"
+    assert take(2).kind == MBOX_CAP_INSERT_DONE, "then the insert"
+    let pong: MboxMsg = take(2)
+    assert pong.kind == MBOX_PONG and pong.arg[0] == 33, "then the ping"
+    assert not mbox_has_work(0), "nothing left for the drain"
 
 # A reply wait (the BSP's, for CAP_INSERT_DONE) spends a FORWARD or RETURN
 # it meets as a wake, not a stray, drops a late reply of its kind, and
@@ -495,31 +671,158 @@ fn test_reply_wait_answers_a_kernel_invlpg() -> i32
     assert not mbox_has_work(0), "served once"
     0
 
-# Any other request a reply wait meets changes state the waiting code may be
-# halfway through, so it is kept for the next drain, never dropped: its
-# sender waits for the reply.
+# A wait for flush acks serves only flushes: a kfree can trim the heap in
+# the middle of any kernel code, which an owner's edit must not change under
+# it. Each sender's edit is kept for the drain, never dropped, and the drain
+# answers them in sender order.
 [[test]]
-fn test_reply_wait_keeps_a_request_for_the_next_drain() -> i32
+fn test_flush_wait_keeps_each_senders_edit_for_the_drain()
     fresh()
+    g_cap_calls = 0
+    g_round_calls = 0
+    g_me = 0
     var unmap: MboxMsg = mbox_msg(MBOX_UNMAP)
     unmap.arg[0] = 31
-    unmap.arg[1] = 0x7000
     mbox_post(3, unmap)
+    g_me = 1
+    var insert: MboxMsg = mbox_msg(MBOX_CAP_INSERT)
+    insert.arg[0] = 32
+    mbox_post(3, insert)
+    g_me = 2
+    var round: MboxMsg = mbox_msg(MBOX_OBJECT)
+    round.arg[0] = 33
+    mbox_post(3, round)
+    g_me = 0
     var ack: MboxMsg = mbox_msg(MBOX_KERNEL_INVLPG_DONE)
     ack.arg[0] = 5
     mbox_post(3, ack)
     g_me = 3
     let got: MboxMsg = mbox_wait_reply(MBOX_KERNEL_INVLPG_DONE, 0, 5)
     assert got.arg[0] == 5, "the wait returns its own reply"
-    assert g_tlb_calls == 0, "not served inside the wait"
+    assert g_tlb_calls == 0 and g_cap_calls == 0 and g_round_calls == 0, "no edit inside the wait"
     assert mbox_stray_count(3) == 0, "a request is not a stray"
-    assert mbox_has_work(3), "the kept request is work for the safe point"
+    assert mbox_has_work(3), "the kept edits are work for the safe point"
     mbox_drain()
-    assert g_tlb_calls == 1 and g_tlb_kind == MBOX_UNMAP, "served by the drain"
-    let done: MboxMsg = take(0)
-    assert done.kind == MBOX_UNMAP_DONE and done.arg[0] == 31, "answered"
+    assert g_tlb_calls == 1 and g_cap_calls == 1 and g_round_calls == 1, "each served by the drain"
+    assert take(0).arg[0] == 31, "CPU 0's unmap answered"
+    assert take(1).arg[0] == 32, "CPU 1's insert answered"
+    assert take(2).arg[0] == 33, "CPU 2's round answered"
     assert not mbox_has_work(3), "served once"
+
+# A CALL is never run inside a wait, whatever it waits for: it lends the heap
+# and drivers, and may wait itself. It is kept for the drain.
+[[test]]
+fn test_wait_keeps_a_call_for_the_drain()
+    fresh()
+    g_call_kind = 0
+    var call: MboxMsg = mbox_msg(MBOX_CALL)
+    call.arg[0] = 4
+    call.arg[1] = 1
+    mbox_post(2, call)
+    g_me = 1
+    var mine: MboxMsg = mbox_msg(MBOX_CAP_INSERT_DONE)
+    mine.arg[0] = 7
+    mbox_post(2, mine)
+    g_me = 2
+    let got: MboxMsg = mbox_wait_reply(MBOX_CAP_INSERT_DONE, 1, 7)
+    assert got.arg[0] == 7, "the wait returns its own reply"
+    assert g_call_kind == 0, "not run inside the wait"
+    assert mbox_has_work(2), "the kept call is work for the safe point"
+    mbox_drain()
+    assert g_call_kind == 1, "run by the drain"
+    let done: MboxMsg = take(0)
+    assert done.kind == MBOX_CALL_DONE and done.arg[0] == 4, "answered"
+    assert not mbox_has_work(2), "served once"
+
+# A wait with a deadline that passes gives up with None, and leaves what it
+# met served or kept as any wait does.
+[[test]]
+fn test_wait_until_a_deadline_gives_up()
+    fresh()
+    g_me = 1
+    mbox_post(0, ping(3))
+    g_me = 0
+    g_clock = 0
+    match mbox_wait(MBOX_CALL_DONE, Some(2))
+        Some(_) => assert false, "no CALL_DONE came"
+        None => pass
+    assert take(1).kind == MBOX_PONG, "the ping it met was answered"
+    assert g_clock > 2, "it looked at the clock until the deadline passed"
+
+# What a wait stops on (`unreachable`), each in a child: the kernel line it
+# logs first names the broken rule.
+fn second_call_kept() -> i32
+    fresh()
+    klog_console(print_log)
+    for id in 1..3
+        var call: MboxMsg = mbox_msg(MBOX_CALL)
+        call.arg[0] = id as u64
+        mbox_post(2, call)
+    g_me = 1
+    var mine: MboxMsg = mbox_msg(MBOX_PONG)
+    mbox_post(2, mine)
+    g_me = 2
+    let _ = mbox_wait(MBOX_PONG, None)
     0
+
+fn second_edit_kept() -> i32
+    fresh()
+    klog_console(print_log)
+    mbox_post(3, mbox_msg(MBOX_UNMAP))
+    mbox_post(3, mbox_msg(MBOX_OBJECT))
+    mbox_post(3, mbox_msg(MBOX_KERNEL_INVLPG_DONE))
+    g_me = 3
+    let _ = mbox_wait(MBOX_KERNEL_INVLPG_DONE, None)
+    0
+
+fn handler_that_waits() -> i32
+    fresh()
+    klog_console(print_log)
+    g_tlb_waits = true
+    g_me = 1
+    mbox_post(0, mbox_msg(MBOX_KERNEL_INVLPG))
+    mbox_post(0, mbox_msg(MBOX_PONG))
+    mbox_post(0, mbox_msg(MBOX_CALL_DONE))
+    g_me = 0
+    let _ = mbox_wait(MBOX_CALL_DONE, None)
+    0
+
+fn wait_holding_a_lock() -> i32
+    fresh()
+    klog_console(print_log)
+    var lock: SpinLock = spin_new()
+    spin_set_irqsave(@lock, false)
+    let _ = spin_lock(@lock)
+    g_me = 1
+    mbox_post(0, mbox_msg(MBOX_CALL_DONE))
+    g_me = 0
+    let _ = mbox_wait(MBOX_CALL_DONE, None)
+    0
+
+[[test_helper]]
+fn stops_saying(child: fn() -> i32, line: StrView)
+    match capture(child)
+        Ok(c) =>
+            assert not c.status.success(), "the wait stops"
+            assert c.says(line), "the line names the broken rule"
+        Err(_) =>
+            assert false, "the child ran"
+
+[[test]]
+fn test_wait_stops_on_a_second_kept_call()
+    stops_saying(second_call_kept, "[mbox] a second CALL to keep: from cpu 0")
+
+[[test]]
+fn test_wait_stops_on_a_second_kept_edit_from_one_sender()
+    stops_saying(second_edit_kept, "[mbox] a second edit to keep: kind 14 from cpu 0")
+
+[[test]]
+fn test_wait_stops_when_a_handler_waits()
+    stops_saying(handler_that_waits, "[mbox] a request handler waited: kind 7")
+
+[[test]]
+fn test_wait_stops_when_a_lock_is_held()
+    stops_saying(wait_holding_a_lock, "[mbox] a wait with a lock held: cpu 0")
 
 # A reply that reaches the drain had no waiter: dropped and counted.
 [[test]]

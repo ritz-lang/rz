@@ -710,7 +710,15 @@ pub fn service_disk_leave(sid: u32)
     return
 """
 
+# arch/x86_64/percpu.ritz's cpu_index, the hook sync/spin.ritz declares
+# `extern` to count each CPU's locks: one CPU here.
+PERCPU_STUB = """\
+pub fn cpu_index() -> i32
+    0
+"""
+
 STUBS = {
+    "arch/x86_64/percpu.ritz": PERCPU_STUB,
     "libc_mem.ritz": MEM_STUB,
     "boot_options.ritz": BOOT_OPTIONS_STUB,
     "serial.ritz": SERIAL_STUB,
@@ -730,7 +738,7 @@ REAL = ["drivers/virtio/blk.ritz", "drivers/blk_stats.ritz",
         "drivers/virtio/common.ritz", "arch/x86_64/tsc_calc.ritz",
         "drivers/virtio/vmsix.ritz", "drivers/irq_wait.ritz",
         "drivers/virtio/window.ritz", "drivers/input/console.ritz",
-        "drivers/input/lock.ritz", "sync/spin.ritz",
+        "drivers/input/lock.ritz", "sync/spin.ritz", "arch/x86_64/cpu_map.ritz",
         "drivers/ahci/fis.ritz", "drivers/ahci/regs.ritz",
         "syscall/errno.ritz"]
 # The virtqueue, feature negotiation and shared memory regions the drivers
