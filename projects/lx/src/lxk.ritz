@@ -214,6 +214,7 @@ import lib.guestpath {
 }
 import lib.fcache { FileCache, LineSync, PagesPast }
 import lib.pagecache { Confirmed, Insert, PageCache }
+import lib.freshpage { filled_or_wiped }
 import lib.readahead { Check, ReadAhead, RunHit, RunRead, Stamp }
 import lib.names { FileNames, home_ino }
 import lib.shmnames { ShmNames }
@@ -7188,16 +7189,10 @@ fn tables_changed()
     atomic_store(@g_pt_changes, g_pt_changes + 1)
 
 fn zero_page(gpa: u64)
-    var i: u64 = 0
-    while i < PAGE
-        store_u64(gpa + i, 0)
-        i += 8
+    span_at(gpa, PAGE as i64).zero()
 
 fn copy_page(dst: u64, src: u64)
-    var i: u64 = 0
-    while i < PAGE
-        store_u64(dst + i, load_u64(src + i))
-        i += 8
+    let _copied: i64 = span_at(dst, PAGE as i64).copy_from(span_at(src, PAGE as i64))
 
 fn alloc_table() -> u64
     var i: i64 = 0
@@ -7227,7 +7222,16 @@ fn release_table(gpa: u64)
 
 # A zeroed page of the copy pool, or 0 when none is left.
 fn alloc_cow() -> u64
-    let page: u64 = take_cow()
+    let page: u64 = alloc_cow_for_fill()
+    if page != 0
+        zero_page(page)
+    page
+
+# A page of the copy pool still holding its last owner's bytes, or 0 when
+# none is left. The caller writes every byte of it before it is mapped
+# (lib.freshpage), or gives it back.
+fn alloc_cow_for_fill() -> u64
+    let page: u64 = take_cow_for_fill()
     if page != 0
         return page
     # The pool is spent: the page cache gives frames back until one is free,
@@ -7238,13 +7242,13 @@ fn alloc_cow() -> u64
         match g_pc.evict_one()
             Some(gpa) =>
                 if pc_release(gpa)
-                    return take_cow()
+                    return take_cow_for_fill()
             None => return 0
     0
 
 # Next fit: an exec takes hundreds of pages in a row, and a scan from the
 # start would pass every page already taken each time.
-fn take_cow() -> u64
+fn take_cow_for_fill() -> u64
     var n: i64 = 0
     var i: i64 = g_cow_hint
     while n < g_plan.cow_pages
@@ -7253,9 +7257,7 @@ fn take_cow() -> u64
         if g_cow_used[i] == 0
             g_cow_used[i] = 1
             g_cow_hint = i + 1
-            let gpa: u64 = g_plan.cow_page(i)
-            zero_page(gpa)
-            return gpa
+            return g_plan.cow_page(i)
         i += 1
         n += 1
     0
@@ -7349,7 +7351,8 @@ fn fix_fault(va: u64) -> WriteFix
 # Give the leaf at `va` a page of its own: `gpa` itself when the leaf is
 # its last holder, a copy otherwise. False when no page is left.
 fn copy_on_write(leaf: LeafRef, va: u64, gpa: u64, idx: i64) -> bool
-    let fresh: u64 = alloc_cow()
+    # Copied over whole before it is mapped, or given back.
+    let fresh: u64 = alloc_cow_for_fill()
     # Taking a page may have made the page cache let go of this one.
     if idx >= 0 and g_refs[idx] <= 1
         if fresh != 0
@@ -7540,18 +7543,18 @@ fn touch_image_page(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64) -> Touc
         Touch.NotLazy | Touch.NoMemory | Touch.Unread | Touch.Waits => pass
     filled
 
-# Fill image page `page`: the page cache's frame of its file, mapped
-# copy-on-write, when it is one load's whole page of a file the cache may
-# hold; else a private page with each load's part of it.
+# Fill image page `page`: one load's whole page of its file, from the page
+# cache when that may hold the file; else a private page with each load's
+# part of it.
 fn fill_image_page(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64) -> Touch
-    match kept_part(map, page)
+    match whole_part(map, page)
         Some(part) =>
             let file: ImageFile = map.file(part.file)
-            match place_kept(cr3, run, file.host, file.cache_as, @page_load(page, @part))
-                Mapped => return Touch.Backed
-                NoMemory => return Touch.NoMemory
-                Unread => return Touch.Unread
-                Private => pass
+            let keep: Option<u64> = if file.kept then Some(file.cache_as) else None
+            return match place_file_page(cr3, run, file.host, keep, @page_load(page, @part))
+                Mapped => Touch.Backed
+                NoMemory => Touch.NoMemory
+                Unread => Touch.Unread
         None => pass
     for i in 0..IMAGE_LOADS
         match map.part(i, page)
@@ -7572,14 +7575,11 @@ fn fill_private_part(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64, part: 
         Unread =>
             unmap_pages(AnonRange { start: page, end: page + PAGE })
             Touch.Unread
-        Private => unreachable("place_private places the page")
 
-# The part of page `page` that is one load's whole page of a file the page
-# cache may hold.
-fn kept_part(map: @ImageMap, page: u64) -> Option<PagePart>
+# The part of page `page` that is one load's whole page of its file.
+fn whole_part(map: @ImageMap, page: u64) -> Option<PagePart>
     let load: i64 = map.sole_whole(page)?
-    let part: PagePart = map.part(load, page)?
-    if map.file(part.file).kept then Some(part) else None
+    map.part(load, page)
 
 fn page_load(page: u64, part: @PagePart) -> PageLoad
     PageLoad { va: page, lo: part.lo, hi: part.hi, at: part.at, end: part.end }
@@ -9976,7 +9976,7 @@ fn reload_page(host: i64, gpa: u64)
     var run: FileRun = FileRun.empty()
     let got: i64 = fill_from_run(@&run, host, off, off + PAGE, gpa, PAGE)
     if got >= 0
-        zero_span(gpa + (got as u64), gpa + PAGE)
+        span_at(gpa + (got as u64), (PAGE as i64) - got).zero()
     let _back: i64 = hypercall(NATIVE_LSEEK, host, was, SEEK_SET, 0)
 
 # File `ino` may have grown while host descriptor `host` had it open:
@@ -11388,7 +11388,7 @@ fn private_page(cr3: u64, va: u64) -> u64
             if user_leaf(leaf.raw)
                 from = leaf.raw & PTE_ADDR
         None => pass
-    let page: u64 = alloc_cow()
+    let page: u64 = if from != 0 then alloc_cow_for_fill() else alloc_cow()
     if page == 0
         return 0
     if from != 0
@@ -11421,16 +11421,13 @@ fn place_seg_fd(
         let at: u64 = offset + (lo - vaddr)
         let whole: bool = aligned and lo == p and hi == p + PAGE and not page_present(cr3, p)
         let page = PageLoad { va: p, lo: lo, hi: hi, at: at, end: offset + filesz }
-        let placed: Placed = match program.cache_as
-            Some(file) =>
-                if whole then place_kept(cr3, @&run, program.fd, file, @page) else Placed.Private
-            None => Placed.Private
-        let done: Placed = match placed
-            Private => place_private(cr3, @&run, program.fd, @page)
-            Mapped | NoMemory | Unread => placed
-        match done
+        let placed: Placed = if whole
+            place_file_page(cr3, @&run, program.fd, program.cache_as, @page)
+        else
+            place_private(cr3, @&run, program.fd, @page)
+        match placed
             Mapped => pass
-            Private | NoMemory | Unread => return false
+            NoMemory | Unread => return false
         if p == last
             return true
         if p > U64_MAX - PAGE
@@ -11461,12 +11458,45 @@ fn place_private(cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad) -> Placed
     let got: i64 = fill_from_run(run, fd, page.at, page.end, gpa + (page.lo - page.va), want)
     if got == (want as i64) then Placed.Mapped else Placed.Unread
 
+# Map `page`, a whole page of the file at an address with no page yet, in a
+# frame of its own, which nobody zeroed: it is mapped only once the read
+# through `run` filled it. The frame, or why there is none: NoMemory or Unread.
+fn map_filled(cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad) -> Result<u64, Placed>
+    if misses(run, fd, page)
+        return Err(Placed.Unread)
+    let gpa: u64 = alloc_cow_for_fill()
+    if gpa == 0
+        return Err(Placed.NoMemory)
+    let got: i64 = fill_from_run(run, fd, page.at, page.end, gpa, PAGE)
+    if not filled_or_wiped(span_at(gpa, PAGE as i64), got)
+        free_cow(gpa)
+        return Err(Placed.Unread)
+    if not map_leaf(cr3, page.va, gpa, true)
+        free_cow(gpa)
+        return Err(Placed.NoMemory)
+    Ok(gpa)
+
+# Place `page`, a whole page of the file at an address with no page yet, in a
+# private page. Unread leaves it absent.
+fn place_whole(cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad) -> Placed
+    match map_filled(cr3, run, fd, page)
+        Ok(_) => Placed.Mapped
+        Err(why) => why
+
 # What placing a page did.
 enum Placed
-    Mapped                  # it is mapped, from the cache or read and kept there
-    Private                 # not for the cache: the caller places it
+    Mapped                  # it is mapped
     NoMemory                # the pool or the arena is spent
     Unread                  # the file did not read: it is short, or the host failed
+
+# Map `page`, a whole page of the file at an address with no page yet: the page
+# cache's copy when `keep` names the file there, else a private one.
+fn place_file_page(
+    cr3: u64, run: @&FileRun, fd: i64, keep: Option<u64>, page: @PageLoad
+) -> Placed
+    match keep
+        Some(file) => place_kept(cr3, run, fd, file, page)
+        None => place_whole(cr3, run, fd, page)
 
 # Map `page`, a whole page of the file, from the page cache as `file`, or
 # read through `run` and kept there.
@@ -11480,17 +11510,9 @@ fn place_kept(cr3: u64, run: @&FileRun, fd: i64, file: u64, page: @PageLoad) -> 
             protect_kept(cr3, va)
             return Placed.Mapped
         None => pass
-    if misses(run, fd, page)
-        return Placed.Unread
-    let gpa: u64 = alloc_cow()
-    if gpa == 0
-        return Placed.NoMemory
-    if fill_from_run(run, fd, page.at, page.end, gpa, PAGE) != (PAGE as i64)
-        free_cow(gpa)
-        return Placed.Unread
-    if not map_leaf(cr3, va, gpa, true)
-        free_cow(gpa)
-        return Placed.NoMemory
+    let gpa: u64 = match map_filled(cr3, run, fd, page)
+        Ok(frame) => frame
+        Err(why) => return why
     match g_pc.insert(file, index, gpa)
         Kept => keep_ref(cr3, va, gpa)
         KeptEvicting(gone) =>
@@ -21682,15 +21704,17 @@ fn read_exact(fd: i64, dest: u64, n: u64) -> bool
         None => return false
     hypercall(NATIVE_READ, fd, dest_i, n_i, 0) == n_i
 
-# Copy `n` bytes from guest-physical `src` to `dst`, a word at a time.
+# Copy `n` bytes from guest-physical `src` to `dst`.
 fn copy_gpa(dst: u64, src: u64, n: u64)
-    var i: u64 = 0
-    while n - i >= 8
-        store_u64(dst + i, load_u64(src + i))
-        i += 8
-    while i < n
-        put_byte(dst + i, load_byte(src + i))
-        i += 1
+    let len: i64 = span_len(n)
+    let _copied: i64 = span_at(dst, len).copy_from(span_at(src, len))
+
+# `n` as a span's length. Every caller's count is a run, a page or a
+# segment's tail, far below the address space.
+fn span_len(n: u64) -> i64
+    match fits_i64(n)
+        Some(len) => len
+        None => unreachable("a guest span larger than the address space")
 
 # Host file `host` from `off` into the plan's file run, as much as one host read
 # moves and no further than `end`: the run it holds, or the host's errno.
@@ -21734,17 +21758,6 @@ fn fill_from_run(run: @&FileRun, host: i64, off: u64, end: u64, dest: u64, n: u6
     copy_gpa(dest, g_plan.run_of(g_cpu) + piece.at, piece.got)
     piece.got as i64
 
-fn zero_span(start: u64, end: u64)
-    if start >= end
-        return
-    var p: u64 = start
-    while p < end and end - p >= 8
-        store_u64(p, 0)
-        p += 8
-    while p < end
-        put_byte(p, 0)
-        p += 1
-
 fn load_segment(fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bool
     if filesz > memsz
         return false
@@ -21771,8 +21784,12 @@ fn load_segment(fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bo
             dest += chunk
     if memsz > 0 and vaddr > U64_MAX - memsz
         return false
-    zero_span(vaddr + filesz, vaddr + memsz)
-    true
+    # The segment's zeroed tail, its length from the ELF header.
+    match fits_i64(memsz - filesz)
+        Some(tail) =>
+            span_at(vaddr + filesz, tail).zero()
+            true
+        None => false
 
 # The interpreter whose NUL-terminated path is `name`. ENOEXEC when the path
 # is empty or not terminated, else why the file does not open; EIO for an
