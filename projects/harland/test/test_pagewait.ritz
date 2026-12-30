@@ -1,0 +1,126 @@
+# mm/pagewait.ritz: the rows of the processes that wait for a pager, at the
+# slots where a word of the set of rows in use starts and ends.
+
+import mm.pagewait {
+    PageAsk, WaitState, page_wait_answer, page_wait_ask_again, page_wait_begin, page_wait_end,
+    page_wait_refuse, page_wait_requeue, page_wait_state, page_wait_take,
+}
+import proc.table { MAX_PROCS }
+import syscall.errno { Errno }
+import test.support.file_pages { A }
+
+const WAIT_PAGER: u64 = 103
+const WAIT_OBJECT: u64 = 9
+const EDGE_SLOTS: i64 = 4
+
+fn edges() -> [EDGE_SLOTS]i32
+    [0, 63, 64, MAX_PROCS - 1]
+
+# Each edge slot waits for its own page of WAIT_OBJECT, the page numbered as the slot.
+fn begin_at_edges()
+    for slot in edges()
+        let ask = PageAsk { object: WAIT_OBJECT, page: slot as u64, store: false }
+        page_wait_begin(slot, WAIT_PAGER, ask)
+
+fn end_at_edges()
+    for slot in edges()
+        page_wait_end(slot)
+
+fn is_ready(slot: i32) -> bool
+    match page_wait_state(slot)
+        Ready => true
+        Pending | Refused => false
+
+[[test]]
+fn test_the_pager_is_told_of_a_wait_in_every_edge_slot() -> i32
+    begin_at_edges()
+    var told: [8]PageAsk
+    assert page_wait_take(WAIT_PAGER, @told) == EDGE_SLOTS, "one ask a slot"
+    for i in 0..EDGE_SLOTS
+        assert told[i].page == edges()[i] as u64, "in slot order"
+    assert page_wait_take(WAIT_PAGER, @told) == 0, "once"
+    end_at_edges()
+    0
+
+[[test]]
+fn test_an_answer_reaches_every_edge_slot_and_no_other_page() -> i32
+    begin_at_edges()
+    page_wait_answer(WAIT_OBJECT, 1, 63)
+    assert is_ready(63), "slot 63's page is in 1..64"
+    assert not is_ready(0), "page 0 is not"
+    assert not is_ready(64), "page 64 is not"
+    page_wait_answer(WAIT_OBJECT, 0, MAX_PROCS as u64)
+    for slot in edges()
+        assert is_ready(slot), "every page is in 0..MAX_PROCS"
+    end_at_edges()
+    0
+
+[[test]]
+fn test_a_refusal_reaches_every_edge_slot() -> i32
+    begin_at_edges()
+    let refused: i64 = page_wait_refuse(WAIT_OBJECT, 0, MAX_PROCS as u64, Errno.NoSpc)
+    assert refused == EDGE_SLOTS, "each slot refused"
+    for slot in edges()
+        match page_wait_state(slot)
+            Refused(e) =>
+                assert e == Errno.NoSpc, "with the pager's errno"
+            Pending | Ready =>
+                assert false, "refused"
+    end_at_edges()
+    0
+
+[[test]]
+fn test_a_told_wait_in_every_edge_slot_is_told_again() -> i32
+    begin_at_edges()
+    var told: [8]PageAsk
+    assert page_wait_take(WAIT_PAGER, @told) == EDGE_SLOTS, "told"
+    let last: u64 = MAX_PROCS as u64 - 1
+    assert page_wait_ask_again(WAIT_OBJECT, last, 1), "the last slot's page is asked again"
+    assert page_wait_take(WAIT_PAGER, @told) == 1, "only it"
+    assert told[0].page == last, "the last slot's"
+    page_wait_requeue(WAIT_PAGER)
+    assert page_wait_take(WAIT_PAGER, @told) == EDGE_SLOTS, "a requeue asks for each again"
+    end_at_edges()
+    0
+
+[[test]]
+fn test_an_ended_wait_is_not_told_answered_or_refused() -> i32
+    begin_at_edges()
+    end_at_edges()
+    var told: [8]PageAsk
+    assert page_wait_take(WAIT_PAGER, @told) == 0, "no ask"
+    assert page_wait_refuse(WAIT_OBJECT, 0, MAX_PROCS as u64, Errno.NoSpc) == 0, "nothing to refuse"
+    page_wait_answer(WAIT_OBJECT, 0, MAX_PROCS as u64)
+    assert not page_wait_ask_again(WAIT_OBJECT, 0, MAX_PROCS as u64), "nothing to ask again"
+    0
+
+[[test]]
+fn test_a_slot_waits_again_after_its_wait_ends() -> i32
+    page_wait_begin(A, WAIT_PAGER, PageAsk { object: WAIT_OBJECT, page: 1, store: false })
+    page_wait_end(A)
+    page_wait_begin(A, WAIT_PAGER, PageAsk { object: WAIT_OBJECT, page: 2, store: true })
+    var told: [8]PageAsk
+    assert page_wait_take(WAIT_PAGER, @told) == 1, "the second wait is told"
+    assert told[0].page == 2 and told[0].store, "as asked"
+    page_wait_end(A)
+    0
+
+[[test]]
+fn test_a_refusal_of_another_object_keeps_the_errno_a_refused_wait_has() -> i32
+    page_wait_begin(0, WAIT_PAGER, PageAsk { object: WAIT_OBJECT, page: 1, store: false })
+    page_wait_begin(64, WAIT_PAGER, PageAsk { object: WAIT_OBJECT + 1, page: 1, store: false })
+    assert page_wait_refuse(WAIT_OBJECT, 0, 2, Errno.NoSpc) == 1, "the first object's wait"
+    assert page_wait_refuse(WAIT_OBJECT + 1, 0, 2, Errno.Io) == 1, "the second object's wait"
+    match page_wait_state(0)
+        Refused(e) =>
+            assert e == Errno.NoSpc, "the first wait keeps its own errno"
+        Pending | Ready =>
+            assert false, "refused"
+    match page_wait_state(64)
+        Refused(e) =>
+            assert e == Errno.Io, "the second wait has the second errno"
+        Pending | Ready =>
+            assert false, "refused"
+    page_wait_end(0)
+    page_wait_end(64)
+    0
