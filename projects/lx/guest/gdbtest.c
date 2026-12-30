@@ -31,6 +31,7 @@ typedef unsigned char u8;
 #define SYS_wait4 61
 #define SYS_kill 62
 #define SYS_ptrace 101
+#define SYS_getuid 102
 #define SYS_getppid 110
 #define SYS_setresuid 117
 #define SYS_setresgid 119
@@ -726,6 +727,15 @@ static void test_proc_tracee(void) {
  * to uid and gid 1000 opens its root parent's, and exits with a bit per
  * file refused with EACCES. */
 static void test_proc_refused(void) {
+    /* The child drops to uid 1000 and opens its parent's files. That is
+     * "another user" only if the parent is root: lx starts a guest as uid
+     * 1000, where the drop changes nothing and the opens rightly succeed.
+     * The suite row runs this under `lx --user root`. */
+    i64 uid = sys0(SYS_getuid);
+    if (uid != 0) {
+        check("refusal test runs as root (run under lx --user root)", 0, "uid", uid);
+        return;
+    }
     i64 parent = sys0(SYS_getpid);
     i64 pid = sys0(SYS_fork);
     if (pid == 0) {
