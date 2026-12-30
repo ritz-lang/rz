@@ -111,8 +111,8 @@ import ritzlib.svc_control {
 import ritzlib.time { duration_ms, sleep_ms }
 import svc_admin { admin_service }
 import svc_manifest {
-    CapGrant, CapKind, CpuShare, Managed, Manifest, NameGrant, SwapMode, parse_manifest,
-    services_dir,
+    ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, Managed, Manifest, NameGrant, SwapMode,
+    parse_manifest, services_dir,
 }
 import svc_health { Beat, Health, health_new, health_ready }
 import svc_order { Gate, Graph, graph_new }
@@ -137,7 +137,7 @@ import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_
 import svcd_admin { AdminRequest, Callers, answer, callers_new }
 import svcd_wake { earliest, park_ms }
 import svcd_overlap {
-    ACTIVATE_LIMIT_MS, Handoff, HandoffError, HandoverError, KernelRegistry, StandbyFault, drain,
+    Handoff, HandoffError, HandoverError, KernelRegistry, StandbyFault, drain,
     finish_overlap, hand_names, kernel_registry, standby_health,
 }
 
@@ -1605,12 +1605,15 @@ fn live_swap(
 # serves over to it; Drain the old process and wait for Drained, at most
 # its drain_ms; end the old job, drained or not; Activate the new one
 # (finish_overlap). Until a name moves a failure ends the new job and the
-# old process never noticed. After, a failure ends the new job too and the
-# service restarts from what it ran: at once when the old job has ended,
-# else once Retry has ended it. What was done, for the verdict.
+# old process never noticed. After, a failure ends the new job too: once
+# the old job has ended the service restarts from what it ran, and when it
+# would not end the service fails, logged, rather than start a second old
+# build beside it. The watch window opens at the Activate. What was done,
+# for the verdict.
 fn swap_overlap(
     sup: @&Supervisor, at: i64, running: Running, next: Build, now_ms: i64,
 ) -> Result<String, FailedSwap>
+    let began: Instant = Instant.now()
     let holdings: @Holdings = @sup.holdings
     let service: @&Service = @&sup.services[at]
     let name: StrView = service.name()
@@ -1645,14 +1648,19 @@ fn swap_overlap(
         Ok(how) => how
         Err(e) =>
             retire(standby, name)
-            match @e
-                NotActivated(_) => service.running = None
-                OldNotEnded(_) => pass
-            service.step(Event.Retry(now_ms), now_ms)
+            if e.restarts_from_old()
+                service.running = None
+                service.step(Event.Retry(now_ms), now_ms)
+            else
+                print("[svcd] {name} failed: pid {old_pid} would not end, ")
+                print("so pid {new_pid} was ended unactivated\n")
+                service.step(Event.GiveUp(Reason.Unended), now_ms)
             return Err(FailedSwap { error: SwapError.Handoff(e), build: next })
+    # The watch window runs from the Activate, so the drain takes nothing from it.
+    let active_ms: i64 = now_ms + began.elapsed().as_millis()
     service.running = Some(standby)
-    service.health = health_ready(now_ms)
-    service.install(next, now_ms)
+    service.health = health_ready(active_ms)
+    service.install(next, active_ms)
     var done: String = string_new()
     format_into(@&done, "pid {new_pid} has the names, pid {old_pid} {drained.as_view()} and ended")
     print("[svcd] swapped {name} pid {old_pid} for pid {new_pid} by overlap\n")

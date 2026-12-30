@@ -453,29 +453,40 @@ snapshot of the system dataset that `updated` wrote and verified (§10).
    A failure here **aborts**: svcd kills the new job; the old one never
    noticed.
 5. **Hand over.** svcd calls `ServiceHandover` for each name B serves.
-   From then on, new connections reach B. If the first name won't move,
-   nothing has moved: svcd **aborts** as in step 4. If a later one won't,
-   svcd ends B and starts the service afresh from A.
+   From then on, new connections reach B: a client gets its channel at
+   once, and its first request waits on B's inbox until B is activated in
+   step 6. If the first name won't move, nothing has moved: svcd
+   **aborts** as in step 4. If a later one won't, svcd ends B and starts
+   the service afresh from A.
 6. **Drain, end the old job, activate.** svcd sends the old process
    `Drain`. It finishes in-flight requests, stops writing, and answers
    `Drained`. svcd waits at most `drain_ms` for that, then ends the old
    job, drained or not, and waits for its last process to exit. Its
    clients' channels get `EVENT_PEER_CLOSE` and they reconnect (§7.2).
-   Only then does svcd send B `Activate`. If the old job won't end, B is
-   never activated: svcd ends B, ends the old job again and starts the
-   service afresh from A. If B does not answer `Activate`, svcd ends B and
-   starts the service afresh from A.
-7. **Watch.** For 30 s after the handover, a crash or a missed `Ping` of
-   the new service is not restarted: it rolls back (§9.2).
+   Only then does svcd send B `Activate`. If B does not answer `Activate`
+   within 5 s, svcd ends B and starts the service afresh from A. If the old
+   job won't end, B is never activated: svcd ends B, tries the old job's
+   end once more, and the service goes to `failed`, logged. A job's end
+   fails only for a handle without KILL, which a second try does not
+   change, and a fresh A beside the old one would be two writers.
+   Clients see B's end as `EVENT_PEER_CLOSE`, and with nothing serving
+   the name their reconnect reports `Unavailable` after 10 s (§7.2).
+7. **Watch.** For 30 s after B's `Activate`, a crash or a missed `Ping` of
+   the new service is not restarted: it rolls back (§9.2). The window
+   starts at the `Activate`, not the handover, so the drain takes none of
+   it.
 8. **Record.** svcd writes the result to `/run/svcd/state` before each
    step and appends one line to its log: service, snapshot A, snapshot B,
    who asked, and the outcome (aborted, swapped, rolled back).
 
-Between `Drained` and `Activate` (step 6) neither process writes: the old
-one has ended, and the new one hasn't started. svcd enforces this rather than
-trusting the old process to drain, because B is activated only after the old
-job's end has returned. Before that only the old one writes, because a
-standby must not. That is the only way two builds of a service share their
+From `Drained` until `Activate` (step 6) neither process writes: the old
+one has stopped and is then ended, and B, which has had the names since
+step 5, waits on standby. svcd enforces this rather than trusting the old process to drain, because B is activated only after the old
+job's end has returned. Before the handover only the old one writes,
+because a standby must not. A client that connects in between waits at
+most `drain_ms`, the old job's end and the 5 s `Activate` limit, so an
+`overlap` manifest's `drain_ms` is at most 5000: the wait fits §7.2's
+10 s. That is the only way two builds of a service share their
 state, and it is what lets a service like authd treat its state as having a
 single writer.
 
