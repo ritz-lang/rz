@@ -15,7 +15,8 @@ import ritzlib.job { JOB_RIGHT_KILL, JOB_RIGHT_INSPECT, JOB_DEFAULT_CPU_WEIGHT }
 import lib.grants { GRANTS }
 import svc_admin { ADMIN_SWAP }
 import svc_manifest {
-    CapKind, CpuShare, Managed, Manifest, ManifestError, RestartPolicy, parse_manifest, services_dir
+    CapKind, CpuShare, Managed, Manifest, ManifestError, RestartPolicy, SwapMode, parse_manifest,
+    services_dir,
 }
 
 # `lines` joined into one manifest, each ended by a newline.
@@ -849,4 +850,150 @@ fn test_manifest_names_take_seeds_with_the_caps() -> i32
             assert n == SPAWN_SEEDS_MAX as i64 + 1, "the names and the job"
         _ =>
             assert false, "more seeds than a spawn takes"
+    0
+
+[[test]]
+fn test_swap_is_live_unless_the_manifest_says_otherwise() -> i32
+    let bare: String = with_keys("")
+    assert parsed(bare.as_view()).swap == SwapMode.Live, "the default: netd's live swap, else stop-start"
+    let overlap: String = with_keys("control = true\nswap = \"overlap\"\n")
+    assert parsed(overlap.as_view()).swap == SwapMode.Overlap, "beside the old one"
+    let stop: String = with_keys("swap = \"stop-start\"\n")
+    assert parsed(stop.as_view()).swap == SwapMode.StopStart, "a gap, as prismd has"
+    let live: String = with_keys("swap = \"live\"\n")
+    assert parsed(live.as_view()).swap == SwapMode.Live, "as written"
+    0
+
+[[test]]
+fn test_swap_refuses_a_word_it_has_not() -> i32
+    let text: String = with_keys("swap = \"reboot\"\n")
+    match refusal(text.as_view())
+        BadValue(k, v) =>
+            assert k.eq("swap") and v.as_view().eq("reboot"), "the key and the value"
+        _ =>
+            assert false, "no reboot swap until updated asks for one"
+    0
+
+[[test]]
+fn test_an_overlap_swap_needs_a_control_page() -> i32
+    let text: String = with_keys("swap = \"overlap\"\n")
+    match refusal(text.as_view())
+        OverlapWithoutControl => pass
+        _ =>
+            assert false, "Drain and Activate go on the control page"
+    0
+
+[[test]]
+fn test_drain_ms_defaults_to_two_seconds_and_is_bounded() -> i32
+    let bare: String = with_keys("")
+    assert parsed(bare.as_view()).drain_ms == 2000, "the default"
+    let set: String = with_keys("drain_ms = 250\n")
+    assert parsed(set.as_view()).drain_ms == 250, "as written"
+    assert out_of_range("drain_ms = 0\n", "drain_ms"), "no time to finish anything"
+    assert out_of_range("drain_ms = 600001\n", "drain_ms"), "past ten minutes"
+    0
+
+# What `b` asks for that `a` did not, as Manifest.growth words it; None when
+# it asks for nothing more.
+fn growth_of(a: StrView, b: StrView) -> Option<String>
+    let from: Manifest = parse_manifest(a, ConfigLayer.Image).unwrap()
+    let to: Manifest = parse_manifest(b, ConfigLayer.Image).unwrap()
+    from.growth(@to)
+
+const GROW_BASE: StrView = "name = \"a\"\nexec = \"/bin/a\"\nserves = [\"a\"]\n[[cap]]\nkind = \"namespace\"\npath = \"/\"\nrights = [\"read\", \"list\"]\n"
+
+[[test]]
+fn test_a_manifest_as_it_was_or_narrower_asks_nothing_more() -> i32
+    assert growth_of(GROW_BASE, GROW_BASE).is_none(), "the same manifest"
+    let narrower: StrView = "name = \"a\"\nexec = \"/bin/a2\"\nserves = [\"a\"]\n[[cap]]\nkind = \"namespace\"\npath = \"/\"\nrights = [\"read\"]\n"
+    assert growth_of(GROW_BASE, narrower).is_none(), "a right fewer, another exec"
+    let fewer: StrView = "name = \"a\"\nexec = \"/bin/a\"\n"
+    assert growth_of(GROW_BASE, fewer).is_none(), "no cap and no name"
+    0
+
+[[test]]
+fn test_a_right_a_cap_or_a_name_more_is_growth() -> i32
+    let right: StrView = "name = \"a\"\nexec = \"/bin/a\"\nserves = [\"a\"]\n[[cap]]\nkind = \"namespace\"\npath = \"/\"\nrights = [\"read\", \"list\", \"write\"]\n"
+    match growth_of(GROW_BASE, right)
+        Some(what) =>
+            assert what.as_view().eq("a namespace capability with more rights"), "named"
+        None =>
+            assert false, "write is more"
+    let cap: StrView = "name = \"a\"\nexec = \"/bin/a\"\nserves = [\"a\"]\n[[cap]]\nkind = \"namespace\"\npath = \"/\"\nrights = [\"read\", \"list\"]\n[[cap]]\nkind = \"channel\"\nrights = [\"send\"]\n"
+    match growth_of(GROW_BASE, cap)
+        Some(what) =>
+            assert what.as_view().eq("a channel capability"), "named"
+        None =>
+            assert false, "a new kind is more"
+    let name: StrView = "name = \"a\"\nexec = \"/bin/a\"\nserves = [\"a\", \"b\"]\n[[cap]]\nkind = \"namespace\"\npath = \"/\"\nrights = [\"read\", \"list\"]\n"
+    match growth_of(GROW_BASE, name)
+        Some(what) =>
+            assert what.as_view().eq("the name b"), "named"
+        None =>
+            assert false, "a name more is more"
+    0
+
+[[test]]
+fn test_a_connect_with_a_right_more_is_growth() -> i32
+    let base: StrView = "name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"connect\"\nservice = \"svcd.admin\"\n"
+    let swap: StrView = "name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"connect\"\nservice = \"svcd.admin\"\nrights = [\"swap\"]\n"
+    match growth_of(base, swap)
+        Some(what) =>
+            assert what.as_view().eq("the name svcd.admin with more rights"), "named"
+        None =>
+            assert false, "the swap right is more"
+    assert growth_of(swap, base).is_none(), "dropping it is not"
+    0
+
+[[test]]
+fn test_spawning_starting_logins_or_a_device_elsewhere_is_growth() -> i32
+    let spawns: String = with_keys("spawns = true\n")
+    assert growth_of("name = \"a\"\nexec = \"/bin/a\"\n", spawns.as_view()).is_some(), "spawns"
+    let logins: String = with_keys("logins = true\n")
+    assert growth_of("name = \"a\"\nexec = \"/bin/a\"\n", logins.as_view()).is_some(), "logins"
+    let net: StrView = "name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"device\"\nrights = [\"assign\"]\n"
+    let block: StrView = "name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"device\"\nclass = \"block\"\nrights = [\"assign\"]\n"
+    match growth_of(net, block)
+        Some(what) =>
+            assert what.as_view().eq("a device capability"), "another device"
+        None =>
+            assert false, "a disk is not the NIC"
+    0
+
+[[test]]
+fn test_serving_a_name_it_only_connected_to_is_growth() -> i32
+    let connects: StrView = "name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"connect\"\nservice = \"b\"\n"
+    let serves: StrView = "name = \"a\"\nexec = \"/bin/a\"\nserves = [\"b\"]\n"
+    match growth_of(connects, serves)
+        Some(what) =>
+            assert what.as_view().eq("the name b"), "named"
+        None =>
+            assert false, "serving is more than connecting"
+    0
+
+[[test]]
+fn test_a_cpu_of_its_own_is_growth() -> i32
+    let own: String = with_keys("cpu = \"service\"\n")
+    match growth_of("name = \"a\"\nexec = \"/bin/a\"\n", own.as_view())
+        Some(what) =>
+            assert what.as_view().eq("a CPU of its own (cpu = \"service\")"), "named"
+        None =>
+            assert false, "a CPU of its own is more"
+    assert growth_of(own.as_view(), "name = \"a\"\nexec = \"/bin/a\"\n").is_none(), "giving it up is not"
+    0
+
+[[test]]
+fn test_a_cloned_manifest_owns_the_same_fields() -> i32
+    let text: StrView = "name = \"a\"\nexec = \"/bin/a\"\nargs = [\"-x\"]\nafter = [\"b\"]\nwants = [\"w\"]\nrequires = [\"d\"]\nserves = [\"a\"]\ncontrol = true\nswap = \"overlap\"\ndrain_ms = 99\n[[cap]]\nkind = \"channel\"\nrights = [\"send\"]\n"
+    var original: Manifest = parsed(text)
+    let copy: Manifest = original.clone()
+    original.name = string_from("changed")
+    original.args.clear()
+    assert copy.name.as_view().eq("a") and copy.exec.as_view().eq("/bin/a"), "its own text"
+    assert copy.args.len() == 1 and copy.args[0].as_view().eq("-x"), "its own args"
+    assert copy.after[0].as_view().eq("b") and copy.wants[0].as_view().eq("w"), "the order"
+    assert copy.requires[0].as_view().eq("d"), "requires"
+    assert copy.names.len() == 1 and copy.names[0].name.as_view().eq("a"), "the names"
+    assert copy.caps.len() == 1 and copy.caps[0].rights == CAP_RIGHT_SEND, "the caps"
+    assert copy.control and copy.swap == SwapMode.Overlap and copy.drain_ms == 99, "the flags"
     0

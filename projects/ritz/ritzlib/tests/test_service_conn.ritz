@@ -1,0 +1,265 @@
+# A client's channel to a named service (ritzlib/service_conn.ritz): the
+# reconnect's waits and its patience, the errors no wait mends, request ids,
+# and the ids a service keeps of what it applied.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service_conn {
+    APPLIED_MAX, AppliedIds, ConnError, Dialer, RECONNECT_LONGEST_MS, RECONNECT_PATIENCE_MS,
+    ServiceConn, applied_ids_from, applied_ids_new, service_conn,
+}
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+# Every hang-up any FakeDialer saw, so a test sees the one a drop makes.
+var HUNG_UP: i64 = 0
+
+# A registry that answers `failures` dials with `failure`, then gives
+# channel 100, 101, ...; its clock moves only by the pauses asked of it.
+struct FakeDialer
+    failures: i64
+    failure: Errno
+    dialed: i64
+    given: u64
+    now: i64
+    pauses: Vec<i64>
+    hung_up: Vec<u64>
+    first: u64
+    no_ids: bool                # first_id fails
+
+fn fake(failures: i64, failure: Errno) -> FakeDialer
+    FakeDialer {
+        failures: failures, failure: failure, dialed: 0, given: 0, now: 0, pauses: vec_new<i64>(),
+        hung_up: vec_new<u64>(), first: 41, no_ids: false,
+    }
+
+impl Dialer for FakeDialer
+    fn dial(self: @&FakeDialer, name: StrView) -> Result<CapHandle, Errno>
+        self.dialed += 1
+        if self.dialed <= self.failures
+            return Err(self.failure)
+        self.given += 1
+        Ok(CapHandle.from_packed(99 + self.given))
+
+    fn now_ms(self: @&FakeDialer) -> i64
+        self.now
+
+    fn pause_ms(self: @&FakeDialer, ms: i64)
+        self.pauses.push(ms)
+        self.now += ms
+
+    fn hang_up(self: @&FakeDialer, channel: @CapHandle)
+        self.hung_up.push(channel.packed())
+        HUNG_UP += 1
+
+    fn first_id(self: @&FakeDialer) -> Result<u64, Errno>
+        if self.no_ids
+            return Err(Errno.NoSys)
+        Ok(self.first)
+
+# The channel's packed handle; 0 for none.
+fn packed(channel: Option<CapHandle>) -> u64
+    match channel
+        Some(c) => c.packed()
+        None => 0
+
+[[test_helper]]
+fn connected(d: FakeDialer) -> ServiceConn<FakeDialer>
+    match service_conn(d, "authd")
+        Ok(c) => c
+        Err(_) =>
+            assert false, "the name is served"
+            service_conn(fake(0, Errno.NoDev), "authd").unwrap()
+
+[[test]]
+fn test_a_served_name_connects_at_once() -> i32
+    let conn = connected(fake(0, Errno.NoDev))
+    assert packed(conn.channel()) == 100, "the first channel"
+    assert conn.dialer.pauses.len() == 0, "no wait"
+    assert conn.name().eq("authd"), "the name"
+    0
+
+[[test]]
+fn test_a_reconnect_waits_ten_ms_doubling_to_one_second() -> i32
+    var conn = connected(fake(0, Errno.NoDev))
+    conn.dialer.failures = conn.dialer.dialed + 8
+    match conn.reconnect()
+        Ok(channel) =>
+            assert channel.packed() == 101, "the server after the swap"
+        Err(_) =>
+            assert false, "served again in under 10 s"
+    let want: [8]i64 = [10, 20, 40, 80, 160, 320, 640, 1000]
+    assert conn.dialer.pauses.len() == 8, "one pause before each retry"
+    for i in 0..8
+        assert conn.dialer.pauses[i] == want[i], "each pause twice the last, at most 1 s"
+    assert conn.dialer.hung_up.len() == 1 and conn.dialer.hung_up[0] == 100, "the old channel dropped"
+    0
+
+[[test]]
+fn test_a_server_busy_is_waited_out_as_one_gone_is() -> i32
+    let conn = connected(fake(2, Errno.Again))
+    assert packed(conn.channel()) == 100, "served once it had room"
+    assert conn.dialer.pauses.len() == 2, "two waits"
+    0
+
+[[test]]
+fn test_nothing_served_for_ten_seconds_is_unavailable() -> i32
+    match service_conn(fake(1000, Errno.NoDev), "authd")
+        Ok(_) =>
+            assert false, "never served"
+        Err(e) =>
+            match e
+                Unavailable(why) =>
+                    assert why.code() == Errno.NoDev.code(), "the last dial's error"
+                Refused | NoIds =>
+                    assert false, "a name nobody serves yet may be served later"
+    0
+
+[[test]]
+fn test_a_reconnect_gives_up_at_the_patience() -> i32
+    var conn = connected(fake(0, Errno.NoDev))
+    conn.dialer.failures = 1000
+    match conn.reconnect()
+        Ok(_) =>
+            assert false, "never served again"
+        Err(e) =>
+            assert e.errno().code() == Errno.NoDev.code(), "the last error"
+    var total: i64 = 0
+    for i in 0..conn.dialer.pauses.len()
+        total += conn.dialer.pauses[i]
+    assert total == RECONNECT_PATIENCE_MS, "it waited 10 s in all, no more"
+    0
+
+[[test]]
+fn test_no_right_to_the_name_is_refused_at_once() -> i32
+    let refusals: [3]Errno = [Errno.Perm, Errno.Inval, Errno.NoSys]
+    for failure in refusals
+        match service_conn(fake(1, failure), "authd")
+            Ok(_) =>
+                assert false, "refused"
+            Err(e) =>
+                match e
+                    Refused(why) =>
+                        assert why.code() == failure.code(), "the kernel's error"
+                    Unavailable | NoIds =>
+                        assert false, "no wait mends a missing right"
+    0
+
+[[test]]
+fn test_request_ids_start_at_the_dialers_and_never_repeat_or_are_zero() -> i32
+    var conn = connected(fake(0, Errno.NoDev))
+    assert conn.next_id() == 41, "from the dialer's start"
+    assert conn.next_id() == 42, "then the next"
+    var wraps: FakeDialer = fake(0, Errno.NoDev)
+    wraps.first = 0xFFFF_FFFF_FFFF_FFFF
+    var near_end = connected(wraps)
+    assert near_end.next_id() == 0xFFFF_FFFF_FFFF_FFFF, "the last id"
+    assert near_end.next_id() == 1, "wraps past 0, which is no id"
+    var zero: FakeDialer = fake(0, Errno.NoDev)
+    zero.first = 0
+    var from_zero = connected(zero)
+    assert from_zero.next_id() == 1, "a start of 0 is moved past"
+    0
+
+[[test]]
+fn test_applied_ids_answer_what_was_applied_and_never_zero() -> i32
+    var applied: AppliedIds = applied_ids_new()
+    assert not applied.has(7), "nothing applied"
+    applied.record(7)
+    applied.record(7)
+    applied.record(0)
+    assert applied.has(7), "applied"
+    assert not applied.has(0), "0 is no id"
+    assert applied.len() == 1, "recorded once"
+    0
+
+[[test]]
+fn test_applied_ids_forget_the_oldest_past_their_most() -> i32
+    var applied: AppliedIds = applied_ids_new()
+    for id in 1..APPLIED_MAX + 2
+        applied.record(id as u64)
+    assert applied.len() == APPLIED_MAX, "at most APPLIED_MAX"
+    assert not applied.has(1), "the oldest forgotten"
+    assert applied.has(2) and applied.has((APPLIED_MAX + 1) as u64), "the latest kept"
+    0
+
+[[test]]
+fn test_applied_ids_read_back_as_written() -> i32
+    var applied: AppliedIds = applied_ids_new()
+    applied.record(5)
+    applied.record(0x1122_3344_5566_7788)
+    let bytes: Vec<u8> = applied.to_bytes()
+    assert bytes.len() == 20, "a count and two ids"
+    match applied_ids_from(span_from_vec(@bytes))
+        Some(back) =>
+            assert back.len() == 2, "both"
+            assert back.has(5) and back.has(0x1122_3344_5566_7788), "each id"
+        None =>
+            assert false, "reads back"
+    0
+
+[[test]]
+fn test_applied_ids_refuse_a_length_or_count_they_never_write() -> i32
+    var applied: AppliedIds = applied_ids_new()
+    applied.record(5)
+    let bytes: Vec<u8> = applied.to_bytes()
+    let whole = span_from_vec(@bytes)
+    assert applied_ids_from(whole[0..3]).is_none(), "no count"
+    assert applied_ids_from(whole[0..11]).is_none(), "an id cut short"
+    # APPLIED_MAX + 1 ids, each length right: more than a service writes.
+    var big: [524]u8 = [0; 524]
+    big[0] = (APPLIED_MAX + 1) as u8
+    for i in 0..APPLIED_MAX + 1
+        big[4 + i * 8] = (i + 1) as u8
+    assert applied_ids_from(@big).is_none(), "a count past APPLIED_MAX"
+    let empty: [4]u8 = [0, 0, 0, 0]
+    match applied_ids_from(@empty)
+        Some(none) =>
+            assert none.len() == 0, "none applied"
+        None =>
+            assert false, "an empty ledger reads"
+    0
+
+[[test]]
+fn test_a_failed_reconnect_leaves_no_channel_to_hang_up_twice() -> i32
+    var conn = connected(fake(0, Errno.NoDev))
+    conn.dialer.failures = 1000
+    assert conn.reconnect().is_err(), "never served again"
+    assert conn.channel().is_none(), "no channel after the failure"
+    assert conn.reconnect().is_err(), "still not served"
+    assert conn.dialer.hung_up.len() == 1, "the old channel hung up once"
+    0
+
+[[test]]
+fn test_dropping_a_connection_hangs_up_its_channel() -> i32
+    HUNG_UP = 0
+    drop_connected()
+    assert HUNG_UP == 1, "its channel hung up when it went"
+    0
+
+# Connect and let the connection go.
+fn drop_connected()
+    let conn = connected(fake(0, Errno.NoDev))
+    assert_channel(@conn)
+
+[[test_helper]]
+fn assert_channel(conn: @ServiceConn<FakeDialer>)
+    assert packed(conn.channel()) == 100, "connected"
+
+[[test]]
+fn test_no_start_for_request_ids_is_refused_before_dialing() -> i32
+    var d: FakeDialer = fake(0, Errno.NoDev)
+    d.no_ids = true
+    match service_conn(d, "authd")
+        Ok(_) =>
+            assert false, "no ids to number requests with"
+        Err(e) =>
+            match e
+                NoIds(why) =>
+                    assert why.code() == Errno.NoSys.code(), "the dialer's error"
+                Unavailable | Refused =>
+                    assert false, "the name was never dialed"
+    0

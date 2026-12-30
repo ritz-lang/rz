@@ -183,9 +183,9 @@ exec = "/bin/authd"
 args = []
 after = []                   # names that must be ready first (§16)
 restart = "on-failure"       # on-failure | always | never
-swap = "overlap"             # overlap | stop-start | reboot (§8)
+swap = "overlap"             # live | overlap | stop-start (§8)
 health_ms = 5000             # how long it has to become ready
-drain_ms = 2000              # how long the old one has to finish
+drain_ms = 2000              # how long the old one has to finish (1..600000)
 serves = ["authd"]           # the names it may take (§6)
 
 [[cap]]
@@ -335,7 +335,12 @@ serves nothing. A service without a control page is not pinged
 or drained; §15.3 says when it is ready. A service answers through
 `Supervised` (`say_ready`, then `answer(clients)` each turn of its loop);
 netd, authd and resolvd do. Built (O3): `Ready`, `Ping` and `health_ms`
-(`svc/src/svc_health.ritz`); `Activate` and `Drain` are not yet.
+(`svc/src/svc_health.ritz`). Built (S3): `Activate` and `Drain`, for
+`swap = "overlap"`. Such a service serves the page with
+`Supervised.serve(clients)`, which answers a Ping and hands back an
+`Activate` or `Drain` until the service has carried it out and called
+`obey`. A standby is started with `--standby` (`standing_by`). netd, swapped
+live, refuses both `UnknownOp`.
 
 ### 5.2 Start-up
 
@@ -432,23 +437,38 @@ snapshot of the system dataset that `updated` wrote and verified (§10).
 4. **Health.** svcd waits for `Ready` within `health_ms`, then a `Pong`.
    A failure here **aborts**: svcd kills the new job; the old one never
    noticed.
-5. **Hand over.** svcd sends the old process `Drain`, then calls
-   `ServiceHandover(name)`, then sends the new one `Activate`. From the
-   handover on, new connections reach B.
-6. **End the old job.** The old process finishes in-flight requests, stops
-   writing, and sends `Drained`. svcd kills its job on `Drained`, or at
-   `drain_ms`, whichever is first. Its clients' channels get
-   `EVENT_PEER_CLOSE` and they reconnect (§7.2).
+5. **Hand over.** svcd calls `ServiceHandover` for each name B serves.
+   From then on, new connections reach B. If the first name won't move,
+   nothing has moved: svcd **aborts** as in step 4. If a later one won't,
+   svcd ends B and starts the service afresh from A.
+6. **Drain, activate, end the old job.** svcd sends the old process
+   `Drain`. It finishes in-flight requests, stops writing, and answers
+   `Drained`. svcd waits at most `drain_ms` for that, then sends B
+   `Activate` and kills the old job. Its clients' channels get
+   `EVENT_PEER_CLOSE` and they reconnect (§7.2). If B does not answer
+   `Activate`, svcd ends B and starts the service afresh from A.
 7. **Watch.** For 30 s after the handover, a crash or a missed `Ping` of
    the new service is not restarted: it rolls back (§9.2).
 8. **Record.** svcd writes the result to `/run/svcd/state` before each
    step and appends one line to its log: service, snapshot A, snapshot B,
    who asked, and the outcome (aborted, swapped, rolled back).
 
-Between `Drain` and `Activate` (steps 5 and 6) neither process writes:
-the old one has stopped, the new one hasn't started. That is the only way
-two builds of a service share its state, and it is why a standby must not
-write.
+Between `Drained` and `Activate` (step 6) neither process writes: the old
+one has stopped, the new one hasn't started. Before that only the old one
+writes, because a standby must not. That is the only way two builds of a
+service share its state.
+
+Built (S3, `harland/svc/src/svcd.ritz`, `svc_swap.ritz`): `svc swap <name>
+--binary <path> [--manifest <path>]` swaps by the manifest's `swap` key.
+`live` (the default) is netd's Freeze and Adopt. `overlap` (which needs
+`control = true`) runs steps 2-7. `stop-start` restarts with the new build.
+The new build is a signed binary copy (§14) rather than a snapshot, until
+G3. Its manifest is the path given, or the current one, and it must name
+the same service. Any capability or name it adds over the current one is
+refused, until the trusted prompt can approve it (§11.2). The record is the
+log line `[svcd] swap of S from A to B, asked by pid P: OUTCOME`, where a
+rollback in the watch window is "asked by its watch window".
+`/run/svcd/state` is not written yet: it waits for adoption (§3.2).
 
 `swap = "stop-start"` services (prismd) can't run twice: the device or
 display is exclusive. Their swap is `Drain`, kill the old job, then steps
@@ -515,6 +535,11 @@ build reads.
 
 A rollback is a swap (§7.1) from B back to A. A is still there: svcd keeps
 the previous snapshot of every service until the update is confirmed.
+Built (S3): svcd keeps each service's previous build, binary and manifest,
+until the next swap replaces it. `svc rollback <name>` swaps back to it, by
+the same `swap` mode, with the swap right and no prompt yet. During the
+watch window a crash is not restarted: svcd starts the previous build
+instead.
 
 - **Automatic**, during the watch window (§7.1 step 7): svcd rolls back
   without asking, because the update was just approved and has just
@@ -822,7 +847,7 @@ CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, INSPECT on the network
 service, SERVICE for any name, DATASET and PAGER, and restarts it on the §5.3
 backoff and budget. svcd parses each manifest
 (`harland/svc/src/svc_manifest.ritz`: the `name`, `exec`, `args`, `after`,
-`wants`, `requires`, `restart`, `serves` and `managed` keys and the
+`wants`, `requires`, `restart`, `serves`, `managed`, `swap` and `drain_ms` keys and the
 `namespace`, `channel`, `resolver`, `device`, `queue`, `vf`, `network`,
 `dataset`, `pager`, `job` and `connect` kinds; a `job` cap is the `system`
 job, narrowed), starts each service with exact

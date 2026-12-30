@@ -19,6 +19,11 @@
 #                                  # (ritzlib.svc_control), one seed more
 #     health_ms = 5000             # with control: how long it has to say
 #                                  # Ready, 1 to 600000
+#     swap = "live"                # live | overlap | stop-start: how `svc swap`
+#                                  # replaces it (docs/SUPERVISOR.md 7.1);
+#                                  # overlap needs control
+#     drain_ms = 2000              # overlap: how long the old build has to
+#                                  # finish once drained, 1 to 600000
 #     cpu = "any"                  # any | service: marked a service, on a CPU
 #                                  # of its own where there is one, and run
 #                                  # ahead of what is not marked. Only the
@@ -75,7 +80,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, string_from, string_new, owned_texts }
 import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
 import lib.grants { GRANTS }
@@ -92,6 +97,19 @@ const DEFAULT_DEVICE_CLASS: DeviceClass = DeviceClass.Net
 pub enum Managed
     Supervisor                  # svcd
     Kernel                      # the kernel: svcd only lists it
+
+# How `svc swap` replaces the running service (docs/SUPERVISOR.md 7.1).
+pub enum SwapMode
+    Live                        # frozen and adopted with its state; stop-start without control
+    Overlap                     # the new build stands by beside the old, given the names once healthy
+    StopStart                   # the old one ended, then the new one started: a gap
+
+impl SwapMode
+    pub fn word(self: SwapMode) -> StrView
+        match self
+            Live => "live"
+            Overlap => "overlap"
+            StopStart => "stop-start"
 
 # How the kernel schedules the service.
 pub enum CpuShare
@@ -156,8 +174,96 @@ pub struct Manifest
     logins: bool                # seeded the source of every account grant
     control: bool               # seeded a control page shared with svcd
     health_ms: i64              # with a control page: how long it has to say Ready
+    swap: SwapMode
+    drain_ms: i64               # an overlap swap: how long the old build has to finish
     cpu: CpuShare
     limits: JobLimits           # what svcd puts on its job
+
+impl CapKind
+    # Whether a grant of this kind reaches what one of `other` does: the same
+    # kind, and for a device the same devices.
+    fn same_reach(self: CapKind, other: CapKind) -> bool
+        match self
+            Device(scope) =>
+                match other
+                    Device(theirs) => scope.pack() == theirs.pack()
+                    _ => false
+            _ => self.word().eq(other.word())
+
+impl Manifest
+    # The first thing `next`, a new build's manifest, grants the service
+    # that this one does not, for the trusted prompt to ask about
+    # (docs/SUPERVISOR.md 7.1 step 1); None when it asks for nothing more.
+    # Its exec, arguments, order, limits and swap may change freely.
+    pub fn growth(self: @Manifest, next: @Manifest) -> Option<String>
+        var out: String = string_new()
+        for i in 0..next.caps.len()
+            let want: CapGrant = next.caps.get(i)
+            match self.held_rights(want.kind)
+                Some(rights) =>
+                    if (want.rights & rights) != want.rights
+                        format_into(@&out, "a {want.kind.word()} capability with more rights")
+                        return Some(out)
+                None =>
+                    format_into(@&out, "a {want.kind.word()} capability")
+                    return Some(out)
+        for i in 0..next.names.len()
+            let want: @NameGrant = @next.names[i]
+            let name: StrView = want.name.as_view()
+            match self.name_grant(name, want.rights)
+                Some(grant) =>
+                    if (want.grant & grant) != want.grant
+                        format_into(@&out, "the name {name} with more rights")
+                        return Some(out)
+                None =>
+                    format_into(@&out, "the name {name}")
+                    return Some(out)
+        if next.spawns and not self.spawns
+            return Some(string_from("starting programs in its job (spawns)"))
+        if next.logins and not self.logins
+            return Some(string_from("starting login sessions (logins)"))
+        match next.cpu
+            Service =>
+                match self.cpu
+                    Any => return Some(string_from("a CPU of its own (cpu = \"service\")"))
+                    Service => pass
+            Any => pass
+        None
+
+    # A copy that owns its own text and lists.
+    pub fn clone(self: @Manifest) -> Manifest
+        var names: Vec<NameGrant> = vec_new<NameGrant>()
+        for i in 0..self.names.len()
+            let n: @NameGrant = @self.names[i]
+            names.push(NameGrant { name: n.name.clone(), rights: n.rights, grant: n.grant })
+        Manifest {
+            name: self.name.clone(), exec: self.exec.clone(), args: owned_texts(@self.args),
+            after: owned_texts(@self.after), wants: owned_texts(@self.wants),
+            requires: owned_texts(@self.requires), restart: self.restart, managed: self.managed,
+            caps: self.caps.clone(), names: names, spawns: self.spawns, logins: self.logins,
+            control: self.control, health_ms: self.health_ms, swap: self.swap,
+            drain_ms: self.drain_ms, cpu: self.cpu, limits: self.limits,
+        }
+
+    # Every right this manifest's caps of `kind`'s reach hold, together;
+    # None when it has none of them.
+    fn held_rights(self: @Manifest, kind: CapKind) -> Option<u32>
+        var rights: Option<u32> = None
+        for i in 0..self.caps.len()
+            let have: CapGrant = self.caps.get(i)
+            if have.kind.same_reach(kind)
+                rights = Some(rights.unwrap_or(0) | have.rights)
+        rights
+
+    # The grant word this manifest's grants of `name` with `rights` carry,
+    # together; None when it has no such grant.
+    fn name_grant(self: @Manifest, name: StrView, rights: u32) -> Option<u32>
+        var grant: Option<u32> = None
+        for i in 0..self.names.len()
+            let have: @NameGrant = @self.names[i]
+            if have.name.as_view().eq(name) and (have.rights & rights) == rights
+                grant = Some(grant.unwrap_or(0) | have.grant)
+        grant
 
 # Why a manifest is refused. Each carries the key, value or word at fault.
 pub enum ManifestError
@@ -177,6 +283,7 @@ pub enum ManifestError
     ClassAndAddress                     # a device cap that names both
     TooManyCaps(i64)                    # how many seeds the manifest asks for
     OutOfRange(StrView, i64)            # a limit's key, and the value outside its range
+    OverlapWithoutControl               # swap = "overlap" with no control page to drain it on
 
 impl ManifestError
     # One line saying what is wrong, for svcd's log.
@@ -207,6 +314,8 @@ impl ManifestError
             TooManyCaps(n) =>
                 format_into(@&out, "{n} caps; a spawn seeds at most {SPAWN_SEEDS_MAX}")
             OutOfRange(k, v) => format_into(@&out, "`{k} = {v}` is out of range")
+            OverlapWithoutControl =>
+                format_into(@&out, "`swap = \"overlap\"` needs `control = true`")
         out
 
 # A right's manifest word and its bit.
@@ -322,6 +431,10 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
     let beside: i64 = names.len() + seeds_beside(spawns) + sources + seeds_beside(control)
     let caps: Vec<CapGrant> = caps_of(@doc, beside, @&names)?
     let health_ms: i64 = health_ms_of(@doc)?
+    let swap: SwapMode = swap_of(@doc)?
+    if swap == SwapMode.Overlap and not control
+        return Err(ManifestError.OverlapWithoutControl)
+    let drain_ms: i64 = integer_in(@doc, "drain_ms", 1, DRAIN_MS_MAX)?.unwrap_or(DRAIN_MS_DEFAULT)
     let args: Vec<String> = texts_of(@doc, "args")?
     let after: Vec<String> = names_of(@doc, "after")?
     let wants: Vec<String> = names_of(@doc, "wants")?
@@ -346,6 +459,8 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
         logins: logins,
         control: control,
         health_ms: health_ms,
+        swap: swap,
+        drain_ms: drain_ms,
         cpu: cpu,
         limits: limits,
     })
@@ -359,7 +474,7 @@ fn is_manifest_key(key: StrView) -> bool
         key.eq("managed") or key.eq("cap") or key.eq("spawns") or key.eq("logins") or
         key.eq("control") or key.eq("cpu") or key.eq("memory_mib") or key.eq("cpu_weight") or
         key.eq("procs_max") or key.eq("after") or key.eq("wants") or key.eq("requires") or
-        key.eq("serves") or key.eq("health_ms")
+        key.eq("serves") or key.eq("health_ms") or key.eq("swap") or key.eq("drain_ms")
 
 # The text at `key`: Missing when absent, WrongType when not text.
 fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, ManifestError>
@@ -432,6 +547,16 @@ fn restart_of(doc: @TomlDocument) -> Result<RestartPolicy, ManifestError>
         return Ok(RestartPolicy.Never)
     Err(ManifestError.BadValue("restart", string_from(word)))
 
+fn swap_of(doc: @TomlDocument) -> Result<SwapMode, ManifestError>
+    let word: StrView = match doc.get("swap")
+        Some(v) => text_of(v, "swap")?
+        None => return Ok(SwapMode.Live)
+    match word
+        "live" => Ok(SwapMode.Live)
+        "overlap" => Ok(SwapMode.Overlap)
+        "stop-start" => Ok(SwapMode.StopStart)
+        _ => Err(ManifestError.BadValue("swap", string_from(word)))
+
 fn managed_of(doc: @TomlDocument) -> Result<Managed, ManifestError>
     let word: StrView = match doc.get("managed")
         Some(v) => text_of(v, "managed")?
@@ -463,6 +588,8 @@ const MIB: u64 = 1024 * 1024
 const PROCS_MAX_MAX: i64 = 512
 const HEALTH_MS_DEFAULT: i64 = 5000
 const HEALTH_MS_MAX: i64 = 600000
+const DRAIN_MS_DEFAULT: i64 = 2000
+const DRAIN_MS_MAX: i64 = 600000
 
 # memory_mib, cpu_weight and procs_max, each absent for no limit.
 fn limits_of(doc: @TomlDocument) -> Result<JobLimits, ManifestError>

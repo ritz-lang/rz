@@ -46,8 +46,19 @@
 # swap of a service running with a control page is live (live_swap,
 # docs/NETD_LIVE_SWAP.md section 3): the successor starts from the copy
 # beside it, the live service freezes into a snapshot buffer, the
-# successor adopts it and its device, and svcd logs the blackout. Any other
-# is a stop-start restart on the copy.
+# successor adopts it and its device, and svcd logs the blackout. A
+# service whose manifest says `swap = "overlap"` is swapped beside itself
+# (overlap_swap, docs/SUPERVISOR.md 7.1): the new build starts as standby,
+# is handed the names once healthy, the old build drains and its job ends.
+# Any other swap is a stop-start restart on the copy. A swap may name the
+# new build's manifest; one that grants more than the running one is
+# refused, as only the trusted prompt may approve that.
+#
+# svcd keeps the build a swap replaced. For WATCH_MS after the swap a crash
+# or a hang of the new build is not restarted: the old build is
+# (src/svc_swap.ritz). `svc rollback` swaps back to it at any time after.
+# Each swap ends with one line naming both builds, who asked and how it
+# ended.
 #
 # svcd puts the manifest's `memory_mib`, `cpu_weight` and `procs_max` on
 # each service's job before it starts the program (docs/SUPERVISOR.md
@@ -88,23 +99,27 @@ import ritzlib.job {
     Job, JobUsage, CAP_TYPE_JOB, JOB_RIGHT_DERIVE, JOB_RIGHT_GRANT, JOB_RIGHT_SPAWN, job_usage,
 }
 import ritzlib.option { Option }
+import ritzlib.ptr { replace_value }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.svc_control {
     ADOPT_FLAG, ADOPT_STEPS, CONTROL_FLAG, ControlOp, ControlRefusal, FREEZE_STEPS, LAPS_MAX,
+    STANDBY_FLAG,
 }
 import ritzlib.time { duration_ms, sleep_ms }
 import svc_admin { admin_service }
 import svc_manifest {
-    CapGrant, CapKind, CpuShare, Managed, Manifest, NameGrant, parse_manifest, services_dir,
+    CapGrant, CapKind, CpuShare, Managed, Manifest, NameGrant, SwapMode, parse_manifest,
+    services_dir,
 }
 import svc_health { Beat, Health, health_new, health_ready }
 import svc_order { Gate, Graph, graph_new }
 import svc_ready { Readiness }
 import svc_restart { RestartPolicy, Restarts, Verdict, restarts_new }
 import svc_state { Effect, Event, Reason, State, Step }
+import svc_swap { Asker, SwapOutcome, WATCH_MS, WatchWindow, swap_record, watch_none }
 import svc_status {
     ExitReason, KILLED_STATUS, LastExit, StatusFacts, exit_reason, status_line,
 }
@@ -121,6 +136,10 @@ import lib.session_grants { SessionCap, session_cap, source_rights }
 import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_us }
 import svcd_admin { AdminRequest, Callers, answer, callers_new }
 import svcd_wake { earliest, park_ms }
+import svcd_overlap {
+    ACTIVATE_LIMIT_MS, HandoverError, KernelRegistry, StandbyFault, drain, hand_names,
+    kernel_registry, standby_health,
+}
 
 const MANIFEST_SUFFIX: StrView = ".toml"
 # What a `spawns = true` service holds on its own job: starting programs in
@@ -231,6 +250,30 @@ impl StartError
             Control(e) => format_into(@&out, "no control page: {e.name()}")
         out
 
+# How a program of a service starts.
+enum Role
+    First                       # the service itself
+    Successor                   # a live swap's: it takes the device on Adopt
+    Standby                     # an overlap swap's: it takes its names as standby
+
+# A build of a service: svcd's copy of the binary it runs, None for its
+# manifest's `exec`, and the manifest it runs under.
+struct Build
+    binary: Option<String>
+    manifest: Manifest
+
+impl Build
+    fn program(self: @Build) -> StrView
+        match self.binary
+            Some(path) => path.as_view()
+            None => self.manifest.exec.as_view()
+
+    # Remove svcd's copy, once nothing will run it.
+    fn discard(self: @Build)
+        match self.binary
+            Some(path) => drop_copy(path.as_view())
+            None => pass
+
 # A service while its program runs: the process, the job it is in, and
 # its control page if its manifest asks for one.
 struct Running
@@ -238,38 +281,45 @@ struct Running
     job: Job
     control: Option<ControlShm>
 
+# A service: what it runs, the state it is in, and what svcd knows of its
+# runs.
 struct Service
-    manifest: Manifest
+    current: Build              # the build it runs
+    previous: Option<Build>     # the build before its last swap, kept to roll back to
     state: State
     running: Option<Running>    # set while its program runs
     held_by: Option<i64>        # while Waiting: the dependency it waits for
     restarts: Restarts
-    binary: Option<String>      # svcd's copy of a verified binary, run instead of `exec`
     copies: i64                 # how many copies svcd has made, to name the next
     fastest: Fastest            # the fastest speed reference its live swaps' CPUs read
     last_exit: Option<LastExit> # how its last run ended
     memory_hits: u64            # processes its ended jobs saw ended at the memory limit
     health: Health              # with a control page: Ready and the Pings of this run
     ping_seq: u32               # the request whose answer is the last Ping's Pong
+    watch: WatchWindow          # after a swap: a failure rolls back
 
 impl Service
     fn name(self: @Service) -> StrView
-        self.manifest.name.as_view()
+        self.current.manifest.name.as_view()
+
+    # The manifest the service runs under.
+    fn manifest(self: @Service) -> @Manifest
+        @self.current.manifest
 
     # The program the service runs: svcd's copy of a binary it was
-    # restarted with, else the manifest's.
+    # restarted or swapped to, else the manifest's.
     fn program(self: @Service) -> StrView
-        match self.binary
-            Some(path) => path.as_view()
-            None => self.manifest.exec.as_view()
+        self.current.program()
+
+    # Whether a build from before its last swap is kept to roll back to.
+    fn has_previous(self: @Service) -> bool
+        self.previous.is_some()
 
     # Run the service from svcd's copy at `path` from now on, or from the
-    # manifest's `exec` for None; svcd's previous copy goes.
+    # manifest's `exec` for None; svcd's copy it ran goes.
     fn set_binary(self: @&Service, path: Option<String>)
-        match self.binary
-            Some(old) => drop_copy(old.as_view())
-            None => pass
-        self.binary = path
+        self.current.discard()
+        self.current.binary = path
 
     # svcd's next copy of `binary`, once its signature for this service
     # holds. The copy takes its number when the service is restarted on it.
@@ -280,6 +330,63 @@ impl Service
     fn take_copy(self: @&Service, copy: BinaryCopy)
         self.set_binary(Some(copy.path))
         self.copies += 1
+
+    # Run `next`, a swap's build, from now on, keeping the build it ran to
+    # roll back to and opening the watch window; the build kept before goes.
+    fn install(self: @&Service, next: Build, now_ms: i64)
+        if next.binary.is_some()
+            self.copies += 1
+        let replaced: Build = replace_value<Build>(@&self.current, next)
+        self.keep_previous(replaced)
+        self.watch.open(now_ms)
+
+    # Keep `build` to roll back to; a build kept before goes.
+    fn keep_previous(self: @&Service, build: Build)
+        match replace_value<Option<Build>>(@&self.previous, Some(build))
+            Some(older) => older.discard()
+            None => pass
+
+    # Run the build kept from before the last swap again, dropping the one
+    # that replaced it, and close the watch window. False when none is kept.
+    fn restore_previous(self: @&Service) -> bool
+        self.watch.close()
+        match self.take_previous()
+            Some(kept) =>
+                let failed: Build = replace_value<Build>(@&self.current, kept)
+                failed.discard()
+                true
+            None => false
+
+    # The build kept from before the last swap, taken out to swap back to;
+    # None when there is none.
+    fn take_previous(self: @&Service) -> Option<Build>
+        replace_value<Option<Build>>(@&self.previous, None)
+
+    # Keep no earlier build: after a rollback there is none to go back to.
+    fn forget_previous(self: @&Service)
+        match self.take_previous()
+            Some(kept) => kept.discard()
+            None => pass
+        self.watch.close()
+
+    # The new build failed in its watch window: start the old one again,
+    # now, and log it. False when no build is kept to start.
+    fn roll_back_failed(self: @&Service, now_ms: i64) -> bool
+        let failed: String = string_from(self.program())
+        if not self.restore_previous()
+            return false
+        print("[svcd] {self.name()} failed within {WATCH_MS} ms of its swap: rolling back\n")
+        let line: String = swap_record(
+            self.name(), failed.as_view(), self.program(), Asker.Watch, SwapOutcome.RolledBack,
+        )
+        print("{line.as_view()}")
+        self.step(Event.Retry(now_ms), now_ms)
+        true
+
+    # Say once that a swap's watch window has passed: the new build stays.
+    fn look_at_watch(self: @&Service, now_ms: i64)
+        if self.watch.passed(now_ms)
+            print("[svcd] {self.name()} passed its watch window on {self.program()}\n")
 
     # Move by `event`, ending the job where the new state calls for it.
     fn step(self: @&Service, event: Event, now_ms: i64)
@@ -323,6 +430,7 @@ impl Service
     # Stop the service if it runs, and have it start again as soon as its
     # dependencies let it, outside the crash budget.
     fn begin_restart(self: @&Service, now_ms: i64)
+        self.watch.close()
         match self.state
             Starting | Ready => self.step(Event.Restart, now_ms)
             Waiting(_) =>
@@ -353,18 +461,18 @@ impl Service
     # says so there; any other once it runs.
     fn launch(self: @&Service, holdings: @Holdings, now_ms: i64)
         self.step(Event.Launch, now_ms)
-        match start_service(holdings, @self.manifest, self.program(), false)
+        match start_service(holdings, self.manifest(), self.program(), Role.First)
             Ok(running) =>
                 let job_id: u64 = running.job.id().unwrap_or(0)
                 let pid: i32 = running.child.pid()
                 print("[svcd] started {self.name()} pid {pid} job {job_id} from {self.program()}\n")
                 let supervised: bool = running.control.is_some()
-                match self.manifest.cpu
+                match self.manifest().cpu
                     Service => home_log(self.name(), pid)
                     Any => pass
                 self.running = Some(running)
                 if supervised
-                    self.health = health_new(now_ms, self.manifest.health_ms)
+                    self.health = health_new(now_ms, self.manifest().health_ms)
                 else
                     self.step(Event.Ready, now_ms)
             Err(e) =>
@@ -447,7 +555,11 @@ impl Service
         self.last_exit = Some(LastExit { code: code, reason: reason })
         if reason == ExitReason.Memory
             print("[svcd] {self.name()} reached its memory limit\n")
-        if self.manifest.restart.restarts_after(code)
+        if code != 0 and self.watch.covers(now_ms) and self.has_previous()
+            print("[svcd] {self.name()} exited {code}\n")
+            if self.roll_back_failed(now_ms)
+                return
+        if self.manifest().restart.restarts_after(code)
             print("[svcd] {self.name()} exited {code}\n")
             self.on_crash(now_ms)
             return
@@ -458,7 +570,9 @@ impl Service
             self.step(Event.GiveUp(Reason.NoRestart), now_ms)
 
     fn on_crash(self: @&Service, now_ms: i64)
-        match self.manifest.restart
+        if self.watch.covers(now_ms) and self.roll_back_failed(now_ms)
+            return
+        match self.manifest().restart
             Never =>
                 self.step(Event.GiveUp(Reason.NoRestart), now_ms)
                 return
@@ -551,7 +665,7 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
 # Start `program`, `manifest`'s or svcd's copy of a verified binary, in a
 # new job under `system` with exactly the capabilities the manifest lists.
 fn start_service(
-    holdings: @Holdings, manifest: @Manifest, program: StrView, adopt: bool,
+    holdings: @Holdings, manifest: @Manifest, program: StrView, role: Role,
 ) -> Result<Running, StartError>
     let seeds: Vec<Seed> = seeds_for(holdings, manifest)?
     if manifest.names.len() > 0 and holdings.service.is_none()
@@ -573,7 +687,7 @@ fn start_service(
                 return Err(StartError.Control(e))
     var narrowed: Vec<CapHandle> = vec_new<CapHandle>()
     let spawned = match names_into(holdings, manifest, @&narrowed)
-        Ok(_) => spawn_into(@job, manifest, program, adopt, @seeds, @control, @&narrowed)
+        Ok(_) => spawn_into(@job, manifest, program, role, @seeds, @control, @&narrowed)
         Err(e) => Err(e)
     # The child holds its own copies; svcd's narrowed ones go.
     for i in 0..narrowed.len()
@@ -610,15 +724,17 @@ fn names_into(
 # handles left in `narrowed` for the caller to drop once the child holds its
 # copies.
 fn spawn_into(
-    job: @Job, manifest: @Manifest, program: StrView, adopt: bool, seeds: @Vec<Seed>,
+    job: @Job, manifest: @Manifest, program: StrView, role: Role, seeds: @Vec<Seed>,
     control: @Option<ControlShm>, narrowed: @&Vec<CapHandle>,
 ) -> Result<Child, StartError>
     var argv: Vec<StrView> = vec_new<StrView>()
     argv.push(program)
     for i in 0..manifest.args.len()
         argv.push(manifest.args[i].as_view())
-    if adopt
-        argv.push(ADOPT_FLAG)
+    match role
+        First => pass
+        Successor => argv.push(ADOPT_FLAG)
+        Standby => argv.push(STANDBY_FLAG)
     # The control page is the last seed, after the names, the caps and the job:
     # named by index, so the service never takes another SHM seed for it.
     var control_seed: String = string_new()
@@ -637,7 +753,9 @@ fn spawn_into(
     # the CPU it keeps for the device the successor takes when there is one:
     # on the BSP, the next swap's Freeze would wait behind everything CPU 0
     # runs.
-    let share: CpuShare = if adopt then CpuShare.Service else manifest.cpu
+    let share: CpuShare = match role
+        Successor => CpuShare.Service
+        First | Standby => manifest.cpu
     match share
         Any => pass
         Service => cmd.service()
@@ -774,6 +892,7 @@ impl Supervisor
                 Starting | Ready =>
                     self.services[i].poll(now_ms)
                     self.services[i].check_health(now_ms)
+                    self.services[i].look_at_watch(now_ms)
                 _ => pass
 
     # Start service `i` if its dependencies let it.
@@ -836,6 +955,7 @@ impl Supervisor
                 if stopped.len() > 0
                     stopped.push_str(", ")
                 stopped.push_str(self.graph.name(at))
+            self.services[at].watch.close()
             match states[at]
                 Inactive => pass
                 _ => self.services[at].step(Event.Stop, now_ms)
@@ -876,6 +996,7 @@ fn serve_requests(desk: @&Desk, sup: @&Supervisor, now_ms: i64)
         Some(a) => a
         None => return
     let caller: CapHandle = asked.channel
+    let asker: Asker = Asker.Pid(asked.asker)
     let req: Request = match asked.request
         Ok(r) => r
         Err(why) =>
@@ -906,10 +1027,11 @@ fn serve_requests(desk: @&Desk, sup: @&Supervisor, now_ms: i64)
                     begin_rehearsal(desk, @sup.services[at], @sup.holdings, caller, b, state)
                 None => pass
         Swap(skip) =>
-            match requested_binary(@req, caller)
-                Some(b) =>
-                    swap(desk, sup, at, caller, b, skip, swap_how(@req), now_ms)
+            let mode: SwapMode = sup.services[at].manifest().swap
+            match asked_swap(@req, caller, asker, skip, mode)
+                Some(swap) => swap_service(desk, sup, at, @swap, now_ms)
                 None => pass
+        Rollback => roll_back(sup, at, caller, asker, now_ms)
         Handover => pass
 
 # Make the standby server of service name `name` its active one.
@@ -925,10 +1047,20 @@ fn hand_over(caller: CapHandle, name: StrView)
                 _ => format_into(@&detail, "a handover of {name}: {e.name()}")
             answer(@caller, Outcome.Failed, detail.as_view())
 
-fn swap_how(req: @Request) -> SwapHow
+# How a swap replaces a service whose manifest says `mode`; a request for
+# stop-start has it whatever the manifest says.
+fn swap_how(req: @Request, mode: SwapMode) -> SwapHow
     if req.stop_start
         return SwapHow.StopStart
-    SwapHow.Live(req.freeze_ms.unwrap_or(FREEZE_LIMIT_MS))
+    swap_how_of(mode, req.freeze_ms.unwrap_or(FREEZE_LIMIT_MS))
+
+# How a service whose manifest says `mode` swaps, a live swap's Freeze
+# given `freeze_ms`.
+fn swap_how_of(mode: SwapMode, freeze_ms: i64) -> SwapHow
+    match mode
+        Live => SwapHow.Live(freeze_ms)
+        Overlap => SwapHow.Overlap
+        StopStart => SwapHow.StopStart
 
 # The binary of a rehearsal or a swap, which parse_request refuses without
 # one; None, once the request is answered, if there is none.
@@ -1040,20 +1172,48 @@ fn end_rehearsal(desk: @&Desk, trial: @Trial, finish: Finish)
 # How a swap replaces the running service.
 enum SwapHow
     Live(i64)                   # with its state, freezing it within this many ms
+    Overlap                     # beside it, as standby, then handed its names
     StopStart                   # afresh, dropping what it holds
 
-# A swap of `service` to `binary`, if the gate clears it: svcd copies the
-# binary once its signature holds and the gate is asked about the copy's
-# bytes, so the bytes that start are the bytes rehearsed. Live when asked
-# and the service runs with a control page (live_swap), else stop-start.
-fn swap(
-    desk: @&Desk, sup: @&Supervisor, at: i64, caller: CapHandle, binary: StrView, skip: bool,
-    how: SwapHow, now_ms: i64,
-)
+# A swap as svcd.admin asked it.
+struct AskedSwap
+    caller: CapHandle           # the channel its verdict goes back on
+    asker: Asker
+    binary: StrView
+    manifest: Option<StrView>   # the new build's manifest; None: the one it runs under
+    skip: bool                  # without a passed rehearsal
+    how: SwapHow
+
+# The swap `req` asks for, of a service that swaps by `mode`; None, with
+# the caller answered, when it names no binary.
+fn asked_swap(
+    req: @Request, caller: CapHandle, asker: Asker, skip: bool, mode: SwapMode,
+) -> Option<AskedSwap>
+    match requested_binary(req, caller)
+        Some(b) => Some(AskedSwap {
+            caller: caller, asker: asker, binary: b, manifest: req.manifest_path(), skip: skip,
+            how: swap_how(req, mode),
+        })
+        None => None
+
+# A swap of `service` to `asked.binary`, if the gate clears it: svcd copies
+# the binary once its signature holds and the gate is asked about the
+# copy's bytes, so the bytes that start are the bytes rehearsed. A new
+# manifest must name the service and grant nothing the running one does
+# not.
+fn swap_service(desk: @&Desk, sup: @&Supervisor, at: i64, asked: @AskedSwap, now_ms: i64)
+    let caller: CapHandle = asked.caller
     if refuse_unstartable(sup, at, caller)
         return
     let name: StrView = sup.graph.name(at)
+    let binary: StrView = asked.binary
     var why: String = string_new()
+    let manifest: Manifest = match next_manifest(@sup.services[at], asked.manifest)
+        Ok(m) => m
+        Err(detail) =>
+            format_into(@&why, "swap of {name}: {detail.as_view()}")
+            answer(@caller, Outcome.Refused, why.as_view())
+            return
     let copy: BinaryCopy = match sup.services[at].copy_binary(binary)
         Ok(c) => c
         Err(e) =>
@@ -1061,7 +1221,7 @@ fn swap(
             format_into(@&why, "swap of {name}: {detail.as_view()}")
             answer(@caller, Outcome.Refused, why.as_view())
             return
-    let cleared: StrView = match desk.ledger.gate(name, copy.digest, skip)
+    let cleared: StrView = match desk.ledger.gate(name, copy.digest, asked.skip)
         Ok(clearance) =>
             match clearance
                 Rehearsed => "rehearsed"
@@ -1071,20 +1231,112 @@ fn swap(
             format_into(@&why, "swap of {name} to {binary}: {refusal.name()}")
             answer(@caller, Outcome.Refused, why.as_view())
             return
-    let started: Result<String, SwapError> = match how
+    let next = Build { binary: Some(copy.path), manifest: manifest }
+    match carry_out(sup, at, next, asked.how, asked.asker, now_ms)
+        Ok(done) =>
+            format_into(@&why, "swap of {name} to {binary} ({cleared}): {done.as_view()}")
+            answer(@caller, Outcome.Passed, why.as_view())
+        Err(failed) =>
+            failed.build.discard()
+            answer_failed(caller, @failed.error, name, binary)
+
+# Tell `caller` why the swap of `name` to `binary` did not happen.
+fn answer_failed(caller: CapHandle, e: @SwapError, name: StrView, binary: StrView)
+    var why: String = string_new()
+    let detail: String = e.describe(name)
+    format_into(@&why, "swap of {name} to {binary}: {detail.as_view()}")
+    answer(@caller, e.outcome(), why.as_view())
+
+# The manifest a swap's new build runs under: the service's own for None,
+# else the one at `path`, which must name the same service and grant no
+# more. Why not, for the verdict.
+fn next_manifest(service: @Service, path: Option<StrView>) -> Result<Manifest, String>
+    var why: String = string_new()
+    let at: StrView = match path
+        Some(p) => p
+        None => return Ok(service.manifest().clone())
+    let read: LayeredConfig = match config_read_layered(at)
+        Ok(f) => f
+        Err(e) =>
+            format_into(@&why, "the manifest {at} is unreadable (errno {e.errno().code()})")
+            return Err(why)
+    let next: Manifest = match parse_manifest(read.text.as_view(), read.layer)
+        Ok(m) => m
+        Err(e) =>
+            let detail: String = e.describe()
+            format_into(@&why, "the manifest {at} is refused: {detail.as_view()}")
+            return Err(why)
+    if not next.name.as_view().eq(service.name())
+        format_into(@&why, "the manifest {at} is {next.name.as_view()}'s, not {service.name()}'s")
+        return Err(why)
+    if service.manifest().control and not next.control
+        format_into(@&why, "the manifest {at} has no control page, which {service.name()}'s ")
+        format_into(@&why, "swap needs")
+        return Err(why)
+    match service.manifest().growth(@next)
+        Some(more) =>
+            format_into(@&why, "the manifest {at} grants {more.as_view()} that {service.name()} ")
+            format_into(@&why, "does not hold, which only the trusted prompt may approve")
+            Err(why)
+        None => Ok(next)
+
+# A swap that did not happen: why, and the build that did not go in, for
+# the caller to drop or keep.
+struct FailedSwap
+    error: SwapError
+    build: Build
+
+# Put `next` in place of service `at`'s build, `how` the request or its
+# manifest says, `asker` asking: what was done, for the verdict. On success
+# the build it ran is kept to roll back to; on failure `next` comes back.
+fn carry_out(
+    sup: @&Supervisor, at: i64, next: Build, how: SwapHow, asker: Asker, now_ms: i64,
+) -> Result<String, FailedSwap>
+    let from: String = string_from(sup.services[at].program())
+    let to: String = string_from(next.program())
+    # A build without a control page can be neither adopted nor stood by.
+    let way: SwapHow = if next.manifest.control then how else SwapHow.StopStart
+    let done: Result<String, FailedSwap> = match way
         Live(freeze_ms) =>
             match live_process(@sup.services[at])
-                Some(running) => swap_live(sup, at, running, copy, freeze_ms, now_ms)
-                None => Ok(swap_afresh(sup, at, copy, "not running live", now_ms))
-        StopStart => Ok(swap_afresh(sup, at, copy, "as asked", now_ms))
-    match started
-        Ok(detail) =>
-            format_into(@&why, "swap of {name} to {binary} ({cleared}): {detail.as_view()}")
+                Some(running) => swap_live(sup, at, running, next, freeze_ms, now_ms)
+                None => Ok(swap_afresh(sup, at, next, "not running live", now_ms))
+        Overlap =>
+            match live_process(@sup.services[at])
+                Some(running) => swap_overlap(sup, at, running, next, now_ms)
+                None => Ok(swap_afresh(sup, at, next, "not running", now_ms))
+        StopStart => Ok(swap_afresh(sup, at, next, "as asked", now_ms))
+    let outcome: SwapOutcome = match @done
+        Ok(_) => SwapOutcome.Swapped
+        Err(failed) => failed.error.swap_outcome()
+    let line: String = swap_record(sup.graph.name(at), from.as_view(), to.as_view(), asker, outcome)
+    print("{line.as_view()}")
+    done
+
+# `svc rollback`: swap service `at` back to the build it ran before its last
+# swap, as its manifest swaps it, and answer `caller`.
+fn roll_back(sup: @&Supervisor, at: i64, caller: CapHandle, asker: Asker, now_ms: i64)
+    if refuse_unstartable(sup, at, caller)
+        return
+    let name: StrView = sup.graph.name(at)
+    var why: String = string_new()
+    let back: Build = match sup.services[at].take_previous()
+        Some(b) => b
+        None =>
+            format_into(@&why, "{name} has no earlier build to roll back to")
+            answer(@caller, Outcome.Refused, why.as_view())
+            return
+    let to: String = string_from(back.program())
+    let how: SwapHow = swap_how_of(sup.services[at].manifest().swap, FREEZE_LIMIT_MS)
+    match carry_out(sup, at, back, how, asker, now_ms)
+        Ok(done) =>
+            # The build rolled back from is not kept: a second rollback has nowhere to go.
+            sup.services[at].forget_previous()
+            format_into(@&why, "rollback of {name} to {to.as_view()}: {done.as_view()}")
             answer(@caller, Outcome.Passed, why.as_view())
-        Err(e) =>
-            let detail: String = e.describe(name)
-            format_into(@&why, "swap of {name} to {binary}: {detail.as_view()}")
-            answer(@caller, e.outcome(), why.as_view())
+        Err(failed) =>
+            sup.services[at].keep_previous(failed.build)
+            answer_failed(caller, @failed.error, name, to.as_view())
 
 # `service`'s process, when it runs with the control page a live swap needs.
 fn live_process(service: @Service) -> Option<Running>
@@ -1092,32 +1344,29 @@ fn live_process(service: @Service) -> Option<Running>
         Some(running) => if running.control.is_some() then Some(running) else None
         None => None
 
-# Swap `running` live for `copy`, which is dropped if that fails: what was
-# done, for the verdict.
+# Swap `running` live for `next`: what was done, for the verdict.
 fn swap_live(
-    sup: @&Supervisor, at: i64, running: Running, copy: BinaryCopy, freeze_ms: i64, now_ms: i64,
-) -> Result<String, SwapError>
+    sup: @&Supervisor, at: i64, running: Running, next: Build, freeze_ms: i64, now_ms: i64,
+) -> Result<String, FailedSwap>
     let service: @&Service = @&sup.services[at]
-    let program: StrView = copy.path.as_view()
-    match live_swap(service, @sup.holdings, running, program, freeze_ms, now_ms)
+    match live_swap(service, @sup.holdings, running, @next, freeze_ms, now_ms)
         Ok(took) =>
-            service.take_copy(copy)
+            service.install(next, now_ms)
             var done: String = string_new()
             format_into(@&done, "live from {service.program()}, blackout {took.blackout_us} us ")
             format_into(@&done, "(freeze {took.freeze_us} us, adopt {took.adopt_us} us), ")
             format_into(@&done, "budget {took.budget.word()}")
             Ok(done)
-        Err(e) =>
-            drop_copy(copy.path.as_view())
-            Err(e)
+        Err(e) => Err(FailedSwap { error: e, build: next })
 
-# End service `at` and have the next round start `copy`, `why` it is not
-# live: what was done, for the verdict.
+# End service `at` and have the next round start `next`, `why` it is not
+# live: what was done, for the verdict. A new build that fails in the watch
+# window rolls back.
 fn swap_afresh(
-    sup: @&Supervisor, at: i64, copy: BinaryCopy, why: StrView, now_ms: i64,
+    sup: @&Supervisor, at: i64, next: Build, why: StrView, now_ms: i64,
 ) -> String
     sup.services[at].begin_restart(now_ms)
-    sup.services[at].take_copy(copy)
+    sup.services[at].install(next, now_ms)
     sup.start_inactive(at, now_ms)
     var done: String = string_new()
     let program: StrView = sup.services[at].program()
@@ -1171,6 +1420,9 @@ enum SwapError
     NotFrozen(CopyError)        # the live service refused Freeze, or was late: it runs on
     NotAdopted(CopyError)       # refused before taking the device: the live service runs on
     Lost(CopyError)             # the device moved and the successor failed: restarting afresh
+    Unhealthy(StandbyFault)     # the standby was not healthy: ended; the old build never noticed
+    Handover(HandoverError)     # a name would not move: ended; restarting if others had
+    NotActivated(CopyError)     # the names moved and the new build would not activate: restarting
 
 impl SwapError
     fn outcome(self: @SwapError) -> Outcome
@@ -1182,6 +1434,20 @@ impl SwapError
             NotFrozen(_) => Outcome.Failed
             NotAdopted(_) => Outcome.Failed
             Lost(_) => Outcome.Failed
+            Unhealthy(_) => Outcome.Failed
+            Handover(_) => Outcome.Failed
+            NotActivated(_) => Outcome.Failed
+
+    # How the swap ended, for its record: aborted when the old build runs
+    # on untouched, rolled back when it is started again.
+    fn swap_outcome(self: @SwapError) -> SwapOutcome
+        match *self
+            Lost(_) => SwapOutcome.RolledBack
+            NotActivated(_) => SwapOutcome.RolledBack
+            Handover(h) =>
+                if h.split_names() then SwapOutcome.RolledBack else SwapOutcome.Aborted
+            NotReadable | Buffer | NotStarted | NotReady => SwapOutcome.Aborted
+            NotFrozen | NotAdopted | Unhealthy => SwapOutcome.Aborted
 
     fn describe(self: @SwapError, name: StrView) -> String
         var out: String = string_new()
@@ -1206,28 +1472,42 @@ impl SwapError
                 let why: String = e.describe()
                 format_into(@&out, "the successor failed after taking the device: ")
                 format_into(@&out, "{why.as_view()}; restarting {name}")
+            Unhealthy(fault) =>
+                let why: String = fault.describe()
+                format_into(@&out, "aborted: the new build {why.as_view()}; {name} runs on")
+            Handover(h) =>
+                let why: String = h.describe()
+                if h.split_names()
+                    format_into(@&out, "{why.as_view()}; restarting {name} from the build it ran")
+                else
+                    format_into(@&out, "aborted: {why.as_view()}; {name} runs on")
+            NotActivated(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "the new build took the names and did not activate: ")
+                format_into(@&out, "{why.as_view()}; restarting {name} from the build it ran")
         out
 
-# Swap `running`, `service`'s live process, for one started from `program`,
-# svcd's copy of the swap's binary, with its state (docs/NETD_LIVE_SWAP.md
+# Swap `running`, `service`'s live process, for one started from `build`,
+# svcd's copy of the swap's binary under its manifest, with its state (docs/NETD_LIVE_SWAP.md
 # section 3): have `program` check that it can read the live service's
 # state (section 4); start the successor with --adopt and wait for it to say it is
 # ready; Freeze the live service into a snapshot buffer within `freeze_ms`;
 # grant the successor that buffer and Adopt. On success the successor is
 # the service and the old process's job is ended; the caller makes
-# `program` the service's. Before the device moves, any failure leaves the
+# `build` the service's. Before the device moves, any failure leaves the
 # live service running, thawed if it froze; after, the service is
 # restarted afresh from what it ran before.
 fn live_swap(
-    service: @&Service, holdings: @Holdings, running: Running, program: StrView, freeze_ms: i64,
+    service: @&Service, holdings: @Holdings, running: Running, build: @Build, freeze_ms: i64,
     now_ms: i64,
 ) -> Result<SwapTook, SwapError>
     let name: StrView = service.name()
+    let program: StrView = build.program()
     let page_live: ControlShm = control_of(@running)
     match check_schema(@holdings.system, program, @page_live, running.child.pid())
         Ok(_) => pass
         Err(e) => return Err(SwapError.NotReadable(e))
-    let next: Running = match start_service(holdings, @service.manifest, program, true)
+    let next: Running = match start_service(holdings, @build.manifest, program, Role.Successor)
         Ok(r) => r
         Err(e) => return Err(SwapError.NotStarted(e))
     let old_pid: i32 = running.child.pid()
@@ -1297,6 +1577,62 @@ fn live_swap(
     Ok(SwapTook {
         blackout_us: blackout_us, freeze_us: freeze_us, adopt_us: adopt_us, budget: budget,
     })
+
+# Swap `running`, `service`'s live process, for `build` beside it
+# (docs/SUPERVISOR.md 7.1): start the build as standby in a job of its own;
+# wait for its Ready within its health_ms and a Pong; hand each name it
+# serves over to it; Drain the old process and wait for Drained, at most
+# its drain_ms; Activate the new one; end the old job. Until a name moves a
+# failure ends the new job and the old process never noticed. A new build
+# that takes the names and will not activate is ended with the old one, and
+# the service restarts from what it ran. What was done, for the verdict.
+fn swap_overlap(
+    sup: @&Supervisor, at: i64, running: Running, next: Build, now_ms: i64,
+) -> Result<String, FailedSwap>
+    let holdings: @Holdings = @sup.holdings
+    let service: @&Service = @&sup.services[at]
+    let name: StrView = service.name()
+    let started: Result<Running, StartError> = start_service(
+        holdings, @next.manifest, next.program(), Role.Standby,
+    )
+    let standby: Running = match started
+        Ok(r) => r
+        Err(e) =>
+            return Err(FailedSwap { error: SwapError.NotStarted(e), build: next })
+    let page_next: ControlShm = control_of(@standby)
+    let old_pid: i32 = running.child.pid()
+    let new_pid: i32 = standby.child.pid()
+    print("[svcd] {name}: pid {new_pid} stands by beside pid {old_pid}\n")
+    match standby_health(standby.child, @page_next, next.manifest.health_ms)
+        Ok(_) => pass
+        Err(fault) =>
+            retire(standby, name)
+            return Err(FailedSwap { error: SwapError.Unhealthy(fault), build: next })
+    var registry: KernelRegistry = kernel_registry()
+    match hand_names(@&registry, @next.manifest)
+        Ok(_) => pass
+        Err(h) =>
+            retire(standby, name)
+            if h.split_names()
+                service.step(Event.Retry(now_ms), now_ms)
+            return Err(FailedSwap { error: SwapError.Handover(h), build: next })
+    let page_live: ControlShm = control_of(@running)
+    let drained: String = drain(@page_live, name, service.manifest().drain_ms)
+    let activate_us: i64 = ACTIVATE_LIMIT_MS * US_PER_MS
+    match page_next.request(ControlOp.Activate, 0, 0, 0, activate_us)
+        Ok(_) => pass
+        Err(e) =>
+            retire(standby, name)
+            service.step(Event.Retry(now_ms), now_ms)
+            return Err(FailedSwap { error: SwapError.NotActivated(e), build: next })
+    retire(running, name)
+    service.running = Some(standby)
+    service.health = health_ready(now_ms)
+    service.install(next, now_ms)
+    var done: String = string_new()
+    format_into(@&done, "pid {new_pid} has the names, pid {old_pid} {drained.as_view()} and ended")
+    print("[svcd] swapped {name} pid {old_pid} for pid {new_pid} by overlap\n")
+    Ok(done)
 
 # "[svcd] NAME pid P is homed on cpu K": where the kernel placed a marked
 # service or a swap's successor (/sys/proc/P/home), so a boot can check it
@@ -1400,6 +1736,7 @@ fn maybe_frozen(e: @SwapError) -> bool
         NotReady => false
         NotAdopted(_) => false
         Lost(_) => false
+        Unhealthy | Handover | NotActivated => false
 
 # The control page of a process started with one: `control = true` is why
 # live_swap was called, and start_service makes the successor's.
@@ -1497,18 +1834,19 @@ fn restart_from(
 
 fn service_new(manifest: Manifest) -> Service
     Service {
-        manifest: manifest,
+        current: Build { binary: None, manifest: manifest },
+        previous: None,
         state: State.Inactive,
         running: None,
         held_by: None,
         restarts: restarts_new(),
-        binary: None,
         copies: 0,
         fastest: Fastest.new(),
         last_exit: None,
         memory_hits: 0,
         health: health_ready(0),
         ping_seq: 0,
+        watch: watch_none(),
     }
 
 pub fn main(args: Span<StrView>) -> i32

@@ -42,6 +42,7 @@ ALLOWED = {
     # TextEq declares `equals_text(self: @Self, ...)`, so contains_text can
     # call it on a Vec's String elements without moving them.
     ("strview.ritz", "equals_text", "self"): "impl TextEq for StrView: the trait's @Self",
+    ("strview.ritz", "text", "self"): "impl TextEq for StrView: the trait's @Self",
 }
 
 FN_RE = re.compile(r"^\s*(?:pub\s+)?fn\s+(\w+)\s*(?:<[^>]*>)?\s*\(([^)]*)\)")

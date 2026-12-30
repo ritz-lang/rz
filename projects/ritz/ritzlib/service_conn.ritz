@@ -1,0 +1,256 @@
+# ritzlib/service_conn.ritz - a client's channel to a named service that rides out a swap (Harland)
+#
+# A service is swapped or restarted while its clients run (harland
+# docs/SUPERVISOR.md section 7.2). Its clients' channels then close: a
+# receive answers Err(Pipe) and a wait sees EVENT_PEER_CLOSE. That is
+# "reconnect", not a failure. A ServiceConn holds the channel to one name
+# and makes a new one when the old one closes:
+#
+#     var conn = service_conn(RegistryDialer.new(), "authd")?
+#     ...send and receive on conn.channel()
+#     ...Err(Pipe) from recv:
+#     let channel = conn.reconnect()?       # then set up again: Hello, subscriptions
+#
+# A reconnect tries ServiceConnect after 10 ms, then after twice as long
+# each time, at most 1 s apart, for 10 s in all: Unavailable after that. A
+# failure no wait mends (no right to the name) is Refused at once.
+#
+# What the old channel held is gone with it. The client sets it up again,
+# and re-sends a request that was in flight only if it is idempotent. A
+# request that changes the service's state carries an id from next_id; the
+# service keeps the ids it has applied in its state (AppliedIds), so a
+# re-sent one is answered, not applied twice.
+#
+# Connecting, the clock and the pause are a Dialer's, so a host test drives
+# the reconnect with a fake; RegistryDialer is the kernel's registry.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
+import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { close }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms, sleep }
+
+# The first pause before a reconnect tries again, the longest, and how long
+# it tries in all, in ms.
+pub const RECONNECT_FIRST_MS: i64 = 10
+pub const RECONNECT_LONGEST_MS: i64 = 1000
+pub const RECONNECT_PATIENCE_MS: i64 = 10000
+
+# How a ServiceConn reaches a name: a connect, a clock in ms, a pause, and
+# the end of a channel it no longer uses.
+pub trait Dialer
+    fn dial(self: @&Self, name: StrView) -> Result<CapHandle, Errno>
+    fn now_ms(self: @&Self) -> i64
+    fn pause_ms(self: @&Self, ms: i64)
+    fn hang_up(self: @&Self, channel: @CapHandle)
+    # A number to start request ids from: unlikely to be any other client's.
+    fn first_id(self: @&Self) -> Result<u64, Errno>
+
+# Why there is no channel to the name.
+pub enum ConnError
+    Unavailable(Errno)          # nothing served it within RECONNECT_PATIENCE_MS: the last error
+    Refused(Errno)              # no retry can work: Perm, Inval or NoSys
+    NoIds(Errno)                # no random start for its request ids
+
+impl ConnError
+    # The kernel's error behind it.
+    pub fn errno(self: ConnError) -> Errno
+        match self
+            Unavailable(e) => e
+            Refused(e) => e
+            NoIds(e) => e
+
+# A channel to the server of one name, made again when it closes. The
+# channel is hung up when the ServiceConn drops.
+pub struct ServiceConn<D: Dialer>
+    dialer: D
+    name: String
+    channel: Option<CapHandle>  # None after a reconnect that failed
+    next: u64                   # the next request id
+
+# A channel to `name`'s server, tried as a reconnect is: what
+# ServiceConn.reconnect returns when there is none, or NoIds when the dialer
+# has no start for request ids.
+pub fn service_conn<D: Dialer>(dialer: D, name: StrView) -> Result<ServiceConn<D>, ConnError>
+    var d: D = dialer
+    let first: u64 = match d.first_id()
+        Ok(id) => id
+        Err(e) => return Err(ConnError.NoIds(e))
+    let channel: CapHandle = dial_patiently(@&d, name)?
+    Ok(ServiceConn {
+        dialer: d, name: string_from(name), channel: Some(channel),
+        next: if first == 0 then 1 else first,
+    })
+
+impl<D: Dialer> ServiceConn<D>
+    # The channel to send and receive on; None after a reconnect failed,
+    # until one works.
+    pub fn channel(self: @ServiceConn<D>) -> Option<CapHandle>
+        self.channel
+
+    # The name it reaches.
+    pub fn name(self: @ServiceConn<D>) -> StrView
+        self.name.as_view()
+
+    # Hang up the channel, which has closed, and make a new one to whichever
+    # process serves the name now. Unavailable when nothing does for
+    # RECONNECT_PATIENCE_MS; Refused when no wait can help. The old channel
+    # is hung up either way, and on an error there is none until a
+    # reconnect works.
+    pub fn reconnect(self: @&ServiceConn<D>) -> Result<CapHandle, ConnError>
+        self.hang_up()
+        let channel: CapHandle = dial_patiently(@&self.dialer, self.name.as_view())?
+        self.channel = Some(channel)
+        Ok(channel)
+
+    # Hang up the channel, if there is one.
+    fn hang_up(self: @&ServiceConn<D>)
+        match self.channel
+            Some(channel) => self.dialer.hang_up(@channel)
+            None => pass
+        self.channel = None
+
+    # A fresh id for a request that changes the service's state. Never 0,
+    # which is no id.
+    pub fn next_id(self: @&ServiceConn<D>) -> u64
+        let id: u64 = self.next
+        self.next = if self.next +% 1 == 0 then 1 else self.next +% 1
+        id
+
+impl<D: Dialer> Drop for ServiceConn<D>
+    fn drop(self: @&ServiceConn<D>)
+        self.hang_up()
+
+# Dial `name` until it answers, pausing RECONNECT_FIRST_MS and twice as
+# long each time after, at most RECONNECT_LONGEST_MS, while it is NoDev
+# (nothing serves it) or Again (its server is busy), for
+# RECONNECT_PATIENCE_MS in all.
+fn dial_patiently<D: Dialer>(dialer: @&D, name: StrView) -> Result<CapHandle, ConnError>
+    let started: i64 = dialer.now_ms()
+    var pause: i64 = RECONNECT_FIRST_MS
+    loop
+        let failure: Errno = match dialer.dial(name)
+            Ok(channel) => return Ok(channel)
+            Err(e) => e
+        if not passes(failure)
+            return Err(ConnError.Refused(failure))
+        let left: i64 = RECONNECT_PATIENCE_MS - (dialer.now_ms() - started)
+        if left <= 0
+            return Err(ConnError.Unavailable(failure))
+        dialer.pause_ms(if pause < left then pause else left)
+        pause = if pause * 2 < RECONNECT_LONGEST_MS then pause * 2 else RECONNECT_LONGEST_MS
+
+# Whether a connect that failed with `e` may work a moment later.
+fn passes(e: Errno) -> bool
+    match e
+        NoDev => true
+        Again => true
+        _ => false
+
+# The kernel's registry (ritzlib.service): Err(NoSys) for every dial off
+# Harland.
+pub struct RegistryDialer
+    clock: Instant
+
+impl RegistryDialer
+    # A dialer whose clock starts now.
+    pub fn new() -> RegistryDialer
+        RegistryDialer { clock: Instant.now() }
+
+impl Dialer for RegistryDialer
+    fn dial(self: @&RegistryDialer, name: StrView) -> Result<CapHandle, Errno>
+        service_connect(name)
+
+    fn now_ms(self: @&RegistryDialer) -> i64
+        self.clock.elapsed().as_millis()
+
+    fn pause_ms(self: @&RegistryDialer, ms: i64)
+        sleep(duration_ms(ms))
+
+    fn hang_up(self: @&RegistryDialer, channel: @CapHandle)
+        let _ = close(channel)
+
+    fn first_id(self: @&RegistryDialer) -> Result<u64, Errno>
+        var bytes: [8]u8 = [0; 8]
+        random_fill(@bytes)?
+        Ok(endian_read_u64_le(@bytes, 0))
+
+# ============================================================================
+# The service's end: the ids it has applied
+# ============================================================================
+
+# How many applied ids a service remembers: a client re-sends only the
+# request in flight when its channel closed, so a short memory is enough.
+pub const APPLIED_MAX: i64 = 64
+const COUNT_BYTES: i64 = 4
+const ID_BYTES: i64 = 8
+
+# The latest APPLIED_MAX request ids a service has applied, oldest first,
+# which it keeps in its state so its successor answers a re-sent request
+# instead of applying it again.
+pub struct AppliedIds
+    ids: Vec<u64>
+
+# No ids applied yet.
+pub fn applied_ids_new() -> AppliedIds
+    AppliedIds { ids: vec_new<u64>() }
+
+impl AppliedIds
+    # Whether request `id` was applied. Never for 0, which is no id.
+    pub fn has(self: @AppliedIds, id: u64) -> bool
+        if id == 0
+            return false
+        for i in 0..self.ids.len()
+            if self.ids[i] == id
+                return true
+        false
+
+    # Remember that request `id` was applied, forgetting the oldest past
+    # APPLIED_MAX. 0, and an id already remembered, change nothing.
+    pub fn record(self: @&AppliedIds, id: u64)
+        if id == 0 or self.has(id)
+            return
+        if self.ids.len() >= APPLIED_MAX
+            let _ = self.ids.remove(0)
+        self.ids.push(id)
+
+    # How many it remembers.
+    pub fn len(self: @AppliedIds) -> i64
+        self.ids.len()
+
+    # The ids as bytes to keep in the service's state: a little-endian
+    # count, then each id.
+    pub fn to_bytes(self: @AppliedIds) -> Vec<u8>
+        var out: Vec<u8> = vec_new<u8>()
+        var count: [4]u8 = [0; 4]
+        endian_write_u32_le(@count, 0, self.ids.len() as u32)
+        for b in count
+            out.push(b)
+        for i in 0..self.ids.len()
+            var id: [8]u8 = [0; 8]
+            endian_write_u64_le(@id, 0, self.ids[i])
+            for b in id
+                out.push(b)
+        out
+
+# The ids `bytes` hold, as AppliedIds.to_bytes wrote them; None for any
+# other length or a count past APPLIED_MAX.
+pub fn applied_ids_from(bytes: [u8]) -> Option<AppliedIds>
+    if bytes.len < COUNT_BYTES
+        return None
+    let count: i64 = endian_read_u32_le(bytes, 0) as i64
+    if count > APPLIED_MAX or bytes.len != COUNT_BYTES + count * ID_BYTES
+        return None
+    var applied: AppliedIds = applied_ids_new()
+    for i in 0..count
+        applied.record(endian_read_u64_le(bytes, COUNT_BYTES + i * ID_BYTES))
+    Some(applied)

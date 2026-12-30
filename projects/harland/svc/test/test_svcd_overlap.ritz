@@ -1,0 +1,86 @@
+# The steps of an overlap swap that need no process (src/svcd_overlap.ritz):
+# handing the names over through a registry that fails on purpose, and how
+# each failure reads in svcd's verdict.
+
+import ritzlib.config { ConfigLayer }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import svc_manifest { Manifest, parse_manifest }
+import svcd_overlap { Registry, StandbyFault, hand_names }
+
+# A registry that moves names until the `fail_at`th handover (from 0),
+# which it refuses with NoDev, and remembers the names it moved.
+struct FakeRegistry
+    fail_at: i64
+    moved: Vec<String>
+
+impl Registry for FakeRegistry
+    fn hand_over(self: @&FakeRegistry, name: StrView) -> Result<(), Errno>
+        if self.moved.len() == self.fail_at
+            return Err(Errno.NoDev)
+        self.moved.push(string_from(name))
+        Ok(())
+
+fn registry_failing_at(fail_at: i64) -> FakeRegistry
+    FakeRegistry { fail_at: fail_at, moved: vec_new<String>() }
+
+fn manifest_of(text: StrView) -> Manifest
+    parse_manifest(text, ConfigLayer.Image).unwrap()
+
+const TWO_NAMES: StrView = "name = \"p\"\nexec = \"/bin/p\"\nserves = [\"p\", \"p.broker\"]\n"
+
+[[test]]
+fn test_every_served_name_moves_in_order() -> i32
+    var registry: FakeRegistry = registry_failing_at(9)
+    let manifest: Manifest = manifest_of(TWO_NAMES)
+    assert hand_names(@&registry, @manifest).is_ok(), "both move"
+    assert registry.moved.len() == 2, "two names"
+    assert registry.moved[0].as_view().eq("p") and registry.moved[1].as_view().eq("p.broker"), "in order"
+    0
+
+[[test]]
+fn test_a_name_only_connected_to_is_not_handed_over() -> i32
+    var registry: FakeRegistry = registry_failing_at(0)
+    let connects: StrView = "name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"connect\"\nservice = \"b\"\n"
+    let manifest: Manifest = manifest_of(connects)
+    assert hand_names(@&registry, @manifest).is_ok(), "nothing to move"
+    0
+
+[[test]]
+fn test_the_first_name_refused_leaves_every_name_where_it_was() -> i32
+    var registry: FakeRegistry = registry_failing_at(0)
+    let manifest: Manifest = manifest_of(TWO_NAMES)
+    match hand_names(@&registry, @manifest)
+        Ok(_) =>
+            assert false, "refused"
+        Err(h) =>
+            assert not h.split_names(), "nothing moved"
+            let why: String = h.describe()
+            assert why.as_view().eq("p would not move to the new build: ENODEV"), "named"
+    assert registry.moved.len() == 0, "none moved"
+    0
+
+[[test]]
+fn test_a_later_name_refused_splits_the_names() -> i32
+    var registry: FakeRegistry = registry_failing_at(1)
+    let manifest: Manifest = manifest_of(TWO_NAMES)
+    match hand_names(@&registry, @manifest)
+        Ok(_) =>
+            assert false, "refused"
+        Err(h) =>
+            assert h.split_names(), "p went to the standby"
+            let why: String = h.describe()
+            let want: StrView = "p.broker would not move to the new build after others had: ENODEV"
+            assert why.as_view().eq(want), "named"
+    0
+
+[[test]]
+fn test_a_standby_fault_says_what_the_new_build_did() -> i32
+    let late: String = StandbyFault.NotReady(5000).describe()
+    assert late.as_view().eq("was not ready in 5000 ms"), "not ready"
+    let gone: String = StandbyFault.Exited.describe()
+    assert gone.as_view().eq("exited before it was ready"), "exited"
+    0

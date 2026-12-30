@@ -579,6 +579,24 @@ fn main() -> i32
 memory at `p` no longer holds a value: reading it again or dropping it is a
 double drop.
 
+`replace_value<T>(slot: @&T, value: T) -> T` puts `value` in `slot` and returns
+what it held. It is how a move-only value leaves a field reached through a
+reference, which `let old = self.field` refuses. Nothing is dropped.
+
+```ritz
+import ritzlib.option { Option }
+import ritzlib.ptr { replace_value }
+import ritzlib.string { String }
+
+struct Named
+    name: String
+    before: Option<String>
+
+# Rename, keeping the old name.
+fn rename(n: @&Named, name: String)
+    n.before = Some(replace_value(@&n.name, name))
+```
+
 ### bump
 
 **Module**: `ritzlib.bump`
@@ -1510,6 +1528,7 @@ for the pieces (and the NUL `as_ptr` adds). The `String` frees it on Drop;
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `contains_text` | `fn<T: TextEq>(texts: @Vec<T>, want: StrView) -> bool` | Whether an element equals `want`; a linear search |
+| `owned_texts` | `fn<T: TextEq>(texts: @Vec<T>) -> Vec<String>` | Each element as a String of its own, in order (`Vec.clone` is for copy elements) |
 
 ---
 
@@ -3383,7 +3402,12 @@ fn serve(args: Span<StrView>, turns: i64)
 | `Control.said_ready() -> bool` / `Control.say_ready()` | the Ready word, read and set |
 | `Control.next_asked() -> Option<Asked>` / `Control.answer(seq, outcome, took_us)` | the service: the waiting request, and its answer |
 | `control_seed_of(args) -> Option<u32>` | the seed `--control SEED` names |
-| `ControlOp` | `SnapshotCopy`, `Schema`, `Freeze`, `Thaw`, `Adopt`, `Reference`, `Ping` |
+| `Supervised.serve(clients: u64) -> Option<Order>` | an overlap-swapped service: answer a Ping as `answer` does, and hand back an Activate or Drain svcd gave, again each call until obeyed |
+| `Supervised.obey(order: Order)` / `Control.obey(order)` | `order` is carried out: answer it (a Drain's answer is Drained) |
+| `Control.serve(clients: u64) -> Served` | `Idle`; `Answered` (a Ping, or an op it does not do refused `UnknownOp`); `Asked(Order)` |
+| `Order` | `Activate(seq)`: the standby takes over, writing state from now; `Drain(seq)`: take no new work, obey once nothing is in flight. `.seq()` |
+| `standing_by(args) -> bool` / `STANDBY_FLAG` | the service was started as an overlap swap's standby, `--standby` |
+| `ControlOp` | `SnapshotCopy`, `Schema`, `Freeze`, `Thaw`, `Adopt`, `Reference`, `Ping`, `Activate`, `Drain` |
 
 ### sys
 
@@ -4374,6 +4398,54 @@ fn ask_echo(msg: @&Message) -> Result<(), Errno>
     let _ = recv_within(@server, msg, duration_secs(1))?
     Ok(())
 ```
+
+---
+
+### service_conn
+
+**Module**: `ritzlib.service_conn`
+
+A client's channel to a named service that rides out the service's swap or
+restart (harland `docs/SUPERVISOR.md` §7.2). When the server is swapped, its
+clients' channels close: a receive answers `Err(Pipe)`. That means
+reconnect, not fail. `ServiceConn.reconnect` drops the old channel and
+connects again. It tries after `RECONNECT_FIRST_MS`, then waits twice as
+long each time, at most `RECONNECT_LONGEST_MS` apart, while the name is
+`NoDev` or `Again`, for `RECONNECT_PATIENCE_MS` in all. Any other failure
+is `Refused` at once.
+
+What the old channel held is gone. The client sets it up again and re-sends
+an in-flight request only if repeating it is harmless. A request that
+changes the service's state carries an id from `next_id`. The service keeps
+the ids it has applied in its state (`AppliedIds`), so its successor answers
+a re-sent request instead of applying it twice.
+
+```ritz
+import ritzlib.cap { CapHandle }
+import ritzlib.result { Result }
+import ritzlib.service_conn { ConnError, RegistryDialer, ServiceConn, service_conn }
+
+# The channel to `authd` after the old one closed, made again.
+fn redial(conn: @&ServiceConn<RegistryDialer>) -> Result<CapHandle, ConnError>
+    conn.reconnect()
+
+# A connection to `authd`, waiting out a swap in progress.
+fn open_authd() -> Result<ServiceConn<RegistryDialer>, ConnError>
+    service_conn(RegistryDialer.new(), "authd")
+```
+
+| Item | Shape |
+|------|-------|
+| `service_conn(dialer: D, name: StrView) -> Result<ServiceConn<D>, ConnError>` | a channel to `name`'s server, tried as a reconnect is |
+| `ServiceConn.channel() -> Option<CapHandle>` / `ServiceConn.name() -> StrView` | the channel to use, `None` after a failed reconnect; the name it reaches |
+| `ServiceConn.reconnect() -> Result<CapHandle, ConnError>` | hang up the closed channel and connect to whoever serves the name now. Dropping a `ServiceConn` hangs up its channel |
+| `ServiceConn.next_id() -> u64` | a fresh request id, never 0, starting from the dialer's random `first_id` |
+| `ConnError` | `Unavailable(Errno)`: nothing served the name in time; `Refused(Errno)`: no wait helps (`Perm`, `Inval`, `NoSys`); `NoIds(Errno)`: no random start for request ids. `.errno()` gives the error |
+| `Dialer` | `dial`, `now_ms`, `pause_ms`, `hang_up`, `first_id`: a host test passes a fake |
+| `RegistryDialer.new()` | the kernel registry (`ritzlib.service`); every dial is `NoSys` off Harland |
+| `applied_ids_new() -> AppliedIds` | no ids applied yet |
+| `AppliedIds.has(id) -> bool` / `.record(id)` / `.len() -> i64` | ids applied, the latest `APPLIED_MAX` (64), oldest forgotten first; 0 is no id |
+| `AppliedIds.to_bytes() -> Vec<u8>` / `applied_ids_from(bytes: [u8]) -> Option<AppliedIds>` | the ids as a little-endian u32 count and u64 ids; `None` for any other length or a count over `APPLIED_MAX` |
 
 ---
 

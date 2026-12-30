@@ -189,6 +189,7 @@ pub fn main() -> i32
 | `sched.ritz` | `ritzlib.sched` | giving up the CPU until the next turn |
 | `secret_bytes.ritz` | `ritzlib.secret_bytes` | owned bytes zeroed before their memory is freed |
 | `service.ritz` | `ritzlib.service` | named services: serve a name, or connect to its server (Harland) |
+| `service_conn.ritz` | `ritzlib.service_conn` | a client's channel to a named service that rides out a swap (Harland) |
 | `sha256.ritz` | `ritzlib.sha256` | SHA-256 (FIPS 180-4) over bytes, as a digest or hex text |
 | `shlex.ritz` | `ritzlib.shlex` | POSIX shell word splitting and quoting |
 | `shm.ritz` | `ritzlib.shm` | anonymous shared memory as a grantable capability (Harland) |

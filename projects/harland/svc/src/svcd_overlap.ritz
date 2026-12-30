@@ -1,0 +1,142 @@
+# svcd_overlap: the steps of an overlap swap that face the two processes
+#
+# An overlap swap (docs/SUPERVISOR.md 7.1) starts the new build as a
+# standby beside the live process. svcd then checks the standby's health,
+# hands it each name, has the old process drain, and activates the new one.
+# svcd.ritz holds the order of the steps and what each failure does to the
+# service. This module holds the steps themselves. The registry is a trait,
+# so a host test can fail a handover partway.
+
+import ritzlib.cap { CAP_RIGHT_SERVE }
+import ritzlib.command { Child }
+import ritzlib.errno { Errno }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { service_handover }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.svc_control { ControlOp }
+import svc_manifest { Manifest, NameGrant }
+import svcd_trial { ControlShm, CopyError }
+
+# How long a standby has to answer its Pong, and the new build its
+# Activate, in ms.
+pub const PONG_LIMIT_MS: i64 = 1000
+pub const ACTIVATE_LIMIT_MS: i64 = 5000
+
+# One wait for the standby's Ready, so an exit is seen between waits.
+const READY_WAIT_MS: i64 = 100
+const US_PER_MS: i64 = 1000
+
+# Why an overlap swap's standby was not healthy.
+pub enum StandbyFault
+    NotReady(i64)               # no Ready within its health_ms
+    Exited                      # it exited before it was ready
+    NoPong(CopyError)           # ready, and its Ping went unanswered or refused
+
+impl StandbyFault
+    # What the standby did, after "the new build".
+    pub fn describe(self: @StandbyFault) -> String
+        var out: String = string_new()
+        match *self
+            NotReady(ms) => format_into(@&out, "was not ready in {ms} ms")
+            Exited => format_into(@&out, "exited before it was ready")
+            NoPong(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "did not answer its ping: {why.as_view()}")
+        out
+
+# Why a name did not move to the standby: the name and the registry's error.
+pub enum HandoverError
+    NoneMoved(String, Errno)    # the first name: the live process serves every name still
+    SomeMoved(String, Errno)    # a later one: the names before it went to the standby
+
+impl HandoverError
+    # Whether a name already went to the standby. Ending the standby then
+    # frees that name, so only a fresh start serves every name again.
+    pub fn split_names(self: @HandoverError) -> bool
+        match *self
+            NoneMoved(_, _) => false
+            SomeMoved(_, _) => true
+
+    # "N would not move to the new build: E", and ", after others had" when
+    # some did.
+    pub fn describe(self: @HandoverError) -> String
+        var out: String = string_new()
+        match *self
+            NoneMoved(name, e) =>
+                format_into(@&out, "{name.as_view()} would not move to the new build: {e.name()}")
+            SomeMoved(name, e) =>
+                format_into(@&out, "{name.as_view()} would not move to the new build after ")
+                format_into(@&out, "others had: {e.name()}")
+        out
+
+# Where the names live: the kernel's registry, or a test's fake.
+pub trait Registry
+    # Make the standby of `name` its server.
+    fn hand_over(self: @&Self, name: StrView) -> Result<(), Errno>
+
+# The kernel's service registry (ritzlib.service).
+pub struct KernelRegistry
+
+# The kernel's registry, which svcd holds HANDOVER on.
+pub fn kernel_registry() -> KernelRegistry
+    KernelRegistry {}
+
+impl Registry for KernelRegistry
+    fn hand_over(self: @&KernelRegistry, name: StrView) -> Result<(), Errno>
+        service_handover(name)
+
+# The standby, `child` on `page`, said Ready within `health_ms`, then
+# answered a Ping.
+pub fn standby_health(child: Child, page: @ControlShm, health_ms: i64) -> Result<(), StandbyFault>
+    let started: Instant = Instant.now()
+    var standby: Child = child
+    loop
+        if page.view().said_ready()
+            break
+        match standby.try_wait()
+            Ok(exited) =>
+                match exited
+                    Some(_) => return Err(StandbyFault.Exited)
+                    None => pass
+            Err(_) => return Err(StandbyFault.Exited)
+        let left_ms: i64 = health_ms - started.elapsed().as_millis()
+        if left_ms <= 0
+            return Err(StandbyFault.NotReady(health_ms))
+        let _ = page.await_ready(if left_ms < READY_WAIT_MS then left_ms else READY_WAIT_MS)
+    match page.request(ControlOp.Ping, 0, 0, 0, PONG_LIMIT_MS * US_PER_MS)
+        Ok(_) => Ok(())
+        Err(e) => Err(StandbyFault.NoPong(e))
+
+# Make the standby the server of every name `manifest` serves, in order,
+# stopping at the first that will not move.
+pub fn hand_names<R: Registry>(registry: @&R, manifest: @Manifest) -> Result<(), HandoverError>
+    var moved: i64 = 0
+    for i in 0..manifest.names.len()
+        let grant: @NameGrant = @manifest.names[i]
+        if (grant.rights & CAP_RIGHT_SERVE) == 0
+            continue
+        match registry.hand_over(grant.name.as_view())
+            Ok(_) =>
+                moved += 1
+            Err(e) =>
+                if moved == 0
+                    return Err(HandoverError.NoneMoved(grant.name.clone(), e))
+                return Err(HandoverError.SomeMoved(grant.name.clone(), e))
+    Ok(())
+
+# Ask the live process on `page` to Drain and wait at most `drain_ms` for
+# Drained. Returns how it went, for the verdict. A process that does not
+# drain is ended all the same.
+pub fn drain(page: @ControlShm, name: StrView, drain_ms: i64) -> String
+    let started: Instant = Instant.now()
+    var how: String = string_new()
+    match page.request(ControlOp.Drain, 0, 0, 0, drain_ms * US_PER_MS)
+        Ok(_) => format_into(@&how, "drained in {started.elapsed().as_millis()} ms")
+        Err(e) =>
+            let why: String = e.describe()
+            print("[svcd] {name} did not drain: {why.as_view()}\n")
+            format_into(@&how, "did not drain ({why.as_view()})")
+    how

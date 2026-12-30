@@ -14,6 +14,15 @@
 #     ...each turn of the loop, its wait listing svcd.handle:
 #     svcd.answer(clients)                              # a Ping, if one waits
 #
+# A service that swaps by overlap (docs/SUPERVISOR.md section 7.1) serves
+# svcd's orders as well: its successor is started with STANDBY_FLAG and
+# writes no state until svcd sends Activate; the live one is sent Drain,
+# stops taking work, and obeys once nothing is in flight:
+#
+#     match svcd.serve(clients)                         # each turn, for answer
+#         Some(order) => ...carry it out, then: svcd.obey(order)
+#         None => pass
+#
 # One request at a time. svcd writes the request fields, then stores the
 # next `asked` sequence. The service sees `asked` ahead of `answered`,
 # reads the request, writes the answer fields, then stores `answered`.
@@ -51,6 +60,9 @@ pub const CONTROL_FLAG: StrView = "--control"
 # The flag svcd starts a live swap's successor with: it takes no device
 # until svcd asks it to Adopt.
 pub const ADOPT_FLAG: StrView = "--adopt"
+# The flag svcd starts an overlap swap's successor with: it takes its names
+# as standby and writes no state before svcd sends Activate.
+pub const STANDBY_FLAG: StrView = "--standby"
 
 # How svcd starts a swap's binary first: CHECK_SCHEMA_FLAG and the length of
 # the live service's schema, which is in a buffer seeded for reading and
@@ -99,6 +111,8 @@ pub enum ControlOp: u32
     Adopt = 5                   # successor: take the frozen device, restore the buffer's `arg` bytes
     Reference = 6               # time ritzlib.speed's workload on your CPU: the answer is its ticks
     Ping = 7                    # are you turning? The answer, Pong, is how many clients you have
+    Activate = 8                # successor: the names are yours; write state from now on
+    Drain = 9                   # take no new work, finish what is in flight; the answer is Drained
 
 impl ControlOp
     # The op as the log names it.
@@ -111,6 +125,8 @@ impl ControlOp
             Adopt => "adopt"
             Reference => "reference"
             Ping => "ping"
+            Activate => "activate"
+            Drain => "drain"
 
 # Why a service did not do what it was asked.
 pub enum ControlRefusal: u32
@@ -145,6 +161,25 @@ pub enum AnswerError
 # Why svcd could not ask a request.
 pub enum AskError
     PingUnanswered(u32)         # this Ping's sequence: ask again once it is answered
+
+# An order svcd gave a service, which the service carries out and then
+# obeys (Control.obey): the request's sequence.
+pub enum Order
+    Activate(u32)
+    Drain(u32)
+
+impl Order
+    # The sequence of the request that gave the order.
+    pub fn seq(self: Order) -> u32
+        match self
+            Activate(s) => s
+            Drain(s) => s
+
+# What Control.serve found on the page.
+pub enum Served
+    Idle                        # nothing asked
+    Answered                    # a Ping answered, or an op this end does not do refused
+    Asked(Order)                # an order for the service to carry out
 
 # The page's layout. `asked`, `answered` and `ready` are read and written
 # only through the atomics below; the rest are plain.
@@ -189,8 +224,15 @@ pub fn control_seed_of(args: Span<StrView>) -> Option<u32>
 
 # True when `args` (argv, the program first) holds ADOPT_FLAG.
 pub fn adopting(args: Span<StrView>) -> bool
+    has_flag(args, ADOPT_FLAG)
+
+# True when `args` (argv, the program first) holds STANDBY_FLAG.
+pub fn standing_by(args: Span<StrView>) -> bool
+    has_flag(args, STANDBY_FLAG)
+
+fn has_flag(args: Span<StrView>, flag: StrView) -> bool
     for i in 1..args.len
-        if args[i].eq(ADOPT_FLAG)
+        if args[i].eq(flag)
             return true
     false
 
@@ -333,6 +375,28 @@ impl Control
             deadline_ns: p.deadline_ns,
         })
 
+    # The service of an overlap swap: answer a waiting Ping with Pong and
+    # `clients`, refuse an op it does not do (UnknownOp), and hand back an
+    # Activate or a Drain, which stays unanswered, and is handed back on
+    # every call, until the service obeys it.
+    pub fn serve(self: @Control, clients: u64) -> Served
+        let asked: Asked = match self.next_asked()
+            Some(a) => a
+            None => return Served.Idle
+        match asked.op
+            Some(op) =>
+                match op
+                    Activate => return Served.Asked(Order.Activate(asked.seq))
+                    Drain => return Served.Asked(Order.Drain(asked.seq))
+                    Ping | SnapshotCopy | Schema | Freeze | Thaw | Adopt | Reference => pass
+            None => pass
+        self.answer(asked.seq, pong_to(asked.op, clients), 0)
+        Served.Answered
+
+    # The service: `order` is carried out. A Drain's answer is Drained.
+    pub fn obey(self: @Control, order: Order)
+        self.answer(order.seq(), Ok(0), 0)
+
     # The service: answer request `seq` with the bytes written, or a
     # refusal, having spent `took_us` on it.
     pub fn answer(self: @Control, seq: u32, outcome: Result<u64, ControlRefusal>, took_us: u64)
@@ -430,6 +494,21 @@ impl Supervised
                 self.post()
             None => pass
 
+    # Serve the page as Control.serve does, waking svcd when it answered:
+    # the order for the service to carry out, if svcd gave one.
+    pub fn serve(self: @Supervised, clients: u64) -> Option<Order>
+        match self.page.serve(clients)
+            Idle => None
+            Answered =>
+                self.post()
+                None
+            Asked(order) => Some(order)
+
+    # `order` is carried out: tell svcd.
+    pub fn obey(self: @Supervised, order: Order)
+        self.page.obey(order)
+        self.post()
+
     fn post(self: @Supervised)
         let _ = shm_notify(self.handle, CONTROL_EVENT_DATA)
 
@@ -439,6 +518,6 @@ pub fn pong_to(op: Option<ControlOp>, clients: u64) -> Result<u64, ControlRefusa
         Some(o) =>
             match o
                 Ping => Ok(clients)
-                SnapshotCopy | Schema | Freeze | Thaw | Adopt | Reference =>
+                SnapshotCopy | Schema | Freeze | Thaw | Adopt | Reference | Activate | Drain =>
                     Err(ControlRefusal.UnknownOp)
         None => Err(ControlRefusal.UnknownOp)
