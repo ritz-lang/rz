@@ -1,0 +1,98 @@
+import ritzlib.cpu { cpu_relax }
+import ritzlib.mapping { MappedMemory, mmap_anon_shared }
+import ritzlib.testlib { BackgroundFn, spawn_background_fn }
+import lib.ticketlock { TicketLock }
+
+[[test]]
+fn test_ticket_lock_starts_free() -> i32
+    var lock: TicketLock = TicketLock.new()
+    assert not lock.busy(), "a new lock is free"
+    assert lock.try_take(), "and a try takes it"
+    assert lock.busy(), "held"
+    0
+
+[[test]]
+fn test_ticket_lock_try_fails_while_held_and_changes_nothing() -> i32
+    var lock: TicketLock = TicketLock.new()
+    lock.take()
+    assert not lock.try_take(), "a held lock is not taken"
+    lock.give()
+    assert not lock.busy(), "the failed try left no ticket behind"
+    assert lock.try_take(), "the given lock is taken"
+    0
+
+[[test]]
+fn test_ticket_lock_give_frees_it_for_the_next_take() -> i32
+    var lock: TicketLock = TicketLock.new()
+    for _ in 0..3
+        lock.take()
+        lock.give()
+    assert not lock.busy(), "free after each take is given back"
+    0
+
+# A lock in memory two processes share, and what they say to each other.
+struct Turns
+    lock: TicketLock
+    holds: u64              # how many holds the holder has begun
+    stop: u64               # set by the waiter when it is done
+
+# Each hold spins this long with the lock held: long beside the waiter's
+# look at `holds` and its take that follows.
+const HOLD_SPINS: u64 = 20000
+const ROUNDS: u64 = 50
+# The holder stops by itself after this many, should the waiter never get
+# the lock or die first.
+const MOST_HOLDS: u64 = 4000
+# A wait covers the hold under way when the waiter looks at `holds`, and
+# one drawn between that look and its own take.
+const MOST_HOLDS_PER_WAIT: u64 = 2
+
+var g_turns: *Turns = null
+
+# The holder: hold the lock for long, give it, and take it again at once,
+# until told to stop.
+fn holder() -> i32
+    var held: u64 = 0
+    while held < MOST_HOLDS and atomic_load(@g_turns.stop as *u64) == 0
+        g_turns.lock.take()
+        held += 1
+        atomic_store(@g_turns.holds as *u64, held)
+        for _ in 0..HOLD_SPINS
+            cpu_relax()
+        g_turns.lock.give()
+    0
+
+# Wait for the lock ROUNDS times beside the holder: the most of its holds
+# that began during one wait.
+fn waiter() -> u64
+    while atomic_load(@g_turns.holds as *u64) == 0
+        cpu_relax()
+    var most: u64 = 0
+    for _ in 0..ROUNDS
+        let before: u64 = atomic_load(@g_turns.holds as *u64)
+        g_turns.lock.take()
+        let begun: u64 = atomic_load(@g_turns.holds as *u64) - before
+        g_turns.lock.give()
+        if begun > most
+            most = begun
+    most
+
+[[test]]
+fn test_ticket_lock_serves_a_waiter_before_a_holder_takes_it_again() -> i32
+    let shared: MappedMemory = match mmap_anon_shared(sizeof(Turns) as i64)
+        Ok(m) => m
+        Err(_) =>
+            assert false, "a shared page"
+            return 1
+    g_turns = shared.bytes().ptr as *Turns
+    var other: BackgroundFn = match spawn_background_fn(holder)
+        Ok(p) => p
+        Err(_) =>
+            assert false, "the holder starts"
+            return 1
+    let most: u64 = waiter()
+    atomic_store(@g_turns.stop as *u64, 1)
+    let stopped: bool = other.wait().is_ok()
+    assert stopped, "the holder stops when told"
+    assert most <= MOST_HOLDS_PER_WAIT, "one wait covers at most the hold under way and one more"
+    0

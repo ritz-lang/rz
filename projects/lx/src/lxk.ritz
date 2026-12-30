@@ -48,6 +48,7 @@ import lib.fd {
     ClosePlan, DupResult, FdAccess, FdChunks, FdFail, FdKind, FdSlot, FdTable, HostRefs,
     SetflError, SyncPlan, access_of_flags, FD_CAP, FD_CHUNK, FD_OPEN_DEFAULT,
 }
+import lib.ticketlock { TicketLock }
 import lib.sigqueue { sig_bit, Dispositions, Notice, SharedPending, SignalQueue, SIG_DFL, SIG_IGN }
 import lib.ptimer { Notify, TimerError, TimerEvent, TimerTable, parse_sigevent, PTIMER_CAP }
 import lib.sched {
@@ -11536,8 +11537,11 @@ fn user_slot(off: u64) -> u64
 # The kernel lock. One vCPU at a time runs lxk past its entry stubs: the
 # globals (g_cur, g_cpu, g_fds, g_break, g_anon and the rest) are the lock
 # holder's. A vCPU takes it on entry (a syscall, a resume, a tick, a user
-# fault) and drops it before the stub's return to ring 3 or a park.
-var g_kernel_lock: u64
+# fault) and drops it before the stub's return to ring 3 or a park. It
+# serves its waiters in turn: a holder that drops it and takes it again
+# for its next call waits behind them, so one wait lasts one hold per vCPU
+# ahead of it.
+var g_kernel_lock: TicketLock
 
 # Take the kernel lock, then make the globals this vCPU's: its number, its
 # task, and that task's files and memory. Its TLB is current before lxk
@@ -11546,17 +11550,15 @@ var g_kernel_lock: u64
 fn lock_kernel()
     let page: u64 = cpu_page()
     atomic_store((page + PC_TABLES) as *u64, 0)
-    while atomic_xchg(@g_kernel_lock, 1) != 0
-        asm x86_64:
-            pause
+    g_kernel_lock.take()
     became_holder(page)
 
 # Take the kernel lock only if it is free: false, with nothing changed,
-# while another vCPU holds it. PC_TABLES stays as it was until the lock is
+# while another vCPU holds it or waits for it. PC_TABLES stays as it was until the lock is
 # taken, so a reader whose try fails is still in ring 3 to shoot_down; once
 # it holds the lock no holder is in shoot_down to miss the change.
 fn try_lock_kernel() -> bool
-    if atomic_xchg(@g_kernel_lock, 1) != 0
+    if not g_kernel_lock.try_take()
         return false
     let page: u64 = cpu_page()
     atomic_store((page + PC_TABLES) as *u64, 0)
@@ -11593,7 +11595,7 @@ fn release_kernel(tables: u64)
     if concurrent()
         wake_vcpus()
     atomic_store((cpu_page() + PC_TABLES) as *u64, tables)
-    atomic_store(@g_kernel_lock, 0)
+    g_kernel_lock.give()
 
 # Send the IPI to every other vCPU with a task ready that would not reach
 # it on its own: one idle in VmIdle, or one in ring 3 with no slice armed,

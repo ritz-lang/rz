@@ -641,7 +641,7 @@ static int clock_beside_lock_holder(void) {
  * under the kernel lock does on every one. One op waited out, as by a slice
  * tick left armed on the reader's vCPU, passes. What is left of each gap
  * outside every op fails at GAP_US. A tick waiting behind an mmap's populate
- * is not judged here: that is the populate's hold of the lock (#7516). */
+ * is not judged here: that waits out the populate's own hold of the lock. */
 enum {
     UNMAP_BYTES = 64 << 20, UNMAPS = 3, CALIBRATE_US = 20000, PLACE_TRIES = 4,
     /* Each round's mmap, mprotect and munmap. */
