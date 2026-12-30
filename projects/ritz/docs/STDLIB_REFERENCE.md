@@ -4445,6 +4445,7 @@ fn open_authd() -> Result<ServiceConn<RegistryDialer>, ConnError>
 | `RegistryDialer.new()` | the kernel registry (`ritzlib.service`); every dial is `NoSys` off Harland |
 | `applied_ids_new() -> AppliedIds` | no ids applied yet |
 | `AppliedIds.has(id) -> bool` / `.record(id)` / `.len() -> i64` | ids applied, the latest `APPLIED_MAX` (64), oldest forgotten first; 0 is no id |
+| `AppliedIds.clone() -> AppliedIds` | a copy of its own, to hand on while the original is still used |
 | `AppliedIds.to_bytes() -> Vec<u8>` / `applied_ids_from(bytes: [u8]) -> Option<AppliedIds>` | the ids as a little-endian u32 count and u64 ids; `None` for any other length or a count over `APPLIED_MAX` |
 
 ---

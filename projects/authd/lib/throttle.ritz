@@ -4,10 +4,12 @@
 # lock a name out for LOCKOUT_MS. The table remembers MAX_TRACKED_NAMES
 # names; when it is full, the stalest name that is not locked out is
 # forgotten. A running lockout is never forgotten, so a flood of other
-# names cannot lift one.
+# names cannot lift one, and nor can a swap: authd keeps the records in
+# its run state (lib/run_state.ritz) and its successor starts from them.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
@@ -16,24 +18,36 @@ pub const LOCKOUT_MS: i64 = 60000
 pub const FAILURE_WINDOW_MS: i64 = 900000
 pub const MAX_TRACKED_NAMES: i64 = 256
 
-# One name's recent failures.
-struct Failures
+# One name's recent failures. Times are on the Host's clock, which never
+# goes back and runs on across a swap.
+pub struct NameFailures
     name: String
     count: u32                  # failures in a row since the last lockout
     last_ms: i64
     locked_until_ms: i64        # 0 for a name never locked out
 
-impl Failures
-    fn is_locked(self: @Failures, now: i64) -> bool
+impl NameFailures
+    fn is_locked(self: @NameFailures, now: i64) -> bool
         now < self.locked_until_ms
 
 # The names with recent failures.
 pub struct Throttle
-    failures: Vec<Failures>
+    failures: Vec<NameFailures>
 
 impl Throttle
     pub fn new() -> Throttle
-        Throttle { failures: vec_new<Failures>() }
+        Throttle { failures: vec_new<NameFailures>() }
+
+    # A throttle that goes on from `records`, as records() gave them. Past
+    # MAX_TRACKED_NAMES the rest are dropped, as track would have.
+    pub fn from_records(records: Vec<NameFailures>) -> Throttle
+        var kept: Vec<NameFailures> = records
+        kept.truncate(MAX_TRACKED_NAMES)
+        Throttle { failures: kept }
+
+    # Every name's record, to hand to a successor.
+    pub fn records(self: @Throttle) -> [NameFailures]
+        span_from_vec(@self.failures)
 
     # Whether `name` is locked out at `now`.
     pub fn is_locked(self: @Throttle, name: StrView, now: i64) -> bool
@@ -56,7 +70,7 @@ impl Throttle
                 match self.track(name, now)
                     Some(i) => i
                     None => return
-        let f: @&Failures = @&self.failures[i]
+        let f: @&NameFailures = @&self.failures[i]
         if now - f.last_ms > FAILURE_WINDOW_MS
             f.count = 0
         f.count = f.count + 1
@@ -77,7 +91,7 @@ impl Throttle
         if self.failures.len() >= MAX_TRACKED_NAMES
             let evict: i64 = self.stalest_unlocked(now)?
             self.failures.remove_at(evict)
-        let fresh = Failures { name: string_from(name), count: 0, last_ms: now, locked_until_ms: 0 }
+        let fresh = NameFailures { name: string_from(name), count: 0, last_ms: now, locked_until_ms: 0 }
         self.failures.push(fresh)
         Some(self.failures.len() - 1)
 
@@ -86,7 +100,7 @@ impl Throttle
         var stalest: Option<i64> = None
         var stalest_ms: i64 = 0
         for i in 0..self.failures.len()
-            let f: @Failures = @self.failures[i]
+            let f: @NameFailures = @self.failures[i]
             if f.is_locked(now)
                 continue
             if stalest.is_none() or f.last_ms < stalest_ms

@@ -1,0 +1,188 @@
+# run_state: what authd keeps in /run/authd for the authd that follows it.
+#
+# A swap ends one authd and gives its name to another (projects/harland/
+# docs/SUPERVISOR.md section 7.1). What only the running authd knows would
+# go with it: whose login made each session's job, each name's failed
+# passwords, and the request ids it has applied. So the active authd keeps
+# all three here whenever they change, and its successor reads them at
+# Activate, once its predecessor has drained and stopped writing. /run is
+# memory: nothing here outlives the boot, and nor do the jobs it names.
+#
+# The bytes are a magic, a version, then three runs, integers little-endian:
+#     sessions  a u32 count, then each job (u64) and account (u32)
+#     failures  a u32 count, then each name (u16 length and its bytes), its
+#               count (u32), last failure and lockout end (i64 ms)
+#     applied   the rest, as ritzlib.service_conn's AppliedIds.to_bytes
+# Only authd writes the file, but decode still checks every length against
+# what is left before it reads, and caps every count.
+
+import ritzlib.endian { endian_push_u16_le, endian_push_u32_le, endian_push_u64_le }
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.service_conn { AppliedIds, applied_ids_from }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.account { AccountId }
+import lib.throttle { MAX_TRACKED_NAMES, NameFailures }
+
+pub const RUN_STATE_VERSION: u8 = 1
+# The most sessions a state names: more than a machine has logins.
+pub const MAX_RUN_SESSIONS: i64 = 1024
+# The longest name a failure is kept under: the longest text authd's
+# channel carries (lib/wire.ritz MAX_TEXT).
+pub const MAX_FAILED_NAME: i64 = 256
+
+const MAGIC: StrView = "AURS"
+const SESSION_BYTES: i64 = 12
+# A failure's fixed fields after its name: count, last failure, lockout end.
+const FAILURE_FIXED_BYTES: i64 = 20
+const I64_MAX_AS_U64: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
+# A session's job, and the account whose login made it.
+pub struct RunSession
+    job: u64
+    account: AccountId
+
+# Everything a successor needs to answer as its predecessor would have.
+pub struct RunState
+    sessions: Vec<RunSession>
+    failures: Vec<NameFailures>
+    applied: AppliedIds
+
+# Why kept bytes are not a run state.
+pub enum RunStateError
+    BadMagic
+    BadVersion(u8)              # a version this build does not read
+    Truncated                   # a field runs past the end
+    TooMany(i64)                # a count past its cap
+    NameTooLong(i64)
+    BadTime                     # a time past the clock's range
+    BadApplied                  # the applied ids' bytes are not AppliedIds'
+
+impl RunStateError
+    # The error in words, for authd's log.
+    pub fn describe(self: RunStateError) -> String
+        var out: String = string_new()
+        match self
+            BadMagic => out.push_str("not authd's run state")
+            BadVersion(v) => format_into(@&out, "version {v}, not {RUN_STATE_VERSION}")
+            Truncated => out.push_str("a field runs past the end")
+            TooMany(n) => format_into(@&out, "a count of {n} is past its cap")
+            NameTooLong(n) => format_into(@&out, "a name of {n} bytes is too long")
+            BadTime => out.push_str("a failure's time is past the clock's range")
+            BadApplied => out.push_str("the applied request ids do not read")
+        out
+
+impl RunState
+    # The state's bytes, as decode_run_state reads them. A name past
+    # MAX_FAILED_NAME, which no request carries, is left out.
+    pub fn encode(self: @RunState) -> Vec<u8>
+        var out: Vec<u8> = vec_new<u8>()
+        out.push_view(MAGIC)
+        out.push(RUN_STATE_VERSION)
+        endian_push_u32_le(@&out, self.sessions.len() as u32)
+        for i in 0..self.sessions.len()
+            let s: @RunSession = @self.sessions[i]
+            endian_push_u64_le(@&out, s.job)
+            endian_push_u32_le(@&out, s.account.value)
+        var kept: i64 = 0
+        for i in 0..self.failures.len()
+            if self.failures[i].name.len() <= MAX_FAILED_NAME
+                kept += 1
+        endian_push_u32_le(@&out, kept as u32)
+        for i in 0..self.failures.len()
+            let f: @NameFailures = @self.failures[i]
+            if f.name.len() > MAX_FAILED_NAME
+                continue
+            endian_push_u16_le(@&out, f.name.len() as u16)
+            out.push_view(f.name.as_view())
+            endian_push_u32_le(@&out, f.count)
+            endian_push_u64_le(@&out, f.last_ms as u64)
+            endian_push_u64_le(@&out, f.locked_until_ms as u64)
+        let applied: Vec<u8> = self.applied.to_bytes()
+        out.push_span(span_from_vec(@applied))
+        out
+
+# The run state `bytes` hold, as RunState.encode wrote them.
+pub fn decode_run_state(bytes: [u8]) -> Result<RunState, RunStateError>
+    var r = Reader { bytes: bytes, at: 0 }
+    let magic: [u8] = r.take(MAGIC.len)?
+    if not strview_from_bytes(magic).eq(MAGIC)
+        return Err(RunStateError.BadMagic)
+    let version: u8 = r.read_u8()?
+    if version != RUN_STATE_VERSION
+        return Err(RunStateError.BadVersion(version))
+    let sessions: Vec<RunSession> = read_sessions(@&r)?
+    let failures: Vec<NameFailures> = read_failures(@&r)?
+    let applied: AppliedIds = match applied_ids_from(r.rest())
+        Some(a) => a
+        None => return Err(RunStateError.BadApplied)
+    Ok(RunState { sessions: sessions, failures: failures, applied: applied })
+
+fn read_sessions(r: @&Reader) -> Result<Vec<RunSession>, RunStateError>
+    let count: i64 = r.read_u32()? as i64
+    if count > MAX_RUN_SESSIONS
+        return Err(RunStateError.TooMany(count))
+    var sessions: Vec<RunSession> = vec_new<RunSession>()
+    for _ in 0..count
+        let field: [u8] = r.take(SESSION_BYTES)?
+        sessions.push(RunSession {
+            job: endian_read_u64_le(field, 0),
+            account: AccountId { value: endian_read_u32_le(field, 8) },
+        })
+    Ok(sessions)
+
+fn read_failures(r: @&Reader) -> Result<Vec<NameFailures>, RunStateError>
+    let count: i64 = r.read_u32()? as i64
+    if count > MAX_TRACKED_NAMES
+        return Err(RunStateError.TooMany(count))
+    var failures: Vec<NameFailures> = vec_new<NameFailures>()
+    for _ in 0..count
+        let len: i64 = endian_read_u16_le(r.take(2)?, 0) as i64
+        if len > MAX_FAILED_NAME
+            return Err(RunStateError.NameTooLong(len))
+        let name: [u8] = r.take(len)?
+        let fixed: [u8] = r.take(FAILURE_FIXED_BYTES)?
+        failures.push(NameFailures {
+            name: string_from(strview_from_bytes(name)),
+            count: endian_read_u32_le(fixed, 0),
+            last_ms: clock_ms(endian_read_u64_le(fixed, 4))?,
+            locked_until_ms: clock_ms(endian_read_u64_le(fixed, 12))?,
+        })
+    Ok(failures)
+
+# `raw` as a time on the Host's clock, which starts at 0 and is an i64. One
+# past that range would overflow the throttle's arithmetic.
+fn clock_ms(raw: u64) -> Result<i64, RunStateError>
+    if raw > I64_MAX_AS_U64
+        return Err(RunStateError.BadTime)
+    Ok(raw as i64)
+
+# Reads fields off the front of the state, each checked against what is left.
+struct Reader
+    bytes: [u8]
+    at: i64
+
+impl Reader
+    fn take(self: @&Reader, n: i64) -> Result<[u8], RunStateError>
+        if n > self.bytes.len - self.at
+            return Err(RunStateError.Truncated)
+        let field: [u8] = self.bytes.slice(self.at, self.at + n)
+        self.at += n
+        Ok(field)
+
+    fn read_u8(self: @&Reader) -> Result<u8, RunStateError>
+        let b: [u8] = self.take(1)?
+        Ok(b[0])
+
+    fn read_u32(self: @&Reader) -> Result<u32, RunStateError>
+        Ok(endian_read_u32_le(self.take(4)?, 0))
+
+    # Everything not yet read.
+    fn rest(self: @&Reader) -> [u8]
+        let left: [u8] = self.bytes.slice(self.at, self.bytes.len)
+        self.at = self.bytes.len
+        left

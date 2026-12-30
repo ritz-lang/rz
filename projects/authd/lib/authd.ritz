@@ -19,6 +19,12 @@
 # gets them back, from unlock, and only with its account's password. A new
 # password, by passwd or by the recovery code, seals the same keys again.
 #
+# A swap hands authd's name to a successor (projects/harland/docs/
+# SUPERVISOR.md section 7.1). What only the running service knows, the
+# sessions, the throttle and the request ids it has applied, it hands on as
+# a RunState (lib/run_state.ritz): run_state gives it, and the successor's
+# resume takes it up, dropping each session whose job has ended meanwhile.
+#
 # A login at a seat (seat_login) also needs the account's personal phrase,
 # which the seat's trusted prompt shows (projects/prism/docs/ELEVATION.md
 # §5). An account that has none chooses it at that login, once: authd keeps
@@ -30,6 +36,7 @@ import ritzlib.fd { Fd }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.service_conn { AppliedIds, applied_ids_new }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
@@ -43,8 +50,9 @@ import lib.keys { KEY_SALT_LEN, KeyError, KeyRecord, KeySlot, NONCE_LEN, SealNon
 import lib.keys { UserKeys }
 import lib.login_env { home_of }
 import lib.password { PasswordHash }
+import lib.run_state { RunSession, RunState }
 import lib.store { AccountStore, Saved, StoreError }
-import lib.throttle { Throttle }
+import lib.throttle { NameFailures, Throttle }
 
 # How long every Rejected or Throttled answer takes, at least.
 pub const REJECT_DELAY_MS: i64 = 1000
@@ -76,6 +84,9 @@ pub trait Host
     # the account's bundle and view. Ok is the job; on an Err nothing of the
     # session is left running.
     fn start_session(self: @&Self, account: @Account, keys: @UserKeys) -> Result<JobId, Errno>
+    # Whether `job`, a session's, has not ended. A host that cannot tell
+    # answers false: a session it cannot vouch for unlocks nothing.
+    fn job_alive(self: @&Self, job: JobId) -> bool
 
 # A name and the password that is to open it. Both view the caller's text.
 pub struct Credentials
@@ -161,6 +172,7 @@ pub struct Authd<H: Host>
     decoy: PasswordHash         # checked for an unknown name, so it costs the same
     throttle: Throttle
     sessions: Vec<Session>
+    applied: AppliedIds         # the request ids of the changes it has made
 
 # A service over `store` that makes new hashes at `params`.
 pub fn authd_new<H: Host>(host: H, store: AccountStore, params: Argon2Params) -> Authd<H>
@@ -171,6 +183,7 @@ pub fn authd_new<H: Host>(host: H, store: AccountStore, params: Argon2Params) ->
         decoy: PasswordHash.decoy(@params),
         throttle: Throttle.new(),
         sessions: vec_new<Session>(),
+        applied: applied_ids_new(),
     }
 
 impl<H: Host> Authd<H>
@@ -250,6 +263,49 @@ impl<H: Host> Authd<H>
                 self.sessions.remove_at(i)
                 return true
         false
+
+    # What the service knows that its store does not, for its successor.
+    pub fn run_state(self: @Authd<H>) -> RunState
+        var sessions: Vec<RunSession> = vec_new<RunSession>()
+        for i in 0..self.sessions.len()
+            let s: @Session = @self.sessions[i]
+            sessions.push(RunSession { job: s.job.value, account: s.account })
+        let records: [NameFailures] = self.throttle.records()
+        var failures: Vec<NameFailures> = vec_new<NameFailures>()
+        for i in 0..records.len
+            let f: @NameFailures = @records[i]
+            failures.push(NameFailures {
+                name: string_from(f.name.as_view()), count: f.count, last_ms: f.last_ms,
+                locked_until_ms: f.locked_until_ms,
+            })
+        RunState { sessions: sessions, failures: failures, applied: self.applied.clone() }
+
+    # Go on from `state`, its predecessor's run_state, in place of what this
+    # service knew. A session whose job has ended, or whose account is gone,
+    # is dropped: how many were.
+    pub fn resume(self: @&Authd<H>, state: RunState) -> i64
+        var dropped: i64 = 0
+        self.sessions.clear()
+        for i in 0..state.sessions.len()
+            let s: @RunSession = @state.sessions[i]
+            let job = JobId { value: s.job }
+            if self.store.by_id(s.account).is_some() and self.host.job_alive(job)
+                self.sessions.push(Session { job: job, account: s.account })
+            else
+                dropped += 1
+        self.throttle = Throttle.from_records(state.failures)
+        self.applied = state.applied
+        dropped
+
+    # Whether the change request `id` asked for has been made; never for 0,
+    # which is no id. A client re-sends a request whose answer it lost
+    # (ritzlib.service_conn): it is answered, not made twice.
+    pub fn was_applied(self: @Authd<H>, id: u64) -> bool
+        self.applied.has(id)
+
+    # Remember that the change request `id` asked for has been made.
+    pub fn record_applied(self: @&Authd<H>, id: u64)
+        self.applied.record(id)
 
     # Add an account with fresh keys and save the store. Its id is new: no
     # account has had it, even one that was removed. The first account
