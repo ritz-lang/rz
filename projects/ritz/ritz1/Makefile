@@ -143,6 +143,7 @@ SOURCES = \
 	payload_type \
 	emitter_seam \
 	emitter_float \
+	emitter_slice \
 	emitter_aggregate \
 	emitter_dispatch \
 	emitter_expr_arith \

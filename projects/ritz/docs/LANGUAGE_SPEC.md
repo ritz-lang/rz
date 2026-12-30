@@ -1454,6 +1454,34 @@ fn main() -> i32
     t[1] + u.len as i32
 ```
 
+A slice is bounds-checked. `a[lo..hi]` needs `0 <= lo <= hi <= len`, where `len`
+is `a`'s length in elements (a `String`'s in bytes); `a[lo..=hi]` needs the same
+of `lo` and `hi + 1`, computed without overflow, so `a[0..=n]` with `n` the
+largest `i64` is out of bounds rather than an overflow. `a[:hi]` is `a[0..hi]`,
+`a[lo:]` is `a[lo..len]`, and `a[:]` is always in bounds. `lo == hi` is an empty
+slice, including `lo == hi == len`. Out of bounds, the program stops, as on
+integer overflow (§7.1): it writes `<file>:<line>:<col>: slice <lo>..<hi> out of
+bounds of length <len>` (`<lo>..=<hi>` for an inclusive slice) to stderr and
+exits 1, and on a freestanding target it
+stops through `ritz_platform_fatal` (in a kernel, a panic). The view and the
+copy are checked alike. The base and each bound are evaluated once, left to
+right, before the check. `Vec.slice`, `String.slice` and `Span.slice`, the
+methods, clamp their bounds to the value instead: call one by name for a slice
+that may run past the end.
+
+```ritz
+import ritzlib.gvec
+
+fn main() -> i32
+    var v: Vec<i32> = vec_new<i32>()
+    v.push(10)
+    v.push(20)
+    let all: Span<i32> = v[0..2]
+    let none: Span<i32> = v[2..2]
+    let clamped = v.slice(1, 9)
+    (all.len + none.len + clamped.len) as i32 - 3
+```
+
 Through a `*T`, `@T` or `@&T` to a `Vec`, `Span` or `String`, `p[lo..hi]` slices what
 `p` points at: it's `(*p)[lo..hi]`, as `p[i]` is `(*p)[i]` (§7.8). An array doesn't
 slice, so neither does a pointer to one.

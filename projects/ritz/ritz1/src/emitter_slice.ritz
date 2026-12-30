@@ -1,0 +1,304 @@
+# emitter_slice: a slice's bounds check (LANGUAGE_SPEC §3.4), ritz0's
+# emitter/slices.py.
+#
+# `x[lo..hi]` stops the program unless `0 <= lo <= hi <= len`: two unsigned
+# compares, `lo <= hi` and `hi <= len`, since a negative bound is past any
+# length as unsigned.  `lo..=hi` arrives as `lo..(hi as i64) +% 1`
+# (index_close_inclusive), so the largest `hi` wraps past any length.  The
+# stop is @__ritz_slice_trap: `<file>:<line>:<col>: slice <lo>..<hi> out of
+# bounds of length <len>`, then exit 1, or ritz_platform_fatal freestanding.
+#
+# monomorph hands a slice over in one of two shapes, each with range_slice:
+# - `x.slice(lo, hi)`, a Vec's or String's copy or ritzlib's Span view:
+#   checked just before the call, against the receiver's `len`
+#   (slice_call_guard);
+# - `Span$T { ptr: base.data + lo, len: hi - lo }`, a view built in place
+#   (span_view_in_place): checked before its fields are written, which then
+#   read the base's field and both bounds from the check's registers
+#   (slice_view_begin, slice_view_end, slice_preset_reg).
+# A Vec, a Span and a String all hold their length 8 bytes after their
+# first field, the buffer's pointer (a String's in its `data` Vec).
+#
+# A kernel's image has a fixed window (lx's lxk), so a check is kept small:
+# two compares and a call taking a 16-byte site record, `{ ptr file, i64
+# place }`, from which the trap writes `<file>:<line>:<col>`.  The trap and
+# its digit writer are `linkonce_odr` in a comdat of their own, as an
+# instance is, so a program holds one copy of each, not one per module.
+import ast
+import emitter_core
+import emitter_seam          # emit_expr, emit_member_ptr
+import emitter_print         # syscall_write_asm, syscall_exit_asm
+import ritzlib.int_ops { int_min }
+import ritzlib.option
+import ritzlib.strview
+
+const LEN_OFFSET: i64 = 8
+# A site record's `place`: the file name's length, the line, the column and
+# whether the slice was written `..=`, each at most what its bits hold.
+const PLACE_LEN_SHIFT: i64 = 48
+const PLACE_LINE_SHIFT: i64 = 24
+const PLACE_COL_SHIFT: i64 = 1
+const PLACE_LEN_MAX: i64 = 0xFFFF
+const PLACE_LINE_MAX: i64 = 0xFFFFFF
+const PLACE_COL_MAX: i64 = 0x7FFFFF
+
+# The i64 at `ptr` + 8: the length of the Vec, Span or String whose first
+# field is at `ptr`.
+fn load_len_after(s: @&EmitterState, ptr: i32) -> i32
+    let at: i32 = s.next_reg()
+    format_into(s, "  %.{at} = getelementptr i8, ptr %.{ptr}, i64 {LEN_OFFSET}\n")
+    let n: i32 = s.next_reg()
+    format_into(s, "  %.{n} = load i64, ptr %.{at}\n")
+    n
+
+# `e`'s site record, noted for emit_slice_trap_helper: its index.
+fn slice_site(s: @&EmitterState, e: *Expr, inclusive: bool) -> i64
+    let file: StrView = s.source_base_name()
+    let flag: i64 = if inclusive then 1 else 0
+    let name_len: i64 = int_min(file.len, PLACE_LEN_MAX) << PLACE_LEN_SHIFT
+    let line: i64 = int_min(e.span.line as i64, PLACE_LINE_MAX) << PLACE_LINE_SHIFT
+    let col: i64 = int_min(e.span.col as i64, PLACE_COL_MAX) << PLACE_COL_SHIFT
+    let place: i64 = name_len | line | col | flag
+    let site: SliceSite = SliceSite { file: s.intern_string(file), place: place }
+    let _: bool = s.ir.slice_sites.push(site)
+    s.ir.slice_sites.len() - 1
+
+# Stop at `e` unless `lo <= hi <= len`, unsigned, each an i64 register; the
+# builder goes on in the block where they are.  Two branches rather than one
+# on their `or`: the shorter code.
+fn slice_guard(s: @&EmitterState, e: *Expr, lo: i32, hi: i32, len: i32, inclusive: bool)
+    let trap: i32 = s.next_label()
+    let next: i32 = s.next_label()
+    let ok: i32 = s.next_label()
+    let past_hi: i32 = s.next_reg()
+    format_into(s, "  %.{past_hi} = icmp ugt i64 %.{lo}, %.{hi}\n")
+    format_into(s, "  br i1 %.{past_hi}, label %L{trap}, label %L{next}\n")
+    s.begin_block(next)
+    let past_len: i32 = s.next_reg()
+    format_into(s, "  %.{past_len} = icmp ugt i64 %.{hi}, %.{len}\n")
+    format_into(s, "  br i1 %.{past_len}, label %L{trap}, label %L{ok}\n")
+    s.begin_block(trap)
+    let site: i64 = slice_site(s, e, inclusive)
+    format_into(s, "  call void @__ritz_slice_trap(ptr @.ritz_slice_site.{site}, i64 %.{lo}, ")
+    format_into(s, "i64 %.{hi}, i64 %.{len})\n  unreachable\n")
+    s.begin_block(ok)
+    s.ir.sret_helpers_used = 1   # the trap copies with @__ritz_sret_copy
+
+fn is_inclusive_end(hi: *Expr) -> bool
+    hi != null and hi.kind == ExprKind.Binary and hi.slice_inclusive
+
+# `x[:]`, which apply_full_slice_p lowers to `x.slice(0, x.len())`: in
+# bounds whatever the length.
+fn slice_is_whole(e: *Expr) -> bool
+    let lo: *Expr = e.args
+    if lo == null or lo.kind != ExprKind.IntLit or lo.int_val != 0
+        return false
+    let hi: *Expr = lo.next
+    hi != null and hi.kind == ExprKind.Method and hi.left == e.left and hi.ident.eq("len")
+
+# Before the call of a `.slice(lo, hi)` the compiler built from `x[lo..hi]`:
+# stop unless the bounds lie in the receiver at `recv`.  `lo` and `hi` are
+# the call's argument registers, so each bound is still evaluated once.
+pub fn slice_call_guard(s: @&EmitterState, e: *Expr, recv: i32, lo: i32, hi: i32)
+    if not e.range_slice or slice_is_whole(e)
+        return
+    slice_guard(s, e, lo, hi, load_len_after(s, recv), is_inclusive_end(e.args.next))
+
+# Bounds as i64 registers.
+pub struct SliceBounds
+    lo: i32
+    hi: i32
+
+# `lo` and `hi` clamped to the value at `base` as ritzlib.span's
+# `Span.slice` clamps them: `lo` at least 0, `hi` at most the length, and
+# `0, 0` when `lo >= hi`.
+pub fn slice_clamp(s: @&EmitterState, base: i32, lo: i32, hi: i32) -> SliceBounds
+    let n: i32 = load_len_after(s, base)
+    let lo_neg: i32 = s.next_reg()
+    format_into(s, "  %.{lo_neg} = icmp slt i64 %.{lo}, 0\n")
+    let lo_at_0: i32 = s.next_reg()
+    format_into(s, "  %.{lo_at_0} = select i1 %.{lo_neg}, i64 0, i64 %.{lo}\n")
+    let hi_past: i32 = s.next_reg()
+    format_into(s, "  %.{hi_past} = icmp sgt i64 %.{hi}, %.{n}\n")
+    let hi_at_n: i32 = s.next_reg()
+    format_into(s, "  %.{hi_at_n} = select i1 %.{hi_past}, i64 %.{n}, i64 %.{hi}\n")
+    let empty: i32 = s.next_reg()
+    format_into(s, "  %.{empty} = icmp sge i64 %.{lo_at_0}, %.{hi_at_n}\n")
+    let lo_out: i32 = s.next_reg()
+    format_into(s, "  %.{lo_out} = select i1 %.{empty}, i64 0, i64 %.{lo_at_0}\n")
+    let hi_out: i32 = s.next_reg()
+    format_into(s, "  %.{hi_out} = select i1 %.{empty}, i64 0, i64 %.{hi_at_n}\n")
+    SliceBounds { lo: lo_out, hi: hi_out }
+
+# Before the fields of a view `e` (span_view_in_place's literal) are written:
+# evaluate the base's buffer field, `lo` and `hi`, in that order, stop unless
+# they're in bounds, and set them as the registers those three nodes give
+# while the fields are written.  The preset it replaces, for slice_view_end.
+pub fn slice_view_begin(s: @&EmitterState, e: *Expr) -> Option<SlicePreset>
+    let saved: Option<SlicePreset> = s.fcx.slice_preset
+    if e == null or e.kind != ExprKind.StructLit or not e.range_slice
+        return saved
+    let ptr_init: *FieldInit = e.args as *FieldInit
+    let at: *Expr = ptr_init.value             # base.data + lo
+    let field: *Expr = at.left
+    let lo: *Expr = at.right
+    let hi: *Expr = ptr_init.next.value.left   # hi - lo
+    var place: MemberPtrResult = MemberPtrResult { reg: 0, field: null, success: false }
+    emit_member_ptr(s, field, @place)
+    if not place.success
+        s.emit_ir_error_sv(e.span, "this slice's base has no place to read its length from")
+        return saved
+    let data: i32 = s.next_reg()
+    s.emit_load_into("ptr", data, place.reg)
+    let lo_reg: i32 = emit_expr(s, lo)
+    let hi_reg: i32 = emit_expr(s, hi)
+    slice_guard(s, e, lo_reg, hi_reg, load_len_after(s, place.reg), is_inclusive_end(hi))
+    let view: SlicePreset = SlicePreset { data: field, data_reg: data, lo: lo, lo_reg: lo_reg,
+                                          hi: hi, hi_reg: hi_reg }
+    s.fcx.slice_preset = Some(view)
+    saved
+
+pub fn slice_view_end(s: @&EmitterState, saved: Option<SlicePreset>)
+    s.fcx.slice_preset = saved
+
+# The register slice_view_begin computed for `e`, or None.
+pub fn slice_preset_reg(s: @&EmitterState, e: *Expr) -> Option<i32>
+    let p: SlicePreset = match s.fcx.slice_preset
+        Some(view) => view
+        None => return None
+    if e == p.data
+        return Some(p.data_reg)
+    if e == p.lo
+        return Some(p.lo_reg)
+    if e == p.hi
+        return Some(p.hi_reg)
+    None
+
+# The site records, @__ritz_put_i64 and @__ritz_slice_trap (ritz0's
+# _digits_fn and _slice_trap_fn as text), when this module checked a slice.
+# Their constants are their own: the string table is written before them.
+pub fn emit_slice_trap_helper(s: @&EmitterState)
+    if s.ir.slice_sites.is_empty()
+        return
+    format_into(s, "\n")
+    for k in 0..s.ir.slice_sites.len()
+        let site: SliceSite = s.ir.slice_sites[k]
+        format_into(s, "@.ritz_slice_site.{k} = private unnamed_addr constant {{ ptr, i64 }} ")
+        format_into(s, "{{ ptr @.str.{site.file}, i64 {site.place} }}, align 8\n")
+    s.ir.slice_sites.clear()
+    format_into(s, "@.ritz_slice_text = private unnamed_addr constant [35 x i8] ")
+    format_into(s, "c\": slice .. out of bounds of length \"\n")
+    emit_put_i64(s)
+    emit_slice_trap(s)
+
+# `i64 @__ritz_put_i64(ptr at, i64 v)`: `v` in decimal at `at`, a `-` first
+# when negative; the count of bytes written, at most 20.  The digits are
+# written backwards into a scratch buffer, then copied.
+fn emit_put_i64(s: @&EmitterState)
+    format_into(s, "$__ritz_put_i64 = comdat any\n")
+    format_into(s, "define linkonce_odr i64 @__ritz_put_i64(ptr %at, i64 %v) \"no-builtins\"")
+    s.emit_no_red_zone_attr()
+    format_into(s, " comdat {{\nentry:\n")
+    format_into(s, "  %scr = alloca [24 x i8]\n")
+    format_into(s, "  %end = getelementptr [24 x i8], ptr %scr, i64 0, i64 24\n")
+    format_into(s, "  %neg = icmp slt i64 %v, 0\n")
+    format_into(s, "  %negv = sub i64 0, %v\n")
+    format_into(s, "  %mag = select i1 %neg, i64 %negv, i64 %v\n")
+    format_into(s, "  br label %digit\n")
+    format_into(s, "digit:\n")
+    format_into(s, "  %p = phi ptr [ %end, %entry ], [ %np, %digit ]\n")
+    format_into(s, "  %val = phi i64 [ %mag, %entry ], [ %q, %digit ]\n")
+    format_into(s, "  %np = getelementptr i8, ptr %p, i64 -1\n")
+    format_into(s, "  %d = urem i64 %val, 10\n")
+    format_into(s, "  %dc = add i64 %d, 48\n")
+    format_into(s, "  %ch = trunc i64 %dc to i8\n")
+    format_into(s, "  store i8 %ch, ptr %np\n")
+    format_into(s, "  %q = udiv i64 %val, 10\n")
+    format_into(s, "  %more = icmp ne i64 %q, 0\n")
+    format_into(s, "  br i1 %more, label %digit, label %done\n")
+    format_into(s, "done:\n")
+    format_into(s, "  %mp = getelementptr i8, ptr %np, i64 -1\n")
+    format_into(s, "  store i8 45, ptr %mp\n")
+    format_into(s, "  %first = select i1 %neg, ptr %mp, ptr %np\n")
+    format_into(s, "  %ei = ptrtoint ptr %end to i64\n")
+    format_into(s, "  %fi = ptrtoint ptr %first to i64\n")
+    format_into(s, "  %n = sub i64 %ei, %fi\n")
+    format_into(s, "  call void @__ritz_sret_copy(ptr %at, ptr %first, i64 %n)\n")
+    format_into(s, "  ret i64 %n\n}}\n")
+
+# `void @__ritz_slice_trap(ptr site, i64 lo, i64 hi, i64 len)`: write
+# `<file>:<line>:<col>: slice <lo>..<hi> out of bounds of length <len>`
+# (`..=` and `hi - 1` for an inclusive slice) from the site record and the
+# bounds, as one message, then stop with status 1.
+fn emit_slice_trap(s: @&EmitterState)
+    let free: bool = s.ir.platform_stop.freestanding
+    format_into(s, "$__ritz_slice_trap = comdat any\n")
+    format_into(s, "define linkonce_odr void @__ritz_slice_trap(ptr %site, i64 %lo, i64 %hi, i64 %len) ")
+    format_into(s, "cold noinline noreturn nounwind \"no-builtins\"")
+    s.emit_no_red_zone_attr()
+    format_into(s, " comdat {{\nentry:\n")
+    format_into(s, "  %file = load ptr, ptr %site\n")
+    format_into(s, "  %wp = getelementptr i8, ptr %site, i64 8\n")
+    format_into(s, "  %place = load i64, ptr %wp\n")
+    format_into(s, "  %flen = lshr i64 %place, {PLACE_LEN_SHIFT}\n")
+    format_into(s, "  %lsh = lshr i64 %place, {PLACE_LINE_SHIFT}\n")
+    format_into(s, "  %line = and i64 %lsh, {PLACE_LINE_MAX}\n")
+    format_into(s, "  %csh = lshr i64 %place, {PLACE_COL_SHIFT}\n")
+    format_into(s, "  %col = and i64 %csh, {PLACE_COL_MAX}\n")
+    format_into(s, "  %incl = and i64 %place, 1\n")
+    # The file, two numbers of 8 digits at most and three of 20, `::`, the
+    # text and `\n`.
+    format_into(s, "  %cap = add i64 %flen, 128\n")
+    format_into(s, "  %buf = alloca i8, i64 %cap\n")
+    format_into(s, "  call void @__ritz_sret_copy(ptr %buf, ptr %file, i64 %flen)\n")
+    format_into(s, "  %c1 = getelementptr i8, ptr %buf, i64 %flen\n")
+    format_into(s, "  store i8 58, ptr %c1\n")
+    format_into(s, "  %o1 = add i64 %flen, 1\n")
+    put_number(s, "line", "o1", "o2")
+    format_into(s, "  %c2 = getelementptr i8, ptr %buf, i64 %o2\n")
+    format_into(s, "  store i8 58, ptr %c2\n")
+    format_into(s, "  %o3 = add i64 %o2, 1\n")
+    put_number(s, "col", "o3", "o4")
+    put_text(s, "o4", 0, 8, "o5")       # `: slice `
+    put_number(s, "lo", "o5", "o6")
+    put_text(s, "o6", 8, 2, "o7")       # `..`
+    format_into(s, "  %eq = getelementptr i8, ptr %buf, i64 %o7\n")
+    format_into(s, "  store i8 61, ptr %eq\n")
+    format_into(s, "  %isin = icmp ne i64 %incl, 0\n")
+    format_into(s, "  %o7i = add i64 %o7, 1\n")
+    format_into(s, "  %o8 = select i1 %isin, i64 %o7i, i64 %o7\n")
+    format_into(s, "  %him = sub i64 %hi, 1\n")
+    format_into(s, "  %shown = select i1 %isin, i64 %him, i64 %hi\n")
+    put_number(s, "shown", "o8", "o9")
+    put_text(s, "o9", 10, 25, "o10")    # ` out of bounds of length `
+    put_number(s, "len", "o10", "o11")
+    if free
+        # ritz_platform_fatal writes the newline itself.
+        s.ir.platform_stop.used = true
+        format_into(s, "  call void @ritz_platform_fatal(ptr %buf, i64 %o11, i32 1)\n")
+        format_into(s, "  unreachable\n}}\n")
+        return
+    format_into(s, "  %nl = getelementptr i8, ptr %buf, i64 %o11\n")
+    format_into(s, "  store i8 10, ptr %nl\n")
+    format_into(s, "  %total = add i64 %o11, 1\n")
+    format_into(s, "  %bi = ptrtoint ptr %buf to i64\n")
+    s.emit_stdout_release()
+    let write_nr: i64 = s.hosted_write_nr()
+    let exit_nr: i64 = s.hosted_exit_nr()
+    format_into(s, "  %w = {syscall_write_asm()}(i64 {write_nr}, i64 2, i64 %bi, i64 %total)\n")
+    format_into(s, "  %x = {syscall_exit_asm()}(i64 {exit_nr}, i64 1)\n")
+    format_into(s, "  unreachable\n}}\n")
+
+# `%<to> = %<at> + ` the digits of `%<value>` written at buf + `%<at>`.
+fn put_number(s: @&EmitterState, value: StrView, at: StrView, to: StrView)
+    format_into(s, "  %{to}.p = getelementptr i8, ptr %buf, i64 %{at}\n")
+    format_into(s, "  %{to}.n = call i64 @__ritz_put_i64(ptr %{to}.p, i64 %{value})\n")
+    format_into(s, "  %{to} = add i64 %{at}, %{to}.n\n")
+
+# `%<to> = %<at> + len`: `len` bytes of @.ritz_slice_text from `from`,
+# written at buf + `%<at>`.
+fn put_text(s: @&EmitterState, at: StrView, from: i64, len: i64, to: StrView)
+    format_into(s, "  %{to}.p = getelementptr i8, ptr %buf, i64 %{at}\n")
+    format_into(s, "  %{to}.t = getelementptr i8, ptr @.ritz_slice_text, i64 {from}\n")
+    format_into(s, "  call void @__ritz_sret_copy(ptr %{to}.p, ptr %{to}.t, i64 {len})\n")
+    format_into(s, "  %{to} = add i64 %{at}, {len}\n")

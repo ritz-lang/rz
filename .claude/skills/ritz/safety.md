@@ -11,6 +11,7 @@ that is where the bugs that reach production are.
 | Not checked | So |
 |---|---|
 | **Indexes.** `a[i]`, `v[i]`, `span[i]`, `s.get(i)`, `v.get(i)`, `v.pop()` on an empty `Vec` | compare with the length first, and return `Option`/`Result` when it is out of range |
+| **Slices** are checked, not handled: `x[lo..hi]` outside `0 <= lo <= hi <= len` stops the program (§3.4), in a kernel a panic | a length or offset from input is compared with the length first, and the bad case is a `Result`; `x.slice(lo, hi)` clamps when a short piece is the right answer |
 | **Raw pointers.** `*T` is never checked for null, bounds or lifetime; `@x` held in a `*T` is not a borrow | keep them inside the four places `ownership.md` lists |
 | **A view outliving its owner.** A `StrView`/`Span`/reference stored in a field or a global, or carried in an `Option` | the owner is kept alive on purpose and the field's comment says so |
 | **A discarded `Result`** | read the call sites you add; put `[[must_use]]` on anything that must be looked at |

@@ -433,6 +433,7 @@ class SliceExpr(Expr):
     expr: Expr
     start: Optional[Expr]  # None means from beginning (0)
     end: Optional[Expr]    # None means to end (len)
+    inclusive: bool = False  # `start..=end`: `end` is in the slice
 
 
 @dataclass

@@ -222,12 +222,12 @@ def a_call_in_the_low_bound_of_a_vec_view_runs_once():
     return Run(_into_span("idx()..3", body, COUNTER), (20 + 20 + 100) % 256)
 
 
-# A call inside the bound isn't the bound itself, so it can't be shared: ritz1
-# refuses rather than run it twice.  ritz0 emits the bound once and takes it.
-@case(compilers=RITZ1S)
-def a_call_inside_the_low_bound_of_a_vec_view_is_refused_on_ritz1():
-    return Refused(_into_span("idx() + 0..3", "    return t.len as i32\n", COUNTER),
-                   "this slice of a Vec, Span or String isn't lowered by ritz1")
+# A call inside the bound runs once too: the bounds check evaluates each
+# bound once, before the view's fields read it.
+@case()
+def a_call_inside_the_low_bound_of_a_vec_view_runs_once():
+    body = "    return (t[0] + t.len * 10) as i32 + g_calls * 100\n"  # 20 + 2 * 10 + 1 * 100
+    return Run(_into_span("idx() + 0..3", body, COUNTER), (20 + 20 + 100) % 256)
 
 
 # The same view wherever a Span is expected, not only an annotated
@@ -369,13 +369,12 @@ def a_call_in_the_low_bound_of_a_returned_view_runs_once():
                "    return (t[0] + t.len * 10) as i32 + g_calls * 100\n", (20 + 20 + 100) % 256)
 
 
-# A call inside the bound can't be shared: refused, located, not made a copy
-# (a Vec in the Span return slot, invalid IR).
-@case(compilers=RITZ1S)
-def a_call_inside_the_low_bound_of_a_returned_view_is_refused_on_ritz1():
-    return Refused(f"{HEADER}{COUNTER}fn view(v:& Vec<i32>) -> Span<i32>\n    return v[idx() + 0..3]\n\n"
-                   f"pub fn main() -> i32\n{VEC_SETUP}    return view(@&v).len as i32\n",
-                   "this slice of a Vec, Span or String isn't lowered by ritz1")
+# A call inside the bound of a returned view runs once, as in a let.
+@case()
+def a_call_inside_the_low_bound_of_a_returned_view_runs_once():
+    return Run(f"{HEADER}{COUNTER}fn view(v:& Vec<i32>) -> Span<i32>\n    return v[idx() + 0..3]\n\n"
+               f"pub fn main() -> i32\n{VEC_SETUP}    let t = view(@&v)\n"
+               "    return (t[0] + t.len * 10) as i32 + g_calls * 100\n", (20 + 20 + 100) % 256)
 
 
 # A struct that isn't one of the three has no slice.  ritz1 read it as an address.

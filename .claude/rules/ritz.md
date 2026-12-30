@@ -61,6 +61,9 @@ here, and most of it does not compile. Two habits to drop first:
 Three things compile and are still wrong: indexing (`a[i]`, `v[i]`,
 `s.get(i)`) is **not bounds-checked**, a raw `*T` is not checked for anything,
 and an `i64` from outside is whatever the sender wanted. Check before you index.
+A slice is checked: `x[lo..hi]` outside `0 <= lo <= hi <= len` stops the
+program with `file:line:col` (§3.4), so check a length from outside before you
+slice with it. `x.slice(lo, hi)`, the method, clamps instead.
 
 ## 2. The six decisions
 

@@ -364,7 +364,8 @@ class MonoRewriteMixin:
             return rast.SliceExpr(expr.span,
                                   self._rewrite_expr(expr.expr),
                                   self._rewrite_expr(expr.start) if expr.start else None,
-                                  self._rewrite_expr(expr.end) if expr.end else None)
+                                  self._rewrite_expr(expr.end) if expr.end else None,
+                                  expr.inclusive)
         elif isinstance(expr, rast.TryOp):
             return rast.TryOp(expr.span, self._rewrite_expr(expr.expr))
         else:

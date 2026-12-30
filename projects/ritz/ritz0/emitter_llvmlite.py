@@ -57,7 +57,7 @@ import module_interface
 import main_abi
 from main_abi import fn_source_name
 from name_resolver import BUILTIN_GENERICS
-from emitter import calls, debug_derive, exprs, intrinsics, layout, patterns, stmts
+from emitter import calls, debug_derive, exprs, intrinsics, layout, patterns, slices, stmts
 # EmitError and InternalError are defined with the split modules, and were
 # `emitter_llvmlite` names before it; keep re-exporting them.
 from emitter.common import (EmitError, InternalError, _is_float_lit_operand,
@@ -801,7 +801,7 @@ def debug_source_dir(path: str) -> str | None:
 
 class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                   layout.LayoutEmitter, patterns.PatternEmitter,
-                  debug_derive.DebugDeriver):
+                  slices.SliceEmitter, debug_derive.DebugDeriver):
     """
     Emits LLVM IR from a Ritz AST using llvmlite.
 
@@ -11261,19 +11261,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         # Range index: `a[start..end]` lowers to a slice operation.
         if isinstance(expr.index, rast.Range):
-            slice_end = expr.index.end
-            if expr.index.inclusive and slice_end is not None:
-                slice_end = rast.BinOp(
-                    span=slice_end.span,
-                    op='+',
-                    left=slice_end,
-                    right=rast.IntLit(span=slice_end.span, value=1),
-                )
             return self._emit_slice(rast.SliceExpr(
                 span=expr.span,
                 expr=expr.expr,
                 start=expr.index.start,
-                end=slice_end,
+                end=expr.index.end,
+                inclusive=expr.index.inclusive,
             ))
 
         # LARB R61: base, then index.  A call base (`arr()[idx(1)]`,
@@ -11538,7 +11531,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         Through a pointer or reference, a name's or a field's, both forms
         slice what it points at (_slice_base).
         """
-        expr = rast.SliceExpr(expr.span, self._slice_base(expr.expr), expr.start, expr.end)
+        expr = rast.SliceExpr(expr.span, self._slice_base(expr.expr), expr.start, expr.end,
+                              expr.inclusive)
         # Determine the type of the base expression
         if isinstance(expr.expr, rast.Ident):
             name = expr.expr.name
@@ -11624,10 +11618,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             return "a struct"
         return "this"
 
-    def _emit_span_slice(self, expr: rast.SliceExpr) -> ir.Value:
+    def _emit_span_slice(self, expr: rast.SliceExpr, clamp: bool = False) -> ir.Value:
         """Emit span slice: `s[a..b]` -> `Span<T> { ptr + a, b - a }`.
 
-        Zero-copy sub-view over an existing Span.
+        Zero-copy sub-view over an existing Span, bounds-checked; `clamp`
+        (the `.slice(a, b)` method) clamps the bounds instead.
         """
         span_val = self._emit_expr(expr.expr)
         if isinstance(span_val.type, ir.PointerType):
@@ -11638,19 +11633,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if base_len.type != self.i64:
             base_len = self._convert_type(base_len, self.i64)
 
-        if expr.start is not None:
-            start = self._emit_expr(expr.start)
-            if start.type != self.i64:
-                start = self._convert_type(start, self.i64)
+        if clamp:
+            start, end = self._clamped_slice_bounds(
+                self._slice_bound(expr.start), self._slice_bound(expr.end), base_len)
         else:
-            start = ir.Constant(self.i64, 0)
-
-        if expr.end is not None:
-            end = self._emit_expr(expr.end)
-            if end.type != self.i64:
-                end = self._convert_type(end, self.i64)
-        else:
-            end = base_len
+            start, end = self._slice_bounds(expr, lambda: base_len)
 
         new_ptr = self.builder.gep(base_ptr, [start])
         new_len = self.builder.sub(end, start)
@@ -11668,29 +11655,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         fn, _ = self.functions[fn_name]
         str_ptr = self._emit_lvalue_addr(expr.expr)
-
-        # Emit start index (default to 0)
-        if expr.start is not None:
-            start = self._emit_expr(expr.start)
-            if start.type != self.i64:
-                start = self.builder.sext(start, self.i64)
-        else:
-            start = ir.Constant(self.i64, 0)
-
-        # Emit end index (default to len)
-        if expr.end is not None:
-            end = self._emit_expr(expr.end)
-            if end.type != self.i64:
-                end = self.builder.sext(end, self.i64)
-        else:
-            # Get length via impl String's `len`.
-            len_fn_name = self.method_lookup.get(('String', 'len'))
-            if len_fn_name is None or len_fn_name not in self.functions:
-                raise self._err("String slicing requires `impl String` with "
-                                "`len` to be defined (import ritzlib.string)")
-            len_fn, _ = self.functions[len_fn_name]
-            end = self.builder.call(len_fn, [str_ptr])
-
+        start, end = self._slice_bounds(expr, lambda: self._slice_base_len(
+            self.builder.gep(str_ptr, [ir.Constant(self.i32, 0), ir.Constant(self.i32, 0)])))
         return self.builder.call(fn, [str_ptr, start, end])
 
     def _emit_vec_slice(self, expr: rast.SliceExpr, type_name: str,
@@ -11715,29 +11681,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
         fn, _ = self.functions[fn_name]
         vec_ptr = self._emit_lvalue_addr(expr.expr)
-
-        # Emit start index (default to 0)
-        if expr.start is not None:
-            start = self._emit_expr(expr.start)
-            if start.type != self.i64:
-                start = self.builder.sext(start, self.i64)
-        else:
-            start = ir.Constant(self.i64, 0)
-
-        # Emit end index (default to len)
-        if expr.end is not None:
-            end = self._emit_expr(expr.end)
-            if end.type != self.i64:
-                end = self.builder.sext(end, self.i64)
-        else:
-            # Get length via the impl method Vec$T.len
-            len_fn_name = self.method_lookup.get((f"Vec${elem_type_name}", 'len'))
-            if len_fn_name is None or len_fn_name not in self.functions:
-                raise self._err("Vec slicing requires `impl Vec<T>` with `len` "
-                                "to be defined (import ritzlib.gvec)")
-            len_fn, _ = self.functions[len_fn_name]
-            end = self.builder.call(len_fn, [vec_ptr])
-
+        start, end = self._slice_bounds(expr, lambda: self._slice_base_len(vec_ptr))
         return self.builder.call(fn, [vec_ptr, start, end])
 
     def _emit_string_span_slice(self, expr: rast.SliceExpr) -> ir.Value:
@@ -11767,24 +11711,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         zero = ir.Constant(self.i32, 0)
         data_ptr = self.builder.load(
             self.builder.gep(vec_ptr, [zero, ir.Constant(self.i32, 0)]))
-        vec_len = self.builder.load(
-            self.builder.gep(vec_ptr, [zero, ir.Constant(self.i32, 1)]))
-        if vec_len.type != self.i64:
-            vec_len = self._convert_type(vec_len, self.i64)
-
-        if expr.start is not None:
-            start = self._emit_expr(expr.start)
-            if start.type != self.i64:
-                start = self._convert_type(start, self.i64)
-        else:
-            start = ir.Constant(self.i64, 0)
-
-        if expr.end is not None:
-            end = self._emit_expr(expr.end)
-            if end.type != self.i64:
-                end = self._convert_type(end, self.i64)
-        else:
-            end = vec_len
+        vec_len = self._slice_base_len(vec_ptr)
+        start, end = self._slice_bounds(expr, lambda: vec_len)
 
         span_ty = self._ritz_type_to_llvm(
             rast.NamedType(expr.span, 'Span', [elem_ty]))
@@ -11792,6 +11720,12 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         new_len = self.builder.sub(end, start)
         out = self.builder.insert_value(ir.Constant(span_ty, ir.Undefined), new_ptr, 0)
         return self.builder.insert_value(out, new_len, 1)
+
+    def _slice_base_len(self, vec_ptr: ir.Value) -> ir.Value:
+        """The `len` of the Vec at `vec_ptr` (a String's is its `data`'s), an i64."""
+        zero = ir.Constant(self.i32, 0)
+        n = self.builder.load(self.builder.gep(vec_ptr, [zero, ir.Constant(self.i32, 1)]))
+        return n if n.type == self.i64 else self._convert_type(n, self.i64)
 
     def _vec_element_ritz_type(self, base_ritz_type: rast.NamedType,
                                type_name: str) -> rast.Type:
@@ -14451,7 +14385,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 expr=expr.expr,
                 start=expr.args[0],
                 end=expr.args[1],
-            ))
+            ), clamp=True)
 
         if expr.method in ('len', 'ptr', 'is_empty') and not expr.args:
             span_val = self._emit_expr(expr.expr)

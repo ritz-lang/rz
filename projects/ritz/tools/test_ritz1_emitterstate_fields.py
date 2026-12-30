@@ -93,7 +93,11 @@ SEMA_TYPE = SRC / "sema_type.ritz"
 # so moving a field between parts is not a new field, and a new one counts
 # wherever it lands.  A FnCtx name is one StrView, not a `*u8` + `_len` pair,
 # and so is Diag.unknown_struct_name.
-MEASURED_FIELDS = 119
+#
+# The slice bounds check added two, both lowering state with no Sema fact behind them:
+# ir.slice_sites, the slice checks' site records the module's end writes, and
+# fcx.slice_preset, the registers a slice view's fields read while it is built.
+MEASURED_FIELDS = 121
 
 # EmitterState is these four parts (field -> struct), the
 # dispatch seam, the options and the hooks.  Each part is a struct in emitter_core.ritz.
