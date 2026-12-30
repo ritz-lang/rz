@@ -1890,6 +1890,9 @@ def test_spec_tier_skips_the_regression_steps_and_tests_the_spec_lists(
         env = {**os.environ, **sweep.env, ci_local.TIER_ENV: tier, "RZ_GATE_JOBS": "3"}
         env.pop(full, None)
         env.pop(ci_local.JOBS_FILE_ENV, None)
+        # A narrowed gate sets RZ_GATE_PACKAGES for every step it runs, this
+        # pytest included; inherited, it adds `--only` to the sweep's argv.
+        env.pop(ci_local.PACKAGES_ENV, None)
         if touched is not None:
             env[full] = touched
         subprocess.run(["bash", "-e", "-o", "pipefail", "-c", sweep.run],
