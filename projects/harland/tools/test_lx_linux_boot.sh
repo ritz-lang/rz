@@ -10,6 +10,11 @@
 #                                  unread across a write to ~/raw, a busy
 #                                  loop and then a sleep that Ctrl-C ends
 #                                  (status 130), exit
+#   linux on a 40x132 terminal     `stty size` says so; a job gets one
+#                                  SIGWINCH and `50 160` when the
+#                                  terminal grows; a line wider than the
+#                                  window shows every letter on prism's
+#                                  screen
 #   linux sh -c RA_READER          a guest reads two files ahead, the
 #                                  host rewrites one and a second guest
 #                                  the other, and it reads the new bytes
@@ -428,6 +433,10 @@ if stage == "install":
         b"x86_64",
         b"status-130",
         b"linuxinit: shell ok",
+        b"40 132",
+        b"winch-50x160",
+        b"linuxinit: window ok",
+        b"linuxinit: long line ok",
         b"linuxinit: read-ahead ok",
         b"uid=1005(ada) gid=1005(ada)",
         b"linuxinit: accounts ok",

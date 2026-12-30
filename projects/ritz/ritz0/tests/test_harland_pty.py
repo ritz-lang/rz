@@ -404,7 +404,10 @@ def test_tty_attrs_and_winsize_name_the_fd_terminal():
     assert "fs_pty_set_flags(" in setattr and "tty_console_set_flags(" in setattr
     win = _fn(FILE, "sys_tty_getwinsize_handler")
     assert "fs_pty_winsize(" in win
-    assert "fs_pty_set_winsize(" in _fn(FILE, "sys_tty_setwinsize_handler")
+    assert "resize_pty(" in _fn(FILE, "sys_tty_setwinsize_handler")
+    # a new size is set on the pty and wakes its window's waits
+    resize = _fn(FILE, "resize_pty")
+    assert resize.index("fs_pty_set_winsize(") < resize.index("pty_changed(")
 
 
 def test_poll_reports_and_waits_on_pty_ends():

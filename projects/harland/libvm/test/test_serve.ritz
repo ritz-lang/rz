@@ -5,17 +5,20 @@ import ritzlib.ipc { Watch, WokenBy }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
+import ritzlib.term { Pty, Winsize, pty_open, set_winsize }
 import ritzlib.time { sleep_ms }
 import ritzlib.timedread { wait_writable }
 import ritzlib.timer { now_millis }
 
 import libvm.hyring {
-    HySlot, OP_INPUT, OP_PERSONALITY, OP_ROOM, OP_TIMER, RING_SLOTS, STATE_DONE, STATE_SUBMITTED,
-    WAIT_FOREVER, ring_submit, ring_take_done, slot_load,
+    HySlot, OP_INPUT, OP_PERSONALITY, OP_ROOM, OP_TIMER, OP_WINDOW, RING_SLOTS, STATE_DONE,
+    STATE_SUBMITTED, WAIT_FOREVER, ring_submit, ring_take_done, slot_load,
 }
 import libvm.machine { RING_COUNT, RING_GPA, RING_STRIDE }
 import libvm.serve { ExitHandler, RingHost, RingPass, Served, look_at_ring, wait_for_ring }
 import libvm.window { GuestMemory }
+
+import driver_abi.wait { window_word }
 
 import test.support.guest_window { fresh_window }
 
@@ -60,6 +63,30 @@ fn post(memory: @GuestMemory, op: u64, fd: i32, len: u64) -> i64
         None =>
             assert false, "a free slot"
             0
+
+# Post a wait for the window of `fd` to be other than `seen`.
+[[test_helper]]
+fn post_window(memory: @GuestMemory, fd: i32, seen: u64) -> i64
+    match ring_submit(ring_of(memory), RING_SLOTS, OP_WINDOW, fd as u64, seen, WAIT_FOREVER, 0)
+        Some(at) => at
+        None =>
+            assert false, "a free slot"
+            0
+
+[[test_helper]]
+fn sized_pty(rows: u16, cols: u16) -> Pty
+    let pty: Pty = match pty_open()
+        Ok(made) => made
+        Err(_) =>
+            assert false, "a pty"
+            Pty {}
+    resize(@pty, rows, cols)
+    pty
+
+[[test_helper]]
+fn resize(pty: @Pty, rows: u16, cols: u16)
+    let ws = Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 }
+    assert set_winsize(pty.master_fd(), @ws).is_ok(), "the pty takes a window"
 
 [[test_helper]]
 fn slot_of(memory: @GuestMemory, index: i64) -> HySlot
@@ -338,4 +365,46 @@ fn test_a_refusal_no_fd_explains_pauses_and_drops_none() -> i32
     assert p.write.write_all("k").is_ok(), "a key"
     let woke: WokenBy = wait_for_ring(@&host, @memory, @&handler, None)
     assert woke.fd and not woke.posted, "the fd is still listed"
+    0
+
+# A window wait ends once the terminal is another size, and says which.
+[[test]]
+fn test_a_window_wait_ends_at_a_resize_with_the_new_window() -> i32
+    let memory: GuestMemory = guest_memory()
+    var host = RingHost.new()
+    var handler = fresh_handler()
+    var pty: Pty = sized_pty(40, 132)
+    defer pty.close()
+    let fd: i32 = pty.master_fd().raw()
+    let same: i64 = post_window(@memory, fd, window_word(40, 132) as u64)
+    let stale: i64 = post_window(@memory, fd, window_word(24, 80) as u64)
+    let first: RingPass = look_at_ring(@&host, @memory, @&handler, false)
+    assert first.served and first.waiting, "the stale one ends, the other waits"
+    assert not is_done(@memory, same), "the window is still the one it was posted with"
+    assert slot_of(@memory, stale).result == window_word(40, 132) as i64, "the window it is now"
+    resize(@pty, 50, 160)
+    let second: RingPass = look_at_ring(@&host, @memory, @&handler, false)
+    assert second.served and not second.waiting, "a resize ends it"
+    assert slot_of(@memory, same).result == window_word(50, 160) as i64, "the new window"
+    assert handler.calls == 0, "libvm's own"
+    0
+
+# An fd that is no terminal has no window: the wait ends with the refusal.
+[[test]]
+fn test_a_window_wait_on_no_terminal_ends_refused() -> i32
+    let memory: GuestMemory = guest_memory()
+    var host = RingHost.new()
+    var handler = fresh_handler()
+    var p: Pipe = fresh_pipe()
+    defer p.read.close()
+    defer p.write.close()
+    let at: i64 = post_window(@memory, p.read.raw(), 0)
+    let look: RingPass = look_at_ring(@&host, @memory, @&handler, false)
+    assert look.served, "ended"
+    assert slot_of(@memory, at).result < 0, "an errno"
+    0
+
+[[test]]
+fn test_libvm_serves_the_window_wait() -> i32
+    assert OP_WINDOW < OP_PERSONALITY, "one of libvm's"
     0
