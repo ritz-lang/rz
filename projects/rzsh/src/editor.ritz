@@ -11,9 +11,10 @@ import common {
     line_clear, line_add_char, line_backspace, line_delete,
     line_cursor_left, line_cursor_right, line_cursor_home, line_cursor_end,
     line_kill_to_end, line_kill_to_start, line_set, line_length, line_cursor_pos,
-    print_prompt,
+    prompt_text,
     line_replace_before_cursor,
 }
+import lineview { LineView, prompt_cells }
 
 import shell { run_line }
 import complete {
@@ -26,7 +27,6 @@ import parse { var_lookup }
 import ritzlib.io { println }
 
 import ritzlib.termsession { Key, TermOut, term_out }
-import ritzlib.sys { STDOUT }
 import ritzlib.term { get_winsize }
 
 import history { history_add, history_up, history_down }
@@ -64,51 +64,40 @@ pub fn cli_mode(arg: StrView) -> i32
 # Terminal helpers
 # ============================================================================
 
-# Each escape sequence is written as soon as it is built, so it stays in order
-# with the text puts writes around it.
-fn emit(out: @&TermOut)
-    match out.flush(@fd_stdout())
-        Ok(_) => pass
-        Err(_) => pass     # a terminal that can't be written can't be told
+# Where the prompt and the line are on the screen, as it wraps them.
+var g_view: LineView
 
-fn cursor_left(n: i32)
+# Write what `out` holds now, so it stays in order with the text puts
+# writes around it.
+fn show(out: @TermOut)
+    puts(out.as_view())
+
+# Print the prompt for a new line and start its view.
+pub fn editor_prompt()
+    let prompt: String = prompt_text()
+    puts(prompt.as_view())
     var out: TermOut = term_out()
-    out.cursor_left(n)
-    emit(@&out)
+    g_view = LineView.after_prompt(prompt_cells(prompt.as_view()), terminal_width(), @&out)
+    show(@out)
 
-fn cursor_right(n: i32)
+# Redraw the line from its byte `from`, where an edit changed it, and put
+# the cursor where the line's is.
+fn draw_from(from: i64)
     var out: TermOut = term_out()
-    out.cursor_right(n)
-    emit(@&out)
+    g_view.redraw(@&out, line_view(), from, line_cursor_pos(), terminal_width())
+    show(@out)
 
-fn clear_to_eol()
+# Put the terminal's cursor where the line's is.
+fn place_cursor()
     var out: TermOut = term_out()
-    out.clear_to_eol()
-    emit(@&out)
+    g_view.move_to(@&out, line_cursor_pos(), terminal_width())
+    show(@out)
 
-# After modifying text mid-line, redraw the remainder and reposition cursor.
-fn redraw_line_from_cursor()
-    let cur: i64 = line_cursor_pos()
-    let len: i64 = line_length()
-    if cur < len
-        let tail: StrView = line_view().skip(cur)
-        puts(tail)
-    # Clear anything after (in case line got shorter)
-    clear_to_eol()
-    move_left(len - cur)
-
-fn move_left(n: i64)
-    if n > 0
-        cursor_left(n as i32)
-
-fn move_right(n: i64)
-    if n > 0
-        cursor_right(n as i32)
-
-# Blank the visible line, leaving the terminal cursor at the prompt.
-fn erase_visible_line()
-    move_left(line_cursor_pos())
-    clear_to_eol()
+# Put the cursor past the line, for what is printed after it.
+fn leave_line()
+    var out: TermOut = term_out()
+    g_view.leave(@&out, line_length(), terminal_width())
+    show(@out)
 
 fn process_line() -> i32
     if line_length() == 0
@@ -120,6 +109,7 @@ fn process_line() -> i32
 # ============================================================================
 
 fn on_enter() -> i32
+    leave_line()
     println("")
     if line_length() > 0
         history_add(line_view())
@@ -127,6 +117,7 @@ fn on_enter() -> i32
     return EDIT_LINE_DONE
 
 fn on_ctrl_c() -> i32
+    leave_line()
     println("^C")
     line_clear()
     return EDIT_LINE_DONE
@@ -135,6 +126,7 @@ fn on_ctrl_c() -> i32
 fn on_ctrl_d() -> i32
     if line_length() != 0
         return EDIT_CONTINUE
+    leave_line()
     println("")
     return EDIT_EXIT
 
@@ -143,44 +135,49 @@ fn on_ctrl_d() -> i32
 # ============================================================================
 
 fn on_char(c: u8)
-    let at_end: bool = line_cursor_pos() == line_length()
+    let at: i64 = line_cursor_pos()
     line_add_char(c)
-    putchar(c)
-    if not at_end
-        redraw_line_from_cursor()
+    draw_from(at)
 
 fn on_backspace()
     if line_cursor_pos() > 0
         line_backspace()
-        cursor_left(1)
-        redraw_line_from_cursor()
+        draw_from(line_cursor_pos())
 
 fn on_delete()
     if line_cursor_pos() < line_length()
         line_delete()
-        redraw_line_from_cursor()
+        draw_from(line_cursor_pos())
 
 fn on_kill_to_end()
     line_kill_to_end()
-    clear_to_eol()
+    draw_from(line_cursor_pos())
 
 fn on_kill_to_start()
-    move_left(line_cursor_pos())
     line_kill_to_start()
-    redraw_line_from_cursor()
+    draw_from(0)
+
+# Ctrl-W: delete the word before the cursor and the blanks after it.
+fn on_kill_word()
+    let line: StrView = line_view()
+    var start: i64 = line_cursor_pos()
+    while start > 0 and is_blank(line.get(start - 1))
+        start -= 1
+    start = word_start(line, start)
+    if line_replace_before_cursor(start, "")
+        draw_from(start)
+
+fn is_blank(c: u8) -> bool
+    c == ' ' or c == '\t'
 
 # Clear the screen and redraw the prompt and line.
 fn on_clear_screen()
     var out: TermOut = term_out()
     out.clear_screen()
     out.cursor_to(1, 1)
-    emit(@&out)
-    print_prompt()
-    let len: i64 = line_length()
-    if len > 0
-        let line: StrView = line_view()
-        puts(line)
-        move_left(len - line_cursor_pos())
+    show(@out)
+    editor_prompt()
+    draw_from(0)
 
 # ============================================================================
 # Motion and history keys
@@ -188,36 +185,33 @@ fn on_clear_screen()
 
 fn on_left()
     if line_cursor_left()
-        cursor_left(1)
+        place_cursor()
 
 fn on_right()
     if line_cursor_right()
-        cursor_right(1)
+        place_cursor()
 
 fn on_home()
-    move_left(line_cursor_pos())
     line_cursor_home()
+    place_cursor()
 
 fn on_end()
-    move_right(line_length() - line_cursor_pos())
     line_cursor_end()
+    place_cursor()
 
 fn on_history_up()
     match history_up()
         Some(hist) =>
-            erase_visible_line()
             line_set(hist)
-            puts(hist)
+            draw_from(0)
         None => pass
 
 # Past the newest entry, history_down returns None: back to an empty prompt.
 fn on_history_down()
-    erase_visible_line()
     match history_down()
-        Some(hist) =>
-            line_set(hist)
-            puts(hist)
+        Some(hist) => line_set(hist)
         None => line_clear()
+    draw_from(0)
 
 # ============================================================================
 # Tab completion
@@ -290,24 +284,19 @@ fn path_candidates(word: StrView) -> Candidates
     set.add_dir(word.take(path_prefix_len(word)), true)
     set
 
-# The line edit a completed word needs: replace [start, old_cur) with `text`
+# The line edit a completed word needs: replace [start, cursor) with `text`
 # and redraw from `start`.
-fn apply_replace(start: i64, old_cur: i64, text: String)
-    move_left(old_cur - start)
+fn apply_replace(start: i64, text: String)
     if not line_replace_before_cursor(start, text.as_view())
         return
-    puts(line_view().skip(start))
-    clear_to_eol()
-    move_left(line_length() - line_cursor_pos())
+    draw_from(start)
     g_tab_armed = false
 
 # Append `suffix` at the cursor and redraw the tail; a second TAB then lists.
 fn apply_extend(old_cur: i64, suffix: String)
     if not line_replace_before_cursor(old_cur, suffix.as_view())
         return
-    puts(line_view().skip(old_cur))
-    clear_to_eol()
-    move_left(line_length() - line_cursor_pos())
+    draw_from(old_cur)
     g_tab_armed = true
 
 # The columns a listing may fill when the terminal won't say.
@@ -323,12 +312,12 @@ fn terminal_width() -> i64
 # Show the candidates in columns below the line, then the prompt and line
 # again.
 fn show_candidates(names: @Listing)
+    leave_line()
     println("")
     let rows: String = names.columns(terminal_width())
     puts(rows.as_view())
-    print_prompt()
-    puts(line_view())
-    move_left(line_length() - line_cursor_pos())
+    editor_prompt()
+    draw_from(0)
 
 # TAB state: the previous TAB paused on an ambiguous word, so this one lists.
 var g_tab_armed: bool = false
@@ -347,7 +336,7 @@ fn on_tab() -> i32
     let action: Action = complete_word(word, span_from_vec(@set.names), g_tab_armed)
     match action
         Action.Replace { text } =>
-            apply_replace(start, cur, text)
+            apply_replace(start, text)
         Action.Extend { suffix } =>
             apply_extend(cur, suffix)
         Action.List { names } =>
@@ -371,11 +360,13 @@ fn edit_key(key: Key) -> bool
         _ => return false
     return true
 
-# Ctrl-K kills to the end, Ctrl-U to the start, Ctrl-L clears the screen.
+# Ctrl-K kills to the end, Ctrl-U to the start, Ctrl-W the word before the
+# cursor, Ctrl-L clears the screen.
 fn ctrl_edit_key(c: u8) -> bool
     match c
         'k' => on_kill_to_end()
         'u' => on_kill_to_start()
+        'w' => on_kill_word()
         'l' => on_clear_screen()
         _ => return false
     return true
@@ -407,7 +398,7 @@ fn key_is_tab(key: Key) -> bool
 # Between a paste's marks: what arrives is text to edit, not keys to obey.
 var g_pasting: bool = false
 
-# One key of a paste. The line is one row, so a pasted line end or tab is a
+# One key of a paste. The line is one line, so a pasted line end or tab is a
 # space: nothing pasted runs or completes. Ctrl-C can only be the user's (a
 # terminal drops it from a paste), and gets out of a paste whose end never
 # came.
@@ -427,7 +418,7 @@ fn paste_key(key: Key) -> i32
     EDIT_CONTINUE
 
 # Handle one decoded key. A key other than Tab ends any completion pending a
-# second TAB. Unhandled keys (Ctrl-W, Escape, ...) are ignored, and the line
+# second TAB. Unhandled keys (Escape, ...) are ignored, and the line
 # holds bytes, so text past ASCII is ignored too.
 pub fn editor_handle_key(key: Key) -> i32
     if g_pasting

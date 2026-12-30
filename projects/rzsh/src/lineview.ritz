@@ -1,0 +1,115 @@
+# lineview: where the prompt and the line being edited sit on a terminal
+# that wraps them.
+#
+# The prompt and the line are one run of cells from the prompt's first
+# cell, at the start of a row: cell n is n / width rows below it, in column
+# n % width. A LineView keeps the cell the terminal's cursor is on, so the
+# editor moves by rows and columns, never past a row's edge with a bare
+# cursor-left, and redraws from the first byte an edit changed. A run that
+# ends at a row's last column leaves the terminal's wrap pending, where a
+# clear would erase that column: the view moves the cursor to the next row
+# itself first. The line is ASCII, one cell a byte.
+
+import ritzlib.strview { StrView }
+import ritzlib.termsession { TermOut }
+import ritzlib.unicode.width { str_width }
+
+const ESC: u8 = 0x1B
+const BEL: u8 = 0x07
+
+pub struct LineView
+    prompt: i64             # the cells the prompt takes
+    width: i64              # the terminal's width when the cursor was put
+    cursor: i64             # the cell the terminal's cursor is on
+    drawn: i64              # the cells on the screen: the prompt's and the line's
+
+impl LineView
+    # The view of a prompt `prompt` cells wide just written at the start of
+    # a row of a terminal `width` columns wide, the cursor after it.
+    pub fn after_prompt(prompt: i64, width: i64, out: @&TermOut) -> LineView
+        var view = LineView { prompt: prompt, width: columns(width), cursor: prompt, drawn: prompt }
+        view.settle(out)
+        view
+
+    # The terminal is `width` wide now: redraw `line` from its byte `from`
+    # (what is before it is on the screen already) and put the cursor on
+    # its byte `at`.
+    pub fn redraw(self: @&LineView, out: @&TermOut, line: StrView, from: i64, at: i64, width: i64)
+        let now: i64 = columns(width)
+        let resized: bool = now != self.width
+        self.go(out, self.prompt + from, now)
+        out.text(line.skip(from))
+        self.cursor = self.prompt + line.len
+        if from < line.len
+            self.settle(out)
+        if resized or self.drawn > self.cursor
+            out.clear_below()
+        self.drawn = self.cursor
+        self.go(out, self.prompt + at, now)
+
+    # Put the cursor on byte `at` of the line, the terminal `width` wide.
+    pub fn move_to(self: @&LineView, out: @&TermOut, at: i64, width: i64)
+        self.go(out, self.prompt + at, columns(width))
+
+    # Put the cursor past the line's last byte, `len`, for output that
+    # follows it: the start of the next row when the line ends at an edge.
+    pub fn leave(self: @&LineView, out: @&TermOut, len: i64, width: i64)
+        self.go(out, self.prompt + len, columns(width))
+
+    # Move the cursor to `cell`, the terminal `width` wide. The rows it is
+    # on now are counted at the width they were drawn at.
+    fn go(self: @&LineView, out: @&TermOut, cell: i64, width: i64)
+        let drawn_at: i64 = columns(self.width)
+        let from_row: i64 = self.cursor / drawn_at
+        let to_row: i64 = cell / width
+        if to_row < from_row
+            out.cursor_up((from_row - to_row) as i32)
+        else if to_row > from_row
+            out.cursor_down((to_row - from_row) as i32)
+        let to_col: i64 = cell % width
+        if to_col != self.cursor % drawn_at or width != drawn_at
+            out.cursor_column((to_col + 1) as i32)
+        self.cursor = cell
+        self.width = width
+
+    # Just after a run that filled its row to the edge, start the next row.
+    fn settle(self: @&LineView, out: @&TermOut)
+        if self.cursor > 0 and self.cursor % columns(self.width) == 0
+            out.text("\r\n")
+
+# `width` as a count to divide by: a terminal reports at least one column.
+fn columns(width: i64) -> i64
+    if width < 1 then 1 else width
+
+# The cells `prompt` takes on the screen: its text by display width, and
+# none for its escape sequences (CSI, such as a colour, and OSC).
+pub fn prompt_cells(prompt: StrView) -> i64
+    var cells: i64 = 0
+    var at: i64 = 0
+    while at < prompt.len
+        let esc: i64 = at + prompt.skip(at).find_byte(ESC)
+        cells += str_width(prompt.slice(at, esc))
+        at = escape_end(prompt, esc)
+    cells
+
+# Where the escape sequence at `at` ends, or `at` itself past the end.
+fn escape_end(text: StrView, at: i64) -> i64
+    if at >= text.len
+        return text.len
+    if at + 1 >= text.len
+        return text.len
+    let kind: u8 = text.get(at + 1)
+    var i: i64 = at + 2
+    if kind == '['
+        while i < text.len and not (0x40 <= text.get(i) <= 0x7E)
+            i += 1
+        return if i < text.len then i + 1 else text.len
+    if kind == ']'
+        while i < text.len
+            if text.get(i) == BEL
+                return i + 1
+            if text.get(i) == ESC and i + 1 < text.len and text.get(i + 1) == '\\'
+                return i + 2
+            i += 1
+        return text.len
+    at + 2

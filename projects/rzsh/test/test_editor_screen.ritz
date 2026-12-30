@@ -1,0 +1,264 @@
+# The line editor on a small terminal: its output, through a real pty of
+# 5 rows by 20 columns, drawn by prism's screen, shows the line as typed
+# when it wraps, at the bottom row, and across edits, motion and history.
+
+import ritzlib.fd { Fd, fd_stdout }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.term { Pty, Winsize, pty_open, set_winsize }
+import ritzlib.termsession { Key }
+import ritzlib.timedread { wait_readable }
+
+import prism.term.screen { Cells }
+
+import src.state { ShellState, shell_state_new }
+import src.common { line_clear }
+import src.history { history_add, history_clear, history_reset_nav }
+import src.os { os_getcwd }
+import src.parse { var_set }
+import src.editor { editor_handle_key, editor_prompt }
+
+const ROWS: u16 = 5
+const COLS: u16 = 20
+# The prompt in HOME, as the tests set it: "~> ".
+const PROMPT: StrView = "~> "
+
+# The editor's stdout on a pty, for a test that installed its ShellState, and the screen its output is drawn on.
+struct Terminal
+    pty: Pty
+    slave: Fd
+    stdout: Fd              # the test's own stdout, put back by done
+    screen: Cells
+
+[[test_helper]]
+fn terminal() -> Terminal
+    var buf: [4096]u8
+    match os_getcwd(@buf)
+        Some(cwd) =>
+            let _set: i32 = var_set("HOME", cwd, 0)
+        None => assert false, "a working directory"
+    let pty: Pty = match pty_open()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "a pty"
+            Pty {}
+    let ws = Winsize { ws_row: ROWS, ws_col: COLS, ws_xpixel: 0, ws_ypixel: 0 }
+    assert set_winsize(pty.master_fd(), @ws).is_ok(), "a 5x20 window"
+    let slave: Fd = match pty.open_slave()
+        Ok(f) => f
+        Err(_) =>
+            assert false, "the slave end"
+            Fd {}
+    let saved: Fd = match fd_stdout().dup()
+        Ok(f) => f
+        Err(_) =>
+            assert false, "a copy of stdout"
+            Fd {}
+    assert slave.dup_to(1).is_ok(), "stdout on the pty"
+    line_clear()
+    history_clear()
+    history_reset_nav()
+    Terminal { pty: pty, slave: slave, stdout: saved, screen: Cells.new(COLS as i64, ROWS as i64) }
+
+impl Terminal
+    # Draw what the editor wrote since the last look.
+    fn look(self: @&Terminal)
+        var buf: [4096]u8
+        while wait_readable(self.pty.master_fd(), 0).unwrap_or(false)
+            match self.pty.master_fd().read(@buf)
+                Ok(n) =>
+                    if n <= 0
+                        return
+                    let got: [u8] = @buf
+                    self.screen.write(strview_from_bytes(got[0..n]))
+                Err(_) => return
+
+    # A new prompt from the editor, `down` rows below the top.
+    fn prompt_at(self: @&Terminal, down: i64)
+        for _ in 0..down
+            self.screen.write("\r\n")
+        editor_prompt()
+        self.look()
+
+    fn keys(self: @&Terminal, keys: [Key])
+        for key in keys
+            let _action: i32 = editor_handle_key(key)
+        self.look()
+
+    fn type_text(self: @&Terminal, text: StrView)
+        for b in text
+            let _action: i32 = editor_handle_key(Key.Char(b as u32))
+        self.look()
+
+    # True when row `row` shows exactly `want`.
+    fn row_is(self: @Terminal, row: i64, want: StrView) -> bool
+        self.screen.row_eq(row, want)
+
+    fn cursor_is(self: @Terminal, row: i64, col: i64) -> bool
+        self.screen.cursor_row() == row and self.screen.cursor_col() == col
+
+    # Put the test's stdout back.
+    fn done(self: @&Terminal)
+        let _restored = self.stdout.dup_to(1)
+        let _closed = self.slave.close()
+        let _stdout = self.stdout.close()
+        let _pty = self.pty.close()
+
+# `n` letters, a to z over and over.
+[[test_helper]]
+fn letters(n: i64) -> String
+    var text: String = string_new()
+    for i in 0..n
+        let _pushed: bool = text.push(('a' as u8) + ((i % 26) as u8))
+    text
+
+[[test]]
+fn test_typing_past_the_edge_wraps_every_letter() -> i32
+    var sh: ShellState = shell_state_new()
+    sh.install()
+    var t: Terminal = terminal()
+    t.prompt_at(0)
+    let line: String = letters(30)
+    t.type_text(line.as_view())
+    t.done()
+    assert t.row_is(0, "~> abcdefghijklmnopq"), "the first row, to its edge"
+    assert t.row_is(1, "rstuvwxyzabcd"), "the rest on the next"
+    assert t.cursor_is(1, 13), "the cursor after the last letter"
+    0
+
+[[test]]
+fn test_a_line_ending_at_the_edge_keeps_its_last_letter() -> i32
+    var sh: ShellState = shell_state_new()
+    sh.install()
+    var t: Terminal = terminal()
+    t.prompt_at(0)
+    t.type_text("abcdefghijklmnopq")
+    t.keys([Key.Left, Key.Right])
+    t.done()
+    assert t.row_is(0, "~> abcdefghijklmnopq"), "the letter in the last column"
+    assert t.row_is(1, ""), "nothing on the next row"
+    assert t.cursor_is(1, 0), "the cursor at the next row's start"
+    0
+
+# At the bottom row a line that fills it to the edge starts the next row,
+# scrolling, so a Backspace then clears from the right place.
+[[test]]
+fn test_backspace_at_the_edge_of_the_bottom_row() -> i32
+    var sh: ShellState = shell_state_new()
+    sh.install()
+    var t: Terminal = terminal()
+    t.prompt_at(4)
+    t.type_text("abcdefghijklmnopq")
+    t.keys([Key.Backspace])
+    t.done()
+    assert t.row_is(3, "~> abcdefghijklmnop"), "the line, scrolled up a row"
+    assert t.row_is(4, ""), "the row it started"
+    assert t.cursor_is(3, 19), "the cursor in the last column"
+    0
+
+[[test]]
+fn test_a_long_line_on_the_bottom_row_scrolls_once() -> i32
+    var sh: ShellState = shell_state_new()
+    sh.install()
+    var t: Terminal = terminal()
+    t.prompt_at(4)
+    let line: String = letters(30)
+    t.type_text(line.as_view())
+    t.keys([Key.Home, Key.Char('X' as u32)])
+    t.done()
+    assert t.row_is(3, "~> Xabcdefghijklmnop"), "the first row, moved up a row"
+    assert t.row_is(4, "qrstuvwxyzabcd"), "the rest on the bottom row"
+    assert t.cursor_is(3, 4), "after the inserted letter"
+    0
+
+[[test]]
+fn test_backspace_back_over_a_wrap() -> i32
+    var sh: ShellState = shell_state_new()
+    sh.install()
+    var t: Terminal = terminal()
+    t.prompt_at(0)
+    t.type_text("abcdefghijklmnopqr")
+    t.keys([Key.Backspace, Key.Backspace])
+    t.done()
+    assert t.row_is(0, "~> abcdefghijklmnop"), "the first row, one short of its edge"
+    assert t.row_is(1, ""), "the next row cleared"
+    assert t.cursor_is(0, 19), "the cursor in the last column"
+    0
+
+[[test]]
+fn test_home_end_and_left_cross_rows() -> i32
+    var sh: ShellState = shell_state_new()
+    sh.install()
+    var t: Terminal = terminal()
+    t.prompt_at(0)
+    let line: String = letters(30)
+    t.type_text(line.as_view())
+    t.keys([Key.Home])
+    assert t.cursor_is(0, 3), "Home: after the prompt"
+    t.keys([Key.End])
+    assert t.cursor_is(1, 13), "End: after the last letter"
+    for _ in 0..14
+        t.keys([Key.Left])
+    assert t.cursor_is(0, 19), "Left back over the wrap"
+    t.keys([Key.Right])
+    assert t.cursor_is(1, 0), "and Right forward over it"
+    t.done()
+    0
+
+[[test]]
+fn test_inserting_in_the_first_of_three_rows_redraws_all_three() -> i32
+    var sh: ShellState = shell_state_new()
+    sh.install()
+    var t: Terminal = terminal()
+    t.prompt_at(0)
+    let line: String = letters(45)
+    t.type_text(line.as_view())
+    t.keys([Key.Home, Key.Right, Key.Right, Key.Char('X' as u32)])
+    t.done()
+    assert t.row_is(0, "~> abXcdefghijklmnop"), "the first row"
+    assert t.row_is(1, "qrstuvwxyzabcdefghij"), "the second"
+    assert t.row_is(2, "klmnopqrs"), "the third"
+    assert t.cursor_is(0, 6), "after the inserted letter"
+    0
+
+[[test]]
+fn test_recalling_a_long_entry_over_a_short_line_and_back() -> i32
+    var sh: ShellState = shell_state_new()
+    sh.install()
+    var t: Terminal = terminal()
+    let long: String = letters(45)
+    history_add(long.as_view())
+    history_reset_nav()
+    t.prompt_at(0)
+    t.type_text("zz")
+    t.keys([Key.Up])
+    assert t.row_is(0, "~> abcdefghijklmnopq"), "the entry's first row"
+    assert t.row_is(1, "rstuvwxyzabcdefghijk"), "its second"
+    assert t.row_is(2, "lmnopqrs"), "its third"
+    t.keys([Key.Down])
+    t.done()
+    assert t.row_is(0, "~>"), "an empty line again"
+    assert t.row_is(1, "") and t.row_is(2, ""), "the entry's rows cleared"
+    assert t.cursor_is(0, 3), "after the prompt"
+    0
+
+[[test]]
+fn test_ctrl_u_and_ctrl_w_on_two_rows() -> i32
+    var sh: ShellState = shell_state_new()
+    sh.install()
+    var t: Terminal = terminal()
+    t.prompt_at(0)
+    t.type_text("echo abcdefghij klmnopqrstu")
+    t.keys([Key.Ctrl('w')])
+    assert t.row_is(0, "~> echo abcdefghij"), "Ctrl-W takes the last word"
+    assert t.row_is(1, ""), "and its row"
+    t.type_text("klmnopqrstu")
+    t.keys([Key.Home, Key.Ctrl('k')])
+    assert t.row_is(0, "~>") and t.row_is(1, ""), "Ctrl-K from the start takes both rows"
+    t.type_text("abcdefghijklmnopqrstuvw")
+    t.keys([Key.Ctrl('u')])
+    t.done()
+    assert t.row_is(0, "~>") and t.row_is(1, ""), "Ctrl-U takes both rows"
+    assert t.cursor_is(0, 3), "after the prompt"
+    0
