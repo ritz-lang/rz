@@ -1,0 +1,253 @@
+# core/motions.ritz - where the word, find and paragraph motions go, over
+# any LineSource's lines: w b e ge and W B E gE (Vim's fwd_word, bck_word,
+# end_word, bckend_word), f F t T, { }, and where Insert mode's Ctrl-W rubs
+# out to. A position is a (line, byte column); the end of a line is a
+# position of its own, a blank between it and the next.
+# Core module: no terminal or OS I/O (see src/platform/).
+
+import ritzlib.ascii { ascii_is_ident }
+import ritzlib.option { Option }
+import ritzlib.utf8 { utf8_unit_at }
+
+import core.actions { Find }
+import core.buffer { Pos, pos, pos_before }
+import core.screen { LineSource }
+import core.utf8 { utf8_next, utf8_prev }
+
+# What w b e (and W B E) take as one word: a run of one class.
+pub enum CharClass
+    Blank       # a space, a tab, or the end of a line
+    Word        # letters, digits, `_` and anything non-ASCII
+    Punct       # other ASCII
+
+# The class of the byte at `col` of `s`; with `big` (W B E) every non-blank
+# is a Word.
+pub fn class_of(s: [u8], col: i64, big: bool) -> CharClass
+    if col >= s.len
+        return CharClass.Blank
+    let c = s[col]
+    if c == ' ' or c == '\t'
+        return CharClass.Blank
+    if big
+        return CharClass.Word
+    if ascii_is_ident(c) or c >= 0x80
+        return CharClass.Word
+    CharClass.Punct
+
+# One step of w: keep going from a position, or end there.
+enum Stride
+    On(Pos)
+    Done(Pos)
+
+# One code point on within the shown text, crossing line ends: the end
+# of a line is a position of its own. None at the end of the last line.
+pub fn step_on<L: LineSource>(src: @L, p: Pos) -> Option<Pos>
+    let s = src.line(p.line)
+    if p.col < s.len
+        return Some(pos(p.line, utf8_next(s, p.col)))
+    if p.line + 1 < src.line_count()
+        return Some(pos(p.line + 1, 0))
+    None
+
+# One code point back, onto the end of the line above from a line start.
+pub fn step_back<L: LineSource>(src: @L, p: Pos) -> Option<Pos>
+    if p.col > 0
+        return Some(pos(p.line, utf8_prev(src.line(p.line), p.col)))
+    if p.line > 0
+        return Some(pos(p.line - 1, src.line(p.line - 1).len))
+    None
+
+# The class of the code point at p; with `big` (W B E) every non-blank
+# is a word's.
+pub fn class_at<L: LineSource>(src: @L, p: Pos, big: bool) -> CharClass
+    class_of(src.line(p.line), p.col, big)
+
+# True when the step from p to n left p's line or landed on its end.
+fn breaks<L: LineSource>(src: @L, p: Pos, n: Pos) -> bool
+    n.line != p.line or n.col >= src.line(n.line).len
+
+# One step of w from p. With `stop_at_eol`, a step that leaves the line
+# or lands on its end ends the motion there.
+fn w_step<L: LineSource>(src: @L, p: Pos, stop_at_eol: bool) -> Stride
+    match step_on<L>(src, p)
+        Some(n) => if stop_at_eol and breaks<L>(src, p, n) then Stride.Done(n) else Stride.On(n)
+        None => Stride.Done(p)
+
+# w, `count` times (Vim's fwd_word). With `eol` (an operator waits for
+# the motion) the last word stops at its line's end rather than crossing
+# to the next line's first word: `dw` on a line's last word keeps the
+# line break. An empty line is a word; past the last word, the end of
+# the text.
+pub fn word_forward<L: LineSource>(src: @L, from: Pos, count: i64, eol: bool, big: bool) -> Pos
+    var p = from
+    for k in 0..count
+        let stop_at_eol = eol and k == count - 1
+        let cls = class_at<L>(src, p, big)
+        # Off the code point under the cursor: on the last line, the
+        # line's end is as far as w goes.
+        match w_step<L>(src, p, stop_at_eol or p.line + 1 >= src.line_count())
+            Stride.On(n) => p = n
+            Stride.Done(n) => return n
+        # To the end of its word, then over blanks to the next word.
+        if cls != CharClass.Blank
+            while class_at<L>(src, p, big) == cls
+                match w_step<L>(src, p, stop_at_eol)
+                    Stride.On(n) => p = n
+                    Stride.Done(n) => return n
+        while class_at<L>(src, p, big) == CharClass.Blank
+            if p.col == 0 and src.line(p.line).len == 0
+                break
+            match w_step<L>(src, p, stop_at_eol)
+                Stride.On(n) => p = n
+                Stride.Done(n) => return n
+    p
+
+# b, once: the start of this word, or of the one before. An empty line
+# is a word.
+pub fn word_backward<L: LineSource>(src: @L, from: Pos, big: bool) -> Pos
+    var p: Pos = match step_back<L>(src, from)
+        Some(n) => n
+        None => return from
+    while class_at<L>(src, p, big) == CharClass.Blank
+        if p.line != from.line and src.line(p.line).len == 0
+            break
+        match step_back<L>(src, p)
+            Some(n) => p = n
+            None => break
+    let cls = class_at<L>(src, p, big)
+    if cls != CharClass.Blank
+        while p.col > 0
+            let q = pos(p.line, utf8_prev(src.line(p.line), p.col))
+            if class_at<L>(src, q, big) != cls
+                break
+            p = q
+    p
+
+# Past the run of `cls` code points at p. A word or punctuation run
+# ends on its own line, at the latest at the line's end.
+fn skip_class<L: LineSource>(src: @L, from: Pos, cls: CharClass, big: bool) -> Pos
+    var p = from
+    while class_at<L>(src, p, big) == cls
+        match step_on<L>(src, p)
+            Some(n) => p = n
+            None => return p
+    p
+
+# e, `count` times (Vim's end_word): the end of this word, or of the
+# next; empty lines don't stop it. With `change` (cw on a word, which
+# changes to the word's end): a cursor on a word's last code point is at
+# its end already, and an empty line ends it. Past the last word, the
+# end of the text.
+pub fn word_end<L: LineSource>(src: @L, from: Pos, count: i64, change: bool, big: bool) -> Pos
+    var p = from
+    for k in 0..count
+        let cls = class_at<L>(src, p, big)
+        match step_on<L>(src, p)
+            Some(n) => p = n
+            None => return p
+        if cls != CharClass.Blank and class_at<L>(src, p, big) == cls
+            p = skip_class<L>(src, p, cls, big)
+        else if cls == CharClass.Blank or not (change and k == 0)
+            var empty_line = false
+            while class_at<L>(src, p, big) == CharClass.Blank and not empty_line
+                if change and p.col == 0 and src.line(p.line).len == 0
+                    empty_line = true
+                else
+                    match step_on<L>(src, p)
+                        Some(n) => p = n
+                        None => return p
+            if empty_line
+                continue
+            p = skip_class<L>(src, p, class_at<L>(src, p, big), big)
+        p = step_back<L>(src, p).unwrap_or(p)
+    p
+
+# ge, `count` times (Vim's bckend_word): the end of the word before,
+# across lines; an empty line is a word. At the start of the text, there.
+pub fn word_end_back<L: LineSource>(src: @L, from: Pos, count: i64, big: bool) -> Pos
+    var p = from
+    for k in 0..count
+        let cls = class_at<L>(src, p, big)
+        p = match step_back<L>(src, p)
+            Some(n) => n
+            None => return p
+        if cls != CharClass.Blank
+            while class_at<L>(src, p, big) == cls
+                p = match step_back<L>(src, p)
+                    Some(n) => n
+                    None => return p
+        while class_at<L>(src, p, big) == CharClass.Blank
+            if p.col == 0 and src.line(p.line).len == 0
+                break
+            p = match step_back<L>(src, p)
+                Some(n) => n
+                None => return p
+    p
+
+# b or B `n` times from `from`: as far as it goes.
+pub fn words_back<L: LineSource>(src: @L, from: Pos, n: i64, big: bool) -> Pos
+    var p = from
+    for k in 0..n
+        let q = word_backward<L>(src, p, big)
+        if not pos_before(q, p)
+            break
+        p = q
+    p
+
+# } (`forward`) or { `n` times from line `from` (Vim's findpar): the next
+# empty line past a non-empty one, or the text's last or first line. None
+# when that is reached with a paragraph still to go.
+pub fn paragraph_line<L: LineSource>(src: @L, from: i64, n: i64, forward: bool) -> Option<i64>
+    let step: i64 = if forward then 1 else -1
+    var l = from
+    for k in 0..n
+        var skipped = false
+        var first = true
+        loop
+            let empty = src.line(l).len == 0
+            if not empty
+                skipped = true
+            if not first and skipped and empty
+                break
+            if l + step < 0 or l + step >= src.line_count()
+                if k < n - 1
+                    return None
+                break
+            l += step
+            first = false
+    Some(l)
+
+# f F t T from byte `col` of line `s`: the column of the `n`-th `f.ch` along
+# it, or the one next to it (t T). `again` (; ,) skips a t's character next
+# to `col`, so it doesn't stick there. None when there are fewer.
+pub fn find_col(s: [u8], col: i64, f: Find, n: i64, again: bool) -> Option<i64>
+    var c = col
+    if again and f.till and n == 1
+        c = if f.forward then utf8_next(s, c) else utf8_prev(s, c)
+    for k in 0..n
+        loop
+            if f.forward
+                c = utf8_next(s, c)
+                if c >= s.len
+                    return None
+            else
+                if c == 0
+                    return None
+                c = utf8_prev(s, c)
+            if utf8_unit_at(s, c).cp == f.ch
+                break
+    if f.till
+        c = if f.forward then utf8_prev(s, c) else utf8_next(s, c)
+    Some(c)
+
+# Where Insert mode's Ctrl-W rubs out to from byte `col` of line `s`: back
+# over blanks, then over one word or run of punctuation.
+pub fn rubout_col(s: [u8], col: i64) -> i64
+    var c = col
+    while c > 0 and class_of(s, utf8_prev(s, c), false) == CharClass.Blank
+        c = utf8_prev(s, c)
+    if c > 0
+        let cls = class_of(s, utf8_prev(s, c), false)
+        while c > 0 and class_of(s, utf8_prev(s, c), false) == cls
+            c = utf8_prev(s, c)
+    c

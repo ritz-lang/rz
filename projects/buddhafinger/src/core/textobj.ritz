@@ -1,0 +1,297 @@
+# core/textobj.ritz - Vim's text objects: the text `iw`, `a(`, `ip` ... name
+# around a position, as a range an operator or a Visual selection takes.
+#
+# Words (w W) are runs of one character class on the position's line: `i`
+# the run under it (blanks are a run too), `a` the word with the blanks after
+# it, or before it when none follow. A count takes that many runs (i) or
+# words (a). Brackets (( [ { <) are the count-th pair around the position,
+# across lines, or the next pair on its line when it is in none: `i` the
+# text between them, which is whole lines when the opening bracket ends its
+# line and only an indent comes before the closing one; `a` with the
+# brackets. Quotes (" ' `) pair up along the position's line, a backslash
+# escaping the next character: `i` the text between, `a` with the quotes
+# and the blanks after them (or before, when none follow). A position before
+# any pair takes the next one. Paragraphs (p) are whole lines: `i` the run of
+# blank or of non-blank lines the position is in, `a` with the blank lines
+# after it (or before, when none follow); a count takes that many runs.
+#
+# Core module: no terminal or OS I/O (see src/platform/).
+
+import ritzlib.option { Option }
+import ritzlib.utf8 { utf8_unit_at }
+
+import core.buffer { Pos, pos, pos_before }
+import core.motions { CharClass, class_of, step_back, step_on }
+import core.actions { ObjectKind, TextObject }
+import core.screen { LineSource }
+import core.utf8 { utf8_next, utf8_prev }
+
+# The text a text object takes: `from` to `to`, `to` excluded. With `lines`
+# it is lines from.line..=to.line whole, and the columns mean nothing.
+pub struct ObjectRange
+    from: Pos
+    to: Pos
+    lines: bool
+
+# The text from `from` to `to`, `to` excluded.
+fn chars(from: Pos, to: Pos) -> ObjectRange
+    ObjectRange { from: from, to: to, lines: false }
+
+# The text `obj` names at `at`, `count` (0: none typed) of it; None where
+# there is none (no pair around or after, an empty line for w).
+pub fn object_range<L: LineSource>(
+    src: @L, at: Pos, obj: TextObject, count: i64
+) -> Option<ObjectRange>
+    let n = if count > 0 then count else 1
+    match obj.kind
+        ObjectKind.Word => word_object(src.line(at.line), at, n, obj.around, false)
+        ObjectKind.BigWord => word_object(src.line(at.line), at, n, obj.around, true)
+        ObjectKind.Paragraph => paragraph_object<L>(src, at.line, n, obj.around)
+        ObjectKind.Parens => pair_object<L>(src, at, n, obj.around, '(', ')')
+        ObjectKind.Brackets => pair_object<L>(src, at, n, obj.around, '[', ']')
+        ObjectKind.Braces => pair_object<L>(src, at, n, obj.around, '{', '}')
+        ObjectKind.Angles => pair_object<L>(src, at, n, obj.around, '<', '>')
+        ObjectKind.DoubleQuote => quote_object(src.line(at.line), at, obj.around, '"')
+        ObjectKind.SingleQuote => quote_object(src.line(at.line), at, obj.around, '\'')
+        ObjectKind.BackQuote => quote_object(src.line(at.line), at, obj.around, '`')
+
+# ============================================================================
+# Words
+# ============================================================================
+
+# The end (exclusive) of the run of one class starting at `col`.
+fn run_end(s: [u8], col: i64, big: bool) -> i64
+    let cls = class_of(s, col, big)
+    var c = col
+    while c < s.len and class_of(s, c, big) == cls
+        c = utf8_next(s, c)
+    c
+
+# The start of the run of one class holding `col`.
+fn run_start(s: [u8], col: i64, big: bool) -> i64
+    let cls = class_of(s, col, big)
+    var c = col
+    while c > 0
+        let p = utf8_prev(s, c)
+        if class_of(s, p, big) != cls
+            break
+        c = p
+    c
+
+fn word_object(s: [u8], at: Pos, n: i64, around: bool, big: bool) -> Option<ObjectRange>
+    if s.len == 0
+        return None
+    let col = if at.col < s.len then at.col else utf8_prev(s, s.len)
+    var start = run_start(s, col, big)
+    var end = col
+    if not around
+        for k in 0..n
+            if end >= s.len
+                break
+            end = run_end(s, end, big)
+        return Some(chars(pos(at.line, start), pos(at.line, end)))
+    if class_of(s, col, big) == CharClass.Blank
+        # The blanks, then the word after them.
+        for k in 0..n
+            if end >= s.len
+                break
+            end = run_end(s, end, big)
+            if end < s.len
+                end = run_end(s, end, big)
+        return Some(chars(pos(at.line, start), pos(at.line, end)))
+    var trailed = false
+    for k in 0..n
+        if end >= s.len
+            break
+        end = run_end(s, end, big)
+        trailed = end < s.len and class_of(s, end, big) == CharClass.Blank
+        if trailed
+            end = run_end(s, end, big)
+    if not trailed and start > 0 and class_of(s, utf8_prev(s, start), big) == CharClass.Blank
+        start = run_start(s, utf8_prev(s, start), big)
+    Some(chars(pos(at.line, start), pos(at.line, end)))
+
+# ============================================================================
+# Paragraphs
+# ============================================================================
+
+# True for a line holding only blanks, or nothing.
+fn is_blank_line(s: [u8]) -> bool
+    for i in 0..s.len
+        if s[i] != ' ' and s[i] != '\t'
+            return false
+    true
+
+# The last line of the run of lines as blank as line l (or not) from l on.
+fn run_last<L: LineSource>(src: @L, l: i64) -> i64
+    let blank = is_blank_line(src.line(l))
+    var e = l
+    while e + 1 < src.line_count() and is_blank_line(src.line(e + 1)) == blank
+        e += 1
+    e
+
+fn run_first<L: LineSource>(src: @L, l: i64) -> i64
+    let blank = is_blank_line(src.line(l))
+    var b = l
+    while b > 0 and is_blank_line(src.line(b - 1)) == blank
+        b -= 1
+    b
+
+fn paragraph_object<L: LineSource>(src: @L, l: i64, n: i64, around: bool) -> Option<ObjectRange>
+    let last = src.line_count() - 1
+    var first = run_first<L>(src, l)
+    var end = l
+    let on_blank = is_blank_line(src.line(l))
+    for k in 0..n
+        if k > 0
+            if end >= last
+                return None
+            end += 1
+        end = run_last<L>(src, end)
+        if around and not on_blank
+            # A paragraph and the blank lines after it.
+            if end < last
+                end = run_last<L>(src, end + 1)
+            else if k == 0 and first > 0
+                first = run_first<L>(src, first - 1)
+        else if around and end < last
+            # Blank lines and the paragraph after them.
+            end = run_last<L>(src, end + 1)
+    Some(ObjectRange { from: pos(first, 0), to: pos(end, 0), lines: true })
+
+# ============================================================================
+# Bracket pairs
+# ============================================================================
+
+# The code point at `p`, or 0 past its line's end.
+fn byte_at<L: LineSource>(src: @L, p: Pos) -> u8
+    let s = src.line(p.line)
+    if p.col < s.len then s[p.col] else 0
+
+# The `n`-th unclosed `open` at or before `at` (a `close` at `at` closes the
+# pair wanted, so it is not counted).
+fn open_before<L: LineSource>(src: @L, at: Pos, n: i64, open: u8, close: u8) -> Option<Pos>
+    var depth: i64 = 0
+    var found: i64 = 0
+    var p = at
+    loop
+        let c = byte_at<L>(src, p)
+        if c == close and (p.line != at.line or p.col != at.col)
+            depth += 1
+        else if c == open
+            if depth == 0
+                found += 1
+                if found == n
+                    return Some(p)
+            else
+                depth -= 1
+        p = match step_back<L>(src, p)
+            Some(q) => q
+            None => return None
+
+# The `close` that balances the `open` at `from`.
+fn close_after<L: LineSource>(src: @L, from: Pos, open: u8, close: u8) -> Option<Pos>
+    var depth: i64 = 0
+    var p = from
+    loop
+        p = match step_on<L>(src, p)
+            Some(q) => q
+            None => return None
+        let c = byte_at<L>(src, p)
+        if c == open
+            depth += 1
+        else if c == close
+            if depth == 0
+                return Some(p)
+            depth -= 1
+
+# The first `open` after `at` on its line.
+fn open_after(s: [u8], at: Pos, open: u8) -> Option<Pos>
+    var c = at.col
+    while c < s.len
+        if s[c] == open
+            return Some(pos(at.line, c))
+        c = utf8_next(s, c)
+    None
+
+fn pair_object<L: LineSource>(
+    src: @L, at: Pos, n: i64, around: bool, open: u8, close: u8
+) -> Option<ObjectRange>
+    var o: Pos = match open_before<L>(src, at, n, open, close)
+        Some(found) => found
+        None => match open_after(src.line(at.line), at, open)
+            Some(found) => found
+            None => return None
+    var c: Pos = match close_after<L>(src, o, open, close)
+        Some(found) => found
+        None => match open_after(src.line(at.line), at, open)
+            # The pair around was never closed: the next one on the line.
+            Some(next) =>
+                o = next
+                match close_after<L>(src, o, open, close)
+                    Some(found) => found
+                    None => return None
+            None => return None
+    if around
+        let past = pos(c.line, c.col + 1)
+        return Some(chars(o, past))
+    var from = pos(o.line, o.col + 1)
+    var to = c
+    let opens_line = from.col >= src.line(o.line).len
+    let close_line = src.line(c.line)
+    let closes_indent = c.line > o.line and is_blank_line(close_line[0..c.col])
+    if opens_line and closes_indent
+        if c.line - o.line < 2
+            return None
+        return Some(ObjectRange { from: pos(o.line + 1, 0), to: pos(c.line - 1, 0), lines: true })
+    if opens_line and from.line < c.line
+        from = pos(o.line + 1, 0)
+    if closes_indent
+        to = pos(c.line - 1, src.line(c.line - 1).len)
+    if pos_before(to, from)
+        to = from
+    Some(chars(from, to))
+
+# ============================================================================
+# Quotes
+# ============================================================================
+
+# The quote pair on `s` holding byte `col`, or else the first after it: the
+# columns of its two quotes.
+struct QuotePair
+    open: i64
+    close: i64
+
+fn quote_pair(s: [u8], col: i64, q: u8) -> Option<QuotePair>
+    var i: i64 = 0
+    var open: Option<i64> = None
+    while i < s.len
+        let c = s[i]
+        if c == '\\'
+            i += 2
+            continue
+        let at = i
+        i += 1
+        if c != q
+            continue
+        match open
+            Some(o) =>
+                if col <= at
+                    return Some(QuotePair { open: o, close: at })
+                open = None
+            None => open = Some(at)
+    None
+
+fn quote_object(s: [u8], at: Pos, around: bool, q: u8) -> Option<ObjectRange>
+    let p: QuotePair = match quote_pair(s, at.col, q)
+        Some(found) => found
+        None => return None
+    if not around
+        return Some(chars(pos(at.line, p.open + 1), pos(at.line, p.close)))
+    var from = p.open
+    var to = p.close + 1
+    if to < s.len and class_of(s, to, false) == CharClass.Blank
+        to = run_end(s, to, false)
+    else if from > 0 and class_of(s, from - 1, false) == CharClass.Blank
+        from = run_start(s, from - 1, false)
+    Some(chars(pos(at.line, from), pos(at.line, to)))

@@ -11,17 +11,19 @@
 import ritzlib.errno { Errno }
 import ritzlib.gvec
 import ritzlib.intern { Interner, interner_new, interner_with_words }
+import ritzlib.io { eprintln }
 import ritzlib.option
 import ritzlib.result { Result }
 import ritzlib.span
 import ritzlib.strview
 import ritzlib.string
-import ritzlib.termsession { Key }
+import ritzlib.termsession { Key, key_decoder }
+import ritzlib.utf8 { utf8_unit_at }
 
 import core.buffer { Buffer, pos }
 import core.editor {
-    Editor, JournalCheck, LangAsk, MSG_JOURNAL_CHANGED, check_journal, editor_new,
-    editor_open, handle_clip_key, handle_key, journal_write_now, jump_to, MSG_NO_JUMP,
+    Editor, LangAsk, MSG_JOURNAL_CHANGED, editor_new, editor_open, handle_clip_key, handle_key,
+    jump_to, MSG_NO_JUMP,
     MSG_NOT_SAVED, MSG_TOO_LONG, MAX_JUMPS, MAX_PICKER_FILES
 }
 import core.files { FileStore, JournalError, LoadError, PathList, SaveError, path_list_new }
@@ -31,6 +33,7 @@ import core.picker { PickerKind }
 import core.registers { ClipChord }
 import core.screen { LineSource, SelShape, Size, render, screen_new, view_new }
 import core.utf8 { utf8_encode }
+import core.workspace { JournalCheck, check_journal, journal_write_now }
 
 # ============================================================================
 # An in-memory FileStore: one file on "disk", and the last save.
@@ -135,9 +138,10 @@ impl FileStore for Disk
 fn open_text(text: StrView) -> Editor
     editor_open("f.txt", span_from_strview(text))
 
-# Feed `keys`: each byte a key, except `<esc>` `<cr>` `<bs>` `<tab>`
-# `<up>` `<down>` `<left>` `<right>`, `<C-x>` (Ctrl plus a letter) and
-# `<lt>` (a `<`, as Vim writes it).
+# Feed `keys`: each code point a key, except `<esc>` `<cr>` `<bs>` `<tab>`
+# `<up>` `<down>` `<left>` `<right>` `<home>` `<end>` `<del>`
+# `<pageup>` `<pagedown>`, `<C-x>` (Ctrl plus a letter) and `<lt>` (a
+# `<`, as Vim writes it).
 fn feed(ed: @&Editor, d: @&Disk, keys: StrView)
     var i: i64 = 0
     while i < keys.len
@@ -149,8 +153,9 @@ fn feed(ed: @&Editor, d: @&Disk, keys: StrView)
                 handle_key<Disk>(ed, d, key_named(name))
                 i += close + 1
                 continue
-        handle_key<Disk>(ed, d, Key.Char(c as u32))
-        i += 1
+        let u = utf8_unit_at(span_from_strview(keys), i)
+        handle_key<Disk>(ed, d, Key.Char(u.cp))
+        i += u.len
 
 fn key_named(name: StrView) -> Key
     if name.eq("esc")
@@ -171,6 +176,12 @@ fn key_named(name: StrView) -> Key
         return Key.Right
     if name.eq("lt")
         return Key.Char('<' as u32)
+    if name.eq("home")
+        return Key.Home
+    if name.eq("end")
+        return Key.End
+    if name.eq("del")
+        return Key.Delete
     if name.eq("PageUp") or name.eq("pageup")
         return Key.PageUp
     if name.eq("PageDown") or name.eq("pagedown")
@@ -2643,7 +2654,7 @@ fn test_a_failing_motion_stops_playback() -> i32
     assert holds(@run("abc\nabc", "qajxq3@a"), "abc\nbc")
     # A search that finds nothing, and a key with no meaning, stop it too.
     assert holds(@run("x1 x2", "qa/zz<cr>xq@a"), "1 x2")
-    assert holds(@run("abc", "qaZxq@a"), "bc")
+    assert holds(@run("abc", "qaUxq@a"), "bc")
     0
 
 [[test]]
@@ -3025,4 +3036,424 @@ fn test_an_unread_clipboard_says_why_wherever_it_is_pasted() -> i32
     assert holds(@typed, "one\n") and says(@typed, "Clipboard: gone quiet"), "in Insert mode"
     feed(@&typed, @&d, "<C-r>a")
     assert says(@typed, ""), "another register's emptiness is not the clipboard's"
+    0
+
+# ============================================================================
+# The everyday Vim keys, as tables: keys -> text, cursor and mode
+# ============================================================================
+
+# A row of a key table: `keys` typed on `text` leave `want`, the cursor at
+# (line, col), in `mode`.
+struct Row
+    text: StrView
+    keys: StrView
+    want: StrView
+    line: i64
+    col: i64
+    mode: Mode
+
+# A row that ends in Normal mode.
+fn row(text: StrView, keys: StrView, want: StrView, line: i64, col: i64) -> Row
+    Row { text: text, keys: keys, want: want, line: line, col: col, mode: Mode.Normal }
+
+# Every row of `rows` holds; a row that doesn't is printed.
+[[test_helper]]
+fn check_rows(rows: [Row])
+    var bad: i64 = 0
+    for i in 0..rows.len
+        let r = rows[i]
+        let ed = run(r.text, r.keys)
+        if not (holds(@ed, r.want) and at(@ed, r.line, r.col) and ed.mode == r.mode)
+            let got = ed.buf().serialize()
+            let text = span_from_vec<u8>(@got).as_strview()
+            let c = ed.cursor
+            let mode = mode_label(ed.mode)
+            eprintln("row {i}: {r.keys} on {r.text}: got {text} at {c.line},{c.col} in {mode}")
+            bad += 1
+    assert bad == 0, "every row of the key table"
+
+[[test]]
+fn test_insert_mode_keys_move_and_delete() -> i32
+    let rows: []Row = [
+        row("abc", "A<left>x<esc>", "abxc", 0, 2),
+        row("abc", "i<right>x<esc>", "axbc", 0, 1),
+        # Right stops at the line's end, Left at its start.
+        row("abc", "i<right><right><right><right>x<esc>", "abcx", 0, 3),
+        row("ab", "i<left>x<esc>", "xab", 0, 0),
+        row("ab\ncd", "A<down>x<esc>", "ab\ncdx", 1, 2),
+        row("ab\ncd", "jA<up>x<esc>", "abx\ncd", 0, 2),
+        row("abcd\nx\nabcd", "A<down><down>y<esc>", "abcd\nx\nabcdy", 2, 4),  # column kept
+        row("ab\ncd", "ji<up><up>x<esc>", "xab\ncd", 0, 0),
+        row("  abc", "A<home>x<esc>", "x  abc", 0, 0),
+        row("abc", "i<end>x<esc>", "abcx", 0, 3),
+        row("abc", "i<del><esc>", "bc", 0, 0),
+        row("ab\ncd", "A<del><esc>", "abcd", 0, 1),                        # Delete at the end joins
+        row("ab", "A<del><esc>", "ab", 0, 1),                  # nothing after the last line
+        row("foo bar", "A<C-w>x<esc>", "foo x", 0, 4),
+        row("foo bar  ", "A<C-w><esc>", "foo ", 0, 3),
+        row("foo.bar", "A<C-w><esc>", "foo.", 0, 3),
+        row("a\nb", "ji<C-w><esc>", "ab", 0, 0),               # at a line's start, joins
+        row("  foo bar", "A<C-u>x<esc>", "  x", 0, 2),                     # back to the indent
+        row("  foo", "I<C-u><esc>", "foo", 0, 0),              # in the indent, to the start
+        row("foo", "Abar<C-u>x<esc>", "foox", 0, 3),                       # only what was typed
+        row("foo", "Abar<C-u><C-u><esc>", "", 0, 0),                       # then the rest
+        row("a\nb", "ji<C-u><esc>", "ab", 0, 0),
+        row("ab", "A<C-h><esc>", "a", 0, 0),
+        row("abc", "Rx<right>y<esc>", "xby", 0, 2),                        # Replace mode moves too
+        row("abc", "R<end>x<esc>", "abcx", 0, 3),
+        row("abc", "Rxy<left>z<esc>", "xzc", 0, 1),
+    ]
+    check_rows(@rows)
+    0
+
+[[test]]
+fn test_insert_mode_arrows_start_a_new_undo_step_and_change() -> i32
+    # Vim: the cursor moved in Insert mode, what is typed after is a change
+    # of its own, an i at the new place.
+    let ed = run("ab", "Ax<left>y<esc>")
+    assert holds(@ed, "abyx")
+    assert holds(@run("ab", "Ax<left>y<esc>u"), "abx")
+    assert holds(@run("ab", "Ax<left>y<esc>uu"), "ab")
+    assert holds(@run("ab\ncd", "Ax<left>y<esc>j0."), "abyx\nycd")
+    # Nothing typed after the move: `.` is the change before it.
+    assert holds(@run("ab\ncd", "Ax<left><esc>j."), "abx\ncdx")
+    # A count is dropped once the cursor moves.
+    assert holds(@run("a", "3Ax<left>y<esc>"), "ayx")
+    # The ". register holds what was typed after the move.
+    let e2 = run("ab", "Ax<left>y<esc>")
+    match e2.register_named('.')
+        Some(r) =>
+            assert r.view().as_strview().eq("y")
+        None => return 1
+    # A Delete is typed again by `.`.
+    assert holds(@run("abc\nabc", "i<del>x<esc>j0."), "xbc\nxbc")
+    assert holds(@run("abc def\nabc def", "A<C-w>x<esc>j."), "abc x\nabc x")
+    0
+
+[[test]]
+fn test_I_A_gI_gi_s_S() -> i32
+    let rows: []Row = [
+        row("  abc", "Ix<esc>", "  xabc", 0, 2),
+        row("abc", "Ax<esc>", "abcx", 0, 3),
+        row("ab", "3Ax<esc>", "abxxx", 0, 4),
+        row("  ab", "2Iy<esc>", "  yyab", 0, 3),
+        row("ab\ncd", "Ax<esc>j.", "abx\ncdx", 1, 2),
+        row("  ab\n  cd", "Ix<esc>j.", "  xab\n  xcd", 1, 2),
+        row("", "Ax<esc>", "x", 0, 0),
+        row("   ", "Ix<esc>", "   x", 0, 3),                     # a blank line: after its blanks
+        row("  ab", "gIx<esc>", "x  ab", 0, 0),
+        row("abc\ndef", "ax<esc>jgiy<esc>", "axybc\ndef", 0, 2),
+        row("abc", "gix<esc>", "xabc", 0, 0),                         # no Insert yet: at the cursor
+        row("abc", "sx<esc>", "xbc", 0, 0),
+        row("abc", "2sx<esc>", "xc", 0, 0),
+        row("abc\ndef", "Sx<esc>", "x\ndef", 0, 0),
+        row("", "sx<esc>", "x", 0, 0),
+        row("abc", "$X", "ac", 0, 1),
+        row("abcd", "$2X", "ad", 0, 1),
+        row("abc", "X", "abc", 0, 0),
+    ]
+    check_rows(@rows)
+    0
+
+[[test]]
+fn test_J_gJ_tilde_r_and_the_case_operators() -> i32
+    let rows: []Row = [
+        row("a\n  b\nc", "J", "a b\nc", 0, 1),
+        row("a\nb\nc", "3J", "a b c", 0, 3),
+        row("a \nb", "J", "a b", 0, 2),                    # a blank there already: no second
+        row("a\n)b", "J", "a)b", 0, 1),                    # none before a )
+        row("a\n\nb", "J", "a\nb", 0, 0),                  # an empty line adds nothing
+        row("a\nb", "jJ", "a\nb", 1, 0),                   # nothing below: fails
+        row("a\n  b", "gJ", "a  b", 0, 1),
+        row("a\nb\nc\nd", "J.", "a b c\nd", 0, 3),
+        row("abC", "~~~", "ABc", 0, 2),
+        row("abc", "2~", "ABc", 0, 2),
+        row("abc", "5~", "ABC", 0, 2),
+        row("éa", "~", "Éa", 0, 2),
+        row("abc", "rx", "xbc", 0, 0),
+        row("abc", "2rx", "xxc", 0, 1),
+        row("abc", "4rx", "abc", 0, 0),                    # past the end: fails
+        row("abc", "lr<cr>", "a\nc", 1, 0),
+        row("abcd", "rxl.", "xxcd", 0, 1),
+        row("aé", "rx", "xé", 0, 0),
+        row("ab", "lré", "aé", 0, 1),
+        row("foo bar", "g~w", "FOO bar", 0, 0),
+        row("FOO bar", "guiw", "foo bar", 0, 0),
+        row("ab\ncd", "gUU", "AB\ncd", 0, 0),
+        row("ab\ncd", "gUj", "AB\nCD", 0, 0),
+        row("aB", "g~~", "Ab", 0, 0),
+    ]
+    check_rows(@rows)
+    0
+
+[[test]]
+fn test_f_F_t_T_semicolon_comma() -> i32
+    let rows: []Row = [
+        row("a,b,c", "f,", "a,b,c", 0, 1),
+        row("a,b,c", "2f,", "a,b,c", 0, 3),
+        row("a,b,c", "f,;", "a,b,c", 0, 3),
+        row("a,b,c", "$F,", "a,b,c", 0, 3),
+        row("a,b,c", "$F,;", "a,b,c", 0, 1),
+        row("a,b,c", "f,;,", "a,b,c", 0, 1),
+        row("ab,c", "t,", "ab,c", 0, 1),
+        row("a,bc", "$T,", "a,bc", 0, 2),
+        row("a,b,c", "t,;", "a,b,c", 0, 2),                # ; after t doesn't stick before the same
+        row("abc", "lfz", "abc", 0, 1),                    # not found: stays
+        row("abc", ";", "abc", 0, 0),                      # nothing to repeat
+        row("a,b,c", "df,", "b,c", 0, 0),
+        row("ab,c", "dt,", ",c", 0, 0),
+        row("a,bc", "$dF,", "ac", 0, 1),
+        row("a,bc", "$dT,", "a,c", 0, 2),
+        row("a,b,c", "d2f,", "c", 0, 0),
+        row("a,b,c,d", "df,.", "c,d", 0, 0),
+        row("a,b,c", "c2t,x<esc>", "x,c", 0, 0),
+        row("a\tb", "f<tab>", "a\tb", 0, 1),
+    ]
+    check_rows(@rows)
+    0
+
+[[test]]
+fn test_word_line_and_paragraph_motions() -> i32
+    let rows: []Row = [
+        row("a.b c.d", "W", "a.b c.d", 0, 4),
+        row("a.b c.d", "$B", "a.b c.d", 0, 4),
+        row("a.b c.d", "$BB", "a.b c.d", 0, 0),
+        row("a.b c.d", "E", "a.b c.d", 0, 2),
+        row("a.b c.d", "EE", "a.b c.d", 0, 6),
+        row("a.b c.d", "$gE", "a.b c.d", 0, 2),
+        row("ab cd", "$ge", "ab cd", 0, 1),
+        row("a.b", "$ge", "a.b", 0, 1),
+        row("ab\ncd", "jge", "ab\ncd", 0, 1),
+        row("a.b c", "dW", "c", 0, 0),
+        row("a.b c", "cWx<esc>", "x c", 0, 0),
+        row("a.b c", "dE", " c", 0, 0),
+        row("ab cd", "$dge", "a", 0, 0),                    # inclusive at both ends
+        row("  ab", "$^", "  ab", 0, 2),
+        row("  ab", "^", "  ab", 0, 2),
+        row("  ab\n  cd", "2_", "  ab\n  cd", 1, 2),
+        row("ab\ncd", "d_", "cd", 0, 0),
+        row("a\n  b", "+", "a\n  b", 1, 2),
+        row("a\n  b", "<cr>", "a\n  b", 1, 2),
+        row("  a\nb", "j-", "  a\nb", 0, 2),
+        row("a\nb", "-", "a\nb", 0, 0),
+        row("a\nb\n\nc\nd", "}", "a\nb\n\nc\nd", 2, 0),
+        row("a\n\nc\ndd", "}}", "a\n\nc\ndd", 3, 1),
+        row("a\n\nb\nc", "G{", "a\n\nb\nc", 1, 0),
+        row("a\n\nb", "G{{", "a\n\nb", 0, 0),
+        row("a\nb\n\nc\n\nd", "2}", "a\nb\n\nc\n\nd", 4, 0),
+        row("a\nb\n\nc", "d}", "\nc", 0, 0),
+        row("a\nb\n\nc", "jd{", "b\n\nc", 0, 0),
+        row("a\nb\nc", "GH", "a\nb\nc", 0, 0),
+        row("a\nb\nc", "L", "a\nb\nc", 2, 0),
+        row("a\nb\nc", "M", "a\nb\nc", 1, 0),
+        row("a\nb\nc", "2H", "a\nb\nc", 1, 0),
+        row("a\nb\nc", "2L", "a\nb\nc", 1, 0),
+        row("a\nb\nc", "dL", "", 0, 0),
+        row("ab", "<end>", "ab", 0, 1),
+        row("ab", "$<home>", "ab", 0, 0),
+        row("abc", "<del>", "bc", 0, 0),
+    ]
+    check_rows(@rows)
+    0
+
+[[test]]
+fn test_text_objects() -> i32
+    let rows: []Row = [
+        row("foo bar baz", "wdiw", "foo  baz", 0, 4),
+        row("foo bar baz", "wdaw", "foo baz", 0, 4),
+        row("foo bar", "wdaw", "foo", 0, 2),               # the last word: the blank before it
+        row("foo  bar", "llldiw", "foobar", 0, 3),          # on blanks: the blanks
+        row("a b c d", "d2aw", "c d", 0, 0),
+        row("a.b c", "diW", " c", 0, 0),
+        row("a.b c", "daW", "c", 0, 0),
+        row("x(a, b)y", "fadi(", "x()y", 0, 2),
+        row("x(a, b)y", "fada(", "xy", 0, 1),
+        row("x(a, b)y", "f(di)", "x()y", 0, 2),            # on the bracket itself
+        row("x(a)y", "di(", "x()y", 0, 2),                 # not inside: the next pair on the line
+        row("f(a(b)c)", "fbdib", "f(a()c)", 0, 4),
+        row("f(a(b)c)", "fbd2ib", "f()", 0, 2),
+        row("a[1]", "f1ci[x<esc>", "a[x]", 0, 2),
+        row("{\n  a\n}", "jdi{", "{\n}", 1, 0),             # its lines whole
+        row("{\n  a\n}", "jdaB", "", 0, 0),
+        row("<a>", "ldi<lt>", "<>", 0, 1),
+        row("a \"b c\" d", "fbdi\"", "a \"\" d", 0, 3),
+        row("a \"b c\" d", "fbda\"", "a d", 0, 2),
+        row("x = \"hi\"", "di\"", "x = \"\"", 0, 5),        # before the quotes: the next pair
+        row("say 'hi'", "fhci'yo<esc>", "say 'yo'", 0, 6),
+        row("a `b` c", "fbda`", "a c", 0, 2),
+        row("a\n\nb\nc\n\nd", "jjdip", "a\n\n\nd", 2, 0),
+        row("a\n\nb\nc\n\nd", "jjdap", "a\n\nd", 2, 0),
+        row("foo bar", "wviwd", "foo ", 0, 3),
+        row("x(a b)", "fava(d", "x", 0, 0),
+        row("x(a b)", "favi(y", "x(a b)", 0, 2),
+        row("a b c", "wdiw.", "ac", 0, 1),                  # . on the blanks left: them
+    ]
+    check_rows(@rows)
+    0
+
+[[test]]
+fn test_visual_linewise_case_and_join_keys() -> i32
+    let rows: []Row = [
+        row("ab\ncd\nef", "vjD", "ef", 0, 0),
+        row("ab\ncd\nef", "lvjX", "ef", 0, 0),
+        row("ab\ncd\nef", "vjCx<esc>", "x\nef", 0, 0),
+        row("ab\ncd", "lvSx<esc>", "x\ncd", 0, 0),
+        row("abc\ndef", "l<C-v>jD", "a\nd", 0, 0),          # a block's D: to each line's end
+        row("abc\ndef", "l<C-v>jCx<esc>", "ax\ndx", 0, 1),
+        row("abc", "vl~", "ABc", 0, 0),
+        row("ABC", "vlu", "abC", 0, 0),
+        row("abc", "vlU", "ABc", 0, 0),
+        row("ab\ncd", "Vjg~", "AB\nCD", 0, 0),
+        row("abc\ndef", "l<C-v>jlU", "aBC\ndEF", 0, 1),
+        row("a\nb\nc", "VjJ", "a b\nc", 0, 1),
+        row("a\nb\nc", "vJ", "a b\nc", 0, 1),              # one line: it and the next
+        row("a\nb\nc", "VjjgJ", "abc", 0, 2),
+    ]
+    check_rows(@rows)
+    let ed = run("ab\ncd", "lvY")
+    assert reg_is(@ed, "ab\n", true) and at(@ed, 0, 0) and ed.mode == Mode.Normal
+    0
+
+# A 100-line text, "0\n1\n...99\n", in a 24-row editor: 22 text rows.
+fn hundred_lines() -> Editor
+    var text = string_new()
+    for i in 0..100
+        text.push_i64(i)
+        text.push('\n')
+    var ed = open_text(text.as_view())
+    ed.resize(Size { rows: 24, cols: 80 })
+    ed
+
+[[test]]
+fn test_z_scrolls_and_H_M_L() -> i32
+    var ed = hundred_lines()
+    var d = disk_new()
+    feed(@&ed, @&d, "50Gzt")
+    assert ed.top == 49 and ed.cursor.line == 49
+    feed(@&ed, @&d, "zb")
+    assert ed.top == 28 and ed.cursor.line == 49
+    feed(@&ed, @&d, "zz")
+    assert ed.top == 39 and ed.cursor.line == 49
+    feed(@&ed, @&d, "H")
+    assert ed.cursor.line == 39
+    feed(@&ed, @&d, "L")
+    assert ed.cursor.line == 60
+    feed(@&ed, @&d, "M")
+    assert ed.cursor.line == 49
+    feed(@&ed, @&d, "3H")
+    assert ed.cursor.line == 41
+    feed(@&ed, @&d, "3L")
+    assert ed.cursor.line == 58
+    feed(@&ed, @&d, "gg")
+    feed(@&ed, @&d, "zz")
+    assert ed.top == 0                     # never above the first line
+    var e2 = open_text("a\n  b\nc")
+    e2.resize(Size { rows: 24, cols: 80 })
+    feed(@&e2, @&d, "jlz<cr>")
+    assert e2.top == 1 and at(@e2, 1, 2)
+    feed(@&e2, @&d, "0z.")
+    assert at(@e2, 1, 2)
+    feed(@&e2, @&d, "0z-")
+    assert at(@e2, 1, 2)
+    0
+
+[[test]]
+fn test_ctrl_d_u_e_y_scroll() -> i32
+    var ed = hundred_lines()
+    var d = disk_new()
+    feed(@&ed, @&d, "<C-d>")
+    assert ed.top == 11 and ed.cursor.line == 11
+    feed(@&ed, @&d, "<C-d><C-u>")
+    assert ed.top == 11 and ed.cursor.line == 11
+    feed(@&ed, @&d, "<C-u>")
+    assert ed.top == 0 and ed.cursor.line == 0
+    feed(@&ed, @&d, "<C-u>")
+    assert ed.top == 0 and ed.cursor.line == 0      # nothing above: stays
+    feed(@&ed, @&d, "<C-e>")
+    assert ed.top == 1 and ed.cursor.line == 1      # the cursor kept in the window
+    feed(@&ed, @&d, "5j<C-e>")
+    assert ed.top == 2 and ed.cursor.line == 6
+    feed(@&ed, @&d, "<C-y><C-y>")
+    assert ed.top == 0 and ed.cursor.line == 6
+    feed(@&ed, @&d, "<C-y>")
+    assert ed.top == 0
+    feed(@&ed, @&d, "G<C-d>")
+    assert ed.cursor.line == 99
+    feed(@&ed, @&d, "gg5<C-d>")
+    assert ed.top == 5 and ed.cursor.line == 5      # a count: that many lines
+    var short = open_text("a\nb\nc")
+    short.resize(Size { rows: 24, cols: 80 })
+    feed(@&short, @&d, "<C-d>")
+    assert short.top == 0 and short.cursor.line == 2    # no scroll: the cursor to the end
+    0
+
+[[test]]
+fn test_ZZ_writes_a_changed_buffer_and_ZQ_drops_it() -> i32
+    var d = disk_with("f.txt", "abc")
+    var ed = open_text("abc")
+    feed(@&ed, @&d, "ZZ")
+    assert ed.quit and d.saves == 0                 # nothing changed: no write
+    var e2 = open_text("abc")
+    feed(@&e2, @&d, "xZZ")
+    assert e2.quit and saved(@d, "bc")
+    var e3 = open_text("abc")
+    var d3 = disk_with("f.txt", "abc")
+    feed(@&e3, @&d3, "xZQ")
+    assert e3.quit and d3.saves == 0
+    0
+
+# `bytes` as a terminal sends them, read the way the Linux and Harland
+# front ends read their tty (ritzlib.termsession's KeyDecoder).
+fn feed_bytes(ed: @&Editor, d: @&Disk, bytes: StrView)
+    var dec = key_decoder()
+    for b in bytes
+        match dec.feed(b)
+            Some(k) => handle_key<Disk>(ed, d, k)
+            None => pass
+        match dec.take_held()
+            Some(k) => handle_key<Disk>(ed, d, k)
+            None => pass
+
+[[test]]
+fn test_insert_mode_moves_arrive_as_a_terminal_sends_them() -> i32
+    # CSI and SS3 (application cursor keys) arrows, Home and End; vt220
+    # Home, End, Delete and the pages; and an xterm Ctrl-arrow, which
+    # arrives as the arrow.
+    let forms: []StrView = ["\e[D", "\eOD", "\e[1;5D"]
+    for i in 0..3
+        var ed = open_text("abc")
+        var d = disk_new()
+        feed(@&ed, @&d, "A")
+        feed_bytes(@&ed, @&d, forms[i])
+        feed(@&ed, @&d, "x<esc>")
+        assert holds(@ed, "abxc")
+    let homes: []StrView = ["\e[H", "\eOH", "\e[1~", "\e[7~"]
+    for i in 0..4
+        var ed = open_text("abc")
+        var d = disk_new()
+        feed(@&ed, @&d, "A")
+        feed_bytes(@&ed, @&d, homes[i])
+        feed(@&ed, @&d, "x<esc>")
+        assert holds(@ed, "xabc")
+    let ends: []StrView = ["\e[F", "\eOF", "\e[4~", "\e[8~"]
+    for i in 0..4
+        var ed = open_text("abc")
+        var d = disk_new()
+        feed(@&ed, @&d, "i")
+        feed_bytes(@&ed, @&d, ends[i])
+        feed(@&ed, @&d, "x<esc>")
+        assert holds(@ed, "abcx")
+    var e2 = open_text("abc\ndef")
+    var d2 = disk_new()
+    feed(@&e2, @&d2, "i")
+    feed_bytes(@&e2, @&d2, "\e[3~\eOB\e[B\e[A\e[C")
+    feed(@&e2, @&d2, "x<esc>")
+    assert holds(@e2, "bxc\ndef")
+    var e3 = hundred_lines()
+    var d3 = disk_new()
+    feed(@&e3, @&d3, "i")
+    feed_bytes(@&e3, @&d3, "\e[6~")
+    assert e3.cursor.line == 20 and e3.mode == Mode.Insert
+    feed_bytes(@&e3, @&d3, "\e[5~")
+    assert e3.cursor.line == 0
     0

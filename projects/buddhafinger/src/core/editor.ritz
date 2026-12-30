@@ -8,10 +8,17 @@
 # release" table, then counts, operators, Visual mode, buffers and windows
 # from "Everyday code editing" (Vim behaviour throughout):
 #
-#   Motion        h j k l, arrows, w b e, 0 $, gg G, gj gk, Ctrl-F Ctrl-B,
-#                 PageUp PageDown
-#   Insert        i a o O, Escape, Backspace, Enter, Tab
-#   Operators     d c y with any motion, dd cc yy; x D C Y; p P
+#   Motion        h j k l, arrows, w b e ge, W B E gE, 0 ^ $ _ + -, Home
+#                 End, f F t T ; ,, { }, H M L, gg G, gj gk, Ctrl-F
+#                 Ctrl-B, PageUp PageDown, Ctrl-D Ctrl-U, Ctrl-E Ctrl-Y,
+#                 zt zz zb (z<CR> z. z-)
+#   Insert        i a I A gI gi o O, Escape, Backspace (Ctrl-H), Delete,
+#                 Enter, Tab, Ctrl-W, Ctrl-U; the arrows, Home End and the
+#                 pages move, which ends the undo step and the change `.`
+#                 repeats (Vim's start_arrow; R sessions too)
+#   Operators     d c y g~ gu gU with any motion or text object
+#                 (core/textobj.ritz), dd cc yy g~~ guu gUU; x X s S D C Y;
+#                 p P; r ~ J gJ; ZZ ZQ
 #   Registers     "x before an operator, a put or a Visual command, with
 #                 counts (core/registers.ritz has which goes where);
 #                 :reg[isters] / :di[splay] [names]; Ctrl-R {reg} in
@@ -20,8 +27,10 @@
 #                 operator (2d3w: six words); {count}G and {count}gg name a line
 #   Visual        v V Ctrl-V (switch shape, or leave), Escape; every motion
 #                 with counts moves the cursor end, o O swap the ends; d x c
-#                 s y, r{char} and p P on the selection; gv reselects the
-#                 last one; in a block $, O, and I A on every line
+#                 s y ~ u U, r{char}, J and p P on the selection; D X Y C
+#                 S R on its lines; text objects select; gv reselects the
+#                 last one; in a block $, O, I A on every line and D C to
+#                 each line's end
 #   Repeat        . (with a count, replacing the change's)
 #   Macros        q{reg} ... q records, @{reg} plays (with a count), @@
 #                 the last played, @: the last command line
@@ -97,22 +106,7 @@
 # quickfix entry, or Escape closes it. Enter on a file in the tree opens it
 # as `:e` would.
 #
-# Workspace search. `:vimgrep` and `:grep` search the
-# FileStore's list of the workspace (at most MAX_PICKER_FILES files, only
-# those a glob names when globs are given: ritzlib.glob, `**/*.ritz`) for a
-# pattern, Vim's regular expressions as `/` takes them: a file with a
-# buffer as the buffer holds it, pending edits and all, any other as
-# loaded, skipped when a NUL in its first BINARY_PROBE bytes says it is
-# binary. The matches replace core/quickfix.ritz's list, the pattern
-# becomes the last search's, and unless the `j` flag says not to, the
-# cursor goes to the first. `:cn` `:cp` `:cc` `:cfirst` `:clast` go
-# through the list, showing each entry's file as `:e` would (the buffer
-# left stays, pending edits and all) and `(k of n): text` on the message
-# line; after_key moves the entries of each buffer edited through its
-# change notes, so they stay on the text that matched. `:copen` shows the
-# list in the picker, the current entry selected, and Enter goes to the one
-# picked. `:cclose` closes it, which is nothing to do: the picker closes
-# on Enter or Escape, before a command line can be typed.
+# Workspace search, :e, :w and the journal: core/workspace.ritz.
 #
 # Substitution. `:s` runs core/substitute.ritz's Substitution
 # over its range (core/commands.ritz parses it; '< and '> are the lines of
@@ -198,11 +192,13 @@ import ritzlib.intern { Interner }
 import ritzlib.utf8 { utf8_unit_at }
 
 import core.brackets { bracket_from, find_match }
+import core.case { Case, recased }
 import core.buffer { Buffer, Change, Pos, Term, buffer_new, buffer_from_bytes, pos, pos_before, term_text }
 import core.complete { Menu, Toward, completion_rest, menu_new }
 import core.commands { Address, Base, Command, Range, parse_command }
 import core.debug { DebugAsk, DebugCommand, Debugger, Location, StopAt, debugger_new }
 import core.files { FileStore, JournalError, LoadError, PathList, SaveError }
+import core.pane_keys { picker_key, tree_key }
 import core.picker { Picker, PickerKind, picker_new }
 import core.quickfix { GrepArgs, MSG_QF_BAD_ARGS, MSG_QF_EMPTY, MSG_QF_NO_MORE, QfError, Quickfix, glob_word, parse_grep, parse_vimgrep, quickfix_new, word_count }
 import core.indent { MAX_INDENT, indent_len, indent_text, indent_width, text_width }
@@ -210,7 +206,10 @@ import core.keycodes { register_bytes, keys_of }
 import core.mappings { Keymaps, MapMode, MapModes, Next, Typeahead, MSG_NO_MAPPING, MSG_RECURSIVE, keymaps_new, map_modes, parse_keys, parse_map_arg, typeahead_new }
 import core.layout { Dir, Layout, Rect, Split, Tiling, layout_new, rect }
 import core.modes { Mode }
-import core.normal { Action, Keymap, Motion, NormalCommand, NormalKeys, Operator, Shape, Step, WindowCommand, normal_keys_new }
+import core.actions {
+    Action, Find, Motion, NormalCommand, Operator, ScrollTo, Shape, TextObject, WindowCommand
+}
+import core.normal { Keymap, NormalKeys, Step, normal_keys_new }
 import core.options { Options, options_new }
 import core.registers { ClipChord, REGISTER_ORDER, RegKind, Register, Registers, is_clipboard, is_writable, register_of, registers_new }
 import core.substitute { MSG_INVALID_RANGE, MSG_MARK_NOT_SET, MSG_NO_PREVIOUS_RE, SubSpec, Substitution, expand_tilde, parse_substitute, substitution_new, substitution_over }
@@ -221,7 +220,16 @@ import core.screen {
 }
 import core.theme { Theme, theme_by_name, theme_dark }
 import core.replace { Strokes, strokes_new }
+import core.motions {
+    CharClass, class_at, class_of, find_col, paragraph_line, rubout_col, step_back, word_end,
+    word_end_back, word_forward, words_back
+}
+import core.textobj { ObjectRange, object_range }
 import core.tree { Tree, tree_new }
+import core.workspace {
+    MissingFile, edit, go_entry, grep, open_path, quickfix_move, split_edit, swap_prompt_key, write,
+    write_named
+}
 import core.utf8 { utf8_encode, utf8_next, utf8_prev }
 import syntax.blocks { opens_block }
 import syntax.langs { lang_for }
@@ -368,9 +376,13 @@ struct Listed
     path: String            # the file name; empty for a new buffer
     cursor: Pos             # where the cursor was when a window last left it
     last_selection: Option<Selected>    # the last Visual selection in it, for gv
+    stopped: Option<Pos>    # where Insert mode last stopped in it, for gi
 
 fn listed(number: i64, buf: Buffer, path: String) -> Listed
-    Listed { number: number, buf: buf, path: path, cursor: pos(0, 0), last_selection: None }
+    Listed {
+        number: number, buf: buf, path: path, cursor: pos(0, 0),
+        last_selection: None, stopped: None,
+    }
 
 # A window onto a buffer. While it is current, its cursor, want and top are
 # the Editor's fields and these copies are stale (see park/enter).
@@ -425,6 +437,9 @@ pub struct Editor
     typed: Vec<Key>         # and its keys, for `.` (Ctrl-R's text as keys)
     insert_times: i64       # the count before i a o O: how often it types
     insert_opens: bool      # o O: each time on a new line
+    insert_from: Pos        # where typing began or the cursor moved to: Ctrl-W, Ctrl-U stop once
+    insert_moved: bool      # the cursor moved this session: what is typed next is a new change
+    insert_upright: bool    # the last Insert-mode key was Up or Down: `want` is the column to keep
     spread: Option<Spread>  # a block's I A c: the text onto spread_lines at Escape
     spread_lines: Vec<i64>
     block_eol: bool         # Visual Block: `$` took it to each line's end
@@ -433,6 +448,8 @@ pub struct Editor
     dot: Option<Dot>        # the last change, for `.`
     dot_keys: Vec<Key>
     dot_pattern: Vec<u8>
+    last_find: Option<Find> # the last f F t T, for ; and ,
+    scroll: i64             # Ctrl-D Ctrl-U's lines: the last count (Vim's 'scroll'); 0: half
     recorder: Option<u8>    # the register q records into
     recorded: Vec<u8>       # the keys recorded so far (core/keycodes.ritz)
     typing: bool            # the key running was typed, not played
@@ -507,6 +524,9 @@ fn editor_with(path: String, buf: Buffer) -> Editor
         typed: vec_new<Key>(),
         insert_times: 1,
         insert_opens: false,
+        insert_from: pos(0, 0),
+        insert_moved: false,
+        insert_upright: false,
         spread: None,
         spread_lines: vec_new<i64>(),
         block_eol: false,
@@ -515,6 +535,8 @@ fn editor_with(path: String, buf: Buffer) -> Editor
         dot: None,
         dot_keys: vec_new<Key>(),
         dot_pattern: vec_new<u8>(),
+        last_find: None,
+        scroll: 0,
         recorder: None,
         recorded: vec_new<u8>(),
         typing: false,
@@ -556,21 +578,6 @@ fn editor_with(path: String, buf: Buffer) -> Editor
 # Characters and columns
 # ============================================================================
 
-enum CharClass
-    Blank       # a space, a tab, or the end of a line
-    Word        # letters, digits, `_` and anything non-ASCII
-    Punct       # other ASCII
-
-fn class_of(s: [u8], col: i64) -> CharClass
-    if col >= s.len
-        return CharClass.Blank
-    let c = s[col]
-    if c == ' ' or c == '\t'
-        return CharClass.Blank
-    if (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c >= 0x80
-        return CharClass.Word
-    CharClass.Punct
-
 # How an operator reaches a motion's target (Vim's exclusive, inclusive
 # and linewise motions).
 enum Reach
@@ -587,11 +594,6 @@ struct Target
 struct Hit
     at: Pos
     wrapped: bool
-
-# One step of w: keep going from a position, or end there.
-enum Stride
-    On(Pos)
-    Done(Pos)
 
 # The start of the code point holding byte `col`, kept on the last one: the
 # Normal-mode column for `col`. 0 on an empty line.
@@ -651,6 +653,21 @@ fn has_break(text: [u8]) -> bool
             return true
     false
 
+# A motion's target, reached exclusive (w b h 0) or inclusive (e $ f).
+fn exclusive(at: Pos) -> Option<Target>
+    Some(Target { at: at, reach: Reach.Exclusive })
+
+fn inclusive(at: Pos) -> Option<Target>
+    Some(Target { at: at, reach: Reach.Inclusive })
+
+# How case operator `op` (g~ gu gU) changes the case.
+fn case_of(op: Operator) -> Case
+    match op
+        Operator.Lower => Case.Lower
+        Operator.Upper => Case.Upper
+        Operator.ToggleCase => Case.Toggle
+        _ => unreachable("only g~ gu gU change case")
+
 # The Visual mode selecting `shape`.
 fn mode_of(shape: Shape) -> Mode
     match shape
@@ -659,7 +676,7 @@ fn mode_of(shape: Shape) -> Mode
         Shape.Block => Mode.VisualBlock
 
 # The Key as an ASCII byte, or 0 for any other key.
-fn ascii_of(key: Key) -> u8
+pub fn ascii_of(key: Key) -> u8
     match key
         Key.Char(c) => if c < 0x80 then c as u8 else 0
         _ => 0
@@ -770,130 +787,14 @@ impl Editor
         let line = self.clamp_line(l)
         self.place(pos(line, first_non_blank(self.buf().line(line))))
 
-    # One code point on within the shown text, crossing line ends: the end
-    # of a line is a position of its own. None at the end of the last line.
-    fn step(self: @Editor, p: Pos) -> Option<Pos>
-        let s = self.buf().line(p.line)
-        if p.col < s.len
-            return Some(pos(p.line, utf8_next(s, p.col)))
-        if p.line < self.last()
-            return Some(pos(p.line + 1, 0))
-        None
-
-    # One code point back, onto the end of the line above from a line start.
+    # One code point back from p, across line ends (onto the end of the
+    # line above).
     fn back(self: @Editor, p: Pos) -> Option<Pos>
-        if p.col > 0
-            return Some(pos(p.line, utf8_prev(self.buf().line(p.line), p.col)))
-        if p.line > 0
-            return Some(pos(p.line - 1, self.buf().line_len(p.line - 1)))
-        None
-
-    fn class_at(self: @Editor, p: Pos) -> CharClass
-        class_of(self.buf().line(p.line), p.col)
+        step_back<Editor>(self, p)
 
     # ------------------------------------------------------------------
     # Motions: where each takes the cursor, without moving it
     # ------------------------------------------------------------------
-
-    # True when the step from p to n left p's line or landed on its end.
-    fn breaks(self: @Editor, p: Pos, n: Pos) -> bool
-        n.line != p.line or n.col >= self.buf().line_len(n.line)
-
-    # One step of w from p. With `stop_at_eol`, a step that leaves the line
-    # or lands on its end ends the motion there.
-    fn w_step(self: @Editor, p: Pos, stop_at_eol: bool) -> Stride
-        match self.step(p)
-            Some(n) => if stop_at_eol and self.breaks(p, n) then Stride.Done(n) else Stride.On(n)
-            None => Stride.Done(p)
-
-    # w, `count` times (Vim's fwd_word). With `eol` (an operator waits for
-    # the motion) the last word stops at its line's end rather than crossing
-    # to the next line's first word: `dw` on a line's last word keeps the
-    # line break. An empty line is a word; past the last word, the end of
-    # the text.
-    fn word_forward_from(self: @Editor, from: Pos, count: i64, eol: bool) -> Pos
-        var p = from
-        for k in 0..count
-            let stop_at_eol = eol and k == count - 1
-            let cls = self.class_at(p)
-            # Off the code point under the cursor: on the last line, the
-            # line's end is as far as w goes.
-            match self.w_step(p, stop_at_eol or p.line >= self.last())
-                Stride.On(n) => p = n
-                Stride.Done(n) => return n
-            # To the end of its word, then over blanks to the next word.
-            if cls != CharClass.Blank
-                while self.class_at(p) == cls
-                    match self.w_step(p, stop_at_eol)
-                        Stride.On(n) => p = n
-                        Stride.Done(n) => return n
-            while self.class_at(p) == CharClass.Blank
-                if p.col == 0 and self.buf().line_len(p.line) == 0
-                    break
-                match self.w_step(p, stop_at_eol)
-                    Stride.On(n) => p = n
-                    Stride.Done(n) => return n
-        p
-
-    # b, once: the start of this word, or of the one before. An empty line
-    # is a word.
-    fn word_backward_from(self: @Editor, from: Pos) -> Pos
-        var p: Pos = match self.back(from)
-            Some(n) => n
-            None => return from
-        while self.class_at(p) == CharClass.Blank
-            if p.line != from.line and self.buf().line_len(p.line) == 0
-                break
-            match self.back(p)
-                Some(n) => p = n
-                None => break
-        let cls = self.class_at(p)
-        if cls != CharClass.Blank
-            while p.col > 0
-                let q = pos(p.line, utf8_prev(self.buf().line(p.line), p.col))
-                if self.class_at(q) != cls
-                    break
-                p = q
-        p
-
-    # Past the run of `cls` code points at p. A word or punctuation run
-    # ends on its own line, at the latest at the line's end.
-    fn skip_class(self: @Editor, from: Pos, cls: CharClass) -> Pos
-        var p = from
-        while self.class_at(p) == cls
-            match self.step(p)
-                Some(n) => p = n
-                None => return p
-        p
-
-    # e, `count` times (Vim's end_word): the end of this word, or of the
-    # next; empty lines don't stop it. With `change` (cw on a word, which
-    # changes to the word's end): a cursor on a word's last code point is at
-    # its end already, and an empty line ends it. Past the last word, the
-    # end of the text.
-    fn word_end_from(self: @Editor, from: Pos, count: i64, change: bool) -> Pos
-        var p = from
-        for k in 0..count
-            let cls = self.class_at(p)
-            match self.step(p)
-                Some(n) => p = n
-                None => return p
-            if cls != CharClass.Blank and self.class_at(p) == cls
-                p = self.skip_class(p, cls)
-            else if cls == CharClass.Blank or not (change and k == 0)
-                var empty_line = false
-                while self.class_at(p) == CharClass.Blank and not empty_line
-                    if change and p.col == 0 and self.buf().line_len(p.line) == 0
-                        empty_line = true
-                    else
-                        match self.step(p)
-                            Some(n) => p = n
-                            None => return p
-                if empty_line
-                    continue
-                p = self.skip_class(p, self.class_at(p))
-            p = self.back(p).unwrap_or(p)
-        p
 
     # Line l (clamped) at the column `want` names: where j and k go.
     fn vertical(self: @Editor, l: i64) -> Pos
@@ -1043,19 +944,42 @@ impl Editor
                 if c.line == 0 then None else Some(Target { at: self.vertical(c.line - n), reach: Reach.Linewise })
             Motion.Down =>
                 if c.line >= self.last() then None else Some(Target { at: self.vertical(c.line + n), reach: Reach.Linewise })
-            Motion.WordForward => Some(Target { at: self.word_forward_from(c, n, op), reach: Reach.Exclusive })
-            Motion.WordBackward =>
-                var p = c
-                var k: i64 = 0
-                while k < n
-                    let q = self.word_backward_from(p)
-                    if not pos_before(q, p)
-                        break
-                    p = q
-                    k += 1
-                Some(Target { at: p, reach: Reach.Exclusive })
-            Motion.WordEnd => Some(Target { at: self.word_end_from(c, n, false), reach: Reach.Inclusive })
+            Motion.WordForward => exclusive(word_forward<Editor>(self, c, n, op, false))
+            Motion.WordBackward => exclusive(words_back<Editor>(self, c, n, false))
+            Motion.WordEnd => inclusive(word_end<Editor>(self, c, n, false, false))
+            Motion.WordEndBack => inclusive(word_end_back<Editor>(self, c, n, false))
+            Motion.BigWordForward => exclusive(word_forward<Editor>(self, c, n, op, true))
+            Motion.BigWordBackward => exclusive(words_back<Editor>(self, c, n, true))
+            Motion.BigWordEnd => inclusive(word_end<Editor>(self, c, n, false, true))
+            Motion.BigWordEndBack => inclusive(word_end_back<Editor>(self, c, n, true))
             Motion.LineStart => Some(Target { at: pos(c.line, 0), reach: Reach.Exclusive })
+            Motion.FirstNonBlank => exclusive(pos(c.line, first_non_blank(s)))
+            Motion.NonBlankDown =>
+                let l = c.line + n - 1
+                if l > self.last() then None else Some(self.line_target(l))
+            Motion.NextLineStart =>
+                if c.line >= self.last() then None else Some(self.line_target(c.line + n))
+            Motion.PrevLineStart =>
+                if c.line == 0 then None else Some(self.line_target(c.line - n))
+            Motion.ParagraphForward => self.paragraph_target(n, true)
+            Motion.ParagraphBackward => self.paragraph_target(n, false)
+            Motion.WindowTop =>
+                Some(self.line_target(int_min(self.top + n - 1, self.window_bottom())))
+            Motion.WindowMiddle =>
+                let rows = self.window_bottom() - self.top + 1
+                Some(self.line_target(self.top + (rows + 1) / 2 - 1))
+            Motion.WindowBottom =>
+                Some(self.line_target(int_max(self.window_bottom() - n + 1, self.top)))
+            Motion.Find(f) =>
+                self.last_find = Some(f)
+                self.find_target(f, n, false)
+            Motion.FindAgain(reverse) =>
+                match self.last_find
+                    Some(f) =>
+                        let way = Find { ch: f.ch, forward: f.forward != reverse, till: f.till }
+                        self.find_target(way, n, true)
+                    None => None
+            Motion.Object(_) => unreachable("a text object is a range: operate and move_by take it")
             Motion.LineEnd =>
                 let l = c.line + n - 1
                 if l > self.last() then None else Some(Target { at: pos(l, self.buf().line_len(l)), reach: Reach.Inclusive })
@@ -1081,6 +1005,26 @@ impl Editor
                     let l = c.line + n - 1
                     if l > self.last() then None else Some(Target { at: pos(l, self.buf().line_len(l)), reach: Reach.Inclusive })
 
+    # The last line in the window: its top line's page, or the last line.
+    fn window_bottom(self: @Editor) -> i64
+        int_min(self.top + self.page() - 1, self.last())
+
+    # } or { (motions.paragraph_line): on the text's last line, its last
+    # code point, reached inclusive.
+    fn paragraph_target(self: @Editor, n: i64, forward: bool) -> Option<Target>
+        let l = paragraph_line<Editor>(self, self.cursor.line, n, forward)?
+        let s = self.buf().line(l)
+        if forward and l == self.last() and s.len > 0
+            return Some(Target { at: pos(l, utf8_prev(s, s.len)), reach: Reach.Inclusive })
+        Some(Target { at: pos(l, 0), reach: Reach.Exclusive })
+
+    # f F t T (motions.find_col): forward reached inclusive, backward
+    # exclusive.
+    fn find_target(self: @Editor, f: Find, n: i64, again: bool) -> Option<Target>
+        let col = find_col(self.buf().line(self.cursor.line), self.cursor.col, f, n, again)?
+        let reach = if f.forward then Reach.Inclusive else Reach.Exclusive
+        Some(Target { at: pos(self.cursor.line, col), reach: reach })
+
     # Line l (clamped), at its first non-blank, reached linewise.
     fn line_target(self: @Editor, l: i64) -> Target
         let line = self.clamp_line(l)
@@ -1093,19 +1037,24 @@ impl Editor
     # go (k on the first line, h at a line's start, n finding nothing)
     # fails.
     fn move_by(self: @&Editor, m: Motion, count: i64)
+        match m
+            Motion.Object(obj) =>
+                self.select_object(obj, count)
+                return
+            _ => pass
         let t: Target = match self.target(m, count, false)
             Some(found) => found
             None =>
                 self.fail()
                 return
-        let sideways = m == Motion.Left or m == Motion.Right or m == Motion.WordForward or m == Motion.WordBackward or m == Motion.WordEnd
-        if sideways and t.at.line == self.cursor.line and t.at.col == self.cursor.col
+        if m.is_sideways() and t.at.line == self.cursor.line and t.at.col == self.cursor.col
             self.fail()
-        if m == Motion.Up or m == Motion.Down or m == Motion.ScreenDown or m == Motion.ScreenUp
+        if m.keeps_column()
             self.cursor = t.at
             return
-        self.block_eol = m == Motion.LineEnd and self.mode == Mode.VisualBlock
-        if m == Motion.LineEnd and self.selecting() and self.mode != Mode.VisualBlock
+        let line_end = m.eq(Motion.LineEnd)
+        self.block_eol = line_end and self.mode == Mode.VisualBlock
+        if line_end and self.selecting() and self.mode != Mode.VisualBlock
             self.cursor = t.at
             self.want = units_before(self.buf().line(t.at.line), t.at.col)
         else
@@ -1133,6 +1082,174 @@ impl Editor
         self.place_line(t + self.page() - 1)
 
     # ------------------------------------------------------------------
+    # The everyday Normal-mode commands: r ~ J, scrolling, text objects
+    # ------------------------------------------------------------------
+
+    # r: the `n` code points from the cursor become `ch`, the cursor on the
+    # last; a line break (r Enter) takes all their places once. Fails with
+    # fewer than `n` on the line.
+    fn replace_chars(self: @&Editor, ch: u32, n: i64)
+        let l = self.cursor.line
+        let s = self.buf().line(l)
+        var end = self.cursor.col
+        for k in 0..n
+            if end >= s.len
+                self.fail()
+                return
+            end = utf8_next(s, end)
+        let from = self.cursor
+        self.buf_mut().begin_group()
+        if ch == '\n' as u32
+            let at = self.buf_mut().delete(from, pos(l, end))
+            self.cursor = self.buf_mut().split_line(at)
+            self.buf_mut().end_group()
+            self.place(self.cursor)
+            return
+        let bytes = utf8_encode(ch)
+        self.replace_run(l, from.col, end, span_from_vec<u8>(@bytes))
+        self.buf_mut().end_group()
+        self.place(pos(l, from.col + (n - 1) * bytes.len()))
+
+    # ~: the case of `n` code points from the cursor toggled, the cursor
+    # past them (on the line's last). Fails on an empty line.
+    fn toggle_case(self: @&Editor, n: i64)
+        let l = self.cursor.line
+        let s = self.buf().line(l)
+        if s.len == 0
+            self.fail()
+            return
+        var end = self.cursor.col
+        var k: i64 = 0
+        while k < n and end < s.len
+            end = utf8_next(s, end)
+            k += 1
+        self.recase(self.cursor, pos(l, end), Case.Toggle)
+        self.place(pos(l, end))
+
+    # J (`spaces`) and gJ: `count` lines from the cursor's joined (at least
+    # two, at most to the last), or in Visual mode the selection's, in one
+    # undo step; the cursor where the last two met. Fails on the last line.
+    fn join_key(self: @&Editor, spaces: bool, count: i64)
+        var first = self.cursor.line
+        var n = if count > 2 then count else 2
+        if self.selecting()
+            let e = self.extent()
+            self.leave_visual()
+            first = e.from.line
+            n = int_max(e.to.line - e.from.line + 1, 2)
+        if first >= self.last()
+            self.fail()
+            return
+        n = int_min(n, self.last() - first + 1)
+        self.buf_mut().begin_group()
+        var met: i64 = 0
+        for k in 1..n
+            met = self.join_next(first, spaces)
+        self.buf_mut().end_group()
+        self.place(pos(first, met))
+
+    # Line l + 1 onto line l's end; with `spaces` its indent dropped and a
+    # space between, unless line l is empty or ends in a blank, or what
+    # comes is empty or starts with `)`. The column where they met.
+    fn join_next(self: @&Editor, l: i64, spaces: bool) -> i64
+        let len = self.buf().line_len(l)
+        let s = self.buf().line(l)
+        let next = self.buf().line(l + 1)
+        let lead = if spaces then indent_len(next) else 0
+        let rest = next.len - lead
+        let ends_blank = len > 0 and (s[len - 1] == ' ' or s[len - 1] == '\t')
+        let space = spaces and len > 0 and rest > 0 and next[lead] != ')' and not ends_blank
+        let at = self.buf_mut().delete(pos(l, len), pos(l + 1, lead))
+        if space
+            let end = self.buf_mut().insert(at, span_from_strview(" "))
+        len
+
+    # zt zz zb: the cursor's line (line `count` when one is typed) at the
+    # window's top, middle or bottom, as far as the first line allows; with
+    # `first` (z<CR> z. z-) the cursor to its first non-blank.
+    fn scroll_cursor_line(self: @&Editor, to: ScrollTo, first: bool, count: i64)
+        if count > 0
+            self.cursor = self.vertical(count - 1)
+        let l = self.cursor.line
+        let page = self.page()
+        let top = match to
+            ScrollTo.Top => l
+            ScrollTo.Middle => l - (page - 1) / 2
+            ScrollTo.Bottom => l - (page - 1)
+        self.top = int_max(top, 0)
+        if first
+            self.place_line(l)
+
+    # Ctrl-D (`down`) and Ctrl-U: the text and the cursor half a window (or
+    # the lines the last count typed before one said) down or up, the text
+    # no further than its last line at the window's bottom (the first at
+    # its top), the cursor on to its first non-blank. Fails on the last (the
+    # first) line.
+    fn half_page(self: @&Editor, down: bool, count: i64)
+        if count > 0
+            self.scroll = count
+        let n = if self.scroll > 0 then self.scroll else int_max(self.page() / 2, 1)
+        let l = self.cursor.line
+        if (down and l >= self.last()) or (not down and l == 0)
+            self.fail()
+            return
+        if down
+            let limit = int_max(self.last() - self.page() + 1, 0)
+            if self.top < limit
+                self.top = int_min(self.top + n, limit)
+            self.place_line(l + n)
+        else
+            self.top = int_max(self.top - n, 0)
+            self.place_line(l - n)
+
+    # Ctrl-E (`n` > 0) and Ctrl-Y: the window's text `n` lines up (down),
+    # its top no further than the last line or the first; the cursor kept
+    # in the window, on the column it aims for.
+    fn scroll_lines(self: @&Editor, n: i64)
+        self.top = int_max(int_min(self.top + n, self.last()), 0)
+        let l = self.cursor.line
+        if l < self.top
+            self.cursor = self.vertical(self.top)
+        else if l > self.window_bottom()
+            self.cursor = self.vertical(self.window_bottom())
+
+    # D X Y C S R in Visual mode: the operator on the selection's lines,
+    # whatever its shape.
+    fn operate_lines(self: @&Editor, op: Operator, reg: Option<u8>)
+        self.mode = Mode.VisualLine
+        self.operate_selection(op, reg)
+
+    # A text object in Visual mode: the selection becomes it, Visual Line
+    # for whole lines. Fails where there is none.
+    fn select_object(self: @&Editor, obj: TextObject, count: i64)
+        let r: ObjectRange = match object_range<Editor>(self, self.cursor, obj, count)
+            Some(found) => found
+            None =>
+                self.fail()
+                return
+        if r.lines
+            self.mode = Mode.VisualLine
+            self.anchor = pos(r.from.line, 0)
+            self.cursor = pos(r.to.line, 0)
+            return
+        if not pos_before(r.from, r.to)
+            self.fail()
+            return
+        self.mode = Mode.Visual
+        self.anchor = r.from
+        self.cursor = self.back(r.to).unwrap_or(r.from)
+        self.want = units_before(self.buf().line(self.cursor.line), self.cursor.col)
+
+    # Where gi starts Insert mode: where it last stopped in this buffer, on
+    # the text as it is now; the cursor when it never has.
+    fn insert_stop(self: @Editor) -> Pos
+        match self.bufs[self.at].stopped
+            Some(p) =>
+                let l = self.clamp_line(p.line)
+                pos(l, int_min(p.col, self.buf().line_len(l)))
+            None => self.cursor
+
+    # ------------------------------------------------------------------
     # Insert mode
     # ------------------------------------------------------------------
 
@@ -1151,6 +1268,9 @@ impl Editor
         self.typed.clear()
         self.insert_times = 1
         self.insert_opens = false
+        self.insert_from = at
+        self.insert_moved = false
+        self.insert_upright = false
         self.spread = None
 
     pub fn insert_key(self: @&Editor, key: Key)
@@ -1161,10 +1281,14 @@ impl Editor
                 Some(r) =>
                     if r.is_empty() and is_clipboard(name)
                         self.say_empty(name)
+                    self.resume_change(Action.Insert)
                     self.note_typed(r.view())
                     self.type_text(r.view())
                 None => pass
             return
+        if self.insert_move(key)
+            return
+        self.insert_upright = false
         match key
             Key.Escape => self.finish_insert()
             Key.Ctrl(c) =>
@@ -1173,11 +1297,19 @@ impl Editor
                 else if c == 'n'
                     if not self.answer_completion() and self.lexical()
                         self.ask = LangAsk.Completion
-            _ =>
-                self.typed.push(key)
-                self.insert_effect(key)
+                else if c == 'h'
+                    self.typed_key(Key.Backspace)
+                else if c == 'w' or c == 'u'
+                    self.typed_key(key)
+            _ => self.typed_key(key)
 
-    # What a key other than Escape and Ctrl-R does in Insert mode.
+    # A key that edits in Insert mode: kept for `.` and done.
+    fn typed_key(self: @&Editor, key: Key)
+        self.resume_change(Action.Insert)
+        self.typed.push(key)
+        self.insert_effect(key)
+
+    # What a key other than Escape, a move and Ctrl-R does in Insert mode.
     fn insert_effect(self: @&Editor, key: Key)
         match key
             Key.Backspace =>
@@ -1188,12 +1320,126 @@ impl Editor
                     self.cursor = self.buf_mut().join_lines(self.cursor.line - 1)
                 self.untype()
                 self.ai_line = None
+            Key.Delete =>
+                let l = self.cursor.line
+                let s = self.buf().line(l)
+                if self.cursor.col < s.len
+                    let end = utf8_next(s, self.cursor.col)
+                    self.cursor = self.buf_mut().delete(self.cursor, pos(l, end))
+                else if l < self.last()
+                    self.cursor = self.buf_mut().join_lines(l)
+                self.ai_line = None
+            Key.Ctrl(c) =>
+                if c == 'w'
+                    self.rub_out(self.word_rubout_start())
+                else if c == 'u'
+                    self.rub_out(self.line_rubout_start())
             Key.Enter => self.new_line()
             Key.Tab => self.insert_tab()
             Key.Char(c) =>
                 let bytes = utf8_encode(c)
                 self.type_text(span_from_vec<u8>(@bytes))
             _ => pass
+
+    # Where Ctrl-W rubs out back to, on the cursor's line: over the blanks
+    # before the cursor, then one word or run of punctuation; stopping once
+    # where typing began. At the line's start, the line above's end.
+    fn word_rubout_start(self: @Editor) -> Pos
+        let c = self.cursor
+        if c.col == 0
+            return self.back(c).unwrap_or(c)
+        pos(c.line, self.stop_once(rubout_col(self.buf().line(c.line), c.col)))
+
+    # Where Ctrl-U rubs out back to, on the cursor's line: where typing
+    # began, else the indent's end, else the line's start. At the line's
+    # start, the line above's end.
+    fn line_rubout_start(self: @Editor) -> Pos
+        let c = self.cursor
+        if c.col == 0
+            return self.back(c).unwrap_or(c)
+        let indent = indent_len(self.buf().line(c.line))
+        pos(c.line, self.stop_once(if indent < c.col then indent else 0))
+
+    # A rub-out back to `col` on the cursor's line, stopped where typing
+    # began when that comes first ('backspace' "start": once).
+    fn stop_once(self: @Editor, col: i64) -> i64
+        let f = self.insert_from
+        if f.line == self.cursor.line and col < f.col < self.cursor.col then f.col else col
+
+    # Ctrl-W and Ctrl-U: the text from `from` to the cursor out, and off
+    # the ". note as far as it was typed.
+    fn rub_out(self: @&Editor, from: Pos)
+        if not pos_before(from, self.cursor)
+            return
+        let removed = self.buf().text(from, self.cursor)
+        var units: i64 = 0
+        for i in 0..removed.len()
+            if (removed.get(i) & 0xC0) != 0x80
+                units += 1
+        self.cursor = self.buf_mut().delete(from, self.cursor)
+        for k in 0..units
+            self.untype()
+        if self.insert_from.line == from.line and from.col < self.insert_from.col
+            self.insert_from = from
+        self.ai_line = None
+
+    # An arrow, Home, End, PageUp or PageDown in Insert or Replace mode
+    # (Vim's start_arrow): the cursor moves, which ends the undo step and
+    # the change `.` repeats; what is typed next is a change of its own (an
+    # i, or an R), typed once whatever count began the session. True when
+    # `key` is one of them; a move that can't go does nothing.
+    fn insert_move(self: @&Editor, key: Key) -> bool
+        let c = self.cursor
+        let s = self.buf().line(c.line)
+        let upright = key.eq(Key.Up) or key.eq(Key.Down)
+        if upright and not self.insert_upright
+            self.want = units_before(self.buf().line(c.line), c.col)
+        let to: Pos = match key
+            Key.Left => if c.col > 0 then pos(c.line, utf8_prev(s, c.col)) else c
+            Key.Right => if c.col < s.len then pos(c.line, utf8_next(s, c.col)) else c
+            Key.Home => pos(c.line, 0)
+            Key.End => pos(c.line, self.buf().line_len(c.line))
+            Key.Up => if c.line > 0 then self.insert_column(c.line - 1) else c
+            Key.Down => if c.line < self.last() then self.insert_column(c.line + 1) else c
+            Key.PageUp => self.insert_column(int_max(c.line - self.page_step(), 0))
+            Key.PageDown => self.insert_column(int_min(c.line + self.page_step(), self.last()))
+            _ => return false
+        self.insert_upright = upright
+        if to.line == c.line and to.col == c.col
+            return true
+        if self.mode == Mode.Insert
+            self.drop_auto_indent()
+            if self.inserted.len() > 0
+                self.regs.note('.', span_from_vec<u8>(@self.inserted))
+            self.inserted.clear()
+            self.insert_times = 1
+            self.insert_opens = false
+            self.spread = None
+        else
+            self.strokes.clear()
+            self.replace_times = 1
+        self.buf_mut().end_group()
+        self.buf_mut().begin_group()
+        self.commit_change()
+        self.insert_moved = true
+        # Dropping an autoindent may have shortened the line.
+        self.cursor = pos(to.line, int_min(to.col, self.buf().line_len(to.line)))
+        self.insert_from = self.cursor
+        if not upright
+            self.want = units_before(self.buf().line(self.cursor.line), self.cursor.col)
+        true
+
+    # Line l at the column `want` names, up to its end (Insert mode's).
+    fn insert_column(self: @Editor, l: i64) -> Pos
+        pos(l, col_of_unit(self.buf().line(l), self.want))
+
+    # A key typed after the cursor moved in Insert (`a`: Action.Insert) or
+    # Replace mode (Action.ReplaceMode): it starts the change `.` repeats.
+    fn resume_change(self: @&Editor, a: Action)
+        if not self.insert_moved
+            return
+        self.insert_moved = false
+        self.note_change(NormalCommand { action: a, count: 0, reg: None })
 
     # Ctrl-R's text as the keys `.` types again: its code points, LF as
     # Enter (a byte that isn't UTF-8 as U+FFFD: a key is a code point).
@@ -1213,7 +1459,10 @@ impl Editor
         self.repeat_insert()
         self.spread_insert()
         self.buf_mut().end_group()
-        self.regs.note('.', span_from_vec<u8>(@self.inserted))
+        if not self.insert_moved or self.inserted.len() > 0
+            self.regs.note('.', span_from_vec<u8>(@self.inserted))
+        self.insert_moved = false
+        self.bufs[self.at].stopped = Some(self.cursor)
         self.mode = Mode.Normal
         match self.spread
             Some(sp) => self.place(sp.home)
@@ -1380,9 +1629,12 @@ impl Editor
     # except that cw on a word changes to the word's end (Vim's cw is ce).
     fn operator_target(self: @&Editor, op: Operator, m: Motion, count: i64) -> Option<Target>
         let c = self.cursor
-        if op == Operator.Change and m == Motion.WordForward and self.class_at(c) != CharClass.Blank
-            let n = if count > 0 then count else 1
-            return Some(Target { at: self.word_end_from(c, n, true), reach: Reach.Inclusive })
+        let n = if count > 0 then count else 1
+        if op == Operator.Change and class_at<Editor>(self, c, false) != CharClass.Blank
+            match m
+                Motion.WordForward => return inclusive(word_end<Editor>(self, c, n, true, false))
+                Motion.BigWordForward => return inclusive(word_end<Editor>(self, c, n, true, true))
+                _ => pass
         self.target(m, count, true)
 
     # d, c or y over motion `m`. The text goes to register `reg`, its lines
@@ -1393,18 +1645,25 @@ impl Editor
     # the indent), and a d that spans lines with only blanks before its
     # start and after its end deletes the lines whole.
     fn operate(self: @&Editor, op: Operator, m: Motion, count: i64, reg: Option<u8>)
+        match m
+            Motion.Object(obj) =>
+                match object_range<Editor>(self, self.cursor, obj, count)
+                    Some(r) => self.operate_range(op, r, reg)
+                    None => self.fail()
+                return
+            _ => pass
         let t: Target = match self.operator_target(op, m, count)
             Some(found) => found
             None =>
                 self.fail()
                 return
-        let reg_one = m == Motion.SearchNext or m == Motion.SearchPrev
+        let reg_one = m.eq(Motion.SearchNext) or m.eq(Motion.SearchPrev)
         var a = self.cursor
         var b = t.at
         if pos_before(b, a)
             a = t.at
             b = self.cursor
-        if not op.stores()
+        if op == Operator.ShiftRight or op == Operator.ShiftLeft
             # > and <: the lines it spans, an exclusive one ending at a
             # later line's start not taking that line.
             let excl = t.reach == Reach.Exclusive and b.col == 0 and b.line > a.line
@@ -1425,10 +1684,29 @@ impl Editor
             return
         self.on_chars(op, a, b, reg, reg_one)
 
+    # An operator over text object range `r`: its lines whole, or its text,
+    # with a d's lines whole when it spans lines with only blanks before
+    # its start and after its end (as operate does).
+    fn operate_range(self: @&Editor, op: Operator, r: ObjectRange, reg: Option<u8>)
+        if r.lines
+            self.on_lines(op, r.from.line, r.to.line, reg)
+            return
+        if op == Operator.ShiftRight or op == Operator.ShiftLeft
+            self.shift_lines(r.from.line, r.to.line, op == Operator.ShiftRight, 1)
+            return
+        let whole = r.to.line > r.from.line and self.in_indent(r.from) and self.blank_after(r.to)
+        if op == Operator.Delete and whole
+            self.on_lines(op, r.from.line, r.to.line, reg)
+            return
+        self.on_chars(op, r.from, r.to, reg, false)
+
     # An operator over the text from a to b (a first, b excluded), into
     # register `reg` (`reg_one`: a delete goes to "1 however small).
     fn on_chars(self: @&Editor, op: Operator, a: Pos, b: Pos, reg: Option<u8>, reg_one: bool)
         match op
+            Operator.ToggleCase | Operator.Lower | Operator.Upper =>
+                self.recase(a, b, case_of(op))
+                self.place(a)
             Operator.Yank =>
                 self.take(a, b, false, reg, false)
                 self.place(a)
@@ -1470,6 +1748,23 @@ impl Editor
                 self.buf_mut().delete(pos(a, 0), pos(b, self.buf().line_len(b)))
                 self.enter_insert(pos(a, 0))
             Operator.ShiftRight | Operator.ShiftLeft => self.shift_lines(a, b, op == Operator.ShiftRight, 1)
+            Operator.ToggleCase | Operator.Lower | Operator.Upper =>
+                self.recase(pos(a, 0), pos(b, self.buf().line_len(b)), case_of(op))
+                if a != self.cursor.line
+                    self.cursor = self.vertical(a)
+
+    # The text from a to b (b excluded) with its case changed, line by line,
+    # in one undo step.
+    fn recase(self: @&Editor, a: Pos, b: Pos, case: Case)
+        self.buf_mut().begin_group()
+        for l in a.line..=b.line
+            let from = if l == a.line then a.col else 0
+            let to = if l == b.line then b.col else self.buf().line_len(l)
+            if from < to
+                let s = self.buf().line(l)
+                let text = recased(s[from..to], case)
+                let end = self.buf_mut().replace(pos(l, from), pos(l, to), span_from_vec<u8>(@text))
+        self.buf_mut().end_group()
 
     # p (after) and P (before): put register `reg` `times` over by the
     # cursor, its lines by the cursor's line, a block from the cursor's
@@ -1817,6 +2112,14 @@ impl Editor
     # d, c or y on block `b` (the module comment has what each does), its
     # pieces into register `reg`.
     fn operate_block(self: @&Editor, op: Operator, reg: Option<u8>, b: @Block)
+        if op.recases()
+            self.buf_mut().begin_group()
+            for l in b.top..=b.bottom
+                let r = self.block_bytes(b, l)
+                self.recase(pos(l, r.from), pos(l, r.to), case_of(op))
+            self.buf_mut().end_group()
+            self.place(self.block_home(b))
+            return
         let text = self.block_text(b)
         let kind = RegKind.Block(self.block_width(b))
         let home = self.block_home(b)
@@ -2176,15 +2479,15 @@ impl Editor
         let l = self.cursor.line
         let s: [u8] = self.buf().line(l)
         var a = self.cursor.col
-        while a < s.len and class_of(s, a) != CharClass.Word
+        while a < s.len and class_of(s, a, false) != CharClass.Word
             a += 1
         if a >= s.len
             self.err(MSG_NO_STRING)
             return None
-        while a > 0 and class_of(s, a - 1) == CharClass.Word
+        while a > 0 and class_of(s, a - 1, false) == CharClass.Word
             a -= 1
         var b = a
-        while b < s.len and class_of(s, b) == CharClass.Word
+        while b < s.len and class_of(s, b, false) == CharClass.Word
             b += 1
         let word = s[a..b]
         var pat: Vec<u8> = vec_new<u8>()
@@ -3491,6 +3794,31 @@ fn run_normal<F: FileStore>(ed: @&Editor, files: @&F, cmd: NormalCommand)
         Action.Append =>
             ed.start_insert(pos(l, utf8_next(ed.buf().line(l), ed.cursor.col)))
             ed.insert_times = times
+        Action.InsertAtNonBlank =>
+            ed.start_insert(pos(l, indent_len(ed.buf().line(l))))
+            ed.insert_times = times
+        Action.AppendAtEnd =>
+            ed.start_insert(pos(l, ed.buf().line_len(l)))
+            ed.insert_times = times
+        Action.InsertAtLineStart =>
+            ed.start_insert(pos(l, 0))
+            ed.insert_times = times
+        Action.InsertAgain =>
+            ed.start_insert(ed.insert_stop())
+            ed.insert_times = times
+        Action.ReplaceChar(ch) => ed.replace_chars(ch, times)
+        Action.ToggleCase => ed.toggle_case(times)
+        Action.Join(spaces) => ed.join_key(spaces, cmd.count)
+        Action.Scroll(to, first) => ed.scroll_cursor_line(to, first, cmd.count)
+        Action.HalfPageDown => ed.half_page(true, cmd.count)
+        Action.HalfPageUp => ed.half_page(false, cmd.count)
+        Action.LineDown => ed.scroll_lines(times)
+        Action.LineUp => ed.scroll_lines(0 - times)
+        Action.Exit(force) =>
+            if force
+                ed.quit_window(true)
+            else if not ed.buf().is_dirty() or write_named<F>(ed, files)
+                ed.quit_window(false)
         Action.OpenBelow =>
             ed.open_line(true)
             ed.insert_times = times
@@ -3541,10 +3869,14 @@ fn run_normal<F: FileStore>(ed: @&Editor, files: @&F, cmd: NormalCommand)
         Action.SwapEnds => ed.swap_ends()
         Action.SwapCorners => ed.swap_corners()
         Action.OperateSelection(op) =>
-            if op.stores()
-                ed.operate_selection(op, reg)
-            else
+            if op == Operator.ShiftRight or op == Operator.ShiftLeft
                 ed.shift_selection(op == Operator.ShiftRight, times)
+            else
+                ed.operate_selection(op, reg)
+        Action.OperateLines(op) => ed.operate_lines(op, reg)
+        Action.OperateToLineEnd(op) =>
+            ed.block_eol = true
+            ed.operate_selection(op, reg)
         Action.ReplaceSelection(ch) => ed.replace_selection(ch)
         Action.BlockInsert(after) => ed.block_insert(after)
         Action.Leave => ed.leave_visual()
@@ -3733,361 +4065,6 @@ fn run_command<F: FileStore>(ed: @&Editor, files: @&F, text: StrView)
             msg.push_str(text)
             ed.say(msg.as_view())
 
-# A key in Picker mode: the query, the selection, or Enter / Escape.
-fn picker_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
-    match key
-        Key.Escape => ed.close_picker()
-        Key.Enter => open_picked<F>(ed, files)
-        Key.Backspace =>
-            let erased = ed.picker.erase()
-        Key.Up => ed.picker.move_by(-1)
-        Key.Down => ed.picker.move_by(1)
-        Key.Ctrl(c) =>
-            if c == 'p'
-                ed.picker.move_by(-1)
-            else if c == 'n'
-                ed.picker.move_by(1)
-        Key.Char(c) =>
-            let bytes = utf8_encode(c)
-            ed.picker.type_text(bytes.as_view())
-        _ => pass
-
-# A key in the file tree: move, expand or collapse, open the file, or close.
-fn tree_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
-    match key
-        Key.Escape => ed.close_tree()
-        Key.Enter => tree_enter<F>(ed, files)
-        Key.Up => ed.tree.move_by(-1)
-        Key.Down => ed.tree.move_by(1)
-        Key.Left => ed.tree.collapse_selected()
-        Key.Right => ed.tree.expand_selected()
-        Key.Char(_) =>
-            match ascii_of(key)
-                'q' => ed.close_tree()
-                'j' => ed.tree.move_by(1)
-                'k' => ed.tree.move_by(-1)
-                'h' => ed.tree.collapse_selected()
-                'l' => ed.tree.expand_selected()
-                _ => pass
-        _ => pass
-
-# Enter on a directory opens or closes it. Enter on a file leaves the tree
-# and shows that file, as `:e` would.
-fn tree_enter<F: FileStore>(ed: @&Editor, files: @&F)
-    if ed.tree.chosen_dir()
-        ed.tree.toggle_selected()
-        return
-    let path = string_from(ed.tree.chosen_path())
-    if path.len() == 0
-        return
-    ed.close_tree()
-    # edit reports a file that does not open on the message line.
-    let opened = edit<F>(ed, files, path.as_view())
-
-# Enter in the picker: it closes, then the selected buffer shows or the
-# selected quickfix entry is gone to. Nothing more when no candidate
-# matches.
-fn open_picked<F: FileStore>(ed: @&Editor, files: @&F)
-    let c: i64 = match ed.picker.chosen()
-        Some(found) => found
-        None =>
-            ed.close_picker()
-            return
-    match ed.picker.kind
-        PickerKind.Buffers =>
-            let number = ed.picker.number_of(c)
-            ed.close_picker()
-            ed.show(number)
-        PickerKind.Quickfix =>
-            let k = ed.picker.number_of(c)
-            ed.close_picker()
-            ed.qf.current = k
-            go_entry<F>(ed, files, k)
-
-# ============================================================================
-# Workspace search and the quickfix list
-# ============================================================================
-
-# True when the first BINARY_PROBE bytes of `bytes` hold a NUL.
-fn is_binary(bytes: [u8]) -> bool
-    let n = if bytes.len > BINARY_PROBE then BINARY_PROBE else bytes.len
-    for i in 0..n
-        if bytes[i] == 0
-            return true
-    false
-
-# True when one of `globs` matches `path`, or there are none.
-fn wanted(globs: @Vec<Glob>, path: StrView) -> bool
-    if globs.len() == 0
-        return true
-    for k in 0..globs.len()
-        if globs[k].matches(path)
-            return true
-    false
-
-# :vimgrep and :grep with their argument parsed (None: E683): the quickfix
-# list replaced by the pattern's matches in the workspace's files that the
-# globs name (the module comment has the rest). An empty pattern is the
-# last search's. Nothing found is E480, the list left empty.
-fn grep<F: FileStore>(ed: @&Editor, files: @&F, parsed: Option<GrepArgs>)
-    let args: GrepArgs = match parsed
-        Some(a) => a
-        None =>
-            ed.say(MSG_QF_BAD_ARGS)
-            return
-    var pattern: Vec<u8> = vec_new<u8>()
-    pattern.push_view(if args.pattern.is_empty() then ed.pattern.as_view() else args.pattern)
-    if pattern.len() == 0
-        ed.say(MSG_NO_PATTERN)
-        return
-    let re: Regex = match regex_compile(pattern.as_view(), RegexSyntax.Vim)
-        Ok(r) => r
-        Err(e) =>
-            ed.say(e.message())
-            return
-    var globs: Vec<Glob> = vec_new<Glob>()
-    for k in 0..word_count(args.globs)
-        globs.push(glob_compile(glob_word(args.globs, k)))
-    let list = files.list(MAX_PICKER_FILES)
-    ed.qf.clear()
-    for i in 0..list.len()
-        let path = list.get(i)
-        if not wanted(@globs, path)
-            continue
-        var room = true
-        match ed.find_path(path)
-            Some(k) => room = ed.qf.scan(path, @ed.bufs[k].buf, @re, args.every)
-            None =>
-                match files.load(path)
-                    Ok(bytes) =>
-                        let data = span_from_vec<u8>(@bytes)
-                        if not is_binary(data)
-                            let b = buffer_from_bytes(data)
-                            room = ed.qf.scan(path, @b, @re, args.every)
-                    Err(_) => pass
-        if not room
-            break
-    ed.pattern = pattern
-    if ed.qf.is_empty()
-        var msg = string_from("E480: No match: ")
-        msg.push_str(ed.pattern.as_view())
-        ed.say(msg.as_view())
-        return
-    if args.jump
-        go_entry<F>(ed, files, 0)
-
-# A quickfix move's result: to the entry, or its error said.
-fn quickfix_move<F: FileStore>(ed: @&Editor, files: @&F, moved: Result<i64, QfError>)
-    match moved
-        Ok(k) => go_entry<F>(ed, files, k)
-        Err(e) =>
-            let msg: StrView = match e
-                QfError.Empty => MSG_QF_EMPTY
-                QfError.NoMore => MSG_QF_NO_MORE
-            ed.say(msg)
-
-# To quickfix entry k: its file shown as :e would, the cursor on the match
-# (where its offset has moved to), `(k of n): text` said.
-fn go_entry<F: FileStore>(ed: @&Editor, files: @&F, k: i64)
-    let path = string_from(ed.qf.path_of(k))
-    if not ed.path().eq(path.as_view())
-        if not edit<F>(ed, files, path.as_view())
-            return
-    let at = ed.qf.entry(k).at
-    let p = ed.buf_mut().pos_at(at)
-    ed.place(p)
-    let msg = ed.qf.label(k)
-    ed.say(msg.as_view())
-
-# :sp and :vs: a new window; with a path, the file in it as :e would.
-fn split_edit<F: FileStore>(ed: @&Editor, files: @&F, how: Split, path: StrView)
-    if ed.split(how) and not path.is_empty()
-        let opened = edit<F>(ed, files, path)
-
-# Save to the buffer's own name; true when saved.
-fn write_named<F: FileStore>(ed: @&Editor, files: @&F) -> bool
-    if ed.path().is_empty()
-        ed.say(MSG_NO_NAME)
-        return false
-    let path = string_from(ed.path())
-    write<F>(ed, files, path.as_view(), true)
-
-# Save the buffer to `path`, marking it clean when `own` (the buffer's own
-# file). On failure it stays dirty. True when saved.
-fn write<F: FileStore>(ed: @&Editor, files: @&F, path: StrView, own: bool) -> bool
-    match files.save(path, ed.buf())
-        Ok(_) =>
-            if own
-                ed.buf_mut().mark_saved()
-                let removed = files.journal_remove(path)
-            var msg = ed.file_info(path)
-            msg.push_str(" written")
-            ed.say(msg.as_view())
-            true
-        Err(e) =>
-            match e
-                SaveError.Changed => ed.say_about(path, " changed on disk since it was read: not written")
-                SaveError.Locked => ed.say_about(path, " is locked by another writer: not written")
-                SaveError.Failed(errno) =>
-                    var what = string_from(" not written: ")
-                    what.push_str(errno.message())
-                    ed.say_about(path, what.as_view())
-                SaveError.Unpersisted(errno) =>
-                    var what = string_from(" not saved to storage: ")
-                    what.push_str(errno.message())
-                    what.push_str("; the live file may already have changed")
-                    ed.say_about(path, what.as_view())
-            false
-
-# What opening a file that is not there does.
-enum MissingFile
-    OpensEmpty      # `:e`: a new, empty buffer under its name
-    Refused         # a debugger stop: the source is not there to show
-
-# `:e path`: show the file's buffer, read into a new one when it has none
-# (the buffer shown before stays in the list, pending edits and all). A
-# missing file opens empty under its name. True when the file is shown, or
-# when a journal was found and its E325 prompt is now waiting.
-fn edit<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> bool
-    open_path<F>(ed, files, path, MissingFile.OpensEmpty)
-
-# `:e path`, with `missing` saying what a file that is not there does.
-fn open_path<F: FileStore>(ed: @&Editor, files: @&F, path: StrView, missing: MissingFile) -> bool
-    if path.is_empty()
-        ed.say(MSG_NO_NAME)
-        return false
-    match check_journal<F>(ed, files, path)
-        JournalCheck.Prompted => return true
-        JournalCheck.Refused =>
-            let opened = load_into<F>(ed, files, path, missing)
-            # load_into replaced the message; the refusal is what the user must see.
-            ed.say(MSG_JOURNAL_CHANGED)
-            return opened
-        JournalCheck.Absent => pass
-    load_into<F>(ed, files, path, missing)
-
-# The load half of :e, without the journal check.
-fn load_into<F: FileStore>(ed: @&Editor, files: @&F, path: StrView, missing: MissingFile) -> bool
-    match ed.find_path(path)
-        Some(k) =>
-            ed.show(ed.buffer_number_at(k))
-            let info = ed.file_info(path)
-            ed.say(info.as_view())
-            return true
-        None => pass
-    match files.load(path)
-        Ok(bytes) =>
-            let n = ed.add_buffer(path, buffer_from_bytes(span_from_vec<u8>(@bytes)))
-            ed.show(n)
-            let info = ed.file_info(path)
-            ed.say(info.as_view())
-        Err(e) =>
-            match e
-                LoadError.NotFound =>
-                    match missing
-                        MissingFile.OpensEmpty =>
-                            let n = ed.add_buffer(path, buffer_new())
-                            ed.show(n)
-                            ed.say_about(path, " [New]")
-                        MissingFile.Refused =>
-                            ed.say_about(path, ": not found")
-                            return false
-                LoadError.Failed(errno) =>
-                    var what = string_from(": ")
-                    what.push_str(errno.message())
-                    ed.say_about(path, what.as_view())
-                    return false
-    true
-
-# What check_journal found for a path.
-pub enum JournalCheck
-    Absent              # no journal: the file opens as usual
-    Prompted            # a journal was found: the E325 prompt waits for a choice
-    Refused             # the file changed under the journal: recovery is refused
-
-# A journal for `path` was found: remember its bytes and wait for the E325
-# choice (R recover, O open read-only, D delete). Changed means the file
-# moved under the journal: its edits would clobber the newer file, so the
-# journal stays and the file opens as read. The platform also calls this at
-# startup (its open_file).
-pub fn check_journal<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> JournalCheck
-    match files.journal_recover(path)
-        Ok(bytes) =>
-            ed.swap_path.clear()
-            ed.swap_path.push_str(path)
-            ed.swap_bytes = bytes
-            ed.mode = Mode.SwapPrompt
-            var msg = string_from("E325: ATTENTION\nFound a swap file for ")
-            msg.push_str(path)
-            msg.push_str(": [R]ecover  [O]pen read-only  [D]elete")
-            ed.say(msg.as_view())
-            JournalCheck.Prompted
-        Err(e) =>
-            match e
-                JournalError.Changed =>
-                    ed.say(MSG_JOURNAL_CHANGED)
-                    JournalCheck.Refused
-                JournalError.Missing => JournalCheck.Absent
-                JournalError.Failed(_) => JournalCheck.Absent
-
-# The E325 choice. R recovers the journal's bytes into the buffer; O opens
-# the file as read (the journal stays); D deletes the journal and opens;
-# Escape aborts (nothing opens).
-fn swap_prompt_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
-    let c: u8 = match key
-        Key.Char(ch) => if ch < 0x80 then ch as u8 else 0
-        _ => 0
-    let path = string_from(ed.swap_path.as_view())
-    let recover = c == 'r'
-    let open = c == 'o'
-    let del = c == 'd'
-    if del
-        let removed = files.journal_remove(ed.swap_path.as_view())
-    var bytes: Vec<u8> = vec_new<u8>()
-    if recover
-        bytes.push_span(span_from_vec<u8>(@ed.swap_bytes))
-    ed.swap_path.clear()
-    ed.swap_bytes.clear()
-    ed.mode = Mode.Normal
-    if recover
-        recover_into(ed, path.as_view(), span_from_vec<u8>(@bytes))
-    else if open or del
-        load_into<F>(ed, files, path.as_view(), MissingFile.OpensEmpty)
-    else
-        ed.say("")
-
-# The recovered journal bytes become the buffer for `path`, dirty (one undo
-# step), ready to save.
-fn recover_into(ed: @&Editor, path: StrView, bytes: [u8])
-    match ed.find_path(path)
-        Some(k) => ed.show(ed.buffer_number_at(k))
-        None =>
-            let n = ed.add_buffer(path, buffer_new())
-            ed.show(n)
-    let end_line = ed.buf().line_count() - 1
-    let end = pos(end_line, ed.buf().line_len(end_line))
-    ed.buf_mut().replace(pos(0, 0), end, bytes)
-    ed.place(pos(0, 0))
-    var msg = string_from("recovered ")
-    msg.push_str(path)
-    msg.push_str("; :w to save")
-    ed.say(msg.as_view())
-
-# Write the current buffer's journal (the platform calls this on idle and
-# before risky operations). Nothing for a new, unnamed buffer.
-pub fn journal_write_now<F: FileStore>(ed: @&Editor, files: @&F)
-    let path = ed.path()
-    if path.is_empty() or not ed.buf().is_dirty()
-        return
-    let bytes = ed.buf().serialize()
-    let wrote = files.journal_write(path, span_from_vec<u8>(@bytes))
-
-# Remove the current buffer's journal (on save and a clean quit).
-pub fn journal_remove_now<F: FileStore>(ed: @&Editor, files: @&F)
-    let path = ed.path()
-    if not path.is_empty()
-        let removed = files.journal_remove(path)
-
 # ============================================================================
 # Jumps (go to definition and back)
 # ============================================================================
@@ -4188,7 +4165,7 @@ impl Editor
             return
         let line = self.buf().line(self.cursor.line)
         var start = self.cursor.col
-        while start > 0 and class_of(line, start - 1) == CharClass.Word
+        while start > 0 and class_of(line, start - 1, false) == CharClass.Word
             start -= 1
         let typed = string_from(line.slice(start, self.cursor.col).as_strview())
         if self.mode == Mode.Insert
@@ -4215,16 +4192,23 @@ impl Editor
     fn start_replace(self: @&Editor, times: i64)
         self.strokes.clear()
         self.replace_times = times
+        self.insert_moved = false
+        self.insert_upright = false
         self.buf_mut().begin_group()
         self.mode = Mode.Replace
 
     fn replace_key(self: @&Editor, key: Key)
+        if self.insert_move(key)
+            return
+        self.insert_upright = false
         match key
             Key.Escape => self.finish_replace()
             Key.Backspace =>
+                self.resume_change(Action.ReplaceMode)
                 self.typed.push(key)
                 self.replace_back()
             Key.Char(c) =>
+                self.resume_change(Action.ReplaceMode)
                 self.typed.push(key)
                 self.replace_one(c)
             _ => pass
@@ -4263,6 +4247,8 @@ impl Editor
         let wrote = not self.strokes.is_empty()
         self.strokes.clear()
         self.buf_mut().end_group()
+        self.insert_moved = false
+        self.bufs[self.at].stopped = Some(self.cursor)
         self.mode = Mode.Normal
         if wrote
             var col = self.cursor.col

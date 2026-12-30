@@ -1,0 +1,328 @@
+# core/workspace.ritz - the editor's work on files: `:e` and `:w`, the
+# journal's E325 prompt, and the workspace search.
+#
+# Opening. `:e` shows the buffer a file has, or reads it into a new one
+# (a file that isn't there is a new buffer); before reading it, a journal
+# left by an interrupted session asks E325 (check_journal,
+# swap_prompt_key). Writing. `:w` saves through the FileStore and marks
+# the buffer clean when it is the buffer's own file.
+#
+# Workspace search. `:vimgrep` and `:grep` search the
+# FileStore's list of the workspace (at most MAX_PICKER_FILES files, only
+# those a glob names when globs are given: ritzlib.glob, `**/*.ritz`) for a
+# pattern, Vim's regular expressions as `/` takes them: a file with a
+# buffer as the buffer holds it, pending edits and all, any other as
+# loaded, skipped when a NUL in its first BINARY_PROBE bytes says it is
+# binary. The matches replace core/quickfix.ritz's list, the pattern
+# becomes the last search's, and unless the `j` flag says not to, the
+# cursor goes to the first. `:cn` `:cp` `:cc` `:cfirst` `:clast` go
+# through the list, showing each entry's file as `:e` would (the buffer
+# left stays, pending edits and all) and `(k of n): text` on the message
+# line; after_key moves the entries of each buffer edited through its
+# change notes, so they stay on the text that matched. `:copen` shows the
+# list in the picker, the current entry selected, and Enter goes to the one
+# picked. `:cclose` closes it, which is nothing to do: the picker closes
+# on Enter or Escape, before a command line can be typed.
+# Core module: no terminal or OS I/O (see src/platform/).
+
+import ritzlib.glob { Glob, glob_compile }
+import ritzlib.gvec
+import ritzlib.option
+import ritzlib.regex { Regex, RegexSyntax, regex_compile }
+import ritzlib.result { Result }
+import ritzlib.span
+import ritzlib.strview { StrView }
+import ritzlib.string
+import ritzlib.termsession { Key }
+
+import core.buffer { buffer_new, buffer_from_bytes, pos }
+import core.editor {
+    BINARY_PROBE, Editor, MAX_PICKER_FILES, MSG_JOURNAL_CHANGED, MSG_NO_NAME, MSG_NO_PATTERN
+}
+import core.files { FileStore, JournalError, LoadError, SaveError }
+import core.layout { Split }
+import core.modes { Mode }
+import core.quickfix {
+    GrepArgs, MSG_QF_BAD_ARGS, MSG_QF_EMPTY, MSG_QF_NO_MORE, QfError, glob_word, word_count
+}
+
+
+# True when the first BINARY_PROBE bytes of `bytes` hold a NUL.
+fn is_binary(bytes: [u8]) -> bool
+    let n = if bytes.len > BINARY_PROBE then BINARY_PROBE else bytes.len
+    for i in 0..n
+        if bytes[i] == 0
+            return true
+    false
+
+# True when one of `globs` matches `path`, or there are none.
+fn wanted(globs: @Vec<Glob>, path: StrView) -> bool
+    if globs.len() == 0
+        return true
+    for k in 0..globs.len()
+        if globs[k].matches(path)
+            return true
+    false
+
+# :vimgrep and :grep with their argument parsed (None: E683): the quickfix
+# list replaced by the pattern's matches in the workspace's files that the
+# globs name (the module comment has the rest). An empty pattern is the
+# last search's. Nothing found is E480, the list left empty.
+pub fn grep<F: FileStore>(ed: @&Editor, files: @&F, parsed: Option<GrepArgs>)
+    let args: GrepArgs = match parsed
+        Some(a) => a
+        None =>
+            ed.say(MSG_QF_BAD_ARGS)
+            return
+    var pattern: Vec<u8> = vec_new<u8>()
+    pattern.push_view(if args.pattern.is_empty() then ed.pattern.as_view() else args.pattern)
+    if pattern.len() == 0
+        ed.say(MSG_NO_PATTERN)
+        return
+    let re: Regex = match regex_compile(pattern.as_view(), RegexSyntax.Vim)
+        Ok(r) => r
+        Err(e) =>
+            ed.say(e.message())
+            return
+    var globs: Vec<Glob> = vec_new<Glob>()
+    for k in 0..word_count(args.globs)
+        globs.push(glob_compile(glob_word(args.globs, k)))
+    let list = files.list(MAX_PICKER_FILES)
+    ed.qf.clear()
+    for i in 0..list.len()
+        let path = list.get(i)
+        if not wanted(@globs, path)
+            continue
+        var room = true
+        match ed.find_path(path)
+            Some(k) => room = ed.qf.scan(path, @ed.bufs[k].buf, @re, args.every)
+            None =>
+                match files.load(path)
+                    Ok(bytes) =>
+                        let data = span_from_vec<u8>(@bytes)
+                        if not is_binary(data)
+                            let b = buffer_from_bytes(data)
+                            room = ed.qf.scan(path, @b, @re, args.every)
+                    Err(_) => pass
+        if not room
+            break
+    ed.pattern = pattern
+    if ed.qf.is_empty()
+        var msg = string_from("E480: No match: ")
+        msg.push_str(ed.pattern.as_view())
+        ed.say(msg.as_view())
+        return
+    if args.jump
+        go_entry<F>(ed, files, 0)
+
+# A quickfix move's result: to the entry, or its error said.
+pub fn quickfix_move<F: FileStore>(ed: @&Editor, files: @&F, moved: Result<i64, QfError>)
+    match moved
+        Ok(k) => go_entry<F>(ed, files, k)
+        Err(e) =>
+            let msg: StrView = match e
+                QfError.Empty => MSG_QF_EMPTY
+                QfError.NoMore => MSG_QF_NO_MORE
+            ed.say(msg)
+
+# To quickfix entry k: its file shown as :e would, the cursor on the match
+# (where its offset has moved to), `(k of n): text` said.
+pub fn go_entry<F: FileStore>(ed: @&Editor, files: @&F, k: i64)
+    let path = string_from(ed.qf.path_of(k))
+    if not ed.path().eq(path.as_view())
+        if not edit<F>(ed, files, path.as_view())
+            return
+    let at = ed.qf.entry(k).at
+    let p = ed.buf_mut().pos_at(at)
+    ed.place(p)
+    let msg = ed.qf.label(k)
+    ed.say(msg.as_view())
+
+# :sp and :vs: a new window; with a path, the file in it as :e would.
+pub fn split_edit<F: FileStore>(ed: @&Editor, files: @&F, how: Split, path: StrView)
+    if ed.split(how) and not path.is_empty()
+        let opened = edit<F>(ed, files, path)
+
+# Save to the buffer's own name; true when saved.
+pub fn write_named<F: FileStore>(ed: @&Editor, files: @&F) -> bool
+    if ed.path().is_empty()
+        ed.say(MSG_NO_NAME)
+        return false
+    let path = string_from(ed.path())
+    write<F>(ed, files, path.as_view(), true)
+
+# Save the buffer to `path`, marking it clean when `own` (the buffer's own
+# file). On failure it stays dirty. True when saved.
+pub fn write<F: FileStore>(ed: @&Editor, files: @&F, path: StrView, own: bool) -> bool
+    match files.save(path, ed.buf())
+        Ok(_) =>
+            if own
+                ed.buf_mut().mark_saved()
+                let removed = files.journal_remove(path)
+            var msg = ed.file_info(path)
+            msg.push_str(" written")
+            ed.say(msg.as_view())
+            true
+        Err(e) =>
+            match e
+                SaveError.Changed => ed.say_about(path, " changed on disk since it was read: not written")
+                SaveError.Locked => ed.say_about(path, " is locked by another writer: not written")
+                SaveError.Failed(errno) =>
+                    var what = string_from(" not written: ")
+                    what.push_str(errno.message())
+                    ed.say_about(path, what.as_view())
+                SaveError.Unpersisted(errno) =>
+                    var what = string_from(" not saved to storage: ")
+                    what.push_str(errno.message())
+                    what.push_str("; the live file may already have changed")
+                    ed.say_about(path, what.as_view())
+            false
+
+# What opening a file that is not there does.
+pub enum MissingFile
+    OpensEmpty      # `:e`: a new, empty buffer under its name
+    Refused         # a debugger stop: the source is not there to show
+
+# `:e path`: show the file's buffer, read into a new one when it has none
+# (the buffer shown before stays in the list, pending edits and all). A
+# missing file opens empty under its name. True when the file is shown, or
+# when a journal was found and its E325 prompt is now waiting.
+pub fn edit<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> bool
+    open_path<F>(ed, files, path, MissingFile.OpensEmpty)
+
+# `:e path`, with `missing` saying what a file that is not there does.
+pub fn open_path<F: FileStore>(ed: @&Editor, files: @&F, path: StrView, missing: MissingFile) -> bool
+    if path.is_empty()
+        ed.say(MSG_NO_NAME)
+        return false
+    match check_journal<F>(ed, files, path)
+        JournalCheck.Prompted => return true
+        JournalCheck.Refused =>
+            let opened = load_into<F>(ed, files, path, missing)
+            # load_into replaced the message; the refusal is what the user must see.
+            ed.say(MSG_JOURNAL_CHANGED)
+            return opened
+        JournalCheck.Absent => pass
+    load_into<F>(ed, files, path, missing)
+
+# The load half of :e, without the journal check.
+fn load_into<F: FileStore>(ed: @&Editor, files: @&F, path: StrView, missing: MissingFile) -> bool
+    match ed.find_path(path)
+        Some(k) =>
+            ed.show(ed.buffer_number_at(k))
+            let info = ed.file_info(path)
+            ed.say(info.as_view())
+            return true
+        None => pass
+    match files.load(path)
+        Ok(bytes) =>
+            let n = ed.add_buffer(path, buffer_from_bytes(span_from_vec<u8>(@bytes)))
+            ed.show(n)
+            let info = ed.file_info(path)
+            ed.say(info.as_view())
+        Err(e) =>
+            match e
+                LoadError.NotFound =>
+                    match missing
+                        MissingFile.OpensEmpty =>
+                            let n = ed.add_buffer(path, buffer_new())
+                            ed.show(n)
+                            ed.say_about(path, " [New]")
+                        MissingFile.Refused =>
+                            ed.say_about(path, ": not found")
+                            return false
+                LoadError.Failed(errno) =>
+                    var what = string_from(": ")
+                    what.push_str(errno.message())
+                    ed.say_about(path, what.as_view())
+                    return false
+    true
+
+# What check_journal found for a path.
+pub enum JournalCheck
+    Absent              # no journal: the file opens as usual
+    Prompted            # a journal was found: the E325 prompt waits for a choice
+    Refused             # the file changed under the journal: recovery is refused
+
+# A journal for `path` was found: remember its bytes and wait for the E325
+# choice (R recover, O open read-only, D delete). Changed means the file
+# moved under the journal: its edits would clobber the newer file, so the
+# journal stays and the file opens as read. The platform also calls this at
+# startup (its open_file).
+pub fn check_journal<F: FileStore>(ed: @&Editor, files: @&F, path: StrView) -> JournalCheck
+    match files.journal_recover(path)
+        Ok(bytes) =>
+            ed.swap_path.clear()
+            ed.swap_path.push_str(path)
+            ed.swap_bytes = bytes
+            ed.mode = Mode.SwapPrompt
+            var msg = string_from("E325: ATTENTION\nFound a swap file for ")
+            msg.push_str(path)
+            msg.push_str(": [R]ecover  [O]pen read-only  [D]elete")
+            ed.say(msg.as_view())
+            JournalCheck.Prompted
+        Err(e) =>
+            match e
+                JournalError.Changed =>
+                    ed.say(MSG_JOURNAL_CHANGED)
+                    JournalCheck.Refused
+                JournalError.Missing => JournalCheck.Absent
+                JournalError.Failed(_) => JournalCheck.Absent
+
+# The E325 choice. R recovers the journal's bytes into the buffer; O opens
+# the file as read (the journal stays); D deletes the journal and opens;
+# Escape aborts (nothing opens).
+pub fn swap_prompt_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
+    let c: u8 = match key
+        Key.Char(ch) => if ch < 0x80 then ch as u8 else 0
+        _ => 0
+    let path = string_from(ed.swap_path.as_view())
+    let recover = c == 'r'
+    let open = c == 'o'
+    let del = c == 'd'
+    if del
+        let removed = files.journal_remove(ed.swap_path.as_view())
+    var bytes: Vec<u8> = vec_new<u8>()
+    if recover
+        bytes.push_span(span_from_vec<u8>(@ed.swap_bytes))
+    ed.swap_path.clear()
+    ed.swap_bytes.clear()
+    ed.mode = Mode.Normal
+    if recover
+        recover_into(ed, path.as_view(), span_from_vec<u8>(@bytes))
+    else if open or del
+        load_into<F>(ed, files, path.as_view(), MissingFile.OpensEmpty)
+    else
+        ed.say("")
+
+# The recovered journal bytes become the buffer for `path`, dirty (one undo
+# step), ready to save.
+fn recover_into(ed: @&Editor, path: StrView, bytes: [u8])
+    match ed.find_path(path)
+        Some(k) => ed.show(ed.buffer_number_at(k))
+        None =>
+            let n = ed.add_buffer(path, buffer_new())
+            ed.show(n)
+    let end_line = ed.buf().line_count() - 1
+    let end = pos(end_line, ed.buf().line_len(end_line))
+    ed.buf_mut().replace(pos(0, 0), end, bytes)
+    ed.place(pos(0, 0))
+    var msg = string_from("recovered ")
+    msg.push_str(path)
+    msg.push_str("; :w to save")
+    ed.say(msg.as_view())
+
+# Write the current buffer's journal (the platform calls this on idle and
+# before risky operations). Nothing for a new, unnamed buffer.
+pub fn journal_write_now<F: FileStore>(ed: @&Editor, files: @&F)
+    let path = ed.path()
+    if path.is_empty() or not ed.buf().is_dirty()
+        return
+    let bytes = ed.buf().serialize()
+    let wrote = files.journal_write(path, span_from_vec<u8>(@bytes))
+
+# Remove the current buffer's journal (on save and a clean quit).
+pub fn journal_remove_now<F: FileStore>(ed: @&Editor, files: @&F)
+    let path = ed.path()
+    if not path.is_empty()
+        let removed = files.journal_remove(path)

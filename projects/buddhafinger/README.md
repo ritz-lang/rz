@@ -126,6 +126,48 @@ size, the status line its own, and the grid is laid out again to fit.
 a size and `:set fontsize=0`, the default, for the display's own. A
 terminal draws its own text, so there the option changes nothing.
 
+## Keys
+
+The keys work as Vim's (`:help index`); a count goes before any of them.
+
+| Mode | Keys | What they do |
+|---|---|---|
+| Normal | `h` `j` `k` `l`, arrows, `w` `b` `e` `ge`, `W` `B` `E` `gE` | move; the capitals take any run of non-blanks as a word |
+| Normal | `0` Home, `^`, `$` End, `_`, `+` Enter, `-` | line start, first non-blank, line end; the first non-blank of a line below or above |
+| Normal | `f` `F` `t` `T` and a character, `;` `,` | find it on the line (`t` `T` stop before it); again, the same way or the other |
+| Normal | `gg` `G`, `{` `}`, `%`, `H` `M` `L` | a line; the next empty line; the matching bracket; the window's top, middle or bottom line |
+| Normal | `gj` `gk` `g0` `g$`, `n` `N` `*` `#`, `/` `?` | screen rows; search |
+| Normal | Ctrl-F Ctrl-B PageDown PageUp, Ctrl-D Ctrl-U, Ctrl-E Ctrl-Y | a page, half a window (a count sets how many lines, as Vim's `'scroll'`), a line |
+| Normal | `zt` `zz` `zb`, `z<CR>` `z.` `z-` | the cursor's line to the window's top, middle or bottom (the second three also to its first non-blank) |
+| Normal | `i` `a` `I` `A` `gI` `gi` `o` `O` | Insert mode: before or after the cursor, at the first non-blank, the line's end, column 0, where Insert mode last stopped; on a new line |
+| Normal | `d` `c` `y` `>` `<` `g~` `gu` `gU` with a motion or a text object; doubled for lines | the operators |
+| Normal | `x` Delete, `X`, `s`, `S`, `D` `C` `Y`, `p` `P` | shorthands: `dl` `dh` `cl` `cc` `d$` `c$` `yy`; put |
+| Normal | `r` and a character, `R`, `~`, `J` `gJ` | replace characters (`r` Enter breaks the line), Replace mode, toggle case, join lines with or without a space |
+| Normal | `u` Ctrl-R, `.`, `q` `@`, `"` | undo, redo, repeat, macros, registers |
+| Normal | `v` `V` Ctrl-V, `gv`, `:` | Visual modes, the last selection, the command line |
+| Normal | `ZZ` `ZQ`, Ctrl-W and a key, `K` `gd` Ctrl-O Ctrl-T Ctrl-N | write when changed and close, close dropping changes; windows; the language server |
+| Text objects | `iw` `aw` `iW` `aW` `ip` `ap`, `i(` `a(` `ib` `i[` `i{` `iB` `i<` (and the closing brackets), `i"` `a"` `i'` `` i` `` | after an operator or in Visual mode; brackets nest with a count, quotes pair along the line |
+| Visual | every motion, `o` `O`, `d` `x` `c` `s` `y` `>` `<` `~` `u` `U` `g~` `gu` `gU`, `r`, `p` `P`, `J` `gJ`, `:` | on the selection |
+| Visual | `D` `X` `Y` `C` `S` `R` | on the selection's lines (`D` and `C` in a block: to each line's end) |
+| Visual Block | `I` `A`, `$` | insert on every line; to each line's end |
+| Insert | arrows, Home End, PageUp PageDown | move; the change so far is one undo step and one `.`, and what is typed after is the next (an `i` there) |
+| Insert | Backspace Ctrl-H, Delete, Ctrl-W, Ctrl-U | delete before, under, the word before and the line before the cursor (Ctrl-W and Ctrl-U stop once where typing began; at a line's start they join it to the line above) |
+| Insert | Enter, Tab, Ctrl-R and a register, Ctrl-N, Escape | |
+| Replace | arrows, Home End, PageUp PageDown, Backspace, Escape | as in Insert mode |
+
+Not there yet, each for its reason:
+
+| Keys | Why |
+|---|---|
+| Ctrl-I / Tab in Normal mode | the jump list is a stack Ctrl-O pops: there is nothing to go forward to |
+| Ctrl-Left Ctrl-Right Shift-Left Shift-Right in Insert mode | no front end tells the editor about the modifier: ritzlib.termsession folds it off an arrow, prismterm's keys and Iris's have none for left and right, so each arrives as the plain arrow |
+| `m` `'` `` ` `` and the marks | the editor keeps no marks but `'<` and `'>` |
+| `(` `)`, `is` `as`, `it` `at` | no sentence or tag motions yet |
+| `U`, `&`, `g;` `g,`, `gp` `gP`, `g*` `g#`, `gq`, `=`, `!` | not yet: undo line, repeat `:s`, the change list, put and move past, partial-word search, formatting, indenting and filtering operators |
+| Ctrl-A Ctrl-X, Ctrl-G, Ctrl-L, Ctrl-] | not yet: number increments, file info, redraw, tags |
+| Insert Ctrl-O, Ctrl-T Ctrl-D, Ctrl-V, Ctrl-E Ctrl-Y, Ctrl-A, Ctrl-K, Insert | not yet: one Normal command, indent, a literal key, copy from below and above, the last insert, digraphs, toggling Replace mode |
+| `I` and `A` in Visual and Visual Line mode | Vim's only insert on a block |
+
 ## Blocks, repeat and macros
 
 Ctrl-V selects a block: the rectangle of display columns (a tab to its
@@ -187,11 +229,14 @@ the monorepo's `ritz1`, else the one on `$PATH`.
   `utf8` cursor stepping, `screen`, which also draws the Visual selection,
   windows' status lines and separators, `modes`, `commands`, `normal`,
   which decodes Normal- and Visual-mode keys (counts, operators, motions
-  and Ctrl-W window commands) into commands, `layout`, the windows' frame
+  and Ctrl-W window commands) into `actions`' commands, `motions`, where
+  the word, find and paragraph motions go, `layout`, the windows' frame
   tree sized equally as Vim's, `editor`, which applies typed keys to the
-  buffer list and its windows, `picker`, the `:Buffers` / `:copen` overlay
+  buffer list and its windows, `workspace`, `:e`, `:w`, the journal's
+  prompt and `:vimgrep`, `pane_keys`, the picker's and the tree's keys, `picker`, the `:Buffers` / `:copen` overlay
   with its fuzzy matcher and ranking, `tree`, the `:Files` pane, `complete`,
-  the completion menu, `replace`, an `R` session's overwrites, `quickfix`,
+  the completion menu, `replace`, an `R` session's overwrites, `textobj`, the text objects,
+  `case`, `~` `g~` `gu` `gU`'s case changes, `quickfix`,
   the `:vimgrep` list and
   the way through it, `registers`, where yanks and deletes go and puts come
   from, `substitute`, `:s`'s argument, replacement and the substitution
