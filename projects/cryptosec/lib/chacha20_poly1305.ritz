@@ -10,6 +10,7 @@ import mem
 import crypto_error
 import ritzlib.endian
 import ritzlib.span
+import vector_section { VectorSection }
 
 # =============================================================================
 # Helper Functions
@@ -186,3 +187,88 @@ impl ChaCha20Poly1305
         if n != ct.len
             return Err(CryptoError.InvalidLength)
         Ok(())
+
+# ============================================================================
+# Four ChaCha20 blocks at a time
+# ============================================================================
+
+# ChaCha20-Poly1305 with ChaCha20 four blocks at a time, in the vector
+# registers its section lends for at most 4 KiB at a time: the same
+# ciphertext and tags as ChaCha20Poly1305, whose checks and errors it keeps.
+pub struct ChaCha20Poly1305In<V>
+    cipher: ChaCha20Poly1305
+    section: V
+
+impl<V: VectorSection> ChaCha20Poly1305In<V>
+    # A cipher under a 32-byte key, using `section`'s vector registers.
+    pub fn new(key: [32]u8, section: V) -> ChaCha20Poly1305In<V>
+        ChaCha20Poly1305In { cipher: ChaCha20Poly1305.new(key), section: section }
+
+    # As ChaCha20Poly1305.seal.
+    pub fn seal(
+        self: @&ChaCha20Poly1305In<V>,
+        nonce: [12]u8,
+        aad: [u8],
+        pt: [u8],
+        ct: [u8]
+    ) -> Result<[16]u8, CryptoError>
+        if ct.len != pt.len
+            return Err(CryptoError.InvalidLength)
+        aead_check_lengths(aad.len, pt.len)?
+        defer mem_burn_stack()
+        aead_stream_in<V>(@self.cipher, @nonce, pt, ct, @&self.section)?
+        var tag: [16]u8 = [0; 16]
+        aead_tag_of(@self.cipher, @nonce, aad, ct, @&tag)
+        Ok(tag)
+
+    # As ChaCha20Poly1305.open: the tag is checked first, and on
+    # AuthenticationFailed `pt` is as it was.
+    pub fn open(
+        self: @&ChaCha20Poly1305In<V>,
+        nonce: [12]u8,
+        aad: [u8],
+        ct: [u8],
+        tag: [16]u8,
+        pt: [u8]
+    ) -> Result<(), CryptoError>
+        if pt.len != ct.len
+            return Err(CryptoError.InvalidLength)
+        aead_check_lengths(aad.len, ct.len)?
+        defer mem_burn_stack()
+        var expected: [16]u8 = [0; 16]
+        aead_tag_of(@self.cipher, @nonce, aad, ct, @&expected)
+        # `expected` is the valid tag for this (aad, ct): wiped before either
+        # return, as chacha20_poly1305_decrypt does.
+        let tag_ok: i32 = mem_eq(@expected[0], @tag[0], 16)
+        let expected_view: [u8] = @expected
+        expected_view.secure_zero()
+        if tag_ok == 0
+            return Err(CryptoError.AuthenticationFailed)
+        aead_stream_in<V>(@self.cipher, @nonce, ct, pt, @&self.section)
+
+# The text's keystream, from block 1 (RFC 8439 §2.8). The schedule holds the
+# key: it is wiped here, and the frames under this one are the caller's burn.
+[[noinline]]
+fn aead_stream_in<V: VectorSection>(
+    cipher: @ChaCha20Poly1305,
+    nonce: @[12]u8,
+    input: [u8],
+    output: [u8],
+    section: @&V,
+) -> Result<(), CryptoError>
+    var stream: ChaCha20Key
+    stream.schedule(@cipher.key[0])
+    let streamed: Result<(), CryptoError> = chacha20_xor_in<V>(
+        @stream, nonce, 1, input, output, section
+    )
+    stream.wipe()
+    streamed
+
+# The Poly1305 tag over `aad` and `ct` under the one-time key of block 0.
+[[noinline]]
+fn aead_tag_of(cipher: @ChaCha20Poly1305, nonce: @[12]u8, aad: [u8], ct: [u8], tag: @&[16]u8)
+    var poly_key: [64]u8 = [0; 64]
+    chacha20_block_no_stack_burn(@cipher.key[0], 0, @nonce[0], @poly_key[0])
+    aead_compute_tag(@poly_key[0], aad.ptr, aad.len, ct.ptr, ct.len, @tag[0])
+    let poly_key_view: [u8] = @poly_key
+    poly_key_view.secure_zero()

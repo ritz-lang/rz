@@ -92,7 +92,7 @@ queue depth of one; the cost of a large one is the copy.
 Of the layers above, hashing is still about half: BLAKE3 takes four 1 KiB
 chunks at a time in SSE registers, at 1.8 GB/s. ChaCha20 takes four blocks
 at a time, at 1.2 GB/s. The kernel keeps no vector state, so each works in
-sections with interrupts off (`kernel/src/arch/x86_64/kernel_vectors.ritz`),
+sections with interrupts off (`KernelVectors`, in `cryptosec/lib/vector_section.ritz`),
 4 KiB of data and under 4 us at most. A profile charges a section to
 `enable_interrupts`, where the sample that waited for it arrives. The rest
 is copying, and zeroing buffers before they are read into.

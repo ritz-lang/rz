@@ -1,0 +1,108 @@
+# A sealer's derived key must not outlive a seal or an open in the stack
+# below its caller. The key is HKDF-SHA256 of the master key, salted with the
+# entry's salt, with the purpose's info (docs/GOLIATH2_FORMAT.md section 12).
+
+import ritzlib.cpu { black_box_bytes }
+import cryptosec.hkdf { Hkdf, Prk }
+import goliath.pool_key { MachineKey, KeyTable, KeyPurpose, Sealer, SealTag }
+
+const PROBE_BYTES: i64 = 32768
+const RECORD_BYTES: i64 = 4353
+const MASTER_SEED: u8 = 0x5A
+const SALT_SEED: u8 = 0x21
+
+var g_pt: [4353]u8
+var g_ct: [4353]u8
+var g_back: [4353]u8
+
+# True when `pattern` lies in the dead stack below the caller.
+[[noinline]]
+fn stack_holds(pattern: [u8]) -> bool
+    var buf: [32768]u8
+    black_box_bytes(@buf)
+    for at in 0..PROBE_BYTES - pattern.len + 1
+        var same: i64 = 0
+        while same < pattern.len and buf[at + same] == pattern[same]
+            same += 1
+        if same == pattern.len
+            return true
+    false
+
+[[noinline]]
+fn scrub()
+    var buf: [32768]u8
+    let view: [u8] = @buf
+    view.zero()
+    black_box_bytes(view)
+
+# Either half of `key` below the caller.
+fn holds_half_of(key: @[32]u8) -> bool
+    let k: [u8] = key
+    stack_holds(k[0..16]) or stack_holds(k[16..32])
+
+fn master_bytes() -> [32]u8
+    [MASTER_SEED; 32]
+
+fn salt() -> [16]u8
+    [SALT_SEED; 16]
+
+# The data key of the entry made with `salt()`, from the format's definition.
+fn data_key() -> [32]u8
+    let master: [32]u8 = master_bytes()
+    let entry_salt: [16]u8 = salt()
+    let prk: Prk = Hkdf.extract(@entry_salt, @master)
+    var key: [32]u8 = [0; 32]
+    match prk.expand_into("goliath2 data", @key)
+        Ok(_) => pass
+        Err(_) => unreachable("32 bytes is inside HKDF-SHA256's output limit")
+    key
+
+[[test_helper]]
+fn data_writer() -> Sealer
+    let master: MachineKey = MachineKey.new(master_bytes())
+    var table: KeyTable = KeyTable.new()
+    let index: u32 = match table.add(salt())
+        Ok(i) => i
+        Err(_) =>
+            assert false, "an empty table takes an entry"
+            unreachable("asserted")
+    match Sealer.writer(@master, @table, KeyPurpose.Data, index)
+        Ok(s) => s
+        Err(_) =>
+            assert false, "a writer of the entry"
+            unreachable("asserted")
+
+[[test]]
+fn test_sealer_seal_leaves_no_copy_of_its_key_on_the_stack() -> i32
+    let key: [32]u8 = data_key()
+    var sealer: Sealer = data_writer()
+    scrub()
+    assert not holds_half_of(@key), "the probe starts clean"
+    match sealer.seal("", @g_pt, @g_ct)
+        Ok(_) => pass
+        Err(_) => assert false, "seals"
+    assert not holds_half_of(@key), "no key below the caller after a seal"
+    0
+
+[[test]]
+fn test_sealer_open_leaves_no_copy_of_its_key_on_the_stack() -> i32
+    let key: [32]u8 = data_key()
+    var sealer: Sealer = data_writer()
+    for i in 0..RECORD_BYTES
+        g_pt[i] = (i % 251) as u8
+    let tag: SealTag = match sealer.seal("", @g_pt, @g_ct)
+        Ok(t) => t
+        Err(_) =>
+            assert false, "seals"
+            return 1
+    scrub()
+    match sealer.open(@tag, "", @g_ct, @g_back)
+        Ok(_) => pass
+        Err(_) => assert false, "opens"
+    assert not holds_half_of(@key), "no key below the caller after an open"
+    var bad: SealTag = tag
+    bad.tag[0] = bad.tag[0] ^ 1
+    scrub()
+    assert sealer.open(@bad, "", @g_ct, @g_back).is_err(), "a bad tag is refused"
+    assert not holds_half_of(@key), "no key below the caller after a refusal"
+    0

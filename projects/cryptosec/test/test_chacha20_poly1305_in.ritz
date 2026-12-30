@@ -1,0 +1,218 @@
+# ChaCha20-Poly1305 with ChaCha20 four blocks at a time in a vector section:
+# RFC 8439 §2.8.2, tags from an independent implementation (pyca/cryptography
+# 49) where the four-block groups and the 4 KiB sections end, and the vector
+# form against the one-block form at every length around those edges.
+
+import ritzlib.hex { hex_encode }
+import ritzlib.string { String }
+import ritzlib.span { span_from_strview }
+import ritzlib.testlib { buf_eq }
+import cryptosec.chacha20_poly1305 { ChaCha20Poly1305, ChaCha20Poly1305In }
+import cryptosec.crypto_error { CryptoError }
+import cryptosec.vector_section { ProcessVectors }
+
+const LONGEST: i64 = 131072
+const SECTION: i64 = 4096
+const UNTOUCHED: u8 = 0xEE
+
+var g_pt: [131072]u8
+var g_ct: [131072]u8
+var g_ct_scalar: [131072]u8
+var g_back: [131072]u8
+
+# Message byte i is (31 * i + 7) mod 256, as the reference tags were made.
+fn plaintext(n: i64) -> [u8]
+    for i in 0..LONGEST
+        g_pt[i] = ((31 * i + 7) % 256) as u8
+    let all: [u8] = @g_pt
+    all[0..n]
+
+fn out_span(n: i64) -> [u8]
+    let all: [u8] = @g_ct
+    all[0..n]
+
+fn scalar_span(n: i64) -> [u8]
+    let all: [u8] = @g_ct_scalar
+    all[0..n]
+
+fn back_span(n: i64) -> [u8]
+    let all: [u8] = @g_back
+    all[0..n]
+
+fn holds_only(bytes: [u8], value: u8) -> bool
+    for b in bytes
+        if b != value
+            return false
+    true
+
+# Key bytes 0x80..0x9f and nonce 07 00 00 00 40..47, as in RFC 8439 §2.8.2.
+fn rfc_key() -> [32]u8
+    var key: [32]u8 = [0; 32]
+    for i in 0..32
+        key[i] = (0x80 + i) as u8
+    key
+
+fn rfc_cipher() -> ChaCha20Poly1305
+    ChaCha20Poly1305.new(rfc_key())
+
+fn rfc_fast() -> ChaCha20Poly1305In<ProcessVectors>
+    ChaCha20Poly1305In.new(rfc_key(), ProcessVectors {})
+
+fn rfc_nonce() -> [12]u8
+    [0x07, 0x00, 0x00, 0x00, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
+
+fn rfc_aad() -> [12]u8
+    [0x50, 0x51, 0x52, 0x53, 0xc0, 0xc1, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7]
+
+# The reference tags' AAD: the first 12 message bytes.
+fn pattern_aad() -> [12]u8
+    var aad: [12]u8 = [0; 12]
+    for i in 0..12
+        aad[i] = ((31 * i + 7) % 256) as u8
+    aad
+
+# The tag the vector form seals `n` message bytes under, in hex.
+fn sealed_tag_hex(n: i64) -> String
+    var fast: ChaCha20Poly1305In<ProcessVectors> = rfc_fast()
+    let aad: [12]u8 = pattern_aad()
+    match fast.seal(rfc_nonce(), @aad, plaintext(n), out_span(n))
+        Ok(tag) => hex_encode(@tag)
+        Err(_) => String.new()
+
+[[test]]
+fn test_chacha20_poly1305_seal_in_matches_rfc8439() -> i32
+    var fast: ChaCha20Poly1305In<ProcessVectors> = rfc_fast()
+    let aad: [12]u8 = rfc_aad()
+    let pt: [u8] = span_from_strview("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+    var ct: [114]u8 = [0; 114]
+    match fast.seal(rfc_nonce(), @aad, pt, @ct)
+        Ok(tag) =>
+            assert hex_encode(@tag).eq("1ae10b594f09e26a7e902ecbd0600691"), "the RFC's tag"
+            let ct_view: [u8] = @ct
+            let first: String = hex_encode(ct_view[0..16])
+            let last: String = hex_encode(ct_view[96..114])
+            assert first.eq("d31a8d34648e60db7b86afbc53ef7ec2"), "the RFC's first ciphertext block"
+            assert last.eq("3ff4def08e4b7a9de576d26586cec64b6116"), "the RFC's last 18 bytes"
+        Err(_) =>
+            assert false, "the RFC message seals"
+    0
+
+[[test]]
+fn test_chacha20_poly1305_seal_in_matches_reference_at_group_and_section_edges() -> i32
+    assert sealed_tag_hex(0).eq("34d8b9628d344bcdfbb2b2b163b9912e"), "empty"
+    assert sealed_tag_hex(63).eq("33dc7b17cee8f0224912821e9e3bc564"), "63 bytes"
+    assert sealed_tag_hex(64).eq("c550ac4c5a75e7655649bcbbb20b9fb5"), "one block"
+    assert sealed_tag_hex(65).eq("bfdf04173dbff60199c104a95624523a"), "65 bytes"
+    assert sealed_tag_hex(255).eq("413a101eee103cbc4d7a56fae12685d9"), "255 bytes"
+    assert sealed_tag_hex(256).eq("b5d75be5fd81af5ff357090892d331f3"), "one group"
+    assert sealed_tag_hex(257).eq("4d458e72837853171cb88e6c166a3f93"), "257 bytes"
+    assert sealed_tag_hex(4095).eq("3d5e3d50a87fcfcf4c7062d586365395"), "4095 bytes"
+    assert sealed_tag_hex(4096).eq("f0f6e74bf59c9421bc399eb860b3fea5"), "one section"
+    assert sealed_tag_hex(4097).eq("0385149a6fb60f255d496d9b6c736af3"), "4097 bytes"
+    assert sealed_tag_hex(4351).eq("ce909847e758cfcb188ed6bb0e18c187"), "a section and 255"
+    assert sealed_tag_hex(4352).eq("cdd8f2530ecd7626f64813c92b961da5"), "a section and a group"
+    assert sealed_tag_hex(4353).eq("45054a412269f9942d7e1bb6670390de"), "a section and 257"
+    assert sealed_tag_hex(131072).eq("be20d5d85b23111ca132e16aa69dadab"), "a 128 KiB record"
+    0
+
+# The vector form seals `n` bytes to the same ciphertext and tag as `seal`.
+[[test_helper]]
+fn same_as_scalar(n: i64)
+    let cipher: ChaCha20Poly1305 = rfc_cipher()
+    var fast: ChaCha20Poly1305In<ProcessVectors> = rfc_fast()
+    let aad: [12]u8 = rfc_aad()
+    let fast_tag: [16]u8 = match fast.seal(rfc_nonce(), @aad, plaintext(n), out_span(n))
+        Ok(tag) => tag
+        Err(_) =>
+            assert false, "the vector form seals"
+            return
+    let slow_tag: [16]u8 = match cipher.seal(rfc_nonce(), @aad, plaintext(n), scalar_span(n))
+        Ok(tag) => tag
+        Err(_) =>
+            assert false, "the one-block form seals"
+            return
+    assert hex_encode(@fast_tag).eq_string(@hex_encode(@slow_tag)), "the same tag"
+    assert buf_eq(out_span(n), scalar_span(n)), "the same ciphertext"
+
+[[test]]
+fn test_chacha20_poly1305_seal_in_matches_seal_around_block_and_group_edges() -> i32
+    for n in 0..600
+        same_as_scalar(n)
+    0
+
+[[test]]
+fn test_chacha20_poly1305_seal_in_matches_seal_around_section_edges() -> i32
+    for n in SECTION - 300..SECTION + 300
+        same_as_scalar(n)
+    for n in 2 * SECTION - 260..2 * SECTION + 260
+        same_as_scalar(n)
+    same_as_scalar(LONGEST)
+    0
+
+[[test]]
+fn test_chacha20_poly1305_open_in_returns_the_plaintext() -> i32
+    let cipher: ChaCha20Poly1305 = rfc_cipher()
+    var fast: ChaCha20Poly1305In<ProcessVectors> = rfc_fast()
+    let aad: [12]u8 = rfc_aad()
+    for n in [0, 1, 64, 255, 256, 257, 4097, 131072]
+        let tag: [16]u8 = match cipher.seal(rfc_nonce(), @aad, plaintext(n), out_span(n))
+            Ok(t) => t
+            Err(_) =>
+                assert false, "seals"
+                return 1
+        match fast.open(rfc_nonce(), @aad, out_span(n), tag, back_span(n))
+            Ok(_) => assert buf_eq(back_span(n), plaintext(n)), "the plaintext back"
+            Err(_) => assert false, "a good tag opens"
+    0
+
+# A tag, ciphertext byte or AAD byte that is wrong is refused before any
+# plaintext is written.
+[[test]]
+fn test_chacha20_poly1305_open_in_releases_nothing_on_a_bad_tag() -> i32
+    let n: i64 = 4353
+    let cipher: ChaCha20Poly1305 = rfc_cipher()
+    var fast: ChaCha20Poly1305In<ProcessVectors> = rfc_fast()
+    let aad: [12]u8 = rfc_aad()
+    let tag: [16]u8 = match cipher.seal(rfc_nonce(), @aad, plaintext(n), out_span(n))
+        Ok(t) => t
+        Err(_) =>
+            assert false, "seals"
+            return 1
+
+    var bad_tag: [16]u8 = tag
+    bad_tag[15] = bad_tag[15] ^ 1
+    back_span(n).fill(UNTOUCHED)
+    match fast.open(rfc_nonce(), @aad, out_span(n), bad_tag, back_span(n))
+        Ok(_) => assert false, "a flipped tag bit is refused"
+        Err(e) => assert e == CryptoError.AuthenticationFailed, "AuthenticationFailed"
+    assert holds_only(back_span(n), UNTOUCHED), "no plaintext after a bad tag"
+
+    let ct: [u8] = out_span(n)
+    ct[4200] = ct[4200] ^ 0x80
+    match fast.open(rfc_nonce(), @aad, ct, tag, back_span(n))
+        Ok(_) => assert false, "a flipped ciphertext bit is refused"
+        Err(e) => assert e == CryptoError.AuthenticationFailed, "AuthenticationFailed"
+    assert holds_only(back_span(n), UNTOUCHED), "no plaintext after a bad ciphertext"
+    ct[4200] = ct[4200] ^ 0x80
+
+    var bad_aad: [12]u8 = aad
+    bad_aad[0] = bad_aad[0] ^ 1
+    match fast.open(rfc_nonce(), @bad_aad, ct, tag, back_span(n))
+        Ok(_) => assert false, "a flipped AAD bit is refused"
+        Err(e) => assert e == CryptoError.AuthenticationFailed, "AuthenticationFailed"
+    assert holds_only(back_span(n), UNTOUCHED), "no plaintext after a bad AAD"
+    0
+
+[[test]]
+fn test_chacha20_poly1305_in_refuses_buffers_of_different_lengths() -> i32
+    var fast: ChaCha20Poly1305In<ProcessVectors> = rfc_fast()
+    let aad: [12]u8 = rfc_aad()
+    match fast.seal(rfc_nonce(), @aad, plaintext(65), out_span(64))
+        Ok(_) => assert false, "a short ciphertext buffer is refused"
+        Err(e) => assert e == CryptoError.InvalidLength, "InvalidLength on seal"
+    back_span(64).fill(UNTOUCHED)
+    match fast.open(rfc_nonce(), @aad, out_span(65), [0; 16], back_span(64))
+        Ok(_) => assert false, "a short plaintext buffer is refused"
+        Err(e) => assert e == CryptoError.InvalidLength, "InvalidLength on open"
+    assert holds_only(back_span(64), UNTOUCHED), "nothing written"
+    0

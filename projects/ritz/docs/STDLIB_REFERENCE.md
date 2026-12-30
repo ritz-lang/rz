@@ -3231,7 +3231,9 @@ signature, so a program reads the cycle counter or asks the CPU what it
 supports without writing `asm`. Bare: it imports nothing, allocates nothing
 and makes no syscall, so a kernel, netd and a hosted program all use it.
 Everything is legal at ring 3 and none can fault: `read_xcr0` checks
-CPUID.1:ECX.OSXSAVE before XGETBV. `asm` outside ritzlib, the kernel and the
+CPUID.1:ECX.OSXSAVE before XGETBV, and an `InterruptHold` turns interrupts
+off only in ring 0, where code shared by a kernel and processes (a vector
+section, cryptosec's `KernelVectors`) needs them off. `asm` outside ritzlib, the kernel and the
 compilers stands only where `tools/raw_allowlist.py` gives its reason.
 
 ```ritz
@@ -3261,6 +3263,8 @@ fn spin_cycles(spins: i64) -> u64
 | `cpu_relax()` | PAUSE: one turn of a spin-wait; keeps the loop |
 | `black_box(x: i64) -> i64` | `x` through a barrier: the work that made it stays |
 | `black_box_bytes(bytes: [u8])` | the bytes are taken as read and written here |
+| `cpu_ring() -> u8` | the privilege ring this code runs in, 0 to 3 |
+| `InterruptHold` | `take()`: interrupts off on this CPU in ring 0 when they were on, nothing elsewhere; `release()` undoes it, once; `none()` holds nothing; `turned_off()` |
 
 ### speed
 

@@ -78,62 +78,70 @@ pub fn poly1305_init(ctx: *Poly1305, key: *u8) -> void
     # Initialize buffer
     ctx.buf_len = 0
 
-# Absorb the 16 bytes at `block`, read where they are, with `high` as the
-# seventeenth: 1 after a whole block, 0 after a last partial one, whose 0x01
-# terminator is already among its 16 bytes.
+const LIMB_MASK: u32 = 0x3ffffff
+const BLOCK_BYTES: i64 = 16
+
+# Absorb the 16-byte blocks of `blocks`, whose length is a multiple of 16,
+# each with `high` as its seventeenth byte: 1 for a whole block, 0 for a last
+# partial one, whose 0x01 terminator is already among its 16 bytes.
+#
+# The limbs are u32: h and r hold 26 bits (h1 one more), 5 * r below 2^29.
+# Each product is of two u32s widened to u64, which the compiler knows cannot
+# overflow, and five of them sum below 2^59.
+fn poly_blocks(ctx: @&Poly1305, blocks: [u8], high: u32)
+    let r0: u32 = ctx.r0
+    let r1: u32 = ctx.r1
+    let r2: u32 = ctx.r2
+    let r3: u32 = ctx.r3
+    let r4: u32 = ctx.r4
+    let s1: u32 = r1 * 5
+    let s2: u32 = r2 * 5
+    let s3: u32 = r3 * 5
+    let s4: u32 = r4 * 5
+    let top: u32 = high << 24
+    var h0: u32 = ctx.h0
+    var h1: u32 = ctx.h1
+    var h2: u32 = ctx.h2
+    var h3: u32 = ctx.h3
+    var h4: u32 = ctx.h4
+    var t: [4]u32 = [0; 4]
+    for block in 0..blocks.len / BLOCK_BYTES
+        endian_read_u32s_le(blocks, block * BLOCK_BYTES, @t)
+        h0 = h0 + (t[0] & LIMB_MASK)
+        h1 = h1 + (((t[0] >> 26) | (t[1] << 6)) & LIMB_MASK)
+        h2 = h2 + (((t[1] >> 20) | (t[2] << 12)) & LIMB_MASK)
+        h3 = h3 + (((t[2] >> 14) | (t[3] << 18)) & LIMB_MASK)
+        h4 = h4 + ((t[3] >> 8) | top)
+
+        # h * r, reduced mod 2^130 - 5 as it goes: 2^130 is 5.
+        let d0: u64 = wide(h0, r0) + wide(h1, s4) + wide(h2, s3) + wide(h3, s2) + wide(h4, s1)
+        var d1: u64 = wide(h0, r1) + wide(h1, r0) + wide(h2, s4) + wide(h3, s3) + wide(h4, s2)
+        var d2: u64 = wide(h0, r2) + wide(h1, r1) + wide(h2, r0) + wide(h3, s4) + wide(h4, s3)
+        var d3: u64 = wide(h0, r3) + wide(h1, r2) + wide(h2, r1) + wide(h3, r0) + wide(h4, s4)
+        var d4: u64 = wide(h0, r4) + wide(h1, r3) + wide(h2, r2) + wide(h3, r1) + wide(h4, r0)
+        d1 = d1 + (d0 >> 26)
+        d2 = d2 + (d1 >> 26)
+        d3 = d3 + (d2 >> 26)
+        d4 = d4 + (d3 >> 26)
+        h0 = (d0 as u32) & LIMB_MASK
+        h0 = h0 + ((d4 >> 26) as u32) * 5
+        h1 = ((d1 as u32) & LIMB_MASK) + (h0 >> 26)
+        h0 = h0 & LIMB_MASK
+        h2 = (d2 as u32) & LIMB_MASK
+        h3 = (d3 as u32) & LIMB_MASK
+        h4 = (d4 as u32) & LIMB_MASK
+    ctx.h0 = h0
+    ctx.h1 = h1
+    ctx.h2 = h2
+    ctx.h3 = h3
+    ctx.h4 = h4
+
+# The product of two limbs, exactly.
+fn wide(a: u32, b: u32) -> u64
+    (a as u64) * (b as u64)
+
 fn poly_process_block(ctx: *Poly1305, block: *u8, high: u32) -> void
-    let b: [u8] = span_from_ptr<u8>(block, 16)
-    let t0: u32 = endian_read_u32_le(b, 0)
-    let t1: u32 = endian_read_u32_le(b, 4)
-    let t2: u32 = endian_read_u32_le(b, 8)
-    let t3: u32 = endian_read_u32_le(b, 12)
-    let t4: u32 = high
-
-    # Convert to radix-2^26 and add to h
-    var h0: u64 = (ctx.h0 as u64) + ((t0 & 0x3ffffff) as u64)
-    var h1: u64 = (ctx.h1 as u64) + ((((t0 >> 26) | (t1 << 6)) & 0x3ffffff) as u64)
-    var h2: u64 = (ctx.h2 as u64) + ((((t1 >> 20) | (t2 << 12)) & 0x3ffffff) as u64)
-    var h3: u64 = (ctx.h3 as u64) + ((((t2 >> 14) | (t3 << 18)) & 0x3ffffff) as u64)
-    var h4: u64 = (ctx.h4 as u64) + (((t3 >> 8) | (t4 << 24)) as u64)
-
-    # Precompute r * 5 for reduction
-    let s1: u32 = ctx.r1 * 5
-    let s2: u32 = ctx.r2 * 5
-    let s3: u32 = ctx.r3 * 5
-    let s4: u32 = ctx.r4 * 5
-
-    # Multiply h by r
-    var d0: u64 = h0*(ctx.r0 as u64) + h1*(s4 as u64) + h2*(s3 as u64) + h3*(s2 as u64) + h4*(s1 as u64)
-    var d1: u64 = h0*(ctx.r1 as u64) + h1*(ctx.r0 as u64) + h2*(s4 as u64) + h3*(s3 as u64) + h4*(s2 as u64)
-    var d2: u64 = h0*(ctx.r2 as u64) + h1*(ctx.r1 as u64) + h2*(ctx.r0 as u64) + h3*(s4 as u64) + h4*(s3 as u64)
-    var d3: u64 = h0*(ctx.r3 as u64) + h1*(ctx.r2 as u64) + h2*(ctx.r1 as u64) + h3*(ctx.r0 as u64) + h4*(s4 as u64)
-    var d4: u64 = h0*(ctx.r4 as u64) + h1*(ctx.r3 as u64) + h2*(ctx.r2 as u64) + h3*(ctx.r1 as u64) + h4*(ctx.r0 as u64)
-
-    # Partial reduction mod 2^130-5
-    var c: u64 = d0 >> 26
-    ctx.h0 = (d0 & 0x3ffffff) as u32
-    d1 = d1 + c
-
-    c = d1 >> 26
-    ctx.h1 = (d1 & 0x3ffffff) as u32
-    d2 = d2 + c
-
-    c = d2 >> 26
-    ctx.h2 = (d2 & 0x3ffffff) as u32
-    d3 = d3 + c
-
-    c = d3 >> 26
-    ctx.h3 = (d3 & 0x3ffffff) as u32
-    d4 = d4 + c
-
-    c = d4 >> 26
-    ctx.h4 = (d4 & 0x3ffffff) as u32
-
-    # Final reduction: c * 5 added back to h0
-    ctx.h0 = ctx.h0 + ((c * 5) as u32)
-    c = (ctx.h0 >> 26) as u64
-    ctx.h0 = ctx.h0 & 0x3ffffff
-    ctx.h1 = ctx.h1 + (c as u32)
+    poly_blocks(@&*ctx, span_from_ptr<u8>(block, BLOCK_BYTES), high)
 
 pub fn poly1305_update(ctx: *Poly1305, data: *u8, len: i64) -> void
     var offset: i64 = 0
@@ -154,17 +162,14 @@ pub fn poly1305_update(ctx: *Poly1305, data: *u8, len: i64) -> void
             poly_process_block(ctx, @ctx.buf[0], 1)
             ctx.buf_len = 0
 
-    # Process remaining data
-    while offset < len
-        var remaining: i64 = len - offset
-        if remaining >= 16
-            poly_process_block(ctx, @data[offset], 1)
-            offset = offset + 16
-        else
-            # Buffer partial block
-            mem_copy(@ctx.buf[0], @data[offset], remaining)
-            ctx.buf_len = remaining
-            offset = len
+    # The whole blocks in one run, then what is left into the buffer.
+    let rest: i64 = len - offset
+    let whole: i64 = rest - rest % BLOCK_BYTES
+    if whole > 0
+        poly_blocks(@&*ctx, span_from_ptr<u8>(@data[offset], whole), 1)
+    if whole < rest
+        mem_copy(@ctx.buf[0], @data[offset + whole], rest - whole)
+        ctx.buf_len = rest - whole
 
 pub fn poly1305_final(ctx: *Poly1305, out: *u8) -> void
     # Process any remaining buffered data
