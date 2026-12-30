@@ -207,10 +207,16 @@ const WAIT_SOURCES_MAX: i64 = 72
 # The most records one wait copies out: the kernel's limit.
 const WAIT_RECORDS_MAX: i64 = 8
 
+# What a Watch waits for on one of its fds.
+enum FdWant
+    Input                   # bytes to read
+    Room                    # room to write
+    Window(u32)             # a pty window other than this window_word
+
 # One fd a Watch lists.
 struct WatchedFd
     fd: i32
-    room: bool              # for room to write, not for input
+    want: FdWant
 
 # One shared memory object a Watch lists, and the posts it waits for.
 struct WatchedShm
@@ -257,7 +263,7 @@ impl Watch
     pub fn new() -> Watch
         Watch {
             endpoints: [0; WAIT_ENDPOINTS_MAX], count: 0,
-            fds: [WatchedFd { fd: -1, room: false }; WAIT_FDS_MAX], fd_count: 0,
+            fds: [WatchedFd { fd: -1, want: FdWant.Input }; WAIT_FDS_MAX], fd_count: 0,
             shared: [WatchedShm { handle: 0, bits: 0 }; WAIT_SHARED_MAX], shared_count: 0,
             vm: None, irq: None, stdin: false, input: false, children: false,
         }
@@ -280,19 +286,28 @@ impl Watch
     # watch already holds WAIT_FDS_MAX. Another kind of fd makes the wait
     # Err(BadF).
     pub fn add_fd(self: @&Watch, fd: @Fd) -> bool
-        self.list_fd(fd, false)
+        self.list_fd(fd, FdWant.Input)
 
     # Watch `fd`, a pipe's write end or a pty end, for room: a write that
     # would take a byte, or fail because the other side is gone, wakes the
     # wait. It counts against WAIT_FDS_MAX with add_fd's. Another kind of fd
     # makes the wait Err(BadF).
     pub fn add_room(self: @&Watch, fd: @Fd) -> bool
-        self.list_fd(fd, true)
+        self.list_fd(fd, FdWant.Room)
 
-    fn list_fd(self: @&Watch, fd: @Fd, room: bool) -> bool
+    # Watch `fd`, a pty end, until its window is no longer `rows` by `cols`:
+    # a resize wakes the wait, and get_winsize (ritzlib.term) reads the new
+    # one. It counts against WAIT_FDS_MAX with add_fd's. Another kind of fd
+    # makes the wait Err(BadF); off Harland, where SIGWINCH says it, the
+    # wait is Err(NoSys).
+    pub fn add_window(self: @&Watch, fd: @Fd, rows: u16, cols: u16) -> bool
+        # SOURCE_FD_WINDOW's mask, driver_abi's window_word: the rows high.
+        self.list_fd(fd, FdWant.Window(((rows as u32) << 16) | (cols as u32)))
+
+    fn list_fd(self: @&Watch, fd: @Fd, want: FdWant) -> bool
         if self.fd_count >= WAIT_FDS_MAX or self.sources() >= WAIT_SOURCES_MAX
             return false
-        self.fds[self.fd_count] = WatchedFd { fd: fd.raw(), room: room }
+        self.fds[self.fd_count] = WatchedFd { fd: fd.raw(), want: want }
         self.fd_count += 1
         true
 
@@ -403,6 +418,7 @@ const SOURCE_CAP: u32 = 0
 const SOURCE_FD: u32 = 1
 const SOURCE_FD_ROOM: u32 = 2
 const SOURCE_VM: u32 = 3
+const SOURCE_FD_WINDOW: u32 = 4
 
 # WaitEvent.bits an fd's record has: DATA, SPACE, or STDIN for WAIT_STDIN.
 # The input device's and the children's records name handle 0 with others.
@@ -444,8 +460,11 @@ fn list_sources(watch: @Watch, out: [WaitSource]) -> i64
         out[n] = WaitSource { handle: watch.endpoints[i], mask: 0, kind: SOURCE_CAP }
         n += 1
     for i in 0..watch.fd_count
-        let kind: u32 = if watch.fds[i].room then SOURCE_FD_ROOM else SOURCE_FD
-        out[n] = WaitSource { handle: watch.fds[i].fd as u64, mask: 0, kind: kind }
+        let handle: u64 = watch.fds[i].fd as u64
+        out[n] = match watch.fds[i].want
+            Input => WaitSource { handle: handle, mask: 0, kind: SOURCE_FD }
+            Room => WaitSource { handle: handle, mask: 0, kind: SOURCE_FD_ROOM }
+            Window(seen) => WaitSource { handle: handle, mask: seen, kind: SOURCE_FD_WINDOW }
         n += 1
     for i in 0..watch.shared_count
         out[n] = WaitSource {
@@ -532,7 +551,10 @@ fn wait_flags(watch: @Watch) -> u32
 [[target_os = "linux"]]
 fn check_pollable(watched: WatchedFd) -> Result<(), Errno>
     let fd: Fd = fd_borrow(watched.fd)
-    let fits: bool = if watched.room then fd.can_write()? else fd.can_read()?
+    let fits: bool = match watched.want
+        Input => fd.can_read()?
+        Room => fd.can_write()?
+        Window(_) => return Err(Errno.NoSys)
     if fits then Ok(()) else Err(Errno.BadF)
 
 # The longest poll(2) takes in one call.
@@ -549,7 +571,10 @@ fn platform_wait(watch: @Watch, deadline_ms: i64, _flags: u32) -> Result<Woke, E
     var polled: [WAIT_FDS_MAX + 1]PollFd
     for i in 0..watch.fd_count
         check_pollable(watch.fds[i])?
-        let events: i16 = if watch.fds[i].room then POLLOUT else POLLIN
+        let events: i16 = match watch.fds[i].want
+            Room => POLLOUT
+            Input => POLLIN
+            Window(_) => POLLIN
         polled[i] = PollFd { fd: watch.fds[i].fd, events: events, revents: 0 }
     var n: i64 = watch.fd_count
     if watch.stdin

@@ -4,7 +4,7 @@
 # wait_for_ring then sleeps until something on the ring, or a vCPU, needs
 # the host, all in one ritzlib Watch: a guest thread stuck on a host pipe,
 # one on a socket and one that halts are waited for together, so none holds
-# up another. Input, room and timers are libvm's; every other operation is
+# up another. Input, room, timers and a terminal's window are libvm's; every other operation is
 # the personality's, behind ExitHandler.
 
 import ritzlib.errno { Errno }
@@ -13,15 +13,19 @@ import ritzlib.ipc { Watch, WokenBy }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
+import ritzlib.term { get_winsize }
 import ritzlib.time { duration_ms, sleep_ms }
 import ritzlib.timedread { wait_readable, wait_writable }
 import ritzlib.timer { now_millis }
 
 import libvm.hyring {
-    HySlot, OP_INPUT, OP_PERSONALITY, OP_ROOM, OP_TIMER, STATE_SUBMITTED, ring_complete, slot_load,
+    HySlot, OP_INPUT, OP_PERSONALITY, OP_ROOM, OP_TIMER, OP_WINDOW, STATE_SUBMITTED, ring_complete,
+    slot_load,
 }
 import libvm.machine { RING_COUNT, RING_GPA, RING_STRIDE }
 import libvm.window { GuestMemory }
+
+import driver_abi.wait { window_word }
 
 # What a personality did with a request.
 pub enum Served
@@ -149,8 +153,19 @@ fn own_step(slot: @HySlot, due: i64, now: i64) -> Step
         OP_INPUT => is_over(wait_readable(@fd, 0))
         OP_ROOM => is_over(wait_writable(@fd, 0))
         OP_TIMER => false
+        OP_WINDOW => return window_step(@fd, slot.gpa, due, now)
         _ => return Step.Left
     if over or now >= due then Step.Finished(0) else Step.Later
+
+# Whether a wait for the window of `fd` to be other than `seen` is over:
+# finished with the window_word it is now, or with the errno when `fd` has
+# no window.
+fn window_step(fd: @Fd, seen: u64, due: i64, now: i64) -> Step
+    match get_winsize(fd)
+        Ok(ws) =>
+            let window: u64 = window_word(ws.ws_row, ws.ws_col) as u64
+            if window != seen or now >= due then Step.Finished(window as i64) else Step.Later
+        Err(e) => Step.Finished(refusal(e))
 
 # Offer `handler` the request `slot` of slot `index`: one it has not seen,
 # or a Pending one once a source of its own was posted to (`posted_to`) or
@@ -212,6 +227,10 @@ fn list_fd(slot: @HySlot, watch: @&Watch)
         watch.add_stdin()
     else if slot.op == OP_INPUT
         let _input: bool = watch.add_fd(@fd)
+    else if slot.op == OP_WINDOW
+        let rows: u16 = ((slot.gpa >> 16) & 0xFFFF) as u16
+        let cols: u16 = (slot.gpa & 0xFFFF) as u16
+        let _window: bool = watch.add_window(@fd, rows, cols)
 
 # The kernel refused a wait: leave out of the next ones each request whose
 # fd it refuses by itself. False when that is none of them.

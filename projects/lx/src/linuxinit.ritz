@@ -10,7 +10,10 @@
 #     from the image's minirootfs. Then: a one-shot `uname -a`; a shell that
 #     writes ~/x, which is read back natively; an interactive shell that
 #     runs two dynamic programs, loses a busy loop and then a `sleep` to
-#     Ctrl-C and exits; a guest that reads two files ahead and then reads
+#     Ctrl-C and exits; a shell on a 40x132 terminal that reads its size,
+#     gets one SIGWINCH when it grows to 50x160 and shows on prism's
+#     screen every letter of a line typed wider than that; a guest that
+#     reads two files ahead and then reads
 #     the bytes the host and a second guest wrote over them; and `apk add`
 #     of a package from the test's mirror,
 #     refused until the guest trusts the mirror's CA, which then runs.
@@ -41,6 +44,7 @@
 
 import ritzlib.command { Child, Command, command }
 import ritzlib.fd { Fd, O_WRONLY, Pipe, SEEK_SET, fd_open, pipe }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.fs { chdir, copy_file, mkdir_all, read_file, write_file }
 import ritzlib.instant { Instant }
 import ritzlib.int_ops { parse_int }
@@ -49,12 +53,13 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.term { Pty }
+import ritzlib.term { Pty, Winsize, set_winsize }
 import ritzlib.time { sleep_ms }
 
 import boot_abi.cmdline { CmdlineWords, cmdline_init_words, word_value }
 import lib.hostpty { guest_pty }
 import lib.transcript { Transcript }
+import prism.term.screen { Cells }
 
 const HOME: StrView = "/home/harland"
 # What a login gives the programs it starts: HOME picks the Alpine root, so
@@ -158,6 +163,21 @@ const RA_READY: StrView = "ra-ready"
 const RB_WRITER: StrView = "printf G | dd of=$HOME/rb bs=1 seek=12288 conv=notrunc 2>/dev/null; echo rb-written"
 const RB_WRITTEN: StrView = "rb-written"
 const RA_SEEN: StrView = "ra-page3=H rb-page3=G"
+
+# The window a shell starts in, the one it is resized to, and a job that
+# says each SIGWINCH it gets with the size it reads then. The ticks show it
+# going on after the resize, so a second signal would have come.
+const WINDOW_ROWS: u16 = 40
+const WINDOW_COLS: u16 = 132
+const WIDER_ROWS: u16 = 50
+const WIDER_COLS: u16 = 160
+const WINCH_SCRIPT: StrView = "/home/harland/winch.sh"
+const WINCH_TRAP: StrView = "trap 'echo winch-$(stty size | tr \" \" x)' WINCH\n"
+const WINCH_LOOP: StrView = "echo winch-armed\nwhile :; do sleep 1; echo tick; done\n"
+const WINCH_SEEN: StrView = "winch-50x160"
+const TICKS_AFTER_WINCH: i64 = 2
+# Letters `echo` prints on a line longer than the window, typed after it.
+const LONG_LETTERS: i64 = 182
 
 # The last account of the store the test's image carries, and what `id`
 # prints of it.
@@ -298,9 +318,22 @@ struct Guest
     child: Child
 
 fn spawn_linux(words: [StrView], interactive: bool) -> Option<Guest>
-    var pty: Pty = match guest_pty()
+    let pty: Pty = match guest_pty()
         Ok(p) => p
         Err(_) => return None
+    spawn_on(pty, words, interactive)
+
+# An interactive guest on a fresh pty of `rows` by `cols`.
+fn spawn_sized(words: [StrView], rows: u16, cols: u16) -> Option<Guest>
+    let pty: Pty = match guest_pty()
+        Ok(p) => p
+        Err(_) => return None
+    if not resize(@pty, rows, cols)
+        return None
+    spawn_on(pty, words, true)
+
+fn spawn_on(made: Pty, words: [StrView], interactive: bool) -> Option<Guest>
+    var pty: Pty = made
     var cmd: Command = command(LINUX, words)
     cmd.environment(@LOGIN_ENV)
     var ends: Pipe = match pipe()
@@ -512,6 +545,97 @@ fn shell() -> i32
     eprint("\nlinuxinit: shell ok\n")
     0
 
+fn resize(pty: @Pty, rows: u16, cols: u16) -> bool
+    let ws = Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 }
+    set_winsize(pty.master_fd(), @ws).is_ok()
+
+# LONG_LETTERS letters, a to z over and over.
+fn long_letters() -> String
+    var text: String = string_new()
+    for i in 0..LONG_LETTERS
+        let _pushed: bool = text.push(('a' as u8) + ((i % 26) as u8))
+    text
+
+# The rows a terminal `cols` wide shows `text` in, each row's text.
+fn rows_of(text: StrView, cols: i64) -> Vec<StrView>
+    var rows: Vec<StrView> = vec_new<StrView>()
+    var at: i64 = 0
+    while at < text.len
+        let end: i64 = if at + cols < text.len then at + cols else text.len
+        rows.push(text.slice(at, end))
+        at = end
+    rows
+
+# A shell on a 40x132 terminal reads that size, a job in it gets one
+# SIGWINCH and the new size when the terminal grows to 50x160, and a line
+# typed wider than the window shows every letter on prism's screen.
+fn window() -> Result<(), InitError>
+    var script: String = string_new()
+    format_into(@&script, "{WINCH_TRAP}{WINCH_LOOP}")
+    match write_file(WINCH_SCRIPT, script.as_view())
+        Ok(_) => pass
+        Err(_) => return Err(InitError.Step("write ~/winch.sh"))
+    var words: [1]StrView = ["linux"]
+    var guest: Guest = match spawn_sized(@words, WINDOW_ROWS, WINDOW_COLS)
+        Some(g) => g
+        None => return Err(InitError.Step("spawn a shell on a 40x132 terminal"))
+    var seen: Transcript = Transcript.new()
+    let master: @Fd = guest.pty.master_fd()
+    if not seen.wait_text(master, PROMPT, POLLS)
+        return Err(InitError.Step("prompt on a 40x132 terminal"))
+    let sized: bool = run_line(@guest, @&seen, "stty size; echo mark-size\n", "mark-size")
+    if not sized or not seen.has_line("40 132")
+        return Err(InitError.Step("stty size on a 40x132 terminal"))
+    let prompts: i64 = seen.count(PROMPT)
+    if not send(@guest.pty, "sh ~/winch.sh\n") or not seen.wait_line(master, "winch-armed", POLLS)
+        return Err(InitError.Step("start the SIGWINCH job"))
+    if not resize(@guest.pty, WIDER_ROWS, WIDER_COLS)
+        return Err(InitError.Step("resize the terminal"))
+    if not seen.wait_line(master, WINCH_SEEN, POLLS)
+        return Err(InitError.Step("SIGWINCH with the new size"))
+    let ticks: i64 = seen.count("tick")
+    if not seen.wait_count(master, "tick", ticks + TICKS_AFTER_WINCH, POLLS)
+        return Err(InitError.Step("the job ticks on"))
+    # winch-armed, then the one resize's.
+    if seen.count("winch-") != 2
+        return Err(InitError.Step("one SIGWINCH for one resize"))
+    if not send_byte(@guest.pty, CTRL_C) or not seen.wait_count(master, PROMPT, prompts + 1, POLLS)
+        return Err(InitError.Step("Ctrl-C the SIGWINCH job"))
+    eprint("\nlinuxinit: window ok\n")
+    long_line(@guest, @&seen)?
+    if not send(@guest.pty, "exit\n") or not exited_with(waited(@&guest.child), 0)
+        return Err(InitError.Step("the 40x132 shell exits 0"))
+    Ok(())
+
+# A line wider than the 50x160 window: ash wraps it where the terminal
+# does, so prism's screen shows the prompt and every letter typed, row by
+# row, then echo's output.
+fn long_line(guest: @Guest, seen: @&Transcript) -> Result<(), InitError>
+    let letters: String = long_letters()
+    var line: String = string_new()
+    format_into(@&line, "echo {letters.as_view()}\n")
+    seen.clear()
+    if not run_line(guest, seen, line.as_view(), letters.as_view())
+        return Err(InitError.Step("echo a line wider than the window"))
+    var screen: Cells = Cells.new(WIDER_COLS as i64, WIDER_ROWS as i64)
+    screen.write(PROMPT)
+    screen.write(seen.text())
+    var typed: String = string_new()
+    format_into(@&typed, "{PROMPT}echo {letters.as_view()}")
+    var row: i64 = 0
+    for part in rows_of(typed.as_view(), WIDER_COLS as i64)
+        if not screen.row_eq(row, part)
+            eprint("\nlinuxinit: typed row {row} shows something else\n")
+            return Err(InitError.Step("the typed line on the screen"))
+        row += 1
+    for part in rows_of(letters.as_view(), WIDER_COLS as i64)
+        if not screen.row_eq(row, part)
+            eprint("\nlinuxinit: output row {row} shows something else\n")
+            return Err(InitError.Step("echo's output on the screen"))
+        row += 1
+    eprint("\nlinuxinit: long line ok\n")
+    Ok(())
+
 # Why a stage did not finish.
 enum InitError
     Step(StrView)           # this step failed; main prints it
@@ -623,6 +747,7 @@ fn read_ahead_sees_changes() -> Result<(), InitError>
 fn first_boot(mirror: u16) -> Result<(), InitError>
     if uname() != 0 or write_note() != 0 or shell() != 0
         return Err(InitError.Reported)
+    window()?
     read_ahead_sees_changes()?
     accounts()?
     install_package(mirror)?

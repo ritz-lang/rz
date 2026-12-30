@@ -21,8 +21,8 @@ import ritzlib.strview { StrView, strview_from_bytes }
 
 import boot_abi.portio { interrupt_window }
 import libvm.hyring {
-    OP_INPUT, OP_ROOM, OP_TIMER, WAIT_FOREVER, ring_has_done, ring_pending, ring_posted,
-    ring_submit, ring_take_done,
+    OP_INPUT, OP_ROOM, OP_TIMER, OP_WINDOW, WAIT_FOREVER, ring_has_done, ring_pending,
+    ring_posted, ring_submit, ring_take_done,
 }
 import libvm.load { plan_with, load_bias, Image, ImageError }
 import libvm.machine {
@@ -160,7 +160,8 @@ import lib.layout {
     MAP_GROWSDOWN, MAP_LOCKED, MAP_POPULATE, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE, MAP_TYPE,
     MSR_FS_BASE,
     MSR_LSTAR, MSR_SFMASK, MSR_STAR, NATIVE_CLOSE, NATIVE_CLOCK, NATIVE_EXIT, NATIVE_FSTAT,
-    NATIVE_GETDENTS, NATIVE_GETRANDOM, NATIVE_CHMOD, NATIVE_FCHMOD, NATIVE_FSYNC, NATIVE_LINK,
+    NATIVE_GETDENTS, NATIVE_GETRANDOM, NATIVE_TTY_GETWINSIZE,
+    NATIVE_CHMOD, NATIVE_FCHMOD, NATIVE_FSYNC, NATIVE_LINK,
     NATIVE_LSEEK, NATIVE_LSTAT, NATIVE_READLINK, NATIVE_SYMLINK, NATIVE_MKDIR, NATIVE_OPEN,
     NATIVE_POLL, NATIVE_READ, NATIVE_READ_NOW, NATIVE_FILE_START, NATIVE_RENAME, NATIVE_RMDIR,
     NATIVE_STAT, NATIVE_STATFS,
@@ -270,7 +271,7 @@ import lib.proc {
     NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, WaitTarget, WaitBy, STATUS_CONTINUED,
 }
 import lib.ttyline { is_terminal, line_event, LineEvent, LineNews }
-import driver_abi.wait { EVENT_DATA }
+import driver_abi.wait { EVENT_DATA, window_word }
 
 extern var __bss_start: u8
 extern var __bss_end: u8
@@ -572,6 +573,14 @@ var g_tty_gone: bool
 # Whether the host's stdin is a terminal, which the line buffer reads. Any
 # other stdin is read only by the guest's own reads of it.
 var g_stdin_tty: bool
+# The console's window: the host terminal's, or what TIOCSWINSZ set since.
+var g_window: WinSize
+# The host fd whose terminal's window the console follows, None for no
+# terminal; the window_word it last had; and whether a wait for it to
+# change is posted.
+var g_window_host: Option<i64>
+var g_host_window: u64
+var g_window_posted: bool
 # A synthesized file's bytes: the plan's SYNTH_BYTES at synth_gpa.
 var g_synth: [u8]
 var g_objs: *ObjTable
@@ -7801,6 +7810,7 @@ fn take_deferred_stop()
 
 fn termios_init()
     g_stdin_tty = host_tty(0)
+    window_init()
     for i in 0..TERM_BYTES
         g_termios[i] = 0
     g_termios[12] = 11 as u8
@@ -7892,6 +7902,7 @@ const FILE_RING_TASK: u64 = 0xFFFB
 # terminal's input, which may be a signal for a task that runs elsewhere, and
 # the time while a task sleeps, since a sleep ends only when lxk runs.
 fn post_idle_waits()
+    post_window_wait()
     if g_stdin_tty and not g_tty_gone and not g_tty_posted
         pump_tty()
         note_line()
@@ -7906,6 +7917,63 @@ fn post_idle_waits()
 fn post_timer()
     if not g_timer_posted
         g_timer_posted = post_on_ring(OP_TIMER, 0, 0, SLICE_MS as u64, TTY_RING_TASK)
+
+# The host's standard fds, 0 to 2.
+const STDIO_FDS: i64 = 3
+
+# The console's window from the host terminal on the first of fds 0-2 that
+# is one. With none, or one that reports no size, it is 0 by 0, as Linux
+# answers for a terminal no one sized (a serial line, a new pty).
+fn window_init()
+    g_window = WinSize { rows: 0, columns: 0, width: 0, height: 0 }
+    g_window_host = None
+    g_window_posted = false
+    for host in 0..STDIO_FDS
+        if host_tty(host)
+            match host_window(host)
+                Some(window) =>
+                    g_window_host = Some(host)
+                    g_host_window = window_word(window.rows, window.columns) as u64
+                    g_window = window
+                None => pass
+            return
+
+# The window of the terminal host fd `host` is, None when it has none.
+fn host_window(host: i64) -> Option<WinSize>
+    var raw: [WINSIZE_BYTES]u8 = [0; WINSIZE_BYTES]
+    if hypercall(NATIVE_TTY_GETWINSIZE, host, @raw[0] as i64, 0, 0) < 0
+        return None
+    Some(WinSize.read(raw))
+
+# Have the host say when its terminal's window changes.
+fn post_window_wait()
+    if g_window_posted
+        return
+    match g_window_host
+        Some(host) =>
+            let seen: u64 = g_host_window
+            g_window_posted = post_on_ring(OP_WINDOW, host as u64, seen, WAIT_FOREVER, TTY_RING_TASK)
+        None => pass
+
+# The posted window wait ended with `result`: the host terminal's window
+# word, or an errno once it has no window.
+fn window_wait_done(result: i64)
+    g_window_posted = false
+    if result < 0
+        g_window_host = None
+        return
+    g_host_window = result as u64
+    let rows: u16 = ((result >> 16) & 0xFFFF) as u16
+    let columns: u16 = (result & 0xFFFF) as u16
+    set_window(WinSize { rows: rows, columns: columns, width: 0, height: 0 })
+    post_window_wait()
+
+# The console's window is `next`: a change is SIGWINCH for the foreground.
+fn set_window(next: WinSize)
+    let was: WinSize = g_window
+    g_window = next
+    if not was.same(next)
+        signal_line_group(g_fg, SIGWINCH_NUM)
 
 # The posted terminal wait ended: input came.
 fn tty_wait_done()
@@ -9989,10 +10057,14 @@ fn read_stored(src: [u8], total: i64, fd: i64, va: u64, count: u64) -> i64
 
 fn ioctl_tty(request: u64, arg: u64) -> i64
     if request == TIOCGWINSZ
-        var raw: [8]u8 = [0; 8]
-        raw[0] = 24 as u8
-        raw[2] = 80 as u8
-        return copy_to_user_at(arg, @raw, 0, 8)
+        let raw: [WINSIZE_BYTES]u8 = g_window.bytes()
+        return copy_to_user_at(arg, @raw, 0, WINSIZE_BYTES)
+    if request == TIOCSWINSZ
+        var raw: [WINSIZE_BYTES]u8
+        if copy_from_user(arg, @raw, WINSIZE_BYTES) < 0
+            return EFAULT
+        set_window(WinSize.read(raw))
+        return 0
     match termios_call(request)
         Some(call) =>
             return match call
@@ -11462,6 +11534,7 @@ fn apply_ring()
                         rerun = true
                     OP_TIMER =>
                         g_timer_posted = false
+                    OP_WINDOW => window_wait_done(slot.result)
                     OP_NET => net_answered(slot.task as i64)
                     OP_NET_CLOSE =>
                         g_socks.closed(slot.fd as i64)
