@@ -1,7 +1,7 @@
 # Host descriptors shared by guest slots: closed with the last slot.
 import lib.fd {
     ClosePlan, FdAccess, FdFail, FdTable, HostRefs, SyncPlan,
-    FD_CAP, FD_CHUNK, FD_CHUNKS, HOST_FD_CAP,
+    FD_CAP, FD_CHUNK, FD_CHUNKS, FD_OPEN_DEFAULT, HOST_FD_CAP,
 }
 import lib.filekey { FileKey }
 import lib.linux { bytes_view }
@@ -221,28 +221,51 @@ fn test_socketpair_end_reads_one_pipe_and_writes_another() -> i32
             assert false, "a live slot closes"
     0
 
-# Linux's default RLIMIT_NOFILE: a server holds a thousand connections.
-[[test]]
-fn test_fd_table_holds_1024_descriptors_and_refuses_the_next() -> i32
-    assert FD_CAP == 1024, "the soft limit Linux starts a process with"
-    var backing: FdBacking = FdBacking.new()
-    var table: FdTable = stdio_table(backing.chunks())
-    var n: i64 = 3
-    while n < FD_CAP
+# Every descriptor from `from` below `limit` comes in order, and the next
+# is Full.
+[[test_helper]]
+fn fill_to(table: @&FdTable, from: i64, limit: i64)
+    for n in from..limit
         match table.dup(0)
             Ok(fd) =>
                 assert fd == n, "the lowest free descriptor"
             Err(_) =>
-                assert false, "every descriptor below the cap"
-        n += 1
+                assert false, "every descriptor below the limit"
     match table.dup(0)
         Ok(_) =>
-            assert false, "past the cap"
+            assert false, "past the limit"
         Err(e) =>
             match e
                 Full => pass
                 Bad | Long | Exhausted =>
                     assert false, "Full, which lxk answers EMFILE"
+
+# Linux's default RLIMIT_NOFILE, 1024 soft and 4096 hard: a server holds a
+# thousand connections, and may raise its limit to hold four.
+[[test]]
+fn test_fd_table_holds_descriptors_below_the_soft_limit() -> i32
+    assert FD_OPEN_DEFAULT == 1024, "the soft limit Linux starts a process with"
+    assert FD_CAP == 4096, "the hard one"
+    var backing: FdBacking = FdBacking.new()
+    var table: FdTable = stdio_table(backing.chunks())
+    fill_to(@&table, 3, FD_OPEN_DEFAULT)
+    table.set_open_max(FD_CAP as u64)
+    fill_to(@&table, FD_OPEN_DEFAULT, FD_CAP)
+    0
+
+# A lowered limit refuses new descriptors at or past it and leaves those
+# open; it is never more than the table holds.
+[[test]]
+fn test_fd_a_lowered_limit_keeps_what_is_open() -> i32
+    var backing: FdBacking = FdBacking.new()
+    var table: FdTable = stdio_table(backing.chunks())
+    table.set_open_max(3)
+    assert table.dup(0).is_err(), "EMFILE"
+    assert table.dup2(0, 3).is_err(), "dup2 past the limit is EBADF"
+    assert table.host_of(2) == 2, "stderr stays"
+    table.set_open_max(1 << 40)
+    assert table.dup2(0, FD_CAP - 1).is_ok(), "the last descriptor"
+    assert table.dup2(0, FD_CAP).is_err(), "none past the table"
     0
 
 [[test]]
@@ -422,6 +445,7 @@ fn test_fd_dup2_to_a_high_descriptor_takes_only_its_chunk() -> i32
     var backing: FdBacking = FdBacking.new()
     let chunks = backing.chunks()
     var table: FdTable = stdio_table(chunks)
+    table.set_open_max(FD_CAP as u64)
     let before: i64 = chunks.free()
     assert table.dup2(1, FD_CAP - 1).is_ok(), "the last descriptor"
     assert chunks.free() == before - 1, "one chunk"

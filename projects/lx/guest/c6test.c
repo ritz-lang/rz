@@ -5326,6 +5326,98 @@ static void test_wide_program(void) {
     sys1(SYS_unlink, far);
 }
 
+#define F_SETPIPE_SZ 1031
+#define F_GETPIPE_SZ 1032
+#define FIONREAD 0x541B
+#define EBUSY 16
+#define EMFILE 24
+#define RLIMIT_NOFILE 7
+
+static char pipe_bytes[65536];
+
+/* A pipe holds 64 KiB, as on Linux. F_SETPIPE_SZ rounds up to a power of
+ * two pages, and refuses a size below what the pipe holds (EBUSY), past
+ * /proc/sys/fs/pipe-max-size (EPERM) and past 2 GiB (EINVAL). */
+static void test_pipe_sizes(void) {
+    int ends[2];
+    sys2(SYS_pipe2, ends, O_NONBLOCK);
+    i64 r = sys3(SYS_fcntl, ends[1], F_GETPIPE_SZ, 0);
+    check("a pipe holds 64 KiB", r == 65536, r);
+    i64 total = 0;
+    for (r = 1; r > 0; total += r > 0 ? r : 0) {
+        r = sys3(SYS_write, ends[1], pipe_bytes, 4096);
+    }
+    check("a nonblocking pipe fills to its size", total == 65536 && r == -EAGAIN, total);
+    int queued = 0;
+    r = sys3(SYS_ioctl, ends[0], FIONREAD, &queued);
+    check("FIONREAD of a pipe", r == 0 && queued == 65536, queued);
+    r = sys3(SYS_fcntl, ends[0], F_SETPIPE_SZ, 4096);
+    check("F_SETPIPE_SZ below what the pipe holds", r == -EBUSY, r);
+    r = sys3(SYS_fcntl, ends[1], F_SETPIPE_SZ, 65537);
+    check("F_SETPIPE_SZ rounds up to a power of two pages", r == 131072, r);
+    r = sys3(SYS_read, ends[0], pipe_bytes, sizeof(pipe_bytes));
+    check("one read takes all a pipe holds", r == 65536, r);
+    r = sys3(SYS_fcntl, ends[0], F_SETPIPE_SZ, 0);
+    check("F_SETPIPE_SZ 0 is a page", r == 4096, r);
+    r = sys3(SYS_write, ends[1], pipe_bytes, 8192);
+    check("a write fills a one-page pipe", r == 4096, r);
+    sys3(SYS_read, ends[0], pipe_bytes, 4096);
+    i64 n = slurp("/proc/sys/fs/pipe-max-size");
+    check("/proc/sys/fs/pipe-max-size", n == 8 && has(buf, n, "1048576\n"), n);
+    r = sys3(SYS_fcntl, ends[1], F_SETPIPE_SZ, 1048576);
+    check("F_SETPIPE_SZ to pipe-max-size", r == 1048576, r);
+    r = sys3(SYS_fcntl, ends[1], F_SETPIPE_SZ, 1048577);
+    check("F_SETPIPE_SZ past pipe-max-size", r == -EPERM, r);
+    r = sys3(SYS_fcntl, ends[1], F_SETPIPE_SZ, (1UL << 31) + 1);
+    check("F_SETPIPE_SZ past 2 GiB", r == -EINVAL, r);
+    sys1(SYS_close, ends[0]);
+    sys1(SYS_close, ends[1]);
+    int pair[2];
+    sys4(SYS_socketpair, 1, 1, 0, (i64)pair);
+    r = sys3(SYS_fcntl, pair[0], F_GETPIPE_SZ, 0);
+    check("F_GETPIPE_SZ of a socket", r == -EBADF, r);
+    sys1(SYS_close, pair[0]);
+    sys1(SYS_close, pair[1]);
+}
+
+static int pipe_fds[4096];
+
+/* Pipes until EMFILE, from descriptor `*count` on; the highest descriptor. */
+static i64 pipes_until_full(int *count, i64 *err) {
+    i64 highest = -1;
+    for (;;) {
+        int ends[2];
+        *err = sys1(SYS_pipe, ends);
+        if (*err != 0) {
+            return highest;
+        }
+        pipe_fds[(*count)++] = ends[0];
+        pipe_fds[(*count)++] = ends[1];
+        highest = ends[1];
+    }
+}
+
+/* As on Linux, a process starts with 1024 descriptors and may raise its
+ * limit to 4096; pipes fill either. */
+static void test_pipe_count(void) {
+    u64 lim[2] = {0, 0};
+    sys4(SYS_prlimit64, 0, RLIMIT_NOFILE, 0, lim);
+    check("RLIMIT_NOFILE is 1024, 4096 hard", lim[0] == 1024 && lim[1] == 4096, (i64)lim[0]);
+    int count = 0;
+    i64 err = 0;
+    i64 highest = pipes_until_full(&count, &err);
+    check("pipes fill the soft limit", err == -EMFILE && highest >= 1022, highest);
+    u64 raised[2] = {4096, 4096};
+    i64 r = sys4(SYS_prlimit64, 0, RLIMIT_NOFILE, raised, 0);
+    check("RLIMIT_NOFILE raised to the hard limit", r == 0, r);
+    highest = pipes_until_full(&count, &err);
+    check("pipes fill the raised limit", err == -EMFILE && highest >= 4094, highest);
+    for (int i = 0; i < count; i++) {
+        sys1(SYS_close, pipe_fds[i]);
+    }
+    sys4(SYS_prlimit64, 0, RLIMIT_NOFILE, lim, 0);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -5375,6 +5467,8 @@ int main(void) {
     test_file_calls();
     test_shared_file_stores();
     test_limits();
+    test_pipe_sizes();
+    test_pipe_count();
     test_startup();
     test_handlers();
     test_sigchld();
