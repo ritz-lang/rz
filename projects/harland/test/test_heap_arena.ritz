@@ -31,12 +31,16 @@ var g_refuse_commit: bool = false
 var g_commit_then_refuse: bool = false
 var g_refuse_release: bool = false
 var g_released_pages: i64 = 0
+# Commits touching [g_held_lo, g_held_hi) are refused, as the kernel refuses
+# released pages still waiting for their flush. Empty when both are 0.
+var g_held_lo: u64 = 0
+var g_held_hi: u64 = 0
 
 fn page_of(addr: u64) -> i64
     ((addr - g_base) / PAGE) as i64
 
 fn fake_commit(start: u64, end: u64) -> bool
-    if g_refuse_commit
+    if g_refuse_commit or (start < g_held_hi and g_held_lo < end)
         return false
     g_commits += 1
     for i in page_of(start)..page_of(end)
@@ -66,6 +70,8 @@ fn arena_of(bytes: u64) -> HeapArena
     g_commit_then_refuse = false
     g_refuse_release = false
     g_released_pages = 0
+    g_held_lo = 0
+    g_held_hi = 0
     let pages = ArenaPages { commit: fake_commit, release: fake_release }
     HeapArena.over(g_base, bytes, pages)
 
@@ -431,5 +437,66 @@ fn test_heap_arena_a_block_freed_into_a_released_one_trims_again() -> i32
     give(@&arena, p)
     assert arena.trim(ALL).released, "merged back, its pages are released again"
     assert committed_pages(ARENA_PAGES) <= 3, "all of them"
+    give(@&arena, kept)
+    0
+
+# The pages of [lo, hi) held from commits: a trim released them and their
+# flush has not come yet.
+fn hold_pages(lo: u64, hi: u64)
+    g_held_lo = lo / PAGE * PAGE
+    g_held_hi = (hi + PAGE - 1) / PAGE * PAGE
+
+# Whether [lo, hi) lies wholly outside the held pages.
+fn clear_of_held(lo: u64, hi: u64) -> bool
+    hi <= g_held_lo or lo >= g_held_hi
+
+[[test]]
+fn test_heap_arena_a_held_first_fit_passes_to_the_next_block() -> i32
+    var arena = arena_of(ARENA_BYTES)
+    let a: *u8 = got(@&arena, 40 * PAGE)
+    let gap: *u8 = got(@&arena, 100)
+    let b: *u8 = got(@&arena, 40 * PAGE)
+    let gap2: *u8 = got(@&arena, 100)
+    give(@&arena, a)
+    give(@&arena, b)
+    arena.trim(ALL)
+    # b, freed last, heads the free list: the first block that fits.
+    hold_pages(b as u64 - ARENA_HEADER, b as u64 + 40 * PAGE)
+    let p: *u8 = got(@&arena, 30 * PAGE)
+    let at: u64 = p as u64
+    assert clear_of_held(at - ARENA_HEADER, at + 30 * PAGE), "served outside the held block"
+    assert all_committed(p, 30 * PAGE), "from pages it committed"
+    assert arena.check(), "the free list is whole"
+    give(@&arena, p)
+    give(@&arena, gap)
+    give(@&arena, gap2)
+    assert arena.check(), "and after the frees"
+    0
+
+# Growth merges into a free last block whose pages are held: the request is
+# served from the grown pages at its end, with no flush in between, as a
+# caller holding a lock needs.
+[[test]]
+fn test_heap_arena_growth_into_a_held_last_block_serves_from_its_end() -> i32
+    let old: u64 = 32 * PAGE
+    var arena = arena_of(old)
+    let kept: *u8 = got(@&arena, 100)
+    let last: *u8 = got(@&arena, old - 4 * ARENA_HEADER - ARENA_MIN_BLOCK)
+    give(@&arena, last)
+    arena.trim(ALL)
+    hold_pages(g_base, g_base + old)
+    assert arena.alloc(20 * PAGE).is_none(), "only the held block holds it"
+    arena.grow(24 * PAGE)
+    assert arena.check(), "the growth merged into the held block"
+    let p: *u8 = got(@&arena, 20 * PAGE)
+    let at: u64 = p as u64
+    assert clear_of_held(at - ARENA_HEADER, at + 20 * PAGE), "served from the grown pages"
+    assert all_committed(p, 20 * PAGE), "which it committed"
+    assert arena.check(), "the free list is whole"
+    hold_pages(0, 0)
+    give(@&arena, p)
+    assert arena.check(), "the block merges back into the free one before it"
+    let whole: *u8 = got(@&arena, 50 * PAGE)
+    give(@&arena, whole)
     give(@&arena, kept)
     0

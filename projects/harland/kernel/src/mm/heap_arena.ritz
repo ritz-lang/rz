@@ -22,8 +22,11 @@
 # with none released, and so does one whose refused commit mapped pages. An
 # allocation commits the pages of the block it takes before it touches
 # them, and a commit refused leaves the arena as it was: the kernel refuses
-# a page that is released and not yet settled. mm/heap.ritz maps pages at
-# `end` and calls grow.
+# a page that is released and not yet settled. Such a block is no
+# out-of-memory: the allocation takes the request from the block's end, or
+# passes to the next block, so a released last block that growth merged
+# new pages into serves from those pages. mm/heap.ritz maps pages at `end`
+# and calls grow.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -233,16 +236,52 @@ impl HeapArena
         b.next = 0
         Some((addr + ARENA_HEADER) as *u8)
 
+    # Take `total` bytes from the end of the free block at `addr`, which
+    # stays free and listed with the rest: for a block whose start can't be
+    # committed, such as a released last block that growth merged new pages
+    # into. The payload address, or None (nothing changed) when the rest
+    # can't be a block or the end's pages can't be committed.
+    fn take_end(self: @&HeapArena, addr: u64, total: u64) -> Option<*u8>
+        let b: *BlockHeader = header(addr)
+        if b.size < total + ARENA_MIN_BLOCK
+            return None
+        let rest: u64 = b.size - total
+        let used: u64 = addr + rest
+        # The rest's new footer, just before the block, through its end.
+        let commit: fn(u64, u64) -> bool = self.pages.commit
+        if not commit(page_down(used - WORD), page_up(used + total))
+            return None
+        b.size = rest
+        *footer(addr, rest) = rest
+        self.free_size -= total
+        let u: *BlockHeader = header(used)
+        u.size = total
+        u.magic = BLOCK_MAGIC
+        u.flags = FLAG_PREV_FREE
+        u.next = 0
+        let next: *BlockHeader = header(used + total)
+        next.flags = next.flags & (0xFFFFFFFFFFFFFFFF ^ FLAG_PREV_FREE)
+        Some((used + ARENA_HEADER) as *u8)
+
     # `size` bytes, 8-byte aligned, from the first free block that holds
-    # them; None when none does (grow, then ask again).
+    # them and whose pages commit, from its start or else its end; None when
+    # none does (grow, then ask again). A block with pages waiting for their
+    # flush is passed over, not an out-of-memory: a caller holding a lock
+    # can't wait for that flush.
     pub fn alloc(self: @&HeapArena, size: u64) -> Option<*u8>
         let total: u64 = block_size_for(size)?
         var at: u64 = self.free_list
         while at != 0
             let b: *BlockHeader = header(at)
+            let next: u64 = b.next
             if b.size >= total
-                return self.take(at, total)
-            at = b.next
+                match self.take(at, total)
+                    Some(p) => return Some(p)
+                    None => pass
+                match self.take_end(at, total)
+                    Some(p) => return Some(p)
+                    None => pass
+            at = next
         None
 
     # Give back a block alloc returned, merging it with free neighbours.
