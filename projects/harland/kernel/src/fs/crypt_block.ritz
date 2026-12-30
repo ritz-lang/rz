@@ -28,6 +28,10 @@
 # itself, so each XTS sector, and the key schedule, runs with interrupts
 # disabled (arch/x86_64/kernel_vectors.ritz).
 #
+# Every transfer is counted in the device's meter: a write's sectors as
+# sealed, a read's as opened, the never-written ones a read skips included.
+# The meter has one writer, the BSP.
+#
 # `sector_bytes` is the device's logical block size. Goliath uses 512-byte
 # sectors; a 4 KiB device works the same way, with 16 header sectors.
 # docs/FULL_DISK_ENCRYPTION.md, "Cipher".
@@ -35,6 +39,7 @@
 import ritzlib.endian { endian_write_u64_be }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView }
 import cryptosec.aes_xts { Aes256Xts }
 import cryptosec.chacha20 { ChaCha20Key, chacha20_xor_in }
 import cryptosec.crypto_error { CryptoError }
@@ -42,6 +47,7 @@ import cryptosec.mem { mem_burn_stack }
 import arch.x86_64.kernel_vectors { KernelVectors }
 import syscall.errno { Errno }
 import goliath.block_store { BlockDevice }
+import goliath.crypt_meter { CryptClock, CryptMeter }
 
 # Payload cipher ids from the on-disk header. A reader refuses an id it does
 # not implement rather than guessing.
@@ -103,6 +109,7 @@ pub struct CryptDevice
     volume_id: [4]u8
     sector_bytes: u32
     header_sectors: u64
+    meter: CryptMeter           # writes encrypted, reads decrypted
 
 impl CryptDevice
     # A device with no volume and no key: every transfer is refused until
@@ -116,7 +123,22 @@ impl CryptDevice
             volume_id: [0; 4],
             sector_bytes: CRYPT_SECTOR_512,
             header_sectors: 0,
+            meter: CryptMeter.zero(),
         }
+
+    # What it has encrypted and decrypted since it was made.
+    pub fn meter(self: @CryptDevice) -> CryptMeter
+        self.meter
+
+    # True between crypt_attach and a wipe.
+    pub fn is_attached(self: @CryptDevice) -> bool
+        self.header_sectors != 0
+
+    # The payload cipher's name: chacha20 or xts.
+    pub fn cipher_name(self: @CryptDevice) -> StrView
+        match self.cipher
+            SectorCipher.ChaCha20 => "chacha20"
+            SectorCipher.Xts => "xts"
 
     # Payload capacity in sectors: the device without its two headers.
     fn payload_sectors(self: @CryptDevice) -> u64
@@ -227,7 +249,11 @@ fn crypt_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     let rc: i32 = f(state.inner.dev, state.header_sectors + lba, count, buf)
     if rc != 0
         return rc
-    if not state.crypt_sectors(lba, state.transfer(count, buf), Transfer.Decrypt)
+    let data: [u8] = state.transfer(count, buf)
+    let clock: CryptClock = CryptClock.start()
+    let opened: bool = state.crypt_sectors(lba, data, Transfer.Decrypt)
+    clock.stop(@&state.meter.open, data.len)
+    if not opened
         return Errno.Io as i32
     0
 
@@ -249,7 +275,10 @@ fn crypt_write(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
         let all: [u8] = @g_bounce
         let bounce: [u8] = all[0..len]
         bounce.copy_from(plain.slice(at, at + len))
-        if not state.crypt_sectors(lba + done, bounce, Transfer.Encrypt)
+        let clock: CryptClock = CryptClock.start()
+        let sealed: bool = state.crypt_sectors(lba + done, bounce, Transfer.Encrypt)
+        clock.stop(@&state.meter.seal, len)
+        if not sealed
             bounce.secure_zero()
             return Errno.Io as i32
         let rc: i32 = f(state.inner.dev, state.header_sectors + lba + done, n as u32, bounce.ptr)

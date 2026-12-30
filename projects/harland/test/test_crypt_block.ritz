@@ -15,6 +15,7 @@ import ritzlib.span { span_from_ptr }
 import cryptosec.chacha20 { chacha20_xor }
 import cryptosec.cpuid { cpu_has_aes_ni }
 import goliath.block_store { BlockDevice }
+import goliath.crypt_meter { CryptMeter }
 import fs.crypt_block
 
 # ---------------------------------------------------------------------------
@@ -690,4 +691,63 @@ fn test_crypt_xts_self_test_passes() -> i32
         assert not crypt_xts_self_test(), "XTS refuses without AES-NI"
         return 0
     assert crypt_xts_self_test(), "IEEE 1619 through the crypt layer"
+    0
+
+# ---------------------------------------------------------------------------
+# Meter
+# ---------------------------------------------------------------------------
+
+# A write is counted as sealed and a read as opened, a call per transfer
+# over all its bytes, never-written sectors a read skips included.
+[[test]]
+fn test_crypt_meter_counts_each_write_as_sealed_and_each_read_as_opened() -> i32
+    var ram: RamDisk = test_disk(8, CRYPT_SECTOR_512)
+    var crypt: CryptDevice = CryptDevice.unattached()
+    assert attach_ok(@ram, @crypt, 8, CRYPT_SECTOR_512), "attached"
+    let dev: BlockDevice = crypt.block_device()
+    var buf: Vec<u8> = vec_zeroed<u8>(3 * 512)
+    fill(buf.as_ptr(), 3 * 512, 0x11)
+    assert dev_write(dev, 1, 3, buf.as_ptr()) == 0
+    assert dev_read(dev, 1, 3, buf.as_ptr()) == 0
+    assert dev_read(dev, 4, 2, buf.as_ptr()) == 0, "two sectors never written"
+    let m: CryptMeter = crypt.meter()
+    ram_free(@ram)
+    assert m.seal.calls == 1
+    assert m.seal.bytes == 1536
+    assert m.open.calls == 2
+    assert m.open.bytes == 2560
+    assert m.open.cycles > 0, "the time is counted"
+    assert m.open.slowest > 0
+    0
+
+# A write longer than the bounce buffer is encrypted a piece at a time,
+# each piece a call.
+[[test]]
+fn test_crypt_meter_counts_a_long_write_a_piece_at_a_time() -> i32
+    let count: u32 = 513
+    let len: i64 = count as i64 * 512
+    var ram: RamDisk = test_disk(count as u64, CRYPT_SECTOR_512)
+    var crypt: CryptDevice = CryptDevice.unattached()
+    assert attach_ok(@ram, @crypt, count as u64, CRYPT_SECTOR_512), "attached"
+    var buf: Vec<u8> = vec_zeroed<u8>(len)
+    fill(buf.as_ptr(), len, 0x22)
+    assert dev_write(crypt.block_device(), 0, count, buf.as_ptr()) == 0
+    let m: CryptMeter = crypt.meter()
+    ram_free(@ram)
+    assert m.seal.calls == 2, "256 KiB, then one sector"
+    assert m.seal.bytes == len as u64
+    assert m.open.calls == 0
+    0
+
+[[test]]
+fn test_crypt_cipher_name_is_the_header_cipher() -> i32
+    var ram: RamDisk = test_disk(5, CRYPT_SECTOR_512)
+    var crypt: CryptDevice = CryptDevice.unattached()
+    assert attach_ok(@ram, @crypt, 5, CRYPT_SECTOR_512), "attached"
+    assert crypt.cipher_name().eq("chacha20")
+    if cpu_has_aes_ni() != 0
+        var xts: CryptDevice = CryptDevice.unattached()
+        assert attach_xts(@ram, @xts, 5, CRYPT_SECTOR_512), "attached"
+        assert xts.cipher_name().eq("xts")
+    ram_free(@ram)
     0

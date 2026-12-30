@@ -243,10 +243,14 @@ pub fn virtio_blk_flush(dev: *VirtioBlkDevice) -> i32
     0
 """
 
-# kfs.ritz debounces a save on close with time_ns; this harness never
-# saves, so a clock that never advances is enough to compile.
+# kfs.ritz debounces a save on close with time_ns and reports cipher time
+# by tsc_hz; this harness never saves or reads /sys, so a clock that never
+# advances is enough to compile.
 TSC_STUB = """\
 pub fn time_ns() -> u64
+    0
+
+pub fn tsc_hz() -> u64
     0
 """
 
@@ -285,7 +289,7 @@ STUBS = {
     "arch/x86_64/tsc.ritz": TSC_STUB,
     "drivers/rtc.ritz": RTC_STUB,
 }
-REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "arch/x86_64/kernel_vectors.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/path_stats.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/storage_setup.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/system_sets.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/crypt_volume.ritz", "fs/sealed_pool.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz", "mm/heap_use.ritz", "fs/live_file.ritz", "fs/live_table.ritz", "sync/spin.ritz"]
+REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "arch/x86_64/kernel_vectors.ritz", "fs/scrub_pace.ritz", "fs/lost_files.ritz", "fs/kfs.ritz", "fs/file_clock.ritz", "fs/publish.ritz", "fs/file_gens.ritz", "fs/held_file.ritz", "fs/path_stats.ritz", "fs/persist.ritz", "fs/homes.ritz", "fs/home_keys.ritz", "fs/layout.ritz", "fs/route.ritz", "fs/open_plan.ritz", "fs/vfs.ritz", "fs/storage_claim.ritz", "fs/storage_detect.ritz", "fs/storage_setup.ritz", "fs/g2.ritz", "fs/pool_glue.ritz", "fs/root_pool.ritz", "fs/system_sets.ritz", "fs/root_seed.ritz", "fs/root_disk.ritz", "fs/links.ritz", "fs/tar.ritz", "fs/initramfs.ritz", "fs/block_key.ritz", "fs/crypt_block.ritz", "fs/storage_crypt.ritz", "fs/crypt_volume.ritz", "fs/sealed_pool.ritz", "fs/space.ritz", "fs/ram_cap.ritz", "syscall/errno.ritz", "mm/heap_use.ritz", "fs/live_file.ritz", "fs/live_table.ritz", "sync/spin.ritz"]
 
 
 # Each scenario is a module whose `run_<name>` is the scenario's program; `t`

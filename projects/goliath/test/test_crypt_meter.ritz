@@ -1,0 +1,241 @@
+# What sealing and opening cost (crypt_meter.ritz): the tallies, a sealer's
+# calls counted under its purpose, a dataset's file records counted as its
+# own, the record cache's hits, misses and re-opens, and each dataset's key
+# state.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import goliath.crypt_meter { CryptTally, CryptMeter, crypt_metering }
+import goliath.pool_key {
+    MachineKey, KeyTable, KeyPurpose, Keyring, PoolKeys, SealTag, SealedBy, Sealer
+}
+import goliath.record { RecordSize, DEFAULT_RECORD_SIZE }
+import goliath.record_cache { CacheCounts }
+import goliath.txg { Groups, DatasetCrypt }
+import goliath.file_data { file_read, file_write }
+import test.support.tree_disk { TreeDisk, TableSpace }
+import test.support.sealers { dataset_writers, reader_of }
+import test.support.file_volume { volume, at, bytes_of, created, committed }
+
+const INO: u64 = 7
+const PIECE: i64 = 4096
+const TEXT: i64 = 4096
+
+[[test]]
+fn test_crypt_tally_sums_calls_bytes_and_time_and_keeps_the_slowest() -> i32
+    var t: CryptTally = CryptTally.zero()
+    t.note(100, 7)
+    t.note(50, 30)
+    t.note(10, 2)
+    assert t.calls == 3
+    assert t.bytes == 160
+    assert t.cycles == 39
+    assert t.slowest == 30
+    0
+
+[[test]]
+fn test_crypt_tally_plus_adds_and_takes_the_slower_slowest() -> i32
+    var a: CryptTally = CryptTally.zero()
+    a.note(1, 5)
+    var b: CryptTally = CryptTally.zero()
+    b.note(2, 9)
+    b.note(3, 1)
+    let both: CryptTally = a.plus(b)
+    assert both.calls == 3
+    assert both.bytes == 6
+    assert both.cycles == 15
+    assert both.slowest == 9
+    assert a.plus(CryptTally.zero()).slowest == 5, "a zero tally changes nothing"
+    0
+
+[[test]]
+fn test_crypt_tally_since_is_what_was_counted_after_a_reading() -> i32
+    var t: CryptTally = CryptTally.zero()
+    t.note(10, 4)
+    let earlier: CryptTally = t
+    t.note(20, 6)
+    let after: CryptTally = t.since(earlier)
+    assert after.calls == 1
+    assert after.bytes == 20
+    assert after.cycles == 6
+    0
+
+fn key_of(seed: u8) -> MachineKey
+    MachineKey.new([seed; 32])
+
+# The keys of a pool's first writing mount under `master`.
+[[test_helper]]
+fn first_keys(master: @MachineKey) -> PoolKeys
+    let empty: KeyTable = KeyTable.new()
+    match PoolKeys.new(master, @empty, [7; 16])
+        Ok(k) => k
+        Err(_) =>
+            assert false, "an empty table takes an entry"
+            unreachable("asserted")
+
+# Seal TEXT bytes under `keys.space` and open them with `reader`, refused or
+# not as `flipped` says.
+[[test_helper]]
+fn seal_then_open(keys: @&PoolKeys, reader: @Sealer, flipped: bool)
+    let text: Vec<u8> = bytes_of(TEXT, 3)
+    var ct: Vec<u8> = vec_zeroed<u8>(TEXT)
+    var back: Vec<u8> = vec_zeroed<u8>(TEXT)
+    let sealed: SealTag = match keys.space.seal("aad", text[0..TEXT], ct[0..TEXT])
+        Ok(s) => s
+        Err(_) =>
+            assert false, "seal"
+            SealTag.plain()
+    if flipped
+        ct.set(0, ct.get(0) ^ 1)
+    let opened: bool = reader.open(@sealed, "aad", ct[0..TEXT], back[0..TEXT]).is_ok()
+    assert opened == not flipped, "a flipped byte is refused"
+
+[[test]]
+fn test_a_sealer_counts_its_seals_and_opens_under_its_purpose() -> i32
+    let master: MachineKey = key_of(1)
+    var keys: PoolKeys = first_keys(@master)
+    let reader: Sealer = reader_of(@master, @keys.table, KeyPurpose.Space)
+    let space: CryptMeter = KeyPurpose.Space.meter()
+    let data: CryptMeter = KeyPurpose.Data.meter()
+    seal_then_open(@&keys, @reader, false)
+    seal_then_open(@&keys, @reader, true)
+    let now: CryptMeter = KeyPurpose.Space.meter()
+    assert now.seal.since(space.seal).calls == 2
+    assert now.seal.since(space.seal).bytes == (2 * TEXT) as u64
+    assert now.open.since(space.open).calls == 2, "a refused open is counted"
+    assert now.open.since(space.open).bytes == (2 * TEXT) as u64
+    assert now.open.since(space.open).cycles > 0, "the time is counted"
+    assert now.open.slowest > 0
+    let after: CryptMeter = KeyPurpose.Data.meter()
+    assert after.open.since(data.open).calls == 0, "another purpose counts nothing"
+    assert after.seal.since(data.seal).calls == 0
+    0
+
+[[test]]
+fn test_a_sealer_counts_nothing_while_metering_is_stopped() -> i32
+    let master: MachineKey = key_of(2)
+    var keys: PoolKeys = first_keys(@master)
+    let reader: Sealer = reader_of(@master, @keys.table, KeyPurpose.Space)
+    let before: CryptMeter = KeyPurpose.Space.meter()
+    crypt_metering(false)
+    seal_then_open(@&keys, @reader, false)
+    crypt_metering(true)
+    let now: CryptMeter = KeyPurpose.Space.meter()
+    assert now.seal.since(before.seal).calls == 0
+    assert now.open.since(before.open).calls == 0
+    seal_then_open(@&keys, @reader, false)
+    assert KeyPurpose.Space.meter().open.since(before.open).calls == 1, "and again once started"
+    0
+
+# A file of one full default-size record, written into `g`.
+[[test_helper]]
+fn one_record_file(g: @&Groups<TreeDisk, TableSpace>) -> Vec<u8>
+    created(g, INO)
+    let data: Vec<u8> = bytes_of(DEFAULT_RECORD_SIZE, 5)
+    match file_write(g, INO, 0, data[0..data.len()], at(2), RecordSize.standard())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+    data
+
+# Read the file's first PIECE bytes and check them against `want`.
+[[test_helper]]
+fn read_first_piece(g: @&Groups<TreeDisk, TableSpace>, want: @Vec<u8>)
+    var piece: [4096]u8 = [0; 4096]
+    match file_read(g, INO, 0, @piece)
+        Ok(n) =>
+            assert n == PIECE, "a whole piece"
+        Err(_) =>
+            assert false, "read"
+    for i in 0..PIECE
+        assert piece[i] == want.get(i), "the file's bytes"
+
+# What the selected dataset's crypt counters are.
+[[test_helper]]
+fn crypt_of_selected(g: @Groups<TreeDisk, TableSpace>) -> DatasetCrypt
+    match g.crypt_of(g.dataset())
+        Some(c) => c
+        None =>
+            assert false, "the selected dataset is loaded"
+            unreachable("asserted")
+
+[[test]]
+fn test_a_sealed_dataset_counts_its_records_seals_and_opens_as_its_own() -> i32
+    var g = volume()
+    g.load_data_key(Some(dataset_writers(0x5A, [0x11; 16])))
+    let start: DatasetCrypt = crypt_of_selected(@g)
+    let data: Vec<u8> = one_record_file(@&g)
+    committed(@&g)
+    let written: DatasetCrypt = crypt_of_selected(@g)
+    assert written.data.seal.since(start.data.seal).calls == 1, "one record sealed"
+    assert written.data.seal.since(start.data.seal).bytes == DEFAULT_RECORD_SIZE as u64
+    read_first_piece(@&g, @data)
+    read_first_piece(@&g, @data)
+    let read: DatasetCrypt = crypt_of_selected(@g)
+    assert read.data.open.since(written.data.open).calls == 2, "the record is opened at each read"
+    assert read.data.open.since(written.data.open).bytes == (2 * DEFAULT_RECORD_SIZE) as u64
+    0
+
+[[test]]
+fn test_the_record_cache_counts_hits_misses_and_sealed_records_opened_again() -> i32
+    var g = volume()
+    g.load_data_key(Some(dataset_writers(0x5A, [0x11; 16])))
+    let data: Vec<u8> = one_record_file(@&g)
+    committed(@&g)
+    let before: CacheCounts = g.records().counts()
+    read_first_piece(@&g, @data)
+    read_first_piece(@&g, @data)
+    read_first_piece(@&g, @data)
+    let after: CacheCounts = g.records().counts()
+    assert after.misses - before.misses == 1, "read from the device once"
+    assert after.hits - before.hits == 2
+    assert after.reopens - before.reopens == 2, "and opened again from what was kept"
+    0
+
+[[test]]
+fn test_the_record_cache_counts_no_reopen_of_a_plain_record() -> i32
+    var g = volume()
+    let data: Vec<u8> = one_record_file(@&g)
+    committed(@&g)
+    let before: CacheCounts = g.records().counts()
+    read_first_piece(@&g, @data)
+    read_first_piece(@&g, @data)
+    let after: CacheCounts = g.records().counts()
+    assert after.misses - before.misses == 1
+    assert after.hits - before.hits == 1
+    assert after.reopens == before.reopens, "a plain record is not opened"
+    0
+
+[[test]]
+fn test_a_plain_dataset_counts_no_seal_or_open() -> i32
+    var g = volume()
+    let start: DatasetCrypt = crypt_of_selected(@g)
+    let data: Vec<u8> = one_record_file(@&g)
+    committed(@&g)
+    read_first_piece(@&g, @data)
+    let now: DatasetCrypt = crypt_of_selected(@g)
+    assert now.keys == SealedBy.Plain
+    assert now.data.seal.since(start.data.seal).calls == 0
+    assert now.data.open.since(start.data.open).calls == 0
+    0
+
+[[test]]
+fn test_crypt_of_a_dataset_not_loaded_is_none() -> i32
+    let g = volume()
+    assert g.crypt_of(0xDEAD).is_none()
+    0
+
+[[test]]
+fn test_a_keyring_names_how_its_records_are_sealed() -> i32
+    var plain: Keyring = Keyring.plain()
+    assert plain.sealed_by() == SealedBy.Plain
+    var machine: Keyring = Keyring.sealed(dataset_writers(0x33, [0x22; 16]))
+    assert machine.sealed_by() == SealedBy.Pool
+    machine.load(Some(dataset_writers(0x5A, [0x11; 16])))
+    assert machine.sealed_by() == SealedBy.Own
+    machine.load(None)
+    assert machine.sealed_by() == SealedBy.Locked
+    assert SealedBy.Plain.name().eq("plain")
+    assert SealedBy.Pool.name().eq("pool-key")
+    assert SealedBy.Own.name().eq("own-key")
+    assert SealedBy.Locked.name().eq("locked")
+    0

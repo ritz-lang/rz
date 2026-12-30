@@ -1,0 +1,90 @@
+# The text /sys/storage/crypt prints (fs/storage_crypt.ritz), and cycles
+# given as ns.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new, string_from }
+import ritzlib.strview { StrView }
+
+import goliath.crypt_meter { CryptMeter, CryptTally }
+import goliath.pool_key { SealedBy }
+import goliath.record_cache { CacheCounts }
+import goliath.txg { DatasetCrypt }
+import goliath.volume { NamedCrypt }
+import fs.storage_crypt { CryptReport, DiskCrypt, cycles_ns }
+
+const GHZ: u64 = 1_000_000_000
+
+fn tally(calls: u64, bytes: u64, cycles: u64, slowest: u64) -> CryptTally
+    CryptTally { calls: calls, bytes: bytes, cycles: cycles, slowest: slowest }
+
+fn empty_report() -> CryptReport
+    CryptReport {
+        tsc_hz: GHZ,
+        disk: None,
+        node: CryptMeter.zero(),
+        space: CryptMeter.zero(),
+        data: CryptMeter.zero(),
+        log: CryptMeter.zero(),
+        cache: CacheCounts { hits: 0, misses: 0, reopens: 0 },
+        datasets: vec_new<NamedCrypt>(),
+    }
+
+fn text_of(r: @CryptReport) -> String
+    var text: String = string_new()
+    r.text_into(@&text)
+    text
+
+[[test]]
+fn test_storage_crypt_of_a_plain_machine_is_every_tally_at_zero() -> i32
+    let r: CryptReport = empty_report()
+    let text: String = text_of(@r)
+    let zero: StrView = " calls 0 bytes 0 ns 0 slowest_ns 0\n"
+    var want: String = string_from("disk none\n")
+    format_into(@&want, "node seal{zero}node open{zero}space seal{zero}space open{zero}")
+    format_into(@&want, "data seal{zero}data open{zero}log seal{zero}log open{zero}")
+    format_into(@&want, "cache hits 0 misses 0 reopens 0\n")
+    assert text.eq(want.as_view())
+    0
+
+[[test]]
+fn test_storage_crypt_names_the_disk_cipher_and_gives_its_time_in_ns() -> i32
+    var r: CryptReport = empty_report()
+    r.tsc_hz = 2 * GHZ
+    r.disk = Some(DiskCrypt {
+        cipher: "chacha20",
+        meter: CryptMeter { seal: tally(2, 8192, 4000, 3000), open: tally(5, 20480, 10, 6) },
+    })
+    let text: String = text_of(@r)
+    assert text.as_view().starts_with("disk chacha20 encrypt calls 2 bytes 8192 ns 2000 slowest_ns 1500\ndisk chacha20 decrypt calls 5 bytes 20480 ns 5 slowest_ns 3\nnode seal ")
+    0
+
+[[test]]
+fn test_storage_crypt_gives_each_dataset_its_sealing_and_the_system_one_as_slash() -> i32
+    var r: CryptReport = empty_report()
+    r.cache = CacheCounts { hits: 7, misses: 3, reopens: 6 }
+    r.datasets.push(NamedCrypt {
+        name: string_new(),
+        crypt: DatasetCrypt { keys: SealedBy.Plain, data: CryptMeter.zero() },
+    })
+    r.datasets.push(NamedCrypt {
+        name: string_from("harland"),
+        crypt: DatasetCrypt {
+            keys: SealedBy.Own,
+            data: CryptMeter { seal: tally(1, 131072, 0, 0), open: tally(9, 1179648, GHZ, GHZ / 2) },
+        },
+    })
+    let text: String = text_of(@r)
+    let tail: StrView = "cache hits 7 misses 3 reopens 6\ndataset / plain seal calls 0 bytes 0 ns 0 slowest_ns 0\ndataset / plain open calls 0 bytes 0 ns 0 slowest_ns 0\ndataset harland own-key seal calls 1 bytes 131072 ns 0 slowest_ns 0\ndataset harland own-key open calls 9 bytes 1179648 ns 1000000000 slowest_ns 500000000\n"
+    assert text.as_view().ends_with(tail)
+    0
+
+[[test]]
+fn test_cycles_ns_is_exact_past_a_second_and_zero_at_an_unknown_rate() -> i32
+    assert cycles_ns(0, 3 * GHZ) == 0
+    assert cycles_ns(3, 3 * GHZ) == 1
+    assert cycles_ns(7_500_000_000, 3 * GHZ) == 2_500_000_000
+    assert cycles_ns(0xFFFFFFFFFFFFFFFF, 3 * GHZ) > 6_000_000_000_000_000_000, "the largest count does not stop the kernel"
+    assert cycles_ns(1000, 0) == 0
+    assert cycles_ns(40_000_000_000, 20 * GHZ) == 2_000_000_000, "a clock past FINE_HZ"
+    assert cycles_ns(39_999_999_999, 20 * GHZ) == 1_999_999_999
+    0

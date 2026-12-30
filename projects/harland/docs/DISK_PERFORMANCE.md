@@ -53,6 +53,29 @@ With `PROFILE=1` the transcript holds the kernel's samples; `rprof
 out/ritz1/debug/harland.elf LOG --base 0` names where the time went
 ([PROFILING.md](PROFILING.md)).
 
+### What encryption costs
+
+`/sys/storage/crypt` ([SYS.md](SYS.md)) counts every pass through a cipher
+since boot: calls, bytes, time and the slowest call, sealing and opening
+apart. It has a line for the crypt layer (`disk chacha20` or `disk xts`,
+`disk none` on a plain device), one for each key purpose of Goliath's
+sealers (node, space, data, log, every pool's together), one for the
+storage pool's record cache (`reopens` are the hits on a sealed record,
+which is opened again at every read), and one for each loaded dataset's
+file records, with how they are sealed: `plain`, `pool-key` (the machine
+key), `own-key` (a home under its account's key) or `locked`. No key,
+nonce or file byte is in it. On the machine:
+
+```sh
+diskperf --crypt         # since boot, one screen
+diskperf --crypt 300     # over the next five minutes: run the workload beside it
+```
+
+The time is read off the TSC around each call and given in ns at the
+calibrated rate. Each tally has one writer, the BSP, which owns the storage
+device and the pool, so its counts are plain adds; a read from another CPU
+is answered by the BSP.
+
 `SKIP_BUILD=1` uses whatever `fde_format` is in `projects/cryptosec/build`:
 rebuild cryptosec after changing it, or the volume it formats is not the
 one the guest's code opens.

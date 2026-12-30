@@ -94,8 +94,9 @@ import goliath.deadlist {
 import goliath.snapshot_item { DeadEntry, SnapshotId, SnapshotItem, SnapshotState }
 import goliath.tree_cost { deadlist_nodes, levels_of }
 import goliath.pool_key {
-    EntrySpent, KeyError, Keyring, Sealer, SealTag, RecordKeys, DATASET_INDEX_BIT
+    EntrySpent, KeyError, Keyring, SealedBy, Sealer, SealTag, RecordKeys, DATASET_INDEX_BIT
 }
+import goliath.crypt_meter { CryptClock, CryptMeter }
 import goliath.record_cache { RecordCache }
 import goliath.open_records { OpenRecords }
 import goliath.tier { Tier }
@@ -391,6 +392,7 @@ pub struct DatasetTree
     origin: Option<SnapshotId>  # the snapshot it is a clone of
     newest: Option<u64>     # the group that took its newest living snapshot
     dropped: Vec<DeadEntry> # what the open group dropped and a snapshot may hold
+    crypt: CryptMeter       # its file records sealed and opened since it was loaded
 
 impl DatasetTree
     # True when the snapshot the dataset is a clone of holds a reference born
@@ -483,6 +485,12 @@ pub enum Sealing
     Plain
     Sealed(SealTag)
 
+# How a loaded dataset's records are sealed, and what sealing and opening
+# them has cost since it was loaded.
+pub struct DatasetCrypt
+    keys: SealedBy
+    data: CryptMeter
+
 # A volume with an empty tree whose first group is 1. Nothing is on the
 # device until the first sync.
 pub fn groups_create<D: NodeStore + RootSink, A: Space>(
@@ -510,6 +518,7 @@ fn system_tree(tree: Tree, keys: Keyring) -> DatasetTree
         origin: None,
         newest: None,
         dropped: vec_new<DeadEntry>(),
+        crypt: CryptMeter.zero(),
     }
 
 fn groups_of<D, A>(
@@ -657,9 +666,12 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # plain pool, whose records are written as they are, and Locked when the
     # dataset's key is not loaded.
     pub fn seal_data(self: @&Groups<D, A>, pt: [u8], ct: [u8]) -> Result<Sealing, KeyError>
-        match self.writer()?
-            Some(k) => Ok(Sealing.Sealed(k.data.seal("", pt, ct)?))
-            None => Ok(Sealing.Plain)
+        let clock: CryptClock = CryptClock.start()
+        let sealed: SealTag = match self.writer()?
+            Some(k) => k.data.seal("", pt, ct)?
+            None => return Ok(Sealing.Plain)
+        clock.stop(@&self.sets[self.at].crypt.seal, pt.len)
+        Ok(Sealing.Sealed(sealed))
 
     # The keys the selected dataset's records are sealed with: None when they
     # are written plain, Locked when its key is not loaded.
@@ -670,9 +682,28 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
 
     # Open a sealed record's `ct` into `pt` under the key `tag` names:
     # Locked when that key is the dataset's and it is not loaded, NoEntry
-    # when no key of that table is held.
-    pub fn open_data(self: @Groups<D, A>, tag: @SealTag, ct: [u8], pt: [u8]) -> Result<(), KeyError>
-        self.ring_for(tag.key_index).opener(tag.key_index)?.data.open(tag, "", ct, pt)
+    # when no key of that table is held. A refusal is counted with the
+    # selected dataset's opens; a key not held opens nothing.
+    pub fn open_data(
+        self: @&Groups<D, A>,
+        tag: @SealTag,
+        ct: [u8],
+        pt: [u8],
+    ) -> Result<(), KeyError>
+        let keys: @RecordKeys = self.ring_for(tag.key_index).opener(tag.key_index)?
+        let clock: CryptClock = CryptClock.start()
+        let opened: Result<(), KeyError> = keys.data.open(tag, "", ct, pt)
+        clock.stop(@&self.sets[self.at].crypt.open, ct.len)
+        opened
+
+    # How loaded dataset `id`'s records are sealed and what that has cost;
+    # None when it is not loaded.
+    pub fn crypt_of(self: @Groups<D, A>, id: u64) -> Option<DatasetCrypt>
+        match self.index_of(id)
+            Some(i) =>
+                let set: @DatasetTree = @self.sets[i]
+                Some(DatasetCrypt { keys: set.keys.sealed_by(), data: set.crypt })
+            None => None
 
     # The keyring that opens a record under key index `index`: a grafted
     # record or a system dataset's, under the machine key, opens with the
@@ -1370,6 +1401,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
             origin: None,
             newest: None,
             dropped: vec_new<DeadEntry>(),
+            crypt: CryptMeter.zero(),
         })
         self.at = self.sets.len() - 1
 

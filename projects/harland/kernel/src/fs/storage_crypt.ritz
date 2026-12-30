@@ -1,0 +1,94 @@
+# The text of /sys/storage/crypt: what encryption has cost the storage
+# pool since boot, a line a tally, for a person or a tool to read beside a
+# workload's time. No key, nonce or byte of a file is in it.
+#
+#   disk <cipher> encrypt calls <n> bytes <n> ns <n> slowest_ns <n>
+#   disk <cipher> decrypt calls ... (or `disk none` on a plain device)
+#   <purpose> seal calls ... and <purpose> open calls ..., for node, space,
+#       data and log: every pool's sealers of that purpose
+#   cache hits <n> misses <n> reopens <n>: the storage pool's file records,
+#       reopens being the hits on a sealed record, opened again
+#   dataset <name> <sealing> seal calls ... and ... open calls ...: each
+#       loaded dataset's file records, `/` for the system dataset
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import goliath.crypt_meter { CryptMeter, CryptTally }
+import goliath.record_cache { CacheCounts }
+import goliath.volume { NamedCrypt }
+
+const NS_PER_SECOND: u64 = 1_000_000_000
+const SYSTEM_NAME: StrView = "/"
+# The fastest clock whose leftover cycles, times NS_PER_SECOND, fit a u64.
+const FINE_HZ: u64 = 18_000_000_000
+
+# The full-disk-encryption layer's cipher and meter.
+pub struct DiskCrypt
+    cipher: StrView
+    meter: CryptMeter
+
+# Every counter the file shows. Times are in TSC cycles, which the text
+# gives in ns at `tsc_hz` cycles a second.
+pub struct CryptReport
+    tsc_hz: u64
+    disk: Option<DiskCrypt>
+    node: CryptMeter
+    space: CryptMeter
+    data: CryptMeter
+    log: CryptMeter
+    cache: CacheCounts
+    datasets: Vec<NamedCrypt>
+
+# `cycles` at `hz` cycles a second, in ns; 0 at an unknown rate. The whole
+# seconds and the rest are scaled apart, so no count overflows; past
+# FINE_HZ the rest is divided by the whole cycles in a ns.
+pub fn cycles_ns(cycles: u64, hz: u64) -> u64
+    if hz == 0
+        return 0
+    let whole: u64 = cycles / hz
+    let rest: u64 = cycles % hz
+    let part: u64 = if hz <= FINE_HZ then rest * NS_PER_SECOND / hz else rest / (hz / NS_PER_SECOND)
+    whole *% NS_PER_SECOND +% part
+
+fn tally_into(out: @&String, head: StrView, way: StrView, t: CryptTally, hz: u64)
+    let ns: u64 = cycles_ns(t.cycles, hz)
+    let slowest: u64 = cycles_ns(t.slowest, hz)
+    format_into(out, "{head} {way} calls {t.calls} bytes {t.bytes} ns {ns} slowest_ns {slowest}\n")
+
+# The words of a meter's two lines: its seals' and its opens'.
+struct Ways
+    sealed: StrView
+    opened: StrView
+
+const RECORD_WAYS: Ways = Ways { sealed: "seal", opened: "open" }
+const DISK_WAYS: Ways = Ways { sealed: "encrypt", opened: "decrypt" }
+
+fn meter_into(out: @&String, head: StrView, ways: Ways, m: CryptMeter, hz: u64)
+    tally_into(out, head, ways.sealed, m.seal, hz)
+    tally_into(out, head, ways.opened, m.open, hz)
+
+impl CryptReport
+    # The lines of /sys/storage/crypt, appended to `out`.
+    pub fn text_into(self: @CryptReport, out: @&String)
+        let hz: u64 = self.tsc_hz
+        match self.disk
+            Some(d) =>
+                var head: String = String.new()
+                format_into(@&head, "disk {d.cipher}")
+                meter_into(out, head.as_view(), DISK_WAYS, d.meter, hz)
+            None => format_into(out, "disk none\n")
+        meter_into(out, "node", RECORD_WAYS, self.node, hz)
+        meter_into(out, "space", RECORD_WAYS, self.space, hz)
+        meter_into(out, "data", RECORD_WAYS, self.data, hz)
+        meter_into(out, "log", RECORD_WAYS, self.log, hz)
+        let c: CacheCounts = self.cache
+        format_into(out, "cache hits {c.hits} misses {c.misses} reopens {c.reopens}\n")
+        for i in 0..self.datasets.len()
+            let set: @NamedCrypt = @self.datasets[i]
+            let name: StrView = if set.name.len() == 0 then SYSTEM_NAME else set.name.as_view()
+            let sealing: StrView = set.crypt.keys.name()
+            var head: String = String.new()
+            format_into(@&head, "dataset {name} {sealing}")
+            meter_into(out, head.as_view(), RECORD_WAYS, set.crypt.data, hz)

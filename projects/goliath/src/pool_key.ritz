@@ -29,6 +29,7 @@ import ritzlib.box { Box, box_new }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.strview { StrView }
 import ritzlib.endian {
     endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
     endian_write_u32_le
@@ -36,6 +37,7 @@ import ritzlib.endian {
 import cryptosec.chacha20_poly1305 { ChaCha20Poly1305 }
 import cryptosec.crypto_error { CryptoError }
 import cryptosec.hkdf { Hkdf, Prk }
+import goliath.crypt_meter { CryptClock, CryptMeter }
 import goliath.format { FormatError, BLOCK_SIZE, TAG_LEN, format_fits, format_zero }
 
 pub const MACHINE_KEY_LEN: i64 = 32
@@ -84,6 +86,27 @@ pub enum KeyPurpose
     Space                   # bitmap pages and the chunk table
     Data                    # file records
     Log                     # intent log records
+
+# What every sealer of each purpose has sealed and opened since start,
+# every pool's together. Module state because a sealer opens through a
+# shared borrow everywhere a tree is read (`@Sealer`), so it can hold no
+# tally of its own; the per-dataset tallies are the pool's (txg.ritz).
+var g_node_meter: CryptMeter
+var g_space_meter: CryptMeter
+var g_data_meter: CryptMeter
+var g_log_meter: CryptMeter
+
+fn purpose_meter(purpose: KeyPurpose) -> @&CryptMeter
+    match purpose
+        KeyPurpose.Node => @&g_node_meter
+        KeyPurpose.Space => @&g_space_meter
+        KeyPurpose.Data => @&g_data_meter
+        KeyPurpose.Log => @&g_log_meter
+
+impl KeyPurpose
+    # What the sealers of this purpose have sealed and opened since start.
+    pub fn meter(self: KeyPurpose) -> CryptMeter
+        *purpose_meter(self)
 
 # The pool's master key, 32 bytes, wiped when dropped.
 pub struct MachineKey
@@ -350,10 +373,12 @@ struct WriterKey
     key: DerivedKey
     counter: u64
 
-# A sealer's keys: each entry's, and the writer's when it seals.
+# A sealer's keys: each entry's, and the writer's when it seals; and what
+# they are for, which its calls are counted under.
 struct SealerKeys
     opens: Vec<EntryKey>
     writer: Option<WriterKey>
+    purpose: KeyPurpose
 
 # Seals and opens one purpose's blocks under the machine key. Each entry's
 # key is derived once, when the sealer is made; the master key is not kept.
@@ -414,7 +439,8 @@ impl Sealer
         table: @KeyTable,
         purpose: KeyPurpose,
     ) -> Result<Sealer, KeyError>
-        sealer_of(SealerKeys { opens: entry_keys(masters, table, purpose), writer: None })
+        let opens: Vec<EntryKey> = entry_keys(masters, table, purpose)
+        sealer_of(SealerKeys { opens: opens, writer: None, purpose: purpose })
 
     # A sealer of `purpose` under entry `index` of `table`, its counter at
     # the start: the index must be one no block yet names under this salt.
@@ -444,7 +470,7 @@ impl Sealer
         let derived: DerivedKey = derive(newest.ikm, @entry, purpose)
         let writer: WriterKey = WriterKey { index: index, key: derived, counter: 0 }
         let opens: Vec<EntryKey> = entry_keys(masters, table, purpose)
-        sealer_of(SealerKeys { opens: opens, writer: Some(writer) })
+        sealer_of(SealerKeys { opens: opens, writer: Some(writer), purpose: purpose })
 
     # A sealer that opens what this one does and seals nothing.
     pub fn reader_copy(self: @Sealer) -> Result<Sealer, KeyError>
@@ -455,7 +481,7 @@ impl Sealer
                 Some(k) => Some(DerivedKey { bytes: k.bytes })
                 None => None
             opens.push(EntryKey { index: mine.index, generation: mine.generation, key: key })
-        sealer_of(SealerKeys { opens: opens, writer: None })
+        sealer_of(SealerKeys { opens: opens, writer: None, purpose: self.keys.purpose })
 
     # True once it sealed anything.
     pub fn has_sealed(self: @Sealer) -> bool
@@ -473,9 +499,12 @@ impl Sealer
     # the next counter. The counter is spent whether or not the caller
     # writes the result.
     pub fn seal(self: @&Sealer, aad: [u8], pt: [u8], ct: [u8]) -> Result<SealTag, KeyError>
-        match @&self.keys.writer
+        let clock: CryptClock = CryptClock.start()
+        let sealed: Result<SealTag, KeyError> = match @&self.keys.writer
             Some(w) => writer_seal(w, aad, pt, ct)
-            None => Err(KeyError.ReadOnly)
+            None => return Err(KeyError.ReadOnly)
+        clock.stop(@&purpose_meter(self.keys.purpose).seal, pt.len)
+        sealed
 
     # Decrypt `ct` into `pt`, the same length, when `sealed`'s tag verifies
     # over `aad` and `ct` under the key its index names. Refused leaves `pt`
@@ -489,7 +518,11 @@ impl Sealer
     ) -> Result<(), KeyError>
         if pt.len != ct.len
             return Err(KeyError.Length(pt.len))
-        key_open(self.key_of(sealed.key_index)?, sealed, aad, ct, pt)
+        let key: @DerivedKey = self.key_of(sealed.key_index)?
+        let clock: CryptClock = CryptClock.start()
+        let opened: Result<(), KeyError> = key_open(key, sealed, aad, ct, pt)
+        clock.stop(@&purpose_meter(self.keys.purpose).open, ct.len)
+        opened
 
     # Encrypt `pt` into `ct` again under key index `index` and a
     # `counter` already spent: the same bytes and tag as before when `pt` and `aad` are what
@@ -505,7 +538,11 @@ impl Sealer
     ) -> Result<SealTag, KeyError>
         if ct.len != pt.len
             return Err(KeyError.Length(ct.len))
-        key_seal(self.key_of(index)?, index, counter, aad, pt, ct)
+        let key: @DerivedKey = self.key_of(index)?
+        let clock: CryptClock = CryptClock.start()
+        let sealed: Result<SealTag, KeyError> = key_seal(key, index, counter, aad, pt, ct)
+        clock.stop(@&purpose_meter(self.keys.purpose).seal, pt.len)
+        sealed
 
     # The key of table entry `index`.
     fn key_of(self: @Sealer, index: u32) -> Result<@DerivedKey, KeyError>
@@ -614,6 +651,22 @@ pub struct Keyring
     machine: Option<RecordKeys> # None on a pool without a machine key
     dataset: DatasetKeys
 
+# What a dataset's records are sealed under, as a person reads it.
+pub enum SealedBy
+    Plain                   # written as they are
+    Pool                    # under the pool's machine key
+    Own                     # under the dataset's own key, which is loaded
+    Locked                  # under the dataset's own key, which is not loaded
+
+impl SealedBy
+    # Its name in /sys, one word: plain, pool-key, own-key or locked.
+    pub fn name(self: SealedBy) -> StrView
+        match self
+            SealedBy.Plain => "plain"
+            SealedBy.Pool => "pool-key"
+            SealedBy.Own => "own-key"
+            SealedBy.Locked => "locked"
+
 # Whether the dataset has its own key, and whether it is loaded.
 pub enum DatasetKeys
     Unkeyed                 # its records are the pool's: sealed under the machine key, or plain
@@ -628,6 +681,13 @@ impl Keyring
     # The keyring of a pool under the machine key, its records sealed with `machine`.
     pub fn sealed(machine: RecordKeys) -> Keyring
         Keyring { machine: Some(machine), dataset: DatasetKeys.Unkeyed }
+
+    # How the dataset's records are sealed.
+    pub fn sealed_by(self: @Keyring) -> SealedBy
+        match @self.dataset
+            DatasetKeys.Loaded(_) => SealedBy.Own
+            DatasetKeys.Locked => SealedBy.Locked
+            DatasetKeys.Unkeyed => if self.refuses_plain() then SealedBy.Pool else SealedBy.Plain
 
     # True when new records are written sealed, or refused while locked.
     pub fn seals(self: @Keyring) -> bool
