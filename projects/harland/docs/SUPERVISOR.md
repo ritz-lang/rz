@@ -465,10 +465,10 @@ snapshot of the system dataset that `updated` wrote and verified (§10).
    clients' channels get `EVENT_PEER_CLOSE` and they reconnect (§7.2).
    Only then does svcd send B `Activate`. If B does not answer `Activate`
    within 5 s, svcd ends B and starts the service afresh from A. If the old
-   job won't end, B is never activated: svcd ends B, tries the old job's
-   end once more, and the service goes to `failed`, logged. A job's end
-   fails only for a handle without KILL, which a second try does not
-   change, and a fresh A beside the old one would be two writers.
+   job won't end, B is never activated: svcd ends B and tries the old
+   job's end once more. When that fails too the service goes to `failed`
+   (`unended`), logged, with svcd still holding the old job (§15.1): a
+   fresh A beside the old one would be two writers.
    Clients see B's end as `EVENT_PEER_CLOSE`, and with nothing serving
    the name their reconnect reports `Unavailable` after 10 s (§7.2).
 7. **Watch.** For 30 s after B's `Activate`, a crash or a missed `Ping` of
@@ -477,18 +477,26 @@ snapshot of the system dataset that `updated` wrote and verified (§10).
    it.
 8. **Record.** svcd writes the result to `/run/svcd/state` before each
    step and appends one line to its log: service, snapshot A, snapshot B,
-   who asked, and the outcome (aborted, swapped, rolled back).
+   who asked, and the outcome (aborted, swapped, rolled back, or failed when
+   neither build is left running).
 
 From `Drained` until `Activate` (step 6) neither process writes: the old
 one has stopped and is then ended, and B, which has had the names since
-step 5, waits on standby. svcd enforces this rather than trusting the old process to drain, because B is activated only after the old
-job's end has returned. Before the handover only the old one writes,
-because a standby must not. A client that connects in between waits at
-most `drain_ms`, the old job's end and the 5 s `Activate` limit, so an
-`overlap` manifest's `drain_ms` is at most 5000: the wait fits §7.2's
-10 s. That is the only way two builds of a service share their
-state, and it is what lets a service like authd treat its state as having a
-single writer.
+step 5, waits on standby. svcd enforces this rather than trusting the
+old process to drain, because B is activated only after the old job's end
+has returned. Before the handover only the old one writes, because a
+standby must not. That is the only way two builds of a service share
+their state, and it is what lets a service like authd treat its state as
+having a single writer.
+
+A client that connects in between is connected at once and gets no error:
+its first request waits on B for `drain_ms`, the old job's end and up to
+the 5 s `Activate` limit. §7.2's 10 s bounds the reconnect, not that wait,
+and `ServiceConn` puts no deadline on a reply. An `overlap` manifest's
+`drain_ms` is at most 5000, so the drain and the `Activate` limit together
+take the 10 s; the old job's end, a kill of a process that has stopped
+writing, comes on top. A client that sets a reply deadline of its own
+allows for it.
 
 Built (S3, `harland/svc/src/svcd.ritz`, `svc_swap.ritz`): `svc swap <name>
 --binary <path> [--manifest <path>]` swaps by the manifest's `swap` key.
@@ -941,7 +949,7 @@ before acting on it (§3.2), and `svc status` prints it.
 | `starting` | its program runs and is not ready yet | live | held |
 | `ready` | does its work (§15.3) | live | open: a connect reaches it |
 | `stopping` | asked to drain, or being ended. Carries why: a request, a dependency's stop, idle, a swap, shutdown | live | held if it comes back by itself, else closed |
-| `failed` | svcd gave up. Carries why | none | closed |
+| `failed` | svcd gave up. Carries why | none; for `unended`, the job svcd could not end, held to end again | closed |
 
 A swap is not a state: the service stays `ready` while its successor starts
 beside it (§7.1). A `stop-start` swap goes through `stopping` and `starting`.
@@ -974,6 +982,8 @@ Any pair not listed is a bug in svcd, not a case to handle.
 | `stopping` | `waiting` | its job ended after a restart, or a connect came during an idle stop |
 | `failed` | `waiting` | `svc start` or `svc restart`, which also clears the crash count; a dependant's start does not. A failed one-shot also at its timer's next run (§19.1) |
 | `failed` | `inactive` | `svc stop`, which clears it |
+| any with a job | `failed` (`unended`) | svcd: ending the job failed. svcd keeps the job and its handle, spawns nothing beside it, and refuses a swap or rollback of it |
+| `failed` (`unended`) | `waiting`, `inactive` | `svc start`, `svc restart` or `svc stop`, once the end it tries first succeeds; one try per request, else it stays |
 
 The machine is a pure module, `svc_state.ritz`: a state and an event in, a
 state and what svcd must do (spawn the program, end the job, or nothing) out,
