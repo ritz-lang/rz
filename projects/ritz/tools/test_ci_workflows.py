@@ -26,6 +26,7 @@ What these tests pin, and why:
 """
 
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -477,3 +478,50 @@ def test_boot_handoff_packs_the_build_and_catches_a_rebuilt_image(tmp_path):
     (repo / "out/ritz1/debug/harland.elf").write_text("rebuilt")
     r = _handoff(repo, "check", out)
     assert r.returncode == 1 and "out/ritz1/debug/harland.elf" in r.stderr, r.stderr
+
+
+@pytest.mark.integration
+def test_boot_handoff_unpack_leaves_no_output_newer_than_another(tmp_path):
+    """`unpack` gives every file it lays down one mtime, newer than the
+    checkout's sources. Stamped as each lands, a stamp the archive holds
+    after the files it stamps (ritz1/build/seed.stamp after lexer.ll) is
+    newer than them, and the shard's first `./rz` rebuilds ritz1 from its
+    build directory: when the handed-over ritz1 is a published one, the
+    rebuild has other bytes, and every kernel and package object recorded
+    against it is stale."""
+    build = "projects/ritz/ritz1/build"
+    repo = tmp_path / "rz"
+    (repo / build).mkdir(parents=True)
+    _git(repo, "init", "-q")
+    (repo / ".gitignore").write_text("build/\nout/\n")
+    (repo / "projects/ritz/ritz1/Makefile").write_text(
+        "build/lexer.ll: lexer.ritz build/seed.stamp\n\tcp lexer.ritz $@\n")
+    (repo / "projects/ritz/ritz1/lexer.ritz").write_text("fn lex()\n")
+    os_out = repo / "projects/harland/tools/os_out.sh"
+    os_out.parent.mkdir(parents=True)
+    os_out.write_text("os_out_require() { :; }\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-qm", "init")
+    (repo / "out/ritz1/debug").mkdir(parents=True)
+    (repo / "out/ritz1/debug/MANIFEST").write_text("tree")
+    (repo / build / "lexer.ll").write_text("fn lex()\n")
+    # Between the two in archive order, long enough to unpack that the
+    # clock moves on while it lands.
+    (repo / build / "ritz1_bootstrap").write_bytes(os.urandom(1 << 24))
+    (repo / build / "seed.stamp").write_text("ritz0\n")
+    out = tmp_path / "handoff"
+    assert _handoff(repo, "pack", out).returncode == 0
+    for rel in (build, "out"):
+        shutil.rmtree(repo / rel)
+
+    r = _handoff(repo, "unpack", out)
+    assert r.returncode == 0, r.stderr
+    unpacked = {(repo / build / f).stat().st_mtime_ns
+                for f in ("lexer.ll", "ritz1_bootstrap", "seed.stamp")}
+    assert len(unpacked) == 1, unpacked
+    assert unpacked.pop() > (repo / "projects/ritz/ritz1/lexer.ritz").stat().st_mtime_ns
+    q = subprocess.run(["make", "-q", "-C", str(repo / "projects/ritz/ritz1"), "build/lexer.ll"],
+                       capture_output=True, text=True, check=False)
+    assert q.returncode == 0, "make would rebuild a handed-over output"
+    r = _handoff(repo, "check", out)
+    assert r.returncode == 0, r.stderr

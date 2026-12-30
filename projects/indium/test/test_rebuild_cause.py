@@ -118,6 +118,37 @@ def test_a_missing_manifest_is_a_cause(tree: Tree):
     assert cause.startswith("manifest ")
 
 
+def test_a_record_taken_before_the_rebuild_names_what_the_rebuild_overwrote(tree: Tree):
+    """A rebuild that finishes before it is stopped writes the binary and a
+    manifest that match the moved inputs, so the record beside the binary
+    names nothing. The record taken before the build still names the moved
+    compiler, and not the binary the rebuild rewrote."""
+    before = write(tree.projects.parent / "before.manifest.json",
+                   Path(f"{tree.binary}.manifest.json").read_bytes())
+    tree.ritz1.write_bytes(b"ritz1 v2")
+    tree.binary.write_bytes(b"\x7fELF rebuilt")
+    rewritten = json.loads(before.read_text())
+    rewritten["binary_sha256"] = sha(b"\x7fELF rebuilt")
+    rewritten["compiler_hash"] = rebuild_cause.ritz1_compiler_hash(tree.root, tree.ritz1)
+    Path(f"{tree.binary}.manifest.json").write_text(json.dumps(rewritten))
+    assert tree.causes() == []
+
+    [cause] = rebuild_cause.causes(tree.binary, tree.root, tree.ritz1, before)
+    assert cause.startswith("compiler ritz1") and str(tree.ritz1) in cause
+
+
+def test_main_reads_the_record_given_by_manifest(tree: Tree, capsys):
+    before = write(tree.projects.parent / "before.manifest.json",
+                   Path(f"{tree.binary}.manifest.json").read_bytes())
+    tree.source.write_bytes(b"fn main2")
+    Path(f"{tree.binary}.manifest.json").unlink()
+    rc = rebuild_cause.main([str(tree.binary), "--root", str(tree.root),
+                             "--ritz1", str(tree.ritz1), "--manifest", str(before)])
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert str(tree.source) in out and "moved: manifest" not in out
+
+
 def test_main_exits_1_and_prints_each_cause(tree: Tree, capsys):
     tree.source.write_bytes(b"fn main2")
     rc = rebuild_cause.main([str(tree.binary), "--root", str(tree.root),

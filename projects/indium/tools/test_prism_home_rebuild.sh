@@ -23,7 +23,10 @@
 #                    every object the OS build cached misses. The
 #                    first build must then reuse every object: it stops at
 #                    rz's first rebuild line and names the moved inputs
-#                    (tools/rebuild_cause.py) rather than run on cold.
+#                    (tools/rebuild_cause.py) rather than run on cold. It
+#                    names them against the manifests as the OS build left
+#                    them, copied before the build: rz's line can reach the
+#                    log after the rebuild has rewritten them.
 # Exit: 0 = unchanged; 1 = the rebuild touched the disk, or (SKIP_BUILD=1)
 #       the first build began rebuilding; 3 = a required tool is missing or
 #       the build itself failed (a SETUP ERROR).
@@ -56,13 +59,25 @@ MAKE_ARGS=(-C "$INDIUM_DIR" PRISM_STORAGE="$STORAGE")
 [ "${SKIP_BUILD:-0}" = 1 ] && MAKE_ARGS+=(RITZ1_MAKE=true)
 
 KERNEL_ELF="$PROJECTS_DIR/harland/build/debug/harland.elf"
+RECORDS="$WORK/records"
 
-# Print the inputs of `binary` that moved since it was built. rebuild_cause
-# exits 1 when it named some (the expected case here) and 0 when none moved;
-# anything else is its own failure, said so rather than hidden.
+# Copy every freestanding binary's manifest under PROJECTS_DIR to RECORDS,
+# at the same relative path, as the OS build left them.
+keep_records() {
+    local manifest
+    while IFS= read -r -d '' manifest; do
+        mkdir -p "$RECORDS/$(dirname "${manifest#"$PROJECTS_DIR"/}")"
+        cp "$manifest" "$RECORDS/${manifest#"$PROJECTS_DIR"/}"
+    done < <(find "$PROJECTS_DIR" -path '*/build/debug/*.elf.manifest.json' -print0)
+}
+
+# Print the inputs of `binary` that moved since it was built, read from its
+# record in RECORDS. rebuild_cause exits 1 when it named some (the expected
+# case here) and 0 when none moved; anything else is its own failure, said
+# so rather than hidden.
 name_moved_inputs() {
-    local rc=0
-    python3 "$SCRIPT_DIR/rebuild_cause.py" "$1" || rc=$?
+    local rc=0 record="$RECORDS/${1#"$PROJECTS_DIR"/}.manifest.json"
+    python3 "$SCRIPT_DIR/rebuild_cause.py" "$1" --manifest "$record" || rc=$?
     case $rc in
         0) echo "  (none of its recorded inputs moved)" ;;
         1) ;;
@@ -84,10 +99,11 @@ fail_cold_build() {
         name_moved_inputs "$KERNEL_ELF"
         name="$(printf '%s\n' "$hammer" | sed -n 's/.*🔨 \([^ ]*\) <-.*/\1/p')"
         if [ -n "$name" ] && [ "$name" != harland ]; then
-            manifest="$(find "$PROJECTS_DIR" -path "*/build/debug/$name.elf.manifest.json" -print -quit)"
+            manifest="$(find "$RECORDS" -path "*/build/debug/$name.elf.manifest.json" -print -quit)"
             if [ -n "$manifest" ]; then
                 echo "  the inputs of $name that moved:"
-                name_moved_inputs "${manifest%.manifest.json}"
+                manifest="${manifest#"$RECORDS"/}"
+                name_moved_inputs "$PROJECTS_DIR/${manifest%.manifest.json}"
             fi
         fi
     } >&2
@@ -105,6 +121,7 @@ first_prism_image() {
             || setup_error "the first prism-image build failed"
         return
     fi
+    keep_records
     set -m
     make "${MAKE_ARGS[@]}" prism-image >"$log" 2>&1 &
     pgid=$!

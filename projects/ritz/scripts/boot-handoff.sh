@@ -12,11 +12,15 @@
 # match byte for byte.  So `pack` takes every file the build wrote, which is
 # every git-ignored file outside the compile caches, into DIR/build.tar.zst.
 #
-# `unpack` lays it over the shard's checkout of the same commit with fresh
-# mtimes (the checkout's sources are newer than build-all's outputs, and a
-# build that went by mtimes would redo them), refuses an out/ whose MANIFEST
-# does not name this tree, and stamps the time.  `check` fails when any file
-# in out/ is newer than that stamp: no boot rebuilds the image (G6's rule).
+# `unpack` lays it over the shard's checkout of the same commit and gives
+# every file it laid down one mtime, the stamp file's: later than the
+# checkout's sources and none later than another, so a build that goes by
+# mtimes finds every output current.  Stamped as each file lands, a stamp
+# the archive holds after the files it stamps (ritz1/build/seed.stamp after
+# their .ll) would be the newer, and the shard's first `./rz` would rebuild
+# ritz1.  It refuses an out/ whose MANIFEST does not name this tree.
+# `check` fails when any file in out/ is newer than the stamp: no boot
+# rebuilds the image (G6's rule).
 set -euo pipefail
 
 usage() {
@@ -42,13 +46,15 @@ pack)
     echo "=== Handed build-all's build to the boot shards: $(du -h "$TARBALL" | cut -f1) ==="
     ;;
 unpack)
-    tar -x --touch -I zstd -f "$TARBALL"
+    unpacked="$DIR/unpacked.list"
+    tar -x -v -I zstd -f "$TARBALL" > "$unpacked"
+    touch "$STAMP"
+    tr '\n' '\0' < "$unpacked" | xargs -0 touch -c -h -r "$STAMP"
     (
         # shellcheck source=SCRIPTDIR/../../harland/tools/os_out.sh
         source projects/harland/tools/os_out.sh
         os_out_require
     )
-    touch "$STAMP"
     echo "=== Unpacked build-all's build ==="
     ;;
 check)

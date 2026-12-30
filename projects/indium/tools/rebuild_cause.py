@@ -13,6 +13,13 @@ longer matches the tree, so a build that should have reused everything can
 stop and say why it did not, instead of running on for minutes.
 
     rebuild_cause.py <binary> [--root projects/ritz] [--ritz1 <ritz1 binary>]
+                     [--manifest <record>]
+
+--manifest reads a copy of the manifest taken before a build ran. A
+rebuild that finishes before it is stopped rewrites the binary and its
+manifest to record the moved inputs, so the manifest beside the binary
+then names nothing. Read from a copy, the binary's own bytes are not
+checked: the rebuild being explained rewrote them.
 
 Exit: 0 when every recorded input still matches; 1 when one moved (each is
 printed); 2 on bad usage.
@@ -108,18 +115,24 @@ def producer_cause(root: Path, name: str, recorded: str) -> str | None:
     return f"producer {name}: recorded {recorded[:SHORT]}, now {now}"
 
 
-def causes(binary: Path, root: Path, ritz1: Path | None) -> list[str]:
-    """One line per input `binary`'s manifest records that has moved."""
-    manifest_path = Path(f"{binary}.manifest.json")
+def causes(binary: Path, root: Path, ritz1: Path | None,
+           record: Path | None = None) -> list[str]:
+    """One line per input `binary`'s manifest records that has moved.
+
+    `record` is a copy of that manifest taken before a build (see --manifest);
+    None reads the one beside the binary and checks the binary's bytes too.
+    """
+    manifest_path = record if record is not None else Path(f"{binary}.manifest.json")
     try:
         manifest = json.loads(manifest_path.read_text())
     except (OSError, ValueError) as e:
         return [f"manifest {manifest_path}: unreadable ({e.__class__.__name__})"]
 
     out = []
-    now = sha256_file(binary)
-    if now != manifest.get("binary_sha256"):
-        out.append(f"binary {describe(binary, now)}: not the bytes its manifest records")
+    if record is None:
+        now = sha256_file(binary)
+        if now != manifest.get("binary_sha256"):
+            out.append(f"binary {describe(binary, now)}: not the bytes its manifest records")
     out += pair_causes("source", manifest.get("sources", []))
     out += pair_causes("runtime", manifest.get("runtime", []))
     out += pair_causes("asm", manifest.get("asm", []))
@@ -152,11 +165,13 @@ def main(argv: list[str]) -> int:
                         help="the compiler root (default: projects/ritz)")
     parser.add_argument("--ritz1", type=Path, default=None,
                         help="the ritz1 binary (default: <root>/ritz1/build/ritz1)")
+    parser.add_argument("--manifest", type=Path, default=None,
+                        help="a copy of the binary's manifest taken before the build")
     args = parser.parse_args(argv)
     root = Path(os.path.abspath(args.root))
     ritz1 = args.ritz1 if args.ritz1 is not None else root / "ritz1" / "build" / "ritz1"
 
-    found = causes(Path(os.path.abspath(args.binary)), root, ritz1)
+    found = causes(Path(os.path.abspath(args.binary)), root, ritz1, args.manifest)
     for cause in found:
         print(f"  moved: {cause}")
     return 1 if found else 0

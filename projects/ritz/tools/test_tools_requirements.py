@@ -148,6 +148,7 @@ LOCAL_MODULES = {
     "elf_strip",  # projects/indium/tools/, a /bin program without its symbol tables
     "mkec2disk",  # projects/indium/tools/, the EC2 and release disk packer
     "ec2_ami",  # projects/indium/tools/, the release's EC2 AMI
+    "rebuild_cause",  # projects/indium/tools/, why rz rebuilt a binary it built before
     "pkgkeys",  # projects/harland/tools/, the package and release signing chain
     "mkinitramfs",  # projects/harland/tools/, the initramfs packer
     "check_call_paths",  # projects/harland/tools/, the kernel's banned call paths

@@ -52,6 +52,8 @@ Run with:
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -1266,6 +1268,7 @@ def test_gate_prism_steps_are_real_gates_that_run_every_stage_once(tmp_path):
     assert "unknown stage 'sesion'" in r.stderr, r.stderr
     _home_rebuild_keeps_the_gate_compiler(tmp_path)
     _home_rebuild_fails_fast_on_a_cold_first_build(tmp_path / "cold")
+    _home_rebuild_names_the_input_a_finished_rebuild_recorded(tmp_path / "finished")
 
 
 def _all_stages() -> list[str]:
@@ -1410,6 +1413,42 @@ def _home_rebuild_fails_fast_on_a_cold_first_build(tmp_path: Path) -> None:
     r, calls = _run_home_rebuild(tmp_path / "dev", None, 'echo "  🔨 harland <- kernel/main.ritz"')
     assert r.returncode == 0, (r.stdout, r.stderr)
     assert len([c for c in calls if c.endswith(" prism-image")]) == 2, calls
+
+
+def _home_rebuild_names_the_input_a_finished_rebuild_recorded(tmp_path: Path) -> None:
+    """rz's `🔨` line can reach the log only after the kernel is rebuilt
+    and its manifest rewritten to record the moved inputs; read then, the
+    manifest names nothing ("none of its recorded inputs moved"). The check
+    names the moved inputs against the manifests as the OS build left them,
+    taken before the first build: here a ritz1 that `./rz` rebuilt."""
+    sys.path.insert(0, str(INDIUM / "tools"))
+    import rebuild_cause
+
+    root = tmp_path / "projects" / "ritz"
+    ritz1 = root / "ritz1" / "build" / "ritz1"
+    ritz1.parent.mkdir(parents=True)
+    (root / "build.py").write_text("driver")
+    kernel = tmp_path / "projects" / "harland" / "build" / "debug" / "harland.elf"
+    kernel.parent.mkdir(parents=True)
+
+    def record(compiler: bytes, binary: bytes) -> str:
+        ritz1.write_bytes(compiler)
+        return json.dumps({"binary_sha256": hashlib.sha256(binary).hexdigest(),
+                           "compiler": "ritz1",
+                           "compiler_hash": rebuild_cause.ritz1_compiler_hash(root, ritz1)})
+
+    rebuilt = tmp_path / "rebuilt.manifest.json"
+    rebuilt.write_text(record(b"ritz1 rebuilt", b"kernel rebuilt"))
+    Path(f"{kernel}.manifest.json").write_text(record(b"ritz1 handed over", b"kernel"))
+    kernel.write_bytes(b"kernel")
+    finish_then_report = (f"printf 'ritz1 rebuilt' > '{ritz1}'; "
+                          f"printf 'kernel rebuilt' > '{kernel}'; "
+                          f"cp '{rebuilt}' '{kernel}.manifest.json'; "
+                          'echo "  🔨 harland <- kernel/main.ritz (x86_64-unknown-none, 6 asm files)"')
+    r, _ = _run_home_rebuild(tmp_path, "1", finish_then_report)
+    assert r.returncode == 1, (r.returncode, r.stdout, r.stderr)
+    assert f"moved: compiler ritz1 {ritz1}" in r.stderr, r.stderr
+    assert "none of its recorded inputs moved" not in r.stderr, r.stderr
 
 
 def _alive(pid: int) -> bool:
