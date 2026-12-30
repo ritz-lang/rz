@@ -7,7 +7,7 @@ through QMP send-key, one key at a time, each once the screen has changed for
 the one before, and is read from a file: it is never in argv.
 
   fde_session.py SESSION [--sealed] --log LOG --serial SOCK --qmp SOCK
-                 --timeout S [--passphrase-file F] -- QEMU ARGV...
+                 --timeout S [--passphrase-file F] [--kernel-elf ELF] -- QEMU ARGV...
 
   write    the right passphrase: the unlock stage, then rzsh with
            /sys/storage/state `mounted`; writes MARKER under /home; `exit`
@@ -27,6 +27,11 @@ volume: the kernel names the two differently.
 QEMU's argv must open its QMP server at --qmp. Every other boot must end in the
 guest's own power-off: QMP's SHUTDOWN event says guest-shutdown, where a reset
 (a reboot loop, a triple fault) says guest-reset, and QEMU exits 0.
+
+A check that fails while QEMU is up prints, after its FAIL line, where each
+vCPU is and, given --kernel-elf, the kernel's interrupts and scheduler
+(harland tools/stall_dump.py): a stage that waits out its timeout on a
+stalled guest names the stall from that one occurrence.
 
 Exit: 0 pass; 1 a check failed; 2 usage; 3 QEMU could not be started.
 """
@@ -50,6 +55,7 @@ sys.path.insert(0, str(HARLAND_TOOLS))
 import shell_session as ss  # noqa: E402
 from fbcon_screen import Qmp, read_ppm  # noqa: E402
 import prism_m1  # noqa: E402
+import stall_dump  # noqa: E402
 
 EXIT_FAIL = 1
 EXIT_SETUP = 3
@@ -93,7 +99,20 @@ KEY_HOLD_MS = 20
 
 
 class Failure(Exception):
-    """A check that failed; its text is the FAIL line."""
+    """A check that failed; its text is the FAIL line, and `detail` the
+    guest's state when it failed, if it was read."""
+
+    def __init__(self, why: str):
+        super().__init__(why)
+        self.detail: list[str] = []
+
+
+def report(failed: Failure) -> None:
+    """The FAIL line, then the guest's state under its heading."""
+    print(f"FAIL: {failed}")
+    if failed.detail:
+        print("----- the guest at the failure (harland tools/stall_dump.py) -----")
+        print("\n".join(failed.detail))
 
 
 def ending_problems(reason: str | None, status: int | None) -> list[str]:
@@ -362,6 +381,20 @@ def plain_boot(boot: Boot, _passphrase: str) -> None:
     boot.exit_shell(b"none")
 
 
+def run_session(session, boot: Boot, passphrase: str, kernel_elf: str | None,
+                cpus: int) -> None:
+    """`session` on `boot`; a check that fails takes the guest's state with
+    it, read before QEMU is stopped."""
+    try:
+        session(boot, passphrase)
+    except Failure as failed:
+        try:
+            failed.detail = stall_dump.stall_report(boot.qmp, kernel_elf, cpus)
+        except OSError as e:
+            failed.detail = [f"no guest state: {e}"]
+        raise
+
+
 SESSIONS = {"write": write_boot, "read": read_boot, "refuse": refuse_boot,
             "plain": plain_boot, "greeter": greeter_boot}
 
@@ -377,7 +410,9 @@ def drive(args: argparse.Namespace, passphrase: str, srv: socket.socket,
         con = ss.Console(conn, log)
         keyboard = Keyboard(qmp, con, shot, args.timeout)
         disk = SEALED if args.sealed else ENCRYPTED
-        SESSIONS[args.session](Boot(con, qmp, proc, keyboard, args.timeout, disk), passphrase)
+        boot = Boot(con, qmp, proc, keyboard, args.timeout, disk)
+        run_session(SESSIONS[args.session], boot, passphrase, args.kernel_elf,
+                    stall_dump.smp_cpus(args.qemu))
         if args.session == "plain":
             return
         problems = leak_problems(con.seen, passphrase)
@@ -395,6 +430,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--qmp", required=True)
     ap.add_argument("--timeout", type=float, required=True)
     ap.add_argument("--passphrase-file", type=Path)
+    ap.add_argument("--kernel-elf", help="the booted kernel, whose symbols a failure's dump reads")
     ap.add_argument("qemu", nargs="+")
     args = ap.parse_args(argv)
     if args.passphrase_file is None and args.session != "plain":
@@ -418,7 +454,10 @@ def main(argv: list[str]) -> int:
             return EXIT_SETUP
         try:
             drive(args, passphrase, srv, proc, Path(work) / "shot.ppm")
-        except (Failure, OSError) as e:
+        except Failure as failed:
+            report(failed)
+            return EXIT_FAIL
+        except OSError as e:
             print(f"FAIL: {e}")
             return EXIT_FAIL
         finally:

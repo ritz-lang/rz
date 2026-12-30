@@ -835,3 +835,86 @@ def test_the_metadata_fixture_reads_a_pages_dir_at_each_request(tmp_path):
     assert got("../secret") == (404, ""), "nothing outside DIR"
     (root / "local-hostname").unlink()
     assert got("local-hostname") == (404, ""), "a file taken away is a 404"
+
+
+REGISTERS = ("CPU#0\r\nRAX=0000000000000000 RBX=0\r\n"
+             "RIP=ffffffff80123456 RFL=00000246 [---Z-P-] CPL=0 II=0 A20=1 SMM=0 HLT=1\r\n"
+             "CPU#1\r\nRIP=0000000100004321 RFL=00000202 [-------] CPL=3 II=0 A20=1 SMM=0 HLT=0\r\n")
+
+
+class RegistersQmp:
+    """A QMP session whose guest is still up: HMP answers with REGISTERS."""
+
+    def __init__(self):
+        self.asked: list[str] = []
+
+    def hmp(self, command: str) -> str:
+        self.asked.append(command)
+        return REGISTERS
+
+
+class GoneQmp:
+    """A QMP session whose QEMU has exited."""
+
+    def hmp(self, command: str) -> str:
+        raise ConnectionResetError("QEMU hung up")
+
+
+def _never_drawn(boot, passphrase):
+    raise fde_session.Failure("the screen never showed the greeter's login")
+
+
+def test_a_failed_check_carries_where_the_running_guest_is():
+    """A stage that times out on a guest still running (the sealed greeter
+    that never drew, CI 52798579412) keeps its vCPUs' RIP lines with the
+    FAIL: that one occurrence is all a rare stall leaves."""
+    qmp = RegistersQmp()
+    boot = fde_session.Boot(None, qmp, None, None, 1.0)
+    with pytest.raises(fde_session.Failure) as failed:
+        fde_session.run_session(_never_drawn, boot, "ab10", None, 2)
+    assert str(failed.value) == "the screen never showed the greeter's login"
+    assert failed.value.detail == [
+        "CPU#0 RIP=ffffffff80123456 RFL=00000246 [---Z-P-] CPL=0 II=0 A20=1 SMM=0 HLT=1",
+        "CPU#1 RIP=0000000100004321 RFL=00000202 [-------] CPL=3 II=0 A20=1 SMM=0 HLT=0",
+    ]
+    assert qmp.asked == ["info registers -a"]
+
+
+def test_a_failed_check_reads_the_kernel_when_given_its_elf(monkeypatch):
+    monkeypatch.setattr(fde_session.stall_dump, "nm_text", lambda elf: "")
+    boot = fde_session.Boot(None, RegistersQmp(), None, None, 1.0)
+    with pytest.raises(fde_session.Failure) as failed:
+        fde_session.run_session(_never_drawn, boot, "ab10", "harland.elf", 2)
+    assert len(failed.value.detail) == 3
+    assert failed.value.detail[2].startswith("stall dump: no symbol"), "a dump that cannot run says why"
+
+
+def test_a_failed_check_on_a_guest_that_is_gone_says_so():
+    boot = fde_session.Boot(None, GoneQmp(), None, None, 1.0)
+    with pytest.raises(fde_session.Failure) as failed:
+        fde_session.run_session(_never_drawn, boot, "ab10", None, 2)
+    assert failed.value.detail == ["no guest state: QEMU hung up"]
+
+
+def test_a_passing_session_reads_nothing_of_the_guest():
+    qmp = RegistersQmp()
+    boot = fde_session.Boot(None, qmp, None, None, 1.0)
+    fde_session.run_session(lambda b, p: None, boot, "ab10", None, 2)
+    assert qmp.asked == []
+
+
+def test_the_fail_line_is_followed_by_the_guest_state(capsys):
+    failed = fde_session.Failure("the screen never showed the greeter's login")
+    failed.detail = ["CPU#0 RIP=ffffffff80123456 HLT=1"]
+    fde_session.report(failed)
+    assert capsys.readouterr().out == (
+        "FAIL: the screen never showed the greeter's login\n"
+        "----- the guest at the failure (harland tools/stall_dump.py) -----\n"
+        "CPU#0 RIP=ffffffff80123456 HLT=1\n")
+    fde_session.report(fde_session.Failure("QEMU never connected its serial port"))
+    assert capsys.readouterr().out == "FAIL: QEMU never connected its serial port\n"
+
+
+def test_the_boot_script_gives_the_driver_the_kernel_it_booted():
+    script = (INDIUM / "tools" / "test_fde_boot.sh").read_text()
+    assert '--kernel-elf "$KERNEL_ELF"' in script

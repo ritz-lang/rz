@@ -220,8 +220,8 @@ sys.path.insert(0, str(FBCON_TOOLS))
 import fbcon_screen  # noqa: E402
 import prism_art  # noqa: E402  (what the session draws from the art)
 import prism_frame  # noqa: E402  (the demo's grey background and triangle)
-import stall_dump  # noqa: E402  (the kernel's state when a guest stops)
 import vnc_screen  # noqa: E402  (a GL display's screen, read over VNC)
+from stall_dump import smp_cpus, stall_report  # noqa: E402  (the kernel's state when a guest stops)
 
 # The focused pane's rim.
 ACCENT = (0x7E, 0xC8, 0xE3)
@@ -547,8 +547,6 @@ DASH_DRAW_WAIT_S = 30.0
 # ran and read its keys but drew nothing after its first frame; none is a
 # guest, or a terminal, that stopped.
 DASH_STALL_PROBE_S = 10.0
-# The stall dump's two readings of the kernel's interrupt counts, this far apart.
-DASH_STALL_GAP_S = 2.0
 # The NET check (`--dash-net HOST_RPERF`, which test_prism_boot.sh passes
 # unless PRISM_DASH_NET=0): the guest's rperf sends to a host rperf server
 # for long enough to outlast the stage, and its row must show a non-zero NET
@@ -2989,52 +2987,6 @@ def dash_use_shown(column: str, cell: str) -> bool:
         return cell.split("/")[0] not in ("-", "0")
     return any(side == "<.01" or (side not in ("", "-") and float(side) > 0)
                for side in cell.split("/"))
-
-
-def smp_cpus(qemu: list[str]) -> int:
-    """The CPUs QEMU's `-smp` gives (the spec's leading number), 1 without one."""
-    for flag, spec in zip(qemu, qemu[1:]):
-        if flag == "-smp":
-            m = re.match(r"(?:cpus=)?(\d+)", spec)
-            if m:
-                return int(m.group(1))
-    return 1
-
-
-def vcpu_lines(registers: str) -> list[str]:
-    """Each vCPU's `RIP=` line from HMP `info registers -a`, after its
-    `CPU#n`: where each one is, and whether it is halted (HLT=1)."""
-    out: list[str] = []
-    cpu = ""
-    for line in registers.replace("\r", "").splitlines():
-        if line.startswith("CPU#"):
-            cpu = line.strip()
-        elif "RIP=" in line:
-            out.append(f"{cpu} {line.strip()}")
-    return out
-
-
-class QmpHmp:
-    """stall_dump's monitor over a QMP session: its HMP commands go through
-    human-monitor-command."""
-
-    def __init__(self, qmp: fbcon_screen.Qmp):
-        self.qmp = qmp
-
-    def run(self, cmd: str) -> str:
-        return self.qmp.hmp(cmd)
-
-
-def stall_report(qmp: fbcon_screen.Qmp, kernel_elf: str | None, cpus: int) -> list[str]:
-    """Where the stopped guest's vCPUs are and, given the kernel's ELF,
-    stall_dump's reading of its interrupts and scheduler."""
-    lines = vcpu_lines(qmp.hmp("info registers -a"))
-    if kernel_elf is not None:
-        try:
-            lines += stall_dump.kernel_state(kernel_elf, QmpHmp(qmp), cpus, DASH_STALL_GAP_S)
-        except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
-            lines.append(f"stall dump: {e}")
-    return lines
 
 
 def dash_stall_why(why: str, prompt_back_s: float | None) -> str:

@@ -35,6 +35,7 @@ Exit 0 after a dump, 1 when the monitor or the symbols could not be read.
 from __future__ import annotations
 
 import argparse
+import itertools
 import re
 import shutil
 import socket
@@ -92,6 +93,8 @@ WATCHED_NAMES = ("pager_client",)
 
 # Return addresses followed up a kernel RBP chain.
 STACK_FRAMES = 8
+# Seconds between a report's two readings.
+STALL_GAP_S = 2.0
 # `info registers` fields a stack walk starts from.
 REG_FIELD = re.compile(r"\b(RIP|RBP|RSP)=([0-9a-f]{16})")
 CS_FIELD = re.compile(r"^CS =([0-9a-f]{4})", re.M)
@@ -260,7 +263,7 @@ class Monitor:
 
 class HmpRunner(Protocol):
     """What a dump needs of a monitor: an HMP command's answer. Monitor is
-    one; prism_session.py's QMP session (human-monitor-command) is another."""
+    one; a boot test's QMP session (QmpHmp) is another."""
 
     def run(self, cmd: str) -> str: ...
 
@@ -431,6 +434,60 @@ def stack_lines(mon: HmpRunner, table: list[tuple[int, str]], cpus: int) -> list
             rbp = words[0]
         lines.append(f"cpu {c}: " + " < ".join(frames))
     mon.run("cpu 0")
+    return lines
+
+
+def smp_cpus(qemu: list[str]) -> int:
+    """The CPUs QEMU's `-smp` gives (the spec's leading number), 1 without one."""
+    for flag, spec in itertools.pairwise(qemu):
+        if flag == "-smp":
+            m = re.match(r"(?:cpus=)?(\d+)", spec)
+            if m:
+                return int(m.group(1))
+    return 1
+
+
+def vcpu_lines(registers: str) -> list[str]:
+    """Each vCPU's `RIP=` line from HMP `info registers -a`, after its
+    `CPU#n`: where each one is, and whether it is halted (HLT=1)."""
+    out: list[str] = []
+    cpu = ""
+    for line in registers.replace("\r", "").splitlines():
+        if line.startswith("CPU#"):
+            cpu = line.strip()
+        elif "RIP=" in line:
+            out.append(f"{cpu} {line.strip()}")
+    return out
+
+
+class QmpSession(Protocol):
+    """A QMP session that passes HMP commands on (fbcon_screen.Qmp)."""
+
+    def hmp(self, command: str) -> str: ...
+
+
+class QmpHmp:
+    """The dump's monitor over a QMP session: its HMP commands go through
+    human-monitor-command."""
+
+    def __init__(self, qmp: QmpSession):
+        self.qmp = qmp
+
+    def run(self, cmd: str) -> str:
+        return self.qmp.hmp(cmd)
+
+
+def stall_report(qmp: QmpSession, kernel_elf: str | None, cpus: int,
+                 gap: float = STALL_GAP_S) -> list[str]:
+    """Where a stopped guest's vCPUs are and, given the kernel's ELF, the
+    dump's reading of its interrupts and scheduler, from a boot test's own
+    QMP session."""
+    lines = vcpu_lines(qmp.hmp("info registers -a"))
+    if kernel_elf is not None:
+        try:
+            lines += kernel_state(kernel_elf, QmpHmp(qmp), cpus, gap)
+        except (OSError, RuntimeError, subprocess.CalledProcessError) as e:
+            lines.append(f"stall dump: {e}")
     return lines
 
 
