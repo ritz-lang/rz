@@ -286,18 +286,49 @@ if "[virtio-input] tablet, x 0..32767, y 0..32767" not in text:
     fail("the kernel did not report the tablet with its 0..32767 axes")
 print("PASS: the same boot brought up a virtio keyboard, tablet and mouse")
 
-# 50 ms apart, each step one report (the mouse is polled every 4 ms, and
-# QEMU queues up to 16 reports).
+def usb_record(kind, code, value):
+    return b"[usb] mouse event type=%d code=%d value=%d" % (kind, code, value)
+
+
+def await_records(recs, at):
+    """Each of `recs` logged in order after offset `at`; where they end."""
+    end = time.monotonic() + step_s
+    while True:
+        data = serial()
+        pos = at
+        for rec in recs:
+            found = data.find(usb_record(*rec), pos)
+            if found < 0:
+                break
+            pos = found + len(usb_record(*rec))
+        else:
+            return pos
+        if b"KERNEL PANIC" in data:
+            fail("kernel panic while the USB mouse was driven")
+        if proc.poll() is not None:
+            fail("QEMU exited while the USB mouse was driven")
+        if time.monotonic() > end:
+            fail("%r never reached the kernel pointer queue within %ds of its step"
+                 % (usb_record(*rec).decode(), step_s))
+        time.sleep(0.01)
+
+
+# QEMU's usb-mouse adds a report to the last one the guest has not read yet
+# when it changes no button, and a wheel notch changes none: a notch up and
+# a notch down sent before the guest polls sum to nothing. So each step waits
+# until the kernel has logged the records of the one before it.
+step_s = max(10, timeout_s // 10)
 qmp = Qmp(qmp_path)
-for events, _, _ in USB_STEPS:
+logged = len(serial())
+for events, recs, _ in USB_STEPS:
     qmp.execute("input-send-event", {"events": events})
-    time.sleep(0.05)
+    logged = await_records(recs, logged)
 print("PASS: QEMU moved the mouse, clicked each button and turned its wheel")
 
 # Unplugged with the left button held: the detach releases it, so no drag
 # outlives the mouse.
 qmp.execute("input-send-event", {"events": button("left", True)})
-time.sleep(0.05)
+await_records([(EV_KEY, BTN_LEFT, 1)], logged)
 qmp.execute("device_del", {"id": "usbmouse"})
 end = time.monotonic() + 10
 while b"mouse gone, buttons released" not in serial():
