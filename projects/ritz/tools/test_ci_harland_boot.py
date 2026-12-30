@@ -1252,6 +1252,26 @@ def test_failed_suite_fails(tree):
     assert r.returncode == 1, r.stdout + r.stderr
 
 
+@pytest.mark.integration
+def test_failed_suite_names_its_failed_checks(tree):
+    """The FAIL line names each failed Tier-1 check, even one so early that
+    the 30-line suite tail no longer shows it, and one whose verdict follows
+    its child's output on a later line."""
+    passing = "".join(rf"[test] filler_{k} ... PASS (exit=0)\n" for k in range(40))
+    suite = (
+        r"TEST tier1 START\n"
+        r"[test] fork_wait ... FAIL (step 3)\n"
+        + passing
+        + r"[test] late_child ... [late_child] wrote 4 of 8 bytes\nFAIL (expected 0, got 1)\n"
+        r"[test] last_one ... PASS\n"
+        r"TEST tier1 FAIL secs=24.940\n"
+        r"  Results: 77 passed, 2 failed\n  TESTS FAILED: 2\n"
+    )
+    r = _run(tree, PASSED.replace(SUITE_PASSED, suite))
+    assert r.returncode == 1, r.stdout + r.stderr
+    assert "FAIL (native): suite did not report ALL TESTS PASSED; failed checks: fork_wait late_child" in r.stdout
+
+
 def _stub_rz(tree, rc: int) -> None:
     _stub(tree["root"], "rz", f'#!/usr/bin/env bash\n[ "$2" = --help ] || exit {rc}\n')
 

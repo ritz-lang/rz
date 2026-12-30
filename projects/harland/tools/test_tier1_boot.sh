@@ -876,13 +876,35 @@ no_complaints() {
     return 1
 }
 
+# failed_checks NAME: the Tier-1 checks init failed in NAME's serial log, in
+# order, space-separated. init prints "[test] CHECK ... ", then the child's
+# output, then its verdict; every failing verdict starts "FAIL (", and may be
+# lines after the "[test]" line, so each verdict goes to the last check named.
+failed_checks() {
+    python3 - "$WORK/$1.log" <<'PY'
+import re, sys
+text = open(sys.argv[1], "rb").read().decode(errors="replace")
+failed = []
+for seg in text.split("[test] ")[1:]:
+    check = seg.split(" ", 1)[0]
+    if re.search(r"(?:^|\s)FAIL \(", seg) and check not in failed:
+        failed.append(check)
+print(" ".join(failed))
+PY
+}
+
 # all_passed NAME: pass only if the kernel took no exception, complained of
-# nothing, and the suite reported ALL TESTS PASSED.
+# nothing, and the suite reported ALL TESTS PASSED. A failed suite's FAIL
+# line names its failed checks: the suite tail above can be too short to.
 all_passed() {
     if no_exception "$1" && no_complaints "$1" && grep -aq "ALL TESTS PASSED" "$WORK/$1.log"; then
         echo "PASS ($1): init Tier-1 suite: ALL TESTS PASSED"
     else
-        grep -aq "ALL TESTS PASSED" "$WORK/$1.log" || echo "FAIL ($1): suite did not report ALL TESTS PASSED"
+        if ! grep -aq "ALL TESTS PASSED" "$WORK/$1.log"; then
+            local failed
+            failed=$(failed_checks "$1")
+            echo "FAIL ($1): suite did not report ALL TESTS PASSED${failed:+; failed checks: $failed}"
+        fi
         return 1
     fi
 }
