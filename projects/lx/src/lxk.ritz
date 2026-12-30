@@ -256,12 +256,14 @@ import lib.netcall {
     inet4_parse, open_kind, pair_kind, ENOPROTOOPT, EPROTONOSUPPORT, stage_load, stage_store,
     EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, LINUX_ACCEPT, LINUX_ACCEPT4,
     LINUX_BIND, LINUX_CONNECT, LINUX_GETPEERNAME, LINUX_GETSOCKNAME, LINUX_GETSOCKOPT, LINUX_LISTEN,
-    LINUX_RECVFROM, LINUX_RECVMSG, LINUX_SENDMSG, LINUX_SENDTO, LINUX_SETSOCKOPT, LINUX_SHUTDOWN,
+    LINUX_RECVFROM, LINUX_RECVMMSG, LINUX_RECVMSG, LINUX_SENDMMSG, LINUX_SENDMSG, LINUX_SENDTO,
+    LINUX_SETSOCKOPT, LINUX_SHUTDOWN,
     LINUX_SOCKET, LINUX_SOCKETPAIR, READY_ERR, READY_HUP, READY_IN, READY_OUT, SOCK_CLOEXEC, SOCK_DGRAM,
     SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, SOCKADDR_IN_BYTES, STAGE_BYTES, STAGE_DATA, STAGE_HEAD_BYTES,
     STAGE_LOCAL, STAGE_NONBLOCK, STAGE_REUSE, SOCK_CAP, WAIT_NO_LIMIT, WAIT_ROOM, OP_NET, OP_NET_CLOSE, OP_NET_MAP,
     OP_NET_PARK, NET_PARK_ROOM, EIO,
 }
+import lib.batch { Batch, batch_result, MMSG_LEN, MSG_WAITFORONE }
 import lib.sockopt { OptValue, SockOpts, IPPROTO_IPV6, IPV6_V6ONLY, SOL_SOCKET, SO_TYPE }
 import lib.inet6 { SockAddr6, V6Only, inet6_write, SOCKADDR_IN6_BYTES, SOCKADDR_IN6_MIN }
 import lib.nic { Nic }
@@ -354,7 +356,7 @@ struct Task
     cwd: PathBuf
     exe: PathBuf            # the program it runs, as /proc/self/exe names it
     stage: StageState
-    write_done: u64         # bytes a call that waits on a host file or stream has moved so far
+    write_done: u64         # what a call that waits has moved so far: bytes, or a batch call's messages
     write_cap: u64          # the bytes RLIMIT_FSIZE let that call write, while its host call is out
     ra_fill: Option<RaFill> # its read-ahead fill, while that host read is out
     xfsz: SignalOwed        # SIGXFSZ the call has earned, sent when it ends
@@ -372,6 +374,7 @@ struct Task
     altstack: AltStack            # sigaltstack's, this thread's own
     mq_receiver: Option<i64>      # queue awaiting a direct handoff
     wait_deadline: Option<u64>    # monotonic ns across retries of one blocking call
+    batch_end: Option<u64>        # a recvmmsg's timeout's end, monotonic ns, across its retries
     pending: u64            # signals sent while masked: bit n-1 is signal n
     shared: SharedPending   # on the sighand owner: those sent to its process
     wake: SleepEnd          # what ends a sleep
@@ -10949,6 +10952,7 @@ fn boot_task(exe: @PathBuf)
     g_tasks[0].interrupted_ns = None
     g_tasks[0].mq_receiver = None
     g_tasks[0].wait_deadline = None
+    g_tasks[0].batch_end = None
     g_tasks[0].write_done = 0
     g_tasks[0].write_cap = 0
     g_tasks[0].xfsz = SignalOwed.new()
@@ -14382,6 +14386,105 @@ fn linux_recvmsg(fd: u64, msg_va: u64, flags: u64) -> i64
         return flagged
     got
 
+# Why `fd` takes no socket call, or None when it is a socket.
+fn not_a_socket(fd: u64) -> Option<i64>
+    if unix_ends(fd).is_some()
+        return None
+    match sock_id(fd)
+        Ok(_) => None
+        Err(e) => Some(e)
+
+# Whether the call under way waits or runs again rather than ending now.
+fn call_waits() -> bool
+    g_yield or g_sleep_ms > 0
+
+# sendmmsg(2): a sendmsg for each entry of `batch`, its byte count stored in
+# the entry's msg_len. A message sent short ends the batch. A call that
+# waits keeps the messages it has sent in write_done.
+fn linux_sendmmsg(fd: u64, batch: Batch, flags: u64) -> i64
+    match not_a_socket(fd)
+        Some(e) => return e
+        None => pass
+    var sent: u64 = g_tasks[g_cur].write_done
+    g_tasks[g_cur].write_done = 0
+    while sent < batch.count
+        let entry: u64 = match batch.entry(sent)
+            Some(va) => va
+            None => return batch_result(sent, EFAULT)
+        let wrote: i64 = linux_sendmsg(fd, entry, flags)
+        if call_waits()
+            g_tasks[g_cur].write_done = sent
+            return wrote
+        if wrote < 0
+            return batch_result(sent, wrote)
+        if store_user_i32(entry + MMSG_LEN, wrote) < 0
+            return batch_result(sent, EFAULT)
+        sent += 1
+        let whole: u64 = match read_msghdr(entry)
+            Ok(m) => user_len(UserBuf.Vec(m.iov, m.iovlen)).unwrap_or(0)
+            Err(_) => 0
+        if (wrote as u64) < whole
+            break
+    sent as i64
+
+# recvmmsg(2): a recvmsg for each entry of `batch`, as sendmmsg. It waits
+# for every message, or with MSG_WAITFORONE only the first; a timeout at
+# `timeout_va` ends it once a message arrives after the timeout's end, and
+# then holds the time that was left. A call that waits keeps the messages
+# it has received in write_done and the timeout's end in batch_end.
+fn linux_recvmmsg(fd: u64, batch: Batch, flags: u64, timeout_va: u64) -> i64
+    var limit_ns: Option<u64> = None
+    if timeout_va != 0
+        var ts: [16]u8 = [0; 16]
+        if copy_from_user(timeout_va, @ts, ts.len) < 0
+            return EFAULT
+        match timespec_ns(@ts, 0)
+            Some(ns) => limit_ns = Some(ns)
+            None => return EINVAL
+    match not_a_socket(fd)
+        Some(e) => return e
+        None => pass
+    var got: u64 = g_tasks[g_cur].write_done
+    g_tasks[g_cur].write_done = 0
+    let saved_end: Option<u64> = g_tasks[g_cur].batch_end
+    g_tasks[g_cur].batch_end = None
+    let end: Option<u64> = match limit_ns
+        Some(ns) =>
+            let fresh: u64 = checked_add(now_ns(CLOCK_MONOTONIC), ns).unwrap_or(U64_MAX)
+            Some(if g_tasks[g_cur].retry then saved_end.unwrap_or(fresh) else fresh)
+        None => None
+    let wait_one: bool = (flags & MSG_WAITFORONE) != 0
+    let each: u64 = flags & ~MSG_WAITFORONE
+    while got < batch.count
+        let entry: u64 = match batch.entry(got)
+            Some(va) => va
+            None => return batch_result(got, EFAULT)
+        let mode: u64 = if wait_one and got > 0 then each | MSG_DONTWAIT else each
+        let n: i64 = linux_recvmsg(fd, entry, mode)
+        if call_waits()
+            g_tasks[g_cur].write_done = got
+            g_tasks[g_cur].batch_end = end
+            return n
+        if n < 0
+            return batch_result(got, n)
+        if store_user_i32(entry + MMSG_LEN, n) < 0
+            return batch_result(got, EFAULT)
+        got += 1
+        match end
+            Some(at) =>
+                if now_ns(CLOCK_MONOTONIC) >= at
+                    break
+            None => pass
+    match end
+        Some(at) =>
+            if got > 0
+                var left: [16]u8 = [0; 16]
+                put_timespec(@left, 0, checked_sub(at, now_ns(CLOCK_MONOTONIC)).unwrap_or(0))
+                if copy_to_user_at(timeout_va, @left, 0, left.len) < 0
+                    return EFAULT
+        None => pass
+    got as i64
+
 fn linux_shutdown(fd: u64, how: u64) -> i64
     let id: i64 = match sock_id(fd)
         Ok(n) => n
@@ -15478,6 +15581,7 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].children_ns = 0
     g_tasks[child].mq_receiver = None
     g_tasks[child].wait_deadline = None
+    g_tasks[child].batch_end = None
     g_tasks[child].write_done = 0
     g_tasks[child].write_cap = 0
     g_tasks[child].xfsz = SignalOwed.new()
@@ -18376,6 +18480,10 @@ fn net_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) ->
         return Some(linux_sendmsg(a1, a2, a3))
     if nr == LINUX_RECVMSG
         return Some(linux_recvmsg(a1, a2, a3))
+    if nr == LINUX_SENDMMSG
+        return Some(linux_sendmmsg(a1, Batch.new(a2, a3), a4))
+    if nr == LINUX_RECVMMSG
+        return Some(linux_recvmmsg(a1, Batch.new(a2, a3), a4, a5))
     if nr == LINUX_SHUTDOWN
         return Some(linux_shutdown(a1, a2))
     if nr == LINUX_BIND

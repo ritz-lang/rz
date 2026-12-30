@@ -913,6 +913,84 @@ static void test_control_buffer(void) {
     sys1(SYS_close, pair[1]);
 }
 
+#define SYS_recvmmsg 299
+#define SYS_sendmmsg 307
+#define ENOTSOCK 88
+#define MSG_DONTWAIT 0x40
+#define MSG_WAITFORONE 0x10000
+
+struct mmsghdr_raw {
+    u64 msg[7];
+    u32 len;
+    u32 pad;
+};
+
+/* An entry of an mmsghdr vector naming one iovec. */
+static void batch_entry(struct mmsghdr_raw *m, u64 *iov, char *base, u64 len) {
+    iov[0] = (u64)base;
+    iov[1] = len;
+    for (int i = 0; i < 7; i++)
+        m->msg[i] = 0;
+    m->msg[2] = (u64)iov;
+    m->msg[3] = 1;
+    m->len = 0xFFFFFFFFu;
+}
+
+/* sendmmsg and recvmmsg move a vector of messages, each count in its
+   entry's msg_len, and refuse what Linux refuses, in its order. */
+static void test_batch_calls(void) {
+    int pair[2] = {-1, -1};
+    i64 r = sys4(SYS_socketpair, 1, 2, 0, pair);
+    check("a datagram pair", r == 0, r);
+    char one[] = "onetwo", two[] = "three";
+    u64 iov[2][2], room[3][2];
+    struct mmsghdr_raw out[2], in[3];
+    batch_entry(&out[0], iov[0], one, 6);
+    batch_entry(&out[1], iov[1], two, 5);
+    r = sys4(SYS_sendmmsg, pair[0], out, 2, 0);
+    check("sendmmsg sends both", r == 2 && out[0].len == 6 && out[1].len == 5, r);
+    char got[3][8] = {{0}};
+    for (int i = 0; i < 3; i++)
+        batch_entry(&in[i], room[i], got[i], sizeof got[i]);
+    u64 limit[2] = {1, 0};
+    r = sys5(SYS_recvmmsg, pair[1], in, 2, 0, limit);
+    check("recvmmsg takes both", r == 2 && in[0].len == 6 && in[1].len == 5, r);
+    check("in order", got[0][0] == 'o' && got[0][5] == 'o' && got[1][0] == 't' && got[1][4] == 'e', 0);
+    check("and holds the time left", limit[0] * 1000000000 + limit[1] <= 1000000000 && limit[1] < 1000000000, (i64)limit[1]);
+    r = sys5(SYS_recvmmsg, pair[1], in, 2, MSG_DONTWAIT, 0);
+    check("recvmmsg with nothing waiting", r == -EAGAIN, r);
+    r = sys4(SYS_sendmmsg, pair[0], out, 1, 0);
+    check("sendmmsg of one", r == 1, r);
+    r = sys5(SYS_recvmmsg, pair[1], in, 3, MSG_WAITFORONE, 0);
+    check("MSG_WAITFORONE takes what there is", r == 1 && in[0].len == 6, r);
+    r = sys4(SYS_sendmmsg, pair[0], out, 0, 0);
+    check("an empty vector sends nothing", r == 0, r);
+    r = sys4(SYS_sendmmsg, -1, out, 1, 0);
+    check("sendmmsg on no descriptor", r == -EBADF, r);
+    i64 file = sys2(SYS_open, "/proc/self/status", 0);
+    r = sys4(SYS_sendmmsg, file, out, 1, 0);
+    check("sendmmsg on a file", r == -ENOTSOCK, r);
+    r = sys5(SYS_recvmmsg, file, in, 1, 0, 0);
+    check("recvmmsg on a file", r == -ENOTSOCK, r);
+    sys1(SYS_close, file);
+    r = sys4(SYS_sendmmsg, pair[0], (u64)-8L, 1, 0);
+    check("sendmmsg of a vector past the end", r == -EFAULT, r);
+    sys4(SYS_sendmmsg, pair[0], out, 1, 0);
+    r = sys5(SYS_recvmmsg, pair[1], (u64)-8L, 1, 0, 0);
+    check("recvmmsg into a vector past the end", r == -EFAULT, r);
+    u64 bad[2] = {1, (u64)-1L};
+    r = sys5(SYS_recvmmsg, pair[1], in, 1, 0, bad);
+    check("recvmmsg with a negative tv_nsec", r == -EINVAL, r);
+    r = sys5(SYS_recvmmsg, pair[1], in, 1, 0, (u64)-8L);
+    check("recvmmsg with a timeout past the end", r == -EFAULT, r);
+    r = sys5(SYS_recvmmsg, -1, in, 1, 0, bad);
+    check("the timeout is checked before the descriptor", r == -EINVAL, r);
+    r = sys5(SYS_recvmmsg, pair[1], in, 1, 0, 0);
+    check("the message the refusals left", r == 1 && in[0].len == 6, r);
+    sys1(SYS_close, pair[0]);
+    sys1(SYS_close, pair[1]);
+}
+
 /* What path calls say of a link they may not follow, of a name below a
    file, and of an open file given no path. */
 static void test_paths(void) {
@@ -5459,6 +5537,7 @@ int main(void) {
     test_slash_paths();
     test_declined_copies();
     test_control_buffer();
+    test_batch_calls();
     test_sockets_sent_to_themselves();
     test_wait_and_priority();
     test_read_ahead_coherence();
