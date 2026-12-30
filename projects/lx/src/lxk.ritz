@@ -9,6 +9,7 @@
 # posts what it waits for on the ring at RING_GPA and gives up the vCPU, and
 # runs its call again once the host says the wait is over.
 
+import ritzlib.endian { endian_write_u64_le }
 import ritzlib.cpu { cpu_relax, read_tsc }
 import ritzlib.fmt.fill { Fill, fill_into }
 import ritzlib.harland.abi { FileKind, Syscall }
@@ -45,7 +46,7 @@ import lib.fileturn { AtFile, Tickets, TurnAt, TurnLine }
 import lib.hostout { lock_hold, LockHold, OutCall }
 import lib.fd {
     ClosePlan, DupResult, FdAccess, FdChunks, FdFail, FdKind, FdSlot, FdTable, HostRefs,
-    SyncPlan, access_of_flags, FD_CAP, FD_CHUNK, FD_OPEN_DEFAULT,
+    SetflError, SyncPlan, access_of_flags, FD_CAP, FD_CHUNK, FD_OPEN_DEFAULT,
 }
 import lib.sigqueue { sig_bit, Dispositions, Notice, SharedPending, SignalQueue, SIG_DFL, SIG_IGN }
 import lib.ptimer { Notify, TimerError, TimerEvent, TimerTable, parse_sigevent, PTIMER_CAP }
@@ -56,7 +57,7 @@ import lib.sched {
 import lib.clocks { CpuClock, WallClock, clock_ticks, cpu_clock }
 import lib.sigframe {
     AltStack, TaskRegs, restarts, read_mcontext, write_mcontext, SA_RESTART, FRAME_BYTES, FRAME_MASK,
-    FRAME_MCONTEXT, FRAME_SIGINFO, FRAME_STACK, STACK_T_BYTES,
+    FRAME_MCONTEXT, FRAME_SIGINFO, FRAME_STACK, STACK_T_BYTES, USER_TOP,
 }
 import lib.fastclock { FastClock, KernelLock, Unlocked, read_without_waiting }
 import lib.ringroom { Poster }
@@ -145,6 +146,7 @@ import lib.layout {
     LINUX_MINCORE, LINUX_FALLOCATE, LINUX_SENDFILE, LINUX_FADVISE, LINUX_GETRLIMIT,
     LINUX_SETREUID, LINUX_SETREGID, LINUX_GETGROUPS, LINUX_SETGROUPS, LINUX_SETRESUID,
     LINUX_GETRESUID, LINUX_SETRESGID, LINUX_GETRESGID, LINUX_SETFSUID, LINUX_SETFSGID, LINUX_PRCTL,
+    LINUX_PERSONALITY, LINUX_MEMBARRIER,
     LINUX_SETRLIMIT, LINUX_SCHED_GETAFFINITY, LINUX_SCHED_SETAFFINITY, LINUX_SIGNALFD,
     LINUX_TIMERFD_CREATE, LINUX_EVENTFD, LINUX_TIMERFD_SETTIME, LINUX_TIMERFD_GETTIME,
     LINUX_TIMER_CREATE, LINUX_TIMER_SETTIME, LINUX_TIMER_GETTIME, LINUX_TIMER_GETOVERRUN,
@@ -275,15 +277,24 @@ import lib.rtnl {
 import lib.proc {
     next_cpu, next_after, next_run, pick_wait, sig_fate, signal_exit_code, status_exited,
     status_signaled, status_stopped, child_signal, c_int, wait_target, ChildSignal, ChildState,
-    NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, WaitTarget, WaitBy, STATUS_CONTINUED,
+    HeldWait, NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, WaitTarget, WaitBy,
+    STATUS_CONTINUED,
 }
 import lib.ttyline { is_terminal, line_event, LineEvent, LineNews }
+import lib.membarrier { Barrier, BarrierError, Registrations }
 import lib.ptrace {
-    CallInfo, CallState, RegsView, Request, Resume, TraceError, TraceEvent, TraceSigInfo, TraceStop,
-    TraceStyle, Tracer, Tracing,
-    call_info, check_options, decode_request, fork_event, peek_user, restart_signal, seize_options,
-    write_syscall_info, write_user_regs, NT_PRSTATUS, O_EXITKILL, SIGTRAP, USER_REGS_BYTES,
+    CallInfo, CallState, Request, Resume, TraceError, TraceSigInfo, TraceStyle, Tracer, Tracing,
+    call_info, check_options, decode_request, restart_signal, seize_options, write_syscall_info,
     SYSCALL_INFO_ENTRY_BYTES,
+}
+import lib.regset {
+    Regset, RegsError, RegsView,
+    peek_user, read_user_words, regset_bytes, set_fx, set_xstate, write_fx, write_user_regs,
+    write_xstate, FPREGS_BYTES, TRAP_FLAG, USER_REGS_BYTES, XSTATE_BYTES,
+}
+import lib.tracestop {
+    Forced, SigOrigin, TraceEvent, TraceStop,
+    breakpoint_trap, debug_trap, fork_event, O_EXITKILL, SIGTRAP,
 }
 import driver_abi.wait { EVENT_DATA, window_word }
 
@@ -382,6 +393,7 @@ struct Task
     limits: Limits          # the process's; every thread holds a copy
     locks: LockSet          # mlock's, kept by the task named in `vm`
     prots: ProtMap          # mmap's and mprotect's, kept there too
+    barriers: Registrations # membarrier's, of the address space it owns
     wipes: SpanSet          # what a fork's child finds zeroed (MADV_WIPEONFORK), there too
     grows: SpanSet          # the mappings a fault below grows (MAP_GROWSDOWN), there too
     image: ImageMap         # the loads its absent image pages are read from, there too
@@ -5852,6 +5864,23 @@ fn pipe_size_fcntl(id: i64, cmd: u64, arg: u64) -> i64
                 ResizeError.Busy => EBUSY
                 ResizeError.Range => EINVAL
 
+# membarrier(2): a barrier on every vCPU that runs one of the caller's
+# threads, as the TLB vector gives one, for the commands lib.membarrier
+# takes.
+fn linux_membarrier(cmd: u64, flags: u64) -> i64
+    match g_tasks[vm_owner(g_cur)].barriers.ask(cmd, flags)
+        Ok(barrier) =>
+            match barrier
+                Barrier.Answer(v) => v
+                Barrier.Expedite =>
+                    bump_changes()
+                    shoot_down(read_cr3())
+                    0
+        Err(e) =>
+            match e
+                BarrierError.Unknown => EINVAL
+                BarrierError.Unregistered => EPERM
+
 # The fcntl commands every descriptor kind shares.
 fn fd_fcntl(slot: i64, cmd: u64, arg: u64) -> i64
     if cmd == F_GETFD
@@ -5863,6 +5892,12 @@ fn fd_fcntl(slot: i64, cmd: u64, arg: u64) -> i64
         return 0
     if cmd == F_GETFL
         return g_fds.access_bits(slot)
+    if cmd == F_SETFL
+        return match g_fds.set_status(slot, arg)
+            Ok(_) => 0
+            Err(e) =>
+                match e
+                    SetflError.NoNonblock => EINVAL
     if cmd == F_DUPFD
         return fcntl_dup(slot, arg, false)
     if cmd == F_DUPFD_CLOEXEC
@@ -7625,7 +7660,7 @@ fn plant(slot: i64)
             g_tasks[slot].caught = g_tasks[slot].caught & (U64_MAX ^ bit)
             if caught_on(slot, sig)
                 end_partial_write(slot)
-            if caught_on(slot, sig) and not enter_handler(slot, sig, None)
+            if caught_on(slot, sig) and not enter_handler(slot, sig, handed_fault(slot, sig))
                 user_segv()
                 return
         None => pass
@@ -7644,7 +7679,8 @@ fn plant(slot: i64)
     store_u64(save_slot(SAVE_RCX), regs.rcx)
     store_u64(save_slot(SAVE_R11), regs.r11)
     store_u64(save_slot(SAVE_RIP), rip)
-    store_u64(save_slot(SAVE_RFLAGS), (regs.rflags & USER_FLAG_BITS) | USER_RFLAGS)
+    let step: u64 = if g_tasks[slot].trace.steps() then TRAP_FLAG else 0
+    store_u64(save_slot(SAVE_RFLAGS), (regs.rflags & USER_FLAG_BITS) | USER_RFLAGS | step)
     store_u64(save_slot(SAVE_RSP), regs.rsp)
     store_u64(save_slot(SAVE_RDI), regs.rdi)
     store_u64(save_slot(SAVE_RSI), regs.rsi)
@@ -8293,11 +8329,6 @@ fn kill_task(slot: i64, sig: i64)
         orphan_children(slot)
         end_session(slot)
     wake_parent(slot)
-
-# What a stopped task was waiting for: a rerun, and a sleep's end.
-struct HeldWait
-    retry: bool
-    sleep_until: u64
 
 fn stop_task(slot: i64, sig: i64)
     let elsewhere: bool = running_elsewhere(slot)
@@ -9312,6 +9343,7 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     g_tasks[child].fs_base = fs
     g_tasks[child].brk = brk
     g_tasks[child].anon = *g_anon
+    g_tasks[child].barriers = Registrations.none()
     match how
         Copy(stack) =>
             if stack != 0
@@ -9342,8 +9374,6 @@ const LINUX_PROCESS_VM_READV: u64 = 310
 const UIO_MAXIOV: u64 = 1024
 # Where an iovec holds its length.
 const IOV_LEN_AT: u64 = 8
-# rax as a tracer sees it at a syscall-entry-stop: -ENOSYS.
-const ENTRY_RAX: u64 = 0xFFFFFFFFFFFFFFDA
 # The bytes process_vm_readv moves at a time, through lxk's stack.
 const VM_READ_CHUNK: i64 = 256
 
@@ -9353,6 +9383,12 @@ fn trace_errno(e: TraceError) -> i64
         TraceError.Refused => EPERM
         TraceError.BadArgument => EIO
         TraceError.BadOption | TraceError.NoSigInfo => EINVAL
+
+fn regs_errno(e: RegsError) -> i64
+    match e
+        RegsError.BadArgument => EIO
+        RegsError.BadLength | RegsError.BadState => EINVAL
+        RegsError.PartXstate => EFAULT
 
 # ptrace(2). `addr` and `data` mean what each request makes of them. An
 # unknown request is EIO, once `pid` is a tracee of the caller's.
@@ -9382,13 +9418,22 @@ fn trace_request(slot: i64, asked: Request, addr: u64, data: u64) -> i64
         Request.PeekUser =>
             match peek_user(@g_tasks[slot].regs, regs_view(slot), addr)
                 Ok(word) => store_user_u64(data, word)
-                Err(e) => trace_errno(e)
+                Err(e) => regs_errno(e)
+        Request.PokeText | Request.PokeData => poke_tracee(slot, addr, data)
+        Request.PokeUser => poke_user_tracee(slot, addr, data)
         Request.Cont => restart_tracee(slot, Resume.Cont, data)
         Request.Syscall => restart_tracee(slot, Resume.Syscall, data)
+        Request.SingleStep => restart_tracee(slot, Resume.Step, data)
         Request.Kill =>
             kill_process(g_tasks[slot].tgid, slot, SIGKILL_NUM)
             0
         Request.GetRegs => tracee_regs(slot, data, USER_REGS_BYTES as u64)
+        Request.SetRegs => set_tracee_regs(slot, data, USER_REGS_BYTES)
+        Request.GetFpRegs =>
+            var fx: [FPREGS_BYTES]u8 = [0; FPREGS_BYTES]
+            let n: i64 = write_fx(@fx, @g_tasks[slot].regs)
+            if copy_to_user_at(data, @fx, 0, n) < 0 then EFAULT else 0
+        Request.SetFpRegs => set_tracee_fx(slot, data, FPREGS_BYTES)
         Request.Detach => detach_tracee(slot, data)
         Request.SetOptions =>
             match check_options(data)
@@ -9399,6 +9444,7 @@ fn trace_request(slot: i64, asked: Request, addr: u64, data: u64) -> i64
         Request.GetEventMsg => store_user_u64(data, g_tasks[slot].trace.message)
         Request.GetSigInfo => tracee_siginfo(slot, data)
         Request.GetRegSet => tracee_regset(slot, addr, data)
+        Request.SetRegSet => set_tracee_regset(slot, addr, data)
         Request.Interrupt => interrupt_tracee(slot)
         Request.Listen => listen_tracee(slot)
         Request.GetSyscallInfo => tracee_syscall_info(slot, addr, data)
@@ -9458,7 +9504,7 @@ fn trace_stop(slot: i64, stop: TraceStop)
         g_tasks[slot].held = HeldWait { retry: true, sleep_until: 0 }
     else if not g_tasks[slot].stopped
         let until: u64 = g_run[slot].sleep_until
-        g_tasks[slot].held = HeldWait { retry: g_tasks[slot].retry, sleep_until: until }
+        g_tasks[slot].held = HeldWait.of(g_run[slot].kind, g_tasks[slot].retry, until)
     g_tasks[slot].stopped = true
     set_kind(slot, RunKind.Waiting)
     g_tasks[slot].retry = false
@@ -9490,7 +9536,7 @@ fn stops_for_tracer(slot: i64, call: CallState) -> bool
     if not task_ok(slot) or not g_tasks[slot].trace.traced()
         return false
     let blocked: u64 = g_tasks[slot].mask
-    let due: Option<TraceStop> = g_tasks[slot].trace.due(call, blocked)
+    let due: Option<TraceStop> = g_tasks[slot].trace.due(call, blocked, g_tasks[slot].regs.rip)
     match due
         Some(stop) =>
             match stop
@@ -9572,14 +9618,22 @@ fn resume_tracee(slot: i64, sig: i64)
         None => return
     g_tasks[slot].trace.stop = None
     g_tasks[slot].trace.group_stop = false
-    if stop.is_entry()
-        # The call runs as the tracer left its registers.
-        g_tasks[slot].regs.rax = g_tasks[slot].trace.orig_rax
     take_up_held(slot)
-    match g_tasks[slot].trace.restarted(stop)
+    var trace: Tracing = g_tasks[slot].trace
+    let call: CallState = trace.resume_from(stop, @&g_tasks[slot].regs)
+    g_tasks[slot].trace = trace
+    match call
         # A rerun from its syscall instruction, which plant steps back to.
         CallState.UnderWay => g_tasks[slot].retry = true
         CallState.Done => pass
+    match stop.forced()
+        Some(f) =>
+            if sig == f.sig
+                hand_on_forced(slot, f)
+            else if sig != 0
+                apply_sig(slot, sig)
+            return
+        None => pass
     match stop.signal()
         Some(stopped_by) =>
             if sig != stopped_by
@@ -9664,11 +9718,67 @@ fn traced_apart(slot: i64) -> bool
 
 # The tracer's view of task `slot`'s registers beyond TaskRegs.
 fn regs_view(slot: i64) -> RegsView
-    let at_entry: bool = match g_tasks[slot].trace.stop
-        Some(stop) => stop.is_entry()
-        None => false
-    let rax: u64 = if at_entry then ENTRY_RAX else g_tasks[slot].regs.rax
-    RegsView { orig_rax: g_tasks[slot].trace.orig_rax, rax: rax, fs_base: g_tasks[slot].fs_base }
+    g_tasks[slot].trace.view(@g_tasks[slot].regs, g_tasks[slot].fs_base)
+
+# The signal of a Forced stop, which the tracer hands on to tracee `slot`
+# as Linux forces a fault's: a handler takes it, with the fault's siginfo,
+# even while the mask blocks it; with none, even ignored, it kills.
+fn hand_on_forced(slot: i64, f: Forced)
+    if not caught_on(slot, f.sig)
+        kill_process(g_tasks[slot].tgid, slot, f.sig)
+        return
+    g_tasks[slot].mask = g_tasks[slot].mask & ~sig_bit(f.sig)
+    g_tasks[slot].trace.handed = Some(f)
+    act_on_signal(slot, f.sig)
+
+# The fault the tracer handed on to task `slot` as `sig`, for its
+# handler's siginfo.
+fn handed_fault(slot: i64, sig: i64) -> Option<Fault>
+    match g_tasks[slot].trace.take_handed(sig)
+        Some(f) => Some(Fault { addr: f.addr, code: f.code })
+        None => None
+
+# PTRACE_SETREGS, or SETREGSET of NT_PRSTATUS: the first `len` bytes of a
+# user_regs_struct at `data`, whole words, for tracee `slot`.
+fn set_tracee_regs(slot: i64, data: u64, len: i64) -> i64
+    var bytes: [USER_REGS_BYTES]u8 = [0; USER_REGS_BYTES]
+    let all: [u8] = @bytes
+    if copy_from_user(data, all, len) != 0
+        return EFAULT
+    let words: [27]u64 = match read_user_words(all[0..len])
+        Ok(w) => w
+        Err(e) => return regs_errno(e)
+    let given: [u64] = @words
+    var regs: TaskRegs = g_tasks[slot].regs
+    let fs: u64 = g_tasks[slot].fs_base
+    match g_tasks[slot].trace.write_regs(@&regs, fs, given[0..len / 8])
+        Ok(base) =>
+            g_tasks[slot].regs = regs
+            g_tasks[slot].fs_base = base
+            0
+        Err(e) => regs_errno(e)
+
+# PTRACE_POKEUSER: `data` at `addr` in tracee `slot`'s struct user.
+fn poke_user_tracee(slot: i64, addr: u64, data: u64) -> i64
+    var regs: TaskRegs = g_tasks[slot].regs
+    let fs: u64 = g_tasks[slot].fs_base
+    match g_tasks[slot].trace.poke_user(@&regs, fs, addr, data)
+        Ok(base) =>
+            g_tasks[slot].regs = regs
+            g_tasks[slot].fs_base = base
+            0
+        Err(e) => regs_errno(e)
+
+# PTRACE_SETFPREGS, or SETREGSET of NT_PRFPREG: `len` bytes at `data`, an
+# fxsave image, as tracee `slot`'s x87/SSE state.
+fn set_tracee_fx(slot: i64, data: u64, len: i64) -> i64
+    var bytes: [XSTATE_BYTES]u8 = [0; XSTATE_BYTES]
+    let all: [u8] = @bytes
+    if len > XSTATE_BYTES or copy_from_user(data, all, len) != 0
+        return EFAULT
+    match set_fx(@&g_tasks[slot].regs, all[0..len])
+        Ok(_) => 0
+        Err(e) => regs_errno(e)
 
 # The first `len` bytes (at most all) of tracee `slot`'s user_regs_struct
 # to the tracer's `va`: the bytes copied, or None when `va` takes no store.
@@ -9687,20 +9797,55 @@ fn tracee_regs(slot: i64, data: u64, len: u64) -> i64
         Some(_) => 0
         None => EFAULT
 
-# PTRACE_GETREGSET of NT_PRSTATUS, into the iovec at `data`, whose length
+# The iovec at `data` of a regset call on `set`, and the bytes it moves.
+fn regset_iov(set: Regset, data: u64) -> Result<IoVec, i64>
+    let io: IoVec = iov_entry(data, 0)?
+    match regset_bytes(io.len, set.size())
+        Ok(n) => Ok(IoVec { base: io.base, len: n as u64 })
+        Err(e) => Err(regs_errno(e))
+
+# PTRACE_GETREGSET of regset `kind`, into the iovec at `data`, whose length
 # becomes the bytes written.
 fn tracee_regset(slot: i64, kind: u64, data: u64) -> i64
-    if kind != NT_PRSTATUS
-        return EINVAL
-    let io: IoVec = match iov_entry(data, 0)
+    let set: Regset = match Regset.from(kind)
+        Some(r) => r
+        None => return EINVAL
+    let io: IoVec = match regset_iov(set, data)
         Ok(v) => v
         Err(e) => return e
-    let n: i64 = match copy_tracee_regs(slot, io.base, io.len)
-        Some(copied) => copied
-        None => return EFAULT
+    var bytes: [XSTATE_BYTES]u8 = [0; XSTATE_BYTES]
+    let all: [u8] = @bytes
+    let out: [u8] = all[0..io.len as i64]
+    let n: i64 = match set
+        Regset.General => write_user_regs(out, @g_tasks[slot].regs, regs_view(slot))
+        Regset.Fx => write_fx(out, @g_tasks[slot].regs)
+        Regset.Xstate => write_xstate(out, @g_tasks[slot].regs)
+    if n > 0 and copy_to_user_at(io.base, all, 0, n) < 0
+        return EFAULT
     match checked_add(data, IOV_LEN_AT)
         Some(at) => store_user_u64(at, n as u64)
         None => EFAULT
+
+# PTRACE_SETREGSET of regset `kind`, from the iovec at `data`.
+fn set_tracee_regset(slot: i64, kind: u64, data: u64) -> i64
+    let set: Regset = match Regset.from(kind)
+        Some(r) => r
+        None => return EINVAL
+    let io: IoVec = match regset_iov(set, data)
+        Ok(v) => v
+        Err(e) => return e
+    match set
+        Regset.General => set_tracee_regs(slot, io.base, io.len as i64)
+        Regset.Fx => set_tracee_fx(slot, io.base, io.len as i64)
+        Regset.Xstate =>
+            var bytes: [XSTATE_BYTES]u8 = [0; XSTATE_BYTES]
+            let all: [u8] = @bytes
+            let n: i64 = io.len as i64
+            if copy_from_user(io.base, all, n) != 0
+                return EFAULT
+            match set_xstate(@&g_tasks[slot].regs, all[0..n])
+                Ok(_) => 0
+                Err(e) => regs_errno(e)
 
 # PTRACE_GET_SYSCALL_INFO: up to `size` bytes of it at `data`; the size of
 # the whole.
@@ -9727,8 +9872,11 @@ fn tracee_siginfo(slot: i64, data: u64) -> i64
             var raw: [SIGINFO_BYTES]u8 = [0; SIGINFO_BYTES]
             put_i32(@raw, 0, info.signo)
             put_i32(@raw, 8, info.code)
-            put_i32(@raw, 16, info.pid)
-            put_i32(@raw, 20, info.uid as i64)
+            match info.origin
+                SigOrigin.Sender(pid, uid) =>
+                    put_i32(@raw, 16, pid)
+                    put_i32(@raw, 20, uid as i64)
+                SigOrigin.Address(addr) => endian_write_u64_le(@raw, 16, addr)
             if copy_to_user_at(data, @raw, 0, SIGINFO_BYTES) < 0 then EFAULT else 0
         Err(e) => trace_errno(e)
 
@@ -9739,6 +9887,14 @@ fn peek_tracee(slot: i64, addr: u64, data: u64) -> i64
     if not read_task_memory(slot, addr, @word)
         return EIO
     if copy_to_user_at(data, @word, 0, 8) < 0 then EFAULT else 0
+
+# PTRACE_POKETEXT or POKEDATA: word `data` at tracee `slot`'s `addr`,
+# written as a debugger's breakpoint is, through a protection that would
+# refuse the task's own store. EIO when the tracee has no such word.
+fn poke_tracee(slot: i64, addr: u64, data: u64) -> i64
+    var word: [8]u8 = [0; 8]
+    endian_write_u64_le(@word, 0, data)
+    if write_task_memory(slot, addr, @word) then 0 else EIO
 
 # PTRACE_INTERRUPT: a seized tracee stops at once if it waits, else on its
 # way back to ring 3, where one in ring 3 elsewhere is brought.
@@ -9819,30 +9975,107 @@ fn stops_before_exit(code: u64) -> bool
     g_rerun = true
     true
 
-# Copy `dest.len` bytes at `va` in task `slot`'s address space into
-# `dest`, its absent pages brought in as its own touch would: false when a
-# byte is not there. lxk works in the task's tables meanwhile, and in the
-# caller's again after.
-fn read_task_memory(slot: i64, va: u64, dest: [u8]) -> bool
-    if vm_owner(slot) == vm_owner(g_cur)
-        return copy_from_user(va, dest, dest.len) == 0
+# The caller's address space, kept while lxk works in another task's.
+struct HomeSpace
+    task: i64
+    cr3: u64
+    brk: *GuestBreak
+    anon: *AnonSpace
+
+# Work in task `slot`'s address space, as though it ran: its tables, heap
+# and maps. The caller's, to go back to with leave_space, or None when the
+# task has no tables.
+fn enter_space(slot: i64) -> Option<HomeSpace>
     let cr3: u64 = g_tasks[slot].cr3
     if cr3 == 0
-        return false
-    let home: i64 = g_cur
-    let home_cr3: u64 = read_cr3()
-    let home_break: *GuestBreak = g_break
-    let home_anon: *AnonSpace = g_anon
+        return None
+    let home: HomeSpace = HomeSpace { task: g_cur, cr3: read_cr3(), brk: g_break, anon: g_anon }
     g_cur = slot
     g_break = @g_tasks[vm_owner(slot)].brk
     g_anon = @g_tasks[vm_owner(slot)].anon
     write_cr3(cr3)
+    Some(home)
+
+fn leave_space(home: HomeSpace)
+    write_cr3(home.cr3)
+    g_cur = home.task
+    g_break = home.brk
+    g_anon = home.anon
+
+# Copy `dest.len` bytes at `va` in task `slot`'s address space into
+# `dest`, its absent pages brought in as its own touch would: false when a
+# byte is not there.
+fn read_task_memory(slot: i64, va: u64, dest: [u8]) -> bool
+    if vm_owner(slot) == vm_owner(g_cur)
+        return copy_from_user(va, dest, dest.len) == 0
+    let home: HomeSpace = match enter_space(slot)
+        Some(h) => h
+        None => return false
     let got: i64 = copy_from_user(va, dest, dest.len)
-    write_cr3(home_cr3)
-    g_cur = home
-    g_break = home_break
-    g_anon = home_anon
+    leave_space(home)
     got == 0
+
+# Write `src` at `va` in task `slot`'s address space as ptrace's
+# FOLL_FORCE does: a private page the task may not write takes the store,
+# a shared one first gets a copy of its own, and either keeps the
+# protection it had. False when a byte is not there, or is a shared
+# mapping's the task may not write.
+fn write_task_memory(slot: i64, va: u64, src: [u8]) -> bool
+    if vm_owner(slot) == vm_owner(g_cur)
+        return force_store(va, src)
+    let home: HomeSpace = match enter_space(slot)
+        Some(h) => h
+        None => return false
+    let stored: bool = force_store(va, src)
+    leave_space(home)
+    stored
+
+fn force_store(va: u64, src: [u8]) -> bool
+    var done: i64 = 0
+    while done < src.len
+        let at: u64 = match checked_add(va, done as u64)
+            Some(a) => a
+            None => return false
+        let left: u64 = (src.len - done) as u64
+        let room: u64 = PAGE - (at & (PAGE - 1))
+        let chunk: i64 = (if left < room then left else room) as i64
+        let gpa: u64 = match forced_page(at)
+            Some(g) => g
+            None => return false
+        for i in 0..chunk
+            put_byte(gpa + (i as u64), src[done + i])
+        done += chunk
+    true
+
+# The guest-physical byte that backs user address `va`, for a forced store:
+# the page brought in if absent, and made private, under its protection,
+# if a fork or the page cache shares it.
+fn forced_page(va: u64) -> Option<u64>
+    if va >= USER_TOP
+        return None
+    let page: u64 = va & PTE_ADDR
+    if not page_present(read_cr3(), page)
+        let _backed: bool = grow_stack(va) or touched(va)
+    let leaf: LeafRef = find_leaf(read_cr3(), va)?
+    if not user_leaf(leaf.raw) or (leaf.raw & (PTE_PAST_EOF | PTE_NO_ACCESS)) != 0
+        return None
+    let off: u64 = va & (PAGE - 1)
+    if (leaf.raw & PTE_SHARED) != 0
+        if not vm_prots().writable(va)
+            return None
+        return match fix_fault(va)
+            WriteFix.Fixed => Some((leaf.raw & PTE_ADDR) | off)
+            WriteFix.NoMemory | WriteFix.Refused => None
+    if (leaf.raw & PTE_COW) == 0
+        return Some((leaf.raw & PTE_ADDR) | off)
+    let gpa: u64 = leaf.raw & PTE_ADDR
+    if not copy_on_write(leaf, va, gpa, ref_slot(gpa))
+        return None
+    let own: LeafRef = find_leaf(read_cr3(), va)?
+    let prot: u64 = vm_prots().first_touch(va).unwrap_or(PROT_NONE)
+    pte_store(own.table, own.slot, pte_protect(own.raw, prot))
+    invlpg(va)
+    Some((own.raw & PTE_ADDR) | off)
 
 # Where process_vm_readv's next bytes go in the caller's iovecs.
 struct LocalCursor
@@ -10371,6 +10604,7 @@ fn arm_exec(entry: u64, sp: u64)
     g_tasks[g_cur].retry = false
     g_tasks[g_cur].fs_base = 0
     load_fs_base(0)
+    g_tasks[vm_owner(g_cur)].barriers = Registrations.none()
 
 # An exec that failed after the old image went: there is no program to
 # return to, so the process dies, as on Linux.
@@ -11090,6 +11324,47 @@ pub fn ud_handle(cs: u64) -> i64
     g_fault = Fault { addr: load_u64(cpu_page() + PC_PF_RIP), code: ILL_ILLOPN }
     SIGILL_NUM
 
+const DB_VECTOR: i64 = 1
+const BP_VECTOR: i64 = 3
+
+# A debug trap (`vector` DB_VECTOR: the trap flag's, after one instruction)
+# or a breakpoint (BP_VECTOR, after an int3): SIGTRAP for a user task, with
+# Linux's si_code. lxk sets no trap of its own, so one in ring 0 stops the
+# VM.
+pub fn trap_handle(cs: u64, vector: u64) -> i64
+    let rip: u64 = load_u64(cpu_page() + PC_PF_RIP)
+    let dr6: u64 = take_dr6()
+    if (cs & 3) != 3
+        log_dec('d', 'b', rip)
+        let _dead: i64 = stop_with(StopCause.KernelTrap, rip)
+        return 0
+    lock_kernel()
+    if not task_ok(g_cur)
+        log_dec('d', 'b', rip)
+        let _dead: i64 = stop_with(StopCause.KernelTrap, rip)
+        return 0
+    let debug: bool = vector == (DB_VECTOR as u64)
+    let trap: Forced = if debug then debug_trap(dr6, rip) else breakpoint_trap()
+    g_fault = Fault { addr: trap.addr, code: trap.code }
+    SIGTRAP
+
+# DR6's value at reset, which a trap's status goes back to: the CPU sets
+# its bits and never clears them.
+const DR6_RESET: u64 = 0xFFFF0FF0
+
+# DR6, the status of the debug trap just taken, and DR6 reset for the next.
+fn take_dr6() -> u64
+    var dr6: u64 = 0
+    var p: *u64 = @dr6
+    let reset: u64 = DR6_RESET
+    asm x86_64:
+        movq %dr6, %rax
+        movq {p}, %rdx
+        movq %rax, (%rdx)
+        movq {reset}, %rax
+        movq %rax, %dr6
+    dr6
+
 # Whether user page `va` lies past its mapped file's end.
 fn beyond_file(va: u64) -> bool
     match find_leaf(read_cr3(), va)
@@ -11103,6 +11378,13 @@ fn beyond_file(va: u64) -> bool
 pub fn user_fault(sig: i64)
     capture()
     let slot: i64 = g_cur
+    if sig != SIGKILL_NUM and g_tasks[slot].trace.traced()
+        # Its tracer hears of it first, as of any signal, and decides.
+        let raised: Forced = Forced { sig: sig, code: g_fault.code, addr: g_fault.addr }
+        trace_stop(slot, TraceStop.Forced(raised))
+        schedule()
+        unlock_kernel()
+        return
     if caught_on(slot, sig) and not masked_on(slot, sig) and enter_handler(slot, sig, Some(g_fault))
         schedule()
     else
@@ -11116,7 +11398,16 @@ fn fatal_fault(sig: i64)
     # Not schedule: a thread that ends here has its slot to give back.
     finish(0)
 
+# An interrupt gate's type byte: present, a 64-bit interrupt gate, and the
+# lowest ring that may raise it with `int`: lxk's alone, or ring 3 too (an
+# int3's).
+const GATE_KERNEL: u8 = 0x8E
+const GATE_USER: u8 = 0xEE
+
 fn write_gate(vector: i64, handler: u64)
+    write_gate_as(vector, handler, GATE_KERNEL)
+
+fn write_gate_as(vector: i64, handler: u64, kind: u8)
     if vector < 0 or vector >= 256
         return
     let at: u64 = IDT_GPA + (vector as u64) * 16
@@ -11125,7 +11416,7 @@ fn write_gate(vector: i64, handler: u64)
     put_byte(at + 2, 0x10 as u8)
     put_byte(at + 3, 0)
     put_byte(at + 4, 0)
-    put_byte(at + 5, 0x8E as u8)
+    put_byte(at + 5, kind)
     put_byte(at + 6, ((handler >> 16) & 0xFF) as u8)
     put_byte(at + 7, ((handler >> 24) & 0xFF) as u8)
     store_u64(at + 8, handler >> 32)
@@ -11134,14 +11425,17 @@ fn install_idt()
     let pf: u64 = pf_handle as u64
     let gp: u64 = gp_handle as u64
     let ud: u64 = ud_handle as u64
+    let trap: u64 = trap_handle as u64
     let fault: u64 = user_fault as u64
     let spill: u64 = fault_to_user as u64
-    if pf == 0 or gp == 0 or ud == 0 or fault == 0 or spill == 0
+    if pf == 0 or gp == 0 or ud == 0 or trap == 0 or fault == 0 or spill == 0
         return
     zero_page(IDT_GPA)
     write_gate(14, pf_entry as u64)
     write_gate(13, gp_entry as u64)
     write_gate(6, ud_entry as u64)
+    write_gate(DB_VECTOR, db_entry as u64)
+    write_gate_as(BP_VECTOR, bp_entry as u64, GATE_USER)
     write_gate(TIMER_VECTOR, timer_entry as u64)
     write_gate(IPI_VECTOR as i64, ipi_entry as u64)
     write_gate(TLB_VECTOR, tlb_entry as u64)
@@ -18432,6 +18726,10 @@ fn container_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<i64>
         return Some(linux_signalfd(a1, a2, a3, a4))
     if nr == LINUX_PRCTL
         return Some(linux_prctl(a1, a2))
+    if nr == LINUX_PERSONALITY
+        return Some(g_tasks[g_cur].persona.personality(a1) as i64)
+    if nr == LINUX_MEMBARRIER
+        return Some(linux_membarrier(a1, a2))
     if nr == LINUX_GETRLIMIT
         return Some(linux_prlimit(0, a1, 0, a2))
     if nr == LINUX_SETRLIMIT
@@ -19714,6 +20012,69 @@ pub fn ud_entry()
         fxsave64 0x200(%rax)
         movq 88(%rsp), %rdi
         call ud_handle
+        testq %rax, %rax
+        jnz fault_to_user
+        movq %gs:0xF8, %rsp
+        jmp enter_scheduled
+
+# A debug trap (vector 1) and a breakpoint (vector 3): traps, with no error
+# code, whose frame's rip is past the instruction. The same frame as #UD's,
+# and trap_handle is told which vector it was.
+[[naked]]
+pub fn db_entry()
+    asm x86_64:
+        cld
+        testb $3, 8(%rsp)
+        jz 1f
+        swapgs
+        1:
+        pushq $0
+        pushq %rax
+        pushq %rcx
+        pushq %rdx
+        pushq %rsi
+        pushq %rdi
+        pushq %r8
+        pushq %r9
+        pushq %r10
+        pushq %r11
+        movq 80(%rsp), %rax
+        movq %rax, %gs:0x70
+        movq %gs:0x78, %rax
+        fxsave64 0x200(%rax)
+        movq 88(%rsp), %rdi
+        movq $1, %rsi
+        call trap_handle
+        testq %rax, %rax
+        jnz fault_to_user
+        movq %gs:0xF8, %rsp
+        jmp enter_scheduled
+
+[[naked]]
+pub fn bp_entry()
+    asm x86_64:
+        cld
+        testb $3, 8(%rsp)
+        jz 1f
+        swapgs
+        1:
+        pushq $0
+        pushq %rax
+        pushq %rcx
+        pushq %rdx
+        pushq %rsi
+        pushq %rdi
+        pushq %r8
+        pushq %r9
+        pushq %r10
+        pushq %r11
+        movq 80(%rsp), %rax
+        movq %rax, %gs:0x70
+        movq %gs:0x78, %rax
+        fxsave64 0x200(%rax)
+        movq 88(%rsp), %rdi
+        movq $3, %rsi
+        call trap_handle
         testq %rax, %rax
         jnz fault_to_user
         movq %gs:0xF8, %rsp

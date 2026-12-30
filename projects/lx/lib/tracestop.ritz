@@ -1,0 +1,153 @@
+# tracestop: the stops a tracee makes and what each tells its tracer: the
+# PTRACE_O_* options that ask for events, the events, the stop kinds, the
+# traps and faults that make a Forced stop, and where a stop's siginfo says
+# its signal came from. The numbers are x86_64 Linux's
+# (include/uapi/linux/ptrace.h, siginfo.h).
+import ritzlib.option { Option }
+
+pub const SIGTRAP: i64 = 5
+pub const SIGSTOP: i64 = 19
+
+# PTRACE_O_*: the options SETOPTIONS and SEIZE take.
+pub const O_TRACESYSGOOD: u64 = 0x1
+pub const O_TRACEFORK: u64 = 0x2
+pub const O_TRACEVFORK: u64 = 0x4
+pub const O_TRACECLONE: u64 = 0x8
+pub const O_TRACEEXEC: u64 = 0x10
+pub const O_TRACEVFORKDONE: u64 = 0x20
+pub const O_TRACEEXIT: u64 = 0x40
+pub const O_TRACESECCOMP: u64 = 0x80
+pub const O_EXITKILL: u64 = 0x100000
+pub const O_SUSPEND_SECCOMP: u64 = 0x200000
+pub const O_KNOWN: u64 = 0x3000FF
+
+# The PTRACE_EVENT_* stops.
+pub enum TraceEvent
+    Fork
+    Vfork
+    Clone
+    Exec
+    Exit
+    Stop                    # PTRACE_INTERRUPT's, and a seized new child's first
+
+impl TraceEvent
+    # Its PTRACE_EVENT_* number.
+    pub fn number(self: @TraceEvent) -> i64
+        match *self
+            Fork => 1
+            Vfork => 2
+            Clone => 3
+            Exec => 4
+            Exit => 6
+            Stop => 128
+
+    # The option that asks for it; Stop needs none.
+    pub fn option(self: @TraceEvent) -> u64
+        match *self
+            Fork => O_TRACEFORK
+            Vfork => O_TRACEVFORK
+            Clone => O_TRACECLONE
+            Exec => O_TRACEEXEC
+            Exit => O_TRACEEXIT
+            Stop => 0
+
+const SIGCHLD: u64 = 17
+pub const CLONE_VFORK: u64 = 0x4000
+# A clone's flags hold, in their low byte, the signal the child sends its
+# parent as it exits.
+const CLONE_SIGNAL_BITS: u64 = 0xFF
+
+# The event a fork with clone flags `flags` reports: Vfork for a parent that
+# waits for the child's exec or exit, Clone for a child that sends its
+# parent no SIGCHLD (a thread), Fork otherwise, as kernel_clone chooses.
+pub fn fork_event(flags: u64) -> TraceEvent
+    if (flags & CLONE_VFORK) != 0
+        return TraceEvent.Vfork
+    if (flags & CLONE_SIGNAL_BITS) != SIGCHLD
+        return TraceEvent.Clone
+    TraceEvent.Fork
+
+# A ptrace-stop.
+pub enum TraceStop
+    Entry                   # syscall-entry-stop
+    Exit                    # syscall-exit-stop
+    Signal(i64)             # signal-delivery-stop: the signal, which waits for the tracer
+    Group(i64)              # group-stop, by this stopping signal
+    Event(TraceEvent)
+    Forced(Forced)          # signal-delivery-stop for a signal the task's own instruction raised
+
+impl TraceStop
+    pub fn is_entry(self: @TraceStop) -> bool
+        match *self
+            Entry => true
+            _ => false
+
+    # The signal a signal-delivery-stop holds for the tracer to deliver.
+    pub fn signal(self: @TraceStop) -> Option<i64>
+        match *self
+            Signal(sig) => Some(sig)
+            _ => None
+
+    # Whether LISTEN may follow it: a group-stop, or an interrupt's.
+    pub fn listens(self: @TraceStop) -> bool
+        match *self
+            Group(_) => true
+            Event(e) =>
+                match e
+                    Stop => true
+                    _ => false
+            _ => false
+
+    # The trap or fault a Forced stop holds.
+    pub fn forced(self: @TraceStop) -> Option<Forced>
+        match *self
+            Forced(f) => Some(f)
+            _ => None
+
+# A signal a task's own instruction raised, which it cannot block or
+# ignore: a fault, an int3 or the trap flag's trap. Its siginfo has the
+# address, not a sender.
+pub struct Forced
+    sig: i64
+    code: i64
+    addr: u64
+
+# SIGTRAP's si_codes: TRAP_BRKPT for a stepped syscall's report or a debug
+# trap that is no step, TRAP_TRACE for a step; an int3 is SI_KERNEL's.
+const TRAP_BRKPT: i64 = 1
+const TRAP_TRACE: i64 = 2
+const SI_KERNEL: i64 = 0x80
+# DR6's single-step bit: the debug trap was the trap flag's.
+const DR6_BS: u64 = 0x4000
+
+# The SIGTRAP an int3 raises.
+pub fn breakpoint_trap() -> Forced
+    Forced { sig: SIGTRAP, code: SI_KERNEL, addr: 0 }
+
+# The SIGTRAP Linux reports as a stepped syscall returns to `rip`.
+pub fn stepped_call_trap(rip: u64) -> Forced
+    Forced { sig: SIGTRAP, code: TRAP_BRKPT, addr: rip }
+
+# The SIGTRAP of a debug exception with status `dr6`, taken at `rip`.
+pub fn debug_trap(dr6: u64, rip: u64) -> Forced
+    let code: i64 = if (dr6 & DR6_BS) != 0 then TRAP_TRACE else TRAP_BRKPT
+    Forced { sig: SIGTRAP, code: code, addr: rip }
+
+# Where a siginfo_t says its signal came from: its sender's pid and uid, or
+# the address of the fault or trap. Both are at the same offset, 16.
+pub enum SigOrigin
+    Sender
+        pid: i64
+        uid: u32
+    Address(u64)
+
+# The words of a siginfo_t GETSIGINFO fills.
+pub struct StopSigInfo
+    signo: i64
+    code: i64
+    origin: SigOrigin
+
+impl StopSigInfo
+    # A ptrace trap's: SIGTRAP with `code`, sent by the kernel.
+    pub fn trap(code: i64) -> StopSigInfo
+        StopSigInfo { signo: SIGTRAP, code: code, origin: SigOrigin.Sender { pid: 0, uid: 0 } }

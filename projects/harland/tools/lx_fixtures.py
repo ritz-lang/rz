@@ -14,14 +14,16 @@
                                              and cat, GNU cp, gnuls and
                                              gnucat, dash, what they load,
                                              and /suite/run
-  lx_fixtures.py alpine TREE HELLO           into an unpacked Alpine tree:
+  lx_fixtures.py alpine TREE HELLO GDBPROG   into an unpacked Alpine tree:
                                              l5init's python script and the
                                              file it must not change, the
                                              package l6init installs (HELLO
                                              as /usr/bin/l6hello, built by
                                              the tree's own apk), the C
-                                             file l8init compiles and
-                                             /suite/strace
+                                             file l8init compiles,
+                                             /suite/strace, and /suite/gdb
+                                             with the program it debugs
+                                             (GDBPROG and GDBPROG.c)
 """
 
 from __future__ import annotations
@@ -78,13 +80,16 @@ def island(busybox: Path, out: Path) -> None:
         tar.addfile(text, io.BytesIO(OS_RELEASE))
 
 
-def alpine(tree: Path, hello: Path) -> None:
+def alpine(tree: Path, hello: Path, gdbprog: Path) -> None:
     (tree / "l5-keep").write_text("keep\n")
     (tree / "l5-mmap.py").write_text(MMAP_PY)
     (tree / "src").mkdir(exist_ok=True)
     (tree / "src" / "hello.c").write_text(HELLO_C)
     (tree / "suite").mkdir(exist_ok=True)
     (tree / "suite" / "strace").write_text(STRACE_RUN)
+    (tree / "suite" / "gdb").write_text(GDB_RUN)
+    shutil.copy(gdbprog, tree / "suite" / "gdbprog")
+    shutil.copy(gdbprog.with_suffix(".c"), tree / "suite" / "gdbprog.c")
     (tree / "repo").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         program = Path(tmp) / "usr" / "bin" / "l6hello"
@@ -122,6 +127,20 @@ execs=$($bb grep -c '^[0-9]* *execve(' /tmp/pipe.trace); echo "$execs"
 $bb grep -q '+++ exited with 0 +++' /tmp/pipe.trace && echo strace-saw-exit
 $bb grep -q '+++ exited with 3 +++' /tmp/three.trace && echo strace-saw-three
 echo strace-complete
+"""
+
+
+# Each a line `<run>-exit <status>` after its output, which suite_checks.py's
+# lx-alpine/gdb reads: gdbprog (lx's guest/gdbprog.c) untraced, then Alpine's
+# gdb breaking in it, stepping an instruction, setting a global and the
+# return value, and running it to its exit with the status it set. Without
+# a shell in the tree, gdb starts the program itself.
+GDB_RUN = """\
+/suite/gdbprog; echo "prog-exit $?"
+/usr/bin/gdb -batch -nx -ex 'set startup-with-shell off' -ex 'break add' -ex run -ex bt \\
+    -ex stepi -ex 'p $pc' -ex 'set var counter = 40' -ex 'p counter' -ex finish \\
+    -ex 'set var $rax = 7' -ex continue /suite/gdbprog; echo "gdb-exit $?"
+echo gdb-complete
 """
 
 
@@ -258,8 +277,8 @@ def main(argv: list[str]) -> int:
     if len(argv) == 3 and argv[1] == "ubuntu":
         ubuntu(Path(argv[2]))
         return 0
-    if len(argv) == 4 and argv[1] == "alpine":
-        alpine(Path(argv[2]), Path(argv[3]))
+    if len(argv) == 5 and argv[1] == "alpine":
+        alpine(Path(argv[2]), Path(argv[3]), Path(argv[4]))
         return 0
     print(__doc__, file=sys.stderr)
     return 1

@@ -132,8 +132,10 @@ def host_four_cpus() -> int:
 # the count is the test's own calls and IPIs, ~950 whatever the host's load;
 # one vCPU kept awake by an IPI it never takes makes over ten thousand.
 IDLE_EXITS_MAX = 3000
-# Fewer checks than this and ptracetest stopped short of its list.
+# Fewer checks than this and ptracetest, or gdbtest, stopped short of its
+# list.
 PTRACE_CHECKS_MIN = 53
+GDBTEST_CHECKS_MIN = 46
 # Fewer checks than this and c6test stopped short of its list.
 CALLS_MIN = 50
 # The same for c6test's root pass (`c6test root`, run by c6init as root).
@@ -198,14 +200,53 @@ def _lx_calls(log: list[str]) -> list[str]:
     return problems + _skips_never_run(log)
 
 
-def _lx_ptrace(log: list[str]) -> list[str]:
-    problems = absent(log, [*_LX_BAD, "enosys ", " FAIL "])
-    done = next((m for line in log if (m := re.fullmatch(r"pt: done (\d+)/(\d+)", line))), None)
-    if done is None:
-        return [*problems, "ptracetest did not finish"]
-    if done[1] != done[2] or int(done[2]) < PTRACE_CHECKS_MIN:
-        problems.append(f"ptracetest passed {done[1]} of {done[2]}, of at least {PTRACE_CHECKS_MIN}")
-    return problems
+def _lx_checklist(program: str, tag: str, least: int) -> Check:
+    """The check of a guest program that prints `<tag>: <name> ok` per check
+    and `<tag>: done <passed>/<checks>` last: all of at least `least`
+    passed, and no FAIL."""
+    def check(log: list[str]) -> list[str]:
+        problems = absent(log, [*_LX_BAD, "enosys ", " FAIL "])
+        done = next((m for line in log if (m := re.fullmatch(rf"{tag}: done (\d+)/(\d+)", line))), None)
+        if done is None:
+            return [*problems, f"{program} did not finish"]
+        if done[1] != done[2] or int(done[2]) < least:
+            problems.append(f"{program} passed {done[1]} of {done[2]}, of at least {least}")
+        return problems
+    return check
+
+
+# open #7575: lx has no /proc/PID, so gdb reads and writes the inferior with
+# PEEKTEXT and POKEDATA and says so, in these two lines. Any other warning,
+# or a call gdb says failed, fails lx-alpine/gdb.
+_GDB_WARNINGS_ALLOWED = (
+    r"warning: opening /proc/self/mem file failed: No such file or directory \(2\)",
+    r"warning: opening /proc/PID/mem file for lwp \d+\.\d+ failed: No such file or directory \(2\)",
+)
+# What lx_fixtures.py's GDB_RUN prints on Linux: gdbprog's own run, then
+# gdb's session with the committed gdbprog, its addresses fixed.
+_GDB_SESSION = [
+    r"x=3", r"prog-exit 3",
+    r"Breakpoint 1 at 0x4011a7: file gdbprog\.c, line 11\.",
+    r"Breakpoint 1, add \(a=1, b=2\) at gdbprog\.c:11",
+    r"11\s+int add\(int a, int b\) \{ return a \+ b; \}",
+    r"#0  add \(a=1, b=2\) at gdbprog\.c:11",
+    r"#1  0x00000000004011cb in main \(\) at gdbprog\.c:14",
+    r"0x00000000004011aa\s+11\s+int add.*",
+    r"\$1 = \(void \(\*\)\(\)\) 0x4011aa <add\+13>",
+    r"\$2 = 40",
+    r"0x00000000004011cb in main \(\) at gdbprog\.c:14",
+    r"Value returned is \$3 = 3",
+    r"x=7",
+    r"\[Inferior 1 \(process \d+\) exited with code 07\]",
+    r"gdb-exit 0", r"gdb-complete",
+]
+
+
+def _lx_gdb(log: list[str]) -> list[str]:
+    stray = [f"found {line!r}" for line in log
+             if ("warning" in line.lower() or "failed" in line)
+             and not any(re.fullmatch(w, line) for w in _GDB_WARNINGS_ALLOWED)]
+    return absent(log, [*_LX_BAD, "enosys ", "Cannot "]) + stray + in_order(log, _GDB_SESSION)
 
 
 def _skips_never_run(log: Sequence[str]) -> list[str]:
@@ -400,7 +441,8 @@ CHECKS: dict[str, Check] = {
         r"island: guest done", r"island: host sees the bind's write", r"island: all done"],
         bad=["island: FAIL", "island-secret"]),
     "lx/smp": lx_smp(host_four_cpus),
-    "lx/ptrace": _lx_ptrace,
+    "lx/ptrace": _lx_checklist("ptracetest", "pt", PTRACE_CHECKS_MIN),
+    "lx/debug": _lx_checklist("gdbtest", "gt", GDBTEST_CHECKS_MIN),
     "lx/hosted": lambda log: absent(log, _LX_BAD) + lx_hosted.gate_problems("\n".join(log)),
     "lx-alpine/python": _lx([r"l5-busybox", r"l5: busybox ok", r"1",
                              r"l5-mmap eacces keep", r"l5: python ok"]),
@@ -415,6 +457,7 @@ CHECKS: dict[str, Check] = {
                              _DOCKER_VERSION, r"traced-go-exit 0",
                              r"3", r"strace-saw-exit", r"strace-saw-three",
                              r"strace-complete"], bad=["enosys ", "PTRACE_", "strace: "]),
+    "lx-alpine/gdb": _lx_gdb,
     # lx_fixtures.py's UBUNTU_RUN; gnuls lists /usr/bin, where ls is.
     "lx-alpine/ubuntu": _lx([r"(.*\s)?lib64(\s.*)?", r"ls-exit 0", r"lrwxrwxrwx .* bin -> usr/bin",
                              r"ls-la-exit 0", r"ID=ubuntu", r"cat-exit 0", r"ID=ubuntu", r"cp-exit 0",

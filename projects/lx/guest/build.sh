@@ -45,6 +45,9 @@ musl-gcc -Wall -Wextra -Werror -static -no-pie -O2 -s -pthread -o smptest smptes
 # ptracetest is raw syscalls too: suite lx's ptrace runs it.
 gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
     -o ptracetest ptracetest.c
+# gdbtest is raw syscalls too: suite lx's debug runs it.
+gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
+    -o gdbtest gdbtest.c
 # nettest is raw syscalls too: harland's test_lx_linux_boot.sh runs it.
 gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
     -o nettest nettest.c

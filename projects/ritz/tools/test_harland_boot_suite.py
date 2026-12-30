@@ -273,6 +273,29 @@ def _vmx(log):
     return suite_checks.vm_self_tests(log, "vmx")
 
 
+# What suite lx-alpine's gdb prints on Linux with /proc/PID out of its
+# reach, as under lx (lx_fixtures.py GDB_RUN).
+GDB = ['x=3', 'prog-exit 3',
+       'Breakpoint 1 at 0x4011a7: file gdbprog.c, line 11.',
+       'warning: opening /proc/self/mem file failed: No such file or directory (2)',
+       'warning: opening /proc/PID/mem file for lwp 29.29 failed: No such file or directory (2)',
+       '',
+       'Breakpoint 1, add (a=1, b=2) at gdbprog.c:11',
+       '11\tint add(int a, int b) { return a + b; }',
+       '#0  add (a=1, b=2) at gdbprog.c:11',
+       '#1  0x00000000004011cb in main () at gdbprog.c:14',
+       '0x00000000004011aa\t11\tint add(int a, int b) { return a + b; }',
+       '$1 = (void (*)()) 0x4011aa <add+13>',
+       '$2 = 40',
+       '0x00000000004011cb in main () at gdbprog.c:14',
+       '14\t    int x = add(counter, 2);',
+       'Value returned is $3 = 3',
+       'x=7',
+       '[Inferior 1 (process 29) exited with code 07]',
+       'gdb-exit 0',
+       'gdb-complete']
+
+
 def _without(log, i, *instead):
     return [*log[:i], *instead, *log[i + 1:]]
 
@@ -349,6 +372,24 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("ptrace cut off", (checks["lx/ptrace"], ["pt: seize ok"], "did not finish")),
         ("a short ptrace list", (checks["lx/ptrace"], ["pt: done 3/3"], "at least 53")),
         ("strace", (checks["lx-alpine/strace"], STRACE, "")),
+        ("debug", (checks["lx/debug"], ["gt: untraced int3 is SIGTRAP ok", "gt: done 46/46"], "")),
+        ("a failed debug check", (checks["lx/debug"], ["gt: singlestep FAIL rip 0x0", "gt: done 45/46"],
+                                  "45 of 46")),
+        ("debug cut off", (checks["lx/debug"], ["gt: setregs ok"], "gdbtest did not finish")),
+        ("gdb", (checks["lx-alpine/gdb"], GDB, "")),
+        ("gdb's status lost", (checks["lx-alpine/gdb"], _without(GDB, 17, "[Inferior 1 (process 29) exited with code 03]"),
+                               "exited with code 07")),
+        ("a breakpoint gdb cannot set", (checks["lx-alpine/gdb"],
+                                         ["Cannot insert breakpoint 1.", *GDB], "Cannot ")),
+        ("another gdb warning", (checks["lx-alpine/gdb"],
+                                 ["warning: Could not trace the inferior process.", *GDB], "Could not trace")),
+        ("a call gdb says failed", (checks["lx-alpine/gdb"],
+                                    ["[fcntl F_SETFL failed in terminal_inferior: Invalid argument]", *GDB],
+                                    "F_SETFL failed")),
+        ("membarrier refused", (checks["lx-alpine/gdb"], ["enosys 324", *GDB], "enosys 324")),
+        ("no ASLR switch", (checks["lx-alpine/gdb"],
+                            ["warning: Error disabling address space randomization: Function not implemented",
+                             *GDB], "address space randomization")),
         ("a traced exit status lost", (checks["lx-alpine/strace"], _without(STRACE, 5, "traced-three-exit 0"),
                                        "traced-three-exit 3")),
         ("a Go program traced to death", (checks["lx-alpine/strace"],

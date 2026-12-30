@@ -1,0 +1,256 @@
+# regset: a traced task's registers as ptrace reads and writes them:
+# struct user_regs_struct and the rest of struct user, the fxsave and XSAVE
+# images of its x87/SSE state, and the values lxk can return to ring 3
+# with. The layouts are x86_64 Linux's (arch/x86/include/asm/user_64.h,
+# user.h).
+import ritzlib.endian { endian_read_u32_le, endian_read_u64_le, endian_write_u64_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.layout { FX_MXCSR_OFF, FX_QWORDS, USER_FLAG_BITS }
+import lib.sigframe { TaskRegs, USER_TOP }
+
+# The fxsave image and the XSAVE image of it: the legacy area, then the
+# 64-byte XSAVE header, with XCR0 in the legacy area's software-reserved
+# bytes (Linux's user_xstateregs). lxk's tasks have x87 and SSE state only.
+pub const FPREGS_BYTES: i64 = 512  # struct user_fpregs_struct: the fxsave image
+pub const XSTATE_BYTES: i64 = 576
+const XSTATE_XCR0_AT: i64 = 464
+const XSTATE_BV_AT: i64 = 512
+const XCR0_X87_SSE: u64 = 3
+# fxsave keeps MXCSR_MASK, the MXCSR bits the CPU takes, above MXCSR; 0
+# there means the mask every SSE CPU has.
+const MXCSR_MASK_DEFAULT: u64 = 0xFFBF
+# struct user_regs_struct, 27 words, and struct user, which PEEKUSER reads.
+pub const USER_REGS_WORDS: i64 = 27
+pub const USER_REGS_BYTES: i64 = 216
+const USER_BYTES: u64 = 912
+# The segment selectors a 64-bit task runs with (lxk's GDT).
+const USER_CS: u64 = 0x33
+const USER_SS: u64 = 0x2B
+# The user_regs_struct words a write treats on its own.
+const WORD_RAX: i64 = 10
+const WORD_ORIG_RAX: i64 = 15
+const WORD_RIP: i64 = 16
+const WORD_CS: i64 = 17
+const WORD_EFLAGS: i64 = 18
+const WORD_SS: i64 = 20
+const WORD_FS_BASE: i64 = 21
+const WORD_GS_BASE: i64 = 22
+# The trap flag: lxk sets it for SINGLESTEP alone, and a tracer never sees it.
+pub const TRAP_FLAG: u64 = 0x100
+# The highest FS base a tracer may set: Linux's TASK_SIZE_MAX.
+const TASK_SIZE_MAX: u64 = 0x7FFFFFFFF000
+
+# The regsets GETREGSET and SETREGSET take, by their NT_* numbers.
+pub enum Regset: u64
+    General = 1             # NT_PRSTATUS: user_regs_struct
+    Fx = 2                  # NT_PRFPREG: the fxsave image
+    Xstate = 0x202          # NT_X86_XSTATE: the XSAVE image
+
+impl Regset
+    # Its size in bytes, which a GETREGSET or SETREGSET moves at most.
+    pub fn size(self: @Regset) -> i64
+        match *self
+            General => USER_REGS_BYTES
+            Fx => FPREGS_BYTES
+            Xstate => XSTATE_BYTES
+
+# Why a register read or write is refused, each as Linux answers it.
+pub enum RegsError
+    BadArgument             # EIO: an offset or value Linux refuses with EIO
+    BadLength               # EINVAL: a regset length that is not whole words
+    BadState                # EINVAL: an MXCSR or XSAVE header the CPU would refuse
+    PartXstate              # EFAULT: SETREGSET of NT_X86_XSTATE takes the whole image
+
+# What the tracer's view of a stopped tracee's registers holds besides
+# TaskRegs: the syscall it entered, rax as the stop shows it (-ENOSYS at a
+# syscall-entry-stop), and its FS base.
+pub struct RegsView
+    orig_rax: u64
+    rax: u64
+    fs_base: u64
+
+# struct user_regs_struct, word by word. The trap flag a step set is not
+# the task's.
+pub fn user_regs(regs: @TaskRegs, view: RegsView) -> [27]u64
+    [
+        regs.r15, regs.r14, regs.r13, regs.r12, regs.rbp, regs.rbx, regs.r11, regs.r10,
+        regs.r9, regs.r8, view.rax, regs.rcx, regs.rdx, regs.rsi, regs.rdi, view.orig_rax,
+        regs.rip, USER_CS, regs.rflags & ~TRAP_FLAG, regs.rsp, USER_SS, view.fs_base, 0, 0, 0, 0, 0,
+    ]
+
+# The bytes a GETREGSET or SETREGSET of `len` moves of a regset of
+# `whole` bytes: whole words only (EINVAL), and no more than the regset.
+pub fn regset_bytes(len: u64, whole: i64) -> Result<i64, RegsError>
+    if (len % 8) != 0
+        return Err(RegsError.BadLength)
+    Ok(if len < (whole as u64) then len as i64 else whole)
+
+# The little-endian words of `bytes`, a tracer's user_regs_struct or the
+# part of it a SETREGSET gives: whole words only, at most all 27.
+pub fn read_user_words(bytes: [u8]) -> Result<[27]u64, RegsError>
+    if (bytes.len % 8) != 0
+        return Err(RegsError.BadLength)
+    var words: [27]u64 = [0; 27]
+    let n: i64 = if bytes.len < USER_REGS_BYTES then bytes.len / 8 else USER_REGS_WORDS
+    for i in 0..n
+        words[i] = endian_read_u64_le(bytes, i * 8)
+    Ok(words)
+
+# The x87/SSE image GETFPREGS and NT_PRFPREG give, as much as fits in
+# `out`: the bytes written.
+pub fn write_fx(out: [u8], regs: @TaskRegs) -> i64
+    var bytes: [FPREGS_BYTES]u8 = [0; FPREGS_BYTES]
+    for i in 0..FX_QWORDS
+        endian_write_u64_le(@bytes, i * 8, regs.simd[i])
+    let n: i64 = if out.len < FPREGS_BYTES then out.len else FPREGS_BYTES
+    for i in 0..n
+        out[i] = bytes[i]
+    n
+
+# NT_X86_XSTATE's image of the same state, as much as fits in `out`: the
+# fxsave image with XCR0 in its software bytes, and a header whose
+# XSTATE_BV says x87 and SSE. The bytes written.
+pub fn write_xstate(out: [u8], regs: @TaskRegs) -> i64
+    var bytes: [XSTATE_BYTES]u8 = [0; XSTATE_BYTES]
+    let _fx: i64 = write_fx(@bytes, regs)
+    endian_write_u64_le(@bytes, XSTATE_XCR0_AT, XCR0_X87_SSE)
+    endian_write_u64_le(@bytes, XSTATE_BV_AT, XCR0_X87_SSE)
+    let n: i64 = if out.len < XSTATE_BYTES then out.len else XSTATE_BYTES
+    for i in 0..n
+        out[i] = bytes[i]
+    n
+
+# SETFPREGS: `image`, an fxsave image of FPREGS_BYTES, as `regs`' x87/SSE
+# state. BadState (EINVAL) for an MXCSR with a bit the CPU refuses, which
+# would fault lxk's fxrstor; the CPU's MXCSR_MASK stays the task's.
+pub fn set_fx(regs: @&TaskRegs, image: [u8]) -> Result<(), RegsError>
+    if image.len != FPREGS_BYTES
+        return Err(RegsError.BadLength)
+    let mxcsr_word: i64 = (FX_MXCSR_OFF / 8) as i64
+    let kept_mask: u64 = regs.simd[mxcsr_word] >> 32
+    let cpu_mask: u64 = if kept_mask == 0 then MXCSR_MASK_DEFAULT else kept_mask
+    let mxcsr: u64 = endian_read_u32_le(image, FX_MXCSR_OFF as i64) as u64
+    if (mxcsr & ~cpu_mask) != 0
+        return Err(RegsError.BadState)
+    for i in 0..FX_QWORDS
+        regs.simd[i] = endian_read_u64_le(image, i * 8)
+    regs.simd[mxcsr_word] = (kept_mask << 32) | mxcsr
+    Ok(())
+
+# SETREGSET of NT_X86_XSTATE: the whole image, XSTATE_BYTES, as
+# write_xstate lays it out. PartXstate (EFAULT) for any other length, as
+# Linux answers, and BadState for a header naming state lxk does not keep.
+pub fn set_xstate(regs: @&TaskRegs, image: [u8]) -> Result<(), RegsError>
+    if image.len != XSTATE_BYTES
+        return Err(RegsError.PartXstate)
+    if (endian_read_u64_le(image, XSTATE_BV_AT) & ~XCR0_X87_SSE) != 0
+        return Err(RegsError.BadState)
+    set_fx(regs, image[0..FPREGS_BYTES])
+
+# The first `out.len` bytes of struct user_regs_struct, at most all 216 of
+# them, into `out`. The bytes written.
+pub fn write_user_regs(out: [u8], regs: @TaskRegs, view: RegsView) -> i64
+    let words: [27]u64 = user_regs(regs, view)
+    var bytes: [USER_REGS_BYTES]u8 = [0; USER_REGS_BYTES]
+    for i in 0..USER_REGS_WORDS
+        endian_write_u64_le(@bytes, i * 8, words[i])
+    let n: i64 = if out.len < USER_REGS_BYTES then out.len else USER_REGS_BYTES
+    for i in 0..n
+        out[i] = bytes[i]
+    n
+
+# PEEKUSER's word at `offset` into struct user: a register, or 0 for the
+# words past them (the debug registers lxk does not keep). EIO for an
+# offset not word-aligned or past the struct.
+pub fn peek_user(regs: @TaskRegs, view: RegsView, offset: u64) -> Result<u64, RegsError>
+    if (offset & 7) != 0 or offset >= USER_BYTES
+        return Err(RegsError.BadArgument)
+    let at: i64 = (offset / 8) as i64
+    if at >= USER_REGS_WORDS
+        return Ok(0)
+    let words: [27]u64 = user_regs(regs, view)
+    Ok(words[at])
+
+# `words` over user_regs_struct from its first word, the rest as `regs`
+# and `view` show them, into both: every register but rax into `regs`, and
+# rax, orig_rax and the FS base into `view`. A write Linux refuses is
+# BadArgument (EIO), as is one lxk cannot run: a rip outside user space,
+# which its return to ring 3 would fault on, a segment other than the
+# task's, a GS base. Nothing changes then.
+pub fn apply_user_words(regs: @&TaskRegs, view: @&RegsView, words: [u64]) -> Result<(), RegsError>
+    if words.len > USER_REGS_WORDS
+        return Err(RegsError.BadArgument)
+    let shown: [27]u64 = user_regs(regs, *view)
+    var all: [27]u64 = shown
+    for i in 0..words.len
+        all[i] = words[i]
+    check_user_words(@all, @shown)?
+    regs.r15 = all[0]
+    regs.r14 = all[1]
+    regs.r13 = all[2]
+    regs.r12 = all[3]
+    regs.rbp = all[4]
+    regs.rbx = all[5]
+    regs.r11 = all[6]
+    regs.r10 = all[7]
+    regs.r9 = all[8]
+    regs.r8 = all[9]
+    regs.rcx = all[11]
+    regs.rdx = all[12]
+    regs.rsi = all[13]
+    regs.rdi = all[14]
+    regs.rip = all[WORD_RIP]
+    regs.rsp = all[19]
+    regs.rflags = (regs.rflags & ~USER_FLAG_BITS) | (all[WORD_EFLAGS] & USER_FLAG_BITS)
+    view.rax = all[WORD_RAX]
+    view.orig_rax = all[WORD_ORIG_RAX]
+    view.fs_base = all[WORD_FS_BASE]
+    Ok(())
+
+# POKEUSER of `value` at `offset` in struct user: the user_regs_struct with
+# that register set, or None for a write to a debug register that leaves it
+# off, a zero address or control word or any status, which lxk keeps no
+# other way: it has no hardware breakpoints. BadArgument (EIO) for the rest
+# of struct user, an offset not word-aligned, and a debug register on.
+pub fn poked_words(
+    regs: @TaskRegs, view: RegsView, offset: u64, value: u64
+) -> Result<Option<[27]u64>, RegsError>
+    if (offset & 7) != 0 or offset >= USER_BYTES
+        return Err(RegsError.BadArgument)
+    let at: i64 = (offset / 8) as i64
+    if at >= USER_REGS_WORDS
+        return if debug_reg_off(offset, value) then Ok(None) else Err(RegsError.BadArgument)
+    var words: [27]u64 = user_regs(regs, view)
+    words[at] = value
+    Ok(Some(words))
+
+# Whether a POKEUSER of `value` at `offset` in struct user's debug
+# registers leaves them off.
+fn debug_reg_off(offset: u64, value: u64) -> bool
+    if offset < DEBUGREG_AT or offset >= DEBUGREG_AT + 64
+        return false
+    let reg: u64 = (offset - DEBUGREG_AT) / 8
+    if reg == DR_RESERVED_4 or reg == DR_RESERVED_5
+        return false
+    reg == DR_STATUS or value == 0
+
+# Where struct user keeps u_debugreg[0..8]; DR4 and DR5 are not there to
+# write, and DR6 is the status, which any write leaves as the trap left it.
+const DEBUGREG_AT: u64 = 848
+const DR_RESERVED_4: u64 = 4
+const DR_RESERVED_5: u64 = 5
+const DR_STATUS: u64 = 6
+
+# Ok when `all`, a tracer's user_regs_struct, is one lxk can run the task
+# with; `shown` is what the tracer read.
+fn check_user_words(all: @[27]u64, shown: @[27]u64) -> Result<(), RegsError>
+    if all[WORD_RIP] >= USER_TOP or all[WORD_FS_BASE] >= TASK_SIZE_MAX
+        return Err(RegsError.BadArgument)
+    if all[WORD_CS] != USER_CS or all[WORD_SS] != USER_SS
+        return Err(RegsError.BadArgument)
+    for i in WORD_GS_BASE..USER_REGS_WORDS
+        if all[i] != shown[i]
+            return Err(RegsError.BadArgument)
+    Ok(())
