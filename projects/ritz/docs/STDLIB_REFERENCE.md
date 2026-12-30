@@ -96,6 +96,7 @@ itself.
    - [bump](#bump) - `BumpArena`: values and slices that end together
    - [memory](#memory) - Allocators (Heap, malloc/free)
    - [box](#box) - Heap-allocated single values
+   - [secret_bytes](#secret_bytes) - Owned bytes zeroed before their memory is freed
    - [rc](#rc) - Single-threaded shared ownership (`Rc<T>`, `Weak<T>`)
 3. [Collections](#collections)
    - [gvec](#gvec) - Generic dynamic array (`Vec<T>`)
@@ -1019,6 +1020,45 @@ fn heap_vs_box() -> i64
 
 ritzlib once also had `ritzlib.heap`, a `Heap<T>` identical to `Box<T>` with a
 `heap_` prefix; it was folded into `box` (AGAST #3916).
+
+---
+
+### secret_bytes
+
+**Module**: `ritzlib.secret_bytes` (core)
+
+Owned bytes for a key, a decrypted record or anything else that must not be
+left in freed memory. Dropping a `SecretBytes` zeroes its whole buffer with
+`secure_zero`, then frees it. It never grows, and no field can be moved out of
+it (a type with its own `drop`, LANGUAGE_SPEC §13.6), so nothing takes the
+buffer away unwiped.
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `SecretBytes.zeroed` | `fn(len: i64) -> SecretBytes` | `len` zero bytes to decrypt or derive into; empty when `len <= 0` or out of memory |
+| `SecretBytes.empty` | `fn() -> SecretBytes` | No bytes, no buffer |
+| `SecretBytes.copied` | `fn(bytes: [u8]) -> SecretBytes` | A copy of `bytes`, built at full size; empty if `bytes` is or out of memory |
+| `SecretBytes.from_vec` | `fn(v: Vec<u8>) -> SecretBytes` | Takes `v`'s buffer as it is. A buffer `v` grew out of was already freed unwiped: build in place with `zeroed` when that matters |
+| `s.clone()` | `fn() -> SecretBytes` | A copy in a buffer of its own, built at full size; empty if out of memory |
+| `s.len()` | `fn() -> i64` | How many bytes it holds |
+| `s.view()` | `fn() -> [u8]` | The bytes, to read or write in place; must not outlive `s` |
+
+```ritz
+import ritzlib.secret_bytes { SecretBytes }
+
+# The XOR of a 32-byte key derived in place, which is wiped on return.
+fn key_parity(seed: u8) -> u8
+    let key: SecretBytes = SecretBytes.zeroed(32)
+    let bytes: [u8] = key.view()
+    var parity: u8 = 0
+    for i in 0..bytes.len
+        bytes[i] = seed +% (i as u8)
+        parity = parity ^ bytes[i]
+    parity
+
+fn main() -> i32
+    if key_parity(1) == key_parity(1) then 0 else 1
+```
 
 ---
 

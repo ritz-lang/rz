@@ -12,7 +12,7 @@ The library is organized as individual `.ritz` files, each providing a focused s
 
 Ritzlib spans from low-level syscall wrappers to high-level abstractions like async I/O with io_uring, JSON parsing, and hash maps. It targets Linux userspace and Harland userspace programs; the Harland kernel does not link it, and imports only `ritzlib.option`. Syscall numbers live only in `sys.ritz`, each under a `[[target_os]]`; `memory` gets its pages from a pluggable `PageSource` so a host without mmap can supply them.
 
-Ritzlib's **core** (`ascii`, `str`, `strview`, `span`, `option`, `result`, `cmp`, `gvec`, `deque`, `bump`, `string`, `hashmap`, `sha256`, `siphash`, `int_ops`, `memory`, `fmt`, `drop`, `hash`) builds freestanding: it imports nothing outside the core, so never `ritzlib.sys`, and reaches the platform only through four `extern fn ritz_platform_*` hooks that `sys` (or, weakly, every hosted `_start`) defines and a kernel defines for itself. The rest is **hosted**. `tools/ritzlib_layers.py` holds the list and fails when a core module imports a hosted one (docs/STDLIB_REFERENCE.md, "Core and hosted").
+Ritzlib's **core** (`ascii`, `str`, `strview`, `span`, `option`, `result`, `cmp`, `gvec`, `deque`, `bump`, `string`, `hashmap`, `sha256`, `siphash`, `int_ops`, `memory`, `secret_bytes`, `fmt`, `drop`, `hash`) builds freestanding: it imports nothing outside the core, so never `ritzlib.sys`, and reaches the platform only through four `extern fn ritz_platform_*` hooks that `sys` (or, weakly, every hosted `_start`) defines and a kernel defines for itself. The rest is **hosted**. `tools/ritzlib_layers.py` holds the list and fails when a core module imports a hosted one (docs/STDLIB_REFERENCE.md, "Core and hosted").
 
 ## Features
 
@@ -187,6 +187,7 @@ pub fn main() -> i32
 | `regex.ritz` | `ritzlib.regex` | regular expressions that run in linear time. |
 | `result.ritz` | `ritzlib.result` | `Result<T, E>`, a success value or an error |
 | `sched.ritz` | `ritzlib.sched` | giving up the CPU until the next turn |
+| `secret_bytes.ritz` | `ritzlib.secret_bytes` | owned bytes zeroed before their memory is freed |
 | `service.ritz` | `ritzlib.service` | named services: serve a name, or connect to its server (Harland) |
 | `sha256.ritz` | `ritzlib.sha256` | SHA-256 (FIPS 180-4) over bytes, as a digest or hex text |
 | `shlex.ritz` | `ritzlib.shlex` | POSIX shell word splitting and quoting |

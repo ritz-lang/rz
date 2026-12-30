@@ -34,6 +34,7 @@ import ritzlib.cmp { Ordering }
 import ritzlib.gvec { Vec, vec_from_span, vec_new, vec_with_cap, vec_zeroed }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.secret_bytes { SecretBytes }
 import cryptosec.hash { HashId }
 import goliath.format { FormatError, BLOCK_SIZE, NODE_SIZE, MAX_HEIGHT, TAG_LEN }
 import goliath.ref {
@@ -149,6 +150,17 @@ struct Branch
     first: Vec<u8>          # no key in the child's subtree sorts below this
     child: Child
 
+# An item holds the plaintext of a sealed tree: it is zeroed wherever it
+# goes, a lookup's copy, a node shed or a value replaced.
+impl Drop for Item
+    fn drop(self: @&Item)
+        self.key.secure_clear()
+        self.value.secure_clear()
+
+impl Drop for Branch
+    fn drop(self: @&Branch)
+        self.first.secure_clear()
+
 impl Keyed for Item
     fn key_bytes(self: @Item) -> [u8]
         all_bytes(@self.key)
@@ -191,10 +203,6 @@ pub struct Tree
 # All of `v`, as a byte view.
 fn all_bytes(v: @Vec<u8>) -> [u8]
     v[0..v.len()]
-
-fn wipe_bytes(v: @Vec<u8>)
-    let view: [u8] = all_bytes(v)
-    view.secure_zero()
 
 fn empty_node(level: u8, birth: u64) -> TreeNode
     TreeNode {
@@ -374,7 +382,7 @@ impl Tree
             let parts: NodeParts = match node_parts(self, NodeId { index: i })
                 Ok(p) => p
                 Err(_) => return None
-            let body: [u8] = all_bytes(@parts.body)
+            let body: [u8] = parts.body.view()
             let copies: [u8] = all_bytes(@parts.copies)
             let places: [u8] = all_bytes(@parts.places)
             let at: Laddr = edge.hint.at
@@ -462,17 +470,10 @@ impl Tree
             count += 1
         count
 
-    # Zero the keys and values of every node in the arena, then drop them
-    # all: nothing the tree read or made stays in memory. The tree holds no
-    # root afterwards, so only `tree_reload` makes it usable again.
+    # Drop every node in the arena, which zeroes their keys and values:
+    # nothing the tree read or made stays in memory. The tree holds no root
+    # afterwards, so only `tree_reload` makes it usable again.
     pub fn wipe(self: @&Tree)
-        for i in 0..self.nodes.len()
-            let n: @TreeNode = @self.nodes[i]
-            for j in 0..n.leaves.len()
-                wipe_bytes(@n.leaves[j].key)
-                wipe_bytes(@n.leaves[j].value)
-            for j in 0..n.branches.len()
-                wipe_bytes(@n.branches[j].first)
         self.nodes.clear()
         self.spare.clear()
         self.retired.clear()
@@ -900,18 +901,18 @@ fn descend_writable<S: NodeStore>(
         node = copy
     Ok(Descent { leaf: node, depth: depth })
 
-# The value stored under `key`, or None.
+# A copy of the value stored under `key`, wiped when dropped, or None.
 pub fn tree_get<S: NodeStore>(
     t: @&Tree,
     store: @&S,
     key: [u8],
-) -> Result<Option<Vec<u8>>, TreeError>
+) -> Result<Option<SecretBytes>, TreeError>
     var path: [8]Step
     let d: Descent = descend(t, store, key, @&path)?
     let slot: KeySlot = t.leaf_position(d.leaf, key)
     if not slot.found
         return Ok(None)
-    Ok(Some(t.nodes[d.leaf.index].leaves[slot.index].value.clone()))
+    Ok(Some(SecretBytes.copied(all_bytes(@t.nodes[d.leaf.index].leaves[slot.index].value))))
 
 # Store `value` under `key` in the open group, replacing any value there. A
 # value shorter than the one it replaces merges nodes as a remove does.
@@ -1105,7 +1106,7 @@ fn item_copy(t: @Tree, node: NodeId, i: i64) -> Item
 # What a node's block is made of (tree_block.node_seal), and where it goes.
 struct NodeParts
     header: NodeHeader
-    body: Vec<u8>
+    body: SecretBytes       # the plain items, sealed or not when written
     copies: Vec<u8>
     places: Vec<u8>
     at: Laddr
@@ -1146,7 +1147,7 @@ pub fn tree_write_node_under<S: NodeStore>(
 # The header, items, copies and Places `node` is encoded from. Unwritten
 # when a child of it is.
 fn node_parts(t: @Tree, node: NodeId) -> Result<NodeParts, TreeError>
-    var body: Vec<u8> = vec_with_cap<u8>(NODE_SIZE)
+    var body: Vec<u8> = vec_with_cap<u8>(NODE_SIZE)    # a node's items fit: no grow leaves a copy
     let count: i64 = t.item_count(node)
     var places: Vec<u8> = vec_zeroed<u8>(count * PLACE_SIZE)
     let is_branch: bool = t.nodes[node.index].level > 0
@@ -1188,7 +1189,7 @@ fn node_parts(t: @Tree, node: NodeId) -> Result<NodeParts, TreeError>
     }
     Ok(NodeParts {
         header: header,
-        body: body,
+        body: SecretBytes.from_vec(body),
         copies: copies,
         places: places,
         at: t.nodes[node.index].at,
@@ -1203,7 +1204,7 @@ impl NodeParts
         Ok(NodeBlock { want: want, bytes: out })
 
     fn seal_into(self: @NodeParts, out: [u8], keys: Option<@&Sealer>) -> Result<Ref, TreeError>
-        let body: [u8] = all_bytes(@self.body)
+        let body: [u8] = self.body.view()
         let copies: [u8] = all_bytes(@self.copies)
         let places: [u8] = all_bytes(@self.places)
         match node_seal(self.hash, @self.header, body, copies, places, self.at, out, keys)
