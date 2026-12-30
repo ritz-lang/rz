@@ -45,7 +45,7 @@ import lib.fileturn { AtFile, Tickets, TurnAt, TurnLine }
 import lib.hostout { lock_hold, LockHold, OutCall }
 import lib.fd {
     ClosePlan, DupResult, FdAccess, FdChunks, FdFail, FdKind, FdSlot, FdTable, HostRefs,
-    SyncPlan, access_of_flags, FD_CAP, FD_CHUNK,
+    SyncPlan, access_of_flags, FD_CAP, FD_CHUNK, FD_OPEN_DEFAULT,
 }
 import lib.sigqueue { sig_bit, Dispositions, Notice, SharedPending, SignalQueue, SIG_DFL, SIG_IGN }
 import lib.ptimer { Notify, TimerError, TimerEvent, TimerTable, parse_sigevent, PTIMER_CAP }
@@ -123,6 +123,7 @@ import lib.layout {
     EDEADLK, EEXIST, EFAULT, EINPROGRESS, ELOOP, EPERM, EPIPE, EINVAL, EISDIR, ELF_FILE_GPA,
     ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG, EBUSY, ENODEV, ENOENT, ENOLCK, ENOMEM,
     ENOSYS, ENOTDIR, ENOTTY, ETXTBSY, ESPIPE, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX, FIONCLEX,
+    F_GETPIPE_SZ, F_SETPIPE_SZ,
     F_GETFD, F_GETFL, F_SETFD, FD_CLOEXEC, IDT_GPA, IDTR_GPA, LINUX_ARCH_PRCTL, LINUX_BRK,
     LINUX_CLOSE, LINUX_CLOSE_RANGE,
     LINUX_DUP, LINUX_DUP2, LINUX_DUP3, LINUX_EXECVE, LINUX_EXIT, LINUX_EXIT_GROUP, LINUX_FCNTL,
@@ -212,7 +213,10 @@ import lib.stack {
     EXEC_VECTOR_BYTES, StackPlan, plan_exec_stack, write_exec_vector, write_execfn,
     write_linux_argv, write_linux_stack,
 }
-import lib.pipebuf { PIPE_CAP, PipeBuf, Xfer, PIPE_BOTH, PIPE_READ, PIPE_WRITE }
+import lib.pipebuf {
+    pipe_pages_for, PipeBuf, ResizeError, Xfer, PIPE_BOTH, PIPE_BUF, PIPE_MAX_PAGES, PIPE_READ,
+    PIPE_WRITE,
+}
 import lib.cow {
     discardable, fault_plan, file_shared, in_memory, may_write_file, owes_file, past_eof,
     pte_file_shared, pte_forked, pte_private, pte_protect, pte_resolved, pte_share, pte_untouched,
@@ -1124,6 +1128,7 @@ fn release_pipe(id: i64, end: i64) -> bool
         left = g_pipes[id].writers
     if g_pipes[id].readers <= 0 and g_pipes[id].writers <= 0
         g_pipes[id].live = false
+        take_back_pages(id)
         g_fifos.detach(id)
     if end == PIPE_READ
         if left <= 0
@@ -1154,15 +1159,14 @@ fn free_stranded()
 
 fn stranded_pipe() -> Option<i64>
     var reads: [FLIGHT_CAP]i64 = [NO_PIPE; FLIGHT_CAP]
-    var held: [PIPE_SLOTS]i64 = [0; PIPE_SLOTS]
-    for id in 0..PIPE_SLOTS
-        held[id] = g_pipes[id].readers
+    # The pipe each row's descriptor is a reader of, not counted in held.
+    var reader_of: [FLIGHT_CAP]i64 = [NO_PIPE; FLIGHT_CAP]
     for i in 0..g_flights.len()
         let fd: i64 = g_flights.fd_at(i)
         let end: i64 = g_flight_fds.pipe_end(fd)
         if end == PIPE_READ or end == PIPE_BOTH
             reads[i] = g_flight_fds.pipe_id(fd)
-            held[reads[i]] -= 1
+            reader_of[i] = reads[i]
         match g_flight_fds.sock_of(fd)
             Some(sock) =>
                 match stream_only_in_flight(sock)
@@ -1170,9 +1174,16 @@ fn stranded_pipe() -> Option<i64>
                         reads[i] = pipe
                         # The socket is one reader, however many rows name it.
                         if first_flight_of(sock) == i
-                            held[pipe] -= 1
+                            reader_of[i] = pipe
                     None => pass
             None => pass
+    var held: [FLIGHT_CAP]i64 = [0; FLIGHT_CAP]
+    for i in 0..g_flights.len()
+        let pipe: i64 = g_flights.pipe_at(i)
+        held[i] = if 0 <= pipe < PIPE_SLOTS then g_pipes[pipe].readers else 0
+        for j in 0..g_flights.len()
+            if reader_of[j] == pipe
+                held[i] -= 1
     g_flights.stranded(@reads, @held)
 
 # The pipe that unix stream `sock` reads, when every descriptor that names
@@ -1324,6 +1335,8 @@ fn linux_tee(input: u64, output: u64, count: u64, flags: u64) -> i64
     write_pipe_bytes(to, buf.to(n), flags)
 
 fn write_pipe_bytes(to: i64, bytes: Span<u8>, flags: u64) -> i64
+    if not give_pages(to, bytes.len)
+        return ENOMEM
     match g_pipes[to].write_from(bytes)
         Moved(wrote) =>
             wake_retry()
@@ -1335,6 +1348,27 @@ fn write_pipe_bytes(to: i64, bytes: Span<u8>, flags: u64) -> i64
         Bad => EBADF
         TooLong => EMSGSIZE
 
+# Pages from the copy pool for a write of `want` bytes to pipe `id`. False
+# when the pool has none left and the write could place nothing, or for a
+# datagram, not all of it.
+fn give_pages(id: i64, want: i64) -> bool
+    loop
+        match g_pipes[id].missing_page(want)
+            Some(slot) =>
+                let page: u64 = alloc_cow()
+                if page == 0
+                    let fits: i64 = g_pipes[id].writable(want)
+                    return if g_pipes[id].datagram then fits >= want else fits > 0
+                g_pipes[id].install(slot, page)
+            None => return true
+
+# The pages pipe `id`'s ring does not use go back to the copy pool.
+fn take_back_pages(id: i64)
+    loop
+        match g_pipes[id].spare_page()
+            Some(page) => free_cow(page)
+            None => return
+
 fn linux_write_pipe(slot: i64, va: u64, count: u64) -> i64
     let out: i64 = g_fds.pipe_out(slot).unwrap_or(-1)
     let end: i64 = g_fds.pipe_end(slot)
@@ -1343,22 +1377,31 @@ fn linux_write_pipe(slot: i64, va: u64, count: u64) -> i64
         return EBADF
     write_pipe(id, end == PIPE_WRITE, pipe_nonblock(slot), va, count)
 
-# Write `count` bytes at `va` to pipe `id`: `whole`, up to PIPE_CAP of them
-# go in together or the call waits.
+# Write `count` bytes at `va` to pipe `id`, as many as its room takes: to a
+# `whole` pipe, a write of at most PIPE_BUF bytes goes in at once or waits.
 fn write_pipe(id: i64, whole: bool, nonblock: bool, va: u64, count: u64) -> i64
-    if g_pipes[id].datagram and count > PIPE_CAP as u64
+    if g_pipes[id].datagram and count > g_pipes[id].capacity() as u64
         return EMSGSIZE
     if count == 0 and not g_pipes[id].datagram
         return 0
+    let flags: u64 = if nonblock then SPLICE_F_NONBLOCK else 0
+    let total: i64 = as_count(count)
+    if whole and g_pipes[id].readers > 0 and total <= PIPE_BUF and total > g_pipes[id].room()
+        return tee_block(flags)
     var tmp: [4096]u8
     let buf: [u8] = @tmp
-    let want: i64 = if count > PIPE_CAP as u64 then PIPE_CAP else count as i64
-    if copy_from_user(va, buf, want) < 0
-        return EFAULT
-    let flags: u64 = if nonblock then SPLICE_F_NONBLOCK else 0
-    if whole and g_pipes[id].readers > 0 and want > PIPE_CAP - g_pipes[id].len
-        return tee_block(flags)
-    write_pipe_bytes(id, buf.to(want), flags)
+    var done: i64 = 0
+    loop
+        let left: i64 = total - done
+        let want: i64 = if left > buf.len then buf.len else left
+        if copy_from_user(va + (done as u64), buf, want) < 0
+            return if done > 0 then done else EFAULT
+        let wrote: i64 = write_pipe_bytes(id, buf.to(want), flags)
+        if wrote < 0
+            return if done > 0 then done else wrote
+        done += wrote
+        if done >= total or wrote < want or g_pipes[id].room() == 0 or g_yield
+            return done
 
 fn linux_read_pipe(slot: i64, va: u64, count: u64) -> i64
     let id: i64 = g_fds.pipe_id(slot)
@@ -1372,29 +1415,39 @@ fn read_pipe(id: i64, nonblock: bool, va: u64, count: u64) -> i64
         return EAGAIN
     read_pipe_bytes(id, va, count)
 
+# Read up to `count` bytes of pipe `id` to `va`, no further than one message
+# that carries descriptors.
 fn read_pipe_bytes(id: i64, va: u64, count: u64) -> i64
     if count == 0
         return 0
     var tmp: [4096]u8
-    var want: i64 = as_count(count)
-    if want > tmp.len
-        want = tmp.len
     let all: [u8] = @tmp
-    let chunk: Span<u8> = all[0..want]
-    match read_bytes(id, chunk)
-        Xfer.Moved(got) =>
-            if got < 0
-                return EFAULT
-            let copied: i64 = copy_to_user_at(va, @tmp, 0, got)
-            if copied < 0
-                return copied
-            wake_retry()
-            got
-        Xfer.Block =>
-            g_yield = true
-            0
-        Xfer.End => 0
-        Xfer.Bad | Xfer.TooLong => EBADF
+    let asked: i64 = as_count(count)
+    var total: i64 = asked
+    if not g_pipes[id].datagram
+        total = g_flights.limit(id, g_pipes[id].taken, asked)
+    var done: i64 = 0
+    loop
+        let left: i64 = total - done
+        let want: i64 = if left > all.len then all.len else left
+        match read_bytes(id, all[0..want])
+            Xfer.Moved(got) =>
+                if got < 0
+                    return EFAULT
+                let copied: i64 = copy_to_user_at(va + (done as u64), @tmp, 0, got)
+                if copied < 0
+                    return if done > 0 then done else copied
+                done += got
+                wake_retry()
+                if got < want or done >= total or g_pipes[id].datagram
+                    return done
+            Xfer.Block =>
+                if done > 0
+                    return done
+                g_yield = true
+                return 0
+            Xfer.End => return done
+            Xfer.Bad | Xfer.TooLong => return if done > 0 then done else EBADF
 
 # Task `slot`'s call on a host file no longer waits, and its place in the
 # file's line goes: another task may have its turn. The host finishes what it
@@ -2987,7 +3040,8 @@ fn release_fifo(pipe: i64, end: i64)
     wake_retry()
 
 # The pipe of the FIFO with inode `ino`, whose file is in g_stat: the one
-# its opens share, or a new one. None when every pipe is taken.
+# its opens share, or a new one. None when every pipe, or every FIFO row, is
+# taken.
 fn fifo_pipe(ino: u64) -> Option<i64>
     match g_fifos.find(ino)
         Some(pipe) => return Some(pipe)
@@ -2996,9 +3050,12 @@ fn fifo_pipe(ino: u64) -> Option<i64>
     if pipe < 0
         return None
     g_pipes[pipe] = PipeBuf.unopened()
-    g_fifos.attach(pipe, FifoFile {
+    let file: FifoFile = FifoFile {
         ino: ino, perm: g_stat.perm, sec: g_stat.modified.tv_sec, nsec: g_stat.modified.tv_nsec,
-    })
+    }
+    if not g_fifos.attach(pipe, file)
+        g_pipes[pipe].live = false
+        return None
     Some(pipe)
 
 # open(2) of the FIFO at g_path[0..n]. One that must wait for the other end
@@ -5704,13 +5761,16 @@ fn linux_ioctl(fd: u64, request: u64, arg: u64) -> i64
                 Ok(_) => 0
                 Err(e) => e
 
-# FIONBIO sets O_NONBLOCK as F_SETFL does. A socketpair end is a pipe.
+# FIONBIO sets O_NONBLOCK as F_SETFL does; FIONREAD gives the bytes a read
+# would find. A socketpair end is a pipe, the one it reads.
 fn pipe_ioctl(slot: i64, request: u64, arg: u64) -> i64
-    if request != FIONBIO
+    if request != FIONBIO and request != FIONREAD
         return ENOTTY
     let id: i64 = g_fds.pipe_id(slot)
     if id < 0 or id >= PIPE_SLOTS
         return EBADF
+    if request == FIONREAD
+        return store_user_i32(arg, g_pipes[id].len)
     match read_user_int(arg)
         Ok(on) =>
             g_pipes[id].set_nonblock(g_fds.pipe_end(slot), on != 0)
@@ -5756,6 +5816,10 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64
             let id: i64 = g_fds.pipe_id(slot)
             if id < 0 or id >= PIPE_SLOTS
                 return EBADF
+            if cmd == F_GETPIPE_SZ or cmd == F_SETPIPE_SZ
+                if g_fds.pipe_end(slot) == PIPE_BOTH
+                    return EBADF
+                return pipe_size_fcntl(id, cmd, arg)
             if cmd == F_SETFL
                 g_pipes[id].set_nonblock(g_fds.pipe_end(slot), (arg & O_NONBLOCK_FLAG) != 0)
                 return 0
@@ -5763,6 +5827,27 @@ fn linux_fcntl(fd: u64, cmd: u64, arg: u64) -> i64
                 return g_fds.access_bits(slot) | (O_NONBLOCK_FLAG as i64)
             fd_fcntl(slot, cmd, arg)
         FdKind.Synth | FdKind.Stdio | FdKind.Host | FdKind.Epoll => fd_fcntl(slot, cmd, arg)
+
+# F_GETPIPE_SZ and F_SETPIPE_SZ of pipe `id`: its size in bytes. A new
+# size is rounded up to a power of two pages, as Linux rounds it: EINVAL
+# past 2 GiB, EPERM past pipe-max-size, EBUSY below what the pipe holds.
+fn pipe_size_fcntl(id: i64, cmd: u64, arg: u64) -> i64
+    if cmd == F_GETPIPE_SZ
+        return g_pipes[id].capacity()
+    let pages: i64 = match pipe_pages_for(arg & 0xFFFFFFFF)
+        Some(n) => n
+        None => return EINVAL
+    if pages > PIPE_MAX_PAGES
+        return EPERM
+    match g_pipes[id].resize(pages)
+        Ok(_) =>
+            take_back_pages(id)
+            wake_retry()
+            g_pipes[id].capacity()
+        Err(e) =>
+            match e
+                ResizeError.Busy => EBUSY
+                ResizeError.Range => EINVAL
 
 # The fcntl commands every descriptor kind shares.
 fn fd_fcntl(slot: i64, cmd: u64, arg: u64) -> i64
@@ -6415,13 +6500,13 @@ fn linux_arch(code: u64, addr: u64) -> i64
     else
         EINVAL
 
+# A free pipe slot, fresh, or -1 when every one is taken.
 fn alloc_pipe() -> i64
-    var i: i64 = 0
-    while i < PIPE_SLOTS
+    for i in 0..PIPE_SLOTS
         if not g_pipes[i].live
+            take_back_pages(i)
             g_pipes[i] = PipeBuf.fresh()
             return i
-        i += 1
     -1
 
 fn put_i32(buf: [u8], at: i64, v: i64)
@@ -6437,7 +6522,7 @@ fn linux_pipe(va: u64, flags: u64) -> i64
         return EINVAL
     let id: i64 = alloc_pipe()
     if id < 0
-        return EMFILE
+        return ENFILE
     if (flags & O_NONBLOCK_FLAG) != 0
         g_pipes[id].set_nonblock(PIPE_READ, true)
         g_pipes[id].set_nonblock(PIPE_WRITE, true)
@@ -6478,13 +6563,14 @@ fn linux_socketpair(domain: u64, kind: u64, protocol: u64, sv_va: u64) -> i64
         None => return EOPNOTSUPP
     let a: i64 = alloc_pipe()
     if a < 0
-        return EMFILE
+        return ENFILE
     let b: i64 = alloc_pipe()
     if b < 0
         g_pipes[a].live = false
-        return EMFILE
-    g_pipes[a].datagram = datagram
-    g_pipes[b].datagram = datagram
+        return ENFILE
+    if datagram
+        g_pipes[a] = PipeBuf.datagrams()
+        g_pipes[b] = PipeBuf.datagrams()
     if (kind & SOCK_NONBLOCK) != 0
         g_pipes[a].set_nonblock(PIPE_READ, true)
         g_pipes[b].set_nonblock(PIPE_READ, true)
@@ -7596,6 +7682,7 @@ fn adopt(slot: i64)
     let files: i64 = files_owner(slot)
     let vm: i64 = vm_owner(slot)
     g_fds = @g_tasks[files].fds
+    g_fds.set_open_max(nofile_soft(slot))
     g_break = @g_tasks[vm].brk
     g_anon = @g_tasks[vm].anon
     g_cur = slot
@@ -10843,7 +10930,8 @@ fn boot_task(exe: @PathBuf)
     g_fg = 1
     set_kind(0, RunKind.Running)
     set_sched(0, SchedParam.normal())
-    g_tasks[0].limits = Limits.defaults(FD_SLOTS, STACK_LIMIT)
+    let nofile: Limit = Limit { soft: FD_OPEN_DEFAULT as u64, hard: FD_SLOTS }
+    g_tasks[0].limits = Limits.defaults(nofile, STACK_LIMIT)
     g_tasks[0].locks = LockSet.empty()
     g_tasks[0].prots = ProtMap.empty()
     g_tasks[0].wipes = SpanSet.empty()
@@ -11134,6 +11222,7 @@ fn became_holder(page: u64)
         let files: i64 = files_owner(g_cur)
         let vm: i64 = vm_owner(g_cur)
         g_fds = @g_tasks[files].fds
+        g_fds.set_open_max(nofile_soft(g_cur))
         g_break = @g_tasks[vm].brk
         g_anon = @g_tasks[vm].anon
 
@@ -12994,7 +13083,7 @@ fn loop_recv(stream: LoopStream, dst: UserBuf, nowait: bool) -> i64
         return 0
     var data: [4096]u8
     let buf: [u8] = @data
-    let want: i64 = if size > PIPE_CAP as u64 then PIPE_CAP else size as i64
+    let want: i64 = if size > PIPE_BUF as u64 then PIPE_BUF else size as i64
     let pipe: i64 = match stream.input
         Some(p) => p
         None => return 0
@@ -13044,7 +13133,7 @@ fn unix_send(ends: UnixEnds, src: UserBuf, flags: u64, control: u64, controllen:
     let size: u64 = match user_len(src)
         Ok(n) => n
         Err(e) => return e
-    if g_pipes[pipe].datagram and size > PIPE_CAP as u64
+    if g_pipes[pipe].datagram and size > g_pipes[pipe].capacity() as u64
         return EMSGSIZE
     if size == 0 and not g_pipes[pipe].datagram
         return 0
@@ -13162,7 +13251,7 @@ fn unix_receive(ends: UnixEnds, dst: UserBuf, flags: u64) -> i64
         return 0
     var data: [4096]u8
     let all: [u8] = @data
-    let buf: [u8] = all.to(if size > PIPE_CAP as u64 then PIPE_CAP else size as i64)
+    let buf: [u8] = all.to(if size > PIPE_BUF as u64 then PIPE_BUF else size as i64)
     let peek: bool = (flags & MSG_PEEK) != 0
     let nowait: bool = ends.nonblock or (flags & MSG_DONTWAIT) != 0
     let at: u64 = g_pipes[pipe].taken
@@ -14731,7 +14820,7 @@ fn sockopt_value(fd: u64, level: u64, name: u64) -> Result<OptValue, i64>
             if id < 0 or id >= PIPE_SLOTS
                 return Err(EBADF)
             let kind: SockKind = if g_pipes[id].datagram then SockKind.Dgram else SockKind.Stream
-            return match kind.pair_option(level, name, PIPE_CAP)
+            return match kind.pair_option(level, name, g_pipes[id].capacity())
                 Some(v) => Ok(OptValue.Int(v))
                 None => Err(ENOPROTOOPT)
         None => pass
@@ -15235,8 +15324,8 @@ fn render(node: Node, slot: i64) -> i64
                 ProcUptime => write_uptime(@&out, (now_ns(CLOCK_MONOTONIC) / (NS_PER_MS as u64)) as i64)
                 ProcNetDev => write_net_dev(@&out, g_nic)
                 ProcChildren => render_children(@&out, g_tasks[slot].pid)
-                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups => unreachable("fixed text renders above")
-                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory does not render")
+                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => unreachable("fixed text renders above")
+                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory does not render")
                 Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory does not render")
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
                 DevNull | DevZero | DevFull | DevRandom | DevUrandom => unreachable("a device does not render")
@@ -15283,8 +15372,8 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         DevRandom | DevUrandom => linux_getrandom(va, count, 0)
         ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => read_rendered(fd, node, va, count)
         ProcPagemap => read_pagemap(fd, va, count)
-        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups => read_rendered(fd, node, va, count)
-        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory is EISDIR above")
+        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => read_rendered(fd, node, va, count)
+        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory is EISDIR above")
         Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory is EISDIR above")
         ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
 
@@ -15297,8 +15386,8 @@ fn write_synth(fd: i64, count: u64) -> i64
                 DevNull | DevZero | DevRandom | DevUrandom => as_count(count)
                 DevFull => ENOSPC
                 ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcPagemap | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => EBADF
-                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | EtcPasswd | EtcGroup => EBADF
-                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
+                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard | EtcPasswd | EtcGroup => EBADF
+                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
                 Dev | DevPts | Sys | SysFs | SysCgroup => EBADF
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
         None => EBADF
@@ -15340,8 +15429,8 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
                 return ENOENT
             host_open(kept, flags, mode)
         ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcPagemap | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => install_node(node, n)
-        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups => install_node(node, n)
-        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n)
+        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => install_node(node, n)
+        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n)
         Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n)
         DevNull | DevZero | DevFull | DevRandom | DevUrandom => install_node(node, n)
 
@@ -16666,6 +16755,13 @@ fn object_fcntl(id: i64, cmd: u64, arg: u64) -> Option<i64>
     if cmd == F_SETFL
         g_objs.set_nonblocking(id, (arg & O_NONBLOCK_FLAG) != 0)
         return Some(0)
+    if cmd == F_GETPIPE_SZ or cmd == F_SETPIPE_SZ
+        return match g_objs.get(id)
+            Some(obj) =>
+                match obj
+                    Fifo(open) => Some(pipe_size_fcntl(open.pipe, cmd, arg))
+                    Memory | Uring | Event | Timer | Signal | Mqueue | Pty => Some(EBADF)
+            None => Some(EBADF)
     None
 
 fn object_ioctl(id: i64, request: u64, arg: u64) -> i64
@@ -17338,8 +17434,15 @@ fn linux_prlimit(pid: u64, resource: u64, new_va: u64, old_va: u64) -> i64
             Ok(_) =>
                 share_limits()
                 timers_changed()
+                g_fds.set_open_max(nofile_soft(g_cur))
             Err(e) => return limit_errno(e)
     store_limit(old_va, old)
+
+# Task `slot`'s soft RLIMIT_NOFILE: the descriptors it may open lie below it.
+fn nofile_soft(slot: i64) -> u64
+    match g_tasks[slot].limits.get(RLIMIT_NOFILE)
+        Some(l) => l.soft
+        None => FD_SLOTS
 
 # Copy the caller's limits to the other threads of its process.
 fn share_limits()

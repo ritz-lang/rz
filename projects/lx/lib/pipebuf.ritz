@@ -1,13 +1,33 @@
-# A guest pipe: one ring, a count of readers, and a count of writers.
+# A guest pipe: a ring of pages, a count of readers, and a count of writers.
 #
 # A read with no bytes waits while a writer remains, and ends when the
 # last writer is gone. A write with no reader is the broken end.
+#
+# The ring has `slots` pages, PIPE_DEF_PAGES unless F_SETPIPE_SZ resizes it.
+# Its pages are the kernel's: a slot has none until a write needs it
+# (missing_page, then install), and spare_page hands back those past its
+# size, or all of them once the pipe is closed. As in Linux, a page the reader is part way through is
+# not written again until it is read to its end, so the bytes never wrap
+# onto the page they start on.
 #
 # A datagram pipe (a SOCK_DGRAM socketpair) keeps message boundaries: a
 # message goes in whole or the writer waits, and a read takes one message,
 # dropping what does not fit.
 
-pub const PIPE_CAP: i64 = 4096
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+
+pub const PIPE_PAGE: i64 = 4096
+# POSIX PIPE_BUF: a write of at most this many bytes goes in whole.
+pub const PIPE_BUF: i64 = 4096
+# A new pipe's pages: 65536 bytes, as Linux gives.
+pub const PIPE_DEF_PAGES: i64 = 16
+# The most pages a ring has: /proc/sys/fs/pipe-max-size, 1 MiB, as Linux's.
+pub const PIPE_MAX_PAGES: i64 = 256
+pub const PIPE_MAX_SIZE: i64 = PIPE_MAX_PAGES * PIPE_PAGE
+# A datagram pipe's pages: its queue of messages.
+pub const DGRAM_PAGES: i64 = 1
 # The most messages a datagram pipe holds.
 pub const MSG_CAP: i64 = 64
 pub const PIPE_READ: i64 = 0
@@ -29,9 +49,27 @@ pub enum Xfer
     Bad
     TooLong                     # a datagram larger than the whole queue
 
+# Why a ring cannot take a size.
+pub enum ResizeError
+    Busy                        # the bytes it holds need more pages (EBUSY)
+    Range                       # no pages, or more than PIPE_MAX_PAGES
+
+# The pages a ring of at least `bytes` has: a power of two, as Linux rounds
+# it, and at least one. None past 2^31 bytes, where F_SETPIPE_SZ is EINVAL.
+pub fn pipe_pages_for(bytes: u64) -> Option<i64>
+    let most: u64 = 1 << 31
+    if bytes > most
+        return None
+    let wanted: i64 = ((bytes + (PIPE_PAGE as u64) - 1) / (PIPE_PAGE as u64)) as i64
+    var pages: i64 = 1
+    while pages < wanted
+        pages = pages * 2
+    Some(pages)
+
 pub struct PipeBuf
-    data: [4096]u8
-    head: i64
+    pages: [PIPE_MAX_PAGES]u64  # the address of each slot's page; 0 for none yet
+    slots: i64                  # the ring's pages: its capacity is slots * PIPE_PAGE
+    head: i64                   # where the next read starts, below the capacity
     len: i64
     taken: u64                  # bytes ever read out of it
     readers: i64
@@ -48,6 +86,7 @@ impl PipeBuf
     # Both ends open, and no bytes yet.
     pub fn fresh() -> PipeBuf
         var buf: PipeBuf = PipeBuf {}
+        buf.slots = PIPE_DEF_PAGES
         buf.readers = 1
         buf.writers = 1
         buf.live = true
@@ -64,13 +103,23 @@ impl PipeBuf
     pub fn datagrams() -> PipeBuf
         var buf: PipeBuf = PipeBuf.fresh()
         buf.datagram = true
+        buf.slots = DGRAM_PAGES
         buf
+
+    # The bytes the ring holds when full: what F_GETPIPE_SZ reports.
+    pub fn capacity(self: @PipeBuf) -> i64
+        self.slots * PIPE_PAGE
+
+    # Bytes a write may add: the capacity less what is held, less the part
+    # of the reader's page already read.
+    pub fn room(self: @PipeBuf) -> i64
+        self.capacity() - self.len - self.head % PIPE_PAGE
 
     fn has_data(self: @PipeBuf) -> bool
         if self.datagram then self.msgs > 0 else self.len > 0
 
     fn has_room(self: @PipeBuf) -> bool
-        self.len < PIPE_CAP and (not self.datagram or self.msgs < MSG_CAP)
+        self.room() > 0 and (not self.datagram or self.msgs < MSG_CAP)
 
     pub fn nonblock(self: @PipeBuf, end: i64) -> bool
         if end == PIPE_WRITE then self.write_nonblock else self.read_nonblock
@@ -105,6 +154,84 @@ impl PipeBuf
             return POLL_OUT
         0
 
+    # Where the next written byte goes.
+    fn tail(self: @PipeBuf) -> i64
+        (self.head + self.len) % self.capacity()
+
+    # The slot of the first page a write of `want` bytes needs and has not
+    # got, or None when the ring has every page it would fill.
+    pub fn missing_page(self: @PipeBuf, want: i64) -> Option<i64>
+        var n: i64 = if want < self.room() then want else self.room()
+        if n <= 0
+            return None
+        var at: i64 = self.tail()
+        while n > 0
+            let slot: i64 = at / PIPE_PAGE
+            if self.pages[slot] == 0
+                return Some(slot)
+            let run: i64 = PIPE_PAGE - at % PIPE_PAGE
+            n -= if run < n then run else n
+            at = (at + run) % self.capacity()
+        None
+
+    # Slot `slot`, which missing_page named, now has the page at `page`.
+    pub fn install(self: @&PipeBuf, slot: i64, page: u64)
+        if 0 <= slot < self.slots and self.pages[slot] == 0
+            self.pages[slot] = page
+
+    # Bytes of `want` a write would place now: no more than the room, and
+    # none past the first slot with no page.
+    pub fn writable(self: @PipeBuf, want: i64) -> i64
+        var n: i64 = if want < self.room() then want else self.room()
+        if n <= 0
+            return 0
+        var at: i64 = self.tail()
+        var fits: i64 = 0
+        while n > 0
+            if self.pages[at / PIPE_PAGE] == 0
+                return fits
+            let run: i64 = PIPE_PAGE - at % PIPE_PAGE
+            let step: i64 = if run < n then run else n
+            fits += step
+            n -= step
+            at = (at + step) % self.capacity()
+        fits
+
+    # Pages holding bytes, from the reader's page on.
+    fn used_pages(self: @PipeBuf) -> i64
+        if self.len == 0
+            return 0
+        (self.head % PIPE_PAGE + self.len + PIPE_PAGE - 1) / PIPE_PAGE
+
+    # Give the ring `slots` pages, keeping its bytes: Err(Busy) when they
+    # need more. The pages past the new size are spare_page's to give back.
+    pub fn resize(self: @&PipeBuf, slots: i64) -> Result<(), ResizeError>
+        if slots < 1 or slots > PIPE_MAX_PAGES
+            return Err(ResizeError.Range)
+        if self.used_pages() > slots
+            return Err(ResizeError.Busy)
+        let ring: [u64] = @self.pages
+        rotate_left(ring[0..self.slots], self.head / PIPE_PAGE)
+        self.head = self.head % PIPE_PAGE
+        self.slots = slots
+        Ok(())
+
+    # A page the ring does not use, taken out of it: one past its size, or
+    # any once neither end is open. None when it uses every page it has.
+    pub fn spare_page(self: @&PipeBuf) -> Option<u64>
+        let first: i64 = if self.live then self.slots else 0
+        for slot in first..PIPE_MAX_PAGES
+            let page: u64 = self.pages[slot]
+            if page != 0
+                self.pages[slot] = 0
+                return Some(page)
+        None
+
+    # The bytes of slot `slot`'s page from `at`, `n` of them, all in it.
+    fn bytes_at(self: @PipeBuf, at: i64, n: i64) -> [u8]
+        let page: [u8] = span_from_ptr<u8>(self.pages[at / PIPE_PAGE] as *u8, PIPE_PAGE)
+        page[(at % PIPE_PAGE)..(at % PIPE_PAGE + n)]
+
     # Copy bytes in read order without consuming them, as tee requires.
     pub fn peek(self: @PipeBuf, dest: [u8]) -> Xfer
         if not self.live or self.readers <= 0
@@ -114,13 +241,17 @@ impl PipeBuf
                 return Xfer.End
             return Xfer.Block
         let ready: i64 = if self.datagram then self.msg_lens[self.msg_head] else self.len
-        var n: i64 = dest.len
-        if n > ready
-            n = ready
+        let n: i64 = if dest.len < ready then dest.len else ready
         if n < 0
             return Xfer.Bad
-        for i in 0..n
-            dest[i] = self.data[(self.head + i) % PIPE_CAP]
+        var done: i64 = 0
+        var at: i64 = self.head
+        while done < n
+            let run: i64 = PIPE_PAGE - at % PIPE_PAGE
+            let step: i64 = if run < n - done then run else n - done
+            dest[done..(done + step)].copy_from(self.bytes_at(at, step))
+            done += step
+            at = (at + step) % self.capacity()
         Xfer.Moved(n)
 
     # Consume up to `dest.len` bytes, returning the count or the pipe state.
@@ -129,42 +260,61 @@ impl PipeBuf
         match result
             Moved(n) =>
                 let taken: i64 = if self.datagram then self.msg_lens[self.msg_head] else n
-                self.head = (self.head + taken) % PIPE_CAP
+                self.head = (self.head + taken) % self.capacity()
                 self.len -= taken
                 self.taken += taken as u64
+                if self.len == 0
+                    self.head = 0
                 if self.datagram
                     self.msg_head = (self.msg_head + 1) % MSG_CAP
                     self.msgs -= 1
             Block | End | Bad | TooLong => pass
         result
 
-    # Copy from `src` until the ring is full.
+    # Copy from `src` as far as the room and the ring's pages go: a
+    # datagram goes in whole or not at all.
     pub fn write_from(self: @&PipeBuf, src: [u8]) -> Xfer
         if not self.live or self.writers <= 0
             return Xfer.Bad
         if self.readers <= 0
             return Xfer.End
+        let fits: i64 = self.writable(src.len)
         if self.datagram
-            if src.len > PIPE_CAP
+            if src.len > self.capacity()
                 return Xfer.TooLong
-            if self.msgs == MSG_CAP or src.len > PIPE_CAP - self.len
+            if self.msgs == MSG_CAP or fits < src.len
                 return Xfer.Block
             self.msg_lens[(self.msg_head + self.msgs) % MSG_CAP] = src.len
             self.msgs += 1
         if src.len == 0
             return Xfer.Moved(0)
-        if self.len >= PIPE_CAP
+        if fits == 0
             return Xfer.Block
-        var n: i64 = src.len
-        let room: i64 = PIPE_CAP - self.len
-        if n > room
-            n = room
-        var i: i64 = 0
-        while i < n
-            var at: i64 = self.head + self.len
-            if at >= PIPE_CAP
-                at -= PIPE_CAP
-            self.data[at] = src[i]
-            self.len += 1
-            i += 1
-        Xfer.Moved(n)
+        var done: i64 = 0
+        while done < fits
+            let at: i64 = self.tail()
+            let run: i64 = PIPE_PAGE - at % PIPE_PAGE
+            let step: i64 = if run < fits - done then run else fits - done
+            self.bytes_at(at, step).copy_from(src[done..(done + step)])
+            done += step
+            self.len += step
+        Xfer.Moved(fits)
+
+# Rotate `items` left by `by` places, in place: what was at `by` is first.
+fn rotate_left(items: [u64], by: i64)
+    if items.len == 0 or by % items.len == 0
+        return
+    let k: i64 = by % items.len
+    reverse(items[0..k])
+    reverse(items[k..items.len])
+    reverse(items)
+
+fn reverse(items: [u64])
+    var lo: i64 = 0
+    var hi: i64 = items.len - 1
+    while lo < hi
+        let held: u64 = items[lo]
+        items[lo] = items[hi]
+        items[hi] = held
+        lo += 1
+        hi -= 1

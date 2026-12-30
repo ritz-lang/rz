@@ -16,7 +16,10 @@ import ritzlib.strview { StrView }
 import lib.pipebuf { PIPE_BOTH }
 import lib.synth { Node }
 
-pub const FD_CAP: i64 = 1024
+# The most descriptors a table holds: Linux's default hard RLIMIT_NOFILE.
+pub const FD_CAP: i64 = 4096
+# The soft RLIMIT_NOFILE a process starts with, as on Linux.
+pub const FD_OPEN_DEFAULT: i64 = 1024
 
 const O_ACCMODE: u64 = 3
 const O_RDONLY: u64 = 0
@@ -183,10 +186,12 @@ struct FdAt
     fd: i64
     at: i64
 
-# Up to FD_CAP descriptors, their slots in chunks of `chunks`.
+# Up to FD_CAP descriptors, their slots in chunks of `chunks`. A new one is
+# below `open_max`, the soft RLIMIT_NOFILE of the task that runs.
 pub struct FdTable
     chunks: FdChunks
     held: [FD_CHUNKS]Option<i64>   # the chunk of descriptors c*FD_CHUNK on; None while they are all free
+    open_max: i64
 
 fn in_table(fd: i64) -> bool
     fd >= 0 and fd < FD_CAP
@@ -194,7 +199,12 @@ fn in_table(fd: i64) -> bool
 impl FdTable
     # A table with no descriptor, whose chunks come from `chunks`.
     pub fn over(chunks: FdChunks) -> FdTable
-        FdTable { chunks: chunks, held: [None; FD_CHUNKS] }
+        FdTable { chunks: chunks, held: [None; FD_CHUNKS], open_max: FD_OPEN_DEFAULT }
+
+    # New descriptors are below `limit` from now on, a soft RLIMIT_NOFILE:
+    # those above it stay open. At most FD_CAP.
+    pub fn set_open_max(self: @&FdTable, limit: u64)
+        self.open_max = if limit > FD_CAP as u64 then FD_CAP else limit as i64
 
     # Descriptors 0, 1 and 2 refer to the host's own. Err(Exhausted) when
     # `chunks` has no chunk for them.
@@ -217,6 +227,7 @@ impl FdTable
     # of this table's. Err(Exhausted) leaves this table with none.
     pub fn copy_from(self: @&FdTable, src: @FdTable) -> Result<(), FdFail>
         self.release()
+        self.open_max = src.open_max
         match self.copy_chunks(src)
             Ok(_) => Ok(())
             Err(fail) =>
@@ -329,11 +340,11 @@ impl FdTable
             Some(at) => self.chunks.store[at].pos = pos
             None => pass
 
-    # The lowest free descriptor at or above `min`, its chunk taken.
-    # Err(Full) when every one from `min` up is live; Err(Exhausted) when
-    # there is no chunk for the lowest free one.
+    # The lowest free descriptor at or above `min` and below open_max, its
+    # chunk taken. Err(Full) when every one of them is live; Err(Exhausted)
+    # when there is no chunk for the lowest free one.
     fn take_free(self: @&FdTable, min: i64) -> Result<FdAt, FdFail>
-        for fd in min..FD_CAP
+        for fd in min..self.open_max
             match self.at(fd)
                 Some(at) =>
                     if self.chunks.store[at].kind == FdKind.Empty
@@ -599,7 +610,7 @@ impl FdTable
         let src: i64 = match self.live(from)
             Some(at) => at
             None => return Err(FdFail.Bad)
-        if min < 0 or min >= FD_CAP
+        if min < 0 or min >= self.open_max
             return Err(FdFail.Bad)
         let slot: FdAt = self.take_free(min)?
         self.copy_slot(src, slot.fd)?
@@ -631,7 +642,7 @@ impl FdTable
         let src: i64 = match self.live(from)
             Some(at) => at
             None => return Err(FdFail.Bad)
-        if not in_table(to)
+        if not in_table(to) or to >= self.open_max
             return Err(FdFail.Bad)
         if from == to
             return Ok(DupResult.Same)

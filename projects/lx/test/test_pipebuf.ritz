@@ -1,5 +1,11 @@
-# The guest pipe's poll readiness.
-import lib.pipebuf { PipeBuf, PIPE_CAP, MSG_CAP, Xfer, PIPE_READ, PIPE_WRITE, POLL_IN, POLL_OUT, POLL_ERR, POLL_HUP }
+# The guest pipe: its ring of pages and its poll readiness.
+import ritzlib.option { Option }
+
+import test.support.pipepages { arena_page, arena_reset, paged }
+import lib.pipebuf {
+    pipe_pages_for, PipeBuf, ResizeError, Xfer, MSG_CAP, PIPE_DEF_PAGES, PIPE_MAX_PAGES,
+    PIPE_MAX_SIZE, PIPE_PAGE, PIPE_READ, PIPE_WRITE, POLL_ERR, POLL_HUP, POLL_IN, POLL_OUT,
+}
 
 [[test]]
 fn test_pipe_read_end_is_ready_with_bytes() -> i32
@@ -20,7 +26,7 @@ fn test_pipe_read_end_hangs_up_without_writers() -> i32
 fn test_pipe_write_end_has_room_until_full() -> i32
     var buf: PipeBuf = PipeBuf.fresh()
     assert buf.revents(PIPE_WRITE) == POLL_OUT, "room to write"
-    buf.len = 4096
+    buf.len = buf.capacity()
     assert buf.revents(PIPE_WRITE) == 0, "a full ring waits"
     0
 
@@ -31,23 +37,170 @@ fn test_pipe_write_end_errors_without_readers() -> i32
     assert buf.revents(PIPE_WRITE) == POLL_ERR, "no reader: error"
     0
 
+# Linux's sizes: F_GETPIPE_SZ of a new pipe is 64 KiB.
 [[test]]
-fn test_pipe_peek_across_wrap_leaves_the_source_in_place() -> i32
+fn test_a_new_pipe_holds_sixty_four_kib() -> i32
+    assert PipeBuf.fresh().capacity() == 65536, "a stream pipe"
+    assert PipeBuf.datagrams().capacity() == 4096, "a datagram queue keeps its page"
+    assert PIPE_MAX_SIZE == 1048576, "pipe-max-size"
+    0
+
+# F_SETPIPE_SZ rounds up to a power of two pages, at least one.
+[[test]]
+fn test_pipe_pages_for_rounds_up_to_a_power_of_two() -> i32
+    assert pipe_pages_for(0).unwrap_or(-1) == 1, "nothing is one page"
+    assert pipe_pages_for(4096).unwrap_or(-1) == 1, "a page"
+    assert pipe_pages_for(4097).unwrap_or(-1) == 2, "a byte more"
+    assert pipe_pages_for(65537).unwrap_or(-1) == 32, "past 16 pages"
+    assert pipe_pages_for(1 << 31).unwrap_or(-1) == 524288, "2 GiB is a size"
+    assert pipe_pages_for((1 << 31) + 1).is_none(), "past it is EINVAL"
+    0
+
+# A slot has no page until a write needs one, and a write goes no further
+# than the pages there are.
+[[test]]
+fn test_a_write_goes_only_as_far_as_the_pages() -> i32
+    arena_reset()
     var buf: PipeBuf = PipeBuf.fresh()
-    buf.head = PIPE_CAP - 1
-    buf.len = 2
-    buf.data[PIPE_CAP - 1] = 'a'
-    buf.data[0] = 'b'
+    assert buf.missing_page(1).unwrap_or(-1) == 0, "the first slot"
+    assert buf.writable(1) == 0, "no page, no room"
+    match buf.write_from([1, 2, 3])
+        Block => pass
+        Moved(_) =>
+            assert false, "a write with no page waits"
+        End | Bad | TooLong =>
+            assert false, "a write with no page waits"
+    buf.install(0, arena_page())
+    assert buf.missing_page(PIPE_PAGE).is_none(), "a page holds a page"
+    assert buf.missing_page(PIPE_PAGE + 1).unwrap_or(-1) == 1, "a byte more needs the next"
+    assert buf.writable(PIPE_PAGE + 1) == PIPE_PAGE, "the first page only"
+    0
+
+# The bytes a ring holds come back in order across the pages and its end.
+[[test]]
+fn test_pipe_bytes_cross_pages_and_the_ring_end() -> i32
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    buf.head = buf.capacity() - 2
+    buf.len = 0
+    let sent: []u8 = [1, 2, 3, 4, 5]
+    assert moved(buf.write_from(@sent)) == 5, "every byte"
+    var out: [5]u8 = [0; 5]
+    assert moved(buf.peek(@out)) == 5, "every byte back"
+    assert out[0] == 1 and out[1] == 2 and out[2] == 3 and out[4] == 5, "in order"
+    assert moved(buf.read_into(@out)) == 5, "and read"
+    assert buf.head == 0 and buf.len == 0, "an empty ring starts again at its start"
+    0
+
+# As in Linux, the reader's page is not written again until it is read to
+# its end: a full pipe read one byte is still full.
+[[test]]
+fn test_a_part_read_page_takes_no_bytes() -> i32
+    arena_reset()
+    var one_page: PipeBuf = PipeBuf.fresh()
+    assert one_page.resize(1).is_ok(), "a page"
+    var buf: PipeBuf = paged(one_page)
+    var all: [4096]u8 = [7; 4096]
+    assert moved(buf.write_from(@all)) == 4096, "full"
+    var one: [1]u8 = [0]
+    assert moved(buf.read_into(@one)) == 1, "a byte out"
+    assert buf.room() == 0, "no room behind the reader"
+    assert buf.revents(PIPE_WRITE) == 0, "and poll agrees"
+    0
+
+# A big write fills the ring and stops: what does not fit is the caller's.
+[[test]]
+fn test_a_write_larger_than_the_ring_fills_it() -> i32
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    var chunk: [4096]u8 = [1; 4096]
+    var total: i64 = 0
+    for _ in 0..17
+        match buf.write_from(@chunk)
+            Moved(n) =>
+                total += n
+            Block => pass
+            End | Bad | TooLong =>
+                assert false, "a full ring waits"
+    assert total == 65536, "the capacity"
+    assert buf.len == buf.capacity(), "held"
+    0
+
+# F_SETPIPE_SZ keeps the bytes, in order, and refuses a size they do not fit.
+[[test]]
+fn test_a_resize_keeps_the_bytes_in_order() -> i32
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    buf.head = 3 * PIPE_PAGE + 10
+    var sent: [5000]u8 = [0; 5000]
+    for i in 0..sent.len
+        sent[i] = (i % 251) as u8
+    assert moved(buf.write_from(@sent)) == 5000, "written"
+    match buf.resize(1)
+        Err(e) =>
+            assert e == ResizeError.Busy, "two pages of bytes do not fit one"
+        Ok(_) =>
+            assert false, "EBUSY"
+    match buf.resize(2)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "two pages hold them"
+    assert buf.capacity() == 2 * PIPE_PAGE, "the new size"
+    var spare: i64 = 0
+    loop
+        match buf.spare_page()
+            Some(_) =>
+                spare += 1
+            None => break
+    assert spare == 14, "the pages past the new size"
+    var out: [5000]u8 = [0; 5000]
+    assert moved(buf.read_into(@out)) == 5000, "every byte"
+    var same: bool = true
+    for i in 0..out.len
+        if out[i] != sent[i]
+            same = false
+    assert same, "in order"
+    0
+
+[[test]]
+fn test_a_resize_takes_one_to_the_most_pages() -> i32
+    var buf: PipeBuf = PipeBuf.fresh()
+    assert buf.resize(0).is_err(), "no pages"
+    assert buf.resize(PIPE_MAX_PAGES + 1).is_err(), "past pipe-max-size"
+    assert buf.resize(PIPE_MAX_PAGES).is_ok(), "pipe-max-size"
+    assert buf.capacity() == PIPE_MAX_SIZE, "1 MiB"
+    0
+
+# A pipe neither end holds gives back every page.
+[[test]]
+fn test_a_closed_pipe_gives_back_its_pages() -> i32
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    assert buf.spare_page().is_none(), "a live ring uses its pages"
+    buf.live = false
+    var given: i64 = 0
+    loop
+        match buf.spare_page()
+            Some(_) =>
+                given += 1
+            None => break
+    assert given == PIPE_DEF_PAGES, "all of them"
+    0
+
+[[test]]
+fn test_pipe_peek_leaves_the_source_in_place() -> i32
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    let _sent: Xfer = buf.write_from([9, 8])
     var bytes: [2]u8
     match buf.peek(@bytes)
         Moved(n) =>
             assert n == 2
         Block | End | Bad | TooLong =>
             assert false, "two bytes available"
-    assert bytes[0] == 'a' and bytes[1] == 'b'
-    assert buf.head == PIPE_CAP - 1 and buf.len == 2
+    assert bytes[0] == 9 and bytes[1] == 8
+    assert buf.head == 0 and buf.len == 2
     0
-
 [[test]]
 fn test_pipe_status_belongs_to_the_end() -> i32
     var pipe: PipeBuf = PipeBuf.fresh()
@@ -71,7 +224,8 @@ fn moved(x: Xfer) -> i64
 
 [[test]]
 fn test_a_datagram_pipe_reads_one_message_at_a_time() -> i32
-    var buf: PipeBuf = PipeBuf.datagrams()
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.datagrams())
     let a: [3]u8 = [1, 2, 3]
     let b: [2]u8 = [4, 5]
     assert moved(buf.write_from(@a)) == 3, "first"
@@ -85,7 +239,8 @@ fn test_a_datagram_pipe_reads_one_message_at_a_time() -> i32
 
 [[test]]
 fn test_a_short_read_drops_the_rest_of_the_message() -> i32
-    var buf: PipeBuf = PipeBuf.datagrams()
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.datagrams())
     let a: [4]u8 = [1, 2, 3, 4]
     let b: [1]u8 = [9]
     let _a: i64 = moved(buf.write_from(@a))
@@ -99,7 +254,8 @@ fn test_a_short_read_drops_the_rest_of_the_message() -> i32
 
 [[test]]
 fn test_a_datagram_goes_in_whole_or_waits() -> i32
-    var buf: PipeBuf = PipeBuf.datagrams()
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.datagrams())
     var half: [2048]u8 = [7; 2048]
     assert moved(buf.write_from(@half)) == 2048, "first half"
     assert moved(buf.write_from(@half)) == 2048, "second half"
@@ -115,7 +271,8 @@ fn test_a_datagram_goes_in_whole_or_waits() -> i32
 
 [[test]]
 fn test_a_datagram_larger_than_the_queue_is_refused() -> i32
-    var buf: PipeBuf = PipeBuf.datagrams()
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.datagrams())
     var big: [4097]u8 = [0; 4097]
     match buf.write_from(@big)
         TooLong => pass
@@ -127,7 +284,8 @@ fn test_a_datagram_larger_than_the_queue_is_refused() -> i32
 
 [[test]]
 fn test_an_empty_datagram_is_a_message() -> i32
-    var buf: PipeBuf = PipeBuf.datagrams()
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.datagrams())
     let none: [0]u8 = []
     assert moved(buf.write_from(@none)) == 0, "sent"
     assert buf.revents(PIPE_READ) == POLL_IN, "readable"
@@ -138,7 +296,8 @@ fn test_an_empty_datagram_is_a_message() -> i32
 
 [[test]]
 fn test_the_message_count_bounds_the_queue() -> i32
-    var buf: PipeBuf = PipeBuf.datagrams()
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.datagrams())
     let one: [1]u8 = [1]
     for _ in 0..MSG_CAP
         let _n: i64 = moved(buf.write_from(@one))
@@ -152,7 +311,8 @@ fn test_the_message_count_bounds_the_queue() -> i32
 
 [[test]]
 fn test_pipe_taken_counts_the_bytes_read_not_those_peeked() -> i32
-    var buf: PipeBuf = PipeBuf.fresh()
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.fresh())
     var out: [2]u8 = [0; 2]
     let _sent: Xfer = buf.write_from([1, 2, 3])
     let _seen: Xfer = buf.peek(@out)
@@ -166,4 +326,12 @@ fn test_an_unopened_pipe_has_neither_end() -> i32
     let pipe: PipeBuf = PipeBuf.unopened()
     assert pipe.readers == 0 and pipe.writers == 0, "no end is held"
     assert (pipe.revents(PIPE_READ) & POLL_HUP) != 0, "a reader finds no writer"
+    0
+
+# A slot no pipe has opened has no ring: asking it for pages is harmless.
+[[test]]
+fn test_an_unused_slot_needs_no_page() -> i32
+    let slot: PipeBuf = PipeBuf {}
+    assert slot.missing_page(10).is_none(), "nothing to fill"
+    assert slot.writable(10) == 0, "nothing fits"
     0
