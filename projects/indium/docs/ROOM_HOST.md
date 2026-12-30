@@ -747,7 +747,13 @@ package's tests needed QEMU.
 | `projects/ritz/tools/crc32-gen` | no tests | builds; nothing to run |
 
 A package joins the set when its row's cause is fixed: add it to the list
-with a timeout three times its boot, and a row here.
+with a timeout three times its boot (at least 120 s), and a row here.
+The list's timeouts are hang guards (the CI step keeps its own 45-minute
+limit), and a gate runs the boots under the load of a whole train: a limit
+is also at least twice the package's slowest wall in a train gate, and is
+never lowered. Under gate load `projects/angelo` took up to 162 s,
+`projects/calc` 211, `projects/harland/svc` 155 and `projects/audio` 133
+(trains 3 to 5, 2026-12-30), hence their 324, 422, 310 and 266.
 
 ## 11. Measurements
 
