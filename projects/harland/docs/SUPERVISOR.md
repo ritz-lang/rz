@@ -156,6 +156,21 @@ svcd. The new svcd **adopts** them:
 4. It reconnects the control channels by asking each service, by name,
    for a new one (§5.1).
 
+authd adopts the sessions under `users` the same way, with one difference
+in step 3: **a job not in its record is watched, never killed.** Killing it
+would log a user out over an authd bug: a lost or unreadable
+`/run/authd`, or a crash between starting a session and saving it. At
+activation, before it serves a request, authd lists every job id in
+`/sys/job` and tries `JobOpen(users, id)` on each. JobOpen is the authority
+check: it refuses a job that is not a child of `users`, a group and an
+ended job. Each job it opens that has no session in its record is
+answered for by no one, so `CheckSession` refuses it. authd ends it once
+it holds no process, so its home key is wiped at logout. A job it can't
+read is kept: a doubt kills nothing (`authd/lib/session_host.ritz`,
+`session_over`). Nothing but authd creates jobs under `users`, and no
+other authd is alive at activation (§7.1 step 6), so an empty job there is
+never one that is about to be spawned into.
+
 ### 3.3 The jobs
 
 - **`system`**, under root: owned by init, delegated to svcd. One child job
