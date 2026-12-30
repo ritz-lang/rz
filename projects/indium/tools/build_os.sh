@@ -110,6 +110,10 @@ cp "$PROJECTS_DIR/harland/build/debug/HWINV.EFI" "$OUT_DIR/HWINV.EFI" || exit 1
 # qemu64 too): a VEX/EVEX instruction there is #UD, so no image holds one.
 python3 -I "$PROJECTS_DIR/harland/tools/check_no_avx.py" "$OUT_DIR/harland.elf" "$OUT_DIR/BOOTX64.EFI" "$OUT_DIR/HWINV.EFI" \
     || { echo "FAIL: the $COMPILER image holds AVX code"; exit 1; }
+# The interrupt and exception stubs save vector state only for a process, so
+# a handler that resumes ring-0 code must reach no vector instruction.
+python3 -I "$PROJECTS_DIR/harland/tools/check_ring0_simd.py" "$OUT_DIR/harland.elf" \
+    || { echo "FAIL: the $COMPILER kernel has vector code under a ring-0 handler"; exit 1; }
 # No IRQ handler reaches a process's exit (a 4 KiB stack), and no call an AP
 # runs puts a path on the BSP's heap.
 python3 -I "$PROJECTS_DIR/harland/tools/check_call_paths.py" "$OUT_DIR/harland.elf" \
