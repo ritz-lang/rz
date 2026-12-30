@@ -4,6 +4,7 @@
 # for that commit.
 #
 #   base-seed.sh <commit>
+#   base-seed.sh --keep <commit> <ritz1>
 #
 # CI seeds every bootstrap from the newest published ritz1 (TOOLCHAIN.md,
 # "Seeding the bootstrap"), so ritz1's sources must stay compilable by the
@@ -15,8 +16,19 @@
 # the published toolchains, so `seed-compiler.sh --latest` and a cache-hit
 # plan never take it for a published one.  Concurrent builds of one key wait
 # on the first.  A base that does not build is an error, never a fallback.
+#
+# `--keep` files a ritz1 a gate built of <commit> (seeded by its base's, as
+# CI seeds) as <commit>'s base seed, so the next train, whose base it
+# becomes, need not build one: a ritz1 of one source is one compiler
+# whichever seed built it (the fixed point; seed-cross-check.sh).  A seed
+# already kept stays.
 set -euo pipefail
 
+KEEP=""
+if [[ "${1:-}" == --keep ]]; then
+    KEEP="${3:?usage: base-seed.sh --keep <commit> <ritz1>}"
+    shift
+fi
 BASE="${1:?usage: base-seed.sh <commit>}"
 ROOT="$(git rev-parse --show-toplevel)"
 CACHE="${RZ_BASE_SEED_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/rz-base-seed}"
@@ -29,6 +41,21 @@ DEST="$CACHE/$KEY"
 COMPILER="$DEST/ritz1"
 
 found() { printf '%s %s\n' "$KEY" "$COMPILER"; exit 0; }
+
+if [[ -n "$KEEP" ]]; then
+    if [[ -x "$COMPILER" ]]; then
+        echo "base-seed: $KEY is already kept" >&2
+        exit 0
+    fi
+    [[ -x "$KEEP" ]] || { echo "base-seed: $KEEP is not a compiler" >&2; exit 2; }
+    mkdir -p "$DEST"
+    cp "$KEEP" "$COMPILER.tmp.$$"
+    mv -n "$COMPILER.tmp.$$" "$COMPILER" || true
+    rm -f "$COMPILER.tmp.$$"
+    echo "base-seed: kept ${COMMIT:0:12}'s ritz1 as $KEY" >&2
+    exit 0
+fi
+
 [[ -x "$COMPILER" ]] && found
 
 mkdir -p "$CACHE"

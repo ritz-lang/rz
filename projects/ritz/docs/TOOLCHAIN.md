@@ -272,6 +272,12 @@ the build keeps it: `make pin-seed` copies it into `ritz1/build/seed/`, and
 a later `make` given no `SEED` (a gate job handed the build, rz rebuilding a
 copy of it) compiles with it. ritz0 objects would not link against the
 seed's, which name globals differently. An explicit `SEED` drops the pin.
+A clean tree's build then files its own ritz1 as HEAD's base seed
+(`base-seed.sh --keep`, never replacing one), so the train that lands it,
+the next gate's base, finds its seed built: a ritz1 of one source is one
+compiler whichever seed built it, which the fixed point and the release
+cross-check hold. Under a gate, smoke's build step is this build
+(`tools/smoke.py`), and the job's build step finds it current.
 
 **The release cross-check.** A tag's `release` tier runs
 `projects/ritz/scripts/seed-cross-check.sh`: it builds both the ritz0-seeded

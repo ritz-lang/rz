@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -337,7 +338,9 @@ def _make_seed(tmp_path: Path, registry: Path, *args: str) -> list[str]:
     result = subprocess.run(
         ["make", "-n", "-s", "-C", str(RITZ_DIR / "ritz1"),
          "--eval", "show-seed: ; @echo $(SEED_MODE) $(SEED)", "show-seed",
-         f"SEED_COMPILER_SH={fake}", *args],
+         # The checkout's own build may hold a pinned seed, which a
+         # make given no SEED would take.
+         f"SEED_COMPILER_SH={fake}", f"SEED_PIN_DIR={tmp_path}/no-pin", *args],
         env={"PATH": "/usr/bin:/bin", "RZ_RELEASE_SEEDS": str(registry),
              "HOME": str(tmp_path)},
         capture_output=True, text=True)
@@ -375,7 +378,7 @@ def test_toolchain_build_seeds_a_release_tree_from_its_release(tmp_path):
     log = tmp_path / "make.log"
     (bindir / "make").write_text(f'#!/bin/bash\nprintf "%s\\n" "$*" >> {log}\n')
     (bindir / "make").chmod(0o755)
-    env = {k: v for k, v in __import__("os").environ.items()
+    env = {k: v for k, v in os.environ.items()
            if not k.startswith("RZ_TOOLCHAIN") and k != "SEED"}
     env.update(PATH=f"{bindir}:{env['PATH']}", RZ_RELEASE_SEEDS=str(
         _released(tmp_path, default="ritz1-v1")),
@@ -407,15 +410,21 @@ exit 0
 """
 
 
-def _toolchain_build(tmp_path: Path, **extra: str) -> tuple[subprocess.CompletedProcess, list[str]]:
-    """Run toolchain-build.sh with a make that only logs `args|RZ_SEED_COMPILER`."""
+def _fake_make(tmp_path: Path) -> Path:
+    """A bin dir whose `make` only logs `args|RZ_SEED_COMPILER` to $FAKE_MAKE_LOG."""
     bindir = tmp_path / "bin"
     bindir.mkdir(exist_ok=True)
     (bindir / "make").write_text(FAKE_MAKE)
     (bindir / "make").chmod(0o755)
+    return bindir
+
+
+def _toolchain_build(tmp_path: Path, **extra: str) -> tuple[subprocess.CompletedProcess, list[str]]:
+    """Run toolchain-build.sh with a make that only logs `args|RZ_SEED_COMPILER`."""
+    bindir = _fake_make(tmp_path)
     log = tmp_path / "make.log"
     log.unlink(missing_ok=True)
-    env = {k: v for k, v in __import__("os").environ.items()
+    env = {k: v for k, v in os.environ.items()
            if not k.startswith("RZ_TOOLCHAIN") and k not in ("SEED", "RZ_SEED_COMPILER")}
     env.update(PATH=f"{bindir}:{env['PATH']}", FAKE_MAKE_LOG=str(log),
                RZ_RELEASE_SEEDS=str(_released(tmp_path)),
@@ -475,6 +484,10 @@ def test_toolchain_build_seeds_from_the_base_when_nothing_is_published(tmp_path)
     # No other checkout resolves a base seed: the build keeps it.
     assert calls[2] == f"-s -C projects/ritz/ritz1 pin-seed SEED={key}|{compiler}"
     assert f"seed {key}" in result.stdout
+    # Its own ritz1 is offered as HEAD's base seed: HEAD is the base here,
+    # so the one built from ritz0 stays; a tree with edits offers none.
+    assert (f"base-seed: {key} is already kept" in result.stderr
+            or "the tree has edits; HEAD's ritz1 is not kept" in result.stderr), result.stderr
     worktrees = subprocess.run(["git", "worktree", "list"], capture_output=True,
                                text=True, cwd=RITZ_DIR).stdout
     assert base_args.split()[1].removesuffix("/projects/ritz") not in worktrees
@@ -508,6 +521,34 @@ def test_toolchain_build_prefers_a_published_seed_to_the_base(tmp_path):
     assert [c.split("|")[0] for c in calls] == [
         f"-C projects/ritz ritz1-bootstrap SEED={KEY}",
         f"-s -C projects/ritz/ritz1 pin-seed SEED={KEY}"]
+
+
+def test_base_seed_keeps_a_gates_ritz1_for_the_next_train(tmp_path):
+    """A gate's ritz1 is kept as its commit's base seed, so the gate whose
+    base that commit becomes finds it built.  A kept seed is never replaced,
+    and one that is there needs no build."""
+    script = RITZ_DIR / "scripts" / "base-seed.sh"
+    built = tmp_path / "ritz1"
+    built.write_text("gate ritz1\n")
+    built.chmod(0o755)
+    log = tmp_path / "make.log"
+    env = {**os.environ, "PATH": f"{_fake_make(tmp_path)}:{os.environ['PATH']}",
+           "FAKE_MAKE_LOG": str(log), "TMPDIR": str(tmp_path),
+           "RZ_BASE_SEED_CACHE": str(tmp_path / "base-seeds")}
+    keep = subprocess.run(["bash", str(script), "--keep", "HEAD", str(built)],
+                          env=env, capture_output=True, text=True, cwd=RITZ_DIR, check=False)
+    assert keep.returncode == 0, keep.stderr
+    kept = tmp_path / "base-seeds" / _base_key() / "ritz1"
+    assert kept.read_text() == "gate ritz1\n"
+    built.write_text("another ritz1\n")
+    again = subprocess.run(["bash", str(script), "--keep", "HEAD", str(built)],
+                           env=env, capture_output=True, text=True, cwd=RITZ_DIR, check=False)
+    assert again.returncode == 0, again.stderr
+    assert kept.read_text() == "gate ritz1\n"
+    found = subprocess.run(["bash", str(script), "HEAD"],
+                           env=env, capture_output=True, text=True, cwd=RITZ_DIR, check=False)
+    assert found.stdout.split() == [_base_key(), str(kept)], found.stderr
+    assert not log.exists(), log.read_text()
 
 
 def test_toolchain_build_fails_when_the_base_seed_does_not_build(tmp_path):

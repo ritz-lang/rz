@@ -81,13 +81,9 @@ def test_canary_list_below_floor_fails():
 
 
 @pytest.mark.unit
-def test_canary_duplicate_fails():
+def test_canary_duplicate_or_non_test_fails():
     probs = smoke.canary_problems(["a", "a"], ["a"], floor=1)
     assert any("twice" in p for p in probs)
-
-
-@pytest.mark.unit
-def test_canary_not_a_test_file_fails():
     # NOT_TESTS entries are discovered as *.ritz but never run by the matrix.
     probs = smoke.canary_problems(["test_import_lib"], ["a"], floor=1)
     assert any("test_import_lib" in p for p in probs)
@@ -404,19 +400,31 @@ def test_matrix_accepts_a_compiler_list():
 # --------------------------------------------------------------------------
 
 @pytest.mark.unit
-def test_makefile_has_smoke_target():
+def test_smoke_is_a_make_target_and_first_gate_step_in_ci_toolchain_job():
     text = (RITZ_ROOT / "Makefile").read_text()
     assert re.search(r"^smoke:", text, re.M)
     assert re.search(r"^\t.*tools/smoke\.py", text, re.M)
-
-
-@pytest.mark.unit
-def test_smoke_is_first_gate_step_in_ci_toolchain_job():
     gates = [s for s in ci_local.load_steps()
              if s.job == "toolchain" and not s.is_setup]
     assert gates[0].name == "Smoke"
     assert gates[0].run.strip() == "make smoke"
     assert gates[0].workdir == "projects/ritz"
+
+
+@pytest.mark.unit
+def test_a_gates_smoke_builds_the_toolchain_jobs_compiler():
+    """Under a gate (RZ_TOOLCHAIN_SEED_BASE), smoke's build is the toolchain
+    job's own, toolchain-build.sh, so the job's build step finds it current
+    instead of rebuilding over a ritz0 build.  Elsewhere it is make's
+    default ritz1_bootstrap."""
+    script = RITZ_ROOT / "scripts" / "toolchain-build.sh"
+    cmd, _ = smoke.ritz1_build_command({"RZ_TOOLCHAIN_SEED_BASE": "0123abcd"})
+    assert cmd == ["bash", str(script)]
+    cmd, _ = smoke.ritz1_build_command({})
+    assert cmd == smoke._make("ritz1_bootstrap")
+    build = next(s for s in ci_local.load_steps()
+                 if s.job == "toolchain" and s.name == "Build ritz1_bootstrap + ritz1")
+    assert (REPO_ROOT / build.workdir / build.run.split()[-1]) == script, build.run
 
 
 @pytest.mark.unit

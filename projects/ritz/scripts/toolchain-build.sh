@@ -76,6 +76,15 @@ if [[ -n "$SEED" && "$SEED" != ritz0 ]]; then
     # build, so those jobs, and rz rebuilding a copy of it, compile with
     # it and not ritz0 (ritz1/Makefile, SEED_PIN_DIR).
     make -s -C projects/ritz/ritz1 pin-seed SEED="$MAKE_SEED"
+    # A gate's build is the base seed of the train that lands it.  The key
+    # names HEAD's committed sources, so a tree with edits keeps nothing.
+    if [[ -n "${BASE_SEED:-}" ]]; then
+        if [[ -z "$(git status --porcelain)" ]]; then
+            bash projects/ritz/scripts/base-seed.sh --keep HEAD projects/ritz/ritz1/build/ritz1
+        else
+            echo "base-seed: the tree has edits; HEAD's ritz1 is not kept" >&2
+        fi
+    fi
 else
     echo "=== Building ritz1_bootstrap + ritz1 (toolchain-$KEY, seed ritz0) ==="
     make -C projects/ritz ritz1-bootstrap SEED=ritz0

@@ -17,6 +17,7 @@ Steps, cheapest and most-likely-broken first:
   1. check-no-s-strings, regen-check      banned syntax, generator drift
   2. pytest -m smoke  (ritz0/, serial)    broken ritz0 front end / tooling
   3. build ritz1_bootstrap (incremental, -j)  ritz1 does not build
+     (a gate's toolchain job: its own build)
   4. canary matrix, ritz0 + ritz1_bootstrap  ritz1 builds but compiles nothing,
      over tools/smoke_canaries.txt        or miscompiles the basics
   5. ritz1 compiles tokens_gen.ritz and   self-hosting totally broken
@@ -43,7 +44,7 @@ import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, TextIO
+from typing import Callable, Mapping, TextIO
 
 HERE = Path(__file__).resolve().parent
 RITZ_ROOT = HERE.parent
@@ -57,6 +58,9 @@ CANARY_FILE = HERE / "smoke_canaries.txt"
 CANARY_FLOOR = 8
 SELF_COMPILE_SRC = RITZ_ROOT / "ritz1" / "src" / "tokens_gen.ritz"
 RITZ1_BIN = Path(matrix.RITZ1)
+# run-gate.sh's base for the toolchain job's seed, and that job's build.
+GATE_SEED_ENV = "RZ_TOOLCHAIN_SEED_BASE"
+TOOLCHAIN_BUILD = RITZ_ROOT / "scripts" / "toolchain-build.sh"
 # Lines of a failing step's captured output to show.
 FAIL_TAIL = 60
 # "This machine lacks a working tool", not "this commit is broken" -- the same
@@ -261,9 +265,21 @@ def pytest_smoke(out: TextIO = sys.stdout) -> int:
                 cwd=RITZ_ROOT / "ritz0", out=out, timeout=600)
 
 
+def ritz1_build_command(env: Mapping[str, str] = os.environ) -> tuple[list[str], int]:
+    """The build smoke runs, and its timeout.  Under a gate (it names the
+    base the toolchain job seeds from) that is the job's own build, so its
+    build step finds the compilers current; base-seed.sh may first build
+    the base's ritz1 with ritz0, or wait up to 1800 s on another gate's.
+    Elsewhere, ritz1_bootstrap with make's default seed: the Makefile's
+    target carries the repo's -j rule."""
+    if env.get(GATE_SEED_ENV):
+        return ["bash", str(TOOLCHAIN_BUILD)], 2700
+    return _make("ritz1_bootstrap"), 900
+
+
 def build_ritz1(out: TextIO = sys.stdout) -> int:
-    # The Makefile's `ritz1` target carries the repo's -j rule.
-    rc = _run(_make("ritz1_bootstrap"), out=out, timeout=900)
+    cmd, timeout = ritz1_build_command()
+    rc = _run(cmd, out=out, timeout=timeout)
     if rc != 0:
         return rc
     # The matrix links every test against this start object; it is a build

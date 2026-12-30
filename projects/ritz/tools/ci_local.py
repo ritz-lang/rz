@@ -1913,7 +1913,8 @@ def compiler_builds(job: str, log: str) -> list[str]:
     (AGAST #6103): any outside the toolchain job, and a second ritz1 link in
     it.  The toolchain job may link ritz1_bootstrap twice: smoke builds it
     with make's default seed, and a build seeded by a published toolchain's
-    key rebuilds it."""
+    key rebuilds it.  A gate's smoke runs the job's own build
+    (smoke.ritz1_build_command), which its build step then finds current."""
     found = []
     for marker, what in COMPILER_BUILD_MARKERS:
         n = sum(1 for line in log.splitlines() if line.startswith(marker))
