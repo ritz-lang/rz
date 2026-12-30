@@ -121,17 +121,18 @@ pub fn cpu_index() -> i32
     0
 """
 
-# A 32 MB bump arena (frees are dropped): each write stores a copy of every
-# directory on its path.
+# A 96 MiB bump arena (frees are dropped): each write stores a copy of every
+# directory on its path, and a disk file over 64 MiB is read into one block.
 HEAP_STUB = """\
 import mm.heap_use { HeapUse }
 
-var g_arena: [33554432]u8
+const ARENA_BYTES: u64 = 100663296
+var g_arena: [100663296]u8
 var g_top: u64 = 0
 
 pub fn kalloc(size: u64) -> *u8
     let n: u64 = (size + 15) & 18446744073709551600
-    if g_top + n > 33554432
+    if g_top + n > ARENA_BYTES
         return 0 as *u8
     let p: *u8 = @g_arena[0] + g_top
     g_top = g_top + n
@@ -147,7 +148,7 @@ pub fn kfree_for(ptr: *u8, size: u64, use: HeapUse) -> bool
     kfree(ptr) == 0
 
 pub fn heap_get_free() -> u64
-    33554432 - g_top
+    ARENA_BYTES - g_top
 
 pub fn heap_check() -> i32
     0
@@ -296,7 +297,8 @@ REAL = ["boot_options.ritz", "arch/x86_64/cpu_map.ritz", "fs/scrub_pace.ritz", "
 # runs the one its first argument names.  They share one build: the
 # kernel's fs modules with goliath and cryptosec are the cost of this file.
 SCENARIOS = {"initramfs": "s_initramfs", "borrowed": "s_borrowed", "two_phase": "s_two_phase",
-             "home_import": "s_two_phase", "sealed": "s_two_phase"}
+             "home_import": "s_two_phase", "sealed": "s_two_phase", "large_disk": "s_large",
+             "large_memory": "s_large"}
 
 MAIN = "import ritzlib.span { Span }\nimport serial { StrView }\n" + "".join(
     f"import {mod} {{ run_{name} }}\n" for name, mod in SCENARIOS.items()) + """
@@ -354,7 +356,8 @@ def program(tmp_path_factory, ritz1, rllvm):
     """The one build every scenario in this file runs."""
     return _build(tmp_path_factory.mktemp("pkg"),
                   {SCENARIOS["initramfs"]: INITRAMFS, SCENARIOS["borrowed"]: KFS_BORROWED,
-                   SCENARIOS["two_phase"]: TWO_PHASE + HOME_IMPORT + SEALED})
+                   SCENARIOS["two_phase"]: TWO_PHASE + HOME_IMPORT + SEALED,
+                   SCENARIOS["large_disk"]: LARGE})
 
 
 def _run(program, tmp_path, scenario):
@@ -525,6 +528,91 @@ pub fn run_borrowed() -> i32
 KFS_BORROWED_CLAIMS = {1: "kfs_write_borrowed stores the file",
                        2: "the file reads the adopted bytes, nothing was copied",
                        91: "test setup: kfs_init"}
+
+
+# --- a file over 64 MiB --------------------------------------------------------
+
+# A Go program the lx suites run (terraform, 130 MB) is past the 64 MiB the
+# loader once took; byte `i` of the big file is `i % 251`, so a short or
+# shifted read shows.
+BIG_PATH = "./usr/bin/big"
+BIG_SIZE = 64 * 1024 * 1024 + 4097
+BIG_PERIOD = 251
+
+LARGE = f"""\
+import ritzlib.fs {{ read_file }}
+import ritzlib.string {{ String }}
+import serial {{ StrView }}
+import drivers.virtio.blk {{ VirtioBlkDevice, blk_stub_set, blk_stub_inject }}
+import fs.kfs {{ kfs_init, kfs_get, kfs_read, StorageMode, OlderSubtree }}
+import fs.initramfs {{ initramfs_set_boot_image, initramfs_load }}
+import io {{ halt_count }}
+
+# Load `image` from the disk or from boot memory; the exit code of the
+# claim that failed, or 0.
+fn load_big(image: @String, from_memory: bool) -> i32
+    let tar: StrView = image.as_view()
+    if from_memory
+        initramfs_set_boot_image(tar.ptr as u64, tar.len as u64)
+    else
+        blk_stub_inject(false)
+        blk_stub_set(tar.ptr, tar.len as u64)
+    if kfs_init(0 as *VirtioBlkDevice, false, StorageMode.Plain, OlderSubtree.Var) != 0
+        return 91
+    initramfs_load()
+    if halt_count() != 0
+        return 1
+    var size: u64 = 0
+    let data: *u8 = kfs_read(kfs_get(), "{BIG_PATH[1:]}", @size)
+    if data == null or size != {BIG_SIZE}
+        return 2
+    for i in 0..{BIG_SIZE}
+        if *(data + i) != (i % {BIG_PERIOD}) as u8
+            return 3
+    0
+
+fn run_large(from_memory: bool) -> i32
+    match read_file("large.tar")
+        Ok(image) => load_big(@image, from_memory)
+        Err(_) => 90
+
+pub fn run_large_disk() -> i32
+    run_large(false)
+
+pub fn run_large_memory() -> i32
+    run_large(true)
+"""
+
+LARGE_CLAIMS = {1: "the load succeeds", 2: "the file over 64 MiB is stored, at its full size",
+                3: "the file over 64 MiB reads its own bytes", 90: "test setup: read large.tar",
+                91: "test setup: kfs_init"}
+
+
+def _large_tar(path):
+    """A TAR holding /usr/bin/small and /usr/bin/big, BIG_SIZE bytes of the
+    BIG_PERIOD pattern."""
+    pattern = bytes(range(BIG_PERIOD))
+    data = (pattern * (BIG_SIZE // BIG_PERIOD + 1))[:BIG_SIZE]
+    with tarfile.open(path, mode="w", format=tarfile.USTAR_FORMAT) as tar:
+        for name in ("./usr", "./usr/bin"):
+            info = tarfile.TarInfo(name=name)
+            info.type = tarfile.DIRTYPE
+            tar.addfile(info)
+        small = b"small\n"
+        info = tarfile.TarInfo(name="./usr/bin/small")
+        info.size = len(small)
+        tar.addfile(info, io.BytesIO(small))
+        info = tarfile.TarInfo(name=BIG_PATH)
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("source", ["disk", "memory"])
+def test_initramfs_loads_a_file_over_64_mib_whole(program, tmp_path, source):
+    _large_tar(tmp_path / "large.tar")
+    rc = _run(program, tmp_path, f"large_{source}")
+    assert rc == 0, f"large file claim failed ({source}): {LARGE_CLAIMS.get(rc, f'exit {rc}')}"
 
 
 @pytest.mark.integration

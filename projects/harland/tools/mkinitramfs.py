@@ -22,6 +22,7 @@ Creates a TAR archive containing:
 
 import argparse
 import os
+import re
 import tarfile
 import tempfile
 import subprocess
@@ -79,11 +80,39 @@ MONO_FONT_PATH = (Path(__file__).resolve().parent.parent.parent
 MONO_FONT_DEST = "/share/fonts/JetBrainsMonoNL-Regular.ttf"
 
 
+# The kernel's initramfs loader, whose MAX_FILE_SIZE is the largest file it
+# loads: it skips a larger one, so the program is missing at run time.
+KERNEL_LOADER = (Path(__file__).resolve().parent.parent
+                 / "kernel" / "src" / "fs" / "initramfs.ritz")
+
+
+def kernel_file_limit(loader: Path = KERNEL_LOADER) -> int:
+    """The largest file, in bytes, the kernel at `loader` loads from an
+    image."""
+    found = re.search(r"^const MAX_FILE_SIZE: u64 = (\d+)", loader.read_text(), re.MULTILINE)
+    if found is None:
+        raise SystemExit(f"mkinitramfs: {loader}: no `const MAX_FILE_SIZE: u64 = N`")
+    return int(found.group(1))
+
+
+FILE_LIMIT = kernel_file_limit()
+
+
+def _check_size(info: tarfile.TarInfo, where: str = "") -> None:
+    """Refuse a regular file the kernel would not load, naming it."""
+    if info.isreg() and info.size > FILE_LIMIT:
+        raise SystemExit(
+            f"mkinitramfs: {where}{info.name}: {info.size} bytes, over the "
+            f"{FILE_LIMIT} the kernel loads (MAX_FILE_SIZE in {KERNEL_LOADER.name})")
+
+
 def _reproducible(info: tarfile.TarInfo) -> tarfile.TarInfo:
     """Drop what differs between two packs of the same files: the time each
     was written and who owns it. The same inputs then pack to the same
     bytes, so an unchanged image is not replaced and two boots can be shown
-    to load one image."""
+    to load one image. A file the kernel would not load is refused here,
+    before its bytes are read."""
+    _check_size(info)
     info.mtime = 0
     info.uid = info.gid = 0
     info.uname = info.gname = ""
@@ -190,12 +219,15 @@ def _add_extra(tar: tarfile.TarFile, specs: list[str], added: set[str],
 
 def _layer_end(layer: Path) -> int:
     """The byte offset just past `layer`'s last member: where its
-    end-of-archive blocks begin."""
+    end-of-archive blocks begin. A member the kernel would not load is
+    refused."""
     try:
         with tarfile.open(layer, "r:") as tar:
             members = tar.getmembers()
     except (OSError, tarfile.TarError) as exc:
         raise SystemExit(f"mkinitramfs: --layer {layer}: not a tar archive ({exc})")
+    for member in members:
+        _check_size(member, f"--layer {layer}: ")
     if not members:
         return 0
     last = members[-1]

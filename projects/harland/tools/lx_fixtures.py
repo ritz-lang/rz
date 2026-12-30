@@ -107,9 +107,11 @@ def alpine(tree: Path, hello: Path, gdbprog: Path) -> None:
 
 
 # Each a line `<run>-exit <status>` after its output, which suite_checks.py's
-# lx-alpine/strace reads: a pipeline, an exit status and Docker's static CLI
-# (a Go program's threads and their SIGURG preemption), untraced and under
-# `strace -f`, then what strace saw. The tree has busybox
+# lx-alpine/strace reads: a pipeline, an exit status, Docker's static CLI
+# and terraform (Go programs: threads and their SIGURG preemption),
+# untraced and under `strace -f`, then what strace saw. terraform is
+# 130 MB, so its sha256 says the image's loader read it whole first, and
+# CHECKPOINT_DISABLE keeps `version` off the network. The tree has busybox
 # but not its applets' links, so each program is named by its path; suite
 # lx-alpine runs this with /bin/busybox sh. A count of execve lines that is
 # not the three Linux gives prints the trace it counted.
@@ -122,6 +124,10 @@ $bb sh -c 'exit 3'; echo "three-exit $?"
 $st /tmp/three.trace $bb sh -c 'exit 3'; echo "traced-three-exit $?"
 /usr/bin/docker --version; echo "go-exit $?"
 $st /tmp/go.trace /usr/bin/docker --version; echo "traced-go-exit $?"
+$bb sha256sum /usr/bin/terraform
+export CHECKPOINT_DISABLE=1
+/usr/bin/terraform version; echo "tf-exit $?"
+$st /tmp/tf.trace /usr/bin/terraform version; echo "traced-tf-exit $?"
 execs=$($bb grep -c '^[0-9]* *execve(' /tmp/pipe.trace); echo "$execs"
 [ "$execs" = 3 ] || $bb cat /tmp/pipe.trace
 $bb grep -q '+++ exited with 0 +++' /tmp/pipe.trace && echo strace-saw-exit

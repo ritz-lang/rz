@@ -138,13 +138,14 @@ lx_image() {
 }
 
 # Alpine's packages at /, with what l5init, l6init and l8init feed them,
-# the Go program strace follows (Docker's static CLI) and the programs gdb
+# the Go programs strace follows (Docker's static CLI, terraform) and the programs gdb
 # debugs, and part of Ubuntu's image at /ubuntu.
 lx_alpine_image() {
     local tree="$1/alpine"
     python3 "$HARLAND_DIR/tools/alpine_tree.py" packages "$tree" \
         busybox musl python3 apk-tools zlib tcc musl-dev strace gdb >/dev/null \
         && python3 "$HARLAND_DIR/tools/alpine_tree.py" docker-static "$tree/usr/bin/docker" >/dev/null \
+        && python3 "$HARLAND_DIR/tools/alpine_tree.py" terraform "$tree/usr/bin/terraform" >/dev/null \
         && python3 "$HARLAND_DIR/tools/lx_fixtures.py" alpine "$tree" "$LX_GUEST_DIR/hello-musl" "$LX_GUEST_DIR/gdbprog" \
         && python3 "$HARLAND_DIR/tools/lx_fixtures.py" ubuntu "$1/ubuntu" \
         || { echo "FAIL: the Alpine and Ubuntu trees" >&2; exit 1; }

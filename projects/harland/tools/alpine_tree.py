@@ -12,9 +12,10 @@ so a second run fetches nothing.
   alpine_tree.py minirootfs DEST.tar.gz  copy the pinned minirootfs there
   alpine_tree.py docker-cli DEST         write the pinned docker CLI there
   alpine_tree.py docker-static DEST      write Docker's own static CLI there
+  alpine_tree.py terraform DEST          write HashiCorp's pinned terraform there
   alpine_tree.py check-image IMAGE.tar   the image carries it at IMAGE_PATH
 
-`packages`, `minirootfs`, `docker-cli` and `docker-static` print what they leave. Exit 1 on any failure,
+`packages`, `minirootfs`, `docker-cli`, `docker-static` and `terraform` print what they leave. Exit 1 on any failure,
 a digest that is not the pin among them.
 """
 
@@ -30,6 +31,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import zipfile
 
 MIRROR = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/"
 # A fetch's limits: seconds one connect or read may stall, tries in all, and
@@ -60,6 +62,15 @@ DOCKER_STATIC_NAME = "docker-29.10.2.tgz"
 DOCKER_STATIC_SHA256 = "6813af07af22b513006ef8c5a06ce9de8e19342274fdd300999ebd11ef5501d9"
 DOCKER_STATIC_URL = "https://download.docker.com/linux/static/stable/" + ARCH + "/" + DOCKER_STATIC_NAME
 DOCKER_STATIC_MEMBER = "docker/docker"
+# HashiCorp's terraform, a static Go program of 129,527,970 bytes, past the
+# 64 MiB harland's initramfs once loaded: the zip's sha256 is the release's
+# SHA256SUMS line, the binary's what the guest checks it read.
+TERRAFORM_VERSION = "1.17.3"
+TERRAFORM_NAME = "terraform_" + TERRAFORM_VERSION + "_linux_amd64.zip"
+TERRAFORM_SHA256 = "c020da3e2b9e6ab1484119034bfe4233aa2b1669fc10e2455edded020ccd0510"
+TERRAFORM_URL = "https://releases.hashicorp.com/terraform/" + TERRAFORM_VERSION + "/" + TERRAFORM_NAME
+TERRAFORM_MEMBER = "terraform"
+TERRAFORM_BINARY_SHA256 = "1adb12a74e822f9e41db5716c1b07e361bd488aaf984d5bb6b315ec07b2b7525"
 # Where an image carries it: lx's MINIROOTFS (lib/linuxcmd.ritz), unrooted
 # as a tar member is.
 IMAGE_PATH = "share/linux/alpine-minirootfs.tar.gz"
@@ -268,6 +279,20 @@ def docker_static(dest):
     return dest
 
 
+def terraform(dest):
+    """Write the pinned release's terraform binary to dest, executable;
+    exits 1 unless it hashes to TERRAFORM_BINARY_SHA256."""
+    path = fetch_pinned(TERRAFORM_URL, TERRAFORM_NAME, TERRAFORM_SHA256)
+    with zipfile.ZipFile(path) as archive, archive.open(TERRAFORM_MEMBER) as member, \
+            open(dest, "wb") as out:
+        shutil.copyfileobj(member, out)
+    got = sha256_of(dest)
+    if got != TERRAFORM_BINARY_SHA256:
+        raise SystemExit(dest + ": sha256 " + got + ", not the pinned " + TERRAFORM_BINARY_SHA256)
+    os.chmod(dest, 0o755)
+    return dest
+
+
 def check_image(image):
     """Refuse an image tar without the pinned minirootfs at IMAGE_PATH."""
     with tarfile.open(image, "r:") as tar:
@@ -302,6 +327,9 @@ def main(argv):
         return 0
     if len(argv) == 3 and argv[1] == "docker-static":
         print(docker_static(argv[2]))
+        return 0
+    if len(argv) == 3 and argv[1] == "terraform":
+        print(terraform(argv[2]))
         return 0
     if len(argv) == 3 and argv[1] == "check-image":
         print(check_image(argv[2]) + ": Alpine " + MINIROOTFS_VERSION + " at /" + IMAGE_PATH)

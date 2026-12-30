@@ -418,6 +418,10 @@ def _lx_disk(log: list[str]) -> list[str | Inconclusive]:
 _WC = r" *1 +1 +6"
 # `docker --version` of alpine_tree.py's pinned static CLI.
 _DOCKER_VERSION = r"Docker version 29\.10\.2, build 57d3ebd"
+# What busybox sha256sum and `terraform version` print of alpine_tree.py's
+# pinned terraform (TERRAFORM_BINARY_SHA256).
+_TERRAFORM_SUM = r"1adb12a74e822f9e41db5716c1b07e361bd488aaf984d5bb6b315ec07b2b7525  /usr/bin/terraform"
+_TERRAFORM_VERSION = [r"Terraform v1\.17\.3", r"on linux_amd64"]
 
 CHECKS: dict[str, Check] = {
     "lx/hello": _lx([r"enosys 999", r"hello"]),
@@ -469,7 +473,8 @@ CHECKS: dict[str, Check] = {
     # pins the Docker CLI.
     "lx-alpine/strace": _lx([r" *10", r"pipe-exit 0", r" *10", r"traced-pipe-exit 0", r"three-exit 3",
                              r"traced-three-exit 3", _DOCKER_VERSION, r"go-exit 0",
-                             _DOCKER_VERSION, r"traced-go-exit 0",
+                             _DOCKER_VERSION, r"traced-go-exit 0", _TERRAFORM_SUM,
+                             *_TERRAFORM_VERSION, r"tf-exit 0", *_TERRAFORM_VERSION, r"traced-tf-exit 0",
                              r"3", r"strace-saw-exit", r"strace-saw-three",
                              r"strace-complete"], bad=["enosys ", "PTRACE_", "strace: "]),
     "lx-alpine/gdb": _lx_gdb,

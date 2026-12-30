@@ -255,9 +255,11 @@ ROOT = ["c6: ran search as root", "c6: root done 12/12"]
 CALLS = [*WALKS, "c6: skipped search: needs root", "c6: done 60/60", *ROOT]
 # What suite lx-alpine's strace prints on Linux (lx_fixtures.py STRACE_RUN).
 DOCKER = "Docker version 29.10.2, build 57d3ebd"
+TERRAFORM_SUM = "1adb12a74e822f9e41db5716c1b07e361bd488aaf984d5bb6b315ec07b2b7525  /usr/bin/terraform"
+TERRAFORM = ["Terraform v1.17.3", "on linux_amd64", ""]
 STRACE = ["10", "pipe-exit 0", "10", "traced-pipe-exit 0", "three-exit 3", "traced-three-exit 3",
-          DOCKER, "go-exit 0", DOCKER, "traced-go-exit 0", "3", "strace-saw-exit", "strace-saw-three",
-          "strace-complete"]
+          DOCKER, "go-exit 0", DOCKER, "traced-go-exit 0", TERRAFORM_SUM, *TERRAFORM, "tf-exit 0",
+          *TERRAFORM, "traced-tf-exit 0", "3", "strace-saw-exit", "strace-saw-three", "strace-complete"]
 VM_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in suite_checks._VM_TESTS] + [
     "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
 # On VMX the kernel runs only the vm tests both backends have.
@@ -420,6 +422,11 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
                                        "traced-three-exit 3")),
         ("a Go program traced to death", (checks["lx-alpine/strace"],
                                           _without(STRACE, 9, "traced-go-exit 2"), "traced-go-exit 0")),
+        ("a staged file read short", (checks["lx-alpine/strace"],
+                                      _without(STRACE, 10, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                                               "  /usr/bin/terraform"), "/usr/bin/terraform")),
+        ("terraform traced to death", (checks["lx-alpine/strace"],
+                                       _without(STRACE, 18, "traced-tf-exit 2"), "traced-tf-exit 0")),
         ("strace refused", (checks["lx-alpine/strace"],
                             ["strace: test_ptrace_get_syscall_info: PTRACE_TRACEME: Function not implemented",
                              *STRACE], "strace: ")),
