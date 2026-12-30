@@ -137,8 +137,8 @@ import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_
 import svcd_admin { AdminRequest, Callers, answer, callers_new }
 import svcd_wake { earliest, park_ms }
 import svcd_overlap {
-    ACTIVATE_LIMIT_MS, HandoverError, KernelRegistry, StandbyFault, drain, hand_names,
-    kernel_registry, standby_health,
+    ACTIVATE_LIMIT_MS, Handoff, HandoffError, HandoverError, KernelRegistry, StandbyFault, drain,
+    finish_overlap, hand_names, kernel_registry, standby_health,
 }
 
 const MANIFEST_SUFFIX: StrView = ".toml"
@@ -600,24 +600,46 @@ fn oom_kills_in(usage: Option<JobUsage>) -> u64
 # End a service's job and drop its control page.
 fn retire(running: Running, name: StrView)
     end_job(@running.job, name)
+    close_control(@running)
+
+# retire, for a process that must be gone before anything goes on: Ok once
+# its job has ended. On an Err nothing is dropped, so svcd still holds the
+# process, to end it again.
+fn retire_checked(running: @Running, name: StrView) -> Result<(), Errno>
+    try_end_job(@running.job, name)?
+    close_control(running)
+    Ok(())
+
+fn close_control(running: @Running)
     match running.control
         Some(c) =>
             var page: ControlShm = c
             page.close()
         None => pass
 
+# End `job` and drop svcd's handle on it, whether or not it ended.
+fn end_job(job: @Job, name: StrView)
+    match try_end_job(job, name)
+        Ok(_) => pass
+        Err(_) =>
+            let _ = job.handle().revoke()
+
 # End `job` and drop svcd's handle on it. Its program has exited; ending it
 # stops any helper the program left and frees the job's slot, which the
 # kernel keeps for a job until it is ended, however empty. Err(Srch) is a
-# job something above ended first, which is what this wants.
-fn end_job(job: @Job, name: StrView)
+# job something above ended first, which is what this wants. Any other
+# Err is printed and returned, and the handle kept.
+fn try_end_job(job: @Job, name: StrView) -> Result<(), Errno>
     match job.end()
         Ok(_) => pass
         Err(e) =>
             match e
                 Srch => pass
-                _ => print("[svcd] could not end {name}'s job (errno {e.code()})\n")
+                _ =>
+                    print("[svcd] could not end {name}'s job (errno {e.code()})\n")
+                    return Err(e)
     let _ = job.handle().revoke()
+    Ok(())
 
 # One capability to seed: what it is for, svcd's handle to give it from, and
 # the rights the service holds it with.
@@ -1422,7 +1444,7 @@ enum SwapError
     Lost(CopyError)             # the device moved and the successor failed: restarting afresh
     Unhealthy(StandbyFault)     # the standby was not healthy: ended; the old build never noticed
     Handover(HandoverError)     # a name would not move: ended; restarting if others had
-    NotActivated(CopyError)     # the names moved and the new build would not activate: restarting
+    Handoff(HandoffError)       # the names moved and the handoff failed: restarting
 
 impl SwapError
     fn outcome(self: @SwapError) -> Outcome
@@ -1436,14 +1458,14 @@ impl SwapError
             Lost(_) => Outcome.Failed
             Unhealthy(_) => Outcome.Failed
             Handover(_) => Outcome.Failed
-            NotActivated(_) => Outcome.Failed
+            Handoff(_) => Outcome.Failed
 
     # How the swap ended, for its record: aborted when the old build runs
     # on untouched, rolled back when it is started again.
     fn swap_outcome(self: @SwapError) -> SwapOutcome
         match *self
             Lost(_) => SwapOutcome.RolledBack
-            NotActivated(_) => SwapOutcome.RolledBack
+            Handoff(_) => SwapOutcome.RolledBack
             Handover(h) =>
                 if h.split_names() then SwapOutcome.RolledBack else SwapOutcome.Aborted
             NotReadable | Buffer | NotStarted | NotReady => SwapOutcome.Aborted
@@ -1481,9 +1503,8 @@ impl SwapError
                     format_into(@&out, "{why.as_view()}; restarting {name} from the build it ran")
                 else
                     format_into(@&out, "aborted: {why.as_view()}; {name} runs on")
-            NotActivated(e) =>
+            Handoff(e) =>
                 let why: String = e.describe()
-                format_into(@&out, "the new build took the names and did not activate: ")
                 format_into(@&out, "{why.as_view()}; restarting {name} from the build it ran")
         out
 
@@ -1582,10 +1603,11 @@ fn live_swap(
 # (docs/SUPERVISOR.md 7.1): start the build as standby in a job of its own;
 # wait for its Ready within its health_ms and a Pong; hand each name it
 # serves over to it; Drain the old process and wait for Drained, at most
-# its drain_ms; Activate the new one; end the old job. Until a name moves a
-# failure ends the new job and the old process never noticed. A new build
-# that takes the names and will not activate is ended with the old one, and
-# the service restarts from what it ran. What was done, for the verdict.
+# its drain_ms; end the old job, drained or not; Activate the new one
+# (finish_overlap). Until a name moves a failure ends the new job and the
+# old process never noticed. After, a failure ends the new job too and the
+# service restarts from what it ran: at once when the old job has ended,
+# else once Retry has ended it. What was done, for the verdict.
 fn swap_overlap(
     sup: @&Supervisor, at: i64, running: Running, next: Build, now_ms: i64,
 ) -> Result<String, FailedSwap>
@@ -1616,16 +1638,18 @@ fn swap_overlap(
             if h.split_names()
                 service.step(Event.Retry(now_ms), now_ms)
             return Err(FailedSwap { error: SwapError.Handover(h), build: next })
-    let page_live: ControlShm = control_of(@running)
-    let drained: String = drain(@page_live, name, service.manifest().drain_ms)
-    let activate_us: i64 = ACTIVATE_LIMIT_MS * US_PER_MS
-    match page_next.request(ControlOp.Activate, 0, 0, 0, activate_us)
-        Ok(_) => pass
+    var steps = OverlapHandoff {
+        old: running, page_next: page_next, name: name, drain_ms: service.manifest().drain_ms,
+    }
+    let drained: String = match finish_overlap(@&steps)
+        Ok(how) => how
         Err(e) =>
             retire(standby, name)
+            match @e
+                NotActivated(_) => service.running = None
+                OldNotEnded(_) => pass
             service.step(Event.Retry(now_ms), now_ms)
-            return Err(FailedSwap { error: SwapError.NotActivated(e), build: next })
-    retire(running, name)
+            return Err(FailedSwap { error: SwapError.Handoff(e), build: next })
     service.running = Some(standby)
     service.health = health_ready(now_ms)
     service.install(next, now_ms)
@@ -1633,6 +1657,29 @@ fn swap_overlap(
     format_into(@&done, "pid {new_pid} has the names, pid {old_pid} {drained.as_view()} and ended")
     print("[svcd] swapped {name} pid {old_pid} for pid {new_pid} by overlap\n")
     Ok(done)
+
+# An overlap swap's two processes once the standby has the names: the old
+# `old`, still in the service's slot, and the new on `page_next`.
+struct OverlapHandoff
+    old: Running
+    page_next: ControlShm
+    name: StrView
+    drain_ms: i64
+
+impl Handoff for OverlapHandoff
+    fn drain_old(self: @&OverlapHandoff) -> String
+        let page: ControlShm = control_of(@self.old)
+        drain(@page, self.name, self.drain_ms)
+
+    fn end_old(self: @&OverlapHandoff) -> Result<(), Errno>
+        let pid: i32 = self.old.child.pid()
+        retire_checked(@self.old, self.name)?
+        print("[svcd] {self.name} pid {pid} ended\n")
+        Ok(())
+
+    fn activate_new(self: @&OverlapHandoff) -> Result<(), CopyError>
+        self.page_next.request(ControlOp.Activate, 0, 0, 0, ACTIVATE_LIMIT_MS * US_PER_MS)?
+        Ok(())
 
 # "[svcd] NAME pid P is homed on cpu K": where the kernel placed a marked
 # service or a swap's successor (/sys/proc/P/home), so a boot can check it
@@ -1736,7 +1783,7 @@ fn maybe_frozen(e: @SwapError) -> bool
         NotReady => false
         NotAdopted(_) => false
         Lost(_) => false
-        Unhealthy | Handover | NotActivated => false
+        Unhealthy | Handover | Handoff => false
 
 # The control page of a process started with one: `control = true` is why
 # live_swap was called, and start_service makes the successor's.

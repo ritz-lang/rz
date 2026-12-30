@@ -441,12 +441,15 @@ snapshot of the system dataset that `updated` wrote and verified (§10).
    From then on, new connections reach B. If the first name won't move,
    nothing has moved: svcd **aborts** as in step 4. If a later one won't,
    svcd ends B and starts the service afresh from A.
-6. **Drain, activate, end the old job.** svcd sends the old process
+6. **Drain, end the old job, activate.** svcd sends the old process
    `Drain`. It finishes in-flight requests, stops writing, and answers
-   `Drained`. svcd waits at most `drain_ms` for that, then sends B
-   `Activate` and kills the old job. Its clients' channels get
-   `EVENT_PEER_CLOSE` and they reconnect (§7.2). If B does not answer
-   `Activate`, svcd ends B and starts the service afresh from A.
+   `Drained`. svcd waits at most `drain_ms` for that, then ends the old
+   job, drained or not, and waits for its last process to exit. Its
+   clients' channels get `EVENT_PEER_CLOSE` and they reconnect (§7.2).
+   Only then does svcd send B `Activate`. If the old job won't end, B is
+   never activated: svcd ends B, ends the old job again and starts the
+   service afresh from A. If B does not answer `Activate`, svcd ends B and
+   starts the service afresh from A.
 7. **Watch.** For 30 s after the handover, a crash or a missed `Ping` of
    the new service is not restarted: it rolls back (§9.2).
 8. **Record.** svcd writes the result to `/run/svcd/state` before each
@@ -454,9 +457,12 @@ snapshot of the system dataset that `updated` wrote and verified (§10).
    who asked, and the outcome (aborted, swapped, rolled back).
 
 Between `Drained` and `Activate` (step 6) neither process writes: the old
-one has stopped, the new one hasn't started. Before that only the old one
-writes, because a standby must not. That is the only way two builds of a
-service share its state.
+one has ended, and the new one hasn't started. svcd enforces this rather than
+trusting the old process to drain, because B is activated only after the old
+job's end has returned. Before that only the old one writes, because a
+standby must not. That is the only way two builds of a service share their
+state, and it is what lets a service like authd treat its state as having a
+single writer.
 
 Built (S3, `harland/svc/src/svcd.ritz`, `svc_swap.ritz`): `svc swap <name>
 --binary <path> [--manifest <path>]` swaps by the manifest's `swap` key.
