@@ -1,0 +1,120 @@
+# What ltpbench's words and the environment ask of a run, and what one
+# window of /sys counters says about it.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import tracetools.forwards { Bucket, CpuMoved, KindCount, TimeRead }
+
+import bench.options { Options, Start, Suite, UsageError, options_of, window_counts }
+import bench.phase { Phase }
+
+[[test_helper]]
+fn parsed(words: [StrView], cpus: Option<StrView>) -> Options
+    match options_of(words, cpus)
+        Ok(o) => o
+        Err(_) =>
+            assert false, "the words are a run"
+            Options {
+                jobs: 0, cpus: 0, start: Start.Report, skipped: vec_new<Phase>(),
+                suite: Suite.Syscalls,
+            }
+
+[[test]]
+fn test_options_of_builds_every_phase_on_every_vcpu_by_default() -> i32
+    let words: [StrView] = ["ltpbench"]
+    let o: Options = parsed(words, None)
+    assert o.cpus == 4, "the most vCPUs a guest has"
+    assert o.jobs == 4, "a make job a vCPU"
+    match o.start
+        From(p) => assert p == Phase.Setup, "from the start"
+        Report => assert false, "a run"
+    assert o.skipped.len() == 0, "no phase skipped"
+    assert o.suite == Suite.Syscalls, "the whole syscalls set"
+    assert o.runs(Phase.MakeSerial), "make -j1 runs"
+    0
+
+[[test]]
+fn test_options_of_skips_the_phases_named() -> i32
+    let words: [StrView] = ["ltpbench", "--skip", "make-j1", "--skip", "clean"]
+    let o: Options = parsed(words, None)
+    assert not o.runs(Phase.MakeSerial) and not o.runs(Phase.Clean), "both skipped"
+    assert o.runs(Phase.MakeParallel) and o.runs(Phase.Run), "the rest run"
+    let bad: [StrView] = ["ltpbench", "--skip", "lunch"]
+    match options_of(bad, None)
+        Err(e) =>
+            match e
+                BadPhase(word) => assert word.eq("lunch"), "the word"
+                BadJobs | BadCpus | Unknown => assert false, "a phase"
+        Ok(_) => assert false, "no such phase"
+    0
+
+[[test]]
+fn test_options_of_quick_skips_the_serial_build_and_runs_a_few_tests() -> i32
+    let words: [StrView] = ["ltpbench", "--quick"]
+    let o: Options = parsed(words, None)
+    assert o.suite == Suite.Quick, "a few tests"
+    assert not o.runs(Phase.MakeSerial) and not o.runs(Phase.Clean), "no make -j1, no clean"
+    assert o.runs(Phase.Setup) and o.runs(Phase.Configure) and o.runs(Phase.Install), "the rest"
+    assert Suite.Quick.pattern().starts_with("^(abort|access|"), "kirk's --run-pattern"
+    assert Suite.Quick.pattern().ends_with("|write)[0-9]+$"), "a name is its call and a number"
+    assert Suite.Syscalls.pattern().is_empty(), "every test"
+    0
+
+[[test]]
+fn test_options_of_takes_jobs_cpus_and_a_first_phase() -> i32
+    let words: [StrView] = ["ltpbench", "-j", "6", "--from", "make-jN"]
+    let o: Options = parsed(words, Some("2"))
+    assert o.cpus == 2, "LX_CPUS"
+    assert o.jobs == 6, "-j"
+    match o.start
+        From(p) => assert p == Phase.MakeParallel, "--from"
+        Report => assert false, "a run"
+    let report: [StrView] = ["ltpbench", "--report"]
+    match parsed(report, None).start
+        Report => pass
+        From => assert false, "the tables of the last run"
+    0
+
+[[test]]
+fn test_options_of_names_what_it_refuses() -> i32
+    let no_count: [StrView] = ["ltpbench", "-j"]
+    let zero: [StrView] = ["ltpbench", "-j", "0"]
+    let phase: [StrView] = ["ltpbench", "--from", "build"]
+    let other: [StrView] = ["ltpbench", "--fast"]
+    for words in [no_count, zero, phase, other]
+        assert options_of(words, None).is_err(), "not a run"
+    match options_of(phase, None)
+        Err(e) =>
+            match e
+                BadPhase(word) => assert word.eq("build"), "the word"
+                BadJobs | BadCpus | Unknown => assert false, "a phase"
+        Ok(_) => assert false, "no such phase"
+    match options_of(no_count, Some("9"))
+        Err(e) =>
+            match e
+                BadCpus(word) => assert word.eq("9"), "LX_CPUS is read first"
+                BadJobs | BadPhase | Unknown => assert false, "the vCPUs"
+        Ok(_) => assert false, "more vCPUs than a guest has"
+    0
+
+fn moved(cpu: i64, busy_ns: i64, idle_ns: i64, forwards: i64) -> CpuMoved
+    CpuMoved {
+        cpu: cpu, busy_ns: busy_ns, idle_ns: idle_ns, steal_ns: 0, forwards: forwards,
+        buckets: vec_new<Bucket>(), kinds: vec_new<KindCount>(), time: TimeRead.empty()
+    }
+
+[[test]]
+fn test_window_counts_sums_forwards_and_reads_cpu0s_own_busy_share() -> i32
+    var cpus: Vec<CpuMoved> = vec_new()
+    cpus.push(moved(1, 900, 100, 40))
+    cpus.push(moved(0, 250, 750, 0))
+    cpus.push(moved(2, 500, 500, 60))
+    let counts = window_counts(@cpus)
+    assert counts.forwards == 100, "every CPU's forwards"
+    assert counts.cpu0_busy_tenths == 250, "CPU 0 busy a quarter of its time"
+    let none: Vec<CpuMoved> = vec_new()
+    let empty = window_counts(@none)
+    assert empty.forwards == 0 and empty.cpu0_busy_tenths == 0, "no CPUs read"
+    0
