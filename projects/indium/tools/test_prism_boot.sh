@@ -18,7 +18,9 @@
 # split session (`-- mode=prism-v2`). The session starts one interactive
 # /bin/rzsh on a pseudo-terminal:
 # each key is forwarded as it arrives, so the shell echoes it before Enter,
-# `clear` clears the screen, and a full-screen program (buddhafinger) draws
+# `clear` clears the screen, a command three rows long typed on the bottom
+# row shows every letter, and again after an X inserted in its first row,
+# and a full-screen program (buddhafinger) draws
 # into the session.
 #
 # QEMU runs the translating machine of `make prism` (q35, an
@@ -700,6 +702,10 @@ for word in "${ON_VOLUME[@]}"; do
     qemu_steven+=("$word")
 done
 
+# The session boot types a command three rows long, a key every 0.1 s
+# (fbcon_screen KEY_GAP_S): about 40 s of keys at 1600x900.
+LONG_LINE_S=60
+
 # The build boot: the dev box's image with steven as a package of its own.
 BUILD_ESP="$WORK/build-esp"
 on_volume "$BUILD_ESP" "${qemu_machine[@]}"
@@ -740,6 +746,10 @@ boot() {
         machine=("${qemu_panda[@]}")
     fi
     local timeout="$TIMEOUT"
+    if [ "$scenario" = "session" ]; then
+        vk=(--long-line)
+        timeout=$((TIMEOUT + LONG_LINE_S))
+    fi
     # Two Stevens start and the desktop rests before the pools are read.
     [ "$scenario" = "pools" ] && timeout=$((TIMEOUT + POOLS_SESSION_S))
     local display=(-display none)
@@ -1144,7 +1154,7 @@ boot_times() {
 # tools, the WM chords and the logout, all read off the screen.
 stage_session() {
     local rc=0 out marker
-    out="$(boot no-serial none)" || rc=1
+    out="$(boot no-serial none session)" || rc=1
     printf '%s\n' "$out"
     if [ "$rc" -eq 0 ]; then
         for marker in "TILE one terminal tile inside the margin" \
@@ -1152,6 +1162,8 @@ stage_session() {
                       'TOOL echo $HOME $USER $LOGNAME $SHELL' "TOOL ssh-keygen -l" \
                       "TOOL /bin/deckard --help" "TOOL /bin/grab --help" "TOOL /bin/ssh-keygen -h" \
                       "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
+                      "LONG LINE every letter on the rows it wraps to" \
+                      "LONG LINE an insert in its first row redraws every row" "LONG LINE echoed" \
                       "${CHORD_MARKERS[@]}" \
                       "KEYLAG login" "KEYLAG relogin" \
                       "DENIED" "DESKTOP empty with the clock, no terminal" \
