@@ -24,16 +24,19 @@
 # line with the session.
 #
 # authd's successor takes up the sessions it is handed (lib/run_state.ritz)
-# by reopening each job under `users` (Job.open_child). It is not their
-# processes' parent, so it watches the job instead: a session it adopted
-# has ended once its job holds no process.
+# by reopening each job under `users` (Job.open_child), and the jobs it has
+# no record of the same way, from the ids /sys/job lists (listed_jobs). It
+# is not their processes' parent, so it watches the job instead: a job it
+# adopted is over once it holds no process (session_over), and is ended
+# then, never before, so its home key is wiped and nothing of the session
+# is killed. A job it cannot read is kept: a doubt kills nothing.
 
 import ritzlib.cap { CapHandle, ChannelPair, channel_create, CAP_RIGHT_GRANT, CAP_RIGHT_RECV }
 import ritzlib.cap { CAP_RIGHT_INHERIT, CAP_RIGHT_READ, CAP_RIGHT_SEND, CAP_RIGHT_WRITE }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd }
-import ritzlib.fs { mkdir_all }
+import ritzlib.fs { list_dir, mkdir_all }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.ipc { Message, send }
 import ritzlib.job {
@@ -58,6 +61,8 @@ import lib.view { HOME_MOUNT, Scratch, ViewError, revoke_all, session_view }
 
 # The program every session runs.
 pub const SESSION_PROGRAM: StrView = "/bin/session"
+# Every job, a directory each named by its id (harland/docs/SYS.md).
+const JOBS_DIR: StrView = "/sys/job"
 # What a session does with its own job: start and end processes in it, grant
 # into them, list them, and narrow a copy for each app it starts. It makes
 # no child jobs.
@@ -145,15 +150,43 @@ struct Running
     held: Vec<CapHandle>
 
 impl Running
-    # Whether the session is over: its process has exited, or, for one
-    # adopted, its job holds no process or has ended.
+    # Whether the session is over (session_over).
     fn has_ended(self: @&Running) -> bool
-        match @&self.child
+        let origin: Origin = match @&self.child
             Some(child) =>
                 match child.try_wait()
-                    Ok(status) => status.is_some()
-                    Err(_) => true
-            None => job_is_empty(@self.job)
+                    Ok(status) => Origin.Started(status.is_some())
+                    Err(_) => Origin.Started(true)
+            None => Origin.Adopted
+        session_over(origin, look_at(@self.job))
+
+# Where a watched job came from.
+pub enum Origin
+    Started(bool)               # this host spawned its session: true once that process exited
+    Adopted                     # reopened: a predecessor's session, or a job nobody recorded
+
+# What a look at a watched job found.
+pub enum JobLook
+    Procs(i64)                  # how many processes it holds
+    Gone                        # it has ended
+    Unread(Errno)               # the kernel did not say
+
+# Whether a watched job is over, to be ended now. A started session is
+# over when its process exits, whatever it left running, which is logout.
+# An adopted job is over once it holds no process or has ended: one still
+# running, or one that cannot be read, is kept.
+pub fn session_over(origin: Origin, look: JobLook) -> bool
+    let gone: bool = match look
+        Procs(_) => false
+        Gone => true
+        Unread(_) => false
+    match origin
+        Started(exited) => exited or gone
+        Adopted =>
+            match look
+                Procs(n) => n == 0
+                Gone => true
+                Unread(_) => false
 
 # The service's machine: the clock, entropy and the `users` job, the
 # capabilities sessions are made from, the seat, and the running sessions.
@@ -366,15 +399,28 @@ fn own_copy(source: @CapHandle) -> Result<CapHandle, Errno>
         None => return Err(Errno.BadF)
     source.narrow(rights)
 
-# Whether `job` holds no process, or has ended.
-fn job_is_empty(job: @Job) -> bool
+# What `job` holds. One pid is enough to tell an empty job from the rest.
+fn look_at(job: @Job) -> JobLook
     var pids: [1]u64 = [0]
     match job.pids(@pids)
-        Ok(n) => n == 0
+        Ok(n) => JobLook.Procs(n)
         Err(e) =>
             match e
-                Srch => true
-                _ => false
+                Srch => JobLook.Gone
+                _ => JobLook.Unread(e)
+
+# The ids /sys/job lists, in its order. A name that is not a job id is
+# skipped: the kernel names each directory by one, counted up from 1.
+fn listed_job_ids() -> Result<Vec<JobId>, Errno>
+    let names: Vec<String> = list_dir(JOBS_DIR)?
+    var jobs: Vec<JobId> = vec_new<JobId>()
+    for i in 0..names.len()
+        match names[i].as_view().parse_i64()
+            Some(id) =>
+                if id > 0
+                    jobs.push(JobId { value: id as u64 })
+            None => pass
+    Ok(jobs)
 
 # Close each of authd's copies in `handles`, leaving the copies seeded from
 # them with their holders.
@@ -415,12 +461,19 @@ impl Host for SessionHost
                 let _ = job.handle().revoke()
                 Err(e)
 
-    # Reopen `job` under `users` and watch it as this host's own. False for
-    # a job that has ended or was never made under `users`.
+    # Reopen `job` under `users` and watch it as this host's own: true for
+    # one already watched. False for a job that has ended, a group, or one
+    # not made directly under `users`: JobOpen refuses each.
     fn adopt_session(self: @&SessionHost, job: JobId) -> bool
+        for i in 0..self.sessions.len()
+            if self.sessions[i].id.eq(job)
+                return true
         match self.users.open_child(job.value)
             Ok(handle) =>
                 let none: Vec<CapHandle> = vec_new<CapHandle>()
                 self.sessions.push(Running { id: job, job: handle, child: None, held: none })
                 true
             Err(_) => false
+
+    fn listed_jobs(self: @&SessionHost) -> Result<Vec<JobId>, Errno>
+        listed_job_ids()

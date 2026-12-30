@@ -24,6 +24,12 @@
 # sessions, the throttle and the request ids it has applied, it hands on as
 # a RunState (lib/run_state.ritz): run_state gives it, and the successor's
 # resume takes it up, dropping each session whose job has ended meanwhile.
+# Kept or lost (resume_lost), the successor then sweeps the jobs under
+# `users` (Host.listed_jobs): each it has no session for, it watches, never
+# answers for and never kills; the Host ends it once it is empty, so its
+# home key goes at logout. Both run once, at activation, before the first
+# request: no other authd is alive then, and this one is starting no
+# session, so a job is never swept between its making and its spawn.
 #
 # A login at a seat (seat_login) also needs the account's personal phrase,
 # which the seat's trusted prompt shows (projects/prism/docs/ELEVATION.md
@@ -88,6 +94,16 @@ pub trait Host
     # ended and is now this host's to watch and end. A host that cannot
     # tell answers false: a session it cannot vouch for unlocks nothing.
     fn adopt_session(self: @&Self, job: JobId) -> bool
+    # Every job the kernel lists, live or ending, under `users` or not:
+    # adopt_session is what tells a child of `users` from the rest.
+    fn listed_jobs(self: @&Self) -> Result<Vec<JobId>, Errno>
+
+# What a resume took up.
+pub struct Resumed
+    sessions: i64               # sessions answered for, as before the swap
+    dropped: i64                # sessions handed on and not answered for
+    strays: i64                 # jobs under `users` with no session, watched until empty
+    unlisted: Option<Errno>     # the jobs did not list: none was swept
 
 # A name and the password that is to open it. Both view the caller's text.
 pub struct Credentials
@@ -286,8 +302,9 @@ impl<H: Host> Authd<H>
 
     # Go on from `state`, its predecessor's run_state, in place of what this
     # service knew. Each session is adopted from the Host; one whose job has
-    # ended, or whose account is gone, is dropped: how many were.
-    pub fn resume(self: @&Authd<H>, state: RunState) -> i64
+    # ended, or whose account is gone, is not answered for. Then the sweep.
+    pub fn resume(self: @&Authd<H>, state: RunState) -> Resumed
+        var sessions: i64 = 0
         var dropped: i64 = 0
         self.sessions.clear()
         for i in 0..state.sessions.len()
@@ -295,22 +312,46 @@ impl<H: Host> Authd<H>
             let job = JobId { value: s.job }
             if self.store.by_id(s.account).is_some() and self.host.adopt_session(job)
                 self.sessions.push(Session { job: job, account: s.account })
+                sessions += 1
             else
                 dropped += 1
         self.throttle = Throttle.from_records(state.failures, state.wary_until_ms)
         self.applied = state.applied
-        dropped
+        self.sweep(sessions, dropped)
 
     # Go on when the predecessor's state was kept but does not read: the
     # safe side of each part of it. No session is known, so none is
-    # answered for; the throttle is wary for a failure window, since any
-    # name may have been one failure from a lockout; and no request id is
-    # known applied, so a re-sent change is tried again and refused on its
-    # own terms (a name taken, an old password that no longer matches).
-    pub fn resume_lost(self: @&Authd<H>)
+    # answered for, and the sweep watches every job its predecessor made;
+    # the throttle is wary for a failure window, since any name may have
+    # been one failure from a lockout; and no request id is known applied,
+    # so a re-sent change is tried again and refused on its own terms (a
+    # name taken, an old password that no longer matches).
+    pub fn resume_lost(self: @&Authd<H>) -> Resumed
         self.sessions.clear()
         self.throttle = Throttle.wary(self.host.now_ms() + FAILURE_WINDOW_MS)
         self.applied = applied_ids_new()
+        self.sweep(0, 0)
+
+    # Watch each job the Host lists that no session names and the Host can
+    # take up as a child of `users`.
+    fn sweep(self: @&Authd<H>, sessions: i64, dropped: i64) -> Resumed
+        var resumed = Resumed { sessions: sessions, dropped: dropped, strays: 0, unlisted: None }
+        let listed: Vec<JobId> = match self.host.listed_jobs()
+            Ok(jobs) => jobs
+            Err(e) =>
+                resumed.unlisted = Some(e)
+                return resumed
+        for i in 0..listed.len()
+            let job: JobId = listed[i]
+            if not self.has_session(job) and self.host.adopt_session(job)
+                resumed.strays += 1
+        resumed
+
+    fn has_session(self: @Authd<H>, job: JobId) -> bool
+        for i in 0..self.sessions.len()
+            if self.sessions[i].job.eq(job)
+                return true
+        false
 
     # Whether the change request `id` asked for has been made; never for 0,
     # which is no id. A client re-sends a request whose answer it lost
