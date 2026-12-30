@@ -1468,24 +1468,28 @@ def _waits_for_the_numbered_lines_then_reads_scrollback():
 
 
 def _reads_a_long_line_wrapped_at_the_bottom():
-    """A command typed at the bottom row fills whole rows from the prompt
-    down; one with a letter lost at a wrap, or on two rows, is not shown."""
+    """The command reaches just into its third row; typed at the bottom row
+    it fills whole rows from the prompt down, and one with a letter lost at
+    a wrap, or on fewer rows, is not shown."""
     ps = _prism_session()
-    typed = "~> " + ps.LONG_COMMAND
     width = 160
+    letters = ps.long_letters(width, len("~> "))
+    typed = "~> echo " + letters
+    assert len(typed) == 2 * width + ps.LONG_INTO_ROW
     rows = [typed[i:i + width] for i in range(0, len(typed), width)]
     above = [f"line {n}" for n in range(190, 201)]
-    assert len(rows) >= 3
-    assert ps.long_line_shown(above + rows)
+    assert len(rows) == ps.LONG_ROWS
+    assert ps.long_line_shown(above + rows, letters)
     lost = rows[:]
     lost[0] = lost[0][:-1]
-    assert not ps.long_line_shown(above + lost), "a letter lost at the wrap"
-    assert not ps.long_line_shown(["~> echo abc"]), "one row"
-    letters = ps.LONG_LETTERS
+    assert not ps.long_line_shown(above + lost, letters), "a letter lost at the wrap"
+    assert not ps.long_line_shown(["~> echo abc"], "abc"), "one row"
     out = [letters[i:i + width] for i in range(0, len(letters), width)]
-    assert ps.long_output_shown(above + rows + out + ["~>"])
-    assert not ps.long_output_shown(above + rows + out[:-1] + ["~>"]), "a row short"
-    assert not ps.long_output_shown(above + rows + out), "no prompt after it yet"
+    assert ps.long_output_shown(above + rows + out + ["~>"], letters)
+    assert not ps.long_output_shown(above + rows + out[:-1] + ["~>"], letters), "a row short"
+    assert not ps.long_output_shown(above + rows + out, letters), "no prompt after it yet"
+    keys = ps.long_keys("ab")
+    assert keys == "e c h o spc a b", keys
 
 
 def _tells_a_client_frame_from_the_session_terminal():

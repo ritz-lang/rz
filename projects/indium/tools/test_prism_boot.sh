@@ -701,6 +701,10 @@ for word in "${ON_VOLUME[@]}"; do
     qemu_steven+=("$word")
 done
 
+# The session boot types a command three rows long, a key every 0.1 s
+# (fbcon_screen KEY_GAP_S): about 40 s of keys at 1600x900.
+LONG_LINE_S=60
+
 # The build boot: the dev box's image with steven as a package of its own.
 BUILD_ESP="$WORK/build-esp"
 on_volume "$BUILD_ESP" "${qemu_machine[@]}"
@@ -741,6 +745,10 @@ boot() {
         machine=("${qemu_panda[@]}")
     fi
     local timeout="$TIMEOUT"
+    if [ "$scenario" = "session" ]; then
+        vk=(--long-line)
+        timeout=$((TIMEOUT + LONG_LINE_S))
+    fi
     # Two Stevens start and the desktop rests before the pools are read.
     [ "$scenario" = "pools" ] && timeout=$((TIMEOUT + POOLS_SESSION_S))
     local display=(-display none)
@@ -1145,7 +1153,7 @@ boot_times() {
 # tools, the WM chords and the logout, all read off the screen.
 stage_session() {
     local rc=0 out marker
-    out="$(boot no-serial none)" || rc=1
+    out="$(boot no-serial none session)" || rc=1
     printf '%s\n' "$out"
     if [ "$rc" -eq 0 ]; then
         for marker in "TILE one terminal tile inside the margin" \

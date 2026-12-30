@@ -1026,13 +1026,26 @@ def typed_lf_line(text: str) -> str:
 # SESSION_KEPT_S; Alt+Shift+Q then logs out, and the login comes back in the
 # same process.
 LAST_EXIT = typed_line("exit")
-# A command three rows long or more on the bottom row, where the numbered
-# lines left the prompt: rzsh wraps it as the terminal does, so the rows
-# from the prompt down show every letter, and so does echo's output.
-LONG_LETTERS = "".join(chr(ord("a") + i % 26) for i in range(450))
-LONG_COMMAND = "echo " + LONG_LETTERS
-LONG_KEYS = typed_line(LONG_COMMAND).removesuffix(" ret")
+# `--long-line`: a command typed on the bottom row, where the numbered lines
+# left the prompt, that reaches LONG_INTO_ROW cells into its third row:
+# rzsh wraps it as the terminal does, so the rows from the prompt down show
+# every letter, and so does echo's output. Each letter is a key, so it is
+# no longer than that.
+LONG_ROWS = 3
+LONG_INTO_ROW = 10
 LONG_RUN = "ret"
+
+
+def long_letters(cols: int, prompt_cells: int) -> str:
+    """The letters `echo` takes so that a prompt `prompt_cells` wide and the
+    command reach LONG_INTO_ROW cells into row LONG_ROWS of `cols`."""
+    count = (LONG_ROWS - 1) * cols + LONG_INTO_ROW - prompt_cells - len("echo ")
+    return "".join(chr(ord("a") + i % 26) for i in range(max(count, 1)))
+
+
+def long_keys(letters: str) -> str:
+    """The keys that type `echo letters`, Enter left out."""
+    return typed_line("echo " + letters).removesuffix(" ret")
 SESSION_KEPT_S = 2.0
 ALT_SHIFT_Q = "alt-shift-q"
 
@@ -2544,28 +2557,31 @@ def typed_rows(lines: list[str]) -> list[str] | None:
     return None if not starts else shown[starts[-1]:]
 
 
-def long_line_shown(lines: list[str]) -> bool:
-    """Whether the bottom rows show LONG_COMMAND typed at a prompt, wrapped
-    over three rows or more, every row but the last full."""
+def long_line_shown(lines: list[str], letters: str) -> bool:
+    """Whether the bottom rows show `echo letters` typed at a prompt, wrapped
+    over LONG_ROWS rows or more, every row but the last full."""
     rows = typed_rows(lines)
-    if rows is None or len(rows) < 3:
+    if rows is None or len(rows) < LONG_ROWS:
         return False
     if any(len(row) != len(rows[0]) for row in rows[:-1]):
         return False
-    return prompt_command("".join(rows)) == LONG_COMMAND
+    return prompt_command("".join(rows)) == "echo " + letters
 
 
-def long_output_shown(lines: list[str]) -> bool:
-    """Whether echo's LONG_LETTERS fill the rows above a fresh prompt."""
+def long_output_shown(lines: list[str], letters: str) -> bool:
+    """Whether echo's `letters` fill the rows between the wrapped command
+    and a fresh prompt."""
     shown = [line for line in lines if line]
     if not shown or not is_prompt(shown[-1]):
         return False
-    text = ""
-    for row in reversed(shown[:-1]):
-        if starts_with_prompt(row):
-            break
-        text = row + text
-    return text == LONG_LETTERS
+    starts = [i for i, line in enumerate(shown[:-1]) if starts_with_prompt(line)]
+    if not starts:
+        return False
+    rows = shown[starts[-1]:-1]
+    typed = ""
+    while rows and prompt_command(typed) != "echo " + letters:
+        typed += rows.pop(0)
+    return prompt_command(typed) == "echo " + letters and "".join(rows) == letters
 
 
 def lines_end_at_prompt(lines: list[str]) -> bool:
@@ -4104,6 +4120,7 @@ def watch(args: argparse.Namespace) -> int:
     splash_keys_sent = False
     progress_saved = False
     lowest_live = 0
+    long_text = ""
     nested_at = 0.0
     # Which of SHELL_RUNS the shell is running.
     tool_index = 0
@@ -6624,13 +6641,20 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "logout-prompt":
-                if ends_at_bare_prompt(lines):
-                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LONG_KEYS))
+                if ends_at_bare_prompt(lines) and args.long_line:
+                    prompt = [line for line in lines if line][-1]
+                    cols = grid_size(width, height, face[0], face[1])[0]
+                    long_text = long_letters(cols, prompt_width(prompt) or 0)
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(long_keys(long_text)))
                     phase = "long-typed"
+                elif ends_at_bare_prompt(lines):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LAST_EXIT))
+                    empty_since = 0.0
+                    phase = "last-exit"
                 time.sleep(0.1)
                 continue
             if phase == "long-typed":
-                if long_line_shown(lines):
+                if long_line_shown(lines, long_text):
                     save(shots, "long-line", shot, text)
                     print("LONG LINE every letter on the rows it wraps to")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LONG_RUN))
@@ -6638,7 +6662,7 @@ def watch(args: argparse.Namespace) -> int:
                 time.sleep(0.1)
                 continue
             if phase == "long-run":
-                if long_output_shown(lines):
+                if long_output_shown(lines, long_text):
                     save(shots, "long-output", shot, text)
                     print("LONG LINE echoed")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LAST_EXIT))
@@ -6769,6 +6793,12 @@ def main(argv: list[str]) -> int:
              "table with every command readable at the COMMAND column across "
              "refreshes, /test/spin started first shows CPU above 0%%, and q "
              "returns to the prompt",
+    )
+    w.add_argument(
+        "--long-line",
+        action="store_true",
+        help="after the scrollback, a command three rows long typed on the "
+             "bottom row shows every letter, and so does its output",
     )
     w.add_argument(
         "--idle",
