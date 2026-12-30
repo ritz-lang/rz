@@ -119,3 +119,40 @@ def test_a_quiet_run_beats_the_cache(tmp_path):
     cached(cache, 20_000, 21_000, 22_000)
     ticks, note = host_speed.floor(cache, 17_000, NOW)
     assert ticks == 17_000 and "from this run" in note, note
+
+
+def sources(tmp_path: Path, *texts: str) -> list[Path]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for i, text in enumerate(texts):
+        p = tmp_path / f"workload{i}.ritz"
+        p.write_text(text)
+        paths.append(p)
+    return paths
+
+
+@pytest.mark.unit
+def test_a_rebuilt_cpuperf_keeps_the_hosts_cache(tmp_path, monkeypatch):
+    # Every compiler change rebuilds cpuperf; a cache started again by each
+    # rebuild holds only the loaded runs since, and its floor is a loaded
+    # host's.
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    workload = sources(tmp_path, "fn workload()\n", "fn main()\n")
+    assert host_speed.cache_file(workload) == host_speed.cache_file(list(workload))
+    key = host_speed.cache_file(workload)
+    assert key.parent == tmp_path / "cache" / "rz", key
+
+
+@pytest.mark.unit
+def test_a_changed_workload_starts_a_new_cache(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    before = host_speed.cache_file(sources(tmp_path / "a", "fn workload()\n"))
+    after = host_speed.cache_file(sources(tmp_path / "b", "fn workload() # 2x\n"))
+    assert before != after
+
+
+@pytest.mark.unit
+def test_the_workload_is_ritzlib_speed_and_cpuperf(tmp_path):
+    names = {p.name for p in host_speed.WORKLOAD}
+    assert names == {"speed.ritz", "main.ritz"}, names
+    assert all(p.is_file() for p in host_speed.WORKLOAD), host_speed.WORKLOAD

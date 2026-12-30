@@ -8,12 +8,20 @@ beside it on a quiet host. Each CPU's reading goes to stderr.
 
 A loaded host reads slow too, so this run's median alone cannot say how
 fast the host is at its best. Each run's median is kept in a per-machine
-cache (keyed by the CPU model and cpuperf's bytes), and the floor is the
+cache (keyed by the CPU model and the workload's source, WORKLOAD), and the
+floor is the
 lower of this run's and the cache's quiet reading: the AGREE-th fastest
 median of the last KEEP runs within MAX_AGE_S. A reading enters the floor
 only when AGREE runs were at least that fast, so one freak reading does not
 move it, and the cache forgets a host that changed within MAX_AGE_S. A
 floor too fast leaves swaps unjudged (INCONCLUSIVE), never passed.
+
+The key is the source, not cpuperf's bytes: every compiler change rebuilds
+cpuperf, and a cache started again with each build would hold only the
+runs since, on a busy host all loaded, so its floor would be a loaded
+host's and a loaded boot would be judged against it. A compiler that makes
+the workload slower leaves the floor too fast, the safe side; one that
+makes it faster is beaten by this run.
 
 Prints `FLOOR<TAB>NOTE`, the note saying where the floor came from and what
 this run read. A missing, corrupt or unwritable cache falls back to this
@@ -34,6 +42,12 @@ from pathlib import Path
 AGREE = 3  # runs that must read at least as fast as the floor
 KEEP = 20  # the most recent runs kept
 MAX_AGE_S = 30 * 24 * 3600  # a run older than this is forgotten
+ROOT = Path(__file__).resolve().parents[3]
+# The sources whose instructions cpuperf times.
+WORKLOAD = [
+    ROOT / "projects" / "ritz" / "ritzlib" / "speed.ritz",
+    ROOT / "projects" / "rperf" / "cpu" / "main.ritz",
+]
 
 
 def reading_on(cpuperf: str, cpu: int) -> int:
@@ -64,11 +78,12 @@ def cpu_model() -> str:
     return platform.processor() or "unknown"
 
 
-def cache_file(cpuperf: str) -> Path:
-    """The cache for this CPU model and this cpuperf build."""
-    key = hashlib.sha256(cpu_model().encode() + Path(cpuperf).read_bytes()).hexdigest()[
-        :16
-    ]
+def cache_file(workload: list[Path]) -> Path:
+    """The cache for this CPU model and this workload's source."""
+    digest = hashlib.sha256(cpu_model().encode())
+    for source in workload:
+        digest.update(source.read_bytes())
+    key = digest.hexdigest()[:16]
     base = os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache")
     return Path(base) / "rz" / f"host_speed-{key}.json"
 
@@ -142,7 +157,7 @@ def main(cpuperf: str) -> int:
     pairs = " ".join(f"{cpu}:{ticks}" for cpu, ticks in zip(cpus, readings))
     print(f"host cpu ticks {pairs}", file=sys.stderr)
     try:
-        path = cache_file(cpuperf)
+        path = cache_file(WORKLOAD)
     except OSError as e:
         now_ticks = host_ticks(readings)
         print(

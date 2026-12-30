@@ -4,9 +4,11 @@
 # swapped live three times (docs/NETD_LIVE_SWAP.md sections 3, 4 and 9)
 # while two connections through it carry traffic:
 #
-#   - stream: the host sends STREAM_BYTES (3 GiB; 256 MiB on TCG) of a pattern
-#     (byte i is i mod 251) on 10.0.2.2:8091, and the guest checks every
-#     byte and the count;
+#   - stream: the host sends a pattern (byte i is i mod 251) on
+#     10.0.2.2:8091 until swap_check says its swaps are made, and 64 MiB more
+#     (swap_live_host.py), STREAM_BYTES at most, and the guest checks every
+#     byte and the count the host sent: the boot lasts as long as the swaps,
+#     whatever the host's throughput;
 #   - echo: the host's ticker on 10.0.2.2:8092 sends a line every 100 ms
 #     and times each line's echo: the longest wait is what a terminal
 #     session through netd would see;
@@ -60,7 +62,7 @@
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
 #   KEEP_WORK=DIR ...         keep the serial and fixture logs there
 #   COMPILER=ritz1 ...        which OS image (default ritz1)
-#   STREAM_BYTES=N            the stream's length (default 3 GiB; TCG: 256 MiB)
+#   STREAM_BYTES=N            the stream's cap (default 3 GiB; TCG: 256 MiB)
 #   FREEZE_MS=N               the live netd's freeze limit (default 5; TCG: 200)
 #   BOOT_TIMEOUT=N            seconds the boot may take (default 600; TCG: x4)
 #   GUEST_CPUS=N              the guest's CPUs (default 4; 1: see above)
@@ -114,8 +116,7 @@ fi
 if [ "$ACCEL" = "kvm" ]; then
     FREEZE_MS="${FREEZE_MS:-5}"
     BUDGET_US=20000
-    # Long enough on a quiet host (about 3.5 s a GiB) for the swaps, the
-    # repeats of unjudged ones and the second between each.
+    # The cap: a stream that reaches it ends before the swaps are made.
     STREAM_BYTES="${STREAM_BYTES:-3221225472}"
 else
     FREEZE_MS="${FREEZE_MS:-200}"
@@ -227,127 +228,9 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
-# The host's ends, through QEMU's user network (the guest's 10.0.2.2 is
-# the host's loopback): the stream on 8091 and the ticker on 8092. The
-# ticker runs until $WORK/stop exists, then reports.
-python3 - "$WORK" "$STREAM_BYTES" <<'PY' &
-import socket, sys, threading, time, os
-work, total = sys.argv[1], int(sys.argv[2])
-# Every time in the host's logs is seconds since this, so a wait and a
-# swap read on one clock.
-T0 = time.monotonic()
-def clock():
-    return time.monotonic() - T0
-def log(name, line):
-    with open(os.path.join(work, name), "a") as f:
-        f.write(line + "\n")
-def listener(port):
-    s = socket.socket()
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    s.bind(("127.0.0.1", port))
-    s.listen(2)
-    return s
-PERIOD = 251
-chunk = bytes(i % PERIOD for i in range(PERIOD * 4096))
-def stream(s):
-    conn, _ = s.accept()
-    log("stream.log", "accepted")
-    sent = 0
-    began = time.monotonic()
-    try:
-        while sent < total:
-            n = min(len(chunk), total - sent)
-            conn.sendall(chunk[:n])
-            sent += n
-            if sent % (64 << 20) < n:
-                log("stream.log", "%.3f s: %d bytes" % (time.monotonic() - began, sent))
-        conn.shutdown(socket.SHUT_WR)
-        conn.recv(1)
-        log("stream.log", "sent %d bytes" % sent)
-    except OSError as e:
-        log("stream.log", "error after %d bytes: %s" % (sent, e))
-    conn.close()
-def ticker(s):
-    conn, _ = s.accept()
-    log("ticker.log", "accepted")
-    sent_at = {}
-    waits = []
-    stop = threading.Event()
-    def reader():
-        buf = b""
-        while True:
-            try:
-                data = conn.recv(4096)
-            except OSError as e:
-                log("ticker.log", "read error: %s" % e)
-                return
-            if not data:
-                return
-            now = clock()
-            buf += data
-            while b"\n" in buf:
-                line, buf = buf.split(b"\n", 1)
-                n = int(line.split()[1])
-                waits.append((n, sent_at[n], now - sent_at[n]))
-    t = threading.Thread(target=reader, daemon=True)
-    t.start()
-    n = 0
-    try:
-        while not os.path.exists(os.path.join(work, "stop")):
-            sent_at[n] = clock()
-            conn.sendall(b"tick %06d\n" % n)
-            n += 1
-            time.sleep(0.1)
-    except OSError as e:
-        log("ticker.log", "send error after %d ticks: %s" % (n, e))
-    time.sleep(1)
-    conn.shutdown(socket.SHUT_WR)
-    t.join(5)
-    conn.close()
-    # Every wait, from when its tick was sent, for blackout_judge.py --echo.
-    with open(os.path.join(work, "echo.log"), "w") as f:
-        for tick, began, w in waits:
-            f.write("tick %d sent at %.3f s waited %d ms\n" % (tick, began, int(w * 1000)))
-    worst = max(waits, key=lambda x: x[2], default=(0, 0.0, 0.0))
-    log("ticker.log", "ticks %d echoed %d longest %d ms from %.3f s"
-        % (n, len(waits), int(worst[2] * 1000), worst[1]))
-# The guest's svcd and swap_check lines as the host saw them arrive, on
-# the ticker's clock: QEMU writes the serial file as the guest writes the
-# UART, and a read every 10 ms places a line within that.
-def serial_clock(path, until):
-    seen = b""
-    pos = 0
-    with open(os.path.join(work, "serial.clock.log"), "a") as out:
-        while not until.is_set():
-            try:
-                with open(path, "rb") as f:
-                    f.seek(pos)
-                    data = f.read()
-            except FileNotFoundError:
-                data = b""
-            now = clock()
-            pos += len(data)
-            seen += data
-            while b"\n" in seen:
-                line, seen = seen.split(b"\n", 1)
-                line = line.rstrip(b"\r")
-                if line.startswith((b"[svcd]", b"[swap_check]")):
-                    out.write("%.3f %s\n" % (now, line.decode("utf-8", "replace")))
-                    out.flush()
-            time.sleep(0.01)
-try:
-    st, tk = listener(8091), listener(8092)
-except OSError as e:
-    log("stream.log", "bind failed: %s" % e)
-    sys.exit(1)
-log("stream.log", "listening")
-a = threading.Thread(target=stream, args=(st,))
-b = threading.Thread(target=ticker, args=(tk,))
-done = threading.Event()
-c = threading.Thread(target=serial_clock, args=(os.path.join(work, "serial.log"), done), daemon=True)
-a.start(); b.start(); c.start(); a.join(); b.join()
-done.set(); c.join(1)
-PY
+# The host's ends (swap_live_host.py): the stream on 8091, until the swaps
+# are made, and the ticker on 8092, until $WORK/stop exists.
+python3 "$SCRIPT_DIR/swap_live_host.py" "$WORK" "$STREAM_BYTES" &
 FIXTURE_PID=$!
 for _ in $(seq 1 25); do
     grep -q listening "$WORK/stream.log" 2>/dev/null && break
@@ -359,7 +242,7 @@ grep -q listening "$WORK/stream.log" 2>/dev/null || { echo "FAIL: the host fixtu
 [ -n "$BUDGET_US" ] && host_speed_read
 SERIAL="$WORK/serial.log"
 : >"$SERIAL"
-echo "=== Boot: mode=services, $SWAPS live swaps of netd under a ${STREAM_BYTES}-byte stream, freeze limit ${FREEZE_MS} ms, timeout ${TIMEOUT}s"
+echo "=== Boot: mode=services, $SWAPS live swaps of netd under a stream of at most ${STREAM_BYTES} bytes, freeze limit ${FREEZE_MS} ms, timeout ${TIMEOUT}s"
 qemu-system-x86_64 -audio none \
     -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
     -smp "$GUEST_CPUS" -m 2G \
@@ -509,9 +392,16 @@ if [ "$ACCEL" = "kvm" ]; then
     grep -aqE "^\[swap_check\] cpu 0 steal [1-9][0-9]* ns" "$LOG" || fail "the guest read no steal time under KVM"
 fi
 
-# The stream: every byte as sent, and the host saw no reset.
-has "[swap_check] stream: $STREAM_BYTES bytes, every byte as sent" || fail "the stream did not arrive whole"
-grep -q "^sent $STREAM_BYTES bytes" "$WORK/stream.log" 2>/dev/null || fail "the host's stream did not end cleanly: $(tail -n1 "$WORK/stream.log" 2>/dev/null)"
+# The stream: every byte the host sent, as sent, and the host saw no reset;
+# ended by the swaps, not by its cap.
+stream_bytes=$(grep -oE "^sent [0-9]+ bytes" "$WORK/stream.log" 2>/dev/null | grep -oE "[0-9]+")
+if [ -z "$stream_bytes" ]; then
+    fail "the host's stream did not end cleanly: $(tail -n1 "$WORK/stream.log" 2>/dev/null)"
+else
+    has "[swap_check] stream: $stream_bytes bytes, every byte as sent" || fail "the stream did not arrive whole: the host sent $stream_bytes bytes"
+fi
+grep -q "^the swaps are made at " "$WORK/stream.log" 2>/dev/null \
+    || fail "the stream reached its cap of $STREAM_BYTES bytes before swap_check's swaps were made"
 
 grep -aqE "^\[swap_check\] sysfs: [1-9][0-9]* reads answered" "$LOG" || fail "/sys/net did not answer through the swaps"
 grep -aE "^\[swap_check\] sysfs:" "$LOG" | sed 's/^/  /'
@@ -561,13 +451,13 @@ if [ "$GUEST_CPUS" -eq 1 ]; then
     blackout_said=""
     [ "$one_cpu_swap" = "made" ] && blackout_said=", blackout $worst_us us (not judged on one CPU)"
     echo "PASS: netd homed on cpu 0, the one CPU; the swap $one_cpu_swap$blackout_said ($ACCEL)"
-    echo "PASS: $STREAM_BYTES bytes streamed through the swap, every byte as sent, no reset"
+    echo "PASS: $stream_bytes bytes streamed through the swap, every byte as sent, no reset"
     echo "PASS: every tick echoed, the longest wait $longest ms (not judged: no blackout on one CPU)"
     exit 0
 fi
 echo "PASS: a build that requires a field the live state lacks was refused before Freeze, naming it"
 echo "PASS: netd swapped live to a build with a new field and back"
 echo "PASS: netd swapped live $swapped times, worst blackout $worst_us us (freeze limit $FREEZE_MS ms, $ACCEL$budget_said)"
-echo "PASS: $STREAM_BYTES bytes streamed through the swaps, every byte as sent, no reset"
+echo "PASS: $stream_bytes bytes streamed through the swaps, every byte as sent, no reset"
 echo "PASS: every tick echoed, the longest wait $longest ms (limit $limit_ms ms$echo_said)"
 exit 0

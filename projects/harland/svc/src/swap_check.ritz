@@ -1,11 +1,11 @@
 # swap_check: the services tools/test_netd_swap_live_boot.sh runs beside
 # netd under svcd, one role each, named by the manifest's first argument:
 #
-#   stream BYTES   read the host's stream (10.0.2.2:8091) to its end,
-#                  checking every byte against the pattern the host sends
-#                  (byte i is i mod 251), and name the count. It writes
-#                  STREAMING once the first MiB is in, and STREAM_DONE at
-#                  the end.
+#   stream CAP     read the host's stream (10.0.2.2:8091) to its end, CAP
+#                  bytes at most, checking every byte against the pattern
+#                  the host sends (byte i is i mod 251), and name the count
+#                  for the test to hold to the host's. It writes STREAMING
+#                  once the first MiB is in, and STREAM_DONE at the end.
 #   echo           send back each byte the host's ticker (10.0.2.2:8092)
 #                  sends, so the host can time the longest wait.
 #   sysfs          read /sys/net/version over and over until the stream
@@ -22,7 +22,8 @@
 #                  fewer than JUDGED_SWAPS of the swaps had their blackout
 #                  judged (svcd says `budget inconclusive` when a CPU ran
 #                  too slow), the last swap is made again, MAX_REPEATS
-#                  times at most, until the stream ends.
+#                  times at most, until the stream ends. Then it says
+#                  `swaps made`, which ends the host's stream.
 #
 # Each prints `[swap_check] ...` lines the test reads, and FAIL and why
 # when something goes wrong. A role that is done idles: svcd restarts a
@@ -50,6 +51,8 @@ const CONNECT_MS: i64 = 10000
 const NETD_LIMIT_MS: i64 = 60000
 const STREAMING: StrView = "/tmp/swap_check.streaming"
 const STREAM_DONE: StrView = "/tmp/swap_check.stream_done"
+# The swap role's line that ends the host's stream (tools/swap_live_host.py).
+const SWAPS_MADE: StrView = "[swap_check] swaps made: the stream may end"
 # The stream's pattern repeats every PERIOD bytes: a prime, so a dropped,
 # repeated or reordered run of any power-of-two length shows.
 const PERIOD: i64 = 251
@@ -79,7 +82,7 @@ const EXIT_USAGE: i32 = 2
 
 pub fn main(args: Span<StrView>) -> i32
     if args.len < 2
-        print("[swap_check] FAIL: usage: swap_check stream BYTES | echo | sysfs | swap MS STEP..\n")
+        print("[swap_check] FAIL: usage: swap_check stream CAP | echo | sysfs | swap MS STEP..\n")
         return EXIT_USAGE
     let passed: bool = match args[1]
         "stream" => stream(number_at(args, 2))
@@ -120,12 +123,12 @@ fn connected(role: StrView, port: u16) -> Option<BlockingTcp>
             print("[swap_check] FAIL: {role}: no connection to the host's port {port}\n")
             None
 
-# Read `total` bytes of the pattern to the stream's end.
-fn stream(total: i64) -> bool
+# Read the pattern to the stream's end, `cap` bytes at most.
+fn stream(cap: i64) -> bool
     var conn: BlockingTcp = match connected("stream", STREAM_PORT)
         Some(c) => c
         None => return false
-    print("[swap_check] stream: reading {total} bytes\n")
+    print("[swap_check] stream: reading at most {cap} bytes\n")
     var buf: [CHUNK]u8 = [0; CHUNK]
     let room: [u8] = @buf
     var at: i64 = 0
@@ -143,13 +146,13 @@ fn stream(total: i64) -> bool
                 print("[swap_check] FAIL: stream: byte {at + i} is not as sent\n")
                 return false
         at += n
+        if at > cap
+            print("[swap_check] FAIL: stream: {at} bytes, past the cap of {cap}\n")
+            return false
         if not announced and at >= STARTED_BYTES
             announced = true
             mark(STREAMING)
     mark(STREAM_DONE)
-    if at != total
-        print("[swap_check] FAIL: stream: {at} bytes, not {total}\n")
-        return false
     print("[swap_check] stream: {at} bytes, every byte as sent\n")
     true
 
@@ -264,6 +267,7 @@ fn swaps(freeze_ms: StrView, steps: [StrView]) -> bool
             Refused => pass
         print_steal("after", last)
         sleep_ms(BETWEEN_SWAPS_MS)
+    print("{SWAPS_MADE}\n")
     if not await_path(STREAM_DONE, END_WAITS)
         print("[swap_check] FAIL: swap: the stream did not end\n")
         return false
