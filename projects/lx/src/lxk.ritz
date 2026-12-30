@@ -52,8 +52,8 @@ import lib.ticketlock { TicketLock }
 import lib.sigqueue { sig_bit, Dispositions, Notice, SharedPending, SignalQueue, SIG_DFL, SIG_IGN }
 import lib.ptimer { Notify, TimerError, TimerEvent, TimerTable, parse_sigevent, PTIMER_CAP }
 import lib.sched {
-    Ask, Policy, RtBudget, RunQueues, RunState, SchedParam, SliceEnds, policy_from,
-    RESET_ON_FORK,
+    Ask, CpuLoads, Placer, Policy, RtBudget, RunQueues, RunState, SchedParam, SliceEnds,
+    allowed_on, policy_from, RESET_ON_FORK,
 }
 import lib.clocks { CpuClock, WallClock, clock_ticks, cpu_clock }
 import lib.sigframe {
@@ -282,7 +282,7 @@ import lib.rtnl {
     write_sockaddr_nl,
 }
 import lib.proc {
-    next_cpu, next_after, next_run, pick_wait, sig_fate, signal_exit_code, status_exited,
+    next_after, next_run, pick_wait, sig_fate, signal_exit_code, status_exited,
     status_signaled, status_stopped, child_signal, c_int, wait_target, ChildSignal, ChildState,
     HeldWait, NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, WaitTarget, WaitBy,
     STATUS_CONTINUED,
@@ -525,8 +525,9 @@ var g_task_cap: i64
 # The tables kept for every task, in the plan's scheduler rows (carve_rows):
 # g_run[i], g_fwait[i] and the scratch rows' entries are task slot i's.
 var g_run: [RunState]
-# The slots of g_run whose kind is Ready or Running, by rank and vCPU.
-var g_runq: RunQueues
+# The slots of g_run whose kind is Ready or Running, by rank and vCPU, in
+# the plan's pool, which boot zeroes: empty.
+var g_runq: *RunQueues
 # Each vCPU's slice end that its next choice has yet to honour.
 var g_slice_ends: SliceEnds
 
@@ -562,11 +563,12 @@ var g_wake_ids: [i64]
 var g_wait_rows: [WaitRow]
 var g_cpu: i64
 var g_cpu_count: i64
-var g_last_cpu: i64
+var g_placer: Placer
 var g_handed: bool
 # What lxk keeps for each vCPU.
 struct CpuState
     slice_armed: bool       # its own host slice timer is armed and has not fired
+    slice_for: SliceFor     # why, since it was armed
     fs_live: Option<u64>    # the FS base its MSR holds, once lxk has written it
     rt_budget: RtBudget     # the time realtime tasks have run on it this period
     out: OutCall            # its host call made with the kernel lock dropped (host_call_out)
@@ -574,7 +576,8 @@ struct CpuState
 impl CpuState
     fn fresh() -> CpuState
         CpuState {
-            slice_armed: false, fs_live: None, rt_budget: RtBudget.fresh(), out: OutCall.none(),
+            slice_armed: false, slice_for: SliceFor.Siblings, fs_live: None,
+            rt_budget: RtBudget.fresh(), out: OutCall.none(),
         }
 
 var g_cpus: [VCPU_MAX]CpuState
@@ -7777,6 +7780,7 @@ fn adopt(slot: i64)
     g_break = @g_tasks[vm].brk
     g_anon = @g_tasks[vm].anon
     g_cur = slot
+    g_runq.hold(slot, false)
     set_kind(slot, RunKind.Running)
     plant(slot)
 
@@ -7928,6 +7932,7 @@ fn schedule()
         # the realtime budget see the time it ran.
         if task_ok(g_cur)
             sample_cpu()
+        leave_if_disallowed()
         let throttled: bool = g_cpus[g_cpu].rt_budget.throttled(now_ns(CLOCK_MONOTONIC))
         let ask: Ask = Ask {
             cpu: g_cpu, top: g_task_top, current: g_cur, yielding: yield_once, throttled: throttled
@@ -7939,18 +7944,23 @@ fn schedule()
                 if stops_for_tracer(g_cur, call_state(g_cur))
                     continue
                 keep_current()
+                spread(false)
                 return
             NextRun.Other(n) =>
                 if stops_for_tracer(n, call_state(n))
                     continue
                 if n == g_cur
                     keep_current()
+                    spread(false)
                     return
                 snapshot()
                 park_current()
                 adopt(n)
+                spread(false)
                 return
             NextRun.Idle =>
+                if spread(true)
+                    continue
                 if task_ok(g_cur)
                     charge_cpu(g_cur)
                 post_net_park()
@@ -7963,6 +7973,63 @@ fn schedule()
                     return
                 else
                     idle_in_turn()
+
+# Move the Ready tasks waiting behind another task on a vCPU to idle vCPUs
+# their affinity allows, while the vCPUs run at once: a task Ready behind
+# one in a long call under the kernel lock would wait out the call. `here`:
+# this vCPU, idle, takes one too. True when one moved here. A task yet to
+# run where it was placed stays (place).
+fn spread(here: bool) -> bool
+    if not concurrent() or not any_idle(here)
+        return false
+    var came: bool = false
+    for from in 0..g_cpu_count
+        var after: i64 = -1
+        while g_runq.waits_behind(from)
+            let slot: i64 = match g_runq.movable_after(from, after)
+                Some(s) => s
+                None => break
+            after = slot
+            match idle_vcpu_for(slot, here)
+                Some(to) =>
+                    set_vcpu(slot, to)
+                    came = came or to == g_cpu
+                    if not any_idle(here)
+                        return came
+                None => pass
+    came
+
+# Whether a vCPU besides this one, or this one too when `here`, is idle.
+fn any_idle(here: bool) -> bool
+    for cpu in 0..g_cpu_count
+        if (here or cpu != g_cpu) and g_entered[cpu] and g_runq.idle(cpu)
+            return true
+    false
+
+# An idle vCPU task `slot`'s affinity allows: this one first when `here`,
+# then any other. None when there is none.
+fn idle_vcpu_for(slot: i64, here: bool) -> Option<i64>
+    let affinity: u64 = g_tasks[slot].affinity
+    if here and g_runq.idle(g_cpu) and allowed_on(affinity, g_cpu)
+        return Some(g_cpu)
+    for cpu in 0..g_cpu_count
+        if cpu != g_cpu and g_entered[cpu] and g_runq.idle(cpu) and allowed_on(affinity, cpu)
+            return Some(cpu)
+    None
+
+# The current task leaves a vCPU its affinity no longer allows, for the
+# allowed one with the fewest tasks: sched_setaffinity named it while it ran.
+fn leave_if_disallowed()
+    if not task_ok(g_cur) or g_run[g_cur].vcpu != g_cpu
+        return
+    let affinity: u64 = g_tasks[g_cur].affinity
+    if allowed_on(affinity, g_cpu)
+        return
+    match g_run[g_cur].kind
+        RunKind.Running | RunKind.Ready =>
+            set_vcpu(g_cur, new_task_vcpu(affinity))
+            set_kind(g_cur, RunKind.Ready)
+        RunKind.Free | RunKind.Waiting | RunKind.Zombie => pass
 
 # Idle with the other vCPU running too. Only a park shows the host a new
 # request, or starts a sibling. Otherwise this vCPU sleeps until a vCPU
@@ -9385,7 +9452,7 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     g_tasks[child].vm = child
     g_tasks[child].image = g_tasks[g_tasks[g_cur].vm].image
     hold_image(@g_tasks[child].image)
-    set_vcpu(child, process_vcpu(how))
+    place(child, process_vcpu(how))
     g_tasks[child].retry = false
     g_tasks[child].stopped = false
     g_tasks[child].unwaited = false
@@ -10969,13 +11036,13 @@ fn unplaced(image: @Image) -> i64
     ENOMEM
 
 # A vfork child that exec'd has tables of its own: when the vCPUs run at
-# once it goes to the next vCPU, as a copying fork does, and that vCPU
+# once it is placed as a copying fork's child is, and that vCPU
 # adopts it with the memory state kept here. A shell runs its commands
 # through vfork.
 fn move_on_exec()
     if not concurrent() or not task_ok(g_cur)
         return
-    set_vcpu(g_cur, next_process_vcpu())
+    place(g_cur, new_task_vcpu(g_tasks[g_cur].affinity))
     set_kind(g_cur, RunKind.Ready)
     # This vCPU gives the task up, as a yield does: finish must not mark it
     # Running here again, where it no longer runs.
@@ -11228,7 +11295,7 @@ fn boot_task(exe: @PathBuf)
     g_tasks[0].wipes = SpanSet.empty()
     g_tasks[0].grows = SpanSet.empty()
     g_tasks[0].vfork_parent = None
-    g_last_cpu = 0
+    g_placer = Placer.new()
     g_tasks[0].real_timer = TimerFd.new()
     g_tasks[0].cpu_timers = [TimerFd.new(); CPU_TIMERS]
     g_tasks[0].cpu_warned = None
@@ -11593,6 +11660,7 @@ fn release_kernel(tables: u64)
         unreachable("a TLB batch is open as the kernel lock goes")
     store_u64(cpu_page() + PC_CUR, g_cur as u64)
     if concurrent()
+        spread(false)
         wake_vcpus()
     atomic_store((cpu_page() + PC_TABLES) as *u64, tables)
     g_kernel_lock.give()
@@ -11600,8 +11668,11 @@ fn release_kernel(tables: u64)
 # Send the IPI to every other vCPU with a task ready that would not reach
 # it on its own: one idle in VmIdle, or one in ring 3 with no slice armed,
 # whose IPI arms it (lxk_on_ipi). Under the lock: the woken vCPU waits for
-# it at lock_kernel.
+# it at lock_kernel. The fence orders the tasks readied before the look at
+# each slice_armed, which a vCPU clears before its own look at them
+# (slice_moot).
 fn wake_vcpus()
+    fence()
     for cpu in 0..g_cpu_count
         if cpu != g_cpu and g_entered[cpu] and ready_on(cpu)
             let page: u64 = match percpu_page(cpu)
@@ -11921,7 +11992,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].sighand = sighand_of(g_cur)
             g_tasks[child].vm = g_tasks[g_cur].vm
             g_tasks[child].image = ImageMap.empty()
-            set_vcpu(child, thread_vcpu())
+            place(child, thread_vcpu())
             g_tasks[child].retry = false
             g_tasks[child].stopped = false
             g_tasks[child].unwaited = false
@@ -11950,29 +12021,42 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
                     return wrote_child
             follow_fork(child, fork_event(flags), pid)
             set_kind(child, RunKind.Ready)
-            g_last_cpu = g_run[child].vcpu
             pid
 
-# The vCPU a new thread runs on: the next one, round robin. A change to
-# the tables it shares reaches the other vCPUs through shoot_down.
+# Put task `slot` on vCPU `cpu`, where it first runs: until then no idle
+# vCPU takes it (spread), so a placement is not undone before it starts.
+fn place(slot: i64, cpu: i64)
+    g_runq.hold(slot, true)
+    set_vcpu(slot, cpu)
+
+# The vCPU a new thread runs on: the one the current task's affinity, which
+# it inherits, allows with the fewest tasks. A change to the tables it
+# shares reaches the other vCPUs through shoot_down.
 fn thread_vcpu() -> i64
-    next_cpu(g_last_cpu, g_cpu_count)
+    new_task_vcpu(g_tasks[g_cur].affinity)
 
 # The vCPU a forked process runs on: its parent's, unless the vCPUs run at
-# once and it copies the parent's memory, when it takes the next vCPU (its
-# tables are its own). A vfork child borrows the parent's tables and stays.
+# once and it copies the parent's memory, when it is placed as a thread is
+# (its tables are its own). A vfork child borrows the parent's tables and stays.
 fn process_vcpu(how: ForkKind) -> i64
     let parent: i64 = g_run[g_cur].vcpu
     if not concurrent()
         return parent
     match how
-        ForkKind.Copy(_) => next_process_vcpu()
+        ForkKind.Copy(_) => thread_vcpu()
         ForkKind.Borrow(_) => parent
 
-# The vCPU the next process with tables of its own runs on, round robin.
-fn next_process_vcpu() -> i64
-    g_last_cpu = next_cpu(g_last_cpu, g_cpu_count)
-    g_last_cpu
+# The vCPU for a new task kept to `affinity`: g_placer's choice by how many
+# tasks each vCPU has.
+fn new_task_vcpu(affinity: u64) -> i64
+    var loads: CpuLoads = CpuLoads.none()
+    for i in 0..g_task_top
+        match g_run[i].kind
+            RunKind.Ready | RunKind.Running | RunKind.Waiting => loads.add(g_run[i].vcpu)
+            RunKind.Free | RunKind.Zombie => pass
+    match g_placer.place(@loads, g_cpu_count, affinity)
+        Some(cpu) => cpu
+        None => unreachable("an affinity mask names an online vCPU")
 
 # The task a sched_* call names: the caller for 0, else the thread with
 # that id. EINVAL for a negative id, ESRCH for none.
@@ -18525,9 +18609,10 @@ fn linux_munlockall() -> i64
     0
 
 # sched_setaffinity: the mask must name a CPU that exists, and a mask
-# shorter than ours reads as zeros past it. lxk records it for
-# sched_getaffinity and children; its vCPUs take turns, so no task runs
-# anywhere else to be kept from.
+# shorter than ours reads as zeros past it. Children inherit it. A task on a
+# vCPU it no longer allows leaves it: one that waits or is ready moves now,
+# the caller as its call ends (schedule), and one running elsewhere at the
+# IPI that brings it into lxk.
 fn linux_set_affinity(pid: u64, size: u64, va: u64) -> i64
     let slot: i64 = affinity_target(pid)
     if not task_ok(slot)
@@ -18542,6 +18627,13 @@ fn linux_set_affinity(pid: u64, size: u64, va: u64) -> i64
     if not may_kill(slot, 0)
         return EPERM
     g_tasks[slot].affinity = want
+    let cpu: i64 = g_run[slot].vcpu
+    if slot == g_cur or allowed_on(want, cpu)
+        return 0
+    match g_run[slot].kind
+        RunKind.Ready | RunKind.Waiting => set_vcpu(slot, new_task_vcpu(want))
+        RunKind.Running => kick_vcpu(cpu)
+        RunKind.Free | RunKind.Zombie => pass
     0
 
 # getcpu: the vCPU the caller runs on, and NUMA node 0. Either pointer may
@@ -19642,6 +19734,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
 # The running task's slice ended: it goes to the back of the ready tasks,
 # and host completions and expired sleeps are taken before choosing.
 pub fn lxk_on_tick() -> i64
+    if slice_moot()
+        return 0
     lock_kernel()
     g_yield = false
     g_rerun = false
@@ -19703,7 +19797,8 @@ pub fn lxk_on_ipi() -> i64
             # A call's exit stop came before it returned to ring 3; the call
             # here may be a woken one about to run again.
             RunKind.Running =>
-                if stops_for_tracer(g_cur, CallState.UnderWay)
+                let stops: bool = stops_for_tracer(g_cur, CallState.UnderWay)
+                if stops or not allowed_on(g_tasks[g_cur].affinity, g_cpu)
                     schedule()
                 else
                     plant(g_cur)
@@ -19712,27 +19807,79 @@ pub fn lxk_on_ipi() -> i64
     unlock_kernel()
     0
 
-# True when the running task must be interrupted: another task could use
-# the vCPU, now or once a sleep or a host call ends, or a timer is armed,
-# whose expiry is only seen when lxk runs, or a virtual function's stack has
-# timers of its own.
-fn contended() -> bool
+# Why a slice is armed on a vCPU.
+enum SliceFor
+    Siblings        # only to share it with a task Ready or Running there
+    Upkeep          # also for what only lxk sees: a sleep's or host call's end, a timer, a VF
+
+impl SliceFor
+    # The reason that holds once `other` holds too: Upkeep stays.
+    fn with(self, other: SliceFor) -> SliceFor
+        match self
+            Siblings => other
+            Upkeep => SliceFor.Upkeep
+
+# Why the running task must be interrupted, None when it need not be:
+# another task could use the vCPU now (Siblings), or once a sleep or a host
+# call ends, or a timer is armed, whose expiry is only seen when lxk runs,
+# or a virtual function's stack has timers of its own (Upkeep).
+fn slice_reason() -> Option<SliceFor>
     if g_vf.is_some() or anyone_sleeping() or busy_elsewhere()
-        return true
+        return Some(SliceFor.Upkeep)
+    var reason: Option<SliceFor> = None
     for i in 0..g_task_top
         if i != g_cur
             match kind_on_cpu(i)
-                RunKind.Ready | RunKind.Running | RunKind.Waiting => return true
+                RunKind.Waiting => return Some(SliceFor.Upkeep)
+                RunKind.Ready | RunKind.Running => reason = Some(SliceFor.Siblings)
                 RunKind.Free | RunKind.Zombie => pass
-    false
+    reason
 
 # Arm the slice timer before returning to a task that shares the vCPU. One
-# armed timer serves until it fires; a task alone is never interrupted.
+# armed timer serves until it fires, and remembers every reason it was
+# wanted for meanwhile; a task alone is never interrupted, nor taken into
+# lxk by one armed while it shared (slice_moot).
 fn arm_slice()
-    if g_cpus[g_cpu].slice_armed or not contended()
-        return
-    if hypercall(NATIVE_VM_TIMER, TIMER_VECTOR, SLICE_CYCLES, 0, 0) >= 0
-        g_cpus[g_cpu].slice_armed = true
+    let cpu: @&CpuState = @&g_cpus[g_cpu]
+    if cpu.slice_armed
+        match cpu.slice_for
+            SliceFor.Upkeep => return
+            SliceFor.Siblings => pass
+    let why: SliceFor = match slice_reason()
+        Some(w) => w
+        None => return
+    if cpu.slice_armed
+        cpu.slice_for = cpu.slice_for.with(why)
+    else if hypercall(NATIVE_VM_TIMER, TIMER_VECTOR, SLICE_CYCLES, 0, 0) >= 0
+        cpu.slice_armed = true
+        cpu.slice_for = why
+
+# Whether the slice that just ended this vCPU's run in ring 3 has nothing
+# to do: armed only to share the vCPU with siblings, none is Ready here now,
+# and the task has no news lxk must act on. Then the task runs on without
+# the kernel lock, as if no slice had been armed: a sibling readied later
+# brings this vCPU in, as for a task alone (wake_vcpus). Read without the
+# lock, as clock_without_lock is. slice_armed stays set while the tick goes
+# on to wait for the lock, so no holder kicks this vCPU meanwhile. It is
+# cleared and fenced before the last look at the ready tasks, and a holder
+# readies a task before its look at slice_armed, so one of the two sees the
+# other.
+fn slice_moot() -> bool
+    let page: u64 = cpu_page()
+    let cpu: i64 = load_u64(page + PC_CPU) as i64
+    match g_cpus[cpu].slice_for
+        SliceFor.Siblings => pass
+        SliceFor.Upkeep => return false
+    if not nothing_to_switch_to(cpu, page)
+        return false
+    g_cpus[cpu].slice_armed = false
+    fence()
+    nothing_to_switch_to(cpu, page)
+
+# Whether vCPU `cpu`, whose page is `page`, has no task Ready and its task
+# no news for lxk. Read without the lock (slice_moot).
+fn nothing_to_switch_to(cpu: i64, page: u64) -> bool
+    not ready_on(cpu) and not wants_lxk(load_u64(page + PC_CUR) as i64)
 
 # True when a task on another vCPU is alive: it runs, or its sleep or call
 # ends, only while that vCPU runs. With the vCPUs running at once, only a
@@ -20153,6 +20300,7 @@ fn adopt_plan(guest_bytes: u64) -> bool
     # Half the copy pool at most: the rest is the programs' own memory.
     g_pc.set_limit(plan.cow_pages / 2)
     g_objs = plan.objs_gpa as *ObjTable
+    g_runq = plan.runq_gpa as *RunQueues
     g_synth = span_at(plan.synth_gpa, SYNTH_BYTES)
     g_cow_used = plan.cow_map_gpa as *u8
     let slots: i64 = plan.fd_chunks * FD_CHUNK

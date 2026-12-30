@@ -7,7 +7,10 @@
 # ranked below every other, until the period renews. Among equals a yield,
 # or the end of a sliced task's turn, passes the CPU to the next one in
 # table order. RunQueues files the tasks that can run by rank and vCPU, so
-# choosing among a thousand reads a few words, not every one of them.
+# choosing among a thousand reads a few words, not every one of them, and
+# says which vCPUs idle and which keep Ready tasks waiting, for lxk to move
+# them. A Placer puts each new task on the vCPU with the fewest, where
+# RunQueues holds it until it first runs.
 
 import ritzlib.int_ops { checked_add }
 import ritzlib.option { Option }
@@ -227,6 +230,7 @@ pub struct RunQueues
     filed: [VCPU_MAX]i64                   # slots filed on a vCPU
     ready: [VCPU_MAX]i64                   # those of them Ready
     filing: [TASK_CAP]Filing
+    held: RunSet                           # slots that stay on their vCPU until they run (hold)
 
 impl RunQueues
     pub fn empty() -> RunQueues
@@ -237,7 +241,8 @@ impl RunQueues
             counts: [0; VCPU_MAX * LEVELS],
             filed: [0; VCPU_MAX],
             ready: [0; VCPU_MAX],
-            filing: [Filing { place: NOT_FILED, level: 0, ready: false }; TASK_CAP]
+            filing: [Filing { place: NOT_FILED, level: 0, ready: false }; TASK_CAP],
+            held: RunSet.empty(),
         }
 
     # Task `slot` is `kind`, runs on vCPU `cpu` and is ranked by `sched`:
@@ -298,6 +303,41 @@ impl RunQueues
             if other != cpu and self.filed[other] > 0
                 return true
         false
+
+    # Whether vCPU `cpu` has no task it can run.
+    pub fn idle(self: @RunQueues, cpu: i64) -> bool
+        0 <= cpu < VCPU_MAX and self.filed[cpu] == 0
+
+    # Whether vCPU `cpu` runs a task while others wait Ready behind it.
+    pub fn waits_behind(self: @RunQueues, cpu: i64) -> bool
+        0 <= cpu < VCPU_MAX and 0 < self.ready[cpu] < self.filed[cpu]
+
+    # Slot `slot` stays on its vCPU until it next runs there (`held`), or
+    # may move again. A slot outside the table is ignored.
+    pub fn hold(self: @&RunQueues, slot: i64, held: bool)
+        if not (0 <= slot < TASK_CAP)
+            return
+        if held
+            self.held.add(slot)
+        else
+            self.held.remove(slot)
+
+    # The first Ready slot on vCPU `cpu` above `after` that is not held, in
+    # table order; None when there is none.
+    pub fn movable_after(self: @RunQueues, cpu: i64, after: i64) -> Option<i64>
+        if not (0 <= cpu < VCPU_MAX) or after >= TASK_CAP - 1
+            return None
+        let first: i64 = if after < 0 then 0 else after + 1
+        for w in (first / BITS)..RUN_WORDS
+            var bits: u64 = self.on_cpu[cpu].words[w] & ~self.held.words[w]
+            if w == first / BITS
+                bits = bits & bits_from(first % BITS)
+            while bits != 0
+                let slot: i64 = w * BITS + (bits.ctz() as i64)
+                if self.filing[slot].ready
+                    return Some(slot)
+                bits = bits & (bits - 1)
+        None
 
     # The task `ask.cpu` runs next: the highest-ranked one it can run, the
     # realtime ones ranked below the rest while `ask.throttled`. The current
@@ -375,6 +415,59 @@ impl SliceEnds
         let owed: bool = self.owed[cpu]
         self.owed[cpu] = false
         owed
+
+# Whether a task kept to the vCPUs of `affinity` (sched_setaffinity's mask,
+# 0 for every one) may run on vCPU `cpu`.
+pub fn allowed_on(affinity: u64, cpu: i64) -> bool
+    if not (0 <= cpu < BITS)
+        return false
+    affinity == 0 or (affinity & ((1 as u64) << (cpu as u64))) != 0
+
+# How many tasks each vCPU has, Ready, Running or Waiting: where a new task
+# goes. All zeros is none on any.
+pub struct CpuLoads
+    tasks: [VCPU_MAX]i64
+
+impl CpuLoads
+    pub fn none() -> CpuLoads
+        CpuLoads { tasks: [0; VCPU_MAX] }
+
+    # One more task lives on vCPU `cpu`. A vCPU outside VCPU_MAX is ignored.
+    pub fn add(self: @&CpuLoads, cpu: i64)
+        if 0 <= cpu < VCPU_MAX
+            self.tasks[cpu] += 1
+
+# Where new tasks go: to the vCPU with the fewest tasks and, of equals, to
+# the one given a new task longest ago, so that new tasks spread over the
+# vCPUs, each in turn. All zeros has placed none.
+pub struct Placer
+    placed: u64                     # how many tasks it has placed
+    placed_at: [VCPU_MAX]u64        # `placed` when each vCPU got its last; 0 for never
+
+impl Placer
+    pub fn new() -> Placer
+        Placer { placed: 0, placed_at: [0; VCPU_MAX] }
+
+    # The vCPU of the first `count` a new task kept to `affinity` goes to,
+    # by `loads`, recorded as placed; None, with nothing recorded, when
+    # `affinity` allows none of them.
+    pub fn place(self: @&Placer, loads: @CpuLoads, count: i64, affinity: u64) -> Option<i64>
+        let n: i64 = if count > VCPU_MAX then VCPU_MAX else count
+        var best: i64 = -1
+        for cpu in 0..n
+            if allowed_on(affinity, cpu) and (best < 0 or self.before(loads, cpu, best))
+                best = cpu
+        if best < 0
+            return None
+        self.placed += 1
+        self.placed_at[best] = self.placed
+        Some(best)
+
+    # Whether vCPU `a` takes a new task before vCPU `b`.
+    fn before(self: @Placer, loads: @CpuLoads, a: i64, b: i64) -> bool
+        if loads.tasks[a] != loads.tasks[b]
+            return loads.tasks[a] < loads.tasks[b]
+        self.placed_at[a] < self.placed_at[b]
 
 # What the scheduler reads of a task on every pass over them all, kept
 # apart from the task's slot so that a pass touches a few pages rather than

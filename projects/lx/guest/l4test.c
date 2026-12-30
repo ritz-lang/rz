@@ -785,6 +785,150 @@ static int ring3_beside_munmap(void) {
     return judge_ring3(kept, per_us);
 }
 
+/* Keep the calling thread to vCPU `cpu`, or to every vCPU for -1. */
+static int pin(int cpu) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < WORKERS; i++)
+        if (cpu < 0 || i == cpu) CPU_SET(i, &set);
+    return sched_setaffinity(0, sizeof set, &set);
+}
+
+static unsigned this_cpu(void) {
+    unsigned cpu = WORKERS;
+    syscall(SYS_getcpu, &cpu, 0, 0);
+    return cpu;
+}
+
+/* --- ready beside a long call: a holder kept to the reader's vCPU maps
+ * populated memory in a loop, every call under lxk's kernel lock, while the
+ * reader spins in ring 3 and the other vCPUs idle. Each slice end there
+ * hands the vCPU to the holder; an idle vCPU must take the reader at once,
+ * not leave it ready behind the holder's call. */
+static int pinned_stop;
+static unsigned holders_calling;
+static long pinned_calls;
+/* The vCPU each holder ran on, by the vCPU it was kept to. */
+static unsigned holder_ran_on[WORKERS];
+
+/* A holder kept to vCPU `arg`. Its value is non-null when every call worked. */
+static void *pinned_holder(void *arg) {
+    unsigned cpu = (unsigned)(uintptr_t)arg;
+    if (pin((int)cpu)) return 0;
+    holder_ran_on[cpu] = this_cpu();
+    __atomic_add_fetch(&holders_calling, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&pinned_stop, __ATOMIC_ACQUIRE)) {
+        void *held = mmap(NULL, HELD_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
+        if (held == MAP_FAILED || munmap(held, HELD_BYTES)) return 0;
+        __atomic_add_fetch(&pinned_calls, 1, __ATOMIC_RELAXED);
+    }
+    return &pinned_stop;
+}
+
+/* Start a holder kept to vCPU `cpu`. */
+static void start_holder(pthread_t *th, unsigned cpu) {
+    holder_ran_on[cpu] = WORKERS;
+    start(th, pinned_holder, (void *)(uintptr_t)cpu);
+}
+
+/* Whether the holder kept to `cpu` ran there; prints which it ran on if not. */
+static int holder_kept(const char *name, unsigned cpu) {
+    if (holder_ran_on[cpu] == cpu) return 1;
+    printf("l4: %s: the holder kept to vcpu %u ran on %u\n", name, cpu, holder_ran_on[cpu]);
+    return 0;
+}
+
+/* The longest gap between two clock reads in CLOCK_SPIN_US of reading. */
+static long longest_gap_us(void) {
+    struct timespec from;
+    long last = 0, gap = 0;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    while (last < CLOCK_SPIN_US) {
+        long now = elapsed_us(&from);
+        if (now - last > gap) gap = now - last;
+        last = now;
+    }
+    return gap;
+}
+
+static int ready_beside_long_call(void) {
+    pthread_t holder;
+    void *held;
+    if (pin(-1)) return 113;
+    unsigned home = this_cpu();
+    pinned_stop = 0;
+    pinned_calls = 0;
+    start_holder(&holder, home);
+    /* The holder joins this vCPU at its first call; the gaps count from its
+     * first call's end. */
+    while (!__atomic_load_n(&pinned_calls, __ATOMIC_ACQUIRE)) {}
+    long gap = longest_gap_us();
+    unsigned ended_on = this_cpu();
+    __atomic_store_n(&pinned_stop, 1, __ATOMIC_RELEASE);
+    if (pthread_join(holder, &held) || !held) return 114;
+    if (!holder_kept("ready beside a long call", home)) return 121;
+    printf("l4: ready beside a long call gap %ld us, %ld calls, vcpu %u then %u, limit %d us\n",
+           gap, pinned_calls, home, ended_on, GAP_US);
+    fflush(stdout);
+    return gap < GAP_US ? 0 : 115;
+}
+
+/* --- alone after the sibling left: the reader, kept to its vCPU, shares it
+ * with a sibling kept there too, starts a thread on each of two other vCPUs
+ * that keep lxk's kernel lock in long calls between them, then moves the
+ * sibling to the last vCPU and spins in ring 3 alone. A slice armed while
+ * the two shared the vCPU must not take the reader into lxk once it is
+ * alone: there it would wait out a holder's call. */
+static int sibling_landed, sibling_stop, sibling_tid;
+static unsigned reader_home, sibling_ran_on;
+
+static void *sibling(void *arg) {
+    __atomic_store_n(&sibling_tid, (int)syscall(SYS_gettid), __ATOMIC_RELEASE);
+    if (pin((int)reader_home)) return 0;
+    sibling_ran_on = this_cpu();
+    __atomic_store_n(&sibling_landed, 1, __ATOMIC_RELEASE);
+    while (!__atomic_load_n(&sibling_stop, __ATOMIC_ACQUIRE)) {}
+    return arg;
+}
+
+static int alone_after_sibling_left(void) {
+    pthread_t holders[2], sib;
+    void *held[2], *left;
+    reader_home = this_cpu();
+    if (pin((int)reader_home)) return 116;
+    unsigned away_cpu = (reader_home + 1) % WORKERS;
+    pinned_stop = 0;
+    holders_calling = 0;
+    pinned_calls = 0;
+    sibling_landed = sibling_stop = sibling_tid = 0;
+    start(&sib, sibling, &sibling_stop);
+    /* The sibling runs here only once this thread gives way. */
+    while (!__atomic_load_n(&sibling_landed, __ATOMIC_ACQUIRE)) sched_yield();
+    for (int i = 0; i < 2; i++) start_holder(&holders[i], (reader_home + 2 + (unsigned)i) % WORKERS);
+    while (__atomic_load_n(&holders_calling, __ATOMIC_ACQUIRE) < 2) {}
+    cpu_set_t away;
+    CPU_ZERO(&away);
+    CPU_SET(away_cpu, &away);
+    if (sched_setaffinity(__atomic_load_n(&sibling_tid, __ATOMIC_ACQUIRE), sizeof away, &away)) return 117;
+    long gap = longest_gap_us();
+    __atomic_store_n(&sibling_stop, 1, __ATOMIC_RELEASE);
+    __atomic_store_n(&pinned_stop, 1, __ATOMIC_RELEASE);
+    if (pthread_join(sib, &left) || !left) return 118;
+    for (int i = 0; i < 2; i++)
+        if (pthread_join(holders[i], &held[i]) || !held[i]) return 118;
+    if (pin(-1)) return 119;
+    if (sibling_ran_on != reader_home) {
+        printf("l4: alone after the sibling left: the sibling kept to vcpu %u ran on %u\n", reader_home, sibling_ran_on);
+        return 122;
+    }
+    for (int i = 0; i < 2; i++)
+        if (!holder_kept("alone after the sibling left", (reader_home + 2 + (unsigned)i) % WORKERS)) return 122;
+    printf("l4: alone after the sibling left gap %ld us, %ld calls beside, vcpu %u, limit %d us\n",
+           gap, pinned_calls, reader_home, GAP_US);
+    fflush(stdout);
+    return gap < GAP_US ? 0 : 120;
+}
+
 static int shared_fd;
 static void *disk_writer(void *arg) {
     static char records[2][RECORD];
@@ -1182,6 +1326,10 @@ int main(int argc, char **argv) {
     if (clock_status) return clock_status;
     int unmap_status = ring3_beside_munmap();
     if (unmap_status) return unmap_status;
+    int ready_status = ready_beside_long_call();
+    if (ready_status) return ready_status;
+    int alone_status = alone_after_sibling_left();
+    if (alone_status) return alone_status;
 
     start(&worker, other, 0);
     n = (int)read(0, buf, 4);

@@ -7,7 +7,8 @@ import libvm.machine { U64_MAX, VCPU_MAX }
 import lib.proc { HeldWait, NextRun, RunKind }
 import lib.memplan { TASK_CAP }
 import lib.sched {
-    Ask, Policy, RtBudget, RunQueues, SchedParam, SchedError, SliceEnds, policy_from,
+    Ask, CpuLoads, Placer, Policy, RtBudget, RunQueues, SchedParam, SchedError, SliceEnds,
+    allowed_on, policy_from,
     RESET_ON_FORK, RR_INTERVAL_NS, RT_PERIOD_NS, RT_RUNTIME_NS,
 }
 import test.support.sched_oracle { next_ranked_dense }
@@ -364,4 +365,108 @@ fn test_held_wait_keeps_a_deadline_only_while_waiting() -> i32
     let woken: HeldWait = HeldWait.of(RunKind.Ready, true, 5000)
     assert woken.retry, "a woken call still runs again"
     assert woken.sleep_until == 0, "but its sleep is over"
+    0
+
+[[test_helper]]
+fn movable_slot(queues: @RunQueues, cpu: i64, after: i64) -> i64
+    match queues.movable_after(cpu, after)
+        Some(slot) => slot
+        None => -1
+
+[[test]]
+fn test_run_queues_say_which_vcpus_idle_and_which_keep_tasks_waiting() -> i32
+    var queues: RunQueues = RunQueues.empty()
+    let normal: SchedParam = SchedParam.normal()
+    assert queues.idle(0) and queues.idle(1), "empty: both idle"
+    assert not queues.idle(-1) and not queues.idle(VCPU_MAX), "a vCPU outside VCPU_MAX is not idle"
+    queues.file(2, RunKind.Ready, 0, @normal)
+    assert not queues.idle(0) and not queues.waits_behind(0), "ready alone: it runs next"
+    queues.file(4, RunKind.Running, 0, @normal)
+    assert queues.waits_behind(0), "ready behind a running task"
+    queues.file(2, RunKind.Waiting, 0, @normal)
+    assert not queues.waits_behind(0) and not queues.idle(0), "running alone"
+    assert not queues.waits_behind(VCPU_MAX), "out of range"
+    0
+
+[[test]]
+fn test_run_queues_list_a_vcpus_movable_slots_in_table_order() -> i32
+    var queues: RunQueues = RunQueues.empty()
+    let normal: SchedParam = SchedParam.normal()
+    queues.file(1, RunKind.Running, 0, @normal)
+    queues.file(3, RunKind.Ready, 0, @normal)
+    queues.file(70, RunKind.Ready, 0, @param(Policy.Fifo, 9))
+    queues.file(5, RunKind.Ready, 1, @normal)
+    assert movable_slot(@queues, 0, -1) == 3, "the first, past the running one"
+    assert movable_slot(@queues, 0, 3) == 70, "the next, in a later word and another rank"
+    assert movable_slot(@queues, 0, 70) == -1, "no more"
+    assert movable_slot(@queues, 1, -1) == 5, "vCPU 1's own"
+    assert movable_slot(@queues, 2, -1) == -1, "none on vCPU 2"
+    assert movable_slot(@queues, VCPU_MAX, -1) == -1, "out of range"
+    assert movable_slot(@queues, 0, TASK_CAP - 1) == -1, "past the table"
+    0
+
+[[test]]
+fn test_a_held_slot_is_not_movable_until_released() -> i32
+    var queues: RunQueues = RunQueues.empty()
+    let normal: SchedParam = SchedParam.normal()
+    queues.file(3, RunKind.Ready, 0, @normal)
+    queues.file(4, RunKind.Ready, 0, @normal)
+    queues.hold(3, true)
+    assert movable_slot(@queues, 0, -1) == 4, "the held one is passed over"
+    assert queues.ready_on(0), "it is still ready"
+    queues.hold(3, false)
+    assert movable_slot(@queues, 0, -1) == 3, "released"
+    queues.hold(-1, true)
+    queues.hold(TASK_CAP, true)
+    assert movable_slot(@queues, 0, -1) == 3, "a slot outside the table is ignored"
+    0
+
+[[test]]
+fn test_an_affinity_mask_allows_its_vcpus_and_zero_allows_all() -> i32
+    assert allowed_on(0, 0) and allowed_on(0, 63), "0 is every vCPU"
+    assert allowed_on(0b100, 2) and not allowed_on(0b100, 1), "only its bits"
+    assert not allowed_on(0, -1) and not allowed_on(0, 64), "no vCPU outside the mask's bits"
+    0
+
+[[test_helper]]
+fn placed(placer: @&Placer, loads: @CpuLoads, count: i64, affinity: u64) -> i64
+    match placer.place(loads, count, affinity)
+        Some(cpu) => cpu
+        None => -1
+
+[[test]]
+fn test_a_new_task_goes_to_the_allowed_vcpu_with_fewest_tasks() -> i32
+    var placer: Placer = Placer.new()
+    var loads: CpuLoads = CpuLoads.none()
+    loads.add(0)
+    loads.add(0)
+    loads.add(1)
+    loads.add(3)
+    assert placed(@&placer, @loads, 4, 0) == 2, "vCPU 2 has none"
+    loads.add(2)
+    loads.add(0)
+    assert placed(@&placer, @loads, 4, 0b0101) == 2, "kept to 0 and 2: the lighter"
+    assert placed(@&placer, @loads, 2, 0b1100) == -1, "the mask allows none of the first two"
+    assert placed(@&placer, @loads, 0, 0) == -1, "no vCPUs"
+    loads.add(-1)
+    loads.add(VCPU_MAX)
+    assert placed(@&placer, @loads, 4, 0b1010) == 1, "loads outside VCPU_MAX are ignored"
+    0
+
+# A creator on vCPU 0, itself placed last, starts four threads that live
+# on: the first three go to the empty vCPUs, the fourth to the creator's,
+# the one given a task longest ago.
+[[test]]
+fn test_equal_vcpus_take_new_tasks_in_turn() -> i32
+    var placer: Placer = Placer.new()
+    var loads: CpuLoads = CpuLoads.none()
+    assert placed(@&placer, @loads, 4, 0b0001) == 0, "the creator"
+    loads.add(0)
+    var seen: u64 = 0
+    for _ in 0..4
+        let cpu: i64 = placed(@&placer, @loads, 4, 0)
+        loads.add(cpu)
+        seen = seen | ((1 as u64) << (cpu as u64))
+    assert seen == 0b1111, "four new tasks, four vCPUs"
+    assert placed(@&placer, @loads, 1, 0) == 0, "one vCPU"
     0

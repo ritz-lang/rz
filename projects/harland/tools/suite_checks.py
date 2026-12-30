@@ -440,6 +440,8 @@ CHECKS: dict[str, Check] = {
         r"l4: ring 3 beside munmap waited out [0-2] of 6, largest gap \d+ us over [a-z ]+, mmap up to \d+ us, "
         r"mprotect up to \d+ us, munmap up to \d+ us, largest outside the ops \d+ us, vcpus \d+ and \d+, "
         r"fails at 3 of 6 or \d+ us",
+        r"l4: ready beside a long call gap \d+ us, [1-9]\d* calls, vcpu \d+ then \d+, limit \d+ us",
+        r"l4: alone after the sibling left gap \d+ us, \d+ calls beside, vcpu \d+, limit \d+ us",
         r"l4: other", r"l4: got abcd", r"l4: busy sibling ok",
         r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"]),
     "lx/disk1": _lx_disk,
