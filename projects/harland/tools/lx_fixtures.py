@@ -106,7 +106,8 @@ def alpine(tree: Path, hello: Path) -> None:
 # (a Go program's threads and their SIGURG preemption), untraced and under
 # `strace -f`, then what strace saw. The tree has busybox
 # but not its applets' links, so each program is named by its path; suite
-# lx-alpine runs this with /bin/busybox sh.
+# lx-alpine runs this with /bin/busybox sh. A count of execve lines that is
+# not the three Linux gives prints the trace it counted.
 STRACE_RUN = """\
 bb=/bin/busybox
 st="/usr/bin/strace -f -o"
@@ -116,7 +117,8 @@ $bb sh -c 'exit 3'; echo "three-exit $?"
 $st /tmp/three.trace $bb sh -c 'exit 3'; echo "traced-three-exit $?"
 /usr/bin/docker --version; echo "go-exit $?"
 $st /tmp/go.trace /usr/bin/docker --version; echo "traced-go-exit $?"
-$bb grep -c '^[0-9]* *execve(' /tmp/pipe.trace
+execs=$($bb grep -c '^[0-9]* *execve(' /tmp/pipe.trace); echo "$execs"
+[ "$execs" = 3 ] || $bb cat /tmp/pipe.trace
 $bb grep -q '+++ exited with 0 +++' /tmp/pipe.trace && echo strace-saw-exit
 $bb grep -q '+++ exited with 3 +++' /tmp/three.trace && echo strace-saw-three
 echo strace-complete

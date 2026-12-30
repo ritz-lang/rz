@@ -229,6 +229,7 @@ pub struct Tracing
     stop: Option<TraceStop>
     told: bool              # the tracer's wait has reported the stop
     in_call: bool           # a traced syscall is under way: its exit may stop
+    rerun_first: bool       # resumed from its entry, the call has yet to run
     orig_rax: u64           # the syscall it entered last, U64_MAX before any
     signals: u64            # the signals waiting for a signal-delivery-stop, bit n-1
     sender: TraceSigInfo    # the siginfo of the signal the stop reports
@@ -244,7 +245,8 @@ impl Tracing
     pub fn none() -> Tracing
         Tracing {
             tracer: None, style: TraceStyle.Attached, options: 0, resume: Resume.Cont,
-            stop: None, told: false, in_call: false, orig_rax: NO_SYSCALL, signals: 0,
+            stop: None, told: false, in_call: false, rerun_first: false, orig_rax: NO_SYSCALL,
+            signals: 0,
             sender: TraceSigInfo { code: 0, pid: 0, uid: 0 }, event: None, message: 0,
             group_stop: false, exit_told: false,
         }
@@ -305,6 +307,9 @@ impl Tracing
     # Syscall `nr` starts, in `call`: the stop it makes, if its tracer
     # resumed it with SYSCALL. A call under way was entered before.
     pub fn enter(self: @&Tracing, nr: u64, call: CallState) -> Option<TraceStop>
+        # The call has come back: a rerun is under way, or, when an IPI took
+        # it in ring 3 and dropped its retry, comes as a new one.
+        self.rerun_first = false
         match call
             UnderWay => return None
             Done => pass
@@ -321,6 +326,10 @@ impl Tracing
     # waits: an event the call made, then the end of a traced call that is
     # not under way, then a signal. The signals in `blocked` wait.
     pub fn due(self: @&Tracing, call: CallState, blocked: u64) -> Option<TraceStop>
+        # As on Linux, a call resumed from its entry runs before a signal
+        # stops it: one that came while it was stopped waits for the call.
+        if self.rerun_first
+            return None
         match self.event
             Some(e) =>
                 self.event = None
@@ -349,10 +358,13 @@ impl Tracing
         regs.rax = self.orig_rax
 
     # Where a tracee restarted from `stop` is in its call: one restarted
-    # from its entry has yet to run it, so its exit is not due until it has.
-    pub fn restarted(self: @Tracing, stop: TraceStop) -> CallState
+    # from its entry has yet to run it, so neither its exit nor a signal's
+    # stop is due until it has.
+    pub fn restarted(self: @&Tracing, stop: TraceStop) -> CallState
         match stop
-            Entry => CallState.UnderWay
+            Entry =>
+                self.rerun_first = true
+                CallState.UnderWay
             Exit => CallState.Done
             Signal(_) => CallState.Done
             Group(_) => CallState.Done

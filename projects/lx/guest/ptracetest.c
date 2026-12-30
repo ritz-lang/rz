@@ -431,6 +431,39 @@ static void test_signal_stops(void) {
     check("delivered, it dies of it", status == SIGUSR1, "status", status);
 }
 
+/* A signal that comes while the tracee is in a syscall-entry-stop waits
+ * for the call: resumed, the call runs, its exit-stop comes, and only then
+ * the signal's stop. The call is a FUTEX_WAKE of a word nobody waits on,
+ * which never fails: exit 1 when it returns anything but 0. */
+#define FUTEX_WAKE_PRIVATE 129
+static __attribute__((noreturn)) void wake_child(void) {
+    ptrace(PTRACE_TRACEME, 0, 0, 0);
+    sys2(SYS_kill, sys0(SYS_getpid), SIGSTOP);
+    u32 word = 0;
+    i64 got = sys3(SYS_futex, &word, FUTEX_WAKE_PRIVATE, 1);
+    die(got == 0 ? 0 : 1);
+}
+
+static void test_signal_after_entry(void) {
+    i64 pid = sys0(SYS_fork);
+    if (pid == 0) wake_child();
+    int status;
+    wait_for(pid, &status, 0);
+    ptrace(PTRACE_SETOPTIONS, pid, 0, O_TRACESYSGOOD);
+    struct syscall_info info;
+    int at = next_syscall_stop(pid, &info);
+    check("futex wake entry", at == 0 && info.op == 1 && info.entry.nr == SYS_futex, "stop", at);
+    sys2(SYS_kill, pid, SIGUSR1);
+    at = next_syscall_stop(pid, &info);
+    check("a signal waits for the call", at == 0 && info.op == 2 && info.exit.rval == 0, "stop", at);
+    ptrace(PTRACE_SYSCALL, pid, 0, 0);
+    wait_for(pid, &status, 0);
+    check("then the signal stops it", stopped_with(status) == SIGUSR1, "status", status);
+    ptrace(PTRACE_CONT, pid, 0, 0);
+    wait_for(pid, &status, 0);
+    check("the wake did not fail", status == 0, "status", status);
+}
+
 static u64 now_ms(void) {
     u64 ts[2];
     sys2(SYS_clock_gettime, 1, ts);
@@ -529,6 +562,7 @@ int start_c(u64 *sp) {
     test_seize_exec();
     test_fork_follow();
     test_signal_stops();
+    test_signal_after_entry();
     test_futex_restart();
     test_refusals();
     say("pt: done ");
