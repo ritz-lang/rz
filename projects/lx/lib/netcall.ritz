@@ -77,6 +77,7 @@ pub const ENOPROTOOPT: i64 = -92
 pub const ESOCKTNOSUPPORT: i64 = -94
 pub const EDESTADDRREQ: i64 = -89
 pub const EMSGSIZE: i64 = -90
+pub const EPROTOTYPE: i64 = -91
 pub const EPROTONOSUPPORT: i64 = -93
 pub const EOPNOTSUPP: i64 = -95
 pub const EAFNOSUPPORT: i64 = -97
@@ -390,6 +391,7 @@ pub enum SockFamily
     Inet
     Inet6                   # its peers are IPv4 ones all the same (lib.inet6)
     Unix(bool)              # its peer is a socket file's server; true once that has the key
+    UnixPacket              # AF_UNIX SOCK_SEQPACKET: a stream of messages, served in the guest
 
 struct GuestSock
     kind: SockKind
@@ -559,14 +561,20 @@ impl SockTable
     # True when open socket `id` is AF_UNIX.
     pub fn is_unix(self: @SockTable, id: i64) -> bool
         match self.family_of(id)
-            Unix(_) => true
+            Unix | UnixPacket => true
             Inet | Inet6 => false
+
+    # True when open socket `id` is AF_UNIX SOCK_SEQPACKET.
+    pub fn is_packet(self: @SockTable, id: i64) -> bool
+        match self.family_of(id)
+            UnixPacket => true
+            Inet | Inet6 | Unix => false
 
     # True when open socket `id` is AF_INET6.
     pub fn is_inet6(self: @SockTable, id: i64) -> bool
         match self.family_of(id)
             Inet6 => true
-            Inet | Unix => false
+            Inet | Unix | UnixPacket => false
 
     # True when open socket `id` is AF_INET6 with IPV6_V6ONLY on. The guest
     # has no IPv6 network, so nothing ever reaches such a socket.
@@ -711,10 +719,11 @@ impl SockTable
             Some(opts) => opts.shares_port()
             None => false
 
-    # The datagram socket bound to `addr`.
+    # The inet datagram socket bound to `addr`. A unix socket's loopback
+    # address is lxk's own, which no inet socket reaches.
     pub fn datagram_at(self: @SockTable, addr: Inet4) -> Option<i64>
         for id in 0..SOCK_CAP
-            if self.is_datagram(id) and self.bound_to(id, addr)
+            if self.is_datagram(id) and not self.is_unix(id) and self.bound_to(id, addr)
                 return Some(id)
         None
 
@@ -755,7 +764,8 @@ impl SockTable
             ident += 1
         ident
 
-    fn bound_to(self: @SockTable, id: i64, addr: Inet4) -> bool
+    # True when open socket `id` is bound to `addr` itself.
+    pub fn bound_to(self: @SockTable, id: i64, addr: Inet4) -> bool
         match self.local_of(id)
             Some(at) => at.eq(addr)
             None => false
@@ -772,6 +782,8 @@ impl SockTable
         for other in 0..SOCK_CAP
             if other == id or self.is_icmp(other) or self.is_v6_only(other)
                 continue
+            if self.is_unix(other) != self.is_unix(id)
+                continue
             match self.open_at(other)
                 Some(held) =>
                     if held.blocks(@asking, addr)
@@ -779,12 +791,19 @@ impl SockTable
                 None => pass
         false
 
-    # The listener a connection to `addr` reaches: the one on that address,
-    # else one on every address that takes IPv4 peers.
+    # The unix listener on `addr`, the loopback address its name leads to.
+    pub fn unix_listener(self: @SockTable, addr: Inet4) -> Option<i64>
+        for id in 0..SOCK_CAP
+            if self.is_listening(id) and self.is_unix(id) and self.bound_to(id, addr)
+                return Some(id)
+        None
+
+    # The inet listener a connection to `addr` reaches: the one on that
+    # address, else one on every address that takes IPv4 peers.
     pub fn listener(self: @SockTable, addr: Inet4) -> Option<i64>
         var wide: Option<i64> = None
         for id in 0..SOCK_CAP
-            if self.is_listening(id)
+            if self.is_listening(id) and not self.is_unix(id)
                 match self.local_of(id)
                     Some(a) =>
                         if a.eq(addr)

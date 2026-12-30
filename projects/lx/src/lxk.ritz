@@ -252,11 +252,13 @@ import lib.sockfile {
     GUEST_KEY, KEY_BYTES, SOCKADDR_UN_MAX, SOCK_FILE_MAX, SockFile, UnixName, parse_sock_file,
     served_in_guest, unix_name, write_sock_file,
 }
+import lib.unixaddr { SockaddrUn, UnixAddr }
 import lib.netcall {
     AF_INET6, AF_UNIX, EADDRINUSE, ECONNREFUSED, ETIMEDOUT, IFREQ_BYTES, Inet4, NetVerb, Release,
     SockError, SockFamily, SockKind, SockTable, StageHead,
     inet4_parse, ENOPROTOOPT, EPROTONOSUPPORT, ESOCKTNOSUPPORT, stage_load, stage_store,
-    EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, LINUX_ACCEPT, LINUX_ACCEPT4,
+    EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, EPROTOTYPE, ENOTSOCK, EOPNOTSUPP, LINUX_ACCEPT,
+    LINUX_ACCEPT4,
     LINUX_BIND, LINUX_CONNECT, LINUX_GETPEERNAME, LINUX_GETSOCKNAME, LINUX_GETSOCKOPT, LINUX_LISTEN,
     LINUX_RECVFROM, LINUX_RECVMMSG, LINUX_RECVMSG, LINUX_SENDMMSG, LINUX_SENDMSG, LINUX_SENDTO,
     LINUX_SETSOCKOPT, LINUX_SHUTDOWN,
@@ -266,7 +268,7 @@ import lib.netcall {
     OP_NET_PARK, NET_PARK_ROOM, EIO,
 }
 import lib.batch { Batch, batch_result, MMSG_LEN, MSG_WAITFORONE }
-import lib.socktype { base_type, open_kind, pair_kind }
+import lib.socktype { base_type, is_seqpacket, open_kind, pair_kind, SOCK_SEQPACKET }
 import lib.sockopt {
     InetProto, IpVersion, OptCall, OptSocket, OptValue, SockOpts, check_option_name, IPPROTO_IPV6,
     IPV6_V6ONLY, SOL_SOCKET, SO_TYPE,
@@ -13290,7 +13292,7 @@ fn loop_dial(id: i64, addr: Inet4) -> i64
     if g_socks.peer_of(id).is_some()
         return EISCONN
     let pending: Option<Inet4> = g_loopback[id].connecting
-    match g_socks.listener(addr)
+    match dial_listener(id, addr)
         Some(listener) =>
             if queued(listener) >= g_loopback[listener].queue_cap
                 if not g_socks.nonblock_of(id)
@@ -13301,10 +13303,17 @@ fn loop_dial(id: i64, addr: Inet4) -> i64
     g_loopback[id].connecting = None
     loop_connect(id, addr)
 
+# The listener a loopback connect from `id` to `addr` reaches: a unix
+# socket reaches only a unix one, and an inet socket only an inet one.
+fn dial_listener(id: i64, addr: Inet4) -> Option<i64>
+    if g_socks.is_unix(id) then g_socks.unix_listener(addr) else g_socks.listener(addr)
+
+# Connect loopback stream `id` to the listener on `addr`. A seqpacket
+# socket's pipes keep each message whole.
 fn loop_connect(id: i64, addr: Inet4) -> i64
     if g_socks.peer_of(id).is_some()
         return EISCONN
-    let listener: i64 = match g_socks.listener(addr)
+    let listener: i64 = match dial_listener(id, addr)
         Some(found) => found
         None => return ECONNREFUSED
     let slot: i64 = match backlog_slot(-1)
@@ -13320,6 +13329,9 @@ fn loop_connect(id: i64, addr: Inet4) -> i64
     if b < 0
         g_pipes[a].live = false
         return EMFILE
+    if g_socks.is_packet(id)
+        g_pipes[a] = PipeBuf.datagrams()
+        g_pipes[b] = PipeBuf.datagrams()
     g_loopback[id].stream = Some(LoopStream { input: Some(a), output: Some(b) })
     let server: LoopStream = LoopStream { input: Some(b), output: Some(a) }
     g_loopback[slot].backlog = Some(Backlog { listener: listener, peer: local, stream: server })
@@ -13376,6 +13388,9 @@ fn ring_accept(sqe: [u8]) -> i64
 # A send on a loopback stream. One whose writing end is shut down is
 # EPIPE, with SIGPIPE unless `flags` has MSG_NOSIGNAL.
 fn loop_send(stream: LoopStream, src: UserBuf, nowait: bool, flags: u64) -> i64
+    match packet_fits(stream, src)
+        Ok(_) => pass
+        Err(e) => return e
     var data: [4096]u8
     let buf: [u8] = @data
     let n: i64 = gather(src, buf)
@@ -13387,6 +13402,18 @@ fn loop_send(stream: LoopStream, src: UserBuf, nowait: bool, flags: u64) -> i64
             if (flags & MSG_NOSIGNAL) == 0
                 apply_sig(g_cur, SIGPIPE_NUM)
             EPIPE
+
+# Err(EMSGSIZE) when `stream` keeps messages whole and `src` is one larger
+# than its whole queue.
+fn packet_fits(stream: LoopStream, src: UserBuf) -> Result<(), i64>
+    let pipe: i64 = match stream.output
+        Some(p) => p
+        None => return Ok(())
+    if not g_pipes[pipe].datagram
+        return Ok(())
+    if user_len(src)? > g_pipes[pipe].capacity() as u64
+        return Err(EMSGSIZE)
+    Ok(())
 
 fn loop_recv(stream: LoopStream, dst: UserBuf, nowait: bool) -> i64
     let size: u64 = match user_len(dst)
@@ -13666,6 +13693,29 @@ fn bind_loopback(id: i64) -> Result<Inet4, i64>
 # One datagram from `src` into the inbox of the socket bound to `to`. With
 # no socket there, or no room in its inbox, it is dropped and still sent.
 fn dgram_send(id: i64, src: UserBuf, to: Inet4) -> i64
+    deliver_datagram(id, src, g_socks.datagram_at(to))
+
+# A datagram from unix socket `id` to the socket that bound `to`. As on
+# Linux it is ECONNREFUSED once that has gone, and EPERM when that is
+# connected to another socket. A full inbox drops it, where Linux waits.
+fn unix_dgram_send(id: i64, src: UserBuf, to: Inet4) -> i64
+    let target: i64 = match unix_owner(to)
+        Some(t) => t
+        None => return ECONNREFUSED
+    if not g_socks.is_datagram(target)
+        return ECONNREFUSED
+    match g_socks.peer_of(target)
+        Some(theirs) =>
+            let ours: Inet4 = g_socks.local_of(id).unwrap_or(Inet4.any())
+            if not theirs.eq(ours)
+                return EPERM
+        None => pass
+    deliver_datagram(id, src, Some(target))
+
+# One datagram from `src` into `target`'s inbox, sent from `id`'s loopback
+# address. With no target, or no room in its inbox, it is dropped and
+# still sent.
+fn deliver_datagram(id: i64, src: UserBuf, target: Option<i64>) -> i64
     let want: u64 = match user_len(src)
         Ok(n) => n
         Err(e) => return e
@@ -13678,9 +13728,9 @@ fn dgram_send(id: i64, src: UserBuf, to: Inet4) -> i64
     let n: i64 = gather(src, buf)
     if n < 0
         return n
-    match g_socks.datagram_at(to)
-        Some(target) =>
-            if g_loopback[target].inbox.put(from, buf[0..n])
+    match target
+        Some(to) =>
+            if g_loopback[to].inbox.put(from, buf[0..n])
                 wake_retry()
         None => pass
     n
@@ -13703,7 +13753,10 @@ fn dgram_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: 
             let copied: i64 = scatter(dst, buf, got.copied)
             if copied < 0
                 return copied
-            let named: i64 = write_sockaddr(id, from_va, from_len_va, got.from)
+            let named: i64 = if g_socks.is_unix(id)
+                write_unix_sender(from_va, from_len_va, got.from)
+            else
+                write_sockaddr(id, from_va, from_len_va, got.from)
             if named < 0
                 return named
             if (msg_flags & MSG_TRUNC) != 0 then got.size else got.copied
@@ -14026,7 +14079,8 @@ fn put_sockaddr(id: i64, va: u64, len_va: u64, addr: Inet4) -> i64
     if len_va == 0
         return EFAULT
     if g_socks.is_unix(id)
-        return write_unix_name(va, len_va, "")
+        let name: UnixAddr = unix_name_at(addr)
+        return write_unix_name(va, len_va, @name)
     let room: i64 = match read_user_int(len_va)
         Ok(n) => n
         Err(e) => return e
@@ -14174,7 +14228,16 @@ fn linux_socket(domain: u64, kind: u64, protocol: u64) -> i64
         NewSock.Failed(e) => return e
     g_unix_ends[id] = UnixEnd.unnamed()
     if domain == AF_UNIX
-        g_socks.set_family(id, SockFamily.Unix(false))
+        let packet: bool = is_seqpacket(kind)
+        g_socks.set_family(id, if packet then SockFamily.UnixPacket else SockFamily.Unix(false))
+        # A unix datagram socket always has a loopback address of lxk's: its
+        # inbox. Only a bind gives it a name that leads there.
+        if sk == SockKind.Dgram
+            match bind_loopback(id)
+                Ok(_) => pass
+                Err(e) =>
+                    let _freed: bool = drop_sock(id)
+                    return e
     if domain == AF_INET6
         g_socks.set_family(id, SockFamily.Inet6)
     install_sock(id, kind)
@@ -14244,15 +14307,19 @@ fn linux_connect(fd: u64, va: u64, len: u64) -> i64
                     head.addr = addr
                     stage_call(head)
 
-# connect(2) on a unix stream: dial the server its socket file names, then
-# send the file's key. Each run finishes from the answer to the last one's
-# request, and the file is read again for the key.
+# connect(2) on a unix socket. A name the guest serves leads to the socket
+# that bound it, which must be of the caller's type (else EPROTOTYPE): a
+# stream or seqpacket socket dials its listener, a datagram socket takes it
+# as its peer. A server outside the guest is a stream: dial it, then send
+# the key its socket file holds. Each run finishes from the answer to the
+# last one's request, and the file is read again for the key.
 fn unix_connect(id: i64, va: u64, len: u64) -> i64
     match take_answer(id, NetVerb.Send)
         Some(head) =>
             if head.result != KEY_BYTES
                 return ECONNREFUSED
             g_socks.set_family(id, SockFamily.Unix(true))
+            g_unix_ends[id].peer = name_given(va, len)
             return 0
         None => pass
     match take_answer(id, NetVerb.Connect)
@@ -14267,21 +14334,44 @@ fn unix_connect(id: i64, va: u64, len: u64) -> i64
         Unix(keyed) =>
             if keyed
                 return EISCONN
-        Inet | Inet6 => pass
-    match unix_server(va, len)
-        Ok(file) =>
-            if served_in_guest(@file)
-                let dialed: i64 = loop_dial(id, file.addr)
-                if dialed == 0
-                    g_socks.set_family(id, SockFamily.Unix(true))
-                    g_unix_ends[id] = UnixEnd { path: dialed_path(va, len), served: false }
-                return dialed
+        Inet | Inet6 | UnixPacket => pass
+    let found: UnixPeer = match find_unix_peer(id, va, len)
+        Ok(p) => p
+        Err(e) => return e
+    match found
+        UnixPeer.Guest(server) => guest_connect(id, server)
+        UnixPeer.Outside(file) =>
+            if g_socks.is_datagram(id) or g_socks.is_packet(id)
+                return EPROTOTYPE
             if g_socks.peer_of(id).is_some()
                 return send_key(id, @file)
             var head: StageHead = StageHead.ask(NetVerb.Connect, id, SockKind.Stream)
             head.addr = file.addr
             stage_call(head)
-        Err(e) => e
+
+# Connect unix socket `id` to `server`, the guest's socket its name leads to.
+fn guest_connect(id: i64, server: i64) -> i64
+    let mine: u64 = match sock_type_of(id)
+        Ok(t) => t
+        Err(e) => return e
+    let theirs: u64 = match sock_type_of(server)
+        Ok(t) => t
+        Err(e) => return e
+    if mine != theirs
+        return EPROTOTYPE
+    let at: Inet4 = match g_socks.local_of(server)
+        Some(a) => a
+        None => return ECONNREFUSED
+    if g_socks.is_datagram(id)
+        g_socks.set_peer(id, at)
+        g_unix_ends[id].peer = g_unix_ends[server].own.addr()
+        return 0
+    let dialed: i64 = loop_dial(id, at)
+    if dialed == 0
+        if not g_socks.is_packet(id)
+            g_socks.set_family(id, SockFamily.Unix(true))
+        g_unix_ends[id].peer = g_unix_ends[server].own.addr()
+    dialed
 
 fn send_key(id: i64, file: @SockFile) -> i64
     let data: [u8] = stage_data(g_cur)
@@ -14289,25 +14379,41 @@ fn send_key(id: i64, file: @SockFile) -> i64
         data[i] = file.key[i]
     send_staged(id, SendTo { kind: SockKind.Stream, to: file.addr }, KEY_BYTES)
 
-# The server the guest's sockaddr_un at `va` names. ENOENT when nothing is
-# at its path, ECONNREFUSED when that is no socket file, EACCES when the
-# task may not write it.
-fn unix_server(va: u64, len: u64) -> Result<SockFile, i64>
-    var raw: [SOCKADDR_UN_MAX]u8 = [0; SOCKADDR_UN_MAX]
-    match read_unix_addr(va, len, @raw)?
-        Path(name) => read_sock_file(name)
-        Unbound => Err(ECONNREFUSED)
-        Malformed => Err(EINVAL)
+# Where a unix name leads.
+enum UnixPeer
+    Guest(i64)              # the guest's socket that bound it
+    Outside(SockFile)       # a server outside the guest, through its socket file
 
-# The path the sockaddr_un at `va` names, empty when it names none.
-fn dialed_path(va: u64, len: u64) -> PathBuf
+# Where the guest's sockaddr_un at `va` leads unix socket `id`. EINVAL when
+# it is malformed or names nothing; for a path ENOENT, EACCES or
+# ECONNREFUSED, as read_sock_file says; ECONNREFUSED when no socket holds
+# the name, or no socket of `id`'s type an abstract one.
+fn find_unix_peer(id: i64, va: u64, len: u64) -> Result<UnixPeer, i64>
+    var raw: [SOCKADDR_UN_MAX]u8 = [0; SOCKADDR_UN_MAX]
+    let found: UnixName = read_unix_addr(va, len, @raw)?
+    match found
+        Path(name) =>
+            let file: SockFile = read_sock_file(name)?
+            if not served_in_guest(@file)
+                return Ok(UnixPeer.Outside(file))
+            match unix_owner(file.addr)
+                Some(owner) => Ok(UnixPeer.Guest(owner))
+                None => Err(ECONNREFUSED)
+        Abstract(_) =>
+            let name: UnixAddr = match UnixAddr.of(found)
+                Some(n) => n
+                None => return Err(EINVAL)
+            match abstract_owner(@name, sock_type_of(id)?)
+                Some(owner) => Ok(UnixPeer.Guest(owner))
+                None => Err(ECONNREFUSED)
+        Unbound | Malformed => Err(EINVAL)
+
+# The name the sockaddr_un at `va` gives, unnamed when it gives none.
+fn name_given(va: u64, len: u64) -> UnixAddr
     var raw: [SOCKADDR_UN_MAX]u8 = [0; SOCKADDR_UN_MAX]
     match read_unix_addr(va, len, @raw)
-        Ok(found) =>
-            match found
-                Path(p) => PathBuf.from(p).unwrap_or(PathBuf.empty())
-                Unbound | Malformed => PathBuf.empty()
-        Err(_) => PathBuf.empty()
+        Ok(found) => UnixAddr.of(found).unwrap_or(UnixAddr.Unnamed)
+        Err(_) => UnixAddr.Unnamed
 
 # The name in the guest's sockaddr_un at `va`, copied into `raw`, which is
 # SOCKADDR_UN_MAX long: the name is a view into it.
@@ -14356,6 +14462,13 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
             let nowait: bool = g_socks.nonblock_of(id) or (flags & MSG_DONTWAIT) != 0
             return loop_send(stream, src, nowait, flags)
         None => pass
+    if g_socks.is_unix(id) and g_socks.is_datagram(id)
+        return match dest
+            Some(to) => unix_dgram_send(id, src, to)
+            None =>
+                match g_socks.peer_of(id)
+                    Some(to) => unix_dgram_send(id, src, to)
+                    None => ENOTCONN
     match loopback_target(id, dest)
         Some(to) => return dgram_send(id, src, to)
         None => pass
@@ -14613,6 +14726,26 @@ fn limit_ms(timeout_ns: Option<u64>) -> u64
         Some(ns) => (ns + (NS_PER_MS as u64) - 1) / (NS_PER_MS as u64)
         None => WAIT_NO_LIMIT
 
+# Where a send on socket `id` to the address at `va` goes. A unix datagram
+# socket's name leads to a guest datagram socket, else EPROTOTYPE. A
+# seqpacket socket sends to its peer whatever it is given, and a unix
+# stream takes no address: EISCONN once connected, else EOPNOTSUPP.
+fn read_dest(id: i64, va: u64, len: u64) -> Result<Option<Inet4>, i64>
+    if not g_socks.is_unix(id)
+        return Ok(Some(read_sockaddr(id, va, len, AddrUse.Dial)?))
+    if g_socks.is_packet(id)
+        return Ok(None)
+    if not g_socks.is_datagram(id)
+        return Err(if g_socks.peer_of(id).is_some() then EISCONN else EOPNOTSUPP)
+    match find_unix_peer(id, va, len)?
+        UnixPeer.Guest(target) =>
+            if not g_socks.is_datagram(target)
+                return Err(EPROTOTYPE)
+            match g_socks.local_of(target)
+                Some(at) => Ok(Some(at))
+                None => Err(ECONNREFUSED)
+        UnixPeer.Outside(_) => Err(EPROTOTYPE)
+
 fn linux_sendto(fd: u64, va: u64, len: u64, flags: u64, addr_va: u64, addr_len: u64) -> i64
     match pair_ends(fd)
         Some(ends) =>
@@ -14625,8 +14758,8 @@ fn linux_sendto(fd: u64, va: u64, len: u64, flags: u64, addr_va: u64, addr_len: 
         Err(e) => return e
     var dest: Option<Inet4> = None
     if addr_va != 0 and netlink_port(id).is_none()
-        match read_sockaddr(id, addr_va, addr_len, AddrUse.Dial)
-            Ok(a) => dest = Some(a)
+        match read_dest(id, addr_va, addr_len)
+            Ok(a) => dest = a
             Err(e) => return e
     sock_send(id, UserBuf.Flat(va, len), dest, flags)
 
@@ -14670,8 +14803,8 @@ fn linux_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64
         Err(e) => return e
     var dest: Option<Inet4> = None
     if msg.name != 0 and netlink_port(id).is_none()
-        match read_sockaddr(id, msg.name, msg.namelen, AddrUse.Dial)
-            Ok(a) => dest = Some(a)
+        match read_dest(id, msg.name, msg.namelen)
+            Ok(a) => dest = a
             Err(e) => return e
     sock_send(id, UserBuf.Vec(msg.iov, msg.iovlen), dest, flags)
 
@@ -14819,6 +14952,9 @@ fn linux_shutdown(fd: u64, how: u64) -> i64
     match g_loopback[id].stream
         Some(stream) => return loop_shutdown(id, stream, how)
         None => pass
+    # Linux's unix sockets take a shutdown connected or not.
+    if g_socks.is_unix(id)
+        return 0
     let kind: SockKind = match sock_kind(id)
         Ok(k) => k
         Err(e) => return e
@@ -14898,37 +15034,50 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
                 None => pass
             stage_call(head)
 
-# bind(2) of a unix stream to a path: the guest serves it on a loopback
-# address, which the socket file left at the path names, so a connect in
-# the guest finds it. A taken path is EADDRINUSE, as on Linux.
+# bind(2) of a unix socket to a name, which then leads to the loopback
+# address lxk gives the socket: the socket file left at a path names it,
+# and an abstract name is found among the guest's sockets. A taken name is
+# EADDRINUSE, as on Linux.
 fn unix_bind(id: i64, va: u64, len: u64) -> i64
-    match sock_kind(id)
-        Ok(kind) =>
-            match kind
-                SockKind.Stream => pass
-                SockKind.Dgram | SockKind.Ping | SockKind.Raw => return EOPNOTSUPP
-        Err(e) => return e
-    if g_socks.local_of(id).is_some()
+    if g_unix_ends[id].own.is_bound()
+        return EINVAL
+    let datagrams: bool = g_socks.is_datagram(id)
+    if not datagrams and g_socks.local_of(id).is_some()
         return EINVAL
     var raw: [SOCKADDR_UN_MAX]u8 = [0; SOCKADDR_UN_MAX]
-    let name: StrView = match read_unix_addr(va, len, @raw)
-        Ok(found) =>
-            match found
-                Path(p) => p
-                Unbound | Malformed => return EINVAL
+    let found: UnixName = match read_unix_addr(va, len, @raw)
+        Ok(f) => f
         Err(e) => return e
-    let kept: PathBuf = match PathBuf.from(name)
-        Ok(p) => p
-        Err(_) => return ENAMETOOLONG
-    let local: Inet4 = match g_socks.loopback_address()
-        Some(a) => a
-        None => return EADDRINUSE
-    let made: i64 = make_sock_file(name, local)
-    if made < 0
-        return made
+    let name: UnixAddr = match UnixAddr.of(found)
+        Some(n) => n
+        None => return EINVAL
+    let local: Inet4 = match unix_address(id)
+        Ok(a) => a
+        Err(e) => return e
+    match found
+        Path(path) =>
+            let made: i64 = make_sock_file(path, local)
+            if made < 0
+                return made
+        Abstract(_) =>
+            let kind: u64 = match sock_type_of(id)
+                Ok(t) => t
+                Err(e) => return e
+            if abstract_owner(@name, kind).is_some()
+                return EADDRINUSE
+        Unbound | Malformed => return EINVAL
     g_socks.set_local(id, local)
-    g_unix_ends[id] = UnixEnd { path: kept, served: true }
+    g_unix_ends[id].own = OwnName.Bound(name)
     0
+
+# The loopback address unix socket `id`'s name leads to: a datagram
+# socket's inbox, or a free one for a stream.
+fn unix_address(id: i64) -> Result<Inet4, i64>
+    if g_socks.is_datagram(id)
+        return bind_loopback(id)
+    match g_socks.loopback_address()
+        Some(a) => Ok(a)
+        None => Err(EADDRINUSE)
 
 # Socket files are made 0777 less the umask, as Linux makes a socket's.
 const SOCK_FILE_PERM: u64 = 511
@@ -15109,7 +15258,8 @@ fn accepted(id: i64, into: i64, peer: Inet4, addr_va: u64, len_va: u64, flags: u
     if into == id or g_socks.kind_of(into).is_none() or g_socks.peer_of(into).is_some()
         return EIO
     g_socks.set_family(into, g_socks.family_of(id))
-    g_unix_ends[into] = g_unix_ends[id]
+    let shared: OwnName = OwnName.Shared(g_unix_ends[id].own.addr())
+    g_unix_ends[into] = UnixEnd { own: shared, peer: unix_name_at(peer) }
     g_socks.set_peer(into, peer)
     match g_socks.local_of(id)
         Some(local) => g_socks.set_local(into, local)
@@ -15178,8 +15328,9 @@ fn linux_accept(fd: u64, addr_va: u64, len_va: u64, flags: u64) -> i64
 
 # A socketpair's ends are unnamed, as on Linux, and each is the other's peer.
 fn linux_sockname(fd: u64, va: u64, len_va: u64, peer: bool) -> i64
+    let unnamed: UnixAddr = UnixAddr.Unnamed
     match pair_of(fd)
-        Some(_) => return write_unix_name(va, len_va, "")
+        Some(_) => return write_unix_name(va, len_va, @unnamed)
         None => pass
     let id: i64 = match sock_id(fd)
         Ok(n) => n
@@ -15190,31 +15341,50 @@ fn linux_sockname(fd: u64, va: u64, len_va: u64, peer: bool) -> i64
     if g_socks.is_unix(id)
         if peer and g_socks.peer_of(id).is_none()
             return ENOTCONN
-        let end: @UnixEnd = @g_unix_ends[id]
-        let named: bool = end.served != peer
-        return write_unix_name(va, len_va, if named then end.path.view() else "")
+        if peer
+            return write_unix_name(va, len_va, @g_unix_ends[id].peer)
+        let own: UnixAddr = g_unix_ends[id].own.addr()
+        return write_unix_name(va, len_va, @own)
     if not peer
         return put_sockaddr(id, va, len_va, g_socks.local_of(id).unwrap_or(Inet4.any()))
     match g_socks.peer_of(id)
         Some(p) => put_sockaddr(id, va, len_va, p)
         None => ENOTCONN
 
-# The path at either end of a unix socket the guest serves: a server's and
-# each connection it accepts are named, and a client's peer is. Every
-# other end is unnamed, as an unbound one is on Linux.
+# How a unix socket has its own name.
+enum OwnName
+    Unbound
+    Bound(UnixAddr)         # it bound the name: a connect or a send to it arrives here
+    Shared(UnixAddr)        # its listener's, which accepted it
+
+impl OwnName
+    # What getsockname gives.
+    fn addr(self: @OwnName) -> UnixAddr
+        match *self
+            Unbound => UnixAddr.Unnamed
+            Bound(a) => a
+            Shared(a) => a
+
+    fn is_bound(self: @OwnName) -> bool
+        match *self
+            Bound(_) => true
+            Unbound | Shared => false
+
+# The names at either end of a unix socket: its own and its peer's, which
+# getpeername gives.
 struct UnixEnd
-    path: PathBuf
-    served: bool                # the path is the socket's own, not its peer's
+    own: OwnName
+    peer: UnixAddr
 
 impl UnixEnd
     fn unnamed() -> UnixEnd
-        UnixEnd { path: PathBuf.empty(), served: false }
+        UnixEnd { own: OwnName.Unbound, peer: UnixAddr.Unnamed }
 
 var g_unix_ends: [SOCK_CAP]UnixEnd
 
-# The AF_UNIX address naming `name`: its family, the path and a NUL, or
-# the family alone when `name` is empty.
-fn write_unix_name(va: u64, len_va: u64, name: StrView) -> i64
+# The sockaddr_un of `name` into the caller's at `va`, cut to the length at
+# `len_va`, which then says its whole size.
+fn write_unix_name(va: u64, len_va: u64, name: @UnixAddr) -> i64
     if len_va == 0
         return EFAULT
     let room: i64 = match read_user_int(len_va)
@@ -15222,21 +15392,58 @@ fn write_unix_name(va: u64, len_va: u64, name: StrView) -> i64
         Err(e) => return e
     if room < 0
         return EINVAL
-    var raw: [SOCKADDR_UN_MAX]u8 = [0; SOCKADDR_UN_MAX]
-    raw[0] = AF_UNIX as u8
-    var size: i64 = 2
-    if name.len > 0
-        if name.len + 3 > raw.len
-            return ENAMETOOLONG
-        for i in 0..name.len
-            raw[2 + i] = name.get(i)
-        size = name.len + 3
-    let n: i64 = if room < size then room else size
+    let addr: SockaddrUn = name.sockaddr()
+    let bytes: [u8] = addr.view()
+    let n: i64 = if room < bytes.len then room else bytes.len
     if n > 0
-        let wrote: i64 = copy_to_user_at(va, @raw, 0, n)
+        let wrote: i64 = copy_to_user_at(va, bytes, 0, n)
         if wrote < 0
             return wrote
-    store_user_i32(len_va, size)
+    store_user_i32(len_va, bytes.len)
+
+# The unix sender of a datagram, from `from`, into the sockaddr at `va`. As
+# on Linux, one that is unnamed gives no address at all: length 0.
+fn write_unix_sender(va: u64, len_va: u64, from: Inet4) -> i64
+    if va == 0
+        return 0
+    let name: UnixAddr = unix_name_at(from)
+    match name
+        Unnamed => store_user_i32(len_va, 0)
+        Path | Abstract => write_unix_name(va, len_va, @name)
+
+# The unix socket that bound loopback address `addr`, the one lxk gave it:
+# where a name that leads there arrives.
+fn unix_owner(addr: Inet4) -> Option<i64>
+    for id in 0..SOCK_CAP
+        if g_socks.is_unix(id) and g_unix_ends[id].own.is_bound() and g_socks.bound_to(id, addr)
+            return Some(id)
+    None
+
+# The unix socket of SO_TYPE `kind` bound to abstract name `name`. As on
+# Linux, each type has abstract names of its own.
+fn abstract_owner(name: @UnixAddr, kind: u64) -> Option<i64>
+    for id in 0..SOCK_CAP
+        if not g_socks.is_unix(id) or sock_type_of(id).unwrap_or(0) != kind
+            continue
+        match g_unix_ends[id].own
+            Bound(held) =>
+                if held.eq(name)
+                    return Some(id)
+            Unbound | Shared => pass
+    None
+
+# The name of the unix socket on loopback address `addr`: a sender's, or a
+# client's. Unnamed when it bound none or has closed since.
+fn unix_name_at(addr: Inet4) -> UnixAddr
+    match unix_owner(addr)
+        Some(id) => g_unix_ends[id].own.addr()
+        None => UnixAddr.Unnamed
+
+# SO_TYPE of open socket `id`.
+fn sock_type_of(id: i64) -> Result<u64, i64>
+    if g_socks.is_packet(id)
+        return Ok(SOCK_SEQPACKET)
+    Ok(sock_kind(id)?.sock_type())
 
 # The socketpair `fd` is one end of, or None for any other descriptor.
 fn pair_of(fd: u64) -> Option<i64>
@@ -15289,8 +15496,7 @@ fn sockopt_value(fd: u64, level: u64, name: u64) -> Result<OptValue, i64>
         None => pass
     let id: i64 = sock_id(fd)?
     if level == SOL_SOCKET and name == SO_TYPE
-        let kind: SockKind = sock_kind(id)?
-        return Ok(OptValue.Int(kind.sock_type() as i64))
+        return Ok(OptValue.Int(sock_type_of(id)? as i64))
     match g_socks.options_of(id)
         Some(opts) => Ok(opts.get(level, name))
         None => Err(EBADF)

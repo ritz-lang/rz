@@ -3884,6 +3884,201 @@ static void test_socket_errnos(void) {
     sys1(SYS_close, tcp);
     sys1(SYS_close, udp);
 }
+
+#define SYS_sendto 44
+#define SYS_recvfrom 45
+#define EPROTOTYPE 91
+#define EADDRINUSE 98
+#define ECONNREFUSED 111
+
+struct sun_raw {
+    unsigned short family;
+    char path[108];
+};
+
+/* `name` as a sockaddr_un in `a`, a path or an abstract name: its length. */
+static int unix_addr(struct sun_raw *a, const char *name, int abstract) {
+    char *raw = (char *)a;
+    for (unsigned i = 0; i < sizeof *a; i++)
+        raw[i] = 0;
+    a->family = 1;
+    int n = 0;
+    for (; name[n]; n++)
+        a->path[abstract + n] = name[n];
+    return 3 + n;
+}
+
+/* True when the `len` bytes at `got` are the name `want`, `want_len` long. */
+static int same_name(const struct sun_raw *got, int len, const struct sun_raw *want, int want_len) {
+    if (len != want_len)
+        return 0;
+    const char *g = (const char *)got, *w = (const char *)want;
+    for (int i = 0; i < len; i++)
+        if (g[i] != w[i])
+            return 0;
+    return 1;
+}
+
+static i64 sock_type(i64 fd) {
+    int v = -1, vlen = 4;
+    i64 r = sys5(SYS_getsockopt, fd, 1, 3, &v, &vlen);
+    return r < 0 ? r : v;
+}
+
+/* AF_UNIX SOCK_DGRAM sockets made by socket(): named by a path or an
+   abstract name, each datagram from its sender's name, which a reply goes
+   to, and refused as Linux refuses (LTP's bind05 and connect03). */
+static void test_unix_datagrams(void) {
+    const char *pa = "/tmp/c6-dgram-a", *pb = "/tmp/c6-dgram-b";
+    const char *pl = "/tmp/c6-unix-listen", *pn = "/tmp/c6-unix-idle";
+    sys1(SYS_unlink, pa);
+    sys1(SYS_unlink, pb);
+    sys1(SYS_unlink, pl);
+    sys1(SYS_unlink, pn);
+    struct sun_raw a, b, ab, none, got;
+    int alen = unix_addr(&a, pa, 0), blen = unix_addr(&b, pb, 0);
+    int ablen = unix_addr(&ab, "c6-dgram", 1), nonelen = unix_addr(&none, "c6-nobody", 1);
+    i64 x = sys3(SYS_socket, 1, 2 | 0x80000, 0);
+    i64 y = sys3(SYS_socket, 1, 2, 0);
+    i64 z = sys3(SYS_socket, 1, 2, 0);
+    check("unix datagram sockets", x >= 0 && y >= 0 && z >= 0, x < 0 ? x : y < 0 ? y : z);
+    i64 r = sys3(SYS_bind, x, &a, alen);
+    check("a unix datagram socket binds a path", r == 0, r);
+    r = sys3(SYS_bind, x, &b, blen);
+    check("and only once", r == -EINVAL, r);
+    r = sys3(SYS_bind, y, &a, alen);
+    check("a taken path", r == -EADDRINUSE, r);
+    r = sys3(SYS_bind, y, &ab, ablen);
+    check("a unix datagram socket binds an abstract name", r == 0, r);
+    r = sys3(SYS_bind, z, &ab, ablen);
+    check("a taken abstract name", r == -EADDRINUSE, r);
+    int len = sizeof got;
+    r = sys3(SYS_getsockname, y, &got, &len);
+    check("getsockname gives the abstract name", r == 0 && same_name(&got, len, &ab, ablen), r);
+    len = sizeof got;
+    r = sys3(SYS_getsockname, x, &got, &len);
+    check("and the path with its NUL", r == 0 && same_name(&got, len, &a, alen), r);
+
+    char buf[16] = {0};
+    r = sys6(SYS_sendto, y, (i64)"ping", 4, 0, (i64)&a, alen);
+    check("sendto a path", r == 4, r);
+    len = sizeof got;
+    r = sys6(SYS_recvfrom, x, (i64)buf, sizeof buf, MSG_DONTWAIT, (i64)&got, (i64)&len);
+    check("recvfrom names the sender", r == 4 && buf[0] == 'p' && same_name(&got, len, &ab, ablen), r);
+    r = sys6(SYS_sendto, x, (i64)"pong!", 5, 0, (i64)&got, len);
+    check("a reply goes to the sender's name", r == 5, r);
+    len = sizeof got;
+    r = sys6(SYS_recvfrom, y, (i64)buf, sizeof buf, MSG_DONTWAIT, (i64)&got, (i64)&len);
+    check("and comes from the path", r == 5 && buf[4] == '!' && same_name(&got, len, &a, alen), r);
+    r = sys6(SYS_sendto, z, (i64)"anon", 4, 0, (i64)&ab, ablen);
+    len = sizeof got;
+    i64 rr = sys6(SYS_recvfrom, y, (i64)buf, sizeof buf, MSG_DONTWAIT, (i64)&got, (i64)&len);
+    check("an unbound sender has no address", r == 4 && rr == 4 && len == 0, len);
+    r = sys6(SYS_sendto, z, (i64)"x", 1, 0, 0, 0);
+    check("a send with no peer", r == -ENOTCONN, r);
+    r = sys6(SYS_sendto, z, (i64)"x", 1, 0, (i64)&none, nonelen);
+    check("a send to a name nothing holds", r == -ECONNREFUSED, r);
+
+    r = sys3(SYS_connect, x, &ab, ablen);
+    check("connect to an abstract name", r == 0, r);
+    len = sizeof got;
+    r = sys3(SYS_getpeername, x, &got, &len);
+    check("getpeername gives it", r == 0 && same_name(&got, len, &ab, ablen), r);
+    r = sys6(SYS_sendto, z, (i64)"x", 1, 0, (i64)&a, alen);
+    check("a socket connected elsewhere hears only its peer", r == -EPERM, r);
+    r = sys6(SYS_sendto, y, (i64)"y", 1, 0, (i64)&a, alen);
+    check("its peer may send", r == 1, r);
+    r = sys3(SYS_read, x, buf, sizeof buf);
+    check("read takes it", r == 1 && buf[0] == 'y', r);
+    r = sys3(SYS_write, x, "w", 1);
+    check("write sends to the peer", r == 1, r);
+    r = sys3(SYS_read, y, buf, sizeof buf);
+    check("which reads it", r == 1 && buf[0] == 'w', r);
+    r = sock_type(x);
+    check("SO_TYPE of a unix datagram socket", r == 2, r);
+
+    i64 s = sys3(SYS_socket, 1, 1, 0);
+    struct sun_raw l, n;
+    int llen = unix_addr(&l, pl, 0), nlen = unix_addr(&n, pn, 0);
+    r = sys3(SYS_bind, s, &l, llen);
+    i64 lr = sys2(SYS_listen, s, 4);
+    check("a unix stream listens", r == 0 && lr == 0, r ? r : lr);
+    r = sys3(SYS_connect, z, &l, llen);
+    check("a datagram socket connects to no stream", r == -EPROTOTYPE, r);
+    r = sys6(SYS_sendto, z, (i64)"x", 1, 0, (i64)&l, llen);
+    check("nor sends to one", r == -EPROTOTYPE, r);
+    i64 t = sys3(SYS_socket, 1, 1, 0);
+    r = sys3(SYS_connect, t, &a, alen);
+    check("a stream connects to no datagram socket", r == -EPROTOTYPE, r);
+    i64 idle = sys3(SYS_socket, 1, 1, 0);
+    r = sys3(SYS_bind, idle, &n, nlen);
+    i64 cr = sys3(SYS_connect, t, &n, nlen);
+    check("a stream that does not listen refuses", r == 0 && cr == -ECONNREFUSED, cr);
+    r = sys3(SYS_connect, t, &none, nonelen);
+    check("an abstract name nothing holds refuses", r == -ECONNREFUSED, r);
+    r = sys2(SYS_shutdown, z, 1);
+    check("shutdown of an unconnected unix socket", r == 0, r);
+    i64 closed[] = {x, y, z, s, t, idle};
+    for (unsigned i = 0; i < sizeof closed / sizeof closed[0]; i++)
+        sys1(SYS_close, closed[i]);
+    i64 w = sys3(SYS_socket, 1, 2, 0);
+    r = sys3(SYS_bind, w, &ab, ablen);
+    check("a closed socket's abstract name is free", r == 0, r);
+    r = sys6(SYS_sendto, w, (i64)"x", 1, 0, (i64)&a, alen);
+    check("a send to a closed socket's path", r == -ECONNREFUSED, r);
+    sys1(SYS_close, w);
+    sys1(SYS_unlink, pa);
+    sys1(SYS_unlink, pl);
+    sys1(SYS_unlink, pn);
+}
+
+/* AF_UNIX SOCK_SEQPACKET: a connection that keeps each message whole
+   (LTP's bind04). */
+static void test_unix_seqpacket(void) {
+    struct sun_raw at, got;
+    int atlen = unix_addr(&at, "c6-seqpacket", 1);
+    i64 srv = sys3(SYS_socket, 1, 5, 0);
+    i64 r = sys3(SYS_bind, srv, &at, atlen);
+    i64 lr = sys2(SYS_listen, srv, 4);
+    check("a seqpacket socket binds and listens", srv >= 0 && r == 0 && lr == 0, srv < 0 ? srv : r ? r : lr);
+    i64 cli = sys3(SYS_socket, 1, 5, 0);
+    r = sys3(SYS_connect, cli, &at, atlen);
+    check("a seqpacket socket connects", r == 0, r);
+    int len = sizeof got;
+    i64 acc = sys3(SYS_accept, srv, &got, &len);
+    check("and is accepted, unnamed", acc >= 0 && len == 2, acc);
+    r = sys6(SYS_sendto, cli, (i64)"first", 5, 0, 0, 0);
+    i64 r2 = sys6(SYS_sendto, cli, (i64)"second", 6, 0, 0, 0);
+    check("two messages", r == 5 && r2 == 6, r);
+    char buf[16] = {0};
+    r = sys3(SYS_read, acc, buf, 3);
+    check("a short read takes part of one message", r == 3 && buf[2] == 'r', r);
+    r = sys3(SYS_read, acc, buf, sizeof buf);
+    check("and drops the rest of it", r == 6 && buf[0] == 's' && buf[5] == 'd', r);
+    r = sock_type(cli);
+    i64 ra = sock_type(acc);
+    check("SO_TYPE of seqpacket sockets", r == 5 && ra == 5, r == 5 ? ra : r);
+    len = sizeof got;
+    r = sys3(SYS_getpeername, cli, &got, &len);
+    check("the client's peer is the server's name", r == 0 && same_name(&got, len, &at, atlen), r);
+    len = sizeof got;
+    r = sys3(SYS_getsockname, acc, &got, &len);
+    check("and so is the accepted socket's own", r == 0 && same_name(&got, len, &at, atlen), r);
+    i64 st = sys3(SYS_socket, 1, 1, 0);
+    r = sys3(SYS_connect, st, &at, atlen);
+    check("an abstract name leads only to its own type", r == -ECONNREFUSED, r);
+    r = sys3(SYS_bind, st, &at, atlen);
+    check("so a stream may bind a seqpacket socket's", r == 0, r);
+    r = sys3(SYS_write, acc, "r", 1);
+    i64 back = sys3(SYS_read, cli, buf, sizeof buf);
+    check("the server answers", r == 1 && back == 1 && buf[0] == 'r', back);
+    sys1(SYS_close, cli);
+    r = sys3(SYS_read, acc, buf, sizeof buf);
+    check("a closed peer ends the connection", r == 0, r);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, srv);
+    sys1(SYS_close, st);
+}
 #define O_NONBLOCK 04000
 #define O_CLOEXEC 02000000
 #define CLONE_VM_VFORK 0x4111 /* CLONE_VM | CLONE_VFORK | SIGCHLD */
@@ -5671,6 +5866,8 @@ int main(void) {
     test_control_buffer();
     test_batch_calls();
     test_socket_errnos();
+    test_unix_datagrams();
+    test_unix_seqpacket();
     test_sockets_sent_to_themselves();
     test_wait_and_priority();
     test_read_ahead_coherence();
