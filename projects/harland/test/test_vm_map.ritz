@@ -13,8 +13,8 @@ import vm.guest {
 }
 import vm.limits { NPT_PER_VM }
 import vm.map {
-    VmMap, NptPages, NptError, NPT_LEAF, NPT_TABLE, VM_PAGE, LEAF_WRITE, leaf_bits, npt_device_leaf,
-    ept_device_leaf,
+    VmMap, NptPages, NptError, NestedFault, NPT_LEAF, NPT_TABLE, VM_PAGE, LEAF_WRITE, leaf_bits,
+    npt_device_leaf, ept_device_leaf, npf_absent, ept_absent,
 }
 import vm.vmx_ctl { VMX_EPT_LEAF, VMX_EPT_TABLE }
 
@@ -23,8 +23,8 @@ const USER_VA: u64 = 0x800000000
 const HOST_PA: u64 = 0x200000
 
 [[test_helper]]
-fn added(map: @&VmMap, gpa: u64, user: u64, host: u64, bytes: u64)
-    match map.add(gpa, user, host, bytes)
+fn added(map: @&VmMap, gpa: u64, user: u64, bytes: u64)
+    match map.add(gpa, user, bytes)
         Ok(_) => pass
         Err(_) =>
             assert false, "the span fits the map"
@@ -32,7 +32,7 @@ fn added(map: @&VmMap, gpa: u64, user: u64, host: u64, bytes: u64)
 [[test]]
 fn test_vm_map_translates_bytes_inside_one_span() -> i32
     var map: VmMap = VmMap.new()
-    added(@&map, GUEST_GPA, USER_VA, HOST_PA, VM_PAGE)
+    added(@&map, GUEST_GPA, USER_VA, VM_PAGE)
     match map.translate(GUEST_GPA, 1)
         Some(u) =>
             assert u == USER_VA, "the first guest byte"
@@ -52,7 +52,7 @@ fn test_vm_map_translates_bytes_inside_one_span() -> i32
 [[test]]
 fn test_vm_map_rejects_a_bad_span() -> i32
     var map: VmMap = VmMap.new()
-    match map.add(GUEST_GPA, USER_VA, HOST_PA, 0)
+    match map.add(GUEST_GPA, USER_VA, 0)
         Err(e) =>
             match e
                 Empty => pass
@@ -60,7 +60,7 @@ fn test_vm_map_rejects_a_bad_span() -> i32
                     assert false, "a zero length is empty"
         Ok(_) =>
             assert false, "a zero length is refused"
-    match map.add(GUEST_GPA + 1, USER_VA, HOST_PA, VM_PAGE)
+    match map.add(GUEST_GPA + 1, USER_VA, VM_PAGE)
         Err(e) =>
             match e
                 Align => pass
@@ -68,7 +68,7 @@ fn test_vm_map_rejects_a_bad_span() -> i32
                     assert false, "a misaligned guest address is align"
         Ok(_) =>
             assert false, "a misaligned guest address is refused"
-    match map.add(GUEST_GPA, USER_VA, HOST_PA, 1)
+    match map.add(GUEST_GPA, USER_VA, 1)
         Err(e) =>
             match e
                 Align => pass
@@ -76,7 +76,7 @@ fn test_vm_map_rejects_a_bad_span() -> i32
                     assert false, "a short length is align"
         Ok(_) =>
             assert false, "a short length is refused"
-    match map.add(0xFFFFFFFFFFFFF000, USER_VA, HOST_PA, VM_PAGE * 2)
+    match map.add(0xFFFFFFFFFFFFF000, USER_VA, VM_PAGE * 2)
         Err(e) =>
             match e
                 Overflow => pass
@@ -84,8 +84,8 @@ fn test_vm_map_rejects_a_bad_span() -> i32
                     assert false, "a wrapping run is overflow"
         Ok(_) =>
             assert false, "a wrapping run is refused"
-    added(@&map, GUEST_GPA, USER_VA, HOST_PA, VM_PAGE)
-    match map.add(GUEST_GPA, USER_VA + VM_PAGE, HOST_PA + VM_PAGE, VM_PAGE)
+    added(@&map, GUEST_GPA, USER_VA, VM_PAGE)
+    match map.add(GUEST_GPA, USER_VA + VM_PAGE, VM_PAGE)
         Err(e) =>
             match e
                 Overlap => pass
@@ -95,9 +95,9 @@ fn test_vm_map_rejects_a_bad_span() -> i32
             assert false, "an overlapping run is refused"
     var n: i64 = 1
     while n < 8
-        added(@&map, GUEST_GPA + (n as u64) * VM_PAGE, USER_VA + (n as u64) * VM_PAGE, HOST_PA + (n as u64) * VM_PAGE, VM_PAGE)
+        added(@&map, GUEST_GPA + (n as u64) * VM_PAGE, USER_VA + (n as u64) * VM_PAGE, VM_PAGE)
         n += 1
-    match map.add(GUEST_GPA + 8 * VM_PAGE, USER_VA + 8 * VM_PAGE, HOST_PA + 8 * VM_PAGE, VM_PAGE)
+    match map.add(GUEST_GPA + 8 * VM_PAGE, USER_VA + 8 * VM_PAGE, VM_PAGE)
         Err(e) =>
             match e
                 Full => pass
@@ -293,7 +293,7 @@ fn test_leaf_bits_keeps_write_only_for_a_writable_page() -> i32
 [[test]]
 fn test_vm_map_lends_only_the_owner_bytes_in_a_span() -> i32
     var map: VmMap = VmMap.new()
-    added(@&map, GUEST_GPA, USER_VA, HOST_PA, 2 * VM_PAGE)
+    added(@&map, GUEST_GPA, USER_VA, 2 * VM_PAGE)
     assert map.lends(USER_VA, VM_PAGE), "the first page"
     assert map.lends(USER_VA + VM_PAGE, VM_PAGE), "the last page"
     assert map.lends(USER_VA - VM_PAGE, 2 * VM_PAGE), "a range that ends inside the span"
@@ -307,8 +307,8 @@ fn test_vm_map_lends_only_the_owner_bytes_in_a_span() -> i32
 fn test_vm_map_mapped_bytes_sums_every_span() -> i32
     var map: VmMap = VmMap.new()
     assert map.mapped_bytes() == 0, "an empty map"
-    added(@&map, GUEST_GPA, USER_VA, HOST_PA, 2 * VM_PAGE)
-    added(@&map, GUEST_GPA + 16 * VM_PAGE, USER_VA + 16 * VM_PAGE, HOST_PA, 3 * VM_PAGE)
+    added(@&map, GUEST_GPA, USER_VA, 2 * VM_PAGE)
+    added(@&map, GUEST_GPA + 16 * VM_PAGE, USER_VA + 16 * VM_PAGE, 3 * VM_PAGE)
     assert map.mapped_bytes() == 5 * VM_PAGE, "two spans"
     0
 
@@ -399,4 +399,47 @@ fn test_device_leaves_are_uncached_and_keep_their_other_bits() -> i32
     let ept: u64 = ept_device_leaf(HOST_PA | VMX_EPT_LEAF)
     assert (ept & 0x38) == 0, "memory type UC"
     assert (ept | 0x38) == (HOST_PA | VMX_EPT_LEAF | 0x38), "the address and permissions"
+    0
+
+# The user page a nested fault backs, or 0 when the fault is the guest's.
+[[test_helper]]
+fn backed_page(map: @VmMap, gpa: u64, absent: bool) -> u64
+    match map.fault_at(gpa, absent)
+        Back(user) => user
+        Stray => 0
+
+# A guest page whose owner page nobody touched has no leaf: its first
+# access faults, and the host backs the owner's page then.
+[[test]]
+fn test_a_fault_on_an_unbacked_page_of_a_span_backs_the_owners_page() -> i32
+    var map: VmMap = VmMap.new()
+    added(@&map, GUEST_GPA, USER_VA, 4 * VM_PAGE)
+    assert backed_page(@map, GUEST_GPA, true) == USER_VA, "the first page"
+    let last_byte: u64 = GUEST_GPA + 3 * VM_PAGE + 17
+    assert backed_page(@map, last_byte, true) == USER_VA + 3 * VM_PAGE, "a byte backs its page"
+    0
+
+[[test]]
+fn test_a_fault_outside_the_spans_or_on_a_present_leaf_is_the_guests() -> i32
+    var map: VmMap = VmMap.new()
+    added(@&map, GUEST_GPA, USER_VA, 4 * VM_PAGE)
+    assert backed_page(@map, GUEST_GPA + 4 * VM_PAGE, true) == 0, "past the span"
+    assert backed_page(@map, GUEST_GPA - VM_PAGE, true) == 0, "below it"
+    # A present leaf that faults is a write to a page the owner may not
+    # write: backing it again would change nothing.
+    assert backed_page(@map, GUEST_GPA, false) == 0, "a present leaf"
+    0
+
+# SVM's EXITINFO1 is a page-fault error code: bit 0 is set when the leaf
+# was present. EPT's qualification has the leaf's read, write and execute
+# permissions in bits 3 to 5, all clear when there was none.
+[[test]]
+fn test_each_backend_says_when_a_nested_leaf_was_absent() -> i32
+    assert npf_absent(0x4), "a user read of no leaf"
+    assert npf_absent(0x100000006), "a write of no leaf during a guest walk"
+    assert not npf_absent(0x7), "a write to a read-only leaf"
+    assert ept_absent(0x1), "a read of no leaf"
+    assert ept_absent(0x182), "a write of no leaf, the address valid"
+    assert not ept_absent(0x0A), "a write to a readable leaf"
+    assert not ept_absent(0x21), "a read of an execute-only leaf"
     0

@@ -1323,13 +1323,40 @@ pub fn vmm_is_demand_page(vaddr: u64) -> bool
     let pt_entry: u64 = vmm_get_entry(pt_phys, vmm_pt_index(vaddr))
     (pt_entry & (PTE_PRESENT | PTE_DEMAND)) == PTE_DEMAND
 
+# What a user page of a space holds, read without touching it.
+pub enum UserPage
+    Mapped(u64)         # a present page: its leaf
+    Untouched(u64)      # a demand page: the leaf it will have, less its frame
+    Absent              # nothing, or a huge page
+
+# What `pml4` holds at vaddr's 4 KiB page. An untouched demand page stays
+# untouched and takes no frame: a VM lends such pages to its guest, which
+# backs each on its first touch.
+pub fn vmm_user_page(pml4: u64, vaddr: u64) -> UserPage
+    let pt_phys: u64 = match vmm_leaf_table_in(pml4, vaddr)
+        Some(t) => t
+        None => return UserPage.Absent
+    let leaf: u64 = vmm_get_entry(pt_phys, vmm_pt_index(vaddr))
+    if (leaf & PTE_PRESENT) != 0
+        return UserPage.Mapped(leaf)
+    if (leaf & PTE_DEMAND) != 0
+        return UserPage.Untouched((leaf & ~PTE_DEMAND) | PTE_PRESENT)
+    UserPage.Absent
+
 # Give the untouched demand page holding vaddr in the walk PML4 a zeroed
 # frame, mapped with the flags it was reserved with: the frame. Zeroed
 # through the physmap before it is mapped, so no process sees what its last
 # owner left. Two CPUs faulting the same page race on one compare-exchange
 # of the leaf: the loser frees its frame and returns the winner's.
 pub fn vmm_fault_in(vaddr: u64) -> Result<u64, DemandError>
-    let pt_phys: u64 = match vmm_leaf_table_in(vmm_pml4_phys(), vaddr)
+    vmm_fault_in_of(vmm_pml4_phys(), vaddr)
+
+# vmm_fault_in in `pml4`, which need not be this CPU's: a VM's nested fault
+# backs its owner's page on whichever CPU runs the vCPU. The frame is
+# charged to `pml4`'s job. A leaf that was not present is in no TLB, so no
+# CPU needs a flush.
+pub fn vmm_fault_in_of(pml4: u64, vaddr: u64) -> Result<u64, DemandError>
+    let pt_phys: u64 = match vmm_leaf_table_in(pml4, vaddr)
         Some(t) => t
         None => return Err(DemandError.NotDemand)
     let leaf: *u64 = phys_to_virt(pt_phys + vmm_pt_index(vaddr) * 8) as *u64
@@ -1339,7 +1366,7 @@ pub fn vmm_fault_in(vaddr: u64) -> Result<u64, DemandError>
     let mapped_flags: u64 = (reserved & ~PTE_DEMAND) | PTE_PRESENT
     var counted: Option<i32> = None
     if owned_leaf(vaddr, mapped_flags)
-        counted = match resident_charge_one(vmm_pml4_phys())
+        counted = match resident_charge_one(pml4)
             Ok(slot) => slot
             Err(hit) => return Err(DemandError.AtLimit(hit.job))
     let frame: u64 = pmm_alloc_page()

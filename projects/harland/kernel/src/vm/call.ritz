@@ -18,10 +18,10 @@ import cap.types {
 }
 import io { enable_interrupts, disable_interrupts, interrupts_enabled, cpu_pause }
 import klog { klog, klog_dec }
-import mm.pmm { pmm_alloc_page, pmm_free_page }
+import mm.pmm { pmm_alloc_page, pmm_free_page, pmm_get_free_pages }
 import mm.vmm {
     PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_ACCESSED, PTE_DIRTY,
-    vmm_map_page, vmm_unmap_page, phys_to_virt,
+    vmm_map_page, vmm_unmap_page, phys_to_virt, vmm_reserve_demand_pages, vmm_is_demand_page,
 }
 import proc.table { proc_current_pid }
 import proc.waitset { irq_object_vector }
@@ -289,6 +289,36 @@ fn sec_unmap_keeps_guest_frame(vm: i64) -> bool
     klog(if next == frame then " frame reused\n" else " frame kept\n")
     next != frame
 
+# 16 MiB of pid 1's address space that nothing touches, mapped into the
+# boot guest above its other pages.
+const LAZY_USER: u64 = 0x900000000
+const LAZY_GPA: u64 = 0x10000000
+const LAZY_PAGES: u64 = 4096
+# The owner's tables for the reservation: eight page tables, a directory
+# and a PDPT. Nothing else may be taken.
+const LAZY_TABLES_MAX: u64 = 10
+
+# A guest's memory is backed as the guest touches it: a map of owner pages
+# nobody has touched takes no frame for them, and leaves them untouched.
+# The owner's tables for the reservation are all it costs.
+fn untouched_map_takes_no_frames(vm: i64) -> bool
+    let before: u64 = pmm_get_free_pages()
+    if vmm_reserve_demand_pages(LAZY_USER, LAZY_PAGES, PTE_WRITABLE | PTE_USER) != LAZY_PAGES
+        return vm_fail("lazy reserve", 0)
+    let mapped: i64 = sys_vm_map_handler(vm as u64, LAZY_GPA, LAZY_USER, LAZY_PAGES * GUEST_LEN)
+    let after: u64 = pmm_get_free_pages()
+    let taken: u64 = if after < before then before - after else 0
+    let last: u64 = LAZY_USER + (LAZY_PAGES - 1) * GUEST_LEN
+    let untouched: bool = vmm_is_demand_page(LAZY_USER) and vmm_is_demand_page(last)
+    klog("[vm] a map of 16 MiB nobody touched took ")
+    klog_dec(taken as i64)
+    klog(" frames\n")
+    if mapped != 0
+        return vm_fail("lazy map", mapped)
+    if not untouched
+        return vm_fail("lazy map touched the owner's pages", 0)
+    taken <= LAZY_TABLES_MAX
+
 const SEC_USER_AT: i64 = 0x320
 
 fn put_mov32(image: [u8], at: i64, opcode: u8, imm: u32) -> i64
@@ -477,6 +507,9 @@ pub fn vm_boot_test() -> bool
     if not refused_call or not kept_frame
         pmm_free_page(page)
         return vm_fail("sec", 0)
+    if not untouched_map_takes_no_frames(vm)
+        pmm_free_page(page)
+        return vm_fail("lazy", 0)
     if sys_vcpu_regs_handler(vcpu as u64, 1, 0, 0) != 0
         pmm_free_page(page)
         return vm_fail("rip0", 0)

@@ -18,7 +18,8 @@ import mm.vmm {
     vmm_set_physmap_offset, vmm_set_walk_pml4, vmm_reserve_demand_page,
     vmm_reserve_demand_pages, vmm_first_in_use,
     vmm_is_demand_page, vmm_leaf_in_use, vmm_fault_in, vmm_unmap_page,
-    vmm_virt_to_phys, vmm_pte_in, vmm_zero_frame, vmm_zero_frames, phys_to_virt
+    vmm_virt_to_phys, vmm_pte_in, vmm_zero_frame, vmm_zero_frames, phys_to_virt,
+    vmm_fault_in_of, vmm_user_page, UserPage
 }
 
 # The kernel's is arch/x86_64/percpu.ritz cpu_index.
@@ -282,4 +283,79 @@ fn test_zero_frames_clears_a_run_and_stops_at_its_end() -> i32
     assert words_left(run + 3 * PAGE_SIZE, 1) == WORDS, "the fourth is untouched"
     vmm_zero_frames(run + 3 * PAGE_SIZE, 0)
     assert words_left(run + 3 * PAGE_SIZE, 1) == WORDS, "no frames: nothing written"
+    0
+
+# What vmm_user_page says of `va` in `pml4`, by name.
+fn user_page_kind(pml4: u64, va: u64) -> StrView
+    match vmm_user_page(pml4, va)
+        Mapped(_) => "Mapped"
+        Untouched(_) => "Untouched"
+        Absent => "Absent"
+
+# A VM's nested fault is taken on whatever CPU runs the vCPU: its walk
+# PML4 need not be the owner's, so the fault names the owner's table.
+[[test]]
+fn test_fault_in_of_backs_the_page_in_the_named_space_alone() -> i32
+    let owner: u64 = fresh()
+    assert reserve(VA), "reserve in the owner's space"
+    let other: u64 = pmm_alloc_page()
+    vmm_set_walk_pml4(other)
+    let got: Result<u64, DemandError> = vmm_fault_in_of(owner, VA)
+    assert vmm_pte_in(other, VA) == 0, "the walk PML4 maps nothing"
+    vmm_set_walk_pml4(owner)
+    match got
+        Ok(frame) =>
+            assert vmm_virt_to_phys(VA) == frame, "the owner's page has the frame"
+            assert first_word(frame) == 0, "zeroed"
+        Err(_) =>
+            assert false, "fault-in of the owner's reserved page"
+    assert not vmm_is_demand_page(VA), "no longer a demand page"
+    0
+
+[[test]]
+fn test_fault_in_of_with_no_frame_leaves_the_page_untouched() -> i32
+    let owner: u64 = fresh()
+    assert reserve(VA), "reserve"
+    let before: u64 = pmm_get_free_pages()
+    pmm_fail_allocs_after(0)
+    let got: Result<u64, DemandError> = vmm_fault_in_of(owner, VA)
+    pmm_fail_allocs_off()
+    match got
+        Ok(_) =>
+            assert false, "no frame to give"
+        Err(e) =>
+            assert demand_error(e).eq("NoFrame"), "NoFrame"
+    assert pmm_get_free_pages() == before, "nothing taken"
+    assert vmm_is_demand_page(VA), "still untouched"
+    0
+
+# A VM map lends the owner's pages without touching them: each is mapped,
+# untouched, or nothing, and only the first has a frame to name.
+[[test]]
+fn test_user_page_tells_mapped_untouched_and_absent_apart() -> i32
+    let pml4: u64 = fresh()
+    assert user_page_kind(pml4, VA).eq("Absent"), "nothing there"
+    assert reserve(VA), "reserve"
+    let before: u64 = pmm_get_free_pages()
+    match vmm_user_page(pml4, VA)
+        Untouched(leaf) =>
+            assert (leaf & PTE_PRESENT) != 0, "the leaf it will have is present"
+            assert (leaf & PTE_WRITABLE) != 0, "and writable, as reserved"
+            assert (leaf & PTE_DEMAND) == 0, "and no longer a demand leaf"
+        Mapped(_) =>
+            assert false, "an untouched demand page, not a mapped one"
+        Absent =>
+            assert false, "an untouched demand page, not nothing"
+    assert pmm_get_free_pages() == before, "asking takes no frame"
+    assert vmm_is_demand_page(VA), "and leaves the page untouched"
+    let frame: u64 = vmm_fault_in(VA).unwrap_or(0)
+    match vmm_user_page(pml4, VA)
+        Mapped(leaf) =>
+            assert (leaf & PTE_PRESENT) != 0, "present"
+            assert vmm_virt_to_phys(VA) == frame, "the frame it was given"
+        Untouched(_) =>
+            assert false, "a mapped page, not an untouched one"
+        Absent =>
+            assert false, "a mapped page, not nothing"
+    assert user_page_kind(pml4, VA + PAGE_SIZE).eq("Absent"), "its neighbour"
     0

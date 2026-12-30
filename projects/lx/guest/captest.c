@@ -6,7 +6,9 @@
                    all reaped.
    captest oom     (in a 128 MiB guest) a child maps past guest memory
                    and is refused ENOMEM; a child that touches what it
-                   maps until no page is left is killed with SIGKILL.
+                   maps until no page is left is killed with SIGKILL; a
+                   child that writes its parent's pages until no copy is
+                   left is killed with SIGKILL too, not SIGSEGV.
 
    No libc: raw syscalls, so `gcc -static -nostdlib` builds it anywhere. */
 
@@ -38,6 +40,11 @@
 #define OOM_SPACE_CAP (4 * GUEST_BYTES)
 #define OOM_NOT_ENOMEM 254
 #define OOM_NOT_KILLED 255
+/* How the copier's parent ends: a copier killed with SIGKILL, with another
+   signal, or every copier finished with pages still left. */
+#define COPIER_KILLED 0
+#define COPIER_WRONG_SIGNAL 1
+#define COPIES_NEVER_RAN_OUT 2
 #define SIGKILL 9
 
 static long sys6(long n, long a, long b, long c, long d, long e, long f) {
@@ -226,6 +233,48 @@ static void touch_until_killed(void) {
     quit(OOM_NOT_KILLED);
 }
 
+/* The pages the copier forks with: the mapper's, each touched. */
+static long g_held_at[OOM_SPACE_CAP / OOM_CHUNK];
+static long g_held;
+
+/* Write every page the mapper holds: each write breaks a copy-on-write
+   share and takes a page of the copy pool. */
+static void copy_all(void) {
+    for (long c = 0; c < g_held; c++) {
+        for (long off = 0; off < OOM_CHUNK; off += PAGE) {
+            *(volatile long *)(g_held_at[c] + off) = off + 1;
+        }
+    }
+    quit(0);
+}
+
+static int wait_for(long pid);
+static long spawn(void (*child)(void));
+
+/* Touch one more chunk each round, then fork a copier that writes them
+   all. A copier needs twice the pages the mapper holds, so a copier runs
+   out before the mapper does. */
+static void hold_and_copy(void) {
+    for (long n = 0; n < OOM_SPACE_CAP / OOM_CHUNK; n++) {
+        long at = map_anon(OOM_CHUNK);
+        if (at < 0) {
+            quit(COPIES_NEVER_RAN_OUT);
+        }
+        for (long off = 0; off < OOM_CHUNK; off += PAGE) {
+            *(volatile long *)(at + off) = off;
+        }
+        g_held_at[g_held++] = at;
+        int status = wait_for(spawn(copy_all));
+        if ((status & 0x7f) == SIGKILL) {
+            quit(COPIER_KILLED);
+        }
+        if ((status & 0x7f) != 0) {
+            quit(COPIER_WRONG_SIGNAL);
+        }
+    }
+    quit(COPIES_NEVER_RAN_OUT);
+}
+
 static int wait_for(long pid) {
     int status = 0;
     if (sys6(SYS_WAIT4, pid, (long)&status, 0, 0, 0, 0) != pid) {
@@ -265,6 +314,14 @@ static void fill_memory(void) {
         fail("toucher not killed, status", status);
     }
     out("cap: memory toucher killed\n");
+    status = wait_for(spawn(hold_and_copy));
+    if ((status & 0x7f) != 0) {
+        fail("mapper killed before a copier ran out, signal", status & 0x7f);
+    }
+    if (((status >> 8) & 0xff) != COPIER_KILLED) {
+        fail("copier not killed with SIGKILL, mapper status", (status >> 8) & 0xff);
+    }
+    out("cap: copy-on-write breaker killed\n");
 }
 
 static int same(const char *a, const char *b) {

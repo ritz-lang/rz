@@ -36,8 +36,8 @@ import boot_options { boot_log_vcpus }
 import mm.pmm { pmm_alloc_page, pmm_alloc_contig, pmm_free_page, pmm_get_total_pages }
 import mm.uptr { uptr_check_read }
 import mm.vmm {
-    PTE_PRESENT, PTE_WRITABLE, PTE_ADDR_MASK, PTE_CACHE_DISABLE, vmm_pml4_phys, vmm_pte_in,
-    phys_to_virt,
+    DemandError, UserPage, PTE_PRESENT, PTE_WRITABLE, PTE_USER, PTE_ADDR_MASK, PTE_CACHE_DISABLE,
+    vmm_pml4_phys, vmm_pte_in, vmm_user_page, vmm_fault_in_of, phys_to_virt,
 }
 import fs.stat { Stat, Timespec }
 import proc.sched {
@@ -73,14 +73,15 @@ import vm.runner {
     runner_state_of, runner_cpu, runner_spread, vcpu_call_of, GuestHolder, CpuDemand,
 }
 import vm.map {
-    VmMap, NptPages, NptError, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits, npt_device_leaf,
-    ept_device_leaf,
+    VmMap, NptPages, NptError, NestedFault, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits,
+    npt_device_leaf, ept_device_leaf, npf_absent, ept_absent,
 }
 import vm.vmx {
     VcpuVmcs, VmxStep, vm_vmx_present, vmx_host_on, vmx_prepare, vmx_current,
     vmx_controls, vmx_launch, vmx_set_rip, vmx_set_entry, vmx_window, vmx_set_event, vmx_skip,
     vmx_guest_ss_ar, vmx_set_cpl3, vmx_site, vmx_exit_exception, vmx_host_nmi, VmxSite,
-    vmx_guest_irq, vmx_redeliver, vmx_guest_cr4_now, vmx_proc2_now, vmx_free_vmcs,
+    vmx_guest_irq, vmx_redeliver, vmx_guest_cr4_now, vmx_proc2_now, vmx_free_vmcs, EptFault,
+    vmx_ept_fault,
 }
 import vm.vmx_msr { vmx_release }
 import vm.vmx_program { GuestPlace, ProgramStep, finish_call, program_guest }
@@ -98,7 +99,9 @@ pub const VM_PER_OWNER: i64 = 2
 # page its own host frame, so the nested tables use 4 KiB leaves: a table
 # per 2 MiB plus the upper levels. Each VM draws them from its own pool of
 # NPT_PER_VM pages (vm/limits.ritz), indexed by pages taken from pmm when
-# the VM is made, and the VM limit follows the host's RAM.
+# the VM is made, and the VM limit follows the host's RAM. A page the
+# owner has not touched gets its leaf on the guest's first touch of it
+# (back_guest_page), so a guest costs the host what it uses.
 const HYPER_BYTES_MAX: u64 = 65536
 # poll's record is fd, events, revents: eight bytes. Sixty-four is the
 # handler's cap, so a larger count is rejected before it is translated.
@@ -232,6 +235,7 @@ struct VmObj
     guest_base: u64
     msrpm: u64
     map: VmMap
+    owner_pml4: u64         # the owner's address space, where a nested fault backs a span's page
     vcpus_made: i64         # vCPUs it has made: the next one's ordinal
 
 struct VcpuObj
@@ -282,6 +286,12 @@ var g_vm_lock: SpinLock = SpinLock {
 # Per CPU: SVME is set and VM_HSAVE_PA names a page. The physical page
 # VMLOAD/VMSAVE use to hold the host's syscall MSRs and FS/GS/TR/LDTR
 # while a guest runs; VMRUN does not switch those.
+# Taken around each growth of a VM's nested tables: the owner maps spans
+# while its vCPUs, on other CPUs, back the pages they touch. pmm_lock nests
+# inside it.
+var g_npt_lock: SpinLock = SpinLock {
+    next: 0, serving: 0, irqsave: true, _pad: [0, 0, 0, 0, 0, 0, 0],
+}
 var g_host_ready: [MAX_CPUS]bool
 var g_vmload_host: [MAX_CPUS]u64
 # Per CPU: the vCPU slot plus one that last entered there, 0 for none.
@@ -529,6 +539,12 @@ const MAP_TRIES: i64 = 4
 # One guest page. Full means the pool needs another table page; the map
 # writes nothing then, so it is retried with one more.
 fn map_one(vm: i64, gpa: u64, hpa: u64, page: HostPage) -> Result<(), VmError>
+    let g: SpinGuard = spin_lock(@g_npt_lock)
+    let mapped: Result<(), VmError> = map_one_locked(vm, gpa, hpa, page)
+    spin_unlock(@g_npt_lock, g)
+    mapped
+
+fn map_one_locked(vm: i64, gpa: u64, hpa: u64, page: HostPage) -> Result<(), VmError>
     for _ in 0..MAP_TRIES
         let pages: NptPages = pages_of(vm)
         match nested_map(@pages, g_vm[vm].npt_next, gpa, hpa, page)
@@ -645,6 +661,7 @@ fn vm_alloc_locked(owner: u64) -> Result<i64, VmError>
     g_vm[i].dead = false
     g_vm[i].has_guest = false
     g_vm[i].map = VmMap.new()
+    g_vm[i].owner_pml4 = 0
     g_vm[i].guest_base = 0
     g_vm[i].msrpm = msrpm
     g_vm[i].npt_index = index
@@ -726,15 +743,13 @@ pub fn vm_free_slots() -> i64
 fn aligned_page(n: u64) -> bool
     (n & (VM_PAGE - 1)) == 0
 
-# The owner's present PTE for page `page` of `user`, or None.
-fn host_pte(user: u64, page: u64) -> Option<u64>
-    if page > 0 and user > U64_MAX - page * VM_PAGE
-        return None
-    let va: u64 = user + page * VM_PAGE
-    let pte: u64 = vmm_pte_in(vmm_pml4_phys(), va)
-    if (pte & PTE_PRESENT) == 0
-        return None
-    Some(pte)
+# Whether a user page of the owner's may go into its guest: one it may
+# reach, mapped or untouched.
+fn lendable(page: UserPage) -> bool
+    match page
+        UserPage.Mapped(leaf) => (leaf & PTE_USER) != 0
+        UserPage.Untouched(leaf) => (leaf & PTE_USER) != 0
+        UserPage.Absent => false
 
 # True when a live VM of `owner` maps any of the `bytes` of its memory at
 # `user`. Those frames are named by nested leaves, so the owner may not
@@ -746,14 +761,16 @@ pub fn vm_lends_user(owner: u64, user: u64, bytes: u64) -> bool
     false
 
 # Map `len` bytes of the owner's user memory at `gpa`. Each page keeps
-# its own host frame: anonymous memory is not one physical run. The user
-# range has to be readable and the caller the VM's creator; a page the
-# owner cannot write is read-only to the guest too. munmap refuses the
-# range while the VM lives, a failed map's included. Unreadable for a range
-# with a file mapping in it. NoSuchVm when `id`
-# is no live VM, Ended when the VM has stopped, NotOwner when the caller
-# did not make it, GuestTooLarge when the VM's spans would pass
-# VM_GUEST_BYTES_MAX.
+# its own host frame: anonymous memory is not one physical run. A page the
+# owner has touched gets its nested leaf now; one it has not stays
+# untouched, and the guest's first touch backs it (back_guest_page), so the
+# map commits no memory. Every page has to be the owner's to reach and the
+# caller the VM's creator; a page the owner cannot write is read-only to
+# the guest too. munmap refuses the range while the VM lives, a failed
+# map's included. Unreadable for a range with a file mapping in it or a
+# page that is neither. NoSuchVm when `id` is no live VM, Ended when the VM
+# has stopped, NotOwner when the caller did not make it, GuestTooLarge when
+# the VM's spans would pass VM_GUEST_BYTES_MAX.
 pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), VmError>
     let vm: i64 = vm_index(id)
     if vm < 0
@@ -770,22 +787,25 @@ pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), VmError
     # (mm/pageround.ritz), and nothing would take them from the guest.
     if filemap_overlap(proc_current_slot(), user, len / VM_PAGE).is_some()
         return Err(VmError.Unreadable)
-    if uptr_check_read(user as *u8, len) != 0
-        return Err(VmError.Unreadable)
+    if user > U64_MAX - len
+        return Err(VmError.BadRange)
+    let pml4: u64 = vmm_pml4_phys()
     let pages: u64 = len / VM_PAGE
-    let host0: u64 = match host_pte(user, 0)
-        Some(pte) => pte & PTE_ADDR_MASK
-        None => return Err(VmError.Unreadable)
+    for p in 0..pages
+        if not lendable(vmm_user_page(pml4, user + p * VM_PAGE))
+            return Err(VmError.Unreadable)
     # The span goes in before any leaf: munmap reads it, so no leaf ever
     # names a frame the map does not record.
-    match g_vm[vm].map.add(gpa, user, host0, len)
+    match g_vm[vm].map.add(gpa, user, len)
         Ok(_) => pass
         Err(e) => return Err(VmError.Span(e))
+    g_vm[vm].owner_pml4 = pml4
     for p in 0..pages
-        let pte: u64 = match host_pte(user, p)
-            Some(e) => e
-            None => return Err(VmError.Unreadable)
-        map_one(vm, gpa + p * VM_PAGE, pte & PTE_ADDR_MASK, host_page(pte))?
+        match vmm_user_page(pml4, user + p * VM_PAGE)
+            UserPage.Mapped(pte) =>
+                map_one(vm, gpa + p * VM_PAGE, pte & PTE_ADDR_MASK, host_page(pte))?
+            UserPage.Untouched(_) => pass
+            UserPage.Absent => pass
     if not g_vm[vm].has_guest
         g_vm[vm].has_guest = true
         g_vm[vm].guest_base = gpa
@@ -793,6 +813,69 @@ pub fn vm_map_user(id: i64, gpa: u64, user: u64, len: u64) -> Result<(), VmError
             if g_vcpu[c].used and g_vcpu[c].vm == id
                 program_vcpu(c)
     Ok(())
+
+# What a nested fault on a guest page came to.
+enum Backing
+    Backed              # the page has its leaf: the guest runs the access again
+    Stray               # no span's page: the guest's own fault, which ends the VM
+    NoMemory(DemandError)   # the host has no frame for it, or its job is at its limit
+
+# Back guest page `gpa` on a nested fault, `absent` when the walk found no
+# leaf. The owner's page is given its frame, as the owner's own first touch
+# would give it, if nothing gave it one yet (a hypercall that read it, or
+# the owner itself), and the guest's leaf names that frame. Runs on the
+# CPU of the vCPU that faulted, which need not hold the owner's tables.
+fn back_guest_page(vm: i64, gpa: u64, absent: bool) -> Backing
+    let user: u64 = match g_vm[vm].map.fault_at(gpa, absent)
+        NestedFault.Back(at) => at
+        NestedFault.Stray => return Backing.Stray
+    let pte: u64 = match owner_leaf(g_vm[vm].owner_pml4, user)
+        Ok(leaf) => leaf
+        Err(why) => return Backing.NoMemory(why)
+    if (pte & PTE_PRESENT) == 0 or (pte & PTE_USER) == 0
+        return Backing.Stray
+    match map_one(vm, gpa & ~(VM_PAGE - 1), pte & PTE_ADDR_MASK, host_page(pte))
+        Ok(_) => Backing.Backed
+        Err(e) =>
+            match e.errno()
+                Errno.NoMem => Backing.NoMemory(DemandError.NoTable)
+                _ => Backing.Stray
+
+# The owner's leaf for user page `user` of `pml4`, given a frame first if
+# it is untouched: 0 when there is no page there at all. Err when the host
+# has no frame for it, or the owner's job is at its limit.
+fn owner_leaf(pml4: u64, user: u64) -> Result<u64, DemandError>
+    match vmm_user_page(pml4, user)
+        UserPage.Mapped(leaf) => Ok(leaf)
+        UserPage.Absent => Ok(0)
+        UserPage.Untouched(_) => fault_in_leaf(pml4, user)
+
+# Give the untouched owner page `user` its frame: its leaf then.
+fn fault_in_leaf(pml4: u64, user: u64) -> Result<u64, DemandError>
+    match vmm_fault_in_of(pml4, user)
+        Ok(_) => Ok(vmm_pte_in(pml4, user))
+        Err(e) =>
+            match e
+                # Another CPU backed it first: its leaf is the one.
+                DemandError.NotDemand => Ok(vmm_pte_in(pml4, user))
+                DemandError.AtLimit(_) => Err(e)
+                DemandError.NoFrame | DemandError.NoTable => Err(e)
+
+# The guest touched a page the host has no memory for: the VM ends, as a
+# Linux guest's VMM is killed when its host runs out, and the log says
+# why. The owner's run returns NoMem.
+fn guest_out_of_memory(vm: i64, gpa: u64, why: DemandError) -> i64
+    g_vm[vm].dead = true
+    klog("[vm] out of memory: the host has no page for guest address ")
+    klog_hex(gpa)
+    match why
+        DemandError.AtLimit(job) =>
+            klog(": job ")
+            klog_dec(job as i64)
+            klog(" is at its memory limit")
+        DemandError.NoFrame | DemandError.NoTable | DemandError.NotDemand => klog(": no free frame")
+    klog("; the VM ends\n")
+    Errno.NoMem as i64
 
 # VMXON, then the VMCS: revision, controls, and the EPT pointer. The guest
 # state is written once a map exists.
@@ -1597,6 +1680,14 @@ fn svm_exit(vi: i64, vm: i64, base: u64) -> ExitStep
             ExitStep.Halted => return ExitStep.Halted
             ExitStep.Leave(event) => return ExitStep.Leave(event)
             ExitStep.End(errno) => return ExitStep.End(errno)
+    if code == SVM_EXIT_NPF
+        let gpa: u64 = ld64(base, VMCB_EXITINFO2)
+        # A page backed is the host's work, not the guest's: like an
+        # interrupt, it does not count toward the run's cap.
+        match back_guest_page(vm, gpa, npf_absent(ld64(base, VMCB_EXITINFO1)))
+            Backing.Backed => return ExitStep.Host
+            Backing.NoMemory(why) => return ExitStep.End(guest_out_of_memory(vm, gpa, why))
+            Backing.Stray => pass
     ExitStep.End(end_vm(vi, vm, code))
 
 # Step the guest past the hlt it exited on (NRIP, else its one byte). The
@@ -1818,6 +1909,12 @@ fn vmx_exit(vi: i64, vm: i64, step: VmxStep) -> ExitStep
         if not vmx_skip(step.length)
             return ExitStep.End(vmx_end(vm, step.reason, false))
         return halt_step(vi, vmx_guest_irq().interrupts_on)
+    if basic == VMX_EXIT_EPT
+        let fault: EptFault = vmx_ept_fault()
+        match back_guest_page(vm, fault.gpa, ept_absent(fault.qualification))
+            Backing.Backed => return ExitStep.Host
+            Backing.NoMemory(why) => return ExitStep.End(guest_out_of_memory(vm, fault.gpa, why))
+            Backing.Stray => pass
     ExitStep.End(vmx_end(vm, step.reason, basic == VMX_EXIT_EPT))
 
 # Run until the guest halts with no timer armed. 0 on that halt. Fault

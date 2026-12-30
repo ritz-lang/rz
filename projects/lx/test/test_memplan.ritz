@@ -6,12 +6,13 @@ import libvm.memory { GUEST_BYTES_MAX }
 import oci.config { DEFAULT_MEMORY_BYTES }
 
 import lib.layout {
-    ANON_LO, EXCHANGE_GPA, HEAP_ROOM, IMAGE_HI, LOW_END, RESERVE_HI, RESERVE_LO, STACK_HI, STACK_LO,
-    USER_HI, USER_LO,
+    ANON_HIGH, ANON_LO, EXCHANGE_GPA, HEAP_ROOM, IMAGE_HI, LOW_END, RESERVE_HI, RESERVE_LO,
+    STACK_HI, STACK_LO, USER_HI, USER_LO, VF_GPA,
 }
 import lib.pty { PTY_CAP, Pty }
 import lib.memplan {
-    flock_bytes, guest_plan, loop_bytes, GuestPlan, PlanError, TaskRoot, GUEST_BYTES_DEFAULT,
+    default_guest_bytes, flock_bytes, guest_plan, loop_bytes, GuestPlan, PlanError, TaskRoot,
+    GUEST_BYTES_DEFAULT,
     PIPE_SLOTS, POOL_GPA, REF_BYTES, SCHED_ROW_BYTES, SYNTH_BYTES, TASK_CAP, TASK_SLOT_BYTES,
     UserRoom,
 }
@@ -134,13 +135,13 @@ fn test_default_guest_keeps_the_old_pool_and_some_tasks() -> i32
     0
 
 [[test]]
-fn test_one_gibibyte_guest_holds_every_task() -> i32
+fn test_the_largest_guest_holds_every_task() -> i32
     let plan: GuestPlan = planned(GUEST_BYTES_MAX)
     assert_regions_tile(@plan)
     assert plan.tasks == TASK_CAP, "every task the table may hold"
     assert plan.window_bytes() <= GUEST_BYTES_MAX, "the host's cap holds"
     assert plan.window_bytes() > GUEST_BYTES_MAX - LARGE_PAGE, "all but the rounding is used"
-    assert (plan.cow_pages as u64) * PAGE >= 768 * MIB, "most of it is the copy pool"
+    assert (plan.cow_pages as u64) * PAGE >= GUEST_BYTES_MAX / 4 * 3, "most of it is the copy pool"
     assert plan.arena_pages >= TASK_CAP * 16, "tables for every task"
     0
 
@@ -273,19 +274,37 @@ fn test_a_small_guests_anon_space_is_bounded_by_its_memory_too() -> i32
     assert pool.mapped_bytes() < 4 * bytes, "refused short of four times it"
     0
 
-# The largest guest's memory ends near 3 GiB: twice it above that would run
-# into the mapped exchange at 4 GiB.
+# The second run of guest memory starts at the stack, 2 GiB up, so the
+# largest guest's ends at the mapped exchange.
 [[test]]
-fn test_the_largest_guests_anon_space_stops_short_of_the_exchange() -> i32
+fn test_the_largest_guests_memory_ends_below_the_exchange() -> i32
+    let plan: GuestPlan = planned(GUEST_BYTES_MAX)
+    assert plan.end <= EXCHANGE_GPA, "guest memory ends below the exchange"
+    0
+
+# Nothing is left between the largest guest's memory and the exchange, so
+# the maps go above the reserve: twice guest memory of them, and none in
+# guest memory, the exchange, a VF's span or the reserve.
+[[test]]
+fn test_the_largest_guests_anon_space_is_above_the_reserve() -> i32
     let plan: GuestPlan = planned(GUEST_BYTES_MAX)
     let room = plan.user_room(USER_HI).anon
-    assert room.hi <= EXCHANGE_GPA, "no map meets the exchange"
     var pool: AnonSpace = AnonSpace.empty(room)
-    match pool.place(GUEST_BYTES_MAX)
+    match pool.place(LOW_END - ANON_LO)
         Ok(addr) =>
-            assert addr >= plan.end, "above the supervisor pool"
+            assert addr == ANON_LO, "the first run's addresses first"
         Err(_) =>
-            assert false, "a guest's worth of maps still fits"
+            assert false, "below the hole"
+    match pool.place(2 * GUEST_BYTES_MAX)
+        Ok(addr) =>
+            assert addr == ANON_HIGH, "then above the reserve"
+        Err(_) =>
+            assert false, "twice guest memory still fits"
+    assert ANON_HIGH >= RESERVE_HI, "past the reserve"
+    assert not pool.contains(plan.end - PAGE, PAGE), "guest memory"
+    assert not pool.contains(EXCHANGE_GPA, PAGE), "the exchange"
+    assert not pool.contains(VF_GPA, PAGE), "a VF's span"
+    assert not pool.contains(RESERVE_LO, PAGE), "the reserve"
     0
 
 [[test]]
@@ -299,7 +318,7 @@ fn test_anon_maps_continue_above_the_supervisor_pool() -> i32
             assert false, "it fits"
     match pool.place(PAGE)
         Ok(addr) =>
-            assert addr == plan.end, "skip the hole, the stack and supervisor memory"
+            assert addr == ANON_HIGH, "skip the hole, the stack, supervisor memory and the exchange"
         Err(_) =>
             assert false, "it fits"
     assert not pool.contains(STACK_LO, PAGE), "the stack is reserved"
@@ -421,4 +440,32 @@ fn test_a_released_reservation_is_reused() -> i32
                 assert pool.release(at, 0x4000000).is_ok(), "released"
             Err(_) =>
                 assert false, "it fits"
+    0
+
+const GIB: u64 = 0x40000000
+
+# lx sizes a guest from the host's free memory: a guest's pages are backed
+# as it touches them, so a large size costs a small program nothing. A
+# quarter of what is free stays the host's, the size is whole large pages,
+# and it is never less than the old fixed default nor more than the cap.
+[[test]]
+fn test_the_default_guest_follows_the_hosts_free_memory() -> i32
+    assert default_guest_bytes(Some(2 * GIB)) == 1536 * MIB, "three quarters of what is free"
+    assert default_guest_bytes(Some(GIB + 3)) == 768 * MIB, "rounded down to a large page"
+    assert default_guest_bytes(Some(8 * GIB)) == GUEST_BYTES_MAX, "no more than the cap"
+    assert default_guest_bytes(Some(0xFFFFFFFFFFFFFFFF)) == GUEST_BYTES_MAX, "no wrap"
+    assert default_guest_bytes(Some(600 * MIB)) == GUEST_BYTES_DEFAULT, "no less than before"
+    assert default_guest_bytes(Some(0)) == GUEST_BYTES_DEFAULT, "nothing free"
+    assert default_guest_bytes(None) == GUEST_BYTES_DEFAULT, "a host that does not say"
+    0
+
+[[test]]
+fn test_every_default_size_has_a_plan() -> i32
+    var free: u64 = 0
+    while free <= 4 * GIB
+        match guest_plan(default_guest_bytes(Some(free)))
+            Ok(_) => pass
+            Err(_) =>
+                assert false, "a default the plan refuses"
+        free += 96 * MIB
     0

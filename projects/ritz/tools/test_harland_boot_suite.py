@@ -296,7 +296,8 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
               "island: guest done", "", "island: host sees the bind's write", "island: all done"]
     caps = ["cap: start", "cap: fds 1024 then EMFILE", "cap: tasks 1024 then EAGAIN",
             "cap: memory 762 MiB held", "cap: done", "", "cap: memory refused ENOMEM",
-            "cap: memory toucher killed", "cap: done", "", "cap: all done"]
+            "cap: memory toucher killed", "lxk: out of memory: killed a task",
+            "cap: copy-on-write breaker killed", "cap: done", "", "cap: all done"]
     release = ["PRETTY_NAME=\"Ubuntu 26.04.1 LTS\"", "ID=ubuntu"]
     ubuntu = ["bin", "lib64", "ls-exit 0", "total 20", "lrwxrwxrwx 1 0 0 7 Dec 28 06:59 bin -> usr/bin",
               "ls-la-exit 0", *release, "cat-exit 0", *release, "cp-exit 0", "cat", "ls",

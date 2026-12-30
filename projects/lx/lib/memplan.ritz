@@ -7,11 +7,10 @@
 # guest's memory. The host and lxk compute the same plan from the same
 # size, so the host knows where the stage is.
 
-import ritzlib.int_ops { int_min }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
-import libvm.machine { PAGE, PT_GPA, VCPU_MAX, WINDOW_GPA }
+import libvm.machine { LARGE_PAGE, PAGE, PT_GPA, VCPU_MAX, WINDOW_GPA }
 import libvm.memory { GUEST_BYTES_MAX, memory_end, page_slot, pages_for }
 
 import lib.fcache { FileCache }
@@ -21,7 +20,7 @@ import lib.readahead { ReadAhead, RA_RUNS }
 import lib.fd { fd_chunk_bytes, FD_CHUNKS }
 import lib.flock { FlockRow, FLOCK_ROWS }
 import lib.layout {
-    ANON_LO, EXCHANGE_GPA, HEAP_ROOM, LOW_END, RESERVE_HI, RESERVE_LO, STACK_HI, STACK_LO, USER_HI,
+    ANON_HIGH, ANON_LO, HEAP_ROOM, LOW_END, RESERVE_HI, RESERVE_LO, STACK_HI, STACK_LO, USER_HI,
     USER_LO,
 }
 import lib.loopsock { LoopSock }
@@ -39,10 +38,14 @@ import lib.space { AnonRoom }
 # cannot hold the 4 KiB leaves of a gibibyte.
 pub const POOL_GPA: u64 = STACK_HI
 
-# Guest memory in bytes, when nothing sets it: 512 MiB, as
-# `lx run`'s. `apk add nginx` alone needs more than 128 MiB. The host commits
-# all of it, and a login's two guests must fit in a 2 GiB machine.
+# Guest memory in bytes, when nothing sets it and the host does not say
+# what it has free, and the least default_guest_bytes gives: 512 MiB, as
+# `lx run`'s. `apk add nginx` alone needs more than 128 MiB.
 pub const GUEST_BYTES_DEFAULT: u64 = 0x20000000
+
+# The share of the host's free memory a guest is sized to, in quarters: a
+# quarter stays the host's.
+const FREE_QUARTERS: u64 = 3
 
 # Tasks the plan may give lxk. Each task is one slot of the task table.
 pub const TASK_CAP: i64 = 1024
@@ -157,6 +160,21 @@ pub fn flock_bytes() -> u64
 pub fn loop_bytes() -> u64
     (SOCK_CAP as u64) * (sizeof(LoopSock) as u64)
 
+# The guest memory lx gives a guest when it is not told a size, from what
+# the host has free (None when it cannot tell). A page is backed only when
+# the guest touches it, so a large size costs a small program nothing; the
+# size is the most the guest may touch. Three quarters of what is free, in
+# whole large pages, at least GUEST_BYTES_DEFAULT and at most the cap.
+pub fn default_guest_bytes(free: Option<u64>) -> u64
+    let bytes: u64 = match free
+        Some(n) => (n / 4 * FREE_QUARTERS) & ~(LARGE_PAGE - 1)
+        None => GUEST_BYTES_DEFAULT
+    if bytes < GUEST_BYTES_DEFAULT
+        return GUEST_BYTES_DEFAULT
+    if bytes > GUEST_BYTES_MAX
+        return GUEST_BYTES_MAX
+    bytes
+
 # The plan for `bytes` of guest memory, in two runs. The end is rounded
 # down to a large page, so the guest never gets more than it asked for.
 pub fn guest_plan(bytes: u64) -> Result<GuestPlan, PlanError>
@@ -239,20 +257,16 @@ impl GuestPlan
         let top: u64 = image_end + HEAP_ROOM
         UserRoom { break_top: top, anon: self.anon_from(top) }
 
-    # The anonymous space from `lo`, which is below the stack.
-    # The hole, the stack and the kernel's direct map separate
-    # identity-mapped user pages from the virtual range backed by the
-    # guest's private page pool. The hole is for images alone: its size
-    # does not follow guest memory's, and this space's must.
-    # The range above is address space, not memory: a private page is
-    # backed on its first touch, so it spans ANON_OVERCOMMIT times guest
-    # memory whatever the pool holds.
-    # It stops at the mapped exchange, which a guest of a gibibyte reaches
-    # first.
+    # The anonymous space from `lo`, which is below the stack: the first
+    # run's addresses to LOW_END, then from ANON_HIGH. Between them lie the
+    # hole, the stack, lxk's memory, the exchange, a VF's span and the
+    # reserve. The hole is for images alone: its size does not follow guest
+    # memory's, and this space's must. The range is address space, not
+    # memory: a private page is backed on its first touch, so it spans
+    # ANON_OVERCOMMIT times guest memory whatever the pool holds.
     fn anon_from(self: @GuestPlan, lo: u64) -> AnonRoom
         let reserve: u64 = (WINDOW_GPA + self.window_bytes()) * ANON_OVERCOMMIT
-        let top: u64 = int_min(self.end + reserve, EXCHANGE_GPA)
-        let room: AnonRoom = AnonRoom.spanning(lo, top, LOW_END, self.end)
+        let room: AnonRoom = AnonRoom.spanning(lo, ANON_HIGH + reserve, LOW_END, ANON_HIGH)
         room.reserving(RESERVE_LO, RESERVE_HI)
 
     # Bytes of guest memory, both runs: the length of the host's window.

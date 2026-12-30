@@ -6787,11 +6787,19 @@ fn guest_translate(va: u64, len: u64) -> Option<u64>
 fn ref_slot(gpa: u64) -> i64
     g_plan.ref_slot(gpa).unwrap_or(-1)
 
-fn fix_fault(va: u64) -> bool
+# What a write to a present page came to.
+enum WriteFix
+    Fixed
+    NoMemory            # a copy-on-write share, and no page left for its copy
+    Refused             # not a page the task may write
+
+# Make a write to `va` possible: resolve a protection lxk set, or give a
+# copy-on-write share a page of its own.
+fn fix_fault(va: u64) -> WriteFix
     if not vm_prots().writable(va)
-        return false
+        return WriteFix.Refused
     match find_leaf(read_cr3(), va)
-        None => false
+        None => WriteFix.Refused
         Some(leaf) =>
             let gpa: u64 = leaf.raw & PTE_ADDR
             let idx: i64 = ref_slot(gpa)
@@ -6804,13 +6812,14 @@ fn fix_fault(va: u64) -> bool
                     # marks nothing in the user's.
                     if (leaf.raw & PTE_SHARED) != 0
                         mark_dirty(leaf)
-                    true
-                FaultPlan.Absent => false
+                    WriteFix.Fixed
+                FaultPlan.Absent => WriteFix.Refused
                 FaultPlan.Unprotect =>
                     pte_store(leaf.table, leaf.slot, pte_resolved(leaf.raw, gpa))
                     invlpg(va)
-                    true
-                FaultPlan.Copy => copy_on_write(leaf, va, gpa, idx)
+                    WriteFix.Fixed
+                FaultPlan.Copy =>
+                    if copy_on_write(leaf, va, gpa, idx) then WriteFix.Fixed else WriteFix.NoMemory
 
 # Give the leaf at `va` a page of its own: `gpa` itself when the leaf is
 # its last holder, a copy otherwise. False when no page is left.
@@ -6988,7 +6997,10 @@ fn touched(va: u64) -> bool
         Touch.NotLazy | Touch.NoMemory | Touch.Unread => false
 
 fn break_cow(va: u64) -> bool
-    fix_fault(va) or grow_stack(va) or touched(va)
+    let fixed: bool = match fix_fault(va)
+        WriteFix.Fixed => true
+        WriteFix.NoMemory | WriteFix.Refused => false
+    fixed or grow_stack(va) or touched(va)
 
 fn output_page(va: u64, len: u64) -> Option<u64>
     if not break_cow(va)
@@ -10117,21 +10129,24 @@ fn user_page_fault(err: u64, cr2: u64, write: bool) -> i64
     if absent and grow_stack(cr2)
         return 0
     if absent
-        # Out of memory for an overcommitted page: Linux's OOM killer ends
-        # the task with SIGKILL.
         match first_touch(cr2)
             Touch.Backed => return 0
             Touch.NoMemory =>
                 if task_ok(g_cur)
-                    return SIGKILL_NUM
+                    return oom_kill()
             Touch.Unread =>
                 # As Linux answers a page of a mapped file that does not read.
                 if task_ok(g_cur)
                     g_fault = Fault { addr: cr2, code: BUS_ADRERR }
                     return SIGBUS_NUM
             Touch.NotLazy => pass
-    if write and fix_fault(cr2)
-        return 0
+    if write
+        match fix_fault(cr2)
+            WriteFix.Fixed => return 0
+            WriteFix.NoMemory =>
+                if task_ok(g_cur)
+                    return oom_kill()
+            WriteFix.Refused => pass
     # Past the end of its file is SIGBUS, but only for an access the
     # protection allows: the protection fault comes first.
     if task_ok(g_cur) and beyond_file(cr2) and access_allowed(cr2, write)
@@ -10144,6 +10159,14 @@ fn user_page_fault(err: u64, cr2: u64, write: bool) -> i64
     log_dec('r', 'i', load_u64(cpu_page() + PC_PF_RIP))
     let _dead: i64 = stop_with(StopCause.KernelFault, load_u64(cpu_page() + PC_PF_RIP))
     0
+
+# The current task touched a page lxk has no memory for: a page of an
+# overcommitted map, or the copy a copy-on-write share needs. It dies of
+# SIGKILL, as Linux's OOM killer ends a task, and the log names it.
+fn oom_kill() -> i64
+    log_text("lxk: out of memory: killed a task\n")
+    log_dec('o', 'm', g_tasks[g_cur].pid as u64)
+    SIGKILL_NUM
 
 # A general protection fault: the signal a user task takes for it, or 0
 # when lxk itself faulted and the VM stops.
