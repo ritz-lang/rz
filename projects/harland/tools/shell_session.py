@@ -599,6 +599,20 @@ SESSION = [
 PROGRESS = []
 
 
+# What rzsh writes where a line it echoes reaches the console's last column
+# (rzsh/src/lineview.ritz, LineView.settle): the rest goes on the next row.
+WRAP = b"\r\n"
+
+
+def _echo_pattern(line: bytes) -> re.Pattern | None:
+    """The echo of a typed `line`, with a WRAP allowed after any byte but the
+    last; None for an empty line, which has no echo to join."""
+    if not line:
+        return None
+    wrap = b"(?:" + re.escape(WRAP) + b")?"
+    return re.compile(wrap.join(re.escape(line[i:i + 1]) for i in range(len(line))))
+
+
 class Console:
     def __init__(self, conn: socket.socket, log):
         self.conn = conn
@@ -606,6 +620,7 @@ class Console:
         self.buf = b""
         self.seen = b""                   # every byte received, for markers
         self.prev = b"\n"                 # the byte before buf: a line starts it
+        self.echo: re.Pattern | None = None   # the typed line's echo, still to join
         self.conn.settimeout(0.5)
 
     def _recv(self) -> bool:
@@ -622,10 +637,25 @@ class Console:
         self.seen += data
         return True
 
+    def _join_echo(self) -> None:
+        """Once the echo of the line last typed is in buf, undo the wraps
+        rzsh put in it, so the echo is one line however wide the console
+        is: the first `\\r\\n` after a command is where its output starts.
+        Only that echo is joined, and only once."""
+        if self.echo is None:
+            return
+        found = self.echo.search(self.buf)
+        if found is None:
+            return
+        self.echo = None
+        joined = found.group().replace(WRAP, b"")
+        self.buf = self.buf[:found.start()] + joined + self.buf[found.end():]
+
     def _find(self, marker) -> tuple[int, int] | None:
         """Where marker (bytes, or a compiled pattern such as PROMPT) is in
         buf, as (start, end); a pattern sees the byte before buf too, so a
         line-start anchor holds across the last cut."""
+        self._join_echo()
         if isinstance(marker, bytes):
             i = self.buf.find(marker)
             return (i, i + len(marker)) if i >= 0 else None
@@ -678,6 +708,7 @@ class Console:
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline and self._recv():
             pass
+        self._join_echo()
         return self._take(len(self.buf))
 
     def fresh_prompt(self, timeout: float) -> bool:
@@ -691,6 +722,8 @@ class Console:
         return self.expect(PROMPT, timeout) is not None
 
     def type_line(self, line: str) -> None:
+        """Type `line` and Enter; its echo will be joined (_join_echo)."""
+        self.echo = _echo_pattern(line.encode())
         self.type_bytes((line + "\r").encode())
 
     def type_bytes(self, data: bytes) -> None:
