@@ -1580,6 +1580,29 @@ HELD_ROWS = {
         "async fn keep(r: @&*[3]i32) -> @&*[3]i32\n    let t: i32 = await tick()\n    r\n\n"
         "async fn go() -> i32\n    var xs: [3]i32 = [1, 2, 3]\n    var p: *[3]i32 = @&xs\n"
         "    let r: @&*[3]i32 = await keep(@&p)\n    (*r)[2]\n", 3, 0),
+    # ... and to a pointer to a pointer to an array, or to a pointer to an N-D array.
+    "local_reference_to_a_pointer_to_a_pointer_to_an_array": (
+        "async fn go() -> i32\n    var xs: [3]i32 = [1, 2, 3]\n    var p: *[3]i32 = @&xs\n    var pp: **[3]i32 = @&p\n"
+        "    let r: @&**[3]i32 = @&pp\n    let t: i32 = await tick()\n    (***r)[2] + t\n", 6, 0),
+    "param_reference_to_a_pointer_to_a_pointer_to_an_array": (
+        "async fn bump(r: @&**[3]i32) -> i32\n    let t: i32 = await tick()\n    (***r)[1] = t\n    (***r)[0] + t\n\n"
+        "async fn go() -> i32\n    var xs: [3]i32 = [1, 2, 3]\n    var p: *[3]i32 = @&xs\n    var pp: **[3]i32 = @&p\n"
+        "    let got: i32 = await bump(@&pp)\n    got + xs[1]\n", 7, 0),
+    "result_reference_to_a_pointer_to_a_pointer_to_an_array": (
+        "async fn keep(r: @&**[3]i32) -> @&**[3]i32\n    let t: i32 = await tick()\n    r\n\n"
+        "async fn go() -> i32\n    var xs: [3]i32 = [1, 2, 3]\n    var p: *[3]i32 = @&xs\n    var pp: **[3]i32 = @&p\n"
+        "    let r: @&**[3]i32 = await keep(@&pp)\n    (***r)[2]\n", 3, 0),
+    "local_reference_to_a_pointer_to_an_nd_array": (
+        "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n    var p: *[2][3]i32 = @&g\n"
+        "    let r: @*[2][3]i32 = @p\n    let t: i32 = await tick()\n    (*r)[1][2] + t\n", 9, 0),
+    "param_reference_to_a_pointer_to_an_nd_array": (
+        "async fn bump(r: @&*[2][3]i32) -> i32\n    let t: i32 = await tick()\n    (*r)[0][1] = t\n    (*r)[1][0] + t\n\n"
+        "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n    var p: *[2][3]i32 = @&g\n"
+        "    let got: i32 = await bump(@&p)\n    got + g[0][1]\n", 10, 0),
+    "result_reference_to_a_pointer_to_an_nd_array": (
+        "async fn keep(r: @&*[2][3]i32) -> @&*[2][3]i32\n    let t: i32 = await tick()\n    r\n\n"
+        "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n    var p: *[2][3]i32 = @&g\n"
+        "    let r: @&*[2][3]i32 = await keep(@&p)\n    (*r)[1][2]\n", 6, 0),
     # The same results awaited in place, by an ordinary fn: its `$held` answers them.
     "result_reference_to_a_fn_in_place": (
         "async fn keep(r: @fn(i32) -> i32) -> @fn(i32) -> i32\n    let t: i32 = await tick()\n    r\n\n"
@@ -1647,6 +1670,23 @@ HELD_ROWS = {
         "async fn go() -> i32\n    var g: Got = Got.Call(dbl, Loud { id: 2 })\n    match @&g\n"
         "        Call(f, l) =>\n            let t: i32 = await tick()\n            note(8)\n"
         "            (*f)(l.id) + t\n        Nothing => 0\n", 7, 82),
+    # ... a `**[N]T` payload as an `@&**[N]T`, a `*[N][M]T` one as an
+    # `@&*[N][M]T`, a `[N]fn(..)` one as an `@&[N]fn(..)`.
+    "mut_lending_arm_binds_a_pointer_to_a_pointer_to_an_array": (
+        "enum Got\n    At(**[3]i32, i32)\n    Nothing\n\n"
+        "async fn go() -> i32\n    var xs: [3]i32 = [1, 2, 3]\n    var p: *[3]i32 = @&xs\n    var g: Got = Got.At(@&p, 2)\n"
+        "    match @&g\n        At(q, n) =>\n            let t: i32 = await tick()\n            (***q)[1] + t + *n\n"
+        "        Nothing => 0\n", 7, 0),
+    "mut_lending_arm_binds_a_pointer_to_an_nd_array": (
+        "enum Got\n    At(*[2][3]i32, i32)\n    Nothing\n\n"
+        "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n    var gg: Got = Got.At(@&g, 2)\n"
+        "    match @&gg\n        At(q, n) =>\n            let t: i32 = await tick()\n            (**q)[1][2] + t + *n\n"
+        "        Nothing => 0\n", 11, 0),
+    "mut_lending_arm_binds_an_array_of_fns": (
+        "enum Got\n    Fs([2]fn(i32) -> i32, i32)\n    Nothing\n\n"
+        "async fn go() -> i32\n    var g: Got = Got.Fs([dbl, dbl], 2)\n"
+        "    match @&g\n        Fs(fs, n) =>\n            let t: i32 = await tick()\n            (*fs)[1](*n) + t\n"
+        "        Nothing => 0\n", 7, 0),
     "mut_lending_arm_binds_a_pointer_to_a_pointer": (
         "enum Got\n    Deep(**i32, Loud)\n    Nothing\n\n"
         "async fn go() -> i32\n    var x: i32 = 3\n    var p: *i32 = @&x\n"
@@ -2338,30 +2378,21 @@ MOVE_REFUSALS = {
         "    match some2()\n        Some(xs) =>\n            let a: i32 = eat2(xs)\n            eat2(xs) + a\n"
         "        None => 0\n",
         "use of moved value: `xs` (moved at ", "xs) + a"),
-    # open #7566: no field keeps a reference to a `**[N]T`, which ritz0 runs.
-    "lent_pointer_to_a_pointer_to_an_array_across_an_await": (
-        "enum Got\n    At(**[3]i32, i32)\n    Nothing\n\n"
-        "async fn go() -> i32\n    var xs: [3]i32 = [1, 2, 3]\n    var p: *[3]i32 = @&xs\n    var g: Got = Got.At(@&p, 2)\n"
-        "    match @&g\n        At(q, n) =>\n            let t: i32 = await tick()\n            (***q)[1] + t\n"
-        "        Nothing => 0\n",
-        "ritz1 can't yet keep `q`, a pointer to a pointer to an array, a pointer to an N-D array or an array of fns this arm lends out of the place its `match @&` matches, across the arm's states",
-        "q, n)"),
-    "reference_to_a_pointer_to_a_pointer_to_an_array": (
-        "async fn go() -> i32\n    var xs: [3]i32 = [1, 2, 3]\n    var p: *[3]i32 = @&xs\n    var pp: **[3]i32 = @&p\n"
-        "    let r: @&**[3]i32 = @&pp\n    let t: i32 = await tick()\n    (***r)[2] + t\n",
-        "ritz1 can't yet hold `r`'s type in a future: a reference to a `**[N]T` or to a pointer to an N-D array, or an array of pointers to N-D arrays",
-        "let r: @&*"),
-    "reference_to_a_pointer_to_an_nd_array": (
+    # open #7578: no field keeps a reference to a `**[N][M]T`, which ritz0 runs.
+    "lent_pointer_to_a_pointer_to_an_nd_array_across_an_await": (
+        "enum Got\n    At(**[2][3]i32, i32)\n    Nothing\n\n"
         "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n    var p: *[2][3]i32 = @&g\n"
-        "    let r: @*[2][3]i32 = @p\n    let t: i32 = await tick()\n    (*r)[1][2] + t\n",
-        "ritz1 can't yet hold `r`'s type in a future: a reference to a `**[N]T` or to a pointer to an N-D array, or an array of pointers to N-D arrays",
-        "let r: @*"),
-    "result_reference_to_a_pointer_to_a_pointer_to_an_array": (
-        "async fn on(r: @&**[3]i32) -> @&**[3]i32\n    let t: i32 = await tick()\n    r\n\n"
-        "async fn go() -> i32\n    var xs: [3]i32 = [1, 2, 3]\n    var p: *[3]i32 = @&xs\n    var pp: **[3]i32 = @&p\n"
-        "    await on(@&pp)\n    xs[2]\n",
-        "ritz1 can't yet hold `on`'s result type in a future: a reference to a `**[N]T` or to a pointer to an N-D array",
-        "async fn on("),
+        "    var h: Got = Got.At(@&p, 2)\n"
+        "    match @&h\n        At(q, n) =>\n            let t: i32 = await tick()\n            t + *n\n"
+        "        Nothing => 0\n",
+        "ritz1 can't yet keep `q`, a pointer to a pointer to an N-D array this arm lends out of the place its `match @&` matches, across the arm's states",
+        "q, n)"),
+    # open #7514: no field keeps an array of pointers to N-D arrays.
+    "array_of_pointers_to_nd_arrays": (
+        "async fn go() -> i32\n    var g: [2][3]i32 = [ [1, 2, 3], [4, 5, 6] ]\n"
+        "    let ps: [2]*[2][3]i32 = [@&g, @&g]\n    let t: i32 = await tick()\n    t\n",
+        "ritz1 can't yet hold `ps`'s type in a future: an array of pointers to N-D arrays",
+        "let ps"),
     # A held future's result is moved out by the await of it.
     "held_future_awaited_twice": (
         "async fn makes(n: i32) -> Loud\n    let t: i32 = await tick()\n    Loud { id: n }\n\n"
