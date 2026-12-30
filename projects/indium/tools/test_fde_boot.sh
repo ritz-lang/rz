@@ -166,7 +166,7 @@ boot() {
     echo "--- boot: $name"
     python3 -u "$SCRIPT_DIR/fde_session.py" "$session" "${sealed[@]}" --log "$log" \
         --serial "$SOCKS/con" --qmp "$QMP" --timeout "$TIMEOUT" --passphrase-file "$secret" \
-        -- "$@" -display none -no-reboot 2>&1 | tee "$verdict"
+        --kernel-elf "$KERNEL_ELF" -- "$@" -display none -no-reboot 2>&1 | tee "$verdict"
     rc=${PIPESTATUS[0]}
     [ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
     bash "$HARLAND_TOOLS/kernel_complaints.sh" "$log" 2>&1 | tee -a "$verdict"

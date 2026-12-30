@@ -742,13 +742,15 @@ def _a_dash_stall_names_the_machine_and_what_q_showed():
     brought the prompt back, which tells a dash that ran from a guest or
     terminal that stopped."""
     ps = _prism_session()
+    # The module ps calls into: another test may have loaded a second copy.
+    dump = ps.stall_report.__globals__
     assert ps.smp_cpus(["-machine", "q35", "-smp", "4", "-m", "2G"]) == 4
     assert ps.smp_cpus(["-smp", "cpus=2,sockets=1"]) == 2
     assert ps.smp_cpus(["-m", "2G"]) == 1
     registers = ("CPU#0\r\nRAX=0000000000000000 RBX=0\r\n"
                  "RIP=ffffffff80123456 RFL=00000246 [---Z-P-] CPL=0 II=0 A20=1 SMM=0 HLT=1\r\n"
                  "CPU#1\r\nRIP=0000000000401000 RFL=00000202 [-------] CPL=3 II=0 A20=1 SMM=0 HLT=0\r\n")
-    assert ps.vcpu_lines(registers) == [
+    assert dump["vcpu_lines"](registers) == [
         "CPU#0 RIP=ffffffff80123456 RFL=00000246 [---Z-P-] CPL=0 II=0 A20=1 SMM=0 HLT=1",
         "CPU#1 RIP=0000000000401000 RFL=00000202 [-------] CPL=3 II=0 A20=1 SMM=0 HLT=0",
     ]
@@ -758,14 +760,14 @@ def _a_dash_stall_names_the_machine_and_what_q_showed():
             assert command == "info registers -a"
             return registers
 
-    assert ps.stall_report(Qmp(), None, 2) == ps.vcpu_lines(registers)
-    nm_text = ps.stall_dump.nm_text
-    ps.stall_dump.nm_text = lambda elf: ""
+    assert ps.stall_report(Qmp(), None, 2) == dump["vcpu_lines"](registers)
+    nm_text = dump["nm_text"]
+    dump["nm_text"] = lambda elf: ""
     try:
         dumped = ps.stall_report(Qmp(), "harland.elf", 2)
     finally:
-        ps.stall_dump.nm_text = nm_text
-    assert dumped[:2] == ps.vcpu_lines(registers)
+        dump["nm_text"] = nm_text
+    assert dumped[:2] == dump["vcpu_lines"](registers)
     assert dumped[2].startswith("stall dump: no symbol"), "a dump that cannot run says why"
     why = "dash's process table: no spin row showed CPU above 0% within 30 s"
     ran = ps.dash_stall_why(why, 1.25)
