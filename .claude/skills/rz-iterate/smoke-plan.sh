@@ -127,8 +127,10 @@
 #   a projects/**/test_*_boot.sh added,  ci:test_harland_suite_drivers.py,
 #     removed or renamed                 as well as the above (boot_suites.md
 #                                        must name every boot script)
-#   projects/harland/**/*.s,             pkg:razm, as well as the above (its
-#     projects/harland/kernel/linker.ld  tests hold a copy of each)
+#   projects/harland/**/*.s,             pkg:razm, pkg:rld, as well as the
+#     projects/harland/kernel/linker.ld  above (razm's tests hold a copy of
+#                                        each; rld's link them against its
+#                                        kernel_stubs.s)
 #   rz                                   build-all, pkg:rz (the `./rz` entry
 #                                        point, and the tests that pin it)
 #   rz0                                  tools-unit, build-all (rz's Python
@@ -340,9 +342,12 @@ targets_of() {
             if is_added_or_deleted "$p"; then echo ci:test_harland_suite_drivers.py; fi ;;
     esac
     # razm's tests hold a copy of harland's .s files and its kernel linker
-    # script (projects/razm/tests/corpus) and fail on a stale one.
+    # script (projects/razm/tests/corpus) and fail on a stale one.  rld's
+    # test_script.py links those same files through linker.ld against stubs
+    # for the kernel's Ritz symbols (tests/corpus/kernel_stubs.s), and fails
+    # when a .s calls a symbol the stubs lack (train 08cc4c5b63c3).
     case "$p" in
-        projects/harland/*.s|projects/harland/kernel/linker.ld) echo pkg:razm ;;
+        projects/harland/*.s|projects/harland/kernel/linker.ld) echo pkg:razm; echo pkg:rld ;;
     esac
     # Anything under .claude/ (markdown too) runs tools-unit: tools/ tests
     # read SKILL.md, the hooks and settings (some assert the briefing's

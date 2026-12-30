@@ -343,11 +343,17 @@ git reset -q --hard "$mark"
 # (projects/razm/tests/corpus, test_corpus_matches_the_tree), so a change to
 # one runs pkg:razm: a car changed ap_trampoline.s, planned pkg:harland alone,
 # and the train gate was the first to see the stale copy (0a4f2383b5fa).
+# rld's test_script.py links the same .s files through linker.ld against
+# its stand-ins for the kernel's Ritz symbols (tests/corpus/kernel_stubs.s),
+# so they run pkg:rld too: a car called a new kernel symbol from
+# syscall_entry.s, planned pkg:razm alone, and train 08cc4c5b63c3 went red.
 mark="$(git rev-parse HEAD)"
-mkdir -p projects/razm; echo x > projects/razm/.keep; git add -A; git commit -qm razm
-for f in kernel/ap_trampoline.s boot/uefi_entry.s kernel/linker.ld; do
+mkdir -p projects/razm projects/rld
+echo x > projects/razm/.keep; echo x > projects/rld/.keep; git add -A; git commit -qm razm
+for f in kernel/ap_trampoline.s kernel/syscall_entry.s boot/uefi_entry.s kernel/linker.ld; do
     change "projects/harland/$f" >/dev/null
-    eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit pkg:harland pkg:razm" "harland's $f runs razm's tests, which hold a copy"
+    eq "$(targets)" "smoke tools-ratchets suite-count ritz1-bootstrap unit pkg:harland pkg:razm pkg:rld" \
+        "harland's $f runs razm's tests (a copy) and rld's (links it)"
 done
 git reset -q --hard "$mark"
 
