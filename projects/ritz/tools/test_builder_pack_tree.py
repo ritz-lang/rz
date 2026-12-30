@@ -128,6 +128,16 @@ def test_packed_in_place_and_a_build_links_both_archives(tmp_path, monkeypatch, 
     _stage(stage)
     monkeypatch.setenv("RITZ_CACHE_DIR", str(tmp_path / "cas"))
     monkeypatch.delenv("RITZ_NO_CAS", raising=False)
+    # Fake producers: pack_tree stages whatever producers.tool names, and the
+    # real ones are workspace packages a tools/ test may not build
+    # (tools/conftest.py builds with clang, ld and as). A fake that runs fails.
+    fakes = tmp_path / "fake-producers"
+    fakes.mkdir()
+    for tool in ("rllvm", "razm", "rld"):
+        fake = fakes / tool
+        fake.write_text(f"#!/bin/sh\necho 'fake {tool} ran' >&2\nexit 97\n")
+        fake.chmod(0o755)
+        monkeypatch.setenv(f"RITZ_{tool.upper()}", str(fake))
 
     packed = _pack_tree().pack_tree(stage, compiler="ritz0", driver=RITZ)
 

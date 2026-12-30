@@ -68,6 +68,10 @@ DEFAULT_EXCLUDE = INDIUM / "src.exclude"
 # the workspace root, so the staged tree runs the binary itself.
 RZ_WRAPPER = REPO / "rz"
 RZ = REPO / "projects" / "rz" / "build" / "debug" / "rz"
+# RZ_IMPL=rz0, the wrapper's own override, lists with rz0, the bootstrap
+# rz's parity harness holds rz to: RZ_ROOT names the tree, and no rz is built
+# (a cold one is a package build, which no tools/ test may run).
+RZ0 = REPO / "rz0"
 
 MANIFEST = "MANIFEST.sha256"
 SOURCE_COMMIT = "SOURCE_COMMIT"
@@ -260,6 +264,10 @@ def _ensure_rz() -> None:
 
 
 def _rz_list(tree: Path) -> subprocess.CompletedProcess:
+    if os.environ.get("RZ_IMPL") == "rz0":
+        return subprocess.run([str(RZ0), "list"], cwd=tree,
+                              env={**os.environ, "RZ_ROOT": str(tree)},
+                              capture_output=True, text=True, timeout=120)
     _ensure_rz()
     return subprocess.run([str(RZ), "list"], cwd=tree,
                           capture_output=True, text=True, timeout=120)

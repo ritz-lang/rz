@@ -353,10 +353,23 @@ def test_the_archive_and_the_source_build_are_byte_equal(inst, tmp_path, capsys)
 
 # --- the test runner ---------------------------------------------------------
 
+@pytest.fixture
+def private_store(tmp_path, monkeypatch):
+    """A store of this test's own (conftest's warm_store seeds it), not the
+    session's: a cold one compiles ritzunit's whole closure first."""
+    cas = importlib.import_module("cas")
+    root = tmp_path / "cas"
+    monkeypatch.setenv(cas.CAS_DIR_ENV, str(root))
+    monkeypatch.delenv(cas.STATS_LOG_ENV, raising=False)
+    monkeypatch.delenv("RITZ_NO_CAS", raising=False)
+    monkeypatch.setattr(cas, "STATS", cas.Stats())
+    return root
+
+
 @pytest.mark.integration
 @needs_clang
 @GROUP
-def test_the_test_runner_links_the_archive(inst, tmp_path, monkeypatch):
+def test_the_test_runner_links_the_archive(inst, tmp_path, monkeypatch, warm_store):
     test_runner = importlib.import_module("test_runner")
     app = _app(tmp_path, f'pk = {{ path = "{inst}" }}')
     t = _write(app / "test" / "test_pk.ritz", """

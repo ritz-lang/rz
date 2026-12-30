@@ -414,3 +414,20 @@ def test_an_unresolvable_argv_is_left_to_the_run_time_guard(workspace):
         "    subprocess.run(['make', '-C', str(matrix.RUNTIME_O.parent)])\n"
     )
     assert scan_source(source, workspace / "tools" / "test_y.py", workspace) == []
+
+
+@pytest.mark.unit
+def test_the_suite_compiles_links_and_assembles_with_the_system_tools():
+    """No build in the suite builds rllvm, rld or razm. Each is a workspace
+    package, built cold on first use (TOOLS_DIR): together ~400 CPU-s
+    charged to whichever tools/ test first compiled a module, a cost that
+    moves with those packages, not with this suite (AGAST #7524). The producers'
+    own gates are their packages'; a tools/ test of the producer logic runs
+    a fake tool through RITZ_RLLVM, RITZ_RLD or RITZ_RAZM."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "producers_7524", REPO / "projects" / "ritz" / "producers.py")
+    producers = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(producers)
+    assert (producers.obj_producer(), producers.link_producer(),
+            producers.asm_producer()) == ("clang", "ld", "as")

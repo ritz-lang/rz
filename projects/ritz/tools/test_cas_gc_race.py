@@ -352,16 +352,19 @@ def _harness(module):
 
 @pytest.mark.integration
 @pytest.mark.skipif(not HAS_CLANG, reason="clang not on PATH")
-def test_test_runner_rebuilds_when_gc_wins_after_the_hit(tmp_path, monkeypatch):
+def test_test_runner_rebuilds_when_gc_wins_after_the_hit(tmp_path, monkeypatch, warm_store):
     """ritz0/test_runner.py copied a module (compile_dependencies) or harness
     (_harness_obj) hit out with no lock.  One cold run is shared by both races
-    so each does not pay its own (AGAST #5422)."""
+    so each does not pay its own (AGAST #5422).  The store starts with
+    ritzunit's closure (conftest.py), and the dependency race takes the
+    package's own `b`: racing every dependency hit recompiled that closure."""
     test_runner = importlib.import_module("test_runner")
     t = _test_pkg(tmp_path)
+    b = cas.module_identity(t.parent.parent / "src" / "b.ritz")
     assert test_runner.run_test_file(str(t))[:2] == (1, 0)
 
     original_hit = cas.ArtifactStore._hit
-    for only, label in ((lambda m: not _harness(m), "dependency object"),
+    for only, label in ((lambda m: m == b, "dependency object"),
                         (_harness, "harness object")):
         hits = _gc_after_every_hit(monkeypatch, only=only)
         try:

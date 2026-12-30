@@ -528,7 +528,12 @@ def test_concurrent_build_py_processes_share_one_store(tmp_path, private_store):
 
 @pytest.mark.integration
 @pytest.mark.skipif(not HAS_CLANG, reason="clang not on PATH")
-def test_test_runner_takes_dependency_objects_from_the_store(tmp_path, monkeypatch):
+def test_test_runner_takes_dependency_objects_from_the_store(tmp_path, monkeypatch, warm_store,
+                                                            ritzunit_objects_replay):
+    """From a store holding ritzunit's closure (conftest.py), so the store
+    and RITZ_NO_CAS are proved on this package's own dependency `b`; the
+    RITZ_NO_CAS run replays ritzunit's objects rather than recompiling its
+    closure."""
     test_runner = importlib.import_module("test_runner")
     pkg = tmp_path / "pkg"
     (pkg / "src").mkdir(parents=True)
@@ -546,15 +551,17 @@ def test_test_runner_takes_dependency_objects_from_the_store(tmp_path, monkeypat
         return real_run(cmd, *a, **kw)
     monkeypatch.setattr(test_runner.subprocess, "run", spy)
 
+    seeded = set(warm_store.rglob("*.o"))
     assert test_runner.run_test_file(str(t))[:2] == (1, 0)
     assert "b.ritz" in ritz0_dep_compiles
-    stored = list(Path(os.environ[cas.CAS_DIR_ENV]).rglob("*.o"))
+    stored = set(warm_store.rglob("*.o")) - seeded
     assert stored, "test_runner did not store its dependency objects"
 
     ritz0_dep_compiles.clear()
     assert test_runner.run_test_file(str(t))[:2] == (1, 0)
     assert ritz0_dep_compiles == [], "dependencies recompiled despite store hits"
 
+    ritzunit_objects_replay()
     monkeypatch.setenv("RITZ_NO_CAS", "1")
     assert test_runner.run_test_file(str(t))[:2] == (1, 0)
     assert "b.ritz" in ritz0_dep_compiles, "RITZ_NO_CAS did not bypass the store"

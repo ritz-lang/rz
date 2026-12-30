@@ -7,8 +7,11 @@ tree as a tar segment keyed on its contents. `/share/ritzlib` in that segment
 is hard links to the same bytes. `mkinitramfs.py --layer` appends a segment
 to the image, and `mkuefi.py` sizes the boot volume from what it holds.
 
-Each test builds a small git repository in tmp_path; `rz list` is the real
-rz, run in it.
+Each test builds a small git repository in tmp_path; `rz list` runs in it
+as rz0's (RZ_IMPL=rz0, see `lists_with_rz0`), the reference rz's parity
+harness (projects/rz/test) holds the native rz to. The native one would be
+built first: on a fresh checkout ~450 CPU-s of package build, which no
+tools/ test may run (AGAST #5098).
 """
 
 from __future__ import annotations
@@ -50,6 +53,12 @@ def _load(path: Path, name: str):
     sys.modules[name] = mod
     spec.loader.exec_module(mod)
     return mod
+
+
+@pytest.fixture(autouse=True)
+def lists_with_rz0(monkeypatch):
+    """Every `rz list` here, in process or in a src_layer.py child, is rz0's."""
+    monkeypatch.setenv("RZ_IMPL", "rz0")
 
 
 @pytest.fixture(scope="module")
@@ -122,6 +131,23 @@ def _members(tar_path: Path) -> dict[str, tarfile.TarInfo]:
 
 
 # --- what ships ---------------------------------------------------------
+
+def test_rz_impl_rz0_lists_with_rz0_and_builds_no_rz(src_layer, repo, tmp_path, monkeypatch):
+    """RZ_IMPL=rz0, ./rz's own override, reaches the check: `rz list` is
+    rz0's (the parity reference) with RZ_ROOT naming the tree, and no rz is
+    built for it, as a cold one is ~450 CPU-s of package build (AGAST #5098).
+    It still tells a staged tree that drops a package from one that does not."""
+    monkeypatch.setenv("RZ_IMPL", "rz0")
+
+    def no_build():
+        raise AssertionError("src_layer built rz under RZ_IMPL=rz0")
+    monkeypatch.setattr(src_layer, "_ensure_rz", no_build)
+    monkeypatch.setattr(src_layer, "RZ", tmp_path / "no-such-rz")
+    _stage(src_layer, repo, tmp_path / "out")
+    assert (_shipped(tmp_path / "out") / "projects/alpha/src/main.ritz").is_file()
+    with pytest.raises(src_layer.StageError, match="lacks:(.|\n)*beta"):
+        _stage(src_layer, repo, tmp_path / "out2", exclude="projects/beta/\n")
+
 
 def test_stage_ships_tracked_files_at_their_repo_paths(src_layer, repo, tmp_path):
     out = tmp_path / "out"

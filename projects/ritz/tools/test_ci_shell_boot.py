@@ -475,6 +475,12 @@ def _stub(stubs: Path, name: str, body: str) -> None:
     p.chmod(0o755)
 
 
+# For a session whose Ctrl-C never lands: every prompt after it waits out
+# BOOT_TIMEOUT unanswered, while the stub answers the ones before it at once.
+# There are dozens of them, so 2 s, not 5.
+FAILS_EARLY = {"BOOT_TIMEOUT": "2"}
+
+
 def _run(tree, *, replies=None, tty_replies=None, qemu=True,
          env_extra=None) -> subprocess.CompletedProcess:
     stubs = tree["stubs"]
@@ -728,11 +734,11 @@ def test_no_rubout_fails(tree):
 @pytest.mark.integration
 def test_ctrl_c_ignored_fails(tree):
     """Ctrl-C that never reaches the foreground program: no prompt comes back."""
-    r = _run(tree, env_extra={"FAKE_NO_INTR": "cat"})
+    r = _run(tree, env_extra={**FAILS_EARLY, "FAKE_NO_INTR": "cat"})
     assert r.returncode == 1, r.stdout + r.stderr
     assert "PASS: cooked read(0)" in r.stdout
     assert "FAIL: Ctrl-C kills cat blocked in read(0)" in r.stdout
-    r = _run(tree, env_extra={"FAKE_NO_INTR": "strace"})
+    r = _run(tree, env_extra={**FAILS_EARLY, "FAKE_NO_INTR": "strace"})
     assert r.returncode == 1, r.stdout + r.stderr
     assert "FAIL: `strace -p 2`: attaches, and Ctrl-C ends it" in r.stdout
 

@@ -308,9 +308,21 @@ def test_ritzunit_sources_without_the_memo_resolve_every_time(tmp_path, monkeypa
         test_runner._ritzunit_sources()
 
 
+@pytest.fixture
+def warm_store(private_store, monkeypatch, ritzunit_closure_store):
+    """conftest's warm_store, with this file's target pin lifted: the real
+    target keys the store the other CAS files share, so this test's closure
+    hits it rather than building a store of its own (~50 CPU-s). The pin is
+    for the pure tests, not a real build."""
+    monkeypatch.setattr(cas, "_TARGET", None)
+    shutil.copytree(ritzunit_closure_store(None, os.environ.get("RITZ_OBJ_PRODUCER")),
+                    private_store, dirs_exist_ok=True)
+    return private_store
+
+
 @pytest.mark.integration
 @needs_clang
-def test_warm_runner_objects_rescan_nothing(tmp_path, monkeypatch, test_runner):
+def test_warm_runner_objects_rescan_nothing(tmp_path, monkeypatch, test_runner, warm_store):
     """The real ritzunit: a second build_runner_objects (as a new file unit
     would run it) neither resolves imports nor scans a closure."""
     (tmp_path / "a").mkdir()

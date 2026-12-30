@@ -277,8 +277,9 @@ def test_concurrent_build_py_processes_compile_each_module_once(tmp_path, privat
 
 @pytest.mark.integration
 @needs_clang
-def test_concurrent_test_runner_processes_compile_each_dependency_once(tmp_path, private_store):
-    """ritz0/test_runner.compile_dependencies."""
+def test_concurrent_test_runner_processes_compile_each_dependency_once(tmp_path, warm_store):
+    """ritz0/test_runner.compile_dependencies, from a store holding ritzunit's
+    closure (conftest.py): the four race for `b` and the harness."""
     pkg = tmp_path / "pkg"
     (pkg / "src").mkdir(parents=True)
     (pkg / "ritz.toml").write_text('[package]\nname = "t"\nversion = "0.1.0"\nsources = ["src"]\n')
@@ -286,7 +287,7 @@ def test_concurrent_test_runner_processes_compile_each_dependency_once(tmp_path,
     t = pkg / "src" / "test_b.ritz"
     t.write_text("import b\n\n[[test]]\nfn test_seven() -> i32\n    assert seven() == 7\n    0\n")
     log = tmp_path / "gate.jsonl"
-    env = _env(private_store, log)
+    env = _env(warm_store, log)
     procs = [subprocess.Popen([sys.executable, str(RITZ0_DIR / "test_runner.py"), str(t)],
                               cwd=pkg, env=env, stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True) for _ in range(4)]
