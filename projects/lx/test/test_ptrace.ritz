@@ -1,26 +1,31 @@
-# Tests for lib.ptrace: requests, stops and their wait statuses, and the
-# register and syscall-info layouts. The expected numbers are Linux's
-# (include/uapi/linux/ptrace.h, arch/x86/include/asm/user_64.h), and the
-# statuses are what wait4 gives a tracer on Linux 6.x.
+# Tests for lib.ptrace: requests, stops and their wait statuses, the
+# registers a tracer writes at each, and the syscall-info layout. The
+# expected numbers are Linux's (include/uapi/linux/ptrace.h,
+# arch/x86/include/asm/user_64.h), and the statuses are what wait4 gives a
+# tracer on Linux 6.x.
 import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
 import lib.ptrace {
-    CallInfo, CallState, RegsView, Request, Resume, TraceError, TraceEvent, TraceStop, TraceStyle,
-    Tracer, Tracing,
-    call_info, check_options, decode_request, fork_event, peek_user, restart_signal, seize_options,
-    user_regs, write_syscall_info, write_user_regs, AUDIT_ARCH_X86_64, CLONE_VFORK, O_EXITKILL,
-    O_TRACECLONE,
-    O_TRACEEXEC, O_TRACEFORK, O_TRACESYSGOOD, SYSCALL_INFO_ENTRY_BYTES, SYSCALL_INFO_EXIT_BYTES,
-    SYSCALL_INFO_NONE_BYTES, USER_REGS_BYTES,
+    CallInfo, CallState, Request, Resume, TraceError, TraceStyle, Tracer, Tracing,
+    call_info, check_options, decode_request, restart_signal, seize_options, write_syscall_info,
+    AUDIT_ARCH_X86_64, SYSCALL_INFO_ENTRY_BYTES, SYSCALL_INFO_EXIT_BYTES, SYSCALL_INFO_NONE_BYTES,
 }
+import lib.regset { RegsError, user_regs, TRAP_FLAG }
 import lib.sigframe { TaskRegs }
+import test.support.regs { sample_regs }
+import lib.tracestop {
+    Forced, SigOrigin, TraceEvent, TraceStop,
+    breakpoint_trap, debug_trap, fork_event, stepped_call_trap,
+    CLONE_VFORK, O_EXITKILL, O_TRACECLONE, O_TRACEEXEC, O_TRACEFORK, O_TRACESYSGOOD,
+}
 
 const SIGINT: i64 = 2
 const SIGSTOP: i64 = 19
 const SIGCONT: i64 = 18
 const NR_GETPID: u64 = 39
+const RIP: u64 = 0x401002
 
 const TRACER: Tracer = Tracer { tid: 100, group: 90 }
 const SEIZED: TraceStyle = TraceStyle.Seized
@@ -40,6 +45,7 @@ fn stop_name(stop: Option<TraceStop>) -> i64
                 Signal(sig) => 100 + sig
                 Group(sig) => 200 + sig
                 Event(e) => 1000 + e.number()
+                Forced(f) => 300 + f.sig
 
 [[test]]
 fn test_decode_request_knows_linux_numbers() -> i32
@@ -52,7 +58,7 @@ fn test_decode_request_knows_linux_numbers() -> i32
                 Request.Seize => pass
                 _ => assert false, "0x4206 is SEIZE"
         None => assert false, "SEIZE decodes"
-    assert decode_request(5).is_none(), "POKEDATA is not answered yet"
+    assert decode_request(10).is_none(), "SINGLEBLOCK is not answered"
     assert decode_request(0x4209).is_none(), "PEEKSIGINFO is not answered"
     0
 
@@ -194,11 +200,13 @@ fn test_restart_from_entry_leaves_the_exit_until_the_call_runs() -> i32
     var t: Tracing = traced_by(0, SEIZED)
     t.resume = Resume.Syscall
     assert stop_name(t.enter(NR_GETPID, CallState.Done)) == 1, "entry stop"
-    let call: CallState = t.restarted(TraceStop.Entry)
-    assert t.due(call, 0).is_none(), "no exit before the call runs"
+    var regs: TaskRegs = TaskRegs {}
+    let call: CallState = t.resume_from(TraceStop.Entry, @&regs)
+    assert regs.rax == NR_GETPID, "the call it entered runs"
+    assert t.due(call, 0, RIP).is_none(), "no exit before the call runs"
     assert t.enter(NR_GETPID, call).is_none(), "the call runs, no second entry"
-    assert stop_name(t.due(CallState.Done, 0)) == 2, "the exit once it has run"
-    match t.restarted(TraceStop.Exit)
+    assert stop_name(t.due(CallState.Done, 0, RIP)) == 2, "the exit once it has run"
+    match t.resume_from(TraceStop.Exit, @&regs)
         CallState.Done => pass
         CallState.UnderWay => assert false, "after its exit the call is over"
     0
@@ -228,11 +236,11 @@ fn test_due_takes_the_event_then_the_exit_then_signals() -> i32
     t.in_call = true
     t.event = Some(TraceEvent.Exec)
     t.signals = (1 << 1) | (1 << 17)
-    assert stop_name(t.due(CallState.Done, 0)) == 1004, "the exec event"
-    assert stop_name(t.due(CallState.Done, 0)) == 2, "then the exit"
-    assert stop_name(t.due(CallState.Done, 0)) == 102, "then SIGINT"
-    assert stop_name(t.due(CallState.Done, 0)) == 118, "then SIGCONT"
-    assert t.due(CallState.Done, 0).is_none(), "nothing more"
+    assert stop_name(t.due(CallState.Done, 0, RIP)) == 1004, "the exec event"
+    assert stop_name(t.due(CallState.Done, 0, RIP)) == 2, "then the exit"
+    assert stop_name(t.due(CallState.Done, 0, RIP)) == 102, "then SIGINT"
+    assert stop_name(t.due(CallState.Done, 0, RIP)) == 118, "then SIGCONT"
+    assert t.due(CallState.Done, 0, RIP).is_none(), "nothing more"
     0
 
 [[test]]
@@ -240,9 +248,9 @@ fn test_due_has_no_exit_for_a_call_that_runs_again() -> i32
     var t: Tracing = traced_by(0, SEIZED)
     t.resume = Resume.Syscall
     t.in_call = true
-    assert t.due(CallState.UnderWay, 0).is_none(), "a rerun is still in its call"
+    assert t.due(CallState.UnderWay, 0, RIP).is_none(), "a rerun is still in its call"
     assert t.in_call, "the exit still waits"
-    assert stop_name(t.due(CallState.Done, 0)) == 2, "it stops when the call ends"
+    assert stop_name(t.due(CallState.Done, 0, RIP)) == 2, "it stops when the call ends"
     0
 
 [[test]]
@@ -250,7 +258,7 @@ fn test_due_has_no_exit_after_cont() -> i32
     var t: Tracing = traced_by(0, SEIZED)
     t.in_call = true
     t.resume = Resume.Cont
-    assert t.due(CallState.Done, 0).is_none(), "CONT after the entry: no exit stop"
+    assert t.due(CallState.Done, 0, RIP).is_none(), "CONT after the entry: no exit stop"
     assert not t.in_call, "the call is over"
     0
 
@@ -258,9 +266,9 @@ fn test_due_has_no_exit_after_cont() -> i32
 fn test_due_leaves_blocked_signals_waiting() -> i32
     var t: Tracing = traced_by(0, SEIZED)
     t.signals = 1 << 1
-    assert t.due(CallState.Done, 1 << 1).is_none(), "SIGINT blocked"
+    assert t.due(CallState.Done, 1 << 1, RIP).is_none(), "SIGINT blocked"
     assert t.signals == (1 << 1), "it still waits"
-    assert stop_name(t.due(CallState.Done, 0)) == 102, "unblocked, it stops"
+    assert stop_name(t.due(CallState.Done, 0, RIP)) == 102, "unblocked, it stops"
     0
 
 [[test]]
@@ -296,8 +304,11 @@ fn test_siginfo_of_each_stop() -> i32
     match t.siginfo(TraceStop.Signal(SIGINT))
         Ok(info) =>
             assert info.signo == SIGINT, "the signal"
-            assert info.pid == 7, "its sender"
-            assert info.uid == 1000, "the sender's uid"
+            match info.origin
+                Sender(pid, uid) =>
+                    assert pid == 7, "its sender"
+                    assert uid == 1000, "the sender's uid"
+                Address(_) => assert false, "a sent signal has a sender"
         Err(_) => assert false, "a signal stop has a siginfo"
     match t.siginfo(TraceStop.Entry)
         Ok(info) =>
@@ -317,67 +328,6 @@ fn test_siginfo_of_each_stop() -> i32
     match seized.siginfo(TraceStop.Group(SIGSTOP))
         Ok(info) => assert info.code == 0x8013, "SIGSTOP|EVENT_STOP<<8"
         Err(_) => assert false, "seized, it has one"
-    0
-
-fn sample_regs() -> TaskRegs
-    var regs: TaskRegs = TaskRegs {}
-    regs.r15 = 15
-    regs.rbx = 0xB0
-    regs.rcx = 0xC0
-    regs.rdi = 0xD1
-    regs.rsi = 0x51
-    regs.rdx = 0xD0
-    regs.r10 = 10
-    regs.r8 = 8
-    regs.r9 = 9
-    regs.rip = 0x401002
-    regs.rflags = 0x246
-    regs.rsp = 0x7FF000
-    regs
-
-fn entry_view() -> RegsView
-    RegsView { orig_rax: NR_GETPID, rax: 0xFFFFFFFFFFFFFFDA, fs_base: 0x4000 }
-
-[[test]]
-fn test_write_user_regs_matches_user_regs_struct() -> i32
-    let regs: TaskRegs = sample_regs()
-    var out: [USER_REGS_BYTES]u8 = [0; USER_REGS_BYTES]
-    assert write_user_regs(@out, @regs, entry_view()) == 216, "the whole struct"
-    assert endian_read_u64_le(@out, 0) == 15, "r15 first"
-    assert endian_read_u64_le(@out, 40) == 0xB0, "rbx"
-    assert endian_read_u64_le(@out, 80) == 0xFFFFFFFFFFFFFFDA, "rax: -ENOSYS"
-    assert endian_read_u64_le(@out, 88) == 0xC0, "rcx"
-    assert endian_read_u64_le(@out, 112) == 0xD1, "rdi"
-    assert endian_read_u64_le(@out, 120) == NR_GETPID, "orig_rax"
-    assert endian_read_u64_le(@out, 128) == 0x401002, "rip"
-    assert endian_read_u64_le(@out, 136) == 0x33, "cs"
-    assert endian_read_u64_le(@out, 144) == 0x246, "eflags"
-    assert endian_read_u64_le(@out, 152) == 0x7FF000, "rsp"
-    assert endian_read_u64_le(@out, 160) == 0x2B, "ss"
-    assert endian_read_u64_le(@out, 168) == 0x4000, "fs_base"
-    0
-
-[[test]]
-fn test_write_user_regs_fills_a_short_buffer() -> i32
-    let regs: TaskRegs = sample_regs()
-    var out: [16]u8 = [0; 16]
-    assert write_user_regs(@out, @regs, entry_view()) == 16, "what fits"
-    assert endian_read_u64_le(@out, 0) == 15, "r15"
-    0
-
-[[test]]
-fn test_peek_user_reads_a_register_or_zero() -> i32
-    let regs: TaskRegs = sample_regs()
-    match peek_user(@regs, entry_view(), 120)
-        Ok(v) => assert v == NR_GETPID, "orig_rax"
-        Err(_) => assert false, "a register"
-    match peek_user(@regs, entry_view(), 848)
-        Ok(v) => assert v == 0, "u_debugreg[0]"
-        Err(_) => assert false, "inside struct user"
-    assert peek_user(@regs, entry_view(), 121).is_err(), "misaligned"
-    assert peek_user(@regs, entry_view(), 912).is_err(), "past struct user"
-    let words: [27]u64 = user_regs(@regs, entry_view())
-    assert words[16] == 0x401002, "rip is word 16"
     0
 
 [[test]]
@@ -450,6 +400,226 @@ fn test_call_info_follows_the_stop() -> i32
     assert info_kind(call_info(None, NR_GETPID, 0)) == 0, "no stop"
     0
 
+# The requests gdb adds to strace's, by Linux's numbers, each on a stopped
+# tracee.
+[[test]]
+fn test_decode_request_knows_gdbs_requests() -> i32
+    let gdbs: [8]u64 = [4, 5, 6, 9, 13, 14, 15, 0x4205]
+    for n in gdbs
+        match decode_request(n)
+            Some(r) => assert r.needs_stop(), "a stopped tracee's"
+            None => assert false, "a request gdb sends"
+    match decode_request(9)
+        Some(r) =>
+            match r
+                Request.SingleStep => pass
+                _ => assert false, "9 is SINGLESTEP"
+        None => assert false, "SINGLESTEP decodes"
+    0
+
+# The Forced stop `stop` holds. Fails the calling test for any other.
+[[test_helper]]
+fn forced_of(stop: Option<TraceStop>) -> Forced
+    match stop
+        Some(s) =>
+            match s.forced()
+                Some(f) => return f
+                None => assert false, "a Forced stop"
+        None => assert false, "a stop"
+    Forced { sig: 0, code: 0, addr: 0 }
+
+# Linux reports a stepped syscall at its end, with SIGTRAP and TRAP_BRKPT,
+# and makes no syscall-stops for it.
+[[test]]
+fn test_step_reports_a_call_at_its_end() -> i32
+    var t: Tracing = traced_by(O_TRACESYSGOOD, ATTACHED)
+    t.resume = Resume.Step
+    assert t.steps(), "SINGLESTEP"
+    assert t.enter(NR_GETPID, CallState.Done).is_none(), "no entry stop"
+    assert t.due(CallState.UnderWay, 0, RIP).is_none(), "nothing while the call waits"
+    let f: Forced = forced_of(t.due(CallState.Done, 0, RIP))
+    assert f.sig == 5, "SIGTRAP"
+    assert f.code == 1, "TRAP_BRKPT"
+    assert f.addr == RIP, "where it returns"
+    assert t.due(CallState.Done, 0, RIP).is_none(), "reported once"
+    t.resume = Resume.Cont
+    assert not t.steps(), "CONT"
+    0
+
+# The si_codes Linux gives: SI_KERNEL for int3, TRAP_TRACE for the trap
+# flag's trap (DR6.BS), TRAP_BRKPT for another debug trap.
+[[test]]
+fn test_traps_carry_linuxs_si_codes() -> i32
+    let bp: Forced = breakpoint_trap()
+    assert bp.sig == 5, "SIGTRAP"
+    assert bp.code == 0x80, "SI_KERNEL"
+    assert bp.addr == 0, "no address"
+    let step: Forced = debug_trap(0xFFFF4FF0, RIP)
+    assert step.code == 2, "TRAP_TRACE"
+    assert step.addr == RIP, "the next instruction"
+    assert debug_trap(0xFFFF0FF0, RIP).code == 1, "TRAP_BRKPT"
+    let call: Forced = stepped_call_trap(RIP)
+    assert call.code == 1, "a stepped syscall: TRAP_BRKPT"
+    assert call.addr == RIP, "where it returns"
+    0
+
+[[test]]
+fn test_forced_stop_status_and_siginfo() -> i32
+    var t: Tracing = traced_by(O_TRACESYSGOOD, SEIZED)
+    let segv: TraceStop = TraceStop.Forced(Forced { sig: 11, code: 1, addr: 16 })
+    assert t.status(segv) == 0xB7F, "stopped by SIGSEGV, no sysgood bit"
+    assert t.status(TraceStop.Forced(breakpoint_trap())) == 0x57F, "stopped by SIGTRAP"
+    assert segv.signal().is_none(), "no queued signal to hand on"
+    assert not segv.listens(), "no LISTEN"
+    assert info_kind(call_info(Some(segv), NR_GETPID, 0)) == 0, "outside a call"
+    match t.siginfo(segv)
+        Ok(info) =>
+            assert info.signo == 11, "SIGSEGV"
+            assert info.code == 1, "SEGV_MAPERR"
+            match info.origin
+                Address(a) => assert a == 16, "si_addr"
+                Sender(_, _) => assert false, "a fault has an address"
+        Err(_) => assert false, "a fault stop has a siginfo"
+    var regs: TaskRegs = TaskRegs {}
+    match t.resume_from(segv, @&regs)
+        CallState.Done => pass
+        CallState.UnderWay => assert false, "no call under way"
+    0
+
+# At a syscall-entry-stop the tracer picks the call: orig_rax runs, or
+# with orig_rax -1 none does and rax is what the tracer left (Linux's
+# do_syscall_64).
+[[test]]
+fn test_resume_from_entry_runs_or_skips_the_call() -> i32
+    var t: Tracing = traced_by(0, ATTACHED)
+    t.resume = Resume.Syscall
+    t.stop = t.enter(NR_GETPID, CallState.Done)
+    var regs: TaskRegs = sample_regs()
+    assert t.view(@regs, 0).rax == 0xFFFFFFFFFFFFFFDA, "-ENOSYS at the entry"
+    t.orig_rax = 110
+    match t.resume_from(TraceStop.Entry, @&regs)
+        CallState.UnderWay => assert regs.rax == 110, "the call the tracer named"
+        CallState.Done => assert false, "the call runs"
+    t.orig_rax = 0xFFFFFFFFFFFFFFFF
+    t.entry_rax = 4242
+    match t.resume_from(TraceStop.Entry, @&regs)
+        CallState.Done => assert regs.rax == 4242, "the tracer's answer"
+        CallState.UnderWay => assert false, "a skipped call does not run"
+    0
+
+[[test]]
+fn test_write_regs_sets_what_the_tracer_wrote() -> i32
+    var t: Tracing = traced_by(0, ATTACHED)
+    t.stop = Some(TraceStop.Signal(SIGSTOP))
+    var regs: TaskRegs = sample_regs()
+    regs.rflags = 0x246 | TRAP_FLAG
+    var words: [27]u64 = user_regs(@regs, t.view(@regs, 0x4000))
+    assert (words[18] & TRAP_FLAG) == 0, "the step's trap flag is not shown"
+    words[5] = 0x5EED
+    words[10] = 77
+    words[15] = 0xFFFFFFFFFFFFFFFF
+    words[16] = 0x401100
+    words[18] = 0x203 | 0x3000      # CF and IOPL 3, which a task may not set
+    words[21] = 0x5000
+    match t.write_regs(@&regs, 0x4000, @words)
+        Ok(fs) => assert fs == 0x5000, "the new FS base"
+        Err(_) => assert false, "a write lxk can run"
+    assert regs.rbx == 0x5EED, "rbx"
+    assert regs.rax == 77, "rax, outside an entry"
+    assert regs.rip == 0x401100, "rip"
+    assert t.orig_rax == 0xFFFFFFFFFFFFFFFF, "orig_rax"
+    assert (regs.rflags & 0x3001) == 1, "CF set, IOPL not"
+    assert regs.r15 == 15, "the rest unchanged"
+    0
+
+[[test]]
+fn test_write_regs_at_entry_sets_the_entry_rax() -> i32
+    var t: Tracing = traced_by(0, ATTACHED)
+    t.resume = Resume.Syscall
+    t.stop = t.enter(NR_GETPID, CallState.Done)
+    var regs: TaskRegs = sample_regs()
+    regs.rax = NR_GETPID
+    var words: [27]u64 = user_regs(@regs, t.view(@regs, 0))
+    words[10] = 4242
+    assert t.write_regs(@&regs, 0, @words).is_ok(), "written"
+    assert t.entry_rax == 4242, "what the skipped call returns"
+    assert t.view(@regs, 0).rax == 4242, "and what GETREGS shows"
+    0
+
+# A short SETREGSET writes only its words.
+[[test]]
+fn test_write_regs_takes_part_of_the_struct() -> i32
+    var t: Tracing = traced_by(0, ATTACHED)
+    var regs: TaskRegs = sample_regs()
+    let words: [2]u64 = [0xF15, 0xF14]
+    assert t.write_regs(@&regs, 0, @words).is_ok(), "two words"
+    assert regs.r15 == 0xF15, "r15"
+    assert regs.r14 == 0xF14, "r14"
+    assert regs.rbx == 0xB0, "rbx as it was"
+    0
+
+[[test_helper]]
+fn refused(t: @&Tracing, at: i64, value: u64) -> bool
+    var regs: TaskRegs = sample_regs()
+    var words: [27]u64 = user_regs(@regs, t.view(@regs, 0))
+    words[at] = value
+    let r: Result<u64, RegsError> = t.write_regs(@&regs, 0, @words)
+    match r
+        Ok(_) => false
+        Err(e) =>
+            assert regs.rip == 0x401002, "a refused write changes nothing"
+            match e
+                RegsError.BadArgument => true
+                _ => false
+
+# What Linux refuses (an FS base in the kernel's half), and what lxk cannot
+# return to ring 3 with: a rip outside user space, another segment, a GS
+# base.
+[[test]]
+fn test_write_regs_refuses_what_cannot_run() -> i32
+    var t: Tracing = traced_by(0, ATTACHED)
+    assert refused(@&t, 16, 0x800000000000), "a kernel rip"
+    assert refused(@&t, 21, 0x8000000000000000), "a kernel FS base"
+    assert refused(@&t, 17, 0x23), "32-bit cs"
+    assert refused(@&t, 20, 0x23), "another ss"
+    assert refused(@&t, 22, 0x1000), "a GS base"
+    assert refused(@&t, 23, 0x2B), "a ds"
+    assert not refused(@&t, 16, 0x7FFFFFFFE000), "a user rip"
+    var regs: TaskRegs = sample_regs()
+    var many: [28]u64 = [0; 28]
+    assert t.write_regs(@&regs, 0, @many).is_err(), "more than the struct"
+    0
+
+[[test]]
+fn test_poke_user_sets_a_register_or_an_idle_debug_register() -> i32
+    var t: Tracing = traced_by(0, ATTACHED)
+    var regs: TaskRegs = sample_regs()
+    assert t.poke_user(@&regs, 0, 120, 110).is_ok(), "orig_rax"
+    assert t.orig_rax == 110, "set"
+    match t.poke_user(@&regs, 0, 168, 0x7000)
+        Ok(fs) => assert fs == 0x7000, "fs_base"
+        Err(_) => assert false, "a user FS base"
+    assert t.poke_user(@&regs, 0, 848 + 56, 0).is_ok(), "DR7 off"
+    assert t.poke_user(@&regs, 0, 848, 0).is_ok(), "DR0 cleared"
+    assert t.poke_user(@&regs, 0, 848 + 48, 0xFFFF0FF0).is_ok(), "DR6, the status"
+    assert t.poke_user(@&regs, 0, 848 + 56, 1).is_err(), "DR7 on: no hardware breakpoints"
+    assert t.poke_user(@&regs, 0, 848 + 32, 0).is_err(), "DR4"
+    assert t.poke_user(@&regs, 0, 216, 0).is_err(), "u_fpvalid: not a register"
+    assert t.poke_user(@&regs, 0, 3, 0).is_err(), "misaligned"
+    assert t.poke_user(@&regs, 0, 912, 0).is_err(), "past struct user"
+    0
+
+[[test]]
+fn test_take_handed_gives_the_fault_to_its_own_signal_once() -> i32
+    var t: Tracing = traced_by(0, ATTACHED)
+    t.handed = Some(Forced { sig: 11, code: 1, addr: 16 })
+    assert t.take_handed(5).is_none(), "another signal's handler"
+    match t.take_handed(11)
+        Some(f) => assert f.addr == 16, "SIGSEGV's fault"
+        None => assert false, "handed on"
+    assert t.take_handed(11).is_none(), "once"
+    0
+
 # Linux runs a call the tracer resumed from its syscall-entry-stop before it
 # takes a signal: the signal's stop comes after the call's exit-stop. Once
 # the call runs, a signal may cut short a wait in it.
@@ -459,13 +629,14 @@ fn test_a_signal_waits_for_a_call_resumed_from_its_entry() -> i32
     t.resume = Resume.Syscall
     assert stop_name(t.enter(NR_GETPID, CallState.Done)) == 1, "entry stop"
     t.signals = 1 << 9
-    let call: CallState = t.restarted(TraceStop.Entry)
-    assert t.due(call, 0).is_none(), "the call runs before SIGUSR1"
+    var regs: TaskRegs = TaskRegs {}
+    let call: CallState = t.resume_from(TraceStop.Entry, @&regs)
+    assert t.due(call, 0, RIP).is_none(), "the call runs before SIGUSR1"
     assert t.enter(NR_GETPID, call).is_none(), "it runs again"
-    assert stop_name(t.due(CallState.UnderWay, 0)) == 110, "a wait in it takes SIGUSR1"
+    assert stop_name(t.due(CallState.UnderWay, 0, RIP)) == 110, "a wait in it takes SIGUSR1"
     t.signals = 1 << 9
-    assert stop_name(t.due(CallState.Done, 0)) == 2, "its exit first once it ends"
-    assert stop_name(t.due(CallState.Done, 0)) == 110, "then SIGUSR1"
+    assert stop_name(t.due(CallState.Done, 0, RIP)) == 2, "its exit first once it ends"
+    assert stop_name(t.due(CallState.Done, 0, RIP)) == 110, "then SIGUSR1"
     0
 
 # A rerun an IPI caught in ring 3 comes back as a new call (lxk_on_ipi
@@ -476,8 +647,9 @@ fn test_a_rerun_entered_as_a_new_call_lets_its_stops_through() -> i32
     var t: Tracing = traced_by(0, SEIZED)
     t.resume = Resume.Syscall
     assert stop_name(t.enter(NR_GETPID, CallState.Done)) == 1, "entry stop"
-    let _call: CallState = t.restarted(TraceStop.Entry)
+    var regs: TaskRegs = TaskRegs {}
+    let _call: CallState = t.resume_from(TraceStop.Entry, @&regs)
     assert t.enter(NR_GETPID, CallState.Done).is_none(), "the rerun, no second entry"
-    assert stop_name(t.due(CallState.Done, 0)) == 2, "its exit"
+    assert stop_name(t.due(CallState.Done, 0, RIP)) == 2, "its exit"
     assert stop_name(t.enter(NR_GETPID, CallState.Done)) == 1, "the next call's entry"
     0

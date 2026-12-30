@@ -1,0 +1,235 @@
+# Tests for lib.regset: user_regs_struct, struct user and the x87/SSE
+# images as a tracer reads and writes them. The offsets and sizes are
+# Linux's (arch/x86/include/asm/user_64.h); the MXCSR rules are fxrstor's.
+import ritzlib.endian {
+    endian_read_u32_le, endian_read_u64_le, endian_write_u32_le, endian_write_u64_le,
+}
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.regset {
+    Regset, RegsError, RegsView,
+    apply_user_words, peek_user, poked_words, read_user_words, regset_bytes, set_fx, set_xstate,
+    user_regs, write_fx, write_user_regs, write_xstate, FPREGS_BYTES, USER_REGS_BYTES, XSTATE_BYTES,
+}
+import lib.sigframe { TaskRegs }
+import test.support.regs { sample_regs }
+
+const NR_GETPID: u64 = 39
+
+fn entry_view() -> RegsView
+    RegsView { orig_rax: NR_GETPID, rax: 0xFFFFFFFFFFFFFFDA, fs_base: 0x4000 }
+
+[[test]]
+fn test_write_user_regs_matches_user_regs_struct() -> i32
+    let regs: TaskRegs = sample_regs()
+    var out: [USER_REGS_BYTES]u8 = [0; USER_REGS_BYTES]
+    assert write_user_regs(@out, @regs, entry_view()) == 216, "the whole struct"
+    assert endian_read_u64_le(@out, 0) == 15, "r15 first"
+    assert endian_read_u64_le(@out, 40) == 0xB0, "rbx"
+    assert endian_read_u64_le(@out, 80) == 0xFFFFFFFFFFFFFFDA, "rax: -ENOSYS"
+    assert endian_read_u64_le(@out, 88) == 0xC0, "rcx"
+    assert endian_read_u64_le(@out, 112) == 0xD1, "rdi"
+    assert endian_read_u64_le(@out, 120) == NR_GETPID, "orig_rax"
+    assert endian_read_u64_le(@out, 128) == 0x401002, "rip"
+    assert endian_read_u64_le(@out, 136) == 0x33, "cs"
+    assert endian_read_u64_le(@out, 144) == 0x246, "eflags"
+    assert endian_read_u64_le(@out, 152) == 0x7FF000, "rsp"
+    assert endian_read_u64_le(@out, 160) == 0x2B, "ss"
+    assert endian_read_u64_le(@out, 168) == 0x4000, "fs_base"
+    0
+
+[[test]]
+fn test_write_user_regs_fills_a_short_buffer() -> i32
+    let regs: TaskRegs = sample_regs()
+    var out: [16]u8 = [0; 16]
+    assert write_user_regs(@out, @regs, entry_view()) == 16, "what fits"
+    assert endian_read_u64_le(@out, 0) == 15, "r15"
+    0
+
+[[test]]
+fn test_peek_user_reads_a_register_or_zero() -> i32
+    let regs: TaskRegs = sample_regs()
+    match peek_user(@regs, entry_view(), 120)
+        Ok(v) => assert v == NR_GETPID, "orig_rax"
+        Err(_) => assert false, "a register"
+    match peek_user(@regs, entry_view(), 848)
+        Ok(v) => assert v == 0, "u_debugreg[0]"
+        Err(_) => assert false, "inside struct user"
+    assert peek_user(@regs, entry_view(), 121).is_err(), "misaligned"
+    assert peek_user(@regs, entry_view(), 912).is_err(), "past struct user"
+    let words: [27]u64 = user_regs(@regs, entry_view())
+    assert words[16] == 0x401002, "rip is word 16"
+    0
+
+[[test]]
+fn test_read_user_words_takes_whole_words() -> i32
+    var bytes: [224]u8 = [0; 224]
+    bytes[0] = 0x15
+    bytes[216] = 0xFF
+    let all: [u8] = @bytes
+    match read_user_words(all[0..16])
+        Ok(w) =>
+            assert w[0] == 0x15, "r15"
+            assert w[2] == 0, "past what was given"
+        Err(_) => assert false, "two words"
+    match read_user_words(all)
+        Ok(w) => assert w[26] == 0, "no more than 27 words"
+        Err(_) => assert false, "a longer buffer is cut to the struct"
+    match read_user_words(all[0..20])
+        Ok(_) => assert false, "20 bytes is no whole word"
+        Err(e) =>
+            match e
+                RegsError.BadLength => pass
+                _ => assert false, "EINVAL"
+    0
+
+fn fx_regs() -> TaskRegs
+    var regs: TaskRegs = TaskRegs {}
+    regs.simd[0] = 0x037F                       # the x87 control word at reset
+    regs.simd[3] = (0xFFFF << 32) | 0x1F80      # MXCSR, and the CPU's MXCSR_MASK
+    regs.simd[20] = 0x2A                        # xmm0's low half
+    regs
+
+[[test]]
+fn test_write_fx_and_xstate_lay_out_the_state() -> i32
+    let regs: TaskRegs = fx_regs()
+    var fx: [FPREGS_BYTES]u8 = [0; FPREGS_BYTES]
+    assert write_fx(@fx, @regs) == 512, "the fxsave image"
+    assert endian_read_u32_le(@fx, 24) == 0x1F80, "MXCSR at 24"
+    assert endian_read_u64_le(@fx, 160) == 0x2A, "xmm0 at 160"
+    var xs: [600]u8 = [0xEE; 600]
+    assert write_xstate(@xs, @regs) == XSTATE_BYTES, "576"
+    assert endian_read_u64_le(@xs, 160) == 0x2A, "the same legacy area"
+    assert endian_read_u64_le(@xs, 464) == 3, "XCR0: x87 and SSE"
+    assert endian_read_u64_le(@xs, 512) == 3, "XSTATE_BV"
+    assert endian_read_u64_le(@xs, 520) == 0, "XCOMP_BV: the standard format"
+    assert xs[576] == 0xEE, "nothing past it"
+    var short: [8]u8 = [0; 8]
+    assert write_xstate(@short, @regs) == 8, "what fits"
+    0
+
+[[test]]
+fn test_set_fx_refuses_an_mxcsr_the_cpu_does_not_take() -> i32
+    var regs: TaskRegs = fx_regs()
+    var image: [FPREGS_BYTES]u8 = [0; FPREGS_BYTES]
+    let _n: i64 = write_fx(@image, @regs)
+    endian_write_u64_le(@image, 160, 7)
+    endian_write_u32_le(@image, 28, 0)          # a tracer's MXCSR_MASK is not the CPU's
+    assert set_fx(@&regs, @image).is_ok(), "a good image"
+    assert regs.simd[20] == 7, "xmm0 set"
+    assert (regs.simd[3] >> 32) == 0xFFFF, "the CPU's mask stays"
+    endian_write_u32_le(@image, 24, 0x80001F80)
+    match set_fx(@&regs, @image)
+        Ok(_) => assert false, "bit 31 would fault fxrstor"
+        Err(e) =>
+            match e
+                RegsError.BadState => pass
+                _ => assert false, "EINVAL"
+    assert regs.simd[3] == ((0xFFFF << 32) | 0x1F80), "unchanged"
+    let all: [u8] = @image
+    assert set_fx(@&regs, all[0..256]).is_err(), "half an image"
+    0
+
+[[test]]
+fn test_set_fx_takes_the_default_mask_when_the_cpu_gives_none() -> i32
+    var regs: TaskRegs = fx_regs()
+    regs.simd[3] = 0x1F80
+    var image: [FPREGS_BYTES]u8 = [0; FPREGS_BYTES]
+    let _n: i64 = write_fx(@image, @regs)
+    endian_write_u32_le(@image, 24, 0x1FC0)     # DAZ, outside 0xFFBF
+    assert set_fx(@&regs, @image).is_err(), "DAZ without a mask that has it"
+    0
+
+[[test]]
+fn test_set_xstate_takes_the_whole_image() -> i32
+    var regs: TaskRegs = fx_regs()
+    var image: [XSTATE_BYTES]u8 = [0; XSTATE_BYTES]
+    let _n: i64 = write_xstate(@image, @regs)
+    endian_write_u64_le(@image, 160, 42)
+    assert set_xstate(@&regs, @image).is_ok(), "the whole image"
+    assert regs.simd[20] == 42, "xmm0 set"
+    let all: [u8] = @image
+    match set_xstate(@&regs, all[0..FPREGS_BYTES])
+        Ok(_) => assert false, "the legacy area alone"
+        Err(e) =>
+            match e
+                RegsError.PartXstate => pass
+                _ => assert false, "EFAULT"
+    endian_write_u64_le(@image, 512, 7)         # AVX state lxk does not keep
+    assert set_xstate(@&regs, @image).is_err(), "a header past XCR0"
+    0
+
+[[test]]
+fn test_regset_bytes_takes_whole_words_up_to_the_regset() -> i32
+    match regset_bytes(4096, USER_REGS_BYTES)
+        Ok(n) => assert n == 216, "cut to the regset"
+        Err(_) => assert false, "a long iovec"
+    match regset_bytes(16, USER_REGS_BYTES)
+        Ok(n) => assert n == 16, "two words"
+        Err(_) => assert false, "a short iovec"
+    match regset_bytes(0, USER_REGS_BYTES)
+        Ok(n) => assert n == 0, "nothing"
+        Err(_) => assert false, "an empty iovec"
+    assert regset_bytes(212, USER_REGS_BYTES).is_err(), "part of a word"
+    0
+
+# rax, orig_rax and the FS base go to the view, whose owner knows where
+# rax lives at this stop; the rest to the registers.
+[[test]]
+fn test_apply_user_words_splits_the_view_from_the_registers() -> i32
+    var regs: TaskRegs = sample_regs()
+    var view: RegsView = entry_view()
+    var words: [27]u64 = user_regs(@regs, view)
+    words[5] = 0x5EED
+    words[10] = 4242
+    words[15] = 110
+    words[21] = 0x6000
+    assert apply_user_words(@&regs, @&view, @words).is_ok(), "a write lxk can run"
+    assert regs.rbx == 0x5EED, "rbx"
+    assert regs.rax == 0, "rax is the view's"
+    assert view.rax == 4242, "rax"
+    assert view.orig_rax == 110, "orig_rax"
+    assert view.fs_base == 0x6000, "fs_base"
+    words[16] = 0x800000000000
+    match apply_user_words(@&regs, @&view, @words)
+        Ok(_) => assert false, "a rip past user space"
+        Err(e) =>
+            match e
+                RegsError.BadArgument => pass
+                _ => assert false, "EIO"
+    assert regs.rip == 0x401002, "nothing written"
+    0
+
+[[test]]
+fn test_poked_words_sets_one_register_or_none() -> i32
+    let regs: TaskRegs = sample_regs()
+    match poked_words(@regs, entry_view(), 40, 7)
+        Ok(found) =>
+            match found
+                Some(words) =>
+                    assert words[5] == 7, "rbx at 40"
+                    assert words[0] == 15, "the rest as shown"
+                None => assert false, "a register"
+        Err(_) => assert false, "rbx is a register"
+    match poked_words(@regs, entry_view(), 848 + 56, 0)
+        Ok(found) => assert found.is_none(), "DR7 off changes no register"
+        Err(_) => assert false, "DR7 off is taken"
+    assert poked_words(@regs, entry_view(), 848 + 56, 1).is_err(), "DR7 on"
+    assert poked_words(@regs, entry_view(), 216, 0).is_err(), "not a register"
+    0
+
+# The NT_* numbers GETREGSET takes, and the bytes each moves at most.
+[[test]]
+fn test_regset_from_its_nt_number() -> i32
+    match Regset.from(1)
+        Some(r) => assert r.size() == 216, "NT_PRSTATUS: user_regs_struct"
+        None => assert false, "NT_PRSTATUS"
+    match Regset.from(2)
+        Some(r) => assert r.size() == 512, "NT_PRFPREG: the fxsave image"
+        None => assert false, "NT_PRFPREG"
+    match Regset.from(0x202)
+        Some(r) => assert r.size() == 576, "NT_X86_XSTATE: legacy area and header"
+        None => assert false, "NT_X86_XSTATE"
+    assert Regset.from(0x200).is_none(), "NT_386_TLS is not kept"
+    0

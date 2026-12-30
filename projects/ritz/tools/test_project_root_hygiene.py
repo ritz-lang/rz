@@ -110,7 +110,8 @@ ELF_FIXTURES: frozenset[str] = frozenset({
     # test_linux.ritz, forkstorm (no libc) by
     # harland/tools/test_lx_l9_boot.sh, nettest (no libc) by
     # harland/tools/test_lx_linux_boot.sh, and busybox-job, l4test, captest
-    # (no libc), c6test, smptest and ptracetest by harland's boot suite lx
+    # (no libc), c6test, smptest, ptracetest and gdbtest by harland's boot
+    # suite lx and gdbprog by its suite lx-alpine
     # (harland/tools/suite_machine.sh), and iperf3-musl by
     # rperf/tools/iperf3.py.
     "projects/lx/guest/busybox-job",
@@ -123,6 +124,8 @@ ELF_FIXTURES: frozenset[str] = frozenset({
     "projects/lx/guest/l4test",
     "projects/lx/guest/nettest",
     "projects/lx/guest/ptracetest",
+    "projects/lx/guest/gdbtest",
+    "projects/lx/guest/gdbprog",
     "projects/lx/guest/smptest",
 })
 
