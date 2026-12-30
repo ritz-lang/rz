@@ -20,10 +20,12 @@ fn empty_state() -> RunState
     RunState {
         sessions: vec_new<RunSession>(),
         failures: vec_new<NameFailures>(),
+        wary_until_ms: 0,
         applied: applied_ids_new(),
     }
 
-# Two sessions, one name locked out and one counting, and two applied ids.
+# Two sessions, one name locked out and one counting, a wary throttle and
+# two applied ids.
 fn full_state() -> RunState
     var state = empty_state()
     state.sessions.push(RunSession { job: 41, account: AccountId { value: 1000 } })
@@ -34,6 +36,7 @@ fn full_state() -> RunState
     state.failures.push(NameFailures {
         name: string_from("alice"), count: 3, last_ms: 7000, locked_until_ms: 0,
     })
+    state.wary_until_ms = 905000
     state.applied.record(9)
     state.applied.record(0x1234_5678_9ABC)
     state
@@ -71,6 +74,7 @@ fn test_run_state_reads_back_every_session_failure_and_id() -> i32
     assert back.failures[1].name.eq("alice"), "the counting name"
     assert back.failures[1].count == 3, "its failures in a row"
     assert back.failures[1].last_ms == 7000, "its last failure"
+    assert back.wary_until_ms == 905000, "the throttle stays wary"
     assert back.applied.len() == 2, "both ids"
     assert back.applied.has(9), "the first id"
     assert back.applied.has(0x1234_5678_9ABC), "the second id"
@@ -79,10 +83,11 @@ fn test_run_state_reads_back_every_session_failure_and_id() -> i32
 [[test]]
 fn test_run_state_of_a_fresh_authd_reads_back_empty() -> i32
     let bytes: Vec<u8> = empty_state().encode()
-    assert bytes.len() == SESSIONS_AT + 4 + 4 + 4, "the header and three zero counts"
+    assert bytes.len() == SESSIONS_AT + 4 + 4 + 8 + 4, "the header, two zero counts, no wariness, no ids"
     let back: RunState = decoded(@bytes)
     assert back.sessions.len() == 0, "no sessions"
     assert back.failures.len() == 0, "no failures"
+    assert back.wary_until_ms == 0, "not wary"
     assert back.applied.len() == 0, "no ids"
     0
 
@@ -162,9 +167,9 @@ fn test_run_state_refuses_failures_past_the_cap() -> i32
     assert refusal(@bytes).eq("a count of 257 is past its cap"), "failures cap"
     0
 
-# An empty state whose one failure is `name_len` bytes of 'n' with the
-# given times.
-fn one_failure_bytes(name_len: i64, last: u64, locked: u64) -> Vec<u8>
+# A state whose one failure is `name_len` bytes of 'n' with the given
+# times, and whose throttle is wary until `wary`.
+fn one_failure_bytes(name_len: i64, last: u64, locked: u64, wary: u64) -> Vec<u8>
     var out: Vec<u8> = vec_new<u8>()
     out.push_view("AURS")
     out.push(RUN_STATE_VERSION)
@@ -184,34 +189,39 @@ fn one_failure_bytes(name_len: i64, last: u64, locked: u64) -> Vec<u8>
     out.push_span(@eight)
     endian_write_u64_le(@eight, 0, locked)
     out.push_span(@eight)
+    endian_write_u64_le(@eight, 0, wary)
+    out.push_span(@eight)
     endian_write_u32_le(@four, 0, 0)
     out.push_span(@four)                    # no applied ids
     out
 
 [[test]]
 fn test_run_state_reads_a_failure_built_by_hand() -> i32
-    let bytes: Vec<u8> = one_failure_bytes(3, 10, 20)
+    let bytes: Vec<u8> = one_failure_bytes(3, 10, 20, 30)
     let back: RunState = decoded(@bytes)
     assert back.failures.len() == 1, "the failure"
     assert back.failures[0].name.eq("nnn"), "its name"
     assert back.failures[0].last_ms == 10, "its last failure"
     assert back.failures[0].locked_until_ms == 20, "its lockout"
+    assert back.wary_until_ms == 30, "the wariness"
     0
 
 [[test]]
 fn test_run_state_refuses_a_name_past_the_cap() -> i32
-    let bytes: Vec<u8> = one_failure_bytes(MAX_FAILED_NAME + 1, 1, 0)
+    let bytes: Vec<u8> = one_failure_bytes(MAX_FAILED_NAME + 1, 1, 0, 0)
     assert refusal(@bytes).eq("a name of 257 bytes is too long"), "name cap"
     0
 
 [[test]]
 fn test_run_state_refuses_a_time_past_the_clock() -> i32
     let past: u64 = 0x8000_0000_0000_0000
-    let late_failure: Vec<u8> = one_failure_bytes(1, past, 0)
-    assert refusal(@late_failure).eq("a failure's time is past the clock's range"), "last"
-    let late_lockout: Vec<u8> = one_failure_bytes(1, 0, past)
-    assert refusal(@late_lockout).eq("a failure's time is past the clock's range"), "lockout"
-    let last_ok: Vec<u8> = one_failure_bytes(1, past - 1, 0)
+    let late_failure: Vec<u8> = one_failure_bytes(1, past, 0, 0)
+    assert refusal(@late_failure).eq("a time is past the clock's range"), "last"
+    let late_lockout: Vec<u8> = one_failure_bytes(1, 0, past, 0)
+    assert refusal(@late_lockout).eq("a time is past the clock's range"), "lockout"
+    let late_wary: Vec<u8> = one_failure_bytes(1, 0, 0, past)
+    assert refusal(@late_wary).eq("a time is past the clock's range"), "wariness"
+    let last_ok: Vec<u8> = one_failure_bytes(1, past - 1, 0, 0)
     assert decoded(@last_ok).failures[0].last_ms == 0x7FFF_FFFF_FFFF_FFFF, "the clock's end"
     0
 

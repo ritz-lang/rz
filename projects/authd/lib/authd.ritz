@@ -52,7 +52,7 @@ import lib.login_env { home_of }
 import lib.password { PasswordHash }
 import lib.run_state { RunSession, RunState }
 import lib.store { AccountStore, Saved, StoreError }
-import lib.throttle { NameFailures, Throttle }
+import lib.throttle { FAILURE_WINDOW_MS, NameFailures, Throttle }
 
 # How long every Rejected or Throttled answer takes, at least.
 pub const REJECT_DELAY_MS: i64 = 1000
@@ -84,9 +84,10 @@ pub trait Host
     # the account's bundle and view. Ok is the job; on an Err nothing of the
     # session is left running.
     fn start_session(self: @&Self, account: @Account, keys: @UserKeys) -> Result<JobId, Errno>
-    # Whether `job`, a session's, has not ended. A host that cannot tell
-    # answers false: a session it cannot vouch for unlocks nothing.
-    fn job_alive(self: @&Self, job: JobId) -> bool
+    # Take up `job`, a session a predecessor started: true when it has not
+    # ended and is now this host's to watch and end. A host that cannot
+    # tell answers false: a session it cannot vouch for unlocks nothing.
+    fn adopt_session(self: @&Self, job: JobId) -> bool
 
 # A name and the password that is to open it. Both view the caller's text.
 pub struct Credentials
@@ -278,24 +279,38 @@ impl<H: Host> Authd<H>
                 name: string_from(f.name.as_view()), count: f.count, last_ms: f.last_ms,
                 locked_until_ms: f.locked_until_ms,
             })
-        RunState { sessions: sessions, failures: failures, applied: self.applied.clone() }
+        RunState {
+            sessions: sessions, failures: failures, wary_until_ms: self.throttle.wary_until(),
+            applied: self.applied.clone(),
+        }
 
     # Go on from `state`, its predecessor's run_state, in place of what this
-    # service knew. A session whose job has ended, or whose account is gone,
-    # is dropped: how many were.
+    # service knew. Each session is adopted from the Host; one whose job has
+    # ended, or whose account is gone, is dropped: how many were.
     pub fn resume(self: @&Authd<H>, state: RunState) -> i64
         var dropped: i64 = 0
         self.sessions.clear()
         for i in 0..state.sessions.len()
             let s: @RunSession = @state.sessions[i]
             let job = JobId { value: s.job }
-            if self.store.by_id(s.account).is_some() and self.host.job_alive(job)
+            if self.store.by_id(s.account).is_some() and self.host.adopt_session(job)
                 self.sessions.push(Session { job: job, account: s.account })
             else
                 dropped += 1
-        self.throttle = Throttle.from_records(state.failures)
+        self.throttle = Throttle.from_records(state.failures, state.wary_until_ms)
         self.applied = state.applied
         dropped
+
+    # Go on when the predecessor's state was kept but does not read: the
+    # safe side of each part of it. No session is known, so none is
+    # answered for; the throttle is wary for a failure window, since any
+    # name may have been one failure from a lockout; and no request id is
+    # known applied, so a re-sent change is tried again and refused on its
+    # own terms (a name taken, an old password that no longer matches).
+    pub fn resume_lost(self: @&Authd<H>)
+        self.sessions.clear()
+        self.throttle = Throttle.wary(self.host.now_ms() + FAILURE_WINDOW_MS)
+        self.applied = applied_ids_new()
 
     # Whether the change request `id` asked for has been made; never for 0,
     # which is no id. A client re-sends a request whose answer it lost

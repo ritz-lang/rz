@@ -6,6 +6,9 @@
 # forgotten. A running lockout is never forgotten, so a flood of other
 # names cannot lift one, and nor can a swap: authd keeps the records in
 # its run state (lib/run_state.ritz) and its successor starts from them.
+# A successor that finds the records lost or unreadable starts wary: until
+# the wariness ends, a name's first failure locks it out, since it may have
+# had all but one already.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -33,21 +36,32 @@ impl NameFailures
 # The names with recent failures.
 pub struct Throttle
     failures: Vec<NameFailures>
+    wary_until_ms: i64          # 0 when not wary
 
 impl Throttle
     pub fn new() -> Throttle
-        Throttle { failures: vec_new<NameFailures>() }
+        Throttle { failures: vec_new<NameFailures>(), wary_until_ms: 0 }
 
-    # A throttle that goes on from `records`, as records() gave them. Past
-    # MAX_TRACKED_NAMES the rest are dropped, as track would have.
-    pub fn from_records(records: Vec<NameFailures>) -> Throttle
+    # A throttle that knows no records, wary until `until_ms`: any failure
+    # before then locks its name out at once.
+    pub fn wary(until_ms: i64) -> Throttle
+        Throttle { failures: vec_new<NameFailures>(), wary_until_ms: until_ms }
+
+    # A throttle that goes on from `records` and `wary_until_ms`, as
+    # records() and wary_until() gave them. Past MAX_TRACKED_NAMES the rest
+    # are dropped, as track would have.
+    pub fn from_records(records: Vec<NameFailures>, wary_until_ms: i64) -> Throttle
         var kept: Vec<NameFailures> = records
         kept.truncate(MAX_TRACKED_NAMES)
-        Throttle { failures: kept }
+        Throttle { failures: kept, wary_until_ms: wary_until_ms }
 
     # Every name's record, to hand to a successor.
     pub fn records(self: @Throttle) -> [NameFailures]
         span_from_vec(@self.failures)
+
+    # When the wariness ends: 0 when the throttle was never wary.
+    pub fn wary_until(self: @Throttle) -> i64
+        self.wary_until_ms
 
     # Whether `name` is locked out at `now`.
     pub fn is_locked(self: @Throttle, name: StrView, now: i64) -> bool
@@ -61,8 +75,8 @@ impl Throttle
             Some(i) => self.failures.remove_at(i)
             None => pass
 
-    # A failure for `name` at `now`; the MAX_FAILURES-th in a row locks it
-    # out. A table full of lockouts records nothing new.
+    # A failure for `name` at `now`; the MAX_FAILURES-th in a row, or any
+    # while wary, locks it out. A table full of lockouts records nothing new.
     pub fn record_failure(self: @&Throttle, name: StrView, now: i64)
         let i: i64 = match self.index_of(name)
             Some(i) => i
@@ -75,7 +89,7 @@ impl Throttle
             f.count = 0
         f.count = f.count + 1
         f.last_ms = now
-        if f.count >= MAX_FAILURES
+        if f.count >= MAX_FAILURES or now < self.wary_until_ms
             f.count = 0
             f.locked_until_ms = now + LOCKOUT_MS
 

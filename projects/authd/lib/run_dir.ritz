@@ -1,0 +1,95 @@
+# run_dir: where authd keeps its run state (lib/run_state.ritz), /run/authd.
+#
+# The active authd keeps the state there each time it changes, written whole
+# to a new file and renamed over the last, so its successor reads one state
+# whole, never part of one. The file is mode 0600: it says whose each
+# session is and which names are failing. /run is memory, so a boot starts
+# with none, and an authd with nothing to resume starts with no sessions.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir_all_mode, read_file_capped, rename, write_file_bytes_mode }
+import ritzlib.fs { path_join, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.run_state { RunState, RunStateError, decode_run_state }
+
+# Where the system's authd keeps it.
+pub const RUN_DIR: StrView = "/run/authd"
+# The most bytes a state takes, every count at its cap, with room to spare.
+pub const MAX_STATE_BYTES: i64 = 131072
+
+const STATE_FILE: StrView = "state"
+const STATE_NEW: StrView = "state.new"
+const DIR_MODE: i32 = 448                   # 0700
+const STATE_MODE: i32 = 384                 # 0600
+
+# Why the state was not read or kept.
+pub enum RunDirError
+    Read(Errno)
+    Write(Errno)
+    Decode(RunStateError)
+
+impl RunDirError
+    # The failure in words, for authd's log.
+    pub fn describe(self: RunDirError) -> String
+        var out: String = string_new()
+        match self
+            Read(e) => format_into(@&out, "reading the run state: {e.message()}")
+            Write(e) => format_into(@&out, "keeping the run state: {e.message()}")
+            Decode(e) => format_into(@&out, "the run state: {e.describe().as_view()}")
+        out
+
+# A directory authd keeps its run state in, and the bytes it last kept or
+# read there, so a state that has not changed is not written again.
+pub struct RunDir
+    dir: String
+    kept: Vec<u8>
+
+impl RunDir
+    # The run state's directory `dir`; nothing is read or made yet.
+    pub fn at(dir: StrView) -> RunDir
+        RunDir { dir: string_from(dir), kept: vec_new<u8>() }
+
+    # The state kept there: None when there is none. A state that does not
+    # decode is an Err; the caller starts afresh, as with none.
+    pub fn load(self: @&RunDir) -> Result<Option<RunState>, RunDirError>
+        let path: String = path_join(self.dir.as_view(), STATE_FILE)
+        let text: String = match read_file_capped(path.as_view(), MAX_STATE_BYTES)
+            Ok(t) => t
+            Err(e) =>
+                match e
+                    NoEnt => return Ok(None)
+                    _ => return Err(RunDirError.Read(e))
+        let bytes: [u8] = text.as_view().as_bytes()
+        let state: RunState = match decode_run_state(bytes)
+            Ok(s) => s
+            Err(e) => return Err(RunDirError.Decode(e))
+        self.kept.clear()
+        self.kept.push_span(bytes)
+        Ok(Some(state))
+
+    # Keep `state`, unless it is the state last kept or read: whether it
+    # wrote. On an Err the state kept before is still there, whole.
+    pub fn keep(self: @&RunDir, state: @RunState) -> Result<bool, RunDirError>
+        let bytes: Vec<u8> = state.encode()
+        if span_from_vec(@bytes).eq(@span_from_vec(@self.kept))
+            return Ok(false)
+        match mkdir_all_mode(self.dir.as_view(), DIR_MODE)
+            Ok(_) => pass
+            Err(e) => return Err(RunDirError.Write(e))
+        let fresh: String = path_join(self.dir.as_view(), STATE_NEW)
+        let path: String = path_join(self.dir.as_view(), STATE_FILE)
+        let _ = unlink(fresh.as_view())
+        match write_file_bytes_mode(fresh.as_view(), span_from_vec(@bytes), STATE_MODE)
+            Ok(_) => pass
+            Err(e) => return Err(RunDirError.Write(e))
+        match rename(fresh.as_view(), path.as_view())
+            Ok(_) => pass
+            Err(e) => return Err(RunDirError.Write(e))
+        self.kept = bytes
+        Ok(true)
