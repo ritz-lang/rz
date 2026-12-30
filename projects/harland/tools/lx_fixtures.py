@@ -19,8 +19,9 @@
                                              file it must not change, the
                                              package l6init installs (HELLO
                                              as /usr/bin/l6hello, built by
-                                             the tree's own apk) and the C
-                                             file l8init compiles
+                                             the tree's own apk), the C
+                                             file l8init compiles and
+                                             /suite/strace
 """
 
 from __future__ import annotations
@@ -82,6 +83,8 @@ def alpine(tree: Path, hello: Path) -> None:
     (tree / "l5-mmap.py").write_text(MMAP_PY)
     (tree / "src").mkdir(exist_ok=True)
     (tree / "src" / "hello.c").write_text(HELLO_C)
+    (tree / "suite").mkdir(exist_ok=True)
+    (tree / "suite" / "strace").write_text(STRACE_RUN)
     (tree / "repo").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         program = Path(tmp) / "usr" / "bin" / "l6hello"
@@ -96,6 +99,28 @@ def alpine(tree: Path, hello: Path) -> None:
              *(word for k, v in info.items() for word in ("--info", f"{k}:{v}")),
              "--output", tree / "repo" / "l6hello-1.0.0-r0.apk"],
             check=True)
+
+
+# Each a line `<run>-exit <status>` after its output, which suite_checks.py's
+# lx-alpine/strace reads: a pipeline, an exit status and Docker's static CLI
+# (a Go program's threads and their SIGURG preemption), untraced and under
+# `strace -f`, then what strace saw. The tree has busybox
+# but not its applets' links, so each program is named by its path; suite
+# lx-alpine runs this with /bin/busybox sh.
+STRACE_RUN = """\
+bb=/bin/busybox
+st="/usr/bin/strace -f -o"
+$bb sh -c "$bb echo strace-hi | $bb wc -c"; echo "pipe-exit $?"
+$st /tmp/pipe.trace $bb sh -c "$bb echo strace-hi | $bb wc -c"; echo "traced-pipe-exit $?"
+$bb sh -c 'exit 3'; echo "three-exit $?"
+$st /tmp/three.trace $bb sh -c 'exit 3'; echo "traced-three-exit $?"
+/usr/bin/docker --version; echo "go-exit $?"
+$st /tmp/go.trace /usr/bin/docker --version; echo "traced-go-exit $?"
+$bb grep -c '^[0-9]* *execve(' /tmp/pipe.trace
+$bb grep -q '+++ exited with 0 +++' /tmp/pipe.trace && echo strace-saw-exit
+$bb grep -q '+++ exited with 3 +++' /tmp/three.trace && echo strace-saw-three
+echo strace-complete
+"""
 
 
 def _apk(tree: Path) -> Path:

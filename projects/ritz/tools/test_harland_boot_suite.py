@@ -253,6 +253,11 @@ WALKS = ["c6: short paths: worst walk took 640 us", "c6: long paths: worst walk 
 # user pass skipped, run as root, and root's tally.
 ROOT = ["c6: ran search as root", "c6: root done 12/12"]
 CALLS = [*WALKS, "c6: skipped search: needs root", "c6: done 60/60", *ROOT]
+# What suite lx-alpine's strace prints on Linux (lx_fixtures.py STRACE_RUN).
+DOCKER = "Docker version 29.10.2, build 57d3ebd"
+STRACE = ["10", "pipe-exit 0", "10", "traced-pipe-exit 0", "three-exit 3", "traced-three-exit 3",
+          DOCKER, "go-exit 0", DOCKER, "traced-go-exit 0", "3", "strace-saw-exit", "strace-saw-three",
+          "strace-complete"]
 VM_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in suite_checks._VM_TESTS] + [
     "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
 # On VMX the kernel runs only the vm tests both backends have.
@@ -339,6 +344,18 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("a skip root never ran", (checks["lx/calls"],
                                    [*CALLS[:-2], "c6: ran creation as root", CALLS[-1]],
                                    "'search' skipped for its uid and never run as root")),
+        ("ptrace", (checks["lx/ptrace"], ["pt: untraced getppid 160 ns", "pt: seize ok", "pt: done 49/49"], "")),
+        ("a failed ptrace check", (checks["lx/ptrace"], ["pt: seize FAIL rc 0x1", "pt: done 48/49"], "48 of 49")),
+        ("ptrace cut off", (checks["lx/ptrace"], ["pt: seize ok"], "did not finish")),
+        ("a short ptrace list", (checks["lx/ptrace"], ["pt: done 3/3"], "at least 49")),
+        ("strace", (checks["lx-alpine/strace"], STRACE, "")),
+        ("a traced exit status lost", (checks["lx-alpine/strace"], _without(STRACE, 5, "traced-three-exit 0"),
+                                       "traced-three-exit 3")),
+        ("a Go program traced to death", (checks["lx-alpine/strace"],
+                                          _without(STRACE, 9, "traced-go-exit 2"), "traced-go-exit 0")),
+        ("strace refused", (checks["lx-alpine/strace"],
+                            ["strace: test_ptrace_get_syscall_info: PTRACE_TRACEME: Function not implemented",
+                             *STRACE], "strace: ")),
         ("smp", (checks["lx/smp"], SMP_LOG, "")),
         ("a shared vCPU", (checks["lx/smp"], _without(SMP_LOG, 11, "smp: spread 0 1 1 3"), "four vCPUs")),
         ("no scaling", (checks["lx/smp"], _without(SMP_LOG, 15, "smp: work 4 4 186000"), "500 per mille")),

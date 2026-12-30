@@ -1,0 +1,504 @@
+# ptrace: what a tracer asks of a tracee, and what the tracee's stops tell
+# it. The numbers, layouts and wait statuses are x86_64 Linux's
+# (include/uapi/linux/ptrace.h, arch/x86/include/asm/user_64.h); lxk keeps
+# one Tracing per task and asks these functions what each request and stop
+# means.
+import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.sigframe { TaskRegs }
+import lib.sigqueue { sig_bit }
+
+pub const SIGTRAP: i64 = 5
+const SIGSTOP: i64 = 19
+const SIG_LAST: i64 = 64
+
+# PTRACE_O_*: the options SETOPTIONS and SEIZE take.
+pub const O_TRACESYSGOOD: u64 = 0x1
+pub const O_TRACEFORK: u64 = 0x2
+pub const O_TRACEVFORK: u64 = 0x4
+pub const O_TRACECLONE: u64 = 0x8
+pub const O_TRACEEXEC: u64 = 0x10
+pub const O_TRACEVFORKDONE: u64 = 0x20
+pub const O_TRACEEXIT: u64 = 0x40
+pub const O_TRACESECCOMP: u64 = 0x80
+pub const O_EXITKILL: u64 = 0x100000
+pub const O_SUSPEND_SECCOMP: u64 = 0x200000
+const O_MASK: u64 = 0x3000FF
+
+# What the syscall-stop's signal carries with TRACESYSGOOD.
+const SYSGOOD_BIT: i64 = 0x80
+# A stop's wait status: 0x7f, the signal above it, the event above that.
+const STOPPED_LOW: i64 = 0x7F
+
+# The regset GETREGSET reads: NT_PRSTATUS, the general registers.
+pub const NT_PRSTATUS: u64 = 1
+# struct user_regs_struct, 27 words, and struct user, which PEEKUSER reads.
+pub const USER_REGS_WORDS: i64 = 27
+pub const USER_REGS_BYTES: i64 = 216
+const USER_BYTES: u64 = 912
+# The segment selectors a 64-bit task runs with (lxk's GDT).
+const USER_CS: u64 = 0x33
+const USER_SS: u64 = 0x2B
+
+# struct ptrace_syscall_info: op, arch, the instruction and stack pointers,
+# then the entry's number and arguments or the exit's value and error flag.
+pub const AUDIT_ARCH_X86_64: u32 = 0xC000003E
+pub const SYSCALL_INFO_NONE_BYTES: i64 = 24
+pub const SYSCALL_INFO_ENTRY_BYTES: i64 = 80
+pub const SYSCALL_INFO_EXIT_BYTES: i64 = 33
+const INFO_OP_NONE: u8 = 0
+const INFO_OP_ENTRY: u8 = 1
+const INFO_OP_EXIT: u8 = 2
+# The largest errno a syscall returns: a value from -4095 to -1 is an error.
+const MAX_ERRNO: i64 = 4095
+
+# The requests lxk answers, by their PTRACE_* numbers.
+pub enum Request
+    TraceMe
+    PeekText
+    PeekData
+    PeekUser
+    Cont
+    Kill
+    GetRegs
+    Attach
+    Detach
+    Syscall
+    SetOptions
+    GetEventMsg
+    GetSigInfo
+    GetRegSet
+    Seize
+    Interrupt
+    Listen
+    GetSyscallInfo
+
+# The request numbered `n`, or None for one lxk does not answer (EIO).
+pub fn decode_request(n: u64) -> Option<Request>
+    match n
+        0 => Some(Request.TraceMe)
+        1 => Some(Request.PeekText)
+        2 => Some(Request.PeekData)
+        3 => Some(Request.PeekUser)
+        7 => Some(Request.Cont)
+        8 => Some(Request.Kill)
+        12 => Some(Request.GetRegs)
+        16 => Some(Request.Attach)
+        17 => Some(Request.Detach)
+        24 => Some(Request.Syscall)
+        0x4200 => Some(Request.SetOptions)
+        0x4201 => Some(Request.GetEventMsg)
+        0x4202 => Some(Request.GetSigInfo)
+        0x4204 => Some(Request.GetRegSet)
+        0x4206 => Some(Request.Seize)
+        0x4207 => Some(Request.Interrupt)
+        0x4208 => Some(Request.Listen)
+        0x420E => Some(Request.GetSyscallInfo)
+        _ => None
+
+impl Request
+    # Whether the tracee must be in a ptrace-stop for it: all but KILL and
+    # INTERRUPT, and those that start a trace.
+    pub fn needs_stop(self: @Request) -> bool
+        match *self
+            Kill | Interrupt | TraceMe | Attach | Seize => false
+            PeekText | PeekData | PeekUser | Cont | GetRegs | Detach | Syscall => true
+            SetOptions | GetEventMsg | GetSigInfo | GetRegSet | Listen | GetSyscallInfo => true
+
+# Why a request fails, each as Linux answers it.
+pub enum TraceError
+    NotStopped              # ESRCH: not this caller's tracee, or not in a stop
+    Refused                 # EPERM: the caller may not trace it, or it is traced
+    BadArgument             # EIO: an argument Linux refuses with EIO
+    BadOption               # EINVAL: an option bit no kernel knows
+    NoSigInfo               # EINVAL: a group-stop of a tracee not seized has none
+
+# The PTRACE_EVENT_* stops.
+pub enum TraceEvent
+    Fork
+    Vfork
+    Clone
+    Exec
+    Exit
+    Stop                    # PTRACE_INTERRUPT's, and a seized new child's first
+
+impl TraceEvent
+    # Its PTRACE_EVENT_* number.
+    pub fn number(self: @TraceEvent) -> i64
+        match *self
+            Fork => 1
+            Vfork => 2
+            Clone => 3
+            Exec => 4
+            Exit => 6
+            Stop => 128
+
+    # The option that asks for it; Stop needs none.
+    fn option(self: @TraceEvent) -> u64
+        match *self
+            Fork => O_TRACEFORK
+            Vfork => O_TRACEVFORK
+            Clone => O_TRACECLONE
+            Exec => O_TRACEEXEC
+            Exit => O_TRACEEXIT
+            Stop => 0
+
+const SIGCHLD: u64 = 17
+pub const CLONE_VFORK: u64 = 0x4000
+# A clone's flags hold, in their low byte, the signal the child sends its
+# parent as it exits.
+const CLONE_SIGNAL_BITS: u64 = 0xFF
+
+# The event a fork with clone flags `flags` reports: Vfork for a parent that
+# waits for the child's exec or exit, Clone for a child that sends its
+# parent no SIGCHLD (a thread), Fork otherwise, as kernel_clone chooses.
+pub fn fork_event(flags: u64) -> TraceEvent
+    if (flags & CLONE_VFORK) != 0
+        return TraceEvent.Vfork
+    if (flags & CLONE_SIGNAL_BITS) != SIGCHLD
+        return TraceEvent.Clone
+    TraceEvent.Fork
+
+# A ptrace-stop.
+pub enum TraceStop
+    Entry                   # syscall-entry-stop
+    Exit                    # syscall-exit-stop
+    Signal(i64)             # signal-delivery-stop: the signal, which waits for the tracer
+    Group(i64)              # group-stop, by this stopping signal
+    Event(TraceEvent)
+
+impl TraceStop
+    pub fn is_entry(self: @TraceStop) -> bool
+        match *self
+            Entry => true
+            _ => false
+
+    # The signal a signal-delivery-stop holds for the tracer to deliver.
+    pub fn signal(self: @TraceStop) -> Option<i64>
+        match *self
+            Signal(sig) => Some(sig)
+            _ => None
+
+    # Whether LISTEN may follow it: a group-stop, or an interrupt's.
+    pub fn listens(self: @TraceStop) -> bool
+        match *self
+            Group(_) => true
+            Event(e) =>
+                match e
+                    Stop => true
+                    _ => false
+            _ => false
+
+# What a restart asks: run on to the next stop, or stop at each syscall too.
+pub enum Resume
+    Cont
+    Syscall
+
+# The siginfo a signal-delivery-stop reports: its sender's, as the signal
+# came.
+pub struct TraceSigInfo
+    code: i64
+    pid: i64
+    uid: u32
+
+# The tracer: a thread, and its process, whose threads all wait for its
+# tracees.
+pub struct Tracer
+    tid: i64
+    group: i64
+
+# How the tracer took the tracee: SEIZE reports group-stops as events and
+# allows LISTEN and INTERRUPT; ATTACH and TRACEME do neither.
+pub enum TraceStyle
+    Seized
+    Attached
+
+# Where a task is in its syscall, as it enters it or returns to ring 3.
+pub enum CallState
+    Done                    # no call under way: a new one, or one that just ended
+    UnderWay                # a call lxk runs again after a wait, or one that still waits
+
+# A task's tracing: who traces it, how, and the stop it is in.
+pub struct Tracing
+    tracer: Option<Tracer>
+    style: TraceStyle
+    options: u64
+    resume: Resume
+    stop: Option<TraceStop>
+    told: bool              # the tracer's wait has reported the stop
+    in_call: bool           # a traced syscall is under way: its exit may stop
+    orig_rax: u64           # the syscall it entered last, U64_MAX before any
+    signals: u64            # the signals waiting for a signal-delivery-stop, bit n-1
+    sender: TraceSigInfo    # the siginfo of the signal the stop reports
+    event: Option<TraceEvent>   # an event to stop for when it next returns to ring 3
+    message: u64            # GETEVENTMSG's word
+    group_stop: bool        # a group-stop holds it, which SIGCONT ends
+    exit_told: bool         # its PTRACE_EVENT_EXIT is over: the exit goes on
+
+const NO_SYSCALL: u64 = 0xFFFFFFFFFFFFFFFF
+
+impl Tracing
+    # A task nobody traces.
+    pub fn none() -> Tracing
+        Tracing {
+            tracer: None, style: TraceStyle.Attached, options: 0, resume: Resume.Cont,
+            stop: None, told: false, in_call: false, orig_rax: NO_SYSCALL, signals: 0,
+            sender: TraceSigInfo { code: 0, pid: 0, uid: 0 }, event: None, message: 0,
+            group_stop: false, exit_told: false,
+        }
+
+    # Traced by `tracer`, taken in `style`, with `options`.
+    pub fn by(tracer: Tracer, style: TraceStyle, options: u64) -> Tracing
+        var t: Tracing = Tracing.none()
+        t.tracer = Some(tracer)
+        t.style = style
+        t.options = options
+        t
+
+    pub fn traced(self: @Tracing) -> bool
+        self.tracer.is_some()
+
+    # Whether thread `tid` is the tracer.
+    pub fn traced_by_thread(self: @Tracing, tid: i64) -> bool
+        match self.tracer
+            Some(t) => t.tid == tid
+            None => false
+
+    # Whether a thread of process `group` is the tracer.
+    pub fn traced_by_process(self: @Tracing, group: i64) -> bool
+        match self.tracer
+            Some(t) => t.group == group
+            None => false
+
+    pub fn seized(self: @Tracing) -> bool
+        match self.style
+            Seized => true
+            Attached => false
+
+    # Whether `option` is set.
+    pub fn has(self: @Tracing, option: u64) -> bool
+        (self.options & option) != 0
+
+    # Whether the tracer asked for `event`'s stops.
+    pub fn wants(self: @Tracing, event: TraceEvent) -> bool
+        self.has(event.option())
+
+    # The tracing a new child of this tracee starts with, after `event`
+    # (Fork, Vfork or Clone): the same tracer and options, and a first stop
+    # waiting, an event for a seized tracee and SIGSTOP otherwise. None when
+    # the tracer did not ask for that event's children.
+    pub fn for_child(self: @Tracing, event: TraceEvent) -> Option<Tracing>
+        let tracer: Tracer = match self.tracer
+            Some(t) => t
+            None => return None
+        if not self.wants(event)
+            return None
+        var child: Tracing = Tracing.by(tracer, self.style, self.options)
+        if self.seized()
+            child.event = Some(TraceEvent.Stop)
+        else
+            child.signals = sig_bit(SIGSTOP)
+        Some(child)
+
+    # Syscall `nr` starts, in `call`: the stop it makes, if its tracer
+    # resumed it with SYSCALL. A call under way was entered before.
+    pub fn enter(self: @&Tracing, nr: u64, call: CallState) -> Option<TraceStop>
+        match call
+            UnderWay => return None
+            Done => pass
+        if self.in_call
+            return None
+        self.orig_rax = nr
+        match self.resume
+            Cont => None
+            Syscall =>
+                self.in_call = true
+                Some(TraceStop.Entry)
+
+    # The stop due as the task returns to ring 3 in `call`, taken from what
+    # waits: an event the call made, then the end of a traced call that is
+    # not under way, then a signal. The signals in `blocked` wait.
+    pub fn due(self: @&Tracing, call: CallState, blocked: u64) -> Option<TraceStop>
+        match self.event
+            Some(e) =>
+                self.event = None
+                return Some(TraceStop.Event(e))
+            None => pass
+        let ended: bool = match call
+            Done => self.in_call
+            UnderWay => false
+        if ended
+            self.in_call = false
+            match self.resume
+                Syscall => return Some(TraceStop.Exit)
+                Cont => pass
+        let ready: u64 = self.signals & ~blocked
+        if ready == 0
+            return None
+        for sig in 1..SIG_LAST + 1
+            if (ready & sig_bit(sig)) != 0
+                self.signals = self.signals & ~sig_bit(sig)
+                return Some(TraceStop.Signal(sig))
+        None
+
+    # A wait a stop cut short runs again, as Linux restarts it: `regs` name
+    # the call it entered again, whatever the wait left in rax.
+    pub fn rerun_regs(self: @Tracing, regs: @&TaskRegs)
+        regs.rax = self.orig_rax
+
+    # Where a tracee restarted from `stop` is in its call: one restarted
+    # from its entry has yet to run it, so its exit is not due until it has.
+    pub fn restarted(self: @Tracing, stop: TraceStop) -> CallState
+        match stop
+            Entry => CallState.UnderWay
+            Exit => CallState.Done
+            Signal(_) => CallState.Done
+            Group(_) => CallState.Done
+            Event(_) => CallState.Done
+
+    # The wait status of `stop`, as wait4 reports it to the tracer.
+    pub fn status(self: @Tracing, stop: TraceStop) -> i64
+        let sig: i64 = match stop
+            Entry | Exit => if self.has(O_TRACESYSGOOD) then SIGTRAP | SYSGOOD_BIT else SIGTRAP
+            Signal(s) => s
+            Group(s) => if self.seized() then s | (TraceEvent.Stop.number() << 8) else s
+            Event(e) => SIGTRAP | (e.number() << 8)
+        STOPPED_LOW | (sig << 8)
+
+    # The stop not yet reported to the tracer's wait, if any.
+    pub fn untold(self: @Tracing) -> Option<TraceStop>
+        if self.told
+            return None
+        self.stop
+
+    # GETSIGINFO's answer for `stop`: si_signo, si_code, si_pid and si_uid.
+    pub fn siginfo(self: @Tracing, stop: TraceStop) -> Result<StopSigInfo, TraceError>
+        let sender: TraceSigInfo = self.sender
+        match stop
+            Signal(s) =>
+                Ok(StopSigInfo { signo: s, code: sender.code, pid: sender.pid, uid: sender.uid })
+            Entry | Exit => Ok(StopSigInfo.trap(self.status(stop) >> 8))
+            Event(e) => Ok(StopSigInfo.trap(SIGTRAP | (e.number() << 8)))
+            Group(s) =>
+                if not self.seized()
+                    return Err(TraceError.NoSigInfo)
+                let code: i64 = s | (TraceEvent.Stop.number() << 8)
+                Ok(StopSigInfo { signo: s, code: code, pid: 0, uid: 0 })
+
+# The four words of a siginfo_t GETSIGINFO fills.
+pub struct StopSigInfo
+    signo: i64
+    code: i64
+    pid: i64
+    uid: u32
+
+impl StopSigInfo
+    # A ptrace trap's: SIGTRAP with `code`, sent by the kernel.
+    fn trap(code: i64) -> StopSigInfo
+        StopSigInfo { signo: SIGTRAP, code: code, pid: 0, uid: 0 }
+
+# The signal CONT, SYSCALL and DETACH deliver: `data`, from 0 (none) to 64.
+pub fn restart_signal(data: u64) -> Result<i64, TraceError>
+    if data > (SIG_LAST as u64)
+        return Err(TraceError.BadArgument)
+    Ok(data as i64)
+
+# SETOPTIONS's options. A bit no kernel knows is EINVAL.
+pub fn check_options(data: u64) -> Result<u64, TraceError>
+    if (data & ~O_MASK) != 0
+        return Err(TraceError.BadOption)
+    Ok(data)
+
+# SEIZE's options: `addr` must be 0 and `data` options only, else EIO.
+pub fn seize_options(addr: u64, data: u64) -> Result<u64, TraceError>
+    if addr != 0 or (data & ~O_MASK) != 0
+        return Err(TraceError.BadArgument)
+    Ok(data)
+
+# What the tracer's view of a stopped tracee's registers holds besides
+# TaskRegs: the syscall it entered, rax as the stop shows it (-ENOSYS at a
+# syscall-entry-stop), and its FS base.
+pub struct RegsView
+    orig_rax: u64
+    rax: u64
+    fs_base: u64
+
+# struct user_regs_struct, word by word.
+pub fn user_regs(regs: @TaskRegs, view: RegsView) -> [27]u64
+    [
+        regs.r15, regs.r14, regs.r13, regs.r12, regs.rbp, regs.rbx, regs.r11, regs.r10,
+        regs.r9, regs.r8, view.rax, regs.rcx, regs.rdx, regs.rsi, regs.rdi, view.orig_rax,
+        regs.rip, USER_CS, regs.rflags, regs.rsp, USER_SS, view.fs_base, 0, 0, 0, 0, 0,
+    ]
+
+# The first `out.len` bytes of struct user_regs_struct, at most all 216 of
+# them, into `out`. The bytes written.
+pub fn write_user_regs(out: [u8], regs: @TaskRegs, view: RegsView) -> i64
+    let words: [27]u64 = user_regs(regs, view)
+    var bytes: [USER_REGS_BYTES]u8 = [0; USER_REGS_BYTES]
+    for i in 0..USER_REGS_WORDS
+        endian_write_u64_le(@bytes, i * 8, words[i])
+    let n: i64 = if out.len < USER_REGS_BYTES then out.len else USER_REGS_BYTES
+    for i in 0..n
+        out[i] = bytes[i]
+    n
+
+# PEEKUSER's word at `offset` into struct user: a register, or 0 for the
+# words past them (the debug registers lxk does not keep). EIO for an
+# offset not word-aligned or past the struct.
+pub fn peek_user(regs: @TaskRegs, view: RegsView, offset: u64) -> Result<u64, TraceError>
+    if (offset & 7) != 0 or offset >= USER_BYTES
+        return Err(TraceError.BadArgument)
+    let at: i64 = (offset / 8) as i64
+    if at >= USER_REGS_WORDS
+        return Ok(0)
+    let words: [27]u64 = user_regs(regs, view)
+    Ok(words[at])
+
+# What GET_SYSCALL_INFO describes.
+pub enum CallInfo
+    Outside                 # a stop that is not a syscall's
+    Entering(u64)           # the syscall number; its arguments are in the registers
+    Leaving(i64)            # its return value
+
+# What GET_SYSCALL_INFO says of a tracee in `stop` (None outside one), whose
+# syscall was `nr` and whose rax is `rax`.
+pub fn call_info(stop: Option<TraceStop>, nr: u64, rax: u64) -> CallInfo
+    match stop
+        Some(s) =>
+            match s
+                Entry => CallInfo.Entering(nr)
+                Exit => CallInfo.Leaving(rax as i64)
+                Signal(_) => CallInfo.Outside
+                Group(_) => CallInfo.Outside
+                Event(_) => CallInfo.Outside
+        None => CallInfo.Outside
+
+# struct ptrace_syscall_info for `info` into `out`, as much of it as fits.
+# The size of the whole, which the call returns.
+pub fn write_syscall_info(out: [u8], regs: @TaskRegs, info: CallInfo) -> i64
+    var bytes: [SYSCALL_INFO_ENTRY_BYTES]u8 = [0; SYSCALL_INFO_ENTRY_BYTES]
+    endian_write_u32_le(@bytes, 4, AUDIT_ARCH_X86_64)
+    endian_write_u64_le(@bytes, 8, regs.rip)
+    endian_write_u64_le(@bytes, 16, regs.rsp)
+    let size: i64 = match info
+        Outside =>
+            bytes[0] = INFO_OP_NONE
+            SYSCALL_INFO_NONE_BYTES
+        Entering(nr) =>
+            bytes[0] = INFO_OP_ENTRY
+            let args: [7]u64 = [nr, regs.rdi, regs.rsi, regs.rdx, regs.r10, regs.r8, regs.r9]
+            for i in 0..7
+                endian_write_u64_le(@bytes, 24 + i * 8, args[i])
+            SYSCALL_INFO_ENTRY_BYTES
+        Leaving(rval) =>
+            bytes[0] = INFO_OP_EXIT
+            endian_write_u64_le(@bytes, 24, rval as u64)
+            bytes[32] = if -MAX_ERRNO <= rval < 0 then 1 else 0
+            SYSCALL_INFO_EXIT_BYTES
+    let n: i64 = if out.len < size then out.len else size
+    for i in 0..n
+        out[i] = bytes[i]
+    size

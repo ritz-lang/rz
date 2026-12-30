@@ -132,6 +132,8 @@ def host_four_cpus() -> int:
 # the count is the test's own calls and IPIs, ~950 whatever the host's load;
 # one vCPU kept awake by an IPI it never takes makes over ten thousand.
 IDLE_EXITS_MAX = 3000
+# Fewer checks than this and ptracetest stopped short of its list.
+PTRACE_CHECKS_MIN = 49
 # Fewer checks than this and c6test stopped short of its list.
 CALLS_MIN = 50
 # The same for c6test's root pass (`c6test root`, run by c6init as root).
@@ -194,6 +196,16 @@ def _lx_calls(log: list[str]) -> list[str]:
     if root[1] != root[2] or int(root[2]) < ROOT_CALLS_MIN:
         problems.append(f"c6test's root pass passed {root[1]} of {root[2]}, of at least {ROOT_CALLS_MIN}")
     return problems + _skips_never_run(log)
+
+
+def _lx_ptrace(log: list[str]) -> list[str]:
+    problems = absent(log, [*_LX_BAD, "enosys ", " FAIL "])
+    done = next((m for line in log if (m := re.fullmatch(r"pt: done (\d+)/(\d+)", line))), None)
+    if done is None:
+        return [*problems, "ptracetest did not finish"]
+    if done[1] != done[2] or int(done[2]) < PTRACE_CHECKS_MIN:
+        problems.append(f"ptracetest passed {done[1]} of {done[2]}, of at least {PTRACE_CHECKS_MIN}")
+    return problems
 
 
 def _skips_never_run(log: Sequence[str]) -> list[str]:
@@ -348,6 +360,8 @@ def _lx_disk(log: list[str]) -> list[str | Inconclusive]:
 
 
 _WC = r" *1 +1 +6"
+# `docker --version` of alpine_tree.py's pinned static CLI.
+_DOCKER_VERSION = r"Docker version 29\.10\.2, build 57d3ebd"
 
 CHECKS: dict[str, Check] = {
     "lx/hello": _lx([r"enosys 999", r"hello"]),
@@ -386,12 +400,21 @@ CHECKS: dict[str, Check] = {
         r"island: guest done", r"island: host sees the bind's write", r"island: all done"],
         bad=["island: FAIL", "island-secret"]),
     "lx/smp": lx_smp(host_four_cpus),
+    "lx/ptrace": _lx_ptrace,
     "lx/hosted": lambda log: absent(log, _LX_BAD) + lx_hosted.gate_problems("\n".join(log)),
     "lx-alpine/python": _lx([r"l5-busybox", r"l5: busybox ok", r"1",
                              r"l5-mmap eacces keep", r"l5: python ok"]),
     "lx-alpine/apk": _lx([r"\(1/1\) Installing l6hello \(1\.0\.0-r0\)", r"l6: apk ok",
                           r"hello", r"l6: hello ok"]),
     "lx-alpine/tcc": _lx([r"l8: tcc ok", r"l8-hello", r"l8: hello ok"]),
+    # lx_fixtures.py's STRACE_RUN. Of the pipeline, sh, echo and wc exec,
+    # each named by its path: three execve lines, as on Linux. alpine_tree.py
+    # pins the Docker CLI.
+    "lx-alpine/strace": _lx([r" *10", r"pipe-exit 0", r" *10", r"traced-pipe-exit 0", r"three-exit 3",
+                             r"traced-three-exit 3", _DOCKER_VERSION, r"go-exit 0",
+                             _DOCKER_VERSION, r"traced-go-exit 0",
+                             r"3", r"strace-saw-exit", r"strace-saw-three",
+                             r"strace-complete"], bad=["enosys ", "PTRACE_", "strace: "]),
     # lx_fixtures.py's UBUNTU_RUN; gnuls lists /usr/bin, where ls is.
     "lx-alpine/ubuntu": _lx([r"(.*\s)?lib64(\s.*)?", r"ls-exit 0", r"lrwxrwxrwx .* bin -> usr/bin",
                              r"ls-la-exit 0", r"ID=ubuntu", r"cat-exit 0", r"ID=ubuntu", r"cp-exit 0",

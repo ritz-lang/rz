@@ -224,6 +224,7 @@ import lib.memplan {
 }
 import lib.cloneask { CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_VM, decode_clone }
 import lib.futex {
+    restarted_wait_ns,
     decode_futex, has_waiter, park_waiter, pi_handoff, pi_lock, plan_requeue, plan_wake,
     word_matches, FutexCmd, MoveCount, PiLock, Waiter, FUTEX_BITSET_ANY, FUTEX_TID_MASK,
 }
@@ -271,6 +272,13 @@ import lib.proc {
     NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, WaitTarget, WaitBy, STATUS_CONTINUED,
 }
 import lib.ttyline { is_terminal, line_event, LineEvent, LineNews }
+import lib.ptrace {
+    CallInfo, CallState, RegsView, Request, Resume, TraceError, TraceEvent, TraceSigInfo, TraceStop,
+    TraceStyle, Tracer, Tracing,
+    call_info, check_options, decode_request, fork_event, peek_user, restart_signal, seize_options,
+    write_syscall_info, write_user_regs, NT_PRSTATUS, O_EXITKILL, SIGTRAP, USER_REGS_BYTES,
+    SYSCALL_INFO_ENTRY_BYTES,
+}
 import driver_abi.wait { EVENT_DATA, window_word }
 
 extern var __bss_start: u8
@@ -374,6 +382,7 @@ struct Task
     affinity: u64           # sched_setaffinity's CPUs; 0 for every one
     terminal: Terminal      # its process's controlling terminal
     opening: Option<HeldOpening>   # the FIFO's end an open(2) under way holds
+    trace: Tracing                # ptrace's: its tracer, and the stop it is in
 
 # An open(2) of a FIFO that waits for its other end, made `depth` signal
 # handlers deep: a handler's own calls are not it.
@@ -6255,6 +6264,9 @@ fn thread_exit()
     g_tasks[g_cur].thread = true
     g_tasks[g_cur].retry = false
     rehome_children(g_cur)
+    release_tracees(g_tasks[g_cur].pid, 0)
+    if g_tasks[g_cur].trace.traced()
+        tell_tracer(g_cur, ChildState.Zombie)
 
 # Thread `slot` has ended while its process lives on: the children it
 # forked go to a living thread of the process, as Linux hands them on, so
@@ -6269,6 +6281,8 @@ fn rehome_children(slot: i64)
             g_tasks[i].forker = heir
 
 fn linux_exit(code: u64) -> i64
+    if stops_before_exit(code)
+        return 0
     if task_ok(g_cur) and (g_tasks[g_cur].thread or same_group_live())
         thread_exit()
         return 0
@@ -6279,6 +6293,8 @@ fn linux_exit(code: u64) -> i64
 # is an exit_group. Called from a thread, the thread ends and the leader
 # exits for the process, whatever it was waiting for.
 fn linux_exit_group(code: u64) -> i64
+    if stops_before_exit(code)
+        return 0
     if not task_ok(g_cur) or not g_tasks[g_cur].thread
         end_other_threads()
         return exit_process(g_cur, code)
@@ -6302,6 +6318,7 @@ fn exit_process(slot: i64, code: u64) -> i64
         g_tasks[slot].status = status_exited((code as i64) & 255)
         set_kind(slot, RunKind.Zombie)
         g_tasks[slot].retry = false
+        release_tracees(0, g_tasks[slot].tgid)
         orphan_children(slot)
         end_session(slot)
         wake_parent(slot)
@@ -6338,19 +6355,41 @@ fn end_other_threads()
         return
     end_threads_of(g_tasks[g_cur].tgid, g_cur)
 
+# Thread `slot`, not running, ends with its process: freed, or left a
+# zombie for its tracer to wait for.
+fn end_thread(slot: i64)
+    if not g_tasks[slot].trace.traced()
+        free_thread(slot)
+        return
+    drop_waiter(slot)
+    g_run[slot].sleep_until = 0
+    g_tasks[slot].trace.stop = None
+    g_tasks[slot].stopped = false
+    g_tasks[slot].retry = false
+    g_tasks[slot].status = 0
+    set_kind(slot, RunKind.Zombie)
+    tell_tracer(slot, ChildState.Zombie)
+
 # Every thread of `group` but `keep` and its leader ends.
 fn end_threads_of(group: i64, keep: i64)
     for i in 0..g_task_top
         if i != keep and g_tasks[i].thread and g_tasks[i].tgid == group
             match g_run[i].kind
-                RunKind.Ready | RunKind.Waiting => free_thread(i)
+                RunKind.Ready | RunKind.Waiting => end_thread(i)
                 RunKind.Running =>
                     if running_elsewhere(i)
                         doom_task(i, SIGKILL_NUM)
                     else
-                        set_kind(i, RunKind.Zombie)
-                        g_tasks[i].retry = false
+                        end_running_thread(i)
                 RunKind.Free | RunKind.Zombie => pass
+
+# Thread `slot`, this vCPU's running one, ends with its process: its slot
+# is freed once the vCPU moves on, unless its tracer is to wait for it.
+fn end_running_thread(slot: i64)
+    set_kind(slot, RunKind.Zombie)
+    g_tasks[slot].retry = false
+    if g_tasks[slot].trace.traced()
+        tell_tracer(slot, ChildState.Zombie)
 
 fn linux_arch(code: u64, addr: u64) -> i64
     if code == ARCH_SET_FS
@@ -7624,7 +7663,7 @@ fn reap_unwaited()
 # catches or blocks it reads what happened from the siginfo.
 fn send_sigchld(parent: i64, slot: i64, state: ChildState)
     let sig: i64 = SIGCHLD_NUM as i64
-    if masked_on(parent, sig) or caught_on(parent, sig)
+    if reads_siginfo(parent, sig)
         match child_signal(state, g_tasks[slot].status)
             Some(told) =>
                 let item: Notice = Notice {
@@ -7639,13 +7678,16 @@ fn wake_parent(slot: i64)
     if not task_ok(slot)
         return
     end_vfork(slot)
+    if traced_apart(slot)
+        tell_tracer(slot, ChildState.Zombie)
+        return
     let group: i64 = g_tasks[slot].ppid
     let parent: i64 = match group_target(group)
         Some(p) => p
         None => return
     if not g_tasks[slot].thread
         send_sigchld(parent, slot, ChildState.Zombie)
-        g_tasks[slot].unwaited = discards_children(parent)
+        g_tasks[slot].unwaited = discards_children(parent) and not g_tasks[slot].trace.traced()
     wake_waiters(group, parent)
 
 # Process `group` has news of a child: `target`, which took its SIGCHLD,
@@ -7708,9 +7750,13 @@ fn schedule()
         yield_once = false
         match choice
             NextRun.Same =>
+                if stops_for_tracer(g_cur, call_state(g_cur))
+                    continue
                 keep_current()
                 return
             NextRun.Other(n) =>
+                if stops_for_tracer(n, call_state(n))
+                    continue
                 if n == g_cur
                     keep_current()
                     return
@@ -7780,7 +7826,7 @@ fn finish(result: i64)
         apply_sig(g_cur, SIGXFSZ_NUM)
     match g_run[g_cur].kind
         RunKind.Zombie =>
-            if g_tasks[g_cur].thread
+            if g_tasks[g_cur].thread and not g_tasks[g_cur].trace.traced()
                 snapshot()
                 free_thread(g_cur)
         RunKind.Waiting =>
@@ -8140,6 +8186,8 @@ fn kill_task(slot: i64, sig: i64)
     set_kind(slot, RunKind.Zombie)
     g_tasks[slot].retry = false
     g_tasks[slot].stopped = false
+    g_tasks[slot].trace.stop = None
+    release_tracees(g_tasks[slot].pid, if g_tasks[slot].thread then 0 else g_tasks[slot].tgid)
     if g_tasks[slot].pid == INIT_PID and not g_tasks[slot].thread
         settle_guest()
         let _ended: i64 = end_guest(signal_exit_code(sig) as u64)
@@ -8180,6 +8228,10 @@ fn stop_task(slot: i64, sig: i64)
 # to rerun waits again.
 fn cont_task(slot: i64)
     g_cpus[g_run[slot].vcpu].out.cancel_stop(slot)
+    if g_tasks[slot].trace.stop.is_some()
+        # Only its tracer restarts it; the group-stop is over.
+        g_tasks[slot].trace.group_stop = false
+        return
     if g_tasks[slot].stopped
         g_tasks[slot].stopped = false
         let held: HeldWait = g_tasks[slot].held
@@ -8342,6 +8394,11 @@ fn claim_shared(slot: i64, wanted: u64) -> Option<i64>
     g_tasks[slot].pending = g_tasks[slot].pending | sig_bit(sig)
     Some(sig)
 
+# Whether a signal `sig` for task `slot` keeps its siginfo: a handler, a
+# wait or a tracer will read it.
+fn reads_siginfo(slot: i64, sig: i64) -> bool
+    masked_on(slot, sig) or caught_on(slot, sig) or g_tasks[slot].trace.traced()
+
 # What became of a signal's siginfo offered to a task.
 enum NoticeFate
     Queued
@@ -8351,7 +8408,7 @@ enum NoticeFate
 # Queue `item`, a signal's siginfo, on task `slot` when a handler or a
 # wait will read it: the task blocks or catches the signal.
 fn queue_notice(slot: i64, item: Notice) -> NoticeFate
-    if not masked_on(slot, item.sig) and not caught_on(slot, item.sig)
+    if not reads_siginfo(slot, item.sig)
         return NoticeFate.Unneeded
     if g_tasks[slot].notices.push(item) then NoticeFate.Queued else NoticeFate.Full
 
@@ -8371,6 +8428,14 @@ fn apply_sig(slot: i64, sig: i64)
         g_tasks[slot].pending = g_tasks[slot].pending | sig_bit(sig)
         wake_retry()
         return
+    if signal_for_tracer(slot, sig)
+        return
+    act_on_signal(slot, sig)
+
+# Signal `sig` is delivered to task `slot`: its handler is due, it is
+# ignored, or its default action falls on the process.
+fn act_on_signal(slot: i64, sig: i64)
+    let group: i64 = g_tasks[slot].tgid
     if not caught_on(slot, sig)
         discard_notices(slot, sig)
     if g_tasks[sighand_of(slot)].actions[sig].entry == SIG_IGN
@@ -8392,7 +8457,11 @@ fn apply_sig(slot: i64, sig: i64)
     match sig_fate(sig)
         SigFate.None | SigFate.Ignore | SigFate.Cont => pass
         SigFate.Kill => kill_process(group, slot, sig)
-        SigFate.Stop => stop_process(group, sig)
+        SigFate.Stop =>
+            stop_process(group, sig)
+            if g_tasks[slot].trace.traced() and not running_elsewhere(slot)
+                g_tasks[slot].trace.group_stop = true
+                trace_stop(slot, TraceStop.Group(sig))
 
 
 # The terminal's signal (^C, ^Z) to its foreground group, sent by the
@@ -8838,6 +8907,7 @@ fn free_thread(slot: i64)
     g_tasks[slot].retry = false
     g_tasks[slot].stopped = false
     g_tasks[slot].unwaited = false
+    g_tasks[slot].trace = Tracing.none()
     g_run[slot].sleep_until = 0
     set_vcpu(slot, 0)
 
@@ -9161,8 +9231,602 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     g_tasks[child].exe = g_tasks[g_cur].exe
     copy_handlers(child, g_cur)
     inherit(child, g_cur)
+    let flags: u64 = match how
+        ForkKind.Copy(_) => SIGCHLD_NUM
+        ForkKind.Borrow(_) => CLONE_VM | CLONE_VFORK | SIGCHLD_NUM
+    follow_fork(child, fork_event(flags), pid)
     set_kind(child, RunKind.Ready)
     pid
+
+const LINUX_PTRACE: u64 = 101
+const LINUX_PROCESS_VM_READV: u64 = 310
+# The iovecs process_vm_readv takes at most: UIO_MAXIOV.
+const UIO_MAXIOV: u64 = 1024
+# Where an iovec holds its length.
+const IOV_LEN_AT: u64 = 8
+# rax as a tracer sees it at a syscall-entry-stop: -ENOSYS.
+const ENTRY_RAX: u64 = 0xFFFFFFFFFFFFFFDA
+# The bytes process_vm_readv moves at a time, through lxk's stack.
+const VM_READ_CHUNK: i64 = 256
+
+fn trace_errno(e: TraceError) -> i64
+    match e
+        TraceError.NotStopped => ESRCH
+        TraceError.Refused => EPERM
+        TraceError.BadArgument => EIO
+        TraceError.BadOption | TraceError.NoSigInfo => EINVAL
+
+# ptrace(2). `addr` and `data` mean what each request makes of them. An
+# unknown request is EIO, once `pid` is a tracee of the caller's.
+fn linux_ptrace(request: u64, pid: i64, addr: u64, data: u64) -> i64
+    let asked: Request = match decode_request(request)
+        Some(r) => r
+        None =>
+            return match tracee_of(pid, true)
+                Ok(_) => EIO
+                Err(e) => trace_errno(e)
+    match asked
+        Request.TraceMe => return trace_me()
+        Request.Attach => return attach(pid, TraceStyle.Attached, 0)
+        Request.Seize =>
+            return match seize_options(addr, data)
+                Ok(options) => attach(pid, TraceStyle.Seized, options)
+                Err(e) => trace_errno(e)
+        _ => pass
+    match tracee_of(pid, asked.needs_stop())
+        Ok(slot) => trace_request(slot, asked, addr, data)
+        Err(e) => trace_errno(e)
+
+# A request on tracee `slot`, which tracee_of found.
+fn trace_request(slot: i64, asked: Request, addr: u64, data: u64) -> i64
+    match asked
+        Request.PeekText | Request.PeekData => peek_tracee(slot, addr, data)
+        Request.PeekUser =>
+            match peek_user(@g_tasks[slot].regs, regs_view(slot), addr)
+                Ok(word) => store_user_u64(data, word)
+                Err(e) => trace_errno(e)
+        Request.Cont => restart_tracee(slot, Resume.Cont, data)
+        Request.Syscall => restart_tracee(slot, Resume.Syscall, data)
+        Request.Kill =>
+            kill_process(g_tasks[slot].tgid, slot, SIGKILL_NUM)
+            0
+        Request.GetRegs => tracee_regs(slot, data, USER_REGS_BYTES as u64)
+        Request.Detach => detach_tracee(slot, data)
+        Request.SetOptions =>
+            match check_options(data)
+                Ok(options) =>
+                    g_tasks[slot].trace.options = options
+                    0
+                Err(e) => trace_errno(e)
+        Request.GetEventMsg => store_user_u64(data, g_tasks[slot].trace.message)
+        Request.GetSigInfo => tracee_siginfo(slot, data)
+        Request.GetRegSet => tracee_regset(slot, addr, data)
+        Request.Interrupt => interrupt_tracee(slot)
+        Request.Listen => listen_tracee(slot)
+        Request.GetSyscallInfo => tracee_syscall_info(slot, addr, data)
+        Request.TraceMe | Request.Attach | Request.Seize => unreachable("linux_ptrace took these")
+
+# The slot of task `pid` when the caller traces it and it lives, and, when
+# `stopped_only`, is in a ptrace-stop: Linux's ESRCH otherwise.
+fn tracee_of(pid: i64, stopped_only: bool) -> Result<i64, TraceError>
+    let slot: i64 = find_pid(pid)
+    if not task_ok(slot) or not task_live(slot)
+        return Err(TraceError.NotStopped)
+    if not g_tasks[slot].trace.traced_by_thread(self_pid())
+        return Err(TraceError.NotStopped)
+    if stopped_only and g_tasks[slot].trace.stop.is_none()
+        return Err(TraceError.NotStopped)
+    Ok(slot)
+
+# PTRACE_TRACEME: the thread that forked the caller traces it.
+fn trace_me() -> i64
+    if not task_ok(g_cur) or g_tasks[g_cur].trace.traced() or g_tasks[g_cur].ppid == 0
+        return EPERM
+    let parent: Tracer = Tracer { tid: g_tasks[g_cur].forker, group: g_tasks[g_cur].ppid }
+    g_tasks[g_cur].trace = Tracing.by(parent, TraceStyle.Attached, 0)
+    0
+
+# PTRACE_ATTACH, or SEIZE with `options`, as `style` says: the caller
+# traces task `pid`. ATTACH stops it with SIGSTOP. One already in a
+# group-stop stops for its new tracer too.
+fn attach(pid: i64, style: TraceStyle, options: u64) -> i64
+    let slot: i64 = find_pid(pid)
+    if not task_ok(slot)
+        return ESRCH
+    if not task_live(slot) or g_tasks[slot].tgid == self_tgid() or g_tasks[slot].trace.traced()
+        return EPERM
+    if not g_tasks[g_cur].creds.may_trace(@g_tasks[slot].creds)
+        return EPERM
+    let me: Tracer = Tracer { tid: self_pid(), group: self_tgid() }
+    g_tasks[slot].trace = Tracing.by(me, style, options)
+    if g_tasks[slot].stopped
+        g_tasks[slot].trace.group_stop = true
+        trace_stop(slot, TraceStop.Group(SIGSTOP_NUM))
+    if not g_tasks[slot].trace.seized()
+        apply_sig(slot, SIGSTOP_NUM)
+    0
+
+# Task `slot` enters ptrace-stop `stop`, holding the wait it was in for its
+# restart, and its tracer hears of it. A futex wait is left, and its call
+# runs again after the stop, as Linux restarts it: a wake while stopped
+# would be lost on it.
+fn trace_stop(slot: i64, stop: TraceStop)
+    if futex_waiting(slot)
+        drop_waiter(slot)
+        let until: u64 = g_run[slot].sleep_until
+        g_tasks[slot].wait_deadline = if until > 0 then Some(until) else None
+        g_tasks[slot].wake = SleepEnd.Done
+        g_tasks[slot].trace.rerun_regs(@&g_tasks[slot].regs)
+        g_tasks[slot].held = HeldWait { retry: true, sleep_until: 0 }
+    else if not g_tasks[slot].stopped
+        let until: u64 = g_run[slot].sleep_until
+        g_tasks[slot].held = HeldWait { retry: g_tasks[slot].retry, sleep_until: until }
+    g_tasks[slot].stopped = true
+    set_kind(slot, RunKind.Waiting)
+    g_tasks[slot].retry = false
+    g_run[slot].sleep_until = 0
+    g_tasks[slot].trace.stop = Some(stop)
+    g_tasks[slot].trace.told = false
+    tell_tracer(slot, ChildState.Trapped(g_tasks[slot].trace.status(stop)))
+
+# Task `slot`'s news for its tracer, `state`: a SIGCHLD, unless a stop's
+# would come under SA_NOCLDSTOP, and a wake for its waits.
+fn tell_tracer(slot: i64, state: ChildState)
+    let by: Tracer = match g_tasks[slot].trace.tracer
+        Some(t) => t
+        None => return
+    let tracer: i64 = find_pid(by.tid)
+    if not task_ok(tracer)
+        return
+    let flags: u64 = g_tasks[sighand_of(tracer)].actions[SIGCHLD_NUM as i64].flags
+    let quiet: bool = match state
+        ChildState.Trapped(_) => (flags & SA_NOCLDSTOP) != 0
+        _ => false
+    if not quiet
+        send_sigchld(tracer, slot, state)
+    wake_waiters(by.group, tracer)
+
+# The check on task `slot`'s way back to ring 3, in `call`: true, the task
+# now stopped, when a ptrace-stop is due.
+fn stops_for_tracer(slot: i64, call: CallState) -> bool
+    if not task_ok(slot) or not g_tasks[slot].trace.traced()
+        return false
+    let blocked: u64 = g_tasks[slot].mask
+    let due: Option<TraceStop> = g_tasks[slot].trace.due(call, blocked)
+    match due
+        Some(stop) =>
+            match stop
+                TraceStop.Signal(sig) => note_sender(slot, sig)
+                _ => pass
+            trace_stop(slot, stop)
+            true
+        None => false
+
+# The siginfo signal `sig`'s stop on task `slot` reports: the one queued with
+# it, or the kernel's.
+fn note_sender(slot: i64, sig: i64)
+    let first: Option<Notice> = g_tasks[slot].notices.first(sig)
+    g_tasks[slot].trace.sender = match first
+        Some(n) => TraceSigInfo { code: n.code, pid: n.pid, uid: n.uid }
+        None => TraceSigInfo { code: SI_KERNEL, pid: 0, uid: 0 }
+
+# Whether task `slot` is in a wait a ptrace-stop may interrupt at once: any
+# but a vfork's, which only the child's exec or exit ends, and a host
+# file's call, which goes on as it does under a handler.
+fn stops_now(slot: i64) -> bool
+    match g_run[slot].kind
+        RunKind.Waiting =>
+            not g_tasks[slot].stopped and not awaits_vfork(slot) and not waits_for_file(slot)
+        RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => false
+
+fn awaits_vfork(slot: i64) -> bool
+    for i in 0..g_task_top
+        if task_live(i) and vfork_of(i, slot)
+            return true
+    false
+
+# Whether task `child` is a vfork's, borrowing task `parent`'s memory.
+fn vfork_of(child: i64, parent: i64) -> bool
+    match g_tasks[child].vfork_parent
+        Some(p) => p == parent
+        None => false
+
+# Where task `slot` is in its call: a rerun is under way.
+fn call_state(slot: i64) -> CallState
+    if g_tasks[slot].retry then CallState.UnderWay else CallState.Done
+
+# Signal `sig` for task `slot` waits for its tracer: true, unless it is
+# SIGKILL or the task is not traced, when the signal is acted on now. A
+# task in a wait stops for it now; one in ring 3 elsewhere is brought in.
+fn signal_for_tracer(slot: i64, sig: i64) -> bool
+    if sig == SIGKILL_NUM or not g_tasks[slot].trace.traced()
+        return false
+    g_tasks[slot].trace.signals = g_tasks[slot].trace.signals | sig_bit(sig)
+    if g_tasks[slot].trace.stop.is_some()
+        return true
+    if stops_now(slot)
+        let _stopped: bool = stops_for_tracer(slot, CallState.UnderWay)
+    else if g_tasks[slot].stopped and g_tasks[slot].trace.seized()
+        # A LISTEN's tracee traps again at news.
+        trace_stop(slot, TraceStop.Event(TraceEvent.Stop))
+    else if running_elsewhere(slot)
+        kick_vcpu(g_run[slot].vcpu)
+    true
+
+# Task `slot` takes up the wait a stop held: a rerun or a sleep waits
+# again, a vfork's parent waits for its child, any other runs.
+fn take_up_held(slot: i64)
+    g_tasks[slot].stopped = false
+    let held: HeldWait = g_tasks[slot].held
+    g_tasks[slot].retry = held.retry
+    sleep_to(slot, held.sleep_until)
+    let waits: bool = held.retry or held.sleep_until > 0 or awaits_vfork(slot)
+    set_kind(slot, if waits then RunKind.Waiting else RunKind.Ready)
+    if held.retry
+        wake_retry()
+
+# The tracer restarts task `slot` from its ptrace-stop. `sig`, when not 0,
+# is delivered: at a signal-delivery-stop in place of the stop's signal,
+# else as a new one.
+fn resume_tracee(slot: i64, sig: i64)
+    let stop: TraceStop = match g_tasks[slot].trace.stop
+        Some(s) => s
+        None => return
+    g_tasks[slot].trace.stop = None
+    g_tasks[slot].trace.group_stop = false
+    if stop.is_entry()
+        # The call runs as the tracer left its registers.
+        g_tasks[slot].regs.rax = g_tasks[slot].trace.orig_rax
+    take_up_held(slot)
+    match g_tasks[slot].trace.restarted(stop)
+        # A rerun from its syscall instruction, which plant steps back to.
+        CallState.UnderWay => g_tasks[slot].retry = true
+        CallState.Done => pass
+    match stop.signal()
+        Some(stopped_by) =>
+            if sig != stopped_by
+                discard_notices(slot, stopped_by)
+            if sig != 0
+                act_on_signal(slot, sig)
+        None =>
+            if sig != 0
+                apply_sig(slot, sig)
+
+# PTRACE_CONT or SYSCALL: `resume` says where it stops next.
+fn restart_tracee(slot: i64, resume: Resume, data: u64) -> i64
+    match restart_signal(data)
+        Ok(sig) =>
+            g_tasks[slot].trace.resume = resume
+            resume_tracee(slot, sig)
+            0
+        Err(e) => trace_errno(e)
+
+# PTRACE_DETACH: the tracee goes on untraced with `data`'s signal and the
+# signals that waited for the tracer. A group-stop still holds it.
+fn detach_tracee(slot: i64, data: u64) -> i64
+    match restart_signal(data)
+        Ok(sig) =>
+            let waiting: u64 = untrace(slot)
+            deliver_each(slot, waiting)
+            if sig != 0
+                apply_sig(slot, sig)
+            0
+        Err(e) => trace_errno(e)
+
+# Task `slot` is traced no more: it leaves its ptrace-stop, except into a
+# group-stop. The signals that waited for its tracer.
+fn untrace(slot: i64) -> u64
+    let waiting: u64 = g_tasks[slot].trace.signals
+    g_tasks[slot].trace.resume = Resume.Cont
+    if g_tasks[slot].trace.group_stop
+        g_tasks[slot].trace.stop = None
+    else
+        resume_tracee(slot, 0)
+    g_tasks[slot].trace = Tracing.none()
+    waiting
+
+fn deliver_each(slot: i64, signals: u64)
+    for sig in 1..SIG_CAP
+        if (signals & sig_bit(sig)) != 0
+            apply_sig(slot, sig)
+
+# The tracer, thread `tid`, or each thread of process `group` when it is
+# not 0, is gone: its tracees with EXITKILL die, the rest go on untraced.
+fn release_tracees(tid: i64, group: i64)
+    for i in 0..g_task_top
+        let trace: @Tracing = @g_tasks[i].trace
+        let of_group: bool = group != 0 and trace.traced_by_process(group)
+        let mine: bool = trace.traced_by_thread(tid) or of_group
+        if not mine
+            continue
+        match g_run[i].kind
+            RunKind.Free => g_tasks[i].trace = Tracing.none()
+            RunKind.Zombie => release_zombie(i)
+            RunKind.Ready | RunKind.Running | RunKind.Waiting =>
+                if g_tasks[i].trace.has(O_EXITKILL)
+                    g_tasks[i].trace = Tracing.none()
+                    kill_process(g_tasks[i].tgid, i, SIGKILL_NUM)
+                else
+                    let waiting: u64 = untrace(i)
+                    deliver_each(i, waiting)
+
+# Traced zombie `slot` is its tracer's no more: a thread is freed, and a
+# process goes to its parent to reap.
+fn release_zombie(slot: i64)
+    g_tasks[slot].trace = Tracing.none()
+    if g_tasks[slot].thread
+        free_thread(slot)
+    else
+        wake_parent(slot)
+
+# Whether task `slot`'s tracer is a process other than its parent, which
+# hears of its exit only once the tracer has waited for it.
+fn traced_apart(slot: i64) -> bool
+    g_tasks[slot].trace.traced() and not g_tasks[slot].trace.traced_by_process(g_tasks[slot].ppid)
+
+# The tracer's view of task `slot`'s registers beyond TaskRegs.
+fn regs_view(slot: i64) -> RegsView
+    let at_entry: bool = match g_tasks[slot].trace.stop
+        Some(stop) => stop.is_entry()
+        None => false
+    let rax: u64 = if at_entry then ENTRY_RAX else g_tasks[slot].regs.rax
+    RegsView { orig_rax: g_tasks[slot].trace.orig_rax, rax: rax, fs_base: g_tasks[slot].fs_base }
+
+# The first `len` bytes (at most all) of tracee `slot`'s user_regs_struct
+# to the tracer's `va`: the bytes copied, or None when `va` takes no store.
+fn copy_tracee_regs(slot: i64, va: u64, len: u64) -> Option<i64>
+    var bytes: [USER_REGS_BYTES]u8 = [0; USER_REGS_BYTES]
+    let all: [u8] = @bytes
+    let fit: i64 = if len < (USER_REGS_BYTES as u64) then len as i64 else USER_REGS_BYTES
+    let n: i64 = write_user_regs(all[0..fit], @g_tasks[slot].regs, regs_view(slot))
+    if n > 0 and copy_to_user_at(va, all, 0, n) < 0
+        return None
+    Some(n)
+
+# PTRACE_GETREGS: the whole user_regs_struct at `data`.
+fn tracee_regs(slot: i64, data: u64, len: u64) -> i64
+    match copy_tracee_regs(slot, data, len)
+        Some(_) => 0
+        None => EFAULT
+
+# PTRACE_GETREGSET of NT_PRSTATUS, into the iovec at `data`, whose length
+# becomes the bytes written.
+fn tracee_regset(slot: i64, kind: u64, data: u64) -> i64
+    if kind != NT_PRSTATUS
+        return EINVAL
+    let io: IoVec = match iov_entry(data, 0)
+        Ok(v) => v
+        Err(e) => return e
+    let n: i64 = match copy_tracee_regs(slot, io.base, io.len)
+        Some(copied) => copied
+        None => return EFAULT
+    match checked_add(data, IOV_LEN_AT)
+        Some(at) => store_user_u64(at, n as u64)
+        None => EFAULT
+
+# PTRACE_GET_SYSCALL_INFO: up to `size` bytes of it at `data`; the size of
+# the whole.
+fn tracee_syscall_info(slot: i64, size: u64, data: u64) -> i64
+    let trace: @Tracing = @g_tasks[slot].trace
+    let info: CallInfo = call_info(trace.stop, trace.orig_rax, g_tasks[slot].regs.rax)
+    var bytes: [SYSCALL_INFO_ENTRY_BYTES]u8 = [0; SYSCALL_INFO_ENTRY_BYTES]
+    let all: [u8] = @bytes
+    let room: u64 = SYSCALL_INFO_ENTRY_BYTES as u64
+    let fit: i64 = if size < room then size as i64 else SYSCALL_INFO_ENTRY_BYTES
+    let whole: i64 = write_syscall_info(all[0..fit], @g_tasks[slot].regs, info)
+    let copied: i64 = if fit < whole then fit else whole
+    if copied > 0 and copy_to_user_at(data, all, 0, copied) < 0
+        return EFAULT
+    whole
+
+# PTRACE_GETSIGINFO: the siginfo of the stop, at `data`.
+fn tracee_siginfo(slot: i64, data: u64) -> i64
+    let stop: TraceStop = match g_tasks[slot].trace.stop
+        Some(s) => s
+        None => return ESRCH
+    match g_tasks[slot].trace.siginfo(stop)
+        Ok(info) =>
+            var raw: [SIGINFO_BYTES]u8 = [0; SIGINFO_BYTES]
+            put_i32(@raw, 0, info.signo)
+            put_i32(@raw, 8, info.code)
+            put_i32(@raw, 16, info.pid)
+            put_i32(@raw, 20, info.uid as i64)
+            if copy_to_user_at(data, @raw, 0, SIGINFO_BYTES) < 0 then EFAULT else 0
+        Err(e) => trace_errno(e)
+
+# PTRACE_PEEKDATA: tracee `slot`'s word at `addr`, stored at `data`. EIO
+# when the tracee has no such word.
+fn peek_tracee(slot: i64, addr: u64, data: u64) -> i64
+    var word: [8]u8 = [0; 8]
+    if not read_task_memory(slot, addr, @word)
+        return EIO
+    if copy_to_user_at(data, @word, 0, 8) < 0 then EFAULT else 0
+
+# PTRACE_INTERRUPT: a seized tracee stops at once if it waits, else on its
+# way back to ring 3, where one in ring 3 elsewhere is brought.
+fn interrupt_tracee(slot: i64) -> i64
+    if not g_tasks[slot].trace.seized()
+        return EIO
+    if g_tasks[slot].trace.stop.is_some()
+        return 0
+    if stops_now(slot) or g_tasks[slot].stopped
+        trace_stop(slot, TraceStop.Event(TraceEvent.Stop))
+        return 0
+    if g_tasks[slot].trace.event.is_none()
+        g_tasks[slot].trace.event = Some(TraceEvent.Stop)
+    if running_elsewhere(slot)
+        kick_vcpu(g_run[slot].vcpu)
+    0
+
+# PTRACE_LISTEN, from a seized tracee's group-stop or interrupt: it stays
+# stopped, as a SIGSTOP leaves it, and traps again at its next news. A
+# signal that came since is news already.
+fn listen_tracee(slot: i64) -> i64
+    let group_like: bool = match g_tasks[slot].trace.stop
+        Some(stop) => stop.listens()
+        None => false
+    if not g_tasks[slot].trace.seized() or not group_like
+        return EIO
+    if g_tasks[slot].trace.group_stop or g_tasks[slot].trace.signals == 0
+        g_tasks[slot].trace.stop = None
+        return 0
+    trace_stop(slot, TraceStop.Event(TraceEvent.Stop))
+    0
+
+# A traced syscall starts: true when the task stops at its entry, its call
+# left to run once the tracer restarts it.
+fn stops_at_entry(nr: u64) -> bool
+    let entry: Option<TraceStop> = g_tasks[g_cur].trace.enter(nr, call_state(g_cur))
+    match entry
+        Some(stop) =>
+            trace_stop(g_cur, stop)
+            schedule()
+            true
+        None => false
+
+# A traced task forked `child`, whose pid is `pid`: if its tracer follows
+# `event`'s children, the child starts traced and stopped, and the parent
+# stops at the event before its call returns.
+fn follow_fork(child: i64, event: TraceEvent, pid: i64)
+    let followed: Option<Tracing> = g_tasks[g_cur].trace.for_child(event)
+    match followed
+        Some(t) =>
+            g_tasks[child].trace = t
+            g_tasks[g_cur].trace.event = Some(event)
+            g_tasks[g_cur].trace.message = pid as u64
+        None => pass
+
+# A traced task's exec succeeded: its tracer hears of it at
+# PTRACE_EVENT_EXEC, or by SIGTRAP when it attached without asking.
+fn trace_exec()
+    if not task_ok(g_cur) or not g_tasks[g_cur].trace.traced()
+        return
+    if g_tasks[g_cur].trace.wants(TraceEvent.Exec)
+        g_tasks[g_cur].trace.event = Some(TraceEvent.Exec)
+        g_tasks[g_cur].trace.message = self_pid() as u64
+    else if not g_tasks[g_cur].trace.seized()
+        apply_sig(g_cur, SIGTRAP)
+
+# A tracee that asked for PTRACE_EVENT_EXIT stops there before it exits
+# with `code`: true when it stops, its call run again once it is restarted.
+fn stops_before_exit(code: u64) -> bool
+    if not task_ok(g_cur)
+        return false
+    if not g_tasks[g_cur].trace.wants(TraceEvent.Exit) or g_tasks[g_cur].trace.exit_told
+        return false
+    g_tasks[g_cur].trace.exit_told = true
+    g_tasks[g_cur].trace.event = Some(TraceEvent.Exit)
+    g_tasks[g_cur].trace.message = status_exited((code as i64) & 255) as u64
+    g_yield = true
+    g_rerun = true
+    true
+
+# Copy `dest.len` bytes at `va` in task `slot`'s address space into
+# `dest`, its absent pages brought in as its own touch would: false when a
+# byte is not there. lxk works in the task's tables meanwhile, and in the
+# caller's again after.
+fn read_task_memory(slot: i64, va: u64, dest: [u8]) -> bool
+    if vm_owner(slot) == vm_owner(g_cur)
+        return copy_from_user(va, dest, dest.len) == 0
+    let cr3: u64 = g_tasks[slot].cr3
+    if cr3 == 0
+        return false
+    let home: i64 = g_cur
+    let home_cr3: u64 = read_cr3()
+    let home_break: *GuestBreak = g_break
+    let home_anon: *AnonSpace = g_anon
+    g_cur = slot
+    g_break = @g_tasks[vm_owner(slot)].brk
+    g_anon = @g_tasks[vm_owner(slot)].anon
+    write_cr3(cr3)
+    let got: i64 = copy_from_user(va, dest, dest.len)
+    write_cr3(home_cr3)
+    g_cur = home
+    g_break = home_break
+    g_anon = home_anon
+    got == 0
+
+# Where process_vm_readv's next bytes go in the caller's iovecs.
+struct LocalCursor
+    vec: u64
+    count: u64
+    index: u64
+    used: u64
+
+impl LocalCursor
+    # The caller's iovec with room, from the current one on: where its room
+    # starts and how much there is, or None when the iovecs are full. Err
+    # for one that does not read or whose room is past the address space.
+    fn room(self: @&LocalCursor) -> Result<Option<IoVec>, i64>
+        while self.index < self.count
+            let part: IoVec = iov_entry(self.vec, self.index)?
+            if self.used < part.len
+                let base: u64 = match checked_add(part.base, self.used)
+                    Some(at) => at
+                    None => return Err(EFAULT)
+                return Ok(Some(IoVec { base: base, len: part.len - self.used }))
+            self.index += 1
+            self.used = 0
+        Ok(None)
+
+# How copying one remote iovec ended, and the bytes it moved.
+enum PartRead
+    Whole(i64)              # all of it
+    Full(i64)               # the caller's iovecs ran out of room
+    Fault(i64)              # a byte of the task's, or of the caller's, is not there
+
+# Task `slot`'s bytes `part` names, into the caller's iovecs from `into` on.
+fn read_part(slot: i64, part: IoVec, into: @&LocalCursor) -> PartRead
+    var done: u64 = 0
+    while done < part.len
+        let dest: IoVec = match into.room()
+            Ok(found) =>
+                match found
+                    Some(d) => d
+                    None => return PartRead.Full(done as i64)
+            Err(_) => return PartRead.Fault(done as i64)
+        let from: u64 = match checked_add(part.base, done)
+            Some(at) => at
+            None => return PartRead.Fault(done as i64)
+        let left: u64 = part.len - done
+        let room: u64 = if dest.len < left then dest.len else left
+        let n: u64 = if room < (VM_READ_CHUNK as u64) then room else VM_READ_CHUNK as u64
+        var chunk: [VM_READ_CHUNK]u8 = [0; VM_READ_CHUNK]
+        let all: [u8] = @chunk
+        if not read_task_memory(slot, from, all[0..n as i64])
+            return PartRead.Fault(done as i64)
+        if copy_to_user_at(dest.base, all, 0, n as i64) < 0
+            return PartRead.Fault(done as i64)
+        into.used += n
+        done += n
+    PartRead.Whole(done as i64)
+
+# process_vm_readv: task `pid`'s bytes its iovecs at `remote` name, into
+# the caller's at `local`. The bytes read, which stop short at the first
+# byte one side lacks; EFAULT when that is the first.
+fn linux_process_vm_readv(
+    pid: i64, local: u64, local_count: u64, remote: u64, remote_count: u64, flags: u64,
+) -> i64
+    if flags != 0 or local_count > UIO_MAXIOV or remote_count > UIO_MAXIOV
+        return EINVAL
+    let slot: i64 = find_pid(pid)
+    if not task_ok(slot) or not task_live(slot)
+        return ESRCH
+    let own: bool = g_tasks[slot].tgid == self_tgid()
+    if not own and not g_tasks[g_cur].creds.may_trace(@g_tasks[slot].creds)
+        return EPERM
+    var into: LocalCursor = LocalCursor { vec: local, count: local_count, index: 0, used: 0 }
+    var total: i64 = 0
+    for r in 0..remote_count
+        let part: IoVec = match iov_entry(remote, r)
+            Ok(v) => v
+            Err(e) => return if total == 0 then e else total
+        match read_part(slot, part, @&into)
+            PartRead.Whole(n) =>
+                total += n
+            PartRead.Full(n) => return total + n
+            PartRead.Fault(n) => return if total + n == 0 then EFAULT else total + n
+    total
 
 const LINUX_WAITID: u64 = 247
 const P_ALL: u64 = 0
@@ -9183,6 +9847,27 @@ fn report_change(idx: i64, status_ptr: u64, status: i64) -> i64
         return EFAULT
     g_tasks[idx].unreported = ChildState.Running
     g_tasks[idx].pid
+
+# Tell the tracer its tracee `idx` is in a ptrace-stop, once.
+fn report_trap(idx: i64, status_ptr: u64, status: i64) -> i64
+    if status_ptr != 0 and store_user_i32(status_ptr, status) < 0
+        return EFAULT
+    g_tasks[idx].trace.told = true
+    g_tasks[idx].pid
+
+# Reap zombie `idx` for the caller. The caller's tracee is its no more: a
+# thread is freed, and the child of another process goes to that parent,
+# which reaps it in turn.
+fn reap_child(idx: i64, status_ptr: u64) -> i64
+    let traced_here: bool = g_tasks[idx].trace.traced_by_process(self_tgid())
+    if not traced_here or (not g_tasks[idx].thread and g_tasks[idx].ppid == self_tgid())
+        g_tasks[idx].trace = Tracing.none()
+        return reap(idx, status_ptr)
+    if status_ptr != 0 and store_user_i32(status_ptr, g_tasks[idx].status) < 0
+        return EFAULT
+    let pid: i64 = g_tasks[idx].pid
+    release_zombie(idx)
+    pid
 
 fn reap(idx: i64, status_ptr: u64) -> i64
     if not task_ok(idx)
@@ -9220,6 +9905,7 @@ fn release_task(idx: i64) -> i64
     g_tasks[idx].stopped = false
     g_tasks[idx].unwaited = false
     g_tasks[idx].unreported = ChildState.Running
+    g_tasks[idx].trace = Tracing.none()
     g_tasks[idx].retry = false
     g_tasks[idx].thread = false
     g_tasks[idx].clear_tid = 0
@@ -9247,9 +9933,10 @@ fn linux_wait4(which_u: u64, status_ptr: u64, options: u64, usage_va: u64) -> i6
                 if wrote < 0
                     return wrote
             match g_wait_rows[idx].state
-                ChildState.Zombie => reap(idx, status_ptr)
+                ChildState.Zombie => reap_child(idx, status_ptr)
                 ChildState.Stopped(sig) => report_change(idx, status_ptr, status_stopped(sig))
                 ChildState.Continued => report_change(idx, status_ptr, STATUS_CONTINUED)
+                ChildState.Trapped(status) => report_trap(idx, status_ptr, status)
                 ChildState.Running => unreachable("pick_wait picks a child with news")
         WaitPick.Sleep =>
             if (options & WNOHANG) != 0
@@ -9327,9 +10014,10 @@ fn waitid_news(idx: i64, info_va: u64, options: u64, usage_va: u64) -> i64
         return 0
     match state
         ChildState.Zombie =>
-            let _pid: i64 = reap(idx, 0)
+            let _pid: i64 = reap_child(idx, 0)
         ChildState.Stopped(_) => g_tasks[idx].unreported = ChildState.Running
         ChildState.Continued => g_tasks[idx].unreported = ChildState.Running
+        ChildState.Trapped(_) => g_tasks[idx].trace.told = true
         ChildState.Running => unreachable("pick_wait picks a child with news")
     0
 
@@ -9339,19 +10027,46 @@ fn waitid_news(idx: i64, info_va: u64, options: u64, usage_va: u64) -> i64
 fn wait_pick(
     slot: i64, target: WaitTarget, wants: WaitFor, options: u64, rows: [WaitRow],
 ) -> WaitPick
+    let group: i64 = g_tasks[slot].tgid
     for i in 0..g_task_top
         let state: ChildState = match g_run[i].kind
             RunKind.Zombie => ChildState.Zombie
             RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                 g_tasks[i].unreported
         let task: @Task = @g_tasks[i]
-        rows[i] = WaitRow {
-            pid: task.pid, ppid: task.ppid, forker: task.forker, pgid: task.pgid, state: state
-        }
+        let by_waiter: Option<Tracer> = match task.trace.tracer
+            Some(t) => if t.group == group then Some(t) else None
+            None => None
+        rows[i] = match by_waiter
+            Some(t) =>
+                WaitRow {
+                    pid: task.pid, ppid: group, forker: t.tid, pgid: task.pgid,
+                    state: tracer_news(i, state, group),
+                }
+            None =>
+                let hidden: bool = match state
+                    ChildState.Zombie => traced_apart(i)
+                    _ => false
+                WaitRow {
+                    pid: task.pid, ppid: task.ppid, forker: task.forker, pgid: task.pgid,
+                    state: if hidden then ChildState.Running else state,
+                }
     let waiter: WaitBy = WaitBy {
         tid: g_tasks[slot].pid, tgid: g_tasks[slot].tgid, own_only: (options & WNOTHREAD) != 0
     }
     pick_wait(rows[0..g_task_top], waiter, target, wants)
+
+# What tracee `slot`, whose own news is `state`, has to tell its tracer,
+# process `group`: a ptrace-stop not yet reported, its exit, or a parent's
+# news when the tracer is its parent too.
+fn tracer_news(slot: i64, state: ChildState, group: i64) -> ChildState
+    match g_tasks[slot].trace.untold()
+        Some(stop) => return ChildState.Trapped(g_tasks[slot].trace.status(stop))
+        None => pass
+    match state
+        ChildState.Zombie => return state
+        _ => pass
+    if g_tasks[slot].ppid == group and not g_tasks[slot].thread then state else ChildState.Running
 
 # Whether task `slot`'s blocked call would still block if it ran now. A
 # call that can finish takes its result rather than EINTR, as on Linux: a
@@ -9853,6 +10568,7 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
     if task_ok(g_cur)
         g_tasks[g_cur].persona.name_from_path(exe.view())
         g_tasks[g_cur].exe = *exe
+    trace_exec()
     arm_exec(planted.entry, sp)
     if borrowed
         move_on_exec()
@@ -10141,6 +10857,7 @@ fn boot_task(exe: @PathBuf)
     g_tasks[0].write_cap = 0
     g_tasks[0].xfsz = SignalOwed.new()
     g_tasks[0].file_wait = FileWait.Nothing
+    g_tasks[0].trace = Tracing.none()
     g_tasks[0].pid = 1
     g_tasks[0].tgid = 1
     g_tasks[0].ppid = 0
@@ -10570,12 +11287,20 @@ fn futex_wait_ns(timeout: u64, deadline: FutexClock) -> Result<u64, i64>
         Some(n) => n
         None => return Err(EINVAL)
     let wait_ns: u64 = match deadline
-        FutexClock.Relative => ns
+        FutexClock.Relative => relative_wait_ns(ns)
         FutexClock.Monotonic => checked_sub(ns, now_ns(CLOCK_MONOTONIC)).unwrap_or(0)
         FutexClock.Realtime => checked_sub(ns, now_ns(CLOCK_REALTIME)).unwrap_or(0)
     if wait_ns == 0
         return Err(ETIMEDOUT)
     Ok(wait_ns)
+
+# The ns a relative futex wait of `ns` waits: a rerun keeps the end a stop
+# saved for it (trace_stop), which this takes.
+fn relative_wait_ns(ns: u64) -> u64
+    let saved: Option<u64> = g_tasks[g_cur].wait_deadline
+    g_tasks[g_cur].wait_deadline = None
+    let end: Option<u64> = if g_tasks[g_cur].retry then saved else None
+    restarted_wait_ns(ns, end, now_ns(CLOCK_MONOTONIC))
 
 # Park the current task on `key` for at most `wait_ns`, 0 for no limit.
 fn park_futex_for(key: u64, bits: u64, wait_ns: u64) -> i64
@@ -10773,6 +11498,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
                 if wrote_child < 0
                     set_kind(child, RunKind.Free)
                     return wrote_child
+            follow_fork(child, fork_event(flags), pid)
             set_kind(child, RunKind.Ready)
             g_last_cpu = g_run[child].vcpu
             pid
@@ -14664,6 +15390,7 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].notices = SignalQueue.empty()
     g_tasks[child].wake = SleepEnd.Done
     g_tasks[child].doom = 0
+    g_tasks[child].trace = Tracing.none()
 
 # The first process: init, which adopts the orphans no subreaper takes.
 const INIT_PID: i64 = 1
@@ -17757,6 +18484,10 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_waitid(a1, int_arg(a2) as i64, a3, a4, a5)
     if nr == LINUX_KILL
         return linux_kill(int_arg(a1), int_arg(a2))
+    if nr == LINUX_PTRACE
+        return linux_ptrace(a1, c_int(a2), a3, a4)
+    if nr == LINUX_PROCESS_VM_READV
+        return linux_process_vm_readv(c_int(a1), a2, a3, a4, a5, a6)
     if nr == LINUX_CLOCK_NANOSLEEP
         return linux_clock_nanosleep(a1 as i64, a2, a3, a4)
     if nr == LINUX_NANOSLEEP
@@ -17928,7 +18659,13 @@ pub fn lxk_on_ipi() -> i64
         end_doomed()
     else
         match g_run[g_cur].kind
-            RunKind.Running => plant(g_cur)
+            # A call's exit stop came before it returned to ring 3; the call
+            # here may be a woken one about to run again.
+            RunKind.Running =>
+                if stops_for_tracer(g_cur, CallState.UnderWay)
+                    schedule()
+                else
+                    plant(g_cur)
             RunKind.Free | RunKind.Ready | RunKind.Waiting | RunKind.Zombie => schedule()
     arm_slice()
     unlock_kernel()
@@ -18024,7 +18761,8 @@ impl KernelLock for LxkLock
         try_lock_kernel()
 
 # True when task `slot`, this vCPU's, has something for lxk to see to
-# before it runs on: a kill from another vCPU, a caught signal, a stop.
+# before it runs on: a kill from another vCPU, a caught signal, a stop, or
+# a tracer, which sees each of its calls.
 # Other vCPUs set each under the lock this vCPU does not hold, so the words
 # are read atomically; one set just after is sent with a kick, taken as the
 # task returns to ring 3.
@@ -18034,7 +18772,7 @@ fn wants_lxk(slot: i64) -> bool
     let task: @Task = @g_tasks[slot]
     if atomic_load(@task.doom as *i64) != 0 or atomic_load(@task.caught as *u64) != 0
         return true
-    task.stopped
+    task.stopped or task.trace.traced()
 
 # The host clock clock call `nr` reads, or None for one the published
 # clocks do not answer (a CPU-time clock, an unknown one).
@@ -18106,6 +18844,10 @@ pub fn lxk_on_syscall() -> i64
         unlock_kernel()
         return 0
     let nr: u64 = load_u64(save_slot(SAVE_NR))
+    if task_ok(g_cur) and g_tasks[g_cur].trace.traced() and stops_at_entry(nr)
+        arm_slice()
+        unlock_kernel()
+        return 0
     if nr == LINUX_RT_SIGRETURN and task_ok(g_cur)
         return_from_handler(g_cur)
         unlock_kernel()
