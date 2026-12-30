@@ -34,9 +34,11 @@ import ritzlib.endian {
     endian_read_u16_le, endian_read_u32_le, endian_read_u64_le, endian_write_u16_le,
     endian_write_u32_le
 }
-import cryptosec.chacha20_poly1305 { ChaCha20Poly1305 }
+import cryptosec.chacha20_poly1305 { ChaCha20Poly1305In }
 import cryptosec.crypto_error { CryptoError }
 import cryptosec.hkdf { Hkdf, Prk }
+import cryptosec.mem { mem_burn_stack }
+import cryptosec.vector_section { KernelVectors }
 import goliath.crypt_meter { CryptClock, CryptMeter }
 import goliath.format { FormatError, BLOCK_SIZE, TAG_LEN, format_fits, format_zero }
 
@@ -583,6 +585,8 @@ fn writer_seal(w: @&WriterKey, aad: [u8], pt: [u8], ct: [u8]) -> Result<SealTag,
     w.counter += 1
     key_seal(@w.key, w.index, w.counter, aad, pt, ct)
 
+# The cipher holds a copy of the key in its frame, and so do its arguments:
+# that frame is the one under this, and the burn after it wipes them.
 fn key_seal(
     key: @DerivedKey,
     index: u32,
@@ -591,11 +595,24 @@ fn key_seal(
     pt: [u8],
     ct: [u8],
 ) -> Result<SealTag, KeyError>
-    let cipher: ChaCha20Poly1305 = ChaCha20Poly1305.new(key.bytes)
+    defer mem_burn_stack()
+    key_seal_frame(key, index, counter, aad, pt, ct)
+
+[[noinline]]
+fn key_seal_frame(
+    key: @DerivedKey,
+    index: u32,
+    counter: u64,
+    aad: [u8],
+    pt: [u8],
+    ct: [u8],
+) -> Result<SealTag, KeyError>
+    var cipher = ChaCha20Poly1305In.new(key.bytes, KernelVectors.new())
     match cipher.seal(nonce_of(counter), aad, pt, ct)
         Ok(tag) => Ok(SealTag { key_index: index, counter: counter, tag: tag })
         Err(why) => Err(KeyError.Cipher(why))
 
+# As key_seal: the burn after the cipher's frame wipes its copies of the key.
 fn key_open(
     key: @DerivedKey,
     sealed: @SealTag,
@@ -603,7 +620,18 @@ fn key_open(
     ct: [u8],
     pt: [u8]
 ) -> Result<(), KeyError>
-    let cipher: ChaCha20Poly1305 = ChaCha20Poly1305.new(key.bytes)
+    defer mem_burn_stack()
+    key_open_frame(key, sealed, aad, ct, pt)
+
+[[noinline]]
+fn key_open_frame(
+    key: @DerivedKey,
+    sealed: @SealTag,
+    aad: [u8],
+    ct: [u8],
+    pt: [u8]
+) -> Result<(), KeyError>
+    var cipher = ChaCha20Poly1305In.new(key.bytes, KernelVectors.new())
     match cipher.open(nonce_of(sealed.counter), aad, ct, sealed.tag, pt)
         Ok(_) => Ok(())
         Err(why) =>

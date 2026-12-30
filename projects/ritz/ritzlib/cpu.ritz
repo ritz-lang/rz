@@ -1,10 +1,10 @@
-# ritzlib/cpu.ritz - x86_64 instructions: TSC, CPUID, XCR0, pause, optimisation barriers
+# ritzlib/cpu.ritz - x86_64 instructions: TSC, CPUID, XCR0, pause, barriers, ring, interrupts
 #
 # Each function wraps one instruction in a safe signature, so a program reads
 # the cycle counter or asks the CPU what it supports without writing `asm`
 # itself. Nothing here allocates or makes a syscall: a kernel, a freestanding
 # service and a hosted program can all import it. Every one is legal at
-# ring 3, and none can fault.
+# ring 3, and none can fault: the interrupt hold acts only in ring 0.
 
 import ritzlib.option { Option }
 
@@ -12,6 +12,8 @@ const LEAF_VENDOR: u32 = 0
 const LEAF_FEATURES: u32 = 1
 const ECX_OSXSAVE: u32 = 0x800_0000        # CPUID.1:ECX bit 27: XGETBV exists
 const XCR0: u32 = 0
+const RFLAGS_IF: u64 = 0x200               # interrupts are taken
+const KERNEL_RING: u8 = 0
 
 # The four registers CPUID leaves its answer in.
 pub struct CpuidRegs
@@ -84,3 +86,53 @@ pub fn black_box_bytes(bytes: [u8])
     let p: *u8 = bytes.ptr
     asm x86_64:
         nopl ({p})
+
+# The privilege ring this code runs in, 0 to 3: the low two bits of CS.
+pub fn cpu_ring() -> u8
+    var cs: u64 = 0
+    asm x86_64 (out cs: rax):
+        xorl %eax, %eax
+        movw %cs, %ax
+    (cs & 3) as u8
+
+# Maskable interrupts held off on this CPU, for code that runs in ring 0 and
+# in processes alike: in ring 0 `take` turns them off if they were on, and
+# `release` turns them back on; in any other ring both do nothing, as `cli`
+# and `sti` would fault there. Holds do not nest.
+pub struct InterruptHold
+    held: bool
+
+impl InterruptHold
+    # A hold that has nothing off, for a slot a later `take` fills.
+    pub fn none() -> InterruptHold
+        InterruptHold { held: false }
+
+    pub fn take() -> InterruptHold
+        if cpu_ring() != KERNEL_RING or not interrupts_taken()
+            return InterruptHold.none()
+        asm x86_64:
+            cli
+        InterruptHold { held: true }
+
+    # Undo what `take` did. A second release does nothing.
+    pub fn release(self: @&InterruptHold)
+        if not self.held
+            return
+        self.held = false
+        asm x86_64:
+            sti
+
+    # True while this hold has interrupts off.
+    pub fn turned_off(self: @InterruptHold) -> bool
+        self.held
+
+# RFLAGS.IF. The push lands 128 bytes down, below any red zone the code
+# around it may be using.
+fn interrupts_taken() -> bool
+    var flags: u64 = 0
+    asm x86_64 (out flags: rax):
+        subq $128, %rsp
+        pushfq
+        popq %rax
+        addq $128, %rsp
+    (flags & RFLAGS_IF) != 0
