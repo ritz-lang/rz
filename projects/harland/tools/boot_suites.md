@@ -128,3 +128,4 @@ In no gate, run by hand:
 | `test_lx_net_boot.sh`, `test_lx_net2g_boot.sh`, `test_lx_oci_boot.sh`, `test_lx_docker_boot.sh`, `test_lx_l9_boot.sh` | lx with a NIC, a registry, or an image the caller names (`lx_posix.py`, `lx_hosted.py`) |
 | `test_lx_vf_boot.sh` | an igb PF whose VF lx hands to a container, and QEMU's monitor forwarding a host port to the VF's own address |
 | `test_deckard_monorepo_boot.sh`, `ssh/tools/test_ssh_boot.sh` | typed at rzsh against a host fixture |
+| `test_rz_package_boot.sh` | the dev box with the monorepo on its storage disk, kept after the power-off so the host can copy off the `.rzpkg` its `rz package` wrote |

@@ -349,7 +349,9 @@ them on rz0, the Python bootstrap of rz.
 ## Packages
 
 `rz package <project>` writes the project's Indium package,
-`<name>-<version>.rzpkg`, into its `build/release` (or `-o DIR`): the
+`<name>-<version>.rzpkg`, into its `build/release` (or `-o DIR`). The
+project is a name or a path; its workspace is the nearest directory at or
+above it with an `rz.toml`, wherever rz is run from. The
 format, the index's build record and the version and sequence rules are
 [`projects/indium/docs/PACKAGES.md`](../indium/docs/PACKAGES.md) sections 2
 and 3. It builds the release of the `[[bin]]`s the package ships in Indium

@@ -1,0 +1,103 @@
+# test_package_hosts.ritz - each PackageHost reads its tree's facts at the
+# workspace it is given, not in the working directory. init's run= starts
+# rz in `/` (projects/harland/tools/test_rz_package_boot.sh), and on Linux
+# `rz package` may run from any directory with an rz.toml above it.
+
+import ritzlib.fs { chdir, cwd, discard_tree, mkdir_all, path_join, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import src.new { workspace_root }
+import src.package_cmd { PackageError, PackageHost }
+import src.package_git { GitError, git_facts }
+import src.package_harland { HarlandHost }
+import src.package_record { MANIFEST_NAME, STAMP_NAME, SourceFile, TreeFacts }
+
+const STAMP_COMMIT: StrView = "3ceb9cc744e1f0a2b3c4d5e6f708192a3b4c5d6e"
+const STAMP_COUNT: i64 = 16496
+# A file every checkout of the workspace tracks.
+const TRACKED: StrView = "projects/rz/ritz.toml"
+const COMMIT_HEX_LEN: i64 = 40
+
+# An image's stamp (projects/indium/tools/src_layer.py): staged clean at
+# STAMP_COMMIT, the STAMP_COUNTth commit.
+fn stamp() -> String
+    var out: String = string_new()
+    format_into(@&out, "commit {STAMP_COMMIT}\ndirty no\ncount {STAMP_COUNT}\n")
+    out.push_str("toolchain 0123456789abcdef\n")
+    out
+
+[[test_helper]]
+fn put(dir: StrView, name: StrView, text: StrView)
+    assert mkdir_all(dir).is_ok(), "its directory is made"
+    assert write_file(path_join(dir, name).as_view(), text).is_ok(), "it is written"
+
+# Move to a fresh sandbox directory with no rz.toml above it: the directory
+# the test started in, to come back to.
+[[test_helper]]
+fn leave_the_workspace(suffix: StrView) -> String
+    let away: String = sandbox_path("pkghosts", suffix)
+    assert mkdir_all(away.as_view()).is_ok(), "the sandbox directory is made"
+    let here: String = match cwd()
+        Ok(dir) => dir
+        Err(_) =>
+            assert false, "the working directory is readable"
+            string_new()
+    assert chdir(away.as_view()).is_ok(), "the test moves into the sandbox"
+    here
+
+[[test_helper]]
+fn come_back(here: StrView, suffix: StrView)
+    assert chdir(here).is_ok(), "the test moves back"
+    discard_tree(sandbox_path("pkghosts", suffix).as_view())
+
+[[test]]
+fn test_harland_facts_read_the_stamp_at_the_workspace_root() -> i32
+    let root: String = sandbox_path("pkghosts", "image")
+    discard_tree(root.as_view())
+    put(root.as_view(), STAMP_NAME, stamp().as_view())
+    put(root.as_view(), MANIFEST_NAME, "")
+    let here: String = leave_the_workspace("harland_away")
+    let host: HarlandHost = HarlandHost { jobs: 1 }
+    let none: Vec<SourceFile> = vec_new<SourceFile>()
+    let read: Result<TreeFacts, PackageError> = host.facts(root.as_view(), @none)
+    come_back(here.as_view(), "harland_away")
+    discard_tree(root.as_view())
+    match read
+        Ok(facts) =>
+            assert facts.commit.eq(STAMP_COMMIT), "the stamp's commit"
+            assert facts.count == STAMP_COUNT, "the stamp's count"
+            assert not facts.dirty, "staged clean, no inputs edited"
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "the stamp is read at the workspace, not the working directory"
+    0
+
+[[test]]
+fn test_git_facts_read_the_checkout_at_the_workspace_root() -> i32
+    let start: String = match cwd()
+        Ok(dir) => dir
+        Err(_) =>
+            assert false, "the working directory is readable"
+            string_new()
+    let workspace: String = match workspace_root(start.as_view())
+        Some(w) => w
+        None =>
+            assert false, "the suite runs inside the workspace"
+            string_new()
+    var inputs: Vec<String> = vec_new<String>()
+    inputs.push(string_from(TRACKED))
+    let here: String = leave_the_workspace("git_away")
+    let read: Result<TreeFacts, GitError> = git_facts(workspace.as_view(), @inputs)
+    come_back(here.as_view(), "git_away")
+    match read
+        Ok(facts) =>
+            assert facts.commit.len() == COMMIT_HEX_LEN, "HEAD's full commit id"
+            assert facts.count > 0, "HEAD's first-parent count"
+            assert not facts.toolchain.is_empty(), "the toolchain's source key"
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "git reads the workspace's checkout, not the working directory"
+    0

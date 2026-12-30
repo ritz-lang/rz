@@ -14,6 +14,7 @@ import ritzlib.fs {
 import ritzlib.gvec { Vec, vec_from_span, vec_new }
 import ritzlib.hex { hex_encode }
 import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_digest }
 import ritzlib.span { span_from_vec }
@@ -32,7 +33,7 @@ import src.args { Args, parse_args }
 import src.guest_build { Toolchain, harland_toolchain }
 import src.package_cmd {
     Built, PackageError, PackageHost, PackageRequest, PackedFile, Signing, UNSIGNED_INDEX_NAME,
-    package_at, package_request, rzpkg_bytes,
+    package_at, package_dirs, package_request, rzpkg_bytes,
 }
 import src.package_record { SourceFile, TreeFacts, tree_key }
 
@@ -209,8 +210,9 @@ fn fixture_signed(index: @PackageIndex) -> Vec<u8>
             assert false, "the fixture chain signs"
             vec_new<u8>()
 
-[[test]]
-fn test_pkg_install_takes_an_unpacked_rzpkg() -> i32
+# The demo package, signed with the fixture key, packed as `rz package`
+# packs one.
+fn demo_rzpkg() -> Vec<u8>
     let program: StrView = "\x7fELF a program"
     let digest: [32]u8 = sha256_digest(program.as_bytes())
     var files: Vec<PackageFile> = vec_new<PackageFile>()
@@ -230,21 +232,42 @@ fn test_pkg_install_takes_an_unpacked_rzpkg() -> i32
     let signed: Vec<u8> = fixture_signed(@index)
     var packed_files: Vec<PackedFile> = vec_new<PackedFile>()
     packed_files.push(packed("/bin/demo", program))
-    let bytes: Vec<u8> = packed_package("index.signed", span_from_vec<u8>(@signed), packed_files)
+    packed_package("index.signed", span_from_vec<u8>(@signed), packed_files)
 
+# The `.rzpkg` to install: the file RZPKG names, as
+# projects/harland/tools/test_rz_package_boot.sh names the one the guest's
+# `rz package` wrote, else the demo package.
+[[test_helper]]
+fn package_to_install() -> Vec<u8>
+    match env_get("RZPKG")
+        Some(path) =>
+            match read_file(path)
+                Ok(bytes) => vec_from_span(bytes.as_view().as_bytes())
+                Err(_) =>
+                    assert false, "the package RZPKG names reads"
+                    vec_new<u8>()
+        None => demo_rzpkg()
+
+[[test]]
+fn test_pkg_install_takes_an_unpacked_rzpkg() -> i32
+    let bytes: Vec<u8> = package_to_install()
     var sys: FakeSystem = FakeSystem {
         keys: string_new(), staged: false, written: vec_new<String>(), data: vec_new<String>(),
     }
     let installed: Result<PackageIndex, InstallError> = install_unpacked(@&sys, @bytes)
     match installed
         Ok(got) =>
-            assert got.name.eq("demo")
             assert got.build.is_some(), "the build record is read back from the signed index"
             assert sys.staged, "a clone is staged"
-            assert sys.written.len() == 2, "the program and the installed record"
-            assert sys.written[0].eq("/bin/demo")
-            assert sys.data[0].eq(program), "the bytes signed"
-            assert sys.written[1].eq("/etc/packages/installed.toml")
+            let n: i64 = got.files.len()
+            assert n > 0, "the package ships a file"
+            assert sys.written.len() == n + 1, "each file and then the installed record"
+            for i in 0..n
+                assert sys.written[i].eq(got.files[i].path.as_view()), "at its install path"
+                let wrote: [32]u8 = sha256_digest(sys.data[i].as_view().as_bytes())
+                let signed: String = hex_encode(@got.files[i].digest)
+                assert signed.eq(hex_encode(@wrote).as_view()), "the bytes signed"
+            assert sys.written[n].eq("/etc/packages/installed.toml")
         Err(e) =>
             eprint("refused: {e.describe().as_view()}\n")
             assert false, "pkg_install takes the package"
@@ -315,7 +338,8 @@ impl PackageHost for FakeHost
         tools.system_workspace = string_from(workspace)
         tools
 
-    fn facts(self: @FakeHost, inputs: @Vec<SourceFile>) -> Result<TreeFacts, PackageError>
+    fn facts(self: @FakeHost, workspace: StrView,
+             inputs: @Vec<SourceFile>) -> Result<TreeFacts, PackageError>
         Ok(TreeFacts {
             commit: string_from(COMMIT), dirty: false, count: COMMIT_COUNT,
             toolchain: string_from(TOOLCHAIN_KEY),
@@ -363,6 +387,22 @@ fn package_demo(root: StrView, host: @FakeHost) -> Result<String, PackageError>
         project: "demo", signing: None, out_dir: Some(out.as_view()),
     }
     package_at<FakeHost>(host, dir.as_view(), root, @req)
+
+[[test]]
+fn test_package_dirs_resolve_an_absolute_path_and_its_workspace_from_any_directory() -> i32
+    let root: String = demo_workspace("dirs")
+    let marker: String = path_join(root.as_view(), "rz.toml")
+    put(marker.as_view(), "[workspace]\n".as_bytes())
+    let dir: String = path_join(root.as_view(), "projects/demo")
+    match package_dirs(dir.as_view())
+        Ok(dirs) =>
+            assert dirs.dir.eq(dir.as_view()), "the package's own directory"
+            assert dirs.workspace.eq(root.as_view()), "the workspace above it"
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "an absolute package path resolves from any directory"
+    discard_tree(root.as_view())
+    0
 
 # The bytes of the package package_at makes of projects/demo in `root`,
 # signed with the fixture key copied to `root`/keys; fails the test when it

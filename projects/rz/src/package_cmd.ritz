@@ -18,7 +18,7 @@ import ritzlib.errno { Errno }
 import ritzlib.fs { mkdir_all, path_dirname, path_join, read_file, rename, write_file_bytes }
 import ritzlib.gvec { Vec, vec_from_span, vec_new }
 import ritzlib.option { Option }
-import ritzlib.path { current_dir, path_absolute }
+import ritzlib.path { path_absolute }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_digest }
 import ritzlib.sort { sort_by }
@@ -41,6 +41,7 @@ import src.args { Args }
 import src.elf_strip { StripError, elf_strip }
 import src.guest_build { Plan, PlanError, ProgramSources, Toolchain, plan_bins }
 import src.guest_packages { EXIT_USAGE }
+import src.new { workspace_root }
 import src.object_kind { GUEST_TRIPLE }
 import src.package_record {
     LocalBuilds, RecordError, SourceFile, SourceRoots, TreeFacts, UnitInputs, local_builds_parse,
@@ -48,7 +49,7 @@ import src.package_record {
 }
 import src.ship_rule { ShipError, Shipped, shipped_bins }
 import src.ustar { TarMember, UstarError, ustar_bytes }
-import src.workspace { resolve_project }
+import src.workspace { resolve_project_in }
 
 # What an unsigned package carries in place of INDEX_NAME.
 pub const UNSIGNED_INDEX_NAME: StrView = "index.toml"
@@ -130,8 +131,10 @@ pub trait PackageHost
     fn build(self: @Self, manifest: @Manifest, bins: @BinList) -> Result<Vec<Built>, PackageError>
     # The tools a build in `workspace` resolves imports with.
     fn tools(self: @Self, workspace: StrView) -> Toolchain
-    # The facts of the tree whose package inputs are `inputs`.
-    fn facts(self: @Self, inputs: @Vec<SourceFile>) -> Result<TreeFacts, PackageError>
+    # The facts of the tree rooted at `workspace`, an absolute path, whose
+    # package inputs are `inputs`.
+    fn facts(self: @Self, workspace: StrView,
+             inputs: @Vec<SourceFile>) -> Result<TreeFacts, PackageError>
     fn built_on(self: @Self) -> BuiltOn
     # The time to sign at, in seconds since the epoch.
     fn clock(self: @Self) -> u64
@@ -215,20 +218,38 @@ struct ShippedUnit
     sources: Vec<SourceFile>            # its import closure and linker script
     stanza: String                      # its [[bin]] as inline TOML
 
-# Build, record and write the package `req` asks for, a project of the
-# workspace in the working directory: the path written.
-pub fn make_package<H: PackageHost>(host: @H, req: @PackageRequest) -> Result<String, PackageError>
-    let id: String = match resolve_project(req.project)
+# A package's directory and the workspace that holds it, both absolute.
+pub struct PackageDirs
+    dir: String
+    workspace: String
+
+# Where the package `project` names is: a project name or path, as
+# resolve_project takes it, in the workspace that is the nearest directory
+# with an rz.toml at or above an absolute `project`, else at or above the
+# working directory. init's run= starts rz in `/` with the package's
+# absolute path.
+pub fn package_dirs(project: StrView) -> Result<PackageDirs, PackageError>
+    let from: StrView = if project.starts_with("/") then project else "."
+    let start: String = match path_absolute(from)
+        Ok(s) => s
+        Err(e) => return Err(PackageError.Unreadable(string_from(from), e))
+    let workspace: String = match workspace_root(start.as_view())
+        Some(w) => w
+        None => return Err(PackageError.Outside(start))
+    let id: String = match resolve_project_in(workspace.as_view(), project)
         Some(found) => found
-        None => return Err(PackageError.NoProject(string_from(req.project)))
-    let relative_dir: String = path_join("projects", id.as_view())
-    let dir: String = match path_absolute(relative_dir.as_view())
-        Ok(d) => d
-        Err(e) => return Err(PackageError.Unreadable(relative_dir, e))
-    let workspace: String = match current_dir()
-        Ok(w) => w
-        Err(e) => return Err(PackageError.Unreadable(string_from("."), e))
-    package_at<H>(host, dir.as_view(), workspace.as_view(), req)
+        None => return Err(PackageError.NoProject(string_from(project)))
+    # The id is relative to projects/, so this is the package's directory
+    # once normalised.
+    let under: String = path_join(path_join(workspace.as_view(), "projects").as_view(), id.as_view())
+    match path_absolute(under.as_view())
+        Ok(dir) => Ok(PackageDirs { dir: dir, workspace: workspace })
+        Err(e) => Err(PackageError.Unreadable(under, e))
+
+# Build, record and write the package `req` asks for: the path written.
+pub fn make_package<H: PackageHost>(host: @H, req: @PackageRequest) -> Result<String, PackageError>
+    let dirs: PackageDirs = package_dirs(req.project)?
+    package_at<H>(host, dirs.dir.as_view(), dirs.workspace.as_view(), req)
 
 # Build, record and write the package whose ritz.toml is in `dir`, an
 # absolute path under `workspace`, as `req` asks: the path written.
@@ -264,7 +285,7 @@ pub fn package_at<H: PackageHost>(host: @H, dir: StrView, workspace: StrView,
     let built: Vec<Built> = host.build(@manifest, @bins)?
 
     let inputs: Vec<SourceFile> = package_inputs(dir, @units, @roots)?
-    let facts: TreeFacts = host.facts(@inputs)?
+    let facts: TreeFacts = host.facts(workspace, @inputs)?
     let tree: [32]u8 = tree_key(@inputs)
     let version: String = package_version(base_version, facts.commit.as_view(), facts.dirty, @tree)
     let local: i64 = match req.signing
