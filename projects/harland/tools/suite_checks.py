@@ -133,7 +133,7 @@ def host_four_cpus() -> int:
 # one vCPU kept awake by an IPI it never takes makes over ten thousand.
 IDLE_EXITS_MAX = 3000
 # Fewer checks than this and ptracetest stopped short of its list.
-PTRACE_CHECKS_MIN = 49
+PTRACE_CHECKS_MIN = 53
 # Fewer checks than this and c6test stopped short of its list.
 CALLS_MIN = 50
 # The same for c6test's root pass (`c6test root`, run by c6init as root).
