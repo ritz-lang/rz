@@ -22,6 +22,15 @@ gdt_flush:
     # RDI = pointer to GDT descriptor
     lgdt (%rdi)
 
+    # Loading %gs in 64-bit mode sets the GS base from the descriptor (0),
+    # and a CPU's GS base already points at its per-CPU area here
+    # (percpu.ritz cpu_gs_init runs before cpu_bringup): keep it, or
+    # cpu_index reads linear address 8 and every CPU answers 0.
+    movl $MSR_GS_BASE, %ecx
+    rdmsr
+    movl %eax, %r8d
+    movl %edx, %r9d
+
     # Reload data segments with kernel data selector (0x10)
     movw $0x10, %ax
     movw %ax, %ds
@@ -29,6 +38,11 @@ gdt_flush:
     movw %ax, %fs
     movw %ax, %gs
     movw %ax, %ss
+
+    movl $MSR_GS_BASE, %ecx
+    movl %r8d, %eax
+    movl %r9d, %edx
+    wrmsr
 
     # Far jump to reload CS with kernel code selector (0x08)
     pushq $0x08

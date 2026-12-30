@@ -1,0 +1,89 @@
+# Harland - the kernel heap's small-block fast path (mm/slab_heap.ritz)
+#
+# One 200-byte alloc and free on the calling CPU, the pair every kernel
+# `malloc` of a small object pays, against ritzlib's own bins, the hosted
+# `malloc`, as the baseline the slab path is measured against. The slabs'
+# pages come from a static buffer and are never given back, so only the
+# heap's own work is timed. Two shapes: another object of the class live, so the slab stays
+# partial, and none, so each free empties the slab when no cache holds it.
+#
+# The host has no cli/sti: the kernel's pair also pays a pushf/cli/popf,
+# which a boot measures.
+
+import ritzlib.cpu { black_box }
+import ritzlib.memory { malloc, free }
+import ritzunit.bench { Bencher, iter_state }
+
+import mm.slab { SLAB_BYTES }
+import mm.slab_heap { SlabHeap, SlabPages, SlabWindow, LockIrq }
+
+# sync/spin.ritz counts held locks by the kernel's cpu_index; the bench is
+# CPU 0 throughout.
+pub fn cpu_index() -> i32
+    0
+
+const OBJECT_BYTES: u64 = 200
+const CPU: i32 = 0
+# One CPU's sub-window: 64 slabs, a power of two.
+const SPAN: u64 = 0x800000
+
+# The window, and a slab's worth of u64s to align it with.
+var g_mem: [1064960]u64
+var g_heap: SlabHeap
+
+# The pages are always there: committing is free, and nothing returns them.
+fn commit_free(start: u64, end: u64) -> bool
+    true
+
+fn release_none(start: u64, end: u64)
+    pass
+
+fn settle_none()
+    pass
+
+struct PairState
+    held: u64                   # an object kept live in the shape that has one
+
+# The heap over the static window, with `keep_one` an object kept live.
+fn pair_state(keep_one: bool) -> PairState
+    let base: u64 = (@g_mem[0] as u64 + SLAB_BYTES - 1) / SLAB_BYTES * SLAB_BYTES
+    let w = SlabWindow { base: base, cpus: 1, span: SPAN }
+    let pages = SlabPages { commit: commit_free, release: release_none, settle: settle_none }
+    match g_heap.init(w, pages, LockIrq.LeaveAlone)
+        Ok(_) => pass
+        Err(_) => eprint("slab_heap bench: the window was refused\n")
+    var held: u64 = 0
+    if keep_one
+        held = match g_heap.alloc(CPU, OBJECT_BYTES)
+            Ok(p) => p as u64
+            Err(_) => 0
+    PairState { held: held }
+
+fn slab_pair(st: @&PairState)
+    match g_heap.alloc(CPU, OBJECT_BYTES)
+        Ok(p) =>
+            black_box(p as u64)
+            match g_heap.free(CPU, p)
+                Ok(_) => pass
+                Err(_) => eprint("slab_heap bench: a free was refused\n")
+        Err(_) => eprint("slab_heap bench: an alloc was refused\n")
+
+fn bins_pair(st: @&PairState)
+    let p: *u8 = malloc(OBJECT_BYTES)
+    black_box(p as u64)
+    free(p)
+
+[[bench]]
+fn slab_pair_200_another_live(b: @&Bencher)
+    var st: PairState = pair_state(true)
+    iter_state<PairState>(b, @&st, slab_pair)
+
+[[bench]]
+fn slab_pair_200_alone(b: @&Bencher)
+    var st: PairState = pair_state(false)
+    iter_state<PairState>(b, @&st, slab_pair)
+
+[[bench]]
+fn ritzlib_bins_pair_200(b: @&Bencher)
+    var st: PairState = PairState { held: 0 }
+    iter_state<PairState>(b, @&st, bins_pair)

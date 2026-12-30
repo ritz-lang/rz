@@ -1,0 +1,208 @@
+# The kernel heap's quarantined runs (kernel/src/mm/heap_runs.ritz): only a
+# run marked before a flush gives up its frames, at most a capped number of
+# pages at a time, carrying on where it stopped; a run whose every page is
+# taken leaves, a large one handed to `done` for its addresses; and the
+# arena refuses to commit a page any arena run still covers. A freed large
+# block's run is quarantined a capped number of pages at a time, and no
+# flush marks it until every page is.
+
+import ritzlib.option { Option }
+import mm.heap_runs { PageRuns, PageRun, RunKind, RunOps, RUNS }
+
+const PAGE: u64 = 4096
+const BASE: u64 = 0x100000
+# The fake page table: a page at BASE + i * PAGE is quarantined while
+# g_quarantined[i] holds its frame (0 for none).
+const PAGES: i64 = 64
+
+var g_quarantined: [64]u64      # PAGES
+var g_kept: i64 = 0
+var g_kept_arena: i64 = 0
+var g_done: i64 = 0
+var g_done_block: u64 = 0
+var g_done_pages: u64 = 0
+var g_quarantine_calls: i64 = 0
+
+fn page(i: i64) -> u64
+    BASE + (i as u64) * PAGE
+
+# Quarantine pages [from, to) of the fake table, frame i + 1 at page i.
+fn quarantine(from: i64, to: i64)
+    for i in from..to
+        g_quarantined[i] = (i + 1) as u64
+
+fn fake_take(at: u64) -> Option<u64>
+    let i: i64 = ((at - BASE) / PAGE) as i64
+    if not (0 <= i < PAGES) or g_quarantined[i] == 0
+        return None
+    let frame: u64 = g_quarantined[i]
+    g_quarantined[i] = 0
+    Some(frame)
+
+# A mapped page's leaf quarantined: frame i + 1 at page i.
+fn fake_quarantine(at: u64)
+    let i: i64 = ((at - BASE) / PAGE) as i64
+    g_quarantine_calls += 1
+    if 0 <= i < PAGES
+        g_quarantined[i] = (i + 1) as u64
+
+fn fake_keep(frame: u64, kind: RunKind)
+    g_kept += 1
+    match kind
+        RunKind.Arena =>
+            g_kept_arena += 1
+        RunKind.Large => pass
+
+fn fake_done(run: PageRun)
+    g_done += 1
+    g_done_block = run.block
+    g_done_pages = run.pages
+
+fn ops() -> RunOps
+    RunOps { quarantine: fake_quarantine, take: fake_take, keep: fake_keep, done: fake_done }
+
+fn reset()
+    for i in 0..PAGES
+        g_quarantined[i] = 0
+    g_kept = 0
+    g_kept_arena = 0
+    g_done = 0
+    g_done_block = 0
+    g_done_pages = 0
+    g_quarantine_calls = 0
+
+fn arena_run(from: i64, to: i64) -> PageRun
+    PageRun.of(RunKind.Arena, page(from), page(to), 0)
+
+# A freed large block of pages [from, to), its leaves still mapped.
+fn freed_block(from: i64, to: i64) -> PageRun
+    PageRun.to_quarantine(page(from), page(to), (to - from) as u64)
+
+[[test]]
+fn test_only_a_run_marked_before_the_flush_gives_up_frames() -> i32
+    reset()
+    var runs: PageRuns
+    runs.clear()
+    quarantine(0, 4)
+    assert runs.push(arena_run(0, 4)), "room for a run"
+    assert runs.take_frames(100, ops()) == 0, "unflushed: nothing taken"
+    assert g_kept == 0, "no frame kept"
+    assert runs.mark_flushed() == 1, "one run marked"
+    quarantine(4, 6)
+    assert runs.push(arena_run(4, 6)), "a run queued after the mark"
+    assert runs.take_frames(100, ops()) == 4, "the marked run's four pages"
+    assert g_kept == 4 and g_kept_arena == 4, "its frames kept, as arena frames"
+    assert runs.count == 1, "the marked run left; the later one waits"
+    assert g_quarantined[4] != 0, "the later run's frames untouched"
+    0
+
+[[test]]
+fn test_a_capped_take_carries_on_where_it_stopped() -> i32
+    reset()
+    var runs: PageRuns
+    runs.clear()
+    quarantine(0, 10)
+    assert runs.push(arena_run(0, 10)), "room"
+    runs.mark_flushed()
+    assert runs.take_frames(4, ops()) == 4, "stops at the cap"
+    assert runs.count == 1, "the run stays, part done"
+    assert runs.overlaps_arena(page(4), page(5)), "its rest still refuses a commit"
+    assert not runs.overlaps_arena(page(0), page(4)), "its settled pages commit again"
+    assert runs.take_frames(4, ops()) == 4, "four more"
+    assert runs.take_frames(4, ops()) == 2, "the last two"
+    assert runs.count == 0, "then it leaves"
+    assert g_kept == 10, "every frame once"
+    0
+
+[[test]]
+fn test_a_large_run_is_done_only_when_every_page_is_taken() -> i32
+    reset()
+    var runs: PageRuns
+    runs.clear()
+    # Six pages mapped of a block of eight: its eight pages of addresses go
+    # back only with its last frame.
+    quarantine(8, 14)
+    assert runs.push(PageRun.of(RunKind.Large, page(8), page(14), 8)), "room"
+    runs.mark_flushed()
+    assert runs.take_frames(5, ops()) == 5, "five of six"
+    assert g_done == 0, "not done with a page left"
+    assert runs.take_frames(5, ops()) == 1, "the last"
+    assert g_done == 1, "done once"
+    assert g_done_block == page(8), "from its first page"
+    assert g_done_pages == 8, "all its addresses"
+    assert g_kept_arena == 0, "large frames are not arena frames"
+    0
+
+[[test]]
+fn test_overlaps_arena_sees_only_arena_runs() -> i32
+    reset()
+    var runs: PageRuns
+    runs.clear()
+    assert runs.push(arena_run(2, 4)), "an arena run"
+    assert runs.push(PageRun.of(RunKind.Large, page(10), page(12), 2)), "a large run"
+    assert runs.overlaps_arena(page(3), page(5)), "overlaps the arena run's end"
+    assert runs.overlaps_arena(page(0), page(3)), "and its start"
+    assert not runs.overlaps_arena(page(4), page(10)), "touching is not overlapping"
+    assert not runs.overlaps_arena(page(10), page(12)), "the large run's pages are not the arena's"
+    0
+
+[[test]]
+fn test_a_full_set_refuses_a_run_and_a_leaving_run_makes_room() -> i32
+    reset()
+    var runs: PageRuns
+    runs.clear()
+    for i in 0..RUNS
+        assert runs.push(arena_run(0, 1)), "room up to RUNS"
+    assert runs.is_full(), "full"
+    assert not runs.push(arena_run(0, 1)), "one past it is refused"
+    assert runs.count == RUNS, "and changes nothing"
+    quarantine(0, 1)
+    runs.mark_flushed()
+    runs.take_frames(1, ops())
+    assert not runs.is_full(), "a run that left makes room"
+    0
+
+[[test]]
+fn test_mark_flushed_counts_only_the_runs_it_newly_marks() -> i32
+    reset()
+    var runs: PageRuns
+    runs.clear()
+    assert runs.push(arena_run(0, 2)), "a run"
+    assert runs.mark_flushed() == 1, "marked now"
+    assert runs.mark_flushed() == 0, "marked already: no second flush for it"
+    assert runs.push(arena_run(2, 4)), "a second run"
+    assert runs.mark_flushed() == 1, "only the new one"
+    0
+
+[[test]]
+fn test_a_run_not_fully_quarantined_is_never_marked() -> i32
+    reset()
+    var runs: PageRuns
+    runs.clear()
+    assert runs.push(freed_block(0, 10)), "a freed block's run"
+    assert runs.mark_flushed() == 0, "nothing quarantined: no mark"
+    assert runs.quarantine_next(4, ops()) == 4, "four leaves"
+    assert runs.mark_flushed() == 0, "part quarantined: still no mark"
+    assert runs.take_frames(100, ops()) == 0, "so no frame is taken"
+    assert g_kept == 0, "none kept while leaves are still present"
+    assert runs.quarantine_next(100, ops()) == 6, "the other six"
+    assert runs.mark_flushed() == 1, "whole: marked for the next flush"
+    assert runs.take_frames(100, ops()) == 10, "every frame"
+    assert g_done == 1, "and done once, its addresses with it"
+    0
+
+[[test]]
+fn test_quarantine_next_carries_on_under_its_cap_and_skips_quarantined_runs() -> i32
+    reset()
+    var runs: PageRuns
+    runs.clear()
+    quarantine(20, 22)
+    assert runs.push(arena_run(20, 22)), "an arena run, quarantined at the trim"
+    assert runs.push(freed_block(0, 3)), "a block of three"
+    assert runs.push(freed_block(10, 15)), "a block of five"
+    assert runs.quarantine_next(4, ops()) == 4, "stops at the cap, across runs"
+    assert runs.quarantine_next(4, ops()) == 4, "carries on where it stopped"
+    assert runs.quarantine_next(4, ops()) == 0, "nothing left"
+    assert g_quarantine_calls == 8, "each leaf once, the arena run's none"
+    assert runs.mark_flushed() == 3, "all three marked"
+    0

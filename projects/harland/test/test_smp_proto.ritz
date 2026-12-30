@@ -117,10 +117,10 @@ const BLOCKED: i64 = 2
 const SEEN: i64 = 0         # the seq the sleeper last saw (ShmWait's `seen`)
 
 # ---------------------------------------------------------------------------
-# A state is 123 bytes: memory, then each CPU's pc, flags, registers and
+# A state is 130 bytes: memory, then each CPU's pc, flags, registers and
 # store buffer, then the "a check failed" flag, then the moves case's words,
-# then the wait-rule case's, the chase case's, the revoke cases' and the
-# count cases'.
+# then the wait-rule case's, the chase case's, the revoke cases', the count
+# cases' and the drain sequence's.
 # Every value fits a byte.
 
 const NCPU: i64 = 3
@@ -178,10 +178,21 @@ const RETIRED: i64 = 121
 # The reuse case's word: the object in the counted slot, 1 until the slot
 # is reused for object 2.
 const SLOT_OBJ: i64 = 122
-const SW: i64 = 123
+# The drain sequence's words (mm/heap_return.ritz ReturnSeq): the last drain
+# begun, whether drain 1 and drain 2 emptied the queue, the one request's
+# claim, the AP's queued pages, the request posted to the BSP, and the AP's
+# end. HEAP_REQ and SEQ_DONE are next to each other: the BSP waits on both.
+const STARTED: i64 = 123
+const EMPTIED1: i64 = 124
+const EMPTIED2: i64 = 125
+const ASKED: i64 = 126
+const QUEUED: i64 = 127
+const HEAP_REQ: i64 = 128
+const SEQ_DONE: i64 = 129
+const SW: i64 = 130
 
 struct St
-    w: [123]u8
+    w: [130]u8
 
 const NOREG: i64 = -1
 
@@ -262,6 +273,11 @@ enum Mut
     CountAfterWrite         # an owner counts a copy's handle after writing it
     CountUndone             # an owner counts first, then undoes the count when the check refuses
     NoEndSettle             # the last drop ends the object and its slot is reused with windows open
+    NoDrainGiveUp           # a drain wait keeps a request above Flush and waits on
+    DrainGiveUpOnArrival    # a drain wait gives up on a request that arrives, not on one already kept
+    GaveUpDropsKept         # a drain wait that gave up drops what it kept, never answering it
+    TicketAfterAsk          # a drain waiter takes its ticket after its claim on the request
+    AskedClearedLate        # a drain numbers itself before it lets the next request be asked
 
 enum Verdict
     Holds
@@ -298,6 +314,7 @@ var g_hooked: i64           # mask of the entries whose hook must run exactly on
 var g_copy_src: i64         # the entry a copy is made from
 var g_count: bool           # copies and drops count the buffer's handles (the count cases)
 var g_reuse: bool           # the last drop's CPU reuses the slot (the reuse case)
+var g_seq: bool             # the end is every CPU done and the queued pages returned
 
 fn at(base: i64) -> Addr
     Addr { base: base, ix: NOREG }
@@ -644,6 +661,161 @@ fn waiter_prog(m: Mut, asks: [Ask])
             patch(none, here())
     o_await_any("wait.pause", at(WMB + me * MB_W), MB_W)
     o_jmp("wait.pause", top)
+
+# A drain wait (sync/mbox.ritz mbox_wait_drain): an AP whose kalloc failed
+# asks the BSP for a drain, which only the BSP's safe point runs, so the ask
+# is kept like a CALL. The wait runs inside kalloc and serves flushes only.
+# It gives up, and kalloc takes its out-of-memory path, when it holds or
+# meets any request above Flush: the sender may be waiting on this CPU, and
+# then never reaches the safe point. A drain answered after the give-up is a
+# sequence moving on, which nobody needs to take (drain.late).
+const KIND_DRAIN: i64 = KIND_CALL
+
+# The scratch register a drain wait's outcome goes in: 1 drained, 2 gave up.
+const DRAIN_REG: i64 = 1
+
+# CPU `me` (the one being written) flush-waits on CPU `flush_first` (-1:
+# none), as a kfree's trim would, then drain-waits on CPU 0, `waits` times
+# (a kalloc tried again after its first wait gave up asks no second
+# request: one is asked already); then sits in its safe point. Scratch r0;
+# the flush wait's answers r1; kept requests r2, r3.
+fn drain_waiter_prog(m: Mut, flush_first: i64, waits: i64)
+    let me: i64 = g_cur
+    if flush_first >= 0
+        o_xadd("wait.post", 0, req(flush_first, me), imm(KIND_FLUSH))
+        let flush_top: i64 = here()
+        o_xchg("wait.answer", 0, answer(me, flush_first), imm(0))
+        let answered: i64 = o_bne("wait.answer", 0, imm(0), 0)
+        for from in 0..NCPU
+            if from != me
+                o_xchg("wait.serve", 0, req(me, from), imm(0))
+                let none: i64 = o_beq("wait.serve", 0, imm(0), 0)
+                serve_prog(m, me, from, KIND_FLUSH)
+                patch(none, here())
+        o_await_any("wait.pause", at(WMB + me * MB_W), MB_W)
+        o_jmp("wait.pause", flush_top)
+        patch(answered, here())
+    o_xadd("drain.ask", 0, req(0, me), imm(KIND_DRAIN))
+    var to_end: [4]i64 = [-1, -1, -1, -1]
+    for w in 0..waits
+        let last: bool = w == waits - 1
+        let ended: [2]i64 = drain_wait_prog(m, me)
+        if last
+            to_end[2 * w + 1] = ended[1]
+        else
+            patch(ended[1], here())
+        to_end[2 * w] = ended[0]
+    let gave_up: i64 = here()
+    for pc in to_end
+        if pc >= 0
+            patch(pc, gave_up)
+    o_xchg("drain.end", 0, at(FIN0 + me), imm(1))
+    var dropped: i64 = -1
+    if m == Mut.GaveUpDropsKept
+        dropped = o_jmp("drain.drop", 0)
+    for from in 0..NCPU
+        if from != me
+            let r: i64 = kept_reg(me, from)
+            let none: i64 = o_beq("wait.kept", r, imm(0), 0)
+            o_addi("wait.kept", r, -1)
+            answer_prog(m, me, from)
+            patch(none, here())
+    let safe: i64 = o_xchg("drain.late", 0, answer(me, 0), imm(0))
+    if dropped >= 0
+        patch(dropped, safe)
+    for from in 0..NCPU
+        if from != me
+            o_xchg("safe.serve", 0, req(me, from), imm(0))
+            let none: i64 = o_beq("safe.serve", 0, imm(0), 0)
+            answer_prog(m, me, from)
+            patch(none, here())
+    o_await_any("safe.pause", at(WMB + me * MB_W), MB_W)
+    o_jmp("safe.pause", safe)
+
+# One drain wait of CPU `me`: the pcs of its two exits to patch, drained
+# first, then gave up.
+fn drain_wait_prog(m: Mut, me: i64) -> [2]i64
+    var gave_up: [6]i64 = [-1, -1, -1, -1, -1, -1]
+    var n: i64 = 0
+    if m != Mut.NoDrainGiveUp and m != Mut.DrainGiveUpOnArrival
+        for from in 0..NCPU
+            if from != me
+                gave_up[n] = o_bne("drain.held", kept_reg(me, from), imm(0), 0)
+                n += 1
+    let top: i64 = here()
+    o_xchg("drain.answer", 0, answer(me, 0), imm(0))
+    let drained: i64 = o_bne("drain.answer", 0, imm(0), 0)
+    for from in 0..NCPU
+        if from != me
+            o_xchg("drain.serve", 0, req(me, from), imm(0))
+            let none: i64 = o_beq("drain.serve", 0, imm(0), 0)
+            let flush: i64 = o_beq("drain.serve", 0, imm(KIND_FLUSH), 0)
+            o_addi("drain.keep", kept_reg(me, from), 1)
+            if m != Mut.NoDrainGiveUp
+                gave_up[n] = o_jmp("drain.give_up", 0)
+                n += 1
+            let kept: i64 = o_jmp("drain.keep", 0)
+            patch(flush, here())
+            answer_prog(m, me, from)
+            patch(none, here())
+            patch(kept, here())
+    o_await_any("drain.pause", at(WMB + me * MB_W), MB_W)
+    o_jmp("drain.pause", top)
+    patch(drained, here())
+    o_addi("drain.done", DRAIN_REG, 1)
+    let out: i64 = o_jmp("drain.done", 0)
+    for pc in gave_up
+        if pc >= 0
+            patch(pc, here())
+    o_addi("drain.give_up", DRAIN_REG, 2)
+    let quit: i64 = o_jmp("drain.give_up", 0)
+    [out, quit]
+
+# The drain sequence (mm/heap_return.ritz): an AP queues pages, takes its
+# ticket (the last drain begun), claims the one request and posts it if the
+# claim is its, then waits for a drain numbered past its ticket to empty the
+# queue. Scratch r0; the claim r2; the ticket r3.
+fn seq_waiter_prog(m: Mut)
+    o_xchg("seq.queue", 0, at(QUEUED), imm(1))
+    if m == Mut.TicketAfterAsk
+        o_cas("seq.ask", 2, at(ASKED), imm(0), imm(1))
+        o_load("seq.ticket", 3, at(STARTED))
+    else
+        o_load("seq.ticket", 3, at(STARTED))
+        o_cas("seq.ask", 2, at(ASKED), imm(0), imm(1))
+    let claimed_before: i64 = o_beq("seq.ask", 2, imm(0), 0)
+    o_xchg("seq.post", 0, at(HEAP_REQ), imm(1))
+    patch(claimed_before, here())
+    let later: i64 = o_bne("seq.wait", 3, imm(0), 0)
+    o_await_any("seq.wait", at(EMPTIED1), 2)
+    let covered: i64 = o_jmp("seq.wait", 0)
+    patch(later, here())
+    o_await_any("seq.wait", at(EMPTIED2), 1)
+    patch(covered, here())
+    o_xchg("seq.done", 0, at(SEQ_DONE), imm(1))
+
+# The BSP's safe point runs each posted request: begin (clear the claim,
+# then number the drain), return the queue (no cap: it empties), end. It
+# stops once the AP is done and no request is left. Scratch r0; the drain's
+# number less one r1.
+fn seq_drain_prog(m: Mut)
+    let top: i64 = o_await_any("drain.idle", at(HEAP_REQ), 2)
+    o_xchg("drain.take", 0, at(HEAP_REQ), imm(0))
+    let idle: i64 = o_beq("drain.take", 0, imm(0), 0)
+    if m == Mut.AskedClearedLate
+        o_xadd("drain.begin", 1, at(STARTED), imm(1))
+        o_xchg("drain.begin", 0, at(ASKED), imm(0))
+    else
+        o_xchg("drain.begin", 0, at(ASKED), imm(0))
+        o_xadd("drain.begin", 1, at(STARTED), imm(1))
+    o_xchg("drain.return", 0, at(QUEUED), imm(0))
+    let second: i64 = o_bne("drain.end", 1, imm(0), 0)
+    o_xchg("drain.end", 0, at(EMPTIED1), imm(1))
+    o_jmp("drain.end", top)
+    patch(second, here())
+    o_xchg("drain.end", 0, at(EMPTIED2), imm(1))
+    o_jmp("drain.end", top)
+    patch(idle, here())
 
 # An edit chasing its process across moves (sync/mbox.ritz EditChase,
 # mbox_settle_chases). The reply: served, or MOVED (the process left first).
@@ -1269,6 +1441,8 @@ fn final_ok(s: *St) -> Verdict
         return reuse_final_ok(s)
     if g_count
         return count_final_ok(s)
+    if g_seq
+        return seq_final_ok(s)
     var c: i64 = 0
     while c < NCPU
         if not done(s, c)
@@ -1292,6 +1466,15 @@ fn wait_rule_final_ok(s: *St) -> Verdict
             return Verdict.Lost
     if get(s, LOCK) != 0
         return Verdict.Stuck
+    Verdict.Holds
+
+# The drain sequence's end: every CPU stopped, the waiter's pages returned.
+fn seq_final_ok(s: *St) -> Verdict
+    for c in 0..NCPU
+        if not done(s, c)
+            return Verdict.Stuck
+    if get(s, QUEUED) != 0
+        return Verdict.Lost
     Verdict.Holds
 
 # The revoke cases' end: every CPU stopped, no entry left (a live copy
@@ -1403,6 +1586,7 @@ fn machine_reset()
     g_copy_src = 0
     g_count = false
     g_reuse = false
+    g_seq = false
 
 fn on_cpu(c: i64)
     g_cur = c
@@ -1585,6 +1769,51 @@ fn case_levels(m: Mut, mix: Mix) -> Run
             waiter_prog(m, [Ask { cpu: 1, kind: KIND_CALL }])
             on_cpu(1)
             waiter_prog(m, [Ask { cpu: 0, kind: KIND_CALL }])
+    check()
+
+# What the BSP does while CPU 1 drain-waits on it.
+enum Bsp
+    Free            # serves requests at its safe point: the drain runs
+    EditWait        # waits on CPU 1 for an edit (UNMAP, CAP_INSERT, CAP_REVOKE)
+    CallWait        # waits on CPU 1 for a CALL
+    EditKeptBefore  # waits on CPU 1 for an edit, which CPU 1's flush wait on CPU 2 may keep first
+    EditWaitRetry   # waits on CPU 1 for an edit while CPU 1's kalloc drain-waits twice
+
+fn case_drain(m: Mut, bsp: Bsp) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, RUNNING)
+    g_wait_rule = true
+    on_cpu(0)
+    match bsp
+        Bsp.Free => waiter_prog(m, [])
+        Bsp.EditWait => waiter_prog(m, [Ask { cpu: 1, kind: KIND_OWNER }])
+        Bsp.CallWait => waiter_prog(m, [Ask { cpu: 1, kind: KIND_CALL }])
+        Bsp.EditKeptBefore => waiter_prog(m, [Ask { cpu: 1, kind: KIND_OWNER }])
+        Bsp.EditWaitRetry => waiter_prog(m, [Ask { cpu: 1, kind: KIND_OWNER }])
+    on_cpu(1)
+    match bsp
+        Bsp.EditKeptBefore =>
+            drain_waiter_prog(m, 2, 1)
+            on_cpu(2)
+            waiter_prog(m, [])
+        Bsp.EditWaitRetry => drain_waiter_prog(m, -1, 2)
+        _ => drain_waiter_prog(m, -1, 1)
+    check()
+
+# The drain sequence's ticket: an AP queues pages while a request is
+# already posted (`pending`) or not, and waits for the drain that covers
+# them; the BSP runs every request posted.
+fn case_seq(m: Mut, pending: bool) -> Run
+    machine_reset()
+    put(@g_init, PSTATE, RUNNING)
+    if pending
+        put(@g_init, ASKED, 1)
+        put(@g_init, HEAP_REQ, 1)
+    g_seq = true
+    on_cpu(0)
+    seq_drain_prog(m)
+    on_cpu(1)
+    seq_waiter_prog(m)
     check()
 
 # An edit whose process CPUs 1 and 2 move between them without end: the
@@ -1834,6 +2063,53 @@ fn test_count_a_copy_made_while_its_source_drops_is_kept_counted_or_refused() ->
 [[test]]
 fn test_count_a_copy_never_raises_the_count_of_an_object_that_reused_the_slot() -> i32
     assert holds(case_reuse(Mut.Clean))
+    0
+
+[[test]]
+fn test_drain_wait_finishes_against_any_bsp_wait() -> i32
+    assert holds(case_drain(Mut.Clean, Bsp.Free)), "the BSP free: the drain runs"
+    assert holds(case_drain(Mut.Clean, Bsp.EditWait)), "the BSP in an edit wait on it"
+    assert holds(case_drain(Mut.Clean, Bsp.CallWait)), "the BSP in its CALL wait on it"
+    assert holds(case_drain(Mut.Clean, Bsp.EditKeptBefore)), "the BSP's edit kept before the drain wait"
+    assert holds(case_drain(Mut.Clean, Bsp.EditWaitRetry)), "kalloc's second drain wait"
+    0
+
+[[test]]
+fn test_mut_drain_wait_without_give_up_deadlocks() -> i32
+    assert red(case_drain(Mut.NoDrainGiveUp, Bsp.EditWait), Verdict.Stuck), "an edit wait"
+    assert red(case_drain(Mut.NoDrainGiveUp, Bsp.CallWait), Verdict.Stuck), "a CALL wait"
+    assert holds(case_drain(Mut.NoDrainGiveUp, Bsp.Free)), "only a BSP waiting on it deadlocks"
+    0
+
+[[test]]
+fn test_mut_drain_wait_blind_to_a_kept_edit_deadlocks() -> i32
+    assert red(case_drain(Mut.DrainGiveUpOnArrival, Bsp.EditKeptBefore), Verdict.Stuck)
+    assert holds(case_drain(Mut.DrainGiveUpOnArrival, Bsp.EditWait)), "an edit arriving is still caught"
+    let retry: Run = case_drain(Mut.DrainGiveUpOnArrival, Bsp.EditWaitRetry)
+    assert red(retry, Verdict.Stuck), "the second wait"
+    0
+
+[[test]]
+fn test_mut_drain_wait_dropping_what_it_kept_deadlocks() -> i32
+    let dropped: Run = case_drain(Mut.GaveUpDropsKept, Bsp.EditWait)
+    assert red(dropped, Verdict.Stuck), "the BSP's edit unanswered"
+    assert holds(case_drain(Mut.GaveUpDropsKept, Bsp.Free)), "nothing kept, nothing lost"
+    0
+
+[[test]]
+fn test_drain_sequence_covers_every_waiters_pages() -> i32
+    assert holds(case_seq(Mut.Clean, true)), "a request already posted"
+    assert holds(case_seq(Mut.Clean, false)), "the waiter posts it"
+    0
+
+[[test]]
+fn test_mut_drain_ticket_after_the_claim_strands_the_waiter() -> i32
+    assert red(case_seq(Mut.TicketAfterAsk, true), Verdict.Stuck)
+    0
+
+[[test]]
+fn test_mut_drain_numbered_before_the_claim_clears_strands_the_waiter() -> i32
+    assert red(case_seq(Mut.AskedClearedLate, true), Verdict.Stuck)
     0
 
 [[test]]

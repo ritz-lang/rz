@@ -352,3 +352,25 @@ def test_apic_x2apic_mode():
     # Every AP switches its own LAPIC to x2APIC before it reads its ID.
     entry = _body(code, "ap_entry")
     assert entry.index("x2apic_enable_local()") < entry.index("lapic_id()"), entry
+
+
+def test_the_bsp_is_cpu_0_and_the_heap_drain_is_wired_before_any_ap_starts():
+    """What init_smp settles before an AP can run. BSP_CPU is 0, so the BSP
+    is renumbered to index 0 as soon as its APIC ID is read, before the I/O
+    APIC routes to it or an AP's boot is opened (test/test_cpu_map.ritz).
+    An AP's kalloc reaches the BSP's heap drain only through the hooks
+    sync/heap_wait.ritz registers: registered late, or never, an AP's kalloc
+    fails once freed pages wait for a drain, with nothing logged
+    (test/test_mbox.ritz, test_smp_proto.ritz case_drain and case_seq)."""
+    select = _body(_code(APIC), "apic_select_mode")
+    recorded = select.index("bsp_apic_id = lapic_id()")
+    renumbered = select.index("cpu_map_put_bsp_first(bsp_apic_id)")
+    assert recorded < renumbered < select.index("irq_ext_dest_detect()"), select
+    smp = _body(_code(KERNEL_SRC / "main.ritz"), "init_smp")
+    assert "cpu_gs_init(BSP_CPU)" in smp, "the BSP takes an index other than BSP_CPU"
+    assert "cpu_index_of_apic_id" not in smp, "the BSP is looked up by MADT position"
+    assert "heap_wait_install()" in smp, "the heap's drain hooks are never registered"
+    assert smp.index("mbox_init()") < smp.index("heap_wait_install()") < smp.index("ap_boot_all()"), smp
+    install = _body(_code(KERNEL_SRC / "sync" / "heap_wait.ritz"), "heap_wait_install")
+    assert "mbox_set_heap_return(heap_return_serve)" in install, "the BSP never runs a HEAP_RETURN"
+    assert re.search(r"heap_set_return_hooks\(\s*post_heap_return\s*,\s*wait_heap_return\s*\)", install), install

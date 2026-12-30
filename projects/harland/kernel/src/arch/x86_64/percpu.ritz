@@ -77,11 +77,11 @@ pub const SYSCALL_STACK_SENTINEL: u64 = 0x5359534B53544B21   # "SYSKSTK!"
 # Stack block base by CPU index (0 = not allocated). Literal length: MAX_CPUS.
 var cpu_stack_bases: [64]u64
 
-# The BSP's GS base points at its area (cpu_bringup has run on it). Before
+# The BSP's GS base points at its area (cpu_gs_init has run on it). Before
 # that GS is 0 and %gs:PC_CPU_INDEX would read linear address 8, so
-# cpu_index answers 0: only the BSP runs then. An AP calls nothing that asks
-# (the PMM, the process table) before its own cpu_bringup (apic.ritz
-# ap_entry), and the BSP's comes first.
+# cpu_index answers 0: only the BSP runs then. The flag is one for the
+# machine, so an AP sets its own GS base (cpu_gs_init, first in apic.ritz
+# ap_entry) before anything that takes a lock or asks cpu_index.
 var g_gs_ready: bool = false
 
 # The base of CPU `cpu_idx`'s stack block, or 0 if it has none.
@@ -157,6 +157,31 @@ pub fn cpu_stack_alloc(cpu_idx: i32) -> u64
 pub fn cpu_boot_stack_top(cpu_idx: i32) -> u64
     return cpu_stack_base(cpu_idx) + CPU_STACK_STRIDE
 
+# Point this CPU's GS at CPU `cpu_idx`'s per-CPU area, so cpu_index answers
+# `cpu_idx` from here on; the kernel-side convention has KERNEL_GS_BASE
+# (the user's GS) clear. Stops the kernel if cpu_index then answers
+# anything else: every lock and the heap trust it. Once on each CPU, before
+# its cpu_bringup: it zeroes the area.
+pub fn cpu_gs_init(cpu_idx: i32)
+    let area: u64 = percpu_area_init(cpu_idx as u64)
+    wrmsr(GS_BASE_MSR, area)
+    wrmsr(KERNEL_GS_BASE_MSR, 0)
+    g_gs_ready = true
+    require_index(cpu_idx)
+
+# Stop the kernel unless cpu_index answers `cpu_idx` on this CPU: every lock
+# and the heap trust it, and a CPU that answers another's index runs that
+# CPU's code paths (the SMP self-test resumes the BSP's context on it).
+fn require_index(cpu_idx: i32)
+    let answered: i32 = cpu_index()
+    if answered != cpu_idx
+        klog("[percpu] cpu_index answers ")
+        klog_dec(answered as i64)
+        klog(" on CPU ")
+        klog_dec(cpu_idx as i64)
+        klog("\n")
+        unreachable("cpu_index does not name the CPU its GS was set for")
+
 # Bring CPU `cpu_idx` up: its own TSS (rsp0 + IST stacks), IDT, per-CPU area
 # in GS, SYSCALL MSRs and per-CPU kernel stack. Called on the BSP once the VMM
 # and PMM are up, and by every AP in ap_entry before it can enter ring 3.
@@ -177,14 +202,9 @@ pub fn cpu_bringup(cpu_idx: i32) -> i32
                                    cpu_stack_top(cpu_idx, CPU_IST5))
     if result != 0
         return result
+    # The GDT load reloads %gs; isr_stubs.s gdt_flush keeps the GS base.
+    require_index(cpu_idx)
     idt_load_current()
-
-    # GS on this CPU's area; the kernel-side convention has KERNEL_GS_BASE
-    # (the user's GS) clear.
-    let area: u64 = percpu_area_init(cpu_idx as u64)
-    wrmsr(GS_BASE_MSR, area)
-    wrmsr(KERNEL_GS_BASE_MSR, 0)
-    g_gs_ready = true
 
     # EFER/STAR/LSTAR/SFMASK are per-CPU, and so is IA32_PAT: every CPU
     # maps the framebuffer write-combining.

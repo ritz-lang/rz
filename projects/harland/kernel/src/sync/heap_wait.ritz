@@ -1,0 +1,43 @@
+# heap_wait: the heap's drain request and drain wait across CPUs
+# (SMP_USER.md §2 "The drain wait"). mm/heap.ritz sits below the SMP layer
+# and takes both as hooks; this module gives it the mailbox's.
+
+import io { interrupts_enabled }
+import arch.x86_64.tsc { deadline_after_us }
+import cap.insert_window { insert_window_open }
+import sync.mbox {
+    MBOX_HEAP_RETURN, DrainWaitEnd, mbox_msg, mbox_post, mbox_set_heap_return, mbox_wait_drain,
+    mbox_can_wait
+}
+import mm.heap { heap_set_return_hooks, heap_return_serve, heap_return_covers, heap_drain_until }
+
+extern fn cpu_index() -> i32
+
+const BSP_CPU: i32 = 0
+# How long an AP's kalloc waits for the BSP's drain before it fails.
+const DRAIN_WAIT_US: u64 = 100_000
+
+# Register the request's handler and the heap's two hooks. Once, on the BSP,
+# after mbox_init and before any AP starts.
+pub fn heap_wait_install()
+    mbox_set_heap_return(heap_return_serve)
+    heap_set_return_hooks(post_heap_return, wait_heap_return)
+
+# An AP posts the one drain request to the BSP.
+fn post_heap_return()
+    mbox_post(BSP_CPU, mbox_msg(MBOX_HEAP_RETURN))
+
+# kalloc's wait for a drain that covers `ticket`: true once one has, false,
+# its out-of-memory path, where no wait may run or once the wait gives up.
+# Refused with interrupts off, which may be an interrupt handler that came
+# in the middle of a wait on this CPU and would take that wait's reply, and
+# inside an insert window, which never waits. The BSP drains in place.
+fn wait_heap_return(ticket: u64) -> bool
+    let me: i32 = cpu_index()
+    if not interrupts_enabled() or insert_window_open(me) or not mbox_can_wait()
+        return false
+    if me == BSP_CPU
+        return heap_drain_until(ticket)
+    match mbox_wait_drain(ticket, heap_return_covers, deadline_after_us(DRAIN_WAIT_US))
+        DrainWaitEnd.Covered => true
+        _ => false

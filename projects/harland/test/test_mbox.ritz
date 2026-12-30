@@ -16,7 +16,9 @@ import sync.mbox { MBOX_CREDIT, mbox_owed }
 import sync.mbox { MBOX_NET_PUBLISH, MBOX_OBJECT, MBOX_OBJECT_DONE, MBOX_MOVED }
 import sync.mbox { EditChase, mbox_settle_chases }
 import sync.mbox { MBOX_CAP_REVOKE, MBOX_CAP_REVOKE_DONE, mbox_wait_turn }
-import sync.spin { SpinLock, spin_new, spin_lock, spin_set_irqsave }
+import sync.mbox { MBOX_HEAP_RETURN, DrainWaitEnd, mbox_set_heap_return }
+import sync.mbox { mbox_wait_drain, mbox_can_wait }
+import sync.spin { SpinLock, SpinGuard, spin_new, spin_lock, spin_unlock, spin_set_irqsave }
 import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_is_idle, cpu_kick, cpu_kick_if_idle }
 
 # The kernel hooks sync/mbox.ritz and sync/idle.ritz declare `extern`.
@@ -53,6 +55,8 @@ var g_tlb_answer: u64 = 0
 
 # Set, the hook waits for another CPU, as no handler may.
 var g_tlb_waits: bool = false
+# The TLB hook drain-waits, as a kalloc inside a handler would.
+var g_tlb_drain_waits: bool = false
 
 # Set, the hook ends CPU 1's chase of process 6, as that sender's drop does
 # once it has its reply.
@@ -69,6 +73,8 @@ fn chase_and_drop(cpu: i32, pid: u64)
 pub fn tlb_serve(kind: u32, pml4: u64, vaddr: u64, pages: u64, mode: u64) -> u64
     if g_tlb_waits
         let _ = mbox_wait(MBOX_PONG, None)
+    if g_tlb_drain_waits
+        g_nested = Some(mbox_wait_drain(1, covers, g_clock + 5))
     if g_tlb_ends_chase
         chase_and_drop(1, 6)
     g_tlb_calls = g_tlb_calls + 1
@@ -150,6 +156,29 @@ pub fn deadline_passed(deadline: u64) -> bool
     g_clock = g_clock + 1
     g_clock > deadline
 
+# mm/heap.ritz's drain request handler, registered as the boot registers it.
+var g_heap_returns: i32 = 0
+var g_heap_return_cpu: i32 = -1
+
+fn count_heap_return()
+    g_heap_returns = g_heap_returns + 1
+    g_heap_return_cpu = g_me
+
+# mm/heap_return.ritz's covers: true once it has been asked more than
+# g_covered_after times (never while that is negative). With g_cover_nests,
+# its first look drain-waits again, as an interrupt's kalloc inside the wait
+# would, and keeps what that wait ended with in g_nested.
+var g_cover_looks: i64 = 0
+var g_covered_after: i64 = -1
+var g_cover_nests: bool = false
+var g_nested: Option<DrainWaitEnd> = None
+
+fn covers(ticket: u64) -> bool
+    g_cover_looks = g_cover_looks + 1
+    if g_cover_nests and g_nested.is_none()
+        g_nested = Some(mbox_wait_drain(ticket, covers, g_clock + 5))
+    0 <= g_covered_after < g_cover_looks
+
 # What the kernel takes from the heap: the rings (64 CPUs, 512 slots, 64
 # bytes) and a kept edit for every pair of CPUs.
 var g_mbox_mem: [2359296]u8
@@ -170,6 +199,14 @@ fn fresh()
     g_tlb_args = [0, 0, 0, 0]
     g_tlb_answer = 0
     g_tlb_waits = false
+    g_tlb_drain_waits = false
+    g_heap_returns = 0
+    g_heap_return_cpu = -1
+    g_cover_looks = 0
+    g_covered_after = -1
+    g_cover_nests = false
+    g_nested = None
+    mbox_set_heap_return(count_heap_return)
     g_tlb_ends_chase = false
     g_moved_pid = 0
     g_net_publish_calls = 0
@@ -1065,3 +1102,168 @@ fn test_moves_from_one_cpu_share_one_wake() -> i32
     g_me = 0
     assert take(0).kind == MBOX_RETURN, "a fresh wake after the take"
     0
+
+# An AP's drain request is a safe point's work: a wait keeps it, and the
+# drain runs it through the handler the heap registered, on the BSP.
+[[test]]
+fn test_heap_return_is_kept_by_a_wait_and_run_by_the_drain()
+    fresh()
+    g_me = 1
+    mbox_post(0, mbox_msg(MBOX_HEAP_RETURN))
+    g_me = 0
+    mbox_wait_turn()
+    assert g_heap_returns == 0, "no drain inside a wait"
+    assert mbox_owed(0, 1) == 0, "its credit refunded at the take"
+    assert mbox_has_work(0), "kept for the safe point"
+    mbox_drain()
+    assert g_heap_returns == 1 and g_heap_return_cpu == 0, "the drain runs it on the BSP"
+    assert not mbox_has_work(0), "and lets it go"
+
+[[test]]
+fn test_drain_runs_a_heap_return_it_takes()
+    fresh()
+    g_me = 2
+    mbox_post(0, mbox_msg(MBOX_HEAP_RETURN))
+    g_me = 0
+    mbox_drain()
+    assert g_heap_returns == 1, "run once"
+    assert mbox_stray_count(0) == 0, "not a stray"
+
+fn second_heap_return_kept() -> i32
+    fresh()
+    klog_console(print_log)
+    g_me = 1
+    mbox_post(0, mbox_msg(MBOX_HEAP_RETURN))
+    g_me = 2
+    mbox_post(0, mbox_msg(MBOX_HEAP_RETURN))
+    g_me = 0
+    mbox_wait_turn()
+    mbox_wait_turn()
+    0
+
+[[test]]
+fn test_wait_stops_on_a_second_kept_heap_return()
+    stops_saying(second_heap_return_kept, "[mbox] a second heap return to keep: from cpu 2")
+
+[[test]]
+fn test_drain_wait_already_covered_takes_nothing()
+    fresh()
+    g_covered_after = 0
+    g_me = 2
+    mbox_post(1, mbox_msg(MBOX_KERNEL_INVLPG))
+    g_me = 1
+    assert mbox_wait_drain(4, covers, g_clock + 50) == DrainWaitEnd.Covered, "covered"
+    assert g_tlb_calls == 0, "nothing served"
+    assert mbox_has_work(1), "the flush left for the next turn"
+
+[[test]]
+fn test_drain_wait_serves_flushes_until_covered()
+    fresh()
+    g_covered_after = 2
+    g_me = 2
+    mbox_post(1, mbox_msg(MBOX_KERNEL_INVLPG))
+    mbox_post(1, ping(8))
+    g_me = 1
+    assert mbox_wait_drain(4, covers, g_clock + 50) == DrainWaitEnd.Covered, "covered"
+    assert g_tlb_calls == 1 and g_tlb_cpu == 1, "the flush served here"
+    assert take(2).kind == MBOX_KERNEL_INVLPG_DONE, "and answered"
+    assert take(2).arg[0] == 8, "the ping answered too"
+
+[[test]]
+fn test_drain_wait_gives_up_on_an_edit_and_keeps_it_for_the_drain()
+    fresh()
+    mbox_post(1, unmap_for(0, 31))
+    g_me = 1
+    assert mbox_wait_drain(4, covers, g_clock + 50) == DrainWaitEnd.MetRequest, "gave up"
+    assert g_tlb_calls == 0, "the edit not served inside the wait"
+    assert mbox_has_work(1), "kept"
+    mbox_drain()
+    assert g_tlb_calls == 1, "the safe point serves it"
+    assert take(0).arg[0] == 31, "and answers it"
+
+[[test]]
+fn test_drain_wait_gives_up_on_a_call_and_keeps_it_for_the_drain()
+    fresh()
+    var call: MboxMsg = mbox_msg(MBOX_CALL)
+    call.arg[1] = 3
+    mbox_post(1, call)
+    g_me = 1
+    assert mbox_wait_drain(4, covers, g_clock + 50) == DrainWaitEnd.MetRequest, "gave up"
+    assert g_call_kind == 0, "the CALL not run inside the wait"
+    mbox_drain()
+    assert g_call_kind == 3, "the safe point runs it"
+    assert take(0).kind == MBOX_CALL_DONE, "and answers it"
+
+[[test]]
+fn test_drain_wait_holding_a_kept_edit_gives_up_at_once()
+    fresh()
+    mbox_post(1, unmap_for(0, 32))
+    g_me = 2
+    var ack: MboxMsg = mbox_msg(MBOX_KERNEL_INVLPG_DONE)
+    ack.arg[0] = 5
+    mbox_post(1, ack)
+    g_me = 1
+    let _ = mbox_wait_reply(MBOX_KERNEL_INVLPG_DONE, 2, 5)
+    g_me = 2
+    mbox_post(1, mbox_msg(MBOX_KERNEL_INVLPG))
+    g_me = 1
+    assert mbox_wait_drain(4, covers, g_clock + 50) == DrainWaitEnd.HeldRequest, "gave up"
+    assert g_cover_looks == 0 and g_tlb_calls == 0, "before looking or taking"
+    mbox_drain()
+    assert take(0).arg[0] == 32, "the safe point answers the edit"
+
+[[test]]
+fn test_drain_wait_holding_a_kept_call_gives_up_at_once()
+    fresh()
+    mbox_post(1, mbox_msg(MBOX_CALL))
+    g_me = 1
+    mbox_wait_turn()
+    assert mbox_wait_drain(4, covers, g_clock + 50) == DrainWaitEnd.HeldRequest, "gave up"
+    mbox_drain()
+    assert take(0).kind == MBOX_CALL_DONE, "the safe point answers the CALL"
+
+[[test]]
+fn test_drain_wait_gives_up_at_its_deadline()
+    fresh()
+    g_me = 1
+    assert mbox_wait_drain(4, covers, g_clock + 5) == DrainWaitEnd.Deadline, "gave up"
+    assert g_cover_looks > 0, "having looked"
+
+[[test]]
+fn test_drain_wait_is_refused_inside_a_handler()
+    fresh()
+    g_tlb_drain_waits = true
+    g_me = 1
+    mbox_post(0, mbox_msg(MBOX_KERNEL_INVLPG))
+    g_me = 0
+    mbox_drain()
+    match g_nested
+        Some(end) => assert end == DrainWaitEnd.InHandler, "refused"
+        None => assert false, "the handler drain-waited"
+    assert g_cover_looks == 0, "without looking"
+
+[[test]]
+fn test_drain_wait_is_refused_with_a_lock_held()
+    fresh()
+    assert mbox_can_wait(), "free to wait"
+    var lock: SpinLock = spin_new()
+    spin_set_irqsave(@lock, false)
+    let g: SpinGuard = spin_lock(@lock)
+    assert not mbox_can_wait(), "not with a lock held"
+    let end: DrainWaitEnd = mbox_wait_drain(4, covers, g_clock + 50)
+    spin_unlock(@lock, g)
+    assert end == DrainWaitEnd.LockHeld, "refused"
+    assert mbox_can_wait(), "free again"
+
+[[test]]
+fn test_drain_wait_inside_a_drain_wait_is_refused()
+    fresh()
+    g_cover_nests = true
+    g_covered_after = 1
+    g_me = 1
+    assert mbox_wait_drain(4, covers, g_clock + 50) == DrainWaitEnd.Covered, "the outer wait ends"
+    match g_nested
+        Some(end) => assert end == DrainWaitEnd.InDrainWait, "the inner one refused"
+        None => assert false, "the inner wait ran"
+    g_cover_nests = false
+    assert mbox_wait_drain(4, covers, g_clock + 50) == DrainWaitEnd.Covered, "the next wait runs"

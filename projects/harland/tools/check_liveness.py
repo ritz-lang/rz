@@ -35,13 +35,7 @@ LIST_DEPS = RITZ / "ritz0" / "list_deps.py"
 
 # Repo-relative paths, each with the reason it is not imported.
 # The HDA driver imports mm/dma.ritz, so that page allocator is live.
-_SLAB_HEAP = ("the per-CPU slab heap (SMP_SCALE.md 4.1), host-tested by "
-              "test/test_slab.ritz and test/test_slab_heap.ritz; the kernel "
-              "imports it when its heap switches over")
-ALLOWED = {
-    Path("projects/harland/kernel/src/mm/slab.ritz"): _SLAB_HEAP,
-    Path("projects/harland/kernel/src/mm/slab_heap.ritz"): _SLAB_HEAP,
-}
+ALLOWED: dict[Path, str] = {}
 
 
 def _resolve_module():

@@ -131,10 +131,37 @@ def test_each_cpu_brings_up_its_own_state_before_use():
     percpu = PERCPU.read_text()
     bring = _body(percpu, "cpu_bringup")
     order = ["cpu_stack_alloc(cpu_idx)", "gdt_init_cpu(cpu_idx, ktop,",
-             "idt_load_current()", "wrmsr(GS_BASE_MSR, area)", "syscall_msr_init()",
-             "kstack_set_current(ktop)"]
+             "idt_load_current()", "syscall_msr_init()", "kstack_set_current(ktop)"]
     idx = [bring.index(s) for s in order]
     assert idx == sorted(idx), bring
+    # GS first, on its own: cpu_index reads it, and a spin lock calls
+    # cpu_index, so nothing before it may take one. require_index stops the
+    # kernel if cpu_index then names another CPU.
+    gs = _body(percpu, "cpu_gs_init")
+    assert gs.index("wrmsr(GS_BASE_MSR, area)") < gs.index("require_index(cpu_idx)")
+    require = _body(percpu, "require_index")
+    assert "cpu_index()" in require and "unreachable(" in require, require
+    assert "wrmsr(GS_BASE_MSR" not in bring, "GS is set once, before the bring-up"
+    # The GDT load in cpu_bringup reloads %gs, and in 64-bit mode that sets
+    # the GS base from the descriptor, 0: gdt_flush keeps it, or every CPU's
+    # cpu_index reads linear address 8 and an AP takes itself for the BSP.
+    asm = "\n".join(line.split("#", 1)[0].rstrip() for line in ISR_S.read_text().splitlines())
+    flush = asm[asm.index("gdt_flush:"):asm.index(".gdt_reload_cs:")]
+    load_gs = flush.index("movw %ax, %gs")
+    save = re.search(r"movl\s+\$MSR_GS_BASE, %ecx\s*\n\s*rdmsr", flush)
+    restore = re.search(r"movl\s+\$MSR_GS_BASE, %ecx\s*\n(?:\s*movl\s+%\w+, %e[ad]x\s*\n)*\s*wrmsr",
+                        flush[load_gs:])
+    assert save and save.start() < load_gs, "gdt_flush never reads the GS base before reloading %gs"
+    assert restore, "gdt_flush never writes the GS base back after reloading %gs"
+    assert bring.index("gdt_init_cpu(") < bring.index("require_index(cpu_idx)"), \
+        "cpu_bringup never checks its index after the GDT load"
+    for code, name, cpu in ((APIC.read_text(), "ap_entry", "my_index"),
+                            (MAIN.read_text(), "init_smp", "BSP_CPU")):
+        body = _body(code, name)
+        first = body.index(f"cpu_gs_init({cpu})")
+        assert first < body.index(f"cpu_bringup({cpu})"), name
+        for reach in ("spin_lock(", "cpu_index(", "klog(", "klog_dec(", "pmm_"):
+            assert reach not in body[:first], f"{name}: {reach} before its GS"
     # The stacks are mapped in the kernel half: every user PML4 shares it.
     assert "CPU_STACK_VA_BASE: u64 = 0xFFFF960000000000" in percpu
     alloc = _body(percpu, "cpu_stack_alloc")

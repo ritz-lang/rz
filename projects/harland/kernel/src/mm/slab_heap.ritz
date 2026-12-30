@@ -14,9 +14,24 @@
 # remote_hint says when to look), a partial slab from the class's depot,
 # and last a new slab.
 #
-# A free by the slab's owner goes on its free list. A free from any other
-# CPU goes on the slab's remote list (mm/slab.ritz has the protocol), and
-# the first one onto an empty list bumps the owner's hint.
+# A free by the slab's owner goes into the CPU's cache for the class, a
+# LIFO the next alloc of the class pops first; a class with no cache, or a
+# cache past its cap, puts objects on their slabs' free lists. A free from
+# any other CPU goes on the slab's remote list (mm/slab.ritz has the
+# protocol), and the first one onto an empty list bumps the owner's hint.
+#
+# The cache, its rules:
+# - A cached object is not live (Slab.stash): a second free of it, from any
+#   CPU, is refused at that free. Its slab still counts it in `live`, so the
+#   slab never empties, retires or returns while the object is cached.
+# - It holds only objects of slabs its CPU owns. A slab given up to the
+#   depot takes its cached objects back first; one emptied that way goes on
+#   the empty list instead.
+# - It is bounded: slab_cache_cap objects a class, SLAB_CACHE_BYTES of them
+#   at most. A free into a full cache spills its oldest half onto their
+#   slabs first. flush_cache empties it: the CPU runs that at its idle
+#   point, and reclaim runs it first, so an idle CPU's cache holds no slab
+#   back from returning.
 #
 # A slab whose objects are all free goes on its owner's empty list; past
 # SLAB_EMPTY_KEEP of those, the oldest goes on the heap's returning list.
@@ -30,6 +45,10 @@
 # a page. A returning slab stays mapped, its slot reserved, until
 # return_pages, which the BSP runs, gives its pages back; until then a CPU
 # that needs a new slab takes a returning one before it commits pages.
+# return_pages takes at most a capped batch off the returning list, unmaps
+# them all, settles once (one flush, then the frames), and only then gives
+# their slots back: a slot is committed again only once no CPU can still
+# reach its old frames.
 #
 # The caller's contract: each CPU passes its own number and runs its calls
 # with interrupts off, since an IRQ that allocated on the same CPU in the
@@ -39,7 +58,8 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import sync.spin { SpinLock, SpinGuard, spin_new, spin_lock, spin_unlock, spin_set_irqsave }
 import mm.slab {
-    Slab, SlabRing, SlabList, ObjectError, SLAB_BYTES, SLAB_CLASSES, slab_class_of
+    Slab, SlabRing, SlabList, ObjectError, SLAB_BYTES, SLAB_CLASSES, slab_class_of,
+    slab_class_bytes
 }
 
 pub const SLAB_MAX_CPUS: i32 = 64
@@ -49,6 +69,11 @@ pub const SLAB_CPU_SPAN: u64 = 0x200000000         # 8 GiB
 pub const SLAB_EMPTY_KEEP: i64 = 2
 # Partial slabs a CPU keeps for each class before the depot gets them.
 pub const SLAB_PARTIAL_KEEP: i64 = 8
+# The most slabs one return_pages gives back (8 MiB).
+pub const SLAB_RETURN_BATCH: i64 = 64
+# The most objects one CPU caches for one class, and the most bytes.
+pub const SLAB_CACHE_MAX: i64 = 32
+pub const SLAB_CACHE_BYTES: u64 = 0x4000          # 16 KiB
 
 const WORD_BITS: u64 = 64
 # A sub-window's slot map: SLAB_CPU_SPAN / SLAB_BYTES bits.
@@ -57,10 +82,11 @@ const ALL_BITS: u64 = 0xFFFFFFFFFFFFFFFF
 const ADDRESS_TOP: u64 = 0xFFFFFFFFFFFFFFFF
 
 # Where slabs' pages come from. Ranges are one whole slab. commit runs on
-# any CPU; release runs only inside return_pages.
+# any CPU; release and settle run only inside return_pages.
 pub struct SlabPages
     commit: fn(u64, u64) -> bool    # make [start, end) usable; false when out of memory
-    release: fn(u64, u64)           # [start, end) goes back; no CPU may reach it after
+    release: fn(u64, u64)           # unmap [start, end); its frames wait for settle
+    settle: fn()                    # one flush everywhere, then every released frame back
 
 # The heap's window: CPU c's sub-window is the `span` from base + c * span.
 pub struct SlabWindow
@@ -76,7 +102,7 @@ pub enum LockIrq
 pub enum SlabInitError
     BadBase                     # not slab-aligned, or the window passes the top
     BadCpuCount                 # none, or more than SLAB_MAX_CPUS
-    BadSpan                     # not whole slabs, none, or past SLAB_CPU_SPAN
+    BadSpan                     # not a power of two of whole slabs, or past SLAB_CPU_SPAN
 
 pub enum SlabAllocError
     TooBig                      # past SLAB_MAX_OBJECT: the caller's large path
@@ -95,11 +121,26 @@ pub enum SlabFreeError
 pub enum SlabReclaimError
     NoSuchCpu
 
+# What one return_pages gave back.
+pub struct SlabsReturned
+    slabs: i64
+    more: bool                  # returning slabs are left past the cap
+
+# An object in a CPU's cache, with its index in its slab.
+struct CachedObject
+    at: u64
+    index: i64
+
 struct ClassCache
     partial: SlabRing           # the head is the current slab
     full: SlabRing
     empty: SlabRing
     remote_hint: u64            # atomic: a remote free may have reached a full slab
+    objects: [SLAB_CACHE_MAX]CachedObject  # the cache, the oldest first
+    # How many: the owner writes it plainly (an atomic store is a locked
+    # instruction the fast path must not pay), and cached() reads it with
+    # atomic_load for a recent count, as a remote free reads live_bits.
+    cached: i64
 
 struct CpuSlabs
     classes: [SLAB_CLASSES]ClassCache
@@ -115,7 +156,9 @@ struct LockedRing
 # The heap. Large: set it up in place with init, never copy it.
 pub struct SlabHeap
     window: SlabWindow
+    span_shift: u64             # log2 of the window's span: a free divides by none
     slots_per_cpu: i64
+    cache_caps: [SLAB_CLASSES]i64
     pages: SlabPages
     committed: i64              # atomic: slabs committed now
     depots: [SLAB_CLASSES]LockedRing
@@ -127,6 +170,23 @@ fn bit_of(slot: i64) -> u64
 
 fn word_of(slot: i64) -> i64
     slot / (WORD_BITS as i64)
+
+fn cap_of(object_bytes: u64) -> i64
+    let by_bytes: i64 = (SLAB_CACHE_BYTES / object_bytes) as i64
+    if by_bytes < SLAB_CACHE_MAX then by_bytes else SLAB_CACHE_MAX
+
+# How many freed objects of `size`'s class one CPU caches: 0 for a class too
+# big to cache, None past SLAB_MAX_OBJECT.
+pub fn slab_cache_cap(size: u64) -> Option<i64>
+    let k: i64 = slab_class_of(size)?
+    Some(cap_of(slab_class_bytes(k)?))
+
+# The power of two `n` is.
+fn log2_of(n: u64) -> u64
+    var shift: u64 = 0
+    while (1 << shift) < n
+        shift += 1
+    shift
 
 fn free_error(e: ObjectError) -> SlabFreeError
     match e
@@ -143,7 +203,9 @@ impl SlabHeap
             return Err(SlabInitError.BadBase)
         if not (1 <= window.cpus <= SLAB_MAX_CPUS)
             return Err(SlabInitError.BadCpuCount)
-        if window.span == 0 or window.span % SLAB_BYTES != 0 or window.span > SLAB_CPU_SPAN
+        if window.span < SLAB_BYTES or window.span > SLAB_CPU_SPAN
+            return Err(SlabInitError.BadSpan)
+        if (window.span & (window.span - 1)) != 0
             return Err(SlabInitError.BadSpan)
         if ADDRESS_TOP - window.base < (window.cpus as u64) * window.span
             return Err(SlabInitError.BadBase)
@@ -151,6 +213,7 @@ impl SlabHeap
             LockIrq.SaveAndClear => true
             LockIrq.LeaveAlone => false
         self.window = window
+        self.span_shift = log2_of(window.span)
         self.slots_per_cpu = (window.span / SLAB_BYTES) as i64
         self.pages = pages
         atomic_store(@self.committed, 0)
@@ -158,6 +221,9 @@ impl SlabHeap
         spin_set_irqsave(@self.returning.lock, irqsave)
         self.returning.slabs = SlabRing.new()
         for k in 0..SLAB_CLASSES
+            self.cache_caps[k] = match slab_class_bytes(k)
+                Some(bytes) => cap_of(bytes)
+                None => unreachable("every k below SLAB_CLASSES is a class")
             self.depots[k].lock = spin_new()
             spin_set_irqsave(@self.depots[k].lock, irqsave)
             self.depots[k].slabs = SlabRing.new()
@@ -167,6 +233,7 @@ impl SlabHeap
                 self.percpu[c].classes[k].full = SlabRing.new()
                 self.percpu[c].classes[k].empty = SlabRing.new()
                 atomic_store(@self.percpu[c].classes[k].remote_hint, 0)
+                self.percpu[c].classes[k].cached = 0
             self.percpu[c].slot_lock = spin_new()
             spin_set_irqsave(@self.percpu[c].slot_lock, irqsave)
             for w in 0..SLOT_WORDS
@@ -257,13 +324,11 @@ impl SlabHeap
 
     # Give a slab on no list, with no live object, back to the pages, then
     # its slot to the CPU whose sub-window holds it.
-    fn slab_release(self: @&SlabHeap, s: Slab)
-        s.unformat()
-        let release: fn(u64, u64) = self.pages.release
-        release(s.at, s.at + SLAB_BYTES)
-        let offset: u64 = s.at - self.window.base
-        let origin: i32 = (offset / self.window.span) as i32
-        self.slot_give(origin, ((offset % self.window.span) / SLAB_BYTES) as i64)
+    # The slot of the slab at `at`, whose pages have settled, free again.
+    fn slot_return(self: @&SlabHeap, at: u64)
+        let offset: u64 = at - self.window.base
+        let origin: i32 = (offset >> self.span_shift) as i32
+        self.slot_give(origin, ((offset & (self.window.span - 1)) / SLAB_BYTES) as i64)
         atomic_fetch_sub(@self.committed, 1)
 
     # Put `s`, on no list, with no live object, on the returning list.
@@ -281,22 +346,35 @@ impl SlabHeap
             ring.unlink(s)
             self.retire(s)
 
-    # Give every returning slab's pages back; the count. The pages' release
-    # takes their translations out of every CPU's TLB, so only a CPU that
-    # may send that shootdown calls this: in the kernel, the BSP.
-    pub fn return_pages(self: @&SlabHeap) -> i64
+    # Give up to `cap` returning slabs' pages back (at most
+    # SLAB_RETURN_BATCH). Their settle takes their translations out of
+    # every CPU's TLB, so only a CPU that may send that shootdown calls
+    # this: in the kernel, the BSP.
+    pub fn return_pages(self: @&SlabHeap, cap: i64) -> SlabsReturned
+        let most: i64 = if cap < SLAB_RETURN_BATCH then cap else SLAB_RETURN_BATCH
+        var taken: [SLAB_RETURN_BATCH]u64 = [0; SLAB_RETURN_BATCH]
+        var n: i64 = 0
         let g: SpinGuard = spin_lock(@self.returning.lock)
-        var out: SlabRing = self.returning.slabs
-        self.returning.slabs = SlabRing.new()
-        spin_unlock(@self.returning.lock, g)
-        let released: i64 = out.count
-        loop
-            let s: Slab = match out.first()
+        while n < most
+            let s: Slab = match self.returning.slabs.first()
                 Some(x) => x
                 None => break
-            out.unlink(s)
-            self.slab_release(s)
-        released
+            self.returning.slabs.unlink(s)
+            taken[n] = s.at
+            n += 1
+        let more: bool = self.returning.slabs.first().is_some()
+        spin_unlock(@self.returning.lock, g)
+        let release: fn(u64, u64) = self.pages.release
+        for i in 0..n
+            let s: Slab = Slab.holding(taken[i])
+            s.unformat()
+            release(s.at, s.at + SLAB_BYTES)
+        if n > 0
+            let settle: fn() = self.pages.settle
+            settle()
+        for i in 0..n
+            self.slot_return(taken[i])
+        SlabsReturned { slabs: n, more: more }
 
     # ------------------------------------------------------------------------
     # The depot
@@ -333,6 +411,13 @@ impl SlabHeap
         let k: i64 = match slab_class_of(size)
             Some(c) => c
             None => return Err(SlabAllocError.TooBig)
+        let cache: @&ClassCache = @&self.percpu[cpu].classes[k]
+        if cache.cached > 0
+            let n: i64 = cache.cached - 1
+            let o: CachedObject = cache.objects[n]
+            cache.cached = n
+            Slab.holding(o.at).unstash(o.index)
+            return Ok(o.at as *u8)
         match self.percpu[cpu].classes[k].partial.first()
             Some(s) =>
                 match s.take()
@@ -411,8 +496,8 @@ impl SlabHeap
         if not (w.base <= addr < w.base + (w.cpus as u64) * w.span)
             return Err(SlabFreeError.OutOfWindow)
         let offset: u64 = addr - w.base
-        let origin: i64 = (offset / w.span) as i64
-        let slot: i64 = ((offset % w.span) / SLAB_BYTES) as i64
+        let origin: i64 = (offset >> self.span_shift) as i64
+        let slot: i64 = ((offset & (w.span - 1)) / SLAB_BYTES) as i64
         if (atomic_load(@self.percpu[origin].slots[word_of(slot)]) & bit_of(slot)) == 0
             return Err(SlabFreeError.NoSlab)
         let s: Slab = Slab.holding(addr)
@@ -439,9 +524,29 @@ impl SlabHeap
     fn free_local(
         self: @&SlabHeap, cpu: i32, s: Slab, addr: u64, index: i64
     ) -> Result<(), SlabFreeError>
-        match s.free_local(addr, index)
+        let k: i64 = s.class()
+        let cap: i64 = self.cache_caps[k]
+        if cap == 0
+            match s.free_local(addr, index)
+                Ok(_) => pass
+                Err(e) => return Err(free_error(e))
+            self.relist(cpu, s)
+            return Ok(())
+        match s.stash(index)
             Ok(_) => pass
             Err(e) => return Err(free_error(e))
+        if self.percpu[cpu].classes[k].cached == cap
+            self.spill(cpu, k, (cap + 1) / 2)
+        let c: @&ClassCache = @&self.percpu[cpu].classes[k]
+        let n: i64 = c.cached
+        c.objects[n] = CachedObject { at: addr, index: index }
+        c.cached = n + 1
+        Ok(())
+
+    # `s`, which an object just went back to, onto the list its live count
+    # puts it on: partial, empty (the oldest past the keep retired), or past
+    # the partial keep the oldest partial to the depot.
+    fn relist(self: @&SlabHeap, cpu: i32, s: Slab)
         let c: @&ClassCache = @&self.percpu[cpu].classes[s.class()]
         match s.list()
             SlabList.Full => c.full.move_to(s, @&c.partial, SlabList.Partial)
@@ -450,20 +555,71 @@ impl SlabHeap
             SlabList.Depot => unreachable("the owner's slab is not in the depot")
             SlabList.Returning => unreachable("a returning slab has no owner")
         if s.live() == 0
-            c.partial.move_to(s, @&c.empty, SlabList.Empty)
-            if c.empty.count > SLAB_EMPTY_KEEP
-                match c.empty.last()
-                    Some(oldest) =>
-                        c.empty.unlink(oldest)
-                        self.retire(oldest)
-                    None => unreachable("a list past its keep has a last slab")
+            c.partial.unlink(s)
+            self.keep_empty(cpu, s)
         else if c.partial.count > SLAB_PARTIAL_KEEP
             match c.partial.last()
                 Some(oldest) =>
                     c.partial.unlink(oldest)
-                    self.depot_give(oldest)
+                    self.give_up_partial(cpu, oldest)
                 None => unreachable("a list past its keep has a last slab")
-        Ok(())
+
+    # `s`, on no list, with no live object, onto `cpu`'s empty list; past
+    # the keep the oldest there retires.
+    fn keep_empty(self: @&SlabHeap, cpu: i32, s: Slab)
+        let c: @&ClassCache = @&self.percpu[cpu].classes[s.class()]
+        c.empty.push(s, SlabList.Empty)
+        if c.empty.count > SLAB_EMPTY_KEEP
+            match c.empty.last()
+                Some(oldest) =>
+                    c.empty.unlink(oldest)
+                    self.retire(oldest)
+                None => unreachable("a list past its keep has a last slab")
+
+    # `s`, a partial slab on no list, leaves `cpu`: its cached objects back
+    # on it first, then to the depot, or to the empty list if that emptied it.
+    fn give_up_partial(self: @&SlabHeap, cpu: i32, s: Slab)
+        let c: @&ClassCache = @&self.percpu[cpu].classes[s.class()]
+        var kept: i64 = 0
+        for i in 0..c.cached
+            let o: CachedObject = c.objects[i]
+            if Slab.holding(o.at).at == s.at
+                s.unstash_free(o.at, o.index)
+            else
+                c.objects[kept] = o
+                kept += 1
+        c.cached = kept
+        if s.live() == 0
+            self.keep_empty(cpu, s)
+        else
+            self.depot_give(s)
+
+    # The oldest `n` objects of `cpu`'s class `k` cache back on their slabs.
+    # Every object goes back before any slab moves list: a slab given up as
+    # one is relisted must have none of the batch still to come.
+    fn spill(self: @&SlabHeap, cpu: i32, k: i64, n: i64)
+        let c: @&ClassCache = @&self.percpu[cpu].classes[k]
+        var out: [SLAB_CACHE_MAX]CachedObject = [CachedObject { at: 0, index: 0 }; SLAB_CACHE_MAX]
+        for i in 0..n
+            out[i] = c.objects[i]
+        for i in n..c.cached
+            c.objects[i - n] = c.objects[i]
+        c.cached = c.cached - n
+        for i in 0..n
+            let back: Slab = Slab.holding(out[i].at)
+            if not back.is_owned_by(cpu)
+                unreachable("a cached object's slab left its CPU with the object cached")
+            back.unstash_free(out[i].at, out[i].index)
+        for i in 0..n
+            let s: Slab = Slab.holding(out[i].at)
+            # An earlier one of the batch may have settled this slab already.
+            if s.is_owned_by(cpu)
+                match s.list()
+                    SlabList.Full => self.relist(cpu, s)
+                    SlabList.Partial => self.relist(cpu, s)
+                    SlabList.Empty => pass
+                    SlabList.Depot => unreachable("an owned slab is not in the depot")
+                    SlabList.Returning => unreachable("a returning slab has no owner")
 
     fn free_remote(self: @&SlabHeap, s: Slab, addr: u64, index: i64) -> Result<(), SlabFreeError>
         match s.claim_remote(index)
@@ -482,15 +638,42 @@ impl SlabHeap
         Ok(())
 
     # ------------------------------------------------------------------------
+    # The cache
+    # ------------------------------------------------------------------------
+
+    # Objects in `cpu`'s cache now, every class's; None for no such CPU.
+    # Exact on `cpu` or with `cpu` still; from elsewhere, a recent count.
+    pub fn cached(self: @SlabHeap, cpu: i32) -> Option<i64>
+        if not self.has_cpu(cpu)
+            return None
+        var n: i64 = 0
+        for k in 0..SLAB_CLASSES
+            n += atomic_load(@self.percpu[cpu].classes[k].cached)
+        Some(n)
+
+    # Every object in `cpu`'s cache back on its slab: how many. `cpu` calls
+    # it, as it would alloc.
+    pub fn flush_cache(self: @&SlabHeap, cpu: i32) -> Result<i64, SlabReclaimError>
+        if not self.has_cpu(cpu)
+            return Err(SlabReclaimError.NoSuchCpu)
+        var n: i64 = 0
+        for k in 0..SLAB_CLASSES
+            let here: i64 = self.percpu[cpu].classes[k].cached
+            if here > 0
+                self.spill(cpu, k, here)
+                n += here
+        Ok(n)
+
+    # ------------------------------------------------------------------------
     # Reclaim
     # ------------------------------------------------------------------------
 
-    # Put every slab of `cpu`'s, and of every depot, whose objects are all
-    # free, other CPUs' frees included, on the returning list; the count.
+    # Empty `cpu`'s cache, then put every slab of `cpu`'s, and of every
+    # depot, whose objects are all free, other CPUs' frees included, on the
+    # returning list; the count.
     # `cpu` calls it, as it would alloc. return_pages gives their pages back.
     pub fn reclaim(self: @&SlabHeap, cpu: i32) -> Result<i64, SlabReclaimError>
-        if not self.has_cpu(cpu)
-            return Err(SlabReclaimError.NoSuchCpu)
+        self.flush_cache(cpu)?
         var retired: i64 = 0
         for k in 0..SLAB_CLASSES
             var out: SlabRing = SlabRing.new()

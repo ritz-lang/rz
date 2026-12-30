@@ -6,8 +6,8 @@
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import mm.slab {
-    Slab, SlabRing, SlabList, ObjectError, SLAB_BYTES, SLAB_MAX_OBJECT, slab_class_of,
-    slab_class_size, slab_capacity
+    Slab, SlabRing, SlabList, ObjectError, ObjectDivisor, SLAB_BYTES, SLAB_MAX_OBJECT,
+    SLAB_CLASSES, slab_class_of, slab_class_size, slab_class_bytes, slab_capacity
 }
 
 const BIGGEST: u64 = 32768
@@ -214,4 +214,67 @@ fn test_slab_ring_take_all_free_moves_only_free_slabs() -> i32
     r.take_all_free(@&out)
     assert out.count == 1 and out.first().unwrap_or(busy).at == idle.at, "free once collected"
     assert r.count == 1 and r.first().unwrap_or(idle).at == busy.at, "a live object keeps it"
+    0
+
+# The reciprocal agrees with a divide at every offset of a slab, for every
+# class: the free path's index and its object-start check rest on it.
+[[test]]
+fn test_object_divisor_matches_a_divide_at_every_offset() -> i32
+    for k in 0..SLAB_CLASSES
+        let size: u64 = slab_class_bytes(k).unwrap_or(1)
+        let d: ObjectDivisor = ObjectDivisor.of(size)
+        for offset in 0..SLAB_BYTES
+            assert d.quotient(offset) == offset / size, "the quotient"
+    0
+
+[[test]]
+fn test_slab_class_bytes_names_only_real_classes() -> i32
+    assert slab_class_bytes(0).unwrap_or(0) == 16
+    assert slab_class_bytes(SLAB_CLASSES - 1).unwrap_or(0) == BIGGEST
+    assert slab_class_bytes(-1).is_none()
+    assert slab_class_bytes(SLAB_CLASSES).is_none()
+    0
+
+# The slack past a slab's last object holds whole object-sized steps, and
+# none of them is an object.
+[[test]]
+fn test_slab_index_of_refuses_the_slack_past_the_last_object() -> i32
+    let s: Slab = fresh_slab(0, BIGGEST)
+    let first: u64 = taken(s)
+    let per_slab: u64 = slab_capacity(BIGGEST).unwrap_or(0) as u64
+    let past: u64 = first + per_slab * BIGGEST
+    assert past < s.at + SLAB_BYTES, "a whole step past the last object is in the slab"
+    match s.index_of(past)
+        Ok(_) => assert false, "not an object"
+        Err(e) => assert e == ObjectError.NotAnObject
+    match s.index_of(s.at + SLAB_BYTES - 16)
+        Ok(_) => assert false, "the slab's last bytes"
+        Err(e) => assert e == ObjectError.NotAnObject
+    0
+
+# A stashed object is not live, so a second stash or free of it is refused,
+# yet its slab still counts it: unstash hands it out again, unstash_free puts
+# it on the free list, where take finds it.
+[[test]]
+fn test_slab_stash_keeps_an_object_counted_but_not_live() -> i32
+    let s: Slab = fresh_slab(0, SMALL)
+    let a: u64 = taken(s)
+    let b: u64 = taken(s)
+    let ia: i64 = index_in(s, a)
+    assert s.stash(ia).is_ok(), "a live object stashes"
+    assert s.live() == 2, "still counted"
+    match s.stash(ia)
+        Ok(_) => assert false, "stashed already"
+        Err(e) => assert e == ObjectError.NotLive
+    match s.free_local(a, ia)
+        Ok(_) => assert false, "a stashed object is not live"
+        Err(e) => assert e == ObjectError.NotLive
+    s.unstash(ia)
+    assert s.free_local(a, ia).is_ok(), "handed out again, it frees"
+    assert s.live() == 1
+    let ib: i64 = index_in(s, b)
+    assert s.stash(ib).is_ok()
+    s.unstash_free(b, ib)
+    assert s.live() == 0, "back on the free list"
+    assert taken(s) == b, "the free list's newest comes first"
     0

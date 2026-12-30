@@ -1,0 +1,149 @@
+# heap_pages: where the kernel heap's pages come from and how they go back
+# (mm/heap.ritz "Giving a page back").
+#
+# It counts the PMM pages the heap holds beyond kheap_init's
+# (heap_grown_pages), maps them, and owns the one flush that lets a freed
+# frame go back: this CPU's alone until the SMP layer registers the
+# shootdown that reaches the APs (heap_set_kernel_flush). It is also the
+# slab heap's page source (heap_slab_pages): a slab's pages are committed on
+# the CPU whose sub-window holds it, and released and settled only inside
+# the BSP's drain.
+
+import ritzlib.option { Option }
+import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page }
+import mm.vmm {
+    PTE_WRITABLE, vmm_map_page, vmm_kernel_pml4, vmm_quarantine_leaf_in, vmm_take_quarantined_in,
+    vmm_flush_tlb_all, vmm_virt_to_phys
+}
+import mm.heap_layout { HEAP_SLAB_BASE, HEAP_CPU_SPAN }
+import mm.slab { SLAB_BYTES }
+import mm.slab_heap { SlabPages }
+
+# The spans one page table and one page directory map. The heap counts a
+# table each time it first maps a page in a new span.
+const PAGE_TABLE_SPAN: u64 = 0x200000
+const PAGE_DIRECTORY_SPAN: u64 = 0x40000000
+
+# Atomic: PMM pages the heap holds beyond kheap_init's, large blocks'
+# frames aside.
+var heap_grown: i64 = 0
+# Flushes `pages` kernel-half pages from an address on every CPU that may
+# hold them; null until the SMP layer registers one.
+var g_kernel_flush: fn(u64, u64) = null
+# Each CPU's highest slab page mapped, past its sub-window's base: below it,
+# page tables exist. Slots are taken lowest first, so every slot below a
+# CPU's highest has been committed before. Each CPU writes its own.
+var g_slab_high: [64]u64        # SLAB_MAX_CPUS
+# BSP only, inside a drain: the slabs one return_pages released.
+var g_slab_released: [64]u64    # SLAB_RETURN_BATCH slabs' starts
+var g_slab_released_count: i64 = 0
+
+# ============================================================================
+# The flush
+# ============================================================================
+
+# Flush given-back pages with `flush`, which takes a kernel-half address and
+# a page count off every CPU's TLB and returns once they all have.
+pub fn heap_set_kernel_flush(flush: fn(u64, u64))
+    g_kernel_flush = flush
+
+# Whether a flush reaches this CPU alone: no shootdown is registered yet.
+pub fn heap_flush_is_local() -> bool
+    g_kernel_flush == null
+
+# Take kernel-half pages from `start` off every TLB that may hold them.
+pub fn heap_flush_everywhere(start: u64, pages: u64)
+    if g_kernel_flush == null
+        vmm_flush_tlb_all()
+        return
+    let flush: fn(u64, u64) = g_kernel_flush
+    flush(start, pages)
+
+# ============================================================================
+# Page accounting
+# ============================================================================
+
+# The page tables mapping the page at `virt` (offset `from` its band's
+# base) makes, when no page past it was mapped before.
+pub fn heap_tables_for(virt: u64, from: u64) -> i64
+    var tables: i64 = 0
+    if (virt - from) % PAGE_TABLE_SPAN == 0
+        tables += 1
+    if (virt - from) % PAGE_DIRECTORY_SPAN == 0
+        tables += 1
+    tables
+
+# `pages` more (or, negative, fewer) held.
+pub fn heap_grown_add(pages: i64)
+    atomic_fetch_add(@heap_grown, pages)
+
+# Pages the heap holds from the PMM beyond kheap_init's: the slabs' and the
+# arena's frames and the page tables of every band. A large block's own
+# frames are not counted (heap_large_pages). Freed pages count until a
+# drain gives them back (heap_drain_all).
+pub fn heap_grown_pages() -> i64
+    atomic_load(@heap_grown)
+
+# Map a frame at each unmapped page of [start, end); false when the PMM or
+# the VMM runs out (the pages mapped so far stay, and count).
+pub fn heap_map_range(start: u64, end: u64) -> bool
+    for page in 0..(end - start) / PAGE_SIZE
+        let at: u64 = start + page * PAGE_SIZE
+        if vmm_virt_to_phys(at) == 0
+            let phys: u64 = pmm_alloc_page()
+            if phys == 0
+                return false
+            if vmm_map_page(at, phys, PTE_WRITABLE) != 0
+                pmm_free_page(phys)
+                return false
+            heap_grown_add(1)
+    true
+
+# ============================================================================
+# The slab heap's pages
+# ============================================================================
+
+# The slab heap's page source.
+pub fn heap_slab_pages() -> SlabPages
+    SlabPages { commit: slab_commit, release: slab_release, settle: slab_settle }
+
+# A slab's pages, in the committing CPU's own sub-window: no other CPU maps
+# there, and its page tables are its own (mm/heap_layout.ritz).
+fn slab_commit(start: u64, end: u64) -> bool
+    let cpu: i64 = ((start - HEAP_SLAB_BASE) / HEAP_CPU_SPAN) as i64
+    let base: u64 = HEAP_SLAB_BASE + (cpu as u64) * HEAP_CPU_SPAN
+    for page in 0..(end - start) / PAGE_SIZE
+        let at: u64 = start + page * PAGE_SIZE
+        if not heap_map_range(at, at + PAGE_SIZE)
+            return false
+        if at - base >= g_slab_high[cpu]
+            heap_grown_add(heap_tables_for(at, base))
+            g_slab_high[cpu] = at - base + PAGE_SIZE
+    true
+
+# Quarantine a returning slab's pages, for slab_settle. The drain never
+# frees a page table: its owner may be mapping a new slab beside it.
+fn slab_release(start: u64, end: u64)
+    let pml4: u64 = vmm_kernel_pml4()
+    for page in 0..(end - start) / PAGE_SIZE
+        vmm_quarantine_leaf_in(pml4, start + page * PAGE_SIZE)
+    g_slab_released[g_slab_released_count] = start
+    g_slab_released_count += 1
+
+# One flush everywhere, then every released slab's frames back. The slab
+# heap gives the slots back only after this returns.
+fn slab_settle()
+    if g_slab_released_count == 0
+        return
+    heap_flush_everywhere(HEAP_SLAB_BASE, 0)
+    let pml4: u64 = vmm_kernel_pml4()
+    for i in 0..g_slab_released_count
+        let start: u64 = g_slab_released[i]
+        for page in 0..SLAB_BYTES / PAGE_SIZE
+            let taken: Option<u64> = vmm_take_quarantined_in(pml4, start + page * PAGE_SIZE)
+            match taken
+                Some(phys) =>
+                    pmm_free_page(phys)
+                    heap_grown_add(-1)
+                None => pass
+    g_slab_released_count = 0

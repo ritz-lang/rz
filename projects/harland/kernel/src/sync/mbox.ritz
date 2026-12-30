@@ -32,11 +32,15 @@
 #             every move from the `on` words, so a sender with a wake still
 #             in the ring posts no second one (move.claim, wake.clear)
 #   publish   1 NET_PUBLISH machine-wide (net.ritz gates the second post)
+#   heap      1 HEAP_RETURN machine-wide, AP to BSP only (mm/heap_return.ritz:
+#             one drain asked at a time, cleared only as the drain runs)
 #
 # The ping and the pong go opposite ways. The worst pair is a sender with a
 # timed-out ping window left in a silent CPU's ring that then sends it a
 # no-timeout request: PING_WINDOW + 1 request + 1 reply + 1 wake + 1 publish
-# = 8, exactly MBOX_CREDIT, with no slack. A new message kind, or a wider
+# = 8, exactly MBOX_CREDIT, with no slack. HEAP_RETURN only goes to the
+# BSP, which no AP pings, so an AP's share of the BSP's ring is at most 1
+# request + 1 reply + 1 wake + 1 publish + 1 heap return = 5. A new message kind, or a wider
 # PING_WINDOW, needs MBOX_CREDIT raised with it. The bound holds whichever
 # CPUs send, so a ring never fills and a sender never retries a post: a post
 # past its credit stops instead.
@@ -150,6 +154,10 @@ pub const MBOX_OBJECT_DONE: u32 = 15     # arg[0] the request id, arg[1] leaves 
 # what it took (cap_revoke_serve).
 pub const MBOX_CAP_REVOKE: u32 = 16
 pub const MBOX_CAP_REVOKE_DONE: u32 = 17    # arg[0] the request id, arg[1..2] what was taken
+# One-way, AP to BSP, no reply: run a heap drain (mm/heap.ritz
+# heap_return_serve, registered with mbox_set_heap_return). Its waiter
+# watches the drain counters, not a message (mm/heap_return.ritz).
+pub const MBOX_HEAP_RETURN: u32 = 18
 
 # A reply's flag: the process the request named had left this CPU before it
 # was served, so nothing was done; the sender asks the CPU it is on now. Only
@@ -217,6 +225,13 @@ var mbox_kept_publish: [64]Option<MboxMsg>
 # sends CALL, one at a time, and sends nothing more to a CPU that left one
 # unanswered (sync/mbox_req.ritz).
 var mbox_kept_call: [64]Option<MboxMsg>
+# The HEAP_RETURN a wait took, kept for this CPU's next drain (the owner
+# alone). One is enough: one drain is asked at a time, machine-wide.
+var mbox_kept_heap_return: [64]Option<MboxMsg>
+# Runs a HEAP_RETURN on the BSP; None until the boot registers the heap's.
+var mbox_heap_return: Option<fn()> = None
+# This CPU is inside mbox_wait_drain (the owner alone).
+var mbox_drain_waiting: [64]bool
 # The kind of the request whose handler this CPU runs (the owner alone): a
 # handler never waits, and mbox_wait checks it.
 var mbox_serving: [64]Option<u32>
@@ -277,6 +292,8 @@ pub fn mbox_init()
             mbox_owed_count[owed_index(cpu, from)] = 0
         mbox_kept_publish[cpu] = None
         mbox_kept_call[cpu] = None
+        mbox_kept_heap_return[cpu] = None
+        mbox_drain_waiting[cpu] = false
         mbox_kept_edits[cpu] = 0
         mbox_serving[cpu] = None
         mbox_chasing[cpu] = 0
@@ -407,6 +424,8 @@ pub fn mbox_has_work(cpu: i32) -> bool
         return true
     if mbox_kept_publish[cpu].is_some() or mbox_kept_call[cpu].is_some()
         return true
+    if mbox_kept_heap_return[cpu].is_some()
+        return true
     if mbox_kept_edits[cpu] != 0
         return true
     atomic_load(@(*slot_of(cpu, mbox_head[cpu])).seq) == mbox_head[cpu] + 1
@@ -467,14 +486,14 @@ pub fn mbox_owed(to: i32, from: i32) -> u64
 enum Level
     Flush       # touches only this CPU's TLB, or nothing: PING, KERNEL_INVLPG
     Edit        # changes owner state: UNMAP, OBJECT, CAP_INSERT, CAP_REVOKE
-    SafePoint   # served only by a drain: CALL, NET_PUBLISH
+    SafePoint   # served only by a drain: CALL, NET_PUBLISH, HEAP_RETURN
 
 # The level of request `kind`; None for a reply or a wake.
 fn level_of(kind: u32) -> Option<Level>
     match kind
         MBOX_PING | MBOX_KERNEL_INVLPG => Some(Level.Flush)
         MBOX_UNMAP | MBOX_OBJECT | MBOX_CAP_INSERT | MBOX_CAP_REVOKE => Some(Level.Edit)
-        MBOX_CALL | MBOX_NET_PUBLISH => Some(Level.SafePoint)
+        MBOX_CALL | MBOX_NET_PUBLISH | MBOX_HEAP_RETURN => Some(Level.SafePoint)
         _ => None
 
 # The level of a wait for reply `kind`: a flush ack's wait may run in the
@@ -504,12 +523,18 @@ fn serve(me: i32, msg: MboxMsg)
     mbox_handle(msg)
     mbox_serving[me] = None
 
-# Keep request `msg` for the drain: the one CALL, the one NET_PUBLISH, or
-# its sender's one edit. A second is a broken bound, and stops the kernel.
+# Keep request `msg` for the drain: the one CALL, the one NET_PUBLISH, the
+# one HEAP_RETURN, or its sender's one edit. A second is a broken bound, and
+# stops the kernel.
 fn keep(me: i32, msg: MboxMsg)
     let from: i32 = msg.from as i32
     if msg.kind == MBOX_NET_PUBLISH
         mbox_kept_publish[me] = Some(msg)
+    else if msg.kind == MBOX_HEAP_RETURN
+        if mbox_kept_heap_return[me].is_some()
+            log_broken("a second heap return to keep: from cpu ", from as i64)
+            unreachable("a CPU was sent two heap returns at once")
+        mbox_kept_heap_return[me] = Some(msg)
     else if msg.kind == MBOX_CALL
         if mbox_kept_call[me].is_some()
             log_broken("a second CALL to keep: from cpu ", from as i64)
@@ -603,6 +628,92 @@ pub fn mbox_wait_turn()
     match mbox_take(me)
         Some(m) => met_in_wait(me, Level.Edit, m)
         None => cpu_pause()
+
+# Run every HEAP_RETURN this CPU takes with `serve` (mm/heap.ritz
+# heap_return_serve). Set once on the BSP before any AP starts.
+pub fn mbox_set_heap_return(serve: fn())
+    mbox_heap_return = Some(serve)
+
+# How a drain wait (mbox_wait_drain) ended.
+pub enum DrainWaitEnd
+    Covered         # a drain covered the ticket
+    InHandler       # refused: this CPU runs a request's handler
+    LockHeld        # refused: this CPU holds a lock
+    InDrainWait     # refused: this CPU is already in a drain wait
+    HeldRequest     # gave up at once: this CPU keeps an edit or a CALL
+    MetRequest      # gave up: a request above Flush came, kept for the drain
+    Deadline        # gave up: `until` passed
+
+# Whether this CPU may wait for another now: not in a request's handler, no
+# lock held, not already in a drain wait. A wait it may not run would stop
+# the kernel (waiting_cpu).
+pub fn mbox_can_wait() -> bool
+    match drain_wait_refusal(cpu_index())
+        Some(_) => false
+        None => true
+
+fn drain_wait_refusal(me: i32) -> Option<DrainWaitEnd>
+    if not valid_cpu(me)
+        unreachable("a mailbox wait on no CPU")
+    if mbox_serving[me].is_some()
+        return Some(DrainWaitEnd.InHandler)
+    if spin_held_count(me) != 0
+        return Some(DrainWaitEnd.LockHeld)
+    if mbox_drain_waiting[me]
+        return Some(DrainWaitEnd.InDrainWait)
+    None
+
+# Whether this CPU keeps an edit or a CALL: its sender may be waiting on
+# this CPU, and is answered only at this CPU's next safe point.
+fn holds_kept_request(me: i32) -> bool
+    mbox_kept_edits[me] != 0 or mbox_kept_call[me].is_some()
+
+# Wait for a heap drain that covers `ticket` (`covers`, mm/heap_return.ritz)
+# until `until` passes, serving only flushes (SMP_USER.md §2 "The drain
+# wait"; test/test_smp_proto.ritz case_drain). Only a safe point runs a
+# drain, so the wait gives up whenever the BSP might be waiting on this CPU
+# for more than a flush: at once while this CPU keeps an edit or a CALL, and
+# as soon as a request above Flush arrives, which it keeps. What it kept is
+# answered at this CPU's next safe point. Refused, before taking anything,
+# where no wait may run: in a handler, with a lock held, or inside another
+# drain wait (an interrupt's kalloc inside this one).
+pub fn mbox_wait_drain(ticket: u64, covers: fn(u64) -> bool, until: u64) -> DrainWaitEnd
+    let me: i32 = cpu_index()
+    match drain_wait_refusal(me)
+        Some(refused) => return refused
+        None => pass
+    if holds_kept_request(me)
+        return DrainWaitEnd.HeldRequest
+    mbox_drain_waiting[me] = true
+    let end: DrainWaitEnd = drain_wait_loop(me, ticket, covers, until)
+    mbox_drain_waiting[me] = false
+    end
+
+fn drain_wait_loop(me: i32, ticket: u64, covers: fn(u64) -> bool, until: u64) -> DrainWaitEnd
+    while true
+        if covers(ticket)
+            return DrainWaitEnd.Covered
+        match mbox_take(me)
+            Some(m) =>
+                if met_in_drain_wait(me, m)
+                    return DrainWaitEnd.MetRequest
+            None =>
+                if deadline_passed(until)
+                    return DrainWaitEnd.Deadline
+                cpu_pause()
+
+# A message a drain wait took: a flush is served, a request above Flush is
+# kept for the drain and the wait gives up (true), and anything else is met
+# as a flush wait meets it.
+fn met_in_drain_wait(me: i32, m: MboxMsg) -> bool
+    match level_of(m.kind)
+        Some(level) =>
+            if level != Level.Flush
+                keep(me, m)
+                return true
+            serve(me, m)
+        None => met_in_wait(me, Level.Flush, m)
+    false
 
 # Wait (mbox_wait) for the `kind` reply from CPU `from` to request `id`, as
 # long as it takes; a `kind` reply to another request is a late one, dropped.
@@ -740,6 +851,10 @@ fn mbox_handle(msg: MboxMsg)
     else if msg.kind == MBOX_NET_PUBLISH
         # No reply: the sender left before this ran (NetPublishAsync).
         net_publish_serve(msg.pid, msg.arg[0])
+    else if msg.kind == MBOX_HEAP_RETURN
+        match mbox_heap_return
+            Some(run) => run()
+            None => unreachable("a heap return before the heap registered its handler")
     else if not is_wake(msg.kind)
         # CALL_DONE, PONG, UNMAP_DONE and KERNEL_INVLPG_DONE are taken by
         # their waiter (apcall.ritz, mm/tlb.ritz); one that reaches the
@@ -787,6 +902,11 @@ pub fn mbox_drain()
     let publish: Option<MboxMsg> = mbox_kept_publish[me]
     mbox_kept_publish[me] = None
     match publish
+        Some(msg) => mbox_handle(msg)
+        None => pass
+    let heap_return: Option<MboxMsg> = mbox_kept_heap_return[me]
+    mbox_kept_heap_return[me] = None
+    match heap_return
         Some(msg) => mbox_handle(msg)
         None => pass
     while true

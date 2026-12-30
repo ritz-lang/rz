@@ -26,11 +26,16 @@ import mm.vmm {
 }
 import loader.shared { program_reclaim }
 import loader.shared_selftest { spawn_share_self_test }
+import mm.heap_bench { heap_pair_bench }
 import mm.heap {
-    KERNEL_VIRT_BASE, HEAP_START, HEAP_END, HEAP_LARGE_BASE, HEAP_LARGE_MIN, kalloc,
-    kfree, heap_get_free, heap_free_block_bytes, heap_get_used, heap_check, heap_grown_pages,
-    heap_large_pages, heap_trim
+    kalloc, kfree, heap_get_free, heap_free_block_bytes, heap_get_used, heap_check,
+    heap_large_pages, heap_trim, heap_drain_all
 }
+import mm.heap_pages { heap_grown_pages }
+import mm.heap_layout {
+    KERNEL_VIRT_BASE, HEAP_START, HEAP_END, HEAP_ARENA_BASE, HEAP_LARGE_BASE, HEAP_LARGE_MIN
+}
+import mm.slab { SLAB_MAX_OBJECT }
 import ipc.message { Message, MSG_FLAG_NONE }
 import ipc.channel { ChannelEndpoint, ChannelPair, channel_create, channel_send, channel_recv, channel_close, channel_debug_print }
 import ipc.cap_selftest { ipc_cap_selftest }
@@ -169,8 +174,9 @@ import driver_abi.link { link_publish }
 # "[boot-test] N passed, M failed" summary, which tools/test_tier1_boot.sh
 # asserts. A failure is a KERNEL PANIC: every boot gate fails on one.
 
-# The test patterns and addresses: the page past the heap's window, which
-# nothing else maps, and the kernel's load address seen through both maps.
+# The test patterns and addresses: the page past the heap's window, in a
+# page directory no heap band shares (it is mapped without the heap's lock,
+# after the APs start), and the kernel's load address seen through both maps.
 const VMM_TEST_VADDR: u64 = HEAP_END
 const VMM_TEST_PATTERN: u64 = 0xDEADBEEFCAFEBABE
 const KERNEL_LOAD_PHYS: u64 = 0x100000
@@ -189,9 +195,10 @@ const HEAP_SMALL_TEST_BLOCKS: i64 = 256
 # The largest small request: one byte under a large block.
 const HEAP_SMALL_TEST_BYTES: u64 = HEAP_LARGE_MIN - 1
 # Pieces freed one by one that a single request as large as all of them
-# must fit, merged, without the arena growing.
-const HEAP_MERGE_TEST_PIECES: i64 = 200
-const HEAP_MERGE_TEST_PIECE_BYTES: u64 = 500
+# must fit, merged, without the arena growing: each past the slabs' largest,
+# so the arena serves them, and all of them under a large block.
+const HEAP_MERGE_TEST_PIECES: i64 = 24
+const HEAP_MERGE_TEST_PIECE_BYTES: u64 = SLAB_MAX_OBJECT + 0x1000
 # Large blocks allocated and freed in turn: the PMM gets every page back.
 const HEAP_RECLAIM_TEST_ROUNDS: i64 = 20
 const HEAP_RECLAIM_TEST_BYTES: u64 = 0x800000
@@ -249,10 +256,12 @@ struct PageMark
     large: u64                  # heap_large_pages()
 
 # Programs nobody runs keep their pages for the next spawn: they are dropped
-# first, so a window holds only what its own work left.
+# first, and every page the heap has freed goes back, so a window holds only
+# what its own work left.
 fn page_mark() -> PageMark
     while program_reclaim()
         pass
+    heap_drain_all()
     PageMark { free: pmm_get_free_pages(), grown: heap_grown_pages(), large: heap_large_pages() }
 
 # What a window of work did to the PMM, from a mark before it to one after.
@@ -308,17 +317,19 @@ fn heap_growth_self_test() -> bool
     klog("\n")
     held.kept() == 0 and held.large_held() > 0 and freed.kept() == 0 and freed.large_held() == 0
 
-# Each half of the heap's window holds every frame the PMM has, so RAM, not
-# the window, is what bounds the kernel heap; and its PML4 slot is not
-# user-reachable.
+# The arena's band and the large blocks' each hold every frame the PMM has,
+# so RAM, not the window, is what bounds the kernel heap; and its PML4 slot
+# is not user-reachable.
 fn heap_window_self_test() -> bool
-    let window_pages: u64 = (HEAP_LARGE_BASE - HEAP_START) / PAGE_SIZE
+    let arena_pages: u64 = (HEAP_LARGE_BASE - HEAP_ARENA_BASE) / PAGE_SIZE
+    let large_pages: u64 = (HEAP_END - HEAP_LARGE_BASE) / PAGE_SIZE
+    let window_pages: u64 = if arena_pages < large_pages then arena_pages else large_pages
     let ram_pages: u64 = pmm_get_total_pages()
     let slot: u64 = vmm_read_pml4_entry(vmm_kernel_pml4(), vmm_pml4_index(HEAP_START))
     let kernel_only: bool = (slot & PTE_PRESENT) != 0 and (slot & PTE_USER) == 0
     klog("  window: ")
     klog_dec(window_pages as i64)
-    klog(" pages a half for ")
+    klog(" pages a band for ")
     klog_dec(ram_pages as i64)
     klog(" pages of RAM, PML4 entry ")
     klog_hex(slot)
@@ -405,7 +416,7 @@ fn heap_merge_self_test() -> bool
         klog("  merge: kalloc of the carrier failed\n")
         return false
     kfree(carrier)
-    var pieces: [200]*u8 = [null; 200]            # HEAP_MERGE_TEST_PIECES
+    var pieces: [24]*u8 = [null; 24]              # HEAP_MERGE_TEST_PIECES
     for i in 0..HEAP_MERGE_TEST_PIECES
         pieces[i] = kalloc(HEAP_MERGE_TEST_PIECE_BYTES)
         if pieces[i] == null
@@ -472,6 +483,7 @@ fn heap_self_test() -> bool
     let short_growth: bool = heap_short_growth_self_test()
     let merged: bool = heap_merge_self_test()
     let reclaimed: bool = heap_reclaim_self_test()
+    heap_pair_bench()
     let intact: bool = alloc4 != 0 as *u8 and read_back == HEAP_TEST_PATTERN and heap_check()
     let shrinks: bool = short_large and short_growth
     intact and window and grown and ceiling and shrinks and merged and reclaimed
@@ -2161,10 +2173,9 @@ fn drv_mmio_map_self_test() -> bool
 # DRV_DMA_BASE. The stub (mode 22) checks the refusals (Perm, Inval, NoMem
 # over 4 MiB, Fault), that the first run is zeroed at the window base with
 # { iova 0, size 8192 } copied out, and that the next follows it. Its exit
-# must give every page back but those the kernel heap grew by (the runs are
-# freed once, by the PML4's teardown). The heap is trimmed first, so the
-# spawn's kallocs must grow it again inside the window and the count is
-# shown exact under growth. Fresh RAM reads
+# must give every page back (the runs are freed once, by the PML4's
+# teardown), and so must the heap: the closing mark drains, and a page the
+# spawn's kallocs grew it by is back by then. Fresh RAM reads
 # zero anyway, so the test then dirties the lowest free run of
 # DMA_DIRTY_PAGES and frees it: the PMM allocates lowest-first, so the
 # spawn's pages and then the stub's run come out of that block, and only
@@ -2212,7 +2223,7 @@ fn drv_dma_alloc_self_test() -> bool
     klog(", ")
     window.log()
     klog("\n")
-    status == 0 and window.heap_grew() > 0 and window.kept() == 0 and window.large_held() == 0
+    status == 0 and window.spent() == 0 and window.large_held() == 0
 
 # drv-dma-free (RING1_DRIVER.md §5): DrvDmaFree gives a run back,
 # and a later DrvDmaAlloc of the same process and device reuses its range.
