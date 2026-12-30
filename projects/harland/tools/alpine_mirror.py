@@ -26,6 +26,7 @@ any other failure.
 import argparse
 import http.server
 import os
+import re
 import ssl
 import sys
 import tarfile
@@ -52,20 +53,29 @@ def tar_member(tar, name):
 
 
 def minirootfs_facts(path):
-    """The release branch (`v3.25`) and every name the installed db provides."""
+    """The release branch (`v3.25`) and the installed db, as Installed."""
     with tarfile.open(path, "r:gz") as tar:
         release = tar_member(tar, "etc/alpine-release").decode().strip()
         installed = tar_member(tar, "lib/apk/db/installed").decode("utf-8", "replace")
     parts = release.split(".")
     if len(parts) < 2:
         raise SystemExit("not an Alpine release: " + release)
-    provided = set()
-    for entry in parse_index(installed):
-        provided.add(entry["P"][0])
-        for item in entry.get("p", []):
-            for prov in item.split():
-                provided.add(prov.split("=", 1)[0])
-    return "v" + parts[0] + "." + parts[1], provided
+    return "v" + parts[0] + "." + parts[1], Installed(parse_index(installed))
+
+
+class Installed(dict):
+    """{provided name: version or None} of an apk installed db, for each
+    installed package and each of its provides (None for a provide with no
+    version, which meets no versioned dependency), and the db's `entries`
+    as parse_index reads them, so `closure` can find what pins a package
+    it replaces."""
+
+    def __init__(self, entries):
+        super().__init__()
+        self.entries = entries
+        for entry in entries:
+            for name, version in offers(entry).items():
+                self.setdefault(name, version)
 
 
 def parse_index(text):
@@ -91,16 +101,75 @@ def read_index(path):
         return parse_index(member.read().decode("utf-8", "replace"))
 
 
+DEP = re.compile(r"(!?)([^<>=~]+)([<>=~]*)(.*)")
+VERSION = re.compile(r"([0-9]+(?:\.[0-9]+)*)([a-z]?)((?:_[a-z]+[0-9]*)*)(?:-r([0-9]+))?$")
+# apk's suffix order: the pre-release ones sort before the bare version
+# (rank 0), the rest after it.
+SUFFIX_RANK = {"alpha": -4, "beta": -3, "pre": -2, "rc": -1,
+               "cvs": 1, "svn": 2, "git": 3, "hg": 4, "p": 5}
+
+
+def parse_dep(dep):
+    """An apk dependency (`!name`, `name`, `name=1.2-r3`, `so:x>=1`,
+    `name~1.2`) as (conflict, name, operator, version)."""
+    conflict, name, op, version = DEP.match(dep).groups()
+    return conflict == "!", name, op, version
+
+
 def dep_name(dep):
-    for sep in ("=", ">", "<", "~"):
-        dep = dep.split(sep, 1)[0]
-    return dep
+    return parse_dep(dep)[1]
+
+
+def version_key(version):
+    """A sort key for an apk version: components, letter, suffixes,
+    revision. A version apk would not write sorts by its text, last."""
+    m = VERSION.match(version)
+    if m is None:
+        return ((1,), version)
+    parts, letter, suffixes, revision = m.groups()
+    sufs = []
+    for suf in suffixes.split("_")[1:]:
+        word = suf.rstrip("0123456789")
+        sufs.append((SUFFIX_RANK.get(word, 0), int(suf[len(word):] or 0)))
+    # The bare version sits between the pre-release and post-release
+    # suffixes: a (0, 0) terminator ranks it there against a longer list.
+    sufs.append((0, 0))
+    return ((0,), tuple(int(p) for p in parts.split(".")), letter, tuple(sufs), int(revision or 0))
+
+
+def version_cmp(a, b):
+    ka, kb = version_key(a), version_key(b)
+    return (ka > kb) - (ka < kb)
+
+
+def satisfies(have, op, want):
+    """Whether version `have` (None: unversioned) meets `op want`."""
+    if op == "":
+        return True
+    if have is None:
+        return False
+    if "~" in op:
+        return have == want or (have.startswith(want) and not have[len(want)].isdigit())
+    c = version_cmp(have, want)
+    return ("=" in op and c == 0) or ("<" in op and c < 0) or (">" in op and c > 0)
+
+
+def offers(entry):
+    """{name: version or None} an index entry offers: itself and its provides."""
+    out = {entry["P"][0]: entry["V"][0] if entry.get("V") else None}
+    for item in entry.get("p", []):
+        for prov in item.split():
+            name, _, version = prov.partition("=")
+            out.setdefault(name, version or None)
+    return out
 
 
 def closure(entries, provided, names):
-    """`names`, every package they need that `provided` lacks, and every
-    package whose install_if they satisfy (`git-init-template` with `git`),
-    in order: what `apk add` of `names` fetches."""
+    """`names`, every package they need that the installed versions in
+    `provided` (an Installed) do not meet, every installed package that
+    pins one of those to a version no longer served, and every package
+    whose install_if they satisfy (`git-init-template` with `git`), in
+    order: what `apk add` of `names` fetches."""
     by_name = {e["P"][0]: e for e in entries}
     provider = {}
     for e in entries:
@@ -109,19 +178,41 @@ def closure(entries, provided, names):
                 provider.setdefault(dep_name(prov), e["P"][0])
     wanted = []
 
+    def source_of(name, dep):
+        source = dep if dep in by_name else provider.get(dep)
+        if source is None:
+            raise SystemExit(name + " needs " + dep + ", which no package provides")
+        return source
+
     def needs(name):
         entry = by_name.get(name)
         if entry is None:
             raise SystemExit(name + " is absent from the Alpine indexes")
         for item in entry.get("D", []):
             for dep in item.split():
-                need = dep_name(dep)
-                if dep.startswith("!") or need in provided:
+                conflict, need, op, version = parse_dep(dep)
+                if conflict or (need in provided and satisfies(provided[need], op, version)):
                     continue
-                source = need if need in by_name else provider.get(need)
-                if source is None:
-                    raise SystemExit(name + " needs " + dep + ", which no package provides")
-                yield source
+                yield source_of(name, need)
+
+    def repinned():
+        """Installed packages whose dependency a served package no longer
+        meets (musl-utils pinning `musl=r7` once musl r9 is served): apk
+        upgrades them too."""
+        served = {}
+        for name in wanted:
+            for prov, version in offers(by_name[name]).items():
+                served.setdefault(prov, version)
+        for entry in provided.entries:
+            name = entry["P"][0]
+            if name in wanted:
+                continue
+            for item in entry.get("D", []):
+                for dep in item.split():
+                    conflict, need, op, version = parse_dep(dep)
+                    if not conflict and need in served and not satisfies(served[need], op, version):
+                        yield source_of(name, name)
+                        break
 
     todo = list(names)
     while todo:
@@ -130,7 +221,8 @@ def closure(entries, provided, names):
             if name not in wanted:
                 wanted.append(name)
                 todo.extend(needs(name))
-        have = provided | set(wanted)
+        todo.extend(n for n in repinned() if n not in todo)
+        have = set(provided) | set(wanted)
         for e in entries:
             conds = [dep_name(c) for item in e.get("i", []) for c in item.split()]
             if conds and e["P"][0] not in have and all(c in have for c in conds):
