@@ -28,8 +28,9 @@
 #   depot takes its cached objects back first; one emptied that way goes on
 #   the empty list instead.
 # - It is bounded: slab_cache_cap objects a class, SLAB_CACHE_BYTES of them
-#   at most. A free into a full cache spills its oldest half onto their
-#   slabs first. flush_cache empties it: the CPU runs that at its idle
+#   at most. A free into a full cache takes its oldest half out, caches the
+#   object, and only then puts that half back on their slabs, whose lists
+#   may then give one up. flush_cache empties it: the CPU runs that at its idle
 #   point, and reclaim runs it first, so an idle CPU's cache holds no slab
 #   back from returning.
 #
@@ -130,6 +131,11 @@ pub struct SlabsReturned
 struct CachedObject
     at: u64
     index: i64
+
+# The oldest objects of a class's cache, out of it, still stashed.
+struct Spilled
+    objects: [SLAB_CACHE_MAX]CachedObject
+    count: i64
 
 struct ClassCache
     partial: SlabRing           # the head is the current slab
@@ -535,13 +541,23 @@ impl SlabHeap
         match s.stash(index)
             Ok(_) => pass
             Err(e) => return Err(free_error(e))
-        if self.percpu[cpu].classes[k].cached == cap
-            self.spill(cpu, k, (cap + 1) / 2)
+        if self.percpu[cpu].classes[k].cached < cap
+            self.cache_push(cpu, k, addr, index)
+            return Ok(())
+        # The object is in the cache before any slab moves list: putting
+        # the spill back may give `s` up, which takes its cached objects back.
+        let out: Spilled = self.spill_out(cpu, k, (cap + 1) / 2)
+        self.cache_push(cpu, k, addr, index)
+        self.put_back(cpu, @out)
+        Ok(())
+
+    # A stashed object of a slab `cpu` owns, onto its class `k` cache, which
+    # has room.
+    fn cache_push(self: @&SlabHeap, cpu: i32, k: i64, addr: u64, index: i64)
         let c: @&ClassCache = @&self.percpu[cpu].classes[k]
         let n: i64 = c.cached
         c.objects[n] = CachedObject { at: addr, index: index }
         c.cached = n + 1
-        Ok(())
 
     # `s`, which an object just went back to, onto the list its live count
     # puts it on: partial, empty (the oldest past the keep retired), or past
@@ -595,23 +611,37 @@ impl SlabHeap
             self.depot_give(s)
 
     # The oldest `n` objects of `cpu`'s class `k` cache back on their slabs.
-    # Every object goes back before any slab moves list: a slab given up as
-    # one is relisted must have none of the batch still to come.
     fn spill(self: @&SlabHeap, cpu: i32, k: i64, n: i64)
+        let out: Spilled = self.spill_out(cpu, k, n)
+        self.put_back(cpu, @out)
+
+    # The oldest `n` objects of `cpu`'s class `k` cache, out of it. No slab
+    # moves list: put_back does that, once whatever else is going into the
+    # cache is in it.
+    fn spill_out(self: @&SlabHeap, cpu: i32, k: i64, n: i64) -> Spilled
         let c: @&ClassCache = @&self.percpu[cpu].classes[k]
-        var out: [SLAB_CACHE_MAX]CachedObject = [CachedObject { at: 0, index: 0 }; SLAB_CACHE_MAX]
+        var out: Spilled = Spilled {
+            objects: [CachedObject { at: 0, index: 0 }; SLAB_CACHE_MAX], count: n
+        }
         for i in 0..n
-            out[i] = c.objects[i]
+            out.objects[i] = c.objects[i]
         for i in n..c.cached
             c.objects[i - n] = c.objects[i]
         c.cached = c.cached - n
+        out
+
+    # Spilled objects back on their slabs, then their slabs relisted. Every
+    # object goes back before any slab moves list: a slab given up as one is
+    # relisted must have none of the batch still to come.
+    fn put_back(self: @&SlabHeap, cpu: i32, out: @Spilled)
+        let n: i64 = out.count
         for i in 0..n
-            let back: Slab = Slab.holding(out[i].at)
+            let back: Slab = Slab.holding(out.objects[i].at)
             if not back.is_owned_by(cpu)
                 unreachable("a cached object's slab left its CPU with the object cached")
-            back.unstash_free(out[i].at, out[i].index)
+            back.unstash_free(out.objects[i].at, out.objects[i].index)
         for i in 0..n
-            let s: Slab = Slab.holding(out[i].at)
+            let s: Slab = Slab.holding(out.objects[i].at)
             # An earlier one of the batch may have settled this slab already.
             if s.is_owned_by(cpu)
                 match s.list()
