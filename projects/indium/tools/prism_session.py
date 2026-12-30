@@ -1026,6 +1026,13 @@ def typed_lf_line(text: str) -> str:
 # SESSION_KEPT_S; Alt+Shift+Q then logs out, and the login comes back in the
 # same process.
 LAST_EXIT = typed_line("exit")
+# A command three rows long or more on the bottom row, where the numbered
+# lines left the prompt: rzsh wraps it as the terminal does, so the rows
+# from the prompt down show every letter, and so does echo's output.
+LONG_LETTERS = "".join(chr(ord("a") + i % 26) for i in range(450))
+LONG_COMMAND = "echo " + LONG_LETTERS
+LONG_KEYS = typed_line(LONG_COMMAND).removesuffix(" ret")
+LONG_RUN = "ret"
 SESSION_KEPT_S = 2.0
 ALT_SHIFT_Q = "alt-shift-q"
 
@@ -2528,6 +2535,37 @@ def numbered_lines(lines: list[str]) -> list[int]:
 
 def numbered_done(lines: list[str]) -> bool:
     return NUMBERED_COUNT in numbered_lines(lines) and lines_end_at_prompt(lines)
+
+
+def typed_rows(lines: list[str]) -> list[str] | None:
+    """The rows from the last prompt line to the last line with text."""
+    shown = [line for line in lines if line]
+    starts = [i for i, line in enumerate(shown) if starts_with_prompt(line)]
+    return None if not starts else shown[starts[-1]:]
+
+
+def long_line_shown(lines: list[str]) -> bool:
+    """Whether the bottom rows show LONG_COMMAND typed at a prompt, wrapped
+    over three rows or more, every row but the last full."""
+    rows = typed_rows(lines)
+    if rows is None or len(rows) < 3:
+        return False
+    if any(len(row) != len(rows[0]) for row in rows[:-1]):
+        return False
+    return prompt_command("".join(rows)) == LONG_COMMAND
+
+
+def long_output_shown(lines: list[str]) -> bool:
+    """Whether echo's LONG_LETTERS fill the rows above a fresh prompt."""
+    shown = [line for line in lines if line]
+    if not shown or not is_prompt(shown[-1]):
+        return False
+    text = ""
+    for row in reversed(shown[:-1]):
+        if starts_with_prompt(row):
+            break
+        text = row + text
+    return text == LONG_LETTERS
 
 
 def lines_end_at_prompt(lines: list[str]) -> bool:
@@ -6587,6 +6625,22 @@ def watch(args: argparse.Namespace) -> int:
                 continue
             if phase == "logout-prompt":
                 if ends_at_bare_prompt(lines):
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LONG_KEYS))
+                    phase = "long-typed"
+                time.sleep(0.1)
+                continue
+            if phase == "long-typed":
+                if long_line_shown(lines):
+                    save(shots, "long-line", shot, text)
+                    print("LONG LINE every letter on the rows it wraps to")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LONG_RUN))
+                    phase = "long-run"
+                time.sleep(0.1)
+                continue
+            if phase == "long-run":
+                if long_output_shown(lines):
+                    save(shots, "long-output", shot, text)
+                    print("LONG LINE echoed")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LAST_EXIT))
                     empty_since = 0.0
                     phase = "last-exit"

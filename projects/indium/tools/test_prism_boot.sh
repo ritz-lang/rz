@@ -18,7 +18,8 @@
 # split session (`-- mode=prism-v2`). The session starts one interactive
 # /bin/rzsh on a pseudo-terminal:
 # each key is forwarded as it arrives, so the shell echoes it before Enter,
-# `clear` clears the screen, and a full-screen program (buddhafinger) draws
+# `clear` clears the screen, a command three rows long typed on the bottom
+# row shows every letter, and a full-screen program (buddhafinger) draws
 # into the session.
 #
 # QEMU runs the translating machine of `make prism` (q35, an
@@ -1152,6 +1153,7 @@ stage_session() {
                       'TOOL echo $HOME $USER $LOGNAME $SHELL' "TOOL ssh-keygen -l" \
                       "TOOL /bin/deckard --help" "TOOL /bin/grab --help" "TOOL /bin/ssh-keygen -h" \
                       "CTRL-C stopped ping" "TILING both tiles" "TILING closed, one pane fills the screen" \
+                      "LONG LINE every letter on the rows it wraps to" "LONG LINE echoed" \
                       "${CHORD_MARKERS[@]}" \
                       "KEYLAG login" "KEYLAG relogin" \
                       "DENIED" "DESKTOP empty with the clock, no terminal" \

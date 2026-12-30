@@ -1467,6 +1467,27 @@ def _waits_for_the_numbered_lines_then_reads_scrollback():
     assert ps.scrolled_back(page_up + ["line 200"], lowest) is None
 
 
+def _reads_a_long_line_wrapped_at_the_bottom():
+    """A command typed at the bottom row fills whole rows from the prompt
+    down; one with a letter lost at a wrap, or on two rows, is not shown."""
+    ps = _prism_session()
+    typed = "~> " + ps.LONG_COMMAND
+    width = 160
+    rows = [typed[i:i + width] for i in range(0, len(typed), width)]
+    above = [f"line {n}" for n in range(190, 201)]
+    assert len(rows) >= 3
+    assert ps.long_line_shown(above + rows)
+    lost = rows[:]
+    lost[0] = lost[0][:-1]
+    assert not ps.long_line_shown(above + lost), "a letter lost at the wrap"
+    assert not ps.long_line_shown(["~> echo abc"]), "one row"
+    letters = ps.LONG_LETTERS
+    out = [letters[i:i + width] for i in range(0, len(letters), width)]
+    assert ps.long_output_shown(above + rows + out + ["~>"])
+    assert not ps.long_output_shown(above + rows + out[:-1] + ["~>"]), "a row short"
+    assert not ps.long_output_shown(above + rows + out), "no prompt after it yet"
+
+
 def _tells_a_client_frame_from_the_session_terminal():
     """The nested demo owns the frame: its grey covers the session's first
     text row. The driver fails if the session painted over it (#5444)."""
@@ -2352,10 +2373,11 @@ def _decoder_cache_reads_what_the_pixels_say():
 @pytest.mark.unit
 def test_boot_driver_reads_the_screen():
     """The boot driver's frame readers, one row each (docs/TESTING.md's
-    case-table pattern): scrollback, the client frame and the cached
+    case-table pattern): scrollback, a long line, the client frame and the cached
     decoder."""
     assert_rows(lambda check: check(), [
         ("numbered-lines-then-scrollback", (_waits_for_the_numbered_lines_then_reads_scrollback,)),
+        ("long-line-wrapped-at-the-bottom", (_reads_a_long_line_wrapped_at_the_bottom,)),
         ("client-frame-vs-session-terminal", (_tells_a_client_frame_from_the_session_terminal,)),
         ("decoder-cache-matches-pixels", (_decoder_cache_reads_what_the_pixels_say,)),
     ])
