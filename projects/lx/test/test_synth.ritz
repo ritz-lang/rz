@@ -49,7 +49,7 @@ fn reclen_at(buf: [u8], at: i64) -> i64
 
 fn web() -> TaskView
     TaskView {
-        name: "nginx", pid: 7, ppid: 1, pgid: 7, sid: 1, uid: 101, gid: 101, threads: 1,
+        name: "nginx", pid: 7, tid: 7, ppid: 1, pgid: 7, sid: 1, uid: 101, gid: 101, threads: 1,
         signals: SigStatus {
             pending: 0x100, shared: 0x4000, blocked: 0x4002, ignored: 0x1000, caught: 0x4004a03,
         },
@@ -515,29 +515,133 @@ fn pid_path(path: StrView) -> PidPath
         Some(p) => p
         None =>
             assert false, "a /proc/<pid> path"
-            PidPath { pid: 0, hit: SynthHit.Missing }
+            PidPath { pid: None, tid: None, hit: SynthHit.Missing }
+
+# The node a /proc/<pid> path names. Fails the test when it names none.
+[[test_helper]]
+fn pid_node(path: StrView) -> Node
+    match pid_path(path).hit
+        Found(node) => node
+        NotSynth | Missing | FdInfo | Pts =>
+            assert false, "a node of the pid's directory"
+            Node.ProcRoot
+
+fn pid_missing(path: StrView) -> bool
+    match pid_path(path).hit
+        Missing => true
+        NotSynth | Found | FdInfo | Pts => false
 
 [[test]]
 fn test_proc_pid_path_names_the_pid_and_its_node() -> i32
     let stat: PidPath = pid_path("/proc/25/stat")
-    assert stat.pid == 25, "the pid"
-    match stat.hit
-        Found(node) =>
-            assert node == Node.ProcStat, "its stat"
-        NotSynth | Missing | FdInfo | Pts =>
-            assert false, "stat is there"
-    match pid_path("/proc/25").hit
-        Found(node) =>
-            assert node == Node.ProcSelf, "the directory"
-        NotSynth | Missing | FdInfo | Pts =>
-            assert false, "the directory is there"
-    match pid_path("/proc/25/maps").hit
-        Missing => pass
-        NotSynth | Found | FdInfo | Pts =>
-            assert false, "another process's maps are not given"
+    assert stat.pid.unwrap_or(0) == 25, "the pid"
+    assert stat.tid.is_none(), "the process's own file"
+    assert pid_node("/proc/25/stat") == Node.ProcStat, "its stat"
+    assert pid_node("/proc/25") == Node.ProcSelf, "the directory"
+    assert pid_node("/proc/25/") == Node.ProcSelf, "a trailing slash"
+    assert pid_missing("/proc/25/smaps"), "smaps is the caller's own"
     assert proc_pid_path("/proc/self/stat").is_none(), "self is not a pid"
     assert proc_pid_path("/proc/25x/stat").is_none(), "nor is 25x"
     assert proc_pid_path("/proc/").is_none(), "nor nothing"
+    0
+
+[[test]]
+fn test_proc_pid_path_gives_what_a_debugger_reads() -> i32
+    assert pid_node("/proc/25/mem") == Node.ProcMem, "mem"
+    assert pid_node("/proc/25/auxv") == Node.ProcAuxv, "auxv"
+    assert pid_node("/proc/25/maps") == Node.ProcMaps, "maps"
+    assert pid_node("/proc/25/status") == Node.ProcStatus, "status"
+    assert pid_node("/proc/25/task") == Node.ProcTask, "the threads' directory"
+    0
+
+[[test]]
+fn test_proc_pid_path_names_a_thread() -> i32
+    let mem: PidPath = pid_path("/proc/25/task/26/mem")
+    assert mem.pid.unwrap_or(0) == 25, "the process"
+    assert mem.tid.unwrap_or(0) == 26, "the thread"
+    assert pid_node("/proc/25/task/26/mem") == Node.ProcMem, "its mem"
+    assert pid_node("/proc/25/task/26/stat") == Node.ProcStat, "its stat"
+    assert pid_node("/proc/25/task/26/maps") == Node.ProcMaps, "its maps"
+    assert pid_node("/proc/25/task/26/auxv") == Node.ProcAuxv, "its auxv"
+    assert pid_node("/proc/25/task/26") == Node.ProcSelf, "its directory"
+    assert pid_missing("/proc/25/task/26/task"), "a thread has no threads"
+    assert pid_missing("/proc/25/task/026/stat"), "a tid has no leading zero"
+    assert pid_missing("/proc/25/task/x/stat"), "nor letters"
+    assert pid_missing("/proc/25/task//stat"), "nor is empty"
+    assert pid_node("/proc/25/task/") == Node.ProcTask, "a trailing slash names the directory"
+    0
+
+[[test]]
+fn test_proc_self_task_names_a_thread_of_the_caller() -> i32
+    let stat: PidPath = pid_path("/proc/self/task/26/stat")
+    assert stat.pid.is_none(), "the caller's process"
+    assert stat.tid.unwrap_or(0) == 26, "the thread"
+    assert pid_node("/proc/self/task/26/stat") == Node.ProcStat, "its stat"
+    assert pid_node("/proc/self/task/26/mem") == Node.ProcMem, "its mem"
+    assert proc_pid_path("/proc/self/task").is_none(), "the directory is the caller's own"
+    0
+
+[[test]]
+fn test_proc_self_has_mem_auxv_and_task() -> i32
+    assert found("/proc/self/mem") == Node.ProcMem, "mem"
+    assert found("/proc/self/auxv") == Node.ProcAuxv, "auxv"
+    assert found("/proc/self/task") == Node.ProcTask, "task"
+    assert found("/proc/self/task").class() == NodeClass.Dir, "task is a directory"
+    assert found("/proc/self/mem").class() == NodeClass.File, "mem is a file"
+    0
+
+[[test]]
+fn test_proc_self_lists_mem_auxv_and_task() -> i32
+    var buf: [1024]u8 = [0; 1024]
+    let n: i64 = match synth_dirents(Node.ProcSelf, @buf)
+        Ok(len) => len
+        Err(_) =>
+            assert false, "/proc/self fits"
+            0
+    var mem: bool = false
+    var auxv: bool = false
+    var task: bool = false
+    var at: i64 = 0
+    while at < n
+        let name: StrView = dirent_name(@buf, at)
+        if name.eq("mem")
+            mem = true
+        if name.eq("auxv")
+            auxv = true
+        if name.eq("task")
+            task = buf[at + 18] == DT_DIR
+        at += reclen_at(@buf, at)
+    assert mem, "mem is listed"
+    assert auxv, "auxv is listed"
+    assert task, "task is listed, a directory"
+    0
+
+[[test]]
+fn test_a_tracee_in_its_stop_is_traced_not_stopped() -> i32
+    var task: TaskView = web()
+    task.state = ProcState.Traced
+    var buf: [512]u8 = [0; 512]
+    var out: Fill = fill_into(@buf)
+    write_stat(@&out, @task)
+    assert out.view().starts_with("7 (nginx) t 1 "), "stat's letter"
+    var sbuf: [512]u8 = [0; 512]
+    var status: Fill = fill_into(@sbuf)
+    write_status(@&status, @task)
+    assert status.view().find("\nState:\tt (tracing stop)\n") < status.view().len, "status's words"
+    0
+
+[[test]]
+fn test_a_thread_view_gives_its_own_id() -> i32
+    var task: TaskView = web()
+    task.tid = 9
+    var buf: [512]u8 = [0; 512]
+    var out: Fill = fill_into(@buf)
+    write_stat(@&out, @task)
+    assert out.view().starts_with("9 (nginx) R 1 7 1 "), "stat gives the thread's id"
+    var sbuf: [512]u8 = [0; 512]
+    var status: Fill = fill_into(@sbuf)
+    write_status(@&status, @task)
+    assert status.view().find("\nTgid:\t7\nPid:\t9\n") < status.view().len, "status gives both"
     0
 
 [[test]]

@@ -111,7 +111,7 @@ import lib.synth {
     PID_LIMIT, MapRow, Node, NodeClass, PidRecords, SigStatus, SynthFs, SynthHit, TaskView,
     fd_dirents, pid_dirents, proc_self_fd, readlink_bytes, synth_dirents,
     node_of_device, pts_device, pts_dirents, pts_ino, synth_lookup_for, synth_text,
-    proc_pid_path, ProcState, write_children, write_fdinfo, write_maps,
+    proc_pid_path, PidPath, ProcState, write_children, write_fdinfo, write_maps,
     write_meminfo, write_net_dev, write_smaps, write_stat, write_status, write_uptime,
 }
 import lib.shootbatch {
@@ -212,7 +212,7 @@ import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
 import lib.readrun { FileRun, RunPiece, RUN_BYTES, run_span }
 import lib.execwords { ExecWords }
 import lib.stack {
-    EXEC_VECTOR_BYTES, StackPlan, plan_exec_stack, write_exec_vector, write_execfn,
+    EXEC_VECTOR_BYTES, SavedAuxv, StackPlan, plan_exec_stack, write_exec_vector, write_execfn,
     write_linux_argv, write_linux_stack,
 }
 import lib.pipebuf {
@@ -403,6 +403,7 @@ struct Task
     wipes: SpanSet          # what a fork's child finds zeroed (MADV_WIPEONFORK), there too
     grows: SpanSet          # the mappings a fault below grows (MAP_GROWSDOWN), there too
     image: ImageMap         # the loads its absent image pages are read from, there too
+    auxv: SavedAuxv         # the aux vector its program started with, there too
     held: HeldWait          # the wait a stop interrupted, for the continue
     affinity: u64           # sched_setaffinity's CPUs; 0 for every one
     terminal: Terminal      # its process's controlling terminal
@@ -2068,7 +2069,7 @@ fn linux_write(fd: u64, va: u64, count: u64) -> i64
     let slot: i64 = fd_slot(fd)
     match g_fds.kind_of(slot)
         FdKind.Empty => EBADF
-        FdKind.Synth => write_synth(slot, count)
+        FdKind.Synth => write_synth_from(slot, va, count)
         FdKind.Object => write_object(slot, va, count)
         FdKind.Pipe => linux_write_pipe(slot, va, count)
         FdKind.Socket =>
@@ -2796,8 +2797,8 @@ fn fd_errno(fail: FdFail) -> i64
         Long => ENAMETOOLONG
         Bad => EBADF
 
-fn install_node(node: Node, n: i64) -> i64
-    match g_fds.install_node(node, bytes_view(@g_path, n))
+fn install_node(node: Node, n: i64, flags: u64) -> i64
+    match g_fds.install_node(node, bytes_view(@g_path, n), access_of_flags(flags))
         Ok(fd) => fd
         Err(fail) => fd_errno(fail)
 
@@ -3323,13 +3324,22 @@ const PID_POS: i64 = 1 << 32
 # The processes one getdents call lists, at most.
 const PIDS_LISTED: i64 = 32
 
-# The next processes of /proc's listing, by pid, after the position `pos`.
-fn dents_pids(fd: i64, pos: i64, va: u64, count: u64) -> i64
+# What a listing of ids lists: /proc's processes, or a process's threads
+# in its task directory.
+enum Listed
+    Processes
+    Threads(i64)            # of this thread group
+
+# The next ids of `listed`, lowest first, after the position `pos`.
+fn dents_ids(fd: i64, listed: Listed, pos: i64, va: u64, count: u64) -> i64
     var last: i64 = if pos > PID_POS then pos - PID_POS else 0
     var pids: [PIDS_LISTED]i64
     var found: i64 = 0
     while found < pids.len
-        match process_after(last)
+        let next: Option<i64> = match listed
+            Processes => process_after(last)
+            Threads(group) => thread_after(group, last)
+        match next
             Some(pid) =>
                 pids[found] = pid
                 found += 1
@@ -3349,6 +3359,30 @@ fn dents_pids(fd: i64, pos: i64, va: u64, count: u64) -> i64
         return copied
     g_fds.set_pos(fd, PID_POS + pids[told.count - 1])
     told.bytes
+
+# What directory `node` lists past its fixed records, from position `pos`:
+# /proc its processes, a task directory its process's threads.
+fn dents_after_nodes(fd: i64, node: Node, pos: i64, va: u64, count: u64) -> i64
+    match node
+        ProcRoot => dents_ids(fd, Listed.Processes, pos, va, count)
+        ProcTask =>
+            match subject_of(fd)
+                Some(subject) =>
+                    let threads: Listed = Listed.Threads(group_of(subject.slot))
+                    dents_ids(fd, threads, pos, va, count)
+                None => 0
+        _ => 0
+
+# The lowest tid above `tid` of a thread of group `group`.
+fn thread_after(group: i64, tid: i64) -> Option<i64>
+    var best: Option<i64> = None
+    for i in 0..g_task_top
+        match g_run[i].kind
+            RunKind.Free => pass
+            RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie =>
+                if group_of(i) == group and tid < g_tasks[i].pid < best.unwrap_or(I64_MAX)
+                    best = Some(g_tasks[i].pid)
+    best
 
 # The lowest pid of a process above `pid`; a thread is no process.
 fn process_after(pid: i64) -> Option<i64>
@@ -3389,7 +3423,7 @@ fn dents_synth(fd: i64, va: u64, count: u64) -> i64
     if pos < 0
         return 0
     if pos >= total
-        return if node == Node.ProcRoot then dents_pids(fd, pos, va, count) else 0
+        return dents_after_nodes(fd, node, pos, va, count)
     let want: i64 = as_count(count)
     var at: i64 = pos
     var outn: i64 = 0
@@ -10658,6 +10692,8 @@ fn write_exec_stack(image: @Image, base: u64, given: @PathBuf) -> u64
         return 0
     if copy_to_user_at(plan.sp, @vector, 0, plan.vector_len) != 0
         return 0
+    let all: [u8] = @vector
+    g_tasks[vm_owner(g_cur)].auxv = SavedAuxv.from_vector(all[0..plan.vector_len])
     plan.sp
 
 # A program file open on the host, its first bytes in g_hdr. It holds one
@@ -15833,12 +15869,15 @@ fn threads_of(tgid: i64) -> i64
             n += 1
     n
 
-# What /proc shows of task `slot`.
-fn task_view(slot: i64) -> TaskView
+# What /proc shows of `subject`'s task.
+fn task_view(subject: Subject) -> TaskView
+    let slot: i64 = subject.slot
     let task: @Task = @g_tasks[slot]
     let creds: Creds = task.creds
+    let tid: i64 = if subject.thread then task.pid else task.tgid
     TaskView {
-        name: task.persona.name(), pid: task.tgid, ppid: task.ppid, pgid: task.pgid, sid: task.sid,
+        name: task.persona.name(), pid: task.tgid, tid: tid, ppid: task.ppid, pgid: task.pgid,
+        sid: task.sid,
         uid: creds.ruid as i64, gid: creds.rgid as i64, threads: threads_of(task.tgid),
         signals: signal_status(slot), locked: g_tasks[task.vm].locks.bytes(),
         state: proc_state(slot),
@@ -15857,32 +15896,74 @@ fn signal_status(slot: i64) -> SigStatus
     }
 
 fn proc_state(slot: i64) -> ProcState
-    match g_run[slot].kind
-        RunKind.Zombie => ProcState.Zombie
-        RunKind.Free | RunKind.Ready | RunKind.Running =>
-            if g_tasks[slot].stopped then ProcState.Stopped else ProcState.Running
-        RunKind.Waiting =>
-            if g_tasks[slot].stopped then ProcState.Stopped else ProcState.Sleeping
+    let unstopped: ProcState = match g_run[slot].kind
+        RunKind.Zombie => return ProcState.Zombie
+        RunKind.Free | RunKind.Ready | RunKind.Running => ProcState.Running
+        RunKind.Waiting => ProcState.Sleeping
+    if g_tasks[slot].trace.stop.is_some()
+        ProcState.Traced
+    else if g_tasks[slot].stopped
+        ProcState.Stopped
+    else
+        unstopped
+
+# The task a /proc file describes.
+struct Subject
+    slot: i64
+    thread: bool            # named by a task/<tid> path: seen as itself, not as its process
 
 # The task a /proc file opened as `fd` describes: the caller's own, or
-# the process its /proc/<pid> path names. None once that process is gone.
-fn subject_of(fd: i64) -> Option<i64>
+# the one its /proc/<pid> or task/<tid> path names. None once that task is
+# gone.
+fn subject_of(fd: i64) -> Option<Subject>
     var raw: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
     let n: i64 = match g_fds.copy_path(fd, @raw)
         Ok(len) => len
-        Err(_) => return Some(g_cur)
-    match proc_pid_path(bytes_view(@raw, n))
-        Some(p) =>
-            let slot: i64 = find_pid(p.pid)
-            if task_ok(slot) then Some(slot) else None
-        None => Some(g_cur)
+        Err(_) => return Some(Subject { slot: g_cur, thread: false })
+    path_subject(bytes_view(@raw, n))
+
+# The task the /proc file at `path` describes, as subject_of.
+fn path_subject(path: StrView) -> Option<Subject>
+    match proc_pid_path(path)
+        Some(p) => pid_subject(@p)
+        None => Some(Subject { slot: g_cur, thread: false })
+
+# The task `p` names: its process's, or a thread of that process.
+fn pid_subject(p: @PidPath) -> Option<Subject>
+    let process: i64 = match p.pid
+        Some(pid) => find_pid(pid)
+        None => g_cur
+    if not task_ok(process)
+        return None
+    match p.tid
+        Some(tid) =>
+            let thread: i64 = find_pid(tid)
+            if task_ok(thread) and group_of(thread) == group_of(process)
+                Some(Subject { slot: thread, thread: true })
+            else
+                None
+        None => Some(Subject { slot: process, thread: false })
+
+# The thread group of task `slot`: its process's pid.
+fn group_of(slot: i64) -> i64
+    let id: i64 = g_tasks[slot].tgid
+    if id == 0 then g_tasks[slot].pid else id
+
+# Whether the caller may read task `slot`'s memory, its maps and its aux
+# vector: a task of its own process may, another by PTRACE_ATTACH's rule.
+fn may_inspect(slot: i64) -> bool
+    if group_of(slot) == self_tgid()
+        return true
+    g_tasks[g_cur].creds.may_trace(@g_tasks[slot].creds)
 
 # What `path` is in the synthesized trees, a /proc/<pid> path included:
-# Missing for a pid no process has.
+# Missing for a pid no process has, and a tid no thread of it has.
 fn lookup_path(path: StrView) -> SynthHit
     match proc_pid_path(path)
         Some(p) =>
-            if task_ok(find_pid(p.pid)) then present(p.hit, p.pid) else SynthHit.Missing
+            match pid_subject(@p)
+                Some(subject) => present(p.hit, group_of(subject.slot))
+                None => SynthHit.Missing
         None => present(synth_lookup_for(path, g_accounts), self_tgid())
 
 # `hit` in process `pid`, Missing when the numbered thing it names is not
@@ -16023,26 +16104,29 @@ fn child_after(forker: i64, pid: i64) -> Option<i64>
 
 # The bytes of `node` as the calling task sees them, in g_synth: the
 # count, or EFBIG's stand-in EFAULT when they do not fit.
-fn render(node: Node, slot: i64) -> i64
+fn render(node: Node, subject: Subject) -> i64
+    let slot: i64 = subject.slot
     var out: Fill = fill_into(g_synth)
     match synth_text(node)
         Some(text) => format_into(@&out, "{text}")
         None =>
             match node
-                ProcStatus => write_status(@&out, @task_view(slot))
+                ProcStatus => write_status(@&out, @task_view(subject))
                 ProcStatm =>
                     let pages: i64 = resident_pages(read_cr3() & PTE_ADDR, 0)
                     format_into(@&out, "{pages} {pages} 0 0 0 0 0\n")
-                ProcStat => write_stat(@&out, @task_view(slot))
-                ProcMaps => list_maps(@&out, MapList.Rows)
+                ProcStat => write_stat(@&out, @task_view(subject))
+                ProcMaps => list_maps_of(@&out, slot)
                 ProcSmaps => list_maps(@&out, MapList.Sizes)
                 ProcPagemap => unreachable("read_pagemap makes it")
+                ProcMem => unreachable("read_mem reads it")
+                ProcAuxv => unreachable("read_auxv reads it")
                 ProcMeminfo => write_meminfo(@&out, pool_bytes(), pool_free_bytes())
                 ProcUptime => write_uptime(@&out, (now_ns(CLOCK_MONOTONIC) / (NS_PER_MS as u64)) as i64)
                 ProcNetDev => write_net_dev(@&out, g_nic)
                 ProcChildren => render_children(@&out, g_tasks[slot].pid)
                 ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => unreachable("fixed text renders above")
-                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory does not render")
+                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory does not render")
                 Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory does not render")
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
                 DevNull | DevZero | DevFull | DevRandom | DevUrandom => unreachable("a device does not render")
@@ -16052,13 +16136,104 @@ fn render(node: Node, slot: i64) -> i64
         None => EFAULT
 
 fn read_rendered(fd: i64, node: Node, va: u64, count: u64) -> i64
-    let slot: i64 = match subject_of(fd)
+    let subject: Subject = match subject_of(fd)
         Some(s) => s
         None => return ESRCH
-    let total: i64 = render(node, slot)
+    let total: i64 = render(node, subject)
     if total < 0
         return total
     read_stored(g_synth, total, fd, va, count)
+
+# /proc/<pid>/maps: task `slot`'s mappings, listed in its address space;
+# nothing for a task whose address space is gone.
+fn list_maps_of(out: @&Fill, slot: i64)
+    if vm_owner(slot) == vm_owner(g_cur)
+        list_maps(out, MapList.Rows)
+        return
+    if not task_live(slot)
+        return
+    match enter_space(slot)
+        Some(home) =>
+            list_maps(out, MapList.Rows)
+            leave_space(home)
+        None => pass
+
+# /proc/<pid>/auxv: the aux vector the subject's program started with.
+fn read_auxv(fd: i64, va: u64, count: u64) -> i64
+    let subject: Subject = match subject_of(fd)
+        Some(s) => s
+        None => return ESRCH
+    let saved: SavedAuxv = g_tasks[vm_owner(subject.slot)].auxv
+    let bytes: [u8] = saved.view()
+    read_stored(bytes, bytes.len, fd, va, count)
+
+# Which way /proc/<pid>/mem moves bytes.
+enum MemWay
+    Read                    # from the subject's memory to the caller's
+    Write                   # from the caller's to the subject's
+
+# Whether a descriptor opened for `access` may move bytes `way`.
+fn access_allows(access: FdAccess, way: MemWay) -> bool
+    match access
+        Read =>
+            match way
+                MemWay.Read => true
+                MemWay.Write => false
+        Write =>
+            match way
+                MemWay.Read => false
+                MemWay.Write => true
+        ReadWrite => true
+        Neither | PathOnly => false
+
+# The bytes /proc/<pid>/mem moves in one piece: never past a page's end.
+const MEM_PIECE: i64 = 4096
+
+# /proc/<pid>/mem: `count` bytes at the descriptor's position, an address
+# in the subject's address space, copied to the caller's `va`, or written
+# from there into the subject's as ptrace's POKEDATA writes. The bytes
+# moved before the first one that is not there; EIO when that is the
+# first, 0 when the subject's address space is gone, EBADF when the
+# descriptor was not opened for it.
+fn move_mem(fd: i64, va: u64, count: u64, way: MemWay) -> i64
+    if not access_allows(g_fds.access_of(fd), way)
+        return EBADF
+    let slot: i64 = match subject_of(fd)
+        Some(s) => s.slot
+        None => return 0
+    if not task_live(slot)
+        return 0
+    let want: i64 = as_count(count)
+    let pos: u64 = g_fds.pos_of(fd) as u64
+    var piece: [MEM_PIECE]u8 = [0; MEM_PIECE]
+    let all: [u8] = @piece
+    var done: i64 = 0
+    while done < want
+        let at: u64 = match checked_add(pos, done as u64)
+            Some(a) => a
+            None => break
+        let room: i64 = (PAGE - (at & (PAGE - 1))) as i64
+        let n: i64 = if want - done < room then want - done else room
+        let bytes: [u8] = all[0..n]
+        let user: u64 = match checked_add(va, done as u64)
+            Some(u) => u
+            None => return if done > 0 then done else EFAULT
+        match way
+            MemWay.Write =>
+                if copy_from_user(user, bytes, n) < 0
+                    return if done > 0 then done else EFAULT
+                if not write_task_memory(slot, at, bytes)
+                    break
+            MemWay.Read =>
+                if not read_task_memory(slot, at, bytes)
+                    break
+                if copy_to_user_at(user, bytes, 0, n) < 0
+                    return if done > 0 then done else EFAULT
+        done += n
+    if done == 0 and want > 0
+        return EIO
+    g_fds.set_pos(fd, (pos + done as u64) as i64)
+    done
 
 fn read_zeros(va: u64, count: u64) -> i64
     var want: i64 = as_count(count)
@@ -16089,22 +16264,36 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         DevRandom | DevUrandom => linux_getrandom(va, count, 0)
         ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => read_rendered(fd, node, va, count)
         ProcPagemap => read_pagemap(fd, va, count)
+        ProcMem => move_mem(fd, va, count, MemWay.Read)
+        ProcAuxv => read_auxv(fd, va, count)
         ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => read_rendered(fd, node, va, count)
-        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory is EISDIR above")
+        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory is EISDIR above")
         Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory is EISDIR above")
         ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
 
+# A write of the caller's `count` bytes at `va` to a synthesized file:
+# /proc/<pid>/mem takes them as move_mem does, the rest as write_synth.
+fn write_synth_from(fd: i64, va: u64, count: u64) -> i64
+    match g_fds.node_of(fd)
+        Some(node) =>
+            if node == Node.ProcMem
+                return move_mem(fd, va, count, MemWay.Write)
+            write_synth(fd, count)
+        None => EBADF
+
 # A write to a synthesized file: the sinks take every byte, /dev/full has
-# no room, and the rest are read-only.
+# no room, and the rest are read-only. /proc/<pid>/mem takes only the
+# caller's own bytes, through write_synth_from.
 fn write_synth(fd: i64, count: u64) -> i64
     match g_fds.node_of(fd)
         Some(node) =>
             match node
                 DevNull | DevZero | DevRandom | DevUrandom => as_count(count)
                 DevFull => ENOSPC
-                ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcPagemap | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => EBADF
+                ProcMem => EINVAL
+                ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcPagemap | ProcAuxv | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => EBADF
                 ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard | EtcPasswd | EtcGroup => EBADF
-                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
+                ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
                 Dev | DevPts | Sys | SysFs | SysCgroup => EBADF
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
         None => EBADF
@@ -16133,8 +16322,8 @@ fn open_tty(n: i64, flags: u64) -> i64
 
 fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
     match node
-        EtcPasswd => install_node(Node.EtcPasswd, n)
-        EtcGroup => install_node(Node.EtcGroup, n)
+        EtcPasswd => install_node(Node.EtcPasswd, n, flags)
+        EtcGroup => install_node(Node.EtcGroup, n, flags)
         DevTty => open_tty(n, flags)
         DevStdin => linux_dup(0)
         DevStdout => linux_dup(1)
@@ -16145,11 +16334,23 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
             if kept <= 0
                 return ENOENT
             host_open(kept, flags, mode)
-        ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcPagemap | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => install_node(node, n)
-        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => install_node(node, n)
-        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n)
-        Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n)
-        DevNull | DevZero | DevFull | DevRandom | DevUrandom => install_node(node, n)
+        ProcMem | ProcAuxv | ProcMaps => open_inspecting(node, n, flags)
+        ProcStatus | ProcStat | ProcStatm | ProcSmaps | ProcPagemap | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => install_node(node, n, flags)
+        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => install_node(node, n, flags)
+        ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n, flags)
+        Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n, flags)
+        DevNull | DevZero | DevFull | DevRandom | DevUrandom => install_node(node, n, flags)
+
+# A descriptor for `node`, a file that shows a task's memory, opened as
+# g_path[0..n]: only for a caller that may inspect the task, as Linux's
+# PTRACE_MODE_ATTACH check has it. EACCES for another.
+fn open_inspecting(node: Node, n: i64, flags: u64) -> i64
+    match path_subject(bytes_view(@g_path, n))
+        Some(subject) =>
+            if not may_inspect(subject.slot)
+                return EACCES
+            install_node(node, n, flags)
+        None => ENOENT
 
 # The path /proc/self/fd/N links to: what the descriptor was opened as.
 fn fd_link(fd: i64, dest: [u8]) -> i64
@@ -16176,6 +16377,7 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].prots = g_tasks[g_tasks[parent].vm].prots
     g_tasks[child].wipes = g_tasks[g_tasks[parent].vm].wipes
     g_tasks[child].grows = g_tasks[g_tasks[parent].vm].grows
+    g_tasks[child].auxv = g_tasks[g_tasks[parent].vm].auxv
     g_tasks[child].umask = g_tasks[parent].umask
     g_tasks[child].terminal = g_tasks[parent].terminal
     g_tasks[child].creds = g_tasks[parent].creds
@@ -18406,7 +18608,7 @@ fn synth_at(slot: i64, off: u64, va: u64, count: u64, write: bool) -> i64
         return EINVAL
     let was: i64 = g_fds.pos_of(slot)
     g_fds.set_pos(slot, off as i64)
-    let done: i64 = if write then write_synth(slot, count) else read_synth(slot, va, count)
+    let done: i64 = if write then write_synth_from(slot, va, count) else read_synth(slot, va, count)
     g_fds.set_pos(slot, was)
     done
 
@@ -20112,6 +20314,7 @@ fn boot_guest() -> i64
     let rsp: u64 = match build_stack(page, image.entry, image.phdr, image.phent, image.phnum, planted.base)
         Some(sp) => sp
         None => return stop_at(BootStep.Frame)
+    g_tasks[0].auxv = SavedAuxv.from_vector(page[(rsp - (STACK_HI - PAGE)) as i64..PAGE as i64])
     # Both first-process layouts keep AT_RANDOM's bytes at the top of the page.
     if not host_random(page[PAGE as i64 - AT_RANDOM_BYTES..PAGE as i64])
         return stop_at(BootStep.Random)

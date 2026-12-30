@@ -1,17 +1,21 @@
 # An exec's initial stack: the plan below the top, and its vector.
-import ritzlib.endian { endian_read_u64_le }
+import ritzlib.endian { endian_read_u64_le, endian_write_u64_le }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView, strview_from_bytes }
 
 import lib.execwords { ExecWords, WORDS_BYTES }
 import lib.stack {
-    EXEC_VECTOR_BYTES, StackPlan, plan_exec_stack, write_at_random, write_exec_vector, write_execfn,
+    EXEC_VECTOR_BYTES, SavedAuxv, StackPlan, plan_exec_stack, write_at_random, write_exec_vector,
+    write_execfn,
 }
 
 const TOP: u64 = 0x20800000
 const ROOM: u64 = 65536
 const AT_EXECFN: u64 = 31
+const AT_ENTRY: u64 = 9
+const AT_PAGESZ: u64 = 6
+const AUX_PAIR: i64 = 16
 
 var g_words: ExecWords
 var g_long: [1000]u8
@@ -169,4 +173,49 @@ fn test_the_exec_path_is_written_with_its_nul() -> i32
     assert exact[2] == 0
     var short: [2]u8 = [0; 2]
     assert write_execfn(@short, "ls").is_err(), "no room for the NUL"
+    0
+
+# The vector of `words` with entry point `entry`, as an exec writes it.
+[[test_helper]]
+fn vector_of(words: @ExecWords, entry: u64, vector: [u8])
+    let plan: StackPlan = planned(words)
+    match write_exec_vector(vector, @plan, entry, 0x400040, 56, 9, 0, words)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the vector fits"
+
+[[test]]
+fn test_a_saved_auxv_is_the_vector_aux_part_to_at_null() -> i32
+    g_words.clear()
+    assert g_words.push("gdbprog")
+    assert g_words.push("one")
+    g_words.seal_args()
+    assert g_words.push("HOME=/")
+    var vector: [EXEC_VECTOR_BYTES]u8 = [0; EXEC_VECTOR_BYTES]
+    vector_of(@g_words, 0x401435, @vector)
+    let saved: SavedAuxv = SavedAuxv.from_vector(@vector)
+    let auxv: [u8] = saved.view()
+    assert auxv.len > 0, "something is saved"
+    assert auxv.len % AUX_PAIR == 0, "whole pairs"
+    let last: i64 = auxv.len - AUX_PAIR
+    assert endian_read_u64_le(auxv, last) == 0, "ends at AT_NULL"
+    assert endian_read_u64_le(auxv, last + 8) == 0, "whose value is 0"
+    assert aux_value(auxv, 0, AT_ENTRY).unwrap_or(0) == 0x401435, "AT_ENTRY, which relocates a PIE"
+    assert aux_value(auxv, 0, AT_PAGESZ).unwrap_or(0) == 4096, "AT_PAGESZ"
+    # argc, two arguments, NULL, one variable, NULL.
+    let first: u64 = endian_read_u64_le(@vector, 8 * 6)
+    assert endian_read_u64_le(auxv, 0) == first, "starts after envp's NULL"
+    0
+
+[[test]]
+fn test_a_vector_without_its_ends_saves_nothing() -> i32
+    var vector: [64]u8 = [0xff; 64]
+    assert SavedAuxv.from_vector(@vector).view().len == 0, "no NULL after argv"
+    var short: [4]u8 = [0; 4]
+    assert SavedAuxv.from_vector(@short).view().len == 0, "no argc"
+    var unended: [48]u8 = [0; 48]
+    endian_write_u64_le(@unended, 24, 3)
+    endian_write_u64_le(@unended, 32, 4)
+    assert SavedAuxv.from_vector(@unended).view().len == 0, "no AT_NULL"
+    assert SavedAuxv.empty().view().len == 0, "the empty one"
     0

@@ -3,6 +3,8 @@
  * Built in alpine:3.25 from /suite, where the suite's tree puts this file,
  * so gdb finds the source by the path the debug information names:
  *   cd /suite && gcc -g -O0 -static -no-pie -o gdbprog gdbprog.c
+ * gdbprog-pie is the same source as a static PIE, which gdb relocates:
+ *   cd /suite && gcc -g -O0 -static-pie -o gdbprog-pie gdbprog.c
  */
 #include <stdio.h>
 

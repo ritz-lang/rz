@@ -88,8 +88,8 @@ def alpine(tree: Path, hello: Path, gdbprog: Path) -> None:
     (tree / "suite").mkdir(exist_ok=True)
     (tree / "suite" / "strace").write_text(STRACE_RUN)
     (tree / "suite" / "gdb").write_text(GDB_RUN)
-    shutil.copy(gdbprog, tree / "suite" / "gdbprog")
-    shutil.copy(gdbprog.with_suffix(".c"), tree / "suite" / "gdbprog.c")
+    for program in (gdbprog, gdbprog.with_name("gdbprog-pie"), gdbprog.with_suffix(".c")):
+        shutil.copy(program, tree / "suite" / program.name)
     (tree / "repo").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         program = Path(tmp) / "usr" / "bin" / "l6hello"
@@ -133,13 +133,18 @@ echo strace-complete
 # Each a line `<run>-exit <status>` after its output, which suite_checks.py's
 # lx-alpine/gdb reads: gdbprog (lx's guest/gdbprog.c) untraced, then Alpine's
 # gdb breaking in it, stepping an instruction, setting a global and the
-# return value, and running it to its exit with the status it set. Without
-# a shell in the tree, gdb starts the program itself.
-GDB_RUN = """\
+# return value, and running it to its exit with the status it set; then the
+# same with gdbprog-pie, its static PIE build, which gdb must relocate.
+# Without a shell in the tree, gdb starts the program itself.
+_GDB_COMMANDS = (
+    "/usr/bin/gdb -batch -nx -ex 'set startup-with-shell off' -ex 'break add' -ex run -ex bt \\\n"
+    "    -ex stepi -ex 'p $pc' -ex 'set var counter = 40' -ex 'p counter' -ex finish \\\n"
+    "    -ex 'set var $rax = 7' -ex continue")
+GDB_RUN = f"""\
 /suite/gdbprog; echo "prog-exit $?"
-/usr/bin/gdb -batch -nx -ex 'set startup-with-shell off' -ex 'break add' -ex run -ex bt \\
-    -ex stepi -ex 'p $pc' -ex 'set var counter = 40' -ex 'p counter' -ex finish \\
-    -ex 'set var $rax = 7' -ex continue /suite/gdbprog; echo "gdb-exit $?"
+{_GDB_COMMANDS} /suite/gdbprog; echo "gdb-exit $?"
+/suite/gdbprog-pie; echo "pie-prog-exit $?"
+{_GDB_COMMANDS} /suite/gdbprog-pie; echo "pie-gdb-exit $?"
 echo gdb-complete
 """
 

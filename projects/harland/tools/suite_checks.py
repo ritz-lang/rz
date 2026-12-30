@@ -135,7 +135,7 @@ IDLE_EXITS_MAX = 3000
 # Fewer checks than this and ptracetest, or gdbtest, stopped short of its
 # list.
 PTRACE_CHECKS_MIN = 53
-GDBTEST_CHECKS_MIN = 46
+GDBTEST_CHECKS_MIN = 66
 # Fewer checks than this and c6test stopped short of its list.
 CALLS_MIN = 50
 # The same for c6test's root pass (`c6test root`, run by c6init as root).
@@ -215,13 +215,6 @@ def _lx_checklist(program: str, tag: str, least: int) -> Check:
     return check
 
 
-# open #7575: lx has no /proc/PID, so gdb reads and writes the inferior with
-# PEEKTEXT and POKEDATA and says so, in these two lines. Any other warning,
-# or a call gdb says failed, fails lx-alpine/gdb.
-_GDB_WARNINGS_ALLOWED = (
-    r"warning: opening /proc/self/mem file failed: No such file or directory \(2\)",
-    r"warning: opening /proc/PID/mem file for lwp \d+\.\d+ failed: No such file or directory \(2\)",
-)
 # What lx_fixtures.py's GDB_RUN prints on Linux: gdbprog's own run, then
 # gdb's session with the committed gdbprog, its addresses fixed.
 _GDB_SESSION = [
@@ -238,15 +231,37 @@ _GDB_SESSION = [
     r"Value returned is \$3 = 3",
     r"x=7",
     r"\[Inferior 1 \(process \d+\) exited with code 07\]",
-    r"gdb-exit 0", r"gdb-complete",
+    r"gdb-exit 0",
+]
+# Then the same session with gdbprog-pie, the same source as a static PIE.
+# Before the run gdb names the breakpoint's offset in the file; once it runs,
+# the addresses are where the kernel loaded the program, which lx chooses
+# apart from Linux.
+_RELOCATED = r"0x[0-9a-f]+"
+_GDB_PIE_SESSION = [
+    r"x=3", r"pie-prog-exit 3",
+    r"Breakpoint 1 at 0x143f: file gdbprog\.c, line 11\.",
+    r"Breakpoint 1, add \(a=1, b=2\) at gdbprog\.c:11",
+    r"11\s+int add\(int a, int b\) \{ return a \+ b; \}",
+    r"#0  add \(a=1, b=2\) at gdbprog\.c:11",
+    rf"#1  {_RELOCATED} in main \(\) at gdbprog\.c:14",
+    rf"{_RELOCATED}\s+11\s+int add.*",
+    rf"\$1 = \(void \(\*\)\(\)\) {_RELOCATED} <add\+13>",
+    r"\$2 = 40",
+    rf"{_RELOCATED} in main \(\) at gdbprog\.c:14",
+    r"Value returned is \$3 = 3",
+    r"x=7",
+    r"\[Inferior 1 \(process \d+\) exited with code 07\]",
+    r"pie-gdb-exit 0", r"gdb-complete",
 ]
 
 
 def _lx_gdb(log: list[str]) -> list[str]:
-    stray = [f"found {line!r}" for line in log
-             if ("warning" in line.lower() or "failed" in line)
-             and not any(re.fullmatch(w, line) for w in _GDB_WARNINGS_ALLOWED)]
-    return absent(log, [*_LX_BAD, "enosys ", "Cannot "]) + stray + in_order(log, _GDB_SESSION)
+    """Both sessions as on Linux, in order, and no warning, no call gdb says
+    failed and none it cannot make."""
+    return (absent(log, [*_LX_BAD, "enosys ", "Cannot "])
+            + [f"found {line!r}" for line in log if "warning" in line.lower() or "failed" in line]
+            + in_order(log, [*_GDB_SESSION, *_GDB_PIE_SESSION]))
 
 
 def _skips_never_run(log: Sequence[str]) -> list[str]:

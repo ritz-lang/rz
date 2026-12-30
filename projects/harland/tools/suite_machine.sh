@@ -138,7 +138,7 @@ lx_image() {
 }
 
 # Alpine's packages at /, with what l5init, l6init and l8init feed them,
-# the Go program strace follows (Docker's static CLI) and the program gdb
+# the Go program strace follows (Docker's static CLI) and the programs gdb
 # debugs, and part of Ubuntu's image at /ubuntu.
 lx_alpine_image() {
     local tree="$1/alpine"
