@@ -1,0 +1,231 @@
+# File operations when a record buffer cannot be allocated: each is refused
+# NoMemory, and the file reads back as it was.
+#
+# The files take the default 128 KiB records, whose buffers the heap maps
+# whole from its page source; `starved` installs one that refuses every
+# mapping of a record's size or more after the first `allowed`, so each
+# test picks which buffer of an operation is the one that is not there.
+
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.memory { PageSource, page_source_get }
+import ritzlib.result { Result }
+import goliath.record { RecordSize, DEFAULT_RECORD_SIZE }
+import goliath.txg { Groups }
+import goliath.file_records { FileError, record_buffer, zeroed_bytes }
+import goliath.file_data { file_read, file_write, file_truncate, file_reseal }
+import test.support.tree_disk { TreeDisk, TableSpace }
+import test.support.sealers { dataset_writers }
+import test.support.file_volume { volume, at, bytes_of, created, committed, same, remounted }
+
+const INO: u64 = 7
+const R: i64 = DEFAULT_RECORD_SIZE
+const FILE_LEN: i64 = 2 * R
+
+# The page source the starved one forwards to, and how many more record-sized
+# mappings it gives before it refuses them.
+var g_inner: PageSource
+var g_allowed: i64 = 0
+
+fn starved_map(len: i64) -> *u8
+    if len >= R
+        if g_allowed == 0
+            return null
+        g_allowed -= 1
+    let f: fn(i64) -> *u8 = g_inner.map
+    f(len)
+
+fn starved_unmap(p: *u8, len: i64) -> i32
+    let f: fn(*u8, i64) -> i32 = g_inner.unmap
+    f(p, len)
+
+# Install the starved page source, giving `allowed` record-sized mappings;
+# the source it replaces, to `set` again.
+fn starved(allowed: i64) -> PageSource
+    g_allowed = allowed
+    g_inner = page_source_get()
+    PageSource { map: starved_map, unmap: starved_unmap }.set()
+
+fn sealed(g: @&Groups<TreeDisk, TableSpace>)
+    g.load_data_key(Some(dataset_writers(0x5A, [0x11; 16])))
+
+fn is_no_memory<T>(r: Result<T, FileError>) -> bool
+    match r
+        Ok(_) => false
+        Err(why) =>
+            match why
+                FileError.NoMemory => true
+                _ => false
+
+[[test]]
+fn test_file_memory_buffers_are_zeros_of_the_length_asked_or_no_memory() -> i32
+    match record_buffer(R)
+        Ok(buf) =>
+            assert buf.len() == R
+            for i in 0..R
+                assert buf.view()[i] == 0, "zeroed"
+        Err(_) =>
+            assert false, "a record buffer"
+    match zeroed_bytes(0)
+        Ok(none) => assert none.len() == 0
+        Err(_) =>
+            assert false, "no bytes need no memory"
+    let prev: PageSource = starved(0)
+    let plaintext = record_buffer(R)
+    let bytes = zeroed_bytes(R)
+    let _ = prev.set()
+    assert is_no_memory(plaintext), "a record buffer, starved"
+    assert is_no_memory(bytes), "record-sized bytes, starved"
+    0
+
+[[test_helper]]
+fn wrote(g: @&Groups<TreeDisk, TableSpace>, off: u64, data: @Vec<u8>, n: i64)
+    match file_write(g, INO, off, data[0..data.len()], at(n), RecordSize.standard())
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "write"
+
+# A file INO of FILE_LEN bytes of the pattern `seed`, two whole records,
+# committed.
+[[test_helper]]
+fn two_records(g: @&Groups<TreeDisk, TableSpace>, seed: i64) -> Vec<u8>
+    created(g, INO)
+    let data: Vec<u8> = bytes_of(FILE_LEN, seed)
+    wrote(g, 0, @data, 2)
+    committed(g)
+    data
+
+# The whole of file INO, which is FILE_LEN bytes long.
+[[test_helper]]
+fn contents(g: @&Groups<TreeDisk, TableSpace>) -> Vec<u8>
+    var buf: Vec<u8> = vec_zeroed<u8>(FILE_LEN + 16)
+    match file_read(g, INO, 0, buf[0..buf.len()])
+        Ok(n) =>
+            assert n == FILE_LEN, "the file keeps its size"
+            buf.slice(0, n)
+        Err(_) =>
+            assert false, "read"
+            buf.slice(0, 0)
+
+# `g` committed and opened again from its device: the old bytes, and only
+# them, are what it holds.
+[[test_helper]]
+fn still_holds(g: @&Groups<TreeDisk, TableSpace>, data: @Vec<u8>, keyed: bool)
+    same(@contents(g), data)
+    committed(g)
+    var again = remounted(g)
+    if keyed
+        sealed(@&again)
+    same(@contents(@&again), data)
+
+[[test]]
+fn test_file_memory_a_partial_write_without_its_record_buffer_is_refused() -> i32
+    var g = volume()
+    let data: Vec<u8> = two_records(@&g, 3)
+    let piece: Vec<u8> = bytes_of(10, 9)
+    let prev: PageSource = starved(0)
+    let r = file_write(@&g, INO, 100, piece[0..piece.len()], at(3), RecordSize.standard())
+    let _ = prev.set()
+    assert is_no_memory(r), "NoMemory"
+    still_holds(@&g, @data, false)
+    0
+
+[[test]]
+fn test_file_memory_a_partial_write_that_cannot_read_its_record_is_refused() -> i32
+    var first = volume()
+    let data: Vec<u8> = two_records(@&first, 3)
+    var g = remounted(@&first)
+    let piece: Vec<u8> = bytes_of(10, 9)
+    let prev: PageSource = starved(1)
+    let r = file_write(@&g, INO, 100, piece[0..piece.len()], at(3), RecordSize.standard())
+    let _ = prev.set()
+    assert is_no_memory(r), "NoMemory"
+    still_holds(@&g, @data, false)
+    0
+
+[[test]]
+fn test_file_memory_a_write_into_an_open_record_without_its_buffer_is_refused() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(FILE_LEN, 3)
+    wrote(@&g, 0, @data, 2)
+    let piece: Vec<u8> = bytes_of(10, 9)
+    let prev: PageSource = starved(0)
+    let r = file_write(@&g, INO, 100, piece[0..piece.len()], at(3), RecordSize.standard())
+    let _ = prev.set()
+    assert is_no_memory(r), "NoMemory"
+    still_holds(@&g, @data, false)
+    0
+
+[[test]]
+fn test_file_memory_a_whole_record_write_without_its_block_buffer_is_refused() -> i32
+    var g = volume()
+    let data: Vec<u8> = two_records(@&g, 3)
+    let record: Vec<u8> = bytes_of(R, 9)
+    let prev: PageSource = starved(1)
+    let r = file_write(@&g, INO, 0, record[0..record.len()], at(3), RecordSize.standard())
+    let _ = prev.set()
+    assert is_no_memory(r), "NoMemory"
+    still_holds(@&g, @data, false)
+    0
+
+[[test]]
+fn test_file_memory_a_truncate_without_its_record_buffer_is_refused() -> i32
+    var g = volume()
+    let data: Vec<u8> = two_records(@&g, 3)
+    let prev: PageSource = starved(0)
+    let r = file_truncate(@&g, INO, (R + 5) as u64, at(3), RecordSize.standard())
+    let _ = prev.set()
+    assert is_no_memory(r), "NoMemory"
+    still_holds(@&g, @data, false)
+    0
+
+[[test]]
+fn test_file_memory_a_plain_read_without_its_block_buffer_is_refused() -> i32
+    var first = volume()
+    let data: Vec<u8> = two_records(@&first, 3)
+    var g = remounted(@&first)
+    var piece: [64]u8 = [0; 64]
+    let prev: PageSource = starved(0)
+    let r = file_read(@&g, INO, 100, @piece)
+    let _ = prev.set()
+    assert is_no_memory(r), "NoMemory"
+    still_holds(@&g, @data, false)
+    0
+
+[[test]]
+fn test_file_memory_a_sealed_read_without_its_plaintext_buffer_is_refused() -> i32
+    var g = volume()
+    sealed(@&g)
+    let data: Vec<u8> = two_records(@&g, 3)
+    var piece: [64]u8 = [0; 64]
+    assert file_read(@&g, INO, 100, @piece).is_ok(), "a first read keeps the record"
+    let prev: PageSource = starved(0)
+    let r = file_read(@&g, INO, 100, @piece)
+    let _ = prev.set()
+    assert is_no_memory(r), "NoMemory"
+    still_holds(@&g, @data, true)
+    0
+
+[[test]]
+fn test_file_memory_a_sealed_write_without_its_sealed_buffer_is_refused() -> i32
+    var g = volume()
+    sealed(@&g)
+    let data: Vec<u8> = two_records(@&g, 3)
+    let record: Vec<u8> = bytes_of(R, 9)
+    let prev: PageSource = starved(1)
+    let r = file_write(@&g, INO, 0, record[0..record.len()], at(3), RecordSize.standard())
+    let _ = prev.set()
+    assert is_no_memory(r), "NoMemory"
+    still_holds(@&g, @data, true)
+    0
+
+[[test]]
+fn test_file_memory_a_reseal_without_its_record_buffer_is_refused() -> i32
+    var g = volume()
+    let data: Vec<u8> = two_records(@&g, 3)
+    let prev: PageSource = starved(0)
+    let r = file_reseal(@&g, INO, 0)
+    let _ = prev.set()
+    assert is_no_memory(r), "NoMemory"
+    still_holds(@&g, @data, false)
+    0

@@ -10,12 +10,12 @@
 # no record a committed tree reaches is overwritten; a plan that is not
 # applied hands its new blocks back.
 
-import ritzlib.gvec { Vec, vec_new, vec_with_cap, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.int_ops { checked_add, checked_mul }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.secret_bytes { SecretBytes }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_vec }
 import goliath.format { FormatError, Hash256, BLOCK_SIZE, HASH_LEN, TAG_LEN, hash256_zero }
 import goliath.ref {
     Ref, Place, Edge, Laddr, Txg, Codec, EDGE_SIZE, FLAG_ENCRYPTED, edge_encode, edge_decode
@@ -48,6 +48,7 @@ pub enum FileError
     TooLarge                # the file would pass FILE_SIZE_MAX bytes
     Damaged(Damage)         # no copy of the record holds it: recorded, and no bytes returned
     NoSpace                 # no free run for a record
+    NoMemory                # a buffer the operation needs could not be allocated
     Busy(u64)               # the reaper is still dropping this inode's records past the new end
     Store(StoreError)       # the device refused a record's read or write
     Format(FormatError)     # a stored item, or one to store, does not decode
@@ -56,6 +57,21 @@ pub enum FileError
     Key(u64, KeyError)      # the record at this index did not seal or open under its key
     Plain(u64)              # the record at this index is plain where its pool is sealed
     Seal(KeyError)          # a record to write did not seal
+
+# `len` zero bytes for a record's plaintext, wiped when they go; NoMemory
+# when the memory is not there.
+pub fn record_buffer(len: i64) -> Result<SecretBytes, FileError>
+    let buf: SecretBytes = SecretBytes.zeroed(len)
+    if buf.len() < len
+        return Err(FileError.NoMemory)
+    Ok(buf)
+
+# `len` zero bytes, or NoMemory when the memory is not there.
+pub fn zeroed_bytes(len: i64) -> Result<Vec<u8>, FileError>
+    let bytes: Vec<u8> = vec_zeroed<u8>(len)
+    if bytes.len() < len
+        return Err(FileError.NoMemory)
+    Ok(bytes)
 
 # The Extent key of record `index` of inode `ino`.
 fn extent_key(ino: u64, index: u64) -> Result<[17]u8, FileError>
@@ -162,7 +178,7 @@ pub fn record_read<D: NodeStore + RootSink + RecordStore, A: Space>(
                 g.records().reopened()
             return record_unseal(g, @edge.want, index, kept, plain)
         None => pass
-    var blocks: Vec<u8> = vec_zeroed<u8>(blocks_for(meta.stored_len) * BLOCK_SIZE)
+    var blocks: Vec<u8> = zeroed_bytes(blocks_for(meta.stored_len) * BLOCK_SIZE)?
     record_fetch(g, ino, edge, index, r, @blocks)?
     let opened: Result<(), FileError> = record_unseal(
         g, @edge.want, index, blocks[0..meta.stored_len], plain,
@@ -237,7 +253,7 @@ pub fn record_read_at<D: NodeStore + RootSink + RecordStore, A: Space>(
         return Err(FileError.Format(FormatError.BadLength(into.len as u32)))
     let meta: RecordMeta = record_meta(@edge.want, r)?
     if (edge.want.flags & FLAG_ENCRYPTED) != 0
-        let whole: SecretBytes = SecretBytes.zeroed(meta.logical_len)
+        let whole: SecretBytes = record_buffer(meta.logical_len)?
         record_read(g, ino, edge, index, r, whole.view())?
         copy_part(whole.view(), within, into)
         return Ok(())
@@ -246,7 +262,7 @@ pub fn record_read_at<D: NodeStore + RootSink + RecordStore, A: Space>(
             copy_part(record_plain(g, @edge.want, index, kept, meta.logical_len)?, within, into)
             return Ok(())
         None => pass
-    var blocks: Vec<u8> = vec_zeroed<u8>(blocks_for(meta.stored_len) * BLOCK_SIZE)
+    var blocks: Vec<u8> = zeroed_bytes(blocks_for(meta.stored_len) * BLOCK_SIZE)?
     record_fetch(g, ino, edge, index, r, @blocks)?
     copy_part(
         record_plain(g, @edge.want, index, blocks[0..meta.stored_len], meta.logical_len)?,
@@ -386,14 +402,6 @@ struct Written
     edge: Edge
     runs: Vec<FreeRun>
 
-# `data`, and zeros after it up to `size` bytes.
-fn zero_padded(data: [u8], size: i64) -> Vec<u8>
-    var out: Vec<u8> = vec_with_cap<u8>(size)
-    out.push_span(data)
-    for _ in data.len..size
-        out.push(0)
-    out
-
 # Write one record's `data` to newly allocated blocks, a gang when no free
 # run is long enough: the Edge of its bytes with the trailing zeros cut,
 # or None when it is all zeros.
@@ -411,7 +419,9 @@ fn record_write<D: NodeStore + RootSink + RecordStore, A: Space>(
     let blocks: u64 = blocks_for(stored) as u64
     let alg: u8 = g.hash_id() as u8
     let size: i64 = blocks as i64 * BLOCK_SIZE
-    var buf: Vec<u8> = if sealed then vec_zeroed<u8>(size) else zero_padded(data[0..len], size)
+    var buf: Vec<u8> = zeroed_bytes(size)?
+    if not sealed
+        span_from_vec(@buf).copy_from(data[0..len])
     var tag: SealTag = SealTag.plain()
     match g.seal_data(data[0..len], buf[0..len])
         Ok(how) =>
@@ -538,8 +548,8 @@ pub fn plan_apply<D: NodeStore + RootSink, A: Space>(
     g: @&Groups<D, A>,
     ino: u64,
 ) -> Result<(), FileError>
-    var value: Vec<u8> = vec_zeroed<u8>(EDGE_SIZE)
-    let raw: [u8] = value[0..EDGE_SIZE]
+    var value: [EDGE_SIZE]u8 = [0; EDGE_SIZE]
+    let raw: [u8] = @value
     for i in 0..plan.changes.len()
         let c: @Change = @plan.changes[i]
         let key: [17]u8 = extent_key(ino, c.index)?
