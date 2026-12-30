@@ -255,7 +255,7 @@ import lib.sockfile {
 import lib.netcall {
     AF_INET6, AF_UNIX, EADDRINUSE, ECONNREFUSED, ETIMEDOUT, IFREQ_BYTES, Inet4, NetVerb, Release,
     SockError, SockFamily, SockKind, SockTable, StageHead,
-    inet4_parse, open_kind, pair_kind, ENOPROTOOPT, EPROTONOSUPPORT, stage_load, stage_store,
+    inet4_parse, ENOPROTOOPT, EPROTONOSUPPORT, ESOCKTNOSUPPORT, stage_load, stage_store,
     EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, ENOTSOCK, EOPNOTSUPP, LINUX_ACCEPT, LINUX_ACCEPT4,
     LINUX_BIND, LINUX_CONNECT, LINUX_GETPEERNAME, LINUX_GETSOCKNAME, LINUX_GETSOCKOPT, LINUX_LISTEN,
     LINUX_RECVFROM, LINUX_RECVMMSG, LINUX_RECVMSG, LINUX_SENDMMSG, LINUX_SENDMSG, LINUX_SENDTO,
@@ -266,7 +266,11 @@ import lib.netcall {
     OP_NET_PARK, NET_PARK_ROOM, EIO,
 }
 import lib.batch { Batch, batch_result, MMSG_LEN, MSG_WAITFORONE }
-import lib.sockopt { OptValue, SockOpts, IPPROTO_IPV6, IPV6_V6ONLY, SOL_SOCKET, SO_TYPE }
+import lib.socktype { base_type, open_kind, pair_kind }
+import lib.sockopt {
+    InetProto, IpVersion, OptCall, OptSocket, OptValue, SockOpts, check_option_name, IPPROTO_IPV6,
+    IPV6_V6ONLY, SOL_SOCKET, SO_TYPE,
+}
 import lib.inet6 { SockAddr6, V6Only, inet6_write, SOCKADDR_IN6_BYTES, SOCKADDR_IN6_MIN }
 import lib.nic { Nic }
 import lib.rtnl {
@@ -6588,17 +6592,28 @@ fn linux_pipe(va: u64, flags: u64) -> i64
                         return copied
                     0
 
+# socketpair's `sv`: two ints.
+const PAIR_FDS_BYTES: i64 = 8
+
 # socketpair(AF_UNIX, SOCK_STREAM or SOCK_DGRAM): two descriptors, each
 # reading the pipe the other writes. A datagram pair's pipes keep message
-# boundaries.
+# boundaries. Linux stores into `sv` before it makes a socket, so a bad
+# `sv` is EFAULT whatever else is wrong but a stray type flag.
 fn linux_socketpair(domain: u64, kind: u64, protocol: u64, sv_va: u64) -> i64
+    match base_type(kind)
+        Ok(_) => pass
+        Err(e) => return e.errno()
+    let unset: [PAIR_FDS_BYTES]u8 = [0; PAIR_FDS_BYTES]
+    let reached: i64 = copy_to_user_at(sv_va, @unset, 0, PAIR_FDS_BYTES)
+    if reached < 0
+        return reached
     let datagram: bool = match pair_kind(domain, kind, protocol)
-        Some(k) =>
+        Ok(k) =>
             match k
                 SockKind.Stream => false
                 SockKind.Dgram => true
                 SockKind.Ping | SockKind.Raw => unreachable("pair_kind makes neither")
-        None => return EOPNOTSUPP
+        Err(e) => return e.errno()
     let a: i64 = alloc_pipe()
     if a < 0
         return ENFILE
@@ -6628,10 +6643,10 @@ fn linux_socketpair(domain: u64, kind: u64, protocol: u64, sv_va: u64) -> i64
                     if (kind & SOCK_CLOEXEC) != 0
                         g_fds.set_cloexec(first, true)
                         g_fds.set_cloexec(second, true)
-                    var raw: [8]u8 = [0; 8]
+                    var raw: [PAIR_FDS_BYTES]u8 = [0; PAIR_FDS_BYTES]
                     put_i32(@raw, 0, first)
-                    put_i32(@raw, 4, second)
-                    let copied: i64 = copy_to_user_at(sv_va, @raw, 0, 8)
+                    put_i32(@raw, INT_BYTES, second)
+                    let copied: i64 = copy_to_user_at(sv_va, @raw, 0, PAIR_FDS_BYTES)
                     if copied < 0
                         let _first: i64 = linux_close(first as u64)
                         let _second: i64 = linux_close(second as u64)
@@ -13707,7 +13722,6 @@ var g_accounts: Accounts
 var g_netlink: [SOCK_CAP]Option<u32>
 
 const SOCK_TYPE_BITS: u64 = 0xF
-const ESOCKTNOSUPPORT: i64 = -94
 const LOOPBACK_IP: [4]u8 = [127, 0, 0, 1]
 const NL_KERNEL_PORT: u32 = 0
 # Linux's first netlink socket in a process takes the process's id, and
@@ -14002,8 +14016,15 @@ fn read_user_int(va: u64) -> Result<i64, i64>
 # it, cut to the length at `len_va`, which then says its whole size. Nothing
 # when `va` is null.
 fn write_sockaddr(id: i64, va: u64, len_va: u64, addr: Inet4) -> i64
-    if va == 0 or len_va == 0
+    if va == 0
         return 0
+    put_sockaddr(id, va, len_va, addr)
+
+# write_sockaddr as getsockname writes, with no null `va` to skip: as on
+# Linux, a null `va` faults unless the length at `len_va` is 0.
+fn put_sockaddr(id: i64, va: u64, len_va: u64, addr: Inet4) -> i64
+    if len_va == 0
+        return EFAULT
     if g_socks.is_unix(id)
         return write_unix_name(va, len_va, "")
     let room: i64 = match read_user_int(len_va)
@@ -14783,6 +14804,8 @@ fn linux_shutdown(fd: u64, how: u64) -> i64
     let id: i64 = match sock_id(fd)
         Ok(n) => n
         Err(e) => return e
+    if how > SHUT_RDWR
+        return EINVAL
     match answer_for(id)
         Some(head) =>
             match head.verb
@@ -14800,7 +14823,8 @@ fn linux_shutdown(fd: u64, how: u64) -> i64
         Ok(k) => k
         Err(e) => return e
     match kind
-        SockKind.Dgram | SockKind.Ping | SockKind.Raw => 0
+        SockKind.Dgram | SockKind.Ping | SockKind.Raw =>
+            if g_socks.peer_of(id).is_none() then ENOTCONN else 0
         SockKind.Stream =>
             if how == SHUT_RD
                 return 0
@@ -15106,8 +15130,18 @@ fn accepted(id: i64, into: i64, peer: Inet4, addr_va: u64, len_va: u64, flags: u
 # it (Accept), which never waits. One on every address has connections from
 # the guest itself too, which come through its backlog and not from netd.
 fn linux_accept(fd: u64, addr_va: u64, len_va: u64, flags: u64) -> i64
+    if (flags & ~(SOCK_CLOEXEC | SOCK_NONBLOCK)) != 0
+        return EINVAL
+    match pair_end_kind(fd)
+        Some(k) => return if k == SockKind.Stream then EINVAL else EOPNOTSUPP
+        None => pass
     let id: i64 = match sock_id(fd)
         Ok(n) => n
+        Err(e) => return e
+    match sock_kind(id)
+        Ok(k) =>
+            if k != SockKind.Stream
+                return EOPNOTSUPP
         Err(e) => return e
     if not g_socks.is_listening(id)
         return EINVAL
@@ -15142,7 +15176,11 @@ fn linux_accept(fd: u64, addr_va: u64, len_va: u64, flags: u64) -> i64
         return stage_wait(id, SockKind.Stream, false, WAIT_NO_LIMIT)
     stage_accept(id, flags)
 
+# A socketpair's ends are unnamed, as on Linux, and each is the other's peer.
 fn linux_sockname(fd: u64, va: u64, len_va: u64, peer: bool) -> i64
+    match pair_of(fd)
+        Some(_) => return write_unix_name(va, len_va, "")
+        None => pass
     let id: i64 = match sock_id(fd)
         Ok(n) => n
         Err(e) => return e
@@ -15156,9 +15194,9 @@ fn linux_sockname(fd: u64, va: u64, len_va: u64, peer: bool) -> i64
         let named: bool = end.served != peer
         return write_unix_name(va, len_va, if named then end.path.view() else "")
     if not peer
-        return write_sockaddr(id, va, len_va, g_socks.local_of(id).unwrap_or(Inet4.any()))
+        return put_sockaddr(id, va, len_va, g_socks.local_of(id).unwrap_or(Inet4.any()))
     match g_socks.peer_of(id)
-        Some(p) => write_sockaddr(id, va, len_va, p)
+        Some(p) => put_sockaddr(id, va, len_va, p)
         None => ENOTCONN
 
 # The path at either end of a unix socket the guest serves: a server's and
@@ -15177,7 +15215,7 @@ var g_unix_ends: [SOCK_CAP]UnixEnd
 # The AF_UNIX address naming `name`: its family, the path and a NUL, or
 # the family alone when `name` is empty.
 fn write_unix_name(va: u64, len_va: u64, name: StrView) -> i64
-    if va == 0 or len_va == 0
+    if len_va == 0
         return EFAULT
     let room: i64 = match read_user_int(len_va)
         Ok(n) => n
@@ -15200,10 +15238,6 @@ fn write_unix_name(va: u64, len_va: u64, name: StrView) -> i64
             return wrote
     store_user_i32(len_va, size)
 
-# Every option reads as taken. SO_ERROR reads 0: a failed connect is its
-# call's error. SO_TYPE reads the kind; anything else reads 0.
-# The option's value for a socketpair end, which is two pipes, or for a
-# socket in the socket table.
 # The socketpair `fd` is one end of, or None for any other descriptor.
 fn pair_of(fd: u64) -> Option<i64>
     let slot: i64 = fd_slot(fd)
@@ -15211,15 +15245,47 @@ fn pair_of(fd: u64) -> Option<i64>
         return Some(g_fds.pipe_id(slot))
     None
 
+# The kind of the socketpair whose end is pipe `id`.
+fn pipe_pair_kind(id: i64) -> Result<SockKind, i64>
+    if id < 0 or id >= PIPE_SLOTS
+        return Err(EBADF)
+    Ok(if g_pipes[id].datagram then SockKind.Dgram else SockKind.Stream)
+
+# The kind of the socketpair `fd` is one end of, or None for any other
+# descriptor.
+fn pair_end_kind(fd: u64) -> Option<SockKind>
+    match pair_of(fd)
+        Some(id) => pipe_pair_kind(id).ok()
+        None => None
+
+# What answers the options of socket `fd`, or the errno of a descriptor
+# that is no socket.
+fn opt_socket(fd: u64) -> Result<OptSocket, i64>
+    match pair_of(fd)
+        Some(_) => return Ok(OptSocket.Local)
+        None => pass
+    let id: i64 = sock_id(fd)?
+    if netlink_port(id).is_some()
+        return Ok(OptSocket.Netlink)
+    if g_socks.is_unix(id)
+        return Ok(OptSocket.Local)
+    let proto: InetProto = match sock_kind(id)?
+        SockKind.Stream => InetProto.Tcp
+        SockKind.Dgram => InetProto.Udp
+        SockKind.Ping => InetProto.Ping
+        SockKind.Raw => InetProto.Raw
+    let version: IpVersion = if g_socks.is_inet6(id) then IpVersion.V6 else IpVersion.V4
+    Ok(OptSocket.Inet { proto: proto, version: version })
+
+# The value of an option Linux has: the kept one, SO_TYPE's kind, the
+# queue's size for a socketpair's buffers, and 0 for every other option,
+# SO_ERROR among them (a failed connect is its call's error).
 fn sockopt_value(fd: u64, level: u64, name: u64) -> Result<OptValue, i64>
     match pair_of(fd)
-        Some(id) =>
-            if id < 0 or id >= PIPE_SLOTS
-                return Err(EBADF)
-            let kind: SockKind = if g_pipes[id].datagram then SockKind.Dgram else SockKind.Stream
-            return match kind.pair_option(level, name, g_pipes[id].capacity())
-                Some(v) => Ok(OptValue.Int(v))
-                None => Err(ENOPROTOOPT)
+        Some(pipe) =>
+            let kind: SockKind = pipe_pair_kind(pipe)?
+            let queue: i64 = g_pipes[pipe].capacity()
+            return Ok(OptValue.Int(kind.pair_option(level, name, queue).unwrap_or(0)))
         None => pass
     let id: i64 = sock_id(fd)?
     if level == SOL_SOCKET and name == SO_TYPE
@@ -15229,19 +15295,29 @@ fn sockopt_value(fd: u64, level: u64, name: u64) -> Result<OptValue, i64>
         Some(opts) => Ok(opts.get(level, name))
         None => Err(EBADF)
 
-# getsockopt writes at most the caller's `*len_va` bytes of the value: an
-# int, or a struct timeval for a timeout.
+# getsockopt refuses in Linux's order: the level, the length at `len_va`,
+# then the name. It writes at most that length of the value, an int or a
+# struct timeval for a timeout, and then the length it wrote.
 fn linux_getsockopt(fd: u64, level: u64, name: u64, val_va: u64, len_va: u64) -> i64
-    let value: OptValue = match sockopt_value(fd, level, name)
-        Ok(v) => v
+    let on: OptSocket = match opt_socket(fd)
+        Ok(o) => o
         Err(e) => return e
-    if val_va == 0 or len_va == 0
+    match on.check_level(level, OptCall.Get)
+        Ok(_) => pass
+        Err(e) => return e.errno()
+    if len_va == 0
         return EFAULT
     let room: i64 = match read_user_int(len_va)
         Ok(n) => n
         Err(e) => return e
     if room < 0
         return EINVAL
+    match check_option_name(level, name)
+        Ok(_) => pass
+        Err(e) => return e.errno()
+    let value: OptValue = match sockopt_value(fd, level, name)
+        Ok(v) => v
+        Err(e) => return e
     var raw: [16]u8 = [0; 16]
     let size: i64 = match value
         OptValue.Int(v) =>
@@ -15257,19 +15333,21 @@ fn linux_getsockopt(fd: u64, level: u64, name: u64, val_va: u64, len_va: u64) ->
             return wrote
     store_user_i32(len_va, n)
 
+# setsockopt's `len` is a C int: one with the sign bit set is negative.
+const OPTLEN_MAX: u64 = 0x7FFFFFFF
+
+# setsockopt refuses in Linux's order: a negative length, the level, a
+# value it cannot read, then the value or the name (SockOpts.set). A
+# socketpair keeps no option.
 fn linux_setsockopt(fd: u64, level: u64, name: u64, val_va: u64, len: u64) -> i64
-    match pair_of(fd)
-        Some(_) => return 0
-        None => pass
-    let id: i64 = match sock_id(fd)
-        Ok(n) => n
+    let on: OptSocket = match opt_socket(fd)
+        Ok(o) => o
         Err(e) => return e
-    if level == IPPROTO_IPV6 and name == IPV6_V6ONLY and g_socks.is_inet6(id)
-        if g_socks.local_of(id).is_some()
-            return EINVAL
-    var opts: SockOpts = match g_socks.options_of(id)
-        Some(o) => o
-        None => return EBADF
+    if len > OPTLEN_MAX
+        return EINVAL
+    match on.check_level(level, OptCall.Set)
+        Ok(_) => pass
+        Err(e) => return e.errno()
     var raw: [16]u8 = [0; 16]
     let n: i64 = if len < (raw.len as u64) then len as i64 else raw.len
     if n > 0
@@ -15277,6 +15355,22 @@ fn linux_setsockopt(fd: u64, level: u64, name: u64, val_va: u64, len: u64) -> i6
         if got < 0
             return got
     let given: [u8] = @raw
+    match pair_of(fd)
+        Some(_) =>
+            var unkept: SockOpts = SockOpts.none()
+            return match unkept.set(level, name, given[0..n])
+                Ok(_) => 0
+                Err(e) => e.errno()
+        None => pass
+    let id: i64 = match sock_id(fd)
+        Ok(found) => found
+        Err(e) => return e
+    if level == IPPROTO_IPV6 and name == IPV6_V6ONLY and g_socks.is_inet6(id)
+        if g_socks.local_of(id).is_some()
+            return EINVAL
+    var opts: SockOpts = match g_socks.options_of(id)
+        Some(o) => o
+        None => return EBADF
     match opts.set(level, name, given[0..n])
         Ok(_) => pass
         Err(e) => return e.errno()

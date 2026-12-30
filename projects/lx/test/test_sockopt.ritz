@@ -1,10 +1,13 @@
 # Tests for lib.sockopt: what setsockopt keeps and getsockopt reads back.
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import lib.layout { ENOPROTOOPT, EOPNOTSUPP }
 import netstack.ipv4 { IPPROTO_TCP }
 import lib.sockopt {
-    OptError, OptValue, SockOpts, IPPROTO_IPV6, IPV6_V6ONLY, SOL_SOCKET, SO_KEEPALIVE, SO_RCVBUF,
-    SO_RCVTIMEO, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDTIMEO, TCP_NODELAY,
+    InetProto, IpVersion, OptCall, OptError, OptSocket, OptValue, SockOpts, check_option_name,
+    IPPROTO_IPV6, IPV6_V6ONLY, SOL_IP, SOL_NETLINK, SOL_RAW, SOL_SOCKET, SOL_TCP, SOL_UDP,
+    SO_KEEPALIVE, SO_OOBINLINE, SO_RCVBUF, SO_RCVTIMEO, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF,
+    SO_SNDTIMEO, TCP_NODELAY,
 }
 
 # The int option bytes for `n`, little-endian.
@@ -175,4 +178,98 @@ fn test_v6_only_is_ipv6s_own_option() -> i32
     let off: [4]u8 = int_bytes(0)
     set(@&opts, IPPROTO_IPV6, IPV6_V6ONLY, @off)
     assert not opts.is_v6_only(), "off again"
+    0
+
+const LEVEL_NONE: u64 = 500
+const NAME_NONE: u64 = 0xFFFFFFFF
+
+# The errno check_level gives `on` at `level`, or 0 when the level is the
+# socket's.
+fn level_errno(on: OptSocket, level: u64, call: OptCall) -> i64
+    match on.check_level(level, call)
+        Ok(_) => 0
+        Err(e) => e.errno()
+
+fn name_errno(level: u64, name: u64) -> i64
+    match check_option_name(level, name)
+        Ok(_) => 0
+        Err(e) => e.errno()
+
+[[test]]
+fn test_opt_socket_takes_its_own_levels() -> i32
+    let tcp: OptSocket = OptSocket.Inet { proto: InetProto.Tcp, version: IpVersion.V4 }
+    let udp6: OptSocket = OptSocket.Inet { proto: InetProto.Udp, version: IpVersion.V6 }
+    let raw: OptSocket = OptSocket.Inet { proto: InetProto.Raw, version: IpVersion.V4 }
+    let nl: OptSocket = OptSocket.Netlink
+    assert level_errno(tcp, SOL_SOCKET, OptCall.Get) == 0, "every socket's level"
+    assert level_errno(tcp, SOL_IP, OptCall.Set) == 0, "IP's under TCP"
+    assert level_errno(tcp, SOL_TCP, OptCall.Get) == 0, "TCP's own"
+    assert level_errno(udp6, SOL_UDP, OptCall.Get) == 0, "UDP's own"
+    assert level_errno(udp6, IPPROTO_IPV6, OptCall.Set) == 0, "IPv6's on AF_INET6"
+    assert level_errno(udp6, SOL_IP, OptCall.Get) == 0, "IP's on AF_INET6 too"
+    assert level_errno(raw, SOL_RAW, OptCall.Get) == 0, "SOL_RAW on a raw socket"
+    assert level_errno(nl, SOL_NETLINK, OptCall.Set) == 0, "netlink's own"
+    0
+
+# Each errno is what Linux 7.0 gives for these sockets (getsockopt01, setsockopt01).
+[[test]]
+fn test_opt_socket_refuses_a_wrong_level_as_linux_does() -> i32
+    let tcp: OptSocket = OptSocket.Inet { proto: InetProto.Tcp, version: IpVersion.V4 }
+    let tcp6: OptSocket = OptSocket.Inet { proto: InetProto.Tcp, version: IpVersion.V6 }
+    let udp: OptSocket = OptSocket.Inet { proto: InetProto.Udp, version: IpVersion.V4 }
+    let unix: OptSocket = OptSocket.Local
+    let ping: OptSocket = OptSocket.Inet { proto: InetProto.Ping, version: IpVersion.V4 }
+    let nl: OptSocket = OptSocket.Netlink
+    assert level_errno(tcp, LEVEL_NONE, OptCall.Get) == EOPNOTSUPP, "IPv4 getsockopt"
+    assert level_errno(tcp, SOL_UDP, OptCall.Get) == EOPNOTSUPP, "UDP's on TCP"
+    assert level_errno(tcp, LEVEL_NONE, OptCall.Set) == ENOPROTOOPT, "IPv4 setsockopt"
+    assert level_errno(tcp, IPPROTO_IPV6, OptCall.Set) == ENOPROTOOPT, "IPv6's on AF_INET"
+    assert level_errno(udp, SOL_TCP, OptCall.Get) == EOPNOTSUPP, "TCP's on UDP"
+    assert level_errno(tcp6, LEVEL_NONE, OptCall.Get) == ENOPROTOOPT, "IPv6 getsockopt"
+    assert level_errno(tcp, SOL_RAW, OptCall.Get) == EOPNOTSUPP, "SOL_RAW off a raw socket"
+    assert level_errno(ping, SOL_UDP, OptCall.Set) == ENOPROTOOPT, "ping has IP's alone"
+    assert level_errno(unix, SOL_IP, OptCall.Get) == EOPNOTSUPP, "a unix socket's get"
+    assert level_errno(unix, SOL_TCP, OptCall.Set) == EOPNOTSUPP, "a unix socket's set"
+    assert level_errno(nl, SOL_IP, OptCall.Get) == ENOPROTOOPT, "netlink's get"
+    0
+
+[[test]]
+fn test_check_name_knows_the_names_linux_has_at_each_level() -> i32
+    assert name_errno(SOL_SOCKET, SO_OOBINLINE) == 0, "SO_OOBINLINE"
+    assert name_errno(SOL_SOCKET, 83) == 0, "the last SOL_SOCKET name"
+    assert name_errno(SOL_SOCKET, 84) == ENOPROTOOPT, "one past it"
+    assert name_errno(SOL_SOCKET, 0) == ENOPROTOOPT, "names start at 1"
+    assert name_errno(SOL_IP, 212) == 0, "the last IP name"
+    assert name_errno(SOL_IP, NAME_NONE) == ENOPROTOOPT, "name -1 at IP"
+    assert name_errno(SOL_TCP, 46) == 0, "the last TCP name"
+    assert name_errno(SOL_TCP, 47) == ENOPROTOOPT, "one past it"
+    assert name_errno(SOL_TCP, NAME_NONE) == ENOPROTOOPT, "name -1 at TCP"
+    assert name_errno(SOL_UDP, 104) == 0, "UDP_GRO"
+    assert name_errno(IPPROTO_IPV6, IPV6_V6ONLY) == 0, "IPV6_V6ONLY"
+    assert name_errno(SOL_RAW, 2) == ENOPROTOOPT, "ICMP_FILTER alone at SOL_RAW"
+    assert name_errno(SOL_NETLINK, 13) == ENOPROTOOPT, "past NETLINK_GET_STRICT_CHK"
+    assert name_errno(LEVEL_NONE, 1) == ENOPROTOOPT, "no names at an unknown level"
+    0
+
+[[test]]
+fn test_sock_opts_refuse_a_short_socket_value_before_its_name() -> i32
+    var opts: SockOpts = SockOpts.none()
+    let none: [0]u8 = []
+    match opts.set(SOL_SOCKET, 999, @none)
+        Ok(_) =>
+            assert false, "no option 999"
+        Err(e) =>
+            assert e == OptError.Short, "the length comes first"
+    let one: [4]u8 = int_bytes(1)
+    match opts.set(SOL_SOCKET, 999, @one)
+        Ok(_) =>
+            assert false, "no option 999"
+        Err(e) =>
+            assert e.errno() == ENOPROTOOPT, "then the name"
+    match opts.set(SOL_TCP, NAME_NONE, @one)
+        Ok(_) =>
+            assert false, "no TCP option -1"
+        Err(e) =>
+            assert e == OptError.Unknown, "ENOPROTOOPT"
+    assert OptError.Unsupported.errno() == EOPNOTSUPP, "EOPNOTSUPP"
     0

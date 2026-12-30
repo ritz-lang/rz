@@ -3752,6 +3752,138 @@ static void test_a_threads_child(void) {
 #define EPOLLOUT 4u
 #define EPOLLRDHUP 0x2000u
 #define EPOLLET (1u << 31)
+
+#define SYS_shutdown 48
+#define SYS_getsockname 51
+#define SYS_getpeername 52
+#define SYS_setsockopt 54
+#define SYS_accept4 288
+#define EPROTONOSUPPORT 93
+#define ESOCKTNOSUPPORT 94
+#define ENOPROTOOPT 92
+#define EAFNOSUPPORT 97
+#define ENOTCONN 107
+
+/* The socket calls refuse bad arguments with Linux's errno, in its order
+   (LTP's accept01, getpeername01, getsockname01, getsockopt01,
+   setsockopt01, shutdown02, socket01, socketpair01). */
+static void test_socket_errnos(void) {
+    i64 r = sys3(SYS_socket, 0, 1, 0);
+    check("socket of no family", r == -EAFNOSUPPORT, r);
+    r = sys3(SYS_socket, 2, 75, 0);
+    check("socket of a type flag Linux has not", r == -EINVAL, r);
+    r = sys3(SYS_socket, 2, 3, 0);
+    check("a raw socket names a protocol", r == -EPROTONOSUPPORT, r);
+    r = sys3(SYS_socket, 2, 1, 17);
+    check("a UDP stream", r == -EPROTONOSUPPORT, r);
+    r = sys3(SYS_socket, 2, 2, 6);
+    check("a TCP datagram socket", r == -EPROTONOSUPPORT, r);
+    r = sys3(SYS_socket, 2, 5, 0);
+    check("inet SOCK_SEQPACKET", r == -ESOCKTNOSUPPORT, r);
+    int fds[2] = {-1, -1};
+    r = sys4(SYS_socketpair, 1, 1, 0, 0);
+    check("socketpair into null", r == -EFAULT, r);
+    r = sys4(SYS_socketpair, 1, 1, 0, 7);
+    check("socketpair into an unaligned bad pointer", r == -EFAULT, r);
+    r = sys4(SYS_socketpair, 0, 1, 0, 0);
+    check("socketpair faults before the family", r == -EFAULT, r);
+    r = sys4(SYS_socketpair, 2, 2, 17, fds);
+    check("a UDP pair", r == -EOPNOTSUPP, r);
+    r = sys4(SYS_socketpair, 2, 1, 6, fds);
+    check("a TCP pair", r == -EOPNOTSUPP, r);
+    r = sys4(SYS_socketpair, 2, 1, 1, fds);
+    check("an ICMP stream pair", r == -EPROTONOSUPPORT, r);
+
+    i64 udp = sys3(SYS_socket, 2, 2, 0);
+    i64 tcp = sys3(SYS_socket, 2, 1, 0);
+    unsigned char any[16] = {2, 0};
+    r = sys3(SYS_bind, tcp, any, 16);
+    check("a stream binds 0.0.0.0", udp >= 0 && tcp >= 0 && r == 0, r);
+    r = sys3(SYS_accept, udp, 0, 0);
+    check("accept on a datagram socket", r == -EOPNOTSUPP, r);
+    r = sys3(SYS_accept, tcp, 0, 0);
+    check("accept before listen", r == -EINVAL, r);
+    r = sys4(SYS_accept4, tcp, 0, 0, 0x40);
+    check("accept4 with a flag Linux has not", r == -EINVAL, r);
+
+    unsigned char name[16];
+    int len = 16, wrong = -1, none = 0;
+    r = sys3(SYS_getsockname, tcp, 0, &len);
+    check("getsockname into null", r == -EFAULT, r);
+    r = sys3(SYS_getsockname, tcp, name, 0);
+    check("getsockname with no length", r == -EFAULT, r);
+    r = sys3(SYS_getsockname, tcp, name, 1);
+    check("getsockname with a bad length pointer", r == -EFAULT, r);
+    r = sys3(SYS_getsockname, tcp, name, &wrong);
+    check("getsockname of a negative length", r == -EINVAL, r);
+    r = sys3(SYS_getsockname, tcp, 0, &none);
+    check("getsockname of no bytes into null", r == 0 && none == 16, r);
+    r = sys3(SYS_getpeername, tcp, name, &len);
+    check("getpeername unconnected", r == -ENOTCONN, r);
+
+    r = sys4(SYS_socketpair, 1, 1, 0, fds);
+    check("a stream pair", r == 0, r);
+    len = 16;
+    name[0] = name[1] = 0xFF;
+    r = sys3(SYS_getpeername, fds[0], name, &len);
+    check("a pair's peer is unnamed", r == 0 && len == 2 && name[0] == 1 && name[1] == 0, r);
+    r = sys3(SYS_getpeername, fds[0], name, &wrong);
+    check("getpeername of a negative length", r == -EINVAL, r);
+    r = sys3(SYS_getpeername, fds[0], -1L, &len);
+    check("getpeername into a bad pointer", r == -EFAULT, r);
+    r = sys3(SYS_accept, fds[0], 0, 0);
+    check("accept on a pair", r == -EINVAL, r);
+
+    int val = 1, vlen = 4;
+    r = sys5(SYS_getsockopt, tcp, 500, 10, &val, &vlen);
+    check("getsockopt at no level", r == -EOPNOTSUPP, r);
+    r = sys5(SYS_getsockopt, tcp, 17, 10, &val, &vlen);
+    check("getsockopt at UDP's level on TCP", r == -EOPNOTSUPP, r);
+    r = sys5(SYS_getsockopt, tcp, 0, -1, &val, &vlen);
+    check("getsockopt of no IP option", r == -ENOPROTOOPT, r);
+    r = sys5(SYS_getsockopt, tcp, 6, -1, &val, &vlen);
+    check("getsockopt of no TCP option", r == -ENOPROTOOPT, r);
+    r = sys5(SYS_getsockopt, tcp, 1, 10, 0, &vlen);
+    check("getsockopt into null", r == -EFAULT, r);
+    r = sys5(SYS_getsockopt, tcp, 1, 10, &val, 0);
+    check("getsockopt with no length", r == -EFAULT, r);
+    r = sys5(SYS_getsockopt, tcp, 1, 10, &val, &wrong);
+    check("getsockopt of a negative length", r == -EINVAL, r);
+    r = sys5(SYS_getsockopt, fds[0], 0, 1, &val, &vlen);
+    check("a pair has no IP options", r == -EOPNOTSUPP, r);
+    val = 7;
+    r = sys5(SYS_getsockopt, fds[0], 1, 10, &val, &vlen);
+    check("a pair's SO_OOBINLINE reads 0", r == 0 && val == 0 && vlen == 4, r);
+
+    val = 1;
+    r = sys5(SYS_setsockopt, tcp, 500, 10, &val, 4);
+    check("setsockopt at no level", r == -ENOPROTOOPT, r);
+    r = sys5(SYS_setsockopt, tcp, 17, 10, &val, 4);
+    check("setsockopt at UDP's level on TCP", r == -ENOPROTOOPT, r);
+    r = sys5(SYS_setsockopt, tcp, 0, -1, &val, 4);
+    check("setsockopt of no IP option", r == -ENOPROTOOPT, r);
+    r = sys5(SYS_setsockopt, tcp, 6, -1, &val, 4);
+    check("setsockopt of no TCP option", r == -ENOPROTOOPT, r);
+    r = sys5(SYS_setsockopt, tcp, 1, 10, 0, 4);
+    check("setsockopt from null", r == -EFAULT, r);
+    r = sys5(SYS_setsockopt, tcp, 1, 10, &val, 0);
+    check("setsockopt of no bytes", r == -EINVAL, r);
+    r = sys5(SYS_setsockopt, tcp, 1, 10, &val, -1);
+    check("setsockopt of a negative length", r == -EINVAL, r);
+    r = sys5(SYS_setsockopt, tcp, 1, 999, &val, 0);
+    check("setsockopt's length before its name", r == -EINVAL, r);
+
+    r = sys2(SYS_shutdown, tcp, -1);
+    check("shutdown of no direction", r == -EINVAL, r);
+    r = sys2(SYS_shutdown, tcp, 2);
+    check("shutdown unconnected", r == -ENOTCONN, r);
+    r = sys2(SYS_shutdown, udp, 1);
+    check("shutdown of an unconnected datagram socket", r == -ENOTCONN, r);
+    sys1(SYS_close, fds[0]);
+    sys1(SYS_close, fds[1]);
+    sys1(SYS_close, tcp);
+    sys1(SYS_close, udp);
+}
 #define O_NONBLOCK 04000
 #define O_CLOEXEC 02000000
 #define CLONE_VM_VFORK 0x4111 /* CLONE_VM | CLONE_VFORK | SIGCHLD */
@@ -5538,6 +5670,7 @@ int main(void) {
     test_declined_copies();
     test_control_buffer();
     test_batch_calls();
+    test_socket_errnos();
     test_sockets_sent_to_themselves();
     test_wait_and_priority();
     test_read_ahead_coherence();
