@@ -419,7 +419,9 @@ $(BUILD_DIR):
 # means the .ll is missing too, so the first build is still correct.  The .d
 # is written BEFORE compiling: a .ll that exists without its .d would never
 # rebuild on an import change.
-MKDEPS = python3 mkdeps.py
+# -S skips site-packages: mkdeps needs only the standard library, and this
+# runs once per module, so the interpreter's startup is paid hundreds of times.
+MKDEPS = python3 -S mkdeps.py
 -include $(wildcard $(BUILD_DIR)/*.d)
 
 # Keep the .ll files.  They are intermediates of .ritz → .ll → .o, so make

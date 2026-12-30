@@ -751,6 +751,23 @@ def tree(tmp_path):
     return _make_tree(tmp_path)
 
 
+# The tests that check a full passing run, each against a different part of
+# it (stdout, the QEMU argv log, the wire log, the boot volumes' cmdlines),
+# share one: a run of all seven boots is ~25 s of QEMU stubs and ~2.5 CPU-s,
+# and they ran it six times over with the same inputs. None of them writes
+# to the tree. KEEP_WORK only copies the work logs out at exit.
+ALL_BOOTS_GROUP = pytest.mark.xdist_group("msix_all_boots")
+
+
+@pytest.fixture(scope="module")
+def all_boots(tmp_path_factory):
+    """(tree, result) of one passing run of ALL_BOOTS, logs kept in tmp/logs."""
+    tree = _make_tree(tmp_path_factory.mktemp("all_boots"))
+    keep = tree["tmp"] / "logs"
+    keep.mkdir()
+    return tree, _run(tree, PASSED, env_extra={"KEEP_WORK": str(keep)}, boots=ALL_BOOTS)
+
+
 def _isolated(tmp_path: Path, table) -> list:
     """Case-table rows, each with its own tree directory under tmp_path.
 
@@ -864,10 +881,10 @@ def test_build_failure_is_a_failure(tree):
 
 
 @pytest.mark.integration
-def test_all_checks_pass_and_the_serial_log_is_kept(tree):
+@ALL_BOOTS_GROUP
+def test_all_checks_pass_and_the_serial_log_is_kept(all_boots):
+    tree, r = all_boots
     keep = tree["tmp"] / "logs"
-    keep.mkdir()
-    r = _run(tree, PASSED, env_extra={"KEEP_WORK": str(keep)}, boots=ALL_BOOTS)
     assert r.returncode == 0, r.stdout + r.stderr
     assert "PASS: virtio-net delivered 8 interrupts on its vector" in r.stdout
     assert "interrupts: 8" in (keep / "msix.log").read_text()
@@ -1043,11 +1060,12 @@ def test_exception_fails_even_if_everything_else_passed(tree):
 
 
 @pytest.mark.integration
-def test_boots_pc_then_q35_with_the_nic_behind_intel_iommu(tree):
+@ALL_BOOTS_GROUP
+def test_boots_pc_then_q35_with_the_nic_behind_intel_iommu(all_boots):
     """AGAST #4723: the second boot is the translating one: q35 with the
     split irqchip, intel-iommu with interrupt remapping, the NIC created
     with iommu_platform=on. The first stays pc with no IOMMU."""
-    r = _run(tree, PASSED, boots=ALL_BOOTS)
+    tree, r = all_boots
     assert r.returncode == 0, r.stdout + r.stderr
     pc, vtd, _shell, _e1k, _e1k_shell, _msi, _msi_shell = (
         (tree["tmp"] / "stub.log").read_text().splitlines()
@@ -1072,14 +1090,15 @@ def test_boots_pc_then_q35_with_the_nic_behind_intel_iommu(tree):
 
 
 @pytest.mark.integration
-def test_every_tier1_boot_puts_the_nic_on_a_hub_with_the_wire(tree):
+@ALL_BOOTS_GROUP
+def test_every_tier1_boot_puts_the_nic_on_a_hub_with_the_wire(all_boots):
     """AGAST #4877: the vtd, e1000e and e1000e-msi (#4895) boots' NIC sits
     on a QEMU hub with slirp and a dgram netdev, the busy-BSP window's wire,
     which is told the same two ports and waits for the netd-busy ready line.
     Since #7327 the pc boot's netd answers that window too. The shell boots'
     NIC is on the hub as well, slirp keeping their hostfwd, and their wire
     waits for the netd-busy-taken window on svcd's netd."""
-    r = _run(tree, PASSED, boots=ALL_BOOTS)
+    tree, r = all_boots
     assert r.returncode == 0, r.stdout + r.stderr
     pc, vtd, shell, e1k, e1k_shell, msi, msi_shell = (
         (tree["tmp"] / "stub.log").read_text().splitlines()
@@ -1901,8 +1920,9 @@ def test_the_boot_images_carry_the_driver():
 
 
 @pytest.mark.integration
-def test_vtd_shell_boots_init_in_shell_mode_with_a_udp_hostfwd(tree):
-    r = _run(tree, PASSED, boots=ALL_BOOTS)
+@ALL_BOOTS_GROUP
+def test_vtd_shell_boots_init_in_shell_mode_with_a_udp_hostfwd(all_boots):
+    tree, r = all_boots
     assert r.returncode == 0, r.stdout + r.stderr
     _pc, vtd, shell, _e1k, _e1k_shell, _msi, _msi_shell = (
         (tree["tmp"] / "stub.log").read_text().splitlines()
@@ -2141,11 +2161,12 @@ def _msi_section(out: str) -> str:
 
 
 @pytest.mark.integration
-def test_e1000e_boots_qemus_82574l_behind_the_iommu(tree):
+@ALL_BOOTS_GROUP
+def test_e1000e_boots_qemus_82574l_behind_the_iommu(all_boots):
     """The fourth and fifth boots are vtd's machine with -device e1000e in
     the virtio-net's place, no option ROM, and no iommu_platform (QEMU's
     e1000e always DMAs through the IOMMU); the fifth is the shell boot."""
-    r = _run(tree, PASSED, boots=ALL_BOOTS)
+    tree, r = all_boots
     assert r.returncode == 0, r.stdout + r.stderr
     _pc, vtd, _shell, e1k, e1k_shell, _msi, _msi_shell = (
         (tree["tmp"] / "stub.log").read_text().splitlines()
@@ -2296,11 +2317,12 @@ def test_boots_runs_only_the_boots_it_names(tree):
 
 
 @pytest.mark.integration
-def test_e1000e_msi_boots_ask_for_msi_on_the_x99s_apic_mode(tree):
+@ALL_BOOTS_GROUP
+def test_e1000e_msi_boots_ask_for_msi_on_the_x99s_apic_mode(all_boots):
     """The sixth and seventh boots are the e1000e boots with the nic-msi
     marker on their own ESP, a CPU with no x2APIC and an IOMMU with
     eim=off: the X99's xAPIC mode, which QEMU's DMAR can't ask for."""
-    r = _run(tree, PASSED, boots=ALL_BOOTS)
+    tree, r = all_boots
     assert r.returncode == 0, r.stdout + r.stderr
     _pc, _vtd, _shell, e1k, e1k_shell, msi, msi_shell = (
         (tree["tmp"] / "stub.log").read_text().splitlines()

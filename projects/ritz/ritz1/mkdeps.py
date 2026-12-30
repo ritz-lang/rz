@@ -26,30 +26,66 @@ from pathlib import Path
 
 IMPORT_RE = re.compile(r"^[ \t]*(?:pub[ \t]+)?import[ \t]+([A-Za-z_][\w.]*)", re.M)
 
+# The same lines as IMPORT_RE, found faster: a pattern that starts with a
+# literal lets the regex engine skip to each `import` instead of trying a
+# match at every line start, and the line's prefix is checked afterwards.
+# Make runs this script once per module of a build, so its cost is paid
+# hundreds of times over.
+_IMPORT_WORD_RE = re.compile(r"import[ \t]+([A-Za-z_][\w.]*)")
+_PREFIX_RE = re.compile(r"[ \t]*(?:pub[ \t]+)?")
 
-def resolve(parts: list[str], from_file: Path, search: list[Path]) -> Path | None:
-    nested = Path(*parts[:-1], parts[-1] + ".ritz")
-    flat = Path(".".join(parts) + ".ritz")
-    for base in [from_file.parent, *search]:
+
+def imports(text: str) -> list[str]:
+    """The module names of `text`'s import lines, as IMPORT_RE.findall gives them."""
+    names = []
+    for m in _IMPORT_WORD_RE.finditer(text):
+        start = text.rfind("\n", 0, m.start()) + 1
+        if _PREFIX_RE.fullmatch(text, start, m.start()):
+            names.append(m.group(1))
+    return names
+
+
+def _resolve(name: str, from_dir: str, search: tuple[str, ...]) -> str | None:
+    """`resolve` on strings, the canonical path of the module or None."""
+    parts = name.split(".")
+    nested = os.path.join(*parts[:-1], parts[-1] + ".ritz")
+    flat = name + ".ritz"
+    for base in (from_dir, *search):
         for rel in (nested, flat):
-            cand = base / rel
-            if cand.is_file():
-                return cand.resolve()
+            cand = os.path.join(base, rel)
+            if os.path.isfile(cand):
+                return os.path.realpath(cand)
     return None
 
 
+def resolve(parts: list[str], from_file: Path, search: list[Path]) -> Path | None:
+    found = _resolve(".".join(parts), str(from_file.parent), tuple(map(str, search)))
+    return Path(found) if found is not None else None
+
+
 def closure(source: Path, search: list[Path]) -> list[Path]:
-    seen: set[Path] = set()
-    todo = [source.resolve()]
+    search_s = tuple(map(str, search))
+    # Modules of one directory import the same names, so each (directory,
+    # name) is resolved once: the stat and realpath calls were most of a run.
+    resolved: dict[tuple[str, str], str | None] = {}
+    root = os.path.realpath(source)
+    seen: set[str] = set()
+    todo = [root]
     while todo:
         cur = todo.pop()
-        for name in IMPORT_RE.findall(cur.read_text(errors="replace")):
-            dep = resolve(name.split("."), cur, search)
+        cur_dir = os.path.dirname(cur)
+        with open(cur, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        for name in imports(text):
+            key = (cur_dir, name)
+            if key not in resolved:
+                resolved[key] = _resolve(name, cur_dir, search_s)
+            dep = resolved[key]
             if dep is not None and dep not in seen:
                 seen.add(dep)
                 todo.append(dep)
-    seen.discard(source.resolve())
-    return sorted(seen)
+    seen.discard(root)
+    return sorted(map(Path, seen))
 
 
 def main(argv: list[str]) -> int:

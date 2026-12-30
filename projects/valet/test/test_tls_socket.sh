@@ -190,7 +190,13 @@ while True:
         tls.do_handshake()
         break
     except ssl.SSLWantReadError:
-        inc.write(sock.recv(16384))
+        data = sock.recv(16384)
+        if not data:
+            # A closed connection reads b"" forever: without this the loop
+            # spins at full CPU until `timeout` kills it, and says nothing.
+            print("TLS: server closed during the handshake")
+            sys.exit(1)
+        inc.write(data)
 
 def send_record(data):
     # One tls.write is one record. The pause keeps the next out of this
@@ -535,7 +541,11 @@ while True:
         break
     except ssl.SSLWantReadError:
         sock.sendall(outg.read())
-        inc.write(sock.recv(16384))
+        data = sock.recv(16384)
+        if not data:  # as raw_client's handshake: b"" forever, not more flight
+            print("TLS: server closed during the handshake")
+            sys.exit(1)
+        inc.write(data)
 sock.sendall(outg.read())
 # N pipelined requests, the last closing; then not reading for a while.
 reqs = b"GET /bytes/%d HTTP/1.1\r\nHost: localhost\r\n\r\n" % SIZE * (N - 1)

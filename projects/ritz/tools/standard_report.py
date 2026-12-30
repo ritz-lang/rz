@@ -872,6 +872,11 @@ ARRAY_LOCAL_RE = re.compile(r"^\s*(?:let|var)\s+(\w+)\s*:\s*\[[^\]]*\]")
 def count_hand_built_spans(text: str) -> list[tuple[int, str]]:
     """(line, name) of each `span_from_ptr(@x[0], n)` in `text` whose `x` the
     same file declares as an `[N]T` or `[]T` local (S-PTR-8)."""
+    # strip_comment drops characters and keeps the quotes, so it never makes
+    # the word: a file without it has no match, and needs no line stripped
+    # (the per-line strip over every file was nearly all of a tree count).
+    if "span_from_ptr" not in text:
+        return []
     lines = text.split("\n")
     arrays = {m.group(1) for ln in lines if (m := ARRAY_LOCAL_RE.match(strip_comment(ln)))}
     return [(i, m.group(1)) for i, ln in enumerate(lines, 1)

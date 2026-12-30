@@ -187,8 +187,12 @@ def test_given_ports_are_used(stub, tmp_path):
         ports.add(_free_port())
     port, sport, hport = sorted(ports)
     log = tmp_path / "stub.log"
-    _run(stub, log, PORT=str(port), SPORT=str(sport), HPORT=str(hport))
+    r = _run(stub, log, PORT=str(port), SPORT=str(sport), HPORT=str(hport))
     assert sorted(p for p, _ in _starts(log)) == [port, sport, hport]
+    # The stub hangs up on every connection. A Python client must say so and
+    # end, not read b"" in its handshake loop at full CPU until `timeout`
+    # kills it (~1 CPU-s a client, a dozen clients a run).
+    assert "TLS: server closed during the handshake" in r.stdout + r.stderr, r.stdout[-2000:]
 
 
 if __name__ == "__main__":

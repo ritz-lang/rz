@@ -714,5 +714,45 @@ class TestStringBraceLiterals:
         assert tok.interp is None
 
 
+class TestRunsAndColumns:
+    """Whitespace, comments, indentation and identifiers are each consumed as
+    one run (regex matches, not character by character): the runs must end
+    where the old loops did, and columns must count every character."""
+
+    def test_identifier_takes_unicode_letters_and_digits(self):
+        # str.isalnum() is the rule: é and the superscript digit are in it.
+        toks = _written("é²_x1 b")
+        assert [(t.type, t.value, t.span.column) for t in toks[:2]] == [
+            (TokenType.IDENT, "é²_x1", 1), (TokenType.IDENT, "b", 7)]
+
+    def test_identifier_stops_at_a_non_breaking_space(self):
+        # Not alphanumeric, so the identifier ends before it.
+        with pytest.raises(LexerError, match=r"1:3: Unexpected character"):
+            tokenize("ab\u00a0")
+
+    def test_columns_after_blanks_and_a_comment(self):
+        toks = tokenize("x \t # note\n    y\n")
+        assert [(t.type, t.span.line, t.span.column) for t in toks[:2]] == [
+            (TokenType.IDENT, 1, 1), (TokenType.NEWLINE, 1, 11)]
+        y = next(t for t in toks if t.value == "y")
+        assert (y.span.line, y.span.column) == (2, 5)
+
+    def test_a_nul_ends_a_comment_as_end_of_file_does(self):
+        with_nul = [(t.type, t.span.line, t.span.column) for t in tokenize("x # c\0y\n")]
+        assert with_nul[0] == (TokenType.IDENT, 1, 1)
+        # The NUL is the next character the tokenizer sees, at column 6.
+        assert any(col == 6 for _, line, col in with_nul[1:] if line == 1)
+
+    def test_comment_runs_to_end_of_file_without_a_newline(self):
+        assert token_types("x # trailing") == [TokenType.IDENT, TokenType.EOF]
+
+    def test_indentation_counts_spaces_only(self):
+        toks = tokenize("f\n   g\n")
+        g = next(t for t in toks if t.value == "g")
+        assert g.span.column == 4
+        with pytest.raises(LexerError, match="Tabs"):
+            tokenize("f\n  \tg\n")
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

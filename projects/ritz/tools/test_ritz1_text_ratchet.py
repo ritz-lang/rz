@@ -1,5 +1,6 @@
 """tools/ritz1_text_ratchet.py: ritz1's old emitter text form, pinned down-only (AGAST #4696)."""
 
+import functools
 import json
 import re
 import sys
@@ -16,6 +17,14 @@ from case_table import assert_rows
 pytestmark = pytest.mark.unit
 
 PORTED = ("emitter_expr_arith", "emitter_ir", "text_bridge")
+
+
+@functools.cache
+def _this_tree() -> dict[str, dict[str, int]]:
+    """rt.measure of ritz1's sources, once per process: a dozen tests read it,
+    and each measure is a few CPU-seconds.  Nothing here changes the tree or
+    the returned rows."""
+    return rt.measure(rt.DEFAULT_SRC)
 
 
 def test_counts_the_five_forms():
@@ -131,7 +140,7 @@ def test_raw_write_and_memory_primitives_are_counted():
 
 @pytest.mark.parametrize("col", ("sys_write", "memcmp", "memcpy", "memmove"))
 def test_ritz1_has_no_raw_write_or_memory_primitive(col):
-    assert {name: row[col] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row[col]} == {}
+    assert {name: row[col] for name, row in _this_tree().items() if row[col]} == {}
     assert {name: row[col] for name, row in rt.load(rt.DEFAULT_BASELINE).items() if row.get(col)} == {}
 
 
@@ -190,7 +199,7 @@ def test_update_seeds_a_column_the_baseline_does_not_have_yet(tmp_path):
 
 
 def test_this_tree_is_within_its_baseline():
-    assert rt.breaches(rt.measure(rt.DEFAULT_SRC), rt.load(rt.DEFAULT_BASELINE)) == []
+    assert rt.breaches(_this_tree(), rt.load(rt.DEFAULT_BASELINE)) == []
 
 
 # No ritz1 fn signature and no
@@ -198,7 +207,7 @@ def test_this_tree_is_within_its_baseline():
 # come back.  (u8_locals, the allocator buffers and FFI, belongs to the raw-array
 # ticket's.)
 def test_the_text_columns_are_at_their_floor():
-    measured, baseline = rt.measure(rt.DEFAULT_SRC), rt.load(rt.DEFAULT_BASELINE)
+    measured, baseline = _this_tree(), rt.load(rt.DEFAULT_BASELINE)
 
     def check(col):
         assert {name: row[col] for name, row in measured.items() if row[col]} == {}
@@ -211,7 +220,7 @@ def test_the_text_columns_are_at_their_floor():
 def test_a_ported_file_is_pinned_at_zero_in_every_text_column(name):
     text = [c for c in rt.COLUMNS if c != "out_params"]
     assert {c: n for c, n in rt.load(rt.DEFAULT_BASELINE).get(name, {}).items() if c in text and n} == {}
-    assert {c: n for c, n in rt.measure(rt.DEFAULT_SRC)[name].items() if c in text and n} == {}
+    assert {c: n for c, n in _this_tree()[name].items() if c in text and n} == {}
 
 
 # outside the emitter, literal text is a plain "..." StrView. A
@@ -243,7 +252,7 @@ def test_a_plain_literal_and_a_pointer_compare_are_not():
 
 
 def test_the_generated_lexer_is_counted_at_zero():
-    row = rt.measure(rt.DEFAULT_SRC)["lexer_scan_gen"]
+    row = _this_tree()["lexer_scan_gen"]
     assert row == dict.fromkeys(rt.COLUMNS, 0)
 
 
@@ -277,21 +286,23 @@ def c_path_forms(text: str) -> list[str]:
     return out
 
 
-@pytest.mark.parametrize(
-    "line",
-    [
-        "fn read_file(path: *u8) -> Vec<u8>",
-        "pub fn diag_error(file: *u8, span: SrcSpan, msg: StrView)",
-        "fn tt_key(main_path: *u8) -> String",
-        "pub fn diag_source_file() -> *u8",
-        "    def_file: *u8",
-        "    file: *u8          # null: the main file",
-        "var g_si_file: *u8 = null",
-        "var g_gi_input: *u8 = null",
-    ],
-)
-def test_a_c_path_param_field_or_global_is_found(line):
-    assert c_path_forms(line) == [line.strip()]
+C_PATH_LINES = [
+    "fn read_file(path: *u8) -> Vec<u8>",
+    "pub fn diag_error(file: *u8, span: SrcSpan, msg: StrView)",
+    "fn tt_key(main_path: *u8) -> String",
+    "pub fn diag_source_file() -> *u8",
+    "    def_file: *u8",
+    "    file: *u8          # null: the main file",
+    "var g_si_file: *u8 = null",
+    "var g_gi_input: *u8 = null",
+]
+
+
+def test_a_c_path_param_field_or_global_is_found():
+    def check(line):
+        assert c_path_forms(line) == [line.strip()]
+
+    assert_rows(check, [(line.strip(), (line,)) for line in C_PATH_LINES])
 
 
 def test_a_view_path_and_a_non_path_pointer_are_not():
@@ -406,7 +417,7 @@ def test_a_counter_a_register_or_a_bool_is_not_an_i32_flag():
 
 
 def test_ritz1_has_no_i32_flag():
-    assert {name: row["i32_flags"] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row["i32_flags"]} == {}
+    assert {name: row["i32_flags"] for name, row in _this_tree().items() if row["i32_flags"]} == {}
 
 
 # S-RESULT-3: a result comes back as the return value, not through a
@@ -461,7 +472,7 @@ def test_a_module_level_var_is_counted_and_a_local_or_const_is_not():
 
 
 def test_ritz1s_state_is_owned_by_the_compile():
-    assert {name: row["globals"] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row["globals"]} == _OWNED_BY_THE_PROCESS
+    assert {name: row["globals"] for name, row in _this_tree().items() if row["globals"]} == _OWNED_BY_THE_PROCESS
 
 
 # S-RESULT-1: a lookup answers with an Option.  Collapsing it to a negative
@@ -491,7 +502,7 @@ def test_an_option_unwrapped_to_a_negative_is_counted_and_a_real_default_is_not(
 
 
 def test_ritz1_unwraps_no_option_to_a_sentinel():
-    assert {name: row["unwrap_sentinel"] for name, row in rt.measure(rt.DEFAULT_SRC).items() if row["unwrap_sentinel"]} == {}
+    assert {name: row["unwrap_sentinel"] for name, row in _this_tree().items() if row["unwrap_sentinel"]} == {}
     assert {name: row for name, row in rt.load(rt.DEFAULT_BASELINE).items() if row.get("unwrap_sentinel", 0)} == {}
 
 

@@ -13,10 +13,22 @@ Syntax features:
 
     See RERITZ.md for full specification.
 """
+import re
 from dataclasses import dataclass
 from typing import Iterator, List, Optional
 from tokens import Token, TokenType, Span, KEYWORDS
 from ref_rules import DOLLAR_OUTSIDE_ASM
+
+# The lexer's three hottest loops, each a run of characters with no newline
+# in it, so one match moves `pos` and `column` together.  Character by
+# character they were most of a parse: ritz0 parses every tracked .ritz file
+# in tools/test_corpus_parses.py, and every file ritz0 compiles.
+# Horizontal whitespace and `#` comments, up to a newline or a NUL (EOF reads
+# as NUL, so a NUL in the source ends a comment as EOF does).
+_BLANKS_AND_COMMENTS = re.compile(r"(?:[ \t]+|#[^\n\0]*)*")
+_SPACES = re.compile(r" *")
+# `\w` is str.isalnum() or '_': both are CPython's Py_UNICODE_ISALNUM.
+_IDENT_TAIL = re.compile(r"\w*")
 
 # RERITZ mode is now the ONLY mode - legacy mode has been removed
 
@@ -150,32 +162,24 @@ class Lexer:
         return ch
 
     def _skip_whitespace_and_comments(self) -> None:
-        """Skip horizontal whitespace and comments. Stop at newlines."""
-        while True:
-            ch = self._peek()
-            if ch == ' ' or ch == '\t':
-                self._advance()
-            elif ch == '#':
-                # Line comment - consume until newline
-                while self._peek() not in ('\n', '\0'):
-                    self._advance()
-                # Don't consume the newline here - let main loop handle it
-            elif ch == '@':
-                # Attribute marker - don't skip, let tokenizer handle it
-                break
-            else:
-                break
+        """Skip horizontal whitespace and comments. Stop at newlines.
+
+        An `@` (an attribute marker) and a newline are the tokenizer's.
+        """
+        end = _BLANKS_AND_COMMENTS.match(self.source, self.pos).end()
+        self.column += end - self.pos
+        self.pos = end
 
     def _handle_indentation(self) -> List[Token]:
         """Handle indentation at the start of a line."""
         tokens = []
 
         # Count leading spaces
-        indent = 0
         start_span = self._span()
-        while self._peek() == ' ':
-            self._advance()
-            indent += 1
+        end = _SPACES.match(self.source, self.pos).end()
+        indent = end - self.pos
+        self.column += indent
+        self.pos = end
         self.line_indent = indent
 
         # Tabs are an error
@@ -589,9 +593,8 @@ class Lexer:
         """Lex an identifier or keyword."""
         start_span = self._span()
         start_pos = self.pos
-
-        while self._peek().isalnum() or self._peek() == '_':
-            self._advance()
+        self.pos = _IDENT_TAIL.match(self.source, start_pos).end()
+        self.column += self.pos - start_pos
 
         text = self.source[start_pos:self.pos]
 

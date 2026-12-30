@@ -9,11 +9,16 @@ rz.toml's [workspace.exclude] entry for docs/archive (retired code). There is
 no allowlist: a file that doesn't parse gets fixed or deleted.
 
 SHARDS test cases, not one per file (docs/TESTING.md, "What a ritz0 pytest
-case costs"). Parsing ~1,350 files is ~15 CPU-s, so each case's child process
-spreads its share over a fork pool; the child also keeps ritz0's
-`parser`/`lexer` modules out of this process's sys.modules. One case was the
-long pole of `make tools-ratchets` under xdist (~15 s, AGAST #4672); the
-shards (every SHARDS-th file of the sorted list) let the workers share it.
+case costs"). Each case parses its share (every SHARDS-th file of the sorted
+list) in one child process, which keeps ritz0's `parser`/`lexer` modules out
+of this process's sys.modules. One case was the long pole of `make
+tools-ratchets` under xdist (AGAST #4672); the shards let the workers share it.
+
+The child parses its files one after another. It used to fan them out over
+its own 4-process pool, on top of xdist's workers: with the corpus at ~6,400
+files that oversubscribed the host, and the same parsing cost ~1.7x the
+CPU-seconds of the tools/ budget. xdist's workers are the parallelism; more
+shards, not a pool, keep each case short.
 """
 
 from __future__ import annotations
@@ -36,11 +41,9 @@ RITZ0 = WORKSPACE / "projects" / "ritz" / "ritz0"
 ARCHIVE = "projects/ritz/docs/archive"
 
 # Runs in a child: parse every path read from stdin, print the failures as
-# JSON [[path, message], ...]. Each pool worker is forked after ritz0's
-# parser is imported, so it pays the import once.
+# JSON [[path, message], ...].
 _CHILD = r"""
-import json, os, sys
-from multiprocessing import get_context
+import json, sys
 sys.path.insert(0, sys.argv[1])
 from parser import parse
 
@@ -52,14 +55,12 @@ def check(path):
         return [path, f"{type(e).__name__}: {e}"]
     return None
 
-paths = sys.stdin.read().split()
-with get_context("fork").Pool(min(4, os.cpu_count() or 1)) as pool:
-    bad = [r for r in pool.map(check, paths, chunksize=16) if r]
+bad = [r for r in map(check, sys.stdin.read().split()) if r]
 print(json.dumps(bad))
 """
 
 
-SHARDS = 4
+SHARDS = 6
 
 
 def corpus() -> list[str]:

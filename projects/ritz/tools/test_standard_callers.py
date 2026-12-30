@@ -238,8 +238,7 @@ WRAPPED_SYSCALLS = {
 RAW_OK = ("ritz/ritz0/", "indium/", "harland/", "rzsh/src/rawio.ritz")
 
 
-def test_wrapped_syscalls_have_no_hosted_callers():
-    sites = count_callers(RITZ_ROOT / "ritzlib", [PROJECTS])
+def test_wrapped_syscalls_have_no_hosted_callers(sites):
     raw = [f"{Path(s.path).relative_to(PROJECTS)}:{s.line} {s.api}" for s in sites
            if s.api in WRAPPED_SYSCALLS
            and not str(Path(s.path).relative_to(PROJECTS)).startswith(RAW_OK)]

@@ -34,6 +34,7 @@ with its reason; an entry that matches nothing any more is reported stale.
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import re
 import subprocess
@@ -134,6 +135,10 @@ def normalise(body: list, params: list) -> str:
     return "\n".join(out)
 
 
+# --check reads the tree's fns three times over (the findings, and the
+# exemption-free findings stale_exemptions holds the exemptions to), so each
+# file is parsed once.  No caller changes the list or its Fns.
+@functools.cache
 def top_level_fns(path: str, text: str) -> list:
     """Every top-level `fn` of `text`: its body runs to the next unindented line."""
     lines = text.splitlines()
@@ -173,8 +178,12 @@ def raw_findings(path: str, text: str, documented: bool = True) -> list:
     none on the documented allowlist unless `documented` is False."""
     if path.startswith(RAW_OK) or (documented and allowed(path)):
         return []
+    # strip_string_content only blanks characters in place (or drops a
+    # comment), so either pattern matches the stripped line only where its
+    # word is in the line already: a line with neither word needs no strip.
     return [(no, "raw-syscall", line.strip()) for no, line in enumerate(text.splitlines(), 1)
-            if (code := strip_string_content(line)) and (SYSCALL_RE.search(code) or ASM_RE.match(code))]
+            if ("syscall" in line or "asm" in line)
+            and (code := strip_string_content(line)) and (SYSCALL_RE.search(code) or ASM_RE.match(code))]
 
 
 def generated(text: str) -> bool:
