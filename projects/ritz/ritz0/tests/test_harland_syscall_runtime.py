@@ -190,11 +190,12 @@ AREAS = {
     # JOB capability's calls;
     # ProcessAncestry (0x20F): a pid's parents within the caller's session;
     # HomeKeyLoad (0xB14): a home dataset's key, held while a job lives;
-    # GroupKill (0x212): a spawn's group ended by its creator.
+    # GroupKill (0x212): a spawn's group ended by its creator;
+    # JobOpen (0x214): a handle on a live child job, by its id.
     "job": [
         "sys_job_create_handler", "sys_job_kill_handler", "sys_job_list_handler",
         "sys_process_ancestry_handler", "sys_home_key_load_handler",
-        "sys_job_set_limits_handler", "sys_group_kill_handler",
+        "sys_job_set_limits_handler", "sys_group_kill_handler", "sys_job_open_handler",
     ],
     # PagerServe to FaultRecover (0xE01 to 0xE0F): a pager's calls on its
     # memory objects, ObjectMap, and a process's recovery point.
@@ -425,8 +426,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # (0x213, a held child started by its parent); 177 with ServiceServe,
     # ServiceHandover, ServiceConnect and ServiceNarrow (0x305-0x307, 0x408),
     # the service registry; 178 with VcpuIrq (0xC0D, a device interrupt that
-    # goes into a vCPU).
-    assert len(regs) == 178, regs
+    # goes into a vCPU); 179 with JobOpen (0x214, a handle on a live child
+    # job).
+    assert len(regs) == 179, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

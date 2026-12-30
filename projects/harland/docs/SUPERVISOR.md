@@ -823,7 +823,7 @@ Prerequisites from other epics:
 | Needs | From | For |
 |---|---|---|
 | Jobs, JOB rights, spawn into a job, job kill | U1 (#5950) | S1 |
-| `JobOpen(parent, child)`, to adopt jobs after an svcd restart | U1, added there | S1 |
+| `JobOpen(parent, child)`, to adopt jobs after an svcd restart | built (`Job.open_child`; tier1 `job_test` steps 31-36) | S1, and authd's successor in S3 |
 | Exact-caps spawn, gated spawn | U4 (#5953) | S1 |
 | Narrowed NAMESPACE | U5 (#5954) | S1 manifests' `namespace` kind |
 | Snapshots and clones | Goliath G3 (#5622) | S2's clone, S3 |
@@ -856,9 +856,9 @@ once its dependencies are settled (§16, `harland/svc/src/svc_order.ritz`),
 and on an exit ends the job and restarts it (`harland/svc/src/svc_restart.ritz`).
 Three things differ from the design until their prerequisites land: a seed
 carries GRANT, because the kernel copies only a handle that has it; a
-`namespace` cap must be `/`, until U5 narrows one; and without `JobOpen`
-svcd can't adopt, so init ends `system` when svcd exits and the next svcd
-starts every service afresh.
+`namespace` cap must be `/`, until U5 narrows one; and svcd does not adopt
+yet, though `JobOpen` is built, so init ends `system` when svcd exits and
+the next svcd starts every service afresh.
 
 `svc restart <name> [--binary <path>]` (`harland/svc/src/svc.ritz`), like
 `svc rehearse`, `svc swap`, `svc stop`, `svc status` and `svc handover`,
@@ -1740,8 +1740,8 @@ Open for milestone H, each in §26 as recommended: H-D1 (#7227) instances of
 a signed template, and H-D2 (#7228) the faulting process ends at a memory
 limit, not its job. H-D4 (#7230) is the `net` kind's.
 
-Two things several of these lean on are not built. `JobOpen` (§3.2): until it
-is, a restarted svcd can't adopt, so init ends `system` and every service
+Two things several of these lean on are not built. Adoption (§3.2): `JobOpen`
+is built, but until svcd adopts with it, init ends `system` and every service
 starts afresh, and svcd must end the user services jobs it left too. State
 datasets (§9.1): until they are, `/var/lib/svcd` and `/var/log/svc` are
 directories of the pool, under the key the pool has.
