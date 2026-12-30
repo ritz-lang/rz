@@ -118,3 +118,96 @@ def test_a_daemons_line_before_the_echo_is_not_the_commands_output():
     con = Chatty({"cat state": b"mounted\r\ncat state\r\n"})
     assert ss.play_steps(con, [("cat state", "reads", lambda ls: seen.append(ls) or True)], 180) == (0, True)
     assert seen == [["mounted", "cat state", ""]]
+
+
+# What a typed command printed (command_lines) and whether it is exactly an
+# answer (wrong_answer), for the drivers that want one: a service's console
+# line can land after rzsh's prompt, before the echo or inside the answer.
+
+LEASE = b"[resolvd] lease servers: 10.0.2.3:53\r\n"
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("out, want", [
+    (b"cat s\r\nmounted\r\n/> ", ["mounted"]),
+    (LEASE + b"cat s\r\nmounted\r\n/> ", ["mounted"]),
+    (b"cat s\r\n" + LEASE + b"mounted\r\n/> ", ["[resolvd] lease servers: 10.0.2.3:53", "mounted"]),
+    (b"cat s\r\n\x1b[1mmounted\x1b[0m\r\n\r\n/> ", ["mounted"]),
+    (b"cat s\r\nmounted\r\ncat s\r\n/> ", ["mounted", "cat s"]),
+], ids=["echo", "line-before-echo", "line-after-echo", "colours-and-blanks", "repeats-the-command"])
+def test_command_lines_are_what_follows_the_echo(out, want):
+    assert ss.command_lines(out, "cat s") == want
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("lines, want, ok", [
+    (["mounted"], ["mounted"], True),
+    (["[resolvd] lease", "mounted"], ["mounted"], True),
+    (["mounted", "[   13.24] kfs: attached"], ["mounted"], True),
+    (["[1] 42"], ["[1] 42"], True),
+    (["[resolvd] lease"], ["mounted"], False),
+    (["locked", "[resolvd] lease"], ["mounted"], False),
+    (["mounted", "rzsh: oops"], ["mounted"], False),
+    (["mounted", "mounted"], ["mounted"], False),
+    (["mounted"], [], False),
+], ids=["exact", "service-first", "kernel-after", "wanted-bracket-line", "only-a-service-line",
+        "wrong-with-service-line", "an-error", "twice", "wanted-nothing"])
+def test_only_a_service_line_is_set_aside_from_an_answer(lines, want, ok):
+    out = b"cmd\r\n" + b"".join(ln.encode() + b"\r\n" for ln in lines) + b"/> "
+    problem = ss.wrong_answer(out, "cmd", want)
+    assert (problem is None) is ok, problem
+    if not ok:
+        assert problem == f"`cmd` printed {lines!r}, not {want!r}"
+
+
+INDIUM_TOOLS = REPO / "projects/indium/tools"
+RPERF_TOOLS = REPO / "projects/rperf/tools"
+
+
+class Scripted:
+    """A console that answers every typed line with `answer`."""
+
+    def __init__(self, answer: bytes):
+        self.answer = answer
+
+    def type_line(self, line: str) -> None:
+        pass
+
+    def expect(self, marker, timeout: float) -> bytes:
+        return self.answer
+
+
+def _drivers():
+    sys.path[:0] = [str(INDIUM_TOOLS), str(RPERF_TOOLS)]
+    import disk_session
+    import fde_session
+    import indium_run_session
+    import setup_session
+
+    def setup(con):
+        setup_session.prints(fde_session.Boot(con, None, None, None, 1.0), "cat s", ["mounted"])
+
+    def indium_run(con):
+        indium_run_session.Run(con, 1.0, Path("/nonexistent")).prints("cat s", ["mounted"])
+
+    def disk(con):
+        disk_session.succeeded(con, "cat s", 1.0)
+
+    return {"setup": (setup, "cat s", b"mounted", fde_session.Failure),
+            "indium_run": (indium_run, "cat s", b"mounted", indium_run_session.Failure),
+            "disk": (disk, "echo $?", b"0", fde_session.Failure)}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("driver", ["setup", "indium_run", "disk"])
+def test_every_answer_checking_driver_reads_past_a_service_line(driver, capsys):
+    """setup_session, indium_run_session and rperf's disk_session check a
+    command's answer as fde_session does: a service's line before the echo
+    and inside the answer is passed over, and a wrong answer still fails."""
+    check, cmd, right, failure = _drivers()[driver]
+    echo = cmd.encode() + b"\r\n"
+    check(Scripted(LEASE + echo + LEASE + right + b"\r\n/> "))
+    if driver != "disk":
+        assert "PASS: `cat s` prints ['mounted']" in capsys.readouterr().out
+    with pytest.raises(failure):
+        check(Scripted(LEASE + echo + LEASE + b"locked\r\n/> "))

@@ -703,6 +703,78 @@ def test_a_logged_passphrase_or_key_is_a_leak():
         REFUSED_LOG + b"[virtio-input] event type=1 code=30 value=1", "ab10")
 
 
+class ScriptedConsole:
+    """A console whose answer to the typed line is scripted: expect() gives
+    back `answer`, as Console.expect does, up to and including the prompt."""
+
+    def __init__(self, answer: bytes):
+        self.answer = answer
+        self.typed: list[str] = []
+
+    def type_line(self, line: str) -> None:
+        self.typed.append(line)
+
+    def expect(self, marker, timeout: float) -> bytes:
+        return self.answer
+
+
+STATE = "cat /sys/storage/state"
+LEASE = b"[resolvd] lease servers: 10.0.2.3:53\r\n"
+KLOG = b"[   13.240259] kfs: the encrypted volume is attached\r\n"
+ECHO = STATE.encode() + b"\r\n"
+
+
+def test_a_service_line_around_the_answer_is_not_the_answer(capsys):
+    """Boot.run reads what follows the command's echo, and a service's line
+    in the answer is set aside, but the rest must be exactly the answer
+    (gate train-f943a955e478-1: resolvd logged after the prompt)."""
+    def check(answer, ok):
+        boot = fde_session.Boot(ScriptedConsole(answer), None, None, None, 1.0)
+        try:
+            boot.run(STATE, ["mounted"])
+        except fde_session.Failure as e:
+            assert not ok, f"refused a right answer: {e}"
+        else:
+            assert ok, "passed a wrong answer"
+            assert "PASS: `cat /sys/storage/state` prints ['mounted']" in capsys.readouterr().out
+
+    assert_rows(check, [
+        ("the answer alone", (ECHO + b"mounted\r\n/> ", True)),
+        ("a line after the prompt, before the echo", (LEASE + ECHO + b"mounted\r\n/> ", True)),
+        ("a kernel line before the echo", (KLOG + ECHO + b"mounted\r\n/> ", True)),
+        ("a line between the echo and the answer", (ECHO + LEASE + b"mounted\r\n/> ", True)),
+        ("a line after the answer", (ECHO + b"mounted\r\n" + LEASE + b"/> ", True)),
+        ("a line on both sides of the echo", (LEASE + ECHO + KLOG + b"mounted\r\n/> ", True)),
+        ("a wrong answer", (ECHO + b"locked\r\n/> ", False)),
+        ("a wrong answer and a service line", (LEASE + ECHO + b"locked\r\n/> ", False)),
+        ("only a service line", (ECHO + LEASE + b"/> ", False)),
+        ("no answer", (ECHO + b"/> ", False)),
+        ("the answer twice", (ECHO + b"mounted\r\nmounted\r\n/> ", False)),
+        ("the answer and an error", (ECHO + b"mounted\r\nrzsh: oops\r\n/> ", False)),
+    ])
+
+
+def test_a_wrong_answer_is_named_with_every_line_it_printed():
+    boot = fde_session.Boot(ScriptedConsole(LEASE + ECHO + b"locked\r\n/> "),
+                            None, None, None, 1.0)
+    with pytest.raises(fde_session.Failure) as failed:
+        boot.run(STATE, ["mounted"])
+    assert str(failed.value) == (
+        "`cat /sys/storage/state` printed "
+        "['locked'], not ['mounted']")
+
+
+def test_the_boot_script_keeps_each_boots_verdict_for_the_pool():
+    """boot_pool prints `*.verdict`'s FAIL lines beside its FAILED line: the
+    step's own stdout interleaves with every other boot's in the gate log."""
+    script = (INDIUM / "tools" / "test_fde_boot.sh").read_text()
+    assert '-no-reboot 2>&1 | tee "$verdict"' in script
+    assert "rc=${PIPESTATUS[0]}" in script
+    after_logs = script.split('LOGS="${KEEP_WORK:-$WORK}"', 1)[1]
+    assert re.search(r'^fail\(\) \{ echo "FAIL: \$\*" \| tee -a "\$LOGS/fde\.verdict"; exit 1; \}$',
+                     after_logs, re.M), "the script's own FAIL lines reach the pool too"
+
+
 # --------------------------------------------------------------------------
 # First-boot setup: tools/test_setup_boot.sh and its metadata service
 # --------------------------------------------------------------------------

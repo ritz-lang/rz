@@ -76,9 +76,9 @@ class Run:
     def prints(self, command: str, want: list[str]) -> None:
         self.con.type_line(command)
         out = self.expect(ss.PROMPT, f"after `{command}`")
-        got = [ss.ANSI.sub("", line) for line in ss._lines(ss.before_prompt(out)) if line]
-        if got != want:
-            raise Failure(f"`{command}` printed {got!r}, not {want!r}")
+        problem = ss.wrong_answer(out, command, want)
+        if problem:
+            raise Failure(problem)
         print(f"PASS: `{command}` prints {want!r}")
 
     def log_in(self, answers: dict[str, str]) -> None:

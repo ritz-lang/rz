@@ -294,6 +294,30 @@ def test_a_timeout_prints_the_serial_tail_from_its_log_dir(capsys, tmp_path):
     assert "line 0\n" not in out, "the tail is the last lines, not the whole log"
 
 
+def test_a_failure_prints_its_verdict_lines_before_the_serial_tails(capsys, tmp_path):
+    """A boot step's stdout interleaves with the other boots' in the gate
+    log, so the FAIL lines a script keeps in `*.verdict` are printed beside
+    its FAILED line, and its PASS lines are not."""
+    log_dir = tmp_path / "18-boot"
+    log_dir.mkdir()
+    (log_dir / "fde-write.verdict").write_text("PASS: `cat /sys/storage/state` prints ['mounted']\n")
+    (log_dir / "fde-read.verdict").write_text(
+        "PASS: the right passphrase unlocks the volume and rzsh prompts\n"
+        "FAIL: `cat /sys/storage/state` printed ['locked'], not ['mounted']\n")
+    (log_dir / "fde.verdict").write_text("SETUP ERROR: QEMU could not be started\n")
+    (log_dir / "fde-read.log").write_text("/> \r\n")
+
+    boot_pool.run_pool([boot_pool.BootJob("Boot fde", lambda: 1, log=str(log_dir))], 1)
+    out = capsys.readouterr().out.splitlines()
+    failed = next(i for i, ln in enumerate(out) if "FAILED Boot fde" in ln)
+    assert out[failed + 1:failed + 3] == [
+        "fde-read.verdict: FAIL: `cat /sys/storage/state` printed ['locked'], not ['mounted']",
+        "fde.verdict: SETUP ERROR: QEMU could not be started",
+    ], out
+    assert not any("PASS:" in ln for ln in out), "only the verdicts that failed"
+    assert any("fde-read.log" in ln for ln in out[failed + 3:]), "the tails follow"
+
+
 def test_results_are_in_job_order_even_when_completion_is_not():
     import time
 

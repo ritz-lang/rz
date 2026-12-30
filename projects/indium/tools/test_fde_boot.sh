@@ -81,6 +81,12 @@ trap 'rm -rf "$WORK" "$SOCKS"' EXIT
 # step at its timeout, and no trap runs then.
 LOGS="${KEEP_WORK:-$WORK}"
 mkdir -p "$LOGS"
+# Each verdict this run prints is kept in LOGS too, as fde*.verdict: in a
+# gate, where every boot's stdout interleaves, the boot pool prints the ones
+# that failed beside its FAILED line (projects/ritz/tools/boot_pool.py).
+rm -f "$LOGS"/fde*.verdict
+setup_error() { echo "SETUP ERROR: $*" | tee -a "$LOGS/fde.verdict" >&2; exit "$EXIT_SETUP"; }
+fail() { echo "FAIL: $*" | tee -a "$LOGS/fde.verdict"; exit 1; }
 
 # The greeter's art, which the driver tells its login by.
 python3 "$SCRIPT_DIR/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/indium.xrgb" >/dev/null \
@@ -150,20 +156,23 @@ if [ "$MODE" = TCG ]; then TIMEOUT=$((TIMEOUT * 4)); fi
 echo "boot: $MODE"
 
 # boot NAME SESSION SECRET_FILE [--sealed] QEMU_ARGV...: one fde_session.py
-# boot, logged to fde-NAME.log. A failure prints the serial tail and ends the
-# test.
+# boot, logged to fde-NAME.log, its verdicts to fde-NAME.verdict. A failure
+# prints the serial tail and ends the test.
 boot() {
     local name="$1" session="$2" secret="$3" log="$LOGS/fde-$1.log" sealed=() rc
+    local verdict="$LOGS/fde-$1.verdict"
     shift 3
     if [ "$1" = --sealed ]; then sealed=(--sealed); shift; fi
     echo "--- boot: $name"
-    python3 "$SCRIPT_DIR/fde_session.py" "$session" "${sealed[@]}" --log "$log" \
+    python3 -u "$SCRIPT_DIR/fde_session.py" "$session" "${sealed[@]}" --log "$log" \
         --serial "$SOCKS/con" --qmp "$QMP" --timeout "$TIMEOUT" --passphrase-file "$secret" \
-        -- "$@" -display none -no-reboot
-    rc=$?
+        -- "$@" -display none -no-reboot 2>&1 | tee "$verdict"
+    rc=${PIPESTATUS[0]}
     [ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
-    bash "$HARLAND_TOOLS/kernel_complaints.sh" "$log" || rc=1
-    root_volume_booted "$log" || rc=1
+    bash "$HARLAND_TOOLS/kernel_complaints.sh" "$log" 2>&1 | tee -a "$verdict"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || rc=1
+    root_volume_booted "$log" 2>&1 | tee -a "$verdict"
+    [ "${PIPESTATUS[0]}" -eq 0 ] || rc=1
     if [ "$rc" -ne 0 ]; then
         echo "----- serial tail ($name) -----"
         tail -c 2000 "$log" 2>/dev/null | tr -d '\r'

@@ -72,12 +72,7 @@ def absent(boot: Boot, marker: bytes, what: str) -> None:
 
 def prints(boot: Boot, command: str, want: list[str]) -> None:
     """Check what `command` prints, colours aside."""
-    boot.con.type_line(command)
-    out = boot.expect(ss.PROMPT, f"after `{command}`")
-    got = [ss.ANSI.sub("", line) for line in ss._lines(ss.before_prompt(out)) if line]
-    if got != want:
-        raise Failure(f"`{command}` printed {got!r}, not {want!r}")
-    print(f"PASS: `{command}` prints {want!r}")
+    boot.run(command, want)
 
 
 def log_in(boot: Boot, answers: dict[str, str]) -> None:

@@ -167,6 +167,30 @@ def _after_echo(lines: list[str], out: bytes, cmd: str) -> list[str]:
     return lines
 
 
+# A line the kernel or a service logs on the console, `[resolvd] lease ...`
+# or `[   13.240259] kfs: ...`. It goes to the console beside rzsh, so it can
+# land anywhere in a command's answer.
+SERVICE_LINE = re.compile(r"\[[^\]\r\n]+\] ")
+
+
+def command_lines(out: bytes, cmd: str, prompt=PROMPT) -> list[str]:
+    """What a typed `cmd` printed, from what expect(prompt) returned: the
+    non-empty lines after its echo, colours removed."""
+    out = before_prompt(out, prompt)
+    return _listing(_after_echo(_lines(out), out, cmd))
+
+
+def wrong_answer(out: bytes, cmd: str, want: list[str]) -> str | None:
+    """None when a typed `cmd` printed exactly `want`, setting aside the
+    service lines `want` does not hold; else the FAIL line's text, with
+    every line it printed."""
+    lines = command_lines(out, cmd)
+    answer = [ln for ln in lines if ln in want or not SERVICE_LINE.match(ln)]
+    if answer == want:
+        return None
+    return f"`{cmd}` printed {lines!r}, not {want!r}"
+
+
 def has_prompt(data: bytes) -> bool:
     """Whether rzsh has prompted somewhere in data (a whole stream: its
     first byte starts a line)."""

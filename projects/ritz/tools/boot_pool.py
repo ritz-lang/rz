@@ -235,6 +235,39 @@ def serial_tail(log: str | None, lines: int = SERIAL_TAIL_LINES) -> str:
     return "\n".join(parts)
 
 
+# What a boot script printed, kept beside its serial logs, its `PASS:`,
+# `FAIL:` and `SETUP ERROR:` lines among it (test_fde_boot.sh). A step's
+# stdout interleaves with every other boot's in the gate log, so a failure
+# prints the lines that failed beside the pool's FAILED line.
+VERDICT_GLOB = "*.verdict"
+FAILED_VERDICT = ("FAIL:", "SETUP ERROR:")
+
+
+def failed_verdicts(log: str | None) -> list[str]:
+    """Each `FAIL:` or `SETUP ERROR:` line of each `*.verdict` in the
+    directory `log`, after its file's name."""
+    if not log or not os.path.isdir(log):
+        return []
+    found = []
+    for path in sorted(Path(log).glob(VERDICT_GLOB)):
+        try:
+            text = path.read_bytes().decode(errors="replace")
+        except OSError:
+            continue
+        found += [f"{path.name}: {line}" for line in text.splitlines()
+                  if line.startswith(FAILED_VERDICT)]
+    return found
+
+
+def print_failure_evidence(log: str | None) -> None:
+    """A failed or killed boot's failed verdicts, then its serial tails."""
+    for line in failed_verdicts(log):
+        print(line, flush=True)
+    tail = serial_tail(log)
+    if tail:
+        print(tail, flush=True)
+
+
 # How many jobs of one lane may run at once when only they are left to start.
 DRAINED_LANE_WIDTH = 3
 
@@ -323,16 +356,12 @@ def run_pool(jobs: list[BootJob], width: int, *,
             where = f" -- log: {job.log}" if job.log else ""
             print(f"[boot pool] TIMEOUT {job.name} after {res.secs:.1f}s{where}",
                   flush=True)
-            tail = serial_tail(job.log)
-            if tail:
-                print(tail, flush=True)
+            print_failure_evidence(job.log)
         elif res.rc:
             where = f" -- log: {job.log}" if job.log else ""
             print(f"[boot pool] FAILED {job.name} (exit {res.rc}, "
                   f"{res.secs:.1f}s){where}", flush=True)
-            tail = serial_tail(job.log)
-            if tail:
-                print(tail, flush=True)
+            print_failure_evidence(job.log)
         out.append(res)
     return out
 
