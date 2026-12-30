@@ -249,7 +249,7 @@ import lib.flock {
 }
 import lib.loopsock { Backlog, LoopSock, LoopStream }
 import lib.sockfile {
-    GUEST_KEY, KEY_BYTES, SOCKADDR_UN_MAX, SOCK_FILE_MAX, SockFile, UnixName, parse_sock_file,
+    GuestKey, KEY_BYTES, SOCKADDR_UN_MAX, SOCK_FILE_MAX, SockFile, UnixName, parse_sock_file,
     served_in_guest, unix_name, write_sock_file,
 }
 import lib.unixaddr { SockaddrUn, UnixAddr }
@@ -14058,12 +14058,14 @@ fn read_sockaddr6(id: i64, va: u64, len: u64, use: AddrUse) -> Result<Inet4, i64
         Ok(a) => Ok(a)
         Err(e) => Err(e.errno())
 
+# The caller's C int at `va`, sign-extended: a length or a flag the caller
+# gave as -1 reads as -1.
 fn read_user_int(va: u64) -> Result<i64, i64>
     var raw: [4]u8 = [0; 4]
     let got: i64 = copy_from_user(va, @raw, INT_BYTES)
     if got < 0
         return Err(got)
-    Ok(i32_at(@raw, 0))
+    Ok(i32_signed_at(@raw, 0))
 
 # `addr` into the caller's sockaddr at `va`, as socket `id`'s family names
 # it, cut to the length at `len_va`, which then says its whole size. Nothing
@@ -14396,7 +14398,7 @@ fn find_unix_peer(id: i64, va: u64, len: u64) -> Result<UnixPeer, i64>
             let file: SockFile = read_sock_file(name)?
             if not served_in_guest(@file)
                 return Ok(UnixPeer.Outside(file))
-            match unix_owner(file.addr)
+            match path_owner(@file)
                 Some(owner) => Ok(UnixPeer.Guest(owner))
                 None => Err(ECONNREFUSED)
         Abstract(_) =>
@@ -15054,11 +15056,15 @@ fn unix_bind(id: i64, va: u64, len: u64) -> i64
     let local: Inet4 = match unix_address(id)
         Ok(a) => a
         Err(e) => return e
+    var file: Option<GuestKey> = None
     match found
         Path(path) =>
-            let made: i64 = make_sock_file(path, local)
+            g_path_binds += 1
+            let key: GuestKey = GuestKey.of(g_path_binds)
+            let made: i64 = make_sock_file(path, local, @key)
             if made < 0
                 return made
+            file = Some(key)
         Abstract(_) =>
             let kind: u64 = match sock_type_of(id)
                 Ok(t) => t
@@ -15068,6 +15074,7 @@ fn unix_bind(id: i64, va: u64, len: u64) -> i64
         Unbound | Malformed => return EINVAL
     g_socks.set_local(id, local)
     g_unix_ends[id].own = OwnName.Bound(name)
+    g_unix_ends[id].file = file
     0
 
 # The loopback address unix socket `id`'s name leads to: a datagram
@@ -15083,10 +15090,10 @@ fn unix_address(id: i64) -> Result<Inet4, i64>
 const SOCK_FILE_PERM: u64 = 511
 
 # Exclusively create the socket file at guest path `name`, which sends a
-# connect to `addr` in the guest: 0, or the errno.
-fn make_sock_file(name: StrView, addr: Inet4) -> i64
+# connect to `addr` in the guest, to the bind `key` names: 0, or the errno.
+fn make_sock_file(name: StrView, addr: Inet4, key: @GuestKey) -> i64
     var text: [SOCK_FILE_MAX]u8 = [0; SOCK_FILE_MAX]
-    let size: i64 = match write_sock_file(@text, addr, GUEST_KEY)
+    let size: i64 = match write_sock_file(@text, addr, key.view())
         Some(k) => k
         None => return EINVAL
     let path: PathBuf = match searched_from(cwd_view(), name, FinalLink.Keep, Ids.Effective)
@@ -15259,7 +15266,7 @@ fn accepted(id: i64, into: i64, peer: Inet4, addr_va: u64, len_va: u64, flags: u
         return EIO
     g_socks.set_family(into, g_socks.family_of(id))
     let shared: OwnName = OwnName.Shared(g_unix_ends[id].own.addr())
-    g_unix_ends[into] = UnixEnd { own: shared, peer: unix_name_at(peer) }
+    g_unix_ends[into] = UnixEnd { own: shared, peer: unix_name_at(peer), file: None }
     g_socks.set_peer(into, peer)
     match g_socks.local_of(id)
         Some(local) => g_socks.set_local(into, local)
@@ -15375,10 +15382,15 @@ impl OwnName
 struct UnixEnd
     own: OwnName
     peer: UnixAddr
+    file: Option<GuestKey>  # the key of the socket file its bind to a path left
+
+# The serial of the last bind to a path: each gets the next, and its
+# socket file's key says it.
+var g_path_binds: u64 = 0
 
 impl UnixEnd
     fn unnamed() -> UnixEnd
-        UnixEnd { own: OwnName.Unbound, peer: UnixAddr.Unnamed }
+        UnixEnd { own: OwnName.Unbound, peer: UnixAddr.Unnamed, file: None }
 
 var g_unix_ends: [SOCK_CAP]UnixEnd
 
@@ -15418,6 +15430,14 @@ fn unix_owner(addr: Inet4) -> Option<i64>
         if g_socks.is_unix(id) and g_unix_ends[id].own.is_bound() and g_socks.bound_to(id, addr)
             return Some(id)
     None
+
+# The unix socket whose bind left socket file `file`: the owner of its
+# address, and only while that is the bind the file's key names.
+fn path_owner(file: @SockFile) -> Option<i64>
+    let id: i64 = unix_owner(file.addr)?
+    match g_unix_ends[id].file
+        Some(key) => if key.opens(file) then Some(id) else None
+        None => None
 
 # The unix socket of SO_TYPE `kind` bound to abstract name `name`. As on
 # Linux, each type has abstract names of its own.
