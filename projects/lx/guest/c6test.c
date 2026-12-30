@@ -1337,12 +1337,13 @@ static void test_xattr(void) {
    the first wrong one as its exit status, 0 when all are right. `shut_fd`
    is SEARCH_SHUT, opened by root. A name in it is refused before it is
    looked up, so a missing one is EACCES too; naming SEARCH_SHUT itself, or
-   a link to it without following the link, needs only its parents. */
+   a link to it without following the link, needs only its parents. A `..`
+   leaving it is a name looked up in it too. */
 static int search_unprivileged(i64 shut_fd) {
     sys1(SYS_setuid, 65534);
     const char *file = SEARCH_SHUT "/file";
     i64 want[] = {-EACCES, -EACCES, -EACCES, -EACCES, -EACCES, -EACCES, -EACCES, -EACCES,
-                  -EACCES, -EACCES, -EACCES, -EACCES, -EACCES, 0, 0, -EACCES, 0, 0};
+                  -EACCES, -EACCES, -EACCES, -EACCES, -EACCES, 0, 0, -EACCES, 0, 0, -EACCES};
     i64 got[] = {
         sys2(SYS_access, file, 0),
         sys4(SYS_faccessat, AT_FDCWD, file, 0, 0),
@@ -1362,6 +1363,7 @@ static int search_unprivileged(i64 shut_fd) {
         sys2(SYS_access, SEARCH_TOP "/to-shut/file", 0),
         sys2(SYS_access, SEARCH_TOP, 0),
         sys1(SYS_chdir, SEARCH_TOP),
+        sys2(SYS_lstat, SEARCH_SHUT "/../to-file", buf),
     };
     for (int i = 0; i < (int)(sizeof want / sizeof want[0]); i++) {
         if (got[i] != want[i]) {
@@ -2636,6 +2638,32 @@ static void test_chdir_through_link(void) {
     sys1(SYS_unlink, link);
     sys1(SYS_rmdir, real);
     sys1(SYS_rmdir, top);
+}
+
+#define DOTDOT_TOP "/tmp/c6-dotdot"
+
+/* `..` after a link is the parent of the link's target, not of the link:
+   DOTDOT_TOP/l is a link to a/b, so l/.. is DOTDOT_TOP/a. */
+static void test_dot_dot_after_link(void) {
+    sys2(SYS_mkdir, DOTDOT_TOP, 0755);
+    sys2(SYS_mkdir, DOTDOT_TOP "/a", 0755);
+    sys2(SYS_mkdir, DOTDOT_TOP "/a/b", 0755);
+    sys1(SYS_close, sys3(SYS_open, DOTDOT_TOP "/a/marker", 0102, 0644));
+    sys2(SYS_symlink, "a/b", DOTDOT_TOP "/l");
+    i64 r = sys2(SYS_stat, DOTDOT_TOP "/l/../marker", buf);
+    check("dot-dot after a link: the target's parent holds the file", r == 0, r);
+    r = sys2(SYS_stat, DOTDOT_TOP "/l/../a", buf);
+    check("dot-dot after a link: not the link's parent", r == -ENOENT, r);
+    i64 top = sys3(SYS_open, DOTDOT_TOP, O_DIRECTORY_, 0);
+    i64 fd = sys4(SYS_openat, top, "l/../marker", 0, 0);
+    check("dot-dot after a link: relative to a directory descriptor", fd >= 0, fd);
+    sys1(SYS_close, fd);
+    sys1(SYS_close, top);
+    sys1(SYS_unlink, DOTDOT_TOP "/l");
+    sys1(SYS_unlink, DOTDOT_TOP "/a/marker");
+    sys1(SYS_rmdir, DOTDOT_TOP "/a/b");
+    sys1(SYS_rmdir, DOTDOT_TOP "/a");
+    sys1(SYS_rmdir, DOTDOT_TOP);
 }
 
 static char slashes[4097];
@@ -5335,6 +5363,7 @@ int main(void) {
     test_leases();
     test_fallocate_keep_size();
     test_chdir_through_link();
+    test_dot_dot_after_link();
     test_slash_paths();
     test_declined_copies();
     test_control_buffer();
