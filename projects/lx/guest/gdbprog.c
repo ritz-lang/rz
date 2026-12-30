@@ -1,10 +1,8 @@
 /* gdbprog: what suite lx-alpine's gdb debugs (harland's tools/lx_fixtures.py
- * GDB_RUN): a call to break in, a global to set, an exit status to change.
- * Built in alpine:3.25 from /suite, where the suite's tree puts this file,
- * so gdb finds the source by the path the debug information names:
- *   cd /suite && gcc -g -O0 -static -no-pie -o gdbprog gdbprog.c
- * gdbprog-pie is the same source as a static PIE, which gdb relocates:
- *   cd /suite && gcc -g -O0 -static-pie -o gdbprog-pie gdbprog.c
+ * GDB_RUN). Built in alpine:3.25 from /suite, so gdb finds this source by its
+ * debug path: `gcc -g -O0 -static -no-pie` (gdbprog), `-static-pie` (gdbprog-pie).
+ * The binaries are checked in and suite_checks.py reads their lines: keep add
+ * on line 11, or rebuild both and update the checks.
  */
 #include <stdio.h>
 
