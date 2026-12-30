@@ -18,9 +18,12 @@ import ritzlib.result { Result }
 
 import core.buffer { Buffer, pos }
 import core.editor { Editor, editor_open, handle_key }
-import core.files { FileStore, JournalError, LoadError, PathList, SaveError, path_list_new }
+import core.files {
+    FileStore, JournalError, LoadError, PathKind, PathList, SaveError, path_list_new
+}
 import core.paint { Painter, painter_new }
 import core.screen { Size }
+import core.utf8 { utf8_encode }
 import syntax.highlight { kind_style }
 import syntax.lexer { Kind }
 import core.screen { color_eq, style_eq, style_picked, style_status_nc }
@@ -45,7 +48,7 @@ impl FileStore for AnyFile
         Ok(())
 
     # The file picker's list: three files.
-    fn list(self: @&AnyFile, limit: i64) -> PathList
+    fn list(self: @&AnyFile, dir: StrView, limit: i64) -> PathList
         var l = path_list_new()
         l.push("src/core/editor.ritz")
         l.push("src/core/paint.ritz")
@@ -353,43 +356,162 @@ fn row_is(p: @Painter, r: i64, want: StrView) -> bool
     let row = p.screen.row_text(r)
     row.as_view().trim().eq(want)
 
-[[test]]
-fn test_compose_draws_the_file_tree_left_of_the_buffer() -> i32
+# ============================================================================
+# The :Files pane
+# ============================================================================
+
+# A listing of `root`: a directory with two files, a long name, a link, a
+# README and an executable; each file holds "fn g".
+struct TreeFiles
+    root: String
+
+impl FileStore for TreeFiles
+    fn load(self: @&TreeFiles, path: StrView) -> Result<Vec<u8>, LoadError>
+        var out: Vec<u8> = vec_new<u8>()
+        out.push_view("fn g\n")
+        Ok(out)
+
+    fn save(self: @&TreeFiles, path: StrView, buf: @Buffer) -> Result<(), SaveError>
+        Ok(())
+
+    fn list(self: @&TreeFiles, dir: StrView, limit: i64) -> PathList
+        var l = path_list_new()
+        l.root.push_str(self.root.as_view())
+        l.push("src/core/editor.ritz")
+        l.push("src/core/paint.ritz")
+        l.push("README.md")
+        l.push_kind("run.sh", PathKind.Exec)
+        l.push_link("lib", "../lib")
+        l.push("a_rather_long_file_name_to_cut.txt")
+        l
+
+    fn journal_recover(self: @&TreeFiles, path: StrView) -> Result<Vec<u8>, JournalError>
+        Err(JournalError.Missing)
+
+    fn journal_write(self: @&TreeFiles, path: StrView, data: [u8]) -> Result<(), JournalError>
+        Ok(())
+
+    fn journal_remove(self: @&TreeFiles, path: StrView) -> Result<(), JournalError>
+        Ok(())
+
+# The keys of `text` typed with `files` (`\r` Enter).
+fn tree_keys(ed: @&Editor, files: @&TreeFiles, text: StrView)
+    for i in 0..text.len()
+        let c = text.get(i)
+        let k = if c == '\r' then Key.Enter else Key.Char(c as u32)
+        handle_key<TreeFiles>(ed, files, k)
+
+# Cells [from, to) of row r, as text.
+fn cells(p: @Painter, r: i64, from: i64, to: i64) -> String
+    var s = string_new()
+    for c in from..to
+        let bytes = utf8_encode(p.screen.cell(r, c).ch)
+        s.push_span(span_from_vec<u8>(@bytes))
+    s
+
+fn cells_are(p: @Painter, r: i64, from: i64, to: i64, want: StrView) -> bool
+    cells(p, r, from, to).as_view().eq(want)
+
+# A 12 x 40 editor on a.txt with :Files shown over `root`: a 20-column pane.
+fn tree_shown(root: StrView, keys: StrView) -> Painter
     var ed = editor_open("a.txt", span_from_strview("one\ntwo\n"))
+    var files = TreeFiles { root: string_from(root) }
     var p = painter_new(size(12, 40))
     var out = term_out()
-    keys(@&ed, ":Files\r")
+    tree_keys(@&ed, @&files, ":Files\r")
+    tree_keys(@&ed, @&files, keys)
     p.compose(@&ed, "", "", @&out)
-    let top = p.screen.row_text(0)
-    assert top.as_view().contains("+ src"), "the tree's first directory is collapsed"
-    assert top.as_view().contains("one"), "the open buffer is painted to the right"
-    assert not top.as_view().contains("editor.ritz"), "a collapsed directory hides its files"
-    assert p.screen.row_text(1).as_view().contains("README.md")
-    assert p.screen.row_text(10).as_view().contains("FILES")
-    assert p.screen.cursor_row() == 0
+    p
+
+[[test]]
+fn test_the_tree_pane_draws_nerdtree_rows_cell_by_cell() -> i32
+    let p = tree_shown("/w/proj/", "")
+    assert cells_are(@p, 0, 0, 20, "/w/proj/            ")
+    assert cells_are(@p, 1, 0, 20, ".. (up a dir)       ")
+    assert cells_are(@p, 2, 0, 20, "▸ src/              ")
+    assert cells_are(@p, 3, 0, 20, "  a_rather_long_file"), "a long name is cut at the pane's edge"
+    assert cells_are(@p, 4, 0, 20, "  lib -> ../lib     ")
+    assert cells_are(@p, 5, 0, 20, "  README.md         ")
+    assert cells_are(@p, 6, 0, 20, "  run.sh*           ")
+    assert cells_are(@p, 7, 0, 20, "                    ")
+    for r in 0..10
+        assert p.screen.cell(r, 20).ch == '|' as u32, "the separator between windows"
+        assert style_eq(p.screen.cell(r, 20).style, p.screen.status_nc_style())
+    assert cells_are(@p, 10, 0, 21, " proj/               "), "the pane's status names the root"
+    let status = p.screen.status_style()
+    assert style_eq(p.screen.cell(10, 1).style, status), "the current one: it has the keys"
+    assert p.screen.row_text(0).as_view().contains("one"), "the buffer to the right"
+    assert p.screen.cursor_row() == 2 and p.screen.cursor_col() == 0
     0
 
 [[test]]
-fn test_file_tree_shows_a_child_only_after_its_parent_expands() -> i32
+fn test_the_tree_pane_colors_kinds_and_reverses_the_cursor_line() -> i32
+    let p = tree_shown("/w/proj/", "")
+    let text = p.screen.text_style().fg
+    let dir = p.screen.theme.dir
+    let exec = p.screen.theme.exec
+    let link = p.screen.theme.link
+    assert not color_eq(dir, text) and not color_eq(exec, text) and not color_eq(link, text)
+    assert color_eq(p.screen.cell(0, 0).style.fg, dir), "the root's path"
+    assert color_eq(p.screen.cell(2, 2).style.fg, dir), "a directory"
+    assert color_eq(p.screen.cell(4, 2).style.fg, link)
+    assert color_eq(p.screen.cell(4, 10).style.fg, link), "and its target"
+    assert color_eq(p.screen.cell(6, 2).style.fg, exec)
+    assert color_eq(p.screen.cell(6, 8).style.fg, exec), "and its *"
+    assert color_eq(p.screen.cell(5, 2).style.fg, text), "a file"
+    for c in 0..20
+        assert p.screen.cell(2, c).style.reverse, "the cursor line, across the pane"
+        assert not p.screen.cell(3, c).style.reverse
+    0
+
+[[test]]
+fn test_the_tree_pane_draws_open_and_nested_directories() -> i32
+    let p = tree_shown("/w/proj/", "oj")
+    assert cells_are(@p, 2, 0, 20, "▾ src/              ")
+    assert cells_are(@p, 3, 0, 20, "  ▸ core/           ")
+    assert p.screen.cursor_row() == 3 and p.screen.cursor_col() == 2
+    let q = tree_shown("/w/proj/", "ojo")
+    assert cells_are(@q, 3, 0, 20, "  ▾ core/           ")
+    assert cells_are(@q, 4, 0, 20, "      editor.ritz   ")
+    assert cells_are(@q, 5, 0, 20, "      paint.ritz    ")
+    assert cells_are(@q, 6, 0, 20, "  a_rather_long_file")
+    0
+
+[[test]]
+fn test_a_file_opened_from_the_tree_is_bold_and_takes_the_cursor() -> i32
+    let p = tree_shown("/w/proj/", "jjj\r")
+    assert p.screen.row_text(0).as_view().contains("fn g"), "README.md in the window"
+    assert p.screen.cell(5, 2).style.bold and p.screen.cell(5, 10).style.bold, "the current file"
+    assert not p.screen.cell(6, 2).style.bold
+    assert p.screen.cursor_col() > 20, "the window has the cursor"
+    let status = p.screen.status_nc_style()
+    assert style_eq(p.screen.cell(10, 1).style, status), "the pane's status isn't current"
+    0
+
+[[test]]
+fn test_a_root_too_long_for_the_pane_shows_its_end() -> i32
+    let p = tree_shown("/w/projects/buddhafinger/", "")
+    assert cells_are(@p, 0, 0, 20, "<jects/buddhafinger/"), "its end, after <"
+    assert cells_are(@p, 10, 0, 21, " buddhafinger/       ")
+    0
+
+[[test]]
+fn test_a_narrow_terminal_keeps_the_pane_and_cuts_its_rows() -> i32
     var ed = editor_open("a.txt", span_from_strview("one\n"))
-    var p = painter_new(size(12, 40))
+    var files = TreeFiles { root: string_from("/w/proj/") }
+    var p = painter_new(size(8, 24))
     var out = term_out()
-    keys(@&ed, ":Files\r")
-    var files = AnyFile { loads: 0 }
-    handle_key<AnyFile>(@&ed, @&files, Key.Char('l' as u32))
+    tree_keys(@&ed, @&files, ":Files\rj")
     p.compose(@&ed, "", "", @&out)
-    assert p.screen.row_text(0).as_view().contains("- src")
-    assert p.screen.row_text(1).as_view().contains("core")
-    assert not p.screen.row_text(0).as_view().contains("editor.ritz")
-    assert not p.screen.row_text(2).as_view().contains("editor.ritz"), "core stays collapsed"
-    handle_key<AnyFile>(@&ed, @&files, Key.Char('j' as u32))
-    handle_key<AnyFile>(@&ed, @&files, Key.Char('l' as u32))
-    p.compose(@&ed, "", "", @&out)
-    assert ed.tree_shows("src/core/editor.ritz"), "expanding core lists the file"
-    assert p.screen.row_text(2).as_view().contains("editor.ritz")
-    assert p.screen.row_text(0).as_view().contains("one"), "the buffer stays on the right"
-    handle_key<AnyFile>(@&ed, @&files, Key.Escape)
-    p.compose(@&ed, "", "", @&out)
+    assert ed.tree_cols() == 16, "the windows keep 8 columns"
+    assert cells_are(@p, 3, 0, 16, "  a_rather_long_"), "cut at the narrower edge"
+    assert p.screen.cell(3, 16).ch == '|' as u32
+    assert p.screen.cursor_row() == 3
+    0
+
+[[test]]
+fn test_q_closes_the_pane_and_the_buffer_takes_the_columns() -> i32
+    let p = tree_shown("/w/proj/", "q")
     assert p.screen.row_text(0).as_view().starts_with("  1 one")
     assert not p.screen.row_text(0).as_view().contains("src")
     assert p.screen.row_text(10).as_view().starts_with(" NORMAL")

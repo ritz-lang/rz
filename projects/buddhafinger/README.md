@@ -15,11 +15,32 @@ the editor's cells in pixels.
 
 ## Pickers
 
-`:Files` opens the working directory's files (`.git` and `build` left
-out, at most 20000) as a tree in a pane on the left, each directory
-collapsed until opened: `j`/`k` or Up/Down move, `l`/`h` or Right/Left
-expand and collapse (on a file, `h` goes to its directory), Enter opens a
-directory or the file (as `:e` would), `q` or Escape closes the pane.
+`:Files` shows the working directory as a tree in a pane on the left, as
+NERDTree does (`.git` and `build` left out, at most 20000 entries): the
+root's path, `.. (up a dir)`, then directories (`▸` closed, `▾` open, a
+`/` after the name) before files, each by name with case aside, two
+columns further in per level; an executable ends in `*`, a link shows
+` -> ` and its target, and directories, executables and links take the
+theme's colors. The selected row is a cursor line across the pane, the
+current file is bold, and the pane opens on it. `:Files` again closes
+the pane, which keeps what was open for the next time.
+
+| Keys in the tree | What they do |
+|---|---|
+| `o` Enter | open the file beside the pane (which stays) and go to it; open or close a directory; on `..` go up |
+| `go` | open the file, staying in the tree |
+| `i` `s` | open the file in a new window above, beside |
+| `O`, `x`, `X` | open a directory and all below it; close the parent; close all below |
+| `p` `P`, `K` `J` | to the parent, the root; to the first, the last sibling |
+| `C`, `u` `U` | the directory becomes the root; its parent does (`U`: the old root kept open) |
+| `r` `R` | read the listing again, keeping what was open |
+| `I`, `?`, `q` | hidden files shown or hidden; the help; close the pane |
+| `j` `k` `h` `l`, arrows | move; close (or go to the parent), open |
+| Escape, Ctrl-W `l` | back to the window; Ctrl-W `h` from the leftmost window comes back |
+
+NERDTree's `t` (a tab) has no Buddhafinger counterpart, and its file menu
+(`m`: create, rename, delete) is not here yet.
+
 `:Buffers` opens a picker over the buffer list, a buffer with pending
 edits marked `[+]`. Type to narrow it: the letters in order anywhere in
 the name, runs and word starts ranked first. Up/Down or Ctrl-P/Ctrl-N

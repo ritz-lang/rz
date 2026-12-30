@@ -1,0 +1,294 @@
+# core/listing.ritz - a directory's listing as a tree of nodes: :Files'
+# model (core/tree.ritz shows it).
+#
+# The listing owns the FileStore's PathList (core/files.ritz: the paths
+# below a directory, each with its kind), and a node is a handful of
+# integers into it, so the Vec of nodes owns nothing that needs releasing.
+# Node 0, LISTED, is the listed directory; every other node is a path's
+# file or directory, made from the path's prefixes, so a directory exists
+# when a path passes through it or is listed as one. Each directory's
+# entries are in :Files' order: directories first, then files, each by
+# name with case aside. A directory is open or closed.
+# Core module: no terminal or OS I/O (see src/platform/).
+
+import ritzlib.ascii { ascii_to_lower }
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec
+import ritzlib.indexmap { IndexMap, indexmap_with_cap }
+import ritzlib.option
+import ritzlib.sort { sort_by }
+import ritzlib.strview { StrView }
+
+import core.files { PathKind, PathList, path_list_new }
+
+# The node every top-level entry hangs from: the listed directory.
+pub const LISTED: i64 = 0
+
+# A file or a directory and whether its entries show.
+enum NodeKind
+    File(PathKind)              # PathKind.File, Exec or Link
+    Dir(bool)
+
+# One file or directory's place in the list: listed path `entry`'s bytes
+# [0, end) are its path, and [name_at, end) its name.
+struct Prefix
+    entry: i64
+    end: i64
+    name_at: i64
+
+struct Node
+    at: Prefix
+    parent: Option<i64>         # None only for LISTED
+    kind: NodeKind
+    depth: i64                  # 0 for an entry of LISTED
+    first_child: Option<i64>
+    last_child: Option<i64>
+    next_sibling: Option<i64>
+
+fn node_new(at: Prefix, parent: Option<i64>, kind: NodeKind, depth: i64) -> Node
+    Node {
+        at: at, parent: parent, kind: kind, depth: depth,
+        first_child: None, last_child: None, next_sibling: None,
+    }
+
+impl Node
+    fn is_dir(self: @Node) -> bool
+        match self.kind
+            NodeKind.File(_) => false
+            NodeKind.Dir(_) => true
+
+    fn is_open(self: @Node) -> bool
+        match self.kind
+            NodeKind.File(_) => false
+            NodeKind.Dir(open) => open
+
+pub struct Listing
+    list: PathList
+    nodes: Vec<Node>
+
+# An empty listing: only LISTED.
+pub fn listing_new() -> Listing
+    listing_of(path_list_new())
+
+# `list` as nodes, every directory closed.
+pub fn listing_of(list: PathList) -> Listing
+    var l = Listing { list: list, nodes: vec_new<Node>() }
+    let whole = Prefix { entry: 0, end: 0, name_at: 0 }
+    l.nodes.push(node_new(whole, None, NodeKind.Dir(true), -1))
+    # Each node's path, a view into l.list, which nothing here changes.
+    var by_path: IndexMap<StrView, i64> = indexmap_with_cap<StrView, i64>(l.list.len() * 2)
+    for k in 0..l.list.len()
+        l.add_path(k, @&by_path)
+    for k in 0..l.nodes.len()
+        l.sort_children(k)
+    l
+
+# The directory above `dir` (absolute, ending in `/`), with its `/`; None
+# for `/` itself or a relative one.
+pub fn parent_dir(dir: StrView) -> Option<StrView>
+    if dir.len < 2 or not dir.starts_with("/")
+        return None
+    var end = dir.len - 1
+    while end > 0 and dir.get(end - 1) != '/'
+        end -= 1
+    Some(dir.take(end))
+
+# A before B as :Files lists them: directories first, then by name with
+# case aside, then byte by byte.
+fn entry_order(l: @&Listing, a: @i64, b: @i64) -> Ordering
+    if l.is_dir(*a) != l.is_dir(*b)
+        return if l.is_dir(*a) then Ordering.Less else Ordering.Greater
+    let p = l.name(*a)
+    let q = l.name(*b)
+    let n = if p.len < q.len then p.len else q.len
+    for i in 0..n
+        let c = ascii_to_lower(p.get(i))
+        let d = ascii_to_lower(q.get(i))
+        if c != d
+            return if c < d then Ordering.Less else Ordering.Greater
+    if p.len != q.len
+        return if p.len < q.len then Ordering.Less else Ordering.Greater
+    p.cmp(q)
+
+impl Listing
+    # The listed directory, absolute, ending in `/`.
+    pub fn dir(self: @Listing) -> StrView
+        self.list.root.as_view()
+
+    # The listing stopped at its bound: there are more files than nodes.
+    pub fn truncated(self: @Listing) -> bool
+        self.list.truncated
+
+    pub fn node_count(self: @Listing) -> i64
+        self.nodes.len()
+
+    pub fn is_dir(self: @Listing, k: i64) -> bool
+        self.nodes.get(k).is_dir()
+
+    pub fn is_open(self: @Listing, k: i64) -> bool
+        self.nodes.get(k).is_open()
+
+    # What node k is: PathKind.Dir for a directory.
+    pub fn kind(self: @Listing, k: i64) -> PathKind
+        match self.nodes.get(k).kind
+            NodeKind.File(kind) => kind
+            NodeKind.Dir(_) => PathKind.Dir
+
+    # Node k's depth: 0 for an entry of LISTED.
+    pub fn depth(self: @Listing, k: i64) -> i64
+        self.nodes.get(k).depth
+
+    pub fn parent(self: @Listing, k: i64) -> Option<i64>
+        self.nodes.get(k).parent
+
+    pub fn first_child(self: @Listing, k: i64) -> Option<i64>
+        self.nodes.get(k).first_child
+
+    pub fn next_sibling(self: @Listing, k: i64) -> Option<i64>
+        self.nodes.get(k).next_sibling
+
+    # Node k's name: its path's last part.
+    pub fn name(self: @Listing, k: i64) -> StrView
+        let n = self.nodes.get(k)
+        self.list.get(n.at.entry).slice(n.at.name_at, n.at.end)
+
+    # Node k's path below the listed directory; "" for LISTED.
+    pub fn path(self: @Listing, k: i64) -> StrView
+        if k == LISTED
+            return ""
+        let n = self.nodes.get(k)
+        self.list.get(n.at.entry).take(n.at.end)
+
+    # A link's target; "" for any other node.
+    pub fn target(self: @Listing, k: i64) -> StrView
+        if self.kind(k) != PathKind.Link
+            return ""
+        self.list.target(self.nodes.get(k).at.entry)
+
+    # True for a name starting with `.`.
+    pub fn is_hidden(self: @Listing, k: i64) -> bool
+        self.name(k).starts_with(".")
+
+    # The node at `path`, below the listed directory.
+    pub fn find(self: @Listing, path: StrView) -> Option<i64>
+        for k in 1..self.nodes.len()
+            if self.path(k).eq(path)
+                return Some(k)
+        None
+
+    # True when node k is `top` or below it.
+    pub fn below(self: @Listing, k: i64, top: i64) -> bool
+        var at: Option<i64> = Some(k)
+        loop
+            match at
+                Some(n) =>
+                    if n == top
+                        return true
+                    at = self.parent(n)
+                None => return false
+
+    # Directory k opened, or closed; a file stays as it is.
+    pub fn set_open(self: @&Listing, k: i64, open: bool)
+        if not self.is_dir(k)
+            return
+        var n = self.nodes.get(k)
+        n.kind = NodeKind.Dir(open)
+        self.nodes.set(k, n)
+
+    # Every directory below node k opened, or closed.
+    pub fn set_open_below(self: @&Listing, k: i64, open: bool)
+        var next = self.first_child(k)
+        loop
+            match next
+                Some(c) =>
+                    if self.is_dir(c)
+                        self.set_open(c, open)
+                        self.set_open_below(c, open)
+                    next = self.next_sibling(c)
+                None => break
+
+    # Each directory that listed path `k` passes through, then its own node.
+    fn add_path(self: @&Listing, k: i64, by_path: @&IndexMap<StrView, i64>)
+        let path = self.list.get(k)
+        var parent: i64 = LISTED
+        var depth: i64 = 0
+        var start: i64 = 0
+        for i in 0..path.len + 1
+            let at_end = i == path.len
+            if at_end or path.get(i) == '/'
+                if i > start
+                    let at = Prefix { entry: k, end: i, name_at: start }
+                    let kind = if at_end then self.listed_kind(k) else NodeKind.Dir(false)
+                    parent = self.node_at(at, parent, kind, depth, by_path)
+                    depth += 1
+                start = i + 1
+
+    fn listed_kind(self: @Listing, k: i64) -> NodeKind
+        match self.list.kind(k)
+            PathKind.Dir => NodeKind.Dir(false)
+            PathKind.File => NodeKind.File(PathKind.File)
+            PathKind.Exec => NodeKind.File(PathKind.Exec)
+            PathKind.Link => NodeKind.File(PathKind.Link)
+
+    # The node for `at`: the one already made for that path (a path listed
+    # as a file and later as a directory is a directory), or a new last
+    # entry of `parent`.
+    fn node_at(
+        self: @&Listing, at: Prefix, parent: i64, kind: NodeKind, depth: i64,
+        by_path: @&IndexMap<StrView, i64>
+    ) -> i64
+        let path = self.list.get(at.entry).take(at.end)
+        let known: Option<i64> = match by_path.get(path)
+            Some(node) => Some(*node)
+            None => None
+        match known
+            Some(node) =>
+                match kind
+                    NodeKind.Dir(_) =>
+                        if not self.is_dir(node)
+                            var n = self.nodes.get(node)
+                            n.kind = NodeKind.Dir(false)
+                            self.nodes.set(node, n)
+                    NodeKind.File(_) => pass
+                node
+            None =>
+                let node = self.add_node(at, parent, kind, depth)
+                by_path.insert(path, node)
+                node
+
+    # A node for `at`, the last of `parent`'s entries.
+    fn add_node(self: @&Listing, at: Prefix, parent: i64, kind: NodeKind, depth: i64) -> i64
+        let k = self.nodes.len()
+        self.nodes.push(node_new(at, Some(parent), kind, depth))
+        var p = self.nodes.get(parent)
+        match p.last_child
+            Some(last) =>
+                var prev = self.nodes.get(last)
+                prev.next_sibling = Some(k)
+                self.nodes.set(last, prev)
+            None => p.first_child = Some(k)
+        p.last_child = Some(k)
+        self.nodes.set(parent, p)
+        k
+
+    # Node k's entries linked again in entry_order.
+    fn sort_children(self: @&Listing, k: i64)
+        var kids: Vec<i64> = vec_new<i64>()
+        var next = self.first_child(k)
+        loop
+            match next
+                Some(c) =>
+                    kids.push(c)
+                    next = self.next_sibling(c)
+                None => break
+        if kids.len() < 2
+            return
+        sort_by<i64, Listing>(@&kids, self, entry_order)
+        var p = self.nodes.get(k)
+        p.first_child = Some(kids.get(0))
+        p.last_child = Some(kids.get(kids.len() - 1))
+        self.nodes.set(k, p)
+        for i in 0..kids.len()
+            var c = self.nodes.get(kids.get(i))
+            c.next_sibling = if i + 1 < kids.len() then Some(kids.get(i + 1)) else None
+            self.nodes.set(kids.get(i), c)

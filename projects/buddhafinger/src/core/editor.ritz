@@ -51,9 +51,9 @@
 #                 w W (a count names the window), s v, c o q
 #   Language      K (hover), gd (go to definition), Ctrl-N (completion),
 #                 Ctrl-O / Ctrl-T (jump back)
-#   Pickers       :Files is a tree in the left pane (j k move, h l collapse
-#                 and expand, Enter opens a file); :Buffers is an overlay:
-#                 type to narrow, Up Down Ctrl-P Ctrl-N, Enter, Escape
+#   Pickers       :Files is a NERDTree-like pane on the left (its keys:
+#                 core/pane_keys.ritz); :Buffers is an overlay: type to
+#                 narrow, Up Down Ctrl-P Ctrl-N, Enter, Escape
 #   Quickfix      :vimgrep /pat/[gj] [glob ...]  :grep pat [glob ...]
 #                 :cn [N]  :cp [N]  :cN [N]  :cc [N]  :cfirst [N]  :crewind [N]
 #                 :clast [N]  :copen  :cclose
@@ -98,13 +98,15 @@
 # was onto the window's jump stack, and Ctrl-O or Ctrl-T goes back there,
 # showing the file's buffer again (loading it only when it was deleted).
 #
-# Pickers. `:Files` opens core/tree.ritz in the left pane over
-# the FileStore's list of the workspace (at most MAX_PICKER_FILES). A
-# directory starts collapsed. `:Buffers` and `:copen` stay overlays
-# (core/picker.ritz), dirty buffers marked; Mode.Picker sends every key to
-# the overlay until Enter opens the selected buffer (as `:b` would) or the
-# quickfix entry, or Escape closes it. Enter on a file in the tree opens it
-# as `:e` would.
+# Pickers. `:Files` shows core/tree.ritz in the left pane over the
+# FileStore's listing of the working directory (at most MAX_PICKER_FILES),
+# or hides it; while it shows, the windows share what it leaves, and
+# Mode.Tree is the pane having the keys (core/pane_keys.ritz: a file opens
+# in the current window as `:e` would, the pane staying). `:Buffers` and
+# `:copen` stay overlays (core/picker.ritz), dirty buffers marked;
+# Mode.Picker sends every key to the overlay until Enter opens the
+# selected buffer (as `:b` would) or the quickfix entry, or Escape closes
+# it.
 #
 # Workspace search, :e, :w and the journal: core/workspace.ritz.
 #
@@ -198,7 +200,7 @@ import core.complete { Menu, Toward, completion_rest, menu_new }
 import core.commands { Address, Base, Command, Range, parse_command }
 import core.debug { DebugAsk, DebugCommand, Debugger, Location, StopAt, debugger_new }
 import core.files { FileStore, JournalError, LoadError, PathList, SaveError }
-import core.pane_keys { picker_key, tree_key }
+import core.pane_keys { picker_key, toggle_tree, tree_key }
 import core.picker { Picker, PickerKind, picker_new }
 import core.quickfix { GrepArgs, MSG_QF_BAD_ARGS, MSG_QF_EMPTY, MSG_QF_NO_MORE, QfError, Quickfix, glob_word, parse_grep, parse_vimgrep, quickfix_new, word_count }
 import core.indent { MAX_INDENT, indent_len, indent_text, indent_width, text_width }
@@ -481,6 +483,8 @@ pub struct Editor
     menu: Menu              # Complete mode's labels
     menu_from: Mode         # the mode Complete returns to
     tree: Tree              # :Files, the left-hand tree
+    tree_open: bool         # its pane shows: it has the keys in Mode.Tree
+    tree_prefix: Option<u8> # a tree key waiting for its second (g, Ctrl-W)
     strokes: Strokes        # this Replace session's overwrites, for Backspace
     replace_times: i64      # the count before R: how often the session types
     dbg: Debugger           # the debugger's state and the requests the loop takes
@@ -568,6 +572,8 @@ fn editor_with(path: String, buf: Buffer) -> Editor
         menu: menu_new(),
         menu_from: Mode.Normal,
         tree: tree_new(),
+        tree_open: false,
+        tree_prefix: None,
         strokes: strokes_new(),
         replace_times: 1,
         dbg: debugger_new(),
@@ -2574,41 +2580,28 @@ impl Editor
     pub fn picker_top(self: @&Editor, rows: i64) -> i64
         self.picker.scroll(rows)
 
-    # `:Files`: the workspace's files as a tree in the left pane.
-    pub fn open_file_tree(self: @&Editor, list: PathList)
-        self.tree.open(list)
+    # The :Files pane shown, with the keys, the current file revealed in it.
+    pub fn show_tree(self: @&Editor)
+        self.tree_open = true
+        self.tree_prefix = None
         self.mode = Mode.Tree
+        let path = string_from(self.path())
+        let found = self.tree.reveal(path.as_view())
 
-    # Leave the file tree. The buffer showing is unchanged.
+    # The :Files pane closed; it keeps what was open for the next :Files.
+    # The buffer showing is unchanged.
     pub fn close_tree(self: @&Editor)
-        self.tree.clear()
-        self.mode = Mode.Normal
+        self.tree_open = false
+        self.leave_tree()
 
-    # True when `path` is a row of the open tree.
-    pub fn tree_shows(self: @Editor, path: StrView) -> bool
-        self.tree.shows(path)
+    # The keys back to the current window (Escape, Ctrl-W l); the pane stays.
+    pub fn leave_tree(self: @&Editor)
+        if self.mode == Mode.Tree
+            self.mode = Mode.Normal
 
-    # The listing stopped at its bound.
-    pub fn tree_truncated(self: @Editor) -> bool
-        self.tree.truncated()
-
-    pub fn tree_visible(self: @Editor) -> i64
-        self.tree.visible_count()
-
-    # The path of the selected row, "" when the tree is empty.
-    pub fn tree_chosen(self: @Editor) -> StrView
-        self.tree.chosen_path()
-
-    pub fn tree_selected(self: @Editor) -> i64
-        self.tree.selected
-
-    # The first visible row a pane of `rows` shows.
-    pub fn tree_top(self: @Editor, rows: i64) -> i64
-        self.tree.scroll(rows)
-
-    # The text of visible row `i`.
-    pub fn tree_row(self: @Editor, i: i64) -> String
-        self.tree.row_label(i)
+    # True while the :Files pane shows.
+    pub fn shows_tree(self: @Editor) -> bool
+        self.tree_open
 
     # `:Buffers`: the picker over the buffer list, by number.
     pub fn open_buffer_picker(self: @&Editor)
@@ -2909,7 +2902,7 @@ impl Editor
     # How wide the :Files tree is. Zero outside that mode, and never so wide
     # that the buffer pane has no columns left.
     pub fn tree_cols(self: @Editor) -> i64
-        if self.mode != Mode.Tree
+        if not self.tree_open
             return 0
         side_pane_cols(self.size.cols as i64)
 
@@ -3141,7 +3134,11 @@ impl Editor
                 col = r.col + r.cols - 1
             match t.neighbour(id, dir, r.row + down, col)
                 Some(next) => self.go_to_window(next)
-                None => return
+                None =>
+                    # Left of the leftmost window: the :Files pane.
+                    if dir == Dir.Left and self.tree_open
+                        self.mode = Mode.Tree
+                    return
 
     # Ctrl-W w (forward) and W: the next or previous window in order, round
     # past the ends; with a count, window `count` (the last when there are
@@ -4043,7 +4040,7 @@ fn run_command<F: FileStore>(ed: @&Editor, files: @&F, text: StrView)
             Command.VSplit(p) => split_edit<F>(ed, files, Split.Row, p)
             Command.Close => ed.close_current()
             Command.Only => ed.only()
-            Command.PickFiles => ed.open_file_tree(files.list(MAX_PICKER_FILES))
+            Command.PickFiles => toggle_tree<F>(ed, files)
             Command.PickBuffers => ed.open_buffer_picker()
             Command.Vimgrep(arg) => grep<F>(ed, files, parse_vimgrep(arg))
             Command.Grep(arg) => grep<F>(ed, files, parse_grep(arg))

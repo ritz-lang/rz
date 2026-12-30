@@ -1,65 +1,84 @@
-# platform/walk.ritz - the workspace's files, for the file picker.
+# platform/walk.ritz - a directory's files and directories, for `:Files`.
 #
 # walk_files walks with ritzlib.fs.walk: byte order, depth first, a symlink
 # never entered, and a bound on recursion. `.git` and `build` are pruned.
-# Paths are `root` joined with the path below it, so walk_files(".") yields
-# "src/main.ritz" rather than "./src/main.ritz".
+# Paths are relative to the root walked ("src/main.ritz"), each with its
+# kind: a directory, a file, a file its owner may run (any execute bit) or
+# a link with its target; the list's root is the one walked, absolute.
 
-import ritzlib.fs { path_basename }
+import ritzlib.fs { lstat, path_basename, read_link }
 import ritzlib.fs.walk { Walk, WalkEntry, FileType, MAX_WALK_DEPTH }
 import ritzlib.option
+import ritzlib.path { path_absolute }
 import ritzlib.result
+import ritzlib.string
 import ritzlib.strview { StrView }
 
-import core.files { PathList, path_list_new }
+import core.files { PathKind, PathList, path_list_new }
+
+# Any of the owner's, group's or others' execute bits (0o111).
+const EXEC_BITS: i32 = 0x49
 
 # True for a directory the walk doesn't enter.
 fn skipped_dir(name: StrView) -> bool
     name.eq(".git") or name.eq("build")
 
 # Record one entry the walk yielded: prune a directory the picker skips, or
-# add a regular file. False once `limit` files are listed.
-fn take_entry(
-    walk: @&Walk,
-    files: @&PathList,
-    root: StrView,
-    entry: WalkEntry,
-    limit: i64
-) -> bool
+# add it, a file or a link. False once `limit` entries are listed.
+fn take_entry(walk: @&Walk, files: @&PathList, entry: WalkEntry, limit: i64) -> bool
+    let rel = entry.rel_path.as_view()
     match entry.kind
         FileType.Dir =>
-            if skipped_dir(path_basename(entry.rel_path.as_view()))
+            if skipped_dir(path_basename(rel))
                 walk.skip_current_dir()
-            true
+                return true
+        FileType.Other => return true
+        _ => pass
+    if files.len() >= limit
+        files.truncated = true
+        return false
+    match entry.kind
+        FileType.Dir => files.push_kind(rel, PathKind.Dir)
         FileType.File =>
-            if files.len() >= limit
-                files.truncated = true
-                return false
-            var shown: StrView = entry.path.as_view()
-            if root.eq(".")
-                shown = entry.rel_path.as_view()
-            files.push(shown)
-            true
-        FileType.Link | FileType.Other => true
+            let kind = if runs(entry.path.as_view()) then PathKind.Exec else PathKind.File
+            files.push_kind(rel, kind)
+        FileType.Link =>
+            match read_link(entry.path.as_view())
+                Ok(target) => files.push_link(rel, target.as_view())
+                Err(_) => files.push_link(rel, "")
+        FileType.Other => pass
+    true
+
+# True when the file at `path` has an execute bit.
+fn runs(path: StrView) -> bool
+    match lstat(path)
+        Ok(st) => (st.type_mode() & EXEC_BITS) != 0
+        Err(_) => false
 
 # Advance the walk once, recording what it yields. False when the walk is
 # exhausted or the limit stopped it.
-fn take_next(walk: @&Walk, files: @&PathList, root: StrView, limit: i64) -> bool
+fn take_next(walk: @&Walk, files: @&PathList, limit: i64) -> bool
     match walk.next()
         Some(r) =>
             match r
-                Ok(entry) => take_entry(walk, files, root, entry, limit)
+                Ok(entry) => take_entry(walk, files, entry, limit)
                 Err(_) => true
         None => false
 
-# The workspace's regular files under `root` in byte order, at most `limit`
-# of them. Bounded so a large tree doesn't stall the editor; truncated marks
-# that the bound cut the list short. A directory that can't be read is
-# skipped.
+# The files, directories and links under `root` in byte order, at most
+# `limit` of them, and the root made absolute. Bounded so a large tree
+# doesn't stall the editor; truncated marks that the bound cut the list
+# short. A directory that can't be read is skipped.
 pub fn walk_files(root: StrView, limit: i64) -> PathList
     var files = path_list_new()
+    match path_absolute(root)
+        Ok(abs) =>
+            files.root = abs
+            if not files.root.as_view().ends_with("/")
+                files.root.push('/')
+        Err(_) => pass
     var walk: Walk = Walk.new(root).max_depth(MAX_WALK_DEPTH)
     loop
-        if not take_next(@&walk, @&files, root, limit)
+        if not take_next(@&walk, @&files, limit)
             break
     files

@@ -33,6 +33,7 @@ import core.picker { PickerKind }
 import core.registers { ClipChord }
 import core.screen { LineSource, SelShape, Size, render, screen_new, view_new }
 import core.utf8 { utf8_encode }
+import core.tree_rows { row_label }
 import core.workspace { JournalCheck, check_journal, journal_write_now }
 
 # ============================================================================
@@ -100,17 +101,26 @@ impl FileStore for Disk
         self.saves += 1
         Ok(())
 
-    # The file picker's list: the files load finds, the first first, at
-    # most `limit` (more: truncated).
-    fn list(self: @&Disk, limit: i64) -> PathList
+    # :Files' listing: the files load finds, the first first, at most
+    # `limit` (more: truncated), under /work/; listed from `/`, each under
+    # `work/`.
+    fn list(self: @&Disk, dir: StrView, limit: i64) -> PathList
         var l = path_list_new()
+        let above = dir.eq("/")
+        l.root.push_str(if above then "/" else "/work/")
+        let lead: StrView = if above then "work/" else ""
+        var paths: Vec<String> = vec_new<String>()
         if not self.disk_path.as_view().is_empty()
-            l.push(self.disk_path.as_view())
+            paths.push(string_from(self.disk_path.as_view()))
         for i in 0..self.more.len()
+            paths.push(string_from(self.more[i].path.as_view()))
+        for i in 0..paths.len()
             if l.len() >= limit
                 l.truncated = true
                 return l
-            l.push(self.more[i].path.as_view())
+            var path = string_from(lead)
+            path.push_str(paths[i].as_view())
+            l.push(path.as_view())
         l
 
     fn journal_recover(self: @&Disk, path: StrView) -> Result<Vec<u8>, JournalError>
@@ -1729,78 +1739,125 @@ fn picker_disk() -> Disk
     d
 
 [[test]]
-fn test_files_opens_a_collapsed_tree_beside_the_buffer() -> i32
+fn test_files_shows_the_tree_beside_the_buffer_on_its_file() -> i32
     var d = picker_disk()
     var ed = open_text("a\nb\nc\n")
     feed(@&ed, @&d, ":Files<cr>")
-    assert ed.mode == Mode.Tree
+    assert ed.mode == Mode.Tree and ed.shows_tree()
     assert mode_label(Mode.Tree).eq("FILES")
-    assert ed.tree_shows("f.txt") and ed.tree_shows("src") and ed.tree_shows("README.md")
-    assert not ed.tree_shows("src/core"), "a directory starts collapsed"
-    assert not ed.tree_shows("src/core/editor.ritz"), "a file inside a directory is hidden"
-    assert holds(@ed, "a\nb\nc\n"), "the open buffer stays"
-    assert ed.path().eq("f.txt")
+    assert ed.tree.chosen_path().eq("f.txt"), "the current file is revealed and selected"
+    assert ed.tree.shows("src") and ed.tree.shows("README.md")
+    assert not ed.tree.shows("src/core"), "a directory starts closed"
+    assert row_label(@ed.tree, 0).as_view().eq("/work/")
+    assert row_label(@ed.tree, 2).as_view().eq("▸ src/"), "directories first"
+    assert row_label(@ed.tree, 3).as_view().eq("  f.txt")
+    assert row_label(@ed.tree, 4).as_view().eq("  README.md")
+    assert holds(@ed, "a\nb\nc\n") and ed.path().eq("f.txt")
     0
 
 [[test]]
-fn test_files_expands_and_enter_opens_the_file() -> i32
+fn test_files_opens_a_file_and_the_tree_stays() -> i32
     var d = picker_disk()
     var ed = open_text("a\nb\nc\n")
-    feed(@&ed, @&d, ":Files<cr>jl")
-    assert ed.tree_shows("src/core"), "l expands the directory under the cursor"
-    assert not ed.tree_shows("src/core/editor.ritz"), "its children stay collapsed"
-    feed(@&ed, @&d, "jl")
-    assert ed.tree_shows("src/core/editor.ritz") and ed.tree_shows("src/core/paint.ritz")
+    feed(@&ed, @&d, ":Files<cr>ko")
+    assert ed.tree.shows("src/core"), "o on a directory opens it"
+    assert not ed.tree.shows("src/core/editor.ritz"), "its directories stay closed"
+    feed(@&ed, @&d, "j<cr>")
+    assert ed.tree.shows("src/core/editor.ritz") and ed.tree.shows("src/core/paint.ritz")
+    assert ed.mode == Mode.Tree, "Enter on a directory keeps the keys"
     feed(@&ed, @&d, "jj<cr>")
-    assert ed.mode == Mode.Normal
+    assert ed.mode == Mode.Normal and ed.path().eq("src/core/paint.ritz")
+    assert holds(@ed, "fn p\n") and ed.buffer_count() == 2
+    assert ed.shows_tree() and ed.tree.chosen_path().eq("src/core/paint.ritz"), "the tree stays"
+    assert ed.tree_cols() > 0
+    0
+
+[[test]]
+fn test_files_again_closes_and_opens_it_as_it_was() -> i32
+    var d = picker_disk()
+    var ed = open_text("a\nb\nc\n")
+    feed(@&ed, @&d, ":Files<cr>kojojjo")
     assert ed.path().eq("src/core/paint.ritz")
-    assert holds(@ed, "fn p\n")
-    assert ed.buffer_count() == 2
-    assert ed.tree_visible() == 0, "opening closes the tree"
+    feed(@&ed, @&d, ":Files<cr>")
+    assert not ed.shows_tree() and ed.mode == Mode.Normal and ed.tree_cols() == 0
+    feed(@&ed, @&d, ":e f.txt<cr>:Files<cr>")
+    assert ed.shows_tree() and ed.mode == Mode.Tree
+    assert ed.tree.shows("src/core/paint.ritz"), "what was open stays open"
+    assert ed.tree.chosen_path().eq("f.txt"), "on the current file"
     0
 
 [[test]]
-fn test_files_moves_with_j_and_k_and_does_not_wrap() -> i32
+fn test_escape_and_ctrl_w_move_the_keys_between_the_tree_and_the_window() -> i32
     var d = picker_disk()
     var ed = open_text("a\nb\nc\n")
-    feed(@&ed, @&d, ":Files<cr>k")
-    assert ed.tree_chosen().eq("f.txt"), "k on the first row stays there"
-    feed(@&ed, @&d, "jjj")
-    assert ed.tree_chosen().eq("README.md"), "j stops on the last row"
-    feed(@&ed, @&d, "<up><up>")
-    assert ed.tree_chosen().eq("f.txt")
-    0
-
-[[test]]
-fn test_files_escape_closes_and_changes_nothing() -> i32
-    var d = picker_disk()
-    var ed = open_text("a\nb\nc\n")
-    feed(@&ed, @&d, "j:Files<cr><esc>")
-    assert ed.mode == Mode.Normal
-    assert ed.path().eq("f.txt") and ed.cursor.line == 1
-    assert ed.buffer_count() == 1
+    feed(@&ed, @&d, ":Files<cr><esc>")
+    assert ed.mode == Mode.Normal and ed.shows_tree()
     feed(@&ed, @&d, "j")
-    assert ed.cursor.line == 2, "Normal-mode keys work again"
-    0
-
-[[test]]
-fn test_files_collapse_hides_the_children() -> i32
-    var d = picker_disk()
-    var ed = open_text("a\nb\nc\n")
-    feed(@&ed, @&d, ":Files<cr>jlh")
-    assert ed.mode == Mode.Tree
-    assert not ed.tree_shows("src/core"), "h collapses the directory"
-    assert ed.tree_visible() == 3
-    0
-
-[[test]]
-fn test_files_enter_on_a_directory_expands_it() -> i32
-    var d = picker_disk()
-    var ed = open_text("a\nb\nc\n")
-    feed(@&ed, @&d, ":Files<cr>j<cr>")
-    assert ed.mode == Mode.Tree, "Enter on a directory stays in the tree"
-    assert ed.tree_shows("src/core")
+    assert ed.cursor.line == 1, "Normal-mode keys work on the buffer"
+    feed(@&ed, @&d, "<C-w>h")
+    assert ed.mode == Mode.Tree, "Ctrl-W h from the leftmost window"
+    feed(@&ed, @&d, "<C-w>l")
+    assert ed.mode == Mode.Normal and ed.cursor.line == 1
+    feed(@&ed, @&d, "<C-w>h<C-w><C-w>")
+    assert ed.mode == Mode.Normal
+    feed(@&ed, @&d, "<C-w>hq")
+    assert not ed.shows_tree() and ed.mode == Mode.Normal, "q closes the tree"
     assert ed.path().eq("f.txt") and ed.buffer_count() == 1
+    0
+
+[[test]]
+fn test_go_i_and_s_open_a_file_where_they_say() -> i32
+    var d = picker_disk()
+    var ed = open_text("a\nb\nc\n")
+    feed(@&ed, @&d, ":Files<cr>jgo")
+    assert ed.path().eq("README.md") and ed.mode == Mode.Tree, "go: the keys stay in the tree"
+    feed(@&ed, @&d, "ki")
+    assert ed.window_count() == 2 and ed.path().eq("f.txt") and ed.mode == Mode.Normal
+    feed(@&ed, @&d, "<C-w>hjs")
+    assert ed.window_count() == 3 and ed.path().eq("README.md")
+    0
+
+[[test]]
+fn test_u_lists_the_directory_above_and_C_comes_back_down() -> i32
+    var d = picker_disk()
+    var ed = open_text("a\nb\nc\n")
+    feed(@&ed, @&d, ":Files<cr>u")
+    assert row_label(@ed.tree, 0).as_view().eq("/")
+    assert ed.tree.chosen_path().eq("work"), "the old root is selected"
+    assert not ed.tree.shows("work/f.txt"), "u leaves it closed"
+    feed(@&ed, @&d, "C")
+    assert row_label(@ed.tree, 0).as_view().eq("/work/")
+    feed(@&ed, @&d, "jo")
+    assert ed.path().eq("/work/f.txt"), "a file above the working directory opens by its whole path"
+    feed(@&ed, @&d, ":Files<cr>:Files<cr>U")
+    assert ed.tree.shows("work/f.txt"), "U keeps the old root open"
+    0
+
+[[test]]
+fn test_r_reads_the_listing_again_and_keeps_what_was_open() -> i32
+    var d = picker_disk()
+    var ed = open_text("a\nb\nc\n")
+    feed(@&ed, @&d, ":Files<cr>ko")
+    d.add("src/new.ritz", "")
+    d.add("zz.txt", "")
+    assert not ed.tree.shows("zz.txt")
+    feed(@&ed, @&d, "R")
+    assert ed.tree.shows("zz.txt") and ed.tree.shows("src/new.ritz"), "src stays open"
+    assert ed.tree.chosen_path().eq("src")
+    0
+
+[[test]]
+fn test_files_moves_with_j_and_k_and_stops_at_the_ends() -> i32
+    var d = picker_disk()
+    var ed = open_text("a\nb\nc\n")
+    feed(@&ed, @&d, ":Files<cr>kkkk")
+    assert ed.tree.selected_row() == 0, "k stops on the root's row"
+    feed(@&ed, @&d, "jjjjjjj")
+    assert ed.tree.chosen_path().eq("README.md"), "j stops on the last row"
+    feed(@&ed, @&d, "<up>")
+    assert ed.tree.chosen_path().eq("f.txt")
+    feed(@&ed, @&d, "?")
+    assert ed.tree.chosen_path().eq("f.txt"), "the help comes and the selection stays"
     0
 
 [[test]]
@@ -1808,8 +1865,8 @@ fn test_files_opens_a_file_already_open_in_its_buffer() -> i32
     var d = picker_disk()
     var ed = open_text("a\nb\nc\n")
     feed(@&ed, @&d, ":e README.md<cr>:Files<cr><cr>")
-    assert ed.path().eq("f.txt")
-    assert ed.buffer_count() == 2 and ed.buffer_number() == 1
+    assert ed.path().eq("README.md")
+    assert ed.buffer_count() == 2 and ed.buffer_number() == 2
     0
 
 [[test]]
@@ -1819,8 +1876,8 @@ fn test_files_bounds_the_list() -> i32
         d.add("x", "")
     var ed = open_text("a\n")
     feed(@&ed, @&d, ":Files<cr>")
-    assert ed.tree_truncated(), "the listing stopped at its bound"
-    assert ed.tree_visible() > 0 and ed.tree_visible() <= MAX_PICKER_FILES
+    assert ed.tree.truncated(), "the listing stopped at its bound"
+    assert ed.tree.visible_count() > 0 and ed.tree.visible_count() <= MAX_PICKER_FILES
     0
 
 [[test]]

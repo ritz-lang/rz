@@ -573,12 +573,18 @@ def tree_selected(ed: Editor) -> str:
     return tree_label(ed, ed.scr.r).strip()
 
 
+def tree_name(label: str) -> str:
+    """A tree row's name, as NERDTree writes the row: its last word, a
+    link's target and a directory's `/` or an executable's `*` left off."""
+    parts = label.split(" -> ")[0].split()
+    return parts[-1].rstrip("/*") if parts else ""
+
+
 def seek_tree(ed: Editor, name: str, moves: int = 40) -> bool:
     """Move to the visible row whose name is `name`. k does not wrap."""
     ed.keys(b"k" * moves)
     for _ in range(moves):
-        parts = tree_selected(ed).split()
-        if parts and parts[-1] == name:
+        if tree_name(tree_selected(ed)) == name:
             return True
         ed.keys(b"j")
     return False

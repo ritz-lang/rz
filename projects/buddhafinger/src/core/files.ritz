@@ -13,6 +13,7 @@
 import ritzlib.errno { Errno }
 import ritzlib.gvec
 import ritzlib.result { Result }
+import ritzlib.string
 import ritzlib.strview { StrView }
 
 import core.buffer { Buffer }
@@ -37,20 +38,47 @@ pub enum JournalError
     Changed             # the file changed since the journal was written
     Failed(Errno)
 
-# Paths in the order added, back to back in one Vec<u8> (a Vec frees only its
-# own storage, so one Vec of bytes rather than a Vec of Strings).
+# What a listed path is.
+pub enum PathKind
+    File
+    Exec            # a file its owner may run
+    Link            # a symbolic link, not followed: PathList.target has where to
+    Dir             # a directory, listed so an empty one shows
+
+# A directory's listing: the paths below it in the order added, back to back
+# in one Vec<u8> (a Vec frees only its own storage, so one Vec of bytes
+# rather than a Vec of Strings), each with its kind and a link's target.
 pub struct PathList
+    root: String            # the directory listed, absolute, ending in `/`; empty: not known
     bytes: Vec<u8>
     ends: Vec<i64>          # where each path ends in `bytes`
+    kinds: Vec<PathKind>
+    targets: Vec<u8>        # the links' targets, back to back
+    target_ends: Vec<i64>   # where each path's ends in `targets` (none: where the last's did)
     truncated: bool         # a bound stopped the listing: there are more
 
 pub fn path_list_new() -> PathList
-    PathList { bytes: vec_new<u8>(), ends: vec_new<i64>(), truncated: false }
+    PathList {
+        root: string_new(), bytes: vec_new<u8>(), ends: vec_new<i64>(), kinds: vec_new<PathKind>(),
+        targets: vec_new<u8>(), target_ends: vec_new<i64>(), truncated: false,
+    }
 
 impl PathList
+    # A file.
     pub fn push(self: @&PathList, path: StrView)
+        self.push_kind(path, PathKind.File)
+
+    # A path of kind `kind`.
+    pub fn push_kind(self: @&PathList, path: StrView, kind: PathKind)
         self.bytes.push_view(path)
         self.ends.push(self.bytes.len())
+        self.kinds.push(kind)
+        self.target_ends.push(self.targets.len())
+
+    # A symbolic link and where it points.
+    pub fn push_link(self: @&PathList, path: StrView, target: StrView)
+        self.targets.push_view(target)
+        self.push_kind(path, PathKind.Link)
 
     pub fn len(self: @PathList) -> i64
         self.ends.len()
@@ -59,6 +87,14 @@ impl PathList
     pub fn get(self: @PathList, k: i64) -> StrView
         let from = if k == 0 then 0 else self.ends.get(k - 1)
         self.bytes.as_view().slice(from, self.ends.get(k))
+
+    pub fn kind(self: @PathList, k: i64) -> PathKind
+        self.kinds.get(k)
+
+    # Path k's link target; empty for anything but a link.
+    pub fn target(self: @PathList, k: i64) -> StrView
+        let from = if k == 0 then 0 else self.target_ends.get(k - 1)
+        self.targets.as_view().slice(from, self.target_ends.get(k))
 
 pub trait FileStore
     # The file's bytes, exactly as stored.
@@ -69,12 +105,13 @@ pub trait FileStore
     # marks the buffer clean, and on Err it stays dirty.
     fn save(self: @&Self, path: StrView, buf: @Buffer) -> Result<(), SaveError>
 
-    # The workspace's files for the file picker: paths relative to the
-    # working directory, none inside a `.git` or `build` directory, at most
-    # `limit` of them (more: the list is marked truncated). Bounded so a
-    # large tree doesn't stall the editor; empty where the platform can't
-    # list directories.
-    fn list(self: @&Self, limit: i64) -> PathList
+    # The files and directories under `dir` (absolute; empty: the working
+    # directory) for `:Files`: paths relative to it, each with its kind,
+    # none inside a `.git` or `build` directory, at most `limit` of them
+    # (more: the list is marked truncated), and the list's root `dir` made
+    # absolute. Bounded so a large tree doesn't stall the editor; empty
+    # where the platform can't list directories.
+    fn list(self: @&Self, dir: StrView, limit: i64) -> PathList
 
     # The recovery journal for `path`: the dirty buffer's
     # bytes, written on idle, and read back when the editor opens `path`

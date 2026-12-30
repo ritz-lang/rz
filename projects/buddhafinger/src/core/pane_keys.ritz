@@ -2,9 +2,10 @@
 # mode's (`:Buffers`, `:copen`) and the `:Files` tree's.
 #
 # The picker takes typed text as its query, Up/Down or Ctrl-P/Ctrl-N move,
-# Enter opens the buffer or quickfix entry chosen and Escape closes it. In
-# the tree j k (Up Down) move, l h (Right Left) expand and collapse, Enter
-# opens a directory or the file (as `:e` would), q or Escape closes it.
+# Enter opens the buffer or quickfix entry chosen and Escape closes it. The
+# tree's keys are NERDTree's (core/tree.ritz has what each does to it): a
+# file opens beside the pane, which stays; Escape and Ctrl-W l give the keys
+# back to the window, q closes the pane.
 # Core module: no terminal or OS I/O (see src/platform/).
 
 import ritzlib.gvec
@@ -12,11 +13,15 @@ import ritzlib.option
 import ritzlib.string
 import ritzlib.termsession { Key }
 
-import core.editor { Editor, ascii_of }
+import core.editor { Editor, MAX_PICKER_FILES, ascii_of }
 import core.files { FileStore }
+import core.layout { Split }
+import core.modes { Mode }
 import core.picker { PickerKind }
+import core.listing { parent_dir }
+import core.tree { RowKind }
 import core.utf8 { utf8_encode }
-import core.workspace { edit, go_entry }
+import core.workspace { edit, go_entry, split_edit }
 
 # A key in Picker mode: the query, the selection, or Enter / Escape.
 pub fn picker_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
@@ -37,37 +42,135 @@ pub fn picker_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
             ed.picker.type_text(bytes.as_view())
         _ => pass
 
-# A key in the file tree: move, expand or collapse, open the file, or close.
+# How a file the tree picks opens.
+enum Opening
+    Here            # o Enter: in the current window, which takes the keys
+    Stay            # go: there, the keys staying in the tree
+    Split           # i: in a new window above
+    VSplit          # s: in a new window beside
+
+# :Files: the pane closes when it shows; else it shows, listing the working
+# directory the first time (after that it keeps what was open; r R read it
+# again), the current file revealed, and takes the keys.
+pub fn toggle_tree<F: FileStore>(ed: @&Editor, files: @&F)
+    if ed.shows_tree()
+        ed.close_tree()
+        return
+    if ed.tree.row_count() == 0
+        ed.tree.open(files.list("", MAX_PICKER_FILES), "")
+    ed.show_tree()
+
+# A key in the :Files pane, as NERDTree's (the README has the table).
 pub fn tree_key<F: FileStore>(ed: @&Editor, files: @&F, key: Key)
+    match ed.tree_prefix
+        Some(first) =>
+            ed.tree_prefix = None
+            tree_second<F>(ed, files, first, key)
+            return
+        None => pass
     match key
-        Key.Escape => ed.close_tree()
-        Key.Enter => tree_enter<F>(ed, files)
+        Key.Escape => ed.leave_tree()
+        Key.Enter => open_chosen<F>(ed, files, Opening.Here)
         Key.Up => ed.tree.move_by(-1)
         Key.Down => ed.tree.move_by(1)
         Key.Left => ed.tree.collapse_selected()
         Key.Right => ed.tree.expand_selected()
-        Key.Char(_) =>
-            match ascii_of(key)
-                'q' => ed.close_tree()
-                'j' => ed.tree.move_by(1)
-                'k' => ed.tree.move_by(-1)
-                'h' => ed.tree.collapse_selected()
-                'l' => ed.tree.expand_selected()
-                _ => pass
+        Key.Ctrl(c) =>
+            if c == 'w'
+                ed.tree_prefix = Some(CTRL_W)
+        Key.Char(_) => tree_char<F>(ed, files, ascii_of(key))
         _ => pass
 
-# Enter on a directory opens or closes it. Enter on a file leaves the tree
-# and shows that file, as `:e` would.
-fn tree_enter<F: FileStore>(ed: @&Editor, files: @&F)
-    if ed.tree.chosen_dir()
-        ed.tree.toggle_selected()
+# The byte Ctrl-W types: tree_prefix's mark for it.
+const CTRL_W: u8 = 0x17
+
+fn tree_char<F: FileStore>(ed: @&Editor, files: @&F, c: u8)
+    match c
+        'j' => ed.tree.move_by(1)
+        'k' => ed.tree.move_by(-1)
+        'l' => ed.tree.expand_selected()
+        'h' => ed.tree.collapse_selected()
+        'o' => open_chosen<F>(ed, files, Opening.Here)
+        'i' => open_chosen<F>(ed, files, Opening.Split)
+        's' => open_chosen<F>(ed, files, Opening.VSplit)
+        'g' => ed.tree_prefix = Some('g')
+        'O' => ed.tree.open_recursively()
+        'x' => ed.tree.close_parent()
+        'X' => ed.tree.close_children()
+        'p' => ed.tree.to_parent()
+        'P' => ed.tree.to_root()
+        'K' => ed.tree.to_first_sibling()
+        'J' => ed.tree.to_last_sibling()
+        'C' =>
+            if not ed.tree.make_root()
+                ed.fail()
+        'u' => root_up<F>(ed, files, false)
+        'U' => root_up<F>(ed, files, true)
+        'r' | 'R' => ed.tree.refresh(files.list(ed.tree.prefix(), MAX_PICKER_FILES))
+        'I' => ed.tree.toggle_hidden()
+        '?' => ed.tree.toggle_help()
+        'q' => ed.close_tree()
+        _ => pass
+
+# The key after g (go: open, stay) or Ctrl-W (l w p, or Ctrl-W again: back
+# to the window).
+fn tree_second<F: FileStore>(ed: @&Editor, files: @&F, first: u8, key: Key)
+    let c: u8 = match key
+        Key.Ctrl(k) => k
+        _ => ascii_of(key)
+    if first == 'g'
+        if c == 'o'
+            open_chosen<F>(ed, files, Opening.Stay)
         return
-    let path = string_from(ed.tree.chosen_path())
-    if path.len() == 0
+    if c == 'l' or c == 'w' or c == 'p'
+        ed.leave_tree()
+
+# o Enter go i s on the selected row: a file opens as `how` says, a
+# directory opens or closes, `..` goes up.
+fn open_chosen<F: FileStore>(ed: @&Editor, files: @&F, how: Opening)
+    match ed.tree.row_kind(ed.tree.selected_row())
+        RowKind.Up =>
+            root_up<F>(ed, files, false)
+            return
+        RowKind.Dir | RowKind.OpenDir =>
+            ed.tree.toggle_selected()
+            return
+        RowKind.Root | RowKind.Help => return
+        RowKind.File | RowKind.Exec | RowKind.Link => pass
+    let path = ed.tree.chosen_open_path()
+    match how
+        Opening.Here =>
+            ed.leave_tree()
+            # edit reports a file that does not open on the message line.
+            let opened = edit<F>(ed, files, path.as_view())
+        Opening.Stay =>
+            let opened = edit<F>(ed, files, path.as_view())
+            ed.mode = Mode.Tree
+        Opening.Split =>
+            ed.leave_tree()
+            split_edit<F>(ed, files, Split.Stack, path.as_view())
+        Opening.VSplit =>
+            ed.leave_tree()
+            split_edit<F>(ed, files, Split.Row, path.as_view())
+
+# u (U: the old root kept open): the root's parent the root. Above the
+# listed directory that is its parent's listing, read now, under its
+# absolute path. Fails at `/`.
+fn root_up<F: FileStore>(ed: @&Editor, files: @&F, keep_open: bool)
+    if ed.tree.up(keep_open)
         return
-    ed.close_tree()
-    # edit reports a file that does not open on the message line.
-    let opened = edit<F>(ed, files, path.as_view())
+    let dir = string_from(ed.tree.listed_dir())
+    let parent: StrView = match parent_dir(dir.as_view())
+        Some(p) => p
+        None =>
+            ed.fail()
+            return
+    let above = string_from(parent)
+    let was = string_from(dir.as_view().take(dir.len() - 1))
+    ed.tree.open(files.list(above.as_view(), MAX_PICKER_FILES), above.as_view())
+    let found = ed.tree.reveal(was.as_view())
+    if found and keep_open
+        ed.tree.expand_selected()
 
 # Enter in the picker: it closes, then the selected buffer shows or the
 # selected quickfix entry is gone to. Nothing more when no candidate
