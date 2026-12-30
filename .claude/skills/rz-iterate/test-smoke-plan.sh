@@ -357,6 +357,19 @@ for f in kernel/ap_trampoline.s kernel/syscall_entry.s boot/uefi_entry.s kernel/
 done
 git reset -q --hard "$mark"
 
+# lx and wx import libvm and size things from its constants, so a libvm
+# change runs both: a car raised GUEST_BYTES_MAX, planned pkg:harland/libvm
+# and pkg:lx, and train 03796e6759d1 was the first to run wx's PE tests,
+# whose image cap was a quarter of it.
+mark="$(git rev-parse HEAD)"
+mkdir -p projects/lx; echo x > projects/lx/.keep; git add -A; git commit -qm lx
+libvm="$(change projects/harland/libvm/src/memory.ritz)"
+has "$(targets "$libvm^!")" " pkg:lx( |$)" "a libvm change runs lx's tests"
+has "$(targets "$libvm^!")" " pkg:wx( |$)" "and wx's (ntk sizes its PE cap from libvm)"
+kernel="$(change projects/harland/kernel/src/vm/svm.ritz)"
+eq "$(targets "$kernel^!" | grep -oE "pkg:(lx|wx)")" "" "a kernel-only change runs neither"
+git reset -q --hard "$mark"
+
 # Three suite-cap reds on 2026-11-28 (one at +23 tests) passed room smoke and were first caught by
 # `train.sh precheck`: neither unit nor tools-ratchets checks the ritz0
 # suite's test-count cap.  Whatever plans unit (the ritz0 suite) also plans

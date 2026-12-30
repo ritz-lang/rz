@@ -131,6 +131,9 @@
 #     projects/harland/kernel/linker.ld  above (razm's tests hold a copy of
 #                                        each; rld's link them against its
 #                                        kernel_stubs.s)
+#   projects/harland/libvm/**            pkg:lx, pkg:wx, as well as the above
+#                                        (both import libvm and size things
+#                                        from its constants)
 #   rz                                   build-all, pkg:rz (the `./rz` entry
 #                                        point, and the tests that pin it)
 #   rz0                                  tools-unit, build-all (rz's Python
@@ -348,6 +351,12 @@ targets_of() {
     # when a .s calls a symbol the stubs lack (train 08cc4c5b63c3).
     case "$p" in
         projects/harland/*.s|projects/harland/kernel/linker.ld) echo pkg:razm; echo pkg:rld ;;
+    esac
+    # lx and wx (ntk) import libvm and size things from its constants: a car
+    # raised GUEST_BYTES_MAX, planned pkg:harland/libvm and pkg:lx, and ntk's
+    # PE image cap, a quarter of it, moved with it (train 03796e6759d1).
+    case "$p" in
+        projects/harland/libvm/*) echo pkg:lx; echo pkg:wx ;;
     esac
     # Anything under .claude/ (markdown too) runs tools-unit: tools/ tests
     # read SKILL.md, the hooks and settings (some assert the briefing's
