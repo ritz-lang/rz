@@ -1,0 +1,222 @@
+# test_package_record.ritz - what `rz package` records of a build: the
+# version and sequence of projects/indium/docs/PACKAGES.md section 2.3, the
+# tree key and each file's unit key (section 2.2).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import src.package_record {
+    LocalBuilds, RecordError, SourceFile, SourceRoots, TreeFacts, UnitInputs, local_builds_parse,
+    package_sequence, package_version, stamp_facts, tree_key, workspace_relative,
+}
+
+const COMMIT: StrView = "3ceb9cc744e1f0a2b3c4d5e6f708192a3b4c5d6e"
+
+fn source(path: StrView, text: StrView) -> SourceFile
+    SourceFile { path: string_from(path), digest: sha256_digest(text.as_bytes()) }
+
+[[test]]
+fn test_package_version_adds_the_commit_and_marks_an_edited_tree() -> i32
+    let tree: [32]u8 = sha256_digest("tree".as_bytes())
+    let clean: String = package_version("0.1.0", COMMIT, false, @tree)
+    assert clean.eq("0.1.0+g3ceb9cc744e1"), "the commit's first 12 digits"
+    let local: String = package_version("0.1.0+local", COMMIT, false, @tree)
+    assert local.eq("0.1.0+local.g3ceb9cc744e1"), "a version with build metadata takes a dot"
+    let dirty: String = package_version("0.1.0", COMMIT, true, @tree)
+    var want: String = string_from("0.1.0+g3ceb9cc744e1.dirty")
+    want.push_str(hex_encode(@tree).as_view().take(8))
+    assert dirty.eq(want.as_view()), "8 digits of the tree key"
+    0
+
+[[test]]
+fn test_package_sequence_puts_the_commit_count_above_the_local_build() -> i32
+    match package_sequence(16496, 0)
+        Ok(n) => assert n == 1081081856, "(count << 16) | n, PACKAGES.md's example"
+        Err(_) => assert false, "a distribution sequence"
+    match package_sequence(16496, 3)
+        Ok(n) => assert n == 1081081859
+        Err(_) => assert false, "a local build"
+    let next: i64 = package_sequence(16497, 0).unwrap()
+    let last_local: i64 = package_sequence(16496, 65535).unwrap()
+    assert next > last_local, "a later commit is newer than any local build"
+    match package_sequence(1, 65536)
+        Ok(_) => assert false, "n has 16 bits"
+        Err(e) => assert e.describe().eq("local build 65536 is past 65535")
+    match package_sequence(0, 0)
+        Ok(_) => assert false, "a sequence is positive"
+        Err(e) => assert e.describe().eq("commit count 0 is not one")
+    match package_sequence(140737488355328, 0)
+        Ok(_) => assert false, "the count must fit beside n"
+        Err(e) => assert e.describe().eq("commit count 140737488355328 is not one")
+    0
+
+[[test]]
+fn test_local_builds_count_up_within_a_commit_and_restart_with_the_next() -> i32
+    match local_builds_parse("")
+        Ok(b) => assert b.next(100) == 1, "the first local build"
+        Err(_) => assert false, "no counter yet"
+    let held: LocalBuilds = local_builds_parse("100 4\n").unwrap()
+    assert held.next(100) == 5, "the same commit: one more"
+    assert held.next(101) == 1, "a later commit starts again"
+    match held.after(100)
+        Ok(next) => assert next.text().eq("100 5\n"), "what the counter holds next"
+        Err(_) => assert false, "a fifth build"
+    let full: LocalBuilds = local_builds_parse("100 65535\n").unwrap()
+    match full.after(100)
+        Ok(_) => assert false, "no 65536th build: n has 16 bits"
+        Err(e) => assert e.describe().eq("local build 65536 is past 65535")
+    assert full.after(101).is_ok(), "the next commit starts again"
+    assert local_builds_parse("100\n").is_err(), "a counter is two numbers"
+    assert local_builds_parse("x 1\n").is_err()
+    assert local_builds_parse("1 70000\n").is_err(), "n has 16 bits"
+    0
+
+[[test]]
+fn test_tree_key_is_the_sorted_paths_and_digests() -> i32
+    var one: Vec<SourceFile> = vec_new<SourceFile>()
+    one.push(source("projects/a/src/main.ritz", "main"))
+    one.push(source("projects/a/ritz.toml", "toml"))
+    var two: Vec<SourceFile> = vec_new<SourceFile>()
+    two.push(source("projects/a/ritz.toml", "toml"))
+    two.push(source("projects/a/src/main.ritz", "main"))
+    two.push(source("projects/a/ritz.toml", "toml"))
+    let key: [32]u8 = tree_key(@one)
+    let other: [32]u8 = tree_key(@two)
+    let k: [u8] = @key
+    let o: [u8] = @other
+    assert k.eq(@o), "order and repeats do not count"
+    var text: String = string_new()
+    format_into(@&text, "projects/a/ritz.toml\0{hex_encode(@one[1].digest).as_view()}\n")
+    format_into(@&text, "projects/a/src/main.ritz\0{hex_encode(@one[0].digest).as_view()}\n")
+    let want: [32]u8 = sha256_digest(text.as_view().as_bytes())
+    let w: [u8] = @want
+    assert k.eq(@w), "library packs' tree key: `path NUL sha256 LF`, sorted"
+    var edited: Vec<SourceFile> = vec_new<SourceFile>()
+    edited.push(source("projects/a/src/main.ritz", "main2"))
+    edited.push(source("projects/a/ritz.toml", "toml"))
+    let changed: [32]u8 = tree_key(@edited)
+    let c: [u8] = @changed
+    assert not k.eq(@c), "an edit changes it"
+    0
+
+fn inputs_of(toolchain: StrView, stanza: StrView, sources: @Vec<SourceFile>) -> UnitInputs
+    UnitInputs {
+        toolchain: toolchain, profile: "release", target: "x86_64-unknown-none", stanza: stanza,
+        sources: sources,
+    }
+
+[[test]]
+fn test_unit_key_changes_with_each_input_and_not_with_order() -> i32
+    var sources: Vec<SourceFile> = vec_new<SourceFile>()
+    sources.push(source("projects/a/src/main.ritz", "main"))
+    sources.push(source("projects/ritz/ritzlib/io.ritz", "io"))
+    var reordered: Vec<SourceFile> = vec_new<SourceFile>()
+    reordered.push(source("projects/ritz/ritzlib/io.ritz", "io"))
+    reordered.push(source("projects/a/src/main.ritz", "main"))
+    var edited: Vec<SourceFile> = vec_new<SourceFile>()
+    edited.push(source("projects/a/src/main.ritz", "main!"))
+    edited.push(source("projects/ritz/ritzlib/io.ritz", "io"))
+    let base: [32]u8 = inputs_of("0123456789abcdef", "name = \"a\"", @sources).key()
+    let b: [u8] = @base
+    let same: [32]u8 = inputs_of("0123456789abcdef", "name = \"a\"", @reordered).key()
+    let s: [u8] = @same
+    assert b.eq(@s), "the closure's order does not count"
+    let tool: [32]u8 = inputs_of("fedcba9876543210", "name = \"a\"", @sources).key()
+    let t: [u8] = @tool
+    assert not b.eq(@t), "the toolchain counts"
+    let stanza: [32]u8 = inputs_of("0123456789abcdef", "name = \"b\"", @sources).key()
+    let st: [u8] = @stanza
+    assert not b.eq(@st), "the [[bin]] stanza counts"
+    let edit: [32]u8 = inputs_of("0123456789abcdef", "name = \"a\"", @edited).key()
+    let e: [u8] = @edit
+    assert not b.eq(@e), "a source counts"
+    var debug: UnitInputs = inputs_of("0123456789abcdef", "name = \"a\"", @sources)
+    debug.profile = "debug"
+    let profiled: [32]u8 = debug.key()
+    let p: [u8] = @profiled
+    assert not b.eq(@p), "the profile counts"
+    0
+
+[[test]]
+fn test_workspace_relative_names_a_file_the_same_on_linux_and_harland() -> i32
+    let host: SourceRoots = SourceRoots {
+        workspace: "/home/a/rz", system: "/home/a/rz", ritz_path: "/home/a/rz/projects/ritz",
+    }
+    let guest: SourceRoots = SourceRoots {
+        workspace: "/home/a/rz", system: "/src/rz", ritz_path: "/share",
+    }
+    let io: StrView = "/home/a/rz/projects/ritz/ritzlib/io.ritz"
+    let ritzlib_host: Option<String> = workspace_relative(io, @host)
+    let ritzlib_guest: Option<String> = workspace_relative("/share/ritzlib/io.ritz", @guest)
+    assert ritzlib_host.unwrap().eq("projects/ritz/ritzlib/io.ritz")
+    assert ritzlib_guest.unwrap().eq("projects/ritz/ritzlib/io.ritz"), "ritzlib from /share"
+    let system: Option<String> = workspace_relative("/src/rz/projects/http/lib/x.ritz", @guest)
+    assert system.unwrap().eq("projects/http/lib/x.ritz"), "a package from the system tree"
+    let climbed: Option<String> = workspace_relative("/home/a/rz/projects/a/../b/src/m.ritz", @host)
+    assert climbed.unwrap().eq("projects/b/src/m.ritz"), "normalised first"
+    assert workspace_relative("/etc/passwd", @host).is_none(), "outside every root"
+    0
+
+const STAMP_COMMIT: StrView = "commit 3ceb9cc744e1f0a2b3c4d5e6f708192a3b4c5d6e\n"
+const STAMP_REST: StrView = "count 16496\ntoolchain 0123456789abcdef\n"
+
+# A stamp whose `dirty` line says `dirty`.
+fn stamp_of(dirty: StrView) -> String
+    var out: String = string_from(STAMP_COMMIT)
+    format_into(@&out, "dirty {dirty}\n{STAMP_REST}")
+    out
+
+fn manifest_line(file: @SourceFile) -> String
+    var out: String = string_new()
+    format_into(@&out, "{hex_encode(@file.digest).as_view()}  {file.path.as_view()}\n")
+    out
+
+[[test]]
+fn test_stamp_facts_read_the_image_and_mark_an_edited_source() -> i32
+    var sources: Vec<SourceFile> = vec_new<SourceFile>()
+    sources.push(source("projects/a/src/main.ritz", "main"))
+    var manifest: String = manifest_line(@sources[0])
+    let zeros: StrView = "0000000000000000000000000000000000000000000000000000000000000000"
+    format_into(@&manifest, "{zeros}  projects/b/x\n")
+    let clean: String = stamp_of("no")
+    let stamp: StrView = clean.as_view()
+    match stamp_facts(stamp, manifest.as_view(), @sources)
+        Ok(facts) =>
+            assert facts.commit.eq(COMMIT)
+            assert not facts.dirty, "every source is the one staged"
+            assert facts.count == 16496
+            assert facts.toolchain.eq("0123456789abcdef")
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "the stamp reads"
+    var edited: Vec<SourceFile> = vec_new<SourceFile>()
+    edited.push(source("projects/a/src/main.ritz", "main, edited"))
+    assert stamp_facts(stamp, manifest.as_view(), @edited).unwrap().dirty, "an edited source"
+    var added: Vec<SourceFile> = vec_new<SourceFile>()
+    added.push(source("projects/a/src/new.ritz", "new"))
+    assert stamp_facts(stamp, manifest.as_view(), @added).unwrap().dirty, "a source not staged"
+    let staged_dirty: String = stamp_of("yes")
+    let listed: StrView = manifest.as_view()
+    let staged: TreeFacts = stamp_facts(staged_dirty.as_view(), listed, @sources).unwrap()
+    assert staged.dirty, "staged from an edited tree"
+    0
+
+[[test]]
+fn test_stamp_facts_refuse_a_stamp_without_the_build_facts() -> i32
+    let none: Vec<SourceFile> = vec_new<SourceFile>()
+    let old: StrView = "commit 3ceb9cc744e1f0a2b3c4d5e6f708192a3b4c5d6e\ndirty no\n"
+    match stamp_facts(old, "", @none)
+        Ok(_) => assert false, "an image staged before the count was"
+        Err(e) => assert e.describe().eq("SOURCE_COMMIT has no `count`")
+    let bad: StrView = "commit 3ceb\ndirty no\ncount 1\ntoolchain 0123456789abcdef\n"
+    match stamp_facts(bad, "", @none)
+        Ok(_) => assert false, "a short commit"
+        Err(e) => assert e.describe().eq("SOURCE_COMMIT's `commit` is not one")
+    let maybe: String = stamp_of("maybe")
+    match stamp_facts(maybe.as_view(), "", @none)
+        Ok(_) => assert false, "dirty is yes or no"
+        Err(e) => assert e.describe().eq("SOURCE_COMMIT's `dirty` is not one")
+    0

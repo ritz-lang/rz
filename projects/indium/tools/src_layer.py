@@ -11,8 +11,11 @@ relative paths inside manifests resolve on the guest as they do here.
                                 guest shows every project
     /src/rz/MANIFEST.sha256     `sha256sum` lines over the shipped files,
                                 what the guest's src_check verifies
-    /src/rz/SOURCE_COMMIT       the commit staged and whether the work tree
-                                differed from it
+    /src/rz/SOURCE_COMMIT       the commit staged, whether the work tree
+                                differed from it, its first-parent count
+                                and its toolchain source key: what `rz
+                                package` records of a guest build
+                                (docs/PACKAGES.md section 2.2)
     /share/ritzlib/<path>       hard links to /src/rz/projects/ritz/ritzlib:
                                 another name for the same bytes, not a copy
 
@@ -50,6 +53,7 @@ import argparse
 import fnmatch
 import functools
 import hashlib
+import importlib.util
 import os
 import posixpath
 import shutil
@@ -72,6 +76,7 @@ RZ = REPO / "projects" / "rz" / "build" / "debug" / "rz"
 # rz's parity harness holds rz to: RZ_ROOT names the tree, and no rz is built
 # (a cold one is a package build, which no tools/ test may run).
 RZ0 = REPO / "rz0"
+BUILDER_SRC_KEY = REPO / "projects" / "ritz" / "tools" / "builder_src_key.py"
 
 MANIFEST = "MANIFEST.sha256"
 SOURCE_COMMIT = "SOURCE_COMMIT"
@@ -248,10 +253,21 @@ def layer_key(files: list[Tracked], digests: dict[str, str]) -> str:
     return h.hexdigest()
 
 
+@functools.cache
+def _builder_src_key():
+    spec = importlib.util.spec_from_file_location("builder_src_key", BUILDER_SRC_KEY)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def _source_commit(root: Path) -> str:
     head = _git(root, "rev-parse", "HEAD").strip()
     dirty = _git(root, "status", "--porcelain", "--untracked-files=no").strip()
-    return f"commit {head}\ndirty {'yes' if dirty else 'no'}\n"
+    count = _git(root, "rev-list", "--count", "--first-parent", head).strip()
+    toolchain = _builder_src_key().toolchain_key(root, head)
+    return (f"commit {head}\ndirty {'yes' if dirty else 'no'}\n"
+            f"count {count}\ntoolchain {toolchain}\n")
 
 
 @functools.cache

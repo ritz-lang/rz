@@ -1,0 +1,265 @@
+# test_ustar.ritz - the ustar bytes src.ustar writes.
+#
+# Each expected value is the POSIX ustar layout (mtime, uid and gid 0, empty
+# owner names): a 512-byte header per member with zero-padded octal fields,
+# each as Python's tarfile writes it in USTAR_FORMAT, the data padded to 512,
+# and two zero blocks, with no padding to a record after them. The archive
+# is read back with squeeze's TarReader.
+
+import ritzlib.gvec { Vec, vec_from_span, vec_new }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import squeeze.tar { TarEntry, TarKind, TarReader }
+import src.ustar { TarMember, UstarError, ustar_bytes, ustar_check }
+
+const BLOCK: i64 = 512
+const MODE_0755: i32 = 493
+const MODE_0644: i32 = 420
+const LARGEST_SIZE: i64 = 8_589_934_591         # 8^11 - 1, the 11-digit field's top
+
+fn member(name: StrView, mode: i32, data: StrView) -> TarMember
+    TarMember { name: string_from(name), mode: mode, data: vec_from_span(data.as_bytes()) }
+
+# `count` copies of `b`, as text.
+fn repeated(b: u8, count: i64) -> String
+    var out: String = string_new()
+    for i in 0..count
+        out.push(b)
+    out
+
+# The archive `members` make, which must be written.
+[[test_helper]]
+fn written(members: [TarMember]) -> Vec<u8>
+    match ustar_bytes(members)
+        Ok(bytes) => return bytes
+        Err(_) =>
+            assert false, "the archive is written"
+    vec_new<u8>()
+
+# The `len` bytes at `at`, as text.
+fn field(bytes: @Vec<u8>, at: i64, len: i64) -> StrView
+    let all: [u8] = bytes
+    strview_from_bytes(all[at..(at + len)])
+
+# Whether the bytes from `from` up to `to` are all zero.
+fn all_zero(bytes: @Vec<u8>, from: i64, to: i64) -> bool
+    let all: [u8] = bytes
+    all[from..to].is_zero()
+
+# The error `members` give, named; "ok" when they are written.
+fn refusal(members: [TarMember]) -> StrView
+    match ustar_bytes(members)
+        Ok(_) => "ok"
+        Err(e) => error_name(e)
+
+fn error_name(e: UstarError) -> StrView
+    match e
+        EmptyName => "EmptyName"
+        AbsoluteName(_) => "AbsoluteName"
+        DotComponent(_) => "DotComponent"
+        EmptyComponent(_) => "EmptyComponent"
+        NotPrintable(_) => "NotPrintable"
+        NameTooLong(_) => "NameTooLong"
+        BadMode(_, _) => "BadMode"
+        TooLarge(_, _) => "TooLarge"
+        DuplicateName(_) => "DuplicateName"
+
+# The error one member named `name` gives.
+fn name_refusal(name: StrView) -> StrView
+    let members: [1]TarMember = [member(name, MODE_0644, "x")]
+    refusal(@members)
+
+[[test]]
+fn test_ustar_bytes_lays_out_one_member() -> i32
+    let members: [1]TarMember = [member("files/bin/hi", MODE_0755, "hello\n")]
+    let tar: Vec<u8> = written(@members)
+    assert tar.len == 4 * BLOCK, "header, one data block, two end blocks"
+    assert field(@tar, 0, 13).eq("files/bin/hi\0"), "name, NUL padded"
+    assert all_zero(@tar, 12, 100), "the rest of the name field"
+    assert field(@tar, 100, 8).eq("0000755\0"), "mode"
+    assert field(@tar, 108, 8).eq("0000000\0"), "uid"
+    assert field(@tar, 116, 8).eq("0000000\0"), "gid"
+    assert field(@tar, 124, 12).eq("00000000006\0"), "size"
+    assert field(@tar, 136, 12).eq("00000000000\0"), "mtime"
+    assert field(@tar, 148, 8).eq("010141\0 "), "checksum, as tarfile writes it"
+    assert tar[156] == '0', "a regular file"
+    assert all_zero(@tar, 157, 257), "no link name"
+    assert field(@tar, 257, 8).eq("ustar\x0000"), "magic and version"
+    assert all_zero(@tar, 265, BLOCK), "owner names, device numbers, prefix, padding"
+    assert field(@tar, BLOCK, 6).eq("hello\n"), "the data after its header"
+    assert all_zero(@tar, BLOCK + 6, tar.len), "data padding and the end blocks"
+    0
+
+[[test]]
+fn test_ustar_bytes_checksum_sums_the_header() -> i32
+    let members: [1]TarMember = [member("index.toml", MODE_0644, "format = 1\n")]
+    let tar: Vec<u8> = written(@members)
+    var sum: i64 = 0
+    for i in 0..BLOCK
+        sum += if 148 <= i < 156 then ' ' as i64 else tar[i] as i64
+    var stored: i64 = 0
+    for i in 148..154
+        stored = stored * 8 + ((tar[i] - '0') as i64)
+    assert stored == sum, "the checksum is the header's byte sum, its field as spaces"
+    0
+
+[[test]]
+fn test_ustar_bytes_writes_members_in_the_order_given() -> i32
+    let members: [2]TarMember = [
+        member("index.toml", MODE_0644, "z"),
+        member("files/a", MODE_0755, ""),
+    ]
+    let tar: Vec<u8> = written(@members)
+    assert tar.len == 5 * BLOCK, "two headers, one data block, two end blocks"
+    assert field(@tar, 0, 11).eq("index.toml\0"), "the first member first"
+    assert field(@tar, 2 * BLOCK, 8).eq("files/a\0"), "an empty member has no data block"
+    assert field(@tar, 2 * BLOCK + 124, 12).eq("00000000000\0"), "its size"
+    0
+
+[[test]]
+fn test_ustar_bytes_is_deterministic() -> i32
+    let first: [2]TarMember = [
+        member("index.toml", MODE_0644, "a"), member("files/b", MODE_0755, "bb"),
+    ]
+    let second: [2]TarMember = [
+        member("index.toml", MODE_0644, "a"), member("files/b", MODE_0755, "bb"),
+    ]
+    let a: Vec<u8> = written(@first)
+    let b: Vec<u8> = written(@second)
+    assert a.as_view().eq(b.as_view()), "the same members give the same bytes"
+    0
+
+[[test]]
+fn test_ustar_bytes_keeps_a_100_byte_name_whole() -> i32
+    let name: String = repeated('n', 100)
+    let members: [1]TarMember = [member(name.as_view(), MODE_0644, "")]
+    let tar: Vec<u8> = written(@members)
+    assert field(@tar, 0, 100).eq(name.as_view()), "the name fills its field, no NUL"
+    assert all_zero(@tar, 345, 500), "no prefix"
+    0
+
+[[test]]
+fn test_ustar_bytes_splits_a_long_name_at_the_first_slash_that_fits() -> i32
+    let dir: String = repeated('d', 120)
+    var name: String = string_from("files/")
+    name.push_str(dir.as_view())
+    name.push_str("/steven")
+    let members: [1]TarMember = [member(name.as_view(), MODE_0755, "")]
+    let tar: Vec<u8> = written(@members)
+    assert field(@tar, 0, 7).eq("steven\0"), "the name after the split"
+    var prefix: String = string_from("files/")
+    prefix.push_str(dir.as_view())
+    assert field(@tar, 345, prefix.len()).eq(prefix.as_view()), "the prefix before it"
+    assert tar[345 + prefix.len()] == 0, "the prefix is NUL padded"
+    0
+
+[[test]]
+fn test_ustar_bytes_reads_back_with_tar_reader() -> i32
+    let dir: String = repeated('d', 120)
+    var long: String = string_from("files/")
+    long.push_str(dir.as_view())
+    long.push_str("/steven")
+    let members: [3]TarMember = [
+        member("index.toml", MODE_0644, "format = 1\n"),
+        member("files/bin/steven", MODE_0755, "\x7fELF"),
+        member(long.as_view(), MODE_0755, ""),
+    ]
+    let tar: Vec<u8> = written(@members)
+    var reader = TarReader.new(@tar)
+    for i in 0..members.len
+        match reader.next()
+            Ok(found) =>
+                match found
+                    Some(e) =>
+                        assert e.path.eq(members[i].name.as_view()), "the name joined back"
+                        assert e.mode == members[i].mode as i64, "the mode"
+                        assert e.uid == 0, "uid 0"
+                        assert e.gid == 0, "gid 0"
+                        assert strview_from_bytes(e.data).eq(members[i].data.as_view()), "the data"
+                        match e.kind
+                            File => pass
+                            _ =>
+                                assert false, "a regular file"
+                    None =>
+                        assert false, "every member is read"
+            Err(_) =>
+                assert false, "the archive reads"
+    match reader.next()
+        Ok(found) =>
+            assert found.is_none(), "the end blocks end it"
+        Err(_) =>
+            assert false, "the end reads"
+    0
+
+[[test]]
+fn test_ustar_bytes_refuses_bad_names() -> i32
+    assert name_refusal("").eq("EmptyName"), "empty"
+    assert name_refusal("/etc/passwd").eq("AbsoluteName"), "absolute"
+    assert name_refusal("files/../etc").eq("DotComponent"), "a .. component"
+    assert name_refusal("..").eq("DotComponent"), "only .."
+    assert name_refusal("files/./x").eq("DotComponent"), "a . component"
+    assert name_refusal("files//x").eq("EmptyComponent"), "two slashes"
+    assert name_refusal("files/").eq("EmptyComponent"), "a trailing slash"
+    assert name_refusal("files/a\tb").eq("NotPrintable"), "a control byte"
+    assert name_refusal("files/café").eq("NotPrintable"), "a non-ASCII byte"
+    assert name_refusal("files/a b...z").eq("ok"), "spaces and dots inside a name"
+    0
+
+[[test]]
+fn test_ustar_bytes_refuses_a_name_no_split_fits() -> i32
+    let component: String = repeated('c', 101)
+    assert name_refusal(component.as_view()).eq("NameTooLong"), "one component past 100"
+    let dir: String = repeated('d', 156)
+    var name: String = string_from(dir.as_view())
+    name.push_str("/x")
+    assert name_refusal(name.as_view()).eq("NameTooLong"), "a prefix past 155"
+    let fits: String = repeated('d', 155)
+    var edge: String = string_from(fits.as_view())
+    edge.push('/')
+    edge.push_str(component.as_view().take(100))
+    assert name_refusal(edge.as_view()).eq("ok"), "prefix 155 and name 100"
+    0
+
+[[test]]
+fn test_ustar_bytes_refuses_a_mode_past_the_permission_bits() -> i32
+    let past: [1]TarMember = [member("files/a", 4096, "")]
+    assert refusal(@past).eq("BadMode"), "07777 + 1"
+    let negative: [1]TarMember = [member("files/a", -1, "")]
+    assert refusal(@negative).eq("BadMode"), "a negative mode"
+    let top: [1]TarMember = [member("files/a", 4095, "")]
+    assert refusal(@top).eq("ok"), "07777"
+    0
+
+[[test]]
+fn test_ustar_bytes_refuses_a_duplicate_name() -> i32
+    let members: [3]TarMember = [
+        member("files/a", MODE_0644, ""),
+        member("files/b", MODE_0644, ""),
+        member("files/a", MODE_0755, "x"),
+    ]
+    assert refusal(@members).eq("DuplicateName"), "files/a twice"
+    0
+
+[[test]]
+fn test_ustar_check_refuses_a_size_past_the_field() -> i32
+    match ustar_check("files/big", MODE_0644, LARGEST_SIZE)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "8 GiB - 1 fits eleven octal digits"
+    match ustar_check("files/big", MODE_0644, LARGEST_SIZE + 1)
+        Ok(_) =>
+            assert false, "8 GiB does not"
+        Err(e) =>
+            assert error_name(e).eq("TooLarge"), "TooLarge"
+    0
+
+[[test]]
+fn test_ustar_error_message_names_the_member() -> i32
+    let members: [1]TarMember = [member("/abs", MODE_0644, "")]
+    match ustar_bytes(@members)
+        Ok(_) =>
+            assert false, "an absolute name is refused"
+        Err(e) =>
+            assert e.message().as_view().contains("/abs"), "the message names it"
+    0

@@ -1,0 +1,506 @@
+# package_cmd: `rz package <pkg> [--sign file:KEY --cert CERT] [-o DIR]`.
+#
+# Builds the release of what the package ships in Indium (src.ship_rule),
+# strips each /bin program as the image does, and writes
+# `<name>-<version>.rzpkg` (projects/indium/docs/PACKAGES.md section 2): a
+# ustar archive of the package's index, then each file under `files/` at its
+# install path. The index is harland's svc/src/pkg_index.ritz format 1, with
+# the build record src.package_record makes. With `--sign` it is signed with
+# that release key under CERT (svc/src/pkg_chain.ritz) and archived as
+# `index.signed`, what pkg_install reads; without, it is `index.toml`, for a
+# publisher to sign.
+#
+# Linux and Harland build and read their tree's facts differently; each
+# gives a PackageHost, and the rest is this module.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir_all, path_dirname, path_join, read_file, rename, write_file_bytes }
+import ritzlib.gvec { Vec, vec_from_span, vec_new }
+import ritzlib.option { Option }
+import ritzlib.path { current_dir, path_absolute }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.sort { sort_by }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlValue, TomlWriteError }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import lib.manifest { Manifest, manifest_load }
+import lib.manifest_plan { BinList }
+import lib.manifest_types { Bin, Profile, span_at }
+import svc.pkg_chain { ChainError, parse_key_file, sign_index }
+import svc.pkg_index {
+    BuildRecord, BuiltOn, FileMode, IndexError, PackageFile, PackageIndex, is_package_name,
+    parse_index,
+}
+import svc.pkg_install { FILES_DIR, INDEX_NAME }
+import svc.svc_trust { MAX_BINARY_BYTES }
+import src.args { Args }
+import src.elf_strip { StripError, elf_strip }
+import src.guest_build { Plan, PlanError, ProgramSources, Toolchain, plan_bins }
+import src.guest_packages { EXIT_USAGE }
+import src.object_kind { GUEST_TRIPLE }
+import src.package_record {
+    LocalBuilds, RecordError, SourceFile, SourceRoots, TreeFacts, UnitInputs, local_builds_parse,
+    package_sequence, package_version, tree_key, workspace_relative,
+}
+import src.ship_rule { ShipError, Shipped, shipped_bins }
+import src.ustar { TarMember, UstarError, ustar_bytes }
+import src.workspace { resolve_project }
+
+# What an unsigned package carries in place of INDEX_NAME.
+pub const UNSIGNED_INDEX_NAME: StrView = "index.toml"
+pub const PACKAGE_SUFFIX: StrView = ".rzpkg"
+pub const PROFILE: StrView = "release"   # what a package is built with
+const SIGNER_SCHEME: StrView = "file:"
+# The local build counter, beside the developer's release key.
+const COUNTER_NAME: StrView = "local-builds"
+const EXIT_FAILED: i32 = 1
+
+# Why no package was written.
+pub enum PackageError
+    Usage(StrView)                      # what is wrong with the command line
+    NoProject(String)                   # the name no project has
+    Manifest(String)                    # why its ritz.toml does not load
+    BadName(String)                     # a package name an index refuses
+    NoVersion(String)                   # the package with no ritz.toml version
+    Ship(ShipError)
+    NothingShips(String)                # the package that ships no file
+    Plan(PlanError)                     # why its imports do not plan
+    NotPlanned(String)                  # the shipped [[bin]] the plan has no program for
+    Build                               # the build failed, and said why
+    NotBuilt(String)                    # the shipped [[bin]] the build made no program for
+    Facts(String)                       # why the tree's facts could not be read
+    Outside(String)                     # a source no workspace root holds
+    Unreadable(String, Errno)           # the path, why
+    Strip(String, StripError)           # the program that does not strip
+    TooLarge(String, i64)               # the program and its size, past MAX_BINARY_BYTES
+    Record(RecordError)
+    Index(IndexError)                   # the index made is not one pkg_index takes
+    IndexText(TomlWriteError)
+    Key(ChainError)                     # the key file is not one
+    Sign(ChainError)                    # the cert, key or clock refused it
+    Archive(UstarError)
+    Unwritable(String, Errno)           # the path, why
+
+impl PackageError
+    # One line saying why.
+    pub fn describe(self: @PackageError) -> String
+        var out: String = string_new()
+        match *self
+            Usage(what) => format_into(@&out, "{what}")
+            NoProject(name) => format_into(@&out, "project '{name.as_view()}' not found")
+            Manifest(why) => format_into(@&out, "{why.as_view()}")
+            BadName(name) => format_into(@&out, "`{name.as_view()}` is not a package name")
+            NoVersion(name) =>
+                format_into(@&out, "{name.as_view()} has no version in its ritz.toml")
+            Ship(e) => format_into(@&out, "{e.describe().as_view()}")
+            NothingShips(name) => format_into(@&out, "{name.as_view()} ships nothing in Indium")
+            Plan(e) => format_into(@&out, "{e.message().as_view()}")
+            NotPlanned(bin) => format_into(@&out, "the plan has no program for {bin.as_view()}")
+            Build => format_into(@&out, "the build failed")
+            NotBuilt(bin) => format_into(@&out, "the build made no program for {bin.as_view()}")
+            Facts(why) => format_into(@&out, "{why.as_view()}")
+            Outside(path) => format_into(@&out, "{path.as_view()} is in no workspace")
+            Unreadable(path, e) => format_into(@&out, "{path.as_view()}: {e.message()}")
+            Strip(path, e) => format_into(@&out, "{path.as_view()}: {e.message()}")
+            TooLarge(path, n) =>
+                format_into(@&out, "{path.as_view()} is {n} bytes, past {MAX_BINARY_BYTES}")
+            Record(e) => format_into(@&out, "{e.describe().as_view()}")
+            Index(e) => format_into(@&out, "{e.describe().as_view()}")
+            IndexText(e) => format_into(@&out, "index: {e.describe().as_view()}")
+            Key(e) => format_into(@&out, "key: {e.describe().as_view()}")
+            Sign(e) => format_into(@&out, "{e.describe().as_view()}")
+            Archive(e) => format_into(@&out, "{e.message().as_view()}")
+            Unwritable(path, e) => format_into(@&out, "{path.as_view()}: {e.message()}")
+        out
+
+# The program file a build made of one [[bin]].
+pub struct Built
+    bin: String
+    program: String
+
+# How one system builds a package and reads its tree.
+pub trait PackageHost
+    # Build the release of the [[bin]]s `bins` names of the package
+    # `manifest` describes: the program each built. Err(Build) once the
+    # build has said why it failed.
+    fn build(self: @Self, manifest: @Manifest, bins: @BinList) -> Result<Vec<Built>, PackageError>
+    # The tools a build in `workspace` resolves imports with.
+    fn tools(self: @Self, workspace: StrView) -> Toolchain
+    # The facts of the tree whose package inputs are `inputs`.
+    fn facts(self: @Self, inputs: @Vec<SourceFile>) -> Result<TreeFacts, PackageError>
+    fn built_on(self: @Self) -> BuiltOn
+    # The time to sign at, in seconds since the epoch.
+    fn clock(self: @Self) -> u64
+
+# The release key a package's index is signed with, and its cert.
+pub struct Signing
+    key: StrView                        # the release key file
+    cert: StrView
+
+# What `rz package` is asked for: views of its arguments.
+pub struct PackageRequest
+    project: StrView
+    signing: Option<Signing>            # unsigned, as index.toml, when None
+    out_dir: Option<StrView>            # the package's build/release when None
+
+# The request `args` makes, or what is wrong with it.
+pub fn package_request(args: @Args) -> Result<PackageRequest, PackageError>
+    let project: StrView = match args.project
+        Some(p) => p
+        None => return Err(PackageError.Usage("rz package needs a project"))
+    let signing: Option<Signing> = match args.sign
+        Some(uri) =>
+            if not uri.starts_with(SIGNER_SCHEME) or uri.len == SIGNER_SCHEME.len
+                return Err(PackageError.Usage("--sign takes file:<release key>"))
+            match args.cert
+                Some(cert) => Some(Signing { key: uri.skip(SIGNER_SCHEME.len), cert: cert })
+                None => return Err(PackageError.Usage("--sign needs --cert"))
+        None =>
+            match args.cert
+                Some(_) => return Err(PackageError.Usage("--cert needs --sign"))
+                None => None
+    Ok(PackageRequest { project: project, signing: signing, out_dir: args.out_dir })
+
+# `rz package`: 0 once the package is written, with its path printed.
+pub fn cmd_package<H: PackageHost>(host: @H, args: @Args) -> i32
+    let req: PackageRequest = match package_request(args)
+        Ok(r) => r
+        Err(e) =>
+            eprint("Error: {e.describe().as_view()}\n")
+            eprint("usage: rz package PROJECT [--sign file:KEY --cert CERT] [-o DIR]\n")
+            return EXIT_USAGE
+    match make_package<H>(host, @req)
+        Ok(path) =>
+            print("Packaged {path.as_view()}\n")
+            0
+        Err(e) =>
+            eprint("Error: {e.describe().as_view()}\n")
+            EXIT_FAILED
+
+# One file of a package: where it installs, as what, and its bytes.
+pub struct PackedFile
+    path: String
+    mode: FileMode
+    data: Vec<u8>
+
+fn by_path(_: @&u8, a: @PackedFile, b: @PackedFile) -> Ordering
+    a.path.as_view().cmp(b.path.as_view())
+
+# The `.rzpkg` bytes: `index` as `index_name` first, then each of `files`
+# under FILES_DIR at its path, sorted by path. Members carry mtime 0, owner
+# 0 and the mode their file installs with, so the same inputs give the same
+# bytes.
+pub fn rzpkg_bytes(index_name: StrView, index: Vec<u8>,
+                   files: Vec<PackedFile>) -> Result<Vec<u8>, UstarError>
+    var sorted: Vec<PackedFile> = files
+    var context: u8 = 0
+    sort_by(@&sorted, @&context, by_path)
+    var members: Vec<TarMember> = vec_new<TarMember>()
+    let index_mode: i32 = FileMode.Data.bits()
+    members.push(TarMember { name: string_from(index_name), mode: index_mode, data: index })
+    for i in 0..sorted.len()
+        var name: String = string_from(FILES_DIR)
+        name.push_str(sorted[i].path.as_view())
+        let mode: i32 = sorted[i].mode.bits()
+        members.push(TarMember { name: name, mode: mode, data: sorted[i].data.take() })
+    ustar_bytes(span_from_vec<TarMember>(@members))
+
+# A shipped [[bin]] with what its build key is made of.
+struct ShippedUnit
+    shipped: Shipped
+    sources: Vec<SourceFile>            # its import closure and linker script
+    stanza: String                      # its [[bin]] as inline TOML
+
+# Build, record and write the package `req` asks for, a project of the
+# workspace in the working directory: the path written.
+pub fn make_package<H: PackageHost>(host: @H, req: @PackageRequest) -> Result<String, PackageError>
+    let id: String = match resolve_project(req.project)
+        Some(found) => found
+        None => return Err(PackageError.NoProject(string_from(req.project)))
+    let relative_dir: String = path_join("projects", id.as_view())
+    let dir: String = match path_absolute(relative_dir.as_view())
+        Ok(d) => d
+        Err(e) => return Err(PackageError.Unreadable(relative_dir, e))
+    let workspace: String = match current_dir()
+        Ok(w) => w
+        Err(e) => return Err(PackageError.Unreadable(string_from("."), e))
+    package_at<H>(host, dir.as_view(), workspace.as_view(), req)
+
+# Build, record and write the package whose ritz.toml is in `dir`, an
+# absolute path under `workspace`, as `req` asks: the path written.
+pub fn package_at<H: PackageHost>(host: @H, dir: StrView, workspace: StrView,
+                                  req: @PackageRequest) -> Result<String, PackageError>
+    let manifest: Manifest = match manifest_load(dir)
+        Ok(m) => m
+        Err(e) => return Err(PackageError.Manifest(e.message.clone()))
+    let name: StrView = manifest.package().name()
+    if not is_package_name(name)
+        return Err(PackageError.BadName(string_from(name)))
+    let base_version: StrView = match manifest.package().version()
+        Some(v) => v
+        None => return Err(PackageError.NoVersion(string_from(name)))
+    let shipped: Vec<Shipped> = match shipped_bins(@manifest)
+        Ok(s) => s
+        Err(e) => return Err(PackageError.Ship(e))
+    if shipped.len() == 0
+        return Err(PackageError.NothingShips(string_from(name)))
+    var list: String = string_new()
+    for i in 0..shipped.len()
+        if i > 0
+            list.push(',')
+        list.push_str(shipped[i].bin.as_view())
+    let bins: BinList = BinList.new(list.as_view())
+
+    let tools: Toolchain = host.tools(workspace)
+    let roots: SourceRoots = SourceRoots {
+        workspace: workspace, system: tools.system_workspace.as_view(),
+        ritz_path: tools.ritz_path.as_view(),
+    }
+    let units: Vec<ShippedUnit> = plan_units(@manifest, @tools, @bins, shipped, @roots)?
+    let built: Vec<Built> = host.build(@manifest, @bins)?
+
+    let inputs: Vec<SourceFile> = package_inputs(dir, @units, @roots)?
+    let facts: TreeFacts = host.facts(@inputs)?
+    let tree: [32]u8 = tree_key(@inputs)
+    let version: String = package_version(base_version, facts.commit.as_view(), facts.dirty, @tree)
+    let local: i64 = match req.signing
+        Some(signing) => next_local_build(signing.key, facts.count)?
+        None => 0
+    let sequence: i64 = match package_sequence(facts.count, local)
+        Ok(n) => n
+        Err(e) => return Err(PackageError.Record(e))
+
+    let contents: Contents = package_contents(@units, @built, facts.toolchain.as_view())?
+    let index: PackageIndex = PackageIndex {
+        name: string_from(name), version: version, sequence: sequence,
+        files: contents.listed,
+        build: Some(BuildRecord {
+            commit: facts.commit.clone(), dirty: facts.dirty, tree: tree,
+            toolchain: facts.toolchain.clone(), profile: string_from(PROFILE),
+            target: string_from(GUEST_TRIPLE), built_on: host.built_on(),
+        }),
+    }
+    let text: String = match index.text()
+        Ok(t) => t
+        Err(e) => return Err(PackageError.IndexText(e))
+    match parse_index(text.as_view().as_bytes())
+        Ok(_) => pass
+        Err(e) => return Err(PackageError.Index(e))
+
+    let out_dir: String = match req.out_dir
+        Some(d) => string_from(d)
+        None => path_join(dir, "build/release")
+    var file_name: String = string_new()
+    format_into(@&file_name, "{name}-{index.version.as_view()}{PACKAGE_SUFFIX}")
+    let out: String = path_join(out_dir.as_view(), file_name.as_view())
+    let bytes: Vec<u8> = package_bytes(req, text.as_view(), contents.files, host.clock())?
+    write_whole(out.as_view(), span_from_vec<u8>(@bytes))?
+    Ok(out)
+
+# What a package's tree key is made of: its ritz.toml in `dir` and each of
+# `units`' sources.
+fn package_inputs(dir: StrView, units: @Vec<ShippedUnit>,
+                  roots: @SourceRoots) -> Result<Vec<SourceFile>, PackageError>
+    var inputs: Vec<SourceFile> = vec_new<SourceFile>()
+    let toml: String = path_join(dir, "ritz.toml")
+    inputs.push(source_file(toml.as_view(), roots)?)
+    for i in 0..units.len()
+        for j in 0..units[i].sources.len()
+            let file: @SourceFile = @units[i].sources[j]
+            inputs.push(SourceFile { path: file.path.clone(), digest: file.digest })
+    Ok(inputs)
+
+# A package's files: what it archives, and the index's entry for each.
+struct Contents
+    files: Vec<PackedFile>
+    listed: Vec<PackageFile>            # sorted by path
+
+# The files `units` ship from the programs `built`, each with the unit key
+# it has under the toolchain whose source key is `toolchain`.
+fn package_contents(units: @Vec<ShippedUnit>, built: @Vec<Built>,
+                    toolchain: StrView) -> Result<Contents, PackageError>
+    var files: Vec<PackedFile> = vec_new<PackedFile>()
+    var listed: Vec<PackageFile> = vec_new<PackageFile>()
+    for i in 0..units.len()
+        let unit: @ShippedUnit = @units[i]
+        let program: StrView = program_of(built, unit.shipped.bin.as_view())?
+        let data: Vec<u8> = program_bytes(program, unit.shipped.stripped)?
+        let digest: [32]u8 = sha256_digest(span_from_vec<u8>(@data))
+        let inputs: UnitInputs = UnitInputs {
+            toolchain: toolchain, profile: PROFILE, target: GUEST_TRIPLE,
+            stanza: unit.stanza.as_view(), sources: @unit.sources,
+        }
+        let key: [32]u8 = inputs.key()
+        add_file(@&files, @&listed, unit.shipped.path.as_view(), @data, digest, key)
+        for j in 0..unit.shipped.aliases.len()
+            add_file(@&files, @&listed, unit.shipped.aliases[j].as_view(), @data, digest, key)
+    var context: u8 = 0
+    sort_by(@&listed, @&context, by_entry_path)
+    Ok(Contents { files: files, listed: listed })
+
+# The `.rzpkg` of the index `text` and `files`: the index signed as `req`
+# asks at `at`, or unsigned when it names no key.
+fn package_bytes(req: @PackageRequest, text: StrView, files: Vec<PackedFile>,
+                 at: u64) -> Result<Vec<u8>, PackageError>
+    let made: Result<Vec<u8>, UstarError> = match req.signing
+        Some(signing) => rzpkg_bytes(INDEX_NAME, signed_index(@signing, text, at)?, files)
+        None => rzpkg_bytes(UNSIGNED_INDEX_NAME, vec_from_span<u8>(text.as_bytes()), files)
+    match made
+        Ok(b) => Ok(b)
+        Err(e) => Err(PackageError.Archive(e))
+
+# Each of `shipped` with its import closure, as the build of `bins` plans it.
+fn plan_units(manifest: @Manifest, tools: @Toolchain, bins: @BinList, shipped: Vec<Shipped>,
+              roots: @SourceRoots) -> Result<Vec<ShippedUnit>, PackageError>
+    let release: Profile = manifest.package().build_profile(PROFILE)
+    let plan: Plan = match plan_bins(manifest, tools, @release, bins)
+        Ok(p) => p
+        Err(e) => return Err(PackageError.Plan(e))
+    var units: Vec<ShippedUnit> = vec_new<ShippedUnit>()
+    var pending: Vec<Shipped> = shipped
+    while pending.len() > 0
+        let one: Shipped = pending.remove(0)
+        let bin_name: StrView = one.bin.as_view()
+        let closure: @ProgramSources = closure_of(@plan, bin_name)?
+        var sources: Vec<SourceFile> = vec_new<SourceFile>()
+        for j in 0..closure.sources.len
+            sources.push(source_file(closure.sources[j].as_view(), roots)?)
+        match linker_script(manifest, bin_name)
+            Some(script) => sources.push(source_file(script.as_view(), roots)?)
+            None => pass
+        let stanza: String = bin_stanza(manifest.document(), bin_name)
+        units.push(ShippedUnit { shipped: one, sources: sources, stanza: stanza })
+    Ok(units)
+
+# The import closure `plan` has for bin `name`.
+fn closure_of(plan: @Plan, name: StrView) -> Result<@ProgramSources, PackageError>
+    for i in 0..plan.sources.len
+        if plan.sources[i].name.eq(name)
+            return Ok(@plan.sources[i])
+    Err(PackageError.NotPlanned(string_from(name)))
+
+# The program the build made of bin `name`.
+fn program_of(built: @Vec<Built>, name: StrView) -> Result<StrView, PackageError>
+    for i in 0..built.len()
+        if built[i].bin.eq(name)
+            return Ok(built[i].program.as_view())
+    Err(PackageError.NotBuilt(string_from(name)))
+
+# The absolute path of bin `name`'s linker script, when it declares one.
+fn linker_script(manifest: @Manifest, name: StrView) -> Option<String>
+    let bins: Span<Bin> = manifest.package().bins()
+    for i in 0..bins.len
+        let bin: @Bin = span_at<Bin>(@bins, i)
+        if bin.name().eq(name)
+            match bin.linker_script()
+                Some(script) => return Some(path_join(manifest.package().dir(), script))
+                None => return None
+    None
+
+# The [[bin]] table named `name`, written inline: its keys, flags and
+# linker table, as its build reads them.
+fn bin_stanza(doc: @TomlDocument, name: StrView) -> String
+    var out: String = string_new()
+    let entries: Option<@TomlValue> = doc.get("bin")
+    let bins: @TomlValue = match entries
+        Some(b) => b
+        None => return out
+    let items: [TomlValue] = bins.items()
+    for i in 0..items.len
+        let entry: @TomlValue = @items[i]
+        if entry.string_field("name").unwrap_or("").eq(name)
+            match entry.write_into(@&out)
+                Ok(_) => pass
+                Err(_) => unreachable("a parsed [[bin]] table writes")
+    out
+
+# The file at `path` as the workspace names it, with its digest.
+fn source_file(path: StrView, roots: @SourceRoots) -> Result<SourceFile, PackageError>
+    let relative: String = match workspace_relative(path, roots)
+        Some(r) => r
+        None => return Err(PackageError.Outside(string_from(path)))
+    let bytes: String = match read_file(path)
+        Ok(b) => b
+        Err(e) => return Err(PackageError.Unreadable(string_from(path), e))
+    Ok(SourceFile { path: relative, digest: sha256_digest(bytes.as_view().as_bytes()) })
+
+# The bytes of the program at `path` as it ships: stripped when `stripped`.
+fn program_bytes(path: StrView, stripped: bool) -> Result<Vec<u8>, PackageError>
+    let whole: String = match read_file(path)
+        Ok(b) => b
+        Err(e) => return Err(PackageError.Unreadable(string_from(path), e))
+    let data: Vec<u8> = if stripped
+        match elf_strip(whole.as_view().as_bytes())
+            Ok(s) => s
+            Err(e) => return Err(PackageError.Strip(string_from(path), e))
+    else
+        vec_from_span<u8>(whole.as_view().as_bytes())
+    if data.len() > MAX_BINARY_BYTES
+        return Err(PackageError.TooLarge(string_from(path), data.len()))
+    Ok(data)
+
+fn add_file(files: @&Vec<PackedFile>, listed: @&Vec<PackageFile>, path: StrView, data: @Vec<u8>,
+            digest: [32]u8, unit: [32]u8)
+    files.push(PackedFile { path: string_from(path), mode: FileMode.Exec, data: data.clone() })
+    listed.push(PackageFile {
+        path: string_from(path), digest: digest, mode: FileMode.Exec, unit: Some(unit),
+    })
+
+fn by_entry_path(_: @&u8, a: @PackageFile, b: @PackageFile) -> Ordering
+    a.path.as_view().cmp(b.path.as_view())
+
+# The next local build number of the `count`th commit, from the counter
+# beside the release key at `key`, which is moved on.
+fn next_local_build(key: StrView, count: i64) -> Result<i64, PackageError>
+    let counter: String = path_join(path_dirname(key), COUNTER_NAME)
+    let text: String = match read_file(counter.as_view())
+        Ok(t) => t
+        Err(e) =>
+            match e
+                NoEnt => string_new()
+                _ => return Err(PackageError.Unreadable(counter, e))
+    let held: LocalBuilds = match local_builds_parse(text.as_view())
+        Ok(b) => b
+        Err(e) => return Err(PackageError.Record(e))
+    let next: LocalBuilds = match held.after(count)
+        Ok(b) => b
+        Err(e) => return Err(PackageError.Record(e))
+    write_whole(counter.as_view(), next.text().as_view().as_bytes())?
+    Ok(next.n)
+
+# `index` signed with `signing`'s release key under its cert, at `at`. The
+# key file's text is wiped once read.
+fn signed_index(signing: @Signing, index: StrView, at: u64) -> Result<Vec<u8>, PackageError>
+    let cert_bytes: String = match read_file(signing.cert)
+        Ok(b) => b
+        Err(e) => return Err(PackageError.Unreadable(string_from(signing.cert), e))
+    var key_text: String = match read_file(signing.key)
+        Ok(t) => t
+        Err(e) => return Err(PackageError.Unreadable(string_from(signing.key), e))
+    let parsed: Result<Ed25519SecretKey, ChainError> = parse_key_file(key_text.as_view())
+    key_text.secure_clear()
+    let secret: Ed25519SecretKey = match parsed
+        Ok(k) => k
+        Err(e) => return Err(PackageError.Key(e))
+    match sign_index(cert_bytes.as_view().as_bytes(), @secret, index.as_bytes(), at)
+        Ok(envelope) => Ok(envelope)
+        Err(e) => Err(PackageError.Sign(e))
+
+# Write `data` to `path` whole: to a file beside it first, renamed over it,
+# so a reader never sees part of one.
+fn write_whole(path: StrView, data: [u8]) -> Result<(), PackageError>
+    match mkdir_all(path_dirname(path))
+        Ok(_) => pass
+        Err(e) => return Err(PackageError.Unwritable(string_from(path_dirname(path)), e))
+    var staging: String = string_from(path)
+    staging.push_str(".partial")
+    match write_file_bytes(staging.as_view(), data)
+        Ok(_) => pass
+        Err(e) => return Err(PackageError.Unwritable(staging, e))
+    match rename(staging.as_view(), path)
+        Ok(_) => Ok(())
+        Err(e) => Err(PackageError.Unwritable(string_from(path), e))

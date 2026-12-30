@@ -1,0 +1,501 @@
+# test_package_cmd.ritz - the `.rzpkg` `rz package` writes
+# (projects/indium/docs/PACKAGES.md section 2.1): its members and their
+# order, that the same inputs give the same bytes, and that harland's
+# install takes the package once it is unpacked.
+#
+# testdata/fixtures/pkgkeys holds harland svc's throwaway DEV chain
+# (projects/harland/svc/test/test_pkg_chain.ritz lists it): root.pub, the
+# release.cert it certifies and release.key, that cert's secret key.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    discard_tree, is_file, mkdir_all, path_dirname, path_join, read_file, write_file_bytes,
+}
+import ritzlib.gvec { Vec, vec_from_span, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import lib.manifest { Manifest }
+import lib.manifest_plan { BinList }
+import squeeze.tar { TarEntry, TarKind, TarReader }
+import svc.pkg_chain { parse_key_file, sign_index }
+import svc.pkg_index { BuildRecord, BuiltOn, FileMode, PackageFile, PackageIndex, parse_index }
+import svc.pkg_install { Downgrade, InstallError, PackageDir, SystemTree, install_package }
+import svc.svc_trust { Roots, roots_from }
+import src.args { Args, parse_args }
+import src.guest_build { Toolchain, harland_toolchain }
+import src.package_cmd {
+    Built, PackageError, PackageHost, PackageRequest, PackedFile, Signing, UNSIGNED_INDEX_NAME,
+    package_at, package_request, rzpkg_bytes,
+}
+import src.package_record { SourceFile, TreeFacts, tree_key }
+
+# Inside the fixture cert's validity window.
+const NOW: u64 = 1800000000
+const KEYS: StrView = "testdata/fixtures/pkgkeys"
+const COMMIT: StrView = "3ceb9cc744e1f0a2b3c4d5e6f708192a3b4c5d6e"
+
+fn packed(path: StrView, data: StrView) -> PackedFile
+    let bytes: Vec<u8> = vec_from_span<u8>(data.as_bytes())
+    PackedFile { path: string_from(path), mode: FileMode.Exec, data: bytes }
+
+fn two_files() -> Vec<PackedFile>
+    var files: Vec<PackedFile> = vec_new<PackedFile>()
+    files.push(packed("/bin/zeta", "zeta's bytes"))
+    files.push(packed("/bin/alpha", "alpha's bytes"))
+    files
+
+# The entries of the archive `bytes`, in order; fails the test when it does
+# not read.
+[[test_helper]]
+fn entries_of(bytes: [u8]) -> Vec<TarEntry>
+    var reader: TarReader = TarReader.new(bytes)
+    var out: Vec<TarEntry> = vec_new<TarEntry>()
+    loop
+        match reader.next()
+            Ok(found) =>
+                match found
+                    Some(entry) => out.push(entry)
+                    None => return out
+            Err(e) =>
+                eprint("tar: {e.describe().as_view()}\n")
+                assert false, "the archive reads"
+                return out
+
+# The `.rzpkg` of `index` as `index_name` and `files`; fails the test when
+# it does not pack.
+[[test_helper]]
+fn packed_package(index_name: StrView, index: [u8], files: Vec<PackedFile>) -> Vec<u8>
+    match rzpkg_bytes(index_name, vec_from_span<u8>(index), files)
+        Ok(b) => b
+        Err(e) =>
+            eprint("refused: {e.message().as_view()}\n")
+            assert false, "the package packs"
+            vec_new<u8>()
+
+[[test]]
+fn test_rzpkg_bytes_put_the_index_first_and_the_files_sorted_under_files() -> i32
+    let files: Vec<PackedFile> = two_files()
+    let index: StrView = "name = \"demo\"\n"
+    let bytes: Vec<u8> = packed_package(UNSIGNED_INDEX_NAME, index.as_bytes(), files)
+    let entries: Vec<TarEntry> = entries_of(span_from_vec<u8>(@bytes))
+    assert entries.len() == 3, "the index and two files, nothing else"
+    assert entries[0].path.eq("index.toml"), "the index first"
+    assert entries[0].mode == 420, "0644"
+    assert entries[1].path.eq("files/bin/alpha"), "then the files by path"
+    assert entries[2].path.eq("files/bin/zeta")
+    assert entries[1].mode == 493, "a program's 0755"
+    for i in 0..entries.len()
+        match entries[i].kind
+            File => pass
+            _ => assert false, "plain files only: no directory or link"
+        assert entries[i].uid == 0 and entries[i].gid == 0, "owned by 0"
+    let data: [u8] = entries[1].data
+    let want: [u8] = "alpha's bytes".as_bytes()
+    assert data.eq(@want), "the file's bytes"
+    0
+
+[[test]]
+fn test_rzpkg_bytes_are_the_same_for_the_same_inputs() -> i32
+    let files: Vec<PackedFile> = two_files()
+    var reversed: Vec<PackedFile> = vec_new<PackedFile>()
+    reversed.push(packed("/bin/alpha", "alpha's bytes"))
+    reversed.push(packed("/bin/zeta", "zeta's bytes"))
+    let index: [u8] = "x = 1\n".as_bytes()
+    let one: Vec<u8> = packed_package(UNSIGNED_INDEX_NAME, index, files)
+    let two: Vec<u8> = packed_package(UNSIGNED_INDEX_NAME, index, reversed)
+    let a: [u8] = span_from_vec<u8>(@one)
+    let b: [u8] = span_from_vec<u8>(@two)
+    assert a.eq(@b), "the same bytes, whatever order the files came in"
+    0
+
+# A system with nothing installed that remembers what is written into its
+# clone.
+struct FakeSystem
+    keys: String                # a directory whose dev/ holds the trusted root
+    staged: bool
+    written: Vec<String>        # each path written into the clone
+    data: Vec<String>           # and what it holds
+
+impl SystemTree for FakeSystem
+    fn roots(self: @&FakeSystem) -> Roots
+        let none: String = path_join(self.keys.as_view(), "release")
+        let dev: String = path_join(self.keys.as_view(), "dev")
+        roots_from(none.as_view(), dev.as_view())
+
+    fn read(self: @&FakeSystem, path: StrView, max: i64) -> Result<String, Errno>
+        Err(Errno.NoEnt)
+
+    fn holds(self: @&FakeSystem, path: StrView) -> Result<bool, Errno>
+        Ok(false)
+
+    fn stage(self: @&FakeSystem, name: StrView) -> Result<(), Errno>
+        self.staged = true
+        Ok(())
+
+    fn write(self: @&FakeSystem, path: StrView, data: [u8], mode: FileMode) -> Result<(), Errno>
+        self.written.push(string_from(path))
+        var text: String = string_new()
+        text.push_span(data)
+        self.data.push(text)
+        Ok(())
+
+    fn discard(self: @&FakeSystem) -> Result<(), Errno>
+        self.staged = false
+        Ok(())
+
+[[test_helper]]
+fn fixture(name: StrView) -> String
+    let path: String = path_join(KEYS, name)
+    match read_file(path.as_view())
+        Ok(bytes) => bytes
+        Err(_) =>
+            assert false, "the fixture reads"
+            string_new()
+
+[[test_helper]]
+fn put(path: StrView, data: [u8])
+    assert mkdir_all(path_dirname(path)).is_ok(), "its directory is made"
+    assert write_file_bytes(path, data).is_ok(), "it is written"
+
+# What pkg_install makes of the `.rzpkg` `bytes` unpacked, on `sys` with
+# the fixture root trusted.
+[[test_helper]]
+fn install_unpacked(sys: @&FakeSystem, bytes: @Vec<u8>) -> Result<PackageIndex, InstallError>
+    let dir: String = sandbox_path("rzpkg", "unpacked")
+    discard_tree(dir.as_view())
+    let entries: Vec<TarEntry> = entries_of(span_from_vec<u8>(bytes))
+    for i in 0..entries.len()
+        let target: String = path_join(dir.as_view(), entries[i].path.as_view())
+        put(target.as_view(), entries[i].data)
+    let keys: String = sandbox_path("rzpkg", "keys")
+    let root: String = path_join(keys.as_view(), "dev/root.pub")
+    put(root.as_view(), fixture("root.pub").as_view().as_bytes())
+    sys.keys = keys.clone()
+    let opened: Result<PackageDir, Errno> = PackageDir.open(dir.as_view())
+    let installed: Result<PackageIndex, InstallError> = match opened
+        Ok(package) => install_package<FakeSystem>(sys, @package, Downgrade.Refused, NOW)
+        Err(_) => Err(InstallError.Clone(Errno.NoEnt))
+    discard_tree(dir.as_view())
+    discard_tree(keys.as_view())
+    installed
+
+# `index`'s text signed with the fixture release key under its cert, at
+# NOW; fails the test when it does not sign.
+[[test_helper]]
+fn fixture_signed(index: @PackageIndex) -> Vec<u8>
+    let text: String = match index.text()
+        Ok(t) => t
+        Err(_) =>
+            assert false, "the index writes"
+            return vec_new<u8>()
+    let key: Ed25519SecretKey = match parse_key_file(fixture("release.key").as_view())
+        Ok(k) => k
+        Err(_) =>
+            assert false, "the fixture key reads"
+            return vec_new<u8>()
+    let cert: String = fixture("release.cert")
+    let index_text: [u8] = text.as_view().as_bytes()
+    match sign_index(cert.as_view().as_bytes(), @key, index_text, NOW)
+        Ok(signed) => signed
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "the fixture chain signs"
+            vec_new<u8>()
+
+[[test]]
+fn test_pkg_install_takes_an_unpacked_rzpkg() -> i32
+    let program: StrView = "\x7fELF a program"
+    let digest: [32]u8 = sha256_digest(program.as_bytes())
+    var files: Vec<PackageFile> = vec_new<PackageFile>()
+    files.push(PackageFile {
+        path: string_from("/bin/demo"), digest: digest, mode: FileMode.Exec, unit: Some(digest),
+    })
+    let index: PackageIndex = PackageIndex {
+        name: string_from("demo"), version: string_from("0.1.0+g3ceb9cc744e1"),
+        sequence: 1081081856,
+        files: files,
+        build: Some(BuildRecord {
+            commit: string_from(COMMIT), dirty: false, tree: digest,
+            toolchain: string_from("0123456789abcdef"), profile: string_from("release"),
+            target: string_from("x86_64-unknown-none"), built_on: BuiltOn.Linux,
+        }),
+    }
+    let signed: Vec<u8> = fixture_signed(@index)
+    var packed_files: Vec<PackedFile> = vec_new<PackedFile>()
+    packed_files.push(packed("/bin/demo", program))
+    let bytes: Vec<u8> = packed_package("index.signed", span_from_vec<u8>(@signed), packed_files)
+
+    var sys: FakeSystem = FakeSystem {
+        keys: string_new(), staged: false, written: vec_new<String>(), data: vec_new<String>(),
+    }
+    let installed: Result<PackageIndex, InstallError> = install_unpacked(@&sys, @bytes)
+    match installed
+        Ok(got) =>
+            assert got.name.eq("demo")
+            assert got.build.is_some(), "the build record is read back from the signed index"
+            assert sys.staged, "a clone is staged"
+            assert sys.written.len() == 2, "the program and the installed record"
+            assert sys.written[0].eq("/bin/demo")
+            assert sys.data[0].eq(program), "the bytes signed"
+            assert sys.written[1].eq("/etc/packages/installed.toml")
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "pkg_install takes the package"
+    0
+
+# Why `argv` asks for no package, described; empty when it asks for one.
+fn request_refusal(argv: [StrView]) -> String
+    let args: Args = parse_args(argv)
+    match package_request(@args)
+        Ok(_) => string_new()
+        Err(e) => e.describe()
+
+[[test]]
+fn test_package_request_takes_the_key_file_and_its_cert_together() -> i32
+    let signed: [7]StrView = [
+        "rz", "package", "steven", "--sign", "file:k/release.key", "--cert", "cert.pem",
+    ]
+    let args: Args = parse_args(@signed)
+    match package_request(@args)
+        Ok(req) =>
+            assert req.project.eq("steven")
+            match req.signing
+                Some(signing) =>
+                    assert signing.key.eq("k/release.key"), "the key file, without its scheme"
+                    assert signing.cert.eq("cert.pem")
+                None => assert false, "the request signs"
+        Err(_) => assert false, "a signed request"
+    let bare: [2]StrView = ["rz", "package"]
+    assert request_refusal(@bare).eq("rz package needs a project")
+    let no_cert: [5]StrView = ["rz", "package", "steven", "--sign", "file:k"]
+    assert request_refusal(@no_cert).eq("--sign needs --cert")
+    let no_key: [5]StrView = ["rz", "package", "steven", "--cert", "cert.pem"]
+    assert request_refusal(@no_key).eq("--cert needs --sign")
+    let scheme: [7]StrView = ["rz", "package", "steven", "--sign", "k", "--cert", "cert.pem"]
+    assert request_refusal(@scheme).eq("--sign takes file:<release key>")
+    let empty: [7]StrView = ["rz", "package", "steven", "--sign", "file:", "--cert", "cert.pem"]
+    assert request_refusal(@empty).eq("--sign takes file:<release key>")
+    0
+
+const DEMO_TOML_LINES: [12]StrView = [
+    "[package]", "name = \"demo\"", "version = \"0.1.0\"", "sources = [\"src\"]", "",
+    "[[bin]]", "name = \"demo\"", "entry = \"main::main\"", "target_os = \"harland\"", "",
+    "[bin.demo.indium]", "install = \"/test/demo\"",
+]
+const DEMO_MAIN: StrView = "# demo\n"
+const DEMO_PROGRAM: StrView = "\x7fELF the demo"
+const TOOLCHAIN_KEY: StrView = "0123456789abcdef"
+const COMMIT_COUNT: i64 = 7
+
+# A build that makes `program` for the [[bin]] `bin`, or fails when `fails`,
+# in a tree whose facts are COMMIT's, its COMMIT_COUNTth commit.
+struct FakeHost
+    program: String
+    bin: StrView
+    fails: bool
+
+impl PackageHost for FakeHost
+    fn build(self: @FakeHost, manifest: @Manifest,
+             bins: @BinList) -> Result<Vec<Built>, PackageError>
+        if self.fails
+            return Err(PackageError.Build)
+        var built: Vec<Built> = vec_new<Built>()
+        built.push(Built { bin: string_from(self.bin), program: self.program.clone() })
+        Ok(built)
+
+    fn tools(self: @FakeHost, workspace: StrView) -> Toolchain
+        var tools: Toolchain = harland_toolchain()
+        tools.system_workspace = string_from(workspace)
+        tools
+
+    fn facts(self: @FakeHost, inputs: @Vec<SourceFile>) -> Result<TreeFacts, PackageError>
+        Ok(TreeFacts {
+            commit: string_from(COMMIT), dirty: false, count: COMMIT_COUNT,
+            toolchain: string_from(TOOLCHAIN_KEY),
+        })
+
+    fn built_on(self: @FakeHost) -> BuiltOn
+        BuiltOn.Linux
+
+    fn clock(self: @FakeHost) -> u64
+        NOW
+
+# The demo package's ritz.toml: one [[bin]], installed in /test.
+fn demo_toml() -> String
+    var out: String = string_new()
+    for line in DEMO_TOML_LINES
+        out.push_str(line)
+        out.push('\n')
+    out
+
+# A workspace under the sandbox holding projects/demo, and the program its
+# build makes; the workspace's path.
+fn demo_workspace(name: StrView) -> String
+    let root: String = sandbox_path("rzpkg", name)
+    discard_tree(root.as_view())
+    let dir: String = path_join(root.as_view(), "projects/demo")
+    let toml: String = path_join(dir.as_view(), "ritz.toml")
+    put(toml.as_view(), demo_toml().as_view().as_bytes())
+    let main: String = path_join(dir.as_view(), "src/main.ritz")
+    put(main.as_view(), DEMO_MAIN.as_bytes())
+    let program: String = path_join(root.as_view(), "demo.elf")
+    put(program.as_view(), DEMO_PROGRAM.as_bytes())
+    root
+
+fn demo_host(root: StrView, bin: StrView, fails: bool) -> FakeHost
+    FakeHost {
+        program: path_join(root, "demo.elf"), bin: bin, fails: fails,
+    }
+
+# What package_at makes of projects/demo in `root` with `host`, written to
+# `root`/out, unsigned.
+fn package_demo(root: StrView, host: @FakeHost) -> Result<String, PackageError>
+    let dir: String = path_join(root, "projects/demo")
+    let out: String = path_join(root, "out")
+    let req: PackageRequest = PackageRequest {
+        project: "demo", signing: None, out_dir: Some(out.as_view()),
+    }
+    package_at<FakeHost>(host, dir.as_view(), root, @req)
+
+# The bytes of the package package_at makes of projects/demo in `root`,
+# signed with the fixture key copied to `root`/keys; fails the test when it
+# makes none.
+[[test_helper]]
+fn signed_demo(root: StrView, host: @FakeHost) -> Vec<u8>
+    let dir: String = path_join(root, "projects/demo")
+    let out: String = path_join(root, "out")
+    let key: String = path_join(root, "keys/release.key")
+    let cert: String = path_join(root, "keys/release.cert")
+    put(key.as_view(), fixture("release.key").as_view().as_bytes())
+    put(cert.as_view(), fixture("release.cert").as_view().as_bytes())
+    let req: PackageRequest = PackageRequest {
+        project: "demo", signing: Some(Signing { key: key.as_view(), cert: cert.as_view() }),
+        out_dir: Some(out.as_view()),
+    }
+    match package_at<FakeHost>(host, dir.as_view(), root, @req)
+        Ok(path) =>
+            let bytes: String = read_file(path.as_view()).unwrap_or(string_new())
+            vec_from_span<u8>(bytes.as_view().as_bytes())
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "the signed package is made"
+            vec_new<u8>()
+
+fn source(path: StrView, text: StrView) -> SourceFile
+    SourceFile { path: string_from(path), digest: sha256_digest(text.as_bytes()) }
+
+[[test]]
+fn test_package_at_writes_the_shipped_program_and_its_build_record() -> i32
+    let root: String = demo_workspace("package_at")
+    let host: FakeHost = demo_host(root.as_view(), "demo", false)
+    let made: Result<String, PackageError> = package_demo(root.as_view(), @host)
+    var bytes: String = string_new()
+    match made
+        Ok(path) =>
+            assert path.as_view().ends_with("/out/demo-0.1.0+g3ceb9cc744e1.rzpkg")
+            bytes = read_file(path.as_view()).unwrap_or(string_new())
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "the package is made"
+    discard_tree(root.as_view())
+
+    let entries: Vec<TarEntry> = entries_of(bytes.as_view().as_bytes())
+    assert entries.len() == 2, "the index and the one program"
+    assert entries[0].path.eq("index.toml"), "unsigned without --sign"
+    assert entries[1].path.eq("files/test/demo"), "at its [bin.demo.indium] install path"
+    let program: [u8] = DEMO_PROGRAM.as_bytes()
+    assert entries[1].data.eq(@program), "a /test program ships unstripped"
+    match parse_index(entries[0].data)
+        Ok(index) =>
+            assert index.name.eq("demo")
+            assert index.version.eq("0.1.0+g3ceb9cc744e1"), "the version and the commit"
+            assert index.sequence == 458752, "the 7th commit, no local build: 7 << 16"
+            assert index.files.len() == 1
+            assert index.files[0].path.eq("/test/demo")
+            let shipped: [32]u8 = sha256_digest(program)
+            let digest: String = hex_encode(@index.files[0].digest)
+            assert digest.eq(hex_encode(@shipped).as_view()), "the bytes shipped"
+            assert index.files[0].unit.is_some(), "each file has its unit key"
+            match index.build
+                Some(build) =>
+                    var inputs: Vec<SourceFile> = vec_new<SourceFile>()
+                    let toml: String = demo_toml()
+                    inputs.push(source("projects/demo/ritz.toml", toml.as_view()))
+                    inputs.push(source("projects/demo/src/main.ritz", DEMO_MAIN))
+                    let want: [32]u8 = tree_key(@inputs)
+                    let tree: String = hex_encode(@build.tree)
+                    assert tree.eq(hex_encode(@want).as_view()), "its ritz.toml and source"
+                    assert build.commit.eq(COMMIT)
+                    assert not build.dirty
+                    assert build.toolchain.eq(TOOLCHAIN_KEY)
+                    assert build.profile.eq("release")
+                    assert build.target.eq("x86_64-unknown-none")
+                    match build.built_on
+                        Linux => pass
+                        Harland => assert false, "the host's system"
+                None => assert false, "a format 1 index has its build record"
+        Err(e) =>
+            eprint("index: {e.describe().as_view()}\n")
+            assert false, "the index reads back"
+    0
+
+# Why package_at makes no package of projects/demo with `host`, described,
+# and whether it wrote one anyway.
+fn refusal_of(root: StrView, host: @FakeHost) -> String
+    let made: Result<String, PackageError> = package_demo(root, host)
+    let out: String = path_join(root, "out/demo-0.1.0+g3ceb9cc744e1.rzpkg")
+    var why: String = match made
+        Ok(_) => string_from("made")
+        Err(e) => e.describe()
+    if is_file(out.as_view())
+        why.push_str(", and written")
+    why
+
+[[test]]
+fn test_package_at_writes_nothing_when_the_build_fails_or_skips_a_bin() -> i32
+    let root: String = demo_workspace("package_at_fails")
+    let failing: FakeHost = demo_host(root.as_view(), "demo", true)
+    let failed: String = refusal_of(root.as_view(), @failing)
+    let skipping: FakeHost = demo_host(root.as_view(), "other", false)
+    let skipped: String = refusal_of(root.as_view(), @skipping)
+    discard_tree(root.as_view())
+    assert failed.eq("the build failed")
+    assert skipped.eq("the build made no program for demo")
+    0
+
+[[test]]
+fn test_pkg_install_takes_the_signed_package_package_at_makes() -> i32
+    let root: String = demo_workspace("package_at_signed")
+    let host: FakeHost = demo_host(root.as_view(), "demo", false)
+    let first: Vec<u8> = signed_demo(root.as_view(), @host)
+    let second: Vec<u8> = signed_demo(root.as_view(), @host)
+    let counter: String = path_join(root.as_view(), "keys/local-builds")
+    let counted: String = read_file(counter.as_view()).unwrap_or(string_new())
+    discard_tree(root.as_view())
+
+    let entries: Vec<TarEntry> = entries_of(span_from_vec<u8>(@second))
+    assert entries.len() == 2
+    assert entries[0].path.eq("index.signed"), "what pkg_install reads"
+    assert counted.eq("7 2\n"), "two local builds of the 7th commit"
+    var sys: FakeSystem = FakeSystem {
+        keys: string_new(), staged: false, written: vec_new<String>(), data: vec_new<String>(),
+    }
+    match install_unpacked(@&sys, @second)
+        Ok(got) =>
+            assert got.name.eq("demo")
+            assert got.sequence == 458754, "the 7th commit's second local build: 7 << 16 | 2"
+            assert sys.written.len() == 2, "the program and the installed record"
+            assert sys.written[0].eq("/test/demo")
+            assert sys.data[0].eq(DEMO_PROGRAM), "the program built"
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "pkg_install takes what rz package writes"
+    assert first.len() > 0, "the first build was packaged too"
+    0

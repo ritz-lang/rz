@@ -189,7 +189,9 @@ def test_stage_records_the_commit_and_a_clean_tree(src_layer, repo, tmp_path):
     _stage(src_layer, repo, out)
     head = _git(repo, "rev-parse", "HEAD").strip()
     text = (_shipped(out) / "SOURCE_COMMIT").read_text()
-    assert text == f"commit {head}\ndirty no\n"
+    toolchain = src_layer._builder_src_key().toolchain_key(repo, head)
+    assert len(toolchain) == 16
+    assert text == f"commit {head}\ndirty no\ncount 1\ntoolchain {toolchain}\n"
 
 
 def test_stage_records_a_dirty_tree_with_its_work_tree_bytes(src_layer, repo, tmp_path):
@@ -197,7 +199,7 @@ def test_stage_records_a_dirty_tree_with_its_work_tree_bytes(src_layer, repo, tm
     out = tmp_path / "out"
     _stage(src_layer, repo, out)
     tree = _shipped(out)
-    assert (tree / "SOURCE_COMMIT").read_text().endswith("dirty yes\n")
+    assert "\ndirty yes\n" in (tree / "SOURCE_COMMIT").read_text()
     assert (tree / "projects/beta/src/main.ritz").read_text() == "# edited\n"
 
 

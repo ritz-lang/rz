@@ -309,6 +309,7 @@ You do not run this binary by hand: `./rz` runs it.
 ./rz test <project>
 ./rz run <project> -- args
 ./rz clean <project>
+./rz package <project> [--sign file:KEY --cert CERT] [-o DIR]
 ```
 
 `--help` reports:
@@ -319,25 +320,54 @@ rz - Unified workspace CLI for the Ritz ecosystem
 Usage:
     rz build [PROJECT]          Build a project (or all with --all)
     rz test [PROJECT]           Test a project (or all with --all)
+    rz test PROJECT PATTERN...  Run only the test files PATTERN names
     rz run PROJECT [-- ARGS]    Build and run a project
     rz new NAME [--lib]         Scaffold a new project (alias: create)
     rz list                     List all projects in workspace
     rz clean [PROJECT]          Remove build artifacts (or all with --all)
+    rz package PROJECT          Write PROJECT's Indium package, a .rzpkg
 
 Options:
     --all                       Apply to all projects
     --lib                       new: scaffold a library, not a binary
+    -k EXPR                     test: run only the tests EXPR names
+    --only LIST                 test --all: only the packages LIST names (a,b)
     --release                   Build with release profile
     --no-cache                  build: rebuild every target
     --target-os OS              build: only the [[bin]]s for OS (linux, harland)
     --bin LIST                  build: only the [[bin]]s LIST names (a,b)
     --image-root DIR            build: as the guest does, with DIR's tools
+    --sign file:KEY --cert CERT package: sign it with that release key
+    -o DIR                      package: write it into DIR
     --help, -h                  Show this help message
     --version, -V               Show version information
 
 cache, pack, install and uninstall are not in rz yet: ./rz runs
 them on rz0, the Python bootstrap of rz.
 ```
+
+## Packages
+
+`rz package <project>` writes the project's Indium package,
+`<name>-<version>.rzpkg`, into its `build/release` (or `-o DIR`): the
+format, the index's build record and the version and sequence rules are
+[`projects/indium/docs/PACKAGES.md`](../indium/docs/PACKAGES.md) sections 2
+and 3. It builds the release of the `[[bin]]`s the package ships in Indium
+(`src/ship_rule.ritz`, DISTRIBUTION.md section 5), strips each `/bin`
+program as the image does (`src/elf_strip.ritz`, byte for byte
+`indium/tools/elf_strip.py`), and archives harland svc's format 1 index
+(`svc/src/pkg_index.ritz`) with the files under `files/` (`src/ustar.ritz`).
+The same tree packs to the same bytes.
+
+- On Linux the tree's facts come from git and
+  `projects/ritz/tools/builder_src_key.py --toolchain`; on Indium from the
+  image's `/src/rz/SOURCE_COMMIT` and `MANIFEST.sha256`
+  (`indium/tools/src_layer.py`), a source edited since being a dirty build.
+- `--sign file:KEY --cert CERT` signs the index with that release key, in
+  Ritz (`svc/src/pkg_chain.ritz`), as `index.signed`, what `pkg_install`
+  installs. A signed build is a local one: its sequence's low 16 bits come
+  from `local-builds`, a counter beside the key. Without `--sign` the
+  index is `index.toml`, for a publisher to sign.
 
 ## Remaining limitation: build and test still reach Python
 
@@ -445,6 +475,9 @@ no-fallback and no-Python-for-`rz` commands.
 
 - `ritzlib` (`../ritz/ritzlib`), including `ritzlib.sha256` for provenance
 - `cryptosec` (`../cryptosec`), for the cache key's SHA-256
+- `svc` (`../harland/svc`), for `rz package`'s index, its signature and, in
+  the tests, the install that takes it; `squeeze` (`../squeeze`), whose tar
+  reader the tests read packages back with
 - `python3` while the `ritz0` compiler is selected, and for `test`
   (it drives `projects/ritz/build.py` for package and harness builds).
   `rz0` is needed only by the routes that still use it (cache, pack, install,
@@ -456,7 +489,7 @@ no-fallback and no-Python-for-`rz` commands.
 and its tests pass. `build` compiles and links in Ritz; `test` runs natively
 but its package and harness compile/link go through the Python build system
 (the R7 seam); `run` builds on the native pipeline and execs the program.
-`./rz` runs it for build, test, run, new, list, clean, help and version
+`./rz` runs it for build, test, run, new, list, clean, package, help and version
 (AGAST #5109); the Harland target builds and runs packages on the guest
 (AGAST #5110).
 

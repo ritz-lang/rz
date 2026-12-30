@@ -1,0 +1,196 @@
+# ship_rule: the [[bin]]s a package ships in Indium, and their install paths
+# (projects/indium/docs/DISTRIBUTION.md section 5, the rule
+# projects/indium/tools/indium_build.py's plan_package plans an image by).
+#
+# A `[[bin]]` with `target_os = "harland"` ships at `/bin/<name>`, its name
+# without a trailing `.harland`. The package's `[indium] dir` changes the
+# directory; a bin's `[bin.NAME.indium]` table may give an `install` path,
+# `aliases` beside it, or `ship = false` with a `reason`.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlValue }
+import lib.manifest { Manifest }
+
+const TARGET_OS: StrView = "harland"
+const NAME_SUFFIX: StrView = ".harland"
+const BIN_DIR: StrView = "/bin"
+const TEST_DIR: StrView = "/test"
+
+# One shipped [[bin]].
+pub struct Shipped
+    bin: String                 # the [[bin]]'s name
+    path: String                # where it is installed
+    aliases: Vec<String>        # more paths for the same bytes, in its directory
+    stripped: bool              # it ships without what no segment loads: a /bin program
+
+# Why a package's bins do not ship. Each names the [[bin]].
+pub enum ShipError
+    NoReason(String)                    # `ship = false` with no reason
+    NotImageFile(String, String)        # the path that is not a file in /bin or /test
+    Taken(String, String, String)       # the path, and the bin that has it already
+    WrongType(String, StrView)          # the key whose value has the wrong type
+
+impl ShipError
+    # One line saying why.
+    pub fn describe(self: @ShipError) -> String
+        var out: String = string_new()
+        match *self
+            NoReason(bin) => format_into(@&out, "{bin.as_view()}: ship = false needs a reason")
+            NotImageFile(bin, path) =>
+                let file: StrView = path.as_view()
+                format_into(@&out, "{bin.as_view()}: `{file}` is not a file in /bin or /test")
+            Taken(bin, path, owner) =>
+                let file: StrView = path.as_view()
+                let other: StrView = owner.as_view()
+                format_into(@&out, "{bin.as_view()}: `{file}` is {other}'s install path too")
+            WrongType(bin, key) => format_into(@&out, "{bin.as_view()}: `{key}` has the wrong type")
+        out
+
+# The bins `manifest` ships, in manifest order; empty when it ships none.
+pub fn shipped_bins(manifest: @Manifest) -> Result<Vec<Shipped>, ShipError>
+    let doc: @TomlDocument = manifest.document()
+    let default_dir: StrView = package_dir(doc)
+    var out: Vec<Shipped> = vec_new<Shipped>()
+    let entries: Option<@TomlValue> = doc.get("bin")
+    let bins: @TomlValue = match entries
+        Some(b) => b
+        None => return Ok(out)
+    let items: [TomlValue] = bins.items()
+    for i in 0..items.len
+        let entry: @TomlValue = @items[i]
+        let name: StrView = entry.string_field("name").unwrap_or("")
+        let os: StrView = entry.string_field("target_os").unwrap_or("")
+        if not os.eq(TARGET_OS)
+            continue
+        match ship_one(entry, name, default_dir)?
+            Some(one) =>
+                check_unique(@out, @one)?
+                out.push(one)
+            None => pass
+    Ok(out)
+
+# The package's `[indium] dir`, BIN_DIR when it gives none.
+fn package_dir(doc: @TomlDocument) -> StrView
+    match doc.get("indium")
+        Some(table) => table.string_field("dir").unwrap_or(BIN_DIR)
+        None => BIN_DIR
+
+# Bin `name` as it ships, or None when its rule says it does not.
+fn ship_one(entry: @TomlValue, name: StrView,
+            default_dir: StrView) -> Result<Option<Shipped>, ShipError>
+    let rule: Option<@TomlValue> = bin_rule(entry, name)
+    let table: @TomlValue = match rule
+        Some(t) => t
+        None =>
+            let path: String = default_path(default_dir, name)
+            return Ok(Some(shipped_at(name, path, vec_new<String>())?))
+    let ships: bool = flag_of(table, name, "ship")?
+    if not ships
+        let reason: StrView = table.string_field("reason").unwrap_or("").trim()
+        if reason.is_empty()
+            return Err(ShipError.NoReason(string_from(name)))
+        return Ok(None)
+    let path: String = match table.get_field("install")
+        Some(value) =>
+            let given: Option<StrView> = value.get_string()
+            match given
+                Some(p) => string_from(p)
+                None => return Err(ShipError.WrongType(string_from(name), "install"))
+        None => default_path(default_dir, name)
+    var aliases: Vec<String> = vec_new<String>()
+    match table.get_field("aliases")
+        Some(list) =>
+            let dir: StrView = parent_of(path.as_view())
+            let names: [TomlValue] = list.items()
+            for i in 0..names.len
+                let named: Option<StrView> = names[i].get_string()
+                match named
+                    Some(a) =>
+                        var full: String = string_new()
+                        format_into(@&full, "{dir}/{a}")
+                        aliases.push(full)
+                    None => return Err(ShipError.WrongType(string_from(name), "aliases"))
+        None => pass
+    Ok(Some(shipped_at(name, path, aliases)?))
+
+# The `ship` flag of a rule: true when it says nothing.
+fn flag_of(table: @TomlValue, name: StrView, key: StrView) -> Result<bool, ShipError>
+    match table.get_field(key)
+        Some(value) =>
+            let flag: Option<bool> = value.get_bool()
+            match flag
+                Some(b) => Ok(b)
+                None => Err(ShipError.WrongType(string_from(name), key))
+        None => Ok(true)
+
+# A bin's `[bin.NAME.indium]` table: TOML puts it under the [[bin]] element
+# as key NAME.
+fn bin_rule(entry: @TomlValue, name: StrView) -> Option<@TomlValue>
+    match entry.get_field(name)
+        Some(own) => own.get_field("indium")
+        None => None
+
+fn default_path(dir: StrView, name: StrView) -> String
+    var base: StrView = name
+    if name.ends_with(NAME_SUFFIX)
+        base = name.take(name.len - NAME_SUFFIX.len)
+    var out: String = string_new()
+    format_into(@&out, "{dir}/{base}")
+    out
+
+# Bin `name` at `path`, once each of its paths is a file in /bin or /test.
+fn shipped_at(name: StrView, path: String, aliases: Vec<String>) -> Result<Shipped, ShipError>
+    check_image_file(name, path.as_view())?
+    for i in 0..aliases.len()
+        check_image_file(name, aliases[i].as_view())?
+    let stripped: bool = parent_of(path.as_view()).eq(BIN_DIR)
+    Ok(Shipped { bin: string_from(name), path: path, aliases: aliases, stripped: stripped })
+
+fn check_image_file(name: StrView, path: StrView) -> Result<(), ShipError>
+    let dir: StrView = parent_of(path)
+    let file: StrView = path.skip(dir.len + 1)
+    let in_image: bool = dir.eq(BIN_DIR) or dir.eq(TEST_DIR)
+    if not in_image or file.is_empty() or file.eq(".") or file.eq("..")
+        return Err(ShipError.NotImageFile(string_from(name), string_from(path)))
+    Ok(())
+
+# Everything before the last `/` of `path`; empty when it has none.
+fn parent_of(path: StrView) -> StrView
+    var end: i64 = path.len
+    while end > 0
+        end -= 1
+        if path.get(end) == '/'
+            return path.take(end)
+    ""
+
+# Ok when each path of `one` is its own once and no bin in `shipped` has it.
+fn check_unique(shipped: @Vec<Shipped>, one: @Shipped) -> Result<(), ShipError>
+    for j in 0..one.aliases.len()
+        let alias: StrView = one.aliases[j].as_view()
+        var repeated: bool = one.path.eq(alias)
+        for k in 0..j
+            if one.aliases[k].eq(alias)
+                repeated = true
+        if repeated
+            return Err(ShipError.Taken(one.bin.clone(), string_from(alias), one.bin.clone()))
+    for i in 0..shipped.len()
+        let other: @Shipped = @shipped[i]
+        if holds_path(other, one.path.as_view())
+            return Err(ShipError.Taken(one.bin.clone(), one.path.clone(), other.bin.clone()))
+        for j in 0..one.aliases.len()
+            if holds_path(other, one.aliases[j].as_view())
+                let path: String = one.aliases[j].clone()
+                return Err(ShipError.Taken(one.bin.clone(), path, other.bin.clone()))
+    Ok(())
+
+fn holds_path(bin: @Shipped, path: StrView) -> bool
+    if bin.path.eq(path)
+        return true
+    for i in 0..bin.aliases.len()
+        if bin.aliases[i].eq(path)
+            return true
+    false

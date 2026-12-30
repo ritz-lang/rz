@@ -1,0 +1,277 @@
+# package_record: what `rz package` records of a build in a package's index
+# (projects/indium/docs/PACKAGES.md sections 2.2 and 2.3): the version, the
+# sequence, the tree key of the package's input closure and each file's unit
+# key.
+#
+# A unit key is DISTRIBUTION.md section 4.4's level-2 key with the
+# toolchain's source key in place of its binaries' hashes and every path
+# workspace-relative, so a Linux cross-build and an Indium build of one tree
+# give one key. Pure: test/test_package_record.ritz runs it.
+
+import ritzlib.cmp { Ordering }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.option { Option }
+import ritzlib.path { path_below, path_resolve }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.sort { sort_by }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import svc.pkg_index { is_lower_hex }
+
+const COMMIT_DIGITS: i64 = 12
+const TREE_DIGITS: i64 = 8
+const LOCAL_BITS: i64 = 16
+pub const MAX_LOCAL_BUILD: i64 = 65535
+# The largest commit count whose sequence fits an i64 beside its n.
+const MAX_COUNT: i64 = 140737488355327
+const UNIT_TAG: StrView = "rzpkg-unit-v1"
+# Where ritzlib's tree sits in the workspace; a guest reads it from its
+# image's RITZ_PATH.
+pub const RITZ_DIR: StrView = "projects/ritz"
+const COMMIT_HEX_LEN: i64 = 40
+const TOOLCHAIN_HEX_LEN: i64 = 16
+const SHA256_HEX_LEN: i64 = 64
+const SHA256SUM_GAP: StrView = "  "    # between a sha256sum line's digest and path
+
+# An image's source tree (projects/indium/tools/src_layer.py): the commit
+# it was staged from, and the SHA-256 of each file staged.
+pub const STAMP_NAME: StrView = "SOURCE_COMMIT"
+pub const MANIFEST_NAME: StrView = "MANIFEST.sha256"
+
+# Why a record could not be made.
+pub enum RecordError
+    BadCount(i64)               # a commit count no sequence holds
+    BadLocal(i64)               # a local build number past MAX_LOCAL_BUILD
+    BadCounter(String)          # the local build counter's text
+    NoStamp(StrView)            # the key SOURCE_COMMIT has no line for
+    BadStamp(StrView)           # the key whose SOURCE_COMMIT value is not one
+
+impl RecordError
+    # One line saying why.
+    pub fn describe(self: @RecordError) -> String
+        var out: String = string_new()
+        match *self
+            BadCount(n) => format_into(@&out, "commit count {n} is not one")
+            BadLocal(n) => format_into(@&out, "local build {n} is past {MAX_LOCAL_BUILD}")
+            BadCounter(text) =>
+                format_into(@&out, "local build counter `{text.as_view()}` is not one")
+            NoStamp(key) => format_into(@&out, "{STAMP_NAME} has no `{key}`")
+            BadStamp(key) => format_into(@&out, "{STAMP_NAME}'s `{key}` is not one")
+        out
+
+# One input of a build: its workspace-relative path and its bytes' SHA-256.
+pub struct SourceFile
+    path: String
+    digest: [32]u8
+
+# Where a build's sources are: the workspace it runs in, the workspace its
+# undeclared packages come from, and the directory that holds ritzlib/. On
+# Linux all three are the checkout; on Indium the last two are the image's.
+pub struct SourceRoots
+    workspace: StrView
+    system: StrView
+    ritz_path: StrView
+
+# `path` as the workspace names it, whichever root holds it; None when none
+# does. It is normalised first.
+pub fn workspace_relative(path: StrView, roots: @SourceRoots) -> Option<String>
+    let normal: String = match path_resolve("/", path)
+        Ok(p) => p
+        Err(_) => return None
+    let full: StrView = normal.as_view()
+    for root in [roots.workspace, roots.system]
+        match path_below(root, full)
+            Some(rest) => return Some(string_from(rest))
+            None => pass
+    match path_below(roots.ritz_path, full)
+        Some(rest) =>
+            var out: String = string_new()
+            format_into(@&out, "{RITZ_DIR}/{rest}")
+            Some(out)
+        None => None
+
+# `base`, the ritz.toml version, with the commit's first 12 digits and, for
+# a tree with edits, 8 digits of its tree key: the library packs' rule.
+pub fn package_version(base: StrView, commit: StrView, dirty: bool, tree: @[32]u8) -> String
+    var out: String = string_from(base)
+    let joint: u8 = if base.contains("+") then '.' else '+'
+    out.push(joint)
+    format_into(@&out, "g{commit.take(COMMIT_DIGITS)}")
+    if dirty
+        format_into(@&out, ".dirty{hex_encode(tree).as_view().take(TREE_DIGITS)}")
+    out
+
+# The sequence of a build of the `count`th first-parent commit: local build
+# `local`, or 0 for a distribution package.
+pub fn package_sequence(count: i64, local: i64) -> Result<i64, RecordError>
+    if count < 1 or count > MAX_COUNT
+        return Err(RecordError.BadCount(count))
+    if local < 0 or local > MAX_LOCAL_BUILD
+        return Err(RecordError.BadLocal(local))
+    Ok((count << LOCAL_BITS) | local)
+
+# The local build counter kept beside a developer's key: the commit count
+# of the last local build, and its number.
+pub struct LocalBuilds
+    count: i64
+    n: i64
+
+impl LocalBuilds
+    # The number of the next local build of the `count`th commit.
+    pub fn next(self: @LocalBuilds, count: i64) -> i64
+        if count == self.count then self.n + 1 else 1
+
+    # The counter once that build is made; Err(BadLocal) when the
+    # `count`th commit has had MAX_LOCAL_BUILD builds already.
+    pub fn after(self: @LocalBuilds, count: i64) -> Result<LocalBuilds, RecordError>
+        let n: i64 = self.next(count)
+        if n > MAX_LOCAL_BUILD
+            return Err(RecordError.BadLocal(n))
+        Ok(LocalBuilds { count: count, n: n })
+
+    # What the counter's file holds: `<count> <n>`.
+    pub fn text(self: @LocalBuilds) -> String
+        var out: String = string_new()
+        format_into(@&out, "{self.count} {self.n}\n")
+        out
+
+# The counter in `text`; empty text is a key that has built nothing.
+pub fn local_builds_parse(text: StrView) -> Result<LocalBuilds, RecordError>
+    let line: StrView = text.trim()
+    if line.is_empty()
+        return Ok(LocalBuilds { count: 0, n: 0 })
+    let space: i64 = line.find_byte(' ')
+    if space >= line.len
+        return Err(RecordError.BadCounter(string_from(line)))
+    let count: i64 = match line.take(space).parse_i64()
+        Some(c) => c
+        None => return Err(RecordError.BadCounter(string_from(line)))
+    let n: i64 = match line.skip(space + 1).parse_i64()
+        Some(k) => k
+        None => return Err(RecordError.BadCounter(string_from(line)))
+    if count < 0 or n < 0 or n > MAX_LOCAL_BUILD
+        return Err(RecordError.BadCounter(string_from(line)))
+    Ok(LocalBuilds { count: count, n: n })
+
+fn by_path(_: @&u8, a: @SourceFile, b: @SourceFile) -> Ordering
+    a.path.as_view().cmp(b.path.as_view())
+
+# `files` sorted by path, each path once.
+fn sorted_unique(files: @Vec<SourceFile>) -> Vec<SourceFile>
+    var all: Vec<SourceFile> = vec_new<SourceFile>()
+    for i in 0..files.len()
+        all.push(SourceFile { path: files[i].path.clone(), digest: files[i].digest })
+    var unit: u8 = 0
+    sort_by(@&all, @&unit, by_path)
+    var out: Vec<SourceFile> = vec_new<SourceFile>()
+    for i in 0..all.len()
+        let seen: bool = out.len() > 0 and out[out.len() - 1].path.eq(all[i].path.as_view())
+        if not seen
+            out.push(SourceFile { path: all[i].path.clone(), digest: all[i].digest })
+    out
+
+# The key of a package's input closure: SHA-256 over `<path> NUL <sha256>
+# LF` of each file, sorted by path.
+pub fn tree_key(files: @Vec<SourceFile>) -> [32]u8
+    let sorted: Vec<SourceFile> = sorted_unique(files)
+    var text: String = string_new()
+    for i in 0..sorted.len()
+        let digest: String = hex_encode(@sorted[i].digest)
+        format_into(@&text, "{sorted[i].path.as_view()}\0{digest.as_view()}\n")
+    sha256_digest(text.as_view().as_bytes())
+
+# What one file's unit key is made of.
+pub struct UnitInputs
+    toolchain: StrView          # the toolchain's source key
+    profile: StrView
+    target: StrView             # the target triple
+    stanza: StrView             # the [[bin]] as TOML, its flags and linker table included
+    sources: @Vec<SourceFile>   # its import closure and linker script
+
+impl UnitInputs
+    # The unit key: SHA-256 over a line per input, the sources sorted by
+    # path.
+    pub fn key(self: @UnitInputs) -> [32]u8
+        var text: String = string_new()
+        format_into(@&text, "{UNIT_TAG}\ntoolchain {self.toolchain}\nprofile {self.profile}\n")
+        format_into(@&text, "target {self.target}\nbin {self.stanza.len}\n{self.stanza}\n")
+        let sorted: Vec<SourceFile> = sorted_unique(self.sources)
+        for i in 0..sorted.len()
+            let digest: String = hex_encode(@sorted[i].digest)
+            format_into(@&text, "source {digest.as_view()} {sorted[i].path.as_view()}\n")
+        sha256_digest(text.as_view().as_bytes())
+
+# What a build's tree is: its commit, whether it had edits, the commit's
+# first-parent count and the toolchain's source key at that commit.
+pub struct TreeFacts
+    commit: String
+    dirty: bool
+    count: i64
+    toolchain: String
+
+# The facts of an image's tree from its STAMP_NAME text `stamp` and its
+# MANIFEST_NAME text `manifest`: dirty when it was staged with edits or a
+# file of `sources` is not the one staged.
+pub fn stamp_facts(stamp: StrView, manifest: StrView,
+                   sources: @Vec<SourceFile>) -> Result<TreeFacts, RecordError>
+    let commit: StrView = stamp_value(stamp, "commit")?
+    if not is_lower_hex(commit, COMMIT_HEX_LEN)
+        return Err(RecordError.BadStamp("commit"))
+    let marked: StrView = stamp_value(stamp, "dirty")?
+    let staged_dirty: bool = match marked
+        "yes" => true
+        "no" => false
+        _ => return Err(RecordError.BadStamp("dirty"))
+    let count_text: StrView = stamp_value(stamp, "count")?
+    let counted: Option<i64> = count_text.parse_i64()
+    let count: i64 = match counted
+        Some(n) => n
+        None => return Err(RecordError.BadStamp("count"))
+    let toolchain: StrView = stamp_value(stamp, "toolchain")?
+    if not is_lower_hex(toolchain, TOOLCHAIN_HEX_LEN)
+        return Err(RecordError.BadStamp("toolchain"))
+    let staged: HashMap<StrView, StrView> = staged_digests(manifest)
+    var dirty: bool = staged_dirty
+    for i in 0..sources.len()
+        let file: @SourceFile = @sources[i]
+        let digest: String = hex_encode(@file.digest)
+        match staged.get(file.path.as_view())
+            Some(was) =>
+                if not was.eq(digest.as_view())
+                    dirty = true
+            None => dirty = true
+    Ok(TreeFacts {
+        commit: string_from(commit), dirty: dirty, count: count, toolchain: string_from(toolchain),
+    })
+
+# The value of the `<key> <value>` line of `stamp`.
+fn stamp_value(stamp: StrView, key: StrView) -> Result<StrView, RecordError>
+    var rest: StrView = stamp
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        if line.len > key.len and line.starts_with(key) and line.get(key.len) == ' '
+            return Ok(line.skip(key.len + 1).trim())
+        if end >= rest.len
+            break
+        rest = rest.skip(end + 1)
+    Err(RecordError.NoStamp(key))
+
+# Each path `manifest`, `sha256sum` lines, holds, to its digest in hex:
+# views of `manifest`.
+fn staged_digests(manifest: StrView) -> HashMap<StrView, StrView>
+    var staged: HashMap<StrView, StrView> = hashmap_new<StrView, StrView>()
+    let path_at: i64 = SHA256_HEX_LEN + SHA256SUM_GAP.len
+    var rest: StrView = manifest
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        if line.len > path_at and line.skip(SHA256_HEX_LEN).starts_with(SHA256SUM_GAP)
+            staged.insert(line.skip(path_at), line.take(SHA256_HEX_LEN))
+        if end >= rest.len
+            break
+        rest = rest.skip(end + 1)
+    staged

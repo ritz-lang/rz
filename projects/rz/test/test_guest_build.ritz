@@ -8,13 +8,13 @@
 
 import ritzlib.fmt
 import ritzlib.fs {
-    FileTime, chmod, cwd, is_dir, is_file, mkdir, mkdir_all, path_dirname, path_join, read_file,
-    remove_dir_all, set_times, unlink, write_file
+    FileTime, chmod, cwd, is_dir, is_file, mkdir, mkdir_all, path_basename, path_dirname, path_join,
+    read_file, remove_dir_all, set_times, unlink, write_file
 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.span { Span, span_empty, span_from_vec }
-import ritzlib.string { String, string_from, string_new }
+import ritzlib.string { String, contains_text, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms, duration_secs, sleep_ms }
 import ritzlib.testlib { sandbox_path }
@@ -25,7 +25,7 @@ import lib.manifest_types { Profile, string_at }
 import lib.object_cache { ObjectCache }
 import src.file_digests { FileDigests }
 import src.guest_build {
-    Archive, ModuleSteps, Plan, RunError, RunReport, SkippedBin, Step, Toolchain,
+    Archive, ModuleSteps, Plan, ProgramSources, RunError, RunReport, SkippedBin, Step, Toolchain,
     guest_object_cache, harland_toolchain, image_toolchain, plan_bins, plan_build,
     plan_test_binary, run_program, run_program_in
 }
@@ -281,7 +281,8 @@ fn test_plan_build_archives_a_lib_into_named_file() -> i32
     let tools: Toolchain = harland_toolchain()
     var plan: Plan = Plan {
         out_dir: string_new(), steps: vec_new<Step>(),
-        programs: vec_new<String>(), archives: vec_new<Archive>(),
+        programs: vec_new<String>(), sources: vec_new<ProgramSources>(),
+        archives: vec_new<Archive>(),
         modules: vec_new<ModuleSteps>(), skipped: vec_new<SkippedBin>(),
     }
     match manifest_load(dir.as_view())
@@ -319,7 +320,8 @@ fn test_plan_build_leaves_out_a_module_only_for_another_os() -> i32
     let tools: Toolchain = harland_toolchain()
     var plan: Plan = Plan {
         out_dir: string_new(), steps: vec_new<Step>(),
-        programs: vec_new<String>(), archives: vec_new<Archive>(),
+        programs: vec_new<String>(), sources: vec_new<ProgramSources>(),
+        archives: vec_new<Archive>(),
         modules: vec_new<ModuleSteps>(), skipped: vec_new<SkippedBin>(),
     }
     match manifest_load(dir.as_view())
@@ -358,7 +360,8 @@ fn test_plan_build_leaves_out_an_only_for_module_under_dot_sources() -> i32
     let tools: Toolchain = harland_toolchain()
     var plan: Plan = Plan {
         out_dir: string_new(), steps: vec_new<Step>(),
-        programs: vec_new<String>(), archives: vec_new<Archive>(),
+        programs: vec_new<String>(), sources: vec_new<ProgramSources>(),
+        archives: vec_new<Archive>(),
         modules: vec_new<ModuleSteps>(), skipped: vec_new<SkippedBin>(),
     }
     match manifest_load(dir.as_view())
@@ -568,6 +571,47 @@ fn test_plan_build_links_a_kernel_with_its_own_script_and_no_runtime() -> i32
     let program: StrView = link_ending(@lines, "src.shared.o")
     let as_program: StrView = "/bin/rld --pie --no-dynamic-linker --gc-sections -T /lib/"
     assert program.starts_with(as_program), "the program beside it is a PIE"
+    0
+
+[[test]]
+fn test_plan_build_records_each_programs_import_closure() -> i32
+    let root: String = fresh_root("program_sources")
+    let dir: String = kernel_package(root.as_view(), NO_RED_ZONE)
+    put(dir.as_view(), "src/main.ritz", "import src.shared\nimport src.extra\n")
+    put(dir.as_view(), "src/extra.ritz", "# extra\n")
+    let tools: Toolchain = harland_toolchain()
+    var names: Vec<String> = vec_new<String>()
+    var sources: Vec<Vec<String>> = vec_new<Vec<String>>()
+    var programs: i64 = 0
+    var linked: i64 = 0
+    match manifest_load(dir.as_view())
+        Ok(m) =>
+            let debug: Profile = m.package().build_profile("")
+            match plan_build(@m, @tools, @debug)
+                Ok(plan) =>
+                    programs = plan.programs.len
+                    for i in 0..plan.sources.len
+                        let program: @ProgramSources = @plan.sources[i]
+                        names.push(program.name.clone())
+                        if program.program.eq(plan.programs[i].as_view())
+                            linked += 1
+                        var files: Vec<String> = vec_new<String>()
+                        for j in 0..program.sources.len
+                            files.push(string_from(path_basename(program.sources[j].as_view())))
+                        sources.push(files)
+                Err(_) => pass
+        Err(_) => pass
+    remove_dir_all(root.as_view())
+
+    assert programs == 2
+    assert sources.len == 2, "a closure for each program"
+    assert names[0].eq("vm") and names[1].eq("vmk"), "named by the [[bin]] it links"
+    assert linked == 2, "with the program it links"
+    assert sources[0].len == 3, "vm: its entry and the two modules it imports"
+    assert sources[0][0].eq("main.ritz")
+    assert contains_text(@sources[0], "extra.ritz") and contains_text(@sources[0], "shared.ritz")
+    assert sources[1].len == 2, "vmk: its entry and what it imports, not vm's"
+    assert sources[1][0].eq("vmk.ritz") and sources[1][1].eq("shared.ritz")
     0
 
 # An interrupt taken in the kernel would overwrite the red zone of a module
@@ -993,7 +1037,8 @@ fn quiet_progress() -> Progress
 fn plan_of(out_dir: StrView, programs: Span<StrView>) -> Plan
     var plan: Plan = Plan {
         out_dir: string_from(out_dir), steps: vec_new<Step>(),
-        programs: vec_new<String>(), archives: vec_new<Archive>(),
+        programs: vec_new<String>(), sources: vec_new<ProgramSources>(),
+        archives: vec_new<Archive>(),
         modules: vec_new<ModuleSteps>(), skipped: vec_new<SkippedBin>(),
     }
     for i in 0..programs.len
@@ -1203,7 +1248,8 @@ fn date(path: StrView, ns: i64)
 fn empty_plan() -> Plan
     Plan {
         out_dir: string_new(), steps: vec_new<Step>(),
-        programs: vec_new<String>(), archives: vec_new<Archive>(),
+        programs: vec_new<String>(), sources: vec_new<ProgramSources>(),
+        archives: vec_new<Archive>(),
         modules: vec_new<ModuleSteps>(), skipped: vec_new<SkippedBin>(),
     }
 

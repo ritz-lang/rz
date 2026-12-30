@@ -1,0 +1,205 @@
+# ustar.ritz - write a deterministic POSIX ustar archive.
+#
+# A `.rzpkg` is a ustar archive (projects/indium/docs/PACKAGES.md section
+# 2.1): for regular files with mtime, uid and gid 0 and no owner names, a
+# 512-byte header per member, its data padded to a whole block, then two
+# zero blocks and nothing after them. Each header is the one Python's
+# tarfile writes in USTAR_FORMAT; tarfile also pads the archive to a
+# 10240-byte record, which this does not. The members go in the order the
+# caller gives, so the caller decides it (the package index first, then the
+# files by name).
+#
+# The archive is built in memory: a package is a few stripped programs.
+
+import ritzlib.gvec { Vec, vec_with_cap }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.int_ops { int_min }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+const BLOCK: i64 = 512
+const END_BLOCKS: i64 = 2
+
+# Where each header field sits. Every numeric field is zero-padded octal
+# ending in a NUL, so it holds one digit fewer than its width.
+const NAME_AT: i64 = 0
+const NAME_LEN: i64 = 100
+const MODE_AT: i64 = 100
+const UID_AT: i64 = 108
+const GID_AT: i64 = 116
+const ID_DIGITS: i64 = 7                # mode, uid and gid: 8-byte fields
+const SIZE_AT: i64 = 124
+const MTIME_AT: i64 = 136
+const TIME_DIGITS: i64 = 11             # size and mtime: 12-byte fields
+const CHECKSUM_AT: i64 = 148
+const CHECKSUM_LEN: i64 = 8
+const CHECKSUM_DIGITS: i64 = 6          # then a NUL, and the field's last space stays
+const TYPEFLAG_AT: i64 = 156
+const MAGIC_AT: i64 = 257
+const MAGIC: StrView = "ustar\0"
+const VERSION_AT: i64 = 263
+const VERSION: StrView = "00"
+const PREFIX_AT: i64 = 345
+const PREFIX_LEN: i64 = 155
+
+const TYPE_FILE: u8 = '0'
+const PERMISSION_BITS: i32 = 4095       # 07777
+const SIZE_MAX: i64 = 8_589_934_591     # 8^11 - 1, the most eleven octal digits hold
+const OCTAL: i64 = 8
+const FIRST_PRINTABLE: u8 = ' '
+const LAST_PRINTABLE: u8 = '~'
+
+# One regular file in the archive.
+pub struct TarMember
+    name: String                # relative, '/'-separated: "files/bin/steven"
+    mode: i32                   # the permission bits, 0 to 07777
+    data: Vec<u8>               # the file's bytes
+
+# Why an archive was not written. Each name views the caller's member.
+pub enum UstarError
+    EmptyName
+    AbsoluteName(StrView)
+    DotComponent(StrView)       # a `.` or `..` component
+    EmptyComponent(StrView)     # `//`, or a trailing `/`
+    NotPrintable(StrView)       # a byte outside printable ASCII
+    NameTooLong(StrView)        # no split into a 155-byte prefix and a 100-byte name
+    BadMode(StrView, i32)
+    TooLarge(StrView, i64)      # the size: past what eleven octal digits hold
+    DuplicateName(StrView)
+
+impl UstarError
+    # The failure as one line the caller prints.
+    pub fn message(self: @UstarError) -> String
+        var out: String = string_new()
+        match *self
+            EmptyName => format_into(@&out, "a member has an empty name")
+            AbsoluteName(name) => format_into(@&out, "{name}: an absolute member name")
+            DotComponent(name) => format_into(@&out, "{name}: a `.` or `..` component")
+            EmptyComponent(name) => format_into(@&out, "{name}: an empty component")
+            NotPrintable(name) => format_into(@&out, "{name}: a byte outside printable ASCII")
+            NameTooLong(name) => format_into(@&out, "{name}: too long for a ustar header")
+            BadMode(name, mode) => format_into(@&out, "{name}: mode {mode} is not permission bits")
+            TooLarge(name, size) => format_into(@&out, "{name}: {size} bytes is past ustar's size")
+            DuplicateName(name) => format_into(@&out, "{name}: named twice")
+        out
+
+# Whether a member named `name` with `mode` and `size` bytes can be written:
+# a caller may ask before it reads the file.
+pub fn ustar_check(name: StrView, mode: i32, size: i64) -> Result<(), UstarError>
+    check_name(name)?
+    if not (0 <= mode <= PERMISSION_BITS)
+        return Err(UstarError.BadMode(name, mode))
+    if not (0 <= size <= SIZE_MAX)
+        return Err(UstarError.TooLarge(name, size))
+    Ok(())
+
+# The ustar archive of `members`, in the order given. The same members give
+# the same bytes.
+pub fn ustar_bytes(members: [TarMember]) -> Result<Vec<u8>, UstarError>
+    var seen: HashMap<StrView, i64> = hashmap_new<StrView, i64>()
+    var total: i64 = END_BLOCKS * BLOCK
+    for i in 0..members.len
+        let member: @TarMember = @members[i]
+        let name: StrView = member.name.as_view()
+        ustar_check(name, member.mode, member.data.len)?
+        if seen.contains(name)
+            return Err(UstarError.DuplicateName(name))
+        seen.insert(name, i)
+        total += BLOCK + member.data.len + padding(member.data.len)
+    var out: Vec<u8> = vec_with_cap<u8>(total)
+    let zero: [BLOCK]u8 = [0; BLOCK]
+    for i in 0..members.len
+        let member: @TarMember = @members[i]
+        let header: [BLOCK]u8 = header_of(member)
+        out.push_span(@header)
+        out.push_span(member.data.as_view().as_bytes())
+        let pad: [u8] = @zero
+        out.push_span(pad[0..padding(member.data.len)])
+    for i in 0..END_BLOCKS
+        out.push_span(@zero)
+    Ok(out)
+
+# The zero bytes that take `len` bytes of data to a whole block.
+fn padding(len: i64) -> i64
+    (BLOCK - len % BLOCK) % BLOCK
+
+# A name is relative, printable ASCII, and every component a real one.
+fn check_name(name: StrView) -> Result<(), UstarError>
+    if name.is_empty()
+        return Err(UstarError.EmptyName)
+    if name.get(0) == '/'
+        return Err(UstarError.AbsoluteName(name))
+    for b in name
+        if not (FIRST_PRINTABLE <= b <= LAST_PRINTABLE)
+            return Err(UstarError.NotPrintable(name))
+    var rest: StrView = name
+    loop
+        let slash: i64 = rest.find_byte('/')
+        let part: StrView = rest.take(slash)
+        if part.is_empty()
+            return Err(UstarError.EmptyComponent(name))
+        if part.eq(".") or part.eq("..")
+            return Err(UstarError.DotComponent(name))
+        if slash >= rest.len
+            break
+        rest = rest.skip(slash + 1)
+    match split_name(name)
+        Some(_) => Ok(())
+        None => Err(UstarError.NameTooLong(name))
+
+# Where a name goes in a header: a short one whole in the name field.
+struct SplitName
+    prefix: StrView
+    name: StrView
+
+# A name past the 100-byte field is split at the first '/' that leaves both
+# halves in their fields, as tarfile splits it. None when none does.
+fn split_name(name: StrView) -> Option<SplitName>
+    if name.len <= NAME_LEN
+        return Some(SplitName { prefix: "", name: name })
+    for at in 0..int_min(name.len, PREFIX_LEN + 1)
+        if name.get(at) == '/' and name.len - at - 1 <= NAME_LEN
+            return Some(SplitName { prefix: name.take(at), name: name.skip(at + 1) })
+    None
+
+# The 512-byte header of a member ustar_check has passed.
+fn header_of(member: @TarMember) -> [BLOCK]u8
+    var header: [BLOCK]u8 = [0; BLOCK]
+    let split: SplitName = match split_name(member.name.as_view())
+        Some(s) => s
+        None => unreachable("ustar_check refused a name no split fits")
+    put_text(@&header, NAME_AT, split.name)
+    put_octal(@&header, MODE_AT, ID_DIGITS, member.mode as i64)
+    put_octal(@&header, UID_AT, ID_DIGITS, 0)
+    put_octal(@&header, GID_AT, ID_DIGITS, 0)
+    put_octal(@&header, SIZE_AT, TIME_DIGITS, member.data.len)
+    put_octal(@&header, MTIME_AT, TIME_DIGITS, 0)
+    header[TYPEFLAG_AT] = TYPE_FILE
+    put_text(@&header, MAGIC_AT, MAGIC)
+    put_text(@&header, VERSION_AT, VERSION)
+    put_text(@&header, PREFIX_AT, split.prefix)
+    for i in 0..CHECKSUM_LEN
+        header[CHECKSUM_AT + i] = ' '
+    var sum: i64 = 0
+    for b in header
+        sum += b as i64
+    put_octal(@&header, CHECKSUM_AT, CHECKSUM_DIGITS, sum)
+    header
+
+fn put_text(header: [u8], at: i64, text: StrView)
+    let field: [u8] = header[at..(at + text.len)]
+    field.copy_from(text.as_bytes())
+
+# `value` as `digits` zero-padded octal digits and a NUL: a ustar numeric
+# field. The caller has checked that it fits.
+fn put_octal(header: [u8], at: i64, digits: i64, value: i64)
+    var rest: i64 = value
+    var i: i64 = digits - 1
+    while i >= 0
+        header[at + i] = '0' + ((rest % OCTAL) as u8)
+        rest = rest / OCTAL
+        i -= 1
+    header[at + digits] = 0

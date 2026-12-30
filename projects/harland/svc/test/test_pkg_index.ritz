@@ -8,7 +8,7 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import pkg_index {
     FileMode, IndexError, MAX_FILES, PackageFile, PackageIndex, PathError, check_path, digest_from,
-    is_package_name, parse_index,
+    is_lower_hex, is_package_name, parse_index,
 }
 
 const HASH: StrView = "3f74a58f969eabac98bd8906df1cbb7b689321a1912293e3b0cd64a58b063e68"
@@ -213,4 +213,140 @@ fn test_digest_from_takes_one_spelling() -> i32
     var other: String = string_new()
     format_into(@&other, "{HASH.take(63)}g")
     assert digest_from(other.as_view()).is_none(), "not hex"
+    0
+
+# A format 1 index: the build record and a `unit` per file.
+const FORMAT_LINE: StrView = "format = 1\n"
+const COMMIT: StrView = "3ceb9cc744e1f0a2b3c4d5e6f708192a3b4c5d6e"
+const TOOLCHAIN: StrView = "0123456789abcdef"
+
+fn build_text(commit: StrView, toolchain: StrView, built_on: StrView, extra: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "[build]\ncommit = \"{commit}\"\ndirty = false\ntree = \"{HASH}\"\n")
+    format_into(@&out, "toolchain = \"{toolchain}\"\nprofile = \"release\"\n")
+    format_into(@&out, "target = \"x86_64-unknown-none\"\nbuilt_on = \"{built_on}\"\n{extra}")
+    out
+
+fn unit_file(path: StrView, unit: StrView) -> String
+    var out: String = file_text(path, HASH, "exec")
+    format_into(@&out, "unit = \"{unit}\"\n")
+    out
+
+# Refused as `want`: the format 1 index of `build` and one `file`.
+[[test_helper]]
+fn refused_format_1(build: StrView, file: StrView, want: StrView)
+    refused_as([FORMAT_LINE, HEAD, ONE_PATH, build, file], want)
+
+[[test]]
+fn test_pkg_index_reads_a_format_1_build_record() -> i32
+    let build: String = build_text(COMMIT, TOOLCHAIN, "harland", "")
+    let file: String = unit_file("/bin/authd", HASH)
+    let parts: [5]StrView = [FORMAT_LINE, HEAD, ONE_PATH, build.as_view(), file.as_view()]
+    match parsed(@parts)
+        Ok(index) =>
+            match index.build
+                Some(b) =>
+                    assert b.commit.eq(COMMIT)
+                    assert not b.dirty, "a clean tree"
+                    assert b.tree[0] == 0x3f, "the tree key"
+                    assert b.toolchain.eq(TOOLCHAIN)
+                    assert b.profile.eq("release")
+                    assert b.target.eq("x86_64-unknown-none")
+                    assert b.built_on.name().eq("harland")
+                None => assert false, "format 1 has a build record"
+            match index.files[0].unit
+                Some(u) => assert u[31] == 0x68, "the file's unit key"
+                None => assert false, "format 1 files have a unit"
+        Err(why) =>
+            eprint("refused: {why.describe().as_view()}\n")
+            assert false, "the index reads"
+    0
+
+[[test]]
+fn test_pkg_index_format_1_text_reads_back() -> i32
+    let build: String = build_text(COMMIT, TOOLCHAIN, "linux", "")
+    let file: String = unit_file("/bin/authd", HASH)
+    let parts: [5]StrView = [HEAD, FORMAT_LINE, ONE_PATH, build.as_view(), file.as_view()]
+    let index: PackageIndex = parsed(@parts).unwrap()
+    let written: String = index.text().unwrap()
+    assert written.as_view().starts_with("format = 1\nname = \"authd\"\n"), "format leads"
+    let again: PackageIndex = parse_index(written.as_view().as_bytes()).unwrap()
+    assert again.text().unwrap().eq(written.as_view()), "the same index"
+    match again.build
+        Some(b) => assert b.built_on.name().eq("linux"), "built_on kept"
+        None => assert false, "the build record is kept"
+    assert again.files[0].unit.is_some(), "the unit is kept"
+    0
+
+[[test]]
+fn test_pkg_index_keeps_the_build_record_to_format_1() -> i32
+    let build: String = build_text(COMMIT, TOOLCHAIN, "linux", "")
+    let b: StrView = build.as_view()
+    let plain: String = file_text("/bin/authd", HASH, "exec")
+    let p: StrView = plain.as_view()
+    let united: String = unit_file("/bin/authd", HASH)
+    let u: StrView = united.as_view()
+    refused_as([HEAD, ONE_PATH, b, p], "index has an unknown key `build`")
+    refused_as([HEAD, ONE_PATH, u], "index has an unknown key `unit`")
+    refused_as(["format = 2\n", HEAD, ONE_PATH, b, u], "index format 2 is not 1")
+    refused_as(["format = \"1\"\n", HEAD, ONE_PATH, b, u], "index's `format` has the wrong type")
+    refused_as([FORMAT_LINE, HEAD, ONE_PATH, u], "index has no `build`")
+    refused_format_1(b, p, "index has no `unit`")
+    refused_format_1("build = 1\n", u, "index's `build` has the wrong type")
+    0
+
+[[test]]
+fn test_pkg_index_refuses_a_bad_build_record() -> i32
+    let file: String = unit_file("/bin/authd", HASH)
+    let f: StrView = file.as_view()
+    let extra: String = build_text(COMMIT, TOOLCHAIN, "linux", "host = \"bangerang\"\n")
+    refused_format_1(extra.as_view(), f, "index has an unknown key `host`")
+    let short: String = build_text(COMMIT.take(39), TOOLCHAIN, "linux", "")
+    refused_format_1(short.as_view(), f, "index's `build.commit` is not one")
+    let tool: String = build_text(COMMIT, "0123456789ABCDEF", "linux", "")
+    refused_format_1(tool.as_view(), f, "index's `build.toolchain` is not one")
+    let os: String = build_text(COMMIT, TOOLCHAIN, "windows", "")
+    refused_format_1(os.as_view(), f, "index's `build.built_on` is not one")
+    let unit: String = unit_file("/bin/authd", HASH.take(63))
+    let b: String = build_text(COMMIT, TOOLCHAIN, "linux", "")
+    refused_format_1(b.as_view(), unit.as_view(), "/bin/authd has no unit key")
+    var dirty: String = string_new()
+    format_into(@&dirty, "[build]\ncommit = \"{COMMIT}\"\ndirty = 1\n")
+    refused_format_1(dirty.as_view(), f, "index's `dirty` has the wrong type")
+    var missing: String = string_new()
+    format_into(@&missing, "[build]\ncommit = \"{COMMIT}\"\ndirty = true\n")
+    refused_format_1(missing.as_view(), f, "index has no `tree`")
+    0
+
+[[test]]
+fn test_is_lower_hex_takes_only_that_many_lowercase_digits() -> i32
+    assert is_lower_hex("0123456789abcdef", 16)
+    assert is_lower_hex("", 0), "no digits"
+    assert not is_lower_hex("0123456789abcde", 16), "one short"
+    assert not is_lower_hex("0123456789abcdef0", 16), "one over"
+    assert not is_lower_hex("0123456789ABCDEF", 16), "upper case"
+    assert not is_lower_hex("0123456789abcdeg", 16), "not hex"
+    0
+
+[[test]]
+fn test_pkg_index_text_writes_no_unit_without_a_build_record() -> i32
+    var files: Vec<PackageFile> = vec_new<PackageFile>()
+    var digest: [32]u8 = [0; 32]
+    match digest_from(HASH)
+        Some(d) => digest = d
+        None => assert false, "HASH is a digest"
+    files.push(PackageFile {
+        path: string_from("/bin/authd"), digest: digest, mode: FileMode.Exec, unit: Some(digest),
+    })
+    let index: PackageIndex = PackageIndex {
+        name: string_from("authd"), version: string_from("0.4.0"), sequence: 1742, files: files,
+        build: None,
+    }
+    match index.text()
+        Ok(text) =>
+            assert not text.as_view().contains("unit"), "the plain format has no unit key"
+            match parse_index(text.as_view().as_bytes())
+                Ok(read) => assert read.files[0].unit.is_none(), "and reads back without one"
+                Err(_) => assert false, "what text() writes reads back"
+        Err(_) => assert false, "the index writes"
     0

@@ -1,0 +1,384 @@
+# elf_strip.ritz - a program without the sections no segment loads.
+#
+# A linked Harland program ends with what a debugger reads and the system
+# does not: `.debug_line`, `.symtab` and `.strtab`. The kernel loads a
+# program by its program headers alone, so a package ships each program
+# without them. `elf_strip` keeps the file up to the last byte a PT_LOAD
+# segment or a loaded (SHF_ALLOC) section holds, then the bytes of each other
+# segment that followed the unloaded sections (rld's PT_NOTE), and writes
+# after them a section table of the sections kept and their names. No loaded
+# byte moves, so the entry point and every PT_LOAD hold as they were.
+#
+# The bytes are the ones projects/indium/tools/elf_strip.py writes, for
+# every input it strips; where the script fails, this returns an error.
+
+import ritzlib.endian {
+    endian_push_u32_le, endian_push_u64_le, endian_read_u16_le, endian_read_u32_le,
+    endian_read_u64_le, endian_write_u16_le, endian_write_u64_le,
+}
+import ritzlib.gvec { Vec, vec_new, vec_with_cap }
+import ritzlib.int_ops { int_max }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+const MAGIC: StrView = "\x7fELF"
+const CLASS_AT: i64 = 4
+const DATA_AT: i64 = 5
+const ELFCLASS64: u8 = 2
+const ELFDATA2LSB: u8 = 1
+
+const EHDR_SIZE: i64 = 64
+const PHDR_SIZE: i64 = 56
+const SHDR_SIZE: i64 = 64
+
+# Where the fields read and written sit in the ELF header.
+const E_PHOFF_AT: i64 = 32
+const E_SHOFF_AT: i64 = 40
+const E_EHSIZE_AT: i64 = 52
+const E_PHENTSIZE_AT: i64 = 54
+const E_PHNUM_AT: i64 = 56
+const E_SHENTSIZE_AT: i64 = 58
+const E_SHNUM_AT: i64 = 60
+const E_SHSTRNDX_AT: i64 = 62
+
+# Where they sit in a program header and a section header.
+const P_TYPE_AT: i64 = 0
+const P_OFFSET_AT: i64 = 8
+const P_FILESZ_AT: i64 = 32
+const P_ALIGN_AT: i64 = 48
+const SH_NAME_AT: i64 = 0
+const SH_TYPE_AT: i64 = 4
+const SH_FLAGS_AT: i64 = 8
+const SH_ADDR_AT: i64 = 16
+const SH_OFFSET_AT: i64 = 24
+const SH_SIZE_AT: i64 = 32
+const SH_LINK_AT: i64 = 40
+const SH_INFO_AT: i64 = 44
+const SH_ADDRALIGN_AT: i64 = 48
+const SH_ENTSIZE_AT: i64 = 56
+
+const PT_LOAD: u32 = 1
+const PAGE: u64 = 4096
+const SHT_RELA: u32 = 4
+const SHT_STRTAB: u32 = 3
+const SHT_NOBITS: u32 = 8
+const SHT_REL: u32 = 9
+const SHF_ALLOC: u64 = 2
+const SHF_INFO_LINK: u64 = 64
+const SHSTRTAB: StrView = ".shstrtab"
+const TABLE_ALIGN: i64 = 8
+
+# The widest values the section table's e_shnum and sh_name hold.
+const U16_MAX: i64 = 65535
+const U32_MAX: i64 = 4294967295
+
+# Why a file that names itself a 64-bit little-endian ELF did not strip.
+pub enum StripError
+    EntrySize                   # e_phentsize or e_shentsize is not ELF64's
+    NoNameSection               # e_shstrndx names no section
+    SectionTableTruncated
+    ProgramHeadersTruncated
+    NamesTruncated              # .shstrtab passes the end of the file
+    LoadedTruncated             # a segment or a loaded section passes the end
+    SegmentMisplaced            # a segment that is not loaded does not fit after the loaded bytes
+    NameUnterminated            # a section's name passes the end of .shstrtab
+    NoRoomForHeader             # what is kept is shorter than an ELF header
+    TableTooLarge               # more sections or name bytes than the new table's fields hold
+
+impl StripError
+    # The failure in a few words, for a caller that prints it.
+    pub fn message(self: @StripError) -> StrView
+        match *self
+            EntrySize => "a table entry is not an ELF64 one's size"
+            NoNameSection => "e_shstrndx names no section"
+            SectionTableTruncated => "the section table passes the end of the file"
+            ProgramHeadersTruncated => "the program header table passes the end of the file"
+            NamesTruncated => ".shstrtab passes the end of the file"
+            LoadedTruncated => "a segment or a loaded section passes the end of the file"
+            SegmentMisplaced => "a segment that is not loaded does not fit after the loaded bytes"
+            NameUnterminated => "a section's name passes the end of .shstrtab"
+            NoRoomForHeader => "the loaded bytes are shorter than an ELF header"
+            TableTooLarge => "the kept sections do not fit a section table"
+
+struct Segment
+    kind: u32
+    offset: u64
+    filesz: u64
+    align: u64
+
+struct Section
+    name: u32
+    kind: u32
+    flags: u64
+    addr: u64
+    offset: u64
+    size: u64
+    link: u32
+    info: u32
+    align: u64
+    entsize: u64
+
+impl Section
+    fn loaded(self: @Section) -> bool
+        (self.flags & SHF_ALLOC) != 0
+
+# A segment's bytes, moved down to follow the loaded ones.
+struct Moved
+    was: i64
+    size: i64
+    now: i64
+
+# A section the output keeps, and where its bytes are in the output.
+struct Kept
+    index: i64
+    offset: u64
+
+# `data` without the sections no segment loads (see the module). Bytes that
+# are not a 64-bit little-endian ELF, or an ELF with no section table, come
+# back as they are.
+pub fn elf_strip(data: [u8]) -> Result<Vec<u8>, StripError>
+    if not is_elf64(data)
+        return Ok(copy_of(data))
+    let phoff: u64 = endian_read_u64_le(data, E_PHOFF_AT)
+    let shoff: u64 = endian_read_u64_le(data, E_SHOFF_AT)
+    let ehsize: i64 = endian_read_u16_le(data, E_EHSIZE_AT) as i64
+    let phentsize: i64 = endian_read_u16_le(data, E_PHENTSIZE_AT) as i64
+    let phnum: i64 = endian_read_u16_le(data, E_PHNUM_AT) as i64
+    let shentsize: i64 = endian_read_u16_le(data, E_SHENTSIZE_AT) as i64
+    let shnum: i64 = endian_read_u16_le(data, E_SHNUM_AT) as i64
+    let shstrndx: i64 = endian_read_u16_le(data, E_SHSTRNDX_AT) as i64
+    if shoff == 0 or shnum == 0
+        return Ok(copy_of(data))
+    if shentsize != SHDR_SIZE or (phnum != 0 and phentsize != PHDR_SIZE)
+        return Err(StripError.EntrySize)
+    if shstrndx >= shnum
+        return Err(StripError.NoNameSection)
+    let sections_at: i64 = match end_within(shoff, (shnum * SHDR_SIZE) as u64, data.len)
+        Some(_) => shoff as i64
+        None => return Err(StripError.SectionTableTruncated)
+    let segments_end: i64 = match end_within(phoff, (phnum * PHDR_SIZE) as u64, data.len)
+        Some(e) => e
+        None => return Err(StripError.ProgramHeadersTruncated)
+    let segments_at: i64 = phoff as i64
+    let sections: Vec<Section> = read_sections(data, sections_at, shnum)
+    let segments: Vec<Segment> = read_segments(data, segments_at, phnum)
+    let names_section: @Section = @sections[shstrndx]
+    let strings: [u8] = match end_within(names_section.offset, names_section.size, data.len)
+        Some(e) => data[(names_section.offset as i64)..e]
+        None => return Err(StripError.NamesTruncated)
+
+    let end: i64 = loaded_end(data.len, ehsize, segments_end, @segments, @sections)?
+    var out: Vec<u8> = copy_of(data[0..end])
+    let moved: Vec<Moved> = move_segments(@&out, data, end, segments_at, @segments)?
+    let kept: Vec<Kept> = kept_sections(@sections, @moved)
+    write_section_table(@&out, @sections, @kept, strings)?
+    Ok(out)
+
+fn is_elf64(data: [u8]) -> bool
+    if data.len < EHDR_SIZE
+        return false
+    let magic: StrView = strview_from_bytes(data[0..MAGIC.len])
+    magic.eq(MAGIC) and data[CLASS_AT] == ELFCLASS64 and data[DATA_AT] == ELFDATA2LSB
+
+fn copy_of(data: [u8]) -> Vec<u8>
+    var out: Vec<u8> = vec_with_cap<u8>(data.len)
+    out.push_span(data)
+    out
+
+# `offset + size` when the bytes it spans lie within `len`, None otherwise.
+# Compared against what is left, so a field near 2^64 cannot wrap into a pass.
+fn end_within(offset: u64, size: u64, len: i64) -> Option<i64>
+    let limit: u64 = len as u64
+    if offset > limit or size > limit - offset
+        return None
+    Some((offset + size) as i64)
+
+# The program header table, which lies within `data`.
+fn read_segments(data: [u8], at: i64, count: i64) -> Vec<Segment>
+    var out: Vec<Segment> = vec_with_cap<Segment>(count)
+    for k in 0..count
+        let p: i64 = at + k * PHDR_SIZE
+        out.push(Segment {
+            kind: endian_read_u32_le(data, p + P_TYPE_AT),
+            offset: endian_read_u64_le(data, p + P_OFFSET_AT),
+            filesz: endian_read_u64_le(data, p + P_FILESZ_AT),
+            align: endian_read_u64_le(data, p + P_ALIGN_AT),
+        })
+    out
+
+# The section header table, which lies within `data`.
+fn read_sections(data: [u8], at: i64, count: i64) -> Vec<Section>
+    var out: Vec<Section> = vec_with_cap<Section>(count)
+    for i in 0..count
+        let s: i64 = at + i * SHDR_SIZE
+        out.push(Section {
+            name: endian_read_u32_le(data, s + SH_NAME_AT),
+            kind: endian_read_u32_le(data, s + SH_TYPE_AT),
+            flags: endian_read_u64_le(data, s + SH_FLAGS_AT),
+            addr: endian_read_u64_le(data, s + SH_ADDR_AT),
+            offset: endian_read_u64_le(data, s + SH_OFFSET_AT),
+            size: endian_read_u64_le(data, s + SH_SIZE_AT),
+            link: endian_read_u32_le(data, s + SH_LINK_AT),
+            info: endian_read_u32_le(data, s + SH_INFO_AT),
+            align: endian_read_u64_le(data, s + SH_ADDRALIGN_AT),
+            entsize: endian_read_u64_le(data, s + SH_ENTSIZE_AT),
+        })
+    out
+
+# One past the last byte the headers, a PT_LOAD or a loaded section holds.
+# Any of them past the end of the file is an error.
+fn loaded_end(
+    len: i64, ehsize: i64, segments_end: i64, segments: @Vec<Segment>, sections: @Vec<Section>
+) -> Result<i64, StripError>
+    if ehsize > len
+        return Err(StripError.LoadedTruncated)
+    var end: i64 = int_max(ehsize, segments_end)
+    for k in 0..segments.len
+        let seg: @Segment = @segments[k]
+        if seg.kind == PT_LOAD
+            match end_within(seg.offset, seg.filesz, len)
+                Some(e) => end = int_max(end, e)
+                None => return Err(StripError.LoadedTruncated)
+    for i in 1..sections.len
+        let s: @Section = @sections[i]
+        if s.loaded() and s.kind != SHT_NOBITS
+            match end_within(s.offset, s.size, len)
+                Some(e) => end = int_max(end, e)
+                None => return Err(StripError.LoadedTruncated)
+    Ok(end)
+
+# Append to `out` the bytes of each segment that is not loaded and lies past
+# `end`, each at its own alignment, and point its program header at them.
+fn move_segments(
+    out: @&Vec<u8>, data: [u8], end: i64, segments_at: i64, segments: @Vec<Segment>
+) -> Result<Vec<Moved>, StripError>
+    var moved: Vec<Moved> = vec_new<Moved>()
+    for k in 0..segments.len
+        let seg: @Segment = @segments[k]
+        if seg.kind == PT_LOAD or seg.filesz == 0
+            continue
+        match end_within(seg.offset, seg.filesz, end)
+            Some(_) => continue
+            None => pass
+        let seg_end: i64 = match end_within(seg.offset, seg.filesz, data.len)
+            Some(e) => e
+            None => return Err(StripError.SegmentMisplaced)
+        if seg.offset < (end as u64) or seg.align > PAGE
+            return Err(StripError.SegmentMisplaced)
+        let align: i64 = int_max(seg.align as i64, 1)
+        pad_to(out, align)
+        endian_write_u64_le(out, segments_at + k * PHDR_SIZE + P_OFFSET_AT, out.len as u64)
+        let was: i64 = seg.offset as i64
+        moved.push(Moved { was: was, size: seg_end - was, now: out.len })
+        out.push_span(data[was..seg_end])
+    Ok(moved)
+
+# The null section, every loaded one where it is, and every other one whose
+# bytes lie inside a moved segment, where they went.
+fn kept_sections(sections: @Vec<Section>, moved: @Vec<Moved>) -> Vec<Kept>
+    var kept: Vec<Kept> = vec_new<Kept>()
+    for i in 0..sections.len
+        let s: @Section = @sections[i]
+        if i == 0 or s.loaded()
+            kept.push(Kept { index: i, offset: s.offset })
+            continue
+        if s.kind == SHT_NOBITS
+            continue
+        for m in 0..moved.len
+            let seg: @Moved = @moved[m]
+            let seg_end: u64 = (seg.was + seg.size) as u64
+            if (seg.was as u64) <= s.offset <= seg_end and s.size <= seg_end - s.offset
+                kept.push(Kept { index: i, offset: (seg.now as u64) + s.offset - (seg.was as u64) })
+                break
+    kept
+
+# Append the kept sections' names and a section table naming them, with a
+# `.shstrtab` of its own last, and point the ELF header at it.
+fn write_section_table(
+    out: @&Vec<u8>, sections: @Vec<Section>, kept: @Vec<Kept>, strings: [u8]
+) -> Result<(), StripError>
+    var renumbered: Vec<Option<u32>> = vec_with_cap<Option<u32>>(sections.len)
+    for i in 0..sections.len
+        renumbered.push(None)
+    for now in 0..kept.len
+        renumbered[kept[now].index] = Some(now as u32)
+
+    var names: Vec<u8> = vec_new<u8>()
+    names.push(0)
+    var headers: Vec<u8> = vec_new<u8>()
+    for k in 0..kept.len
+        let s: @Section = @sections[kept[k].index]
+        let text: [u8] = name_at(strings, s.name)?
+        var at: i64 = 0
+        if text.len > 0
+            at = names.len
+            names.push_span(text)
+            names.push(0)
+        let relocates: bool = s.kind == SHT_REL or s.kind == SHT_RELA
+        let info_is_index: bool = relocates or (s.flags & SHF_INFO_LINK) != 0
+        let info: u32 = if info_is_index then renumber(@renumbered, s.info) else s.info
+        if at > U32_MAX
+            return Err(StripError.TableTooLarge)
+        push_section(@&headers, Section {
+            name: at as u32, kind: s.kind, flags: s.flags, addr: s.addr, offset: kept[k].offset,
+            size: s.size, link: renumber(@renumbered, s.link), info: info, align: s.align,
+            entsize: s.entsize,
+        })
+    let shstrtab_name: i64 = names.len
+    if shstrtab_name > U32_MAX
+        return Err(StripError.TableTooLarge)
+    names.push_view(SHSTRTAB)
+    names.push(0)
+    push_section(@&headers, Section {
+        name: shstrtab_name as u32, kind: SHT_STRTAB, flags: 0, addr: 0, offset: out.len as u64,
+        size: names.len as u64, link: 0, info: 0, align: 1, entsize: 0,
+    })
+
+    out.push_span(@names)
+    pad_to(out, TABLE_ALIGN)
+    if out.len < EHDR_SIZE
+        return Err(StripError.NoRoomForHeader)
+    let count: i64 = kept.len + 1
+    if count > U16_MAX
+        return Err(StripError.TableTooLarge)
+    endian_write_u64_le(out, E_SHOFF_AT, out.len as u64)
+    endian_write_u16_le(out, E_SHNUM_AT, count as u16)
+    endian_write_u16_le(out, E_SHSTRNDX_AT, (count - 1) as u16)
+    out.push_span(@headers)
+    Ok(())
+
+# What section `old` is numbered in the output; 0 when it was not kept or
+# was never a section.
+fn renumber(renumbered: @Vec<Option<u32>>, old: u32) -> u32
+    let i: i64 = old as i64
+    if i >= renumbered.len
+        return 0
+    let slot: Option<u32> = renumbered[i]
+    slot.unwrap_or(0)
+
+# The NUL-terminated name at `at` in .shstrtab, without its NUL.
+fn name_at(strings: [u8], at: u32) -> Result<[u8], StripError>
+    let start: i64 = at as i64
+    for i in start..strings.len
+        if strings[i] == 0
+            return Ok(strings[start..i])
+    Err(StripError.NameUnterminated)
+
+fn push_section(out: @&Vec<u8>, s: Section)
+    endian_push_u32_le(out, s.name)
+    endian_push_u32_le(out, s.kind)
+    endian_push_u64_le(out, s.flags)
+    endian_push_u64_le(out, s.addr)
+    endian_push_u64_le(out, s.offset)
+    endian_push_u64_le(out, s.size)
+    endian_push_u32_le(out, s.link)
+    endian_push_u32_le(out, s.info)
+    endian_push_u64_le(out, s.align)
+    endian_push_u64_le(out, s.entsize)
+
+# Zero bytes up to the next multiple of `align`.
+fn pad_to(out: @&Vec<u8>, align: i64)
+    let pad: i64 = (align - out.len % align) % align
+    for i in 0..pad
+        out.push(0)

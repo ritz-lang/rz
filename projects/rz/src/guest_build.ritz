@@ -181,9 +181,16 @@ pub struct Plan
     search_path: String     # ritz1's `-I` value for every module
     steps: Vec<Step>
     programs: Vec<String>   # each [[bin]]'s linked program, in manifest order
+    sources: Vec<ProgramSources>    # what each program is compiled from
     archives: Vec<Archive>  # each [[lib]]'s archive, written after the steps
     modules: Vec<ModuleSteps>
     skipped: Vec<SkippedBin>    # each [[bin]] for another system, not planned
+
+# The import closure a program's objects are compiled from.
+pub struct ProgramSources
+    name: String            # the [[bin]] it links, or the test file's stem
+    program: String         # the file it links
+    sources: Vec<String>
 
 # A [[bin]] the guest does not build: it is for another system.
 pub struct SkippedBin
@@ -357,25 +364,29 @@ fn plan_one_test(pkg: @Package, graph: @&ImportGraph, tools: @Toolchain, profile
     let tabled: ObjectKind = plain.with_test_table()
     var plan: Plan = empty_plan(pkg, profile, @graph.search)
     var objects: Vec<String> = vec_new<String>()
-    plan_closure(@&plan, graph, pkg.dir(), tools, test_source, @tabled, @plain, @&objects)
+    var sources: Vec<String> = plan_closure(@&plan, graph, pkg.dir(), tools, test_source,
+                                            @tabled, @plain, @&objects)
     let main_path: String = path_join(tools.system_workspace.as_view(), RITZUNIT_MAIN)
     var runner: Vec<String> = vec_new<String>()
-    plan_closure(@&plan, graph, pkg.dir(), tools, main_path.as_view(), @plain, @plain,
-                 @&runner)
+    let runner_sources: Vec<String> = plan_closure(@&plan, graph, pkg.dir(), tools,
+                                                   main_path.as_view(), @plain, @plain, @&runner)
+    for i in 0..runner_sources.len
+        push_unique(@&sources, runner_sources[i].as_view())
     var runner_only: Vec<String> = vec_new<String>()
     for i in 0..runner.len
         if not contains_text(@objects, runner[i].as_view())
             runner_only.push(string_from(runner[i].as_view()))
     let stem: String = object_stem(test_source, pkg.dir(), @graph.search)
     let program: LinkShape = program_shape(tools)
-    link_program(@&plan, stem.as_view(), @program, @objects, @runner_only, tools)
+    link_program(@&plan, stem.as_view(), @program, @objects, @runner_only, sources, tools)
     Ok(plan)
 
 # Compile and assemble `entry`'s closure: the entry as `entry_kind`, each
-# module it imports as `kind`. `objects` gets each object once.
+# module it imports as `kind`. `objects` gets each object once. Returns the
+# closure's modules.
 fn plan_closure(plan: @&Plan, graph: @&ImportGraph, pkg_dir: StrView, tools: @Toolchain,
                 entry: StrView, entry_kind: @ObjectKind, kind: @ObjectKind,
-                objects: @&Vec<String>)
+                objects: @&Vec<String>) -> Vec<String>
     let modules: Vec<String> = graph.closure(entry)
     for i in 0..modules.len
         let module: StrView = modules[i].as_view()
@@ -383,6 +394,7 @@ fn plan_closure(plan: @&Plan, graph: @&ImportGraph, pkg_dir: StrView, tools: @To
         let module_kind: @ObjectKind = if module.eq(entry) then entry_kind else kind
         let object: String = plan_module(plan, graph, module, stem.as_view(), tools, module_kind)
         push_unique(objects, object.as_view())
+    modules
 
 fn push_unique(objects: @&Vec<String>, path: StrView)
     if not contains_text(objects, path)
@@ -453,6 +465,7 @@ fn empty_plan(pkg: @Package, profile: @Profile, search: @ImportSearch) -> Plan
         search_path: search.include_path(),
         steps: vec_new<Step>(),
         programs: vec_new<String>(),
+        sources: vec_new<ProgramSources>(),
         archives: vec_new<Archive>(),
         modules: vec_new<ModuleSteps>(),
         skipped: vec_new<SkippedBin>(),
@@ -486,10 +499,11 @@ fn plan_bin(plan: @&Plan, graph: @&ImportGraph, bin: @Bin, pkg_dir: StrView,
         Some(path) => path
         None => return Err(PlanError.NoEntry(name))
     var objects: Vec<String> = vec_new<String>()
-    plan_closure(plan, graph, pkg_dir, tools, source.as_view(), plain, plain, @&objects)
+    let sources: Vec<String> = plan_closure(plan, graph, pkg_dir, tools, source.as_view(), plain,
+                                            plain, @&objects)
     let shape: LinkShape = program_shape(tools)
     let no_private: Vec<String> = vec_new<String>()
-    link_program(plan, name, @shape, @objects, @no_private, tools)
+    link_program(plan, name, @shape, @objects, @no_private, sources, tools)
     Ok(())
 
 # True for a [[bin]] no runtime starts: a kernel, or a program that is its
@@ -511,7 +525,8 @@ fn plan_kernel(plan: @&Plan, graph: @&ImportGraph, bin: @Bin, pkg_dir: StrView,
         Err(e) => return Err(level_error(e))
     let kind: ObjectKind = ObjectKind.kernel(name, @target)
     var objects: Vec<String> = vec_new<String>()
-    plan_closure(plan, graph, pkg_dir, tools, declared.src_path(), @kind, @kind, @&objects)
+    let sources: Vec<String> = plan_closure(plan, graph, pkg_dir, tools, declared.src_path(),
+                                            @kind, @kind, @&objects)
     let shape: LinkShape = LinkShape {
         suffix: ELF_SUFFIX,
         mode: target.link_mode(),
@@ -519,7 +534,7 @@ fn plan_kernel(plan: @&Plan, graph: @&ImportGraph, bin: @Bin, pkg_dir: StrView,
         start_object: None,
     }
     let no_private: Vec<String> = vec_new<String>()
-    link_program(plan, name, @shape, @objects, @no_private, tools)
+    link_program(plan, name, @shape, @objects, @no_private, sources, tools)
     Ok(())
 
 # What a [[bin]] is linked with besides its objects, and the name it gets.
@@ -544,12 +559,13 @@ fn program_shape(tools: @Toolchain) -> LinkShape
     }
 
 # Link `objects` and the `private` ones into `<out_dir>/<name><suffix>` as
-# `shape` says. A name a private object defines and a public one defines too
-# binds, for the private objects, to their own definition (rld --private):
+# `shape` says, compiled from `sources`. A name a private object defines and
+# a public one defines too binds, for the private objects, to their own
+# definition (rld --private):
 # ritzunit's runner is private to a test binary, so its `parse_args` is not
 # the program's.
 fn link_program(plan: @&Plan, name: StrView, shape: @LinkShape, objects: @Vec<String>,
-                private: @Vec<String>, tools: @Toolchain)
+                private: @Vec<String>, sources: Vec<String>, tools: @Toolchain)
     let program: String = out_path(plan, name, shape.suffix)
     var link: Vec<String> = vec_new<String>()
     var inputs: Vec<String> = vec_new<String>()
@@ -579,6 +595,9 @@ fn link_program(plan: @&Plan, name: StrView, shape: @LinkShape, objects: @Vec<St
     plan.steps.push(Step {
         label: label("link", name), argv: link,
         output: string_from(program.as_view()), inputs: inputs, after: after,
+    })
+    plan.sources.push(ProgramSources {
+        name: string_from(name), program: program.clone(), sources: sources,
     })
     plan.programs.push(program)
 

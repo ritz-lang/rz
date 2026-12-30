@@ -91,6 +91,8 @@ steven-0.1.0+g3ceb9cc744e1.rzpkg
 - An **unsigned** package carries `index.toml` in place of `index.signed`.
   Nothing installs it; it is what a builder hands a publisher to sign
   (section 7).
+- `rz package <name>` writes one, on Linux or on Indium
+  ([`projects/rz/README.md`](../../rz/README.md), "Packages").
 
 ### 2.2 The index
 

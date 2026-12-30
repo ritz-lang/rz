@@ -1,0 +1,105 @@
+# package_git: the facts of a Linux checkout that `rz package` records
+# (projects/indium/docs/PACKAGES.md section 2): HEAD, whether the package's
+# inputs differ from it, its first-parent commit count and the toolchain's
+# source key at it (projects/ritz/tools/builder_src_key.py, the key's one
+# definition). An Indium build reads the same facts from its image's stamp
+# (src.package_record's stamp_facts).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_empty, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import src.build_proc {
+    EnvUpdate, Output, ProcError, as_strings, environment, first_line, run_split, which,
+}
+import src.package_record { TreeFacts }
+
+const GIT: StrView = "git"
+const PYTHON: StrView = "python3"
+const SRC_KEY_SCRIPT: StrView = "projects/ritz/tools/builder_src_key.py"
+# The toolchain's sources: a build with edits there is not the toolchain
+# its key names.
+const TOOLCHAIN_DIRS: [4]StrView = [
+    "projects/ritz", "projects/rllvm", "projects/razm", "projects/rld",
+]
+
+# Why the checkout's facts could not be read.
+pub enum GitError
+    Missing(StrView)                    # the program not on PATH
+    Failed(String, String)              # the command, and the first line it printed
+    Unexpected(StrView, String)         # what was asked, and the answer that is not one
+
+impl GitError
+    # One line saying why.
+    pub fn describe(self: @GitError) -> String
+        var out: String = string_new()
+        match *self
+            Missing(program) => format_into(@&out, "{program} is not on PATH")
+            Failed(command, line) =>
+                format_into(@&out, "`{command.as_view()}` failed: {line.as_view()}")
+            Unexpected(what, text) => format_into(@&out, "{what} is not `{text.as_view()}`")
+        out
+
+# The facts of the checkout in the working directory, the workspace root,
+# for a package whose inputs are `inputs`, workspace-relative.
+pub fn git_facts(inputs: @Vec<String>) -> Result<TreeFacts, GitError>
+    let git: String = found(GIT)?
+    let python: String = found(PYTHON)?
+    let env: Vec<String> = environment(span_empty<EnvUpdate>())
+    let env_views: Vec<StrView> = as_strings(@env)
+    let envs: Span<StrView> = span_from_vec<StrView>(@env_views)
+    let parse_head: [2]StrView = ["rev-parse", "HEAD"]
+    let head: String = run_line(git.as_view(), args_of(@parse_head), envs)?
+    let commit: StrView = head.as_view()
+    let count_commits: [4]StrView = ["rev-list", "--count", "--first-parent", commit]
+    let count_text: String = run_line(git.as_view(), args_of(@count_commits), envs)?
+    let counted: Option<i64> = count_text.as_view().parse_i64()
+    let count: i64 = match counted
+        Some(n) => n
+        None => return Err(GitError.Unexpected("the commit count", count_text))
+    let status: [4]StrView = ["status", "--porcelain", "--untracked-files=no", "--"]
+    var changed_args: Vec<StrView> = args_of(@status)
+    for dir in TOOLCHAIN_DIRS
+        changed_args.push(dir)
+    let others: [4]StrView = ["ls-files", "--others", "--exclude-standard", "--"]
+    var untracked_args: Vec<StrView> = args_of(@others)
+    for i in 0..inputs.len()
+        changed_args.push(inputs[i].as_view())
+        untracked_args.push(inputs[i].as_view())
+    let changed: String = run(git.as_view(), changed_args, envs)?
+    let untracked: String = run(git.as_view(), untracked_args, envs)?
+    let edited: bool = not changed.as_view().trim().is_empty()
+    let dirty: bool = edited or not untracked.as_view().trim().is_empty()
+    let key_of: [3]StrView = [SRC_KEY_SCRIPT, "--toolchain", commit]
+    let toolchain: String = run_line(python.as_view(), args_of(@key_of), envs)?
+    Ok(TreeFacts { commit: string_from(commit), dirty: dirty, count: count, toolchain: toolchain })
+
+fn found(program: StrView) -> Result<String, GitError>
+    match which(program)
+        Some(path) => Ok(path)
+        None => Err(GitError.Missing(program))
+
+fn args_of(words: [StrView]) -> Vec<StrView>
+    var out: Vec<StrView> = vec_new<StrView>()
+    for word in words
+        out.push(word)
+    out
+
+# What `program args` prints, once it exits 0.
+fn run(program: StrView, args: Vec<StrView>, env: Span<StrView>) -> Result<String, GitError>
+    var command: String = string_from(program)
+    for i in 0..args.len()
+        format_into(@&command, " {args[i]}")
+    let output: Output = match run_split(program, span_from_vec<StrView>(@args), env)
+        Ok(o) => o
+        Err(e) => return Err(GitError.Failed(command, e.message()))
+    if output.code != 0
+        return Err(GitError.Failed(command, string_from(first_line(output.err.as_view()))))
+    Ok(output.out)
+
+# The first line `program args` prints, once it exits 0.
+fn run_line(program: StrView, args: Vec<StrView>, env: Span<StrView>) -> Result<String, GitError>
+    let text: String = run(program, args, env)?
+    Ok(string_from(first_line(text.as_view())))

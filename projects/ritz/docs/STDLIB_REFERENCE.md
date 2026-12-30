@@ -7496,6 +7496,7 @@ CMOS RTC set at boot (AGAST #5172). For elapsed-time measurement use
 | `sleep` | `fn(d: Duration)` | Block at least `d`; a signal doesn't cut it short; `<= 0` returns at once |
 | `sleep_ms` | `fn(ms: i64)` | `sleep(duration_ms(ms))` |
 | `now` | `fn() -> Timeval` | Wall clock: `tv_sec`, `tv_usec` since the Unix epoch |
+| `now_unix_secs` | `fn() -> u64` | `now()` in whole seconds; 0 before the epoch |
 | `now_unix_ms` | `fn() -> i64` | `now()` in milliseconds |
 | `now_unix_ns` | `fn() -> i64` | `now()` in nanoseconds |
 

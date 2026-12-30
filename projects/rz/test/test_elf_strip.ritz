@@ -1,0 +1,345 @@
+# test_elf_strip.ritz - src.elf_strip against projects/indium/tools/elf_strip.py.
+#
+# The synthetic program below is a header, a PT_LOAD over the headers and
+# .text, a PT_NOTE whose bytes sit after .symtab and .strtab, and a section
+# table. testdata/elf_strip/synthetic.stripped.hex is what elf_strip.py
+# writes for it: the oracle. The other expectations are the script's rules,
+# stated here: bytes up to the last loaded one stay put, the note moves down
+# to follow them, and the new section table names only what was kept.
+
+import ritzlib.endian {
+    endian_push_int_le, endian_read_u16_le, endian_read_u32_le, endian_read_u64_le,
+    endian_write_int_le,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_encode }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.testlib { expect_read }
+import src.elf_strip { StripError, elf_strip }
+
+const ORACLE: StrView = "testdata/elf_strip/synthetic.stripped.hex"
+
+const EHDR_SIZE: i64 = 64
+const PHDR_SIZE: i64 = 56
+const SHDR_SIZE: i64 = 64
+const PHOFF: i64 = 64
+const TEXT_AT: i64 = 176
+const TEXT_SIZE: i64 = 16
+const SYMTAB_AT: i64 = 192
+const STRTAB_AT: i64 = 216
+const NOTE_AT: i64 = 224
+const NOTE_SIZE: i64 = 16
+const SHSTRTAB_AT: i64 = 240
+const SHSTRTAB: StrView = "\0.text\0.symtab\0.strtab\0.note\0.shstrtab\0.rela.x\0"
+const SHOFF: i64 = 288
+const SHNUM: i64 = 7
+const SHSTRNDX: i64 = 5
+const LOADED_END: i64 = 192         # the PT_LOAD's last byte, past .text's
+
+# Header fields the tests change.
+const E_PHOFF_AT: i64 = 32
+const E_SHOFF_AT: i64 = 40
+const E_EHSIZE_AT: i64 = 52
+const E_PHNUM_AT: i64 = 56
+const E_SHENTSIZE_AT: i64 = 58
+const E_SHNUM_AT: i64 = 60
+const E_SHSTRNDX_AT: i64 = 62
+const P_OFFSET_AT: i64 = 8
+const P_FILESZ_AT: i64 = 32
+const P_ALIGN_AT: i64 = 48
+const SH_NAME_AT: i64 = 0
+const SH_FLAGS_AT: i64 = 8
+const SH_LINK_AT: i64 = 40
+const SH_INFO_AT: i64 = 44
+const SH_SIZE_AT: i64 = 32
+const NOTE_PHDR: i64 = PHOFF + PHDR_SIZE
+const MAX_SECTIONS: i64 = 65535
+
+const SHF_ALLOC: i64 = 2
+const SHF_ALLOC_EXEC: i64 = 6
+const SHF_ALLOC_INFO_LINK: i64 = 66
+
+fn put(out: @&Vec<u8>, v: i64, width: i64)
+    endian_push_int_le(out, v, width)
+
+fn zeros(out: @&Vec<u8>, n: i64)
+    for i in 0..n
+        out.push(0)
+
+fn ehdr(out: @&Vec<u8>, phoff: i64, phnum: i64, shoff: i64, shnum: i64, shstrndx: i64)
+    out.push_view("\x7fELF")
+    out.push(2)                     # ELFCLASS64
+    out.push(1)                     # ELFDATA2LSB
+    out.push(1)                     # EV_CURRENT
+    zeros(out, 9)
+    put(out, 2, 2)                  # ET_EXEC
+    put(out, 0x3e, 2)               # x86-64
+    put(out, 1, 4)
+    put(out, 0x4000b0, 8)           # e_entry: .text
+    put(out, phoff, 8)
+    put(out, shoff, 8)
+    put(out, 0, 4)
+    put(out, EHDR_SIZE, 2)
+    put(out, PHDR_SIZE, 2)
+    put(out, phnum, 2)
+    put(out, SHDR_SIZE, 2)
+    put(out, shnum, 2)
+    put(out, shstrndx, 2)
+
+fn phdr(out: @&Vec<u8>, kind: i64, offset: i64, vaddr: i64, size: i64, align: i64)
+    put(out, kind, 4)
+    put(out, 4, 4)                  # p_flags: R
+    put(out, offset, 8)
+    put(out, vaddr, 8)
+    put(out, vaddr, 8)
+    put(out, size, 8)
+    put(out, size, 8)
+    put(out, align, 8)
+
+struct Shdr
+    name: i64
+    kind: i64
+    flags: i64
+    addr: i64
+    offset: i64
+    size: i64
+    link: i64
+    info: i64
+    align: i64
+    entsize: i64
+
+fn shdr(out: @&Vec<u8>, h: Shdr)
+    put(out, h.name, 4)
+    put(out, h.kind, 4)
+    put(out, h.flags, 8)
+    put(out, h.addr, 8)
+    put(out, h.offset, 8)
+    put(out, h.size, 8)
+    put(out, h.link, 4)
+    put(out, h.info, 4)
+    put(out, h.align, 8)
+    put(out, h.entsize, 8)
+
+fn section(name: i64, kind: i64, flags: i64, offset: i64, size: i64) -> Shdr
+    Shdr {
+        name: name, kind: kind, flags: flags, addr: 0, offset: offset, size: size,
+        link: 0, info: 0, align: 1, entsize: 0,
+    }
+
+# The synthetic program (see the header). Sections: null, .text (loaded),
+# .symtab, .strtab, .note (the PT_NOTE's bytes), .shstrtab, and .rela.x, a
+# loaded RELA whose link is .note and whose info is the dropped .symtab.
+fn synthetic() -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    ehdr(@&out, PHOFF, 2, SHOFF, SHNUM, SHSTRNDX)
+    phdr(@&out, 1, 0, 0x400000, LOADED_END, 4096)          # PT_LOAD
+    phdr(@&out, 4, NOTE_AT, 0, NOTE_SIZE, 4)                # PT_NOTE
+    for i in 0..TEXT_SIZE
+        out.push(0x90)
+    for i in 0..24                                          # one symbol
+        out.push(0x5a)
+    out.push_view("\0main\0")
+    zeros(@&out, NOTE_AT - STRTAB_AT - 6)
+    for i in 0..NOTE_SIZE
+        out.push(0x4e)
+    out.push_view(SHSTRTAB)
+    zeros(@&out, SHOFF - SHSTRTAB_AT - SHSTRTAB.len)
+    zeros(@&out, SHDR_SIZE)
+    var text: Shdr = section(1, 1, SHF_ALLOC_EXEC, TEXT_AT, TEXT_SIZE)
+    text.addr = 0x4000b0
+    text.align = 16
+    shdr(@&out, text)
+    var symtab: Shdr = section(7, 2, 0, SYMTAB_AT, 24)
+    symtab.link = 3
+    symtab.info = 1
+    symtab.align = 8
+    symtab.entsize = 24
+    shdr(@&out, symtab)
+    shdr(@&out, section(15, 3, 0, STRTAB_AT, 6))
+    var note: Shdr = section(23, 7, 0, NOTE_AT, NOTE_SIZE)
+    note.align = 4
+    shdr(@&out, note)
+    shdr(@&out, section(29, 3, 0, SHSTRTAB_AT, SHSTRTAB.len))
+    var rela: Shdr = section(39, 4, SHF_ALLOC_INFO_LINK, LOADED_END, 0)
+    rela.link = 4
+    rela.info = 2
+    rela.align = 8
+    rela.entsize = 24
+    shdr(@&out, rela)
+    out
+
+fn section_at(i: i64) -> i64
+    SHOFF + i * SHDR_SIZE
+
+# The synthetic program with `width` bytes at `at` set to `v`.
+fn patched(at: i64, v: i64, width: i64) -> Vec<u8>
+    var elf: Vec<u8> = synthetic()
+    endian_write_int_le(@&elf, at, v, width)
+    elf
+
+# The bytes elf_strip gives for `data`, which must strip.
+[[test_helper]]
+fn stripped(data: [u8]) -> Vec<u8>
+    match elf_strip(data)
+        Ok(out) => return out
+        Err(e) =>
+            eprint("elf_strip: {e.message()}\n")
+            assert false, "the bytes strip"
+    vec_new<u8>()
+
+# The error `data` gives, named; "ok" when it strips.
+fn refusal(data: [u8]) -> StrView
+    match elf_strip(data)
+        Ok(_) => "ok"
+        Err(e) =>
+            match e
+                EntrySize => "EntrySize"
+                NoNameSection => "NoNameSection"
+                SectionTableTruncated => "SectionTableTruncated"
+                ProgramHeadersTruncated => "ProgramHeadersTruncated"
+                NamesTruncated => "NamesTruncated"
+                LoadedTruncated => "LoadedTruncated"
+                SegmentMisplaced => "SegmentMisplaced"
+                NameUnterminated => "NameUnterminated"
+                NoRoomForHeader => "NoRoomForHeader"
+                TableTooLarge => "TableTooLarge"
+
+[[test_helper]]
+fn expect_unchanged(data: [u8])
+    let out: Vec<u8> = stripped(data)
+    assert out.as_view().eq(strview_from_bytes(data)), "the bytes come back as they are"
+
+# The little-endian field of `width` 2, 4 or 8 bytes at `at`.
+fn field(bytes: @Vec<u8>, at: i64, width: i64) -> i64
+    match width
+        2 => endian_read_u16_le(bytes, at) as i64
+        4 => endian_read_u32_le(bytes, at) as i64
+        8 => endian_read_u64_le(bytes, at) as i64
+        _ => unreachable("a field is 2, 4 or 8 bytes")
+
+[[test]]
+fn test_elf_strip_leaves_bytes_that_are_not_elf64_le() -> i32
+    expect_unchanged("not an ELF at all")
+    expect_unchanged("")
+    let elf: Vec<u8> = synthetic()
+    let all: [u8] = @elf
+    expect_unchanged(all[0..63])
+    let elf32: Vec<u8> = patched(4, 1, 1)
+    expect_unchanged(@elf32)
+    let big_endian: Vec<u8> = patched(5, 2, 1)
+    expect_unchanged(@big_endian)
+    0
+
+[[test]]
+fn test_elf_strip_leaves_an_elf_without_a_section_table() -> i32
+    let no_shoff: Vec<u8> = patched(E_SHOFF_AT, 0, 8)
+    expect_unchanged(@no_shoff)
+    let no_shnum: Vec<u8> = patched(E_SHNUM_AT, 0, 2)
+    expect_unchanged(@no_shnum)
+    0
+
+[[test]]
+fn test_elf_strip_matches_the_python_oracle() -> i32
+    let elf: Vec<u8> = synthetic()
+    let out: Vec<u8> = stripped(@elf)
+    let oracle: String = expect_read(ORACLE)
+    let got: String = hex_encode(@out)
+    assert got.as_view().eq(oracle.as_view().trim()), "elf_strip.py's bytes"
+    0
+
+[[test]]
+fn test_elf_strip_keeps_loaded_bytes_and_moves_the_note_down() -> i32
+    let elf: Vec<u8> = synthetic()
+    let out: Vec<u8> = stripped(@elf)
+    let names: StrView = "\0.text\0.note\0.rela.x\0.shstrtab\0"
+    let shoff: i64 = 240                # 192 loaded + 16 note + 31 names, to 8
+    assert out.len == shoff + 5 * SHDR_SIZE, "null, .text, .note, .rela.x, .shstrtab"
+    let elf_view: [u8] = @elf
+    var want: Vec<u8> = vec_new<u8>()
+    want.push_span(elf_view[0..LOADED_END])
+    endian_write_int_le(@&want, NOTE_PHDR + P_OFFSET_AT, LOADED_END, 8)
+    endian_write_int_le(@&want, E_SHOFF_AT, shoff, 8)
+    endian_write_int_le(@&want, E_SHNUM_AT, 5, 2)
+    endian_write_int_le(@&want, E_SHSTRNDX_AT, 4, 2)
+    let out_view: [u8] = @out
+    let loaded: StrView = strview_from_bytes(out_view[0..LOADED_END])
+    assert loaded.eq(want.as_view()), "loaded bytes stay put but for the patched fields"
+    assert field(@out, 24, 8) == 0x4000b0, "the entry"
+    assert field(@out, NOTE_PHDR + P_OFFSET_AT, 8) == LOADED_END, "the note's new offset"
+    let note: StrView = strview_from_bytes(out_view[LOADED_END..(LOADED_END + NOTE_SIZE)])
+    assert note.eq("NNNNNNNNNNNNNNNN"), "its bytes"
+    let names_at: i64 = LOADED_END + NOTE_SIZE
+    let kept_names: StrView = strview_from_bytes(out_view[names_at..(names_at + names.len)])
+    assert kept_names.eq(names), "the kept names"
+    assert field(@out, E_SHOFF_AT, 8) == shoff, "e_shoff"
+    assert field(@out, E_SHNUM_AT, 2) == 5, "e_shnum"
+    assert field(@out, E_SHSTRNDX_AT, 2) == 4, ".shstrtab is last"
+    let note_header: i64 = shoff + 2 * SHDR_SIZE
+    assert field(@out, note_header + 24, 8) == LOADED_END, ".note's sh_offset follows its bytes"
+    let rela_header: i64 = shoff + 3 * SHDR_SIZE
+    assert field(@out, rela_header + SH_LINK_AT, 4) == 2, "sh_link renumbered to .note"
+    assert field(@out, rela_header + SH_INFO_AT, 4) == 0, "sh_info of a dropped section is 0"
+    let shstrtab_header: i64 = shoff + 4 * SHDR_SIZE
+    assert field(@out, shstrtab_header + 24, 8) == names_at, ".shstrtab's offset"
+    assert field(@out, shstrtab_header + SH_SIZE_AT, 8) == names.len, ".shstrtab's size"
+    0
+
+[[test]]
+fn test_elf_strip_refuses_tables_that_do_not_fit() -> i32
+    let entry: Vec<u8> = patched(E_SHENTSIZE_AT, 40, 2)
+    assert refusal(@entry).eq("EntrySize"), "e_shentsize 40"
+    let names: Vec<u8> = patched(E_SHSTRNDX_AT, SHNUM, 2)
+    assert refusal(@names).eq("NoNameSection"), "e_shstrndx past the table"
+    let elf: Vec<u8> = synthetic()
+    let all: [u8] = @elf
+    assert refusal(all[0..(elf.len - 1)]).eq("SectionTableTruncated"), "one byte short"
+    let phoff: Vec<u8> = patched(E_PHOFF_AT, elf.len, 8)
+    assert refusal(@phoff).eq("ProgramHeadersTruncated"), "e_phoff at the end"
+    let huge: Vec<u8> = patched(E_PHOFF_AT, -1, 8)
+    assert refusal(@huge).eq("ProgramHeadersTruncated"), "e_phoff 2^64 - 1"
+    0
+
+[[test]]
+fn test_elf_strip_refuses_contents_that_do_not_fit() -> i32
+    let names: Vec<u8> = patched(section_at(SHSTRNDX) + SH_SIZE_AT, -1, 8)
+    assert refusal(@names).eq("NamesTruncated"), ".shstrtab 2^64 - 1 long"
+    let load: Vec<u8> = patched(PHOFF + P_FILESZ_AT, 1000, 8)
+    assert refusal(@load).eq("LoadedTruncated"), "a PT_LOAD past the end"
+    let wrapping: Vec<u8> = patched(PHOFF + P_FILESZ_AT, -1, 8)
+    assert refusal(@wrapping).eq("LoadedTruncated"), "a PT_LOAD whose end wraps"
+    let text: Vec<u8> = patched(section_at(1) + SH_SIZE_AT, 1000, 8)
+    assert refusal(@text).eq("LoadedTruncated"), "a loaded section past the end"
+    let align: Vec<u8> = patched(NOTE_PHDR + P_ALIGN_AT, 8192, 8)
+    assert refusal(@align).eq("SegmentMisplaced"), "a note aligned past a page"
+    let inside: Vec<u8> = patched(NOTE_PHDR + P_OFFSET_AT, 180, 8)
+    assert refusal(@inside).eq("SegmentMisplaced"), "a note that starts among loaded bytes"
+    let past: Vec<u8> = patched(NOTE_PHDR + P_OFFSET_AT, 730, 8)
+    assert refusal(@past).eq("SegmentMisplaced"), "a note past the end"
+    let name: Vec<u8> = patched(section_at(1) + SH_NAME_AT, SHSTRTAB.len, 4)
+    assert refusal(@name).eq("NameUnterminated"), "a name at .shstrtab's end"
+    0
+
+[[test]]
+fn test_elf_strip_refuses_an_output_shorter_than_its_header() -> i32
+    var elf: Vec<u8> = synthetic()
+    endian_write_int_le(@&elf, E_PHOFF_AT, 0, 8)
+    endian_write_int_le(@&elf, E_EHSIZE_AT, 0, 2)
+    endian_write_int_le(@&elf, E_PHNUM_AT, 0, 2)
+    endian_write_int_le(@&elf, section_at(1) + SH_FLAGS_AT, 0, 8)
+    endian_write_int_le(@&elf, section_at(6) + SH_FLAGS_AT, 0, 8)
+    assert refusal(@elf).eq("NoRoomForHeader"), "nothing loaded: 16 bytes of names"
+    0
+
+[[test]]
+fn test_elf_strip_refuses_more_sections_than_e_shnum_holds() -> i32
+    var elf: Vec<u8> = vec_new<u8>()
+    let names_at: i64 = EHDR_SIZE + MAX_SECTIONS * SHDR_SIZE
+    ehdr(@&elf, 0, 0, EHDR_SIZE, MAX_SECTIONS, 1)
+    for i in 0..MAX_SECTIONS
+        shdr(@&elf, section(0, 1, SHF_ALLOC, 0, 0))
+    endian_write_int_le(@&elf, EHDR_SIZE + SHDR_SIZE + 24, names_at, 8)
+    endian_write_int_le(@&elf, EHDR_SIZE + SHDR_SIZE + SH_SIZE_AT, 1, 8)
+    elf.push(0)
+    assert refusal(@elf).eq("TableTooLarge"), "65535 kept and .shstrtab"
+    0

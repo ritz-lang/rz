@@ -12,6 +12,11 @@
 #     sha256 = "<64 lowercase hex digits>"
 #     mode = "exec"
 #
+# A format 1 index (projects/indium/docs/PACKAGES.md section 2.2), what
+# `rz package` writes, adds `format = 1`, a `[build]` table saying what it
+# was built from and a `unit` build key per file. Those keys are known only
+# with `format = 1`; an index without it is the one above.
+#
 # It is parsed only once its signature holds (pkg_chain.ritz), and refused
 # whole: a key it should not have, a path outside the system's own
 # directories or a file `replaces` does not name is no package.
@@ -36,6 +41,12 @@ const MAX_VERSION_LEN: i64 = 64
 const MAX_PATH_LEN: i64 = 1024
 const MAX_COMPONENT_LEN: i64 = 255
 const DIGEST_HEX_LEN: i64 = 64
+const COMMIT_HEX_LEN: i64 = 40
+const TOOLCHAIN_HEX_LEN: i64 = 16
+const MAX_WORD_LEN: i64 = 64
+
+# The one format with a build record.
+pub const FORMAT: i64 = 1
 
 const FIRST_VISIBLE: u8 = 0x21
 const LAST_VISIBLE: u8 = 0x7e
@@ -51,6 +62,13 @@ const PROTECTED_DIRS: [2]StrView = ["/etc/keys", "/etc/packages"]
 
 const TOP_KEYS: [5]StrView = ["name", "version", "sequence", "replaces", "file"]
 const FILE_KEYS: [3]StrView = ["path", "sha256", "mode"]
+const FORMAT_1_TOP_KEYS: [7]StrView = [
+    "format", "name", "version", "sequence", "replaces", "build", "file",
+]
+const FORMAT_1_FILE_KEYS: [4]StrView = ["path", "sha256", "mode", "unit"]
+const BUILD_KEYS: [7]StrView = [
+    "commit", "dirty", "tree", "toolchain", "profile", "target", "built_on",
+]
 
 # What a file is installed as.
 pub enum FileMode
@@ -75,6 +93,45 @@ fn mode_named(text: StrView) -> Option<FileMode>
         "data" => Some(FileMode.Data)
         _ => None
 
+# Where a package was built: on Indium, or cross-built on a Linux host.
+pub enum BuiltOn
+    Linux
+    Harland
+
+impl BuiltOn
+    pub fn name(self: BuiltOn) -> StrView
+        match self
+            Linux => "linux"
+            Harland => "harland"
+
+fn built_on_named(text: StrView) -> Option<BuiltOn>
+    match text
+        "linux" => Some(BuiltOn.Linux)
+        "harland" => Some(BuiltOn.Harland)
+        _ => None
+
+# What a format 1 package was built from, and how.
+pub struct BuildRecord
+    commit: String              # the tree's commit, 40 lowercase hex digits
+    dirty: bool                 # the tree had edits the commit does not hold
+    tree: [32]u8                # the key of the package's input closure
+    toolchain: String           # the toolchain's source key, 16 lowercase hex digits
+    profile: String
+    target: String              # the target triple
+    built_on: BuiltOn
+
+impl BuildRecord
+    fn table(self: @BuildRecord) -> TomlValue
+        var fields: Vec<TomlEntry> = vec_new<TomlEntry>()
+        fields.push(toml_entry("commit", TomlValue.Text(self.commit.clone())))
+        fields.push(toml_entry("dirty", TomlValue.Boolean(self.dirty)))
+        fields.push(toml_entry("tree", TomlValue.Text(hex_encode(@self.tree))))
+        fields.push(toml_entry("toolchain", TomlValue.Text(self.toolchain.clone())))
+        fields.push(toml_entry("profile", TomlValue.Text(self.profile.clone())))
+        fields.push(toml_entry("target", TomlValue.Text(self.target.clone())))
+        fields.push(toml_entry("built_on", TomlValue.Text(string_from(self.built_on.name()))))
+        TomlValue.Table(fields)
+
 # Why a path is not one a package installs.
 pub enum PathError
     Malformed           # not absolute and normal, too long, or not visible ASCII
@@ -92,6 +149,9 @@ impl PathError
 pub enum IndexError
     Syntax(TomlError)           # it is not TOML
     UnknownKey(String)
+    BadFormat(i64)              # a `format` that is not FORMAT
+    BadBuild(StrView)           # the `[build]` key whose value is not one
+    BadUnit(String)             # the path whose `unit` is not a key
     Missing(StrView)            # the key that is absent
     WrongType(StrView)          # the key whose value has the wrong type
     BadName(String)
@@ -113,6 +173,9 @@ impl IndexError
         match *self
             Syntax(e) => format_into(@&out, "index is not TOML: {e.message()} at line {e.line}")
             UnknownKey(k) => format_into(@&out, "index has an unknown key `{k.as_view()}`")
+            BadFormat(n) => format_into(@&out, "index format {n} is not {FORMAT}")
+            BadBuild(k) => format_into(@&out, "index's `build.{k}` is not one")
+            BadUnit(p) => format_into(@&out, "{p.as_view()} has no unit key")
             Missing(k) => format_into(@&out, "index has no `{k}`")
             WrongType(k) => format_into(@&out, "index's `{k}` has the wrong type")
             BadName(n) => format_into(@&out, "`{n.as_view()}` is not a package name")
@@ -133,6 +196,7 @@ pub struct PackageFile
     path: String                # absolute, in the system dataset
     digest: [32]u8              # its bytes' SHA-256
     mode: FileMode
+    unit: Option<[32]u8>        # its build key: Some exactly in a format 1 index
 
 # What a package is and installs.
 pub struct PackageIndex
@@ -140,9 +204,12 @@ pub struct PackageIndex
     version: String
     sequence: i64               # rises with every release of `name`
     files: Vec<PackageFile>
+    build: Option<BuildRecord>  # Some exactly in a format 1 index
 
 impl PackageIndex
-    # The text parse_index reads back to this index, for a signer.
+    # The text parse_index reads back to this index, for a signer. A file's
+    # unit is written only with a build record: an index without one is the
+    # format that has no unit key.
     pub fn text(self: @PackageIndex) -> Result<String, TomlWriteError>
         var replaces: Vec<TomlValue> = vec_new<TomlValue>()
         var files: Vec<TomlValue> = vec_new<TomlValue>()
@@ -153,12 +220,23 @@ impl PackageIndex
             fields.push(toml_entry("path", TomlValue.Text(file.path.clone())))
             fields.push(toml_entry("sha256", TomlValue.Text(hex_encode(@file.digest))))
             fields.push(toml_entry("mode", TomlValue.Text(string_from(file.mode.name()))))
+            match file.unit
+                Some(unit) =>
+                    if self.build.is_some()
+                        fields.push(toml_entry("unit", TomlValue.Text(hex_encode(@unit))))
+                None => pass
             files.push(TomlValue.Table(fields))
         var top: Vec<TomlEntry> = vec_new<TomlEntry>()
+        match self.build
+            Some(_) => top.push(toml_entry("format", TomlValue.Integer(FORMAT)))
+            None => pass
         top.push(toml_entry("name", TomlValue.Text(self.name.clone())))
         top.push(toml_entry("version", TomlValue.Text(self.version.clone())))
         top.push(toml_entry("sequence", TomlValue.Integer(self.sequence)))
         top.push(toml_entry("replaces", TomlValue.Array(replaces)))
+        match self.build
+            Some(record) => top.push(toml_entry("build", record.table()))
+            None => pass
         top.push(toml_entry("file", TomlValue.Array(files)))
         let doc: TomlDocument = TomlDocument { entries: top }
         var out: String = string_new()
@@ -170,7 +248,10 @@ pub fn parse_index(bytes: [u8]) -> Result<PackageIndex, IndexError>
     let doc: TomlDocument = match toml_parse(strview_from_bytes(bytes))
         Ok(d) => d
         Err(e) => return Err(IndexError.Syntax(e))
-    check_keys(doc.entries(), @TOP_KEYS)?
+    let format: IndexFormat = format_of(doc.get("format"))?
+    match format
+        Plain => check_keys(doc.entries(), @TOP_KEYS)?
+        Built => check_keys(doc.entries(), @FORMAT_1_TOP_KEYS)?
     let name: StrView = text_of(doc.get("name"), "name")?
     if not is_package_name(name)
         return Err(IndexError.BadName(string_from(name)))
@@ -184,26 +265,96 @@ pub fn parse_index(bytes: [u8]) -> Result<PackageIndex, IndexError>
         None => return Err(IndexError.WrongType("sequence"))
     if sequence < 1
         return Err(IndexError.BadSequence(sequence))
-    let files: Vec<PackageFile> = parse_files(array_of(doc.get("file"), "file")?)?
+    let build: Option<BuildRecord> = match format
+        Plain => None
+        Built => Some(parse_build(doc.get("build"))?)
+    let files: Vec<PackageFile> = parse_files(array_of(doc.get("file"), "file")?, format)?
     check_replaces(array_of(doc.get("replaces"), "replaces")?, @files)?
     Ok(PackageIndex {
         name: string_from(name), version: string_from(version), sequence: sequence, files: files,
+        build: build,
     })
 
-fn parse_files(tables: [TomlValue]) -> Result<Vec<PackageFile>, IndexError>
+# Which layout an index is.
+enum IndexFormat
+    Plain                       # no `format` key: no build record, no unit keys
+    Built                       # `format = 1`: a [build] table and a unit per file
+
+# The format the index's `format` value names: Plain when it has none.
+fn format_of(value: Option<@TomlValue>) -> Result<IndexFormat, IndexError>
+    let given: @TomlValue = match value
+        Some(v) => v
+        None => return Ok(IndexFormat.Plain)
+    let number: Option<i64> = given.get_integer()
+    match number
+        Some(n) =>
+            if n != FORMAT
+                return Err(IndexError.BadFormat(n))
+            Ok(IndexFormat.Built)
+        None => Err(IndexError.WrongType("format"))
+
+fn parse_build(value: Option<@TomlValue>) -> Result<BuildRecord, IndexError>
+    let table: @TomlValue = needed(value, "build")?
+    if not table.is_table()
+        return Err(IndexError.WrongType("build"))
+    check_keys(table.fields(), @BUILD_KEYS)?
+    let commit: StrView = text_of(table.get_field("commit"), "commit")?
+    if not is_lower_hex(commit, COMMIT_HEX_LEN)
+        return Err(IndexError.BadBuild("commit"))
+    let marked: @TomlValue = needed(table.get_field("dirty"), "dirty")?
+    let flagged: Option<bool> = marked.get_bool()
+    let dirty: bool = match flagged
+        Some(b) => b
+        None => return Err(IndexError.WrongType("dirty"))
+    let tree: [32]u8 = match digest_from(text_of(table.get_field("tree"), "tree")?)
+        Some(d) => d
+        None => return Err(IndexError.BadBuild("tree"))
+    let toolchain: StrView = text_of(table.get_field("toolchain"), "toolchain")?
+    if not is_lower_hex(toolchain, TOOLCHAIN_HEX_LEN)
+        return Err(IndexError.BadBuild("toolchain"))
+    let profile: StrView = text_of(table.get_field("profile"), "profile")?
+    if not is_word(profile)
+        return Err(IndexError.BadBuild("profile"))
+    let target: StrView = text_of(table.get_field("target"), "target")?
+    if not is_word(target)
+        return Err(IndexError.BadBuild("target"))
+    let built_on: BuiltOn = match built_on_named(text_of(table.get_field("built_on"), "built_on")?)
+        Some(b) => b
+        None => return Err(IndexError.BadBuild("built_on"))
+    Ok(BuildRecord {
+        commit: string_from(commit), dirty: dirty, tree: tree, toolchain: string_from(toolchain),
+        profile: string_from(profile), target: string_from(target), built_on: built_on,
+    })
+
+# Whether `text` is `len` lowercase hex digits.
+pub fn is_lower_hex(text: StrView, len: i64) -> bool
+    if text.len != len
+        return false
+    for b in text
+        if not ('0' <= b <= '9' or 'a' <= b <= 'f')
+            return false
+    true
+
+# Whether `text` is a profile's or a target's name: visible, and not long.
+fn is_word(text: StrView) -> bool
+    not text.is_empty() and text.len <= MAX_WORD_LEN and is_visible(text)
+
+fn parse_files(tables: [TomlValue], format: IndexFormat) -> Result<Vec<PackageFile>, IndexError>
     if tables.len == 0
         return Err(IndexError.Empty)
     if tables.len > MAX_FILES
         return Err(IndexError.TooManyFiles(tables.len))
     var files: Vec<PackageFile> = vec_new<PackageFile>()
     for i in 0..tables.len
-        files.push(parse_file(@tables[i])?)
+        files.push(parse_file(@tables[i], format)?)
     Ok(files)
 
-fn parse_file(table: @TomlValue) -> Result<PackageFile, IndexError>
+fn parse_file(table: @TomlValue, format: IndexFormat) -> Result<PackageFile, IndexError>
     if not table.is_table()
         return Err(IndexError.WrongType("file"))
-    check_keys(table.fields(), @FILE_KEYS)?
+    match format
+        Plain => check_keys(table.fields(), @FILE_KEYS)?
+        Built => check_keys(table.fields(), @FORMAT_1_FILE_KEYS)?
     let path: StrView = text_of(table.get_field("path"), "path")?
     match check_path(path)
         Ok(_) => pass
@@ -214,7 +365,16 @@ fn parse_file(table: @TomlValue) -> Result<PackageFile, IndexError>
     let mode: FileMode = match mode_named(text_of(table.get_field("mode"), "mode")?)
         Some(m) => m
         None => return Err(IndexError.BadMode(string_from(path)))
-    Ok(PackageFile { path: string_from(path), digest: digest, mode: mode })
+    let unit: Option<[32]u8> = match format
+        Plain => None
+        Built => Some(unit_of(table, path)?)
+    Ok(PackageFile { path: string_from(path), digest: digest, mode: mode, unit: unit })
+
+# The unit key of the file table `table`, at `path`.
+fn unit_of(table: @TomlValue, path: StrView) -> Result<[32]u8, IndexError>
+    match digest_from(text_of(table.get_field("unit"), "unit")?)
+        Some(d) => Ok(d)
+        None => Err(IndexError.BadUnit(string_from(path)))
 
 # Ok when `replaces` and `files` name the same paths, no two files one.
 fn check_replaces(replaces: [TomlValue], files: @Vec<PackageFile>) -> Result<(), IndexError>
