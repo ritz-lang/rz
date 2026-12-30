@@ -104,13 +104,20 @@ def _live_slots_decode_and_free_ones_are_skipped():
 def _per_cpu_lines_show_slots_not_slot_plus_one():
     """Per cpu lines show slots not slot plus one."""
     st = sd.PerCpu(cur=[1, 0], draining=[0, 1], kick=[1, 0], move=[0, 4], next=[3, 0],
-                   rank=[2, 0], repick=[0, 1], idle=[0, 1])
+                   rank=[2, 0], repick=[0, 1], idle=[0, 1], queued=[2, 0])
     assert sd.format_per_cpu(2, st) == [
-        "cpu 0: cur slot   0 draining 0 kick_pending 1 move slot  -1 next slot   2 "
-        "rank_to_beat 2 repick 0 idle 0",
-        "cpu 1: cur slot  -1 draining 1 kick_pending 0 move slot   3 next slot  -1 "
-        "rank_to_beat 0 repick 1 idle 1",
+        "cpu 0: cur slot   0 draining 0 kick_pending 1 mbox queued 2 move slot  -1 "
+        "next slot   2 rank_to_beat 2 repick 0 idle 0",
+        "cpu 1: cur slot  -1 draining 1 kick_pending 0 mbox queued 0 move slot   3 "
+        "next slot  -1 rank_to_beat 0 repick 1 idle 1",
     ]
+
+
+def _mbox_queued_is_what_was_posted_and_not_taken():
+    """A FORWARD posted to a BSP that never takes it (the BSP stuck) shows as
+    its ring's tail past its head; `on 0` alone reads the same for a call
+    the BSP took and is running."""
+    assert sd.mbox_queued([5, 3], [7, 3]) == [2, 0]
 
 
 def _irq_lines_show_the_climb_between_readings():
@@ -222,6 +229,8 @@ def _kernel_state_reads_guest_memory_through_any_runner():
     assert sum("pid    9 blocked  block wait" in line and "dash" in line for line in lines) == 2
     assert "stacks, kernel mode:" in lines
     assert sum(line.strip().startswith("proc_next_pid ") for line in lines) == 2
+    assert {"mbox_head", "mbox_tail"} <= set(sd.SYMBOLS)
+    assert sum("mbox queued 0" in line for line in lines) == 4
     assert missing[0].startswith("stall dump: no symbol for procs")
 
 
@@ -291,6 +300,7 @@ CHECKS = [
     ("hmp x output becomes little endian bytes", (_hmp_x_output_becomes_little_endian_bytes,)),
     ("live slots decode and free ones are skipped", (_live_slots_decode_and_free_ones_are_skipped,)),
     ("per cpu lines show slots not slot plus one", (_per_cpu_lines_show_slots_not_slot_plus_one,)),
+    ("mbox queued is what was posted and not taken", (_mbox_queued_is_what_was_posted_and_not_taken,)),
     ("irq lines show the climb between readings", (_irq_lines_show_the_climb_between_readings,)),
     ("info lapic keeps the timer and interrupt state", (_info_lapic_keeps_the_timer_and_interrupt_state,)),
     ("proc layout is the one the ritz layout test checks", (_proc_layout_is_the_one_the_ritz_layout_test_checks,)),
