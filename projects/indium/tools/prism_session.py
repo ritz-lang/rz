@@ -1029,10 +1029,14 @@ LAST_EXIT = typed_line("exit")
 # `--long-line`: a command typed on the bottom row, where the numbered lines
 # left the prompt, that reaches LONG_INTO_ROW cells into its third row:
 # rzsh wraps it as the terminal does, so the rows from the prompt down show
-# every letter, and so does echo's output. Each letter is a key, so it is
-# no longer than that.
+# every letter. Then Home, past `echo `, and an X inserted in the first
+# row: the editor must move back across the rows and redraw all three in
+# place, and echo's output shows the X and every letter. Each letter is a
+# key, so the command is no longer than that.
 LONG_ROWS = 3
 LONG_INTO_ROW = 10
+LONG_INSERT = "X"
+LONG_EDIT = "home " + " ".join(["right"] * len("echo ")) + " shift-x"
 LONG_RUN = "ret"
 
 
@@ -6657,6 +6661,15 @@ def watch(args: argparse.Namespace) -> int:
                 if long_line_shown(lines, long_text):
                     save(shots, "long-line", shot, text)
                     print("LONG LINE every letter on the rows it wraps to")
+                    fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LONG_EDIT))
+                    long_text = LONG_INSERT + long_text
+                    phase = "long-edited"
+                time.sleep(0.1)
+                continue
+            if phase == "long-edited":
+                if long_line_shown(lines, long_text):
+                    save(shots, "long-edited", shot, text)
+                    print("LONG LINE an insert in its first row redraws every row")
                     fbcon_screen.send_keys(qmp, fbcon_screen.parse_keys(LONG_RUN))
                     phase = "long-run"
                 time.sleep(0.1)

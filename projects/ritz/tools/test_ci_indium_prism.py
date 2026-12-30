@@ -1490,6 +1490,13 @@ def _reads_a_long_line_wrapped_at_the_bottom():
     assert not ps.long_output_shown(above + rows + out, letters), "no prompt after it yet"
     keys = ps.long_keys("ab")
     assert keys == "e c h o spc a b", keys
+    edited = ps.LONG_INSERT + letters
+    typed_x = "~> echo " + edited
+    rows_x = [typed_x[i:i + width] for i in range(0, len(typed_x), width)]
+    assert len(rows_x) == ps.LONG_ROWS, "the X keeps it on three rows"
+    assert ps.long_line_shown(above + rows_x, edited)
+    assert not ps.long_line_shown(above + rows, edited), "no X yet"
+    assert ps.LONG_EDIT == "home right right right right right shift-x"
 
 
 def _tells_a_client_frame_from_the_session_terminal():
