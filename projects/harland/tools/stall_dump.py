@@ -71,6 +71,8 @@ SYMBOLS = (
     "irq_cpu_counts",
     "irq_vector_counts",
     "mbox_draining",
+    "mbox_head",
+    "mbox_tail",
     "pc_kick_pending",
     "sched_move_slot",
     "proc_slot_used",
@@ -210,6 +212,15 @@ class PerCpu:
     rank: list[int]
     repick: list[int]
     idle: list[int]
+    queued: list[int]       # mailbox messages posted and not yet taken (mbox_queued)
+
+
+def mbox_queued(head: list[int], tail: list[int]) -> list[int]:
+    """Each CPU's mailbox messages posted (sync/mbox.ritz mbox_tail) and not
+    taken (mbox_head). A process moved to a CPU is `on` it from before the
+    post, so a FORWARD the BSP never took reads `on 0` as a forwarded call
+    it is running does; this tells them apart."""
+    return [t - h for h, t in zip(head, tail)]
 
 
 def format_per_cpu(cpus: int, st: PerCpu) -> list[str]:
@@ -218,7 +229,7 @@ def format_per_cpu(cpus: int, st: PerCpu) -> list[str]:
     for c in range(cpus):
         lines.append(
             f"cpu {c}: cur slot {st.cur[c] - 1:3} draining {st.draining[c]} "
-            f"kick_pending {st.kick[c]} move slot {st.move[c] - 1:3} "
+            f"kick_pending {st.kick[c]} mbox queued {st.queued[c]} move slot {st.move[c] - 1:3} "
             f"next slot {st.next[c] - 1:3} rank_to_beat {st.rank[c]} repick {st.repick[c]} "
             f"idle {st.idle[c]}"
         )
@@ -352,6 +363,8 @@ def scheduling_lines(mon: HmpRunner, syms: dict[str, Symbol], cpus: int) -> list
         rank=ints(read_symbol(mon, syms["proc_rank_to_beat"]), 4, cpus),
         repick=ints(read_symbol(mon, syms["proc_repick"]), 4, cpus),
         idle=ints(read_symbol(mon, syms["pc_idle"]), 4, cpus),
+        queued=mbox_queued(ints(read_symbol(mon, syms["mbox_head"]), 8, cpus),
+                           ints(read_symbol(mon, syms["mbox_tail"]), 8, cpus)),
     )
     return head + lines + format_per_cpu(cpus, st)
 

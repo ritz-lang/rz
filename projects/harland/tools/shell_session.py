@@ -604,13 +604,21 @@ PROGRESS = []
 WRAP = b"\r\n"
 
 
+# A whole service line (SERVICE_LINE's shape, through its `\r\n`), as it lands
+# between two bytes of an echo: the service wrote it while rzsh was echoing.
+# Its first byte, `[`, is never WRAP's, so a gap of wraps and service lines
+# reads one way only and the pattern does not backtrack across a long line.
+_SERVICE_LINE_BYTES = rb"\[[^\]\r\n]+\] [^\r\n]*\r\n"
+
+
 def _echo_pattern(line: bytes) -> re.Pattern | None:
-    """The echo of a typed `line`, with a WRAP allowed after any byte but the
-    last; None for an empty line, which has no echo to join."""
+    """The echo of a typed `line`, with a gap of WRAPs and whole service lines
+    allowed after any byte but the last, each gap a group of its own; None
+    for an empty line, which has no echo to join."""
     if not line:
         return None
-    wrap = b"(?:" + re.escape(WRAP) + b")?"
-    return re.compile(wrap.join(re.escape(line[i:i + 1]) for i in range(len(line))))
+    gap = b"((?:" + re.escape(WRAP) + b"|" + _SERVICE_LINE_BYTES + b")*)"
+    return re.compile(gap.join(re.escape(line[i:i + 1]) for i in range(len(line))))
 
 
 class Console:
@@ -641,6 +649,8 @@ class Console:
         """Once the echo of the line last typed is in buf, undo the wraps
         rzsh put in it, so the echo is one line however wide the console
         is: the first `\\r\\n` after a command is where its output starts.
+        A service line that landed inside the echo goes before it, a line of
+        its own, as if logged before the command was typed (_after_echo).
         Only that echo is joined, and only once."""
         if self.echo is None:
             return
@@ -648,8 +658,14 @@ class Console:
         if found is None:
             return
         self.echo = None
-        joined = found.group().replace(WRAP, b"")
-        self.buf = self.buf[:found.start()] + joined + self.buf[found.end():]
+        echo, logged, at = b"", b"", found.start()
+        for n in range(1, len(found.groups()) + 1):
+            start, end = found.span(n)
+            echo += self.buf[at:start]
+            logged += b"".join(ln + WRAP for ln in self.buf[start:end].split(WRAP) if ln)
+            at = end
+        echo += self.buf[at:found.end()]
+        self.buf = self.buf[:found.start()] + logged + echo + self.buf[found.end():]
 
     def _find(self, marker) -> tuple[int, int] | None:
         """Where marker (bytes, or a compiled pattern such as PROMPT) is in
