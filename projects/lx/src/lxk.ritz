@@ -49,7 +49,9 @@ import lib.fd {
     SetflError, SyncPlan, access_of_flags, FD_CAP, FD_CHUNK, FD_OPEN_DEFAULT,
 }
 import lib.ticketlock { TicketLock }
-import lib.sigqueue { sig_bit, Dispositions, Notice, SharedPending, SignalQueue, SIG_DFL, SIG_IGN }
+import lib.sigqueue {
+    sig_bit, Admit, Dispositions, Notice, SharedPending, SignalQueue, SIG_DFL, SIG_IGN, SI_USER,
+}
 import lib.ptimer { Notify, TimerError, TimerEvent, TimerTable, parse_sigevent, PTIMER_CAP }
 import lib.sched {
     Ask, CpuLoads, Placer, Policy, RtBudget, RunQueues, RunState, SchedParam, SliceEnds,
@@ -152,7 +154,8 @@ import lib.layout {
     LINUX_TIMERFD_CREATE, LINUX_EVENTFD, LINUX_TIMERFD_SETTIME, LINUX_TIMERFD_GETTIME,
     LINUX_TIMER_CREATE, LINUX_TIMER_SETTIME, LINUX_TIMER_GETTIME, LINUX_TIMER_GETOVERRUN,
     LINUX_TIMER_DELETE, LINUX_SIGNALFD4, LINUX_EVENTFD2, LINUX_PRLIMIT64, ENXIO, ENOSPC, EOVERFLOW,
-    LINUX_RT_SIGPENDING, LINUX_RT_SIGQUEUEINFO, LINUX_RT_SIGTIMEDWAIT, LINUX_STATFS, LINUX_CREAT,
+    LINUX_RT_SIGPENDING, LINUX_RT_SIGQUEUEINFO, LINUX_RT_TGSIGQUEUEINFO, LINUX_RT_SIGTIMEDWAIT,
+    LINUX_STATFS, LINUX_CREAT,
     LINUX_FTRUNCATE, NATIVE_FTRUNCATE, LINUX_PREAD64, LINUX_PWRITE64, LINUX_READV, LINUX_MREMAP,
     LINUX_MADVISE, LINUX_RT_SIGSUSPEND, LINUX_PREADV, LINUX_PWRITEV, LINUX_PREADV2,
     LINUX_PWRITEV2, LINUX_IO_URING_SETUP, declined, EINTR, LINUX_GETCWD, LINUX_LSEEK,
@@ -283,9 +286,9 @@ import lib.rtnl {
 }
 import lib.proc {
     next_after, next_run, pick_wait, sig_fate, signal_exit_code, status_exited,
-    status_signaled, status_stopped, child_signal, c_int, wait_target, ChildSignal, ChildState,
-    HeldWait, NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow, WaitTarget, WaitBy,
-    STATUS_CONTINUED,
+    status_signaled, status_stopped, child_signal, c_int, core_by_default, wait_target,
+    ChildSignal, ChildState, HeldWait, NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow,
+    WaitTarget, WaitBy, STATUS_CONTINUED,
 }
 import lib.ttyline { is_terminal, line_event, LineEvent, LineNews }
 import lib.membarrier { Barrier, BarrierError, Registrations }
@@ -8484,7 +8487,8 @@ fn kill_task(slot: i64, sig: i64)
     g_run[slot].sleep_until = 0
     if not g_tasks[slot].thread
         g_reclocks.drop_owner(g_tasks[slot].tgid)
-    g_tasks[slot].status = status_signaled(sig)
+    let core: bool = core_by_default(sig) and g_tasks[slot].limits.dumps_core()
+    g_tasks[slot].status = status_signaled(sig, core)
     set_kind(slot, RunKind.Zombie)
     g_tasks[slot].retry = false
     g_tasks[slot].stopped = false
@@ -8650,29 +8654,73 @@ fn interrupt_wait(slot: i64, sig: i64)
 fn signal_process(slot: i64, sig: i64)
     let _sent: bool = to_process(g_tasks[slot].tgid, sig, None)
 
-# Send `sig`, with siginfo `item` when it has one, to process `group`: a
-# thread that takes it now gets it; when every thread blocks it, the
-# process holds it for the first that unblocks or waits for it. False when
-# the siginfo found no room (sigqueue's EAGAIN).
-fn to_process(group: i64, sig: i64, item: Option<Notice>) -> bool
+# Send `sig`, with siginfo `offered` when it has one, to process `group`:
+# a thread that takes it now gets it; when every thread blocks it, the
+# process holds it for the first that unblocks or waits for it. A siginfo
+# with no room, under RLIMIT_SIGPENDING or in a queue, is lost, or the send
+# fails (false, EAGAIN) when the siginfo needs room.
+fn to_process(group: i64, sig: i64, offered: Option<Notice>) -> bool
     let first: i64 = match group_target(group)
         Some(t) => t
         None => return true
+    let item: Option<Notice> = match admitted(first, offered)
+        Admit.Keep(n) => Some(n)
+        Admit.Lose => None
+        Admit.Refuse => return false
     let taker: Option<i64> = process_target(group, sig)
     let slot: i64 = match taker
         Some(t) => t
         None =>
             if sig == SIGCONT_NUM
                 cont_process(group)
-            return g_tasks[sighand_of(first)].shared.hold(sig, item)
+            let holder: i64 = sighand_of(first)
+            if g_tasks[holder].shared.hold(sig, item)
+                return true
+            if needs_room(item)
+                return false
+            return g_tasks[holder].shared.hold(sig, None)
     match item
         Some(n) =>
-            match queue_notice(slot, n)
-                NoticeFate.Full => return false
-                NoticeFate.Queued | NoticeFate.Unneeded => pass
+            if not offer_notice(slot, n)
+                return false
         None => pass
     apply_sig(slot, sig)
     true
+
+# Queue siginfo `item` for task `slot` when a handler or a wait will read
+# it. False when it finds no room and the send must fail.
+fn offer_notice(slot: i64, item: Notice) -> bool
+    match queue_notice(slot, item)
+        NoticeFate.Full => not item.needs_room()
+        NoticeFate.Queued | NoticeFate.Unneeded => true
+
+# Whether a send of siginfo `item` fails when it finds no room.
+fn needs_room(item: Option<Notice>) -> bool
+    match item
+        Some(n) => n.needs_room()
+        None => false
+
+# The siginfo process `group` holds: its threads' and its own.
+fn notices_held(group: i64) -> i64
+    var held: i64 = 0
+    var holder: Option<i64> = None
+    for i in 0..g_task_top
+        if task_live(i) and g_tasks[i].tgid == group
+            held += g_tasks[i].notices.len()
+            holder = Some(sighand_of(i))
+    match holder
+        Some(h) => held + g_tasks[h].shared.queued()
+        None => held
+
+# What becomes of siginfo `offered` for task `slot`'s process under its
+# RLIMIT_SIGPENDING, counted per process rather than per user.
+fn admitted(slot: i64, offered: Option<Notice>) -> Admit
+    let item: Notice = match offered
+        Some(n) => n
+        None => return Admit.Lose
+    if not item.limited()
+        return Admit.Keep(item)
+    item.admit(g_tasks[slot].limits.sigpending_room(notices_held(g_tasks[slot].tgid)))
 
 # The first signal in `wanted` that task `slot`'s process holds for its
 # threads, one instance of it moved to `slot`'s own pending set with its
@@ -8783,24 +8831,16 @@ fn may_kill(slot: i64, sig: i64) -> bool
 
 # Send `sig` to every live task `chosen` picks, skipping those the caller
 # may not signal. ESRCH if `chosen` picks none, EPERM if it may signal none.
-# si_code of a signal kill sent.
-const SI_USER: i64 = 0
-# The first realtime signal: each instance queues with its siginfo.
-const SIGRTMIN_NUM: i64 = 32
 
 # Signal `sig` from the calling task to process `group`, with the siginfo
-# kill gives it: SI_USER, the sender's pid and real uid. A standard signal
-# goes without its siginfo when the queue has no room for it; a realtime
-# one does not go (false), and kill fails with EAGAIN, as on Linux.
-fn send_from_user(group: i64, sig: i64) -> bool
+# kill gives it: SI_USER, the sender's pid and real uid. It goes without
+# its siginfo when there is no room for it, so kill never fails with
+# EAGAIN, as on Linux.
+fn send_from_user(group: i64, sig: i64)
     let item: Notice = Notice {
         sig: sig, code: SI_USER, pid: self_tgid(), uid: g_tasks[g_cur].creds.ruid, value: 0
     }
-    if to_process(group, sig, Some(item))
-        return true
-    if sig >= SIGRTMIN_NUM
-        return false
-    to_process(group, sig, None)
+    let _sent: bool = to_process(group, sig, Some(item))
 
 fn signal_each(chosen: Pick, sig: i64) -> i64
     var found: bool = false
@@ -8811,7 +8851,7 @@ fn signal_each(chosen: Pick, sig: i64) -> i64
             if may_kill(i, sig)
                 sent = true
                 if sig != 0
-                    let _sent: bool = send_from_user(g_tasks[i].tgid, sig)
+                    send_from_user(g_tasks[i].tgid, sig)
     if not found
         return ESRCH
     if not sent
@@ -8931,31 +8971,55 @@ fn consume_notice(slot: i64, sig: i64)
     else
         g_tasks[slot].pending = g_tasks[slot].pending & (U64_MAX ^ bit)
 
+# The siginfo at `info` that rt_sigqueueinfo or rt_tgsigqueueinfo sends
+# as signal `sig` to `target`, a process or a thread: the caller's si_code
+# and si_value, with its pid and real uid. Only a call to the caller itself
+# may claim kill's or tkill's codes (si_code >= 0, SI_TKILL), as on Linux.
+fn queued_siginfo(sig: i64, target: i64, info: u64) -> Result<Notice, i64>
+    var raw: [SIGINFO_BYTES]u8 = [0; SIGINFO_BYTES]
+    if copy_from_user(info, @raw, SIGINFO_BYTES) < 0
+        return Err(EFAULT)
+    let code: i64 = i32_signed_at(@raw, 8)
+    if (code >= 0 or code == SI_TKILL) and target != self_pid()
+        return Err(EPERM)
+    Ok(Notice {
+        sig: sig, code: code, pid: self_tgid(), uid: g_tasks[g_cur].creds.ruid,
+        value: u64_at(@raw, 24)
+    })
+
 fn linux_sigqueue(pid: u64, number: u64, info: u64) -> i64
     if pid == 0 or number >= SIG_CAP as u64
         return EINVAL
     let named: i64 = find_pid(pid as i64)
     if not task_ok(named)
         return ESRCH
-    var raw: [SIGINFO_BYTES]u8 = [0; SIGINFO_BYTES]
-    if copy_from_user(info, @raw, SIGINFO_BYTES) < 0
-        return EFAULT
-    let code: i64 = i32_signed_at(@raw, 8)
-    if code >= 0 or code == SI_TKILL
-        return EPERM
     let sig: i64 = number as i64
+    let item: Notice = match queued_siginfo(sig, pid as i64, info)
+        Ok(n) => n
+        Err(e) => return e
     # Signal 0 sends nothing but still asks the question.
     if not may_kill(named, sig)
         return EPERM
     if sig == 0
         return 0
-    let item: Notice = Notice {
-        sig: sig, code: code, pid: self_tgid(), uid: g_tasks[g_cur].creds.ruid,
-        value: u64_at(@raw, 24)
-    }
     if not to_process(g_tasks[named].tgid, sig, Some(item))
         return EAGAIN
     0
+
+# rt_tgsigqueueinfo: rt_sigqueueinfo's siginfo to one thread, `tid` of
+# process `tgid`.
+fn linux_tgsigqueue(tgid: i64, tid: i64, number: u64, info: u64) -> i64
+    if tid <= 0 or tgid <= 0
+        return EINVAL
+    let slot: i64 = find_pid(tid)
+    if not task_ok(slot) or g_tasks[slot].tgid != tgid
+        return ESRCH
+    if number >= SIG_CAP as u64
+        return EINVAL
+    let sig: i64 = number as i64
+    match queued_siginfo(sig, tid, info)
+        Ok(item) => to_thread(slot, item)
+        Err(e) => e
 
 fn linux_kill(pid_u: u64, sig_u: u64) -> i64
     let pid: i64 = pid_u as i64
@@ -8968,8 +9032,8 @@ fn linux_kill(pid_u: u64, sig_u: u64) -> i64
             return ESRCH
         if not may_kill(named, sig)
             return EPERM
-        if sig != 0 and not send_from_user(g_tasks[named].tgid, sig)
-            return EAGAIN
+        if sig != 0
+            send_from_user(g_tasks[named].tgid, sig)
         return 0
     if pid == 0
         if not task_ok(g_cur)
@@ -8994,19 +9058,29 @@ fn linux_tkill(tgid: i64, tid_u: u64, sig_u: u64) -> i64
         return ESRCH
     if sig_u >= SIG_CAP as u64
         return EINVAL
-    let sig: i64 = sig_u as i64
+    # A thread-directed signal carries SI_TKILL and the sending process
+    # id. glibc checks both before acting on a cancellation request.
+    let item: Notice = Notice {
+        sig: sig_u as i64, code: SI_TKILL, pid: self_tgid(), uid: g_tasks[g_cur].creds.ruid,
+        value: 0
+    }
+    to_thread(slot, item)
+
+# Send `item`'s signal, with `item` as its siginfo, to task `slot` alone.
+# The siginfo is lost when there is no room for it, or the send fails
+# with EAGAIN when it needs room.
+fn to_thread(slot: i64, item: Notice) -> i64
+    let sig: i64 = item.sig
     if not may_kill(slot, sig)
         return EPERM
     if sig == 0
         return 0
-    # A thread-directed signal carries SI_TKILL and the sending process
-    # id. glibc checks both before acting on a cancellation request.
-    let item: Notice = Notice {
-        sig: sig, code: SI_TKILL, pid: self_tgid(), uid: g_tasks[g_cur].creds.ruid, value: 0
-    }
-    match queue_notice(slot, item)
-        NoticeFate.Full => return EAGAIN
-        NoticeFate.Queued | NoticeFate.Unneeded => pass
+    match admitted(slot, Some(item))
+        Admit.Keep(n) =>
+            if not offer_notice(slot, n)
+                return EAGAIN
+        Admit.Lose => pass
+        Admit.Refuse => return EAGAIN
     apply_sig(slot, sig)
     0
 
@@ -19647,6 +19721,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return 0
     if nr == LINUX_RT_SIGQUEUEINFO
         return linux_sigqueue(int_arg(a1), int_arg(a2), a3)
+    if nr == LINUX_RT_TGSIGQUEUEINFO
+        return linux_tgsigqueue(c_int(a1), c_int(a2), int_arg(a3), a4)
     if nr == LINUX_RT_SIGPENDING
         if a2 != SIGSET_BYTES or not task_ok(g_cur)
             return EINVAL

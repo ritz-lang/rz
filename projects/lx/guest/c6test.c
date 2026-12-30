@@ -1218,6 +1218,98 @@ static int status_of(i64 child) {
     return status;
 }
 
+#define SYS_rt_tgsigqueueinfo 297
+#define RLIMIT_CORE 4
+#define RLIMIT_SIGPENDING 11
+#define SI_QUEUE (-1)
+#define SIGQUIT 3
+#define SIGRTMIN_K 32
+#define SIGUSR1 10
+#define CORE_BIT 0x80
+
+/* A child that blocks every signal and sends itself each once, as LTP's
+   sighold02 does: one siginfo per signal fits. A real-time signal from
+   kill(2) with no room left still goes, without its siginfo; once
+   RLIMIT_SIGPENDING is 0, tgkill of one fails with EAGAIN (tgkill02).
+   The exit status is the first wrong step, 0 when all are right. */
+static int queue_child(void) {
+    u64 all = ~(u64)0;
+    sys4(SYS_rt_sigprocmask, 0, &all, 0, 8);
+    i64 me = sys0(SYS_getpid);
+    for (int sig = 1; sig <= 64; sig++) {
+        if (sig == 9 || sig == 19) {
+            continue;
+        }
+        if (sys2(SYS_kill, me, sig) != 0) {
+            return 1;
+        }
+    }
+    for (int i = 0; i < 8; i++) {
+        if (sys2(SYS_kill, me, SIGRTMIN_K) != 0) {
+            return 2;
+        }
+    }
+    u64 none[2] = {0, 0};
+    if (sys4(SYS_prlimit64, 0, RLIMIT_SIGPENDING, none, 0) != 0) {
+        return 3;
+    }
+    if (sys3(SYS_tgkill, me, sys0(SYS_gettid), SIGRTMIN_K + 1) != -EAGAIN) {
+        return 4;
+    }
+    return 0;
+}
+
+/* A child killed by SIGQUIT under RLIMIT_CORE `core`: its wait status. */
+static int quit_status(u64 core) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        u64 lim[2] = {core, ~(u64)0};
+        sys4(SYS_prlimit64, 0, RLIMIT_CORE, lim, 0);
+        sys2(SYS_kill, sys0(SYS_getpid), SIGQUIT);
+        sys1(SYS_exit, 99);
+    }
+    return status_of(child);
+}
+
+static void test_signal_queue(void) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, queue_child());
+    }
+    int status = status_of(child);
+    check("every signal queues once, then RLIMIT_SIGPENDING", status == 0, status);
+
+    info_signo = 0;
+    set_handler(SIGUSR1, (u64)on_info, SA_SIGINFO);
+    u64 usr1 = (u64)1 << (SIGUSR1 - 1);
+    sys4(SYS_rt_sigprocmask, 1, &usr1, 0, 8);
+    i64 info[16] = {0};
+    int *words = (int *)info;
+    words[0] = SIGUSR1;
+    words[2] = SI_QUEUE;
+    i64 r = sys4(SYS_rt_tgsigqueueinfo, sys0(SYS_getpid), sys0(SYS_gettid), SIGUSR1, info);
+    check("rt_tgsigqueueinfo to this thread",
+          r == 0 && info_signo == SIGUSR1 && info_code == SI_QUEUE, r);
+    i64 other = sys0(SYS_fork);
+    if (other == 0) {
+        for (;;) {
+            sys0(SYS_pause);
+        }
+    }
+    words[2] = 0;
+    r = sys4(SYS_rt_tgsigqueueinfo, other, other, SIGUSR1, info);
+    check("rt_tgsigqueueinfo claims kill's code only to itself", r == -EPERM, r);
+    sys2(SYS_kill, other, 9);
+    status_of(other);
+    set_default(SIGUSR1);
+
+    int dumped = quit_status(4096);
+    check("SIGQUIT dumps core under RLIMIT_CORE",
+          (dumped & 0x7f) == SIGQUIT && (dumped & CORE_BIT) != 0, dumped);
+    int plain = quit_status(0);
+    check("and not at 0", plain == SIGQUIT, plain);
+}
+
 /* lx keeps no extended attributes, so each call answers as Linux 7.0 does
    on ramfs, which has none. Bad pointers, names, flags, paths and fds come
    first, in Linux's order; then a list is empty, get/set/remove are
@@ -5828,6 +5920,7 @@ int main(void) {
     test_prctl();
     test_creds();
     test_signals();
+    test_signal_queue();
     test_futex();
     test_dev();
     test_proc();
