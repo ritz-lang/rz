@@ -73,7 +73,7 @@ import vm.runner {
     runner_state_of, runner_cpu, runner_spread, vcpu_call_of, GuestHolder, CpuDemand,
 }
 import vm.map {
-    VmMap, NptPages, NptError, NestedFault, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits,
+    VmMap, VmSpan, NptPages, NptError, NestedFault, VM_PAGE, NPT_LEAF, NPT_TABLE, leaf_bits,
     npt_device_leaf, ept_device_leaf, npf_absent, ept_absent,
 }
 import vm.vmx {
@@ -101,7 +101,8 @@ pub const VM_PER_OWNER: i64 = 2
 # NPT_PER_VM pages (vm/limits.ritz), indexed by pages taken from pmm when
 # the VM is made, and the VM limit follows the host's RAM. A page the
 # owner has not touched gets its leaf on the guest's first touch of it
-# (back_guest_page), so a guest costs the host what it uses.
+# (back_guest_page), with the rest of its 64 KiB window, so a guest costs
+# the host what it uses.
 const HYPER_BYTES_MAX: u64 = 65536
 # poll's record is fd, events, revents: eight bytes. Sixty-four is the
 # handler's cap, so a larger count is rejected before it is translated.
@@ -821,20 +822,41 @@ enum Backing
     NoMemory(DemandError)   # the host has no frame for it, or its job is at its limit
 
 # Back guest page `gpa` on a nested fault, `absent` when the walk found no
-# leaf. The owner's page is given its frame, as the owner's own first touch
-# would give it, if nothing gave it one yet (a hypercall that read it, or
-# the owner itself), and the guest's leaf names that frame. Runs on the
-# CPU of the vCPU that faulted, which need not hold the owner's tables.
+# leaf, then the rest of its FAULT_AROUND window. Runs on the faulting
+# vCPU's CPU, which need not hold the owner's tables.
 fn back_guest_page(vm: i64, gpa: u64, absent: bool) -> Backing
     let user: u64 = match g_vm[vm].map.fault_at(gpa, absent)
         NestedFault.Back(at) => at
         NestedFault.Stray => return Backing.Stray
+    let page: u64 = gpa & ~(VM_PAGE - 1)
+    match back_one(vm, page, user)
+        Backing.Backed => back_around(vm, page)
+        other => return other
+    Backing.Backed
+
+# Back the pages of the window around faulted page `page` that have no leaf
+# yet. Only the faulted page has to be backed: the first of the others that
+# cannot be ends the batch, and the guest's own touch of it decides then.
+fn back_around(vm: i64, page: u64)
+    let window: VmSpan = match g_vm[vm].map.fault_window(page)
+        Some(w) => w
+        None => return
+    for p in 0..window.bytes / VM_PAGE
+        let at: u64 = window.gpa + p * VM_PAGE
+        if at != page and pages_of(vm).leaf(at) == 0
+            match back_one(vm, at, window.user + p * VM_PAGE)
+                Backing.Backed => pass
+                _ => return
+
+# Give guest page `page` the frame of owner page `user`, giving the owner's
+# page its frame first if nothing has yet, as the owner's own touch would.
+fn back_one(vm: i64, page: u64, user: u64) -> Backing
     let pte: u64 = match owner_leaf(g_vm[vm].owner_pml4, user)
         Ok(leaf) => leaf
         Err(why) => return Backing.NoMemory(why)
     if (pte & PTE_PRESENT) == 0 or (pte & PTE_USER) == 0
         return Backing.Stray
-    match map_one(vm, gpa & ~(VM_PAGE - 1), pte & PTE_ADDR_MASK, host_page(pte))
+    match map_one(vm, page, pte & PTE_ADDR_MASK, host_page(pte))
         Ok(_) => Backing.Backed
         Err(e) =>
             match e.errno()

@@ -13,8 +13,8 @@ import vm.guest {
 }
 import vm.limits { NPT_PER_VM }
 import vm.map {
-    VmMap, NptPages, NptError, NestedFault, NPT_LEAF, NPT_TABLE, VM_PAGE, LEAF_WRITE, leaf_bits,
-    npt_device_leaf, ept_device_leaf, npf_absent, ept_absent,
+    VmMap, VmSpan, NptPages, NptError, NestedFault, NPT_LEAF, NPT_TABLE, VM_PAGE, FAULT_AROUND,
+    LEAF_WRITE, leaf_bits, npt_device_leaf, ept_device_leaf, npf_absent, ept_absent,
 }
 import vm.vmx_ctl { VMX_EPT_LEAF, VMX_EPT_TABLE }
 
@@ -428,6 +428,54 @@ fn test_a_fault_outside_the_spans_or_on_a_present_leaf_is_the_guests() -> i32
     # A present leaf that faults is a write to a page the owner may not
     # write: backing it again would change nothing.
     assert backed_page(@map, GUEST_GPA, false) == 0, "a present leaf"
+    0
+
+# The window a nested fault at `gpa` backs, as (gpa, user, bytes); bytes 0
+# when there is none.
+[[test_helper]]
+fn window_of(map: @VmMap, gpa: u64) -> VmSpan
+    match map.fault_window(gpa)
+        Some(w) => w
+        None => VmSpan { gpa: 0, user: 0, bytes: 0 }
+
+# A fault backs the aligned FAULT_AROUND window around its page, so a
+# populate of N bytes costs N / FAULT_AROUND exits, not one a page.
+[[test]]
+fn test_a_fault_backs_the_aligned_window_around_its_page() -> i32
+    var map: VmMap = VmMap.new()
+    added(@&map, GUEST_GPA, USER_VA, 64 * FAULT_AROUND)
+    let at: u64 = GUEST_GPA + 5 * FAULT_AROUND + 3 * VM_PAGE + 9
+    let w: VmSpan = window_of(@map, at)
+    assert w.gpa == GUEST_GPA + 5 * FAULT_AROUND, "starts at the window's boundary"
+    assert w.user == USER_VA + 5 * FAULT_AROUND, "its owner page lines up"
+    assert w.bytes == FAULT_AROUND, "one window"
+    0
+
+# The window never leaves the span: a page past it is not the owner's to
+# lend there.
+[[test]]
+fn test_the_fault_window_stops_at_the_span() -> i32
+    var map: VmMap = VmMap.new()
+    # Starts 3 pages into a window and ends 2 pages into another.
+    let lo: u64 = GUEST_GPA + 3 * VM_PAGE
+    added(@&map, lo, USER_VA, FAULT_AROUND + 2 * VM_PAGE - 3 * VM_PAGE)
+    let first: VmSpan = window_of(@map, lo + VM_PAGE)
+    assert first.gpa == lo, "clipped at the span's start"
+    assert first.user == USER_VA, "the span's first owner page"
+    assert first.bytes == FAULT_AROUND - 3 * VM_PAGE, "up to the window's end"
+    let last: VmSpan = window_of(@map, GUEST_GPA + FAULT_AROUND + VM_PAGE)
+    assert last.gpa == GUEST_GPA + FAULT_AROUND, "the next window"
+    assert last.user == USER_VA + FAULT_AROUND - 3 * VM_PAGE, "its owner page"
+    assert last.bytes == 2 * VM_PAGE, "clipped at the span's end"
+    0
+
+[[test]]
+fn test_a_span_smaller_than_a_window_is_its_own_window() -> i32
+    var map: VmMap = VmMap.new()
+    added(@&map, GUEST_GPA, USER_VA, 4 * VM_PAGE)
+    let w: VmSpan = window_of(@map, GUEST_GPA + 2 * VM_PAGE)
+    assert w.gpa == GUEST_GPA and w.user == USER_VA and w.bytes == 4 * VM_PAGE, "the whole span"
+    assert window_of(@map, GUEST_GPA + 4 * VM_PAGE).bytes == 0, "no window past it"
     0
 
 # SVM's EXITINFO1 is a page-fault error code: bit 0 is set when the leaf
