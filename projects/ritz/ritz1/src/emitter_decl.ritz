@@ -56,6 +56,7 @@ struct DeclTy
     var_pointee_array_elem_type: TypeKind
     var_pointee_array_elem_pointee: TypeKind
     var_pointee_array_shape: *ArrayShape
+    var_ty: *TypeRef   # the type as written: the annotation, or the one inferred from the init
 
 # Name the local's type: the struct it is, or the one it points at.
 pub fn set_decl_name(dt: *DeclTy, name: StrView)
@@ -77,6 +78,7 @@ pub fn decl_ty_from(stmt: *Stmt, dt: *DeclTy)
     dt.var_pointee_array_elem_type = stmt.var_pointee_array_elem_type
     dt.var_pointee_array_elem_pointee = stmt.var_pointee_array_elem_pointee
     dt.var_pointee_array_shape = stmt.var_pointee_array_shape
+    dt.var_ty = stmt.var_ty
 
 # `let p = @a`, `let p = @&a` and `let q = p` hold what an annotated
 # local does: N and T, so `p[i]` is an element, and the kind, so it loads as one.
@@ -654,8 +656,11 @@ fn infer_elem_ptr_ptr_let(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy) -> bool
 # `ptr_C` (`vec_as_ptr<**u8>` names "ptr_u8"): each `ptr_` is one more level,
 # packed as `let p: ***u8` packs it.  An unknown U is a `*U`, as the `*T`
 # record was before, so arithmetic on it is refused, not a byte add.
-# Returns the local's var_type.
+# A `-> **[N]..T` (a method's too) is infer_ptr_ptr_array_let's.  Returns
+# the local's var_type.
 fn infer_ptr_ptr_call_let(s: @&EmitterState, dt: *DeclTy, fd: *FnDef) -> TypeKind
+    if fd.ret_ptr_ptr != null and infer_ptr_ptr_array_let(dt, fd.ret_ptr_ptr)
+        return TypeKind.PtrPtr
     var name: StrView = fd.return_type_name
     if unnamed(name) or name.len <= 0
         return TypeKind.I64
@@ -675,6 +680,35 @@ fn infer_ptr_ptr_call_let(s: @&EmitterState, dt: *DeclTy, fd: *FnDef) -> TypeKin
     dt.var_pointee_type = TypeKind.Ptr
     dt.var_inner_pointee_type = ptr_slot_deepen((inner as i32), extra)
     TypeKind.PtrPtr
+
+# An untyped `let r = x` with `x` written `**[N]..T` (`written`: a local's,
+# a field's, a global's, a call's `-> **[N]..T`, a generic's at its instance)
+# holds what `let r: **[N]..T` does, as capture_var_type records it: N, T and
+# a plane's shape, so `(*r)[i]` is an element or a row.  False for any other
+# type.
+fn infer_ptr_ptr_array_let(dt: *DeclTy, written: *TypeRef) -> bool
+    if written.kind != TypeKind.PtrPtr or tr_depth(written) != 2 or written.pointee == null
+        return false
+    let arr: *TypeRef = written.pointee.pointee
+    if arr == null or arr.kind != TypeKind.Array
+        return false
+    dt.var_type = TypeKind.PtrPtr
+    dt.var_pointee_type = TypeKind.Ptr
+    dt.var_inner_pointee_type = tr_ptr_ptr_inner_pointee(written)
+    dt.var_inner_ref = tr_inner_ref(written)
+    match tr_shape(arr)
+        Some(nd) =>
+            dt.var_pointee_array_shape = nd
+            dt.var_pointee_array_size = nd_shape_count(nd)
+            dt.var_pointee_array_elem_type = nd.leaf_type
+            dt.var_pointee_array_elem_pointee = nd.leaf_pointee
+            set_decl_name(dt, nd.leaf_name)
+        None =>
+            dt.var_pointee_array_size = tr_count(arr) as i32
+            dt.var_pointee_array_elem_type = tr_elem_kind(arr)
+            dt.var_pointee_array_elem_pointee = tr_elem_pointee(arr)
+            set_decl_name(dt, tr_elem_name(arr))
+    true
 
 # what an un-annotated `let` or `var` holds, as far
 # as a write through it goes: `let p = @x` an `@T`, `@&x` an `@&T`, or a copy of
@@ -1736,6 +1770,12 @@ fn decl_infer_other(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy, var_type_in: Ty
 # Dispatch an untyped `let`'s initialiser on its kind (the type each names).
 pub fn decl_infer_from_init(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy, var_type_in: TypeKind) -> TypeKind
     var var_type: TypeKind = var_type_in
+    match written_tref_of(s, stmt.var_init)
+        Some(tr) =>
+            if infer_ptr_ptr_array_let(dt, tr)
+                dt.var_ty = tr
+                return TypeKind.PtrPtr
+        None => pass
     match stmt.var_init.kind
         ExprKind.Call =>
             var_type = decl_infer_call(s, stmt, dt, var_type)
@@ -1916,7 +1956,7 @@ pub fn decl_register_local(s: @&EmitterState, stmt: *Stmt, dt: *DeclTy, var_type
                 s.add_local(stmt.var_name, alloca_reg, var_type)
     s.set_local_fn_sig(stmt.var_name, fn_sig)
     s.set_local_referent_fn_sig(stmt.var_name, stmt.var_ty)
-    s.set_local_decl_ty(stmt.var_name, stmt.var_ty)
+    s.set_local_decl_ty(stmt.var_name, dt.var_ty)
     let declared: *LocalVar = match s.find_local_struct_name(stmt.var_name)
         Some(found) => found
         None => unreachable("decl_register_local registers the local it declares")

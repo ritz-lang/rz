@@ -426,7 +426,9 @@ pub fn sema_elem_ty(sm: @&Sema, b: *Expr, t: *SemaTy) -> TypeKind
     match sx_local_written_array(sm, b)
         Some(la) =>
             var lt: SemaTy
-            sema_arr_ty(@lt, la.elem.kind, la.elem.name, null)
+            match tr_shape(la)
+                Some(sh) => sema_arr_ty(@lt, sh.leaf_type, sh.leaf_name, sh)
+                None => sema_arr_ty(@lt, la.elem.kind, la.elem.name, null)
             return sema_arr_elem(@lt, t)
         None => pass
     # `h.rows[i][j]` / `(*h.rows[i])[j]` over a field `rows: [N]*[M]T`.
@@ -505,28 +507,54 @@ fn sx_held_ptr_ptr_array(sm: @&Sema, b: *Expr) -> Option<*TypeRef>
         return None
     Some(arr)
 
-# The 1-D `[N]T` that `b`, a local behind one or more `*`, is or points at,
-# from the local's type as written (the emitter's thrice_pointed_array and
-# pointed_fn_array_sig).  None for any other base.
+# The `[N]..T` that `b`, a local or one behind one or more `*`, points at,
+# from the local's type as written (the emitter's thrice_pointed_array,
+# pointed_fn_array_sig and an untyped let's or payload binding's decl_ty).
+# None for any other base, and for a local that is an array or a reference
+# itself.
 fn sx_local_written_array(sm: @&Sema, b: *Expr) -> Option<*TypeRef>
     var root: *Expr = b
     var derefs: i32 = 0
     while root.kind == ExprKind.Unary and root.op == OpKind.Deref and root.operand != null
         root = root.operand
         derefs += 1
-    if derefs == 0 or root.kind != ExprKind.Ident
+    if root.kind != ExprKind.Ident
         return None
     let v: *SemaVar = sema_find_local(sm, root.ident)?
-    var t: *TypeRef = v.tref?
+    let written: *TypeRef = v.tref?
+    if derefs == 0 and written.kind != TypeKind.Ptr and written.kind != TypeKind.PtrPtr
+        return None   # a reference's index is the flat typer's (a plane row's refusal)
+    var t: *TypeRef = written
     for level in 0..derefs
         if not sx_tref_indirects(t)
             return None
         t = t.pointee
     if t.kind != TypeKind.Array and sx_tref_indirects(t)
         t = t.pointee
-    if t.kind != TypeKind.Array or t.elem == null or t.shape != null
+    if t.kind != TypeKind.Array or t.elem == null or t == written
         return None
     Some(t)
+
+# The slot of `e`, a full-rank `(*r)[i][j]..` through a local's written
+# `**[N][M]..T` plane: an f32 / f64 leaf its own, an integer the i64 the
+# emitter widens it to, as for any plane.  None for any other index.
+fn sx_written_plane_leaf(sm: @&Sema, e: *Expr) -> Option<TypeKind>
+    var root: *Expr = e
+    var depth: i32 = 0
+    while root.kind == ExprKind.Index and root.left != null
+        if root.right == null or root.right.kind == ExprKind.Range
+            return None
+        root = root.left
+        depth += 1
+    let plane: *TypeRef = sx_local_written_array(sm, root)?
+    let sh: *ArrayShape = tr_shape(plane)?
+    if depth != sh.rank
+        return None
+    if sh.leaf_type == TypeKind.F32 or sh.leaf_type == TypeKind.F64
+        return Some(sh.leaf_type)
+    if ty_is_int(sh.leaf_type)
+        return Some(TypeKind.I64)
+    None
 
 # `t` is a pointer or reference with a pointee to read through.
 fn sx_tref_indirects(t: *TypeRef) -> bool
@@ -998,6 +1026,9 @@ fn sema_try_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
     let en: StrView = sema_tagged_enum_payload(sm.pctx, c.name, false)
     if en.ptr != null and en.len > 0
         return sema_ty_set(t, TypeKind.Struct, en, TypeKind.Void, null)
+    # A pointer payload is that pointer, as `r.unwrap()`'s is.
+    if sema_is_ptr_kind(sema_carrier_payload_ty(sm, c.name, false, t))
+        return t.kind
     sema_ty_none(t)
 
 # The name of the payload `e`, an `x?`, an `r.unwrap()` or an
@@ -2125,6 +2156,16 @@ fn sx_index_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
     let ae: TypeKind = sx_base_array_elem(sm, base)
     if ae != TypeKind.Void
         return ae
+    # `v[i]` / `(*r)[i]` of a local whose written type points at an array (an
+    # untyped let's, a payload binding's): a scalar element.
+    match sx_local_written_array(sm, base)
+        Some(la) =>
+            if la.shape == null and type_is_scalar_leaf(la.elem.kind)
+                return la.elem.kind
+        None => pass
+    match sx_written_plane_leaf(sm, e)
+        Some(leaf) => return leaf
+        None => pass
     # `p[i]` through a `*E`, E a user (unit) enum, loads the
     # `%E` (emitter_core's ptr_index_user_enum; emit_expr_index lowers it
     # `*(p + i)`), the struct-kind slot synth_slot_ty names.

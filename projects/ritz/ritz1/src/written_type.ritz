@@ -21,7 +21,7 @@ import compile_arena     # what this pass builds lives until ritz1 exits
 import sema
 import sema_type         # sema_expr_ty
 import types             # ty_int_bits
-import monomorph { ArrayArg }   # sema_payload_array's answer
+import monomorph { ArrayArg, array_arg_decode }   # a payload's array
 
 # `@x` / `@&x` of a value typed `inner`.
 fn wt_ref_to(kind: TypeKind, inner: *TypeRef) -> *TypeRef
@@ -137,10 +137,38 @@ pub fn sema_expr_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
         ExprKind.Method => wt_method_call_tref(sm, x)
         ExprKind.Cast => if x.cast_ptr_array != null then param_tref(x.cast_ptr_array) else None
         ExprKind.ArrayLit | ExprKind.ArrayFill => return wt_literal_tref(sm, x)
+        ExprKind.Binary => wt_ptr_arith_tref(sm, x)
+        ExprKind.If | ExprKind.Match => wt_arms_tref(sm, x.args as *MatchArm)
         _ => None
     match found
         Some(tr) => Some(tr)
         None => wt_value_tref(sm, x)
+
+# `p + i` / `p - i` with `p` a `**T` is a `**T`; `p - q` is a count.  Only a
+# `**`: a `*T` is the flat typer's, which a generic's body needs (`self.data
+# + i` of a `Vec<T>` instance, whose written type is the template's `*T`).
+fn wt_ptr_arith_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
+    if x.op != OpKind.Add and x.op != OpKind.Sub
+        return None
+    let t: *TypeRef = sema_expr_tref(sm, x.left)?
+    if t.kind != TypeKind.PtrPtr
+        return None
+    if x.op == OpKind.Sub and sema_expr_tref(sm, x.right).is_some()
+        return None
+    Some(t)
+
+# The `**T` the first of `arms` whose value has a written type is, as the
+# arms of an `if` or `match` that the checks pass are of one type.  Only a
+# `**`, as wt_ptr_arith_tref: anything else is the flat typer's.
+fn wt_arms_tref(sm: @&Sema, arms: *MatchArm) -> Option<*TypeRef>
+    var arm: *MatchArm = arms
+    while arm != null
+        if not arm.is_pass and arm.body != null
+            match sema_expr_tref(sm, arm.body)
+                Some(tr) => return if tr.kind == TypeKind.PtrPtr then Some(tr) else None
+                None => pass
+        arm = arm.next
+    None
 
 # --- What has no TypeRef of its own ---
 
@@ -209,9 +237,9 @@ fn wt_call_tref(callee: *FnDef) -> Option<*TypeRef>
         return None
     if callee.ret_array_param != null
         return param_tref(callee.ret_array_param)
-    if callee.ret_ptr_array != null
-        return param_tref(callee.ret_ptr_array)
-    nonnull(callee.ret_ptr_ptr)
+    if callee.ret_ptr_ptr != null   # a `-> **[N][M]T` keeps a ret_ptr_array too
+        return Some(callee.ret_ptr_ptr)
+    param_tref(nonnull(callee.ret_ptr_array)?)
 
 # `[a, b]` is a `[2]T` and `[v; n]` an `[n]T`, T their first element's type.
 fn wt_literal_tref(sm: @&Sema, x: *Expr) -> Option<*TypeRef>
@@ -248,22 +276,61 @@ pub fn named_tref(kind: TypeKind, name: StrView) -> *TypeRef
 # `scrut`: a user enum variant's field type as declared, or the `[N]T` an
 # Option / Result carries.  None for any other binding.
 pub fn arm_payload_tref(sm: @&Sema, arm: *MatchArm, scrut: *Expr) -> Option<*TypeRef>
-    if scrut == null or arm.pattern_kind != PatKind.Variant or match_lends_payload(scrut)
+    if scrut == null or arm.pattern_kind != PatKind.Variant
         return None
     if arm.pattern_inner_kind != PatKind.Ident
         return None
+    if match_lends_payload(scrut)
+        # `match @&x` lends a `*[N]T` / `**[N]T` payload as an `@&` to it.
+        let held: *TypeRef = arm_payload_tref(sm, arm, scrut.operand)?
+        if held.kind == TypeKind.Array
+            return None
+        return Some(wt_ref_to(TypeKind.MutRef, held))
+    # `match @x` binds what `match x` does.
+    let read: bool = scrut.kind == ExprKind.Unary and scrut.op == OpKind.Addr
+    let place: *Expr = if read and scrut.operand != null then scrut.operand else scrut
     var s: SemaTy
-    if sema_expr_ty(sm, scrut, @s) != TypeKind.Struct or s.name.len <= 0
+    if sema_expr_ty(sm, place, @s) != TypeKind.Struct or s.name.len <= 0
         return None
     if not is_tagged_enum_type(s.name)
         let f: *StructField = arm_payload_field(sm.pctx, s.name, arm)?
-        if f.field_type != TypeKind.Array or f.field_ty == null
+        let written: *TypeRef = nonnull(f.field_ty)?
+        if f.field_type != TypeKind.Array and not points_at_array(written)
             return None
-        return Some(f.field_ty)
-    let arr: ArrayArg = sema_payload_array(sm, arm, s.name)?
+        return Some(written)
+    let is_err: bool = arm.pattern_name.eq("Err") or arm.pattern_name.eq("None")
+    var arg: StrView = sema_tagged_arg(sm, s.name, is_err)
+    var levels: i32 = 0
+    while levels < 2 and arg.starts_with("ptr_")
+        arg = arg.skip(4)
+        levels += 1
+    let arr: ArrayArg = array_arg_decode(arg)?
     if arr.shape != null
         return None
-    Some(wt_array_of(arr.size as i64, wt_flat_tref(arr.elem, arr.name, arr.pointee)?))
+    var t: *TypeRef = wt_array_of(arr.size as i64, wt_flat_tref(arr.elem, arr.name, arr.pointee)?)
+    for level in 0..levels
+        t = wt_ref_to(if level == 0 then TypeKind.Ptr else TypeKind.PtrPtr, t)
+    Some(t)
+
+# True for a `*[N]T` or `**[N]T`.
+fn points_at_array(tr: *TypeRef) -> bool
+    var t: *TypeRef = tr
+    var levels: i32 = 0
+    while levels < 2 and (t.kind == TypeKind.Ptr or t.kind == TypeKind.PtrPtr) and t.pointee != null
+        t = t.pointee
+        levels += 1
+    levels > 0 and t.kind == TypeKind.Array
+
+# A binding Sema's flat typer left unknown (an `if` / `match` let, a payload)
+# whose written type is a `**T`: the `**` it is, so `*r` reads a pointer.
+pub fn note_written_ptr_ptr(t: *SemaTy, written: Option<*TypeRef>)
+    if t.kind != TypeKind.Unknown
+        return
+    match written
+        Some(tr) =>
+            if tr.kind == TypeKind.PtrPtr
+                sema_ty_set(t, TypeKind.PtrPtr, strview_empty(), TypeKind.Ptr, null)
+        None => pass
 
 # `*T` of the T `inner`.
 pub fn pointer_tref(inner: *TypeRef) -> *TypeRef

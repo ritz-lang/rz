@@ -365,6 +365,70 @@ fn emit_struct_payload_bind(s: @&EmitterState, arm: *MatchArm, slot_reg: i32, en
     if base != 0
         last_local_at(s, arm, s.emit_payload_ptr(base, enum_name, sel))
 
+# The `*[N]T` or `**[N]T` that `arm`'s payload is, as a param of that type
+# records it: a user enum's field, or an Option's or Result's argument spelled
+# `ptr_arrN_T` / `ptr_ptr_arrN_T`.  None for any other payload.
+fn payload_ptr_array(s: @&EmitterState, arm: *MatchArm, enum_name: StrView) -> Option<*Param>
+    if is_tagged_enum_type(enum_name)
+        let decl: StrView = tagged_payload(s, enum_name, arm_payload_sel(arm))
+        if unnamed(decl)
+            return None
+        if decl.starts_with("ptr_ptr_")
+            return ptr_ptr_array_param(array_arg_decode(decl.skip(8))?)
+        if not decl.starts_with("ptr_")
+            return None
+        return nonnull(ptr_array_arg_param(decl.skip(4)))
+    let uf: *StructField = arm_payload_field(s.sym.mono.pctx, enum_name, arm)?
+    if uf.field_type == TypeKind.PtrPtr
+        return ptr_ptr_array_param(twice_pointed_array_arg(nonnull(uf.field_ty)?)?)
+    if uf.field_type != TypeKind.Ptr
+        return None
+    nonnull(uf.ptr_array)
+
+# The 1-D `[N]T` that a written `**[N]T` points at through both levels; None
+# for any other type.
+fn twice_pointed_array_arg(tr: *TypeRef) -> Option<ArrayArg>
+    if tr.kind != TypeKind.PtrPtr or tr_depth(tr) != 2 or tr.pointee == null
+        return None
+    let arr: *TypeRef = nonnull(tr.pointee.pointee)?
+    if arr.kind != TypeKind.Array or arr.shape != null
+        return None
+    Some(ArrayArg { size: tr_count(arr) as i32, elem: tr_elem_kind(arr),
+                    pointee: tr_elem_pointee(arr), name: tr_elem_name(arr), shape: null })
+
+# A `**[N]T` param's record of the 1-D array `arr` it points at.  None for an
+# N-D one.
+fn ptr_ptr_array_param(arr: ArrayArg) -> Option<*Param>
+    if arr.shape != null
+        return None
+    let pa: *Param = compile_new<Param>()
+    pa.param_type = TypeKind.PtrPtr
+    pa.param_pointee_type = TypeKind.Ptr
+    pa.param_inner_pointee_type = TypeKind.Array as i32
+    pa.param_pointee_array_size = arr.size
+    pa.param_pointee_array_elem_type = arr.elem
+    pa.param_pointee_array_elem_pointee = arr.pointee
+    pa.param_type_name = arr.name
+    Some(pa)
+
+# Bind a `*[N]T` or `**[N]T` payload as the local a param of that type is, so
+# `v[i]` / `(*v)[i]` is element i of the array it points at.  False, emitting
+# nothing, for any other payload.
+fn emit_array_ptr_payload_bind(s: @&EmitterState, arm: *MatchArm, slot_reg: i32,
+                               enum_name: StrView) -> bool
+    let pa: *Param = match payload_ptr_array(s, arm, enum_name)
+        Some(found) => found
+        None => return false
+    let sel: i32 = user_arm_variant(s.sym.mono.pctx, enum_name, arm).unwrap_or(arm_payload_sel(arm))
+    let ptr: i32 = s.reg_as_ptr(emit_variant_payload(s, slot_reg, enum_name, sel))
+    let alloca_reg: i32 = s.next_reg()
+    s.entry_alloca_reg_begin(alloca_reg)
+    format_into(s, "ptr  ; match array pointer payload bind\n")
+    s.entry_alloca_reg_end()
+    s.emit_store_typed("ptr", ptr, alloca_reg)
+    s.add_pointer_local(arm_inner_name(arm), alloca_reg, pa)
+    true
+
 # bind `V(a)` / `Some(a)` to a copy of an array payload, at the
 # `[N]T` the variant declares (variant_array_type), as a `let a: [N]T` is
 # registered.  It was loaded as an i64 and indexed as a pointer: `a[1]` read
@@ -862,6 +926,8 @@ fn emit_arm_payload_bind(s: @&EmitterState, arm: *MatchArm, scrut_reg: i32, scru
         ptr_kind = carrier_payload_ptr_struct(s, arm, enum_name, @ptr_struct)
         if ptr_kind == TypeKind.Void and unnamed(pay_struct)
             ptr_prim = carrier_payload_ptr_primitive(s, arm, enum_name)
+    if scrut_slot != 0 and emit_array_ptr_payload_bind(s, arm, scrut_slot, enum_name)
+        return
     if unnamed(pay_struct) and ptr_kind == TypeKind.Void and scrut_slot != 0 and emit_array_payload_bind(s, arm, scrut_slot, enum_name)
         # bound, as the `[N]T` it is; it owns the payload of a scrutinee the
         # match owns.

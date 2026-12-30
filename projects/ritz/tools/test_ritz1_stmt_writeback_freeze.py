@@ -48,6 +48,7 @@ INFERRED_FIELDS = (
     "var_pointee_array_elem_type",
     "var_pointee_array_elem_pointee",
     "var_pointee_array_shape",
+    "var_ty",
 )
 
 _FIELD_ALT = "|".join(sorted(INFERRED_FIELDS, key=len, reverse=True))
