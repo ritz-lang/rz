@@ -10,15 +10,18 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.span { span_from_vec }
 
-import lib.account { Bundle, Grant }
+import lib.account { AccountId, Bundle, Grant }
 import lib.store { AccountStore, Saved }
 
 import lib.authd { Authd, AuthError, Credentials, JobId, NewAccount, REJECT_DELAY_MS }
+import lib.run_state { MAX_RUN_SESSIONS, RunSession, RunState, decode_run_state }
 import lib.serve { serve }
 import lib.throttle { MAX_FAILURES }
 import lib.wire { MAX_TEXT, Refusal, Request, decode_reply }
 
-import support.fake_host { FakeHost, as_admin, fake_authd, plain_account, staffed_authd }
+import support.fake_host { FakeHost, as_admin, fake_authd, plain_account, reopened_authd }
+import support.fake_host { staffed_authd }
+import support.run_bytes { encoded }
 
 # An account line a forged phrase would add: an administrator, below
 # aaron's, with a hash and keys of its own choosing.
@@ -337,4 +340,73 @@ fn test_serve_makes_every_change_without_an_id() -> i32
     match served(@&authd, Request.Passwd("aaron", "b", "c", 0), None)
         Changed => pass
         _ => assert false, "the second, also id 0"
+    0
+
+# mallory's own passwd, sent with id 77, makes aaron's passwd that also
+# carries 77 answer Applied: aaron's change is never made, and his client
+# is told it was.
+[[test]]
+fn test_serve_refuses_to_answer_one_callers_change_with_anothers_id() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    authd.add_user(as_admin(), plain_account("mallory", "m-pw")).unwrap()
+    let mallorys = Some(JobId { value: 50 })
+    match served(@&authd, Request.Passwd("mallory", "m-pw", "m-pw2", 77), mallorys)
+        Changed => pass
+        _ => assert false, "mallory's own change is made"
+    let aarons = Some(JobId { value: 51 })
+    match served(@&authd, Request.Passwd("aaron", "hunter2", "hunter3", 77), aarons)
+        Applied => assert false, "aaron's change is not the one applied under 77"
+        _ => pass
+    match authd.verify("aaron", "hunter3")
+        Accepted(_) => pass
+        _ => assert false, "aaron's new password stands"
+    0
+
+# An account holder already has MAX_RUN_SESSIONS sessions and logs in once
+# more: the run state then holds a count its successor refuses, so at the
+# next swap every session is lost. The login is refused, or handed on.
+[[test]]
+fn test_login_refuses_a_session_its_successor_cannot_take_up() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    let aaron: AccountId = authd.store().find("aaron").unwrap().id
+    var state: RunState = authd.run_state()
+    for i in 0..MAX_RUN_SESSIONS
+        state.sessions.push(RunSession { job: (1000 + i) as u64, account: aaron })
+    let _ = authd.resume(state)
+    match authd.login("aaron", "hunter2")
+        Ok(_) =>
+            let bytes: Vec<u8> = encoded(authd.run_state())
+            match decode_run_state(span_from_vec(@bytes))
+                Ok(s) => assert s.sessions.len() == MAX_RUN_SESSIONS + 1, "every session is handed on"
+                Err(_) => assert false, "the successor reads the state this login leaves"
+        Err(_) => pass
+    0
+
+# A guesser spends MAX_FAILURES - 1 failures on aaron, the service is
+# swapped, and the guesser tries again: the successor counts on from the
+# predecessor's failures, so the next one locks aaron out.
+[[test]]
+fn test_resume_refuses_to_reset_a_names_failures() -> i32
+    let dir = TempDir.new().unwrap()
+    var before = staffed_authd(dir.path())
+    before.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    for _ in 0..(MAX_FAILURES - 1)
+        let _ = before.verify("aaron", "guess")
+    let now: i64 = before.host().clock_ms
+    let bytes: Vec<u8> = encoded(before.run_state())
+    var after = reopened_authd(dir.path())
+    let host: @&FakeHost = after.host()
+    host.clock_ms = now
+    match decode_run_state(span_from_vec(@bytes))
+        Ok(s) =>
+            let _ = after.resume(s)
+        Err(_) => assert false, "the state reads back"
+    let _ = after.verify("aaron", "guess")
+    match after.verify("aaron", "hunter2")
+        Throttled => pass
+        _ => assert false, "the swap reset aaron's count of failures"
     0

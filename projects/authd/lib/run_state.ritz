@@ -17,9 +17,10 @@
 # Only authd writes the file, but decode still checks every length against
 # what is left before it reads, and caps every count.
 
+import ritzlib.byte_reader { ByteReader }
 import ritzlib.endian { endian_push_u16_le, endian_push_u32_le, endian_push_u64_le }
-import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.service_conn { AppliedIds, applied_ids_from }
 import ritzlib.span { span_from_vec }
@@ -37,10 +38,10 @@ pub const MAX_RUN_SESSIONS: i64 = 1024
 pub const MAX_FAILED_NAME: i64 = 256
 
 const MAGIC: StrView = "AURS"
-const SESSION_BYTES: i64 = 12
+const U32_BYTES: i64 = 4
 const U64_BYTES: i64 = 8
-# A failure's fixed fields after its name: count, last failure, lockout end.
-const FAILURE_FIXED_BYTES: i64 = 20
+const SESSION_BYTES: i64 = 12           # job (u64), account (u32)
+const FAILURE_BYTES: i64 = 22           # name length (u16), count (u32), two times (i64)
 const I64_MAX_AS_U64: u64 = 0x7FFF_FFFF_FFFF_FFFF
 
 # A session's job, and the account whose login made it.
@@ -80,10 +81,23 @@ impl RunStateError
         out
 
 impl RunState
-    # The state's bytes, as decode_run_state reads them. A name past
-    # MAX_FAILED_NAME, which no request carries, is left out.
-    pub fn encode(self: @RunState) -> Vec<u8>
+    # The state's bytes, as decode_run_state reads them; None when there is
+    # no memory for them. A name past MAX_FAILED_NAME, which no request
+    # carries, is left out. The whole length is reserved first, so no
+    # append after it can fail and leave a short state.
+    pub fn encode(self: @RunState) -> Option<Vec<u8>>
+        let applied: Vec<u8> = self.applied.to_bytes()
+        var kept: i64 = 0
+        var size: i64 = MAGIC.len + 1 + U32_BYTES + self.sessions.len() * SESSION_BYTES
+        size += U32_BYTES + U64_BYTES + applied.len()
+        for i in 0..self.failures.len()
+            let name_len: i64 = self.failures[i].name.len()
+            if name_len <= MAX_FAILED_NAME
+                kept += 1
+                size += FAILURE_BYTES + name_len
         var out: Vec<u8> = vec_new<u8>()
+        if not out.ensure_cap(size)
+            return None
         out.push_view(MAGIC)
         out.push(RUN_STATE_VERSION)
         endian_push_u32_le(@&out, self.sessions.len() as u32)
@@ -91,10 +105,6 @@ impl RunState
             let s: @RunSession = @self.sessions[i]
             endian_push_u64_le(@&out, s.job)
             endian_push_u32_le(@&out, s.account.value)
-        var kept: i64 = 0
-        for i in 0..self.failures.len()
-            if self.failures[i].name.len() <= MAX_FAILED_NAME
-                kept += 1
         endian_push_u32_le(@&out, kept as u32)
         for i in 0..self.failures.len()
             let f: @NameFailures = @self.failures[i]
@@ -106,22 +116,21 @@ impl RunState
             endian_push_u64_le(@&out, f.last_ms as u64)
             endian_push_u64_le(@&out, f.locked_until_ms as u64)
         endian_push_u64_le(@&out, self.wary_until_ms as u64)
-        let applied: Vec<u8> = self.applied.to_bytes()
         out.push_span(span_from_vec(@applied))
-        out
+        Some(out)
 
 # The run state `bytes` hold, as RunState.encode wrote them.
 pub fn decode_run_state(bytes: [u8]) -> Result<RunState, RunStateError>
-    var r = Reader { bytes: bytes, at: 0 }
-    let magic: [u8] = r.take(MAGIC.len)?
+    var r = ByteReader.new(bytes)
+    let magic: [u8] = need(r.take(MAGIC.len))?
     if not strview_from_bytes(magic).eq(MAGIC)
         return Err(RunStateError.BadMagic)
-    let version: u8 = r.read_u8()?
+    let version: u8 = need(r.read_u8())?
     if version != RUN_STATE_VERSION
         return Err(RunStateError.BadVersion(version))
     let sessions: Vec<RunSession> = read_sessions(@&r)?
     let failures: Vec<NameFailures> = read_failures(@&r)?
-    let wary_until_ms: i64 = clock_ms(endian_read_u64_le(r.take(U64_BYTES)?, 0))?
+    let wary_until_ms: i64 = clock_ms(need(r.read_u64_le())?)?
     let applied: AppliedIds = match applied_ids_from(r.rest())
         Some(a) => a
         None => return Err(RunStateError.BadApplied)
@@ -129,37 +138,43 @@ pub fn decode_run_state(bytes: [u8]) -> Result<RunState, RunStateError>
         sessions: sessions, failures: failures, wary_until_ms: wary_until_ms, applied: applied,
     })
 
-fn read_sessions(r: @&Reader) -> Result<Vec<RunSession>, RunStateError>
-    let count: i64 = r.read_u32()? as i64
+fn read_sessions(r: @&ByteReader) -> Result<Vec<RunSession>, RunStateError>
+    let count: i64 = need(r.read_u32_le())? as i64
     if count > MAX_RUN_SESSIONS
         return Err(RunStateError.TooMany(count))
     var sessions: Vec<RunSession> = vec_new<RunSession>()
     for _ in 0..count
-        let field: [u8] = r.take(SESSION_BYTES)?
-        sessions.push(RunSession {
-            job: endian_read_u64_le(field, 0),
-            account: AccountId { value: endian_read_u32_le(field, 8) },
-        })
+        let job: u64 = need(r.read_u64_le())?
+        let account: u32 = need(r.read_u32_le())?
+        sessions.push(RunSession { job: job, account: AccountId { value: account } })
     Ok(sessions)
 
-fn read_failures(r: @&Reader) -> Result<Vec<NameFailures>, RunStateError>
-    let count: i64 = r.read_u32()? as i64
+fn read_failures(r: @&ByteReader) -> Result<Vec<NameFailures>, RunStateError>
+    let count: i64 = need(r.read_u32_le())? as i64
     if count > MAX_TRACKED_NAMES
         return Err(RunStateError.TooMany(count))
     var failures: Vec<NameFailures> = vec_new<NameFailures>()
     for _ in 0..count
-        let len: i64 = endian_read_u16_le(r.take(2)?, 0) as i64
+        let len: i64 = need(r.read_u16_le())? as i64
         if len > MAX_FAILED_NAME
             return Err(RunStateError.NameTooLong(len))
-        let name: [u8] = r.take(len)?
-        let fixed: [u8] = r.take(FAILURE_FIXED_BYTES)?
+        let name: [u8] = need(r.take(len))?
+        let failed: u32 = need(r.read_u32_le())?
+        let last_ms: u64 = need(r.read_u64_le())?
+        let locked_until_ms: u64 = need(r.read_u64_le())?
         failures.push(NameFailures {
             name: string_from(strview_from_bytes(name)),
-            count: endian_read_u32_le(fixed, 0),
-            last_ms: clock_ms(endian_read_u64_le(fixed, 4))?,
-            locked_until_ms: clock_ms(endian_read_u64_le(fixed, 12))?,
+            count: failed,
+            last_ms: clock_ms(last_ms)?,
+            locked_until_ms: clock_ms(locked_until_ms)?,
         })
     Ok(failures)
+
+# A field the reader gave, or Truncated when too few bytes were left for it.
+fn need<T>(field: Option<T>) -> Result<T, RunStateError>
+    match field
+        Some(v) => Ok(v)
+        None => Err(RunStateError.Truncated)
 
 # `raw` as a time on the Host's clock, which starts at 0 and is an i64. One
 # past that range would overflow the throttle's arithmetic.
@@ -167,29 +182,3 @@ fn clock_ms(raw: u64) -> Result<i64, RunStateError>
     if raw > I64_MAX_AS_U64
         return Err(RunStateError.BadTime)
     Ok(raw as i64)
-
-# Reads fields off the front of the state, each checked against what is left.
-struct Reader
-    bytes: [u8]
-    at: i64
-
-impl Reader
-    fn take(self: @&Reader, n: i64) -> Result<[u8], RunStateError>
-        if n > self.bytes.len - self.at
-            return Err(RunStateError.Truncated)
-        let field: [u8] = self.bytes.slice(self.at, self.at + n)
-        self.at += n
-        Ok(field)
-
-    fn read_u8(self: @&Reader) -> Result<u8, RunStateError>
-        let b: [u8] = self.take(1)?
-        Ok(b[0])
-
-    fn read_u32(self: @&Reader) -> Result<u32, RunStateError>
-        Ok(endian_read_u32_le(self.take(4)?, 0))
-
-    # Everything not yet read.
-    fn rest(self: @&Reader) -> [u8]
-        let left: [u8] = self.bytes.slice(self.at, self.bytes.len)
-        self.at = self.bytes.len
-        left

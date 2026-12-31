@@ -82,6 +82,7 @@ pub fn main() -> i32
 | `btree.ritz` | `ritzlib.btree` | ordered map and set: BTreeMap<K: Ord, V>, BTreeSet<K> |
 | `buf.ritz` | `ritzlib.buf` | Buffer and reader utilities for parsing |
 | `bump.ritz` | `ritzlib.bump` | a bump arena: values and zeroed slices with one lifetime |
+| `byte_reader.ritz` | `ritzlib.byte_reader` | read fields off the front of a byte run, each checked against what is left |
 | `byte_search.ritz` | `ritzlib.byte_search` | find_byte and count_byte over a borrowed view |
 | `cap.ritz` | `ritzlib.cap` | typed capability handles and channel endpoints (Harland) |
 | `children.ritz` | `ritzlib.children` | Children<C>, a value that takes child values one at a time |

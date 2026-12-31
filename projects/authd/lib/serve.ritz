@@ -6,16 +6,28 @@
 # client sends ends the service.
 #
 # A change request whose id authd has applied is answered Applied, and made
-# no second time: its client lost the first answer and sent it again.
+# no second time: its client lost the first answer and sent it again. What
+# is recorded is the id bound to the kind of change, the account it names
+# and the caller's job (applied_key), so another caller's change that
+# carries the same id is made on its own terms, not answered Applied.
 # CheckSession is answered only to a process of the session it names.
 
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hash { fnv1a_byte, fnv1a_init, fnv1a_str, fnv1a_u64 }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.strview { StrView }
 
 import lib.authd { AuthError, Authd, Host, JobId, Verdict }
 import lib.store { Saved }
 import lib.wire { Refusal, Reply, Request, decode_request }
+
+# The kinds of change a request id can be applied to.
+enum Change: u8
+    AddUser = 1
+    Passwd = 2
+    Recover = 3
 
 # The reply to `message`, from a process in job `caller` (None: one no
 # kernel stamps, a tool's own process), encoded.
@@ -52,26 +64,29 @@ fn answer<H: Host>(authd: @&Authd<H>, request: Request, caller: Option<JobId>) -
                 Some(a) => reply_bytes(Reply.Owner(a.id, a.name.as_view(), a.display.as_view()))
                 None => reply_bytes(Reply.NoOwner)
         AddUser(admin, account, id) =>
-            if authd.was_applied(id)
+            let key: u64 = applied_key(id, Change.AddUser, account.name, caller)
+            if authd.was_applied(key)
                 return reply_bytes(Reply.Applied)
             match authd.add_user(admin, account)
                 Ok(added) =>
-                    authd.record_applied(id)
+                    authd.record_applied(key)
                     let code = added.recovery.text()
                     reply_bytes(Reply.Added(added.id, code.as_view(), added.saved))
                 Err(e) => reply_bytes(refusal_reply(e))
         Passwd(name, old, new, id) =>
-            if authd.was_applied(id)
+            let key: u64 = applied_key(id, Change.Passwd, name, caller)
+            if authd.was_applied(key)
                 return reply_bytes(Reply.Applied)
-            changed(authd, authd.change_password(name, old, new), id)
+            changed(authd, authd.change_password(name, old, new), key)
         PublicKey(name) =>
             match authd.public_key(name)
                 Some(key) => reply_bytes(Reply.PublicKey(key))
                 None => reply_bytes(Reply.NoAccount)
         Recover(name, code, new, id) =>
-            if authd.was_applied(id)
+            let key: u64 = applied_key(id, Change.Recover, name, caller)
+            if authd.was_applied(key)
                 return reply_bytes(Reply.Applied)
-            changed(authd, authd.recover(name, code, new), id)
+            changed(authd, authd.recover(name, code, new), key)
         SeatLogin(name, password, phrase) =>
             match authd.seat_login(name, password, phrase)
                 Ok(job) => reply_bytes(Reply.LoggedIn(job))
@@ -91,12 +106,29 @@ fn verdict_reply(verdict: Verdict) -> Reply
         Rejected => Reply.Rejected
         Throttled => Reply.Throttled
 
-# The reply to a change request `id` that answered `result`, which is
-# recorded as applied when it was made.
-fn changed<H: Host>(authd: @&Authd<H>, result: Result<Saved, AuthError>, id: u64) -> Vec<u8>
+# What authd records for change request `id`: the id bound to the kind of
+# change, the account `name` it names and the job `caller` sent it from,
+# none of them a secret. A client that re-sends gets the same key; another
+# caller, or another change, under the same id gets a different one. 0, the
+# id of a request that wants no record, stays 0.
+fn applied_key(id: u64, change: Change, name: StrView, caller: Option<JobId>) -> u64
+    if id == 0
+        return 0
+    let job: u64 = match caller
+        Some(j) => j.value
+        None => 0
+    var h: u64 = fnv1a_u64(fnv1a_init(), id)
+    h = fnv1a_byte(h, change as u8)
+    h = fnv1a_u64(h, job)
+    h = fnv1a_u64(h, fnv1a_str(span_from_strview(name)))
+    if h == 0 then 1 else h
+
+# The reply to a change request, recorded under `key`, that answered
+# `result`; it is recorded as applied when it was made.
+fn changed<H: Host>(authd: @&Authd<H>, result: Result<Saved, AuthError>, key: u64) -> Vec<u8>
     match result
         Ok(saved) =>
-            authd.record_applied(id)
+            authd.record_applied(key)
             reply_bytes(Reply.Changed(saved))
         Err(e) => reply_bytes(refusal_reply(e))
 
@@ -120,3 +152,4 @@ fn refusal_reply(e: AuthError) -> Reply
         Entropy(_) => Reply.Refused(Refusal.Unavailable)
         Job(_) => Reply.Refused(Refusal.Unavailable)
         Keys(_) => Reply.Refused(Refusal.Unavailable)
+        SessionsFull => Reply.Refused(Refusal.Unavailable)

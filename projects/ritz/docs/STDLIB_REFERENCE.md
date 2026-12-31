@@ -202,6 +202,7 @@ itself.
     - [utf16](#utf16) - UTF-16 code units, lone surrogates, and WTF-8
     - [elf](#elf) - ELF binary parsing
     - [endian](#endian) - Big- and little-endian integers in a byte buffer
+    - [byte_reader](#byte_reader) - Read fields off the front of a byte run, each checked
     - [snapshot](#snapshot) - Tagged state snapshot: header, records and fields
     - [base64](#base64) - RFC 4648 base64, standard and URL-safe
     - [hex](#hex) - Hexadecimal encode and decode
@@ -8581,6 +8582,44 @@ fn main() -> i32
 
 Swapping the bytes of an integer value is the language's `x.swap_bytes()`
 (`ritzlib/tests/test_bitops.ritz`), not this module.
+
+---
+
+### byte_reader
+
+**Module**: `ritzlib.byte_reader`
+
+A cursor over a borrowed byte run, for decoding a wire or file format field
+by field. Each read takes the next field. When fewer bytes are left than the
+field needs (or `take` is given a negative length) it returns `None` and
+consumes nothing, and the decoder maps that to its own "truncated" error. A
+field from `take` or `rest` is a view into the reader's bytes. Where
+`endian`'s reads end the program on an overrun, these give `None`.
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `ByteReader.new` | `fn(bytes: [u8]) -> ByteReader` | A reader at the start of `bytes`, which it borrows |
+| `r.left()` | `fn(self: @ByteReader) -> i64` | How many bytes are not yet read |
+| `r.take(n)` | `fn(self: @&ByteReader, n: i64) -> Option<[u8]>` | The next `n` bytes; `None` when fewer are left or `n < 0` |
+| `r.rest()` | `fn(self: @&ByteReader) -> [u8]` | Everything not yet read, which is then consumed |
+| `r.read_u8()` | `fn(self: @&ByteReader) -> Option<u8>` | The next byte |
+| `r.read_u16_le()` / `_be` | `fn(self: @&ByteReader) -> Option<u16>` | The next two bytes in little / big endian |
+| `r.read_u32_le()` / `_be` | `fn(self: @&ByteReader) -> Option<u32>` | The next four bytes |
+| `r.read_u64_le()` / `_be` | `fn(self: @&ByteReader) -> Option<u64>` | The next eight bytes |
+
+```ritz
+import ritzlib.byte_reader { ByteReader }
+
+fn main() -> i32
+    let bytes: []u8 = [2, 0, 0xab, 0xcd]
+    var r = ByteReader.new(@bytes)
+    match r.read_u16_le()
+        Some(n) =>
+            match r.take(n as i64)
+                Some(body) => if body.len == 2 and r.left() == 0 then 0 else 1
+                None => 1
+        None => 1
+```
 
 ---
 
