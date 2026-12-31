@@ -2,13 +2,15 @@
 #
 # A request is one MSG_AUTHD message and so is its reply. authd answers a
 # login only after the Argon2id work, and a refusal only after
-# REJECT_DELAY_MS, so a caller waits up to `patience` for the reply,
-# parked on the channel rather than polling it.
+# REJECT_DELAY_MS, so a caller waits for the reply parked on the channel
+# rather than polling it. The wait has no deadline: authd finishes what it
+# was asked however long that takes, and a caller that gave up on a login
+# would leave the session it starts with nobody waiting on it. The wait ends
+# when authd does, for its end of the channel closes then.
 #
 # Each request carries a sequence number of its own, and authd numbers its
-# reply the same. A reply to any other number answers a request the caller
-# gave up on, and is dropped: an answer that came too late is never taken
-# for the next request's. A channel that closed under a request fails it,
+# reply the same. A reply to any other number is dropped: it is never taken
+# for this request's. A channel that closed under a request fails it,
 # Err(Pipe), and the request is not sent again, for authd may have acted on
 # it; the next request goes on a new connection.
 #
@@ -17,7 +19,6 @@
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.instant { Instant }
 import ritzlib.ipc { Message, MSG_MAX_PAYLOAD, Received, recv_within, send }
 import ritzlib.result { Result }
 import ritzlib.service_conn { ConnError, Dialer, RegistryDialer, ServiceConn, service_conn }
@@ -27,17 +28,17 @@ import lib.callers { AUTHD_SERVICE }
 import lib.client { AuthChannel }
 import lib.seat { MSG_AUTHD }
 
-# How long a caller waits for authd's reply by default: a login's Argon2id
-# work on a slow machine, with room to spare.
-pub const DEFAULT_PATIENCE_MS: i64 = 30000
+# How long one park on the line lasts. It bounds nothing: a wait that ends
+# with no message is followed by the next.
+const WAIT_MS: i64 = 60000
 
 # Where requests go and replies come from.
 pub trait AuthLine
     # Send `msg`. Err(Pipe) once the line has closed.
     fn send(self: @&Self, msg: @Message) -> Result<(), Errno>
-    # The next message, within `patience_ms`: Err(TimedOut) when none came,
+    # The next message, within `wait_ms`: Err(TimedOut) when none came,
     # Err(Pipe) once the line has closed.
-    fn receive(self: @&Self, msg: @&Message, patience_ms: i64) -> Result<Received, Errno>
+    fn receive(self: @&Self, msg: @&Message, wait_ms: i64) -> Result<Received, Errno>
     # Make the line again after it closed.
     fn reconnect(self: @&Self) -> Result<(), Errno>
     # A fresh id for a request that changes authd's store.
@@ -63,9 +64,9 @@ impl<D: Dialer> AuthLine for NamedLine<D>
             Some(channel) => send(@channel, msg)
             None => Err(Errno.Pipe)
 
-    fn receive(self: @&NamedLine<D>, msg: @&Message, patience_ms: i64) -> Result<Received, Errno>
+    fn receive(self: @&NamedLine<D>, msg: @&Message, wait_ms: i64) -> Result<Received, Errno>
         match self.conn.channel()
-            Some(channel) => recv_within(@channel, msg, duration_ms(patience_ms))
+            Some(channel) => recv_within(@channel, msg, duration_ms(wait_ms))
             None => Err(Errno.Pipe)
 
     fn reconnect(self: @&NamedLine<D>) -> Result<(), Errno>
@@ -79,14 +80,13 @@ impl<D: Dialer> AuthLine for NamedLine<D>
 # A channel to authd over `line`, numbering its requests.
 pub struct IpcChannel<L: AuthLine>
     line: L
-    patience_ms: i64
     seq: u32                    # the last request's number
     closed: bool                # the line closed under a request: connect before the next
 
 impl<L: AuthLine> IpcChannel<L>
-    # A channel over `line`, waiting `patience_ms` for each reply.
-    pub fn over(line: L, patience_ms: i64) -> IpcChannel<L>
-        IpcChannel { line: line, patience_ms: patience_ms, seq: 0, closed: false }
+    # A channel over `line`.
+    pub fn over(line: L) -> IpcChannel<L>
+        IpcChannel { line: line, seq: 0, closed: false }
 
     # The line, for tests.
     pub fn line(self: @&IpcChannel<L>) -> @&L
@@ -113,16 +113,23 @@ impl<L: AuthLine> IpcChannel<L>
                         self.line.send(msg)
                     _ => Err(e)
 
-    # The reply numbered `seq`, within the patience: replies to other
-    # numbers are wiped and dropped.
+    # The line's next message into `msg`, however long it takes, or the
+    # line's failure.
+    fn next_message(self: @&IpcChannel<L>, msg: @&Message) -> Result<Received, Errno>
+        loop
+            match self.line.receive(msg, WAIT_MS)
+                Ok(got) => return Ok(got)
+                Err(e) =>
+                    match e
+                        TimedOut => pass
+                        _ => return Err(e)
+
+    # The reply numbered `seq`, however long it takes, or the line's
+    # failure: replies to other numbers are wiped and dropped.
     fn await_reply(self: @&IpcChannel<L>, seq: u32) -> Result<Vec<u8>, Errno>
-        let started: Instant = Instant.now()
         var reply: Message = Message.new(MSG_AUTHD)
         loop
-            let left: i64 = self.patience_ms - started.elapsed().as_millis()
-            if left <= 0
-                return Err(Errno.TimedOut)
-            let got: Received = match self.line.receive(@&reply, left)
+            let got: Received = match self.next_message(@&reply)
                 Ok(r) => r
                 Err(e) =>
                     self.closed = self.closed or is_pipe(e)
@@ -144,9 +151,8 @@ fn is_pipe(e: Errno) -> bool
 
 impl<L: AuthLine> AuthChannel for IpcChannel<L>
     # Send `request` and wait for authd's reply to it: its bytes.
-    # Err(TooBig) for a request past one message, Err(TimedOut) when no
-    # reply to it came in time, Err(Pipe) when the line closed under it,
-    # Err(Inval) for a reply of another type.
+    # Err(TooBig) for a request past one message, Err(Pipe) when the line
+    # closed under it, Err(Inval) for a reply of another type.
     fn call(self: @&IpcChannel<L>, request: [u8]) -> Result<Vec<u8>, Errno>
         if request.len > MSG_MAX_PAYLOAD
             return Err(Errno.TooBig)

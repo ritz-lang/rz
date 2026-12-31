@@ -31,6 +31,12 @@ names cannot evict a running lockout. A login creates a job through the
 kernel has jobs (stage U1), `SystemHost` refuses to create one, so a login is
 `Unavailable` and verify, adduser and passwd work.
 
+A login has one outcome. Its client waits for the answer for as long as
+authd's end of the channel is open, with no deadline: Argon2id on a slow
+machine can take a minute, and a client that gave up would leave a session
+running with nobody waiting on it. When the client has gone before the answer
+can be sent, authd ends the session it had started.
+
 ## The personal phrase
 
 A login at a seat is `SeatLogin`: a login that also needs the account's

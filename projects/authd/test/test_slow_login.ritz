@@ -1,0 +1,163 @@
+# test/test_slow_login.ritz - one login, one outcome, however long authd
+# takes: the caller waits for the answer to the session authd started, the
+# next login gets its own answer, and a session whose answer reached nobody
+# is ended.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { MSG_MAX_PAYLOAD, Message, Received }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+import lib.authd { Authd, JobId }
+import lib.client { AuthClient, CallError, auth_client }
+import lib.ipc_channel { AuthLine, IpcChannel }
+import lib.seat { MSG_AUTHD }
+import lib.serve { end_undelivered, serve }
+import lib.wire { Request }
+
+import support.fake_host { FakeHost, as_admin, plain_account, staffed_authd }
+
+# How many waits in a row end with authd still at work.
+const HELD_WAITS: i64 = 5
+
+# A line to a real authd that acts on each request at once and holds its
+# reply through `held` waits.
+struct HeldLine
+    authd: Authd<FakeHost>
+    held: i64
+    waits_left: i64
+    seq: u32
+    reply: Vec<u8>
+
+impl AuthLine for HeldLine
+    fn send(self: @&HeldLine, msg: @Message) -> Result<(), Errno>
+        let payload: [u8] = @msg.payload
+        self.reply = serve(@&self.authd, payload[0..msg.payload_len()], None)
+        self.seq = msg.seq()
+        self.waits_left = self.held
+        Ok(())
+
+    fn receive(self: @&HeldLine, msg: @&Message, wait_ms: i64) -> Result<Received, Errno>
+        if self.waits_left > 0
+            self.waits_left -= 1
+            return Err(Errno.TimedOut)
+        let n: i64 = self.reply.len()
+        for i in 0..n
+            msg.payload[i] = self.reply[i]
+        msg.set_payload_len(n)
+        msg.set_msg_type(MSG_AUTHD)
+        msg.set_seq(self.seq)
+        Ok(Received { sender: 1, len: n })
+
+    fn reconnect(self: @&HeldLine) -> Result<(), Errno>
+        Ok(())
+
+    fn request_id(self: @&HeldLine) -> u64
+        0
+
+# An authd that knows aaron (password hunter2) and jimmy (password sweet).
+fn two_accounts(dir: @TempDir) -> Authd<FakeHost>
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    authd.add_user(as_admin(), plain_account("jimmy", "sweet")).unwrap()
+    authd
+
+fn held_client(dir: @TempDir) -> AuthClient<IpcChannel<HeldLine>>
+    let line = HeldLine {
+        authd: two_accounts(dir), held: HELD_WAITS, waits_left: 0, seq: 0, reply: vec_new<u8>(),
+    }
+    auth_client<IpcChannel<HeldLine>>(IpcChannel.over(line))
+
+# The job `login` answered with; fails the test for any other answer.
+[[test_helper]]
+fn job_of(login: Result<JobId, CallError>) -> JobId
+    match login
+        Ok(job) => job
+        Err(_) =>
+            assert false, "authd started a session, so its caller is told of it"
+            JobId { value: 0 }
+
+# The name of the account `job` is a session of; fails the test for none.
+[[test_helper]]
+fn is_session_of(authd: @Authd<FakeHost>, job: JobId, name: StrView) -> bool
+    match authd.owner_of(job)
+        Some(account) => account.name.as_view().eq(name)
+        None =>
+            assert false, "the job is a session's"
+            false
+
+[[test]]
+fn test_slow_login_is_waited_for_until_authd_answers() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = held_client(@dir)
+    let job: JobId = job_of(client.login("aaron", "hunter2"))
+    assert is_session_of(@client.channel().line().authd, job, "aaron"), "aaron's session"
+    0
+
+[[test]]
+fn test_slow_login_leaves_its_answer_to_no_later_login() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = held_client(@dir)
+    let first: JobId = job_of(client.login("aaron", "hunter2"))
+    let second: JobId = job_of(client.login("jimmy", "sweet"))
+    assert first.value != second.value, "a session each"
+    assert is_session_of(@client.channel().line().authd, second, "jimmy"), "jimmy's own session"
+    0
+
+# Whether `reply` ended no session; fails the test when ending one failed.
+[[test_helper]]
+fn ends_nothing(authd: @&Authd<FakeHost>, reply: @Vec<u8>) -> bool
+    match end_undelivered(authd, reply)
+        Ok(ended) => ended.is_none()
+        Err(_) =>
+            assert false, "there was no session to end"
+            false
+
+# The reply to aaron's login, from an authd that started his session.
+fn login_reply(authd: @&Authd<FakeHost>, password: StrView) -> Vec<u8>
+    let request: Vec<u8> = Request.Login("aaron", password).encode().unwrap()
+    serve(authd, @request, None)
+
+[[test]]
+fn test_end_undelivered_ends_the_session_its_client_never_heard_of() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = two_accounts(@dir)
+    let reply: Vec<u8> = login_reply(@&authd, "hunter2")
+    match end_undelivered(@&authd, @reply)
+        Ok(ended) =>
+            let job: JobId = ended.unwrap_or(JobId { value: 0 })
+            assert authd.host().ended.len() == 1, "one job ended"
+            assert authd.host().ended[0] == job.value, "the login's"
+            assert is_session_of(@authd, job, "aaron"), "aaron's until the job is reaped"
+        Err(_) =>
+            assert false, "the job ends"
+    0
+
+[[test]]
+fn test_end_undelivered_ends_nothing_for_a_reply_that_started_none() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = two_accounts(@dir)
+    let kept: JobId = authd.login("jimmy", "sweet").unwrap()
+    let refused: Vec<u8> = login_reply(@&authd, "nope")
+    assert ends_nothing(@&authd, @refused), "a refusal started no session"
+    let asked: Vec<u8> = Request.OwnerOf(kept).encode().unwrap()
+    let owner: Vec<u8> = serve(@&authd, @asked, None)
+    assert ends_nothing(@&authd, @owner), "an answer about a session started none"
+    let empty: Vec<u8> = vec_new<u8>()
+    assert ends_nothing(@&authd, @empty), "no reply at all"
+    assert authd.host().ended.len() == 0, "jimmy's session still runs"
+    0
+
+[[test]]
+fn test_end_undelivered_reports_a_session_that_did_not_end() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = two_accounts(@dir)
+    let reply: Vec<u8> = login_reply(@&authd, "hunter2")
+    authd.host().refuse_end = true
+    match end_undelivered(@&authd, @reply)
+        Ok(_) => assert false, "the session still runs"
+        Err(e) => assert e.code() == Errno.Perm.code(), "the host's reason"
+    0
