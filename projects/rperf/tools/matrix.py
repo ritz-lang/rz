@@ -18,6 +18,16 @@ Tap-bridge rows (bridge-*) and internet rows (internet-*, --peer) are
 measured by the same runner. An internet document's topology names the
 peer by host name (--peer-name), never by address. Linux-only rows do not need the Harland OS image.
 
+The ratchet: `run` holds each row to the newest result committed for it on
+the same host. A bulk rate or a request/response p50 more than 15% worse
+prints REGRESSION, fails the run, and leaves the document in the scratch
+directory instead of the results. --accept-regression writes it anyway, for
+a regression that is meant. On a busy host, --rounds N measures the rows in
+turn N times and keeps each run's median.
+
+--rootless makes the tap bridge in a user namespace. The Linux guest runs
+the host's kernel, or the one RPERF_GUEST_KERNEL names.
+
 `run` writes one document per row, projects/rperf/results/
 <date>-<host>-<row>.json, and the raw serial and client output under the
 scratch directory. `fill` rewrites the table between the markers in
@@ -43,7 +53,7 @@ import socket
 import subprocess
 import sys
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Sequence
 
@@ -69,6 +79,9 @@ regressed = live.regressed
 regression_reasons = live.regression_reasons
 bridge_ratios = live.bridge_ratios
 ratio_failures = live.ratio_failures
+guest_ratios = live.guest_ratios
+ratchet_failures = live.ratchet_failures
+median_runs = live.median_runs
 cpio_newc = live.cpio_newc
 linux_guest_init_c = live.linux_guest_init_c
 archive_before = live.archive_before
@@ -78,6 +91,9 @@ DIR_HOST_TO_HARLAND = live.DIR_HOST_TO_HARLAND
 DIR_HARLAND_TO_HOST = live.DIR_HARLAND_TO_HOST
 DIR_LINUX_TO_HOST = live.DIR_LINUX_TO_HOST
 DIR_HOST_TO_LINUX = live.DIR_HOST_TO_LINUX
+DIR_HARLAND_TO_LINUX = live.DIR_HARLAND_TO_LINUX
+DIR_LINUX_TO_HARLAND = live.DIR_LINUX_TO_HARLAND
+DIR_LINUX_LINUX = live.DIR_LINUX_LINUX
 HARLAND_DIR = ROOT_DIR / "projects" / "harland"
 RESULTS_DIR = RPERF_DIR / "results"
 DOC_PATH = HARLAND_DIR / "docs" / "NETWORK_FASTPATH.md"
@@ -358,10 +374,16 @@ def client_args(mode: str, seconds: int, size: int) -> list[str]:
     return ["--rr", mode.split("-")[0], *sized, "--duration", str(seconds)]
 
 
+UDP_SERVER_SECONDS = 60
+
+
 def server_args(mode: str) -> list[str]:
     if mode == "tcp-bulk":
         return []
-    return ["--rr", mode.split("-")[0]]
+    # A UDP server counts its -t from the bind, and the client may be a guest
+    # that has yet to boot. The client's stop datagram ends it sooner.
+    wait = ["-t", str(UDP_SERVER_SECONDS)] if mode == "udp-rr" else []
+    return ["--rr", mode.split("-")[0], *wait]
 
 
 @dataclass
@@ -933,6 +955,10 @@ ROWS = (
         "two guests on one tap bridge with vhost, virtio-net + IOMMU, no slirp"),
     Row("bridge-linux-guest", "Linux guest ↔ host Linux", "1",
         "Linux guest, same virtio-net flags, tap bridge with vhost, no slirp"),
+    Row("bridge-harland-linux", "Harland ↔ Linux guest (tap bridge)", "1",
+        "two guests on one tap bridge with vhost, same virtio-net flags + IOMMU, no GSO cap"),
+    Row("bridge-linux-linux", "Linux guest ↔ Linux guest (tap bridge)", "1",
+        "two guests on one tap bridge with vhost, same virtio-net flags + IOMMU, no GSO cap"),
     Row("internet-harland", "Harland guest ↔ remote Linux", "1",
         "Harland guest via tap NAT to the remote Linux"),
     Row("internet-linux", "Linux ↔ remote Linux", "1",
@@ -953,6 +979,15 @@ def row_accel(row: Row, accel: str, cpuinfo: str) -> str:
     return accel
 
 
+BRIDGE_RUNNERS = {
+    "bridge-harland-host": live.run_bridge_harland_host,
+    "bridge-harland-harland": live.run_bridge_harland_harland,
+    "bridge-linux-guest": live.run_bridge_linux_guest,
+    "bridge-harland-linux": live.run_bridge_harland_linux,
+    "bridge-linux-linux": live.run_bridge_linux_linux,
+}
+
+
 def _self():
     return sys.modules[__name__]
 
@@ -964,7 +999,7 @@ def run_row(b: Bench, row: Row, modes: tuple[str, ...], peer=None) -> list[dict]
     shell = None
     mx = _self()
     gso = live.harland_gso_max(row.key)
-    if row.key in ("bridge-harland-host", "bridge-harland-harland", "bridge-linux-guest"):
+    if row.key in BRIDGE_RUNNERS:
         tap = live.TapBridge(mx, b, gso_max_size=gso)
     elif row.key == "internet-harland":
         if peer is None:
@@ -997,12 +1032,8 @@ def run_row(b: Bench, row: Row, modes: tuple[str, ...], peer=None) -> list[dict]
                 elif row.key == "harland-harland":
                     assert l2 is not None
                     got = run_harland_harland(b, mode, l2)
-                elif row.key == "bridge-harland-host":
-                    got = live.run_bridge_harland_host(mx, b, mode, tap)
-                elif row.key == "bridge-harland-harland":
-                    got = live.run_bridge_harland_harland(mx, b, mode, tap)
-                elif row.key == "bridge-linux-guest":
-                    got = live.run_bridge_linux_guest(mx, b, mode, tap)
+                elif row.key in BRIDGE_RUNNERS:
+                    got = BRIDGE_RUNNERS[row.key](mx, b, mode, tap)
                 elif row.key == "internet-linux":
                     if peer is None:
                         raise SetupError("internet-linux needs --peer")
@@ -1052,12 +1083,25 @@ def find_ovmf() -> str:
     raise SetupError("OVMF firmware not found")
 
 
-def _previous(docs: list[dict], row: str, host: str, virt: str) -> dict | None:
-    found = None
-    for doc in docs:
-        if doc["row"] == row and doc["host"]["name"] == host and doc["host"]["virt"] == virt:
-            found = doc
-    return found
+def committed_results() -> list[dict]:
+    """Every matrix document at HEAD, oldest first: what the ratchet holds a
+    run to. The working tree's copy may be an earlier run of the same day."""
+    rel = RESULTS_DIR.relative_to(ROOT_DIR).as_posix()
+    git = ["git", "-C", str(ROOT_DIR)]
+    names = subprocess.run([*git, "ls-tree", "--name-only", "HEAD", rel + "/"],
+                           capture_output=True, text=True, check=False)
+    if names.returncode != 0:
+        raise SetupError(f"the ratchet cannot read the committed results: {names.stderr.strip()[-300:]}")
+    docs = []
+    for name in names.stdout.split():
+        if name.endswith(".json"):
+            text = subprocess.run([*git, "show", f"HEAD:{name}"], capture_output=True,
+                                  text=True, check=True).stdout
+            doc = json.loads(text)
+            if doc.get("schema") == SCHEMA:
+                docs.append(doc)
+    docs.sort(key=lambda d: d["started"])
+    return docs
 
 
 def require_os(compiler: str, profile: str) -> Path:
@@ -1114,12 +1158,21 @@ def cmd_run(args: argparse.Namespace) -> int:
     modes = tuple(args.modes.split(",")) if args.modes else MODES
     results = Path(args.results) if args.results else RESULTS_DIR
     results.mkdir(parents=True, exist_ok=True)
-    previous_docs = load_results(results)
+    baseline = committed_results()
     failed = 0
+    started = _dt.datetime.now(_dt.timezone.utc)
+    measured: dict[str, list[list[dict]]] = {key: [] for key in keys}
+    for n in range(args.rounds):
+        # A round visits every row, so a busy spell on the host lands on a
+        # row and on the baseline it is compared with alike.
+        bench = b if args.rounds == 1 else replace(b, scratch=scratch / f"round-{n + 1}")
+        bench.scratch.mkdir(parents=True, exist_ok=True)
+        for key in keys:
+            row = ROW_BY_KEY[key]
+            measured[key].append(run_row(bench, row, tuple(m for m in modes if m in row.modes), peer))
     for key in keys:
         row = ROW_BY_KEY[key]
-        started = _dt.datetime.now(_dt.timezone.utc)
-        runs = run_row(b, row, tuple(m for m in modes if m in row.modes), peer)
+        runs = median_runs(measured[key])
         virt_host = dict(host, accel=row_accel(row, accel, read_text("/proc/cpuinfo")))
         topology = row.topology
         if row.key.startswith("internet-") and peer is not None:
@@ -1141,15 +1194,19 @@ def cmd_run(args: argparse.Namespace) -> int:
             "runs": runs,
         }
         failed += sum(1 for r in runs if r["status"] != "ok")
-        path = results / result_name(started.strftime("%Y-%m-%d"), host["name"], row.key)
+        name = result_name(started.strftime("%Y-%m-%d"), host["name"], row.key)
+        regressions = ratchet_failures(baseline, doc)
+        for reason in regressions:
+            b.note(f"REGRESSION {row.key} {reason}")
+        path = results / name
+        if regressions and not args.accept_regression:
+            # Kept out of the results, so it cannot become the next baseline.
+            failed += len(regressions)
+            path = scratch / name
         if args.archive_previous and path.exists():
             archived = archive_before(path)
             if archived is not None:
                 b.note(f"archived {archived}")
-        prior = _previous(previous_docs, row.key, host["name"], virt_host["virt"])
-        if prior is not None:
-            for reason in regression_reasons(prior, doc):
-                b.note(f"REGRESSION {reason}")
         path.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         b.note(f"wrote {path}")
     b.note(f"scratch: {scratch}")
@@ -1171,6 +1228,13 @@ def format_ratios(docs: list[dict]) -> str:
         lines.append(f"{host} {virt}: {json.dumps(ratios, sort_keys=True)}")
         for miss in ratio_failures(ratios):
             lines.append(f"MISS {host} {virt}: {miss}")
+    for (row, host, virt), doc in newest.items():
+        base = newest.get(("bridge-linux-linux", host, virt))
+        if row == "bridge-harland-linux" and base is not None:
+            ratios = guest_ratios(doc, base)
+            lines.append(f"{host} {virt} guests: {json.dumps(ratios, sort_keys=True)}")
+            for miss in ratio_failures(ratios):
+                lines.append(f"MISS {host} {virt}: {miss}")
     for (row, host, virt), doc in newest.items():
         if row in ("internet-linux", "internet-harland"):
             lines.append(f"internet {row} {host} {virt} {doc.get('topology', '')}")
@@ -1207,6 +1271,12 @@ def main(argv: list[str]) -> int:
     run.add_argument("--results", help="where the documents go (default: projects/rperf/results)")
     run.add_argument("--profile", default="release", choices=("release", "debug"),
                      help="the OS image and rperf build to measure")
+    run.add_argument("--rounds", type=int, default=1,
+                     help="measure every row this many times, interleaved, and keep the median")
+    run.add_argument("--rootless", action="store_true",
+                     help="make the tap bridge in a user namespace: no sudo, no uplink")
+    run.add_argument("--accept-regression", action="store_true",
+                     help="write a result the ratchet fails, as the new baseline")
     run.add_argument("--peer", help="remote Linux address for an internet row")
     run.add_argument("--peer-ssh", default="", help="ssh destination (default: aaron@peer)")
     run.add_argument("--peer-name", default="", help="the peer's name in results (default: the --peer-ssh host)")
@@ -1219,6 +1289,10 @@ def main(argv: list[str]) -> int:
     sub.add_parser("fill", help="write the doc table into NETWORK_FASTPATH.md")
     sub.add_parser("ratios", help="print bridge ratios and which internet documents exist")
     args = ap.parse_args(argv)
+    if args.cmd == "run" and args.rounds < 1:
+        ap.error("--rounds must be at least 1")
+    if args.cmd == "run" and args.rootless and not live.rootless():
+        live.enter_rootless([sys.executable, str(Path(__file__).resolve()), *argv])
     try:
         return {"run": cmd_run, "table": cmd_table, "fill": cmd_fill, "ratios": cmd_ratios}[args.cmd](args)
     except SetupError as e:

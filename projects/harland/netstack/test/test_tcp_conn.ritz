@@ -61,7 +61,9 @@ impl Rng for SeededRng
 var g_wire: [2048]u8
 var g_data: [8192]u8
 var g_jumbo: [16384]u8
-var g_over: [40000]u8
+# More than a datagram carries, so a run gathered from it meets the arena.
+var g_over: [80000]u8
+const TSO_FRAME: i64 = 65495              # an IPv4 datagram less its two headers
 
 fn new_client() -> Conn
     Conn.new_active(
@@ -970,19 +972,63 @@ fn test_an_in_order_segment_larger_than_a_lan_frame_is_delivered_whole() -> i32
     assert s.rcv_nxt == seq_add(r, n as u32), "the receive point advances over it"
     0
 
+# The largest payload one IPv4 datagram carries: a Linux guest's TSO frame
+# reaches netd uncut.
 [[test]]
-fn test_a_long_segment_cannot_overrun_the_receive_arena() -> i32
+fn test_a_whole_tso_frame_is_delivered_without_losing_its_tail() -> i32
     var c = new_client()
     var s = new_server()
-    s.set_recv_cap(100000)
+    s.set_recv_cap(RCV_CAP_MAX)
     handshake(@&c, @&s, 0)
     let r = s.rcv_nxt
     let big: [u8] = @g_over
-    let seg = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, big[0..40000])
+    let n: i64 = TSO_FRAME
+    let seg = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, big[0..n])
     let a = s.on_segment(@seg, 110)
     assert a.event_count == 1, "one stream event"
-    assert a.events[0].length == RCV_ARENA as u32, "only as much as the arena holds"
-    assert s.rcv_nxt == seq_add(r, RCV_ARENA as u32), "only those bytes advance"
+    assert a.events[0].length == n as u32, "the whole frame is delivered"
+    assert s.rcv_nxt == seq_add(r, n as u32), "the receive point passes all of it"
+    0
+
+# A frame that fills a gap is gathered with the queue behind it, and it is
+# still taken whole.
+[[test]]
+fn test_a_whole_tso_frame_fills_a_gap() -> i32
+    var c = new_client()
+    var s = new_server()
+    s.set_recv_cap(RCV_CAP_MAX)
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    let big: [u8] = @g_over
+    let n: i64 = TSO_FRAME
+    var tail: [3]u8 = ['x', 'y', 'z']
+    let late = Segment.new(1, 2, seq_add(r, n as u32), s.snd_una, TCP_ACK, PEER_WINDOW, @tail)
+    s.on_segment(@late, 100)
+    let fill = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, big[0..n])
+    let a = s.on_segment(@fill, 110)
+    assert a.event_count == 1, "one run"
+    let got: [u8] = s.event_data(@a.events[0])
+    assert got.len == n + tail.len, "the frame and the queued bytes"
+    assert buf_eq(got[n..got.len], @tail), "the queued bytes follow it"
+    0
+
+[[test]]
+fn test_a_gathered_run_cannot_overrun_the_receive_arena() -> i32
+    var c = new_client()
+    var s = new_server()
+    s.set_recv_cap(RCV_CAP_MAX)
+    handshake(@&c, @&s, 0)
+    let r = s.rcv_nxt
+    let big: [u8] = @g_over
+    var late: [3]u8 = ['x', 'y', 'z']
+    let past = Segment.new(1, 2, seq_add(r, 90000), s.snd_una, TCP_ACK, PEER_WINDOW, @late)
+    s.on_segment(@past, 100)
+    let seg = Segment.new(1, 2, r, s.snd_una, TCP_ACK, PEER_WINDOW, big)
+    let a = s.on_segment(@seg, 110)
+    let room: i64 = RCV_ARENA - late.len
+    assert a.event_count == 1, "one stream event"
+    assert a.events[0].length == room as u32, "only as much as the arena holds"
+    assert s.rcv_nxt == seq_add(r, room as u32), "only those bytes advance"
     0
 
 [[test]]

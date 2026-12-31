@@ -133,7 +133,7 @@ Events, service to app:
 | `EV_STREAM` | 21 | Already reserved. In-order bytes for a stream handle, in the arena. |
 | `EV_CONNECTED` | 22 | The handshake completed; the handle is the stream. |
 | `EV_ACCEPTED` | 23 | A stream from a listener; handle, peer addr and port. |
-| `EV_WRITABLE` | 24 | The peer advertised window reopened; the app may write again. |
+| `EV_WRITABLE` | 24 | The peer advertised window reopened; the app may write again. Not repeated for a stream while an earlier one is unread, so an app that only writes need not read them. |
 | `EV_EOF` | 25 | The peer's FIN was received and acknowledged, after every byte before it was posted in order. |
 | `EV_VOID` | 29 | An event `APP_HOLD` took back. Skip it. |
 

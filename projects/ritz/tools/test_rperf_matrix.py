@@ -109,6 +109,8 @@ def _arguments_per_mode():
     assert mx.client_args("tcp-rr", 3, 64) == ["--rr", "tcp", "--duration", "3"], "the default size is implied"
     assert mx.server_args("tcp-bulk") == []
     assert mx.server_args("tcp-rr") == ["--rr", "tcp"]
+    wait = mx.server_args("udp-rr")
+    assert int(wait[wait.index("-t") + 1]) >= 60, "it counts from the bind: a client guest boots first"
 
 
 def _nested_host():
@@ -330,7 +332,7 @@ def _base_row(row: str) -> str:
     return row
 
 
-@pytest.mark.unit
+@pytest.mark.integration
 def test_committed_results_cover_the_matrix():
     """The original rows stay committed. A newer row is committed only once
     it has been measured, and then every mode the row names is present. A
@@ -339,6 +341,7 @@ def test_committed_results_cover_the_matrix():
     docs = mx.load_results(mx.RESULTS_DIR)
     assert set(BASE_ROWS) <= set(mx.ROW_BY_KEY)
     assert set(BASE_ROWS) <= {d["row"] for d in docs}
+    assert set(BASE_ROWS) <= {d["row"] for d in mx.committed_results()}, "the ratchet reads HEAD's"
     for doc in docs:
         assert _base_row(doc["row"]) in mx.ROW_BY_KEY, doc["row"]
         assert doc["host"]["virt"] in ("nested", "bare-metal")
@@ -365,8 +368,11 @@ def _ok(direction: str, mode: str, **client) -> dict:
 
 
 @pytest.mark.unit
-def test_bridge_ratios_and_the_regression_ratchet():
+def test_bridge_ratios_and_the_regression_ratchet(monkeypatch, tmp_path):
     """Exactly 15%, 80%, 50% and 2x pass. One step past fails."""
+    _ratchet_holds_a_row_to_its_own_committed_result()
+    _rounds_keep_the_median_and_any_failure()
+    _a_regressed_run_fails_and_is_not_written(monkeypatch, tmp_path)
     assert mx.regressed(1000, 849, higher_is_worse=False)
     assert not mx.regressed(1000, 850, higher_is_worse=False)
     assert mx.regressed(1000, 1151, higher_is_worse=True)
@@ -401,6 +407,16 @@ def test_bridge_ratios_and_the_regression_ratchet():
     slow = mx.bridge_ratios(harland, guest)
     assert any(item.startswith("rr_harland_to_host_p50_times") for item in mx.ratio_failures(slow))
 
+    linux = {"runs": [_ok(mx.DIR_LINUX_LINUX, "tcp-bulk", bits_per_sec=200)]}
+    guests = {"runs": [
+        _ok(mx.DIR_HARLAND_TO_LINUX, "tcp-bulk", bits_per_sec=100),
+        _ok(mx.DIR_LINUX_TO_HARLAND, "tcp-bulk", bits_per_sec=99),
+    ]}
+    ratios = mx.guest_ratios(guests, linux)
+    assert ratios["bulk_harland_to_guest_over_linux"] == 0.50
+    assert [m.split()[0] for m in mx.ratio_failures(ratios)] == ["bulk_guest_to_harland_over_linux"]
+    assert mx.guest_ratios(guests, {"runs": []}) == {}
+
     for key in mx.PERFORMANCE_ROWS:
         assert key in mx.ROW_BY_KEY
         topo = mx.ROW_BY_KEY[key].topology
@@ -410,6 +426,84 @@ def test_bridge_ratios_and_the_regression_ratchet():
             assert "same virtio" in topo
         if key.startswith("internet"):
             assert "remote" in topo, key
+
+
+def _measured(bits: int, *, host: str = "box", accel: str = "kvm", mode: str = "tcp-bulk", **over) -> dict:
+    client = {"bits_per_sec": bits} if mode == "tcp-bulk" else {"p50_ns": bits}
+    return {"row": "bridge-harland-linux", "profile": "release", "rr_size": 64, "correctness_only": False,
+            "host": {"name": host, "virt": "nested", "accel": accel},
+            "runs": [_ok(mx.DIR_HARLAND_TO_LINUX, mode, **client)], **over}
+
+
+def _ratchet_holds_a_row_to_its_own_committed_result():
+    held = _measured(1000)
+
+    def check(docs: list[dict], new: dict, fails: int) -> None:
+        reasons = mx.ratchet_failures(docs, new)
+        assert len(reasons) == fails, reasons
+
+    assert_rows(check, [
+        ("15% slower is the line", ([held], _measured(850), 0)),
+        ("one past it fails", ([held], _measured(849), 1)),
+        ("nothing committed", ([], _measured(1), 0)),
+        ("another host's result", ([_measured(1000, host="other")], _measured(1), 0)),
+        ("another accelerator's", ([_measured(1000, accel="tcg")], _measured(1), 0)),
+        ("another profile's", ([_measured(1000, profile="debug")], _measured(1), 0)),
+        ("the newest result counts", ([held, _measured(500)], _measured(430), 0)),
+        ("a later document without the mode", ([held, _measured(9, mode="tcp-rr")], _measured(849), 1)),
+        ("a failed run is no baseline",
+         ([held, _measured(0, runs=[{"direction": mx.DIR_HARLAND_TO_LINUX, "mode": "tcp-bulk",
+                                     "status": "fail", "client": None}])], _measured(849), 1)),
+        ("UDP latency too", ([_measured(100, mode="udp-rr")], _measured(116, mode="udp-rr"), 1)),
+        ("a correctness-only row", ([held], _measured(1, correctness_only=True), 0)),
+    ])
+
+
+def _a_regressed_run_fails_and_is_not_written(monkeypatch, tmp_path):
+    """The run exits 1 and its document stays in scratch, so a second run
+    cannot pass against it; --accept-regression writes it."""
+    host = {"name": "box", "virt": "nested", "accel": "kvm"}
+    rate = {"now": 849}
+    monkeypatch.setattr(mx, "host_facts", lambda accel: dict(host))
+    monkeypatch.setattr(mx, "git_commit", lambda: "0" * 40)
+    monkeypatch.setattr(mx, "detect_accel", lambda: "kvm")
+    monkeypatch.setattr(mx, "RPERF_DIR", tmp_path)
+    (tmp_path / "build" / "release").mkdir(parents=True)
+    (tmp_path / "build" / "release" / "rperf").write_bytes(b"")
+    monkeypatch.setattr(mx, "committed_results",
+                        lambda: [dict(_measured(1000), row="linux-loopback", host=host)])
+    monkeypatch.setattr(mx, "run_row", lambda b, row, modes, peer=None: [
+        _ok(mx.DIR_HARLAND_TO_LINUX, "tcp-bulk", bits_per_sec=rate["now"])])
+
+    def run(*more: str) -> tuple[int, int]:
+        results = tmp_path / "results"
+        code = mx.main(["run", "--rows", "linux-loopback", "--scratch", str(tmp_path / "scratch"),
+                        "--results", str(results), *more])
+        written = len(list(results.glob("*.json")))
+        for path in results.glob("*.json"):
+            path.unlink()
+        return code, written
+
+    assert run() == (1, 0)
+    assert list((tmp_path / "scratch").glob("*.json")), "the refused document is kept for a look"
+    assert run("--accept-regression") == (0, 1)
+    rate["now"] = 850
+    assert run() == (0, 1)
+
+
+def _rounds_keep_the_median_and_any_failure():
+    def rounds(mode: str, key: str, *values: int) -> dict:
+        got = mx.median_runs([[_ok("d", mode, **{key: v})] for v in values])
+        assert len(got) == 1
+        return got[0]
+
+    assert rounds("tcp-bulk", "bits_per_sec", 9, 1, 5)["client"]["bits_per_sec"] == 5
+    assert rounds("tcp-bulk", "bits_per_sec", 9, 1)["client"]["bits_per_sec"] == 1
+    assert rounds("tcp-rr", "p50_ns", 9, 1)["client"]["p50_ns"] == 9
+    assert rounds("tcp-bulk", "bits_per_sec", 9, 1, 5)["rounds"] == [9, 1, 5]
+    assert "rounds" not in rounds("tcp-bulk", "bits_per_sec", 9)
+    bad = {"direction": "d", "mode": "tcp-rr", "status": "fail", "client": None, "why": "timed out"}
+    assert mx.median_runs([[_ok("d", "tcp-rr", p50_ns=1)], [bad]]) == [bad]
 
 
 @pytest.mark.unit
@@ -461,6 +555,7 @@ def test_linux_guest_init_assigns_eth0_before_exec():
     assert src.index('execv("/rperf"') < src.index("waitpid(")
     assert "pause()" in src
     assert "-t" in src and "5" in src
+    assert "10.99.0.21" in mx.live.linux_guest_init_c(["-s"], mx.live.LINUX_PEER_IP)
 
 
 @pytest.mark.unit
