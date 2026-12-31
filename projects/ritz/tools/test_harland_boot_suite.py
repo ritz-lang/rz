@@ -608,6 +608,8 @@ def test_a_checks_skips_inconclusive_notes_and_judged_loops(capsys):
          (_a_disk_loop_late_with_io_alone_is_judged_against_the_hosts_steal,)),
         ("a disk log without its loops' lines is a problem",
          (_a_disk_log_without_its_loops_lines_is_a_problem,)),
+        ("the fault loops are judged by their own limit",
+         (_the_fault_loops_are_judged_by_their_own_limit,)),
         ("an inconclusive check leaves the test passed and says so",
          (lambda: _an_inconclusive_check_leaves_the_test_passed_and_says_so(capsys),)),
         ("a figure leaves the test passed and says what it was",
@@ -709,6 +711,31 @@ def _a_disk_log_without_its_loops_lines_is_a_problem():
         ("computing", ("fsync computing",
                        "no line 'l4: beside fsync computing late .*' after the marks before it")),
         ("ops", ("read ops", "no line 'l4: beside read ops .*' after the marks before it")),
+    ])
+
+
+def _the_fault_loops_are_judged_by_their_own_limit():
+    """l4test bigfaults prints the percent it allows, twice disk's: a loop
+    over it beside the faults and on time without them is a problem, and so is
+    a run that never faulted together, or never had an access refused."""
+    def log(calling, *end):
+        return ["l4: faults refused, 41200 us from the disk, 310 us in memory",
+                "l4: beside fault ops 36 beside the loop, 40 with it asleep, limit 33%",
+                "l4: beside fault computing late 4% with I/O, 0% without, limit 50%",
+                f"l4: beside fault calling late {calling}% with I/O, 4% without, limit 50%", *end]
+
+    def judged(lines, want):
+        assert [str(f) for f in suite_checks.CHECKS["lx/faults1"](lines)] == want
+
+    end = ("l4: faults together, 292 signals", "l4: faults whole", "l4: faults ok")
+    assert_rows(judged, [
+        ("under the limit", (log(37, *end), [])),
+        ("a fault that holds the vCPU", (log(91, *end), [
+            "the calling loop beside fault was late 91% of its time with I/O and 4% without, over 50%"])),
+        ("no signal came", (log(3, "l4: faults together, 0 signals", *end[1:]), [
+            r"no line 'l4: faults together, [1-9]\\d* signals' after the marks before it"])),
+        ("nothing was refused", (log(3, *end)[1:], [
+            r"no line 'l4: faults refused, \\d+ us from the disk, \\d+ us in memory'"])),
     ])
 
 

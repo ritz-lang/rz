@@ -58,7 +58,7 @@ import lib.hosttimer { HostTimers }
 import lib.ptimer { Notify, TimerError, TimerEvent, TimerTable, parse_sigevent, PTIMER_CAP }
 import lib.sched {
     Ask, CpuLoads, Placer, Policy, RtBudget, RunQueues, RunState, SchedParam, SliceEnds,
-    allowed_on, policy_from, RESET_ON_FORK,
+    WakeIpi, allowed_on, policy_from, RESET_ON_FORK,
 }
 import lib.clocks { CpuClock, CpuTime, WallClock, clock_ticks, cpu_clock }
 import lib.sigframe {
@@ -232,7 +232,7 @@ import lib.pipebuf {
 import lib.cow {
     discardable, fault_plan, file_shared, in_memory, may_write_file, owes_file, past_eof,
     pte_file_shared, pte_forked, pte_private, pte_protect, pte_resolved, pte_share, pte_untouched,
-    back_in_file, fault_is_stale, user_leaf, FaultPlan, PF_PRESENT, PF_USER, PF_WRITE,
+    back_in_file, fault_is_stale, user_leaf, FaultPlan, PF_USER, PF_WRITE,
     PTE_ACCESSED, PTE_COW, PTE_DIRTY, PTE_FILE, PTE_NO_ACCESS, PTE_PAST_EOF, PTE_SHARED, PTE_W,
 }
 import lib.memplan {
@@ -354,6 +354,7 @@ struct Task
     retry: bool
     stopped: bool
     unwaited: bool          # a zombie its parent will not wait for: reaped by lxk
+    ending: bool            # a zombie process not yet reported: a vCPU still has its tables
     unreported: ChildState  # a stop or continue the parent has not waited for
     run_start: u64
     thread_ns: u64
@@ -392,6 +393,7 @@ struct Task
     ra_fill: Option<RaFill> # its read-ahead fill, while that host read is out
     xfsz: SignalOwed        # SIGXFSZ the call has earned, sent when it ends
     file_wait: FileWait     # the host file's call it has under way
+    fault: FaultRead        # the page fault that call reads for
     net_since: i64          # when a Wait over the mapped exchange began, in ms
     net_limit: u64          # that Wait's limit in ms, WAIT_NO_LIMIT for none
     creds: Creds
@@ -399,7 +401,7 @@ struct Task
     persona: Persona
     vfork_parent: Option<i64>
     execed: bool            # it has called execve since its fork: setpgid may not move it
-    doom: i64               # a kill sent from another vCPU while it ran: the signal, else 0
+    doom: i64               # its end, sent from another vCPU while it ran (doom_task), else 0
     real_timer: TimerFd
     cpu_timers: [CPU_TIMERS]TimerFd   # ITIMER_VIRTUAL, ITIMER_PROF: on process_ns
     cpu_warned: Option<u64>       # the CPU second RLIMIT_CPU last sent SIGXCPU for
@@ -437,6 +439,18 @@ enum FileWait
     Nothing
     Turn(TurnAt)            # its turn at the file: waited for, or held until its call is over
     Call(FileCall)          # its own
+
+# A read of an image's file for a page fault.
+struct FaultRead
+    page: u64               # the page that faulted; 0 when none waits
+    host: i64
+    off: u64
+    len: u64
+    past: bool              # its task's saved rip is SYSCALL_LEN past the faulting instruction
+
+impl FaultRead
+    fn none() -> FaultRead
+        FaultRead { page: 0, host: -1, off: 0, len: 0, past: false }
 
 # A read, write or sync the host has under way.
 struct FileCall
@@ -590,12 +604,16 @@ struct CpuState
     fs_live: Option<u64>    # the FS base its MSR holds, once lxk has written it
     rt_budget: RtBudget     # the time realtime tasks have run on it this period
     out: OutCall            # its host call made with the kernel lock dropped (host_call_out)
+    wake: WakeIpi           # wake_vcpus' IPI to it
+    tables: u64             # the CR3 it kept as it dropped the kernel lock
+    left: i64               # its current task then
 
 impl CpuState
     fn fresh() -> CpuState
         CpuState {
             slice_armed: false, slice_for: SliceFor.Siblings, fs_live: None,
-            rt_budget: RtBudget.fresh(), out: OutCall.none(),
+            rt_budget: RtBudget.fresh(), out: OutCall.none(), wake: WakeIpi.none(), tables: PT_GPA,
+            left: -1,
         }
 
 var g_cpus: [VCPU_MAX]CpuState
@@ -1503,6 +1521,7 @@ fn read_pipe_bytes(id: i64, va: u64, count: u64) -> i64
 # has begun, a write whole, into and out of its own memory.
 fn drop_file_call(slot: i64)
     g_tasks[slot].ra_fill = None
+    g_tasks[slot].fault = FaultRead.none()
     match g_tasks[slot].file_wait
         Call(call) => close_call_fd(call)
         Turn(_) => pass
@@ -1740,11 +1759,11 @@ impl Scratch
 # it when lock_hold says the call may wait on the host's disk pool. The task
 # stays Running here, as a task in ring 3 does: another vCPU may doom it,
 # and its stop waits in this vCPU's OutCall for the call's end (finish).
-# The vCPU's tables stay loaded, since a Running task's are never freed
-# under it, but it stays out of shoot_down's wait (no tables in ring 3) and
-# catches up as it takes the lock back. After the call the globals are this
-# vCPU's again and the call's marks and scratch buffers are its own; the
-# caller looks at doomed().
+# The vCPU's tables stay loaded, since no process's are freed while a vCPU
+# has them (wake_parent), but it stays out of shoot_down's wait (no tables in
+# ring 3) and catches up as it takes the lock back. After the call the globals
+# are this vCPU's again and the call's marks and scratch buffers are its own;
+# the caller looks at doomed().
 fn host_call_out(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64
     host_call_as(lock_hold(nr, concurrent()), nr, a1, a2, a3, a4)
 
@@ -4387,9 +4406,9 @@ fn bring_in(start: u64, end: u64) -> bool
                     defer_invlpg(va)
             None =>
                 if not grow_stack(va)
-                    match first_touch(va)
+                    match first_touch(va, DiskWait.Here)
                         Touch.Backed | Touch.NotLazy => pass
-                        Touch.NoMemory | Touch.Unread => return false
+                        Touch.NoMemory | Touch.Unread | Touch.Waits => return false
     true
 
 fn present_leaf(va: u64) -> Option<LeafRef>
@@ -6675,6 +6694,9 @@ fn linux_exit_group(code: u64) -> i64
 # init does.
 fn exit_process(slot: i64, code: u64) -> i64
     if task_ok(slot) and lives_besides(slot) and g_tasks[slot].pid != INIT_PID
+        if running_elsewhere(slot)
+            doom_task(slot, EXIT_DOOM + ((code as i64) & 255))
+            return 0
         settle_process(slot)
         close_all()
         g_reclocks.drop_owner(g_tasks[slot].tgid)
@@ -6693,14 +6715,18 @@ fn exit_process(slot: i64, code: u64) -> i64
 # Task `slot`'s CR3 names no page table lxk made: its slot was overwritten,
 # or its tables were freed under it. Entering it would walk whatever the
 # page now holds, so the guest ends here, naming the task and the value.
-# EX_SOFTWARE: lxk's own state is broken.
-const FORGED_ROOT_EXIT: u64 = 70
-
 fn end_forged_root(slot: i64, cr3: u64)
-    log_text("lxk: panic: a task's CR3 names no page table\n")
+    end_broken("lxk: panic: a task's CR3 names no page table\n", slot, cr3)
+
+# EX_SOFTWARE: lxk's own state is broken.
+const BROKEN_EXIT: u64 = 70
+
+# End the guest: `why`, of task `slot` and its CR3.
+fn end_broken(why: StrView, slot: i64, cr3: u64)
+    log_text(why)
     log_dec('t', 'k', slot as u64)
     log_dec('c', 'r', cr3)
-    let _ended: i64 = end_guest(FORGED_ROOT_EXIT)
+    let _ended: i64 = end_guest(BROKEN_EXIT)
 
 # The guest is over, with `code` as its exit code.
 fn end_guest(code: u64) -> i64
@@ -7316,13 +7342,14 @@ enum Touch
     NotLazy           # no unbacked private page here
     NoMemory
     Unread            # an image page whose file did not read
+    Waits             # an image page whose file is being read: the task waits, and faults again
 
-fn first_touch(va: u64) -> Touch
+fn first_touch(va: u64, wait: DiskWait) -> Touch
     let page: u64 = va & PTE_ADDR
     if page_present(read_cr3(), page)
         return Touch.NotLazy
     if vm_image().backs(page)
-        return image_touch(page)
+        return image_touch(page, wait)
     # The heap's pages are absent only where a fork wiped them.
     if not g_break.holds(page, PAGE) and not g_anon.contains(page, PAGE) and not grow_down(page)
         return Touch.NotLazy
@@ -7337,22 +7364,114 @@ fn first_touch(va: u64) -> Touch
 # Read absent image page `page` from the image's files (lib.imagemap), and
 # the absent pages of its fault-around window with it. NotLazy under
 # PROT_NONE, which faults as an unbacked page does.
-fn image_touch(page: u64) -> Touch
+fn image_touch(page: u64, wait: DiskWait) -> Touch
     if vm_prots().first_touch(page).is_none()
         return Touch.NotLazy
+    var run: FileRun = FileRun.empty()
+    # A read that came short leaves its page missed again: that one is read in
+    # place, which finds why.
+    var reads: i64 = if waits_its_turn(wait) then FAULT_READS else 0
+    loop
+        if waits_its_turn(wait) and g_tasks[g_cur].fault.page != 0
+            if not fault_read(@&run)
+                return Touch.Waits
+            # A sibling may have changed the page while the lock was dropped.
+            if page_present(read_cr3(), page)
+                return Touch.Backed
+            if not vm_image().backs(page)
+                return Touch.NotLazy
+        g_miss = FaultRead.none()
+        g_miss_waits = reads > 0
+        let own: Touch = fill_window(@&run, page)
+        g_miss_waits = false
+        if g_miss.len == 0
+            end_waits_for_filled()
+            return own
+        reads -= 1
+        g_miss.page = page
+        g_tasks[g_cur].fault = g_miss
+
+# Bring in the siblings in ring 3 that waited for a page now filled. One may
+# have been on its way back to the fault: it goes on without one, and would
+# keep its turn at the file until it next entered lxk (end_fault_rerun).
+fn end_waits_for_filled()
+    let cr3: u64 = read_cr3()
+    for i in 0..g_task_top
+        let page: u64 = g_tasks[i].fault.page
+        if page != 0 and running_elsewhere(i) and g_tasks[i].cr3 == cr3 and page_present(cr3, page)
+            kick_vcpu(g_run[i].vcpu)
+
+# The reads a fault waits for before it reads in place.
+const FAULT_READS: i64 = 2
+# While g_miss_waits, a page of a fault's fill whose bytes `run` does not hold
+# is not read in place: g_miss names the read, and the fill ends.
+var g_miss: FaultRead
+var g_miss_waits: bool
+
+# Fill image page `page` and the absent pages of its window from `run`. What
+# became of `page`.
+fn fill_window(run: @&FileRun, page: u64) -> Touch
     defer flush_shoot()
     let map: @ImageMap = vm_image()
     let window: Span64 = map.around(page)
     let cr3: u64 = read_cr3()
-    var run: FileRun = FileRun.empty()
     var own: Touch = Touch.Backed
     for i in 0..((window.end - window.start) / PAGE)
         let p: u64 = window.start + i * PAGE
         if p == page
-            own = touch_image_page(cr3, @&run, map, p)
+            own = touch_image_page(cr3, run, map, p)
         else if map.backs(p) and not page_present(cr3, p)
-            let _around: Touch = touch_image_page(cr3, @&run, map, p)
+            let _around: Touch = touch_image_page(cr3, run, map, p)
+        if g_miss.len != 0
+            return own
     own
+
+# Whether `page` waits for a read of `fd` that `run` does not hold, which
+# g_miss then names.
+fn misses(run: @FileRun, fd: i64, page: @PageLoad) -> bool
+    if not g_miss_waits or page.lo >= page.hi
+        return false
+    if run.piece(fd, page.at, page.hi - page.lo).is_some()
+        return false
+    g_miss.host = fd
+    g_miss.off = page.at
+    g_miss.len = run_span(page.at, page.end)
+    true
+
+# The current task's fault reads its file into `run`. False while the task
+# waits for the read, or was killed: it then faults again, or ends.
+fn fault_read(run: @&FileRun) -> bool
+    let ask: FaultRead = g_tasks[g_cur].fault
+    let into: u64 = g_plan.run_of(g_cpu)
+    let read: Option<i64> = file_call(HostCall.Read, ask.host, into, ask.len, ask.off as i64)
+    # After the call: a vCPU that had the kernel lock meanwhile may have cleared it.
+    g_fault_waited = true
+    let got: i64 = match read
+        Some(n) => n
+        None => return false
+    if doomed()
+        return false
+    drop_file_call(g_cur)
+    if got > 0
+        *run = FileRun.read(ask.host, ask.off, got as u64, got as u64)
+    true
+
+# Whether the fault being handled waited for its file, in this entry or one
+# before: a signal, a stop or the task's end may have come meanwhile.
+var g_fault_waited: bool
+
+# Task `slot` waits no more for the read its page fault asked for, and is as it
+# was at the faulting instruction: its next file call is another's.
+fn end_fault_wait(slot: i64)
+    if not task_ok(slot) or g_tasks[slot].fault.page == 0
+        return
+    if g_tasks[slot].fault.past
+        g_tasks[slot].regs.rip -= SYSCALL_LEN
+        g_tasks[slot].retry = false
+        g_tasks[slot].wake = SleepEnd.Done
+        g_tasks[slot].held = HeldWait { retry: false, sleep_until: 0 }
+        sleep_to(slot, 0)
+    drop_file_call(slot)
 
 # Fill absent image page `page` under its protection. The caller flushes the
 # shootdown.
@@ -7363,7 +7482,7 @@ fn touch_image_page(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64) -> Touc
     let filled: Touch = fill_image_page(cr3, run, map, page)
     match filled
         Touch.Backed => restrict_leaf(cr3, page, prot)
-        Touch.NotLazy | Touch.NoMemory | Touch.Unread => pass
+        Touch.NotLazy | Touch.NoMemory | Touch.Unread | Touch.Waits => pass
     filled
 
 # Fill image page `page`: the page cache's frame of its file, mapped
@@ -7385,7 +7504,7 @@ fn fill_image_page(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64) -> Touch
                 let placed: Touch = fill_private_part(cr3, run, map, page, @part)
                 match placed
                     Touch.Backed => pass
-                    Touch.NotLazy | Touch.NoMemory | Touch.Unread => return placed
+                    Touch.NotLazy | Touch.NoMemory | Touch.Unread | Touch.Waits => return placed
             None => pass
     Touch.Backed
 
@@ -7446,9 +7565,9 @@ fn grow_down(page: u64) -> bool
 # by a system call that reads or writes it. True when `va` now has a
 # page; false outside the mappings, under PROT_NONE, or out of memory.
 fn touched(va: u64) -> bool
-    match first_touch(va)
+    match first_touch(va, DiskWait.Here)
         Touch.Backed => true
-        Touch.NotLazy | Touch.NoMemory | Touch.Unread => false
+        Touch.NotLazy | Touch.NoMemory | Touch.Unread | Touch.Waits => false
 
 fn break_cow(va: u64) -> bool
     let fixed: bool = match fix_fault(va)
@@ -7851,6 +7970,25 @@ fn put_simd(regs: @TaskRegs)
     for i in 0..FX_QWORDS
         store_u64(fx + (i as u64) * 8, regs.simd[i])
 
+# lxk was entered: nothing is decided yet about how the entry ends.
+fn start_entry()
+    g_yield = false
+    g_rerun = false
+    g_sleep_ms = 0
+    g_wall_wake = None
+    g_sleep_end = SleepEnd.Done
+    g_handed = false
+
+# The current task came from ring 3. If it was planted to run a fault again,
+# it has: its registers are the ones it left with. It waits no more for a
+# page that is in.
+fn end_fault_rerun()
+    if g_tasks[g_cur].fault.past
+        g_tasks[g_cur].fault.past = false
+        g_tasks[g_cur].retry = false
+    if g_tasks[g_cur].fault.page != 0 and page_present(read_cr3(), g_tasks[g_cur].fault.page)
+        end_fault_wait(g_cur)
+
 fn capture()
     if not task_ok(g_cur)
         return
@@ -7877,6 +8015,7 @@ fn capture()
     for i in 0..FX_QWORDS
         regs.simd[i] = load_u64(fx + (i as u64) * 8)
     g_tasks[g_cur].regs = regs
+    end_fault_rerun()
 
 # A handler is about to interrupt `slot`. A write to a host stream that waits
 # with some of its bytes written ends there, as a short write; run again
@@ -7900,6 +8039,9 @@ fn plant(slot: i64)
             TaskRoot.Forged =>
                 end_forged_root(slot, cr3)
                 return
+    # A sibling filled the page a fault waits for: the task goes on past it.
+    if g_tasks[slot].fault.page != 0 and page_present(read_cr3(), g_tasks[slot].fault.page)
+        end_fault_wait(slot)
     # A signal can interrupt a different address space. Copy the remaining
     # time only once the interrupted task's page table is active.
     # A call that waits under its own mask (sigsuspend, pselect, ppoll)
@@ -8089,8 +8231,17 @@ fn send_sigchld(parent: i64, slot: i64, state: ChildState)
             None => pass
     apply_sig(parent, sig)
 
+# Tell the parent, or the tracer, of dead process `slot` that it ended. While
+# another vCPU has the process's tables loaded, for a thread that ends there or
+# has a host call out, this waits (report_ends): once told, the parent may reap
+# it, which frees them. A live process that shares them (CLONE_VM) delays
+# nothing: they go with the last.
 fn wake_parent(slot: i64)
     if not task_ok(slot)
+        return
+    g_tasks[slot].ending = not g_tasks[slot].thread and tables_elsewhere(slot)
+    if g_tasks[slot].ending
+        g_ends_wait = true
         return
     end_vfork(slot)
     if traced_apart(slot)
@@ -8104,6 +8255,54 @@ fn wake_parent(slot: i64)
         send_sigchld(parent, slot, ChildState.Zombie)
         g_tasks[slot].unwaited = discards_children(parent) and not g_tasks[slot].trace.traced()
     wake_waiters(group, parent)
+
+# Whether a zombie process waits in report_ends.
+var g_ends_wait: bool
+
+# Whether another vCPU has dead process `slot`'s tables loaded, and not for a
+# live process that shares them. A vfork child still on its parent's has none
+# to free.
+fn tables_elsewhere(slot: i64) -> bool
+    if not concurrent() or g_tasks[slot].vfork_parent.is_some()
+        return false
+    for cpu in 0..g_cpu_count
+        if cpu != g_cpu and keeps_from_end(cpu, slot)
+            return true
+    false
+
+# Whether vCPU `cpu` has the page tables at `root` loaded, as of when it last
+# dropped the kernel lock.
+fn has_loaded(cpu: i64, root: u64) -> bool
+    (g_cpus[cpu].tables & PTE_ADDR) == root
+
+# Whether vCPU `cpu` has dead process `slot`'s tables loaded for any task but one
+# of a live process that shares its memory.
+fn keeps_from_end(cpu: i64, slot: i64) -> bool
+    let root: u64 = g_tasks[slot].cr3 & PTE_ADDR
+    if root == 0 or root == PT_GPA or not has_loaded(cpu, root)
+        return false
+    let runs: i64 = g_cpus[cpu].left
+    if not task_ok(runs) or not task_live(runs)
+        return true
+    let task: @Task = @g_tasks[runs]
+    let shares: bool = task.vm == g_tasks[slot].vm and (task.cr3 & PTE_ADDR) == root
+    not shares or task.tgid == g_tasks[slot].tgid
+
+# The ends wake_parent held back that no vCPU keeps from their parents any more
+# are told now. This vCPU is about to drop the kernel lock on the tables it
+# keeps, so an end still waiting for it is told by its next drop.
+fn report_ends()
+    var told: bool = false
+    g_ends_wait = false
+    for i in 0..g_task_top
+        if g_tasks[i].ending
+            if keeps_from_end(g_cpu, i)
+                g_ends_wait = true
+            else
+                wake_parent(i)
+                told = told or not g_tasks[i].ending
+    if told
+        wake_retry()
 
 # Process `group` has news of a child: `target`, which took its SIGCHLD,
 # runs again if it was retrying a call, and so does every other thread of
@@ -8754,12 +8953,18 @@ fn running_elsewhere(slot: i64) -> bool
         RunKind.Running => true
         RunKind.Free | RunKind.Ready | RunKind.Waiting | RunKind.Zombie => false
 
-# Leave the kill of task `slot`, running on another vCPU, to that vCPU: it
+# Leave the end of task `slot`, running on another vCPU, to that vCPU: it
 # ends the task at its IPI (lxk_on_ipi) or at the task's next entry to lxk,
-# whichever comes first, before the tables can be freed under it.
-fn doom_task(slot: i64, sig: i64)
-    g_tasks[slot].doom = sig
+# whichever comes first. The first doom stands, as Linux keeps the code of the
+# first exit_group or fatal signal.
+# `doom` is the signal, or EXIT_DOOM and the exit code.
+fn doom_task(slot: i64, doom: i64)
+    if g_tasks[slot].doom == 0
+        g_tasks[slot].doom = doom
     kick_vcpu(g_run[slot].vcpu)
+
+# Past every signal: an exit_group's end is this plus its code.
+const EXIT_DOOM: i64 = 0x100
 
 # Send the IPI that brings vCPU `cpu`'s task in ring 3 into lxk.
 fn kick_vcpu(cpu: i64)
@@ -8773,9 +8978,12 @@ fn flush_vcpu_tlb(cpu: i64)
 # End this vCPU's task, killed from another vCPU (Task.doom), and plant the
 # next one.
 fn end_doomed()
-    let sig: i64 = g_tasks[g_cur].doom
+    let doom: i64 = g_tasks[g_cur].doom
     g_tasks[g_cur].doom = 0
-    kill_task(g_cur, sig)
+    if doom >= EXIT_DOOM
+        let _ended: i64 = exit_process(g_cur, (doom - EXIT_DOOM) as u64)
+    else
+        kill_task(g_cur, doom)
     finish(0)
 
 # True when the current task was killed from another vCPU: it ends now.
@@ -10133,6 +10341,7 @@ fn attach(pid: i64, style: TraceStyle, options: u64) -> i64
 # runs again after the stop, as Linux restarts it: a wake while stopped
 # would be lost on it.
 fn trace_stop(slot: i64, stop: TraceStop)
+    end_fault_wait(slot)
     if futex_waiting(slot)
         drop_waiter(slot)
         let until: u64 = g_run[slot].sleep_until
@@ -10865,6 +11074,19 @@ fn space_in_use(idx: i64, vm: i64) -> bool
                 RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie => return true
     false
 
+# Free the address space on tables `cr3`, which process `pid`, in `slot`, was the
+# last to use. No other vCPU has them loaded (wake_parent), or the guest ends.
+fn free_space(slot: i64, cr3: u64, pid: i64)
+    let root: u64 = cr3 & PTE_ADDR
+    if root == 0 or root == PT_GPA
+        return
+    for cpu in 0..g_cpu_count
+        if cpu != g_cpu and has_loaded(cpu, root)
+            end_broken("lxk: panic: dead tables are loaded on another vCPU\n", slot, cr3)
+    drop_mappings(cr3, pid)
+    drop_level(root, 0)
+    free_tree(root, 0)
+
 # Free zombie `idx`'s slot and address space. Its pid.
 fn release_task(idx: i64) -> i64
     let pid: i64 = g_tasks[idx].pid
@@ -10874,10 +11096,7 @@ fn release_task(idx: i64) -> i64
     # that uses them: a CLONE_VM child may outlive its parent. A thread's go
     # with its process.
     if not g_tasks[idx].thread and not space_in_use(idx, vm)
-        if gone != 0 and (gone & PTE_ADDR) != PT_GPA
-            drop_mappings(gone, g_tasks[idx].tgid)
-            drop_level(gone & PTE_ADDR, 0)
-            free_tree(gone & PTE_ADDR, 0)
+        free_space(idx, gone, g_tasks[idx].tgid)
         release_image(if task_ok(vm) then vm else idx)
     set_kind(idx, RunKind.Free)
     g_tasks[idx].pid = 0
@@ -11019,7 +11238,7 @@ fn wait_pick(
     let group: i64 = g_tasks[slot].tgid
     for i in 0..g_task_top
         let state: ChildState = match g_run[i].kind
-            RunKind.Zombie => ChildState.Zombie
+            RunKind.Zombie => if g_tasks[i].ending then ChildState.Running else ChildState.Zombie
             RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Waiting =>
                 g_tasks[i].unreported
         let task: @Task = @g_tasks[i]
@@ -11160,6 +11379,8 @@ struct PageLoad
 # the pool is spent, or Unread when the file does not read, the page mapped
 # with what it got.
 fn place_private(cr3: u64, run: @&FileRun, fd: i64, page: @PageLoad) -> Placed
+    if misses(run, fd, page)
+        return Placed.Unread
     let gpa: u64 = private_page(cr3, page.va)
     if gpa == 0
         return Placed.NoMemory
@@ -11188,6 +11409,8 @@ fn place_kept(cr3: u64, run: @&FileRun, fd: i64, file: u64, page: @PageLoad) -> 
             protect_kept(cr3, va)
             return Placed.Mapped
         None => pass
+    if misses(run, fd, page)
+        return Placed.Unread
     let gpa: u64 = alloc_cow()
     if gpa == 0
         return Placed.NoMemory
@@ -11601,9 +11824,7 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
 # user then names, as Linux leaves the old mm with the tasks still on it.
 fn leave_shared_memory(old: u64, old_vm: i64)
     if not space_in_use(g_cur, old_vm)
-        drop_mappings(old, self_tgid())
-        drop_level(old & PTE_ADDR, 0)
-        free_tree(old & PTE_ADDR, 0)
+        free_space(g_cur, old, self_tgid())
         release_image(old_vm)
         return
     if old_vm != g_cur
@@ -11920,6 +12141,7 @@ fn boot_task(exe: @PathBuf)
     g_tasks[0].write_cap = 0
     g_tasks[0].xfsz = SignalOwed.new()
     g_tasks[0].file_wait = FileWait.Nothing
+    g_tasks[0].fault = FaultRead.none()
     g_tasks[0].trace = Tracing.none()
     g_tasks[0].pid = 1
     g_tasks[0].tgid = 1
@@ -11965,29 +12187,47 @@ pub fn pf_handle() -> i64
         let _halted: i64 = stop_with(StopCause.KernelFault, load_u64(cpu_page() + PC_PF_RIP))
         return 0
     lock_kernel()
+    start_entry()
+    g_fault_waited = task_ok(g_cur) and g_tasks[g_cur].fault.page != 0
+    if task_ok(g_cur)
+        end_fault_rerun()
     let sig: i64 = user_page_fault(err, cr2)
+    if sig == 0 and g_fault_waited
+        return FAULT_RESUMES
     if sig == 0
         unlock_kernel()
     sig
 
+# What pf_handle answers besides 0 and a signal, past every signal.
+const FAULT_WAITS: i64 = 0x100      # the task waits for its file, then faults again
+const FAULT_RESUMES: i64 = 0x101    # fixed, and lxk has something for the task first
+
 # The signal user fault `err` at `cr2` raises, or 0 when the fault is
-# fixed and the task resumes. The caller holds the kernel lock.
+# fixed and the task resumes, or FAULT_WAITS. The caller holds the kernel lock.
 fn user_page_fault(err: u64, cr2: u64) -> i64
     let write: bool = (err & PF_WRITE) != 0
+    # The page as it is now: a sibling may have filled it, changed it or
+    # unmapped it since the fault.
+    var absent: bool = true
     match find_leaf(read_cr3(), cr2)
         Some(leaf) =>
+            absent = (leaf.raw & PTE_P) == 0
+            if not absent
+                end_fault_wait(g_cur)
             # The fault dropped this vCPU's own entry for the page.
             if fault_is_stale(leaf.raw, err)
                 return 0
         None => pass
     # Private exec starts with the top 64 KiB. Grow only into the
-    # remaining reserved stack and only on a not-present user fault.
-    let absent: bool = (err & PF_PRESENT) == 0
+    # remaining reserved stack and only on a fault on an absent page.
     if absent and grow_stack(cr2)
         return 0
     if absent
-        match first_touch(cr2)
+        # A tracer sees its tracee at the fault, not in a wait for its page.
+        let waits: bool = task_ok(g_cur) and not g_tasks[g_cur].trace.traced()
+        match first_touch(cr2, if waits then DiskWait.Yield else DiskWait.Here)
             Touch.Backed => return 0
+            Touch.Waits => return FAULT_WAITS
             Touch.NoMemory =>
                 if task_ok(g_cur)
                     return oom_kill()
@@ -12116,6 +12356,12 @@ fn beyond_file(va: u64) -> bool
 pub fn user_fault(sig: i64)
     capture()
     let slot: i64 = g_cur
+    if doomed() or sig == FAULT_WAITS or sig == FAULT_RESUMES
+        leave_fault(sig == FAULT_WAITS)
+        arm_slice()
+        unlock_kernel()
+        return
+    end_fault_wait(slot)
     if sig != SIGKILL_NUM and g_tasks[slot].trace.traced()
         # Its tracer hears of it first, as of any signal, and decides.
         let raised: Forced = Forced { sig: sig, code: g_fault.code, addr: g_fault.addr }
@@ -12128,6 +12374,22 @@ pub fn user_fault(sig: i64)
     else
         fatal_fault(sig)
     unlock_kernel()
+
+# The current task's page fault ends in lxk: the task waits for the file's read
+# (`waits`), as a call that runs again does, or its page is in and it takes
+# what came meanwhile. A task that runs again goes back SYSCALL_LEN bytes: to
+# the faulting instruction, from here.
+fn leave_fault(waits: bool)
+    if doomed()
+        let _stop: Option<i64> = g_cpus[g_cpu].out.take_stop(g_cur)
+        end_doomed()
+    else if waits
+        g_tasks[g_cur].regs.rip += SYSCALL_LEN
+        g_tasks[g_cur].fault.past = true
+        finish(0)
+    else
+        take_deferred_stop()
+        schedule()
 
 fn fatal_fault(sig: i64)
     close_all()
@@ -12255,6 +12517,7 @@ fn became_holder(page: u64)
     tlb_catch_up(page)
     g_cpu = load_u64(page + PC_CPU) as i64
     g_cur = load_u64(page + PC_CUR) as i64
+    g_cpus[g_cpu].wake.heard()
     if task_ok(g_cur)
         let files: i64 = files_owner(g_cur)
         let vm: i64 = vm_owner(g_cur)
@@ -12276,6 +12539,10 @@ fn release_kernel(tables: u64)
         # clear this batch's changes, leaving stale entries to ours.
         unreachable("a TLB batch is open as the kernel lock goes")
     store_u64(cpu_page() + PC_CUR, g_cur as u64)
+    g_cpus[g_cpu].tables = read_cr3()
+    g_cpus[g_cpu].left = g_cur
+    if g_ends_wait
+        report_ends()
     if concurrent()
         spread(false)
         wake_vcpus()
@@ -12295,10 +12562,8 @@ fn wake_vcpus()
             let page: u64 = match percpu_page(cpu)
                 Some(p) => p
                 None => unreachable("every vCPU below VCPU_MAX has a page")
-            if load_u32(page + PC_IDLE) != 0
+            if g_cpus[cpu].wake.due(load_u32(page + PC_IDLE) != 0, g_cpus[cpu].slice_armed)
                 store_u32(page + PC_IDLE, 0)
-                kick_vcpu(cpu)
-            else if not g_cpus[cpu].slice_armed
                 kick_vcpu(cpu)
 
 # The vCPUs that have entered lxk, from the host's first start of each.
@@ -13580,12 +13845,7 @@ fn arm_cpu()
 pub fn lxk_on_resume() -> i64
     lock_kernel()
     g_entered[g_cpu] = true
-    g_yield = false
-    g_rerun = false
-    g_sleep_ms = 0
-    g_wall_wake = None
-    g_sleep_end = SleepEnd.Done
-    g_handed = false
+    start_entry()
     arm_cpu()
     apply_ring()
     schedule()
@@ -17251,11 +17511,13 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].write_cap = 0
     g_tasks[child].xfsz = SignalOwed.new()
     g_tasks[child].file_wait = FileWait.Nothing
+    g_tasks[child].fault = FaultRead.none()
     g_tasks[child].pending = 0
     g_tasks[child].shared = SharedPending.empty()
     g_tasks[child].notices = SignalQueue.empty()
     g_tasks[child].wake = SleepEnd.Done
     g_tasks[child].doom = 0
+    g_tasks[child].ending = false
     g_tasks[child].trace = Tracing.none()
 
 # The first process: init, which adopts the orphans no subreaper takes.
@@ -20667,14 +20929,17 @@ pub fn lxk_on_tick() -> i64
     if slice_moot()
         return 0
     lock_kernel()
-    g_yield = false
-    g_rerun = false
-    g_sleep_ms = 0
-    g_wall_wake = None
-    g_sleep_end = SleepEnd.Done
+    start_entry()
     g_cpus[g_cpu].slice_armed = false
     g_vf_pace.nudge()
     capture()
+    if doomed()
+        # Before it could be Ready: the IPI on its way would then find another
+        # task here, and this one would run on.
+        end_doomed()
+        arm_slice()
+        unlock_kernel()
+        return 0
     if task_ok(g_cur)
         g_tasks[g_cur].retry = false
         set_kind(g_cur, RunKind.Ready)
@@ -20704,11 +20969,7 @@ pub fn lxk_on_tick() -> i64
 # ipi_entry's calling convention, as lxk_on_tick's is: always 0.
 pub fn lxk_on_ipi() -> i64
     lock_kernel()
-    g_yield = false
-    g_sleep_ms = 0
-    g_wall_wake = None
-    g_sleep_end = SleepEnd.Done
-    g_handed = false
+    start_entry()
     capture()
     # The task was in ring 3: a call it was told to run again is already
     # running again (its rip is at the syscall), and planting it once more
@@ -20755,6 +21016,10 @@ impl SliceFor
 # or a virtual function's stack has timers of its own (Upkeep).
 fn slice_reason() -> Option<SliceFor>
     if g_vf.is_some() or anyone_sleeping() or busy_elsewhere()
+        return Some(SliceFor.Upkeep)
+    # A sibling may yet fill the page this task is to fault on again. Its
+    # signals wait for that fault, so its slice's end brings it in instead.
+    if task_ok(g_cur) and g_tasks[g_cur].fault.page != 0
         return Some(SliceFor.Upkeep)
     var reason: Option<SliceFor> = None
     for i in 0..g_task_top
@@ -20949,12 +21214,7 @@ pub fn lxk_on_syscall() -> i64
         Taken => pass
         Waits => lock_kernel()
         NotClock => lock_kernel()
-    g_yield = false
-    g_rerun = false
-    g_sleep_ms = 0
-    g_wall_wake = None
-    g_sleep_end = SleepEnd.Done
-    g_handed = false
+    start_entry()
     capture()
     if doomed()
         end_doomed()
@@ -20966,6 +21226,7 @@ pub fn lxk_on_syscall() -> i64
         arm_slice()
         unlock_kernel()
         return 0
+    end_fault_wait(g_cur)
     if nr == LINUX_RT_SIGRETURN and task_ok(g_cur)
         return_from_handler(g_cur)
         unlock_kernel()

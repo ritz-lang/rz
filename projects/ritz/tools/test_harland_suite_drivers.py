@@ -223,7 +223,7 @@ def _manifest(suite: str) -> set[str]:
 def test_every_lx_and_prismd_test_is_judged_and_every_judgement_has_a_test():
     tests = _manifest("lx") | _manifest("lx-alpine") | _manifest("prismd")
     assert set(suite_checks.CHECKS) == tests
-    assert set(suite_drivers.DRIVERS) == _manifest("prismd") | {"lx/disk1", "lx/disk4"}
+    assert set(suite_drivers.DRIVERS) == _manifest("prismd") | {"lx/disk1", "lx/disk4", "lx/faults1", "lx/faults4"}
 
 
 def _machine(suites: str) -> subprocess.CompletedProcess:

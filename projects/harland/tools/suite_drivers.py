@@ -261,7 +261,7 @@ class Drivers:
 
 # --- suite lx ----------------------------------------------------------------
 
-# l4test disk's steps, each a line as it begins; a `beside_<kind>` step,
+# The steps of l4test disk and bigfaults, each a line as it begins; a `beside_<kind>` step,
 # the loops beside disk call <kind>, lasts until the next one begins.
 _DISK_STEP = re.compile(rf"^{_OSC}l4: disk step (\S+) at \d+ ms\r?$", re.M)
 _BESIDE = "beside_"
@@ -428,6 +428,8 @@ def _vidz_judge(log: list[str], rec: Recording) -> list[str]:
 DRIVERS: dict[str, Driver] = {
     "lx/disk1": Driver(_beside_steal),
     "lx/disk4": Driver(_beside_steal),
+    "lx/faults1": Driver(_beside_steal),
+    "lx/faults4": Driver(_beside_steal),
     "prismd/jamz-mp3": Driver(judge=lambda _log, rec: sound_problems(
         rec, AUDIO_FIXTURES / "l3_48k_320.s16", MP3_MAX_DIFF)),
     "prismd/imgview": Driver(_imgview_play),

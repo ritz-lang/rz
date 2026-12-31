@@ -436,6 +436,14 @@ def _lx_disk(log: list[str]) -> list[str | Inconclusive]:
     return [*absent(log, _LX_BAD), *in_order(log, marks), *beside_loops(log)]
 
 
+def _lx_faults(log: list[str]) -> list[str | Inconclusive]:
+    marks = [r"l4: faults refused, \d+ us from the disk, \d+ us in memory",
+             r"l4: beside fault ops .*", r"l4: beside fault computing late .*",
+             r"l4: beside fault calling late .*",
+             r"l4: faults together, [1-9]\d* signals", r"l4: faults whole", r"l4: faults ok"]
+    return [*absent(log, _LX_BAD), *in_order(log, marks), *beside_loops(log)]
+
+
 _WC = r" *1 +1 +6"
 # `docker --version` of alpine_tree.py's pinned static CLI.
 _DOCKER_VERSION = r"Docker version 29\.10\.2, build 57d3ebd"
@@ -464,10 +472,15 @@ CHECKS: dict[str, Check] = {
         r"l4: ready beside a long call gap \d+ us, [1-9]\d* calls, vcpu \d+ then \d+, limit \d+ us",
         r"l4: alone after the sibling left gap \d+ us, \d+ calls beside, vcpu \d+, limit \d+ us",
         r"l4: calls beside path walks gap \d+ us, [1-9]\d* walks up to \d+ us, limit \d+ us",
+        r"l4: naps beside calls [1-9]\d*, [1-9]\d* without, [1-9]\d* calls, limit \d+%",
+        *(rf"l4: ends beside threads by {how} ok" for how in ("kill", "kill in walks", "exit_group")),
+        r"l4: ends beside a sharer of its memory ok",
         r"l4: other", r"l4: got abcd", r"l4: busy sibling ok",
         r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"]),
     "lx/disk1": _lx_disk,
     "lx/disk4": _lx_disk,
+    "lx/faults1": _lx_faults,
+    "lx/faults4": _lx_faults,
     # Two steps fill a process's share of the calls under way.
     "lx/filecalls": lambda log: absent(log, [*_COMPLAINTS, "[file_start_test] FAIL"]) + in_order(
         log, [r"\[file_start_test\] 32 calls under way at once"] * 2 + [r"\[file_start_test\] PASS"]),
