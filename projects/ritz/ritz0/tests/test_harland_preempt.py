@@ -173,7 +173,7 @@ def test_one_lapic_write_signature():
 
 def test_scheduler_starts_the_tick_before_init_enters_ring_3():
     start = _body(_code(SCHED), "sched_start")
-    assert "lapic_timer_start(SCHED_HZ)" in start and "sched_use_kstack(slot)" in start
+    assert "lapic_timer_start(SCHED_HZ)" in start and "sched_use_kstack(proc_ctx(slot))" in start
     assert "sched_start(proc_current_slot())" in _body(_code(PROCESS), "process_enter_init")
     run = _body(_code(MAIN), "run_init")
     assert run.index("process_enter_init()") < run.index("jump_to_userspace(")
@@ -221,17 +221,19 @@ def test_tick_preempts_only_a_process_after_its_eoi():
 
 def test_switch_points_everything_per_process_at_the_next_process():
     sw = _body(_code(SCHED), "sched_switch_to")
-    order = ["proc_set_current(next)", "vmm_switch_pml4(p.pml4)", "sched_use_kstack(next)",
-             "fs_process_select(p.pid)", "sched_switch(save_at, p.ksp)"]
+    order = ["proc_set_current(next)", "vmm_switch_pml4(p.pml4)", "sched_use_kstack(ctx)",
+             "fs_process_select(p.pid)", "sched_switch(save_at, ctx.ksp)"]
     idx = [sw.index(s) for s in order]
     assert idx == sorted(idx), sw
-    # From a process its RSP goes in its slot; from the idle context
+    # From a process its RSP goes in its context; from the idle context
     # in the CPU's idle slot. Onto the idle context nothing per-process moves.
-    assert "save_at = @(*proc_at(prev)).ksp" in sw and "@sched_idle_ksp[cpu]" in sw
+    assert "let ctx: *ExecContext = proc_ctx(next)" in sw
+    assert "save_at = @proc_ctx(prev).ksp" in sw and "@sched_idle_ksp[cpu]" in sw
     idle = sw[sw.index("if next < 0"):sw.index("let p: *Proc = proc_at(next)")]
     assert "proc_set_current(-1)" in idle and "sched_switch(save_at, sched_idle_ksp[cpu])" in idle
     assert "vmm_switch_pml4" not in idle and "sched_use_kstack" not in idle
     use = _body(_code(SCHED), "sched_use_kstack")
+    assert "let top: u64 = kstack_top(ctx.stack)" in use
     assert "gdt_set_kernel_stack_cpu(cpu_index(), top)" in use and "kstack_set_current(top)" in use
 
 

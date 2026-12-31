@@ -34,6 +34,7 @@ from pathlib import Path
 
 import pytest
 
+from harland_proc_modules import bsp_exit
 from ritz0_inproc import run_ritz0
 
 # The per-CPU hooks proc/table.ritz, fs/syscall.ritz and syscall/dispatch.ritz
@@ -1432,21 +1433,22 @@ PROCESS = KERNEL_SRC / "syscall" / "runtime" / "process.ritz"
 
 
 def test_exit_releases_the_table_before_the_parent_resumes():
-    body = _fn(PROCESS, "sys_exit_impl")
-    child, init = body.split("# No parent", 1)
+    child = bsp_exit()
     # child: out of its own address space, its fds closed and its pages
     # freed, before it becomes a zombie its parent can reap and the CPU
-    # leaves it for good (the scheduler). A flush growing the
-    # heap is safe under any CR3.
+    # leaves it for good (the scheduler), whether the fds are the BSP's to
+    # close or its own CPU's. A flush growing the heap is safe under any CR3.
+    assert child.count("fs_process_end()") == 2
     assert child.index("vmm_switch_pml4(g_kernel_pml4)") < child.index("fs_process_end()") \
-        < child.index("space_free(proc_current_slot(), my_pml4)") < child.index("proc_exit_current(") \
+        <= child.rindex("fs_process_end()") < child.index("space_free(slot, pml4)") < child.index("proc_exit_begin(") \
         < child.index("sched_exit()")
     # init exiting: released before the halt
+    init = _fn(PROCESS, "sys_exit_impl")
     assert init.index("fs_process_end()") < init.index("halt_loop()")
 
 
 def test_spawn_gives_the_child_a_table_and_undoes_it_on_failure():
-    body = _fn(PROCESS, "spawn_process")
+    body = _fn(PROCESS, "spawn_built")
     # made before the switch into the child's page table (kalloc may map
     # heap pages through the identity map, which the child's lacks), and the
     # parent's table is current again straight after: spawn_child_begin,
@@ -1455,8 +1457,8 @@ def test_spawn_gives_the_child_a_table_and_undoes_it_on_failure():
     start = begin.index("fs_process_start(child_pid)")
     assert start < begin.index("fs_process_select(parent_pid)") < begin.index("vmm_create_user_pml4()")
     # (a sys_spawn child's capabilities are as `kind` says; the kernel's
-    # process_spawn_program passes ChildCaps.Kernel)
-    assert body.index("spawn_child_begin(parent_pid, kind, stdio, caps, job)") < body.index("vmm_switch_pml4(child_pml4)")
+    # kernel_plan has ChildCaps.Kernel)
+    assert body.index("spawn_child_begin(parent_pid, plan.kind, plan.stdio, plan.caps, plan.job)") < body.index("vmm_switch_pml4(child_pml4)")
     # every later failure path gives it back: spawn_undo ends the child's table
     fails = re.findall(r"vmm_switch_pml4\(parent_pml4\)\n(\s+)(\S.*)\n", body)
     fail_lines = [line for _, line in fails]

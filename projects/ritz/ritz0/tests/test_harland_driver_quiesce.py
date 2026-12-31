@@ -28,10 +28,11 @@ from pathlib import Path
 
 import pytest
 
+from harland_proc_modules import bsp_exit
+
 RITZ0_DIR = Path(__file__).resolve().parents[1]
 HARLAND = RITZ0_DIR.parent.parent / "harland"
 KERNEL_SRC = HARLAND / "kernel" / "src"
-PROCESS = KERNEL_SRC / "syscall" / "runtime" / "process.ritz"
 DRIVER = KERNEL_SRC / "syscall" / "runtime" / "driver.ritz"
 NET = KERNEL_SRC / "syscall" / "runtime" / "net.ritz"
 RING = KERNEL_SRC / "net" / "ring.ritz"
@@ -54,16 +55,16 @@ def test_exit_quiesces_on_the_kernel_pml4_before_anything_is_freed():
     """After the switch to the kernel PML4; before the shm retire (step 5
     comes after the reset), the capability table (it names the IRQ owner)
     and vmm_free_pml4. Its own call, beside any other exit hook."""
-    body = _fn_body(PROCESS.read_text(), "sys_exit_impl")
-    q = body.index("driver_quiesce(me.pid as u32, my_pml4)")
+    body = bsp_exit()
+    q = body.index("driver_quiesce(me.pid as u32, pml4)")
     assert body.index("vmm_switch_pml4(g_kernel_pml4)") < q
     # A guest that drives the device itself (an SR-IOV VF) stops first, or a
     # vCPU on another CPU could program it again after its reset.
     assert body.index("vm_process_end(me.pid)") < q
     assert q < body.index("cap_retire_held_shm(")
     assert q < body.index("cap_table_free_pid(")
-    assert q < body.index("space_free(proc_current_slot(), my_pml4)")
-    assert "proc_exit_current" not in body[:q]
+    assert q < body.index("space_free(slot, pml4)")
+    assert q < body.index("proc_exit_begin(")
 
 
 @pytest.mark.unit
