@@ -12,6 +12,12 @@
 #     freeze_ms = 5               # swap: how long the live service has to freeze
 #     manifest = "/s1/etc/services/netd.toml"   # swap: the new build's manifest
 #
+# A swap to what a signed package holds for the service names the package
+# in place of the binary and the manifest (src/svc_packaged.ritz):
+#
+#     package = "/home/me/netd-2"     # its directory
+#     index = "<64 hex digits>"       # the SHA-256 of its signed index
+#
 # A restart stops the service and starts it at once, from `binary` if one
 # is named and its signature holds (src/svc_trust.ritz), else from what it
 # ran. A status asks for the service's line (src/svc_status.ritz) and
@@ -36,6 +42,7 @@
 
 import ritzlib.ascii { ascii_is_print }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.hex { hex_decode_into, hex_encode }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
@@ -60,10 +67,19 @@ pub enum Action
     Handover                    # the service name's standby becomes its server
     Rollback                    # to the build it ran before its last swap
 
+# A signed package on disk: its directory, and the SHA-256 of the signed index
+# the asker read there.
+pub struct PackageRef
+    dir: String
+    index: [32]u8
+
 pub struct Request
     action: Action
     service: String
-    binary: Option<String>      # None only for a restart, a stop, a status or a handover
+    # None for a restart from what it ran, a swap to a package, and an action
+    # that takes none
+    binary: Option<String>
+    package: Option<PackageRef> # a swap's, in place of its binary and manifest
     stop_start: bool            # a swap that carries no state: connections drop
     freeze_ms: Option<i64>      # a swap's freeze limit; None for svcd's own
     manifest: Option<String>    # a swap's new manifest; None to keep the one it runs under
@@ -79,6 +95,8 @@ pub enum RequestError
     BadPath(StrView, String)            # not absolute, or holds "..": the key, the path
     NotFor(StrView, StrView)            # a key the action has no use for: key, action
     OutOfRange(StrView)                 # a number outside its key's range
+    NotDigest                           # an index that is not 64 hex digits
+    BesidePackage(StrView)              # a key a swap to a package can't take
 
 impl RequestError
     pub fn describe(self: @RequestError) -> String
@@ -96,6 +114,8 @@ impl RequestError
                 format_into(@&out, "{k} `{p.as_view()}` is not an absolute path without ..")
             NotFor(k, a) => format_into(@&out, "`{k}` is not a key of a {a} request")
             OutOfRange(k) => format_into(@&out, "`{k}` must be 0 to {FREEZE_MS_MAX}")
+            NotDigest => format_into(@&out, "`index` is not the hex of a SHA-256")
+            BesidePackage(k) => format_into(@&out, "`{k}` is not a key beside `package`")
         out
 
 # The request `text` holds, or why it is refused.
@@ -112,11 +132,16 @@ pub fn parse_request(text: StrView) -> Result<Request, RequestError>
     if not is_manifest_name(service)
         return Err(RequestError.BadName(string_from(service)))
     let action: Action = action_of(@doc, required_text(@doc, "action")?)?
+    let package: Option<PackageRef> = package_of(@doc)?
     let binary: Option<String> = match action
         Restart => optional_path(@doc)?
         Status => None
         Rehearse(_) => Some(path_of("binary", required_text(@doc, "binary")?)?)
-        Swap(_) => Some(path_of("binary", required_text(@doc, "binary")?)?)
+        Swap(_) =>
+            if package.is_some()
+                None
+            else
+                Some(path_of("binary", required_text(@doc, "binary")?)?)
         Stop | Handover | Rollback => None
     let freeze_ms: Option<i64> = match action
         Swap(_) => freeze_limit(@doc)?
@@ -126,9 +151,27 @@ pub fn parse_request(text: StrView) -> Result<Request, RequestError>
         Some(_) => Some(path_of("manifest", required_text(@doc, "manifest")?)?)
         None => None
     Ok(Request {
-        action: action, service: string_from(service), binary: binary,
+        action: action, service: string_from(service), binary: binary, package: package,
         stop_start: flag(@doc, "stop_start")?, freeze_ms: freeze_ms, manifest: manifest,
     })
+
+# The package a swap names, if it does.
+fn package_of(doc: @TomlDocument) -> Result<Option<PackageRef>, RequestError>
+    if doc.get("package").is_none()
+        if doc.get("index").is_some()
+            return Err(RequestError.Missing("package"))
+        return Ok(None)
+    for key in PACKAGED_KEYS
+        if doc.get(key).is_some()
+            return Err(RequestError.BesidePackage(key))
+    let dir: String = path_of("package", required_text(doc, "package")?)?
+    var index: [32]u8 = [0; 32]
+    match hex_decode_into(@index, required_text(doc, "index")?)
+        Ok(n) =>
+            if n != index.len
+                return Err(RequestError.NotDigest)
+        Err(_) => return Err(RequestError.NotDigest)
+    Ok(Some(PackageRef { dir: dir, index: index }))
 
 # A swap's `freeze_ms`, when it names one. 0 is a drill: no Freeze can meet
 # it, so the live service must refuse and serve on.
@@ -163,6 +206,7 @@ fn action_of(doc: @TomlDocument, word: StrView) -> Result<Action, RequestError>
         refuse_key(doc, "stop_start", "rehearse")?
         refuse_key(doc, "freeze_ms", "rehearse")?
         refuse_key(doc, "manifest", "rehearse")?
+        refuse_package(doc, "rehearse")?
         return Ok(Action.Rehearse(flag(doc, "state")?))
     if word.eq("swap")
         refuse_key(doc, "state", "swap")?
@@ -173,6 +217,7 @@ fn action_of(doc: @TomlDocument, word: StrView) -> Result<Action, RequestError>
         refuse_key(doc, "stop_start", "restart")?
         refuse_key(doc, "freeze_ms", "restart")?
         refuse_key(doc, "manifest", "restart")?
+        refuse_package(doc, "restart")?
         return Ok(Action.Restart)
     if word.eq("stop")
         refuse_options(doc, "stop")?
@@ -189,9 +234,16 @@ fn action_of(doc: @TomlDocument, word: StrView) -> Result<Action, RequestError>
     Err(RequestError.BadAction(string_from(word)))
 
 # The keys of a request beside its action and service.
-const OPTION_KEYS: [6]StrView = [
-    "binary", "state", "skip_rehearsal", "stop_start", "freeze_ms", "manifest",
+const OPTION_KEYS: [8]StrView = [
+    "binary", "state", "skip_rehearsal", "stop_start", "freeze_ms", "manifest", "package", "index",
 ]
+# What a package says itself.
+const PACKAGED_KEYS: [2]StrView = ["binary", "manifest"]
+
+# Refuse the keys of a swap to a package, for any other `action`.
+fn refuse_package(doc: @TomlDocument, action: StrView) -> Result<(), RequestError>
+    refuse_key(doc, "package", action)?
+    refuse_key(doc, "index", action)
 
 # Refuse any OPTION_KEYS key: `action`, a stop, a status, a handover or a
 # rollback, takes none.
@@ -199,6 +251,20 @@ fn refuse_options(doc: @TomlDocument, action: StrView) -> Result<(), RequestErro
     for key in OPTION_KEYS
         refuse_key(doc, key, action)?
     Ok(())
+
+# The swap of `service` to what the package `package` holds for it, for one
+# who has checked the package: svcd asks for no rehearsal.
+pub fn package_swap(service: StrView, package: PackageRef) -> Request
+    var asked: Request = plain_request(Action.Swap(true), service)
+    asked.package = Some(package)
+    asked
+
+# The request for `action` on `service` with no other key.
+pub fn plain_request(action: Action, service: StrView) -> Request
+    Request {
+        action: action, service: string_from(service), binary: None, package: None,
+        stop_start: false, freeze_ms: None, manifest: None,
+    }
 
 impl Request
     # The request as the text svcd reads.
@@ -216,6 +282,12 @@ impl Request
         format_into(@&out, "action = \"{action}\"\nservice = \"{service}\"\n")
         match self.binary_path()
             Some(binary) => format_into(@&out, "binary = \"{binary}\"\n")
+            None => pass
+        match @self.package
+            Some(p) =>
+                let index: String = hex_encode(@p.index)
+                format_into(@&out, "package = \"{p.dir.as_view()}\"\n")
+                format_into(@&out, "index = \"{index.as_view()}\"\n")
             None => pass
         match self.action
             Rehearse(state) => format_into(@&out, "state = {state}\n")
@@ -245,7 +317,7 @@ impl Request
 fn is_request_key(key: StrView) -> bool
     key.eq("action") or key.eq("service") or key.eq("binary") or key.eq("state") or
         key.eq("skip_rehearsal") or key.eq("stop_start") or key.eq("freeze_ms") or
-        key.eq("manifest")
+        key.eq("manifest") or key.eq("package") or key.eq("index")
 
 fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, RequestError>
     match doc.get(key)
@@ -503,7 +575,7 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
                 Restart | Stop | Status | Handover | Rollback => None
     let service: String = string_from(args[2])
     let request = Request {
-        action: action, service: service, binary: path, stop_start: stop_start,
+        action: action, service: service, binary: path, package: None, stop_start: stop_start,
         freeze_ms: freeze_ms, manifest: manifest,
     }
     Ok(Invocation { request: request, dir: dir })

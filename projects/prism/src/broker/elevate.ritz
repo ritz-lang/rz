@@ -9,9 +9,19 @@
 # the grant when the lease ends, when its holder exits, or at logout. Every
 # step is a line in the audit log (`broker.audit`).
 #
+# A Service is granted for one task the updater can do, and no other. Before
+# its prompt goes up the updater describes the task, and the prompt shows
+# what it said. The updater may be busy, so the authority starts the
+# description, then looks for it on each `tick` until DESCRIBE_LIMIT_MS has
+# passed; the request is the head of the queue meanwhile. Once the password
+# is right the updater is told the task is approved, and only then is the
+# capability to ask it granted. The approval is an `A` the lease owns, so it
+# is withdrawn with the grant.
+#
 # Rates: one prompt at a time, with at most MAX_WAITING requests behind it
-# (Busy past that); after a prompt that ends without a grant, the app's
-# next request waits BACKOFF_MS (TooSoon); WRONG_PASSWORDS_TO_LOCK wrong
+# (Busy past that); after a prompt that ends without a grant, or a task that
+# never got one, what else the app has waiting is refused and its next
+# request waits BACKOFF_MS (TooSoon); WRONG_PASSWORDS_TO_LOCK wrong
 # passwords in a row lock elevation for LOCKOUT_MS.
 #
 # A grant carries SEED, so the holder can pass it to the command it starts,
@@ -34,21 +44,27 @@ import ritzlib.strview { StrView }
 
 import broker.audit { AuditEvent, AuditWhat, AuditWho, RevokeCause, audit_line, malformed_line }
 import broker.registry { AppEntry, Registry }
+import broker.updater { Description }
 import protocol.elevate {
     ElevateAnswer, ElevateGrant, ElevateRefusal, ElevateRequest, Scope,
     decode_elevate_request,
 }
-import protocol.prompt { ElevateKind, Lifetime, PromptHeader, Verdict }
+import protocol.prompt { ElevateKind, Lifetime, PromptHeader, Verdict, check_facts }
+import svc.update_ask { UPDATER_SERVICE }
 
 # Requests that may wait behind the one being prompted for.
 pub const MAX_WAITING: i64 = 4
-# How long an app waits to ask again after a prompt ends without a grant.
+# How long an app waits to ask again after a prompt, or a task that got none,
+# ends without a grant.
 pub const BACKOFF_MS: i64 = 5000
 # Wrong passwords in a row that lock elevation, and for how long.
 pub const WRONG_PASSWORDS_TO_LOCK: i64 = 3
 pub const LOCKOUT_MS: i64 = 60000
 # The longest lease a `For` request gets; a longer one is cut to this.
 pub const MAX_LEASE_SECONDS: u32 = 900
+
+# How long a service has to describe a task before its request is refused.
+pub const DESCRIBE_LIMIT_MS: i64 = 10000
 
 const MS_PER_SECOND: i64 = 1000
 
@@ -78,8 +94,9 @@ pub enum PasswordVerdict
     Throttled           # the checker refuses to check for now
 
 # What the authority cannot do by itself. prism-session supplies the real
-# one; a host test supplies a mock.
-pub trait ElevateIo
+# one; a host test supplies a mock. An `A` is an approval the updater was
+# told of: it stands until it is dropped.
+pub trait ElevateIo<A>
     # Start prism-prompt on the secure layer showing `header`: its pid.
     fn start_prompt(self: @&Self, header: @PromptHeader) -> Result<i32, Errno>
     # Tell the prompt what came of its password.
@@ -92,6 +109,15 @@ pub trait ElevateIo
     # Whether `grant` can make a `kind` at all: a request for one it cannot
     # is refused before it prompts anybody.
     fn can_grant(self: @&Self, kind: ElevateKind) -> bool
+    # Have the updater describe `task`, without waiting for it.
+    fn describe(self: @&Self, task: StrView)
+    # What has come of `describe`.
+    fn description(self: @&Self) -> Description
+    # The task described last is not to be done: withdraw it. Nothing when it
+    # was approved, or none was.
+    fn drop_description(self: @&Self)
+    # Tell the updater the user agreed to the task described last.
+    fn approve(self: @&Self) -> Result<A, Errno>
     # Make the capability `kind` over `scope` and give `pid` a copy with
     # exactly `rights`.
     fn grant(self: @&Self, pid: i32, kind: ElevateKind, scope: Scope,
@@ -145,6 +171,8 @@ struct Pending
     rights: u32
     lifetime: Lifetime      # capped at MAX_LEASE_SECONDS
     reason: String
+    task: String            # what a Service is to be asked; empty for every other kind
+    facts: String           # the service's description of it, once it has come
 
 impl Pending
     fn who(self: @Pending) -> AuditWho
@@ -153,24 +181,26 @@ impl Pending
     fn what(self: @Pending) -> AuditWhat
         AuditWhat {
             kind: self.kind, scope: self.scope_text.as_view(),
-            rights: self.rights, lifetime: self.lifetime,
+            rights: self.rights, lifetime: self.lifetime, task: self.task.as_view(),
         }
 
 # A grant that has not been revoked.
-struct Lease
+struct Lease<A>
     holder: Requester
     kind: ElevateKind
     scope_text: String
     rights: u32
     lifetime: Lifetime
+    task: String
     expires_ms: Option<i64> # None for Once: until the holder exits
     cap: LeaseCap
+    approval: Option<A>     # of its task
 
-impl Lease
-    fn what(self: @Lease) -> AuditWhat
+impl<A> Lease<A>
+    fn what(self: @Lease<A>) -> AuditWhat
         AuditWhat {
             kind: self.kind, scope: self.scope_text.as_view(),
-            rights: self.rights, lifetime: self.lifetime,
+            rights: self.rights, lifetime: self.lifetime, task: self.task.as_view(),
         }
 
 # An app that must wait before it asks again.
@@ -180,56 +210,68 @@ struct Backoff
 
 # The authority: its I/O, the account's personal phrase, the prompt and
 # queue, the leases, and the rate state.
-pub struct Authority<I: ElevateIo>
+pub struct Authority<A, I: ElevateIo<A>>
     io: I
     phrase: String              # shown on every prompt; empty while none is set
-    queue: Vec<Pending>         # the head is prompted for, the rest wait
-    prompt: Option<i32>         # the head's prompt's pid; None only with the queue empty
+    # The head is described or prompted for, the rest wait; neither only with
+    # the queue empty.
+    queue: Vec<Pending>
+    prompt: Option<i32>         # the head's prompt's pid
+    describe_until_ms: Option<i64>  # the head's description's deadline
     checking: bool              # the prompt's password is with the checker
-    leases: Vec<Lease>
+    leases: Vec<Lease<A>>
     backoffs: Vec<Backoff>
     wrong_passwords: i64        # in a row, across requests
     locked_until_ms: Option<i64>
 
-impl<I: ElevateIo> Authority<I>
+impl<A, I: ElevateIo<A>> Authority<A, I>
     # An authority over `io` for an account whose personal phrase is
     # `phrase`, with nothing asked or granted.
-    pub fn new(io: I, phrase: Option<StrView>) -> Authority<I>
+    pub fn new(io: I, phrase: Option<StrView>) -> Authority<A, I>
         Authority {
             io: io,
             phrase: string_from(phrase.unwrap_or("")),
             queue: vec_new<Pending>(),
             prompt: None,
+            describe_until_ms: None,
             checking: false,
-            leases: vec_new<Lease>(),
+            leases: vec_new<Lease<A>>(),
             backoffs: vec_new<Backoff>(),
             wrong_passwords: 0,
             locked_until_ms: None,
         }
 
     # The I/O behind the authority, for a caller that drives or inspects it.
-    pub fn io(self: @&Authority<I>) -> @&I
+    pub fn io(self: @&Authority<A, I>) -> @&I
         @&self.io
 
     # True while a prompt is up.
-    pub fn prompting(self: @Authority<I>) -> bool
+    pub fn prompting(self: @Authority<A, I>) -> bool
         self.prompt.is_some()
 
+    # True while a service is describing the head's task.
+    pub fn describing(self: @Authority<A, I>) -> bool
+        self.describe_until_ms.is_some()
+
+    # True while the head of the queue is being served.
+    fn is_busy(self: @Authority<A, I>) -> bool
+        self.prompting() or self.describing()
+
     # The pid of the prompt that is up, or None.
-    pub fn prompt_pid(self: @Authority<I>) -> Option<i32>
+    pub fn prompt_pid(self: @Authority<A, I>) -> Option<i32>
         self.prompt
 
-    # How many requests wait behind the prompt.
-    pub fn waiting_count(self: @Authority<I>) -> i64
-        if self.prompting() then self.queue.len() - 1 else self.queue.len()
+    # How many requests wait behind the one being served.
+    pub fn waiting_count(self: @Authority<A, I>) -> i64
+        if self.is_busy() then self.queue.len() - 1 else self.queue.len()
 
     # How many grants are live.
-    pub fn lease_count(self: @Authority<I>) -> i64
+    pub fn lease_count(self: @Authority<A, I>) -> i64
         self.leases.len()
 
     # The pid of every process holding a grant or waiting for one, a pid once
     # for each: those whose exit the caller tells `holder_exited`.
-    pub fn requesters(self: @Authority<I>) -> Vec<i32>
+    pub fn requesters(self: @Authority<A, I>) -> Vec<i32>
         var pids: Vec<i32> = vec_new<i32>()
         for i in 0..self.leases.len()
             pids.push(self.leases[i].holder.pid)
@@ -240,7 +282,7 @@ impl<I: ElevateIo> Authority<I>
     # Act on one message `frame` from `requester`'s elevation endpoint. A
     # frame that is no request is refused NotAllowed and logged by what was
     # wrong with it.
-    pub fn receive(self: @&Authority<I>, now_ms: i64, registry: @Registry,
+    pub fn receive(self: @&Authority<A, I>, now_ms: i64, registry: @Registry,
                    requester: Requester, frame: [u8])
         match decode_elevate_request(frame)
             Ok(request) => self.submit(now_ms, registry, requester, @request)
@@ -252,7 +294,7 @@ impl<I: ElevateIo> Authority<I>
 
     # Act on `request` from `requester`: refuse it, prompt for it, or queue
     # it behind the prompt that is up.
-    pub fn submit(self: @&Authority<I>, now_ms: i64, registry: @Registry,
+    pub fn submit(self: @&Authority<A, I>, now_ms: i64, registry: @Registry,
                   requester: Requester, request: @ElevateRequest)
         let pending: Pending = match self.admit(registry, requester, request)
             Ok(p) => p
@@ -278,7 +320,7 @@ impl<I: ElevateIo> Authority<I>
     # The prompt `from_pid` sent a password: pass it to the checker. A
     # password from any pid but the prompt's, or while one is being
     # checked, is ignored.
-    pub fn password(self: @&Authority<I>, now_ms: i64, from_pid: i32, password: StrView)
+    pub fn password(self: @&Authority<A, I>, now_ms: i64, from_pid: i32, password: StrView)
         if not self.is_prompt_ready(from_pid)
             return
         match self.io.check_password(password)
@@ -286,7 +328,7 @@ impl<I: ElevateIo> Authority<I>
             Err(_) => self.finish(now_ms, ElevateRefusal.Unavailable)
 
     # The checker's verdict on the password the prompt sent.
-    pub fn password_verdict(self: @&Authority<I>, now_ms: i64, verdict: PasswordVerdict)
+    pub fn password_verdict(self: @&Authority<A, I>, now_ms: i64, verdict: PasswordVerdict)
         if not self.checking
             return
         match verdict
@@ -306,25 +348,25 @@ impl<I: ElevateIo> Authority<I>
     # The checker went with the password unanswered: refuse the request,
     # Unavailable, and count no wrong password. A verdict that comes after
     # finds nothing being checked.
-    pub fn check_lost(self: @&Authority<I>, now_ms: i64)
+    pub fn check_lost(self: @&Authority<A, I>, now_ms: i64)
         if not self.checking
             return
         self.finish(now_ms, ElevateRefusal.Unavailable)
 
     # The user refused at the prompt `from_pid`.
-    pub fn cancelled(self: @&Authority<I>, now_ms: i64, from_pid: i32)
+    pub fn cancelled(self: @&Authority<A, I>, now_ms: i64, from_pid: i32)
         if self.is_prompt(from_pid)
             self.finish(now_ms, ElevateRefusal.Cancelled)
 
     # The prompt `pid` exited, or its secure layer closed: a request still
     # waiting on it is cancelled.
-    pub fn prompt_gone(self: @&Authority<I>, now_ms: i64, pid: i32)
+    pub fn prompt_gone(self: @&Authority<A, I>, now_ms: i64, pid: i32)
         if self.is_prompt(pid)
             self.finish(now_ms, ElevateRefusal.Cancelled)
 
     # The process `pid` exited: revoke what it holds, and drop what it asked
     # for and has not been given.
-    pub fn holder_exited(self: @&Authority<I>, now_ms: i64, pid: i32)
+    pub fn holder_exited(self: @&Authority<A, I>, now_ms: i64, pid: i32)
         var i: i64 = 0
         while i < self.leases.len()
             if self.leases[i].holder.pid == pid
@@ -338,13 +380,20 @@ impl<I: ElevateIo> Authority<I>
                 self.log(now_ms, AuditEvent.Cancel, @gone)
             else
                 w += 1
-        if self.prompting() and self.queue[0].requester.pid == pid
+        if self.is_busy() and self.queue[0].requester.pid == pid
             let gone: Pending = self.take_active()
             self.log(now_ms, AuditEvent.Cancel, @gone)
             self.start_next(now_ms)
 
-    # Revoke every lease that has run out by `now_ms`.
-    pub fn tick(self: @&Authority<I>, now_ms: i64)
+    # The secure layer is wanted for something else: the request being served
+    # is cancelled.
+    pub fn interrupted(self: @&Authority<A, I>, now_ms: i64)
+        if self.is_busy()
+            self.finish(now_ms, ElevateRefusal.Cancelled)
+
+    # Revoke every lease that has run out by `now_ms`, and act on a
+    # description that has come or is overdue.
+    pub fn tick(self: @&Authority<A, I>, now_ms: i64)
         var i: i64 = 0
         while i < self.leases.len()
             let expired: bool = match self.leases[i].expires_ms
@@ -354,18 +403,21 @@ impl<I: ElevateIo> Authority<I>
                 self.revoke_at(now_ms, i, AuditEvent.Expire)
             else
                 i += 1
+        match self.describe_until_ms
+            Some(until) => self.hear_description(now_ms, until)
+            None => pass
 
     # The session ends: revoke every grant and refuse every request.
-    pub fn logout(self: @&Authority<I>, now_ms: i64)
+    pub fn logout(self: @&Authority<A, I>, now_ms: i64)
         while self.leases.len() > 0
             self.revoke_at(now_ms, 0, AuditEvent.Revoke(RevokeCause.Logout))
-        if self.prompting()
+        if self.is_busy()
             let gone: Pending = self.take_active()
             self.refuse(now_ms, gone, ElevateRefusal.Cancelled)
         self.refuse_all(now_ms, ElevateRefusal.Cancelled)
 
     # `request` as a Pending when the app may ask for it, or why not.
-    fn admit(self: @&Authority<I>, registry: @Registry, requester: Requester,
+    fn admit(self: @&Authority<A, I>, registry: @Registry, requester: Requester,
              request: @ElevateRequest) -> Result<Pending, Refused>
         let entry: Option<@AppEntry> = registry.find(requester.app.as_view())
         let app_name: String = match entry
@@ -382,6 +434,8 @@ impl<I: ElevateIo> Authority<I>
             rights: request.rights,
             lifetime: capped(request.lifetime),
             reason: string_from(request.reason),
+            task: string_from(request.task),
+            facts: string_new(),
         }
         let allowed: bool = match entry
             Some(e) => e.elevate.allows(request.kind)
@@ -398,11 +452,15 @@ impl<I: ElevateIo> Authority<I>
             None => Ok(pending)
 
     # Why the scope cannot be granted, or None when it can.
-    fn scope_refusal(self: @&Authority<I>, pending: @Pending) -> Option<ElevateRefusal>
+    fn scope_refusal(self: @&Authority<A, I>, pending: @Pending) -> Option<ElevateRefusal>
         match pending.target
             Path(p) =>
                 if p.eq("/") then Some(ElevateRefusal.ScopeUnsupported) else None
-            Service(_) => Some(ElevateRefusal.ScopeUnsupported)
+            Service(name) =>
+                if name.eq(UPDATER_SERVICE) and not pending.task.is_empty()
+                    None
+                else
+                    Some(ElevateRefusal.ScopeUnsupported)
             Pid(pid) =>
                 match self.io.app_of(pid)
                     Some(app) =>
@@ -414,7 +472,7 @@ impl<I: ElevateIo> Authority<I>
             Whole => None
 
     # TooSoon while elevation is locked or `app` backs off, else None.
-    fn rate_limit(self: @&Authority<I>, now_ms: i64, app: StrView) -> Option<ElevateRefusal>
+    fn rate_limit(self: @&Authority<A, I>, now_ms: i64, app: StrView) -> Option<ElevateRefusal>
         match self.locked_until_ms
             Some(until) =>
                 if now_ms < until
@@ -431,40 +489,92 @@ impl<I: ElevateIo> Authority<I>
                 i += 1
         None
 
-    # With no prompt up, put one up for the head of the queue; refuse each
-    # head for which none can start.
-    fn start_next(self: @&Authority<I>, now_ms: i64)
-        while self.prompt.is_none() and self.queue.len() > 0
-            let head: @Pending = @self.queue[0]
-            let header: PromptHeader = PromptHeader {
-                kind: head.kind,
-                rights: head.rights,
-                lifetime: head.lifetime,
-                app: head.app_name.as_view(),
-                scope: head.scope_text.as_view(),
-                reason: head.reason.as_view(),
-                phrase: self.phrase.as_view(),
-            }
-            match self.io.start_prompt(@header)
-                Ok(pid) =>
-                    self.prompt = Some(pid)
-                    self.checking = false
-                Err(_) =>
-                    let failed: Pending = self.queue.remove(0)
-                    self.refuse(now_ms, failed, ElevateRefusal.Unavailable)
+    # With nothing being served, serve the head of the queue: have its task
+    # described, or put its prompt up. Each head for which no prompt can
+    # start is refused.
+    fn start_next(self: @&Authority<A, I>, now_ms: i64)
+        while not self.is_busy() and self.queue.len() > 0
+            if self.queue[0].task.is_empty()
+                self.put_prompt(now_ms)
+            else
+                self.io.describe(self.queue[0].task.as_view())
+                self.describe_until_ms = Some(now_ms + DESCRIBE_LIMIT_MS)
+
+    # What the service has said of the head's task, which it has until
+    # `until_ms` to describe. Facts the prompt could not show whole are
+    # refused, never cut.
+    fn hear_description(self: @&Authority<A, I>, now_ms: i64, until_ms: i64)
+        match self.io.description()
+            Waiting =>
+                if now_ms < until_ms
+                    return
+                self.finish(now_ms, ElevateRefusal.Unavailable)
+            Facts(facts) =>
+                if check_facts(facts.as_view()).is_ok()
+                    self.describe_until_ms = None
+                    self.queue[0].facts = facts
+                    self.put_prompt(now_ms)
+                else
+                    self.finish(now_ms, ElevateRefusal.Unavailable)
+            Declined(why) =>
+                let declined: Pending = self.take_active()
+                self.log(now_ms, AuditEvent.Decline, @declined)
+                self.send(declined.requester.pid, ElevateAnswer.Declined(why.as_view()))
+                self.turn_away(now_ms, declined.requester.app.as_view())
+            Failed => self.finish(now_ms, ElevateRefusal.Unavailable)
+
+    # Put a prompt up for the head of the queue, or refuse it when none can
+    # start. Only a task has cost anyone anything by then, so only its app
+    # must wait.
+    fn put_prompt(self: @&Authority<A, I>, now_ms: i64)
+        let head: @Pending = @self.queue[0]
+        let header: PromptHeader = PromptHeader {
+            kind: head.kind,
+            rights: head.rights,
+            lifetime: head.lifetime,
+            app: head.app_name.as_view(),
+            scope: head.scope_text.as_view(),
+            reason: head.reason.as_view(),
+            phrase: self.phrase.as_view(),
+            facts: head.facts.as_view(),
+        }
+        match self.io.start_prompt(@header)
+            Ok(pid) =>
+                self.prompt = Some(pid)
+                self.checking = false
+            Err(_) =>
+                if head.task.is_empty()
+                    let request: Pending = self.take_active()
+                    self.refuse(now_ms, request, ElevateRefusal.Unavailable)
+                else
+                    self.finish(now_ms, ElevateRefusal.Unavailable)
 
     # True when `pid` is the prompt and no password of it is being checked.
-    fn is_prompt_ready(self: @Authority<I>, pid: i32) -> bool
+    fn is_prompt_ready(self: @Authority<A, I>, pid: i32) -> bool
         self.is_prompt(pid) and not self.checking
 
-    fn is_prompt(self: @Authority<I>, pid: i32) -> bool
+    fn is_prompt(self: @Authority<A, I>, pid: i32) -> bool
         match self.prompt
             Some(p) => p == pid
             None => false
 
-    # Grant the active request, answer it, and move on.
-    fn grant_active(self: @&Authority<I>, now_ms: i64)
+    # Tell the updater that the head's task, if it has one, is approved.
+    fn approve_active(self: @&Authority<A, I>) -> Result<Option<A>, Errno>
+        if self.queue[0].task.is_empty()
+            return Ok(None)
+        Ok(Some(self.io.approve()?))
+
+    # Grant the active request, answer it, and move on. The approval comes
+    # before the capability, so the updater has heard it when it is asked.
+    fn grant_active(self: @&Authority<A, I>, now_ms: i64)
+        let approved: Result<Option<A>, Errno> = self.approve_active()
         let request: Pending = self.take_active()
+        let approval: Option<A> = match approved
+            Ok(a) => a
+            Err(_) =>
+                self.refuse(now_ms, request, ElevateRefusal.Unavailable)
+                self.start_next(now_ms)
+                return
         let rights: u32 = request.rights | CAP_RIGHT_SEED
         let cap: LeaseCap = match self.io.grant(request.requester.pid, request.kind,
                                                 request.target.scope(), rights)
@@ -476,14 +586,16 @@ impl<I: ElevateIo> Authority<I>
         let answer: ElevateAnswer = ElevateAnswer.Granted(ElevateGrant {
             handle: cap.held, lifetime: request.lifetime,
         })
-        let lease: Lease = Lease {
+        let lease: Lease<A> = Lease<A> {
             holder: request.requester,
             kind: request.kind,
             scope_text: request.scope_text,
             rights: rights,
             lifetime: request.lifetime,
+            task: request.task,
             expires_ms: expiry(now_ms, request.lifetime),
             cap: cap,
+            approval: approval,
         }
         self.log_lease(now_ms, AuditEvent.Grant, @lease)
         let holder: i32 = lease.holder.pid
@@ -504,7 +616,7 @@ impl<I: ElevateIo> Authority<I>
 
     # The last wrong password: lock elevation, refuse the request and every
     # one waiting.
-    fn lock_out(self: @&Authority<I>, now_ms: i64)
+    fn lock_out(self: @&Authority<A, I>, now_ms: i64)
         self.wrong_passwords = 0
         self.locked_until_ms = Some(now_ms + LOCKOUT_MS)
         self.io.tell_prompt(Verdict.Locked)
@@ -513,16 +625,20 @@ impl<I: ElevateIo> Authority<I>
         self.refuse(now_ms, request, ElevateRefusal.WrongPassword)
         self.refuse_all(now_ms, ElevateRefusal.TooSoon)
 
-    # End the active request without a grant: refuse it, start the app's
-    # backoff, refuse what else it has waiting, and move on.
-    fn finish(self: @&Authority<I>, now_ms: i64, why: ElevateRefusal)
+    # End the active request without a grant: refuse it, and turn its app away.
+    fn finish(self: @&Authority<A, I>, now_ms: i64, why: ElevateRefusal)
         let request: Pending = self.take_active()
         let app: String = request.requester.app.clone()
-        self.back_off(now_ms, app.as_view())
         self.refuse(now_ms, request, why)
+        self.turn_away(now_ms, app.as_view())
+
+    # Start `app`'s backoff, refuse what else it has waiting, and move on. No
+    # request is being served.
+    fn turn_away(self: @&Authority<A, I>, now_ms: i64, app: StrView)
+        self.back_off(now_ms, app)
         var i: i64 = 0
         while i < self.queue.len()
-            if self.queue[i].requester.app.eq(app.as_view())
+            if self.queue[i].requester.app.eq(app)
                 let w: Pending = self.queue.remove(i)
                 self.refuse(now_ms, w, ElevateRefusal.TooSoon)
             else
@@ -530,24 +646,28 @@ impl<I: ElevateIo> Authority<I>
         self.start_next(now_ms)
 
     # Refuse every request in the queue with `why`; no prompt is up.
-    fn refuse_all(self: @&Authority<I>, now_ms: i64, why: ElevateRefusal)
+    fn refuse_all(self: @&Authority<A, I>, now_ms: i64, why: ElevateRefusal)
         while self.queue.len() > 0
             let w: Pending = self.queue.remove(0)
             self.refuse(now_ms, w, why)
 
-    fn back_off(self: @&Authority<I>, now_ms: i64, app: StrView)
+    fn back_off(self: @&Authority<A, I>, now_ms: i64, app: StrView)
         let _ = self.backoffs.push(Backoff { app: string_from(app), until_ms: now_ms + BACKOFF_MS })
 
-    # The request the prompt was up for, with the prompt taken down. Called
-    # only while a prompt is up, so the queue has a head.
-    fn take_active(self: @&Authority<I>) -> Pending
+    # The head of the queue, no longer served: its prompt is taken down, and
+    # its task dropped unless it was approved. Called only with a queue.
+    fn take_active(self: @&Authority<A, I>) -> Pending
+        if self.prompting()
+            self.io.end_prompt()
         self.prompt = None
         self.checking = false
-        self.io.end_prompt()
+        self.describe_until_ms = None
+        if not self.queue[0].task.is_empty()
+            self.io.drop_description()
         self.queue.remove(0)
 
     # Answer `pending` with `why` and log it.
-    fn refuse(self: @&Authority<I>, now_ms: i64, pending: Pending, why: ElevateRefusal)
+    fn refuse(self: @&Authority<A, I>, now_ms: i64, pending: Pending, why: ElevateRefusal)
         let event: AuditEvent = match why
             Cancelled => AuditEvent.Cancel
             NotAllowed | WrongPassword | Busy | TooSoon | ScopeUnsupported | Unavailable =>
@@ -557,7 +677,7 @@ impl<I: ElevateIo> Authority<I>
 
     # Send a refusal. One the requester cannot hear changes nothing: it was
     # given nothing to take back.
-    fn send(self: @&Authority<I>, pid: i32, answer: ElevateAnswer)
+    fn send(self: @&Authority<A, I>, pid: i32, answer: ElevateAnswer)
         match self.io.answer(pid, answer)
             Ok(_) => pass
             Err(_) => pass
@@ -565,25 +685,25 @@ impl<I: ElevateIo> Authority<I>
     # Revoke lease `i` and log it as `event`. A revocation the kernel
     # refuses still forgets the lease: the source is gone or was never
     # held, and either way the holder's copy went with it.
-    fn revoke_at(self: @&Authority<I>, now_ms: i64, i: i64, event: AuditEvent)
-        let lease: Lease = self.leases.remove(i)
+    fn revoke_at(self: @&Authority<A, I>, now_ms: i64, i: i64, event: AuditEvent)
+        let lease: Lease<A> = self.leases.remove(i)
         let _ = self.io.revoke(lease.cap)
         self.log_lease(now_ms, event, @lease)
 
-    fn log_request(self: @&Authority<I>, now_ms: i64, pending: @Pending)
+    fn log_request(self: @&Authority<A, I>, now_ms: i64, pending: @Pending)
         let asker: AuditWho = pending.who()
         let what: AuditWhat = pending.what()
         let line: String = audit_line(now_ms, AuditEvent.Request, @asker, @what,
                                       Some(pending.reason.as_view()))
         self.io.audit(line.as_view())
 
-    fn log(self: @&Authority<I>, now_ms: i64, event: AuditEvent, pending: @Pending)
+    fn log(self: @&Authority<A, I>, now_ms: i64, event: AuditEvent, pending: @Pending)
         let asker: AuditWho = pending.who()
         let what: AuditWhat = pending.what()
         let line: String = audit_line(now_ms, event, @asker, @what, None)
         self.io.audit(line.as_view())
 
-    fn log_lease(self: @&Authority<I>, now_ms: i64, event: AuditEvent, lease: @Lease)
+    fn log_lease(self: @&Authority<A, I>, now_ms: i64, event: AuditEvent, lease: @Lease<A>)
         let holder: AuditWho = who_of(@lease.holder)
         let what: AuditWhat = lease.what()
         let line: String = audit_line(now_ms, event, @holder, @what, None)

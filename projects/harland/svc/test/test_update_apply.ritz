@@ -1,0 +1,478 @@
+# Host tests for what `updated` does for a request (src/update_apply.ritz), on
+# a machine whose system is a dataset on a RAM disk
+# (test/support/kernel_system.ritz) and whose svcd is a mock: an install is
+# whole or not at all, in its services too, and no second one before the
+# reboot.
+
+import ritzlib.config { ConfigLayer }
+import ritzlib.errno { Errno }
+import ritzlib.fs { discard_file, discard_tree, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitIter, StrView }
+import ritzlib.testlib { sandbox_path }
+import pkg_index { FileMode }
+import pkg_install { SystemTree }
+import svc_manifest { Manifest, parse_manifest }
+import svc_rehearse { Action, Request }
+import update_apply { Described, apply, describe, recover }
+import update_ask { Ask }
+import update_swap { Machine }
+import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
+import test.support.packages {
+    NOW, TestArchive, TestPackage, archive_of, key_fixture, package_new,
+}
+
+const LOOKS_IN_A_WINDOW: i64 = 3
+
+# svcd as `updated` meets it: what it was asked, in order, and the builds.
+struct MockMachine
+    services: Vec<String>       # each `name`, or `name` and a line of its manifest
+    log: String
+    refused: StrView            # the service whose swap svcd refuses
+    crashing: StrView           # the one whose new build fails in its window
+    stillborn: StrView          # the one svcd puts back before it is asked again
+    unheard: StrView            # the one whose swap is made and its answer lost
+    down: StrView               # the one that is not up
+    overridden: StrView         # the one this machine has a manifest of its own for
+    deaf: i64                   # how many requests svcd does not answer from now on
+    notes: String
+    swapped: Vec<String>        # the services on their new build
+    looks: i64
+    settled: bool
+    confirm_error: Option<Errno>
+    no_earlier: bool
+
+# svcd running `services`, split by `;`.
+fn mock(services: StrView) -> MockMachine
+    var all: Vec<String> = vec_new<String>()
+    var each: SplitIter = services.split(';')
+    loop
+        match each.next()
+            Some(line) => all.push(string_from(line.trim()))
+            None => break
+    MockMachine {
+        services: all, log: string_new(), refused: "", crashing: "", stillborn: "", unheard: "",
+        down: "", overridden: "", deaf: 0, notes: string_new(),
+        swapped: vec_new<String>(), looks: 0, settled: false, confirm_error: None,
+        no_earlier: false,
+    }
+
+impl MockMachine
+    fn place(self: @MockMachine, service: StrView) -> Option<i64>
+        for i in 0..self.swapped.len()
+            if self.swapped[i].eq(service)
+                return Some(i)
+        None
+
+    fn drop_new(self: @&MockMachine, service: StrView)
+        match self.place(service)
+            Some(i) =>
+                let _ = self.swapped.remove(i)
+            None => pass
+
+impl Machine for MockMachine
+    fn manifests(self: @&MockMachine) -> Result<Vec<Manifest>, Errno>
+        var all: Vec<Manifest> = vec_new<Manifest>()
+        for i in 0..self.services.len()
+            let line: StrView = self.services[i].as_view()
+            let end: i64 = line.find_byte(' ')
+            let name: StrView = line.take(end)
+            var text: String = string_new()
+            format_into(@&text, "name = \"{name}\"\nexec = \"/bin/{name}\"\n{line.skip(end)}\n")
+            all.push(parse_manifest(text.as_view(), ConfigLayer.Image).unwrap())
+        Ok(all)
+
+    fn is_overridden(self: @&MockMachine, service: StrView) -> bool
+        service.eq(self.overridden)
+
+    fn note(self: @&MockMachine, notes: StrView) -> Result<(), Errno>
+        self.notes = string_from(notes)
+        Ok(())
+
+    fn noted(self: @&MockMachine) -> String
+        self.notes.clone()
+
+    fn ask(self: @&MockMachine, request: Request) -> Result<String, String>
+        let service: StrView = request.service.as_view()
+        if self.deaf > 0
+            self.deaf -= 1
+            return Err(string_from("no answer"))
+        match request.action
+            Swap(_) =>
+                if service.eq(self.refused)
+                    return Err(string_from("refused: no"))
+                format_into(@&self.log, "swap {service}, ")
+                self.looks = 0
+                if service.eq(self.stillborn)
+                    return Ok(string_from("passed: swapped"))
+                self.swapped.push(string_from(service))
+                if service.eq(self.unheard)
+                    return Err(string_from("no answer"))
+                Ok(string_from("passed: swapped"))
+            Rollback =>
+                format_into(@&self.log, "back {service}, ")
+                self.drop_new(service)
+                Ok(string_from("passed: back"))
+            Status =>
+                self.looks += 1
+                if self.looks > LOOKS_IN_A_WINDOW and service.eq(self.crashing)
+                    self.drop_new(service)
+                let build: StrView = if self.place(service).is_some() then "new" else "old"
+                let watch: StrView = if self.looks > LOOKS_IN_A_WINDOW then "no" else "yes"
+                var line: String = string_new()
+                let state: StrView = if service.eq(self.down) then "inactive" else "ready"
+                format_into(@&line, "passed: {service} {state} runs {build} watch {watch}")
+                Ok(line)
+            _ => Err(string_from("not asked for"))
+
+    fn pause(self: @&MockMachine)
+        pass
+
+    fn is_settled(self: @&MockMachine) -> bool
+        self.settled
+
+    fn confirm(self: @&MockMachine) -> Result<(), Errno>
+        match self.confirm_error
+            Some(e) => return Err(e)
+            None => pass
+        self.log.push_str("confirm")
+        self.settled = true
+        Ok(())
+
+    fn roll_back(self: @&MockMachine) -> Result<(), Errno>
+        if self.no_earlier
+            return Err(Errno.NoEnt)
+        self.log.push_str("rollback")
+        Ok(())
+
+# A machine that trusts the DEV root and has two programs no package put
+# there.
+[[test_helper]]
+fn machine() -> KernelSystem
+    let root: String = key_fixture("root.pub")
+    let files: [3]SystemFile = [
+        SystemFile { path: "/bin/one", text: "old one" },
+        SystemFile { path: "/bin/two", text: "old two" },
+        SystemFile { path: "/etc/keys/dev/root.pub", text: root.as_view() },
+    ]
+    kernel_system(@files)
+
+# A package of both programs, `two` first.
+[[test_helper]]
+fn both() -> TestPackage
+    var p: TestPackage = package_new("both", 7)
+    p.add("/bin/two", "new two", FileMode.Exec)
+    p.add("/bin/one", "new one", FileMode.Exec)
+    p.sign()
+    p
+
+fn install_of(archive: @TestArchive) -> Ask
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(archive.path.clone())
+    Ask.Install(paths)
+
+[[test_helper]]
+fn described(sys: @&KernelSystem, svcd: @&MockMachine, ask: Ask) -> Described
+    match describe<KernelSystem, MockMachine>(sys, svcd, @ask, NOW)
+        Ok(found) => found
+        Err(why) =>
+            eprint("{why.as_view()}\n")
+            unreachable("the request can be done")
+
+# Install `archive` as it was described: what is said of it.
+[[test_helper]]
+fn installed(
+    sys: @&KernelSystem, svcd: @&MockMachine, archive: @TestArchive,
+) -> Result<String, String>
+    let asked: Described = described(sys, svcd, install_of(archive))
+    let staging: String = sandbox_path("staging", "apply")
+    let done: Result<String, String> = apply<KernelSystem, MockMachine>(
+        sys, svcd, @asked.plan, staging.as_view(), NOW,
+    )
+    discard_tree(staging.as_view())
+    done
+
+# `archive` does not install, for `want`; no clone is left.
+[[test_helper]]
+fn fails(sys: @&KernelSystem, svcd: @&MockMachine, archive: @TestArchive, want: StrView)
+    match installed(sys, svcd, archive)
+        Ok(_) =>
+            assert false, "the install fails"
+        Err(why) =>
+            assert why.as_view().contains(want), "for the reason"
+    assert not sys.has_staged(), "the clone is gone"
+    assert not svcd.settled, "nothing was confirmed"
+    assert svcd.notes.is_empty(), "nothing is left to take back"
+
+[[test]]
+fn test_an_install_swaps_in_order_and_then_confirms() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("two after = [\"one\"]; one; other")
+    let p: TestPackage = both()
+    let archive: TestArchive = p.archived()
+    let said: String = installed(@&sys, @&svcd, @archive).unwrap()
+    assert svcd.log.eq("swap one, swap two, confirm"), "only what it changes, in start order"
+    assert said.as_view().contains("installed both 1.0; now running: one two")
+    assert sys.has_staged(), "the clone waits for its boot"
+    0
+
+[[test]]
+fn test_a_describe_changes_nothing_and_says_what_it_would_do() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one")
+    let before: String = sys.tree_text("")
+    let p: TestPackage = both()
+    let archive: TestArchive = p.archived()
+    let facts: String = described(@&sys, @&svcd, install_of(@archive)).facts
+    assert facts.as_view().contains("install both 1.0, release 7\nsigned by development key ")
+    assert facts.as_view().contains("replaces 2 file(s) of unknown age"), "the image's"
+    assert svcd.log.is_empty() and not sys.has_staged()
+    assert sys.tree_text("").eq(before.as_view())
+    0
+
+[[test]]
+fn test_a_refused_swap_puts_the_earlier_ones_back() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one; two after = [\"one\"]")
+    svcd.refused = "two"
+    let p: TestPackage = both()
+    let archive: TestArchive = p.archived()
+    fails(@&sys, @&svcd, @archive, "refused: no")
+    assert svcd.log.eq("swap one, back one, ")
+    0
+
+[[test]]
+fn test_a_build_that_fails_in_its_window_takes_the_update_back() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one; two after = [\"one\"]")
+    svcd.crashing = "two"
+    let p: TestPackage = both()
+    let archive: TestArchive = p.archived()
+    fails(@&sys, @&svcd, @archive, "two: its new build failed")
+    assert svcd.log.eq("swap one, swap two, back one, "), "svcd put two back itself"
+    0
+
+[[test]]
+fn test_a_build_that_never_starts_takes_the_update_back() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one; two after = [\"one\"]")
+    svcd.stillborn = "two"
+    let p: TestPackage = both()
+    let archive: TestArchive = p.archived()
+    fails(@&sys, @&svcd, @archive, "two: its new build failed")
+    assert svcd.log.eq("swap one, swap two, back one, ")
+    0
+
+[[test]]
+fn test_a_swap_whose_answer_was_lost_is_put_back_too() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one; two after = [\"one\"]")
+    svcd.unheard = "two"
+    let p: TestPackage = both()
+    let archive: TestArchive = p.archived()
+    fails(@&sys, @&svcd, @archive, "no answer")
+    assert svcd.log.eq("swap one, swap two, back two, back one, ")
+    0
+
+# An `updated` that is started again takes back what the one before did.
+[[test]]
+fn test_an_install_cut_short_is_taken_back_at_the_next_start() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one; two")
+    assert sys.stage("cut-short").is_ok()
+    svcd.swapped.push(string_from("one"))
+    svcd.swapped.push(string_from("two"))
+    svcd.notes = string_from("one old\ntwo old\n")
+    svcd.deaf = 2                   # svcd is busy at first
+    recover<KernelSystem, MockMachine>(@&sys, @&svcd)
+    assert svcd.log.eq("back two, back one, ")
+    assert not sys.has_staged() and svcd.notes.is_empty()
+    recover<KernelSystem, MockMachine>(@&sys, @&svcd)
+    assert svcd.log.eq("back two, back one, "), "once"
+    0
+
+[[test]]
+fn test_a_confirmed_install_is_not_taken_back() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one")
+    svcd.swapped.push(string_from("one"))
+    svcd.notes = string_from("one old\n")
+    svcd.settled = true
+    recover<KernelSystem, MockMachine>(@&sys, @&svcd)
+    assert svcd.log.is_empty() and svcd.notes.is_empty()
+    0
+
+[[test]]
+fn test_a_service_that_is_down_or_overridden_waits_for_the_boot() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one; two")
+    svcd.down = "one"
+    svcd.overridden = "two"
+    let p: TestPackage = both()
+    let archive: TestArchive = p.archived()
+    let said: String = installed(@&sys, @&svcd, @archive).unwrap()
+    assert svcd.log.eq("confirm")
+    assert said.eq("installed both 1.0; the rest starts with the next boot")
+    0
+
+[[test]]
+fn test_a_service_in_two_packages_waits_for_the_boot() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one; two")
+    let p: TestPackage = both()
+    let programs: TestArchive = p.archived()
+    var q: TestPackage = package_new("config", 1)
+    q.add("/etc/services/one.toml", "name = \"one\"\nexec = \"/bin/one\"\n", FileMode.Data)
+    q.sign()
+    let manifests: TestArchive = q.archived()
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(programs.path.clone())
+    paths.push(manifests.path.clone())
+    let asked: Described = described(@&sys, @&svcd, Ask.Install(paths))
+    let staging: String = sandbox_path("staging", "split")
+    assert apply<KernelSystem, MockMachine>(
+        @&sys, @&svcd, @asked.plan, staging.as_view(), NOW,
+    ).is_ok()
+    discard_tree(staging.as_view())
+    assert svcd.log.eq("swap two, confirm")
+    0
+
+# Why `ask` is refused before anybody is prompted.
+[[test_helper]]
+fn undescribed(sys: @&KernelSystem, svcd: @&MockMachine, ask: Ask) -> String
+    match describe<KernelSystem, MockMachine>(sys, svcd, @ask, NOW)
+        Ok(_) =>
+            assert false, "nothing to prompt for"
+            string_new()
+        Err(why) => why
+
+[[test]]
+fn test_a_file_that_is_no_package_is_not_told_from_one_that_is_not_there() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one")
+    let secret: TestArchive = archive_of("secret", "somebody's own file".as_bytes())
+    let path: String = secret.path.clone()
+    let there: String = undescribed(@&sys, @&svcd, install_of(@secret))
+    discard_file(path.as_view())
+    let gone: String = undescribed(@&sys, @&svcd, install_of(@secret))
+    assert there.eq(gone.as_view())
+    assert there.as_view().ends_with(": no package this system can read is there")
+    0
+
+[[test]]
+fn test_a_manifest_that_names_another_service_is_refused() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one")
+    var p: TestPackage = package_new("extra", 1)
+    p.add("/etc/services/extra.toml", "name = \"one\"\nexec = \"/bin/extra\"\n", FileMode.Data)
+    p.sign()
+    let archive: TestArchive = p.archived()
+    let why: String = undescribed(@&sys, @&svcd, install_of(@archive))
+    assert why.eq("/etc/services/extra.toml: it is the manifest of another service")
+    0
+
+[[test]]
+fn test_two_packages_of_one_name_are_refused() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one")
+    let p: TestPackage = both()
+    let first: TestArchive = p.archived()
+    let bytes: String = read_file(first.path.as_view()).unwrap()
+    let second: TestArchive = archive_of("again", bytes.as_view().as_bytes())
+    var paths: Vec<String> = vec_new<String>()
+    paths.push(first.path.clone())
+    paths.push(second.path.clone())
+    let why: String = undescribed(@&sys, @&svcd, Ask.Install(paths))
+    assert why.as_view().ends_with(": another package of the request has its name")
+    0
+
+[[test]]
+fn test_a_confirm_that_fails_puts_the_services_back() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one; two after = [\"one\"]")
+    svcd.confirm_error = Some(Errno.Busy)
+    let p: TestPackage = both()
+    let archive: TestArchive = p.archived()
+    fails(@&sys, @&svcd, @archive, "could not be made the next boot's")
+    assert svcd.log.eq("swap one, swap two, back two, back one, ")
+    0
+
+[[test]]
+fn test_a_second_install_waits_for_the_reboot() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one")
+    let p: TestPackage = both()
+    let archive: TestArchive = p.archived()
+    let ask: Ask = install_of(@archive)
+    let approved: Described = described(@&sys, @&svcd, install_of(@archive))
+    svcd.settled = true
+    let want: StrView = "an update waits for the next boot: restart the machine first"
+    match describe<KernelSystem, MockMachine>(@&sys, @&svcd, @ask, NOW)
+        Ok(_) =>
+            assert false, "nothing to prompt for"
+        Err(why) =>
+            assert why.eq(want)
+    match apply<KernelSystem, MockMachine>(@&sys, @&svcd, @approved.plan, "/nowhere", NOW)
+        Ok(_) =>
+            assert false, "approved before the first was confirmed"
+        Err(why) =>
+            assert why.eq(want)
+    assert svcd.log.is_empty() and not sys.has_staged()
+    0
+
+[[test]]
+fn test_another_package_at_the_approved_path_is_refused() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one")
+    let first: TestPackage = both()
+    let approved: TestArchive = first.archived()
+    let asked: Described = described(@&sys, @&svcd, install_of(@approved))
+    var p: TestPackage = package_new("both", 8)
+    p.add("/bin/one", "not what was shown", FileMode.Exec)
+    p.sign()
+    let swapped_in: TestArchive = p.archived()
+    assert swapped_in.path.eq(approved.path.as_view()), "at the same path"
+    match apply<KernelSystem, MockMachine>(@&sys, @&svcd, @asked.plan, "/nowhere", NOW)
+        Ok(_) =>
+            assert false, "it is not what the user saw"
+        Err(_) => pass
+    assert svcd.log.is_empty() and not sys.has_staged()
+    0
+
+[[test]]
+fn test_a_service_that_gains_a_capability_waits_for_the_boot() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one; two; updated")
+    var p: TestPackage = package_new("both", 7)
+    p.add("/bin/one", "new one", FileMode.Exec)
+    p.add("/bin/two", "new two", FileMode.Exec)
+    p.add("/bin/updated", "new updated", FileMode.Exec)
+    p.add(
+        "/etc/services/one.toml", "name = \"one\"\nexec = \"/bin/one\"\nspawns = true\n",
+        FileMode.Data,
+    )
+    p.sign()
+    let archive: TestArchive = p.archived()
+    let facts: String = described(@&sys, @&svcd, install_of(@archive)).facts
+    assert facts.as_view().contains("one will also hold: starting programs")
+    assert installed(@&sys, @&svcd, @archive).is_ok()
+    assert svcd.log.eq("swap two, confirm"), "nor does updated swap itself"
+    0
+
+[[test]]
+fn test_a_rollback_changes_the_next_boot_or_says_why_not() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one")
+    let asked: Described = described(@&sys, @&svcd, Ask.Rollback)
+    assert apply<KernelSystem, MockMachine>(@&sys, @&svcd, @asked.plan, "/nowhere", NOW).is_ok()
+    assert svcd.log.eq("rollback")
+    svcd.no_earlier = true
+    match apply<KernelSystem, MockMachine>(@&sys, @&svcd, @asked.plan, "/nowhere", NOW)
+        Ok(_) =>
+            assert false, "there is none"
+        Err(why) =>
+            assert why.eq("there is no earlier system to go back to")
+    0

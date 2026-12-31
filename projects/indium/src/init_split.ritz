@@ -25,6 +25,7 @@ import init_modes { AUTHD_PATH, BootSteps, Fed, authd_command, exit_code, exit_w
 import init_modes { grant, grant_and_send, hand_over, run_session, start_fed, start_fed_args }
 import init_modes { spawn_authd_with_devices, start_resolvd, stay_alive, wait_ready }
 import lib.callers { AUTHD_SEAT_SERVICE, AUTHD_SERVICE }
+import svc.update_ask { APPROVAL_SERVICE, UPDATER_SERVICE, UPDATE_APPLY }
 
 # The services the boot's progress counts before the session: resolvd,
 # prismd, authd and prism-session.
@@ -36,6 +37,8 @@ const BROKER_START_WAIT_MS: i64 = 3000
 # What prism-session holds of a capability it elevates programs to: the
 # right they use it with, and a source of its own for each grant.
 const ELEVATION_SOURCE_RIGHTS: u32 = CAP_RIGHT_EXECUTE | CAP_RIGHT_GRANT | CAP_RIGHT_DERIVE
+# The same of the capability to ask the updater, whose use is connecting.
+const UPDATER_SOURCE_RIGHTS: u32 = CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT | CAP_RIGHT_DERIVE
 # How often init looks at the split session's processes once it is up.
 const SUPERVISE_POLL_MS: i64 = 100
 
@@ -43,12 +46,16 @@ const SUPERVISE_POLL_MS: i64 = 100
 # What init lends the split session, held until it is over: prismd and
 # prism-session's broker channel, both ends, and CONNECT on authd's two
 # names (authd lib/callers.ritz) for prism-session: `authd`, which it may
-# grant each greeter, and `authd.seat`, the seat's, which it keeps. Dropping
-# it closes init's copies, leaving those it handed on to their holders.
+# grant each greeter, and `authd.seat`, the seat's, which it keeps; and
+# CONNECT on the updater's (svc.update_ask): `updated.approve`, which it
+# keeps, and `updated`, which it may grant a program it elevates. Dropping it
+# closes init's copies, leaving those it handed on to their holders.
 struct SplitChannels
     broker: ChannelPair
     login: LentCap
     seat: LentCap
+    approval: LentCap
+    updater: LentCap
 
 impl SplitChannels
     fn release(self: @SplitChannels)
@@ -58,19 +65,24 @@ impl SplitChannels
 # cannot be.
 fn split_channels() -> Option<SplitChannels>
     # GRANT on init's copies, to hand prism-session its own.
-    let login: LentCap = lent_name(AUTHD_SERVICE, CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT)?
-    let seat: LentCap = lent_name(AUTHD_SEAT_SERVICE, CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT)?
+    let to_lend: u32 = CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT
+    let login: LentCap = lent_name(AUTHD_SERVICE, to_lend, 0)?
+    let seat: LentCap = lent_name(AUTHD_SEAT_SERVICE, to_lend, 0)?
+    let approval: LentCap = lent_name(APPROVAL_SERVICE, to_lend, 0)?
+    let updater: LentCap = lent_name(UPDATER_SERVICE, UPDATER_SOURCE_RIGHTS, UPDATE_APPLY)?
     let broker: ChannelPair = match channel_create()
         Ok(p) => p
         Err(e) =>
             print("[init_prism] no broker channel for the split session (errno {e.code()})\n")
             return None
-    Some(SplitChannels { broker: broker, login: login, seat: seat })
+    Some(SplitChannels {
+        broker: broker, login: login, seat: seat, approval: approval, updater: updater,
+    })
 
-# `rights` on the service `name` alone, for the split session; None when
-# init cannot make it.
-fn lent_name(name: StrView, rights: u32) -> Option<LentCap>
-    match LentCap.service(name, rights)
+# `rights` on the service `name` alone, its connections carrying `grant`, for
+# the split session; None when init cannot make it.
+fn lent_name(name: StrView, rights: u32, grant: u32) -> Option<LentCap>
+    match LentCap.service_with(name, rights, grant)
         Ok(c) => Some(c)
         Err(e) =>
             print("[init_prism] no capability for {name} (errno {e.code()})\n")
@@ -141,7 +153,11 @@ fn run_split_on(root: @Job, users: @Job, channels: @SplitChannels, steps: @&Boot
             "authd's login name") and
         grant_and_send(channels.seat.handle(), @broker, CAP_RIGHT_CONNECT, "the seat's name") and
         grant_and_send(CapHandle.from_packed(INIT_POWER_HANDLE), @broker, ELEVATION_SOURCE_RIGHTS,
-            "the power capability")
+            "the power capability") and
+        grant_and_send(channels.approval.handle(), @broker, CAP_RIGHT_CONNECT,
+            "the updater's approval name") and
+        grant_and_send(channels.updater.handle(), @broker, UPDATER_SOURCE_RIGHTS,
+            "the updater's name")
     let _ = broker.feed.close()
     if not broker_handed
         broker.child.stop()

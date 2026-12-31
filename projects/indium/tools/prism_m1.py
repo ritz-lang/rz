@@ -292,6 +292,10 @@ The part `gpu`:
           the terminal's entry. This machine has no Venus, so the sample
           itself fails after the grant.
 
+`update` boots to the first prompt, then installs a package of a service that
+runs through the trusted prompt: UNASKED, TAMPERED, CANCEL, SWAP, INSTALL,
+SECOND and, across a reboot, BOOT.
+
 `elevate` boots to the first prompt (READY to JOB) and then, with
 /bin/elevate-probe (prism's src/elevate_probe.ritz) as the program elevated:
 
@@ -1853,6 +1857,10 @@ class Screen:
 
     def has(self, want: str) -> bool:
         return any(line == want for line in self.lines)
+
+    def says(self, want: str) -> bool:
+        """Whether the text holds `want`, wherever its rows wrap."""
+        return "".join(want.split()) in "".join("".join(self.lines).split())
 
     def row_with(self, want: str) -> int | None:
         for row, line in enumerate(self.lines):
@@ -3784,6 +3792,141 @@ def elevate(args: argparse.Namespace) -> int:
                 return EXIT_FAIL
         print("PASS: sudo in the terminal ran a command with a capability the user granted at the "
               "trusted prompt, and the grant ended with the command or its lease")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        qemu.kill()
+        qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
+# The update stage: the packages its image ships, the service they change
+# (test/fixtures/update), and what each side says of them.
+UPDATE_DIR = "/share/update"
+UPDATE_SUDO = "sudo --service updated --"
+UPDATE_REFUSED = "update: refused: only a request approved on the trusted prompt may"
+UPDATE_DONE = "installed echo 2.0; now running: echo;"
+UPDATE_CANCELLED = "sudo: refused: cancelled"
+UPDATE_WAITS = "an update waits for the next boot"
+UPDATE_TAMPERED = "signature"
+ECHO_OLD = "[name_echo] a serves"
+ECHO_NEW = "[name_echo] b serves"
+UPDATE_CONFIRMED = "[updated] passed: installed echo 2.0"
+UPDATE_BOOTED = "[root] system dataset echo-2, on trial"
+UPDATE_KEPT = "reported that the system came up"
+ELEVATE_BACKOFF_S = 6   # past the authority's BACKOFF_MS
+
+
+def _update_says(state: Watch, qmp: fbcon_screen.Qmp, command: str, want: str) -> bool:
+    """Type `command` at a cleared screen, and wait for `want` and the next prompt."""
+    state.send(qmp, type_keys(f"clear; {command}") + " ret")
+    return state.wait_screen(qmp, f"`{command}` to say {want!r}",
+                             lambda s: s.says(want) and s.prompt_ready()) is not None
+
+
+def _update_unasked(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    if not _wait_line(state, qmp, ECHO_OLD, 0):
+        return False
+    if not _update_says(state, qmp, f"update install {UPDATE_DIR}/echo-2.rzpkg", UPDATE_REFUSED):
+        return False
+    print("UNASKED `update` without the prompt is refused")
+    return True
+
+
+def _update_tampered(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    since = len(_serial(state.serial_path))
+    if not _update_says(state, qmp, f"{UPDATE_SUDO} update install {UPDATE_DIR}/bad.rzpkg", UPDATE_TAMPERED):
+        return False
+    if _ELEVATION_PROMPT.search(_serial_since(state, since)):
+        print("FAIL: a package whose signature does not hold raised the prompt")
+        return False
+    print("TAMPERED a package whose signature does not hold is refused before any prompt")
+    # The app that was refused must wait before it asks again
+    time.sleep(ELEVATE_BACKOFF_S)
+    return True
+
+
+def _update_cancelled(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    since = len(_serial(state.serial_path))
+    state.send(qmp, type_keys(f"clear; {UPDATE_SUDO} update install {UPDATE_DIR}/echo-2.rzpkg") + " ret")
+    if _raise_prompt(state, qmp, since) is None:
+        return False
+    state.shot(qmp)
+    (state.shots / "m1.ppm").replace(state.shots / "prompt.ppm")
+    state.send(qmp, "esc")
+    if state.wait_screen(qmp, "sudo to say the user refused",
+                         lambda s: s.says(UPDATE_CANCELLED) and s.prompt_ready()) is None:
+        return False
+    if ECHO_NEW in _serial_since(state, since):
+        print("FAIL: a cancelled update swapped the service")
+        return False
+    print("CANCEL Esc at the prompt installs nothing")
+    # The app that was refused must wait before it asks again
+    time.sleep(ELEVATE_BACKOFF_S)
+    return True
+
+
+def _update_installs(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    since = len(_serial(state.serial_path))
+    state.send(qmp, type_keys(f"clear; {UPDATE_SUDO} update install {UPDATE_DIR}/echo-2.rzpkg") + " ret")
+    if _raise_prompt(state, qmp, since) is None:
+        return False
+    if ECHO_NEW in _serial_since(state, since):
+        print("FAIL: the service was swapped before the user approved")
+        return False
+    state.send(qmp, prism_session.PASSWORD)
+    if not _wait_line(state, qmp, ECHO_NEW, since):
+        return False
+    print("SWAP the approved package's build of the service runs, without a reboot")
+    if not _wait_line(state, qmp, UPDATE_CONFIRMED, since):
+        return False
+    if state.wait_screen(qmp, "`update` to say what it installed",
+                         lambda s: s.says(UPDATE_DONE) and s.prompt_ready()) is None:
+        return False
+    print("INSTALL the update passed its watch window and was confirmed")
+    return True
+
+
+def _update_second(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    since = len(_serial(state.serial_path))
+    if not _update_says(state, qmp, f"{UPDATE_SUDO} update install {UPDATE_DIR}/echo-3.rzpkg", UPDATE_WAITS):
+        return False
+    if _ELEVATION_PROMPT.search(_serial_since(state, since)):
+        print("FAIL: an install that must wait raised the prompt")
+        return False
+    print("SECOND an install before the reboot is refused, so the first is not lost")
+    return True
+
+
+def _update_boots(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    since = len(_serial(state.serial_path))
+    qmp.call("system_reset")
+    for line in (UPDATE_BOOTED, ECHO_NEW, UPDATE_KEPT):
+        if not _wait_line(state, qmp, line, since):
+            return False
+    if ECHO_OLD in _serial_since(state, since):
+        print("FAIL: the next boot ran the old build of the service")
+        return False
+    print("BOOT the next boot runs the updated system, and it is kept")
+    return True
+
+
+def update(args: argparse.Namespace) -> int:
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        for leg in (_to_prompt, _update_unasked, _update_tampered, _update_cancelled, _update_installs,
+                    _update_second, _update_boots):
+            if not leg(state, qmp):
+                return EXIT_FAIL
+        print("PASS: a package approved on the trusted prompt was installed, its service swapped, and the "
+              "next boot ran it; without the approval nothing was")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")
@@ -6423,6 +6566,8 @@ def main(argv: list[str]) -> int:
     _live_args(w)
     el = sub.add_parser("elevate", help="boot QEMU to a prompt and elevate commands with sudo")
     _live_args(el)
+    up = sub.add_parser("update", help="boot QEMU to a prompt and install a package through the trusted prompt")
+    _live_args(up)
     parts = sub.add_parser("apps", help="boot QEMU to a prompt and run the session's app checks in one login")
     parts.add_argument("--parts", default=" ".join(APP_PARTS), help="which, in order (default: %(default)s)")
     parts.add_argument("--bin-dir", required=True, help="the staged /bin the image was packed from")
@@ -6451,6 +6596,8 @@ def main(argv: list[str]) -> int:
         ap.error(f"{args.cmd} needs -- QEMU ARGV")
     if args.cmd == "elevate":
         return elevate(args)
+    if args.cmd == "update":
+        return update(args)
     if args.cmd == "apps":
         return apps(args)
     if args.cmd == "linux":

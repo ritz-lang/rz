@@ -1,0 +1,239 @@
+# update_apply: what `updated` does for a request (src/update_ask.ritz):
+# work out what it would do, for the prompt, and then do exactly that
+# (docs/SUPERVISOR.md sections 9.3 and 11).
+#
+# An install is staged in a clone of the system, the services it changes are
+# swapped to their new builds from the unpacked packages, and once each has
+# passed its watch window the clone is confirmed: the next boot runs from it.
+# When a swap fails, those already made are rolled back, the last first, and
+# the clone is discarded.
+#
+# The system is behind SystemTree (src/pkg_install.ritz), and svcd, the
+# boot dataset and the running services behind Machine (src/update_swap.ritz).
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_dirname }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.config { ConfigLayer }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import pkg_archive {
+    ApprovedArchive, ArchiveError, DescribedIndex, SignedMember, read_index, read_signed_dir,
+}
+import pkg_examine { Examined, examine }
+import pkg_index { PackageIndex }
+import pkg_install { Downgrade, InstallReport, SystemTree, Trust, trust_of }
+import pkg_update { install_archives }
+import svc_admin { manifest_path }
+import svc_manifest { Manifest, parse_manifest }
+import update_ask { Ask }
+import update_facts { Facts, facts_new }
+import update_swap {
+    Machine, Pinned, ServiceSwap, about, forget_swaps, swap_all, swaps_of, unswap, unswap_noted,
+}
+
+const ROLLED_BACK: StrView = "the next boot runs the system from before the last update"
+const NOT_UNTIL_REBOOT: StrView = "an update waits for the next boot: restart the machine first"
+
+# What a request does once it is approved.
+pub enum Plan
+    Install(InstallPlan)
+    Rollback
+
+pub struct InstallPlan
+    packages: Vec<Pinned>
+    downgrade: Downgrade        # Approved when a fact says older software returns
+
+# A request worked out: what it would do, for the prompt, and how.
+pub struct Described
+    facts: String
+    plan: Plan
+
+# What `ask` would do on this machine at unix second `now_s`, nothing
+# changed; or one line saying why it can't be done.
+pub fn describe<S: SystemTree, M: Machine>(
+    sys: @&S, machine: @&M, ask: @Ask, now_s: u64,
+) -> Result<Described, String>
+    match *ask
+        Install(paths) => describe_install<S, M>(sys, machine, @paths, now_s)
+        Rollback =>
+            var facts: Facts = facts_new()
+            facts.add("from the next boot, run the system from before the last update")
+            Ok(Described { facts: shown(@facts)?, plan: Plan.Rollback })
+
+# Do what `plan` says at unix second `now_s`, unpacking under `staging`: one
+# line saying what was done, or why nothing was.
+pub fn apply<S: SystemTree, M: Machine>(
+    sys: @&S, machine: @&M, plan: @Plan, staging: StrView, now_s: u64,
+) -> Result<String, String>
+    match *plan
+        Install(install) => apply_install<S, M>(sys, machine, @install, staging, now_s)
+        Rollback =>
+            match machine.roll_back()
+                Ok(_) => Ok(string_from(ROLLED_BACK))
+                Err(e) =>
+                    match e
+                        NoEnt => Err(string_from("there is no earlier system to go back to"))
+                        _ => Err(failure("the next boot was not changed", e))
+
+fn shown(facts: @Facts) -> Result<String, String>
+    match facts.text()
+        Ok(text) => Ok(text)
+        Err(e) => Err(string_from(e.describe()))
+
+fn failure(what: StrView, e: Errno) -> String
+    var why: String = string_new()
+    format_into(@&why, "{what} ({e.name()})")
+    why
+
+# Why the archive at `path` could not be read. Whoever asks may not be able
+# to read that file, or to know that it is there, and has no approval yet: only
+# the console is told what was found, unless it is a package.
+fn unread(path: StrView, e: @ArchiveError) -> String
+    let why: String = e.describe()
+    match *e
+        Index(_) => about(path, why.as_view())
+        _ =>
+            print("[updated] {path}: {why.as_view()}\n")
+            about(path, "no package this system can read is there")
+
+fn manifests_of<M: Machine>(machine: @&M) -> Result<Vec<Manifest>, String>
+    match machine.manifests()
+        Ok(all) => Ok(all)
+        Err(e) => Err(failure("the running services could not be read", e))
+
+fn describe_install<S: SystemTree, M: Machine>(
+    sys: @&S, machine: @&M, paths: @Vec<String>, now_s: u64,
+) -> Result<Described, String>
+    if machine.is_settled()
+        return Err(string_from(NOT_UNTIL_REBOOT))
+    let trust: Trust = match trust_of<S>(sys)
+        Ok(t) => t
+        Err(e) => return Err(e.describe())
+    let running: Vec<Manifest> = manifests_of<M>(machine)?
+    var facts: Facts = facts_new()
+    var plan = InstallPlan { packages: vec_new<Pinned>(), downgrade: Downgrade.Refused }
+    for i in 0..paths.len()
+        let path: StrView = paths[i].as_view()
+        let found: DescribedIndex = match read_index(path, @trust, now_s)
+            Ok(read) => read
+            Err(e) => return Err(unread(path, @e))
+        let package: Examined = match examine<S>(sys, @trust, found)
+            Ok(looked) => looked
+            Err(e) => return Err(about(path, e.describe().as_view()))
+        for k in 0..plan.packages.len()
+            if plan.packages[k].name.eq(package.index.name.as_view())
+                return Err(about(path, "another package of the request has its name"))
+        facts.add_package(@package)
+        let grown: Vec<String> = add_growths(@&facts, @running, path, @package)?
+        if package.needs_approval()
+            plan.downgrade = Downgrade.Approved
+        plan.packages.push(Pinned {
+            name: package.index.name.clone(), path: string_from(path), digest: package.digest,
+            grown: grown,
+        })
+    Ok(Described { facts: shown(@facts)?, plan: Plan.Install(plan) })
+
+# Add what each service manifest in `package`, the archive at `path`, grants
+# beyond the running one: the services it does that for.
+fn add_growths(
+    facts: @&Facts, running: @Vec<Manifest>, path: StrView, package: @Examined,
+) -> Result<Vec<String>, String>
+    var grown: Vec<String> = vec_new<String>()
+    if package.intact
+        return Ok(grown)
+    let directory: String = manifest_path("")
+    let services: StrView = path_dirname(directory.as_view())
+    let files: Vec<SignedMember> = match read_signed_dir(path, @package.index, services)
+        Ok(found) => found
+        Err(e) => return Err(about(path, e.describe().as_view()))
+    for i in 0..files.len()
+        let file: StrView = files[i].path.as_view()
+        let next: Manifest = match parse_manifest(files[i].text.as_view(), ConfigLayer.Image)
+            Ok(parsed) => parsed
+            Err(e) => return Err(about(file, e.describe().as_view()))
+        # svcd goes by the name and the package by the path: one that says
+        # another service's name would pass for that service here
+        if not manifest_path(next.name.as_view()).eq(file)
+            return Err(about(file, "it is the manifest of another service"))
+        if facts.add_growth(manifest_of(running, next.name.as_view()), @next)
+            grown.push(next.name.clone())
+    Ok(grown)
+
+fn manifest_of(running: @Vec<Manifest>, name: StrView) -> Option<@Manifest>
+    for i in 0..running.len()
+        if running[i].name.eq(name)
+            return Some(@running[i])
+    None
+
+fn apply_install<S: SystemTree, M: Machine>(
+    sys: @&S, machine: @&M, plan: @InstallPlan, staging: StrView, now_s: u64,
+) -> Result<String, String>
+    if machine.is_settled()
+        return Err(string_from(NOT_UNTIL_REBOOT))
+    let running: Vec<Manifest> = manifests_of<M>(machine)?
+    var archives: Vec<ApprovedArchive> = vec_new<ApprovedArchive>()
+    for i in 0..plan.packages.len()
+        let pinned: @Pinned = @plan.packages[i]
+        archives.push(ApprovedArchive {
+            path: pinned.path.as_view(), index_digest: pinned.digest,
+        })
+    let all: [ApprovedArchive] = span_from_vec<ApprovedArchive>(@archives)
+    let report: InstallReport = match install_archives<S>(sys, all, staging, plan.downgrade, now_s)
+        Ok(done) => done
+        Err(e) => return Err(e.describe())
+    if not report.staged
+        return Ok(string_from("nothing to do: every package is installed already"))
+    var swaps: Vec<ServiceSwap> = swaps_of<M>(machine, @running, @report, @plan.packages, staging)
+    let done: Result<(), String> = swap_and_confirm<M>(machine, @&swaps)
+    if done.is_err()
+        unswap<M>(machine, @swaps)
+        drop_clone<S>(sys)
+    forget_swaps<M>(machine)
+    done?
+    Ok(installed_line(@report, @swaps))
+
+fn swap_and_confirm<M: Machine>(
+    machine: @&M, swaps: @&Vec<ServiceSwap>,
+) -> Result<(), String>
+    swap_all<M>(machine, swaps)?
+    match machine.confirm()
+        Ok(_) => Ok(())
+        Err(e) => Err(failure("the update could not be made the next boot's", e))
+
+# Take back what an `updated` that ended during an install had done: put its
+# swapped services back and discard its clone. Not once it was confirmed.
+pub fn recover<S: SystemTree, M: Machine>(sys: @&S, machine: @&M)
+    if not machine.is_settled()
+        unswap_noted<M>(machine)
+        match sys.discard()
+            Ok(_) => print("[updated] an install was cut short: what it staged is discarded\n")
+            Err(e) =>
+                match e
+                    NoEnt => pass
+                    _ => print("[updated] the staged system was not removed ({e.name()})\n")
+    forget_swaps<M>(machine)
+
+# A clone that stays is never booted, but holds up the next install.
+fn drop_clone<S: SystemTree>(sys: @&S)
+    match sys.discard()
+        Ok(_) => pass
+        Err(e) => print("[updated] the staged system was not removed ({e.name()})\n")
+
+fn installed_line(report: @InstallReport, swaps: @Vec<ServiceSwap>) -> String
+    var line: String = string_from("installed")
+    for i in 0..report.packages.len()
+        let index: @PackageIndex = @report.packages[i].index
+        match report.packages[i].change
+            Installed => format_into(@&line, " {index.name.as_view()} {index.version.as_view()}")
+            Unchanged => pass
+    var lead: StrView = "; now running:"
+    for i in 0..swaps.len()
+        if swaps[i].program.is_some()
+            format_into(@&line, "{lead} {swaps[i].service.as_view()}")
+            lead = ""
+    line.push_str("; the rest starts with the next boot")
+    line

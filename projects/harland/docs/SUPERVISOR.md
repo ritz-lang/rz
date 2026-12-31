@@ -475,7 +475,7 @@ slot is still its own; it becomes the name `net`.
 
 A client's grant word comes from the capability it connected with, never
 from its message. resolvd serves profiles and the admin right this way,
-`svcd.admin` the swap right (§11), and `updated` will the apply right.
+`svcd.admin` the swap right, and `updated` the apply right (§11).
 
 svcd serves `svcd.admin`; a svcd given another directory serves
 `svcd.admin<dir>` (`svcd.admin/etc/sshd`). `svc` connects, sends one
@@ -665,8 +665,9 @@ boot running something else:
    marks S1 and the machine reboots into it, unattended with TPM unlock.
    A boot that does not reach `svcd` ready falls back to S0.
 
-Step 1's install is built (§10, "What is built"); `updated`, which runs it,
-is S4. Steps 3 and 5 are built ([ROOT_POOL.md](ROOT_POOL.md) section 3): the
+All of it is built for services: `updated` runs these steps
+(`harland/svc/src/update_apply.ritz`). It swaps each service in turn, then sees
+them all through their watch windows. Steps 3 and 5 are built ([ROOT_POOL.md](ROOT_POOL.md) section 3): the
 DATASET capability stages, confirms, rolls back and discards a clone of the
 system's dataset, and a confirmed one is on trial for one boot. "`svcd`
 ready" is every service svcd starts up at once for three seconds, or ended
@@ -674,7 +675,20 @@ and to stay so (`harland/svc/src/svc_ready.ritz`); a service that keeps
 failing, or whose crash budget is spent, makes the next boot fall back. A
 manifest svcd refuses is no service and does not count.
 
-So a package is the unit of update: all of its services move, or none.
+So a package is the unit of update: all of its services move, or none. Some
+services are not swapped and start from their new build with the next boot:
+
+- one whose new manifest grants it more than it holds, as svcd swaps no running
+  service to that
+- one that is new, or not up
+- one whose program and manifest come in two packages, as a swap takes one
+- one whose manifest `/run/etc` or `/var/etc` replaces, as the swap would run it
+  under the package's
+- `updated` itself
+
+`updated` notes each service's program in `/run/updated/swaps` before it asks for
+the swap. If it ends during an install, the next `updated` puts those services
+back and discards the clone (`harland/svc/src/update_swap.ritz`).
 
 ## 10. Signed packages
 
@@ -759,11 +773,12 @@ of `.rzpkg` archives and their install (`pkg_archive.ritz`, `pkg_update.ritz`),
 and the running system's side of it (`harland_system.ritz`), which stages the
 clone with `ritzlib.dataset`. The clone is left staged: confirming it is the
 caller's. Its host tests run the kernel's own dataset code on a RAM disk.
-Nothing on Harland calls it until `updated` (S4).
+`updated` calls it (§11).
 
 An install starts from the running system. One staged after another was
 confirmed and before the reboot into it would leave that one out, so
-`updated` must refuse a second until then.
+`updated` refuses a second until then. It keeps that in `/run/updated/settled`,
+which its own restart does not lose and a reboot does.
 
 **Decided: a two-tier key chain from the start** (S-D6, #6029), rather
 than a single release key rotated by a package:
@@ -852,6 +867,11 @@ over Goliath's dataset operations, part of S2) and CONNECT to
 
 It applies nothing on its own.
 
+**Built** (S4): `updated` and its client `update` (`harland/svc/src/updated.ritz`,
+`update.ritz`; the messages are `update_ask.ritz`'s). It installs `.rzpkg` files
+the user names and rolls the system back. Checking for and downloading
+packages is not built.
+
 ### 11.2 Applying goes through the trusted prompt
 
 **Decided: applying, rolling back, and any update that adds a capability
@@ -859,15 +879,34 @@ to a manifest need a user's approval on the trusted prompt** (S-D7,
 #6030).
 There is no root, so no user is an updater by default:
 
-1. A user runs `sudo update apply`. Through ELEVATION.md's flow, the
-   request is the `Service` kind, scope `updated`, EXECUTE.
-2. The prompt shows the packages, their versions and signers, and each
-   capability a manifest adds ("authd will also hold: CONNECT to net").
-3. On approval the grant is seeded into `update`, which connects to
-   `updated`. `updated` sees EXECUTE in the attach's grant word (§6.2),
-   never in the message.
-4. `updated` asks svcd to swap; svcd accepts the request only on a
-   connection whose grant word carries the swap right.
+1. A user runs `sudo --service updated -- update install netd.rzpkg`, or
+   `update rollback`. Through ELEVATION.md's flow, the request is the
+   `Service` kind, scope `updated`, EXECUTE, with the one line `update` will
+   ask, its paths made absolute.
+2. prism-session, before it prompts, sends that line to `updated` on
+   `updated.approve`, a name only it can reach. `updated` checks each package's
+   signature and answers with the facts for the prompt: the packages, their
+   releases and signers, whether older software would return, and each
+   capability a manifest adds ("authd will also hold: connecting to net").
+   Those are the manifests in `/etc/services`: one for a second svcd, such as
+   `/etc/sshd/sshd.toml`, is only a file here. It remembers the SHA-256 of each
+   signed index. A request names at most six packages. When a path holds no
+   package, the answer is the same whether a file is there or not: `updated`
+   reads files the asker may not. A request it can't do is refused here, with
+   its reason, and nobody is prompted (a rollback with no earlier system is
+   found out only after the prompt). A request whose facts do not fit the
+   prompt is refused too; none is cut.
+3. On approval prism-session tells `updated` so on that same channel, and then
+   grants `sudo` CONNECT on `updated` with the apply right in the grant word
+   (§6.2), which `sudo` seeds into `update`.
+4. `update` sends its line. `updated` does it only if the connection's grant
+   word carries the apply right and that very line is approved, and only with
+   the packages whose index it described. An approval is good for one request,
+   and ends when the grant does.
+5. `updated` asks svcd to swap; svcd accepts the request only on a
+   connection whose grant word carries the swap right. It names the unpacked
+   package and its index's SHA-256, and svcd checks the signature and the
+   files' hashes again before it runs its own copy (`svc_packaged.ritz`).
 
 Who may ask is ELEVATION.md's policy (the registry's `elevate` field,
 D-E8); the prompt asks the user's own login password (D-E12). The same

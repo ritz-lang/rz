@@ -2,10 +2,12 @@
 """The developer image's root pool: the system tree on a disk of its own
 (projects/harland/docs/ROOT_POOL.md).
 
-  root_pool.py pack --goliath2 BIN TREE.tar POOL
+  root_pool.py pack --goliath2 BIN [--dataset NAME] TREE.tar POOL
       pack TREE.tar into POOL, a raw Goliath 2 disk image (sparse), unless
       POOL already holds that tree packed by that goliath2. The pool's id is
-      the first 32 hex digits of TREE.tar's sha256. A new pool replaces the
+      the first 32 hex digits of TREE.tar's sha256. --dataset packs the tree
+      into a dataset of that name, which the running system can update; the
+      pool's bare tree it can't. A new pool replaces the
       old by rename, so a running guest keeps the disk it booted. POOL.key
       records what POOL was packed from.
   root_pool.py rescue --shell RZSH.elf OUT.tar
@@ -61,17 +63,17 @@ def pool_id(pool: Path) -> str:
     return key[:POOL_ID_LEN]
 
 
-def pack(goliath2: Path, tree: Path, pool: Path) -> bool:
+def pack(goliath2: Path, tree: Path, pool: Path, dataset: str | None = None) -> bool:
     """Pack `tree` into `pool`; False when `pool` already holds it."""
     pool = pool.resolve()
-    key = f"{sha256_file(tree)} {sha256_file(goliath2)}\n"
+    key = f"{sha256_file(tree)} {sha256_file(goliath2)}{f' {dataset}' if dataset else ''}\n"
     stamp = key_file(pool)
     if pool.is_file() and stamp.is_file() and stamp.read_text() == key:
         return False
     new = pool.with_name(pool.name + ".new")
     new.unlink(missing_ok=True)
     cmd = [str(goliath2), "pack", str(new), "--size", POOL_SIZE,
-           "--pool-id", key[:POOL_ID_LEN], str(tree)]
+           "--pool-id", key[:POOL_ID_LEN], *(["--dataset", dataset] if dataset else []), str(tree)]
     ran = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False)
     if ran.returncode != 0:
         new.unlink(missing_ok=True)
@@ -121,6 +123,7 @@ def main(argv: list[str]) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     p = sub.add_parser("pack")
     p.add_argument("--goliath2", type=Path, required=True)
+    p.add_argument("--dataset", metavar="NAME")
     p.add_argument("tree", type=Path)
     p.add_argument("pool", type=Path)
     p = sub.add_parser("rescue")
@@ -135,7 +138,7 @@ def main(argv: list[str]) -> int:
         args, words = ap.parse_args(argv), None
     try:
         if args.cmd == "pack":
-            packed = pack(args.goliath2, args.tree, args.pool)
+            packed = pack(args.goliath2, args.tree, args.pool, args.dataset)
             print(f"root pool {'packed' if packed else 'unchanged'}: {args.pool} (id {pool_id(args.pool)})")
         elif args.cmd == "rescue":
             print(f"boot initramfs: {args.out}: {rescue(args.shell, args.out)} bytes")
