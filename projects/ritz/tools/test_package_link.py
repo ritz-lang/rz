@@ -4,7 +4,7 @@ docs/PACKAGES.md §4 and "Slices" item 4. A build that reaches a package's
 modules checks the package's archive for this binary's profile: the
 cheap fields (compiler, its fingerprint, the target, the object flags,
 the packed-against dependencies), then every module's CAS key against
-the stamp `rz pack` recorded. Equal: none of the package's modules is
+the stamp `rz lib pack` recorded. Equal: none of the package's modules is
 compiled and the archive is linked. Any difference: they are compiled
 from the shipped source, archived into a scratch `lib<name>.a`, and that
 is linked the same way, so the two binaries are byte-equal. compile_binary,

@@ -101,6 +101,7 @@ pub fn main() -> i32
 | `diff.ritz` | `ritzlib.diff` | line diff: edit scripts (Myers, patience) and unified output |
 | `driver.ritz` | `ritzlib.driver` | Harland's ring-1 device calls |
 | `drop.ritz` | `ritzlib.drop` | Drop trait for automatic cleanup |
+| `elevation.ritz` | `ritzlib.elevation` | the channel a program asks for a capability on (Harland) |
 | `elf.ritz` | `ritzlib.elf` | ELF Binary Format Parser |
 | `endian.ritz` | `ritzlib.endian` | big- and little-endian integers in a byte span |
 | `errno.ritz` | `ritzlib.errno` | `Errno`, a typed kernel error code |

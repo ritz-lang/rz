@@ -190,7 +190,7 @@ PACKAGE_SCHEMA = Table(
                               (f"{RESOLVE}::parse_dependencies",)),
                 "version": Value(STRING, "An installed package's exact version: "
                                  "`$RITZ_PACKAGES/<name>/<version>/`, put there "
-                                 "by `rz install`.",
+                                 "by `rz lib install`.",
                                  (f"{RESOLVE}::parse_dependencies",)),
                 "source_sha256": Value(STRING, "Pins the package's source tree: "
                                        "its `ritz-package.toml` must record this "
@@ -221,7 +221,7 @@ PACKAGE_SCHEMA = Table(
                     (f"{MANIFEST_PY}::plan_binaries",)),
                 "only_for": Map(
                     "Modules that compile for one target OS only (a hosted "
-                    "build is `linux`). `rz pack` leaves them out of another "
+                    "build is `linux`). `rz lib pack` leaves them out of another "
                     "OS's freestanding archive (docs/PACKAGES.md §1).",
                     "target_os",
                     Value(STRING_OR_LIST, "Module paths, relative to the package.",

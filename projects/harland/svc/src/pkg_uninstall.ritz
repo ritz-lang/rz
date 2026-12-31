@@ -1,0 +1,98 @@
+# pkg_uninstall: an installed package out of a clone of the system
+# (docs/SUPERVISOR.md section 10).
+#
+# uninstall_package clones the system, removes from the clone each file the
+# installed record gives the package, and writes the record without them. As
+# with an install, what runs is never written, a failure leaves no clone, and
+# booting the clone is the caller's act. A package that replaced a file of
+# the image takes that path with it: only a rollback brings back what was
+# there before.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import pkg_index { FileMode }
+import pkg_install { SystemTree }
+import pkg_installed {
+    INSTALLED_PATH, Installed, InstalledError, MAX_INSTALLED_BYTES, Uninstalled,
+}
+import svc_trust { TrustError, installed_in }
+
+# Why a package was not uninstalled.
+pub enum UninstallError
+    Record(TrustError)                  # the running system's record could not be read
+    NotInstalled(String)                # the name the record has no files for
+    NextRecord(InstalledError)          # the record without it can't be written
+    Clone(Errno)                        # the system could not be cloned
+    Remove(String, Errno)               # the path that stays in the clone
+    Write(Errno)                        # the clone's record was not written
+
+impl UninstallError
+    # One line saying why.
+    pub fn describe(self: @UninstallError) -> String
+        var out: String = string_new()
+        match *self
+            Record(e) => format_into(@&out, "{e.describe().as_view()}")
+            NotInstalled(name) =>
+                format_into(@&out, "no package {name.as_view()} is recorded as installed")
+            NextRecord(e) => format_into(@&out, "{e.describe().as_view()}")
+            Clone(e) => format_into(@&out, "the system could not be cloned ({e.name()})")
+            Remove(p, e) => format_into(@&out, "{p.as_view()} was not removed ({e.name()})")
+            Write(e) => format_into(@&out, "{INSTALLED_PATH} was not written ({e.name()})")
+        out
+
+# What uninstalling a package takes away, and the installed record after it.
+pub struct Removal
+    gone: Uninstalled
+    record: Installed
+
+# What uninstalling the package `name` from `sys` would do, nothing changed.
+pub fn removal_of<S: SystemTree>(sys: @&S, name: StrView) -> Result<Removal, UninstallError>
+    var record: Installed = match installed_in(sys.read(INSTALLED_PATH, MAX_INSTALLED_BYTES))
+        Ok(found) => found
+        Err(e) => return Err(UninstallError.Record(e))
+    match record.forget_files(name)
+        Some(gone) => Ok(Removal { gone: gone, record: record })
+        None => Err(UninstallError.NotInstalled(string_from(name)))
+
+# Uninstall the package `name` in a new clone of `sys`, named
+# `<name>-<sequence>-removed`: what was removed. The clone is left staged, not
+# confirmed. On Err there is no clone, and nothing changed.
+pub fn uninstall_package<S: SystemTree>(
+    sys: @&S, name: StrView,
+) -> Result<Uninstalled, UninstallError>
+    let removal: Removal = removal_of<S>(sys, name)?
+    let next: String = match removal.record.text()
+        Ok(text) => text
+        Err(e) => return Err(UninstallError.NextRecord(e))
+    var clone: String = string_new()
+    format_into(@&clone, "{name}-{removal.gone.sequence}-removed")
+    match sys.stage(clone.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(UninstallError.Clone(e))
+    match empty_clone<S>(sys, @removal.gone.files, next.as_view())
+        Ok(_) => Ok(removal.gone)
+        Err(why) =>
+            # A clone that stays is never booted: nobody confirms it, and the
+            # next boot removes it
+            let _ = sys.discard()
+            Err(why)
+
+# Remove `files` from the staged clone, then write its record. A file that is
+# already gone is no failure.
+fn empty_clone<S: SystemTree>(
+    sys: @&S, files: @Vec<String>, record: StrView,
+) -> Result<(), UninstallError>
+    for i in 0..files.len()
+        match sys.remove(files[i].as_view())
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    NoEnt => pass
+                    _ => return Err(UninstallError.Remove(files[i].clone(), e))
+    match sys.write(INSTALLED_PATH, record.as_bytes(), FileMode.Data)
+        Ok(_) => Ok(())
+        Err(e) => Err(UninstallError.Write(e))
