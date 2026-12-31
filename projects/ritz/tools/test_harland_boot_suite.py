@@ -735,7 +735,7 @@ def _the_fault_loops_are_judged_by_their_own_limit():
     def judged(lines, want):
         assert [str(f) for f in suite_checks.CHECKS["lx/faults1"](lines)] == want
 
-    end = ("l4: faults together, 292 signals", "l4: faults whole", "l4: faults ok")
+    end = ("l4: faults together, 292 signals", "l4: faults beside uncached ok", "l4: faults whole", "l4: faults ok")
     assert_rows(judged, [
         ("under the limit", (log(37, *end), [])),
         ("a fault that holds the vCPU", (log(91, *end), [

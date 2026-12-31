@@ -448,7 +448,8 @@ def _lx_faults(log: list[str]) -> list[str | Inconclusive]:
     marks = [r"l4: faults refused, \d+ us from the disk, \d+ us in memory",
              r"l4: beside fault ops .*", r"l4: beside fault computing late .*",
              r"l4: beside fault calling late .*",
-             r"l4: faults together, [1-9]\d* signals", r"l4: faults whole", r"l4: faults ok"]
+             r"l4: faults together, [1-9]\d* signals", r"l4: faults beside uncached ok",
+             r"l4: faults whole", r"l4: faults ok"]
     return [*absent(log, _LX_BAD), *in_order(log, marks), *beside_loops(log)]
 
 

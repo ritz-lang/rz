@@ -219,7 +219,7 @@ import lib.names { FileNames }
 import lib.shmnames { ShmNames }
 import lib.space { AnonRange, anon_bytes, AnonError, AnonSpace, GuestBreak }
 import lib.shebang { Shebang, SHEBANG_LINE_MAX, parse_shebang }
-import lib.readrun { FileRun, RunPiece, RUN_BYTES, run_span }
+import lib.readrun { FileRun, RunPiece, RUN_BYTES, fault_waits, run_span }
 import lib.execwords { ExecWords }
 import lib.stack {
     EXEC_VECTOR_BYTES, SavedAuxv, StackPlan, plan_exec_stack, write_exec_vector, write_execfn,
@@ -7414,26 +7414,36 @@ fn end_waits_for_filled()
 # The reads a fault waits for before it reads in place.
 const FAULT_READS: i64 = 2
 # While g_miss_waits, a page of a fault's fill whose bytes `run` does not hold
-# is not read in place: g_miss names the read, and the fill ends.
+# is not read in place: g_miss names the read. The fill ends there unless it
+# has the faulting page (fault_waits).
 var g_miss: FaultRead
 var g_miss_waits: bool
 
 # Fill image page `page` and the absent pages of its window from `run`. What
-# became of `page`.
+# became of `page`; g_miss names the read it waits for, if any.
 fn fill_window(run: @&FileRun, page: u64) -> Touch
     defer flush_shoot()
     let map: @ImageMap = vm_image()
     let window: Span64 = map.around(page)
     let cr3: u64 = read_cr3()
-    var own: Touch = Touch.Backed
+    var own: Touch = Touch.Waits
+    var settled: bool = false
+    if g_miss_waits
+        # A page that has to be read is left to the loop, whose read starts
+        # early enough to serve the pages before it.
+        own = touch_image_page(cr3, run, map, page)
+        settled = g_miss.len == 0
+        g_miss = FaultRead.none()
     for i in 0..((window.end - window.start) / PAGE)
         let p: u64 = window.start + i * PAGE
         if p == page
-            own = touch_image_page(cr3, run, map, p)
+            if not settled
+                own = touch_image_page(cr3, run, map, p)
         else if map.backs(p) and not page_present(cr3, p)
             let _around: Touch = touch_image_page(cr3, run, map, p)
-        if g_miss.len != 0
+        if fault_waits(g_miss.len != 0, settled)
             return own
+        g_miss = FaultRead.none()
     own
 
 # Whether `page` waits for a read of `fd` that `run` does not hold, which
@@ -12371,7 +12381,9 @@ pub fn user_fault(sig: i64)
     capture()
     let slot: i64 = g_cur
     if doomed() or sig == FAULT_WAITS or sig == FAULT_RESUMES
-        leave_fault(sig == FAULT_WAITS)
+        # capture ended the wait if a sibling filled the page meanwhile, and
+        # nothing would wake a task asleep for it.
+        leave_fault(sig == FAULT_WAITS and g_tasks[slot].fault.page != 0)
         arm_slice()
         unlock_kernel()
         return

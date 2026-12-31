@@ -1474,12 +1474,15 @@ static int disk(const char *path) {
  * run on meanwhile, as beside a read; then threads that touch the same pages
  * at once, with signals arriving, each see the file's bytes, and a process
  * ends in the middle of a fault. The load is read-only: a store or a jump to
- * it is refused, whether or not its page is in memory. */
+ * it is refused, whether or not its page is in memory. Its last block is half
+ * a page, which lxk's page cache does not keep. */
 #define BIG_AT 0x10000000UL
+#define BIG_BYTES ((long)DISK_BLOCKS * DISK_BLOCK - DISK_BLOCK / 2)
 enum {
     FAULTERS = 4, FAULT_KILLS = 10,
     AROUND = 16,                                    /* blocks one fault fills */
     REFUSED = 4,                                    /* windows each kind of refused access takes */
+    TAILS = 3, TAIL_MS = 20000,                     /* programs run in turn, and what each may take */
     /* Percent. A fault that waits on the vCPU holds the loops up for 90. */
     FAULT_LATE_MAX = 50,
 };
@@ -1507,7 +1510,7 @@ static int big_program(const char *path) {
     }
     load = (Elf64_Phdr){
         .p_type = PT_LOAD, .p_flags = PF_R, .p_offset = at, .p_vaddr = BIG_AT, .p_paddr = BIG_AT,
-        .p_filesz = (long)DISK_BLOCKS * DISK_BLOCK, .p_memsz = (long)DISK_BLOCKS * DISK_BLOCK, .p_align = DISK_BLOCK,
+        .p_filesz = BIG_BYTES, .p_memsz = BIG_BYTES, .p_align = DISK_BLOCK,
     };
     if (pwrite(to, &load, sizeof load, head.e_phoff + i * sizeof load) != sizeof load) return 0;
     if (lseek(to, at, SEEK_SET) != at) return 0;
@@ -1701,6 +1704,37 @@ static int faults_refused(void) {
     return rc;
 }
 
+/* `l4test tail`, from PROGRAM: touch its last whole block. */
+static int tail(void) {
+    return holds_big(DISK_BLOCKS - 2) ? 0 : 1;
+}
+
+/* PROGRAM, run again, faults on a block the run before it left in lxk's page
+ * cache, beside one that is never there: it has its block, and does not wait
+ * for the other's read. */
+static int faults_beside_uncached(void) {
+    for (int i = 0; i < TAILS; i++) {
+        struct timespec from, nap = { .tv_nsec = 5000000 };
+        int status;
+        pid_t child = fork(), done;
+        if (child < 0) return 163;
+        if (!child) {
+            execl("/proc/self/exe", "l4test", "tail", (char *)0);
+            _exit(2);
+        }
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        while (!(done = waitpid(child, &status, WNOHANG)) && elapsed_us(&from) < TAIL_MS * 1000L) nanosleep(&nap, 0);
+        if (!done) {
+            printf("l4: faults tail %d hangs\n", i);
+            if (kill(child, SIGKILL) || waitpid(child, &status, 0) != child) return 163;
+            return 164;
+        }
+        if (done != child || !WIFEXITED(status) || WEXITSTATUS(status)) return 165;
+    }
+    printf("l4: faults beside uncached ok\n");
+    return 0;
+}
+
 static int fault_steps(void) {
     int rc;
     setvbuf(stdout, 0, _IOLBF, 0);
@@ -1712,6 +1746,7 @@ static int fault_steps(void) {
     disk_step("faults_together");
     if ((rc = faults_together())) return rc;
     if ((rc = killed_faulting())) return rc;
+    if ((rc = faults_beside_uncached())) return rc;
     printf("l4: faults whole\n");
     if (!slow) printf("l4: faults ok\n");
     return slow;
@@ -1773,6 +1808,7 @@ int main(int argc, char **argv) {
     if (argc > 2 && !strcmp(argv[1], "disk")) return disk(argv[2]);
     if (argc > 2 && !strcmp(argv[1], "bigfaults")) return bigfaults(argv[2]);
     if (argc > 1 && !strcmp(argv[1], "faults")) return faults();
+    if (argc > 1 && !strcmp(argv[1], "tail")) return tail();
     int ends[2];
     char payload[4096] = { [4095] = 42 };
     if (pipe(ends) || write(ends[1], payload, sizeof payload) != sizeof payload) return 51;

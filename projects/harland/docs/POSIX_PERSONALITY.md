@@ -187,7 +187,8 @@ and a file's `read`, `write` and `fsync` do not wait for the disk:
   come between two runs.
 - a program's first touch of a page of its image reads the file the same way:
   the task waits, and faults again once the read is done. Threads that touch
-  the page meanwhile wait their turn, or find it there.
+  the page meanwhile wait their turn, or find it there. A page the page cache
+  has is mapped without a wait, with those around it that the cache has too.
 - a caught signal does not interrupt such a call: its handler runs once the
   call is over, as after Linux's disk waits. A kill ends the task at once,
   and the host finishes what it had begun, a run of a write whole.
