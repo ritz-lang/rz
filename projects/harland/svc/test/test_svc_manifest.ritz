@@ -14,10 +14,11 @@ import ritzlib.harland.device { DeviceClass, DeviceScope }
 import ritzlib.job { JOB_RIGHT_KILL, JOB_RIGHT_INSPECT, JOB_DEFAULT_CPU_WEIGHT }
 import ritzlib.service_conn { RECONNECT_PATIENCE_MS }
 import lib.grants { GRANTS }
+import lib.session_grants { SESSION_DEVICES }
 import svc_admin { ADMIN_SWAP }
 import svc_manifest {
     ACTIVATE_LIMIT_MS, CapKind, CpuShare, Managed, Manifest, ManifestError, OVERLAP_DRAIN_MS_MAX,
-    RestartPolicy, SwapMode, parse_manifest, services_dir,
+    RestartPolicy, SwapMode, login_service, parse_manifest, services_dir,
 }
 
 # `lines` joined into one manifest, each ended by a newline.
@@ -133,9 +134,10 @@ fn test_manifest_spawns_takes_one_of_the_seeds() -> i32
 
 [[test]]
 fn test_manifest_logins_lets_a_service_start_login_sessions() -> i32
-    assert not parsed("name = \"a\"\nexec = \"/bin/a\"\n").logins, "no service does by default"
+    let plain: Manifest = parsed("name = \"a\"\nexec = \"/bin/a\"\n")
+    assert plain.logins.is_none(), "no service does by default"
     let m: Manifest = parsed("name = \"sshd\"\nexec = \"/bin/sshd\"\nlogins = true\n")
-    assert m.logins, "logins = true"
+    assert m.logins.is_some(), "logins = true"
     match refusal("name = \"a\"\nexec = \"/bin/a\"\nlogins = \"yes\"\n")
         WrongType(k) =>
             assert k.as_view().eq("logins"), "names the key"
@@ -144,16 +146,66 @@ fn test_manifest_logins_lets_a_service_start_login_sessions() -> i32
     0
 
 [[test]]
-fn test_manifest_logins_takes_a_seed_for_each_grant() -> i32
-    var text = string_from("name = \"a\"\nexec = \"/bin/a\"\nlogins = true\n")
-    let left: i64 = SPAWN_SEEDS_MAX as i64 - GRANTS.len
-    for _ in 0..left + 1
+fn test_manifest_logins_is_only_for_the_services_svcd_names() -> i32
+    let authd: Manifest = parsed("name = \"authd\"\nexec = \"/bin/authd\"\nlogins = true\n")
+    assert authd.logins.is_some(), "authd"
+    let sshd: Manifest = parsed("name = \"sshd\"\nexec = \"/bin/sshd\"\nlogins = true\n")
+    assert sshd.logins.is_some(), "sshd"
+    match refusal("name = \"a\"\nexec = \"/bin/authd\"\nlogins = true\n")
+        LoginsNotAllowed(name) =>
+            assert name.as_view().eq("a"), "names the service"
+        _ =>
+            assert false, "an installed package may not start logins"
+    let off: Manifest = parsed("name = \"a\"\nexec = \"/bin/a\"\nlogins = false\n")
+    assert off.logins.is_none(), "off is fine"
+    0
+
+[[test]]
+fn test_manifest_logins_refusal_says_who_may() -> i32
+    let why: String = refusal("name = \"a\"\nexec = \"/bin/a\"\nlogins = true\n").describe()
+    assert why.as_view().eq("`a` may not start login sessions: only authd and sshd may"), "why"
+    0
+
+# `name`'s manifest with `logins = true` and one channel cap more than the
+# `lent` login seeds leave room for: refused TooManyCaps.
+[[test_helper]]
+fn assert_one_cap_past(name: StrView, lent: i64)
+    var text: String = string_new()
+    format_into(@&text, "name = \"{name}\"\nexec = \"/bin/{name}\"\nlogins = true\n")
+    for _ in 0..(SPAWN_SEEDS_MAX as i64 - lent + 1)
         let _ = text.push_str("[[cap]]\nkind = \"channel\"\nrights = [\"send\"]\n")
     match refusal(text.as_view())
         TooManyCaps(n) =>
-            assert n == SPAWN_SEEDS_MAX as i64 + 1
+            assert n == SPAWN_SEEDS_MAX as i64 + 1, "one past the spawn's seeds"
         _ =>
-            assert false, "one cap more than the grants leave seeds for"
+            assert false, "one cap more than the login seeds leave room for"
+
+[[test]]
+fn test_login_service_authd_is_lent_every_session_device_and_users() -> i32
+    match login_service("authd")
+        Some(s) =>
+            assert s.lends_session_devices(), "authd seeds each session's devices"
+            assert s.lends_users(), "and makes their jobs under users"
+            assert s.seeds() == GRANTS.len + SESSION_DEVICES.len + 1, "grants, devices, users"
+        None => assert false, "authd starts logins"
+    assert_one_cap_past("authd", GRANTS.len + SESSION_DEVICES.len + 1)
+    0
+
+[[test]]
+fn test_login_service_sshd_is_lent_only_the_grant_sources() -> i32
+    match login_service("sshd")
+        Some(s) =>
+            assert not s.lends_session_devices(), "a remote session has no display or speaker"
+            assert not s.lends_users(), "its sessions run in its own job"
+            assert s.seeds() == GRANTS.len, "the grant sources alone"
+        None => assert false, "sshd starts logins"
+    assert_one_cap_past("sshd", GRANTS.len)
+    0
+
+[[test]]
+fn test_login_service_is_none_for_any_other_name() -> i32
+    assert login_service("a").is_none(), "an installed package"
+    assert login_service("authd2").is_none(), "nor a name like one"
     0
 
 [[test]]
@@ -965,8 +1017,9 @@ fn test_a_connect_with_a_right_more_is_growth() -> i32
 fn test_spawning_starting_logins_or_a_device_elsewhere_is_growth() -> i32
     let spawns: String = with_keys("spawns = true\n")
     assert growth_of("name = \"a\"\nexec = \"/bin/a\"\n", spawns.as_view()).is_some(), "spawns"
-    let logins: String = with_keys("logins = true\n")
-    assert growth_of("name = \"a\"\nexec = \"/bin/a\"\n", logins.as_view()).is_some(), "logins"
+    let plain_authd: StrView = "name = \"authd\"\nexec = \"/bin/authd\"\n"
+    let logins: StrView = "name = \"authd\"\nexec = \"/bin/authd\"\nlogins = true\n"
+    assert growth_of(plain_authd, logins).is_some(), "logins, even for a name that may"
     let net: StrView = "name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"device\"\nrights = [\"assign\"]\n"
     let block: StrView = "name = \"a\"\nexec = \"/bin/a\"\n[[cap]]\nkind = \"device\"\nclass = \"block\"\nrights = [\"assign\"]\n"
     match growth_of(net, block)
