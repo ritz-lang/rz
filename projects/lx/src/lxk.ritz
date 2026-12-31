@@ -8932,12 +8932,16 @@ fn stop_task(slot: i64, sig: i64)
     let elsewhere: bool = running_elsewhere(slot)
     if elsewhere and g_cpus[g_run[slot].vcpu].out.defers_stop(slot, sig)
         return
-    let waiting: bool = match g_run[slot].kind
+    # A Ready task keeps its call to run again too. One running elsewhere
+    # does not: its IPI finds it at the `syscall` instruction, which runs the
+    # call again once it continues.
+    let kind: RunKind = g_run[slot].kind
+    let holds: bool = match kind
         RunKind.Waiting => not g_tasks[slot].stopped
-        RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => false
-    if waiting
-        let task: @Task = @g_tasks[slot]
-        g_tasks[slot].held = HeldWait { retry: task.retry, sleep_until: g_run[slot].sleep_until }
+        RunKind.Ready => true
+        RunKind.Free | RunKind.Running | RunKind.Zombie => false
+    if holds
+        g_tasks[slot].held = HeldWait.of(kind, g_tasks[slot].retry, g_run[slot].sleep_until)
     else if not g_tasks[slot].stopped
         g_tasks[slot].held = HeldWait { retry: false, sleep_until: 0 }
     g_tasks[slot].stopped = true
@@ -21286,7 +21290,7 @@ pub fn lxk_on_tick() -> i64
         unlock_kernel()
         return 0
     if task_ok(g_cur)
-        g_tasks[g_cur].retry = false
+        keep_rerun_under_way()
         set_kind(g_cur, RunKind.Ready)
         g_slice_ends.ended(g_cpu, g_run[g_cur].sched.sliced())
     apply_ring()
@@ -21306,6 +21310,16 @@ pub fn lxk_on_tick() -> i64
     unlock_kernel()
     0
 
+# The current task, come from ring 3, is still planted to run its call
+# again: retry set says lxk has not seen it since, so it is at the `syscall`
+# instruction plant stepped it back to and has run nothing. Its call is
+# still under way, as on Linux, where it never left the kernel: rip goes past
+# the instruction again, so a handler due now decides the call (EINTR, or a
+# restart) and the next plant steps it back once more.
+fn keep_rerun_under_way()
+    if g_tasks[g_cur].retry
+        g_tasks[g_cur].regs.rip += SYSCALL_LEN
+
 # A sibling vCPU's IPI interrupted this vCPU's task in ring 3: a kill from
 # that vCPU ends the task now, a stop sends lxk to another task, a caught
 # signal's handler starts as lxk plants the task again, and a task readied
@@ -21316,11 +21330,8 @@ pub fn lxk_on_ipi() -> i64
     lock_kernel()
     start_entry()
     capture()
-    # The task was in ring 3: a call it was told to run again is already
-    # running again (its rip is at the syscall), and planting it once more
-    # with retry set would step rip back past that instruction.
     if task_ok(g_cur)
-        g_tasks[g_cur].retry = false
+        keep_rerun_under_way()
     # The host's vector, sent as this vCPU left VmIdle, may land here.
     apply_ring()
     # The vector is the VF's interrupt too.
