@@ -177,7 +177,7 @@ def test_a_new_processes_first_entry_restores_its_initial_area():
 
 
 def test_fresh_processes_start_from_the_architectural_init_state():
-    assert "simd_reset_slot(slot)" in _body(_code(SCHED), "sched_prepare_user")
+    assert "simd_reset_slot(ctx.stack)" in _body(_code(SCHED), "sched_prepare_user")
     # init has no sched_prepare_user frame: run_init jumps straight to it.
     create = _body(_code(PROCESS), "process_create_init")
     assert "simd_reset_slot(proc_current_slot())" in create
