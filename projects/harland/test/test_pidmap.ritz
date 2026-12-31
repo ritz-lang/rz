@@ -1,0 +1,101 @@
+# proc/pidmap.ritz: a pid finds its slot and nothing else's, and a churn of
+# pids does not grow the map.
+
+import ritzlib.memory { malloc_count }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import proc.pidmap { PidMap, PidMapError }
+import sync.epoch { EpochGuard, epoch_enter, epoch_leave }
+
+pub fn cpu_index() -> i32
+    0
+
+var g_map: PidMap
+var g_held: PidMap          # for the test that counts leaves
+
+[[test_helper]]
+fn put(pid: u64, slot: i32)
+    assert g_map.insert(pid, slot).is_ok(), "the pid goes in"
+
+# The slot `pid` names, -1 for none.
+fn found(pid: u64) -> i32
+    match g_map.slot_of(pid)
+        Some(slot) => slot
+        None => -1
+
+fn refused(pid: u64) -> Option<PidMapError>
+    match g_map.insert(pid, 0)
+        Ok(_) => None
+        Err(why) => Some(why)
+
+[[test]]
+fn test_a_pid_names_its_slot_until_it_is_removed() -> i32
+    put(1, 0)
+    put(2, 511)
+    assert found(1) == 0, "slot 0 is a slot"
+    assert found(2) == 511, "the last slot"
+    assert found(3) == -1, "a neighbour that was never put in"
+    g_map.remove(2)
+    assert found(2) == -1, "gone"
+    assert found(1) == 0, "the other stays"
+    g_map.remove(1)
+    0
+
+[[test]]
+fn test_pids_at_every_level_boundary_stay_apart() -> i32
+    let pids: []u64 = [511, 512, 262143, 262144, 0xFFFF_FFFF]
+    for i in 0..pids.len
+        put(pids[i], i as i32)
+    for i in 0..pids.len
+        assert found(pids[i]) == i as i32, "each its own"
+    for pid in pids
+        g_map.remove(pid)
+    for pid in pids
+        assert found(pid) == -1, "all gone"
+    0
+
+[[test]]
+fn test_a_pid_outside_the_map_or_already_in_it_is_refused() -> i32
+    match refused(0)
+        Some(why) => assert why == PidMapError.OutOfRange, "0 is no process"
+        None => assert false, "0 went in"
+    match refused(0x1_0000_0000)
+        Some(why) => assert why == PidMapError.OutOfRange, "past 32 bits"
+        None => assert false, "a 33-bit pid went in"
+    assert found(0x1_0000_0000) == -1, "and reads as nothing"
+    put(7, 3)
+    match refused(7)
+        Some(why) => assert why == PidMapError.Taken, "two slots, one pid"
+        None => assert false, "a pid went in twice"
+    assert found(7) == 3, "the first stays"
+    g_map.remove(7)
+    g_map.remove(7)
+    assert found(7) == -1, "a second removal changes nothing"
+    0
+
+[[test]]
+fn test_ten_thousand_processes_leave_the_map_no_larger() -> i32
+    put(100, 0)
+    g_map.remove(100)
+    let before: u64 = malloc_count()
+    for pid in 1000..11000u64
+        put(pid, (pid % 512) as i32)
+        g_map.remove(pid)
+    assert malloc_count() == before, "one leaf served them all"
+    assert g_map.spare_leaves() >= 1, "and waits for the next"
+    0
+
+[[test]]
+fn test_a_leaf_a_read_may_hold_is_not_used_again() -> i32
+    assert g_held.insert(5000, 1).is_ok(), "a first leaf"
+    let read: EpochGuard = epoch_enter()
+    g_held.remove(5000)
+    assert g_held.insert(9000, 2).is_ok(), "a second one"
+    assert g_held.spare_leaves() == 1, "the first still waits for the read"
+    epoch_leave(read)
+    assert g_held.insert(20000, 3).is_ok(), "the read left"
+    assert g_held.spare_leaves() == 0, "the first serves again"
+    match g_held.slot_of(20000 + 5000 % 512 - 20000 % 512)
+        Some(_) => assert false, "it came back holding an old entry"
+        None => pass
+    0

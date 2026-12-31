@@ -921,10 +921,26 @@ def test_a_shared_open_file_stays_on_the_bsp():
 def test_pipe_syscalls_run_on_the_bsp():
     # The pipe pool and the BLOCK_PIPE park assume one CPU touches them: none
     # of the syscalls that reach a pipe may be marked SYS_LOCAL (an AP then
-    # forwards them to the BSP, docs/SMP_USER.md §2).
+    # forwards them to the BSP, docs/SMP_USER.md §2). An exit and a spawn are
+    # local, and move themselves there when a pipe end is in it.
     local = set(re.findall(r"syscall_mark_local\(Syscall\.(\w+)\)", ENTRY.read_text()))
-    reach = {"Pipe", "SpawnIo", "SpawnBg", "Read", "Write", "Close", "Fstat", "Exit", "Fcntl"}
+    reach = {"Pipe", "Read", "Write", "Close", "Fstat", "Fcntl"}
     assert not (local & reach), local & reach
+    fs = KERNEL_SRC / "fs" / "syscall.ritz"
+    # Only an fd that is closed, the console or the null device ends anywhere.
+    ends = _fn(fs, "fs_ends_here")
+    assert "p.fds.kind(fd).is_none() or fs_kind_is(p, fd, FdKind.Stdio)" in ends
+    assert "if not own and not fs_is_null(p, fd)\n            return false" in ends
+    assert "fs_ends_here()" in _fn(PROCESS, "exits_alone")
+    leave = _fn(PROCESS, "exit_process")
+    alone = leave.index("cpu_index() == PROC_BSP_CPU or ends_tied or not exits_alone(me)")
+    assert alone < leave.index("to_bsp(Syscall.Exit)") < leave.index("exit_bsp_rows(")
+    assert re.search(r"if fs_is_pipe\(p, src\) or [^\n]*\n            return false", _fn(fs, "fs_gives_stdio_here"))
+    plan = _fn(PROCESS, "plan_builds_anywhere")
+    assert "Some(map) => fs_gives_stdio_here(map)" in plan and "if not stdio_here or" in plan
+    spawn = _fn(PROCESS, "spawn_where_it_can")
+    assert spawn.index("if anywhere") < spawn.index("to_bsp(plan.call)") < spawn.rindex("spawn_built(")
+    assert "sched_forward()" in _fn(PROCESS, "to_bsp")
     # Poll is SYS_LOCAL so that it parks on its home, but the check that
     # reads a pipe runs on the BSP: poll_check moves there before poll_fill.
     check = _fn(POLL, "poll_check")
@@ -958,7 +974,8 @@ def test_blocking_pipe_io_parks_and_every_change_wakes():
     assert "BLOCK_PIPE" in (KERNEL_SRC / "proc" / "table.ritz").read_text()
     # close and exit release ends: both wake
     assert "pipe_changed()" in _fn(FILE, "sys_close_handler")
-    assert "pipe_changed()" in _fn(PROCESS, "sys_exit_impl")
+    rows = _fn(PROCESS, "exit_bsp_rows")
+    assert rows.index("fs_process_end()") < rows.index("pipe_changed()")
     assert "sys_pipe_handler" in text
 
 
@@ -997,10 +1014,12 @@ def test_every_user_spawn_hands_over_stdio():
     # a process's spawns carry a map; a kernel spawn (netd, its respawn in
     # the dying netd's exit) carries none and the child keeps the console
     assert "spawn_stdio_inherit())" not in begin
-    assert "Some(spawn_stdio_inherit())" in _fn(PROCESS, "spawn_and_block")
-    assert "Some(spawn_stdio_inherit())" in _fn(PROCESS, "sys_spawn_bg_handler")
-    assert "Some(rec.stdio)" in _fn(PROCESS, "sys_spawn_io_handler")
-    assert "spawn_caps_empty()" in _fn(PROCESS, "process_spawn_program")
+    assert "stdio: Some(spawn_stdio_inherit())" in _fn(PROCESS, "spawn_and_block")
+    assert "stdio: Some(spawn_stdio_inherit())" in _fn(PROCESS, "sys_spawn_bg_handler")
+    assert "stdio: Some(rec.stdio)" in _fn(PROCESS, "sys_spawn_io_handler")
+    assert "plan.stdio" in _fn(PROCESS, "spawn_built")
+    assert "stdio: None, caps: spawn_caps_empty()" in _fn(PROCESS, "kernel_plan")
+    assert "kernel_plan(" in _fn(PROCESS, "process_spawn_program")
     io = _fn(PROCESS, "sys_spawn_io_handler")
     # the record (stdio and seed capabilities) is copied out of user memory
     # before any page-table switch

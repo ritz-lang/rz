@@ -182,14 +182,15 @@ const PROC_READY: u8 = 1
 pub struct Proc
     pid: u64
     state: u8
-    _pad: [7]u8
+    bsp_rows: bool
+    _pad: [6]u8
 
 var procs: [32]Proc
 var proc_count: i32 = 0
 var current: u64 = 0
 
 pub fn double_proc(pid: u32, zombie: bool)
-    procs[proc_count] = Proc { pid: pid as u64, state: if zombie then PROC_ZOMBIE else PROC_READY, _pad: [0, 0, 0, 0, 0, 0, 0] }
+    procs[proc_count] = Proc { pid: pid as u64, state: if zombie then PROC_ZOMBIE else PROC_READY, bsp_rows: false, _pad: [0; 6] }
     proc_count = proc_count + 1
 
 pub fn double_current(pid: u32)
@@ -212,6 +213,15 @@ pub fn proc_slot_of(pid: u64) -> Option<i32>
 
 pub fn proc_state(i: i32) -> u8
     procs[i].state
+
+pub fn proc_note_bsp_rows_of(slot: i32)
+    procs[slot].bsp_rows = true
+
+# `pid` gives something back on the BSP when it exits.
+pub fn double_exits_on_bsp(pid: u32) -> bool
+    match proc_slot_of(pid as u64)
+        Some(i) => procs[i].bsp_rows
+        None => false
 """
 
 PROCESS = """\
@@ -335,7 +345,7 @@ import cap.table {
     double_holds, double_live_grants,
 }
 import driver_abi.dma { VfGrantReply }
-import proc.table { double_proc, double_current }
+import proc.table { double_proc, double_current, double_exits_on_bsp }
 import syscall.errno { Errno }
 import syscall.runtime.driver { double_hold, double_unfit, double_unmasked }
 import syscall.runtime.process { double_marked, double_was_marked, double_unmark }
@@ -487,9 +497,13 @@ fn main() -> i32
     # 8: no refusal granted, unmasked or marked anything
     if double_live_grants() != 0 or double_marked() != 0 or double_unmasked(vf_obj(1)) != 0
         return 8
+    if double_exits_on_bsp(T1)
+        return 8
     # 9: a grant: both handles in the target naming the VF, the target its
     # IRQ owner, its MSI-X entries unmasked
     if not granted(OWNER, T1, 0) or double_unmasked(vf_obj(0)) != 1
+        return 9
+    if not double_exits_on_bsp(T1)
         return 9
     # 10: a target holding a VF already; Exist through the handler
     if not refused_vf(T1, 1, VfError.TargetBusy)

@@ -1,0 +1,62 @@
+# context: what a CPU runs (docs/SMP_SCALE.md section 4.8): a kernel stack, a
+# saved stack pointer, where it is homed, what it waits for and how long it
+# ran. A process points to its context; proc/sched.ritz runs contexts and
+# proc/table.ritz decides which.
+#
+# The kernel saves no FS base: no program uses one.
+
+import ritzlib.strview { StrView }
+import proc.runclock { RunClock }
+
+# How soon a context runs. The value is its rank: a lower one goes first.
+pub enum SchedClass: u8
+    Service = 1         # a manifest's `cpu = "service"`: its wake takes the CPU at once
+    Interactive = 2     # every process with no other mark
+    Batch = 3           # a SPAWN_BATCH spawn and all it starts
+
+impl SchedClass
+    pub fn rank(self: SchedClass) -> u32
+        self as u32
+
+    # The word /sys/proc/<pid>/class reads.
+    pub fn name(self: SchedClass) -> StrView
+        match self
+            Service => "service"
+            Interactive => "interactive"
+            Batch => "batch"
+
+    # The class a process of this class starts its children in: the mark of
+    # a service is its own.
+    pub fn of_child(self: SchedClass) -> SchedClass
+        match self
+            Service | Interactive => SchedClass.Interactive
+            Batch => SchedClass.Batch
+
+pub struct ExecContext
+    word: u64               # the state word (proc/table.ritz): generation, state; atomic
+    ksp: u64                # kernel RSP sched_switch saved while it isn't running
+    wait_tag: u64           # what its block waits on (proc_block)
+    stack: i32              # which kernel stack (kstack_top) and SIMD area are its
+    home: i32               # the CPU its user code runs on (fixed once started)
+    on: u32                 # the CPU it is on now (atomic only): home, or where a call took it
+    last_cpu: u32           # the CPU its last switch ran it on (atomic: /sys reads it)
+    lender: i32             # the slot, plus one, that lent this service its CPU; 0: none
+    block: u8               # blocked: why (BLOCK_*)
+    class: SchedClass       # fixed once started
+    run: RunClock           # its time on a CPU (proc/runclock.ritz)
+    share_paid: u64         # the cycles of `run`, less steal, its share has been charged for
+
+impl ExecContext
+    # Nothing run, nothing waited for, on CPU `cpu`. The state word is the
+    # caller's to publish, once everything else is in place.
+    pub fn rest(self: @&ExecContext, cpu: i32, class: SchedClass)
+        self.ksp = 0
+        self.wait_tag = 0
+        self.home = cpu
+        atomic_store(@self.on, cpu as u32)
+        atomic_store(@self.last_cpu, cpu as u32)
+        self.lender = 0
+        self.block = 0
+        self.class = class
+        self.run = RunClock.new()
+        self.share_paid = 0

@@ -30,6 +30,7 @@ from pathlib import Path
 
 import pytest
 
+from harland_proc_modules import EXIT_CURRENT, copy_modules, proc_modules
 from ritz0_inproc import run_ritz0
 
 # The per-CPU hooks proc/table.ritz, fs/syscall.ritz and syscall/dispatch.ritz
@@ -588,11 +589,6 @@ def test_tty_syscalls_numbered_and_registered():
 # foreground is dropped, as for init.
 
 FG = KERNEL_SRC / "tty" / "fg.ritz"
-PROC_TABLE = KERNEL_SRC / "proc" / "table.ritz"
-PROC_JOB = KERNEL_SRC / "proc" / "job.ritz"
-RUNCLOCK = KERNEL_SRC / "proc" / "runclock.ritz"
-TSC_CALC = KERNEL_SRC / "arch" / "x86_64" / "tsc_calc.ritz"
-ERRNO = KERNEL_SRC / "syscall" / "errno.ritz"
 
 FG_PROGRAM = """\
 import ritzlib.result { Result }
@@ -620,7 +616,7 @@ fn spawn() -> i32
     slot
 
 fn exit_to(code: i64, parent: i32)
-    proc_exit_current(code)
+    exit_current(code)
     proc_set_current(parent)
 
 fn main() -> i32
@@ -703,24 +699,19 @@ FG_CLAIMS = {1: "nothing running: no foreground", 2: "init alone: no foreground"
 
 @pytest.mark.integration
 def test_foreground_group(tmp_path):
+    rc = _run_on_table(tmp_path, FG_PROGRAM, "tty.fg", "tty.ldisc")
+    assert rc == 0, f"exit {rc}: {FG_CLAIMS.get(rc, 'crash')}"
+
+
+def _run_on_table(tmp_path, program, *roots):
+    """The exit status of `program`, linked with the process table and the
+    kernel modules `roots`."""
     tree = tmp_path / "tree"
-    for src, rel in [(ERRNO, "syscall/errno.ritz"), (RUNCLOCK, "proc/runclock.ritz"),
-                     (TSC_CALC, "arch/x86_64/tsc_calc.ritz"),
-                     (PROC_JOB, "proc/job.ritz"), (PROC_TABLE, "proc/table.ritz"),
-                     (LDISC, "tty/ldisc.ritz"), (FG, "tty/fg.ritz")]:
-        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
-        (tree / rel).write_text(src.read_text())
-    (tmp_path / "t.ritz").write_text(FG_PROGRAM + CPU_HOOKS)
+    units = [(name, src, ("--no-runtime",)) for name, src in copy_modules(tree, proc_modules(*roots))]
+    (tmp_path / "t.ritz").write_text(program + CPU_HOOKS + EXIT_CURRENT)
     env = dict(os.environ, RITZ_PATH=f"{tree}:{RITZ_ROOT}:{tmp_path}")
     objs = []
-    for src, name, extra in [(tmp_path / "t.ritz", "t", ()),
-                             (tree / "syscall/errno.ritz", "errno", ("--no-runtime",)),
-                             (tree / "proc/runclock.ritz", "runclock", ("--no-runtime",)),
-                             (tree / "arch/x86_64/tsc_calc.ritz", "tsc_calc", ("--no-runtime",)),
-                             (tree / "proc/job.ritz", "job", ("--no-runtime",)),
-                             (tree / "proc/table.ritz", "table", ("--no-runtime",)),
-                             (tree / "tty/ldisc.ritz", "ldisc", ("--no-runtime",)),
-                             (tree / "tty/fg.ritz", "fg", ("--no-runtime",))]:
+    for name, src, extra in [("t", tmp_path / "t.ritz", ()), *units]:
         ll = tmp_path / f"{name}.ll"
         proc = run_ritz0([str(src), "-o", str(ll), *extra], cwd=tmp_path, env=env, timeout=300)
         assert proc.returncode == 0 and ll.exists(), f"ritz0 rejected {name}:\n{proc.stdout}{proc.stderr}"
@@ -729,8 +720,7 @@ def test_foreground_group(tmp_path):
     link = subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", *objs, "-o", str(exe), "-nostdlib", "-no-pie"],
                           capture_output=True, text=True)
     assert link.returncode == 0, link.stderr[-3000:]
-    rc = subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
-    assert rc == 0, f"exit {rc}: {FG_CLAIMS.get(rc, 'crash')}"
+    return subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
 
 
 def test_ctrl_c_goes_only_to_the_foreground():
@@ -798,7 +788,7 @@ fn spawn() -> i32
 # back to the parent's slot.
 fn exit_to(code: i64, parent: i32)
     tty_restore_exit(proc_current_pid())
-    proc_exit_current(code)
+    exit_current(code)
     proc_set_current(parent)
 
 fn fg_is(pid: u64, root_in: bool) -> bool
@@ -953,41 +943,28 @@ RESTORE_CLAIMS = {1: "a write saves the value it replaced",
 
 @pytest.mark.integration
 def test_console_restored_when_its_setter_dies(tmp_path):
-    files = [(ERRNO, "syscall/errno.ritz"), (RUNCLOCK, "proc/runclock.ritz"),
-             (TSC_CALC, "arch/x86_64/tsc_calc.ritz"),
-             (PROC_JOB, "proc/job.ritz"), (PROC_TABLE, "proc/table.ritz"),
-             (LDISC, "tty/ldisc.ritz"), (FG, "tty/fg.ritz"), (RESTORE, "tty/restore.ritz")]
-    tree = tmp_path / "tree"
-    for src, rel in files:
-        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
-        (tree / rel).write_text(src.read_text())
-    (tmp_path / "t.ritz").write_text(RESTORE_PROGRAM + CPU_HOOKS)
-    env = dict(os.environ, RITZ_PATH=f"{tree}:{RITZ_ROOT}:{tmp_path}")
-    objs = []
-    units = [(tmp_path / "t.ritz", "t", ())] + [(tree / rel, Path(rel).stem, ("--no-runtime",))
-                                               for _, rel in files]
-    for src, name, extra in units:
-        ll = tmp_path / f"{name}.ll"
-        proc = run_ritz0([str(src), "-o", str(ll), *extra], cwd=tmp_path, env=env, timeout=300)
-        assert proc.returncode == 0 and ll.exists(), f"ritz0 rejected {name}:\n{proc.stdout}{proc.stderr}"
-        objs.append(str(ll))
-    exe = tmp_path / "t"
-    link = subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", *objs, "-o", str(exe), "-nostdlib", "-no-pie"],
-                          capture_output=True, text=True)
-    assert link.returncode == 0, link.stderr[-3000:]
-    rc = subprocess.run([str(exe)], capture_output=True, timeout=60).returncode
+    rc = _run_on_table(tmp_path, RESTORE_PROGRAM, "tty.restore", "tty.fg", "tty.ldisc")
     assert rc == 0, f"exit {rc}: {RESTORE_CLAIMS.get(rc, 'crash')}"
 
 
 def test_every_exit_path_restores_the_console():
     """The host program calls tty_restore_exit itself; the kernel's one call
-    is the console's tty_console_exit, under its lock, from sys_exit_impl,
-    which exit, a Ctrl-C's kill and PROC_REAP all reach, and the tty
+    is the console's tty_console_exit, under its lock, from exit_bsp_rows,
+    which the exit of every process that made a tty call goes through, and
+    exit, a Ctrl-C's kill and PROC_REAP all reach that exit; the tty
     syscalls write through tty/restore.ritz, never past it."""
     process = _code(PROCESS_RT)
-    exit_body = _body(process, "sys_exit_impl")
-    assert "tty_console_exit(me.pid)" in exit_body
-    assert exit_body.index("tty_console_exit(") < exit_body.index("proc_exit_current("), \
+    assert "exit_process(me, code)" in _body(process, "sys_exit_impl")
+    assert "tty_console_exit(me.pid)" in _body(process, "exit_bsp_rows")
+    # A process whose tty call set something never exits past exit_bsp_rows.
+    assert "not me.bsp_rows" in _body(process, "exits_alone")
+    entry = _code(ENTRY)
+    assert "if syscall_leaves_bsp_rows(rax)" in _body(entry, "syscall_handler")
+    leaves_none = entry.split("const CALLS_LEAVING_NONE", 1)[1].split("]\n", 1)[0]
+    for call in ("TtySetattr", "TtySetfg", "TtyAttach"):
+        assert not re.search(rf"Syscall\.{call}\b", leaves_none), call
+    exit_body = _body(process, "exit_process")
+    assert exit_body.index("exit_bsp_rows(") < exit_body.index("proc_exit_begin("), \
         "restored before the parent can run"
     on_exit = _body(_code(CONSOLE), "tty_console_exit")
     assert on_exit.index("rx_hold()") < on_exit.index("tty_restore_exit(pid)") < on_exit.index("held.release()"), \

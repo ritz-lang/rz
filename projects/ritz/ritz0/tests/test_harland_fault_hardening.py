@@ -190,7 +190,8 @@ def test_user_mode_exception_kills_only_the_process():
 
 def test_init_exit_powers_off():
     body = _fn(PROCESS, "sys_exit_impl")
-    init = body.split("sched_exit()", 1)[1]
+    # Every other process leaves through exit_process, which never returns.
+    init = body[body.index("exit_process(me, code)"):]
     # fds flushed, then ACPI poweroff; only a failed poweroff halts.
     assert init.index("fs_process_end()") < init.index("acpi_poweroff()") < init.index("halt_loop()")
 

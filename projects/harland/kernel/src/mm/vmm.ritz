@@ -13,6 +13,7 @@ import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_alloc_page_high, pmm_free_page, p
 import ritzlib.cpu { CpuidRegs, cpuid }
 import io { rdmsr, wrmsr }
 import proc.job { AtLimit, JobAccount, g_jobs }
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
 
 # ============================================================================
 # Page Table Entry Flags (x86-64)
@@ -149,9 +150,15 @@ var pcid_gen: [4096]u32
 # a load flushes its tag before trusting it.
 var pc_seen: *u8 = 0 as *u8
 pub const PCID_SEEN_BYTES: u64 = (VMM_MAX_CPUS as u64) * (PCID_COUNT as u64) * 4
+# Each live space's page table (an atomic word, 0 for a free row) and its
+# PCID, written before it. A row never moves while its space lives, so a
+# switch on any CPU finds its own without the lock.
 var pcid_live_pml4: [PCID_LIVE_MAX]u64
 var pcid_live_id: [PCID_LIVE_MAX]u16
-var pcid_live_n: i32 = 0
+# One past the highest row ever used (an atomic word).
+var pcid_live_end: u32 = 0
+# Which rows are taken, and the free ring.
+var pcid_lock: SpinLock
 # Free PCIDs 1..4095 as a FIFO ring: a released ID is the last reused, so
 # tagged entries of a dead space age out before its ID aliases a new one.
 var pcid_freeq: [4096]u32
@@ -252,12 +259,20 @@ fn pcid_ok(pcid: u32) -> bool
 
 # The PCID `pml4` is tagged with, or 0 (absent, or the kernel's).
 pub fn vmm_pcid_of(pml4: u64) -> u32
-    var i: i32 = 0
-    while i < pcid_live_n
-        if pcid_live_pml4[i] == pml4
-            return pcid_live_id[i] as u32
-        i = i + 1
-    0
+    match pcid_row(pml4)
+        Some(i) => pcid_live_id[i] as u32
+        None => 0
+
+# The row that holds `pml4`; a free one for 0.
+fn pcid_row(pml4: u64) -> Option<i32>
+    for i in 0..atomic_load(@pcid_live_end) as i32
+        if atomic_load(@pcid_live_pml4[i]) == pml4
+            return Some(i)
+    None
+
+# Whether pcid_lock clears interrupts (the kernel: on; a hosted test: off).
+pub fn vmm_pcid_irqsave(on: bool)
+    spin_set_irqsave(@pcid_lock, on)
 
 # Fill the free ring with PCIDs 1..4095, once.
 fn pcid_pool_init()
@@ -271,7 +286,7 @@ fn pcid_pool_init()
     pcid_free_tail = PCID_COUNT - 1
     pcid_pool_ready = true
 
-# Give `pml4` a PCID (vmm_create_user_pml4, on the BSP): the existing one, a
+# Give `pml4` a PCID (vmm_create_user_pml4, on any CPU): the existing one, a
 # fresh one, or 0 when the live table or the pool is exhausted (a switch then
 # writes a flushing CR3, which is correct but loses the cache). A recycled
 # ID's generation is bumped so entries left from its old space are stale.
@@ -281,33 +296,42 @@ pub fn vmm_pcid_assign(pml4: u64) -> u32
     let have: u32 = vmm_pcid_of(pml4)
     if have != 0
         return have
+    let g: SpinGuard = spin_lock(@pcid_lock)
+    let id: Option<u32> = pcid_take(pml4)
+    spin_unlock(@pcid_lock, g)
+    id.unwrap_or(0)
+
+# A free row and PCID for `pml4`, under pcid_lock. None when either ran out.
+fn pcid_take(pml4: u64) -> Option<u32>
     pcid_pool_init()
-    if pcid_live_n >= PCID_LIVE_MAX or pcid_free_head == pcid_free_tail
-        return 0
+    let end: i32 = atomic_load(@pcid_live_end) as i32
+    let row: i32 = pcid_row(0).unwrap_or(end)
+    if row >= PCID_LIVE_MAX or pcid_free_head == pcid_free_tail
+        return None
     let id: u32 = pcid_freeq[pcid_free_head]
     pcid_free_head = (pcid_free_head + 1) % PCID_COUNT
     pcid_gen[id] = pcid_gen[id] + 1
-    pcid_live_pml4[pcid_live_n] = pml4
-    pcid_live_id[pcid_live_n] = id as u16
-    pcid_live_n = pcid_live_n + 1
-    id
+    pcid_live_id[row] = id as u16
+    atomic_store(@pcid_live_pml4[row], pml4)
+    if row == end
+        atomic_store(@pcid_live_end, (end + 1) as u32)
+    Some(id)
 
 # Forget `pml4`'s PCID (vmm_free_pml4): its entries are made stale for every
 # CPU, whether or not the ID is later reused.
 pub fn vmm_pcid_release(pml4: u64)
-    var i: i32 = 0
-    while i < pcid_live_n
-        if pcid_live_pml4[i] == pml4
+    if pml4 == 0
+        return
+    let g: SpinGuard = spin_lock(@pcid_lock)
+    match pcid_row(pml4)
+        Some(i) =>
             let id: u32 = pcid_live_id[i] as u32
             pcid_gen[id] = pcid_gen[id] + 1
-            pcid_live_n = pcid_live_n - 1
-            pcid_live_pml4[i] = pcid_live_pml4[pcid_live_n]
-            pcid_live_id[i] = pcid_live_id[pcid_live_n]
-            pcid_live_pml4[pcid_live_n] = 0
+            atomic_store(@pcid_live_pml4[i], 0)
             pcid_freeq[pcid_free_tail] = id
             pcid_free_tail = (pcid_free_tail + 1) % PCID_COUNT
-            return
-        i = i + 1
+        None => pass
+    spin_unlock(@pcid_lock, g)
 
 # Note that an *existing* translation in `pcid` may have changed: every CPU
 # with tagged entries for it is stale until it reloads the space.
@@ -1795,9 +1819,8 @@ pub fn vmm_create_user_pml4() -> u64
         vmm_free_pml4(new_pml4)
         return 0
 
-    # Assign the PCID here, on the CPU that creates address spaces (the
-    # BSP), not lazily at the first switch: a process may first run on an
-    # AP, and the live table is only written on this side.
+    # Not at the first switch, which may be on another CPU: a switch only
+    # reads the live rows.
     if g_pcid_enabled
         vmm_pcid_assign(new_pml4)
     vmm_resident_track(new_pml4)

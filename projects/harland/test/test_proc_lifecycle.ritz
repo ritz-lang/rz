@@ -1,0 +1,277 @@
+# proc/table.ritz's lifecycle with a parent and its children on different
+# CPUs: an exit is seen by nobody until its CPU is off the process's stack,
+# whoever ends first ends cleanly, and ten thousand processes leave no slot,
+# pid or memory behind.
+
+import ritzlib.memory { malloc_count }
+import ritzlib.option { Option }
+import mm.space { AddressSpace, space_new }
+import proc.runclock { RunStamp }
+import proc.table {
+    BLOCK_CHILD, PROC_BLOCKED, PROC_CHILD_EXITED, PROC_CHILD_LIVE, PROC_FREE, PROC_NEW,
+    PROC_REAP_STATUS, PROC_RUNNING, PROC_ZOMBIE, proc_abort_child, proc_at, proc_block,
+    proc_child_status, proc_current_slot, proc_enter_init, proc_exit_begin, proc_exit_finish,
+    proc_hold, proc_home, proc_is_present, proc_live_count, proc_note_bsp_rows, proc_on,
+    proc_mark_exit,
+    proc_new_child, proc_parent_pid, proc_pick_next,
+    proc_reap_pending, proc_set_current, proc_set_home, proc_slot_of, proc_slots_end, proc_start,
+    proc_fds, proc_leave_space, proc_pml4, proc_set_fds, proc_set_space,
+    proc_start_held, proc_state, proc_table_reset, proc_wait
+}
+
+const SPACE: u64 = 0x7000
+
+var g_cpu: i32 = 0
+
+pub fn cpu_index() -> i32
+    g_cpu
+
+pub fn cpu_kick_if_idle(cpu: i32)
+    pass
+
+pub fn cpu_kick(cpu: i32)
+    pass
+
+const HOME: i32 = 5
+const PIDS_A_LEAF: i64 = 512
+
+# An empty table with init on CPU 0.
+[[test_helper]]
+fn boot()
+    g_cpu = 0
+    proc_table_reset()
+    assert proc_enter_init(0) == 0, "init enters the table"
+
+# A child of the process running on this CPU, started on HOME. Its slot.
+[[test_helper]]
+fn started() -> i32
+    let slot: i32 = proc_new_child()
+    assert slot >= 0, "a slot for the child"
+    proc_set_home(slot, HOME)
+    proc_start(slot)
+    slot
+
+# Run `slot` on CPU HOME.
+fn enter(slot: i32)
+    g_cpu = HOME
+    proc_set_current(slot)
+
+# The process current on HOME exits as far as its own stack takes it.
+[[test_helper]]
+fn begins_exit(code: i64) -> i32
+    let slot: i32 = proc_current_slot()
+    assert proc_exit_begin(code) == 0, "it exits"
+    slot
+
+# Its CPU leaves its stack and publishes the exit.
+fn leaves(slot: i32)
+    proc_set_current(-1)
+    proc_exit_finish(slot)
+
+[[test]]
+fn test_an_exit_is_not_seen_until_its_cpu_left_the_stack() -> i32
+    boot()
+    let child: i32 = started()
+    let pid: u64 = proc_at(child).pid
+    enter(child)
+    let _ = begins_exit(7)
+    var code: i64 = -1
+    g_cpu = 0
+    assert proc_state(child) == PROC_ZOMBIE, "the rest of the kernel sees it gone"
+    assert proc_child_status(pid, @code) == PROC_CHILD_LIVE, "its stack is in use"
+    assert proc_wait(pid) < 0, "so nobody reaps it"
+    assert proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != child, "and nobody runs it"
+    g_cpu = HOME
+    assert proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) == -1, "its own CPU neither"
+    leaves(child)
+    g_cpu = 0
+    assert proc_child_status(pid, @code) == PROC_CHILD_EXITED, "now it is a zombie"
+    assert code == 7, "with its code"
+    assert proc_wait(pid) == 7, "and is reaped"
+    assert proc_state(child) == PROC_FREE, "its slot is free"
+    assert proc_slot_of(pid).is_none(), "its pid names nothing"
+    0
+
+[[test]]
+fn test_a_parent_asleep_is_woken_by_the_finish_not_the_begin() -> i32
+    boot()
+    let init: i32 = proc_current_slot()
+    let child: i32 = started()
+    proc_block(BLOCK_CHILD, proc_at(child).pid)
+    enter(child)
+    let _ = begins_exit(0)
+    assert proc_state(init) == PROC_BLOCKED, "nothing to collect yet"
+    leaves(child)
+    assert proc_state(init) == PROC_RUNNING, "woken with the zombie there"
+    0
+
+[[test]]
+fn test_a_parent_that_exits_between_the_halves_takes_the_wait_with_it() -> i32
+    boot()
+    let parent: i32 = started()
+    enter(parent)
+    let child: i32 = started()
+    let pid: u64 = proc_at(child).pid
+    proc_set_current(child)
+    let _ = begins_exit(3)
+    proc_set_current(parent)
+    let _ = begins_exit(0)
+    assert proc_state(child) != PROC_FREE, "the child's stack is still in use"
+    assert proc_slot_of(pid).is_none(), "but its pid names nothing"
+    assert not proc_is_present(child), "and no list shows it"
+    assert proc_is_present(parent), "the parent's own parent can still collect it"
+    leaves(child)
+    assert proc_state(child) == PROC_FREE, "nobody is left to wait for it"
+    assert proc_slot_of(pid).is_none(), "nor to name it"
+    leaves(parent)
+    0
+
+[[test]]
+fn test_an_exit_frees_zombies_and_leaves_live_children_parentless() -> i32
+    boot()
+    let parent: i32 = started()
+    enter(parent)
+    let dead: i32 = started()
+    let live: i32 = started()
+    assert proc_parent_pid(live) == proc_at(parent).pid, "its parent"
+    proc_set_current(dead)
+    leaves(begins_exit(1))
+    assert proc_state(dead) == PROC_ZOMBIE, "waits for its parent"
+    proc_set_current(parent)
+    leaves(begins_exit(0))
+    assert proc_state(dead) == PROC_FREE, "went with it"
+    assert proc_state(live) == PROC_RUNNING, "runs on"
+    assert proc_parent_pid(live) == 0, "with no parent"
+    proc_set_current(live)
+    leaves(begins_exit(0))
+    assert proc_state(live) == PROC_FREE, "and leaves no zombie"
+    0
+
+[[test]]
+fn test_a_held_child_starts_once_by_its_parent_or_its_killer() -> i32
+    boot()
+    let child: i32 = proc_new_child()
+    let pid: u64 = proc_at(child).pid
+    proc_hold(child)
+    assert proc_state(child) == PROC_NEW, "held"
+    g_cpu = HOME
+    assert not proc_start_held(pid, HOME), "only its parent starts it"
+    g_cpu = 0
+    assert proc_start_held(pid, HOME), "its parent does"
+    assert not proc_start_held(pid, HOME), "once"
+    assert proc_at(child).ctx.home == HOME, "where it was placed"
+    let other: i32 = proc_new_child()
+    let killed: u64 = proc_at(other).pid
+    proc_hold(other)
+    assert proc_mark_exit(killed).is_ok(), "a kill reaches a held child"
+    assert proc_state(other) == PROC_RUNNING, "which starts, to exit"
+    assert proc_reap_pending(proc_at(other)), "marked"
+    assert not proc_start_held(killed, HOME), "too late for its parent"
+    0
+
+[[test]]
+fn test_ten_thousand_processes_leave_nothing_behind() -> i32
+    boot()
+    # The first pids past init's leaf of the pid map take its one spare.
+    churn(PIDS_A_LEAF)
+    let live: i32 = proc_live_count()
+    let top: i32 = proc_slots_end()
+    let blocks: u64 = malloc_count()
+    churn(10000)
+    assert proc_live_count() == live, "no slot leaked"
+    assert proc_slots_end() == top, "no scan grew"
+    assert malloc_count() == blocks, "no memory grew"
+    0
+
+# `n` children of init in turn, spawned on one CPU and ended on another;
+# before every fifth, one that is never started.
+[[test_helper]]
+fn churn(n: i64)
+    for i in 0..n
+        g_cpu = 0
+        if i % 5 == 0
+            let never: i32 = proc_new_child()
+            assert never >= 0, "a slot for one never started"
+            proc_abort_child(never)
+        let child: i32 = started()
+        let pid: u64 = proc_at(child).pid
+        enter(child)
+        leaves(begins_exit(i))
+        g_cpu = 0
+        assert proc_wait(pid) == i, "reaped with its code"
+
+[[test]]
+fn test_a_child_is_its_builders_until_it_starts() -> i32
+    boot()
+    let parent: i32 = started()
+    enter(parent)
+    let child: i32 = proc_new_child()
+    assert proc_on(child) == HOME, "a grant into its table is this CPU's to make"
+    assert proc_home(child) == HOME
+    proc_set_home(child, HOME + 1)
+    proc_start(child)
+    assert proc_on(child) == HOME + 1, "its rows went to its home"
+    0
+
+[[test]]
+fn test_a_process_that_may_have_bsp_rows_leaves_no_mark_in_its_slot() -> i32
+    boot()
+    let slot: i32 = started()
+    assert not proc_at(slot).bsp_rows, "a new process has none"
+    enter(slot)
+    proc_note_bsp_rows()
+    assert proc_at(slot).bsp_rows, "it made a call that may leave one"
+    assert not proc_at(0).bsp_rows, "init did not"
+    let pid: u64 = proc_at(slot).pid
+    leaves(begins_exit(0))
+    g_cpu = 0
+    assert proc_wait(pid) == 0, "init collects it"
+    assert started() == slot, "the slot serves another"
+    assert not proc_at(slot).bsp_rows, "which made no such call"
+    0
+
+[[test_helper]]
+fn space_on(pml4: u64) -> *AddressSpace
+    match space_new(pml4)
+        Some(space) => space
+        None =>
+            assert false, "memory for an address space"
+            null
+
+[[test]]
+fn test_a_process_runs_in_the_space_it_was_given_until_it_leaves() -> i32
+    boot()
+    let slot: i32 = started()
+    assert proc_pml4(slot) == 0, "none before one is made"
+    proc_set_space(slot, space_on(SPACE))
+    assert proc_pml4(slot) == SPACE, "its page table"
+    assert proc_leave_space(slot).unwrap_or(0) == SPACE, "the caller frees it"
+    assert proc_pml4(slot) == 0, "it runs on the kernel's now"
+    assert proc_leave_space(slot).is_none(), "there is nothing more to leave"
+    0
+
+[[test]]
+fn test_the_next_process_in_a_slot_points_to_no_table_of_the_last() -> i32
+    boot()
+    let slot: i32 = proc_new_child()
+    proc_set_fds(slot, Some(3))
+    assert proc_fds(slot).unwrap_or(-1) == 3, "its fd table's row"
+    proc_abort_child(slot)
+    assert proc_new_child() == slot, "the slot serves another"
+    assert proc_fds(slot).is_none(), "which has no fd table yet"
+    0
+
+[[test]]
+fn test_only_the_parent_collects_an_exit() -> i32
+    boot()
+    let child: i32 = started()
+    let other: i32 = started()
+    let pid: u64 = proc_at(child).pid
+    enter(child)
+    leaves(begins_exit(5))
+    enter(other)
+    assert proc_wait(pid) < 0, "a sibling is refused"
+    assert proc_state(child) == PROC_ZOMBIE, "and collects nothing"
+    g_cpu = 0
+    assert proc_wait(pid) == 5, "init, its parent, does"
+    0
