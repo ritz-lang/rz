@@ -1517,7 +1517,7 @@ class ImportResolver:
             os.path.realpath(source_file) == self._main_source)
 
     def _fns_coexist(self, a: rast.FnDef, b: rast.FnDef) -> bool:
-        """Can two ungated fns of one name both exist (AGAST #1858)?
+        """Can two fns of one name both exist on one target (AGAST #1858)?
 
         A private fn is in its own file's namespace only (LANGUAGE_SPEC
         §15.3), so it clashes with a fn of its own file, and with a `pub` fn
@@ -2012,47 +2012,29 @@ class ImportResolver:
             variants.append(item)
 
         elif isinstance(item, rast.FnDef):
-            # Store functions as lists to support multiple definitions with
-            # different [[target_os]] / [[target_arch]] attributes. The
-            # correct one is selected by target filtering.
-            if item.name not in self.functions:
-                self.functions[item.name] = []
-
-            # Check the item's (os, arch) gate
-            item_target = target_key(item)
-
-            if item_target != (None, None):
-                # A target-gated fn: one variant per target pair
-                # (LANGUAGE_SPEC §17.2).  Filtering keeps
-                # the one for the target being compiled; two gated to the
-                # same pair are an error whatever that target is -- keeping
-                # both would let filtering silently pick the first.
-                for existing in self.functions[item.name]:
-                    if target_key(existing) == item_target:
-                        raise _fn_conflict(item.name, existing, item)
-                self.functions[item.name].append(item)
-            else:
-                # No target attribute: at most one ungated definition per
-                # name in any one file's namespace (
-                # LANGUAGE_SPEC §15.3).  Keeping the last one would let
-                # callers in the earlier module silently run the later body.
-                # A private fn is in its own file's namespace only, so two
-                # files' private fns of one name coexist (_fns_coexist), and
-                # _keep_one_fn picks the one this compile declares.  Bodies
-                # are not compared: an import is seen through its interface.
-                # Two generated `E__from` fns come from enums _enums_equal has
-                # already found identical, so the first is kept.
-                if getattr(item, 'generated', False) and self._twin_of(item, [], source_file):
+            # One list per name: its target variants (LANGUAGE_SPEC §17.2;
+            # target filtering selects one), and other files' fns of that
+            # name.  Two gated alike, both ungated included, are both there
+            # on every target that has either, so they must coexist by the
+            # visibility rule (§15.3, _fns_coexist) whatever the target
+            # being compiled: keeping two that don't would let filtering
+            # silently pick one, and callers of the other run the wrong
+            # body.  Bodies are not compared: an import is seen through its
+            # interface.  _keep_one_fn picks the one this compile declares.
+            fns = self.functions.setdefault(item.name, [])
+            generated = getattr(item, 'generated', False)
+            if generated and self._twin_of(item, [], source_file):
+                return
+            for existing in fns:
+                if target_key(existing) != target_key(item):
+                    continue
+                # Two generated `E__from` fns come from enums _enums_equal
+                # has already found identical, so the first is kept.
+                if generated and getattr(existing, 'generated', False):
                     return
-                for existing in self.functions[item.name]:
-                    if target_key(existing) != (None, None):
-                        continue
-                    if getattr(existing, 'generated', False) and getattr(item, 'generated', False):
-                        return
-                    if self._fns_coexist(existing, item):
-                        continue
+                if not self._fns_coexist(existing, item):
                     raise _fn_conflict(item.name, existing, item)
-                self.functions[item.name].append(item)
+            fns.append(item)
 
         elif isinstance(item, rast.ExternFn):
             if item.name in self.extern_fns:
@@ -2165,12 +2147,12 @@ class ImportResolver:
         """After target_os filtering, at most one definition of each fn name
         may remain (AGAST #4270, LANGUAGE_SPEC §15.3).
 
-        Two ungated fns are reduced to the one this compile sees by
-        _keep_one_fn, and two gated to one target are refused at
-        registration; what filtering can leave is a gated variant beside an
-        ungated one on the variant's own target.  That is a conflict, as for
-        structs (#4054/#4111): bodies are not compared, since an import is
-        seen through its interface."""
+        Two gated alike that may not coexist are refused at registration,
+        and _keep_one_fn reduces those that may to the ones this compile
+        sees; what filtering can leave is two gated differently that meet on
+        this target, such as a gated variant beside an ungated one.  That is
+        a conflict, as for structs (#4054/#4111): bodies are not compared,
+        since an import is seen through its interface."""
         kept: Dict[str, rast.FnDef] = {}
         for item in module.items:
             if isinstance(item, rast.FnDef):

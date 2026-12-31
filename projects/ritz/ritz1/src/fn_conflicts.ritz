@@ -9,10 +9,10 @@
 # import_resolver.py does (_register_item, _fns_coexist).
 #
 # A `[[target_os]]` fn beside an ungated one of the same name meets it on the
-# gated target only, where it follows the same rule: gated-out fns never
-# reach the module (two gated out are struct_variants.ritz's
-# fn_variants_check).  Two generated `E__from` fns come from enums already
-# checked identical, so they do not conflict.
+# gated target only, where it follows the same rule.  Two gated alike follow it
+# whatever the target compiled for: gated-out fns never reach the module, so
+# the parser notes them for fn_variants_check.  Two generated `E__from` fns
+# come from enums already checked identical, so they do not conflict.
 # `extern fn` declarations (body == null) are not definitions.
 #
 # The diagnostic names the earlier definition first in ritz0's registration
@@ -22,10 +22,11 @@ import ritzlib.option { Option }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ast
+import decl_notes { FnVariant }
+import diag { diag_error_at, diag_path_shown, diag_span }
 import fn_cache { push_canonical_path }
 import import_vis { vis_sees }
 import name_index { NameIndex, name_index_new }
-import struct_variants { report_fn_conflict_at }
 
 # The key of the file at `path` in import_vis: its canonical path, so a
 # module reached by two spellings (a relative import and the RITZ_PATH
@@ -48,36 +49,54 @@ fn fns_conflict(ctx: @&ParseCtx, a: *FnDef, b: *FnDef) -> bool
         return false
     if not a.name.eq(b.name)
         return false
-    # A gated variant in the module is gated to the target compiled for, so
-    # beside an ungated fn it is that file's fn on this target, under the
-    # rule for two ungated ones.  Two gated to one target always conflict.
-    if a.target_gated and b.target_gated
-        return true
-    not fns_coexist(ctx, a, b)
+    # A gated variant in the module is its file's fn on this target.
+    not fns_coexist(ctx, a.name, fn_site(a), fn_site(b))
 
-# True if two fns of one name, from two files, may both exist: a private
-# fn is in its own file's namespace only, so it clashes
-# only with a `pub` fn its file imports (directly, or by `pub import`).
-fn fns_coexist(ctx: @&ParseCtx, a: *FnDef, b: *FnDef) -> bool
-    if a.def_file.eq(b.def_file)
+# Where a fn is defined, and who sees it.
+struct FnSite
+    file: StrView
+    line: i32
+    col: i32
+    is_pub: bool
+
+fn fn_site(f: @FnDef) -> FnSite
+    FnSite { file: f.def_file, line: f.line, col: f.col, is_pub: f.is_pub }
+
+fn variant_site(v: @FnVariant) -> FnSite
+    FnSite { file: v.file, line: v.line, col: v.col, is_pub: v.is_pub }
+
+# Does an import of the file `from` bring in the `pub` fn `name` of `owner`?
+fn file_sees(ctx: @&ParseCtx, from: StrView, name: StrView, owner: StrView) -> bool
+    let key: String = import_key(from)
+    let owner_key: String = import_key(owner)
+    vis_sees(ctx, key.as_view(), name, owner_key.as_view())
+
+# True if two fns called `name` may both exist on one target: a private fn is
+# in its own file's namespace only, so it clashes only with a fn of its file
+# and a `pub` fn its file imports (directly, or by `pub import`).
+fn fns_coexist(ctx: @&ParseCtx, name: StrView, a: FnSite, b: FnSite) -> bool
+    if a.file.eq(b.file)
         return false
     if a.is_pub and b.is_pub
         return false
     if not a.is_pub and not b.is_pub
         return true
-    var private: *FnDef = a
-    var public: *FnDef = b
     if a.is_pub
-        private = b
-        public = a
-    var key: String = import_key(private.def_file)
-    let sees: bool = vis_sees(ctx, key.as_view(), public)
-    not sees
+        return not file_sees(ctx, b.file, name, a.file)
+    not file_sees(ctx, a.file, name, b.file)
 
-# At the later definition: struct_variants' report_fn_conflict_at.
-fn report_fn_conflict(ctx: @&ParseCtx, earlier: *FnDef, later: *FnDef)
-    report_fn_conflict_at(ctx, later.name, earlier.def_file, earlier.line,
-                          later.def_file, later.line, later.col)
+# Two definitions of fn `name`, at the later one, in ritz0's words:
+# "Conflicting function definition for 'X': defined in both <earlier> and
+# <later>", or "defined twice, first at line N" when one file has both.
+fn report_fn_conflict(ctx: @&ParseCtx, name: StrView, earlier: FnSite, later: FnSite)
+    diag_error_at(ctx, later.file, diag_span(later.line, later.col))
+    eprint("Conflicting function definition for '{name}': ")
+    if earlier.file.eq(later.file)
+        eprint("defined twice, first at line {earlier.line}\n")
+    else
+        let first: String = diag_path_shown(earlier.file)
+        let second: String = diag_path_shown(later.file)
+        eprint("defined in both {first.as_view()} and {second.as_view()}\n")
 
 # Two definitions of one name inside a single freshly parsed file `m` (its
 # generated `E__from` fns included).  True if there was one, else false.
@@ -88,7 +107,7 @@ pub fn check_fn_dups_in_file(ctx: @&ParseCtx, m: *Module) -> bool
         var g: *FnDef = f.next
         while g != null
             if fns_conflict(ctx, f, g)
-                report_fn_conflict(ctx, f, g)
+                report_fn_conflict(ctx, f.name, fn_site(f), fn_site(g))
                 bad = true
                 break
             g = g.next
@@ -122,10 +141,42 @@ pub fn check_fn_conflicts(ctx: @&ParseCtx, m: *Module, other: *Module, m_path: S
         match first_conflict(ctx, @defined, c)
             Some(earlier) =>
                 if earlier.def_file.eq(m_path)
-                    report_fn_conflict(ctx, c, earlier)
+                    report_fn_conflict(ctx, c.name, fn_site(c), fn_site(earlier))
                 else
-                    report_fn_conflict(ctx, earlier, c)
+                    report_fn_conflict(ctx, c.name, fn_site(earlier), fn_site(c))
                 bad = true
             None => pass
         c = c.next
+    bad
+
+# The first fn noted before place `at`, of its name and target, that it may
+# not coexist with, or None.
+fn first_variant_conflict(ctx: @&ParseCtx, at: i64) -> Option<FnSite>
+    let later: FnVariant = ctx.decl_notes.gated_fns.get(at)
+    for i in 0..at
+        let earlier: FnVariant = ctx.decl_notes.gated_fns.get(i)
+        if earlier.target != later.target or not earlier.name.eq(later.name)
+            continue
+        if not fns_coexist(ctx, later.name, variant_site(@earlier), variant_site(@later))
+            return Some(variant_site(@earlier))
+    None
+
+# Report each fn gated out of this target against the first it conflicts with
+# on its own.  True if there was one.  The notes are in parse order, a file
+# before its imports, so the first is the later definition if its file imports
+# the other.
+pub fn fn_variants_check(ctx: @&ParseCtx) -> bool
+    var bad: bool = false
+    for at in 0..ctx.decl_notes.gated_fns.len()
+        let noted: FnVariant = ctx.decl_notes.gated_fns.get(at)
+        let site: FnSite = variant_site(@noted)
+        match first_variant_conflict(ctx, at)
+            Some(first) =>
+                let one_file: bool = first.file.eq(site.file)
+                if not one_file and file_sees(ctx, first.file, noted.name, site.file)
+                    report_fn_conflict(ctx, noted.name, site, first)
+                else
+                    report_fn_conflict(ctx, noted.name, first, site)
+                bad = true
+            None => pass
     bad
