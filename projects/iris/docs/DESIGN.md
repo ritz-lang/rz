@@ -239,6 +239,8 @@ event carries a **message value**, not a callback:
   a canvas) takes `.on_press(fn(Point) -> M)`. Iris calls it on every press,
   before the release, with the point from the node's own top-left in logical
   pixels: the node's offset and the surface's scale are already taken off.
+  A press with Shift held calls `.on_shift_press(fn(Point) -> M)` in its
+  place on a node that has one, as an editor's page extends its selection.
 - A canvas that zooms and pans takes `.on_wheel(fn(WheelAt) -> M)`,
   `.on_drag(fn(DragStep) -> M)` and `.on_double_click(fn(Point) -> M)`
   (`iris.ui.gesture`), their points measured as `on_press`'s is. `WheelAt` is
@@ -435,7 +437,8 @@ a click. A node that leaves the view in mid-drag gets no more `To`, but its
 `End` still comes. Two presses on one node within the theme's interval and
 slop are a double-click: the second sends `.on_double_click` in place of
 `.on_press`, and each still clicks on its release. The host gives a press its
-time (`Ui.pointer_down_at`).
+time (`Ui.pointer_down_at`) and says when Shift goes down and comes up
+(`Ui.set_shift_held`).
 
 A click outside every node of a `.modal()` root fires that root's
 `.on_outside(Msg)`; the launcher's dismiss uses this.
