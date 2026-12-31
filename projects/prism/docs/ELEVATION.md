@@ -290,7 +290,7 @@ real.
 
 ```
 $ sudo --ns /var/etc --rw -- edit /var/etc/hosts
-waiting for approval on the secure prompt…
+waiting for approval…
 ```
 
 1. `sudo` sends an `ElevateRequest` on the elevation endpoint its app

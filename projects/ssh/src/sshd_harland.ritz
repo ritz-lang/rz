@@ -8,7 +8,9 @@
 # (ssh-ed25519), for an authd account other than root whose
 # ~/.ssh/authorized_keys lists the key (sshd_accounts.ritz), then the user's
 # shell or one command on a pty or pipes, under the user's view and with
-# what the account is granted (sshd_session.ritz). An address that keeps
+# what the account is granted (sshd_session.ritz). `sudo` in it is approved
+# by a key in the client's forwarded agent (sshd_elevation.ritz). An address
+# that keeps
 # failing is shut out for a while (sshd_throttle.ritz).
 #
 # The host key is made on the first start and kept at
@@ -44,12 +46,15 @@ import lib.store { StoreDirs }
 
 import ssh.keyfile { Ed25519Key, KeyFileError, parse_private }
 import ssh.transport { Rng }
+import ssh.server.agent_channel { AgentEvent }
 import ssh.server.channel { ClientPty }
 import ssh.server.server { Server, ServerEvent, serve }
 import ssh.server.userauth { AuthRefusal }
 
 import sshd_accounts { LoginAccount, StoreAccounts, login_account, store_accounts }
-import sshd_session { Login, Output, start_session }
+import sshd_elevation { AgentOrder, Elevations }
+import sshd_elevation_io { Endpoint, SystemElevation, open_endpoint }
+import sshd_session { Login, LoginError, Output, start_session }
 import sshd_startups { Startup, startup_to_drop }
 import sshd_throttle { Throttle, throttle_new }
 
@@ -220,6 +225,7 @@ struct Conn
     peer: IpAddr
     user: Option<String>
     login: Option<Login>
+    elevation: Option<Elevations<SystemElevation>>   # once the program runs
     pending: Vec<u8>             # bytes for the socket the ring did not take
     exited: bool                 # exit() was sent
     peer_gone: bool
@@ -258,6 +264,7 @@ impl Slot
                 false
         if handle_events(@&self.server, @&self.conn, throttle)
             moved = true
+        serve_elevation(@&self.server, @&self.conn)
         if forward_output(@&self.server, @&self.conn, buf)
             moved = true
         let out: Vec<u8> = self.server.take_output()
@@ -300,7 +307,7 @@ fn admit(slots: @&Vec<Slot>, stream: TcpStream, key_text: StrView, throttle: @Th
             print("sshd: cannot start a connection: {e.describe()}\n")
             return
     let conn: Conn = Conn {
-        peer: peer, user: None, login: None, pending: vec_new<u8>(),
+        peer: peer, user: None, login: None, elevation: None, pending: vec_new<u8>(),
         exited: false, peer_gone: false
     }
     slots.push(Slot { stream: stream, server: server, conn: conn, started: now, done: false })
@@ -354,7 +361,10 @@ fn handle_events(server: @&Server<HarlandRng, StoreAccounts>, conn: @&Conn,
                     Some(login) => login.resize(cols, rows)
                     None => pass
             Closed => conn.peer_gone = true
-            Agent(_) => pass
+            Agent(happened) =>
+                match @&conn.elevation
+                    Some(desk) => desk.agent(now_millis(), happened)
+                    None => pass
 
 # True for a refusal the throttle counts: a key that was offered and
 # refused. Asking which methods there are (`none`) is how every client
@@ -381,12 +391,42 @@ fn start_program(server: @&Server<HarlandRng, StoreAccounts>, conn: @&Conn,
     let line: Option<StrView> = match @command
         Some(c) => Some(c.as_view())
         None => None
-    match start_session(user.as_view(), @account, pty, line)
-        Ok(login) => conn.login = Some(login)
+    let endpoint: Endpoint = match open_endpoint()
+        Ok(made) => made
         Err(e) =>
-            print("sshd: user={user.as_view()}: {e.describe()}\n")
-            let _ = server.exit(1)
-            conn.exited = true
+            cannot_start(server, conn, user.as_view(), LoginError.Endpoint(e))
+            return
+    match start_session(user.as_view(), @account, pty, line, endpoint.shells)
+        Ok(login) =>
+            conn.login = Some(login)
+            conn.elevation = Some(Elevations.new(endpoint.ours, user.as_view(), server.session_id()))
+        Err(e) => cannot_start(server, conn, user.as_view(), e)
+
+fn cannot_start(server: @&Server<HarlandRng, StoreAccounts>, conn: @&Conn, user: StrView,
+                why: LoginError)
+    print("sshd: user={user}: {why.describe()}\n")
+    let _ = server.exit(1)
+    conn.exited = true
+
+# Move the login's elevation on, and do what it asks on the channel to the
+# client's agent, which nothing but it is told of.
+fn serve_elevation(server: @&Server<HarlandRng, StoreAccounts>, conn: @&Conn)
+    let desk: @&Elevations<SystemElevation> = match @&conn.elevation
+        Some(d) => d
+        None => return
+    desk.step(now_millis(), server.agent_offered())
+    loop
+        let order: AgentOrder = match desk.take_agent_order()
+            Some(o) => o
+            None => return
+        match order
+            Open =>
+                if not server.open_agent().unwrap_or(false)
+                    desk.agent(now_millis(), AgentEvent.Gone)
+            Write(bytes) =>
+                let _ = server.write_agent(span_from_vec<u8>(@bytes))
+            Close =>
+                let _ = server.close_agent()
 
 # Move the program's output to the client, and its exit once the output has
 # ended. True when anything moved.
@@ -445,6 +485,9 @@ fn flush(stream: @TcpStream, conn: @&Conn) -> bool
 impl Conn
     # The connection is over: stop the program and log the end.
     fn finish(self: @&Conn)
+        match @&self.elevation
+            Some(desk) => desk.end()
+            None => pass
         match @&self.login
             Some(login) =>
                 let status: Option<i32> = login.exit_status()
@@ -461,3 +504,4 @@ impl Conn
                     Some(u) => print("sshd: session end user={u.as_view()} status=none\n")
                     None => pass
         self.login = None
+        self.elevation = None
