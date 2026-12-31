@@ -237,12 +237,14 @@ import lib.cow {
 }
 import lib.memplan {
     guest_plan, GuestPlan, TaskRoot, PIPE_SLOTS, SYNTH_BYTES, TASK_CAP, TASK_SLOT_BYTES, UserRoom,
+    WAITERS_PER_TASK,
 }
 import lib.cloneask { CLONE_THREAD, decode_clone, decode_fork, ForkAsk, ForkMemory }
 import lib.futex {
     restarted_wait_ns,
-    decode_futex, has_waiter, park_waiter, pi_handoff, pi_lock, plan_requeue, plan_wake,
-    word_matches, FutexCmd, MoveCount, PiLock, Waiter, FUTEX_BITSET_ANY, FUTEX_TID_MASK,
+    decode_futex, free_rows, has_waiter, park_entry, park_waiter, pi_handoff, pi_lock,
+    plan_requeue, plan_wake, take_woken, word_matches, FutexCmd, MoveCount, PiLock, Waiter,
+    WaitvEntry, FUTEX_BITSET_ANY, FUTEX_TID_MASK, FUTEX_WAITV_MAX, WAITV_ENTRY_BYTES,
 }
 import lib.epoll {
     EpollTable, Watch, EPOLL_CLOEXEC, EPOLL_CTL_DEL, EPOLL_EVENT_BYTES, EPOLL_WATCH,
@@ -6530,6 +6532,8 @@ fn wake_listed(n: i64)
     var i: i64 = 0
     while i < n and i < g_wake_ids.len
         let slot: i64 = g_wake_ids[i]
+        # A futex_waitv returns the entry that woke it; a plain wait, 0.
+        let entry: i64 = if task_ok(slot) then take_woken(g_fwait, slot).unwrap_or(0) else 0
         if task_ok(slot)
             match g_run[slot].kind
                 RunKind.Waiting =>
@@ -6542,7 +6546,7 @@ fn wake_listed(n: i64)
                     if g_tasks[slot].retry or g_run[slot].sleep_until != 0 or g_tasks[slot].stopped
                         pass
                     else
-                        g_tasks[slot].regs.rax = 0
+                        g_tasks[slot].regs.rax = entry as u64
                         g_tasks[slot].retry = false
                         set_kind(slot, RunKind.Ready)
                 RunKind.Free | RunKind.Ready | RunKind.Running | RunKind.Zombie => pass
@@ -9394,17 +9398,14 @@ fn linux_clock_nanosleep(clock: i64, flags: u64, req: u64, rem: u64) -> i64
     0
 
 fn futex_waiting(task: i64) -> bool
-    for i in 0..g_task_cap
+    for i in 0..g_fwait.len
         if g_fwait[i].live and g_fwait[i].task == task
             return true
     false
 
+# Task `task` waits on no futex word any more, nor holds a wake.
 fn drop_waiter(task: i64)
-    var i: i64 = 0
-    while i < g_task_cap
-        if g_fwait[i].live and g_fwait[i].task == task
-            g_fwait[i].live = false
-        i += 1
+    let _woken: Option<i64> = take_woken(g_fwait, task)
 
 fn free_thread(slot: i64)
     if not task_ok(slot)
@@ -12110,6 +12111,77 @@ fn park_futex(key: u64, bits: u64) -> i64
         Some(_) =>
             wait_for_wake()
             0
+
+const LINUX_FUTEX_WAITV: u64 = 449
+
+# Entry `i` of the futex_waitv vector at `waiters`, or EFAULT.
+fn waitv_entry(waiters: u64, i: i64) -> Result<WaitvEntry, i64>
+    var raw: [WAITV_ENTRY_BYTES]u8 = [0; WAITV_ENTRY_BYTES]
+    if copy_from_user(waiters + ((i * WAITV_ENTRY_BYTES) as u64), @raw, WAITV_ENTRY_BYTES) < 0
+        return Err(EFAULT)
+    Ok(WaitvEntry {
+        val: u64_at(@raw, 0), uaddr: u64_at(@raw, 8), flags: i32_at(@raw, 16) as u32,
+        reserved: i32_at(@raw, 20) as u32,
+    })
+
+# The key of `entry`'s word, its value checked: EAGAIN when the word no
+# longer holds it.
+fn waitv_key(entry: @WaitvEntry) -> Result<u64, i64>
+    let op: u64 = if entry.private() then FUTEX_PRIVATE_FLAG else 0
+    let key: u64 = futex_key(entry.uaddr, op)?
+    let word: u32 = match user_u32(entry.uaddr)
+        Some(w) => w
+        None => return Err(EFAULT)
+    if not entry.matches(word)
+        return Err(EAGAIN)
+    Ok(key)
+
+# futex_waitv: wait on up to FUTEX_WAITV_MAX words at once until one is
+# woken, whose entry's index it returns, or until the absolute `timeout` on
+# `clock`. Linux's checks come first: the flags, the count, the clock and
+# timeout, then each entry, then each word's value.
+fn linux_futex_waitv(waiters: u64, count: u64, flags: u64, timeout: u64, clock: u64) -> i64
+    if flags != 0 or waiters == 0 or count == 0 or count > (FUTEX_WAITV_MAX as u64)
+        return EINVAL
+    var wait_ns: u64 = 0
+    if timeout != 0
+        let deadline: FutexClock = match clock as i64
+            CLOCK_MONOTONIC => FutexClock.Monotonic
+            CLOCK_REALTIME => FutexClock.Realtime
+            _ => return EINVAL
+        wait_ns = match futex_wait_ns(timeout, deadline)
+            Ok(ns) => ns
+            Err(e) => return e
+    let n: i64 = count as i64
+    for i in 0..n
+        let entry: WaitvEntry = match waitv_entry(waiters, i)
+            Ok(e) => e
+            Err(e) => return e
+        if not entry.valid()
+            return EINVAL
+    for i in 0..n
+        let entry: WaitvEntry = match waitv_entry(waiters, i)
+            Ok(e) => e
+            Err(e) => return e
+        match waitv_key(@entry)
+            Ok(_) => pass
+            Err(e) => return e
+    if free_rows(g_fwait) < n
+        return ENOMEM
+    let rank: i64 = g_run[g_cur].sched.rank()
+    for i in 0..n
+        let entry: WaitvEntry = match waitv_entry(waiters, i)
+            Ok(e) => e
+            Err(e) => return e
+        let key: u64 = match waitv_key(@entry)
+            Ok(k) => k
+            Err(e) => return e
+        let _row: Option<i64> = park_entry(g_fwait, g_cur, key, FUTEX_BITSET_ANY, rank, i)
+    wait_for_wake()
+    if wait_ns > 0
+        g_sleep_ms = ms_of_ns(wait_ns)
+        g_sleep_end = SleepEnd.TimedOut
+    0
 
 # How long a futex wait with user timespec `timeout` may sleep: 0 for no
 # timeout, Err(ETIMEDOUT) when it has already passed, or the errno of a
@@ -20133,6 +20205,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_clone(a1, a2, a3, a5, a4)
     if nr == LINUX_FUTEX
         return linux_futex(a1, a2, a3, a4, a5, a6)
+    if nr == LINUX_FUTEX_WAITV
+        return linux_futex_waitv(a1, a2, a3, a4, a5)
     if nr == LINUX_SCHED_YIELD
         return linux_yield()
     if nr == LINUX_SET_ROBUST
@@ -20875,8 +20949,9 @@ fn carve_rows(gpa: u64, tasks: i64)
     var at: u64 = gpa
     g_run = span_from_ptr<RunState>(at as *RunState, tasks)
     at += (tasks as u64) * (sizeof(RunState) as u64)
-    g_fwait = span_from_ptr<Waiter>(at as *Waiter, tasks)
-    at += (tasks as u64) * (sizeof(Waiter) as u64)
+    let waiters: i64 = tasks * WAITERS_PER_TASK
+    g_fwait = span_from_ptr<Waiter>(at as *Waiter, waiters)
+    at += (waiters as u64) * (sizeof(Waiter) as u64)
     g_wait_rows = span_from_ptr<WaitRow>(at as *WaitRow, tasks)
     at += (tasks as u64) * (sizeof(WaitRow) as u64)
     g_wake_ids = span_from_ptr<i64>(at as *i64, tasks)
