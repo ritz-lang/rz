@@ -699,6 +699,7 @@ import goliath.namespace { NsStat }
 import fs.route { Tree }
 import fs.kfs { SyncMark }
 import fs.parked { ParkedPool }
+import fs.seek { Region, Regions }
 
 # The stub tree has no pool (kfs_is_durable is false): no fd is a pool fd,
 # and these are never called.
@@ -748,6 +749,10 @@ impl PoolOpen
         Err(Errno.Io)
 
     pub fn close(self: PoolOpen, path: StrView, flags: i32, commits: bool) -> Result<(), Errno>
+        Err(Errno.Io)
+
+impl Regions for PoolOpen
+    fn block_at(self: @&PoolOpen, start: u64) -> Result<Option<Region>, Errno>
         Err(Errno.Io)
 
 impl PoolList

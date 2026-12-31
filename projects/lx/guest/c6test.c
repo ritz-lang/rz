@@ -3148,21 +3148,185 @@ static void test_concurrent_long_walks(void) {
     sys1(SYS_rmdir, RACE_TOP);
 }
 
-/* splice and copy_file_range are declined: ENOSYS, which their callers
-   (Rust cat, GNU and Rust cp) take as "read and write instead". */
-static void test_declined_copies(void) {
+/* splice is declined: ENOSYS, which its caller (Rust cat) takes as "read
+   and write instead". */
+static void test_declined_splice(void) {
     const char *file = "/tmp/c6-copy";
     i64 fd = sys3(SYS_open, file, 0102, 0644);
     int fds[2] = {-1, -1};
     sys1(SYS_pipe, fds);
     i64 r = sys6(SYS_splice, fd, 0, fds[1], 0, 64, 0);
     check("splice is declined", r == -ENOSYS, r);
-    r = sys6(SYS_copy_file_range, fd, 0, fd, 0, 64, 0);
-    check("copy_file_range is declined", r == -ENOSYS, r);
     sys1(SYS_close, fds[0]);
     sys1(SYS_close, fds[1]);
     sys1(SYS_close, fd);
     sys1(SYS_unlink, file);
+}
+
+#define COPY_BYTES 20000
+
+static char copy_byte(i64 i) {
+    return (char)(i * 7 + i / 251);
+}
+
+/* The first of `n` bytes of `fd` from `at` that is not the source's from
+   `from` on; -1 when they all are. */
+static i64 copy_differs(i64 fd, i64 at, i64 from, i64 n) {
+    static char got[COPY_BYTES];
+    i64 r = sys4(SYS_pread64, fd, got, n, at);
+    if (r != n) {
+        return 1000000 + r;
+    }
+    for (i64 i = 0; i < n; i++) {
+        if (got[i] != copy_byte(from + i)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* copy_file_range moves whole ranges between files, at the offsets it is
+   given or the descriptors' positions, and stops at the source's end. */
+static void test_copy_range(void) {
+    static char bytes[COPY_BYTES];
+    for (i64 i = 0; i < COPY_BYTES; i++) {
+        bytes[i] = copy_byte(i);
+    }
+    const char *from = "/tmp/c6-copy-in", *to = "/tmp/c6-copy-out";
+    i64 in = sys3(SYS_open, from, 01102, 0644);
+    i64 out_fd = sys3(SYS_open, to, 01102, 0644);
+    sys3(SYS_write, in, bytes, COPY_BYTES);
+    i64 at_in = 100, at_out = 5000;
+    i64 r = sys6(SYS_copy_file_range, in, (i64)&at_in, out_fd, (i64)&at_out, 17000, 0);
+    i64 differs = copy_differs(out_fd, 5000, 100, 17000);
+    check("copy_file_range copies the range at its offsets", r == 17000 && differs == -1,
+          r == 17000 ? differs : r);
+    check("and moves them on", at_in == 17100 && at_out == 22000, at_in);
+    i64 pos = sys3(SYS_lseek, in, 0, 1) - COPY_BYTES + sys3(SYS_lseek, out_fd, 0, 1);
+    check("and leaves the descriptors' positions", pos == 0, pos);
+    sys3(SYS_lseek, in, 19000, 0);
+    sys3(SYS_lseek, out_fd, 0, 0);
+    r = sys6(SYS_copy_file_range, in, 0, out_fd, 0, 9000, 0);
+    differs = copy_differs(out_fd, 0, 19000, 1000);
+    check("at the positions it copies to the source's end", r == 1000 && differs == -1,
+          r == 1000 ? differs : r);
+    pos = sys3(SYS_lseek, in, 0, 1) - COPY_BYTES + sys3(SYS_lseek, out_fd, 0, 1);
+    check("and moves the positions", pos == 1000, pos);
+    r = sys6(SYS_copy_file_range, in, 0, out_fd, 0, 9000, 0);
+    check("and copies nothing there", r == 0, r);
+    at_in = 0;
+    at_out = 30000;
+    r = sys6(SYS_copy_file_range, in, (i64)&at_in, in, (i64)&at_out, 4096, 0);
+    differs = copy_differs(in, 30000, 0, 4096);
+    check("one file's two ranges copy when they are apart", r == 4096 && differs == -1, r);
+
+    int fds[2] = {-1, -1};
+    sys1(SYS_pipe, fds);
+    i64 dir = sys3(SYS_open, "/tmp", 0, 0);
+    i64 reads = sys3(SYS_open, from, 0, 0);
+    i64 writes = sys3(SYS_open, to, 1, 0);
+    i64 appends = sys3(SYS_open, to, 02001, 0);
+    i64 near = 10, low = 0, negative = -1;
+    i64 want[] = {-EINVAL, -EINVAL, -EINVAL, -EISDIR, -EBADF, -EBADF, -EBADF, -EBADF, -EFAULT};
+    i64 got[] = {
+        sys6(SYS_copy_file_range, in, (i64)&low, in, (i64)&near, 11, 0),
+        sys6(SYS_copy_file_range, in, 0, out_fd, 0, 8, 1),
+        sys6(SYS_copy_file_range, in, 0, fds[1], 0, 8, 0),
+        sys6(SYS_copy_file_range, dir, 0, out_fd, 0, 8, 0),
+        sys6(SYS_copy_file_range, writes, (i64)&low, out_fd, 0, 8, 0),
+        sys6(SYS_copy_file_range, in, (i64)&low, reads, 0, 8, 0),
+        sys6(SYS_copy_file_range, in, (i64)&low, appends, 0, 8, 0),
+        sys6(SYS_copy_file_range, -1, 0, out_fd, 0, 8, 0),
+        sys6(SYS_copy_file_range, in, -4096L, out_fd, 0, 8, 0),
+    };
+    int wrong = 0;
+    for (u64 i = 0; i < sizeof want / sizeof want[0]; i++) {
+        wrong |= (got[i] != want[i]) << i;
+    }
+    check("copy_file_range refuses overlaps, flags, pipes, directories and closed ends",
+          wrong == 0, wrong);
+    r = sys6(SYS_copy_file_range, in, (i64)&negative, out_fd, 0, 8, 0);
+    check("and a negative offset", r < 0, r);
+    sys1(SYS_close, fds[0]);
+    sys1(SYS_close, fds[1]);
+    sys1(SYS_close, dir);
+    sys1(SYS_close, reads);
+    sys1(SYS_close, writes);
+    sys1(SYS_close, appends);
+    sys1(SYS_close, in);
+    sys1(SYS_close, out_fd);
+    sys1(SYS_unlink, from);
+    sys1(SYS_unlink, to);
+}
+
+/* SEEK_DATA and SEEK_HOLE over a file of data, a hole, data and a hole at
+   `path`; `name` says which tree it is in. */
+static void test_data_and_holes(const char *path, const char *name) {
+    i64 fd = sys3(SYS_open, path, 01102, 0644);
+    sys2(SYS_ftruncate, fd, 5 * 65536);
+    sys4(SYS_pwrite64, fd, "one", 3, 0);
+    sys4(SYS_pwrite64, fd, "two", 3, 2 * 65536);
+    i64 size = 5 * 65536;
+    i64 want[] = {0, 2, 2 * 65536, -ENXIO, 65537, size, -ENXIO, -ENXIO, -ENXIO, -EINVAL};
+    i64 hole = sys3(SYS_lseek, fd, 0, 4);
+    i64 got[] = {
+        sys3(SYS_lseek, fd, 0, 3),
+        sys3(SYS_lseek, fd, 2, 3),
+        sys3(SYS_lseek, fd, 65536, 3),
+        sys3(SYS_lseek, fd, 3 * 65536, 3),
+        sys3(SYS_lseek, fd, 65537, 4),
+        0,
+        sys3(SYS_lseek, fd, size, 3),
+        sys3(SYS_lseek, fd, size, 4),
+        sys3(SYS_lseek, fd, -1, 3),
+        sys3(SYS_lseek, fd, 0, 5),
+    };
+    sys4(SYS_pwrite64, fd, "end", 3, size - 3);
+    got[5] = sys3(SYS_lseek, fd, size - 3, 4);
+    int wrong = 0;
+    for (u64 i = 0; i < sizeof want / sizeof want[0]; i++) {
+        wrong |= (got[i] != want[i]) << i;
+    }
+    check(name, wrong == 0, wrong);
+    check("the first hole starts past the first data", hole >= 3 && hole <= 65536, hole);
+    i64 at = sys3(SYS_lseek, fd, 2 * 65536, 3);
+    sys3(SYS_read, fd, buf, 3);
+    check("and a read goes on from there", at == 2 * 65536 && buf[0] == 't' && buf[2] == 'o', at);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, path);
+}
+
+#define SYS_readlinkat_ 267
+
+/* O_PATH with O_NOFOLLOW opens a link itself: fstat and an empty
+   readlinkat answer for the link, and nothing reads through it. */
+static void test_link_fd(void) {
+    const char *link = "/tmp/c6-link-fd";
+    sys1(SYS_unlink, link);
+    sys2(SYS_symlink, "no-such-file", link);
+    i64 fd = sys3(SYS_open, link, O_PATH_ | 0400000, 0);
+    check("O_PATH O_NOFOLLOW opens a dangling link", fd >= 0, fd);
+    struct stat64 st;
+    i64 r = sys2(SYS_fstat, fd, &st);
+    check("fstat of it is the link's", r == 0 && (st.mode & 0170000) == 0120000, r);
+    r = sys4(SYS_readlinkat_, fd, "", buf, 64);
+    check("readlinkat of an empty path reads it", r == 12 && has(buf, 12, "no-such-file"), r);
+    r = sys3(SYS_read, fd, buf, 8);
+    check("read of it is EBADF", r == -EBADF, r);
+    r = sys3(SYS_fcntl, fd, 3, 0);
+    check("F_GETFL says O_PATH", r >= 0 && (r & O_PATH_) != 0, r);
+    i64 ep = sys1(SYS_epoll_create1, 0);
+    r = epoll_add(ep, 1, fd, EPOLLIN, 0);
+    check("epoll takes no watch of it: EBADF", r == -EBADF, r);
+    sys1(SYS_close, ep);
+    sys1(SYS_close, fd);
+    r = sys3(SYS_open, link, O_PATH_, 0);
+    check("O_PATH alone follows it", r == -ENOENT, r);
+    i64 file = sys3(SYS_open, "/tmp", 0, 0);
+    r = sys4(SYS_readlinkat_, file, "", buf, 64);
+    check("readlinkat of an empty path on a directory fd", r == -ENOENT || r == -EINVAL, r);
+    sys1(SYS_close, file);
+    sys1(SYS_unlink, link);
 }
 
 /* The status of a child that runs `path` as argv and changes to `dir`
@@ -7351,6 +7515,76 @@ static int tally(const char *pass) {
     return passed == checks ? 0 : 1;
 }
 
+#define SYS_chroot_ 161
+#define JAIL "/tmp/c6-jail"
+
+/* 0 when getcwd answers `want`. */
+static int cwd_is_not(const char *want) {
+    char at[128];
+    i64 r = sys2(SYS_getcwd, at, sizeof at);
+    return r == (i64)len(want) + 1 && has(at, len(want), want) ? 0 : 1;
+}
+
+static i64 opens(const char *path) {
+    i64 fd = sys3(SYS_open, path, 0, 0);
+    if (fd >= 0) {
+        sys1(SYS_close, fd);
+        return 0;
+    }
+    return fd;
+}
+
+/* In a child whose working directory is /tmp: which answers under a chroot
+   differ from Linux's, a bit each. */
+static int chroot_answers(void) {
+    sys1(SYS_chdir, "/tmp");
+    i64 want[] = {-ENOTDIR, -ENOENT, 0, 0, 0, 0, 0, 0, 0, -ENOENT, 0, 0, -EPERM};
+    i64 got[] = {
+        sys1(SYS_chroot_, JAIL "/in/f"),
+        sys1(SYS_chroot_, JAIL "/none"),
+        sys1(SYS_chroot_, "c6-jail"),
+        cwd_is_not("(unreachable)/tmp"),
+        opens("c6-jail/in/f"),
+        opens("/in/f"),
+        opens("/abs"),
+        sys1(SYS_chdir, "/in"),
+        cwd_is_not("/in"),
+        opens("/tmp"),
+        opens("../../../in/f"),
+        sys1(SYS_setuid, 65534),
+        sys1(SYS_chroot_, "/in"),
+    };
+    int wrong = 0;
+    for (u64 i = 0; i < sizeof want / sizeof want[0]; i++) {
+        wrong |= (got[i] != want[i]) << i;
+    }
+    if (wrong != 0) {
+        out_num(wrong);
+        out(" chroot answers\n");
+    }
+    return wrong != 0;
+}
+
+/* chroot moves `/`, for absolute paths, absolute links and `..`, and leaves
+   the working directory outside. */
+static void test_chroot(void) {
+    sys2(SYS_mkdir, JAIL, 0755);
+    sys2(SYS_mkdir, JAIL "/in", 0755);
+    sys1(SYS_close, sys3(SYS_open, JAIL "/in/f", 0101, 0644));
+    sys2(SYS_symlink, "/in/f", JAIL "/abs");
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, chroot_answers());
+    }
+    int status = status_of(child);
+    check("chroot moves the root and leaves the working directory", status == 0, status);
+    check("and only the task's own", opens(JAIL "/in/f") == 0, 0);
+    sys1(SYS_unlink, JAIL "/abs");
+    sys1(SYS_unlink, JAIL "/in/f");
+    sys1(SYS_rmdir, JAIL "/in");
+    sys1(SYS_rmdir, JAIL);
+}
+
 /* The rows only root can run: they make files for nobody, chown, or
    compare root's answers with nobody's. */
 struct root_row {
@@ -7365,6 +7599,7 @@ static const struct root_row root_rows[] = {
     {"taken-names", test_taken_names},
     {"lease-owner", test_lease_owner},
     {"fchmod-group", test_fchmod_group},
+    {"chroot", test_chroot},
 };
 
 /* Run each of root_rows as root, naming it; otherwise name it skipped,
@@ -9658,7 +9893,11 @@ int main(void) {
     test_slash_paths();
     test_guest_path_cap();
     test_concurrent_long_walks();
-    test_declined_copies();
+    test_declined_splice();
+    test_copy_range();
+    test_data_and_holes("/tmp/c6-holes", "SEEK_DATA and SEEK_HOLE in the RAM tree");
+    test_data_and_holes(FCHMOD_POOL_DIR "-holes", "SEEK_DATA and SEEK_HOLE in the pool");
+    test_link_fd();
     test_control_buffer();
     test_batch_calls();
     test_socket_errnos();
