@@ -1,0 +1,144 @@
+# svc_ask: one request to svcd, from a program that keeps doing other work
+# (src/svc_admin.ritz has the exchange).
+#
+#     var call = AdminCall.new(request)
+#     match call.poll()                   # each turn, until it is not Waiting
+#
+# An AdminCall never blocks. It connects when svcd is there to take it,
+# sends its request and gathers the answer; dropped, it hangs up. ask_svcd is
+# the same exchange for a program with nothing else to do.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { Message, recv, send }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration, sleep_ms }
+import svc_admin { ADMIN_SERVICE, MSG_BODY, MSG_REQUEST, MSG_VERDICT }
+import svc_rehearse { Outcome, outcome_of }
+
+# The longest body an answer may have.
+pub const BODY_MAX: i64 = 65536
+const POLL_MS: i64 = 10
+
+# Why a request was not carried out.
+pub enum AskError
+    Refused(String)             # svcd's verdict line: failed or refused
+    NoAnswer(Errno)
+    Garbled                     # what came is no answer, or too long a one
+
+# What has come of a request.
+pub enum AskState
+    Waiting
+    Passed(String)              # the answer's body
+    Over(AskError)
+
+# An answer as it arrives.
+pub struct Answer
+    body: String
+
+impl Answer
+    pub fn new() -> Answer
+        Answer { body: string_new() }
+
+    # Take svcd's next message.
+    pub fn take(self: @&Answer, msg: @Message) -> AskState
+        let text: StrView = match msg.text()
+            Some(t) => t
+            None => return garbled()
+        match msg.msg_type()
+            MSG_BODY =>
+                if self.body.len() + text.len > BODY_MAX
+                    return garbled()
+                self.body.push_str(text)
+                AskState.Waiting
+            MSG_VERDICT => self.verdict(text)
+            _ => garbled()
+
+    fn verdict(self: @Answer, line: StrView) -> AskState
+        match outcome_of(line)
+            Some(outcome) =>
+                match outcome
+                    Passed => AskState.Passed(self.body.clone())
+                    Failed | Refused => AskState.Over(AskError.Refused(string_from(line.trim())))
+            None => garbled()
+
+fn no_answer(why: Errno) -> AskState
+    AskState.Over(AskError.NoAnswer(why))
+
+fn garbled() -> AskState
+    AskState.Over(AskError.Garbled)
+
+pub struct AdminCall
+    request: String
+    channel: Option<CapHandle>  # None until svcd takes the connection
+    answer: Answer
+
+impl AdminCall
+    # Ask `request`, a Request's text, of the svcd of the system's services.
+    pub fn new(request: String) -> AdminCall
+        AdminCall { request: request, channel: None, answer: Answer.new() }
+
+    # Go on as far as svcd lets it. A state other than Waiting is the last.
+    pub fn poll(self: @&AdminCall) -> AskState
+        let channel: CapHandle = match self.channel
+            Some(open) => open
+            None =>
+                match self.connect()
+                    Ok(made) => made
+                    Err(e) =>
+                        return match e
+                            NoDev => AskState.Waiting       # svcd is being replaced
+                            Again => AskState.Waiting       # it has too many callers
+                            _ => no_answer(e)
+        var msg: Message = Message.new(0)
+        loop
+            match recv(@channel, @&msg)
+                Ok(_) => pass
+                Err(e) =>
+                    return match e
+                        Again => AskState.Waiting
+                        _ => no_answer(e)
+            let state: AskState = self.answer.take(@msg)
+            match @state
+                Waiting => pass
+                Passed(_) => return state
+                Over(_) => return state
+
+    fn connect(self: @&AdminCall) -> Result<CapHandle, Errno>
+        var msg: Message = Message.new(MSG_REQUEST)
+        if not msg.set_text(self.request.as_view())
+            return Err(Errno.Inval)
+        let channel: CapHandle = service_connect(ADMIN_SERVICE)?
+        self.channel = Some(channel)
+        match send(@channel, @msg)
+            Ok(_) => Ok(channel)
+            Err(e) =>
+                match e
+                    Pipe => Ok(channel)     # refused already: the verdict is there to read
+                    _ => Err(e)
+
+impl Drop for AdminCall
+    fn drop(self: @&AdminCall)
+        match self.channel
+            Some(channel) =>
+                let _ = channel.close()
+            None => pass
+
+# Ask `request` of svcd and wait `patience` for its answer: the body.
+pub fn ask_svcd(request: StrView, patience: Duration) -> Result<String, AskError>
+    let started: Instant = Instant.now()
+    var call: AdminCall = AdminCall.new(string_from(request))
+    loop
+        let state: AskState = call.poll()
+        match state
+            Passed(body) => return Ok(body)
+            Over(why) => return Err(why)
+            Waiting => pass
+        if started.elapsed().as_millis() >= patience.as_millis()
+            return Err(AskError.NoAnswer(Errno.TimedOut))
+        sleep_ms(POLL_MS)

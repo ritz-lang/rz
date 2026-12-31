@@ -1,0 +1,90 @@
+# sshd_elevation_io.ritz - what one login's elevation (sshd_elevation.ritz)
+# does on Harland: its endpoint is a channel whose other end the login's
+# shell is seeded with, and svcd is asked over svcd.admin, which sshd's
+# manifest gives it the `mint` right on.
+
+import ritzlib.cap { CAP_RIGHT_CONNECT, CAP_RIGHT_SEED, CapHandle, ChannelPair, channel_create }
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.ipc { Message, recv, send }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import lib.elevate { ElevateAnswer, MSG_ELEVATE, put_elevate_answer }
+import lib.exited { has_exited }
+import ssh.elevate_keys { ELEVATE_KEYS }
+import svc.svc_ask { AdminCall, AskError, AskState }
+
+import sshd_elevation { ElevationIo, Incoming }
+
+# What the process that asked may do with its capability: connect, and seed
+# it into the command it runs.
+const GRANTED_RIGHTS: u32 = CAP_RIGHT_CONNECT | CAP_RIGHT_SEED
+
+pub struct SystemElevation
+    endpoint: CapHandle
+    call: Option<AdminCall>
+
+# An elevation endpoint: sshd's end of it, and the end to seed into the
+# login's shell, which the caller revokes with the rest of what it gave.
+pub struct Endpoint
+    ours: SystemElevation
+    shells: CapHandle
+
+pub fn open_endpoint() -> Result<Endpoint, Errno>
+    let pair: ChannelPair = channel_create()?
+    Ok(Endpoint {
+        ours: SystemElevation { endpoint: pair.endpoint_a, call: None }, shells: pair.endpoint_b,
+    })
+
+impl Drop for SystemElevation
+    fn drop(self: @&SystemElevation)
+        let _ = self.endpoint.revoke()
+
+impl ElevationIo for SystemElevation
+    fn next_request(self: @&SystemElevation) -> Option<Incoming>
+        var msg: Message = Message.new(MSG_ELEVATE)
+        match recv(@self.endpoint, @&msg)
+            Ok(got) => Some(Incoming { msg: msg, len: got.len(), pid: got.sender() })
+            Err(_) => None
+
+    fn answer(self: @&SystemElevation, answer: ElevateAnswer) -> Result<(), Errno>
+        var msg: Message = Message.new(0)
+        match put_elevate_answer(@&msg, @answer)
+            Ok(_) => send(@self.endpoint, @msg)
+            Err(_) => Err(Errno.Inval)
+
+    fn ask_svcd(self: @&SystemElevation, request: String)
+        self.call = Some(AdminCall.new(request))
+
+    fn svcd_state(self: @&SystemElevation) -> AskState
+        match @&self.call
+            Some(call) => call.poll()
+            None => AskState.Over(AskError.NoAnswer(Errno.Inval))
+
+    fn allowed_keys(self: @&SystemElevation) -> Result<String, Errno>
+        read_file(ELEVATE_KEYS)
+
+    fn nonce(self: @&SystemElevation) -> Result<[32]u8, Errno>
+        var bytes: [32]u8 = [0; 32]
+        let raw: [u8] = @&bytes
+        random_fill(raw)?
+        Ok(bytes)
+
+    fn grant(self: @&SystemElevation, packed: u64, pid: u32) -> Result<u64, Errno>
+        let held: CapHandle = CapHandle.from_packed(packed).grant(pid, GRANTED_RIGHTS)?
+        Ok(held.packed())
+
+    fn revoke(self: @&SystemElevation, packed: u64)
+        match CapHandle.from_packed(packed).revoke()
+            Ok(_) => pass
+            Err(e) => print("sshd: an elevation could not be taken back: {e.message()}\n")
+
+    fn has_exited(self: @&SystemElevation, pid: u32) -> bool
+        has_exited(pid as i32)
+
+    fn log(self: @&SystemElevation, line: StrView)
+        print("sshd: {line}\n")

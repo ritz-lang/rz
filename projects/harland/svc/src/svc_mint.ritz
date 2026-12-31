@@ -1,0 +1,116 @@
+# svc_mint: what an elevation of a system service gives, and how the
+# authority that approved it asks svcd for it (docs/SUPERVISOR.md 21.4).
+#
+# An authority (prism-session, authd, sshd) asks svcd to `describe` a
+# service, shows its user the rights, and once they approve asks for those
+# same rights to be minted: a capability for svcd.admin with them, on that one
+# service. svcd grants it to the authority, which grants it on and revokes it.
+#
+#     let found = describe_service("sshd", patience)?
+#     ...                                 # the user approves found.rights
+#     let cap = mint_service("sshd", found.rights, patience)?
+#
+# A program that can't wait polls an AdminCall (src/svc_ask.ritz) for
+# describe_request and mint_request instead, and reads the body it is
+# given with described_rights and minted_handle.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration }
+import ritzlib.toml { TomlDocument, TomlValue, toml_parse }
+import svc_admin { ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_VIEW, rights_named, rights_text }
+import svc_ask { AskError, ask_svcd }
+import svc_rehearse { Action, Request, request_new }
+
+# The rights an elevation gives on the service it names.
+pub const ELEVATED_RIGHTS: u32 = ADMIN_VIEW | ADMIN_CONTROL | ADMIN_ENABLE
+
+# What svcd says of a service that may be elevated for.
+pub struct Described
+    rights: u32                 # what a mint for it gives
+
+# Why there is no description or no capability.
+pub enum MintError
+    Refused(String)             # svcd's words: it supervises no such service, say
+    NoAnswer(Errno)             # svcd is not there, or gave none in time
+    BadAnswer                   # it passed the request and gave nothing readable
+
+impl MintError
+    pub fn describe(self: @MintError) -> String
+        match *self
+            Refused(why) => string_from(why.as_view())
+            NoAnswer(e) =>
+                var out: String = string_new()
+                format_into(@&out, "svcd did not answer: {e.message()}")
+                out
+            BadAnswer => string_from("svcd's answer is malformed")
+
+# The request, as svcd reads it, to describe `service`.
+pub fn describe_request(service: StrView) -> String
+    let request: Request = request_new(Action.Describe, Some(service))
+    request.text()
+
+# The request for a capability with `rights` on `service`.
+pub fn mint_request(service: StrView, rights: u32) -> String
+    let request: Request = request_new(Action.Mint(rights), Some(service))
+    request.text()
+
+# What an elevation of `service` would give, waiting `patience` for svcd. It
+# takes the mint right.
+pub fn describe_service(service: StrView, patience: Duration) -> Result<Described, MintError>
+    let request: String = describe_request(service)
+    let body: String = asked(request.as_view(), patience)?
+    match described_rights(body.as_view())
+        Some(rights) => Ok(Described { rights: rights })
+        None => Err(MintError.BadAnswer)
+
+# A capability in the caller's table for svcd.admin with `rights` on
+# `service`: CONNECT, GRANT and SEED. Refused when `rights` are not what a
+# describe says now. It takes the mint right.
+pub fn mint_service(service: StrView, rights: u32,
+                    patience: Duration) -> Result<CapHandle, MintError>
+    let request: String = mint_request(service, rights)
+    let body: String = asked(request.as_view(), patience)?
+    match minted_handle(body.as_view())
+        Some(packed) => Ok(CapHandle.from_packed(packed))
+        None => Err(MintError.BadAnswer)
+
+fn asked(request: StrView, patience: Duration) -> Result<String, MintError>
+    match ask_svcd(request, patience)
+        Ok(body) => Ok(body)
+        Err(e) =>
+            match e
+                Refused(why) => Err(MintError.Refused(why))
+                NoAnswer(errno) => Err(MintError.NoAnswer(errno))
+                Garbled => Err(MintError.BadAnswer)
+
+# The body that answers a describe with `rights`.
+pub fn describe_body(rights: u32) -> String
+    var out: String = string_new()
+    let words: String = rights_text(rights)
+    format_into(@&out, "rights = \"{words.as_view()}\"\n")
+    out
+
+# The rights a describe's body gives; None when it gives none.
+pub fn described_rights(body: StrView) -> Option<u32>
+    let doc: TomlDocument = toml_parse(body).ok()?
+    let words: @TomlValue = doc.get("rights")?
+    rights_named(words.get_string()?)
+
+# The body that answers a mint with the capability `packed` in the asker's
+# table.
+pub fn mint_body(packed: u64) -> String
+    var out: String = string_new()
+    format_into(@&out, "handle = {packed}\n")
+    out
+
+# The packed handle a mint's body gives; None when it gives none.
+pub fn minted_handle(body: StrView) -> Option<u64>
+    let doc: TomlDocument = toml_parse(body).ok()?
+    let handle: @TomlValue = doc.get("handle")?
+    let packed: i64 = handle.get_integer()?
+    if packed < 0 then None else Some(packed as u64)
