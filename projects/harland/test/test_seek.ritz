@@ -6,7 +6,10 @@
 import ritzlib.option
 import ritzlib.result { Result }
 import syscall.errno { Errno }
-import fs.seek { POSITION_MAX, Whence, seek_target }
+import fs.seek {
+    POSITION_MAX, REGION_BLOCK, REGION_SCAN_MAX, Region, Regions, Whence,
+    find_region, region_offset, seek_target
+}
 
 const OFFSET_MAX: i64 = 0x7FFFFFFFFFFFFFFF
 const OFFSET_MIN: i64 = -0x7FFFFFFFFFFFFFFF - 1
@@ -67,6 +70,77 @@ fn test_whence_is_the_abi_number() -> i32
     assert names(0, Whence.Set), "SEEK_SET"
     assert names(1, Whence.Cur), "SEEK_CUR"
     assert names(2, Whence.End), "SEEK_END"
-    assert Whence.from(3).is_none(), "SEEK_DATA is not served"
+    assert names(3, Whence.Data), "SEEK_DATA"
+    assert names(4, Whence.Hole), "SEEK_HOLE"
+    assert Whence.from(5).is_none(), "one past the last"
     assert Whence.from(-1).is_none(), "nor a negative one"
+    0
+
+# A file of `blocks` whole blocks, data from block `from` to before `to`.
+struct Striped
+    blocks: u64
+    from: u64
+    to: u64
+    looks: u64                  # blocks looked at
+
+impl Regions for Striped
+    fn block_at(self: @&Striped, start: u64) -> Result<Option<Region>, Errno>
+        self.looks += 1
+        let index: u64 = start / REGION_BLOCK
+        if index >= self.blocks
+            return Ok(None)
+        Ok(Some(if self.from <= index < self.to then Region.Data else Region.Hole))
+
+fn striped(blocks: u64, from: u64, to: u64) -> Striped
+    Striped { blocks: blocks, from: from, to: to, looks: 0 }
+
+fn finds(file: @&Striped, at: u64, want: Region, place: u64) -> bool
+    match find_region(file, file.blocks * REGION_BLOCK, at, want)
+        Ok(found) => found == place
+        Err(_) => false
+
+fn finds_none(file: @&Striped, at: u64, want: Region) -> bool
+    match find_region(file, file.blocks * REGION_BLOCK, at, want)
+        Ok(_) => false
+        Err(e) => e == Errno.NxIo
+
+[[test]]
+fn test_find_region_stops_at_the_first_block_of_its_kind() -> i32
+    var file: Striped = striped(6, 2, 4)
+    assert finds(@&file, 0, Region.Hole, 0), "in a hole already"
+    assert finds(@&file, 5, Region.Data, REGION_BLOCK * 2), "past the hole, at its block"
+    assert finds(@&file, REGION_BLOCK * 2 + 7, Region.Data, REGION_BLOCK * 2 + 7), "in data already"
+    assert finds(@&file, REGION_BLOCK * 2 + 7, Region.Hole, REGION_BLOCK * 4), "past the data"
+    0
+
+[[test]]
+fn test_find_region_ends_with_the_file() -> i32
+    var tail: Striped = striped(4, 1, 4)
+    let size: u64 = REGION_BLOCK * 4
+    assert finds(@&tail, REGION_BLOCK, Region.Hole, size), "data to the end: the end is the hole"
+    assert finds_none(@&tail, size, Region.Hole), "nothing at the end"
+    assert finds_none(@&tail, size + 9, Region.Data), "nor past it"
+    var holed: Striped = striped(4, 0, 1)
+    assert finds_none(@&holed, REGION_BLOCK, Region.Data), "only a hole is left"
+    0
+
+[[test]]
+fn test_find_region_looks_no_further_than_its_limit() -> i32
+    let most: u64 = REGION_SCAN_MAX / REGION_BLOCK
+    var empty: Striped = striped(most * 4, 0, 0)
+    assert finds(@&empty, 0, Region.Data, REGION_SCAN_MAX), "a long hole's rest is called data"
+    assert empty.looks == most, "after the limit's blocks"
+    var full: Striped = striped(most * 4, 0, most * 4)
+    assert finds(@&full, 0, Region.Hole, full.blocks * REGION_BLOCK), "long data runs to the end"
+    assert full.looks == most, "after the limit's blocks"
+    0
+
+[[test]]
+fn test_region_offset_before_the_start_is_nxio() -> i32
+    match region_offset(-1)
+        Ok(_) => assert false, "an offset before the start"
+        Err(e) => assert e == Errno.NxIo, "ENXIO, as on Linux, not EINVAL"
+    match region_offset(7)
+        Ok(at) => assert at == 7, "the offset itself"
+        Err(_) => assert false, "an offset in range"
     0

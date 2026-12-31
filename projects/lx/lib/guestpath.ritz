@@ -357,7 +357,8 @@ pub fn walk_path<R: LinkReader, S: DirSearch>(
         return Err(PathError.TooLong)
     let room: [u8] = @walk.room
     var rest: Rest = Rest.holding(room[(LINUX_PATH_MAX - PATH_BUF_CAP)..LINUX_PATH_MAX], path)?
-    walk_rest(links, search, @&rest, @&walk.at, last)
+    walk.at.to_root()
+    walk_rest(links, search, "/", @&rest, @&walk.at, last)
 
 # walk_path of `path` against the absolute `base`, for a path of up to
 # LINUX_PATH_MAX bytes. Nothing is folded first: `..` goes to the parent of
@@ -372,7 +373,34 @@ pub fn walk_long_path<R: LinkReader, S: DirSearch>(
         if not base.starts_with("/")
             return Err(PathError.NoCwd)
         rest.prepend(base)?
-    walk_rest(links, search, @&rest, @&walk.at, last)
+    walk.at.to_root()
+    walk_rest(links, search, "/", @&rest, @&walk.at, last)
+
+# walk_long_path for a task whose root is the directory at the absolute guest
+# path `root` (chroot): an absolute path, and an absolute link's target,
+# start there, and `..` in it stays in it. `base`, where a relative path
+# starts, holds no link; one outside the root is walked from as it is.
+pub fn walk_under_root<R: LinkReader, S: DirSearch>(
+    walk: @&PathWalk, links: @&R, search: @&S, root: StrView, base: StrView, path: StrView,
+    last: FinalLink
+) -> Result<Walk, PathError>
+    var rest: Rest = Rest.holding(@walk.room, path)?
+    let start: StrView = if path.starts_with("/") then root else base
+    if not start.starts_with("/")
+        return Err(PathError.NoCwd)
+    walk.at.set(start)?
+    walk_rest(links, search, root, @&rest, @&walk.at, last)
+
+# Where a task whose root is `root` sees the absolute path `path`: below its
+# root, or marked as getcwd(2) marks a directory outside it.
+pub fn seen_from_root(root: StrView, path: StrView) -> Result<PathBuf, PathError>
+    if path_holds(root, path)
+        var below: PathBuf = PathBuf.empty()
+        below.set_moved("/", root, path)?
+        return Ok(below)
+    var marked: PathBuf = PathBuf.from("(unreachable)")?
+    marked.push_str(path)?
+    Ok(marked)
 
 # The part of a path not walked yet, at the end of a caller's buffer so a
 # link's target goes in front of it without moving it.
@@ -421,17 +449,17 @@ impl Rest
         self.room[self.start..(self.start + text.len)].copy_from(span_from_strview(text))
         Ok(())
 
-# The walk of walk_path and walk_long_path from `/`: `at` holds the
-# directories walked, with no link left in them, and `left` what follows.
-# Each name is folded onto `at` in place and taken off again when it is a
-# link, so a walk copies no path.
+# The walk of the functions above from `at`, which holds the directories
+# walked, with no link left in them; `left` is what follows. An absolute
+# target starts at `root`, which `..` does not leave. Each name is folded
+# onto `at` in place and taken off again when it is a link, so a walk copies
+# no path.
 fn walk_rest<R: LinkReader, S: DirSearch>(
-    links: @&R, search: @&S, left: @&Rest, at: @&PathBuf, last: FinalLink
+    links: @&R, search: @&S, root: StrView, left: @&Rest, at: @&PathBuf, last: FinalLink
 ) -> Result<Walk, PathError>
     let keep_last: bool = match last
         Follow => false
         Keep => true
-    at.to_root()
     var hops: i64 = 0
     while not left.is_done()
         if not search.may_search(at.view())
@@ -441,7 +469,8 @@ fn walk_rest<R: LinkReader, S: DirSearch>(
         if name.eq(".")
             continue
         if name.eq("..")
-            at.pop_component()
+            if not at.view().eq(root)
+                at.pop_component()
             continue
         let parent: i64 = at.len
         at.fold(name)?
@@ -456,7 +485,7 @@ fn walk_rest<R: LinkReader, S: DirSearch>(
                 hops += 1
                 left.prepend(target)?
                 if target.starts_with("/")
-                    at.to_root()
+                    at.set(root)?
             None => pass
     Ok(Walk.Reached(at.view()))
 
