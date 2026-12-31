@@ -23,16 +23,18 @@ import ritzlib.result { Result }
 import syscall.errno { Errno }
 import cap.types {
     CapEntry, CapHandle, CAP_RIGHT_CONNECT, CAP_RIGHT_DERIVE, CAP_RIGHT_GRANT,
-    CAP_RIGHT_HANDOVER, CAP_RIGHT_RECV, CAP_RIGHT_SEND, CAP_RIGHT_SERVE, CAP_TYPE_CHANNEL,
+    CAP_RIGHT_HANDOVER, CAP_RIGHT_RECV, CAP_RIGHT_SEED, CAP_RIGHT_SEND, CAP_RIGHT_SERVE,
+    CAP_TYPE_CHANNEL,
     CAP_TYPE_RESOLVER, CAP_TYPE_SERVICE, SERVICE_ANY_NAME, SERVICE_NAMED, cap_handle_is_valid,
     cap_handle_pack,
 }
 import cap.table {
-    CapTable, CAP_TABLE_SIZE, cap_process_has, cap_revoke, cap_table_get, cap_table_insert,
+    CapTable, CAP_TABLE_SIZE, cap_process_has, cap_process_has_on, cap_revoke, cap_table_get, cap_table_insert,
     cap_table_lookup, grantable_rights,
 }
 import ipc.channel {
-    ChannelEndpoint, ChannelPair, channel_close, channel_create, channel_object,
+    ChannelEndpoint, ChannelPair, channel_close, channel_create, channel_from_object,
+    channel_object, channel_open_peer,
 }
 import proc.waitset { INBOX_CAP, waitset_inbox_len, waitset_inbox_post_grant }
 import driver_abi.wait { ATTACH_SERVICE_SHIFT, EVENT_ATTACH }
@@ -310,3 +312,40 @@ pub fn service_narrow(
     if not cap_handle_is_valid(narrowed)
         return Err(ServiceError.NoRoom)
     Ok(narrowed)
+
+# What a server may give a client of its own name: connecting, and passing
+# that on.
+const ADMISSION_RIGHTS: u32 = CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT | CAP_RIGHT_SEED
+
+# Process `server` may grant its handle `handle` to process `target` with
+# `rights` though it has no authority over the target's job: `handle` is for
+# a name `server` is the active server of, `rights` are ADMISSION_RIGHTS or
+# fewer, and `target` holds the other end of a channel `server` has. So a
+# server can answer a client with a narrower or wider way back to itself, and
+# can give nobody a capability for anything else.
+pub fn service_admits(server: u32, handle: CapHandle, target: u32, rights: u32) -> bool
+    let entry: *CapEntry = cap_table_lookup(cap_table_get(server), handle)
+    if entry == null or entry.cap_type != CAP_TYPE_SERVICE or (rights & ~ADMISSION_RIGHTS) != 0
+        return false
+    if (entry.object_id & SERVICE_NAMED) == 0
+        return false
+    let service: u32 = object_service(entry.object_id)
+    if service == 0 or service as i64 > services_count
+        return false
+    active_of(service).unwrap_or(0) == server and shares_a_channel(server, target)
+
+# Whether `target` holds the other end of an open channel of `pid`'s.
+fn shares_a_channel(pid: u32, target: u32) -> bool
+    let table: *CapTable = cap_table_get(pid)
+    if table == null
+        return false
+    for i in 0..CAP_TABLE_SIZE as i64
+        let entry: @CapEntry = @table.entries[i]
+        if entry.cap_type != CAP_TYPE_CHANNEL
+            continue
+        match channel_open_peer(channel_from_object(entry.object_id))
+            Some(peer) =>
+                if cap_process_has_on(target, CAP_TYPE_CHANNEL, peer, CAP_RIGHT_RECV)
+                    return true
+            None => pass
+    false
