@@ -37,6 +37,9 @@
 # opens it write-only and Writes 16 bytes again; exit closes both. Exits 0
 # when every call succeeded, every read of /dev/null returned 0 and both
 # writes returned 16: a null fd drops a write whatever its open flags.
+# Between the two it opens the shipped file /etc/smp-fs, seeks to its end and
+# back to its start, reads its flags with fcntl, Reads it, Closes it, and
+# asks for its working directory; each must succeed.
 #
 # MODE_POOL_READ: Lstats /home/smp-fs and then /home/smp-no, which is not
 # there, four times each, opens the first, and Reads four bytes of it and
@@ -62,6 +65,9 @@
 .equ SYS_CLOSE,           0x104
 .equ SYS_EXIT,            0x201
 .equ SYS_FSTAT,           0x106
+.equ SYS_LSEEK,           0x107
+.equ SYS_GETCWD,          0x117
+.equ SYS_FCNTL,           0x121
 .equ SYS_LSTAT,           0x11B
 .equ SYS_CLOCK_GETTIME,   0x502
 .equ SYS_FB_EPOCH,        0x703
@@ -97,9 +103,13 @@
 .equ MODE_POOL_WRITE,     9
 .equ MODE_DISPLAY,        10
 .equ FS_N,                4
+.equ FS_PATH_LEN,         11
 .equ NULL_PATH_LEN,       9
 .equ NULL_WRITE,          16
 .equ O_WRONLY,            1
+.equ SEEK_SET,            0
+.equ SEEK_END,            2
+.equ F_GETFL,             3
 .equ POOL_PATH_LEN,       12
 .equ POOL_READ,           4
 .equ POOL_APPEND,         9
@@ -434,6 +444,60 @@ smp_user_stub_start:
     syscall
     testq %rax, %rax
     jnz .Lsmp_fs_bad
+    call .Lsmp_image_path
+    .ascii "/etc/smp-fs"
+.Lsmp_image_path:
+    popq %rdi
+    movl $SYS_OPEN, %eax
+    movl $FS_PATH_LEN, %esi
+    xorl %edx, %edx
+    xorl %r10d, %r10d
+    syscall
+    testq %rax, %rax
+    js .Lsmp_fs_bad
+    movq %rax, %r12
+    movl $SYS_LSEEK, %eax
+    movl %r12d, %edi
+    xorl %esi, %esi
+    movl $SEEK_END, %edx
+    syscall
+    testq %rax, %rax
+    jle .Lsmp_fs_bad
+    movl $SYS_LSEEK, %eax
+    movl %r12d, %edi
+    xorl %esi, %esi
+    movl $SEEK_SET, %edx
+    syscall
+    testq %rax, %rax
+    jnz .Lsmp_fs_bad
+    movl $SYS_FCNTL, %eax
+    movl %r12d, %edi
+    movl $F_GETFL, %esi
+    syscall
+    testq %rax, %rax
+    jnz .Lsmp_fs_bad
+    subq $16, %rsp
+    movl $SYS_READ, %eax
+    movl %r12d, %edi
+    movq %rsp, %rsi
+    movl $16, %edx
+    syscall
+    addq $16, %rsp
+    testq %rax, %rax
+    jle .Lsmp_fs_bad
+    movl $SYS_CLOSE, %eax
+    movl %r12d, %edi
+    syscall
+    testq %rax, %rax
+    jnz .Lsmp_fs_bad
+    subq $16, %rsp
+    movl $SYS_GETCWD, %eax
+    movq %rsp, %rdi
+    movl $16, %esi
+    syscall
+    addq $16, %rsp
+    testq %rax, %rax
+    jle .Lsmp_fs_bad
     call .Lsmp_null_path
     .ascii "/dev/null"
     .byte 0

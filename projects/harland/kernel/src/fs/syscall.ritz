@@ -12,7 +12,7 @@ import klog { klog }
 import serial { StrView }
 import fs.vfs {
     O_RDONLY, O_WRONLY, O_RDWR, O_CREAT, O_EXCL, O_TRUNC, O_APPEND, O_SYNC, O_DIRECTORY,
-    O_NONBLOCK, O_CLOEXEC
+    O_NOFOLLOW, O_NONBLOCK, O_CLOEXEC
 }
 import fs.fd { FdKind, FdMemory, FdTable, fd_table_new }
 import proc.fwd_kinds { FdClass, OpenBranch, fwd_open_branch_current }
@@ -26,7 +26,7 @@ import tty.pty {
 import tty.ldisc { TTY_FG_NONE, TTY_FG_CHILDREN, TTY_FG_PID }
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.kfs { KFS_OK, kfs_get, kfs_is_persist, kfs_is_durable, kfs_is_read_only, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_chmod_dir, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_ram_check, kfs_pool_stat }
+import fs.kfs { KFS_OK, kfs_aps_in, kfs_aps_out, kfs_get, kfs_is_persist, kfs_is_durable, kfs_is_read_only, kfs_check, kfs_persist_write, kfs_persist_create, kfs_persist_mkdir, kfs_persist_mkdir_mode, kfs_unlink, kfs_rmdir, kfs_rename, kfs_commit_durable, kfs_save, kfs_save_later, kfs_clock, kfs_link, kfs_set_modified, kfs_chmod, kfs_chmod_dir, kfs_resolve, kfs_symlink, SyncMark, kfs_sync_mark, kfs_fsync, kfs_ram_check, kfs_pool_stat }
 import fs.parked { ParkedHolds, ParkedPool }
 import fs.pool_list { PoolFill, pool_dirent_fill }
 import fs.pool_fd {
@@ -53,7 +53,7 @@ import fs.stat { PASSAGE_PERM, Stat, stat_of_entry, stat_of_pool_entry, stat_con
 import fs.stat { stat_pipe, stat_pty }
 import fs.dirent { dirent_fill, DirentFill }
 import fs.passage_tree { tree_passage_fill }
-import fs.route { route_is_sys, route_is_null }
+import fs.route { route_is_image, route_is_sys, route_is_null }
 import fs.sysdata { SYS_DIR_PERM }
 import fs.sysdata { sys_is_dir, sys_snapshot, sys_stat_of, sys_dirent_fill, SysSnapshot }
 import goliath.namespace {
@@ -850,6 +850,77 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
         (*f).path_len = path.len as u64
 
     fd as i64
+
+# Whether an open with `flags` only reads what is there, so an AP may try it
+# (fs_image_file). A directory, and a link refused at the last name, are the
+# BSP's.
+pub fn fs_open_only_reads(flags: i32) -> bool
+    not open_writes(flags) and (flags & (O_CREAT | O_DIRECTORY | O_NOFOLLOW)) == 0
+
+# A file of the shipped image: its bytes, which stay where they are for as
+# long as the kernel runs, and its entry.
+pub struct ImageFile
+    bytes: Span<u8>
+    meta: NsStat
+
+# The shipped image's file at `path` (absolute, its links followed), or None
+# for what only the BSP opens: any other path, a directory, a missing name.
+# An AP calls it inside the publication gate. It allocates nothing.
+pub fn fs_image_file(path: StrView) -> Option<ImageFile>
+    if not route_is_image(path) or kfs_is_durable(path)
+        return None
+    let ns: *Namespace = kfs_get()
+    if ns == null
+        return None
+    let meta: NsStat = match namespace_stat(ns, path)
+        Ok(st) => st
+        Err(_) => return None
+    if meta.is_dir or meta.is_link
+        return None
+    var blob_id: BlobId = namespace_resolve(ns, path)
+    if blob_id_is_zero(@blob_id)
+        return None
+    let store: *MemoryBlobStore = namespace_store(ns)
+    let bytes: Span<u8> = span_from_ptr<u8>(
+        memory_store_get(store, @blob_id), memory_store_get_size(store, @blob_id) as i64
+    )
+    Some(ImageFile { bytes: bytes, meta: meta })
+
+# open(2) of `file` with `flags` that fs_open_only_reads: an fd of the
+# current process, or None when its table must grow, which the BSP does. An
+# AP calls it inside the publication gate: the BSP walks every process's
+# table with the APs kept out (fs_identify_open), so it meets no row half
+# made. The fd holds no blob: nothing changes the image once a process runs,
+# so the image's own reference keeps the bytes, and a close has no hold to
+# give back.
+pub fn fs_open_image(file: ImageFile, flags: i32) -> Option<i32>
+    let p: *FsProc = fs_current_proc()
+    if p == null or not p.fds.has_room()
+        return None
+    let fd: i32 = match fs_new_file(p)
+        Ok(n) => n
+        Err(_) => return None
+    let f: *FsFile = fs_file(p, fd)
+    f.ns = kfs_get()
+    f.blob_id = blob_id_zero()
+    f.data_ptr = file.bytes.ptr
+    f.size = file.bytes.len as u64
+    f.position = 0
+    f.flags = flags
+    f.wbuf = null
+    f.wbuf_pos = 0
+    f.wbuf_size = 0
+    f.wbuf_cap = 0
+    f.path = null
+    f.path_len = 0
+    f.meta = file.meta
+    f.create = WriteMode.Keep
+    f.dir = false
+    f.sys = false
+    f.entries = DirSource.Held
+    f.sync_mark = kfs_sync_mark()
+    f.pool = PoolFd.NotPool
+    Some(fd)
 
 # open(2) of a path in the pool (fs/pool_fd.ritz): an fd on a handle of the
 # file or directory, nothing of it in RAM. The fd keeps its own copy of
@@ -2414,7 +2485,9 @@ pub fn sys_link(from: StrView, to: StrView) -> Result<(), Errno>
         return Err(Errno.Inval)
     let file: u64 = kfs_link(from, to)?
     if not kfs_is_durable(from)
+        kfs_aps_out()
         fs_identify_open(kfs_get(), from, file)
+        kfs_aps_in()
         open_files().link(from, file)
     if kfs_is_durable(to)
         kfs_save_later()
@@ -2423,6 +2496,9 @@ pub fn sys_link(from: StrView, to: StrView) -> Result<(), Errno>
 # Give every writable fd, in any process, open on `path` in `ns` before its
 # file had an identity the identity `file` a link just gave it, so its
 # commits reach the file's names rather than `path` alone (fs_commit_target).
+# The APs are out of the publication gate, so no table changes under it. A
+# file with a call under way is a pool's, never one of `ns`: it is passed
+# over, not waited for.
 fn fs_identify_open(ns: *Namespace, path: StrView, file: u64)
     for slot in 0..FS_MAX_PROCS
         let p: *FsProc = fs_procs[slot]
@@ -2433,8 +2509,8 @@ fn fs_identify_open(ns: *Namespace, path: StrView, file: u64)
         for fd in 0..p.fds.cap()
             if not fs_first_holder(p, fd)
                 continue
-            let f: *FsFile = fs_file(p, fd)
-            if f == 0 as *FsFile or f.dir or f.sys or f.path == 0 as *u8
+            let f: *FsFile = fs_file_row(p, fd)
+            if f == null or f.op.is_some() or f.dir or f.sys or f.path == null
                 continue
             let name: StrView = StrView { ptr: f.path, len: f.path_len as i64 }
             if f.ns == ns and f.meta.file == 0 and name.eq(path)
@@ -2588,6 +2664,26 @@ pub fn fs_read_is_local(fd: i32) -> bool
         NotPool => true
         File(o) => o.is_local()
         Dir(_) => true
+
+# Whether an lseek of `fd` by `whence` touches only this process's FsFile,
+# so an AP may serve it. SEEK_END asks the file its size, as fstat does; an
+# fd that is no file has no position, and the handler says so.
+pub fn fs_seek_is_local(fd: i32, whence: i32) -> bool
+    if whence == Whence.End as i32 and is_fs_fd(fd)
+        return fs_read_is_local(fd)
+    fs_file_is_own(fd)
+
+# Whether fcntl of `fd` touches only this process's rows. A pipe end's flags
+# are the pipe's, and the pipe is the BSP's.
+pub fn fs_flags_are_local(fd: i32) -> bool
+    not is_pipe_fd(fd) and fs_file_is_own(fd)
+
+# Whether no other process and no call under way uses the file `fd` is open
+# on: true too when `fd` is no file.
+fn fs_file_is_own(fd: i32) -> bool
+    let p: *FsProc = fs_current_proc()
+    let f: *FsFile = fs_file_row(p, fd)
+    f == null or (f.op.is_none() and not fs_file_is_shared(p, fd))
 
 # The kind of fd `fd` is in the current process, for the forwarded-call
 # counts (proc/fwd_kinds.ritz): what its table says, and for a file, its

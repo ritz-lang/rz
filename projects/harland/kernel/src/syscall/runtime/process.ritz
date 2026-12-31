@@ -33,16 +33,22 @@ import syscall.runtime.filefault { file_fault_forget, filefault_init }
 import mm.object { object_reclaim_unmapped }
 import mm.pager { pager_gone }
 import mm.uptr { uptr_check_read }
-import fs.kfs { ExecImage, kfs_exec_image, kfs_flush_pending, kfs_save_later, kfs_shutdown }
+import fs.kfs {
+    ExecImage, kfs_exec_image, kfs_flush_pending, kfs_publish_enter, kfs_publish_leave,
+    kfs_save_later, kfs_shutdown
+}
 import fs.vfs { O_CREAT }
 import goliath.path { GOLIATH_PATH_MAX }
-import syscall.runtime.upath { UserPath, resolve_path, user_cstr_raw, user_path_in }
+import syscall.runtime.upath {
+    UserPath, resolve_path, user_cstr_raw, user_path_following, user_path_in
+}
 import fs.links { Follow }
 import ritzlib.span { Span, span_from_ptr }
 import fs.syscall {
     SpawnStdio, SpawnCaps, SpawnIo, SPAWN_CAP_MAX,
     spawn_stdio_inherit,
     spawn_caps_empty,
+    ImageFile, fs_image_file, fs_open_image, fs_settle_parked,
     sys_open, fs_process_end, fs_process_ptys, fs_process_start, fs_process_select,
     fs_process_give_stdio,
 }
@@ -55,7 +61,9 @@ import power.reboot { machine_reboot }
 import loader.image { ElfStatus }
 import loader.elf { USER_IMAGE_BASE, ElfLoadResult, elf_load }
 import loader.shared { program_close, program_map, program_open, program_reclaim }
+import arch.x86_64.percpu { cpu_index }
 import syscall.errno { Errno, errno_result }
+import syscall.numbers { Syscall }
 import syscall.runtime.memory { USER_STACK_END, alloc_user_stack, user_stack_reserve }
 import syscall.runtime.net { net_service_exited }
 import syscall.runtime.trace { trace_process_exited }
@@ -65,6 +73,8 @@ import syscall.runtime.argv {
     ArgsLayout, CMDLINE_BYTES, CaptureError, SpawnArgs, UserStrings, argv_capture, args_footprint,
     args_layout, cmdline_pack, env_capture
 }
+import proc.forwards { forwards_caller, forwards_note_late }
+import proc.fwd_kinds { fwd_kinds_note_open }
 import proc.job { GroupEnd, GroupOwner }
 import proc.table {
     Proc, BLOCK_CHILD, WAIT_ANY_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset,
@@ -91,7 +101,10 @@ import proc.spawn_flags {
 import boot_options { PLACE_AP_WORD, boot_cmdline, cmdline_has_kernel_word }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started, cpu_map_isolated }
 import ritzlib.result { Result }
-import proc.sched { sched_start, sched_yield, sched_block, sched_exit, sched_prepare_user, sched_user_entry, sched_report, sched_forward }
+import proc.sched {
+    sched_start, sched_yield, sched_block, sched_exit, sched_prepare_user, sched_user_entry,
+    sched_report, sched_forward, sched_return_home
+}
 import arch.x86_64.simd { simd_reset_slot }
 import arch.x86_64.exceptions { exception_panic_test }
 import boot_options { boot_panic_on_request }
@@ -107,7 +120,7 @@ import cap.types {
 }
 import syscall.runtime.driver { device_owner_exited, drv_dma_process_end, driver_quiesce }
 import cap.device { cap_device_covers }
-import cap.namespace { cap_ns_allows }
+import cap.namespace { cap_ns_allows, cap_ns_view }
 import tty.console { tty_console_exit }
 import vm.svm { vm_process_end }
 import drivers.display.mod { display_process_end }
@@ -1004,13 +1017,56 @@ pub fn sys_open_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if (flags & O_CREAT) != 0 and not cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_CREATE)
         klog("[syscall] open(O_CREAT) denied (no create right)\n")
         return Errno.Perm as i64
-    # The path, resolved against this process's cwd. sys_open follows its
-    # last link in the same buffer and uses it before returning, and a /sys
-    # directory fd copies the bytes it keeps.
-    let path_arg: UserPath = match user_path_in(rdi, rsi, Follow.Parents)
+    if cpu_index() == PROC_BSP_CPU
+        return open_path(rdi, rsi, flags, r10 as u32)
+    match open_image_here(pid, rdi, rsi, flags)
+        Some(fd) => fd
+        None => open_forward(rdi, rsi, flags, r10 as u32)
+
+# An open on the BSP: the path, resolved against this process's cwd.
+# sys_open follows its last link in the same buffer and uses it before
+# returning, and a /sys directory fd copies the bytes it keeps.
+fn open_path(ptr: u64, len: u64, flags: i32, mode: u32) -> i64
+    let path_arg: UserPath = match user_path_in(ptr, len, Follow.Parents)
         Ok(p) => p
         Err(e) => return e as i64
-    return sys_open(path_arg.view(), path_arg.room(), flags, r10 as u32)
+    return sys_open(path_arg.view(), path_arg.room(), flags, mode)
+
+# An open on an AP, for flags that only read: the new fd when the path is a
+# file of the shipped image, None when the BSP must make the open, which
+# then also reports any error of the path. The gate covers the walk and the
+# new fd's row, both of which the BSP reads or changes with the gate closed.
+fn open_image_here(pid: u32, ptr: u64, len: u64, flags: i32) -> Option<i64>
+    if not kfs_publish_enter()
+        return None
+    let opened: Option<i32> = match image_file_of(pid, ptr, len)
+        Some(file) => fs_open_image(file, flags)
+        None => None
+    kfs_publish_leave()
+    Some(opened? as i64)
+
+# The shipped file the caller's path names and its namespace lets it read.
+fn image_file_of(pid: u32, ptr: u64, len: u64) -> Option<ImageFile>
+    var path_buf: [GOLIATH_PATH_MAX]u8
+    let path: StrView = match user_path_following(ptr, len, Follow.Last, @path_buf)
+        Ok(p) => p
+        Err(_) => return None
+    match cap_ns_view(pid, path, CAP_RIGHT_READ)
+        Reached => fs_image_file(path)
+        Passage => None
+        Outside => None
+
+# Move this AP's open to the BSP and make it there, with the process's
+# parked closes settled first, as for a call entry forwards. Entry counted
+# it as local; this notes the forward and the branch it took.
+fn open_forward(ptr: u64, len: u64, flags: i32, mode: u32) -> i64
+    forwards_note_late(Syscall.Open as u64, cpu_index(), forwards_caller())
+    sched_forward()
+    let _ = fs_settle_parked()
+    let result: i64 = open_path(ptr, len, flags, mode)
+    fwd_kinds_note_open(cpu_index(), proc_current_slot())
+    sched_return_home()
+    result
 
 # spawn(path)
 pub fn sys_spawn_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
