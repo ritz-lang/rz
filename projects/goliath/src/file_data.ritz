@@ -14,11 +14,12 @@
 # copy on write, through a Plan (file_records.ritz): an operation that fails
 # before its items change hands its new blocks back and changes nothing.
 #
-# A record the open group already wrote and that a write changes again in
-# part stays open in memory (open_records.ritz): the first write gave it its
+# A record a write changes in part stays open in memory (open_records.ritz)
+# with the bytes that write stored it from: the first write gave it its
 # Extent item, and the ones after it change its bytes there until one
-# reaches its end or it is written out. `records_write_out` runs before
-# every commit.
+# reaches its end or it is written out, so none opens what the group just
+# sealed. `records_write_out` runs before every commit; a record no write
+# changed since it was stored is dropped then, not written again.
 
 import ritzlib.gvec { Vec, vec_zeroed }
 import ritzlib.option { Option }
@@ -191,9 +192,10 @@ fn plan_cut<D: NodeStore + RootSink + RecordStore, A: Space>(
     rec[keep..r].zero()
     plan_rewrite(plan, g, index, old, rec)
 
-# Plan `bytes` written at `off` over records of `r` bytes. A record the
-# write covers only in part is read first and keeps the rest of its bytes;
-# one it covers whole is not read. An inline file's bytes move to record 0.
+# Plan `bytes` written at `off` over records of `r` bytes, each built in
+# `rec`, which is left holding the last. A record the write covers only in
+# part is read first and keeps the rest of its bytes; one it covers whole is
+# not read. An inline file's bytes move to record 0.
 fn plan_write<D: NodeStore + RootSink + RecordStore, A: Space>(
     plan: @&Plan,
     g: @&Groups<D, A>,
@@ -202,14 +204,13 @@ fn plan_write<D: NodeStore + RootSink + RecordStore, A: Space>(
     r: i64,
     off: i64,
     bytes: [u8],
+    rec: [u8],
 ) -> Result<(), FileError>
     let end: i64 = off + bytes.len
     let first: i64 = off / r
     let last: i64 = (end - 1) / r
     if loaded.inline() and first > 0
         plan_cut(plan, g, ino, loaded, r, 0, r)?
-    let buf: SecretBytes = record_buffer(r)?
-    let rec: [u8] = buf.view()
     for index in first..=last
         let start: i64 = index * r
         let lo: i64 = if off > start then off - start else 0
@@ -301,11 +302,15 @@ pub fn records_write_out<D: NodeStore + RootSink + RecordStore, A: Space>(
             Some(name) => write_out(g, name)?
             None => return Ok(())
 
-# Write the open record `name` out, whichever dataset is selected.
+# Write the open record `name` out, whichever dataset is selected; one
+# its block still holds is only dropped.
 fn write_out<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
     name: RecordName,
 ) -> Result<(), FileError>
+    if g.open_records().is_stored(name)
+        g.open_records().forget(name)
+        return Ok(())
     let selected: u64 = g.dataset()
     select(g, name.dataset)?
     let written: Result<bool, FileError> = file_reseal(g, name.ino, name.index)
@@ -343,12 +348,29 @@ fn open_for_write<D: NodeStore + RootSink + RecordStore, A: Space>(
             Some(last) => write_out(g, last)?
             None => pass
     record_load(g, ino, loaded, index, bytes.view())?
-    # Its items are in nodes this group already dirtied; only a record that
-    # became a hole, whose item goes, can reach another.
-    let res: Reserve = groups_reserve(g)
-    let owed: i64 = res.bound(TreeChanges.of(0, 2), res.record(r)).total()
-    g.open_records().open(name, bytes, owed)
+    g.open_records().open(name, bytes, owed_open(g, r))
     Ok(true)
+
+# The blocks writing out an open record of `r` bytes can take. Its items are
+# in nodes this group already dirtied; only a record that became a hole,
+# whose item goes, can reach another.
+fn owed_open<D: NodeStore + RootSink, A: Space>(g: @Groups<D, A>, r: i64) -> i64
+    let res: Reserve = groups_reserve(g)
+    res.bound(TreeChanges.of(0, 2), res.record(r)).total()
+
+# Hold `rec`, the bytes the plan just applied stored record `name` from,
+# open: the next write inside it in this group changes them in memory and
+# does not open what this one sealed. Not for a record stored as a hole,
+# which has no Extent item, nor when every slot is taken.
+fn keep_open<D: NodeStore + RootSink, A: Space>(
+    g: @&Groups<D, A>,
+    plan: @Plan,
+    name: RecordName,
+    rec: SecretBytes,
+    r: i64,
+)
+    if plan.stores(name.index) and not g.open_records().is_full()
+        g.open_records().open(name, rec, owed_open(g, r))
 
 # Change the open record `name` to hold `bytes` from `within` on, and store
 # its inode as `node`. Nothing changes when the inode does not store.
@@ -361,7 +383,7 @@ fn write_open<D: NodeStore + RootSink, A: Space>(
 ) -> Result<(), FileError>
     let none: Vec<u8> = vec_zeroed<u8>(0)
     store(g, name.ino, node, none[0..0])?
-    match g.open_records().bytes(name)
+    match g.open_records().change(name)
         Some(rec) => rec[within..within + bytes.len].copy_from(bytes)
         None => unreachable("the caller opened it")
     Ok(())
@@ -519,7 +541,8 @@ pub fn write_fits(off: u64, len: i64) -> Result<(), FileError>
 # Write `bytes` at `off`. A gap between the old end and `off` reads as
 # zeros. An inline file that would pass INLINE_MAX bytes takes records of
 # `records` bytes first; a file that has records keeps its size. A write
-# inside one record the open group already wrote changes it in memory only.
+# inside one record the open group already wrote changes it in memory only,
+# and one that stores a record it changes in part keeps that record open.
 # Refuses with TooLarge, changing nothing, past FILE_SIZE_MAX. An empty
 # write changes nothing.
 pub fn file_write<D: NodeStore + RootSink + RecordStore, A: Space>(
@@ -545,18 +568,22 @@ pub fn file_write<D: NodeStore + RootSink + RecordStore, A: Space>(
     let r: i64 = record_size_for(@loaded, records)?
     truncate_busy(g, ino, (end - 1) / r)?
     let first: i64 = start / r
-    let inside: bool = not loaded.inline() and end < (first + 1) * r
-    if inside and open_for_write(g, ino, @loaded, r, first as u64)?
+    let in_part: bool = end < (first + 1) * r
+    if in_part and not loaded.inline() and open_for_write(g, ino, @loaded, r, first as u64)?
         var node: Inode = loaded.node
         touched(@&node, size, node.bytes_used, at)
         return write_open(g, name_of(g, ino, first as u64), start - first * r, bytes, @node)
+    let buf: SecretBytes = record_buffer(r)?
     var plan: Plan = Plan.new()
-    match plan_write(@&plan, g, ino, @loaded, r, start, bytes)
+    match plan_write(@&plan, g, ino, @loaded, r, start, bytes, buf.view())
         Ok(_) => pass
         Err(e) =>
             plan_abandon(@plan, g)
             return Err(e)
-    finish(@plan, g, ino, @loaded, r, size, at)
+    finish(@plan, g, ino, @loaded, r, size, at)?
+    if in_part
+        keep_open(g, @plan, name_of(g, ino, first as u64), buf, r)
+    Ok(())
 
 # Set the file's size to `size`: cut the bytes past it, or add zeros up to
 # it. An inline file that would pass INLINE_MAX bytes takes records of

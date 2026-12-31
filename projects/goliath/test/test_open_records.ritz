@@ -103,6 +103,72 @@ fn test_open_records_a_record_written_in_pieces_is_written_twice_not_once_a_piec
     same(@contents(@&g, INO), @data)
     0
 
+# The first piece's write seals the record from bytes it already has, so the
+# second takes them from memory and does not open what was just sealed.
+[[test]]
+fn test_open_records_a_stored_record_changed_twice_is_read_from_the_device_once() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let whole: Vec<u8> = bytes_of(R, 3)
+    wrote(@&g, INO, 0, whole[0..R])
+    committed(@&g)
+    let piece: Vec<u8> = bytes_of(100, 9)
+    let reads: i64 = g.device().record_reads
+    wrote(@&g, INO, 10, piece[0..100])
+    wrote(@&g, INO, 200, piece[0..100])
+    let read: i64 = g.device().record_reads - reads
+    assert read == 1, "the first piece reads the record; the second does not"
+    var want: Vec<u8> = bytes_of(R, 3)
+    for i in 0..100
+        want.set(10 + i, piece.get(i))
+        want.set(200 + i, piece.get(i))
+    same(@contents(@&g, INO), @want)
+    written_out(@&g)
+    committed(@&g)
+    var after = remounted(@&g)
+    same(@contents(@&after, INO), @want)
+    0
+
+# A record held only because its one piece was stored with it matches its
+# block already: neither the write-out nor the commit writes it again.
+[[test]]
+fn test_open_records_a_record_changed_once_is_not_written_again() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(PIECE, 5)
+    wrote(@&g, INO, 0, data[0..PIECE])
+    let writes: i64 = record_writes(@&g)
+    written_out(@&g)
+    assert record_writes(@&g) == writes, "its block already holds it"
+    created(@&g, INO + 1)
+    wrote(@&g, INO + 1, 0, data[0..PIECE])
+    let again: i64 = record_writes(@&g)
+    committed(@&g)
+    assert record_writes(@&g) == again, "a commit drops it unwritten"
+    assert g.open_records().len() == 0, "and holds no plaintext past its group"
+    var after = remounted(@&g)
+    same(@contents(@&after, INO), @data)
+    same(@contents(@&after, INO + 1), @data)
+    0
+
+# A write in part that leaves a record all zeros stores it as a hole, with
+# no Extent item to write it out under: it is not held.
+[[test]]
+fn test_open_records_a_record_zeroed_in_part_is_not_held() -> i32
+    var g = volume()
+    created(@&g, INO)
+    let data: Vec<u8> = bytes_of(PIECE, 5)
+    wrote(@&g, INO, 0, data[0..PIECE])
+    written_out(@&g)
+    committed(@&g)
+    let zeros: Vec<u8> = vec_zeroed<u8>(PIECE)
+    wrote(@&g, INO, 0, zeros[0..PIECE])
+    assert edge_of(@&g, INO, 0).is_none(), "stored as a hole"
+    assert g.open_records().len() == 0, "and not held"
+    written_out(@&g)
+    committed(@&g)
+    0
+
 [[test]]
 fn test_open_records_a_read_sees_the_open_bytes_and_leaves_the_device_alone() -> i32
     var g = volume()
@@ -161,9 +227,11 @@ fn test_open_records_a_record_of_an_earlier_group_is_written_before_it_opens() -
     committed(@&g)
     let piece: Vec<u8> = bytes_of(100, 9)
     wrote(@&g, INO, 10, piece[0..100])
-    assert g.open_records().len() == 0, "one change in a group is stored as it is made"
+    let name: RecordName = RecordName { dataset: g.dataset(), ino: INO, index: 0 }
+    assert g.open_records().is_stored(name), "one change in a group is stored as it is made"
     wrote(@&g, INO, 200, piece[0..100])
-    assert g.open_records().len() == 1, "the second opens it"
+    assert g.open_records().len() == 1, "the second changes it where it is held"
+    assert not g.open_records().is_stored(name), "and it is to be written out"
     0
 
 [[test]]
@@ -273,11 +341,12 @@ fn test_open_records_hold_the_blocks_they_will_take() -> i32
     var g = volume()
     created(@&g, INO)
     let data: Vec<u8> = bytes_of(PIECE, 5)
-    wrote(@&g, INO, 0, data[0..PIECE])
     let before: i64 = g.headroom()
-    wrote(@&g, INO, PIECE, data[0..PIECE])
+    wrote(@&g, INO, 0, data[0..PIECE])
     let held: i64 = before - g.headroom()
     assert held >= R / BLOCK_SIZE, "a whole record's blocks are promised"
+    wrote(@&g, INO, PIECE, data[0..PIECE])
+    assert before - g.headroom() == held, "once, not once a piece"
     written_out(@&g)
     assert g.headroom() > before - held, "and given back once it is written"
     0
@@ -305,6 +374,7 @@ fn test_open_records_a_stored_record_is_checked_before_it_opens() -> i32
     created(@&g, INO)
     let data: Vec<u8> = bytes_of(PIECE, 5)
     wrote(@&g, INO, 0, data[0..PIECE])
+    written_out(@&g)
     match edge_of(@&g, INO, 0)
         Some(edge) => g.device().dev.damage_byte(edge.hint.at.block as i64 * BLOCK_SIZE + 9, 0xFF)
         None =>
@@ -342,6 +412,14 @@ fn test_open_records_leave_no_plaintext_when_the_groups_are_abandoned_or_wiped()
     with_open_record(@&w)
     w.wipe()
     assert w.open_records().len() == 0, "wiped"
+    var k = volume()
+    with_open_record(@&k)
+    k.wipe_keys()
+    match k.open_records().bytes(RecordName { dataset: k.dataset(), ino: INO, index: 0 })
+        Some(rec) =>
+            assert rec.is_zero(), "its bytes are zeroed with the keys"
+        None =>
+            assert false, "zeroed where it lies, not freed"
     0
 
 # The rest is OpenRecords by itself.
@@ -395,4 +473,22 @@ fn test_open_records_bytes_are_the_record_itself() -> i32
             assert rec[5] == 0, "the change stays"
         None =>
             assert false, "still open"
+    0
+
+[[test]]
+fn test_open_records_an_entry_is_stored_until_changed_and_only_changed_ones_stay() -> i32
+    var open = OpenRecords.new()
+    open.open(named(1, 2, 3), SecretBytes.from_vec(bytes_of(16, 1)), 4)
+    open.open(named(1, 2, 4), SecretBytes.from_vec(bytes_of(16, 1)), 4)
+    assert open.is_stored(named(1, 2, 3)), "opened as its block holds it"
+    assert not open.is_stored(named(9, 2, 3)), "a record not open is not stored"
+    match open.change(named(1, 2, 3))
+        Some(rec) => rec[0] = 0
+        None =>
+            assert false, "open"
+    assert not open.is_stored(named(1, 2, 3)), "changed"
+    assert open.change(named(9, 2, 3)).is_none(), "nothing to change"
+    open.drop_stored()
+    assert open.len() == 1 and open.owed() == 4, "the stored one went"
+    assert is_open(@&open, named(1, 2, 3)), "the changed one stays"
     0

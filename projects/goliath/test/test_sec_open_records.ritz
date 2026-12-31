@@ -1,0 +1,89 @@
+# What a sealed dataset's open file records leave in memory: a record a
+# write changed in part is held as plaintext until its group closes
+# (open_records.ritz), and none of it may outlive the dataset's key.
+
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import goliath.dataset_key { DatasetKey }
+import goliath.volume { VolumeError, FileHandle, volume_open_logged }
+import test.support.full_pool { Pool, Vol }
+import test.support.file_volume { bytes_of }
+import test.support.sim_pool { formatted_set, opened }
+
+const T1: i64 = 1000
+const T2: i64 = 2000
+const PATH: StrView = "/f"
+# Bytes of the file: past INLINE_MAX, so it has a record.
+const FILE_LEN: i64 = 9000
+const PIECE: i64 = 100
+
+fn key_of(seed: u8) -> DatasetKey
+    var raw: [32]u8 = [0; 32]
+    for i in 0..32
+        raw[i] = seed +% (i as u8)
+    match DatasetKey.from_bytes(@raw)
+        Ok(k) => k
+        Err(_) => unreachable("32 bytes are a dataset key")
+
+[[test_helper]]
+fn ok(r: Result<(), VolumeError>)
+    match r
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the operation runs"
+
+# A keyed single-device volume holding PATH, committed, and a handle on it.
+[[test_helper]]
+fn sealed_file(v: @&Vol) -> FileHandle
+    let data: Vec<u8> = bytes_of(FILE_LEN, 4)
+    ok(v.write(PATH, data[0..data.len()], None, false, T1))
+    assert v.commit().is_ok(), "commit"
+    match v.open_file(PATH)
+        Ok(h) => h
+        Err(_) =>
+            assert false, "open"
+            unreachable("the assert stops the test")
+
+[[test_helper]]
+fn keyed_volume() -> Vol
+    var g: Pool = opened(formatted_set(1))
+    let id: [16]u8 = g.device().pool_id()
+    var v: Vol = match volume_open_logged(g, T1, id)
+        Ok(opened_v) => opened_v
+        Err(_) =>
+            assert false, "the volume opens with its log"
+            unreachable("the assert stops the test")
+    ok(v.assign_key(key_of(7), [0x5C; 16]))
+    assert v.commit().is_ok(), "commit"
+    v
+
+# One write of a few bytes inside a record of a sealed file, then the key
+# unloaded with the file still open.
+[[test]]
+fn test_open_records_refuse_to_outlive_the_key_after_one_write() -> i32
+    var v: Vol = keyed_volume()
+    let h: FileHandle = sealed_file(@&v)
+    let piece: Vec<u8> = bytes_of(PIECE, 9)
+    ok(v.write_at(@h, 10, piece[0..PIECE], T2))
+    assert v.groups().open_records().len() == 1, "the record is held"
+    ok(v.close_file(h))
+    ok(v.unload_key())
+    assert v.groups().open_records().len() == 0, "no record's plaintext is held"
+    assert v.plaintext_resident() == 0, "nothing of the dataset is left in memory"
+    0
+
+# Two writes inside one record, so it is held changed, then the key unloaded.
+[[test]]
+fn test_open_records_refuse_to_outlive_the_key_after_two_writes() -> i32
+    var v: Vol = keyed_volume()
+    let h: FileHandle = sealed_file(@&v)
+    let piece: Vec<u8> = bytes_of(PIECE, 9)
+    ok(v.write_at(@h, 10, piece[0..PIECE], T2))
+    ok(v.write_at(@h, 300, piece[0..PIECE], T2))
+    assert v.groups().open_records().len() == 1, "the record is held"
+    ok(v.close_file(h))
+    ok(v.unload_key())
+    assert v.groups().open_records().len() == 0, "no record's plaintext is held"
+    assert v.plaintext_resident() == 0, "nothing of the dataset is left in memory"
+    0
