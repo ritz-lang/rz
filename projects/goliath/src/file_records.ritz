@@ -10,6 +10,7 @@
 # no record a committed tree reaches is overwritten; a plan that is not
 # applied hands its new blocks back.
 
+import ritzlib.endian { endian_read_u64_le }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.int_ops { checked_add, checked_mul }
 import ritzlib.option { Option }
@@ -29,6 +30,7 @@ import goliath.record {
 import goliath.tree { NodeStore, StoreError, PlaceError, Item, gang_header_read, gang_header_write }
 import goliath.gang { GangHeader }
 import goliath.open_records { RecordName }
+import goliath.switch_point { switch_point }
 import goliath.damage { Damage, DamageWhy, damage_note, damage_clear }
 import goliath.txg {
     Groups, Space, RootSink, RecordStore, RecordFault, TxgError, FreeRun, Placed, Sealing,
@@ -402,6 +404,23 @@ struct Written
     edge: Edge
     runs: Vec<FreeRun>
 
+const WORD_BYTES: i64 = 8
+# How much of a record is scanned between switch points. A small write into a
+# new record scans nearly all 128 KiB of it.
+const SCAN_BYTES: i64 = 8192
+
+# The length of `data` without the zeros it ends in, with a switch point after
+# every SCAN_BYTES of them.
+pub fn length_without_zeros(data: [u8]) -> i64
+    var len: i64 = data.len
+    while len >= WORD_BYTES and endian_read_u64_le(data, len - WORD_BYTES) == 0
+        len -= WORD_BYTES
+        if (data.len - len) % SCAN_BYTES == 0
+            switch_point()
+    while len > 0 and data[len - 1] == 0
+        len -= 1
+    len
+
 # Write one record's `data` to newly allocated blocks, a gang when no free
 # run is long enough: the Edge of its bytes with the trailing zeros cut,
 # or None when it is all zeros.
@@ -409,9 +428,8 @@ fn record_write<D: NodeStore + RootSink + RecordStore, A: Space>(
     g: @&Groups<D, A>,
     data: [u8],
 ) -> Result<Option<Written>, FileError>
-    var len: i64 = data.len
-    while len > 0 and data[len - 1] == 0
-        len -= 1
+    switch_point()
+    let len: i64 = length_without_zeros(data)
     if len == 0
         return Ok(None)
     let sealed: bool = g.seals_data()
@@ -420,8 +438,10 @@ fn record_write<D: NodeStore + RootSink + RecordStore, A: Space>(
     let alg: u8 = g.hash_id() as u8
     let size: i64 = blocks as i64 * BLOCK_SIZE
     var buf: Vec<u8> = zeroed_bytes(size)?
+    switch_point()
     if not sealed
         span_from_vec(@buf).copy_from(data[0..len])
+        switch_point()
     var tag: SealTag = SealTag.plain()
     match g.seal_data(data[0..len], buf[0..len])
         Ok(how) =>
@@ -441,6 +461,7 @@ fn record_write<D: NodeStore + RootSink + RecordStore, A: Space>(
         Err(_) =>
             place_release(g.space(), @placed, blocks)
             return Err(FileError.Format(FormatError.BadHashAlg(alg)))
+    switch_point()
     match blocks_write(g.device(), @placed, buf[0..buf.len()])
         Ok(_) => pass
         Err(why) =>

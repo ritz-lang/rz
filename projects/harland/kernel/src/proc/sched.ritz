@@ -19,6 +19,9 @@
 #     wait, the idle hlt) only counts: the kernel is not preemptible, so its
 #     globals need no locks.
 #   * sched_yield: sys_yield.
+#   * sched_switch_point: between two pieces of a long kernel path
+#     (proc/switch_point.ritz), once the path has held the CPU for its share
+#     of the stretch budget.
 #   * sched_block: wait / blocking spawn (BLOCK_CHILD), read(0) (BLOCK_TTY).
 #     With nothing runnable the CPU switches to its idle context.
 #   * sched_exit: an exiting or killed process leaves for good, always onto
@@ -69,7 +72,8 @@ import arch.x86_64.percpu { cpu_index, cpu_stack_top, CPU_IDLE }
 import arch.x86_64.cpu_map { MAX_CPUS, cpu_map_mark_cpu_started, cpu_map_isolated }
 import proc.tick { ap_tick_wanted, shot_next }
 import proc.cputime { cputime_join, cputime_enter_idle, cputime_leave_idle }
-import proc.stretch { stretch_switch }
+import proc.stretch { stretch_point, stretch_point_due, stretch_switch }
+import proc.switch_point { kernel_switch_points_call }
 import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_idle_sleep }
 import sync.mbox {
     MboxMsg, MBOX_FORWARD, MBOX_RETURN, mbox_msg, mbox_post, mbox_has_work, mbox_drain,
@@ -91,7 +95,7 @@ import proc.table {
 }
 import arch.x86_64.simd { simd_reset_slot }
 import proc.idlepoll { IdlePoll, HOST_BUSY_US }
-import arch.x86_64.steal { steal_ns }
+import arch.x86_64.steal { run_stamp_now, steal_ns }
 import proc.runclock { RunStamp }
 import proc.waitset { waitset_tick, waitset_any_armed, waitset_deadlines }
 import mm.shm { shm_detach_expired, shm_detach_wake_due }
@@ -210,7 +214,7 @@ fn sched_switch_to(next: i32)
         proc_run_stop(prev, stamp)
     if next < 0
         proc_set_current(-1)
-        stretch_switch(cpu, now, -1, 0)
+        stretch_switch(cpu, stamp, -1, 0)
         cputime_enter_idle(cpu, now)
         sched_switch(save_at, sched_idle_ksp[cpu])
         return
@@ -219,7 +223,7 @@ fn sched_switch_to(next: i32)
     let p: *Proc = proc_at(next)
     proc_set_current(next)
     proc_run_start(next, stamp)
-    stretch_switch(cpu, now, next, p.pid)
+    stretch_switch(cpu, stamp, next, p.pid)
     if p.pml4 != vmm_get_current_pml4()
         vmm_switch_pml4(p.pml4)
         sched_counts[cpu].cr3_switches = sched_counts[cpu].cr3_switches + 1
@@ -391,7 +395,7 @@ pub fn sched_ap_enter()
     let cpu: i32 = cpu_index()
     let now: u64 = rdtsc()
     sched_make_idle(cpu)
-    stretch_switch(cpu, now, -1, 0)
+    stretch_switch(cpu, RunStamp { tsc: now, steal_ns: steal_ns(cpu) }, -1, 0)
     cputime_enter_idle(cpu, now)
     var left: u64 = 0
     sched_switch(@left, sched_idle_ksp[cpu])
@@ -497,6 +501,7 @@ pub fn sched_start(slot: i32)
     let cpu: i32 = cpu_index()
     if sched_running[cpu]
         return
+    kernel_switch_points_call(Some(sched_switch_point))
     sched_make_idle(cpu)
     sched_use_kstack(slot)
     lapic_timer_start(SCHED_HZ)
@@ -552,6 +557,28 @@ pub fn sched_yield()
     sched_tell_resumed()
     if was
         enable_interrupts()
+
+# A switch point (proc/switch_point.ritz): the caller's long path has
+# finished one piece. Once it has used its share of the stretch budget
+# (stretch_point_due), its stretch ends here, and a process that waits for
+# this CPU runs first. Nothing with interrupts off, where the caller counts
+# on running alone, and with no process to come back to. A path that works in
+# another address space (a spawn loading its child) has it loaded again when
+# it goes on.
+fn sched_switch_point()
+    let cpu: i32 = cpu_index()
+    if not interrupts_enabled() or proc_current_slot() < 0
+        return
+    if not stretch_point_due(cpu, run_stamp_now())
+        return
+    disable_interrupts()
+    stretch_point(cpu, run_stamp_now())
+    if mbox_has_work(cpu) or proc_contended()
+        let space: u64 = vmm_get_current_pml4()
+        sched_yield()
+        if vmm_get_current_pml4() != space
+            vmm_switch_pml4(space)
+    enable_interrupts()
 
 # The caller has marked itself blocked (proc_block): run others until
 # something makes it runnable again. With nothing runnable the CPU sleeps

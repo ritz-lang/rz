@@ -16,9 +16,8 @@
 # into memory; DIR/load.log is written only after the last counter read, so
 # no log write falls in a window. Blank lines and `#` lines are skipped.
 import ritzlib.command { Child, Command }
-import ritzlib.fd { Pipe, TryRead, pipe }
 import ritzlib.fs { DirEntry, DirIter, dir_open, path_join, read_file, write_file_bytes }
-import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_iter }
 import ritzlib.os.pid { process_id }
@@ -32,6 +31,7 @@ import ritzlib.timer { now_nanos }
 import tracetools.counters { CPU_ROOT, SYSCALL_ROOT, call_reads, cpu_reads }
 import tracetools.forwards { CallRead, CpuRead, calls_moved, cpus_moved, forward_report }
 import tracetools.rates { push_tenths }
+import build_output { Captured, CaptureError, Output, spawn_captured }
 
 const RZ: StrView = "/bin/rz"
 const CACHE_DIR: StrView = ".load-cache"
@@ -46,9 +46,6 @@ const NS_PER_MS: i64 = 1000000
 const DRAIN_MS: i64 = 20
 const DRAINS_PER_POLL: i64 = 12
 const POLLS_PER_SAMPLE: i64 = 4
-# Harland's PIPE_CAPACITY: a read this long found the pipe full, its writer
-# held up.
-const PIPE_CHUNK: i64 = 4096
 # How long the pipes may stay open after the last exit (a grandchild holding
 # one), in drains.
 const CLOSE_DRAINS: i64 = 250
@@ -250,64 +247,23 @@ pub fn last_lines(text: [u8], count: i64) -> [u8]
         i -= 1
     text
 
-# One job's stdout and stderr: its pipe, the bytes read from it so far, and
-# how many drains found it full.
-struct Output
-    pipe: Pipe          # the write end is closed once the job has it
-    chunk: Vec<u8>      # one read's buffer
-    bytes: Vec<u8>
-    full: i64
-    open: bool          # false once the pipe is at its end
-
-impl Output
-    # Read what the pipe holds, without blocking, until it is empty.
-    fn drain(self: @&Output)
-        if not self.open
-            return
-        var first: bool = true
-        loop
-            let read: TryRead = match self.pipe.read.try_read(span_from_vec(@self.chunk))
-                Ok(r) => r
-                Err(_) =>
-                    self.open = false
-                    return
-            match read
-                Data(n) =>
-                    if first and n == PIPE_CHUNK
-                        self.full += 1
-                    first = false
-                    let got: [u8] = self.chunk[0..n]
-                    let _kept: bool = self.bytes.push_span(got)
-                Eof =>
-                    self.open = false
-                    return
-                WouldBlock => return
-
 # Start `job` (the `index`th) in its copy with its own cache, its stdout and
 # stderr into a pipe of its own, and add it to `run`.
 fn spawn_job(run: @&Running, job: @Job, index: i64, env: @Vec<StrView>) -> Result<(), LoadError>
-    var out: Pipe = match pipe()
-        Ok(p) => p
-        Err(e) => return Err(LoadError.Pipe(index, e.code()))
     var cmd: Command = Command.new(RZ)
     for i in 0..job.args.len()
         cmd.arg(job.args[i].as_view())
     cmd.current_dir(job.dir.as_view())
     cmd.environment(span_from_vec<StrView>(env))
-    cmd.stdout_to(@out.write)
-    cmd.stderr_to(@out.write)
-    let child: Child = match cmd.spawn()
+    let started: Captured = match spawn_captured(@&cmd)
         Ok(c) => c
-        Err(e) => return Err(LoadError.Spawn(index, e.code()))
-    out.write.close_quiet()
-    match out.read.set_nonblocking(true)
-        Ok(_) => pass
-        Err(e) => return Err(LoadError.Pipe(index, e.code()))
-    run.children.push(child)
+        Err(why) =>
+            match why
+                Pipe(errno) => return Err(LoadError.Pipe(index, errno))
+                Spawn(errno) => return Err(LoadError.Spawn(index, errno))
+    run.children.push(started.child)
     run.exits.push(None)
-    run.outputs.push(Output {
-        pipe: out, chunk: vec_zeroed<u8>(PIPE_CHUNK), bytes: vec_new<u8>(), full: 0, open: true
-    })
+    run.outputs.push(started.output)
     Ok(())
 
 # The jobs started, what each one's exit was once it came, and their output.

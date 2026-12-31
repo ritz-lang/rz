@@ -9,7 +9,8 @@
 #   src read-only     a create and a mkdir under /src/rz are refused EROFS
 #   build             /bin/rz build PACKAGE --bin BIN (and --release when
 #                     asked), with the image's own ritz1 -> rllvm -> rld;
-#                     its progress goes to the console
+#                     its output is kept and printed after the counters,
+#                     so that the console's cost is not in them
 #   placement         while rz runs, the build steps (ritz1, rllvm, rld) in
 #                     /sys/proc, and how many are homed on the BSP: rz
 #                     starts them as batch work (SPAWN_BATCH), so none may
@@ -32,7 +33,7 @@
 # Exit 0 (init's exit powers the machine off) once the ELF is on the disk,
 # or every load job exited 0; "[selfbuild] FAIL <why>" and exit 1 otherwise.
 
-import ritzlib.command { Child, Command, command }
+import ritzlib.command { Command, command }
 import ritzlib.fd { O_WRONLY, O_CREAT, O_TRUNC }
 import ritzlib.fs { DirEntry, DirIter, dir_open, path_join, read_file, sync, write_file_bytes }
 import ritzlib.option { Option }
@@ -49,6 +50,7 @@ import read_only_probe { ProbeError, create_is_refused, mkdir_is_refused }
 import tracetools.counters { CPU_ROOT, SYSCALL_ROOT, call_reads, cpu_reads }
 import tracetools.forwards { CallRead, CpuRead, calls_moved, cpus_moved, forward_report }
 import build_load { run_load }
+import build_output { Captured, CaptureError, spawn_captured }
 
 # The persistent disk, where the host reads the ELF after power-off.
 const VAR: StrView = "/var"
@@ -65,6 +67,9 @@ const RELEASE: StrView = "release"
 const LOAD_MODE: StrView = "load"
 # How often the build steps' CPUs are sampled while rz runs.
 const SAMPLE_MS: i64 = 100
+# How many times rz's output is drained between samples: often enough that a
+# full pipe does not hold rz up for long.
+const DRAINS_PER_SAMPLE: i64 = 5
 # The syscalls the counters report lists, most forwarded first.
 const REPORT_TOP: i64 = 16
 const HEAP_USED: StrView = "/sys/mem/heap_used"
@@ -109,6 +114,7 @@ impl Target
 # Why the binary did not leave the guest.
 enum Failure
     SrcWritable(ProbeError)     # /src takes a change
+    OutputPipe(i32)     # the errno making rz's output pipe failed with
     Spawn(i32)          # the errno /bin/rz did not start with
     Wait(i32)           # the errno waiting for it failed with
     Build(i32)          # rz build's non-zero exit code
@@ -123,6 +129,7 @@ impl Failure
     fn report(self: @Failure, target: @Target)
         match *self
             SrcWritable(why) => print("[selfbuild] FAIL {why.describe().as_view()}\n")
+            OutputPipe(errno) => print("[selfbuild] FAIL rz's output pipe: errno {errno}\n")
             Spawn(errno) => print("[selfbuild] FAIL /bin/rz did not start: errno {errno}\n")
             Wait(errno) => print("[selfbuild] FAIL waiting for rz: errno {errno}\n")
             Build(code) => print("[selfbuild] FAIL rz build exited {code}\n")
@@ -255,33 +262,41 @@ fn print_counter_lines(text: StrView)
         print("{COUNTERS}{rest}\n")
 
 # Run `rz build PACKAGE --bin BIN`, with --release for the release profile,
-# with this process's console, sampling where its build steps run until it
-# exits, and report the counters over its window.
+# keeping its output, and sample where its build steps run until it exits; then
+# report the counters over its window and print the output.
 fn build(target: @Target) -> Result<(), Failure>
     var seen: Placements = Placements { pids: vec_new<i64>(), on_bsp: 0 }
     var window: Window = Window.open()
     let debug: [5]StrView = ["rz", "build", target.package, "--bin", target.bin]
     let release: [6]StrView = ["rz", "build", target.package, "--bin", target.bin, "--release"]
-    let cmd: Command = match target.profile
+    var cmd: Command = match target.profile
         Debug => command("/bin/rz", @debug)
         Release => command("/bin/rz", @release)
-    var child: Child = match cmd.spawn()
+    var rz: Captured = match spawn_captured(@&cmd)
         Ok(c) => c
-        Err(e) => return Err(Failure.Spawn(e.code()))
+        Err(why) =>
+            match why
+                Pipe(errno) => return Err(Failure.OutputPipe(errno))
+                Spawn(errno) => return Err(Failure.Spawn(errno))
     loop
-        let exited: Option<i32> = match child.try_wait()
+        rz.output.drain()
+        let exited: Option<i32> = match rz.child.try_wait()
             Ok(state) => state
             Err(e) => return Err(Failure.Wait(e.code()))
         match exited
             Some(code) =>
                 window.report()
+                rz.output.drain()
+                print("{rz.output.text()}\n")
                 if code != 0
                     return Err(Failure.Build(code))
                 return seen.verdict()
             None => pass
         seen.sample()
         window.sample()
-        sleep_ms(SAMPLE_MS)
+        for _drain in 0..DRAINS_PER_SAMPLE
+            rz.output.drain()
+            sleep_ms(SAMPLE_MS / DRAINS_PER_SAMPLE)
 
 # Write `elf` to /var/BIN and save /var to the disk.
 fn save(target: @Target, elf: [u8]) -> Result<(), Failure>

@@ -77,6 +77,7 @@ import goliath.format { NODE_SIZE }
 import goliath.dataset_item { SYSTEM_DATASET }
 import goliath.dataset_key { DatasetKey }
 import goliath.scrub { ScrubError, ScrubTotals }
+import goliath.switch_point { switch_point }
 import goliath.lost { Lost, LostPart }
 import fs.lost_files { lost_line, lost_part_name }
 import fs.storage_crypt { CryptReport }
@@ -189,33 +190,46 @@ fn checked<T>(r: Result<T, VolumeError>) -> Result<T, Errno>
 #
 # The kernel is not preemptible and only the BSP touches the pool
 # (SMP_USER.md §2), so `held` needs no atomic: between a caller's check and
-# its park nothing else runs. park() sleeps until a release may have
+# its park nothing else runs. park(ticket) sleeps until a release may have
 # happened (the caller re-checks) and returns false when this caller can't
 # sleep at all (boot, an AP): it then gets EAGAIN rather than spin on a
-# holder that can't run. wake() is the release's: it makes parked callers
-# runnable. Whoever holds the gate when a power-off save comes waits for,
+# holder that can't run. wake() is the release's: it makes one parked caller
+# runnable, the lowest ticket first, and returns whether there was one. No
+# other is woken until that one has looked: the holder lets others run at
+# every switch point, and each caller woken while the gate is held only parks
+# again. Whoever holds the gate when a power-off save comes waits for,
 # never beside, the power-off save (Persist.flush_pending).
 
 pub struct SaveGate
     held: bool
     waits: u64                  # times a caller found it held
-    park: fn() -> bool
-    wake: fn()
+    woken: bool                 # a parked caller was woken and has not looked yet
+    park: fn(u64) -> bool
+    wake: fn() -> bool
 
 impl SaveGate
-    fn enter(self: @&SaveGate) -> Result<(), Errno>
+    pub fn new(park: fn(u64) -> bool, wake: fn() -> bool) -> SaveGate
+        SaveGate { held: false, waits: 0, woken: false, park: park, wake: wake }
+
+    # Every caller may wait here for a holder, so it is a switch point too:
+    # one call on a path takes the gate several times.
+    pub fn enter(self: @&SaveGate) -> Result<(), Errno>
+        switch_point()
+        let ticket: u64 = self.waits
         while self.held
             self.waits = self.waits + 1
-            let park: fn() -> bool = self.park
-            if not park()
+            let park: fn(u64) -> bool = self.park
+            if not park(ticket)
                 return Err(Errno.Again)
+            self.woken = false
         self.held = true
         Ok(())
 
-    fn leave(self: @&SaveGate)
+    pub fn leave(self: @&SaveGate)
         self.held = false
-        let wake: fn() = self.wake
-        wake()
+        if not self.woken
+            let wake: fn() -> bool = self.wake
+            self.woken = wake()
 
 # ============================================================================
 # The tree

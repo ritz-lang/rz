@@ -1,0 +1,86 @@
+# A child's stdout and stderr, kept in memory instead of printed. Each line on
+# the serial console costs the kernel about a millisecond of port writes, so a
+# build measured by its longest non-preemptible stretch (docs/SMP_SCALE.md
+# section 4.7) must not print while it runs.
+
+import ritzlib.command { Child, Command }
+import ritzlib.fd { Pipe, TryRead, pipe }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+# Harland's PIPE_CAPACITY: a read this long found the pipe full, its writer
+# held up.
+const PIPE_CHUNK: i64 = 4096
+
+# The child's output: its pipe, the bytes read from it so far, and how many
+# drains found it full.
+pub struct Output
+    pipe: Pipe          # the write end is closed once the child has it
+    chunk: Vec<u8>      # one read's buffer
+    bytes: Vec<u8>
+    full: i64
+    open: bool      # false once the pipe is at its end
+
+impl Output
+    # Read what the pipe holds, without blocking, until it is empty.
+    pub fn drain(self: @&Output)
+        if not self.open
+            return
+        var first: bool = true
+        loop
+            let read: TryRead = match self.pipe.read.try_read(span_from_vec(@self.chunk))
+                Ok(r) => r
+                Err(_) =>
+                    self.open = false
+                    return
+            match read
+                Data(n) =>
+                    if first and n == PIPE_CHUNK
+                        self.full += 1
+                    first = false
+                    let got: [u8] = self.chunk[0..n]
+                    let _kept: bool = self.bytes.push_span(got)
+                Eof =>
+                    self.open = false
+                    return
+                WouldBlock => return
+
+    # What the child has printed so far.
+    pub fn text(self: @Output) -> StrView
+        strview_from_bytes(span_from_vec(@self.bytes))
+
+# A started child and its output so far.
+pub struct Captured
+    child: Child
+    output: Output
+
+# Why no captured child runs, with the errno.
+pub enum CaptureError
+    Pipe(i32)
+    Spawn(i32)
+
+# Start `cmd` with its stdout and stderr in one pipe. The child blocks once
+# the pipe is full: drain it while it runs.
+pub fn spawn_captured(cmd: @&Command) -> Result<Captured, CaptureError>
+    var out: Pipe = match pipe()
+        Ok(p) => p
+        Err(e) => return Err(CaptureError.Pipe(e.code()))
+    # Before the spawn, so that no failure after it leaves a child unwaited.
+    match out.read.set_nonblocking(true)
+        Ok(_) => pass
+        Err(e) => return Err(CaptureError.Pipe(e.code()))
+    cmd.stdout_to(@out.write)
+    cmd.stderr_to(@out.write)
+    let child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(e) => return Err(CaptureError.Spawn(e.code()))
+    out.write.close_quiet()
+    Ok(Captured {
+        child: child,
+        output: Output {
+            pipe: out, chunk: vec_zeroed<u8>(PIPE_CHUNK), bytes: vec_new<u8>(), full: 0, open: true
+        }
+    })

@@ -5,13 +5,17 @@
 # first, neither process can write them, a breakpoint set in one is not in
 # the other, and every page comes back once both are gone and the program is
 # dropped. The processes are held spawns, loaded but never started, so
-# nothing else moves the free count.
+# nothing else moves the free count. A program deleted while it is being loaded
+# keeps its bytes until the load is done.
 
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import klog { klog, klog_dec }
 import debug.rdb { rdb_attach, rdb_forget }
-import fs.kfs { ExecImage, kfs_exec_image }
+import fs.kfs { ExecImage, kfs_exec_image, kfs_get, kfs_unlink, kfs_write }
+import goliath.blob_id { BlobId }
+import goliath.blob_store { memory_store_exists }
+import goliath.namespace { namespace_store }
 import loader.elf { USER_IMAGE_BASE }
 import loader.image { Elf64Ehdr }
 import loader.shared { program_frames, program_reclaim }
@@ -26,6 +30,8 @@ import proc.table { proc_at, proc_slot_of }
 import syscall.runtime.process { process_drop_held, process_spawn_program_held }
 
 const PROGRAM: StrView = "/bin/init"
+const DELETED: StrView = "/tmp/deleted-program"
+const DELETED_BYTES: StrView = "a program deleted while it loads"
 const INT3: u8 = 0xCC
 const CR0_WP: u64 = 0x10000
 
@@ -154,9 +160,31 @@ fn warm_up() -> bool
     held_drop(@a)
     ok
 
+# The blob an image of DELETED held, once the file was deleted under it and the
+# image then dropped; None when the image did not keep it that long.
+fn held_past_delete() -> Option<BlobId>
+    if kfs_write(kfs_get(), DELETED, DELETED_BYTES.ptr, DELETED_BYTES.len as u64) != 0
+        return None
+    let image: ExecImage = match kfs_exec_image(DELETED)
+        Ok(found) => found
+        Err(_) => return None
+    let id: BlobId = image.blob?
+    if kfs_unlink(DELETED).is_err()
+        return None
+    if memory_store_exists(namespace_store(kfs_get()), @id) then Some(id) else None
+
+fn image_outlives_its_file() -> bool
+    let id: BlobId = match held_past_delete()
+        Some(blob) => blob
+        None => return expect(false, "a deleted program's bytes went while it was loading")
+    let left: bool = memory_store_exists(namespace_store(kfs_get()), @id)
+    expect(not left, "a deleted program's bytes stayed after its load")
+
 # spawn-share: runs as pid 1, with nothing else running.
 pub fn spawn_share_self_test() -> bool
     klog("\nTesting two processes of one program...\n")
+    if not image_outlives_its_file()
+        return false
     let entry: u64 = match shared_entry()
         Some(at) => at
         None =>

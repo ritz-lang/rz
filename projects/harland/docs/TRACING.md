@@ -281,7 +281,7 @@ the processes over (exit 1). The report goes to FILE, or to stdout. Prism's
 
 `/bin/fwdrate [--after DELAY] [--out FILE] SECONDS [TOP]` reads every
 `/sys/syscall/<nr>/{count,forwarded}` and every CPU's
-`/sys/cpu/<n>/{busy_ns,idle_ns,steal_ns,forwards,stretches,forward_kinds,time}` at the start and the end
+`/sys/cpu/<n>/{busy_ns,idle_ns,steal_ns,forwards,stretches,over_budget,forward_kinds,time}` at the start and the end
 of a window SECONDS long, opening DELAY seconds after it starts, and prints
 where the window's system calls went ([SMP_SCALE.md](SMP_SCALE.md)
 section 1):
@@ -292,6 +292,10 @@ calls 412833 forwarded 139020 per_mille 336 cpu0_share 58.1%
 CPUS
 0 busy 90.2% forwards 0 steal_ns 0 stretches 120411 over_budget 37 top from_ns=6400000 site=syscall:2 100000:30 200000:6 6400000:1
 1 busy 30.7% forwards 33017 steal_ns 0 stretches 98002 over_budget 4 top from_ns=800000 site=vector:14 100000:3 800000:1
+OVER_BUDGET
+0 syscall:2 12 longest_ns 7340112
+0 forward:0 25 longest_ns 391204
+1 vector:14 4 longest_ns 902377
 KINDS
 read pool_file 30210 84.0%
 open counted 41190 forwarded 41200 difference 10
@@ -312,9 +316,13 @@ stretches in the window from `/sys/cpu/<n>/stretches`: how many there
 were, how many reached the 100 us budget, the lower edge and site of the
 highest duration bucket that counted one (the window's longest stretch is
 at least that edge and under twice it), and `<from_ns>:<count>` for each
-bucket at or over the budget that counted one. A stretch is TSC time, so
-a vCPU the host preempted lengthens it: read the steal beside it. The
-since-boot longest (`/sys/cpu/<n>/stretch`) is not in the report.
+bucket at or over the budget that counted one. A stretch's length leaves
+out the steal inside it, where the hypervisor counts steal.
+Under `OVER_BUDGET`, from `/sys/cpu/<n>/over_budget`, the sites that held
+each CPU past the budget in the window, how often, and the longest since
+boot. A stretch whose interrupt handlers took more than half of it is under
+the longest handler's `vector:<n>`, not the call it landed in. The
+since-boot longest of a CPU (`/sys/cpu/<n>/stretch`) is not in the report.
 Under `KINDS`, the forwarded Reads, Writes and Closes by fd kind and the
 forwarded Opens by branch, each with its share of its call, then the
 opens counted by branch against the Open and Openat forward counters.

@@ -13,6 +13,7 @@ import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_alloc_page_high, pmm_free_page, p
 import ritzlib.cpu { CpuidRegs, cpuid }
 import io { rdmsr, wrmsr }
 import proc.job { AtLimit, JobAccount, g_jobs }
+import proc.switch_point { kernel_switch_point }
 
 # ============================================================================
 # Page Table Entry Flags (x86-64)
@@ -1093,7 +1094,8 @@ const RELEASE_BATCH: u64 = 32
 # for its image where munmap reaches, and a shared frame stays its program's
 # (PTE_IMAGE). Page tables stay. One walk for each RELEASE_BATCH pages of a
 # page table, and none where no table was built: a file mapping may span
-# far more than was ever mapped.
+# far more than was ever mapped. A switch point follows each batch, whose
+# frames are free and counted out by then.
 pub fn vmm_release_pages(vaddr: u64, pages: u64)
     let pml4: u64 = vmm_pml4_phys()
     let flush: SpaceFlush = SpaceFlush.of(pml4)
@@ -1109,6 +1111,7 @@ pub fn vmm_release_pages(vaddr: u64, pages: u64)
             Some(table) => release_leaves(pml4, flush, table, at, count)
             None => pass
         at += count * PAGE_SIZE
+        kernel_switch_point()
 
 # Clear the `count` leaves from vaddr, which `table` of `pml4` holds, and
 # free the frames the space owned. A frame is freed after its page has left
@@ -1276,7 +1279,7 @@ fn demand_leaf_table(vaddr: u64, flags: u64) -> Result<u64, DemandError>
 # Reserve the `pages` pages from vaddr as vmm_reserve_demand_page does, up to
 # the first whose leaf is in use or whose page table can't be had: how many
 # were reserved. One walk per page table, since a process reserves gigabytes
-# in one call and the kernel does not preempt it.
+# in one call, and a switch point after each.
 pub fn vmm_reserve_demand_pages(vaddr: u64, pages: u64, flags: u64) -> u64
     let leaf: u64 = demand_leaf(flags)
     var done: u64 = 0
@@ -1292,6 +1295,7 @@ pub fn vmm_reserve_demand_pages(vaddr: u64, pages: u64, flags: u64) -> u64
                 return done + i
             vmm_set_entry(pt_phys, first + i, leaf)
         done = done + count
+        kernel_switch_point()
     done
 
 # Whether a leaf holds a page: mapped, or reserved as a demand page.
@@ -1323,7 +1327,7 @@ fn first_in_table(vaddr: u64, count: u64) -> Option<u64>
 
 # The index of the first of the `pages` pages from vaddr whose leaf is in use
 # (vmm_leaf_in_use): None when the range is free. A page table that isn't
-# there is passed in one step.
+# there is passed in one step, with a switch point after each.
 pub fn vmm_first_in_use(vaddr: u64, pages: u64) -> Option<u64>
     var done: u64 = 0
     while done < pages
@@ -1333,6 +1337,7 @@ pub fn vmm_first_in_use(vaddr: u64, pages: u64) -> Option<u64>
             Some(i) => return Some(done + i)
             None => pass
         done = done + count
+        kernel_switch_point()
     None
 
 # True when vaddr's leaf in the walk PML4 is an untouched demand page.
@@ -2110,7 +2115,9 @@ pub fn vmm_take_quarantined_in(pml4: u64, vaddr: u64) -> Option<u64>
 # Does NOT free the kernel mappings or the PML4 itself
 #
 # Every PDPT below PML4[0..255] is the process's own: vmm_create_user_pml4
-# shares nothing below PML4[256], so each is freed whole.
+# shares nothing below PML4[256], so each is freed whole. No process may
+# have `pml4` as its own: there is a switch point after each page table, and a
+# switch back to such a process would load what is half freed.
 pub fn vmm_free_user_pages(pml4: u64)
     # User space is in the lower half (PML4 indices 0-255)
     # Walk each level and free pages
@@ -2154,6 +2161,7 @@ fn vmm_free_user_pd(pd_phys: u64)
             vmm_free_user_pt(pt_phys)
             # Free the PT itself
             pmm_free_page(pt_phys)
+            kernel_switch_point()
         pd_idx = pd_idx + 1
 
 # Free every present RAM page a PT's process owns (not the PT page itself).

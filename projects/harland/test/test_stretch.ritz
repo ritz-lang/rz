@@ -3,12 +3,14 @@
 # on the host with made-up TSC readings.
 
 import ritzlib.option { Option }
+import proc.runclock { RunStamp }
 import proc.stretch {
     STRETCH_BUCKETS, Site, Stretch, StretchBucket, StretchClock, TimeParts, stretch_bucket_of,
     stretch_bucket_floor_ns, stretch_reset, stretch_set_budget, stretch_enter, stretch_name,
     stretch_name_current, stretch_leave, stretch_switch, stretch_longest, stretch_bucket,
     stretch_mark_forwarded, stretch_irq_enter, stretch_irq_leave, stretch_time,
-    stretch_forward_cycles
+    stretch_forward_cycles, OverSite, OVER_SITES, stretch_over_site, stretch_point,
+    stretch_open_cycles, stretch_point_due
 }
 import syscall.numbers { Syscall }
 
@@ -25,6 +27,10 @@ pub fn cpu_kick(cpu: i32)
 
 pub fn cpu_kick_if_idle(cpu: i32)
     return
+
+# A reading at TSC `tsc` with no steal so far.
+fn at(tsc: u64) -> RunStamp
+    RunStamp { tsc: tsc, steal_ns: 0 }
 
 fn syscall(nr: u64) -> Site
     Site.Syscall(nr)
@@ -47,12 +53,12 @@ fn longest(cpu: i32) -> Stretch
 [[test]]
 fn test_clock_keeps_the_longest_stretch_and_its_site() -> i32
     var c = StretchClock.new(0)
-    c.begin(100, Site.Kernel)
+    c.begin(at(100), Site.Kernel)
     c.name(syscall(2))
-    c.end(400)              # 300, open
-    c.begin(500, Site.Kernel)
+    c.end(at(400))              # 300, open
+    c.begin(at(500), Site.Kernel)
     c.name(syscall(0))
-    c.end(550)              # 50, read
+    c.end(at(550))              # 50, read
     assert c.longest.cycles == 300
     assert number(c.longest.site) == 2, "open's"
     0
@@ -63,12 +69,12 @@ fn test_clock_keeps_the_longest_stretch_and_its_site() -> i32
 [[test]]
 fn test_clock_closes_an_open_stretch_on_begin_and_ignores_strays() -> i32
     var c = StretchClock.new(0)
-    c.end(50)
+    c.end(at(50))
     c.name(syscall(9))
     assert c.longest.cycles == 0, "nothing was open"
-    c.begin(100, syscall(1))
-    c.begin(700, syscall(3))    # the first ran 600
-    c.end(750)
+    c.begin(at(100), syscall(1))
+    c.begin(at(700), syscall(3))    # the first ran 600
+    c.end(at(750))
     assert c.longest.cycles == 600
     assert number(c.longest.site) == 1
     0
@@ -78,9 +84,9 @@ fn test_clock_closes_an_open_stretch_on_begin_and_ignores_strays() -> i32
 fn test_enter_name_leave_records_the_syscall() -> i32
     stretch_reset()
     assert stretch_longest(1).is_none(), "no stretch yet"
-    stretch_enter(1, 1000)
+    stretch_enter(1, at(1000))
     stretch_name(1, 4, 77, syscall(57))
-    stretch_leave(1, 6000)
+    stretch_leave(1, at(6000))
     let s: Stretch = longest(1)
     assert s.cycles == 5000
     assert s.site.kind_name().eq("syscall") and number(s.site) == 57, "spawn's number"
@@ -92,11 +98,11 @@ fn test_enter_name_leave_records_the_syscall() -> i32
 [[test]]
 fn test_a_resumed_process_carries_its_call_site() -> i32
     stretch_reset()
-    stretch_enter(3, 0)
+    stretch_enter(3, at(0))
     stretch_name(3, 7, 900, syscall(2))
-    stretch_switch(3, 100, -1, 0)           # AP 3 idles: the move
-    stretch_switch(0, 200, 7, 900)          # the BSP picks the caller
-    stretch_switch(0, 9200, -1, 0)          # it runs 9000, then goes home
+    stretch_switch(3, at(100), -1, 0)           # AP 3 idles: the move
+    stretch_switch(0, at(200), 7, 900)          # the BSP picks the caller
+    stretch_switch(0, at(9200), -1, 0)          # it runs 9000, then goes home
     let s: Stretch = longest(0)
     assert s.cycles == 9000
     assert number(s.site) == 2, "open, forwarded"
@@ -108,11 +114,11 @@ fn test_a_resumed_process_carries_its_call_site() -> i32
 [[test]]
 fn test_a_new_pid_starts_with_a_kernel_site_and_idle_is_not_counted() -> i32
     stretch_reset()
-    stretch_enter(2, 0)
+    stretch_enter(2, at(0))
     stretch_name(2, 5, 10, syscall(60))
-    stretch_switch(2, 10, -1, 0)            # 10, exit
-    stretch_switch(2, 5000, 5, 11)          # 4990 idle, then pid 11 in slot 5
-    stretch_leave(2, 5100)                  # 100, its first entry to user
+    stretch_switch(2, at(10), -1, 0)            # 10, exit
+    stretch_switch(2, at(5000), 5, 11)          # 4990 idle, then pid 11 in slot 5
+    stretch_leave(2, at(5100))                  # 100, its first entry to user
     let s: Stretch = longest(2)
     assert s.cycles == 100, "the idle 4990 is not a stretch"
     assert s.site.kind_name().eq("kernel") and s.site.number().is_none(), "pid 11 made no call yet"
@@ -122,15 +128,15 @@ fn test_a_new_pid_starts_with_a_kernel_site_and_idle_is_not_counted() -> i32
 [[test]]
 fn test_out_of_range_cpu_and_slot_are_ignored() -> i32
     stretch_reset()
-    stretch_enter(-1, 0)
-    stretch_enter(64, 0)
+    stretch_enter(-1, at(0))
+    stretch_enter(64, at(0))
     stretch_name(64, 512, 1, syscall(1))
-    stretch_leave(64, 100)
-    stretch_switch(-1, 100, 3, 1)
+    stretch_leave(64, at(100))
+    stretch_switch(-1, at(100), 3, 1)
     assert stretch_longest(-1).is_none() and stretch_longest(64).is_none(), "no CPU -1 or 64"
-    stretch_enter(0, 0)
+    stretch_enter(0, at(0))
     stretch_name(0, 512, 1, syscall(1))     # slot past the table: the CPU still names it
-    stretch_leave(0, 30)
+    stretch_leave(0, at(30))
     assert number(longest(0).site) == 1
     0
 
@@ -139,12 +145,12 @@ fn test_out_of_range_cpu_and_slot_are_ignored() -> i32
 [[test]]
 fn test_a_kernel_thread_resumes_with_a_kernel_site() -> i32
     stretch_reset()
-    stretch_enter(1, 0)
+    stretch_enter(1, at(0))
     stretch_name(1, 3, 0, Site.Vector(14))
-    stretch_leave(1, 10)
+    stretch_leave(1, at(10))
     assert longest(1).site.kind_name().eq("vector") and number(longest(1).site) == 14, "#PF"
-    stretch_switch(1, 20, 3, 0)
-    stretch_switch(1, 520, -1, 0)
+    stretch_switch(1, at(20), 3, 0)
+    stretch_switch(1, at(520), -1, 0)
     assert longest(1).cycles == 500
     assert longest(1).site.kind_name().eq("kernel"), "a kernel thread"
     0
@@ -154,9 +160,9 @@ fn test_a_kernel_thread_resumes_with_a_kernel_site() -> i32
 [[test]]
 fn test_name_current_names_the_cpus_stretch() -> i32
     stretch_reset()
-    stretch_enter(0, 0)
+    stretch_enter(0, at(0))
     stretch_name_current(0, syscall(39))
-    stretch_leave(0, 70)
+    stretch_leave(0, at(70))
     assert number(longest(0).site) == 39, "getpid's number"
     0
 
@@ -201,14 +207,14 @@ fn test_bucket_floors_are_the_budget_times_powers_of_two() -> i32
 [[test]]
 fn test_clock_counts_each_stretch_with_its_bucket_last_site() -> i32
     var c = StretchClock.new(BUDGET)
-    c.begin(0, syscall(0))
-    c.end(10)                   # 10: under budget
-    c.begin(100, syscall(2))
-    c.end(1600)                 # 1500: bucket 1
-    c.begin(2000, Site.Vector(14))
-    c.end(3200)                 # 1200: bucket 1, the last there
-    c.begin(4000, syscall(57))
-    c.end(9000)                 # 5000: bucket 3
+    c.begin(at(0), syscall(0))
+    c.end(at(10))                   # 10: under budget
+    c.begin(at(100), syscall(2))
+    c.end(at(1600))                 # 1500: bucket 1
+    c.begin(at(2000), Site.Vector(14))
+    c.end(at(3200))                 # 1200: bucket 1, the last there
+    c.begin(at(4000), syscall(57))
+    c.end(at(9000))                 # 5000: bucket 3
     assert c.bucket(0).count == 1 and number(c.bucket(0).last) == 0, "read"
     assert c.bucket(1).count == 2, "two over budget, under twice it"
     assert c.bucket(1).last.kind_name().eq("vector") and number(c.bucket(1).last) == 14, "the later one"
@@ -223,8 +229,8 @@ fn test_clock_counts_each_stretch_with_its_bucket_last_site() -> i32
 [[test]]
 fn test_clock_without_a_budget_counts_no_bucket() -> i32
     var c = StretchClock.new(0)
-    c.begin(0, syscall(1))
-    c.end(5000)
+    c.begin(at(0), syscall(1))
+    c.end(at(5000))
     for k in 0..STRETCH_BUCKETS
         assert c.bucket(k).count == 0
     assert c.longest.cycles == 5000
@@ -237,16 +243,16 @@ fn test_clock_without_a_budget_counts_no_bucket() -> i32
 fn test_a_stretch_before_the_window_does_not_show_in_it() -> i32
     stretch_set_budget(BUDGET)
     stretch_reset()
-    stretch_enter(2, 0)
+    stretch_enter(2, at(0))
     stretch_name(2, 4, 40, syscall(2))
-    stretch_leave(2, 600 * BUDGET)          # 60 ms: bucket 10
+    stretch_leave(2, at(600 * BUDGET))          # 60 ms: bucket 10
     let opened: StretchBucket = bucket(2, 10)
     let over_before: u64 = bucket(2, 1).count
-    stretch_enter(2, 700 * BUDGET)
+    stretch_enter(2, at(700 * BUDGET))
     stretch_name(2, 4, 40, syscall(0))
-    stretch_leave(2, 700 * BUDGET + 1500)   # 150 us: bucket 1
-    stretch_enter(2, 800 * BUDGET)
-    stretch_leave(2, 800 * BUDGET + 20)     # under budget
+    stretch_leave(2, at(700 * BUDGET + 1500))   # 150 us: bucket 1
+    stretch_enter(2, at(800 * BUDGET))
+    stretch_leave(2, at(800 * BUDGET + 20))     # under budget
     assert bucket(2, 10).count - opened.count == 0, "the 60 ms one is before the window"
     assert bucket(2, 1).count - over_before == 1, "one over budget in the window"
     assert number(bucket(2, 1).last) == 0, "and it was a read"
@@ -264,10 +270,10 @@ fn test_a_stretch_before_the_window_does_not_show_in_it() -> i32
 fn test_an_ap_entering_idle_closes_its_self_test_stretch() -> i32
     stretch_set_budget(BUDGET)
     stretch_reset()
-    stretch_enter(5, 0)                         # the self-test's SYSCALL
-    stretch_switch(5, 300, -1, 0)               # sched_ap_enter
-    stretch_switch(5, 15000 * BUDGET, 3, 30)    # 1.5 s later, its first process
-    stretch_leave(5, 15000 * BUDGET + 40)
+    stretch_enter(5, at(0))                         # the self-test's SYSCALL
+    stretch_switch(5, at(300), -1, 0)               # sched_ap_enter
+    stretch_switch(5, at(15000 * BUDGET), 3, 30)    # 1.5 s later, its first process
+    stretch_leave(5, at(15000 * BUDGET + 40))
     assert longest(5).cycles == 300, "the self-test, not the idle 1.5 s"
     assert bucket(5, 0).count == 2, "both under budget"
     for k in 1..STRETCH_BUCKETS
@@ -289,14 +295,14 @@ fn parts(cpu: i32) -> TimeParts
 [[test]]
 fn test_stretches_and_user_time_go_to_their_parts() -> i32
     stretch_reset()
-    stretch_enter(1, 100)
+    stretch_enter(1, at(100))
     stretch_name(1, 4, 40, syscall(Syscall.Read as u64))
-    stretch_leave(1, 400)                       # 300 in its own call
-    stretch_enter(1, 1000)                      # 600 in user mode
+    stretch_leave(1, at(400))                       # 300 in its own call
+    stretch_enter(1, at(1000))                      # 600 in user mode
     stretch_name(1, 4, 40, Site.Vector(14))
-    stretch_leave(1, 1050)                      # 50 in a fault
-    stretch_enter(1, 1100)                      # 50 more in user mode
-    stretch_switch(1, 1300, -1, 0)              # 200 with no user cause
+    stretch_leave(1, at(1050))                      # 50 in a fault
+    stretch_enter(1, at(1100))                      # 50 more in user mode
+    stretch_switch(1, at(1300), -1, 0)              # 200 with no user cause
     let t: TimeParts = parts(1)
     assert t.syscall == 300, "the call"
     assert t.user == 650, "both user spans"
@@ -312,12 +318,12 @@ fn test_stretches_and_user_time_go_to_their_parts() -> i32
 fn test_interrupt_handlers_are_taken_off_the_stretch_they_land_in() -> i32
     stretch_set_budget(BUDGET)
     stretch_reset()
-    stretch_enter(2, 0)
+    stretch_enter(2, at(0))
     stretch_name(2, 4, 40, syscall(Syscall.Read as u64))
-    stretch_irq_enter(2, 100)
+    stretch_irq_enter(2, 100, 36)
     stretch_irq_leave(2, 1300)                  # 1200 in the handler
-    stretch_leave(2, 1500)
-    stretch_irq_enter(2, 2000)                  # no stretch open: idle
+    stretch_leave(2, at(1500))
+    stretch_irq_enter(2, 2000, 36)                  # no stretch open: idle
     stretch_irq_leave(2, 2070)
     let t: TimeParts = parts(2)
     assert t.irq == 1200, "the handler"
@@ -332,14 +338,14 @@ fn test_interrupt_handlers_are_taken_off_the_stretch_they_land_in() -> i32
 [[test]]
 fn test_a_handler_that_switches_ends_at_the_switch() -> i32
     stretch_reset()
-    stretch_enter(3, 0)                         # the tick, from user mode
-    stretch_irq_enter(3, 10)
-    stretch_switch(3, 50, 6, 60)                # preempted for slot 6
-    stretch_leave(3, 450)
-    stretch_enter(3, 500)
-    stretch_switch(3, 520, 4, 40)               # back to the preempted one
+    stretch_enter(3, at(0))                         # the tick, from user mode
+    stretch_irq_enter(3, 10, 36)
+    stretch_switch(3, at(50), 6, 60)                # preempted for slot 6
+    stretch_leave(3, at(450))
+    stretch_enter(3, at(500))
+    stretch_switch(3, at(520), 4, 40)               # back to the preempted one
     stretch_irq_leave(3, 530)                   # its handler returns
-    stretch_leave(3, 540)
+    stretch_leave(3, at(540))
     let t: TimeParts = parts(3)
     assert t.irq == 40, "10 to the switch at 50"
     assert t.idle_irq == 0, "none counted as idle"
@@ -352,18 +358,18 @@ fn test_a_handler_that_switches_ends_at_the_switch() -> i32
 fn test_a_forwarded_call_is_forward_time_on_the_bsp_by_number() -> i32
     stretch_reset()
     let open: u64 = Syscall.Open as u64
-    stretch_enter(1, 0)
+    stretch_enter(1, at(0))
     stretch_name(1, 4, 40, syscall(open))
     stretch_mark_forwarded(1, 4)
-    stretch_switch(1, 20, -1, 0)                # sched_forward on the AP
-    stretch_switch(0, 30, 4, 40)                # the BSP runs it
-    stretch_switch(0, 330, -1, 0)               # it parks: 300
-    stretch_irq_enter(0, 400)
+    stretch_switch(1, at(20), -1, 0)                # sched_forward on the AP
+    stretch_switch(0, at(30), 4, 40)                # the BSP runs it
+    stretch_switch(0, at(330), -1, 0)               # it parks: 300
+    stretch_irq_enter(0, 400, 36)
     stretch_irq_leave(0, 450)                   # the BSP idle meanwhile
-    stretch_switch(0, 500, 4, 40)               # woken
-    stretch_irq_enter(0, 550)
+    stretch_switch(0, at(500), 4, 40)               # woken
+    stretch_irq_enter(0, 550, 36)
     stretch_irq_leave(0, 600)                   # a handler inside: not the call's
-    stretch_switch(0, 700, -1, 0)               # sched_return_home: 150 more
+    stretch_switch(0, at(700), -1, 0)               # sched_return_home: 150 more
     let bsp: TimeParts = parts(0)
     assert bsp.forward == 450, "both BSP stretches, less the handler"
     assert bsp.syscall == 0, "none of it the BSP's own"
@@ -374,11 +380,11 @@ fn test_a_forwarded_call_is_forward_time_on_the_bsp_by_number() -> i32
     assert parts(1).forward == 20, "the AP's part before the move"
     assert longest(0).site.kind_name().eq("forward"), "the BSP's stretch names a forward"
     assert number(longest(0).site) == open, "of Open"
-    stretch_switch(1, 710, 4, 40)               # home again
-    stretch_leave(1, 720)
-    stretch_enter(1, 800)
+    stretch_switch(1, at(710), 4, 40)               # home again
+    stretch_leave(1, at(720))
+    stretch_enter(1, at(800))
     stretch_name(1, 4, 40, syscall(Syscall.Read as u64))
-    stretch_leave(1, 900)
+    stretch_leave(1, at(900))
     assert parts(1).forward == 30, "the return's 10 added"
     assert parts(1).syscall == 100, "the next call is its own"
     assert longest(1).site.kind_name().eq("syscall"), "named as its own: the 100-cycle Read"
@@ -389,10 +395,156 @@ fn test_a_forwarded_call_is_forward_time_on_the_bsp_by_number() -> i32
 fn test_an_aps_forward_part_is_not_in_the_bsps_numbers() -> i32
     stretch_reset()
     let open: u64 = Syscall.Open as u64
-    stretch_enter(2, 0)
+    stretch_enter(2, at(0))
     stretch_name(2, 5, 50, syscall(open))
     stretch_mark_forwarded(2, 5)
-    stretch_leave(2, 100)
+    stretch_leave(2, at(100))
     assert parts(2).forward == 100, "the AP's part"
     assert stretch_forward_cycles(open) == 0, "not the BSP's"
+    0
+
+# CPU `cpu`'s over-budget row `row`. Fails the calling test when it has none.
+[[test_helper]]
+fn over(cpu: i32, row: i64) -> OverSite
+    match stretch_over_site(cpu, row)
+        Some(o) => o
+        None =>
+            assert false, "a row is there"
+            OverSite { site: Site.Kernel, count: 0, longest: 0 }
+
+# The hypervisor's time off the CPU is not the kernel's: a stretch's length
+# is its TSC time less the steal in it, down to 0 when the steal is more.
+[[test]]
+fn test_a_stretch_is_net_of_the_steal_inside_it() -> i32
+    stretch_set_budget(BUDGET)
+    stretch_reset()
+    # 100 us is BUDGET cycles, so 1 us of steal is 10 cycles.
+    stretch_enter(1, RunStamp { tsc: 0, steal_ns: 7000 })
+    stretch_name(1, 4, 40, syscall(2))
+    stretch_leave(1, RunStamp { tsc: 5000, steal_ns: 407000 })      # 400 us stolen of 500
+    assert longest(1).cycles == 1000, "the 100 us it ran"
+    assert bucket(1, 1).count == 1 and bucket(1, 3).count == 0, "bucketed by what it ran"
+    assert parts(1).syscall == 5000, "the time split keeps the steal, as busy_ns does"
+    stretch_enter(1, RunStamp { tsc: 6000, steal_ns: 407000 })
+    stretch_leave(1, RunStamp { tsc: 6100, steal_ns: 907000 })
+    assert bucket(1, 0).count == 1, "more steal than time: nothing left"
+    stretch_set_budget(0)
+    0
+
+# Every site over budget has a row, with how often and how long at most; a
+# stretch under budget has none.
+[[test]]
+fn test_each_site_over_budget_has_its_own_row() -> i32
+    stretch_set_budget(BUDGET)
+    stretch_reset()
+    let runs: []u64 = [1500, 4000, 2000]
+    for i in 0..3
+        stretch_enter(1, at(i as u64 * 10000))
+        stretch_name(1, 4, 40, syscall(2))
+        stretch_leave(1, at(i as u64 * 10000 + runs[i]))
+    stretch_enter(1, at(50000))
+    stretch_name(1, 4, 40, Site.Vector(2))
+    stretch_leave(1, at(51200))
+    stretch_enter(1, at(60000))
+    stretch_name(1, 4, 40, syscall(3))
+    stretch_leave(1, at(60500))                 # under budget
+    assert number(over(1, 0).site) == 2 and over(1, 0).count == 3
+    assert over(1, 0).longest == 4000, "its longest"
+    assert over(1, 1).site.kind_name().eq("vector"), "same number, another kind"
+    assert over(1, 1).count == 1
+    assert stretch_over_site(1, 2).is_none(), "nothing for the short one"
+    assert stretch_over_site(1, -1).is_none() and stretch_over_site(64, 0).is_none(), "outside"
+    assert stretch_over_site(1, OVER_SITES).is_none(), "past the table"
+    stretch_set_budget(0)
+    0
+
+# A full table drops no stretch: the last row takes the sites that found no
+# row, under the site of its longest.
+[[test]]
+fn test_a_full_site_table_counts_the_rest_in_its_last_row() -> i32
+    stretch_set_budget(BUDGET)
+    stretch_reset()
+    for i in 0..OVER_SITES + 3
+        let from: u64 = i as u64 * 100000
+        stretch_enter(1, at(from))
+        stretch_name(1, 4, 40, syscall(i as u64))
+        stretch_leave(1, at(from + BUDGET + i as u64))
+    let last: OverSite = over(1, OVER_SITES - 1)
+    assert last.count == 4, "its own and the three past the table"
+    assert number(last.site) == (OVER_SITES + 2) as u64, "the longest of them"
+    stretch_set_budget(0)
+    0
+
+# A switch point nobody needed still ends the stretch: another could have
+# run there. The next one is for the same call.
+[[test]]
+fn test_a_switch_point_ends_the_stretch_and_opens_one_for_the_same_site() -> i32
+    stretch_set_budget(BUDGET)
+    stretch_reset()
+    stretch_enter(0, at(0))
+    stretch_name(0, 4, 40, syscall(Syscall.Read as u64))
+    stretch_mark_forwarded(0, 4)
+    assert stretch_open_cycles(0, at(600)) == 600
+    stretch_point(0, at(900))
+    assert stretch_open_cycles(0, at(1000)) == 100, "since the point"
+    stretch_point(0, at(1800))
+    stretch_leave(0, at(2500))
+    assert bucket(0, 0).count == 3, "900, 900 and 700"
+    assert bucket(0, 1).count == 0, "never 2500"
+    assert parts(0).forward == 2500, "all of it the call's"
+    assert stretch_forward_cycles(Syscall.Read as u64) == 2500, "by number too"
+    assert parts(0).user == 0, "no user time between"
+    # With no stretch open a point opens none.
+    stretch_point(0, at(3000))
+    assert stretch_open_cycles(0, at(4000)) == 0
+    stretch_set_budget(0)
+    0
+
+# A switch point ends a stretch from a quarter of the budget on, so what is
+# left covers the way to the next point.
+[[test]]
+fn test_a_switch_point_is_due_from_a_quarter_of_the_budget() -> i32
+    stretch_set_budget(BUDGET)
+    stretch_reset()
+    assert not stretch_point_due(0, at(5000)), "no stretch is open"
+    stretch_enter(0, at(1000))
+    assert not stretch_point_due(0, at(1000 + BUDGET / 4 - 1))
+    assert stretch_point_due(0, at(1000 + BUDGET / 4))
+    stretch_point(0, at(1000 + BUDGET / 4))
+    assert not stretch_point_due(0, at(1000 + BUDGET / 4 + 1)), "a new stretch began"
+    0
+
+[[test]]
+fn test_no_switch_point_is_due_before_the_budget_is_known() -> i32
+    stretch_set_budget(0)
+    stretch_reset()
+    stretch_enter(0, at(1000))
+    assert not stretch_point_due(0, at(1000 + 10 * BUDGET))
+    0
+
+# A stretch that interrupts took more than half of is recorded for the
+# longest handler, not for the call they landed in.
+[[test]]
+fn test_a_stretch_mostly_in_interrupts_is_recorded_for_the_longest_handler() -> i32
+    stretch_set_budget(BUDGET)
+    stretch_reset()
+    stretch_enter(0, at(0))
+    stretch_name(0, 0, 1, syscall(258))
+    stretch_irq_enter(0, 100, 32)
+    stretch_irq_leave(0, 300)
+    stretch_irq_enter(0, 400, 36)
+    stretch_irq_leave(0, 1400)
+    stretch_leave(0, at(2000))                  # 1200 of 2000
+    assert longest(0).site.kind_name().eq("vector")
+    assert number(longest(0).site) == 36
+    match stretch_over_site(0, 0)
+        Some(o) => assert number(o.site) == 36
+        None => assert false, "over budget"
+    # Half is not most, and the next stretch starts with no handler time.
+    stretch_enter(0, at(3000))
+    stretch_name(0, 0, 1, syscall(258))
+    stretch_irq_enter(0, 3100, 36)
+    stretch_irq_leave(0, 4600)
+    stretch_leave(0, at(6000))                  # 1500 of 3000
+    assert number(longest(0).site) == 258
     0

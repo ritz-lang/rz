@@ -61,6 +61,9 @@
 # wall time, and where the step's own wall time went (staging the monorepo, the
 # host's reference build, the image, the boot, the copy-out and checks).
 #
+# Under KVM the ritz1 build also holds the kernel to its limit on stretches
+# over 100 us without a switch point (tools/stretch_budget.py and .toml).
+#
 # KVM where QEMU can start under it (tools/accel.sh), else TCG at four
 # times the cap; REQUIRE_KVM=1 makes TCG a SKIP (exit 0) instead, for the
 # gate.
@@ -336,6 +339,11 @@ elif [ "$REFERENCE" = 0 ]; then
     IDENTICAL="its hash unchecked (REFERENCE=0)"
 else
     guest_reference_verdict "harland/tools/test_selfbuild_boot.sh $SHA_CHECK" "$LOG" "$GUEST_ELF" || rc=1
+fi
+# The kernel's longest non-preemptible stretches, against their stored limit
+# (SMP_SCALE.md section 4.7). TCG's are not a CPU's times.
+if [ "$TARGET" = ritz1 ] && [ -z "$LOAD" ] && [ "$ACCEL" = kvm ]; then
+    python3 "$SCRIPT_DIR/stretch_budget.py" "$LOG" ritz1 || rc=1
 fi
 phase checks
 WHAT="$BIN"
