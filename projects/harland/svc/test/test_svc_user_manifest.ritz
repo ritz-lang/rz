@@ -1,0 +1,148 @@
+# Host tests for a user service's manifest (src/svc_user_manifest.ritz): what
+# svcd reads from ~/.config/services/<name>.toml, and what it refuses there.
+
+import ritzlib.cap { CAP_RIGHT_CREATE, CAP_RIGHT_LIST, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import svc_manifest { ManifestError, RestartPolicy }
+import svc_user_manifest {
+    UserCap, UserManifest, UserManifestError, UserStart, is_plain_path, parse_user_manifest,
+}
+
+const HEAD: StrView = "name = \"web\"\nexec = \"/home/aaron/web/web\"\n"
+
+fn with_body(body: StrView) -> String
+    var text: String = string_new()
+    format_into(@&text, "{HEAD}{body}")
+    text
+
+# What `HEAD` and `body` are refused with; empty when they parse.
+fn refusal(body: StrView) -> String
+    match parse_user_manifest(with_body(body).as_view())
+        Ok(_) => string_new()
+        Err(e) => e.describe()
+
+[[test]]
+fn test_user_manifest_defaults_to_login_and_disabled() -> i32
+    match parse_user_manifest(HEAD)
+        Ok(m) =>
+            assert m.service.name.as_view().eq("web"), "name"
+            assert m.service.exec.as_view().eq("/home/aaron/web/web"), "exec"
+            assert m.start == UserStart.Login, "starts at login"
+            assert not m.enabled, "a file that lands in the directory starts nothing"
+            assert m.caps.len() == 0, "holds nothing unasked"
+        Err(_) =>
+            assert false, "two keys are enough"
+    0
+
+[[test]]
+fn test_user_manifest_reads_the_shared_keys() -> i32
+    let body: String = with_body("args = [\"-p\"]\nafter = [\"db\"]\nrestart = \"always\"\nstart = \"boot\"\nenabled = true\ncontrol = true\nprocs_max = 3\n")
+    match parse_user_manifest(body.as_view())
+        Ok(m) =>
+            assert m.service.args.len() == 1, "args"
+            assert m.service.after[0].as_view().eq("db"), "after"
+            assert m.service.restart == RestartPolicy.Always, "restart"
+            assert m.start == UserStart.Boot, "start"
+            assert m.enabled and m.service.control, "flags"
+            assert m.service.limits.procs_max.unwrap_or(0) == 3, "limits"
+        Err(_) =>
+            assert false, "every key is a user's to set"
+    0
+
+[[test]]
+fn test_user_manifest_reads_each_cap_kind() -> i32
+    let body: String = with_body("[[cap]]\nkind = \"namespace\"\npath = \"/home/aaron/web\"\nrights = [\"read\", \"list\"]\n[[cap]]\nkind = \"channel\"\nrights = [\"send\"]\n[[cap]]\nkind = \"resolver\"\nrights = [\"read\"]\n[[cap]]\nkind = \"hypervisor\"\nrights = [\"use\"]\n[[cap]]\nkind = \"gpu\"\nrights = [\"use\"]\n[[cap]]\nkind = \"audio\"\nrights = [\"use\"]\n")
+    match parse_user_manifest(body.as_view())
+        Ok(m) =>
+            assert m.caps.len() == 6, "six caps"
+            match m.caps[0]
+                Namespace(tree) =>
+                    assert tree.path.as_view().eq("/home/aaron/web"), "path"
+                    assert tree.rights == (CAP_RIGHT_READ | CAP_RIGHT_LIST), "rights"
+                _ =>
+                    assert false, "a namespace"
+            match m.caps[3]
+                Hypervisor(rights) =>
+                    assert rights == CAP_RIGHT_CREATE, "making machines"
+                _ =>
+                    assert false, "a hypervisor"
+            match m.caps[4]
+                Gpu(rights) =>
+                    assert rights == CAP_RIGHT_WRITE, "submitting"
+                _ =>
+                    assert false, "a gpu"
+        Err(_) =>
+            assert false, "each kind parses"
+    0
+
+[[test]]
+fn test_user_manifest_refuses_what_only_a_system_service_has() -> i32
+    let keys: []StrView = [
+        "managed = \"kernel\"", "spawns = true", "logins = true", "swap = \"live\"",
+        "cpu = \"service\"", "serves = [\"web\"]", "modes = [\"prism\"]", "idle_ms = 5",
+        "root_critical = true",
+    ]
+    for key in keys
+        assert refusal(key).as_view().starts_with("a user service has no `"), "a system key"
+    0
+
+[[test]]
+fn test_user_manifest_refuses_kinds_no_session_holds() -> i32
+    for kind in ["device", "queue", "vf", "pager", "job", "connect", "wifi", "dataset", "network", "power", "x"]
+        var body: String = string_new()
+        format_into(@&body, "[[cap]]\nkind = \"{kind}\"\nrights = [\"use\"]\n")
+        var want: String = string_new()
+        format_into(@&want, "a user service holds no `{kind}` capability")
+        assert refusal(body.as_view()).as_view().eq(want.as_view()), "the kind, named"
+    0
+
+[[test]]
+fn test_user_manifest_refuses_bad_values() -> i32
+    assert refusal("start = \"demand\"").as_view().eq("`demand` is not a value of `start`"), "start"
+    assert refusal("color = 1").as_view().eq("unknown key `color`"), "an unknown key"
+    assert refusal("[[cap]]\nkind = \"gpu\"\n").as_view().eq("a gpu capability with no rights"), "none"
+    assert refusal("[[cap]]\nkind = \"gpu\"\nrights = [\"read\"]").as_view().eq("a gpu capability has no right `read`"), "gpu read"
+    assert refusal("[[cap]]\nkind = \"gpu\"\npath = \"/\"\nrights = [\"use\"]").as_view().eq("unknown key `path`"), "a path on a gpu"
+    assert refusal("[[cap]]\nkind = \"namespace\"\nrights = [\"read\"]").as_view().eq("no `path`"), "no path"
+    0
+
+[[test]]
+fn test_user_manifest_refuses_a_bad_head() -> i32
+    match parse_user_manifest("name = \"a/b\"\nexec = \"/bin/a\"\n")
+        Err(e) =>
+            assert e.describe().as_view().eq("`a/b` is not a service name"), "it names files too"
+        Ok(_) =>
+            assert false, "a name with a slash"
+    match parse_user_manifest("name = \"a\"\nexec = \"/bin/../etc/a\"\n")
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "an exec with .."
+    match parse_user_manifest("name = \"a\"\nexec = \"\"\n")
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "an empty exec"
+    match parse_user_manifest("name = ")
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "not TOML"
+    0
+
+[[test]]
+fn test_user_manifest_holds_a_spawns_seeds_at_most() -> i32
+    var body: String = string_new()
+    for _ in 0..32
+        body.push_str("[[cap]]\nkind = \"channel\"\nrights = [\"send\"]\n")
+    assert refusal(body.as_view()).len() == 0, "32 seeds fit"
+    var paged: String = string_new()
+    format_into(@&paged, "control = true\n{body.as_view()}")
+    assert refusal(paged.as_view()).as_view().starts_with("33 caps"), "the control page is a seed"
+    0
+
+[[test]]
+fn test_plain_path_has_one_spelling() -> i32
+    for path in ["/", "/home", "/home/aaron", "/home/..a", "/a.b"]
+        assert is_plain_path(path), "plain"
+    for path in ["", "home", "/home/", "//home", "/home//a", "/home/.", "/home/../etc", "/..", "/a\0b"]
+        assert not is_plain_path(path), "not plain"
+    0

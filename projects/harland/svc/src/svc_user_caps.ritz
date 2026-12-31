@@ -1,0 +1,129 @@
+# svc_user_caps: whether a user service may hold what its manifest asks for
+# (docs/SUPERVISOR.md 22.3). It may hold no more than a session of its
+# account does, whoever asks for it: svcd, which holds the whole tree, cuts
+# each capability from its own, so this check is all that stands between a
+# user's file and svcd's authority.
+#
+# A namespace is answered with the mount of the session's view it is in.
+# svcd narrows that mount first and the path from it, never the path from
+# the whole tree: the kernel then holds the path, its links followed, to
+# the mount, and to what of the mount a session reaches.
+#
+# Pure: test/test_svc_user_caps.ritz runs it on the host.
+
+import ritzlib.cap { CAP_RIGHT_GRANT }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import lib.account { NameError }
+import lib.grants { Bundle, Grant }
+import lib.view { HOME_MOUNT, Mount, Scratch, session_mounts }
+import svc_manifest { NAMESPACE_RIGHTS }
+import svc_user_manifest { Subtree, UserCap, UserStart }
+
+# What a session of an account holds, as far as a user service may ask for
+# it.
+pub struct SessionReach
+    mounts: Vec<Mount>
+    bundle: Bundle
+    gpu: bool                   # the machine has one, so every session is given it
+    audio: bool
+
+impl SessionReach
+    # What a service of account `name` that starts at `start` may ask for. One
+    # that starts at boot runs with the home locked: it has the shared /tmp in
+    # place of the home.
+    pub fn of(
+        name: StrView, bundle: Bundle, start: UserStart, gpu: bool, audio: bool,
+    ) -> Result<SessionReach, NameError>
+        let mounts: Vec<Mount> = match start
+            Login => session_mounts(name, Scratch.InHome)?
+            Boot =>
+                var shared: Vec<Mount> = session_mounts(name, Scratch.Shared)?
+                shared.remove(HOME_MOUNT)
+                shared
+        Ok(SessionReach { mounts: mounts, bundle: bundle, gpu: gpu, audio: audio })
+
+    # The index of the mount that has `path`, the deepest when they nest.
+    fn mount_of(self: @SessionReach, path: StrView) -> Option<i64>
+        var best: Option<i64> = None
+        var depth: i64 = 0
+        for i in 0..self.mounts.len()
+            let root: StrView = self.mounts[i].root.as_view()
+            if is_under(path, root) and root.len > depth
+                best = Some(i)
+                depth = root.len
+        best
+
+# Whether `path` is `root` or below it, both plain paths.
+fn is_under(path: StrView, root: StrView) -> bool
+    path.starts_with(root) and (path.len == root.len or path.get(root.len) == '/')
+
+# What svcd cuts a user service's capability from.
+pub enum CutFrom
+    Mount(i64)                  # this mount of the reach, then the path below it
+    Own                         # svcd's capability of the kind
+
+# Why a user service may not have a capability: it is wider than its
+# account's session.
+pub enum TooWide
+    OutsideView(String)         # a path no mount of the view has
+    MoreRights(String, StrView) # the path, and the right the session lacks there
+    ServesResolver              # being the machine's resolver
+    NotInBundle(Grant)
+    NoDevice(StrView)           # the machine has none, so no session holds it
+
+impl TooWide
+    # The capability, and why the session does not hold it.
+    pub fn describe(self: @TooWide) -> String
+        var out: String = string_new()
+        match *self
+            OutsideView(path) =>
+                format_into(@&out, "the namespace {path.as_view()} is not in the session's view")
+            MoreRights(path, right) =>
+                format_into(@&out, "the namespace {path.as_view()} with `{right}`, ")
+                format_into(@&out, "which the session does not have there")
+            ServesResolver => format_into(@&out, "the resolver with `serve`, which no session has")
+            NotInBundle(grant) =>
+                format_into(@&out, "the {grant.word()} capability, which the account is not granted")
+            NoDevice(word) =>
+                format_into(@&out, "the {word} capability, which this machine does not have")
+        out
+
+# What svcd cuts `cap` from when a session with `reach` holds as much; why
+# not otherwise.
+pub fn check_cap(cap: @UserCap, reach: @SessionReach) -> Result<CutFrom, TooWide>
+    match *cap
+        Namespace(tree) => check_subtree(@tree, reach)
+        Channel(_) => Ok(CutFrom.Own)
+        Resolver(rights) =>
+            if (rights & CAP_RIGHT_GRANT) != 0
+                return Err(TooWide.ServesResolver)
+            Ok(CutFrom.Own)
+        Hypervisor(_) =>
+            if not reach.bundle.grants(Grant.Hypervisor)
+                return Err(TooWide.NotInBundle(Grant.Hypervisor))
+            Ok(CutFrom.Own)
+        Gpu(_) => if reach.gpu then Ok(CutFrom.Own) else Err(TooWide.NoDevice("gpu"))
+        Audio(_) => if reach.audio then Ok(CutFrom.Own) else Err(TooWide.NoDevice("audio"))
+
+fn check_subtree(tree: @Subtree, reach: @SessionReach) -> Result<CutFrom, TooWide>
+    let path: StrView = tree.path.as_view()
+    let at: i64 = match reach.mount_of(path)
+        Some(i) => i
+        None => return Err(TooWide.OutsideView(string_from(path)))
+    let held: u32 = reach.mounts[at].access.rights()
+    for right in NAMESPACE_RIGHTS
+        if (tree.rights & right.bit) != 0 and (held & right.bit) == 0
+            return Err(TooWide.MoreRights(string_from(path), right.word))
+    Ok(CutFrom.Mount(at))
+
+# What svcd cuts each of `caps` from, in their order; the first that is too
+# wide otherwise.
+pub fn check_caps(caps: @Vec<UserCap>, reach: @SessionReach) -> Result<Vec<CutFrom>, TooWide>
+    var cuts: Vec<CutFrom> = vec_new<CutFrom>()
+    for i in 0..caps.len()
+        cuts.push(check_cap(@caps[i], reach)?)
+    Ok(cuts)
