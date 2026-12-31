@@ -2,7 +2,8 @@
 # working directory and home, and the failures it names with their fix.
 #
 # `linux` alone is an Alpine shell; `linux CMD ARGS...` runs one command.
-# Both run in the login's Alpine root, with its home at the same path.
+# Both run in the login's Alpine root, with its home at the same path, as
+# the login's own account, or as root after `--root`.
 # `-p HOST:GUEST` before either publishes a port of it on the host.
 
 import ritzlib.errno { Errno }
@@ -19,7 +20,7 @@ import libvm.memory { memory_of_mib }
 import oci.publish { PortPublish, parse_publish }
 
 import lib.accounts { Login }
-import lib.args { ARGV_CAP, Bind }
+import lib.args { ARGV_CAP, Bind, GuestUser }
 import lib.guestpath { Binds, PathBuf, guest_absolute }
 import lib.etcnet { NamesError }
 import lib.island { IslandError, DEFAULT_PATH }
@@ -44,8 +45,8 @@ const HOME_DIR: StrView = "/home"
 const HOME_PREFIX: StrView = "/home/"
 # Where the guest searches for a command, as Alpine's /etc/profile has it.
 pub const GUEST_PATH: StrView = DEFAULT_PATH
-# The shell `linux` opens, and its prompt: `alpine:~# ` at home, as the
-# island's root.
+# The shell `linux` opens, and its prompt: `alpine:~$ ` at home, with `#`
+# for root.
 pub const SHELL: StrView = "/bin/sh"
 pub const PROMPT: StrView = "alpine:\\w\\$ "
 # The guest kernel `lx` and `linux` load.
@@ -63,13 +64,15 @@ pub const KERNEL_VAR: StrView = "LX_KERNEL"
 
 # This program, by its installed path: `linux -p` runs its island as another.
 pub const LINUX_PATH: StrView = "/bin/linux"
+# Run as the Alpine root's own root, which installs packages.
+const ROOT_FLAG: StrView = "--root"
 # `-p HOST:GUEST[/tcp|/udp]`, any number of times.
 const PUBLISH_FLAG: StrView = "-p"
 # `--port-file FILE`: write the island's lx0 address to FILE, a host path.
 # `linux -p` gives it to the `linux` it starts.
 pub const PORT_FILE_FLAG: StrView = "--port-file"
 pub const END_OF_FLAGS: StrView = "--"
-const USAGE_FIX: StrView = "fix: linux [-p HOST:GUEST[/udp]]... [--] [CMD [ARGS...]]"
+const USAGE_FIX: StrView = "fix: linux [--root] [-p HOST:GUEST[/udp]]... [--] [CMD [ARGS...]]"
 
 # What `linux` was asked to do.
 pub enum Invocation
@@ -78,6 +81,7 @@ pub enum Invocation
 
 # The words after `linux`, read.
 pub struct LinuxRun
+    user: GuestUser                 # who its first process runs as
     publishes: Vec<PortPublish>     # -p, in order
     port_file: Option<StrView>      # --port-file: a view of the caller's word
     invocation: Invocation
@@ -91,6 +95,9 @@ impl LinuxRun
         out.push("linux")
         out.push(PORT_FILE_FLAG)
         out.push(port_file)
+        match self.user
+            Session => pass
+            Root => out.push(ROOT_FLAG)
         match self.invocation
             Shell => pass
             Run(words) =>
@@ -173,8 +180,8 @@ impl LinuxError
             Unpack(_, _) => "fix: remove that directory and run `linux` again"
             NoVirt(_) => "fix: turn on virtualization in the firmware, or give qemu `-cpu host` (KVM) or `+svm,+npt` (TCG)"
             NoLx(_) => "fix: rebuild the image with projects/lx"
-            FetchFailed(_) => "fix: connect the network, or copy the .apk into your home and run `linux apk add --allow-untrusted ~/<file>.apk`"
-            NotFound(_) => "fix: install it with `linux apk add`, or name it by its path"
+            FetchFailed(_) => "fix: connect the network, or copy the .apk into your home and run `linux --root apk add --allow-untrusted ~/<file>.apk`"
+            NotFound(_) => "fix: install it with `linux --root apk add`, or name it by its path"
             Unreadable(_, _) => "fix: check the file exists and is readable"
             NoInterp(_, _) => "fix: install the interpreter the script's first line names"
             TooManyArgs(_) => "fix: pass fewer arguments, or run them from `linux sh -c '...'`"
@@ -196,7 +203,8 @@ impl LinuxError
 # guest takes.
 pub fn parse_linux(args: Span<StrView>) -> Result<LinuxRun, LinuxError>
     var run = LinuxRun {
-        publishes: vec_new<PortPublish>(), port_file: None, invocation: Invocation.Shell,
+        user: GuestUser.Session, publishes: vec_new<PortPublish>(), port_file: None,
+        invocation: Invocation.Shell,
     }
     var at: i64 = 1
     while at < args.len and args[at].starts_with("-")
@@ -204,6 +212,10 @@ pub fn parse_linux(args: Span<StrView>) -> Result<LinuxRun, LinuxError>
         if flag.eq(END_OF_FLAGS)
             at += 1
             break
+        if flag.eq(ROOT_FLAG)
+            run.user = GuestUser.Root
+            at += 1
+            continue
         if not flag.eq(PUBLISH_FLAG) and not flag.eq(PORT_FILE_FLAG)
             return Err(LinuxError.UnknownFlag(flag))
         if at + 1 >= args.len
@@ -263,9 +275,10 @@ pub struct AlpineHome
     root: String            # the host directory that is the guest's `/`
 
 impl AlpineHome
-    # The login as an account of its root; None when its home names none.
-    pub fn account(self: @AlpineHome) -> Option<Login>
-        Login.at(self.home.as_view())
+    # The login, whose id is `id`, as an account of its root; None when its
+    # home names none.
+    pub fn account(self: @AlpineHome, id: u32) -> Option<Login>
+        Login.at(self.home.as_view(), id)
 
     # A new file `name` in the home, beside the root: outside what the root
     # shows as its own.

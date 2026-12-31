@@ -1543,7 +1543,7 @@ lists the one it connects with first.
 
 A session's `user` right reaches its own services and nothing of the
 system's, not even `view`. authd seeds it with INHERIT, so what the session
-starts has it and an exact-caps app does not. A display session takes 27
+starts has it and an exact-caps app does not. A display session takes 28
 of a spawn's 32 seeds (USERS.md), which leaves room for it.
 
 **Elevation.** ELEVATION.md's `Service` kind is how a user acts on a system

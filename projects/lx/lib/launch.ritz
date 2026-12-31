@@ -29,9 +29,10 @@ import lib.progfile { ProgramFile }
 import lib.hostnet { join_bridge }
 import lib.ident { AccountFiles }
 import lib.island { confine }
-import lib.layout { ACCOUNT_FILE_BYTES }
+import lib.layout { ACCOUNT_FILE_BYTES, SESSION_UID }
 import lib.linuxcmd { AlpineHome, LinuxError, GUEST_PATH, PROMPT, SHELL }
 import lib.nic { BRIDGE_PREFIX, Nic }
+import lib.session_owner { OWNERS_DIR, parse_owner, read_session_owner }
 import lib.vfhost { GuestVf }
 import lib.vmrun { GuestReport, RunError, run }
 
@@ -105,15 +106,22 @@ pub fn guest_env(home: StrView) -> GuestEnv
 # process confines itself to the guest's root: the store is outside it.
 pub fn account_files(accounts: Accounts) -> AccountFiles
     match accounts
-        Session => session_account_files(@ACCOUNT_STORES)
+        Session => session_account_files(@ACCOUNT_STORES, OWNERS_DIR)
         Image => AccountFiles.none()
 
-# The account files a session lists: the first of `stores` that is there,
-# or the fixed session user when it names no account or this process can
-# reach none, as a login session cannot.
-pub fn session_account_files(stores: [StrView]) -> AccountFiles
+# The account files a session lists: the first of `stores` that is there.
+# When it names no account, or this process can reach none, as a login
+# session cannot, they are its owner's, from the record under `owners`; with
+# no record, the fixed session user's.
+pub fn session_account_files(stores: [StrView], owners: StrView) -> AccountFiles
     let files: AccountFiles = stored_accounts(stores)
-    if files.passwd.is_empty() then AccountFiles.session_user() else files
+    if not files.passwd.is_empty()
+        return files
+    owner_account_files(owners).unwrap_or(AccountFiles.session_user())
+
+fn owner_account_files(owners: StrView) -> Option<AccountFiles>
+    let record: String = read_session_owner(owners)?
+    AccountFiles.of_owner(parse_owner(record.as_view())?)
 
 # The account files made from the first of `stores` that is there. No text
 # when none is, or when that one can't be used, which stderr says.
@@ -166,12 +174,23 @@ impl IslandEtc
                 write_resolver(root, etc.dns)?
                 add_accounts(root, etc.login, @etc.stored)
 
-# What the Alpine root of `home` needs. Make it before the process confines
-# itself to that root: authd's store is outside it.
-pub fn alpine_etc(home: @AlpineHome, dns: Option<[4]u8>) -> IslandEtc
+# What the Alpine root of `home`, the login `account`'s, needs. Make it
+# before the process confines itself to that root: authd's store is outside
+# it.
+pub fn alpine_etc(home: @AlpineHome, account: u32, dns: Option<[4]u8>) -> IslandEtc
     IslandEtc.Alpine(LoginEtc {
-        login: home.account(), stored: stored_accounts(@ACCOUNT_STORES), dns: dns,
+        login: home.account(account), stored: stored_accounts(@ACCOUNT_STORES), dns: dns,
     })
+
+# The id of the account whose login session this process is in, from its
+# record under `owners`; outside one, the fixed session user's.
+pub fn session_uid(owners: StrView) -> u32
+    let record: String = match read_session_owner(owners)
+        Some(text) => text
+        None => return SESSION_UID as u32
+    match parse_owner(record.as_view())
+        Some(owner) => owner.id
+        None => SESSION_UID as u32
 
 # Run the guest with the terminal raw and the foreground marked Linux: lxk
 # is the line discipline, so Ctrl-C reaches the guest. A guest with a root

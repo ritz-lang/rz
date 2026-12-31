@@ -8,6 +8,9 @@
  * ends "c6: root done <passed>/<checks>". A row only root can run is named
  * in the other pass as "c6: skipped <row>: needs root", and in root's as
  * "c6: ran <row> as root", so a skip can't pass for a pass.
+ * `c6test home DIR` is the checks of files by name alone, made in /tmp and
+ * then in DIR, which is on another mount; it ends "c6: home done
+ * <passed>/<checks>".
  *
  * gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 \
  *     -fno-stack-protector -ffreestanding -o c6test c6test.c
@@ -7839,6 +7842,51 @@ static void test_exec_while_the_leader_waits(void) {
 
 static void test_mq_signalled(void);
 
+/* `c6test word W`: exits with W's digit when it was given WORD=W too, else
+   99. */
+static int exec_word(u64 *sp) {
+    char **argv = (char **)(sp + 1);
+    char **envp = argv + sp[0] + 1;
+    char want[] = "WORD=0";
+    want[5] = argv[2][0];
+    int whole = envp[0] != 0 && len(envp[0]) == len(want) && has(envp[0], len(envp[0]), want);
+    return whole && envp[1] == 0 ? argv[2][0] - '0' : 99;
+}
+
+#define EXEC_WORDS 4
+#define EXEC_WORD_ROUNDS 100
+
+/* EXEC_WORDS processes that each exec c6test over and over, with a word of
+   their own. How many of the execs did not run with theirs. */
+static int execs_at_once(void) {
+    i64 callers[EXEC_WORDS];
+    for (int w = 0; w < EXEC_WORDS; w++) {
+        callers[w] = sys0(SYS_fork);
+        if (callers[w] != 0) {
+            continue;
+        }
+        char word[] = "1", env[] = "WORD=1";
+        word[0] = env[5] = (char)('1' + w);
+        int bad = 0;
+        for (int i = 0; i < EXEC_WORD_ROUNDS; i++) {
+            i64 child = sys0(SYS_fork);
+            if (child == 0) {
+                char *argv[] = {"c6test", "word", word, 0};
+                char *envp[] = {env, 0};
+                sys3(SYS_execve, "/proc/self/exe", argv, envp);
+                sys1(SYS_exit_group, 98);
+            }
+            bad += status_of(child) != (w + 1) << 8;
+        }
+        sys1(SYS_exit_group, bad);
+    }
+    int bad = 0;
+    for (int w = 0; w < EXEC_WORDS; w++) {
+        bad += status_of(callers[w]) >> 8;
+    }
+    return bad;
+}
+
 static int exec_smp_checks(void) {
     const char *self = "/proc/self/exe";
     int status = exec_case(3, 0, 1, 0, self, 0);
@@ -7864,6 +7912,8 @@ static int exec_smp_checks(void) {
     sys1(SYS_unlink, empty);
     test_exec_while_the_leader_waits();
     test_mq_signalled();
+    int bad = execs_at_once();
+    check("execs on four vCPUs at once each run with their own words", bad == 0, bad);
     return tally("exec-smp ");
 }
 
@@ -8108,6 +8158,212 @@ static void test_mq_signalled(void) {
           status);
 }
 
+#define EXDEV 18
+#define O_DIRECTORY_K 0x10000
+
+/* Whether `path` is one file by every number that names it: stat's, fstat's
+ * of a new descriptor and its directory entry `name` in `dir` agree, and it
+ * is the caller's. Its number, or 0. */
+static u64 named_file(const char *path, const char *dir, const char *name) {
+    u64 st[18] = {0}, open_st[18] = {0};
+    i64 r = sys2(SYS_stat, path, st);
+    i64 fd = sys3(SYS_open, path, 0, 0);
+    sys2(SYS_fstat, fd, open_st);
+    sys1(SYS_close, fd);
+    u64 listed = 0;
+    i64 at_dir = sys3(SYS_open, dir, O_DIRECTORY_K, 0);
+    i64 n;
+    while (listed == 0 && (n = sys3(SYS_getdents64, at_dir, buf, sizeof(buf))) > 0) {
+        for (i64 at = 0; at < n; at += *(unsigned short *)(buf + at + 16)) {
+            const char *entry = buf + at + 19;
+            if (len(entry) == len(name) && has(entry, len(entry), name)) {
+                listed = *(u64 *)(buf + at);
+            }
+        }
+    }
+    sys1(SYS_close, at_dir);
+    int mine = (st[3] >> 32) == (u64)sys0(SYS_getuid);
+    return r == 0 && mine && st[1] == open_st[1] && st[1] == listed ? st[1] : 0;
+}
+
+static i64 links_of(const char *path) {
+    u64 st[18] = {0};
+    i64 r = sys2(SYS_stat, path, st);
+    return r < 0 ? r : (i64)st[2];
+}
+
+/* Two names of one file, then one: the file keeps its number, its owner and
+ * its pages, and a new file of the name that went is another file. */
+static void test_names_of_a_linked_file(void) {
+    i64 fd = page_file("c6n-a", 'a');
+    volatile char *map = map_shared(fd, PROT_RW);
+    u64 first = named_file("c6n-a", ".", "c6n-a");
+    i64 r = sys2(SYS_link, "c6n-a", "c6n-b");
+    u64 second = named_file("c6n-b", ".", "c6n-b");
+    check("names: a linked file has one number by both", r == 0 && first != 0 && second == first, r);
+    r = links_of("c6n-a");
+    check("names: and two links", r == 2, r);
+    r = sys1(SYS_unlink, "c6n-a");
+    check("names: with one name unlinked it has one", r == 0 && links_of("c6n-b") == 1, links_of("c6n-b"));
+    check("names: and the same number", named_file("c6n-b", ".", "c6n-b") == first, 0);
+    i64 fresh = page_file("c6n-a", 'n');
+    volatile char *newer = map_shared(fresh, PROT_RW);
+    u64 third = named_file("c6n-a", ".", "c6n-a");
+    check("names: a new file of the unlinked name is another", third != 0 && third != first && newer[0] == 'n', newer[0]);
+    i64 other = sys3(SYS_open, "c6n-b", 2, 0);
+    volatile char *again = map_shared(other, PROT_RW);
+    map[1] = 'm';
+    check("names: the name left maps the file's pages", again[0] == 'a' && again[1] == 'm', again[1]);
+    sys2(SYS_munmap, again, 4096);
+    sys2(SYS_munmap, newer, 4096);
+    sys2(SYS_munmap, map, 4096);
+    sys1(SYS_close, other);
+    sys1(SYS_close, fresh);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, "c6n-a");
+    sys1(SYS_unlink, "c6n-b");
+}
+
+/* A file renamed, then the directory it is in, with a shared mapping of it:
+ * its new name is the same file. */
+static void test_names_of_a_renamed_file(void) {
+    sys2(SYS_mkdir, "c6n-dir", 0755);
+    i64 fd = page_file("c6n-dir/f", 'd');
+    volatile char *map = map_shared(fd, PROT_RW);
+    i64 r = sys2(SYS_rename, "c6n-dir/f", "c6n-dir/g");
+    i64 named = sys3(SYS_open, "c6n-dir/g", 2, 0);
+    volatile char *again = map_shared(named, PROT_RW);
+    map[0] = 'm';
+    check("names: a renamed file maps the same pages", r == 0 && again[0] == 'm', again[0]);
+    check("names: and is one file by its new name", named_file("c6n-dir/g", "c6n-dir", "g") != 0, 0);
+    sys2(SYS_munmap, again, 4096);
+    sys1(SYS_close, named);
+
+    sys2(SYS_link, "c6n-dir/g", "c6n-out");
+    u64 before = named_file("c6n-out", ".", "c6n-out");
+    r = sys2(SYS_rename, "c6n-dir", "c6n-moved");
+    named = sys3(SYS_open, "c6n-moved/g", 2, 0);
+    again = map_shared(named, PROT_RW);
+    map[1] = 'q';
+    check("names: a file under a renamed directory maps the same pages", r == 0 && again[1] == 'q', again[1]);
+    u64 inside = named_file("c6n-moved/g", "c6n-moved", "g");
+    u64 outside = named_file("c6n-out", ".", "c6n-out");
+    check("names: and is still its link outside", before != 0 && inside == before && outside == before, r);
+    sys1(SYS_unlink, "c6n-out");
+    r = links_of("c6n-moved/g");
+    check("names: until that is unlinked", r == 1, r);
+    sys2(SYS_munmap, again, 4096);
+    sys2(SYS_munmap, map, 4096);
+    sys1(SYS_close, named);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, "c6n-moved/g");
+    sys1(SYS_rmdir, "c6n-moved");
+}
+
+/* truncate(2) under a shared mapping cuts the pages of the file it names,
+ * and gives them back as zeros when it grows. */
+static void test_names_truncated(void) {
+    i64 fd = page_file("c6n-cut", 'c');
+    volatile char *map = map_shared(fd, PROT_RW);
+    map[0] = 'm';
+    i64 r = sys2(SYS_truncate, "c6n-cut", 0);
+    i64 died = touch_dies_of(map);
+    check("names: a file truncated by name faults under its mapping", r == 0 && died == SIGBUS, died);
+    r = sys2(SYS_truncate, "c6n-cut", 4096);
+    died = touch_dies_of(map);
+    check("names: and comes back as zeros grown by name", r == 0 && died == 0 && map[0] == 0, died);
+    check("names: the same file", named_file("c6n-cut", ".", "c6n-cut") != 0, 0);
+    sys2(SYS_munmap, map, 4096);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, "c6n-cut");
+}
+
+/* The program `hold` runs: a byte to say it runs, then until stdin ends. */
+static int hold(void) {
+    char c = 'h';
+    sys3(SYS_write, 1, &c, 1);
+    sys3(SYS_read, 0, &c, 1);
+    return 0;
+}
+
+/* A running program is not written by any name of its file. */
+static void test_names_of_a_running_program(void) {
+    i64 me = sys3(SYS_open, "/proc/self/exe", 0, 0);
+    int copied = copy_file_to(me, "c6n-prog");
+    sys1(SYS_close, me);
+    i64 linked = sys2(SYS_link, "c6n-prog", "c6n-prog-link");
+    int to_child[2] = {-1, -1};
+    int from_child[2] = {-1, -1};
+    sys1(SYS_pipe, to_child);
+    sys1(SYS_pipe, from_child);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys2(SYS_dup2, to_child[0], 0);
+        sys2(SYS_dup2, from_child[1], 1);
+        sys1(SYS_close, to_child[1]);
+        const char *argv[] = {"c6test", "hold", 0};
+        sys3(SYS_execve, "c6n-prog", argv, 0);
+        sys1(SYS_exit, 99);
+    }
+    sys1(SYS_close, to_child[0]);
+    sys1(SYS_close, from_child[1]);
+    char ready = 0;
+    sys3(SYS_read, from_child[0], &ready, 1);
+    i64 w = sys3(SYS_open, "c6n-prog", 01, 0);
+    check("names: a running program does not open for writing", copied == 0 && ready == 'h' && w == -ETXTBSY, w);
+    w = sys3(SYS_open, "c6n-prog-link", 01, 0);
+    check("names: nor by its other name", linked == 0 && w == -ETXTBSY, w);
+    i64 cut = sys2(SYS_truncate, "c6n-prog-link", 0);
+    check("names: nor truncate by it", cut == -ETXTBSY, cut);
+    sys1(SYS_close, to_child[1]);
+    int status = status_of(child);
+    check("names: the program ran", status == 0, status);
+    sys1(SYS_close, from_child[0]);
+    sys1(SYS_unlink, "c6n-prog");
+    sys1(SYS_unlink, "c6n-prog-link");
+}
+
+/* The checks of files by name, made in directory `dir`, which is not the
+ * working directory afterwards. */
+static void test_names_in(const char *dir) {
+    out("c6: names in ");
+    out(dir);
+    out("\n");
+    i64 back = sys3(SYS_open, ".", O_DIRECTORY_K, 0);
+    i64 r = sys1(SYS_chdir, dir);
+    check("names: the directory to make files in", r == 0, r);
+    test_names_of_a_linked_file();
+    test_names_of_a_renamed_file();
+    test_names_truncated();
+    test_names_of_a_running_program();
+    sys1(SYS_fchdir, back);
+    sys1(SYS_close, back);
+}
+
+/* A file does not move or link to another mount: rename and link are EXDEV,
+ * for a directory too, and leave it where it was. */
+static void test_names_across_mounts(void) {
+    sys2(SYS_mkdir, "c6n-far", 0755);
+    sys1(SYS_close, page_file("c6n-far/f", 'f'));
+    i64 r = sys2(SYS_rename, "c6n-far/f", "/tmp/c6n-far");
+    check("names: a file does not move to another mount", r == -EXDEV, r);
+    r = sys2(SYS_rename, "c6n-far", "/tmp/c6n-far");
+    check("names: nor its directory", r == -EXDEV, r);
+    r = sys2(SYS_link, "c6n-far/f", "/tmp/c6n-far");
+    check("names: nor does it link there", r == -EXDEV, r);
+    check("names: and it is where it was", named_file("c6n-far/f", "c6n-far", "f") != 0, 0);
+    sys1(SYS_unlink, "c6n-far/f");
+    sys1(SYS_rmdir, "c6n-far");
+}
+
+static int home_checks(const char *dir) {
+    test_names_in("/tmp");
+    test_names_in(dir);
+    sys1(SYS_chdir, dir);
+    test_names_across_mounts();
+    return tally("home ");
+}
+
 int main(void) {
     test_mq_signalled();
     test_eventfd();
@@ -8183,6 +8439,7 @@ int main(void) {
     test_shared_file_under_renamed_dir();
     test_linked_file_under_renamed_dir();
     test_unlinked_name_under_renamed_dir();
+    test_names_in("/tmp");
     test_limits();
     test_pipe_sizes();
     test_pipe_count();
@@ -8290,6 +8547,15 @@ void start_c(u64 *sp) {
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "alone")) {
         sys1(SYS_exit_group, exec_alone(sp));
+    }
+    if (sp[0] > 2 && has(argv[1], len(argv[1]), "word")) {
+        sys1(SYS_exit, exec_word(sp));
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "hold")) {
+        sys1(SYS_exit, hold());
+    }
+    if (sp[0] > 2 && has(argv[1], len(argv[1]), "home")) {
+        sys1(SYS_exit, home_checks(argv[2]));
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "root")) {
         sys1(SYS_exit, root_checks());

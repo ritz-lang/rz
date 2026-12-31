@@ -325,9 +325,10 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   reaches. A login session gets sixteen ([`../../authd/lib/view.ritz`](../../authd/lib/view.ritz)):
   `/bin`, `/etc`, `/share`, `/sys/boot`, `/sys/proc`, `/lib`, `/src`,
   `/sys/cpu`, `/sys/mem`, `/sys/net/links`, `/sys/net/procs`, `/run/etc` and
-  `/var/etc` read-only, `/dev`, its home and `/tmp` read-write. The
-  directories above a mount (`/`, `/home`, `/sys`, `/sys/net`, `/run`,
-  `/var`) can be listed, stat'ed and entered, and show only the names that
+  `/var/etc` read-only, `/dev`, its home and `/tmp` read-write. authd and
+  sshd add `/run/authd/owners/<id>` read-only, the record of whose session it
+  is. The directories above a mount (`/`, `/home`, `/sys`, `/sys/net`, `/run`,
+  `/run/authd/owners`, `/var`) can be listed, stat'ed and entered, and show only the names that
   lead to a mount.
 - **Not gated today:** which binary in the namespace a spawn may start
   (spawning needs JOB SPAWN, not a per-binary right), and `FbInfo`.
@@ -515,7 +516,11 @@ Harland is POSIX-*shaped*, not POSIX. The strategy is
   - the VM itself (boot memory, vCPUs, the run loop, the hypercall ring) is
     [`../libvm`](../libvm), which knows nothing of Linux: `lx` answers its
     guest's own requests through `libvm.serve`'s `ExitHandler`;
-  - `linux` opens an Alpine shell; `linux CMD...` runs one command; either
+  - `linux` opens an Alpine shell; `linux CMD...` runs one command. Both run
+    as the login's account, by its name and id
+    ([`../../authd/lib/session_owner.ritz`](../../authd/lib/session_owner.ritz)).
+    `linux --root [CMD...]` runs as the Alpine root's own root, which
+    installs packages: `linux --root apk add tree`. Each
     is a port on netd's lx0 bridge, with an address of its own, and
     `linux -p HOST:GUEST` publishes a port of it on the host
     ([`OCI.md`](OCI.md) section 5);

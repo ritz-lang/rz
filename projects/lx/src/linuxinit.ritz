@@ -14,9 +14,9 @@
 #     gets one SIGWINCH when it grows to 50x160 and shows on prism's
 #     screen every letter of a line typed wider than that; a guest that
 #     reads two files ahead and then reads
-#     the bytes the host and a second guest wrote over them; and `apk add`
-#     of a package from the test's mirror,
-#     refused until the guest trusts the mirror's CA, which then runs.
+#     the bytes the host and a second guest wrote over them; and `linux
+#     --root apk add` of a package from the test's mirror, refused until the
+#     guest trusts the mirror's CA, which the account then runs.
 #     Last, rzsh runs Linux programs by name, opted in by ~/.rzshrc: a
 #     native echo piped into Linux wc, an exit code and a Ctrl-C'd sleep
 #     back in `$?`. `linux id` names an account of the image's authd store.
@@ -25,16 +25,17 @@
 #     moving to the other vCPU at its exec while the shell waits.
 #   stage=persisted a reboot of the same /home: the package installed by
 #     the install stage runs without being fetched again.
-#   stage=net the guest sees its interfaces: guest/nettest's checks of
+#   stage=net the guest sees its interfaces: guest/nettest's checks, as root, of
 #     /proc/net/dev, the interface ioctls and AF_INET6 servers pass, and
-#     `ip addr` and `ifconfig` show eth0 on netd's lx0 bridge. `nc -l` on
+#     `ip addr` and `ifconfig` show eth0 on netd's lx0 bridge, which the
+#     account pings. `nc -l` on
 #     127.0.0.1 serves a client in the same guest, again after it exits and
 #     after one is killed. Then apk adds
 #     network and build tools. curl, wget and git refuse the untrusted server; curl and
 #     wget fetch over HTTPS and git clones a project for make and Python to check,
 #     then `nc -l` serves one connection, which the fixture makes through
 #     QEMU's hostfwd and `linux -p`.
-#   stage=serve a shell started with `linux -p 8080:80` has an address of
+#   stage=serve a shell started with `linux --root -p 8080:80` has an address of
 #     its own and runs `apk add nginx` and nginx, as the package sets it up,
 #     on the default memory. The host fetches a page from it through QEMU's
 #     hostfwd. A root whose /etc is gone still starts, to be mended; and the
@@ -71,7 +72,9 @@ const RAW_NOTE: StrView = "/home/harland/raw"
 const RAW_KEY_AFTER_MS: i64 = 1500
 const RAW_JOB: StrView = "stty -icanon -echo; echo raw-$((6 * 7)); sleep 3; echo hi >~/raw; head -c 1 >/dev/null; stty icanon echo; echo raw-done\n"
 const LINUX: StrView = "/bin/linux"
-const PROMPT: StrView = "alpine:~# "
+# ash's prompt in the home, for the account and for root.
+const PROMPT: StrView = "alpine:~$ "
+const ROOT_PROMPT: StrView = "alpine:~# "
 # Polls of 20 ms. Unpacking the root under TCG is the slow step.
 const FIRST_POLLS: i64 = 30000
 const TOOL_INSTALL_POLLS: i64 = 100000
@@ -428,19 +431,19 @@ fn vfork_storm() -> Result<(), InitError>
 # output, never for time: under TCG a timed wait can run far past its
 # length.
 fn run_line(guest: @Guest, seen: @&Transcript, line: StrView, mark: StrView) -> bool
-    run_line_within(guest, seen, line, mark, POLLS)
+    run_line_within(guest, seen, line, mark, PROMPT, POLLS)
 
-# run_line with `polls` for each of its waits.
+# run_line at a shell that prompts with `prompt`, and `polls` for each wait.
 fn run_line_within(
-    guest: @Guest, seen: @&Transcript, line: StrView, mark: StrView, polls: i64
+    guest: @Guest, seen: @&Transcript, line: StrView, mark: StrView, prompt: StrView, polls: i64
 ) -> bool
-    let prompts: i64 = seen.count(PROMPT)
+    let prompts: i64 = seen.count(prompt)
     if not send(@guest.pty, line)
         return false
     let master: @Fd = guest.pty.master_fd()
     if not seen.wait_line(master, mark, polls)
         return false
-    seen.wait_count(master, PROMPT, prompts + 1, polls)
+    seen.wait_count(master, prompt, prompts + 1, polls)
 
 # The serial line's record of how late a Ctrl-C'd job ends: when the press
 # was sent, and when the prompt after it was seen, in milliseconds since
@@ -644,7 +647,7 @@ enum InitError
 # apk refuses the mirror until the guest's own bundle has its CA.
 fn trust_the_mirror() -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
-    if not refuses(["linux", "apk", "update"], APK_REFUSES, @&seen)
+    if not refuses(["linux", "--root", "apk", "update"], APK_REFUSES, @&seen)
         return Err(InitError.Step("apk took a mirror whose CA it does not know"))
     eprint("\nlinuxinit: unknown CA refused\n")
     add_mirror_ca()
@@ -655,7 +658,8 @@ fn add_mirror_ca() -> Result<(), InitError>
     match copy_file(CA_IMAGE, CA_HOME, FILE_MODE)
         Ok(_) => pass
         Err(_) => return Err(InitError.Step("copy the CA home"))
-    if not exited_with(one_shot(["linux", "sh", "-c", TRUST_CA], "ca-trusted", POLLS, @&seen), 0)
+    let trust: [StrView] = ["linux", "--root", "sh", "-c", TRUST_CA]
+    if not exited_with(one_shot(trust, "ca-trusted", POLLS, @&seen), 0)
         return Err(InitError.Step("add the CA to the guest's bundle"))
     Ok(())
 
@@ -668,12 +672,12 @@ fn refuses(words: [StrView], why: StrView, seen: @&Transcript) -> bool
 fn install_package(mirror: u16) -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
     let line: String = set_repository(mirror)
-    var repo: [4]StrView = ["linux", "sh", "-c", line.as_view()]
-    if not exited_with(one_shot(@repo, "repository-set", POLLS, @&seen), 0)
+    let repo: [StrView] = ["linux", "--root", "sh", "-c", line.as_view()]
+    if not exited_with(one_shot(repo, "repository-set", POLLS, @&seen), 0)
         return Err(InitError.Step("set the repository"))
     trust_the_mirror()?
-    var add: [5]StrView = ["linux", "apk", "add", "--no-progress", PACKAGE]
-    if not exited_with(one_shot(@add, APK_DONE, FIRST_POLLS, @&seen), 0)
+    let add: [StrView] = ["linux", "--root", "apk", "add", "--no-progress", PACKAGE]
+    if not exited_with(one_shot(add, APK_DONE, FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("apk add"))
     if not seen.has_text(INSTALLING)
         return Err(InitError.Step("apk installed nothing"))
@@ -843,11 +847,11 @@ fn after_reboot() -> Result<(), InitError>
 fn install_net_tools() -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
     # Python loads the library from source. Skip Alpine’s optional bytecode archive.
-    let add: [12]StrView = [
-        "linux", "apk", "add", "--no-progress", "git", "curl",
+    let add: [StrView] = [
+        "linux", "--root", "apk", "add", "--no-progress", "git", "curl",
         "make", "tcc", "musl-dev", "binutils", "python3", "!python3-pyc"
     ]
-    if not exited_with(one_shot(@add, APK_DONE, TOOL_INSTALL_POLLS, @&seen), 0)
+    if not exited_with(one_shot(add, APK_DONE, TOOL_INSTALL_POLLS, @&seen), 0)
         return Err(InitError.Step("apk add network and build tools"))
     eprint("\nlinuxinit: net tools ok\n")
     Ok(())
@@ -921,8 +925,8 @@ fn interfaces() -> Result<(), InitError>
         Ok(_) => pass
         Err(_) => return Err(InitError.Step("copy nettest home"))
     var seen: Transcript = Transcript.new()
-    let checks: [2]StrView = ["linux", NETTEST]
-    if not exited_with(one_shot(@checks, "nettest: done", FIRST_POLLS, @&seen), 0)
+    let checks: [StrView] = ["linux", "--root", NETTEST]
+    if not exited_with(one_shot(checks, "nettest: done", FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("nettest"))
     let ip: [3]StrView = ["linux", "ip", "addr"]
     if not exited_with(one_shot(@ip, IP_ADDR_PORT, FIRST_POLLS, @&seen), 0)
@@ -950,25 +954,25 @@ fn net_boot(fixture: u16, untrusted: u16) -> Result<(), InitError>
     build_project(fixture)?
     serve_one()
 
-# Type `line` at the shell; `step` failed unless its status was 0.
+# Type `line` at root's shell; `step` failed unless its status was 0.
 fn shell_step(
     guest: @Guest, seen: @&Transcript, line: StrView, step: StrView
 ) -> Result<(), InitError>
     var typed: String = string_new()
     format_into(@&typed, "{line}; echo status-$?\n")
     seen.clear()
-    if run_line_within(guest, seen, typed.as_view(), "status-0", FIRST_POLLS)
+    if run_line_within(guest, seen, typed.as_view(), "status-0", ROOT_PROMPT, FIRST_POLLS)
         return Ok(())
     Err(InitError.Step(step))
 
 # nginx in a shell with a published port, until the host has fetched a page.
 fn serve_nginx(mirror: u16) -> Result<(), InitError>
-    let words: [StrView] = ["linux", "-p", WEB_PUBLISH]
+    let words: [StrView] = ["linux", "--root", "-p", WEB_PUBLISH]
     var guest: Guest = match spawn_linux(words, true)
         Some(g) => g
         None => return Err(InitError.Step("spawn the shell with a port"))
     var seen: Transcript = Transcript.new()
-    if not seen.wait_text(guest.pty.master_fd(), PROMPT, FIRST_POLLS)
+    if not seen.wait_text(guest.pty.master_fd(), ROOT_PROMPT, FIRST_POLLS)
         return Err(InitError.Step("the shell with a port never prompted"))
     let repository: String = set_repository(mirror)
     shell_step(@guest, @&seen, repository.as_view(), "set the repository")?
@@ -997,7 +1001,7 @@ fn serve_nginx(mirror: u16) -> Result<(), InitError>
 # The nginx account its package added is in the root for the next `linux`.
 fn nginx_stays() -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
-    let check: [StrView] = ["linux", "nginx", "-t"]
+    let check: [StrView] = ["linux", "--root", "nginx", "-t"]
     if not exited_with(one_shot(check, "test is successful", FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("nginx -t in the next guest"))
     eprint("\nlinuxinit: nginx stays ok\n")
@@ -1006,10 +1010,10 @@ fn nginx_stays() -> Result<(), InitError>
 # A root with no /etc is named and still starts, so its login can mend it.
 fn broken_root_starts() -> Result<(), InitError>
     var seen: Transcript = Transcript.new()
-    let hide: [StrView] = ["linux", "sh", "-c", "mv /etc /etc.gone; echo hidden"]
+    let hide: [StrView] = ["linux", "--root", "sh", "-c", "mv /etc /etc.gone; echo hidden"]
     if not exited_with(one_shot(hide, "hidden", FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("move /etc away"))
-    let mend: [StrView] = ["linux", "mv", "/etc.gone", "/etc"]
+    let mend: [StrView] = ["linux", "--root", "mv", "/etc.gone", "/etc"]
     if not exited_with(one_shot(mend, "linux: the island's /etc/resolv.conf: ", FIRST_POLLS, @&seen), 0)
         return Err(InitError.Step("a root with no /etc did not start"))
     eprint("\nlinuxinit: broken root ok\n")

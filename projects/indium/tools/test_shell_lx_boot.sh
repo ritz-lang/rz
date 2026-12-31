@@ -19,11 +19,17 @@
 #                   may capture packets, given HYPERVISOR by authd's grant.
 #                   Its session captures a ping (/bin/capture_check, harland
 #                   svc/src/capture_check.ritz), and reaches its own home
-#                   and not /home. `linux` makes the Alpine
-#                   root in that home and opens ash; `linux apk add` installs
-#                   a package from tools/alpine_mirror.py into it, and the
-#                   package runs, by its name and by a link's. With HOME
-#                   elsewhere `linux` refuses. `lx run alpine:3.20` pulls
+#                   and not /home. It is the store's second account, so its
+#                   id is not the 1000 lx falls back on. `linux` makes the
+#                   Alpine root in that home and opens ash as harland;
+#                   `linux id` prints harland's own name and id, and a file
+#                   each user makes is its own in the next guest. c6test's
+#                   home pass (lx guest/c6test.c) links, renames, truncates
+#                   and runs files in the home as harland, and mv takes a
+#                   file and a directory out of the home and back. `linux
+#                   --root apk add` installs a package from
+#                   tools/alpine_mirror.py into the root, and the package
+#                   runs, by its name and by a link's. With HOME elsewhere `linux` refuses. `lx run alpine:3.20` pulls
 #                   from tools/oci_registry_fixture.py, which
 #                   /etc/lx/mirror names, into the image store in the
 #                   home, ~/.local/share/lx, and runs the container
@@ -36,11 +42,12 @@
 #                   `linux` and `lx` refuse, naming what the login lacks,
 #                   and make no root, and netd refuses it a capture.
 #   ssh             the same machine with sshd=on. harland, by its key, runs
-#                   `capture_check --once` and `linux uname -a`; guest is
-#                   refused both.
+#                   `capture_check --once`, `linux uname -a` and `linux id`,
+#                   which prints its own name and id; guest is refused the
+#                   capture and `linux`.
 #   desktop         the same accounts and machine with a display, in the
 #                   mode=prism-v2 the release image boots: harland logs in
-#                   at the greeter and types the capture, `linux` and
+#                   at the greeter and types the capture, `linux --root` and
 #                   `apk add` in prismterm, then logs out, and guest logs in
 #                   and is refused the capture and `linux`
 #                   (prism_m1.py linux).
@@ -66,6 +73,9 @@ HARLAND_DIR="$PROJECTS_DIR/harland"
 ADDUSER="$PROJECTS_DIR/authd/build/debug/adduser"
 GRANT="$PROJECTS_DIR/authd/build/debug/grant"
 ACCOUNT=harland
+# The administrator that makes ACCOUNT, and so has the first id.
+FIRST_ACCOUNT=operator
+ACCOUNT_ID=1001
 # An account with no grants.
 UNGRANTED=guest
 # What the login installs with apk.
@@ -102,6 +112,7 @@ for f in init rzsh linux lx lxk.elf authd login session sshd; do
 done
 CAPTURE_CHECK="$INITRAMFS_TEST/capture_check.elf"
 [ -f "$CAPTURE_CHECK" ] || { echo "FAIL: not built: $CAPTURE_CHECK"; exit 1; }
+C6TEST="$PROJECTS_DIR/lx/guest/c6test"
 TRANSCRIPT="$(python3 -I "$HARLAND_DIR/tools/oci_registry_fixture.py" fetch alpine-3.20)" \
     || setup_error "the alpine:3.20 transcript cannot be had"
 for tool in "$ADDUSER" "$GRANT"; do
@@ -146,7 +157,10 @@ LOGIN_ESP="$WORK/login-esp"
 # capability a session can hold; with a phrase, which the greeter asks a first
 # login without one for.
 mkdir -p "$WORK/authd"
-printf '%s\n' "$ACCOUNT" | "$ADDUSER" --store "$WORK/authd" --admin --phrase "harland was here" "$ACCOUNT" >/dev/null \
+printf '%s\n' "$FIRST_ACCOUNT" | "$ADDUSER" --store "$WORK/authd" --admin "$FIRST_ACCOUNT" >/dev/null \
+    || { echo "FAIL: adduser could not make the $FIRST_ACCOUNT account"; exit 1; }
+printf '%s\n' "$ACCOUNT" "$FIRST_ACCOUNT" | "$ADDUSER" --store "$WORK/authd" --as "$FIRST_ACCOUNT" --admin \
+    --phrase "harland was here" "$ACCOUNT" >/dev/null \
     || { echo "FAIL: adduser could not make the $ACCOUNT account"; exit 1; }
 printf '%s\n' "$ACCOUNT" | "$GRANT" --store "$WORK/authd" --as "$ACCOUNT" --hypervisor "$ACCOUNT" >/dev/null \
     || { echo "FAIL: grant could not give $ACCOUNT HYPERVISOR"; exit 1; }
@@ -166,7 +180,7 @@ python3 "$SCRIPT_DIR/prism_art.py" xrgb "$INDIUM_DIR/assets/indium.png" "$WORK/i
     || { echo "FAIL: the splash art did not convert"; exit 1; }
 make_esp "$LOGIN_ESP" "-- mode=login" --dir "$WORK/authd:/etc/authd" \
     --dir "$WORK/keys:/etc/sshd/authorized_keys" --file "$CAPTURE_CHECK:/bin/capture_check" \
-    --file "$WORK/lx-mirror:/etc/lx/mirror" \
+    --file "$C6TEST:/bin/c6test" --file "$WORK/lx-mirror:/etc/lx/mirror" \
     --file "$WORK/indium.xrgb:/share/indium/indium.xrgb" \
     --file "$INDIUM_DIR/assets/indium-wallpaper.png:/share/indium/indium-wallpaper.png"
 # login_volume DIR WORDS: the login volume's files and root pool as DIR,
@@ -336,14 +350,14 @@ start_registry() {
 login_boot() {
     python3 - "$WORK/shell_lx_login.log" "$TIMEOUT" "$WORK/login.argv" "$HARLAND_DIR/tools" \
         "$ACCOUNT" "$MIRROR_PORT" "$PACKAGE" "$UNGRANTED" "$CAPTURED" "$NO_CAPTURE" "$NOT_GRANTED" \
-        "$FORWARD_PORT" <<'PY'
+        "$FORWARD_PORT" "$ACCOUNT_ID" <<'PY'
 import re
 import socket
 import sys
 import time
 
 log, timeout, argv_file, tools_dir, account, mirror_port, package, ungranted = sys.argv[1:9]
-CAPTURED, NO_CAPTURE, NOT_GRANTED, forward_port = sys.argv[9:13]
+CAPTURED, NO_CAPTURE, NOT_GRANTED, forward_port, account_id = sys.argv[9:14]
 sys.path.insert(0, tools_dir)
 import login_session as login
 from shell_session import NETD_CONFIGURED, PROMPT
@@ -361,6 +375,8 @@ RELEASE = 'PRETTY_NAME="Alpine Linux v3.20"'
 SERVED = "served from a container of a login"
 # How long the host tries the published port while the container listens.
 SERVE_WAIT_S = 600
+# Fewer checks than this and c6test's home pass stopped short of its list.
+HOME_CHECKS_MIN = 40
 
 
 def refuses(home):
@@ -369,7 +385,35 @@ def refuses(home):
                        and "ran" not in ls and not any("making" in line for line in ls))
 
 
+def names_hold(ls):
+    """c6test's home pass finished and every check passed."""
+    done = [re.fullmatch(r"c6: home done (\d+)/(\d+)", line) for line in ls]
+    return (any(m and m[1] == m[2] and int(m[2]) >= HOME_CHECKS_MIN for m in done)
+            and not any(" FAIL " in line for line in ls))
+
+
 class LinuxLogin(login.Session):
+    def check_mv(self):
+        """The home is a mount of its own, so rename(2) out of it is EXDEV:
+        mv copies the file or the directory, then removes it."""
+        def moved(names, gone_from):
+            read = f"cat {names}/out {names}/tree/link; stat -c %u:%a {names}/out {names}/tree/sub/f"
+            self.run_line(f"linux sh -c '{read}; ls {gone_from}'",
+                          lambda ls: ls[:4] == ["one", "two", f"{account_id}:600", f"{account_id}:640"]
+                          and not {"out", "tree"} & set(" ".join(ls[4:]).split()),
+                          "both are there, the account's, and gone from where they were")
+
+        self.run_line("linux sh -c 'mkdir -p tree/sub; echo one > out; echo two > tree/sub/f; "
+                      "ln -s sub/f tree/link; chmod 600 out; chmod 640 tree/sub/f'",
+                      lambda ls: ls == [], "a file and a directory to move")
+        self.run_line("linux mv out tree /tmp", lambda ls: ls == [], "mv takes them out of the home")
+        moved("/tmp", HOME)
+        self.run_line(f"linux mv /tmp/out /tmp/tree {HOME}", lambda ls: ls == [], "and back into it")
+        moved(HOME, "/tmp")
+        self.run_line("linux --root mv out tree /tmp", lambda ls: ls == [], "and out again as root")
+        moved("/tmp", HOME)
+        self.run_line("linux rm -r /tmp/out /tmp/tree", lambda ls: ls == [], "removes them")
+
     def run_line(self, line, ok, what, prompt=PROMPT):
         self.con.type_line(line)
         out = self.expect(prompt)
@@ -397,16 +441,35 @@ class LinuxLogin(login.Session):
         if not opened:
             return 1
         self.run_line("echo shell-$((6 * 7)); id -u",
-                      lambda ls: "shell-42" in ls and "0" in ls, "the shell runs commands", ALPINE)
+                      lambda ls: "shell-42" in ls and account_id in ls,
+                      "the shell runs commands as the account", ALPINE)
         self.run_line("exit", lambda ls: not any("linux:" in line for line in ls), "back to rzsh")
-        self.run_line(f"linux sh -c 'echo {REPOSITORY} > /etc/apk/repositories'",
+        self.run_line("linux id", lambda ls: any(
+            line.startswith(f"uid={account_id}({account}) gid={account_id}({account})") for line in ls),
+                      "the user's own name and id")
+        self.run_line("linux --root id", lambda ls: any(line.startswith("uid=0(root)") for line in ls),
+                      "root when asked")
+        self.run_line("linux sh -c ': > /etc/mine'",
+                      lambda ls: any("Permission denied" in line for line in ls),
+                      "the user may not write root's /etc")
+        self.run_line("linux --root sh -c ': > /etc/roots; : > ~/roots'", lambda ls: ls == [],
+                      "root makes a file in /etc and one in the home")
+        self.run_line(f"linux stat -c %u:%n /etc/roots {HOME}/roots {HOME}",
+                      lambda ls: ls == ["0:/etc/roots", f"0:{HOME}/roots", f"{account_id}:{HOME}"],
+                      "each is root's in the next guest, and the home is the user's")
+        self.run_line("cp /bin/c6test c6test", lambda ls: ls == [], "takes c6test into the home")
+        self.run_line("linux chmod 755 c6test", lambda ls: ls == [], "as a program")
+        self.run_line(f"linux {HOME}/c6test home {HOME}", names_hold,
+                      "a file of the home is one file by each of its names, the account's, and stays in it")
+        self.check_mv()
+        self.run_line(f"linux --root sh -c 'echo {REPOSITORY} > /etc/apk/repositories'",
                       lambda ls: ls == [], "names the mirror")
-        self.run_line(f"linux apk add --no-progress {package}",
+        self.run_line(f"linux --root apk add --no-progress {package}",
                       lambda ls: any(f"Installing {package} " in line for line in ls)
                       and not any("ERROR" in line for line in ls), "installs the package")
         self.run_line(f"linux {package} /etc/apk",
                       lambda ls: any("directories" in line for line in ls), "the package runs")
-        self.run_line(f"linux sh -c 'cd /usr/bin; ln -s {package} beside; ln -s /usr/bin/beside linked'",
+        self.run_line(f"linux --root sh -c 'cd /usr/bin; ln -s {package} beside; ln -s /usr/bin/beside linked'",
                       lambda ls: ls == [], "links to it")
         self.run_line("linux linked /etc/apk",
                       lambda ls: any("directories" in line for line in ls),
@@ -482,7 +545,7 @@ class LinuxLogin(login.Session):
         self.answer(ungranted, ungranted)
         if not self.check(self.expect(PROMPT) is not None, f"{ungranted} logs in", self.con.buf):
             return
-        for line, name in (("linux", "linux"), ("linux apk add tree", "linux"),
+        for line, name in (("linux", "linux"), ("linux --root apk add tree", "linux"),
                            ("lx /bin/busybox true", "lx")):
             self.run_line(line, lambda ls, name=name: f"{name}: {NOT_GRANTED}" in ls
                           and not any("making" in row for row in ls), "refused, naming the grant")
@@ -529,6 +592,7 @@ ssh_boot() {
     if [ "$ok" -eq 1 ]; then
         over_ssh "$ACCOUNT" 0 "$CAPTURED" capture_check --once || ok=0
         over_ssh "$ACCOUNT" 0 "Linux " linux uname -a || ok=0
+        over_ssh "$ACCOUNT" 0 "uid=$ACCOUNT_ID($ACCOUNT) gid=$ACCOUNT_ID($ACCOUNT)" linux id || ok=0
         over_ssh "$UNGRANTED" 1 "$NO_CAPTURE" capture_check --once || ok=0
         over_ssh "$UNGRANTED" 125 "linux: $NOT_GRANTED" linux uname -a || ok=0
     else

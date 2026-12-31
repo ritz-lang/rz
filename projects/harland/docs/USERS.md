@@ -281,9 +281,17 @@ session gets those two files alone, not the machine's addresses, neighbours
 or sockets. The machine's `/tmp` is not among them: a login's `TMPDIR` is
 `~/.cache/tmp/<job>`, under its user's key. sshd loads no key, so the home
 may be locked, and its sessions get `/tmp` read-write as well. The sixteen
-mounts and the eleven other capabilities a display session can hold are 27
-of a spawn's 32 seeds. The directories above the mounts
-(`/`, `/home`, `/sys`, `/sys/net`, `/run`, `/var`) are *passages*
+mounts, the owner record's and the eleven other capabilities a display
+session can hold are 28 of a spawn's 32 seeds.
+
+The owner record is a seventeenth mount, `/run/authd/owners/<id>`,
+read-only: one line with the account's id, name, display name and home
+(`authd/lib/session_owner.ritz`). authd or sshd writes it at the login. It
+is how a program such as `linux` learns whose session it is in, with no
+channel to authd and no view of the store.
+
+The directories above the mounts (`/`, `/home`, `/sys`, `/sys/net`, `/run`,
+`/run/authd/owners`, `/var`) are *passages*
 (`cap_ns_view`): a session can stat, list and enter one, and sees in it only
 the names that lead to its mounts and exist. The names come from its own
 capabilities, never from the real directory, and a passage carries no right

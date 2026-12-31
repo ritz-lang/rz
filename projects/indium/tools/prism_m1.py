@@ -23,7 +23,7 @@ the framebuffer, not by trusting a process's word.
   CAPTURE `capture_check --once`: the login captures its own ping.
   TRACE   `strace -p` on a job of the terminal's shell prints its calls
           after the attach, to its Exit(0).
-  ALPINE  `linux` makes the Alpine root in that home and shows ash's prompt.
+  ALPINE  `linux --root` makes the Alpine root in that home and shows ash's prompt.
   APK     `apk add NAME` from URL installs the package in that shell.
   RAN     the package runs there, and `exit` brings rzsh's prompt back.
   HOME    natively, the package's file is in the login's home.
@@ -3459,8 +3459,9 @@ def _lock(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
 
 
 # What `ls /` lists in a login's session: the first component of each mount of
-# its view (projects/authd/lib/view.ritz session_mounts). /share, /lib
-# and /src are listed only on an image that has them.
+# its view (projects/authd/lib/view.ritz session_mounts) and of its owner
+# record (/run). /share, /lib and /src are listed only on an image that has
+# them.
 MOUNTS_COMMAND = "ls /"
 LOGIN_HOME = "/home/harland"
 MOUNTS_NAMES = {"bin/", "etc/", "dev/", "home/", "sys/", "run/", "var/"}
@@ -5944,10 +5945,10 @@ def _linux(state: Watch, qmp: fbcon_screen.Qmp, repository: str, package: str) -
     print("CAPTURE an administrator's terminal captured a ping")
     if not _traces(state, qmp):
         return False
-    if not _type_screen(state, qmp, "linux", "ash's prompt",
+    if not _type_screen(state, qmp, "linux --root", "ash's prompt",
                         lambda s: any(row.startswith("alpine:") for row in s.lines)):
         return False
-    print("ALPINE linux opened ash")
+    print("ALPINE linux --root opened ash")
     if not _type_screen(state, qmp, f"echo {repository} > /etc/apk/repositories; "
                         f"apk add --no-progress {package}", f"apk to install {package}",
                         _shows(f"Installing {package} ")):
@@ -6016,7 +6017,7 @@ def linux(args: argparse.Namespace) -> int:
         if (not _to_prompt(state, qmp) or not _linux(state, qmp, args.repository, args.package)
                 or not _refused(state, qmp, args.ungranted)):
             return EXIT_FAIL
-        print(f"PASS: a desktop login captured packets, its `linux` opened Alpine in {LINUX_ROOT} "
+        print(f"PASS: a desktop login captured packets, its `linux --root` opened Alpine in {LINUX_ROOT} "
               f"and apk installed {args.package} there; {args.ungranted} was refused both")
         return 0
     except (OSError, ConnectionError) as e:
@@ -6518,7 +6519,7 @@ def main(argv: list[str]) -> int:
     parts.add_argument("--parts", default=" ".join(APP_PARTS), help="which, in order (default: %(default)s)")
     parts.add_argument("--bin-dir", required=True, help="the staged /bin the image was packed from")
     _live_args(parts)
-    li = sub.add_parser("linux", help="boot QEMU to a prompt, open Alpine with linux and apk add a package")
+    li = sub.add_parser("linux", help="boot QEMU to a prompt, open Alpine with linux --root and apk add a package")
     li.add_argument("--repository", required=True, help="the apk repository's URL, as the guest reaches it")
     li.add_argument("--package", required=True, help="the package to install, a program of the same name")
     li.add_argument("--ungranted", required=True,
