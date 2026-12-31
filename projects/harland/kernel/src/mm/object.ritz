@@ -41,7 +41,7 @@ pub struct ObjectTag
 
 # One range of one process's address space that maps an object
 # (mm/filemap.ritz owns them). Its process's CPU alone changes a mapping,
-# with the object's lock held; the boot CPU reads it under the same lock.
+# with the object's lock held; a round on any CPU reads it under the same lock.
 pub struct Mapping
     base: u64               # its first address
     pages: u64              # 0: the record is free
@@ -76,13 +76,14 @@ struct MemObject
     idle: u64               # clean pages no page table maps
     spare: u64              # clean pages some page table maps
     reclaim_from: u64       # where the next look for a clean page starts
+    rounding: bool          # a CPU has a round on it (object_round_begin)
     mappings: *Mapping      # those a walk has been to are the last ones
     mappings_end: *Mapping
     refusal: Errno          # what a fault on it gets once revoked
 
 var object_table: *MemObject = null
 var objects_irqsave: bool = true
-# Walks of an object's mappings so far: the boot CPU's.
+# Walks of objects' mappings so far, every CPU's (atomic).
 var object_walks: u64 = 0
 # Where the next search for frames to take back starts.
 var reclaim_hand: u32 = 0
@@ -143,8 +144,7 @@ fn release(held: Held)
     spin_unlock(@held.object.lock, held.guard)
 
 # A new object of `pages` absent pages and a zeroed header page, of pager
-# name `pager`: its id. A boot-CPU call, as is everything that makes or ends
-# an object.
+# name `pager`: its id. The boot CPU alone makes objects; any CPU may end one.
 pub fn object_make(pager: u64, tag: ObjectTag, pages: u64, secret: bool) -> Result<u64, ObjectError>
     if pages == 0 or pages > OBJECT_PAGES_MAX
         return Err(ObjectError.TooLarge)
@@ -172,6 +172,7 @@ pub fn object_make(pager: u64, tag: ObjectTag, pages: u64, secret: bool) -> Resu
             o.idle = 0
             o.spare = 0
             o.reclaim_from = 0
+            o.rounding = false
             o.mappings = null
             o.mappings_end = null
             o.refusal = Errno.NoDev
@@ -537,7 +538,7 @@ pub fn object_frames_in(id: u64, run: PageRun, state: PageState, frames: [u64])
     release(held)
 
 # ============================================================================
-# The boot CPU's rounds: Clean, Evict, Revoke (mm/pageround.ritz)
+# Rounds: Clean, Evict, Revoke (mm/pageround.ritz)
 # ============================================================================
 
 pub enum Round
@@ -550,12 +551,20 @@ pub struct RoundStart
     changed: u64            # pages that are cleaning, or leaving
     tell: bool              # some page table may hold a leaf to change
 
-pub fn object_round_begin(id: u64, run: PageRun, round: Round) -> RoundStart
+# Begin `round` on `run` of object `id`: the object has the round's mark until
+# object_round_over takes it off. None, with nothing changed, while another
+# CPU's round has it: two walks of one list of mappings would hide mappings
+# from each other. With no such object, a start that changed nothing.
+pub fn object_round_begin(id: u64, run: PageRun, round: Round) -> Option<RoundStart>
     var start = RoundStart { changed: 0, tell: false }
     let held: Held = match hold(id)
         Some(h) => h
-        None => return start
+        None => return Some(start)
     let o: *MemObject = held.object
+    if o.rounding
+        release(held)
+        return None
+    o.rounding = true
     for page in run.first..run.end()
         let s: *PageSlot = o.table.slot(page)
         if s == null
@@ -571,7 +580,16 @@ pub fn object_round_begin(id: u64, run: PageRun, round: Round) -> RoundStart
             start.changed = start.changed + 1
             start.tell = start.tell or mapped
     release(held)
-    start
+    Some(start)
+
+# The round on object `id` is over: another may begin. An object that ended
+# meanwhile has no mark to take off, and one made in its slot has another id.
+pub fn object_round_over(id: u64)
+    match hold(id)
+        Some(held) =>
+            held.object.rounding = false
+            release(held)
+        None => pass
 
 # The leaving pages of `run`, which every mapper's CPU has unmapped, are
 # absent: their frames into `frames`, the caller's to free, 0 elsewhere. A
@@ -607,16 +625,20 @@ pub fn object_is_secret(id: u64) -> bool
             secret
         None => false
 
-# From now on every fault on object `id` is refused with `why`, and nothing
-# can be supplied to it. False when `id` is no object.
-pub fn object_begin_revoke(id: u64, why: Errno) -> bool
-    match hold(id)
-        Some(held) =>
-            held.object.refusal = why
-            held.object.revoked = true
-            release(held)
-            true
-        None => false
+# From now on every fault on object `id` is refused with `why`, nothing can
+# be supplied to it and no process can map it. With `unmapped_only`, Busy and
+# nothing changed if one has it mapped. NoEnt when `id` is no object.
+pub fn object_begin_revoke(id: u64, why: Errno, unmapped_only: bool) -> Result<(), Errno>
+    let held: Held = match hold(id)
+        Some(h) => h
+        None => return Err(Errno.NoEnt)
+    let o: *MemObject = held.object
+    let busy: bool = unmapped_only and o.mappings != null
+    if not busy
+        o.refusal = why
+        o.revoked = true
+    release(held)
+    if busy then Err(Errno.Busy) else Ok(())
 
 # The first run of pages at or after `from` that object `id` has slots for.
 pub fn object_next_run(id: u64, from: u64) -> Option<PageRun>
@@ -750,13 +772,13 @@ pub struct MappedRun
     vaddr: u64
     run: PageRun
 
-# One walk of an object's mappings by the boot CPU, which lets the lock go
-# between two of them. Each walk has a number of its own. It takes the first
-# mapping, marks it with the number and puts it last, so it is done when the
-# first one has the mark, and a mapping that goes meanwhile hides no other.
+# One walk of an object's mappings, by the CPU whose round the object has; it
+# lets the lock go between two of them. Each walk has a number of its own. It
+# takes the first mapping, marks it with the number and puts it last, so it
+# is done when the first one has the mark, and a mapping that goes meanwhile
+# hides no other.
 pub fn object_walk_new() -> u64
-    object_walks = object_walks + 1
-    object_walks
+    atomic_fetch_add(@object_walks, 1) + 1
 
 # The most mappings one hold of an object's lock goes past.
 const WALK_STEPS: i64 = 64
@@ -869,8 +891,7 @@ pub fn object_free_frame(frame: u64, secret: bool)
     let _ = pmm_free_page(frame)
 
 # The object after table slot `from` that holds a clean page some page table
-# maps, for the boot CPU's reclaim: its id, the next leaf of pages with one,
-# and the slot to go on from.
+# maps: its id, the next leaf of pages with one, and the slot to go on from.
 pub struct MappedClean
     id: u64
     run: PageRun
@@ -882,17 +903,16 @@ pub fn object_next_mapped_clean(from: i32) -> Option<MappedClean>
     for slot in from..OBJECTS_MAX
         let o: *MemObject = object_table + slot as i64
         if o.live and volatile_load(@o.spare) != 0
-            match mapped_clean_in(o)
-                Some(run) =>
-                    let id: u64 = id_of(slot, o.generation)
-                    return Some(MappedClean { id: id, run: run, next: slot + 1 })
-                None => pass
+            let found: Option<MappedClean> = mapped_clean_in(o, slot)
+            if found.is_some()
+                return found
     None
 
-# The boot CPU alone makes an object and revokes one, so `o` stays the same
-# object between two holds of its lock, or is none.
-fn mapped_clean_in(o: *MemObject) -> Option<PageRun>
-    var found: Option<PageRun> = None
+# The next such leaf of the object in table slot `slot`. Another object may
+# have the slot at the next hold of the lock, so the id is read under the
+# hold that finds the leaf.
+fn mapped_clean_in(o: *MemObject, slot: i32) -> Option<MappedClean>
+    var found: Option<MappedClean> = None
     var ended: bool = false
     var starts: i64 = 0
     while found.is_none() and not ended and starts < 2
@@ -902,13 +922,19 @@ fn mapped_clean_in(o: *MemObject) -> Option<PageRun>
         else
             match o.table.next_leaf(o.reclaim_from)
                 Some(first) =>
-                    found = spare_run(o, first)
+                    found = mapped_clean_at(o, slot, first)
                     o.reclaim_from = first + NODE_PAGES
                 None =>
                     o.reclaim_from = 0
                     starts += 1
         spin_unlock(@o.lock, guard)
     found
+
+# What the leaf at `first` of `o`, locked, gives a reclaim.
+fn mapped_clean_at(o: *MemObject, slot: i32, first: u64) -> Option<MappedClean>
+    match spare_run(o, first)
+        Some(run) => Some(MappedClean { id: id_of(slot, o.generation), run: run, next: slot + 1 })
+        None => None
 
 # The leaf at `first` from its first spare page on, None when it has none.
 fn spare_run(o: *MemObject, first: u64) -> Option<PageRun>

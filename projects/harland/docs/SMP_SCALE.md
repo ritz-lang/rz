@@ -194,9 +194,9 @@ assumptions no longer hold:
 - The workload is now many build processes per agent across many agents,
   which is a throughput load and the reverse of the workload the model
   was designed for.
-- New work inherits the model: ST8's Clean, Evict, Revoke and reclaim
+- New work inherited the model: ST8's Clean, Evict, Revoke and reclaim
   (STORAGE_SERVICE.md section 4.2, rule 3) were written to run on the boot
-  CPU.
+  CPU, and have since moved off it (4.4).
 
 ## 3. Principles
 
@@ -371,9 +371,11 @@ a silent retry. `test_smp_proto.ritz`'s moves case checks the wake under
 TSO; `test_mbox.ritz` checks the credit.
 
 Under this rule ST8's rounds (rule 3) run on the CPU of whoever asks: the
-pager for Clean, the reclaimer for reclaim (one per NUMA node or CPU group),
-and the revoker for Revoke. The object's lock and its round marker
-serialize two rounds on one object.
+pager for Clean and Evict, the CPU that is short of frames for reclaim, and
+the revoker for Revoke. The object's lock and its round mark
+(`object_round_begin`) serialize two rounds on one object. One CPU reclaims
+mapped pages at a time, machine-wide; one per NUMA node or CPU group is for
+when there is one to measure.
 
 ### 4.5 Storage that scales out
 

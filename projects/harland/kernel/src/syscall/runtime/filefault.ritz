@@ -2,29 +2,31 @@
 # system call (docs/STORAGE_SERVICE.md sections 4.2 and 5.6).
 #
 # mm/filemap.ritz maps what is there. Here is what may take time: the
-# process parks for a pager, with no deadline, or goes to the boot CPU to
-# take frames back when none is left.
+# process parks for a pager, with no deadline, or takes frames back from
+# other processes when none is left.
 
 import ritzlib.option { Option }
+import arch.x86_64.cpu_map { cpu_map_isolated }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
 import io { disable_interrupts, enable_interrupts, interrupts_enabled }
 import mm.filemap { How, filemap_touch }
 import klog { klog }
 import mm.object { object_table_init }
 import mm.pager { pager_notify, pager_serves }
-import mm.pageround { object_reclaim_mapped }
+import mm.pageround { object_reclaim_in_turn, object_reclaim_mapped }
 import mm.pagewait { page_wait_end, page_wait_state }
 import mm.pmm { pmm_get_total_pages, pmm_pool_free_pages }
 import mm.uptr { uptr_set_mapped }
 import mm.userlease {
-    Waited, user_lease_begin, user_lease_end, user_lease_forget,
+    Waited, user_lease_begin, user_lease_end, user_lease_forget, user_lease_held_by,
     user_lease_page, user_lease_restore,
 }
-import proc.sched { sched_block, sched_forward, sched_return_home, sched_set_resumed }
+import proc.sched { sched_block, sched_set_resumed }
 import proc.table {
-    BLOCK_PAGE, MAX_PROCS, PROC_BSP_CPU, proc_at, proc_block, proc_current,
+    BLOCK_PAGE, MAX_PROCS, proc_at, proc_block, proc_current,
     proc_current_slot, proc_reap_pending, proc_unblock_current,
 }
+import sync.mbox { mbox_set_page_hold }
 import syscall.errno { Errno }
 
 extern fn cpu_index() -> i32
@@ -36,6 +38,7 @@ pub fn filefault_init()
         klog("[object] no memory for the table: no file can be mapped\n")
     uptr_set_mapped(user_lease_page)
     sched_set_resumed(restore_buffers)
+    mbox_set_page_hold(user_lease_held_by)
 
 fn restore_buffers()
     user_lease_restore(wait_for_page)
@@ -102,13 +105,9 @@ pub fn file_fault(vaddr: u64, how: How) -> FileFault
 const RECLAIM_FRAMES: u64 = 256
 
 # The running process, in user mode, found no frame: take clean pages of
-# files from the processes that map them. Only the boot CPU may, so an AP's
-# process goes there and comes back. False when there are none.
+# files from the processes that map them. False when there are none.
 pub fn frames_taken_back() -> bool
-    sched_forward()
-    let taken: u64 = object_reclaim_mapped(RECLAIM_FRAMES)
-    sched_return_home()
-    taken != 0
+    object_reclaim_in_turn(RECLAIM_FRAMES)
 
 # Memory is short below a 128th of it, or this many pages if that is less.
 const SHORT_DIVISOR: u64 = 128
@@ -117,22 +116,26 @@ const SHORT_PAGES_MAX: u64 = 4096
 # After a look that found nothing, the next one is this much later.
 const RECLAIM_REST_US: u64 = 10_000
 
+# Every CPU's (atomic).
 var reclaim_rests_until: u64 = 0
 
-# At the end of a system call on the boot CPU, where nothing is half done:
-# while few frames are left, take clean pages of files from the processes
-# that map them, so that the kernel's own allocations, which cannot wait for
-# another CPU, seldom find none. Only the boot CPU: the reclaim's hand
-# (mm/pageround.ritz) and rest time are its rows.
+# At the end of a system call, where nothing is half done: while few frames
+# are left and no other CPU is at it, take clean pages of files from the
+# processes that map them, so that the kernel's own allocations, which cannot
+# wait for another CPU, seldom find none. An isolated CPU leaves it to the
+# others: its process is not to be held up.
 pub fn frames_keep_some()
-    if cpu_index() != PROC_BSP_CPU
+    if cpu_map_isolated(cpu_index())
         return
     let share: u64 = pmm_get_total_pages() / SHORT_DIVISOR
     let low: u64 = if share < SHORT_PAGES_MAX then share else SHORT_PAGES_MAX
-    if pmm_pool_free_pages() >= low or not deadline_passed(reclaim_rests_until)
+    if pmm_pool_free_pages() >= low or not deadline_passed(atomic_load(@reclaim_rests_until))
         return
-    if object_reclaim_mapped(RECLAIM_FRAMES) == 0
-        reclaim_rests_until = deadline_after_us(RECLAIM_REST_US)
+    match object_reclaim_mapped(RECLAIM_FRAMES)
+        Some(taken) =>
+            if taken == 0
+                atomic_store(@reclaim_rests_until, deadline_after_us(RECLAIM_REST_US))
+        None => pass
 
 # ============================================================================
 # Around a system call

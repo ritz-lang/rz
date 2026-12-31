@@ -8,27 +8,30 @@
 
 import ritzlib.result { Result }
 import mm.filemap {
-    FileTouch, How, MAPPINGS_MAX, SERVE_UNMAP, ServeAsk, filemap_forget, filemap_overlap,
-    filemap_serve,
+    FileTouch, How, MAPPINGS_MAX, SERVE_PROTECT, SERVE_UNMAP, ServeAsk, filemap_forget,
+    filemap_overlap, filemap_serve,
 }
 import mm.object {
     MAPPING_EXEC, MAPPING_HEADER, MAPPING_PRIVATE, MAPPING_WRITE, Mark, PageRun, Round,
-    object_facts, object_mark, object_reclaim_unmapped, object_round_begin, object_supply,
+    RoundStart, object_facts, object_mark, object_reclaim_unmapped, object_round_begin,
+    object_round_over, object_supply,
 }
 import mm.page_entry { LEAVES_MAX }
-import mm.pageround { object_reclaim_mapped, object_revoke, object_round }
+import mm.pageround { object_reclaim_in_turn, object_reclaim_mapped, object_revoke, object_round }
 import mm.pagewait { PageAsk, page_wait_state, page_wait_take }
 import mm.pmm {
     PAGE_SIZE, pmm_alloc_page, pmm_fail_allocs_after, pmm_fail_allocs_off, pmm_get_free_pages,
 }
 import mm.vmm { PTE_ADDR_MASK, PTE_OBJECT, phys_to_virt, vmm_release_pages }
-import proc.table { MAX_PROCS }
+import proc.table { MAX_PROCS, proc_set_on }
+import sync.mbox { mbox_drain, mbox_init, mbox_install, mbox_storage_bytes }
 import syscall.errno { Errno }
 import test.support.mbox_hooks
 import test.support.file_pages {
     A, B, BASE, NOBODY, PAGER, asked, at, fresh, is_mapped, is_not_mine, is_refused, is_wait,
-    is_writable, leaf, loads, made, map, mapped_among, resident, seen, space, stores, supply,
-    touch_as, unmap,
+    is_writable, leaf, loads, made, map, mapped_among, on_kick_of_cpu_1, pid_of, put_leaf,
+    resident,
+    seen, space, stores, supply, touch_as, unmap,
 }
 
 [[test]]
@@ -74,6 +77,15 @@ fn test_a_store_maps_no_page_but_its_own()
     assert stores(A, at(5)), "a reserved page"
     assert mapped_among(A, at(0), 16) == 1, "the store reads none around it"
 
+# A round begun where no other has the object.
+[[test_helper]]
+fn begun(id: u64, run: PageRun, round: Round) -> RoundStart
+    match object_round_begin(id, run, round)
+        Some(start) => start
+        None =>
+            assert false, "no round is on"
+            RoundStart { changed: 0, tell: false }
+
 # The page leaves while a process asks for it: the pager's answer comes too
 # early to be taken, so it has to be asked again.
 [[test]]
@@ -82,12 +94,13 @@ fn test_a_fault_on_a_leaving_page_is_told_again_once_it_has_left()
     let id: u64 = made(4)
     supply(id, 0, 1, false)
     let page = PageRun { first: 0, count: 1 }
-    assert object_round_begin(id, page, Round.Evict).changed == 1, "it leaves"
+    assert begun(id, page, Round.Evict).changed == 1, "it leaves"
     map(A, BASE, id, 0, 4, 0)
     assert is_wait(touch_as(A, at(0), How.Load, NOBODY)), "it is not there to map"
     var told: [2]PageAsk
     assert page_wait_take(PAGER, @told) == 1, "the pager hears of it"
     assert object_supply(id, 0, pmm_alloc_page(), false).is_err(), "and cannot answer yet"
+    object_round_over(id)
     assert object_round(id, page, Round.Evict) == 0, "the round ends"
     assert page_wait_take(PAGER, @told) == 1, "the pager hears of it again"
 
@@ -148,7 +161,8 @@ fn test_clean_makes_every_mapping_read_only() -> i32
     assert leaf(A, at(3)) != 0 and not is_writable(A, at(3)), "read-only in one"
     assert leaf(B, at(101)) != 0 and not is_writable(B, at(101)), "and in the other"
     assert is_writable(A, at(0)), "page 0 is no part of it"
-    assert not object_round_begin(id, page3, Round.Clean).tell, "a second round has no one to ask"
+    assert not begun(id, page3, Round.Clean).tell, "a second round has no one to ask"
+    object_round_over(id)
     assert is_wait(touch_as(B, at(101), How.Store, NOBODY)), "the round used the reservation up"
     assert object_mark(id, page3, Mark.Reserve).is_ok(), "reserved again"
     assert stores(B, at(101)), "a store while the page is written"
@@ -339,8 +353,8 @@ fn test_a_request_served_late_takes_no_other_objects_page() -> i32
     assert loads(A, at(0)), "mapped"
     # The request is on its way when the process maps something else there.
     let ask = ServeAsk {
-        pml4: space(A), vaddr: BASE, object: first, run: PageRun { first: 0, count: 4 },
-        op: SERVE_UNMAP,
+        pid: pid_of(A), pml4: space(A), vaddr: BASE, object: first,
+        run: PageRun { first: 0, count: 4 }, op: SERVE_UNMAP,
     }
     assert unmap(A, BASE, 4).is_ok(), "unmapped"
     map(A, BASE, second, 0, 4, 0)
@@ -348,6 +362,27 @@ fn test_a_request_served_late_takes_no_other_objects_page() -> i32
     assert filemap_serve(ask) == 0, "nothing of the first object is there"
     assert mapped_among(A, BASE, 4) == 4, "the second one's pages stay"
     0
+
+# A request on its way when its process exits is served after the page tables
+# went: the frames that held them may be anyone's by then.
+[[test]]
+fn test_a_round_leaves_the_page_tables_of_a_process_that_went_alone()
+    fresh()
+    let id: u64 = made(4)
+    supply(id, 0, 4, true)
+    map(A, BASE, id, 0, 4, MAPPING_WRITE)
+    assert stores(A, at(0)), "a writable leaf"
+    let shown: u64 = leaf(A, at(0))
+    filemap_forget(A)
+    # The frame of its last table has a new owner, with the same bits in it.
+    put_leaf(A, at(0), shown)
+    var ask = ServeAsk {
+        pid: pid_of(A), pml4: space(A), vaddr: BASE, object: id,
+        run: PageRun { first: 0, count: 4 }, op: SERVE_PROTECT,
+    }
+    assert filemap_serve(ask) == 0 and leaf(A, at(0)) == shown, "a zombie's"
+    ask.pid = 9999
+    assert filemap_serve(ask) == 0 and leaf(A, at(0)) == shown, "one with no slot any more"
 
 [[test]]
 fn test_a_revoked_object_is_gone_from_its_mappers() -> i32
@@ -398,6 +433,15 @@ fn test_a_process_that_goes_gives_its_mappings_back() -> i32
     assert resident(id) == 2, "which were counted by nobody"
     0
 
+# What a reclaim takes with no other CPU at it.
+[[test_helper]]
+fn took(want: u64) -> u64
+    match object_reclaim_mapped(want)
+        Some(taken) => taken
+        None =>
+            assert false, "no other reclaim is on"
+            0
+
 [[test]]
 fn test_reclaim_takes_mapped_clean_pages_when_asked() -> i32
     fresh()
@@ -409,11 +453,40 @@ fn test_reclaim_takes_mapped_clean_pages_when_asked() -> i32
     assert stores(A, at(7)), "one is dirty"
     assert not object_reclaim_unmapped(), "nothing is unmapped"
     let before: u64 = pmm_get_free_pages()
-    assert object_reclaim_mapped(1000) == 299, "every clean page"
+    assert took(1000) == 299, "every clean page"
     assert pmm_get_free_pages() == before + 299, "its frame is free"
     assert mapped_among(A, BASE, 300) == 1 and is_writable(A, at(7)), "the dirty one stays"
-    assert object_reclaim_mapped(1) == 0, "and there is no more"
+    assert took(1) == 0, "and there is no more"
+    assert not object_reclaim_in_turn(1), "for a process that is out of memory either"
     0
+
+# The rings of 64 CPUs and an edit kept for every pair (sync/mbox.ritz
+# mbox_storage_bytes).
+var g_mbox_mem: [2359296]u8
+var g_second_took: Option<u64> = None
+
+# CPU 1 is short of frames too, and then answers the round that kicked it.
+fn reclaim_and_answer()
+    g_second_took = object_reclaim_mapped(1)
+    mbox_drain()
+
+[[test]]
+fn test_a_second_reclaim_leaves_it_to_the_first()
+    fresh()
+    assert mbox_storage_bytes() <= g_mbox_mem.len as u64, "the rings fit"
+    mbox_install(@g_mbox_mem[0])
+    mbox_init()
+    let id: u64 = made(4)
+    supply(id, 0, 4, true)
+    map(B, BASE, id, 0, 4, 0)
+    assert loads(B, at(0)), "mapped"
+    proc_set_on(B, 1)
+    g_second_took = Some(99)
+    on_kick_of_cpu_1(reclaim_and_answer)
+    assert took(4) == 4, "by B's CPU's answer"
+    assert g_second_took.is_none(), "one is on: the second took nothing and says so"
+    assert mapped_among(B, BASE, 4) == 0, "B's leaves went"
+    assert took(4) == 0, "the next one has its turn"
 
 [[test]]
 fn test_a_process_cannot_use_up_a_pages_leaves()
@@ -436,7 +509,7 @@ fn test_mapped_pages_are_taken_wherever_the_last_look_ended()
     map(A, BASE, id, 0, 1000, 0)
     supply(id, 900, 901, false)
     assert loads(A, at(900)), "a page far into the file"
-    assert object_reclaim_mapped(1) == 1 and leaf(A, at(900)) == 0, "is taken"
+    assert took(1) == 1 and leaf(A, at(900)) == 0, "is taken"
     supply(id, 3, 4, false)
     assert loads(A, at(3)), "then one before it"
-    assert object_reclaim_mapped(1) == 1 and leaf(A, at(3)) == 0, "is taken too"
+    assert took(1) == 1 and leaf(A, at(3)) == 0, "is taken too"

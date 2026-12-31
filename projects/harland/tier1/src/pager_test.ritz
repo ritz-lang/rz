@@ -9,7 +9,8 @@
 #   denied    a client gets nothing its grants do not give, and one that could
 #             write its own grants gets nothing at all
 #   evict     two readers, one on another CPU, see the file whole while its
-#             pages are dropped under them
+#             pages are dropped under them, by a pager that never leaves its
+#             own CPU for it
 #   calls     the kernel reads and writes buffers in absent and clean pages
 #   files     the kernel moves the same pages to a file on the storage disk
 #             and back while they are written back and dropped
@@ -18,14 +19,15 @@
 #   restart   the pager is killed: a fault waits, and the next pager answers
 #   store     a process stores to every page while the pager writes them back
 #             and drops them: the disk ends up with every store
-#   pressure  with the pager stopped and memory full of the huge file, a
-#             process still gets all the memory it asks for
+#   pressure  with the pager answering no fault and memory full of the huge
+#             file, two processes, one on another CPU, still get all the
+#             memory they ask for, while the pager drops pages of it too
 #
 # Prints a line a part. Exit 0, or 1 with the part that failed.
 
 import pager_wire {
-    ABSENT_TARGET, Board, CALLS_MARK, CLEAN_TARGET, Cell, DISK_BYTES, FILE_PAGES, Handles, Order,
-    PAGE, ROUNDS, WORDS_PER_PAGE,
+    ABSENT_TARGET, Board, CALLS_MARK, CLEAN_TARGET, Cell, DISK_BYTES, FILE_PAGES, HOGS, Handles,
+    Order, PAGE, ROUNDS, WORDS_PER_PAGE,
 }
 import ritzlib.cap { CapHandle, seeded_handle }
 import ritzlib.command { Child, Command }
@@ -38,7 +40,7 @@ import ritzlib.shm {
     SHM_RIGHT_GRANT, SHM_RIGHT_READ, SHM_RIGHT_WRITE, Shm, shm_notify,
 }
 import ritzlib.span { Span, span_from_ptr, span_of_bytes }
-import ritzlib.string { String }
+import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import ritzlib.timer { now_millis }
@@ -63,6 +65,7 @@ enum Failure
     Wrong(StrView, i64)         # what was looked at, what it was
     TooSlow(StrView)
 
+# The pager is batch work, so its rounds run on an AP where there is one.
 struct Test
     board_shm: Shm
     disk_shm: Shm
@@ -86,7 +89,7 @@ fn run() -> Result<(), Failure>
     var pager: Child = t.start_pager()?
     t.a_page_is_refused()?
     t.a_client_keeps_to_its_grants()?
-    t.pages_go_under_readers()?
+    t.pages_go_under_readers(@pager)?
     t.calls_reach_the_pages()?
     t.files_reach_the_pages()?
     t.a_file_ends()?
@@ -130,10 +133,20 @@ fn read_doomed(input: @Fd, at: i64) -> Result<i64, Failure>
     Ok(n)
 
 fn free_pages() -> Result<i64, Failure>
-    let text: String = os("free pages", read_file("/sys/mem/free_pages"))?
+    number_at("/sys/mem/free_pages")
+
+# The number the /sys file at `path` holds.
+fn number_at(path: StrView) -> Result<i64, Failure>
+    let text: String = os("a number of /sys", read_file(path))?
     match text.as_view().trim().parse_i64()
         Some(n) => Ok(n)
-        None => Err(Failure.Os("free pages", Errno.Inval))
+        None => Err(Failure.Os("a number of /sys", Errno.Inval))
+
+# The number /sys tells of process `child` under `name`.
+fn of_process(child: @Child, name: StrView) -> Result<i64, Failure>
+    var path: String = string_new()
+    format_into(@&path, "/sys/proc/{child.pid()}/{name}")
+    number_at(path.as_view())
 
 # What a process is to the grant page.
 enum Party
@@ -162,6 +175,7 @@ impl Test
         var cmd: Command = Command.new(PAGER)
         let seed: CapHandle = seeded_handle(0)
         os("seed the pager", cmd.seed_cap(@seed))?
+        cmd.batch()
         let child: Child = os("start the pager", self.start(@&cmd, Party.Pager))?
         self.pagers += 1
         self.wait_until(Cell.IsReady, self.pagers, "the pager starts")?
@@ -219,15 +233,22 @@ impl Test
         print("[pager_test] denied: nothing past a client's grants\n")
         Ok(())
 
-    fn pages_go_under_readers(self: @Test) -> Result<(), Failure>
+    fn pages_go_under_readers(self: @Test, pager: @Child) -> Result<(), Failure>
+        let home: i64 = of_process(pager, "home")?
+        if home == 0 and number_at("/sys/cpu/count")? > 1
+            return Err(Failure.Wrong("the pager's CPU", home))
         self.board.set(Cell.Beats, 0)
         var here: Child = self.client("read", false)?
         var there: Child = self.client("read", true)?
         self.wait_until(Cell.Beats, 4, "the readers read")?
         let loads: u64 = self.board.get(Cell.Loads)
+        let forwards: i64 = of_process(pager, "forwards")?
         var dropped: i64 = 0
         for _ in 0..EVICTIONS
             dropped += self.order(Order.Evict, "evict")?
+        let forwarded: i64 = of_process(pager, "forwards")? - forwards
+        if forwarded != 0
+            return Err(Failure.Wrong("the pager's calls sent to the boot CPU", forwarded))
         self.wait_until(Cell.Beats, self.board.get(Cell.Beats) + 4, "the readers go on")?
         self.board.set(Cell.IsStopped, 1)
         self.expect("a reader", @&here, 0)?
@@ -236,7 +257,8 @@ impl Test
         let again: i64 = (self.board.get(Cell.Loads) - loads) as i64
         if dropped < FILE_PAGES or again < FILE_PAGES
             return Err(Failure.Wrong("pages dropped under the readers", dropped))
-        print("[pager_test] evict: {dropped} pages dropped, {again} supplied again\n")
+        print("[pager_test] evict: {dropped} pages dropped from cpu {home}, ")
+        print("{again} supplied again\n")
         Ok(())
 
     fn calls_reach_the_pages(self: @&Test) -> Result<(), Failure>
@@ -348,11 +370,42 @@ impl Test
         self.wait_until(Cell.Beats, 1, "the huge file is read")?
         let full: i64 = free_pages()?
         self.board.set(Cell.IsPaused, 1)
-        var hog: Child = self.client("hog", false)?
-        self.expect("a process that needs the memory", @&hog, 0)?
+        var here: Child = self.client("hog", false)?
+        var there: Child = self.client("hog", true)?
+        let trimmed: i64 = self.trim_until_both_end(@&here, @&there)?
         self.board.set(Cell.IsPaused, 0)
         self.board.set(Cell.IsStopped, 1)
         self.expect("the process that mapped the huge file", @&sweeper, 0)?
         let pages: u64 = self.board.get(Cell.HugePages)
-        print("[pager_test] pressure: {pages} pages mapped, {full} free, and as many given\n")
+        print("[pager_test] pressure: {pages} pages mapped, {full} free, and as many given, ")
+        print("{trimmed} dropped by the pager\n")
         Ok(())
+
+    # Have the pager drop pages of the huge file until the two processes that
+    # need the memory have ended well: how many it dropped.
+    fn trim_until_both_end(self: @Test, here: @&Child, there: @&Child) -> Result<i64, Failure>
+        let give_up: i64 = now_millis() + PATIENCE_MS
+        var trimmed: i64 = 0
+        var running: i64 = HOGS
+        var ended: [HOGS]bool = [false; HOGS]
+        while running != 0
+            if now_millis() >= give_up
+                here.stop()
+                there.stop()
+                return Err(Failure.TooSlow("the processes that need the memory"))
+            trimmed += self.order(Order.Trim, "drop pages of the huge file")?
+            for i in 0..HOGS
+                let hog: @&Child = if i == 0 then here else there
+                if not ended[i] and self.ended_well(hog)?
+                    ended[i] = true
+                    running -= 1
+        Ok(trimmed)
+
+    # Whether `hog` has ended, with 0.
+    fn ended_well(self: @Test, hog: @&Child) -> Result<bool, Failure>
+        match os("a process that needs the memory", hog.try_wait())?
+            Some(code) =>
+                if code != 0
+                    return Err(Failure.Wrong("a process that needs the memory", code as i64))
+                Ok(true)
+            None => Ok(false)
