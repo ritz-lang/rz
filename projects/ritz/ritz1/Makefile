@@ -207,6 +207,7 @@ SOURCES = \
 	tail_value \
 	trait_bound \
 	wrapping \
+	pointer_sum \
 	ptr_arith \
 	intrinsic_check \
 	reachability \

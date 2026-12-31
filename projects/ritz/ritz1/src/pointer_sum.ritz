@@ -1,0 +1,93 @@
+# pointer_sum.ritz - `i + p` as the `p + i` it means (LANGUAGE_SPEC §7.1)
+#
+# `int + *T` is the pointer `*T + int` is.  Everything that types, strides or
+# loads through pointer arithmetic reads the pointer off the left operand, so a
+# sum written the other way round gets its operands swapped, once, before any
+# check reads the statement.  Expr.right_first then says the source evaluates
+# the right operand first; Expr.first_operand and Expr.second_operand
+# give the operands in that order.
+#
+# Sema's walk calls this with a statement's locals in its typed scope, and
+# again for an arm's value, whose scope holds the arm's bindings.
+
+import ast
+import sema
+import sema_type      # sema_expr_ty, sx_ptr_levels_into
+
+fn is_pointer(sm: @&Sema, x: *Expr) -> bool
+    var held: SemaTy
+    match sema_expr_ty(sm, x, @held)
+        TypeKind.Ptr | TypeKind.PtrPtr | TypeKind.Ref | TypeKind.MutRef => true
+        _ => sx_ptr_levels_into(sm, x).is_some()
+
+# True for a sum whose right operand alone is a pointer.  `p + q` is left as
+# written: ptr_arith_check refuses it at its first pointer.
+fn is_int_plus_pointer(sm: @&Sema, e: *Expr) -> bool
+    if e.kind != ExprKind.Binary or e.op != OpKind.Add
+        return false
+    is_pointer(sm, e.right) and not is_pointer(sm, e.left)
+
+# What `x`, a pointer about to be stepped or read through, points at, when no
+# declaration names it: an `if`'s value, or what a method or `?` unwraps.  The
+# emitter strides and loads by it.
+fn note_unnamed_pointer(sm: @&Sema, x: *Expr)
+    match x.kind
+        ExprKind.If | ExprKind.Method | ExprKind.Try => pass
+        _ => return
+    match sx_ptr_levels_into(sm, x)
+        Some(deep) =>
+            sx_note_init_levels(x, deep.levels, deep.inner, deep.name)
+            return
+        None => pass
+    var held: SemaTy
+    if sema_expr_ty(sm, x, @held) == TypeKind.Ptr
+        sx_note_init_levels(x, 1, held.pointee, held.name)
+
+fn pointer_sum_list(sm: @&Sema, first: *Expr)
+    var e: *Expr = first
+    while e != null
+        pointer_sum_expr(sm, e)
+        e = e.next
+
+# Swaps each `i + p` in `e`, innermost first, so `1 + (1 + p)` is a sum of a
+# pointer when the outer one is judged.  An `if`'s or `match`'s arms wait for
+# their own scope.
+pub fn pointer_sum_expr(sm: @&Sema, e: *Expr)
+    if e == null
+        return
+    match e.kind
+        ExprKind.If | ExprKind.Match =>
+            pointer_sum_expr(sm, e.left)
+        ExprKind.Call | ExprKind.Method | ExprKind.ArrayLit =>
+            pointer_sum_expr(sm, e.left)
+            pointer_sum_list(sm, e.args)
+        ExprKind.StructLit =>
+            var init: *FieldInit = e.args as *FieldInit
+            while init != null
+                pointer_sum_expr(sm, init.value)
+                init = init.next
+        ExprKind.Unary =>
+            pointer_sum_expr(sm, e.operand)
+            if e.op == OpKind.Deref
+                note_unnamed_pointer(sm, e.operand)
+        _ =>
+            pointer_sum_expr(sm, e.left)
+            pointer_sum_expr(sm, e.right)
+            if is_int_plus_pointer(sm, e)
+                let offset: *Expr = e.left
+                e.left = e.right
+                e.right = offset
+                e.right_first = true
+            if e.kind == ExprKind.Binary and (e.op == OpKind.Add or e.op == OpKind.Sub)
+                note_unnamed_pointer(sm, e.left)
+
+# Every expression `st` itself holds; its nested blocks are the walk's.
+pub fn pointer_sum_stmt(sm: @&Sema, st: *Stmt)
+    pointer_sum_expr(sm, st.var_init)
+    pointer_sum_expr(sm, st.for_start)
+    pointer_sum_expr(sm, st.for_end)
+    pointer_sum_expr(sm, st.if_cond)
+    pointer_sum_expr(sm, st.while_cond)
+    pointer_sum_expr(sm, st.return_value)
+    pointer_sum_expr(sm, st.expr)
+    pointer_sum_expr(sm, st.assign_value)
