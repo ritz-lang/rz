@@ -31,6 +31,7 @@ import mm.shm { shm_unmap, shm_forget_pid, shm_retire, shm_closes_on_drop, shm_i
 import mm.shm { shm_handle_made, shm_handle_copied, shm_handle_gone, shm_handles }
 import io { compiler_barrier }
 import cap.head { Head, head_from }
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
 import cap.insert_window { InsertWindow, settle_insert_windows }
 import driver_abi.wait { EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
 import proc.waitset { shm_latch_create, shm_latch_drop, shm_latch_held, waitset_forget_pid }
@@ -109,6 +110,13 @@ var cap_tables_count: i32 = 0
 # The last CapTable.serial handed out. A slot reused by a new process gets a
 # new serial, so an entry copied from the old occupant never matches it.
 var cap_table_serials: u64 = 0
+# Which tables are in use, their count and the last serial.
+var cap_tables_lock: SpinLock
+
+# Whether cap_tables_lock clears interrupts (the kernel: on; a hosted test:
+# off).
+pub fn cap_tables_irqsave(on: bool)
+    spin_set_irqsave(@cap_tables_lock, on)
 
 # Bytes cap_table_install's memory holds.
 pub fn cap_table_storage_bytes() -> u64
@@ -176,21 +184,32 @@ pub fn cap_table_init()
 pub fn cap_table_alloc(pid: u32) -> *CapTable
     if cap_tables == null
         return null
+    let table: *CapTable = take_free_table()
+    if table == null
+        return null
+    table.next_generation = 1
+    table.active_count = 0
+    for j in 0..CAP_ENTRIES
+        table.entries[j] = cap_entry_init()
+    # Found by pid only once it is empty.
+    atomic_store(@table.pid, pid)
+    table
+
+# A free table, in use from now on under a new serial, with no pid yet.
+fn take_free_table() -> *CapTable
+    let g: SpinGuard = spin_lock(@cap_tables_lock)
+    var found: *CapTable = null
     for i in 0..MAX_CAP_TABLES
-        let table: *CapTable = slot(i)
-        if table.in_use
-            continue
-        table.pid = pid
-        cap_table_serials = cap_table_serials + 1
-        table.next_generation = 1
-        table.active_count = 0
-        table.in_use = true
-        for j in 0..CAP_ENTRIES
-            table.entries[j] = cap_entry_init()
-        atomic_store(@table.serial, cap_table_serials)
-        cap_tables_count = cap_tables_count + 1
-        return table
-    null
+        if not slot(i).in_use
+            found = slot(i)
+            break
+    if found != null
+        cap_table_serials += 1
+        cap_tables_count += 1
+        found.in_use = true
+        atomic_store(@found.serial, cap_table_serials)
+    spin_unlock(@cap_tables_lock, g)
+    found
 
 # Free a capability table when process exits
 pub fn cap_table_free(table: *CapTable) -> i32
@@ -201,9 +220,10 @@ pub fn cap_table_free(table: *CapTable) -> i32
         return -1
 
     # Its serial goes first: from here on no copy of its entries is written
-    # (source_live) and nothing is put into it (table_put). Only the BSP
-    # frees a table, and it is in this call, so `table` stays this table
-    # across the revokes' waits; each entry is read again after them.
+    # (source_live) and nothing is put into it (table_put). Only its
+    # process's exit, or its undone spawn, frees a table, so `table` stays
+    # this table across the revokes' waits; each entry is read again after
+    # them.
     let serial: u64 = table.serial
     atomic_store(@table.serial, 0)
     # Everything copied from this table goes with it, transitively, but the
@@ -235,11 +255,60 @@ pub fn cap_table_free(table: *CapTable) -> i32
             entry.cap_type = CAP_TYPE_NONE
             entry.rights = 0
             entry.object_id = 0
-    (*table).in_use = false
-    (*table).pid = 0
-    (*table).active_count = 0
+    let g: SpinGuard = spin_lock(@cap_tables_lock)
+    atomic_store(@table.pid, 0)
+    table.active_count = 0
+    table.in_use = false
     cap_tables_count = cap_tables_count - 1
+    spin_unlock(@cap_tables_lock, g)
     return 0
+
+# Whether freeing `pid`'s table changes nothing the BSP owns, so its
+# process's home may: no entry was copied, so there is no copy to revoke,
+# and each names nothing but a right (names_bsp_state).
+pub fn cap_table_frees_here(pid: u32) -> bool
+    let table: *CapTable = cap_table_get(pid)
+    if table == null
+        return true
+    for i in 0..CAP_ENTRIES
+        let entry: *CapEntry = @table.entries[i]
+        if entry.cap_type == CAP_TYPE_NONE
+            continue
+        if head_of(entry).copied() or names_bsp_state(entry)
+            return false
+    true
+
+# An entry whose object may keep something for its holder, which the BSP
+# changes. The rest are a right and no more: taking or dropping one changes
+# nothing but the entry.
+fn names_bsp_state(entry: *CapEntry) -> bool
+    match entry.cap_type
+        CAP_TYPE_CHANNEL => entry.object_id != 0
+        CAP_TYPE_JOB | CAP_TYPE_NAMESPACE | CAP_TYPE_RESOLVER | CAP_TYPE_HYPERVISOR => false
+        CAP_TYPE_POWER | CAP_TYPE_CLOCK | CAP_TYPE_DISPLAY | CAP_TYPE_INPUT => false
+        CAP_TYPE_SERVICE | CAP_TYPE_GPU | CAP_TYPE_AUDIO | CAP_TYPE_WIFI => false
+        _ => true
+
+# Whether seeding `handle` of `pid`'s table into a child runs on any CPU: a
+# shm handle's copy comes with a latch, which the BSP makes. True for a
+# handle `pid` does not hold: the seed refuses it.
+pub fn cap_seeds_here(pid: u32, handle: CapHandle) -> bool
+    let entry: *CapEntry = cap_table_lookup(cap_table_get(pid), handle)
+    entry == null or not names_bsp_state(entry)
+
+# Whether a child may take what `pid` passes on implicitly on any CPU
+# (cap_inherit_ambient): its session has no channel endpoint, which counts
+# its holders.
+pub fn cap_inherits_here(pid: u32) -> bool
+    let table: *CapTable = cap_table_get(pid)
+    if table == null
+        return true
+    for i in 0..CAP_ENTRIES
+        let entry: *CapEntry = @table.entries[i]
+        let passed: bool = is_session_kind(entry) and inherits_in_session(entry.rights)
+        if passed and names_bsp_state(entry)
+            return false
+    true
 
 # An object's end waits out the insert windows open at its last drop, so no
 # copier counts a copy on what reuses its slot (SMP_USER.md §2, case_reuse).
@@ -305,7 +374,7 @@ fn cap_table_holds_type(table: *CapTable, cap_type: u8) -> bool
 pub fn cap_table_get(pid: u32) -> *CapTable
     for i in 0..MAX_CAP_TABLES
         let table: *CapTable = live_table(i)
-        if table != null and table.pid == pid
+        if table != null and atomic_load(@table.pid) == pid
             return table
     null
 

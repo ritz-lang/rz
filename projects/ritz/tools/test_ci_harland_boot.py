@@ -331,11 +331,11 @@ TLB_NONE = "[tlb] no APs for the owner unmap\n"
 # A process on the BSP and one pinned to the last AP (cpu 3) made forwarded
 # and local syscalls at once, every count exact (SMP_USER.md
 # §6); at one CPU the pinned spawn fell back to the BSP.
-SMP_USER_OK = "[smp-user] concurrent syscalls OK: cpu0 100000 cpu3 100000, forwarded 100002\n"
+SMP_USER_OK = "[smp-user] concurrent syscalls OK: cpu0 100000 cpu3 100000, forwarded 100001\n"
 SMP_USER_NONE = "[smp-user] single CPU: pinned spawn ran on the BSP\n"
 # The same run read back through the forwarding counters: the AP process's
 # forwards on its row and /sys/cpu/3, none of the local calls (docs/SYS.md).
-SMP_COUNTERS_OK = ("[smp-user] forwarding counters OK: pid 175 forwards 100002, cpu3 forwards 100002,"
+SMP_COUNTERS_OK = ("[smp-user] forwarding counters OK: pid 175 forwards 100001, cpu3 forwards 100001,"
                    " SmpUser forwarded 100001, SmpUserLocal forwarded 0 of 200070\n")
 # A process parked on the last AP was woken from the BSP and resumed on its
 # AP, then the reverse (SMP_USER.md §4, §6).
@@ -865,7 +865,7 @@ def test_a_process_pinned_to_the_last_ap_must_make_its_syscalls(tree, line, verd
 COUNTER_CASES = [
     ("", "no forwarding-counters verdict for a process on cpu 3 (got: none)"),
     (SMP_COUNTERS_OK.replace("cpu3", "cpu2"), "no forwarding-counters verdict for a process on cpu 3"),
-    (SMP_COUNTERS_OK.replace("pid 175 forwards 100002", "pid 175 forwards 100001"),
+    (SMP_COUNTERS_OK.replace("pid 175 forwards 100001", "pid 175 forwards 100000"),
      "no forwarding-counters verdict for a process on cpu 3"),
     (SMP_COUNTERS_OK.replace("SmpUserLocal forwarded 0", "SmpUserLocal forwarded 7"),
      "no forwarding-counters verdict for a process on cpu 3"),
@@ -875,7 +875,7 @@ COUNTER_CASES = [
 
 @pytest.mark.integration
 def test_the_forwarding_counters_must_count_the_ap_processs_forwards(tree):
-    """The forwarding counters (AGAST #6521): the AP process's 100002
+    """The forwarding counters (AGAST #6521): the AP process's 100001
     forwards read back from its own row and /sys/cpu/3, and none of the
     local calls counted as a forward. Each row of COUNTER_CASES fails."""
     for line, verdict in COUNTER_CASES:

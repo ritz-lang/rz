@@ -43,9 +43,9 @@
 # bumped each time spawn reuses the slot, so a waker holding a stale view
 # (the slot's previous process) fails its CAS and touches nothing. The
 # transitions and who makes them:
-#   (new) -> RUNNING   spawn (the BSP, which owns the table's shared part):
-#                      fill the slot, then publish the word (atomic store).
-#                      A held child: its parent's start, or what ends it
+#   (new) -> RUNNING   spawn, on the CPU that builds it: fill the slot, then
+#                      publish the word (atomic store). A held child: its
+#                      parent's start, or what ends it, under its family lock
 #   RUNNING -> BLOCKED the process itself: atomic xchg ("sleep.announce" in
 #                      test/test_smp_proto.ritz), then its caller re-checks
 #                      what it waits for and CASes back if it is already
@@ -67,7 +67,7 @@
 # Pinning (SMP_USER.md §1, §5): every process has a home, the
 # CPU its user code runs on, and `on`, the CPU it is on right now: its home,
 # or the BSP while a forwarded syscall runs there (§2). A CPU picks only the
-# processes on it. A child is made on the BSP (PROC_BSP_CPU) and the kernel
+# processes on it. A child is on the CPU that makes it, and the kernel
 # chooses its home at spawn (proc_set_home, before proc_start): a user
 # spawn's least-loaded CPU (proc/place.ritz), or a pinned service's AP.
 # `on` is an atomic word: the CPU a process leaves publishes the move with
@@ -230,6 +230,7 @@ pub struct Proc
     io: IoBytes
     syscalls: u64           # syscalls it has made (/sys/proc/<pid>/syscalls); atomic loads and stores
     child_exits: ChildExits
+    bsp_rows: bool          # it may have rows the BSP keeps, which its exit gives back there
 
 # A process and its one context, in one piece of heap memory.
 struct ProcObject
@@ -493,6 +494,7 @@ fn forget_process(p: *Proc)
     p.io = IoBytes { read: 0, written: 0 }
     atomic_store(@p.syscalls, 0)
     p.child_exits = ChildExits { posted: 0, seen: 0 }
+    p.bsp_rows = false
 
 # Empty table, nothing running (boot; the host tests).
 pub fn proc_table_reset()
@@ -732,8 +734,8 @@ fn set_root_cwd(p: *Proc)
     p.cwd.len = 1
 
 # The running process starts a child: a NEW Proc with a pid of this CPU's
-# range and its parent's cwd. The parent stays current and runnable; the
-# caller builds the child (page table, kernel stack) and proc_start()s it, or
+# range and its parent's cwd, on this CPU, which owns its rows until it
+# starts. The parent stays current and runnable; the caller builds the child (page table, kernel stack) and proc_start()s it, or
 # proc_abort_child()s it. The child's slot, or Errno.Srch with no running
 # process, or Errno.Again if the table is full.
 pub fn proc_new_child() -> i32
@@ -755,6 +757,8 @@ pub fn proc_new_child() -> i32
     c.share = parent.share
     c.cwd = parent.cwd
     c.ctx.class = parent.ctx.class.of_child()
+    c.ctx.home = cpu_index()
+    atomic_store(@c.ctx.on, cpu_index() as u32)
     if proc_by_pid.insert(c.pid, slot).is_err()
         proc_clear(slot)
         return Errno.Again as i32
@@ -1061,6 +1065,12 @@ fn detach_locked(p: *Proc)
 # `p` is marked to exit at its next return to user.
 pub fn proc_reap_pending(p: *Proc) -> bool
     p != 0 as *Proc and (atomic_load(@p.flags) & PROC_REAP) != 0
+
+# The running process made a call that may leave it rows the BSP keeps.
+pub fn proc_note_bsp_rows()
+    let me: i32 = cur()
+    if me >= 0 and not proc_at(me).bsp_rows
+        proc_at(me).bsp_rows = true
 
 # The running process is marked PROC_REAP: 1, else 0. A u64 for
 # syscall_entry.s reap_if_marked, which tests it in RAX.

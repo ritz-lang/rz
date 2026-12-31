@@ -21,6 +21,7 @@ import io { halt_loop, disable_interrupts, enable_interrupts, interrupts_enabled
 import serial { StrView, serial_flush }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_free_low_water, pmm_set_reclaim }
 import mm.vmm {
+    vmm_pcid_irqsave,
     PTE_USER, phys_to_virt, vmm_map_page, vmm_create_user_pml4, vmm_switch_pml4,
     vmm_get_current_pml4, vmm_free_pml4, vmm_load_kernel_pml4, vmm_pml4_loaded_on,
     vmm_resident_bind,
@@ -33,7 +34,10 @@ import syscall.runtime.filefault { file_fault_forget, filefault_init }
 import mm.object { object_reclaim_unmapped }
 import mm.pager { pager_gone }
 import mm.uptr { uptr_check_read }
-import fs.kfs { ExecImage, kfs_exec_image, kfs_flush_pending, kfs_save_later, kfs_shutdown }
+import fs.kfs {
+    ExecImage, kfs_exec_image, kfs_flush_pending, kfs_image_exec, kfs_publish_enter,
+    kfs_publish_leave, kfs_save_later, kfs_shutdown,
+}
 import fs.vfs { O_CREAT }
 import goliath.path { GOLIATH_PATH_MAX }
 import syscall.runtime.upath { UserPath, resolve_path, user_cstr_raw, user_path_in }
@@ -44,7 +48,8 @@ import fs.syscall {
     spawn_stdio_inherit,
     spawn_caps_empty,
     sys_open, fs_process_end, fs_process_ptys, fs_process_start, fs_process_select,
-    fs_process_give_stdio,
+    fs_process_give_stdio, fs_ends_here, fs_gives_stdio_here, fs_settle_parked,
+    fs_procs_irqsave,
 }
 import fs.sysservice { sysfs_service_exited }
 import syscall.runtime.pipe { pipe_changed }
@@ -56,6 +61,7 @@ import loader.image { ElfStatus }
 import loader.elf { USER_IMAGE_BASE, ElfLoadResult, elf_load }
 import loader.shared { program_close, program_map, program_open, program_reclaim }
 import syscall.errno { Errno, errno_result }
+import syscall.numbers { Syscall }
 import syscall.runtime.memory { USER_STACK_END, alloc_user_stack, user_stack_reserve }
 import syscall.runtime.net { net_service_exited }
 import syscall.runtime.trace { trace_process_exited }
@@ -66,6 +72,7 @@ import syscall.runtime.argv {
     args_layout, cmdline_pack, env_capture
 }
 import proc.context { SchedClass }
+import proc.forwards { forwards_caller, forwards_note_late }
 import proc.job { GroupEnd, GroupOwner }
 import proc.table {
     Proc, BLOCK_CHILD, WAIT_ANY_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset,
@@ -83,24 +90,30 @@ import proc.table {
 import syscall.runtime.job {
     jobs_boot, job_for_spawn, job_may_mark_service,
     job_takes_process, job_process_exited, job_kills_process,
-    job_authority, job_group_for_spawn, job_release_groups, job_end_with_creator,
+    job_authority, job_exit_ends_tied, job_group_for_spawn, job_release_groups,
+    job_end_with_creator,
 }
 import proc.place { CpuLoad, Placement, place_device_pin, place_home, place_is_reserved }
 import proc.spawn_flags {
     SPAWN_BATCH, SPAWN_EXACT_CAPS, SPAWN_SERVICE, SPAWN_STOPPED, spawn_flags_known, spawn_job_of,
 }
 import boot_options { PLACE_AP_WORD, boot_cmdline, cmdline_has_kernel_word }
+import arch.x86_64.percpu { cpu_index }
 import arch.x86_64.cpu_map { MAX_CPUS, num_cpus, cpu_map_started, cpu_map_isolated }
 import ritzlib.result { Result }
-import proc.sched { sched_start, sched_yield, sched_block, sched_exit, sched_prepare_user, sched_user_entry, sched_report, sched_forward }
+import proc.sched {
+    sched_start, sched_yield, sched_block, sched_exit, sched_prepare_user, sched_user_entry,
+    sched_report, sched_forward, sched_return_home, sched_visit,
+}
 import arch.x86_64.simd { simd_reset_slot }
 import arch.x86_64.exceptions { exception_panic_test }
 import boot_options { boot_panic_on_request }
-import debug.rdb { RdbError, rdb_attach, rdb_exited, rdb_forget, rdb_tracing }
+import debug.rdb { RdbError, rdb_attach, rdb_exited, rdb_forget, rdb_traces, rdb_tracing }
 import cap.table {
     CapTable, cap_process_has, cap_table_alloc, cap_table_free_pid, cap_table_lookup,
     cap_inherit_ambient, cap_seed, cap_may_seed, cap_retire_held_shm,
-    cap_table_get, cap_table_insert,
+    cap_table_get, cap_table_insert, cap_inherits_here, cap_seeds_here, cap_table_frees_here,
+    cap_tables_irqsave,
 }
 import cap.types {
     CapHandle, CapEntry, CAP_TYPE_POWER, CAP_TYPE_NAMESPACE, CAP_RIGHT_ASSIGN, CAP_RIGHT_EXECUTE,
@@ -148,6 +161,9 @@ pub fn process_create_init()
         return
     proc_table_irqsave(true)
     proc_table_reset()
+    vmm_pcid_irqsave(true)
+    cap_tables_irqsave(true)
+    fs_procs_irqsave(true)
     pmm_set_reclaim(reclaim_frames)
     filefault_init()
     g_kernel_pml4 = vmm_get_current_pml4()
@@ -287,6 +303,26 @@ enum ChildCaps
     Inherit     # the spawn's seeds, then the parent's ambient capabilities
     Exact       # the spawn's seeds and nothing else (SPAWN_EXACT_CAPS)
 
+# A spawn: what its child starts with, and where.
+struct ChildPlan
+    call: Syscall               # what asked, for the count of its forwards
+    kind: ChildCaps
+    stdio: Option<SpawnStdio>   # None for a kernel spawn: the console's
+    caps: SpawnCaps             # the seeds
+    job: ChildJob
+    placement: Placement
+    home: Option<i32>           # None: placed among what runs now (spawn_home)
+    caller_waits: bool          # it sleeps until the child exits
+    start: bool                 # false: the child stays NEW until something starts it
+
+# The plan of a program the kernel chose, homed on CPU `cpu`.
+fn kernel_plan(cpu: i32, start: bool) -> ChildPlan
+    ChildPlan {
+        call: Syscall.Spawn, kind: ChildCaps.Kernel, stdio: None, caps: spawn_caps_empty(),
+        job: ChildJob.Inherited, placement: Placement.Interactive, home: Some(cpu),
+        caller_waits: false, start: start
+    }
+
 # The first half of every spawn, in the parent's address space: a child
 # slot of the running process `parent_pid`, its capability table as `kind`
 # says (seeds first, then for Inherit the ambient set, cap_inherit_ambient),
@@ -314,8 +350,8 @@ fn spawn_child_begin(
         In(j) => proc_set_job(slot, j)
         GroupUnder(j, ends) =>
             let owner: GroupOwner = GroupOwner { leader: child_pid, creator: parent_pid }
-            match job_group_for_spawn(j, owner, ends)
-                Ok(g) => proc_set_job(slot, g)
+            match job_group_for_spawn(slot, j, owner, ends)
+                Ok(_) => pass
                 Err(e) =>
                     proc_abort_child(slot)
                     return e as i64
@@ -391,29 +427,44 @@ fn spawn_child_begin(
 # its environment after argv.ritz ENVIRON) in _start's RDI/RSI/RDX. The child
 # is runnable when this returns: its pid, or a negative errno with nothing
 # changed. The caller may sleep in here, while the program is read from a
-# pool. The child's capabilities are as `kind` says (spawn_child_begin). A
-# process's spawn (any `kind` but Kernel) also needs a NAMESPACE capability
-# with READ whose root holds the program: Errno.Perm without. It starts
-# where `job` says (ChildJob). It is homed on CPU `home`; a Batch or
-# Service `placement` puts it in that class (proc/table.ritz), and
-# Interactive leaves it the one its parent's gives it.
+# pool. A process's spawn (any kind but Kernel) also needs a NAMESPACE
+# capability with READ whose root holds the program: Errno.Perm without.
+#
+# It runs where the caller is, for a program of the shipped image and a child
+# given nothing the BSP counts, and moves to the BSP and back for any other.
+# Either way the caller is on its own CPU again when this returns, or on the
+# BSP if it was forwarded there before.
 #
 # ISOLATION: each child gets its own page table (CR3); it cannot read or
 # write the parent's user memory.
-fn spawn_process(
-    path_view: StrView, args: @SpawnArgs, kind: ChildCaps, home: i32, placement: Placement,
-    start: bool, stdio: Option<SpawnStdio>, caps: SpawnCaps, job: ChildJob) -> i64
+fn spawn_process(path: StrView, args: @SpawnArgs, plan: @ChildPlan) -> i64
     let reads_fs: bool = cap_process_has(proc_current_pid() as u32, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
-    if kind != ChildCaps.Kernel and not reads_fs
+    if plan.kind != ChildCaps.Kernel and not reads_fs
         return Errno.Perm as i64
+    let made_on: i32 = cpu_index()
+    let pid: i64 = spawn_where_it_can(path, args, plan)
+    if cpu_index() != made_on
+        sched_return_home()
+    pid
+
+# spawn_process, the caller left on the CPU the child was built on. The path
+# is resolved into this frame, which holds the program's name too.
+fn spawn_where_it_can(path: StrView, args: @SpawnArgs, plan: @ChildPlan) -> i64
+    var name: [GOLIATH_PATH_MAX]u8
+    let anywhere: bool = plan_builds_anywhere(plan)
+    if cpu_index() != PROC_BSP_CPU
+        if anywhere
+            match image_program(path, @name)
+                Some(found) => return spawn_built(found.name, @found.image, args, plan, anywhere)
+                None => pass
+        to_bsp(plan.call)
     # One resolution for every spawn entry: a relative program name is this
-    # process's cwd, and an absolute one is unchanged. The view is `prog_buf`.
-    var prog_buf: [GOLIATH_PATH_MAX]u8
-    let program: StrView = match resolve_path(path_view, @prog_buf)
+    # process's cwd, and an absolute one is unchanged.
+    let program: StrView = match resolve_path(path, @name)
         Ok(p) => p
         Err(e) => return e as i64
     let reaches: bool = cap_ns_allows(proc_current_pid() as u32, program, CAP_RIGHT_READ)
-    if kind != ChildCaps.Kernel and not reaches
+    if plan.kind != ChildCaps.Kernel and not reaches
         return Errno.Perm as i64
     # The program's bytes (using the kernel's page table): the runtime
     # tree's blob, or a program in the pool read whole (fs/kfs.ritz).
@@ -425,6 +476,69 @@ fn spawn_process(
                 klog(program)
                 klog("\n")
             return e as i64
+    spawn_built(program, @image, args, plan, anywhere)
+
+# This AP's process moves to the BSP for the rest of `call`, which entry
+# counted as local, with its parked closes settled first, as for a call entry
+# forwards.
+fn to_bsp(call: Syscall)
+    forwards_note_late(call as u64, cpu_index(), forwards_caller())
+    sched_forward()
+    let _ = fs_settle_parked()
+
+# Whether the child of `plan` can be built on any CPU: a pipe or pty end or a
+# file for its stdio, and a handle naming an object with a count, are the
+# BSP's to give.
+fn plan_builds_anywhere(plan: @ChildPlan) -> bool
+    let me: u32 = current_pid()
+    let stdio_here: bool = match plan.stdio
+        Some(map) => fs_gives_stdio_here(map)
+        None => true
+    if not stdio_here or plan.caps.count > SPAWN_CAP_MAX as u32
+        return false
+    for i in 0..plan.caps.count as i64
+        if not cap_seeds_here(me, cap_handle_unpack(plan.caps.handles[i]))
+            return false
+    plan.kind != ChildCaps.Inherit or cap_inherits_here(me)
+
+# A program an AP found, and its resolved path.
+struct FoundProgram
+    name: StrView
+    image: ExecImage
+
+# The shipped image's program at `path`, resolved into `name`, for this AP's
+# process, whose namespace reaches it. None when the BSP must look, which
+# then also reports any error of the path.
+fn image_program(path: StrView, name: [u8]) -> Option<FoundProgram>
+    if not kfs_publish_enter()
+        return None
+    let found: Option<FoundProgram> = image_program_in_gate(path, name)
+    kfs_publish_leave()
+    found
+
+# image_program inside the publication gate, where nothing allocates.
+fn image_program_in_gate(path: StrView, name: [u8]) -> Option<FoundProgram>
+    let program: StrView = match resolve_path(path, name)
+        Ok(p) => p
+        Err(_) => return None
+    if not cap_ns_allows(current_pid(), program, CAP_RIGHT_READ)
+        return None
+    let image: ExecImage = kfs_image_exec(program)?
+    Some(FoundProgram { name: program, image: image })
+
+# Build the child of `plan` from the bytes of `program`, and start it: on its
+# home when nothing runs there and it can be built anywhere, so its page
+# table and pages come from that CPU's frames, and otherwise here: a busy
+# home would leave the caller waiting its turn there. A child not started
+# has no home yet.
+fn spawn_built(program: StrView, image: @ExecImage, args: @SpawnArgs, plan: @ChildPlan,
+               anywhere: bool) -> i64
+    let home: i32 = match plan.home
+        Some(cpu) => cpu
+        None => spawn_home(plan.caller_waits, plan.placement)
+    let visits: bool = anywhere and plan.start and plan.kind != ChildCaps.Kernel
+    if visits and home != PROC_BSP_CPU and proc_runnable_homed(home, proc_current_slot()) == 0
+        sched_visit(home)
     let elf_data: *u8 = image.ptr
     let file_size: u64 = image.len
 
@@ -432,7 +546,7 @@ fn spawn_process(
     let parent_pid: u64 = parent.pid
     let parent_pml4: u64 = vmm_get_current_pml4()
     (*parent).pml4 = parent_pml4
-    let begun: i64 = spawn_child_begin(parent_pid, kind, stdio, caps, job)
+    let begun: i64 = spawn_child_begin(parent_pid, plan.kind, plan.stdio, plan.caps, plan.job)
     if begun < 0
         return begun
     let slot: i32 = begun as i32
@@ -484,14 +598,14 @@ fn spawn_process(
     # enters it.
     sched_prepare_user(
         slot, load_result.entry_point, laid.rsp, args.argv.count() as u64, laid.argv, laid.envp)
-    # A held child (process_spawn_program_held) stays PROC_NEW, its rows the
-    # BSP's, until process_start_on.
-    match placement
+    # A held child (process_spawn_program_held) stays PROC_NEW, its rows this
+    # CPU's, until process_start_on.
+    match plan.placement
         Interactive => pass
         Batch => proc_set_class(slot, SchedClass.Batch)
         Service => proc_set_class(slot, SchedClass.Service)
-    if start
-        proc_set_home(slot, service_home(placement, child_pid, home))
+    if plan.start
+        proc_set_home(slot, service_home(plan.placement, child_pid, home))
         proc_start(slot)
     return child_pid as i64
 
@@ -535,9 +649,8 @@ pub fn process_spawn_program(path: StrView) -> Result<u64, Errno>
     if proc_current() == 0 as *Proc
         return Err(Errno.Srch)
     let args: SpawnArgs = SpawnArgs.none()
-    errno_result(spawn_process(
-        path, @args, ChildCaps.Kernel, PROC_BSP_CPU, Placement.Interactive, true, None,
-        spawn_caps_empty(), ChildJob.Inherited))
+    let plan: ChildPlan = kernel_plan(PROC_BSP_CPU, true)
+    errno_result(spawn_process(path, @args, @plan))
 
 # process_spawn_program, homed on CPU `cpu` (SMP_USER.md §5): kernel-only
 # placement, the spawn on the BSP, which owns the process table. The child
@@ -548,24 +661,22 @@ pub fn process_spawn_program_on(path: StrView, cpu: i32) -> Result<u64, Errno>
     if proc_current() == 0 as *Proc
         return Err(Errno.Srch)
     let args: SpawnArgs = SpawnArgs.none()
-    errno_result(spawn_process(
-        path, @args, ChildCaps.Kernel, cpu, Placement.Interactive, true, None,
-        spawn_caps_empty(), ChildJob.Inherited))
+    let plan: ChildPlan = kernel_plan(cpu, true)
+    errno_result(spawn_process(path, @args, @plan))
 
 # process_spawn_program, held: the child is made, loaded and
 # left PROC_NEW, so it runs nowhere until process_start_on. A kernel spawn
 # that grants the child its capabilities and writes its boot record (netd,
 # net/ring1.ritz) holds it while it does: a child homed on an AP would
 # otherwise start at proc_start's kick, before any of it exists. Until it
-# starts its rows are the BSP's (SMP_USER.md section 5). Its pid, or the
+# starts its rows are the BSP's, where this runs (SMP_USER.md section 5). Its pid, or the
 # errno with nothing changed.
 pub fn process_spawn_program_held(path: StrView) -> Result<u64, Errno>
     if proc_current() == 0 as *Proc
         return Err(Errno.Srch)
     let args: SpawnArgs = SpawnArgs.none()
-    errno_result(spawn_process(
-        path, @args, ChildCaps.Kernel, PROC_BSP_CPU, Placement.Interactive, false, None,
-        spawn_caps_empty(), ChildJob.Inherited))
+    let plan: ChildPlan = kernel_plan(PROC_BSP_CPU, false)
+    errno_result(spawn_process(path, @args, @plan))
 
 # Drop held child `pid`, which never ran: everything its spawn made is given
 # back. Errno.Srch when `pid` is no held child.
@@ -712,14 +823,16 @@ fn wait_for_child(pid: u64, code: *i64) -> i32
 # spawn, blocking: start the child and sleep until it exits. Its pid, for
 # sys_wait to collect the status; a negative exit code fails the spawn with
 # -1 instead, and the child is reaped here since no wait will come.
-fn spawn_and_block(path: StrView, args: @SpawnArgs) -> i64
+fn spawn_and_block(call: Syscall, path: StrView, args: @SpawnArgs) -> i64
     let job: u64 = match job_for_spawn(0)
         Ok(j) => j
         Err(e) => return e as i64
-    let pid: i64 = spawn_process(
-        path, args, ChildCaps.Inherit, spawn_home(true, Placement.Interactive),
-        Placement.Interactive, true, Some(spawn_stdio_inherit()), spawn_caps_empty(),
-        ChildJob.In(job))
+    let plan = ChildPlan {
+        call: call, kind: ChildCaps.Inherit, stdio: Some(spawn_stdio_inherit()),
+        caps: spawn_caps_empty(), job: ChildJob.In(job), placement: Placement.Interactive,
+        home: None, caller_waits: true, start: true
+    }
+    let pid: i64 = spawn_process(path, args, @plan)
     if pid <= 0
         return pid
     var code: i64 = 0
@@ -738,141 +851,30 @@ fn reap(pid: u64) -> i64
 # sys_spawn: run a binary from the filesystem and wait for it to exit.
 fn sys_spawn_impl(path: StrView) -> i64
     let args: SpawnArgs = SpawnArgs.none()
-    spawn_and_block(path, @args)
+    spawn_and_block(Syscall.Spawn, path, @args)
 
 # sys_spawn_args: run a binary with arguments and wait for it to exit. The
 # child's _start passes (argc, argv) to main; a `pub fn main(args:
 # Span<StrView>)` gets them as views through the entry adapter.
 fn sys_spawn_args_impl(path: StrView, args: @SpawnArgs) -> i64
-    spawn_and_block(path, args)
+    spawn_and_block(Syscall.SpawnArgs, path, args)
 
 # sys_exit: the running process exits. Its fds are flushed and closed, its
 # address space freed, and it becomes a zombie for its parent's wait (a
 # parent blocked on it runs again); then the CPU goes to whoever runs next.
 # init exiting powers off.
 fn sys_exit_impl(code: i32) -> i64
-    # A process exits on the BSP, which owns its slot and frees its space
-    # and kernel stack (SMP_USER.md §2 "Exit and kills"). The Exit syscall
-    # is forwarded already; a fault or a reap on an AP is carried here.
-    # First, the buffers of a call it was in are let go: nothing below waits
-    # for a page of them.
+    # The buffers of a call it was in are let go: nothing below waits for a
+    # page of them.
     user_lease_cancel(proc_current_slot())
-    sched_forward()
     let me: *Proc = proc_current()
-    if me != 0 as *Proc
+    if me != null and not proc_is_init(me)
+        # Never returns.
+        exit_process(me, code)
+    # init lives on the BSP.
+    sched_forward()
+    if me != null
         rdb_exited(me.pid, code)
-    if me != 0 as *Proc and not proc_is_init(me)
-        let my_pml4: u64 = me.pml4
-        # Leave the exiting address space for the kernel's, which stays
-        # mapped, before freeing it.
-        vmm_switch_pml4(g_kernel_pml4)
-
-        # The console attributes and foreground it set last go back to what
-        # it replaced (tty/restore.ritz): an editor killed in raw mode
-        # leaves the shell a cooked console, and the foreground is not left
-        # on a dead pid. First, so its parent finds them back however it
-        # died. Under the console's lock, as every tty write is.
-        tty_console_exit(me.pid)
-
-        # Its VMs go before its pages do: their nested tables map them. And
-        # before its devices are reset: a guest may drive one itself, and a
-        # vCPU still running could program it again after the reset.
-        vm_process_end(me.pid)
-
-        # A ring-1 driver's device stops before anything of it is freed
-        # (RING1_DRIVER.md "Driver death"): MSI-X masked, reset read
-        # back, its DMA runs out of the domain (quarantined unless both
-        # confirmed), the link snapshot gone. While the capability table
-        # still names it the IRQ owner, and before the retire below posts
-        # DRIVER_GONE. Under D9 that process is netd, and this is the
-        # NIC reset the next DeviceAssign waits on.
-        driver_quiesce(me.pid as u32, my_pml4)
-
-        # Close the fds it left open (flushing their writes) and free its
-        # fd table, so none outlive it. Its pipe and pty ends go with it:
-        # the other sides may be waiting for that (EOF, Pipe).
-        let held_ptys: u64 = fs_process_ptys()
-        files_close_check(me.pid)
-        fs_process_end()
-        pipe_changed()
-        ptys_changed(held_ptys)
-        # Each shm object it held is retired: the other holders'
-        # latches get PEER_CLOSE (DRIVER_GONE when it owned a device IRQ),
-        # and the pages stay the object's until their mappings detach or
-        # time out. Before the table goes, while its handles name them.
-        cap_retire_held_shm(me.pid as u32)
-        # A frame it mapped goes to the process below it, or to the console,
-        # which redraws the log (a crashed session's last words included).
-        display_process_end(me.pid)
-        # Its virtio-gpu blobs and contexts are destroyed on the device.
-        gpu_process_end(me.pid as u32)
-        # Its capabilities die with it, so the slot can be reused.
-        cap_table_free_pid(me.pid as u32)
-        # The faults it was asked to answer wait for whoever serves next.
-        pager_gone(me.pid)
-        # Any /sys prefix it registered is free again, so a restarted
-        # service can register the same prefix.
-        sysfs_service_exited(me.pid as u32)
-        # The ring-2 service's death invalidates its address snapshot
-        # (RING2_NET.md "Address publication"): NetAddr is NoDev.
-        if net_service_exited(me.pid as u32)
-            netd_died(me.pid, code)
-
-        # A /var change it made may be owed a save: made here if the
-        # debounce window has passed, so a build's exits save once per
-        # window rather than once each, and a deferred save is not left
-        # waiting for the next close. No change, no disk write: a boot full
-        # of children costs none.
-        kfs_save_later()
-
-        # A queue pair lent to it is forgotten: its leaves of the owner's
-        # runs are PTE_DEVICE, so the free below skips their frames.
-        queue_target_exited(me.pid as u32)
-        # A VF given to it is free again once its table goes below: its
-        # driver_quiesce above reset the VF.
-        vf_target_exited(me.pid as u32)
-        # Free its page table and all its user-space pages. A ring-1
-        # driver's DMA runs leave their device's domain first: a
-        # run a unit doesn't confirm is quarantined, not freed.
-        if my_pml4 != 0
-            drv_dma_process_end(me.pid as u32, my_pml4)
-            # Leave it again: anything above that slept (an fd flush,
-            # kfs_save) came back through sched_switch_to, which reloads
-            # (*me).pml4, still this table so pml4_of(pid) answers until
-            # here. Nothing from here to the free sleeps.
-            vmm_load_kernel_pml4()
-            space_free(proc_current_slot(), my_pml4)
-        # Its DMA has left every device's domain: a device it owned may go to the
-        # next DeviceAssign.
-        device_owner_exited(me.pid)
-        # It runs on the kernel's page table from now on: a switch back to it
-        # must not load the freed one.
-        (*me).pml4 = g_kernel_pml4
-
-        # The traces it held end and their rings are freed; whoever traces it
-        # reads its last events, then the end. Nothing from here to its exit
-        # sleeps, so no attach comes after.
-        trace_process_exited(me.pid)
-
-        # Its CPU time stays with its job once its slot is gone.
-        let slot: i32 = proc_current_slot()
-        g_jobs.add_cpu_ns(proc_account(slot), proc_own_cpu_ns_now(slot))
-        disable_interrupts()
-        proc_exit_begin(code as i64)
-        # The groups it made to end with it begin to, their processes told
-        # to exit.
-        job_end_with_creator(me.pid)
-        # Whoever is ending its job counts again. A group it, or a zombie
-        # child it freed, was the last in is freed.
-        job_process_exited()
-        job_release_groups()
-
-        # exit never returns through syscall_handler, so its stack check
-        # runs here.
-        syscall_stack_check()
-
-        # Never returns: nothing switches back to an exited process.
-        sched_exit()
 
     # No parent - this is init exiting. Its fds are closed (and their writes
     # flushed) like any process's, then the machine powers off
@@ -914,6 +916,142 @@ fn sys_exit_impl(code: i32) -> i64
     klog("[exit] ACPI poweroff failed, halting system\n")
     halt_loop()
     return 0
+
+# The running process `me`, not init, exits with `code`, on its home. What the
+# BSP keeps for it is given back there first (exit_bsp_rows): a process that
+# has none of that never leaves its CPU. Never returns.
+fn exit_process(me: *Proc, code: i32)
+    let pml4: u64 = me.pml4
+    let slot: i32 = proc_current_slot()
+    # Leave the exiting address space for the kernel's, which stays mapped,
+    # before freeing it.
+    vmm_switch_pml4(g_kernel_pml4)
+    # A group its exit may end has its home keys wiped by the BSP, below.
+    let ends_tied: bool = job_exit_ends_tied()
+    if cpu_index() == PROC_BSP_CPU or ends_tied or not exits_alone(me)
+        if cpu_index() != PROC_BSP_CPU
+            to_bsp(Syscall.Exit)
+        exit_bsp_rows(me, pml4, code)
+        if not ends_tied
+            sched_return_home()
+    else
+        files_close_check(me.pid)
+        fs_process_end()
+        cap_table_free_pid(me.pid as u32)
+
+    # Free its page table and all its user-space pages, on this CPU. Leave the
+    # table again first: anything above that slept (an fd flush, a move)
+    # came back through sched_switch_to, which reloads me.pml4, still this
+    # table so pml4_of(pid) answers until here. It runs on the kernel's from
+    # now on: a switch back to it during the free must not load the one
+    # being freed.
+    if pml4 != 0
+        vmm_load_kernel_pml4()
+        me.pml4 = g_kernel_pml4
+        space_free(slot, pml4)
+
+    # The traces it held end and their rings are freed; whoever traces it
+    # reads its last events, then the end. Nothing from here on sleeps, so no
+    # attach comes after.
+    trace_process_exited(me.pid)
+
+    # Its CPU time stays with its job once its slot is gone.
+    g_jobs.add_cpu_ns(proc_account(slot), proc_own_cpu_ns_now(slot))
+    disable_interrupts()
+    proc_exit_begin(code as i64)
+    # The groups it made to end with it begin to, their processes told to
+    # exit.
+    job_end_with_creator(me.pid)
+    # Whoever is ending its job counts again. A group it, or a zombie child
+    # it freed, was the last in is freed.
+    job_process_exited()
+    job_release_groups()
+
+    # exit never returns through syscall_handler, so its stack check runs
+    # here.
+    syscall_stack_check()
+
+    # Never returns: nothing switches back to an exited process.
+    sched_exit()
+
+# Whether the running process `me` leaves nothing the BSP keeps: it made no
+# call that may have, its fds and capabilities name only what is its own, and
+# no debugger waits for its end.
+fn exits_alone(me: *Proc) -> bool
+    not me.bsp_rows and not rdb_traces(me.pid) and fs_ends_here() and
+        cap_table_frees_here(me.pid as u32)
+
+# On the BSP: everything outside its slot and its address space `pml4` that
+# exiting process `me` holds goes, its capability table with it. A change it
+# made to /var that is owed a save is saved here if the debounce window has
+# passed, else by the pool's thread.
+fn exit_bsp_rows(me: *Proc, pml4: u64, code: i32)
+    rdb_exited(me.pid, code)
+    # The console attributes and foreground it set last go back to what
+    # it replaced (tty/restore.ritz): an editor killed in raw mode
+    # leaves the shell a cooked console, and the foreground is not left
+    # on a dead pid. First, so its parent finds them back however it
+    # died. Under the console's lock, as every tty write is.
+    tty_console_exit(me.pid)
+
+    # Its VMs go before its pages do: their nested tables map them. And
+    # before its devices are reset: a guest may drive one itself, and a
+    # vCPU still running could program it again after the reset.
+    vm_process_end(me.pid)
+
+    # A ring-1 driver's device stops before anything of it is freed
+    # (RING1_DRIVER.md "Driver death"): MSI-X masked, reset read
+    # back, its DMA runs out of the domain (quarantined unless both
+    # confirmed), the link snapshot gone. While the capability table
+    # still names it the IRQ owner, and before the retire below posts
+    # DRIVER_GONE. Under D9 that process is netd, and this is the
+    # NIC reset the next DeviceAssign waits on.
+    driver_quiesce(me.pid as u32, pml4)
+
+    # Close the fds it left open (flushing their writes) and free its
+    # fd table, so none outlive it. Its pipe and pty ends go with it:
+    # the other sides may be waiting for that (EOF, Pipe).
+    let held_ptys: u64 = fs_process_ptys()
+    files_close_check(me.pid)
+    fs_process_end()
+    pipe_changed()
+    ptys_changed(held_ptys)
+    # Each shm object it held is retired: the other holders'
+    # latches get PEER_CLOSE (DRIVER_GONE when it owned a device IRQ),
+    # and the pages stay the object's until their mappings detach or
+    # time out. Before the table goes, while its handles name them.
+    cap_retire_held_shm(me.pid as u32)
+    # A frame it mapped goes to the process below it, or to the console,
+    # which redraws the log (a crashed session's last words included).
+    display_process_end(me.pid)
+    # Its virtio-gpu blobs and contexts are destroyed on the device.
+    gpu_process_end(me.pid as u32)
+    # Its capabilities die with it, so the slot can be reused.
+    cap_table_free_pid(me.pid as u32)
+    # The faults it was asked to answer wait for whoever serves next.
+    pager_gone(me.pid)
+    # Any /sys prefix it registered is free again, so a restarted
+    # service can register the same prefix.
+    sysfs_service_exited(me.pid as u32)
+    # The ring-2 service's death invalidates its address snapshot
+    # (RING2_NET.md "Address publication"): NetAddr is NoDev.
+    if net_service_exited(me.pid as u32)
+        netd_died(me.pid, code)
+    # A build's exits save once per window rather than once each. No change,
+    # no disk write: a boot full of children costs none.
+    kfs_save_later()
+
+    # A queue pair lent to it is forgotten: its leaves of the owner's
+    # runs are PTE_DEVICE, so its table's free skips their frames.
+    queue_target_exited(me.pid as u32)
+    # A VF given to it is free again: its driver_quiesce above reset the VF.
+    vf_target_exited(me.pid as u32)
+    # A ring-1 driver's DMA runs leave their device's domain before its table
+    # is freed: a run a unit doesn't confirm is quarantined, not freed. A
+    # device it owned may then go to the next DeviceAssign.
+    if pml4 != 0
+        drv_dma_process_end(me.pid as u32, pml4)
+    device_owner_exited(me.pid)
 
 # The log line of the service's death. Nothing here restarts it: svcd does
 # (docs/SUPERVISOR.md).
@@ -1044,30 +1182,26 @@ pub fn sys_spawn_bg_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let job: u64 = match job_for_spawn(0)
         Ok(j) => j
         Err(e) => return e as i64
-    return spawn_bg_from_user(
-        rdi, rsi, rdx, Some(spawn_stdio_inherit()), spawn_caps_empty(), ChildCaps.Inherit,
-        Placement.Interactive, ChildJob.In(job), true, 0 as **u8, 0)
+    let plan = ChildPlan {
+        call: Syscall.SpawnBg, kind: ChildCaps.Inherit, stdio: Some(spawn_stdio_inherit()),
+        caps: spawn_caps_empty(), job: ChildJob.In(job), placement: Placement.Interactive,
+        home: None, caller_waits: false, start: true
+    }
+    spawn_bg_from_user(rdi, rsi, rdx, @plan, null, 0)
 
 # spawn_bg's, spawn_io's and spawn_traced's body: path `rdi`, argv `rsi`,
-# argc `rdx` from the caller, the child's fds 0-2 under `stdio` and its
-# seed capabilities under `caps` (already copied in) and, for Inherit
-# `kind`, the ambient ones, homed as `placement` says, started where `job`
-# says. `envp`/`envc`
-# are the extra NAME=VALUE entries, copied once here; envc 0 leaves
-# ENVIRON only. A child not `start`ed stays PROC_NEW until spawn_start or
-# process_start_on. A spawn that fails frees the group it made.
+# argc `rdx` from the caller, and the child as `plan` says. `envp`/`envc` are
+# the extra NAME=VALUE entries, copied once here; envc 0 leaves ENVIRON only.
+# A spawn that fails frees the group it made.
 fn spawn_bg_from_user(
-    rdi: u64, rsi: u64, rdx: u64, stdio: Option<SpawnStdio>, caps: SpawnCaps, kind: ChildCaps,
-    placement: Placement, job: ChildJob, start: bool, envp: **u8, envc: i32) -> i64
+    rdi: u64, rsi: u64, rdx: u64, plan: @ChildPlan, envp: **u8, envc: i32) -> i64
     let path: UserPath = match user_cstr_raw(rdi)
         Ok(p) => p
         Err(e) => return e as i64
     let args: SpawnArgs = match spawn_args_from_user(rsi as **u8, rdx as i32, envp, envc)
         Ok(copied) => copied
         Err(e) => return e as i64
-    let pid: i64 = spawn_process(
-        path.view(), @args, kind,
-        spawn_home(false, placement), placement, start, stdio, caps, job)
+    let pid: i64 = spawn_process(path.view(), @args, plan)
     if pid < 0
         job_release_groups()
     pid
@@ -1124,9 +1258,11 @@ pub fn sys_spawn_io_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Some(j) => j
         None => return Errno.Inval as i64
     let held: bool = (rec.flags & SPAWN_STOPPED) != 0
-    let pid: i64 = spawn_bg_from_user(
-        rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, placement,
-        child_job, not held, rec.envp as **u8, rec.envc)
+    let plan = ChildPlan {
+        call: Syscall.SpawnIo, kind: kind, stdio: Some(rec.stdio), caps: rec.caps,
+        job: child_job, placement: placement, home: None, caller_waits: false, start: not held
+    }
+    let pid: i64 = spawn_bg_from_user(rdi, rsi, rdx, @plan, rec.envp as **u8, rec.envc)
     if held and pid > 0
         hold_for_parent(pid as u64)
     pid
@@ -1208,9 +1344,12 @@ pub fn sys_spawn_traced_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let child_job: ChildJob = match spawn_io_job(rec.flags, job)
         Some(j) => j
         None => return Errno.Inval as i64
-    let spawned: i64 = spawn_bg_from_user(
-        rdi, rsi, rdx, Some(rec.stdio), rec.caps, kind, Placement.Interactive,
-        child_job, false, rec.envp as **u8, rec.envc)
+    let plan = ChildPlan {
+        call: Syscall.SpawnTraced, kind: kind, stdio: Some(rec.stdio), caps: rec.caps,
+        job: child_job, placement: Placement.Interactive, home: None, caller_waits: false,
+        start: false
+    }
+    let spawned: i64 = spawn_bg_from_user(rdi, rsi, rdx, @plan, rec.envp as **u8, rec.envc)
     if spawned < 0
         return spawned
     let pid: u64 = spawned as u64

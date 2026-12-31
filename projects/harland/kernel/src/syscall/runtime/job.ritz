@@ -79,10 +79,12 @@ import proc.job { JobError, JobLimits, GroupEnd, GroupOwner, MAX_JOBS, ROOT_JOB,
 import proc.job_open { CallerPlace, opened_job_rights }
 import proc.table {
     MAX_PROCS, PROC_FREE, PROC_ZOMBIE, BLOCK_JOB, proc_at, proc_state, proc_job, proc_set_job,
-    proc_current, proc_current_slot, proc_current_pid, proc_block, proc_wake, proc_mark_exit,
+    proc_current, proc_current_slot, proc_current_pid, proc_block, proc_unblock_current, proc_wake,
+    proc_mark_exit,
     proc_reap_pending, proc_slot_of, proc_is_init, proc_parent_pid, proc_is_in_job
 }
 import proc.sched { sched_block }
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
 import cap.table {
     CapTable, cap_table_get, cap_table_lookup, cap_table_insert, cap_process_has_on,
     cap_process_has_over_job, child_job_rights, rights_across_jobs,
@@ -94,9 +96,15 @@ import cap.types {
     cap_handle_pack, cap_handle_unpack, cap_handle_is_valid,
 }
 
+# The table's shape: which jobs exist, their nesting and state. Held to
+# change it, and across a look at who is in which job that a change rests on.
+# The counters are atomic and need it not.
+var jobs_lock: SpinLock
+
 # Boot: only the root job, and init (the running process) in it. After
 # process_create_init made init.
 pub fn jobs_boot()
+    spin_set_irqsave(@jobs_lock, true)
     g_jobs.reset()
     proc_set_job(proc_current_slot(), ROOT_JOB)
 
@@ -157,25 +165,37 @@ pub fn job_for_spawn(packed: u64) -> Result<u64, Errno>
         return Err(Errno.Perm)
     Ok(proc_job(me))
 
-# A new group under job `parent` (the job its leader would have started
-# in), belonging to `owner` and ending as `ends` says, whose leader is
-# being spawned: its id.
-# Errno.Again while only the reserve is left, Errno.Srch for a parent that
-# has ended. The caller puts the leader in it before anything can see the
-# group empty. Like every job call, it runs on the BSP, which alone
-# changes g_jobs, and no interrupt handler reads or writes it.
-pub fn job_group_for_spawn(parent: u64, owner: GroupOwner, ends: GroupEnd) -> Result<u64, Errno>
-    match g_jobs.create_group(parent, owner, ends)
-        Ok(id) => Ok(id)
+# NEW slot `leader`, being spawned, leads a new group under job `parent` (the
+# job it would have started in), belonging to `owner` and ending as `ends`
+# says. Errno.Again while only the reserve is left, Errno.Srch for a parent
+# that has ended. Nothing sees the group without its leader in it.
+pub fn job_group_for_spawn(leader: i32, parent: u64, owner: GroupOwner,
+                           ends: GroupEnd) -> Result<(), Errno>
+    let g: SpinGuard = spin_lock(@jobs_lock)
+    let made: Result<u64, JobError> = g_jobs.create_group(parent, owner, ends)
+    match made
+        Ok(id) => proc_set_job(leader, id)
+        Err(_) => pass
+    spin_unlock(@jobs_lock, g)
+    match made
+        Ok(_) => Ok(())
         Err(e) => Err(job_errno(e))
 
 # Free every group no process (zombies included) and no job or group is
 # left in: after a process slot is freed (an exit, a reap, a spawn undone).
 # Then finish each group ending with its creator that no live process is
-# left in. A slot becomes free only on the BSP, where this runs, so the
-# snapshot of who is in which job holds while the table is swept. It never
+# left in. A process joins a group only as its leader, under jobs_lock, or as
+# the child of one inside, so a group nobody is in stays empty. It never
 # sleeps: sys_exit calls it after proc_exit_begin.
 pub fn job_release_groups()
+    let g: SpinGuard = spin_lock(@jobs_lock)
+    let wiped: bool = g_jobs.has_groups() and release_groups_locked()
+    spin_unlock(@jobs_lock, g)
+    if wiped
+        kfs_homes_lock_later()
+
+# job_release_groups under jobs_lock: whether a home key was wiped.
+fn release_groups_locked() -> bool
     var members: [MAX_PROCS]u64 = [0; MAX_PROCS]
     var live: [MAX_PROCS]u64 = [0; MAX_PROCS]
     var n: i64 = 0
@@ -191,28 +211,39 @@ pub fn job_release_groups()
     let all: Span<u64> = @members
     let _ = g_jobs.release_empty_groups(all.slice(0, n))
     let alive: Span<u64> = @live
+    var wiped: bool = false
     for round in 0..MAX_JOBS
         match g_jobs.ended_with_creator(alive.slice(0, n_live))
-            Some(group) => finish_tied_group(group)
-            None => return
+            Some(group) => wiped = finish_tied_group(group) or wiped
+            None => return wiped
+    wiped
 
-# end_job for a group that ended with its creator. It runs on the exit path
-# of its creator or its last process, after proc_exit_begin, where a sleep
-# would bring the exited process back as BLOCKED: so the keys are wiped
-# at once, but the homes are locked by the pool's thread
-# (kfs_homes_lock_later), which may wait for the gate and the disk, and only
-# when a key was wiped.
-fn finish_tied_group(group: u64)
-    if wipe_keys_within(group)
-        kfs_homes_lock_later()
+# end_job for a group that ended with its creator: whether a key was wiped.
+# It runs on the exit path of its creator or its last process, after
+# proc_exit_begin, where a sleep would bring the exited process back as
+# BLOCKED: so the keys are wiped at once, but the homes are locked by the
+# pool's thread (kfs_homes_lock_later), which may wait for the gate and the
+# disk. The keys are the BSP's: a process whose exit may end such a group
+# exits there (job_exit_ends_tied).
+fn finish_tied_group(group: u64) -> bool
+    let wiped: bool = wipe_keys_within(group)
     g_jobs.finish_end(group)
+    wiped
+
+# Whether the running process's exit may end a group tied to its creator,
+# whose home keys the BSP wipes.
+pub fn job_exit_ends_tied() -> bool
+    g_jobs.may_end_tied(proc_job(proc_current_slot()), proc_current_pid())
 
 # Process `creator` is exiting: every group it spawned with SPAWN_TIED
 # begins to end, and each live process inside is marked to exit. Nobody
 # waits; job_release_groups finishes each group once it is empty. With
 # interrupts off, as on the exit path.
 pub fn job_end_with_creator(creator: u64)
-    if g_jobs.begin_end_with_creator(creator) == 0
+    let g: SpinGuard = spin_lock(@jobs_lock)
+    let ended: i64 = g_jobs.begin_end_with_creator(creator)
+    spin_unlock(@jobs_lock, g)
+    if ended == 0
         return
     let me: i32 = proc_current_slot()
     for i in 0..MAX_PROCS
@@ -247,9 +278,20 @@ pub fn job_grants_into(pid: u64, asked: u32) -> Result<u32, Errno>
 fn caller_holds(job: u64, right: u32) -> bool
     cap_process_has_on(proc_current_pid() as u32, CAP_TYPE_JOB, job, right)
 
-# A new process may start in job `job`: it is live, not ending.
+# A new process may start in job `job`: it is live, not ending. Asked once
+# the process's slot names the job: an end that begins after the answer
+# finds it there to mark, as both take the lock.
 pub fn job_takes_process(job: u64) -> bool
-    g_jobs.is_live(job)
+    let g: SpinGuard = spin_lock(@jobs_lock)
+    let live: bool = g_jobs.is_live(job)
+    spin_unlock(@jobs_lock, g)
+    live
+
+fn begin_end_job(job: u64) -> Result<(), JobError>
+    let g: SpinGuard = spin_lock(@jobs_lock)
+    let begun: Result<(), JobError> = g_jobs.begin_end(job)
+    spin_unlock(@jobs_lock, g)
+    begun
 
 # A process has exited: whoever is ending a job looks again.
 pub fn job_process_exited()
@@ -279,6 +321,9 @@ fn wait_job_empty(job: u64, me: i32) -> bool
     var left: i32 = mark_job(job, me)
     while left > 0 and not proc_reap_pending(proc_current())
         proc_block(BLOCK_JOB, 0)
+        # The last may have exited, on another CPU, before the announcement.
+        if mark_job(job, me) == 0 or proc_reap_pending(proc_current())
+            proc_unblock_current()
         sched_block()
         left = mark_job(job, me)
     enable_interrupts()
@@ -290,7 +335,9 @@ fn wait_job_empty(job: u64, me: i32) -> bool
 fn end_job(job: u64)
     let _ = wipe_keys_within(job)
     kfs_homes_lock()
+    let g: SpinGuard = spin_lock(@jobs_lock)
     g_jobs.finish_end(job)
+    spin_unlock(@jobs_lock, g)
 
 # Wipe every home key held for job `job` or a job under it, logging what was
 # wiped: whether any was held.
@@ -360,7 +407,10 @@ pub fn sys_job_create_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Err(e) => return e as i64
     let me: i32 = proc_current_slot()
     let parent: u64 = if named == slot_authority(me) then proc_job(me) else named
-    let job: u64 = match g_jobs.create(parent)
+    let g: SpinGuard = spin_lock(@jobs_lock)
+    let made: Result<u64, JobError> = g_jobs.create(parent)
+    spin_unlock(@jobs_lock, g)
+    let job: u64 = match made
         Ok(id) => id
         Err(e) => return job_errno(e) as i64
     let marks: u32 = if caller_holds(parent, CAP_RIGHT_SERVICE) then CAP_RIGHT_SERVICE else 0
@@ -407,7 +457,7 @@ pub fn sys_job_kill_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let job: u64 = match held_job(rdi, CAP_RIGHT_KILL)
         Ok(id) => id
         Err(e) => return e as i64
-    match g_jobs.begin_end(job)
+    match begin_end_job(job)
         Ok(_) => pass
         Err(e) => return job_errno(e) as i64
     let me: i32 = proc_current_slot()
@@ -460,7 +510,7 @@ pub fn sys_group_kill_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let group: u64 = match g_jobs.group_owned_by(@owner)
         Some(id) => id
         None => return Errno.Srch as i64
-    match g_jobs.begin_end(group)
+    match begin_end_job(group)
         Ok(_) => pass
         Err(e) => return job_errno(e) as i64
     if not wait_job_empty(group, proc_current_slot())

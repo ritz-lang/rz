@@ -11,10 +11,11 @@ import io { rdmsr, wrmsr }
 import syscall.numbers { Syscall }
 import syscall.errno { Errno }
 import syscall.dispatch { syscall_register, syscall_mark_local, syscall_has_handler, syscall_dispatch }
+import syscall.dispatch { syscall_leaves_bsp_rows, syscall_mark_leaves_none }
 import syscall.callsite { callsite_is_forwarded }
 import fs.syscall { fs_settle_parked }
 import arch.x86_64.percpu { cpu_index }
-import proc.table { PROC_BSP_CPU }
+import proc.table { PROC_BSP_CPU, proc_note_bsp_rows }
 import proc.forwards { Caller, forwards_caller }
 import proc.stretch { Site, stretch_name }
 import proc.fwd_kinds { fwd_open_begin, fwd_kinds_note_open }
@@ -379,11 +380,48 @@ fn syscall_table_init()
     syscall_register(Syscall.PanicTest, sys_panic_test_handler)
     syscall_register_smp_test()
     syscall_mark_locals()
+    for call in CALLS_LEAVING_NONE
+        syscall_mark_leaves_none(call)
+
+# SYS_LEAVES_NONE (syscall/dispatch.ritz): what a file call, a spawn or a
+# wait leaves its caller is an fd, a child, or nothing.
+const CALLS_LEAVING_NONE: [66]Syscall = [
+    Syscall.Read, Syscall.Write, Syscall.ReadNow, Syscall.WriteNow, Syscall.Open, Syscall.Openat,
+    Syscall.Close, Syscall.Stat, Syscall.Lstat, Syscall.Fstat, Syscall.Lseek, Syscall.Poll,
+    Syscall.Mkdir, Syscall.Mkdirat, Syscall.Rmdir, Syscall.Unlink, Syscall.Unlinkat,
+    Syscall.Rename, Syscall.Ftruncate, Syscall.Link, Syscall.Symlink, Syscall.Symlinkat,
+    Syscall.Readlink, Syscall.Utimensat, Syscall.Statfs, Syscall.Sync, Syscall.Fsync,
+    Syscall.Chmod, Syscall.Fchmod, Syscall.Fcntl, Syscall.Readdir, Syscall.Getdents64,
+    Syscall.Pipe, Syscall.PtyOpen, Syscall.TtyGetattr, Syscall.TtyGetwinsize,
+    Syscall.Getcwd, Syscall.Chdir, Syscall.Mmap, Syscall.Munmap, Syscall.GetRandom,
+    Syscall.Exit, Syscall.Spawn, Syscall.SpawnArgs, Syscall.SpawnBg, Syscall.SpawnIo,
+    Syscall.SpawnStart, Syscall.Wait, Syscall.WaitNohang, Syscall.WaitAny, Syscall.Kill,
+    Syscall.GroupKill, Syscall.Getpid, Syscall.ProcessAncestry, Syscall.Yield,
+    Syscall.Nanosleep, Syscall.ClockGettime, Syscall.DebugPrint, Syscall.CapInfo,
+    Syscall.CapCheck, Syscall.CapDerive, Syscall.NsNarrow, Syscall.FaultRecover,
+    Syscall.SmpUser, Syscall.SmpUserLocal, Syscall.PanicTest,
+]
 
 # The SYS_LOCAL allowlist (docs/SMP_USER.md §2 "Which syscalls run on the
 # AP"), each with why it touches only its caller's rows. Every
 # syscall not here is forwarded to the BSP.
 fn syscall_mark_locals()
+    # Its own slot, space, fds and capabilities; one that has more moves
+    # itself to the BSP for the rest (process.ritz exit_process).
+    syscall_mark_local(Syscall.Exit)
+    # A child built from the shipped image, under the locks of the tables it
+    # takes a row in; any other moves itself to the BSP and back.
+    syscall_mark_local(Syscall.Spawn)
+    syscall_mark_local(Syscall.SpawnArgs)
+    syscall_mark_local(Syscall.SpawnBg)
+    syscall_mark_local(Syscall.SpawnIo)
+    # Its own children, each under its family lock.
+    syscall_mark_local(Syscall.SpawnStart)
+    syscall_mark_local(Syscall.Wait)
+    syscall_mark_local(Syscall.WaitNohang)
+    syscall_mark_local(Syscall.WaitAny)
+    # A mark under the process's family lock, and a wake.
+    syscall_mark_local(Syscall.Kill)
     syscall_mark_local(Syscall.Getpid)          # its own slot
     syscall_mark_local(Syscall.Yield)           # its CPU's scheduler
     syscall_mark_local(Syscall.ShmWait)         # atomic latch and state word; its own registration
@@ -460,8 +498,7 @@ fn open_caller_slot(rax: u64, who: Option<Caller>) -> Option<i32>
 # On an AP a syscall that is not SYS_LOCAL is forwarded (SMP_USER.md §2):
 # the caller moves to the BSP (sched_forward), runs the
 # handler there in its own kernel context, where it may block, and moves
-# back to its home (sched_return_home) before it returns to user. Exit
-# never comes back. Then the safe point on the way out drains the mailbox.
+# back to its home (sched_return_home) before it returns to user. Then the safe point on the way out drains the mailbox.
 pub fn syscall_handler(rax: u64, rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if not syscall_has_handler(rax)
         klog("[syscall] unknown: ")
@@ -473,6 +510,8 @@ pub fn syscall_handler(rax: u64, rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     match who
         Some(c) => stretch_name(cpu, c.slot, c.pid, Site.Syscall(rax))
         None => pass
+    if syscall_leaves_bsp_rows(rax)
+        proc_note_bsp_rows()
     # Before the forward is counted: a traced call's record says whether one was.
     let start: CallStart = trace_start(who, cpu)
     let forwarded: bool = callsite_is_forwarded(cpu, rax, rdi, rdx, who)

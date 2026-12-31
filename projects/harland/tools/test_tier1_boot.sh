@@ -1228,9 +1228,9 @@ tlb_owner_unmap() {
 # once, every count exact: "[smp-user] concurrent syscalls OK: cpu0 100000
 # cpuK 100000, forwarded F". The same run read back through the forwarding
 # counters (/sys/cpu/K/forwards, /sys/syscall/<nr>/forwarded, the process's
-# row) counts the AP process's 100002 forwards and none of the local calls:
-# "[smp-user] forwarding counters OK: pid P forwards 100002, cpuK forwards
-# 100002, SmpUser forwarded 100001, SmpUserLocal forwarded 0 of L". At one CPU the pinned spawn must have fallen
+# row) counts the AP process's 100001 forwards and none of the local calls:
+# "[smp-user] forwarding counters OK: pid P forwards 100001, cpuK forwards
+# 100001, SmpUser forwarded 100001, SmpUserLocal forwarded 0 of L". At one CPU the pinned spawn must have fallen
 # back to the BSP: "[smp-user] single CPU: pinned spawn ran on the BSP".
 # With APs, a process parked on cpu K must also have been woken from the BSP
 # and resumed on cpu K, and one parked on the BSP woken from cpu K (test
@@ -1286,8 +1286,8 @@ smp_user() {
         echo "FAIL ($1): no concurrent-syscalls verdict for a process on cpu $last (got: ${line:-none})"
         return 1
     fi
-    counters="$(grep -aoE '\[smp-user\] forwarding counters OK: pid [0-9]+ forwards 100002, cpu[0-9]+ forwards 100002, SmpUser forwarded 100001, SmpUserLocal forwarded 0 of [0-9]+' "$WORK/$1.log" | head -1)"
-    if ! printf '%s\n' "$counters" | grep -q " cpu$last forwards 100002,"; then
+    counters="$(grep -aoE '\[smp-user\] forwarding counters OK: pid [0-9]+ forwards 100001, cpu[0-9]+ forwards 100001, SmpUser forwarded 100001, SmpUserLocal forwarded 0 of [0-9]+' "$WORK/$1.log" | head -1)"
+    if ! printf '%s\n' "$counters" | grep -q " cpu$last forwards 100001,"; then
         smp_user_lines "$1" | head -6
         echo "FAIL ($1): no forwarding-counters verdict for a process on cpu $last (got: ${counters:-none})"
         return 1
