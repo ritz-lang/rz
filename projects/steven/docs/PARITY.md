@@ -15,7 +15,7 @@ API with a real account, beyond the scripted tests every row has.
 | Bash, BashOutput, KillShell | yes, live | background shells, 2-10 min timeouts, 30000-byte cap |
 | TodoWrite | yes, live | drawn on the screen |
 | WebFetch | yes, live | grab and tempest's text dump, with the page title |
-| WebSearch | yes, live | the API's `web_search` server tool |
+| WebSearch | yes, live, with a Claude model | the API's `web_search` server tool; another server's models are not offered it |
 | Task | yes, live | general-purpose and custom subagents, under the session's rules, sandbox and granted directories, with its MCP tools (an agent's `tools:` list narrows those too) and its `/rewind` checkpoints |
 | AskUserQuestion | yes, live | the TUI's picker, or a line from a pipe |
 | ExitPlanMode | yes, live | approval leaves plan mode |
@@ -97,7 +97,9 @@ API with a real account, beyond the scripted tests every row has.
 | A custom status line (`statusLine`) | yes, live: the command's first line, refreshed after each turn |
 | `/rewind` checkpoints | yes, live: each file a write tool changes is kept as it was before the prompt |
 | `@image.png`, `@file.pdf`, Ctrl-V image paste | yes, live for `@`: sent as image and document blocks; Ctrl-V reads the clipboard with `wl-paste` or `xclip` |
-| `ANTHROPIC_BASE_URL` | yes: an `https://host[:port]` origin, with at most a trailing `/`, used for the TLS name, the Host header and the lookup (none for an IP literal); a path, an `http://` URL or a bad port is refused. The certificate is checked against `SSL_CERT_FILE` when that is set |
+| `ANTHROPIC_BASE_URL` | yes: an `https://host[:port]` origin, with at most a trailing `/`, used for the TLS name, the Host header and the lookup (none for an IP literal); a path or a bad port is refused. The certificate is checked against `SSL_CERT_FILE` when that is set. An `http://` origin is taken only on this machine (`localhost` or a loopback address), and not on Harland. With the variable set, a model may have any name |
+| `ANTHROPIC_AUTH_TOKEN` | yes: the bearer in place of the account's token. The account's token is never sent over `http://`: there, with this unset, no bearer is sent |
+| `ANTHROPIC_MODEL`, `ANTHROPIC_DEFAULT_OPUS_MODEL` (`SONNET`, `FABLE`, `HAIKU`) | yes: the model when `--model` is absent, and what each alias sends |
 | Sandboxed Bash (`sandbox.enabled`, `sandbox.network`) | yes, live, on Linux with `bwrap`: the filesystem read-only but for the workspace, granted directories and a private /tmp; the network cut off when asked. With no `bwrap` a sandboxed Bash call is refused, so on Harland leave it off: there the service's own namespace confines steven |
 
 A repository's own settings file can tighten the sandbox but not loosen
