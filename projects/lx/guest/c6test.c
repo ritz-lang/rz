@@ -6649,6 +6649,118 @@ static void test_clone_vm(void) {
           status);
 }
 
+#define SYS_sysinfo_K 99
+#define VM_ROUNDS 16
+/* What a leak of an address space's tables would show in 16 rounds. */
+#define VM_LEAK_BYTES 262144
+
+static volatile int *vm_report;
+static volatile int vm_canary;
+
+static u64 free_ram(void) {
+    u64 info[14];
+    sys1(SYS_sysinfo_K, info);
+    return info[5];
+}
+
+static void vm_child_checks_after(void) {
+    while (vm_report[0] == 0) {
+        sys0(SYS_sched_yield);
+    }
+    vm_report[1] = vm_canary == 7 ? 1 : 2;
+    sys1(SYS_exit, 0);
+}
+
+static void vm_child_execs_after(void) {
+    while (vm_report[0] == 0) {
+        sys0(SYS_sched_yield);
+    }
+    vm_child_exec();
+}
+
+static void vm_child_quits(void) {
+    sys1(SYS_exit, 0);
+}
+
+/* A process that starts a CLONE_VM child running `fn`, posts its pid in
+   vm_report[2], then exits. */
+static i64 vm_parent_of(void (*fn)(void)) {
+    i64 parent = sys0(SYS_fork);
+    if (parent == 0) {
+        vm_report[2] = (int)clone_on_stack(CLONE_VM_K | SIGCHLD_EXIT, vm_stack + sizeof(vm_stack),
+                                           0, fn);
+        sys1(SYS_exit, 0);
+    }
+    return parent;
+}
+
+/* Reap orphan `pid` when it came to this process, as it does to a
+   subreaper or to init, which c6test is in its island. */
+static void reap_orphan(i64 pid) {
+    int status = 0;
+    sys4(SYS_wait4, pid, &status, 0, 0);
+}
+
+/* The free memory a CLONE_VM child that outlives its parent costs over
+   VM_ROUNDS, after one round to warm the caches: the child execs once its
+   parent is reaped, or with `zombie` exits at once and is reaped after
+   other forks may have taken its parent's slot. */
+static i64 vm_orphan_cost(int zombie) {
+    u64 before = 0;
+    for (int round = 0; round <= VM_ROUNDS; round++) {
+        if (round == 1) {
+            before = free_ram();
+        }
+        vm_report[0] = 0;
+        i64 parent = vm_parent_of(zombie ? vm_child_quits : vm_child_execs_after);
+        status_of(parent);
+        if (zombie) {
+            for (int f = 0; f < 3; f++) {
+                i64 other = sys0(SYS_fork);
+                if (other == 0) {
+                    sys1(SYS_exit, 0);
+                }
+                status_of(other);
+            }
+        }
+        vm_report[0] = 1;
+        reap_orphan(vm_report[2]);
+    }
+    return (i64)before - (i64)free_ram();
+}
+
+/* Car 12's three ways to lose or leak a shared address space. */
+static void test_clone_vm_lifetimes(void) {
+    vm_report = (int *)sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_SHARED | MAP_ANON, -1, 0);
+    vm_report[0] = 0;
+    vm_report[1] = 0;
+    vm_report[2] = 0;
+    vm_canary = 7;
+    i64 parent = sys0(SYS_fork);
+    if (parent == 0) {
+        vm_report[2] = (int)clone_on_stack(CLONE_VM_K | SIGCHLD_EXIT,
+                                           vm_stack + sizeof(vm_stack), 0, vm_child_checks_after);
+        vm_child_exec();
+    }
+    int status = status_of(parent);
+    vm_report[0] = 1;
+    for (int tries = 0; tries < 100000 && vm_report[1] == 0; tries++) {
+        sys0(SYS_sched_yield);
+    }
+    reap_orphan(vm_report[2]);
+    check("a parent's exec leaves its CLONE_VM child's memory",
+          status == (1 << 8) && vm_report[1] == 1, vm_report[1]);
+
+    sys2(SYS_prctl, PR_SET_CHILD_SUBREAPER, 1);
+    i64 cost = vm_orphan_cost(0);
+    check("a CLONE_VM child's exec after its parent frees the old memory",
+          cost < VM_LEAK_BYTES, cost);
+    cost = vm_orphan_cost(1);
+    check("a reaped CLONE_VM zombie frees the old memory", cost < VM_LEAK_BYTES, cost);
+    sys2(SYS_prctl, PR_SET_CHILD_SUBREAPER, 0);
+    sys2(SYS_munmap, (void *)vm_report, 4096);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -6674,6 +6786,7 @@ int main(void) {
     test_tsc_mode();
     test_futex_waitv();
     test_clone_vm();
+    test_clone_vm_lifetimes();
     test_futex();
     test_dev();
     test_proc();

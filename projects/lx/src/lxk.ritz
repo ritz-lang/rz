@@ -7730,7 +7730,12 @@ fn slot_owned(slot: i64) -> bool
                     let task: @Task = @g_tasks[i]
                     if task.files == slot or task.vm == slot or task.sighand == slot
                         return true
-                RunKind.Free | RunKind.Zombie => pass
+                # A zombie keeps its memory's slot until it is reaped, which
+                # frees the memory when it is the last on it.
+                RunKind.Zombie =>
+                    if g_tasks[i].vm == slot
+                        return true
+                RunKind.Free => pass
     false
 
 fn kind_on_cpu(slot: i64) -> RunKind
@@ -11305,9 +11310,13 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
         return fail_exec()
     var cr3: u64 = read_cr3()
     let borrowed: bool = g_tasks[g_cur].vfork_parent.is_some()
-    # A CLONE_VM child leaves the memory it shares with its parent.
-    let shares: bool = not g_tasks[g_cur].thread and g_tasks[g_cur].vm != g_cur
+    let old_vm: i64 = g_tasks[g_cur].vm
+    # A process leaves memory it shares: a CLONE_VM child's, or a parent's
+    # that a CLONE_VM child still runs on.
+    let shared: bool = old_vm != g_cur or space_in_use(g_cur, g_cur)
+    let shares: bool = not g_tasks[g_cur].thread and shared
     if borrowed or shares
+        let old: u64 = cr3
         cr3 = alloc_table()
         if cr3 == 0
             return ENOMEM
@@ -11316,6 +11325,7 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
         g_tasks[g_cur].cr3 = cr3
         write_cr3(cr3)
         if shares
+            leave_shared_memory(old, old_vm)
             g_tasks[g_cur].vm = g_cur
             g_break = @g_tasks[g_cur].brk
             g_anon = @g_tasks[g_cur].anon
@@ -11355,6 +11365,46 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
     if borrowed
         move_on_exec()
     0
+
+# The caller, at exec, leaves the memory on tables `old` that slot `old_vm`
+# keeps. When no other process uses it, it is freed. When others do and the
+# caller's own slot keeps it, its state goes to one of them, which every
+# user then names, as Linux leaves the old mm with the tasks still on it.
+fn leave_shared_memory(old: u64, old_vm: i64)
+    if not space_in_use(g_cur, old_vm)
+        drop_mappings(old, self_tgid())
+        drop_level(old & PTE_ADDR, 0)
+        free_tree(old & PTE_ADDR, 0)
+        release_image(old_vm)
+        return
+    if old_vm != g_cur
+        return
+    let heir: i64 = match sharer_of(g_cur)
+        Some(h) => h
+        None => unreachable("space_in_use found a process on the memory")
+    let from: @Task = @g_tasks[g_cur]
+    g_tasks[heir].brk = from.brk
+    g_tasks[heir].anon = from.anon
+    g_tasks[heir].prots = from.prots
+    g_tasks[heir].locks = from.locks
+    g_tasks[heir].wipes = from.wipes
+    g_tasks[heir].grows = from.grows
+    g_tasks[heir].image = from.image
+    g_tasks[heir].auxv = from.auxv
+    g_tasks[heir].barriers = from.barriers
+    g_tasks[g_cur].image = ImageMap.empty()
+    for i in 0..g_task_top
+        if i != g_cur and g_tasks[i].vm == g_cur
+            g_tasks[i].vm = heir
+
+# A process besides `slot` on the memory slot `slot` keeps, or None.
+fn sharer_of(slot: i64) -> Option<i64>
+    for i in 0..g_task_top
+        if i != slot and g_tasks[i].vm == slot and not g_tasks[i].thread
+            match g_run[i].kind
+                RunKind.Free => pass
+                RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie => return Some(i)
+    None
 
 # What execve answers for an image that lies outside the range lxk loads
 # images in, as Linux answers a program it cannot map: ENOMEM. The log says
