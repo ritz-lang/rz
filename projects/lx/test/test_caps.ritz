@@ -1,0 +1,174 @@
+# Tests for lib.caps, with Linux's answers: capset's subset rules, the
+# ambient set as LTP's prctl07 walks it, the bounding set and securebits,
+# and what a uid change and an exec do to the sets.
+import ritzlib.result { Result }
+
+import lib.caps {
+    cap_bit, Ambient, CapError, CapSets, Uids, CAP_LAST_CAP, CAP_SETPCAP, CAP_SYS_ADMIN,
+    SECBIT_KEEP_CAPS, SECBIT_NO_CAP_AMBIENT_RAISE,
+}
+
+const CAP_NET_BIND_SERVICE: i64 = 10
+const CAP_NET_RAW: i64 = 13
+
+fn mask_of(cap: i64) -> u64
+    cap_bit(cap).unwrap_or(0)
+
+fn ids(r: u32, e: u32, s: u32) -> Uids
+    Uids { ruid: r, euid: e, suid: s }
+
+[[test_helper]]
+fn refusal(r: Result<(), CapError>) -> CapError
+    match r
+        Ok(_) =>
+            assert false, "refused"
+            CapError.Invalid
+        Err(e) => e
+
+[[test_helper]]
+fn answer(r: Result<i64, CapError>) -> i64
+    match r
+        Ok(v) => v
+        Err(_) =>
+            assert false, "taken"
+            -1
+
+[[test]]
+fn test_root_has_every_capability_and_others_none() -> i32
+    let root: CapSets = CapSets.of(ids(0, 0, 0))
+    assert root.has(CAP_SYS_ADMIN) and root.has(CAP_LAST_CAP), "root's"
+    assert not root.has(CAP_LAST_CAP + 1), "past the last"
+    let user: CapSets = CapSets.of(ids(1000, 1000, 1000))
+    assert not user.has(CAP_SYS_ADMIN), "a user's"
+    assert user.bounding == root.bounding, "both may still get any"
+    0
+
+[[test]]
+fn test_capset_drops_but_never_gains() -> i32
+    var c: CapSets = CapSets.root()
+    let keep: u64 = mask_of(CAP_NET_RAW) | mask_of(CAP_SETPCAP)
+    assert c.set(keep, keep, 0).is_ok(), "drop the rest"
+    assert not c.has(CAP_SYS_ADMIN), "CAP_SYS_ADMIN dropped"
+    let admin: u64 = mask_of(CAP_SYS_ADMIN)
+    assert refusal(c.set(keep, keep | admin, 0)) == CapError.NotPermitted, "no gain"
+    assert refusal(c.set(keep | admin, keep, 0)) == CapError.NotPermitted, "effective within permitted"
+    0
+
+[[test]]
+fn test_inheritable_needs_permitted_or_setpcap() -> i32
+    var c: CapSets = CapSets.root()
+    let raw: u64 = mask_of(CAP_NET_RAW)
+    assert c.set(raw, raw, 0).is_ok(), "only CAP_NET_RAW"
+    assert c.set(raw, raw, raw).is_ok(), "a permitted cap may be inheritable"
+    let another: u64 = raw | mask_of(CAP_SYS_ADMIN)
+    assert refusal(c.set(raw, raw, another)) == CapError.NotPermitted, "not another"
+    0
+
+# prctl07, in its order.
+[[test]]
+fn test_ambient_raise_needs_permitted_and_inheritable() -> i32
+    var c: CapSets = CapSets.root()
+    let three: u64 = mask_of(CAP_NET_RAW) | mask_of(CAP_NET_BIND_SERVICE) | mask_of(CAP_SETPCAP)
+    assert c.set(three, three, three).is_ok(), "the three caps"
+    assert c.ambient == 0, "nothing ambient at the beginning"
+    assert c.set(three, three, 0).is_ok(), "none inheritable"
+    match c.ambient_op(Ambient.Raise(CAP_NET_BIND_SERVICE))
+        Ok(_) => assert false, "a non-inheritable cap"
+        Err(e) => assert e == CapError.NotPermitted, "EPERM"
+    assert c.set(three, three, three).is_ok(), "inheritable again"
+    assert c.set_securebits(SECBIT_NO_CAP_AMBIENT_RAISE as u64).is_ok(), "CAP_SETPCAP sets it"
+    match c.ambient_op(Ambient.Raise(CAP_NET_BIND_SERVICE))
+        Ok(_) => assert false, "NO_CAP_AMBIENT_RAISE"
+        Err(e) => assert e == CapError.NotPermitted, "EPERM"
+    assert c.set_securebits(0).is_ok(), "cleared"
+    assert answer(c.ambient_op(Ambient.Raise(CAP_NET_BIND_SERVICE))) == 0, "raised"
+    assert answer(c.ambient_op(Ambient.Raise(CAP_NET_BIND_SERVICE))) == 0, "twice"
+    assert answer(c.ambient_op(Ambient.IsSet(CAP_NET_BIND_SERVICE))) == 1, "is set"
+    assert answer(c.ambient_op(Ambient.IsSet(CAP_NET_RAW))) == 0, "the other is not"
+    assert answer(c.ambient_op(Ambient.Lower(CAP_NET_RAW))) == 0, "lowering a cap not there"
+    assert answer(c.ambient_op(Ambient.Lower(CAP_NET_BIND_SERVICE))) == 0, "lowered"
+    assert c.ambient == 0, "empty again"
+    let _raised: Result<i64, CapError> = c.ambient_op(Ambient.Raise(CAP_NET_BIND_SERVICE))
+    assert answer(c.ambient_op(Ambient.ClearAll)) == 0, "CLEAR_ALL"
+    assert c.ambient == 0, "cleared"
+    0
+
+[[test]]
+fn test_ambient_refuses_a_cap_past_the_last() -> i32
+    var c: CapSets = CapSets.root()
+    match c.ambient_op(Ambient.IsSet(CAP_LAST_CAP + 1))
+        Ok(_) => assert false, "no such capability"
+        Err(e) => assert e == CapError.Invalid, "EINVAL"
+    0
+
+[[test]]
+fn test_a_dropped_permitted_cap_leaves_the_ambient_set() -> i32
+    var c: CapSets = CapSets.root()
+    let raw: u64 = mask_of(CAP_NET_RAW)
+    assert c.set(raw, raw, raw).is_ok(), "CAP_NET_RAW"
+    assert answer(c.ambient_op(Ambient.Raise(CAP_NET_RAW))) == 0, "ambient"
+    assert c.set(0, 0, raw).is_ok(), "no longer permitted"
+    assert c.ambient == 0, "so not ambient"
+    0
+
+[[test]]
+fn test_bounding_drop_and_securebits_need_setpcap() -> i32
+    var c: CapSets = CapSets.root()
+    assert c.drop_bound(CAP_SYS_ADMIN).is_ok(), "root drops it"
+    assert not c.bounds(CAP_SYS_ADMIN).unwrap_or(true), "gone from the bounding set"
+    let no_setpcap: u64 = c.permitted & ~mask_of(CAP_SETPCAP)
+    assert c.set(no_setpcap, no_setpcap, 0).is_ok(), "drop CAP_SETPCAP"
+    assert refusal(c.drop_bound(CAP_NET_RAW)) == CapError.NotPermitted, "PR_CAPBSET_DROP"
+    assert refusal(c.set_securebits(0)) == CapError.NotPermitted, "PR_SET_SECUREBITS"
+    0
+
+[[test]]
+fn test_a_locked_securebit_stays() -> i32
+    var c: CapSets = CapSets.root()
+    let keep_locked: u64 = (SECBIT_KEEP_CAPS | (SECBIT_KEEP_CAPS << 1)) as u64
+    assert c.set_securebits(keep_locked).is_ok(), "KEEP_CAPS and its lock"
+    assert refusal(c.set_securebits(0)) == CapError.NotPermitted, "neither may go"
+    assert refusal(c.set_securebits(0x100)) == CapError.NotPermitted, "no such bit"
+    0
+
+[[test]]
+fn test_leaving_root_drops_every_capability_unless_kept() -> i32
+    var c: CapSets = CapSets.root()
+    c.uids_changed(ids(0, 0, 0), ids(1000, 1000, 1000))
+    assert c.permitted == 0 and c.effective == 0, "setuid(1000) drops them"
+    var kept: CapSets = CapSets.root()
+    kept.set_keep_caps(true)
+    kept.uids_changed(ids(0, 0, 0), ids(1000, 1000, 1000))
+    assert kept.permitted != 0, "PR_SET_KEEPCAPS keeps the permitted set"
+    assert kept.effective == 0, "but not the effective one"
+    0
+
+[[test]]
+fn test_the_effective_uid_moves_the_effective_set() -> i32
+    var c: CapSets = CapSets.root()
+    c.uids_changed(ids(0, 0, 0), ids(0, 65534, 0))
+    assert c.effective == 0 and c.permitted != 0, "seteuid(nobody)"
+    c.uids_changed(ids(0, 65534, 0), ids(0, 0, 0))
+    assert c.effective == c.permitted, "seteuid(0) gives them back"
+    0
+
+[[test]]
+fn test_exec_gives_root_its_bounding_set_and_others_their_ambient_set() -> i32
+    var root: CapSets = CapSets.root()
+    assert root.drop_bound(CAP_SYS_ADMIN).is_ok(), "bounded"
+    let none: u64 = 0
+    assert root.set(none, none, 0).is_ok(), "dropped"
+    root.exec(ids(0, 0, 0))
+    assert root.has(CAP_NET_RAW), "root's exec restores the rest"
+    assert not root.has(CAP_SYS_ADMIN), "but not past the bounding set"
+    var user: CapSets = CapSets.none()
+    let raw: u64 = mask_of(CAP_NET_RAW)
+    user.permitted = raw
+    user.inheritable = raw
+    user.ambient = raw
+    user.set_keep_caps(true)
+    user.exec(ids(1000, 1000, 1000))
+    assert user.has(CAP_NET_RAW), "a user's exec keeps its ambient set"
+    assert user.permitted == raw, "and only that"
+    assert not user.keeps_caps(), "exec ends KEEP_CAPS"
+    0
