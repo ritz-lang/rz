@@ -85,11 +85,10 @@ ordered case names and serial log. An interrupted batch fails the run.
 The runner preserves complete records and schedules the remaining cases
 after the interruption for a fresh boot. Use a fresh output directory and
 `--batch N` for a zero-based diagnostic batch.
-`LX_BACKEND=vmx` boots the guests on the VMX backend under KVM; the default
-is the SVM backend under TCG.
+`LX_BACKEND` picks the guests' backend ("Backends", below).
 `stress/threads/fork/fork_s-c1` judges how fork's latency grows with the
 number of processes: it fails under TCG and passes under KVM, so run it with
-`--only fork_s-c1` on the VMX backend.
+`--only fork_s-c1` and `LX_BACKEND=svm-kvm` or `vmx`.
 
 The Python runners use the workspace boot gate for named case failures.
 An entry must identify the case and the exact failure status. A changed
@@ -113,11 +112,44 @@ a result per test
 (`boot_suites.md`). `lx-alpine` runs Alpine's python, apk and tcc, and
 Ubuntu's Rust ls and cat and GNU cp from its image pinned by digest, the
 same way; no gate runs it, since its packages and image are fetched. Both boot on
-the SVM backend under TCG; `LX_BACKEND=vmx` boots them on the VMX backend
-under KVM. SVM runs a guest's vCPUs at once; VMX runs them in turn on one CPU,
+the SVM backend under TCG unless `LX_BACKEND` says otherwise. SVM runs a guest's vCPUs at once; VMX runs them in turn on one CPU,
 each until it leaves for the host, so a thread there waits out a sibling's
 whole call. `threads` finds out which it has, allows that call in its latency
 limits in turn, and fails when the backend gives the other one. Inside a VM
 that nests another, `BOOT_TIMEOUT` has to be raised. The network test uses three boots on one scratch disk. Its mirror serves signed Alpine
 packages. Its local HTTPS fixture serves the C project and probes the guest
 listener. The boot driver uses a pseudo-terminal.
+
+## Backends
+
+Every boot of an lx, wx or vm guest takes its backend from `LX_BACKEND`
+(`accel_lx` in `accel.sh`; `test_lx_linux_boot.sh` and `test_wx_boot.sh` take
+it as their argument too):
+
+| `LX_BACKEND` | harland's backend | runs on |
+|---|---|---|
+| `svm` (the default) | SVM | TCG's model of an SVM CPU, on any host |
+| `svm-kvm` | SVM | KVM on an AMD host, `kvm_amd` with `nested=1` |
+| `vmx` | VMX | KVM on an Intel host, `kvm_intel` with `nested=1` |
+
+`svm-kvm` and `vmx` print `SKIP` and exit 0 on a host that can't run them, so
+look for `boot: KVM` in the output. After a change to `kernel/src/vm`, boot
+the suites on both vendors' hardware, whose timing TCG does not have. Even
+`svm-kvm` is not a bare machine, since the host's KVM carries out harland's
+VMRUN: it hides a wrong guest PAT, for one.
+
+A boot in parallel with others needs its VM's memory free. Under a memory
+limit the guest's disk waits on the host's page cache, and suite `lx` can
+then go silent for its 60 s limit in `faults4`.
+
+## Terraform load
+
+```sh
+LX_BACKEND=svm-kvm bash "$tools/lx_terraform.sh" "$work/terraform"
+```
+
+Three VMs (`VMS`) each run eight containers (`GUESTS`), and each container
+one `terraform init` and six applies and destroys (`CYCLES`) of eight
+`random_pet`: Go programs of many threads, which find a backend's rare faults.
+All 312 steps must exit 0 with no SIGILL. It takes about 6 minutes under KVM
+on an EPYC 9R45, and needs the network for the provider.

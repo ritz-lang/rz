@@ -5,7 +5,8 @@ probes QEMU itself (a readable, writable /dev/kvm lies on WSL2, where the
 node can exist with no kernel module behind it) and gives `-accel kvm -cpu
 host`, else TCG at four times the boot cap; `accel_tcg REASON` is TCG on
 purpose, for a test that needs what KVM does not give it.  Either prints the
-mode up front (`boot: KVM`, `boot: TCG (<why>)`).
+mode up front (`boot: KVM`, `boot: TCG (<why>)`).  A boot whose guest runs in
+a VM of harland's calls `accel_lx BACKEND`: svm (TCG), svm-kvm or vmx.
 
 These tests hold every `tools/test_*boot*.sh` to it, and Indium's Prism boot
 (`projects/indium/tools/test_prism_boot.sh`: on TCG alone its
@@ -37,8 +38,9 @@ OTHER_BOOTS = tuple(HERE.parents[1] / "indium" / "tools" / name
 
 SOURCES = re.compile(
     r'^\s*\. "\$(SCRIPT_DIR|PROJECTS_DIR/harland/tools)/accel\.sh"\s*$', re.M)
-# accel_vmx is KVM or a SKIP that says why.
-SETUP = re.compile(r"^\s*accel_(?:setup|vmx)\b", re.M)
+# accel_vmx and accel_svm are KVM or a SKIP that says why; accel_lx is one of
+# them, or TCG with accel.sh's own reason.
+SETUP = re.compile(r"^\s*accel_(?:setup|vmx|svm|lx)\b", re.M)
 TCG = re.compile(r'^\s*accel_tcg\s+"([^"]+)"', re.M)
 CAP_USE = re.compile(r"\$\{BOOT_TIMEOUT\b")
 WEAK_PROBE = re.compile(r"\[\s*-r\s+/dev/kvm\s*\]")
@@ -156,6 +158,50 @@ def test_accel_sh_chooses_and_announces_the_mode(tmp_path):
     assert not failures, "\n".join(failures)
 
 
+@pytest.mark.integration
+def test_accel_lx_boots_the_backend_it_names(tmp_path):
+    # A QEMU that starts, and one CPU of each vendor.
+    bins = tmp_path / "bin"
+    bins.mkdir()
+    qemu = bins / "qemu-system-x86_64"
+    qemu.write_text("#!/bin/sh\nexit 0\n")
+    qemu.chmod(0o755)
+    cpus = {}
+    for name, flags in (("amd", "fpu svm npt"), ("intel", "fpu vmx ept"), ("neither", "fpu svm_lock")):
+        cpus[name] = tmp_path / name
+        cpus[name].write_text(f"flags\t\t: {flags}\n")
+    absent = str(tmp_path / "no-kvm")
+
+    def host(cpu: str, kvm: str = "/dev/null") -> dict[str, str]:
+        return {"PATH": f"{bins}:/usr/bin:/bin", "KVM_DEV": kvm, "CPUINFO": str(cpus[cpu])}
+
+    kvm = ["boot: KVM", "ACCEL=kvm ARGS=-accel kvm -cpu host"]
+    svm_tcg = ["boot: TCG (the svm backend is emulated; svm-kvm runs it on a host CPU with SVM)",
+               f"ACCEL=tcg ARGS=-accel tcg -cpu {_svm_cpu()}"]
+    unknown = "FAIL: the lx backend is svm, svm-kvm or vmx, not 'kvm'"
+    rows = [
+        # (snippet, env, stdout lines, exit code)
+        ("accel_lx svm", host("amd"), svm_tcg, 0),
+        ("accel_lx svm +rdrand", host("intel"), [svm_tcg[0], svm_tcg[1] + ",+rdrand"], 0),
+        ("accel_lx svm-kvm +rdrand", host("amd"), kvm, 0),
+        ("accel_lx svm-kvm", host("intel"), ["SKIP: the svm backend on KVM needs a host CPU with SVM"], 0),
+        ("accel_lx svm-kvm", host("neither"), ["SKIP: the svm backend on KVM needs a host CPU with SVM"], 0),
+        ("accel_lx svm-kvm", host("amd", absent), [f"SKIP: the svm backend on KVM needs KVM ({absent} is absent)"], 0),
+        ("accel_lx svm-kvm", {**host("amd"), "ACCEL": "tcg"},
+         ["SKIP: the svm backend on KVM needs KVM (ACCEL=tcg)"], 0),
+        ("accel_lx vmx", host("intel"), kvm, 0),
+        ("accel_lx vmx", host("amd"), ["SKIP: the vmx backend needs a host CPU with VMX"], 0),
+        ("accel_lx kvm", host("amd"), [], 1),
+    ]
+    failures = []
+    for snippet, env, want, code in rows:
+        r = _accel(snippet, **env)
+        got = r.stdout.splitlines()
+        if r.returncode != code or got != want or (code and unknown not in r.stderr):
+            failures.append(f"{snippet} {env}: rc={r.returncode} {got!r} {r.stderr}")
+    assert not failures, "\n".join(failures)
+
+
 # The SVM guest CPU.  TCG has no host CPU with SVM to borrow, so an SVM boot
 # runs qemu64 plus svm and npt.  Every harland binary, lxk the guest kernel
 # included, compiles for build_pipeline.HARLAND_MARCH, and TCG raises #UD on
@@ -192,7 +238,7 @@ def test_svm_cpu_has_every_feature_harland_compiles_for():
 def test_every_svm_boot_uses_the_shared_cpu():
     # A script that hand-writes qemu64 drifts from the march; l2 did.
     offenders = []
-    for p in [*_boot_scripts(), SUITE_MACHINE]:
+    for p in [*_boot_scripts(), SUITE_MACHINE, ACCEL_SH]:
         for cpu in re.findall(r'^\s*accel_\w+\s+"[^"]*"\s+"([^"]*)"', _code(p), re.MULTILINE):
             if "qemu64" in cpu or ("svm" in cpu and not cpu.startswith(SVM_CPU_VAR)):
                 offenders.append(f"{p.name}: {cpu!r} is not {SVM_CPU_VAR}[,+extra]")

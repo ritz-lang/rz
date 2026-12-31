@@ -27,10 +27,12 @@
 #                                  exit powers the machine off
 #
 # Shell mode (`make print-shell-cmdline`), on q35 behind the IOMMU as `make
-# shell` boots it, with a fresh storage disk. lx runs its guest under SVM.
+# shell` boots it, with a fresh storage disk. lx runs its guest under
+# SVM emulated by TCG, or with LX_BACKEND=svm-kvm or vmx on the host's own.
 #
 # Usage: tools/test_linux_boot.sh
 #        SKIP_BUILD=1     consume the existing out/<compiler>/<profile>/ image
+#        LX_BACKEND=B     svm (TCG, the default), svm-kvm or vmx (accel.sh)
 #        BOOT_TIMEOUT=N   seconds to wait for each prompt (default 300; TCG: x4)
 #        KEEP_WORK=DIR    copy the serial transcript (linux.log) into DIR
 #        OVMF_CODE=F      OVMF firmware (default: search the usual paths)
@@ -62,7 +64,7 @@ fi
 
 . "$PROJECTS_DIR/harland/tools/accel.sh"
 # qemu64 does not advertise RDRAND; apk's libcrypto asks getrandom for it.
-accel_tcg "lx's guest runs under SVM and a KVM host CPU may have none" "$HARLAND_SVM_CPU,+rdrand"
+accel_lx "${LX_BACKEND:-svm}" +rdrand
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
