@@ -480,7 +480,7 @@ from its message. resolvd serves profiles and the admin right this way,
 
 svcd serves `svcd.admin`; a svcd given another directory serves
 `svcd.admin<dir>` (`svcd.admin/etc/sshd`). `svc` connects, sends one
-request and gets one verdict (`harland/svc/src/svc_admin.ritz`). svcd
+request and gets one verdict (`harland/svc_abi/src/svc_admin.ritz`). svcd
 refuses a client whose grant word has no right at all before it reads what
 the client sent, and one without its request's right (§21.2) once it has. A
 right reaches:
