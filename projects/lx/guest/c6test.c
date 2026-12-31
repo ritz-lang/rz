@@ -6842,6 +6842,50 @@ static void test_futex_waitv(void) {
     sys2(SYS_munmap, words, 4096);
 }
 
+#define O_RDWR_CREAT_TRUNC 01102
+
+/* LTP's futex_wake05: a shared mapping of a host file truncated under it
+   faults past the new end, SIGBUS for a touch and EFAULT for a futex. */
+static void test_truncated_mapping(void) {
+    const char *path = "/tmp/c6-truncated";
+    i64 fd = sys3(SYS_open, path, O_RDWR_CREAT_TRUNC, 0644);
+    sys2(SYS_ftruncate, fd, 4096);
+    char *map = (char *)sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_SHARED, fd, 0);
+    map[0] = 1;
+    sys2(SYS_ftruncate, fd, 0);
+    i64 r = sys6(SYS_futex, (i64)map, FUTEX_WAKE_OP_K, 1, 0, 0, 0);
+    check("FUTEX_WAKE of a truncated file's page", r == -EFAULT, r);
+    i64 died = touch_dies_of(map);
+    check("a truncated file's page is SIGBUS", died == SIGBUS, died);
+    sys2(SYS_munmap, map, 4096);
+
+    /* A PROT_NONE page truncated away faults once it is readable again. */
+    sys2(SYS_ftruncate, fd, 4096);
+    map = (char *)sys6(SYS_mmap, 0, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    sys3(SYS_mprotect, map, 4096, PROT_NONE);
+    sys2(SYS_ftruncate, fd, 0);
+    sys3(SYS_mprotect, map, 4096, PROT_READ);
+    died = touch_dies_of(map);
+    check("a truncated PROT_NONE page is SIGBUS once readable", died == SIGBUS, died);
+    sys2(SYS_munmap, map, 4096);
+
+    /* What a truncate cut is gone: a write-back at munmap does not bring
+       it back, nor does a new mapping of the regrown file. */
+    sys2(SYS_ftruncate, fd, 4096);
+    map = (char *)sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_SHARED, fd, 0);
+    map[100] = 'x';
+    sys2(SYS_ftruncate, fd, 0);
+    sys2(SYS_munmap, map, 4096);
+    sys2(SYS_ftruncate, fd, 4096);
+    char back = 1;
+    sys4(SYS_pread64, fd, &back, 1, 100);
+    map = (char *)sys6(SYS_mmap, 0, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    check("a truncate's cut bytes stay gone", back == 0 && map[100] == 0, back);
+    sys2(SYS_munmap, map, 4096);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, path);
+}
+
 #define CLONE_VM_K 0x100
 #define CLONE_PARENT_SETTID_K 0x100000
 
@@ -7010,26 +7054,6 @@ static void test_clone_vm_lifetimes(void) {
     check("a reaped CLONE_VM zombie frees the old memory", cost < VM_LEAK_BYTES, cost);
     sys2(SYS_prctl, PR_SET_CHILD_SUBREAPER, 0);
     sys2(SYS_munmap, (void *)vm_report, 4096);
-}
-
-#define O_RDWR_CREAT_TRUNC 01102
-
-/* LTP's futex_wake05: a shared mapping of a host file truncated under it
-   faults past the new end, SIGBUS for a touch and EFAULT for a futex. */
-static void test_truncated_mapping(void) {
-    const char *path = "/tmp/c6-truncated";
-    i64 fd = sys3(SYS_open, path, O_RDWR_CREAT_TRUNC, 0644);
-    sys2(SYS_ftruncate, fd, 4096);
-    char *map = (char *)sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_SHARED, fd, 0);
-    map[0] = 1;
-    sys2(SYS_ftruncate, fd, 0);
-    i64 r = sys6(SYS_futex, (i64)map, FUTEX_WAKE_OP_K, 1, 0, 0, 0);
-    check("FUTEX_WAKE of a truncated file's page", r == -EFAULT, r);
-    i64 died = touch_dies_of(map);
-    check("a truncated file's page is SIGBUS", died == SIGBUS, died);
-    sys2(SYS_munmap, map, 4096);
-    sys1(SYS_close, fd);
-    sys1(SYS_unlink, path);
 }
 
 int main(void) {
