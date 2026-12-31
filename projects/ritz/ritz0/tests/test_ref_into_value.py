@@ -111,6 +111,14 @@ SHAPES = {
     "value_arm": "fn f(r: @C, b: i32) -> i32\n    let d: C = if b > 0\n        ^r\n    else\n        *r\n    d.x\n",
     # A match arm's `@C` payload binding is a reference like any other.
     "match_payload": "enum EP\n    S(@C)\n    M\n\nfn f(e: EP) -> i32\n    match e\n        EP.S(v) => val(^v)\n        _ => 0\n",
+    # `**r` of an `@**T` is the `*T`; `***r` is the T (PTR_PTR_READS).
+    "ptr_ptr_param": "fn f(r: @**i32) -> i32\n    ^**r\n",
+    "ptr_ptr_local": "fn f(q: **i32) -> i32\n    let r: @**i32 = @q\n    let n: i32 = ^**r\n    n\n",
+    "ptr_ptr_field": "struct H\n    r: @**i32\n\nfn f(h: @H) -> i32\n    ^**h.r\n",
+    "ptr_ptr_struct": "fn f(r: @**C) -> i32\n    val(^**r)\n",
+    "ptr_ptr_method_argument": "fn f(r: @**C, d: C) -> i32\n    d.plus(^**r)\n",
+    "raw_ptr_ptr": "fn f(r: **i32) -> i32\n    ^*r\n",
+    "reference_to_a_pointer": "fn f(r: @*i32) -> i32\n    ^*r\n",
 }
 
 # Empty: no known gaps.
@@ -545,6 +553,33 @@ def test_copy_type_reads_through_a_reference(tmp_path, compiler, site, ref):
     entry = f"    var c = C {{ x: 3 }}\n    f({arg})\n"
     src = COPY + _main(body.replace("{R}", REFS[ref]), entry)
     assert _run(compiler, tmp_path, f"{site}_{ref}", src) == want
+
+
+# Every level read: param + local + field, 7 each.
+PTR_PTR_READS = COPY + """\
+struct H
+    r: @**i32
+
+fn param(r: @**i32) -> i32
+    ***r
+
+fn field(h: @H) -> i32
+    ***h.r
+
+pub fn main() -> i32
+    var x: i32 = 7
+    var p: *i32 = @&x
+    var q: **i32 = @&p
+    let r: @**i32 = @q
+    let n: i32 = ***r
+    let h = H { r: @q }
+    param(@q) + n + field(@h)
+"""
+
+
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_every_level_of_a_reference_to_a_ptr_ptr_reads(tmp_path, compiler):
+    assert _run(compiler, tmp_path, "ptr_ptr_reads", PTR_PTR_READS) == 21
 
 
 @pytest.mark.parametrize("compiler", COMPILERS)
