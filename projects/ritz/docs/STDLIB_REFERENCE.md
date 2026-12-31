@@ -202,6 +202,7 @@ itself.
     - [utf16](#utf16) - UTF-16 code units, lone surrogates, and WTF-8
     - [elf](#elf) - ELF binary parsing
     - [endian](#endian) - Big- and little-endian integers in a byte buffer
+    - [byte_reader](#byte_reader) - Read fields off the front of a byte run, each checked
     - [snapshot](#snapshot) - Tagged state snapshot: header, records and fields
     - [base64](#base64) - RFC 4648 base64, standard and URL-safe
     - [hex](#hex) - Hexadecimal encode and decode
@@ -459,6 +460,13 @@ offline. `StrView`'s and `i64`'s feed their bytes to `siphash13_seeded`.
 now, but only in the trait's file (LARB R36's revisit, #4294). This file is
 that file, so it carries `impl Hash for i64` and `impl Eq for i64`, and
 `HashMap<i64, V>` is legal.
+
+Two functions take any `Eq` type:
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `contains_equal` | `fn<T: Eq>(items: [T], want: @T) -> bool` | Whether `items` holds one equal to `want`; a `Vec` passes as `span_from_vec(@v)` |
+| `option_equals` | `fn<T: Eq>(a: @Option<T>, b: @Option<T>) -> bool` | Both absent, or both present with equal values |
 
 ### siphash
 
@@ -4445,6 +4453,7 @@ fn open_authd() -> Result<ServiceConn<RegistryDialer>, ConnError>
 | `RegistryDialer.new()` | the kernel registry (`ritzlib.service`); every dial is `NoSys` off Harland |
 | `applied_ids_new() -> AppliedIds` | no ids applied yet |
 | `AppliedIds.has(id) -> bool` / `.record(id)` / `.len() -> i64` | ids applied, the latest `APPLIED_MAX` (64), oldest forgotten first; 0 is no id |
+| `AppliedIds.clone() -> AppliedIds` | a copy of its own, to hand on while the original is still used |
 | `AppliedIds.to_bytes() -> Vec<u8>` / `applied_ids_from(bytes: [u8]) -> Option<AppliedIds>` | the ids as a little-endian u32 count and u64 ids; `None` for any other length or a count over `APPLIED_MAX` |
 
 ---
@@ -5013,6 +5022,7 @@ extension.
 |----------|-----------|-------------|
 | `read_file` | `fn(path: StrView) -> Result<String, Errno>` | Whole contents of a file |
 | `read_file_capped` | `fn(path: StrView, max: i64) -> Result<String, Errno>` | Whole contents of a regular file of at most `max` bytes, for a file the program does not control: `Err(FBig)` past `max`, `Err(IsDir)` for a directory, `Err(Inval)` for a FIFO, device or socket, none of which is waited on; follows a symlink |
+| `read_file_bytes_capped` | `fn(path: StrView, max: i64) -> Result<Vec<u8>, Errno>` | `read_file_capped` for binary contents, NULs included, with the same refusals |
 | `write_file` | `fn(path: StrView, content: StrView) -> Result<i64, Errno>` | Create/truncate (0644) and write; `Ok` = bytes written |
 | `write_file_bytes` | `fn(path: StrView, content: [u8]) -> Result<i64, Errno>` | `write_file` for binary content, NULs included; `Ok` = bytes written |
 | `write_file_bytes_mode` | `fn(path: StrView, content: [u8], mode: i32) -> Result<i64, Errno>` | `write_file_bytes`, a new file made with permission bits `mode` (umask applies on Linux; Harland records bits only at creation) |
@@ -8579,6 +8589,44 @@ fn main() -> i32
 
 Swapping the bytes of an integer value is the language's `x.swap_bytes()`
 (`ritzlib/tests/test_bitops.ritz`), not this module.
+
+---
+
+### byte_reader
+
+**Module**: `ritzlib.byte_reader`
+
+A cursor over a borrowed byte run, for decoding a wire or file format field
+by field. Each read takes the next field. When fewer bytes are left than the
+field needs (or `take` is given a negative length) it returns `None` and
+consumes nothing, and the decoder maps that to its own "truncated" error. A
+field from `take` or `rest` is a view into the reader's bytes. Where
+`endian`'s reads end the program on an overrun, these give `None`.
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `ByteReader.new` | `fn(bytes: [u8]) -> ByteReader` | A reader at the start of `bytes`, which it borrows |
+| `r.left()` | `fn(self: @ByteReader) -> i64` | How many bytes are not yet read |
+| `r.take(n)` | `fn(self: @&ByteReader, n: i64) -> Option<[u8]>` | The next `n` bytes; `None` when fewer are left or `n < 0` |
+| `r.rest()` | `fn(self: @&ByteReader) -> [u8]` | Everything not yet read, which is then consumed |
+| `r.read_u8()` | `fn(self: @&ByteReader) -> Option<u8>` | The next byte |
+| `r.read_u16_le()` / `_be` | `fn(self: @&ByteReader) -> Option<u16>` | The next two bytes in little / big endian |
+| `r.read_u32_le()` / `_be` | `fn(self: @&ByteReader) -> Option<u32>` | The next four bytes |
+| `r.read_u64_le()` / `_be` | `fn(self: @&ByteReader) -> Option<u64>` | The next eight bytes |
+
+```ritz
+import ritzlib.byte_reader { ByteReader }
+
+fn main() -> i32
+    let bytes: []u8 = [2, 0, 0xab, 0xcd]
+    var r = ByteReader.new(@bytes)
+    match r.read_u16_le()
+        Some(n) =>
+            match r.take(n as i64)
+                Some(body) => if body.len == 2 and r.left() == 0 then 0 else 1
+                None => 1
+        None => 1
+```
 
 ---
 

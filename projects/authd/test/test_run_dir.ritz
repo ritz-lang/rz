@@ -1,0 +1,183 @@
+# test/test_run_dir.ritz - authd keeps its run state in a directory, reads
+# it back whole, writes nothing that has not changed, and refuses a state
+# that does not read without touching it.
+
+import ritzlib.fs { path_join, read_file_capped, stat, write_file }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.gvec { vec_new }
+import ritzlib.option { Option }
+import ritzlib.service_conn { applied_ids_new }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import lib.account { AccountId }
+import lib.run_dir { MAX_STATE_BYTES, RunDir, RunDirError }
+import lib.run_state { MAX_RUN_SESSIONS, RunSession, RunState }
+import lib.throttle { MAX_TRACKED_NAMES, NameFailures }
+
+import support.run_bytes { encoded }
+
+const PERMISSION_BITS: i32 = 511            # 0777
+const OWNER_ONLY_FILE: i32 = 384            # 0600
+const OWNER_ONLY_DIR: i32 = 448             # 0700
+
+fn one_session(job: u64) -> RunState
+    var state = RunState {
+        sessions: vec_new<RunSession>(),
+        failures: vec_new<NameFailures>(),
+        wary_until_ms: 0,
+        applied: applied_ids_new(),
+    }
+    state.sessions.push(RunSession { job: job, account: AccountId { value: 1000 }, pid: 50 })
+    state
+
+# Where RunDir keeps its state under `root`: a directory not made yet.
+fn run_path(root: @TempDir) -> String
+    path_join(root.path(), "authd")
+
+# What `dir` loads. Fails the calling test when it is an Err.
+[[test_helper]]
+fn loaded(dir: @&RunDir) -> Option<RunState>
+    match dir.load()
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the state loads"
+            None
+
+[[test]]
+fn test_run_dir_with_no_state_loads_none() -> i32
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var dir = RunDir.at(path.as_view())
+    assert loaded(@&dir).is_none(), "a boot starts with none"
+    0
+
+[[test]]
+fn test_run_dir_loads_what_it_kept() -> i32
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var dir = RunDir.at(path.as_view())
+    match dir.keep(@one_session(41))
+        Ok(wrote) => assert wrote, "a new state is written"
+        Err(_) => assert false, "kept"
+    var next = RunDir.at(path.as_view())
+    match loaded(@&next)
+        Some(s) =>
+            assert s.sessions.len() == 1, "the session"
+            assert s.sessions[0].job == 41, "its job"
+        None => assert false, "the successor finds it"
+    0
+
+[[test]]
+fn test_run_dir_does_not_rewrite_an_unchanged_state() -> i32
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var dir = RunDir.at(path.as_view())
+    assert dir.keep(@one_session(41)).is_ok(), "kept"
+    match dir.keep(@one_session(41))
+        Ok(wrote) => assert not wrote, "the same state again"
+        Err(_) => assert false, "kept again"
+    match dir.keep(@one_session(42))
+        Ok(wrote) => assert wrote, "a changed one is written"
+        Err(_) => assert false, "kept a change"
+    0
+
+[[test]]
+fn test_run_dir_does_not_rewrite_the_state_it_loaded() -> i32
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var first = RunDir.at(path.as_view())
+    assert first.keep(@one_session(41)).is_ok(), "kept"
+    var next = RunDir.at(path.as_view())
+    assert loaded(@&next).is_some(), "loaded"
+    match next.keep(@one_session(41))
+        Ok(wrote) => assert not wrote, "what it read is already there"
+        Err(_) => assert false, "kept"
+    0
+
+[[test]]
+fn test_run_dir_keeps_its_state_from_everyone_else() -> i32
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var dir = RunDir.at(path.as_view())
+    assert dir.keep(@one_session(41)).is_ok(), "kept"
+    match stat(path.as_view())
+        Ok(st) => assert (st.st_mode & PERMISSION_BITS) == OWNER_ONLY_DIR, "the directory is 0700"
+        Err(_) => assert false, "the directory is made"
+    let file = path_join(path.as_view(), "state")
+    match stat(file.as_view())
+        Ok(st) => assert (st.st_mode & PERMISSION_BITS) == OWNER_ONLY_FILE, "the file is 0600"
+        Err(_) => assert false, "the file is there"
+    0
+
+[[test]]
+fn test_run_dir_refuses_a_state_that_does_not_read() -> i32
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var dir = RunDir.at(path.as_view())
+    assert dir.keep(@one_session(41)).is_ok(), "kept"
+    let file = path_join(path.as_view(), "state")
+    assert write_file(file.as_view(), "AURS").is_ok(), "cut short"
+    var next = RunDir.at(path.as_view())
+    match next.load()
+        Ok(_) => assert false, "a cut state is refused"
+        Err(e) =>
+            match e
+                Decode(_) => pass
+                _ => assert false, "refused as a state that does not decode"
+    match read_file_capped(file.as_view(), MAX_STATE_BYTES)
+        Ok(left) => assert left.as_view().eq("AURS"), "and left as it was, for a look"
+        Err(_) => assert false, "still there"
+    0
+
+[[test]]
+fn test_run_dir_refuses_a_state_cut_by_one_byte() -> i32
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    let file = path_join(path.as_view(), "state")
+    var dir = RunDir.at(path.as_view())
+    assert dir.keep(@one_session(41)).is_ok(), "kept"
+    let whole: String = match read_file_capped(file.as_view(), MAX_STATE_BYTES)
+        Ok(b) => b
+        Err(_) =>
+            assert false, "the state is there"
+            string_new()
+    let cut: StrView = whole.as_view().take(whole.len() - 1)
+    assert write_file(file.as_view(), cut).is_ok(), "its last byte lost"
+    var next = RunDir.at(path.as_view())
+    match next.load()
+        Ok(_) => assert false, "a state one byte short is refused"
+        Err(e) =>
+            match e
+                Decode(_) => pass
+                _ => assert false, "refused as a state that does not decode"
+    0
+
+[[test]]
+fn test_run_dir_holds_a_state_at_every_cap() -> i32
+    var state = one_session(1)
+    state.sessions.clear()
+    for i in 0..MAX_RUN_SESSIONS
+        state.sessions.push(RunSession { job: i as u64, account: AccountId { value: 1 }, pid: 50 })
+    for _ in 0..MAX_TRACKED_NAMES
+        var name: String = string_new()
+        for _ in 0..256
+            name.push_str("n")
+        state.failures.push(NameFailures { name: name, count: 1, last_ms: 1, locked_until_ms: 0 })
+    assert encoded(state).len() <= MAX_STATE_BYTES, "the largest state fits the cap"
+    0
+
+[[test]]
+fn test_run_dir_describes_a_refused_state() -> i32
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    let file = path_join(path.as_view(), "state")
+    var dir = RunDir.at(path.as_view())
+    assert dir.keep(@one_session(41)).is_ok(), "kept"
+    assert write_file(file.as_view(), "XXXX").is_ok(), "not a state"
+    match dir.load()
+        Ok(_) => assert false, "refused"
+        Err(e) =>
+            let said = e.describe()
+            assert said.as_view().eq("the run state: not authd's run state"), "in words"
+    0

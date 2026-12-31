@@ -36,8 +36,10 @@
 #     at the login, where ~/keepsake is written, and locked at its logout;
 #   - $TMPDIR is a directory of the home, empty at login, and the shared /tmp
 #     is out of the session's reach;
-#   - `exit` ends the session, its job's end wipes the home key, authd
-#     reports `authd: session job J ended` and `login: ` comes back;
+#   - `exit` ends the session with a `sleep` left running in the
+#     background: its job's end, which waits for every process in it, wipes
+#     the home key, authd reports `authd: session job J ended` and `login: `
+#     comes back;
 #   - jimmy's home is a second dataset of the same disk: he and harland log
 #     in by turns, and each reads the other's home as locked;
 #   - stray, whose home cannot be entered, is told so and gets a shell in /.

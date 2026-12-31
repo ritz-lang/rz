@@ -56,9 +56,11 @@ shell_session.py does (its Console types a line at once). The session:
      `rm -rf` removes them.
  12. $TMPDIR is /home/USER/.cache/tmp/J: empty at login, it takes a file,
      and the machine's /tmp is not in the session's view.
- 13. `exit`: the job's end wipes the home key (`[keys] job J ended: 1 home
-     key(s) wiped of 1 held`) and locks the home, authd reports `authd: session job J ended`,
-     and `login: ` comes back.
+ 13. `exit`, with a `sleep` left running in the background: the job's end
+     wipes the home key (`[keys] job J ended: 1 home key(s) wiped of 1
+     held`) and locks the home, authd reports `authd: session job J ended`,
+     and `login: ` comes back. A job ends only once every process in it has
+     exited, so the key going says the leftover went with the session.
  14. With --second, the account NAME (password NAME) logs in on the same
      disk: its own home key and dataset (made or kept as --home says), its
      ~/diary, its TMPDIR and its logout, while USER's home reads as locked
@@ -147,6 +149,11 @@ KEEPSAKE_TEXT = "still-here-after-the-reboot"
 # What --second writes in its home, and every login in its TMPDIR.
 DIARY_TEXT = "jimmys-own-words"
 SCRATCH_TEXT = "scratch-under-the-users-key"
+# A process the first user's session leaves running at its logout: far
+# longer than the boot, so only the session's end can stop it.
+LEFTOVER = "sleep 3600 &"
+# What rzsh says as it puts a command in the background: its job and pid.
+BACKGROUNDED = re.compile(r"\[\d+\] \d+")
 # A path in a home whose key is not held, and one outside the session's view.
 LOCKED = "Permission denied"
 NOT_IN_VIEW = "Operation not permitted"
@@ -506,6 +513,8 @@ class Session:
                       "reads the file the home's first login wrote")
         number = job.decode() if job else "?"
         self.scratch(self.user, number)
+        self.run_line(LEFTOVER, lambda p: len(p) == 1 and BACKGROUNDED.fullmatch(p[0]) is not None,
+                      "a process left running at the logout")
         back = self.log_out(number)
         if back and self.second is not None:
             back = self.second_user(self.second)
@@ -586,14 +595,20 @@ class Session:
         (True)."""
         self.con.type_line("exit")
         wiped = f"[keys] job {number} ended: 1 home key(s) wiped of 1 held".encode()
-        out = self.expect(wiped)
-        self.check(out is not None, f"the logout wipes the home key: `{wiped.decode()}`",
-                   self.con.buf)
-        out = self.expect(b"kfs: 1 home(s) locked")
-        self.check(out is not None, "the home locks with the last session's key", self.con.buf)
+        locked = b"kfs: 1 home(s) locked"
         ended = f"authd: session job {number} ended".encode()
-        out = self.expect(ended)
-        self.check(out is not None, f"`exit` ends the session: `{ended.decode()}`", self.con.buf)
+        # The kernel and authd print these on their own, in either order;
+        # the prompt comes only after all three.
+        out, came = self.con.expect_all([wiped, locked, ended], self.timeout)
+        shown = out if out is not None else self.con.buf
+        self.check(came[0], f"the logout wipes the home key: `{wiped.decode()}`", shown)
+        self.check(came[1], "the home locks with the last session's key", shown)
+        self.check(came[2], f"`exit` ends the session: `{ended.decode()}`", shown)
+        if out is None:
+            return False
+        after = "`login: ` comes only after the key is wiped, the home locked and the session ended"
+        if not self.check(LOGIN_PROMPT not in out, after, out):
+            return False
         out = self.expect(LOGIN_PROMPT)
         return self.check(out is not None, "`login: ` comes back after the logout", self.con.buf)
 

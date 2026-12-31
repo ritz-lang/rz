@@ -2,8 +2,11 @@
 # LocalChannel: every request, what each refusal becomes, and a request
 # that does not decode.
 
+import ritzlib.errno { Errno }
 import ritzlib.fs.temp { TempDir }
 import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
 
@@ -12,7 +15,7 @@ import cryptosec.fde_recovery { RecoveryCode }
 import lib.account { AccountId, Bundle }
 import lib.authd { Authd, JobId, Verdict, authd_new }
 import lib.throttle { MAX_FAILURES }
-import lib.client { AuthClient, CallError, Owner, auth_client }
+import lib.client { AuthChannel, AuthClient, CallError, Owner, auth_client }
 import lib.local { LocalChannel, local_channel }
 import lib.serve { serve }
 import lib.store { AccountStore }
@@ -267,7 +270,7 @@ fn test_serve_answers_garbage_with_malformed() -> i32
     let dir = TempDir.new().unwrap()
     var authd = fake_authd(dir.path())
     let garbage: [3]u8 = [1, 77, 0]
-    let reply: Vec<u8> = serve<FakeHost>(@&authd, @garbage)
+    let reply: Vec<u8> = serve<FakeHost>(@&authd, @garbage, None)
     match decode_reply(@reply)
         Ok(r) =>
             match r
@@ -294,4 +297,75 @@ fn test_client_refuses_a_password_too_long_to_send() -> i32
                 Encode(_) => pass
                 _ =>
                     assert false, "an Encode error"
+    0
+
+# A channel served in this process as if from a process of job `caller`,
+# as the daemon names the sender's job.
+struct SessionChannel
+    authd: Authd<FakeHost>
+    caller: JobId
+
+impl AuthChannel for SessionChannel
+    fn call(self: @&SessionChannel, request: [u8]) -> Result<Vec<u8>, Errno>
+        Ok(serve(@&self.authd, request, Some(self.caller)))
+
+    fn request_id(self: @&SessionChannel) -> u64
+        0
+
+# A client in the session aaron's login started, job 7, the first a
+# FakeHost starts.
+fn in_aarons_session(dir: @TempDir) -> AuthClient<SessionChannel>
+    var authd = staffed_authd(dir.path())
+    let _ = authd.add_user(as_admin(), plain_account("aaron", "hunter2"))
+    let job: JobId = match authd.login("aaron", "hunter2")
+        Ok(j) => j
+        Err(_) => JobId { value: 0 }
+    auth_client<SessionChannel>(SessionChannel { authd: authd, caller: job })
+
+[[test_helper]]
+fn session_verdict(client: @&AuthClient<SessionChannel>, job: JobId, password: StrView) -> Verdict
+    match client.check_session(job, password)
+        Ok(v) => v
+        Err(_) =>
+            assert false, "the call is answered with a verdict"
+            Verdict.Rejected
+
+[[test]]
+fn test_client_check_session_answers_each_verdict() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = in_aarons_session(@dir)
+    let job = JobId { value: 7 }
+    match session_verdict(@&client, job, "hunter2")
+        Accepted(_) => pass
+        Rejected => assert false, "the session's password opens it"
+        Throttled => assert false, "nothing has failed yet"
+    match session_verdict(@&client, job, "nope")
+        Rejected => pass
+        Accepted(_) => assert false, "a wrong password"
+        Throttled => assert false, "one failure"
+    for _ in 0..MAX_FAILURES
+        let _ = client.check_session(job, "nope")
+    match session_verdict(@&client, job, "hunter2")
+        Throttled => pass
+        Accepted(_) => assert false, "locked out first"
+        Rejected => assert false, "locked out, not tried"
+    0
+
+[[test]]
+fn test_client_check_session_of_another_job_is_not_permitted() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = in_aarons_session(@dir)
+    match client.check_session(JobId { value: 9 }, "hunter2")
+        Ok(_) => assert false, "a session asks only for itself"
+        Err(e) => assert call_refusal(e) == Refusal.NotPermitted, "not its own job"
+    0
+
+[[test]]
+fn test_client_check_session_from_no_job_is_not_permitted() -> i32
+    let dir = TempDir.new().unwrap()
+    var client = client_over(@dir)
+    let _ = added(@&client, "aaron", "hunter2")
+    match client.check_session(JobId { value: 7 }, "hunter2")
+        Ok(_) => assert false, "a caller in no job asks for none"
+        Err(e) => assert call_refusal(e) == Refusal.NotPermitted, "no job named"
     0

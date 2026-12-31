@@ -147,7 +147,9 @@ svcd. The new svcd **adopts** them:
 
 1. It lists `system`'s child jobs (JOB INSPECT on `system`), and takes a
    handle to each (a kernel call, `JobOpen(parent, child id)`, needing
-   INSPECT and handing back the rights the parent handle has).
+   INSPECT and handing back the rights the parent handle has when that
+   has CREATE, as svcd's on `system` does; a holder without CREATE, or a
+   caller inside a group, gets INSPECT only).
 2. It reads its own record of which job runs which service from
    `/run/svcd/state` (memory only, written before each change).
 3. A job in the record and alive is adopted; a job not in the record is
@@ -155,6 +157,39 @@ svcd. The new svcd **adopts** them:
    service.
 4. It reconnects the control channels by asking each service, by name,
    for a new one (§5.1).
+
+authd adopts the sessions under `users` the same way, with one difference
+in step 3: **a job not in its record is watched, never killed.** Killing it
+would log a user out over an authd bug: a lost or unreadable
+`/run/authd`, or a crash between starting a session and saving it.
+
+Logout is the session process's exit, whether or not authd was swapped
+since the login, and it ends the session's job so the home key is wiped.
+That includes any background process the session left running. The record
+names each session's job, its account and its session process's pid
+(pids are never reused). An adopted, recorded session is over when a full
+read of its job's processes no longer lists that pid, just as one authd
+started itself is over when its child exits. authd then ends the job.
+
+At activation, before it serves a request, authd lists every job id in
+`/sys/job` and tries `JobOpen(users, id)` on each. JobOpen is the authority
+check: it refuses a job that is not a child of `users`, a group and an
+ended job. Each job it opens that has no session in its record is
+answered for by no one, so `CheckSession` refuses it. Having no pid to go
+by, authd ends such a job only once it holds no process, so its home key
+is wiped at logout. A job it can't read, or whose process list it can't
+read in full, is kept: a doubt kills nothing (`authd/lib/session_host.ritz`,
+`session_over`).
+
+**What runs today:** init starts authd, not svcd, so no swap reaches it.
+authd's adoption at activation and the recorded-session logout rule above
+are host-tested only (`authd/test/test_authd_resume.ritz`,
+`test_session_host.ritz`). The logout rule for a session authd started
+itself runs at every login (`tools/test_login_boot.sh`). The rest waits for
+authd to run under svcd (the `users` job and authd's manifest, §3.3 and
+§4.2). Nothing but authd creates jobs under `users`, and no
+other authd is alive at activation (§7.1 step 6), so an empty job there is
+never one that is about to be spawned into.
 
 ### 3.3 The jobs
 
@@ -438,25 +473,50 @@ snapshot of the system dataset that `updated` wrote and verified (§10).
    A failure here **aborts**: svcd kills the new job; the old one never
    noticed.
 5. **Hand over.** svcd calls `ServiceHandover` for each name B serves.
-   From then on, new connections reach B. If the first name won't move,
-   nothing has moved: svcd **aborts** as in step 4. If a later one won't,
-   svcd ends B and starts the service afresh from A.
-6. **Drain, activate, end the old job.** svcd sends the old process
+   From then on, new connections reach B: a client gets its channel at
+   once, and its first request waits on B's inbox until B is activated in
+   step 6. If the first name won't move, nothing has moved: svcd
+   **aborts** as in step 4. If a later one won't, svcd ends B and starts
+   the service afresh from A.
+6. **Drain, end the old job, activate.** svcd sends the old process
    `Drain`. It finishes in-flight requests, stops writing, and answers
-   `Drained`. svcd waits at most `drain_ms` for that, then sends B
-   `Activate` and kills the old job. Its clients' channels get
-   `EVENT_PEER_CLOSE` and they reconnect (§7.2). If B does not answer
-   `Activate`, svcd ends B and starts the service afresh from A.
-7. **Watch.** For 30 s after the handover, a crash or a missed `Ping` of
-   the new service is not restarted: it rolls back (§9.2).
+   `Drained`. svcd waits at most `drain_ms` for that, then ends the old
+   job, drained or not, and waits for its last process to exit. Its
+   clients' channels get `EVENT_PEER_CLOSE` and they reconnect (§7.2).
+   Only then does svcd send B `Activate`. If B does not answer `Activate`
+   within 5 s, svcd ends B and starts the service afresh from A. If the old
+   job won't end, B is never activated: svcd ends B and tries the old
+   job's end once more. When that fails too the service goes to `failed`
+   (`unended`), logged, with svcd still holding the old job (§15.1): a
+   fresh A beside the old one would be two writers.
+   Clients see B's end as `EVENT_PEER_CLOSE`, and with nothing serving
+   the name their reconnect reports `Unavailable` after 10 s (§7.2).
+7. **Watch.** For 30 s after B's `Activate`, a crash or a missed `Ping` of
+   the new service is not restarted: it rolls back (§9.2). The window
+   starts at the `Activate`, not the handover, so the drain takes none of
+   it.
 8. **Record.** svcd writes the result to `/run/svcd/state` before each
    step and appends one line to its log: service, snapshot A, snapshot B,
-   who asked, and the outcome (aborted, swapped, rolled back).
+   who asked, and the outcome (aborted, swapped, rolled back, or failed when
+   neither build is left running).
 
-Between `Drained` and `Activate` (step 6) neither process writes: the old
-one has stopped, the new one hasn't started. Before that only the old one
-writes, because a standby must not. That is the only way two builds of a
-service share its state.
+From `Drained` until `Activate` (step 6) neither process writes: the old
+one has stopped and is then ended, and B, which has had the names since
+step 5, waits on standby. svcd enforces this rather than trusting the
+old process to drain, because B is activated only after the old job's end
+has returned. Before the handover only the old one writes, because a
+standby must not. That is the only way two builds of a service share
+their state, and it is what lets a service like authd treat its state as
+having a single writer.
+
+A client that connects in between is connected at once and gets no error:
+its first request waits on B for `drain_ms`, the old job's end and up to
+the 5 s `Activate` limit. §7.2's 10 s bounds the reconnect, not that wait,
+and `ServiceConn` puts no deadline on a reply. An `overlap` manifest's
+`drain_ms` is at most 5000, so the drain and the `Activate` limit together
+take the 10 s; the old job's end, a kill of a process that has stopped
+writing, comes on top. A client that sets a reply deadline of its own
+allows for it.
 
 Built (S3, `harland/svc/src/svcd.ritz`, `svc_swap.ritz`): `svc swap <name>
 --binary <path> [--manifest <path>]` swaps by the manifest's `swap` key.
@@ -823,7 +883,7 @@ Prerequisites from other epics:
 | Needs | From | For |
 |---|---|---|
 | Jobs, JOB rights, spawn into a job, job kill | U1 (#5950) | S1 |
-| `JobOpen(parent, child)`, to adopt jobs after an svcd restart | U1, added there | S1 |
+| `JobOpen(parent, child)`, to adopt jobs after an svcd restart | built (`Job.open_child`; tier1 `job_test` steps 31-37) | S1, and authd's successor in S3 |
 | Exact-caps spawn, gated spawn | U4 (#5953) | S1 |
 | Narrowed NAMESPACE | U5 (#5954) | S1 manifests' `namespace` kind |
 | Snapshots and clones | Goliath G3 (#5622) | S2's clone, S3 |
@@ -856,9 +916,9 @@ once its dependencies are settled (§16, `harland/svc/src/svc_order.ritz`),
 and on an exit ends the job and restarts it (`harland/svc/src/svc_restart.ritz`).
 Three things differ from the design until their prerequisites land: a seed
 carries GRANT, because the kernel copies only a handle that has it; a
-`namespace` cap must be `/`, until U5 narrows one; and without `JobOpen`
-svcd can't adopt, so init ends `system` when svcd exits and the next svcd
-starts every service afresh.
+`namespace` cap must be `/`, until U5 narrows one; and svcd does not adopt
+yet, though `JobOpen` is built, so init ends `system` when svcd exits and
+the next svcd starts every service afresh.
 
 `svc restart <name> [--binary <path>]` (`harland/svc/src/svc.ritz`), like
 `svc rehearse`, `svc swap`, `svc stop`, `svc status` and `svc handover`,
@@ -909,7 +969,7 @@ before acting on it (§3.2), and `svc status` prints it.
 | `starting` | its program runs and is not ready yet | live | held |
 | `ready` | does its work (§15.3) | live | open: a connect reaches it |
 | `stopping` | asked to drain, or being ended. Carries why: a request, a dependency's stop, idle, a swap, shutdown | live | held if it comes back by itself, else closed |
-| `failed` | svcd gave up. Carries why | none | closed |
+| `failed` | svcd gave up. Carries why | none; for `unended`, the job svcd could not end, held to end again | closed |
 
 A swap is not a state: the service stays `ready` while its successor starts
 beside it (§7.1). A `stop-start` swap goes through `stopping` and `starting`.
@@ -942,6 +1002,8 @@ Any pair not listed is a bug in svcd, not a case to handle.
 | `stopping` | `waiting` | its job ended after a restart, or a connect came during an idle stop |
 | `failed` | `waiting` | `svc start` or `svc restart`, which also clears the crash count; a dependant's start does not. A failed one-shot also at its timer's next run (§19.1) |
 | `failed` | `inactive` | `svc stop`, which clears it |
+| any with a job | `failed` (`unended`) | svcd: ending the job failed. svcd keeps the job and its handle, spawns nothing beside it, and refuses a swap or rollback of it |
+| `failed` (`unended`) | `waiting`, `inactive` | `svc start`, `svc restart` or `svc stop`, once the end it tries first succeeds; one try per request, else it stays |
 
 The machine is a pure module, `svc_state.ritz`: a state and an event in, a
 state and what svcd must do (spawn the program, end the job, or nothing) out,
@@ -1740,8 +1802,8 @@ Open for milestone H, each in §26 as recommended: H-D1 (#7227) instances of
 a signed template, and H-D2 (#7228) the faulting process ends at a memory
 limit, not its job. H-D4 (#7230) is the `net` kind's.
 
-Two things several of these lean on are not built. `JobOpen` (§3.2): until it
-is, a restarted svcd can't adopt, so init ends `system` and every service
+Two things several of these lean on are not built. Adoption (§3.2): `JobOpen`
+is built, but until svcd adopts with it, init ends `system` and every service
 starts afresh, and svcd must end the user services jobs it left too. State
 datasets (§9.1): until they are, `/var/lib/svcd` and `/var/log/svc` are
 directories of the pool, under the key the pool has.

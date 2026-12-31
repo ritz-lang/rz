@@ -23,6 +23,9 @@ import lib.wire { Refusal, Reply, Request, WireError, decode_reply }
 # A way to reach authd: one request out, its reply back.
 pub trait AuthChannel
     fn call(self: @&Self, request: [u8]) -> Result<Vec<u8>, Errno>
+    # The id for the next change request: fresh from a channel that may
+    # send a request again after a reconnect, 0 from one that never does.
+    fn request_id(self: @&Self) -> u64
 
 # Why a request got no useful answer.
 pub enum CallError
@@ -33,6 +36,7 @@ pub enum CallError
     Rejected                    # wrong name or password
     Throttled                   # too many failures; try later
     NeedPhrase                  # a seat login of an account with no phrase: choose one
+    AddedUnseen                 # added, but the answer with its recovery code was lost
     Unexpected                  # a reply of the wrong kind for the request
 
 impl CallError
@@ -46,6 +50,7 @@ impl CallError
             Rejected => "wrong name or password"
             Throttled => "too many failures; try again later"
             NeedPhrase => "choose a personal phrase first"
+            AddedUnseen => "the account was added, but its recovery code was lost on the way"
             Unexpected => "authd answered something else"
 
 # An account, as owner_of reports it.
@@ -116,26 +121,44 @@ impl<C: AuthChannel> AuthClient<C>
     # id and recovery code. The reply's bytes are wiped once it is read.
     pub fn add_user(self: @&AuthClient<C>, admin: Option<Credentials>,
                     account: NewAccount) -> Result<Added, CallError>
-        let bytes: Vec<u8> = self.exchange(Request.AddUser(admin, account))?
+        let request: u64 = self.channel.request_id()
+        let bytes: Vec<u8> = self.exchange(Request.AddUser(admin, account, request))?
         defer span_from_vec(@bytes).secure_zero()
         match decode(@bytes)?
             Added(id, code, saved) =>
                 match RecoveryCode.parse(code)
                     Ok(recovery) => Ok(Added { id: id, recovery: recovery, saved: saved })
                     Err(_) => Err(CallError.Unexpected)
+            Applied => Err(CallError.AddedUnseen)
             Rejected => Err(CallError.Rejected)
             Throttled => Err(CallError.Throttled)
             Refused(why) => Err(CallError.Refused(why))
             _ => Err(CallError.Unexpected)
 
-    # Change `name`'s password from `old` to `new`.
+    # Change `name`'s password from `old` to `new`. A change that was made
+    # but whose answer was lost is Unflushed: nobody can say it was flushed.
     pub fn passwd(self: @&AuthClient<C>, name: StrView, old: StrView,
                   new: StrView) -> Result<Saved, CallError>
-        let bytes: Vec<u8> = self.exchange(Request.Passwd(name, old, new))?
+        let request: u64 = self.channel.request_id()
+        let bytes: Vec<u8> = self.exchange(Request.Passwd(name, old, new, request))?
         match decode(@bytes)?
             Changed(saved) => Ok(saved)
+            Applied => Ok(Saved.Unflushed)
             Rejected => Err(CallError.Rejected)
             Throttled => Err(CallError.Throttled)
+            Refused(why) => Err(CallError.Refused(why))
+            _ => Err(CallError.Unexpected)
+
+    # Whether `password` opens the session of `job`, the caller's own: how
+    # a locked session's user proves they are back. Refused(NotPermitted)
+    # when `job` is not the caller's.
+    pub fn check_session(self: @&AuthClient<C>, job: JobId,
+                         password: StrView) -> Result<Verdict, CallError>
+        let bytes: Vec<u8> = self.exchange(Request.CheckSession(job, password))?
+        match decode(@bytes)?
+            Accepted(id) => Ok(Verdict.Accepted(id))
+            Rejected => Ok(Verdict.Rejected)
+            Throttled => Ok(Verdict.Throttled)
             Refused(why) => Err(CallError.Refused(why))
             _ => Err(CallError.Unexpected)
 
@@ -149,12 +172,15 @@ impl<C: AuthChannel> AuthClient<C>
             Refused(why) => Err(CallError.Refused(why))
             _ => Err(CallError.Unexpected)
 
-    # Give `name` the password `new`, with its recovery code.
+    # Give `name` the password `new`, with its recovery code; Unflushed as
+    # passwd's is when the answer was lost.
     pub fn recover(self: @&AuthClient<C>, name: StrView, code: StrView,
                    new: StrView) -> Result<Saved, CallError>
-        let bytes: Vec<u8> = self.exchange(Request.Recover(name, code, new))?
+        let request: u64 = self.channel.request_id()
+        let bytes: Vec<u8> = self.exchange(Request.Recover(name, code, new, request))?
         match decode(@bytes)?
             Changed(saved) => Ok(saved)
+            Applied => Ok(Saved.Unflushed)
             Rejected => Err(CallError.Rejected)
             Throttled => Err(CallError.Throttled)
             Refused(why) => Err(CallError.Refused(why))

@@ -701,6 +701,20 @@ class Console:
             if not self._recv():
                 return None
 
+    def expect_all(self, markers, timeout: float) -> tuple[bytes | None, list[bool]]:
+        """Everything up to and including the last of `markers` (bytes or
+        compiled patterns) to show up, in whatever order they come, and
+        True for each; on a timeout, a hang-up or a kernel panic/exception,
+        None and which of them had come by then. One deadline holds for
+        the set, and nothing is taken unless all came."""
+        deadline = time.monotonic() + timeout
+        while True:
+            spans = [self._find(marker) for marker in markers]
+            if all(span is not None for span in spans):
+                return self._take(max(span[1] for span in spans)), [True] * len(markers)
+            if FATAL.search(self.buf) or time.monotonic() > deadline or not self._recv():
+                return None, [span is not None for span in spans]
+
     def expect_first(self, markers, timeout: float):
         """Everything up to and including whichever of `markers` shows up
         first, and that marker's index; None on a timeout, a hang-up or a

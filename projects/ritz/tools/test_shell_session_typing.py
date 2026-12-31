@@ -91,6 +91,61 @@ def _deckards_checkout_check_types_long_paths_in_lines_that_fit():
     assert sorted(named) == sorted(f"/tmp/scplike/{p}" for p in want)
 
 
+# A logout as login_session.py's log_out reads it: job 3's key, the home's
+# lock and authd's end of the session, then the next prompt.
+WIPED = b"[   18.807292] [keys] job 3 ended: 1 home key(s) wiped of 1 held\r\n"
+ENDED = b"authd: session job 3 ended\r\n"
+LOCKED = b"[   18.900331] kfs: 1 home(s) locked\r\n"
+PROMPT_BACK = b"login: "
+LOGOUT_TIMEOUT_S = 0.6
+
+
+def _log_out(guest_says: bytes) -> tuple[bool, str]:
+    """What log_out made of a guest that printed `guest_says` after `exit`:
+    its verdict, and the PASS and FAIL lines it printed."""
+    import contextlib
+    import login_session
+    con, guest = _pair()
+    session = login_session.Session(con, LOGOUT_TIMEOUT_S, 1, "harland", "harland", "new",
+                                    None, None, None)
+    guest.sendall(b"exit\r\nGoodbye!\r\nsession: job 3 logging out\r\n" + guest_says)
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        back = session.log_out("3")
+    return back, printed.getvalue()
+
+
+def _the_end_before_the_lock_passes():
+    back, printed = _log_out(WIPED + ENDED + LOCKED + PROMPT_BACK)
+    assert back, printed
+    assert "FAIL" not in printed, printed
+
+
+def _a_missing_lock_fails_by_its_name_and_reports_the_rest():
+    back, printed = _log_out(WIPED + ENDED + PROMPT_BACK)
+    assert not back, printed
+    assert "FAIL: the home locks with the last session's key" in printed, printed
+    assert "PASS: the logout wipes the home key" in printed, printed
+    assert "PASS: `exit` ends the session" in printed, printed
+
+
+def _the_prompt_before_the_lock_fails():
+    back, printed = _log_out(WIPED + ENDED + PROMPT_BACK + b"\r\n" + LOCKED)
+    assert not back, printed
+    assert "FAIL: `login: ` comes only after the key is wiped" in printed, printed
+
+
+@pytest.mark.unit
+def test_log_out_takes_the_logout_lines_in_any_order_but_the_prompt_last():
+    """One row per case; a failure names each row that failed."""
+    assert_rows(lambda case: case(), [
+        ("authd's end before the home's lock passes", (_the_end_before_the_lock_passes,)),
+        ("a missing lock fails by its name and reports the rest",
+         (_a_missing_lock_fails_by_its_name_and_reports_the_rest,)),
+        ("`login: ` before the home's lock fails", (_the_prompt_before_the_lock_fails,)),
+    ])
+
+
 @pytest.mark.unit
 def test_type_bytes_sends_a_burst_at_once_up_to_the_guest_line():
     """One row per case; a failure names each row that failed."""

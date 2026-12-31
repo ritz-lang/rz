@@ -2,10 +2,12 @@
 #
 # An overlap swap (docs/SUPERVISOR.md 7.1) starts the new build as a
 # standby beside the live process. svcd then checks the standby's health,
-# hands it each name, has the old process drain, and activates the new one.
-# svcd.ritz holds the order of the steps and what each failure does to the
-# service. This module holds the steps themselves. The registry is a trait,
-# so a host test can fail a handover partway.
+# hands it each name, has the old process drain, ends it, and only then
+# activates the new one: two builds are never active at once, so state
+# only the service writes has one writer. svcd.ritz holds what each
+# failure does to the service. This module holds the steps themselves, and
+# the handoff's order (finish_overlap). The registry and the handoff are
+# traits, so a host test can fail any step.
 
 import ritzlib.cap { CAP_RIGHT_SERVE }
 import ritzlib.command { Child }
@@ -18,12 +20,11 @@ import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.svc_control { ControlOp }
 import svc_manifest { Manifest, NameGrant }
+import svc_swap { SwapOutcome }
 import svcd_trial { ControlShm, CopyError }
 
-# How long a standby has to answer its Pong, and the new build its
-# Activate, in ms.
+# How long a standby has to answer its Pong, in ms.
 pub const PONG_LIMIT_MS: i64 = 1000
-pub const ACTIVATE_LIMIT_MS: i64 = 5000
 
 # One wait for the standby's Ready, so an exit is seen between waits.
 const READY_WAIT_MS: i64 = 100
@@ -140,3 +141,83 @@ pub fn drain(page: @ControlShm, name: StrView, drain_ms: i64) -> String
             print("[svcd] {name} did not drain: {why.as_view()}\n")
             format_into(@&how, "did not drain ({why.as_view()})")
     how
+
+# The last steps of an overlap swap, once the standby has the names: the
+# old process and the new, or a test's fake.
+pub trait Handoff
+    # Ask the old process to Drain and wait for it, at most its drain_ms:
+    # how it went, for the verdict.
+    fn drain_old(self: @&Self) -> String
+    # End the old process's job and let go of it: Ok too for a job already
+    # ended. On an Err svcd still holds it.
+    fn end_old(self: @&Self) -> Result<(), Errno>
+    # Activate the new build.
+    fn activate_new(self: @&Self) -> Result<(), CopyError>
+
+# Why a handoff stopped.
+pub enum HandoffError
+    OldNotEnded(Errno)          # the old job would not end: the new build was not activated
+    EndedOnRetry(Errno)         # as OldNotEnded, but the Retry's second end succeeded
+    NotActivated(CopyError)     # the old process has ended and the new build would not activate
+
+impl HandoffError
+    # True when the service may start afresh from the old build: the old
+    # process has ended. Otherwise svcd still holds the old job, and the
+    # service fails until an end of it succeeds.
+    pub fn restarts_from_old(self: @HandoffError) -> bool
+        match *self
+            OldNotEnded(_) => false
+            EndedOnRetry(_) => true
+            NotActivated(_) => true
+
+    # The error as the service stands after svcd's Retry, which tries the
+    # old job's end once more: `held` is true while svcd still holds it.
+    # The verdict and the swap's record are taken from this, not from the
+    # error before the Retry.
+    pub fn after_retry(self: HandoffError, held: bool) -> HandoffError
+        match self
+            OldNotEnded(e) => if held then self else HandoffError.EndedOnRetry(e)
+            EndedOnRetry(_) => self
+            NotActivated(_) => self
+
+    # How the swap ended, for its record.
+    pub fn swap_outcome(self: @HandoffError) -> SwapOutcome
+        if self.restarts_from_old() then SwapOutcome.RolledBack else SwapOutcome.Failed
+
+    # svcd's verdict on the swap of service `name`: what went wrong, and
+    # what svcd does to the service for it.
+    pub fn verdict(self: @HandoffError, name: StrView) -> String
+        var out: String = self.describe()
+        if self.restarts_from_old()
+            format_into(@&out, "; restarting {name} from the build it ran")
+        else
+            format_into(@&out, "; {name} failed, its old job held to end again")
+        out
+
+    # What went wrong, for svcd's verdict.
+    pub fn describe(self: @HandoffError) -> String
+        var out: String = string_new()
+        match *self
+            OldNotEnded(e) =>
+                format_into(@&out, "the old process would not end ({e.name()}): ")
+                format_into(@&out, "the new build was not activated")
+            EndedOnRetry(e) =>
+                format_into(@&out, "the old process would not end ({e.name()}), then did: ")
+                format_into(@&out, "the new build was not activated")
+            NotActivated(e) =>
+                let why: String = e.describe()
+                format_into(@&out, "the new build took the names and did not activate: ")
+                format_into(@&out, "{why.as_view()}")
+        out
+
+# Drain the old process, end it whether it drained or not, then activate
+# the new build: how the drain went. Nothing is activated unless the old
+# process's end succeeded.
+pub fn finish_overlap<H: Handoff>(steps: @&H) -> Result<String, HandoffError>
+    let drained: String = steps.drain_old()
+    match steps.end_old()
+        Ok(_) => pass
+        Err(e) => return Err(HandoffError.OldNotEnded(e))
+    match steps.activate_new()
+        Ok(_) => Ok(drained)
+        Err(e) => Err(HandoffError.NotActivated(e))

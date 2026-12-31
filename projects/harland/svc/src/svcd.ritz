@@ -111,8 +111,8 @@ import ritzlib.svc_control {
 import ritzlib.time { duration_ms, sleep_ms }
 import svc_admin { admin_service }
 import svc_manifest {
-    CapGrant, CapKind, CpuShare, Managed, Manifest, NameGrant, SwapMode, parse_manifest,
-    services_dir,
+    ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, Managed, Manifest, NameGrant, SwapMode,
+    parse_manifest, services_dir,
 }
 import svc_health { Beat, Health, health_new, health_ready }
 import svc_order { Gate, Graph, graph_new }
@@ -137,8 +137,8 @@ import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_
 import svcd_admin { AdminRequest, Callers, answer, callers_new }
 import svcd_wake { earliest, park_ms }
 import svcd_overlap {
-    ACTIVATE_LIMIT_MS, HandoverError, KernelRegistry, StandbyFault, drain, hand_names,
-    kernel_registry, standby_health,
+    Handoff, HandoffError, HandoverError, KernelRegistry, StandbyFault, drain,
+    finish_overlap, hand_names, kernel_registry, standby_health,
 }
 
 const MANIFEST_SUFFIX: StrView = ".toml"
@@ -187,6 +187,7 @@ impl Holdings
 enum RestartError
     NoCopy(BinaryError)         # no verified copy of the binary to start
     NotStarted                  # stopped, and the start failed: svcd retries it
+    Unended                     # its job would not end, so nothing was started beside it
 
 impl RestartError
     fn describe(self: @RestartError, name: StrView, binary: StrView) -> String
@@ -195,6 +196,11 @@ impl RestartError
             NotStarted =>
                 var out: String = string_new()
                 format_into(@&out, "{name} did not start from {binary}")
+                out
+            Unended =>
+                var out: String = string_new()
+                format_into(@&out, "{name} failed: its job would not end, ")
+                format_into(@&out, "so {binary} was not started beside it")
                 out
 
 # What a seed is for.
@@ -403,22 +409,45 @@ impl Service
             Spawn | Nothing => pass
 
     # End the job the service runs in, if it has one, killing its program
-    # when the service is being stopped.
+    # when the service is being stopped. When the end fails svcd keeps the
+    # job and its handle, to end it again, and the service is
+    # Failed(Unended) whatever the step meant: nothing is
+    # spawned beside a job svcd still holds.
     fn end_running(self: @&Service, now_ms: i64)
         let stopping: bool = match self.state
             Stopping(_) => true
             _ => false
-        match self.running
-            Some(running) =>
-                if stopping
-                    var child: Child = running.child
-                    child.stop()
-                    print("[svcd] stopped {self.name()} pid {child.pid()}\n")
-                retire(running, self.name())
-            None => pass
+        let running: Running = match self.running
+            Some(r) => r
+            None =>
+                self.ended(stopping, now_ms)
+                return
+        if stopping
+            var child: Child = running.child
+            child.stop()
+            print("[svcd] stopped {self.name()} pid {child.pid()}\n")
+        match retire_checked(@running, self.name())
+            Ok(_) => self.ended(stopping, now_ms)
+            Err(_) =>
+                self.state = State.Failed(Reason.Unended)
+                self.held_by = None
+                let pid: i32 = running.child.pid()
+                print("[svcd] {self.name()} failed: pid {pid}'s job is held, ")
+                print("to be ended at its next start or stop\n")
+
+    # The service's job has ended, or it had none: let go of it, and finish
+    # a stop.
+    fn ended(self: @&Service, stopping: bool, now_ms: i64)
         self.running = None
         if stopping
             self.step(Event.Ended(now_ms), now_ms)
+
+    # The process svcd supervises for the service: None when it runs none,
+    # and for a job svcd holds only to end (State.runs).
+    fn supervised(self: @Service) -> Option<Running>
+        if not self.state.runs()
+            return None
+        self.running
 
     # Whether the service has done its part of the system's start: it is
     # ready, or it is not to run until something asks for it.
@@ -600,24 +629,46 @@ fn oom_kills_in(usage: Option<JobUsage>) -> u64
 # End a service's job and drop its control page.
 fn retire(running: Running, name: StrView)
     end_job(@running.job, name)
+    close_control(@running)
+
+# retire, for a process that must be gone before anything goes on: Ok once
+# its job has ended. On an Err nothing is dropped, so svcd still holds the
+# process, to end it again.
+fn retire_checked(running: @Running, name: StrView) -> Result<(), Errno>
+    try_end_job(@running.job, name)?
+    close_control(running)
+    Ok(())
+
+fn close_control(running: @Running)
     match running.control
         Some(c) =>
             var page: ControlShm = c
             page.close()
         None => pass
 
+# End `job` and drop svcd's handle on it, whether or not it ended.
+fn end_job(job: @Job, name: StrView)
+    match try_end_job(job, name)
+        Ok(_) => pass
+        Err(_) =>
+            let _ = job.handle().revoke()
+
 # End `job` and drop svcd's handle on it. Its program has exited; ending it
 # stops any helper the program left and frees the job's slot, which the
 # kernel keeps for a job until it is ended, however empty. Err(Srch) is a
-# job something above ended first, which is what this wants.
-fn end_job(job: @Job, name: StrView)
+# job something above ended first, which is what this wants. Any other
+# Err is printed and returned, and the handle kept.
+fn try_end_job(job: @Job, name: StrView) -> Result<(), Errno>
     match job.end()
         Ok(_) => pass
         Err(e) =>
             match e
                 Srch => pass
-                _ => print("[svcd] could not end {name}'s job (errno {e.code()})\n")
+                _ =>
+                    print("[svcd] could not end {name}'s job (errno {e.code()})\n")
+                    return Err(e)
     let _ = job.handle().revoke()
+    Ok(())
 
 # One capability to seed: what it is for, svcd's handle to give it from, and
 # the rights the service holds it with.
@@ -1080,6 +1131,18 @@ fn stop(sup: @&Supervisor, at: i64, caller: CapHandle, now_ms: i64)
         format_into(@&detail, "{sup.graph.name(at)} was not running")
     answer(@caller, Outcome.Passed, detail.as_view())
 
+# Refuse a swap or rollback of service `at` while svcd holds a job of its
+# that would not end, and say so to `caller`: true when refused. A start or
+# stop of it tries that end again.
+fn refuse_unended(sup: @Supervisor, at: i64, caller: CapHandle) -> bool
+    if not sup.services[at].state.is_unended()
+        return false
+    var detail: String = string_new()
+    format_into(@&detail, "{sup.graph.name(at)} holds a job that would not end: ")
+    format_into(@&detail, "svc start or svc stop tries to end it first")
+    answer(@caller, Outcome.Refused, detail.as_view())
+    true
+
 # True when service `at` can never start, once `caller` is refused with
 # why.
 fn refuse_unstartable(sup: @Supervisor, at: i64, caller: CapHandle) -> bool
@@ -1132,7 +1195,7 @@ fn begin_rehearsal(
 # there is none.
 fn live_copy(service: @Service) -> Result<StateCopy, String>
     var why: String = string_new()
-    let running: Running = match service.running
+    let running: Running = match service.supervised()
         Some(r) => r
         None =>
             format_into(@&why, "{service.name()} is not running: no state to copy")
@@ -1203,7 +1266,7 @@ fn asked_swap(
 # not.
 fn swap_service(desk: @&Desk, sup: @&Supervisor, at: i64, asked: @AskedSwap, now_ms: i64)
     let caller: CapHandle = asked.caller
-    if refuse_unstartable(sup, at, caller)
+    if refuse_unstartable(sup, at, caller) or refuse_unended(sup, at, caller)
         return
     let name: StrView = sup.graph.name(at)
     let binary: StrView = asked.binary
@@ -1316,7 +1379,7 @@ fn carry_out(
 # `svc rollback`: swap service `at` back to the build it ran before its last
 # swap, as its manifest swaps it, and answer `caller`.
 fn roll_back(sup: @&Supervisor, at: i64, caller: CapHandle, asker: Asker, now_ms: i64)
-    if refuse_unstartable(sup, at, caller)
+    if refuse_unstartable(sup, at, caller) or refuse_unended(sup, at, caller)
         return
     let name: StrView = sup.graph.name(at)
     var why: String = string_new()
@@ -1340,7 +1403,7 @@ fn roll_back(sup: @&Supervisor, at: i64, caller: CapHandle, asker: Asker, now_ms
 
 # `service`'s process, when it runs with the control page a live swap needs.
 fn live_process(service: @Service) -> Option<Running>
-    match service.running
+    match service.supervised()
         Some(running) => if running.control.is_some() then Some(running) else None
         None => None
 
@@ -1422,7 +1485,7 @@ enum SwapError
     Lost(CopyError)             # the device moved and the successor failed: restarting afresh
     Unhealthy(StandbyFault)     # the standby was not healthy: ended; the old build never noticed
     Handover(HandoverError)     # a name would not move: ended; restarting if others had
-    NotActivated(CopyError)     # the names moved and the new build would not activate: restarting
+    Handoff(HandoffError)       # the names moved and the handoff failed: restarting
 
 impl SwapError
     fn outcome(self: @SwapError) -> Outcome
@@ -1436,14 +1499,14 @@ impl SwapError
             Lost(_) => Outcome.Failed
             Unhealthy(_) => Outcome.Failed
             Handover(_) => Outcome.Failed
-            NotActivated(_) => Outcome.Failed
+            Handoff(_) => Outcome.Failed
 
     # How the swap ended, for its record: aborted when the old build runs
     # on untouched, rolled back when it is started again.
     fn swap_outcome(self: @SwapError) -> SwapOutcome
         match *self
             Lost(_) => SwapOutcome.RolledBack
-            NotActivated(_) => SwapOutcome.RolledBack
+            Handoff(e) => e.swap_outcome()
             Handover(h) =>
                 if h.split_names() then SwapOutcome.RolledBack else SwapOutcome.Aborted
             NotReadable | Buffer | NotStarted | NotReady => SwapOutcome.Aborted
@@ -1481,10 +1544,7 @@ impl SwapError
                     format_into(@&out, "{why.as_view()}; restarting {name} from the build it ran")
                 else
                     format_into(@&out, "aborted: {why.as_view()}; {name} runs on")
-            NotActivated(e) =>
-                let why: String = e.describe()
-                format_into(@&out, "the new build took the names and did not activate: ")
-                format_into(@&out, "{why.as_view()}; restarting {name} from the build it ran")
+            Handoff(e) => out = e.verdict(name)
         out
 
 # Swap `running`, `service`'s live process, for one started from `build`,
@@ -1582,13 +1642,17 @@ fn live_swap(
 # (docs/SUPERVISOR.md 7.1): start the build as standby in a job of its own;
 # wait for its Ready within its health_ms and a Pong; hand each name it
 # serves over to it; Drain the old process and wait for Drained, at most
-# its drain_ms; Activate the new one; end the old job. Until a name moves a
-# failure ends the new job and the old process never noticed. A new build
-# that takes the names and will not activate is ended with the old one, and
-# the service restarts from what it ran. What was done, for the verdict.
+# its drain_ms; end the old job, drained or not; Activate the new one
+# (finish_overlap). Until a name moves a failure ends the new job and the
+# old process never noticed. After, a failure ends the new job too: once
+# the old job has ended the service restarts from what it ran, and when it
+# would not end the service fails, logged, rather than start a second old
+# build beside it. The watch window opens at the Activate. What was done,
+# for the verdict.
 fn swap_overlap(
     sup: @&Supervisor, at: i64, running: Running, next: Build, now_ms: i64,
 ) -> Result<String, FailedSwap>
+    let began: Instant = Instant.now()
     let holdings: @Holdings = @sup.holdings
     let service: @&Service = @&sup.services[at]
     let name: StrView = service.name()
@@ -1616,23 +1680,53 @@ fn swap_overlap(
             if h.split_names()
                 service.step(Event.Retry(now_ms), now_ms)
             return Err(FailedSwap { error: SwapError.Handover(h), build: next })
-    let page_live: ControlShm = control_of(@running)
-    let drained: String = drain(@page_live, name, service.manifest().drain_ms)
-    let activate_us: i64 = ACTIVATE_LIMIT_MS * US_PER_MS
-    match page_next.request(ControlOp.Activate, 0, 0, 0, activate_us)
-        Ok(_) => pass
+    var steps = OverlapHandoff {
+        old: running, page_next: page_next, name: name, drain_ms: service.manifest().drain_ms,
+    }
+    let drained: String = match finish_overlap(@&steps)
+        Ok(how) => how
         Err(e) =>
             retire(standby, name)
+            # An old process that ended is nothing left to end. One that
+            # would not is still held: the Retry's end fails it again
+            # (Service.end_running) rather than start a build beside it.
+            if e.restarts_from_old()
+                service.running = None
             service.step(Event.Retry(now_ms), now_ms)
-            return Err(FailedSwap { error: SwapError.NotActivated(e), build: next })
-    retire(running, name)
+            let settled: HandoffError = e.after_retry(service.state.is_unended())
+            return Err(FailedSwap { error: SwapError.Handoff(settled), build: next })
+    # The watch window runs from the Activate, so the drain takes nothing from it.
+    let active_ms: i64 = now_ms + began.elapsed().as_millis()
     service.running = Some(standby)
-    service.health = health_ready(now_ms)
-    service.install(next, now_ms)
+    service.health = health_ready(active_ms)
+    service.install(next, active_ms)
     var done: String = string_new()
     format_into(@&done, "pid {new_pid} has the names, pid {old_pid} {drained.as_view()} and ended")
     print("[svcd] swapped {name} pid {old_pid} for pid {new_pid} by overlap\n")
     Ok(done)
+
+# An overlap swap's two processes once the standby has the names: the old
+# `old`, still in the service's slot, and the new on `page_next`.
+struct OverlapHandoff
+    old: Running
+    page_next: ControlShm
+    name: StrView
+    drain_ms: i64
+
+impl Handoff for OverlapHandoff
+    fn drain_old(self: @&OverlapHandoff) -> String
+        let page: ControlShm = control_of(@self.old)
+        drain(@page, self.name, self.drain_ms)
+
+    fn end_old(self: @&OverlapHandoff) -> Result<(), Errno>
+        let pid: i32 = self.old.child.pid()
+        retire_checked(@self.old, self.name)?
+        print("[svcd] {self.name} pid {pid} ended\n")
+        Ok(())
+
+    fn activate_new(self: @&OverlapHandoff) -> Result<(), CopyError>
+        self.page_next.request(ControlOp.Activate, 0, 0, 0, ACTIVATE_LIMIT_MS * US_PER_MS)?
+        Ok(())
 
 # "[svcd] NAME pid P is homed on cpu K": where the kernel placed a marked
 # service or a swap's successor (/sys/proc/P/home), so a boot can check it
@@ -1736,7 +1830,7 @@ fn maybe_frozen(e: @SwapError) -> bool
         NotReady => false
         NotAdopted(_) => false
         Lost(_) => false
-        Unhealthy | Handover | NotActivated => false
+        Unhealthy | Handover | Handoff => false
 
 # The control page of a process started with one: `control = true` is why
 # live_swap was called, and start_service makes the successor's.
@@ -1825,6 +1919,8 @@ fn restart_from(
         None => pass
     sup.start_inactive(at, now_ms)
     sup.round(now_ms)
+    if sup.services[at].state.is_unended()
+        return Err(RestartError.Unended)
     match sup.services[at].running
         Some(running) => return Ok(Restarted.Running(running.child.pid()))
         None => pass

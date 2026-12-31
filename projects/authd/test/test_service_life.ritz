@@ -1,0 +1,258 @@
+# test/test_service_life.ritz - an overlap's successor serves and writes
+# nothing until Activate, then takes up the run state its predecessor kept
+# (or, without one, starts wary when sessions may have run) and keeps it as
+# its own; a Drain keeps the last state and stops the service for good.
+
+import ritzlib.fs { mkdir_all, path_join, write_file }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.svc_control { Order }
+
+import lib.authd { Authd, JobId, Verdict }
+import lib.run_dir { RunDir }
+import lib.service_life { Obeyed, Phase, Source, TakenUp, keep_state, obey, take_up }
+
+import support.fake_host { FakeHost, as_admin, plain_account, reopened_authd, staffed_authd }
+
+# The job of aaron's session: the first a FakeHost starts.
+fn aarons_job() -> JobId
+    JobId { value: 7 }
+
+fn accepted(v: Verdict) -> bool
+    match v
+        Accepted(_) => true
+        Rejected => false
+        Throttled => false
+
+fn throttled(v: Verdict) -> bool
+    match v
+        Accepted(_) => false
+        Rejected => false
+        Throttled => true
+
+# Where the run state is kept under `root`: a directory not made yet.
+fn run_path(root: @TempDir) -> String
+    path_join(root.path(), "run")
+
+[[test_helper]]
+fn with_aaron_logged_in(store: @TempDir) -> Authd<FakeHost>
+    var authd = staffed_authd(store.path())
+    assert authd.add_user(as_admin(), plain_account("aaron", "hunter2")).is_ok(), "added"
+    assert authd.login("aaron", "hunter2").is_ok(), "logged in"
+    authd
+
+# True when the run directory at `path` holds a state, as a successor
+# would load it.
+[[test_helper]]
+fn holds_state(path: StrView) -> bool
+    var run = RunDir.at(path)
+    match run.load()
+        Ok(found) => found.is_some()
+        Err(_) =>
+            assert false, "the state reads"
+            false
+
+# True when one failed password locks `name` out: the throttle is wary.
+[[test_helper]]
+fn wary_of(authd: @&Authd<FakeHost>, name: StrView, password: StrView) -> bool
+    assert accepted(authd.verify(name, password)), "the right password works"
+    let _ = authd.verify(name, "guess")
+    throttled(authd.verify(name, password))
+
+[[test]]
+fn test_phase_serves_only_when_active() -> i32
+    assert Phase.Active.serves(), "an active authd serves"
+    assert not Phase.Standby.serves(), "a standby serves nothing"
+    assert not Phase.Drained.serves(), "nor does a drained one"
+    0
+
+[[test]]
+fn test_take_up_with_no_state_and_no_sessions_is_a_boot() -> i32
+    let store = TempDir.new().unwrap()
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var run = RunDir.at(path.as_view())
+    var authd = staffed_authd(store.path())
+    assert authd.add_user(as_admin(), plain_account("aaron", "hunter2")).is_ok(), "added"
+    let taken: TakenUp = take_up(@&authd, @&run)
+    match taken.source
+        Unkept => pass
+        Kept => assert false, "nothing was kept"
+        Unread(_) => assert false, "nothing was kept to misread"
+    assert taken.unkept.is_none(), "its own state is kept"
+    assert holds_state(path.as_view()), "on disk"
+    assert not wary_of(@&authd, "aaron", "hunter2"), "a boot's throttle is not wary"
+    0
+
+[[test]]
+fn test_take_up_with_no_state_but_a_session_running_is_wary() -> i32
+    let store = TempDir.new().unwrap()
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var run = RunDir.at(path.as_view())
+    var authd = with_aaron_logged_in(@store)
+    let host: @&FakeHost = authd.host()
+    host.listed.push(aarons_job().value)
+    let taken: TakenUp = take_up(@&authd, @&run)
+    assert taken.resumed.strays == 1, "the session is watched"
+    assert authd.owner_of(aarons_job()).is_none(), "and answered for by nobody"
+    assert wary_of(@&authd, "aaron", "hunter2"), "a lost state makes it wary"
+    0
+
+[[test]]
+fn test_take_up_with_no_state_and_no_job_listing_is_wary() -> i32
+    let store = TempDir.new().unwrap()
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var run = RunDir.at(path.as_view())
+    var authd = staffed_authd(store.path())
+    assert authd.add_user(as_admin(), plain_account("aaron", "hunter2")).is_ok(), "added"
+    let host: @&FakeHost = authd.host()
+    host.refuse_listing = true
+    let taken: TakenUp = take_up(@&authd, @&run)
+    assert taken.resumed.unlisted.is_some(), "the listing failed"
+    assert wary_of(@&authd, "aaron", "hunter2"), "a doubt makes it wary"
+    0
+
+[[test]]
+fn test_take_up_answers_for_the_sessions_its_predecessor_kept() -> i32
+    let store = TempDir.new().unwrap()
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var before_run = RunDir.at(path.as_view())
+    var before = with_aaron_logged_in(@store)
+    assert keep_state(@&before, @&before_run).is_ok(), "the predecessor keeps it"
+    var run = RunDir.at(path.as_view())
+    var after = reopened_authd(store.path())
+    let taken: TakenUp = take_up(@&after, @&run)
+    match taken.source
+        Kept => pass
+        Unkept => assert false, "a state was kept"
+        Unread(_) => assert false, "it reads"
+    assert taken.resumed.sessions == 1, "aaron's session"
+    assert accepted(after.check_session(aarons_job(), "hunter2")), "and it unlocks"
+    0
+
+[[test]]
+fn test_take_up_of_a_state_that_does_not_read_is_lost() -> i32
+    let store = TempDir.new().unwrap()
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    assert mkdir_all(path.as_view()).is_ok(), "the run directory"
+    let file = path_join(path.as_view(), "state")
+    assert write_file(file.as_view(), "XXXX").is_ok(), "not a state"
+    var run = RunDir.at(path.as_view())
+    var authd = with_aaron_logged_in(@store)
+    let taken: TakenUp = take_up(@&authd, @&run)
+    match taken.source
+        Unread(_) => pass
+        Kept => assert false, "it does not read"
+        Unkept => assert false, "one was kept"
+    assert authd.owner_of(aarons_job()).is_none(), "no session is known"
+    assert wary_of(@&authd, "aaron", "hunter2"), "and the throttle is wary"
+    assert holds_state(path.as_view()), "what it took up replaces it"
+    0
+
+[[test]]
+fn test_take_up_says_when_it_could_not_keep_its_state() -> i32
+    let store = TempDir.new().unwrap()
+    let root = TempDir.new().unwrap()
+    let blocker = path_join(root.path(), "file")
+    assert write_file(blocker.as_view(), "x").is_ok(), "a file where a directory goes"
+    let path = path_join(blocker.as_view(), "run")
+    var run = RunDir.at(path.as_view())
+    var authd = staffed_authd(store.path())
+    let taken: TakenUp = take_up(@&authd, @&run)
+    assert taken.unkept.is_some(), "the failure is reported"
+    0
+
+[[test]]
+fn test_obey_activate_takes_up_on_standby() -> i32
+    let store = TempDir.new().unwrap()
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var before_run = RunDir.at(path.as_view())
+    var before = with_aaron_logged_in(@store)
+    assert keep_state(@&before, @&before_run).is_ok(), "the predecessor keeps it"
+    var run = RunDir.at(path.as_view())
+    var after = reopened_authd(store.path())
+    var phase: Phase = Phase.Standby
+    match obey(@&phase, @&after, @&run, Order.Activate(1))
+        Activated(taken) => assert taken.resumed.sessions == 1, "aaron's session"
+        Drained(_) => assert false, "Activate drains nothing"
+        Unchanged(_) => assert false, "a standby is activated"
+    assert phase.serves(), "and serves"
+    assert accepted(after.check_session(aarons_job(), "hunter2")), "the session unlocks"
+    0
+
+[[test]]
+fn test_obey_activate_when_active_takes_up_nothing() -> i32
+    let store = TempDir.new().unwrap()
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var run = RunDir.at(path.as_view())
+    var authd = with_aaron_logged_in(@store)
+    var phase: Phase = Phase.Active
+    match obey(@&phase, @&authd, @&run, Order.Activate(1))
+        Unchanged(_) => pass
+        Activated(_) => assert false, "an active authd takes up nothing"
+        Drained(_) => assert false, "Activate drains nothing"
+    assert authd.owner_of(aarons_job()).is_some(), "its session is still its own"
+    assert not holds_state(path.as_view()), "and nothing was written"
+    0
+
+[[test]]
+fn test_obey_drain_keeps_the_last_state_and_stops_serving() -> i32
+    let store = TempDir.new().unwrap()
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var run = RunDir.at(path.as_view())
+    var authd = with_aaron_logged_in(@store)
+    var phase: Phase = Phase.Active
+    match obey(@&phase, @&authd, @&run, Order.Drain(1))
+        Drained(unkept) => assert unkept.is_none(), "kept"
+        Activated(_) => assert false, "Drain activates nothing"
+        Unchanged(_) => assert false, "an active authd drains"
+    assert not phase.serves(), "it serves no more"
+    var after = reopened_authd(store.path())
+    var after_run = RunDir.at(path.as_view())
+    assert take_up(@&after, @&after_run).resumed.sessions == 1, "the successor has aaron's session"
+    0
+
+[[test]]
+fn test_obey_drain_says_when_the_last_state_was_not_kept() -> i32
+    let store = TempDir.new().unwrap()
+    let root = TempDir.new().unwrap()
+    let blocker = path_join(root.path(), "file")
+    assert write_file(blocker.as_view(), "x").is_ok(), "a file where a directory goes"
+    let path = path_join(blocker.as_view(), "run")
+    var run = RunDir.at(path.as_view())
+    var authd = with_aaron_logged_in(@store)
+    var phase: Phase = Phase.Active
+    match obey(@&phase, @&authd, @&run, Order.Drain(1))
+        Drained(unkept) => assert unkept.is_some(), "the failure is reported"
+        Activated(_) => assert false, "Drain activates nothing"
+        Unchanged(_) => assert false, "an active authd drains"
+    assert not phase.serves(), "and it stops all the same"
+    0
+
+[[test]]
+fn test_a_drained_standby_is_never_activated() -> i32
+    let store = TempDir.new().unwrap()
+    let root = TempDir.new().unwrap()
+    let path = run_path(@root)
+    var run = RunDir.at(path.as_view())
+    var authd = staffed_authd(store.path())
+    var phase: Phase = Phase.Standby
+    match obey(@&phase, @&authd, @&run, Order.Drain(1))
+        Drained(unkept) => assert unkept.is_none(), "a standby has nothing to keep"
+        Activated(_) => assert false, "Drain activates nothing"
+        Unchanged(_) => assert false, "the standby is stopped"
+    match obey(@&phase, @&authd, @&run, Order.Activate(2))
+        Unchanged(_) => pass
+        Activated(_) => assert false, "a drained standby never writes"
+        Drained(_) => assert false, "already drained"
+    assert not phase.serves(), "it serves nothing"
+    assert not holds_state(path.as_view()), "and wrote nothing"
+    0

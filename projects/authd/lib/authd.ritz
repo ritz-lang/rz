@@ -19,6 +19,19 @@
 # gets them back, from unlock, and only with its account's password. A new
 # password, by passwd or by the recovery code, seals the same keys again.
 #
+# A swap hands authd's name to a successor (projects/harland/docs/
+# SUPERVISOR.md section 7.1). What only the running service knows, the
+# sessions, the throttle and the request ids it has applied, it hands on as
+# a RunState (lib/run_state.ritz): run_state gives it, and the successor's
+# resume takes it up, dropping each session whose job has ended meanwhile.
+# Kept, lost (resume_lost) or never kept (resume_fresh), the successor then
+# sweeps the jobs under `users` (Host.listed_jobs): each it has no session
+# for, it watches, never answers for and never kills; the Host ends it once
+# it is empty, so its home key goes at logout. Each runs once, at
+# activation (lib/service_life.ritz take_up), before the first
+# request: no other authd is alive then, and this one is starting no
+# session, so a job is never swept between its making and its spawn.
+#
 # A login at a seat (seat_login) also needs the account's personal phrase,
 # which the seat's trusted prompt shows (projects/prism/docs/ELEVATION.md
 # §5). An account that has none chooses it at that login, once: authd keeps
@@ -30,6 +43,7 @@ import ritzlib.fd { Fd }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.service_conn { AppliedIds, applied_ids_new }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
@@ -43,8 +57,9 @@ import lib.keys { KEY_SALT_LEN, KeyError, KeyRecord, KeySlot, NONCE_LEN, SealNon
 import lib.keys { UserKeys }
 import lib.login_env { home_of }
 import lib.password { PasswordHash }
+import lib.run_state { MAX_RUN_SESSIONS, RunSession, RunState }
 import lib.store { AccountStore, Saved, StoreError }
-import lib.throttle { Throttle }
+import lib.throttle { FAILURE_WINDOW_MS, NameFailures, Throttle }
 
 # How long every Rejected or Throttled answer takes, at least.
 pub const REJECT_DELAY_MS: i64 = 1000
@@ -73,9 +88,44 @@ pub trait Host
     fn flush(self: @&Self, file: @Fd) -> Result<(), Errno>
     # Start a session of `account`: a fresh job under the `users` job, with
     # `keys`' home key held for it, and the session process in it, holding
-    # the account's bundle and view. Ok is the job; on an Err nothing of the
-    # session is left running.
-    fn start_session(self: @&Self, account: @Account, keys: @UserKeys) -> Result<JobId, Errno>
+    # the account's bundle and view. Ok is the job and that process; on an
+    # Err nothing of the session is left running.
+    fn start_session(self: @&Self, account: @Account, keys: @UserKeys) -> Result<Started, Errno>
+    # Take up `job`, a session a predecessor started whose session process
+    # is `pid`: Ok when it has not ended and is now this host's to watch, and
+    # to end once that process is gone. Err(NoEnt) for a job not made
+    # directly under `users`, Err(Srch) for one that has ended, and any
+    # other Errno when it could not tell. Whatever the Err, the job is not
+    # answered for: a session it cannot vouch for unlocks nothing.
+    fn adopt_session(self: @&Self, job: JobId, pid: u32) -> Result<(), Errno>
+    # Take up `job`, a job under `users` no state names, to watch and end
+    # once it holds no process; never to kill. Its Errs are adopt_session's.
+    fn watch_job(self: @&Self, job: JobId) -> Result<(), Errno>
+    # Every job the kernel lists, live or ending, under `users` or not:
+    # watch_job is what tells a child of `users` from the rest.
+    fn listed_jobs(self: @&Self) -> Result<Vec<JobId>, Errno>
+
+# A session start_session started: its job and its session process.
+pub struct Started
+    job: JobId
+    pid: u32
+
+# What a resume took up.
+pub struct Resumed
+    sessions: i64               # sessions answered for, as before the swap
+    dropped: i64                # sessions handed on and not answered for
+    strays: i64                 # jobs under `users` with no session, watched until empty
+    unlisted: Option<Errno>     # the jobs did not list: none was swept
+    unopened: Option<Errno>     # the first job under `users` that might be one and did not open
+
+# Whether a job watch_job refused with `e` might still be a session
+# under `users`: not when it is no child of `users` (NoEnt) or has ended
+# (Srch).
+fn might_be_a_session(e: Errno) -> bool
+    match e
+        NoEnt => false
+        Srch => false
+        _ => true
 
 # A name and the password that is to open it. Both view the caller's text.
 pub struct Credentials
@@ -122,6 +172,7 @@ pub enum AuthError
     Entropy(Errno)
     Job(Errno)
     Keys(KeyError)
+    SessionsFull                # as many sessions as a successor takes up (MAX_RUN_SESSIONS)
 
 impl AuthError
     # The refusal in words, for a log or the user who asked.
@@ -145,12 +196,14 @@ impl AuthError
             Entropy(e) => format_into(@&out, "no random bytes: {e.message()}")
             Job(e) => format_into(@&out, "cannot start the session: {e.message()}")
             Keys(e) => format_into(@&out, "account keys: {e.message()}")
+            SessionsFull => format_into(@&out, "{MAX_RUN_SESSIONS} sessions are running already")
         out
 
-# A login's job, and whose it is.
+# A login's job, whose it is, and its session process.
 struct Session
     job: JobId
     account: AccountId
+    pid: u32
 
 # The service: the store, the cost new hashes are made at, and what it
 # remembers between requests.
@@ -161,6 +214,7 @@ pub struct Authd<H: Host>
     decoy: PasswordHash         # checked for an unknown name, so it costs the same
     throttle: Throttle
     sessions: Vec<Session>
+    applied: AppliedIds         # the request ids of the changes it has made
 
 # A service over `store` that makes new hashes at `params`.
 pub fn authd_new<H: Host>(host: H, store: AccountStore, params: Argon2Params) -> Authd<H>
@@ -171,6 +225,7 @@ pub fn authd_new<H: Host>(host: H, store: AccountStore, params: Argon2Params) ->
         decoy: PasswordHash.decoy(@params),
         throttle: Throttle.new(),
         sessions: vec_new<Session>(),
+        applied: applied_ids_new(),
     }
 
 impl<H: Host> Authd<H>
@@ -227,16 +282,20 @@ impl<H: Host> Authd<H>
 
     # Start `account`'s session with the keys `password` opens, and record
     # that its job is the account's.
+    # Refused while MAX_RUN_SESSIONS are running: a run state that names
+    # more is one the next authd refuses, and with it every session.
     fn start(self: @&Authd<H>, account: AccountId, password: StrView) -> Result<JobId, AuthError>
+        if self.sessions.len() >= MAX_RUN_SESSIONS
+            return Err(AuthError.SessionsFull)
         let keys: UserKeys = self.open_keys(account, password)?
-        let started: Result<JobId, Errno> = match self.store.by_id(account)
+        let started: Result<Started, Errno> = match self.store.by_id(account)
             Some(a) => self.host.start_session(a, @keys)
             None => return Err(AuthError.Rejected)
-        let job: JobId = match started
-            Ok(j) => j
+        let session: Started = match started
+            Ok(s) => s
             Err(e) => return Err(AuthError.Job(e))
-        self.sessions.push(Session { job: job, account: account })
-        Ok(job)
+        self.sessions.push(Session { job: session.job, account: account, pid: session.pid })
+        Ok(session.job)
 
     # The account whose login created `job`.
     pub fn owner_of(self: @Authd<H>, job: JobId) -> Option<@Account>
@@ -250,6 +309,108 @@ impl<H: Host> Authd<H>
                 self.sessions.remove_at(i)
                 return true
         false
+
+    # What the service knows that its store does not, for its successor.
+    pub fn run_state(self: @Authd<H>) -> RunState
+        var sessions: Vec<RunSession> = vec_new<RunSession>()
+        for i in 0..self.sessions.len()
+            let s: @Session = @self.sessions[i]
+            sessions.push(RunSession { job: s.job.value, account: s.account, pid: s.pid })
+        let records: [NameFailures] = self.throttle.records()
+        var failures: Vec<NameFailures> = vec_new<NameFailures>()
+        for i in 0..records.len
+            failures.push(records[i].clone())
+        RunState {
+            sessions: sessions, failures: failures, wary_until_ms: self.throttle.wary_until(),
+            applied: self.applied.clone(),
+        }
+
+    # Go on from `state`, its predecessor's run_state, in place of what this
+    # service knew. Each session is adopted from the Host; one whose job has
+    # ended, or did not open, or whose account is gone, is not answered for.
+    # Then the sweep, which tries its job again and reports why.
+    pub fn resume(self: @&Authd<H>, state: RunState) -> Resumed
+        var sessions: i64 = 0
+        var dropped: i64 = 0
+        self.sessions.clear()
+        for i in 0..state.sessions.len()
+            let s: @RunSession = @state.sessions[i]
+            let job = JobId { value: s.job }
+            if self.store.by_id(s.account).is_some() and self.host.adopt_session(job, s.pid).is_ok()
+                self.sessions.push(Session { job: job, account: s.account, pid: s.pid })
+                sessions += 1
+            else
+                dropped += 1
+        self.throttle = Throttle.from_records(state.failures, state.wary_until_ms)
+        self.applied = state.applied
+        self.sweep(sessions, dropped)
+
+    # Go on when the predecessor's state was kept but does not read: the
+    # safe side of each part of it. No session is known, so none is
+    # answered for, and the sweep watches every job its predecessor made;
+    # the throttle is wary for a failure window, since any name may have
+    # been one failure from a lockout; and no request id is known applied,
+    # so a re-sent change is tried again and refused on its own terms (a
+    # name taken, an old password that no longer matches).
+    pub fn resume_lost(self: @&Authd<H>) -> Resumed
+        self.sessions.clear()
+        self.throttle = Throttle.wary(self.host.now_ms() + FAILURE_WINDOW_MS)
+        self.applied = applied_ids_new()
+        self.sweep(0, 0)
+
+    # Go on when no state was kept: a boot, or a predecessor that never kept
+    # one. Nothing is known, as after a boot, and then the sweep. A job it
+    # finds under `users` means a predecessor started sessions and its state
+    # is gone, and jobs that do not list, or one that did not open, leave
+    # that open: either way the throttle is wary, as resume_lost's is.
+    pub fn resume_fresh(self: @&Authd<H>) -> Resumed
+        self.sessions.clear()
+        self.throttle = Throttle.new()
+        self.applied = applied_ids_new()
+        let resumed: Resumed = self.sweep(0, 0)
+        let doubt: bool = resumed.unlisted.is_some() or resumed.unopened.is_some() or resumed.strays > 0
+        if doubt
+            self.throttle = Throttle.wary(self.host.now_ms() + FAILURE_WINDOW_MS)
+        resumed
+
+    # Watch each job the Host lists that no session names and the Host can
+    # take up as a child of `users`.
+    fn sweep(self: @&Authd<H>, sessions: i64, dropped: i64) -> Resumed
+        var resumed = Resumed {
+            sessions: sessions, dropped: dropped, strays: 0, unlisted: None, unopened: None,
+        }
+        let listed: Vec<JobId> = match self.host.listed_jobs()
+            Ok(jobs) => jobs
+            Err(e) =>
+                resumed.unlisted = Some(e)
+                return resumed
+        for i in 0..listed.len()
+            let job: JobId = listed[i]
+            if self.has_session(job)
+                continue
+            match self.host.watch_job(job)
+                Ok(_) =>
+                    resumed.strays += 1
+                Err(e) =>
+                    if resumed.unopened.is_none() and might_be_a_session(e)
+                        resumed.unopened = Some(e)
+        resumed
+
+    fn has_session(self: @Authd<H>, job: JobId) -> bool
+        for i in 0..self.sessions.len()
+            if self.sessions[i].job.eq(job)
+                return true
+        false
+
+    # Whether the change request `id` asked for has been made; never for 0,
+    # which is no id. A client re-sends a request whose answer it lost
+    # (ritzlib.service_conn): it is answered, not made twice.
+    pub fn was_applied(self: @Authd<H>, id: u64) -> bool
+        self.applied.has(id)
+
+    # Remember that the change request `id` asked for has been made.
+    pub fn record_applied(self: @&Authd<H>, id: u64)
+        self.applied.record(id)
 
     # Add an account with fresh keys and save the store. Its id is new: no
     # account has had it, even one that was removed. The first account

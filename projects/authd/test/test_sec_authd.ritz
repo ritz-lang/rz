@@ -4,20 +4,24 @@
 
 import ritzlib.fs.temp { TempDir }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.span { span_from_vec }
 
-import lib.account { Bundle, Grant }
+import lib.account { AccountId, Bundle, Grant }
 import lib.store { AccountStore, Saved }
 
 import lib.authd { Authd, AuthError, Credentials, JobId, NewAccount, REJECT_DELAY_MS }
+import lib.run_state { MAX_RUN_SESSIONS, RunSession, RunState, decode_run_state }
 import lib.serve { serve }
 import lib.throttle { MAX_FAILURES }
 import lib.wire { MAX_TEXT, Refusal, Request, decode_reply }
 
-import support.fake_host { FakeHost, as_admin, fake_authd, plain_account, staffed_authd }
+import support.fake_host { FakeHost, as_admin, fake_authd, plain_account, reopened_authd }
+import support.fake_host { staffed_authd }
+import support.run_bytes { encoded }
 
 # An account line a forged phrase would add: an administrator, below
 # aaron's, with a hash and keys of its own choosing.
@@ -84,7 +88,7 @@ fn served_refusal(authd: @&Authd<FakeHost>, request: Request) -> Refusal
         Err(_) =>
             assert false, "the request encodes"
             vec_new<u8>()
-    let reply: Vec<u8> = serve(authd, @bytes)
+    let reply: Vec<u8> = serve(authd, @bytes, None)
     match decode_reply(@reply)
         Ok(r) =>
             match r
@@ -106,12 +110,12 @@ fn test_serve_survives_a_recovery_code_of_any_shape() -> i32
     var long = string_new()
     for _ in 0..MAX_TEXT
         long.push_str("Z")
-    let longest = served_refusal(@&authd, Request.Recover("aaron", long.as_view(), "new"))
+    let longest = served_refusal(@&authd, Request.Recover("aaron", long.as_view(), "new", 0))
     assert longest == Refusal.BadRecoveryCode, "too many symbols"
-    let junk = served_refusal(@&authd, Request.Recover("aaron", "I-L-O-U ! ?", "new"))
+    let junk = served_refusal(@&authd, Request.Recover("aaron", "I-L-O-U ! ?", "new", 0))
     assert junk == Refusal.BadRecoveryCode, "bytes outside the alphabet"
     var frame: [5]u8 = [1, 7, 0, 9, 'a']
-    let truncated: Vec<u8> = serve(@&authd, @frame)
+    let truncated: Vec<u8> = serve(@&authd, @frame, None)
     match decode_reply(@truncated)
         Ok(r) =>
             match r
@@ -162,7 +166,7 @@ fn test_serve_refuses_to_answer_with_the_phrase() -> i32
     authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
     let choose = Request.SeatLogin("aaron", "hunter2", Some("purple elephant"))
     let first: Vec<u8> = choose.encode().unwrap()
-    let logged: Vec<u8> = serve(@&authd, span_from_vec(@first))
+    let logged: Vec<u8> = serve(@&authd, span_from_vec(@first), None)
     assert not logged.as_view().contains("elephant"), "not in the login's reply"
     let job: JobId = authd.login("aaron", "hunter2").unwrap()
     let asks: [6]Request = [
@@ -171,11 +175,11 @@ fn test_serve_refuses_to_answer_with_the_phrase() -> i32
         Request.Login("aaron", "hunter2"),
         Request.SeatLogin("aaron", "hunter2", None),
         Request.PublicKey("aaron"),
-        Request.Passwd("aaron", "hunter2", "hunter3"),
+        Request.Passwd("aaron", "hunter2", "hunter3", 0),
     ]
     for ask in asks
         let bytes: Vec<u8> = ask.encode().unwrap()
-        let reply: Vec<u8> = serve(@&authd, span_from_vec(@bytes))
+        let reply: Vec<u8> = serve(@&authd, span_from_vec(@bytes), None)
         assert not reply.as_view().contains("elephant"), "no reply holds the phrase"
     0
 
@@ -193,9 +197,9 @@ fn test_serve_refuses_a_grant_where_there_is_no_administrator() -> i32
     for name in ["mallory", "harland"]
         var wanted: NewAccount = plain_account(name, "m-pw")
         wanted.bundle = Bundle.admin().with(Grant.Hypervisor)
-        let unnamed = served_refusal(@&authd, Request.AddUser(None, wanted))
+        let unnamed = served_refusal(@&authd, Request.AddUser(None, wanted, 0))
         assert unnamed == Refusal.NotPermitted, "with no administrator named"
-        let ordinary = served_refusal(@&authd, Request.AddUser(itself, wanted))
+        let ordinary = served_refusal(@&authd, Request.AddUser(itself, wanted, 0))
         assert ordinary == Refusal.NotPermitted, "with an ordinary account's password"
     let store: AccountStore = AccountStore.open(dir.path()).unwrap()
     assert store.len() == 1, "no account was added"
@@ -204,4 +208,205 @@ fn test_serve_refuses_a_grant_where_there_is_no_administrator() -> i32
             assert a.bundle.eq(first.bundle), "and nothing was granted"
         None =>
             assert false, "harland is still there"
+    0
+
+# What serve answers `request` from a process in `caller`, decoded into the
+# kinds a test tells apart.
+enum Answer
+    Accepted
+    Rejected
+    Applied
+    Changed
+    Added
+    Refused(Refusal)
+    Other
+
+[[test_helper]]
+fn served(authd: @&Authd<FakeHost>, request: Request, caller: Option<JobId>) -> Answer
+    let bytes: Vec<u8> = match request.encode()
+        Ok(b) => b
+        Err(_) =>
+            assert false, "the request encodes"
+            vec_new<u8>()
+    let reply: Vec<u8> = serve(authd, @bytes, caller)
+    match decode_reply(@reply)
+        Ok(r) =>
+            match r
+                Accepted(_) => Answer.Accepted
+                Rejected => Answer.Rejected
+                Applied => Answer.Applied
+                Changed(_) => Answer.Changed
+                Added(_, _, _) => Answer.Added
+                Refused(why) => Answer.Refused(why)
+                _ => Answer.Other
+        Err(_) =>
+            assert false, "serve's reply decodes"
+            Answer.Other
+
+fn is_refused_as(a: Answer, want: Refusal) -> bool
+    match a
+        Refused(why) => why == want
+        _ => false
+
+# A process of another job, or one with no job, asks authd to check a
+# session's password: it learns nothing and costs the session no failure.
+[[test]]
+fn test_check_session_refuses_a_caller_outside_the_session() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    let job: JobId = authd.login("aaron", "hunter2").unwrap()
+    let elsewhere = Some(JobId { value: job.value + 1 })
+    for _ in 0..(MAX_FAILURES + 1)
+        let guess = served(@&authd, Request.CheckSession(job, "guess"), elsewhere)
+        assert is_refused_as(guess, Refusal.NotPermitted), "another job's process"
+    let unstamped = served(@&authd, Request.CheckSession(job, "hunter2"), None)
+    assert is_refused_as(unstamped, Refusal.NotPermitted), "a process no job stamps"
+    assert authd.host().slept_ms == 0, "no password was tried"
+    match served(@&authd, Request.CheckSession(job, "hunter2"), Some(job))
+        Accepted => pass
+        _ => assert false, "the session's own process, never throttled by the refusals"
+    0
+
+[[test]]
+fn test_check_session_answers_the_sessions_own_process() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    let job: JobId = authd.login("aaron", "hunter2").unwrap()
+    match served(@&authd, Request.CheckSession(job, "nope"), Some(job))
+        Rejected => pass
+        _ => assert false, "a wrong password is Rejected"
+    match served(@&authd, Request.CheckSession(job, "hunter2"), Some(job))
+        Accepted => pass
+        _ => assert false, "the owner's password is Accepted"
+    0
+
+# A client re-sends a passwd whose answer it lost: it is answered, and the
+# password is not changed again (a second change, from the old password,
+# would be Rejected).
+[[test]]
+fn test_serve_answers_a_resent_change_without_making_it_twice() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    let change = Request.Passwd("aaron", "hunter2", "hunter3", 41)
+    match served(@&authd, change, None)
+        Changed => pass
+        _ => assert false, "the first is made"
+    match served(@&authd, Request.Passwd("aaron", "hunter2", "hunter3", 41), None)
+        Applied => pass
+        _ => assert false, "the re-send is Applied"
+    match authd.verify("aaron", "hunter3")
+        Accepted(_) => pass
+        _ => assert false, "the new password stands"
+    0
+
+[[test]]
+fn test_serve_answers_a_resent_add_user_without_adding_twice() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    match served(@&authd, Request.AddUser(as_admin(), plain_account("jimmy", "j-pw"), 8), None)
+        Added => pass
+        _ => assert false, "jimmy is added"
+    match served(@&authd, Request.AddUser(as_admin(), plain_account("jimmy", "j-pw"), 8), None)
+        Applied => pass
+        _ => assert false, "the re-send is Applied, not NameTaken"
+    0
+
+# A refused change is not applied, so the same id sent again is tried again.
+[[test]]
+fn test_serve_records_no_id_for_a_refused_change() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    match served(@&authd, Request.Passwd("aaron", "wrong", "x", 12), None)
+        Rejected => pass
+        _ => assert false, "a wrong old password"
+    match served(@&authd, Request.Passwd("aaron", "hunter2", "x", 12), None)
+        Changed => pass
+        _ => assert false, "tried again, and made"
+    0
+
+# Id 0 is no id: every change without one is made, never Applied.
+[[test]]
+fn test_serve_makes_every_change_without_an_id() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "a")).unwrap()
+    match served(@&authd, Request.Passwd("aaron", "a", "b", 0), None)
+        Changed => pass
+        _ => assert false, "the first"
+    match served(@&authd, Request.Passwd("aaron", "b", "c", 0), None)
+        Changed => pass
+        _ => assert false, "the second, also id 0"
+    0
+
+# mallory's own passwd, sent with id 77, makes aaron's passwd that also
+# carries 77 answer Applied: aaron's change is never made, and his client
+# is told it was.
+[[test]]
+fn test_serve_refuses_to_answer_one_callers_change_with_anothers_id() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    authd.add_user(as_admin(), plain_account("mallory", "m-pw")).unwrap()
+    let mallorys = Some(JobId { value: 50 })
+    match served(@&authd, Request.Passwd("mallory", "m-pw", "m-pw2", 77), mallorys)
+        Changed => pass
+        _ => assert false, "mallory's own change is made"
+    let aarons = Some(JobId { value: 51 })
+    match served(@&authd, Request.Passwd("aaron", "hunter2", "hunter3", 77), aarons)
+        Applied => assert false, "aaron's change is not the one applied under 77"
+        _ => pass
+    match authd.verify("aaron", "hunter3")
+        Accepted(_) => pass
+        _ => assert false, "aaron's new password stands"
+    0
+
+# An account holder already has MAX_RUN_SESSIONS sessions and logs in once
+# more: the run state then holds a count its successor refuses, so at the
+# next swap every session is lost. The login is refused, or handed on.
+[[test]]
+fn test_login_refuses_a_session_its_successor_cannot_take_up() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    authd.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    let aaron: AccountId = authd.store().find("aaron").unwrap().id
+    var state: RunState = authd.run_state()
+    for i in 0..MAX_RUN_SESSIONS
+        state.sessions.push(RunSession { job: (1000 + i) as u64, account: aaron, pid: 50 })
+    let _ = authd.resume(state)
+    match authd.login("aaron", "hunter2")
+        Ok(_) =>
+            let bytes: Vec<u8> = encoded(authd.run_state())
+            match decode_run_state(span_from_vec(@bytes))
+                Ok(s) => assert s.sessions.len() == MAX_RUN_SESSIONS + 1, "every session is handed on"
+                Err(_) => assert false, "the successor reads the state this login leaves"
+        Err(_) => pass
+    0
+
+# A guesser spends MAX_FAILURES - 1 failures on aaron, the service is
+# swapped, and the guesser tries again: the successor counts on from the
+# predecessor's failures, so the next one locks aaron out.
+[[test]]
+fn test_resume_refuses_to_reset_a_names_failures() -> i32
+    let dir = TempDir.new().unwrap()
+    var before = staffed_authd(dir.path())
+    before.add_user(as_admin(), plain_account("aaron", "hunter2")).unwrap()
+    for _ in 0..(MAX_FAILURES - 1)
+        let _ = before.verify("aaron", "guess")
+    let now: i64 = before.host().clock_ms
+    let bytes: Vec<u8> = encoded(before.run_state())
+    var after = reopened_authd(dir.path())
+    let host: @&FakeHost = after.host()
+    host.clock_ms = now
+    match decode_run_state(span_from_vec(@bytes))
+        Ok(s) =>
+            let _ = after.resume(s)
+        Err(_) => assert false, "the state reads back"
+    let _ = after.verify("aaron", "guess")
+    match after.verify("aaron", "hunter2")
+        Throttled => pass
+        _ => assert false, "the swap reset aaron's count of failures"
     0

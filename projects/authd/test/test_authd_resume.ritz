@@ -1,0 +1,310 @@
+# test/test_authd_resume.ritz - a successor that resumes from its
+# predecessor's run state answers for the sessions, the throttle and the
+# applied request ids as the predecessor would have; and, kept or lost, it
+# watches every job under `users` that it has no record of, so a logout
+# still ends it.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.span { span_from_vec }
+
+import lib.authd { Authd, JobId, Resumed, Verdict }
+import lib.run_state { RunState, decode_run_state }
+import lib.throttle { MAX_FAILURES }
+
+import support.fake_host { FakeHost, as_admin, plain_account, reopened_authd, staffed_authd }
+import support.run_bytes { encoded }
+
+# The state `authd` hands on, through its bytes, as /run/authd keeps it.
+[[test_helper]]
+fn handed_on(authd: @Authd<FakeHost>) -> RunState
+    let bytes = encoded(authd.run_state())
+    match decode_run_state(span_from_vec(@bytes))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the state reads back"
+            authd.run_state()
+
+[[test_helper]]
+fn with_aaron_logged_in(dir: @TempDir) -> Authd<FakeHost>
+    var authd = staffed_authd(dir.path())
+    assert authd.add_user(as_admin(), plain_account("aaron", "hunter2")).is_ok(), "added"
+    assert authd.login("aaron", "hunter2").is_ok(), "logged in"
+    authd
+
+# The job of aaron's session: the first a FakeHost starts.
+fn aarons_job() -> JobId
+    JobId { value: 7 }
+
+# The pid of aaron's session process: the first a FakeHost starts.
+const AARONS_PID: u32 = 100
+
+fn accepted(v: Verdict) -> bool
+    match v
+        Accepted(_) => true
+        Rejected => false
+        Throttled => false
+
+fn throttled(v: Verdict) -> bool
+    match v
+        Accepted(_) => false
+        Rejected => false
+        Throttled => true
+
+[[test]]
+fn test_resume_answers_for_a_session_its_predecessor_started() -> i32
+    let dir = TempDir.new().unwrap()
+    let before = with_aaron_logged_in(@dir)
+    var after = reopened_authd(dir.path())
+    assert after.resume(handed_on(@before)).dropped == 0, "nothing dropped"
+    match after.owner_of(aarons_job())
+        Some(a) => assert a.name.eq("aaron"), "the owner"
+        None => assert false, "the successor knows the session"
+    assert accepted(after.check_session(aarons_job(), "hunter2")), "the session unlocks"
+    assert after.unlock(aarons_job(), "hunter2").is_ok(), "and opens its keys"
+    0
+
+[[test]]
+fn test_resume_takes_up_a_session_with_the_process_its_predecessor_started() -> i32
+    let dir = TempDir.new().unwrap()
+    let before = with_aaron_logged_in(@dir)
+    let state: RunState = handed_on(@before)
+    assert state.sessions[0].pid == AARONS_PID, "the state names the session's process"
+    var after = reopened_authd(dir.path())
+    let _ = after.resume(state)
+    match after.host().adopted_pid(aarons_job().value)
+        Some(pid) => assert pid == AARONS_PID, "watched by that process"
+        None => assert false, "taken up as a recorded session"
+    0
+
+[[test]]
+fn test_resume_drops_a_session_whose_job_ended_meanwhile() -> i32
+    let dir = TempDir.new().unwrap()
+    let before = with_aaron_logged_in(@dir)
+    var after = reopened_authd(dir.path())
+    let host: @&FakeHost = after.host()
+    host.ended_job = Some(aarons_job().value)
+    assert after.resume(handed_on(@before)).dropped == 1, "one dropped"
+    assert after.owner_of(aarons_job()).is_none(), "nobody owns it"
+    assert not accepted(after.check_session(aarons_job(), "hunter2")), "it unlocks nothing"
+    0
+
+[[test]]
+fn test_resume_drops_a_session_of_an_account_its_store_lacks() -> i32
+    let dir = TempDir.new().unwrap()
+    let other = TempDir.new().unwrap()
+    let before = with_aaron_logged_in(@dir)
+    var after = staffed_authd(other.path())
+    assert after.resume(handed_on(@before)).dropped == 1, "one dropped"
+    assert after.owner_of(aarons_job()).is_none(), "no account owns it"
+    0
+
+[[test]]
+fn test_resume_keeps_a_lockout_running() -> i32
+    let dir = TempDir.new().unwrap()
+    var before = with_aaron_logged_in(@dir)
+    for _ in 0..MAX_FAILURES
+        let _ = before.verify("aaron", "guess")
+    let now: i64 = before.host().clock_ms
+    var after = reopened_authd(dir.path())
+    let host: @&FakeHost = after.host()
+    host.clock_ms = now
+    let _ = after.resume(handed_on(@before))
+    assert throttled(after.verify("aaron", "hunter2")), "the swap lifts no lockout"
+    0
+
+[[test]]
+fn test_resume_replaces_what_the_successor_knew() -> i32
+    let dir = TempDir.new().unwrap()
+    let before = staffed_authd(dir.path())
+    var after = with_aaron_logged_in(@dir)
+    after.record_applied(3)
+    let _ = after.resume(handed_on(@before))
+    assert after.owner_of(aarons_job()).is_none(), "its own session is not its predecessor's"
+    assert not after.was_applied(3), "nor its own ids"
+    0
+
+[[test]]
+fn test_resume_carries_the_applied_request_ids() -> i32
+    let dir = TempDir.new().unwrap()
+    var before = staffed_authd(dir.path())
+    assert not before.was_applied(41), "not yet"
+    before.record_applied(41)
+    assert before.was_applied(41), "applied"
+    assert not before.was_applied(0), "0 is no id"
+    var after = reopened_authd(dir.path())
+    let _ = after.resume(handed_on(@before))
+    assert after.was_applied(41), "the successor knows it"
+    0
+
+[[test]]
+fn test_resume_lost_answers_for_no_session() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron_logged_in(@dir)
+    authd.record_applied(41)
+    let _ = authd.resume_lost()
+    assert authd.owner_of(aarons_job()).is_none(), "no session is known"
+    assert not accepted(authd.check_session(aarons_job(), "hunter2")), "so none unlocks"
+    assert not authd.was_applied(41), "no id is known applied"
+    0
+
+[[test]]
+fn test_resume_lost_locks_a_name_at_its_first_failure() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron_logged_in(@dir)
+    let _ = authd.resume_lost()
+    assert accepted(authd.verify("aaron", "hunter2")), "the right password still works"
+    let _ = authd.verify("aaron", "guess")
+    assert throttled(authd.verify("aaron", "hunter2")), "one failure locks it out"
+    0
+
+[[test]]
+fn test_resume_lost_wariness_is_handed_on() -> i32
+    let dir = TempDir.new().unwrap()
+    var before = staffed_authd(dir.path())
+    let _ = before.resume_lost()
+    var after = reopened_authd(dir.path())
+    let _ = after.resume(handed_on(@before))
+    assert after.add_user(as_admin(), plain_account("aaron", "hunter2")).is_ok(), "added"
+    let _ = after.verify("aaron", "guess")
+    assert throttled(after.verify("aaron", "hunter2")), "the successor is wary too"
+    0
+
+# Have `host` list `ids` as /sys/job would.
+fn list_jobs(host: @&FakeHost, ids: [u64])
+    for id in ids
+        host.listed.push(id)
+
+[[test]]
+fn test_resume_lost_watches_each_child_of_users() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let host: @&FakeHost = authd.host()
+    list_jobs(host, [7, 12])
+    let resumed: Resumed = authd.resume_lost()
+    assert resumed.strays == 2, "both are watched"
+    assert resumed.sessions == 0, "and neither answered for"
+    assert authd.host().times_adopted(7) == 1, "job 7"
+    assert authd.host().times_adopted(12) == 1, "job 12"
+    0
+
+[[test]]
+fn test_resume_lost_skips_a_job_that_is_not_a_child_of_users() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let host: @&FakeHost = authd.host()
+    list_jobs(host, [1, 2, 7])
+    host.strangers.push(1)
+    host.strangers.push(2)
+    assert authd.resume_lost().strays == 1, "only the child"
+    assert authd.host().times_adopted(1) == 0, "not the root job"
+    assert authd.host().times_adopted(2) == 0, "not another parent's"
+    0
+
+[[test]]
+fn test_resume_lost_answers_for_no_stray() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron_logged_in(@dir)
+    let host: @&FakeHost = authd.host()
+    list_jobs(host, [7])
+    let _ = authd.resume_lost()
+    assert authd.owner_of(aarons_job()).is_none(), "a stray has no owner"
+    assert not accepted(authd.check_session(aarons_job(), "hunter2")), "it unlocks nothing"
+    assert authd.host().times_adopted(7) == 1, "and is still watched"
+    0
+
+[[test]]
+fn test_resume_lost_says_when_it_could_not_list_the_jobs() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let host: @&FakeHost = authd.host()
+    list_jobs(host, [7])
+    host.refuse_listing = true
+    let resumed: Resumed = authd.resume_lost()
+    assert resumed.strays == 0, "none swept"
+    match resumed.unlisted
+        Some(e) => assert e.code() == Errno.Perm.code(), "the listing's errno"
+        None => assert false, "the failure is reported"
+    0
+
+[[test]]
+fn test_resume_watches_a_job_its_predecessor_did_not_record() -> i32
+    let dir = TempDir.new().unwrap()
+    let before = with_aaron_logged_in(@dir)
+    var after = reopened_authd(dir.path())
+    let host: @&FakeHost = after.host()
+    list_jobs(host, [7, 9])
+    let resumed: Resumed = after.resume(handed_on(@before))
+    assert resumed.sessions == 1, "aaron's session"
+    assert resumed.strays == 1, "and job 9"
+    assert after.host().times_adopted(7) == 1, "the session is taken up once"
+    assert after.host().times_adopted(9) == 1, "the stray is watched"
+    assert after.host().adopted_pid(9).is_none(), "with no process to watch for"
+    assert after.owner_of(JobId { value: 9 }).is_none(), "and owned by nobody"
+    0
+
+[[test]]
+fn test_resume_watches_the_session_of_an_account_its_store_lacks() -> i32
+    let dir = TempDir.new().unwrap()
+    let other = TempDir.new().unwrap()
+    let before = with_aaron_logged_in(@dir)
+    var after = staffed_authd(other.path())
+    let host: @&FakeHost = after.host()
+    list_jobs(host, [7])
+    let resumed: Resumed = after.resume(handed_on(@before))
+    assert resumed.dropped == 1, "not answered for"
+    assert resumed.strays == 1, "but watched until it is empty"
+    0
+
+[[test]]
+fn test_resume_fresh_with_nothing_under_users_is_not_wary() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron_logged_in(@dir)
+    let resumed: Resumed = authd.resume_fresh()
+    assert resumed.strays == 0, "a boot finds no job"
+    assert authd.owner_of(aarons_job()).is_none(), "and knows no session"
+    let _ = authd.verify("aaron", "guess")
+    assert accepted(authd.verify("aaron", "hunter2")), "one failure locks nothing"
+    0
+
+[[test]]
+fn test_resume_fresh_with_a_job_under_users_is_wary() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron_logged_in(@dir)
+    let host: @&FakeHost = authd.host()
+    list_jobs(host, [7])
+    assert authd.resume_fresh().strays == 1, "the session is watched"
+    assert not accepted(authd.check_session(aarons_job(), "hunter2")), "and unlocks nothing"
+    let _ = authd.verify("aaron", "guess")
+    assert throttled(authd.verify("aaron", "hunter2")), "its state was lost: one failure locks"
+    0
+
+# A job under `users` that JobOpen fails on, for want of memory, is most
+# likely a session no one now watches: the resume says so, and is wary.
+[[test]]
+fn test_resume_fresh_reports_a_job_it_could_not_open_and_is_wary() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron_logged_in(@dir)
+    let host: @&FakeHost = authd.host()
+    list_jobs(host, [7, 9])
+    host.strangers.push(9)
+    host.unopenable.push(7)
+    let resumed: Resumed = authd.resume_fresh()
+    assert resumed.strays == 0, "nothing was opened"
+    match resumed.unopened
+        Some(e) => assert e.code() == Errno.NoMem.code(), "the reason is kept"
+        None => assert false, "the job it could not open is reported"
+    let _ = authd.verify("aaron", "guess")
+    assert throttled(authd.verify("aaron", "hunter2")), "one failure locks"
+    0
+
+[[test]]
+fn test_resume_fresh_when_the_jobs_do_not_list_is_wary() -> i32
+    let dir = TempDir.new().unwrap()
+    var authd = with_aaron_logged_in(@dir)
+    let host: @&FakeHost = authd.host()
+    host.refuse_listing = true
+    assert authd.resume_fresh().unlisted.is_some(), "the listing failed"
+    let _ = authd.verify("aaron", "guess")
+    assert throttled(authd.verify("aaron", "hunter2")), "a doubt locks at the first failure"
+    0

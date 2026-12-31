@@ -1,0 +1,252 @@
+# test/test_run_state.ritz - authd's run state: what it encodes, that it
+# reads back whole, and every way kept bytes are refused.
+
+import ritzlib.endian { endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.service_conn { APPLIED_MAX, applied_ids_new }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+
+import lib.account { AccountId }
+import lib.run_state { MAX_FAILED_NAME, MAX_RUN_SESSIONS, RUN_STATE_VERSION, RunSession }
+import lib.run_state { RunState, RunStateError, decode_run_state }
+import lib.throttle { MAX_TRACKED_NAMES, NameFailures }
+
+import support.run_bytes { encoded }
+
+# Where the first session's count starts: after the magic and the version.
+const SESSIONS_AT: i64 = 5
+
+fn empty_state() -> RunState
+    RunState {
+        sessions: vec_new<RunSession>(),
+        failures: vec_new<NameFailures>(),
+        wary_until_ms: 0,
+        applied: applied_ids_new(),
+    }
+
+# Two sessions, one name locked out and one counting, a wary throttle and
+# two applied ids.
+fn full_state() -> RunState
+    var state = empty_state()
+    state.sessions.push(RunSession { job: 41, account: AccountId { value: 1000 }, pid: 52 })
+    let far = RunSession {
+        job: 0xFFFF_FFFF_0000_0001, account: AccountId { value: 1001 }, pid: 0xFFFF_FFF0,
+    }
+    state.sessions.push(far)
+    state.failures.push(NameFailures {
+        name: string_from("mallory"), count: 0, last_ms: 5000, locked_until_ms: 65000,
+    })
+    state.failures.push(NameFailures {
+        name: string_from("alice"), count: 3, last_ms: 7000, locked_until_ms: 0,
+    })
+    state.wary_until_ms = 905000
+    state.applied.record(9)
+    state.applied.record(0x1234_5678_9ABC)
+    state
+
+# What `bytes` decode to. Fails the calling test when they don't.
+[[test_helper]]
+fn decoded(bytes: @Vec<u8>) -> RunState
+    match decode_run_state(span_from_vec(bytes))
+        Ok(s) => s
+        Err(_) =>
+            assert false, "the state decodes"
+            empty_state()
+
+# Why `bytes` are refused, in RunStateError's words.
+[[test_helper]]
+fn refusal(bytes: @Vec<u8>) -> String
+    match decode_run_state(span_from_vec(bytes))
+        Ok(_) =>
+            assert false, "expected a refusal"
+            string_from("")
+        Err(e) => e.describe()
+
+[[test]]
+fn test_run_state_reads_back_every_session_failure_and_id() -> i32
+    let bytes: Vec<u8> = encoded(full_state())
+    let back: RunState = decoded(@bytes)
+    assert back.sessions.len() == 2, "both sessions"
+    assert back.sessions[0].job == 41, "the first job"
+    assert back.sessions[0].account.value == 1000, "the first account"
+    assert back.sessions[0].pid == 52, "the first session's process"
+    assert back.sessions[1].job == 0xFFFF_FFFF_0000_0001, "a job id past 32 bits"
+    assert back.sessions[1].account.value == 1001, "the second account"
+    assert back.sessions[1].pid == 0xFFFF_FFF0, "a pid past 31 bits"
+    assert back.failures.len() == 2, "both names"
+    assert back.failures[0].name.eq("mallory"), "the locked name"
+    assert back.failures[0].locked_until_ms == 65000, "its lockout runs on"
+    assert back.failures[1].name.eq("alice"), "the counting name"
+    assert back.failures[1].count == 3, "its failures in a row"
+    assert back.failures[1].last_ms == 7000, "its last failure"
+    assert back.wary_until_ms == 905000, "the throttle stays wary"
+    assert back.applied.len() == 2, "both ids"
+    assert back.applied.has(9), "the first id"
+    assert back.applied.has(0x1234_5678_9ABC), "the second id"
+    0
+
+[[test]]
+fn test_run_state_of_a_fresh_authd_reads_back_empty() -> i32
+    let bytes: Vec<u8> = encoded(empty_state())
+    assert bytes.len() == SESSIONS_AT + 4 + 4 + 8 + 4, "header, zero counts, no wariness, no ids"
+    let back: RunState = decoded(@bytes)
+    assert back.sessions.len() == 0, "no sessions"
+    assert back.failures.len() == 0, "no failures"
+    assert back.wary_until_ms == 0, "not wary"
+    assert back.applied.len() == 0, "no ids"
+    0
+
+[[test]]
+fn test_run_state_starts_with_its_magic_and_version() -> i32
+    let bytes: Vec<u8> = encoded(empty_state())
+    assert bytes[0] == 'A' and bytes[1] == 'U' and bytes[2] == 'R' and bytes[3] == 'S', "magic"
+    assert bytes[4] == RUN_STATE_VERSION, "version"
+    0
+
+[[test]]
+fn test_run_state_leaves_out_a_name_no_request_carries() -> i32
+    var state = empty_state()
+    var long: String = string_from("")
+    for _ in 0..(MAX_FAILED_NAME + 1)
+        long.push_str("x")
+    state.failures.push(NameFailures { name: long, count: 1, last_ms: 1, locked_until_ms: 0 })
+    state.failures.push(NameFailures {
+        name: string_from("bob"), count: 1, last_ms: 2, locked_until_ms: 0,
+    })
+    let bytes: Vec<u8> = encoded(state)
+    let back: RunState = decoded(@bytes)
+    assert back.failures.len() == 1, "only the name that fits"
+    assert back.failures[0].name.eq("bob"), "bob"
+    0
+
+[[test]]
+fn test_run_state_keeps_a_name_of_the_longest_length() -> i32
+    var state = empty_state()
+    var longest: String = string_from("")
+    for _ in 0..MAX_FAILED_NAME
+        longest.push_str("y")
+    state.failures.push(NameFailures { name: longest, count: 1, last_ms: 1, locked_until_ms: 0 })
+    let bytes: Vec<u8> = encoded(state)
+    let back: RunState = decoded(@bytes)
+    assert back.failures.len() == 1, "the name at the cap is kept"
+    assert back.failures[0].name.len() == MAX_FAILED_NAME, "whole"
+    0
+
+[[test]]
+fn test_run_state_refuses_bytes_that_are_not_one() -> i32
+    var bytes: Vec<u8> = encoded(empty_state())
+    bytes.set(0, 'X')
+    assert refusal(@bytes).eq("not authd's run state"), "magic"
+    0
+
+[[test]]
+fn test_run_state_refuses_a_version_it_does_not_read() -> i32
+    var bytes: Vec<u8> = encoded(empty_state())
+    bytes.set(4, RUN_STATE_VERSION + 1)
+    assert refusal(@bytes).eq("version 2, not 1"), "version"
+    0
+
+[[test]]
+fn test_run_state_refuses_every_cut_short_of_its_last_count() -> i32
+    let whole: Vec<u8> = encoded(full_state())
+    for n in 0..whole.len()
+        var cut: Vec<u8> = whole.slice(0, n)
+        match decode_run_state(span_from_vec(@cut))
+            Ok(_) => assert false, "a cut state is refused"
+            Err(_) => pass
+    0
+
+[[test]]
+fn test_run_state_refuses_sessions_past_the_cap() -> i32
+    var bytes: Vec<u8> = encoded(empty_state())
+    let at: [u8] = span_from_vec(@bytes)
+    endian_write_u32_le(at, SESSIONS_AT, (MAX_RUN_SESSIONS + 1) as u32)
+    assert refusal(@bytes).eq("a count of 1025 is past its cap"), "sessions cap"
+    0
+
+[[test]]
+fn test_run_state_refuses_failures_past_the_cap() -> i32
+    var bytes: Vec<u8> = encoded(empty_state())
+    let at: [u8] = span_from_vec(@bytes)
+    endian_write_u32_le(at, SESSIONS_AT + 4, (MAX_TRACKED_NAMES + 1) as u32)
+    assert refusal(@bytes).eq("a count of 257 is past its cap"), "failures cap"
+    0
+
+# A state whose one failure is `name_len` bytes of 'n' with the given
+# times, and whose throttle is wary until `wary`.
+fn one_failure_bytes(name_len: i64, last: u64, locked: u64, wary: u64) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    out.push_view("AURS")
+    out.push(RUN_STATE_VERSION)
+    var four: [4]u8 = [0; 4]
+    out.push_span(@four)                    # no sessions
+    endian_write_u32_le(@four, 0, 1)
+    out.push_span(@four)                    # one failure
+    var two: [2]u8 = [0; 2]
+    endian_write_u16_le(@two, 0, name_len as u16)
+    out.push_span(@two)
+    for _ in 0..name_len
+        out.push('n')
+    endian_write_u32_le(@four, 0, 1)
+    out.push_span(@four)                    # its count
+    var eight: [8]u8 = [0; 8]
+    endian_write_u64_le(@eight, 0, last)
+    out.push_span(@eight)
+    endian_write_u64_le(@eight, 0, locked)
+    out.push_span(@eight)
+    endian_write_u64_le(@eight, 0, wary)
+    out.push_span(@eight)
+    endian_write_u32_le(@four, 0, 0)
+    out.push_span(@four)                    # no applied ids
+    out
+
+[[test]]
+fn test_run_state_reads_a_failure_built_by_hand() -> i32
+    let bytes: Vec<u8> = one_failure_bytes(3, 10, 20, 30)
+    let back: RunState = decoded(@bytes)
+    assert back.failures.len() == 1, "the failure"
+    assert back.failures[0].name.eq("nnn"), "its name"
+    assert back.failures[0].last_ms == 10, "its last failure"
+    assert back.failures[0].locked_until_ms == 20, "its lockout"
+    assert back.wary_until_ms == 30, "the wariness"
+    0
+
+[[test]]
+fn test_run_state_refuses_a_name_past_the_cap() -> i32
+    let bytes: Vec<u8> = one_failure_bytes(MAX_FAILED_NAME + 1, 1, 0, 0)
+    assert refusal(@bytes).eq("a name of 257 bytes is too long"), "name cap"
+    0
+
+[[test]]
+fn test_run_state_refuses_a_time_past_the_clock() -> i32
+    let past: u64 = 0x8000_0000_0000_0000
+    let late_failure: Vec<u8> = one_failure_bytes(1, past, 0, 0)
+    assert refusal(@late_failure).eq("a time is past the clock's range"), "last"
+    let late_lockout: Vec<u8> = one_failure_bytes(1, 0, past, 0)
+    assert refusal(@late_lockout).eq("a time is past the clock's range"), "lockout"
+    let late_wary: Vec<u8> = one_failure_bytes(1, 0, 0, past)
+    assert refusal(@late_wary).eq("a time is past the clock's range"), "wariness"
+    let last_ok: Vec<u8> = one_failure_bytes(1, past - 1, 0, 0)
+    assert decoded(@last_ok).failures[0].last_ms == 0x7FFF_FFFF_FFFF_FFFF, "the clock's end"
+    0
+
+[[test]]
+fn test_run_state_refuses_bytes_after_the_applied_ids() -> i32
+    var bytes: Vec<u8> = encoded(full_state())
+    bytes.push(0)
+    assert refusal(@bytes).eq("the applied request ids do not read"), "trailing"
+    0
+
+[[test]]
+fn test_run_state_keeps_the_applied_ids_cap() -> i32
+    var state = empty_state()
+    for i in 0..(APPLIED_MAX + 5)
+        state.applied.record((i + 1) as u64)
+    let bytes: Vec<u8> = encoded(state)
+    let back: RunState = decoded(@bytes)
+    assert back.applied.len() == APPLIED_MAX, "the latest APPLIED_MAX"
+    assert not back.applied.has(1), "the oldest went"
+    assert back.applied.has((APPLIED_MAX + 5) as u64), "the newest stayed"
+    0

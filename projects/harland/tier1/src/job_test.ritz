@@ -22,6 +22,17 @@
 #   28    kill never ends init, though job_test holds KILL on the root job
 #   29    a holder of SERVICE on J starts a marked service in it
 #   30    a holder of J without SERVICE cannot (Perm), nor in a job it makes
+#   31    JobOpen through J takes K: the handle lists D, K's process
+#   32    JobOpen through J refuses a sibling of J, a job under K, a child
+#         of J that has ended, J itself and an id no job has (NoEnt)
+#   33    JobOpen through a handle on J without INSPECT is Perm
+#   34    a handle opened through one of INSPECT alone holds no more: it
+#         can neither make a job in K nor end it (Perm); nor can one
+#         opened through INSPECT and KILL without CREATE end K
+#   35    JobOpen into a full capability table is NoMem
+#   36    revoking the handle a JobOpen went through leaves the handle it
+#         gave, with its rights: that one is the caller's own
+#   37    once J has ended, the root's JobOpen refuses it (NoEnt)
 #
 # Exit 0 only if every step holds; a step number is the failure.
 
@@ -30,6 +41,7 @@ import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.job {
     Job, CAP_TYPE_JOB, ROOT_JOB_ID, JOB_RIGHT_KILL, JOB_RIGHT_INSPECT, JOB_RIGHT_GRANT, job_of,
     JOB_RIGHT_CREATE, JOB_RIGHT_SPAWN, process_ancestry,
@@ -242,6 +254,184 @@ fn check_mark_refused(j: @Job) -> i32
             30
         Err(err) => fail("wait for mark", err, 30)
 
+const NO_SUCH_JOB: u64 = 0x7FFF_FFFF
+# A process's capability table: the kernel's CAP_TABLE_SIZE.
+const CAP_TABLE_ENTRIES: i64 = 128
+# The handle step 36 opens K through: with CREATE, so JobOpen hands back
+# its rights, KILL among them.
+const OPEN_VIA_RIGHTS: u32 = JOB_RIGHT_INSPECT | JOB_RIGHT_CREATE | JOB_RIGHT_KILL
+
+# `got` is the refusal `want`: 0, else `code` after saying what it was.
+fn check_refused(what: StrView, got: Result<Job, Errno>, want: Errno, code: i32) -> i32
+    match got
+        Ok(_) =>
+            eprint("job_test: JobOpen of {what} gave a handle\n")
+            code
+        Err(err) =>
+            if err.code() != want.code()
+                return fail(what, err, code)
+            0
+
+# Steps 31-32: J's handle reopens K, which lists its own process, D, and
+# nothing that is not a live job directly under J: a sibling of J's, a job
+# under K, J itself, an id no job has, and a child that has ended.
+fn check_open(root: @Job, j: @Job, k: @Job, k_id: u64) -> i32
+    let again: Job = match j.open_child(k_id)
+        Ok(job) => job
+        Err(err) => return fail("open K", err, 31)
+    var listed: [8]u64 = [0; 8]
+    match again.pids(@listed)
+        Ok(n) =>
+            if n != 1
+                eprint("job_test: K, reopened, lists {n} processes, not D\n")
+                return 31
+        Err(err) => return fail("list reopened K", err, 31)
+    let _ = again.handle().close()
+    let sibling: Job = match root.create_child()
+        Ok(job) => job
+        Err(err) => return fail("create a sibling of J", err, 32)
+    let under_k: Job = match k.create_child()
+        Ok(job) => job
+        Err(err) => return fail("create a job under K", err, 32)
+    let gone: Job = match j.create_child()
+        Ok(job) => job
+        Err(err) => return fail("create a job to end", err, 32)
+    let ids: Result<[3]u64, Errno> = ids_of(@sibling, @under_k, @gone)
+    match gone.end()
+        Ok(_) => pass
+        Err(err) => return fail("end a child of J", err, 32)
+    let _ = sibling.end()
+    let _ = under_k.end()
+    let three: [3]u64 = match ids
+        Ok(i) => i
+        Err(err) => return fail("the new jobs' ids", err, 32)
+    let j_id: u64 = match j.id()
+        Ok(id) => id
+        Err(err) => return fail("J's id", err, 32)
+    var step: i32 = check_refused("a sibling of J", j.open_child(three[0]), Errno.NoEnt, 32)
+    if step == 0
+        step = check_refused("a job under K", j.open_child(three[1]), Errno.NoEnt, 32)
+    if step == 0
+        step = check_refused("an ended child", j.open_child(three[2]), Errno.NoEnt, 32)
+    if step == 0
+        step = check_refused("J itself", j.open_child(j_id), Errno.NoEnt, 32)
+    if step == 0
+        step = check_refused("no job", j.open_child(NO_SUCH_JOB), Errno.NoEnt, 32)
+    step
+
+# The ids of `a`, `b` and `c`.
+fn ids_of(a: @Job, b: @Job, c: @Job) -> Result<[3]u64, Errno>
+    Ok([a.id()?, b.id()?, c.id()?])
+
+# Steps 33-34: INSPECT is the right JobOpen needs, and the handle it gives
+# holds no right the one it went through lacks.
+fn check_open_rights(j: @Job, k_id: u64) -> i32
+    let blind: Job = match j.narrow(JOB_RIGHT_CREATE | JOB_RIGHT_KILL)
+        Ok(job) => job
+        Err(err) => return fail("narrow J to no INSPECT", err, 33)
+    var step: i32 = check_refused("K without INSPECT", blind.open_child(k_id), Errno.Perm, 33)
+    let _ = blind.handle().close()
+    if step != 0
+        return step
+    let looking: Job = match j.narrow(JOB_RIGHT_INSPECT)
+        Ok(job) => job
+        Err(err) => return fail("narrow J to INSPECT", err, 34)
+    let opened: Job = match looking.open_child(k_id)
+        Ok(job) => job
+        Err(err) => return fail("open K with INSPECT alone", err, 34)
+    step = check_refused("a job made through INSPECT alone", opened.create_child(), Errno.Perm, 34)
+    if step == 0
+        match opened.end()
+            Ok(_) =>
+                eprint("job_test: a handle of INSPECT alone ended K\n")
+                step = 34
+            Err(err) =>
+                if err.code() != Errno.Perm.code()
+                    step = fail("end K with INSPECT alone", err, 34)
+    let _ = opened.handle().close()
+    let _ = looking.handle().close()
+    if step != 0
+        return step
+    check_open_without_create(j, k_id)
+
+# Step 34, continued: a holder lent KILL without CREATE takes no KILL to
+# the children it opens. Only a handle that could have made K takes it up
+# with its rights.
+fn check_open_without_create(j: @Job, k_id: u64) -> i32
+    let lent: Job = match j.narrow(JOB_RIGHT_INSPECT | JOB_RIGHT_KILL)
+        Ok(job) => job
+        Err(err) => return fail("narrow J to INSPECT and KILL", err, 34)
+    let opened: Job = match lent.open_child(k_id)
+        Ok(job) => job
+        Err(err) => return fail("open K without CREATE", err, 34)
+    var step: i32 = 0
+    match opened.end()
+        Ok(_) =>
+            eprint("job_test: a handle opened without CREATE ended K\n")
+            step = 34
+        Err(err) =>
+            if err.code() != Errno.Perm.code()
+                step = fail("end K through a handle opened without CREATE", err, 34)
+    let _ = opened.handle().close()
+    let _ = lent.handle().close()
+    step
+
+# Step 35: JobOpen into a full table is NoMem. Every handle it gave is
+# closed again.
+fn check_open_full(j: @Job, k_id: u64) -> i32
+    var opened: Vec<Job> = vec_new<Job>()
+    var refusal: Option<Errno> = None
+    for _ in 0..CAP_TABLE_ENTRIES
+        match j.open_child(k_id)
+            Ok(job) => opened.push(job)
+            Err(err) =>
+                refusal = Some(err)
+                break
+    for i in 0..opened.len()
+        let _ = opened[i].handle().close()
+    match refusal
+        Some(err) =>
+            if err.code() != Errno.NoMem.code()
+                return fail("open K into a full table", err, 35)
+            0
+        None =>
+            eprint("job_test: {CAP_TABLE_ENTRIES} JobOpens never filled the table\n")
+            35
+
+# Step 36: a handle JobOpen gave is the caller's own, as one from
+# create_child is: revoking the handle it was opened through leaves it,
+# with its rights. It goes with its holder, never with its parent handle.
+fn check_open_outlives(j: @Job, k_id: u64) -> i32
+    let via: Job = match j.narrow(OPEN_VIA_RIGHTS)
+        Ok(job) => job
+        Err(err) => return fail("narrow J to open through", err, 36)
+    let opened: Job = match via.open_child(k_id)
+        Ok(job) => job
+        Err(err) => return fail("open K through the narrowed J", err, 36)
+    match via.handle().revoke()
+        Ok(_) => pass
+        Err(err) => return fail("revoke the narrowed J", err, 36)
+    let step: i32 = check_still_held(@opened)
+    let _ = opened.handle().close()
+    step
+
+# Step 36's verdict on `opened`, once the handle it came through is
+# revoked: it still lists K and still holds KILL.
+fn check_still_held(opened: @Job) -> i32
+    var listed: [8]u64 = [0; 8]
+    match opened.pids(@listed)
+        Ok(_) => pass
+        Err(err) => return fail("list K after its parent handle was revoked", err, 36)
+    let rights: u32 = match opened.handle().rights()
+        Some(r) => r
+        None =>
+            eprint("job_test: K, opened through a revoked handle, went with it\n")
+            return 36
+    if (rights & JOB_RIGHT_KILL) == 0
+        eprint("job_test: K, opened through a revoked handle, lost KILL\n")
+        return 36
+    0
+
 # Steps 15-20: ending J returns once A, B, D, E and G have exited.
 fn check_end(f: @&Fleet, j: @Job) -> i32
     match j.end()
@@ -374,10 +564,21 @@ pub fn main() -> i32
     if step == 0
         step = check_mark_refused(@j)
     if step == 0
+        step = check_open(@root, @j, @k, k_id)
+    if step == 0
+        step = check_open_rights(@j, k_id)
+    if step == 0
+        step = check_open_full(@j, k_id)
+    if step == 0
+        step = check_open_outlives(@j, k_id)
+    if step == 0
         step = check_end(@&fleet, @j)
     if step == 0
         step = check_aftermath(@&fleet, @j, @k, @hold.read)
+    if step == 0
+        step = check_refused("J once it has ended", root.open_child(j_id), Errno.NoEnt, 37)
     if step != 0
         return step
-    print("[job_test] PASS: jobs end as a whole, hold their processes, bound their ancestry\n")
+    print("[job_test] PASS: jobs end as a whole, hold their processes, ")
+    print("bound their ancestry, reopen\n")
     0

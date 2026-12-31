@@ -367,22 +367,8 @@ pub fn read_file(path: StrView) -> Result<String, Errno>
 # Err(IsDir) for a directory, Err(Inval) for anything else that is not a
 # regular file; otherwise the open's or the read's error.
 pub fn read_file_capped(path: StrView, max: i64) -> Result<String, Errno>
-    # O_NONBLOCK: opening a FIFO nobody writes to returns at once.
-    let raw: i32 = fs_open(path, O_RDONLY | O_NONBLOCK, 0)
-    if raw < 0
-        return Err(errno_from_raw(raw))
-    var file: Fd = fd_adopt(raw)
+    var file: Fd = open_capped(path, max)?
     defer file.close_quiet()
-    let st: Stat = file.stat()?
-    let mode: i32 = st.type_mode()
-    if mode_is_dir(mode)
-        return Err(Errno.IsDir)
-    if not mode_is_file(mode)
-        return Err(Errno.Inval)
-    if st.byte_size() > max
-        return Err(Errno.FBig)
-    # The size is a moment's answer: a file that grows under the read is
-    # still held to `max`.
     var out: String = string_new()
     var chunk: [4096]u8
     loop
@@ -394,6 +380,50 @@ pub fn read_file_capped(path: StrView, max: i64) -> Result<String, Errno>
         if not out.push_span(Span<u8> { ptr: @chunk[0], len: n })
             return Err(Errno.NoMem)
     Ok(out)
+
+# read_file_capped for binary contents, NULs included: the bytes, with the
+# same refusals.
+pub fn read_file_bytes_capped(path: StrView, max: i64) -> Result<Vec<u8>, Errno>
+    var file: Fd = open_capped(path, max)?
+    defer file.close_quiet()
+    var out: Vec<u8> = vec_new<u8>()
+    var chunk: [4096]u8
+    loop
+        let n: i64 = file.read(@chunk)?
+        if n == 0
+            break
+        if out.len() + n > max
+            return Err(Errno.FBig)
+        if not out.push_span(Span<u8> { ptr: @chunk[0], len: n })
+            return Err(Errno.NoMem)
+    Ok(out)
+
+# The regular file at `path` opened to read, when it holds at most `max`
+# bytes now; the refusals are read_file_capped's. The size is a moment's
+# answer: a reader still holds a file that grows under it to `max`.
+fn open_capped(path: StrView, max: i64) -> Result<Fd, Errno>
+    # O_NONBLOCK: opening a FIFO nobody writes to returns at once.
+    let raw: i32 = fs_open(path, O_RDONLY | O_NONBLOCK, 0)
+    if raw < 0
+        return Err(errno_from_raw(raw))
+    var file: Fd = fd_adopt(raw)
+    match within_cap(@file, max)
+        Ok(_) => Ok(file)
+        Err(e) =>
+            file.close_quiet()
+            Err(e)
+
+# Ok when `file` is a regular file of at most `max` bytes.
+fn within_cap(file: @Fd, max: i64) -> Result<(), Errno>
+    let st: Stat = file.stat()?
+    let mode: i32 = st.type_mode()
+    if mode_is_dir(mode)
+        return Err(Errno.IsDir)
+    if not mode_is_file(mode)
+        return Err(Errno.Inval)
+    if st.byte_size() > max
+        return Err(Errno.FBig)
+    Ok(())
 
 # The first error of a write (a positive errno, 0 for none) and the close
 # that follows it (0 or -errno), as Ok(len) or the Err that came first.

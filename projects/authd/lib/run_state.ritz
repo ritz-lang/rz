@@ -1,0 +1,191 @@
+# run_state: what authd keeps in /run/authd for the authd that follows it.
+#
+# A swap ends one authd and gives its name to another (projects/harland/
+# docs/SUPERVISOR.md section 7.1). What only the running authd knows would
+# go with it: whose login made each session's job, each name's failed
+# passwords, and the request ids it has applied. So the active authd keeps
+# all three here whenever they change, and its successor reads them at
+# Activate, once its predecessor has drained and stopped writing. /run is
+# memory: nothing here outlives the boot, and nor do the jobs it names.
+#
+# The bytes are a magic, a version, then three runs, integers little-endian:
+#     sessions  a u32 count, then each job (u64), account (u32) and session
+#               process (u32)
+#     failures  a u32 count, then each name (u16 length and its bytes), its
+#               count (u32), last failure and lockout end (i64 ms), then
+#               when the throttle stops being wary (i64 ms, 0 for never)
+#     applied   the rest, as ritzlib.service_conn's AppliedIds.to_bytes
+# Only authd writes the file, but decode still checks every length against
+# what is left before it reads, and caps every count.
+
+import ritzlib.byte_reader { ByteReader }
+import ritzlib.endian { endian_push_u16_le, endian_push_u32_le, endian_push_u64_le }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service_conn { AppliedIds, applied_ids_from }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import lib.account { AccountId }
+import lib.throttle { MAX_TRACKED_NAMES, NameFailures }
+
+pub const RUN_STATE_VERSION: u8 = 1
+# The most sessions a state names: more than a machine has logins.
+pub const MAX_RUN_SESSIONS: i64 = 1024
+# The longest name a failure is kept under: the longest text authd's
+# channel carries (lib/wire.ritz MAX_TEXT).
+pub const MAX_FAILED_NAME: i64 = 256
+
+const MAGIC: StrView = "AURS"
+const U32_BYTES: i64 = 4
+const U64_BYTES: i64 = 8
+const SESSION_BYTES: i64 = 16           # job (u64), account (u32), pid (u32)
+const FAILURE_BYTES: i64 = 22           # name length (u16), count (u32), two times (i64)
+const I64_MAX_AS_U64: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
+# A session's job, the account whose login made it, and its session
+# process: the session is over once that process is gone (lib/session_host
+# session_over). Pids are never reused, so a later process can't be taken
+# for it.
+pub struct RunSession
+    job: u64
+    account: AccountId
+    pid: u32
+
+# Everything a successor needs to answer as its predecessor would have.
+pub struct RunState
+    sessions: Vec<RunSession>
+    failures: Vec<NameFailures>
+    wary_until_ms: i64          # lib/throttle.ritz Throttle.wary_until
+    applied: AppliedIds
+
+# Why kept bytes are not a run state.
+pub enum RunStateError
+    BadMagic
+    BadVersion(u8)              # a version this build does not read
+    Truncated                   # a field runs past the end
+    TooMany(i64)                # a count past its cap
+    NameTooLong(i64)
+    BadTime                     # a time past the clock's range
+    BadApplied                  # the applied ids' bytes are not AppliedIds'
+
+impl RunStateError
+    # The error in words, for authd's log.
+    pub fn describe(self: RunStateError) -> String
+        var out: String = string_new()
+        match self
+            BadMagic => out.push_str("not authd's run state")
+            BadVersion(v) => format_into(@&out, "version {v}, not {RUN_STATE_VERSION}")
+            Truncated => out.push_str("a field runs past the end")
+            TooMany(n) => format_into(@&out, "a count of {n} is past its cap")
+            NameTooLong(n) => format_into(@&out, "a name of {n} bytes is too long")
+            BadTime => out.push_str("a time is past the clock's range")
+            BadApplied => out.push_str("the applied request ids do not read")
+        out
+
+impl RunState
+    # The state's bytes, as decode_run_state reads them; None when there is
+    # no memory for them. A name past MAX_FAILED_NAME, which no request
+    # carries, is left out. The whole length is reserved first, so no
+    # append after it can fail and leave a short state.
+    pub fn encode(self: @RunState) -> Option<Vec<u8>>
+        let applied: Vec<u8> = self.applied.to_bytes()
+        var kept: i64 = 0
+        var size: i64 = MAGIC.len + 1 + U32_BYTES + self.sessions.len() * SESSION_BYTES
+        size += U32_BYTES + U64_BYTES + applied.len()
+        for i in 0..self.failures.len()
+            let name_len: i64 = self.failures[i].name.len()
+            if name_len <= MAX_FAILED_NAME
+                kept += 1
+                size += FAILURE_BYTES + name_len
+        var out: Vec<u8> = vec_new<u8>()
+        if not out.ensure_cap(size)
+            return None
+        out.push_view(MAGIC)
+        out.push(RUN_STATE_VERSION)
+        endian_push_u32_le(@&out, self.sessions.len() as u32)
+        for i in 0..self.sessions.len()
+            let s: @RunSession = @self.sessions[i]
+            endian_push_u64_le(@&out, s.job)
+            endian_push_u32_le(@&out, s.account.value)
+            endian_push_u32_le(@&out, s.pid)
+        endian_push_u32_le(@&out, kept as u32)
+        for i in 0..self.failures.len()
+            let f: @NameFailures = @self.failures[i]
+            if f.name.len() > MAX_FAILED_NAME
+                continue
+            endian_push_u16_le(@&out, f.name.len() as u16)
+            out.push_view(f.name.as_view())
+            endian_push_u32_le(@&out, f.count)
+            endian_push_u64_le(@&out, f.last_ms as u64)
+            endian_push_u64_le(@&out, f.locked_until_ms as u64)
+        endian_push_u64_le(@&out, self.wary_until_ms as u64)
+        out.push_span(span_from_vec(@applied))
+        Some(out)
+
+# The run state `bytes` hold, as RunState.encode wrote them.
+pub fn decode_run_state(bytes: [u8]) -> Result<RunState, RunStateError>
+    var r = ByteReader.new(bytes)
+    let magic: [u8] = need(r.take(MAGIC.len))?
+    if not strview_from_bytes(magic).eq(MAGIC)
+        return Err(RunStateError.BadMagic)
+    let version: u8 = need(r.read_u8())?
+    if version != RUN_STATE_VERSION
+        return Err(RunStateError.BadVersion(version))
+    let sessions: Vec<RunSession> = read_sessions(@&r)?
+    let failures: Vec<NameFailures> = read_failures(@&r)?
+    let wary_until_ms: i64 = clock_ms(need(r.read_u64_le())?)?
+    let applied: AppliedIds = match applied_ids_from(r.rest())
+        Some(a) => a
+        None => return Err(RunStateError.BadApplied)
+    Ok(RunState {
+        sessions: sessions, failures: failures, wary_until_ms: wary_until_ms, applied: applied,
+    })
+
+fn read_sessions(r: @&ByteReader) -> Result<Vec<RunSession>, RunStateError>
+    let count: i64 = need(r.read_u32_le())? as i64
+    if count > MAX_RUN_SESSIONS
+        return Err(RunStateError.TooMany(count))
+    var sessions: Vec<RunSession> = vec_new<RunSession>()
+    for _ in 0..count
+        let job: u64 = need(r.read_u64_le())?
+        let account: u32 = need(r.read_u32_le())?
+        let pid: u32 = need(r.read_u32_le())?
+        sessions.push(RunSession { job: job, account: AccountId { value: account }, pid: pid })
+    Ok(sessions)
+
+fn read_failures(r: @&ByteReader) -> Result<Vec<NameFailures>, RunStateError>
+    let count: i64 = need(r.read_u32_le())? as i64
+    if count > MAX_TRACKED_NAMES
+        return Err(RunStateError.TooMany(count))
+    var failures: Vec<NameFailures> = vec_new<NameFailures>()
+    for _ in 0..count
+        let len: i64 = need(r.read_u16_le())? as i64
+        if len > MAX_FAILED_NAME
+            return Err(RunStateError.NameTooLong(len))
+        let name: [u8] = need(r.take(len))?
+        let failed: u32 = need(r.read_u32_le())?
+        let last_ms: u64 = need(r.read_u64_le())?
+        let locked_until_ms: u64 = need(r.read_u64_le())?
+        failures.push(NameFailures {
+            name: string_from(strview_from_bytes(name)),
+            count: failed,
+            last_ms: clock_ms(last_ms)?,
+            locked_until_ms: clock_ms(locked_until_ms)?,
+        })
+    Ok(failures)
+
+# A field the reader gave, or Truncated when too few bytes were left for it.
+fn need<T>(field: Option<T>) -> Result<T, RunStateError>
+    match field
+        Some(v) => Ok(v)
+        None => Err(RunStateError.Truncated)
+
+# `raw` as a time on the Host's clock, which starts at 0 and is an i64. One
+# past that range would overflow the throttle's arithmetic.
+fn clock_ms(raw: u64) -> Result<i64, RunStateError>
+    if raw > I64_MAX_AS_U64
+        return Err(RunStateError.BadTime)
+    Ok(raw as i64)

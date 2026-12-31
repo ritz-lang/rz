@@ -1,6 +1,7 @@
 # The steps of an overlap swap that need no process (src/svcd_overlap.ritz):
-# handing the names over through a registry that fails on purpose, and how
-# each failure reads in svcd's verdict.
+# handing the names over through a registry that fails on purpose, how each
+# failure reads in svcd's verdict, and the handoff's order: the old process
+# ends before the new build is activated, whatever its drain did.
 
 import ritzlib.config { ConfigLayer }
 import ritzlib.errno { Errno }
@@ -9,7 +10,9 @@ import ritzlib.result { Result }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import svc_manifest { Manifest, parse_manifest }
-import svcd_overlap { Registry, StandbyFault, hand_names }
+import svc_swap { SwapOutcome }
+import svcd_overlap { Handoff, HandoffError, Registry, StandbyFault, finish_overlap, hand_names }
+import svcd_trial { CopyError }
 
 # A registry that moves names until the `fail_at`th handover (from 0),
 # which it refuses with NoDev, and remembers the names it moved.
@@ -83,4 +86,150 @@ fn test_a_standby_fault_says_what_the_new_build_did() -> i32
     assert late.as_view().eq("was not ready in 5000 ms"), "not ready"
     let gone: String = StandbyFault.Exited.describe()
     assert gone.as_view().eq("exited before it was ready"), "exited"
+    0
+
+# The two processes of a handoff: each step is logged as it is asked for,
+# and any of them can fail. `old_running` is svcd's slot for the old process,
+# which end_old empties once it has ended.
+struct FakeHandoff
+    log: Vec<StrView>
+    drains: bool
+    old_end: Result<(), Errno>
+    activates: bool
+    old_running: bool
+
+fn handoff() -> FakeHandoff
+    FakeHandoff {
+        log: vec_new<StrView>(), drains: true, old_end: Ok(()), activates: true, old_running: true,
+    }
+
+impl Handoff for FakeHandoff
+    fn drain_old(self: @&FakeHandoff) -> String
+        self.log.push("drain")
+        string_from(if self.drains then "drained" else "did not drain")
+
+    fn end_old(self: @&FakeHandoff) -> Result<(), Errno>
+        self.log.push("end old")
+        self.old_end?
+        self.old_running = false
+        Ok(())
+
+    fn activate_new(self: @&FakeHandoff) -> Result<(), CopyError>
+        self.log.push("activate new")
+        if self.activates then Ok(()) else Err(CopyError.NoAnswer(5000))
+
+[[test_helper]]
+fn logged(steps: @FakeHandoff, want: [StrView])
+    assert steps.log.len() == want.len, "how many steps"
+    for i in 0..want.len
+        assert steps.log[i].eq(want[i]), "the step, in order"
+
+[[test]]
+fn test_handoff_ends_the_old_process_before_activating_the_new() -> i32
+    var steps: FakeHandoff = handoff()
+    match finish_overlap(@&steps)
+        Ok(how) => assert how.as_view().eq("drained"), "how the drain went"
+        Err(_) => assert false, "the swap goes through"
+    logged(@steps, ["drain", "end old", "activate new"])
+    0
+
+[[test]]
+fn test_handoff_ends_an_old_process_that_ignored_drain_before_the_new_one_runs() -> i32
+    var steps: FakeHandoff = handoff()
+    steps.drains = false
+    match finish_overlap(@&steps)
+        Ok(how) => assert how.as_view().eq("did not drain"), "the verdict says so"
+        Err(_) => assert false, "an undrained process is ended all the same"
+    logged(@steps, ["drain", "end old", "activate new"])
+    assert not steps.old_running, "only the new build runs once it is active"
+    0
+
+[[test]]
+fn test_handoff_activates_nothing_while_the_old_process_may_live() -> i32
+    var steps: FakeHandoff = handoff()
+    steps.old_end = Err(Errno.Perm)
+    match finish_overlap(@&steps)
+        Ok(_) => assert false, "refused"
+        Err(e) =>
+            match e
+                OldNotEnded(errno) => assert errno.code() == Errno.Perm.code(), "the end's errno"
+                EndedOnRetry(_) => assert false, "finish_overlap never retries"
+                NotActivated(_) => assert false, "never asked to activate"
+    logged(@steps, ["drain", "end old"])
+    assert steps.old_running, "svcd still holds the old process, to end again"
+    0
+
+[[test]]
+fn test_handoff_refused_by_the_new_build_has_ended_the_old_once() -> i32
+    var steps: FakeHandoff = handoff()
+    steps.activates = false
+    match finish_overlap(@&steps)
+        Ok(_) => assert false, "refused"
+        Err(e) =>
+            match e
+                OldNotEnded(_) => assert false, "the old one ended"
+                EndedOnRetry(_) => assert false, "finish_overlap never retries"
+                NotActivated(_) => pass
+    logged(@steps, ["drain", "end old", "activate new"])
+    assert not steps.old_running, "nothing is left to end a second time"
+    0
+
+[[test]]
+fn test_only_an_ended_old_process_is_started_afresh() -> i32
+    # A job that would not end fails the same way at every try (Perm: no
+    # KILL right), and a fresh old build would run beside the live one.
+    assert not HandoffError.OldNotEnded(Errno.Perm).restarts_from_old(), "give up, logged"
+    let unanswered = HandoffError.NotActivated(CopyError.NoAnswer(5000))
+    assert unanswered.restarts_from_old(), "the old has ended"
+    0
+
+[[test]]
+fn test_an_old_job_that_would_not_end_fails_the_service_in_the_verdict() -> i32
+    let not_ended = HandoffError.OldNotEnded(Errno.Perm)
+    let said: String = not_ended.verdict("authd")
+    let text: StrView = said.as_view()
+    assert text.starts_with("the old process would not end (EPERM): "), "why"
+    assert text.ends_with("; authd failed, its old job held to end again"), "nothing restarts"
+    assert not_ended.swap_outcome() == SwapOutcome.Failed, "recorded as failed"
+    0
+
+[[test]]
+fn test_an_old_job_still_held_after_the_retry_stays_failed() -> i32
+    let held = HandoffError.OldNotEnded(Errno.Perm).after_retry(true)
+    let said: String = held.verdict("authd")
+    assert said.as_view().ends_with("; authd failed, its old job held to end again"), "held"
+    assert held.swap_outcome() == SwapOutcome.Failed, "recorded as failed"
+    0
+
+[[test]]
+fn test_an_old_job_whose_second_end_succeeds_restarts_from_the_old_build() -> i32
+    let ended = HandoffError.OldNotEnded(Errno.Perm).after_retry(false)
+    let said: String = ended.verdict("authd")
+    let text: StrView = said.as_view()
+    assert text.starts_with("the old process would not end (EPERM), then did: "), "why"
+    assert text.ends_with("; restarting authd from the build it ran"), "the old build again"
+    assert ended.swap_outcome() == SwapOutcome.RolledBack, "recorded as rolled back"
+    0
+
+[[test]]
+fn test_a_retry_leaves_a_refused_activate_as_it_was() -> i32
+    let refused = HandoffError.NotActivated(CopyError.NoAnswer(5000)).after_retry(false)
+    assert refused.swap_outcome() == SwapOutcome.RolledBack, "the old had already ended"
+    0
+
+[[test]]
+fn test_a_new_build_that_would_not_activate_restarts_from_the_old_in_the_verdict() -> i32
+    let refused = HandoffError.NotActivated(CopyError.NoAnswer(5000))
+    let said: String = refused.verdict("authd")
+    let tail: StrView = "; restarting authd from the build it ran"
+    assert said.as_view().ends_with(tail), "the old build again"
+    assert refused.swap_outcome() == SwapOutcome.RolledBack, "recorded as rolled back"
+    0
+
+[[test]]
+fn test_handoff_failures_read_in_the_verdict() -> i32
+    let not_ended = HandoffError.OldNotEnded(Errno.Perm)
+    let said: String = not_ended.describe()
+    let want: StrView = "the old process would not end (EPERM): the new build was not activated"
+    assert said.as_view().eq(want), "in words"
     0

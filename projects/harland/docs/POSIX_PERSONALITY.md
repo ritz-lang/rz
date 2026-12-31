@@ -382,6 +382,7 @@ Process (group 2), 17 calls:
 | JobSetLimits | — | 17 | 0x211 |
 | GroupKill | — | 18 | 0x212 |
 | SpawnStart | — | 19 | 0x213 |
+| JobOpen | — | 20 | 0x214 |
 
 Ipc (group 3): `IpcSend` 30 → `0x301`, `IpcRecv` 31 → `0x302`,
 `IpcClose` 33 → `0x303`, `ChannelCreate` 100 → `0x304`.
