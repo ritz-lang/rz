@@ -15,7 +15,8 @@
 #
 # It connects to svcd.admin (src/svc_admin.ritz), sends the request, waits
 # for svcd's answer and prints it. Exit 0 when it was done, 1 when it failed
-# or was refused, which it is without the right it takes, 2 for a bad command line, 3 when svcd did not answer.
+# or was refused, which it is without the right it takes, 2 for a bad command
+# line, 3 when svcd did not answer.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
@@ -28,8 +29,9 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.time { Duration, duration_ms }
 import svc_admin { DEFAULT_SERVICES_DIR, MSG_BODY, MSG_REQUEST, admin_service }
+import svc_manifest { DRAIN_MS_MAX, HEALTH_MS_MAX }
 import svc_rehearse {
-    Invocation, Outcome, USAGE_ENABLE, USAGE_HANDOVER, USAGE_LIST, USAGE_REHEARSE,
+    Action, Invocation, Outcome, USAGE_ENABLE, USAGE_HANDOVER, USAGE_LIST, USAGE_REHEARSE,
     USAGE_RESTART, USAGE_ROLLBACK, USAGE_START, USAGE_SWAP, outcome_of, parse_invocation,
 }
 import svcd_trial { REHEARSAL_LIMIT_MS }
@@ -42,6 +44,10 @@ const EXIT_NO_ANSWER: i32 = 3
 const CONNECT_LIMIT_MS: i64 = 10000
 # A rehearsal has REHEARSAL_LIMIT_MS; the rest is the copy and the start.
 const ANSWER_LIMIT_MS: i64 = REHEARSAL_LIMIT_MS + 15000
+# A start, a stop or a restart is answered when its service gets there, which
+# its manifest may give this long to drain and then to be ready. svc hears at
+# once if svcd ends meanwhile.
+const CHANGE_LIMIT_MS: i64 = DRAIN_MS_MAX + HEALTH_MS_MAX + ANSWER_LIMIT_MS
 
 pub fn main(args: Span<StrView>) -> i32
     let inv: Invocation = match parse_invocation(args, DEFAULT_SERVICES_DIR)
@@ -65,7 +71,7 @@ pub fn main(args: Span<StrView>) -> i32
     let svcd: CapHandle = match service_connect_within(name.as_view(), patience)
         Ok(channel) => channel
         Err(e) => return refused_by(name.as_view(), e)
-    match ask(@svcd, @&msg)
+    match ask(@svcd, @&msg, answer_limit(inv.request.action))
         Ok(_) => pass
         Err(e) =>
             eprint("svc: {name.as_view()} did not answer: {e.name()}\n")
@@ -84,11 +90,17 @@ fn refused_by(name: StrView, e: Errno) -> i32
             eprint("svc: cannot reach {name}: {e.name()}\n")
             EXIT_NO_ANSWER
 
+# How long svcd may take to answer a request for `action`.
+fn answer_limit(action: Action) -> Duration
+    match action
+        Start | Stop | Restart | Enable | Disable => duration_ms(CHANGE_LIMIT_MS)
+        Rehearse | Swap | Status | List | Handover | Rollback => duration_ms(ANSWER_LIMIT_MS)
+
 # Send `msg` to `svcd`, print each body message as it comes and wait for the
-# verdict, which replaces `msg`: ANSWER_LIMIT_MS for each of them. svcd
+# verdict, which replaces `msg`: `limit` for each of them. svcd
 # answers a client it refuses before reading its request and hangs up, so
 # the send may find nobody there while the verdict is already here.
-fn ask(svcd: @CapHandle, msg: @&Message) -> Result<(), Errno>
+fn ask(svcd: @CapHandle, msg: @&Message, limit: Duration) -> Result<(), Errno>
     match send(svcd, msg)
         Ok(_) => pass
         Err(e) =>
@@ -96,7 +108,7 @@ fn ask(svcd: @CapHandle, msg: @&Message) -> Result<(), Errno>
                 Pipe => pass
                 _ => return Err(e)
     loop
-        let _ = recv_within(svcd, msg, duration_ms(ANSWER_LIMIT_MS))?
+        let _ = recv_within(svcd, msg, limit)?
         if msg.msg_type() != MSG_BODY
             return Ok(())
         let lines: StrView = msg.text().unwrap_or("")
