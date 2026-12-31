@@ -646,6 +646,7 @@ ERROR_STUB = """\
 pub enum ErrorCode: i32
     Ok = 0
     NotFound = 1
+    NotADirectory = 8
 """
 
 # fs/links.ritz's Follow, the one name fs/syscall.ritz and the kfs stub take
