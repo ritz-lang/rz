@@ -161,20 +161,49 @@ A newer distribution package does not silently replace a local one: see
 | Package | Signed by | Certified by | Where the private key is |
 |---|---|---|---|
 | Distribution, `main` channel | the repository release key | the production root | the publisher host only (decision #7362) |
-| Distribution, release channel (`indium-1.0`) | the Indium release key | the production root | omegalisk, by hand, with the release (RELEASE.md step 5) |
+| Distribution, release channel (`indium-1.0`) | the Indium release key | the production root | nowhere: made, used and deleted in the release's signing session (RELEASE.md step 5) |
 | A developer image's own packages | the dev release key | the dev root (DEV flag) | `projects/harland/keys/dev/`, never committed (SUPERVISOR.md 10) |
 | A local build | the developer's local release key | the developer's local root | `~/.config/rz/keys/`, on the machine that built it |
 
 Every row is SUPERVISOR.md section 10's chain (`RZPKROOT` → `RZPKRCRT` →
 `RZPKSIDX`) unchanged. Only roots differ.
 
+The production root is a key in AWS KMS. It only certifies the release keys
+of the table's first two rows, and its private half never leaves KMS
+(SUPERVISOR.md section 10).
+
 **Recommended (#7362): an online repository release key.** `main` publishes
 after every landing, so something must sign without Aaron. A release key
-issued from the production root on omegalisk with `not_after` 30 days out
-lives on the publisher host; Aaron re-issues it monthly with
-`pkgkeys.py rotate-release`. A stolen key is bounded by its `not_after`,
-and once a newer cert is installed, by the cert-sequence ratchet. The root
-never leaves omegalisk.
+certified by the production root with `not_after` 30 days out lives on the
+publisher host; Aaron re-issues its cert monthly. A stolen key is bounded by
+its `not_after`, and once a newer cert is installed, by the cert-sequence
+ratchet.
+
+The publisher makes its own key, and only the public half travels:
+
+```bash
+T=projects/harland/tools/pkgkeys.py
+python3 $T gen-key --key main-2027-01.key       # on the publisher: prints the public key
+```
+
+Aaron certifies it, with the normal `aws` login, and sends back `main.cert`,
+which is not a secret:
+
+```bash
+ROOT=kms:arn:aws:kms:us-west-2:<account>:key/<key id>
+python3 $T rotate-release --root root.pub --root-signer "$ROOT" \
+    --from newest.cert --public-key <the 64 hex digits> --out main.cert --days 30
+```
+
+- Check that the fingerprint `rotate-release` prints is the one `gen-key`
+  printed: a public key swapped on the way would certify somebody else's.
+- `newest.cert` is the last cert issued under the root, whether for `main`
+  or for a release (RELEASE.md step 5): the ratchet is per root, so they
+  share one sequence. For the root's very first cert, use `issue-release
+  --sequence 1` in place of `rotate-release --from newest.cert`.
+- Make a new key each month. The same public key can be certified again when
+  only the sequence must move, as after a release whose packages are
+  published.
 
 ### 3.2 Local keys
 
@@ -516,7 +545,7 @@ update that gains authority. What packages and the repository add:
 | A compromised repository host or CDN | every package and the repository index are signed; the host is untrusted | denial of service |
 | A mirror serving an old, genuinely signed repository index | `generation` must not fall; `expires` 7 days | up to 7 days of stale view for a machine that never saw a newer one |
 | A repository index replayed as a package index, or the reverse | distinct magic, `RZPKREPO` | — |
-| A stolen online repository key | 30-day `not_after`; the cert ratchet once a newer cert is installed; the root offline | packages signed with it until it expires or is superseded on that machine |
+| A stolen online repository key | 30-day `not_after`; the cert ratchet once a newer cert is installed; the root in KMS | packages signed with it until it expires or is superseded on that machine |
 | A stolen local key | trusted only on the machines its owner added it to; `update untrust` | those machines, until untrusted |
 | A malicious archive (links, `..`, extra members, index not first) | refused before unpacking; unpacked confined to updated's staging | — |
 | A `.rzpkg` that verifies but was built from other sources than it claims | the build record is signed; section 8's rebuild compares bytes | a builder that lies, until someone rebuilds |

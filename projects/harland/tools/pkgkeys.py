@@ -2,36 +2,44 @@
 """Package signing keys: the root -> release -> index chain of trust.
 
 harland's packages are signed in two tiers (docs/SUPERVISOR.md §10, "The
-chain's format"): an offline Ed25519 *root* key signs *release*
-certificates, a release key signs a package index, and the verifier walks
+chain's format"): an Ed25519 *root* key signs *release* certificates and
+nothing else, a release key signs a package index, and the verifier walks
 index -> release cert -> a root record it already trusts (`/etc/keys/root/`
 and the install media). This tool makes and checks every piece:
 
-    gen-root        a root key and its self-signed root record
-    issue-release   a release key and its certificate from the root
-    rotate-release  the next release key: the old cert's sequence + 1
+    gen-root        a self-signed root record, for a new key or a signer's
+    gen-key         a release key, made where it will sign; prints its public key
+    issue-release   a release key's certificate from the root
+    rotate-release  the next certificate: the old one's sequence + 1
     sign-index      a package index, wrapped with its release cert
     verify          walk a signed index's chain to a trusted root
     show            decode any of the three records
     dev-root        the LOCAL, INSECURE development chain, into keys/dev/
 
-Signing goes through a signer named by URI so the root can move off this
-machine without changing the format: `file:<path>` is a local secret key
-file; a KMS signer (the root's production custody) is a new scheme here.
+Signing goes through a signer named by URI: `file:<path>` is a local secret
+key file, `kms:<key ARN>` an Ed25519 key in AWS KMS, which is where the
+production root is and stays. KMS is reached through the `aws` CLI and its
+own login.
 
 Ed25519 is RFC 8032, written out below so the tool needs nothing outside
-the standard library. It is not constant time: fine for test and dev keys,
-which is all a `file:` signer may hold.
+the standard library. It is not constant time: a `file:` signer is for dev
+keys and for release keys on a machine nobody else can time, never for the
+production root.
 """
 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
+import json
 import os
+import re
 import secrets
 import struct
+import subprocess
 import sys
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -259,7 +267,7 @@ def decode_cert(data: bytes) -> ReleaseCert:
 # --- signers ------------------------------------------------------------------------
 
 class LocalFileSigner:
-    """A secret key in a local file: dev and test keys only."""
+    """A secret key in a local file."""
 
     def __init__(self, path: Path):
         self._seed = _read_key_file(path)
@@ -272,7 +280,69 @@ class LocalFileSigner:
         return ed25519_sign(self._seed, msg)
 
 
-SIGNER_SCHEMES = {"file": lambda rest: LocalFileSigner(Path(rest))}
+# A key's ARN, never an alias's: an alias can be pointed at another key.
+_KMS_KEY_ARN = re.compile(r"arn:aws[a-z-]*:kms:([a-z0-9-]+):[0-9]{12}:key/[A-Za-z0-9-]+")
+_KMS_MAX_MESSAGE = 4096
+# An Ed25519 SubjectPublicKeyInfo (RFC 8410) is these bytes, then the key's 32.
+_ED25519_SPKI_HEAD = bytes.fromhex("302a300506032b6570032100")
+
+
+class KmsSigner:
+    """An Ed25519 key in AWS KMS, reached through the `aws` CLI."""
+
+    def __init__(self, arn: str):
+        match = _KMS_KEY_ARN.fullmatch(arn)
+        if match is None:
+            raise ChainError("kms-arn", f"{arn!r} is not a KMS key's ARN "
+                                        "(arn:aws:kms:<region>:<account>:key/<id>)")
+        self._arn = arn
+        self._region = match[1]
+        self._pub = self._fetch_public_key()
+
+    def public_key(self) -> bytes:
+        return self._pub
+
+    def sign(self, msg: bytes) -> bytes:
+        if len(msg) > _KMS_MAX_MESSAGE:
+            raise ChainError("kms-message-size",
+                             f"{len(msg)} bytes; KMS signs at most {_KMS_MAX_MESSAGE}")
+        with tempfile.NamedTemporaryFile(prefix="pkgkeys-") as f:
+            f.write(msg)
+            f.flush()
+            return self._call("sign", "Signature", "--message", f"fileb://{f.name}",
+                              "--message-type", "RAW", "--signing-algorithm", "ED25519_SHA_512")
+
+    def _fetch_public_key(self) -> bytes:
+        der = self._call("get-public-key", "PublicKey")
+        head, key = der[:len(_ED25519_SPKI_HEAD)], der[len(_ED25519_SPKI_HEAD):]
+        if head != _ED25519_SPKI_HEAD or _point_ok(key) is None:
+            raise ChainError("kms-public-key", f"{self._arn} is not an Ed25519 signing key "
+                                               "(key spec ECC_NIST_EDWARDS25519)")
+        return key
+
+    def _call(self, operation: str, field: str, *options: str) -> bytes:
+        """The bytes of `field` in KMS's answer to `operation` on this key."""
+        argv = ["aws", "kms", operation, "--key-id", self._arn, "--region", self._region,
+                "--output", "json", *options]
+        try:
+            ran = subprocess.run(argv, capture_output=True, text=True)
+        except OSError as err:
+            raise ChainError("kms-failed", f"can't run the `aws` CLI: {err}") from None
+        if ran.returncode != 0:
+            raise ChainError("kms-failed", f"aws kms {operation}: {ran.stderr.strip()}")
+        try:
+            answer = json.loads(ran.stdout)
+            answered_for, value = answer["KeyId"], base64.b64decode(answer[field], validate=True)
+        except (ValueError, KeyError, TypeError) as err:
+            raise ChainError("kms-answer", f"aws kms {operation}: no {field} in its answer "
+                                           f"({type(err).__name__})") from None
+        if answered_for != self._arn:
+            raise ChainError("kms-answer", f"aws kms {operation}: answered for {answered_for!r}, "
+                                           f"not {self._arn}")
+        return value
+
+
+SIGNER_SCHEMES = {"file": lambda rest: LocalFileSigner(Path(rest)), "kms": KmsSigner}
 
 
 def open_signer(uri: str):
@@ -306,6 +376,25 @@ def _read_key_file(path: Path) -> bytes:
         raise ChainError("bad-key-file", f"{path}: seed is not hex") from None
 
 
+def parse_public_key(text: str) -> bytes:
+    """The public key `text` spells: 64 lowercase hex digits, as gen-key prints."""
+    if re.fullmatch(r"[0-9a-f]{64}", text) is None:
+        raise ChainError("bad-public-key", f"{text!r} is not 64 lowercase hex digits")
+    key = bytes.fromhex(text)
+    if _point_ok(key) is None:
+        raise ChainError("bad-public-key", f"{text} is not an Ed25519 public key")
+    return key
+
+
+def _signed(signer, body: bytes) -> bytes:
+    """`body` and its signature, which is checked here whoever made it."""
+    sig = signer.sign(body)
+    if not ed25519_verify(signer.public_key(), body, sig):
+        raise ChainError("bad-signature",
+                         f"the signer's own key {key_id(signer.public_key())} refuses it")
+    return body + sig
+
+
 def _require_signer(signer, key: bytes, role: str):
     if signer.public_key() != key:
         raise ChainError("signer-mismatch",
@@ -324,7 +413,7 @@ def make_root(signer, dev: bool, created: int) -> bytes:
     """The self-signed root record for the key `signer` holds."""
     body = _ROOT_BODY.pack(ROOT_MAGIC, VERSION, FLAG_DEV if dev else 0, 0,
                            created, signer.public_key())
-    return body + signer.sign(body)
+    return _signed(signer, body)
 
 
 def encode_cert(cert: ReleaseCert, root_signer) -> bytes:
@@ -332,7 +421,7 @@ def encode_cert(cert: ReleaseCert, root_signer) -> bytes:
     body = _CERT_BODY.pack(CERT_MAGIC, VERSION, cert.flags, 0, cert.sequence,
                            cert.not_before, cert.not_after, cert.root_key,
                            cert.release_key)
-    return body + root_signer.sign(body)
+    return _signed(root_signer, body)
 
 
 def issue_release(root: bytes, root_signer, release_key: bytes, sequence: int,
@@ -356,7 +445,7 @@ def sign_index(cert: bytes, release_signer, index: bytes, now: int) -> bytes:
     if len(index) > MAX_INDEX_LEN:
         raise ChainError("index-too-large", f"{len(index)} bytes")
     body = _HEAD.pack(INDEX_MAGIC, VERSION, 0, len(index)) + cert + index
-    return body + release_signer.sign(body)
+    return _signed(release_signer, body)
 
 
 # --- checking a chain ------------------------------------------------------------
@@ -422,25 +511,34 @@ def _flags_text(flags: int) -> str:
 
 def _issue(args, sequence: int) -> int:
     root = args.root.read_bytes()
+    given = None if args.public_key is None else parse_public_key(args.public_key)
     signer = open_signer(args.root_signer)
-    release_key = generate_key_file(args.key)
+    release_key = generate_key_file(args.key) if given is None else given
     now = int(time.time())
     try:
         cert = issue_release(root, signer, release_key, sequence, now, now + args.days * 86400)
         _write_new(args.out, cert)
     except BaseException:
-        args.key.unlink()  # a key with no cert is litter, and a secret
+        if given is None:
+            args.key.unlink()  # a key with no cert is litter, and a secret
         raise
     print(f"release key {key_id(release_key)} sequence {sequence} -> {args.out}")
     return 0
 
 
 def cmd_gen_root(args) -> int:
-    generate_key_file(args.key)
-    signer = open_signer(f"file:{args.key}")
+    if args.signer is None:
+        generate_key_file(args.key)
+    signer = open_signer(f"file:{args.key}" if args.signer is None else args.signer)
     _write_new(args.out, make_root(signer, args.dev, int(time.time())))
     print(f"root key {key_id(signer.public_key())} "
           f"({_flags_text(FLAG_DEV if args.dev else 0)}) -> {args.out}")
+    return 0
+
+
+def cmd_gen_key(args) -> int:
+    public = generate_key_file(args.key)
+    print(f"release key {key_id(public)} -> {args.key}; its public key:\n{public.hex()}")
     return 0
 
 
@@ -528,18 +626,27 @@ def _parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p = sub.add_parser("gen-root", help="a root key and its self-signed record")
-    p.add_argument("--key", type=Path, required=True, help="secret key file to create")
+    p = sub.add_parser("gen-root", help="a self-signed root record")
+    whose = p.add_mutually_exclusive_group(required=True)
+    whose.add_argument("--key", type=Path, help="secret key file to create")
+    whose.add_argument("--signer", help="the key that is the root, e.g. kms:<key ARN>")
     p.add_argument("--out", type=Path, required=True, help="root record to write")
     p.add_argument("--dev", action="store_true", help="mark it an insecure dev root")
     p.set_defaults(fn=cmd_gen_root)
 
-    for name, fn, help_ in (("issue-release", cmd_issue_release, "a release key and cert"),
-                            ("rotate-release", cmd_rotate_release, "the next release key")):
+    p = sub.add_parser("gen-key", help="a release key; prints its public key")
+    p.add_argument("--key", type=Path, required=True, help="secret key file to create")
+    p.set_defaults(fn=cmd_gen_key)
+
+    for name, fn, help_ in (("issue-release", cmd_issue_release, "a release key's cert"),
+                            ("rotate-release", cmd_rotate_release, "the next release cert")):
         p = sub.add_parser(name, help=help_)
         p.add_argument("--root", type=Path, required=True, help="the root record")
-        p.add_argument("--root-signer", required=True, help="e.g. file:keys/dev/root.key")
-        p.add_argument("--key", type=Path, required=True, help="release key file to create")
+        p.add_argument("--root-signer", required=True,
+                       help="kms:<key ARN>, or file:keys/dev/root.key")
+        whose = p.add_mutually_exclusive_group(required=True)
+        whose.add_argument("--key", type=Path, help="release key file to create")
+        whose.add_argument("--public-key", help="the release key's public half, from gen-key")
         p.add_argument("--out", type=Path, required=True, help="release cert to write")
         p.add_argument("--days", type=int, default=365, help="validity from now")
         if name == "issue-release":
