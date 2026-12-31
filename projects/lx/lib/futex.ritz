@@ -42,6 +42,37 @@ pub enum PiLock
     Wait(u32)              # write this word, then park behind the owner
     Deadlock               # the caller owns it already
 
+# futex_waitv: at most this many entries, each a struct futex_waitv.
+pub const FUTEX_WAITV_MAX: i64 = 128
+pub const WAITV_ENTRY_BYTES: i64 = 24
+const FUTEX2_SIZE_MASK: u32 = 3
+const FUTEX2_SIZE_U32: u32 = 2
+const FUTEX2_PRIVATE: u32 = 128
+const WORD_ALIGN: u64 = 3
+
+# One struct futex_waitv: the value expected at `uaddr`, with its flags.
+pub struct WaitvEntry
+    val: u64
+    uaddr: u64
+    flags: u32
+    reserved: u32
+
+impl WaitvEntry
+    # Whether futex_waitv takes it: a private flag at most beside the u32
+    # size, no reserved bits and an aligned word, as Linux checks.
+    pub fn valid(self: @WaitvEntry) -> bool
+        let size_ok: bool = (self.flags & FUTEX2_SIZE_MASK) == FUTEX2_SIZE_U32
+        let known: bool = (self.flags & ~(FUTEX2_SIZE_MASK | FUTEX2_PRIVATE)) == 0
+        size_ok and known and self.reserved == 0 and (self.uaddr & WORD_ALIGN) == 0
+
+    # Whether only this address space may wake it.
+    pub fn private(self: @WaitvEntry) -> bool
+        (self.flags & FUTEX2_PRIVATE) != 0
+
+    # Whether the word holds the value expected; one past a u32 never does.
+    pub fn matches(self: @WaitvEntry, word: u32) -> bool
+        self.val == (word as u64)
+
 # The command is not one this guest performs.
 pub enum FutexReject
     Unknown
@@ -54,6 +85,8 @@ pub struct Waiter
     bits: u64
     rank: i64               # the task's scheduling rank: higher wakes first
     seq: u64                # arrival: among equal ranks, lower wakes first
+    index: i64              # its entry in a futex_waitv vector, 0 for a plain wait
+    woken: bool             # a wake took it, not a drop
 
 impl Waiter
     # True when this row waits on `addr`; with `use_bits`, for one of `bits`.
@@ -118,10 +151,39 @@ pub fn has_waiter(rows: [Waiter], addr: u64) -> bool
 # Park `task` on `addr` at `rank` in the first free row, behind every
 # waiter already parked. The row, or None when the table is full.
 pub fn park_waiter(rows: [Waiter], task: i64, addr: u64, bits: u64, rank: i64) -> Option<i64>
+    park_entry(rows, task, addr, bits, rank, 0)
+
+# park_waiter for entry `index` of a futex_waitv vector.
+pub fn park_entry(
+    rows: [Waiter], task: i64, addr: u64, bits: u64, rank: i64, index: i64,
+) -> Option<i64>
     let at: i64 = first_free(rows)?
     let seq: u64 = next_seq(rows)
-    rows[at] = Waiter { live: true, task: task, addr: addr, bits: bits, rank: rank, seq: seq }
+    rows[at] = Waiter {
+        live: true, task: task, addr: addr, bits: bits, rank: rank, seq: seq, index: index,
+        woken: false,
+    }
     Some(at)
+
+# The entry that woke `task`: the index of its first row a wake took. Its
+# rows are all dropped, as one wake ends a futex_waitv.
+pub fn take_woken(rows: [Waiter], task: i64) -> Option<i64>
+    var found: Option<i64> = None
+    for i in 0..rows.len
+        if rows[i].task == task and (rows[i].live or rows[i].woken)
+            if rows[i].woken and found.is_none()
+                found = Some(rows[i].index)
+            rows[i].live = false
+            rows[i].woken = false
+    found
+
+# The free rows: how many entries a futex_waitv may park.
+pub fn free_rows(rows: [Waiter]) -> i64
+    var n: i64 = 0
+    for row in rows
+        if not row.live
+            n += 1
+    n
 
 fn first_free(rows: [Waiter]) -> Option<i64>
     for i in 0..rows.len
@@ -161,6 +223,7 @@ pub fn plan_wake(rows: [Waiter], addr: u64, limit: i64, bits: u64, use_bits: boo
             Some(i) => i
             None => return woken
         rows[at].live = false
+        rows[at].woken = true
         out[woken] = rows[at].task
         woken += 1
     woken

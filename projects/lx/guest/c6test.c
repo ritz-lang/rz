@@ -6270,6 +6270,53 @@ static void test_tsc_mode(void) {
     check("PR_TSC_SIGSEGV kills on RDTSC", (faulted & 0x7f) == SIGSEGV_K, faulted);
 }
 
+#define SYS_futex_waitv_K 449
+#define FUTEX_32_K 2
+
+struct futex_waitv_k { u64 val; u64 uaddr; u32 flags; u32 reserved; };
+
+/* LTP's futex_waitv01/02: a value that changed is EAGAIN, and a child
+   waiting on two shared words returns the index of the one woken. */
+static void test_futex_waitv(void) {
+    static int word;
+    struct futex_waitv_k one = {1, (u64)&word, FUTEX_32_K | FUTEX_PRIVATE_K, 0};
+    i64 r = sys5(SYS_futex_waitv_K, &one, 1, 0, 0, 0);
+    check("futex_waitv of a changed word", r == -EAGAIN, r);
+    one.flags = FUTEX_PRIVATE_K;
+    r = sys5(SYS_futex_waitv_K, &one, 1, 0, 0, 0);
+    check("futex_waitv without FUTEX_32", r == -EINVAL, r);
+    r = sys5(SYS_futex_waitv_K, &one, 129, 0, 0, 0);
+    check("futex_waitv of 129 words", r == -EINVAL, r);
+
+    int *words = (int *)sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_SHARED | MAP_ANON, -1, 0);
+    words[0] = 0;
+    words[1] = 0;
+    words[2] = 0;
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        struct futex_waitv_k two[2] = {
+            {0, (u64)&words[0], FUTEX_32_K, 0},
+            {0, (u64)&words[1], FUTEX_32_K, 0},
+        };
+        words[2] = 1;
+        i64 woke = sys5(SYS_futex_waitv_K, two, 2, 0, 0, 0);
+        sys1(SYS_exit, woke == 1 ? 0 : 10 + (int)(woke & 0x7f));
+    }
+    while (words[2] == 0) {
+        sys0(SYS_sched_yield);
+    }
+    i64 woken = 0;
+    for (int tries = 0; tries < 1000 && woken == 0; tries++) {
+        woken = sys6(SYS_futex, (i64)&words[1], FUTEX_WAKE_OP_K, 1, 0, 0, 0);
+        if (woken == 0) {
+            sys0(SYS_sched_yield);
+        }
+    }
+    int status = status_of(child);
+    check("futex_waitv returns the word woken", woken == 1 && status == 0, status);
+    sys2(SYS_munmap, words, 4096);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -6293,6 +6340,7 @@ int main(void) {
     test_misc_calls();
     test_capabilities();
     test_tsc_mode();
+    test_futex_waitv();
     test_futex();
     test_dev();
     test_proc();
