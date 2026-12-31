@@ -108,8 +108,44 @@ _REFUSE_AT = {
     "addr_of_minus_addr_of": ("    let d: i64 = ^@buf[3] - @buf[0]\n", "@u8"),
     "addr_of_times_int": ("    let d: i64 = ^@buf[3] * 2\n", "@u8"),
 }
-EVERY_REFUSED = {name: (_PTRS + body + "    0\n" + "\nfn main() -> i32\n    0\n", _NUMERIC + ty)
+_MAIN = "\nfn main() -> i32\n    0\n"
+EVERY_REFUSED = {name: (_PTRS + body + "    0\n" + _MAIN, _NUMERIC + ty)
                  for name, (body, ty) in _REFUSE_AT.items()}
+
+# §7.2: a pointer or reference beside a number is no comparison, but for a raw
+# `*T` beside an i64 or a u64, the address it is.
+_COMPARED = {
+    "ref_eq_int": ("n: i32, r: @i32", "^r == n", "@i32 with i32"),
+    "int_eq_ref": ("n: i32, r: @i32", "^n == r", "i32 with @i32"),
+    "ref_eq_literal": ("r: @i32", "^r == 1", "@i32 with i64"),
+    "mut_ref_lt_int": ("n: i32, r: @&i32", "^r < n", "@&i32 with i32"),
+    "ref_lt_float": ("x: f64, r: @f64", "^r < x", "@f64 with f64"),
+    "ref_eq_i64": ("n: i64, r: @i64", "^r == n", "@i64 with i64"),
+    "ptr_eq_i32": ("n: i32, p: *i32", "^p == n", "*i32 with i32"),
+    "ptr_ptr_ne_i32": ("n: i32, p: **i32", "^p != n", "**i32 with i32"),
+    "struct_ref_eq_int": ("n: i32, r: @S", "^r == n", "@S with i32"),
+}
+EVERY_REFUSED.update({
+    name: ("struct S\n    x: i32\n\n" + f"fn f({params}) -> bool\n    {test}\n" + _MAIN,
+           "cannot compare " + types_)
+    for name, (params, test, types_) in _COMPARED.items()})
+
+# `n`, the payload `match @&g` lends, is an `@&i32` (§8.2).
+_LENT = ("enum E\n    I(i32)\n    O\n\n"
+         "fn f(b: i32) -> {T}\n    var g: E = E.I(2)\n    match @&g\n"
+         "        I(n) => {ARM}\n        O => {ELSE}\n")
+_LENT_AT = {
+    "lent_eq": ("^b == n", "cannot compare i32 with @&i32"),
+    "lent_lt": ("^n < b", "cannot compare @&i32 with i32"),
+    "lent_times": ("b * ^n", _NUMERIC + "@&i32"),
+    "lent_over": ("b / ^n", _NUMERIC + "@&i32"),
+    "lent_minus": ("^b - n", "a reference is one value, not a buffer: `-` needs a `*T`; "
+                             "write `(p as *i32) - 1`"),
+}
+EVERY_REFUSED.update({
+    name: (_LENT.replace("{T}", "bool" if "compare" in message else "i32").replace("{ARM}", arm)
+           .replace("{ELSE}", "false" if "compare" in message else "0") + _MAIN, message)
+    for name, (arm, message) in _LENT_AT.items()})
 
 # Each accepted shape, run: `b - a` is 3 elements, `a + n` / `1 + a` step.
 _RUN = ("fn main() -> i32\n"
@@ -122,6 +158,16 @@ EVERY_RUNS = {
     "ptr_plus_int": (_RUN + "    *(a + n) as i32\n", 3),
     "ptr_minus_int": (_RUN + "    *(b - 1) as i32\n", 3),
     "int_plus_ptr": (_RUN + "    *(1 + a) as i32\n", 2),
+    # A count and a bool, whatever the pointers point at.
+    "diff_of_i64_ptrs": ("fn far(p: *i64, q: *i64) -> i64\n    q - p\n\n"
+                         "fn main() -> i32\n    var a: [3]i64 = [4, 5, 6]\n"
+                         "    far(@a[0], @a[2]) as i32\n", 2),
+    "bool_ptrs_compare": ("fn same(p: *bool, q: *bool) -> bool\n    p == q\n\n"
+                          "fn main() -> i32\n    var b: [2]bool = [true, false]\n"
+                          "    if same(@b[0], @b[0]) and not same(@b[0], @b[1]) then 5 else 0\n", 5),
+    "lent_reads": (_LENT.replace("{T}", "i32").replace("{ELSE}", "0").replace(
+        "{ARM}", "if *n < b and *n == 2 then (b + *n) * *n - b / *n else 0")
+        + "\nfn main() -> i32\n    f(4)\n", 10),
 }
 
 

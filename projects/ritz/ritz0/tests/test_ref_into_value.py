@@ -75,6 +75,19 @@ SLOTS = {
     "generic_instance": "fn g<T>(r: *T) -> T\n    return ^r\n\nfn f(r: {R}) -> C\n    g<C>(r)\n",
 }
 
+# `match @&g` lends its payload `n` as an `@&i32` (§8.2).
+LENT = """\
+enum EN
+    I(i32)
+    O
+
+fn f(b: i32) -> i32
+    var g: EN = EN.I(2)
+    match @&g
+        I(n) => {ARM}
+        O => 0
+"""
+
 # What the value is, rather than where it lands.
 SHAPES = {
     "self": "impl C\n    fn me(self: @C) -> C\n        return ^self\n",
@@ -117,6 +130,17 @@ SHAPES = {
     "ptr_ptr_field": "struct H\n    r: @**i32\n\nfn f(h: @H) -> i32\n    ^**h.r\n",
     "ptr_ptr_struct": "fn f(r: @**C) -> i32\n    val(^**r)\n",
     "ptr_ptr_method_argument": "fn f(r: @**C, d: C) -> i32\n    d.plus(^**r)\n",
+    # A binary is the pointer its operand is, so the slot refuses the whole of
+    # it; test_pointer_difference_typing.py has the operators that refuse the
+    # operand themselves.
+    "lent_payload_right": LENT.replace("{ARM}", "^b + n"),
+    "lent_payload_after_a_call": LENT.replace("{ARM}", "^val(C { x: 3 }) + n"),
+    "lent_payload_left": LENT.replace("{ARM}", "^n - b"),
+    "lent_payload_times": LENT.replace("{ARM}", "^n * b"),
+    "lent_payload_over": LENT.replace("{ARM}", "^n / b"),
+    "lent_payload_negated": LENT.replace("{ARM}", "^-n"),
+    "int_plus_reference": "fn f(b: i32, r: @i32) -> i32\n    ^b + r\n",
+    "int_plus_pointer": "fn f(b: i32, p: *i32) -> i32\n    ^b + p\n",
     "raw_ptr_ptr": "fn f(r: **i32) -> i32\n    ^*r\n",
     "reference_to_a_pointer": "fn f(r: @*i32) -> i32\n    ^*r\n",
 }
