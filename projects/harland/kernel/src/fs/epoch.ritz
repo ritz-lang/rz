@@ -1,0 +1,117 @@
+# epoch: when memory a lock-free reader may still be reading can be freed.
+#
+# An AP walks the runtime tree while the BSP changes it (docs/SMP_USER.md §2,
+# "Reading the runtime tree"). Neither waits for the other: a block the tree
+# is done with goes to the Limbo, and is freed once every read that began
+# before it went there is over.
+#
+#   reader: enter (its CPU's word = the epoch now), walk, leave (word = 0)
+#   writer: take the block out of every reader's reach, then retire it: its
+#           epoch is the one now, and the next one begins
+#
+# A read holds up a block when its word is not 0 and not past the block's
+# epoch. One that enters later takes a later epoch and cannot reach the block.
+# One that loaded the epoch just before it moved on and stored it just after
+# holds up more than it need, never less.
+#
+# Readers write only their own CPU's line. The BSP owns the rest.
+
+import ritzlib.memory { Allocator }
+import ritzlib.span { Span }
+import arch.x86_64.cpu_map { MAX_CPUS }
+
+# Blocks the Limbo holds. A read lasts microseconds, so more than a few wait
+# only when a host stops a guest's CPU inside one.
+pub const LIMBO_BLOCKS: i64 = 1024
+
+const LINE_WORDS: i64 = 8       # a cache line, so that no two CPUs share one
+const FIRST_EPOCH: u64 = 1      # 0 is "not reading"
+
+# One CPU's read: the epoch it began in, 0 when it is not reading.
+struct ReadMark
+    began: u64
+    pad: [LINE_WORDS - 1]u64
+
+pub struct Epochs
+    now: u64
+    marks: [MAX_CPUS]ReadMark
+
+impl Epochs
+    # No CPU reads yet.
+    pub fn start(self: @&Epochs)
+        self.now = FIRST_EPOCH
+        for cpu in 0..MAX_CPUS as i64
+            self.marks[cpu].began = 0
+
+    # CPU `cpu` begins a read. A full barrier: nothing it reads is read before
+    # its mark is there to see.
+    pub fn enter(self: @&Epochs, cpu: i32)
+        atomic_xchg(@self.marks[cpu].began, atomic_load(@self.now))
+
+    # CPU `cpu`'s read is over, and it keeps no pointer from it.
+    pub fn leave(self: @&Epochs, cpu: i32)
+        atomic_store(@self.marks[cpu].began, 0)
+
+    # End the epoch, and give the one that ended.
+    fn turn(self: @&Epochs) -> u64
+        atomic_fetch_add(@self.now, 1)
+
+    # The earliest epoch a read under way began in; the one now when no CPU
+    # reads.
+    fn oldest_read(self: @Epochs) -> u64
+        var oldest: u64 = atomic_load(@self.now)
+        for cpu in 0..MAX_CPUS as i64
+            let began: u64 = atomic_load(@self.marks[cpu].began)
+            if began != 0 and began < oldest
+                oldest = began
+        oldest
+
+struct RetiredBlock
+    bytes: Span<u8>
+    epoch: u64
+
+# The blocks that wait, oldest first, and `backing`, where they go back to.
+pub struct Limbo
+    epochs: Epochs
+    backing: Allocator
+    waiting: [LIMBO_BLOCKS]RetiredBlock
+    first: i64
+    count: i64
+
+impl Limbo
+    # Start empty, over `backing`.
+    pub fn start(self: @&Limbo, backing: Allocator)
+        self.epochs.start()
+        self.backing = backing
+        self.first = 0
+        self.count = 0
+
+    # Free `bytes`, a block of `backing`, once no read can still reach them, at once
+    # when none is under way. False, and the block still the caller's, when
+    # LIMBO_BLOCKS already wait on a read: try again.
+    pub fn retire(self: @&Limbo, bytes: Span<u8>) -> bool
+        if self.count == LIMBO_BLOCKS
+            self.reclaim()
+            if self.count == LIMBO_BLOCKS
+                return false
+        let place: i64 = (self.first + self.count) % LIMBO_BLOCKS
+        self.waiting[place] = RetiredBlock { bytes: bytes, epoch: self.epochs.turn() }
+        self.count += 1
+        self.reclaim()
+        true
+
+    # Free every block no read can still reach.
+    pub fn reclaim(self: @&Limbo)
+        if self.count == 0
+            return
+        let oldest: u64 = self.epochs.oldest_read()
+        while self.count > 0 and self.waiting[self.first].epoch < oldest
+            let block: RetiredBlock = self.waiting[self.first]
+            self.first = (self.first + 1) % LIMBO_BLOCKS
+            self.count -= 1
+            let release: fn(*u8, *u8, i64) -> i32 = self.backing.free
+            release(self.backing.ctx, block.bytes.ptr, block.bytes.len)
+
+    # How many blocks wait on a read.
+    pub fn waits(self: @Limbo) -> i64
+        self.count
