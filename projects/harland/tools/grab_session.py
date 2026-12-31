@@ -29,6 +29,7 @@ a second later:
   a park beside an empty pipe lasts its deadline; one beside a readable
     pipe, or the terminal once a line is typed, ends there
   a task reads the typed line while another waits for the fixture's /slow
+  two tasks wait for a /slow each, and each has its reply when it comes
 """
 
 from __future__ import annotations
@@ -126,7 +127,7 @@ def grab_checks(guest: Guest, http_port: int, tls_port: int) -> None:
 WAIT_ASK = b"[net_wait_test] type a line"
 WAIT_ASKS = 2
 WAIT_TYPE_AFTER_S = 1.0
-WAIT_CHECKS = ("idle pipe", "ready pipe", "typed", "tasks")
+WAIT_CHECKS = ("idle pipe", "ready pipe", "typed", "tasks", "reads")
 
 
 def wait_check(guest: Guest, http_port: int) -> None:

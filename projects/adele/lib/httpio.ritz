@@ -1,4 +1,4 @@
-# HTTP/1.1 on a TLS stream: one POST or GET, and the WebSocket upgrade.
+# HTTP/1.1 on a stream: one POST or GET, and the WebSocket upgrade.
 #
 # The upgrade stays on the same stream. A request reads its body and the caller
 # drops the stream, which closes the socket.
@@ -11,7 +11,7 @@ import ritzlib.span { span_from_ptr, span_from_strview }
 import ritzlib.string { String, string_from, string_from_bytes, string_new }
 import ritzlib.strview { StrView }
 
-import cryptosec.tls13_stream { Read, TlsError, TlsStream, Write }
+import http.stream { Stream, StreamError }
 
 import lib.error { RunError, connect_err, login_err, socket_err }
 import lib.frame { accept_value }
@@ -31,7 +31,7 @@ pub struct Upgrade
 # One request to the room's server and its whole response, each on a
 # connection of its own.
 pub trait Exchange
-    fn exchange(self: @&Self, request: StrView) -> Result<HttpReply, RunError>
+    async fn exchange(self: @&Self, request: StrView) -> Result<HttpReply, RunError>
 
 # A POST with an optional bearer. The caller clears the result if it holds a secret.
 pub fn post_request(host: StrView, target: StrView, content_type: StrView, body: StrView, bearer: StrView) -> String
@@ -65,14 +65,14 @@ pub fn get_request(host: StrView, target: StrView, bearer: StrView) -> String
     out
 
 # Write `request` and read one response, including its body.
-pub fn http_roundtrip<S: Read + Write>(conn: @&TlsStream<S>, request: StrView) -> Result<HttpReply, RunError>
-    match await conn.write(span_from_strview(request))
+pub async fn http_roundtrip<S: Stream>(conn: @&S, request: StrView) -> Result<HttpReply, RunError>
+    match await conn.write_all(span_from_strview(request))
         Ok(_) => pass
         Err(_) => return Err(connect_err("the request was not sent"))
-    read_reply(conn)
+    await read_reply(conn)
 
-fn read_reply<S: Read + Write>(conn: @&TlsStream<S>) -> Result<HttpReply, RunError>
-    let head: Head = read_head(conn)?
+async fn read_reply<S: Stream>(conn: @&S) -> Result<HttpReply, RunError>
+    let head: Head = (await read_head(conn))?
     let n: i64 = match content_length(head.header.as_view())
         Some(v) => v
         None => return Err(login_err("the response had no length"))
@@ -80,20 +80,22 @@ fn read_reply<S: Read + Write>(conn: @&TlsStream<S>) -> Result<HttpReply, RunErr
         return Err(login_err("the response was too large"))
     var body: Vec<u8> = head.rest
     while body.len < n
-        let got: i64 = pull(conn, @&body, n)?
+        let got: i64 = (await pull(conn, @&body, n))?
         if got == 0
             return Err(login_err("the response ended early"))
     body.truncate(n)
     Ok(HttpReply { status: head.status, body: string_from_bytes(span_from_ptr<u8>(body.as_ptr(), body.len)) })
 
 # The opening handshake. `target` carries the token and must not be logged.
-pub fn upgrade<S: Read + Write>(conn: @&TlsStream<S>, host: StrView, target: StrView) -> Result<Upgrade, RunError>
+pub async fn upgrade<S: Stream>(
+    conn: @&S, host: StrView, target: StrView
+) -> Result<Upgrade, RunError>
     let key: String = ws_key()?
     let request: String = upgrade_request(host, target, key.as_view())
-    match await conn.write(span_from_strview(request.as_view()))
+    match await conn.write_all(span_from_strview(request.as_view()))
         Ok(_) => pass
         Err(_) => return Err(socket_err("the websocket handshake was not sent"))
-    let head: Head = read_head(conn)?
+    let head: Head = (await read_head(conn))?
     if head.status != 101
         return Err(socket_err("the websocket upgrade was refused"))
     let want: String = accept_value(key.as_view())
@@ -126,7 +128,7 @@ struct Head
     header: String
     rest: Vec<u8>
 
-fn read_head<S: Read + Write>(conn: @&TlsStream<S>) -> Result<Head, RunError>
+async fn read_head<S: Stream>(conn: @&S) -> Result<Head, RunError>
     var buf: Vec<u8> = vec_new<u8>()
     loop
         let end: i64 = header_end(@buf)
@@ -134,7 +136,7 @@ fn read_head<S: Read + Write>(conn: @&TlsStream<S>) -> Result<Head, RunError>
             return split_head(@buf, end)
         if buf.len >= MAX_HEAD
             return Err(socket_err("the response header was too large"))
-        let got: i64 = pull(conn, @&buf, MAX_HEAD)?
+        let got: i64 = (await pull(conn, @&buf, MAX_HEAD))?
         if got == 0
             return Err(socket_err("the response ended during the header"))
 
@@ -150,7 +152,7 @@ fn split_head(buf: @Vec<u8>, end: i64) -> Result<Head, RunError>
         i += 1
     Ok(Head { status: status, header: header, rest: rest })
 
-fn pull<S: Read + Write>(conn: @&TlsStream<S>, buf: @&Vec<u8>, cap: i64) -> Result<i64, RunError>
+async fn pull<S: Stream>(conn: @&S, buf: @&Vec<u8>, cap: i64) -> Result<i64, RunError>
     if buf.len >= cap
         return Ok(0)
     var tmp: [4096]u8
@@ -167,10 +169,10 @@ fn pull<S: Read + Write>(conn: @&TlsStream<S>, buf: @&Vec<u8>, cap: i64) -> Resu
         i += 1
     Ok(n)
 
-fn read_failed(e: TlsError) -> RunError
+fn read_failed(e: StreamError) -> RunError
     match e
-        TlsError.Io(_) => socket_err("the socket failed")
-        _ =>
+        Failed(_) => socket_err("the socket failed")
+        Closed =>
             let why: String = e.describe()
             socket_err(why.as_view())
 

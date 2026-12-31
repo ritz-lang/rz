@@ -13,6 +13,10 @@
 # call sleeps on the exchange until it is done, as it reads. Under a task
 # the runtime runs the program's other tasks meanwhile, and sleeps on the
 # exchange and on what those tasks wait for in one park (sleep_on_exchange).
+# A program with several tasks on the network awaits `open`, `receive` and
+# `send`, which suspend the task. `connect`, `read` and `write_all` are the
+# same calls made in place: a second task's wait in place holds up the
+# first's return until it is over.
 #
 # netd can crash, and svcd then starts another. The kernel posts that once
 # on the exchange, and unmaps the dead netd's rings a second later. So the
@@ -184,16 +188,16 @@ pub fn park_exchange(ms: u64, what: ParkFor) -> Result<(), NetError>
 # `deadline` passes. Err(TimedOut) when the deadline has passed.
 # Err(ServiceGone) when netd's exit retired the exchange, which is then
 # detached: the next net_attach attaches afresh.
-fn wait_for_event(deadline: Option<i64>) -> Result<(), NetError>
+async fn wait_for_event(deadline: Option<i64>) -> Result<(), NetError>
     wake_netd()
-    park_until(deadline, ParkFor.Events)
+    await park_until(deadline, ParkFor.Events)
 
 # Park until the request ring drains, the exchange is retired, or `deadline`
 # passes.
-fn wait_for_writer(deadline: Option<i64>) -> Result<(), NetError>
-    park_until(deadline, ParkFor.RingSpace)
+async fn wait_for_writer(deadline: Option<i64>) -> Result<(), NetError>
+    await park_until(deadline, ParkFor.RingSpace)
 
-fn park_until(deadline: Option<i64>, what: ParkFor) -> Result<(), NetError>
+async fn park_until(deadline: Option<i64>, what: ParkFor) -> Result<(), NetError>
     let ms: u64 = match park_slice(deadline)
         Some(left) => left
         None => return Err(NetError.TimedOut)
@@ -264,6 +268,12 @@ impl BlockingTcp
     # it has not within `timeout_ms`. Every later read and write is bounded by
     # the same timeout. net_init must have run.
     pub fn connect(addr: SocketAddr, timeout_ms: Option<i64>) -> Result<BlockingTcp, NetError>
+        await BlockingTcp.open(addr, timeout_ms)
+
+    # `connect` for a task, which it suspends.
+    pub async fn open(
+        addr: SocketAddr, timeout_ms: Option<i64>
+    ) -> Result<BlockingTcp, NetError>
         check_service()?
         let deadline: Option<i64> = deadline_after(timeout_ms)
         loop
@@ -274,7 +284,7 @@ impl BlockingTcp
                             return Ok(BlockingTcp { stream: stream, timeout_ms: timeout_ms })
                         None => pass
                 Err(error) => return Err(error)
-            wait_for_event(deadline)?
+            (await wait_for_event(deadline))?
 
     # Bound later reads and writes by `timeout_ms`. None waits without a bound.
     pub fn set_timeout(self: @&BlockingTcp, timeout_ms: Option<i64>)
@@ -284,6 +294,10 @@ impl BlockingTcp
     # the stream. Err(TimedOut) is no bytes within the timeout. Err(ServiceGone)
     # is netd gone: the exchange was retired, and the read does not park again.
     pub fn read(self: @&BlockingTcp, buf: [u8]) -> Result<i64, NetError>
+        await self.receive(buf)
+
+    # `read` for a task, which it suspends.
+    pub async fn receive(self: @&BlockingTcp, buf: [u8]) -> Result<i64, NetError>
         if buf.len == 0
             return Ok(0)
         # Gone or not, the bytes the stream already holds are read first.
@@ -296,11 +310,15 @@ impl BlockingTcp
                         Some(n) => return Ok(n)
                         None => pass
                 Err(error) => return Err(error)
-            wait_for_event(deadline)?
+            (await wait_for_event(deadline))?
 
     # Queue every byte of `data`, waiting while the request ring is full.
     # Err(TimedOut) when the ring has not drained within the timeout.
     pub fn write_all(self: @&BlockingTcp, data: [u8]) -> Result<(), NetError>
+        await self.send(data)
+
+    # `write_all` for a task, which it suspends.
+    pub async fn send(self: @&BlockingTcp, data: [u8]) -> Result<(), NetError>
         check_service()?
         var sent: i64 = 0
         let deadline: Option<i64> = deadline_after(self.timeout_ms)
@@ -309,5 +327,5 @@ impl BlockingTcp
             sent += n
             wake_netd()
             if n == 0
-                wait_for_writer(deadline)?
+                (await wait_for_writer(deadline))?
         Ok(())

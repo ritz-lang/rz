@@ -1,19 +1,28 @@
-# The room's WebSocket: the events its frames carry for this agent, and
-# the text frames the agent sends.
-import ritzlib.errno { Errno }
-import ritzlib.gvec { Vec, vec_new }
+# The room's WebSocket, shared by the session's tasks: one reads it, one
+# writes it, one keeps it alive, and the room loop takes what the room said
+# and queues what it is told.
+#
+# A ping is answered by the task that reads it, whatever the room loop is
+# waiting for.
+import ritzlib.async.queue { TaskQueue }
+import ritzlib.async.runtime { TaskWaiter, pause, reached }
+import ritzlib.deque { VecDeque }
+import ritzlib.gvec { Vec }
+import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.random { random_fill }
 import ritzlib.result { Result }
-import ritzlib.span { span_from_ptr, span_from_strview, span_from_vec }
-import ritzlib.string { String, string_new }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
 
-import cryptosec.tls13_stream { Read, TlsError, TlsStream, Write }
+import http.stream { Stream }
 
 import lib.approval { Reply }
 import lib.chat { Gate, Inbound, classify_frame, json_pong }
 import lib.error { RunError, socket_err }
+import lib.events { json_ping }
 import lib.frame {
     Frame, FrameError, client_frame, describe_head, frame_size, is_close, is_continuation, is_ping,
     is_pong, is_text, payload_text, try_server_frame,
@@ -22,12 +31,26 @@ import lib.frame {
 const OP_TEXT: u8 = 1
 const OP_PONG: u8 = 10
 
-# What one read of the socket meant for this agent.
-pub enum Event
-    None
+const NOT_SENT: StrView = "the frame was not sent"
+
+# The Linux agent's keep-alive interval.
+pub const PING_MS: i64 = 10000
+
+# How long the server may take none of a frame before the socket has failed.
+pub const WRITE_LIMIT_MS: i64 = 30000
+
+# What the room says to the room loop.
+pub enum RoomWord
     Closed
     Chat(String)
     Reply(Reply)
+
+# What one frame from the server means for this agent.
+pub enum Event
+    Word(RoomWord)
+    Ping(Vec<u8>)               # a WebSocket ping, with the payload its pong carries
+    JsonPing
+    Ignored
 
 # Bytes read from the socket and not yet taken as frames.
 pub struct Inbox
@@ -39,63 +62,46 @@ impl Inbox
     pub fn new(pending: Vec<u8>) -> Inbox
         Inbox { data: pending, off: 0 }
 
-# Read what the socket has into `inbox`: false once the server has closed.
-pub fn pull_socket<S: Read + Write>(conn: @&TlsStream<S>, inbox: @&Inbox) -> Result<bool, RunError>
-    var tmp: [4096]u8
-    match await conn.read(@tmp)
-        Ok(n) =>
-            if n == 0
-                return Ok(false)
-            var i: i64 = 0
-            while i < n
-                inbox.data.push(tmp[i])
-                i += 1
-            Ok(true)
-        Err(e) =>
-            if quiet(e)
-                return Ok(true)
-            Err(socket_err("the socket failed"))
+    # Add `bytes`, read after what is held.
+    pub fn push(self: @&Inbox, bytes: [u8])
+        for b in bytes
+            self.data.push(b)
 
-fn quiet(e: TlsError) -> bool
-    match e
-        TlsError.Io(err) =>
-            match err
-                Errno.TimedOut => true
-                Errno.Again => true
-                _ => false
-        _ => false
+    # The next whole frame, as an event for the peer `self_id` under `gate`;
+    # None until the rest of it has been read. Err for a frame that breaks
+    # the protocol, or a message split across frames.
+    pub fn next(self: @&Inbox, self_id: StrView, gate: Gate) -> Result<Option<Event>, RunError>
+        let held: [u8] = span_from_vec<u8>(@self.data)
+        let pending: [u8] = held.from(self.off)
+        let parsed: Option<Frame> = match try_server_frame(pending)
+            Ok(found) => found
+            Err(why) => return Err(refused(why, pending))
+        let frame: Frame = match parsed
+            Some(f) => f
+            None => return Ok(None)
+        self.off += frame_size(@frame)
+        if self.off >= self.data.len
+            self.data.clear()
+            self.off = 0
+        if is_close(frame.opcode)
+            return Ok(Some(Event.Word(RoomWord.Closed)))
+        if is_ping(frame.opcode)
+            return Ok(Some(Event.Ping(frame.payload)))
+        if is_pong(frame.opcode)
+            return Ok(Some(Event.Ignored))
+        if is_text(frame.opcode) and frame.fin
+            let text: String = payload_text(@frame)
+            return Ok(Some(event_of(text.as_view(), self_id, gate)))
+        if is_continuation(frame.opcode) or is_text(frame.opcode)
+            return Err(socket_err("a split websocket message was refused"))
+        Ok(Some(Event.Ignored))
 
-# The next whole frame in `inbox`, as an event; a ping is answered here.
-pub fn take_event<S: Read + Write>(
-    conn: @&TlsStream<S>,
-    inbox: @&Inbox,
-    self_id: StrView,
-    gate: Gate
-) -> Result<Event, RunError>
-    let pending: [u8] = span_from_ptr<u8>(inbox.data.as_ptr() + inbox.off, inbox.data.len - inbox.off)
-    let parsed: Option<Frame> = match try_server_frame(pending)
-        Ok(found) => found
-        Err(why) => return Err(refused(why, pending))
-    let frame: Frame = match parsed
-        Some(f) => f
-        None => return Ok(Event.None)
-    inbox.off += frame_size(@frame)
-    if inbox.off >= inbox.data.len
-        inbox.data.clear()
-        inbox.off = 0
-    if is_close(frame.opcode)
-        return Ok(Event.Closed)
-    if is_ping(frame.opcode)
-        send_bytes(conn, OP_PONG, span_from_vec<u8>(@frame.payload))?
-        return Ok(Event.None)
-    if is_pong(frame.opcode)
-        return Ok(Event.None)
-    if is_text(frame.opcode) and frame.fin
-        let text: String = payload_text(@frame)
-        return classify_event(conn, text.as_view(), self_id, gate)
-    if is_continuation(frame.opcode) or is_text(frame.opcode)
-        return Err(socket_err("a split websocket message was refused"))
-    Ok(Event.None)
+fn event_of(text: StrView, self_id: StrView, gate: Gate) -> Event
+    match classify_frame(text, self_id, gate)
+        Inbound.Chat(msg) => Event.Word(RoomWord.Chat(msg))
+        Inbound.Reply(reply) => Event.Word(RoomWord.Reply(reply))
+        Inbound.JsonPing => Event.JsonPing
+        Inbound.Ignore => Event.Ignored
 
 # The error for the refused frame at the front of `pending`: the rule it broke
 # and its header, never its payload.
@@ -105,39 +111,187 @@ pub fn refused(why: FrameError, pending: [u8]) -> RunError
     format_into(@&text, "the websocket frame was refused: {why.reason()} ({head.as_view()})")
     socket_err(text.as_view())
 
-fn classify_event<S: Read + Write>(
-    conn: @&TlsStream<S>,
-    text: StrView,
-    self_id: StrView,
-    gate: Gate
-) -> Result<Event, RunError>
-    match classify_frame(text, self_id, gate)
-        Inbound.Chat(msg) => Ok(Event.Chat(msg))
-        Inbound.Reply(reply) => Ok(Event.Reply(reply))
-        Inbound.JsonPing =>
-            let pong: String = json_pong()
-            send_text(conn, pong.as_view())?
-            Ok(Event.None)
-        Inbound.Ignore => Ok(Event.None)
+# What the session's tasks share: the room's words waiting for the room loop,
+# and the frames waiting for the socket.
+pub struct Link
+    words: VecDeque<RoomWord>
+    frames: TaskQueue<Vec<u8>>  # whole masked frames, in the order they are sent
+    writing: Option<Instant>    # when the frame being written was begun
+    failure: String             # why the socket failed, "" while it works
+    ended: bool                 # the server sends nothing more
+    news: bool                  # something here changed since `stirred` last said so
+    room_loop: TaskWaiter
+    flusher: TaskWaiter
 
-# Send `text` as one text frame.
-pub fn send_text<S: Read + Write>(conn: @&TlsStream<S>, text: StrView) -> Result<(), RunError>
-    send_bytes(conn, OP_TEXT, span_from_strview(text))
+impl Link
+    # Nothing heard, and nothing to send.
+    pub fn new() -> Link
+        Link {
+            words: VecDeque.new(), frames: TaskQueue.new(), writing: None, failure: string_new(),
+            ended: false, news: false, room_loop: TaskWaiter.new(), flusher: TaskWaiter.new(),
+        }
 
-fn send_bytes<S: Read + Write>(conn: @&TlsStream<S>, opcode: u8, payload: [u8]) -> Result<(), RunError>
-    var mask: [4]u8
-    match random_fill(@mask)
-        Ok(_) => pass
-        Err(_) => return Err(socket_err("the frame could not be masked"))
-    let frame: Vec<u8> = match client_frame(opcode, payload, mask)
-        Ok(bytes) => bytes
-        Err(_) => return Err(socket_err("the frame could not be built"))
-    match await conn.write(span_from_vec<u8>(@frame))
-        Ok(_) => Ok(())
-        Err(_) => Err(socket_err("the frame was not sent"))
+    fn stir(self: @&Link)
+        self.news = true
+        self.room_loop.wake()
 
-# Send each of `frames` as a text frame.
-pub fn send_all<S: Read + Write>(conn: @&TlsStream<S>, frames: Vec<String>) -> Result<(), RunError>
-    for i in 0..frames.len
-        send_text(conn, frames[i].as_view())?
-    Ok(())
+    # The socket is of no more use, because of `why`; the first reason stands.
+    pub fn fail(self: @&Link, why: StrView)
+        if self.failure.is_empty()
+            self.failure = string_from(why)
+        self.frames.close()
+        self.flusher.wake()
+        self.stir()
+
+    # Err once the socket has failed.
+    pub fn check(self: @Link) -> Result<(), RunError>
+        if self.failure.is_empty()
+            return Ok(())
+        Err(socket_err(self.failure.as_view()))
+
+    # The next thing the room said, or None. Never waits.
+    pub fn take_word(self: @&Link) -> Option<RoomWord>
+        self.words.pop_front()
+
+    # True once the server has ended the stream: nothing more will be heard.
+    pub fn is_ended(self: @Link) -> bool
+        self.ended
+
+    # Half a poll source, for the room loop: true when there is news it has
+    # not been told of. Otherwise news wakes the running task, which goes on
+    # to park on what else it waits for.
+    pub fn stirred(self: @&Link) -> bool
+        if self.news
+            self.news = false
+            return true
+        self.room_loop.listen()
+        false
+
+    # Queue `text` as one text frame. Err once the socket has failed.
+    pub fn send_text(self: @&Link, text: StrView) -> Result<(), RunError>
+        self.send_frame(OP_TEXT, span_from_strview(text))
+
+    # Queue each of `texts` as a text frame.
+    pub fn send_all(self: @&Link, texts: Vec<String>) -> Result<(), RunError>
+        for i in 0..texts.len
+            self.send_text(texts[i].as_view())?
+        Ok(())
+
+    fn send_frame(self: @&Link, opcode: u8, payload: [u8]) -> Result<(), RunError>
+        var mask: [4]u8
+        match random_fill(@mask)
+            Ok(_) => pass
+            Err(_) => return Err(socket_err("the frame could not be masked"))
+        let frame: Vec<u8> = match client_frame(opcode, payload, mask)
+            Ok(bytes) => bytes
+            Err(_) => return Err(socket_err("the frame could not be built"))
+        match self.frames.push(frame)
+            Ok(_) => Ok(())
+            Err(_) => Err(socket_err(NOT_SENT))
+
+    # A poll source: Pending until every queued frame has been written, the
+    # socket has failed or `deadline` has passed.
+    pub fn flushed(self: @&Link, deadline: Instant) -> Option<()>
+        if self.frames.is_empty() and self.writing.is_none()
+            return Some(())
+        if not self.failure.is_empty()
+            return Some(())
+        self.flusher.listen()
+        reached(deadline)
+
+    # True when the server has not taken the frame being written in `limit_ms`.
+    fn is_stuck(self: @Link, limit_ms: i64) -> bool
+        match self.writing
+            Some(since) => since.elapsed().as_millis() >= limit_ms
+            None => false
+
+    # Take every whole frame in `inbox`, answering its pings here. False once
+    # nothing after them is to be read.
+    fn hear(self: @&Link, inbox: @&Inbox, self_id: StrView, gate: Gate) -> bool
+        loop
+            let found: Option<Event> = match inbox.next(self_id, gate)
+                Ok(event) => event
+                Err(why) =>
+                    self.fail(why.text())
+                    return false
+            let event: Event = match found
+                Some(e) => e
+                None => return true
+            let sent: Result<(), RunError> = match event
+                Word(word) =>
+                    if self.post(word)
+                        return false
+                    Ok(())
+                Ping(payload) => self.send_frame(OP_PONG, span_from_vec<u8>(@payload))
+                JsonPing =>
+                    let pong: String = json_pong()
+                    self.send_text(pong.as_view())
+                Ignored => Ok(())
+            match sent
+                Ok(_) => pass
+                Err(why) =>
+                    self.fail(why.text())
+                    return false
+
+    # Hand `word` to the room loop. True when it is the room's last.
+    fn post(self: @&Link, word: RoomWord) -> bool
+        let last: bool = match @word
+            Closed => true
+            Chat(_) => false
+            Reply(_) => false
+        if not self.words.push_back(word)
+            self.fail("the room's message did not fit in memory")
+            return true
+        self.stir()
+        last
+
+    # The task that sends a JSON ping every `ping_ms`, and gives up a socket
+    # that has not taken a frame in `limit_ms`.
+    pub async fn keep_alive(self: @&Link, ping_ms: i64, limit_ms: i64)
+        loop
+            await pause(duration_ms(ping_ms))
+            if self.is_stuck(limit_ms)
+                self.fail(NOT_SENT)
+                return
+            let ping: String = json_ping()
+            match self.send_text(ping.as_view())
+                Ok(_) => pass
+                Err(_) => return
+
+# The task that reads the socket: what the server sends goes to `link` until
+# it closes, ends the stream or fails. `pending` is what was read past the
+# upgrade's response.
+pub async fn read_room<S: Stream>(
+    conn: @&S, link: @&Link, pending: Vec<u8>, self_id: StrView, gate: Gate
+)
+    var inbox: Inbox = Inbox.new(pending)
+    var buf: [4096]u8
+    let chunk: [u8] = @buf
+    while link.hear(@&inbox, self_id, gate)
+        match await conn.read(chunk)
+            Ok(n) =>
+                if n == 0
+                    link.ended = true
+                    link.stir()
+                    return
+                inbox.push(chunk[0..n])
+            Err(_) =>
+                link.fail("the socket failed")
+                return
+
+# The task that writes the socket: `link`'s frames, one at a time and in
+# order, until the socket fails.
+pub async fn write_room<S: Stream>(conn: @&S, link: @&Link)
+    loop
+        let frame: Vec<u8> = match await link.frames.received()
+            Some(bytes) => bytes
+            None => return
+        link.writing = Some(Instant.now())
+        match await conn.write_all(span_from_vec<u8>(@frame))
+            Ok(_) => pass
+            Err(_) =>
+                link.fail(NOT_SENT)
+                return
+        link.writing = None
+        if link.frames.is_empty()
+            link.flusher.wake()

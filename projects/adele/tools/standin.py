@@ -30,6 +30,8 @@
 # The test's own endpoints, plain JSON on the same port:
 #   POST /standin/chat {"room": R, "text": T}  a human's chat to every socket
 #                                              joined to R: {"delivered": k}
+#   POST /standin/ping {"room": R}  a websocket ping to the room's one socket:
+#                                  {"pong_ms": how long the pong took, or null}
 #   GET  /standin/replies?room=R   {"replies": [final answer texts, in order],
 #                                   "frames": [every other frame adele sent]}
 #   GET  /standin/stats            request counts
@@ -616,6 +618,9 @@ def take_frame(buf):
     return bool(b0 & 0x80), b0 & 0x0F, payload, at + 4 + n
 
 
+PONG_LIMIT_S = 8                # how long /standin/ping waits for the pong
+
+
 class Peer:
     """One joined websocket. One SSL object must not be read and written at
     once from two threads, so every read and write holds `lock`; the
@@ -626,6 +631,16 @@ class Peer:
         self.room = room
         self.peer_id = peer_id
         self.lock = threading.Lock()
+        self.ponged = threading.Event()
+
+    def ping(self, limit_s):
+        """Ping the peer: how long its pong took in ms, or None past limit_s."""
+        self.ponged.clear()
+        sent = time.monotonic()
+        self.send(OP_PING, b"standin")
+        if not self.ponged.wait(limit_s):
+            return None
+        return int((time.monotonic() - sent) * 1000)
 
     def send(self, opcode, payload):
         with self.lock:
@@ -808,6 +823,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.mcp("agast_calls")
             if path == "/standin/chat":
                 return self.deliver()
+            if path == "/standin/ping":
+                return self.ping_room()
             if path.startswith("/oauth/token"):
                 self.state.bump("login_calls")
                 self.body()
@@ -935,6 +952,14 @@ class Handler(BaseHTTPRequestHandler):
         self.state.bump("chats_delivered", sent)
         self.reply(200, {"delivered": sent})
 
+    def ping_room(self):
+        """How long the room's one peer takes to answer a websocket ping."""
+        body = self.json_body() or {}
+        peers = self.state.peers(str(body.get("room", "")))
+        if len(peers) != 1:
+            return self.reply(409, {"detail": "%d peers in the room" % len(peers)})
+        self.reply(200, {"pong_ms": peers[0].ping(PONG_LIMIT_S)})
+
     def websocket(self, path):
         parts = [unquote(p) for p in path.split("/") if p]
         key = self.headers.get("Sec-WebSocket-Key", "")
@@ -989,6 +1014,7 @@ class Handler(BaseHTTPRequestHandler):
                 peer.send(OP_PONG, payload)
                 continue
             if opcode == OP_PONG:
+                peer.ponged.set()
                 continue
             if opcode in (OP_TEXT, OP_BINARY):
                 parts = [payload]
