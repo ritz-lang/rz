@@ -5997,6 +5997,280 @@ static void test_process_relations(void) {
 /* Futex argument checks as LTP's futex_cmp_requeue02/03 and futex_wake05
    make them: a shared futex's word must be readable, any word aligned,
    and a requeue's counts not negative. */
+/* --- PROT_EXEC: a fetch from a page without it is SIGSEGV at that page. */
+
+#define PROT_EXEC_K 4
+#define PROT_RX (PROT_READ | PROT_EXEC_K)
+#define PROT_RWX (PROT_RW | PROT_EXEC_K)
+#define SEGV_ACCERR_K 2
+#define BUS_ADRERR_K 2
+#define RAN 42
+/* Open to read and write, made or emptied. */
+#define OPEN_FRESH 0x242
+/* Byte offsets in ucontext_t of the saved rax and rip. */
+#define UC_RAX 144
+#define UC_RIP 168
+
+/* mov $42, %eax; ret */
+static const unsigned char run_code[6] = {0xb8, RAN, 0, 0, 0, 0xc3};
+
+static volatile int fault_sig, fault_code;
+static volatile u64 fault_at, fault_rip;
+u64 fetch_sp;
+
+/* Return into `at`, and give the eax it returns, or -1 when it faults. */
+i64 return_into(const void *at);
+void fetch_out(void);
+__asm__(".text\n.globl return_into\nreturn_into:\n"
+        " push %rbx\n push %rbp\n push %r12\n push %r13\n push %r14\n push %r15\n"
+        " mov %rsp, fetch_sp(%rip)\n"
+        " call 1f\n jmp fetch_out\n"
+        "1: push %rdi\n ret\n"
+        ".globl fetch_out\nfetch_out:\n mov fetch_sp(%rip), %rsp\n"
+        " pop %r15\n pop %r14\n pop %r13\n pop %r12\n pop %rbp\n pop %rbx\n"
+        " cltq\n ret\n");
+
+static void on_fetch_fault(int sig, void *info, void *uc) {
+    char *saved = (char *)uc;
+    fault_sig = sig;
+    fault_code = ((int *)info)[2];
+    fault_at = ((u64 *)info)[2];
+    fault_rip = *(u64 *)(saved + UC_RIP);
+    *(u64 *)(saved + UC_RAX) = (u64)-1;
+    *(u64 *)(saved + UC_RIP) = (u64)fetch_out;
+}
+
+static int runs(const void *at) {
+    fault_sig = 0;
+    return return_into(at) == RAN && fault_sig == 0;
+}
+
+/* Whether returning into `at` is `sig` with `code`, raised at `at` by the
+   instruction there. */
+static int fetch_faults(const void *at, int sig, int code) {
+    fault_sig = 0;
+    return return_into(at) == -1 && fault_sig == sig && fault_code == code && fault_at == (u64)at
+        && fault_rip == (u64)at;
+}
+
+static int no_exec(const void *at) {
+    return fetch_faults(at, 11, SEGV_ACCERR_K);
+}
+
+static void put_code(char *at) {
+    for (u64 i = 0; i < sizeof run_code; i++) {
+        at[i] = (char)run_code[i];
+    }
+}
+
+/* The signal a forked child that stores to `p` dies of, 0 when it exits. */
+static i64 store_dies_of(volatile char *p) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        set_default(11);
+        *p = 1;
+        sys1(SYS_exit, 0);
+    }
+    return status_of(child) & 0x7f;
+}
+
+static void test_no_exec_maps(void) {
+    char *map = anon(1, PROT_RW, 0);
+    put_code(map);
+    check("a return into a read-write page is SIGSEGV there", no_exec(map), fault_sig);
+    i64 r = sys3(SYS_mprotect, map, PAGE, PROT_RX);
+    check("the page runs after mprotect allows it", r == 0 && runs(map), fault_sig);
+    r = sys3(SYS_mprotect, map, PAGE, PROT_RW);
+    check("and not after mprotect takes it back", r == 0 && no_exec(map), fault_sig);
+    sys3(SYS_mprotect, map, PAGE, PROT_READ);
+    check("a read-only page does not run", no_exec(map), fault_sig);
+    sys3(SYS_mprotect, map, PAGE, PROT_NONE);
+    check("nor one with no access", no_exec(map), fault_sig);
+    sys2(SYS_munmap, map, PAGE);
+
+    map = anon(1, PROT_NONE, 0);
+    check("nor one with no access and no memory yet", no_exec(map), fault_code);
+    sys2(SYS_munmap, map, PAGE);
+    check("a fetch where nothing is mapped", fetch_faults(map, 11, 1), fault_code);
+
+    map = anon(2, PROT_RWX, 0);
+    put_code(map);
+    check("a page mapped executable runs", runs(map), fault_sig);
+    char *moved = remap(map, 1, 3, MREMAP_MAYMOVE, 0);
+    check("and runs where mremap moves it", mapped(moved) && runs(moved), fault_sig);
+    put_code(moved + 2 * PAGE);
+    check("as does the space it grew by", runs(moved + 2 * PAGE), fault_sig);
+    sys2(SYS_munmap, moved, 3 * PAGE);
+    sys2(SYS_munmap, map, 2 * PAGE);
+
+    map = anon(1, PROT_RW, 0);
+    check("a page's first touch by a fetch", no_exec(map), fault_sig);
+    sys2(SYS_munmap, map, PAGE);
+}
+
+/* Linux keeps tens of thousands of protections, lxk a few hundred: past its
+   last, a mapping that is to run is refused, never made unable to. */
+static void test_no_exec_table(void) {
+    enum { PAIRS = 300 };
+    char *map = anon(2 * PAIRS, PROT_RW, 0);
+    for (int i = 0; i < PAIRS; i++) {
+        sys3(SYS_mprotect, map + 2 * i * PAGE, PAGE, PROT_READ);
+    }
+    char *code = anon(1, PROT_RWX, 0);
+    if (mapped(code)) {
+        put_code(code);
+    }
+    check("past many protections code runs, or mmap is ENOMEM",
+          code == (char *)-ENOMEM || (mapped(code) && runs(code)), (i64)code);
+    sys2(SYS_munmap, map, 2 * PAIRS * PAGE);
+    if (mapped(code)) {
+        sys2(SYS_munmap, code, PAGE);
+    }
+}
+
+/* The child's exit status: which of the pages went wrong. */
+static int forked_fetches(char *data, char *code) {
+    int wrong = 0;
+    wrong |= no_exec(data) ? 0 : 1;
+    wrong |= runs(code) ? 0 : 2;
+    put_code(data);
+    put_code(code);
+    wrong |= no_exec(data) ? 0 : 4;
+    wrong |= runs(code) ? 0 : 8;
+    return wrong;
+}
+
+static void test_no_exec_fork(void) {
+    char *data = anon(1, PROT_RW, 0);
+    char *code = anon(1, PROT_RWX, 0);
+    put_code(data);
+    put_code(code);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, forked_fetches(data, code));
+    }
+    int status = status_of(child);
+    check("a fork's child keeps each page's access, and its copies do", status == 0, status);
+    int wrong = forked_fetches(data, code);
+    check("so does the parent", wrong == 0, wrong);
+    sys2(SYS_munmap, data, PAGE);
+    sys2(SYS_munmap, code, PAGE);
+}
+
+static char kept_data[64] = {1};
+static char kept_bss[64];
+
+static void test_no_exec_image(void) {
+    char on_stack[16];
+    put_code(on_stack);
+    check("the stack does not run", no_exec(on_stack), fault_sig);
+    put_code(kept_data);
+    check("nor the program's data", no_exec(kept_data), fault_sig);
+    put_code(kept_bss);
+    check("nor its bss", no_exec(kept_bss), fault_sig);
+    check("nor its constants", no_exec(run_code), fault_sig);
+    i64 end = sys1(SYS_brk, 0);
+    i64 grown = sys1(SYS_brk, end + 2 * PAGE);
+    char *heap = (char *)((end + PAGE - 1) & -PAGE);
+    put_code(heap);
+    check("nor the heap", grown == end + 2 * PAGE && no_exec(heap), fault_sig);
+    sys1(SYS_brk, end);
+    i64 sig = store_dies_of((volatile char *)(u64)return_into);
+    check("a store to the program's code is SIGSEGV", sig == 11, sig);
+}
+
+static void test_no_exec_file(void) {
+    const char *path = "/tmp/c6noexec";
+    i64 fd = sys3(SYS_open, path, OPEN_FRESH, 0644);
+    sys3(SYS_write, fd, run_code, sizeof run_code);
+    for (int shared = 0; shared < 2; shared++) {
+        i64 flags = shared ? MAP_SHARED : MAP_PRIVATE;
+        char *map = (char *)sys6(SYS_mmap, 0, 2 * PAGE, PROT_READ, flags, fd, 0);
+        check(shared ? "a shared file page mapped to read" : "a private file page mapped to read",
+              mapped(map) && no_exec(map), fault_sig);
+        check("a fetch past the file's end is SIGBUS",
+              fetch_faults(map + PAGE, SIGBUS, BUS_ADRERR_K), fault_sig);
+        sys2(SYS_munmap, map, 2 * PAGE);
+        map = (char *)sys6(SYS_mmap, 0, PAGE, PROT_RX, flags, fd, 0);
+        check(shared ? "a shared file page mapped to run" : "a private file page mapped to run",
+              mapped(map) && runs(map), fault_sig);
+        sys2(SYS_munmap, map, PAGE);
+    }
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, path);
+}
+
+/* Run a program that exits 7 from code it pushes 256 KiB down its stack, its
+   PT_GNU_STACK with `flags`, or none when 0. Its wait status. */
+static int stack_program(int flags) {
+    static const unsigned char text[] = {
+        0x48, 0x81, 0xec, 0, 0, 4, 0,                       /* sub $0x40000, %rsp */
+        0x48, 0xb8, 0x6a, 7, 0x5f, 0x6a, 0x3c, 0x58, 0x0f, 5, /* mov $CODE, %rax */
+        0x50, 0xff, 0xe4,                                   /* push %rax; jmp *%rsp */
+    };
+    const char *path = "/tmp/c6stack";
+    static unsigned char elf[4096];
+    put(elf, 0x464c457f, 4);
+    put(elf + 4, 0x010102, 3);
+    put(elf + 16, 2, 2);            /* ET_EXEC */
+    put(elf + 18, 62, 2);
+    put(elf + 20, 1, 4);
+    put(elf + 24, 0x500100, 8);
+    put(elf + 32, 64, 8);
+    put(elf + 52, 64, 2);
+    put(elf + 54, 56, 2);
+    put(elf + 56, flags != 0 ? 2 : 1, 2);
+    put(elf + 64, 1, 4);            /* PT_LOAD, to read and run */
+    put(elf + 68, 5, 4);
+    put(elf + 72, 0, 8);
+    put(elf + 80, 0x500000, 8);
+    put(elf + 88, 0x500000, 8);
+    put(elf + 96, sizeof elf, 8);
+    put(elf + 104, sizeof elf, 8);
+    put(elf + 112, 4096, 8);
+    put(elf + 120, 0x6474e551, 4);  /* PT_GNU_STACK */
+    put(elf + 124, (u64)flags, 4);
+    for (u64 i = 0; i < sizeof text; i++) {
+        elf[256 + i] = text[i];
+    }
+    i64 fd = sys3(SYS_open, path, OPEN_FRESH, 0755);
+    sys3(SYS_write, fd, elf, sizeof elf);
+    sys1(SYS_close, fd);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        const char *argv[] = {path, 0};
+        const char *envp[] = {0};
+        sys3(SYS_execve, path, argv, envp);
+        sys1(SYS_exit, 99);
+    }
+    int status = status_of(child);
+    sys1(SYS_unlink, path);
+    return status;
+}
+
+static void test_no_exec_stack(void) {
+    int status = stack_program(PROT_RWX);
+    check("a program that asks for it runs code on its stack", status == 7 << 8, status);
+    status = stack_program(6);
+    check("one that asks not to does not", (status & 0x7f) == 11, status);
+    status = stack_program(0);
+    check("nor one that does not say", (status & 0x7f) == 11, status);
+}
+
+static void test_no_exec(void) {
+    for (int sig = SIGBUS; sig <= 11; sig += 11 - SIGBUS) {
+        set_handler(sig, (u64)on_fetch_fault, SA_SIGINFO);
+    }
+    test_no_exec_maps();
+    test_no_exec_table();
+    test_no_exec_fork();
+    test_no_exec_image();
+    test_no_exec_file();
+    set_default(SIGBUS);
+    set_default(11);
+    test_no_exec_stack();
+}
+
 static void test_futex_arguments(void) {
     static int words[2];
     char *gone = (char *)sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -6091,6 +6365,7 @@ int main(void) {
     test_pty_lines();
     test_controlling_terminal();
     test_job_control();
+    test_no_exec();
     return tally("");
 }
 

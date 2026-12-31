@@ -281,7 +281,8 @@ def lx_smp(control: Callable[[], int]) -> Check:
 def _lx_smp(log: list[str], control: Callable[[], int]) -> list[str | Skip | Inconclusive | Figure]:
     problems: list[str | Skip | Inconclusive | Figure] = absent(log, [*_LX_BAD, "enosys ", "smp: FAIL"])
     problems += in_order(log, [r"smp: spread .*"]) + in_order(log, [r"smp: futex 10000 \d+ \d+.*"])
-    problems += in_order(log, [r"smp: shootdown ok", r"smp: truncate ok", r"smp: fork ok", r"smp: done"])
+    problems += in_order(log, [r"smp: shootdown ok", r"smp: truncate ok", r"smp: fork ok", r"smp: touch ok",
+                               r"smp: done"])
     problems += in_order(log, [r"smp: slice 100"])
     text = "\n".join(log)
     if m := re.search(r"^smp: spread ([\d ]+)$", text, re.M):

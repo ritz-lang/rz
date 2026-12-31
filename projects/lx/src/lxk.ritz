@@ -32,7 +32,9 @@ import libvm.machine {
     RESUME_GPA, RING_COUNT, RING_GPA, RING_STRIDE, STOP_GPA, TSS_BYTES, TSS_IOMAP, TSS_RSP0,
     TSS_SEL, U64_MAX, VCPU_COUNT_GPA, VCPU_MAX, percpu_page,
 }
-import libvm.pt { LEAF_SUP, PTE_ADDR, PTE_P, PTE_PS, PTE_U, TABLE_FLAGS, Tables, tables_at }
+import libvm.pt {
+    LEAF_SUP, LEAF_USER, PTE_ADDR, PTE_P, PTE_PS, PTE_U, TABLE_FLAGS, Tables, tables_at,
+}
 import libvm.stop { BootStep, StopCause }
 import libvm.stub { mail_read, write_tss_desc }
 
@@ -66,7 +68,7 @@ import lib.sigframe {
 import lib.fastclock { FastClock, KernelLock, Unlocked, read_without_waiting }
 import lib.ringroom { Poster }
 import lib.tscclock { Reading, TscClock }
-import lib.prot { ProtError, ProtMap, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE }
+import lib.prot { load_prot, ProtError, ProtMap, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE }
 import lib.lease { LeaseFile, NO_LEASE, lease_ask }
 import lib.reclock {
     LockFrom, LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range, open_owner,
@@ -227,8 +229,8 @@ import lib.pipebuf {
 import lib.cow {
     discardable, fault_plan, file_shared, in_memory, may_write_file, owes_file, past_eof,
     pte_file_shared, pte_forked, pte_private, pte_protect, pte_resolved, pte_share, pte_untouched,
-    user_leaf, FaultPlan, PTE_ACCESSED, PTE_COW, PTE_DIRTY, PTE_FILE, PTE_LEAF, PTE_NO_ACCESS,
-    PTE_PAST_EOF, PTE_SHARED, PTE_W,
+    fault_is_stale, user_leaf, FaultPlan, PF_PRESENT, PF_USER, PF_WRITE,
+    PTE_ACCESSED, PTE_COW, PTE_DIRTY, PTE_FILE, PTE_NO_ACCESS, PTE_PAST_EOF, PTE_SHARED, PTE_W,
 }
 import lib.memplan {
     guest_plan, GuestPlan, TaskRoot, PIPE_SLOTS, SYNTH_BYTES, TASK_CAP, TASK_SLOT_BYTES, UserRoom,
@@ -4330,7 +4332,8 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> 
         return at
     let start: u64 = at as u64
     let end: u64 = start + bytes
-    let _protected: i64 = protect_new(at, bytes, prot)
+    if protect_new(at, bytes, prot) < 0
+        return ENOMEM
     if (flags & MAP_GROWSDOWN) != 0 and vm_grows().add(start, end).is_err()
         release_fresh(start, bytes)
         return ENOMEM
@@ -4367,14 +4370,14 @@ fn present_leaf(va: u64) -> Option<LeafRef>
     let leaf: LeafRef = find_leaf(read_cr3(), va)?
     if (leaf.raw & PTE_P) != 0 then Some(leaf) else None
 
-# A new mapping at `at` (or an error) takes `prot`. Linux would refuse a
-# mapping it cannot record; lxk unmaps nothing here, so a full table leaves
-# the range unrestricted rather than failing a mapping already made.
+# The new mapping at `at` takes `prot`: `at`, or ENOMEM with it unmapped.
+# Linux refuses any mapping it cannot record; a full table here leaves one
+# read-write, and refuses only one that is to run.
 fn protect_new(at: i64, bytes: u64, prot: u64) -> i64
-    if at < 0
-        return at
     let start: u64 = at as u64
-    let _kept: i64 = protect(start, start + bytes, prot)
+    if protect(start, start + bytes, prot) < 0 and (prot & PROT_EXEC) != 0
+        release_fresh(start, bytes)
+        return ENOMEM
     at
 
 # Give [start, end) `prot`: record it, then make each present page's leaf
@@ -4393,16 +4396,26 @@ fn protect(start: u64, end: u64, prot: u64) -> i64
 
 # The leaves of [start, end) that exist allow only `prot`.
 fn restrict_leaves(start: u64, end: u64, prot: u64)
-    for page in 0..((end - start) / PAGE) as i64
-        let va: u64 = start + (page as u64) * PAGE
-        match find_leaf(read_cr3(), va)
-            Some(leaf) =>
-                let raw: u64 = pte_protect(leaf.raw, prot)
-                if raw != leaf.raw
-                    change_leaf(leaf, raw)
-                    defer_invlpg(va)
-            None => pass
-    flush_shoot()
+    defer flush_shoot()
+    let cr3: u64 = read_cr3()
+    var va: u64 = start
+    while va < end
+        if find_directory(cr3, va).is_none()
+            va = (va & ~(LARGE_PAGE - 1)) + LARGE_PAGE
+            continue
+        restrict_leaf(cr3, va, prot)
+        va += PAGE
+
+# The leaf of page `va`, if there is one, allows only `prot`; the other
+# vCPUs learn of it at the caller's flush_shoot.
+fn restrict_leaf(cr3: u64, va: u64, prot: u64)
+    match find_leaf(cr3, va)
+        Some(leaf) =>
+            let raw: u64 = pte_protect(leaf.raw, prot)
+            if raw != leaf.raw
+                change_leaf(leaf, raw)
+                defer_invlpg(va)
+        None => pass
 
 fn map_any(
     placing: Placing, bytes: u64, prot: u64, flags: u64, shared: bool, fd: u64, off: u64
@@ -7159,7 +7172,7 @@ fn grow_stack(va: u64) -> bool
     let page: u64 = va & PTE_ADDR
     if page_present(read_cr3(), page) or not map_user_range(page, PAGE)
         return false
-    invlpg(page)
+    restrict_leaves(page, page + PAGE, vm_prots().prot_at(page).unwrap_or(PROT_READ | PROT_WRITE))
     true
 
 # What touching a page of a private anonymous mapping for the first time
@@ -7193,6 +7206,7 @@ fn first_touch(va: u64) -> Touch
 fn image_touch(page: u64) -> Touch
     if vm_prots().first_touch(page).is_none()
         return Touch.NotLazy
+    defer flush_shoot()
     let map: @ImageMap = vm_image()
     let window: Span64 = map.around(page)
     let cr3: u64 = read_cr3()
@@ -7206,16 +7220,15 @@ fn image_touch(page: u64) -> Touch
             let _around: Touch = touch_image_page(cr3, @&run, map, p)
     own
 
-# Fill absent image page `page` under the protection mmap gave it.
+# Fill absent image page `page` under its protection. The caller flushes the
+# shootdown.
 fn touch_image_page(cr3: u64, run: @&FileRun, map: @ImageMap, page: u64) -> Touch
     let prot: u64 = match vm_prots().first_touch(page)
         Some(p) => p
         None => return Touch.NotLazy
     let filled: Touch = fill_image_page(cr3, run, map, page)
     match filled
-        Touch.Backed =>
-            if prot != (PROT_READ | PROT_WRITE | PROT_EXEC)
-                restrict_leaves(page, page + PAGE, prot)
+        Touch.Backed => restrict_leaf(cr3, page, prot)
         Touch.NotLazy | Touch.NoMemory | Touch.Unread => pass
     filled
 
@@ -7339,7 +7352,7 @@ fn map_leaf(cr3: u64, va: u64, gpa: u64, user: bool) -> bool
         s += 1
     if user and (cr3 & PTE_ADDR) != PT_GPA and not in_arena(table)
         return false
-    let flags: u64 = if user then PTE_LEAF else LEAF_SUP
+    let flags: u64 = if user then LEAF_USER else LEAF_SUP
     let slot: i64 = va_slot(va, 12)
     let old: u64 = pte_load(table, slot)
     pte_store(table, slot, (gpa & PTE_ADDR) | flags)
@@ -11101,13 +11114,29 @@ fn back_interp(map: @&ImageMap, cr3: u64, interp: @Program, brk_floor: u64) -> O
 # into private pages now.
 fn back_loads(map: @&ImageMap, cr3: u64, program: @Program, image: @Image) -> bool
     match lazy_file(map, program)
-        Some(file) => return add_loads(map, file, image)
+        Some(file) => return add_loads(map, file, image) and protect_loads(image)
         None => pass
     for s in 0..image.loads
         let seg = image.segs[s]
         if not place_seg_fd(cr3, program, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
             return false
+    protect_loads(image)
+
+# Give the pages of each of `image`'s loads the access its header asks for;
+# of two loads on one page the later decides, as on Linux. False when the
+# table of protections is full.
+fn protect_loads(image: @Image) -> bool
+    for s in 0..image.loads
+        let seg = image.segs[s]
+        let end: u64 = round_up_page(seg.vaddr + seg.memsz)
+        if protect(seg.vaddr & PTE_ADDR, end, load_prot(seg.flags)) < 0
+            return false
     true
+
+# Code may run on the program's stack only when `image` asks for that. False
+# when the table of protections is full.
+fn protect_stack(image: @Image) -> bool
+    not image.runs_stack or protect(STACK_LO, STACK_HI, PROT_READ | PROT_WRITE | PROT_EXEC) == 0
 
 # `program`'s file added to `map`, which holds a host reference to it; None
 # when the map can't name it.
@@ -11189,12 +11218,13 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
         seat_supervisor(PT_GPA, cr3)
     let vm: i64 = g_tasks[g_cur].vm
     release_image(vm)
+    g_tasks[vm].prots = ProtMap.empty()
     let planted: Planted = match load_program(cr3, program, @image, interp, brk_floor)
         Some(loaded) =>
             g_tasks[vm].image = loaded.map
             loaded.planted
         None => return fail_exec()
-    if not map_stack_top(cr3)
+    if not map_stack_top(cr3) or not protect_stack(@image)
         return fail_exec()
     let sp: u64 = write_exec_stack(@image, planted.base, given)
     if sp == 0
@@ -11203,7 +11233,6 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
     g_ptimers.drop_owner(self_tgid())
     if task_ok(g_cur)
         g_tasks[g_tasks[g_cur].vm].locks = LockSet.empty()
-        g_tasks[g_tasks[g_cur].vm].prots = ProtMap.empty()
         g_tasks[g_tasks[g_cur].vm].wipes = SpanSet.empty()
         g_tasks[g_tasks[g_cur].vm].grows = SpanSet.empty()
     start_memory(planted.brk)
@@ -11483,7 +11512,6 @@ fn boot_task(exe: @PathBuf)
     let nofile: Limit = Limit { soft: FD_OPEN_DEFAULT as u64, hard: FD_SLOTS }
     g_tasks[0].limits = Limits.defaults(nofile, STACK_LIMIT)
     g_tasks[0].locks = LockSet.empty()
-    g_tasks[0].prots = ProtMap.empty()
     g_tasks[0].wipes = SpanSet.empty()
     g_tasks[0].grows = SpanSet.empty()
     g_tasks[0].vfork_parent = None
@@ -11543,25 +11571,30 @@ fn access_allowed(va: u64, write: bool) -> bool
 pub fn pf_handle() -> i64
     let err: u64 = load_u64(cpu_page() + PC_PF_ERR)
     let cr2: u64 = load_u64(cpu_page() + PC_PF_CR2)
-    let from_user: bool = (err & 4) != 0
-    let write: bool = (err & 2) != 0
-    if not from_user
+    if (err & PF_USER) == 0
         log_dec('p', 'f', cr2)
         log_dec('r', 'i', load_u64(cpu_page() + PC_PF_RIP))
         let _halted: i64 = stop_with(StopCause.KernelFault, load_u64(cpu_page() + PC_PF_RIP))
         return 0
     lock_kernel()
-    let sig: i64 = user_page_fault(err, cr2, write)
+    let sig: i64 = user_page_fault(err, cr2)
     if sig == 0
         unlock_kernel()
     sig
 
 # The signal user fault `err` at `cr2` raises, or 0 when the fault is
 # fixed and the task resumes. The caller holds the kernel lock.
-fn user_page_fault(err: u64, cr2: u64, write: bool) -> i64
+fn user_page_fault(err: u64, cr2: u64) -> i64
+    let write: bool = (err & PF_WRITE) != 0
+    match find_leaf(read_cr3(), cr2)
+        Some(leaf) =>
+            # The fault dropped this vCPU's own entry for the page.
+            if fault_is_stale(leaf.raw, err)
+                return 0
+        None => pass
     # Private exec starts with the top 64 KiB. Grow only into the
     # remaining reserved stack and only on a not-present user fault.
-    let absent: bool = (err & 1) == 0
+    let absent: bool = (err & PF_PRESENT) == 0
     if absent and grow_stack(cr2)
         return 0
     if absent
@@ -11589,7 +11622,9 @@ fn user_page_fault(err: u64, cr2: u64, write: bool) -> i64
         g_fault = Fault { addr: cr2, code: BUS_ADRERR }
         return SIGBUS_NUM
     if task_ok(g_cur)
-        g_fault = Fault { addr: cr2, code: if (err & 1) != 0 then SEGV_ACCERR else SEGV_MAPERR }
+        # An absent page with a protection of its own is one under PROT_NONE.
+        let refused: bool = not absent or vm_prots().prot_at(cr2).is_some()
+        g_fault = Fault { addr: cr2, code: if refused then SEGV_ACCERR else SEGV_MAPERR }
         return SIGSEGV_NUM
     log_dec('p', 'f', cr2)
     log_dec('r', 'i', load_u64(cpu_page() + PC_PF_RIP))
@@ -20498,6 +20533,8 @@ fn plant_interp(tables: @&Tables, interp: @Program, floor: u64) -> Option<Plante
         if not load_segment(interp.fd, seg.vaddr, seg.offset, seg.filesz, seg.memsz)
             return None
         s += 1
+    if not protect_loads(@plan.image)
+        return None
     Some(plan.planted())
 
 # Point lxk's tables at the plan for `guest_bytes`, the one the host
@@ -20612,6 +20649,8 @@ fn boot_image(
         match seg.place(dest, USER_LO, file)
             Ok(_) => pass
             Err(_) => return None
+    if not protect_loads(image)
+        return None
     if image.interp_len <= 1
         return Some(Planted { entry: image.entry, base: 0, brk: brk_floor })
     let at: i64 = image.interp_off as i64
@@ -20691,6 +20730,8 @@ fn boot_guest() -> i64
     let planted: Planted = match boot_image(@&tables, @exe, file, mail.elf_len, @image, brk_floor)
         Some(placed) => placed
         None => return stop_at(BootStep.Load)
+    if not protect_stack(@image)
+        return stop_at(BootStep.Stack)
     start_memory(planted.brk)
     if not release_staging()
         return stop_at(BootStep.Staging)

@@ -242,7 +242,7 @@ SMP_SLICE = ["smp: slice 100", "smp: done", "smpinit: lx exited 0"]
 SMP_ONE = ["smp: workers 0:370 0:371 0:369 0:372", "smp: work 1 4 372000", "smp: done",
            "smpinit: lx exited 0"]
 SMP_FOUR = ["smp: spread 0 1 2 3", "smp: futex 10000 5 6", "smp: shootdown ok",
-            "smp: truncate ok", "smp: fork ok",
+            "smp: truncate ok", "smp: fork ok", "smp: touch ok",
             "smp: workers 0:99 1:97 2:98 3:100", "smp: work 4 4 100000", "smp: done",
             "lx: vm exits 900 net 1g drive at-once", "smpinit: lx exited 0"]
 # Last, l4test's stall: host calls beside threads stuck on host pipes.
@@ -433,32 +433,33 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
                              *STRACE], "strace: ")),
         ("smp", (checks["lx/smp"], SMP_LOG, "")),
         ("a shared vCPU", (checks["lx/smp"], _without(SMP_LOG, 11, "smp: spread 0 1 1 3"), "four vCPUs")),
-        ("no scaling", (checks["lx/smp"], _without(SMP_LOG, 17, "smp: work 4 4 186000"), "500 per mille")),
-        ("scaling under the limit", (checks["lx/smp"], _without(SMP_LOG, 17, "smp: work 4 4 185000"), "")),
-        ("no work time", (checks["lx/smp"], _without(SMP_LOG, 17), "no work time")),
+        ("no scaling", (checks["lx/smp"], _without(SMP_LOG, 18, "smp: work 4 4 186000"), "500 per mille")),
+        ("scaling under the limit", (checks["lx/smp"], _without(SMP_LOG, 18, "smp: work 4 4 185000"), "")),
+        ("no work time", (checks["lx/smp"], _without(SMP_LOG, 18), "no work time")),
         ("a guest clock that jumped", (checks["lx/smp"],
-                                       _without(SMP_LOG, 16, "smp: workers 0:99 1:25 2:98 3:100"), "clock")),
-        ("no worker times", (checks["lx/smp"], _without(SMP_LOG, 16), "clock")),
+                                       _without(SMP_LOG, 17, "smp: workers 0:99 1:25 2:98 3:100"), "clock")),
+        ("no worker times", (checks["lx/smp"], _without(SMP_LOG, 17), "clock")),
         ("three runs of four", (checks["lx/smp"], [*SMP_IDLE, *SMP_SLICE, *SMP_ONE, *SMP_FOUR[:-1], *STALL], "all four runs")),
         ("no shootdown", (checks["lx/smp"], _without(SMP_LOG, 13), "shootdown")),
         ("no truncate", (checks["lx/smp"], _without(SMP_LOG, 14), "truncate")),
         ("no fork", (checks["lx/smp"], _without(SMP_LOG, 15), "fork")),
+        ("no touch", (checks["lx/smp"], _without(SMP_LOG, 16), "touch")),
         ("an idle vCPU that spun", (checks["lx/smp"],
                                     _without(SMP_LOG, 2, "lx: vm exits 3001 net 1g"), "did not sleep")),
         ("no slice", (checks["lx/smp"], _without(SMP_LOG, 4), "slice")),
         ("no exit count", (checks["lx/smp"], _without(SMP_LOG, 2), "no VM exit count")),
-        ("no drive", (checks["lx/smp"], _without(SMP_LOG, 19, "lx: vm exits 900 net 1g"), "how lx drove")),
+        ("no drive", (checks["lx/smp"], _without(SMP_LOG, 20, "lx: vm exits 900 net 1g"), "how lx drove")),
         ("a drive it does not know", (checks["lx/smp"],
-                                      _without(SMP_LOG, 19, "lx: vm exits 900 net 1g drive sideways"),
+                                      _without(SMP_LOG, 20, "lx: vm exits 900 net 1g drive sideways"),
                                       "drive 'sideways'")),
-        ("no report after the four-vCPU run", (checks["lx/smp"], _without(SMP_LOG, 19), "how lx drove")),
+        ("no report after the four-vCPU run", (checks["lx/smp"], _without(SMP_LOG, 20), "how lx drove")),
         ("caps", (checks["lx/caps"], caps, "")),
         ("a cap that failed", (checks["lx/caps"], [*caps, "cap: FAIL ENOMEM after MiB 512"],
                                "found 'cap: FAIL ENOMEM after MiB 512'")),
         ("no ENOMEM", (checks["lx/caps"], _without(caps, 6), "refused ENOMEM")),
         ("no toucher killed", (checks["lx/caps"], _without(caps, 7), "toucher killed")),
         ("no stall run", (checks["lx/smp"], SMP_LOG[:-1], "stall ok")),
-        ("no host call time", (checks["lx/smp"], _without(SMP_LOG, 21), "host call us")),
+        ("no host call time", (checks["lx/smp"], _without(SMP_LOG, 22), "host call us")),
         ("island", (checks["lx/island"], island, "")),
         ("a leak", (checks["lx/island"], [*island, "island-secret"], "island-secret")),
         ("vm", (_svm, VM_LOG, "")),
@@ -507,7 +508,7 @@ def _a_check_that_skips_leaves_the_test_passed_and_names_the_skip(capsys):
 def _smp_four(work_us: int) -> list[str]:
     """SMP_LOG with the four-vCPU run taking `work_us`, of the one-vCPU
     run's 372000: 186000 is 500 per mille."""
-    return _without(SMP_LOG, 17, f"smp: work 4 4 {work_us}")
+    return _without(SMP_LOG, 18, f"smp: work 4 4 {work_us}")
 
 
 def _the_speed_up_is_a_figure_on_a_pass_and_takes_no_control():
@@ -545,8 +546,8 @@ def _the_smp_speed_up_is_skipped_only_where_lx_ran_the_vcpus_here():
     VcpuStart is not there) cannot beat one, so the four-worker speed-up is
     skipped by name, from lx's drive, never from how slow the run was.
     Every other smp check still applies."""
-    slow = _without(SMP_LOG, 17, "smp: work 4 4 372000")
-    here = _without(slow, 19, "lx: vm exits 900 net 1g drive here")
+    slow = _without(SMP_LOG, 18, "smp: work 4 4 372000")
+    here = _without(slow, 20, "lx: vm exits 900 net 1g drive here")
     skip = suite_checks.Skip("the four-worker speed-up",
                              "lx drove the four vCPUs one at a time (drive here), so four take as long as one")
     assert _smp_problems(here) == [skip]
@@ -559,11 +560,11 @@ def _vcpus_in_turn_on_the_smp_machine_are_a_problem_not_a_skip():
     """The lx suite's machine gives each of the four vCPUs a runner CPU of
     its own, so drive in-turn there means runner placement regressed: a
     problem that names it, whatever the times, never a skip."""
-    in_turn = _without(SMP_LOG, 19, "lx: vm exits 900 net 1g drive in-turn")
+    in_turn = _without(SMP_LOG, 20, "lx: vm exits 900 net 1g drive in-turn")
     assert _smp_problems(in_turn) == [
         "lx drove the four vCPUs in turn: the runners had fewer CPUs than the four vCPUs, "
         "on a machine sized to give each its own"]
-    slow = _without(in_turn, 15, "smp: work 4 4 372000")
+    slow = _without(in_turn, 18, "smp: work 4 4 372000")
     assert not any(isinstance(p, suite_checks.Skip) for p in _smp_problems(slow))
 
 

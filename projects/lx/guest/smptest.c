@@ -11,6 +11,8 @@
  *                            reads it no more after ftruncate returns
  *   smp: fork ok             a thread's writes after its process forked on
  *                            another vCPU reach none of FORKS children
+ *   smp: touch ok            threads on every vCPU read, then run, the same
+ *                            page before anything touched it, TOUCHES times
  *   smp: workers C:M ...     after each timed run: each worker's vCPU and
  *                            its own time in ms
  *   smp: spread A B C D      the four workers ran on vCPUs A, B, C, D
@@ -458,6 +460,56 @@ static void slice(void) {
     printf("smp: slice %d\n", SLICE_ROUNDS);
 }
 
+/* --- touch: every vCPU faults on one absent page at once. The first to get
+ * into the kernel backs it, and the others' faults are then stale. */
+
+#define TOUCHES 2000
+#define TOUCH_BYTES 8192
+
+static unsigned char *_Atomic touch_map;
+static atomic_int touch_round;
+static atomic_int touch_done;
+
+/* Run from `code`, a page of zeros (each pair `add %al, (%rax)`) and then a
+ * `ret`, with rax the address of a byte of our own. */
+static void run_zeros(const unsigned char *code) {
+    unsigned char own = 0;
+    unsigned char *at = &own;
+    __asm__ volatile("call *%1" : "+a"(at) : "r"(code) : "memory", "cc");
+}
+
+static void *toucher(void *arg) {
+    (void)arg;
+    for (int r = 1; r <= TOUCHES; r++) {
+        while (atomic_load(&touch_round) != r) {}
+        unsigned char *map = atomic_load(&touch_map);
+        if (r % 2 == 0 && *(volatile unsigned char *)map != 0) fail("an untouched page is not zeros");
+        run_zeros(map);
+        atomic_fetch_add(&touch_done, 1);
+    }
+    return 0;
+}
+
+static void touched(void) {
+    pthread_t th[WORKERS - 1];
+    if (signal(SIGSEGV, SIG_DFL) == SIG_ERR) fail("signal");
+    for (int i = 0; i < WORKERS - 1; i++) start(&th[i], toucher, 0);
+    for (int r = 1; r <= TOUCHES; r++) {
+        unsigned char *map = mmap(0, TOUCH_BYTES, PROT_READ | PROT_WRITE | PROT_EXEC,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (map == MAP_FAILED) fail("mmap");
+        map[TOUCH_BYTES / 2] = 0xc3;
+        atomic_store(&touch_map, map);
+        atomic_store(&touch_done, 0);
+        atomic_store(&touch_round, r);
+        run_zeros(map);
+        while (atomic_load(&touch_done) != WORKERS - 1) {}
+        if (munmap(map, TOUCH_BYTES) != 0) fail("munmap");
+    }
+    for (int i = 0; i < WORKERS - 1; i++) join(th[i]);
+    printf("smp: touch ok\n");
+}
+
 static void spread(void) {
     printf("smp: spread");
     for (long i = 0; i < WORKERS; i++) printf(" %d", worker_cpu[i]);
@@ -493,6 +545,7 @@ int main(int argc, char **argv) {
     shootdown();
     truncated();
     forked();
+    touched();
     work(vcpus);
     spread();
     printf("smp: done\n");

@@ -4,9 +4,9 @@
 # write fault with one reference makes that leaf private again. A write
 # fault with more than one reference copies the page first.
 
-import libvm.pt { PTE_ADDR, PTE_P, PTE_U }
+import libvm.pt { LEAF_USER, PTE_ADDR, PTE_NX, PTE_P, PTE_U }
 
-import lib.prot { PROT_NONE, PROT_WRITE }
+import lib.prot { PROT_EXEC, PROT_NONE, PROT_WRITE }
 
 pub const PTE_W: u64 = 2
 pub const PTE_SHARED: u64 = 0x400
@@ -28,8 +28,14 @@ pub const PTE_SEALED: u64 = 0x0040000000000000
 pub const PTE_ACCESSED: u64 = 0x20
 # The CPU sets it on the first store through a leaf without it.
 pub const PTE_DIRTY: u64 = 0x40
-const PTE_KEPT: u64 = PTE_ADDR | PTE_P | PTE_U | PTE_PAST_EOF | PTE_NO_ACCESS | PTE_FILE | PTE_ACCESSED | PTE_DIRTY
-pub const PTE_LEAF: u64 = 0x67
+const PTE_KEPT: u64 = PTE_ADDR | PTE_P | PTE_U | PTE_PAST_EOF | PTE_NO_ACCESS | PTE_FILE | PTE_ACCESSED | PTE_DIRTY | PTE_NX
+
+# A page fault's error code: what the access was, and what stopped it.
+pub const PF_PRESENT: u64 = 1               # a protection, not an absent page
+pub const PF_WRITE: u64 = 2
+pub const PF_USER: u64 = 4
+pub const PF_RESERVED: u64 = 8              # a reserved bit set in an entry
+pub const PF_FETCH: u64 = 16                # an instruction fetch
 
 # What a user write fault should do with this leaf.
 pub enum FaultPlan
@@ -102,24 +108,33 @@ pub fn pte_protect(raw: u64, prot: u64) -> u64
         return raw
     if prot == PROT_NONE
         return (raw & ~(PTE_U | PTE_W)) | PTE_NO_ACCESS
-    let user: u64 = (raw & ~PTE_NO_ACCESS) | PTE_U
+    let run: u64 = if (prot & PROT_EXEC) != 0 then 0 else PTE_NX
+    let user: u64 = (raw & ~(PTE_NO_ACCESS | PTE_NX)) | PTE_U | run
     if (prot & PROT_WRITE) == 0 or (raw & PTE_COW) != 0
         return user & ~PTE_W
     user | PTE_W
 
-# A private user leaf for `gpa`. Writable, and not shared.
+# A private user leaf for `gpa`. Read-write, and not shared.
 pub fn pte_private(gpa: u64) -> u64
-    (gpa & PTE_ADDR) | PTE_LEAF
+    (gpa & PTE_ADDR) | LEAF_USER
 
 # `raw` once its copy-on-write fault is resolved onto page `gpa`: private
-# and writable, and still a file's if it was.
+# and writable, and still a file's, and executable, if it was.
 pub fn pte_resolved(raw: u64, gpa: u64) -> u64
-    pte_private(gpa) | (raw & PTE_FILE)
+    (pte_private(gpa) & ~PTE_NX) | (raw & (PTE_FILE | PTE_NX))
 
 # Whether MADV_DONTNEED gives the page of `raw` back, to read as zeros next:
 # a user page that is neither shared nor a file's.
 pub fn discardable(raw: u64) -> bool
     user_leaf(raw) and (raw & (PTE_SHARED | PTE_FILE)) == 0
+
+# Whether `raw` allows the user access whose fault left error code `err`:
+# another vCPU mapped the page, or changed its protection, since the fault.
+pub fn fault_is_stale(raw: u64, err: u64) -> bool
+    let store: u64 = if (err & PF_WRITE) != 0 then PTE_W else 0
+    let needed: u64 = PTE_P | PTE_U | store
+    let runs: bool = (err & PF_FETCH) == 0 or (raw & PTE_NX) == 0
+    (raw & needed) == needed and runs and (err & PF_RESERVED) == 0
 
 # A user write to `raw`. Absent when the leaf cannot be fixed. Present
 # when the page is already private. Unprotect when this is the last
