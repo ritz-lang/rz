@@ -444,15 +444,25 @@ print(*(x.getsockname()[1] for x in s))')
     return 0
 }
 
-# last_words SERIAL: the Tier-1 test running at the end of the serial log
-# SERIAL (init prints "[test] NAME ... ", then its PASS or FAIL result on that
-# line or a later one), and the log's last lines: the job log keeps them once
-# $WORK is gone.
+# last_words SERIAL: the Tier-1 tests that failed, the one running at the
+# end of the serial log SERIAL (init prints "[test] NAME ... ", then its PASS
+# or FAIL result on that line or a later one), a panic if there was one, and
+# the log's last lines: the job log keeps them once $WORK is gone.
 last_words() {
     python3 -I - "$1" <<'EOF'
 import re, sys
 text = open(sys.argv[1], errors="replace").read().replace("\r", "")
 starts = list(re.finditer(r"\[test\] (.+?) \.\.\.", text))
+failed = []
+for i, start in enumerate(starts):
+    end = starts[i + 1].start() if i + 1 < len(starts) else len(text)
+    verdict = re.search(r"(^|\.\.\. )FAIL\b[^\n]*", text[start.end() - 3:end], re.M)
+    if verdict:
+        failed.append(f"{start.group(1)}: {verdict.group(0).lstrip('. ')}")
+print(f"--- failed Tier-1 tests: {', '.join(failed) if failed else 'none reported'}")
+for line in text.splitlines():
+    if re.search(r"TESTS FAILED|KERNEL PANIC|\[boot-test\] FAIL", line):
+        print(f"  | {line}")
 if not starts:
     where = "no Tier-1 test had started"
 else:
@@ -1229,6 +1239,12 @@ check() {
                 last_words "$SERIAL" ;;
             cap)
                 echo "FAIL: no verdict within ${CAP}s (BOOT_CAP), serial output still growing"
+                last_words "$SERIAL" ;;
+            verdict)
+                echo "FAIL: the suite's verdict was not ALL TESTS PASSED, ${boot_secs}s into the boot"
+                last_words "$SERIAL" ;;
+            exited)
+                echo "FAIL: QEMU exited before the suite's verdict, ${boot_secs}s into the boot"
                 last_words "$SERIAL" ;;
         esac
         echo "FAIL: init's Tier-1 suite did not report ALL TESTS PASSED"
