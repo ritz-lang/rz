@@ -4,6 +4,7 @@
 #     HOME/.config/services/NAME.toml     a service's manifest, the account's own
 #     HOME/.config/services/NAME.state    whether it starts at the first login
 #     HOME/.local/state/services/NAME.log what its last runs printed
+#     /var/log/svc/users/ID/NAME.log      the same of a service that starts at boot
 #     RUN/NAME.state                      whether it starts, until reboot
 #     KEPT/NAME/manifest, KEPT/NAME/exec  svcd's copy of a service that starts
 #                                         at boot, whose home is locked then
@@ -17,7 +18,7 @@ import ritzlib.config { ConfigLayer }
 import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
 import ritzlib.errno { Errno }
 import ritzlib.fd {
-    Fd, O_APPEND, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_WRONLY, Stat,
+    Fd, O_APPEND, O_CREAT, O_DIRECTORY, O_NONBLOCK, O_RDONLY, O_WRONLY, Stat, fd_open,
 }
 import ritzlib.fs {
     DirIter, dir_adopt, list_dir, mkdir_all_mode, mode_is_file, path_join, read_file,
@@ -36,6 +37,7 @@ import svc_trust { MAX_BINARY_BYTES }
 
 const KEPT_ROOT: StrView = "/var/lib/svcd/users"
 const RUN_ROOT: StrView = "/run/svcd/users"
+const BOOT_LOGS_ROOT: StrView = "/var/log/svc/users"
 const SERVICES_DIR: StrView = ".config/services"
 const LOGS_DIR: StrView = ".local/state/services"
 const MANIFEST_SUFFIX: StrView = ".toml"
@@ -51,6 +53,7 @@ const LOG_BYTES_MAX: i64 = 1048576
 const PRIVATE_DIR_MODE: i32 = 448       # 0700
 const HOME_FILE_MODE: i32 = 420         # 0644
 const HOME_DIR_MODE: i32 = 493          # 0755
+const LOG_MODE: i32 = 384               # 0600
 const EXEC_MODE: i32 = 448              # 0700
 
 # Why svcd did not read or write one of an account's files.
@@ -99,6 +102,7 @@ pub struct UserFiles
     home: String
     run: String                 # svcd's records of it until reboot
     kept: String                # svcd's copies of its boot services
+    boot_logs: String
 
 impl UserFiles
     # The files of the account numbered `id` whose home is `home`.
@@ -110,6 +114,7 @@ impl UserFiles
         UserFiles {
             home: format_place(root, home), run: account_dir(root, RUN_ROOT, id),
             kept: account_dir(root, KEPT_ROOT, id),
+            boot_logs: account_dir(root, BOOT_LOGS_ROOT, id),
         }
 
     # The names of the services the account has manifests of, in no order;
@@ -189,15 +194,15 @@ impl UserFiles
                 if not why.is_missing()
                     return Err(why)
                 within(root.create_new(path.as_view(), HOME_FILE_MODE))?
-        match checked_length(@log)
-            Ok(length) =>
-                if length > LOG_BYTES_MAX
-                    let _ = log.truncate(0)
-                Ok(log)
-            Err(e) =>
-                var refused: Fd = log
-                refused.close_quiet()
-                Err(e)
+        started_over(log)
+
+    # The log a run of `name`, a service that starts at boot, prints to, for
+    # the caller to close: its home may be locked.
+    pub fn open_boot_log(self: @UserFiles, name: StrView) -> Result<Fd, UserFileError>
+        made(mkdir_all_mode(self.boot_logs.as_view(), PRIVATE_DIR_MODE))?
+        let path: String = beside(self.boot_logs.as_view(), name, LOG_SUFFIX)
+        let log: Fd = made(fd_open(path.as_view(), O_WRONLY | O_APPEND | O_CREAT, LOG_MODE))?
+        started_over(log)
 
     # The names of the services svcd keeps to start at boot.
     pub fn kept_names(self: @UserFiles) -> Vec<String>
@@ -237,6 +242,18 @@ impl UserFiles
 pub fn read_program(root: StrView, path: StrView) -> Result<Vec<u8>, UserFileError>
     let below: StrView = path.skip(root.len).trim_start_byte('/')
     bytes_below(root, below, MAX_BINARY_BYTES)
+
+# `log`, emptied when it is too long; closed when it is no file.
+fn started_over(log: Fd) -> Result<Fd, UserFileError>
+    match checked_length(@log)
+        Ok(length) =>
+            if length > LOG_BYTES_MAX
+                let _ = log.truncate(0)
+            Ok(log)
+        Err(e) =>
+            var refused: Fd = log
+            refused.close_quiet()
+            Err(e)
 
 fn format_place(root: StrView, path: StrView) -> String
     var place: String = string_from(root)
@@ -295,6 +312,6 @@ fn bytes_below(root: StrView, path: StrView, max: i64) -> Result<Vec<u8>, UserFi
 
 fn checked_length(file: @Fd) -> Result<i64, UserFileError>
     let is: Stat = made(file.stat())?
-    if not mode_is_file(is.st_mode)
+    if not mode_is_file(is.type_mode())
         return Err(UserFileError.NotFile)
-    Ok(is.st_size)
+    Ok(is.byte_size())

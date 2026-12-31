@@ -16,8 +16,9 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, contains_text, string_from }
 import ritzlib.strview { StrView }
+import lib.session_notice { Notice, NoticeError, is_notice, parse_notice }
 import svc_admin {
-    MSG_BODY, MSG_REQUEST, MSG_VERDICT, allows, body_chunk, holds_a_right, missing_right,
+    ADMIN_USER, MSG_BODY, MSG_REQUEST, MSG_VERDICT, allows, body_chunk, holds_a_right, missing_right,
 }
 import svc_rehearse { Outcome, Request, parse_request }
 import svcd_wake { earliest }
@@ -28,17 +29,25 @@ pub const PATIENCE_MS: i64 = 5000
 # watch, so none of them can fill its capability table.
 pub const CALLERS_MAX: i64 = WAIT_ENDPOINTS_MAX
 
+# How many of them sessions can't take up.
+pub const CALLERS_KEPT: i64 = 3
+
 # A client that has not sent its request.
 struct Silent
     channel: CapHandle
     grant: u32                  # the grant word it connected with
     until_ms: i64               # when svcd gives up on it
 
-# A client's request, or why it is refused, and the channel its verdict
+# What a client says.
+pub enum Ask
+    Do(Request)                 # what svc asks
+    Hear(Notice)                # what a starter of sessions tells (authd lib/session_notice.ritz)
+
+# What a client said, or why it is refused, and the channel its verdict
 # goes back on.
 pub struct AdminRequest
     channel: CapHandle
-    request: Result<Request, String>
+    request: Result<Ask, String>
     asker: u32                  # the pid that sent it
     grant: u32                  # the grant word it connected with
 
@@ -54,6 +63,13 @@ impl Callers
     # Whether svcd takes another client now.
     pub fn has_room(self: @Callers) -> bool
         self.count() < CALLERS_MAX
+
+    # Whether svcd takes a client whose grant word is `grant`. Any session
+    # may connect, so those that reach only their own services leave room for
+    # the others.
+    fn has_room_for(self: @Callers, grant: u32) -> bool
+        let kept: i64 = if grant == ADMIN_USER then CALLERS_KEPT else 0
+        self.count() < CALLERS_MAX - kept
 
     # The clients svcd has.
     pub fn count(self: @Callers) -> i64
@@ -87,7 +103,7 @@ impl Callers
         if not holds_a_right(client.grant)
             answer(@client.channel, Outcome.Refused, "the caller has no right to ask svcd")
             return
-        if not self.has_room()
+        if not self.has_room_for(client.grant)
             answer(@client.channel, Outcome.Refused, "svcd has too many callers: ask again")
             return
         self.silent.push(Silent {
@@ -139,30 +155,58 @@ impl AdminRequest
     # not, so it takes no caller's place meanwhile.
     fn waits_for(self: @AdminRequest, busy: @Vec<String>) -> bool
         match @self.request
-            Ok(req) =>
-                if req.user or not req.action.changes_service()
-                    return false
-                if (self.grant & req.rights()) == 0
-                    return false
-                match req.service_name()
-                    Some(name) => contains_text(busy, name)
-                    None => false
+            Ok(ask) =>
+                match ask
+                    Do(req) => is_held_up(@req, self.grant, busy)
+                    Hear(_) => false
             Err(_) => false
+
+# Whether `req`, from a caller whose grant word is `grant`, would change one
+# of the services `busy`.
+fn is_held_up(req: @Request, grant: u32, busy: @Vec<String>) -> bool
+    if req.user or not req.action.changes_service()
+        return false
+    if (grant & req.rights()) == 0
+        return false
+    match req.service_name()
+        Some(name) => contains_text(busy, name)
+        None => false
 
 # What a client's channel holds.
 enum Heard
-    Asks(Result<Request, String>, u32)  # the request, and the pid that sent it
+    Asks(Result<Ask, String>, u32)  # the request, and the pid that sent it
     Quiet
     Gone
 
 fn heard_from(channel: @CapHandle) -> Heard
     var msg: Message = Message.new(0)
     match recv(channel, @&msg)
-        Ok(got) => Heard.Asks(request_in(@msg), got.sender())
+        Ok(got) => Heard.Asks(ask_in(@msg), got.sender())
         Err(e) =>
             match e
                 Again => Heard.Quiet
                 _ => Heard.Gone
+
+# What `msg` says, or why it says nothing.
+pub fn ask_in(msg: @Message) -> Result<Ask, String>
+    match notice_in(msg)
+        Some(heard) =>
+            match heard
+                Ok(notice) => Ok(Ask.Hear(notice))
+                Err(e) => Err(e.describe())
+        None =>
+            match request_in(msg)
+                Ok(request) => Ok(Ask.Do(request))
+                Err(why) => Err(why)
+
+# The notice `msg` carries, or why it is a bad one; None when it is no notice.
+fn notice_in(msg: @Message) -> Option<Result<Notice, NoticeError>>
+    if msg.msg_type() != MSG_REQUEST
+        return None
+    let text: StrView = msg.text()?
+    if not is_notice(text)
+        return None
+    Some(parse_notice(text))
 
 # The request `msg` carries, or why it is none.
 pub fn request_in(msg: @Message) -> Result<Request, String>
