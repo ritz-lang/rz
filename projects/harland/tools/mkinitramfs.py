@@ -116,7 +116,23 @@ def _reproducible(info: tarfile.TarInfo) -> tarfile.TarInfo:
     info.mtime = 0
     info.uid = info.gid = 0
     info.uname = info.gname = ""
+    if info.isdir():
+        info.mode = _dir_mode(info.name, info.mode)
     return info
+
+
+# Harland keeps an archive directory's mode, sticky bit included. A packed
+# directory is 0755 whatever the build host's umask made it; a sticky one,
+# and the image's /tmp (the kernel's TMP_MODE), are 01777 as on Linux.
+DIR_MODE = 0o755
+SHARED_DIR_MODE = 0o1777
+TMP_ARCNAME = "./tmp"
+
+
+def _dir_mode(arcname: str, mode: int) -> int:
+    if mode & 0o1000 or arcname.rstrip("/") == TMP_ARCNAME:
+        return SHARED_DIR_MODE
+    return DIR_MODE
 
 
 def _reproducible_mode(mode: int):
@@ -345,7 +361,7 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
             def add_dir(name):
                 info = tarfile.TarInfo(name=name)
                 info.type = tarfile.DIRTYPE
-                info.mode = 0o755
+                info.mode = _dir_mode(name, DIR_MODE)
                 tar.addfile(info)
 
             # Add directory structure first (required by Harland kernel)
