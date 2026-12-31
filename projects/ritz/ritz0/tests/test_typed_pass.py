@@ -553,6 +553,7 @@ def _signedness_emitter(table):
     em.params = set()
     em.struct_fields = {}
     em.functions = {}
+    em._fn_defs_by_name = {}
     return em
 
 

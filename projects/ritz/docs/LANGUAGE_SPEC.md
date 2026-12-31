@@ -1995,6 +1995,7 @@ initialiser* (LARB R60, R75; AGAST #3479):
 - a const;
 - arithmetic or a cast of constant initialisers (`K * 2 + 1`, `F * 2.0`,
   `(1 + 2) as i64`, `4096 as *u8`);
+- `sizeof` of a type or a value (§7.9);
 - a unit enum variant (`Color.Blue`); a variant with a payload is an error;
 - an array literal (`[a, b, c]`, exactly `N` elements) or fill (`[v; N]`), or
   a struct literal (every field), of constant initialisers.
@@ -4412,6 +4413,22 @@ and as a type name otherwise. A comparison or `and`/`or` has size 1; any other
 binary operation has the size of its type (§7.1), so with `m: u32`,
 `sizeof(m + 1)` and `sizeof(1 + m)` are both 4. (ritz1 still sizes a literal
 on the left as an `i64`, giving 8 for `sizeof(1 + m)`: a ritz1 bug, not the rule.)
+
+Being a constant, it may be part of a constant initialiser (§4.3), for a type or
+value declared later in the module too:
+
+```ritz
+struct Task
+    tag: u8
+    at: i64
+
+const TASK_BYTES: i64 = sizeof(Task)             # 16
+const FITS: bool = sizeof(Task) <= 4096
+var g_task_bytes: u64 = sizeof(Task) as u64
+```
+
+An array length is the exception: it is needed before any type has a size, so
+`[sizeof(Task)]u8`, or a length naming `TASK_BYTES`, is a compile error.
 
 A name that is neither a value nor a type, such as `sizeof(Nope)`, is a compile
 error. So is an expression whose type the compiler can't determine. Neither

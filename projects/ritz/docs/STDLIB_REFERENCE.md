@@ -8485,10 +8485,10 @@ fn test_utf16_example() -> i32
 
 **Module**: `ritzlib.elf`
 
-Reads the symbol table of a little-endian ELF64 object file or executable.
-The image is untrusted: every table it names is checked against the image's
-length before anything is read, so a forged file is an `ElfError`, never an
-overread or a stop.
+Reads the symbol table of a little-endian ELF64 object file or executable,
+and the bytes the file holds for a symbol. The image is untrusted: every table
+it names is checked against the image's length before anything is read, so a
+forged file is an `ElfError`, never an overread or a stop.
 
 ```ritz
 pub enum ElfError
@@ -8519,9 +8519,12 @@ pub struct ElfSymbol
     kind: ElfSymbolKind
     binding: ElfBinding
     section: u16            # the section that defines it; 0 when undefined
+    value: u64              # its address; in an object file, its offset in `section`
+    size: u64               # the bytes it spans; 0 when the file does not say
 
 pub struct ElfReader
     image: [u8]
+    sections: [u8]
     symtab: [u8]
     strtab: [u8]
 ```
@@ -8542,6 +8545,7 @@ shared object or PIE.
 | `ElfReader.open` | `fn(image: [u8]) -> Result<ElfReader, ElfError>` | A reader over the image's first symbol table |
 | `reader.symbol_count()` | `fn() -> i64` | Number of symbols |
 | `reader.symbol(i)` | `fn(i: i64) -> Option<ElfSymbol>` | Symbol `i`; None out of range, or when its name does not end inside the string table |
+| `reader.symbol_bytes(@symbol)` | `fn(symbol: @ElfSymbol) -> Option<[u8]>` | The `size` bytes the file holds for it (an initialized global's value, a function's code), a view into the image; None when undefined, absolute, in an `SHT_NOBITS` section such as `.bss`, or not wholly inside its section |
 | `reader.print_test_functions()` | `fn()` | Print the global `test_*` functions |
 | `symbol.is_function()` | `fn() -> bool` | Is it a function? |
 | `symbol.is_global()` | `fn() -> bool` | Is its binding global (not weak)? |

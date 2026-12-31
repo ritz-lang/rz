@@ -11,6 +11,7 @@ import ritzlib.string
 import ritzlib.result
 import ritzlib.strview
 import ritzlib.elf
+import ritzlib.endian { endian_read_u64_le }
 
 # The bytes of the running test binary.
 [[test_helper]]
@@ -29,7 +30,7 @@ fn opened(image: @String) -> ElfReader
         Ok(reader) => reader
         Err(_) =>
             assert false, "ElfReader.open refused the image"
-            ElfReader { image: "", symtab: "", strtab: "" }
+            ElfReader { image: "", sections: "", symtab: "", strtab: "" }
 
 # Why `ElfReader.open` refuses `image`, as the variant's name; "opened" when it
 # doesn't.
@@ -190,7 +191,10 @@ fn test_elf_defined_symbols_is_empty_without_a_symbol_table() -> i32
 # The image `elf_with_symbols` makes, with the `n` bytes at `at` replaced by
 # the little-endian `v`.
 fn elf_patched(at: i64, v: i64, n: i64) -> String
-    let image: String = elf_with_symbols()
+    patched_at(elf_with_symbols(), at, v, n)
+
+# `image` with the `n` bytes at `at` replaced by the little-endian `v`.
+fn patched_at(image: String, at: i64, v: i64, n: i64) -> String
     var patched: String = string_new()
     patched.push_str(image.as_view().take(at))
     le(@&patched, v, n)
@@ -371,4 +375,115 @@ fn test_elf_starts_with_magic_tells_a_program_from_a_script() -> i32
     assert not elf_starts_with_magic(short.as_bytes()), "three bytes of the magic are not the magic"
     let none: StrView = ""
     assert not elf_starts_with_magic(none.as_bytes()), "an empty file is no program"
+    0
+
+[[test]]
+fn test_elf_symbol_reads_its_value_and_size() -> i32
+    let valued: String = patched_at(elf_patched(288, 0x1234, 8), 296, 8, 8)
+    match opened(@valued).symbol(1)
+        Some(alpha) =>
+            assert alpha.value == 0x1234, "st_value"
+            assert alpha.size == 8, "st_size"
+        None =>
+            assert false, "symbol 1"
+    0
+
+# Symbol 3 of `elf_with_symbols` moved into section 2, the string table:
+# `size` bytes from `value`, the offset in the section an object file gives.
+fn elf_with_data_symbol(value: i64, size: i64) -> String
+    let moved: String = elf_patched(334, 2, 2)              # st_shndx
+    patched_at(patched_at(moved, 336, value, 8), 344, size, 8)
+
+# Symbol 3 of `elf_with_symbols` in a fourth section, of SHT_NOBITS: its
+# section table is copied to the end of the image, that section after it.
+fn elf_with_nobits_symbol() -> String
+    let image: String = elf_with_data_symbol(0, 5)
+    let headers_at: i64 = image.len()
+    var out: String = string_new()
+    out.push_str(image.as_view())
+    out.push_str(image.as_view().skip(64).take(192))     # the three headers
+    le(@&out, 0, 4)             # sh_name
+    le(@&out, 8, 4)             # sh_type = SHT_NOBITS
+    zeros(@&out, 16)            # sh_flags, sh_addr
+    le(@&out, 0, 8)             # sh_offset
+    le(@&out, 64, 8)            # sh_size
+    zeros(@&out, 24)            # sh_link, sh_info, sh_addralign, sh_entsize
+    let moved: String = patched_at(patched_at(out, 40, headers_at, 8), 60, 4, 2)
+    patched_at(moved, 334, 3, 2)
+
+# The bytes `reader` gives for symbol 3, as text; "none" when it gives none.
+fn symbol_3_bytes(image: @String) -> StrView
+    let reader: ElfReader = opened(image)
+    match reader.symbol(3)
+        Some(symbol) =>
+            match reader.symbol_bytes(@symbol)
+                Some(bytes) => bytes.as_strview()
+                None => "none"
+        None => "no symbol"
+
+[[test]]
+fn test_elf_symbol_bytes_are_what_its_section_holds_for_it() -> i32
+    let object: String = elf_with_data_symbol(1, 5)
+    assert symbol_3_bytes(@object).eq("alpha"), "an object file's value is an offset in the section"
+    let whole: String = elf_with_data_symbol(0, 24)
+    assert symbol_3_bytes(@whole).len == 24, "the whole section"
+    # An executable's value is an address: the section is loaded at sh_addr.
+    let in_exec: String = patched_at(elf_with_data_symbol(0x1007, 5), 16, 2, 2)
+    let exec: String = patched_at(in_exec, 208, 0x1000, 8)
+    assert symbol_3_bytes(@exec).eq("undef"), "an executable's value is an address"
+    0
+
+[[test]]
+fn test_elf_symbol_bytes_is_none_where_the_file_holds_none() -> i32
+    let image: String = elf_with_symbols()
+    let reader: ElfReader = opened(@image)
+    match reader.symbol(2)
+        Some(undef) =>
+            assert reader.symbol_bytes(@undef).is_none(), "an undefined symbol"
+        None =>
+            assert false, "symbol 2"
+    match reader.symbol(1)
+        Some(absolute) =>
+            assert reader.symbol_bytes(@absolute).is_none(), "SHN_ABS has no section"
+        None =>
+            assert false, "symbol 1"
+    let nobits: String = elf_with_nobits_symbol()
+    assert symbol_3_bytes(@nobits).eq("none"), "SHT_NOBITS: zeroed at load, not in the file"
+    let no_section: String = patched_at(elf_with_data_symbol(1, 5), 334, 3, 2)
+    assert symbol_3_bytes(@no_section).eq("none"), "a section past the table"
+    let past_end: String = elf_with_data_symbol(1, 24)
+    assert symbol_3_bytes(@past_end).eq("none"), "one byte past its section"
+    let far: String = elf_with_data_symbol(HUGE, 1)
+    assert symbol_3_bytes(@far).eq("none"), "a value far past its section"
+    let wrapping: String = elf_with_data_symbol(1, NEGATIVE)
+    assert symbol_3_bytes(@wrapping).eq("none"), "a size that wraps"
+    let under: String = patched_at(elf_with_data_symbol(0xfff, 5), 16, 2, 2)
+    let below: String = patched_at(under, 208, 0x1000, 8)
+    assert symbol_3_bytes(@below).eq("none"), "an address below its section"
+    0
+
+# A global of the running binary, with a value no other word of it is likely
+# to have.
+var g_elf_probe: u64 = 0x0123456789abcdef
+
+[[test]]
+fn test_elf_symbol_bytes_reads_a_global_of_the_running_binary() -> i32
+    assert g_elf_probe == 0x0123456789abcdef, "the probe is initialized"
+    let image: String = self_exe()
+    let reader: ElfReader = opened(@image)
+    var found: bool = false
+    for i in 0..reader.symbol_count()
+        match reader.symbol(i)
+            Some(symbol) =>
+                if symbol.name.starts_with("g_elf_probe")
+                    assert symbol.size == 8, "a u64"
+                    match reader.symbol_bytes(@symbol)
+                        Some(bytes) =>
+                            let held: u64 = endian_read_u64_le(bytes, 0)
+                            assert held == 0x0123456789abcdef, "its initial value"
+                            found = true
+                        None =>
+                            assert false, "an initialized global is in the file"
+            None => pass
+    assert found, "the probe is in the symbol table"
     0

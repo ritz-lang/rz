@@ -49,7 +49,7 @@ from async_transform_v2 import (analyze_for_lowering, generate_from, self_await,
                                 AsyncStateMachine, UntypedAsyncLocal, AsyncLoweringError,
                                 poll_source_outside_async, DeclSigs,
                                 PollAbi, future_type_name, poll_fn_name, async_fn_of_future_type)
-from const_eval import ConstEvaluator, ConstEvalError, fold_literal_i64
+from const_eval import ConstEvaluator, ConstEvalError, fold_literal_i64, is_sizeof
 from move_checker import MoveChecker, MoveTypes, field_path, path_within, _subst as move_subst
 from type_checker import TypeChecker
 from typed import EMITTER_READS, typed_of
@@ -912,6 +912,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # self.constants drops signedness, so without this a `const M: u8 =
         # 200` was widened with sext (200 -> -56) at its use sites.
         self.const_ritz_types: Dict[str, rast.Type] = {}
+        self._declared_globals: Set[str] = set()
         # The evaluator over those two maps, built on first use and dropped
         # by `_define_const` whenever either changes.
         self._const_eval: Optional[ConstEvaluator] = None
@@ -1627,7 +1628,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                 for name, (_, fn_def) in self.functions.items():
                     if name.startswith(fn_name + '$'):
                         return fn_def.ret_type
-                return None
+                # A `sizeof(f())` in a constant initializer is measured
+                # before any fn is declared.
+                fn_def = self._fn_defs_by_name.get(fn_name)
+                return fn_def.ret_type if fn_def is not None else None
             # `(s.f)(x)`: a call through a fn value its callee's type names.
             callee_type = resolve_alias_in(self._infer_ritz_type(expr.func), self.type_aliases)
             if isinstance(callee_type, rast.FnType):
@@ -1800,8 +1804,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
     def _fold_bool_global_init(self, expr: rast.Expr) -> int | None:
         """Fold a `bool` global's initializer to 0/1, or None if it is not
-        a `true` / `false` literal or a bool const, under any number of
-        `not` / `!`."""
+        a `true` / `false` literal, a bool const, or a comparison or
+        `and` / `or` of constants, under any number of `not` / `!`."""
         if isinstance(expr, rast.BoolLit):
             return int(expr.value)
         if (bit := self._global_init_const(expr, want_bool=True)) is not None:
@@ -1809,6 +1813,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if isinstance(expr, rast.UnaryOp) and expr.op in ('!', 'not'):
             inner = self._fold_bool_global_init(expr.operand)
             return None if inner is None else 1 - inner
+        if isinstance(expr, rast.BinOp) and expr.op in self._BOOL_OPS:
+            return self._const_evaluator().try_evaluate(expr)
         return None
 
     def _fold_scalar_global_init(self, expr: rast.Expr) -> tuple | None:
@@ -2076,6 +2082,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             if right == 0.0:
                 return None
             return left / right
+        if is_sizeof(expr):
+            return float(self._sizeof_operand_size(expr))
         return None
 
     def _const_init_array(self, expr: rast.Expr, ritz_type: rast.ArrayType,
@@ -2570,7 +2578,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         names, shared by every fold until `_define_const` changes them."""
         if self._const_eval is None:
             self._const_eval = ConstEvaluator(self._known_int_consts(),
-                                              self._u64_const_names())
+                                              self._u64_const_names(),
+                                              size_of=self._sizeof_operand_size)
         return self._const_eval
 
     def _define_const(self, name: str, folded: Optional[Tuple[int, ir.Type]] = None,
@@ -2630,7 +2639,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         u64_names = self._u64_const_names()
         while pending:
             evaluator = ConstEvaluator(self._known_int_consts(), u64_names,
-                                       self._known_float_consts())
+                                       self._known_float_consts(),
+                                       size_of=self._sizeof_operand_size)
             stuck = []
             for item, ty in pending:
                 try:
@@ -2662,7 +2672,8 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
                     reason = "only numeric consts may have a computed value"
                 else:
                     probe = ConstEvaluator(evaluator.constants, u64_names,
-                                           float_constants=evaluator.float_constants)
+                                           float_constants=evaluator.float_constants,
+                                           size_of=self._sizeof_operand_size)
                     try:
                         if isinstance(ty, ir.IntType):
                             probe.evaluate(item.value)
@@ -3071,6 +3082,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         if os.environ.get(FUTURE_SIZES_ENV):
             self._report_future_sizes(module, source_file)
 
+        for item in module.items:
+            if isinstance(item, rast.FnDef):
+                self._fn_defs_by_name.setdefault(item.name, item)
+
         # Third pass: collect constants, module-level vars, and extern declarations
         const_exprs = []
         strview_aliases = []
@@ -3125,6 +3140,11 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             elif isinstance(item, rast.VarDef):
                 self._refuse_drop_const(item)
                 global_vars.append(item)
+                if item.type is not None:
+                    # Before any initializer is folded: a `sizeof` in one may
+                    # measure a global declared after it.
+                    self.ritz_types[item.name] = item.type
+                    self._declared_globals.add(item.name)
             elif isinstance(item, rast.ExternFn):
                 self._declare_extern(item)
         self._fold_scalar_consts(const_exprs)
@@ -3153,7 +3173,6 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         for item in module.items:
             if isinstance(item, rast.FnDef):
                 self._declare_function(item)
-                self._fn_defs_by_name.setdefault(item.name, item)
                 if item.name == 'main':
                     self.main_fn_def = item
 
@@ -10442,6 +10461,7 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
 
     # comparison operators a failing assert reports both sides of.
     _ASSERT_CMP_OPS = ('==', '!=', '<', '<=', '>', '>=')
+    _BOOL_OPS = _ASSERT_CMP_OPS + ('and', 'or', '&&', '||')
 
     # __ritz_assert_val's `kind` argument. ritz1 passes the same numbers.
     _ASSERT_SIGNED, _ASSERT_UNSIGNED, _ASSERT_PTR, _ASSERT_BOOL = 0, 1, 2, 3

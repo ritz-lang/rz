@@ -9,7 +9,7 @@ Evaluates compile-time constant expressions for use in:
 
 import dataclasses
 import functools
-from typing import Dict, Iterable, Optional
+from typing import Callable, Dict, Iterable, Optional
 import ritz_ast as rast
 
 
@@ -52,6 +52,30 @@ def _not_foldable(expr: rast.Expr) -> ConstEvalError:
     return ConstEvalError(_NOT_FOLDABLE.get(type(expr), "this expression is not a constant"))
 
 
+def is_sizeof(expr: rast.Expr) -> bool:
+    return (isinstance(expr, rast.Call) and isinstance(expr.func, rast.Ident)
+            and expr.func.name == 'sizeof')
+
+
+def initializer_has_sizeof(expr: Optional[rast.Expr]) -> bool:
+    """Is a `sizeof` part of a constant initializer's value: through the
+    operators and casts a fold takes, and an array or struct literal's parts?
+    ritz1's initializer_sizeofs."""
+    if isinstance(expr, (rast.Grouped, rast.Cast)):
+        return initializer_has_sizeof(expr.expr)
+    if isinstance(expr, rast.UnaryOp):
+        return initializer_has_sizeof(expr.operand)
+    if isinstance(expr, rast.BinOp):
+        return initializer_has_sizeof(expr.left) or initializer_has_sizeof(expr.right)
+    if isinstance(expr, rast.ArrayLit):
+        return any(initializer_has_sizeof(e) for e in expr.elements)
+    if isinstance(expr, rast.ArrayFill):
+        return initializer_has_sizeof(expr.value)
+    if isinstance(expr, rast.StructLit):
+        return any(initializer_has_sizeof(value) for _, value in expr.fields)
+    return is_sizeof(expr)
+
+
 # The operators with two spellings, as errors name them.
 _CANONICAL_OP = {'!': 'not', '&&': 'and', '||': 'or'}
 
@@ -74,6 +98,7 @@ class ConstEvaluator:
     - Unary operations: -, ~, ! (logical: 0 -> 1, nonzero -> 0)
     - Char and bool literals, `as` casts (the value is kept; the target's
       own type governs its use), parenthesized expressions
+    - `sizeof(..)`, given a `size_of` to measure it with
 
     `/` and `%` truncate toward zero, as the generated sdiv/srem do; they and
     the ordering compares are unsigned over a u64 operand (`_is_u64`).
@@ -83,17 +108,21 @@ class ConstEvaluator:
 
     def __init__(self, constants: Optional[Dict[str, int]] = None,
                  u64_names: Iterable[str] = (),
-                 float_constants: Optional[Dict[str, float]] = None):
+                 float_constants: Optional[Dict[str, float]] = None,
+                 size_of: Optional[Callable[[rast.Call], int]] = None):
         """Initialize with known constants.
 
         Args:
             constants: Dict mapping constant names to their values
             u64_names: The names among them declared `u64`
             float_constants: The float consts, by name, for `evaluate_float`
+            size_of: The value of a `sizeof(..)` call.  None before types are
+                laid out, when a `sizeof` is no constant yet
         """
         self.constants: Dict[str, int] = constants or {}
         self.u64_names = frozenset(u64_names)
         self.float_constants: Dict[str, float] = float_constants or {}
+        self.size_of = size_of
 
     def add_constant(self, name: str, value: int) -> None:
         """Register a constant for use in expressions."""
@@ -277,6 +306,9 @@ class ConstEvaluator:
         elif isinstance(expr, rast.Grouped):
             return self.evaluate(expr.expr)
 
+        elif self.size_of is not None and is_sizeof(expr):
+            return self.size_of(expr)
+
         else:
             raise _not_foldable(expr)
 
@@ -319,6 +351,8 @@ class ConstEvaluator:
             if right == 0.0:
                 raise ConstEvalError("Division by zero in constant expression")
             return left / right
+        if self.size_of is not None and is_sizeof(expr):
+            return float(self.size_of(expr))
         if isinstance(expr, (rast.UnaryOp, rast.BinOp)):
             raise ConstEvalError(
                 f"Unsupported operator '{_op_spelling(expr)}' in float constant expression")

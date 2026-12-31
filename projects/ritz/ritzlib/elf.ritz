@@ -1,6 +1,7 @@
 # ritzlib/elf.ritz - ELF Binary Format Parser
 #
-# Reads the symbol table of a little-endian ELF64 object file or executable.
+# Reads the symbol table of a little-endian ELF64 object file or executable,
+# and the bytes the file holds for a symbol.
 # The image is untrusted: `ElfReader.open` checks every table it names against the
 # image's length, so what an ElfReader holds always lies inside the image.
 #
@@ -23,6 +24,7 @@ const EHDR_SIZE: i64 = 64
 const ELF_MAGIC: StrView = "\x7fELF"
 const EI_CLASS: i64 = 4
 const EI_DATA: i64 = 5
+const E_TYPE: i64 = 16
 const E_SHOFF: i64 = 40
 const E_SHENTSIZE: i64 = 58
 const E_SHNUM: i64 = 60
@@ -33,6 +35,7 @@ const ELFDATA2LSB: u8 = 1     # little-endian
 # A section header.
 const SHDR_SIZE: i64 = 64
 const SH_TYPE: i64 = 4
+const SH_ADDR: i64 = 16
 const SH_OFFSET: i64 = 24
 const SH_SIZE: i64 = 32
 const SH_LINK: i64 = 40
@@ -40,14 +43,18 @@ const SH_ENTSIZE: i64 = 56
 
 const SHT_SYMTAB: u32 = 2
 const SHT_STRTAB: u32 = 3
+const SHT_NOBITS: u32 = 8     # .bss: zeroed at load, no bytes in the file
 
 # A symbol table entry.
 const SYM_SIZE: i64 = 24
 const ST_NAME: i64 = 0
 const ST_INFO: i64 = 4        # binding in the upper 4 bits, type in the lower
 const ST_SHNDX: i64 = 6
+const ST_VALUE: i64 = 8
+const ST_SIZE: i64 = 16
 
 const SHN_UNDEF: u16 = 0
+const ET_REL: u16 = 1         # an object file: a symbol's value is an offset in its section
 
 # Why an ELF image has no symbols to read.
 pub enum ElfError
@@ -81,6 +88,8 @@ pub struct ElfSymbol
     kind: ElfSymbolKind
     binding: ElfBinding
     section: u16            # the section that defines it; 0 when undefined
+    value: u64              # its address; in an object file, its offset in `section`
+    size: u64               # the bytes it spans; 0 when the file does not say
 
 impl ElfSymbol
     pub fn is_function(self: @ElfSymbol) -> bool
@@ -111,12 +120,14 @@ impl ElfSymbol
 # which must outlive the reader.
 pub struct ElfReader
     image: [u8]
+    sections: [u8]          # whole headers of SHDR_SIZE bytes
     symtab: [u8]            # whole entries of SYM_SIZE bytes
     strtab: [u8]
 
 # The fields of a section header that locate its contents.
 struct ElfSection
     kind: u32
+    addr: u64
     offset: u64
     size: u64
     link: u32
@@ -178,6 +189,7 @@ fn section_at(table: [u8], i: i64) -> ElfSection
     let at: i64 = i * SHDR_SIZE
     ElfSection {
         kind: endian_read_u32_le(table, at + SH_TYPE),
+        addr: endian_read_u64_le(table, at + SH_ADDR),
         offset: endian_read_u64_le(table, at + SH_OFFSET),
         size: endian_read_u64_le(table, at + SH_SIZE),
         link: endian_read_u32_le(table, at + SH_LINK),
@@ -215,7 +227,7 @@ impl ElfReader
         let symtab: [u8] = table_at(image, symbols.offset, symbols.size)?
         let strings: ElfSection = linked_strtab(table, @symbols)?
         let strtab: [u8] = table_at(image, strings.offset, strings.size)?
-        Ok(ElfReader { image: image, symtab: symtab, strtab: strtab })
+        Ok(ElfReader { image: image, sections: table, symtab: symtab, strtab: strtab })
 
     # Number of entries in the symbol table, the null symbol included.
     pub fn symbol_count(self: @ElfReader) -> i64
@@ -233,8 +245,37 @@ impl ElfReader
             name: name,
             kind: kind_of(info),
             binding: binding_of(info),
-            section: endian_read_u16_le(self.symtab, at + ST_SHNDX)
+            section: endian_read_u16_le(self.symtab, at + ST_SHNDX),
+            value: endian_read_u64_le(self.symtab, at + ST_VALUE),
+            size: endian_read_u64_le(self.symtab, at + ST_SIZE)
         })
+
+    # The `size` bytes the file holds for `symbol`, a view into the image:
+    # an initialized global's first value, a function's code. None when it
+    # has none there: undefined, absolute or in a section past the table, in
+    # a section the file keeps no bytes for (SHT_NOBITS, as .bss), or not
+    # wholly inside its section or the image.
+    pub fn symbol_bytes(self: @ElfReader, symbol: @ElfSymbol) -> Option<[u8]>
+        let index: i64 = symbol.section as i64
+        if index == 0 or index >= self.sections.len / SHDR_SIZE
+            return None
+        let section: ElfSection = section_at(self.sections, index)
+        if section.kind == SHT_NOBITS
+            return None
+        let base: u64 = if self.is_object() then 0 else section.addr
+        if symbol.value < base
+            return None
+        let start: u64 = symbol.value - base
+        if start > section.size or symbol.size > section.size - start
+            return None
+        let held: [u8] = table_at(self.image, section.offset, section.size).ok()?
+        let at: i64 = start as i64
+        Some(held[at..(at + symbol.size as i64)])
+
+    # True for an object file (ET_REL), whose symbol values are offsets in
+    # their sections rather than addresses.
+    fn is_object(self: @ElfReader) -> bool
+        endian_read_u16_le(self.image, E_TYPE) == ET_REL
 
     # The NUL-terminated string at `offset` in the string table, without its
     # NUL. `skip` clamps, so an offset past the table finds no NUL either.
