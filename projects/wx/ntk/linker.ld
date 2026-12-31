@@ -1,5 +1,5 @@
 /* ntk runs at guest-physical 0x200000. The host refuses a load outside
-   0x200000..0x3A0000 (libvm.machine KERNEL_GPA, KERNEL_LIMIT), and zeroes
+   0x200000..0x3C0000 (libvm.machine KERNEL_GPA, KERNEL_LIMIT), and zeroes
    .bss as it places it. */
 OUTPUT_FORMAT(elf64-x86-64)
 OUTPUT_ARCH(i386:x86-64)
