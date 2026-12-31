@@ -133,14 +133,15 @@ const SLOTS: i32 = 16
 pub struct Proc
     pid: u64
     state: u8
-    _pad: [7]u8
+    bsp_rows: bool
+    _pad: [6]u8
 
 var procs: [16]Proc
 var proc_count: i32 = 0
 var current: u64 = 0
 
 pub fn double_proc(pid: u32, zombie: bool)
-    procs[proc_count] = Proc { pid: pid as u64, state: if zombie then PROC_ZOMBIE else PROC_READY, _pad: [0, 0, 0, 0, 0, 0, 0] }
+    procs[proc_count] = Proc { pid: pid as u64, state: if zombie then PROC_ZOMBIE else PROC_READY, bsp_rows: false, _pad: [0; 6] }
     proc_count = proc_count + 1
 
 pub fn double_current(pid: u32)
@@ -163,6 +164,15 @@ pub fn proc_slot_of(pid: u64) -> Option<i32>
 
 pub fn proc_state(i: i32) -> u8
     procs[i].state
+
+pub fn proc_note_bsp_rows_of(slot: i32)
+    procs[slot].bsp_rows = true
+
+# `pid` gives something back on the BSP when it exits.
+pub fn double_exits_on_bsp(pid: u32) -> bool
+    match proc_slot_of(pid as u64)
+        Some(i) => procs[i].bsp_rows
+        None => false
 """
 
 NET = """\
@@ -348,7 +358,7 @@ import driver_abi.dma { QueueGrantReq, QUEUE_GRANT_RUNS_MAX }
 import drivers.virtio.window { PhysRange, phys_range, phys_range_none, vio_window_add, vio_window_bind_device }
 import mm.dma_runs { DmaRun, dma_run_add }
 import mm.vmm { PTE_DEVICE, DRV_DMA_BASE, DRV_MMIO_BASE, double_dma_busy }
-import proc.table { double_proc, double_current }
+import proc.table { double_proc, double_current, double_exits_on_bsp }
 import syscall.errno { Errno }
 import syscall.runtime.driver { double_disk, Leaf, double_hold, double_fail_map_of, double_leaves, double_leaves_in, double_leaf_at }
 import syscall.runtime.net { pml4_of }
@@ -580,9 +590,13 @@ fn main() -> i32
     # 10: no refusal mapped anything or marked anyone
     if double_leaves() != 0 or double_marked() != 0
         return 10
+    if double_exits_on_bsp(T1)
+        return 10
     # 11: a grant maps the runs at the owner's VAs and the doorbells first
     # in the target's MMIO window
     if not granted(T1, lend(2, 0))
+        return 11
+    if not double_exits_on_bsp(T1)
         return 11
     if double_leaves_in(pml4_of(T1)) != 3 or not has_run(T1, 0) or not has_run(T1, 1) or not has_doorbells(T1)
         return 11

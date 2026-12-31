@@ -27,6 +27,7 @@ from pathlib import Path
 import pytest
 
 import fast_link
+from harland_proc_modules import copy_modules, proc_modules
 from ritz0_inproc import run_ritz0
 
 # The per-CPU hooks proc/table.ritz, fs/syscall.ritz and syscall/dispatch.ritz
@@ -54,18 +55,6 @@ SCHED = KERNEL_SRC / "proc" / "sched.ritz"
 ENTRY = KERNEL_SRC / "syscall" / "runtime" / "entry.ritz"
 CONSOLE = KERNEL_SRC / "tty" / "console.ritz"
 
-# Tree path -> real source. driver_abi.wait (the WaitEvent layout and the
-# event bits) is a leaf the kernel takes from the driver_abi package.
-MODULES = {
-    "syscall/errno.ritz": KERNEL_SRC / "syscall" / "errno.ritz",
-    "proc/runclock.ritz": KERNEL_SRC / "proc" / "runclock.ritz",
-    "arch/x86_64/tsc_calc.ritz": KERNEL_SRC / "arch" / "x86_64" / "tsc_calc.ritz",
-    "proc/job.ritz": KERNEL_SRC / "proc" / "job.ritz",
-    "proc/table.ritz": KERNEL_SRC / "proc" / "table.ritz",
-    "driver_abi/wait.ritz": HARLAND / "driver_abi" / "src" / "wait.ritz",
-    "proc/waitset.ritz": KERNEL_SRC / "proc" / "waitset.ritz",
-}
-
 
 def _compile(tmp_path, path, name, extra=()):
     ll = tmp_path / f"{name}.ll"
@@ -90,12 +79,8 @@ def _run(tmp_path, src, hooks=CPU_HOOKS):
     has its own), link, run."""
     if "fn channel_object_bits" not in src:
         hooks = hooks + WAIT_SOURCE_STANDINS
-    tree = tmp_path / "tree"
-    for rel, real in MODULES.items():
-        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
-        (tree / rel).write_text(real.read_text())
-    objs = [str(_compile(tmp_path, tree / rel, rel[:-5].replace("/", "_"), ("--no-runtime",)))
-            for rel in MODULES]
+    objs = [str(_compile(tmp_path, path, name, ("--no-runtime",)))
+            for name, path in list(copy_modules(tmp_path / "tree", proc_modules("proc.waitset")))]
     (tmp_path / "t.ritz").write_text(src + hooks)
     objs.insert(0, str(_compile(tmp_path, tmp_path / "t.ritz", "t")))
     exe = tmp_path / "t"
@@ -131,7 +116,7 @@ fn park(slot: i32, reason: u8)
     proc_set_current(was)
 
 fn parked(slot: i32, reason: u8) -> bool
-    proc_state(slot) == PROC_BLOCKED and proc_at(slot).block == reason
+    proc_state(slot) == PROC_BLOCKED and proc_ctx(slot).block == reason
 
 fn running(slot: i32) -> bool
     proc_state(slot) == PROC_RUNNING
@@ -360,7 +345,7 @@ fn park(slot: i32)
     proc_set_current(was)
 
 fn parked(slot: i32) -> bool
-    proc_state(slot) == PROC_BLOCKED and proc_at(slot).block == BLOCK_WAIT
+    proc_state(slot) == PROC_BLOCKED and proc_ctx(slot).block == BLOCK_WAIT
 
 fn running(slot: i32) -> bool
     proc_state(slot) == PROC_RUNNING
@@ -636,7 +621,7 @@ fn park(slot: i32, reason: u8)
     proc_set_current(was)
 
 fn parked(slot: i32, reason: u8) -> bool
-    proc_state(slot) == PROC_BLOCKED and proc_at(slot).block == reason
+    proc_state(slot) == PROC_BLOCKED and proc_ctx(slot).block == reason
 
 fn running(slot: i32) -> bool
     proc_state(slot) == PROC_RUNNING
@@ -894,7 +879,7 @@ fn park(slot: i32, reason: u8, tag: u64)
     proc_set_current(was)
 
 fn parked(slot: i32, reason: u8) -> bool
-    proc_state(slot) == PROC_BLOCKED and proc_at(slot).block == reason
+    proc_state(slot) == PROC_BLOCKED and proc_ctx(slot).block == reason
 
 fn running(slot: i32) -> bool
     proc_state(slot) == PROC_RUNNING
@@ -1052,7 +1037,7 @@ def test_a_pty_change_names_its_pty():
     for wait in ("pty_read_wait", "pty_write_wait"):
         assert "proc_block(BLOCK_PTY, pty_wait_tag(pty))" in _fn_body(src, wait), wait
     assert "proc_wake(BLOCK_PTY)" not in src
-    exit_body = _fn_body(PROCESS.read_text(), "sys_exit_impl")
+    exit_body = _fn_body(PROCESS.read_text(), "exit_bsp_rows")
     assert exit_body.index("fs_process_ptys()") < exit_body.index("fs_process_end()"), exit_body
     assert "ptys_changed(" in exit_body, exit_body
 
@@ -1146,6 +1131,6 @@ def test_exit_retires_held_objects_before_freeing_the_table():
     """App, service or driver exit retires each shm object it held (posting
     PEER_CLOSE, or DRIVER_GONE for an IRQ owner) before its capability table,
     latches and mappings go."""
-    body = _fn_body(PROCESS.read_text(), "sys_exit_impl")
+    body = _fn_body(PROCESS.read_text(), "exit_bsp_rows")
     assert "cap_retire_held_shm(me.pid as u32)" in body, body
     assert body.index("cap_retire_held_shm(") < body.index("cap_table_free_pid("), body

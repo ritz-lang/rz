@@ -5,10 +5,11 @@ import ritzlib.harland.trace_event { SyscallEvent }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import proc.forwards { Caller, forwards_note }
+import test.support.proc_exit { exit_current }
 import proc.table {
     BLOCK_TRACE, MAX_PROCS, PROC_BLOCKED, PROC_RUNNING, proc_at, proc_block, proc_enter_init,
-    proc_exit_current, proc_new_child, proc_set_current, proc_start, proc_state, proc_table_reset,
-    proc_trace,
+    proc_exit_begin, proc_exit_finish, proc_new_child, proc_set_current, proc_start, proc_state,
+    proc_table_reset, proc_trace,
 }
 import sync.spin { SpinGuard, spin_lock, spin_unlock }
 import trace.log {
@@ -228,7 +229,7 @@ fn test_a_tracers_exit_returns_every_ring() -> i32
     attached(live.pid, INIT, all[0..CAP])
     attached(gone.pid, INIT, all[CAP..2 * CAP])
     attached(rivals.pid, live.pid, all[2 * CAP..3 * CAP])
-    trace_end(gone.pid)
+    trace_end(gone)
     var returned: i64 = 0
     while trace_take_held(INIT).is_some()
         returned += 1
@@ -248,12 +249,12 @@ fn test_the_targets_exit_ends_the_trace() -> i32
     let start: CallStart = trace_start(Some(child), 0)
     start.entering(NR_READ, NO_ARGS)
     start.entering(NR_EXIT, [3, 0, 0, 0])
-    trace_end(child.pid)
+    trace_end(child)
     assert proc_trace(child.slot).is_none(), "nothing more is recorded"
     let init: i32 = 0
-    proc_at(child.slot).detached = 1
+    proc_at(child.slot).detached = true
     proc_set_current(child.slot)
-    proc_exit_current(3)
+    assert exit_current(3) == 0, "it exits"
     proc_set_current(init)
     let next = another_child()
     assert next.slot == child.slot, "the slot is reused"
@@ -282,8 +283,29 @@ fn test_an_event_or_the_exit_wakes_a_sleeping_tracer() -> i32
     assert drained(child.pid, INIT, @out).count == 1, "with the call to read"
     proc_block(BLOCK_TRACE, 0)
     assert is_empty(reads(child.pid, INIT, @out)), "nothing again"
-    trace_end(child.pid)
+    trace_end(child)
     assert proc_state(init) == PROC_RUNNING, "the exit wakes it"
+    0
+
+# A process nobody will collect ends its own trace after its pid stopped
+# naming it.
+[[test]]
+fn test_an_orphans_exit_wakes_its_sleeping_tracer() -> i32
+    let child = one_child()
+    let init: i32 = 0
+    var slots: [CAP]SyscallEvent
+    var out: [CAP]SyscallEvent
+    attached(child.pid, INIT, @slots)
+    proc_block(BLOCK_TRACE, 0)
+    assert is_empty(reads(child.pid, INIT, @out)), "nothing yet"
+    proc_at(child.slot).detached = true
+    proc_set_current(child.slot)
+    assert proc_exit_begin(0) == 0, "it begins to exit"
+    trace_end(child)
+    assert proc_state(init) == PROC_RUNNING, "the tracer wakes"
+    assert is_finished(reads(child.pid, INIT, @out)), "to the end"
+    proc_exit_finish(child.slot)
+    proc_set_current(init)
     0
 
 # A slot freed while its process was still traced starts its next process
@@ -294,11 +316,28 @@ fn test_a_freed_slot_starts_untraced() -> i32
     let init: i32 = 0
     var slots: [CAP]SyscallEvent
     attached(child.pid, INIT, @slots)
-    proc_at(child.slot).detached = 1
+    proc_at(child.slot).detached = true
     proc_set_current(child.slot)
-    proc_exit_current(0)
+    assert exit_current(0) == 0, "it exits"
     proc_set_current(init)
     let next = another_child()
     assert next.slot == child.slot, "the slot is reused"
     assert proc_trace(next.slot).is_none(), "by an untraced process"
+    0
+
+# An exit ends the process's trace after it has begun. No trace starts in
+# between, or its owner would wait for an end that never comes.
+[[test]]
+fn test_attach_refuses_a_process_that_has_begun_to_exit() -> i32
+    let child = one_child()
+    var slots: [CAP]SyscallEvent
+    proc_set_current(child.slot)
+    assert proc_exit_begin(0) == 0, "it begins to exit"
+    proc_set_current(0)
+    match refusal(child.pid, INIT, @slots)
+        NoProcess => pass
+        _ => assert false, "it is as good as gone"
+    assert proc_trace(child.slot).is_none(), "nothing records it"
+    assert trace_detach(child.pid, INIT).is_none(), "and nobody holds a trace of it"
+    proc_exit_finish(child.slot)
     0

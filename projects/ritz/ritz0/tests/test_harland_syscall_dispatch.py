@@ -35,6 +35,7 @@ import fast_link
 
 import test_ir
 
+from harland_proc_modules import module_path, proc_modules
 from ritz0_inproc import run_ritz0
 
 # The per-CPU hooks proc/table.ritz, fs/syscall.ritz and syscall/dispatch.ritz
@@ -66,9 +67,6 @@ def harland_deps_args() -> list[str]:
             for name, spec in package_import_namespaces(read_manifest(HARLAND), HARLAND).items()}
     return ["--deps", json.dumps(deps)]
 KERNEL_SRC = HARLAND / "kernel" / "src"
-# The boot_abi package the kernel shares with the UEFI loader.
-# HARLAND on RITZ_PATH resolves `boot_abi.x` as boot_abi/src/x.ritz.
-BOOT_ABI_SRC = HARLAND / "boot_abi" / "src"
 # syscall_init, syscall_table_init and syscall_handler moved here from main.ritz.
 ENTRY = KERNEL_SRC / "syscall" / "runtime" / "entry.ritz"
 METRICS = RITZ_ROOT.parent / "larb" / "tools" / "ritz-metrics" / "ritz_metrics.py"
@@ -116,6 +114,7 @@ def _compile(compiler, tmp_path, src, name, extra=()):
     path = tmp_path / f"{name}.ritz"
     path.write_text(src)
     ll = tmp_path / f"{name}_{compiler}.ll"
+    # HARLAND resolves `boot_abi.x` as boot_abi/src/x.ritz.
     env = dict(os.environ, RITZ_PATH=f"{RITZ_ROOT}:{KERNEL_SRC}:{HARLAND}:{tmp_path}")
     if compiler == "ritz0":
         proc = run_ritz0([str(path), "-o", str(ll), *extra], cwd=tmp_path, env=env, timeout=300)
@@ -134,18 +133,11 @@ def _run(compiler, tmp_path, src, modules):
     """Compile `src` and each harland module (own object each, as a build does), link, run."""
     objs = []
     for mod in modules:
-        # ritzlib.* (e.g. ritzlib.fmt.digits, which serial.ritz imports) lives
-        # under the ritz tree, boot_abi.* in harland's boot_abi package;
-        # every other module is a harland kernel module.
-        if mod.startswith("ritzlib."):
-            path = RITZ_ROOT / (mod.replace(".", "/") + ".ritz")
-        elif mod.startswith("boot_abi."):
-            path = BOOT_ABI_SRC / (mod.removeprefix("boot_abi.").replace(".", "/") + ".ritz")
-        else:
-            path = KERNEL_SRC / (mod.replace(".", "/") + ".ritz")
-        text = path.read_text()
+        text = module_path(mod).read_text()
         extra = ("--no-runtime",) if compiler == "ritz0" else ()
-        objs.append(str(_compile(compiler, tmp_path, text, mod.replace(".", "_"), extra)))
+        # Named so that no import finds the copy: `io` beside the kernel's own
+        # io.ritz would be two modules defining one function.
+        objs.append(str(_compile(compiler, tmp_path, text, "mod_" + mod.replace(".", "_"), extra)))
     # A program with its own cpu_index stub (the PMM tests drive the CPU) keeps it.
     hooked = src if "fn cpu_index" in src else src + CPU_HOOKS
     objs.insert(0, str(_compile(compiler, tmp_path, hooked, "t")))
@@ -266,8 +258,7 @@ fn main() -> i32
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_dispatch_table(compiler, tmp_path):
-    assert _run(compiler, tmp_path, DISPATCH, ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table", "proc.job",
-                                                  "proc.runclock", "arch.x86_64.tsc_calc"]) == 0
+    assert _run(compiler, tmp_path, DISPATCH, proc_modules("syscall.dispatch")) == 0
 
 
 # --- the net calls before a driver or service exists ---------------
@@ -430,6 +421,8 @@ SYS_LOCAL_ALLOWLIST = {
     "VcpuWait", "ClockGettime", "DeviceFreeze", "Poll", "FbEpoch", "FbPresent",
     "PagerFaults", "ObjectSupply", "ObjectReserve", "ObjectCleanDone", "ObjectRefuse",
     "ObjectDirty", "ObjectClean", "ObjectEvict", "ObjectRevoke", "FaultRecover", "Getcwd",
+    "Exit", "Spawn", "SpawnArgs", "SpawnBg", "SpawnIo", "SpawnStart",
+    "Wait", "WaitNohang", "WaitAny", "Kill",
 }
 
 
