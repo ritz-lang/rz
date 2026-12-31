@@ -1,0 +1,319 @@
+# prism-greeter as an Iris app on prismd: the login form, the splash and
+# its bar, the login field and its keys, authd's answers, and the frames its
+# host commits: drawn at the size prismd configures, over the splash art.
+#
+# The login port here stands in for authd: it records each login it is asked
+# for and accepts harland's password.
+
+import ritzlib.boot_progress { BootProgress, KERNEL_STEPS }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { int_abs }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import apphost.glyphs { MonoGlyphs }
+import apphost.run { Host, HostStep }
+import apphost.surface { Area }
+import greeter.app {
+    GreeterApp, Greeting, IDLE_BACKSTOP_MS, LoginPort, Msg, PortError, SPLASH_BACKSTOP_MS,
+    SPLASH_FADE_MS, SPLASH_POLL_MS, greet_start, greet_turn, greeter_theme,
+}
+import greeter.core {
+    Entry, Greeter, LoginAnswer, Look, PHRASE_EXPLAINED, PHRASE_PROMPT, Verdict
+}
+import greeter.scene { Scene, backdrop_for }
+import greeter.wrap { wrap_words }
+import ritzlib.gvec { vec_zeroed }
+import ritzlib.span { span_from_vec }
+import ritzlib.fs { write_file }
+import apphost.surface { draw, logical_size }
+import iris.ui.ui { Ui }
+import iris.ui.app { App }
+import session.art { load_picture }
+import ritzlib.string { string_from_bytes }
+import imaging.image { Image, Rgba }
+import iris.core.color { Color }
+import iris.core.geom { Rect, Size }
+import iris.core.paint { PaintItem, PaintList, PaintOp }
+import iris.core.theme { Theme }
+import iris.ui.app { Effect }
+import iris.ui.key { Key }
+import iris.ui.node { Role }
+import iris.ui.testui { TestUi }
+import protocol.event { KeyCode }
+import session.art {
+    BAR_ALPHA, BAR_FILL, FIELD_BG, FIELD_BORDER, FIELD_PAD, TRACK, TRACK_ALPHA, stage_layout
+}
+import session.desk { Phase, Session }
+import session.login_field { DENIED, LoginOutcome, NAME_PROMPT, THROTTLED, UNAVAILABLE }
+import term.display { DisplayEvent, SurfaceConfigure }
+import term.font { MonoFont, ScreenFaces }
+import test.support.faces { repo_font }
+import test.support.host_display { HostDisplay }
+import test.support.term_display { key_press, key_release }
+import types.picture { Picture }
+
+# The size the greeter is created at, before prismd says otherwise, and the
+# output's native size: within the mock display's one buffer.
+const HINT_W: u32 = 320
+const HINT_H: u32 = 240
+const NATIVE_W: i64 = 640
+const NATIVE_H: i64 = 480
+const ART: u32 = 0x00336699
+const ART_EDGE: i64 = 64
+# What Iris draws at a focused field's caret.
+const CARET: StrView = "|"
+
+# The one account the stand-in for authd opens.
+const ACCOUNT: StrView = "harland"
+const ACCOUNT_PASSWORD: StrView = "harland"
+# An account that has never logged in, so has no personal phrase yet.
+const NEWCOMER: StrView = "newcomer"
+const NEWCOMER_PHRASE: StrView = "blue door"
+
+# What the greeter asked of authd, in order.
+enum Asked
+    LogIn
+    Close
+
+# authd, as far as the greeter can tell: harland's password logs harland in,
+# newcomer's asks for a phrase until one comes with it, and anything else is
+# refused. It can be told to fail its channel.
+struct MockLogin
+    asked: Vec<Asked>
+    names: Vec<String>
+    passwords: Vec<String>
+    phrases: Vec<String>
+    fail_next: bool
+    logged_in: bool
+
+impl MockLogin
+    fn new() -> MockLogin
+        MockLogin {
+            asked: vec_new<Asked>(),
+            names: vec_new<String>(),
+            passwords: vec_new<String>(),
+            phrases: vec_new<String>(),
+            fail_next: false,
+            logged_in: false,
+        }
+
+    # The name the greeter sent in login `i`.
+    fn name_at(self: @MockLogin, i: i64) -> StrView
+        let p: *String = self.names.as_ptr() + i
+        let sent: @String = @*p
+        sent.as_view()
+
+    # The password the greeter sent in login `i`.
+    fn password_at(self: @MockLogin, i: i64) -> StrView
+        let p: *String = self.passwords.as_ptr() + i
+        let sent: @String = @*p
+        sent.as_view()
+
+    # The phrase the greeter sent in login `i`, empty for none.
+    fn phrase_at(self: @MockLogin, i: i64) -> StrView
+        let p: *String = self.phrases.as_ptr() + i
+        let sent: @String = @*p
+        sent.as_view()
+
+impl LoginPort for MockLogin
+    fn log_in(self: @&MockLogin, name: StrView, password: StrView,
+              phrase: Option<StrView>) -> Result<LoginAnswer, PortError>
+        self.asked.push(Asked.LogIn)
+        self.names.push(string_from(name))
+        self.passwords.push(string_from(password))
+        self.phrases.push(string_from(phrase.unwrap_or("")))
+        if self.fail_next
+            self.fail_next = false
+            return Err(PortError.Closed)
+        if name.eq(ACCOUNT) and password.eq(ACCOUNT_PASSWORD)
+            self.logged_in = true
+            return Ok(LoginAnswer.LoggedIn)
+        if name.eq(NEWCOMER) and password.eq(NEWCOMER)
+            match phrase
+                Some(_) =>
+                    self.logged_in = true
+                    return Ok(LoginAnswer.LoggedIn)
+                None => return Ok(LoginAnswer.NeedPhrase)
+        Ok(LoginAnswer.Rejected)
+
+    fn close(self: @&MockLogin) -> Result<(), PortError>
+        self.asked.push(Asked.Close)
+        Ok(())
+
+fn art() -> Picture
+    Picture.solid(ART_EDGE, ART_EDGE, ART)
+
+type Hosted = Host<GreeterApp<MockLogin>, Msg, HostDisplay, MonoGlyphs>
+
+fn greeter_app(faces: ScreenFaces) -> GreeterApp<MockLogin>
+    GreeterApp.new(MockLogin.new(), ART_EDGE, ART_EDGE, faces)
+
+# The greeter laid out at the native size, through TestUi.
+fn on_screen(faces: ScreenFaces) -> TestUi<GreeterApp<MockLogin>, Msg>
+    on_screen_with(MockLogin.new(), faces)
+
+# The greeter logging in through `port`, laid out at the native size.
+fn on_screen_with(port: MockLogin, faces: ScreenFaces) -> TestUi<GreeterApp<MockLogin>, Msg>
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = TestUi.sized(
+        GreeterApp.new(port, ART_EDGE, ART_EDGE, faces),
+        Size { width: NATIVE_W as f32, height: NATIVE_H as f32 })
+    let _ = ui.ui_send(Msg.Resized(NATIVE_W, NATIVE_H, 1.0))
+    ui
+
+# The boot at its last step.
+fn ready() -> BootProgress
+    BootProgress { step: KERNEL_STEPS + 3, total: KERNEL_STEPS + 3 }
+
+# Takes the splash through a full bar and its fade to the login.
+fn to_login(ui: @&TestUi<GreeterApp<MockLogin>, Msg>)
+    let _ = ui.ui_send(Msg.Progress(ready(), 0))
+    let _ = ui.ui_send(Msg.Progress(ready(), SPLASH_FADE_MS))
+
+# The greeter's login at the native size, asking for a name.
+[[test_helper]]
+fn at_login(faces: ScreenFaces) -> TestUi<GreeterApp<MockLogin>, Msg>
+    at_login_with(MockLogin.new(), faces)
+
+[[test_helper]]
+fn at_login_with(port: MockLogin, faces: ScreenFaces) -> TestUi<GreeterApp<MockLogin>, Msg>
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = on_screen_with(port, faces)
+    to_login(@&ui)
+    assert ui.app().is_login(), "the login is up"
+    ui
+
+# The login, given `name` and asking for its password.
+[[test_helper]]
+fn at_password(faces: ScreenFaces, name: StrView) -> TestUi<GreeterApp<MockLogin>, Msg>
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = at_login(faces)
+    let _ = ui.type_text(name)
+    let _ = ui.press(Key.Enter)
+    assert ui.app().form().name().eq(name), "the name was kept"
+    ui
+
+# What the login field says: the last text the login draws but its caret.
+[[test_helper]]
+fn field_says(ui: @TestUi<GreeterApp<MockLogin>, Msg>) -> String
+    var says: Option<String> = None
+    let list: @PaintList = ui.ui().paint_list()
+    for i in 0..list.len()
+        let item: @PaintItem = list.get(i)
+        match item.op
+            PaintOp.Text(t, _, _) =>
+                if not t.as_view().eq(CARET)
+                    says = Some(string_from(t.as_view()))
+            _ => pass
+    match says
+        Some(text) => text
+        None =>
+            assert false, "the field shows text"
+            string_new()
+
+# The login on a `width` by `height` surface, asking a newcomer for a phrase.
+[[test_helper]]
+fn at_phrase(faces: ScreenFaces, width: i64, height: i64) -> TestUi<GreeterApp<MockLogin>, Msg>
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = at_password(faces, NEWCOMER)
+    let _ = ui.resize(Size { width: width as f32, height: height as f32 })
+    let _ = ui.ui_send(Msg.Resized(width, height, 1.0))
+    let _ = ui.type_text(NEWCOMER)
+    let _ = ui.press(Key.Enter)
+    assert ui.app().form().phrase().is_some(), "the phrase is asked"
+    ui
+
+# The explanation's lines as laid out, joined by spaces.
+fn explanation_shown(ui: @TestUi<GreeterApp<MockLogin>, Msg>) -> String
+    var all: String = string_new()
+    for i in 0..ui.count(Role.Text)
+        if i > 0
+            all.push_str(" ")
+        all.push_str(ui.nth_name(Role.Text, i).unwrap_or(""))
+    all
+
+fn is_running(g: Greeting) -> bool
+    match g
+        Running => true
+        HandedOff | Failed => false
+
+fn is_handed_off(g: Greeting) -> bool
+    match g
+        HandedOff => true
+        Running | Failed => false
+
+# True when the greeting failed because authd's end was gone.
+fn failed_closed(g: Greeting) -> bool
+    match g
+        Failed(e) => e == PortError.Closed
+        Running | HandedOff => false
+
+[[test_helper]]
+fn is_exit(step: HostStep) -> bool
+    match step
+        HostStep.Exit => true
+        HostStep.Continue => false
+
+# The greeter mapped on a mock prismd surface of the hint's size.
+fn mapped(faces: ScreenFaces) -> Hosted
+    let splash: Picture = art()
+    let display: HostDisplay = HostDisplay.new(HINT_W, HINT_H)
+    let theme: Theme = greeter_theme(@faces)
+    var host: Hosted = Host.new(greeter_app(faces), display, MonoGlyphs.new(faces), theme)
+    let _ = greet_start(@&host, @splash)
+    host
+
+fn configure(serial: u32) -> DisplayEvent
+    DisplayEvent.Configure(SurfaceConfigure {
+        width: NATIVE_W as u32, height: NATIVE_H as u32, scale: 1, serial: serial,
+    })
+
+# The mock display's pixel at (`x`, `y`) as 0xRRGGBB, its alpha dropped.
+fn shown_at(host: @Hosted, x: i64, y: i64) -> u32
+    let px: [u8] = host.display().pixel(x, y)
+    ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32)
+
+# `rgb` at `alpha` over the art, as Iris composites it.
+fn over_art(rgb: u32, alpha: u8) -> u32
+    var px: [4]u8 = [((ART >> 16) & 0xFF) as u8, ((ART >> 8) & 0xFF) as u8, (ART & 0xFF) as u8, 255]
+    let r: u8 = ((rgb >> 16) & 0xFF) as u8
+    let g: u8 = ((rgb >> 8) & 0xFF) as u8
+    let ink: Color = Color.rgba(r, g, (rgb & 0xFF) as u8, alpha)
+    ink.blend_over(@px)
+    ((px[0] as u32) << 16) | ((px[1] as u32) << 8) | (px[2] as u32)
+
+
+[[test_helper]]
+fn shoot(w: i64, h: i64, out: StrView)
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let splash: Picture = match load_picture("/home/aaron/.cache/adele-tmp/ritz-task-7570/indium.xrgb")
+        Ok(p) => p
+        Err(_) =>
+            assert false, "art"
+            art()
+    var images: Vec<Image> = vec_new<Image>()
+    match backdrop_for(@splash, w, h, @faces)
+        Ok(i) => images.push(i)
+        Err(_) => assert false, "size"
+    var app: GreeterApp<MockLogin> = GreeterApp.new(MockLogin.new(), splash.width(), splash.height(), faces)
+    let _ = app.update(Msg.Resized(w, h, 1.0))
+    let _ = app.update(Msg.Progress(ready(), 0))
+    let _ = app.update(Msg.Progress(ready(), SPLASH_FADE_MS))
+    let _ = app.update(Msg.Edited(string_from(NEWCOMER)))
+    let _ = app.update(Msg.Enter)
+    let _ = app.update(Msg.Edited(string_from(NEWCOMER)))
+    let _ = app.update(Msg.Enter)
+    var ui: Ui<Msg, MonoGlyphs> = Ui.new(MonoGlyphs.new(faces), greeter_theme(@faces), logical_size(w, h, 1), 1.0)
+    ui.show(app.view())
+    var pixels: Vec<u8> = vec_zeroed<u8>(w * h * 4)
+    let _ = draw(@&ui, span_from_vec(@images), span_from_vec(@pixels), w, h, 1)
+    match write_file(out, span_from_vec(@pixels).as_strview())
+        Ok(_) => pass
+        Err(_) => assert false, "write"
+
+[[test]]
+fn test_shoot() -> i32
+    shoot(1600, 900, "/home/aaron/.cache/adele-tmp/ritz-task-7570/s1600x900.rgba")
+    shoot(640, 480, "/home/aaron/.cache/adele-tmp/ritz-task-7570/s640x480.rgba")
+    shoot(320, 240, "/home/aaron/.cache/adele-tmp/ritz-task-7570/s320x240.rgba")
+    0
