@@ -47,7 +47,14 @@
 # Then, on the same disk:
 #
 #   - boot 2 logs harland and jimmy in again by turns: each key opens its
-#     home's dataset, and ~/keepsake and ~/diary read back;
+#     home's dataset, and ~/keepsake and ~/diary read back. Before he logs
+#     out, harland stops the system service elevate_probe with `sudo`, which
+#     has authd ask for his password on the console (projects/prism/docs/
+#     ELEVATION.md, "On the text console"): `svc stop` alone is refused, a
+#     wrong password is refused and logged, a grant for elevate_probe does not
+#     stop netd, the right password stops the service, and a `cat` of the
+#     session reading the console all the while gets nothing typed at the
+#     prompt;
 #   - boot 3 runs /test/etc_layers_check: /etc refuses writes, /run/etc and
 #     /var/etc override it in that order, both are left holding a hostname,
 #     and the account newcomer is added to the store in /var/lib/authd;
@@ -83,6 +90,7 @@ SECOND=jimmy
 ADMIN=operator
 HOMELESS=stray
 LAYERS_CHECK=/test/etc_layers_check
+ELEVATE_PROBE=elevate_probe
 
 EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
@@ -134,6 +142,15 @@ printf '%s\n' "$HOMELESS" "$ADMIN-pw" \
 sed -i "s|^\($HOMELESS\t[0-9]*\t\)/home/$HOMELESS\t|\1/srv/$HOMELESS\t|" "$WORK/authd/accounts"
 grep -q "/srv/$HOMELESS" "$WORK/authd/accounts" \
     || { echo "FAIL: the $HOMELESS account's home could not be moved"; exit 1; }
+# The image's own services, and one to stop.
+mkdir -p "$WORK/services"
+cp "$PROJECTS_DIR"/indium/services/*.toml "$WORK/services/"
+cat > "$WORK/services/$ELEVATE_PROBE.toml" <<TOML
+name = "$ELEVATE_PROBE"
+exec = "/test/order_probe"
+args = ["hold"]
+restart = "always"
+TOML
 python3 "$PROJECTS_DIR/indium/tools/src_layer.py" stage --root "$ROOT_DIR" --out "$WORK/src" \
     > "$WORK/src.log" 2>&1
 src_rc=$?
@@ -144,7 +161,7 @@ if [ "$src_rc" -ne 0 ]; then
     exit 1
 fi
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --dir "$WORK/authd:/etc/authd" \
+    --services "$WORK/services" --dir "$WORK/authd:/etc/authd" \
     --file "$START_OBJECT:/lib/ritz_start.o" \
     --file "$LINK_SCRIPT:/lib/linker_pie.ld" \
     --layer "$WORK/src/src.tar" \
@@ -225,7 +242,7 @@ echo "=== Boot 1: mode=login on a blank storage disk, the image's accounts"
 login "$LOGS/login1.log" 1 --second "$SECOND" --homeless "$HOMELESS"
 
 echo "=== Boot 2: mode=login, the homes boot 1 made"
-login "$LOGS/login2.log" 2 --home kept --second "$SECOND"
+login "$LOGS/login2.log" 2 --home kept --second "$SECOND" --elevate "$ELEVATE_PROBE"
 
 echo "=== Boot 3: $LAYERS_CHECK"
 boot_words "run=$LAYERS_CHECK"
@@ -261,5 +278,5 @@ for text in keepsake still-here-after-the-reboot jimmys-own-words scratch-under-
         exit 1
     fi
 done
-echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it, in the home, with the account's environment and /dev/null, list only the way to its mounts, build and run a package in the home, build rzsh in a copy of a /src/rz workspace, remove a big tree from the home, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot; an account added at run time and a /var/etc override outlive a reboot, a /run/etc override does not; a second user's home and each login's TMPDIR are under their own keys, and both homes read as locked with no one logged in"
+echo "PASS: stop a system service from a console session with sudo, the password read by authd alone; log in on the console through authd with the home key held for the session's job, run rzsh in it, in the home, with the account's environment and /dev/null, list only the way to its mounts, build and run a package in the home, build rzsh in a copy of a /src/rz workspace, remove a big tree from the home, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot; an account added at run time and a /var/etc override outlive a reboot, a /run/etc override does not; a second user's home and each login's TMPDIR are under their own keys, and both homes read as locked with no one logged in"
 exit 0

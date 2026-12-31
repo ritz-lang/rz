@@ -108,7 +108,8 @@ account on the machine, setup asks the instance metadata service, IMDSv2 only:
 3. `GET /latest/meta-data/local-hostname`
 
 The account is `indium`. Nobody has its password: it is random and forgotten.
-The key goes into `/home/indium/.ssh/authorized_keys` and must be
+So it cannot log in on the serial console, and `sudo` there would refuse it
+`no-password`: ssh is the one way in. The key goes into `/home/indium/.ssh/authorized_keys` and must be
 `ssh-ed25519`, the one kind sshd takes; any other is refused by name, since a
 key that can't log in is a machine nobody can reach. Its fingerprint goes on
 `/var/lib/sshd/elevate_keys`, so it can also approve a `sudo` over ssh

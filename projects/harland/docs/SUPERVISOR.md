@@ -191,7 +191,8 @@ authd to run under svcd (the `users` job and authd's manifest, §3.3 and
 other authd is alive at activation (§7.1 step 6), so an empty job there is
 never one that is about to be spawned into.
 
-authd serves two names (`authd/lib/callers.ritz`): `authd`, for logins
+authd serves two names (`authd/lib/callers.ritz`; a third, `authd.elevate`,
+stands in for the second on the text console, §21.4): `authd`, for logins
 (`login` on the console, the greeter on a display), and `authd.seat`, for
 the display's seat, prism-session. A client's name decides what it may
 ask: a request of the other kind is refused, so a login client can't
@@ -1516,7 +1517,7 @@ lists the one it connects with first.
 |---|---|
 | the console session of a machine without accounts (init seeds it, #7021) | `swap`, `view`, `control`, `enable`, `install` |
 | a session authd starts | `user` |
-| authd | `sessions`; and `user`, to seed into sessions |
+| authd | `sessions`, and `mint` for the text console's elevations; and `user`, to seed into sessions |
 | sshd | the same two, and `mint`, in one capability |
 | prism-session | `mint` |
 | `updated` (§11) | `swap` |
@@ -1560,12 +1561,20 @@ It gives what the trusted prompt gives: one request, no standing authority.
 ELEVATION.md, "Over ssh", has the list, the refusals and what a signature is
 worth with each kind of agent.
 
-prism-session and sshd hold no GRANT source of their own for `svcd.admin`.
+prism-session, sshd and authd hold no GRANT source of their own for `svcd.admin`.
 svcd may grant them one because of a rule for the server of a name: it may
 grant a capability to connect to that name, and to no other, to a process
 that holds the other end of a channel it holds.
 
-The text console can't elevate yet.
+**On the text console** there is no display to draw the trusted prompt on, so
+authd is the authority (O-D4, #7123). It serves `authd.elevate`, which every
+session it starts there can reach. `sudo` asks on it, and authd does what
+prism-session does above: `describe` (the prompt lists what a pending install
+asks for, §21.5), a password, `mint`, a grant to `sudo` with SEED, and a
+revoke when the lease ends. authd reads the password from the console itself,
+and the kernel cuts the session's programs off from what is typed until it
+has it (ELEVATION.md §4.4). An account whose password nobody knows is refused
+`no-password`: it elevates over ssh.
 
 ### 21.5 Installing a system service
 
@@ -1861,7 +1870,7 @@ Still open, each written above as recommended:
 | O-D1 | A required service fails for good | Dependants keep running | #7120 |
 | O-D2 | A user service outlives the session | The home key stays loaded while it runs | #7121 |
 | O-D3 | Who may start a user service before login | Any account | #7122 |
-| O-D4 | Elevating on the text console and over ssh | authd asks on the console; over ssh a key of the elevate list signs through the forwarded agent (§21.4) | #7123 |
+| O-D4 | Elevating on the text console and over ssh | Decided: authd asks for the password on the console; over ssh a key of the elevate list signs through the forwarded agent (§21.4) | #7123 |
 
 | Card | Builds | From sections |
 |---|---|---|

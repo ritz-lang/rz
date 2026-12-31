@@ -60,6 +60,7 @@ import tty.rx { Com1Fifo, RxHeld, rx_hold, rx_drain, rx_pull, rx_intr_hint }
 import tty.restore {
     tty_restore_set_attrs, tty_restore_set_fg, tty_restore_set_attach, tty_restore_exit,
 }
+import tty.hold { tty_hold_admits, tty_hold_exit, tty_hold_release, tty_hold_take }
 import tty.ldisc { Ldisc, TTY_INTR_STATUS }
 import mm.userlease { user_lease_lost }
 import syscall.errno { Errno }
@@ -147,6 +148,11 @@ pub fn tty_console_check_intr()
         kill_foreground(held)
     held.release()
 
+# Whether the running process would read something now: while another
+# process holds the console (tty/hold.ritz), what is typed is not its.
+fn readable_here(held: @RxHeld) -> bool
+    held.ldisc().readable() and tty_hold_admits(proc_current_pid())
+
 # What the line discipline holds, up to `out`'s length, into `out`, the
 # console's lock given back before the copy. How many bytes.
 fn take_into(held: RxHeld, out: [u8]) -> i64
@@ -170,7 +176,7 @@ pub fn tty_console_read(buf: *u8, count: i64) -> i64
             # user exits, so nothing is read.
             held.release()
             return 0
-        if held.ldisc().readable()
+        if readable_here(@held)
             return take_into(held, span_from_ptr<u8>(buf, count))
         # BLOCKED before the lock goes: input fed from here on wakes it.
         proc_block(BLOCK_TTY, 0)
@@ -185,7 +191,7 @@ pub fn tty_console_read_now(buf: *u8, count: i64) -> Option<i64>
     if count <= 0
         return Some(0)
     let held: RxHeld = hold_drained()
-    if not held.ldisc().readable()
+    if not readable_here(@held)
         held.release()
         return None
     Some(take_into(held, span_from_ptr<u8>(buf, count)))
@@ -195,7 +201,7 @@ pub fn tty_console_read_now(buf: *u8, count: i64) -> Option<i64>
 # read(0).
 pub fn tty_console_readable() -> bool
     let held: RxHeld = hold_drained()
-    let ready: bool = held.ldisc().readable()
+    let ready: bool = readable_here(@held)
     held.release()
     ready
 
@@ -215,7 +221,7 @@ pub fn tty_console_wait(for_input: bool, deadline: Option<u64>) -> bool
         if held.intr_due()
             waitset_disarm(slot)
             kill_foreground(held)
-        ready = held.ldisc().readable()
+        ready = readable_here(@held)
         if (for_input and ready) or not waitq_can_park() or proc_reap_pending(proc_current())
             held.release()
             break
@@ -269,14 +275,30 @@ pub fn tty_console_set_fg(mode: u64, pid: u64) -> Result<(), Errno>
 # tty_attach: the running session claims the console's input (on) or gives it
 # up, flushing what was typed so far: the queue, the virtio devices' events
 # and the USB mouse's records. Saved for the caller's death (tty/restore.ritz).
-pub fn tty_console_attach(on: bool)
+# Err(Busy), changing nothing, while another process holds the console.
+pub fn tty_console_attach(on: bool) -> Result<(), Errno>
     let held: RxHeld = rx_hold()
+    if not tty_hold_admits(proc_current_pid())
+        held.release()
+        return Err(Errno.Busy)
     let ld: @&Ldisc = held.ldisc()
     tty_restore_set_attach(ld, on)
     ld.flush()
     virtio_input_discard()
     pointer_discard()
     held.release()
+    Ok(())
+
+# tty_hold: the running process alone reads the console from now on, raw and
+# unechoed (`on`), or no longer does (tty/hold.ritz).
+pub fn tty_console_hold(on: bool) -> Result<(), Errno>
+    let held: RxHeld = rx_hold()
+    let me: u64 = proc_current_pid()
+    let done: Result<(), Errno> = (
+        if on then tty_hold_take(held.ldisc(), me) else tty_hold_release(held.ldisc(), me)
+    )
+    held.release()
+    done
 
 # Whether a session owns the console's input: bytes and input events alike.
 pub fn tty_console_attached() -> bool
@@ -286,8 +308,10 @@ pub fn tty_console_attached() -> bool
     on
 
 # Process `pid` has died: the console's attributes, foreground and input
-# attachment it set last go back to what it replaced (tty/restore.ritz).
+# attachment it set last go back to what it replaced (tty/restore.ritz), and
+# its hold ends (tty/hold.ritz).
 pub fn tty_console_exit(pid: u64)
     let held: RxHeld = rx_hold()
+    tty_hold_exit(held.ldisc(), pid)
     tty_restore_exit(pid)
     held.release()

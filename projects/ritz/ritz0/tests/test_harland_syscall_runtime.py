@@ -67,6 +67,8 @@ AREAS = {
         "sys_tty_getattr_handler", "sys_tty_setattr_handler", "sys_tty_setfg_handler",
         # TtyAttach (110): the session claims the console's input.
         "sys_tty_attach_handler",
+        # TtyHold (0x608): one process reads the console alone.
+        "sys_tty_hold_handler",
         # TtyGetwinsize (97), TtySetwinsize (98): a pty's window.
         "sys_tty_getwinsize_handler", "sys_tty_setwinsize_handler",
         "sys_sync_handler",
@@ -427,8 +429,8 @@ def test_table_registers_handlers_imported_from_their_area():
     # ServiceHandover, ServiceConnect and ServiceNarrow (0x305-0x307, 0x408),
     # the service registry; 178 with VcpuIrq (0xC0D, a device interrupt that
     # goes into a vCPU); 179 with JobOpen (0x214, a handle on a live child
-    # job).
-    assert len(regs) == 179, regs
+    # job); 180 with TtyHold (0x608, the console read by one process).
+    assert len(regs) == 180, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

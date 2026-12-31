@@ -167,6 +167,20 @@ LOCKED = "Permission denied"
 NOT_IN_VIEW = "Operation not permitted"
 # The last job that held a home's key has ended.
 WIPED = re.compile(rb"\[keys\] job \d+ ended: 1 home key\(s\) wiped of 1 held")
+# What authd shows while an elevation waits for its password, and what the
+# user types besides: an answer to refuse it, and the end of `cat`'s input.
+ELEVATE_PROMPT = b"password for %s (Ctrl-C refuses): "
+CTRL_C = b"\x03"
+CTRL_D = b"\x04"
+# How long authd asks for nothing after a refused prompt (projects/authd/
+# lib/elevate.ritz BACKOFF_MS), and a second over.
+ELEVATE_REST_S = 6.0
+# The service program elevate_probe runs, as `ps` names it.
+PROBE_PROGRAM = "order_probe"
+# What svc prints once svcd has stopped a service.
+STOPPED = b"stopped %s"
+# Typed at a `cat` once the prompt is gone: that it does read the console.
+AFTER_PROMPT = "typed-after-the-prompt"
 # What the kernel says as a home's key arrives: the home made, or opened.
 MADE = "its own dataset now"
 OPENED = "unlocked"
@@ -270,7 +284,8 @@ def dash_missing(lines: list[str]) -> list[str]:
 
 class Session:
     def __init__(self, con: Console, timeout: float, boot: int, user: str, password: str,
-                 home: str, node: str | None, second: str | None, homeless: str | None):
+                 home: str, node: str | None, second: str | None, homeless: str | None,
+                 elevate: str | None):
         self.boot = boot
         self.keepsake = f"/home/{user}/keepsake"
         self.new_home = home == "new"
@@ -280,6 +295,7 @@ class Session:
         self.node = node
         self.second = second
         self.homeless = homeless
+        self.elevate = elevate
         self.home_key = re.compile(
             rb"\[keys\] /home/%s: key held for job (\d+)" % re.escape(user.encode()))
         self.timeout = timeout
@@ -523,6 +539,8 @@ class Session:
                       "reads the file the home's first login wrote")
         number = job.decode() if job else "?"
         self.scratch(self.user, number)
+        if self.elevate is not None:
+            self.check_elevation(self.elevate)
         self.run_line(LEFTOVER, lambda p: len(p) == 1 and BACKGROUNDED.fullmatch(p[0]) is not None,
                       "a process left running at the logout")
         back = self.log_out(number)
@@ -534,6 +552,62 @@ class Session:
 
     def refused(self, path: str, why: str, what: str) -> None:
         self.run_line(f"cat {path}", lambda p: any(why in ln for ln in p), what)
+
+    def running(self) -> set[str]:
+        self.con.type_line("ps")
+        out = self.expect(PROMPT)
+        return {m.group(1) for line in _printed(out) or [] if (m := PS_ROW.fullmatch(line))}
+
+    def asks(self, line: str) -> bool:
+        """Type `line`, whose `sudo` has authd ask for the password."""
+        self.con.type_line(line)
+        out = self.expect(ELEVATE_PROMPT % self.user.encode())
+        return self.check(out is not None, f"`{line}`: authd asks for the password", self.con.buf)
+
+    def check_elevation(self, service: str) -> None:
+        """`sudo` stops the system service `service`, once authd has the
+        user's password, and nothing else of the session reads it."""
+        stop = f"sudo --service {service} -- svc stop {service}"
+        self.check(PROBE_PROGRAM in self.running(), f"{service} runs")
+        self.run_line(f"svc stop {service}", lambda p: any("refused" in line for line in p),
+                      "a session may not stop a system service")
+        if not self.asks(stop):
+            return
+        self.con.type_bytes(b"not-the-password\r")
+        out = self.expect(ELEVATE_PROMPT % self.user.encode())
+        self.check(out is not None and b"wrong password" in out,
+                   "a wrong password is refused, and authd asks again", out or self.con.buf)
+        self.check(b"event=wrong-password" in (out or b""), "and is logged", out)
+        self.check(b"not-the-password" not in (out or b""), "the password is not echoed", out)
+        self.con.type_bytes(CTRL_C)
+        out = self.expect(PROMPT)
+        self.check(b"sudo: refused: cancelled" in (out or b""), "Ctrl-C refuses the request", out)
+        self.check(PROBE_PROGRAM in self.running(), f"{service} still runs")
+        time.sleep(ELEVATE_REST_S)
+
+        if not self.asks(f"sudo --service {service} -- svc stop netd"):
+            return
+        self.con.type_bytes(self.password.encode() + b"\r")
+        out = self.expect(PROMPT)
+        self.check(b"no control right on netd" in (out or b""),
+                   f"a grant for {service} does not stop netd", out)
+        self.check(b"outcome=holder-exited" in (out or b"") or
+                   self.expect(b"outcome=holder-exited") is not None,
+                   "the grant is revoked once sudo exits", out)
+
+        if not self.asks(f"{stop} & cat > stolen"):
+            return
+        self.con.type_bytes(self.password.encode() + b"\r")
+        out = self.expect(b"outcome=holder-exited")
+        self.check(out is not None and STOPPED % service.encode() in out,
+                   f"the right password lets svc stop {service}", out or self.con.buf)
+        self.check(self.password.encode() + b"\r" not in (out or b""), "it is not echoed", out)
+        self.con.type_line(AFTER_PROMPT)
+        self.con.type_bytes(CTRL_D)
+        self.expect(PROMPT)
+        self.run_line("cat stolen", lambda p: p == [AFTER_PROMPT],
+                      "a program reading the console got only what followed the prompt")
+        self.check(PROBE_PROGRAM not in self.running(), f"{service} is stopped")
 
     def scratch(self, user: str, job: str) -> None:
         """The login's TMPDIR: its own, empty, writable; and no /tmp."""
@@ -650,6 +724,8 @@ def main(argv: list[str]) -> int:
                         help="a mode=shell boot, in which NAME's home reads as locked")
     parser.add_argument("--homeless", metavar="NAME",
                         help="an account (password NAME) whose home its session cannot enter")
+    parser.add_argument("--elevate", metavar="SERVICE",
+                        help="a running system service USER stops with sudo before logging out")
     opts = parser.parse_args(argv[:split])
     qemu = argv[split + 1:]
     if not qemu:
@@ -657,7 +733,7 @@ def main(argv: list[str]) -> int:
 
     def drive(con: Console) -> int:
         session = Session(con, opts.timeout, opts.boot, opts.user, opts.password, opts.home,
-                          opts.node, opts.second, opts.homeless)
+                          opts.node, opts.second, opts.homeless, opts.elevate)
         return session.run_locked(opts.locked) if opts.locked else session.run()
 
     return with_console(opts.log, qemu, drive)
