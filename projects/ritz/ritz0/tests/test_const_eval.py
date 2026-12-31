@@ -339,6 +339,23 @@ class TestArraySizeParsing:
 class TestConstEvalPass:
     """Tests for the const eval pass on modules."""
 
+    def test_a_const_may_name_one_declared_after_it(self):
+        """Module items have no order: `W` folds though `C` comes later, as a
+        merged module puts an imported module's private const before the
+        const it was computed from (lx's RUN_WORDS and TASK_CAP)."""
+        source = """
+const W: i64 = (C + B - 1) / B
+const B: i64 = 64
+const C: i64 = 1024
+
+struct RunSet
+    words: [W]u64
+"""
+        module = parse_module(source)
+        assert evaluate_array_sizes(module) == []
+        _, words = module.items[3].fields[0]
+        assert words.size == 16
+
     def test_simple_const_array(self):
         """Const expression in array size is evaluated."""
         source = """

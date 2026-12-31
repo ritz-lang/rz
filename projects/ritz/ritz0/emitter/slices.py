@@ -19,25 +19,31 @@ program holds one copy of each rather than one per module.
 
 from collections.abc import Callable
 
-import ritz_ast as rast
 from llvmlite import ir
+
+import ritz_ast as rast
 
 SLICE_TRAP = "__ritz_slice_trap"
 SLICE_DIGITS = "__ritz_put_i64"
 # The trap's text, `: slice ` at 0, `..` at 8, the tail at 10.
 SLICE_TEXT = ": slice .. out of bounds of length "
 
-# A site record's `place`: the file name's length, the line, the column and
-# whether the slice was written `..=`, each at most what its bits hold.
-PLACE_LEN_SHIFT, PLACE_LINE_SHIFT, PLACE_COL_SHIFT = 48, 24, 1
-PLACE_LEN_MAX, PLACE_LINE_MAX, PLACE_COL_MAX = 0xFFFF, 0xFFFFFF, 0x7FFFFF
+# A site record's `place`: the file name's length, the line, the column,
+# each at most what its bits hold, and three flags: the slice was written
+# `..=`, its end is a u64, its start is a u64 (each written unsigned).
+PLACE_LEN_SHIFT, PLACE_LINE_SHIFT, PLACE_COL_SHIFT = 48, 24, 3
+PLACE_LEN_MAX, PLACE_LINE_MAX, PLACE_COL_MAX = 0xFFFF, 0xFFFFFF, 0x1FFFFF
+PLACE_INCLUSIVE, PLACE_HI_U64, PLACE_LO_U64 = 1, 2, 4
 
 
-def slice_place(file_len: int, line: int, col: int, inclusive: bool) -> int:
+def slice_place(file_len: int, line: int, col: int, inclusive: bool,
+                hi_u64: bool = False, lo_u64: bool = False) -> int:
     """A site record's packed `place`, as ritz1's slice_site packs it."""
     return ((min(file_len, PLACE_LEN_MAX) << PLACE_LEN_SHIFT)
             | (min(line, PLACE_LINE_MAX) << PLACE_LINE_SHIFT)
-            | (min(col, PLACE_COL_MAX) << PLACE_COL_SHIFT) | int(inclusive))
+            | (min(col, PLACE_COL_MAX) << PLACE_COL_SHIFT)
+            | (PLACE_INCLUSIVE if inclusive else 0) | (PLACE_HI_U64 if hi_u64 else 0)
+            | (PLACE_LO_U64 if lo_u64 else 0))
 
 
 class SliceEmitter:
@@ -47,13 +53,22 @@ class SliceEmitter:
         v = self._emit_expr(e)
         return v if v.type == self.i64 else self._convert_type(v, self.i64, at=e)
 
+    def _slice_bound_u64(self, e: rast.Expr) -> tuple[ir.Value, bool]:
+        """`e` as an i64, and whether it is a u64: then its i64 is the same
+        bits, read unsigned."""
+        v = self._emit_expr(e)
+        wide = isinstance(v.type, ir.IntType) and v.type.width == 64
+        u64 = wide and self._int_source_unsigned(v, e)
+        return (v if v.type == self.i64 else self._convert_type(v, self.i64, at=e)), u64
+
     def _slice_bounds(self, expr: rast.SliceExpr,
                       length: Callable[[], ir.Value]) -> tuple[ir.Value, ir.Value]:
         """`expr`'s `(lo, hi)`, `hi` exclusive, each bound evaluated once and
         `lo` first, then checked against `length()`.  `x[:]` is in bounds
         whatever the length, so it has no check."""
-        lo = self._slice_bound(expr.start) if expr.start is not None else ir.Constant(self.i64, 0)
-        hi = self._slice_bound(expr.end) if expr.end is not None else None
+        lo, lo_u64 = (self._slice_bound_u64(expr.start) if expr.start is not None
+                      else (ir.Constant(self.i64, 0), False))
+        hi, hi_u64 = self._slice_bound_u64(expr.end) if expr.end is not None else (None, False)
         n = length()
         if hi is None:
             if expr.start is None:
@@ -62,18 +77,24 @@ class SliceEmitter:
         elif expr.inclusive:
             hi = self.builder.add(hi, ir.Constant(self.i64, 1))
         trap_block = self.current_fn.append_basic_block("slice.trap")
+        if expr.inclusive and hi_u64:
+            # `hi + 1` of the largest u64 wraps to 0: past any length, not empty.
+            wide_block = self.current_fn.append_basic_block("slice.wide")
+            self.builder.cbranch(self.builder.icmp_unsigned('==', hi, ir.Constant(self.i64, 0)),
+                                 trap_block, wide_block)
+            self.builder.position_at_end(wide_block)
         next_block = self.current_fn.append_basic_block("slice.len")
         ok_block = self.current_fn.append_basic_block("slice.ok")
         self.builder.cbranch(self.builder.icmp_unsigned('>', lo, hi), trap_block, next_block)
         self.builder.position_at_end(next_block)
         self.builder.cbranch(self.builder.icmp_unsigned('>', hi, n), trap_block, ok_block)
         self.builder.position_at_end(trap_block)
-        self.builder.call(self._slice_trap_fn(), [self._slice_site(expr), lo, hi, n])
+        self.builder.call(self._slice_trap_fn(), [self._slice_site(expr, lo_u64, hi_u64), lo, hi, n])
         self.builder.unreachable()
         self.builder.position_at_end(ok_block)
         return lo, hi
 
-    def _slice_site(self, expr: rast.SliceExpr) -> ir.Value:
+    def _slice_site(self, expr: rast.SliceExpr, lo_u64: bool, hi_u64: bool) -> ir.Value:
         """A private `{ i8* file, i64 place }` record of `expr`'s site."""
         span = expr.span
         file = self._assert_basename(span.file)
@@ -81,7 +102,8 @@ class SliceEmitter:
         zero32 = ir.Constant(self.i32, 0)
         i8p = self.i8.as_pointer()
         rec_ty = ir.LiteralStructType([i8p, self.i64])
-        place = slice_place(len(file.encode("utf-8")), span.line, span.column, expr.inclusive)
+        place = slice_place(len(file.encode("utf-8")), span.line, span.column, expr.inclusive,
+                            hi_u64, lo_u64)
         rec = ir.GlobalVariable(self.module, rec_ty,
                                 name=self.module.get_unique_name(".ritz_slice_site"))
         rec.linkage = "private"
@@ -104,8 +126,9 @@ class SliceEmitter:
         return b.select(empty, zero, lo), b.select(empty, zero, hi)
 
     def _digits_fn(self) -> ir.Function:
-        """`linkonce_odr i64 @__ritz_put_i64(i8* at, i64 v)`: `v` in decimal at
-        `at`, a `-` first when negative; the count of bytes written (at most
+        """`linkonce_odr i64 @__ritz_put_i64(i8* at, i64 v, i64 signed)`: `v`
+        in decimal at `at`, read as a u64 unless `signed`, a `-` first when
+        signed and negative; the count of bytes written (at most
         20).  Digits are written backwards from the end of a 24-byte scratch
         buffer, then copied, as @__ritz_match_trap writes its value."""
         fn = self.module.globals.get(SLICE_DIGITS)
@@ -113,9 +136,9 @@ class SliceEmitter:
             return fn
         i64, i8 = self.i64, self.i8
         i8p = i8.as_pointer()
-        fn = ir.Function(self.module, ir.FunctionType(i64, [i8p, i64]), name=SLICE_DIGITS)
+        fn = ir.Function(self.module, ir.FunctionType(i64, [i8p, i64, i64]), name=SLICE_DIGITS)
         fn.linkage = "linkonce_odr"
-        at, v = fn.args
+        at, v, signed = fn.args
         c = lambda k: ir.Constant(i64, k)
         entry = fn.append_basic_block("entry")
         loop = fn.append_basic_block("digit")
@@ -123,7 +146,7 @@ class SliceEmitter:
         b = ir.IRBuilder(entry)
         scratch = b.alloca(ir.ArrayType(i8, 24))
         end = b.gep(scratch, [c(0), c(24)])
-        neg = b.icmp_signed('<', v, c(0))
+        neg = b.and_(b.icmp_unsigned('!=', signed, c(0)), b.icmp_signed('<', v, c(0)))
         mag = b.select(neg, b.sub(c(0), v), v)
         b.branch(loop)
         b.position_at_end(loop)
@@ -173,7 +196,9 @@ class SliceEmitter:
         flen = b.lshr(place, c(PLACE_LEN_SHIFT))
         line = b.and_(b.lshr(place, c(PLACE_LINE_SHIFT)), c(PLACE_LINE_MAX))
         col = b.and_(b.lshr(place, c(PLACE_COL_SHIFT)), c(PLACE_COL_MAX))
-        inclusive = b.and_(place, c(1))
+        inclusive = b.and_(place, c(PLACE_INCLUSIVE))
+        hi_signed = b.select(b.icmp_unsigned('==', b.and_(place, c(PLACE_HI_U64)), c(0)), c(1), c(0))
+        lo_signed = b.select(b.icmp_unsigned('==', b.and_(place, c(PLACE_LO_U64)), c(0)), c(1), c(0))
         # The file, two numbers of 8 digits at most and three of 20, `::`,
         # the text and `\n`.
         buf = b.alloca(i8, size=b.add(flen, c(128)))
@@ -188,17 +213,18 @@ class SliceEmitter:
             b.call(copy, [b.gep(buf, [at]), b.gep(text, [c(0), c(start)]), c(count)])
             return b.add(at, c(count))
 
-        def put_number(at: ir.Value, v: ir.Value) -> ir.Value:
-            return b.add(at, b.call(digits, [b.gep(buf, [at]), v]))
+        def put_number(at: ir.Value, v: ir.Value, signed: ir.Value | None = None) -> ir.Value:
+            sign = c(1) if signed is None else signed
+            return b.add(at, b.call(digits, [b.gep(buf, [at]), v, sign]))
 
         at = put_number(put_byte(flen, ':'), line)
         at = put_number(put_byte(at, ':'), col)
-        at = put_number(put_text(at, 0, 8), lo)
+        at = put_number(put_text(at, 0, 8), lo, lo_signed)
         at = put_text(at, 8, 2)
         is_inclusive = b.icmp_unsigned('!=', inclusive, c(0))
         b.store(ir.Constant(i8, ord('=')), b.gep(buf, [at]))
         at = b.select(is_inclusive, b.add(at, c(1)), at)
-        at = put_number(at, b.select(is_inclusive, b.sub(hi, c(1)), hi))
+        at = put_number(at, b.select(is_inclusive, b.sub(hi, c(1)), hi), hi_signed)
         at = put_number(put_text(at, 10, len(SLICE_TEXT) - 10), n)
         if freestanding:
             # ritz_platform_fatal writes the newline itself.

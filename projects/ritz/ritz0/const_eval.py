@@ -456,18 +456,25 @@ class ConstEvalPass:
         return self.errors
 
     def _collect_constants(self, module: rast.Module) -> None:
-        """Collect constant definitions."""
-        for item in module.items:
-            if isinstance(item, rast.ConstDef):
-                if item.value:
-                    try:
-                        # Try to evaluate the constant's value
-                        value = self.evaluator.evaluate(item.value)
-                        self.evaluator.add_constant(item.name, value)
-                    except ConstEvalError:
-                        # If we can't evaluate, it might be a complex expression
-                        # that depends on other constants - skip for now
-                        pass
+        """Collect constant definitions, in any order.
+
+        Module items have no order, and a merged module puts an imported
+        module's (private, renamed) consts wherever its import lands: a const
+        may name one that comes after it.  So fold in passes until one adds
+        nothing.  What never folds (a float, a struct, a cycle, a name that
+        is no const) is left for whoever reads it to report."""
+        pending = [item for item in module.items
+                   if isinstance(item, rast.ConstDef) and item.value]
+        while pending:
+            left = []
+            for item in pending:
+                try:
+                    self.evaluator.add_constant(item.name, self.evaluator.evaluate(item.value))
+                except ConstEvalError:
+                    left.append(item)
+            if len(left) == len(pending):
+                return
+            pending = left
 
     def _evaluate_static_assert(self, item: rast.StaticAssert) -> None:
         """Evaluate a static_assert condition."""

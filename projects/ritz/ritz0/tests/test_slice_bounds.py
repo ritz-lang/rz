@@ -191,6 +191,14 @@ fn text(s: @String, lo: i64) -> i64
     let t = s[lo:]
     t.data.len
 
+fn wide_inclusive(v: @Vec<i32>, hi: u64) -> i64
+    let t: Span<i32> = v[0..=hi]
+    t.len
+
+fn wide_low(v: @Vec<i32>, lo: u64) -> i64
+    let t = v[lo..2]
+    t.len
+
 pub fn main(args: Span<StrView>) -> i32
     var v: Vec<i32> = vec_new<i32>()
     v.push(10)
@@ -203,7 +211,11 @@ pub fn main(args: Span<StrView>) -> i32
         return view(@v, 0 - 5) as i32
     if which == 3
         return inclusive(span_from_ptr<i32>(v.data, 2), 9223372036854775807) as i32
-    text(@s, 4) as i32
+    if which == 4
+        return text(@s, 4) as i32
+    if which == 5
+        return wide_inclusive(@v, 18446744073709551615) as i32
+    wide_low(@v, 9223372036854775808) as i32
 """
 
 WANT = [
@@ -211,6 +223,10 @@ WANT = [
     "main.ritz:16:24: slice -5..2 out of bounds of length 2",
     "main.ritz:20:13: slice 0..=9223372036854775807 out of bounds of length 2",
     "main.ritz:24:13: slice 4..3 out of bounds of length 3",
+    # A u64 bound reads as a u64: `hi + 1` of the largest u64 is past any
+    # length, not 0 (an empty slice), and the message writes it unsigned.
+    "main.ritz:28:24: slice 0..=18446744073709551615 out of bounds of length 2",
+    "main.ritz:32:13: slice 9223372036854775808..2 out of bounds of length 2",
 ]
 
 
@@ -222,7 +238,7 @@ def test_an_out_of_bounds_slice_says_where_and_what(ritz1_bin, tmp_path, compile
     ok, out, exe = table_rows.ritzlib_build(ritz1_bin)(compiler, src, tmp_path)
     assert ok, out
     got = []
-    for extra in range(4):
+    for extra in range(len(WANT)):
         run = subprocess.run([str(exe), *["x"] * extra], capture_output=True, text=True,
                              timeout=60, check=False)
         got.append((run.returncode, run.stderr.strip()))
