@@ -120,6 +120,8 @@ pub const BLOCK_VCPU: u8 = 8        # for one of its vCPUs to park (vm/svm.ritz 
 pub const BLOCK_POOL: u8 = 9        # for the storage pool to have work due (fs/pool_thread.ritz)
 pub const BLOCK_PAGE: u8 = 10       # for a pager to answer its page fault (mm/pagewait.ritz)
 pub const BLOCK_TRACE: u8 = 11      # for a syscall of a process it traces (syscall/runtime/trace.ritz)
+pub const BLOCK_STORAGE_GATE: u8 = 12  # for the storage pool's gate (fs/persist.ritz SaveGate)
+pub const BLOCK_ROOT_GATE: u8 = 13     # for the root pool's gate
 
 # BLOCK_CHILD's wait_tag when the process waits on a set of its children
 # (wait_any): any child's exit wakes it, and it looks at its set again.
@@ -804,8 +806,8 @@ pub fn proc_held_child(pid: u64) -> Option<i32>
     None
 
 # This CPU's tick landed in kernel code, which is not preempted: when another
-# process waits here, the tick's pick comes at the end of the syscall under
-# way. Without it a process that does little but make syscalls runs on past
+# process waits here, the tick's pick comes at the next switch point, or at the
+# end of the syscall under way. Without it a process that does little but make syscalls runs on past
 # its ticks.
 pub fn proc_defer_pick()
     let cpu: i32 = cpu_index()
@@ -894,6 +896,32 @@ pub fn proc_wake_tagged(reason: u8, tag: u64)
         let w: u64 = word_of(i)
         if word_state(w) == PROC_BLOCKED and procs[i].block == reason and procs[i].wait_tag == tag
             wake_word(i, w)
+
+# One process blocked for `reason` becomes runnable: of the best class, the one
+# with the lowest wait word (proc_block's second argument). True if one was.
+# For a thing only one of them can take.
+pub fn proc_wake_first(reason: u8) -> bool
+    var first: Option<i32> = None
+    var seen: u64 = 0
+    for i in 0..proc_slots_end()
+        # The word first, as proc_wake_tagged reads it.
+        let w: u64 = word_of(i)
+        if word_state(w) != PROC_BLOCKED or procs[i].block != reason
+            continue
+        let sooner: bool = match first
+            Some(best) => waits_before(@procs[i], @procs[best])
+            None => true
+        if sooner
+            first = Some(i)
+            seen = w
+    match first
+        Some(i) => wake_word(i, seen)
+        None => false
+
+fn waits_before(a: @Proc, b: @Proc) -> bool
+    if a.class.rank() != b.class.rank()
+        return a.class.rank() < b.class.rank()
+    a.wait_tag < b.wait_tag
 
 # Process `pid`, if it is blocked for `reason`, becomes runnable: true if
 # it was. Only that process: a wait-set post (proc/waitset.ritz) or deadline
@@ -1459,6 +1487,14 @@ pub fn proc_contended() -> bool
     if best == SchedClass.Interactive and waits.batch_has_turn()
         return true
     runnable_in_class(cpu, best) >= 2
+
+# A process of a better class than the running one's is runnable on this CPU.
+# False with none running.
+pub fn proc_outranked() -> bool
+    let me: i32 = cur()
+    if me < 0
+        return false
+    Runnable.on(cpu_index()).best().rank() < procs[me].class.rank()
 
 fn runnable_in_class(cpu: i32, class: SchedClass) -> i32
     var n: i32 = 0

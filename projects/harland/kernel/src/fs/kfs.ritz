@@ -53,7 +53,7 @@ import io { cpu_pause }
 import syscall.errno { Errno }
 import syscall.deep_stack { on_deep_stack }
 import fs.pool_glue {
-    block_device_of, deep_errno, kfs_deep, kfs_gate, pool_node_budget, pool_record_budget
+    block_device_of, deep_errno, kfs_deep, storage_gate, pool_node_budget, pool_record_budget
 }
 import ritzlib.secret_bytes { SecretBytes }
 import ritzlib.span { Span, span_empty, span_from_ptr, span_from_strview }
@@ -70,8 +70,11 @@ import goliath.namespace {
     namespace_mkdir_mode, namespace_list, namespace_store,
     namespace_stat, namespace_chmod, namespace_chmod_file, namespace_first_link, namespace_readlink,
     LinkHit,
-    namespace_set_publish, namespace_resolve, namespace_dir_entry, NsStat
+    namespace_set_publish, namespace_resolve, namespace_dir_entry, NsStat, namespace_hold,
+    namespace_unhold
 }
+import goliath.switch_point { switch_points_call }
+import proc.switch_point { kernel_switch_point }
 import goliath.volume { VolumeStat, VolumeLink, FileHandle, DirHandle, EntriesPage, NamedCrypt }
 import goliath.inode { InodeKind }
 import goliath.path { GOLIATH_PATH_MAX }
@@ -304,6 +307,7 @@ pub fn kfs_init(storage: *VirtioBlkDevice, format: bool, mode: StorageMode,
     g_kfs_ns = namespace_new(@g_kfs_store)
     g_live = LiveGate.new(@g_kfs_store)
     namespace_set_publish(kfs_publish_begin, kfs_publish_end, kfs_may_change)
+    switch_points_call(Some(kernel_switch_point))
     g_kfs_initialized = true
     if namespace_exists(@g_kfs_ns, "/") == false
         return -1
@@ -423,7 +427,7 @@ fn mount_attach() -> i32
     match claim(block_device_of(g_kfs_storage))
         Ok(_) => pass
         Err(e) => return e as i32
-    g_kfs_persist = persist_new(g_kfs_vol, @g_kfs_dev, kfs_gate(), time_ns, kfs_clock)
+    g_kfs_persist = persist_new(g_kfs_vol, @g_kfs_dev, storage_gate(), time_ns, kfs_clock)
     g_kfs_persist.deep = kfs_deep
     g_kfs_persist.log = klog
     g_kfs_persist.changing = pool_changing
@@ -1914,17 +1918,22 @@ pub struct ExecImage
     ptr: *u8
     len: u64
     owned: bool                 # `ptr` is this image's heap copy
-    blob: Option<BlobId>        # the runtime tree's name for the bytes; None for a pool file
+    blob: Option<BlobId>        # the runtime tree's blob it holds; None for a heap copy
 
 impl Drop for ExecImage
     fn drop(self: @&ExecImage)
         if self.owned
             kfree(self.ptr)
+        match self.blob
+            Some(id) => namespace_unhold(kfs_get(), @id)
+            None => pass
 
 # The bytes of the program at `path`: NoEnt when nothing is there; for a
 # program a pool serves (/var, /home, the root pool's /bin) the whole file,
 # read from the pool (TooBig past EXEC_MAX); for a runtime-tree file an fd
-# has open, a copy of the bytes it has now (fs/live_file.ritz).
+# has open, a copy of the bytes it has now (fs/live_file.ritz). A tree file's
+# blob is held while the image is: a load lets other processes run, and one
+# may delete or rewrite the program.
 pub fn kfs_exec_image(path: StrView) -> Result<ExecImage, Errno>
     if kfs_is_durable(path)
         return pool_exec_image(path)
@@ -1940,6 +1949,8 @@ pub fn kfs_exec_image(path: StrView) -> Result<ExecImage, Errno>
     match open_files().find(path, file)
         Some(open) => return live_exec_image(@&open.file)
         None => pass
+    if not namespace_hold(ns, @id)
+        return Err(Errno.NoEnt)
     let bytes: [u8] = memory_store_get_span(namespace_store(ns), @id)
     Ok(ExecImage { ptr: bytes.ptr, len: bytes.len as u64, owned: false, blob: Some(id) })
 
