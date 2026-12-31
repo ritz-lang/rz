@@ -16,16 +16,18 @@ import mm.uptr { uptr_check_read, uptr_check_write }
 import mm.userlease { user_lease_held, user_lease_release }
 import fs.kfs {
     kfs_get, kfs_is_durable, kfs_errno,
-    kfs_publish_enter, kfs_publish_leave,
+    kfs_read_enter, kfs_read_leave,
     kfs_pool_stat, kfs_pool_kept, kfs_pool_keep, kfs_pool_names,
     kfs_pool_open_dir, kfs_pool_entries, kfs_pool_tree
 }
+import sync.epoch { EpochGuard }
 import goliath.volume { DirHandle, EntriesPage }
 import fs.vfs { O_CREAT }
 import fs.route { Tree, route_is_sys, route_is_null }
 import fs.sysdata { sys_stat_of, sys_readdir_names }
 import goliath.namespace { Namespace, NsStat, namespace_stat, namespace_resolve }
 import goliath.blob_id { BlobId }
+import goliath.error { ErrorCode }
 import fs.dirent { readdir_names }
 import fs.syscall {
     sys_close, sys_close_parked, fs_close_is_local,
@@ -170,8 +172,9 @@ pub fn sys_close_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     # Otherwise, return success (stdin/stdout/stderr don't close)
     return 0
 
-# A path call's answer. `forward` is an AP that must move to the BSP:
-# the publication gate was closed, or the path is /sys.
+# A path call's answer. `forward` is an AP that must move to the BSP: the
+# path is /sys or a pool's that is not kept, or the BSP's changes kept
+# overtaking the walk.
 struct PathAttempt
     forward: bool
     value: i64
@@ -187,8 +190,8 @@ pub fn sys_lstat_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     stat_path(rdi, rsi, rdx, Follow.Parents, Syscall.Lstat as u64)
 
 # Move this AP stat to the BSP and walk there. Entry already counted it
-# as local; this notes the forward. The walk is after the move: a closed
-# gate never touches the tree on the AP, and /sys is answered on the BSP.
+# as local; this notes the forward. The walk starts afresh after the
+# move, beside no writer, and /sys is answered on the BSP.
 fn stat_forward(rdi: u64, rsi: u64, rdx: u64, follow: Follow, nr: u64) -> i64
     forwards_note_late(nr, cpu_index(), forwards_caller())
     sched_forward()
@@ -197,27 +200,26 @@ fn stat_forward(rdi: u64, rsi: u64, rdx: u64, follow: Follow, nr: u64) -> i64
     value
 
 # stat and lstat: the path's record into the caller's `out`. On an AP the
-# walk holds the publication gate. /sys, and a gate that does not admit
-# the walk, run on the BSP.
+# walk is a read of the tree beside the BSP's changes (fs/kfs.ritz
+# kfs_read_enter); what it cannot answer runs on the BSP.
 fn stat_path(rdi: u64, rsi: u64, rdx: u64, follow: Follow, nr: u64) -> i64
     if not cap_process_has(current_pid(), CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)
         klog("[syscall] stat denied (no namespace capability)\n")
         return Errno.Perm as i64
     if cpu_index() == PROC_BSP_CPU
         return stat_body(rdi, rsi, rdx, follow, true).value
-    if not kfs_publish_enter()
-        return stat_forward(rdi, rsi, rdx, follow, nr)
+    let read: EpochGuard = kfs_read_enter()
     let attempt: PathAttempt = stat_body(rdi, rsi, rdx, follow, false)
-    kfs_publish_leave()
+    kfs_read_leave(read)
     if attempt.forward
         return stat_forward(rdi, rsi, rdx, follow, nr)
     attempt.value
 
 # The stat itself. `sys_here` handles /sys in this call; otherwise a /sys
 # path asks the caller to forward. The walk is the caller's to bracket
-# with the publication gate.
+# with kfs_read_enter on an AP.
 fn stat_body(rdi: u64, rsi: u64, rdx: u64, follow: Follow, sys_here: bool) -> PathAttempt
-    # On the stack: on an AP this runs inside the publication gate, where
+    # On the stack: on an AP this runs during a read of the tree, where
     # nothing allocates (docs/SMP_USER.md §2, the two drains).
     var path_buf: [GOLIATH_PATH_MAX]u8
     # Before the path is walked: what a change of names overtakes is not kept.
@@ -259,10 +261,14 @@ fn stat_body(rdi: u64, rsi: u64, rdx: u64, follow: Follow, sys_here: bool) -> Pa
         return PathAttempt { forward: false, value: Errno.NoDev as i64 }
     match stat_at(ns, path)
         Ok(st) => PathAttempt { forward: false, value: stat_to_user(st, rdx as *Stat) }
-        Err(e) => PathAttempt { forward: false, value: kfs_errno(e) as i64 }
+        Err(e) =>
+            if e == ErrorCode.Busy and not sys_here
+                return PathAttempt { forward: true, value: 0 }
+            PathAttempt { forward: false, value: kfs_errno(e) as i64 }
 
-# A path that did not resolve: forwarded when the resolution reached the
-# pool from an AP (Again; `here` is false off the BSP), else the error.
+# A path that did not resolve: forwarded when an AP's walk reached the pool
+# or kept losing to the BSP's changes (Again; `here` is false off the BSP),
+# else the error.
 fn refused_or_forward(e: Errno, here: bool) -> PathAttempt
     if e == Errno.Again and not here
         return PathAttempt { forward: true, value: 0 }
@@ -483,10 +489,9 @@ pub fn sys_readlink_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         return Errno.Perm as i64
     if cpu_index() == PROC_BSP_CPU
         return readlink_body(rdi, rsi, rdx, r10, true).value
-    if not kfs_publish_enter()
-        return readlink_forward(rdi, rsi, rdx, r10)
+    let read: EpochGuard = kfs_read_enter()
     let attempt: PathAttempt = readlink_body(rdi, rsi, rdx, r10, false)
-    kfs_publish_leave()
+    kfs_read_leave(read)
     if attempt.forward
         return readlink_forward(rdi, rsi, rdx, r10)
     attempt.value
@@ -501,7 +506,7 @@ fn readlink_forward(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     value
 
 # readlink's copy. The target is copied to the caller before the
-# publication gate is dropped. `sys_here` answers
+# read of the tree is over. `sys_here` answers
 # /sys here; otherwise a /sys path asks the caller to forward.
 fn readlink_body(rdi: u64, rsi: u64, rdx: u64, r10: u64, sys_here: bool) -> PathAttempt
     # On the stack, as stat_body's.

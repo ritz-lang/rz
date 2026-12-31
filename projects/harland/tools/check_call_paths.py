@@ -18,9 +18,9 @@ Each rule names entry functions and a function none of them may reach:
   and map whole files, and must not do it with interrupts off.
 - Stat, Lstat, Readlink and an Open's look for a shipped file
   (image_file_of) run on the caller's CPU, an AP too
-  (syscall/callsite.ritz), inside the publication gate, where nothing
-  allocates: a kalloc may wait for the BSP, which waits for the gate's
-  readers (docs/SMP_USER.md section 2). So their path stays on the stack:
+  (syscall/callsite.ritz), during a read of the runtime tree, where nothing
+  allocates: a kalloc may wait for the BSP, which may be waiting for that
+  read (docs/SMP_USER.md section 2, "two drains"). So their path stays on the stack:
   user_path_in, which puts it on the heap, is for the calls the BSP serves.
 
 This reads the linked binary's direct calls and jumps, so a path that grows
@@ -47,7 +47,7 @@ class Rule(NamedTuple):
 RULES = (
     Rule(("irq_handler",), "sys_exit_impl", "an IRQ handler runs a process's exit"),
     Rule(("sys_stat_handler", "sys_lstat_handler", "sys_readlink_handler", "image_file_of"),
-         "user_path_in", "a call an AP runs inside the publication gate puts its path on the heap"),
+         "user_path_in", "a call an AP makes during a read of the runtime tree puts its path on the heap"),
     Rule(("exception_handler",), "sys_exit_impl", "a fault exits on the handler's stack with interrupts off",
          through=("exit_on_own_stack",)),
 )

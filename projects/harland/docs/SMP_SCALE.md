@@ -397,9 +397,11 @@ Three possible shapes, to be decided:
   the owner.
 - **(c) Both:** workers first, then shards when one pool owner saturates.
 
-The RAM tree (/tmp, /run, /etc) moves to epoch-based reclamation: lookups
-take no lock on any CPU, writers take a per-directory lock, and freed
-nodes wait for a grace period. Its file data moves to memory objects
+The RAM tree (/tmp, /run, /etc) is read on epochs: lookups take no lock on
+any CPU, a change disturbs only walks through its own directory, and freed
+nodes wait for the reads under way (`SMP_USER.md` §2, "Reading the runtime
+tree"). Still to come: its writers off the BSP, each taking a per-directory
+lock. Its file data moves to memory objects
 (section 4.1).
 
 ### 4.6 Per-CPU run queues, work stealing and migration

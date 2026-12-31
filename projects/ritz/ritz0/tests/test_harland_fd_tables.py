@@ -51,6 +51,22 @@ pub fn cpu_kick(cpu: i32)
     return
 """
 
+# CPU_HOOKS for a program that counts the locks taken under another lock:
+# spin_unlock asks for its CPU while it still holds the lock it lets go.
+COUNTS_NESTED = CPU_HOOKS.replace("""
+pub fn cpu_index() -> i32
+    0
+""", """
+import sync.spin { spin_held_count }
+
+var g_nested: i32 = 0
+
+pub fn cpu_index() -> i32
+    if spin_held_count(0) == 2
+        g_nested += 1
+    0
+""")
+
 RITZ0_DIR = Path(__file__).resolve().parents[1]
 RITZ_ROOT = RITZ0_DIR.parent
 RITZ_START = RITZ_ROOT / "runtime" / "ritz_start.x86_64.o"
@@ -223,8 +239,11 @@ pub fn blob_stub_set(n: i32, data: *u8, size: u64)
 NAMESPACE_STUB = """\
 import serial { StrView }
 import goliath.blob_id { BlobId }
-import goliath.blob_store { MemoryBlobStore, blob_stub_store, blob_stub_set, memory_store_get }
+import goliath.blob_store {
+    MemoryBlobStore, blob_stub_store, blob_stub_set, memory_store_get, memory_store_get_size
+}
 import goliath.error { ErrorCode }
+import ritzlib.span { Span, span_from_ptr }
 import ritzlib.result
 import ritzlib.option
 
@@ -326,6 +345,20 @@ pub fn namespace_stat(ns: *Namespace, path: StrView) -> Result<NsStat, ErrorCode
         return Err(ErrorCode.NotFound)
     Ok(NsStat { is_dir: false, is_link: false, size: 0, modified: 0, mode: 420, file: 0, links: 1 })
 
+pub struct StoredFile
+    id: BlobId
+    stat: NsStat
+    bytes: Span<u8>
+
+pub fn namespace_file(ns: *Namespace, path: StrView) -> Result<StoredFile, ErrorCode>
+    let st: NsStat = namespace_stat(ns, path)?
+    if st.is_dir
+        return Err(ErrorCode.NotAFile)
+    var id: BlobId = namespace_resolve(ns, path)
+    let store: *MemoryBlobStore = blob_stub_store()
+    let size: i64 = memory_store_get_size(store, @id) as i64
+    Ok(StoredFile { id: id, stat: st, bytes: span_from_ptr<u8>(memory_store_get(store, @id), size) })
+
 # A link (kfs_link's stand-in) gives its file identity STUB_FILE, whose one
 # name is the link's new name; no other identity has a name.
 pub const STUB_FILE: u64 = 9
@@ -388,7 +421,10 @@ import ritzlib.span { Span }
 import ritzlib.result
 import syscall.errno { Errno }
 import fs.open_plan { WriteMode }
-import goliath.namespace { Namespace, NsStat, ns_stub_get, ns_stub_link, ns_stub_write }
+import goliath.namespace {
+    Namespace, NsStat, StoredFile, namespace_file, ns_stub_get, ns_stub_link, ns_stub_write
+}
+import sync.spin { spin_held_count }
 import fs.links { Follow }
 import fs.route { Tree, route_is_image }
 
@@ -397,20 +433,12 @@ pub const KFS_OK: i32 = 0
 pub fn kfs_get() -> *Namespace
     ns_stub_get()
 
-# Whether the APs are out of the publication gate, and how often they were
-# put out: no walk of the stand-in tree needs them to be.
-var g_aps_out: bool = false
-var g_aps_puts: i32 = 0
-
-pub fn kfs_aps_out()
-    g_aps_out = true
-    g_aps_puts += 1
-
-pub fn kfs_aps_in()
-    g_aps_out = false
-
-pub fn stub_aps_puts() -> i32
-    if g_aps_out then -1 else g_aps_puts
+pub fn kfs_image_file(path: StrView) -> Option<StoredFile>
+    if not route_is_image(path)
+        return None
+    match namespace_file(ns_stub_get(), path)
+        Ok(found) => Some(found)
+        Err(_) => None
 
 pub fn kfs_ns_for(path: StrView) -> *Namespace
     ns_stub_get()
@@ -526,7 +554,14 @@ pub fn kfs_save_later() -> i32
 pub struct SyncMark
     seen: u64
 
+# The locks held when the last fd asked for its mark, which each new row does.
+var g_mark_locks: u32 = 0
+
+pub fn stub_mark_locks() -> u32
+    g_mark_locks
+
 pub fn kfs_sync_mark() -> SyncMark
+    g_mark_locks = spin_held_count(0)
     SyncMark { seen: 0 }
 
 pub fn kfs_fsync(tree: Tree, mark: @&SyncMark) -> Result<(), Errno>
@@ -649,6 +684,7 @@ pub enum ErrorCode: i32
     Ok = 0
     NotFound = 1
     NotADirectory = 8
+    NotAFile = 9
 """
 
 # fs/links.ritz's Follow, the one name fs/syscall.ritz and the kfs stub take
@@ -865,9 +901,10 @@ def _compile(compiler, tmp_path, path, name, extra=()):
     return ll
 
 
-def _run(compiler, tmp_path, src, modules, stubs=None):
+def _run(compiler, tmp_path, src, modules, stubs=None, hooks=CPU_HOOKS):
     """Compile `src` and each module of the stub tree (own object each), link, run.
-    `stubs` replaces some of STUBS, by path, for one program."""
+    `stubs` replaces some of STUBS, by path, for one program, and `hooks` its
+    CPU_HOOKS."""
     tree = tmp_path / "tree"
     sources = dict(STUBS, **(stubs or {}))
     for rel in REAL:
@@ -880,7 +917,7 @@ def _run(compiler, tmp_path, src, modules, stubs=None):
     # to the tree's siblings (ritz1 looks next to the importing file first).
     objs = [str(_compile(compiler, tmp_path, tree / rel, rel[:-5].replace("/", "_"), extra))
             for rel in modules]
-    (tmp_path / "t.ritz").write_text(src + CPU_HOOKS)
+    (tmp_path / "t.ritz").write_text(src + hooks)
     objs.insert(0, str(_compile(compiler, tmp_path, tmp_path / "t.ritz", "t")))
     if compiler != "ritz0":
         objs.insert(0, str(RITZ_START))
@@ -1409,12 +1446,11 @@ def test_close_on_an_ap_parks_its_hold(compiler, tmp_path):
 # or create a file or that ask for a directory or for no link.
 IMAGE_OPEN = FS_PRELUDE + """\
 import fs.vfs { O_RDWR, O_TRUNC, O_APPEND, O_NOFOLLOW, O_NONBLOCK }
-import fs.kfs { kfs_get, kfs_write }
+import fs.kfs { kfs_get, kfs_image_file, kfs_write, stub_mark_locks }
 
 fn opens_image(path: StrView, flags: i32) -> i32
-    match fs_image_file(path)
-        Some(file) =>
-            fs_open_image(file, flags).unwrap_or(0)
+    match kfs_image_file(path)
+        Some(file) => fs_open_image(@file, flags).unwrap_or(0)
         None => 0
 
 fn main() -> i32
@@ -1427,13 +1463,15 @@ fn main() -> i32
         return 3
     if stub_open_holds() != 0
         return 4
+    if stub_mark_locks() != 1
+        return 17
     if not fs_read_is_local(3) or not fs_close_is_local(3)
         return 5
     if sys_close_parked(3) != 0 or is_fs_fd(3) or fs_settle_parked() != 0
         return 6
-    if fs_image_file("/a").is_some() or fs_image_file("/lib/none").is_some()
+    if opens_image("/a", O_RDONLY) != 0 or opens_image("/lib/none", O_RDONLY) != 0
         return 7
-    if fs_image_file("/d").is_some() or fs_image_file("/lib").is_some()
+    if opens_image("/d", O_RDONLY) != 0 or opens_image("/lib", O_RDONLY) != 0
         return 8
     if not fs_open_only_reads(O_RDONLY) or not fs_open_only_reads(O_NONBLOCK)
         return 9
@@ -1465,7 +1503,8 @@ IMAGE_OPEN_CLAIMS = {1: "init gets a table", 2: "the image has /lib/x",
                      10: "an open that writes is the BSP's", 11: "an open that may create is the BSP's",
                      12: "an open of a directory, or of no link, is the BSP's",
                      13: "a full fd table is the BSP's to grow", 14: "a close on the BSP drops no hold",
-                     15: "exit leaks nothing and drops no hold", 16: "a table the BSP grew has room again"}
+                     15: "exit leaks nothing and drops no hold", 16: "a table the BSP grew has room again",
+                     17: "the row is made under the table's own lock"}
 
 
 @pytest.mark.integration
@@ -1536,7 +1575,6 @@ def test_seek_and_fcntl_of_an_unshared_file_are_local(compiler, tmp_path):
 # commits to its own path.
 LINK = FS_PRELUDE + """\
 import serial { StrView }
-import fs.kfs { stub_aps_puts }
 
 fn main() -> i32
     let base: i64 = heap_live()
@@ -1552,9 +1590,10 @@ fn main() -> i32
         return 5
     let from: StrView = StrView { ptr: c"/a", len: 2 }
     let to: StrView = StrView { ptr: c"/l", len: 2 }
+    g_nested = 0
     if sys_link(from, to).is_err()
         return 6
-    if stub_aps_puts() != 1
+    if g_nested != 2 or spin_held_count(0) != 0
         return 13
     if sys_close(3) != 0 or stub_holds(c"/l", 2, c"kid", 3)
         return 7
@@ -1578,13 +1617,13 @@ LINK_CLAIMS = {1: "init gets a table", 2: "open /a for writing as 3, dup as 4",
                8: "the child exits", 9: "init writes through the dup and closes both",
                10: "the last close commits the shared bytes (the child's and init's) to /l, not /a", 11: "the fd on /b still commits to /b",
                12: "exit leaks nothing",
-               13: "the walk of every process's fds had the APs out, and let them back in"}
+               13: "the walk read each of the two tables under its own lock, and let both go"}
 
 
 @pytest.mark.integration
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_a_link_reaches_every_fd_open_on_its_name(compiler, tmp_path):
-    rc = _run(compiler, tmp_path, LINK, FS_MODULES)
+    rc = _run(compiler, tmp_path, LINK, FS_MODULES, hooks=COUNTS_NESTED)
     assert rc == 0, f"{compiler}: {LINK_CLAIMS.get(rc, f'exit {rc}')}"
 
 
