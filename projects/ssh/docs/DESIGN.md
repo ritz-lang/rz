@@ -189,10 +189,17 @@ and tested the same way: the tree's own client logs in to it through memory
 - **Nothing of the connection protocol is taken before login**: a message
   numbered 80 or more ends the connection.
 - **One session per connection.** A second `session`, any other channel
-  type, `subsystem`, agent and X11 forwarding are refused. TERM is capped at
+  type, `subsystem` and X11 forwarding are refused. TERM is capped at
   64 bytes, a command at 16 KiB and a dimension at 4096.
 - **Exit**: `exit(status)` sends `exit-status`, EOF and CLOSE once the
   output the client's window held back has gone.
+
+- **A forwarded agent is sshd's, not the session's.** sshd takes
+  `auth-agent-req@openssh.com` and tells the session nothing of it. It opens
+  an agent channel only to have a key of `/var/lib/sshd/elevate_keys` approve
+  a `sudo` of the session (`lib/server/elevate.ritz`,
+  `lib/server/agent_channel.ritz`), one at a time, and closes it after. The
+  design is prism's `docs/ELEVATION.md`, "Over ssh".
 
 ## 2. Platform traits
 
@@ -333,8 +340,8 @@ a malicious server. They are not assumed to control the client's machine.
   tag comparison is constant-time inside cryptosec (`mem_eq`); a failed tag
   leaves the plaintext buffer untouched. Host-key fingerprints compare in
   constant time too.
-- **No agent forwarding by default.** `session` only; agent forwarding and
-  port forwarding are not implemented (§6), and an unknown request is refused
+- **The client forwards no agent.** `session` only; agent forwarding and
+  port forwarding are not implemented in it (§6), and an unknown request is refused
   (`SSH_MSG_CHANNEL_FAILURE`), never ignored into success.
 - **Strict KEX** (§3) closes the prefix-truncation attack class; without it
   the client refuses the connection.
@@ -390,7 +397,8 @@ a malicious server. They are not assumed to control the client's machine.
 - In the server: password and keyboard-interactive authentication, host
   keys other than ed25519, more than one session per connection, and
   server-started rekeys (the client starts them).
-- **Agent server** (`SSH_AUTH_SOCK` serving) and agent forwarding.
+- **Agent server** (`SSH_AUTH_SOCK` serving), agent forwarding by the client,
+  and handing a session the agent its client forwarded.
 - **Port forwarding**: `direct-tcpip`, `tcpip-forward`, remote forwarding.
 - **sftp** and the SFTP subsystem. `scp` speaks the legacy protocol (§1a); `-p` (preserved times), `-3`, `-l`, `-S` and remote-to-remote copies are not offered.
 - **Post-quantum KEX** `mlkem768x25519-sha256` (its own later card).

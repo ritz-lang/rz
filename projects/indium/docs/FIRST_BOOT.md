@@ -126,7 +126,10 @@ The account is `indium`, an administrator without HYPERVISOR, so `linux` and
 `lx` refuse. Nobody has its password: it is random and forgotten.
 The key goes into `/home/indium/.ssh/authorized_keys` and must be
 `ssh-ed25519`, the one kind sshd takes; any other is refused by name, since a
-key that can't log in is a machine nobody can reach. The service is asked for
+key that can't log in is a machine nobody can reach. Its fingerprint goes on
+`/var/lib/sshd/elevate_keys`, so it can also approve a `sudo` over ssh
+([`ELEVATION.md`](../../prism/docs/ELEVATION.md), "Over ssh"): with no
+password, it is the only thing that can. The metadata service is asked for
 about ten tries while the network comes up.
 
 If it fails, for one because the instance was launched with no key pair, the
