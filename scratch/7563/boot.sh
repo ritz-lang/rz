@@ -99,7 +99,7 @@
 
 set -u
 
-SCRIPT_DIR=/home/aaron/.cache/adele-tmp/ritz-task-7563/tf/wt-C/projects/harland/tools
+SCRIPT_DIR=/home/aaron/.cache/adele-tmp/ritz-task-7563/tf/wt-after/projects/harland/tools
 HARLAND_DIR="$(dirname "$SCRIPT_DIR")"
 PROJECTS_DIR="$(dirname "$HARLAND_DIR")"
 

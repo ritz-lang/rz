@@ -11,7 +11,7 @@ for item in "$@"; do
     uptime > "$out/load.txt"; grep '^high ' $CG/memory.events > "$out/mem.txt"
     s=$SECONDS
     BENCH_IMG=$img BENCH_STAGE=$stage SKIP_BUILD=1 OS_PROFILE=release BENCH_DIR=$T/bench STAGES=bench \
-        KEEP_WORK=$out BENCH_MEM=6G BOOT_TIMEOUT=1000 bash "$T/boot.sh" vmx > "$out/run.log" 2>&1
+        KEEP_WORK=$out BENCH_MEM=5G BOOT_TIMEOUT=${BT:-1000} bash "$T/boot.sh" vmx > "$out/run.log" 2>&1
     echo "boot rc=$? secs=$((SECONDS-s))" >> "$out/load.txt"; uptime >> "$out/load.txt"
     grep '^high ' $CG/memory.events >> "$out/mem.txt"
     tr -d '\r' < "$out/lx_linux_bench.log" > "$out/clean.log" 2>/dev/null

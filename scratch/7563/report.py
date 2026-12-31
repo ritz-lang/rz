@@ -37,7 +37,7 @@ TALLY = re.compile(
 CACHE = re.compile(r"^cache hits (\d+) misses (\d+) reopens (\d+)$")
 STEP = re.compile(r"^bench-step (\S+) ms=(\d+)$")
 CIPHER_WHATS = ("node", "space", "data", "log")
-STEPS = ("setup", "version", "init", "reinit")
+STEPS = ("setup", "version", "init")
 MIB = 1 << 20
 SEALED_HOME = "dataset harland own-key"
 # A boot that starts above this 1-minute load is marked and left out of the medians.

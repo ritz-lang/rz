@@ -36,7 +36,9 @@ rep('        if name.eq("bench")\n            return Some(Stage.Bench)',
 rep("        Bench => bench_boot()",
     "        Bench => bench_boot()\n        BenchSealed => bench_sealed()")
 rep('const BENCH_STEPS: [6]StrView = ["setup", "version", "init", "schema", "bare", "schema"]',
-    'const BENCH_STEPS: [4]StrView = ["setup", "version", "init", "reinit"]')
+    'const BENCH_STEPS: [3]StrView = ["setup", "version", "init"]')
+rep(', "LX_MEMORY_MIB=1024"]', "]")
+rep("const LOGIN_ENV: [3]", "const LOGIN_ENV: [2]")
 rep("    for step in BENCH_STEPS\n",
     '    print_crypt("start")\n    for step in BENCH_STEPS\n')
 rep('        eprint("\\nbench-step {step} ms={ms}\\n")\n',

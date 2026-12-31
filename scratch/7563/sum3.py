@@ -3,9 +3,9 @@ import statistics as st, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent))
 import report as r
-NAMES = ("P", "C0", "C")
+NAMES = ("preA", "before", "after")
 rows, bad = {}, []
-for p in sorted(Path(sys.argv[1]).glob("[0-9]*")):
+for p in sorted(Path(sys.argv[1]).glob("*/[0-9]*")):
     _, name, stage = p.name.split("-", 2)
     variant = "sealed" if stage == "bench-sealed" else "plain"
     steps, snaps = r.parse_run(p)
@@ -28,5 +28,5 @@ for v in ("plain", "sealed"):
             x = rows.get((v, s, n))
             if x:
                 g = lambda k: [c[k] for c in x]
-                print(f"{v:6} {s:7} {n:4} {len(x):3} | {f(g('wall_ms'))} | {f(g('crypt_ms'))} | {f(g('ns_per_mib'),1e6)} | {st.median(g('open_calls')):.0f}")
+                print(f"{v:6} {s:7} {n:6} {len(x):3} | {f(g('wall_ms'))} | {f(g('crypt_ms'))} | {f(g('ns_per_mib'),1e6)} | {st.median(g('open_calls')):.0f}")
 print("\n".join("BAD " + b for b in bad))
