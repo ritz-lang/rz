@@ -2,10 +2,13 @@
 # (src/igb_ring.ritz): the register helpers over a model that records each
 # write, the doorbells a ring owes, and the part's shared facts.
 
-import nic.nic { DmaRun, MacAddr }
+import nic.nic { DmaRun, MacAddr, RxFrame, BURST_MAX }
 import nic.igb_ring
 import nic.igb_regs
 import nic.mmio { Regs }
+import test.support.racing { RacingDevice, race, shared_ring }
+import ritzlib.mapping { MappedMemory }
+import ritzlib.span
 
 const LOG_MAX: u32 = 64
 
@@ -106,4 +109,59 @@ fn test_ivar_byte_is_entry_and_valid() -> i32
     assert ivar_byte(0) == 0x80, "entry 0"
     assert ivar_byte(2) == 0x82, "entry 2"
     assert ivar_byte(0x21) == 0x81, "past bit 4 dropped"
+    0
+
+# ---------------------------------------------------------------------------
+# A device that completes as fast as the driver reposts
+# ---------------------------------------------------------------------------
+
+# Slots the device completes before it stops: past what the calls below
+# take, so an uncapped drain shows and still ends.
+const FLOOD_MOST: u32 = 4096
+const FLOOD_CALLS: u32 = 4
+const GOOD_SLOT: i64 = 5
+
+# The RX ring, shared with the device's process.
+var g_flood: *AdvRxDesc = null
+
+fn flood_ring() -> [AdvRxDesc]
+    span_from_ptr<AdvRxDesc>(g_flood, IGB_RING as i64)
+
+# Complete every slot as soon as it is posted: a frame in GOOD_SLOT, a
+# descriptor without EOP in each other. A posted slot has a buffer and no
+# status.
+fn flood_rx() -> i32
+    let ring: [AdvRxDesc] = flood_ring()
+    var done: u32 = 0
+    while done < FLOOD_MOST
+        for s in 0..ring.len
+            if volatile_load(@ring[s].pkt) != 0 and volatile_load(@ring[s].hdr) == 0
+                let eop: u32 = if s == GOOD_SLOT then ADV_RXD_EOP else 0
+                volatile_store(@ring[s].hdr, (60 << 32) | (ADV_RXD_DD | eop) as u64)
+                done += 1
+    0
+
+# Wait until the device has completed all `n` slots from `first` on.
+fn await_completed(first: u32, n: u32)
+    let ring: [AdvRxDesc] = flood_ring()
+    for i in 0..n
+        while volatile_load(@ring[((first + i) % IGB_RING) as i64].hdr) == 0
+            pass
+
+[[test]]
+fn test_rx_burst_takes_what_was_posted_when_it_began() -> i32
+    let memory: MappedMemory = shared_ring(igb_ring_bytes())
+    g_flood = memory.bytes().ptr as *AdvRxDesc
+    var ring: AdvRing
+    var d: IgbDma = dma()
+    d.rx_ring.virt = g_flood as u64
+    ring.layout(d)
+    let device = race(memory, flood_rx)
+    var frames: [BURST_MAX]RxFrame
+    let all: [RxFrame] = @frames
+    for call in 0..FLOOD_CALLS
+        await_completed(ring.rx_next, IGB_RING_USABLE)
+        assert ring.rx_burst(all) == 1, "the ring's one frame"
+        assert ring.rx_dropped() == ((call + 1) * (IGB_RING_USABLE - 1)) as u64, "one ring a call"
+        ring.rx_release(all[0..1])
     0

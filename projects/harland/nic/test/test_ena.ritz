@@ -16,13 +16,15 @@
 
 import driver_abi.boot { DriverBoot, DRIVER_IRQ_MSIX, DRIVER_IRQ_MSI }
 import driver_abi.link { NetInfo, NETDEV_TYPE_ENA, ETH_HEADER_LEN }
-import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr }
+import nic.nic { Queue, NicControl, IrqOn, RxFrame, TxFrame, DmaRun, MacAddr, BURST_MAX }
 import nic.mmio { Regs, Mem64, MmioRegs }
 import nic.ena
 import nic.ena_admin
 import nic.ena_io
 import test.support.one { recv_one, release_one, send_one }
+import test.support.racing { RacingDevice, race, shared_ring }
 import ritzlib.endian
+import ritzlib.mapping { MappedMemory }
 import ritzlib.option { Option }
 import ritzlib.span
 import ritzlib.strview { StrView }
@@ -1315,4 +1317,130 @@ fn test_control_has_no_offload_and_no_multicast_filter() -> i32
     n.join_multicast([0x33, 0x33, 0, 0, 0, 1])
     n.leave_multicast([0x33, 0x33, 0, 0, 0, 1])
     assert g_log_len == 0
+    0
+
+# ---------------------------------------------------------------------------
+# A device that completes as fast as the driver reads
+# ---------------------------------------------------------------------------
+
+# The laps the device writes before it stops, and the calls a test makes:
+# an uncapped drain passes the calls' share and still ends.
+const FLOOD_LAPS: u32 = 64
+const FLOOD_CALLS: u32 = 4
+const STRANGE_ID: u16 = 300
+
+# The driver and its completion rings, shared with the device's process.
+struct Flood
+    nic: EnaNic<Model, Llq>
+    rx_cq: [256]RxCdesc              # ENA_RING
+    tx_cq: [256]TxCdesc              # ENA_RING
+    events: [16]AenqEntry            # AENQ_DEPTH
+    written: u32                     # entries the device has written
+
+var g_flood: *Flood = null
+
+# A NIC that is up, its completion rings the shared ones, and `device`
+# writing them from another process.
+[[test_helper]]
+fn flooded(device: fn() -> i32) -> RacingDevice
+    let memory: MappedMemory = shared_ring(sizeof(Flood) as u64)
+    g_flood = memory.bytes().ptr as *Flood
+    fresh()
+    g_flood.nic = g_nic
+    g_flood.nic.rx_cq = @g_flood.rx_cq
+    g_flood.nic.tx_cq = @g_flood.tx_cq
+    g_flood.nic.aenq.virt = @g_flood.events as u64
+    race(memory, device)
+
+# Wait until the device is a whole lap of `depth` entries ahead of call
+# `call`, the first being 0.
+fn await_lap(call: u32, depth: u32)
+    while volatile_load(@g_flood.written) < (call + 1) * depth
+        pass
+
+# Entry `k` may be written once the driver, `head` entries in, has read the
+# one a lap before it.
+fn await_room(k: u32, head: @u32, first: u32, depth: u32)
+    while k >= volatile_load(head) - first + depth
+        pass
+
+# One whole frame a lap, in buffer 0; every other completion names no
+# buffer.
+fn flood_rx() -> i32
+    for k in 0..FLOOD_LAPS * ENA_RING
+        await_room(k, @g_flood.nic.rx_cq_head, 0, ENA_RING)
+        let phase: u32 = lap_phase(k, ENA_RING) << RX_CDESC_PHASE_SHIFT
+        let slot: u32 = k % ENA_RING
+        g_flood.rx_cq[slot] = RxCdesc {
+            status: RX_CDESC_FIRST | RX_CDESC_LAST | phase,
+            length: 60,
+            req_id: if slot == 0 then 0 else STRANGE_ID,
+            hash: 0,
+            sub_qid: 0,
+            offset: 0,
+            reserved: 0
+        }
+        volatile_store(@g_flood.written, k + 1)
+    0
+
+fn flood_tx() -> i32
+    for k in 0..FLOOD_LAPS * ENA_RING
+        await_room(k, @g_flood.nic.tx_cq_head, 0, ENA_RING)
+        g_flood.tx_cq[k % ENA_RING] = TxCdesc {
+            req_id: STRANGE_ID,
+            status: 0,
+            flags: lap_phase(k, ENA_RING) as u8,
+            sub_qid: 0,
+            sq_head: 0
+        }
+        volatile_store(@g_flood.written, k + 1)
+    0
+
+fn flood_events() -> i32
+    for k in 0..FLOOD_LAPS * AENQ_DEPTH
+        await_room(k, @g_flood.nic.aenq_head, AENQ_DEPTH, AENQ_DEPTH)
+        g_flood.events[k % AENQ_DEPTH] = AenqEntry {
+            group: AENQ_KEEP_ALIVE,
+            syndrome: 0,
+            flags: lap_phase(k, AENQ_DEPTH) as u8,
+            reserved: [0; 3],
+            timestamp_lo: 0,
+            timestamp_hi: 0,
+            data: [0; 12]
+        }
+        volatile_store(@g_flood.written, k + 1)
+    0
+
+[[test]]
+fn test_rx_burst_reads_one_lap_of_a_device_that_never_stops() -> i32
+    let device = flooded(flood_rx)
+    let n = @&g_flood.nic
+    var frames: [BURST_MAX]RxFrame
+    for call in 0..FLOOD_CALLS
+        await_lap(call, ENA_RING)
+        assert n.rx_burst(@frames) == 1, "the lap's one frame"
+        assert n.rx_cq_head == (call + 1) * ENA_RING, "one lap a call"
+        release_one(n, frames[0])
+    assert n.bad_completions == (FLOOD_CALLS * (ENA_RING - 1)) as u64
+    0
+
+[[test]]
+fn test_tx_reclaim_reads_one_lap_of_a_device_that_never_stops() -> i32
+    let device = flooded(flood_tx)
+    let n = @&g_flood.nic
+    for call in 0..FLOOD_CALLS
+        await_lap(call, ENA_RING)
+        assert n.tx_free() == ENA_RING_USABLE as i64
+        assert n.tx_cq_head == (call + 1) * ENA_RING, "one lap a call"
+    0
+
+[[test]]
+fn test_rx_burst_reads_one_lap_of_events_from_a_device_that_never_stops() -> i32
+    let device = flooded(flood_events)
+    let n = @&g_flood.nic
+    for call in 0..FLOOD_CALLS
+        await_lap(call, AENQ_DEPTH)
+        assert recv_one(n).is_none()
+        assert n.aenq_events == ((call + 1) * AENQ_DEPTH) as u64, "one lap a call"
+    assert last_write(REG_AENQ_HEAD_DB) == (FLOOD_CALLS + 1) * AENQ_DEPTH
     0

@@ -72,6 +72,10 @@ everything else is counted. The device masks a CQ's interrupt each time it
 fires; `irq_arm` writes the unmask register of the RX CQ, and of the TX CQ
 for `IrqOn.RxAndTx`.
 
+Each drain (events, RX and TX completions) reads at most one lap of its ring
+a call, bad entries included, so a device that completes as fast as netd
+reads can't keep it in one call.
+
 Not done: offloads, RSS and more than one queue pair, interrupt moderation,
 the readless register-read mode, and a reset on a keep-alive timeout.
 

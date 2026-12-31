@@ -728,9 +728,10 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
     # The next RX completion's frame: `length` bytes at `offset` in the
     # buffer it names. A completion naming no posted buffer is counted and
     # skipped; a frame split over buffers, with no length or past its buffer
-    # is counted and its buffer reposted.
-    fn rx_one(self: @&EnaNic<R, M>) -> Option<RxFrame>
-        loop
+    # is counted and its buffer reposted. None once a lap has been read since
+    # `from`, where the caller's burst began.
+    fn rx_one(self: @&EnaNic<R, M>, from: u32) -> Option<RxFrame>
+        while self.rx_cq_head -% from < ENA_RING
             let c: RxCdesc = self.rx_cq[(self.rx_cq_head % ENA_RING) as i64]
             if c.phase() != lap_phase(self.rx_cq_head, ENA_RING)
                 return None
@@ -754,6 +755,7 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
             let whole: [u8] = buf(self.rx_pool, b)
             let frame: [u8] = whole[start as i64..end as i64]
             return Some(RxFrame { bytes: frame, token: b, csum_ok: c.csum_ok() })
+        None
 
     fn rx_give_back(self: @&EnaNic<R, M>, f: RxFrame)
         if f.token >= ENA_RING or self.rx_state[f.token] != RxBuf.Out
@@ -762,9 +764,11 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
         self.rx_free.push(f.token)
         self.rx_refill()
 
-    # Every TX completion the device wrote: its buffer back to the spares.
+    # The TX completions the device wrote, at most a lap of them: each one's
+    # buffer back to the spares.
     fn tx_reclaim(self: @&EnaNic<R, M>)
-        loop
+        let from: u32 = self.tx_cq_head
+        while self.tx_cq_head -% from < ENA_RING
             let c: TxCdesc = self.tx_cq[(self.tx_cq_head % ENA_RING) as i64]
             if ((c.flags & TX_CDESC_PHASE) as u32) != lap_phase(self.tx_cq_head, ENA_RING)
                 return
@@ -822,11 +826,12 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
         self.regs.wr(self.tx_db, self.tx_tail & DOORBELL_MASK)
         self.tx_unrung = 0
 
-    # Drain the event queue: link changes set link_up; every other event is
-    # counted. The head doorbell returns the entries to the device.
+    # Take the events the device wrote, at most a lap of them: link changes
+    # set link_up; every other event is counted. The head doorbell returns
+    # the entries to the device.
     fn poll_events(self: @&EnaNic<R, M>)
-        var took: bool = false
-        loop
+        let from: u32 = self.aenq_head
+        while self.aenq_head -% from < AENQ_DEPTH
             let at: u64 = self.aenq.virt + ((self.aenq_head % AENQ_DEPTH) * AENQ_ENTRY_BYTES) as u64
             let e: AenqEntry = ring_load<AenqEntry>(at)
             # aenq_head started a lap ahead; the phase is the lap's from 0.
@@ -838,16 +843,17 @@ impl<R: Regs, M: Mem64> EnaNic<R, M>
                 self.link_up = (e.data[0] & AENQ_LINK_UP) != 0
             self.aenq_events = self.aenq_events + 1
             self.aenq_head = self.aenq_head +% 1
-            took = true
-        if took
+        if self.aenq_head != from
             self.regs.wr(REG_AENQ_HEAD_DB, self.aenq_head & DOORBELL_MASK)
 
 impl<R: Regs, M: Mem64> Queue for EnaNic<R, M>
-    # The events first, then up to frames.len received frames.
+    # The events first, then up to frames.len received frames from at most
+    # one lap of the completion queue.
     fn rx_burst(self: @&EnaNic<R, M>, frames: [RxFrame]) -> i64
         self.poll_events()
+        let from: u32 = self.rx_cq_head
         for i in 0..frames.len
-            match self.rx_one()
+            match self.rx_one(from)
                 Some(f) => frames[i] = f
                 None => return i
         frames.len
