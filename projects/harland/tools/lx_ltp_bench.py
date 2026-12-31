@@ -162,6 +162,18 @@ def cpu_model():
     raise SystemExit("lx_ltp_bench: /proc/cpuinfo names no CPU model")
 
 
+def virtual_machine(tool="systemd-detect-virt"):
+    """The hypervisor this host runs under, or "none" on bare metal."""
+    try:
+        # It exits 1 for "none".
+        said = subprocess.run([tool, "--vm"], capture_output=True, text=True).stdout.strip()
+    except OSError as error:
+        raise SystemExit(f"lx_ltp_bench: {error}") from None
+    if not said:
+        raise SystemExit(f"lx_ltp_bench: {tool} --vm said nothing")
+    return said
+
+
 def docker(*args, **kwargs):
     return subprocess.run(["docker", *args], check=True, **kwargs)
 
@@ -216,6 +228,7 @@ def perf_usable(cgroup):
 
 def linux(work, cpus, memory_mib, jobs):
     """Run the phases in order in one new container: the Reference."""
+    vm = virtual_machine()
     work = Path(work).resolve()
     work.mkdir(parents=True, exist_ok=True)
     name = f"ltpbench-{os.getpid()}"
@@ -251,7 +264,7 @@ def linux(work, cpus, memory_mib, jobs):
                             check=True, capture_output=True, text=True).stdout.strip()
     meta = {"host": socket.gethostname(), "cpu": cpu_model(), "kernel": platform.release(),
             "date": datetime.date.today().isoformat(), "commit": commit, "ltp": LTP_VERSION,
-            "cpus": str(cpus), "memory_mib": str(memory_mib), "jobs": str(jobs), "vm": "none"}
+            "cpus": str(cpus), "memory_mib": str(memory_mib), "jobs": str(jobs), "vm": vm}
     return Reference(meta, speed, results((work / "results.json").read_text()))
 
 

@@ -95,7 +95,7 @@ forwarded to CPU 0 meanwhile and CPU 0's busy share.
   `~/ltpbench/runs.tsv`. A failed phase stops the run: fix it, then
   `ltpbench --from PHASE`. `ltpbench --report` prints the tables again.
 - The Linux side is `/share/linux/ltpbench/ltp_linux.tsv`, recorded on a
-  Linux host with no VM, by the same script in the same Alpine release, in
+  Linux host (it names the VM, if any), by the same script in the same Alpine release, in
   a container of the same CPU count and memory as the guest (default
   capabilities and seccomp, so the tests cannot change the host):
 

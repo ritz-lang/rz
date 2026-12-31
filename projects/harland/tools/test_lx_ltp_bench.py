@@ -51,6 +51,22 @@ class ReportTests(unittest.TestCase):
                 bench.results(text)
 
 
+class HostTests(unittest.TestCase):
+    def test_the_vm_is_the_one_the_host_reports(self):
+        with tempfile.TemporaryDirectory() as bin_dir:
+            tool = Path(bin_dir) / "systemd-detect-virt"
+            for said, status in (("none", 1), ("amazon", 0)):
+                tool.write_text(f"#!/bin/sh\necho {said}\nexit {status}\n")
+                tool.chmod(0o755)
+                self.assertEqual(bench.virtual_machine(str(tool)), said)
+
+    def test_a_host_that_cannot_say_is_refused(self):
+        with self.assertRaises(SystemExit):
+            bench.virtual_machine("/nonexistent/systemd-detect-virt")
+        with self.assertRaises(SystemExit):
+            bench.virtual_machine("true")
+
+
 class TableTests(unittest.TestCase):
     def test_a_table_reads_back_as_written(self):
         ref = reference()
