@@ -1,13 +1,14 @@
-# pkg_install: a signed package into a clone of the system
+# pkg_install: signed packages into a clone of the system
 # (docs/SUPERVISOR.md sections 9.3 and 10).
 #
 # A package is a directory: its signed index at INDEX_NAME, and each file the
-# index names under FILES_DIR at its path in the system. install_package
-# checks the index against the running system's keys, installed record and files,
-# clones the system, writes each file into the clone once its hash holds, and
-# records the package there. What runs is never written. On any failure the
-# clone is discarded, so a package is installed whole or not at all. Booting
-# the clone is a separate act, the caller's (ritzlib.dataset's confirm).
+# index names under FILES_DIR at its path in the system. install_packages
+# checks each index against the running system's keys and files and against
+# the installed record as the packages before it leave it, clones the system,
+# writes each file into the clone once its hash holds, and records the
+# packages there. What runs is never written. On any failure the clone is
+# discarded, so the packages are installed whole or not at all. Booting the
+# clone is a separate act, the caller's (ritzlib.dataset's confirm).
 #
 # The system is behind SystemTree: harland_system.ritz is the one this runs
 # on, and in test/ it is the kernel's own datasets on a RAM disk.
@@ -16,14 +17,14 @@ import ritzlib.confined { ConfineError, ConfinedRoot, confined_root_open }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd }
 import ritzlib.fs { mode_is_dir, mode_is_file }
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_digest }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { O_NONBLOCK, O_RDONLY, Stat }
-import pkg_chain { ChainError, Verified }
+import pkg_chain { ChainError, ReleaseCert, Verified }
 import pkg_index { FileMode, IndexError, PackageFile, PackageIndex, parse_index }
 import pkg_installed { INSTALLED_PATH, Installed, InstalledError, MAX_INSTALLED_BYTES }
 import svc_trust {
@@ -40,6 +41,7 @@ pub enum InstallError
     Record(TrustError)                  # the running system's installed record could not
     Chain(ChainError)                   # the index's signature does not hold here
     Index(IndexError)                   # the signed index is not a package's
+    Twice(String)                       # a package the same install already has
     NotNewer(i64, i64)                  # the package's sequence, and the installed one
     NextRecord(InstalledError)          # what it installs can't be recorded, or
                                         # belongs to another package
@@ -60,6 +62,7 @@ impl InstallError
             Record(e) => format_into(@&out, "{e.describe().as_view()}")
             Chain(e) => format_into(@&out, "signature refused: {e.describe().as_view()}")
             Index(e) => format_into(@&out, "{e.describe().as_view()}")
+            Twice(name) => format_into(@&out, "{name.as_view()} is in this install twice")
             NotNewer(sequence, installed) =>
                 format_into(@&out, "sequence {sequence} is not above the installed {installed}")
             NextRecord(e) => format_into(@&out, "{e.describe().as_view()}")
@@ -71,6 +74,33 @@ impl InstallError
             HashMismatch(p) => format_into(@&out, "{p.as_view()} is not the file signed")
             Write(p, e) => format_into(@&out, "{p.as_view()} was not written ({e.name()})")
         out
+
+# Why nothing was installed.
+pub enum Refusal
+    Package(i64, InstallError)          # the place in the list of the package refused
+    System(InstallError)                # a failure of no one package
+
+impl Refusal
+    # One line saying why, without naming the package.
+    pub fn reason(self: @Refusal) -> String
+        match *self
+            Package(_, why) => why.describe()
+            System(why) => why.describe()
+
+# What an install did with a package.
+pub enum Change
+    Installed
+    Unchanged                           # that release was installed already, every file intact
+
+pub struct PackageOutcome
+    index: PackageIndex
+    change: Change
+
+# What an install did, a package an outcome in the order given.
+pub struct InstallReport
+    packages: Vec<PackageOutcome>
+    staged: bool                        # a clone waits to be confirmed; false when
+                                        # every package was Unchanged
 
 # Whether a package may put back older software: be at or below the installed
 # sequence, or replace a file no package is recorded for, whose age nothing
@@ -146,48 +176,153 @@ fn read_capped(file: @Fd, max: i64) -> Result<String, Errno>
         if not out.push_span(buf[0..n])
             return Err(Errno.NoMem)
 
-# Install `package` into a new clone of `sys`, named `<name>-<sequence>`, at
-# unix second `now_s`: what it was. The clone is left staged, not confirmed.
-# On Err there is no clone, and nothing changed.
-pub fn install_package<S: SystemTree>(
-    sys: @&S, package: @PackageDir, downgrade: Downgrade, now_s: u64,
-) -> Result<PackageIndex, InstallError>
-    let signed: String = match package.read(INDEX_NAME, MAX_SIGNATURE_BYTES)
-        Ok(bytes) => bytes
-        Err(e) => return Err(InstallError.NoIndex(e))
-    var record: Installed = match installed_in(sys.read(INSTALLED_PATH, MAX_INSTALLED_BYTES))
-        Ok(found) => found
-        Err(e) => return Err(InstallError.Record(e))
-    let roots: Roots = sys.roots()
-    let verified: Verified = match verify_signed(
-        signed.as_view().as_bytes(), @roots, @record, now_s,
-    )
-        Ok(v) => v
-        Err(e) => return Err(InstallError.Chain(e))
-    let index: PackageIndex = match parse_index(verified.index)
-        Ok(i) => i
-        Err(e) => return Err(InstallError.Index(e))
-    check_newer(@index, @record, downgrade)?
-    check_recorded<S>(sys, @index, @record, downgrade)?
-    match record.record(@index, @verified.cert)
-        Ok(_) => pass
-        Err(e) => return Err(InstallError.NextRecord(e))
-    let next: String = match record.text()
-        Ok(text) => text
-        Err(e) => return Err(InstallError.NextRecord(e))
+# What a signed index is checked against: the keys a system trusts, and its
+# installed record.
+pub struct Trust
+    roots: Roots
+    installed: Installed
 
-    var clone: String = string_new()
-    format_into(@&clone, "{index.name.as_view()}-{index.sequence}")
+# A package's index once its signature held, and the cert it was signed under.
+pub struct SignedIndex
+    index: PackageIndex
+    cert: ReleaseCert
+
+# What the running `sys` trusts.
+pub fn trust_of<S: SystemTree>(sys: @&S) -> Result<Trust, InstallError>
+    match installed_in(sys.read(INSTALLED_PATH, MAX_INSTALLED_BYTES))
+        Ok(found) => Ok(Trust { roots: sys.roots(), installed: found })
+        Err(e) => Err(InstallError.Record(e))
+
+impl Trust
+    # The index in the envelope `signed`, parsed only once its chain holds at
+    # unix second `now_s`.
+    pub fn verified(self: @Trust, signed: [u8], now_s: u64) -> Result<SignedIndex, InstallError>
+        let verified: Verified = match verify_signed(signed, @self.roots, @self.installed, now_s)
+            Ok(v) => v
+            Err(e) => return Err(InstallError.Chain(e))
+        match parse_index(verified.index)
+            Ok(index) => Ok(SignedIndex { index: index, cert: verified.cert })
+            Err(e) => Err(InstallError.Index(e))
+
+# Install `packages` into one new clone of `sys` at unix second `now_s`. The
+# clone is left staged, not confirmed, and named `<name>-<sequence>` for the
+# first package that changes something, with `+<n>` when n more do. On Err
+# there is no clone, and nothing changed.
+pub fn install_packages<S: SystemTree>(
+    sys: @&S, packages: [PackageDir], downgrade: Downgrade, now_s: u64,
+) -> Result<InstallReport, Refusal>
+    var trust: Trust = match trust_of<S>(sys)
+        Ok(t) => t
+        Err(why) => return Err(Refusal.System(why))
+    var outcomes: Vec<PackageOutcome> = vec_new<PackageOutcome>()
+    for i in 0..packages.len
+        let signed: SignedIndex = match read_index(@packages[i], @trust, now_s)
+            Ok(found) => found
+            Err(why) => return Err(Refusal.Package(i, why))
+        if has_package(@outcomes, signed.index.name.as_view())
+            return Err(Refusal.Package(i, InstallError.Twice(signed.index.name.clone())))
+        match admit<S>(sys, @&trust.installed, @signed, downgrade)
+            Ok(change) => outcomes.push(PackageOutcome { index: signed.index, change: change })
+            Err(why) => return Err(Refusal.Package(i, why))
+    let clone: String = match clone_name(@outcomes)
+        Some(name) => name
+        None => return Ok(InstallReport { packages: outcomes, staged: false })
+    let record: String = match trust.installed.text()
+        Ok(text) => text
+        Err(e) => return Err(Refusal.System(InstallError.NextRecord(e)))
     match sys.stage(clone.as_view())
         Ok(_) => pass
-        Err(e) => return Err(InstallError.Clone(e))
-    match fill_clone(sys, package, @index, next.as_view())
-        Ok(_) => Ok(index)
+        Err(e) => return Err(Refusal.System(InstallError.Clone(e)))
+    match fill_clone<S>(sys, packages, @outcomes, record.as_view())
+        Ok(_) => Ok(InstallReport { packages: outcomes, staged: true })
         Err(why) =>
             # A clone that stays is never booted: nobody confirms it, and the
             # next boot removes it
             let _ = sys.discard()
             Err(why)
+
+fn read_index(
+    package: @PackageDir, trust: @Trust, now_s: u64,
+) -> Result<SignedIndex, InstallError>
+    match package.read(INDEX_NAME, MAX_SIGNATURE_BYTES)
+        Ok(bytes) => trust.verified(bytes.as_view().as_bytes(), now_s)
+        Err(e) => Err(InstallError.NoIndex(e))
+
+fn has_package(outcomes: @Vec<PackageOutcome>, name: StrView) -> bool
+    for i in 0..outcomes.len()
+        if outcomes[i].index.name.eq(name)
+            return true
+    false
+
+fn changes(outcome: @PackageOutcome) -> bool
+    match outcome.change
+        Installed => true
+        Unchanged => false
+
+# The clone's name, or None when no package changes anything.
+fn clone_name(outcomes: @Vec<PackageOutcome>) -> Option<String>
+    var name: String = string_new()
+    var changed: i64 = 0
+    for i in 0..outcomes.len()
+        if not changes(@outcomes[i])
+            continue
+        if changed == 0
+            let first: @PackageIndex = @outcomes[i].index
+            format_into(@&name, "{first.name.as_view()}-{first.sequence}")
+        changed += 1
+    if changed == 0
+        return None
+    if changed > 1
+        format_into(@&name, "+{changed - 1}")
+    Some(name)
+
+# Whether the package `signed` may be installed over `record`, which then
+# holds it; Unchanged leaves the record as it is.
+fn admit<S: SystemTree>(
+    sys: @&S, record: @&Installed, signed: @SignedIndex, downgrade: Downgrade,
+) -> Result<Change, InstallError>
+    let index: @PackageIndex = @signed.index
+    if is_intact<S>(sys, index, record)?
+        return Ok(Change.Unchanged)
+    check_newer(index, record, downgrade)?
+    check_recorded<S>(sys, index, record, downgrade)?
+    match record.record(index, @signed.cert)
+        Ok(_) => Ok(Change.Installed)
+        Err(e) => Err(InstallError.NextRecord(e))
+
+# Whether the running system has this very release: its sequence and each of
+# its files recorded, and every file there with the bytes signed.
+fn is_intact<S: SystemTree>(
+    sys: @&S, index: @PackageIndex, record: @Installed,
+) -> Result<bool, InstallError>
+    match record.package(index.name.as_view())
+        Some(sequence) =>
+            if sequence != index.sequence
+                return Ok(false)
+        None => return Ok(false)
+    match record.new_files(index)
+        Ok(fresh) =>
+            if fresh.len() > 0
+                return Ok(false)
+        Err(e) => return Err(InstallError.NextRecord(e))
+    for i in 0..index.files.len()
+        let file: @PackageFile = @index.files[i]
+        match sys.read(file.path.as_view(), MAX_BINARY_BYTES)
+            Ok(bytes) =>
+                if not is_signed(file, bytes.as_view().as_bytes())
+                    return Ok(false)
+            Err(e) =>
+                match absent_or(e)
+                    Ok(_) => return Ok(false)
+                    Err(why) => return Err(InstallError.Lookup(file.path.clone(), why))
+    Ok(true)
+
+# Whether `data` is what the index was signed for as `file`.
+fn is_signed(file: @PackageFile, data: [u8]) -> bool
+    let digest: [32]u8 = sha256_digest(data)
+    let got: [u8] = @digest
+    let want: [u8] = @file.digest
+    got.eq(@want)
 
 fn check_newer(
     index: @PackageIndex, record: @Installed, downgrade: Downgrade,
@@ -221,15 +356,27 @@ fn check_recorded<S: SystemTree>(
             Err(e) => return Err(InstallError.Lookup(fresh[i].clone(), e))
     Ok(())
 
-# Write each of the package's files into the staged clone, then the record.
+# Write the files of each package that changes something into the staged
+# clone, then the record.
 fn fill_clone<S: SystemTree>(
-    sys: @&S, package: @PackageDir, index: @PackageIndex, record: StrView,
+    sys: @&S, packages: [PackageDir], outcomes: @Vec<PackageOutcome>, record: StrView,
+) -> Result<(), Refusal>
+    for i in 0..outcomes.len()
+        if not changes(@outcomes[i])
+            continue
+        match copy_files_in<S>(sys, @packages[i], @outcomes[i].index)
+            Ok(_) => pass
+            Err(why) => return Err(Refusal.Package(i, why))
+    match sys.write(INSTALLED_PATH, record.as_bytes(), FileMode.Data)
+        Ok(_) => Ok(())
+        Err(e) => Err(Refusal.System(InstallError.Write(string_from(INSTALLED_PATH), e)))
+
+fn copy_files_in<S: SystemTree>(
+    sys: @&S, package: @PackageDir, index: @PackageIndex,
 ) -> Result<(), InstallError>
     for i in 0..index.files.len()
         copy_file_in<S>(sys, package, @index.files[i])?
-    match sys.write(INSTALLED_PATH, record.as_bytes(), FileMode.Data)
-        Ok(_) => Ok(())
-        Err(e) => Err(InstallError.Write(string_from(INSTALLED_PATH), e))
+    Ok(())
 
 fn copy_file_in<S: SystemTree>(
     sys: @&S, package: @PackageDir, file: @PackageFile,
@@ -240,10 +387,7 @@ fn copy_file_in<S: SystemTree>(
         Ok(b) => b
         Err(e) => return Err(InstallError.NoFile(file.path.clone(), e))
     let data: [u8] = bytes.as_view().as_bytes()
-    let digest: [32]u8 = sha256_digest(data)
-    let got: [u8] = @digest
-    let want: [u8] = @file.digest
-    if not got.eq(@want)
+    if not is_signed(file, data)
         return Err(InstallError.HashMismatch(file.path.clone()))
     match sys.write(file.path.as_view(), data, file.mode)
         Ok(_) => Ok(())

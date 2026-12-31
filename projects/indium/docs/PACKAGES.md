@@ -79,7 +79,7 @@ steven-0.1.0+g3ceb9cc744e1.rzpkg
 - **The directory SUPERVISOR.md section 10 describes, archived.** The
   install code (`harland/svc/src/pkg_install.ritz`) reads that directory;
   `updated` unpacks the archive into its own state dataset first (section
-  5.1), so the install code and its checks stay as they are.
+  5.1), and the install code checks each file's hash as it copies it.
 - **The index is the first member**, so a reader verifies the signature
   before it reads any file. A member the index does not name, a link, a
   device, an absolute name or `..` is refused.
@@ -318,10 +318,13 @@ keeps a broken proxy from wasting a download; the signatures are the trust.
 ```
 
 There is one installer, `updated` (S4 #6014), and one install routine,
-S2's `pkg_install` (#6012), for every source of a package. The two changes
-it needs (P3 #7369) are taking an archive and taking several packages into
-one clone: a repository update, or an image's set, is many packages, and
-SUPERVISOR.md 10 allows only one staged clone until the reboot.
+`install_archives` (`harland/svc/src/pkg_update.ritz`), for every source of a
+package. It takes several archives into one clone: a repository update, or an
+image's set, is many packages, and SUPERVISOR.md 10 allows only one staged
+clone until the reboot. The request gives, with each file, the SHA-256 of the
+`index.signed` the user approved, and an archive with another index is
+refused. A package that is installed already, with every file intact, is
+reported as unchanged; when all of them are, there is no clone and no reboot.
 
 **When it takes effect.** A service is swapped live from the clone. Any
 other file takes effect at the next boot: the running `/bin` is the

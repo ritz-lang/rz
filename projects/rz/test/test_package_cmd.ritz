@@ -27,7 +27,9 @@ import lib.manifest_plan { BinList }
 import squeeze.tar { TarEntry, TarKind, TarReader }
 import svc.pkg_chain { parse_key_file, sign_index }
 import svc.pkg_index { BuildRecord, BuiltOn, FileMode, PackageFile, PackageIndex, parse_index }
-import svc.pkg_install { Downgrade, InstallError, PackageDir, SystemTree, install_package }
+import svc.pkg_install {
+    Downgrade, InstallError, InstallReport, PackageDir, Refusal, SystemTree, install_packages,
+}
 import svc.svc_trust { Roots, roots_from }
 import src.args { Args, parse_args }
 import src.guest_build { Toolchain, harland_toolchain }
@@ -168,7 +170,7 @@ fn put(path: StrView, data: [u8])
 # What pkg_install makes of the `.rzpkg` `bytes` unpacked, on `sys` with
 # the fixture root trusted.
 [[test_helper]]
-fn install_unpacked(sys: @&FakeSystem, bytes: @Vec<u8>) -> Result<PackageIndex, InstallError>
+fn install_unpacked(sys: @&FakeSystem, bytes: @Vec<u8>) -> Result<InstallReport, Refusal>
     let dir: String = sandbox_path("rzpkg", "unpacked")
     discard_tree(dir.as_view())
     let entries: Vec<TarEntry> = entries_of(span_from_vec<u8>(bytes))
@@ -179,10 +181,13 @@ fn install_unpacked(sys: @&FakeSystem, bytes: @Vec<u8>) -> Result<PackageIndex, 
     let root: String = path_join(keys.as_view(), "dev/root.pub")
     put(root.as_view(), fixture("root.pub").as_view().as_bytes())
     sys.keys = keys.clone()
-    let opened: Result<PackageDir, Errno> = PackageDir.open(dir.as_view())
-    let installed: Result<PackageIndex, InstallError> = match opened
-        Ok(package) => install_package<FakeSystem>(sys, @package, Downgrade.Refused, NOW)
-        Err(_) => Err(InstallError.Clone(Errno.NoEnt))
+    let installed: Result<InstallReport, Refusal> = match PackageDir.open(dir.as_view())
+        Ok(package) =>
+            var all: Vec<PackageDir> = vec_new<PackageDir>()
+            all.push(package)
+            let list: [PackageDir] = span_from_vec<PackageDir>(@all)
+            install_packages<FakeSystem>(sys, list, Downgrade.Refused, NOW)
+        Err(e) => Err(Refusal.System(InstallError.Clone(e)))
     discard_tree(dir.as_view())
     discard_tree(keys.as_view())
     installed
@@ -254,9 +259,9 @@ fn test_pkg_install_takes_an_unpacked_rzpkg() -> i32
     var sys: FakeSystem = FakeSystem {
         keys: string_new(), staged: false, written: vec_new<String>(), data: vec_new<String>(),
     }
-    let installed: Result<PackageIndex, InstallError> = install_unpacked(@&sys, @bytes)
-    match installed
-        Ok(got) =>
+    match install_unpacked(@&sys, @bytes)
+        Ok(report) =>
+            let got: @PackageIndex = @report.packages[0].index
             assert got.build.is_some(), "the build record is read back from the signed index"
             assert sys.staged, "a clone is staged"
             let n: i64 = got.files.len()
@@ -269,7 +274,7 @@ fn test_pkg_install_takes_an_unpacked_rzpkg() -> i32
                 assert signed.eq(hex_encode(@wrote).as_view()), "the bytes signed"
             assert sys.written[n].eq("/etc/packages/installed.toml")
         Err(e) =>
-            eprint("refused: {e.describe().as_view()}\n")
+            eprint("refused: {e.reason().as_view()}\n")
             assert false, "pkg_install takes the package"
     0
 
@@ -528,14 +533,15 @@ fn test_pkg_install_takes_the_signed_package_package_at_makes() -> i32
         keys: string_new(), staged: false, written: vec_new<String>(), data: vec_new<String>(),
     }
     match install_unpacked(@&sys, @second)
-        Ok(got) =>
+        Ok(report) =>
+            let got: @PackageIndex = @report.packages[0].index
             assert got.name.eq("demo")
             assert got.sequence == 458754, "the 7th commit's second local build: 7 << 16 | 2"
             assert sys.written.len() == 2, "the program and the installed record"
             assert sys.written[0].eq("/test/demo")
             assert sys.data[0].eq(DEMO_PROGRAM), "the program built"
         Err(e) =>
-            eprint("refused: {e.describe().as_view()}\n")
+            eprint("refused: {e.reason().as_view()}\n")
             assert false, "pkg_install takes what rz package writes"
     assert first.len() > 0, "the first build was packaged too"
     0

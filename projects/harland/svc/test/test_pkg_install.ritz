@@ -3,10 +3,11 @@
 # kernel_system.ritz): a good one lands in the clone and the running system
 # keeps every byte, and anything else is refused by name with no clone left.
 # An old package can't put back a file another package or the image put there.
+# Several packages go into one clone, or none of them does.
 
 import ritzlib.errno { Errno }
 import ritzlib.fs { mkdir, symlink, unlink }
-import ritzlib.gvec { Vec }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.hex { hex_encode }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -14,8 +15,10 @@ import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { expect_fifo }
-import pkg_index { FileMode, PackageIndex }
-import pkg_install { Downgrade, InstallError, PackageDir, SystemTree, install_package }
+import pkg_index { FileMode }
+import pkg_install {
+    Change, Downgrade, InstallReport, PackageDir, Refusal, SystemTree, install_packages,
+}
 import pkg_installed { INSTALLED_PATH }
 import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
 import test.support.packages { NOW, TestPackage, key_fixture, package_new, signed_by_dev }
@@ -77,16 +80,30 @@ fn authd(sequence: i64) -> TestPackage
 
 fn install(
     m: @&KernelSystem, p: @TestPackage, downgrade: Downgrade,
-) -> Result<PackageIndex, InstallError>
-    let dir: PackageDir = p.opened()
-    install_package<KernelSystem>(m, @dir, downgrade, NOW)
+) -> Result<InstallReport, Refusal>
+    var dirs: Vec<PackageDir> = vec_new<PackageDir>()
+    dirs.push(p.opened())
+    install_packages<KernelSystem>(m, span_from_vec<PackageDir>(@dirs), downgrade, NOW)
+
+fn install_two(
+    m: @&KernelSystem, first: @TestPackage, second: @TestPackage,
+) -> Result<InstallReport, Refusal>
+    var dirs: Vec<PackageDir> = vec_new<PackageDir>()
+    dirs.push(first.opened())
+    dirs.push(second.opened())
+    install_packages<KernelSystem>(m, span_from_vec<PackageDir>(@dirs), Downgrade.Refused, NOW)
+
+fn is_installed(change: Change) -> bool
+    match change
+        Installed => true
+        Unchanged => false
 
 [[test_helper]]
 fn installs(m: @&KernelSystem, p: @TestPackage)
     match install(m, p, Downgrade.Refused)
         Ok(_) => pass
         Err(why) =>
-            eprint("refused: {why.describe().as_view()}\n")
+            eprint("refused: {why.reason().as_view()}\n")
             assert false, "the package installs"
 
 # `p` is refused as `want` says, no clone is left, and what runs is as it was.
@@ -97,7 +114,7 @@ fn refuses(m: @&KernelSystem, p: @TestPackage, want: StrView)
         Ok(_) =>
             assert false, "the package is refused"
         Err(why) =>
-            let said: String = why.describe()
+            let said: String = why.reason()
             if not said.as_view().eq(want)
                 eprint("refused: {said.as_view()}\n")
             assert said.as_view().eq(want), "for the expected reason"
@@ -119,8 +136,11 @@ fn test_install_puts_a_package_in_the_clone_and_leaves_what_runs() -> i32
     assert before.as_view().contains("old authd"), "the listing has the bytes"
     let release1: TestPackage = authd(7)
     match install(@&m, @release1, Downgrade.Refused)
-        Ok(index) =>
-            assert index.name.eq("authd") and index.sequence == 7
+        Ok(report) =>
+            assert report.staged and report.packages.len() == 1
+            assert report.packages[0].index.name.eq("authd")
+            assert report.packages[0].index.sequence == 7
+            assert is_installed(report.packages[0].change)
         Err(_) =>
             assert false, "the package installs"
     assert m.has_staged(), "the clone waits to be confirmed"
@@ -223,11 +243,7 @@ fn test_install_reads_nothing_outside_the_package() -> i32
         Ok(_) =>
             assert false, "a link in the package is refused"
         Err(why) =>
-            match why
-                NoFile(path, _) =>
-                    assert path.eq(TOOL)
-                _ =>
-                    assert false, "for the file it can't give"
+            assert why.reason().as_view().starts_with("/bin/authd: "), "for the file it can't give"
     assert not m.has_staged()
     0
 
@@ -275,7 +291,7 @@ fn test_install_refuses_a_sequence_that_does_not_rise() -> i32
     let release7: TestPackage = authd(7)
     installs(@&m, @release7)
     var second: KernelSystem = updated(@&m)
-    let release8: TestPackage = authd(7)
+    let release8: TestPackage = one_file("authd", 7, TOOL, "another authd 7")
     refuses(@&second, @release8, "sequence 7 is not above the installed 7")
     let release9: TestPackage = authd(6)
     refuses(@&second, @release9, "sequence 6 is not above the installed 7")
@@ -338,7 +354,7 @@ fn test_install_refuses_a_file_another_package_installed() -> i32
         Ok(_) =>
             assert false, "an approved downgrade does not move a file"
         Err(why) =>
-            assert why.describe().as_view().eq(taken)
+            assert why.reason().as_view().eq(taken)
     assert second.text_at(TOOL).eq("new authd")
     0
 
@@ -409,7 +425,7 @@ fn test_install_leaves_a_clone_it_did_not_stage() -> i32
         Ok(_) =>
             assert false, "one clone at a time"
         Err(why) =>
-            assert why.describe().as_view().eq("the system could not be cloned (EBUSY)")
+            assert why.reason().as_view().eq("the system could not be cloned (EBUSY)")
     assert m.has_staged(), "the other clone stays"
     assert m.text_at(STAGED_TOOL).eq("old authd")
     0
@@ -436,4 +452,165 @@ fn test_install_is_whole_or_absent_at_every_failed_write() -> i32
             if installed == 3
                 return 0
     assert false, "enough writes install it"
+    0
+
+# Both of `first` and `second` in one install are refused as `want` says, the
+# refused one at `at`; no clone is left, and what runs is as it was.
+[[test_helper]]
+fn refuses_two(
+    m: @&KernelSystem, first: @TestPackage, second: @TestPackage, at: i64, want: StrView,
+)
+    let before: String = m.tree_text("")
+    match install_two(m, first, second)
+        Ok(_) =>
+            assert false, "the install is refused"
+        Err(why) =>
+            assert why.reason().as_view().eq(want), "for the expected reason"
+            match why
+                Package(i, _) =>
+                    assert i == at, "for the package expected"
+                System(_) =>
+                    assert false, "for a package"
+    assert not m.has_staged(), "no clone is left"
+    assert m.tree_text("").eq(before.as_view()), "the running system is as it was"
+
+[[test]]
+fn test_install_puts_two_packages_in_one_clone() -> i32
+    var m: KernelSystem = dev_machine()
+    let first: TestPackage = authd(7)
+    let netd: TestPackage = one_file("netd", 3, "/bin/netd", "netd 3")
+    match install_two(@&m, @first, @netd)
+        Ok(report) =>
+            assert report.staged and report.packages.len() == 2
+            assert is_installed(report.packages[0].change)
+            assert is_installed(report.packages[1].change)
+            assert report.packages[1].index.name.eq("netd"), "in the order given"
+        Err(_) =>
+            assert false, "both install"
+    var next: KernelSystem = updated(@&m)
+    assert next.running.eq("authd-7+1"), "one clone, one reboot"
+    assert next.text_at(TOOL).eq("new authd")
+    assert next.text_at("/bin/netd").eq("netd 3")
+    let record: String = next.text_at(INSTALLED_PATH)
+    assert record.as_view().contains("sequence = 7"), "authd is recorded"
+    assert record.as_view().contains("sequence = 3"), "and netd"
+    0
+
+[[test]]
+fn test_install_of_two_discards_both_when_the_second_is_refused() -> i32
+    var m: KernelSystem = dev_machine()
+    let first: TestPackage = authd(7)
+    var netd: TestPackage = one_file("netd", 3, "/bin/netd", "netd 3")
+    netd.give("/bin/netd", "netd ?")
+    refuses_two(@&m, @first, @netd, 1, "/bin/netd is not the file signed")
+    netd.give("/bin/netd", "netd 3")
+    assert install_two(@&m, @first, @netd).is_ok(), "nothing is left of the first try"
+    0
+
+# The second is checked against what the first records, not what runs.
+[[test]]
+fn test_install_of_two_refuses_a_file_the_first_installs() -> i32
+    var m: KernelSystem = dev_machine()
+    let first: TestPackage = one_file("netd", 3, "/bin/netd", "netd 3")
+    let second: TestPackage = one_file("base", 1, "/bin/netd", "base's netd")
+    refuses_two(@&m, @first, @second, 1, "/bin/netd belongs to the installed netd")
+    0
+
+[[test]]
+fn test_install_of_two_refuses_two_releases_of_one_package() -> i32
+    var m: KernelSystem = dev_machine()
+    let first: TestPackage = authd(7)
+    let second: TestPackage = authd(8)
+    refuses_two(@&m, @first, @second, 1, "authd is in this install twice")
+    0
+
+[[test]]
+fn test_install_of_two_is_whole_or_absent_at_every_failed_write() -> i32
+    let first: TestPackage = authd(7)
+    let netd: TestPackage = one_file("netd", 3, "/bin/netd", "netd 3")
+    for writes in 0..MANY_WRITES
+        var m: KernelSystem = dev_machine()
+        m.fail_after(writes)
+        if install_two(@&m, @first, @netd).is_ok()
+            let _ = m.confirm()
+        var next: KernelSystem = m.rebooted()
+        let has_netd: bool = next.text_at("/bin/netd").eq("netd 3")
+        if next.running.eq("base")
+            assert next.text_at(TOOL).eq("old authd") and not has_netd, "neither"
+        else
+            assert next.text_at(TOOL).eq("new authd") and has_netd, "both"
+            return 0
+    assert false, "enough writes install them"
+    0
+
+[[test]]
+fn test_install_of_what_is_installed_changes_nothing() -> i32
+    var m: KernelSystem = dev_machine()
+    let seven: TestPackage = authd(7)
+    installs(@&m, @seven)
+    var second: KernelSystem = updated(@&m)
+    let before: String = second.tree_text("")
+    match install(@&second, @seven, Downgrade.Refused)
+        Ok(report) =>
+            assert not report.staged and report.packages.len() == 1
+            assert not is_installed(report.packages[0].change), "reported as unchanged"
+        Err(_) =>
+            assert false, "it is not refused"
+    assert not second.has_staged(), "nothing is staged"
+    assert second.tree_text("").eq(before.as_view())
+    let netd: TestPackage = one_file("netd", 3, "/bin/netd", "netd 3")
+    match install_two(@&second, @seven, @netd)
+        Ok(report) =>
+            assert report.staged, "the other package is"
+            assert not is_installed(report.packages[0].change)
+            assert is_installed(report.packages[1].change)
+        Err(_) =>
+            assert false, "beside a new package too"
+    var third: KernelSystem = updated(@&second)
+    assert third.running.eq("netd-3"), "named for what changed"
+    assert third.text_at(TOOL).eq("new authd") and third.text_at("/bin/netd").eq("netd 3")
+    0
+
+# The files here are what decides, not only the record of them.
+[[test]]
+fn test_install_of_the_installed_sequence_is_refused_when_a_file_here_differs() -> i32
+    let root: String = key_fixture("root.pub")
+    let record: String = old_record()
+    let files8: [3]SystemFile = [
+        SystemFile { path: TOOL, text: "damaged" },
+        SystemFile { path: DEV_ROOT, text: root.as_view() },
+        SystemFile { path: INSTALLED_PATH, text: record.as_view() },
+    ]
+    var m: KernelSystem = kernel_system(@files8)
+    let one: TestPackage = one_file("authd", 1, TOOL, "old authd")
+    refuses(@&m, @one, "sequence 1 is not above the installed 1")
+    let more: TestPackage = one_file("authd", 1, "/bin/other", "other")
+    refuses(@&m, @more, "sequence 1 is not above the installed 1")
+    0
+
+# A file that is here, with the bytes signed, is still not the package's
+# until a release that lists it is installed.
+[[test]]
+fn test_install_of_the_installed_sequence_is_refused_when_it_lists_a_new_file() -> i32
+    var m: KernelSystem = dev_machine()
+    let seven: TestPackage = authd(7)
+    installs(@&m, @seven)
+    var second: KernelSystem = updated(@&m)
+    var wider: TestPackage = authd(7)
+    wider.add("/bin/ls", "ls", FileMode.Exec)
+    wider.sign()
+    refuses(@&second, @wider, "sequence 7 is not above the installed 7")
+    0
+
+[[test]]
+fn test_install_of_no_packages_stages_nothing() -> i32
+    var m: KernelSystem = dev_machine()
+    let none: Vec<PackageDir> = vec_new<PackageDir>()
+    let all: [PackageDir] = span_from_vec<PackageDir>(@none)
+    match install_packages<KernelSystem>(@&m, all, Downgrade.Refused, NOW)
+        Ok(report) =>
+            assert not report.staged and report.packages.len() == 0
+        Err(_) =>
+            assert false, "there is nothing to refuse"
+    assert not m.has_staged()
     0
