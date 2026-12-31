@@ -7464,6 +7464,8 @@ static void test_exec_while_the_leader_waits(void) {
     sys1(SYS_unlink, AFTER_FILE);
 }
 
+static void test_mq_signalled(void);
+
 static int exec_smp_checks(void) {
     const char *self = "/proc/self/exe";
     int status = exec_case(3, 0, 1, 0, self, 0);
@@ -7488,6 +7490,7 @@ static int exec_smp_checks(void) {
           status);
     sys1(SYS_unlink, empty);
     test_exec_while_the_leader_waits();
+    test_mq_signalled();
     return tally("exec-smp ");
 }
 
@@ -7595,7 +7598,145 @@ static void test_regrown_mapping(void) {
     sys1(SYS_unlink, path);
 }
 
+/* A caught signal ends an mq_timedsend or mq_timedreceive that waits, with
+   EINTR, wherever in its wait it lands; after an SA_RESTART handler the call
+   waits on, to its deadline, as Linux restarts it. */
+#define SYS_mq_open 240
+#define SYS_mq_unlink 241
+#define SYS_mq_timedsend 242
+#define SYS_mq_timedreceive 243
+#define MQ_NAME "c6-mq-signalled"
+#define MQ_SIGNAL_TRIES 20
+static volatile int mq_handled;
+
+static void on_mq_signal(int sig) {
+    (void)sig;
+    mq_handled++;
+}
+
+/* The result of an mq call by this process that waits (a send to a full
+   queue when `send`, else a receive from an empty one) for up to
+   `deadline_ms`, while a child sends it SIGUSR1 after `delay_ms`. Its
+   milliseconds in `took`. */
+static i64 mq_call_signalled(int send, i64 delay_ms, i64 deadline_ms, i64 *took) {
+    struct {
+        i64 flags, maxmsg, msgsize, curmsgs;
+    } attr = {0, 1, 16, 0};
+    char msg[16] = "m";
+    sys1(SYS_mq_unlink, MQ_NAME);
+    i64 q = sys4(SYS_mq_open, MQ_NAME, 0102, 0600, &attr);
+    if (send) {
+        sys5(SYS_mq_timedsend, q, msg, 1, 0, 0);
+    }
+    i64 parent = sys0(SYS_getpid);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sleep_ms(delay_ms);
+        sys2(SYS_kill, parent, SIGUSR1);
+        sys1(SYS_exit, 0);
+    }
+    struct timespec64 ts;
+    sys2(SYS_clock_gettime, 0, &ts);
+    ts.sec += deadline_ms / 1000;
+    ts.nsec += (deadline_ms % 1000) * 1000000;
+    if (ts.nsec >= 1000000000) {
+        ts.sec++;
+        ts.nsec -= 1000000000;
+    }
+    i64 start = now_ms();
+    i64 r = send ? sys5(SYS_mq_timedsend, q, msg, 1, 0, &ts)
+                 : sys5(SYS_mq_timedreceive, q, msg, sizeof(msg), 0, &ts);
+    *took = now_ms() - start;
+    status_of(child);
+    sys1(SYS_close, q);
+    sys1(SYS_unlink, MQ_NAME);
+    sys1(SYS_mq_unlink, MQ_NAME);
+    return r;
+}
+
+/* Of MQ_SIGNAL_TRIES calls signalled MQ_SIGNAL_AFTER ms in and a further
+   0 to MQ_SIGNAL_TRIES - 1, so at every point of the call's wait, the
+   number that did not end with EINTR. Each is named in the log. */
+#define MQ_SIGNAL_AFTER 25
+static int mq_signals_missed(int send) {
+    int missed = 0;
+    for (int i = 0; i < MQ_SIGNAL_TRIES; i++) {
+        i64 took;
+        int before = mq_handled;
+        i64 r = mq_call_signalled(send, MQ_SIGNAL_AFTER + i, 1000, &took);
+        if (r != -EINTR) {
+            missed++;
+            out("c6: mq signal missed: after ");
+            out_num(MQ_SIGNAL_AFTER + i);
+            out(" ms, result ");
+            out_num(r);
+            out(" in ");
+            out_num(took);
+            out(" ms, handlers ");
+            out_num(mq_handled - before);
+            out("\n");
+        }
+    }
+    return missed;
+}
+
+/* The wait status of a child that waits in mq_timedreceive on an empty
+   queue for 400 ms while this process stops and continues it, again and
+   again: 0 when the call ran on to its deadline (ETIMEDOUT), as a stop
+   does not end it on Linux, else 1. */
+#define MQ_STOPS 30
+static int mq_receive_stopped(void) {
+    struct {
+        i64 flags, maxmsg, msgsize, curmsgs;
+    } attr = {0, 1, 16, 0};
+    sys1(SYS_mq_unlink, MQ_NAME);
+    i64 q = sys4(SYS_mq_open, MQ_NAME, 0102, 0600, &attr);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        char msg[16];
+        struct timespec64 ts;
+        sys2(SYS_clock_gettime, 0, &ts);
+        ts.nsec += 400000000;
+        if (ts.nsec >= 1000000000) {
+            ts.sec++;
+            ts.nsec -= 1000000000;
+        }
+        i64 r = sys5(SYS_mq_timedreceive, q, msg, sizeof(msg), 0, &ts);
+        sys1(SYS_exit, r == -ETIMEDOUT ? 0 : 1);
+    }
+    sleep_ms(20);
+    for (int i = 0; i < MQ_STOPS; i++) {
+        sys2(SYS_kill, child, SIGSTOP);
+        sleep_ms(2);
+        sys2(SYS_kill, child, SIGCONT);
+        sleep_ms(1 + i % 7);
+    }
+    int status = status_of(child);
+    sys1(SYS_close, q);
+    sys1(SYS_mq_unlink, MQ_NAME);
+    return status;
+}
+
+static void test_mq_signalled(void) {
+    set_handler(SIGUSR1, (u64)on_mq_signal, 0);
+    int missed = mq_signals_missed(0);
+    check("a caught signal ends a waiting mq_timedreceive with EINTR", missed == 0, missed);
+    missed = mq_signals_missed(1);
+    check("a caught signal ends a waiting mq_timedsend with EINTR", missed == 0, missed);
+    set_handler(SIGUSR1, (u64)on_mq_signal, SA_RESTART);
+    mq_handled = 0;
+    i64 took;
+    i64 r = mq_call_signalled(0, 20, 300, &took);
+    check("after an SA_RESTART handler mq_timedreceive waits on to its deadline",
+          r == -ETIMEDOUT && mq_handled == 1 && took >= 250, r * 100000 + took);
+    set_default(SIGUSR1);
+    int status = mq_receive_stopped();
+    check("a stop and continue leave a waiting mq_timedreceive to its deadline", status == 0,
+          status);
+}
+
 int main(void) {
+    test_mq_signalled();
     test_eventfd();
     test_timerfd();
     test_epoll();
