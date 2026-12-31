@@ -42,7 +42,7 @@ sd = _load()
 
 def _slot(pid: int, state: int, gen: int, block: int, home: int, on: int, name: bytes) -> bytes:
     lay = sd.PROC_LAYOUT
-    p = bytearray(lay["stride"])
+    p = bytearray(lay["size"])
     p[lay["pid"]:lay["pid"] + 8] = pid.to_bytes(8, "little")
     p[lay["word"]:lay["word"] + 8] = ((gen << 32) | state).to_bytes(8, "little")
     p[lay["block"]] = block
@@ -56,14 +56,14 @@ def _slot(pid: int, state: int, gen: int, block: int, home: int, on: int, name: 
 def _symbols_are_found_under_their_mangled_names():
     """Symbols are found under their mangled names."""
     nm = (
-        "ffffffff8066b710 0000000000015800 B procs__52b33cea\n"
+        "ffffffff8066b710 0000000000015800 B proc_objects__52b33cea\n"
         "ffffffff80542418 0000000000000200 B irq_cpu_counts__a5d006f2\n"
-        "ffffffff80100000 0000000000000010 T procs_helper__11111111\n"
+        "ffffffff80100000 0000000000000010 T proc_objects_helper__11111111\n"
         "                 U undefined_thing\n"
     )
     syms = sd.parse_symbols(nm)
     assert syms == {
-        "procs": sd.Symbol(0xFFFFFFFF8066B710, 0x15800),
+        "proc_objects": sd.Symbol(0xFFFFFFFF8066B710, 0x15800),
         "irq_cpu_counts": sd.Symbol(0xFFFFFFFF80542418, 0x200),
     }
 
@@ -82,22 +82,42 @@ def _hmp_x_output_becomes_little_endian_bytes():
     assert sd.ints(buf[16:], 4, 1, signed=True) == [-1]
 
 
+def _slot_memory(objects: list[bytes], used: list[int]):
+    """A guest whose slots hold `objects`, b"" for one with none: the monitor
+    and the symbols read_slots needs."""
+    base = 0x100000
+    words, memory = b"", {}
+    for i, p in enumerate(objects):
+        addr = base + i * 0x1000 if p else 0
+        words += addr.to_bytes(8, "little")
+        if p:
+            memory[addr] = p
+    memory[0x1000] = words
+    memory[0x2000] = b"".join(u.to_bytes(4, "little") for u in used)
+    return _FakeHmp(memory), {
+        "proc_objects": sd.Symbol(0x1000, len(words)),
+        "proc_slot_used": sd.Symbol(0x2000, 4 * len(used)),
+    }
+
+
 def _live_slots_decode_and_free_ones_are_skipped():
     """Live slots decode and free ones are skipped."""
-    buf = (
-        _slot(1, 2, 5, 3, 0, 0, b"init")
-        + _slot(0, 0, 9, 0, 0, 0, b"")
-        + _slot(7, 1, 1, 0, 3, 0, b"netd")
-    )
-    slots = sd.decode_procs(buf, [1, 0, 0])
+    objects = [
+        _slot(1, 2, 5, 3, 0, 0, b"init"),
+        _slot(0, 0, 9, 0, 0, 0, b""),
+        b"",
+        _slot(7, 1, 1, 0, 3, 0, b"netd"),
+    ]
+    mon, syms = _slot_memory(objects, used=[1, 0, 0, 0])
+    slots = sd.read_slots(mon, syms)
     assert slots == [
         sd.Slot(index=0, pid=1, state=2, generation=5, block=3, home=0, on=0, name="init", used=1),
-        sd.Slot(index=2, pid=7, state=1, generation=1, block=0, home=3, on=0, name="netd", used=0),
+        sd.Slot(index=3, pid=7, state=1, generation=1, block=0, home=3, on=0, name="netd", used=0),
     ]
     lines = sd.format_slots(slots)
     assert "pid    1 blocked  block irq" in lines[0]
     assert "pid    7 running  block -     home  3 on  0 used 0 gen 1 netd" in lines[1]
-    assert sd.format_slots(sd.decode_procs(buf))[1].endswith("on  0 gen 1 netd")
+    assert sd.format_slots([sd.decode_proc(3, objects[3])])[0].endswith("on  0 gen 1 netd")
     assert sd.BLOCKS[10] == "page"
 
 
@@ -165,10 +185,10 @@ def _proc_layout_is_the_one_the_ritz_layout_test_checks():
         m.group(2): int(m.group(1))
         for m in re.finditer(r'== (\d+), "([a-z_]+)"', text)
     }
-    stride = int(re.search(r'== (\d+), "the stride between slots"', text).group(1))
-    expected = {k: v for k, v in sd.PROC_LAYOUT.items() if k != "stride"}
+    size = int(re.search(r'== (\d+), "the bytes of one process"', text).group(1))
+    expected = {k: v for k, v in sd.PROC_LAYOUT.items() if k != "size"}
     assert {k: pinned[k] for k in expected} == expected
-    assert stride == sd.PROC_LAYOUT["stride"]
+    assert size == sd.PROC_LAYOUT["size"]
 
 
 def _the_tier1_watcher_dumps_kernel_state_on_a_stall():
@@ -209,11 +229,14 @@ def _kernel_state_reads_guest_memory_through_any_runner():
     """Kernel state reads guest memory through any runner: prism_session.py
     runs the dump over QMP, not the tool's own monitor socket."""
     nm = "".join(
-        f"{0x1000 * (i + 1):016x} {sd.PROC_LAYOUT['stride']:016x} B {name}__0badc0de\n"
+        f"{0x1000 * (i + 1):016x} {0x800:016x} B {name}__0badc0de\n"
         for i, name in enumerate(sd.SYMBOLS)
     )
-    procs = sd.SYMBOLS.index("procs")
-    mon = _FakeHmp({0x1000 * (procs + 1): _slot(9, 2, 1, 4, 2, 2, b"dash")})
+    objects = sd.SYMBOLS.index("proc_objects")
+    mon = _FakeHmp({
+        0x1000 * (objects + 1): (0x900000).to_bytes(8, "little"),
+        0x900000: _slot(9, 2, 1, 4, 2, 2, b"dash"),
+    })
     nm_text = sd.nm_text
     try:
         sd.nm_text = lambda elf: nm
@@ -228,10 +251,10 @@ def _kernel_state_reads_guest_memory_through_any_runner():
     assert "scheduling (H3), 0s later:" in lines
     assert sum("pid    9 blocked  block wait" in line and "dash" in line for line in lines) == 2
     assert "stacks, kernel mode:" in lines
-    assert sum(line.strip().startswith("proc_next_pid ") for line in lines) == 2
+    assert sum(line.strip().startswith("proc_pids next_batch ") for line in lines) == 2
     assert {"mbox_head", "mbox_tail"} <= set(sd.SYMBOLS)
     assert sum("mbox queued 0" in line for line in lines) == 4
-    assert missing[0].startswith("stall dump: no symbol for procs")
+    assert missing[0].startswith("stall dump: no symbol for proc_objects")
 
 
 def _regs(rip: int, rbp: int, cs: int) -> str:
