@@ -1,0 +1,202 @@
+# mcast: the IPv4 multicast groups a guest socket has joined, kept per
+# socket as Linux keeps them (net/ipv4/igmp.c). IP_ADD_MEMBERSHIP and
+# IP_DROP_MEMBERSHIP take an ip_mreq or ip_mreqn, MCAST_JOIN_GROUP and
+# MCAST_LEAVE_GROUP a group_req; each join and leave is refused as
+# ip_mc_join_group and ip_mc_leave_group refuse it. An accepted socket
+# starts with no group. Membership is the socket's own record: it changes
+# what the guest's datagrams reach in no way.
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.layout { EINVAL, ENODEV }
+import lib.netcall { AF_INET, EADDRINUSE, EADDRNOTAVAIL, Inet4 }
+import lib.sockopt { SOL_IP }
+
+pub const IP_ADD_MEMBERSHIP: u64 = 35
+pub const IP_DROP_MEMBERSHIP: u64 = 36
+pub const MCAST_JOIN_GROUP: u64 = 42
+pub const MCAST_LEAVE_GROUP: u64 = 45
+
+# struct group_req: gr_interface, padding, then a sockaddr_storage.
+pub const GROUP_REQ_BYTES: i64 = 136
+const GR_FAMILY_AT: i64 = 8
+const GR_ADDR_AT: i64 = 12
+# struct ip_mreq: the group and an interface address; ip_mreqn adds an index.
+const IP_MREQ_BYTES: i64 = 8
+const IP_MREQN_BYTES: i64 = 12
+const MREQ_ADDRESS_AT: i64 = 4
+const MREQN_INDEX_AT: i64 = 8
+
+# The most groups one socket holds (Linux's igmp_max_memberships).
+pub const MAX_MEMBERSHIPS: i64 = 20
+
+# 224.0.0.0/4: the first octet of a multicast group, from and to.
+const MULTICAST_FIRST: u8 = 224
+const MULTICAST_LAST: u8 = 239
+
+const ENOBUFS: i64 = -105
+const EPROTO: i64 = -71
+
+# Why a join or a leave is refused.
+pub enum McastError
+    Invalid                 # short, not AF_INET, or no group (EINVAL)
+    NoDevice                # no such interface, or none to route by (ENODEV)
+    InUse                   # the group is held on that interface already (EADDRINUSE)
+    Full                    # MAX_MEMBERSHIPS are held (ENOBUFS)
+    NotMember               # no such group is held (EADDRNOTAVAIL)
+    Stream                  # IP_ADD_MEMBERSHIP or IP_DROP_MEMBERSHIP on TCP (EPROTO)
+
+impl McastError
+    # The negative Linux errno the guest sees.
+    pub fn errno(self: McastError) -> i64
+        match self
+            Invalid => EINVAL
+            NoDevice => ENODEV
+            InUse => EADDRINUSE
+            Full => ENOBUFS
+            NotMember => EADDRNOTAVAIL
+            Stream => EPROTO
+
+pub enum GroupCall
+    Join
+    Leave
+
+# The struct a membership option takes.
+pub enum GroupForm
+    Mreq                    # ip_mreq or ip_mreqn, by its length
+    GroupReq
+
+# One of the four membership options.
+pub struct GroupOption
+    call: GroupCall
+    form: GroupForm
+
+# The membership option `name` at `level` is, or None for any other option.
+pub fn group_option(level: u64, name: u64) -> Option<GroupOption>
+    if level != SOL_IP
+        return None
+    match name
+        IP_ADD_MEMBERSHIP => Some(GroupOption { call: GroupCall.Join, form: GroupForm.Mreq })
+        IP_DROP_MEMBERSHIP => Some(GroupOption { call: GroupCall.Leave, form: GroupForm.Mreq })
+        MCAST_JOIN_GROUP => Some(GroupOption { call: GroupCall.Join, form: GroupForm.GroupReq })
+        MCAST_LEAVE_GROUP => Some(GroupOption { call: GroupCall.Leave, form: GroupForm.GroupReq })
+        _ => None
+
+# A join or a leave as ip_mc_join_group takes it: the group, the interface
+# by address, and by index; 0.0.0.0 and 0 name none.
+pub struct GroupAsk
+    group: [4]u8
+    address: [4]u8
+    index: u32
+
+impl GroupOption
+    # The most bytes of the caller's value this option reads.
+    pub fn read_bytes(self: @GroupOption) -> i64
+        match self.form
+            Mreq => IP_MREQN_BYTES
+            GroupReq => GROUP_REQ_BYTES
+
+    # The fewest bytes this option takes: fewer are refused, as Linux
+    # refuses them, before any is read.
+    pub fn least_bytes(self: @GroupOption) -> i64
+        match self.form
+            Mreq => IP_MREQ_BYTES
+            GroupReq => GROUP_REQ_BYTES
+
+    # The request in `raw`, the caller's value cut to read_bytes(): an
+    # ip_mreqn when it is that long, else an ip_mreq. Err(Invalid) for
+    # fewer bytes than its struct, or a group_req of another family.
+    pub fn parse(self: @GroupOption, raw: [u8]) -> Result<GroupAsk, McastError>
+        match self.form
+            Mreq => parse_mreq(raw)
+            GroupReq => parse_group_req(raw)
+
+fn parse_mreq(raw: [u8]) -> Result<GroupAsk, McastError>
+    if raw.len < IP_MREQ_BYTES
+        return Err(McastError.Invalid)
+    let named: bool = raw.len >= IP_MREQN_BYTES
+    let index: u32 = if named then endian_read_u32_le(raw, MREQN_INDEX_AT) else 0
+    let address: [4]u8 = octets_at(raw, MREQ_ADDRESS_AT)
+    Ok(GroupAsk { group: octets_at(raw, 0), address: address, index: index })
+
+fn parse_group_req(raw: [u8]) -> Result<GroupAsk, McastError>
+    if raw.len < GROUP_REQ_BYTES
+        return Err(McastError.Invalid)
+    if (endian_read_u16_le(raw, GR_FAMILY_AT) as u64) != AF_INET
+        return Err(McastError.Invalid)
+    let index: u32 = endian_read_u32_le(raw, 0)
+    Ok(GroupAsk { group: octets_at(raw, GR_ADDR_AT), address: [0, 0, 0, 0], index: index })
+
+# The four bytes of `raw` from `at`, which the caller has checked are there.
+fn octets_at(raw: [u8], at: i64) -> [4]u8
+    [raw[at], raw[at + 1], raw[at + 2], raw[at + 3]]
+
+# True for 0.0.0.0, which names no interface.
+fn is_unset(ip: [4]u8) -> bool
+    Inet4 { ip: ip, port: 0 }.is_any_host()
+
+fn same_ip(a: [4]u8, b: [4]u8) -> bool
+    a[0] == b[0] and a[1] == b[1] and a[2] == b[2] and a[3] == b[3]
+
+# A group a socket holds, on the interface its join found, with the
+# interface address the join named.
+struct Membership
+    group: [4]u8
+    index: u32
+    address: [4]u8
+
+# The groups one socket holds.
+pub struct McastGroups
+    held: [MAX_MEMBERSHIPS]Membership
+    count: i64
+
+impl McastGroups
+    # A new socket's: no group.
+    pub fn none() -> McastGroups
+        var groups: McastGroups = McastGroups {}
+        groups.count = 0
+        groups
+
+    # How many groups are held.
+    pub fn count(self: @McastGroups) -> i64
+        self.count
+
+    # Join `ask`'s group on interface `found`, the index the caller looked
+    # up for it (rtnl's multicast_interface), None when there is none.
+    pub fn join(self: @&McastGroups, ask: GroupAsk, found: Option<u32>) -> Result<(), McastError>
+        if not (MULTICAST_FIRST <= ask.group[0] <= MULTICAST_LAST)
+            return Err(McastError.Invalid)
+        let index: u32 = match found
+            Some(i) => i
+            None => return Err(McastError.NoDevice)
+        for i in 0..self.count
+            if same_ip(self.held[i].group, ask.group) and self.held[i].index == index
+                return Err(McastError.InUse)
+        if self.count >= MAX_MEMBERSHIPS
+            return Err(McastError.Full)
+        self.held[self.count] = Membership { group: ask.group, index: index, address: ask.address }
+        self.count += 1
+        Ok(())
+
+    # Leave `ask`'s group, matched on interface `found` when the caller
+    # found one, else on the index or address the request names, as
+    # ip_mc_leave_group matches. Err(NoDevice) for a request that names no
+    # interface and has none to route by.
+    pub fn leave(self: @&McastGroups, ask: GroupAsk, found: Option<u32>) -> Result<(), McastError>
+        let index: u32 = match found
+            Some(i) => i
+            None =>
+                if ask.index == 0 and is_unset(ask.address)
+                    return Err(McastError.NoDevice)
+                ask.index
+        for i in 0..self.count
+            let held: Membership = self.held[i]
+            if not same_ip(held.group, ask.group)
+                continue
+            let by_address: bool = same_ip(held.address, ask.address)
+            if (index != 0 and held.index == index) or (index == 0 and by_address)
+                self.count -= 1
+                self.held[i] = self.held[self.count]
+                return Ok(())
+        Err(McastError.NotMember)

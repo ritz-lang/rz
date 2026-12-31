@@ -4764,6 +4764,291 @@ static void test_dial_any_host(void) {
     sys1(SYS_close, rx);
 }
 
+#define SOL_IP_ 0
+#define IP_ADD_MEMBERSHIP_ 35
+#define IP_DROP_MEMBERSHIP_ 36
+#define MCAST_JOIN_GROUP_ 42
+#define MCAST_LEAVE_GROUP_ 45
+#define GROUP_REQ_BYTES 136
+#define LO_INDEX 1
+#define EADDRNOTAVAIL 99
+#define ENOBUFS 105
+#define EPROTO 71
+
+/* A struct group_req for IPv4 group a.b.c.d on interface `index`: the
+   index, padding, then a sockaddr_storage holding a sockaddr_in. */
+static void group_req(unsigned char *gr, u32 index, int a, int b, int c, int d) {
+    for (int i = 0; i < GROUP_REQ_BYTES; i++)
+        gr[i] = 0;
+    gr[0] = index & 0xFF;
+    gr[8] = 2;
+    gr[12] = a;
+    gr[13] = b;
+    gr[14] = c;
+    gr[15] = d;
+}
+
+/* setsockopt's answer for group request `gr` of `len` bytes. */
+static i64 group_call(i64 fd, int name, unsigned char *gr, i64 len) {
+    return sys5(SYS_setsockopt, fd, SOL_IP_, name, (i64)gr, len);
+}
+
+/* Multicast groups belong to the socket that joined them, as on Linux:
+   MCAST_JOIN_GROUP and MCAST_LEAVE_GROUP refuse what ip_mc_join_group and
+   ip_mc_leave_group refuse, and an accepted socket has joined nothing (LTP's
+   accept02, the CVE-2017-8890 regression). */
+static void test_multicast_groups(void) {
+    unsigned char gr[GROUP_REQ_BYTES];
+    i64 srv = sys3(SYS_socket, 2, 1, 0);
+    group_req(gr, LO_INDEX, 239, 1, 2, 3);
+    i64 r = group_call(srv, MCAST_JOIN_GROUP_, gr, GROUP_REQ_BYTES);
+    check("a stream joins a group on lo", r == 0, r);
+    r = group_call(srv, MCAST_JOIN_GROUP_, gr, GROUP_REQ_BYTES);
+    check("joining a group twice", r == -EADDRINUSE, r);
+    r = group_call(srv, MCAST_JOIN_GROUP_, gr, GROUP_REQ_BYTES - 1);
+    check("a short group_req", r == -EINVAL, r);
+    gr[8] = 10;
+    r = group_call(srv, MCAST_JOIN_GROUP_, gr, GROUP_REQ_BYTES);
+    check("an IPv6 group on SOL_IP", r == -EINVAL, r);
+    group_req(gr, LO_INDEX, 10, 1, 2, 3);
+    r = group_call(srv, MCAST_JOIN_GROUP_, gr, GROUP_REQ_BYTES);
+    check("joining an address that is no group", r == -EINVAL, r);
+    group_req(gr, 99, 239, 1, 2, 4);
+    r = group_call(srv, MCAST_JOIN_GROUP_, gr, GROUP_REQ_BYTES);
+    check("joining on an interface there is not", r == -ENODEV, r);
+    r = group_call(srv, MCAST_LEAVE_GROUP_, gr, GROUP_REQ_BYTES);
+    check("leaving on an interface there is not", r == -EADDRNOTAVAIL, r);
+
+    unsigned char at[16] = {2, 0, 0, 0, 127, 0, 0, 1};
+    int len = 16;
+    sys3(SYS_bind, srv, at, 16);
+    sys2(SYS_listen, srv, 1);
+    sys3(SYS_getsockname, srv, at, &len);
+    i64 cli = sys3(SYS_socket, 2, 1 | SOCK_NB, 0);
+    sys3(SYS_connect, cli, at, 16);
+    i64 pr = ready_within(srv, POLL_IN, 2000);
+    i64 acc = pr == 1 ? sys3(SYS_accept, srv, 0, 0) : -1;
+    group_req(gr, LO_INDEX, 239, 1, 2, 3);
+    r = acc >= 0 ? group_call(acc, MCAST_LEAVE_GROUP_, gr, GROUP_REQ_BYTES) : acc;
+    check("an accepted socket has joined no group", r == -EADDRNOTAVAIL, r);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, cli);
+    r = group_call(srv, MCAST_LEAVE_GROUP_, gr, GROUP_REQ_BYTES);
+    check("the listener leaves its group", r == 0, r);
+    r = group_call(srv, MCAST_LEAVE_GROUP_, gr, GROUP_REQ_BYTES);
+    check("leaving a group it left", r == -EADDRNOTAVAIL, r);
+    sys1(SYS_close, srv);
+
+    i64 udp = sys3(SYS_socket, 2, 2, 0);
+    i64 joined = 0;
+    for (int i = 0; i < 20; i++) {
+        group_req(gr, LO_INDEX, 239, 2, 0, i);
+        if (group_call(udp, MCAST_JOIN_GROUP_, gr, GROUP_REQ_BYTES) == 0)
+            joined++;
+    }
+    group_req(gr, LO_INDEX, 239, 2, 0, 20);
+    r = group_call(udp, MCAST_JOIN_GROUP_, gr, GROUP_REQ_BYTES);
+    check("twenty groups, then no more", joined == 20 && r == -ENOBUFS, joined == 20 ? r : joined);
+    sys1(SYS_close, udp);
+
+    /* ip_mreqn: the group, an interface address, an interface index; and
+       ip_mreq, the first two alone. */
+    udp = sys3(SYS_socket, 2, 2, 0);
+    unsigned char mreqn[12] = {239, 3, 0, 1, 0, 0, 0, 0, LO_INDEX, 0, 0, 0};
+    r = sys5(SYS_setsockopt, udp, SOL_IP_, IP_ADD_MEMBERSHIP_, (i64)mreqn, 12);
+    check("IP_ADD_MEMBERSHIP by index", r == 0, r);
+    unsigned char mreq[8] = {239, 3, 0, 1, 127, 0, 0, 1};
+    r = sys5(SYS_setsockopt, udp, SOL_IP_, IP_DROP_MEMBERSHIP_, (i64)mreq, 8);
+    check("IP_DROP_MEMBERSHIP by lo's address", r == 0, r);
+    r = sys5(SYS_setsockopt, udp, SOL_IP_, IP_DROP_MEMBERSHIP_, (i64)mreq, 7);
+    check("a short ip_mreq", r == -EINVAL, r);
+    sys1(SYS_close, udp);
+    i64 tcp = sys3(SYS_socket, 2, 1, 0);
+    r = sys5(SYS_setsockopt, tcp, SOL_IP_, IP_ADD_MEMBERSHIP_, (i64)mreqn, 12);
+    check("IP_ADD_MEMBERSHIP on a stream", r == -EPROTO, r);
+    sys1(SYS_close, tcp);
+}
+
+#define IP_FREEBIND_ 15
+
+/* bind takes only an address the guest has, as on Linux: every address,
+   loopback, a multicast group, broadcast, or any with IP_FREEBIND (LTP's
+   bind01). The address is checked before an earlier bind is. */
+static void test_bind_local_only(void) {
+    unsigned char far[16] = {2, 0, 0, 0, 10, 255, 254, 253};
+    i64 udp = sys3(SYS_socket, 2, 2, 0);
+    i64 r = sys3(SYS_bind, udp, far, 16);
+    check("a datagram binds no address the guest has not", r == -EADDRNOTAVAIL, r);
+    i64 tcp = sys3(SYS_socket, 2, 1, 0);
+    r = sys3(SYS_bind, tcp, far, 16);
+    check("nor does a stream", r == -EADDRNOTAVAIL, r);
+    unsigned char lo[16] = {2, 0, 0, 0, 127, 0, 0, 1};
+    sys3(SYS_bind, tcp, lo, 16);
+    r = sys3(SYS_bind, tcp, far, 16);
+    check("a bound stream: the address first", r == -EADDRNOTAVAIL, r);
+    sys1(SYS_close, tcp);
+    unsigned char group[16] = {2, 0, 0, 0, 239, 1, 2, 3};
+    r = sys3(SYS_bind, udp, group, 16);
+    check("a datagram binds a multicast group", r == 0, r);
+    sys1(SYS_close, udp);
+    udp = sys3(SYS_socket, 2, 2, 0);
+    unsigned char all[16] = {2, 0, 0, 0, 255, 255, 255, 255};
+    r = sys3(SYS_bind, udp, all, 16);
+    check("a datagram binds the broadcast address", r == 0, r);
+    sys1(SYS_close, udp);
+    tcp = sys3(SYS_socket, 2, 1, 0);
+    int on = 1;
+    i64 fr = sys5(SYS_setsockopt, tcp, SOL_IP_, IP_FREEBIND_, (i64)&on, 4);
+    r = sys3(SYS_bind, tcp, far, 16);
+    check("IP_FREEBIND binds any address", fr == 0 && r == 0, fr ? fr : r);
+    sys1(SYS_close, tcp);
+}
+
+#define SO_PEERCRED_ 17
+#define ENOPROTOOPT_ 92
+#define SYS_getgid_ 104
+#define CRED_SOCK "/tmp/c6cred"
+#define NO_ID 0xFFFFFFFFu
+
+/* The struct ucred of SO_PEERCRED on `fd`, or the errno in pid. */
+struct ucred_ {
+    int pid;
+    u32 uid;
+    u32 gid;
+};
+
+static struct ucred_ peer_cred(i64 fd) {
+    struct ucred_ c = {0, 0, 0};
+    int len = sizeof c;
+    i64 r = sys5(SYS_getsockopt, fd, 1, SO_PEERCRED_, (i64)&c, (i64)&len);
+    if (r < 0 || len != sizeof c)
+        c.pid = r < 0 ? (int)r : -len;
+    return c;
+}
+
+/* SO_PEERCRED names the process at the other end as Linux records it: a
+   client's, at connect, for the accepted socket; the listener's, at listen,
+   for the client; the caller's for both ends of a socketpair. A socket with
+   no such peer reads pid 0 and ids of -1 (LTP's getsockopt02). */
+static void test_peer_creds(void) {
+    i64 me = sys0(SYS_getpid);
+    u32 uid = (u32)sys0(SYS_getuid);
+    u32 gid = (u32)sys0(SYS_getgid_);
+    unsigned char sun[110] = {1, 0};
+    const char *path = CRED_SOCK;
+    for (int i = 0; path[i]; i++)
+        sun[2 + i] = path[i];
+    sys1(SYS_unlink, CRED_SOCK);
+    i64 srv = sys3(SYS_socket, 1, 1, 0);
+    struct ucred_ c = peer_cred(srv);
+    check("an unconnected unix socket has no peer", c.pid == 0 && c.uid == NO_ID && c.gid == NO_ID, c.pid);
+    int one = 1;
+    i64 set = sys5(SYS_setsockopt, srv, 1, SO_PEERCRED_, (i64)&one, 4);
+    check("SO_PEERCRED is read-only", set == -ENOPROTOOPT_, set);
+    sys3(SYS_bind, srv, sun, sizeof sun);
+    sys2(SYS_listen, srv, 1);
+    c = peer_cred(srv);
+    check("a unix listener names itself", c.pid == me && c.uid == uid && c.gid == gid, c.pid);
+    int gate[2];
+    sys1(SYS_pipe, gate);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_close, gate[1]);
+        i64 fd = sys3(SYS_socket, 1, 1, 0);
+        i64 r = sys3(SYS_connect, fd, sun, sizeof sun);
+        struct ucred_ theirs = peer_cred(fd);
+        char wait;
+        sys3(SYS_read, gate[0], &wait, 1);
+        int ok = r == 0 && theirs.pid == me && theirs.uid == uid && theirs.gid == gid;
+        sys1(SYS_exit, ok ? 0 : 1);
+    }
+    sys1(SYS_close, gate[0]);
+    i64 acc = sys3(SYS_accept, srv, 0, 0);
+    c = peer_cred(acc);
+    check("an accepted socket's peer is the client", acc >= 0 && c.pid == child && c.uid == uid && c.gid == gid,
+          acc < 0 ? acc : c.pid);
+    sys1(SYS_close, gate[1]);
+    int st = exit_of(child);
+    check("the client's peer is the listener", st == 0, st);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, srv);
+    sys1(SYS_unlink, CRED_SOCK);
+
+    int pair[2];
+    i64 r = sys4(SYS_socketpair, 1, 1, 0, pair);
+    c = peer_cred(pair[1]);
+    check("a socketpair's peer is its maker", r == 0 && c.pid == me && c.uid == uid && c.gid == gid, r ? r : c.pid);
+    sys1(SYS_close, pair[0]);
+    sys1(SYS_close, pair[1]);
+    i64 tcp = sys3(SYS_socket, 2, 1, 0);
+    c = peer_cred(tcp);
+    check("a stream of IP has no peer to name", c.pid == 0 && c.uid == NO_ID, c.pid);
+    sys1(SYS_close, tcp);
+}
+
+#define MSG_MORE_ 0x8000
+#define MSG_DONTWAIT_ 0x40
+
+/* What a nonblocking read of `fd` gives now. */
+static i64 read_now(i64 fd, char *buf, i64 room) {
+    return sys6(SYS_recvfrom, fd, (i64)buf, room, MSG_DONTWAIT_, 0, 0);
+}
+
+/* MSG_MORE holds what it sends until a send without it, as on Linux: a
+   stream's bytes, and a datagram's, which the next send ends (LTP's
+   send02). A stream's held bytes go at its shutdown. */
+static void test_msg_more(void) {
+    char buf[64];
+    unsigned char at[16] = {2, 0, 0, 0, 127, 0, 0, 1};
+    int len = 16;
+    i64 srv = sys3(SYS_socket, 2, 1, 0);
+    sys3(SYS_bind, srv, at, 16);
+    sys2(SYS_listen, srv, 1);
+    sys3(SYS_getsockname, srv, at, &len);
+    i64 cli = sys3(SYS_socket, 2, 1, 0);
+    i64 r = sys3(SYS_connect, cli, at, 16);
+    i64 acc = sys3(SYS_accept, srv, 0, 0);
+    check("a loopback stream for MSG_MORE", r == 0 && acc >= 0, r ? r : acc);
+    sys6(SYS_sendto, cli, (i64)"0123456789abcdef", 16, MSG_MORE_, 0, 0);
+    r = read_now(acc, buf, sizeof buf);
+    check("a stream holds a MSG_MORE send", r == -EAGAIN, r);
+    sys6(SYS_sendto, cli, (i64)"!", 1, 0, 0, 0);
+    i64 pr = ready_within(acc, POLL_IN, 2000);
+    r = pr == 1 ? read_now(acc, buf, sizeof buf) : pr;
+    check("and the next send takes it", r == 17 && buf[0] == '0' && buf[16] == '!', r);
+    sys6(SYS_sendto, cli, (i64)"tail", 4, MSG_MORE_, 0, 0);
+    sys2(SYS_shutdown, cli, 1);
+    pr = ready_within(acc, POLL_IN, 2000);
+    r = pr == 1 ? read_now(acc, buf, sizeof buf) : pr;
+    i64 end = read_now(acc, buf + 8, 8);
+    check("shutdown sends the held bytes", r == 4 && buf[0] == 't' && end == 0, r == 4 ? end : r);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, cli);
+    sys1(SYS_close, srv);
+
+    unsigned char lo[16] = {2, 0, 0, 0, 127, 0, 0, 1};
+    len = 16;
+    i64 rx = sys3(SYS_socket, 2, 2, 0);
+    sys3(SYS_bind, rx, lo, 16);
+    sys3(SYS_getsockname, rx, lo, &len);
+    i64 tx = sys3(SYS_socket, 2, 2, 0);
+    sys3(SYS_connect, tx, lo, 16);
+    sys6(SYS_sendto, tx, (i64)"0123456789abcdef", 16, MSG_MORE_, 0, 0);
+    r = read_now(rx, buf, sizeof buf);
+    check("a datagram holds a MSG_MORE send", r == -EAGAIN, r);
+    sys6(SYS_sendto, tx, (i64)"!", 1, 0, 0, 0);
+    pr = ready_within(rx, POLL_IN, 2000);
+    r = pr == 1 ? read_now(rx, buf, sizeof buf) : pr;
+    check("and the next send ends one datagram", r == 17 && buf[16] == '!', r);
+    sys6(SYS_sendto, tx, (i64)"ab", 2, MSG_MORE_, (i64)lo, 16);
+    sys6(SYS_sendto, tx, (i64)"c", 1, 0, (i64)lo, 16);
+    pr = ready_within(rx, POLL_IN, 2000);
+    r = pr == 1 ? read_now(rx, buf, sizeof buf) : pr;
+    check("sendto with MSG_MORE", r == 3 && buf[2] == 'c', r);
+    sys1(SYS_close, tx);
+    sys1(SYS_close, rx);
+}
+
 static void test_fifo_file(void) {
     sys1(SYS_unlink, FIFO);
     i64 r = sys3(SYS_mknod, FIFO, S_FIFO | 0622, 0);
@@ -7607,6 +7892,10 @@ int main(void) {
     test_unix_datagrams();
     test_unix_seqpacket();
     test_dial_any_host();
+    test_multicast_groups();
+    test_bind_local_only();
+    test_peer_creds();
+    test_msg_more();
     test_sockets_sent_to_themselves();
     test_wait_and_priority();
     test_read_ahead_coherence();

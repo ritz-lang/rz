@@ -266,7 +266,8 @@ import lib.sockfile {
 }
 import lib.unixaddr { SockaddrUn, UnixAddr }
 import lib.netcall {
-    AF_INET6, AF_UNIX, EADDRINUSE, ECONNREFUSED, ETIMEDOUT, IFREQ_BYTES, Inet4, NetVerb, Release,
+    AF_INET6, AF_UNIX, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, ETIMEDOUT, IFREQ_BYTES, Inet4,
+    NetVerb, Release,
     SockError, SockFamily, SockKind, SockTable, StageHead,
     inet4_parse, ENOPROTOOPT, EPROTONOSUPPORT, ESOCKTNOSUPPORT, stage_load, stage_store,
     EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, EPROTOTYPE, ENOTSOCK, EOPNOTSUPP, LINUX_ACCEPT,
@@ -282,15 +283,21 @@ import lib.netcall {
 import lib.batch { Batch, batch_result, MMSG_LEN, MSG_WAITFORONE }
 import lib.msghdr { MsgHdr, parse_msghdr, MSGHDR_BYTES }
 import lib.socktype { base_type, is_seqpacket, open_kind, pair_kind, SOCK_SEQPACKET }
+import lib.cork { Cork, CORK_BYTES }
+import lib.mcast {
+    GroupAsk, GroupCall, GroupForm, GroupOption, McastError, McastGroups, group_option,
+    GROUP_REQ_BYTES,
+}
 import lib.sockopt {
     InetProto, IpVersion, OptCall, OptSocket, OptValue, SockOpts, check_option_name, IPPROTO_IPV6,
-    IPV6_V6ONLY, SOL_SOCKET, SO_TYPE,
+    IPV6_V6ONLY, SOL_SOCKET, SO_PEERCRED, SO_TYPE,
 }
+import lib.peercred { PeerCred, UCRED_BYTES }
 import lib.inet6 { SockAddr6, V6Only, inet6_write, SOCKADDR_IN6_BYTES, SOCKADDR_IN6_MIN }
-import lib.nic { Nic }
+import lib.nic { Nic, binds_here }
 import lib.rtnl {
     AF_NETLINK, NETLINK_ROUTE, SOCKADDR_NL_BYTES, IfReq, IfreqError, RtnlReply, RtnlRequest,
-    interface_count, parse_rtnl_request, parse_sockaddr_nl, write_ifreq,
+    interface_count, multicast_interface, parse_rtnl_request, parse_sockaddr_nl, write_ifreq,
     write_sockaddr_nl,
 }
 import lib.proc {
@@ -1409,9 +1416,16 @@ fn linux_tee(input: u64, output: u64, count: u64, flags: u64) -> i64
     write_pipe_bytes(to, buf.to(n), flags)
 
 fn write_pipe_bytes(to: i64, bytes: Span<u8>, flags: u64) -> i64
+    write_pipe_as(to, bytes, flags, Push.Now)
+
+# write_pipe_bytes, held back from the reader when `push` is Held.
+fn write_pipe_as(to: i64, bytes: Span<u8>, flags: u64, push: Push) -> i64
     if not give_pages(to, bytes.len)
         return ENOMEM
-    match g_pipes[to].write_from(bytes)
+    let moved: Xfer = match push
+        Push.Now => g_pipes[to].write_from(bytes)
+        Push.Held => g_pipes[to].write_held(bytes)
+    match moved
         Moved(wrote) =>
             wake_retry()
             wrote
@@ -4123,7 +4137,7 @@ fn ring_io(sqe: [u8]) -> i64
         if op == 26 or op == 23
             # A SEND's msg_flags are in the SQE's op-flags union; a WRITE has none.
             let msg_flags: u64 = if op == 26 then i32_at(sqe, SQE_MSG_FLAGS_AT) as u64 else 0
-            return loop_send(stream, UserBuf.Flat(va, len), true, msg_flags)
+            return loop_send(stream, UserBuf.Flat(va, len), true, msg_flags, push_of(id, msg_flags))
         return loop_recv(stream, UserBuf.Flat(va, len), true)
     if op == RING_OP_ACCEPT
         return ring_accept(sqe)
@@ -6904,6 +6918,9 @@ fn linux_socketpair(domain: u64, kind: u64, protocol: u64, sv_va: u64) -> i64
     if datagram
         g_pipes[a] = PipeBuf.datagrams()
         g_pipes[b] = PipeBuf.datagrams()
+    let maker: PeerCred = own_cred()
+    g_pipes[a].maker = Some(maker)
+    g_pipes[b].maker = Some(maker)
     if (kind & SOCK_NONBLOCK) != 0
         g_pipes[a].set_nonblock(PIPE_READ, true)
         g_pipes[b].set_nonblock(PIPE_READ, true)
@@ -14023,6 +14040,7 @@ const MSG_PEEK: u64 = 0x2
 const MSG_TRUNC: u64 = 0x20
 const MSG_DONTWAIT: u64 = 0x40
 const MSG_NOSIGNAL: u64 = 0x4000
+const MSG_MORE: u64 = 0x8000
 const MSG_CTRUNC: u64 = 0x8
 const MSG_CMSG_CLOEXEC: u64 = 0x40000000
 const CMSG_HEADER: u64 = 16             # struct cmsghdr: its length, level and type
@@ -14545,7 +14563,9 @@ fn loop_connect(id: i64, addr: Inet4) -> i64
         g_pipes[b] = PipeBuf.datagrams()
     g_loopback[id].stream = Some(LoopStream { input: Some(a), output: Some(b) })
     let server: LoopStream = LoopStream { input: Some(b), output: Some(a) }
-    g_loopback[slot].backlog = Some(Backlog { listener: listener, peer: local, stream: server })
+    g_loopback[slot].backlog = Some(Backlog {
+        listener: listener, peer: local, stream: server, dialer: own_cred(),
+    })
     g_socks.set_local(id, local)
     g_socks.set_peer(id, addr)
     wake_retry()
@@ -14563,7 +14583,7 @@ fn loop_accept(id: i64, addr: u64, size: u64, flags: u64) -> i64
         NewSock.Wait => return 0
         NewSock.Failed(e) => return e
     take_backlog(slot, req.stream, into)
-    accepted(id, into, req.peer, addr, size, flags)
+    accepted(id, into, Dialer { addr: req.peer, cred: Some(req.dialer) }, addr, size, flags)
 
 # Socket `into` takes over `stream`, the connection waiting in `slot`.
 fn take_backlog(slot: i64, stream: LoopStream, into: i64)
@@ -14593,12 +14613,24 @@ fn ring_accept(sqe: [u8]) -> i64
     let into: i64 = match g_socks.open(SockKind.Stream, (flags & SOCK_NONBLOCK) != 0)
         Ok(n) => n
         Err(e) => return e.errno()
+    fresh_sock(into)
     take_backlog(slot, req.stream, into)
-    accepted(id, into, req.peer, u64_at(sqe, 16), u64_at(sqe, 8), flags)
+    let from: Dialer = Dialer { addr: req.peer, cred: Some(req.dialer) }
+    accepted(id, into, from, u64_at(sqe, 16), u64_at(sqe, 8), flags)
+
+# Whether a stream send's bytes are the reader's now or wait for more.
+enum Push
+    Now
+    Held                    # MSG_MORE: until a send without it, or the writer's close
+
+# How a send with `flags` on socket `id` pushes: an IP stream holds back
+# what MSG_MORE sends, as Linux's TCP does; a unix stream ignores it.
+fn push_of(id: i64, flags: u64) -> Push
+    if (flags & MSG_MORE) != 0 and not g_socks.is_unix(id) then Push.Held else Push.Now
 
 # A send on a loopback stream. One whose writing end is shut down is
 # EPIPE, with SIGPIPE unless `flags` has MSG_NOSIGNAL.
-fn loop_send(stream: LoopStream, src: UserBuf, nowait: bool, flags: u64) -> i64
+fn loop_send(stream: LoopStream, src: UserBuf, nowait: bool, flags: u64, push: Push) -> i64
     match packet_fits(stream, src)
         Ok(_) => pass
         Err(e) => return e
@@ -14608,7 +14640,7 @@ fn loop_send(stream: LoopStream, src: UserBuf, nowait: bool, flags: u64) -> i64
     if n <= 0
         return n
     match stream.output
-        Some(pipe) => write_pipe_bytes(pipe, buf.to(n), if nowait then SPLICE_F_NONBLOCK else 0)
+        Some(pipe) => write_pipe_as(pipe, buf.to(n), if nowait then SPLICE_F_NONBLOCK else 0, push)
         None =>
             if (flags & MSG_NOSIGNAL) == 0
                 apply_sig(g_cur, SIGPIPE_NUM)
@@ -14923,28 +14955,25 @@ fn unix_dgram_send(id: i64, src: UserBuf, to: Inet4) -> i64
         None => pass
     deliver_datagram(id, src, Some(target))
 
-# One datagram from `src` into `target`'s inbox, sent from `id`'s loopback
-# address. With no target, or no room in its inbox, it is dropped and
-# still sent.
+# One datagram from `src` into `target`'s inbox, after what MSG_MORE held,
+# sent from `id`'s loopback address: the count of `src`'s bytes. With no
+# target, or no room in its inbox, it is dropped and still sent.
 fn deliver_datagram(id: i64, src: UserBuf, target: Option<i64>) -> i64
-    let want: u64 = match user_len(src)
-        Ok(n) => n
-        Err(e) => return e
-    if want > (STAGE_DATA as u64)
-        return EMSGSIZE
+    let held: i64 = g_loopback[id].cork.held()
     let from: Inet4 = match bind_loopback(id)
         Ok(a) => a
         Err(e) => return e
+    let whole: i64 = staged_datagram(id, src)
+    if whole < 0
+        return whole
+    g_loopback[id].cork.clear()
     let buf: [u8] = stage_data(g_cur)
-    let n: i64 = gather(src, buf)
-    if n < 0
-        return n
     match target
         Some(to) =>
-            if g_loopback[to].inbox.put(from, buf[0..n])
+            if g_loopback[to].inbox.put(from, buf[0..whole])
                 wake_retry()
         None => pass
-    n
+    whole - held
 
 # Take the oldest datagram in `id`'s inbox into `dst`, its sender into the
 # sockaddr at `from_va`. MSG_PEEK leaves it; MSG_TRUNC returns its whole
@@ -15584,6 +15613,7 @@ fn guest_connect(id: i64, server: i64) -> i64
         if not g_socks.is_packet(id)
             g_socks.set_family(id, SockFamily.Unix(true))
         g_unix_ends[id].peer = g_unix_ends[server].own.addr()
+        g_unix_ends[id].peer_cred = g_unix_ends[server].peer_cred
     dialed
 
 fn send_key(id: i64, file: @SockFile) -> i64
@@ -15673,7 +15703,7 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
     match g_loopback[id].stream
         Some(stream) =>
             let nowait: bool = g_socks.nonblock_of(id) or (flags & MSG_DONTWAIT) != 0
-            return loop_send(stream, src, nowait, flags)
+            return loop_send(stream, src, nowait, flags, push_of(id, flags))
         None => pass
     if g_socks.is_unix(id) and g_socks.is_datagram(id)
         return match dest
@@ -15682,11 +15712,14 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
                 match g_socks.peer_of(id)
                     Some(to) => unix_dgram_send(id, src, to)
                     None => ENOTCONN
-    match loopback_target(id, dest)
+    if g_socks.is_datagram(id) and (flags & MSG_MORE) != 0
+        return cork_send(id, src, dest)
+    let bound: Option<Inet4> = corked_to(id, dest)
+    match loopback_target(id, bound)
         Some(to) => return dgram_send(id, src, to)
         None => pass
     let nowait: bool = g_socks.nonblock_of(id) or (flags & MSG_DONTWAIT) != 0
-    let target: SendTo = match send_step(id, dest, nowait)
+    let target: SendTo = match send_step(id, bound, nowait)
         SendStep.Done(result) => return result
         SendStep.Post(t) => t
     let kind: SockKind = target.kind
@@ -15695,7 +15728,14 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
         Ok(n) => n
         Err(e) => return e
     match kind
-        SockKind.Dgram | SockKind.Ping | SockKind.Raw =>
+        SockKind.Dgram =>
+            let held: i64 = g_loopback[id].cork.held()
+            let n: i64 = staged_datagram(id, src)
+            if n < 0
+                return n
+            g_loopback[id].cork.carry(held)
+            return send_staged(id, target, n)
+        SockKind.Ping | SockKind.Raw =>
             if want > (STAGE_DATA as u64)
                 return EMSGSIZE
         SockKind.Stream =>
@@ -15705,6 +15745,50 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
     if n < 0
         return n
     send_staged(id, target, n)
+
+# Hold a MSG_MORE send's bytes on datagram socket `id`, for `dest` or its
+# peer: the count, or EDESTADDRREQ, or EMSGSIZE past one datagram's size.
+fn cork_send(id: i64, src: UserBuf, dest: Option<Inet4>) -> i64
+    let to: Inet4 = match corked_to(id, dest)
+        Some(a) => a
+        None =>
+            match g_socks.peer_of(id)
+                Some(p) => p
+                None => return EDESTADDRREQ
+    let want: u64 = match user_len(src)
+        Ok(n) => n
+        Err(e) => return e
+    if want > (CORK_BYTES as u64) or not g_loopback[id].cork.fits(want as i64)
+        return EMSGSIZE
+    let buf: [u8] = stage_data(g_cur)
+    let n: i64 = gather(src, buf)
+    if n < 0
+        return n
+    match g_loopback[id].cork.add(to, buf[0..n])
+        Ok(_) => n
+        Err(_) => EMSGSIZE
+
+# Where a send on socket `id` given `dest` goes: a corked datagram's own
+# address, which a later send does not move, else `dest`.
+fn corked_to(id: i64, dest: Option<Inet4>) -> Option<Inet4>
+    match g_loopback[id].cork.destination()
+        Some(held) => Some(held)
+        None => dest
+
+# Stage the datagram socket `id` sends now: what MSG_MORE held, then
+# `src`'s bytes, which the cork keeps until the datagram has gone. Its
+# length, or EMSGSIZE when the two make more than one datagram holds.
+fn staged_datagram(id: i64, src: UserBuf) -> i64
+    let want: u64 = match user_len(src)
+        Ok(n) => n
+        Err(e) => return e
+    let held: i64 = g_loopback[id].cork.held()
+    if want > ((STAGE_DATA - held) as u64)
+        return EMSGSIZE
+    let buf: [u8] = stage_data(g_cur)
+    let _copied: i64 = g_loopback[id].cork.copy_into(buf)
+    let n: i64 = gather(src, buf[held..buf.len])
+    if n < 0 then n else held + n
 
 # Where a send on socket `id` goes, once no answer is waiting for it.
 struct SendTo
@@ -15726,7 +15810,7 @@ fn send_step(id: i64, dest: Option<Inet4>, nowait: bool) -> SendStep
                 NetVerb.Send =>
                     taken()
                     if head.result != EAGAIN or nowait
-                        return SendStep.Done(head.result)
+                        return SendStep.Done(g_loopback[id].cork.answered(head.result))
                     return SendStep.Done(stage_wait(id, head.kind, true, send_limit(id)))
                 NetVerb.Wait =>
                     taken()
@@ -16216,6 +16300,8 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
     let addr: Inet4 = match read_sockaddr(id, va, len, AddrUse.Bind)
         Ok(a) => a
         Err(e) => return e
+    if not binds_here(addr.ip, g_nic) and not binds_freely(id)
+        return EADDRNOTAVAIL
     if g_socks.local_of(id).is_some()
         return EINVAL
     if g_socks.is_v6_only(id)
@@ -16261,6 +16347,13 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
                         head.flags = STAGE_REUSE
                 None => pass
             stage_call(head)
+
+# True when socket `id` has IP_FREEBIND on: it may bind an address the guest
+# has not.
+fn binds_freely(id: i64) -> bool
+    match g_socks.options_of(id)
+        Some(opts) => opts.binds_freely()
+        None => false
 
 # Bind stream `id` to `addr`'s address and a free ephemeral port, as Linux
 # picks one at bind: getsockname gives it from here on, and a listen asks
@@ -16447,6 +16540,8 @@ fn linux_listen(fd: u64, backlog: u64) -> i64
         SockKind.Dgram | SockKind.Ping | SockKind.Raw => EOPNOTSUPP
         SockKind.Stream =>
             g_loopback[id].queue_cap = queue_cap(backlog)
+            if g_socks.is_unix(id)
+                g_unix_ends[id].peer_cred = Some(own_cred())
             if g_socks.is_listening(id)
                 return 0
             if g_socks.peer_of(id).is_some()
@@ -16480,6 +16575,11 @@ fn listen_here_only(id: i64) -> i64
     g_socks.set_listening_here_only(id)
     0
 
+# New socket `id` keeps nothing of the id's last socket.
+fn fresh_sock(id: i64)
+    g_loopback[id].groups = McastGroups.none()
+    g_loopback[id].cork = Cork.empty()
+
 # What asking for a new socket id gave.
 enum NewSock
     Opened(i64)
@@ -16490,7 +16590,9 @@ enum NewSock
 # call runs again once the host has released it.
 fn open_sock(kind: SockKind, nonblock: bool) -> NewSock
     match g_socks.open(kind, nonblock)
-        Ok(n) => NewSock.Opened(n)
+        Ok(n) =>
+            fresh_sock(n)
+            NewSock.Opened(n)
         Err(e) =>
             if g_socks.any_closing()
                 g_yield = true
@@ -16513,13 +16615,26 @@ fn stage_accept(id: i64, flags: u64) -> i64
         g_socks.discard(into)
     staged
 
-# Socket `into` has listener `id`'s connection from `peer`: its descriptor.
-fn accepted(id: i64, into: i64, peer: Inet4, addr_va: u64, len_va: u64, flags: u64) -> i64
+# Who a connection came from: its address, and the process that connected
+# when that was the guest's own.
+struct Dialer
+    addr: Inet4
+    cred: Option<PeerCred>
+
+# What SO_PEERCRED names of the calling process.
+fn own_cred() -> PeerCred
+    g_tasks[g_cur].creds.peer(self_tgid() as i32)
+
+# Socket `into` has listener `id`'s connection `from`: its descriptor.
+fn accepted(id: i64, into: i64, from: Dialer, addr_va: u64, len_va: u64, flags: u64) -> i64
     if into == id or g_socks.kind_of(into).is_none() or g_socks.peer_of(into).is_some()
         return EIO
+    let peer: Inet4 = from.addr
     g_socks.set_family(into, g_socks.family_of(id))
     let shared: OwnName = OwnName.Shared(g_unix_ends[id].own.addr())
-    g_unix_ends[into] = UnixEnd { own: shared, peer: unix_name_at(peer), file: None }
+    g_unix_ends[into] = UnixEnd {
+        own: shared, peer: unix_name_at(peer), file: None, peer_cred: from.cred,
+    }
     g_socks.set_peer(into, peer)
     match g_socks.local_of(id)
         Some(local) => g_socks.set_local(into, local)
@@ -16562,7 +16677,8 @@ fn linux_accept(fd: u64, addr_va: u64, len_va: u64, flags: u64) -> i64
         Some(head) =>
             let into: i64 = head.arg as i64
             if head.result == 0
-                return accepted(id, into, head.addr, addr_va, len_va, flags)
+                let from: Dialer = Dialer { addr: head.addr, cred: None }
+                return accepted(id, into, from, addr_va, len_va, flags)
             if into != id and g_socks.peer_of(into).is_none()
                 g_socks.discard(into)
             if head.result == EAGAIN and backlog_slot(id).is_some()
@@ -16631,11 +16747,14 @@ impl OwnName
             Unbound | Shared => false
 
 # The names at either end of a unix socket: its own and its peer's, which
-# getpeername gives.
+# getpeername gives; and the process SO_PEERCRED names, as Linux records it:
+# a listener's own at its listen, the listener's for a client at its
+# connect, the client's for the socket that accepts it.
 struct UnixEnd
     own: OwnName
     peer: UnixAddr
     file: Option<GuestKey>  # the key of the socket file its bind to a path left
+    peer_cred: Option<PeerCred>
 
 # The serial of the last bind to a path: each gets the next, and its
 # socket file's key says it.
@@ -16643,7 +16762,7 @@ var g_path_binds: u64 = 0
 
 impl UnixEnd
     fn unnamed() -> UnixEnd
-        UnixEnd { own: OwnName.Unbound, peer: UnixAddr.Unnamed, file: None }
+        UnixEnd { own: OwnName.Unbound, peer: UnixAddr.Unnamed, file: None, peer_cred: None }
 
 var g_unix_ends: [SOCK_CAP]UnixEnd
 
@@ -16763,6 +16882,8 @@ fn opt_socket(fd: u64) -> Result<OptSocket, i64>
 fn sockopt_value(fd: u64, level: u64, name: u64) -> Result<OptValue, i64>
     match pair_of(fd)
         Some(pipe) =>
+            if level == SOL_SOCKET and name == SO_PEERCRED
+                return Ok(OptValue.Cred(g_pipes[pipe].maker.unwrap_or(PeerCred.unknown())))
             let kind: SockKind = pipe_pair_kind(pipe)?
             let queue: i64 = g_pipes[pipe].capacity()
             return Ok(OptValue.Int(kind.pair_option(level, name, queue).unwrap_or(0)))
@@ -16770,6 +16891,8 @@ fn sockopt_value(fd: u64, level: u64, name: u64) -> Result<OptValue, i64>
     let id: i64 = sock_id(fd)?
     if level == SOL_SOCKET and name == SO_TYPE
         return Ok(OptValue.Int(sock_type_of(id)? as i64))
+    if level == SOL_SOCKET and name == SO_PEERCRED and g_socks.is_unix(id)
+        return Ok(OptValue.Cred(g_unix_ends[id].peer_cred.unwrap_or(PeerCred.unknown())))
     match g_socks.options_of(id)
         Some(opts) => Ok(opts.get(level, name))
         None => Err(EBADF)
@@ -16805,6 +16928,11 @@ fn linux_getsockopt(fd: u64, level: u64, name: u64, val_va: u64, len_va: u64) ->
         OptValue.Time(ns) =>
             put_timeval(@raw, 0, ns)
             raw.len
+        OptValue.Cred(cred) =>
+            let ucred: [UCRED_BYTES]u8 = cred.bytes()
+            for i in 0..UCRED_BYTES
+                raw[i] = ucred[i]
+            UCRED_BYTES
     let n: i64 = if room < size then room else size
     if n > 0
         let wrote: i64 = copy_to_user_at(val_va, @raw, 0, n)
@@ -16827,6 +16955,9 @@ fn linux_setsockopt(fd: u64, level: u64, name: u64, val_va: u64, len: u64) -> i6
     match on.check_level(level, OptCall.Set)
         Ok(_) => pass
         Err(e) => return e.errno()
+    match group_option(level, name)
+        Some(option) => return set_membership(fd, on, option, val_va, len)
+        None => pass
     var raw: [16]u8 = [0; 16]
     let n: i64 = if len < (raw.len as u64) then len as i64 else raw.len
     if n > 0
@@ -16855,6 +16986,38 @@ fn linux_setsockopt(fd: u64, level: u64, name: u64, val_va: u64, len: u64) -> i6
         Err(e) => return e.errno()
     g_socks.set_options(id, opts)
     0
+
+# A join or a leave by membership option `option` on IP socket `fd`, with
+# the `len` bytes of its request at `va`: refused in Linux's order, the
+# socket's protocol, the length, then the request.
+fn set_membership(fd: u64, on: OptSocket, option: GroupOption, va: u64, len: u64) -> i64
+    let proto: InetProto = match on
+        OptSocket.Inet(p, _) => p
+        OptSocket.Local | OptSocket.Netlink => unreachable("SOL_IP is an IP socket's level alone")
+    if option.form == GroupForm.Mreq and proto == InetProto.Tcp
+        return McastError.Stream.errno()
+    if (len as i64) < option.least_bytes()
+        return McastError.Invalid.errno()
+    let id: i64 = match sock_id(fd)
+        Ok(found) => found
+        Err(e) => return e
+    var raw: [GROUP_REQ_BYTES]u8 = [0; GROUP_REQ_BYTES]
+    let most: i64 = option.read_bytes()
+    let n: i64 = if (len as i64) < most then len as i64 else most
+    let got: i64 = copy_from_user(va, @raw, n)
+    if got < 0
+        return got
+    let given: [u8] = @raw
+    let ask: GroupAsk = match option.parse(given[0..n])
+        Ok(a) => a
+        Err(e) => return e.errno()
+    let found: Option<u32> = multicast_interface(ask.index, ask.address, g_nic)
+    let done: Result<(), McastError> = match option.call
+        GroupCall.Join => g_loopback[id].groups.join(ask, found)
+        GroupCall.Leave => g_loopback[id].groups.leave(ask, found)
+    match done
+        Ok(_) => 0
+        Err(e) => e.errno()
 
 # F_GETFL and F_SETFL on a socket: its O_NONBLOCK. None for the commands
 # every descriptor shares.

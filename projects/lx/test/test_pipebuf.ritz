@@ -335,3 +335,87 @@ fn test_an_unused_slot_needs_no_page() -> i32
     assert slot.missing_page(10).is_none(), "nothing to fill"
     assert slot.writable(10) == 0, "nothing fits"
     0
+
+# True for a read that waits for bytes.
+fn blocks(x: Xfer) -> bool
+    match x
+        Block => true
+        Moved(_) => false
+        End | Bad | TooLong => false
+
+# True for a read at the end: no bytes and no writer.
+fn ends(x: Xfer) -> bool
+    match x
+        End => true
+        Moved(_) => false
+        Block | Bad | TooLong => false
+
+# MSG_MORE on a loopback stream: what write_held places is in the ring but
+# no reader's until a write without it, as Linux's TCP holds a corked tail.
+[[test]]
+fn test_a_held_write_is_no_readers_until_the_next_write() -> i32
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    let more: []u8 = [1, 2, 3]
+    assert moved(buf.write_held(@more)) == 3, "placed"
+    assert buf.revents(PIPE_READ) == 0, "no input to poll"
+    var out: [8]u8 = [0; 8]
+    assert blocks(buf.read_into(@out)), "a read waits for the rest"
+    assert moved(buf.write_held(@more)) == 3, "more is held with it"
+    assert buf.revents(PIPE_READ) == 0, "still nothing"
+    let last: []u8 = [9]
+    assert moved(buf.write_from(@last)) == 1, "the write that ends it"
+    assert buf.revents(PIPE_READ) == POLL_IN, "everything is input"
+    assert moved(buf.read_into(@out)) == 7, "all seven bytes"
+    assert out[0] == 1 and out[3] == 1 and out[6] == 9, "in order"
+    0
+
+[[test]]
+fn test_held_bytes_stay_behind_what_was_already_there() -> i32
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    let first: []u8 = [1, 2]
+    assert moved(buf.write_from(@first)) == 2, "plain bytes"
+    let more: []u8 = [3, 4, 5]
+    assert moved(buf.write_held(@more)) == 3, "a held tail"
+    var out: [8]u8 = [0; 8]
+    assert moved(buf.peek(@out)) == 2, "the reader sees what came before"
+    assert moved(buf.read_into(@out)) == 2, "and takes it"
+    assert blocks(buf.read_into(@out)), "the held tail waits"
+    0
+
+[[test]]
+fn test_the_last_writers_close_releases_held_bytes() -> i32
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.fresh())
+    let more: []u8 = [1, 2, 3, 4]
+    assert moved(buf.write_held(@more)) == 4, "held"
+    buf.add_writer(-1)
+    assert buf.revents(PIPE_READ) == POLL_IN, "a shut writer holds nothing back"
+    var out: [8]u8 = [0; 8]
+    assert moved(buf.read_into(@out)) == 4, "the tail is read"
+    assert ends(buf.read_into(@out)), "then the end"
+    0
+
+[[test]]
+fn test_held_bytes_never_fill_the_ring() -> i32
+    arena_reset()
+    var one_page: PipeBuf = PipeBuf.fresh()
+    assert one_page.resize(1).is_ok(), "a page"
+    var buf: PipeBuf = paged(one_page)
+    var most: [4000]u8 = [7; 4000]
+    assert moved(buf.write_held(@most)) == 4000, "held, with room left"
+    assert buf.revents(PIPE_READ) == 0, "still held"
+    var rest: [200]u8 = [8; 200]
+    assert moved(buf.write_held(@rest)) == 96, "the ring fills"
+    assert buf.revents(PIPE_READ) == POLL_IN, "and a full ring is all input, or no one could read"
+    0
+
+[[test]]
+fn test_a_datagram_pipe_holds_nothing() -> i32
+    arena_reset()
+    var buf: PipeBuf = paged(PipeBuf.datagrams())
+    let msg: []u8 = [1, 2, 3]
+    assert moved(buf.write_held(@msg)) == 3, "a message"
+    assert buf.revents(PIPE_READ) == POLL_IN, "a message is whole at once"
+    0

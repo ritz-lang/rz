@@ -1,0 +1,78 @@
+# A datagram socket's cork: what MSG_MORE sends, held until a send without
+# it makes one datagram of it all, to where the first went.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.cork { Cork, CorkError, CORK_BYTES }
+import lib.netcall { Inet4 }
+
+fn at(port: u16) -> Inet4
+    Inet4 { ip: [127, 0, 0, 1], port: port }
+
+[[test_helper]]
+fn adds(cork: @&Cork, to: Inet4, bytes: [u8])
+    match cork.add(to, bytes)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the bytes are held"
+
+[[test]]
+fn test_a_new_cork_holds_nothing() -> i32
+    let cork: Cork = Cork.empty()
+    assert not cork.is_open(), "no MSG_MORE yet"
+    assert cork.held() == 0
+    assert cork.destination().is_none(), "and nowhere to go"
+    0
+
+[[test]]
+fn test_a_cork_goes_where_its_first_send_went() -> i32
+    var cork: Cork = Cork.empty()
+    adds(@&cork, at(9000), [1, 2])
+    adds(@&cork, at(9001), [3])
+    assert cork.is_open(), "held"
+    assert cork.held() == 3, "both sends' bytes"
+    let to: Inet4 = cork.destination().unwrap_or(at(0))
+    assert to.port == 9000, "the first send's address, as Linux appends to it"
+    0
+
+[[test]]
+fn test_a_cork_refuses_more_than_one_datagram_holds() -> i32
+    var cork: Cork = Cork.empty()
+    var most: [CORK_BYTES]u8 = [7; CORK_BYTES]
+    let whole: [u8] = @most
+    adds(@&cork, at(9000), whole[0..(CORK_BYTES - 1)])
+    assert cork.fits(1), "one byte more fits"
+    assert not cork.fits(2), "two do not"
+    match cork.add(at(9000), [1, 2])
+        Ok(_) =>
+            assert false, "past the largest datagram"
+        Err(e) =>
+            assert e == CorkError.TooBig, "EMSGSIZE"
+    assert cork.held() == CORK_BYTES - 1, "a refused send leaves the cork as it was"
+    0
+
+[[test]]
+fn test_copy_gives_the_held_bytes_in_order_and_keeps_them() -> i32
+    var cork: Cork = Cork.empty()
+    adds(@&cork, at(9000), [1, 2])
+    adds(@&cork, at(9000), [3])
+    var out: [8]u8 = [0; 8]
+    assert cork.copy_into(@out) == 3, "three bytes"
+    assert out[0] == 1 and out[1] == 2 and out[2] == 3, "in order"
+    assert cork.is_open() and cork.held() == 3, "kept, for a send that runs again"
+    cork.clear()
+    assert not cork.is_open() and cork.held() == 0, "until the datagram has gone"
+    0
+
+[[test]]
+fn test_answered_counts_only_the_calls_own_bytes() -> i32
+    var cork: Cork = Cork.empty()
+    adds(@&cork, at(9000), [1, 2, 3, 4, 5])
+    cork.carry(5)
+    assert cork.answered(12) == 7, "netd sent twelve, five of them held"
+    assert not cork.is_open(), "the held bytes went with the send"
+    assert cork.answered(12) == 12, "a carry is counted once"
+    cork.carry(5)
+    assert cork.answered(-11) == -11, "an error is the call's"
+    assert cork.answered(4) == 4, "and ends the carry"
+    0

@@ -1,0 +1,195 @@
+# Tests for lib.mcast: the IPv4 multicast groups a socket joins and leaves,
+# with the errnos Linux's ip_mc_join_group and ip_mc_leave_group give.
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import lib.layout { EINVAL }
+import lib.mcast {
+    GroupAsk, GroupCall, GroupForm, GroupOption, McastError, McastGroups, group_option,
+    GROUP_REQ_BYTES, IP_ADD_MEMBERSHIP, IP_DROP_MEMBERSHIP, MAX_MEMBERSHIPS, MCAST_JOIN_GROUP,
+    MCAST_LEAVE_GROUP,
+}
+import lib.sockopt { SOL_IP, SOL_SOCKET }
+
+const LO: u32 = 1
+const ETH0: u32 = 2
+
+# A request for group `group` on interface `index`, by no address.
+fn on_index(group: [4]u8, index: u32) -> GroupAsk
+    GroupAsk { group: group, address: [0, 0, 0, 0], index: index }
+
+# A group_req's bytes: interface `index`, then a sockaddr_in of `family`
+# holding `group`.
+fn group_req(index: u8, family: u8, group: [4]u8) -> [136]u8
+    var raw: [136]u8 = [0; 136]
+    raw[0] = index
+    raw[8] = family
+    for i in 0..4
+        raw[12 + i] = group[i]
+    raw
+
+# The error `got` holds; fails the calling test when it is Ok.
+[[test_helper]]
+fn error_of(got: Result<(), McastError>) -> McastError
+    match got
+        Ok(_) =>
+            assert false, "the call is refused"
+            McastError.Invalid
+        Err(e) => e
+
+[[test_helper]]
+fn joins(groups: @&McastGroups, ask: GroupAsk, found: Option<u32>)
+    match groups.join(ask, found)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the join is taken"
+
+[[test_helper]]
+fn parsed(option: GroupOption, raw: [u8]) -> GroupAsk
+    match option.parse(raw)
+        Ok(ask) => ask
+        Err(_) =>
+            assert false, "the request parses"
+            on_index([0, 0, 0, 0], 0)
+
+[[test_helper]]
+fn option_of(level: u64, name: u64) -> GroupOption
+    match group_option(level, name)
+        Some(o) => o
+        None =>
+            assert false, "a membership option"
+            GroupOption { call: GroupCall.Join, form: GroupForm.Mreq }
+
+[[test]]
+fn test_group_option_names_the_four_membership_options() -> i32
+    let add: GroupOption = option_of(SOL_IP, IP_ADD_MEMBERSHIP)
+    assert add.call == GroupCall.Join and add.form == GroupForm.Mreq, "IP_ADD_MEMBERSHIP"
+    let drop: GroupOption = option_of(SOL_IP, IP_DROP_MEMBERSHIP)
+    assert drop.call == GroupCall.Leave and drop.form == GroupForm.Mreq, "IP_DROP_MEMBERSHIP"
+    let join: GroupOption = option_of(SOL_IP, MCAST_JOIN_GROUP)
+    assert join.call == GroupCall.Join and join.form == GroupForm.GroupReq, "MCAST_JOIN_GROUP"
+    let leave: GroupOption = option_of(SOL_IP, MCAST_LEAVE_GROUP)
+    assert leave.call == GroupCall.Leave and leave.form == GroupForm.GroupReq, "MCAST_LEAVE_GROUP"
+    assert group_option(SOL_SOCKET, MCAST_JOIN_GROUP).is_none(), "SOL_SOCKET's 42 is another option"
+    assert group_option(SOL_IP, 15).is_none(), "IP_FREEBIND is no membership"
+    0
+
+[[test]]
+fn test_parse_reads_a_group_req() -> i32
+    let join: GroupOption = option_of(SOL_IP, MCAST_JOIN_GROUP)
+    let raw: [136]u8 = group_req(2, 2, [239, 1, 2, 3])
+    let ask: GroupAsk = parsed(join, @raw)
+    assert ask.index == ETH0, "gr_interface"
+    assert ask.group[0] == 239 and ask.group[3] == 3, "the sockaddr_in's address"
+    assert ask.address[0] == 0, "a group_req names no interface address"
+    assert join.read_bytes() == GROUP_REQ_BYTES, "a whole group_req is read"
+    assert join.least_bytes() == GROUP_REQ_BYTES, "and nothing less is taken"
+    0
+
+[[test]]
+fn test_parse_refuses_a_short_or_ipv6_group_req() -> i32
+    let join: GroupOption = option_of(SOL_IP, MCAST_JOIN_GROUP)
+    let raw: [136]u8 = group_req(1, 2, [239, 1, 2, 3])
+    let whole: [u8] = @raw
+    assert error_of_parse(join, whole[0..135]) == McastError.Invalid, "one byte short"
+    let six: [136]u8 = group_req(1, 10, [239, 1, 2, 3])
+    assert error_of_parse(join, @six) == McastError.Invalid, "AF_INET6 at SOL_IP"
+    0
+
+[[test_helper]]
+fn error_of_parse(option: GroupOption, raw: [u8]) -> McastError
+    match option.parse(raw)
+        Ok(_) =>
+            assert false, "the request is refused"
+            McastError.Full
+        Err(e) => e
+
+[[test]]
+fn test_parse_reads_ip_mreq_and_ip_mreqn() -> i32
+    let add: GroupOption = option_of(SOL_IP, IP_ADD_MEMBERSHIP)
+    let mreqn: [12]u8 = [239, 3, 0, 1, 10, 0, 2, 15, 2, 0, 0, 0]
+    let n: GroupAsk = parsed(add, @mreqn)
+    assert n.group[0] == 239 and n.address[3] == 15 and n.index == ETH0, "ip_mreqn: all three"
+    let whole: [u8] = @mreqn
+    let m: GroupAsk = parsed(add, whole[0..8])
+    assert m.address[0] == 10 and m.index == 0, "ip_mreq: no index"
+    assert error_of_parse(add, whole[0..7]) == McastError.Invalid, "shorter than ip_mreq"
+    assert add.read_bytes() == 12, "at most an ip_mreqn is read"
+    assert add.least_bytes() == 8, "at least an ip_mreq"
+    0
+
+[[test]]
+fn test_join_refuses_what_is_no_group_and_a_missing_interface() -> i32
+    var groups: McastGroups = McastGroups.none()
+    let unicast: Result<(), McastError> = groups.join(on_index([10, 1, 2, 3], LO), Some(LO))
+    assert error_of(unicast) == McastError.Invalid, "10.1.2.3 is no group"
+    let lost: Result<(), McastError> = groups.join(on_index([239, 1, 2, 3], 99), None)
+    assert error_of(lost) == McastError.NoDevice, "no interface 99"
+    let e: McastError = error_of(groups.join(on_index([240, 0, 0, 1], LO), Some(LO)))
+    assert e == McastError.Invalid, "class E is past the groups"
+    0
+
+[[test]]
+fn test_join_refuses_a_group_held_on_that_interface() -> i32
+    var groups: McastGroups = McastGroups.none()
+    joins(@&groups, on_index([239, 1, 2, 3], LO), Some(LO))
+    let again: Result<(), McastError> = groups.join(on_index([239, 1, 2, 3], LO), Some(LO))
+    assert error_of(again) == McastError.InUse, "the same group on lo"
+    joins(@&groups, on_index([239, 1, 2, 3], ETH0), Some(ETH0))
+    0
+
+[[test]]
+fn test_join_holds_at_most_twenty_groups() -> i32
+    var groups: McastGroups = McastGroups.none()
+    for i in 0..MAX_MEMBERSHIPS
+        joins(@&groups, on_index([239, 2, 0, i as u8], LO), Some(LO))
+    let more: Result<(), McastError> = groups.join(on_index([239, 2, 1, 0], LO), Some(LO))
+    assert error_of(more) == McastError.Full, "the twenty-first"
+    match groups.leave(on_index([239, 2, 0, 7], LO), Some(LO))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "a held group leaves"
+    joins(@&groups, on_index([239, 2, 1, 0], LO), Some(LO))
+    0
+
+[[test]]
+fn test_leave_takes_a_held_group_once() -> i32
+    var groups: McastGroups = McastGroups.none()
+    joins(@&groups, on_index([239, 1, 2, 3], LO), Some(LO))
+    let never: Result<(), McastError> = groups.leave(on_index([239, 9, 9, 9], LO), Some(LO))
+    assert error_of(never) == McastError.NotMember, "a group never joined"
+    let other: Result<(), McastError> = groups.leave(on_index([239, 1, 2, 3], ETH0), Some(ETH0))
+    assert error_of(other) == McastError.NotMember, "held on lo, left on eth0"
+    match groups.leave(on_index([239, 1, 2, 3], LO), Some(LO))
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the held group leaves"
+    let twice: Result<(), McastError> = groups.leave(on_index([239, 1, 2, 3], LO), Some(LO))
+    assert error_of(twice) == McastError.NotMember, "and is gone"
+    assert McastGroups.none().count() == 0, "a new socket holds none"
+    0
+
+[[test]]
+fn test_leave_matches_by_address_when_no_index_resolves() -> i32
+    var groups: McastGroups = McastGroups.none()
+    let by_addr: GroupAsk = GroupAsk { group: [239, 1, 2, 3], address: [10, 0, 2, 15], index: 0 }
+    joins(@&groups, by_addr, Some(ETH0))
+    let lost: Result<(), McastError> = groups.leave(on_index([239, 1, 2, 3], 99), None)
+    assert error_of(lost) == McastError.NotMember, "an index there is not matches nothing"
+    let nowhere: Result<(), McastError> = groups.leave(on_index([239, 1, 2, 3], 0), None)
+    assert error_of(nowhere) == McastError.NoDevice, "no index, no address, no route"
+    match groups.leave(by_addr, None)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "an unresolved address matches the address it joined by"
+    0
+
+[[test]]
+fn test_mcast_errors_are_linuxs_errnos() -> i32
+    assert McastError.Invalid.errno() == EINVAL
+    assert McastError.NoDevice.errno() == -19
+    assert McastError.InUse.errno() == -98
+    assert McastError.Full.errno() == -105
+    assert McastError.NotMember.errno() == -99
+    assert McastError.Stream.errno() == -71
+    0
