@@ -1283,7 +1283,8 @@ static int ends_beside_sharer(void) {
             if (seen->pid < 0) _exit(1);
             end_child(i % 2 ? KILL_WALKING : KILL_COMPUTING);
         }
-        while (!seen->turns) nanosleep(&nap, 0);
+        /* The sharer may run before the child has stored its pid, and kill(0) is this group. */
+        while (!seen->turns || !seen->pid) nanosleep(&nap, 0);
         /* Every other pair ends together, the rest one after the other. */
         if (kill(child, SIGKILL) || (i % 4 > 1 && kill(seen->pid, SIGKILL))) return 142;
         if (!told_killed(child)) return 147;
