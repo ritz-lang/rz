@@ -82,3 +82,27 @@ def test_each_service_must_settle():
         b"[resolvd] lease servers:\n[svcd] started netd pid 18 job 5 from /bin/netd\n"
     )
     assert not radio_settled(only_resolvd, 2)
+
+
+def test_a_kernel_line_inside_svcds_started_line_does_not_hide_it():
+    # Train 7's gate (f7ecb6d53d5f): the kernel logs while svcd's line is
+    # going out, and COM1 has it in the middle.
+    cut = BOOT.replace(
+        b"[svcd] started netd pid 4 job 2",
+        b"[svcd] started n[    4.595075] [device] nic: owner pid 2 told to exit for pid 4\r\n"
+        b"[    4.595101] [quiesce] pid 2\r\netd pid 4 job 2",
+    )
+    assert radio_settled(cut, 1)
+
+
+def test_a_kernel_line_inside_a_services_line_does_not_hide_it():
+    cut = BOOT.replace(b"the radio is ours", b"the ra[    4.700000] [net] up\r\ndio is ours")
+    assert radio_settled(cut, 1)
+
+
+def test_a_kernel_line_is_still_read_where_it_cut_a_line():
+    # "netd pid 4 died" lands inside a shell line: what follows is the next netd's.
+    cut = TRAIN_13_ORDER.replace(
+        b"[   25.219802] [net] netd pid 4 died", b"/> [   25.219802] [net] netd pid 4 died"
+    ).replace(b"[svcd] stopped netd pid 4\n", b"")
+    assert radio_settled(cut, 2)

@@ -98,6 +98,7 @@ def _run(tmp_path, src):
 NESTING = """\
 import syscall.errno { Errno }
 import ritzlib.strview { StrView }
+import proc.runclock { RunStamp }
 import proc.table
 
 # proc_cwd is a StrView over the Proc's Cwd holder, NUL-terminated just past
@@ -122,7 +123,7 @@ fn spawn_blocking() -> i32
         return c
     proc_start(c)
     proc_block(BLOCK_CHILD, proc_at(c).pid)
-    if proc_pick_next(0) != c
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != c
         return -100
     proc_set_current(c)
     0
@@ -132,7 +133,7 @@ fn exit_to_parent(code: i64) -> *Proc
     let parent: i32 = proc_current().parent
     if proc_exit_current(code) != 0
         return 0 as *Proc
-    let next: i32 = proc_pick_next(0)
+    let next: i32 = proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 })
     if next != parent
         return 0 as *Proc
     proc_set_current(next)
@@ -167,7 +168,7 @@ fn main() -> i32
     if proc_state_of(cmd) != PROC_RUNNING or proc_live_count() != 4
         return 10
     # only the command can run: the round robin never picks a blocked ancestor
-    if proc_pick_next(0) != proc_current_slot()
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != proc_current_slot()
         return 11
     # command exits 42: script runs again in /bin and reaps it, once
     if exit_to_parent(42) != script or proc_current() != script
@@ -208,6 +209,7 @@ fn main() -> i32
 
 LIFECYCLE = """\
 import syscall.errno { Errno }
+import proc.runclock { RunStamp }
 import proc.table
 
 fn main() -> i32
@@ -223,7 +225,7 @@ fn main() -> i32
     if c < 0 or proc_at(c).pid != 2 or proc_state(c) != PROC_NEW or proc_current() != init
         return 3
     # a NEW child is never picked: it has no kernel stack to switch to yet
-    if proc_pick_next(0) != proc_current_slot()
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != proc_current_slot()
         return 4
     proc_abort_child(c)
     if proc_state_of(init) != PROC_RUNNING or proc_live_count() != 1 or proc_wait(2) != Errno.Child as i64
@@ -280,11 +282,12 @@ fn main() -> i32
 # blocking on a child or on console input, detached orphans.
 SCHED = """\
 import syscall.errno { Errno }
+import proc.runclock { RunStamp }
 import proc.table
 
 fn main() -> i32
     proc_table_reset()
-    if proc_pick_next(0) != -1
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != -1
         return 1
     proc_enter_init(0)
     let init: i32 = proc_current_slot()
@@ -298,13 +301,13 @@ fn main() -> i32
     if proc_current_slot() != init or proc_state(init) != PROC_RUNNING
         return 2
     # round robin: init -> a -> b -> init
-    if proc_pick_next(0) != a
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != a
         return 3
     proc_set_current(a)
-    if proc_pick_next(0) != b
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != b
         return 4
     proc_set_current(b)
-    if proc_pick_next(0) != init
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != init
         return 5
     proc_set_current(init)
     # init waits for a: it is skipped while it waits
@@ -312,34 +315,34 @@ fn main() -> i32
     if proc_child_status(a_pid, @code) != PROC_CHILD_LIVE
         return 6
     proc_block(BLOCK_CHILD, a_pid)
-    if proc_pick_next(0) != a
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != a
         return 7
     proc_set_current(a)
-    if proc_pick_next(0) != b
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != b
         return 8
     proc_set_current(b)
-    if proc_pick_next(0) != a
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != a
         return 9
     # b exits: init still waits for a
     proc_exit_current(9)
     if proc_state(init) != PROC_BLOCKED or proc_state(b) != PROC_ZOMBIE
         return 10
-    if proc_pick_next(0) != a
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != a
         return 11
     proc_set_current(a)
     # a blocks on console input: nothing is runnable
     proc_block(BLOCK_TTY, 0)
-    if proc_pick_next(0) != -1
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != -1
         return 12
     # input comes: a runs again; init, waiting for a child, still waits
     proc_wake(BLOCK_TTY)
     if proc_state(init) != PROC_BLOCKED
         return 13
-    if proc_state(a) != PROC_RUNNING or proc_pick_next(0) != a
+    if proc_state(a) != PROC_RUNNING or proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != a
         return 14
     # a exits: init wakes and sees both exit codes, unreaped until it waits
     proc_exit_current(4)
-    if proc_state(init) != PROC_RUNNING or proc_pick_next(0) != init
+    if proc_state(init) != PROC_RUNNING or proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != init
         return 15
     proc_set_current(init)
     if proc_child_status(a_pid, @code) != PROC_CHILD_EXITED or code != 4
@@ -685,6 +688,7 @@ def test_proc_view_reads_cwd_and_last_cpu_by_slot(tmp_path):
 # and the kicks its wakes sent.
 SMP_STATE = """\
 import syscall.errno { Errno }
+import proc.runclock { RunStamp }
 import proc.table
 
 fn main() -> i32
@@ -725,7 +729,7 @@ fn main() -> i32
     # Per CPU: CPU 1 has no current process and its pick finds nothing
     # (no process is homed there); CPU 0's is untouched.
     g_cpu = 1
-    if proc_current_slot() != -1 or proc_current() != 0 as *Proc or proc_pick_next(0) != -1
+    if proc_current_slot() != -1 or proc_current() != 0 as *Proc or proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != -1
         return 2
     proc_set_current(a)
     g_cpu = 0
@@ -810,6 +814,7 @@ def test_state_word_cas_generation_and_per_cpu_current(tmp_path):
 # and a wake kick the CPU the process is on.
 PINNING = """\
 import syscall.errno { Errno }
+import proc.runclock { RunStamp }
 import proc.table
 
 fn main() -> i32
@@ -831,10 +836,10 @@ fn main() -> i32
         return 3
     # CPU 3 picks it, the BSP never does.
     g_cpu = 3
-    if proc_pick_next(0) != a
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != a
         return 4
     g_cpu = 0
-    if proc_pick_next(0) != init
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != init
         return 5
     # Live processes homed on CPU 3, and runnable ones on each CPU.
     if proc_homed_count(3) != 1 or proc_homed_count(0) != 1 or proc_runnable_on(3) != 1 or proc_runnable_on(0) != 1
@@ -849,7 +854,7 @@ fn main() -> i32
     # A forwarded syscall: `a` is on the BSP, still homed on 3.
     proc_set_current(-1)
     proc_set_on(a, PROC_BSP_CPU)
-    if proc_pick_next(0) != -1 or proc_home(a) != 3 or proc_on_cpu(proc_at(a).pid) != PROC_BSP_CPU
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != -1 or proc_home(a) != 3 or proc_on_cpu(proc_at(a).pid) != PROC_BSP_CPU
         return 8
     g_cpu = 0
     if proc_runnable_on(0) != 2
@@ -919,6 +924,7 @@ def _kernel_sources():
 # parent or kill reaches.
 KERNEL_THREAD = """\
 import syscall.errno { Errno }
+import proc.runclock { RunStamp }
 import proc.table
 
 fn main() -> i32
@@ -935,7 +941,7 @@ fn main() -> i32
         return 3
     proc_abort_child(c)
     proc_start(t)
-    if proc_pick_next(0) != t or proc_on(t) != PROC_BSP_CPU
+    if proc_pick_next(0, RunStamp { tsc: 0, steal_ns: 0 }) != t or proc_on(t) != PROC_BSP_CPU
         return 4
     proc_set_current(t)
     proc_block(BLOCK_POOL, 0)

@@ -35,6 +35,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_session import (  # noqa: E402
     Console, EXIT_MARKERS, PROMPT, before_prompt, _in_order, _lines, _listing, _ok,
+    kernel_lines_apart,
 )
 
 # The kernel's line as it takes the NIC. The firmware's IPv6 stack has sent
@@ -87,6 +88,7 @@ def radio_settled(seen: bytes, starts: int) -> bool:
     previous netd ended, the earliest line that says so; the first netd's
     count from its start, past what was said of the kernel's netd.
     """
+    seen = kernel_lines_apart(seen)
     netds = list(SVCD_NETD.finditer(seen))
     if len(netds) < starts:
         return False

@@ -173,6 +173,19 @@ def _after_echo(lines: list[str], out: bytes, cmd: str) -> list[str]:
 SERVICE_LINE = re.compile(r"\[[^\]\r\n]+\] ")
 
 
+# Whole kernel lines that landed inside another line, and what that line had
+# said before them. klog goes out between two bursts of a service's write
+# (kernel/src/klog.ritz).
+_KERNEL_LINE = rb"\[ *\d+\.\d{6}\] "
+CUT_BY_KERNEL = re.compile(rb"^(?!%s)([^\n]+?)((?:%s[^\n]*\n)+)" % (_KERNEL_LINE, _KERNEL_LINE), re.M)
+
+
+def kernel_lines_apart(seen: bytes) -> bytes:
+    """`seen` with each kernel line that cut another line put before it, so
+    both read whole."""
+    return CUT_BY_KERNEL.sub(rb"\2\1", seen)
+
+
 def command_lines(out: bytes, cmd: str, prompt=PROMPT) -> list[str]:
     """What a typed `cmd` printed, from what expect(prompt) returned: the
     non-empty lines after its echo, colours removed."""
