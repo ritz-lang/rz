@@ -1,0 +1,83 @@
+# projects/ssh/lib/elevate_keys.ritz - the keys that may approve an elevation
+#
+# sshd elevates a request only on a signature from a key this list allows
+# (prism's docs/ELEVATION.md, "Over ssh"). The list holds fingerprints, one
+# a line, as `ssh-keygen -l` prints them, each with an optional comment:
+#
+#     SHA256:zy+xiKSWLdkZ8MlLwt0R9cUJ0aGeY2+oDxZaS0B6oQM aaron@laptop
+#
+# Blank lines and lines starting `#` say nothing, and neither does a line
+# that is no fingerprint. The file belongs to the system: no session's view
+# reaches it, so no shell can allow a key of its own.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { mkdir_all, path_dirname, read_file, write_file_bytes_mode }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.ed25519_blob { is_ed25519_blob }
+import ssh.pubkey { PublicKeyLine, fingerprint, parse_line }
+
+pub const ELEVATE_KEYS: StrView = "/var/lib/sshd/elevate_keys"
+
+const KEY_TYPE: StrView = "ssh-ed25519"
+const LIST_MODE: i32 = 384          # 0600
+
+# Why a key was not allowed.
+pub enum AllowError
+    NotAKey                     # not a plain `ssh-ed25519 <base64> [comment]` line
+    Unreadable(Errno)           # the list exists and can't be read
+    Unwritable(Errno)           # the list can't be written
+
+impl AllowError
+    # The reason as one line for a log.
+    pub fn describe(self: AllowError) -> String
+        var out: String = string_new()
+        match self
+            NotAKey => out.push_str("not an ssh-ed25519 public key line")
+            Unreadable(e) => format_into(@&out, "the list can't be read: {e.message()}")
+            Unwritable(e) => format_into(@&out, "the list can't be written: {e.message()}")
+        out
+
+# True when `text`, the list's contents, allows the key with blob `key_blob`.
+pub fn is_allowed_in(text: StrView, key_blob: [u8]) -> bool
+    let wanted: String = fingerprint(key_blob)
+    var rest: StrView = text
+    while not rest.is_empty()
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end).trim()
+        rest = rest.skip(end + 1)
+        if line.take(line.find_byte(' ')).eq(wanted.as_view())
+            return true
+    false
+
+# Allow the key in `key_line`, a public key line, in the list at `path`,
+# which is made if it is missing. True when it was added, false when the
+# list allows it already.
+pub fn allow_key(path: StrView, key_line: StrView) -> Result<bool, AllowError>
+    let key: PublicKeyLine = match parse_line(key_line)
+        Ok(parsed) => parsed
+        Err(_) => return Err(AllowError.NotAKey)
+    if not key.key_type().eq(KEY_TYPE) or not is_ed25519_blob(key.blob())
+        return Err(AllowError.NotAKey)
+    var list: String = match read_file(path)
+        Ok(text) => text
+        Err(e) =>
+            match e
+                NoEnt => string_new()
+                _ => return Err(AllowError.Unreadable(e))
+    if is_allowed_in(list.as_view(), key.blob())
+        return Ok(false)
+    if list.len() > 0 and not list.as_view().ends_with("\n")
+        list.push('\n')
+    let print: String = fingerprint(key.blob())
+    format_into(@&list, "{print.as_view()} {key.comment()}\n")
+    match save(path, list.as_view())
+        Ok(_) => Ok(true)
+        Err(e) => Err(AllowError.Unwritable(e))
+
+fn save(path: StrView, list: StrView) -> Result<(), Errno>
+    mkdir_all(path_dirname(path))?
+    write_file_bytes_mode(path, list.as_bytes(), LIST_MODE)?
+    Ok(())
