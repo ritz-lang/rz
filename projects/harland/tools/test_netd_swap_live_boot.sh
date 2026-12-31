@@ -127,6 +127,7 @@ fi
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
 . "$SCRIPT_DIR/host_speed.sh"
+. "$SCRIPT_DIR/live_dir.sh"
 [ -n "$BUDGET_US" ] && host_speed_build
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/svcd.elf" "$INITRAMFS_BIN/netd.elf" \
@@ -136,15 +137,19 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
 done
 
 WORK="$(mktemp -d)"
+LIVE=""
 QEMU_PID=""
 FIXTURE_PID=""
 cleanup() {
     [ -n "$QEMU_PID" ] && kill "$QEMU_PID" 2>/dev/null
     [ -n "$FIXTURE_PID" ] && kill "$FIXTURE_PID" 2>/dev/null
-    [ -n "${KEEP_WORK:-}" ] && { mkdir -p "$KEEP_WORK"; cp "$WORK"/*.log "$KEEP_WORK"/ 2>/dev/null; }
-    rm -rf "$WORK"
+    [ -n "${KEEP_WORK:-}" ] && { mkdir -p "$KEEP_WORK"; cp "$LIVE"/*.log "$KEEP_WORK"/ 2>/dev/null; }
+    rm -rf "$WORK" "$LIVE"
 }
 trap cleanup EXIT
+# Everything written while the guest runs: an echo's wait must not be the
+# host's disk.
+live_dir "$WORK"
 
 # The manifests: netd with its device and a control page, and swap_check's
 # four roles. The swap role starts /bin/svc in its own job with its
@@ -229,18 +234,18 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
 done
 
 # The host's ends (swap_live_host.py): the stream on 8091, until the swaps
-# are made, and the ticker on 8092, until $WORK/stop exists.
-python3 "$SCRIPT_DIR/swap_live_host.py" "$WORK" "$STREAM_BYTES" &
+# are made, and the ticker on 8092, until $LIVE/stop exists.
+python3 "$SCRIPT_DIR/swap_live_host.py" "$LIVE" "$STREAM_BYTES" &
 FIXTURE_PID=$!
 for _ in $(seq 1 25); do
-    grep -q listening "$WORK/stream.log" 2>/dev/null && break
+    grep -q listening "$LIVE/stream.log" 2>/dev/null && break
     sleep 0.2
 done
-grep -q listening "$WORK/stream.log" 2>/dev/null || { echo "FAIL: the host fixtures did not listen"; cat "$WORK/stream.log" 2>/dev/null; exit 1; }
+grep -q listening "$LIVE/stream.log" 2>/dev/null || { echo "FAIL: the host fixtures did not listen"; cat "$LIVE/stream.log" 2>/dev/null; exit 1; }
 
 # The host's speed, for the judge, while the host fixtures only listen.
 [ -n "$BUDGET_US" ] && host_speed_read
-SERIAL="$WORK/serial.log"
+SERIAL="$LIVE/serial.log"
 : >"$SERIAL"
 echo "=== Boot: mode=services, $SWAPS live swaps of netd under a stream of at most ${STREAM_BYTES} bytes, freeze limit ${FREEZE_MS} ms, timeout ${TIMEOUT}s"
 qemu-system-x86_64 -audio none \
@@ -254,7 +259,7 @@ qemu-system-x86_64 -audio none \
     -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
     -device virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on \
     -netdev user,id=net0 \
-    -serial "file:$SERIAL" >"$WORK/qemu.log" 2>&1 &
+    -serial "file:$SERIAL" >"$LIVE/qemu.log" 2>&1 &
 QEMU_PID=$!
 
 # mode=services never powers off: wait for the swap role's verdict and the
@@ -270,17 +275,17 @@ while kill -0 "$QEMU_PID" 2>/dev/null; do
     waited=$((waited + 1))
 done
 # Stop the ticker and let it report while the guest still echoes.
-: >"$WORK/stop"
+: >"$LIVE/stop"
 for _ in $(seq 1 30); do
-    grep -q "longest" "$WORK/ticker.log" 2>/dev/null && break
+    grep -q "longest" "$LIVE/ticker.log" 2>/dev/null && break
     sleep 0.2
 done
 sleep 1
 kill "$QEMU_PID" 2>/dev/null
 wait "$QEMU_PID" 2>/dev/null
 QEMU_PID=""
-tr -d '\r' <"$SERIAL" >"$WORK/serial.clean.log"
-LOG="$WORK/serial.clean.log"
+tr -d '\r' <"$SERIAL" >"$LIVE/serial.clean.log"
+LOG="$LIVE/serial.clean.log"
 
 ok=1
 fail() { echo "FAIL: $*"; ok=0; }
@@ -394,13 +399,13 @@ fi
 
 # The stream: every byte the host sent, as sent, and the host saw no reset;
 # ended by the swaps, not by its cap.
-stream_bytes=$(grep -oE "^sent [0-9]+ bytes" "$WORK/stream.log" 2>/dev/null | grep -oE "[0-9]+")
+stream_bytes=$(grep -oE "^sent [0-9]+ bytes" "$LIVE/stream.log" 2>/dev/null | grep -oE "[0-9]+")
 if [ -z "$stream_bytes" ]; then
-    fail "the host's stream did not end cleanly: $(tail -n1 "$WORK/stream.log" 2>/dev/null)"
+    fail "the host's stream did not end cleanly: $(tail -n1 "$LIVE/stream.log" 2>/dev/null)"
 else
     has "[swap_check] stream: $stream_bytes bytes, every byte as sent" || fail "the stream did not arrive whole: the host sent $stream_bytes bytes"
 fi
-grep -q "^the swaps are made at " "$WORK/stream.log" 2>/dev/null \
+grep -q "^the swaps are made at " "$LIVE/stream.log" 2>/dev/null \
     || fail "the stream reached its cap of $STREAM_BYTES bytes before swap_check's swaps were made"
 
 grep -aqE "^\[swap_check\] sysfs: [1-9][0-9]* reads answered" "$LOG" || fail "/sys/net did not answer through the swaps"
@@ -414,7 +419,7 @@ grep -aE "^\[swap_check\] sysfs:" "$LOG" | sed 's/^/  /'
 # host's clock (blackout_judge.py --echo); none at speed leaves it
 # INCONCLUSIVE, not failed.
 echo_said=""
-ticker=$(grep "longest" "$WORK/ticker.log" 2>/dev/null)
+ticker=$(grep "longest" "$LIVE/ticker.log" 2>/dev/null)
 echo "  ticker: ${ticker:-no report}"
 if [ -z "$ticker" ]; then
     fail "the ticker did not report"
@@ -425,7 +430,7 @@ else
     [ "$sent" -gt 0 ] && [ "$sent" -eq "$echoed" ] || fail "the ticker sent $sent ticks and $echoed came back"
     limit_ms=$(( worst_us / 1000 + ECHO_SLACK_MS ))
     if [ "$SWAPS" -gt 0 ]; then
-        python3 "$SCRIPT_DIR/blackout_judge.py" --echo "$WORK/serial.clock.log" "$WORK/echo.log" \
+        python3 "$SCRIPT_DIR/blackout_judge.py" --echo "$LIVE/serial.clock.log" "$LIVE/echo.log" \
             "$limit_ms" ${BUDGET_US:+"$HOST_TICKS" "$HOST_NOTE"}
         case $? in
             0) ;;
@@ -434,17 +439,17 @@ else
         esac
     fi
 fi
-grep -q "error" "$WORK/ticker.log" 2>/dev/null && fail "the ticker's connection failed: $(grep error "$WORK/ticker.log")"
+grep -q "error" "$LIVE/ticker.log" 2>/dev/null && fail "the ticker's connection failed: $(grep error "$LIVE/ticker.log")"
 
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (svcd, netd, swap_check, svc, device) ---"
     grep -aE "^\[(svcd|netd|swap_check|svc|device|init)\]" "$LOG" | tail -n 100
     echo "--- host ---"
-    cat "$WORK/stream.log" "$WORK/ticker.log" 2>/dev/null
+    cat "$LIVE/stream.log" "$LIVE/ticker.log" 2>/dev/null
     echo "--- serial (tail) ---"
     tail -n 40 "$LOG"
     echo "--- qemu ---"
-    tail -n 20 "$WORK/qemu.log" 2>/dev/null
+    tail -n 20 "$LIVE/qemu.log" 2>/dev/null
     exit 1
 fi
 if [ "$GUEST_CPUS" -eq 1 ]; then

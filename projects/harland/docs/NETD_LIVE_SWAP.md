@@ -364,8 +364,11 @@ Every tick must come back, at any speed. A wait over the worst blackout plus
 ticker's clock, and `blackout_judge.py --echo` reads the speed of the swaps
 inside the wait and the nearest on each side that has one. With all at speed
 the wait fails; with one slow it is `echo INCONCLUSIVE:`, listed in the
-gate's summary. Measured, 20-168 ms on a quiet host, the longest as often
-between swaps as inside one.
+gate's summary. The serial file and the host's logs are in RAM
+(`tools/live_dir.sh`): QEMU writes the serial from a vCPU's thread under its
+global lock, so on a disk with a busy journal the whole guest waited for each
+line, up to 1340 ms, with no steal to show it. In RAM beside the same disk
+load the longest echo waits were 4-45 ms.
 `tools/test_netd_edit_swap_boot.sh` covers the SSH session and the swap to a
 guest build: the host's OpenSSH client is logged in to Indium's own sshd,
 the other way round from the test above, and types a `date` every 100 ms.
