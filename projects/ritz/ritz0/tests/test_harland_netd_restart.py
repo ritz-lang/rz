@@ -91,7 +91,10 @@ def test_a_kernel_spawn_takes_no_stdio_from_the_running_process():
         body = " ".join(_fn_body(_code(PROCESS), name).split())
         assert "spawn_stdio_inherit()" not in body, name
         assert re.search(
-            r"spawn_(?:process|child_begin)\(.*\bNone, spawn_caps_empty\(\), ChildJob\.Inherited\)", body), name
+            r"spawn_(?:process|child_begin)\(.*\b(?:None|gift_stdio\(gift\)), spawn_caps_empty\(\), ChildJob\.Inherited\)", body), name
+    # A boot test's image may get an end the test names, and nothing else does.
+    assert "ImageGift.Nothing" in _fn_body(_code(PROCESS), "process_spawn_image")
+    assert "spawn_stdio_inherit()" not in _fn_body(_code(PROCESS), "gift_stdio")
     begin = _fn_body(_code(PROCESS), "spawn_child_begin")
     assert "stdio: Option<SpawnStdio>" in begin
     _in_order(begin, "match stdio", "Some(map)", "fs_process_give_stdio(child_pid, map)")

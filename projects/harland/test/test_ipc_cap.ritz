@@ -16,16 +16,18 @@
 import syscall.errno { Errno }
 import ipc.message { Message }
 import ipc.channel {
-    ChannelEndpoint, channel_is_open, channel_from_object, channel_unref, channel_ref_copy,
-    channel_close,
+    Channel, ChannelEndpoint, channel_is_open, channel_from_object, channel_unref,
+    channel_ref_copy, channel_close, channel_create, channel_install, channels_open,
 }
 import ipc.syscall {
     ChannelHandles, sys_channel_create, sys_ipc_send, sys_ipc_recv, sys_ipc_close, sys_ipc_poll,
 }
+import ipc.quota { CHANNEL_QUOTA, quota_charge, quota_refund, quota_used }
+import driver_abi.wait { EVENT_PEER_CLOSE }
 import proc.table { MAX_PROCS }
 import cap.table {
     CAP_TABLE_SIZE, CapTable, cap_table_install, cap_table_alloc, cap_table_get, cap_table_free,
-    cap_table_insert,
+    cap_table_insert, channel_handle_bits,
     cap_grant, cap_revoke, cap_inherit_ambient, cap_process_has,
     cap_process_has_any, rights_across_jobs,
 }
@@ -38,8 +40,13 @@ import cap.types {
 # The tables the kernel takes from its heap.
 var g_cap_tables: [MAX_PROCS]CapTable
 
+# The channels the kernel takes from it too.
+const CHANNELS: i32 = 64
+var g_channels: [CHANNELS]Channel
+
 fn install_cap_tables()
     cap_table_install(@g_cap_tables[0])
+    channel_install(@g_channels)
 
 # cap/table.ritz declares syscall/runtime/driver.ritz driver_quiesce_object
 # for the last IRQ handle dropped; on the host no device is bound.
@@ -433,3 +440,79 @@ fn test_a_copy_of_an_endpoint_whose_last_reference_went_is_refused()
     let open: *ChannelEndpoint = channel_from_object(endpoint_object(280, handles.endpoint_a))
     assert channel_ref_copy(open), "an endpoint with a holder takes the copy's reference"
     assert open.refs.holders() == 2, "the holder's and the copy's"
+
+# A process may have CHANNEL_QUOTA channels open that it made: the next is
+# refused, another process's is not, and a freed one makes room again.
+[[test]]
+fn test_a_process_is_refused_a_channel_past_its_quota()
+    install_cap_tables()
+    let before: i32 = channels_open()
+    for _ in 1..CHANNEL_QUOTA
+        assert quota_charge(290), "under the quota"
+    let last: *ChannelEndpoint = channel_create(290).endpoint_a
+    assert last != null, "the last one under it"
+    assert channel_create(290).endpoint_a == null, "one past it"
+    assert channels_open() == before + 1, "a refused channel is not open"
+    assert quota_used(290) == CHANNEL_QUOTA, "nor counted"
+    let other: *ChannelEndpoint = channel_create(291).endpoint_a
+    assert other != null, "another process has its own"
+    assert channel_close(last) == 0 and quota_used(290) == CHANNEL_QUOTA, "one end keeps it open"
+    assert channel_close(last.peer) == 0, "the other frees it"
+    assert quota_used(290) == CHANNEL_QUOTA - 1, "and refunds its maker"
+    assert channel_close(other) == 0 and channel_close(other.peer) == 0, "clean up"
+    assert channels_open() == before, "all are freed"
+
+# The maker pays until the channel is freed, whoever holds its ends; its
+# exit ends the account, and what outlives it is refunded to nobody.
+[[test]]
+fn test_a_channel_that_outlives_its_maker_is_counted_to_nobody()
+    install_cap_tables()
+    let maker: *CapTable = cap_table_alloc(292)
+    let heir: *CapTable = cap_table_alloc(293)
+    assert maker != null and heir != null, "tables"
+    let handles: ChannelHandles = sys_channel_create(292)
+    let object: u64 = endpoint_object(292, handles.endpoint_b)
+    assert quota_used(292) == 1, "counted to its maker"
+    let kept: CapHandle = cap_table_insert(heir, CAP_TYPE_CHANNEL, CAP_RIGHT_RECV, object)
+    assert kept.index != 0xFFFFFFFF, "handed on"
+    assert cap_table_free(maker) == 0, "the maker exits"
+    assert quota_used(292) == 0 and quota_used(293) == 0, "counted to nobody"
+    assert channel_is_open(channel_from_object(object)), "and still open"
+    assert sys_ipc_close(293, cap_handle_pack(kept)) == 0, "closed by its holder"
+    assert quota_used(292) == 0 and quota_used(293) == 0, "with nobody to refund"
+
+[[test]]
+fn test_a_refund_never_goes_below_zero()
+    quota_refund(294)
+    assert quota_charge(294), "one"
+    quota_refund(294)
+    quota_refund(294)
+    assert quota_used(294) == 0, "none"
+
+# With room for one entry only, no channel is made and none is counted.
+[[test]]
+fn test_channel_create_needs_room_for_both_handles()
+    install_cap_tables()
+    let table: *CapTable = cap_table_alloc(295)
+    assert table != null, "table"
+    for _ in 1..CAP_TABLE_SIZE
+        let filler: CapHandle = cap_table_insert(table, CAP_TYPE_GPU, CAP_RIGHT_WRITE, 0)
+        assert filler.index != 0xFFFFFFFF, "an entry"
+    let before: i32 = channels_open()
+    assert sys_channel_create(295).endpoint_a.index == 0xFFFFFFFF, "refused"
+    assert channels_open() == before and quota_used(295) == 0, "nothing is left behind"
+    assert table.active_count == CAP_TABLE_SIZE - 1, "nor an entry"
+
+# A wait finds a listed endpoint from its handle at each look: once the
+# handle is revoked it reports the peer gone, and never reads the endpoint.
+[[test]]
+fn test_a_wait_on_a_revoked_channel_handle_sees_the_peer_gone()
+    install_cap_tables()
+    let table: *CapTable = cap_table_alloc(296)
+    assert table != null, "table"
+    let handles: ChannelHandles = sys_channel_create(296)
+    let a: u64 = cap_handle_pack(handles.endpoint_a)
+    assert channel_handle_bits(296, a) == 0, "quiet"
+    assert channel_handle_bits(297, a) == EVENT_PEER_CLOSE, "another process holds no such handle"
+    assert cap_revoke(table, handles.endpoint_a), "revoked"
+    assert channel_handle_bits(296, a) == EVENT_PEER_CLOSE, "nothing more will come"

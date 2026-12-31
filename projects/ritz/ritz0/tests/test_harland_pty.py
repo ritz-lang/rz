@@ -33,6 +33,9 @@ KERNEL_SRC = PROJECTS / "harland" / "kernel" / "src"
 LDISC = KERNEL_SRC / "tty" / "ldisc.ritz"
 PTY = KERNEL_SRC / "tty" / "pty.ritz"
 ERRNO = KERNEL_SRC / "syscall" / "errno.ritz"
+# Each compiled as a module of its own, at its place in the tree.
+MODULES = ["syscall/errno.ritz", "tty/ldisc.ritz", "tty/pty.ritz", "sync/spin.ritz", "io.ritz",
+           "arch/x86_64/cpu_map.ritz"]
 
 # The kernel heap, as a bump pool: pty.ritz takes a pair's memory from it.
 HEAP_STUB = """\
@@ -55,15 +58,20 @@ import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_ptr, span_from_strview }
 import ritzlib.strview { StrView }
 import syscall.errno { Errno }
+import sync.spin { spin_held_count }
 import tty.ldisc { TTY_FLAGS_DEFAULT }
 import tty.pty { PtyEnd, PtyFg, PtySide, PtyWinsize, pty_create, pty_master, pty_slave,
     pty_hold, pty_release, pty_master_write, pty_master_read, pty_slave_read,
     pty_slave_write, pty_readable, pty_writable, pty_get_flags, pty_set_flags,
-    pty_set_fg, pty_fg, pty_take_intr,
+    pty_set_fg, pty_fg, pty_take_intr, pty_irqsave, PTY_HOLD_BYTES,
     pty_winsize, pty_set_winsize, pty_count, PTY_MAX,
     PTY_ROWS_DEFAULT, PTY_COLS_DEFAULT }
 
 var rbuf: [512]u8
+var g_paste: [2000]u8
+
+pub fn cpu_index() -> i32
+    0
 
 fn out(s: StrView) -> Span<u8>
     span_from_strview(s)
@@ -116,6 +124,8 @@ fn pair() -> i32
         Err(_) => -1
 
 fn main() -> i32
+    # Ring 3: the pairs' locks leave IF alone.
+    pty_irqsave(false)
     # A fresh pair: cooked and echoing, 24x80.
     let a: i32 = pair()
     if a < 0
@@ -247,6 +257,34 @@ fn main() -> i32
         pty_release(pty_slave(ids[m]))
     if pty_count() != 0
         return 39
+    # A paste goes in a bounded piece at a time, and none is lost.
+    let d: i32 = pair()
+    pty_set_flags(d, 0)
+    for k in 0..2000
+        g_paste[k] = (k % 251) as u8
+    let paste: Span<u8> = @g_paste
+    match pty_master_write(d, paste)
+        Ok(n) =>
+            if n != PTY_HOLD_BYTES
+                return 40
+        Err(_) => return 40
+    match pty_master_write(d, paste.from(PTY_HOLD_BYTES))
+        Ok(n) =>
+            if n != 2000 - PTY_HOLD_BYTES
+                return 41
+        Err(_) => return 41
+    var seen: i64 = 0
+    while seen < 2000
+        let n: i64 = read_slave(d, 512)
+        if n <= 0
+            return 42
+        for j in 0..n
+            if rbuf[j] != ((seen + j) % 251) as u8
+                return 42
+        seen += n
+    # Every path out of the module let its lock go.
+    if spin_held_count(0) != 0
+        return 43
     0
 """
 
@@ -290,25 +328,31 @@ CLAIMS = {
     37: "the count reaches PTY_MAX",
     38: "one more pair is refused with NFile",
     39: "freeing every pair empties the table",
+    40: "one master write takes PTY_HOLD_BYTES",
+    41: "the next takes the rest",
+    42: "the slave reads the whole paste in order",
+    43: "no path keeps the pair's lock",
 }
 
 
 @pytest.mark.integration
 def test_pty_pair(tmp_path):
     tree = tmp_path / "tree"
-    for src, rel in [(ERRNO, "syscall/errno.ritz"), (LDISC, "tty/ldisc.ritz"), (PTY, "tty/pty.ritz")]:
+    for rel in MODULES:
         (tree / rel).parent.mkdir(parents=True, exist_ok=True)
-        (tree / rel).write_text(src.read_text())
+        (tree / rel).write_text((KERNEL_SRC / rel).read_text())
     (tree / "mm").mkdir(exist_ok=True)
     (tree / "mm" / "heap.ritz").write_text(HEAP_STUB)
+    (tree / "boot_abi").mkdir()
+    (tree / "boot_abi" / "portio.ritz").write_text((PROJECTS / "harland/boot_abi/src/portio.ritz").read_text())
     (tmp_path / "t.ritz").write_text(PROGRAM)
     env = dict(os.environ, RITZ_PATH=f"{tree}:{RITZ_ROOT}:{tmp_path}")
     # Span.copy_from's memmove is ritzlib/str.ritz's, and the tests' StrView
     # helpers need span/strview, as the pipes host test links them.
     units = [(tmp_path / "t.ritz", "t", ())] + [
-        (tree / rel, Path(rel).stem, ("--no-runtime",)) for _, rel in
-        [(ERRNO, "syscall/errno.ritz"), (LDISC, "tty/ldisc.ritz"), (PTY, "tty/pty.ritz")]] + [
-        (tree / "mm" / "heap.ritz", "heap", ("--no-runtime",))] + [
+        (tree / rel, Path(rel).stem, ("--no-runtime",)) for rel in MODULES] + [
+        (tree / "mm" / "heap.ritz", "heap", ("--no-runtime",)),
+        (tree / "boot_abi" / "portio.ritz", "portio", ("--no-runtime",))] + [
         (RITZ_ROOT / "ritzlib" / name, name[:-5], ("--no-runtime",))
         for name in ("str.ritz", "span.ritz", "ascii.ritz", "strview.ritz")]
     objs = []
@@ -377,14 +421,14 @@ def test_pty_syscalls_numbered_and_registered():
     assert re.search(r"const SYS_TTY_SETWINSIZE: i64 = 0x606\b", sys)
 
 
-def test_pty_syscalls_run_on_the_bsp():
+def test_pty_syscalls_run_on_the_callers_cpu():
+    # Decided per call (syscall/callsite.ritz): PtyOpen is local while the
+    # table has room for its two fds, the calls that take an fd on a pty end.
     local = set(re.findall(r"syscall_mark_local\(Syscall\.(\w+)\)", ENTRY.read_text()))
-    reach = {"PtyOpen", "TtyGetwinsize", "TtySetwinsize", "Read", "Write", "Close", "Exit"}
+    assert "fs_pair_is_local()" in _fn(KERNEL_SRC / "syscall" / "callsite.ritz", "call_runs_local")
+    reach = {"PtyOpen", "TtyGetwinsize", "TtySetwinsize", "TtyGetattr", "TtySetattr", "TtySetfg", "Read", "Write", "Close"}
     assert not (local & reach), local & reach
-    # Poll parks on its caller's home (SYS_LOCAL), but reads the ptys on
-    # the BSP: poll_check moves there before poll_fill and back after.
-    check = _fn(POLL, "poll_check")
-    assert check.index("sched_forward()") < check.index("poll_fill(") < check.index("sched_return_home()")
+    assert "Poll" in local
 
 
 def test_read_write_close_route_pty_fds_before_the_console():
@@ -447,9 +491,9 @@ def test_pty_ctrl_c_reaches_its_foreground():
     assert "pty_set_fg(" in setfg
     for mode in ("TTY_FG_NONE", "TTY_FG_CHILDREN", "TTY_FG_PID"):
         assert mode in setfg, mode
-    runtime = (RUNTIME / "pty.ritz").read_text()
-    assert "fs_pty_end(" in _fn(RUNTIME / "pty.ritz", "pty_deliver_intr")
-    assert "proc_mark_exit_fg(" in _fn(RUNTIME / "pty.ritz", "pty_deliver_intr")
+    # the process table's marks are the BSP's
+    deliver = _fn(RUNTIME / "pty.ritz", "pty_deliver_intr")
+    assert deliver.index("sched_forward()") < deliver.index("proc_mark_exit_fg(") < deliver.index("sched_return_home()")
     assert "pty_deliver_intr(" in _fn(RUNTIME / "pty.ritz", "pty_write_wait")
 
 
@@ -462,4 +506,16 @@ def test_the_pty_table_is_sized_for_a_desktop():
     assert re.search(r"^var g_ptys: \[PTY_MAX\]\*Pty$", pty, re.M), \
         "one Pty per pair, allocated on open, indexed by the number pty_create returns"
     create = _fn(PTY, "pty_create")
-    assert "while i < PTY_MAX" in create and "Err(Errno.NFile)" in create
+    assert "in 0..PTY_MAX" in create and "Err(Errno.NFile)" in create
+
+
+def test_a_parked_pty_call_loses_no_wake():
+    # Announce, look again, then sleep: the other end may be on another CPU.
+    runtime = RUNTIME / "pty.ritz"
+    park = _fn(runtime, "pty_park")
+    steps = [park.index(s) for s in ("proc_block(BLOCK_PTY", "pty_ready(", "proc_unblock_current()", "sched_block()")]
+    assert steps == sorted(steps)
+    changed = _fn(runtime, "ptys_changed")
+    assert changed.index("fence()") < changed.index("proc_wake_tagged(")
+    for name, move in (("pty_read_wait", "PtyMove.Read"), ("pty_write_wait", "PtyMove.Write")):
+        assert f"pty_park(end, {move})" in _fn(runtime, name), name

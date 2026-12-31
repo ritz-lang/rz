@@ -179,12 +179,13 @@ Programs do not issue syscalls by hand. They call ritzlib (section 6).
 ### IPC and waiting
 
 - **Channels** come in pairs of endpoints. Each endpoint queues 16 messages
-  of up to 4080 bytes (plus a 16-byte header), and there are 256 channels
+  of up to 4080 bytes (plus a 16-byte header), and a process
+  may make 256 channels
   ([`K/ipc/channel.ritz`](../kernel/src/ipc/channel.ritz)). Send and receive
   never block; an empty receive is `-EAGAIN`. Capability handles do not
   travel in messages.
-- **Bulk data** goes through shared memory: `ShmCreate`/`ShmMap`, with at
-  most 16 objects ([`K/mm/shm.ritz`](../kernel/src/mm/shm.ritz)). Its
+- **Bulk data** goes through shared memory: `ShmCreate`/`ShmMap`, with a
+  fixed table of objects ([`K/mm/shm.ritz`](../kernel/src/mm/shm.ritz)). Its
   latches are `ShmWait`/`ShmNotify`. Driver and service rings are SPSC rings
   in such regions ([`RING1_DRIVER.md`](RING1_DRIVER.md)).
 - **One wait:** a process blocks on a set of IRQ latches, a deadline, pipes,
@@ -440,7 +441,7 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
 - **Not present:** `/dev` and `/proc` (devices are capabilities, process
   data is `/sys/proc`), and a mount table. `fs/vfs.ritz` is a stub that
   supplies only flags.
-- **Pipes** buffer 4 KiB each, with at most 64 system-wide
+- **Pipes** buffer 4 KiB each, with at most 256 system-wide
   ([`K/fs/pipe.ritz`](../kernel/src/fs/pipe.ritz)). [`VFS.md`](VFS.md) has
   the layering.
 

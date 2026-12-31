@@ -53,6 +53,25 @@
 # pixel. The stub holds no DISPLAY or INPUT capability, so the last three
 # answer Perm: only where each ran is under test. Exits 0.
 #
+# The four modes of the two-AP test (smp_user.ritz queues_local). RSI is
+# the role, 0 or 1, and the two roles run on different APs. Each exits 0, or
+# 1 at the first call or byte that was not as it should be.
+#
+# MODE_ECHO: role 0 writes a byte to fd 1 and reads it back from fd 0,
+# ECHO_ROUNDS times. Role 1 reads fd 0 and writes each byte to fd 1. Each
+# waits for the other every round.
+#
+# MODE_STREAM: role 0 writes STREAM_BYTES to fd 1 in chunks no power of two
+# long, each byte a function of its offset. Role 1 reads fd 0, checks every
+# byte, and must then read end of file.
+#
+# MODE_CHANNEL: FIRST_HANDLE is one endpoint of a channel. Role 0 sends a
+# numbered message and polls for its reply, ROUNDS times; role 1 answers.
+#
+# MODE_SHM: makes an shm object of its own, maps it and writes to it. Then
+# it maps FIRST_HANDLE, a page both roles hold, and they take turns to
+# raise its first word, ROUNDS times each.
+#
 # syscall_entry.s restores the callee-saved registers, so rbx, rbp and
 # r12-r15 survive every syscall.
 
@@ -64,10 +83,14 @@
 .equ SYS_FSTAT,           0x106
 .equ SYS_LSTAT,           0x11B
 .equ SYS_CLOCK_GETTIME,   0x502
+.equ SYS_IPC_SEND,        0x301
+.equ SYS_IPC_RECV,        0x302
 .equ SYS_FB_EPOCH,        0x703
 .equ SYS_FB_PRESENT,      0x707
 .equ SYS_INPUT_POLL,      0x806
 .equ SYS_INPUT_READ,      0x807
+.equ SYS_SHM_MAP,         0xA01
+.equ SYS_SHM_CREATE,      0xA04
 .equ SYS_SHM_WAIT,        0xA02
 .equ SYS_SHM_NOTIFY,      0xA03
 .equ SYS_SMP_USER,        0xF03
@@ -96,6 +119,20 @@
 .equ MODE_POOL_READ,      8
 .equ MODE_POOL_WRITE,     9
 .equ MODE_DISPLAY,        10
+.equ MODE_ECHO,           11
+.equ MODE_STREAM,         12
+.equ MODE_CHANNEL,        13
+.equ MODE_SHM,            14
+.equ ECHO_ROUNDS,         2000
+.equ ROUNDS,              2000
+.equ STREAM_CHUNK,        3001
+.equ STREAM_BYTES,        STREAM_CHUNK * 350
+.equ PAGE,                4096
+.equ FIRST_HANDLE,        1 << 32     # index 0, generation 1: a fresh table's first
+.equ MSG_LEN,             12          # a Message's header.payload_len
+.equ MSG_PAYLOAD,         16
+.equ NUMBER_LEN,          4
+.equ E_AGAIN,             -11
 .equ FS_N,                4
 .equ NULL_PATH_LEN,       9
 .equ NULL_WRITE,          16
@@ -134,6 +171,14 @@ smp_user_stub_start:
     je .Lsmp_pool_write
     cmpq $MODE_DISPLAY, %r12
     je .Lsmp_display
+    cmpq $MODE_ECHO, %r12
+    je .Lsmp_echo
+    cmpq $MODE_STREAM, %r12
+    je .Lsmp_stream
+    cmpq $MODE_CHANNEL, %r12
+    je .Lsmp_channel
+    cmpq $MODE_SHM, %r12
+    je .Lsmp_shm
     movl $SYS_SMP_USER_LOCAL, %eax
     movl $OP_WHERE, %edi
     syscall
@@ -642,6 +687,204 @@ smp_user_stub_start:
     syscall
     testq %rax, %rax
     jz .Lsmp_pool_wait_peer
+    ret
+
+# The two-AP modes: rbp is a page of buffer on the stack, r14 the exit
+# status, ebx the round.
+.Lsmp_echo:
+    call .Lsmp_queue_begin
+    movl $ECHO_ROUNDS, %ebx
+    testq %r13, %r13
+    jnz .Lsmp_echo_back
+.Lsmp_echo_ask:
+    movb %bl, (%rbp)
+    movl $1, %edx
+    call .Lsmp_put
+    cmpq $1, %rax
+    jne .Lsmp_user_exit
+    movb $0, (%rbp)
+    movl $1, %edx
+    call .Lsmp_get
+    cmpq $1, %rax
+    jne .Lsmp_user_exit
+    cmpb %bl, (%rbp)
+    jne .Lsmp_user_exit
+    decl %ebx
+    jnz .Lsmp_echo_ask
+    jmp .Lsmp_queue_good
+.Lsmp_echo_back:
+    movl $1, %edx
+    call .Lsmp_get
+    cmpq $1, %rax
+    jne .Lsmp_user_exit
+    movl $1, %edx
+    call .Lsmp_put
+    cmpq $1, %rax
+    jne .Lsmp_user_exit
+    decl %ebx
+    jnz .Lsmp_echo_back
+    jmp .Lsmp_queue_good
+
+.Lsmp_stream:                    # r15: the offset of the next byte
+    call .Lsmp_queue_begin
+    xorl %r15d, %r15d
+    testq %r13, %r13
+    jnz .Lsmp_stream_read
+.Lsmp_stream_write:
+    xorl %ebx, %ebx
+.Lsmp_stream_fill:
+    leaq (%r15, %rbx), %rdx
+    call .Lsmp_stream_byte
+    movb %al, (%rbp, %rbx)
+    incq %rbx
+    cmpq $STREAM_CHUNK, %rbx
+    jb .Lsmp_stream_fill
+    movl $STREAM_CHUNK, %edx
+    call .Lsmp_put
+    cmpq $STREAM_CHUNK, %rax
+    jne .Lsmp_user_exit
+    addq %rax, %r15
+    cmpq $STREAM_BYTES, %r15
+    jb .Lsmp_stream_write
+    jmp .Lsmp_queue_good
+.Lsmp_stream_read:
+    movl $PAGE, %edx
+    call .Lsmp_get
+    testq %rax, %rax
+    js .Lsmp_user_exit
+    jz .Lsmp_stream_end
+    movq %rax, %r12
+    xorl %ebx, %ebx
+.Lsmp_stream_check:
+    leaq (%r15, %rbx), %rdx
+    call .Lsmp_stream_byte
+    cmpb %al, (%rbp, %rbx)
+    jne .Lsmp_user_exit
+    incq %rbx
+    cmpq %r12, %rbx
+    jb .Lsmp_stream_check
+    addq %r12, %r15
+    jmp .Lsmp_stream_read
+.Lsmp_stream_end:
+    cmpq $STREAM_BYTES, %r15
+    jne .Lsmp_user_exit
+    jmp .Lsmp_queue_good
+
+.Lsmp_stream_byte:               # al: the byte at offset rdx
+    movq %rdx, %rax
+    shrq $8, %rdx
+    xorq %rdx, %rax
+    shrq $8, %rdx
+    xorq %rdx, %rax
+    ret
+
+.Lsmp_channel:
+    call .Lsmp_queue_begin
+    movl $ROUNDS, %ebx
+    testq %r13, %r13
+    jnz .Lsmp_channel_answer
+.Lsmp_channel_ask:
+    movl %ebx, MSG_PAYLOAD(%rbp)
+    movl $NUMBER_LEN, MSG_LEN(%rbp)
+    call .Lsmp_channel_send
+    testq %rax, %rax
+    jnz .Lsmp_user_exit
+    movl $0, MSG_PAYLOAD(%rbp)
+    call .Lsmp_channel_recv
+    cmpq $NUMBER_LEN, %rax
+    jne .Lsmp_user_exit
+    cmpl %ebx, MSG_PAYLOAD(%rbp)
+    jne .Lsmp_user_exit
+    decl %ebx
+    jnz .Lsmp_channel_ask
+    jmp .Lsmp_queue_good
+.Lsmp_channel_answer:
+    call .Lsmp_channel_recv
+    cmpq $NUMBER_LEN, %rax
+    jne .Lsmp_user_exit
+    call .Lsmp_channel_send
+    testq %rax, %rax
+    jnz .Lsmp_user_exit
+    decl %ebx
+    jnz .Lsmp_channel_answer
+    jmp .Lsmp_queue_good
+
+.Lsmp_channel_send:
+    movl $SYS_IPC_SEND, %eax
+    movabsq $FIRST_HANDLE, %rdi
+    movq %rbp, %rsi
+    syscall
+    ret
+
+.Lsmp_channel_recv:              # the payload's length, or an error
+    movl $SYS_IPC_RECV, %eax
+    movabsq $FIRST_HANDLE, %rdi
+    movq %rbp, %rsi
+    xorl %edx, %edx
+    syscall
+    cmpq $E_AGAIN, %rax
+    je .Lsmp_channel_recv
+    ret
+
+.Lsmp_shm:
+    call .Lsmp_queue_begin
+    movl $SYS_SHM_CREATE, %eax
+    movl $PAGE, %edi
+    syscall
+    testq %rax, %rax
+    jle .Lsmp_user_exit
+    movq %rax, %rdi
+    call .Lsmp_shm_map
+    testq %rax, %rax
+    jle .Lsmp_user_exit
+    movl $PAGE, (%rax)
+    cmpl $PAGE, (%rax)
+    jne .Lsmp_user_exit
+    movabsq $FIRST_HANDLE, %rdi
+    call .Lsmp_shm_map
+    testq %rax, %rax
+    jle .Lsmp_user_exit
+    movl %r13d, %ebx             # role 0 raises even words, role 1 odd ones
+.Lsmp_shm_wait:
+    pause
+    cmpl %ebx, (%rax)
+    jne .Lsmp_shm_wait
+    incl (%rax)
+    addl $2, %ebx
+    cmpl $2 * ROUNDS, %ebx
+    jb .Lsmp_shm_wait
+    jmp .Lsmp_queue_good
+
+.Lsmp_shm_map:                   # handle rdi, a page of it
+    movl $SYS_SHM_MAP, %eax
+    movl $PAGE, %esi
+    syscall
+    ret
+
+.Lsmp_queue_begin:               # the buffer, and exit status 1 until all is well
+    popq %rax
+    subq $PAGE, %rsp
+    movq %rsp, %rbp
+    movl $1, %r14d
+    pushq %rax
+    ret
+
+.Lsmp_queue_good:
+    xorl %r14d, %r14d
+    jmp .Lsmp_user_exit
+
+.Lsmp_put:                       # edx bytes of the buffer to fd 1
+    movl $SYS_WRITE, %eax
+    movl $1, %edi
+    movq %rbp, %rsi
+    syscall
+    ret
+
+.Lsmp_get:                       # up to edx bytes of fd 0 into the buffer
+    movl $SYS_READ, %eax
+    xorl %edi, %edi
+    movq %rbp, %rsi
+    syscall
     ret
 
 .global smp_user_stub_end

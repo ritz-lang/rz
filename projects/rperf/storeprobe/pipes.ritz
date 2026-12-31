@@ -1,0 +1,127 @@
+# pipes: the pipe round trip: a byte down one pipe to a child that sends it
+# back up another. Each side sleeps in its read until the other writes, so
+# a round trip is two writes, two reads and two wakes. With the sides on
+# two APs none of it needs the boot CPU, and the row's `fwd` says so.
+
+import ritzlib.command { Child, Command }
+import ritzlib.cpu { read_tsc }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, fd_stdin, fd_stdout, pipe }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import clock { TscClock }
+import part { Part, STOREPROBE }
+import report { emit_probe, emit_skipped }
+import seat { Count, Seat, home_of_pid }
+
+const PROBE: StrView = "pipe-pingpong"
+const ROUNDS: i64 = 20000
+const WARM_ROUNDS: i64 = 1000
+
+# Why a round trip did not finish.
+pub enum EchoError
+    Broken(Errno)               # a pipe refused, or ended early
+    Garbled                     # another byte came back
+
+impl EchoError
+    # The words for it in a message.
+    pub fn text(self: EchoError) -> StrView
+        match self
+            Broken(e) => e.message()
+            Garbled => "another byte came back"
+
+# The near ends of the two pipes to the side that answers.
+pub struct Line
+    there: Fd
+    back: Fd
+
+impl Drop for Line
+    fn drop(self: @&Line)
+        self.there.close_quiet()
+        self.back.close_quiet()
+
+impl Line
+    # Send `mark` and wait for it to come back.
+    pub fn round_trip(self: @Line, mark: u8) -> Result<(), EchoError>
+        let sent: [1]u8 = [mark]
+        match self.there.write_all(@sent)
+            Ok(_) => pass
+            Err(e) => return Err(EchoError.Broken(e))
+        var got: [1]u8 = [0]
+        match self.back.read_exact(@&got)
+            Ok(_) => pass
+            Err(e) => return Err(EchoError.Broken(e))
+        if got[0] != mark
+            return Err(EchoError.Garbled)
+        Ok(())
+
+    # The nanoseconds each of `rounds` round trips took, after `warm` untimed.
+    pub fn time(
+        self: @Line, clock: @TscClock, warm: i64, rounds: i64) -> Result<Vec<i64>, EchoError>
+        var took: Vec<i64> = vec_zeroed<i64>(rounds)
+        for i in 0..warm
+            self.round_trip((i & 0xFF) as u8)?
+        for i in 0..rounds
+            let began: u64 = read_tsc()
+            self.round_trip((i & 0xFF) as u8)?
+            took.set(i, clock.since(began))
+        Ok(took)
+
+# Send every byte of `input` back on `output`, one at a time, until it ends.
+pub fn echo_until_end(input: @Fd, output: @Fd) -> Result<(), Errno>
+    var byte: [1]u8 = [0]
+    while input.read(@&byte)? > 0
+        output.write_all(@byte)?
+    Ok(())
+
+# The child that echoes: its stdin to its stdout.
+pub fn echo_child() -> Result<(), Errno>
+    echo_until_end(@fd_stdin(), @fd_stdout())
+
+# A running echo child, and the line to it.
+struct Echo
+    child: Child
+    line: Line
+
+fn start_echo() -> Result<Echo, Errno>
+    var down: Pipe = pipe()?
+    defer down.read.close_quiet()
+    var up: Pipe = match pipe()
+        Ok(ends) => ends
+        Err(e) =>
+            down.write.close_quiet()
+            return Err(e)
+    defer up.write.close_quiet()
+    let line = Line { there: down.write, back: up.read }
+    var cmd: Command = Command.new(STOREPROBE)
+    cmd.arg(Part.Echo.word())
+    cmd.stdin_from(@down.read)
+    cmd.stdout_to(@up.write)
+    let child: Child = cmd.spawn()?
+    Ok(Echo { child: child, line: line })
+
+fn time_echo(clock: @TscClock, seat: @Seat) -> Result<(), Errno>
+    var echo: Echo = start_echo()?
+    let echo_home: i64 = home_of_pid(echo.child.pid())?
+    let before: Count = seat.forwards()
+    match echo.line.time(clock, WARM_ROUNDS, ROUNDS)
+        Ok(took) =>
+            var extra: String = seat.extra(before)
+            format_into(@&extra, " echo_home={echo_home}")
+            var times: Vec<i64> = took
+            emit_probe(PROBE, ROUNDS, @&times, extra.as_view())
+        Err(e) => emit_skipped(PROBE, e.text())
+    # The end of its input is the child's end.
+    echo.line.there.close()?
+    echo.child.wait()?
+    Ok(())
+
+# The pipe round trip between this process and a child, which the kernel
+# homes on another CPU when it can: its line, or why there is none.
+pub fn probe_pipes(clock: @TscClock, seat: @Seat)
+    match time_echo(clock, seat)
+        Ok(_) => pass
+        Err(e) => emit_skipped(PROBE, e.message())
