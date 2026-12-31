@@ -1,0 +1,205 @@
+# projects/ssh/test/test_server_elevate.ritz - a signature that approves one
+# elevation
+#
+# The challenge's bytes, field by field; that no signature made for a login,
+# another request or another challenge passes for it; and the exchange with
+# the client's agent, whose every answer is untrusted.
+
+import ritzlib.endian { endian_push_u32_be }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.server.elevate { Approval, ApprovalRefusal, ApprovalStep, Asked, challenge }
+import test.support.key_agent {
+    key, blob_of, push_field, framed, no_keys, one_key, two_keys, signature_reply, signed_by,
+    list_of, SIGN_REQUEST, AGENT_FAILURE,
+}
+import ssh.userauth.requests { signed_data }
+
+const SESSION: [32]u8 = [7; 32]
+const NONCE: [32]u8 = [9; 32]
+fn asked() -> Asked
+    Asked {
+        user: "indium", service: "sshd", action: "view control enable", command: "svc stop sshd",
+    }
+
+fn challenge_for(request: Asked, session_id: [32]u8, nonce: [32]u8) -> Vec<u8>
+    challenge(@request, session_id, nonce).unwrap()
+
+fn begun(allowed: u8) -> Approval
+    let request: Asked = asked()
+    Approval.begin(@request, SESSION, NONCE, list_of(allowed)).unwrap()
+
+fn answered(approval: @&Approval, reply: Vec<u8>) -> ApprovalStep
+    approval.feed(span_from_vec<u8>(@reply))
+
+# Feed `reply`, which must have the agent asked for a signature.
+[[test_helper]]
+fn asks_to_sign(approval: @&Approval, reply: Vec<u8>) -> Vec<u8>
+    match answered(approval, reply)
+        Send(request) => request
+        _ =>
+            assert false, "a sign request goes to the agent"
+            vec_new<u8>()
+
+[[test_helper]]
+fn refuses(step: ApprovalStep, wanted: StrView)
+    match step
+        Refused(why) =>
+            assert why.describe().eq(wanted), "the reason"
+        _ =>
+            assert false, "refused"
+
+[[test]]
+fn test_challenge_names_the_request_the_session_and_the_nonce() -> i32
+    let got: Vec<u8> = challenge_for(asked(), SESSION, NONCE)
+    var want: Vec<u8> = vec_new<u8>()
+    want.push_span("HARLAND-ELEVATE-V1".as_bytes())
+    push_field(@&want, @SESSION)
+    push_field(@&want, @NONCE)
+    push_field(@&want, "indium".as_bytes())
+    push_field(@&want, "sshd".as_bytes())
+    push_field(@&want, "view control enable".as_bytes())
+    push_field(@&want, "svc stop sshd".as_bytes())
+    let bytes: [u8] = span_from_vec<u8>(@got)
+    let expected: [u8] = span_from_vec<u8>(@want)
+    assert bytes.eq(@expected), "the encoding"
+    0
+
+# What a login signs starts with the session identifier's length, 32; the
+# challenge's first four bytes read as a length no identifier has.
+[[test]]
+fn test_challenge_is_never_what_a_login_signs() -> i32
+    let ours: Vec<u8> = challenge_for(asked(), SESSION, NONCE)
+    let blob: Vec<u8> = blob_of(1)
+    let login: Vec<u8> = signed_data(SESSION, "indium", "ssh-connection", "ssh-ed25519",
+                                     span_from_vec<u8>(@blob)).unwrap()
+    assert login.get(0) == 0, "a login's first byte is a small length's"
+    assert ours.get(0) == 'H', "the challenge's is not"
+    0
+
+[[test]]
+fn test_approval_takes_the_allowed_keys_signature() -> i32
+    var approval: Approval = begun(3)
+    let first: Vec<u8> = approval.first_request()
+    let hello: [u8] = [0, 0, 0, 1, 11]
+    assert span_from_vec<u8>(@first).eq(@hello), "it asks which keys the agent holds"
+    let request: Vec<u8> = asks_to_sign(@&approval, two_keys(2, 3))
+    let data: Vec<u8> = challenge_for(asked(), SESSION, NONCE)
+    var body: Vec<u8> = vec_new<u8>()
+    body.push(SIGN_REQUEST)
+    let blob: Vec<u8> = blob_of(3)
+    push_field(@&body, span_from_vec<u8>(@blob))
+    push_field(@&body, span_from_vec<u8>(@data))
+    endian_push_u32_be(@&body, 0)
+    let want: Vec<u8> = framed(body)
+    let wanted: [u8] = span_from_vec<u8>(@want)
+    assert span_from_vec<u8>(@request).eq(@wanted), "the allowed key, over the challenge"
+    let reply: Vec<u8> = signed_by(3, span_from_vec<u8>(@data))
+    match answered(@&approval, reply)
+        Approved(print) =>
+            assert print.as_view().eq(list_of(3).as_view()), "it says which key approved"
+        _ =>
+            assert false, "approved"
+    0
+
+[[test]]
+fn test_approval_takes_answers_split_at_every_byte() -> i32
+    var approval: Approval = begun(3)
+    let keys: Vec<u8> = one_key(3)
+    let all: [u8] = span_from_vec<u8>(@keys)
+    for i in 0..(all.len - 1)
+        match approval.feed(all[i..(i + 1)])
+            Waiting => pass
+            _ =>
+                assert false, "nothing happens before the whole answer"
+    match approval.feed(all[(all.len - 1)..all.len])
+        Send(_) => pass
+        _ =>
+            assert false, "the whole answer moves it on"
+    0
+
+[[test]]
+fn test_approval_refuses_an_agent_without_an_allowed_key() -> i32
+    var approval: Approval = begun(4)
+    refuses(answered(@&approval, two_keys(2, 3)), "no key allowed to elevate")
+    var none: Approval = begun(4)
+    refuses(answered(@&none, no_keys()), "no key allowed to elevate")
+    0
+
+[[test]]
+fn test_approval_refuses_a_signature_over_anything_else() -> i32
+    var other: Asked = asked()
+    other.service = "netd"
+    var action: Asked = asked()
+    action.action = "install"
+    let blob: Vec<u8> = blob_of(3)
+    var wrong: Vec<Vec<u8>> = vec_new<Vec<u8>>()
+    wrong.push(challenge_for(other, SESSION, NONCE))
+    wrong.push(challenge_for(action, SESSION, NONCE))
+    wrong.push(challenge_for(asked(), [8; 32], NONCE))
+    wrong.push(challenge_for(asked(), SESSION, [8; 32]))
+    wrong.push(signed_data(SESSION, "indium", "ssh-connection", "ssh-ed25519",
+                           span_from_vec<u8>(@blob)).unwrap())
+    for i in 0..wrong.len()
+        var approval: Approval = begun(3)
+        let _ = asks_to_sign(@&approval, one_key(3))
+        let reply: Vec<u8> = signed_by(3, span_from_vec<u8>(@wrong[i]))
+        refuses(answered(@&approval, reply), "the signature does not verify")
+    0
+
+[[test]]
+fn test_approval_refuses_another_keys_or_a_malformed_signature() -> i32
+    let data: Vec<u8> = challenge_for(asked(), SESSION, NONCE)
+    let bytes: [u8] = span_from_vec<u8>(@data)
+    var another: Approval = begun(3)
+    let _ = asks_to_sign(@&another, two_keys(3, 2))
+    refuses(answered(@&another, signed_by(2, bytes)), "the signature does not verify")
+    var short: Approval = begun(3)
+    let _ = asks_to_sign(@&short, one_key(3))
+    refuses(answered(@&short, signature_reply("ssh-ed25519", bytes[0..63])),
+            "the signature does not verify")
+    var named: Approval = begun(3)
+    let _ = asks_to_sign(@&named, one_key(3))
+    let signature: [64]u8 = key(3).sign(bytes)
+    refuses(answered(@&named, signature_reply("ssh-rsa", @signature)),
+            "the signature does not verify")
+    0
+
+[[test]]
+fn test_approval_says_when_the_user_or_the_agent_said_no() -> i32
+    var body: Vec<u8> = vec_new<u8>()
+    body.push(AGENT_FAILURE)
+    let no: Vec<u8> = framed(body)
+    var approval: Approval = begun(3)
+    let _ = asks_to_sign(@&approval, one_key(3))
+    refuses(answered(@&approval, no), "the agent refused to sign")
+    0
+
+[[test]]
+fn test_approval_refuses_an_answer_that_is_none() -> i32
+    var huge: Approval = begun(3)
+    var length: Vec<u8> = vec_new<u8>()
+    endian_push_u32_be(@&length, 0xFFFF_FFFF)
+    refuses(answered(@&huge, length), "the agent's answer is malformed")
+    var early: Approval = begun(3)
+    let data: Vec<u8> = challenge_for(asked(), SESSION, NONCE)
+    let signature: Vec<u8> = signed_by(3, span_from_vec<u8>(@data))
+    refuses(answered(@&early, signature), "the agent's answer is malformed")
+    var twice: Approval = begun(3)
+    var both: Vec<u8> = one_key(3)
+    let again: Vec<u8> = one_key(3)
+    both.push_span(span_from_vec<u8>(@again))
+    refuses(answered(@&twice, both), "the agent's answer is malformed")
+    0
+
+# Once it has an answer, nothing more changes it.
+[[test]]
+fn test_approval_is_over_after_its_answer() -> i32
+    var approval: Approval = begun(4)
+    refuses(answered(@&approval, one_key(3)), "no key allowed to elevate")
+    refuses(answered(@&approval, one_key(4)), "the agent's answer is malformed")
+    0

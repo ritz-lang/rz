@@ -1,0 +1,231 @@
+# projects/ssh/lib/server/agent_channel.ritz - sshd's own channel to the
+# client's agent
+#
+# A client that forwards its agent says so on the session channel
+# (`auth-agent-req@openssh.com`); the server may then open an
+# `auth-agent@openssh.com` channel to it (OpenSSH's PROTOCOL.agent). sshd
+# opens one for each elevation, for itself: its bytes are the driver's, and
+# no socket or descriptor for it exists that a program of the session could
+# use. One is open at a time; `open` while the last still closes waits for
+# that.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import ssh.agent { AGENT_LENGTH_BYTES, AGENT_MAX_MESSAGE }
+import ssh.connection.messages { encode_channel_open, encode_close, encode_data }
+import ssh.wire { WireError }
+
+# The server's number for the channel; the session has 0.
+pub const AGENT_CHANNEL: u32 = 1
+# The two longest answers an approval may take. The window is never granted
+# again, so it is all an agent can send.
+pub const AGENT_WINDOW: i64 = 2 * (AGENT_MAX_MESSAGE + AGENT_LENGTH_BYTES)
+const AGENT_KIND: StrView = "auth-agent@openssh.com"
+const MAX_PACKET: i64 = 32_768
+
+# What the driver hears of the channel.
+pub enum AgentEvent
+    Opened                       # the agent takes requests
+    Data(Vec<u8>)                # bytes from the agent
+    Gone                         # refused, or closed by the client
+
+# Why a message for the channel ends the connection.
+pub enum AgentChannelError
+    NotOpen                      # the channel is in no state to take it
+    WindowExceeded               # more than AGENT_WINDOW, or an empty maximum packet
+    Wire(WireError)              # an outgoing message could not be built
+
+enum AgentState
+    Closed
+    Opening                      # asked for, not confirmed
+    Abandoned                    # closed before it was confirmed
+    Open
+    Closing                      # our CLOSE is sent, the client's is owed
+
+pub struct AgentChannel
+    forwarded: bool              # the client offered its agent
+    state: AgentState
+    reopen: bool                 # open again once this one has closed
+    peer: u32                    # the client's number for the channel
+    peer_window: i64
+    peer_max_packet: i64
+    received: i64
+    pending: Vec<u8>             # bytes waiting for the client's window
+    messages: Vec<Vec<u8>>       # payloads for the transport
+    events: Vec<AgentEvent>
+
+impl AgentChannel
+    pub fn new() -> AgentChannel
+        AgentChannel {
+            forwarded: false, state: AgentState.Closed, reopen: false, peer: 0,
+            peer_window: 0, peer_max_packet: 0, received: 0, pending: vec_new<u8>(),
+            messages: vec_new<Vec<u8>>(), events: vec_new<AgentEvent>(),
+        }
+
+    # The client forwards its agent.
+    pub fn offer(self: @&AgentChannel)
+        self.forwarded = true
+
+    # Whether the client forwards its agent, so that `open` may work.
+    pub fn is_offered(self: @AgentChannel) -> bool
+        self.forwarded
+
+    # The next payload to send, moved out.
+    pub fn take_message(self: @&AgentChannel) -> Option<Vec<u8>>
+        if self.messages.is_empty()
+            return None
+        Some(self.messages.remove(0))
+
+    # The next event for the driver, moved out.
+    pub fn next_event(self: @&AgentChannel) -> Option<AgentEvent>
+        if self.events.is_empty()
+            return None
+        Some(self.events.remove(0))
+
+    # Ask the client for a channel to its agent: an Opened or a Gone follows.
+    # False, and nothing asked, when it forwards none or one is in use.
+    pub fn open(self: @&AgentChannel) -> Result<bool, AgentChannelError>
+        if not self.forwarded or self.reopen
+            return Ok(false)
+        match self.state
+            Closed =>
+                self.ask()?
+                Ok(true)
+            Abandoned | Closing =>
+                self.reopen = true
+                Ok(true)
+            Opening | Open => Ok(false)
+
+    # Send `data` to the agent as the client's window admits it.
+    pub fn write(self: @&AgentChannel, data: [u8]) -> Result<(), AgentChannelError>
+        if not self.is_open()
+            return Ok(())
+        self.pending.push_span(data)
+        self.flush()
+
+    # Done with the channel: nothing more of it reaches the driver.
+    pub fn close(self: @&AgentChannel) -> Result<(), AgentChannelError>
+        self.events.clear()
+        self.reopen = false
+        match self.state
+            Closed | Abandoned | Closing => Ok(())
+            Opening =>
+                self.state = AgentState.Abandoned
+                Ok(())
+            Open => self.start_closing()
+
+    # The client confirmed the channel, as its number `sender`.
+    pub fn confirmed(self: @&AgentChannel, sender: u32, window: u32,
+                     max_packet: u32) -> Result<(), AgentChannelError>
+        let wanted: bool = match self.state
+            Opening => true
+            Abandoned => false
+            Closed | Open | Closing => return Err(AgentChannelError.NotOpen)
+        if max_packet == 0
+            return Err(AgentChannelError.WindowExceeded)
+        self.peer = sender
+        self.peer_window = window as i64
+        let offered: i64 = max_packet as i64
+        self.peer_max_packet = if offered < MAX_PACKET then offered else MAX_PACKET
+        self.received = 0
+        if not wanted
+            return self.start_closing()
+        self.state = AgentState.Open
+        self.events.push(AgentEvent.Opened)
+        Ok(())
+
+    # The client would not open the channel.
+    pub fn refused(self: @&AgentChannel) -> Result<(), AgentChannelError>
+        match self.state
+            Opening =>
+                self.events.push(AgentEvent.Gone)
+                self.closed()
+            Abandoned => self.closed()
+            Closed | Open | Closing => Err(AgentChannelError.NotOpen)
+
+    # `bytes` more may be sent.
+    pub fn adjusted(self: @&AgentChannel, bytes: u32) -> Result<(), AgentChannelError>
+        self.check_live()?
+        self.peer_window += bytes as i64
+        self.flush()
+
+    # The agent sent `data`.
+    pub fn took(self: @&AgentChannel, data: [u8]) -> Result<(), AgentChannelError>
+        self.check_live()?
+        if data.len > AGENT_WINDOW - self.received
+            return Err(AgentChannelError.WindowExceeded)
+        self.received += data.len
+        if self.is_open()
+            var bytes: Vec<u8> = vec_new<u8>()
+            bytes.push_span(data)
+            self.events.push(AgentEvent.Data(bytes))
+        Ok(())
+
+    # The agent will send no more: an answer still owed never comes.
+    pub fn ended(self: @&AgentChannel) -> Result<(), AgentChannelError>
+        self.check_live()?
+        if self.is_open()
+            self.events.push(AgentEvent.Gone)
+            return self.start_closing()
+        Ok(())
+
+    # The client closed the channel.
+    pub fn peer_closed(self: @&AgentChannel) -> Result<(), AgentChannelError>
+        self.check_live()?
+        if self.is_open()
+            self.events.push(AgentEvent.Gone)
+            self.start_closing()?
+        self.closed()
+
+    # Whether a message for the channel's number is for this one.
+    pub fn check_live(self: @AgentChannel) -> Result<(), AgentChannelError>
+        match self.state
+            Open | Closing => Ok(())
+            Closed | Opening | Abandoned => Err(AgentChannelError.NotOpen)
+
+    fn is_open(self: @AgentChannel) -> bool
+        match self.state
+            Open => true
+            Closed | Opening | Abandoned | Closing => false
+
+    fn ask(self: @&AgentChannel) -> Result<(), AgentChannelError>
+        self.state = AgentState.Opening
+        self.queue(encode_channel_open(AGENT_KIND, AGENT_CHANNEL, AGENT_WINDOW as u32,
+                                       MAX_PACKET as u32))
+
+    fn start_closing(self: @&AgentChannel) -> Result<(), AgentChannelError>
+        self.pending.clear()
+        self.state = AgentState.Closing
+        self.queue(encode_close(self.peer))
+
+    # Nothing of the channel is left; open the next if one waits.
+    fn closed(self: @&AgentChannel) -> Result<(), AgentChannelError>
+        self.state = AgentState.Closed
+        if not self.reopen
+            return Ok(())
+        self.reopen = false
+        self.ask()
+
+    fn flush(self: @&AgentChannel) -> Result<(), AgentChannelError>
+        while self.pending.len() > 0 and self.peer_window > 0 and self.is_open()
+            var chunk: i64 = self.pending.len()
+            if chunk > self.peer_window
+                chunk = self.peer_window
+            if chunk > self.peer_max_packet
+                chunk = self.peer_max_packet
+            let head: Vec<u8> = self.pending.slice(0, chunk)
+            self.queue(encode_data(self.peer, span_from_vec<u8>(@head)))?
+            self.pending = self.pending.slice(chunk, self.pending.len())
+            self.peer_window -= chunk
+        Ok(())
+
+    fn queue(self: @&AgentChannel,
+             built: Result<Vec<u8>, WireError>) -> Result<(), AgentChannelError>
+        match built
+            Ok(payload) =>
+                self.messages.push(payload)
+                Ok(())
+            Err(error) => Err(AgentChannelError.Wire(error))

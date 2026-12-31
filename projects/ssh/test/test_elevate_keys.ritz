@@ -1,0 +1,162 @@
+# projects/ssh/test/test_elevate_keys.ritz - which keys may approve an elevation
+#
+# The list holds fingerprints, one a line. A key is allowed only by a line
+# whose first word is exactly its fingerprint, and allowing a key keeps
+# whatever the list already says.
+
+import ritzlib.fs { path_join, read_file, stat, write_file }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.gvec { Vec }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import ssh.elevate_keys { AllowError, allow_key, is_allowed_in }
+import ssh.keyfile { Ed25519Key }
+import ssh.pubkey { fingerprint }
+
+const MODE_BITS: i32 = 511          # 0777
+const PRIVATE_FILE: i32 = 384       # 0600
+
+fn key(seed: u8) -> Ed25519Key
+    Ed25519Key.from_seed([seed; 32], "user@host")
+
+fn blob_of(seed: u8) -> Vec<u8>
+    key(seed).public_blob().unwrap()
+
+fn line_of(seed: u8) -> String
+    key(seed).public_line().unwrap()
+
+fn print_of(seed: u8) -> String
+    let blob: Vec<u8> = blob_of(seed)
+    fingerprint(span_from_vec<u8>(@blob))
+
+fn allows(text: StrView, seed: u8) -> bool
+    let blob: Vec<u8> = blob_of(seed)
+    is_allowed_in(text, span_from_vec<u8>(@blob))
+
+[[test_helper]]
+fn text_of(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the list was written"
+            string_new()
+
+[[test_helper]]
+fn allowed(path: StrView, line: StrView) -> bool
+    match allow_key(path, line)
+        Ok(added) => added
+        Err(_) =>
+            assert false, "the key is allowed"
+            false
+
+[[test]]
+fn test_is_allowed_in_finds_a_listed_fingerprint() -> i32
+    var text: String = string_new()
+    let first: String = print_of(2)
+    let second: String = print_of(3)
+    format_into(@&text, "# who may elevate\n\n{first.as_view()} laptop\n  {second.as_view()}")
+    assert allows(text.as_view(), 2), "a line with a comment"
+    assert allows(text.as_view(), 3), "an indented last line with no newline"
+    assert not allows(text.as_view(), 4), "a key not listed"
+    0
+
+[[test]]
+fn test_is_allowed_in_refuses_what_is_not_the_whole_fingerprint() -> i32
+    let print: String = print_of(5)
+    let whole: StrView = print.as_view()
+    assert not allows("", 5), "an empty list"
+    assert not allows(whole.take(whole.len - 1), 5), "a prefix of it"
+    assert not allows(whole.skip("SHA256:".len), 5), "no digest name"
+    var text: String = string_new()
+    format_into(@&text, "{whole}x\n#{whole}\nlaptop {whole}\n")
+    assert not allows(text.as_view(), 5), "a longer word, a comment, a second word"
+    let line: String = line_of(5)
+    assert not allows(line.as_view(), 5), "a public key line is no fingerprint"
+    0
+
+[[test]]
+fn test_allow_key_writes_a_private_list_that_allows_it() -> i32
+    let dir = TempDir.new().unwrap()
+    let list: String = path_join(path_join(dir.path(), "sshd").as_view(), "elevate_keys")
+    let line: String = line_of(6)
+    assert allowed(list.as_view(), line.as_view()), "a new key is added"
+    let text: String = text_of(list.as_view())
+    assert allows(text.as_view(), 6), "the key"
+    assert not allows(text.as_view(), 7), "no other"
+    assert text.as_view().contains("user@host"), "the key's comment names it"
+    assert (stat(list.as_view()).unwrap().type_mode() & MODE_BITS) == PRIVATE_FILE
+    0
+
+[[test]]
+fn test_allow_key_keeps_the_list_and_adds_a_key_once() -> i32
+    let dir = TempDir.new().unwrap()
+    let list: String = path_join(dir.path(), "elevate_keys")
+    let old: String = print_of(8)
+    write_file(list.as_view(), old.as_view()).unwrap()     # no newline at its end
+    let line: String = line_of(9)
+    assert allowed(list.as_view(), line.as_view()), "added"
+    let once: String = text_of(list.as_view())
+    assert allows(once.as_view(), 8) and allows(once.as_view(), 9), "both keys"
+    assert not allowed(list.as_view(), line.as_view()), "already there"
+    assert text_of(list.as_view()).as_view().eq(once.as_view()), "nothing written twice"
+    0
+
+[[test]]
+fn test_allow_key_refuses_what_is_no_ed25519_key_line() -> i32
+    let dir = TempDir.new().unwrap()
+    let list: String = path_join(dir.path(), "elevate_keys")
+    let line: String = line_of(10)
+    var other: String = string_new()
+    format_into(@&other, "ssh-rsa {line.as_view().skip(12)}")
+    var mislabelled: String = string_new()
+    format_into(@&mislabelled, "ssh-ed25519 AAAAB3NzaC1yc2E= rsa")
+    for text in ["", "ssh-ed25519", "ssh-ed25519 !!!", other.as_view(), mislabelled.as_view()]
+        match allow_key(list.as_view(), text)
+            Ok(_) =>
+                assert false, "not a key line"
+            Err(e) =>
+                match e
+                    NotAKey => pass
+                    _ =>
+                        assert false, "refused as no key"
+    assert read_file(list.as_view()).is_err(), "nothing was written"
+    0
+
+# A second line in the text would be a second key allowed.
+[[test]]
+fn test_allow_key_refuses_more_than_one_line() -> i32
+    let dir = TempDir.new().unwrap()
+    let list: String = path_join(dir.path(), "elevate_keys")
+    let line: String = line_of(12)
+    let other: String = print_of(13)
+    var two: String = string_new()
+    format_into(@&two, "{line.as_view()}\n{other.as_view()} smuggled")
+    match allow_key(list.as_view(), two.as_view())
+        Ok(_) =>
+            assert false, "two lines are no key line"
+        Err(_) => pass
+    assert read_file(list.as_view()).is_err(), "nothing was written"
+    0
+
+[[test]]
+fn test_allow_key_says_when_the_list_cannot_be_kept() -> i32
+    let dir = TempDir.new().unwrap()
+    let line: String = line_of(11)
+    # A directory where the list should be can't be read as one.
+    match allow_key(dir.path(), line.as_view())
+        Ok(_) =>
+            assert false, "a directory is no list"
+        Err(e) =>
+            match e
+                Unreadable(_) => pass
+                _ =>
+                    assert false, "unreadable"
+    let file: String = path_join(dir.path(), "file")
+    write_file(file.as_view(), "x").unwrap()
+    match allow_key(path_join(file.as_view(), "elevate_keys").as_view(), line.as_view())
+        Ok(_) =>
+            assert false, "a file has no entries"
+        Err(_) => pass
+    0

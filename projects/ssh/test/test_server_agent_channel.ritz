@@ -1,0 +1,243 @@
+# projects/ssh/test/test_server_agent_channel.ritz - sshd's channel to the
+# client's agent
+#
+# Canned client payloads against SessionChannel: the channel is asked for
+# only once the client offers its agent, its bytes come back as Agent events
+# and never as the program's input, and what the client may send on it is
+# bounded.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+import ssh.connection.messages {
+    ConnectionMessage, OpenFailureReason, encode_channel_open, encode_channel_request,
+    encode_close, encode_data, encode_eof, encode_open_confirmation, encode_open_failure,
+    encode_window_adjust
+}
+import ssh.server.agent_channel { AGENT_CHANNEL, AGENT_WINDOW, AgentEvent }
+import ssh.server.channel { ChannelError, SESSION_MAX_PACKET, SessionChannel, SessionEvent }
+
+const CLIENT_SESSION: u32 = 7
+const CLIENT_AGENT: u32 = 4
+const AGENT_REQUEST: StrView = "auth-agent-req@openssh.com"
+
+fn sent(channel: @&SessionChannel, payload: Vec<u8>) -> Result<(), ChannelError>
+    channel.handle(span_from_vec<u8>(@payload))
+
+[[test_helper]]
+fn feed(channel: @&SessionChannel, payload: Vec<u8>)
+    match sent(channel, payload)
+        Ok(_) => pass
+        Err(_) =>
+            assert false, "the channel takes the message"
+
+fn plain_request(name: StrView) -> Vec<u8>
+    let none: Vec<u8> = vec_new<u8>()
+    encode_channel_request(0, name, true, span_from_vec<u8>(@none)).unwrap()
+
+# What the server queued: the agent channel's opens, closes and data bytes,
+# and how many messages of any other kind.
+struct Queued
+    opens: i64
+    closes: i64
+    data: i64
+    others: i64
+
+fn drain(channel: @&SessionChannel) -> Queued
+    var got = Queued { opens: 0, closes: 0, data: 0, others: 0 }
+    loop
+        let payload: Vec<u8> = match channel.take_message()
+            Some(p) => p
+            None => return got
+        match ConnectionMessage.parse(span_from_vec<u8>(@payload)).unwrap()
+            ChannelOpen(kind, sender, _, _) =>
+                if kind.eq("auth-agent@openssh.com") and sender == AGENT_CHANNEL
+                    got.opens += 1
+            Close(recipient) =>
+                if recipient == CLIENT_AGENT
+                    got.closes += 1
+            Data(recipient, data) =>
+                if recipient == CLIENT_AGENT
+                    got.data += data.len
+            _ =>
+                got.others += 1
+
+# The next event as a word: what the driver would act on.
+fn next_word(channel: @&SessionChannel) -> StrView
+    match channel.next_event()
+        Some(event) =>
+            match event
+                Agent(of) =>
+                    match of
+                        Opened => "opened"
+                        Data(_) => "data"
+                        Gone => "gone"
+                Input(_) => "input"
+                _ => "other"
+        None => "none"
+
+# A session whose client forwards its agent.
+[[test_helper]]
+fn offering() -> SessionChannel
+    var channel: SessionChannel = SessionChannel.new()
+    feed(@&channel, encode_channel_open("session", CLIENT_SESSION, 65536, 32768).unwrap())
+    feed(@&channel, plain_request(AGENT_REQUEST))
+    let _ = drain(@&channel)
+    channel
+
+fn confirmation(window: u32) -> Vec<u8>
+    encode_open_confirmation(AGENT_CHANNEL, CLIENT_AGENT, window, 32768).unwrap()
+
+# `offering`, its agent channel open with `window` to send in.
+[[test_helper]]
+fn connected(window: u32) -> SessionChannel
+    var channel: SessionChannel = offering()
+    assert channel.open_agent().unwrap(), "asked for"
+    let _ = drain(@&channel)
+    feed(@&channel, confirmation(window))
+    assert next_word(@&channel).eq("opened"), "open"
+    channel
+
+fn bytes(n: i64) -> Vec<u8>
+    vec_zeroed<u8>(n)
+
+[[test]]
+fn test_agent_channel_opens_only_when_the_client_offers_its_agent() -> i32
+    var silent: SessionChannel = SessionChannel.new()
+    feed(@&silent, encode_channel_open("session", CLIENT_SESSION, 65536, 32768).unwrap())
+    let _ = drain(@&silent)
+    assert not silent.agent_offered(), "nothing offered"
+    assert not silent.open_agent().unwrap(), "nothing to open"
+    assert drain(@&silent).opens == 0, "and nothing asked"
+    var channel: SessionChannel = offering()
+    assert channel.agent_offered(), "offered"
+    assert drain(@&channel).opens == 0, "an offer opens nothing by itself"
+    assert channel.open_agent().unwrap(), "asked for"
+    assert drain(@&channel).opens == 1, "one open"
+    assert not channel.open_agent().unwrap(), "one at a time"
+    0
+
+[[test]]
+fn test_agent_channel_is_not_offered_after_the_program_starts() -> i32
+    var channel: SessionChannel = SessionChannel.new()
+    feed(@&channel, encode_channel_open("session", CLIENT_SESSION, 65536, 32768).unwrap())
+    feed(@&channel, plain_request("shell"))
+    feed(@&channel, plain_request(AGENT_REQUEST))
+    assert not channel.agent_offered(), "too late"
+    0
+
+[[test]]
+fn test_agent_channel_bytes_are_never_the_programs() -> i32
+    var channel: SessionChannel = connected(65536)
+    let answer: Vec<u8> = bytes(9)
+    feed(@&channel, encode_data(AGENT_CHANNEL, span_from_vec<u8>(@answer)).unwrap())
+    assert next_word(@&channel).eq("data"), "the driver's"
+    assert next_word(@&channel).eq("none"), "and nobody else's"
+    feed(@&channel, encode_data(0, span_from_vec<u8>(@answer)).unwrap())
+    assert next_word(@&channel).eq("input"), "the session's own still is"
+    0
+
+[[test]]
+fn test_agent_channel_sends_as_the_clients_window_admits() -> i32
+    var channel: SessionChannel = connected(10)
+    let request: Vec<u8> = bytes(25)
+    channel.write_agent(span_from_vec<u8>(@request)).unwrap()
+    assert drain(@&channel).data == 10, "the window"
+    feed(@&channel, encode_window_adjust(AGENT_CHANNEL, 100).unwrap())
+    assert drain(@&channel).data == 15, "the rest"
+    0
+
+[[test]]
+fn test_agent_channel_says_when_the_client_will_not_open_it() -> i32
+    var channel: SessionChannel = offering()
+    assert channel.open_agent().unwrap(), "asked for"
+    let reason: OpenFailureReason = OpenFailureReason.ConnectFailed
+    feed(@&channel, encode_open_failure(AGENT_CHANNEL, reason, "no agent").unwrap())
+    assert next_word(@&channel).eq("gone"), "refused"
+    assert channel.open_agent().unwrap(), "it may be asked again"
+    0
+
+[[test]]
+fn test_agent_channel_is_gone_once_the_client_ends_it() -> i32
+    var closed: SessionChannel = connected(65536)
+    feed(@&closed, encode_close(AGENT_CHANNEL).unwrap())
+    assert next_word(@&closed).eq("gone"), "closed"
+    assert drain(@&closed).closes == 1, "answered with ours"
+    var ended: SessionChannel = connected(65536)
+    feed(@&ended, encode_eof(AGENT_CHANNEL).unwrap())
+    assert next_word(@&ended).eq("gone"), "no answer will come"
+    assert drain(@&ended).closes == 1, "so it is closed"
+    feed(@&ended, encode_close(AGENT_CHANNEL).unwrap())
+    assert drain(@&ended).closes == 0, "once"
+    assert next_word(@&ended).eq("none"), "and said once"
+    0
+
+[[test]]
+fn test_agent_channel_closed_by_the_driver_says_nothing_more() -> i32
+    var channel: SessionChannel = connected(65536)
+    channel.close_agent().unwrap()
+    assert drain(@&channel).closes == 1, "closed"
+    let late: Vec<u8> = bytes(3)
+    feed(@&channel, encode_data(AGENT_CHANNEL, span_from_vec<u8>(@late)).unwrap())
+    assert next_word(@&channel).eq("none"), "a late answer is dropped"
+    assert channel.open_agent().unwrap(), "the next waits for the client's close"
+    assert drain(@&channel).opens == 0, "not yet"
+    feed(@&channel, encode_close(AGENT_CHANNEL).unwrap())
+    assert drain(@&channel).opens == 1, "now"
+    0
+
+# Closed before the client confirmed it: the confirmation is answered with a
+# close, and what was not wanted is never reported open.
+[[test]]
+fn test_agent_channel_abandoned_while_opening_is_closed() -> i32
+    var channel: SessionChannel = offering()
+    assert channel.open_agent().unwrap(), "asked for"
+    channel.close_agent().unwrap()
+    let _ = drain(@&channel)
+    feed(@&channel, confirmation(65536))
+    assert drain(@&channel).closes == 1, "closed as soon as it opens"
+    assert next_word(@&channel).eq("none"), "and not reported"
+    0
+
+[[test]]
+fn test_agent_channel_takes_no_more_than_its_window() -> i32
+    var channel: SessionChannel = connected(65536)
+    let chunk: Vec<u8> = bytes(SESSION_MAX_PACKET)
+    var taken: i64 = 0
+    while taken + SESSION_MAX_PACKET <= AGENT_WINDOW
+        feed(@&channel, encode_data(AGENT_CHANNEL, span_from_vec<u8>(@chunk)).unwrap())
+        taken += SESSION_MAX_PACKET
+    match sent(@&channel, encode_data(AGENT_CHANNEL, span_from_vec<u8>(@chunk)).unwrap())
+        Ok(_) =>
+            assert false, "past the window"
+        Err(e) =>
+            match e
+                WindowExceeded => pass
+                _ =>
+                    assert false, "the window is named"
+    0
+
+[[test_helper]]
+fn is_stray(result: Result<(), ChannelError>)
+    match result
+        Ok(_) =>
+            assert false, "no such channel is open"
+        Err(e) =>
+            match e
+                UnknownChannel(number) =>
+                    assert number == AGENT_CHANNEL
+                _ =>
+                    assert false, "UnknownChannel"
+
+[[test]]
+fn test_agent_channel_messages_need_an_open_channel() -> i32
+    let data: Vec<u8> = bytes(1)
+    let view: [u8] = span_from_vec<u8>(@data)
+    var channel: SessionChannel = offering()
+    is_stray(sent(@&channel, encode_data(AGENT_CHANNEL, view).unwrap()))
+    is_stray(sent(@&channel, encode_eof(AGENT_CHANNEL).unwrap()))
+    is_stray(sent(@&channel, encode_close(AGENT_CHANNEL).unwrap()))
+    is_stray(sent(@&channel, encode_window_adjust(AGENT_CHANNEL, 1).unwrap()))
+    is_stray(sent(@&channel, confirmation(1)))
+    0

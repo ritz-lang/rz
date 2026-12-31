@@ -9,7 +9,9 @@
 # and TERM set. When the client asked for a terminal the program
 # runs on a new pty sized as asked; otherwise its stdin and stdout are pipes
 # and its stderr shares stdout. It starts in the home, or in / when that
-# can't be entered: sshd logs why, and a terminal shows it too. sshd's
+# can't be entered: sshd logs why, and a terminal shows it too. Its shell
+# is seeded with an elevation endpoint (sshd_elevation.ritz) first of all, and
+# told so in the environment, which rzsh passes on to every command. sshd's
 # handles of all it gave are revoked when the session ends, and with them
 # every copy the program made.
 
@@ -29,6 +31,7 @@ import ritzlib.sys { Winsize }
 import ritzlib.term { Pty, pty_open, set_winsize }
 import ritzlib.timedread { wait_readable }
 
+import lib.elevate { ELEVATE_SEED_VAR }
 import lib.session_grants { seed_session_caps }
 import lib.start_dir { enter_home }
 import lib.view { Scratch, ViewError, revoke_all, session_view }
@@ -40,6 +43,9 @@ import sshd_accounts { LoginAccount }
 pub const SHELL: StrView = "/bin/rzsh"
 const DEFAULT_TERM: StrView = "dumb"
 const MAX_DIM: u32 = 1000
+# The seed that is the shell's elevation endpoint. rzsh seeds its own at the
+# same place in every command, since a session over ssh has no display.
+const ELEVATION_SEED: i64 = 0
 # Where sshd itself runs.
 const SSHD_DIR: StrView = "/"
 
@@ -47,6 +53,7 @@ const SSHD_DIR: StrView = "/"
 pub enum LoginError
     NoNamespace                  # sshd holds no namespace to narrow
     NoJob                        # sshd holds no job to spawn in
+    Endpoint(Errno)              # it could be given no way to ask for an elevation
     View(ViewError)              # the user's view could not be made
     Grants(Errno)                # what the account is granted could not be given
     Pty(Errno)
@@ -58,6 +65,7 @@ impl LoginError
         match self
             NoNamespace => "no namespace to narrow"
             NoJob => "no job to spawn in"
+            Endpoint(_) => "no elevation endpoint"
             View(_) => "the user's view could not be made"
             Grants(_) => "the account's grants could not be given"
             Pty(_) => "no pty"
@@ -179,18 +187,30 @@ fn clamp(n: u32) -> u16
 
 # Start `user`'s session: rzsh, or `rzsh -c command`, in the home of
 # `account`, with what its bundle grants, on a pty when `pty` is Some. A home
-# that can't be entered leaves it in / and says so.
+# that can't be entered leaves it in / and says so. `elevation` is the shell's
+# end of its elevation endpoint, which is revoked with the rest of what the
+# session was given, or here if it does not start.
 pub fn start_session(user: StrView, account: @LoginAccount, pty: Option<ClientPty>,
-                     cmd_line: Option<StrView>) -> Result<Login, LoginError>
+                     cmd_line: Option<StrView>, elevation: CapHandle) -> Result<Login, LoginError>
+    var held: Vec<CapHandle> = vec_new<CapHandle>()
+    held.push(elevation)
     let whole: CapHandle = match seed_of_type(CAP_TYPE_NAMESPACE)
         Some(h) => h
-        None => return Err(LoginError.NoNamespace)
+        None =>
+            revoke_all(@held)
+            return Err(LoginError.NoNamespace)
     let own: CapHandle = match seed_of_type(CAP_TYPE_JOB)
         Some(h) => h
-        None => return Err(LoginError.NoJob)
-    var held: Vec<CapHandle> = match session_view(user, Scratch.Shared, @whole)
-        Ok(v) => v
-        Err(e) => return Err(LoginError.View(e))
+        None =>
+            revoke_all(@held)
+            return Err(LoginError.NoJob)
+    match session_view(user, Scratch.Shared, @whole)
+        Ok(view) =>
+            for i in 0..view.len()
+                held.push(view[i])
+        Err(e) =>
+            revoke_all(@held)
+            return Err(LoginError.View(e))
     let job: CapHandle = match own.narrow(JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT)
         Ok(h) => h
         Err(e) =>
@@ -208,7 +228,11 @@ pub fn start_session(user: StrView, account: @LoginAccount, pty: Option<ClientPt
     format_into(@&env_home, "HOME={account.home.as_view()}")
     var env_user: String = string_new()
     format_into(@&env_user, "USER={user}")
-    let env: [3]StrView = [env_home.as_view(), env_user.as_view(), term.as_view()]
+    var env_elevate: String = string_new()
+    format_into(@&env_elevate, "{ELEVATE_SEED_VAR}={ELEVATION_SEED}")
+    let env: [4]StrView = [
+        env_home.as_view(), env_user.as_view(), term.as_view(), env_elevate.as_view(),
+    ]
     var argv: Vec<StrView> = vec_new<StrView>()
     argv.push("rzsh")
     match cmd_line
