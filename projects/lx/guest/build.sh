@@ -29,19 +29,19 @@
 # captest uses no libc: plain gcc builds it with the command below.
 set -eu
 cd "$(dirname "$0")"
-musl-gcc -static -no-pie -O2 -s -o hello-musl hello.c
+musl-gcc -static -no-pie -march=x86-64 -O2 -s -o hello-musl hello.c
 gcc -static -nostdlib -no-pie -fno-pic -fno-stack-protector -fno-asynchronous-unwind-tables \
     -march=x86-64 -fno-builtin -ffreestanding -O2 -s -Wall -Wextra -o captest captest.c
-# c6test needs no libc: its calls are raw syscalls. -march=x86-64: the
+# c6test needs no libc: its calls are raw syscalls. -march=x86-64, here and above: the
 # guest CPU has no AVX, and a newer gcc targets it by default.
 gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -o c6test c6test.c
 # forkstorm is raw syscalls too: harland's test_lx_l9_boot.sh runs it.
 gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
     -o forkstorm forkstorm.c
-musl-gcc -Wall -Wextra -Werror -static -no-pie -O2 -s -pthread -o l4test l4test.c
+musl-gcc -Wall -Wextra -Werror -static -no-pie -march=x86-64 -O2 -s -pthread -o l4test l4test.c
 # smptest needs linux-headers too (linux/futex.h): suite lx's
 # smp runs it.
-musl-gcc -Wall -Wextra -Werror -static -no-pie -O2 -s -pthread -o smptest smptest.c
+musl-gcc -Wall -Wextra -Werror -static -no-pie -march=x86-64 -O2 -s -pthread -o smptest smptest.c
 # ptracetest is raw syscalls too: suite lx's ptrace runs it.
 gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
     -o ptracetest ptracetest.c

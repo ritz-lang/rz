@@ -285,6 +285,44 @@ def _vmx(log):
     return suite_checks.vm_self_tests(log, "vmx")
 
 
+# Suite lx's threads, as l4test prints it where vCPUs run at once (svm).
+THREADS_LOG = [
+    "l4: child SIGILL ok", "l4: child SIGALRM ok", "l4: child SIGSEGV ok", "l4: munmap isolated",
+    "l4: preempted ok", "l4: signal return ok", "l4: handler context ok", "l4: cancelled ok",
+    "l4: four vcpus ok", "l4: stress 4000 ok", "l4: sync ok", "l4: futex 1000 565454664", "l4: resumed ok",
+    "l4: vcpus run at once",
+    "l4: clock beside lock gap 15600 us, 5 calls held up to 196465 us, limit 20000 us",
+    "l4: ring 3 beside munmap waited out 0 of 6, largest gap 19558 us over mmap, mmap up to 441218 us, "
+    "mprotect up to 25328 us, munmap up to 57003 us, largest outside the ops 0 us, vcpus 0 and 3, "
+    "fails at 3 of 6 or 20000 us",
+    "l4: ready beside a long call gap 14658 us, 7 calls up to 90000 us, vcpu 0 then 1, limit 20000 us",
+    "l4: alone after the sibling left gap 10565 us, 7 calls beside up to 90000 us, vcpu 1, limit 20000 us",
+    "l4: calls beside path walks gap 16148 us, 4 walks up to 496972 us, limit 20000 us",
+    "l4: naps beside calls 804, 581 without, 38498 calls, limit 50%",
+    "l4: ends beside threads by kill ok", "l4: ends beside threads by kill in walks ok",
+    "l4: ends beside threads by exit_group ok", "l4: ends beside a sharer of its memory ok",
+    "l4: other", "l4: got abcd", "l4: busy sibling ok", "l4: stall 1 ok", "l4: stall 4 ok", "l4: done",
+]
+# And where they take turns (vmx): the limits count the sibling's calls.
+THREADS_TURNS = {
+    13: "l4: vcpus take turns",
+    14: "l4: clock beside lock gap 624827 us, 1 calls held up to 624416 us, limit 644416 us",
+    15: "l4: ring 3 beside munmap waited out 4 of 6, largest gap 1287368 us over mmap, mmap up to 1291816 us, "
+        "mprotect up to 16830 us, munmap up to 16133 us, largest outside the ops 0 us, vcpus 0 and 3, "
+        "fails at 20000 us",
+    19: "l4: naps beside calls 73, 235 without, 427023 calls, no limit",
+}
+THREADS_VMX_LOG = [THREADS_TURNS.get(i, line) for i, line in enumerate(THREADS_LOG)]
+
+
+def _threads_svm(log):
+    return suite_checks.lx_threads(log, "svm")
+
+
+def _threads_vmx(log):
+    return suite_checks.lx_threads(log, "vmx")
+
+
 # What suite lx-alpine's gdb prints on Linux (lx_fixtures.py GDB_RUN): the
 # session with gdbprog, then with gdbprog-pie, which Linux loaded at
 # 0x7ffff7ff3000.
@@ -485,6 +523,12 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("vmx runs the vm tests both backends have", (_vmx, VMX_LOG, "")),
         ("vmx still runs vm-rdtscp", (_vmx, _without(VMX_LOG, 3), "PASS vm-rdtscp")),
         ("the owner died on vmx", (_vmx, VMX_LOG[:-1], "owner survived")),
+        ("threads on svm", (_threads_svm, THREADS_LOG, "")),
+        ("threads on vmx", (_threads_vmx, THREADS_VMX_LOG, "")),
+        ("svm's vcpus take turns", (_threads_svm, THREADS_VMX_LOG, "vcpus run at once")),
+        ("vmx's vcpus run at once", (_threads_vmx, THREADS_LOG, "vcpus take turns")),
+        ("svm waits out shootdowns", (_threads_svm, _without(THREADS_LOG, 15, THREADS_TURNS[15]),
+                                      "ring 3 beside munmap")),
     ])
     keys = set(boot_suite.manifest_keys())
     assert set(checks) <= keys, "a check of no test"

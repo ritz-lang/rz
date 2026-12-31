@@ -468,6 +468,40 @@ _DOCKER_VERSION = r"Docker version 29\.10\.2, build 57d3ebd"
 _TERRAFORM_SUM = r"1adb12a74e822f9e41db5716c1b07e361bd488aaf984d5bb6b315ec07b2b7525  /usr/bin/terraform"
 _TERRAFORM_VERSION = [r"Terraform v1\.17\.3", r"on linux_amd64"]
 
+# How l4test says the vCPUs run on each backend, and what its rows say of
+# waits that end by an IPI to a vCPU that runs beside the caller's: one that
+# takes turns gets none, so there l4test prints those figures unjudged.
+_VCPUS_RUN = {
+    "svm": (r"l4: vcpus run at once", r"waited out [0-2] of 6", r"fails at 3 of 6 or \d+ us", r"limit \d+%"),
+    "vmx": (r"l4: vcpus take turns", r"waited out [0-6] of 6", r"fails at \d+ us", r"no limit"),
+}
+
+
+def lx_threads(log: list[str], backend: str | None = None) -> list[str]:
+    """Suite lx's threads on `backend`, suite_machine.sh's LX_BACKEND when
+    not given: l4test's lines in order, its vCPUs run as that backend runs
+    them. l4test judges its own limits; a log that names the other way to
+    run them was judged by the wrong ones."""
+    vcpus, waited_out, fails, naps = _VCPUS_RUN[backend or os.environ.get("LX_BACKEND", "svm")]
+    return _lx([
+        r"l4: child SIGILL ok", r"l4: child SIGALRM ok", r"l4: child SIGSEGV ok",
+        r"l4: munmap isolated", r"l4: preempted ok", r"l4: signal return ok",
+        r"l4: handler context ok", r"l4: cancelled ok", r"l4: four vcpus ok",
+        r"l4: stress 4000 ok", r"l4: sync ok", r"l4: futex 1000 [1-9]\d*", r"l4: resumed ok", vcpus,
+        r"l4: clock beside lock gap \d+ us, [1-9]\d* calls held up to \d+ us, limit \d+ us",
+        rf"l4: ring 3 beside munmap {waited_out}, largest gap \d+ us over [a-z ]+, mmap up to \d+ us, "
+        r"mprotect up to \d+ us, munmap up to \d+ us, largest outside the ops \d+ us, vcpus \d+ and \d+, "
+        + fails,
+        r"l4: ready beside a long call gap \d+ us, [1-9]\d* calls up to \d+ us, vcpu \d+ then \d+, limit \d+ us",
+        r"l4: alone after the sibling left gap \d+ us, \d+ calls beside up to \d+ us, vcpu \d+, limit \d+ us",
+        r"l4: calls beside path walks gap \d+ us, [1-9]\d* walks up to \d+ us, limit \d+ us",
+        rf"l4: naps beside calls [1-9]\d*, [1-9]\d* without, [1-9]\d* calls, {naps}",
+        *(rf"l4: ends beside threads by {how} ok" for how in ("kill", "kill in walks", "exit_group")),
+        r"l4: ends beside a sharer of its memory ok",
+        r"l4: other", r"l4: got abcd", r"l4: busy sibling ok",
+        r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"])(log)
+
+
 CHECKS: dict[str, Check] = {
     "lx/hello": _lx([r"enosys 999", r"hello"]),
     # `ls` prints the image's /test in columns; msg is six bytes, one word.
@@ -476,23 +510,7 @@ CHECKS: dict[str, Check] = {
                        r"Pid:\s+1", r"lx: done"]),
     "lx/shell": _lx([r"l3: ash", _WC, r"\[1\]\+ +Running +sleep 10", r"alive", r"l3: pipe",
                      _WC, r"l3: done"], bad=["can't access tty"]),
-    "lx/threads": _lx([
-        r"l4: child SIGILL ok", r"l4: child SIGALRM ok", r"l4: child SIGSEGV ok",
-        r"l4: munmap isolated", r"l4: preempted ok", r"l4: signal return ok",
-        r"l4: handler context ok", r"l4: cancelled ok", r"l4: four vcpus ok",
-        r"l4: stress 4000 ok", r"l4: sync ok", r"l4: futex 1000 [1-9]\d*", r"l4: resumed ok",
-        r"l4: clock beside lock gap \d+ us, [1-9]\d* calls held up to \d+ us, limit \d+ us",
-        r"l4: ring 3 beside munmap waited out [0-2] of 6, largest gap \d+ us over [a-z ]+, mmap up to \d+ us, "
-        r"mprotect up to \d+ us, munmap up to \d+ us, largest outside the ops \d+ us, vcpus \d+ and \d+, "
-        r"fails at 3 of 6 or \d+ us",
-        r"l4: ready beside a long call gap \d+ us, [1-9]\d* calls, vcpu \d+ then \d+, limit \d+ us",
-        r"l4: alone after the sibling left gap \d+ us, \d+ calls beside, vcpu \d+, limit \d+ us",
-        r"l4: calls beside path walks gap \d+ us, [1-9]\d* walks up to \d+ us, limit \d+ us",
-        r"l4: naps beside calls [1-9]\d*, [1-9]\d* without, [1-9]\d* calls, limit \d+%",
-        *(rf"l4: ends beside threads by {how} ok" for how in ("kill", "kill in walks", "exit_group")),
-        r"l4: ends beside a sharer of its memory ok",
-        r"l4: other", r"l4: got abcd", r"l4: busy sibling ok",
-        r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"]),
+    "lx/threads": lx_threads,
     "lx/disk1": _lx_disk,
     "lx/disk4": _lx_disk,
     "lx/faults1": _lx_faults,
