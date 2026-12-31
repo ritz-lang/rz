@@ -2723,6 +2723,43 @@ static void test_noatime(void) {
     sys1(SYS_unlink, secret);
 }
 
+/* A name that is there already is EEXIST to nobody too, though its
+   directory lets it add none, which is what mkdir -p goes by (Linux's
+   filename_create); a new name there is EACCES. */
+#define NAMES_TOP "/tmp/c6-names"
+static int taken_names_unprivileged(void) {
+    sys1(SYS_setuid, 65534);
+    i64 want[] = {-EEXIST, -EEXIST, -EEXIST, -EEXIST, -EACCES, -EACCES, -EACCES};
+    i64 got[7];
+    got[0] = sys2(SYS_mkdir, "/", 0755);
+    got[1] = sys2(SYS_mkdir, NAMES_TOP "/dir", 0755);
+    got[2] = sys2(SYS_symlink, "x", NAMES_TOP "/dir");
+    got[3] = sys2(SYS_link, NAMES_TOP "/file", NAMES_TOP "/dangling");
+    got[4] = sys2(SYS_mkdir, NAMES_TOP "/new", 0755);
+    got[5] = sys2(SYS_symlink, "x", NAMES_TOP "/new");
+    got[6] = sys2(SYS_link, NAMES_TOP "/file", NAMES_TOP "/new");
+    return first_wrong("a name in root's directory", got, want, 7);
+}
+
+static void test_taken_names(void) {
+    sys2(SYS_mkdir, NAMES_TOP, 0755);
+    sys2(SYS_mkdir, NAMES_TOP "/dir", 0755);
+    sys2(SYS_symlink, "nowhere", NAMES_TOP "/dangling");
+    sys1(SYS_close, sys3(SYS_open, NAMES_TOP "/file", 01102, 0666));
+    sys2(SYS_chmod, NAMES_TOP "/file", 0666);
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys1(SYS_exit, taken_names_unprivileged());
+    }
+    int status = status_of(child);
+    check("a name already there is EEXIST before EACCES", status == 0, status);
+    sys1(SYS_unlink, NAMES_TOP "/new");
+    sys1(SYS_unlink, NAMES_TOP "/file");
+    sys1(SYS_unlink, NAMES_TOP "/dangling");
+    sys1(SYS_rmdir, NAMES_TOP "/dir");
+    sys1(SYS_rmdir, NAMES_TOP);
+}
+
 /* The leases Linux refuses, as Linux refuses them (fcntl27): a read lease
    on a file open for writing, a release with none held, a lock type that
    is none, a directory, a pipe, an O_PATH descriptor. F_GETLEASE answers
@@ -6552,6 +6589,7 @@ static const struct root_row root_rows[] = {
     {"search", test_search_permission},
     {"creation", test_creation_bits},
     {"noatime", test_noatime},
+    {"taken-names", test_taken_names},
     {"lease-owner", test_lease_owner},
     {"fchmod-group", test_fchmod_group},
 };
