@@ -40,6 +40,17 @@
 # marks keeps it in the store (MemoryBlobStore.set_aside), and can't fail.
 #
 # A store holds one namespace.
+#
+# Lookups on other CPUs. One CPU changes a tree; namespace_stat, namespace_file,
+# namespace_readlink and namespace_first_link may run on any other at the same
+# time, with no lock, over a store whose allocator keeps what such a lookup
+# may still be reading (goliath.blob_store). They take one directory at a
+# time: find it, search it, copy the entry out, then check that the directory
+# did not change meanwhile (MemoryBlobStore.still), and search it again if it
+# did. A change to any other directory costs them nothing. A directory that
+# went away sends the walk back to the root. A walk that keeps losing is
+# ErrorCode.Busy, which only a lookup beside the writer gets. Every other
+# function here is for the CPU that changes the tree.
 
 import ritzlib.strview { StrView, strview_empty }
 import ritzlib.span { Span, span_empty, span_from_strview, span_from_ptr, span_from_vec }
@@ -55,7 +66,7 @@ import goliath.blob_store {
     memory_store_release,
     memory_store_allocator, memory_store_mark_begin, memory_store_mark, memory_store_sweep,
     memory_store_hold_children, memory_store_holds_children, memory_store_capacity,
-    memory_store_slot_id, memory_store_slot_data, NamedBlob
+    memory_store_slot_id, memory_store_slot_data, NamedBlob, BlobPeek, PeekError
 }
 import goliath.dir_entry {
     DiskDirEntry, NsEntry, Metadata, EntryKind, ENTRY_FILE, ENTRY_DIRECTORY, ENTRY_SYMLINK,
@@ -69,6 +80,7 @@ import goliath.path {
     path_iter_next
 }
 import goliath.error { ErrorCode }
+import goliath.version { Version }
 
 # Maximum entries per directory. A directory blob is copied whole when it is
 # shared and sealed whole for an image, so this bounds that copy: 65536
@@ -84,19 +96,30 @@ const INDEXED_ENTRIES: i32 = 8
 # The most names one file may have: what Metadata.links holds.
 pub const MAX_LINKS: u32 = 65535
 
+# How often a lookup beside the writer searches one directory, and starts
+# again from the root, before it is Busy. An edit takes microseconds, so more
+# than a few in a row means the writer is in a long one.
+const SEARCH_TRIES: i32 = 16
+const WALK_TRIES: i32 = 8
+
 pub struct Namespace
     store: *MemoryBlobStore
     root: BlobId
+    root_version: Version       # guards root
     next_file: u64      # the identity the next link gives; 0 until the tree is counted
 
 # ============================================================================
 # Construction
 # ============================================================================
 
+# The namespace whose root directory is blob `root`, a reference it takes over.
+fn rooted(store: *MemoryBlobStore, root: BlobId, next_file: u64) -> Namespace
+    Namespace { store: store, root: root, root_version: Version.new(), next_file: next_file }
+
 # A new namespace over `store` with an empty root directory. (Out of memory
 # leaves a zero root, which every lookup treats as missing.)
 pub fn namespace_new(store: *MemoryBlobStore) -> Namespace
-    var ns: Namespace = Namespace { store: store, root: blob_id_zero(), next_file: 0 }
+    var ns: Namespace = rooted(store, blob_id_zero(), 0)
     ns.root = put_empty_dir(@ns)
     ns
 
@@ -105,14 +128,14 @@ pub fn namespace_new(store: *MemoryBlobStore) -> Namespace
 # `root` reaches and frees what it doesn't reach. See namespace_recount for
 # a loader that needs to know the tree is whole.
 pub fn namespace_open(store: *MemoryBlobStore, root: *BlobId) -> Namespace
-    var ns: Namespace = Namespace { store: store, root: blob_id_copy(root), next_file: 0 }
+    var ns: Namespace = rooted(store, blob_id_copy(root), 0)
     namespace_recount(@ns)
     ns
 
 # namespace_open for a loader: false (and `ns_out` untouched) if the tree
 # names a blob the store doesn't hold, or a directory that isn't one.
 pub fn namespace_open_whole(store: *MemoryBlobStore, root: *BlobId, ns_out: *Namespace) -> bool
-    var ns: Namespace = Namespace { store: store, root: blob_id_copy(root), next_file: 0 }
+    var ns: Namespace = rooted(store, blob_id_copy(root), 0)
     if namespace_recount(@ns) != 0
         return false
     *ns_out = ns
@@ -201,7 +224,7 @@ impl DirView
         loop
             match probe.next()
                 Some(i) =>
-                    if i < self.count as i64 and self.entry(i as i32).is_named(name)
+                    if 0 <= i < self.count as i64 and self.entry(i as i32).is_named(name)
                         return Some(i as i32)
                 None => return None
 
@@ -209,13 +232,18 @@ impl DirView
 # hold its entries.
 fn dir_view(ns: *Namespace, dir: *BlobId) -> Option<DirView>
     let blob: NamedBlob = ns.store.with_names(dir)?
-    let size: u64 = blob.bytes.len as u64
-    if blob.bytes.ptr == null or size < DIR_HEADER_SIZE as u64
+    view_of(blob.bytes, blob.names)
+
+# The entries of the directory blob `bytes`, whose names `names` indexes:
+# None if it is too short to hold them.
+fn view_of(bytes: Span<u8>, names: Option<DirIndex>) -> Option<DirView>
+    let size: u64 = bytes.len as u64
+    if bytes.ptr == null or size < DIR_HEADER_SIZE as u64
         return None
-    let count: u32 = *(blob.bytes.ptr as *u32)
+    let count: u32 = *(bytes.ptr as *u32)
     if count > MAX_DIR_ENTRIES as u32 or dir_serialized_size(count) > size
         return None
-    Some(DirView { bytes: blob.bytes, count: count as i32, names: blob.names })
+    Some(DirView { bytes: bytes, count: count as i32, names: names })
 
 # Entry count of a directory blob; -1 if it isn't stored or is too short to
 # hold its entries.
@@ -274,8 +302,6 @@ fn view_find(ns: *Namespace, dir: *BlobId, view: @DirView, name: StrView) -> Opt
 fn build_names(ns: *Namespace, dir: *BlobId, view: @DirView) -> Option<DirIndex>
     if not live_may_change()
         return None
-    live_begin(ns)
-    defer live_end(ns)
     var index: DirIndex = DirIndex.with_room(memory_store_allocator(ns.store), view.count as i64)?
     for i in 0..view.count
         index.add(name_hash(view.entry(i).name_view()), i as i64)
@@ -397,7 +423,7 @@ pub fn namespace_unhold(ns: *Namespace, id: *BlobId)
 pub fn namespace_fork(ns: *Namespace) -> Namespace
     let root: BlobId = blob_id_copy(@(*ns).root)
     memory_store_retain((*ns).store, @root)
-    Namespace { store: (*ns).store, root: root, next_file: ns.next_file }
+    rooted(ns.store, root, ns.next_file)
 
 # Make `fork`'s tree the live tree of `ns`, releasing the one it replaces.
 # `fork` is left empty (a zero root). Can't fail: no blob is written.
@@ -405,7 +431,7 @@ pub fn namespace_adopt(ns: *Namespace, fork: *Namespace)
     live_begin(ns)
     defer live_end(ns)
     var old_root: BlobId = blob_id_copy(@(*ns).root)
-    (*ns).root = blob_id_copy(@(*fork).root)
+    set_root(ns, fork.root)
     (*fork).root = blob_id_zero()
     if fork.next_file > ns.next_file
         ns.next_file = fork.next_file
@@ -414,7 +440,7 @@ pub fn namespace_adopt(ns: *Namespace, fork: *Namespace)
 # Make the tree at directory blob `root` the live tree of `ns`, releasing the
 # one it replaces. The namespace takes the caller's reference to `root`.
 pub fn namespace_replace_root(ns: @&Namespace, root: BlobId)
-    var built: Namespace = Namespace { store: ns.store, root: root, next_file: 0 }
+    var built: Namespace = rooted(ns.store, root, 0)
     namespace_adopt(ns, @built)
 
 # A directory blob listing `entries` in order, stored, with one reference for
@@ -564,9 +590,12 @@ fn dir_edit(
         return ErrorCode.OutOfSpace
     let largest: i32 = if new_count > count then new_count else count
     let grown: i64 = dir_serialized_size(largest as u32) as i64
+    ns.store.begin_edit(dir)
     let bytes: Span<u8> = match ns.store.edit(dir, grown)
         Some(b) => b
-        None => return ErrorCode.OutOfMemory
+        None =>
+            ns.store.end_edit(dir)
+            return ErrorCode.OutOfMemory
     var gone: BlobId = blob_id_zero()
     if idx >= 0
         gone = read_dir_entry(ns, dir, idx).blob_id
@@ -585,6 +614,7 @@ fn dir_edit(
         match ns.store.edit(dir, dir_serialized_size(new_count as u32) as i64)
             Some(_) => pass
             None => unreachable("shrinking a draft its one holder edits can't fail")
+    ns.store.end_edit(dir)
     if not blob_id_is_zero(@gone)
         release(ns, @gone)
     ErrorCode.Ok
@@ -630,50 +660,35 @@ struct Ancestor
     meta: Metadata
     owned: bool
 
-# Live-tree publication (docs/SMP_USER.md §2). The kernel registers its
-# gate so that every call that can put a blob into, or free one from, a
-# store a live tree reads excludes readers while it runs: commit,
-# namespace_adopt, namespace_drop, namespace_unhold,
-# namespace_put_dir, namespace_recount, a mkdir's and a write's blob before
-# and after their commit, a linked file's spread, and the names index a
-# lookup keeps. Readers are walks on other CPUs: `may_change` is false
-# there, and such a walk changes nothing, so a lookup in a wide directory
-# with no index scans it rather than build one. Until registered the hooks
-# are off: a no-op, and every walk may change the store. The hooks are
-# given the namespace; a fork shares its live tree's store, so the kernel
-# keys its gate on namespace_store.
-var g_publish_on: bool = false
-var g_publish_begin: fn(*Namespace) = null
-var g_publish_end: fn(*Namespace) = null
-var g_publish_may_change: fn() -> bool = null
+# Whether this context may change the live tree at all. The kernel registers
+# its answer: a walk on another CPU changes nothing, so a lookup in a wide
+# directory with no index scans it rather than build one. Until registered,
+# every walk may.
+var g_may_change: fn() -> bool = null
 
-# `begin` runs before one of those calls mutates, `end` after, including
-# on the paths that return before the root moves; they nest. `may_change`
-# answers whether this context may change the live tree at all. The flag
-# is stored last, so a reader that sees it set also sees every pointer.
-pub fn namespace_set_publish(begin: fn(*Namespace), end: fn(*Namespace), may_change: fn() -> bool)
-    g_publish_begin = begin
-    g_publish_end = end
-    g_publish_may_change = may_change
-    g_publish_on = true
+pub fn namespace_set_may_change(may_change: fn() -> bool)
+    g_may_change = may_change
 
+# Around every call that changes what a tree in this store holds, for a
+# lookup that must tell a blob freed meanwhile from a damaged tree
+# (Walk.unchanged). They nest.
 fn live_begin(ns: *Namespace)
-    if not g_publish_on
-        return
-    let begin: fn(*Namespace) = g_publish_begin
-    begin(ns)
+    ns.store.tree.begin()
 
 fn live_end(ns: *Namespace)
-    if not g_publish_on
-        return
-    let end: fn(*Namespace) = g_publish_end
-    end(ns)
+    ns.store.tree.end()
 
 fn live_may_change() -> bool
-    if not g_publish_on
+    let may_change: fn() -> bool = g_may_change
+    if may_change == null
         return true
-    let may_change: fn() -> bool = g_publish_may_change
     may_change()
+
+# Name directory blob `root` as the tree's root.
+fn set_root(ns: *Namespace, root: BlobId)
+    ns.root_version.begin()
+    ns.root = root
+    ns.root_version.end()
 
 # Whether `dir` has one holder and may be edited where it lies (when the
 # directory above it may be too)
@@ -739,10 +754,7 @@ fn rewrite_leaf(
 # Descend once, then change the leaf directory: in place when only this tree
 # reaches it, else copied and relinked upwards to the first directory that
 # is (edited in place) or to a new root. Path depth consumes allocator space
-# instead of a kernel stack frame for each component. The publication pair
-# brackets the whole commit: an edit in place, the root swap and the release
-# of the old tree are the part a reader must not walk through, and an early
-# return still drops the pair.
+# instead of a kernel stack frame for each component.
 fn commit(ns: *Namespace, path: StrView, change: *Change) -> ErrorCode
     live_begin(ns)
     defer live_end(ns)
@@ -784,7 +796,7 @@ fn commit(ns: *Namespace, path: StrView, change: *Change) -> ErrorCode
         if parent.owned
             return ErrorCode.Ok
     var old_root: BlobId = blob_id_copy(@ns.root)
-    ns.root = root
+    set_root(ns, root)
     release(ns, @old_root)
     ErrorCode.Ok
 
@@ -924,12 +936,14 @@ impl TreeWalk
     fn replace(self: @TreeWalk, depth: i64, id: BlobId)
         var old: BlobId = self.ns.root
         if depth == 0
-            self.ns.root = id
+            set_root(self.ns, id)
         else
             let above: @Level = @self.levels[depth - 1]
+            self.ns.store.begin_edit(@above.dir)
             let entry: *DiskDirEntry = own_entry(self.ns, @above.dir, above.read - 1)
             old = entry.blob()
             entry.set_blob(id)
+            self.ns.store.end_edit(@above.dir)
         release(self.ns, @old)
 
     # Own every directory above a name of `file` (own_path), which
@@ -969,9 +983,12 @@ impl TreeWalk
             Ok(_) => pass
             Err(_) => unreachable("own_names walked as deep")
 
-    # Make `edit` in the entry last read, whose directory is owned.
+    # Make `edit` in the entry last read, whose directory is owned. A lookup
+    # on another CPU sees all of it or none: never new metadata with the old
+    # blob.
     fn edit_entry(self: @TreeWalk, edit: NameEdit)
         let at: @Level = @self.levels[self.levels.len - 1]
+        self.ns.store.begin_edit(@at.dir)
         let entry: *DiskDirEntry = own_entry(self.ns, @at.dir, at.read - 1)
         match edit
             Links(links) =>
@@ -982,6 +999,7 @@ impl TreeWalk
                 entry.set_metadata(@meta)
                 memory_store_retain(self.ns.store, @id)
                 self.replace(self.levels.len, id)
+        self.ns.store.end_edit(@at.dir)
 
     # Name every draft the root reaches by its content, each directory after
     # what it holds.
@@ -1009,7 +1027,7 @@ impl TreeWalk
         Ok(())
 
 # Entry `index` of directory `dir`, which only this tree reaches, to change
-# where it lies.
+# where it lies, between the store's begin_edit and end_edit of `dir`.
 fn own_entry(ns: @&Namespace, dir: @BlobId, index: i32) -> *DiskDirEntry
     match ns.store.edit(dir, memory_store_get_span(ns.store, dir).len)
         Some(bytes) => dir_entry_at(bytes.ptr, index) as *DiskDirEntry
@@ -1366,6 +1384,158 @@ pub fn namespace_list(ns: *Namespace, path: StrView, entries: *NsEntry, max_entr
     count
 
 # ============================================================================
+# Lookups that may run beside the writer
+# ============================================================================
+
+# An entry, copied out of its directory.
+struct Found
+    id: BlobId
+    kind: EntryKind
+    meta: Metadata
+
+fn stat_of(at: @Found) -> NsStat
+    let is_dir: bool = at.kind == ENTRY_DIRECTORY
+    NsStat {
+        is_dir: is_dir,
+        is_link: at.kind == ENTRY_SYMLINK,
+        size: at.meta.size,
+        modified: at.meta.modified,
+        mode: at.meta.mode,
+        file: if is_dir then 0 else at.meta.file,
+        links: if at.meta.links == 0 then 1 else at.meta.links as u32
+    }
+
+# One walk from the root. Its methods read only through peek and the root's
+# version, and are Busy when what they were reading changed or went away.
+struct Walk
+    ns: *Namespace
+    began: Option<u64>          # the whole tree's version then; None amid a change
+
+impl Walk
+    fn new(ns: *Namespace) -> Walk
+        Walk { ns: ns, began: ns.store.tree.read() }
+
+    # Whether the tree is, everywhere, as it was when the walk began.
+    fn unchanged(self: @Walk) -> bool
+        match self.began
+            Some(seen) => self.ns.store.tree.holds(seen)
+            None => false
+
+    fn root(self: @Walk) -> Result<BlobId, ErrorCode>
+        for _ in 0..SEARCH_TRIES
+            match self.ns.root_version.read()
+                Some(seen) =>
+                    let root: BlobId = self.ns.root
+                    if self.ns.root_version.holds(seen)
+                        return Ok(root)
+                None => pass
+        Err(ErrorCode.Busy)
+
+    # The blob an entry named: None when the tree is damaged and names a blob
+    # it does not hold, Busy when the blob went after the entry was read.
+    fn blob(self: @Walk, id: @BlobId) -> Result<Option<BlobPeek>, ErrorCode>
+        for _ in 0..SEARCH_TRIES
+            match self.ns.store.peek(id)
+                Ok(found) => return Ok(Some(found))
+                Err(why) =>
+                    match why
+                        Missing => return if self.unchanged() then Ok(None) else Err(ErrorCode.Busy)
+                        Changing => pass
+        Err(ErrorCode.Busy)
+
+    # The entry called `name` in directory `dir`: None when there is none, or
+    # `dir` is no directory blob.
+    fn search(self: @Walk, dir: @BlobId, name: StrView) -> Result<Option<Found>, ErrorCode>
+        for _ in 0..SEARCH_TRIES
+            let blob: BlobPeek = match self.blob(dir)?
+                Some(b) => b
+                None => return Ok(None)
+            let found: Option<Found> = self.search_blob(dir, @blob, name)
+            if self.ns.store.still(@blob)
+                return Ok(found)
+        Err(ErrorCode.Busy)
+
+    fn search_blob(self: @Walk, dir: @BlobId, blob: @BlobPeek, name: StrView) -> Option<Found>
+        let view: DirView = view_of(blob.bytes, blob.names)?
+        let at: *DiskDirEntry = view.entry(view_find(self.ns, dir, @view, name)?)
+        Some(Found { id: at.blob(), kind: at.kind, meta: at.metadata() })
+
+    # The entry `path` names, None for the root: NotFound when a component is
+    # missing, NotADirectory when one before the last is not a directory.
+    fn find(self: @Walk, path: StrView) -> Result<Option<Found>, ErrorCode>
+        var dir: BlobId = self.root()?
+        var last: Option<Found> = None
+        var iter: PathIter = path_iter_new(path)
+        var name: StrView = strview_empty()
+        while path_iter_next(@iter, @name)
+            match last
+                Some(at) =>
+                    if at.kind != ENTRY_DIRECTORY
+                        return Err(ErrorCode.NotADirectory)
+                None => pass
+            let found: Found = match self.search(@dir, name)?
+                Some(f) => f
+                None => return Err(ErrorCode.NotFound)
+            dir = found.id
+            last = Some(found)
+        Ok(last)
+
+    fn stat(self: @Walk, path: StrView) -> Result<NsStat, ErrorCode>
+        match self.find(path)?
+            Some(at) => Ok(stat_of(@at))
+            None => Ok(NsStat {
+                is_dir: true, is_link: false, size: 0, modified: 0, mode: MODE_DIR_DEFAULT,
+                file: 0, links: 1
+            })
+
+    fn file(self: @Walk, path: StrView) -> Result<StoredFile, ErrorCode>
+        let at: Found = match self.find(path)?
+            Some(found) => found
+            None => return Err(ErrorCode.NotAFile)
+        if at.kind != ENTRY_FILE
+            return Err(ErrorCode.NotAFile)
+        match self.blob(@at.id)?
+            Some(found) => Ok(StoredFile {
+                id: at.id, stat: stat_of(@at), bytes: found.bytes
+            })
+            None => Err(ErrorCode.NotFound)
+
+    # A link's target text. A link's blob is never edited, so its bytes need
+    # no check after they are read.
+    fn target(self: @Walk, link: @BlobId) -> Result<StrView, ErrorCode>
+        match self.blob(link)?
+            Some(found) => Ok(StrView { ptr: found.bytes.ptr, len: found.bytes.len })
+            None => Err(ErrorCode.NotFound)
+
+    fn link_at(self: @Walk, path: StrView) -> Result<StrView, ErrorCode>
+        match self.find(path)?
+            Some(at) =>
+                if at.kind != ENTRY_SYMLINK
+                    return Err(ErrorCode.NotALink)
+                self.target(@at.id)
+            None => Err(ErrorCode.NotALink)
+
+    fn first_link(
+        self: @Walk, path: StrView, follow_last: bool
+    ) -> Result<Option<LinkHit>, ErrorCode>
+        var dir: BlobId = self.root()?
+        var iter: PathIter = path_iter_new(path)
+        var name: StrView = strview_empty()
+        while path_iter_next(@iter, @name)
+            let found: Found = match self.search(@dir, name)?
+                Some(f) => f
+                None => return Ok(None)
+            if found.kind == ENTRY_SYMLINK
+                let end: i64 = (name.ptr as u64 - path.ptr as u64) as i64 + name.len
+                if end < path.len or follow_last
+                    return Ok(Some(LinkHit { end: end, target: self.target(@found.id)? }))
+                return Ok(None)
+            if found.kind != ENTRY_DIRECTORY
+                return Ok(None)
+            dir = found.id
+        Ok(None)
+
+# ============================================================================
 # Symbolic links
 # ============================================================================
 #
@@ -1416,44 +1586,42 @@ pub fn namespace_symlink(ns: *Namespace, path: StrView, target: StrView, modifie
     write_change(ns, path, @data, @change, WriteStorage.Content)
 
 # The target of the link at `path`: a view of its blob, valid until the tree
-# changes. NotALink for a file or directory, else find_entry's error.
+# changes, or, beside the writer, until its allocator may free it. NotALink
+# for a file or directory, Busy beside the writer, else find_entry's error.
 pub fn namespace_readlink(ns: *Namespace, path: StrView) -> Result<StrView, ErrorCode>
     if check_path(path) != ErrorCode.Ok
         return Err(ErrorCode.InvalidPath)
     if path_is_root(path)
         return Err(ErrorCode.NotALink)
-    let entry: NsEntry = find_entry(ns, path)?
-    if entry.kind != ENTRY_SYMLINK
-        return Err(ErrorCode.NotALink)
-    let bytes: Span<u8> = memory_store_get_span((*ns).store, @entry.blob_id)
-    Ok(StrView { ptr: bytes.ptr, len: bytes.len })
+    for _ in 0..WALK_TRIES
+        match Walk.new(ns).link_at(path)
+            Ok(target) => return Ok(target)
+            Err(e) =>
+                if e != ErrorCode.Busy
+                    return Err(e)
+    Err(ErrorCode.Busy)
 
 # The first symbolic link walking `path` passes through.
 pub struct LinkHit
     end: i64            # the byte offset in `path` just past the link's name
-    target: StrView     # its target: a view of its blob, valid until the tree changes
+    target: StrView     # its target: a view of its blob, valid as namespace_readlink's is
 
 # The first link among `path`'s components: those before the last, and the
 # last too when `follow_last`. None when there is none, or when the walk
-# stops first at a missing name or a file.
-pub fn namespace_first_link(ns: *Namespace, path: StrView, follow_last: bool) -> Option<LinkHit>
+# stops first at a missing name or a file. Busy beside the writer, and no
+# other error.
+pub fn namespace_first_link(
+    ns: *Namespace, path: StrView, follow_last: bool
+) -> Result<Option<LinkHit>, ErrorCode>
     if not path_is_absolute(path)
-        return None
-    var current: BlobId = blob_id_copy(@(*ns).root)
-    var iter: PathIter = path_iter_new(path)
-    var name: StrView = strview_empty()
-    while path_iter_next(@iter, @name)
-        let stored: *DiskDirEntry = lookup_stored(ns, @current, name)?
-        current = stored.blob()
-        if stored.kind == ENTRY_SYMLINK
-            let end: i64 = (name.ptr as u64 - path.ptr as u64) as i64 + name.len
-            if end < path.len or follow_last
-                let bytes: Span<u8> = memory_store_get_span((*ns).store, @current)
-                return Some(LinkHit { end: end, target: StrView { ptr: bytes.ptr, len: bytes.len } })
-            return None
-        if stored.kind != ENTRY_DIRECTORY
-            return None
-    None
+        return Ok(None)
+    for _ in 0..WALK_TRIES
+        match Walk.new(ns).first_link(path, follow_last)
+            Ok(hit) => return Ok(hit)
+            Err(e) =>
+                if e != ErrorCode.Busy
+                    return Ok(None)
+    Err(ErrorCode.Busy)
 
 # ============================================================================
 # File identity: the names of one file
@@ -1639,44 +1807,37 @@ pub struct NsStat
 
 # The entry at `path`: Err(InvalidPath) for a relative or malformed path,
 # Err(NotADirectory) if a component below the root is a file, Err(NotFound)
-# if a component is missing.
+# if a component is missing, Err(Busy) beside the writer.
 pub fn namespace_stat(ns: *Namespace, path: StrView) -> Result<NsStat, ErrorCode>
     if not path_is_absolute(path) or check_path(path) != ErrorCode.Ok
         return Err(ErrorCode.InvalidPath)
-    var st: NsStat = NsStat {
-        is_dir: true, is_link: false, size: 0, modified: 0, mode: MODE_DIR_DEFAULT,
-        file: 0, links: 1
-    }
-    var current: BlobId = blob_id_copy(@(*ns).root)
-    var iter: PathIter = path_iter_new(path)
-    var name: StrView = strview_empty()
-    var last: Option<*DiskDirEntry> = None
-    while path_iter_next(@iter, @name)
-        match last
-            Some(at) =>
-                if at.kind != ENTRY_DIRECTORY
-                    return Err(ErrorCode.NotADirectory)
-            None => pass
-        let stored: *DiskDirEntry = match lookup_stored(ns, @current, name)
-            Some(e) => e
-            None => return Err(ErrorCode.NotFound)
-        current = stored.blob()
-        last = Some(stored)
-    match last
-        Some(at) =>
-            let meta: Metadata = at.metadata()
-            let is_dir: bool = at.kind == ENTRY_DIRECTORY
-            st = NsStat {
-                is_dir: is_dir,
-                is_link: at.kind == ENTRY_SYMLINK,
-                size: meta.size,
-                modified: meta.modified,
-                mode: meta.mode,
-                file: if is_dir then 0 else meta.file,
-                links: if meta.links == 0 then 1 else meta.links as u32
-            }
-        None => pass
-    Ok(st)
+    for _ in 0..WALK_TRIES
+        match Walk.new(ns).stat(path)
+            Ok(st) => return Ok(st)
+            Err(e) =>
+                if e != ErrorCode.Busy
+                    return Err(e)
+    Err(ErrorCode.Busy)
+
+# A file as one lookup found it.
+pub struct StoredFile
+    id: BlobId
+    stat: NsStat
+    bytes: Span<u8>     # its blob's, valid as namespace_readlink's target is
+
+# The file at `path`. NotAFile for a directory or a link, else
+# namespace_stat's errors. Beside the writer, `bytes` may be mid-edit when
+# they are a draft's (namespace_write_draft); any other file's never change.
+pub fn namespace_file(ns: *Namespace, path: StrView) -> Result<StoredFile, ErrorCode>
+    if not path_is_absolute(path) or check_path(path) != ErrorCode.Ok
+        return Err(ErrorCode.InvalidPath)
+    for _ in 0..WALK_TRIES
+        match Walk.new(ns).file(path)
+            Ok(found) => return Ok(found)
+            Err(e) =>
+                if e != ErrorCode.Busy
+                    return Err(e)
+    Err(ErrorCode.Busy)
 
 # The newest modified time of any entry in the tree, or in a directory a
 # caller still holds (0 when none is stamped). A caller whose clock restarts

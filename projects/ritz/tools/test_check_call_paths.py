@@ -10,8 +10,8 @@ grows fails the build whichever compiler made it:
   return to user exits it on its own kernel stack (syscall_entry.s
   reap_if_marked).
 - Stat, Lstat, Readlink and an Open's look for a shipped file, which run on
-  the caller's AP inside the publication gate, keep their path on the stack:
-  nothing allocates inside the gate (docs/SMP_USER.md section 2), and
+  the caller's AP during a read of the runtime tree, keep their path on the
+  stack: nothing allocates there (docs/SMP_USER.md section 2), and
   user_path_in puts the path on the heap.
 - A process's fault becomes its exit only through exit_on_own_stack: the
   exception handler runs with interrupts off, on an IST stack for some
@@ -182,7 +182,7 @@ def test_build_os_checks_the_staged_kernel():
 # (row, disassembly, exit status, a line the script must print).
 RUNS = (
     ("an IRQ exit", EXITS_IN_IRQ, 1, "FAIL: an IRQ handler runs a process's exit: irq_handler -> tty_console_irq_kill"),
-    ("stat on the heap", STAT_ON_HEAP, 1, "FAIL: a call an AP runs inside the publication gate puts its path on the heap: sys_stat_handler -> "),
+    ("stat on the heap", STAT_ON_HEAP, 1, "FAIL: a call an AP makes during a read of the runtime tree puts its path on the heap: sys_stat_handler -> "),
     ("a fault exit", EXITS_IN_FAULT, 1,
      "FAIL: a fault exits on the handler's stack with interrupts off: exception_handler -> process_kill_current"),
     ("clean", MARKS_IN_IRQ, 0, "no entry reaches what its rule bans"),
