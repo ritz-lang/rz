@@ -6461,6 +6461,135 @@ static void test_mremap_of_a_shared_file(void) {
     sys1(SYS_unlink, "/tmp/c6remap");
 }
 
+/* More pages of one file than lxk keeps a host descriptor each for. */
+#define CROWD 2100
+
+/* Map page `at` of the file at `path`, shared, by a descriptor of its own
+   that is closed again. */
+static char *map_and_close(const char *path, i64 at) {
+    i64 fd = sys2(SYS_open, path, O_RDWR_);
+    if (fd < 0) {
+        return (char *)fd;
+    }
+    char *map = (char *)sys6(SYS_mmap, 0, PAGE, PROT_RW, MAP_SHARED, fd, at * PAGE);
+    sys1(SYS_close, fd);
+    return map;
+}
+
+static i64 byte_at(const char *path, i64 at) {
+    i64 fd = sys2(SYS_open, path, O_RDWR_);
+    i64 got = file_byte(fd, at);
+    sys1(SYS_close, fd);
+    return got;
+}
+
+/* Whether a name in directory `dir` has `part` in it. */
+static int lists_part(const char *dir, const char *part) {
+    static char dents[4096];
+    int found = 0;
+    i64 n;
+    i64 fd = sys2(SYS_open, dir, O_DIRECTORY_);
+    while ((n = sys3(SYS_getdents64, fd, dents, sizeof dents)) > 0) {
+        found |= has(dents, n, part);
+    }
+    sys1(SYS_close, fd);
+    return found;
+}
+
+/* A mapping holds its file, not a descriptor: past the crowd's, a store
+   still reaches a file that was unlinked, moved or grown, and nothing lxk
+   keeps to reach it by shows in, or holds back, its directory. */
+static void test_more_shared_mappings_than_descriptors(void) {
+    static const char crowd[] = "/tmp/c6crowd";
+    i64 fd = page_file(crowd, 'c');
+    i64 r = sys2(SYS_ftruncate, fd, (i64)CROWD * PAGE);
+    sys1(SYS_close, fd);
+    char *maps = (char *)0x500000000;
+    i64 made = 0;
+    while (r == 0 && made < CROWD) {
+        fd = sys2(SYS_open, crowd, O_RDWR_);
+        r = sys6(SYS_mmap, (i64)maps + made * PAGE, PAGE, PROT_RW, MAP_SHARED | MAP_FIXED, fd, made * PAGE);
+        sys1(SYS_close, fd);
+        if (r != (i64)maps + made * PAGE) {
+            break;
+        }
+        maps[made * PAGE] = 'm';
+        made += 1;
+        r = 0;
+    }
+    check("a page mapped by each of 2100 closed descriptors", made == CROWD, made == CROWD ? made : r);
+    if (made != CROWD) {
+        return;
+    }
+
+    sys2(SYS_mkdir, "/tmp/c6park", 0755);
+    sys1(SYS_close, page_file("/tmp/c6park/gone", 'g'));
+    char *gone = map_and_close("/tmp/c6park/gone", 0);
+    check("one more mapping", mapped(gone), (i64)gone);
+    if (!mapped(gone)) {
+        return;
+    }
+    u64 st[18];
+    sys2(SYS_stat, "/tmp/c6park/gone", st);
+    check("its file has one link", st[2] == 1, st[2]);
+    check("its directory lists the file alone",
+          lists("/tmp/c6park", "gone") && !lists_part("/tmp/c6park", ".lx-"), 0);
+    sys2(SYS_link, "/tmp/c6park/gone", "/tmp/c6kept");
+    sys1(SYS_unlink, "/tmp/c6park/gone");
+    r = sys1(SYS_rmdir, "/tmp/c6park");
+    check("rmdir of its emptied directory", r == 0, r);
+    gone[1] = 'k';
+    r = sys3(SYS_msync, gone, PAGE, MS_SYNC);
+    i64 seen = byte_at("/tmp/c6kept", 1);
+    check("a store after it reaches the file's other name", r == 0 && seen == 'k', seen);
+    check("nor does the directory above list more", !lists_part("/tmp", ".lx-"), 0);
+    sys2(SYS_munmap, gone, PAGE);
+    sys1(SYS_unlink, "/tmp/c6kept");
+
+    sys2(SYS_mkdir, "/tmp/c6over", 0755);
+    sys1(SYS_close, page_file("/tmp/c6over/gone", 'g'));
+    gone = map_and_close("/tmp/c6over/gone", 0);
+    sys1(SYS_unlink, "/tmp/c6over/gone");
+    sys2(SYS_mkdir, "/tmp/c6from", 0755);
+    sys1(SYS_close, page_file("/tmp/c6from/f", 'f'));
+    char *moved = map_and_close("/tmp/c6from/f", 0);
+    r = sys2(SYS_rename, "/tmp/c6from", "/tmp/c6over");
+    check("rename of a directory over an emptied one", r == 0, r);
+    moved[2] = 'v';
+    sys2(SYS_munmap, moved, PAGE);
+    seen = byte_at("/tmp/c6over/f", 2);
+    check("a store after a rename reaches the moved file", seen == 'v', seen);
+    gone[0] = 'x';
+    r = sys2(SYS_munmap, gone, PAGE);
+    check("munmap of the file with no name", r == 0, r);
+
+    r = sys2(SYS_truncate, "/tmp/c6over/f", 2 * PAGE);
+    char *grown = map_and_close("/tmp/c6over/f", 0);
+    grown = r == 0 ? remap(grown, 1, 2, MREMAP_MAYMOVE, 0) : (char *)r;
+    check("mremap grows such a mapping", mapped(grown) && grown[2] == 'v', (i64)grown);
+    if (mapped(grown)) {
+        grown[PAGE] = 'w';
+        sys2(SYS_munmap, grown, 2 * PAGE);
+        seen = byte_at("/tmp/c6over/f", PAGE);
+        check("and its new page is the file's", seen == 'w', seen);
+    }
+    sys1(SYS_unlink, "/tmp/c6over/f");
+    r = sys1(SYS_rmdir, "/tmp/c6over");
+    check("rmdir once no mapping is left", r == 0, r);
+
+    r = sys2(SYS_munmap, maps, (i64)CROWD * PAGE);
+    i64 lost = -1;
+    fd = sys2(SYS_open, crowd, O_RDWR_);
+    for (i64 i = 0; i < CROWD && lost < 0; i++) {
+        if (file_byte(fd, i * PAGE) != 'm') {
+            lost = i;
+        }
+    }
+    sys1(SYS_close, fd);
+    check("every page's store reached the file", r == 0 && lost < 0, lost);
+    sys1(SYS_unlink, crowd);
+}
+
 static volatile u64 nowhere = 8;
 
 static void touch_nothing(void) {
@@ -6735,6 +6864,7 @@ static int root_checks(void) {
     test_wipe_on_fork();
     test_mremap();
     test_mremap_of_a_shared_file();
+    test_more_shared_mappings_than_descriptors();
     test_capability_checks();
     test_trace_needs_the_targets_capabilities();
     return tally("root ");

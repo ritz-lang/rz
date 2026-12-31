@@ -99,7 +99,7 @@ GIT_MODE_EXECUTABLE = "100755"
 # The most entries a directory holds on the guest: goliath's MAX_DIR_ENTRIES
 # (projects/goliath/src/namespace.ritz). The kernel's loader drops whatever
 # a directory can't hold, so a tree past it is refused here instead.
-DIR_ENTRIES_MAX = 4096
+DIR_ENTRIES_MAX = 65536
 
 
 class StageError(Exception):

@@ -97,7 +97,7 @@ These are the limits that Goliath 2 removes:
 - a save rewrites every blob it changed in whole, and periodically the
   whole tree;
 - a write rebuilds every ancestor directory;
-- a directory holds at most 4096 entries;
+- a directory holds at most 65536 entries;
 - a blob is at most 1 GiB;
 - the whole store lives in RAM.
 
