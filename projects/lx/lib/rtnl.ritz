@@ -1,23 +1,23 @@
 # rtnl: the guest's network interfaces as rtnetlink and the interface
 # ioctls report them, for busybox `ip` and friends.
 #
-# A guest has `lo` at 127.0.0.1/8 and, when it has a Nic, `eth0` with that
-# address and MAC. A
-# request from the guest is parsed with every length checked; a dump's
-# messages are written into the caller's buffer, followed by NLMSG_DONE,
-# as Linux lays them out (linux/netlink.h, linux/rtnetlink.h,
-# linux/if_link.h, linux/if_addr.h), little endian, every message and
-# attribute padded to four bytes.
+# A guest has `lo` at 127.0.0.1/8 and ::1/128 and, when it has a Nic, `eth0`
+# with that address and MAC. A request from the guest is parsed with every
+# length checked; a dump's messages are written into the caller's buffer,
+# followed by NLMSG_DONE, as Linux lays them out (linux/netlink.h,
+# linux/rtnetlink.h, linux/if_link.h, linux/if_addr.h), little endian,
+# every message and attribute padded to four bytes.
 
 import ritzlib.endian {
     endian_read_u16_le, endian_read_u32_le, endian_write_u16_le,
     endian_write_u32_be, endian_write_u32_le,
 }
+import ritzlib.net_addr { Ipv6Addr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView, strview_from_bytes }
 
-import lib.netcall { AF_INET, EOPNOTSUPP, IFREQ_BYTES, Inet4 }
+import lib.netcall { AF_INET, AF_INET6, EOPNOTSUPP, IFREQ_BYTES, Inet4 }
 import lib.nic { Nic, netmask_of }
 
 pub const AF_NETLINK: u64 = 16
@@ -80,6 +80,7 @@ const SA_DATA: i64 = 2                      # a sockaddr's bytes after its famil
 const LO_MTU: u32 = 65536
 const ETH_MTU: u32 = 1500
 const LO_PREFIX: u8 = 8
+const LO_PREFIX6: u8 = 128
 const LO_INDEX: u32 = 1
 const LOOPBACK_NET: u8 = 127
 
@@ -143,11 +144,11 @@ fn nlmsg_align(n: i64) -> i64
 impl RtnlRequest
     # The answer to this request from the socket whose port id is `port`, written
     # into `out`. A link dump lists `lo`, then `eth0` when there is a
-    # `nic`; an address dump does the same for AF_UNSPEC and
-    # AF_INET and is empty for any other family. Another request gets
-    # NLMSG_ERROR -EOPNOTSUPP. A message that is no request, or a dump with
-    # no family, gets nothing, as Linux drops them. Err(Room) when `out` is
-    # too short.
+    # `nic`; an address dump gives their IPv4 addresses for AF_INET,
+    # `lo`'s `::1` for AF_INET6, both for AF_UNSPEC and none for any other
+    # family. Another request gets NLMSG_ERROR -EOPNOTSUPP. A message that is
+    # no request, or a dump with no family, gets nothing, as Linux drops
+    # them. Err(Room) when `out` is too short.
     pub fn answer(
         self: @RtnlRequest, port: u32, nic: Option<Nic>, out: [u8]
     ) -> Result<RtnlReply, RtnlError>
@@ -171,6 +172,12 @@ impl RtnlRequest
                             if family == AF_UNSPEC or family == (AF_INET as u8)
                                 w.addr_message(@link, self.seq, port)?
                 None => pass
+        let six: bool = family == AF_UNSPEC or family == (AF_INET6 as u8)
+        match kind
+            GetAddr =>
+                if six
+                    w.loopback6_message(self.seq, port)?
+            GetLink => pass
         let dump: i64 = w.at
         let start: i64 = w.header(NLMSG_DONE, NLM_F_MULTI, self.seq, port)?
         w.put_u32(0)?
@@ -509,10 +516,28 @@ impl MsgWriter
             Some(b) => self.attr_bytes(IFA_BROADCAST, @b)?
             None => pass
         self.attr_text(IFA_LABEL, link.name)?
+        self.forever()?
+        self.finish(start)
+        Ok(())
+
+    # RTM_NEWADDR for `lo`'s `::1`. An IPv6 address has no label.
+    fn loopback6_message(self: @&MsgWriter, seq: u32, port: u32) -> Result<(), RtnlError>
+        let ip: [16]u8 = Ipv6Addr.localhost().to_bytes()
+        let start: i64 = self.header(RTM_NEWADDR, NLM_F_MULTI, seq, port)?
+        self.put_u8(AF_INET6 as u8)?
+        self.put_u8(LO_PREFIX6)?
+        self.put_u8(IFA_F_PERMANENT)?
+        self.put_u8(RT_SCOPE_HOST)?
+        self.put_u32(LO_INDEX)?
+        self.attr_bytes(IFA_ADDRESS, @ip)?
+        self.forever()?
+        self.finish(start)
+        Ok(())
+
+    # An IFA_CACHEINFO of an address that never expires.
+    fn forever(self: @&MsgWriter) -> Result<(), RtnlError>
         self.attr_head(IFA_CACHEINFO, 16)?
         self.put_u32(INFINITY_LIFE_TIME)?       # ifa_prefered
         self.put_u32(INFINITY_LIFE_TIME)?       # ifa_valid
         self.put_u32(0)?                        # cstamp
-        self.put_u32(0)?                        # tstamp
-        self.finish(start)
-        Ok(())
+        self.put_u32(0)                         # tstamp

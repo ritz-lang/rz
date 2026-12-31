@@ -188,9 +188,11 @@ images.
   authd's store where it can read it, so an account a package adds stays
   (`lx/lib/accounts.ritz`). `lx PATH` keeps netd's lease as its
   address. lx0 carries IPv4 alone, so a guest's AF_INET6 sockets work as on
-  a host with no IPv6 address (`lx/lib/inet6.ritz`): `[::]` serves IPv4
-  peers as `::ffff:a.b.c.d`, IPV6_V6ONLY is honoured, and any other IPv6
-  address is refused. Host tests: `lx/test/test_inet6.ritz`, `test_port.ritz`, `test_accounts.ritz`,
+  a host whose one IPv6 address is `::1` (`lx/lib/inet6.ritz`): lxk serves
+  `[::1]` itself, `[::]` serves it and IPv4 peers, as `::ffff:a.b.c.d`,
+  IPV6_V6ONLY keeps the IPv4 ones out, and any other IPv6 address is
+  refused. Host tests: `lx/test/test_inet6.ritz`, `test_inetaddr.ritz`,
+  `test_port.ritz`, `test_accounts.ritz`,
   `test_linuxcmd.ritz`; boot test: `STAGES=serve
   tools/test_lx_linux_boot.sh` (`apk add nginx`, the host gets its page).
 - **Later:** a container gets a LAN-visible MAC on an SR-IOV virtual function
