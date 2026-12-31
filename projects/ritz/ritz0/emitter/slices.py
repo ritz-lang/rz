@@ -11,8 +11,10 @@ exits 1, or stops through `ritz_platform_fatal` on a freestanding target.
 ritz1 emits the same function as text (emitter_slice.ritz).
 
 A kernel's image has a fixed window (lx's lxk), so a check is kept small: two
-compares and a call taking a 16-byte site record, `{ i8* file, i64 place }`,
-from which the trap writes `<file>:<line>:<col>`.  The trap and its digit
+compares and a call taking a site record, `<{ i64 place, [n x i8] file }>`,
+from which the trap writes `<file>:<line>:<col>`.  The record holds no
+pointer: one would be a dynamic relocation, which a static PIE (lx's copy of
+the hosted rperf) has no loader to apply.  The trap and its digit
 writer are `linkonce_odr`, which _add_odr_comdats puts in a comdat each, so a
 program holds one copy of each rather than one per module.
 """
@@ -95,23 +97,21 @@ class SliceEmitter:
         return lo, hi
 
     def _slice_site(self, expr: rast.SliceExpr, lo_u64: bool, hi_u64: bool) -> ir.Value:
-        """A private `{ i8* file, i64 place }` record of `expr`'s site."""
+        """A private `<{ i64 place, [n x i8] file }>` record of `expr`'s site."""
         span = expr.span
-        file = self._assert_basename(span.file)
-        name_g = self._get_string_constant(file)
-        zero32 = ir.Constant(self.i32, 0)
+        name = self._assert_basename(span.file).encode("utf-8")[:PLACE_LEN_MAX]
         i8p = self.i8.as_pointer()
-        rec_ty = ir.LiteralStructType([i8p, self.i64])
-        place = slice_place(len(file.encode("utf-8")), span.line, span.column, expr.inclusive,
-                            hi_u64, lo_u64)
+        name_ty = ir.ArrayType(self.i8, len(name))
+        rec_ty = ir.LiteralStructType([self.i64, name_ty], packed=True)
+        place = slice_place(len(name), span.line, span.column, expr.inclusive, hi_u64, lo_u64)
         rec = ir.GlobalVariable(self.module, rec_ty,
                                 name=self.module.get_unique_name(".ritz_slice_site"))
         rec.linkage = "private"
         rec.global_constant = True
         rec.unnamed_addr = True
         rec.align = 8
-        rec.initializer = ir.Constant(rec_ty, [name_g.gep([zero32, zero32]).bitcast(i8p),
-                                               ir.Constant(self.i64, place)])
+        rec.initializer = ir.Constant(rec_ty, [ir.Constant(self.i64, place),
+                                               ir.Constant(name_ty, bytearray(name))])
         return rec.bitcast(i8p)
 
     def _clamped_slice_bounds(self, lo: ir.Value, hi: ir.Value,
@@ -191,8 +191,8 @@ class SliceEmitter:
         digits = self._digits_fn()
         freestanding = getattr(self, "is_freestanding", False)
         b = ir.IRBuilder(fn.append_basic_block("entry"))
-        file = b.load(b.bitcast(site, i8p.as_pointer()))
-        place = b.load(b.bitcast(b.gep(site, [c(8)]), i64.as_pointer()))
+        place = b.load(b.bitcast(site, i64.as_pointer()))
+        file = b.gep(site, [c(8)])
         flen = b.lshr(place, c(PLACE_LEN_SHIFT))
         line = b.and_(b.lshr(place, c(PLACE_LINE_SHIFT)), c(PLACE_LINE_MAX))
         col = b.and_(b.lshr(place, c(PLACE_COL_SHIFT)), c(PLACE_COL_MAX))

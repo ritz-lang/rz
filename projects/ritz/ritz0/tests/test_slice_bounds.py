@@ -243,6 +243,12 @@ def test_an_out_of_bounds_slice_says_where_and_what(ritz1_bin, tmp_path, compile
                              timeout=60, check=False)
         got.append((run.returncode, run.stderr.strip()))
     assert got == [(1, line) for line in WANT], f"{compiler}: {got}"
+    # A site record holds no pointer, so a PIE with checks still loads with
+    # no ld.so to relocate it (lx's static copy of rperf,
+    # projects/rperf/tools/matrix.py `without_interp`).
+    relocs = subprocess.run(["readelf", "-rW", str(exe)], capture_output=True, text=True,
+                            check=True).stdout
+    assert "R_X86_64" not in relocs, f"{compiler}: dynamic relocations:\n{relocs}"
 
 
 # ---- the IR: freestanding stops through the hook; `[:]` has no check ---------
@@ -264,11 +270,11 @@ def test_a_freestanding_slice_stops_through_the_platform_hook(ritz1_bin, compile
     ir = traps._freestanding_ir(compiler, tmp_path, FREESTANDING)
     assert "syscall" not in ir, f"{compiler}: a freestanding slice trap issued a syscall"
     assert "ritz_platform_fatal" in ir, f"{compiler}: the slice trap did not reach the hook"
-    # The site is a record of the file and its packed place (line 2, column
-    # 5), from which the trap writes `kernel.ritz:2:5: slice ` at run time.
+    # The site is a record of its packed place (line 2, column 5) and the
+    # file, from which the trap writes `kernel.ritz:2:5: slice ` at run time.
     place = slice_place(len("kernel.ritz"), 2, 5, False)
-    assert re.search(r'c"kernel\.ritz\\00"', ir), f"{compiler}: no file name:\n{ir}"
-    assert re.search(rf'\.ritz_slice_site[^\n]*i64 {place}\b', ir), f"{compiler}: no site:\n{ir}"
+    site = rf'\.ritz_slice_site[^\n]*i64 {place}, \[11 x i8\] c"kernel\.ritz"'
+    assert re.search(site, ir), f"{compiler}: no site:\n{ir}"
     # One copy in a program: the trap is linkonce_odr, in a comdat of its own.
     assert re.search(r'\$"?__ritz_slice_trap"? = comdat any', ir), f"{compiler}: no comdat:\n{ir}"
 
