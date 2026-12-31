@@ -1,0 +1,429 @@
+# sshd_elevation.ritz - elevating one login's requests (prism's
+# docs/ELEVATION.md, "Over ssh")
+#
+# `sudo` in a session asks on the endpoint its shell was seeded with. For
+# each request sshd asks svcd what the elevation would give, has a key of the
+# elevate list sign a challenge naming exactly that in the client's own agent
+# (ssh.server.elevate), and only then has svcd mint the capability, which it
+# grants to the process that asked and revokes when the lease ends.
+#
+# Requests are taken one at a time, so an answer is always for the last one
+# read; the rest wait in the endpoint. One that got as far as the agent and
+# was refused holds the next off for BACKOFF_MS, so a program can't wear the
+# user down with prompts.
+#
+# An Elevations does no I/O: the endpoint, svcd, the list and the grants are
+# its ElevationIo's, and what is to happen on the agent's channel comes out
+# of `take_agent_order`.
+
+import ritzlib.cap { CAP_RIGHT_EXECUTE }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Message }
+import ritzlib.option { Option }
+import ritzlib.ptr { replace_value }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.elevate {
+    ElevateAnswer, ElevateGrant, ElevateKind, ElevateRefusal, ElevateRequest, Lifetime, Scope,
+    read_elevate_request,
+}
+import ssh.server.agent_channel { AgentEvent }
+import ssh.server.elevate { Approval, ApprovalRefusal, ApprovalStep, Asked }
+import svc.svc_admin { rights_text }
+import svc.svc_ask { AskError, AskState }
+import svc.svc_mint { describe_request, described_rights, mint_request, minted_handle }
+
+# How long svcd has to answer, and the user to approve.
+pub const SVCD_LIMIT_MS: i64 = 15_000
+pub const APPROVAL_LIMIT_MS: i64 = 60_000
+# How long a session waits to ask again once its user was asked in vain.
+pub const BACKOFF_MS: i64 = 5_000
+# The longest lease; a longer one asked for is cut to it.
+pub const LEASE_SECONDS_MAX: u32 = 900
+const MS_PER_SECOND: i64 = 1000
+
+# A message that came on the endpoint.
+pub struct Incoming
+    msg: Message
+    len: i64
+    pid: u32                    # who sent it, by the kernel's word
+
+# What elevating needs of the system.
+pub trait ElevationIo
+    # The next message on the session's endpoint.
+    fn next_request(self: @&Self) -> Option<Incoming>
+    # Answer the last one.
+    fn answer(self: @&Self, answer: ElevateAnswer) -> Result<(), Errno>
+    # Ask svcd `request`, in place of whatever was being asked.
+    fn ask_svcd(self: @&Self, request: String)
+    # What has come of that.
+    fn svcd_state(self: @&Self) -> AskState
+    # The elevate list's text.
+    fn allowed_keys(self: @&Self) -> Result<String, Errno>
+    # Random bytes no challenge had before.
+    fn nonce(self: @&Self) -> Result<[32]u8, Errno>
+    # Give process `pid` a copy of the capability `packed`: its handle there.
+    fn grant(self: @&Self, packed: u64, pid: u32) -> Result<u64, Errno>
+    # Take back the capability `packed` and every copy.
+    fn revoke(self: @&Self, packed: u64)
+    fn has_exited(self: @&Self, pid: u32) -> bool
+    fn log(self: @&Self, line: StrView)
+
+# What the driver does on the channel to the client's agent.
+pub enum AgentOrder
+    Open
+    Write(Vec<u8>)
+    Close
+
+enum Stage
+    Describing                  # svcd is asked what the elevation gives
+    Opening                     # the client is asked for a channel to its agent
+    Signing                     # the agent is asked for a signature
+    Minting                     # svcd is asked for the capability
+
+# The request being served.
+struct Current
+    pid: u32
+    service: String
+    command: String             # what the requester says it will run
+    lifetime: Lifetime          # at most LEASE_SECONDS_MAX
+    stage: Stage
+    until_ms: i64               # when `stage` has taken too long
+    rights: u32                 # what svcd said the elevation gives
+    approval: Option<Approval>
+    key: String                 # the fingerprint of the key that approved
+
+# A capability given and not yet taken back.
+struct Lease
+    pid: u32
+    service: String
+    packed: u64                 # sshd's own handle
+    expires_ms: Option<i64>     # None: when `pid` exits
+
+pub struct Elevations<I: ElevationIo>
+    io: I
+    user: String
+    session_id: [32]u8
+    current: Option<Current>
+    leases: Vec<Lease>
+    orders: Vec<AgentOrder>
+    quiet_until_ms: i64
+
+impl<I: ElevationIo> Elevations<I>
+    # Elevation for the login of `user` in the connection with identifier
+    # `session_id`.
+    pub fn new(io: I, user: StrView, session_id: [32]u8) -> Elevations<I>
+        Elevations {
+            io: io, user: string_from(user), session_id: session_id, current: None,
+            leases: vec_new<Lease>(), orders: vec_new<AgentOrder>(), quiet_until_ms: 0,
+        }
+
+    pub fn io(self: @&Elevations<I>) -> @&I
+        @&self.io
+
+    # How many capabilities are out.
+    pub fn lease_count(self: @Elevations<I>) -> i64
+        self.leases.len()
+
+    # The next thing to do on the agent's channel, moved out.
+    pub fn take_agent_order(self: @&Elevations<I>) -> Option<AgentOrder>
+        if self.orders.is_empty()
+            return None
+        Some(self.orders.remove(0))
+
+    # Move on whatever can move at `now_ms`. `forwards` says whether the
+    # client forwards its agent.
+    pub fn step(self: @&Elevations<I>, now_ms: i64, forwards: bool)
+        self.end_leases(now_ms)
+        let (pid, stage, until_ms) = match @self.current
+            Some(c) => (c.pid, c.stage, c.until_ms)
+            None =>
+                self.take_request(now_ms, forwards)
+                return
+        if self.io.has_exited(pid)
+            self.drop_current("cancelled", "the process that asked is gone")
+            return
+        match stage
+            Describing => self.hear_description(now_ms)
+            Minting => self.hear_mint(now_ms)
+            Opening | Signing => pass
+        if now_ms >= until_ms and self.is_at(stage)
+            self.time_out(now_ms, stage)
+
+    # Something happened on the agent's channel.
+    pub fn agent(self: @&Elevations<I>, now_ms: i64, event: AgentEvent)
+        match event
+            Opened =>
+                if self.is_at(Stage.Opening)
+                    self.send_first(now_ms)
+            Data(bytes) =>
+                if self.is_at(Stage.Signing)
+                    self.hear_agent(now_ms, span_from_vec<u8>(@bytes))
+            Gone =>
+                if self.is_at(Stage.Opening) or self.is_at(Stage.Signing)
+                    self.refuse(now_ms, ElevateRefusal.NoAgent, "the client's agent is gone")
+
+    # The login is over: take everything back.
+    pub fn end(self: @&Elevations<I>)
+        while self.leases.len() > 0
+            self.end_lease(0, "the session ended")
+        self.current = None
+
+    fn is_at(self: @Elevations<I>, stage: Stage) -> bool
+        match @self.current
+            Some(c) => c.stage == stage
+            None => false
+
+    fn enter(self: @&Elevations<I>, stage: Stage, until_ms: i64)
+        match @&self.current
+            Some(c) =>
+                c.stage = stage
+                c.until_ms = until_ms
+            None => pass
+
+    fn take_request(self: @&Elevations<I>, now_ms: i64, forwards: bool)
+        let came: Incoming = match self.io.next_request()
+            Some(m) => m
+            None => return
+        let request: ElevateRequest = match read_elevate_request(@came.msg, came.len)
+            Ok(r) => r
+            Err(e) =>
+                self.turn_down(came.pid, "", ElevateRefusal.NotAllowed, e.describe())
+                return
+        let service: StrView = match request.scope
+            Service(name) => name
+            _ => ""
+        match self.objection(@request, now_ms, forwards)
+            Some(why) =>
+                self.turn_down(came.pid, service, why, why.name())
+                return
+            None => pass
+        self.current = Some(Current {
+            pid: came.pid, service: string_from(service), command: string_from(request.reason),
+            lifetime: capped(request.lifetime), stage: Stage.Describing,
+            until_ms: now_ms + SVCD_LIMIT_MS, rights: 0, approval: None, key: string_new(),
+        })
+        self.io.ask_svcd(describe_request(service))
+
+    # Why `request` is refused before anybody is asked; None when it isn't.
+    fn objection(self: @Elevations<I>, request: @ElevateRequest, now_ms: i64,
+                 forwards: bool) -> Option<ElevateRefusal>
+        match request.kind
+            Service => pass
+            Namespace | Power | Clock | ResolverWrite | Process =>
+                return Some(ElevateRefusal.ScopeUnsupported)
+        if request.rights != CAP_RIGHT_EXECUTE
+            return Some(ElevateRefusal.NotAllowed)
+        if not forwards
+            return Some(ElevateRefusal.NoAgent)
+        if now_ms < self.quiet_until_ms
+            return Some(ElevateRefusal.TooSoon)
+        None
+
+    fn hear_description(self: @&Elevations<I>, now_ms: i64)
+        match self.io.svcd_state()
+            Waiting => pass
+            Passed(body) =>
+                match described_rights(body.as_view())
+                    Some(rights) => self.ask_user(now_ms, rights)
+                    None =>
+                        self.refuse(now_ms, ElevateRefusal.Unavailable, "svcd's answer is malformed")
+            Over(why) => self.svcd_refused(now_ms, why)
+
+    # Begin the approval of `rights` on the service.
+    fn ask_user(self: @&Elevations<I>, now_ms: i64, rights: u32)
+        let approval: Approval = match self.approval_of(rights)
+            Ok(begun) => begun
+            Err(why) =>
+                self.refuse(now_ms, ElevateRefusal.Unavailable, why)
+                return
+        match @&self.current
+            Some(c) =>
+                c.rights = rights
+                c.approval = Some(approval)
+            None => return
+        self.enter(Stage.Opening, now_ms + APPROVAL_LIMIT_MS)
+        self.orders.push(AgentOrder.Open)
+
+    fn approval_of(self: @&Elevations<I>, rights: u32) -> Result<Approval, StrView>
+        let allowed: String = match self.io.allowed_keys()
+            Ok(text) => text
+            Err(e) =>
+                match e
+                    NoEnt => string_new()
+                    _ => return Err("the elevate list can't be read")
+        let nonce: [32]u8 = match self.io.nonce()
+            Ok(bytes) => bytes
+            Err(_) => return Err("no randomness for a challenge")
+        match @self.current
+            Some(c) =>
+                let action: String = action_text(rights, c.lifetime)
+                let asked = Asked {
+                    user: self.user.as_view(), service: c.service.as_view(),
+                    action: action.as_view(), command: c.command.as_view(),
+                }
+                match Approval.begin(@asked, self.session_id, nonce, allowed)
+                    Ok(begun) => Ok(begun)
+                    Err(_) => Err("the challenge can't be built")
+            None => Err("nothing is asked for")
+
+    fn send_first(self: @&Elevations<I>, now_ms: i64)
+        match @self.current
+            Some(c) =>
+                match @c.approval
+                    Some(approval) => self.orders.push(AgentOrder.Write(approval.first_request()))
+                    None => return
+            None => return
+        self.enter(Stage.Signing, now_ms + APPROVAL_LIMIT_MS)
+
+    fn hear_agent(self: @&Elevations<I>, now_ms: i64, bytes: [u8])
+        let step: ApprovalStep = match @&self.current
+            Some(c) =>
+                match @&c.approval
+                    Some(approval) => approval.feed(bytes)
+                    None => return
+            None => return
+        match step
+            Waiting => pass
+            Send(request) => self.orders.push(AgentOrder.Write(request))
+            Approved(key) => self.mint(now_ms, key)
+            Refused(why) => self.refuse(now_ms, refusal_for(why), why.describe())
+
+    # The key with fingerprint `key` approved: have svcd make the capability.
+    fn mint(self: @&Elevations<I>, now_ms: i64, key: String)
+        self.orders.push(AgentOrder.Close)
+        let request: String = match @&self.current
+            Some(c) =>
+                c.key = key
+                c.approval = None
+                mint_request(c.service.as_view(), c.rights)
+            None => return
+        self.enter(Stage.Minting, now_ms + SVCD_LIMIT_MS)
+        self.io.ask_svcd(request)
+
+    fn hear_mint(self: @&Elevations<I>, now_ms: i64)
+        match self.io.svcd_state()
+            Waiting => pass
+            Passed(body) =>
+                match minted_handle(body.as_view())
+                    Some(packed) => self.give(now_ms, packed)
+                    None =>
+                        self.refuse(now_ms, ElevateRefusal.Unavailable, "svcd's answer is malformed")
+            Over(why) => self.svcd_refused(now_ms, why)
+
+    # Give the capability `packed` to the process that asked.
+    fn give(self: @&Elevations<I>, now_ms: i64, packed: u64)
+        let c: Current = match replace_value(@&self.current, None)
+            Some(found) => found
+            None =>
+                self.io.revoke(packed)
+                return
+        let answered: Result<(), Errno> = match self.io.grant(packed, c.pid)
+            Ok(held) =>
+                let grant = ElevateGrant { handle: held, lifetime: c.lifetime }
+                self.io.answer(ElevateAnswer.Granted(grant))
+            Err(e) =>
+                let _ = self.io.answer(ElevateAnswer.Refused(ElevateRefusal.Unavailable))
+                Err(e)
+        match answered
+            Ok(_) => pass
+            Err(e) =>
+                self.io.revoke(packed)
+                self.log("refused", c.pid, c.service.as_view(), e.message())
+                return
+        self.log("granted", c.pid, c.service.as_view(), c.key.as_view())
+        self.leases.push(Lease {
+            pid: c.pid, service: c.service, packed: packed,
+            expires_ms: expiry(c.lifetime, now_ms),
+        })
+
+    fn svcd_refused(self: @&Elevations<I>, now_ms: i64, why: AskError)
+        match why
+            Refused(said) => self.refuse(now_ms, ElevateRefusal.ScopeUnsupported, said.as_view())
+            NoAnswer(e) => self.refuse(now_ms, ElevateRefusal.Unavailable, e.message())
+            Garbled =>
+                self.refuse(now_ms, ElevateRefusal.Unavailable, "svcd's answer is malformed")
+
+    fn time_out(self: @&Elevations<I>, now_ms: i64, stage: Stage)
+        match stage
+            Describing | Minting =>
+                self.refuse(now_ms, ElevateRefusal.Unavailable, "svcd did not answer in time")
+            Opening | Signing =>
+                self.refuse(now_ms, ElevateRefusal.Cancelled, "nobody approved it in time")
+
+    # Refuse the request being served.
+    fn refuse(self: @&Elevations<I>, now_ms: i64, why: ElevateRefusal, reason: StrView)
+        if self.is_at(Stage.Opening) or self.is_at(Stage.Signing)
+            self.quiet_until_ms = now_ms + BACKOFF_MS
+        self.drop_current("refused", reason)
+        let _ = self.io.answer(ElevateAnswer.Refused(why))
+
+    # Give up the request being served, and the agent's channel with it.
+    fn drop_current(self: @&Elevations<I>, outcome: StrView, reason: StrView)
+        if self.is_at(Stage.Opening) or self.is_at(Stage.Signing)
+            self.orders.push(AgentOrder.Close)
+        match replace_value(@&self.current, None)
+            Some(c) => self.log(outcome, c.pid, c.service.as_view(), reason)
+            None => pass
+
+    # Refuse a request that never became the one being served.
+    fn turn_down(self: @&Elevations<I>, pid: u32, service: StrView, why: ElevateRefusal,
+                 reason: StrView)
+        self.log("refused", pid, service, reason)
+        let _ = self.io.answer(ElevateAnswer.Refused(why))
+
+    fn end_leases(self: @&Elevations<I>, now_ms: i64)
+        var i: i64 = 0
+        while i < self.leases.len()
+            let ran_out: bool = match self.leases[i].expires_ms
+                Some(at) => now_ms >= at
+                None => false
+            let pid: u32 = self.leases[i].pid
+            if ran_out
+                self.end_lease(i, "the lease ran out")
+            else if self.io.has_exited(pid)
+                self.end_lease(i, "its holder exited")
+            else
+                i += 1
+
+    fn end_lease(self: @&Elevations<I>, i: i64, reason: StrView)
+        let lease: Lease = self.leases.remove(i)
+        self.io.revoke(lease.packed)
+        self.log("ended", lease.pid, lease.service.as_view(), reason)
+
+    fn log(self: @&Elevations<I>, outcome: StrView, pid: u32, service: StrView, why: StrView)
+        var line: String = string_new()
+        let user: StrView = self.user.as_view()
+        format_into(@&line, "elevation {outcome} user={user} pid={pid} service={service}: {why}")
+        self.io.log(line.as_view())
+
+# The refusal `sudo` hears for what came of the approval.
+fn refusal_for(why: ApprovalRefusal) -> ElevateRefusal
+    match why
+        NoAllowedKey => ElevateRefusal.KeyNotAllowed
+        AgentRefused => ElevateRefusal.Cancelled
+        BadSignature => ElevateRefusal.NotAllowed
+        BadAnswer(_) => ElevateRefusal.Unavailable
+
+fn capped(asked: Lifetime) -> Lifetime
+    match asked
+        Once => Lifetime.Once
+        For(seconds) =>
+            Lifetime.For(if seconds > LEASE_SECONDS_MAX then LEASE_SECONDS_MAX else seconds)
+
+fn expiry(lifetime: Lifetime, now_ms: i64) -> Option<i64>
+    match lifetime
+        Once => None
+        For(seconds) => Some(now_ms + seconds as i64 * MS_PER_SECOND)
+
+# What the challenge says is approved: the rights and for how long.
+fn action_text(rights: u32, lifetime: Lifetime) -> String
+    var out: String = rights_text(rights)
+    match lifetime
+        Once => out.push_str(", until the command exits")
+        For(seconds) => format_into(@&out, ", for {seconds} s")
+    out
