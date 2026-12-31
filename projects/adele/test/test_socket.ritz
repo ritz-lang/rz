@@ -1,0 +1,250 @@
+# The tasks of the room's socket, against a server that says what the test
+# gives it: what reaches the room loop, what goes back on the wire, and how a
+# socket that fails or stalls is reported.
+import ritzlib.async.runtime { Runtime, deadline_in, pause, yielded }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
+
+import http.stream { Stream, StreamError }
+
+import lib.chat { Gate }
+import lib.error { RunError }
+import lib.socket { Inbox, Link, RoomWord, read_room, write_room }
+
+const SELF_ID: StrView = "steven-harland"
+const CHAT: StrView = "{\"type\":\"chat\",\"message\":\"ring\",\"from\":\"browser-1\"}"
+const TEXT_FRAME: u8 = 0x81
+const TEXT_PART: u8 = 0x01      # a text frame that is not the last of its message
+const PING_FRAME: u8 = 0x89
+const PONG_FRAME: u8 = 0x8A
+const CLOSE_FRAME: u8 = 0x88
+
+# How the fake server takes what is written to it.
+enum Takes
+    All
+    Nothing                     # each write waits, for longer than a test runs
+    Refused
+
+# A server that sends `wire`, `step` bytes a read, then ends the stream.
+struct FakeServer
+    wire: Vec<u8>
+    sent: i64
+    step: i64
+    takes: Takes
+    got: Vec<u8>
+
+fn server(takes: Takes) -> FakeServer
+    FakeServer { wire: vec_new<u8>(), sent: 0, step: 4096, takes: takes, got: vec_new<u8>() }
+
+impl FakeServer
+    # Add a frame under 126 bytes, unmasked as a server's are.
+    fn says(self: @&FakeServer, first: u8, text: StrView)
+        self.wire.push(first)
+        self.wire.push(text.len as u8)
+        for b in text
+            self.wire.push(b)
+
+impl Stream for FakeServer
+    async fn read(self: @&FakeServer, buf: [u8]) -> Result<i64, StreamError>
+        await yielded()
+        var n: i64 = 0
+        while n < self.step and n < buf.len and self.sent < self.wire.len
+            buf[n] = self.wire[self.sent]
+            self.sent += 1
+            n += 1
+        Ok(n)
+
+    async fn write_all(self: @&FakeServer, data: [u8]) -> Result<(), StreamError>
+        match self.takes
+            Takes.All =>
+                for b in data
+                    self.got.push(b)
+                Ok(())
+            Takes.Nothing =>
+                await pause(duration_ms(60000))
+                Ok(())
+            Takes.Refused => Err(StreamError.Failed(Errno.ConnReset))
+
+async fn flush(link: @&Link)
+    let limit: Instant = deadline_in(duration_ms(5000))
+    await link.flushed(limit)
+
+# Read `at` to its end, with what `link` queues written back to it.
+fn hold(at: @&FakeServer, link: @&Link)
+    var reading = read_room(at, link, vec_new<u8>(), SELF_ID, Gate.Everyone)
+    var writing = write_room(at, link)
+    var flushing = flush(link)
+    var rt: Runtime = Runtime.new()
+    rt.spawn(@&writing)
+    rt.block_on(@&reading)
+    rt.block_on(@&flushing)
+
+fn is_chat(event: @Option<RoomWord>, text: StrView) -> bool
+    match event
+        Some(e) =>
+            match e
+                Chat(said) => said.eq(text)
+                _ => false
+        None => false
+
+fn is_closed(event: @Option<RoomWord>) -> bool
+    match event
+        Some(e) =>
+            match e
+                Closed => true
+                _ => false
+        None => false
+
+fn failure(link: @Link) -> String
+    match link.check()
+        Ok(_) => string_new()
+        Err(why) => String.from(why.text())
+
+[[test]]
+fn test_a_frame_that_comes_in_pieces_is_heard_once_whole() -> i32
+    var at: FakeServer = server(Takes.All)
+    at.says(TEXT_FRAME, CHAT)
+    at.step = 1
+    var link: Link = Link.new()
+    hold(@&at, @&link)
+    let first: Option<RoomWord> = link.take_word()
+    assert is_chat(@first, "ring"), "the chat"
+    assert link.take_word().is_none(), "once"
+    assert link.is_ended(), "and the end of the stream"
+    assert link.check().is_ok(), "which is no failure"
+    0
+
+[[test]]
+fn test_a_ping_is_answered_by_the_reader_with_its_payload() -> i32
+    var at: FakeServer = server(Takes.All)
+    at.says(PING_FRAME, "ab")
+    at.says(TEXT_FRAME, CHAT)
+    var link: Link = Link.new()
+    hold(@&at, @&link)
+    assert at.got.len == 8, "one masked frame of two bytes"
+    assert at.got[0] == PONG_FRAME, "a pong"
+    assert at.got[1] == 0x82, "masked, two bytes"
+    assert (at.got[6] ^ at.got[2]) == 'a' and (at.got[7] ^ at.got[3]) == 'b', "the ping's payload"
+    let first: Option<RoomWord> = link.take_word()
+    assert is_chat(@first, "ring"), "the room loop hears only the chat"
+    0
+
+[[test]]
+fn test_a_json_ping_is_answered_by_the_reader() -> i32
+    var at: FakeServer = server(Takes.All)
+    at.says(TEXT_FRAME, "{\"type\":\"ping\"}")
+    var link: Link = Link.new()
+    hold(@&at, @&link)
+    assert at.got.len > 0, "an answer"
+    assert at.got[0] == TEXT_FRAME, "in a text frame"
+    assert link.take_word().is_none(), "and nothing for the room loop"
+    0
+
+[[test]]
+fn test_nothing_after_a_close_is_heard() -> i32
+    var at: FakeServer = server(Takes.All)
+    at.says(TEXT_FRAME, CHAT)
+    at.says(CLOSE_FRAME, "")
+    at.says(TEXT_FRAME, CHAT)
+    var link: Link = Link.new()
+    hold(@&at, @&link)
+    let first: Option<RoomWord> = link.take_word()
+    let second: Option<RoomWord> = link.take_word()
+    assert is_chat(@first, "ring"), "what came before it"
+    assert is_closed(@second), "the close"
+    assert link.take_word().is_none(), "and no more"
+    0
+
+[[test]]
+fn test_a_split_message_fails_the_socket() -> i32
+    var at: FakeServer = server(Takes.All)
+    at.says(TEXT_PART, "half")
+    var link: Link = Link.new()
+    hold(@&at, @&link)
+    assert failure(@link).eq("a split websocket message was refused"), "naming the rule"
+    assert link.send_text("late").is_err(), "a failed socket takes no more frames"
+    0
+
+[[test]]
+fn test_a_refused_write_fails_the_socket_and_ends_the_flush() -> i32
+    var at: FakeServer = server(Takes.Refused)
+    var link: Link = Link.new()
+    assert link.send_text("hello").is_ok(), "queued"
+    hold(@&at, @&link)
+    assert failure(@link).eq("the frame was not sent"), "the write's failure"
+    0
+
+# The keep-alive finds the write that never ends.
+[[test]]
+fn test_a_server_that_stops_reading_fails_the_socket() -> i32
+    var at: FakeServer = server(Takes.Nothing)
+    var link: Link = Link.new()
+    assert link.send_text("hello").is_ok(), "queued"
+    var writing = write_room(@&at, @&link)
+    var beating = link.keep_alive(5, 40)
+    var rt: Runtime = Runtime.new()
+    rt.spawn(@&writing)
+    rt.block_on(@&beating)
+    assert failure(@link).eq("the frame was not sent"), "given up"
+    0
+
+[[test]]
+fn test_the_keep_alive_pings_until_the_socket_fails() -> i32
+    var at: FakeServer = server(Takes.All)
+    var link: Link = Link.new()
+    var writing = write_room(@&at, @&link)
+    var beating = link.keep_alive(1, 10000)
+    var stopping = fail_after(@&link, 50)
+    var rt: Runtime = Runtime.new()
+    rt.spawn(@&writing)
+    rt.spawn(@&stopping)
+    rt.block_on(@&beating)
+    assert at.got.len > 0, "pings were sent"
+    assert at.got[0] == TEXT_FRAME, "as JSON"
+    0
+
+async fn fail_after(link: @&Link, ms: i64)
+    await pause(duration_ms(ms))
+    link.fail("the first reason")
+    link.fail("the second")
+
+[[test]]
+fn test_the_first_failure_is_the_one_reported() -> i32
+    var link: Link = Link.new()
+    link.fail("the first reason")
+    link.fail("the second")
+    assert failure(@link).eq("the first reason"), "not what followed from it"
+    0
+
+[[test]]
+fn test_news_stirs_the_room_loop_once() -> i32
+    var link: Link = Link.new()
+    assert not link.stirred(), "nothing yet"
+    link.fail("gone")
+    assert link.stirred(), "news"
+    assert not link.stirred(), "told once"
+    0
+
+[[test]]
+fn test_an_inbox_keeps_what_is_not_yet_a_frame() -> i32
+    var inbox: Inbox = Inbox.new(vec_new<u8>())
+    let head: []u8 = [PING_FRAME, 1]
+    inbox.push(@head)
+    match inbox.next(SELF_ID, Gate.Everyone)
+        Ok(found) =>
+            assert found.is_none(), "the payload is still to come"
+        Err(_) =>
+            assert false, "half a frame breaks no rule"
+    inbox.push("x".as_bytes())
+    match inbox.next(SELF_ID, Gate.Everyone)
+        Ok(found) =>
+            assert found.is_some(), "the ping, whole"
+        Err(_) =>
+            assert false, "a whole frame"
+    0

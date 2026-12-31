@@ -1,15 +1,17 @@
 # One Steven process, spoken to in stream-json and answered in stream-json.
 #
-# The binary is the one the caller names. Stdout and stderr are read with a
-# zero timeout (poll, then one read) so the room loop can service the socket
-# between lines. The access token is not part of the child's environment.
+# The binary is the one the caller names. Nothing here blocks on its pipes:
+# stdout and stderr are read with a zero timeout, what stdin has no room for
+# is kept until it has, and `watch` names what to wait for.
+# The access token is not part of the child's environment.
 # The end of stderr is kept, so when Steven exits the room is told why;
 # with --debug, every line of it is logged as it comes.
 # Steven leads a process group of its own: stopping it stops what its tools
 # started too, such as a build. A tool's daemon that left the group ends
 # with Steven as well (Steven starts its tools with Command.own_tree).
+import ritzlib.async.runtime { deadline_in }
 import ritzlib.command { Child, Command, find_command }
-import ritzlib.fd { Fd, Pipe, fd_adopt, pipe }
+import ritzlib.fd { Fd, POLLOUT, Pipe, PollFd, TryWrite, fd_adopt, pipe }
 import ritzlib.fs { is_dir, is_file, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
@@ -17,10 +19,10 @@ import ritzlib.option { Option }
 import ritzlib.os.env { env_get, env_iter }
 import ritzlib.path { current_dir, path_absolute }
 import ritzlib.result { Result }
-import ritzlib.span { Span }
+import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
+import ritzlib.time { duration_ms }
 import ritzlib.timedread { TimedRead, read_timeout }
 
 import lib.error { RunError, steven_err, steven_sys_err, usage }
@@ -45,10 +47,11 @@ const TAIL_LINES: i64 = 4
 # The longest stderr line --debug holds back waiting for its end.
 const ECHO_LINE_BYTES: i64 = 4096
 
-# How long a steven whose pipes have ended is given to exit, and how often
-# it is looked for meanwhile.
+# How long a steven whose pipes have ended is given to exit.
 const EXIT_GRACE_MS: i64 = 2000
-const EXIT_POLL_MS: i64 = 2
+
+# How many things `Model.watch` names.
+pub const WATCHED: i64 = 4
 
 # The variable that sets how long Steven may be silent in a turn before it
 # is stopped, and the most it may ask for: a week.
@@ -159,6 +162,41 @@ pub struct Model
     err_child: Fd
     tail: ExitTail
     status: Option<i32>
+    unsent: Vec<u8>             # what stdin has been given, up to `sent` bytes of it taken
+    sent: i64
+
+impl Model
+    # What to wait for to hear of this steven: its output, its exit where
+    # that is an fd, and room in its stdin while something waits for it.
+    pub fn watch(self: @&Model) -> [WATCHED]PollFd
+        let stdin: i32 = if self.sent < self.unsent.len then self.to_child.raw() else -1
+        [
+            self.from_child.poll_readable(),
+            self.err_child.poll_readable(),
+            PollFd { fd: stdin, events: POLLOUT, revents: 0 },
+            self.child.poll_exited().unwrap_or(PollFd.unwatched()),
+        ]
+
+    # True when `watch` hears this steven's exit. Otherwise it has to be
+    # looked for from time to time (model_exited).
+    pub fn exit_is_heard(self: @&Model) -> bool
+        self.child.poll_exited().is_some()
+
+    # Write what steven's stdin has room for now of what it was given. Err
+    # when nobody reads it any more.
+    pub fn flush(self: @&Model) -> Result<(), RunError>
+        while self.sent < self.unsent.len
+            let all: [u8] = span_from_vec<u8>(@self.unsent)
+            let wrote: TryWrite = match self.to_child.try_write(all.from(self.sent))
+                Ok(outcome) => outcome
+                Err(_) => return Err(steven_err("steven did not take the turn"))
+            match wrote
+                Wrote(n) =>
+                    self.sent += n
+                WouldBlock => return Ok(())
+        self.unsent.clear()
+        self.sent = 0
+        Ok(())
 
 impl Drop for Model
     fn drop(self: @&Model)
@@ -337,6 +375,9 @@ pub fn model_start(
     bin: StrView, opts: @StevenOptions, resume: Option<StrView>, env: Span<StrView>
 ) -> Result<Model, RunError>
     var pipes: StevenPipes = open_pipes()?
+    match pipes.stdin.write.set_nonblocking(true)
+        Ok(_) => pass
+        Err(e) => return Err(steven_sys_err("a pipe for steven could not be set up", e))
     var cmd: Command = opts.command(bin, resume)
     cmd.stdin_from(@pipes.stdin.read)
     cmd.stdout_to(@pipes.stdout.write)
@@ -352,13 +393,16 @@ pub fn model_start(
         err_child: take_fd(@&pipes.stderr.read),
         tail: ExitTail.new(),
         status: None,
+        unsent: vec_new<u8>(),
+        sent: 0,
     })
 
-# Write one stream-json line, including its newline.
+# Give steven one stream-json line, including its newline. What its stdin has
+# no room for is kept for `flush`. Err when nobody reads it any more.
 pub fn model_write(self: @&Model, line: StrView) -> Result<(), RunError>
-    match self.to_child.write_str(line)
-        Ok(_) => Ok(())
-        Err(_) => Err(steven_err("steven did not take the turn"))
+    if not self.unsent.push_span(line.as_bytes())
+        return Err(steven_err("steven's turn did not fit in memory"))
+    self.flush()
 
 # Read stdout. None means nothing is waiting. Some(0) is the end of the pipe.
 pub fn model_read(self: @&Model, buf: [u8]) -> Result<Option<i64>, RunError>
@@ -370,18 +414,18 @@ pub fn model_read(self: @&Model, buf: [u8]) -> Result<Option<i64>, RunError>
         Err(_) => Err(steven_err("steven's output could not be read"))
 
 # Read whatever stderr has queued into the tail, so a full pipe cannot
-# stall steven, and give what was read. A missing or closed stderr is the
-# same as an empty one: the next stdout read is what reports that steven
-# is gone.
+# stall steven, and give what was read. A stderr that has ended is closed, so
+# `watch` hears no more of it: stdout is what reports that steven is gone.
 pub fn model_drain(self: @&Model) -> String
     var said: String = string_new()
     var buf: [1024]u8
-    loop
+    while self.err_child.valid()
         match read_timeout(@self.err_child, @buf, 0)
             Ok(got) =>
                 match got
                     TimedRead.Read(n) =>
                         if n == 0
+                            self.err_child.close_quiet()
                             return said
                         let all: [u8] = @buf
                         let read: [u8] = all[0..n]
@@ -389,7 +433,8 @@ pub fn model_drain(self: @&Model) -> String
                         for b in read
                             said.push(b)
                     TimedRead.TimedOut => return said
-            Err(_) => return said
+            Err(_) => self.err_child.close_quiet()
+    said
 
 # True once steven has exited. Its status is kept for the report.
 pub fn model_exited(self: @&Model) -> bool
@@ -401,20 +446,17 @@ pub fn model_exited(self: @&Model) -> bool
             status.is_some()
         Err(_) => true
 
-# True once steven has exited, waiting up to EXIT_GRACE_MS for it: the
-# kernel closes a dying child's pipes before it can be collected.
-fn exited_in_grace(self: @&Model) -> bool
-    let since: Instant = Instant.now()
-    while not model_exited(self)
-        if since.elapsed().as_millis() >= EXIT_GRACE_MS
-            return false
-        sleep_ms(EXIT_POLL_MS)
-    true
-
-# Say why steven is gone, stopping it if it has not exited by then.
-pub fn model_report(self: @&Model) -> String
-    if not exited_in_grace(self)
-        self.child.stop_group()
+# Say why steven is gone. It has EXIT_GRACE_MS to exit, since the kernel
+# closes a dying child's pipes before it can be collected, and is stopped if
+# it has not by then.
+pub async fn model_report(self: @&Model) -> String
+    if self.status.is_none()
+        let until: Instant = deadline_in(duration_ms(EXIT_GRACE_MS))
+        self.status = match await self.child.exited_by(until)
+            Ok(status) => status
+            Err(_) => None
+        if self.status.is_none()
+            self.child.stop_group()
     let _last: String = model_drain(self)
     exit_report(self.status, @self.tail)
 

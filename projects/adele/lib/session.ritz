@@ -1,20 +1,28 @@
 # The room session: a year-long token, one Steven process, one WebSocket.
 # lib.room is the room joined; lib.speaker is Steven answering it.
+#
+# A joined room is five tasks on one thread: lib.socket's three read the
+# socket, write it and keep it alive; one writes the state file; and the room
+# loop waits for whichever of the room and Steven speaks first. None of them
+# blocks the others, so a ping is answered while Steven works, starts or dies.
+import ritzlib.async.queue { TaskQueue }
+import ritzlib.async.runtime { Runtime, deadline_in }
 import ritzlib.fs { read_file, temp_dir }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.instant { Instant }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
 
-import cryptosec.tls13_stream { Read, TlsStream, Write }
+import http.stream { Stream }
 
 import lib.approval { approval_limit_ms }
 import lib.cli { Options, PEER_ID, PEER_TYPE }
-import lib.clock { SockClock }
-import lib.error { RunError, login_err, socket_err, steven_err }
+import lib.error { RunError, login_err, steven_err }
 import lib.httpio { Exchange, HttpReply, Upgrade, post_request, require_ok, upgrade }
 import lib.join { Dial, log_url, request_target }
 import lib.history { Seed, fetch_seed }
@@ -29,21 +37,23 @@ import lib.room { Room }
 import lib.room_tools {
     McpFile, McpServer, agast_server, context_server, mcp_servers_json, write_mcp_file,
 }
-import lib.socket { Event, Inbox, pull_socket, send_all, send_text, take_event }
+import lib.socket {
+    Link, PING_MS, RoomWord, WRITE_LIMIT_MS, read_room, write_room,
+}
 import lib.speaker { Speaker }
 import lib.state { AgentState, StateFile, Work }
 
-# How long one quiet socket read waits, so Steven's pipe is serviced.
-# One second: long enough for one TLS record to finish, short enough that
-# Steven's pipe is read while the room is quiet.
-const SLICE_MS: i32 = 1000
+# How long the last frames have to reach a room that is closing.
+const FLUSH_MS: i64 = 2000
 
 # What the log says when the room's MCP config cannot be written.
 const WITHOUT_TOOLS: StrView = "steven runs without the room's tools"
 
 # The access token for this server. A supplied token is used as it is.
 # Otherwise the operator logs in and the socket receives a 365-day host token.
-pub fn fetch_token<P: Exchange>(dialer: @&P, dial: @Dial, supplied: StrView, wait: @LoginWait) -> Result<String, RunError>
+pub async fn fetch_token<P: Exchange>(
+    dialer: @&P, dial: @Dial, supplied: StrView, wait: @LoginWait
+) -> Result<String, RunError>
     if supplied.len != 0
         return Ok(string_from(supplied))
     let base: String = dial.https_base()
@@ -53,55 +63,87 @@ pub fn fetch_token<P: Exchange>(dialer: @&P, dial: @Dial, supplied: StrView, wai
     let state: String = new_state()?
     let challenge: String = code_challenge(verifier.as_view())
     prompt_login(base.as_view(), challenge.as_view(), state.as_view())
-    let code: String = read_paste(wait, state.as_view())?
+    let code: String = (await read_paste(wait, state.as_view()))?
     var form: String = token_form(base.as_view(), code.as_view(), verifier.as_view())
     var request: String = post_request(host.as_view(), "/oauth/token/", "application/x-www-form-urlencoded", form.as_view(), "")
-    let exchanged: HttpReply = dialer.exchange(request.as_view())?
+    let exchanged: HttpReply = (await dialer.exchange(request.as_view()))?
     request.secure_clear()
     form.secure_clear()
     var body: String = require_ok(exchanged)?
     var short: String = json_string_field(body.as_view(), "access_token")?
     body.secure_clear()
     defer short.secure_clear()
-    let minted: String = mint_json(dialer, host.as_view(), short.as_view())?
-    revoke_short(dialer, host.as_view(), short.as_view())?
+    let minted: String = (await mint_json(dialer, host.as_view(), short.as_view()))?
+    (await revoke_short(dialer, host.as_view(), short.as_view()))?
     Ok(minted)
 
-fn mint_json<P: Exchange>(dialer: @&P, host: StrView, short: StrView) -> Result<String, RunError>
+async fn mint_json<P: Exchange>(
+    dialer: @&P, host: StrView, short: StrView
+) -> Result<String, RunError>
     let body: String = mint_body()
     var request: String = post_request(host, "/api/host-tokens/", "application/json", body.as_view(), short)
-    let reply: HttpReply = dialer.exchange(request.as_view())?
+    let reply: HttpReply = (await dialer.exchange(request.as_view()))?
     request.secure_clear()
     var text: String = require_ok(reply)?
     let token: String = json_string_field(text.as_view(), "token")?
     text.secure_clear()
     Ok(token)
 
-fn revoke_short<P: Exchange>(dialer: @&P, host: StrView, short: StrView) -> Result<(), RunError>
+async fn revoke_short<P: Exchange>(
+    dialer: @&P, host: StrView, short: StrView
+) -> Result<(), RunError>
     let body: String = revoke_form(short)
     var request: String = post_request(host, "/oauth/revoke_token/", "application/x-www-form-urlencoded", body.as_view(), short)
-    let reply: HttpReply = dialer.exchange(request.as_view())?
+    let reply: HttpReply = (await dialer.exchange(request.as_view()))?
     request.secure_clear()
     var text: String = require_ok(reply)?
     text.secure_clear()
     Ok(())
 
-# Join the room on `conn` and answer each chat the room's gate lets through
-# until the server closes. A Steven that exits or is silent past the room's
-# limit is reported to the room, and the next turn starts a new one: it
-# resumes the last one's session, or, with none, is given the room's recent
-# messages, fetched through `dialer`. The first Steven resumes the session the
-# room's state file names, and that file follows the agent from here.
-pub fn run_room<S: Read + Write + SockClock, P: Exchange>(
-    conn: @&TlsStream<S>, dialer: @&P, dial: @Dial, room: @Room, pending: Vec<u8>
+# Answer each chat the room's gate lets through until the server closes
+# `conn`, the room's upgraded socket, whose reads must wait without a limit.
+# `pending` is what was read past the upgrade's response. A Steven that exits
+# or is silent past the room's limit is reported to the room, and the next
+# turn starts a new one: it resumes the last one's session, or, with none, is
+# given the room's recent messages, fetched through `dialer`. The first Steven
+# resumes the session the room's state file names, and that file follows the
+# agent from here.
+pub fn run_room<S: Stream, P: Exchange>(
+    conn: @&S, dialer: @&P, dial: @Dial, room: @Room, pending: Vec<u8>
 ) -> Result<(), RunError>
-    var state: StateFile = state_file(@room.state)
-    var speaker: Speaker = Speaker.new(state.session())
-    let ended: Result<(), RunError> = answer_room(
-        conn, dialer, dial, room, pending, @&speaker, @&state)
+    var file: StateFile = state_file(@room.state)
+    var speaker: Speaker = Speaker.new(file.session())
+    var link: Link = Link.new()
+    var states: TaskQueue<AgentState> = TaskQueue.new()
+    var reading = read_room(conn, @&link, pending, room.peer_id.as_view(), room.gate)
+    var writing = write_room(conn, @&link)
+    var beating = link.keep_alive(PING_MS, WRITE_LIMIT_MS)
+    var noting = keep_state(@&file, @&states)
+    var answering = answer_room(@&link, dialer, dial, room, @&speaker, @&states)
+    var rt: Runtime = Runtime.new()
+    rt.spawn(@&reading)
+    rt.spawn(@&writing)
+    rt.spawn(@&beating)
+    rt.spawn(@&noting)
+    # The other tasks are left where they wait when the room loop ends.
+    rt.block_on(@&answering)
+    let ended: Result<(), RunError> = await answering
     let session: String = string_from(speaker.session.as_view())
-    state.keep(AgentState { connected: false, work: Work.Idle, session: session })
+    file.keep(AgentState { connected: false, work: Work.Idle, session: session })
     ended
+
+# The task that keeps the state file: the newest of `states` each time.
+async fn keep_state(file: @&StateFile, states: @&TaskQueue<AgentState>)
+    loop
+        var newest: AgentState = match await states.received()
+            Some(state) => state
+            None => return
+        var more: bool = true
+        while more
+            match states.take()
+                Some(later) => newest = later
+                None => more = false
+        file.keep(newest)
 
 # The state file `path` names, taken up; one that writes nothing for None.
 fn state_file(path: @Option<String>) -> StateFile
@@ -109,51 +151,94 @@ fn state_file(path: @Option<String>) -> StateFile
         Some(at) => StateFile.open(at.as_view())
         None => StateFile.none()
 
-# run_room's loop, up to the end of the room or a failure.
-fn answer_room<S: Read + Write + SockClock, P: Exchange>(
-    conn: @&TlsStream<S>, dialer: @&P, dial: @Dial, room: @Room, pending: Vec<u8>,
-    speaker: @&Speaker, state: @&StateFile
+# The room loop, then the frames it left on their way to the room.
+async fn answer_room<P: Exchange>(
+    link: @&Link, dialer: @&P, dial: @Dial, room: @Room, speaker: @&Speaker,
+    states: @&TaskQueue<AgentState>
 ) -> Result<(), RunError>
-    match conn.stream.set_read_timeout(SLICE_MS)
-        Ok(_) => pass
-        Err(_) => return Err(socket_err("the socket timeout could not be set"))
     let _woke: bool = speaker.wake(room)
     let joined: String = log_url(dial, room.room.as_view(), room.peer_id.as_view())
     eprint("adele: joined {joined.as_view()}\n")
-    var inbox: Inbox = Inbox.new(pending)
+    let ended: Result<(), RunError> = await take_turns(link, dialer, dial, room, speaker, states)
+    let limit: Instant = deadline_in(duration_ms(FLUSH_MS))
+    await link.flushed(limit)
+    ended
+
+# Whether the room goes on after what it said.
+enum Heard
+    Open
+    Closed
+
+# Turn after turn, up to the end of the room or a failure.
+async fn take_turns<P: Exchange>(
+    link: @&Link, dialer: @&P, dial: @Dial, room: @Room, speaker: @&Speaker,
+    states: @&TaskQueue<AgentState>
+) -> Result<(), RunError>
     loop
-        send_all(conn, speaker.listen(room))?
+        link.check()?
+        let said: Vec<String> = await speaker.listen(room)
+        link.send_all(said)?
         if speaker.retry
-            let seed: Seed = room_history(dialer, dial, room, speaker.asked.as_view())
-            send_all(conn, speaker.retry_turn(room, @seed))?
-        state.keep(speaker.state())
-        let open: bool = pull_socket(conn, @&inbox)?
-        match take_event(conn, @&inbox, room.peer_id.as_view(), room.gate)?
-            Event.Closed =>
+            let seed: Seed = await room_history(dialer, dial, room, speaker.asked.as_view())
+            let told: Vec<String> = await speaker.retry_turn(room, @seed)
+            link.send_all(told)?
+        match (await hear_room(link, room, speaker))?
+            Heard.Closed =>
                 speaker.refuse_waiting("the room closed")
                 if speaker.busy()
                     return Err(steven_err("the room closed before steven answered"))
                 return Ok(())
-            Event.Chat(text) => speaker.queue.push(text)
-            Event.Reply(reply) => send_all(conn, speaker.settle(room, @reply))?
-            Event.None => pass
-        if not open and not speaker.busy() and speaker.queue.len == 0
-            return Ok(())
+            Heard.Open => pass
         if not speaker.busy() and speaker.queue.len != 0
             let asked: String = speaker.queue.remove(0)
             var seed: Seed = Seed.empty()
             if speaker.seeds()
-                seed = room_history(dialer, dial, room, asked.as_view())
-            send_all(conn, speaker.begin(room, asked, @seed))?
-        match speaker.keep_alive()
-            Some(ping) => send_text(conn, ping.as_view())?
-            None => pass
+                seed = await room_history(dialer, dial, room, asked.as_view())
+            let begun: Vec<String> = await speaker.begin(room, asked, @seed)
+            link.send_all(begun)?
+            continue
+        if link.is_ended() and not speaker.busy()
+            return Ok(())
+        note_state(states, speaker)
+        speaker.watch()
+        let due: Option<Instant> = speaker.next_step(room)
+        await something_said(link, speaker, due)
+
+# Take everything the room has said: a chat joins the queue, and an answer
+# goes to the card Steven waits on.
+async fn hear_room(link: @&Link, room: @Room, speaker: @&Speaker) -> Result<Heard, RunError>
+    loop
+        let word: RoomWord = match link.take_word()
+            Some(said) => said
+            None => return Ok(Heard.Open)
+        match word
+            Closed => return Ok(Heard.Closed)
+            Chat(text) =>
+                if speaker.busy()
+                    let shown: String = room.scrub(text.as_view())
+                    eprint("adele: heard in a turn, to answer next: {shown.as_view()}\n")
+                speaker.queue.push(text)
+            Reply(reply) =>
+                let told: Vec<String> = await speaker.settle(room, @reply)
+                link.send_all(told)?
+
+fn note_state(states: @&TaskQueue<AgentState>, speaker: @Speaker)
+    match states.push(speaker.state())
+        Ok(_) => pass
+        Err(_) => eprint("adele: the state did not fit in memory\n")
+
+# A poll source: Pending until the room or Steven has said something, or
+# `due` passes.
+fn something_said(link: @&Link, speaker: @&Speaker, due: Option<Instant>) -> Option<()>
+    if link.stirred()
+        return Some(())
+    speaker.heard_by(due)
 
 # The room's recent messages for a Steven that starts fresh; none, logged,
 # when the server does not give them.
-fn room_history<P: Exchange>(dialer: @&P, dial: @Dial, room: @Room, asked: StrView) -> Seed
+async fn room_history<P: Exchange>(dialer: @&P, dial: @Dial, room: @Room, asked: StrView) -> Seed
     let host: String = dial.host_header()
-    match fetch_seed(dialer, host.as_view(), room.room.as_view(), room.token.as_view(), asked)
+    match await fetch_seed(dialer, host.as_view(), room.room.as_view(), room.token.as_view(), asked)
         Ok(seed) => seed
         Err(err) =>
             let why: String = room.scrub(err.text())
@@ -202,7 +287,9 @@ pub fn join_target(room: @Room) -> String
     request_target(room.room.as_view(), room.peer_id.as_view(), room.peer_type.as_view(), room.peer_name.as_view(), room.token.as_view())
 
 # The room Steven will answer: a supplied token, or a 365-day host token.
-pub fn prepare_room<P: Exchange>(opts: @Options, dial: @Dial, dialer: @&P) -> Result<Room, RunError>
+pub async fn prepare_room<P: Exchange>(
+    opts: @Options, dial: @Dial, dialer: @&P
+) -> Result<Room, RunError>
     let hung_ms: Option<i64> = hung_limit_ms(env_get(HUNG_LIMIT_VAR))?
     # Not connected, from the start: an earlier adele that was killed left
     # the file saying it was.
@@ -213,7 +300,7 @@ pub fn prepare_room<P: Exchange>(opts: @Options, dial: @Dial, dialer: @&P) -> Re
     var supplied: String = supplied_token()?
     defer supplied.secure_clear()
     let wait: LoginWait = login_wait()
-    var token: String = fetch_token(dialer, dial, supplied.as_view(), @wait)?
+    var token: String = (await fetch_token(dialer, dial, supplied.as_view(), @wait))?
     let bearer: String = load_bearer()
     let given: Option<StrView> = match @opts.steven
         Some(path) => Some(path.as_view())
@@ -280,12 +367,11 @@ fn room_tools(dial: @Dial, token: StrView, agast: Option<McpServer>) -> Option<M
             eprint("adele: {err.text()}: {WITHOUT_TOOLS}\n")
             None
 
-# Upgrade `conn` with the room's token and answer chat until the server closes.
-# The target is wiped as soon as the handshake has been written.
-pub fn speak<S: Read + Write + SockClock, P: Exchange>(
-    conn: @&TlsStream<S>, dialer: @&P, dial: @Dial, room: @Room, host: StrView
-) -> Result<(), RunError>
+# Upgrade `conn` with the room's token: what was read past the response, for
+# run_room. The target is wiped as soon as the handshake is over.
+pub async fn join_room<S: Stream>(conn: @&S, dial: @Dial, room: @Room) -> Result<Vec<u8>, RunError>
+    let host: String = dial.host_header()
     var target: String = join_target(room)
     defer target.secure_clear()
-    let up: Upgrade = upgrade(conn, host, target.as_view())?
-    run_room(conn, dialer, dial, room, up.rest)
+    let up: Upgrade = (await upgrade(conn, host.as_view(), target.as_view()))?
+    Ok(up.rest)
