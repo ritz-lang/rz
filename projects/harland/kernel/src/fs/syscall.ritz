@@ -36,6 +36,7 @@ import fs.file_op {
     FILE_OP_BYTES, FileOp, FileOpKind, file_op_add, file_op_give_back, file_op_hold,
     file_op_is_done, file_op_let_go, file_op_result
 }
+import fs.persist { missing_errno }
 import fs.pool_glue { kfs_gate_park }
 import fs.links { Follow }
 import fs.open_plan {
@@ -739,6 +740,8 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
         return Errno.Inval as i64
     if (flags & O_DIRECTORY) != 0
         fwd_open_branch_current(OpenBranch.RuntimeDir)
+        if open_writes(flags) or (flags & O_CREAT) != 0
+            return Errno.Inval as i64
         return fs_open_dir(p, ns, path, flags)
     fwd_open_branch_current(OpenBranch.RuntimeFile)
 
@@ -748,7 +751,9 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
     var blob_id: BlobId = namespace_resolve(ns, path)
     let plan: OpenPlan = match open_plan(not blob_id_is_zero(@blob_id), flags, false)
         Ok(pl) => pl
-        Err(e) => return e as i64
+        Err(e) =>
+            let why: Errno = if e == Errno.NoEnt then missing_errno(ns, path) else e
+            return why as i64
     var create: WriteMode = WriteMode.Keep
     match plan
         CreateNow =>
@@ -774,6 +779,7 @@ fn sys_open_view(named: StrView, buf: [u8], flags: i32, mode: u32) -> i64
             return match fs_open_live(p, ns, path, flags, blob_id, meta)
                 Ok(fd) => fd as i64
                 Err(e) => e as i64
+        List => return fs_open_dir(p, ns, path, flags)
         Own => pass
 
     # Allocate a file descriptor
@@ -934,19 +940,17 @@ fn open_dir_identity(ns: @&Namespace, path: StrView) -> u64
         return 0
     namespace_identify(ns, path).unwrap_or(0)
 
-# open(O_DIRECTORY): an fd on the directory at `path` in `ns`, for
-# getdents64. The fd or an Errno as i64, because it is sys_open's return
+# An fd on the directory at `path` in `ns`, for getdents64: open(2) with
+# O_DIRECTORY, or read-only without it. The fd or an Errno as i64, because it is sys_open's return
 # (the open syscall's register, as every branch of sys_open). It holds the directory's blob, so it lists the directory as it
-# was at this open (fs/dirent.ritz). Read-only: a write, create or truncate
-# flag is Inval; a path that is not a directory is NotDir. The fd keeps its
-# own copy of `path`, which openat and mkdirat use as their base
+# was at this open (fs/dirent.ritz). The caller has refused `flags` that
+# write, create or truncate. A path that is not a directory, or leads through
+# a file, is NotDir. The fd keeps its own copy of `path`, which openat and mkdirat use as their base
 # (fs_dir_abs_path).
 fn fs_open_dir(p: *FsProc, ns: *Namespace, path: StrView, flags: i32) -> i64
-    if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_TRUNC | O_APPEND)) != 0
-        return Errno.Inval as i64
     let meta: NsStat = match namespace_stat(ns, path)
         Ok(st) => st
-        Err(_) => return Errno.NoEnt as i64
+        Err(_) => return missing_errno(ns, path) as i64
     if not meta.is_dir
         return Errno.NotDir as i64
     var blob_id: BlobId = namespace_resolve(ns, path)
