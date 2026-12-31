@@ -39,10 +39,14 @@
 # says: a line naming one does not parse. A line with `elevate` names its
 # `caps` too, empty for none.
 #
+# An installed package brings lines in this format too
+# (broker/installed_apps.ritz). They may name no `wm`, `greeter` or
+# `launcher` role, no account grant and no `elevate`.
+#
 # Blank lines and `#` comments are skipped. The registry owns the entries'
 # text: it copies what it keeps, so the caller's file buffer can go away.
 
-import ritzlib.config { config_read }
+import ritzlib.config { ConfigTree }
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -160,6 +164,10 @@ impl AppGrants
     pub fn none() -> AppGrants
         AppGrants { bits: 0 }
 
+    # True when the app's entry lists none.
+    pub fn is_empty(self: AppGrants) -> bool
+        self.bits == 0
+
     # True when the app's entry lists `grant`.
     pub fn lists(self: AppGrants, grant: Grant) -> bool
         (self.bits & grant.bit()) != 0
@@ -230,15 +238,19 @@ pub enum RegistryError
         line: i64
         kind: String
 
+    NotAPackages                # a package's line asks for a session role, a grant or elevation
+        line: i64
+        id: String
+
     NeverGrantable              # `elevate` names a capability no app may be given
         line: i64
         kind: String
 
 impl RegistryError
     # One line for the console.
-    pub fn describe(self: RegistryError) -> String
+    pub fn describe(self: @RegistryError) -> String
         var out: String = string_new()
-        match self
+        match *self
             Unreadable(e) =>
                 format_into(@&out, "cannot read the app registry: {e.name()}")
             FieldCount { line, fields } =>
@@ -259,6 +271,9 @@ impl RegistryError
                 format_into(@&out, "line {line}: `{cap.as_view()}` is not a capability")
             UnknownElevation { line, kind } =>
                 format_into(@&out, "line {line}: `{kind.as_view()}` is not a kind of elevation")
+            NotAPackages { line, id } =>
+                let app: StrView = id.as_view()
+                format_into(@&out, "line {line}: `{app}` asks for what no package may give an app")
             NeverGrantable { line, kind } =>
                 format_into(@&out, "line {line}: `{kind.as_view()}` is never grantable")
         out
@@ -360,10 +375,10 @@ const BUILTIN_APPS: StrView = "prism-greeter | Greeter | /bin/prism-greeter | | 
 pub fn builtin_registry() -> Result<Registry, RegistryError>
     parse_registry(BUILTIN_APPS)
 
-# The registry at `path`, or the built-in table when the file is absent.
-# Any other read error is the caller's to report.
-pub fn load_registry(path: StrView) -> Result<Registry, RegistryError>
-    match config_read(path)
+# The registry at `path` of `tree`, or the built-in table when the file is
+# absent. Any other read error is the caller's to report.
+pub fn load_registry(tree: @ConfigTree, path: StrView) -> Result<Registry, RegistryError>
+    match tree.read(path)
         Ok(text) => parse_registry(text.as_view())
         Err(e) =>
             match e
@@ -372,23 +387,29 @@ pub fn load_registry(path: StrView) -> Result<Registry, RegistryError>
 
 # The registry in `text`.
 pub fn parse_registry(text: StrView) -> Result<Registry, RegistryError>
-    var entries: Vec<AppEntry> = vec_new<AppEntry>()
+    var registry: Registry = Registry { entries: vec_new<AppEntry>() }
+    for line in entry_lines(text)
+        registry.add(parse_line(line.text, line.number)?, line.number)?
+    Ok(registry)
+
+# A line of a registry that is an entry's, and where it is.
+struct EntryLine
+    text: StrView
+    number: i64                 # from 1
+
+# The lines of `text` but the blank ones and the comments.
+fn entry_lines(text: StrView) -> Vec<EntryLine>
+    var lines: Vec<EntryLine> = vec_new<EntryLine>()
     var rest: StrView = text
-    var line_no: i64 = 1
-    loop
+    var number: i64 = 1
+    while not rest.is_empty()
         let newline: i64 = rest.find_byte('\n')
         let line: StrView = rest.take(newline).trim()
-        if line.len != 0 and not line.starts_with("#")
-            let entry: AppEntry = parse_line(line, line_no)?
-            if contains_id(@entries, entry.id.as_view())
-                return Err(RegistryError.DuplicateId { line: line_no, id: entry.id.clone() })
-            if not entries.push(entry)
-                return Err(RegistryError.Unreadable(Errno.NoMem))
-        if newline >= rest.len
-            break
+        if not line.is_empty() and not line.starts_with("#")
+            lines.push(EntryLine { text: line, number: number })
         rest = rest.skip(newline + 1)
-        line_no += 1
-    Ok(Registry { entries: entries })
+        number += 1
+    lines
 
 # The fields of one registry line.
 struct Fields
@@ -532,18 +553,41 @@ fn field_count(line: StrView) -> i64
             n += 1
     n
 
-fn contains_id(entries: @Vec<AppEntry>, id: StrView) -> bool
-    for i in 0..entries.len()
-        let entry: @AppEntry = @entries[i]
-        if entry.id.eq(id)
-            return true
-    false
+# `line` as an entry a package may bring: an app the user starts, asking for
+# no account grant and no elevation. A package's signature says who built it,
+# not that this machine's user gave its app those.
+fn parse_package_line(line: EntryLine) -> Result<AppEntry, RegistryError>
+    let entry: AppEntry = parse_line(line.text, line.number)?
+    if not entry.listed() or not entry.grants.is_empty() or not entry.elevate.is_empty()
+        return Err(RegistryError.NotAPackages { line: line.number, id: entry.id.clone() })
+    Ok(entry)
 
-# Every app, in file order.
+# Every app, in file order, each package's after those.
 pub struct Registry
     entries: Vec<AppEntry>
 
 impl Registry
+    # Register `entry`, read at `line`. Err when its id is taken.
+    fn add(self: @&Registry, entry: AppEntry, line: i64) -> Result<(), RegistryError>
+        if self.find(entry.id.as_view()).is_some()
+            return Err(RegistryError.DuplicateId { line: line, id: entry.id.clone() })
+        if not self.entries.push(entry)
+            return Err(RegistryError.Unreadable(Errno.NoMem))
+        Ok(())
+
+    fn add_package_line(self: @&Registry, line: EntryLine) -> Result<(), RegistryError>
+        self.add(parse_package_line(line)?, line.number)
+
+    # Register the apps of `text`, the registry lines an installed package
+    # brought: why each line that is left out is.
+    pub fn add_package_lines(self: @&Registry, text: StrView) -> Vec<RegistryError>
+        var refused: Vec<RegistryError> = vec_new<RegistryError>()
+        for line in entry_lines(text)
+            match self.add_package_line(line)
+                Ok(_) => pass
+                Err(e) => refused.push(e)
+        refused
+
     # How many apps the registry holds.
     pub fn len(self: @Registry) -> i64
         self.entries.len()

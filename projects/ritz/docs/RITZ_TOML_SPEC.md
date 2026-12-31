@@ -174,6 +174,7 @@ This package's binaries in the Indium image. Every `[[bin]]` with `target_os = "
 
 | Key | Type | Default | Read by | Description |
 |---|---|---|---|---|
+| `apps` | string list |  | `projects/rz/src/ship_rule.ritz shipped_apps` | Its Prism apps, each a line of the session's registry (projects/prism/src/broker/registry.ritz): `rz package` ships them at `/etc/prism/apps/<package>.conf`. |
 | `dir` | string | `"/bin"` | `projects/indium/tools/indium_build.py package_rule` | The image directory its binaries go in: `/bin` or `/test`. |
 | `compiler` | string |  | `projects/indium/tools/indium_build.py package_rule` | `ritz1`: the package needs ritz1, so an image built with ritz0 builds it with ritz1. |
 | `tier` | string |  | `projects/indium/tools/indium_build.py package_tier` | `base`: in the builder image (`make builder-image`), the thin image of projects/indium/docs/DISTRIBUTION.md section 5.5. |

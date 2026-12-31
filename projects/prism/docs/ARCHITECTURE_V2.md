@@ -705,7 +705,8 @@ extension first, then every registered app.
 
 `prism-open PATH` is the single entry point for "open this file":
 
-1. read the handler registry (`/etc/prism/apps.conf`, line-oriented:
+1. read the handler registry (`/etc/prism/apps.conf`, then the installed
+   packages' `/etc/prism/apps/*.conf`; line-oriented:
    `id | name | exec | accepts | role [| launch [| caps [| elevate]]]`;
    `broker/registry.ritz`);
 2. match the path's extension to a handler: the first app registered for

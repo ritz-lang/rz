@@ -1,0 +1,181 @@
+# The apps of installed packages (src/broker/installed_apps.ritz): the
+# record's app files join the registry, and a bad one costs only itself.
+
+import ritzlib.fs { discard_tree, mkdir_all, path_dirname, path_join, write_file_bytes }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.config { ConfigTree }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import broker.installed_apps { SessionApps, SkippedApps, load_session_apps_in }
+import broker.registry { AppEntry, AppRole, LaunchMode, Registry }
+
+const RECORD: StrView = "/etc/packages/installed.toml"
+const NOTES_FILE: StrView = "/etc/prism/apps/notes.conf"
+const NOTES_LINE: StrView = "notes | Notes | /bin/notes | .note | toplevel | direct\n"
+
+# Write `text` to `path` of the system laid out at `root`.
+[[test_helper]]
+fn put(root: StrView, path: StrView, text: StrView)
+    var full: String = string_from(root)
+    full.push_str(path)
+    assert mkdir_all(path_dirname(full.as_view())).is_ok(), "its directory is made"
+    assert write_file_bytes(full.as_view(), text.as_bytes()).is_ok(), "it is written"
+
+# The record's entry of a package `name` that installed `files`, a TOML list.
+fn package_entry(name: StrView, files: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "[[package]]\nname = \"{name}\"\nversion = \"1.0\"\n")
+    format_into(@&out, "sequence = 1\nfiles = {files}\n")
+    out
+
+# An empty system for the test `name`.
+fn empty_system(name: StrView) -> String
+    let root: String = sandbox_path("installed_apps", name)
+    discard_tree(root.as_view())
+    root
+
+# A system whose record has the notes package, its app file holding `line`.
+fn notes_system(name: StrView, line: StrView) -> String
+    let root: String = empty_system(name)
+    let files: StrView = "[\"/bin/notes\", \"/etc/prism/apps/notes.conf\"]"
+    put(root.as_view(), RECORD, package_entry("notes", files).as_view())
+    put(root.as_view(), NOTES_FILE, line)
+    root
+
+# What the session of the system at `root` has; the system is removed.
+[[test_helper]]
+fn apps_of(root: String) -> SessionApps
+    let tree: ConfigTree = ConfigTree.under(root.as_view())
+    let loaded = load_session_apps_in(@tree)
+    discard_tree(root.as_view())
+    match loaded
+        Ok(apps) => apps
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "the registry loads"
+            SessionApps {
+                registry: Registry { entries: vec_new<AppEntry>() },
+                skipped: vec_new<SkippedApps>(),
+            }
+
+# The one thing `apps` left out, described.
+[[test_helper]]
+fn only_skip(apps: @SessionApps) -> String
+    assert apps.skipped.len() == 1, "one thing is left out"
+    apps.skipped[0].describe()
+
+[[test]]
+fn test_installed_apps_an_installed_packages_app_is_listed_and_opens_its_files() -> i32
+    let apps: SessionApps = apps_of(notes_system("listed", NOTES_LINE))
+    assert apps.skipped.len() == 0, "nothing is left out"
+    match apps.registry.find("notes")
+        Some(app) =>
+            assert app.name.eq("Notes"), "name"
+            assert app.exec.eq("/bin/notes"), "program"
+            assert app.listed(), "the launcher offers it"
+        None => assert false, "the package's app is registered"
+    match apps.registry.handler_for("/home/a/x.note")
+        Some(app) => assert app.id.eq("notes"), "it opens its own files"
+        None => assert false, "a .note has a handler"
+    assert apps.registry.find("prismterm").is_some(), "beside the built-in apps"
+    0
+
+[[test]]
+fn test_installed_apps_join_an_apps_conf() -> i32
+    let root: String = notes_system("conf", NOTES_LINE)
+    put(root.as_view(), "/etc/prism/apps.conf", "own | Own | /bin/own | | toplevel\n")
+    let apps: SessionApps = apps_of(root)
+    assert apps.registry.len() == 2, "the file's app and the package's"
+    match apps.registry.entry(0)
+        Some(app) => assert app.id.eq("own"), "the file's app first"
+        None => assert false, "an app is registered"
+    0
+
+[[test]]
+fn test_installed_apps_a_system_with_no_record_has_the_registry_alone() -> i32
+    let apps: SessionApps = apps_of(empty_system("no_record"))
+    assert apps.skipped.len() == 0, "no record is no fault"
+    assert apps.registry.find("prismterm").is_some(), "the built-in apps"
+    0
+
+[[test]]
+fn test_installed_apps_only_a_recorded_file_is_read() -> i32
+    let root: String = empty_system("unrecorded")
+    put(root.as_view(), RECORD, package_entry("notes", "[]").as_view())
+    put(root.as_view(), NOTES_FILE, NOTES_LINE)
+    let apps: SessionApps = apps_of(root)
+    assert apps.registry.find("notes").is_none(), "an uninstalled package's app is gone"
+    assert apps.skipped.len() == 0, "and is no fault"
+    0
+
+[[test]]
+fn test_installed_apps_a_record_that_does_not_read_costs_only_the_packages_apps() -> i32
+    let root: String = empty_system("bad_record")
+    put(root.as_view(), RECORD, "nonsense = 1\n")
+    let apps: SessionApps = apps_of(root)
+    assert only_skip(@apps).eq("/etc/packages/installed.toml: its `top level` is not one")
+    assert apps.registry.find("prismterm").is_some(), "the session keeps its terminal"
+    0
+
+[[test]]
+fn test_installed_apps_a_missing_app_file_is_reported() -> i32
+    let root: String = empty_system("missing")
+    let files: StrView = "[\"/etc/prism/apps/notes.conf\"]"
+    put(root.as_view(), RECORD, package_entry("notes", files).as_view())
+    let apps: SessionApps = apps_of(root)
+    let want: StrView = "/etc/prism/apps/notes.conf: not in /run/etc, /var/etc or /etc"
+    assert only_skip(@apps).eq(want), "the file and why"
+    0
+
+[[test]]
+fn test_installed_apps_a_bad_line_costs_only_its_own_app() -> i32
+    var text: String = string_from("broken | Broken | /bin/broken | | nonsense\n")
+    text.push_str(NOTES_LINE)
+    let apps: SessionApps = apps_of(notes_system("bad_line", text.as_view()))
+    let why: String = only_skip(@apps)
+    assert why.eq("/etc/prism/apps/notes.conf: line 1: `nonsense` is not a role"), "file and line"
+    assert apps.registry.find("notes").is_some(), "the next line's app is registered"
+    0
+
+[[test]]
+fn test_installed_apps_a_package_does_not_replace_a_registered_app() -> i32
+    let line: StrView = "prismterm | Fake | /bin/notes | | terminal\n"
+    let apps: SessionApps = apps_of(notes_system("taken", line))
+    let why: String = only_skip(@apps)
+    assert why.eq("/etc/prism/apps/notes.conf: line 1: `prismterm` is already registered")
+    match apps.registry.find("prismterm")
+        Some(app) => assert app.exec.eq("/bin/prismterm"), "the terminal is still the terminal"
+        None => assert false, "the terminal is registered"
+    0
+
+# Why a package's app with this role, launch, caps and elevate is left out.
+[[test_helper]]
+fn refused_line(tail: StrView) -> String
+    var line: String = string_new()
+    format_into(@&line, "notes | Notes | /bin/notes | | {tail}\n")
+    let apps: SessionApps = apps_of(notes_system("authority", line.as_view()))
+    assert apps.registry.find("notes").is_none(), "the app is not registered"
+    only_skip(@apps)
+
+[[test]]
+fn test_installed_apps_a_package_cannot_give_its_app_the_sessions_authority() -> i32
+    let tails: [6]StrView = [
+        "wm", "greeter", "launcher", "toplevel | direct | capture",
+        "toplevel | direct | gpu,power", "toplevel | direct | | namespace",
+    ]
+    for tail in tails
+        let why: String = refused_line(tail)
+        assert why.as_view().ends_with("line 1: `notes` asks for what no package may give an app")
+    0
+
+[[test]]
+fn test_installed_apps_a_packages_app_may_ask_for_the_gpu_and_audio() -> i32
+    let line: StrView = "notes | Notes | /bin/notes | | toplevel | direct | gpu,audio\n"
+    let apps: SessionApps = apps_of(notes_system("caps", line))
+    assert apps.skipped.len() == 0, "nothing is left out"
+    assert apps.registry.find("notes").is_some(), "it is registered"
+    0

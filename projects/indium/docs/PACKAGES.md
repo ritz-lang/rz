@@ -74,7 +74,7 @@ steven-0.1.0+g3ceb9cc744e1.rzpkg
   package ships by DISTRIBUTION.md section 5's rule: each Harland `[[bin]]`
   at `/bin/<name>` (or its `install` path, or `/test`), its aliases, and the
   data files the package declares (a service's `/etc/services/<name>.toml`;
-  a Prism app's registry entry, DL3 #6764). A package that ships nothing is
+  a Prism app's registry lines, section 2.4). A package that ships nothing is
   not packaged.
 - **The directory SUPERVISOR.md section 10 describes, archived.** The
   install code (`harland/svc/src/pkg_install.ritz`) reads that directory;
@@ -153,6 +153,31 @@ unit = "…"                          # the file's build key (below)
 
 A newer distribution package does not silently replace a local one: see
 "held" in section 5.2.
+
+### 2.4 A Prism app
+
+A package brings its apps to the launcher itself. Its `ritz.toml` gives a
+registry line for each, in `/etc/prism/apps.conf`'s format
+([`prism/src/broker/registry.ritz`](../../prism/src/broker/registry.ritz)):
+
+```toml
+[indium]
+apps = ["calc | Calculator | /bin/calc | | toplevel | direct"]
+```
+
+- `rz package` ships the lines as one data file,
+  `/etc/prism/apps/<package>.conf`, listed and hashed in the index like any
+  other.
+- A session's apps are `apps.conf`'s (or the built-in table's), then those of
+  every such file the installed record, `/etc/packages/installed.toml`,
+  names. A file the record does not name is not read, so an uninstalled
+  package's app is gone from the launcher.
+- A package's app is one the user starts, and may ask for `gpu` and `audio`.
+  A line with the role `wm`, `greeter` or `launcher`, a capability an account
+  grants, or an `elevate` is left out: only the system's own registry gives
+  those. So is a line whose id is already registered.
+- What is left out is said on the console, and costs only itself: no package
+  can keep a session from starting.
 
 ## 3. Keys and trust
 
@@ -546,6 +571,6 @@ The work, under milestone IB #7352:
 
 DL2 #6763 (`rz install` from a local build, through `updated`) is section
 5.3 and now waits on P1, P2, P3 and #7363; DL3 #6764 puts a Prism app's
-registry entry in its package; DL4 #6765 is section 5.1's "next boot" for
+registry entry in its package (section 2.4); DL4 #6765 is section 5.1's "next boot" for
 `/bin`; DL5 #6766's gate (edit rzsh, install, reboot, roll back) is section
 5.3 and 5.4 end to end.

@@ -1,7 +1,8 @@
 # package_cmd: `rz package <pkg> [--sign file:KEY --cert CERT] [-o DIR]`.
 #
 # Builds the release of what the package ships in Indium (src.ship_rule),
-# strips each /bin program as the image does, and writes
+# strips each /bin program as the image does, adds the registry lines of its
+# Prism apps, and writes
 # `<name>-<version>.rzpkg` (projects/indium/docs/PACKAGES.md section 2): a
 # ustar archive of the package's index, then each file under `files/` at its
 # install path. The index is harland's svc/src/pkg_index.ritz format 1, with
@@ -47,7 +48,7 @@ import src.package_record {
     LocalBuilds, RecordError, SourceFile, SourceRoots, TreeFacts, UnitInputs, local_builds_parse,
     package_sequence, package_version, tree_key, workspace_relative,
 }
-import src.ship_rule { ShipError, Shipped, shipped_bins }
+import src.ship_rule { ShipError, Shipped, shipped_apps, shipped_bins }
 import src.ustar { TarMember, UstarError, ustar_bytes }
 import src.workspace { resolve_project_in }
 
@@ -58,6 +59,9 @@ pub const PROFILE: StrView = "release"   # what a package is built with
 const SIGNER_SCHEME: StrView = "file:"
 # The local build counter, beside the developer's release key.
 const COUNTER_NAME: StrView = "local-builds"
+# Where the session looks for the apps of an installed package
+# (projects/prism/src/broker/installed_apps.ritz).
+const APPS_DIR: StrView = "/etc/prism/apps"
 const EXIT_FAILED: i32 = 1
 
 # Why no package was written.
@@ -295,7 +299,8 @@ pub fn package_at<H: PackageHost>(host: @H, dir: StrView, workspace: StrView,
         Ok(n) => n
         Err(e) => return Err(PackageError.Record(e))
 
-    let contents: Contents = package_contents(@units, @built, facts.toolchain.as_view())?
+    let toolchain: StrView = facts.toolchain.as_view()
+    let contents: Contents = package_contents(@manifest, @units, @built, toolchain)?
     let index: PackageIndex = PackageIndex {
         name: string_from(name), version: version, sequence: sequence,
         files: contents.listed,
@@ -340,28 +345,54 @@ struct Contents
     files: Vec<PackedFile>
     listed: Vec<PackageFile>            # sorted by path
 
-# The files `units` ship from the programs `built`, each with the unit key
-# it has under the toolchain whose source key is `toolchain`.
-fn package_contents(units: @Vec<ShippedUnit>, built: @Vec<Built>,
+impl Contents
+    # Add `data` at the install path `path`, its unit key `unit`.
+    fn add(self: @&Contents, path: StrView, mode: FileMode, data: @Vec<u8>, unit: [32]u8)
+        self.files.push(PackedFile { path: string_from(path), mode: mode, data: data.clone() })
+        self.listed.push(PackageFile {
+            path: string_from(path), digest: sha256_digest(span_from_vec<u8>(data)), mode: mode,
+            unit: Some(unit),
+        })
+
+    # Add the registry `lines` of the package `name`'s apps. Their unit key
+    # is of the lines, which are all they are made of.
+    fn add_apps(self: @&Contents, name: StrView, lines: StrView, toolchain: StrView)
+        var path: String = string_new()
+        format_into(@&path, "{APPS_DIR}/{name}.conf")
+        let no_sources: Vec<SourceFile> = vec_new<SourceFile>()
+        let inputs: UnitInputs = UnitInputs {
+            toolchain: toolchain, profile: PROFILE, target: GUEST_TRIPLE, stanza: lines,
+            sources: @no_sources,
+        }
+        let data: Vec<u8> = vec_from_span<u8>(lines.as_bytes())
+        self.add(path.as_view(), FileMode.Data, @data, inputs.key())
+
+# The files `manifest`'s package ships: `units` from the programs `built`,
+# and its apps' registry lines. Each has the unit key it has under the
+# toolchain whose source key is `toolchain`.
+fn package_contents(manifest: @Manifest, units: @Vec<ShippedUnit>, built: @Vec<Built>,
                     toolchain: StrView) -> Result<Contents, PackageError>
-    var files: Vec<PackedFile> = vec_new<PackedFile>()
-    var listed: Vec<PackageFile> = vec_new<PackageFile>()
+    var contents: Contents = Contents {
+        files: vec_new<PackedFile>(), listed: vec_new<PackageFile>(),
+    }
     for i in 0..units.len()
         let unit: @ShippedUnit = @units[i]
         let program: StrView = program_of(built, unit.shipped.bin.as_view())?
         let data: Vec<u8> = program_bytes(program, unit.shipped.stripped)?
-        let digest: [32]u8 = sha256_digest(span_from_vec<u8>(@data))
         let inputs: UnitInputs = UnitInputs {
             toolchain: toolchain, profile: PROFILE, target: GUEST_TRIPLE,
             stanza: unit.stanza.as_view(), sources: @unit.sources,
         }
         let key: [32]u8 = inputs.key()
-        add_file(@&files, @&listed, unit.shipped.path.as_view(), @data, digest, key)
+        contents.add(unit.shipped.path.as_view(), FileMode.Exec, @data, key)
         for j in 0..unit.shipped.aliases.len()
-            add_file(@&files, @&listed, unit.shipped.aliases[j].as_view(), @data, digest, key)
+            contents.add(unit.shipped.aliases[j].as_view(), FileMode.Exec, @data, key)
+    match shipped_apps(manifest)
+        Some(lines) => contents.add_apps(manifest.package().name(), lines.as_view(), toolchain)
+        None => pass
     var context: u8 = 0
-    sort_by(@&listed, @&context, by_entry_path)
-    Ok(Contents { files: files, listed: listed })
+    sort_by(@&contents.listed, @&context, by_entry_path)
+    Ok(contents)
 
 # The `.rzpkg` of the index `text` and `files`: the index signed as `req`
 # asks at `at`, or unsigned when it names no key.
@@ -463,13 +494,6 @@ fn program_bytes(path: StrView, stripped: bool) -> Result<Vec<u8>, PackageError>
     if data.len() > MAX_BINARY_BYTES
         return Err(PackageError.TooLarge(string_from(path), data.len()))
     Ok(data)
-
-fn add_file(files: @&Vec<PackedFile>, listed: @&Vec<PackageFile>, path: StrView, data: @Vec<u8>,
-            digest: [32]u8, unit: [32]u8)
-    files.push(PackedFile { path: string_from(path), mode: FileMode.Exec, data: data.clone() })
-    listed.push(PackageFile {
-        path: string_from(path), digest: digest, mode: FileMode.Exec, unit: Some(unit),
-    })
 
 fn by_entry_path(_: @&u8, a: @PackageFile, b: @PackageFile) -> Ordering
     a.path.as_view().cmp(b.path.as_view())
