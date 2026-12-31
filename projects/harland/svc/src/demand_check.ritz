@@ -1,0 +1,211 @@
+# demand_check: the client of tools/test_service_demand_boot.sh, which
+# connects to services svcd starts on demand (src/demand_probe.ritz). It may
+# ask svcd for their status and to restart one, and connect to every one but
+# `test.secret`.
+#
+# It prints a line for each check, and `[demand_check] done`, or the first
+# check that failed.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.command { Child }
+import ritzlib.errno { Errno }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { Message, recv_within, send }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect_parked }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms, duration_secs, sleep_ms }
+import ritzlib.timer { now_nanos }
+import run_svc { SvcSaid, begin_svc, run_svc_said }
+
+const NS_PER_MS: i64 = 1_000_000
+const ECHO: StrView = "demand_echo"
+const ECHO_NAME: StrView = "test.demand"
+const PATIENCE_SECS: i64 = 30
+# Longer than demand_echo's idle_ms, a second, and the second between two Pings together.
+const BUSY_MS: i64 = 3000
+const STOP_TRIES: i64 = 100
+const STOP_PAUSE_MS: i64 = 100
+# A visit every so often, for much longer than idle_ms and two Pings.
+const VISITS: i64 = 14
+const VISIT_EVERY_MS: i64 = 300
+# Connects timed around the stop, which comes one to three seconds after the
+# last client: it takes a Pong that counts none, then idle_ms.
+const EDGE_TRIES: i64 = 6
+const EDGE_FIRST_MS: i64 = 1800
+const EDGE_STEP_MS: i64 = 200
+# Every start of demand_crash up to the last takes 7.75 s of backoff.
+const CRASH_PATIENCE_SECS: i64 = 60
+const RESTART_CONNECT_EVERY_MS: i64 = 10
+const SHORT_PATIENCE_MS: i64 = 400
+# An answer given at once, on a loaded host.
+const AT_ONCE_MS: i64 = 250
+
+pub fn main() -> i32
+    match checks()
+        Ok(_) =>
+            print("[demand_check] done\n")
+            0
+        Err(why) =>
+            print("[demand_check] FAILED: {why}\n")
+            1
+
+fn checks() -> Result<(), StrView>
+    unauthorized()?
+    let first: String = first_connect()?
+    let second: String = second_start(first.as_view())?
+    print("[demand_check] started again: {first.as_view()} then {second.as_view()}\n")
+    often_visited()?
+    at_the_edge()?
+    restarted()?
+    patience_runs_out()?
+    failed_for_good()
+
+# A client with no capability for the name starts nothing.
+fn unauthorized() -> Result<(), StrView>
+    match service_connect_parked("test.secret", duration_secs(PATIENCE_SECS))
+        Ok(_) => Err("connected with no capability for the name")
+        Err(e) =>
+            match e
+                Perm => pass
+                _ => return Err("not refused for want of a capability")
+            if not is_listening("demand_secret")?
+                return Err("a refused connect started the service")
+            Ok(())
+
+# The first connect starts the service, and it stays while the client does.
+fn first_connect() -> Result<String, StrView>
+    if not is_listening(ECHO)?
+        return Err("the service was started before any client came")
+    print("[demand_check] connecting\n")
+    let channel: CapHandle = connect()?
+    let run: String = ask(@channel)?
+    sleep_ms(BUSY_MS)
+    let still: String = ask(@channel)?
+    if not still.as_view().eq(run.as_view())
+        return Err("another run answered on the same channel")
+    print("[demand_check] kept while it had a client\n")
+    let _ = channel.close()
+    Ok(run)
+
+# Idle, the service `first` was a run of stops, and a second connect starts
+# another run.
+fn second_start(first: StrView) -> Result<String, StrView>
+    await_listening()?
+    print("[demand_check] stopped when idle\n")
+    let run: String = visit()?
+    if run.as_view().eq(first)
+        return Err("the run that was stopped answered")
+    Ok(run)
+
+# Clients that stay a moment each are clients all the same: one run answers
+# them all.
+fn often_visited() -> Result<(), StrView>
+    let run: String = visit()?
+    for _ in 0..VISITS
+        sleep_ms(VISIT_EVERY_MS)
+        if not visit()?.as_view().eq(run.as_view())
+            return Err("the service was stopped between two short visits")
+    print("[demand_check] {VISITS} short visits kept one run\n")
+    Ok(())
+
+# Connects that fall before, in and after the idle stop are all answered.
+fn at_the_edge() -> Result<(), StrView>
+    for i in 0..EDGE_TRIES
+        sleep_ms(EDGE_FIRST_MS + i * EDGE_STEP_MS)
+        let _ = visit()?
+    print("[demand_check] {EDGE_TRIES} connects around the idle stop were answered\n")
+    Ok(())
+
+# A connect finds a server, or waits for one, all through a restart: its
+# drain, its stop and the next start.
+fn restarted() -> Result<(), StrView>
+    let before: String = visit()?
+    print("[demand_check] restarting at {now_nanos() / NS_PER_MS} ms\n")
+    let argv: [3]StrView = ["svc", "restart", ECHO]
+    var restart: Child = begin_svc(@argv)?
+    var exited: Option<i32> = None
+    while exited.is_none()
+        let channel: CapHandle = connect()?
+        let _ = channel.close()
+        sleep_ms(RESTART_CONNECT_EVERY_MS)
+        exited = match restart.try_wait()
+            Ok(code) => code
+            Err(_) => return Err("svc's exit was lost")
+    if exited.unwrap_or(1) != 0
+        return Err("the restart failed")
+    if visit()?.as_view().eq(before.as_view())
+        return Err("the run that was restarted answered")
+    print("[demand_check] every connect during a restart was answered\n")
+    Ok(())
+
+# A client waits for a service that never gets ready no longer than it said.
+fn patience_runs_out() -> Result<(), StrView>
+    let started: Instant = Instant.now()
+    no_server(service_connect_parked("test.mute", duration_ms(SHORT_PATIENCE_MS)))?
+    if started.elapsed().as_millis() < SHORT_PATIENCE_MS
+        return Err("a connect to a held name did not wait")
+    print("[demand_check] a client's patience ran out\n")
+    Ok(())
+
+# A client of a service that only crashes is let go once svcd gives it up,
+# and the next at once.
+fn failed_for_good() -> Result<(), StrView>
+    no_server(service_connect_parked("test.crash", duration_secs(CRASH_PATIENCE_SECS)))?
+    let started: Instant = Instant.now()
+    no_server(service_connect_parked("test.crash", duration_secs(CRASH_PATIENCE_SECS)))?
+    if started.elapsed().as_millis() > AT_ONCE_MS
+        return Err("a connect to a failed service waited")
+    print("[demand_check] a failed service turned its clients away\n")
+    Ok(())
+
+# `connected` must have failed with NoDev.
+fn no_server(connected: Result<CapHandle, Errno>) -> Result<(), StrView>
+    match connected
+        Ok(_) => Err("connected to a service that is never ready")
+        Err(e) =>
+            match e
+                NoDev => Ok(())
+                _ => Err("a connect failed, but not for want of a server")
+
+# One attempt, asleep in the kernel until the service is ready.
+fn connect() -> Result<CapHandle, StrView>
+    match service_connect_parked(ECHO_NAME, duration_secs(PATIENCE_SECS))
+        Ok(channel) => Ok(channel)
+        Err(e) =>
+            print("[demand_check] connect: {e.name()}\n")
+            Err("no channel to the service")
+
+# Which run answers on `server`.
+fn ask(server: @CapHandle) -> Result<String, StrView>
+    var msg: Message = Message.new(0)
+    let _ = msg.set_text("who")
+    match send(server, @msg)
+        Ok(_) => pass
+        Err(_) => return Err("the service's channel is closed")
+    match recv_within(server, @&msg, duration_secs(PATIENCE_SECS))
+        Ok(_) => Ok(string_from(msg.text().unwrap_or("")))
+        Err(_) => Err("the service did not answer")
+
+# Connect, ask, and leave: which run answered.
+fn visit() -> Result<String, StrView>
+    let channel: CapHandle = connect()?
+    let run: String = ask(@channel)?
+    let _ = channel.close()
+    Ok(run)
+
+fn is_listening(service: StrView) -> Result<bool, StrView>
+    let argv: [3]StrView = ["svc", "status", service]
+    let said: SvcSaid = run_svc_said(@argv)?
+    if said.code != 0
+        return Err("svcd would not tell a service's status")
+    Ok(said.text.as_view().contains("state = \"listening\"\n"))
+
+fn await_listening() -> Result<(), StrView>
+    for _ in 0..STOP_TRIES
+        if is_listening(ECHO)?
+            return Ok(())
+        sleep_ms(STOP_PAUSE_MS)
+    Err("the service did not stop when idle")

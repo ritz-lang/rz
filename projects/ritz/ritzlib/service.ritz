@@ -14,9 +14,12 @@
 #     send(@server, @request)?                          # a client
 #
 # Each call needs a SERVICE capability for that name: CAP_RIGHT_SERVE,
-# CAP_RIGHT_CONNECT or CAP_RIGHT_HANDOVER. It also carries the grant word a
-# server reads as what the client may ask for, so a client can't claim more
-# in a message than its capability says.
+# CAP_RIGHT_CONNECT or CAP_RIGHT_HANDOVER, which a hold needs too. It also
+# carries the grant word a server reads as what the client may ask for, so a
+# client can't claim more in a message than its capability says.
+#
+# A supervisor holds a name while its server is not ready (service_hold): a
+# connect then waits in the kernel until service_release.
 #
 # Linux has no registry; there every call is Err(NoSys), after the check of
 # the name.
@@ -40,6 +43,8 @@ const LAST_NAME_BYTE: u8 = 0x7E
 # pause, doubled each time up to the longest.
 const RETRY_FIRST_MS: i64 = 10
 const RETRY_LONGEST_MS: i64 = 1000
+# How long a server tries to take a seat whose holder has no room to be told.
+const SEAT_PATIENCE_MS: i64 = 5000
 
 # Whether `name` can name a service: 1 to SERVICE_NAME_MAX printable ASCII
 # bytes with no space.
@@ -73,7 +78,7 @@ impl Seat
 # service may have; Err(NoSys) on Linux.
 pub fn service_serve(name: StrView) -> Result<u32, Errno>
     check_name(name)?
-    Ok(service_sys_serve(name, false)?.id())
+    Ok(take_seat(name, false)?.id())
 
 # Serve `name`, or wait to: Seat.Standby while another live process serves
 # it, until service_handover makes this one the server, and Seat.Active when
@@ -81,7 +86,20 @@ pub fn service_serve(name: StrView) -> Result<u32, Errno>
 # are service_serve's.
 pub fn service_standby(name: StrView) -> Result<Seat, Errno>
     check_name(name)?
-    service_sys_serve(name, true)
+    take_seat(name, true)
+
+# The seat, tried again while the name's holder has a full inbox and can't
+# be told of the server: Err(Again) after SEAT_PATIENCE_MS of that.
+fn take_seat(name: StrView, standby: bool) -> Result<Seat, Errno>
+    let started: Instant = Instant.now()
+    loop
+        match service_sys_serve(name, standby)
+            Ok(seat) => return Ok(seat)
+            Err(e) =>
+                let full: bool = e.code() == Errno.Again.code()
+                if not full or started.elapsed().as_millis() >= SEAT_PATIENCE_MS
+                    return Err(e)
+        sleep(duration_ms(RETRY_FIRST_MS))
 
 # Make `name`'s standby its active server, in one step. Err(NoDev) without a
 # live standby, and nothing changes; Err(Perm) without CAP_RIGHT_HANDOVER for
@@ -92,22 +110,31 @@ pub fn service_handover(name: StrView) -> Result<(), Errno>
 
 # A new channel to `name`'s active server, to send and receive on.
 # Err(NoDev) when nothing serves it; Err(Again) when the server has too many
-# clients waiting; Err(Perm) without CAP_RIGHT_CONNECT for the name;
-# Err(NoMem) when the kernel has no channel or either side no slot left;
-# Err(Inval) for a name no service may have, or the caller's own;
+# clients waiting, or the name is held; Err(Perm) without CAP_RIGHT_CONNECT
+# for the name; Err(NoMem) when the kernel has no channel or either side no
+# slot left; Err(Inval) for a name no service may have, or the caller's own;
 # Err(NoSys) on Linux.
 pub fn service_connect(name: StrView) -> Result<CapHandle, Errno>
-    check_name(name)?
-    service_sys_connect(name)
+    service_connect_parked(name, duration_ms(0))
 
-# service_connect, tried again for `patience` while nothing serves `name` or
-# its server is busy: what a client does when the server it talks to is being
-# replaced. The last attempt's error once patience runs out.
+# service_connect, waiting up to `patience` for a held name's server to be
+# ready: one attempt, asleep in the kernel. Err(NoDev) when the wait ends
+# without a server; a name that isn't held is never waited for.
+pub fn service_connect_parked(name: StrView, patience: Duration) -> Result<CapHandle, Errno>
+    check_name(name)?
+    let ms: i64 = patience.as_millis()
+    service_sys_connect(name, if ms < 0 then 0 else ms)
+
+# service_connect_parked, tried again for `patience` while nothing serves
+# `name` or its server is busy: what a client does when the server it talks
+# to is being started or replaced. The last attempt's error once patience
+# runs out.
 pub fn service_connect_within(name: StrView, patience: Duration) -> Result<CapHandle, Errno>
     let started: Instant = Instant.now()
     var pause: i64 = RETRY_FIRST_MS
     loop
-        let failure: Errno = match service_connect(name)
+        let rest: i64 = patience.as_millis() - started.elapsed().as_millis()
+        let failure: Errno = match service_connect_parked(name, duration_ms(rest))
             Ok(channel) => return Ok(channel)
             Err(e) => e
         let left: i64 = patience.as_millis() - started.elapsed().as_millis()
@@ -122,6 +149,33 @@ fn passes(e: Errno) -> bool
         NoDev => true
         Again => true
         _ => false
+
+# Hold `name`: from now until service_release, a client that connects waits
+# in the kernel, at most `limit` and its own patience, whether or not a
+# server is seated. Watch.wait_arrivals gives this process the first such
+# connect, and each server that takes a seat on the name, by the id this
+# returns. Holding a name again changes the limit, for the clients already
+# waiting too. The kernel releases every name of a holder that exits.
+# Err(Exist) while another live process holds it; Err(Perm) without
+# CAP_RIGHT_HANDOVER for the name; Err(Inval) for a name no service may
+# have, a limit under 1 ms or over an hour; Err(NoSys) on Linux.
+pub fn service_hold(name: StrView, limit: Duration) -> Result<u32, Errno>
+    check_name(name)?
+    let ms: i64 = limit.as_millis()
+    if ms <= 0
+        return Err(Errno.Inval)
+    service_sys_hold(name, ms)
+
+# Where the clients a release lets go are sent.
+pub enum Release
+    ToServer        # to the active server, or NoDev without one
+    ToNobody        # NoDev
+
+# End this process's hold on `name`. The waiting clients are answered in the
+# order they came. A name not held is left as it is. service_hold's errors.
+pub fn service_release(name: StrView, to: Release) -> Result<(), Errno>
+    check_name(name)?
+    service_sys_release(name, to)
 
 # A new capability for `name` alone, from `any`, the one for every name: with
 # `rights` as far as `any` holds them, and connections made through it carry
@@ -200,11 +254,32 @@ fn service_sys_handover(name: StrView) -> Result<(), Errno>
     Err(Errno.NoSys)
 
 [[target_os = "harland"]]
-fn service_sys_connect(name: StrView) -> Result<CapHandle, Errno>
-    CapHandle.from_syscall(syscall2(SYS_SERVICE_CONNECT, name.ptr as i64, name.len))
+fn service_sys_connect(name: StrView, patience_ms: i64) -> Result<CapHandle, Errno>
+    CapHandle.from_syscall(syscall3(SYS_SERVICE_CONNECT, name.ptr as i64, name.len, patience_ms))
 
 [[target_os = "linux"]]
-fn service_sys_connect(name: StrView) -> Result<CapHandle, Errno>
+fn service_sys_connect(name: StrView, patience_ms: i64) -> Result<CapHandle, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn service_sys_hold(name: StrView, limit_ms: i64) -> Result<u32, Errno>
+    let id: i64 = syscall3(SYS_SERVICE_HOLD, name.ptr as i64, name.len, limit_ms)
+    errno_check(id)?
+    Ok(id as u32)
+
+[[target_os = "linux"]]
+fn service_sys_hold(name: StrView, limit_ms: i64) -> Result<u32, Errno>
+    Err(Errno.NoSys)
+
+[[target_os = "harland"]]
+fn service_sys_release(name: StrView, to: Release) -> Result<(), Errno>
+    let open: i64 = match to
+        ToServer => 1
+        ToNobody => 0
+    errno_check(syscall3(SYS_SERVICE_RELEASE, name.ptr as i64, name.len, open))
+
+[[target_os = "linux"]]
+fn service_sys_release(name: StrView, to: Release) -> Result<(), Errno>
     Err(Errno.NoSys)
 
 [[target_os = "harland"]]

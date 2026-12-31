@@ -7,7 +7,7 @@
 #
 # A service says Ready once, when it holds its names, by setting the page's
 # `ready` word; svcd then asks a Ping a second, and the service answers
-# Pong with how many clients it has. Supervised is that end of the page:
+# Pong with the most clients it has had since the last. Supervised is that end of the page:
 #
 #     let svcd: Option<Supervised> = supervised(args)   # None: no page
 #     ...take the names, then once: svcd.say_ready()
@@ -110,7 +110,7 @@ pub enum ControlOp: u32
     Thaw = 4                    # the swap is off: serve again
     Adopt = 5                   # successor: take the frozen device, restore the buffer's `arg` bytes
     Reference = 6               # time ritzlib.speed's workload on your CPU: the answer is its ticks
-    Ping = 7                    # are you turning? The answer, Pong, is how many clients you have
+    Ping = 7                    # are you turning? Pong's answer: the most clients since the last
     Activate = 8                # successor: the names are yours; write state from now on
     Drain = 9                   # take no new work, finish what is in flight; the answer is Drained
 
@@ -197,6 +197,7 @@ pub struct ControlPage
     took_us: u64                # how long the service spent on its answer
     laps: [LAPS_MAX]u64         # each step's share, for svcd's log (FREEZE_STEPS, ADOPT_STEPS)
     deadline_ns: u64            # Freeze: CLOCK_MONOTONIC to freeze the device by; 0 for none
+    peak: u64                   # the service's: the most clients at once since its last Pong
 
 # A request the service has not answered yet.
 pub struct Asked
@@ -266,7 +267,7 @@ impl Control
         *self.page = ControlPage {
             magic: CONTROL_MAGIC, op: 0, asked: 0, answered: 0, status: 0, ready: 0,
             buf_handle: 0, buf_bytes: 0, len: 0, arg: 0, took_us: 0, laps: [0; LAPS_MAX],
-            deadline_ns: 0,
+            deadline_ns: 0, peak: 0,
         }
 
     # The page svcd made: the service checks this before it serves it.
@@ -375,11 +376,33 @@ impl Control
             deadline_ns: p.deadline_ns,
         })
 
-    # The service of an overlap swap: answer a waiting Ping with Pong and
-    # `clients`, refuse an op it does not do (UnknownOp), and hand back an
+    # The service, each turn of its loop, with the `clients` it has now:
+    # answer a waiting Ping with Pong, the most clients it has had at once
+    # since the last, so that one that came and went is counted; refuse any
+    # other op (UnknownOp). False when nothing was asked.
+    pub fn answer_ping(self: @Control, clients: u64) -> bool
+        self.count(clients)
+        match self.next_asked()
+            Some(asked) =>
+                self.pong(@asked, clients)
+                true
+            None => false
+
+    fn count(self: @Control, clients: u64)
+        let p = self.page
+        if clients > p.peak
+            p.peak = clients
+
+    fn pong(self: @Control, asked: @Asked, clients: u64)
+        let p = self.page
+        self.answer(asked.seq, pong_to(asked.op, p.peak), 0)
+        p.peak = clients
+
+    # The service that takes orders: as answer_ping, but hand back an
     # Activate or a Drain, which stays unanswered, and is handed back on
     # every call, until the service obeys it.
     pub fn serve(self: @Control, clients: u64) -> Served
+        self.count(clients)
         let asked: Asked = match self.next_asked()
             Some(a) => a
             None => return Served.Idle
@@ -390,7 +413,7 @@ impl Control
                     Drain => return Served.Asked(Order.Drain(asked.seq))
                     Ping | SnapshotCopy | Schema | Freeze | Thaw | Adopt | Reference => pass
             None => pass
-        self.answer(asked.seq, pong_to(asked.op, clients), 0)
+        self.pong(@asked, clients)
         Served.Answered
 
     # The service: `order` is carried out. A Drain's answer is Drained.
@@ -484,15 +507,11 @@ impl Supervised
         self.page.say_ready()
         self.post()
 
-    # Answer the request waiting on the page, if one does: a Ping with Pong
-    # and `clients`, any other op refused UnknownOp, as this end knows no
-    # other.
+    # Each turn of the service's loop: answer the request waiting on the
+    # page, if one does, as Control.answer_ping does.
     pub fn answer(self: @Supervised, clients: u64)
-        match self.page.next_asked()
-            Some(asked) =>
-                self.page.answer(asked.seq, pong_to(asked.op, clients), 0)
-                self.post()
-            None => pass
+        if self.page.answer_ping(clients)
+            self.post()
 
     # Serve the page as Control.serve does, waking svcd when it answered:
     # the order for the service to carry out, if svcd gave one.

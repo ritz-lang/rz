@@ -3402,7 +3402,8 @@ fn serve(args: Span<StrView>, turns: i64)
 | `supervised(args: Span<StrView>) -> Option<Supervised>` | the page `--control SEED` names, mapped; `None` without the flag, for a seed that is not an SHM object, or one without the page's magic |
 | `supervised_at(seed: u32) -> Option<Supervised>` | the page at spawn seed `seed`, as `supervised` checks it |
 | `Supervised.say_ready()` | set the page's Ready word and post DATA; again changes nothing |
-| `Supervised.answer(clients: u64)` | answer the waiting request, if any: a Ping with Pong and `clients`, any other op `UnknownOp` |
+| `Supervised.answer(clients: u64)` | each turn, with the clients there are now: answer the waiting request, if any: a Ping with Pong, the most clients at once since the last Pong, any other op `UnknownOp` |
+| `Control.answer_ping(clients: u64) -> bool` | the same on a page in memory: false when nothing was asked |
 | `pong_to(op: Option<ControlOp>, clients: u64) -> Result<u64, ControlRefusal>` | that answer, for a service serving the page itself |
 | `control_at(bytes: [u8]) -> Option<Control>` | a view of a mapping at least `CONTROL_BYTES` long |
 | `Control.ask(op, buf_handle, buf_bytes, arg) -> Result<u32, AskError>` | svcd: ask, the request's sequence; `PingUnanswered(seq)`, the page untouched, while a Ping waits |
@@ -4337,6 +4338,7 @@ pub struct Client
 | `w.wait(timeout)` | `fn(Duration) -> Result<bool, Errno>` | Park until an endpoint has a message or lost its peer, an fd or stdin can be read (bytes, or the other side gone), a room fd can be written, shared memory is posted, a VM needs its owner, a watched interrupt lands, input has a record, or a watched child has exited (`Ok(true)`), or the timeout (`Ok(false)`); takes nothing but shared memory's post. `Err(Perm)` for an endpoint without RECV, a VM this process has no capability for or input without the capability, `Err(BadF)` for an fd that is no pipe end or pty. On Linux only fds can be watched, else `Err(NoSys)`. A client that connects to a service this process serves does not end it and is not lost |
 | `w.wait_which(timeout)` | `fn(Duration) -> Result<WokenBy, Errno>` | `wait`, saying what was ready: `WokenBy.vm`, `.fd` (fd 0 among them) and `.posted` (an endpoint, shared memory, input or a child); `timed_out()` when none |
 | `w.wait_clients(timeout)` | `fn(Duration) -> Result<Vec<Client>, Errno>` | `wait`, ended by a client's connecting too: the clients that did, in order, and none when something else ended the wait. Each `Client` has its `channel`, now the server's to close, the `grant` word of the capability it connected with, and the `service` id `service_serve` gave |
+| `w.wait_arrivals(timeout)` | `fn(Duration) -> Result<Arrivals, Errno>` | `wait_clients` for a process that holds names (`service_hold`): `clients` as there, and `names`, a `Vec<NameEvent>` of `Wanted(service)`, the first connect since the hold, and `Served(NameServer { service, pid })`, a server that took a seat |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|
@@ -4420,8 +4422,11 @@ that is empty, longer than 64 bytes or not printable ASCII without spaces is
 | `service_serve` | `fn(StrView) -> Result<u32, Errno>` | Serve the name: the service's id. `Err(Exist)` while another live process does, `Err(Perm)` without SERVE for it |
 | `service_standby` | `fn(StrView) -> Result<Seat, Errno>` | Serve the name, or wait to: `Seat.Active(id)` when nothing serves it, else `Seat.Standby(id)` until a handover. `Err(Exist)` when another standby waits |
 | `service_handover` | `fn(StrView) -> Result<(), Errno>` | Make the standby the active server in one step. `Err(NoDev)` without a live standby, `Err(Perm)` without HANDOVER |
-| `service_connect` | `fn(StrView) -> Result<CapHandle, Errno>` | A channel to the active server. `Err(NoDev)` when nothing serves the name, `Err(Again)` when its server has too many clients waiting, `Err(Perm)` without CONNECT, `Err(NoMem)` without room for the channel, `Err(Inval)` for the caller's own name |
-| `service_connect_within` | `fn(StrView, Duration) -> Result<CapHandle, Errno>` | `service_connect`, tried again for that long while it is `NoDev` or `Again`: how a client rides out its server's restart |
+| `service_connect` | `fn(StrView) -> Result<CapHandle, Errno>` | A channel to the active server. `Err(NoDev)` when nothing serves the name, `Err(Again)` when its server has too many clients waiting or the name is held, `Err(Perm)` without CONNECT, `Err(NoMem)` without room for the channel, `Err(Inval)` for the caller's own name |
+| `service_connect_parked` | `fn(StrView, Duration) -> Result<CapHandle, Errno>` | `service_connect`, asleep in the kernel for up to that long while the name is held. `Err(NoDev)` when the wait ends without a server |
+| `service_connect_within` | `fn(StrView, Duration) -> Result<CapHandle, Errno>` | `service_connect_parked`, tried again for that long while it is `NoDev` or `Again`: how a client rides out its server's start or restart |
+| `service_hold` | `fn(StrView, Duration) -> Result<u32, Errno>` | Hold the name: clients that connect wait, at most the limit each, until a release. Again changes the limit. The answer is the id `wait_arrivals` reports the name by. `Err(Exist)` while another live process holds it, `Err(Perm)` without HANDOVER, `Err(Inval)` for a limit under 1 ms or over an hour |
+| `service_release` | `fn(StrView, Release) -> Result<(), Errno>` | End the hold: `Release.ToServer` answers the waiting clients, in order, with channels to the active server, `Release.ToNobody` with `NoDev` |
 | `service_narrow` | `fn(any: @CapHandle, name: StrView, rights: u32, grant: u32) -> Result<CapHandle, Errno>` | A capability for one name, from the one for every name: `rights` as far as `any` holds them, and the grant word its connections carry. `Err(Perm)` when `any` is another capability or lacks DERIVE, `Err(NoMem)` without room |
 | `service_seed` | `fn() -> Option<CapHandle>` | The registry capability among the program's seeds, for one name or for every name: what a supervisor passes on to a child it starts. `None` on Linux |
 | `service_seed_for` | `fn(service: u32, rights: u32) -> Option<CapHandle>` | The first seed for the one service with that id (`Seat.id`) that holds every one of `rights`: the capability a server lends its clients. `None` on Linux |
