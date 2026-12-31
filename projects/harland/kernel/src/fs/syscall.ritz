@@ -42,13 +42,13 @@ import fs.open_plan {
     WriteMode, OpenPlan, RuntimeOpen, RuntimeShape, open_plan, link_rule, runtime_open
 }
 import fs.wcommit { rename_write, WriteRun, WriteBuffer, write_run, write_stays_in_buffer, commit_size, commit_merge, read_window }
-import fs.live_file { LiveStamp, Place }
+import fs.live_file { LiveFile, LiveStamp, Place }
 import fs.live_table { LiveEntry, open_files, open_files_init }
 import fs.live_open {
     live_at, live_commit, live_errno, live_let_go, live_open, live_rename_end, live_rename_start,
     live_replaced, live_truncate, live_unlinked, live_unused, live_write_grown
 }
-import fs.seek { Whence, seek_target }
+import fs.seek { Region, Whence, find_region, region_offset, seek_target }
 import fs.stat { PASSAGE_PERM, Stat, missing_errno, stat_of_entry, stat_of_pool_entry }
 import fs.stat { stat_console, stat_null, stat_pipe, stat_pty }
 import fs.dirent { dirent_fill, DirentFill }
@@ -2036,6 +2036,24 @@ fn seek_end(f: *FsFile) -> Result<u64, Errno>
         Some(total) => Ok(total)
         None => Err(Errno.Inval)
 
+# Where `want` first is in `f`'s file from `offset` on, as find_region. An
+# image file, which nothing writes, is data to its end.
+fn seek_region(f: *FsFile, offset: i64, want: Region) -> Result<u64, Errno>
+    let at: u64 = region_offset(offset)?
+    let size: u64 = seek_end(f)?
+    match f.live
+        Some(open) => return find_region<LiveFile>(@&open.file, size, at, want)
+        None => pass
+    match f.pool
+        File(o) =>
+            var open: PoolOpen = o
+            return find_region<PoolOpen>(@&open, size, at, want)
+        Dir(_) => return Err(Errno.Inval)
+        NotPool => pass
+    if at >= size
+        return Err(Errno.NxIo)
+    Ok(if want == Region.Data then at else size)
+
 # Move `fd`'s position: the new one, or an Errno and the position as it was
 # (fs/seek.ritz). A position past the end is allowed.
 pub fn sys_lseek(fd: i32, offset: i64, whence: i32) -> Result<i64, Errno>
@@ -2045,11 +2063,12 @@ pub fn sys_lseek(fd: i32, offset: i64, whence: i32) -> Result<i64, Errno>
     let from: Whence = match Whence.from(whence)
         Some(w) => w
         None => return Err(Errno.Inval)
-    let base: u64 = match from
-        Set => 0
-        Cur => f.position
-        End => seek_end(f)?
-    let target: u64 = seek_target(base, offset)?
+    let target: u64 = match from
+        Set => seek_target(0, offset)?
+        Cur => seek_target(f.position, offset)?
+        End => seek_target(seek_end(f)?, offset)?
+        Data => seek_region(f, offset, Region.Data)?
+        Hole => seek_region(f, offset, Region.Hole)?
     f.position = target
     Ok(target as i64)
 
