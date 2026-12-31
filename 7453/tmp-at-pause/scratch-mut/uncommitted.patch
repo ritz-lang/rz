@@ -1,0 +1,564 @@
+diff --git a/projects/goliath/test/test_namespace_beside.ritz b/projects/goliath/test/test_namespace_beside.ritz
+index 65c155cdb..601ca8503 100644
+--- a/projects/goliath/test/test_namespace_beside.ritz
++++ b/projects/goliath/test/test_namespace_beside.ritz
+@@ -2,25 +2,27 @@
+ # on other CPUs"). The tests stand in for the second CPU by running a lookup
+ # at a moment the writer is part way through: inside an edit, or each time
+ # the store takes or frees a block. harland's test_fs_epoch.ritz runs the
+-# two on real threads.
++# two at once.
+ 
++import ritzlib.errno { Errno }
++import ritzlib.mapping { MappedMemory, PageAccess, mmap_anon, protect_pages }
+ import ritzlib.memory { Allocator }
+ import ritzlib.option { Option }
+ import ritzlib.result { Result }
+-import ritzlib.span { span_from_strview }
++import ritzlib.span { Span, span_from_strview }
+ import ritzlib.string { String, string_new }
+ import ritzlib.strview { StrView }
+-import ritzlib.sys { sys_mmap_anon, sys_munmap }
+ import goliath.blob_id { BlobId }
+ import goliath.blob_store {
+-    BlobPeek, MemoryBlobStore, PeekError, memory_store_free, memory_store_new_in
++    BlobPeek, MemoryBlobStore, PeekError, memory_store_delete, memory_store_free,
++    memory_store_new_in
+ }
+ import goliath.error { ErrorCode }
+ import goliath.hosted { memory_store_new }
+ import goliath.namespace {
+     Namespace, namespace_new, namespace_mkdir, namespace_delete, namespace_link,
+     namespace_resolve, namespace_stat, namespace_symlink, namespace_readlink,
+-    namespace_first_link, namespace_set_may_change, NsStat
++    namespace_chmod, namespace_first_link, namespace_set_may_change, NsStat
+ }
+ import goliath.ns_text { put_text }
+ 
+@@ -187,6 +189,8 @@ fn test_only_a_linked_file_waits_for_the_whole_tree() -> i32
+ var g_ns: Namespace
+ var g_removals: i64 = 0
+ 
++const MODE_0600: u32 = 0x180
++
+ fn drop_busy_index()
+     let busy: BlobId = namespace_resolve(@g_ns, "/busy")
+     g_ns.store.drop_names(@busy)
+@@ -224,12 +228,49 @@ fn test_a_directory_changed_during_its_search_is_searched_again() -> i32
+     memory_store_free(@store)
+     0
+ 
++# A new mode for a linked file gives each directory that names it a new blob,
++# and frees the one the lookup holds the id of.
++fn move_busy_then_refuse() -> bool
++    if g_removals > 0
++        g_removals -= 1
++        namespace_set_may_change(never)
++        namespace_chmod(@g_ns, "/quiet/again", MODE_0600)
++        namespace_set_may_change(move_busy_then_refuse)
++    false
++
++[[test]]
++fn test_a_directory_freed_under_a_lookup_is_not_a_missing_name() -> i32
++    var store: MemoryBlobStore = memory_store_new()
++    g_ns = namespace_new(@store)
++    sample(@g_ns)
++    assert namespace_link(@g_ns, "/busy/f0", "/quiet/again").is_ok(), "a second name"
++    let before: BlobId = namespace_resolve(@g_ns, "/busy")
++    drop_busy_index()
++    g_removals = 1
++    namespace_set_may_change(move_busy_then_refuse)
++    let found: Result<u64, ErrorCode> = size_of(@g_ns, "/busy/f10")
++    namespace_set_may_change(always)
++    assert g_removals == 0, "the change ran inside the lookup"
++    match store.peek(@before)
++        Ok(_) => assert false, "/busy's old blob is gone"
++        Err(_) => pass
++    match found
++        Ok(size) => assert size == 4, "f10, in the new /busy"
++        Err(_) => assert false, "found by walking again from the new root"
++    memory_store_free(@store)
++    0
++
+ # ============================================================================
+ # A lookup at every block the store takes or frees
+ # ============================================================================
+ 
+-# Each block is its own mapping, gone when freed, so a lookup that follows a
+-# pointer to a freed block faults. (ritzlib's page source keeps freed pages.)
++# Each block has pages of its own, never used twice and closed once freed: a
++# lookup that follows a pointer to a freed block faults.
++const ARENA_BYTES: i64 = 1_073_741_824
++const PAGE: i64 = 4096
++
++var g_arena: Span<u8>
++var g_used: i64 = 0
+ var g_watching: bool = false
+ var g_answers: i64 = 0
+ var g_wrong: i64 = 0
+@@ -259,15 +300,22 @@ fn note(size: Result<u64, ErrorCode>, want: u64)
+ 
+ fn watched_alloc(ctx: *u8, len: i64) -> *u8
+     look()
+-    sys_mmap_anon(len)
++    let room: i64 = (len + PAGE - 1) / PAGE * PAGE
++    if room > g_arena.len - g_used
++        return null
++    let block: Span<u8> = g_arena[g_used..g_used + room]
++    g_used += room
++    block.ptr
+ 
+ fn watched_free(ctx: *u8, p: *u8, len: i64) -> i32
+-    let rc: i32 = sys_munmap(p, len)
++    let closed: bool = protect_pages(p as i64, len, PageAccess.NoAccess).is_ok()
+     look()
+-    rc
++    if closed then 0 else -1
+ 
+-[[test]]
+-fn test_a_lookup_at_any_moment_of_a_change_is_right_or_busy() -> i32
++[[test_helper]]
++fn watch_changes(arena: Span<u8>)
++    g_arena = arena
++    g_used = 0
+     var store: MemoryBlobStore = memory_store_new_in(
+         Allocator { ctx: null, alloc: watched_alloc, free: watched_free }
+     )
+@@ -289,4 +337,48 @@ fn test_a_lookup_at_any_moment_of_a_change_is_right_or_busy() -> i32
+     assert g_wrong == 0, "no lookup missed a file or read a wrong size"
+     assert g_answers > 500, "and most were answered"
+     memory_store_free(@store)
++
++[[test]]
++fn test_a_lookup_at_any_moment_of_a_change_is_right_or_busy() -> i32
++    let arena: Result<MappedMemory, Errno> = mmap_anon(ARENA_BYTES)
++    match arena
++        Ok(map) => watch_changes(map.bytes())
++        Err(_) => assert false, "the arena"
++    0
++
++# What a lookup that has just peeked at a file holds, checked as each block
++# is freed.
++var g_held: BlobPeek
++var g_frees: i64 = 0
++var g_still: i64 = 0
++
++fn free_and_check(ctx: *u8, p: *u8, len: i64) -> i32
++    g_frees += 1
++    if g_ns.store.still(@g_held)
++        g_still += 1
++    0
++
++[[test_helper]]
++fn delete_under_a_peek(arena: Span<u8>)
++    g_arena = arena
++    g_used = 0
++    var store: MemoryBlobStore = memory_store_new_in(
++        Allocator { ctx: null, alloc: watched_alloc, free: free_and_check }
++    )
++    g_ns = namespace_new(@store)
++    let file: BlobId = store.put_draft(span_from_strview("held"))
++    g_held = peeked(@store, @file)
++    g_frees = 0
++    g_still = 0
++    assert memory_store_delete(@store, @file), "a delete"
++    assert g_frees == 1, "its one block was freed"
++    assert g_still == 0, "and the peek no longer held by then"
++    memory_store_free(@store)
++
++[[test]]
++fn test_a_peek_stops_holding_before_its_block_is_freed() -> i32
++    let arena: Result<MappedMemory, Errno> = mmap_anon(ARENA_BYTES)
++    match arena
++        Ok(map) => delete_under_a_peek(map.bytes())
++        Err(_) => assert false, "the arena"
+     0
+diff --git a/projects/harland/docs/SMP_USER.md b/projects/harland/docs/SMP_USER.md
+index 302cbd549..3db3273a3 100644
+--- a/projects/harland/docs/SMP_USER.md
++++ b/projects/harland/docs/SMP_USER.md
+@@ -172,7 +172,7 @@ So a commit in one directory costs a walk through another nothing, and a walk th
+ 
+ The BSP is still the only writer: the store's counts, free list and references are its own, and so are the heap blocks and the caps behind them. A directory's version is therefore moved with no compare-and-swap, and there is no per-directory writer lock yet. A second writer needs one, and a leaf lock on the store.
+ 
+-`test/test_fs_epoch.ritz` runs three threads that walk a tree over a `Limbo` while a fourth changes it, with each freed block unmapped, so a walk in freed memory faults. `goliath/test/test_namespace_beside.ritz` runs a lookup at every block the store takes or frees.
++`test/test_fs_epoch.ritz` runs three processes that walk a tree over a `Limbo`, in memory they share, while a fourth changes it. A freed block is filled with `0xFF` and never used again, so a walk that follows a pointer out of one faults. `goliath/test/test_namespace_beside.ritz` runs a lookup at every block the store takes or frees, with each freed block closed to every load.
+ 
+ **Which calls run on the caller.** The predicate is per call, in `syscall_handler`, not a `SYS_LOCAL` bit on the number. `syscall_is_local` stays the allowlist. Dispatch does not import the fs layer.
+ 
+@@ -452,7 +452,7 @@ Every process a user spawns (`spawn`, `spawn_args`, `spawn_bg`, `spawn_io`) is h
+ | `[smp-user] cross-CPU wake OK: woken on cpu K by cpu 0, on cpu 0 by cpu K` | same | Each process gets its shm handle from the kernel after it started, the AP process's by `CAP_INSERT` (exactly one served on K). The AP process parks in ShmWait, the BSP process ShmNotifies once the waiter is parked and its CPU idles, and the wakee resumes on its home CPU; then the reverse, a wake made on an AP. Neither exits before both waits returned (an exit's `PEER_CLOSE` would wake the other from the BSP), and each wait must return within 1 s of its notify, as its 5 s deadline's wake would collect the bit too. Mutations: no kick in the wake, and the boot stalls; a ShmNotify on an AP that wakes nobody (`FAIL: the BSP waiter was woken only by its deadline`); a grant written by the BSP straight into the AP's table (`FAIL: ... (CAP_INSERT)`) |
+ | `[smp-user] cpu time OK: cpu K busy B%, idle cpu J busy I%` | same | A process spinning on `SYS_LOCAL` calls on the last AP keeps it over 90% busy for 1 s by `proc/cputime.ritz` (`/sys/cpu/K/busy_ns`), while an AP with nothing homed reads under 10%; at 2 CPUs there is no such AP and the idle half is left out. Mutation: drop the idle-entry stamp in `sched_ap_enter`, and the quiet AP reads busy |
+ | `[smp-user] clock OK: cpu K monotonic forwarded 0, realtime forwarded 0` | same | A process on the BSP and one on the last AP each read CLOCK_MONOTONIC twice. Each read is at least the kernel's `time_ns` from before the spawns, the second is at least the first, and the kernel's read after both exit is at least both. `/sys/syscall/<ClockGettime>/forwarded` does not move, and the AP process's own forward count is its exit alone. The AP then reads CLOCK_REALTIME once: the counter still does not move, and the sample it reports lies between the kernel's `realtime_ns_now` before the spawn and after its exit. Mutation: forward every ClockGettime, and the counter moves; offset the AP's wall clock, and its sample falls outside the kernel's |
+-| `test/test_fs_epoch.ritz` (host) | `./rz test harland` | reads of the runtime tree above: a freed block outlives every read that began before it went and no other, a full `Limbo` refuses a block and loses none, and three threads that walk a tree while a fourth changes it miss nothing and touch nothing freed. Mutation: free without looking at the marks, or accept a search without `still`, and the threads fault or answer wrongly |
++| `test/test_fs_epoch.ritz` (host) | `./rz test harland` | reads of the runtime tree above: a freed block outlives every read that began before it went and no other, a full `Limbo` refuses a block and loses none, and three processes that walk a tree while a fourth changes it miss nothing. Mutation: free without looking at the marks, and the `Limbo` tests fail; accept a search without `still`, and the processes answer wrongly |
+ | `test/test_write_local.ritz` (host) | `./rz test harland` | a Write stays on the caller only when `write_stays_in_buffer` (`fs/wcommit.ritz`) finds its bytes inside the buffer the fd already has: past its capacity, before its start, or with no buffer it forwards. Mutation: drop the start check, and a write before the run stays |
+ | `test/test_fs_parked.ritz` (host) | `./rz test harland` | a parked hold keeps a rewritten file's old bytes until the settle frees them, and a full list refuses a hold. Mutations: a settle that releases nothing, and a park that releases at once, each fail it |
+ | `[smp-user] fs OK: cpu K lstat forwarded 0, read forwarded 0, close forwarded 0` | same | An AP process Lstats one runtime-tree path N times, Reads an already-open runtime-tree file N times and Closes it. None of `/sys/syscall/<Lstat>/forwarded`, `<Read>` and `<Close>` moves. Then a forwarded `SmpUser` call records the file's blob refcount on the BSP: it must equal the count before the open, and so must the count after the process exits. Open and the process's Exit still forward. Mutations: forward those Lstats, Reads or the Close, and the matching counter moves; drop the settle at forward, and the recorded refcount is one high |
+diff --git a/projects/harland/test/test_fs_epoch.ritz b/projects/harland/test/test_fs_epoch.ritz
+index d1549baa8..cd52447cf 100644
+--- a/projects/harland/test/test_fs_epoch.ritz
++++ b/projects/harland/test/test_fs_epoch.ritz
+@@ -1,15 +1,18 @@
+ # The runtime tree read beside its writer (kernel/src/fs/epoch.ritz,
+ # docs/SMP_USER.md §2 "Reading the runtime tree"): the Limbo keeps a freed
+ # block while a read that may reach it is under way, and a goliath tree over
+-# a Limbo answers threads that walk it while the test changes it.
++# a Limbo answers processes that walk it while the test changes it.
+ 
++import ritzlib.errno { Errno }
++import ritzlib.gvec { Vec, vec_new }
++import ritzlib.mapping { MappedMemory, mmap_anon_shared }
+ import ritzlib.memory { Allocator }
+ import ritzlib.option { Option }
++import ritzlib.process { Process, spawn_fn }
+ import ritzlib.result { Result }
+ import ritzlib.span { Span, span_from_ptr }
+ import ritzlib.string { String, string_new }
+ import ritzlib.strview { StrView }
+-import ritzlib.sys { sys_exit, sys_mmap_anon, sys_munmap }
+ import ritzlib.time { now_unix_ns }
+ import goliath.blob_store { MemoryBlobStore, memory_store_new_in }
+ import goliath.error { ErrorCode }
+@@ -101,92 +104,87 @@ fn test_a_full_limbo_refuses_a_block_and_loses_none() -> i32
+     0
+ 
+ # ============================================================================
+-# Threads that walk the tree while it changes
++# Processes that walk the tree while it changes
+ # ============================================================================
+ 
+-# CLONE_VM, FS, FILES, SIGHAND, THREAD, SYSVSEM and CHILD_CLEARTID: a thread
+-# that zeroes and wakes `done` when it ends.
+-const THREAD_FLAGS: i64 = 0x250F00
+-const THREAD_STACK: i64 = 1048576
+ const READERS: i64 = 3
+ const STEPS: i64 = 4000
+ const TIME_MAX_NS: i64 = 800_000_000   # the steps end here on a slow host
+-
+-# clone(2): `body` on a new thread whose stack ends at `top`. The thread
+-# must leave through sys_exit.
+-[[naked]]
+-fn thread_clone(flags: i64, top: i64, body: i64, done: i64) -> i64
+-    asm x86_64:
+-        movq %rdx, %r9
+-        movq %rcx, %r10
+-        xorl %edx, %edx
+-        xorl %r8d, %r8d
+-        movl $56, %eax
+-        syscall
+-        testq %rax, %rax
+-        jnz 1f
+-        callq *%r9
+-        ud2
+-        1:
+-        retq
+-
+-# Each block is its own mapping, gone once the Limbo lets it go: a reader
+-# still in one faults, and the test with it. (ritzlib's page source keeps
+-# freed pages.)
+-fn map_block(ctx: *u8, len: i64) -> *u8
+-    sys_mmap_anon(len)
+-
+-fn unmap_block(ctx: *u8, p: *u8, len: i64) -> i32
+-    sys_munmap(p, len)
+-
+-var g_ns: Namespace
+-var g_store: MemoryBlobStore
++const ARENA_BYTES: i64 = 67_108_864
++const STEP_ROOM: i64 = 4_194_304       # more than any one step takes
++const ARENA_ALIGN: i64 = 16
++const POISON: u8 = 0xFF
++
++# What the readers share with the writer: this, then every block of the tree,
++# in one mapping made before they fork.
++struct Shared
++    limbo: Limbo
++    store: MemoryBlobStore
++    ns: Namespace
++    stop: u64
++    next_cpu: u64
++    newest: u64                 # the last file of the queue
++    answered: u64
++    wrong: u64
++
++var g_shared: *Shared = null
++var g_arena: Span<u8>
++var g_used: i64 = 0             # the writer's alone
++var g_began: i64 = 0
++
++# A block is never used twice, and is poison once freed: a reader still in
++# one follows a pointer to nowhere, or answers wrongly.
++fn arena_alloc(ctx: *u8, len: i64) -> *u8
++    let room: i64 = (len + ARENA_ALIGN - 1) / ARENA_ALIGN * ARENA_ALIGN
++    if room > g_arena.len - g_used
++        return null
++    let block: Span<u8> = g_arena[g_used..g_used + room]
++    g_used += room
++    block.ptr
++
++fn arena_poison(ctx: *u8, p: *u8, len: i64) -> i32
++    span_from_ptr<u8>(p, len).fill(POISON)
++    0
+ 
+ fn tree_alloc(ctx: *u8, len: i64) -> *u8
+-    g_limbo.reclaim()
+-    map_block(ctx, len)
++    g_shared.limbo.reclaim()
++    arena_alloc(ctx, len)
+ 
+ fn tree_free(ctx: *u8, p: *u8, len: i64) -> i32
+-    while not g_limbo.retire(span_from_ptr<u8>(p, len))
++    while not g_shared.limbo.retire(span_from_ptr<u8>(p, len))
+         pass
+     0
+ 
+-# The writer is the test's own thread, which reads nothing back meanwhile, so
+-# no walk may change the tree.
++# The writer reads nothing back while the readers run, so no walk may change
++# the tree.
+ fn no_walk_changes_it() -> bool
+     false
+ 
+-var g_stop: u64 = 0
+-var g_next_cpu: u64 = 1
+-var g_newest: u64 = 0            # the last file of the queue
+-var g_answered: u64 = 0
+-var g_wrong: u64 = 0
+-var g_done: [READERS]i32
+-
+ fn size_of(path: StrView) -> Result<u64, ErrorCode>
+-    let st: NsStat = namespace_stat(@g_ns, path)?
++    let st: NsStat = namespace_stat(@g_shared.ns, path)?
+     Ok(st.size)
+ 
+ fn target_len(path: StrView) -> Result<u64, ErrorCode>
+-    Ok(if namespace_readlink(@g_ns, path)?.eq("/still/file") then 11 else 0)
++    Ok(if namespace_readlink(@g_shared.ns, path)?.eq("/still/file") then 11 else 0)
+ 
+ fn note(got: Result<u64, ErrorCode>, want: u64)
+     match got
+         Ok(n) =>
+             if n == want
+-                atomic_fetch_add(@g_answered, 1)
++                atomic_fetch_add(@g_shared.answered, 1)
+             else
+-                atomic_fetch_add(@g_wrong, 1)
++                atomic_fetch_add(@g_shared.wrong, 1)
+         Err(e) =>
+             if e != ErrorCode.Busy
+-                atomic_fetch_add(@g_wrong, 1)
++                atomic_fetch_add(@g_shared.wrong, 1)
+ 
+ # The newest file of the queue is there unless the queue has since moved on
+ # past it.
+ fn look_in_queue()
+-    let n: u64 = atomic_load(@g_newest)
+-    let got: Result<u64, ErrorCode> = size_of(queue_path(n))
+-    if atomic_load(@g_newest) < n + QUEUED - 1
++    let n: u64 = atomic_load(@g_shared.newest)
++    let path: String = queue_path(n)
++    let got: Result<u64, ErrorCode> = size_of(path.as_view())
++    if atomic_load(@g_shared.newest) < n + QUEUED - 1
+         note(got, queue_text(n).len as u64)
+ 
+ # /busy/dir comes and goes: its file is whole or not there.
+@@ -197,60 +195,51 @@ fn look_in_dir()
+             if e != ErrorCode.NotFound
+                 note(Err(e), 1)
+ 
+-fn reader()
+-    let cpu: i32 = atomic_fetch_add(@g_next_cpu, 1) as i32
+-    while atomic_load(@g_stop) == 0
+-        g_limbo.epochs.enter(cpu)
++# Ends with the writer, or on its own when a failed assert ended the writer.
++fn reader() -> i32
++    let cpu: i32 = atomic_fetch_add(@g_shared.next_cpu, 1) as i32
++    while atomic_load(@g_shared.stop) == 0 and now_unix_ns() - g_began < 2 * TIME_MAX_NS
++        g_shared.limbo.epochs.enter(cpu)
+         note(size_of("/still/file"), 7)
+         note(size_of("/busy/kept"), 4)
+         note(target_len("/busy/link"), 11)
+         look_in_queue()
+         look_in_dir()
+-        g_limbo.epochs.leave(cpu)
+-    sys_exit(0)
++        g_shared.limbo.epochs.leave(cpu)
++    0
+ 
+ # /busy also holds a queue: files QUEUED apart in number, one made at the end
+ # as the first is removed, which moves every other. File `n`'s size tells it
+ # from its neighbours.
+ const QUEUED: u64 = 24
+-const NAMES: i64 = 64           # used in turn: more than are ever there at once
+-
+-const PATH_MAX: i64 = 16
+ 
+-# Written before the readers start: they share one heap with the writer and
+-# may not allocate.
+-struct QueueName
+-    path: [PATH_MAX]u8
+-    len: i64
+-
+-var g_names: [NAMES]QueueName
+-
+-[[test_helper]]
+-fn name_queue()
+-    for n in 0..NAMES
+-        var path: String = string_new()
+-        format_into(@&path, "/busy/q{n}")
+-        assert path.len() <= PATH_MAX, "room for the name"
+-        g_names[n].len = path.len()
+-        for i in 0..path.len()
+-            g_names[n].path[i] = path.as_view().get(i)
+-
+-fn queue_path(n: u64) -> StrView
+-    let name: @QueueName = @g_names[(n as i64) % NAMES]
+-    StrView { ptr: @name.path[0], len: name.len }
++fn queue_path(n: u64) -> String
++    var path: String = string_new()
++    format_into(@&path, "/busy/q{n}")
++    path
+ 
+ fn queue_text(n: u64) -> StrView
+     "0123456789abcdef".take((n % 16) as i64 + 1)
+ 
+ [[test_helper]]
+ fn put(path: StrView, text: StrView)
+-    assert put_text(@g_ns, path, text) == ErrorCode.Ok, "a write"
++    assert put_text(@g_shared.ns, path, text) == ErrorCode.Ok, "a write"
++
++[[test_helper]]
++fn remove(path: StrView)
++    assert namespace_delete(@g_shared.ns, path) == ErrorCode.Ok, "a removal"
+ 
+ [[test_helper]]
+ fn queue_push()
+-    let n: u64 = g_newest + 1
+-    put(queue_path(n), queue_text(n))
+-    atomic_store(@g_newest, n)
++    let n: u64 = g_shared.newest + 1
++    let path: String = queue_path(n)
++    put(path.as_view(), queue_text(n))
++    atomic_store(@g_shared.newest, n)
++
++[[test_helper]]
++fn queue_drop(n: u64)
++    let path: String = queue_path(n)
++    remove(path.as_view())
+ 
+ # A step: the queue moves on by one, /busy/kept is rewritten and a directory
+ # comes and goes; every so often the queue doubles for a while, past the room
+@@ -259,57 +248,73 @@ fn queue_push()
+ fn change_step(step: i64)
+     queue_push()
+     put("/busy/kept", "kept")
+-    assert namespace_delete(@g_ns, queue_path(g_newest - QUEUED)) == ErrorCode.Ok, "unlink"
+-    assert namespace_mkdir(@g_ns, "/busy/dir") == ErrorCode.Ok, "mkdir"
++    queue_drop(g_shared.newest - QUEUED)
++    assert namespace_mkdir(@g_shared.ns, "/busy/dir") == ErrorCode.Ok, "mkdir"
+     put("/busy/dir/file", "x")
+-    assert namespace_delete(@g_ns, "/busy/dir/file") == ErrorCode.Ok, "unlink"
+-    assert namespace_delete(@g_ns, "/busy/dir") == ErrorCode.Ok, "rmdir"
++    remove("/busy/dir/file")
++    remove("/busy/dir")
+     if step % 64 != 0
+         return
+     for _ in 0..QUEUED
+         queue_push()
+     for behind in 0..QUEUED
+-        let oldest: u64 = g_newest - 2 * QUEUED + 1 + behind
+-        assert namespace_delete(@g_ns, queue_path(oldest)) == ErrorCode.Ok, "unlink"
++        queue_drop(g_shared.newest - 2 * QUEUED + 1 + behind)
+ 
++# An empty tree at the front of the arena, its blocks behind it.
+ [[test_helper]]
+-fn start_readers()
+-    for i in 0..READERS
+-        g_done[i] = 1
+-        let top: i64 = sys_mmap_anon(THREAD_STACK) as i64 + THREAD_STACK
+-        let body: fn() = reader
+-        assert thread_clone(THREAD_FLAGS, top, body as i64, @g_done[i] as i64) > 0, "a reader"
+-
+-fn join_readers()
+-    atomic_store(@g_stop, 1)
+-    for i in 0..READERS
+-        while atomic_load(@g_done[i]) != 0
+-            pass
+-
+-[[test]]
+-fn test_readers_beside_the_writer_miss_nothing_and_touch_nothing_freed() -> i32
+-    g_limbo.start(Allocator { ctx: null, alloc: map_block, free: unmap_block })
+-    g_store = memory_store_new_in(Allocator { ctx: null, alloc: tree_alloc, free: tree_free })
+-    g_ns = namespace_new(@g_store)
++fn share_a_tree(whole: Span<u8>)
++    g_arena = whole
++    g_shared = whole.ptr as *Shared
++    g_used = (sizeof(Shared) + ARENA_ALIGN - 1) / ARENA_ALIGN * ARENA_ALIGN
++    g_shared.limbo.start(Allocator { ctx: null, alloc: arena_alloc, free: arena_poison })
++    g_shared.store = memory_store_new_in(
++        Allocator { ctx: null, alloc: tree_alloc, free: tree_free }
++    )
++    g_shared.ns = namespace_new(@g_shared.store)
++    g_shared.next_cpu = 1
+     namespace_set_may_change(no_walk_changes_it)
+-    assert namespace_mkdir(@g_ns, "/still") == ErrorCode.Ok, "/still"
+-    assert namespace_mkdir(@g_ns, "/busy") == ErrorCode.Ok, "/busy"
++    assert namespace_mkdir(@g_shared.ns, "/still") == ErrorCode.Ok, "/still"
++    assert namespace_mkdir(@g_shared.ns, "/busy") == ErrorCode.Ok, "/busy"
+     put("/still/file", "seven!!")
+     put("/busy/first", "one")
+     put("/busy/kept", "kept")
+-    assert namespace_symlink(@g_ns, "/busy/link", "/still/file", 0) == ErrorCode.Ok, "the link"
+-    name_queue()
++    assert namespace_symlink(@g_shared.ns, "/busy/link", "/still/file", 0) == ErrorCode.Ok, "link"
+     for _ in 0..QUEUED
+         queue_push()
+-    start_readers()
+-    let began: i64 = now_unix_ns()
+-    for step in 0..STEPS
+-        if now_unix_ns() - began > TIME_MAX_NS
+-            break
+-        change_step(step)
+-    join_readers()
+-    assert g_wrong == 0, "every lookup was right or Busy"
+-    assert g_answered > 0, "and the readers got answers"
+-    g_limbo.reclaim()
+-    assert g_limbo.waits() == 0, "no block is left behind"
++
++[[test_helper]]
++fn start_readers() -> Vec<Process>
++    var readers: Vec<Process> = vec_new()
++    for _ in 0..READERS
++        match spawn_fn(reader)
++            Ok(started) => readers.push(started)
++            Err(_) => assert false, "a reader starts"
++    readers
++
++[[test_helper]]
++fn join_readers(readers: @&Vec<Process>)
++    atomic_store(@g_shared.stop, 1)
++    for i in 0..readers.len
++        match readers[i].wait()
++            Ok(end) => assert end.exit_code == 0, "a reader touched nothing freed"
++            Err(_) => assert false, "a reader ends"
++
++[[test]]
++fn test_readers_beside_the_writer_miss_nothing_and_touch_nothing_freed() -> i32
++    let arena: Result<MappedMemory, Errno> = mmap_anon_shared(ARENA_BYTES)
++    match arena
++        Ok(map) =>
++            share_a_tree(map.bytes())
++            g_began = now_unix_ns()
++            var readers: Vec<Process> = start_readers()
++            for step in 0..STEPS
++                if now_unix_ns() - g_began > TIME_MAX_NS or g_arena.len - g_used < STEP_ROOM
++                    break
++                change_step(step)
++            join_readers(@&readers)
++            assert g_shared.wrong == 0, "every lookup was right or Busy"
++            assert g_shared.answered > 0, "and the readers got answers"
++            g_shared.limbo.reclaim()
++            assert g_shared.limbo.waits() == 0, "no block is left behind"
++        Err(_) => assert false, "the arena"
+     0
