@@ -24,8 +24,8 @@ and a data volume at /dev/sdb, gp3 and EBS-encrypted (decision R-D3), named
 indium-<ver>-x86_64 and tagged with the version, commit and both sha256s.
 Each AMI made is appended to DIR/ec2.json.
 
-`release` then boots it once with `iac/run.sh --ami` (which never removes
-the AMI) and, when that passes, makes it public in us-west-2: by default for
+`release` then boots it once with `iac/run.sh --ami` (which walks it through
+iac/acceptance.sh and never removes the AMI) and, when that passes, makes it public in us-west-2: by default for
 a tagged version only, a dev build staying private. A failed launch check
 publishes nothing.
 

@@ -22,8 +22,9 @@
 # release-ami`) instead: no build and no snapshot; describe-images gives its
 # Version tag, a throwaway ed25519 key pair and a port-22 rule for this
 # host's address alone let `ssh indium@<public ip> uname -a` in once the
-# serial console shows the shell, and that line must name the version. The
-# AMI is passed to terraform as a variable, never put in its state, and no
+# serial console shows the shell, and that line must name the version. Then
+# acceptance.sh walks the instance through the v1 steps, a reboot among them,
+# in what is left of the instance time; its lines go into the log. The AMI is passed to terraform as a variable, never put in its state, and no
 # snapshot is deleted: the AMI and its snapshot outlive the run, whatever
 # happens. There is no ping peer.
 #
@@ -36,17 +37,17 @@
 # Never run from CI: the DEFAULT profile on Aaron's host is the only
 # credential this is meant for.
 #
-# Exit codes: 0 reached rzsh (with --ami: and answered ssh); 1 a step
+# Exit codes: 0 reached rzsh (with --ami: and passed the walkthrough); 1 a step
 # failed; 2 usage; 3 wrong account; 4 no rzsh prompt (timeout or kernel
 # panic); 5 resources left behind (LEAK); 6 no ssh answer naming the AMI's
-# version; 130 interrupted.
+# version; 7 the walkthrough failed; 130 interrupted.
 #
 # --dry-run touches no AWS: every aws/terraform call is printed as
 # "DRY <command>" and answered from canned output. DRY_ACCOUNT, DRY_FAIL
 # (snapshot|apply|poll), DRY_CONSOLE (prompt|none|panic) and DRY_STATE_LEFT steer
 # it; projects/ritz/ritz0/test_indium_ec2_run.py drives them. With --ami,
 # DRY_AMI_VERSION (the AMI's Version tag), DRY_SSH=fail and DRY_UNAME_VERSION
-# (the release `uname -a` reports) too: projects/ritz/tools/test_indium_ec2_ami.py.
+# (the release `uname -a` reports) too, and acceptance.sh's own: projects/ritz/tools/test_indium_ec2_ami.py.
 
 set -euo pipefail
 
@@ -90,8 +91,9 @@ Options:
   --image PATH         the disk image (default: build/ec2-boot.img)
   --poll-timeout SECS  how long to wait for rzsh's prompt (1-$MAX_POLL, default 360)
   --log-dir DIR        where the log goes (default: projects/indium/boot-logs)
-  --ami ID             boot this existing AMI and log in over ssh; no build,
-                       no snapshot, no peer, and the AMI is never removed
+  --ami ID             boot this existing AMI, log in over ssh and run
+                       acceptance.sh on it; no build, no snapshot, no peer,
+                       and the AMI is never removed
   --ssh-timeout SECS   with --ami: how long ssh is retried after the prompt
                        (1-$MAX_POLL, default 300)
   -h, --help           this text
@@ -242,6 +244,7 @@ AMI_VERSION=
 KEY_DIR=
 PUBLIC_IP=
 SSH_OUT=
+WALKED=                # what acceptance.sh printed
 RESULT="did not boot"
 RC=0
 TF_VARS=()
@@ -272,6 +275,7 @@ save_log() {
         if [ -n "$AMI_ID" ]; then
             echo "# ami: $AMI_ID version $AMI_VERSION"
             echo "# ssh: ${SSH_OUT:-(no answer)}"
+            [ -z "$WALKED" ] || printf '%s\n' "$WALKED" | sed 's/^/# walkthrough: /'
         fi
         if [ -n "$PEER_INSTANCE_ID" ]; then
             echo "# peer: $PEER_INSTANCE_ID $PEER_IP"
@@ -502,8 +506,24 @@ if [ -n "$AMI_ID" ]; then
         save_log
         exit 6
     fi
-    RESULT="answered ssh"
+    left=$(( hard - $(date +%s) ))
+    [ $left -ge 1 ] || left=1
+    step walkthrough "up to ${left}s"
+    walk=("$HERE/acceptance.sh" --version "$AMI_VERSION" --timeout "$left")
+    [ $DRY = 0 ] || walk+=(--dry-run)
+    walk_rc=0
+    bash "${walk[@]}" "$PUBLIC_IP" "$KEY_DIR/id" | tee "$KEY_DIR/walked" || walk_rc=7
+    WALKED=$(cat "$KEY_DIR/walked")
+    if [ $walk_rc = 0 ]; then
+        RESULT="passed the walkthrough"
+    else
+        RESULT="answered ssh, but failed the walkthrough"
+        # The console above is the first boot's; what failed may be later.
+        out=$(aws_ ec2 get-console-output --instance-id "$INSTANCE_ID" --latest --output text \
+            --query Output) || out="(unavailable)"
+        CONSOLE+=$'\n\n# --- console after the walkthrough ---\n'$out
+    fi
     save_log
-    exit 0
+    exit $walk_rc
 fi
 save_log peer

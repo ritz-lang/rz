@@ -6,15 +6,17 @@
 # read-write; /tmp as well, because sshd holds no key and so the home may be
 # locked), the record of whose session it is (authd's
 # lib/session_owner.ritz), SPAWN on sshd's job so the shell can run
-# programs, and what the account's bundle grants (authd's
-# lib/session_grants.ritz), with HOME, USER and TERM set. When the client
-# asked for a terminal the program runs on a new pty sized as asked;
-# otherwise its stdin and stdout are pipes and its stderr shares stdout. It
-# starts in the home, or in / when that can't be entered: sshd logs why, and
-# a terminal shows it too. sshd's handles of all it gave are revoked when the
-# session ends, and with them every copy the program made.
+# programs, a RESOLVER so they can look names up, and what the account's
+# bundle grants (authd's lib/session_grants.ritz), with HOME, USER and TERM
+# set. When the client asked for a terminal the program runs on a new pty
+# sized as asked; otherwise its stdin and stdout are pipes and its stderr
+# shares stdout. It starts in the home, or in / when that can't be entered:
+# sshd logs why, and a terminal shows it too. sshd's handles of all it gave
+# are revoked when the session ends, and with them every copy the program
+# made.
 
-import ritzlib.cap { CapHandle, CAP_TYPE_NAMESPACE, seed_of_type }
+import ritzlib.cap { CapHandle, CAP_RIGHT_GRANT, CAP_RIGHT_READ, seed_of_type }
+import ritzlib.cap { CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, Pipe, TryRead, pipe, fd_borrow }
@@ -48,6 +50,7 @@ const SSHD_DIR: StrView = "/"
 pub enum LoginError
     NoNamespace                  # sshd holds no namespace to narrow
     NoJob                        # sshd holds no job to spawn in
+    NoResolver                   # sshd holds no resolver to give a copy of
     View(ViewError)              # the user's view could not be made
     Owner(Errno)                 # the record of whose session it is could not be given
     Grants(Errno)                # what the account is granted could not be given
@@ -60,6 +63,7 @@ impl LoginError
         match self
             NoNamespace => "no namespace to narrow"
             NoJob => "no job to spawn in"
+            NoResolver => "no resolver to look names up with"
             View(_) => "the user's view could not be made"
             Owner(_) => "the session's owner record could not be given"
             Grants(_) => "the account's grants could not be given"
@@ -191,6 +195,9 @@ pub fn start_session(user: StrView, account: @LoginAccount, pty: Option<ClientPt
     let own: CapHandle = match seed_of_type(CAP_TYPE_JOB)
         Some(h) => h
         None => return Err(LoginError.NoJob)
+    let resolver: CapHandle = match seed_of_type(CAP_TYPE_RESOLVER)
+        Some(h) => h
+        None => return Err(LoginError.NoResolver)
     var held: Vec<CapHandle> = match session_view(user, Scratch.Shared, @whole)
         Ok(v) => v
         Err(e) => return Err(LoginError.View(e))
@@ -205,6 +212,12 @@ pub fn start_session(user: StrView, account: @LoginAccount, pty: Option<ClientPt
             revoke_all(@held)
             return Err(LoginError.Spawn(e))
     held.push(job)
+    let lookups: CapHandle = match resolver.narrow(CAP_RIGHT_READ | CAP_RIGHT_GRANT)
+        Ok(h) => h
+        Err(e) =>
+            revoke_all(@held)
+            return Err(LoginError.Spawn(e))
+    held.push(lookups)
     var term: String = string_new()
     match @pty
         Some(p) =>

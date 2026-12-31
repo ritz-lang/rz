@@ -228,7 +228,8 @@ def play_sshd(guest: Guest, host: Host) -> None:
     port = free_port()
     reply = guest.monitor.command(f"hostfwd_add tcp:127.0.0.1:{port}-:22")
     guest.verdict("rror" not in reply, "the monitor forwards a host port to the guest's 22", reply)
-    sshd_session.sshd_checks(guest, port, fixtures.ACCOUNT, host.good_key, host.bad_key)
+    sshd_session.sshd_checks(guest, port, fixtures.ACCOUNT, host.good_key, host.bad_key,
+                             "example.test", DEFAULT_ANSWER)
 
 
 def play_ritz1(guest: Guest, _host: Host) -> None:
@@ -304,7 +305,7 @@ SUITES: dict[str, Suite] = {
         Test("tempest", play_tempest, (fixtures.dns, fixtures.pages)),
         Test("grab", play_grab, (fixtures.grab,)),
         Test("rperf", play_rperf),
-        Test("sshd", play_sshd, (fixtures.account,)),
+        Test("sshd", play_sshd, (fixtures.dns, fixtures.account)),
         Test("deckard", play_deckard, (fixtures.dns, fixtures.git_http)),
         Test("deckard-ssh", play_deckard_ssh, (fixtures.git_ssh,)),
         Test("exit", play_exit, console=True, last=True),

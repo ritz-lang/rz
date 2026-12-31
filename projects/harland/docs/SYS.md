@@ -283,9 +283,10 @@ syscall layer checks, as every file read does.
 
 A login session holds no capability over all of `/sys`: its view
 (`authd/lib/view.ritz`) has `/sys/boot`, `/sys/proc`, `/sys/cpu`, `/sys/mem`,
-`/sys/net/links` and `/sys/net/procs`, read-only. It reads every process's
-entry and `/sys/proc/table`, the CPU and memory counters, and the bytes each
-interface and process moved, and nothing else here.
+`/sys/net/links`, `/sys/net/procs`, `/sys/pool` and `/sys/vm`, read-only. It
+reads every process's entry and `/sys/proc/table`, the CPU and memory
+counters, the bytes each interface and process moved, how full the kernel's
+pools are and the virtual machine backend, and nothing else here.
 
 ## Examples
 
