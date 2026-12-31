@@ -281,6 +281,10 @@ SYS_OK = r"[test] sys_test ... [sys_test] PASS: /sys proc, klog, stat, cpu, mem,
 # indium's spread_test: six busy loops homed over every started CPU, each
 # killed where it ran (harland docs/SMP_USER.md §5).
 SPREAD_OK = r"[test] spread_test ... [spread_test] PASS: 6 loops on 4 CPUs\nPASS (exit=0)\n"
+# indium's spawn_storm_test: a spawner on every CPU at once, its children's
+# lives kept off the BSP (harland docs/SMP_USER.md §2).
+SPAWN_STORM_OK = (r"[test] spawn_storm_test ... [spawn_storm_test] PASS: 4 spawners, 400 children each"
+                  r" in 900 ms, 9 forwards\nPASS (exit=0)\n")
 # indium's pty_poll_test: the pty B poller slept on its AP through pty A's
 # output (harland syscall/runtime/poll.ritz).
 PTY_POLL_OK = (r"[test] pty_poll_test ... [pty_poll_test] PASS: 400 writes on pty A, the pty B poller"
@@ -331,11 +335,11 @@ TLB_NONE = "[tlb] no APs for the owner unmap\n"
 # A process on the BSP and one pinned to the last AP (cpu 3) made forwarded
 # and local syscalls at once, every count exact (SMP_USER.md
 # §6); at one CPU the pinned spawn fell back to the BSP.
-SMP_USER_OK = "[smp-user] concurrent syscalls OK: cpu0 100000 cpu3 100000, forwarded 100002\n"
+SMP_USER_OK = "[smp-user] concurrent syscalls OK: cpu0 100000 cpu3 100000, forwarded 100001\n"
 SMP_USER_NONE = "[smp-user] single CPU: pinned spawn ran on the BSP\n"
 # The same run read back through the forwarding counters: the AP process's
 # forwards on its row and /sys/cpu/3, none of the local calls (docs/SYS.md).
-SMP_COUNTERS_OK = ("[smp-user] forwarding counters OK: pid 175 forwards 100002, cpu3 forwards 100002,"
+SMP_COUNTERS_OK = ("[smp-user] forwarding counters OK: pid 175 forwards 100001, cpu3 forwards 100001,"
                    " SmpUser forwarded 100001, SmpUserLocal forwarded 0 of 200070\n")
 # A process parked on the last AP was woken from the BSP and resumed on its
 # AP, then the reverse (SMP_USER.md §4, §6).
@@ -390,7 +394,7 @@ RING_DUMP_END = r"\n=== END RING BUFFER ===\n"
 # dump repeating it.
 RING_OK = (KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_START
            + KERNEL_BANNER + ENTROPY_OK + BOOT_TEST_OK + RING_DUMP_END)
-PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + PTY_POLL_OK + STACK_OK + SUITE_PASSED + INIT_EXIT
+PASSED = RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + PREEMPT_OK + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + SPAWN_STORM_OK + PTY_POLL_OK + STACK_OK + SUITE_PASSED + INIT_EXIT
 
 
 @pytest.fixture
@@ -685,7 +689,7 @@ def test_busy_children_coarsely_paired_by_load_pass(tree):
     serial = (RING_OK + BLK_MODERN + PERSIST_OK + KEY_OK + TIMER_OK
               + BUSY_PAIRED_9
               + SCHED_OK
-              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + PTY_POLL_OK + STACK_OK
+              + SMP_OK + NET_NODEV + WRITE_EMPTY_OK + STAT_OK + FSYNC_OK + DIR_OK + SEEK_OK + TMP_OK + PERSIST_HOME_OK + SYS_OK + SPREAD_OK + SPAWN_STORM_OK + PTY_POLL_OK + STACK_OK
               + SUITE_PASSED + INIT_EXIT)
     r = _run(tree, serial)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -865,7 +869,7 @@ def test_a_process_pinned_to_the_last_ap_must_make_its_syscalls(tree, line, verd
 COUNTER_CASES = [
     ("", "no forwarding-counters verdict for a process on cpu 3 (got: none)"),
     (SMP_COUNTERS_OK.replace("cpu3", "cpu2"), "no forwarding-counters verdict for a process on cpu 3"),
-    (SMP_COUNTERS_OK.replace("pid 175 forwards 100002", "pid 175 forwards 100001"),
+    (SMP_COUNTERS_OK.replace("pid 175 forwards 100001", "pid 175 forwards 100000"),
      "no forwarding-counters verdict for a process on cpu 3"),
     (SMP_COUNTERS_OK.replace("SmpUserLocal forwarded 0", "SmpUserLocal forwarded 7"),
      "no forwarding-counters verdict for a process on cpu 3"),
@@ -875,7 +879,7 @@ COUNTER_CASES = [
 
 @pytest.mark.integration
 def test_the_forwarding_counters_must_count_the_ap_processs_forwards(tree):
-    """The forwarding counters (AGAST #6521): the AP process's 100002
+    """The forwarding counters (AGAST #6521): the AP process's 100001
     forwards read back from its own row and /sys/cpu/3, and none of the
     local calls counted as a forward. Each row of COUNTER_CASES fails."""
     for line, verdict in COUNTER_CASES:
@@ -1527,6 +1531,7 @@ def test_boot_test_lines_repeated_by_the_ring_dump_count_once(tree):
 WRONG_LINES = (
     # Its PASS line is missing: the boot names the test.
     ("spread_test", SPREAD_OK, "", "spread_test did not report PASS"),  # loops reached every started CPU
+    ("spawn_storm_test", SPAWN_STORM_OK, "", "spawn_storm_test did not report PASS"),  # spawns stayed off the BSP
     ("pty_poll_test", PTY_POLL_OK, "", "pty_poll_test did not report PASS"),  # pty B's poller slept on its home
     ("deep_stack_child", DEEP_STACK_OK, "",  # 6 MiB of stack, faulted in as used
      "deep_stack_child did not report PASS"),

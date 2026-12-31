@@ -161,10 +161,12 @@ def test_check_panics_and_runs_where_syscalls_leave_the_kernel():
     assert handler.index("dispatch_to_end(") < handler.index(
         "syscall_stack_check()"
     ), handler
-    exit_body = _body((RUNTIME / "process.ritz").read_text(), "sys_exit_impl")
-    assert exit_body.index("syscall_stack_check()") < exit_body.index(
-        "sched_exit()"
-    ), exit_body
+    # exit leaves without returning through it: a process's for the
+    # scheduler, init's for the poweroff.
+    process = (RUNTIME / "process.ritz").read_text()
+    for fn, leaves in (("exit_process", "sched_exit()"), ("sys_exit_impl", "acpi_poweroff()")):
+        body = _body(process, fn)
+        assert body.index("    syscall_stack_check()") < body.index("    " + leaves), body
 
 
 # ---------------------------------------------------------------------------

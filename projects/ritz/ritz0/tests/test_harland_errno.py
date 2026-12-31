@@ -22,6 +22,7 @@ import re
 
 import pytest
 
+from harland_proc_modules import proc_modules
 from test_harland_syscall_dispatch import COMPILERS, KERNEL_SRC, RITZ_ROOT, _compile, _run
 
 
@@ -190,10 +191,11 @@ pub fn cpu_kick(cpu: i32)
 
 # The modules a channel program links: the channel, what it allocates from
 # and wipes with, and the wait set its sends wake.
-CHANNEL_MODULES = ["syscall.errno", "ipc.channel", "ipc.message", "mm.heap", "mm.heap_use", "mm.heap_arena",
-                   "mm.heap_large", "mm.heap_layout", "mm.heap_pages", "mm.heap_return", "mm.heap_runs",
-                   "mm.slab", "mm.slab_heap", "mm.vrange", "mm.pmm", "sync.spin", "sync.count",
-                   "mm.vmm", "proc.job", "ritzlib.cpu", "ritzlib.memory", "proc.waitset", "proc.table", "proc.runclock", "arch.x86_64.tsc_calc", *SERIAL]
+CHANNEL_MODULES = list(dict.fromkeys([
+    "ipc.channel", "ipc.message", "mm.heap", "mm.heap_use", "mm.heap_arena",
+    "mm.heap_large", "mm.heap_layout", "mm.heap_pages", "mm.heap_return", "mm.heap_runs",
+    "mm.slab", "mm.slab_heap", "mm.vrange", "mm.pmm", "sync.count",
+    "mm.vmm", "ritzlib.cpu", "ritzlib.memory", *proc_modules("proc.waitset"), *SERIAL]))
 
 CHANNEL_PRELUDE = """\
     var closed: ChannelEndpoint
@@ -275,8 +277,7 @@ def test_unknown_syscall_is_errno_nosys(tmp_path):
     cases = [("syscall_dispatch(5, 0, 0, 0, 0)", "Errno.NoSys as i64"),
              ("syscall_dispatch(0xFFFFFFFFFFFFFFFF, 0, 0, 0, 0)", "-38")]
     header = "import ritzlib.option\nimport syscall.errno\nimport syscall.numbers\nimport syscall.dispatch\n"
-    modules = ["syscall.errno", "syscall.numbers", "syscall.dispatch", "proc.table", "proc.job", "proc.runclock",
-               "arch.x86_64.tsc_calc"]
+    modules = proc_modules("syscall.dispatch")
     _each_compiler(tmp_path, lambda compiler, work: _check(compiler, work, header, cases, modules))
 
 
@@ -373,8 +374,8 @@ def test_elf_status_owns_its_codes():
 
 def test_spawn_maps_elf_status_to_errno():
     """A failed load answers ENOMEM (out of pages) or ENOEXEC (not a loadable
-    x86-64 executable): every spawn goes through spawn_process (#3629), which
-    maps the load's status with elf_status_errno."""
+    x86-64 executable): every spawn of a program goes through spawn_process,
+    whose body, spawn_built, maps the load's status with elf_status_errno."""
     main = (KERNEL_SRC / "syscall" / "runtime" / "process.ritz").read_text()  # from main.ritz
     m = re.search(r"^fn elf_status_errno\(s: ElfStatus\) -> i64\n((?:[ \t]+.*\n)+)", main, re.M)
     assert m, "syscall/runtime/process.ritz has no elf_status_errno"
@@ -383,7 +384,7 @@ def test_spawn_maps_elf_status_to_errno():
     assert re.search(r"MapFailed => Errno\.NoMem as i64", body)
     assert re.search(r"_ => Errno\.NoExec as i64", body)
     assert main.count("return elf_status_errno(load_result.error)") == 1
-    spawn = re.search(r"^fn spawn_process\(.*?(?=^\S)", main, re.M | re.S)
+    spawn = re.search(r"^fn spawn_built\(.*?(?=^\S)", main, re.M | re.S)
     assert spawn and "return elf_status_errno(load_result.error)" in spawn.group(0)
 
 
