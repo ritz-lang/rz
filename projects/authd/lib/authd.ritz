@@ -91,10 +91,12 @@ pub trait Host
     # the account's bundle and view. Ok is the job; on an Err nothing of the
     # session is left running.
     fn start_session(self: @&Self, account: @Account, keys: @UserKeys) -> Result<JobId, Errno>
-    # Take up `job`, a session a predecessor started: true when it has not
-    # ended and is now this host's to watch and end. A host that cannot
-    # tell answers false: a session it cannot vouch for unlocks nothing.
-    fn adopt_session(self: @&Self, job: JobId) -> bool
+    # Take up `job`, a session a predecessor started: Ok when it has not
+    # ended and is now this host's to watch and end. Err(NoEnt) for a job
+    # not made directly under `users`, Err(Srch) for one that has ended, and
+    # any other Errno when it could not tell. Whatever the Err, the job is
+    # not answered for: a session it cannot vouch for unlocks nothing.
+    fn adopt_session(self: @&Self, job: JobId) -> Result<(), Errno>
     # Every job the kernel lists, live or ending, under `users` or not:
     # adopt_session is what tells a child of `users` from the rest.
     fn listed_jobs(self: @&Self) -> Result<Vec<JobId>, Errno>
@@ -105,6 +107,16 @@ pub struct Resumed
     dropped: i64                # sessions handed on and not answered for
     strays: i64                 # jobs under `users` with no session, watched until empty
     unlisted: Option<Errno>     # the jobs did not list: none was swept
+    unopened: Option<Errno>     # the first job under `users` that might be one and did not open
+
+# Whether a job adopt_session refused with `e` might still be a session
+# under `users`: not when it is no child of `users` (NoEnt) or has ended
+# (Srch).
+fn might_be_a_session(e: Errno) -> bool
+    match e
+        NoEnt => false
+        Srch => false
+        _ => true
 
 # A name and the password that is to open it. Both view the caller's text.
 pub struct Credentials
@@ -305,7 +317,8 @@ impl<H: Host> Authd<H>
 
     # Go on from `state`, its predecessor's run_state, in place of what this
     # service knew. Each session is adopted from the Host; one whose job has
-    # ended, or whose account is gone, is not answered for. Then the sweep.
+    # ended, or did not open, or whose account is gone, is not answered for.
+    # Then the sweep, which tries its job again and reports why.
     pub fn resume(self: @&Authd<H>, state: RunState) -> Resumed
         var sessions: i64 = 0
         var dropped: i64 = 0
@@ -313,7 +326,7 @@ impl<H: Host> Authd<H>
         for i in 0..state.sessions.len()
             let s: @RunSession = @state.sessions[i]
             let job = JobId { value: s.job }
-            if self.store.by_id(s.account).is_some() and self.host.adopt_session(job)
+            if self.store.by_id(s.account).is_some() and self.host.adopt_session(job).is_ok()
                 self.sessions.push(Session { job: job, account: s.account })
                 sessions += 1
             else
@@ -338,16 +351,14 @@ impl<H: Host> Authd<H>
     # Go on when no state was kept: a boot, or a predecessor that never kept
     # one. Nothing is known, as after a boot, and then the sweep. A job it
     # finds under `users` means a predecessor started sessions and its state
-    # is gone, and jobs that do not list leave that open: either way the
-    # throttle is wary, as resume_lost's is.
+    # is gone, and jobs that do not list, or one that did not open, leave
+    # that open: either way the throttle is wary, as resume_lost's is.
     pub fn resume_fresh(self: @&Authd<H>) -> Resumed
         self.sessions.clear()
         self.throttle = Throttle.new()
         self.applied = applied_ids_new()
         let resumed: Resumed = self.sweep(0, 0)
-        let doubt: bool = match resumed.unlisted
-            Some(_) => true
-            None => resumed.strays > 0
+        let doubt: bool = resumed.unlisted.is_some() or resumed.unopened.is_some() or resumed.strays > 0
         if doubt
             self.throttle = Throttle.wary(self.host.now_ms() + FAILURE_WINDOW_MS)
         resumed
@@ -355,7 +366,9 @@ impl<H: Host> Authd<H>
     # Watch each job the Host lists that no session names and the Host can
     # take up as a child of `users`.
     fn sweep(self: @&Authd<H>, sessions: i64, dropped: i64) -> Resumed
-        var resumed = Resumed { sessions: sessions, dropped: dropped, strays: 0, unlisted: None }
+        var resumed = Resumed {
+            sessions: sessions, dropped: dropped, strays: 0, unlisted: None, unopened: None,
+        }
         let listed: Vec<JobId> = match self.host.listed_jobs()
             Ok(jobs) => jobs
             Err(e) =>
@@ -363,8 +376,14 @@ impl<H: Host> Authd<H>
                 return resumed
         for i in 0..listed.len()
             let job: JobId = listed[i]
-            if not self.has_session(job) and self.host.adopt_session(job)
-                resumed.strays += 1
+            if self.has_session(job)
+                continue
+            match self.host.adopt_session(job)
+                Ok(_) =>
+                    resumed.strays += 1
+                Err(e) =>
+                    if resumed.unopened.is_none() and might_be_a_session(e)
+                        resumed.unopened = Some(e)
         resumed
 
     fn has_session(self: @Authd<H>, job: JobId) -> bool

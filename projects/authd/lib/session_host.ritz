@@ -149,20 +149,26 @@ struct Running
     child: Option<Child>        # None: adopted from a predecessor
     held: Vec<CapHandle>
 
+# What a session being spawned is given, kept by authd until it runs.
+struct Grants
+    seeds: Vec<CapHandle>       # authd's copies of what the session alone holds: closed once it runs
+    held: Vec<CapHandle>        # what the seat is given: revoked when the job ends
+
 impl Running
     # Whether the session is over (session_over).
     fn has_ended(self: @&Running) -> bool
         let origin: Origin = match @&self.child
             Some(child) =>
                 match child.try_wait()
-                    Ok(status) => Origin.Started(status.is_some())
-                    Err(_) => Origin.Started(true)
+                    Ok(status) => if status.is_some() then Origin.Exited else Origin.Spawned
+                    Err(_) => Origin.Exited
             None => Origin.Adopted
         session_over(origin, look_at(@self.job))
 
 # Where a watched job came from.
 pub enum Origin
-    Started(bool)               # this host spawned its session: true once that process exited
+    Spawned                     # this host spawned its session; that process still runs
+    Exited                      # this host spawned its session; that process has exited
     Adopted                     # reopened: a predecessor's session, or a job nobody recorded
 
 # What a look at a watched job found.
@@ -176,17 +182,18 @@ pub enum JobLook
 # An adopted job is over once it holds no process or has ended: one still
 # running, or one that cannot be read, is kept.
 pub fn session_over(origin: Origin, look: JobLook) -> bool
-    let gone: bool = match look
-        Procs(_) => false
+    match look
         Gone => true
-        Unread(_) => false
-    match origin
-        Started(exited) => exited or gone
-        Adopted =>
-            match look
-                Procs(n) => n == 0
-                Gone => true
-                Unread(_) => false
+        Procs(n) =>
+            match origin
+                Exited => true
+                Spawned => false
+                Adopted => n == 0
+        Unread(_) =>
+            match origin
+                Exited => true
+                Spawned => false
+                Adopted => false
 
 # The service's machine: the clock, entropy and the `users` job, the
 # capabilities sessions are made from, the seat, and the running sessions.
@@ -279,11 +286,9 @@ impl SessionHost
         self.sessions.remove_at(i)
 
     # Spawn the session of `account` into `job`, with `keys`' home key held
-    # for the job. authd's copies of what the session alone holds go in
-    # `seeds`, for the caller to close once it runs; what the seat is given
-    # goes in `held`.
+    # for the job, recording in `grants` what it was given.
     fn spawn_session(self: @&SessionHost, job: @Job, account: @Account, keys: @UserKeys,
-                     seeds: @&Vec<CapHandle>, held: @&Vec<CapHandle>) -> Result<Child, Errno>
+                     grants: @&Grants) -> Result<Child, Errno>
         let name: StrView = account.name.as_view()
         let home: StrView = account.home.as_view()
         mkdir_all(home)?
@@ -294,14 +299,14 @@ impl SessionHost
                     BadName(_) => return Err(Errno.Inval)
                     Narrow(errno) => return Err(errno)
         for i in 0..view.len()
-            seeds.push(view[i])
+            grants.seeds.push(view[i])
         job.hold_home_key(@view[HOME_MOUNT], keys.home().bytes())?
         let own: Job = job.narrow(SESSION_RIGHTS)?
-        seeds.push(own.handle())
+        grants.seeds.push(own.handle())
         let channel: CapHandle = own_copy(@self.channel)?
-        seeds.push(channel)
+        grants.seeds.push(channel)
         let resolver: CapHandle = own_copy(@self.resolver)?
-        seeds.push(resolver)
+        grants.seeds.push(resolver)
         let scratch: String = scratch_path(home, job.id()?)
         let login_env: Vec<String> = login_environment(name, home, scratch.as_view())
         var env: Vec<StrView> = vec_new<StrView>()
@@ -318,21 +323,21 @@ impl SessionHost
         let line: Option<ChannelPair> = self.new_session_line()?
         match line
             Some(pair) =>
-                held.push(pair.endpoint_a)
-                held.push(pair.endpoint_b)
+                grants.held.push(pair.endpoint_a)
+                grants.held.push(pair.endpoint_b)
                 cmd.seed_cap(@pair.endpoint_a)?
             None => pass
         for i in 0..view.len()
             cmd.seed_cap(@view[i])?
         let seat: SessionSeat = self.seat_kind()
-        seed_narrowed(@&cmd, self.devices.gpu, seat.gpu_rights(), seeds)?
-        seed_narrowed(@&cmd, self.devices.audio, seat.audio_rights(), seeds)?
-        seed_narrowed(@&cmd, self.devices.wifi, seat.wifi_rights(), seeds)?
-        seed_session_caps(@&cmd, account.bundle, seeds)?
+        seed_narrowed(@&cmd, self.devices.gpu, seat.gpu_rights(), @&grants.seeds)?
+        seed_narrowed(@&cmd, self.devices.audio, seat.audio_rights(), @&grants.seeds)?
+        seed_narrowed(@&cmd, self.devices.wifi, seat.wifi_rights(), @&grants.seeds)?
+        seed_session_caps(@&cmd, account.bundle, @&grants.seeds)?
         let child: Child = cmd.spawn()?
         match line
             Some(pair) =>
-                match self.announce(job, child.pid() as u32, @pair.endpoint_b, account, held)
+                match self.announce(job, child.pid() as u32, @pair.endpoint_b, account, @&grants.held)
                     Ok(_) => pass
                     Err(e) =>
                         let _ = child.kill()
@@ -423,12 +428,26 @@ fn listed_job_ids() -> Result<Vec<JobId>, Errno>
     Ok(jobs)
 
 # Close each of authd's copies in `handles`, leaving the copies seeded from
-# them with their holders.
-fn close_all(handles: @Vec<CapHandle>)
+# them with their holders. Every one is closed; the first failure, if any.
+fn close_all(handles: @Vec<CapHandle>) -> Result<(), Errno>
+    var first: Result<(), Errno> = Ok(())
     for i in 0..handles.len()
         match handles[i].close()
             Ok(_) => pass
-            Err(e) => eprint("authd: closing a session's capability: {e.message()}\n")
+            Err(e) =>
+                if first.is_ok()
+                    first = Err(e)
+    first
+
+# End `job`, a session that did not start, and take back all it was given:
+# a seed authd could not close would tie the session to authd's own
+# handle, and lose it at authd's exit. `why`, for the caller to return.
+fn end_unstarted(job: @Job, grants: @Grants, why: Errno) -> Errno
+    let _ = job.end()
+    revoke_all(@grants.seeds)
+    revoke_all(@grants.held)
+    let _ = job.handle().revoke()
+    why
 
 impl Host for SessionHost
     fn now_ms(self: @&SessionHost) -> i64
@@ -447,33 +466,28 @@ impl Host for SessionHost
                      keys: @UserKeys) -> Result<JobId, Errno>
         let job: Job = self.users.create_child()?
         let id = JobId { value: job.id()? }
-        var seeds: Vec<CapHandle> = vec_new<CapHandle>()
-        var held: Vec<CapHandle> = vec_new<CapHandle>()
-        match self.spawn_session(@job, account, keys, @&seeds, @&held)
-            Ok(child) =>
-                close_all(@seeds)
-                self.sessions.push(Running { id: id, job: job, child: Some(child), held: held })
-                Ok(id)
-            Err(e) =>
-                let _ = job.end()
-                revoke_all(@seeds)
-                revoke_all(@held)
-                let _ = job.handle().revoke()
-                Err(e)
+        var grants = Grants { seeds: vec_new<CapHandle>(), held: vec_new<CapHandle>() }
+        let spawned: Result<Child, Errno> = self.spawn_session(@job, account, keys, @&grants)
+        let child: Child = match spawned
+            Ok(c) => c
+            Err(e) => return Err(end_unstarted(@job, @grants, e))
+        match close_all(@grants.seeds)
+            Ok(_) => pass
+            Err(e) => return Err(end_unstarted(@job, @grants, e))
+        self.sessions.push(Running { id: id, job: job, child: Some(child), held: grants.held })
+        Ok(id)
 
-    # Reopen `job` under `users` and watch it as this host's own: true for
-    # one already watched. False for a job that has ended, a group, or one
-    # not made directly under `users`: JobOpen refuses each.
-    fn adopt_session(self: @&SessionHost, job: JobId) -> bool
+    # Reopen `job` under `users` and watch it as this host's own; Ok for one
+    # already watched. JobOpen's refusal otherwise: NoEnt for a group or a
+    # job not made directly under `users`, Srch for one that has ended.
+    fn adopt_session(self: @&SessionHost, job: JobId) -> Result<(), Errno>
         for i in 0..self.sessions.len()
             if self.sessions[i].id.eq(job)
-                return true
-        match self.users.open_child(job.value)
-            Ok(handle) =>
-                let none: Vec<CapHandle> = vec_new<CapHandle>()
-                self.sessions.push(Running { id: job, job: handle, child: None, held: none })
-                true
-            Err(_) => false
+                return Ok(())
+        let handle: Job = self.users.open_child(job.value)?
+        let none: Vec<CapHandle> = vec_new<CapHandle>()
+        self.sessions.push(Running { id: job, job: handle, child: None, held: none })
+        Ok(())
 
     fn listed_jobs(self: @&SessionHost) -> Result<Vec<JobId>, Errno>
         listed_job_ids()
