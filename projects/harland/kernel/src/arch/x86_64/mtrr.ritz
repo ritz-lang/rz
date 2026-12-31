@@ -1,0 +1,111 @@
+# Harland - the memory type range registers: every CPU holds the BSP's
+#
+# The firmware programs the MTRRs, and the kernel never chooses a value of
+# its own. Every CPU must hold the same ones (SDM Vol. 3A 11.11.8). INIT
+# leaves them alone on a real CPU (table 10-1), but QEMU's TCG clears them,
+# so an AP compares its own with the BSP's and loads those if they differ.
+#
+# Host-testable procedure only; mtrr_boot.ritz runs it on the hardware.
+
+import ritzlib.hash { fnv1a_init, fnv1a_u64 }
+
+# MSRs (SDM Vol. 4, table 2-2).
+pub const IA32_MTRRCAP: u32 = 0xFE
+const IA32_MTRR_PHYSBASE0: u32 = 0x200      # PHYSBASEn at 0x200 + 2n, PHYSMASKn next
+const IA32_MTRR_FIX64K_00000: u32 = 0x250
+const IA32_MTRR_FIX16K_80000: u32 = 0x258
+const IA32_MTRR_FIX16K_A0000: u32 = 0x259
+const IA32_MTRR_FIX4K_C0000: u32 = 0x268    # eight, through FIX4K_F8000 at 0x26F
+pub const IA32_MTRR_DEF_TYPE: u32 = 0x2FF
+
+const FIXED_MSRS: [11]u32 = [
+    IA32_MTRR_FIX64K_00000, IA32_MTRR_FIX16K_80000, IA32_MTRR_FIX16K_A0000,
+    IA32_MTRR_FIX4K_C0000, IA32_MTRR_FIX4K_C0000 + 1, IA32_MTRR_FIX4K_C0000 + 2,
+    IA32_MTRR_FIX4K_C0000 + 3, IA32_MTRR_FIX4K_C0000 + 4, IA32_MTRR_FIX4K_C0000 + 5,
+    IA32_MTRR_FIX4K_C0000 + 6, IA32_MTRR_FIX4K_C0000 + 7,
+]
+
+const MTRRCAP_VCNT_MASK: u64 = 0xFF         # variable ranges
+const MTRRCAP_FIX: u64 = 0x100              # fixed ranges exist
+pub const MTRR_DEF_E: u64 = 0x800           # DEF_TYPE.E: the MTRRs apply
+
+# The variable-range MSRs, base and mask, that fit below FIX64K_00000.
+const VARIABLE_MSRS_MAX: i64 = 80
+
+# What the update procedure needs of a CPU.
+pub trait MtrrCpu
+    fn rd(self: @Self, msr: u32) -> u64
+    fn wr(self: @&Self, msr: u32, value: u64)
+    fn enter_no_fill(self: @&Self)     # CR0.CD set, NW clear: no line is filled
+    fn leave_no_fill(self: @&Self)     # normal caching
+    # Write back and empty the caches, and empty the TLB.
+    fn flush(self: @&Self)
+
+# One CPU's MTRRs. It is too big for an AP's 4 KiB stack: only the BSP makes
+# one, and an AP reads it through a reference.
+pub struct MtrrState
+    cap: u64
+    def_type: u64
+    ranges: [91]u64             # range_msr order; 0 past range_count
+
+fn fixed_count(cap: u64) -> i64
+    if (cap & MTRRCAP_FIX) != 0 then FIXED_MSRS.len else 0
+
+# How many range MSRs a CPU with this MTRRCAP has.
+fn range_count(cap: u64) -> i64
+    let declared: i64 = (cap & MTRRCAP_VCNT_MASK) as i64 * 2
+    fixed_count(cap) + (if declared < VARIABLE_MSRS_MAX then declared else VARIABLE_MSRS_MAX)
+
+# Range MSR `i` of range_count(cap): the fixed ones, then the variable ones.
+fn range_msr(cap: u64, i: i64) -> u32
+    let fixed: i64 = fixed_count(cap)
+    if i < fixed then FIXED_MSRS[i] else IA32_MTRR_PHYSBASE0 + (i - fixed) as u32
+
+# The MTRRs `cpu` holds.
+pub fn mtrr_read<C: MtrrCpu>(cpu: @C) -> MtrrState
+    let cap: u64 = cpu.rd(IA32_MTRRCAP)
+    var state = MtrrState { cap: cap, def_type: cpu.rd(IA32_MTRR_DEF_TYPE), ranges: [0; 91] }
+    for i in 0..range_count(cap)
+        state.ranges[i] = cpu.rd(range_msr(cap, i))
+    state
+
+# FNV-1a over every range MSR `cpu` has.
+pub fn mtrr_ranges_hash<C: MtrrCpu>(cpu: @C) -> u64
+    let cap: u64 = cpu.rd(IA32_MTRRCAP)
+    var acc: u64 = fnv1a_init()
+    for i in 0..range_count(cap)
+        acc = fnv1a_u64(acc, cpu.rd(range_msr(cap, i)))
+    acc
+
+# True when `cpu`, of the BSP's MTRRCAP, holds the BSP's values.
+fn holds<C: MtrrCpu>(cpu: @C, bsp: @MtrrState) -> bool
+    if cpu.rd(IA32_MTRR_DEF_TYPE) != bsp.def_type
+        return false
+    for i in 0..range_count(bsp.cap)
+        if cpu.rd(range_msr(bsp.cap, i)) != bsp.ranges[i]
+            return false
+    true
+
+# What mtrr_load did.
+pub enum MtrrLoad
+    Same                        # the CPU already held them: nothing written
+    Loaded
+    Unlike                      # another MTRRCAP than the BSP's: nothing written
+
+# Give `cpu` the BSP's MTRRs, by the SDM's update procedure. The caller has
+# interrupts off. The SDM stops every CPU for a change made to them all;
+# here the others already hold these values, and only `cpu` changes.
+pub fn mtrr_load<C: MtrrCpu>(cpu: @&C, bsp: @MtrrState) -> MtrrLoad
+    if cpu.rd(IA32_MTRRCAP) != bsp.cap
+        return MtrrLoad.Unlike
+    if holds(cpu, bsp)
+        return MtrrLoad.Same
+    cpu.enter_no_fill()
+    cpu.flush()
+    cpu.wr(IA32_MTRR_DEF_TYPE, cpu.rd(IA32_MTRR_DEF_TYPE) & ~MTRR_DEF_E)
+    for i in 0..range_count(bsp.cap)
+        cpu.wr(range_msr(bsp.cap, i), bsp.ranges[i])
+    cpu.wr(IA32_MTRR_DEF_TYPE, bsp.def_type)
+    cpu.flush()
+    cpu.leave_no_fill()
+    MtrrLoad.Loaded

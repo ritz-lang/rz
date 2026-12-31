@@ -1,0 +1,166 @@
+# Harland - an AP loads the BSP's memory type range registers
+#
+# The SDM's update procedure (Vol. 3A 11.11.8) on a fake CPU that remembers
+# its MSRs and notes any range written while the caches could still fill or
+# the MTRRs were still enabled.
+
+import arch.x86_64.mtrr {
+    MtrrCpu, MtrrLoad, mtrr_load, mtrr_ranges_hash, mtrr_read,
+    IA32_MTRRCAP, IA32_MTRR_DEF_TYPE, MTRR_DEF_E,
+}
+
+const FAKE_MSRS: i64 = 768                 # through IA32_MTRR_DEF_TYPE, 0x2FF
+const PHYSBASE0: i64 = 0x200
+const PHYSMASK0: i64 = 0x201
+const PHYSMASK7: i64 = 0x20F
+const PHYSBASE8: i64 = 0x210               # past the eight ranges the cap declares
+const PHYSMASK39: i64 = 0x24F              # the last MSR below the fixed ranges
+const FIX64K_00000: i64 = 0x250
+const FIX16K_80000: i64 = 0x258
+const FIX16K_A0000: i64 = 0x259
+const FIX4K_C0000: i64 = 0x268
+const FIX4K_F8000: i64 = 0x26F
+
+const CAP_8_FIXED: u64 = 0x508             # WC, fixed ranges, eight variable ranges
+const CAP_8: u64 = 0x408                   # the same without fixed ranges
+const DEF_WB_ENABLED: u64 = 0xC06          # E, FE, write-back
+const ALL_WB: u64 = 0x0606_0606_0606_0606
+
+struct FakeCpu
+    msrs: [768]u64
+    no_fill: bool
+    writes: i64
+    unsafe_writes: i64                     # a range written with caches or MTRRs on
+    flushes: i64
+    flushes_since_enable: i64              # flushes after the last DEF_TYPE write
+
+impl MtrrCpu for FakeCpu
+    fn rd(self: @FakeCpu, msr: u32) -> u64
+        self.msrs[msr as i64]
+
+    fn wr(self: @&FakeCpu, msr: u32, value: u64)
+        self.writes += 1
+        if msr == IA32_MTRR_DEF_TYPE
+            self.flushes_since_enable = 0
+            if not self.no_fill
+                self.unsafe_writes += 1
+        else if not self.no_fill or (self.msrs[IA32_MTRR_DEF_TYPE as i64] & MTRR_DEF_E) != 0
+            self.unsafe_writes += 1
+        self.msrs[msr as i64] = value
+
+    fn enter_no_fill(self: @&FakeCpu)
+        self.no_fill = true
+
+    fn leave_no_fill(self: @&FakeCpu)
+        self.no_fill = false
+
+    fn flush(self: @&FakeCpu)
+        self.flushes += 1
+        self.flushes_since_enable += 1
+
+# A CPU as INIT under QEMU's TCG leaves it: every MTRR 0.
+fn cleared_cpu(cap: u64) -> FakeCpu
+    var cpu = FakeCpu {
+        msrs: [0; 768], no_fill: false, writes: 0, unsafe_writes: 0,
+        flushes: 0, flushes_since_enable: 0,
+    }
+    cpu.msrs[IA32_MTRRCAP as i64] = cap
+    cpu
+
+# A CPU as the firmware leaves the BSP: a hole below 4 GiB uncached.
+fn firmware_cpu(cap: u64) -> FakeCpu
+    var cpu = cleared_cpu(cap)
+    cpu.msrs[IA32_MTRR_DEF_TYPE as i64] = DEF_WB_ENABLED
+    cpu.msrs[PHYSBASE0] = 0x8000_0000
+    cpu.msrs[PHYSMASK0] = 0xFF_8000_0800
+    cpu.msrs[PHYSMASK7] = 0xFF_FFFF_F800
+    cpu.msrs[FIX64K_00000] = ALL_WB
+    cpu.msrs[FIX16K_80000] = ALL_WB
+    cpu.msrs[FIX16K_A0000] = 0x0101_0101_0101_0101
+    cpu.msrs[FIX4K_C0000] = 0x0505_0505_0505_0505
+    cpu.msrs[FIX4K_F8000] = ALL_WB
+    cpu
+
+fn is_loaded(got: MtrrLoad) -> bool
+    match got
+        MtrrLoad.Loaded => true
+        _ => false
+
+fn is_same(got: MtrrLoad) -> bool
+    match got
+        MtrrLoad.Same => true
+        _ => false
+
+fn is_unlike(got: MtrrLoad) -> bool
+    match got
+        MtrrLoad.Unlike => true
+        _ => false
+
+[[test]]
+fn test_a_cleared_ap_ends_with_every_mtrr_of_the_bsp() -> i32
+    let bsp: FakeCpu = firmware_cpu(CAP_8_FIXED)
+    var ap: FakeCpu = cleared_cpu(CAP_8_FIXED)
+    assert is_loaded(mtrr_load(@&ap, @mtrr_read(@bsp))), "loaded"
+    for msr in 0..FAKE_MSRS
+        assert ap.msrs[msr] == bsp.msrs[msr], "each MSR as the BSP's"
+    0
+
+[[test]]
+fn test_ranges_change_only_with_caches_and_mtrrs_off() -> i32
+    let bsp: FakeCpu = firmware_cpu(CAP_8_FIXED)
+    var ap: FakeCpu = firmware_cpu(CAP_8_FIXED)
+    ap.msrs[PHYSBASE0] = 0xC000_0000
+    assert is_loaded(mtrr_load(@&ap, @mtrr_read(@bsp))), "loaded"
+    assert ap.unsafe_writes == 0, "no write while caches fill or MTRRs apply"
+    assert ap.flushes == 2, "caches and TLB flushed before and after"
+    assert ap.flushes_since_enable == 1, "the second flush follows the enable"
+    assert not ap.no_fill, "caching back on"
+    0
+
+[[test]]
+fn test_an_ap_that_already_matches_is_not_written() -> i32
+    let bsp: FakeCpu = firmware_cpu(CAP_8_FIXED)
+    var ap: FakeCpu = firmware_cpu(CAP_8_FIXED)
+    assert is_same(mtrr_load(@&ap, @mtrr_read(@bsp))), "nothing to load"
+    assert ap.writes == 0, "no MSR written"
+    assert ap.flushes == 0, "no flush"
+    0
+
+[[test]]
+fn test_one_differing_register_of_each_kind_is_a_difference() -> i32
+    let bsp: FakeCpu = firmware_cpu(CAP_8_FIXED)
+    let kinds: [4]i64 = [IA32_MTRR_DEF_TYPE as i64, FIX4K_F8000, PHYSBASE0, PHYSMASK7]
+    for msr in kinds
+        var ap: FakeCpu = firmware_cpu(CAP_8_FIXED)
+        ap.msrs[msr] = 0
+        assert is_loaded(mtrr_load(@&ap, @mtrr_read(@bsp))), "a difference loads"
+        assert ap.msrs[msr] == bsp.msrs[msr], "and is repaired"
+    0
+
+[[test]]
+fn test_registers_the_cap_does_not_declare_are_left_alone() -> i32
+    let bsp: FakeCpu = firmware_cpu(CAP_8)
+    var ap: FakeCpu = cleared_cpu(CAP_8)
+    ap.msrs[PHYSBASE8] = 0x77
+    assert is_loaded(mtrr_load(@&ap, @mtrr_read(@bsp))), "loaded"
+    assert ap.msrs[FIX64K_00000] == 0, "no fixed ranges to write"
+    assert ap.msrs[PHYSBASE8] == 0x77, "a ninth range is not touched"
+    0
+
+[[test]]
+fn test_an_ap_with_other_mtrrs_than_the_bsps_is_refused_untouched() -> i32
+    let bsp: FakeCpu = firmware_cpu(CAP_8_FIXED)
+    var ap: FakeCpu = cleared_cpu(CAP_8)
+    assert is_unlike(mtrr_load(@&ap, @mtrr_read(@bsp))), "another MTRRCAP"
+    assert ap.writes == 0, "a write could be a #GP"
+    0
+
+[[test]]
+fn test_a_cap_past_the_msr_window_reads_only_the_window() -> i32
+    var cpu: FakeCpu = cleared_cpu(0xFF)
+    let empty: u64 = mtrr_ranges_hash(@cpu)
+    cpu.msrs[FIX64K_00000] = 1
+    assert mtrr_ranges_hash(@cpu) == empty, "0x250 is no variable range"
+    cpu.msrs[PHYSMASK39] = 1
+    assert mtrr_ranges_hash(@cpu) != empty, "the last MSR below it is one"
+    0
