@@ -80,8 +80,10 @@
 
 import ritzlib.io { stdout_line_buffered }
 import ritzlib.cap {
-    CapHandle, seed_of_object, seed_of_type, CAP_RIGHT_GRANT, CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE,
-    CAP_TYPE_RESOLVER, CAP_TYPE_DEVICE, CAP_TYPE_QUEUE, CAP_TYPE_VF, CAP_TYPE_WIFI,
+    CapHandle, seed_of_object, seed_of_type, seed_of_type_except, CAP_RIGHT_GRANT,
+    CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE,
+    CAP_TYPE_RESOLVER, CAP_TYPE_DEVICE, CAP_TYPE_QUEUE, CAP_TYPE_VF, CAP_TYPE_WIFI, CAP_TYPE_GPU,
+    CAP_TYPE_AUDIO,
     CAP_TYPE_SERVICE, CAP_TYPE_DATASET, CAP_TYPE_PAGER, NET_SERVICE_OBJECT, SERVICE_ANY_NAME,
 }
 import ritzlib.command { Child, Command, command }
@@ -111,8 +113,8 @@ import ritzlib.svc_control {
 import ritzlib.time { duration_ms, sleep_ms }
 import svc_admin { admin_service }
 import svc_manifest {
-    ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, Managed, Manifest, NameGrant, SwapMode,
-    parse_manifest, services_dir,
+    ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, LoginService, Managed, Manifest, NameGrant,
+    SwapMode, parse_manifest, services_dir,
 }
 import svc_health { Beat, Health, health_new, health_ready }
 import svc_order { Gate, Graph, graph_new }
@@ -132,7 +134,9 @@ import svcd_binary {
     BinaryCopy, BinaryError, drop_copy, make_binary_dir, rehearsal_copy, verified_copy,
 }
 import lib.grants { GRANTS, Grant }
-import lib.session_grants { SessionCap, session_cap, source_rights }
+import lib.session_grants {
+    SESSION_DEVICES, SessionCap, SessionDevice, USERS_RIGHTS, session_cap, source_rights,
+}
 import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_us }
 import svcd_admin { AdminRequest, Callers, answer, callers_new }
 import svcd_wake { earliest, park_ms }
@@ -155,6 +159,7 @@ const READY_POLL_MS: i64 = 20
 # handle of each kind a manifest may grant.
 struct Holdings
     system: Job
+    users: Option<CapHandle>    # the job login sessions run under: lent by init, held by init
     namespace: Option<CapHandle>
     channel: Option<CapHandle>
     resolver: Option<CapHandle>
@@ -162,6 +167,8 @@ struct Holdings
     queue: Option<CapHandle>
     vf: Option<CapHandle>
     wifi: Option<CapHandle>
+    gpu: Option<CapHandle>      # lent only to the svcd a login service runs under
+    audio: Option<CapHandle>    # likewise
     network: Option<CapHandle>
     dataset: Option<CapHandle>
     pager: Option<CapHandle>
@@ -182,6 +189,13 @@ impl Holdings
             Dataset => self.dataset
             Pager => self.pager
             Job => Some(self.system.handle())
+
+    # svcd's handle of `device`, to narrow a login service's copy from.
+    fn of_device(self: @Holdings, device: SessionDevice) -> Option<CapHandle>
+        match device
+            Gpu => self.gpu
+            Audio => self.audio
+            Wifi => self.wifi
 
 # Why svcd did not restart a service it was asked to.
 enum RestartError
@@ -207,12 +221,16 @@ impl RestartError
 enum SeedKind
     Service(CapKind)            # a [[cap]] of the manifest, or the service's job
     Logins(Grant)               # what an account may be granted (`logins = true`)
+    Device(SessionDevice)       # what every session may have (`logins = true`)
+    Users                       # the job sessions are made under (`logins = true`)
 
 impl SeedKind
     fn word(self: SeedKind) -> StrView
         match self
             Service(kind) => kind.word()
             Logins(grant) => grant.word()
+            Device(device) => device.word()
+            Users => "users"
 
 # Why a service did not start.
 enum StartError
@@ -690,9 +708,13 @@ impl Seed
                     Namespace | Channel | Resolver | Queue | Vf | Wifi => self.source.narrow(rights)
                     Dataset | Pager | Job | Network => self.source.narrow(rights)
             Logins(_) => self.source.narrow(rights)
+            Device(_) => self.source.narrow(rights)
+            Users => self.source.narrow(rights)
 
 # The manifest's caps, each matched to the handle svcd gives it from, then
-# the source of every account grant for a service that starts logins:
+# for a service that starts logins what its LoginService is lent: the
+# source of every account grant, and for authd every session device and
+# `users`:
 # NotHeld for a kind svcd holds none of, before anything is made.
 fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, StartError>
     var seeds: Vec<Seed> = vec_new<Seed>()
@@ -702,15 +724,29 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
         match holdings.of(grant.kind)
             Some(source) => seeds.push(Seed { kind: kind, source: source, rights: grant.rights })
             None => return Err(StartError.NotHeld(kind))
-    if manifest.logins
-        for grant in GRANTS
-            let kind: SeedKind = SeedKind.Logins(grant)
-            let cap: SessionCap = session_cap(grant)
-            match cap.source()
+    let service: LoginService = match manifest.logins
+        Some(s) => s
+        None => return Ok(seeds)
+    for grant in GRANTS
+        let kind: SeedKind = SeedKind.Logins(grant)
+        let cap: SessionCap = session_cap(grant)
+        match cap.source()
+            Some(source) =>
+                let rights: u32 = source_rights(grant)
+                seeds.push(Seed { kind: kind, source: source, rights: rights })
+            None => return Err(StartError.NotHeld(kind))
+    if service.lends_session_devices()
+        for device in SESSION_DEVICES
+            let kind: SeedKind = SeedKind.Device(device)
+            match holdings.of_device(device)
                 Some(source) =>
-                    let rights: u32 = source_rights(grant)
-                    seeds.push(Seed { kind: kind, source: source, rights: rights })
+                    seeds.push(Seed { kind: kind, source: source, rights: device.source_rights() })
                 None => return Err(StartError.NotHeld(kind))
+    if service.lends_users()
+        match holdings.users
+            Some(source) =>
+                seeds.push(Seed { kind: SeedKind.Users, source: source, rights: USERS_RIGHTS })
+            None => return Err(StartError.NotHeld(SeedKind.Users))
     Ok(seeds)
 
 # Start `program`, `manifest`'s or svcd's copy of a verified binary, in a
@@ -1952,8 +1988,12 @@ pub fn main(args: Span<StrView>) -> i32
         None =>
             print("[svcd] no system job to start services in\n")
             return EXIT_NO_SYSTEM_JOB
+    let users: Option<CapHandle> = match system.object_id()
+        Some(id) => seed_of_type_except(CAP_TYPE_JOB, id)
+        None => None
     let holdings: Holdings = Holdings {
         system: Job.from_handle(system),
+        users: users,
         namespace: seed_of_type(CAP_TYPE_NAMESPACE),
         channel: seed_of_type(CAP_TYPE_CHANNEL),
         resolver: seed_of_type(CAP_TYPE_RESOLVER),
@@ -1961,6 +2001,8 @@ pub fn main(args: Span<StrView>) -> i32
         queue: seed_of_type(CAP_TYPE_QUEUE),
         vf: seed_of_type(CAP_TYPE_VF),
         wifi: seed_of_type(CAP_TYPE_WIFI),
+        gpu: seed_of_type(CAP_TYPE_GPU),
+        audio: seed_of_type(CAP_TYPE_AUDIO),
         network: seed_of_object(CAP_TYPE_SERVICE, NET_SERVICE_OBJECT),
         dataset: seed_of_type(CAP_TYPE_DATASET),
         pager: seed_of_type(CAP_TYPE_PAGER),

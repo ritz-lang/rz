@@ -1,0 +1,101 @@
+# seat_end_check: init's suite runs it to check that the seat lets go of
+# an ended session (SessionGrants.end, broker/grants.ritz).
+#
+# init seeds its root JOB handle (index 0). The check makes the session's
+# job and its grant line, hands the seat's halves to a real SessionGrants
+# as authd would, and ends it. After the end the seat holds neither GRANT
+# on the job nor its end of the line, and a send from the session's end
+# fails. Before the end, the same probes see both held and the send go
+# through, so a pass is not a probe that sees nothing.
+#
+# It prints nothing on a pass and exits 0; otherwise it exits with the
+# number of the first step that failed.
+
+import ritzlib.cap { CAP_RIGHT_RECV, CAP_RIGHT_SEND, CapHandle, ChannelPair, channel_create }
+import ritzlib.cap { seeded_handle }
+import ritzlib.errno { Errno }
+import ritzlib.ipc { Message, send }
+import ritzlib.job { JOB_RIGHT_GRANT, Job }
+import ritzlib.os.pid { process_id }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.strview { StrView }
+
+import lib.seat { NewSession }
+import broker.elevation { SeatHandles }
+import broker.grants { SessionGrants }
+import broker.io { ProcessIo }
+import broker.route { DisplayPeer }
+
+const ROOT_JOB_SEED: u32 = 0
+const PROBE_MSG: u32 = 0x5345      # 'S' 'E'
+const NO_UID: u32 = 0
+
+const STEP_SESSION_JOB: i32 = 1
+const STEP_SEAT_JOB: i32 = 2
+const STEP_LINE: i32 = 3
+const STEP_START: i32 = 4
+const STEP_HELD_BEFORE: i32 = 5
+const STEP_SENDS_BEFORE: i32 = 6
+const STEP_JOB_GONE: i32 = 7
+const STEP_LINE_GONE: i32 = 8
+const STEP_SEND_FAILS: i32 = 9
+const STEP_SEAT_LINE: i32 = 10
+
+pub fn main(args: Span<StrView>) -> i32
+    let root: Job = Job.from_handle(seeded_handle(ROOT_JOB_SEED))
+    let session_job: Job = match root.create_child()
+        Ok(j) => j
+        Err(_) => return STEP_SESSION_JOB
+    let verdict: i32 = check_end(@session_job)
+    let _ = session_job.end()
+    verdict
+
+# The steps, on the session's job `session_job`: 0 when each held.
+fn check_end(session_job: @Job) -> i32
+    let seat_job: CapHandle = match session_job.narrow(JOB_RIGHT_GRANT)
+        Ok(j) => j.handle()
+        Err(_) => return STEP_SEAT_JOB
+    let pair: ChannelPair = match channel_create()
+        Ok(p) => p
+        Err(_) => return STEP_LINE
+    let seat_line: CapHandle = match seat_end(@pair)
+        Ok(l) => l
+        Err(_) => return STEP_SEAT_LINE
+    let me: u32 = process_id() as u32
+    let display = DisplayPeer { broker: seat_line, pid: me }
+    let session = NewSession {
+        job: 0, session: me, job_handle: seat_job.packed(), line: seat_line.packed(),
+        uid: NO_UID, home: "/home/nobody", phrase: None,
+    }
+    let handles = SeatHandles { display: display, seat_line: seat_line, power: seat_line }
+    var grants: SessionGrants = match SessionGrants.start(@session, handles, ProcessIo.new())
+        Ok(g) => g
+        Err(_) => return STEP_START
+    if not held(@seat_job) or not held(@seat_line)
+        return STEP_HELD_BEFORE
+    if send_probe(@pair.endpoint_b).is_err()
+        return STEP_SENDS_BEFORE
+    grants.end(@display, 0)
+    if held(@seat_job)
+        return STEP_JOB_GONE
+    if held(@seat_line)
+        return STEP_LINE_GONE
+    if send_probe(@pair.endpoint_b).is_ok()
+        return STEP_SEND_FAILS
+    0
+
+# The seat's end of `pair`'s line as authd hands it over: a copy granted to
+# this process, with the original closed, so the copy is the only one.
+fn seat_end(pair: @ChannelPair) -> Result<CapHandle, Errno>
+    let me: u32 = process_id() as u32
+    let copy: CapHandle = pair.endpoint_a.grant(me, CAP_RIGHT_SEND | CAP_RIGHT_RECV)?
+    pair.endpoint_a.close()?
+    Ok(copy)
+
+# Whether this process still holds `handle`.
+fn held(handle: @CapHandle) -> bool
+    handle.rights().is_some()
+
+fn send_probe(endpoint: @CapHandle) -> Result<(), Errno>
+    send(endpoint, @Message.new(PROBE_MSG))

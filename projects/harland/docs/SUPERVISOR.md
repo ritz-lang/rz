@@ -195,9 +195,25 @@ never one that is about to be spawned into.
 
 - **`system`**, under root: owned by init, delegated to svcd. One child job
   per service, named after the service.
-- **`users`**, under root: created by svcd at boot and held by svcd. authd
-  gets a handle with CREATE and nothing else (§4.2). Because svcd holds
-  `users`, ending authd's job ends no session.
+- **`users`**, under root: created by init at boot and held by init. init
+  lends the svcd a login service runs under a copy with CREATE, INSPECT,
+  KILL and DERIVE, and lends it again to any svcd it restarts. svcd narrows
+  the login service's copy (`logins = true`, §4.1) to CREATE, INSPECT and
+  KILL (authd `lib/session_grants.ritz` `USERS_RIGHTS`):
+  - CREATE makes each session's job;
+  - INSPECT is what JobOpen needs to reopen one after a swap (§3.2);
+  - KILL ends a session, because a reopened job carries this handle's
+    rights and no more.
+
+  svcd doesn't create `users` itself: a restarted svcd could neither make
+  it again nor reopen it without a handle on root, and no service holds
+  one. What each exit does:
+  - **svcd dies:** svcd closes its narrowed copy once the service holds its
+    own (`start_service`), so authd's copy is copied from nothing svcd
+    holds. It stays, and every session stays.
+  - **authd dies:** the sessions stay, since each holds its own job, and
+    the next authd gets a fresh copy from svcd.
+  - **init dies:** only that takes `users`, and every session with it.
 - A service's helpers (a resolvd worker, a future netd TCP worker) are
   spawned into its own job, so a restart takes them with it.
 
@@ -263,7 +279,11 @@ The rules:
   seeded the source of every account grant (POWER, CLOCK, HYPERVISOR and
   INSPECT on netd), and gives each session what its account's bundle says
   ([`USERS.md`](USERS.md), "What an account's sessions may do"). Only the
-  svcd init starts for sshd holds them; any other refuses the manifest.
+  services svcd names in its own code may set it, authd and sshd: a
+  manifest of any other name that sets it is refused, whether svcd loads
+  it or a swap or an installed package brings it, so no package can ask
+  for what a login hands out. Only an svcd that holds the sources can
+  start such a service; any other refuses the start.
 - **A manifest can't grant what svcd doesn't hold.** svcd checks each
   `cap` against its own table before it starts a job; one it can't
   satisfy fails the start and names the line.

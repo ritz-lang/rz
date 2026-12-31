@@ -85,6 +85,7 @@ import ritzlib.string { String, string_from, string_new, owned_texts }
 import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
 import lib.grants { GRANTS }
+import lib.session_grants { SESSION_DEVICES }
 import svc_admin { ADMIN_SWAP, DEFAULT_SERVICES_DIR, is_admin_service, is_manifest_name }
 pub import svc_restart { RestartPolicy }
 
@@ -172,7 +173,7 @@ pub struct Manifest
     caps: Vec<CapGrant>
     names: Vec<NameGrant>       # `serves`, then the connect caps
     spawns: bool                # seeded SPAWN on its own job, to start programs
-    logins: bool                # seeded the source of every account grant
+    logins: Option<LoginService>    # what svcd lends it for its sessions; None for most services
     control: bool               # seeded a control page shared with svcd
     health_ms: i64              # with a control page: how long it has to say Ready
     swap: SwapMode
@@ -221,7 +222,7 @@ impl Manifest
                     return Some(out)
         if next.spawns and not self.spawns
             return Some(string_from("starting programs in its job (spawns)"))
-        if next.logins and not self.logins
+        if next.logins.is_some() and self.logins.is_none()
             return Some(string_from("starting login sessions (logins)"))
         match next.cpu
             Service =>
@@ -285,6 +286,7 @@ pub enum ManifestError
     TooManyCaps(i64)                    # how many seeds the manifest asks for
     OutOfRange(StrView, i64)            # a limit's key, and the value outside its range
     OverlapWithoutControl               # swap = "overlap" with no control page to drain it on
+    LoginsNotAllowed(String)            # `logins = true` on a service not in LOGIN_SERVICES
 
 impl ManifestError
     # One line saying what is wrong, for svcd's log.
@@ -317,6 +319,13 @@ impl ManifestError
             OutOfRange(k, v) => format_into(@&out, "`{k} = {v}` is out of range")
             OverlapWithoutControl =>
                 format_into(@&out, "`swap = \"overlap\"` needs `control = true`")
+            LoginsNotAllowed(n) =>
+                format_into(@&out, "`{n.as_view()}` may not start login sessions: only ")
+                for i in 0..LOGIN_SERVICES.len
+                    let sep: StrView = if i == 0 then "" else " and "
+                    let service: StrView = LOGIN_SERVICES[i].name()
+                    format_into(@&out, "{sep}{service}")
+                format_into(@&out, " may")
         out
 
 # A right's manifest word and its bit.
@@ -392,6 +401,8 @@ const SERVES_RIGHTS: u32 = CAP_RIGHT_SERVE | CAP_RIGHT_SEED
 const CONNECT_RIGHTS: u32 = CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT
 # The `kind` of a cap that names a service.
 const CONNECT_KIND: StrView = "connect"
+# The seeds a login service takes for `users`, beside its grants and devices.
+const USERS_SEEDS: i64 = 1
 # The keys of a connect cap.
 const CONNECT_KEYS: [3]StrView = ["kind", "service", "rights"]
 
@@ -406,6 +417,56 @@ pub fn services_dir(args: Span<StrView>) -> StrView
     if args.len > 1
         return args[1]
     DEFAULT_SERVICES_DIR
+
+# A service that may set `logins = true`, and what svcd lends it for its
+# sessions. A login service is handed every account grant source to pass
+# on, which makes it as powerful as init over them: the list is svcd's own,
+# never a manifest's, so neither a swap nor an installed package can add
+# one, or widen what one is lent.
+pub enum LoginService
+    Authd               # the grant sources, every session's devices, and `users`
+    Sshd                # the grant sources: its sessions run in its own job, with no device
+
+const LOGIN_SERVICES: []LoginService = [LoginService.Authd, LoginService.Sshd]
+
+impl LoginService
+    # The service's name in its manifest.
+    pub fn name(self: LoginService) -> StrView
+        match self
+            Authd => "authd"
+            Sshd => "sshd"
+
+    # Whether it is lent each session device (SESSION_DEVICES).
+    pub fn lends_session_devices(self: LoginService) -> bool
+        match self
+            Authd => true
+            Sshd => false
+
+    # Whether it is lent `users`, the job its sessions' jobs are made under.
+    pub fn lends_users(self: LoginService) -> bool
+        match self
+            Authd => true
+            Sshd => false
+
+    # How many seeds svcd lends it for its sessions, beside its manifest's.
+    pub fn seeds(self: LoginService) -> i64
+        let devices: i64 = if self.lends_session_devices() then SESSION_DEVICES.len else 0
+        let users: i64 = if self.lends_users() then USERS_SEEDS else 0
+        GRANTS.len + devices + users
+
+# The login service named `name`; None for any other name.
+pub fn login_service(name: StrView) -> Option<LoginService>
+    for service in LOGIN_SERVICES
+        if service.name().eq(name)
+            return Some(service)
+    None
+
+# The login service `name`, a manifest with `logins = true`, is;
+# LoginsNotAllowed for a name svcd does not let start logins.
+fn login_named(name: StrView) -> Result<LoginService, ManifestError>
+    match login_service(name)
+        Some(service) => Ok(service)
+        None => Err(ManifestError.LoginsNotAllowed(string_from(name)))
 
 # The manifest `text`, read from `layer`, holds, or why it is refused.
 pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, ManifestError>
@@ -425,9 +486,12 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
     if not exec.starts_with("/") or exec.contains("..")
         return Err(ManifestError.BadPath(string_from(exec)))
     let spawns: bool = flag_of(@doc, "spawns")?
-    let logins: bool = flag_of(@doc, "logins")?
+    let starts_logins: bool = flag_of(@doc, "logins")?
+    let logins: Option<LoginService> = if starts_logins then Some(login_named(name)?) else None
+    let sources: i64 = match logins
+        Some(s) => s.seeds()
+        None => 0
     let control: bool = flag_of(@doc, "control")?
-    let sources: i64 = if logins then GRANTS.len else 0
     var names: Vec<NameGrant> = served_names(@doc)?
     let beside: i64 = names.len() + seeds_beside(spawns) + sources + seeds_beside(control)
     let caps: Vec<CapGrant> = caps_of(@doc, beside, @&names)?
