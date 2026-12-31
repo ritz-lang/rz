@@ -255,7 +255,7 @@ import lib.vfpace { VfPace }
 import lib.vfsetup { VfCall, VfSetup, VF_SETUP_BYTES }
 import lib.netmap { Doorbell, GuestLink, MapRecord, MAP_RECORD_BYTES, SPIN_MS, map_record_load }
 import lib.netsvc { NetService, PostedWait, WAIT_SLICE_MS, look_wait, net_close, net_serve, wants_room }
-import lib.dgram { Inbox, Taken }
+import lib.dgram { Taken, inbox_empty }
 import lib.icmp { raw_packet }
 import lib.flock {
     flock_ask, FlockAsk, FlockOutcome, FlockResult, FlockRow, FlockTable, LockedFile, FLOCK_ROWS,
@@ -267,8 +267,8 @@ import lib.sockfile {
 }
 import lib.unixaddr { SockaddrUn, UnixAddr }
 import lib.netcall {
-    AF_INET6, AF_UNIX, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, ETIMEDOUT, IFREQ_BYTES, Inet4,
-    NetVerb, Release,
+    AF_INET6, AF_UNIX, EADDRINUSE, EADDRNOTAVAIL, ECONNREFUSED, ENETUNREACH, ETIMEDOUT, IFREQ_BYTES,
+    Inet4, InetAddr, NetVerb, Release,
     SockError, SockFamily, SockKind, SockTable, StageHead,
     inet4_parse, ENOPROTOOPT, EPROTONOSUPPORT, ESOCKTNOSUPPORT, stage_load, stage_store,
     EDESTADDRREQ, EISCONN, EMSGSIZE, ENOTCONN, EPROTOTYPE, ENOTSOCK, EOPNOTSUPP, LINUX_ACCEPT,
@@ -278,8 +278,8 @@ import lib.netcall {
     LINUX_SETSOCKOPT, LINUX_SHUTDOWN,
     LINUX_SOCKET, LINUX_SOCKETPAIR, READY_ERR, READY_HUP, READY_IN, READY_OUT, SOCK_CLOEXEC, SOCK_DGRAM,
     SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, SOCKADDR_IN_BYTES, STAGE_BYTES, STAGE_DATA, STAGE_HEAD_BYTES,
-    STAGE_LOCAL, STAGE_NONBLOCK, STAGE_REUSE, SOCK_CAP, WAIT_NO_LIMIT, WAIT_ROOM, OP_NET, OP_NET_CLOSE, OP_NET_MAP,
-    OP_NET_PARK, NET_PARK_ROOM, EIO, ENONET,
+    STAGE_DUAL, STAGE_LOCAL, STAGE_NONBLOCK, STAGE_REUSE, SOCK_CAP, WAIT_NO_LIMIT, WAIT_ROOM,
+    OP_NET, OP_NET_CLOSE, OP_NET_MAP, OP_NET_PARK, NET_PARK_ROOM, EIO, ENONET,
 }
 import lib.batch { Batch, batch_result, MMSG_LEN, MSG_WAITFORONE }
 import lib.msghdr { MsgHdr, parse_msghdr, MSGHDR_BYTES }
@@ -294,7 +294,9 @@ import lib.sockopt {
     IPV6_V6ONLY, SOL_SOCKET, SO_PEERCRED, SO_TYPE,
 }
 import lib.peercred { PeerCred, UCRED_BYTES }
-import lib.inet6 { SockAddr6, V6Only, inet6_write, SOCKADDR_IN6_BYTES, SOCKADDR_IN6_MIN }
+import lib.inet6 {
+    Dialing, Networks, SockAddr6, V6Only, inet6_write, SOCKADDR_IN6_BYTES, SOCKADDR_IN6_MIN,
+}
 import lib.nic { Nic, binds_here }
 import lib.rtnl {
     AF_NETLINK, NETLINK_ROUTE, SOCKADDR_NL_BYTES, IfReq, IfreqError, RtnlReply, RtnlRequest,
@@ -14497,16 +14499,12 @@ fn post_closes()
 # SOCK_CAP sockets in the plan's guest memory, set by adopt_plan.
 var g_loopback: [LoopSock]
 
-# True for a listener only the guest itself reaches: on a loopback address,
-# V6ONLY, which netd is never told of, or one with no netd this boot.
+# True for a listener only the guest itself reaches: on an address netd is
+# never told of, or one with no netd this boot.
 fn local_listener(id: i64) -> bool
     if not g_socks.is_listening(id)
         return false
-    if g_socks.is_v6_only(id) or g_socks.listens_here_only(id)
-        return true
-    match g_socks.local_of(id)
-        Some(a) => a.ip[0] == 127
-        None => false
+    g_socks.listens_here_only(id) or g_socks.place_of(id).outside().is_none()
 
 fn close_stream(stream: LoopStream)
     match stream.input
@@ -14535,7 +14533,7 @@ fn loop_shutdown(id: i64, stream: LoopStream, how: u64) -> i64
     0
 
 fn drop_loop(id: i64)
-    g_loopback[id].inbox = Inbox.empty()
+    g_loopback[id].inbox = inbox_empty<InetAddr>()
     g_loopback[id].connecting = None
     match g_loopback[id].stream
         Some(stream) =>
@@ -14581,10 +14579,10 @@ fn queued(listener: i64) -> i64
 # Connect loopback stream `id` to `addr`. When the listener's queue is
 # full the connection waits, as Linux drops the SYN and sends it again: a
 # blocking connect runs again, a nonblocking one is in progress.
-fn loop_dial(id: i64, addr: Inet4) -> i64
+fn loop_dial(id: i64, addr: InetAddr) -> i64
     if g_socks.peer_of(id).is_some()
         return EISCONN
-    let pending: Option<Inet4> = g_loopback[id].connecting
+    let pending: Option<InetAddr> = g_loopback[id].connecting
     match dial_listener(id, addr)
         Some(listener) =>
             if queued(listener) >= g_loopback[listener].queue_cap
@@ -14598,12 +14596,12 @@ fn loop_dial(id: i64, addr: Inet4) -> i64
 
 # The listener a loopback connect from `id` to `addr` reaches: a unix
 # socket reaches only a unix one, and an inet socket only an inet one.
-fn dial_listener(id: i64, addr: Inet4) -> Option<i64>
+fn dial_listener(id: i64, addr: InetAddr) -> Option<i64>
     if g_socks.is_unix(id) then g_socks.unix_listener(addr) else g_socks.listener(addr)
 
 # Connect loopback stream `id` to the listener on `addr`. A seqpacket
 # socket's pipes keep each message whole.
-fn loop_connect(id: i64, addr: Inet4) -> i64
+fn loop_connect(id: i64, addr: InetAddr) -> i64
     if g_socks.peer_of(id).is_some()
         return EISCONN
     let listener: i64 = match dial_listener(id, addr)
@@ -14612,7 +14610,7 @@ fn loop_connect(id: i64, addr: Inet4) -> i64
     let slot: i64 = match backlog_slot(-1)
         Some(n) => n
         None => return EAGAIN
-    let local: Inet4 = match g_socks.dial_from(id)
+    let local: InetAddr = match g_socks.dial_from(id, addr)
         Some(a) => a
         None => return EADDRINUSE
     let a: i64 = alloc_pipe()
@@ -14628,7 +14626,7 @@ fn loop_connect(id: i64, addr: Inet4) -> i64
     g_loopback[id].stream = Some(LoopStream { input: Some(a), output: Some(b) })
     let server: LoopStream = LoopStream { input: Some(b), output: Some(a) }
     g_loopback[slot].backlog = Some(Backlog {
-        listener: listener, peer: local, stream: server, dialer: own_cred(),
+        listener: listener, peer: local, at: addr, stream: server, dialer: own_cred(),
     })
     g_socks.set_local(id, local)
     g_socks.set_peer(id, addr)
@@ -14647,7 +14645,8 @@ fn loop_accept(id: i64, addr: u64, size: u64, flags: u64) -> i64
         NewSock.Wait => return 0
         NewSock.Failed(e) => return e
     take_backlog(slot, req.stream, into)
-    accepted(id, into, Dialer { addr: req.peer, cred: Some(req.dialer) }, addr, size, flags)
+    let from: Dialer = Dialer { addr: req.peer, at: Some(req.at), cred: Some(req.dialer) }
+    accepted(id, into, from, addr, size, flags)
 
 # Socket `into` takes over `stream`, the connection waiting in `slot`.
 fn take_backlog(slot: i64, stream: LoopStream, into: i64)
@@ -14679,7 +14678,7 @@ fn ring_accept(sqe: [u8]) -> i64
         Err(e) => return e.errno()
     fresh_sock(into)
     take_backlog(slot, req.stream, into)
-    let from: Dialer = Dialer { addr: req.peer, cred: Some(req.dialer) }
+    let from: Dialer = Dialer { addr: req.peer, at: Some(req.at), cred: Some(req.dialer) }
     accepted(id, into, from, u64_at(sqe, 16), u64_at(sqe, 8), flags)
 
 # Whether a stream send's bytes are the reader's now or wait for more.
@@ -14958,75 +14957,76 @@ fn deliver_descriptors(pipe: i64, at: u64, msg: @MsgHdr, cloexec: bool) -> Resul
     let padded: u64 = (size + CMSG_ALIGN - 1) & ~(CMSG_ALIGN - 1)
     Ok(Delivery { used: if padded < msg.controllen then padded else msg.controllen, cut: cut })
 
-# True for a datagram socket bound to a loopback address, or V6ONLY: its
-# datagrams come through its inbox, never the host.
+# True for a datagram socket whose datagrams all come through its inbox:
+# netd has no port for it, or it is connected to a loopback address.
 fn local_datagrams(id: i64) -> bool
     if not g_socks.is_datagram(id)
         return false
-    if g_socks.is_v6_only(id)
+    if not g_socks.is_outside(id)
         return true
-    match g_socks.local_of(id)
-        Some(a) => a.ip[0] == 127
+    match g_socks.peer_of(id)
+        Some(peer) => peer.is_loopback()
         None => false
 
 # Where datagram socket `id` sends when that is a loopback address.
-fn loopback_target(id: i64, dest: Option<Inet4>) -> Option<Inet4>
+fn loopback_target(id: i64, dest: Option<InetAddr>) -> Option<InetAddr>
     if not g_socks.is_datagram(id)
         return None
-    let to: Inet4 = match dest
+    let to: InetAddr = match dest
         Some(a) => a
-        None =>
-            match g_socks.peer_of(id)
-                Some(p) => p
-                None => return None
-    if to.ip[0] == 127 then Some(to) else None
+        None => g_socks.peer_of(id)?
+    if to.is_loopback() then Some(to) else None
 
-# Bind datagram socket `id` to a free loopback port, as Linux binds an
-# unbound socket on its first send.
-fn bind_loopback(id: i64) -> Result<Inet4, i64>
-    match g_socks.local_of(id)
-        Some(a) =>
-            if a.ip[0] == 127
-                return Ok(a)
-            return Ok(Inet4 { ip: [127, 0, 0, 1], port: a.port })
-        None => pass
-    let local: Inet4 = match g_socks.loopback_address()
-        Some(a) => a
-        None => return Err(EADDRINUSE)
-    g_socks.set_local(id, local)
-    g_loopback[id].inbox = Inbox.empty()
-    Ok(local)
+# Bind IP socket `id` to `addr`'s address and a free port, as Linux picks
+# one at bind: getsockname gives it from here on, and netd is asked for that
+# same port. The port is random, as a resolver's source port must be.
+fn bind_free_port(id: i64, addr: InetAddr) -> i64
+    var seed: [8]u8 = [0; 8]
+    if not host_random(@seed)
+        put_u64_bytes(@seed, now_ns(CLOCK_MONOTONIC))
+    match g_socks.ephemeral_port(u64_at(@seed, 0))
+        Some(port) =>
+            g_socks.set_local(id, addr.with_port(port))
+            0
+        None => EADDRINUSE
 
-# One datagram from `src` into the inbox of the socket bound to `to`. With
-# no socket there, or no room in its inbox, it is dropped and still sent.
-fn dgram_send(id: i64, src: UserBuf, to: Inet4) -> i64
-    deliver_datagram(id, src, g_socks.datagram_at(to))
+# Bind IP socket `id` to a free port of every address when it has none, as
+# Linux does at an unbound socket's first listen, send or connect: 0 or the
+# errno.
+fn bind_first(id: i64) -> i64
+    if g_socks.local_of(id).is_some() then 0 else bind_free_port(id, g_socks.any_of(id))
+
+# One datagram from `src` into the inbox of the socket that hears `to`. With
+# none there, or no room in its inbox, it is dropped and still sent.
+fn dgram_send(id: i64, src: UserBuf, to: InetAddr) -> i64
+    let bound: i64 = bind_first(id)
+    if bound < 0
+        return bound
+    let from: InetAddr = g_socks.place_of(id).towards(to)
+    deliver_datagram(id, src, from, g_socks.datagram_at(from, to))
 
 # A datagram from unix socket `id` to the socket that bound `to`. As on
 # Linux it is ECONNREFUSED once that has gone, and EPERM when that is
 # connected to another socket. A full inbox drops it, where Linux waits.
-fn unix_dgram_send(id: i64, src: UserBuf, to: Inet4) -> i64
+fn unix_dgram_send(id: i64, src: UserBuf, to: InetAddr) -> i64
     let target: i64 = match unix_owner(to)
         Some(t) => t
         None => return ECONNREFUSED
     if not g_socks.is_datagram(target)
         return ECONNREFUSED
+    let ours: InetAddr = g_socks.place_of(id)
     match g_socks.peer_of(target)
         Some(theirs) =>
-            let ours: Inet4 = g_socks.local_of(id).unwrap_or(Inet4.any())
             if not theirs.eq(ours)
                 return EPERM
         None => pass
-    deliver_datagram(id, src, Some(target))
+    deliver_datagram(id, src, ours, Some(target))
 
 # One datagram from `src` into `target`'s inbox, after what MSG_MORE held,
-# sent from `id`'s loopback address: the count of `src`'s bytes. With no
+# sent by `id` from address `from`: the count of `src`'s bytes. With no
 # target, or no room in its inbox, it is dropped and still sent.
-fn deliver_datagram(id: i64, src: UserBuf, target: Option<i64>) -> i64
+fn deliver_datagram(id: i64, src: UserBuf, from: InetAddr, target: Option<i64>) -> i64
     let held: i64 = g_loopback[id].cork.held()
-    let from: Inet4 = match bind_loopback(id)
-        Ok(a) => a
-        Err(e) => return e
     let whole: i64 = staged_datagram(id, src)
     if whole < 0
         return whole
@@ -15048,7 +15048,7 @@ fn dgram_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: 
         Err(e) => return e
     let max: i64 = if want > (STAGE_DATA as u64) then STAGE_DATA else want as i64
     let buf: [u8] = stage_data(g_cur)
-    let taken: Option<Taken> = if (msg_flags & MSG_PEEK) != 0
+    let taken: Option<Taken<InetAddr>> = if (msg_flags & MSG_PEEK) != 0
         g_loopback[id].inbox.peek(buf[0..max])
     else
         g_loopback[id].inbox.take(buf[0..max])
@@ -15123,7 +15123,7 @@ fn netlink_socket(kind: u64, protocol: u64) -> i64
         NewSock.Opened(n) => n
         NewSock.Wait => return 0
         NewSock.Failed(e) => return e
-    g_loopback[id].inbox = Inbox.empty()
+    g_loopback[id].inbox = inbox_empty<InetAddr>()
     g_netlink[id] = Some(free_netlink_port())
     install_sock(id, kind)
 
@@ -15206,11 +15206,12 @@ fn netlink_answer(id: i64, port: u32, req: @RtnlRequest)
     let answer: RtnlReply = match req.answer(port, g_nic, out)
         Ok(r) => r
         Err(_) => return
+    let kernel: InetAddr = InetAddr.V4(Inet4.any())     # netlink has no address
     if answer.dump > 0
-        let _dump_kept: bool = g_loopback[id].inbox.put(Inet4.any(), out[0..answer.dump])
+        let _dump_kept: bool = g_loopback[id].inbox.put(kernel, out[0..answer.dump])
     if answer.last > 0
         let end: i64 = answer.dump + answer.last
-        let _last_kept: bool = g_loopback[id].inbox.put(Inet4.any(), out[answer.dump..end])
+        let _last_kept: bool = g_loopback[id].inbox.put(kernel, out[answer.dump..end])
     wake_retry()
 
 # Take the oldest datagram in netlink socket `id`'s inbox into `dst`, the
@@ -15222,7 +15223,7 @@ fn netlink_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va
         Err(e) => return e
     let max: i64 = if want > (STAGE_DATA as u64) then STAGE_DATA else want as i64
     let buf: [u8] = stage_data(g_cur)
-    let taken: Option<Taken> = if (msg_flags & MSG_PEEK) != 0
+    let taken: Option<Taken<InetAddr>> = if (msg_flags & MSG_PEEK) != 0
         g_loopback[id].inbox.peek(buf[0..max])
     else
         g_loopback[id].inbox.take(buf[0..max])
@@ -15263,6 +15264,8 @@ fn loop_revents(id: i64, events: u8) -> Option<u8>
     if local_datagrams(id) or netlink_port(id).is_some()
         let input: u8 = if g_loopback[id].inbox.ready() then POLLIN_BIT else 0
         return Some(events & (input | POLLOUT_BIT))
+    if g_socks.is_datagram(id) and g_loopback[id].inbox.ready()
+        return Some(events & (POLLIN_BIT | POLLOUT_BIT))
     let queued: bool = g_socks.is_listening(id) and backlog_slot(id).is_some()
     if queued or local_listener(id)
         return Some(if queued then events & POLLIN_BIT else 0)
@@ -15325,10 +15328,10 @@ fn sock_kind(id: i64) -> Result<SockKind, i64>
 # What a call does with the address it is given.
 enum AddrUse
     Bind
-    Dial
+    Dial(Dialing)
 
 # The address in the caller's sockaddr at `va`, of socket `id`'s family.
-fn read_sockaddr(id: i64, va: u64, len: u64, use: AddrUse) -> Result<Inet4, i64>
+fn read_sockaddr(id: i64, va: u64, len: u64, use: AddrUse) -> Result<InetAddr, i64>
     if va == 0
         return Err(EFAULT)
     if g_socks.is_inet6(id)
@@ -15343,10 +15346,10 @@ fn read_sockaddr(id: i64, va: u64, len: u64, use: AddrUse) -> Result<Inet4, i64>
         Ok(a) => a
         Err(e) => return Err(e.errno())
     match use
-        AddrUse.Bind => Ok(named)
-        AddrUse.Dial => Ok(named.dialed())
+        AddrUse.Bind => Ok(InetAddr.V4(named))
+        AddrUse.Dial(_) => Ok(InetAddr.V4(named.dialed()))
 
-fn read_sockaddr6(id: i64, va: u64, len: u64, use: AddrUse) -> Result<Inet4, i64>
+fn read_sockaddr6(id: i64, va: u64, len: u64, use: AddrUse) -> Result<InetAddr, i64>
     var raw: [SOCKADDR_IN6_BYTES]u8 = [0; SOCKADDR_IN6_BYTES]
     let n: i64 = if len > (SOCKADDR_IN6_BYTES as u64) then SOCKADDR_IN6_BYTES else len as i64
     if n < SOCKADDR_IN6_MIN
@@ -15358,9 +15361,9 @@ fn read_sockaddr6(id: i64, va: u64, len: u64, use: AddrUse) -> Result<Inet4, i64
         Ok(a) => a
         Err(e) => return Err(e.errno())
     let only: V6Only = if g_socks.is_v6_only(id) then V6Only.On else V6Only.Off
-    let found: Result<Inet4, SockError> = match use
+    let found: Result<InetAddr, SockError> = match use
         AddrUse.Bind => named.to_bind(only)
-        AddrUse.Dial => named.to_dial(only)
+        AddrUse.Dial(dialing) => named.to_dial(Networks.of(only, g_socks.local_of(id)), dialing)
     match found
         Ok(a) => Ok(a)
         Err(e) => Err(e.errno())
@@ -15377,14 +15380,14 @@ fn read_user_int(va: u64) -> Result<i64, i64>
 # `addr` into the caller's sockaddr at `va`, as socket `id`'s family names
 # it, cut to the length at `len_va`, which then says its whole size. Nothing
 # when `va` is null.
-fn write_sockaddr(id: i64, va: u64, len_va: u64, addr: Inet4) -> i64
+fn write_sockaddr(id: i64, va: u64, len_va: u64, addr: InetAddr) -> i64
     if va == 0
         return 0
     put_sockaddr(id, va, len_va, addr)
 
 # write_sockaddr as getsockname writes, with no null `va` to skip: as on
 # Linux, a null `va` faults unless the length at `len_va` is 0.
-fn put_sockaddr(id: i64, va: u64, len_va: u64, addr: Inet4) -> i64
+fn put_sockaddr(id: i64, va: u64, len_va: u64, addr: InetAddr) -> i64
     if len_va == 0
         return EFAULT
     if g_socks.is_unix(id)
@@ -15398,7 +15401,13 @@ fn put_sockaddr(id: i64, va: u64, len_va: u64, addr: Inet4) -> i64
     var raw: [SOCKADDR_IN6_BYTES]u8 = [0; SOCKADDR_IN6_BYTES]
     let six: bool = g_socks.is_inet6(id)
     let size: i64 = if six then SOCKADDR_IN6_BYTES else SOCKADDR_IN_BYTES
-    if not (if six then inet6_write(addr, @raw) else addr.write(@raw))
+    let fits: bool = if six
+        inet6_write(addr, @raw)
+    else
+        match addr
+            V4(a) => a.write(@raw)
+            Loop6 | Dual | Only6 => unreachable("an AF_INET socket has IPv4 addresses alone")
+    if not fits
         return EFAULT
     let n: i64 = if room < size then room else size
     if n > 0
@@ -15538,8 +15547,8 @@ fn linux_socket(domain: u64, kind: u64, protocol: u64) -> i64
         # A unix datagram socket always has a loopback address of lxk's: its
         # inbox. Only a bind gives it a name that leads there.
         if sk == SockKind.Dgram
-            match bind_loopback(id)
-                Ok(_) => pass
+            match unix_address(id)
+                Ok(at) => g_socks.set_local(id, InetAddr.V4(at))
                 Err(e) =>
                     let _freed: bool = drop_sock(id)
                     return e
@@ -15576,41 +15585,56 @@ fn linux_connect(fd: u64, va: u64, len: u64) -> i64
                 NetVerb.Connect =>
                     taken()
                     if head.result == 0
-                        g_socks.set_peer(id, head.addr)
+                        g_socks.set_peer(id, InetAddr.V4(head.addr))
+                        if g_socks.is_datagram(id)
+                            hear_outside(id)
                     return head.result
                 NetVerb.Send | NetVerb.Recv | NetVerb.Wait | NetVerb.Shutdown | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
         None => pass
     if still_posted()
         return 0
-    let addr: Inet4 = match read_sockaddr(id, va, len, AddrUse.Dial)
-        Ok(a) => a
-        Err(e) => return e
     let kind: SockKind = match sock_kind(id)
         Ok(k) => k
         Err(e) => return e
+    let addr: InetAddr = match read_sockaddr(id, va, len, AddrUse.Dial(Dialing.Connect(kind)))
+        Ok(a) => a
+        Err(e) => return e
     match kind
+        SockKind.Stream =>
+            if addr.is_loopback()
+                return loop_dial(id, addr)
+            if g_socks.peer_of(id).is_some()
+                return EISCONN
         SockKind.Dgram =>
-            if addr.ip[0] == 127
-                match bind_loopback(id)
-                    Ok(_) => pass
-                    Err(e) => return e
-                g_socks.set_peer(id, addr)
-                return 0
-            var head: StageHead = StageHead.ask(NetVerb.Connect, id, kind)
-            head.addr = addr
-            stage_call(head)
+            if addr.is_loopback()
+                let bound: i64 = bind_first(id)
+                if bound == 0
+                    g_socks.set_peer(id, addr)
+                return bound
         SockKind.Ping | SockKind.Raw =>
             g_socks.set_peer(id, addr)
-            0
-        SockKind.Stream =>
-            if addr.ip[0] == 127
-                return loop_dial(id, addr)
-            match g_socks.peer_of(id)
-                Some(_) => EISCONN
-                None =>
-                    var head: StageHead = StageHead.ask(NetVerb.Connect, id, kind)
-                    head.addr = addr
-                    stage_call(head)
+            return 0
+    match addr.outside()
+        Some(host) =>
+            if is_shut_in(id, host)
+                return EINVAL
+            var head: StageHead = StageHead.ask(NetVerb.Connect, id, kind)
+            head.addr = host
+            stage_call(head)
+        None => ENETUNREACH
+
+# True when socket `id` is bound to a loopback address, which no packet to
+# `host` may leave the guest from: Linux answers EINVAL.
+fn is_shut_in(id: i64, host: Inet4) -> bool
+    g_socks.place_of(id).is_loopback() and not is_own_address(host.ip)
+
+# netd has a port for datagram socket `id` from now on: its receivers and
+# pollers look there as well as in its inbox. One bound to a loopback
+# address still hears the guest alone.
+fn hear_outside(id: i64)
+    if not g_socks.is_outside(id) and not g_socks.place_of(id).is_loopback()
+        g_socks.set_outside(id)
+        wake_retry()
 
 # connect(2) on a unix socket. A name the guest serves leads to the socket
 # that bound it, which must be of the caller's type (else EPROTOTYPE): a
@@ -15632,7 +15656,7 @@ fn unix_connect(id: i64, va: u64, len: u64) -> i64
         Some(head) =>
             if head.result != 0
                 return ECONNREFUSED
-            g_socks.set_peer(id, head.addr)
+            g_socks.set_peer(id, InetAddr.V4(head.addr))
         None => pass
     if still_posted()
         return 0
@@ -15665,7 +15689,7 @@ fn guest_connect(id: i64, server: i64) -> i64
         Err(e) => return e
     if mine != theirs
         return EPROTOTYPE
-    let at: Inet4 = match g_socks.local_of(server)
+    let at: InetAddr = match g_socks.local_of(server)
         Some(a) => a
         None => return ECONNREFUSED
     if g_socks.is_datagram(id)
@@ -15760,7 +15784,7 @@ fn read_sock_file(name: StrView) -> Result<SockFile, i64>
 # Send what `src` holds, to `dest` or the socket's peer. One stage's worth
 # goes at a time; a stream's caller sends the rest.
 # Send on socket `id`; `flags` are send(2)'s.
-fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
+fn sock_send(id: i64, src: UserBuf, dest: Option<InetAddr>, flags: u64) -> i64
     match netlink_port(id)
         Some(port) => return netlink_send(id, port, src)
         None => pass
@@ -15778,7 +15802,7 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
                     None => ENOTCONN
     if g_socks.is_datagram(id) and (flags & MSG_MORE) != 0
         return cork_send(id, src, dest)
-    let bound: Option<Inet4> = corked_to(id, dest)
+    let bound: Option<InetAddr> = corked_to(id, dest)
     match loopback_target(id, bound)
         Some(to) => return dgram_send(id, src, to)
         None => pass
@@ -15787,7 +15811,6 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
         SendStep.Done(result) => return result
         SendStep.Post(t) => t
     let kind: SockKind = target.kind
-    let to: Inet4 = target.to
     let want: u64 = match user_len(src)
         Ok(n) => n
         Err(e) => return e
@@ -15812,8 +15835,8 @@ fn sock_send(id: i64, src: UserBuf, dest: Option<Inet4>, flags: u64) -> i64
 
 # Hold a MSG_MORE send's bytes on datagram socket `id`, for `dest` or its
 # peer: the count, or EDESTADDRREQ, or EMSGSIZE past one datagram's size.
-fn cork_send(id: i64, src: UserBuf, dest: Option<Inet4>) -> i64
-    let to: Inet4 = match corked_to(id, dest)
+fn cork_send(id: i64, src: UserBuf, dest: Option<InetAddr>) -> i64
+    let to: InetAddr = match corked_to(id, dest)
         Some(a) => a
         None =>
             match g_socks.peer_of(id)
@@ -15834,7 +15857,7 @@ fn cork_send(id: i64, src: UserBuf, dest: Option<Inet4>) -> i64
 
 # Where a send on socket `id` given `dest` goes: a corked datagram's own
 # address, which a later send does not move, else `dest`.
-fn corked_to(id: i64, dest: Option<Inet4>) -> Option<Inet4>
+fn corked_to(id: i64, dest: Option<InetAddr>) -> Option<InetAddr>
     match g_loopback[id].cork.destination()
         Some(held) => Some(held)
         None => dest
@@ -15867,12 +15890,14 @@ enum SendStep
 
 # A stream netd has no room for answers EAGAIN: with `nowait` that is the
 # send's result, else the task waits for room and sends again.
-fn send_step(id: i64, dest: Option<Inet4>, nowait: bool) -> SendStep
+fn send_step(id: i64, dest: Option<InetAddr>, nowait: bool) -> SendStep
     match answer_for(id)
         Some(head) =>
             match head.verb
                 NetVerb.Send =>
                     taken()
+                    if head.kind == SockKind.Dgram and head.result >= 0
+                        hear_outside(id)
                     if head.result != EAGAIN or nowait
                         return SendStep.Done(g_loopback[id].cork.answered(head.result))
                     return SendStep.Done(stage_wait(id, head.kind, true, send_limit(id)))
@@ -15890,7 +15915,7 @@ fn send_step(id: i64, dest: Option<Inet4>, nowait: bool) -> SendStep
     let kind: SockKind = match sock_kind(id)
         Ok(k) => k
         Err(e) => return SendStep.Done(e)
-    let to: Inet4 = match dest
+    let to: InetAddr = match dest
         Some(a) => a
         None =>
             match g_socks.peer_of(id)
@@ -15899,7 +15924,19 @@ fn send_step(id: i64, dest: Option<Inet4>, nowait: bool) -> SendStep
                     match kind
                         SockKind.Stream => return SendStep.Done(ENOTCONN)
                         SockKind.Dgram | SockKind.Ping | SockKind.Raw => return SendStep.Done(EDESTADDRREQ)
-    SendStep.Post(SendTo { kind: kind, to: to })
+    match kind
+        SockKind.Ping | SockKind.Raw =>
+            match to
+                V4(a) => return SendStep.Post(SendTo { kind: kind, to: a.dialed() })
+                Loop6 | Dual | Only6 => return SendStep.Done(ENETUNREACH)
+        SockKind.Stream | SockKind.Dgram => pass
+    # A stream that reaches a loopback address has its pipes, not netd.
+    match to.outside()
+        Some(host) =>
+            if is_shut_in(id, host)
+                return SendStep.Done(EINVAL)
+            SendStep.Post(SendTo { kind: kind, to: host })
+        None => SendStep.Done(ENOTCONN)
 
 # Post the `n` bytes already in this task's stage data.
 fn send_staged(id: i64, target: SendTo, n: i64) -> i64
@@ -15908,13 +15945,15 @@ fn send_staged(id: i64, target: SendTo, n: i64) -> i64
     head.data_len = n
     match target.kind
         SockKind.Ping | SockKind.Raw =>
-            if target.to.ip[0] == 0
-                head.addr = Inet4 { ip: LOOPBACK_IP, port: 0 }
             if is_own_address(head.addr.ip)
                 head.flags = STAGE_LOCAL
             if target.kind == SockKind.Ping
                 head.arg = ping_ident(id) as u64
-        SockKind.Stream | SockKind.Dgram => pass
+        SockKind.Dgram =>
+            match g_socks.place_of(id).outside()
+                Some(at) => head.arg = at.port as u64
+                None => pass
+        SockKind.Stream => pass
     stage_call(head)
 
 # True for an address the guest answers itself: loopback, or `eth0`'s.
@@ -15928,11 +15967,11 @@ fn is_own_address(ip: [4]u8) -> bool
 # Ping socket `id`'s identifier, given to it now when it has none: Linux
 # binds an unbound one on its first send.
 fn ping_ident(id: i64) -> u16
-    let local: Inet4 = g_socks.local_of(id).unwrap_or(Inet4.any())
-    if local.port != 0
-        return local.port
+    let local: InetAddr = g_socks.place_of(id)
+    if local.port() != 0
+        return local.port()
     let ident: u16 = g_socks.free_ping_ident()
-    g_socks.set_local(id, Inet4 { ip: local.ip, port: ident })
+    g_socks.set_local(id, local.with_port(ident))
     ident
 
 # Turn a raw socket's answered Recv, `head` with its ICMP message in the
@@ -16009,6 +16048,20 @@ fn recv_refused(id: i64, flags: u64) -> Option<i64>
         Ok(k) => k.recv_refusal(flags)
         Err(e) => Some(e)
 
+# True when a receive on datagram socket `id`, which netd also has a port
+# for, takes from its inbox now: a message waits there, and netd has not
+# just answered with one. The call's Wait on netd is dropped for it.
+fn takes_inbox(id: i64) -> bool
+    if not g_socks.is_datagram(id) or not g_loopback[id].inbox.ready()
+        return false
+    match answer_for(id)
+        Some(head) =>
+            if head.verb == NetVerb.Recv and head.result != EAGAIN
+                return false
+            taken()
+            true
+        None => forget_wait(g_cur)
+
 # Receive into `dst`, and a datagram's sender into the sockaddr at
 # `from_va`. A blocking socket waits (Wait) until there is input, then
 # reads it (Recv).
@@ -16022,6 +16075,8 @@ fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u
         Some(stream) => return loop_recv(stream, dst, g_socks.nonblock_of(id) or (msg_flags & MSG_DONTWAIT) != 0)
         None => pass
     if local_datagrams(id)
+        return dgram_recv(id, dst, msg_flags, from_va, from_len_va)
+    if takes_inbox(id)
         return dgram_recv(id, dst, msg_flags, from_va, from_len_va)
     let kind: SockKind = match sock_kind(id)
         Ok(k) => k
@@ -16059,7 +16114,8 @@ fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u
                         if copied < 0
                             return copied
                     if kind != SockKind.Stream
-                        let named: i64 = write_sockaddr(id, from_va, from_len_va, sender)
+                        let at: InetAddr = InetAddr.V4(sender)
+                        let named: i64 = write_sockaddr(id, from_va, from_len_va, at)
                         if named < 0
                             return named
                     return got
@@ -16103,9 +16159,9 @@ fn limit_ms(timeout_ns: Option<u64>) -> u64
 # socket's name leads to a guest datagram socket, else EPROTOTYPE. A
 # seqpacket socket sends to its peer whatever it is given, and a unix
 # stream takes no address: EISCONN once connected, else EOPNOTSUPP.
-fn read_dest(id: i64, va: u64, len: u64) -> Result<Option<Inet4>, i64>
+fn read_dest(id: i64, va: u64, len: u64) -> Result<Option<InetAddr>, i64>
     if not g_socks.is_unix(id)
-        return Ok(Some(read_sockaddr(id, va, len, AddrUse.Dial)?))
+        return Ok(Some(read_sockaddr(id, va, len, AddrUse.Dial(Dialing.Send))?))
     if g_socks.is_packet(id)
         return Ok(None)
     if not g_socks.is_datagram(id)
@@ -16130,7 +16186,7 @@ fn linux_sendto(fd: u64, va: u64, len: u64, flags: u64, addr_va: u64, addr_len: 
     let id: i64 = match sock_id(fd)
         Ok(n) => n
         Err(e) => return e
-    var dest: Option<Inet4> = None
+    var dest: Option<InetAddr> = None
     if addr_va != 0 and netlink_port(id).is_none()
         match read_dest(id, addr_va, addr_len)
             Ok(a) => dest = a
@@ -16175,7 +16231,7 @@ fn linux_sendmsg(fd: u64, msg_va: u64, flags: u64) -> i64
     let msg: MsgHdr = match read_msghdr(msg_va)
         Ok(m) => m
         Err(e) => return e
-    var dest: Option<Inet4> = None
+    var dest: Option<InetAddr> = None
     if msg.name != 0 and netlink_port(id).is_none()
         match read_dest(id, msg.name, msg.namelen)
             Ok(a) => dest = a
@@ -16342,8 +16398,10 @@ fn linux_shutdown(fd: u64, how: u64) -> i64
             head.arg = how
             stage_call(head)
 
-# A stream keeps its address for listen. A datagram socket's port is bound
-# on the host now; with port 0 the host binds one on its first send.
+# A stream keeps its address for listen. A datagram socket's port is netd's
+# now when it is one others can reach; one lxk picked, for port 0, is asked
+# of netd at the socket's first send to outside the guest. With no netd this
+# boot the port is the guest's alone.
 fn linux_bind(fd: u64, va: u64, len: u64) -> i64
     let id: i64 = match sock_id(fd)
         Ok(n) => n
@@ -16355,62 +16413,73 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
         return unix_bind(id, va, len)
     match take_answer(id, NetVerb.Bind)
         Some(head) =>
+            if head.result != 0 and head.result != ENONET
+                return head.result
+            let dual: bool = (head.flags & STAGE_DUAL) != 0
+            let at: InetAddr = if dual
+                InetAddr.Dual(head.addr.port)
+            else
+                InetAddr.V4(head.addr)
+            g_socks.set_local(id, at)
             if head.result == 0
-                g_socks.set_local(id, head.addr)
-            return head.result
+                hear_outside(id)
+            return 0
         None => pass
     if still_posted()
         return 0
-    let addr: Inet4 = match read_sockaddr(id, va, len, AddrUse.Bind)
+    let addr: InetAddr = match read_sockaddr(id, va, len, AddrUse.Bind)
         Ok(a) => a
         Err(e) => return e
-    if not binds_here(addr.ip, g_nic) and not binds_freely(id)
-        return EADDRNOTAVAIL
+    match addr
+        V4(a) =>
+            if not binds_here(a.ip, g_nic) and not binds_freely(id)
+                return EADDRNOTAVAIL
+        Loop6 | Dual | Only6 => pass
     if g_socks.local_of(id).is_some()
         return EINVAL
-    if g_socks.is_v6_only(id)
-        return bind_v6_only(id, addr.port)
     let kind: SockKind = match sock_kind(id)
         Ok(k) => k
         Err(e) => return e
     match kind
-        SockKind.Stream =>
-            if addr.ip[0] == 127
-                if addr.port == 0
-                    let local: Inet4 = match g_socks.loopback_address()
-                        Some(a) => a
-                        None => return EADDRINUSE
-                    g_socks.set_local(id, local)
-                    return 0
-                if g_socks.bind_taken(id, addr)
-                    return EADDRINUSE
-            if addr.port == 0
-                return bind_ephemeral(id, addr)
-            g_socks.set_local(id, addr)
-            0
         SockKind.Raw =>
             g_socks.set_local(id, addr)
-            0
+            return 0
         SockKind.Ping =>
-            if g_socks.ping_at(addr.port)
+            if g_socks.ping_at(addr.port())
                 return EADDRINUSE
             g_socks.set_local(id, addr)
             let _ident: u16 = ping_ident(id)
-            0
-        SockKind.Dgram =>
-            if addr.ip[0] == 127
-                return bind_datagrams(id, addr)
-            if addr.port == 0
-                g_socks.set_local(id, addr)
-                return 0
-            var head: StageHead = StageHead.ask(NetVerb.Bind, id, kind)
-            head.addr = addr
-            match g_socks.options_of(id)
-                Some(opts) =>
-                    if opts.shares_port()
-                        head.flags = STAGE_REUSE
-                None => pass
-            stage_call(head)
+            return 0
+        SockKind.Stream | SockKind.Dgram => pass
+    if addr.port() == 0
+        return bind_free_port(id, addr)
+    if g_socks.bind_taken(id, addr)
+        return EADDRINUSE
+    match addr.outside()
+        Some(host) =>
+            if kind == SockKind.Dgram
+                return bind_outside(id, addr, host)
+        None => pass
+    keep_address(id, addr)
+
+fn keep_address(id: i64, addr: InetAddr) -> i64
+    g_socks.set_local(id, addr)
+    0
+
+# Ask netd for datagram socket `id`'s port of `addr`, which it knows as
+# `host`.
+fn bind_outside(id: i64, addr: InetAddr, host: Inet4) -> i64
+    var head: StageHead = StageHead.ask(NetVerb.Bind, id, SockKind.Dgram)
+    head.addr = host
+    match addr
+        Dual => head.flags = STAGE_DUAL
+        V4 | Loop6 | Only6 => pass
+    match g_socks.options_of(id)
+        Some(opts) =>
+            if opts.shares_port()
+                head.flags = head.flags | STAGE_REUSE
+        None => pass
+    stage_call(head)
 
 # True when socket `id` has IP_FREEBIND on: it may bind an address the guest
 # has not.
@@ -16418,16 +16487,6 @@ fn binds_freely(id: i64) -> bool
     match g_socks.options_of(id)
         Some(opts) => opts.binds_freely()
         None => false
-
-# Bind stream `id` to `addr`'s address and a free ephemeral port, as Linux
-# picks one at bind: getsockname gives it from here on, and a listen asks
-# netd for that same port.
-fn bind_ephemeral(id: i64, addr: Inet4) -> i64
-    match g_socks.ephemeral_port(now_ns(CLOCK_MONOTONIC))
-        Some(port) =>
-            g_socks.set_local(id, Inet4 { ip: addr.ip, port: port })
-            0
-        None => EADDRINUSE
 
 # bind(2) of a unix socket to a name, which then leads to the loopback
 # address lxk gives the socket: the socket file left at a path names it,
@@ -16466,18 +16525,22 @@ fn unix_bind(id: i64, va: u64, len: u64) -> i64
             if abstract_owner(@name, kind).is_some()
                 return EADDRINUSE
         Unbound | Malformed => return EINVAL
-    g_socks.set_local(id, local)
+    g_socks.set_local(id, InetAddr.V4(local))
     g_unix_ends[id].own = OwnName.Bound(name)
     g_unix_ends[id].file = file
     0
 
-# The loopback address unix socket `id`'s name leads to: a datagram
-# socket's inbox, or a free one for a stream.
+# The loopback address unix socket `id`'s name leads to: the one it has, as
+# a datagram socket does from the start, or a free one.
 fn unix_address(id: i64) -> Result<Inet4, i64>
-    if g_socks.is_datagram(id)
-        return bind_loopback(id)
-    match g_socks.loopback_address()
-        Some(a) => Ok(a)
+    match g_socks.local_of(id)
+        Some(at) =>
+            match at
+                V4(a) => return Ok(a)
+                Loop6 | Dual | Only6 => unreachable("lxk gives a unix socket 127.0.0.1")
+        None => pass
+    match g_socks.loopback_port()
+        Some(port) => Ok(Inet4 { ip: LOOPBACK_IP, port: port })
         None => Err(EADDRINUSE)
 
 # Socket files are made 0777 less the umask, as Linux makes a socket's.
@@ -16553,34 +16616,6 @@ fn linux_mknodat(dirfd: u64, path_va: u64, mode: u64, device: u64) -> i64
     let text: [NODE_FILE_BYTES]u8 = special.file_bytes()
     make_marked(n, @text, mode)
 
-# Bind V6ONLY socket `id` to `port` of every address, a free one when it is
-# 0. Nothing reaches it, so netd is not told, and an IPv4 socket may have
-# the same port.
-fn bind_v6_only(id: i64, port: u16) -> i64
-    var local: Inet4 = Inet4 { ip: [0, 0, 0, 0], port: port }
-    if port == 0
-        match g_socks.loopback_address()
-            Some(free) => local.port = free.port
-            None => return EADDRINUSE
-    if g_socks.v6_port_taken(id, local.port)
-        return EADDRINUSE
-    g_socks.set_local(id, local)
-    0
-
-# Bind datagram socket `id` to loopback address `addr`, a free port when
-# its port is 0. Its datagrams arrive in its inbox.
-fn bind_datagrams(id: i64, addr: Inet4) -> i64
-    var local: Inet4 = addr
-    if addr.port == 0
-        local = match g_socks.loopback_address()
-            Some(a) => a
-            None => return EADDRINUSE
-    else if g_socks.bind_taken(id, addr)
-        return EADDRINUSE
-    g_socks.set_local(id, local)
-    g_loopback[id].inbox = Inbox.empty()
-    0
-
 # The host listens on the stream's bound address, or any port.
 fn linux_listen(fd: u64, backlog: u64) -> i64
     let id: i64 = match sock_id(fd)
@@ -16592,7 +16627,7 @@ fn linux_listen(fd: u64, backlog: u64) -> i64
                 return listen_here_only(id)
             if head.result == 0
                 g_socks.set_listening(id)
-                g_socks.set_local(id, head.addr)
+                g_socks.set_local(id, g_socks.place_of(id).with_port(head.addr.port))
             return head.result
         None => pass
     if still_posted()
@@ -16610,20 +16645,17 @@ fn linux_listen(fd: u64, backlog: u64) -> i64
                 return 0
             if g_socks.peer_of(id).is_some()
                 return EINVAL
-            if g_socks.is_v6_only(id)
-                if g_socks.local_of(id).is_none()
-                    let picked: i64 = bind_v6_only(id, 0)
-                    if picked < 0
-                        return picked
-                g_socks.set_listening(id)
-                return 0
-            let bound: Inet4 = g_socks.local_of(id).unwrap_or(Inet4.any())
-            if bound.ip[0] == 127
-                g_socks.set_listening(id)
-                return 0
-            var head: StageHead = StageHead.ask(NetVerb.Listen, id, kind)
-            head.addr = g_socks.local_of(id).unwrap_or(Inet4.any())
-            stage_call(head)
+            let bound: i64 = bind_first(id)
+            if bound < 0
+                return bound
+            match g_socks.place_of(id).outside()
+                Some(host) =>
+                    var head: StageHead = StageHead.ask(NetVerb.Listen, id, kind)
+                    head.addr = host
+                    stage_call(head)
+                None =>
+                    g_socks.set_listening(id)
+                    0
 
 # Set once lxk has said that the guest's listeners are local only.
 var g_said_local_only: bool = false
@@ -16679,30 +16711,35 @@ fn stage_accept(id: i64, flags: u64) -> i64
         g_socks.discard(into)
     staged
 
-# Who a connection came from: its address, and the process that connected
-# when that was the guest's own.
+# Who a connection came from: its address, the address it dialed, and the
+# process that connected. netd says only the first.
 struct Dialer
-    addr: Inet4
+    addr: InetAddr
+    at: Option<InetAddr>
     cred: Option<PeerCred>
 
 # What SO_PEERCRED names of the calling process.
 fn own_cred() -> PeerCred
     g_tasks[g_cur].creds.peer(self_tgid() as i32)
 
-# Socket `into` has listener `id`'s connection `from`: its descriptor.
+# Socket `into` has listener `id`'s connection `from`, and an inet
+# listener's options, as on Linux: its descriptor.
 fn accepted(id: i64, into: i64, from: Dialer, addr_va: u64, len_va: u64, flags: u64) -> i64
     if into == id or g_socks.kind_of(into).is_none() or g_socks.peer_of(into).is_some()
         return EIO
-    let peer: Inet4 = from.addr
+    let peer: InetAddr = from.addr
     g_socks.set_family(into, g_socks.family_of(id))
+    match g_socks.options_of(id)
+        Some(opts) =>
+            if not g_socks.is_unix(id)
+                g_socks.set_options(into, opts)
+        None => pass
     let shared: OwnName = OwnName.Shared(g_unix_ends[id].own.addr())
     g_unix_ends[into] = UnixEnd {
         own: shared, peer: unix_name_at(peer), file: None, peer_cred: from.cred,
     }
     g_socks.set_peer(into, peer)
-    match g_socks.local_of(id)
-        Some(local) => g_socks.set_local(into, local)
-        None => pass
+    g_socks.set_local(into, from.at.unwrap_or(g_socks.place_of(id)))
     let fd: i64 = match g_fds.install_socket(into)
         Ok(n) => n
         Err(fail) =>
@@ -16741,7 +16778,7 @@ fn linux_accept(fd: u64, addr_va: u64, len_va: u64, flags: u64) -> i64
         Some(head) =>
             let into: i64 = head.arg as i64
             if head.result == 0
-                let from: Dialer = Dialer { addr: head.addr, cred: None }
+                let from: Dialer = Dialer { addr: InetAddr.V4(head.addr), at: None, cred: None }
                 return accepted(id, into, from, addr_va, len_va, flags)
             if into != id and g_socks.peer_of(into).is_none()
                 g_socks.discard(into)
@@ -16786,7 +16823,7 @@ fn linux_sockname(fd: u64, va: u64, len_va: u64, peer: bool) -> i64
         let own: UnixAddr = g_unix_ends[id].own.addr()
         return write_unix_name(va, len_va, @own)
     if not peer
-        return put_sockaddr(id, va, len_va, g_socks.local_of(id).unwrap_or(Inet4.any()))
+        return put_sockaddr(id, va, len_va, g_socks.name_of(id))
     match g_socks.peer_of(id)
         Some(p) => put_sockaddr(id, va, len_va, p)
         None => ENOTCONN
@@ -16851,7 +16888,7 @@ fn write_unix_name(va: u64, len_va: u64, name: @UnixAddr) -> i64
 
 # The unix sender of a datagram, from `from`, into the sockaddr at `va`. As
 # on Linux, one that is unnamed gives no address at all: length 0.
-fn write_unix_sender(va: u64, len_va: u64, from: Inet4) -> i64
+fn write_unix_sender(va: u64, len_va: u64, from: InetAddr) -> i64
     if va == 0
         return 0
     let name: UnixAddr = unix_name_at(from)
@@ -16861,7 +16898,7 @@ fn write_unix_sender(va: u64, len_va: u64, from: Inet4) -> i64
 
 # The unix socket that bound loopback address `addr`, the one lxk gave it:
 # where a name that leads there arrives.
-fn unix_owner(addr: Inet4) -> Option<i64>
+fn unix_owner(addr: InetAddr) -> Option<i64>
     for id in 0..SOCK_CAP
         if g_socks.is_unix(id) and g_unix_ends[id].own.is_bound() and g_socks.bound_to(id, addr)
             return Some(id)
@@ -16870,7 +16907,7 @@ fn unix_owner(addr: Inet4) -> Option<i64>
 # The unix socket whose bind left socket file `file`: the owner of its
 # address, and only while that is the bind the file's key names.
 fn path_owner(file: @SockFile) -> Option<i64>
-    let id: i64 = unix_owner(file.addr)?
+    let id: i64 = unix_owner(InetAddr.V4(file.addr))?
     match g_unix_ends[id].file
         Some(key) => if key.opens(file) then Some(id) else None
         None => None
@@ -16890,7 +16927,7 @@ fn abstract_owner(name: @UnixAddr, kind: u64) -> Option<i64>
 
 # The name of the unix socket on loopback address `addr`: a sender's, or a
 # client's. Unnamed when it bound none or has closed since.
-fn unix_name_at(addr: Inet4) -> UnixAddr
+fn unix_name_at(addr: InetAddr) -> UnixAddr
     match unix_owner(addr)
         Some(id) => g_unix_ends[id].own.addr()
         None => UnixAddr.Unnamed
@@ -17612,7 +17649,7 @@ fn render(node: Node, subject: Subject) -> i64
                 ProcTimerSlack =>
                     let slack: u64 = g_tasks[slot].persona.timer_slack_ns
                     format_into(@&out, "{slack}\n")
-                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => unreachable("fixed text renders above")
+                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => unreachable("fixed text renders above")
                 ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname => unreachable("fixed text renders above")
                 ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory does not render")
                 Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory does not render")
@@ -17755,7 +17792,7 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         ProcPagemap => read_pagemap(fd, va, count)
         ProcMem => move_mem(fd, va, count, MemWay.Read)
         ProcAuxv => read_auxv(fd, va, count)
-        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => read_rendered(fd, node, va, count)
+        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => read_rendered(fd, node, va, count)
         ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory is EISDIR above")
         Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory is EISDIR above")
         ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
@@ -17782,7 +17819,7 @@ fn write_synth(fd: i64, count: u64) -> i64
                 ProcMem => EINVAL
                 ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcPagemap | ProcAuxv | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => EBADF
                 ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname | ProcTimerSlack => EBADF
-                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard | EtcPasswd | EtcGroup => EBADF
+                ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard | EtcPasswd | EtcGroup => EBADF
                 ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
                 Dev | DevPts | Sys | SysFs | SysCgroup => EBADF
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
@@ -17827,7 +17864,7 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
         ProcMem | ProcAuxv | ProcMaps => open_inspecting(node, n, flags)
         ProcStatus | ProcStat | ProcStatm | ProcSmaps | ProcPagemap | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => install_node(node, n, flags)
         ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname | ProcTimerSlack => install_node(node, n, flags)
-        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => install_node(node, n, flags)
+        ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcIfInet6 | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => install_node(node, n, flags)
         ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n, flags)
         Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n, flags)
         DevNull | DevZero | DevFull | DevRandom | DevUrandom => install_node(node, n, flags)

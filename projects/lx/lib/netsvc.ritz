@@ -27,7 +27,7 @@
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
-import lib.dgram { Inbox }
+import lib.dgram { Inbox, inbox_empty }
 import lib.icmp {
     ECHO_DATA_MAX, ECHO_HEAD_BYTES, Echo, EchoHead, EchoQueue, SendRefusal, parse_echo, write_reply,
 }
@@ -216,7 +216,7 @@ struct WaitEnd
 pub struct NetService
     socks: [SOCK_CAP]HostSock
     pend: [PEND_ALL]u8
-    inbox: [SOCK_CAP]Inbox  # datagrams another socket on the port read
+    inbox: [SOCK_CAP]Inbox<Inet4>   # datagrams another socket on the port read
     binds: i64              # datagram ports bound so far
     handed: i64             # datagrams and replies put in an inbox so far
     echoes: EchoQueue
@@ -329,8 +329,21 @@ fn send_tcp<L: NetLink>(link: @&L, h: u32, bytes: [u8]) -> i64
     kick(link)
     sent
 
-fn send_udp<L: NetLink>(svc: @&NetService, link: @&L, id: i64, bytes: [u8], dst: Inet4) -> i64
-    let h: u32 = match udp_handle(svc, link, id, 0)
+# A datagram socket's handle for a send, on `port` when it opens it here:
+# the port the guest told its program, unless another on the machine has it.
+fn sending_handle<L: NetLink>(svc: @&NetService, link: @&L, id: i64, port: u16) -> Step
+    let got: Step = udp_handle(svc, link, id, port)
+    match got
+        Step.Failed(e) =>
+            if e != EADDRINUSE or port == 0
+                return got
+            udp_handle(svc, link, id, 0)
+        Step.Done | Step.Later => got
+
+fn send_udp<L: NetLink>(
+    svc: @&NetService, link: @&L, id: i64, bytes: [u8], dst: Inet4, port: u16
+) -> i64
+    let h: u32 = match sending_handle(svc, link, id, port)
         Step.Done(n) => n as u32
         Step.Later => return ETIMEDOUT
         Step.Failed(e) => return e
@@ -418,7 +431,7 @@ fn send_echo<L: NetLink>(
 
 fn send<L: NetLink>(svc: @&NetService, link: @&L, id: i64, head: @StageHead, bytes: [u8]) -> i64
     match head.kind
-        SockKind.Dgram => send_udp(svc, link, id, bytes, head.addr)
+        SockKind.Dgram => send_udp(svc, link, id, bytes, head.addr, (head.arg & 0xFFFF) as u16)
         SockKind.Ping | SockKind.Raw => send_echo(svc, link, id, head, bytes)
         SockKind.Stream =>
             match svc.socks[id].state
@@ -710,6 +723,10 @@ fn shutdown<L: NetLink>(svc: @&NetService, link: @&L, id: i64) -> i64
         if not park(link, deadline, true)
             return ETIMEDOUT
 
+# Why a listen or a bind finds no netd.
+fn unserved<L: NetLink>(link: @L) -> i64
+    if link.served_this_boot() then ENETDOWN else ENONET
+
 # Listen on `local`: the address with the port bound, or the negative errno.
 fn listen<L: NetLink>(svc: @&NetService, link: @&L, id: i64, local: Inet4) -> Result<Inet4, i64>
     match svc.socks[id].state
@@ -719,8 +736,7 @@ fn listen<L: NetLink>(svc: @&NetService, link: @&L, id: i64, local: Inet4) -> Re
         HostState.Listener(_) => return Err(EINVAL)
         HostState.Icmp => return Err(EINVAL)
     if not attach_service(svc, link)
-        let served: bool = link.served_this_boot()
-        return Err(if served then ENETDOWN else ENONET)
+        return Err(unserved(link))
     let deadline: i64 = link.now_ms() + CONNECT_MS
     loop
         match link.tcp_listen(local)
@@ -804,6 +820,8 @@ fn bind<L: NetLink>(svc: @&NetService, link: @&L, id: i64, local: Inet4, use: Po
                 return EADDRINUSE
             open_dgram(svc, id, held.handle)
         None =>
+            if not attach_service(svc, link)
+                return unserved(link)
             match udp_handle(svc, link, id, local.port)
                 Step.Done(_) => pass
                 Step.Later => return ETIMEDOUT
@@ -848,7 +866,7 @@ pub fn net_close<L: NetLink>(svc: @&NetService, link: @&L, id: i64)
                 if not park(link, deadline, false)
                     break
         HostState.Icmp => svc.echoes.forget(id)
-    svc.inbox[id] = Inbox.empty()
+    svc.inbox[id] = inbox_empty<Inet4>()
     svc.socks[id] = fresh_sock()
 
 # Release every handle the guest left open, and the link.

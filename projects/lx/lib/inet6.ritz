@@ -1,12 +1,12 @@
-# inet6: AF_INET6 addresses for a guest whose network is IPv4.
+# inet6: AF_INET6 addresses for a guest whose one IPv6 address is `::1`.
 #
-# A guest is a port on netd's lx0 bridge, which carries IPv4 alone. Its
-# AF_INET6 sockets work as Linux's do on a host with no IPv6 address: one
-# bound to `::` serves IPv4 peers, which it sees as `::ffff:a.b.c.d`, and
-# every other IPv6 address, `::1` too, is refused. With IPV6_V6ONLY it
-# takes no IPv4 peer, so no peer at all.
+# lxk serves `::1` itself, as it does 127/8. eth0 is a port on netd's lx0
+# bridge, which carries IPv4 alone, so every other IPv6 address answers as
+# on a Linux host with no address but `::1`. A socket bound to `::` serves
+# both networks: an IPv4 peer is `::ffff:a.b.c.d` to it. IPV6_V6ONLY keeps
+# IPv4 peers out, and `::1` ones in.
 #
-# lxk keeps every address as an Inet4 (lib.netcall); this is where a
+# lxk keeps every address as an InetAddr (lib.netcall); this is where a
 # sockaddr_in6 becomes one and back.
 
 import ritzlib.endian { endian_read_u16_be, endian_write_u16_be }
@@ -14,7 +14,7 @@ import ritzlib.net_addr { Ipv4Addr, Ipv6Addr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
-import lib.netcall { Inet4, SockError, AF_INET6 }
+import lib.netcall { Inet4, InetAddr, SockError, SockKind, AF_INET6 }
 
 pub const SOCKADDR_IN6_BYTES: i64 = 28
 # One without its scope id, the shortest Linux takes.
@@ -28,8 +28,33 @@ pub enum V6Only
     Off
     On
 
+# The networks an AF_INET6 socket can dial, by its options and address.
+pub enum Networks
+    Both
+    Ipv6                    # V6ONLY, or bound to `::1`
+    Ipv4                    # bound to a mapped address
+
+impl Networks
+    # What a socket with `only`, bound to `local`, can dial.
+    pub fn of(only: V6Only, local: Option<InetAddr>) -> Networks
+        match only
+            On => return Networks.Ipv6
+            Off => pass
+        match local
+            Some(at) =>
+                match at
+                    V4 => Networks.Ipv4
+                    Loop6 | Only6 => Networks.Ipv6
+                    Dual => Networks.Both
+            None => Networks.Both
+
+# The call that dials an address: Linux refuses some differently by it.
+pub enum Dialing
+    Connect(SockKind)
+    Send
+
 # The address and port a sockaddr_in6 names. Its flow label and scope id
-# mean nothing without an IPv6 network.
+# mean nothing to `::1`.
 pub struct SockAddr6
     ip: Ipv6Addr
     port: u16
@@ -49,46 +74,76 @@ impl SockAddr6
         Ok(SockAddr6 { ip: Ipv6Addr.from_bytes(ip), port: endian_read_u16_be(raw, SIN6_PORT) })
 
     # Where a bind to this address binds. Err(NoAddress) for an address the
-    # guest has not.
-    pub fn to_bind(self: @SockAddr6, only: V6Only) -> Result<Inet4, SockError>
-        if self.ip.is_unspecified()
-            return Ok(Inet4 { ip: [0, 0, 0, 0], port: self.port })
-        match self.ip.to_ipv4_mapped()
-            Some(v4) =>
-                match only
-                    Off => Ok(Inet4 { ip: v4.octets(), port: self.port })
-                    On => Err(SockError.BadAddr)
-            None => Err(SockError.NoAddress)
-
-    # Where a connect or a datagram to this address goes: `::` is the guest
-    # itself. Err(NoAddress) for `::1`, which the guest has not, and
-    # Err(NoRoute) for any other IPv6 address.
-    pub fn to_dial(self: @SockAddr6, only: V6Only) -> Result<Inet4, SockError>
-        if self.ip.is_loopback()
-            return Err(SockError.NoAddress)
+    # guest has not, Err(BadAddr) for one a bind takes only with a scope id
+    # or never.
+    pub fn to_bind(self: @SockAddr6, only: V6Only) -> Result<InetAddr, SockError>
         if self.ip.is_unspecified()
             return match only
-                Off => Ok(Inet4 { ip: [127, 0, 0, 1], port: self.port })
-                On => Err(SockError.NoAddress)
+                Off => Ok(InetAddr.Dual(self.port))
+                On => Ok(InetAddr.Only6(self.port))
+        if self.ip.is_loopback()
+            return Ok(InetAddr.Loop6(self.port))
         match self.ip.to_ipv4_mapped()
             Some(v4) =>
                 match only
-                    Off => Ok(Inet4 { ip: v4.octets(), port: self.port })
-                    On => Err(SockError.NoRoute)
-            None => Err(SockError.NoRoute)
+                    Off => Ok(InetAddr.V4(Inet4 { ip: v4.octets(), port: self.port }))
+                    On => Err(SockError.BadAddr)
+            None => Err(if self.needs_link() then SockError.BadAddr else SockError.NoAddress)
 
-# `addr` as a Linux sockaddr_in6 in the first SOCKADDR_IN6_BYTES of `out`:
-# `::` for 0.0.0.0, else `::ffff:a.b.c.d`. False when `out` is shorter.
-pub fn inet6_write(addr: Inet4, out: [u8]) -> bool
+    # Where `dialing` this address goes from a socket that can dial `nets`:
+    # `::` is the guest itself. Err(NoRoute) for a network the guest does not
+    # reach, or not from that socket; Err(Family) for `::1` from a socket
+    # bound to an IPv4 address.
+    pub fn to_dial(
+        self: @SockAddr6, nets: Networks, dialing: Dialing
+    ) -> Result<InetAddr, SockError>
+        let loopback: InetAddr = InetAddr.Loop6(self.port)
+        if self.ip.is_unspecified()
+            return match nets
+                Both | Ipv6 => Ok(loopback)
+                Ipv4 => Ok(InetAddr.V4(Inet4 { ip: [127, 0, 0, 1], port: self.port }))
+        if self.ip.is_loopback()
+            return match nets
+                Both | Ipv6 => Ok(loopback)
+                Ipv4 => Err(SockError.Family)
+        match self.ip.to_ipv4_mapped()
+            Some(v4) =>
+                let host: Inet4 = Inet4 { ip: v4.octets(), port: self.port }
+                match nets
+                    Both | Ipv4 => Ok(InetAddr.V4(host.dialed()))
+                    Ipv6 => Err(SockError.NoRoute)
+            None => Err(self.unreached(dialing))
+
+    # True for a link-local or multicast address, which names a place only
+    # on some link.
+    fn needs_link(self: @SockAddr6) -> bool
+        self.ip.is_link_local() or self.ip.is_multicast()
+
+    # Why `dialing` this address, which is neither the guest nor IPv4, fails.
+    fn unreached(self: @SockAddr6, dialing: Dialing) -> SockError
+        match dialing
+            Connect(kind) =>
+                let no_link: bool = if kind == SockKind.Stream
+                    self.ip.is_link_local()
+                else
+                    self.needs_link()
+                if no_link then SockError.BadAddr else SockError.NoRoute
+            Send => SockError.NoRoute
+
+# `addr` as a Linux sockaddr_in6 in the first SOCKADDR_IN6_BYTES of `out`,
+# an IPv4 address as `::ffff:a.b.c.d`. False when `out` is shorter.
+pub fn inet6_write(addr: InetAddr, out: [u8]) -> bool
     if out.len < SOCKADDR_IN6_BYTES
         return false
     for i in 0..SOCKADDR_IN6_BYTES
         out[i] = 0
     out[0] = AF_INET6 as u8
-    endian_write_u16_be(out, SIN6_PORT, addr.port)
-    if addr.is_any_host()
-        return true
-    let mapped: [IP6_BYTES]u8 = Ipv4Addr.from_octets(addr.ip).to_ipv4_mapped().to_bytes()
-    for j in 0..IP6_BYTES
-        out[SIN6_ADDR + j] = mapped[j]
+    endian_write_u16_be(out, SIN6_PORT, addr.port())
+    match addr
+        V4(a) =>
+            let mapped: [IP6_BYTES]u8 = Ipv4Addr.from_octets(a.ip).to_ipv4_mapped().to_bytes()
+            for j in 0..IP6_BYTES
+                out[SIN6_ADDR + j] = mapped[j]
+        Loop6 => out[SIN6_ADDR + IP6_BYTES - 1] = 1
+        Dual | Only6 => pass
     true
