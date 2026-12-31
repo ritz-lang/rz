@@ -16034,6 +16034,10 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
         # Get the enum name from the expression type
         enum_name = self._get_enum_name_from_expr(expr.expr)
         if not enum_name:
+            # An await driven in place is `unknown` to the typing pass
+            # (_await_type): the value it gave names its enum.
+            enum_name = self._enum_of_value(result_val)
+        if not enum_name:
             # Ritz-level words, as ritz1 says them: no Python
             # class name.
             raise self._err("Try operator requires a Result or an Option")
@@ -16723,6 +16727,13 @@ class LLVMEmitter(calls.CallEmitter, stmts.StmtEmitter, exprs.ExprEmitter,
             result = self.builder.select(is_i, ir.Constant(target_type, discs[i] & mask),
                                          result)
         return result
+
+    def _enum_of_value(self, val: ir.Value) -> Optional[str]:
+        """The enum `val` is a value of, by its LLVM type, or None."""
+        for name, (enum_type, _) in self.enum_types.items():
+            if val.type == enum_type:
+                return name
+        return None
 
     def _get_enum_name_from_expr(self, expr: rast.Expr) -> Optional[str]:
         """Get the enum type name if the expression has an enum type."""

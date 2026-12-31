@@ -34,7 +34,8 @@ ADELE_SCENARIO picks what a turn meets:
               running, and adele's hung limit stops steven with it
   live        one room with `--state`, run by svcd (adele_live/room.toml):
               a turn writes a file, edits it and runs a compound command
-              (adele_live/script.json, the stand-in's --script), then
+              (adele_live/script.json, the stand-in's --script); a chat and
+              pings that come while a turn runs are taken at once; then
               steven is killed and the next turn is answered, then adele is
               killed and svcd starts it again. Every turn is of one steven
               session, and the state file says so
@@ -100,14 +101,18 @@ LIVE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "adele_li
 LIVE_SESSION = r'"session": "[0-9]+"'
 # What the MEND turn's Bash call prints of the state file mid-turn
 LIVE_WORKING = re.compile(r'"connected": true, "turn": "working", ' + LIVE_SESSION)
-# adele writes its state file once per pass of its room loop, and a pass can
-# hold a read slice (1 s), so the session can reach the file after steven's
-# turn starts. The MEND call's @WAIT_FOR_SESSION@ waits out that lag: a loop
+# adele writes its state file once it has read the line that names the session,
+# which steven prints as his turn starts, so the session can reach the file
+# after that. The MEND call's @WAIT_FOR_SESSION@ waits out that lag: a loop
 # that looks once a second, LIVE_WAIT_TRIES times after the first look. It
 # counts with the shell's arguments: rzsh has no arithmetic, and `shift` fails
 # once none are left.
 LIVE_WAIT_TRIES = 10
 LIVE_WAIT_MARK = "@WAIT_FOR_SESSION@"
+LIVE_HOLD = "HOLD the bell"     # adele_live/script.json: a tool call that lasts seconds
+LIVE_HEARD = "adele: heard in a turn, to answer next: "
+LIVE_PINGS = 5
+LIVE_PONG_MS = 1000             # the most a pong may take while a turn runs
 
 
 def live_script(path: str = LIVE_SCRIPT) -> dict:
@@ -166,6 +171,16 @@ class Standin:
         errors = [f for f in got.get("frames", [])
                   if f.get("type") == "claude_thinking" and f.get("status") == "error"]
         return len(got.get("replies", [])) + len(errors)
+
+    def pong_ms(self, room: str) -> int | None:
+        """How long the room's adele takes to answer a ping; None for too long."""
+        return self.call("POST", "/standin/ping", {"room": room}).get("pong_ms")
+
+    def calling(self, room: str) -> int:
+        """The tool calls `room` has been shown."""
+        frames = self.call("GET", f"/standin/replies?room={room}").get("frames", [])
+        return len([f for f in frames if f.get("type") == "claude_tool_use"
+                    and f.get("status") == "executing"])
 
     def chat(self, room: str, text: str) -> int:
         return int(self.call("POST", "/standin/chat", {"room": room, "text": text}).get("delivered", 0))
@@ -277,6 +292,28 @@ def live_answered(standin: Standin, text: str, what: str) -> int:
                     "and its request holds the room's first chat", texts[-300:].encode())
 
 
+def live_overlap(run, standin: Standin) -> int:
+    """While a turn's tool runs, the room's chat and pings are taken at once."""
+    before, calls = len(standin.replies(LIVE_ROOM)), standin.calling(LIVE_ROOM)
+    standin.chat(LIVE_ROOM, LIVE_HOLD)
+    held = wait_until(lambda: standin.calling(LIVE_ROOM) > calls, TURN_S, 0.2)
+    if not held:
+        return _ok(False, "the held turn's tool call is shown", b"")
+    second = f"meanwhile {NO_TOOL}"
+    standin.chat(LIVE_ROOM, second)
+    pongs = [standin.pong_ms(LIVE_ROOM) for _ in range(LIVE_PINGS)]
+    log = run(f"cat {LIVE_DIR}/adele.log", None) or []
+    running = len(standin.replies(LIVE_ROOM)) == before
+    rc = _ok(running and any(line.startswith(LIVE_HEARD + second) for line in log),
+             "a chat that comes while a turn runs is heard in that turn",
+             "\n".join(log[-5:]).encode())
+    rc |= _ok(all(ms is not None and ms < LIVE_PONG_MS for ms in pongs),
+              f"each ping in that turn is answered within {LIVE_PONG_MS} ms ({pongs})", b"")
+    got = wait_until(lambda: len(standin.replies(LIVE_ROOM)) >= before + 2, TURN_S)
+    return rc | _ok(bool(got), "both chats are answered, one after the other",
+                    str(standin.replies(LIVE_ROOM)[before:]).encode())
+
+
 def live_room(run, standin: Standin) -> int:
     """One room's life: work, a killed steven, a killed adele."""
     run(f"mkdir -p {LIVE_DIR}", None)
@@ -297,6 +334,7 @@ def live_room(run, standin: Standin) -> int:
     rc |= _ok("The bell is mended." in shown, "the file holds the edit", str(shown).encode())
     rc |= live_settled(run, "", "after the turn")
     session = live_state(run).get("session", "")
+    rc |= live_overlap(run, standin)
 
     rc |= live_kill(run, "steven")
     rc |= live_answered(standin, "ring it again",

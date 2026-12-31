@@ -5459,7 +5459,7 @@ interrupted by a signal is retried, so `Err(Intr)` never escapes.
 | `fd_stdin` / `fd_stdout` / `fd_stderr` | `fn() -> Fd` | The standard streams, borrowed |
 | `fd_adopt` | `fn(raw: i32) -> Fd` | Own a raw descriptor (a socket, an inherited fd); `-1` gives a closed Fd |
 | `fd_borrow` | `fn(raw: i32) -> Fd` | Use a raw descriptor someone else owns and closes (a `Socket`'s fd, a caller's number): never close it |
-| `poll` | `fn(fds: Span<PollFd>, timeout_ms: i32) -> Result<i32, Errno>` | poll(2) on `PollFd { fd, events: POLLIN, revents: 0 }` entries: `Ok` = how many have events, `Ok(0)` on timeout (`-1` waits forever); a dead number is `POLLNVAL` in its revents; `Err(Intr)` on a signal. Linux |
+| `poll` | `fn(fds: Span<PollFd>, timeout_ms: i32) -> Result<i32, Errno>` | poll(2) on `PollFd { fd, events: POLLIN, revents: 0 }` entries: `Ok` = how many have events, `Ok(0)` on timeout (`-1` waits forever); a dead number is `POLLNVAL` in its revents; `Err(Intr)` on a signal. `PollFd.unwatched()` is an entry it skips, for a slot with nothing to wait for. Linux |
 
 | Method | Signature | Description |
 |--------|-----------|-------------|

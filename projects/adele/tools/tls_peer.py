@@ -15,6 +15,11 @@
 # carries `--secret`, and records the request's Authorization header in
 # history_auth. Each connection is served on a thread of its own, so the
 # history can be fetched while the room's websocket is open.
+# With `--ping-ms N`, the room sends a websocket ping N ms after each pong,
+# from its first chat on, and keeps the longest wait for a pong, in ms, in
+# worst_pong. `--history-ms N` answers the history after N ms. With
+# `--overlap yes` the later chat is sent as soon as the first turn's tool
+# call is shown, not once its lamp is out.
 # `--role trap` records any TCP connection and speaks nothing else: the
 # agent is never given this port, so a hit is a request to a second host.
 # `--bridge PORT` splices stdin and stdout onto 127.0.0.1:PORT, which is
@@ -279,6 +284,39 @@ def join_frame():
     return server_frame(1, json.dumps(value).encode("utf-8"))
 
 
+class Pings:
+    """The room's pings: one at a time, and the longest wait for a pong."""
+
+    def __init__(self, conn, every_ms, path):
+        self.conn = conn
+        self.every_s = every_ms / 1000.0
+        self.path = path
+        self.sent = None
+        self.due = time.monotonic()
+        self.worst_ms = 0
+
+    def tick(self):
+        now = time.monotonic()
+        if self.sent is not None:
+            self.waited(now)
+        elif now >= self.due:
+            self.sent = now
+            self.conn.sendall(server_frame(0x9, b"probe"))
+
+    def pong(self):
+        now = time.monotonic()
+        if self.sent is not None:
+            self.waited(now)
+        self.sent = None
+        self.due = now + self.every_s
+
+    def waited(self, now):
+        ms = int((now - self.sent) * 1000)
+        if ms > self.worst_ms or not os.path.exists(self.path):
+            self.worst_ms = max(ms, self.worst_ms)
+            write_file(self.path, "%d\n" % self.worst_ms)
+
+
 def lamp_out(value):
     return value.get("type") == "claude_thinking" and value.get("status") in ("complete", "error")
 
@@ -302,20 +340,32 @@ def do_websocket(conn, head, target, directory, sentence, ignored, turns, answer
         wait_for(wait_file)
     conn.sendall(chat_frame(sentence, None))
     left = turns
-    conn.settimeout(45)
+    ping_ms = int(arg("--ping-ms", "0"))
+    pings = Pings(conn, ping_ms, os.path.join(directory, "worst_pong")) if ping_ms else None
+    overlap = arg("--overlap", "") == "yes"
+    idle_since = time.monotonic()
+    conn.settimeout(ping_ms / 1000.0 if ping_ms else 45)
     pending = b""
     frames_path = os.path.join(directory, "frames")
     message_path = os.path.join(directory, "room_message")
     while True:
+        if pings is not None:
+            pings.tick()
         try:
             chunk = conn.recv(4096)
         except socket.timeout:
+            if time.monotonic() - idle_since < 45:
+                continue
             return False
         if not chunk:
             return False
+        idle_since = time.monotonic()
         pending += chunk
         frames, pending = take_frames(pending)
         for opcode, payload in frames:
+            if opcode == 0xA and pings is not None:
+                pings.pong()
+                continue
             append_file(frames_path, payload.decode("utf-8", "replace") + "\n")
             if opcode == 0x9:
                 conn.sendall(server_frame(0xA, payload))
@@ -327,6 +377,9 @@ def do_websocket(conn, head, target, directory, sentence, ignored, turns, answer
             reply = card_answer(value, answer)
             if reply is not None:
                 conn.sendall(reply)
+            if overlap and value.get("type") == "claude_tool_use":
+                overlap = False
+                conn.sendall(chat_frame(later or sentence, True))
             if value.get("type") == "claude_response" and value.get("partial") is False:
                 write_file(message_path, str(value.get("text")))
             if lamp_out(value):
@@ -336,6 +389,8 @@ def do_websocket(conn, head, target, directory, sentence, ignored, turns, answer
                     return True
                 if kill_pidfile != "":
                     kill_named(kill_pidfile)
+                if arg("--overlap", "") == "yes":
+                    continue
                 conn.sendall(chat_frame(later or sentence, True))
     return False
 
@@ -358,6 +413,7 @@ def handle(conn, directory, sentence, minted, short, ignored, turns, answer, lat
                             later, kill_pidfile, wait_file)
     if method == "GET" and path.startswith("/api/conversations/") and path.endswith("/messages/"):
         append_file(os.path.join(directory, "history_auth"), header(head, "authorization") + "\n")
+        time.sleep(int(arg("--history-ms", "0")) / 1000.0)
         room = path[len("/api/conversations/"):-len("/messages/")]
         send_http(conn, 200, "OK", history_body(room, secret), "Content-Type: application/json")
         return False

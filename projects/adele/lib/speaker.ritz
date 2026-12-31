@@ -1,6 +1,9 @@
 # Steven as the room's speaker: the process, the turn it answers, the chats
 # waiting behind it, and the session a restarted Steven takes up. Each step
-# returns the frames the room is to be sent, already redacted.
+# returns the frames the room is to be sent, already redacted, and `heard_by`
+# waits until there is a step to take.
+import ritzlib.async.runtime { any_ready, deadline_in }
+import ritzlib.fd { PollFd }
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
@@ -9,14 +12,15 @@ import ritzlib.option { Option }
 import ritzlib.span { Span, span_from_strview, span_from_vec }
 import ritzlib.string { String, string_from, string_from_bytes, string_new }
 import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
 
 import lib.approval { Asked, Pending, QUESTION_LIMIT_MS, Reply, Settled, asked_of }
 import lib.capabilities { Init, init_of }
-import lib.events { json_ping, restart_note, thinking_error }
+import lib.events { restart_note, thinking_error }
 import lib.history { Seed }
 import lib.model {
-    Model, StderrLines, child_env, env_views, model_drain, model_exited, model_read, model_report,
-    model_start, model_write,
+    Model, StderrLines, WATCHED, child_env, env_views, model_drain, model_exited, model_read,
+    model_report, model_start, model_write,
 }
 import lib.redact { redact }
 import lib.room { Room }
@@ -25,8 +29,8 @@ import lib.turn { Said, Turn, init_session }
 
 const MS_PER_S: i64 = 1000
 
-# The Linux agent's keep-alive interval.
-const PING_MS: i64 = 10000
+# How often a Steven whose exit is no fd is looked at while it is quiet.
+const EXIT_LOOK_MS: i64 = 1000
 
 # Steven, the turn it is answering, and the chats waiting behind it. Each
 # step returns the frames the room is to be sent, already redacted.
@@ -39,7 +43,6 @@ pub struct Speaker
     stderr: StderrLines      # Steven's stderr, cut into lines for --debug
     queue: Vec<String>
     heard: Instant           # Steven's last output, or the turn's start
-    pinged: Instant
     waiting: Option<Pending> # the card Steven is blocked on
     session: String          # Steven's, from its init line or an earlier adele; "" before one
     greeted: bool            # this Steven has printed its init line
@@ -47,6 +50,7 @@ pub struct Speaker
     seeding: bool            # this Steven started fresh: its first chat carries the room's history
     why: String              # why the last Steven was stopped; "" before one was
     retry: bool              # its resume failed in a turn: a fresh Steven is to take the turn
+    watched: [WATCHED]PollFd # what `heard_by` waits for of Steven's
 
 impl Speaker
     # No Steven yet, no turn, and nothing queued. The first Steven resumes
@@ -61,7 +65,6 @@ impl Speaker
             stderr: StderrLines.new(),
             queue: vec_new<String>(),
             heard: Instant.now(),
-            pinged: Instant.now(),
             waiting: None,
             session: string_from(session),
             greeted: false,
@@ -69,6 +72,7 @@ impl Speaker
             seeding: false,
             why: string_new(),
             retry: false,
+            watched: [PollFd.unwatched(); WATCHED],
         }
 
     # True while a turn is being answered.
@@ -119,7 +123,7 @@ impl Speaker
 
     # Light the lamp and give Steven the chat `asked`, after the room's
     # history `seed` when this Steven starts fresh.
-    pub fn begin(self: @&Speaker, room: @Room, asked: String, seed: @Seed) -> Vec<String>
+    pub async fn begin(self: @&Speaker, room: @Room, asked: String, seed: @Seed) -> Vec<String>
         let heard: String = room.scrub(asked.as_view())
         eprint("adele: heard {heard.as_view()}\n")
         let turn: Turn = Turn.new(self.model_name.as_view())
@@ -131,12 +135,12 @@ impl Speaker
         self.turn = Some(turn)
         self.asked = asked
         self.heard = Instant.now()
-        self.give_turn(room, seed, @&out)
+        await self.give_turn(room, seed, @&out)
         out
 
     # The turn whose Steven could not resume its session, given to a fresh
     # one with the room's history `seed`.
-    pub fn retry_turn(self: @&Speaker, room: @Room, seed: @Seed) -> Vec<String>
+    pub async fn retry_turn(self: @&Speaker, room: @Room, seed: @Seed) -> Vec<String>
         self.retry = false
         var out: Vec<String> = vec_new<String>()
         if not self.busy()
@@ -146,14 +150,14 @@ impl Speaker
             out.push(thinking_error("steven did not start"))
             return out
         self.heard = Instant.now()
-        self.give_turn(room, seed, @&out)
+        await self.give_turn(room, seed, @&out)
         out
 
     # Write the turn's chat to Steven, after `seed` when it starts fresh,
     # and tell the room why and how it was restarted, if it was. A Steven
     # resuming a session that cannot take the chat before its init line has
     # failed to resume: the turn goes to a fresh one.
-    fn give_turn(self: @&Speaker, room: @Room, seed: @Seed, out: @&Vec<String>)
+    async fn give_turn(self: @&Speaker, room: @Room, seed: @Seed, out: @&Vec<String>)
         let asked: StrView = self.asked.as_view()
         let prompt: String = if self.seeding then seed.prompt(asked) else string_from(asked)
         if self.why.len() != 0
@@ -173,21 +177,24 @@ impl Speaker
             if self.resumed and not self.greeted
                 self.resume_failed()
             else
-                out.push(self.lost(room))
+                let error: String = await self.lost(room)
+                out.push(error)
 
     # What Steven said since the last call, as frames; and the error frame
     # for a Steven that has exited in a turn or gone quiet past the room's
     # limit. A Steven that exits between turns is restarted by the next.
-    pub fn listen(self: @&Speaker, room: @Room) -> Vec<String>
+    pub async fn listen(self: @&Speaker, room: @Room) -> Vec<String>
         var ended: bool = false
         var said: String = string_new()
         match @&self.model
             Some(model) =>
+                # Looked for first: what it said before it exited is then read.
+                let gone: bool = model_exited(model) or model.flush().is_err()
                 said = model_drain(model)
                 let pulled: Pulled = pull_model(model, @&self.lines)
                 if pulled.any
                     self.heard = Instant.now()
-                ended = pulled.ended or model_exited(model)
+                ended = pulled.ended or gone
             None => return vec_new<String>()
         if room.debug
             self.echo(room, said.as_view())
@@ -197,7 +204,7 @@ impl Speaker
                 self.resume_failed()
                 return out
             let in_turn: bool = self.busy()
-            let frame: String = self.lost(room)
+            let frame: String = await self.lost(room)
             if in_turn
                 out.push(frame)
             return out
@@ -207,12 +214,47 @@ impl Speaker
         match expired
             Some(settled) =>
                 eprint("adele: nobody answered the card in time: denied\n")
-                self.answer(room, settled, @&out)
+                await self.answer(room, settled, @&out)
             None => pass
-        match self.overdue(room)
-            Some(seconds) => out.push(self.stop_hung(room, seconds))
+        let silent: Option<i64> = self.overdue(room)
+        match silent
+            Some(seconds) =>
+                let error: String = await self.stop_hung(room, seconds)
+                out.push(error)
             None => pass
         out
+
+    # When the next step is due with nothing more heard: the card or the
+    # silence that runs out first, or a look at a Steven whose exit is not
+    # heard. None when only Steven or the room can bring one.
+    pub fn next_step(self: @&Speaker, room: @Room) -> Option<Instant>
+        var due: Option<Instant> = None
+        match @&self.model
+            Some(model) =>
+                if not model.exit_is_heard()
+                    due = Some(deadline_in(duration_ms(EXIT_LOOK_MS)))
+            None => return None
+        match @self.waiting
+            Some(pending) => return Some(sooner(pending.deadline(), due))
+            None => pass
+        if not self.busy()
+            return due
+        match room.hung_ms
+            Some(limit) => Some(sooner(self.heard.saturating_add(duration_ms(limit)), due))
+            None => due
+
+    # Name what `heard_by` waits for: the Steven running now.
+    pub fn watch(self: @&Speaker)
+        self.watched = match @&self.model
+            Some(model) => model.watch()
+            None => [PollFd.unwatched(); WATCHED]
+
+    # A poll source: Pending until the Steven last watched says something,
+    # exits or takes more of its input, or `due` passes.
+    pub fn heard_by(self: @&Speaker, due: Option<Instant>) -> Option<()>
+        match any_ready(@self.watched, due)
+            Some(_) => Some(())
+            None => None
 
     # Log each line of Steven's stderr that `said` finishes, redacted.
     fn echo(self: @&Speaker, room: @Room, said: StrView)
@@ -228,16 +270,16 @@ impl Speaker
         if not self.busy() or self.waiting.is_some()
             return None
         let limit: i64 = room.hung_ms?
-        if self.heard.elapsed().as_millis() > limit then Some(limit / MS_PER_S) else None
+        if self.heard.elapsed().as_millis() >= limit then Some(limit / MS_PER_S) else None
 
     # Stop a Steven silent for `seconds`, and its turn, logging the last
     # of its stderr; the error frame.
-    fn stop_hung(self: @&Speaker, room: @Room, seconds: i64) -> String
+    async fn stop_hung(self: @&Speaker, room: @Room, seconds: i64) -> String
         var why: String = string_new()
         format_into(@&why, "it was silent for {seconds} s")
         eprint("adele: steven did not answer: {why.as_view()}, stopped\n")
         let report: String = match @&self.model
-            Some(model) => model_report(model)
+            Some(model) => await model_report(model)
             None => string_from("steven exited")
         let shown: String = room.scrub(report.as_view())
         eprint("adele: {shown.as_view()}\n")
@@ -302,7 +344,7 @@ impl Speaker
         self.waiting = Some(asked.pending)
 
     # The room's `reply`, given to Steven when it answers the card waiting.
-    pub fn settle(self: @&Speaker, room: @Room, reply: @Reply) -> Vec<String>
+    pub async fn settle(self: @&Speaker, room: @Room, reply: @Reply) -> Vec<String>
         var out: Vec<String> = vec_new<String>()
         let settled: Option<Settled> = match @self.waiting
             Some(pending) => pending.settle(reply)
@@ -310,19 +352,20 @@ impl Speaker
         match settled
             Some(s) =>
                 eprint("adele: the room answered the card\n")
-                self.answer(room, s, @&out)
+                await self.answer(room, s, @&out)
             None => pass
         out
 
     # Give Steven how the card ended, close it, and send the room its frames.
-    fn answer(self: @&Speaker, room: @Room, settled: Settled, out: @&Vec<String>)
+    async fn answer(self: @&Speaker, room: @Room, settled: Settled, out: @&Vec<String>)
         self.waiting = None
         self.heard = Instant.now()
         let written: bool = self.tell_steven(settled.line.as_view())
         for i in 0..settled.frames.len
             out.push(room.scrub(settled.frames[i].as_view()))
         if not written and self.busy()
-            out.push(self.lost(room))
+            let error: String = await self.lost(room)
+            out.push(error)
 
     # Deny the card waiting, if there is one, saying `why`.
     # A Steven that cannot read it is gone already; nothing is allowed.
@@ -353,9 +396,9 @@ impl Speaker
 
     # Steven is gone: log why, end its turn, and give the error frame for
     # the room. The next chat starts a new Steven, and says why.
-    fn lost(self: @&Speaker, room: @Room) -> String
+    async fn lost(self: @&Speaker, room: @Room) -> String
         let report: String = match @&self.model
-            Some(model) => model_report(model)
+            Some(model) => await model_report(model)
             None => string_from("steven exited")
         self.model = None
         self.turn = None
@@ -366,12 +409,11 @@ impl Speaker
         self.why = string_from(if first.ends_with(":") then first.take(first.len - 1) else first)
         thinking_error(shown.as_view())
 
-    # A JSON ping every PING_MS, as the Linux agent sends.
-    pub fn keep_alive(self: @&Speaker) -> Option<String>
-        if self.pinged.elapsed().as_millis() < PING_MS
-            return None
-        self.pinged = Instant.now()
-        Some(json_ping())
+# The earlier of `at` and `other`, None standing for never.
+fn sooner(at: Instant, other: Option<Instant>) -> Instant
+    match other
+        Some(o) => if at.duration_since(o).is_some() then o else at
+        None => at
 
 struct Lines
     pending: String

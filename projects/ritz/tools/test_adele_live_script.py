@@ -1,8 +1,8 @@
 """The adele live boot's MEND turn waits, bounded, for the session.
 
-adele writes its state file once per pass of its room loop, and a pass can
-hold a read slice, so the session can reach the file after steven's turn
-starts. projects/indium/tools/adele_session.py renders adele_live/script.json's
+adele writes its state file once it has read the line that names the session,
+so the session can reach the file after steven's turn starts.
+projects/indium/tools/adele_session.py renders adele_live/script.json's
 @WAIT_FOR_SESSION@ into an `until rg -q LIVE_SESSION ...; do ... done` loop
 before the read, which ends after LIVE_WAIT_TRIES turns, and its boot check
 wants LIVE_WORKING in what was read.

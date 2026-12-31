@@ -13,6 +13,9 @@
 #   tasks        one task reads the fixture's /slow over libnet.blocking, the
 #                reply five seconds away, while another reads a typed line:
 #                the line is read first, and the reply still comes
+#   reads        two tasks each await a /slow reply, the second asked for
+#                SECOND_READ_MS after the first: each has its own when it
+#                comes, the first not held until the second's
 #
 # Prints "[net_wait_test] <check> PASS: ..." per check, then "[net_wait_test]
 # ALL PASSED" and exits 0; or "[net_wait_test] FAIL: <why>" and exits 1.
@@ -26,6 +29,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.strview { StrView }
+import ritzlib.time { sleep_ms }
 import driver_abi.wait { EVENT_DATA }
 import libnet.blocking { BlockingTcp, net_attach, wait_for_service }
 import libnet.error { NetError }
@@ -43,6 +47,10 @@ const HEARD_PARK_MS: i64 = 20000
 const HEARD_LIMIT_MS: i64 = 10000
 const CONNECT_TIMEOUT_MS: i64 = 10000
 const REPLY_TIMEOUT_MS: i64 = 30000
+# How long after the first /slow request the second is made, and the least the
+# first reply comes before the second.
+const SECOND_READ_MS: i64 = 2000
+const READS_APART_MS: i64 = 1000
 const LINE_MAX: i64 = 64
 const REPLY_MAX: i64 = 256
 
@@ -65,6 +73,7 @@ enum WaitFail
     NoReply                         # the host closed without a byte
     Reply(NetError)
     LineAfterReply(i64, i64)        # ms into the run: the line, the reply
+    ReadHeldUp(i64, i64)            # ms into the run: the first reply, the second
 
 impl WaitFail
     fn report(self: @WaitFail)
@@ -91,6 +100,9 @@ impl WaitFail
             LineAfterReply(line, reply) =>
                 print("[net_wait_test] FAIL: the line was read at {line} ms, ")
                 print("after the reply at {reply} ms\n")
+            ReadHeldUp(first, second) =>
+                print("[net_wait_test] FAIL: the first reply was read at {first} ms, ")
+                print("the second at {second} ms\n")
 
 # Ask the test for a line: it types one a second later.
 fn ask()
@@ -223,14 +235,46 @@ fn tasks_check(port: u16) -> Result<(), WaitFail>
     let line: i64 = match run.line_ms
         Some(ms) => ms
         None => return Err(WaitFail.NoLine)
-    let reply: i64 = match run.reply
-        Came(ms) => ms
-        Empty => return Err(WaitFail.NoReply)
-        Failed(e) => return Err(WaitFail.Reply(e))
-        Waiting => return Err(WaitFail.Stuck)
+    let reply: i64 = came_at(run.reply)?
     if line >= reply
         return Err(WaitFail.LineAfterReply(line, reply))
     print("[net_wait_test] tasks PASS: the line was read at {line} ms, the reply at {reply} ms\n")
+    Ok(())
+
+async fn receive_reply(began: Instant, stream: @&BlockingTcp, reply: @&Reply)
+    var buf: [REPLY_MAX]u8
+    *reply = match await stream.receive(@buf)
+        Ok(n) => if n > 0 then Reply.Came(began.elapsed().as_millis()) else Reply.Empty
+        Err(e) => Reply.Failed(e)
+
+# When `reply` came, in ms into the run.
+fn came_at(reply: Reply) -> Result<i64, WaitFail>
+    match reply
+        Came(ms) => Ok(ms)
+        Empty => Err(WaitFail.NoReply)
+        Failed(e) => Err(WaitFail.Reply(e))
+        Waiting => Err(WaitFail.Stuck)
+
+fn reads_check(port: u16) -> Result<(), WaitFail>
+    var early: BlockingTcp = slow_stream(port)?
+    sleep_ms(SECOND_READ_MS)
+    var late: BlockingTcp = slow_stream(port)?
+    let began: Instant = Instant.now()
+    var first: Reply = Reply.Waiting
+    var second: Reply = Reply.Waiting
+    var rt: Runtime = Runtime.new()
+    var reading_first = receive_reply(began, @&early, @&first)
+    var reading_second = receive_reply(began, @&late, @&second)
+    rt.spawn(@&reading_first)
+    rt.spawn(@&reading_second)
+    match rt.run_spawned()
+        Ok(_) => pass
+        Err(_) => return Err(WaitFail.Stuck)
+    let first_ms: i64 = came_at(first)?
+    let second_ms: i64 = came_at(second)?
+    if first_ms + READS_APART_MS > second_ms
+        return Err(WaitFail.ReadHeldUp(first_ms, second_ms))
+    print("[net_wait_test] reads PASS: the replies were read at {first_ms} and {second_ms} ms\n")
     Ok(())
 
 fn port_of(args: Span<StrView>) -> Result<u16, WaitFail>
@@ -255,7 +299,8 @@ fn park_checks() -> Result<(), WaitFail>
 fn run_checks(args: Span<StrView>) -> Result<(), WaitFail>
     let port: u16 = port_of(args)?
     park_checks()?
-    tasks_check(port)
+    tasks_check(port)?
+    reads_check(port)
 
 pub fn main(args: Span<StrView>) -> i32
     match run_checks(args)

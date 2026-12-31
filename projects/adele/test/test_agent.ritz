@@ -27,6 +27,10 @@ import ritzlib.strview { StrView }
 import ritzlib.testlib { exec_capture, expect_write, sandbox_path }
 import ritzlib.time { sleep_ms }
 
+import http.stream { Stream, StreamError }
+import http.tcp { TcpStream }
+import http.tls { TlsConn, Trust, secure_conn }
+
 import lib.state { AgentState, Work, parse_state }
 
 const SENTENCE: StrView = "The harbour bell rings at noon."
@@ -162,17 +166,24 @@ struct Told
     log: String                 # adele's own
     frames: String              # what the room was sent
     asked: String               # Steven's requests, one a line
+    worst_pong: i64             # the room's longest wait for a pong, in ms; -1 with no pings
 
-# How one_room runs Steven: the built one, or a fixture that wraps it; and
-# the file the room peer waits for before it chats, or "".
+# How one_room runs Steven: the built one, or a fixture that wraps it; the
+# file the room peer waits for before it chats, or ""; the chat of a second
+# turn, or ""; and how the room tries the agent meanwhile.
 struct Stevens
     fixture: StrView
     wait_file: StrView
+    later: StrView
+    probe: Probe
 
 fn plain_steven() -> Stevens
-    Stevens { fixture: "", wait_file: "" }
+    Stevens { fixture: "", wait_file: "", later: "", probe: no_probe() }
 
-# Start adele on `state`, let the room chat `sentence` once, and wait for
+fn no_told() -> Told
+    Told { log: string_new(), frames: string_new(), asked: string_new(), worst_pong: -1 }
+
+# Start adele on `state`, let the room chat `sentence`, and wait for
 # adele to end with the room. Steven looks at the state file in its turn.
 [[test_helper]]
 fn one_room(
@@ -187,14 +198,14 @@ fn one_room(
     expect_write(replies.as_view(), look_replies(state).as_view())
     expect_write(account.as_view(), "CLAUDE_CODE_OAUTH_TOKEN=unused\n")
     let peer: PeerArgs = PeerArgs {
-        sentence: sentence, later: "", turns: 1, answer: "none", kill_pidfile: "", secret: TOKEN,
-        wait_file: how.wait_file,
+        sentence: sentence, later: how.later, turns: if how.later.is_empty() then 1 else 2,
+        answer: "none", kill_pidfile: "", secret: TOKEN, wait_file: how.wait_file, probe: how.probe,
     }
     var room: Running = match spawn_peer(python_bin().as_view(), peer_script().as_view(), "room", dir, @peer)
         Ok(proc) => proc
         Err(_) =>
             assert false, "the room peer started"
-            return Told { log: string_new(), frames: string_new(), asked: string_new() }
+            return no_told()
     defer room.cleanup()
     let port: String = wait_text(path_join(dir, "port").as_view(), 10000)
     var extra: Vec<String> = vec_new<String>()
@@ -228,10 +239,13 @@ fn one_room(
             log.push_bytes(span_from_vec<u8>(@got.out))
             let frames: String = read_file(path_join(dir, "frames").as_view()).unwrap_or(string_new())
             let asked: String = read_file(requests.as_view()).unwrap_or(string_new())
-            Told { log: log, frames: frames, asked: asked }
+            let pong_file: String = path_join(dir, "worst_pong")
+            let pong: String = read_file(pong_file.as_view()).unwrap_or(string_new())
+            let worst: i64 = pong.as_view().trim().parse_i64().unwrap_or(-1)
+            Told { log: log, frames: frames, asked: asked, worst_pong: worst }
         Err(_) =>
             assert false, "adele runs"
-            Told { log: string_new(), frames: string_new(), asked: string_new() }
+            no_told()
 
 # The host that runs adele reads its state file, and an adele started on the
 # file of one that ended goes on with the same Steven session.
@@ -281,12 +295,121 @@ fn test_agent_replaces_a_resumed_steven_gone_before_its_chat() -> i32
     defer remove_dir_all(base.as_view())
     let state: String = stale_state(base.as_view())
     let deaf: String = path_join(base.as_view(), "deaf")
-    let how: Stevens = Stevens { fixture: "deaf_steven.sh", wait_file: deaf.as_view() }
+    let how: Stevens = Stevens {
+        fixture: "deaf_steven.sh", wait_file: deaf.as_view(), later: "", probe: no_probe(),
+    }
     let dir: String = path_join(base.as_view(), "one")
     let told: Told = one_room(dir.as_view(), base.as_view(), state.as_view(), SENTENCE, how)
     assert told.log.as_view().contains("session 42 could not be resumed"), "the log says so"
     assert told.log.as_view().contains("adele: replied The bell was heard."), "the chat is answered"
     assert not told.frames.as_view().contains("\"status\": \"error\""), "the turn did not fail"
+    0
+
+# The longest a ping may wait: well under each stall the tests below make,
+# and well over what a loaded host adds.
+const PONG_LIMIT_MS: i64 = 700
+
+# A room that pings adele every few milliseconds, and `later` as its second chat.
+fn pinging(fixture_name: StrView, later: StrView) -> Stevens
+    let probe: Probe = Probe { ping_ms: 20, history_ms: 0, overlap: false }
+    Stevens { fixture: fixture_name, wait_file: "", later: later, probe: probe }
+
+[[test_helper]]
+fn assert_pongs_prompt(told: @Told)
+    assert told.worst_pong >= 0, "the room had pongs"
+    assert told.worst_pong < PONG_LIMIT_MS, "every ping is answered in time"
+
+# One pinging room, in a scratch directory `name`, which chats `sentence`.
+[[test_helper]]
+fn pinging_room(name: StrView, sentence: StrView, how: Stevens) -> Told
+    let base: String = sandbox_path("adele", name)
+    defer remove_dir_all(base.as_view())
+    assert mkdir_all(base.as_view()).is_ok(), "the scratch directory was made"
+    let state: String = path_join(base.as_view(), "adele.state")
+    let dir: String = path_join(base.as_view(), "one")
+    let told: Told = one_room(dir.as_view(), base.as_view(), state.as_view(), sentence, how)
+    told
+
+[[test]]
+fn test_agent_hears_a_chat_and_pings_while_steven_works() -> i32
+    var how: Stevens = pinging("", LATER)
+    how.probe.overlap = true
+    let told: Told = pinging_room("midturn", SENTENCE, how)
+    let log: StrView = told.log.as_view()
+    let queued: i64 = log.find("adele: heard in a turn, to answer next: Ring it once more.")
+    assert queued < log.len, "the second chat is heard"
+    assert queued < log.find("adele: replied The bell was heard."), "while the first is answered"
+    assert log.rfind("adele: heard Ring it once more.") > queued, "and is taken after it"
+    assert_pongs_prompt(@told)
+    0
+
+[[test]]
+fn test_agent_answers_pings_while_the_history_is_fetched() -> i32
+    var how: Stevens = pinging("", "")
+    how.probe.history_ms = 2000
+    let told: Told = pinging_room("history", SENTENCE, how)
+    assert told.log.as_view().contains("adele: replied The bell was heard."), "the chat is answered"
+    assert_pongs_prompt(@told)
+    0
+
+# The first Steven ends its output in its turn and is seconds in exiting.
+[[test]]
+fn test_agent_answers_pings_while_a_dead_steven_is_collected() -> i32
+    let told: Told = pinging_room("collect", SENTENCE, pinging("fading_steven.sh", LATER))
+    assert told.frames.as_view().contains("steven exited with status 3"), "the room is told why"
+    assert told.log.as_view().contains("adele: replied The bell was heard."), "the next is answered"
+    assert_pongs_prompt(@told)
+    0
+
+# A chat longer than a pipe holds, for a Steven that is seconds in reading.
+[[test]]
+fn test_agent_answers_pings_while_steven_does_not_read() -> i32
+    var long: String = string_from("The bell")
+    for i in 0..100000
+        long.push('.')
+    let told: Told = pinging_room("slow", long.as_view(), pinging("slow_steven.sh", ""))
+    let log: StrView = told.log.as_view()
+    assert log.contains("adele: replied The bell was heard."), "steven has the whole chat"
+    assert told.asked.as_view().contains(long.as_view()), "to its last byte"
+    assert_pongs_prompt(@told)
+    0
+
+# adele bounds the handshake and then waits for the room without a limit: it
+# sets both on the TCP stream its TLS session runs over.
+[[test]]
+fn test_the_carrier_of_a_tls_session_bounds_its_reads() -> i32
+    let base: String = sandbox_path("adele", "carrier")
+    defer remove_dir_all(base.as_view())
+    assert mkdir_all(base.as_view()).is_ok(), "the scratch directory was made"
+    let python: String = python_bin()
+    let script: String = peer_script()
+    let program: StrView = python.as_view()
+    var room: Running = match spawn_peer(program, script.as_view(), "room", base.as_view(), @trap_args())
+        Ok(proc) => proc
+        Err(_) =>
+            assert false, "the room peer started"
+            return 1
+    defer room.cleanup()
+    let port_text: String = wait_text(path_join(base.as_view(), "port").as_view(), 10000)
+    let port: i64 = port_text.as_view().parse_i64().unwrap_or(0)
+    let tcp: TcpStream = match await TcpStream.connect_timeout("127.0.0.1", port as i32, 5000)
+        Ok(open) => open
+        Err(_) =>
+            assert false, "the peer accepts"
+            return 1
+    var conn: TlsConn<TcpStream> = match await secure_conn(tcp, "127.0.0.1", Trust.Insecure)
+        Ok(secured) => secured
+        Err(_) =>
+            assert false, "the peer speaks TLS"
+            return 1
+    conn.carrier().set_timeout(50)
+    var buf: [16]u8
+    let quiet: Result<i64, StreamError> = await conn.read(@buf)
+    match quiet
+        Ok(_) =>
+            assert false, "the peer waits for a request"
+        Err(why) =>
+            assert why.describe().eq(Errno.Again.message()), "the read ran out of its bound"
     0
 
 # Killed while connected, adele leaves a state that says so. The next one
@@ -446,6 +569,7 @@ fn run_agent(mode: Mode) -> i32
     let peer: PeerArgs = PeerArgs {
         sentence: SENTENCE, later: later, turns: turns, answer: answer_of(mode),
         kill_pidfile: pidfile.as_view(), secret: secret, wait_file: "",
+        probe: no_probe(),
     }
     var room: Running = match spawn_peer(python.as_view(), script.as_view(), "room", room_dir.as_view(), @peer)
         Ok(proc) => proc
@@ -868,11 +992,21 @@ struct PeerArgs
     kill_pidfile: StrView       # who is killed before each later chat, or ""
     secret: StrView             # carried in the room's history
     wait_file: StrView          # what the first chat waits for, or ""
+    probe: Probe
+
+# How the room tries an agent that is at work.
+struct Probe
+    ping_ms: i64                # between a pong and the next ping, or 0 for no pings
+    history_ms: i64             # how long the history takes to answer
+    overlap: bool               # the later chat comes during the first turn's tool call
+
+fn no_probe() -> Probe
+    Probe { ping_ms: 0, history_ms: 0, overlap: false }
 
 fn trap_args() -> PeerArgs
     PeerArgs {
         sentence: "", later: "", turns: 1, answer: "none", kill_pidfile: "", secret: "",
-        wait_file: "",
+        wait_file: "", probe: no_probe(),
     }
 
 fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, args: @PeerArgs) -> Result<Running, Errno>
@@ -902,6 +1036,17 @@ fn spawn_peer(python: StrView, script: StrView, role: StrView, dir: StrView, arg
     cmd.arg(args.answer)
     cmd.arg("--wait-file")
     cmd.arg(args.wait_file)
+    var ping_text: String = string_new()
+    format_into(@&ping_text, "{args.probe.ping_ms}")
+    cmd.arg("--ping-ms")
+    cmd.arg(ping_text.as_view())
+    var history_text: String = string_new()
+    format_into(@&history_text, "{args.probe.history_ms}")
+    cmd.arg("--history-ms")
+    cmd.arg(history_text.as_view())
+    if args.probe.overlap
+        cmd.arg("--overlap")
+        cmd.arg("yes")
     start_child(@&cmd)
 
 fn wait_text(path: StrView, limit_ms: i64) -> String

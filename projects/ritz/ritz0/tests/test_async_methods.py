@@ -192,6 +192,56 @@ pub fn main() -> i32
             total += over
     total - 7
 """, 0),
+    # `?` on an await in place: a fn's, a method's, a generic fn's Result, and
+    # an Option; an Err and a None leave the fn they are in.
+    "m06_try_in_place": ("""\
+struct Gate
+    limit: i32
+
+impl Gate
+    pub async fn admit(self: @Gate, n: i32) -> Result<i32, i32>
+        if n > self.limit
+            return Err(n - self.limit)
+        Ok(n)
+
+async fn doubled(n: i32) -> Result<i32, i32>
+    let t: i32 = await tick()
+    Ok(n + n + t)
+
+async fn first<S: Source>(s: @&S) -> Result<i32, i32>
+    match await s.next()
+        Some(v) => Ok(v)
+        None => Err(70)
+
+fn run(g: @Gate, n: i32) -> Result<i32, i32>
+    var c: Fixed = Fixed { value: 5, given: false }
+    let a: i32 = (await g.admit(n))?
+    var kept = doubled(a)
+    let b: i32 = (await kept)?
+    let v: i32 = (await first<Fixed>(@&c))?
+    Ok(b + v)
+
+fn twice(c: @&Fixed) -> Option<i32>
+    let a: i32 = (await c.next())?
+    let b: i32 = (await c.next())?
+    Some(a + b)
+
+pub fn main() -> i32
+    let g: Gate = Gate { limit: 10 }
+    var total: i32 = 0
+    match run(@g, 2)
+        Ok(v) =>
+            total += v
+        Err(_) => return 1
+    match run(@g, 12)
+        Ok(_) => return 2
+        Err(over) =>
+            total += over
+    var c: Fixed = Fixed { value: 5, given: false }
+    if twice(@&c).is_some()
+        return 3
+    total - 14
+""", 0),
     # An async method of a generic impl, awaiting an async trait method
     # through `self.inner`.
     "g01_generic_impl": ("""\
