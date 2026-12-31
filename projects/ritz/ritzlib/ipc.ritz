@@ -229,6 +229,23 @@ pub struct Client
     grant: u32              # the grant word of the capability it connected with
     service: u32            # the service it asked for: the id service_serve gave
 
+# What the kernel tells the process that holds a service's name
+# (ritzlib.service's service_hold). A service is the id service_hold gave.
+pub enum NameEvent
+    Wanted(u32)             # the first connect to this service since it was held
+    Served(NameServer)      # a server took a seat on it
+
+# A process that took a service's active or standby seat.
+pub struct NameServer
+    service: u32
+    pid: u32
+
+# What a supervisor's wait gave: the clients of the services it serves, and
+# what became of the names it holds, each in order.
+pub struct Arrivals
+    clients: Vec<Client>
+    names: Vec<NameEvent>
+
 # What a wait watches: channel endpoints this process receives on, its pipe
 # and pty fds, shared memory it holds, a virtual machine it made, a device
 # interrupt it owns, and optionally its fd 0, the input device and its
@@ -389,8 +406,14 @@ impl Watch
     # order, and none when something else ended the wait. Watch their
     # channels from the next wait on. wait's errors.
     pub fn wait_clients(self: @Watch, timeout: Duration) -> Result<Vec<Client>, Errno>
+        Ok(self.wait_arrivals(timeout)?.clients)
+
+    # wait_clients for a process that also holds names (ritzlib.service's
+    # service_hold): a connect to one of them or a server for it ends the
+    # wait too. wait's errors.
+    pub fn wait_arrivals(self: @Watch, timeout: Duration) -> Result<Arrivals, Errno>
         let woke: Woke = platform_wait(self, wait_ms(timeout), wait_flags(self))?
-        Ok(woke.clients)
+        Ok(woke.arrivals)
 
 [[target_os = "harland"]]
 fn platform_send(handle: u64, msg: @Message) -> i64
@@ -445,8 +468,11 @@ const WAIT_INPUT: u32 = 1
 const WAIT_STDIN: u32 = 2
 const WAIT_CHILD: u32 = 4
 const WAIT_KEEP_INBOX: u32 = 8
-# WaitEvent.bits: a client connected, and `handle` is its channel.
+# WaitEvent.bits: a client connected, and `handle` is its channel; a held
+# name is wanted; the process `grant` serves a held name.
 const EVENT_ATTACH: u32 = 64
+const EVENT_WANTED: u32 = 2048
+const EVENT_SERVED: u32 = 4096
 # Where such a record's bits hold the service's id.
 const ATTACH_SERVICE_SHIFT: u32 = 16
 
@@ -497,15 +523,18 @@ fn note_event(watch: @Watch, event: WaitEvent, woke: @&WokenBy)
 # An fd table has 256 entries.
 const FD_HANDLE_MAX: u64 = 255
 
-# What one wait gave: the kinds of source that were ready, and the clients
-# that connected, which a wait with WAIT_KEEP_INBOX leaves for a later one.
+# What one wait gave: the kinds of source that were ready, and the inbox's
+# records, which a wait with WAIT_KEEP_INBOX leaves for a later one.
 struct Woke
     by: WokenBy
-    clients: Vec<Client>
+    arrivals: Arrivals
 
 # A wait that has given nothing yet.
 fn woke_by_nothing() -> Woke
-    Woke { by: WokenBy { vm: false, fd: false, posted: false }, clients: vec_new<Client>() }
+    Woke {
+        by: WokenBy { vm: false, fd: false, posted: false },
+        arrivals: Arrivals { clients: vec_new<Client>(), names: vec_new<NameEvent>() },
+    }
 
 # `timeout` as the kernel's deadline: one below zero checks once.
 fn wait_ms(timeout: Duration) -> i64
@@ -529,11 +558,19 @@ fn platform_wait(watch: @Watch, deadline_ms: i64, flags: u32) -> Result<Woke, Er
     var woke: Woke = woke_by_nothing()
     for i in 0..(req.out_count as i64)
         note_event(watch, out[i], @&woke.by)
-        if (out[i].bits & EVENT_ATTACH) != 0
-            let channel: CapHandle = CapHandle.from_packed(out[i].handle)
-            let service: u32 = out[i].bits >> ATTACH_SERVICE_SHIFT
-            woke.clients.push(Client { channel: channel, grant: out[i].grant, service: service })
+        note_arrival(out[i], @&woke.arrivals)
     Ok(woke)
+
+# Keep the kernel's record `event` when it is one of the inbox's.
+fn note_arrival(event: WaitEvent, arrivals: @&Arrivals)
+    let service: u32 = event.bits >> ATTACH_SERVICE_SHIFT
+    if (event.bits & EVENT_ATTACH) != 0
+        let channel: CapHandle = CapHandle.from_packed(event.handle)
+        arrivals.clients.push(Client { channel: channel, grant: event.grant, service: service })
+    else if (event.bits & EVENT_WANTED) != 0
+        arrivals.names.push(NameEvent.Wanted(service))
+    else if (event.bits & EVENT_SERVED) != 0
+        arrivals.names.push(NameEvent.Served(NameServer { service: service, pid: event.grant }))
 
 # The WaitRequest.flags `watch` asks for.
 fn wait_flags(watch: @Watch) -> u32

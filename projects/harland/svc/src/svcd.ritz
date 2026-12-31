@@ -44,7 +44,16 @@
 # says Ready there, and is ended as a crash if it has not within its
 # `health_ms`; once ready it is pinged every second, and three Pings in a
 # row with no Pong are a crash too (src/svc_health.ritz). Any other service
-# is ready once its program runs.
+# is ready once it has a seat on every name in its `serves`, or with none,
+# once its program runs.
+#
+# svcd holds the names a service serves until it is ready, so a client that
+# connects meanwhile waits in the kernel (src/svc_names.ritz). A service
+# whose manifest says `start = "demand"` is not started at boot: its names
+# are held, and the first connect to one starts it. With `idle_ms` it is
+# drained and stopped again once it has had no client for that long
+# (src/svc_idle.ritz), its names held before the drain so that no connect is
+# lost.
 #
 # svcd serves `svcd.admin` (svc_abi/src/svc_admin.ritz, src/svcd_admin.ritz) and
 # carries out the requests `svc` sends there one at a time. A client needs a
@@ -138,7 +147,7 @@ import ritzlib.fd { Fd, Pipe, pipe }
 import ritzlib.fs { read_file, read_file_capped, sync }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.instant { Instant }
-import ritzlib.ipc { Client, Watch }
+import ritzlib.ipc { Arrivals, Client, NameEvent, NameServer, Watch }
 import ritzlib.service { service_handover, service_narrow, service_serve }
 import ritzlib.timer { now_nanos }
 import ritzlib.shm { Shm, SHM_RIGHT_READ, SHM_RIGHT_WRITE }
@@ -165,10 +174,15 @@ import svc_abi.svc_admin {
 }
 import svc_manifest {
     ACTIVATE_LIMIT_MS, CapGrant, CapKind, CpuShare, LoginService, Manifest, NameGrant,
-    ServiceKind, SwapMode, parse_manifest, services_dir,
+    ServiceKind, StartMode, SwapMode, parse_manifest, services_dir,
 }
 import svc_critical { TRY_EVERY_MS, refusal_of_critical, wait_before_try }
 import svc_health { Beat, Health, health_new, health_ready }
+import svc_idle { IdleClock, idle_clock }
+import svc_names {
+    Door, KernelKeeper, Names, door_in, hold_now, names_new, settle_doors,
+    start_allowance_ms,
+}
 import svc_order { Gate, Graph, graph_new, service_named }
 import svc_ready { Readiness }
 import svc_schedule { Schedule }
@@ -234,7 +248,7 @@ import svcd_logs { Logs, RunOutput, logs_new, logs_none, run_into }
 import svclog_args { SVCLOG_PATH, lines_to }
 import svcd_wake { earliest, park_ms }
 import svcd_overlap {
-    Handoff, HandoffError, HandoverError, KernelRegistry, StandbyFault, drain,
+    Handoff, HandoffError, HandoverError, KernelRegistry, PONG_LIMIT_MS, StandbyFault, drain,
     finish_overlap, hand_names, kernel_registry, standby_health,
 }
 
@@ -438,6 +452,10 @@ struct Service
     runs: JobRuns               # a one-shot's, and its timer
     user: Option<UserRun>       # an account's own; None for the system's
     collectors: Vec<Child>      # of a user's: what still writes its runs' logs
+    seats: Vec<u32>             # the names this run has a seat on, by the kernel's id
+    delay_ms: i64               # what the crashes of this start have added to it
+    idle: IdleClock
+    uncounted: Option<u32>      # the last Ping, until `idle` has its Pong's count
 
 impl Service
     fn name(self: @Service) -> StrView
@@ -515,6 +533,8 @@ impl Service
         self.keep_previous(replaced)
         self.watch.open(now_ms)
         self.runs.replace_timer()
+        self.idle = idle_clock(self.manifest().idle_ms, now_ms)
+        self.uncounted = None
 
     # Keep `build` to roll back to; a build kept before goes.
     fn keep_previous(self: @&Service, build: Build)
@@ -591,7 +611,9 @@ impl Service
             _ => self.held_by = None
         match next.state
             Waiting | Starting => pass
-            Inactive | Listening | Ready | Stopping | Failed => self.runs.due = None
+            Inactive | Listening | Ready | Stopping | Failed =>
+                self.runs.due = None
+                self.delay_ms = 0
         if from.runs() and not next.state.runs()
             self.runs.end(self.name(), now_ms)
         next.effect
@@ -694,6 +716,14 @@ impl Service
         match self.state
             Ready | Inactive | Listening => true
             Waiting | Starting | Stopping | Failed => false
+
+    # svcd's own start of the service: at boot, or on demand.
+    fn begin(self: @&Service, now_ms: i64)
+        match self.manifest().start
+            Boot => self.step(Event.Start(now_ms), now_ms)
+            Demand =>
+                print("[svcd] {self.name()} starts on demand\n")
+                self.step(Event.Listen, now_ms)
 
     # Stop the service if it runs, as `leave` says, and have it start again as
     # soon as its dependencies let it, outside the crash budget. A
@@ -805,10 +835,13 @@ impl Service
             Err(why) => Err(StartError.NotAllowed(why))
 
     # Start the program. A service with a control page is ready once it
-    # says so there; any other once it runs. A one-shot is never ready.
+    # says so there, one without that serves names once it has its seats,
+    # and any other once it runs. A one-shot is never ready.
     fn launch(self: @&Service, holdings: @Holdings, logs: @&Logs, now_ms: i64)
         self.step(Event.Launch, now_ms)
         self.take_staged()
+        self.seats.clear()
+        self.uncounted = None
         if self.is_one_shot()
             self.runs.begin(self.name(), now_ms)
         self.tried_ms = Some(now_ms)
@@ -817,14 +850,15 @@ impl Service
                 let job_id: u64 = running.job.id().unwrap_or(0)
                 let pid: i32 = running.child.pid()
                 print("[svcd] started {self.name()} pid {pid} job {job_id} from {self.program()}\n")
-                let supervised: bool = running.control.is_some()
+                let says_ready: bool = running.control.is_some() or
+                    self.manifest().served_names().len() > 0
                 match self.manifest().cpu
                     Service => home_log(self.name(), pid)
                     Any => pass
                 self.running = Some(running)
                 self.run_since_ms = now_ms
                 self.start_error = None
-                if supervised
+                if says_ready
                     self.health = health_new(now_ms, self.manifest().health_ms)
                 else if not self.is_one_shot()
                     self.step(Event.Ready, now_ms)
@@ -837,22 +871,30 @@ impl Service
                 else
                     self.on_crash(now_ms)
 
-    # Look at the control page of the service, if it runs with one: take
-    # its Ready, ask the next Ping, or end it as a crash when it hung.
-    fn check_health(self: @&Service, now_ms: i64)
+    # Look at the service, if it runs: take its Ready, from its control page
+    # or, without one, from `seated`, whether it has a seat on every name it
+    # serves; ask the next Ping; or end it as a crash when it hung.
+    fn check_health(self: @&Service, seated: bool, now_ms: i64)
         let running: Running = match self.running
             Some(r) => r
             None => return
-        let page: ControlShm = match running.control
-            Some(c) => c
-            None => return
-        let view = page.view()
-        match self.health.look(now_ms, view.said_ready(), view.ponged(self.ping_seq))
+        let beat: Beat = match running.control
+            Some(page) =>
+                let view = page.view()
+                self.health.look(now_ms, view.said_ready(), view.ponged(self.ping_seq))
+            None => self.look_at_seats(seated, now_ms)
+        match beat
             Wait => pass
             Ready =>
                 print("[svcd] {self.name()} is ready\n")
                 self.step(Event.Ready, now_ms)
-            Ping => self.ping_seq = page.ping()
+                self.idle = idle_clock(self.manifest().idle_ms, now_ms)
+            Ping =>
+                match running.control
+                    Some(page) =>
+                        self.ping_seq = page.ping()
+                        self.uncounted = Some(self.ping_seq)
+                    None => pass
             Hung(why) =>
                 let what: String = why.describe()
                 print("[svcd] {self.name()} hung: {what.as_view()}\n")
@@ -921,20 +963,68 @@ impl Service
                 print("[svcd] {self.name()} is still {state}: skipped the run now due\n")
                 false
 
+    # A service with no control page is not pinged: only its start is watched.
+    fn look_at_seats(self: @&Service, seated: bool, now_ms: i64) -> Beat
+        match self.state
+            Starting => self.health.look(now_ms, seated, false)
+            _ => Beat.Wait
+
+    # Count the clients of a Pong not counted yet: true when with it the
+    # service, ready, has had none for its `idle_ms`.
+    fn found_idle(self: @&Service, now_ms: i64) -> bool
+        let clients: u64 = match self.pong_clients()
+            Some(n) => n
+            None => return false
+        self.uncounted = None
+        self.idle.saw(clients, now_ms)
+        self.state.is_ready() and self.idle.is_over(now_ms)
+
+    # What the Pong to the uncounted Ping says; None before it comes, and
+    # for a refusal.
+    fn pong_clients(self: @Service) -> Option<u64>
+        let seq: u32 = self.uncounted?
+        let running: Running = self.running?
+        let page: ControlShm = running.control?
+        page.view().answer_of(seq)?.ok()
+
     # When check_health or check_run_limit has something to look at next;
-    # None for a service running without a control page or a limit, or not
-    # running. Ready is looked for every PAGE_POLL_MS while it starts.
+    # None for a service not running, one running without a limit, or ready
+    # without a control page. Ready is looked for on a page every
+    # PAGE_POLL_MS while it starts; a seat wakes svcd itself.
     fn health_due_ms(self: @Service, now_ms: i64) -> Option<i64>
         if self.is_one_shot()
             return self.run_limit_ms()
         let running: Running = match self.running
             Some(r) => r
             None => return None
-        if running.control.is_none()
-            return None
+        let paged: bool = running.control.is_some()
         match self.state
-            Starting => earliest(Some(self.health.due_ms()), Some(now_ms + PAGE_POLL_MS))
-            _ => Some(self.health.due_ms())
+            Starting =>
+                let poll: Option<i64> = if paged then Some(now_ms + PAGE_POLL_MS) else None
+                earliest(Some(self.health.due_ms()), poll)
+            _ => if paged then Some(self.health.due_ms()) else None
+
+    # The server `server.pid` took a seat on one of svcd's names: a seat of
+    # this service's when it is its program.
+    fn note_seat(self: @&Service, server: @NameServer)
+        match self.supervised()
+            Some(running) =>
+                if running.child.pid() as u32 == server.pid
+                    self.seats.push(server.service)
+            None => pass
+
+    # Whether this run has a seat on the name with the kernel's id `id`.
+    fn has_seat(self: @Service, id: u32) -> bool
+        for i in 0..self.seats.len()
+            if self.seats[i] == id
+                return true
+        false
+
+    # How long a start of it alone may take: its health_ms, what the crashes
+    # of this start have cost, and the drain it has to finish first.
+    fn start_cost_ms(self: @Service) -> i64
+        let drain_ms: i64 = if self.draining.is_some() then self.manifest().drain_ms else 0
+        start_allowance_ms(self.manifest().health_ms) + self.delay_ms + drain_ms
 
     # The run of the service's program, as `svc status` tells it.
     fn live_run(self: @Service, now_ms: i64) -> Option<LiveRun>
@@ -1006,6 +1096,9 @@ impl Service
     fn restart_in(self: @&Service, ms: i64, now_ms: i64)
         print("[svcd] restarting {self.name()} in {ms} ms\n")
         self.crash_restarts += 1
+        if not self.state.is_ready()
+            self.delay_ms += now_ms - self.tried_ms.unwrap_or(now_ms)
+        self.delay_ms += ms
         self.step(Event.Retry(now_ms + ms), now_ms)
 
 # The service's answer on `page` to the request `seq`; None until it answers.
@@ -1339,6 +1432,7 @@ struct Supervisor
     stops: Vec<StopUnderway>
     zone: TimeZone              # the machine's, as svcd starts: a calendar's times are in it
     catching_up: Option<i64>    # the service whose missed run was started last
+    names: Names                # what the services serve, and how the kernel answers for it
 
 # The services with a manifest in `dir`, or when some are root-critical those
 # alone, the others held until Supervisor.storage_settled.
@@ -1350,7 +1444,7 @@ fn supervisor_new(dir: StrView, holdings: Holdings, logs: Logs) -> Supervisor
         graph: graph_new(@none, @none), kernel: vec_new<Manifest>(), services: vec_new<Service>(),
         numbers: numbers_new(), enables: Records.Etc(EnableStore.system(dir)),
         starts: vec_new<StartUnderway>(), stops: vec_new<StopUnderway>(), zone: TimeZone.utc(),
-        catching_up: None,
+        catching_up: None, names: names_new(),
     }
     if sup.awaits_storage
         print("[svcd] {first.len()} root-critical service(s) first, ")
@@ -1370,8 +1464,9 @@ fn local_zone() -> TimeZone
 
 impl Supervisor
     # Supervise the services of `found` beside those already here, which keep
-    # their places: the enabled are waiting to start, or for their timer, and
-    # those that never can are failed and named on the console.
+    # their places: the enabled are waiting to start, listening when started on
+    # demand, or waiting for their timer, and those that never can are failed
+    # and named on the console.
     fn supervise(self: @&Supervisor, found: Manifests, now_ms: i64)
         let here: i64 = self.services.len()
         var all: Vec<Manifest> = vec_new<Manifest>()
@@ -1401,7 +1496,7 @@ impl Supervisor
                         print("[svcd] {service.name()} is disabled\n")
                         service.turn_timer_off()
                     else if service.manifest().timer.is_none()
-                        service.step(Event.Start(now_ms), now_ms)
+                        service.begin(now_ms)
             self.services.push(service)
         self.start_wanted(now_ms)
 
@@ -1502,6 +1597,7 @@ impl Supervisor
     # Move each service on, dependencies first: notice an exit, or start it
     # once its wait is over and its dependencies are settled.
     fn round(self: @&Supervisor, now_ms: i64)
+        self.settle_names()
         for k in 0..self.graph.order.len()
             let i: i64 = self.graph.order[k]
             match self.services[i].state
@@ -1510,7 +1606,12 @@ impl Supervisor
                         self.try_start(i, now_ms)
                 Starting | Ready =>
                     self.services[i].poll(now_ms)
-                    self.services[i].check_health(now_ms)
+                    # Before the next Ping, whose Pong would count a client
+                    # that stop_idle has to see.
+                    if self.services[i].found_idle(now_ms)
+                        self.stop_idle(i, now_ms)
+                    let seated: bool = self.is_seated(i)
+                    self.services[i].check_health(seated, now_ms)
                     self.services[i].check_run_limit(now_ms)
                     if self.services[i].has_finished()
                         self.graph.note_finished(i)
@@ -1519,6 +1620,112 @@ impl Supervisor
                 Failed(_) => self.services[i].try_end_again(now_ms)
                 Inactive | Listening => pass
             self.services[i].look_at_watch(now_ms)
+        self.settle_names()
+
+    # Give every name the door of the services that serve it, as they stand.
+    fn settle_names(self: @&Supervisor)
+        let limits: Vec<i64> = self.start_limits()
+        self.names.forget_wishes()
+        for i in 0..self.services.len()
+            let service: @Service = @self.services[i]
+            let door: Door = door_in(service.state, limits[i])
+            for name in service.manifest().served_names()
+                self.names.wish(name, door)
+        var kernel = KernelKeeper {}
+        settle_doors(@&self.names, @&kernel)
+
+    # How long a start of each service may take, in ms, with the services it
+    # would wait for.
+    fn start_limits(self: @Supervisor) -> Vec<i64>
+        var costs: Vec<i64> = vec_new<i64>()
+        for i in 0..self.services.len()
+            costs.push(self.services[i].start_cost_ms())
+        let states: Vec<State> = self.states()
+        self.graph.start_limits(@states, @costs)
+
+    # Hold the names of service `i` before it is stopped to come back, which
+    # takes up to `stop_ms`: a client that connects meanwhile waits for it.
+    fn hold_ahead(self: @&Supervisor, i: i64, stop_ms: i64)
+        let limits: Vec<i64> = self.start_limits()
+        var kernel = KernelKeeper {}
+        for name in self.services[i].manifest().served_names()
+            hold_now(@&self.names, @&kernel, name, limits[i] + stop_ms)
+
+    # The kernel's ids of the names service `i` serves. A name the kernel
+    # would not hold has none.
+    fn served_ids(self: @Supervisor, i: i64) -> Vec<u32>
+        var ids: Vec<u32> = vec_new<u32>()
+        for name in self.services[i].manifest().served_names()
+            match self.names.id_of(name)
+                Some(id) => ids.push(id)
+                None => pass
+        ids
+
+    # Whether service `i`'s program has a seat on every name it serves, but
+    # those the kernel would not hold: svcd is told of no seat there.
+    fn is_seated(self: @Supervisor, i: i64) -> bool
+        let ids: Vec<u32> = self.served_ids(i)
+        for n in 0..ids.len()
+            if not self.services[i].has_seat(ids[n])
+                return false
+        true
+
+    # Act on what the kernel said of the names svcd holds.
+    fn hear_names(self: @&Supervisor, events: @Vec<NameEvent>, now_ms: i64)
+        for e in 0..events.len()
+            match events.get(e)
+                Wanted(id) => self.wake_listeners(id, now_ms)
+                Served(server) =>
+                    for i in 0..self.services.len()
+                        self.services[i].note_seat(@server)
+
+    # A client connects to the name with the kernel's id `id`: start what
+    # listens on it, with what a start of that takes.
+    fn wake_listeners(self: @&Supervisor, id: u32, now_ms: i64)
+        for i in 0..self.services.len()
+            if not self.listens_on(i, id)
+                continue
+            print("[svcd] {self.graph.name(i)} is wanted\n")
+            self.services[i].step(Event.Connect(now_ms), now_ms)
+            let _ = self.start_inactive(i, now_ms)
+
+    # Whether a connect to the name with the kernel's id `id` starts service
+    # `i`.
+    fn listens_on(self: @Supervisor, i: i64, id: u32) -> bool
+        match self.services[i].state
+            Listening => pass
+            _ => return false
+        let ids: Vec<u32> = self.served_ids(i)
+        for n in 0..ids.len()
+            if ids[n] == id
+                return true
+        false
+
+    # Service `i` has had no client for its idle_ms: drain it, end it and
+    # have it listen again. Its names are held first, and it is asked once
+    # more for its clients after that, so a client that connected at the last
+    # moment is served. svcd waits for the drain, OVERLAP_DRAIN_MS_MAX at
+    # most.
+    fn stop_idle(self: @&Supervisor, i: i64, now_ms: i64)
+        let page: ControlShm = match self.services[i].supervised()
+            Some(running) => control_of(@running)
+            None => return
+        let drain_ms: i64 = self.services[i].manifest().drain_ms
+        self.hold_ahead(i, drain_ms + RECOUNTS * PONG_LIMIT_MS)
+        match recount(@page)
+            Ok(clients) =>
+                if clients > 0
+                    self.services[i].idle.saw(clients, now_ms)
+                    return
+            Err(_) =>
+                # Its health is svcd's Pings' to judge.
+                self.services[i].idle.restart(now_ms)
+                return
+        let name: StrView = self.graph.name(i)
+        print("[svcd] {name} had no client for {self.services[i].manifest().idle_ms} ms\n")
+        let how: String = drain(@page, name, drain_ms)
+        print("[svcd] {name} {how.as_view()}\n")
+        self.services[i].step(Event.Idle, now_ms)
 
     # Set each timer its manifest asks for that is not set: at svcd's start,
     # and after a swap.
@@ -1885,6 +2092,20 @@ impl Supervisor
         if not lasts
             done.push_str(" until reboot")
         Ok(done)
+
+# How often recount asks. The first Pong may be from a turn of the service's
+# loop that began before the names were held; the second is from one that
+# began after, and has taken every client that connected before.
+const RECOUNTS: i64 = 2
+
+# How many clients the service on `page` has, once its names are held.
+fn recount(page: @ControlShm) -> Result<u64, CopyError>
+    var clients: u64 = 0
+    for _ in 0..RECOUNTS
+        clients = page.request(ControlOp.Ping, 0, 0, 0, PONG_LIMIT_MS * US_PER_MS)?
+        if clients > 0
+            break
+    Ok(clients)
 
 # ============================================================================
 # Rehearsals and swaps
@@ -2662,6 +2883,7 @@ fn swap_afresh(
         sup.services[at].install(next, now_ms)
         format_into(@&done, "{why}, its next run is from {sup.services[at].program()}")
         return done
+    sup.hold_ahead(at, 0)
     sup.services[at].begin_restart(Leave.AtOnce, now_ms)
     sup.services[at].install(next, now_ms)
     let _ = sup.start_inactive(at, now_ms)
@@ -3130,6 +3352,7 @@ fn restart(sup: @&Supervisor, at: i64, caller: CapHandle, binary: Option<StrView
                     answer(@caller, Outcome.Refused, detail.as_view())
                     return
         None => pass
+    sup.hold_ahead(at, sup.services[at].manifest().drain_ms)
     sup.services[at].begin_restart(Leave.Drained, now_ms)
     sup.await_start(at, caller, StartKind.Restart, string_new(), now_ms)
 
@@ -3169,6 +3392,10 @@ fn service_new(manifest: Manifest, enables: @Records) -> Service
         watch: watch_none(),
         runs: job_runs_new(),
         user: None, collectors: vec_new<Child>(),
+        seats: vec_new<u32>(),
+        delay_ms: 0,
+        idle: idle_clock(0, 0),
+        uncounted: None,
     }
 
 # ============================================================================
@@ -3538,6 +3765,7 @@ impl Users
                 dir: string_new(), awaits_storage: false, services: vec_new<Service>(),
                 numbers: numbers_new(), enables: enables, starts: vec_new<StartUnderway>(),
                 stops: vec_new<StopUnderway>(), zone: TimeZone.utc(), catching_up: None,
+                names: names_new(),
             },
         })
         Ok(self.sets.len() - 1)
@@ -4050,6 +4278,8 @@ pub fn main(args: Span<StrView>) -> i32
         serve_requests(@&desk, @&sup, @&accounts, now_ms)
         accounts.go_on(now_ms)
         sup.logs.round(now_ms)
+        # A request may have moved a service, and svcd may park for long.
+        sup.settle_names()
         let services_due: Option<i64> = earliest(sup.due_ms(now_ms), sup.timers_due_ms(clocks))
         var due: Option<i64> = earliest(desk.callers.due_ms(), services_due)
         due = earliest(due, accounts.due_ms(now_ms))
@@ -4061,10 +4291,11 @@ pub fn main(args: Span<StrView>) -> i32
         let busy: Vec<String> = sup.busy()
         if desk.callers.is_asking(@busy) and not rehearsing
             due = Some(now_ms)
-        let clients: Vec<Client> = park(@desk.callers, @sup.logs, park_ms(now_ms, due, rehearsing))
+        let arrivals: Arrivals = park(@desk.callers, @sup.logs, park_ms(now_ms, due, rehearsing))
         let arrived_ms: i64 = clock.elapsed().as_millis()
-        for i in 0..clients.len()
-            desk.callers.admit(@clients[i], arrived_ms)
+        for i in 0..arrivals.clients.len()
+            desk.callers.admit(@arrivals.clients[i], arrived_ms)
+        sup.hear_names(@arrivals.names, arrived_ms)
 
 # Take the name `svc` reaches this svcd by. Without it svcd still runs its
 # services, and svc finds nobody.
@@ -4099,23 +4330,18 @@ fn report_ready()
 const REFUSED_WAIT_MS: i64 = 100
 
 # Park `ms`, or until a child exits, a silent client speaks or leaves, a log
-# has lines for a client that reads it, or a new one connects: the new ones.
-# One that connects while there is no room for it stays in the kernel's hands.
-fn park(callers: @Callers, logs: @Logs, ms: i64) -> Vec<Client>
+# has lines for a client that reads it, a new client connects, or a held name
+# is wanted or served: the new clients and the names' news. svcd refuses a
+# client it has no room for (Callers.admit): left in the inbox, it would keep
+# the names' news there too.
+fn park(callers: @Callers, logs: @Logs, ms: i64) -> Arrivals
     var watch: Watch = Watch.new()
     watch.add_children()
     callers.watch(@&watch)
     logs.watch(@&watch)
-    var refused: Option<Errno> = None
-    if callers.has_room()
-        match watch.wait_clients(duration_ms(ms))
-            Ok(clients) => return clients
-            Err(e) => refused = Some(e)
-    else
-        refused = watch.wait(duration_ms(ms)).err()
-    match refused
-        Some(e) =>
+    match watch.wait_arrivals(duration_ms(ms))
+        Ok(arrivals) => arrivals
+        Err(e) =>
             print("[svcd] cannot wait: {e.name()}\n")
             sleep_ms(if ms < REFUSED_WAIT_MS then ms else REFUSED_WAIT_MS)
-        None => pass
-    vec_new<Client>()
+            Arrivals { clients: vec_new<Client>(), names: vec_new<NameEvent>() }

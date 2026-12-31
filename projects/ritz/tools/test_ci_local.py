@@ -1294,6 +1294,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_service_sched_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_service_names_boot.sh",
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/service-demand" SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_service_demand_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         "bash projects/harland/tools/test_netd_svcd_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -2384,7 +2386,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 86, names
+    assert len(names) == 87, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -4152,6 +4154,7 @@ BOOT_STAGE_BOOTS = [
     'Boot harland with svcd putting memory, CPU and process limits on jobs',
     'Boot harland and time requests to a marked service',
     'Boot harland with a service name handed over between two builds',
+    'Boot harland with services started on demand',
     'Boot harland with svcd supervising and restarting netd',
     'Boot harland and scan for a WiFi access point on a simulated radio',
     'Boot harland capturing a ping in netd',

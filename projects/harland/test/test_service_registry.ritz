@@ -9,7 +9,7 @@
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
-import driver_abi.wait { ATTACH_SERVICE_SHIFT, EVENT_ATTACH, WaitEvent }
+import driver_abi.wait { ATTACH_SERVICE_SHIFT, EVENT_ATTACH, EVENT_SERVED, EVENT_WANTED, WaitEvent }
 import proc.table {
     MAX_PROCS, proc_at, proc_enter_init, proc_new_child, proc_start, proc_table_reset,
 }
@@ -30,8 +30,10 @@ import cap.types {
 }
 import ipc.channel { Channel, channel_from_object, channel_install, channel_is_open }
 import ipc.service {
-    Seat, ServiceError, ServiceName, SERVICE_NAME_MAX, service_active_resolver, service_admits,
-    service_connect, service_handover, service_narrow, service_serve, service_serve_resolver,
+    Connected, Resolver, Seat, ServiceError, ServiceName, Turn, HOLD_LIMIT_MAX_MS,
+    SERVICE_NAME_MAX, service_active_resolver, service_admits, service_connect, service_handover,
+    service_hold, service_narrow, service_process_exited, service_release, service_resolver_for,
+    service_serve, service_serve_resolver, service_turn,
 }
 
 var g_cap_tables: [MAX_PROCS]CapTable
@@ -129,6 +131,9 @@ fn serve_code(pid: u32, name: StrView, standby: bool) -> i64
 
 const ACTIVE: i64 = 1
 const WAITING: i64 = 2
+const PARKED: i64 = 3
+const LOOK_AGAIN: i64 = 4
+const NS_PER_MS: u64 = 1_000_000
 const PERM: i64 = -1
 const AGAIN: i64 = -11
 const NOMEM: i64 = -12
@@ -142,7 +147,32 @@ fn handover_code(pid: u32, name: StrView) -> i64
         Err(e) => e.errno() as i64
 
 fn connect_code(pid: u32, name: StrView) -> i64
-    match service_connect(pid, @name_of(name))
+    connect_at(pid, name, 0, 0)
+
+# A connect at `now_ms` by a caller that waits up to `patience_ms`.
+fn connect_at(pid: u32, name: StrView, now_ms: u64, patience_ms: u64) -> i64
+    match service_connect(pid, @name_of(name), now_ms * NS_PER_MS, patience_ms)
+        Ok(connected) =>
+            match connected
+                Open(_) => 0
+                Parked => PARKED
+        Err(e) => e.errno() as i64
+
+# What the parked `pid` is told at `now_ms`: PARKED while it still waits.
+fn turn_at(pid: u32, now_ms: u64) -> i64
+    match service_turn(pid, now_ms * NS_PER_MS)
+        Wait(_) => PARKED
+        Open(_) => 0
+        Refused(e) => e.errno() as i64
+        Again => LOOK_AGAIN
+
+fn hold_code(pid: u32, name: StrView, limit_ms: u64) -> i64
+    match service_hold(pid, @name_of(name), limit_ms)
+        Ok(_) => 0
+        Err(e) => e.errno() as i64
+
+fn release_code(pid: u32, name: StrView, open: bool) -> i64
+    match service_release(pid, @name_of(name), open)
         Ok(_) => 0
         Err(e) => e.errno() as i64
 
@@ -303,11 +333,15 @@ fn test_service_connect_stamps_the_capabilitys_grant_word() -> i32
                 Standby(_) => 0
         Err(_) => 0
     assert service != 0, "the id serving gives"
-    match service_connect(client, @name_of("stamped"))
-        Ok(near) =>
-            let mine: *CapEntry = cap_table_lookup(cap_table_get(client), near)
-            assert mine.cap_type == CAP_TYPE_CHANNEL, "the client's end"
-            assert mine.rights == (CAP_RIGHT_SEND | CAP_RIGHT_RECV), "send and receive only"
+    match service_connect(client, @name_of("stamped"), 0, 0)
+        Ok(connected) =>
+            match connected
+                Open(near) =>
+                    let mine: *CapEntry = cap_table_lookup(cap_table_get(client), near)
+                    assert mine.cap_type == CAP_TYPE_CHANNEL, "the client's end"
+                    assert mine.rights == (CAP_RIGHT_SEND | CAP_RIGHT_RECV), "send and receive only"
+                Parked =>
+                    assert false, "nobody holds the name"
         Err(_) =>
             assert false, "connect"
     let event: WaitEvent = attached(server)
@@ -499,14 +533,36 @@ fn test_service_its_server_admits_a_client_to_its_own_name() -> i32
     let stranger: u32 = holder("admits", CAP_RIGHT_CONNECT, 128)
     assert serve_code(server, "admits", false) == ACTIVE, "serve"
     assert not service_admits(server, entry, client, lent), "one that has not connected"
-    let line: CapHandle = match service_connect(client, @name_of("admits"))
-        Ok(h) => h
-        Err(_) => cap_handle_unpack(0)
+    let line: CapHandle = line_to(client, "admits")
     assert service_admits(server, entry, client, lent), "its client"
     assert not service_admits(server, entry, stranger, lent), "another process"
     assert not service_admits(client, line, server, lent), "a client admits nobody"
     assert cap_revoke(cap_table_get(client), line), "the client leaves"
     assert not service_admits(server, entry, client, lent), "a client that has left"
+    0
+
+# `pid`'s end of a new channel to `name`'s server; no handle when it got none.
+[[test_helper]]
+fn line_to(pid: u32, name: StrView) -> CapHandle
+    match service_connect(pid, @name_of(name), 0, 0)
+        Ok(connected) =>
+            match connected
+                Open(line) => line
+                Parked => cap_handle_unpack(0)
+        Err(_) => cap_handle_unpack(0)
+
+[[test]]
+fn test_service_a_parked_client_is_admitted_only_once_it_is_connected() -> i32
+    let svcd: u32 = supervisor("admits.held")
+    let server: u32 = holder("admits.held", CAP_RIGHT_SERVE, 0)
+    let entry: CapHandle = also_holds(server, "admits.held", CAP_RIGHT_ALL)
+    let client: u32 = holder("admits.held", CAP_RIGHT_CONNECT, 0)
+    assert hold_code(svcd, "admits.held", 1000) == 0, "hold"
+    assert serve_code(server, "admits.held", false) == ACTIVE, "serve"
+    assert connect_at(client, "admits.held", 0, 1000) == PARKED, "wait"
+    assert not service_admits(server, entry, client, CAP_RIGHT_CONNECT), "it has no channel yet"
+    assert release_code(svcd, "admits.held", true) == 0, "open"
+    assert service_admits(server, entry, client, CAP_RIGHT_CONNECT), "now it has"
     0
 
 [[test]]
@@ -545,4 +601,199 @@ fn test_service_a_server_that_lost_its_seat_admits_nobody() -> i32
     assert service_admits(first, entry, client, CAP_RIGHT_CONNECT), "while it serves"
     assert handover_code(owner, "seatless") == 0, "hand over"
     assert not service_admits(first, entry, client, CAP_RIGHT_CONNECT), "once another does"
+    0
+
+# ---- held names (SUPERVISOR.md section 18.1) ----
+
+# A process that may hold and hand over `name`.
+[[test_helper]]
+fn supervisor(name: StrView) -> u32
+    holder(name, CAP_RIGHT_HANDOVER, 0)
+
+[[test]]
+fn test_service_a_connect_to_a_held_name_waits_for_the_release() -> i32
+    let svcd: u32 = supervisor("held")
+    let server: u32 = holder("held", CAP_RIGHT_SERVE, 0)
+    let client: u32 = holder("held", CAP_RIGHT_CONNECT, 7)
+    assert hold_code(svcd, "held", 1000) == 0, "hold"
+    assert connect_at(client, "held", 0, 5000) == PARKED, "nobody serves it yet"
+    assert (attached(svcd).bits & 0xFFFF) == EVENT_WANTED, "the holder is told"
+    assert serve_code(server, "held", false) == ACTIVE, "the server comes up"
+    assert turn_at(client, 10) == PARKED, "seated is not ready"
+    let served: WaitEvent = attached(svcd)
+    assert (served.bits & 0xFFFF) == EVENT_SERVED, "the holder is told of the seat"
+    assert served.grant == server, "and whose it is"
+    assert release_code(svcd, "held", true) == 0, "open"
+    let client_end: WaitEvent = attached(server)
+    assert client_end.grant == 7, "with the grant word it connected with"
+    assert turn_at(client, 20) == 0, "the parked caller has its channel"
+    assert connect_code(client, "held") == 0, "and a later one is not parked"
+    0
+
+[[test]]
+fn test_service_wanted_is_told_once_a_hold() -> i32
+    let svcd: u32 = supervisor("wanted")
+    let first: u32 = holder("wanted", CAP_RIGHT_CONNECT, 0)
+    let second: u32 = holder("wanted", CAP_RIGHT_CONNECT, 0)
+    let stranger: u32 = process()
+    assert hold_code(svcd, "wanted", 1000) == 0, "hold"
+    assert connect_at(stranger, "wanted", 0, 1000) == PERM, "no CONNECT"
+    assert waitset_inbox_len(svcd as u64) == 0, "and it starts nothing"
+    assert connect_code(first, "wanted") == AGAIN, "no patience never parks"
+    assert waitset_inbox_len(svcd as u64) == 1, "but it is a connect"
+    assert connect_at(second, "wanted", 0, 1000) == PARKED, "the second waits"
+    assert hold_code(svcd, "wanted", 2000) == 0, "a longer limit"
+    assert connect_at(first, "wanted", 0, 1000) == PARKED, "the same hold"
+    assert (attached(svcd).bits & 0xFFFF) == EVENT_WANTED, "one record for them all"
+    assert release_code(svcd, "wanted", false) == 0, "end the hold"
+    assert hold_code(svcd, "wanted", 1000) == 0, "a new one"
+    assert connect_at(first, "wanted", 0, 1000) == PARKED, "wanted again"
+    assert waitset_inbox_len(svcd as u64) == 1, "told again"
+    0
+
+[[test]]
+fn test_service_a_parked_caller_gives_up_at_its_patience_or_the_limit() -> i32
+    let svcd: u32 = supervisor("bounded")
+    let hasty: u32 = holder("bounded", CAP_RIGHT_CONNECT, 0)
+    let patient: u32 = holder("bounded", CAP_RIGHT_CONNECT, 0)
+    assert hold_code(svcd, "bounded", 1000) == 0, "hold"
+    assert connect_at(hasty, "bounded", 100, 50) == PARKED, "its patience is less"
+    assert connect_at(patient, "bounded", 100, HOLD_LIMIT_MAX_MS * 2) == PARKED, "more"
+    assert turn_at(hasty, 149) == PARKED, "within its patience"
+    assert turn_at(hasty, 150) == NODEV, "past it"
+    assert turn_at(patient, 1099) == PARKED, "the limit runs from its connect"
+    assert hold_code(svcd, "bounded", 3000) == 0, "a longer limit"
+    assert turn_at(patient, 1100) == PARKED, "reaches callers already parked"
+    assert turn_at(patient, 3100) == NODEV, "and still ends"
+    assert hold_code(svcd, "bounded", 0) == INVAL, "a hold nobody could wait on"
+    assert hold_code(svcd, "bounded", HOLD_LIMIT_MAX_MS + 1) == INVAL, "or without end"
+    0
+
+[[test]]
+fn test_service_a_closed_release_is_nodev_at_once() -> i32
+    let svcd: u32 = supervisor("failed")
+    let client: u32 = holder("failed", CAP_RIGHT_CONNECT, 0)
+    assert hold_code(svcd, "failed", 1000) == 0, "hold"
+    assert connect_at(client, "failed", 0, 1000) == PARKED, "wait"
+    assert release_code(svcd, "failed", false) == 0, "it failed"
+    assert hold_code(svcd, "failed", 1000) == 0, "a new hold before the caller runs"
+    assert turn_at(client, 1) == NODEV, "the answer it was given stands"
+    assert release_code(svcd, "failed", false) == 0, "failed for good"
+    assert connect_at(client, "failed", 2, 1000) == NODEV, "a later one does not wait"
+    assert release_code(svcd, "failed", false) == 0, "a name not held is left as it is"
+    0
+
+[[test]]
+fn test_service_a_release_answers_in_the_order_they_came() -> i32
+    let svcd: u32 = supervisor("queue")
+    let server: u32 = holder("queue", CAP_RIGHT_SERVE, 0)
+    let late: u32 = holder("queue", CAP_RIGHT_CONNECT, 2)
+    let early: u32 = holder("queue", CAP_RIGHT_CONNECT, 1)
+    let elsewhere: u32 = holder("queue-other", CAP_RIGHT_CONNECT, 3)
+    let other: u32 = supervisor("queue-other")
+    assert hold_code(other, "queue-other", 1000) == 0, "another name"
+    assert connect_at(elsewhere, "queue-other", 0, 1000) == PARKED, "its caller"
+    assert serve_code(server, "queue", false) == ACTIVE, "serve"
+    assert hold_code(svcd, "queue", 1000) == 0, "hold a served name"
+    assert connect_at(early, "queue", 0, 1000) == PARKED, "first"
+    assert connect_at(late, "queue", 1, 1000) == PARKED, "second"
+    assert release_code(svcd, "queue", true) == 0, "open"
+    var plan: WaitPlan = wait_plan_new()
+    let got: Collected = waitset_collect(@plan, server as u64, 8)
+    assert got.count == 2, "both are attached"
+    assert got.events[0].grant == 1 and got.events[1].grant == 2, "in the order they came"
+    assert turn_at(elsewhere, 2) == PARKED, "another name's caller still waits"
+    0
+
+[[test]]
+fn test_service_more_callers_than_the_inbox_holds_try_again() -> i32
+    let svcd: u32 = supervisor("throng")
+    let server: u32 = holder("throng", CAP_RIGHT_SERVE, 0)
+    assert serve_code(server, "throng", false) == ACTIVE, "serve"
+    assert hold_code(svcd, "throng", 1000) == 0, "hold"
+    var last: u32 = 0
+    for _ in 0..INBOX_CAP as i64 + 1
+        last = holder("throng", CAP_RIGHT_CONNECT, 0)
+        assert connect_at(last, "throng", 0, 1000) == PARKED, "wait"
+    assert release_code(svcd, "throng", true) == 0, "open"
+    assert turn_at(last, 1) == AGAIN, "no room for the last"
+    0
+
+[[test]]
+fn test_service_a_full_holder_is_again_and_wanted_is_not_lost() -> i32
+    let svcd: u32 = holder("deaf", CAP_RIGHT_HANDOVER | CAP_RIGHT_SERVE, 0)
+    let client: u32 = holder("deaf", CAP_RIGHT_CONNECT, 0)
+    let server: u32 = holder("deaf", CAP_RIGHT_SERVE, 0)
+    assert serve_code(svcd, "deaf", false) == ACTIVE, "fill its inbox"
+    for _ in 0..INBOX_CAP as i64
+        assert connect_code(client, "deaf") == 0, "one more"
+    assert hold_code(svcd, "deaf", 1000) == 0, "hold"
+    assert connect_at(client, "deaf", 0, 1000) == AGAIN, "nobody would be told"
+    assert serve_code(server, "deaf", true) == AGAIN, "nor of a seat"
+    var plan: WaitPlan = wait_plan_new()
+    assert waitset_collect(@plan, svcd as u64, 8).count == INBOX_CAP, "it catches up"
+    assert connect_at(client, "deaf", 0, 1000) == PARKED, "the next connect is the first"
+    assert (attached(svcd).bits & 0xFFFF) == EVENT_WANTED, "and is told"
+    assert serve_code(server, "deaf", true) == WAITING, "the refused seat was not taken"
+    assert (attached(svcd).bits & 0xFFFF) == EVENT_SERVED, "a standby's seat is told too"
+    0
+
+[[test]]
+fn test_service_a_holder_that_exits_lets_its_names_go() -> i32
+    let svcd: u32 = process()
+    let any: CapHandle = give_any_name(svcd)
+    let server: u32 = holder("left-served", CAP_RIGHT_SERVE, 0)
+    let served: u32 = holder("left-served", CAP_RIGHT_CONNECT, 0)
+    let unserved: u32 = holder("left-alone", CAP_RIGHT_CONNECT, 0)
+    let gone: u32 = holder("left-alone", CAP_RIGHT_CONNECT, 0)
+    assert serve_code(server, "left-served", false) == ACTIVE, "one has a server"
+    assert hold_code(svcd, "left-served", 1000) == 0, "hold both"
+    assert hold_code(svcd, "left-alone", 1000) == 0, "hold both"
+    assert connect_at(served, "left-served", 0, 1000) == PARKED, "wait"
+    assert connect_at(unserved, "left-alone", 0, 1000) == PARKED, "wait"
+    assert connect_at(gone, "left-alone", 0, 1000) == PARKED, "wait"
+    cap_table_free_pid(gone)
+    service_process_exited(gone)
+    let next: u32 = supervisor("left-alone")
+    assert hold_code(next, "left-alone", 1000) == EXIST, "one live holder a name"
+    cap_table_free_pid(svcd)
+    service_process_exited(svcd)
+    assert turn_at(served, 1) == 0, "to the server that sits there"
+    assert turn_at(unserved, 1) == NODEV, "or to nobody"
+    assert hold_code(next, "left-alone", 1000) == 0, "the next svcd holds it"
+    0
+
+[[test]]
+fn test_service_hold_and_release_need_handover() -> i32
+    let svcd: u32 = supervisor("ruled")
+    let server: u32 = holder("ruled", CAP_RIGHT_SERVE | CAP_RIGHT_CONNECT, 0)
+    assert hold_code(server, "ruled", 1000) == PERM, "a server can't hold"
+    assert hold_code(svcd, "ruled", 1000) == 0, "hold"
+    assert release_code(server, "ruled", true) == PERM, "nor release"
+    let rival: u32 = supervisor("ruled")
+    assert release_code(rival, "ruled", true) == EXIST, "nor another's hold"
+    assert serve_code(server, "ruled", false) == ACTIVE, "serve"
+    assert connect_at(server, "ruled", 0, 1000) == INVAL, "it would wait on itself"
+    0
+
+[[test]]
+fn test_service_a_held_resolver_parks_an_attach() -> i32
+    let svcd: u32 = supervisor("resolver")
+    let app: u32 = process()
+    # An earlier test may have left the name served.
+    match service_active_resolver()
+        Some(pid) => cap_table_free_pid(pid)
+        None => pass
+    assert hold_code(svcd, "resolver", 1000) == 0, "hold"
+    match service_resolver_for(app, 0)
+        Held => pass
+        _ =>
+            assert false, "the attach waits"
+    assert turn_at(app, 1) == PARKED, "parked"
+    assert release_code(svcd, "resolver", false) == 0, "end the hold"
+    assert turn_at(app, 2) == LOOK_AGAIN, "the attach looks again"
+    match service_resolver_for(app, 0)
+        Absent => pass
+        _ =>
+            assert false, "nobody serves it"
     0

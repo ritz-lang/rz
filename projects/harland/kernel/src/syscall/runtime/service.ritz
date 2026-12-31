@@ -1,8 +1,9 @@
 # Harland Syscall Runtime - Service names
 #
-# ServiceServe, ServiceHandover, ServiceConnect and ServiceNarrow: the
-# caller's registers become checked values here, and ipc/service.ritz acts
-# for the calling process.
+# ServiceServe, ServiceHandover, ServiceConnect, ServiceNarrow, ServiceHold
+# and ServiceRelease: the caller's registers become checked values here, and
+# ipc/service.ritz acts for the calling process. A caller parked on a held
+# name sleeps here too.
 # Each sys_*_handler is a `fn(rdi, rsi, rdx, r10) -> i64` registered in
 # syscall/runtime/entry.ritz: syscall_table_init.
 
@@ -11,13 +12,22 @@ import ritzlib.span { span_from_ptr }
 import mm.user { user_copy }
 import io { disable_interrupts, enable_interrupts }
 import ritzlib.result { Result }
+import arch.x86_64.tsc { deadline_after_us, time_ns }
 import mm.uptr { uptr_check_read }
 import syscall.errno { Errno }
-import cap.types { CapHandle, cap_handle_pack, cap_handle_unpack }
+import cap.types { cap_handle_pack, cap_handle_unpack }
 import ipc.service {
-    ServiceError, ServiceName, SERVICE_NAME_MAX, service_connect, service_handover,
-    service_narrow, service_serve,
+    ServiceError, ServiceName, Turn, SERVICE_NAME_MAX, service_connect,
+    service_handover, service_hold, service_narrow, service_release, service_serve, service_turn,
+    service_unpark,
 }
+import proc.sched { sched_block }
+import proc.table {
+    BLOCK_WAIT, proc_block, proc_current, proc_current_slot, proc_reap_pending,
+    proc_unblock_current,
+}
+import proc.waitq { waitq_can_park }
+import proc.waitset { waitset_arm, waitset_disarm }
 import syscall.runtime.process { current_pid }
 
 # Set in ServiceServe's answer when the caller waits as the standby.
@@ -26,6 +36,8 @@ const SEAT_STANDBY: u64 = 1 << 32
 # ServiceNarrow's `spec` is the rights in the low half and the grant word in
 # the high half.
 const SPEC_GRANT_SHIFT: u64 = 32
+
+const NS_PER_US: u64 = 1000
 
 # The name at user address `ptr`, copied. Errno.Inval for one no service may
 # have, Errno.Fault when it can't be read.
@@ -65,17 +77,71 @@ pub fn sys_service_handover_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i
         Ok(_) => 0
         Err(e) => e.errno() as i64
 
-# service_connect(name, len) -> the caller's end of the channel or -errno.
-# IF=0 until the record is posted, as ResolverAttach's.
+# service_connect(name, len, patience_ms) -> the caller's end of the channel
+# or -errno. On a held name the caller sleeps for up to `patience_ms`; with 0
+# it gets Again. IF=0 until the record is posted, as ResolverAttach's.
 pub fn sys_service_connect_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let name: ServiceName = match name_in(rdi, rsi)
         Ok(n) => n
         Err(e) => return e as i64
+    let pid: u32 = current_pid()
     disable_interrupts()
-    let connected: Result<CapHandle, ServiceError> = service_connect(current_pid(), @name)
+    let turn: Turn = match service_connect(pid, @name, time_ns(), rdx)
+        Ok(connected) =>
+            match connected
+                Open(handle) => Turn.Open(handle)
+                Parked => service_sleep(pid)
+        Err(e) => Turn.Refused(e)
     enable_interrupts()
-    match connected
-        Ok(handle) => cap_handle_pack(handle) as i64
+    match turn
+        Open(handle) => cap_handle_pack(handle) as i64
+        Refused(e) => e.errno() as i64
+        Wait(_) => unreachable("service_sleep waited")
+        Again => unreachable("only a resolver attach looks again")
+
+# Sleep until the call `pid`, the caller, is parked on has an answer, which
+# is never Wait. A caller told to exit stops waiting. IF=0.
+pub fn service_sleep(pid: u32) -> Turn
+    let slot: i32 = proc_current_slot()
+    while waitq_can_park() and not proc_reap_pending(proc_current())
+        let turn: Turn = service_turn(pid, time_ns())
+        match turn
+            Wait(ns) =>
+                waitset_arm(slot, deadline_after_us(ns / NS_PER_US + 1))
+                proc_block(BLOCK_WAIT, 0)
+                # An exit asked for since the check above found it awake.
+                if proc_reap_pending(proc_current())
+                    proc_unblock_current()
+                sched_block()
+                waitset_disarm(slot)
+            Open(_) => return turn
+            Refused(_) => return turn
+            Again => return turn
+    service_unpark(pid)
+    Turn.Refused(ServiceError.NoServer)
+
+# service_hold(name, len, limit_ms) -> the service's id or -errno.
+pub fn sys_service_hold_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    let name: ServiceName = match name_in(rdi, rsi)
+        Ok(n) => n
+        Err(e) => return e as i64
+    match service_hold(current_pid(), @name, rdx)
+        Ok(id) => id as i64
+        Err(e) => e.errno() as i64
+
+# service_release(name, len, open) -> 0 or -errno. `open` is 0 or 1.
+# IF=0 while the parked callers' channels are made, as service_connect's.
+pub fn sys_service_release_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    if rdx > 1
+        return Errno.Inval as i64
+    let name: ServiceName = match name_in(rdi, rsi)
+        Ok(n) => n
+        Err(e) => return e as i64
+    disable_interrupts()
+    let released: Result<(), ServiceError> = service_release(current_pid(), @name, rdx == 1)
+    enable_interrupts()
+    match released
+        Ok(_) => 0
         Err(e) => e.errno() as i64
 
 # service_narrow(handle, name, len, spec) -> the new handle or -errno.

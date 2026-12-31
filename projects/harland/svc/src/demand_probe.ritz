@@ -1,0 +1,109 @@
+# demand_probe: the services tools/test_service_demand_boot.sh starts by
+# connecting to them. Its first argument is the name it serves, its second
+# what it does:
+#
+#     echo   serve the name and answer every message with this run's pid
+#     crash  exit 3 at once
+#     mute   run, and never take the name or say Ready
+#
+# Each run prints `[demand_probe] NAME run PID`.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Client, Message, Watch, recv, send }
+import ritzlib.option { Option }
+import ritzlib.process { process_id }
+import ritzlib.result { Result }
+import ritzlib.service { service_serve }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.svc_control { CONTROL_EVENT_DATA, Order, Supervised, supervised }
+import ritzlib.time { duration_secs, sleep_ms }
+import ritzlib.timer { now_nanos }
+
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+const EXIT_CRASH: i32 = 3
+const WAIT_SECS: i64 = 60
+const PAUSE_MS: i64 = 1000
+const NS_PER_MS: i64 = 1_000_000
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len < 3
+        return EXIT_USAGE
+    let name: StrView = args[1]
+    print("[demand_probe] {name} run {process_id()}\n")
+    match args[2]
+        "echo" => echo(name, args)
+        "crash" => EXIT_CRASH
+        "mute" => mute()
+        _ => EXIT_USAGE
+
+fn mute() -> i32
+    loop
+        sleep_ms(PAUSE_MS)
+
+fn echo(name: StrView, args: Span<StrView>) -> i32
+    let svcd: Supervised = match supervised(args)
+        Some(s) => s
+        None =>
+            print("[demand_probe] {name}: no control page\n")
+            return EXIT_USAGE
+    match service_serve(name)
+        Ok(_) => svcd.say_ready()
+        Err(e) =>
+            print("[demand_probe] {name}: no seat: {e.name()}\n")
+            return EXIT_FAILED
+    var channels: Vec<CapHandle> = vec_new<CapHandle>()
+    loop
+        match arrivals(@svcd, @channels)
+            Ok(clients) =>
+                for i in 0..clients.len()
+                    channels.push(clients[i].channel)
+            Err(e) =>
+                print("[demand_probe] {name}: cannot wait: {e.name()}\n")
+                return EXIT_FAILED
+        channels = answered(channels)
+        match svcd.serve(channels.len() as u64)
+            Some(order) =>
+                let left: i64 = channels.len()
+                let now_ms: i64 = now_nanos() / NS_PER_MS
+                print("[demand_probe] {name} drained with {left} client(s) at {now_ms} ms\n")
+                svcd.obey(order)
+            None => pass
+
+# The clients that came by the time something happened.
+fn arrivals(svcd: @Supervised, channels: @Vec<CapHandle>) -> Result<Vec<Client>, Errno>
+    var watch: Watch = Watch.new()
+    for i in 0..channels.len()
+        let _ = watch.add_endpoint(@channels[i])
+    let _ = watch.add_shared(svcd.handle, CONTROL_EVENT_DATA)
+    watch.wait_clients(duration_secs(WAIT_SECS))
+
+# Answer what waits on `channels`: those whose client is still there.
+fn answered(channels: Vec<CapHandle>) -> Vec<CapHandle>
+    var pid: String = string_new()
+    format_into(@&pid, "{process_id()}")
+    var kept: Vec<CapHandle> = vec_new<CapHandle>()
+    for channel in channels
+        if answer_one(@channel, pid.as_view())
+            kept.push(channel)
+        else
+            let _ = channel.close()
+    kept
+
+# Send `pid` back for the message on `channel`, if there is one; false once
+# its client has left.
+fn answer_one(channel: @CapHandle, pid: StrView) -> bool
+    var msg: Message = Message.new(0)
+    match recv(channel, @&msg)
+        Ok(_) =>
+            let _ = msg.set_text(pid)
+            let _ = send(channel, @msg)
+            true
+        Err(e) =>
+            match e
+                Again => true
+                _ => false

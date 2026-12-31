@@ -1,0 +1,158 @@
+# svc_names: what svcd does with the names its services serve
+# (projects/harland/docs/SUPERVISOR.md sections 15.1 and 18.1).
+#
+# A name's door follows the state of the service behind it. While the
+# service is on its way to ready, or is started by a connect, svcd holds the
+# name and a connect waits in the kernel. Ready opens it, and a service that
+# is not coming closes it: its waiting clients get NoDev.
+#
+# svcd wishes each name a door and settles them all at once; only what
+# changed reaches the kernel. The kernel is a trait, so
+# test/test_svc_names.ritz settles them on the host.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { Release, service_hold, service_release }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
+import svc_state { AfterStop, State }
+
+# The longest a hold may be, in ms: the kernel's HOLD_LIMIT_MAX_MS.
+pub const HOLD_MAX_MS: i64 = 3_600_000
+
+# How long a start may take under a manifest's `health_ms`, where 0 is no
+# limit: a client waits for that as long as a hold may be.
+pub fn start_allowance_ms(health_ms: i64) -> i64
+    if health_ms == 0 then HOLD_MAX_MS else health_ms
+
+# What a connect to a name meets.
+pub enum Door
+    Closed                      # NoDev
+    Held(i64)                   # a wait, of at most this many ms
+    Open                        # the server
+
+# The door of a service in `state` whose start may take `limit_ms`.
+pub fn door_in(state: State, limit_ms: i64) -> Door
+    match state
+        Listening | Starting => Door.Held(limit_ms)
+        Waiting(_) => Door.Held(limit_ms)
+        Ready => Door.Open
+        Stopping(after) =>
+            match after
+                Listen | Start => Door.Held(limit_ms)
+                Rest => Door.Closed
+        Inactive => Door.Closed
+        Failed(_) => Door.Closed
+
+impl Door
+    # The door of a name two services serve, one's door beside the other's:
+    # a ready one opens it, else one on its way holds it.
+    pub fn beside(self: Door, other: Door) -> Door
+        match self
+            Open => Door.Open
+            Closed => other
+            Held(ms) =>
+                match other
+                    Open => Door.Open
+                    Closed => self
+                    Held(theirs) => if theirs > ms then other else self
+
+# Where the names are: the kernel's registry, or a test's fake.
+pub trait Keeper
+    # Hold `name`, each connect for at most `limit_ms`: the service's id.
+    fn hold(self: @&Self, name: StrView, limit_ms: i64) -> Result<u32, Errno>
+    # End the hold on `name`.
+    fn release(self: @&Self, name: StrView, to: Release) -> Result<(), Errno>
+
+# The kernel's registry (ritzlib.service).
+pub struct KernelKeeper
+
+impl Keeper for KernelKeeper
+    fn hold(self: @&KernelKeeper, name: StrView, limit_ms: i64) -> Result<u32, Errno>
+        service_hold(name, duration_ms(if limit_ms > HOLD_MAX_MS then HOLD_MAX_MS else limit_ms))
+
+    fn release(self: @&KernelKeeper, name: StrView, to: Release) -> Result<(), Errno>
+        service_release(name, to)
+
+struct ServedName
+    name: String
+    id: Option<u32>             # the kernel's, once held
+    door: Door
+    wish: Door
+
+# Every name a manifest has served since svcd started.
+pub struct Names
+    rows: Vec<ServedName>
+
+pub fn names_new() -> Names
+    Names { rows: vec_new<ServedName>() }
+
+impl Names
+    # Each name's wish is Closed until wish says otherwise.
+    pub fn forget_wishes(self: @&Names)
+        for i in 0..self.rows.len()
+            self.rows[i].wish = Door.Closed
+
+    # A service that serves `name` wishes it `door`, beside what others wish.
+    pub fn wish(self: @&Names, name: StrView, door: Door)
+        let i: i64 = self.row_of(name)
+        self.rows[i].wish = self.rows[i].wish.beside(door)
+
+    # The kernel's id of `name`; None while it was never held.
+    pub fn id_of(self: @Names, name: StrView) -> Option<u32>
+        for i in 0..self.rows.len()
+            if self.rows[i].name.as_view().eq(name)
+                return self.rows[i].id
+        None
+
+    # The row of `name`, a new one the first time.
+    fn row_of(self: @&Names, name: StrView) -> i64
+        for i in 0..self.rows.len()
+            if self.rows[i].name.as_view().eq(name)
+                return i
+        self.rows.push(ServedName {
+            name: string_from(name), id: None, door: Door.Closed, wish: Door.Closed,
+        })
+        self.rows.len() - 1
+
+# Have `keeper` make every name's door the one wished.
+pub fn settle_doors<K: Keeper>(names: @&Names, keeper: @&K)
+    for i in 0..names.rows.len()
+        let row: @&ServedName = @&names.rows[i]
+        match row.wish
+            Held(ms) => hold_row(row, keeper, ms)
+            Open => release_row(row, keeper, Release.ToServer)
+            Closed => release_row(row, keeper, Release.ToNobody)
+
+# Hold `name` now for at most `limit_ms` a connect, ahead of the state that
+# will: before its server is stopped, so that no connect finds it gone.
+pub fn hold_now<K: Keeper>(names: @&Names, keeper: @&K, name: StrView, limit_ms: i64)
+    let i: i64 = names.row_of(name)
+    hold_row(@&names.rows[i], keeper, limit_ms)
+
+# A hold already as long stands. One the kernel refuses is not asked again
+# until the name's door changes: connects to it are not waited for.
+fn hold_row<K: Keeper>(row: @&ServedName, keeper: @&K, limit_ms: i64)
+    match row.door
+        Held(ms) =>
+            if ms >= limit_ms
+                return
+        Open => pass
+        Closed => pass
+    row.door = Door.Held(limit_ms)
+    match keeper.hold(row.name.as_view(), limit_ms)
+        Ok(id) => row.id = Some(id)
+        Err(e) => print("[svcd] cannot hold {row.name.as_view()}: {e.name()}\n")
+
+fn release_row<K: Keeper>(row: @&ServedName, keeper: @&K, to: Release)
+    match row.door
+        Held(_) =>
+            match keeper.release(row.name.as_view(), to)
+                Ok(_) => pass
+                Err(e) => print("[svcd] cannot release {row.name.as_view()}: {e.name()}\n")
+        Open => pass
+        Closed => pass
+    row.door = row.wish

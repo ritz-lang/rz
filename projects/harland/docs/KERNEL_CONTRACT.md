@@ -975,7 +975,9 @@ learns nothing about who serves.
 |---|---|---|---|
 | `ServiceServe` | 0x305 | name, len, 1 to accept the standby's seat | the service's id; bit 32 set for the standby |
 | `ServiceHandover` | 0x306 | name, len | 0 |
-| `ServiceConnect` | 0x307 | name, len | a CHANNEL handle, SEND and RECV |
+| `ServiceConnect` | 0x307 | name, len, patience in ms | a CHANNEL handle, SEND and RECV |
+| `ServiceHold` | 0x308 | name, len, limit in ms | the service's id |
+| `ServiceRelease` | 0x309 | name, len, 1 to let the waiting callers through | 0 |
 | `ServiceNarrow` | 0x408 | handle, name, len, rights in the low half and the grant word in the high | a SERVICE handle |
 
 - **`ServiceServe`** needs SERVE. Exist while another live process has the
@@ -988,7 +990,23 @@ learns nothing about who serves.
   server's inbox. The record's bits above 16 are the service's id and its
   `grant` is the caller's grant word, which no process can write. NoDev when
   nothing serves the name, Again when the server's inbox is full, NoMem
-  without a free channel or slot, Inval for the caller's own service.
+  without a free channel or slot, Inval for the caller's own service. While
+  the name is held the caller sleeps, for its patience or the hold's limit,
+  whichever is less, then gets NoDev; with a patience of 0 it gets Again.
+- **`ServiceHold`** needs HANDOVER. Until `ServiceRelease` every connect to
+  the name waits, whether or not a server is seated, at most the limit (1 ms
+  to an hour) from that connect. The holder's inbox gets `EVENT_WANTED` at the
+  first connect of a hold, and from then on, after the release too,
+  `EVENT_SERVED` for each server that takes a seat, its pid in `grant`; both
+  carry the service's id above bit 16. A connect or a serve that can't be told
+  because that inbox is full gets Again and changes nothing. Holding a name
+  again changes the limit, for callers already waiting too. Exist while
+  another live process holds it.
+- **`ServiceRelease`** needs HANDOVER. With 1 the waiting callers, in the
+  order they came, connect to the active server, or get NoDev without one;
+  with 0 they all get NoDev. A name nobody holds is left as it is; Exist when
+  another process holds it. The holder's exit releases each of its names as 1
+  does.
 - **`ServiceNarrow`** needs DERIVE on the any-name capability; Perm on any
   other. The rights are the ones asked for that the source holds.
 - A `ShmWait` with `WAIT_KEEP_INBOX` (8) neither wakes for nor takes an
@@ -996,7 +1014,7 @@ learns nothing about who serves.
 
 `ResolverServe` and `ResolverAttach` serve and reach the name `resolver`.
 Their authority is the RESOLVER capability, and a client gets the resolver's
-shared page, not a channel. A SERVICE capability with SERVE for `resolver`
+shared page, not a channel. `ResolverAttach` waits while `resolver` is held. A SERVICE capability with SERVE for `resolver`
 also lets a process serve.
 
 ---

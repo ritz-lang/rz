@@ -9,13 +9,17 @@
 # resolver.ritz). A restarted resolvd calls ResolverServe again and clients
 # attach again. The design is projects/harland/docs/DNS.md.
 
+import ritzlib.result { Result }
 import syscall.errno { Errno }
 import cap.types { CAP_TYPE_RESOLVER, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
 import cap.table { cap_process_object }
-import ipc.service { service_active_resolver, service_serve_resolver }
+import ipc.service { Resolver, service_resolver_for, service_serve_resolver }
 import proc.table { proc_current_pid }
 import driver_abi.resolver { RESOLVER_PROFILE_MAX, resolver_grant }
+import io { disable_interrupts, enable_interrupts }
+import arch.x86_64.tsc { time_ns }
 import syscall.runtime.exchange { exchange_attach }
+import syscall.runtime.service { service_sleep }
 
 # Make `pid` the resolver service. It needs the resolver capability with
 # the GRANT right. Exist while another live process serves.
@@ -28,7 +32,8 @@ pub fn resolver_serve_for(pid: u32) -> i64
 # `admin` asks for the admin right, which needs WRITE on the capability.
 # Perm without a resolver capability (or the right asked for), Inval for a
 # profile over RESOLVER_PROFILE_MAX or resolvd attaching to itself, NoDev
-# with no live resolvd, Again while resolvd's inbox is full.
+# with no live resolvd, Again while resolvd's inbox is full. While svcd holds
+# the name the caller sleeps, for the hold's limit at most.
 pub fn resolver_attach_for(app_pid: u32, admin: bool) -> i64
     let right: u32 = if admin then CAP_RIGHT_WRITE else CAP_RIGHT_READ
     let profile: u64 = match cap_process_object(app_pid, CAP_TYPE_RESOLVER, right)
@@ -36,12 +41,34 @@ pub fn resolver_attach_for(app_pid: u32, admin: bool) -> i64
         None => return Errno.Perm as i64
     if profile > RESOLVER_PROFILE_MAX as u64
         return Errno.Inval as i64
-    let service: u32 = match service_active_resolver()
-        Some(server) => server
-        None => return Errno.NoDev as i64
+    let service: u32 = match live_resolver(app_pid)
+        Ok(server) => server
+        Err(e) => return e as i64
     if app_pid == service
         return Errno.Inval as i64
     exchange_attach(app_pid, service, resolver_grant(profile as u32, admin))
+
+# The process serving the resolver, once nobody holds the name.
+fn live_resolver(app_pid: u32) -> Result<u32, Errno>
+    disable_interrupts()
+    var found: Resolver = service_resolver_for(app_pid, time_ns())
+    loop
+        match found
+            Held =>
+                match service_sleep(app_pid)
+                    Again => found = service_resolver_for(app_pid, time_ns())
+                    Refused(_) => found = Resolver.Absent
+                    Open(_) => found = Resolver.Absent
+                    Wait(_) => found = Resolver.Absent
+            Live(_) => break
+            Absent => break
+            Full => break
+    enable_interrupts()
+    match found
+        Live(server) => Ok(server)
+        Absent => Err(Errno.NoDev)
+        Full => Err(Errno.Again)
+        Held => unreachable("the loop waits while the name is held")
 
 # resolver_serve() -> 0 or -errno
 pub fn sys_resolver_serve_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
