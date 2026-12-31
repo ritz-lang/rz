@@ -61,6 +61,13 @@ def _mirror(root: Path, ns: str, tree: Path) -> Path:
     return root / ns / os.path.realpath(tree).lstrip("/")
 
 
+def _age(tree: Path, hours: float) -> None:
+    """Set the mtime of `tree` and of everything under it."""
+    stamp = time.time() - hours * HOUR
+    for p in [*tree.rglob("*"), tree]:
+        os.utime(p, (stamp, stamp))
+
+
 def _compile_into(root: Path, tree: Path, *, age_hours: float = 0) -> list:
     """What a gate's compiles leave: a sig per source in every namespace."""
     if tree.is_dir():
@@ -70,8 +77,7 @@ def _compile_into(root: Path, tree: Path, *, age_hours: float = 0) -> list:
         m = _mirror(root, ns, tree)
         (m / "projects" / "ritz").mkdir(parents=True)
         (m / "projects" / "ritz" / "a.ritz.sig").write_text("{}")
-        stamp = time.time() - age_hours * HOUR
-        os.utime(m, (stamp, stamp))
+        _age(m, age_hours)
         mirrors.append(m)
     return mirrors
 
@@ -146,6 +152,43 @@ def test_gc_evicts_mirrors_of_deleted_trees_past_the_grace(env, tmp_path):
 
 
 @pytest.mark.unit
+def test_a_fresh_sig_deep_in_an_old_orphan_mirror_holds_the_grace(env, tmp_path):
+    """A gate that reuses a dead gate's path writes into its old mirror, and
+    may do so just after gc saw the path missing."""
+    tree = tmp_path / "trees" / "gate"
+    tree.mkdir(parents=True)
+    mirrors = _compile_into(env, tree, age_hours=2)
+    shutil.rmtree(tree)
+    for m in mirrors:
+        (m / "a_first.sig").write_text("{}")
+        _age(m, 2)
+        (m / "projects" / "ritz" / "a.ritz.sig").write_text("{}")
+
+    assert cas.ArtifactStore().gc(10 ** 12) == (0, 0)
+
+    assert all((m / "a_first.sig").is_file() for m in mirrors)
+    assert all((m / "projects" / "ritz" / "a.ritz.sig").is_file() for m in mirrors)
+
+
+@pytest.mark.unit
+def test_an_orphan_inside_a_stale_copy_does_not_make_it_look_live(env, tmp_path, monkeypatch):
+    """Evicting the orphan moves its parent directory's mtime."""
+    repo = tmp_path / "repo"
+    dead = repo / "trees" / "dead"
+    dead.mkdir(parents=True)
+    _compile_into(env, dead, age_hours=48)
+    copy = _mirror(env, "ritz0", repo)
+    # tmp_path is not under a `home/**/ritz-lang`, where the pass looks.
+    monkeypatch.setattr(cas.ArtifactStore, "_sandbox_copies", lambda self: [copy])
+    _age(copy, 48)
+    shutil.rmtree(dead)
+
+    cas.ArtifactStore().gc(10 ** 12)
+
+    assert not copy.exists()
+
+
+@pytest.mark.unit
 def test_gc_never_walks_private_mounts_the_store_or_from_a_private_store(env, tmp_path, monkeypatch):
     """/tmp and /run can be per-unit (a PrivateTmp unit's): a path gc
     cannot see may be a live gate's. The CAS's own objects are not mirrors.
@@ -166,8 +209,7 @@ def test_gc_never_walks_private_mounts_the_store_or_from_a_private_store(env, tm
     store_obj.mkdir(parents=True)
     (store_obj / "k.o").write_bytes(b"o")
     for p in (private.parent, store_obj):
-        stamp = time.time() - 2 * HOUR
-        os.utime(p, (stamp, stamp))
+        _age(p, 2)
 
     cas.ArtifactStore().gc(10 ** 12)
 
@@ -190,8 +232,7 @@ def test_gc_and_forget_spare_the_store_when_it_shares_the_sig_root(env, tmp_path
         own = shared / sub / os.path.realpath(dead).lstrip("/")
         own.mkdir(parents=True)
         (own / "k.o").write_bytes(b"o")
-        stamp = time.time() - 2 * HOUR
-        os.utime(own, (stamp, stamp))
+        _age(own, 2)
 
     cas.forget_tree(dead)
     cas.ArtifactStore().gc(10 ** 12)

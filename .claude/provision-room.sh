@@ -488,13 +488,13 @@ if [[ $MODE == check || "${RZ_PROVISION_HOST_CHECKS:-1}" != 0 ]]; then
             cat <<'EOF'
 provision-room: free disk is below the gate floor (RZ_MIN_DISK_GB, default 20 GB). Reclaim it with:
 provision-room:   rz cache gc
-provision-room:     evicts sandbox repo copies and <compiler>/tmp older than 1 day, biggest first
+provision-room:     evicts sandbox repo copies and <compiler>/tmp not written for 1 day, biggest first
 provision-room:   sandbox repo copies live in ~/.cache/ritz/*/home/*/dev/ritz-lang/*
 provision-room:     (and ~/.cache/ritz/home/*/dev/ritz-lang/*); each child is one stale clone
 provision-room:   ~/tmp orphans: remove a dir only when no live systemd unit, worktree, or open
 provision-room:     file (lsof) owns it -- e.g. `systemctl list-units`, `git worktree list`, `lsof +D DIR`
 provision-room:   never delete anything under a live gate: a sandbox copy or ~/tmp dir with a
-provision-room:     recent mtime is that gate's working set, and rz cache gc leaves it alone
+provision-room:     recent mtime anywhere inside is that gate's working set, and rz cache gc leaves it alone
 EOF
         fi
         exit 1

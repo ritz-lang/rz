@@ -54,14 +54,15 @@ Size: `rz cache gc` (`cas.py gc`) does three passes (AGAST #4421, #6087):
   takes a byte count or a binary suffix (`3GiB`, `4G`, `1.5MiB`).
 * evicts *age-stale* sandbox working sets that the object store never owned:
   repo copies under `<cache>/<compiler>/home/**/ritz-lang/*` (and
-  `<cache>/home/**/ritz-lang/*`), plus entries in `<compiler>/tmp`, older
-  than GC_MAX_AGE_SECONDS. Anything with a recent mtime is a live gate's
-  working set: it is skipped and every skip is logged. Biggest win first.
+  `<cache>/home/**/ritz-lang/*`), plus entries in `<compiler>/tmp`, in which
+  nothing was written for GC_MAX_AGE_SECONDS. A recent mtime at any depth
+  means a live gate's working set: the whole tree is skipped and every skip
+  is logged. Biggest win first.
   That is where the space actually goes: 7.5 G of stale clones on chungus
   against 75 M of `<compiler>/tmp` (AGAST #4421).
 * evicts the compilers' sig mirrors of deleted trees (AGAST #6087): a
-  `<compiler>/<path>` whose `/<path>` is no longer a directory, older than
-  GC_ORPHAN_GRACE_SECONDS, never under a per-unit mount (/tmp, /run). A
+  `<compiler>/<path>` whose `/<path>` is no longer a directory, not written
+  for GC_ORPHAN_GRACE_SECONDS, never under a per-unit mount (/tmp, /run). A
   gate's teardown drops its own trees' mirrors first (`forget-tree`); this
   catches a run killed before it. Bangerang filled its disk with ~20 G of
   them while the age pass kept the whole of `ritz-lang/gate-logs`, which
@@ -107,12 +108,12 @@ KEY_SCHEMA = "ritz-cas-v1"
 # compiler fingerprint's worth of ritzlib, ritz1 and test closures), so 4 GiB
 # keeps several compiler versions -- other worktrees, a bisect -- warm.
 DEFAULT_GC_BYTES = 4 * 1024 ** 3
-# A sandbox repo copy or a `<compiler>/tmp` entry older than this is stale and
-# goes; anything younger may belong to a live gate and is left alone
-# (the `-mtime +1` pass that reclaimed 7.5 G on chungus).
+# A sandbox repo copy or a `<compiler>/tmp` entry in which nothing was written
+# for this long is stale and goes; any other may belong to a live gate and is
+# left alone.
 GC_MAX_AGE_SECONDS = 24 * 60 * 60
-# A sig mirror whose source directory is gone is evicted once it is older
-# than this. The grace covers a tree created between gc's
+# A sig mirror whose source directory is gone is evicted once nothing was
+# written in it for this long. The grace covers a tree created between gc's
 # existence check and its eviction.
 GC_ORPHAN_GRACE_SECONDS = 60 * 60
 # Top-level directories a unit may see privately (room and gate units run
@@ -849,24 +850,27 @@ class ArtifactStore:
         `max_bytes`; it never removes everything just because it can, only
         the oldest files beyond the cap.
 
-        Orphan pass (AGAST #6087): sig mirrors of deleted trees; see
-        `orphan_mirrors`.
-
         Age pass (AGAST #4421): sandbox repo copies under
         `<cache>/<compiler>/home/**/ritz-lang/*` (and `<cache>/home/**/...`)
-        and entries in `<compiler>/tmp` older than `max_age_seconds` are
-        evicted, biggest first. Anything younger is a live gate's working
-        set: it is skipped, never touched, and `log` receives the reason.
+        and entries in `<compiler>/tmp` in which nothing was written for
+        `max_age_seconds` are evicted, biggest first. Any other is a live
+        gate's working set: it is skipped, never touched, and `log` receives
+        the reason.
+
+        Orphan pass (AGAST #6087): sig mirrors of deleted trees; see
+        `orphan_mirrors`.
         """
         removed, freed = self._gc_objects(max_bytes)
-        r, f = self._gc_orphan_mirrors(log=log)
-        removed, freed = removed + r, freed + f
+        # Before the orphan pass, whose removals move the mtime of the
+        # directories they are in: a stale copy would look just written.
         r, f = self._gc_stale_workdirs(max_age_seconds=max_age_seconds, log=log)
+        removed, freed = removed + r, freed + f
+        r, f = self._gc_orphan_mirrors(log=log)
         return removed + r, freed + f
 
     def _gc_orphan_mirrors(self, *, log: Callable[[str], None] | None) -> tuple:
         """Evict sig mirrors whose source directory no longer exists and
-        that are older than GC_ORPHAN_GRACE_SECONDS; see `orphan_mirrors`.
+        not written for GC_ORPHAN_GRACE_SECONDS; see `orphan_mirrors`.
 
         Only the host's store does: the sig root comes from the environment,
         so a private store (a test's) has no mirrors of its own."""
@@ -875,24 +879,16 @@ class ArtifactStore:
         now = time.time()
         removed = freed = 0
         for p in orphan_mirrors(exclude=self.root):
-            try:
-                age = now - p.lstat().st_mtime
-            except OSError:
-                continue
-            if age <= GC_ORPHAN_GRACE_SECONDS:
+            age = _recent_write_age(p, now, GC_ORPHAN_GRACE_SECONDS)
+            if age is not None:
                 _emit(log, f"[ritz-cas] gc: skip orphan mirror {p}: "
-                          f"{_fmt_age(age)} old, inside the "
+                          f"written {_fmt_age(age)} ago, inside the "
                           f"{_fmt_age(GC_ORPHAN_GRACE_SECONDS)} grace")
                 continue
-            files, size = _tree_usage(p)
-            shutil.rmtree(p, ignore_errors=True)
-            if p.exists():
-                _emit(log, f"[ritz-cas] gc: skip orphan mirror {p}: not removable")
-                continue
+            files, size = _evict(p, "orphan mirror", now,
+                                 GC_ORPHAN_GRACE_SECONDS, log)
             removed += files
             freed += size
-            _emit(log, f"[ritz-cas] gc: evict orphan mirror {p} "
-                      f"({size} bytes, {files} files)")
         return removed, freed
 
     def _gc_objects(self, max_bytes: int) -> tuple:
@@ -993,8 +989,8 @@ class ArtifactStore:
     def _gc_stale_workdirs(self, *, max_age_seconds: float,
                            log: Optional[Callable[[str], None]]) -> tuple:
         """Age pass: evict stale sandbox repo copies and `<compiler>/tmp`
-        entries, biggest win first. A recent mtime means a live gate is using
-        it: skip, log, never touch."""
+        entries, biggest win first. A recent write anywhere in one means a
+        live gate is using it: skip, log, never touch."""
         now = time.time()
         candidates = [(p, "sandbox repo copy") for p in self._sandbox_copies()]
         candidates += [(p, "tmp entry") for p in self._compiler_tmp_entries()]
@@ -1004,38 +1000,31 @@ class ArtifactStore:
             if p in seen:
                 continue
             seen.add(p)
-            try:
-                st = p.lstat()
-            except OSError:
+            if self._skip_live(p, kind, now, max_age_seconds, log):
                 continue
-            age = now - st.st_mtime
-            if age <= max_age_seconds:
-                _emit(log, f"[ritz-cas] gc: skip {kind} {p}: "
-                          f"{_fmt_age(age)} old, younger than "
-                          f"{_fmt_age(max_age_seconds)} -- a live gate's "
-                          f"working set")
-                continue
-            if p.is_dir() and not p.is_symlink():
-                files, size = _tree_usage(p)
-            else:
-                files, size = 1, st.st_size
-            stale.append((size, files, p, kind))
+            stale.append((_tree_usage(p)[1], p, kind))
         stale.sort(key=lambda t: t[0], reverse=True)
         removed = freed = 0
-        for size, files, p, kind in stale:
-            try:
-                if p.is_dir() and not p.is_symlink():
-                    shutil.rmtree(p)
-                else:
-                    p.unlink()
-            except OSError as exc:
-                _emit(log, f"[ritz-cas] gc: skip {kind} {p}: {exc}")
+        for _size, p, kind in stale:
+            # Sizing and evicting the others took time: a run may have started.
+            if self._skip_live(p, kind, now, max_age_seconds, log):
                 continue
+            files, size = _evict(p, kind, now, max_age_seconds, log)
             removed += files
             freed += size
-            _emit(log, f"[ritz-cas] gc: evict {kind} {p} "
-                      f"({size} bytes, {files} files)")
         return removed, freed
+
+    @staticmethod
+    def _skip_live(p: Path, kind: str, now: float, max_age_seconds: float,
+                   log: Callable[[str], None] | None) -> bool:
+        """True, and logged, when something in `p` was written recently."""
+        age = _recent_write_age(p, now, max_age_seconds)
+        if age is None:
+            return False
+        _emit(log, f"[ritz-cas] gc: skip {kind} {p}: written {_fmt_age(age)} "
+                  f"ago, within {_fmt_age(max_age_seconds)} -- a live gate's "
+                  f"working set")
+        return True
 
 
 # ============================================================================
@@ -1047,12 +1036,86 @@ def _emit(log: Optional[Callable[[str], None]], message: str) -> None:
         log(message)
 
 
+def _recent_write_age(path: Path, now: float, max_age: float) -> float | None:
+    """The age of a write to `path` or anything under it, at most `max_age`
+    seconds before `now`; None when there is none.
+
+    A write moves the mtime of the file and of its own directory, never of
+    the directories above, so `path`'s mtime alone says nothing about a run
+    working deeper down. The walk stops at the first recent entry."""
+    def entries():
+        yield path
+        if os.path.islink(path):
+            return  # os.walk would follow it
+        for dirpath, dirnames, filenames in os.walk(path, onerror=lambda e: None):
+            for name in dirnames + filenames:
+                yield os.path.join(dirpath, name)
+
+    for p in entries():
+        try:
+            age = now - os.lstat(p).st_mtime
+        except OSError:
+            continue
+        if age <= max_age:
+            return max(age, 0.0)
+    return None
+
+
+class _WrittenDuringEviction(Exception):
+    """An entry of a tree being evicted was written since it was judged stale."""
+
+
+def _evict(path: Path, kind: str, now: float, max_age: float,
+           log: Callable[[str], None] | None) -> tuple:
+    """Remove a stale tree (or file) entry by entry, each only if it is itself
+    not written for `max_age` seconds: a run that starts using the tree
+    meanwhile keeps every file it writes, which `shutil.rmtree` would take.
+    An rmdir refuses a directory that gained an entry.
+
+    Returns (files removed, bytes freed), what went before a stop included."""
+    removed = freed = 0
+
+    def remove(p: str) -> None:
+        nonlocal removed, freed
+        try:
+            # Taken before the entries go: removing them moves a dir's mtime.
+            st = os.lstat(p)
+            if now - st.st_mtime <= max_age:
+                raise _WrittenDuringEviction(f"{p} was just written")
+            if stat.S_ISDIR(st.st_mode):
+                for name in sorted(os.listdir(p)):
+                    remove(os.path.join(p, name))
+                os.rmdir(p)
+            else:
+                os.unlink(p)
+                removed += 1
+                freed += st.st_size
+        except FileNotFoundError:
+            pass  # a concurrent gc or forget-tree took it
+
+    try:
+        remove(str(path))
+    except (OSError, _WrittenDuringEviction) as exc:
+        _emit(log, f"[ritz-cas] gc: skip {kind} {path}: {exc} "
+                  f"({removed} stale files already removed)")
+    else:
+        _emit(log, f"[ritz-cas] gc: evict {kind} {path} "
+                  f"({freed} bytes, {removed} files)")
+    return removed, freed
+
+
 def _tree_usage(path: Path) -> tuple:
-    """(files, apparent bytes) under `path`, without following symlinks.
+    """(files, apparent bytes) under `path`, without following symlinks;
+    `path` itself when it is not a directory.
 
     Apparent size (st_size), like the object pass: a sparse file counts its
     full logical length, which is what it costs in a full checkout and what
     the acceptance ticket measures."""
+    if path.is_symlink() or not path.is_dir():
+        try:
+            return 1, path.lstat().st_size
+        except OSError:
+            return 0, 0
     files = 0
     total = 0
     for dirpath, _dirnames, filenames in os.walk(path, onerror=lambda e: None):
@@ -1282,11 +1345,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     sub.add_parser("path", help="print the store directory")
     g = sub.add_parser(
         "gc", help="trim the store to a cap and evict stale sandbox working sets",
-        description="Three passes: LRU-trim objects to --max-bytes, evict the "
-                    "compilers' sig mirrors of deleted trees, then evict "
-                    "sandbox repo copies and <compiler>/tmp entries older than "
-                    f"{GC_MAX_AGE_SECONDS // 86400} day(s), biggest first. A "
-                    "recent mtime means a live gate: it is skipped, never touched.")
+        description="Three passes: LRU-trim objects to --max-bytes, evict "
+                    "sandbox repo copies and <compiler>/tmp entries not written "
+                    f"for {GC_MAX_AGE_SECONDS // 86400} day(s), biggest first. A "
+                    "recent mtime anywhere in one means a live gate: it is "
+                    "skipped, never touched. Then evict the compilers' sig "
+                    "mirrors of deleted trees.")
     g.add_argument("--max-bytes", type=_size_arg, default=None,
                    help="cap in bytes; K/M/G/T or KiB/MiB/GiB/TiB suffixes are "
                         f"accepted (e.g. 3GiB). Default ${MAX_BYTES_ENV}, else "
