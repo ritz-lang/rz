@@ -152,6 +152,14 @@ Escape), and the file saved must equal `test/fixtures/boot_note.expected.md`.
 `test_the_boot_gate_edit_saves_the_expected_markdown` makes the same edit
 on the host.
 
+`indium/tools/test_prism_boot.sh`'s `apps` stage (`PRISM_STAGES=apps
+PRISM_APPS=richtext` for this part alone) drives `richtext` itself in a login
+session: started from prism-wm's launcher, on an untitled document, it types
+`richtext_keys.py`'s `COMPOSE` and the same edit, saves, and
+`~/Documents/Untitled.md` must equal
+`test/fixtures/launcher_note.expected.md`.
+`test_the_launcher_gate_edit_saves_the_expected_markdown` is its host twin.
+
 ## Markdown
 
 `richtext.markdown` loads and saves a document as a subset of Markdown, and

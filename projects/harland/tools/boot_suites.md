@@ -58,11 +58,12 @@ Three more scripts are one boot for several tests, driven from the host:
   their input is injected before init's one read of it.
 - `test_usb_boot.sh keyboard`: the keyboard on a root port, replugged, then
   behind a hub.
-- `test_prism_boot.sh`'s `apps` stage: the GPU grant, prism-open, Music, tile
-  borders, the launcher, every app started from the shell and logging out in
-  one login (`PRISM_APPS`). The launcher comes late, because its window
-  chords leave the terminals tiled; the apps started from the shell get a
-  desktop of their own, and logging out ends the login.
+- `test_prism_boot.sh`'s `apps` stage: the GPU grant, prism-open, Music, a note
+  written and saved in richtext, tile borders, the launcher, every app
+  started from the shell and logging out in one login (`PRISM_APPS`). The
+  launcher comes late, because its window chords leave the terminals tiled;
+  the apps started from the shell get a desktop of their own, and logging
+  out ends the login.
 
 On an idle KVM host (TCG for `lx`), one boot each: `lx` about 120 s (30 of
 them `threads` waiting for a netd the machine does not have) and some 130 s

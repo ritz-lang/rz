@@ -144,6 +144,10 @@
 #           launcher's file rows plays in that Music, the HD Audio capture
 #           holding it sample for sample, and /bin/jamz in the terminal is
 #           refused the output.
+#   richtext Alt+` and `richtext` in prism-wm's launcher open the editor on
+#           an untitled document; a note typed and styled there by its keys
+#           and saved with Ctrl+S is the expected Markdown, byte for byte,
+#           in ~/Documents.
 #   tile    Alt+Enter and Alt+Shift+Enter make three terminals, Alt+V, Down
 #           and Alt+Down move the border between two, and a pointer drag
 #           moves it back; `exit` closes two of them.
@@ -197,7 +201,7 @@
 #        OVMF_CODE=F     OVMF firmware to use (default: search the usual paths)
 #        GOP_WIDTH=W GOP_HEIGHT=H  the display's EDID mode (default 1600x900)
 #        PRISM_APPS=S    the apps stage's parts, in order (default
-#                        "gpu edit music tile launch shell logout")
+#                        "gpu edit music richtext tile launch shell logout")
 #        PRISMD_BOOTS=N  boot `-- mode=prismd` N times, each checked (default 1)
 #        PRISM_STAGES=S  run only these stages, in this order (default all):
 #                        session (no serial port), serial (COM1 on a file),
@@ -323,7 +327,7 @@ HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
 NAMED_STAGES="pools"
 stages="${PRISM_STAGES:-$ALL_STAGES}"
 # The apps stage's parts, in the order its one login runs them.
-PRISM_APPS="${PRISM_APPS:-gpu edit music tile launch shell logout}"
+PRISM_APPS="${PRISM_APPS:-gpu edit music richtext tile launch shell logout}"
 for stage in $stages; do
     case " $ALL_STAGES $HOST_STAGES $NAMED_STAGES " in
         *" $stage "*) ;;
@@ -393,7 +397,7 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/prismterm.elf" "$INITRAMFS_BIN/prism-session.elf" \
          "$INITRAMFS_BIN/prism-greeter.elf" "$INITRAMFS_BIN/gpu-probe.elf" \
          "$INITRAMFS_BIN/elevate-probe.elf" "$INITRAMFS_BIN/sudo.elf" "$INITRAMFS_BIN/prism-prompt.elf" \
-         "$INITRAMFS_BIN/prism-wm.elf" "$INITRAMFS_BIN/calc.elf"; do
+         "$INITRAMFS_BIN/prism-wm.elf" "$INITRAMFS_BIN/calc.elf" "$INITRAMFS_BIN/richtext.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -1707,6 +1711,7 @@ app_markers() {
         tile) printf '%s\n' "SPLIT " "MODE " "RESIZE " "ARROW " "LEAVE " "CURSOR " "DRAG a left drag " "ONCE " ;;
         logout) printf '%s\n' "CHORD Alt+Shift+Q " "LOGOUT " "GONE " "SAMEPID " "RELOGIN " ;;
         music) printf '%s\n' "MUSIC " "TRACK " "REFUSED " ;;
+        richtext) printf '%s\n' "RICHTEXT launched " "RICHTEXT closed " "RICHTEXT read back" ;;
         launch) printf '%s\n' "WM " "LAUNCHER " "FLOAT " "CALC " "CLICK " "FOCUS " "TITLE " "CLOSE " "BACK " \
             "VIEW " "VIEW BMP " "VIEW GIF " "VIEW PREVIOUS " "VIEW ROTATE " "VIEW PAN " "VIEW FIT " \
             "VIEW CLICK " "VIEW WHEEL " "VIEW DRAG " "VIEW DOUBLE " \
