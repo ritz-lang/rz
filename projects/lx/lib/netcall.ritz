@@ -128,6 +128,8 @@ pub const STAGE_NONBLOCK: u64 = 1
 pub const STAGE_REUSE: u64 = 2
 # StageHead.flags of an ICMP socket's Send: `addr` is the guest's own.
 pub const STAGE_LOCAL: u64 = 4
+# StageHead.flags of a Bind, which only lxk reads back: `addr` is `::`.
+pub const STAGE_DUAL: u64 = 8
 
 const DNS_PORT: u16 = 53
 # Where a ping socket that names no identifier gets one.
@@ -203,7 +205,8 @@ impl SockKind
 pub enum NetVerb: u8
     Connect = 1             # a stream to `addr`; a datagram socket's one peer
     # `data_len` payload bytes, to `addr` but on a stream; `arg` is a Ping's
-    # identifier.
+    # identifier, or the port a datagram socket's first one leaves from (0:
+    # any).
     Send = 2
     # At most `arg` bytes into the payload; never waits. `addr` is the
     # sender, an ICMP reply's TTL its port.
@@ -264,6 +267,100 @@ impl Inet4
         match lease
             Some(ip) => Inet4 { ip: ip, port: DNS_PORT }
             None => self
+
+# An address and port of a guest socket or its peer. IPv4 and `::1` are two
+# networks that only `::` spans: the guest serves `::1` itself, and netd,
+# which carries IPv4 alone, never hears of it.
+pub enum InetAddr
+    V4(Inet4)
+    Loop6(u16)              # [::1]:port
+    Dual(u16)               # [::]:port, which IPv4 peers reach too
+    Only6(u16)              # [::]:port with IPV6_V6ONLY
+
+impl InetAddr
+    pub fn port(self: @InetAddr) -> u16
+        match *self
+            V4(a) => a.port
+            Loop6(port) => port
+            Dual(port) => port
+            Only6(port) => port
+
+    # The same address on `port`.
+    pub fn with_port(self: @InetAddr, port: u16) -> InetAddr
+        match *self
+            V4(a) => InetAddr.V4(Inet4 { ip: a.ip, port: port })
+            Loop6(_) => InetAddr.Loop6(port)
+            Dual(_) => InetAddr.Dual(port)
+            Only6(_) => InetAddr.Only6(port)
+
+    # True when both the address and the port are the same.
+    pub fn eq(self: @InetAddr, other: InetAddr) -> bool
+        match *self
+            V4(a) =>
+                match other
+                    V4(b) => a.eq(b)
+                    Loop6 | Dual | Only6 => false
+            Loop6(a) =>
+                match other
+                    Loop6(b) => a == b
+                    V4 | Dual | Only6 => false
+            Dual(a) =>
+                match other
+                    Dual(b) => a == b
+                    V4 | Loop6 | Only6 => false
+            Only6(a) =>
+                match other
+                    Only6(b) => a == b
+                    V4 | Loop6 | Dual => false
+
+    # True for 0.0.0.0 and `::`, every address of a network.
+    pub fn is_any_host(self: @InetAddr) -> bool
+        match *self
+            V4(a) => a.is_any_host()
+            Dual | Only6 => true
+            Loop6 => false
+
+    # True for 127/8 and `::1`, which stay in the guest.
+    pub fn is_loopback(self: @InetAddr) -> bool
+        match *self
+            V4(a) => a.ip[0] == LOOPBACK_NET
+            Loop6 => true
+            Dual | Only6 => false
+
+    # True when a socket bound to one address would take what a socket bound
+    # to the other holds: one port, and an address that both have.
+    pub fn overlaps(self: @InetAddr, other: InetAddr) -> bool
+        if self.port() != other.port()
+            return false
+        match *self
+            V4(a) =>
+                match other
+                    V4(b) => a.eq(b) or a.is_any_host() or b.is_any_host()
+                    Dual => true
+                    Loop6 | Only6 => false
+            Dual => true
+            Loop6 | Only6 =>
+                match other
+                    Loop6 | Dual | Only6 => true
+                    V4 => false
+
+    # What netd is told of a socket bound here, `::` as 0.0.0.0: None for
+    # an address only the guest itself reaches.
+    pub fn outside(self: @InetAddr) -> Option<Inet4>
+        match *self
+            V4(a) => if a.ip[0] == LOOPBACK_NET then None else Some(a)
+            Dual(port) => Some(Inet4 { ip: [0, 0, 0, 0], port: port })
+            Loop6 | Only6 => None
+
+    # The address a socket bound here has towards loopback address `peer`:
+    # its own, or the peer's network's loopback when it is bound to every
+    # address.
+    pub fn towards(self: @InetAddr, peer: InetAddr) -> InetAddr
+        if not self.is_any_host()
+            return *self
+        match peer
+            V4 => InetAddr.V4(Inet4 { ip: [127, 0, 0, 1], port: self.port() })
+            Loop6 | Dual | Only6 => InetAddr.Loop6(self.port())
 
 # Where a datagram socket last sent, and where that went.
 pub struct DnsRoute
@@ -413,7 +510,7 @@ pub fn stage_answer(buf: [u8], answer: Answer) -> bool
 # What a socket was made as.
 pub enum SockFamily
     Inet
-    Inet6                   # its peers are IPv4 ones all the same (lib.inet6)
+    Inet6
     Unix(bool)              # its peer is a socket file's server; true once that has the key
     UnixPacket              # AF_UNIX SOCK_SEQPACKET: a stream of messages, served in the guest
 
@@ -422,9 +519,10 @@ struct GuestSock
     nonblock: bool
     family: SockFamily
     refs: i32
-    peer: Option<Inet4>
-    local: Option<Inet4>
+    peer: Option<InetAddr>
+    local: Option<InetAddr>
     listening: ListenReach
+    outside: bool           # a datagram socket netd has a port for: its datagrams come from there too
     opts: SockOpts
 
 # Whether a stream listens, and who can reach it when it does.
@@ -434,17 +532,15 @@ enum ListenReach
     HereOnly                    # the guest alone: no netd has run this boot
 
 impl GuestSock
-    # True when the socket is bound on `addr`'s port to `addr` or to every address.
-    fn covers(self: @GuestSock, addr: Inet4) -> bool
+    # True when the socket is bound to an address that overlaps `addr`.
+    fn covers(self: @GuestSock, addr: InetAddr) -> bool
         match self.local
-            Some(at) =>
-                let overlaps: bool = at.eq(addr) or at.is_any_host() or addr.is_any_host()
-                at.port == addr.port and overlaps
+            Some(at) => at.overlaps(addr)
             None => false
 
     # True when this socket keeps `asking` from binding `addr`: it is of
     # `asking`'s kind, holds an address that overlaps it, and may not share.
-    fn blocks(self: @GuestSock, asking: @GuestSock, addr: Inet4) -> bool
+    fn blocks(self: @GuestSock, asking: @GuestSock, addr: InetAddr) -> bool
         self.kind == asking.kind and self.covers(addr) and not self.shares_with(asking)
 
     # True when a bind by `asking` may share this socket's address: both
@@ -496,7 +592,8 @@ impl SockTable
                 SockSlot.Free =>
                     self.slots[id] = SockSlot.Open(GuestSock {
                         kind: kind, nonblock: nonblock, family: SockFamily.Inet, refs: 1,
-                        peer: None, local: None, listening: ListenReach.Off, opts: SockOpts.none(),
+                        peer: None, local: None, listening: ListenReach.Off, outside: false,
+                        opts: SockOpts.none(),
                     })
                     return Ok(id)
                 SockSlot.Open(_) => pass
@@ -606,12 +703,45 @@ impl SockTable
             Inet6 => true
             Inet | Unix | UnixPacket => false
 
-    # True when open socket `id` is AF_INET6 with IPV6_V6ONLY on. The guest
-    # has no IPv6 network, so nothing ever reaches such a socket.
+    # True when open socket `id` is AF_INET6 with IPV6_V6ONLY on.
     pub fn is_v6_only(self: @SockTable, id: i64) -> bool
         match self.options_of(id)
             Some(opts) => opts.is_v6_only() and self.is_inet6(id)
             None => false
+
+    # Every address of socket `id`'s family, on port 0: what it is bound to
+    # when a call binds it first.
+    pub fn any_of(self: @SockTable, id: i64) -> InetAddr
+        if not self.is_inet6(id)
+            return InetAddr.V4(Inet4.any())
+        if self.is_v6_only(id) then InetAddr.Only6(0) else InetAddr.Dual(0)
+
+    # Where socket `id` is, bound or not: its address, else any_of.
+    pub fn place_of(self: @SockTable, id: i64) -> InetAddr
+        self.local_of(id).unwrap_or(self.any_of(id))
+
+    # What getsockname gives for IP socket `id`: a datagram socket bound to
+    # every address and connected to a loopback one has that network's.
+    pub fn name_of(self: @SockTable, id: i64) -> InetAddr
+        let at: InetAddr = self.place_of(id)
+        match self.peer_of(id)
+            Some(peer) => if peer.is_loopback() then at.towards(peer) else at
+            None => at
+
+    # True when netd carries datagrams for socket `id`.
+    pub fn is_outside(self: @SockTable, id: i64) -> bool
+        match self.open_at(id)
+            Some(s) => s.outside
+            None => false
+
+    # netd has, or is about to have, a port for datagram socket `id`.
+    pub fn set_outside(self: @&SockTable, id: i64)
+        match self.open_at(id)
+            Some(s) =>
+                var changed: GuestSock = s
+                changed.outside = true
+                self.slots[id] = SockSlot.Open(changed)
+            None => pass
 
     # The kind of open socket `id`, or None.
     pub fn kind_of(self: @SockTable, id: i64) -> Option<SockKind>
@@ -635,13 +765,13 @@ impl SockTable
             None => pass
 
     # The address `id` is connected to, or None.
-    pub fn peer_of(self: @SockTable, id: i64) -> Option<Inet4>
+    pub fn peer_of(self: @SockTable, id: i64) -> Option<InetAddr>
         match self.open_at(id)
             Some(s) => s.peer
             None => None
 
     # Connect `id` to `peer`.
-    pub fn set_peer(self: @&SockTable, id: i64, peer: Inet4)
+    pub fn set_peer(self: @&SockTable, id: i64, peer: InetAddr)
         match self.open_at(id)
             Some(s) =>
                 var changed: GuestSock = s
@@ -665,13 +795,13 @@ impl SockTable
             None => pass
 
     # The address `id` is bound to, or None.
-    pub fn local_of(self: @SockTable, id: i64) -> Option<Inet4>
+    pub fn local_of(self: @SockTable, id: i64) -> Option<InetAddr>
         match self.open_at(id)
             Some(s) => s.local
             None => None
 
     # Bind `id` to `local`.
-    pub fn set_local(self: @&SockTable, id: i64, local: Inet4)
+    pub fn set_local(self: @&SockTable, id: i64, local: InetAddr)
         match self.open_at(id)
             Some(s) =>
                 var changed: GuestSock = s
@@ -707,28 +837,23 @@ impl SockTable
                 self.slots[id] = SockSlot.Open(changed)
             None => pass
 
-    # Keep loopback traffic inside this guest. The ephemeral port pool
-    # has one more candidate than there are open sockets.
-    pub fn loopback_address(self: @SockTable) -> Option<Inet4>
+    # A port for a loopback address that no open socket has. The pool has
+    # one more candidate than there are open sockets.
+    pub fn loopback_port(self: @SockTable) -> Option<u16>
         for i in 0..(SOCK_CAP + 1)
             let port: u16 = (49152 + i) as u16
             if not self.port_named(port)
-                return Some(Inet4 { ip: [127, 0, 0, 1], port: port })
+                return Some(port)
         None
 
-    # The address a loopback connect from `id` comes from: its bound one,
-    # read as 127.0.0.1 when bound to every address, on a free port when
-    # bound to port 0, as Linux picks one at bind; a free loopback address
-    # when unbound. None when no port is free.
-    pub fn dial_from(self: @SockTable, id: i64) -> Option<Inet4>
-        var from: Inet4 = match self.local_of(id)
-            Some(a) => a
-            None => return self.loopback_address()
-        if from.is_any_host()
-            from.ip = [127, 0, 0, 1]
-        if from.port == 0
-            from.port = self.loopback_address()?.port
-        Some(from)
+    # The address a loopback connect from `id` to `peer` comes from: its
+    # bound one, read as `peer`'s network's loopback when it is every
+    # address, on a free port when it has none. None when no port is free.
+    pub fn dial_from(self: @SockTable, id: i64, peer: InetAddr) -> Option<InetAddr>
+        let from: InetAddr = self.place_of(id).towards(peer)
+        if from.port() != 0
+            return Some(from)
+        Some(from.with_port(self.loopback_port()?))
 
     # A port for a bind to port 0, as Linux picks one at bind: the first in
     # EPHEMERAL_FIRST..=EPHEMERAL_LAST from `seed` on, wrapping, that no
@@ -749,38 +874,38 @@ impl SockTable
                 continue
             match self.local_of(id)
                 Some(a) =>
-                    if a.port == port
+                    if a.port() == port
                         return true
                 None => pass
         false
 
-    # True when a V6ONLY socket of `id`'s kind has `port` and the two do not
-    # both ask to share it. An IPv4 socket on the port is no obstacle.
-    pub fn v6_port_taken(self: @SockTable, id: i64, port: u16) -> bool
-        for other in 0..SOCK_CAP
-            if other == id or not self.is_v6_only(other)
-                continue
-            if self.is_datagram(other) != self.is_datagram(id)
-                continue
-            match self.local_of(other)
-                Some(a) =>
-                    if a.port == port and not (self.shares_port(id) and self.shares_port(other))
-                        return true
-                None => pass
-        false
-
-    fn shares_port(self: @SockTable, id: i64) -> bool
-        match self.options_of(id)
-            Some(opts) => opts.shares_port()
-            None => false
-
-    # The inet datagram socket bound to `addr`. A unix socket's loopback
-    # address is lxk's own, which no inet socket reaches.
-    pub fn datagram_at(self: @SockTable, addr: Inet4) -> Option<i64>
+    # The inet datagram socket that hears a datagram from `from` to `to`:
+    # one connected to its sender, else one bound to that address, else one
+    # bound to every address. A socket connected elsewhere hears none. A
+    # unix socket's loopback address is lxk's own, which no inet socket
+    # reaches.
+    pub fn datagram_at(self: @SockTable, from: InetAddr, to: InetAddr) -> Option<i64>
+        var best: Option<i64> = None
+        var best_rank: i64 = 0
         for id in 0..SOCK_CAP
-            if self.is_datagram(id) and not self.is_unix(id) and self.bound_to(id, addr)
-                return Some(id)
-        None
+            if not self.is_datagram(id) or self.is_unix(id)
+                continue
+            let at: InetAddr = match self.local_of(id)
+                Some(a) => a
+                None => continue
+            if not at.overlaps(to)
+                continue
+            var rank: i64 = if at.eq(to) then 2 else 1
+            match self.peer_of(id)
+                Some(peer) =>
+                    if not peer.eq(from)
+                        continue
+                    rank += 2
+                None => pass
+            if rank > best_rank
+                best = Some(id)
+                best_rank = rank
+        best
 
     # True when `id` is an open datagram socket.
     pub fn is_datagram(self: @SockTable, id: i64) -> bool
@@ -805,7 +930,7 @@ impl SockTable
                 Some(s) =>
                     match s.local
                         Some(at) =>
-                            if s.kind == SockKind.Ping and at.port == ident
+                            if s.kind == SockKind.Ping and at.port() == ident
                                 return true
                         None => pass
                 None => pass
@@ -820,22 +945,21 @@ impl SockTable
         ident
 
     # True when open socket `id` is bound to `addr` itself.
-    pub fn bound_to(self: @SockTable, id: i64, addr: Inet4) -> bool
+    pub fn bound_to(self: @SockTable, id: i64, addr: InetAddr) -> bool
         match self.local_of(id)
             Some(at) => at.eq(addr)
             None => false
 
     # True when binding `id` to `addr` would take what another socket of
-    # its kind holds, by Linux's rules: the two addresses are one, or either
-    # is every address, on one port, and the two may not share it. TCP and
-    # UDP have ports of their own, and a V6ONLY socket holds no IPv4 address.
+    # its kind holds, by Linux's rules: the two addresses overlap, and the
+    # two may not share them. TCP and UDP have ports of their own.
     # False when `id` is not open.
-    pub fn bind_taken(self: @SockTable, id: i64, addr: Inet4) -> bool
+    pub fn bind_taken(self: @SockTable, id: i64, addr: InetAddr) -> bool
         let asking: GuestSock = match self.open_at(id)
             Some(s) => s
             None => return false
         for other in 0..SOCK_CAP
-            if other == id or self.is_icmp(other) or self.is_v6_only(other)
+            if other == id or self.is_icmp(other)
                 continue
             if self.is_unix(other) != self.is_unix(id)
                 continue
@@ -847,15 +971,15 @@ impl SockTable
         false
 
     # The unix listener on `addr`, the loopback address its name leads to.
-    pub fn unix_listener(self: @SockTable, addr: Inet4) -> Option<i64>
+    pub fn unix_listener(self: @SockTable, addr: InetAddr) -> Option<i64>
         for id in 0..SOCK_CAP
             if self.is_listening(id) and self.is_unix(id) and self.bound_to(id, addr)
                 return Some(id)
         None
 
     # The inet listener a connection to `addr` reaches: the one on that
-    # address, else one on every address that takes IPv4 peers.
-    pub fn listener(self: @SockTable, addr: Inet4) -> Option<i64>
+    # address, else one on every address of its network.
+    pub fn listener(self: @SockTable, addr: InetAddr) -> Option<i64>
         var wide: Option<i64> = None
         for id in 0..SOCK_CAP
             if self.is_listening(id) and not self.is_unix(id)
@@ -863,7 +987,7 @@ impl SockTable
                     Some(a) =>
                         if a.eq(addr)
                             return Some(id)
-                        if a.is_any_host() and a.port == addr.port and not self.is_v6_only(id)
+                        if a.overlaps(addr)
                             wide = Some(id)
                     None => pass
         wide
