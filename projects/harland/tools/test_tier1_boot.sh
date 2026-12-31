@@ -536,7 +536,7 @@ PY
 
 # The kernel self-tests every boot-test boot must pass (postinit.ritz's
 # boot_self_tests and boot_process_tests).
-BOOT_TESTS="boot-stack cmdline vmm random crypto fde-layout fde-xts aes-ni higher-half heap ipc channel-close ipc-cap channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret cpu-state nmi-gs ist-nest nmi-nest cap-device cap-revoke shm-map shm-create block-key virtio-blk-read virtio-blk-burst proc-create-init proc-pty-stress kfs-reopen driver-enter driver-fault driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll sleep-wake shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages spawn-share drv-quiesce smp-user isolated-core"
+BOOT_TESTS="boot-stack cmdline vmm random crypto fde-layout fde-xts aes-ni higher-half heap ipc channel-close ipc-cap channel-debug-print munmap mmap-failure pmm-above-4g mmap-overlap mmap-cursor mmap-driver-window mmap-demand elf-loader clock-realtime sysret cpu-state nmi-gs ist-nest nmi-nest cap-device cap-revoke shm-map shm-create block-key virtio-blk-read virtio-blk-burst proc-create-init channel-charge proc-pty-stress kfs-reopen driver-enter driver-fault driver-preempt prof-sample simd-preempt simd-trap driver-reap drv-irq-wait drv-mmio-map drv-dma-alloc drv-dma-free console-poll sleep-wake shm-wait net-attach net-info shm-retire net-addr frame-ring spawn-pages spawn-share drv-quiesce smp-user isolated-core"
 # boot_tests_passed NAME: pass only if the kernel's boot-test summary is in
 # the log (before any ring dump, which repeats it) with 0 failed, no test
 # logged FAIL, and every BOOT_TESTS name logged PASS.
@@ -1242,7 +1242,11 @@ tlb_owner_unmap() {
 # CLOCK_REALTIME: "[smp-user] clock OK: cpu K monotonic forwarded 0,
 # realtime forwarded 0". Nor do the display session's pointer-path calls:
 # "[smp-user] display OK: cpu K FbEpoch, FbPresent, InputPoll and InputRead
-# forwarded 0". An AP's four cache-hit Lstats and four
+# forwarded 0". With two APs that take ordinary work (four CPUs, one of them
+# isolated), a pair of processes on them echoes bytes over pipes and a pty,
+# streams a checked megabyte through a pipe, answers messages over a channel
+# and takes turns on an shm page, none of it forwarded: "[smp-user] queues
+# OK: cpu K and cpu J pipe, pty, channel and shm forwarded 0". An AP's four cache-hit Lstats and four
 # Reads of an open file and its Close forward nothing, and the close's
 # hold is released by the next forwarded call: "[smp-user] fs OK: cpu K
 # lstat forwarded 0, read forwarded 0, close forwarded 0". Of a file in the
@@ -1317,6 +1321,11 @@ smp_user() {
         echo "FAIL ($1): no display-call verdict for cpu $last (got: ${display:-none})"
         return 1
     fi
+    if [ "$last" -ge 3 ] && ! grep -aqE "\[smp-user\] queues OK: cpu $last and cpu [0-9]+ pipe, pty, channel and shm forwarded 0" "$WORK/$1.log"; then
+        smp_user_lines "$1" | head -8
+        echo "FAIL ($1): no two-AP pipe, pty, channel and shm verdict for cpu $last"
+        return 1
+    fi
     fs="$(grep -aoE '\[smp-user\] fs OK: cpu [0-9]+ lstat forwarded 0, read forwarded 0, close forwarded 0' "$WORK/$1.log" | head -1 | tr -d '\r')"
     if [ "$fs" != "[smp-user] fs OK: cpu $last lstat forwarded 0, read forwarded 0, close forwarded 0" ]; then
         smp_user_lines "$1" | head -8
@@ -1358,6 +1367,7 @@ smp_user() {
     echo "PASS ($1): $cputime"
     echo "PASS ($1): $clock"
     echo "PASS ($1): $fs"
+    grep -aoE '\[smp-user\] queues (OK: .* forwarded 0|skipped: no second AP)' "$WORK/$1.log" | head -1 | sed "s/^/PASS ($1): /"
     echo "PASS ($1): $iso"
     return 0
 }

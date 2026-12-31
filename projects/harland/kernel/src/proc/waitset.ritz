@@ -47,7 +47,7 @@
 #     kernel queues (ATTACH), scanned by every wait, sources listed or not.
 #   * Channel endpoints and the input device. A listed endpoint is read, not
 #     latched: it is DATA while it holds a message and PEER_CLOSE once its
-#     peer has closed (ipc/channel.ritz channel_object_bits). The input
+#     peer has closed (cap/table.ritz channel_handle_bits). The input
 #     device under WAIT_INPUT is read by the syscall
 #     (syscall/runtime/driver.ritz), which holds the input module this one
 #     does not. A wait watching either is woken, as a pipe watcher is, by
@@ -70,7 +70,7 @@
 # kick of its CPU if that CPU idles (proc/table.ritz wake_word).
 #
 # Lock-free across CPUs (docs/SMP_USER.md §4): an IRQ object's
-# `latched` count and a shm latch's `bits` are changed only by atomic
+# `latched` count and a shm latch's `word` are changed only by atomic
 # read-modify-writes ("notify.bump"), and a wake is proc/table.ritz's CAS
 # on the state word ("notify.wake"). A wait is the eventcount sleep: the
 # process announces BLOCKED with a locked xchg (proc_block), then re-checks
@@ -80,6 +80,7 @@
 # is lost (test/test_smp_proto.ritz checks the protocol under TSO).
 
 import proc.table { MAX_PROCS, BLOCK_WAIT, proc_at, proc_slots_end, proc_wake_kernel, proc_wake_pid }
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
 import driver_abi.wait {
     WaitEvent, EVENT_DATA, EVENT_SPACE, EVENT_PEER_CLOSE, EVENT_DRIVER_GONE, EVENT_LINK,
     EVENT_USER_MASK, WAIT_SOURCE_CAP, WAIT_OUT_CAP, APP_EXCHANGE_CAP,
@@ -90,11 +91,10 @@ import driver_abi.wait {
 # page-table code; the extern keeps this module at proc/table.ritz alone, so
 # test_harland_waitset.py compiles it on the host with a stand-in.
 extern fn cap_irq_owner(object_id: u64) -> u32
-# The same, for the endpoint state a wait reads: ipc/channel.ritz
-# channel_object_bits (EVENT_DATA and/or EVENT_PEER_CLOSE for endpoint
-# object `object_id`, 0 when quiet). Every closure with this module has
-# cap/table.ritz for cap_irq_owner, and that imports ipc/channel.ritz.
-extern fn channel_object_bits(object_id: u64) -> u32
+# The same, for the endpoint state a wait reads: EVENT_DATA and/or
+# EVENT_PEER_CLOSE for the channel handle `packed` of process `pid`, 0 when
+# quiet.
+extern fn channel_handle_bits(pid: u64, packed: u64) -> u32
 
 # How many IRQ objects the kernel registers at once: one per device
 # interrupt it hands a process, as cap/table.ritz MAX_IRQ_CAP_OWNERS.
@@ -449,14 +449,26 @@ pub const INBOX_CAP: u32 = 8
 # the user bits, DATA and SPACE.
 const KERNEL_LATCH_BITS: u32 = EVENT_PEER_CLOSE | EVENT_DRIVER_GONE | EVENT_LINK
 
+# A latch's word, changed only by atomic read-modify-writes: its EVENT_* bits
+# (posted and not yet copied by a wait), its phase, and above them how often
+# its slot has been freed. A post is a compare-and-swap of the word whose
+# owner it read, so one that raced the drop never lands on the slot's next
+# owner. Neither phase bit: free.
+const LATCH_CLAIMED: u64 = 0x1_0000     # taken, its owner being written
+const LATCH_LIVE: u64 = 0x2_0000
+const LATCH_FREED_ONE: u64 = 0x1_0000_0000
+const LATCH_FREED_MASK: u64 = 0xFFFF_FFFF_0000_0000
+const LATCH_BITS_MASK: u64 = 0xFFFF
+
 struct ShmLatch
-    object_id: u64
+    object_id: u64          # written while claimed, read while live
     pid: u64
-    bits: u32               # EVENT_*, posted and not yet copied by a wait
-    in_use: bool
-    _pad: [3]u8
+    word: u64
 
 var shm_latches: [SHM_LATCH_MAX]ShmLatch
+# The inboxes: the BSP posts, and each owner collects on its own CPU. A leaf
+# lock, held for one record in or one collect's records out.
+var inbox_lock: SpinLock
 var inbox: [MAX_PROCS * INBOX_CAP]WaitEvent  # slot-major
 var inbox_len: [MAX_PROCS]u32       # by process slot
 var inbox_pid: [MAX_PROCS]u64       # the pid the slot's records are for
@@ -467,67 +479,115 @@ pub enum Notify
     BadBits                 # zero, or a bit userspace may not post: nothing posted
     NoPeer                  # no other process holds the object: nothing posted
 
-# The latch of `pid` for `object_id`, or -1.
-fn latch_slot(object_id: u64, pid: u64) -> i32
-    var i: i32 = 0
-    while i < SHM_LATCH_MAX
-        if shm_latches[i].in_use and shm_latches[i].object_id == object_id and shm_latches[i].pid == pid
-            return i
-        i = i + 1
-    -1
+# A live latch, and its word when its owner was read.
+struct FoundLatch
+    index: i32
+    word: u64
 
-# Post `bits` on latch `i` and wake its holder if it is parked on its wait
-# set. IF=0.
-fn latch_post(i: i32, bits: u32)
+# Latch `i` when it is live, with its owner: the word before and after the
+# owner, so a slot freed and reused meanwhile is not taken for either.
+fn latch_at(i: i32) -> Option<ShmLatch>
+    let seen: u64 = atomic_load(@shm_latches[i].word)
+    if (seen & LATCH_LIVE) == 0
+        return None
+    let object_id: u64 = atomic_load(@shm_latches[i].object_id)
+    let pid: u64 = atomic_load(@shm_latches[i].pid)
+    let again: u64 = atomic_load(@shm_latches[i].word)
+    if latch_owner_word(again) != latch_owner_word(seen)
+        return None
+    Some(ShmLatch { object_id: object_id, pid: pid, word: again })
+
+# What of a latch's word stays while its owner does.
+fn latch_owner_word(word: u64) -> u64
+    word & ~LATCH_BITS_MASK
+
+# The latch of `pid` for `object_id`.
+fn latch_of(object_id: u64, pid: u64) -> Option<FoundLatch>
+    for i in 0..SHM_LATCH_MAX
+        match latch_at(i)
+            Some(l) =>
+                if l.object_id == object_id and l.pid == pid
+                    return Some(FoundLatch { index: i, word: l.word })
+            None => pass
+    None
+
+# Post `bits` on latch `i`, whose word was `seen` with owner `pid`, and wake
+# that holder if it is parked on its wait set. False when the latch was
+# dropped meanwhile. IF=0.
+fn latch_post(i: i32, seen: u64, pid: u64, bits: u32) -> bool
     # notify.bump
-    atomic_fetch_or(@shm_latches[i].bits, bits)
-    proc_wake_pid(shm_latches[i].pid, BLOCK_WAIT)
+    if not latch_update(i, seen, bits as u64, 0)
+        return false
+    proc_wake_pid(pid, BLOCK_WAIT)
+    true
+
+# Set `set` and clear `clear` in latch `i`'s bits while it keeps the owner it
+# had in `seen`. The swap is locked even when it changes nothing, as the
+# eventcount's bump has to be.
+fn latch_update(i: i32, seen: u64, set: u64, clear: u64) -> bool
+    var word: u64 = seen
+    while true
+        let was: u64 = atomic_cmpxchg(@shm_latches[i].word, word, (word | set) & ~clear)
+        if was == word
+            return true
+        if latch_owner_word(was) != latch_owner_word(seen)
+            return false
+        word = was
 
 # `pid` now holds a handle for shm object `object_id`: make its latch,
 # cold. True if it has one (already, or now); false only when the table is
-# full, and the caller then refuses the handle.
+# full, and the caller then refuses the handle. Any CPU, but never two for
+# one process and object at once: an object's handles are granted on the BSP,
+# and its maker is the first to hold one.
 pub fn shm_latch_create(object_id: u64, pid: u64) -> bool
-    if latch_slot(object_id, pid) >= 0
+    if latch_of(object_id, pid).is_some()
         return true
-    var i: i32 = 0
-    while i < SHM_LATCH_MAX
-        if not shm_latches[i].in_use
-            shm_latches[i].object_id = object_id
-            shm_latches[i].pid = pid
-            shm_latches[i].bits = 0
-            shm_latches[i].in_use = true
-            return true
-        i = i + 1
+    for i in 0..SHM_LATCH_MAX
+        let free: u64 = atomic_load(@shm_latches[i].word)
+        if (free & (LATCH_CLAIMED | LATCH_LIVE)) != 0
+            continue
+        if atomic_cmpxchg(@shm_latches[i].word, free, free | LATCH_CLAIMED) != free
+            continue
+        atomic_store(@shm_latches[i].object_id, object_id)
+        atomic_store(@shm_latches[i].pid, pid)
+        atomic_store(@shm_latches[i].word, free | LATCH_LIVE)
+        return true
     false
+
+# Free latch `i`, and any bits on it, if it still has the owner in `seen`.
+fn latch_free(i: i32, seen: u64)
+    var word: u64 = seen
+    let next: u64 = (seen & LATCH_FREED_MASK) +% LATCH_FREED_ONE
+    while latch_owner_word(word) == latch_owner_word(seen)
+        let was: u64 = atomic_cmpxchg(@shm_latches[i].word, word, next)
+        if was == word
+            return
+        word = was
 
 # `pid` dropped its last handle for `object_id`: its latch and any bits on
 # it go.
 pub fn shm_latch_drop(object_id: u64, pid: u64)
-    let i: i32 = latch_slot(object_id, pid)
-    if i >= 0
-        shm_latches[i].in_use = false
-        shm_latches[i].bits = 0
+    match latch_of(object_id, pid)
+        Some(l) => latch_free(l.index, l.word)
+        None => pass
 
 # `pid` has a latch for `object_id` (it holds a handle).
 pub fn shm_latch_held(object_id: u64, pid: u64) -> bool
-    latch_slot(object_id, pid) >= 0
+    latch_of(object_id, pid).is_some()
 
 # The bits on `pid`'s latch for `object_id` (0 with no latch).
 pub fn shm_latch_bits(object_id: u64, pid: u64) -> u32
-    let i: i32 = latch_slot(object_id, pid)
-    if i < 0
-        return 0
-    atomic_load(@shm_latches[i].bits)
+    match latch_of(object_id, pid)
+        Some(l) => (l.word & LATCH_BITS_MASK) as u32
+        None => 0
 
 # A kernel post (PEER_CLOSE, DRIVER_GONE, LINK or a user bit) onto `pid`'s
 # latch for `object_id`, waking it if parked on its wait set. False, and
 # nothing posted, when `pid` holds no handle for it. IF=0.
 pub fn shm_latch_post(object_id: u64, pid: u64, bits: u32) -> bool
-    let i: i32 = latch_slot(object_id, pid)
-    if i < 0
-        return false
-    latch_post(i, bits)
-    true
+    match latch_of(object_id, pid)
+        Some(l) => latch_post(l.index, l.word, pid, bits)
+        None => false
 
 # Whether userspace may post `bits`: DATA and/or SPACE, and nothing else
 # (zero is no notify). DrvNotifyWait checks its whole list with this before
@@ -552,29 +612,35 @@ pub fn shm_notify(object_id: u64, from_pid: u64, bits: u32) -> Notify
 # nothing posted, when no other process holds the object. IF=0.
 pub fn shm_latch_post_peers(object_id: u64, from_pid: u64, bits: u32) -> bool
     var posted: bool = false
-    var i: i32 = 0
-    while i < SHM_LATCH_MAX
-        if shm_latches[i].in_use and shm_latches[i].object_id == object_id and shm_latches[i].pid != from_pid
-            latch_post(i, bits)
-            posted = true
-        i = i + 1
+    for i in 0..SHM_LATCH_MAX
+        match latch_at(i)
+            Some(l) =>
+                let peer: bool = l.object_id == object_id and l.pid != from_pid
+                if peer and latch_post(i, l.word, l.pid, bits)
+                    posted = true
+            None => pass
     posted
 
-# The process slot of `pid` with its inbox ready, or -1 when no process has
-# that pid. A slot's records belong to the pid they were queued for: a new
-# process in the slot starts with an empty inbox.
-fn inbox_slot(pid: u64) -> i32
+# Whether the inboxes' lock clears IF: on in the kernel, off (the start) in a
+# hosted test, where cli faults.
+pub fn waitset_irqsave(on: bool)
+    spin_set_irqsave(@inbox_lock, on)
+
+# The process slot of `pid`, or -1 when no process has that pid.
+fn slot_of(pid: u64) -> i32
     if pid == 0
         return -1
     var slot: i32 = 0
     while slot < proc_slots_end()
         if proc_at(slot).pid == pid
-            if inbox_pid[slot] != pid
-                inbox_pid[slot] = pid
-                inbox_len[slot] = 0
             return slot
         slot = slot + 1
     -1
+
+# Records queued for `pid` in slot `slot`. A slot's records belong to the
+# pid they were queued for: a new process in the slot has none.
+fn inbox_held(slot: i32, pid: u64) -> u32
+    if atomic_load(@inbox_pid[slot]) == pid then atomic_load(@inbox_len[slot]) else 0
 
 # A kernel post of `{handle, bits}` (ATTACH) on `pid`'s inbox, waking it if
 # parked on its wait set. False, and nothing queued, for an unknown pid or
@@ -586,39 +652,43 @@ pub fn waitset_inbox_post(pid: u64, handle: u64, bits: u32) -> bool
 # the peer (a resolver client's profile and admin right), which no process
 # can write into an event.
 pub fn waitset_inbox_post_grant(pid: u64, handle: u64, bits: u32, grant: u32) -> bool
-    let slot: i32 = inbox_slot(pid)
-    if slot < 0 or inbox_len[slot] >= INBOX_CAP
+    let slot: i32 = slot_of(pid)
+    if slot < 0
         return false
-    let at: i32 = slot * INBOX_CAP as i32 + inbox_len[slot] as i32
-    inbox[at].handle = handle
-    inbox[at].bits = bits
-    inbox[at].grant = grant
-    inbox_len[slot] = inbox_len[slot] + 1
-    proc_wake_pid(pid, BLOCK_WAIT)
-    true
+    let guard: SpinGuard = spin_lock(@inbox_lock)
+    let held: u32 = inbox_held(slot, pid)
+    let room: bool = held < INBOX_CAP
+    if room
+        inbox[slot * INBOX_CAP as i32 + held as i32] = WaitEvent {
+            handle: handle, bits: bits, grant: grant,
+        }
+        atomic_store(@inbox_len[slot], held + 1)
+        atomic_store(@inbox_pid[slot], pid)
+    spin_unlock(@inbox_lock, guard)
+    if room
+        proc_wake_pid(pid, BLOCK_WAIT)
+    room
 
 # Records on `pid`'s inbox (0 for an unknown pid).
 pub fn waitset_inbox_len(pid: u64) -> u32
-    let slot: i32 = inbox_slot(pid)
-    if slot < 0
-        return 0
-    inbox_len[slot]
+    let slot: i32 = slot_of(pid)
+    if slot < 0 then 0 else inbox_held(slot, pid)
 
 # Process `pid` is going away (its capability table is freed): its latches
 # and its inbox go with it.
 pub fn waitset_forget_pid(pid: u64)
-    var i: i32 = 0
-    while i < SHM_LATCH_MAX
-        if shm_latches[i].in_use and shm_latches[i].pid == pid
-            shm_latches[i].in_use = false
-            shm_latches[i].bits = 0
-        i = i + 1
-    var slot: i32 = 0
-    while slot < MAX_PROCS
+    for i in 0..SHM_LATCH_MAX
+        match latch_at(i)
+            Some(l) =>
+                if l.pid == pid
+                    latch_free(i, l.word)
+            None => pass
+    let guard: SpinGuard = spin_lock(@inbox_lock)
+    for slot in 0..MAX_PROCS
         if inbox_pid[slot] == pid
-            inbox_len[slot] = 0
-            inbox_pid[slot] = 0
-        slot = slot + 1
+            atomic_store(@inbox_len[slot], 0)
+            atomic_store(@inbox_pid[slot], 0)
+    spin_unlock(@inbox_lock, guard)
 
 # ============================================================================
 # Collecting a wait
@@ -636,7 +706,8 @@ pub enum SourceKind: u32
 # The bits a channel endpoint reports.
 const CHANNEL_BITS: u32 = EVENT_DATA | EVENT_PEER_CLOSE
 
-# One listed source, resolved by the syscall to the object its handle names.
+# One listed source, resolved by the syscall to the object its handle names
+# (`object_id`), but for an endpoint, which each look finds from the handle.
 pub struct PlanSource
     handle: u64
     object_id: u64
@@ -708,14 +779,14 @@ pub fn wait_plan_add(plan: *WaitPlan, handle: u64, object_id: u64, mask: u32) ->
     true
 
 impl WaitPlan
-    # List channel endpoint `object_id` (handle `handle`). False when the
+    # List the channel endpoint packed handle `handle` names. False when the
     # plan already holds WAIT_SOURCE_CAP sources.
-    pub fn add_channel(self: @&WaitPlan, handle: u64, object_id: u64) -> bool
+    pub fn add_channel(self: @&WaitPlan, handle: u64) -> bool
         if self.source_count >= WAIT_SOURCE_CAP
             return false
         let i: i32 = self.source_count as i32
         self.sources[i].handle = handle
-        self.sources[i].object_id = object_id
+        self.sources[i].object_id = 0
         self.sources[i].mask = CHANNEL_BITS
         self.sources[i].kind = SourceKind.Channel
         self.source_count = self.source_count + 1
@@ -800,12 +871,8 @@ fn source_bits(src: PlanSource) -> u32
 fn source_ready(src: PlanSource, pid: u64) -> u32
     match src.kind
         SourceKind.Fd | SourceKind.FdRoom | SourceKind.FdWindow | SourceKind.Vm => 0
-        SourceKind.Channel => channel_object_bits(src.object_id) & CHANNEL_BITS
-        SourceKind.Shm =>
-            let i: i32 = latch_slot(src.object_id, pid)
-            if i < 0
-                return 0
-            atomic_load(@shm_latches[i].bits) & source_bits(src)
+        SourceKind.Channel => channel_handle_bits(pid, src.handle) & CHANNEL_BITS
+        SourceKind.Shm => shm_latch_bits(src.object_id, pid) & source_bits(src)
 
 # What listed source `src` has for `pid`, taken: a latch gives up only the
 # bits copied (one a poster ORs in meanwhile stays). An endpoint's state is
@@ -813,14 +880,13 @@ fn source_ready(src: PlanSource, pid: u64) -> u32
 fn take_source(src: PlanSource, pid: u64) -> u32
     match src.kind
         SourceKind.Fd | SourceKind.FdRoom | SourceKind.FdWindow | SourceKind.Vm => 0
-        SourceKind.Channel => channel_object_bits(src.object_id) & CHANNEL_BITS
+        SourceKind.Channel => channel_handle_bits(pid, src.handle) & CHANNEL_BITS
         SourceKind.Shm =>
-            let i: i32 = latch_slot(src.object_id, pid)
-            if i < 0
-                return 0
-            let bits: u32 = atomic_load(@shm_latches[i].bits) & source_bits(src)
-            atomic_fetch_and(@shm_latches[i].bits, ~bits)
-            bits
+            let l: FoundLatch = match latch_of(src.object_id, pid)
+                Some(found) => found
+                None => return 0
+            let bits: u32 = (l.word & LATCH_BITS_MASK) as u32 & source_bits(src)
+            if latch_update(l.index, l.word, 0, bits as u64) then bits else 0
 
 # Whether waitset_collect would find anything for `pid` under `plan`, with
 # nothing taken: the eventcount sleeper's re-check after it announced
@@ -834,11 +900,11 @@ pub fn waitset_pending(plan: *WaitPlan, pid: u64) -> bool
             return true
         s = s + 1
     let slot: i32 = plan_inbox(plan, pid)
-    slot >= 0 and inbox_len[slot] > 0
+    slot >= 0 and inbox_held(slot, pid) > 0
 
 # The slot of the inbox `plan` collects for `pid`, or -1 for none.
 fn plan_inbox(plan: @WaitPlan, pid: u64) -> i32
-    if plan.keep_inbox then -1 else inbox_slot(pid)
+    if plan.keep_inbox then -1 else slot_of(pid)
 
 impl Collected
     # Add the record {handle, bits} when there is room under `out_cap`:
@@ -856,6 +922,23 @@ fn collected_push(got: *Collected, handle: u64, bits: u32, grant: u32)
     got.events[i].bits = bits
     got.events[i].grant = grant
     got.count = got.count + 1
+
+# Move the oldest records queued for `pid` in slot `slot` to `got`, up to
+# `cap` in it. The rest move to the front, in order.
+fn take_records(slot: i32, pid: u64, got: @&Collected, cap: u32)
+    let base: i32 = slot * INBOX_CAP as i32
+    let guard: SpinGuard = spin_lock(@inbox_lock)
+    let held: u32 = inbox_held(slot, pid)
+    let room: u32 = cap - got.count
+    let take: u32 = if held < room then held else room
+    for r in 0..take
+        let record: WaitEvent = inbox[base + r as i32]
+        collected_push(got, record.handle, record.bits, record.grant)
+    for k in take..held
+        inbox[base + (k - take) as i32] = inbox[base + k as i32]
+    if take > 0
+        atomic_store(@inbox_len[slot], held - take)
+    spin_unlock(@inbox_lock, guard)
 
 # Collect what is hot for process `pid` under `plan`, at most `out_cap`
 # records (1..=WAIT_OUT_CAP): the IRQ while `pid` owns it ({irq_handle, DATA}, and seen =
@@ -882,20 +965,6 @@ pub fn waitset_collect(plan: *WaitPlan, pid: u64, out_cap: u32) -> Collected
             collected_push(@got, src.handle, bits, 0)
         s = s + 1
     let slot: i32 = plan_inbox(plan, pid)
-    if slot >= 0 and inbox_len[slot] > 0 and got.count < cap
-        var take: u32 = cap - got.count
-        if take > inbox_len[slot]
-            take = inbox_len[slot]
-        let base: i32 = slot * INBOX_CAP as i32
-        var r: u32 = 0
-        while r < take
-            collected_push(@got, inbox[base + r as i32].handle, inbox[base + r as i32].bits,
-                           inbox[base + r as i32].grant)
-            r = r + 1
-        # The rest move to the front, in order.
-        var k: u32 = take
-        while k < inbox_len[slot]
-            inbox[base + (k - take) as i32] = inbox[base + k as i32]
-            k = k + 1
-        inbox_len[slot] = inbox_len[slot] - take
+    if slot >= 0 and got.count < cap
+        take_records(slot, pid, @&got, cap)
     got

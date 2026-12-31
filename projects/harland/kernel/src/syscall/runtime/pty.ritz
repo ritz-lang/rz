@@ -15,32 +15,45 @@
 #          empty end with the other side open parks the caller.
 #   write  returns once every byte is in, parking while the queue is full.
 #
-# The check and the park are one step with interrupts off (BLOCK_PTY, as
-# read(0) does with BLOCK_TTY, tagged with the pty: pty_wait_tag).
+# These run on the caller's own CPU, and the other end may be on another one,
+# so the park is the eventcount sleep (docs/SMP_USER.md §4), as a pipe's is:
+# announce BLOCKED, look at the pty again, and go on running if it changed.
 # pty_changed after every change (bytes in or out, an end closed, a process
 # holding an end exited) wakes the reads and writes parked on that pty and
 # the polls and waits watching it, and no other pty's: a build printing in
 # one terminal does not wake an idle shell in another. Each woken waiter
 # re-checks. A process told to exit (PROC_REAP) stops waiting: its return
 # to user exits it.
+#
+# Only a Ctrl-C leaves the CPU: the process table's marks and parent links
+# are the BSP's, so the write that typed one goes there to deliver it.
 
 import io { disable_interrupts, enable_interrupts, interrupts_enabled }
-import mm.uptr { uptr_check_write }
+import mm.uptr { uptr_check_write, uptr_still_mapped }
 import mm.userlease { user_lease_lost }
 import ritzlib.option
 import ritzlib.result
 import ritzlib.span { Span }
 import syscall.errno { Errno }
+import syscall.numbers { Syscall }
 import fs.syscall { fs_pty_open, fs_pty_read, fs_pty_write, fs_pty_end }
-import tty.pty { PTY_MAX, PtyEnd, PtySide, pty_bit, pty_fg, pty_take_intr }
-import tty.ldisc { TTY_INTR_STATUS }
+import tty.pty {
+    PTY_MAX, PtyEnd, PtyFg, PtySide, pty_bit, pty_fg, pty_readable, pty_take_intr, pty_writable,
+}
+import tty.ldisc { LDISC_QUEUE_SIZE, TTY_INTR_STATUS }
 import proc.table {
     BLOCK_PTY, proc_block, proc_current, proc_mark_exit_fg,
-    proc_reap_pending, proc_wake_tagged
+    PROC_BSP_CPU, proc_reap_pending, proc_unblock_current, proc_wake_tagged,
 }
-import proc.sched { sched_block }
+import arch.x86_64.percpu { cpu_index }
+import proc.forwards { forwards_caller, forwards_note_late }
+import proc.sched { sched_block, sched_forward, sched_return_home }
 import proc.waitq { waitq_can_park }
 import proc.waitset { waitset_ptys_changed }
+
+# The most one read or write copies: a read of all the slave's queued input,
+# the largest of a pty's queues.
+const PTY_COPY_MAX: i64 = LDISC_QUEUE_SIZE
 
 # The tag a read or write parked on pty `pty` blocks with (BLOCK_PTY's
 # wait word), so proc_wake_tagged wakes that pty's waiters only. Never 0,
@@ -58,6 +71,8 @@ pub fn pty_changed(pty: i32)
 pub fn ptys_changed(ptys: u64)
     let irqs_on: bool = interrupts_enabled()
     disable_interrupts()
+    # The change before the state words, against a sleeper's announce.
+    fence()
     for pty in 0..PTY_MAX
         if (ptys & pty_bit(pty)) != 0
             proc_wake_tagged(BLOCK_PTY, pty_wait_tag(pty))
@@ -65,16 +80,35 @@ pub fn ptys_changed(ptys: u64)
     if irqs_on
         enable_interrupts()
 
-# The pty `fd` is an end of, or None for another fd.
-fn pty_of_fd(fd: i32) -> Option<i32>
-    match fs_pty_end(fd)
-        Some(end) => Some(end.pty)
-        None => None
-
 # Whether the caller may park for a pty: a process that can sleep and is not
 # on its way out.
 fn pty_may_wait() -> bool
     waitq_can_park() and not proc_reap_pending(proc_current())
+
+# What a parked caller waits to do at its end.
+enum PtyMove
+    Read
+    Write
+
+# Whether `want` at `end` would return now.
+fn pty_ready(end: PtyEnd, want: PtyMove) -> bool
+    match want
+        PtyMove.Read => pty_readable(end)
+        PtyMove.Write => pty_writable(end)
+
+# Park until the pty of `end` changes, unless the move has become possible
+# since the caller's check. IF=0, before and after.
+fn pty_park(end: PtyEnd, want: PtyMove)
+    proc_block(BLOCK_PTY, pty_wait_tag(end.pty))
+    if pty_ready(end, want) or proc_reap_pending(proc_current())
+        proc_unblock_current()
+    sched_block()
+
+# Whether the part of the caller's `buf` one pty call can copy is mapped
+# now: what a call checked may have gone while it was parked. IF=0.
+fn reachable(buf: Span<u8>, writes: bool) -> bool
+    let len: i64 = if buf.len() < PTY_COPY_MAX then buf.len() else PTY_COPY_MAX
+    uptr_still_mapped(buf.as_ptr() as u64, len as u64, writes)
 
 # read(fd, dst) on a pty fd: Ok(the bytes read, 0 at end of file), or
 # Err(BadF: not a read end; Again: told to exit while waiting; what `dst`'s
@@ -83,24 +117,26 @@ pub fn pty_read_wait(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
     # A count above i64's range came in as a negative one
     if dst.len() < 0
         return Err(Errno.Inval)
-    let pty: i32 = match pty_of_fd(fd)
-        Some(p) => p
+    let end: PtyEnd = match fs_pty_end(fd)
+        Some(e) => e
         None => return Err(Errno.BadF)
     while true
         disable_interrupts()
+        if not reachable(dst, true)
+            enable_interrupts()
+            return Err(Errno.Fault)
         match fs_pty_read(fd, dst)
             Ok(n) =>
                 enable_interrupts()
                 if n > 0
-                    pty_changed(pty)
+                    pty_changed(end.pty)
                 return Ok(n)
             Err(e) =>
                 if e != Errno.Again or not pty_may_wait()
                     enable_interrupts()
                     return Err(e)
         # Until the other end, or its close, wakes it; IF=0 after.
-        proc_block(BLOCK_PTY, pty_wait_tag(pty))
-        sched_block()
+        pty_park(end, PtyMove.Read)
         enable_interrupts()
         match user_lease_lost()
             Some(why) => return Err(why)
@@ -111,35 +147,37 @@ pub fn pty_read_wait(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
 pub fn pty_read_now(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
     if dst.len() < 0
         return Err(Errno.Inval)
-    let pty: i32 = match pty_of_fd(fd)
-        Some(p) => p
+    let end: PtyEnd = match fs_pty_end(fd)
+        Some(e) => e
         None => return Err(Errno.BadF)
     disable_interrupts()
     let got: Result<i64, Errno> = fs_pty_read(fd, dst)
     enable_interrupts()
     let n: i64 = got?
     if n > 0
-        pty_changed(pty)
+        pty_changed(end.pty)
     Ok(n)
 
 # A write to the master is typed input for the slave. If it raised a Ctrl-C
 # under the slave's ISIG, deliver it to the pair's foreground: the process
 # that typed it (the terminal's owner) is not the one that exits, so the
 # kernel marks the foreground instead of killing the caller.
-fn pty_deliver_intr(fd: i32)
-    let end: PtyEnd = match fs_pty_end(fd)
-        Some(e) => e
-        None => return
+fn pty_deliver_intr(end: PtyEnd)
     match end.side
         PtySide.Slave => return
         PtySide.Master => pass
     if not pty_take_intr(end.pty)
         return
-    match pty_fg(end.pty)
-        Some(fg) =>
-            let _killed: i32 = proc_mark_exit_fg(
-                fg.pid, fg.root_in, TTY_INTR_STATUS)
-        None => pass
+    let fg: PtyFg = match pty_fg(end.pty)
+        Some(named) => named
+        None => return
+    let away: bool = cpu_index() != PROC_BSP_CPU
+    if away
+        forwards_note_late(Syscall.Write as u64, cpu_index(), forwards_caller())
+        sched_forward()
+    let _killed: i32 = proc_mark_exit_fg(fg.pid, fg.root_in, TTY_INTR_STATUS)
+    if away
+        sched_return_home()
 
 # write(fd, src) on a pty fd: Ok(src.len()) once all of it is in, else
 # Ok(what went in before the other end left, the caller was told to exit, or
@@ -148,22 +186,28 @@ fn pty_deliver_intr(fd: i32)
 pub fn pty_write_wait(fd: i32, src: Span<u8>) -> Result<i64, Errno>
     if src.len() < 0
         return Err(Errno.Inval)
-    let pty: i32 = match pty_of_fd(fd)
-        Some(p) => p
+    let end: PtyEnd = match fs_pty_end(fd)
+        Some(e) => e
         None => return Err(Errno.BadF)
     var done: i64 = 0
     while true
         disable_interrupts()
+        if not reachable(src.from(done), false)
+            enable_interrupts()
+            return if done > 0 then Ok(done) else Err(Errno.Fault)
         match fs_pty_write(fd, src.from(done))
             Ok(n) =>
                 enable_interrupts()
                 done = done + n
                 if n > 0
-                    pty_changed(pty)
-                    pty_deliver_intr(fd)
+                    pty_changed(end.pty)
+                    pty_deliver_intr(end)
                 if done >= src.len()
                     return Ok(done)
-                continue
+                # Delivering a Ctrl-C may have moved this call and back.
+                match user_lease_lost()
+                    Some(_) => return Ok(done)
+                    None => continue
             Err(e) =>
                 if e != Errno.Again or not pty_may_wait()
                     enable_interrupts()
@@ -171,8 +215,7 @@ pub fn pty_write_wait(fd: i32, src: Span<u8>) -> Result<i64, Errno>
                         return Ok(done)
                     return Err(e)
         # Until the other end drains the queue, or leaves; IF=0 after.
-        proc_block(BLOCK_PTY, pty_wait_tag(pty))
-        sched_block()
+        pty_park(end, PtyMove.Write)
         enable_interrupts()
         match user_lease_lost()
             Some(why) => return if done > 0 then Ok(done) else Err(why)
@@ -183,17 +226,23 @@ pub fn pty_write_wait(fd: i32, src: Span<u8>) -> Result<i64, Errno>
 pub fn pty_write_now(fd: i32, src: Span<u8>) -> Result<i64, Errno>
     if src.len() < 0
         return Err(Errno.Inval)
-    let pty: i32 = match pty_of_fd(fd)
-        Some(p) => p
+    let end: PtyEnd = match fs_pty_end(fd)
+        Some(e) => e
         None => return Err(Errno.BadF)
-    disable_interrupts()
-    let put: Result<i64, Errno> = fs_pty_write(fd, src)
-    enable_interrupts()
-    let n: i64 = put?
-    if n > 0
-        pty_changed(pty)
-        pty_deliver_intr(fd)
-    Ok(n)
+    var done: i64 = 0
+    while true
+        disable_interrupts()
+        let put: Result<i64, Errno> = fs_pty_write(fd, src.from(done))
+        enable_interrupts()
+        match put
+            Ok(n) =>
+                done += n
+                if n > 0
+                    pty_changed(end.pty)
+                    pty_deliver_intr(end)
+                if done >= src.len() or user_lease_lost().is_some()
+                    return Ok(done)
+            Err(e) => return if done > 0 then Ok(done) else Err(e)
 
 # pty_open(fds)
 pub fn sys_pty_open_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64

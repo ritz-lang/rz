@@ -37,7 +37,10 @@ import mm.heap_layout {
 }
 import mm.slab { SLAB_MAX_OBJECT }
 import ipc.message { Message, MSG_FLAG_NONE }
-import ipc.channel { ChannelEndpoint, ChannelPair, channel_create, channel_send, channel_recv, channel_close, channel_debug_print }
+import ipc.channel {
+    ChannelEndpoint, ChannelPair, channel_close, channel_create, channel_debug_print,
+    channel_message_bytes, channel_recv, channel_send,
+}
 import ipc.cap_selftest { ipc_cap_selftest }
 import syscall.errno { Errno }
 import drivers.pci { PCI_CMD_BUS_MASTER, PCI_CMD_MEMORY_SPACE, pci_print_all_devices }
@@ -113,6 +116,7 @@ import cap.shm_selftest { shm_map_selftest, shm_create_selftest }
 import cap.blockkey_selftest { block_key_install_crash_marker, block_key_selftest }
 import arch.x86_64.percpu { CPU_KSTACK, cpu_index, cpu_stack_guard }
 import arch.x86_64.apic { x2apic_mode, lapic_id, lapic_icr_lo_mmio, lapic_send_fixed_ipi }
+import proc.job { JobAccount, JobLimits, ROOT_JOB, g_jobs }
 import proc.table {
     Proc, MAX_PROCS, PROC_BLOCKED, BLOCK_WAIT, PROC_CHILD_LIVE,
     PROC_REAP_STATUS, proc_state_of, proc_child_status, proc_at,
@@ -509,7 +513,8 @@ fn ipc_self_test(pair: ChannelPair) -> bool
         while i < payload.len
             (*send_msg).payload[i as i32] = *(payload.ptr + i)
             i = i + 1
-        let send_result: i32 = channel_send(pair.endpoint_a, send_msg, IPC_TEST_SENDER)
+        let send_result: i32 = channel_send(
+            pair.endpoint_a, send_msg, IPC_TEST_SENDER, JobAccount.none())
         var sender: u32 = 0
         let recv_result: i32 = channel_recv(pair.endpoint_b, recv_msg, @sender)
         klog("  send ")
@@ -533,9 +538,9 @@ fn ipc_self_test(pair: ChannelPair) -> bool
         kfree(recv_msg as *u8)
     return ok
 
-# Closing endpoint A breaks the pipe for B; closing B as well frees the
-# channel and the message still queued on it, so a third close finds it free
-# and the heap is intact: a queue entry allocated short of a QueuedMessage
+# Closing endpoint A breaks the pipe for B, and a second close of A finds it
+# closed; closing B as well frees the channel and the message still queued on
+# it, and the heap is intact: a queue entry allocated short of a QueuedMessage
 # would write over the next heap block.
 fn channel_close_self_test(pair: ChannelPair) -> bool
     if pair.endpoint_a == 0 as *ChannelEndpoint
@@ -545,11 +550,12 @@ fn channel_close_self_test(pair: ChannelPair) -> bool
         return false
     (*msg).header.payload_len = 0
     # Left on B's queue, for closing B to free
-    let queued: i32 = channel_send(pair.endpoint_a, msg, IPC_TEST_SENDER)
+    let nobody: JobAccount = JobAccount.none()
+    let queued: i32 = channel_send(pair.endpoint_a, msg, IPC_TEST_SENDER, nobody)
     let close_a: i32 = channel_close(pair.endpoint_a)
-    let send_b: i32 = channel_send(pair.endpoint_b, msg, IPC_TEST_RECEIVER)
+    let close_again: i32 = channel_close(pair.endpoint_a)
+    let send_b: i32 = channel_send(pair.endpoint_b, msg, IPC_TEST_RECEIVER, nobody)
     let close_b: i32 = channel_close(pair.endpoint_b)
-    let close_again: i32 = channel_close(pair.endpoint_b)
     kfree(msg as *u8)
     let heap_ok: bool = heap_check()
     klog("  queued ")
@@ -566,6 +572,49 @@ fn channel_close_self_test(pair: ChannelPair) -> bool
         klog(", HEAP CORRUPT")
     klog("\n")
     return heap_ok and queued == 0 and close_a == 0 and send_b == Errno.Pipe as i32 and close_b == 0 and close_again == Errno.BadF as i32
+
+# A queued message counts to its sender's job until it is received or its
+# endpoint closes, and a job with no room for one more is refused.
+fn channel_charge_self_test() -> bool
+    let job: u64 = match g_jobs.create(ROOT_JOB)
+        Ok(id) => id
+        Err(_) => return false
+    let passed: bool = job_pays_for_messages(job)
+    let _ = g_jobs.begin_end(job)
+    g_jobs.finish_end(job)
+    passed
+
+# channel_charge_self_test in `job`, which it limits to one message.
+fn job_pays_for_messages(job: u64) -> bool
+    let one: u64 = channel_message_bytes()
+    match g_jobs.set_limits(job, JobLimits.none().with_mem_max(one))
+        Ok(_) => pass
+        Err(_) => return false
+    let payer: JobAccount = match g_jobs.account(job)
+        Some(a) => a
+        None => return false
+    let pair: ChannelPair = channel_create(0)
+    let msg: *Message = kalloc(sizeof(Message) as u64) as *Message
+    if pair.endpoint_a == null or msg == null
+        return false
+    msg.header.payload_len = 0
+    let first: i32 = channel_send(pair.endpoint_a, msg, IPC_TEST_SENDER, payer)
+    let held: u64 = job_bytes(job)
+    let second: i32 = channel_send(pair.endpoint_a, msg, IPC_TEST_SENDER, payer)
+    let received: i32 = channel_recv(pair.endpoint_b, msg, null)
+    let after: u64 = job_bytes(job)
+    let third: i32 = channel_send(pair.endpoint_a, msg, IPC_TEST_SENDER, payer)
+    channel_close(pair.endpoint_a)
+    channel_close(pair.endpoint_b)
+    kfree(msg as *u8)
+    let limited: bool = first == 0 and held == one and second == Errno.NoMem as i32
+    let given_back: bool = received == 0 and after == 0 and third == 0 and job_bytes(job) == 0
+    limited and given_back
+
+fn job_bytes(job: u64) -> u64
+    match g_jobs.usage(job)
+        Some(u) => u.mem_bytes
+        None => 0
 
 # RAM above 4 GiB: pmm hands out pages from the top of RAM and
 # the kernel reaches them through the physmap. Takes HIGH_TEST_PAGES pages
@@ -691,7 +740,7 @@ pub fn boot_self_tests(painted: Option<PaintedStack>)
     boot_test_result("higher-half", higher_half_self_test())
     boot_test_result("heap", heap_self_test())
     boot_test_result("kfs-reclaim", kfs_reclaim_self_test())
-    let pair: ChannelPair = channel_create()
+    let pair: ChannelPair = channel_create(0)
     boot_test_result("ipc", ipc_self_test(pair))
     boot_test_result("channel-close", channel_close_self_test(pair))
     # A channel endpoint is a capability: grant one to a child, send from
@@ -3173,6 +3222,7 @@ pub fn boot_process_tests(smp_user: bool)
     boot_smp_user = smp_user
     boot_test_result("proc-create-init", proc_create_init_self_test())
     process_create_init()
+    boot_test_result("channel-charge", channel_charge_self_test())
     boot_test_result("proc-pty-stress", proc_pty_stress_self_test())
     process_destroy_init()
     run_as_pid1(driver_process_tests)

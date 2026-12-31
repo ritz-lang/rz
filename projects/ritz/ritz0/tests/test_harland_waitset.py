@@ -12,7 +12,7 @@ shared BLOCK_IRQ queue. proc/waitset.ritz holds what that needs:
 * a per-process deadline that sched_tick's waitset_tick wakes once it has
   passed, without touching the shared LAPIC watchdog.
 
-proc/waitset.ritz imports only proc/table.ritz and declares cap_irq_owner,
+proc/waitset.ritz imports proc/table.ritz and sync/spin.ritz and declares cap_irq_owner,
 so the behaviour test compiles the real module into a host program with a
 stand-in for it. The syscall's own boot-level
 proof is the drv-irq-wait boot test (postinit.ritz), and the ring-3 refusal
@@ -63,6 +63,10 @@ MODULES = {
     "proc/job.ritz": KERNEL_SRC / "proc" / "job.ritz",
     "proc/table.ritz": KERNEL_SRC / "proc" / "table.ritz",
     "driver_abi/wait.ritz": HARLAND / "driver_abi" / "src" / "wait.ritz",
+    "boot_abi/portio.ritz": HARLAND / "boot_abi" / "src" / "portio.ritz",
+    "io.ritz": KERNEL_SRC / "io.ritz",
+    "arch/x86_64/cpu_map.ritz": KERNEL_SRC / "arch" / "x86_64" / "cpu_map.ritz",
+    "sync/spin.ritz": KERNEL_SRC / "sync" / "spin.ritz",
     "proc/waitset.ritz": KERNEL_SRC / "proc" / "waitset.ritz",
 }
 
@@ -76,10 +80,10 @@ def _compile(tmp_path, path, name, extra=()):
 
 
 # The endpoint state proc/waitset.ritz declares `extern`: the kernel's is
-# ipc/channel.ritz channel_object_bits. A program that does not drive it
+# cap/table.ritz channel_handle_bits. A program that does not drive it
 # gets a quiet one.
 WAIT_SOURCE_STANDINS = """
-pub fn channel_object_bits(object_id: u64) -> u32
+pub fn channel_handle_bits(pid: u64, packed: u64) -> u32
     0
 """
 
@@ -88,7 +92,7 @@ def _run(tmp_path, src, hooks=CPU_HOOKS):
     """Compile the real proc/table.ritz and proc/waitset.ritz with `src`
     (and the CPU `hooks`, and quiet channel and input stand-ins unless `src`
     has its own), link, run."""
-    if "fn channel_object_bits" not in src:
+    if "fn channel_handle_bits" not in src:
         hooks = hooks + WAIT_SOURCE_STANDINS
     tree = tmp_path / "tree"
     for rel, real in MODULES.items():
@@ -613,7 +617,6 @@ import proc.table
 import proc.waitset
 import driver_abi.wait
 
-const CHAN: u64 = 0x31              # the endpoint object the display server holds
 const H_CHAN: u64 = 0x700000006
 const INPUT_VEC: u8 = 64
 const DISPLAY: u64 = 2
@@ -624,8 +627,8 @@ var chan_bits: u32 = 0
 pub fn cap_irq_owner(object_id: u64) -> u32
     0
 
-pub fn channel_object_bits(object_id: u64) -> u32
-    if object_id == CHAN
+pub fn channel_handle_bits(pid: u64, packed: u64) -> u32
+    if pid == DISPLAY and (packed == H_CHAN or packed == H_CHAN + 1)
         return chan_bits
     0
 
@@ -652,7 +655,7 @@ fn main() -> i32
         return 100
 
     var plan: WaitPlan = wait_plan_new()
-    if not plan.add_channel(H_CHAN, CHAN)
+    if not plan.add_channel(H_CHAN)
         return 101
     # A quiet endpoint is not ready.
     if waitset_pending(@plan, DISPLAY)
@@ -680,7 +683,7 @@ fn main() -> i32
     # Listed sources stay in the caller's order, and out_cap holds the rest
     # back: what is not copied is still there for the next wait.
     var two: WaitPlan = wait_plan_new()
-    if not two.add_channel(H_CHAN, CHAN) or not two.add_channel(H_CHAN + 1, CHAN)
+    if not two.add_channel(H_CHAN) or not two.add_channel(H_CHAN + 1)
         return 102
     chan_bits = EVENT_DATA
     got = waitset_collect(@two, DISPLAY, 1)
@@ -1019,17 +1022,15 @@ POLL = KERNEL_SRC / "syscall" / "runtime" / "poll.ritz"
 PTY_RUNTIME = KERNEL_SRC / "syscall" / "runtime" / "pty.ritz"
 
 
-def test_poll_runs_on_its_callers_cpu_and_forwards_only_its_check():
+def test_poll_looks_and_parks_on_its_callers_cpu():
     """Poll is SYS_LOCAL: a poll on an AP parks on its home and is woken
-    there by the cross-CPU CAS (SMP_USER.md §4). Its readiness check reads
-    BSP-owned rows (pipes, ptys, the console), so only the check moves to
-    the BSP and back, once per look."""
+    there by the cross-CPU CAS (SMP_USER.md §4). What it reads (pipes, ptys,
+    the console) guards itself, so no part of it moves to the BSP."""
     assert "syscall_mark_local(Syscall.Poll)" in ENTRY.read_text()
     src = POLL.read_text()
     code = "\n".join(line.split("#", 1)[0] for line in src.splitlines())
     check = _fn_body(code, "poll_check")
-    assert "sched_forward()" in check and "sched_return_home()" in check, check
-    assert "forwards_note_late(" in check, check
+    assert "sched_forward" not in code and "forwards_note" not in code
     park = _fn_body(code, "poll_park")
     for step in ("proc_block(BLOCK_WAIT", "waitset_fired(slot)", "proc_unblock_current()", "sched_block()"):
         assert step in park, f"poll_park lacks {step}"
@@ -1049,8 +1050,9 @@ def test_a_pty_change_names_its_pty():
     body = _fn_body(src, "ptys_changed")
     assert "proc_wake_tagged(BLOCK_PTY, pty_wait_tag(pty))" in body, body
     assert "waitset_ptys_changed(ptys)" in body, body
+    assert "proc_block(BLOCK_PTY, pty_wait_tag(end.pty))" in _fn_body(src, "pty_park")
     for wait in ("pty_read_wait", "pty_write_wait"):
-        assert "proc_block(BLOCK_PTY, pty_wait_tag(pty))" in _fn_body(src, wait), wait
+        assert "pty_park(end, " in _fn_body(src, wait), wait
     assert "proc_wake(BLOCK_PTY)" not in src
     exit_body = _fn_body(PROCESS.read_text(), "sys_exit_impl")
     assert exit_body.index("fs_process_ptys()") < exit_body.index("fs_process_end()"), exit_body

@@ -66,6 +66,17 @@
 #     path once: none of the four calls' forwarded counts moves, and the
 #     process forwarded only its exit. The session runs on an AP, and a
 #     forward of these waits for the BSP to finish a build's long calls.
+#   [smp-user] queues OK: cpu K and cpu J pipe, pty, channel and shm forwarded 0
+#     the stub's MODE_ECHO, MODE_STREAM, MODE_CHANNEL and MODE_SHM, each a
+#     pair of processes on two APs K and J. A byte goes round two pipes and
+#     then through a pty 2000 times, each side sleeping for the other; a
+#     megabyte crosses one pipe with every byte checked, up to end of file;
+#     2000 messages are answered over a channel; and the two raise one shm
+#     word in turn, each beside an shm object it made and mapped itself.
+#     Read's, Write's, IpcSend's, IpcRecv's, ShmCreate's and ShmMap's
+#     forwarded counts do not move, and no process forwards but its exit.
+#   [smp-user] queues skipped: no second AP
+#     fewer than two APs are started and not isolated.
 #   [smp-user] fs OK: cpu K lstat forwarded 0, read forwarded 0, close forwarded 0
 #     the stub's MODE_FS. The kernel plants /tmp/smp-fs first (kfs_write,
 #     not a syscall), beside enough other files that /tmp is a wide
@@ -125,7 +136,10 @@ import proc.cputime { CpuTime, cputime_split }
 import sync.idle { cpu_is_idle }
 import mm.shm { shm_create, shm_destroy, shm_exists }
 import cap.table { cap_kernel_grant, cap_inserts_served_count }
-import cap.types { CapHandle, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
+import cap.types {
+    CapHandle, CAP_TYPE_CHANNEL, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_RECV, CAP_RIGHT_SEND,
+    CAP_RIGHT_WRITE,
+}
 import proc.sched { sched_start, sched_stop, sched_moves_out_count, sched_tick_count, SCHED_HZ }
 import proc.waitset { waitset_arm, waitset_disarm }
 import arch.x86_64.exceptions { irq_count_here }
@@ -134,6 +148,13 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_with_cap }
 import syscall.runtime.process { process_spawn_image_on, process_spawn_image_ns, process_spawn_program_on, process_wait }
+import syscall.runtime.process { ImageCap, ImageGift, process_spawn_image_with }
+import syscall.runtime.pipe { pipe_changed }
+import syscall.runtime.pty { ptys_changed }
+import fs.syscall {
+    PipeFds, PtyFds, SpawnStdio, fs_pipe_open, fs_pty_open, fs_pty_set_flags, sys_close,
+}
+import ipc.channel { ChannelPair, channel_create, channel_object }
 import fs.kfs {
     kfs_get, kfs_write, kfs_unlink, kfs_has_storage, kfs_persist_write, kfs_held_bytes,
     kfs_home_unlock, kfs_homes_lock, kfs_homes_lock_later, kfs_pool_open, kfs_pool_close,
@@ -182,6 +203,10 @@ const MODE_FS: u64 = 7        # four Lstats of /tmp/smp-fs, four Reads, a Close,
 const MODE_POOL_READ: u64 = 8     # reads /home/smp-fs before and after the writer's append
 const MODE_POOL_WRITE: u64 = 9    # appends to /home/smp-fs once the reader has read it
 const MODE_DISPLAY: u64 = 10      # FbEpoch, InputPoll, InputRead and FbPresent, once each
+const MODE_ECHO: u64 = 11         # RSI the role: a byte to fd 1 and back from fd 0, or the echo
+const MODE_STREAM: u64 = 12       # RSI the role: a megabyte into fd 1, or out of fd 0 and checked
+const MODE_CHANNEL: u64 = 13      # RSI the role: numbered messages, or their answers
+const MODE_SHM: u64 = 14          # RSI the role: the two raise a shared word in turn
 
 # A timespec second that still fits a u64 nanosecond count with any fraction.
 const MAX_CLOCK_SEC: u64 = 18446744073
@@ -866,6 +891,161 @@ fn display_local(ap: i32) -> bool
     klog(" FbEpoch, FbPresent, InputPoll and InputRead forwarded 0\n")
     true
 
+# The forwarded counts of the calls the two-AP pairs make, summed.
+fn queue_forwarded() -> Option<u64>
+    let calls: []Syscall = [
+        Syscall.Read, Syscall.Write, Syscall.IpcSend, Syscall.IpcRecv, Syscall.ShmCreate,
+        Syscall.ShmMap
+    ]
+    var total: u64 = 0
+    for call in calls
+        total += syscall_file(call, "forwarded")?
+    Some(total)
+
+# A started AP below `ap` that takes ordinary work, or None.
+fn second_ap(ap: i32) -> Option<i32>
+    for cpu in (PROC_BSP_CPU + 1)..ap
+        if cpu_map_started(cpu) != 0 and not cpu_map_isolated(cpu)
+            return Some(cpu)
+    None
+
+# The two APs a pair runs on, role 0's first.
+struct TwoAps
+    first: i32
+    second: i32
+
+# ptys_changed's set of every pty.
+const EVERY_PTY: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+# A pair's processes, role 0's first; 0 for one that was not spawned.
+struct PairPids
+    first: u64
+    second: u64
+
+fn spawn_role(mode: u64, role: u64, cpu: i32, gift: ImageGift) -> u64
+    match process_spawn_image_with(stub(), mode, role, cpu, gift)
+        Ok(pid) => pid
+        Err(_) => 0
+
+fn spawn_pair(mode: u64, on: TwoAps, first: ImageGift, second: ImageGift) -> PairPids
+    PairPids {
+        first: spawn_role(mode, 0, on.first, first), second: spawn_role(mode, 1, on.second, second),
+    }
+
+# Both of a pair ran, exited 0 and forwarded nothing but their exits. A
+# process left without its peer may wait for good, so it is not waited for.
+fn pair_ran(pids: PairPids) -> bool
+    if pids.first == 0 or pids.second == 0
+        return false
+    let first: i64 = process_wait(pids.first as i32)
+    let second: i64 = process_wait(pids.second as i32)
+    first == 0 and second == 0 and forwards_of_process(pids.first) <= 1 and
+        forwards_of_process(pids.second) <= 1
+
+fn stdio(input: i32, output: i32) -> ImageGift
+    ImageGift.Stdio(SpawnStdio { stdin: input, stdout: output, stderr: 2 })
+
+# Drop this process's own copies of a pair's fds, once the pair has its.
+fn close_copies(fds: [i32])
+    for fd in fds
+        let _ = sys_close(fd)
+    # An end this process held last: a pair that already finished with it
+    # left its peer waiting for this close.
+    pipe_changed()
+    ptys_changed(EVERY_PTY)
+
+fn pipe_echo(on: TwoAps) -> bool
+    let there: PipeFds = match fs_pipe_open()
+        Ok(fds) => fds
+        Err(_) => return false
+    let back: PipeFds = match fs_pipe_open()
+        Ok(fds) => fds
+        Err(_) => return false
+    let pids: PairPids = spawn_pair(
+        MODE_ECHO, on, stdio(back.read, there.write), stdio(there.read, back.write))
+    close_copies([there.read, there.write, back.read, back.write])
+    pair_ran(pids)
+
+fn pipe_stream(on: TwoAps) -> bool
+    let fds: PipeFds = match fs_pipe_open()
+        Ok(made) => made
+        Err(_) => return false
+    let pids: PairPids = spawn_pair(MODE_STREAM, on, stdio(0, fds.write), stdio(fds.read, 1))
+    close_copies([fds.read, fds.write])
+    pair_ran(pids)
+
+# The pty raw, so each byte crosses alone.
+fn pty_echo(on: TwoAps) -> bool
+    let fds: PtyFds = match fs_pty_open()
+        Ok(made) => made
+        Err(_) => return false
+    fs_pty_set_flags(fds.slave, 0)
+    let pids: PairPids = spawn_pair(
+        MODE_ECHO, on, stdio(fds.master, fds.master), stdio(fds.slave, fds.slave))
+    close_copies([fds.master, fds.slave])
+    pair_ran(pids)
+
+fn channel_echo(on: TwoAps) -> bool
+    let pair: ChannelPair = channel_create(0)
+    if pair.endpoint_a == null
+        return false
+    let rights: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
+    let a = ImageCap {
+        kind: CAP_TYPE_CHANNEL, rights: rights, object: channel_object(pair.endpoint_a)
+    }
+    let b = ImageCap {
+        kind: CAP_TYPE_CHANNEL, rights: rights, object: channel_object(pair.endpoint_b)
+    }
+    pair_ran(spawn_pair(MODE_CHANNEL, on, ImageGift.Cap(a), ImageGift.Cap(b)))
+
+fn shm_turns(on: TwoAps) -> bool
+    let object: u64 = match shm_create(1)
+        Some(id) => id
+        None => return false
+    let shared = ImageCap {
+        kind: CAP_TYPE_SHM, rights: CAP_RIGHT_READ | CAP_RIGHT_WRITE, object: object
+    }
+    let ran: bool = pair_ran(
+        spawn_pair(MODE_SHM, on, ImageGift.Cap(shared), ImageGift.Cap(shared)))
+    if shm_exists(object)
+        shm_destroy(object)
+    ran
+
+# Pairs of processes on two APs talk through a pipe, a pty, a channel and an
+# shm page without the BSP.
+fn queues_local(ap: i32) -> bool
+    let on: TwoAps = match second_ap(ap)
+        Some(other) => TwoAps { first: ap, second: other }
+        None =>
+            klog("[smp-user] queues skipped: no second AP\n")
+            return true
+    let before: u64 = match queue_forwarded()
+        Some(n) => n
+        None => return fail("a queue call's forwarded count did not read")
+    sched_start(proc_current_slot())
+    defer sched_stop()
+    if not pipe_echo(on)
+        return fail("two APs did not echo bytes over pipes")
+    if not pipe_stream(on)
+        return fail("a megabyte did not cross a pipe between two APs intact")
+    if not pty_echo(on)
+        return fail("two APs did not echo bytes over a pty")
+    if not channel_echo(on)
+        return fail("two APs did not answer messages over a channel")
+    if not shm_turns(on)
+        return fail("two APs did not take turns on an shm page")
+    let after: u64 = match queue_forwarded()
+        Some(n) => n
+        None => return fail("a queue call's forwarded count did not read")
+    if after != before
+        return fail("a pipe, pty, channel or shm call made on an AP was forwarded")
+    klog("[smp-user] queues OK: cpu ")
+    klog_dec(on.first as i64)
+    klog(" and cpu ")
+    klog_dec(on.second as i64)
+    klog(" pipe, pty, channel and shm forwarded 0\n")
+    true
+
 # /tmp/smp-fs, planted by the kernel so the plant itself is not a syscall.
 fn plant_fs_file() -> bool
     let text: StrView = "smp-fs"
@@ -1157,9 +1337,9 @@ pub fn smp_user_selftest() -> bool
     if ap == PROC_BSP_CPU
         ok = single_cpu()
     else
-        ok = clock_local(ap) and display_local(ap) and fs_local(ap) and pool_local(ap) and
-            home_lock() and home_lock_later() and concurrent(ap) and cross_wake(ap) and
-            cpu_time(ap)
+        ok = clock_local(ap) and display_local(ap) and queues_local(ap) and fs_local(ap) and
+            pool_local(ap) and home_lock() and home_lock_later() and concurrent(ap) and
+            cross_wake(ap) and cpu_time(ap)
     smp_active = false
     ok
 

@@ -347,6 +347,8 @@ SMP_CLOCK_OK = "[smp-user] clock OK: cpu 3 monotonic forwarded 0, realtime forwa
 SMP_DISPLAY_OK = (
     "[smp-user] display OK: cpu 3 FbEpoch, FbPresent, InputPoll and InputRead forwarded 0\n"
 )
+# Two processes on two APs shared a pipe, a pty, a channel and an shm page.
+SMP_QUEUES_OK = "[smp-user] queues OK: cpu 3 and cpu 2 pipe, pty, channel and shm forwarded 0\n"
 SMP_FS_OK = "[smp-user] fs OK: cpu 3 lstat forwarded 0, read forwarded 0, close forwarded 0\n"
 SMP_POOL_OK = ("[smp-user] pool fs OK: cpu 3 lstat forwarded 2 of 8, read forwarded 1 of 5,"
                " fstat forwarded 1 of 5, close forwarded 0\n")
@@ -357,7 +359,7 @@ SMP_LOCK_LATER_OK = "[smp-user] owed home lock OK: made at the pool's thread's t
 ISOLATED_OK = ("[isolated-core] OK: cpu 1 max gap 40 us, 0 long; shared cpu 3 max gap 10050 us,"
                " 998 long; cpu 1 ticks 0\n")
 ISOLATED_SKIP = "[isolated-core] skipped: no started AP is isolated\n"
-SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_COUNTERS_OK + SMP_WAKE_OK + SMP_CPUTIME_OK + SMP_CLOCK_OK + SMP_DISPLAY_OK + SMP_FS_OK + SMP_POOL_OK + SMP_LOCK_OK + SMP_LOCK_LATER_OK + ISOLATED_OK
+SMP_OK = SMP_OK + MBOX_OK + TLB_OK + SMP_USER_OK + SMP_COUNTERS_OK + SMP_WAKE_OK + SMP_CPUTIME_OK + SMP_CLOCK_OK + SMP_DISPLAY_OK + SMP_QUEUES_OK + SMP_FS_OK + SMP_POOL_OK + SMP_LOCK_OK + SMP_LOCK_LATER_OK + ISOLATED_OK
 PREEMPT_OK = TIMER_OK + BUSY_OK + SCHED_OK
 # The native ESP carries \\harland\\klog-dump, so the kernel dumps its crash
 # ring before init: the dump must be exactly the kernel's serial output up to
@@ -373,7 +375,7 @@ BOOT_TESTS = (
     "munmap", "mmap-failure", "pmm-above-4g", "mmap-overlap", "mmap-cursor",
     "mmap-driver-window", "mmap-demand",
     "elf-loader", "clock-realtime", "sysret", "cpu-state", "nmi-gs", "ist-nest", "nmi-nest", "cap-device", "cap-revoke", "shm-map", "shm-create", "block-key", "virtio-blk-read", "virtio-blk-burst",
-    "proc-create-init", "proc-pty-stress", "kfs-reopen", "driver-enter", "driver-fault", "driver-preempt", "prof-sample", "simd-preempt", "simd-trap", "driver-reap", "drv-irq-wait", "drv-mmio-map", "drv-dma-alloc", "drv-dma-free", "console-poll", "sleep-wake", "shm-wait", "net-attach", "net-info", "shm-retire", "net-addr", "frame-ring", "spawn-pages", "spawn-share", "drv-quiesce", "smp-user", "isolated-core",
+    "proc-create-init", "channel-charge", "proc-pty-stress", "kfs-reopen", "driver-enter", "driver-fault", "driver-preempt", "prof-sample", "simd-preempt", "simd-trap", "driver-reap", "drv-irq-wait", "drv-mmio-map", "drv-dma-alloc", "drv-dma-free", "console-poll", "sleep-wake", "shm-wait", "net-attach", "net-info", "shm-retire", "net-addr", "frame-ring", "spawn-pages", "spawn-share", "drv-quiesce", "smp-user", "isolated-core",
 )
 BOOT_TEST_OK = "".join(f"[boot-test] PASS {t}\n" for t in BOOT_TESTS) + (
     f"[boot-test] {len(BOOT_TESTS)} passed, 0 failed\n"
@@ -947,9 +949,10 @@ def test_a_spinning_ap_must_read_busy_and_a_quiet_one_idle(tree, line, verdict):
         (SMP_CLOCK_OK, "", "no clock verdict for cpu 3 (got: none)"),
         (SMP_CLOCK_OK, SMP_CLOCK_OK.replace("realtime forwarded 0", "realtime forwarded 1"),
          "no clock verdict for cpu 3"),
-        (SMP_DISPLAY_OK, "", "no display-call verdict for cpu 3 (got: none)"),
-        (SMP_DISPLAY_OK, SMP_DISPLAY_OK.replace("cpu 3", "cpu 2"),
+        (SMP_DISPLAY_OK, ("", SMP_DISPLAY_OK.replace("cpu 3", "cpu 2")),
          "no display-call verdict for cpu 3"),
+        (SMP_QUEUES_OK, ("", SMP_QUEUES_OK.replace("forwarded 0", "forwarded 2")),
+         "no two-AP pipe, pty, channel and shm verdict for cpu 3"),
         (SMP_FS_OK, "", "no fs verdict for cpu 3 (got: none)"),
         (SMP_FS_OK, SMP_FS_OK.replace("cpu 3", "cpu 2"), "no fs verdict for cpu 3"),
         (SMP_POOL_OK, "", "no pool fs verdict for cpu 3"),
@@ -959,15 +962,18 @@ def test_a_spinning_ap_must_read_busy_and_a_quiet_one_idle(tree, line, verdict):
         (SMP_LOCK_LATER_OK, "", "no owed home lock verdict"),
     ],
     ids=["clock-silent", "clock-realtime-local",
-         "display-silent", "display-another-cpu", "fs-silent", "fs-another-cpu",
+         "display-silent-or-another-cpu", "queues-silent-or-forwarded",
+         "fs-silent", "fs-another-cpu",
          "pool-silent", "pool-reads-forwarded", "lock-silent", "lock-later-silent"],
 )
 def test_an_ap_clock_and_fs_verdict_is_required(tree, ok, line, verdict):
     """The smp-user boot's AP-local ClockGettime and file calls: monotonic
-    and cache-hit Lstat/Read forward nothing on the last AP, realtime once."""
-    r = _run(tree, PASSED.replace(ok, line))
-    assert r.returncode == 1, r.stdout + r.stderr
-    assert verdict in r.stdout
+    and cache-hit Lstat/Read forward nothing on the last AP, realtime once.
+    A row may name several wrong lines."""
+    for wrong in (line,) if isinstance(line, str) else line:
+        r = _run(tree, PASSED.replace(ok, wrong))
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert verdict in r.stdout
 
 
 @pytest.mark.integration

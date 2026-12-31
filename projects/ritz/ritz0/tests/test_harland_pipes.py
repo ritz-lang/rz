@@ -40,7 +40,7 @@ STR = str(RITZLIB / "str.ritz")
 # The tests' helpers take StrView text (S-TEXT-1): link the span/strview
 # bridges they call, the same way.
 TEXT = [str(RITZLIB / "span.ritz"), str(RITZLIB / "ascii.ritz"), str(RITZLIB / "strview.ritz")]
-PIPE_MODULES = ["fs/pipe.ritz", "mm/heap.ritz", "syscall/errno.ritz", STR, *TEXT]
+PIPE_MODULES = ["fs/pipe.ritz", "sync/spin.ritz", "io.ritz", "arch/x86_64/cpu_map.ritz", "mm/heap.ritz", "syscall/errno.ritz", STR, *TEXT]
 FS_MODULES = [*fdt.FS_MODULES, *(m for m in TEXT if m not in fdt.FS_MODULES)]
 
 
@@ -289,6 +289,11 @@ fn main() -> i32
     # an open file is not a pipe
     if open_path("/a", O_RDONLY, 420) != 5 or is_pipe_fd(5) or put(5, "x") != Errno.BadF as i64
         return 8
+    # every call on a pipe end runs where its caller is; the console's do not
+    if not fs_read_is_local(3) or not fs_write_is_local(4, 1) or not fs_close_is_local(3) or not is_queue_fd(4)
+        return 15
+    if is_queue_fd(5) or is_queue_fd(0) or fs_read_is_local(0) or fs_write_is_local(1, 1)
+        return 15
     if put(4, "bye") != 3 or sys_close(4) != 0 or is_pipe_fd(4)
         return 9
     if not take(3, "bye") or not take(3, "")
@@ -312,7 +317,8 @@ PIPE_FDS_CLAIMS = {1: "init gets a table", 2: "pipe() is fds 3 (read) and 4 (wri
                    7: "the console and file reads don't take pipe fds", 8: "a file fd is not a pipe",
                    9: "closing the write end", 10: "the reader drains, then EOF",
                    11: "the next pipe takes the lowest free fds", 12: "closing the first pipe's reader frees it",
-                   13: "write to the second", 14: "exit releases every pipe fd; nothing leaked"}
+                   13: "write to the second", 14: "exit releases every pipe fd; nothing leaked",
+                   15: "a pipe end's calls are local, the console's are not"}
 
 
 @pytest.mark.integration
@@ -918,17 +924,18 @@ def test_a_shared_open_file_stays_on_the_bsp():
     assert "fs_shared_of(p, fd).is_some()" in _fn(fs, "fs_close_is_local")
 
 
-def test_pipe_syscalls_run_on_the_bsp():
-    # The pipe pool and the BLOCK_PIPE park assume one CPU touches them: none
-    # of the syscalls that reach a pipe may be marked SYS_LOCAL (an AP then
-    # forwards them to the BSP, docs/SMP_USER.md §2).
+def test_pipe_syscalls_run_on_the_callers_cpu():
+    # Pipe is local while the table has room for its two fds, and the calls
+    # that take an fd are local when it is a pipe end, so all are decided per
+    # call and never marked (docs/SMP_USER.md §2).
     local = set(re.findall(r"syscall_mark_local\(Syscall\.(\w+)\)", ENTRY.read_text()))
-    reach = {"Pipe", "SpawnIo", "SpawnBg", "Read", "Write", "Close", "Fstat", "Exit", "Fcntl"}
+    assert "fs_pair_is_local()" in _fn(KERNEL_SRC / "syscall" / "callsite.ritz", "call_runs_local")
+    fs = KERNEL_SRC / "fs" / "syscall.ritz"
+    for rule in ("fs_read_is_local", "fs_write_is_local", "fs_close_is_local"):
+        assert "is_queue_fd(fd)" in _fn(fs, rule), rule
+    reach = {"Pipe", "SpawnIo", "SpawnBg", "Read", "Write", "Close", "Fstat", "Fcntl", "ReadNow", "WriteNow"}
     assert not (local & reach), local & reach
-    # Poll is SYS_LOCAL so that it parks on its home, but the check that
-    # reads a pipe runs on the BSP: poll_check moves there before poll_fill.
-    check = _fn(POLL, "poll_check")
-    assert check.index("sched_forward()") < check.index("poll_fill(") < check.index("sched_return_home()")
+    assert "Poll" in local
 
 
 def test_read_write_close_route_pipe_fds_before_the_console():
@@ -938,7 +945,7 @@ def test_read_write_close_route_pipe_fds_before_the_console():
         # before the console path, so a redirected 0-2 reaches the pipe
         console = "tty_console_read(" if name == "sys_read_handler" else "klog_serial_write_all("
         assert body.index(call) < body.index(console), name
-    assert "is_pipe_fd(" in _fn(FILE, "sys_close_handler")
+    assert "fs_pipe_end(fd)" in _fn(FILE, "sys_close_handler")
     # a redirected stdio fd is no terminal
     assert "is_pipe_fd(" in _fn(FILE, "tty_fd_ok")
 
@@ -947,17 +954,22 @@ def test_blocking_pipe_io_parks_and_every_change_wakes():
     text = PIPE_RT.read_text()
     for name in ("pipe_read_wait", "pipe_write_wait"):
         body = _fn(PIPE_RT, name)
-        assert "proc_block(BLOCK_PIPE" in body and "sched_block()" in body, name
+        assert "pipe_park(@end)" in body, name
         assert "disable_interrupts()" in body, f"{name}: check and park must be atomic"
-        assert "not pipe_may_wait(fd)" in body, f"{name}: told to exit, or O_NONBLOCK, must not wait"
-        assert "pipe_changed()" in body, name
+        assert "not pipe_may_wait(@end)" in body, f"{name}: told to exit, or O_NONBLOCK, must not wait"
+        assert "pipe_changed_on(end.pipe)" in body, name
+    # Announce, look again, then sleep: the other end may be on another CPU
+    park = _fn(PIPE_RT, "pipe_park")
+    steps = [park.index(s) for s in ("proc_block(BLOCK_PIPE", "end.ready()", "proc_unblock_current()", "sched_block()")]
+    assert steps == sorted(steps), "a wake between the check and the park is lost"
     may_wait = _fn(PIPE_RT, "pipe_may_wait")
-    assert "proc_reap_pending(" in may_wait and "not fs_pipe_nonblocking(fd)" in may_wait
-    changed = _fn(PIPE_RT, "pipe_changed")
+    assert "proc_reap_pending(" in may_wait and "not end.nonblocking()" in may_wait
+    changed = _fn(PIPE_RT, "wake_waiters")
+    assert changed.index("fence()") < changed.index("proc_wake_tagged(BLOCK_PIPE")
     assert "proc_wake(BLOCK_PIPE)" in changed and "waitset_pipes_changed()" in changed
     assert "BLOCK_PIPE" in (KERNEL_SRC / "proc" / "table.ritz").read_text()
     # close and exit release ends: both wake
-    assert "pipe_changed()" in _fn(FILE, "sys_close_handler")
+    assert "pipe_changed_on(end.pipe)" in _fn(FILE, "sys_close_handler")
     assert "pipe_changed()" in _fn(PROCESS, "sys_exit_impl")
     assert "sys_pipe_handler" in text
 
@@ -970,7 +982,7 @@ def test_pipe_changed_keeps_the_callers_interrupt_state():
     # next IST2 interrupt start again at that stack's top, over the exit
     # path's frames: a ret to garbage (CS 8, RSP in IST2) once in a few USB
     # keyboard boots, at the `spin` Ctrl-C.
-    changed = _fn(PIPE_RT, "pipe_changed")
+    changed = _fn(PIPE_RT, "wake_waiters")
     assert "interrupts_enabled()" in changed, "pipe_changed must save IF before its cli"
     # the only sti is the conditional one restoring what the caller had
     lines = [ln.strip() for ln in changed.splitlines()]

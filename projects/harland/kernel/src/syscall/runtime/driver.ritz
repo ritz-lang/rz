@@ -101,7 +101,7 @@
 # Nothing is posted on an errno.
 
 import io { disable_interrupts, enable_interrupts }
-import mm.uptr { uptr_check_read, uptr_check_write }
+import mm.uptr { uptr_check_read, uptr_check_write, uptr_still_mapped }
 import mm.userlease { user_lease_lost }
 import ritzlib.option
 import syscall.errno { Errno }
@@ -343,7 +343,7 @@ fn copy_request(pid: u32, ureq: *WaitRequest, plan: @&WaitPlan) -> RequestCheck
             Some(id) => wait_plan_add(plan, source.handle, id, source.mask)
             None =>
                 match held_endpoint(pid, source.handle)
-                    Some(id) => plan.add_channel(source.handle, id)
+                    Some(_) => plan.add_channel(source.handle)
                     None => false
         if not listed
             return RequestCheck.Refused(Errno.Perm)
@@ -368,11 +368,18 @@ fn copy_request(pid: u32, ureq: *WaitRequest, plan: @&WaitPlan) -> RequestCheck
         deadline_ms: req.deadline,
     })
 
+# Whether the caller's request and its out range are still mapped. IF=0.
+fn request_reachable(ureq: *WaitRequest, out: @RequestOut) -> bool
+    let records: u64 = out.out_cap as u64 * sizeof(WaitEvent) as u64
+    let request: bool = uptr_still_mapped(ureq as u64, sizeof(WaitRequest) as u64, true)
+    request and uptr_still_mapped(out.out as u64, records, true)
+
 # Collect for the calling process (`pid`) under `plan` into `out`, parking
 # on its wait set until something matches or TSC `deadline` passes: 0 (the IRQ
 # record was copied), 2 (events without the IRQ) or 1 (the deadline), with
 # out_count written; Errno.Again when this CPU cannot park or the process
-# is marked to exit (nothing consumed; its return to user exits instead).
+# is marked to exit (nothing consumed; its return to user exits instead);
+# Errno.Fault, nothing consumed, when the request was unmapped meanwhile.
 fn wait_collect(pid: u32, ureq: *WaitRequest, plan: @WaitPlan, out: RequestOut,
         deadline: u64) -> i64
     disable_interrupts()
@@ -393,6 +400,11 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, plan: @WaitPlan, out: RequestOut,
         # SMP_USER.md §2).
         if cpu_index() == PROC_BSP_CPU
             shm_detach_expired()
+        # Before anything is collected: a park, or the sweep above, may have
+        # unmapped the shm object the caller's request lies in.
+        if not request_reachable(ureq, @out)
+            result = Errno.Fault as i64
+            break
         var got: Collected = waitset_collect(plan, pid as u64, out.out_cap)
         if plan.with_input and input_records_pending()
             let _ = got.add(0, EVENT_INPUT, out.out_cap)
@@ -406,8 +418,9 @@ fn wait_collect(pid: u32, ureq: *WaitRequest, plan: @WaitPlan, out: RequestOut,
             while i < got.count
                 *(out.out + i as u64) = got.events[i as i32]
                 i = i + 1
-            drop_retired_attaches(pid, @got)
             (*ureq).out_count = got.count
+            # Last: on an AP it parks for the trip to the BSP.
+            drop_retired_attaches(pid, @got)
             result = if got.irq then 0 else 2
             break
         if deadline_passed(deadline)

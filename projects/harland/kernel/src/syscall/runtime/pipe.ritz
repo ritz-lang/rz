@@ -19,45 +19,81 @@
 # read is Errno.Again, and the write is what already went in, or Errno.Again
 # when nothing did.
 #
-# The check and the park are one step with interrupts off (BLOCK_PIPE, as
-# read(0) does with BLOCK_TTY): pipe, read, write, close, poll and the
-# spawns are not SYS_LOCAL, so a process on an AP has them forwarded to the
-# BSP (syscall/dispatch.ritz, docs/SMP_USER.md §2), and nothing changes a
-# pipe between them. pipe_changed after every change (bytes in or
-# out, an end closed, a process exited) wakes every BLOCK_PIPE waiter and
-# every poll watching pipes; each re-checks, so a wake meant for another
-# pipe costs one check. A process told to exit (PROC_REAP) stops waiting:
-# its return to user exits it.
+# These run on the caller's own CPU, and the other end may be on another one,
+# so the park is the eventcount sleep (docs/SMP_USER.md §4): announce BLOCKED
+# with a locked swap, look at the pipe again, and go on running if it changed
+# since the check. A changer publishes its bytes (or its end's leaving), fences,
+# and then reads the state words: it sees BLOCKED, or the sleeper sees the
+# change. A change to one pipe wakes the reads and writes parked on that pipe,
+# which carry its tag, and every poll watching pipes; an exit, which may close
+# ends of many, wakes them all. A process told to exit (PROC_REAP) stops
+# waiting: its return to user exits it.
 
 import io { disable_interrupts, enable_interrupts, interrupts_enabled }
-import mm.uptr { uptr_check_write }
+import mm.uptr { uptr_check_write, uptr_still_mapped }
 import mm.userlease { user_lease_lost }
 import ritzlib.option
 import ritzlib.result
 import ritzlib.span { Span }
 import syscall.errno { Errno }
-import fs.syscall { fs_pipe_nonblocking, fs_pipe_open, fs_pipe_read, fs_pipe_write }
-import proc.table { BLOCK_PIPE, proc_block, proc_current, proc_reap_pending, proc_wake }
+import fs.syscall { fs_pipe_end, fs_pipe_open, fs_pipe_read, fs_pipe_write }
+import fs.pipe { PIPE_CAPACITY, PipeEnd }
+import proc.table {
+    BLOCK_PIPE, proc_block, proc_current, proc_reap_pending, proc_unblock_current,
+    proc_wake, proc_wake_tagged,
+}
 import proc.sched { sched_block }
 import proc.waitq { waitq_can_park }
 import proc.waitset { waitset_pipes_changed }
 
-# A pipe changed: wake whoever waits on one. Under cli, and IF goes back to
-# what the caller had: a Ctrl-C's or a fault's kill runs sys_exit_impl (which
-# calls this) on its IRQ or exception stack with IF clear, and an sti there
-# lets the next interrupt on that IST stack start over its frames.
+# The tag a read or write parked on pipe `pipe` blocks with. Never 0, the tag
+# of no pipe.
+fn pipe_wait_tag(pipe: i32) -> u64
+    pipe as u64 + 1
+
+# Some pipe changed, and which is not known (an exit closed every end its
+# process held): wake whoever waits on one. Any CPU. Under cli, and IF goes
+# back to what the caller had: a Ctrl-C's or a fault's kill runs sys_exit_impl
+# (which calls this) on its IRQ or exception stack with IF clear, and an sti
+# there lets the next interrupt on that IST stack start over its frames.
 pub fn pipe_changed()
+    wake_waiters(None)
+
+# Pipe `pipe` took or gave bytes, or lost an end: wake whoever waits on it.
+# Any CPU and any IF, as pipe_changed.
+pub fn pipe_changed_on(pipe: i32)
+    wake_waiters(Some(pipe))
+
+fn wake_waiters(changed: Option<i32>)
     let irqs_on: bool = interrupts_enabled()
     disable_interrupts()
-    proc_wake(BLOCK_PIPE)
+    # The change before the state words, against a sleeper's announce.
+    fence()
+    match changed
+        Some(pipe) => proc_wake_tagged(BLOCK_PIPE, pipe_wait_tag(pipe))
+        None => proc_wake(BLOCK_PIPE)
     waitset_pipes_changed()
     if irqs_on
         enable_interrupts()
 
-# Whether the caller may park for its pipe fd: the end is not O_NONBLOCK, and
-# the process can sleep and is not on its way out.
-fn pipe_may_wait(fd: i32) -> bool
-    not fs_pipe_nonblocking(fd) and waitq_can_park() and not proc_reap_pending(proc_current())
+# Whether the caller may park at `end`: it is not O_NONBLOCK, and the process
+# can sleep and is not on its way out.
+fn pipe_may_wait(end: @PipeEnd) -> bool
+    not end.nonblocking() and waitq_can_park() and not proc_reap_pending(proc_current())
+
+# Park until pipe `end` changes, unless it has since the caller's check.
+# IF=0, before and after.
+fn pipe_park(end: @PipeEnd)
+    proc_block(BLOCK_PIPE, pipe_wait_tag(end.pipe))
+    if end.ready() or proc_reap_pending(proc_current())
+        proc_unblock_current()
+    sched_block()
+
+# Whether the part of the caller's `buf` one pipe call can copy is mapped
+# now: what a call checked may have gone while it was parked. IF=0.
+fn reachable(buf: Span<u8>, writes: bool) -> bool
+    let len: i64 = if buf.len() < PIPE_CAPACITY then buf.len() else PIPE_CAPACITY
+    uptr_still_mapped(buf.as_ptr() as u64, len as u64, writes)
 
 # read(fd, dst) on a pipe fd: Ok(the bytes read, 0 at end of file), or
 # Err(BadF: not a read end; Again: O_NONBLOCK and empty, or told to exit
@@ -67,21 +103,26 @@ pub fn pipe_read_wait(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
     # A count above i64's range came in as a negative one
     if dst.len() < 0
         return Err(Errno.Inval)
+    let end: PipeEnd = match fs_pipe_end(fd)
+        Some(e) => e
+        None => return Err(Errno.BadF)
     while true
         disable_interrupts()
+        if not reachable(dst, true)
+            enable_interrupts()
+            return Err(Errno.Fault)
         match fs_pipe_read(fd, dst)
             Ok(n) =>
                 enable_interrupts()
                 if n > 0
-                    pipe_changed()
+                    pipe_changed_on(end.pipe)
                 return Ok(n)
             Err(e) =>
-                if e != Errno.Again or not pipe_may_wait(fd)
+                if e != Errno.Again or not pipe_may_wait(@end)
                     enable_interrupts()
                     return Err(e)
         # Until a writer, or the last writer's close, wakes it; IF=0 after.
-        proc_block(BLOCK_PIPE, 0)
-        sched_block()
+        pipe_park(@end)
         enable_interrupts()
         match user_lease_lost()
             Some(why) => return Err(why)
@@ -92,12 +133,15 @@ pub fn pipe_read_wait(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
 pub fn pipe_read_now(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
     if dst.len() < 0
         return Err(Errno.Inval)
+    let end: PipeEnd = match fs_pipe_end(fd)
+        Some(e) => e
+        None => return Err(Errno.BadF)
     disable_interrupts()
     let got: Result<i64, Errno> = fs_pipe_read(fd, dst)
     enable_interrupts()
     let n: i64 = got?
     if n > 0
-        pipe_changed()
+        pipe_changed_on(end.pipe)
     Ok(n)
 
 # write(fd, src) on a pipe fd: Ok(src.len()) once all of it is in, else
@@ -108,27 +152,32 @@ pub fn pipe_read_now(fd: i32, dst: Span<u8>) -> Result<i64, Errno>
 pub fn pipe_write_wait(fd: i32, src: Span<u8>) -> Result<i64, Errno>
     if src.len() < 0
         return Err(Errno.Inval)
+    let end: PipeEnd = match fs_pipe_end(fd)
+        Some(e) => e
+        None => return Err(Errno.BadF)
     var done: i64 = 0
     while true
         disable_interrupts()
+        if not reachable(src.from(done), false)
+            enable_interrupts()
+            return if done > 0 then Ok(done) else Err(Errno.Fault)
         match fs_pipe_write(fd, src.from(done))
             Ok(n) =>
                 enable_interrupts()
                 done = done + n
                 if n > 0
-                    pipe_changed()
+                    pipe_changed_on(end.pipe)
                 if done >= src.len()
                     return Ok(done)
                 continue
             Err(e) =>
-                if e != Errno.Again or not pipe_may_wait(fd)
+                if e != Errno.Again or not pipe_may_wait(@end)
                     enable_interrupts()
                     if done > 0
                         return Ok(done)
                     return Err(e)
         # Until a reader makes room, or the last reader's close; IF=0 after.
-        proc_block(BLOCK_PIPE, 0)
-        sched_block()
+        pipe_park(@end)
         enable_interrupts()
         match user_lease_lost()
             Some(why) => return if done > 0 then Ok(done) else Err(why)
@@ -139,12 +188,15 @@ pub fn pipe_write_wait(fd: i32, src: Span<u8>) -> Result<i64, Errno>
 pub fn pipe_write_now(fd: i32, src: Span<u8>) -> Result<i64, Errno>
     if src.len() < 0
         return Err(Errno.Inval)
+    let end: PipeEnd = match fs_pipe_end(fd)
+        Some(e) => e
+        None => return Err(Errno.BadF)
     disable_interrupts()
     let put: Result<i64, Errno> = fs_pipe_write(fd, src)
     enable_interrupts()
     let n: i64 = put?
     if n > 0
-        pipe_changed()
+        pipe_changed_on(end.pipe)
     Ok(n)
 
 # pipe(fds)

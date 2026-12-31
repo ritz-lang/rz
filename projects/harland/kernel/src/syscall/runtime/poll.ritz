@@ -27,17 +27,16 @@
 # both targets; it needs no change to the TtyAttrs ABI or to read(0); and
 # VTIME counts tenths of a second, too coarse for a 25 ms Escape timeout.
 #
-# Poll is SYS_LOCAL (docs/SMP_USER.md §2): it parks on its caller's home
-# CPU, not the BSP's run queue. Only its readiness check reads BSP-owned
-# rows (pipes, ptys, the console's line discipline), so on an AP the check
-# alone is forwarded: the caller moves to the BSP, sets its watches, fills
-# revents and moves back home (poll_check). Then it parks on its wait set
-# there (poll_park), with a TSC deadline (monotonic, no wall clock) and its
-# watches: console input, a change on a pipe when it lists one, a change on
-# one of the ptys it lists, and the deadline (every CPU's tick, or an early
-# one-shot) each wake it there through the state word's CAS and a kick
-# (SMP_USER.md §4), and it checks again, until something is ready or the
-# deadline passes. A change on a pty it does not list leaves it asleep.
+# Poll is SYS_LOCAL (docs/SMP_USER.md §2): it looks and parks on its caller's
+# home CPU. What it reads guards itself: a pipe's counts, a pty under its own
+# lock, the console's line discipline under the console's. It sets its watches
+# and fills revents (poll_check), then parks on its wait set (poll_park), with
+# a TSC deadline (monotonic, no wall clock) and its watches: console input, a
+# change on a pipe when it lists one, a change on one of the ptys it lists,
+# and the deadline (every CPU's tick, or an early one-shot) each wake it there
+# through the state word's CAS and a kick (SMP_USER.md §4), and it checks
+# again, until something is ready or the deadline passes. A change on a pty
+# it does not list leaves it asleep.
 #
 # A watch is set before each check, so a change between the check and the
 # park fires it (proc/waitset.ritz waitset_fired), and the park's re-check
@@ -48,18 +47,15 @@ import ritzlib.span { span_from_ptr }
 import io { disable_interrupts, enable_interrupts }
 import mm.uptr { uptr_check_write }
 import syscall.errno { Errno }
-import syscall.numbers { Syscall }
 import fs.syscall { is_fs_fd, is_null_fd, is_op_fd, fs_op_is_done, fs_pipe_end, fs_pty_end }
 import fs.pipe { PipeEnd, PipeSide, pipe_readable, pipe_writable }
 import tty.pty { PtyEnd, pty_bit, pty_readable, pty_winsize, pty_writable }
 import driver_abi.wait { window_word }
 import tty.console { tty_console_readable }
-import arch.x86_64.percpu { cpu_index }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
-import proc.forwards { forwards_caller, forwards_note_late }
-import proc.sched { sched_block, sched_forward, sched_return_home }
+import proc.sched { sched_block }
 import proc.table {
-    BLOCK_WAIT, PROC_BSP_CPU, proc_block, proc_current, proc_current_slot,
+    BLOCK_WAIT, proc_block, proc_current, proc_current_slot,
     proc_reap_pending, proc_unblock_current,
 }
 import proc.waitq { waitq_can_park }
@@ -222,23 +218,14 @@ struct PollWatch
     ptys: u64               # the listed ptys, a pty_bit mask
 
 # Set the watches, then fill every entry's revents: how many are non-zero.
-# The watches go first, so a change after the check fires them. On an AP
-# this runs on the BSP, which owns the rows it reads, and the caller goes
-# home after; on the BSP it runs in place.
+# The watches go first, so a change after the check fires them.
 fn poll_check(fds: [PollFd], watch: @PollWatch) -> i64
-    let forwarded: bool = cpu_index() != PROC_BSP_CPU
-    if forwarded
-        forwards_note_late(Syscall.Poll as u64, cpu_index(), forwards_caller())
-        sched_forward()
     waitset_watch_console(watch.slot)
     if watch.pipes
         waitset_watch_pipes(watch.slot)
     waitset_watch_ptys(watch.slot, watch.ptys)
     waitset_rearm(watch.slot)
-    let count: i64 = poll_fill(fds, tty_console_readable())
-    if forwarded
-        sched_return_home()
-    count
+    poll_fill(fds, tty_console_readable())
 
 # Park on the caller's wait set, on its home CPU, until a watch fires or
 # TSC `deadline` (None: none) passes. Returns at once if a watch fired
@@ -269,8 +256,7 @@ fn poll_done(slot: i32, count: i64) -> i64
         waitset_disarm(slot)
     count
 
-# poll(fds, nfds, timeout_ms): the caller's page table is loaded. Runs on
-# the caller's CPU (SYS_LOCAL); poll_check forwards the readiness check.
+# poll(fds, nfds, timeout_ms): the caller's page table is loaded.
 pub fn sys_poll_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     let nfds: u64 = rsi
     # An int in Linux's ABI: the low 32 bits, signed.
