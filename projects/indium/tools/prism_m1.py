@@ -416,27 +416,16 @@ def _authd_reject_delay_ms(src: Path = AUTHD_SRC) -> int:
 
 AUTHD_REJECT_DELAY_MS = _authd_reject_delay_ms()
 
-# authd's channel waits this long for each reply; the greeter gives a login
-# up after it (projects/authd/lib/ipc_channel.ritz), read so the two cannot
-# drift.
-AUTHD_CHANNEL_SRC = AUTHD_SRC.parent / "ipc_channel.ritz"
-
-
-def _authd_patience_ms(src: Path = AUTHD_CHANNEL_SRC) -> int:
-    m = re.search(r"^pub const DEFAULT_PATIENCE_MS: i64 = (\d+)$", src.read_text(), re.M)
-    if m is None:
-        raise SystemExit(f"no DEFAULT_PATIENCE_MS in {src}")
-    return int(m.group(1))
-
-
-AUTHD_PATIENCE_MS = _authd_patience_ms()
-# A home's move into its dataset takes at most a quarter of the greeter's
-# patience on the guest's clock, which a loaded host stretches least: a
-# move that copies the home's bytes fails here. The login's prompt comes
-# within two thirds of it on the host's, so the greeter never gave up.
-HOME_MOVE_MAX_MS = AUTHD_PATIENCE_MS // 4
-HOME_MOVE_BOUND_S = AUTHD_PATIENCE_MS * 2 / 3 / 1000
-GREETER_GAVE_UP = "prism-greeter: authd did not answer"
+# A home's move into its dataset is a rename of its files, so it is quick on
+# the guest's clock, which a loaded host stretches least: a move that copies
+# the home's bytes fails here. The prompt comes soon after it on the host's.
+# The greeter itself waits for authd however long a login takes.
+HOME_MOVE_MAX_MS = 7_500
+HOME_MOVE_BOUND_S = 20.0
+# What the greeter says when a login fails it (prism greeter/app.ritz, PortError).
+GREETER_GAVE_UP = re.compile(
+    r"prism-greeter: (?:authd did not answer|the login channel is closed"
+    r"|the login request was not sent)")
 _HOME_MOVED = re.compile(
     r"kfs: (/home/[^:\s]+): its own dataset now, (\d+) files moved in, (\d+) ms")
 
@@ -6443,16 +6432,16 @@ def _login_onto_moved_home(state: Watch, qmp: fbcon_screen.Qmp) -> float | None:
     state.send(qmp, prism_session.PASSWORD)
     entered = time.monotonic()
     while time.monotonic() - entered < HOME_MOVE_BOUND_S:
-        if GREETER_GAVE_UP in _serial_since(state, since):
-            print(f"FAIL: HOMEMOVE: the greeter gave the login up ({GREETER_GAVE_UP!r}) "
+        gave_up = GREETER_GAVE_UP.search(_serial_since(state, since))
+        if gave_up is not None:
+            print(f"FAIL: HOMEMOVE: the greeter gave the login up ({gave_up.group()!r}) "
                   f"after {time.monotonic() - entered:.1f} s")
             return None
         frame = state.shot(qmp)
         if frame is not None and frame.screen().prompt_ready():
             return time.monotonic() - entered
         time.sleep(POLL_S)
-    print(f"FAIL: HOMEMOVE: no prompt {HOME_MOVE_BOUND_S:.0f} s after the password "
-          f"(two thirds of the greeter's {AUTHD_PATIENCE_MS} ms patience)")
+    print(f"FAIL: HOMEMOVE: no prompt {HOME_MOVE_BOUND_S:.0f} s after the password")
     return None
 
 
@@ -6481,8 +6470,7 @@ def home_move(args: argparse.Namespace) -> int:
                   f"not the {args.files} or more the disk holds")
             return EXIT_FAIL
         if moved.ms > HOME_MOVE_MAX_MS:
-            print(f"FAIL: HOMEMOVE: the move took {moved.ms} ms, past {HOME_MOVE_MAX_MS} ms "
-                  f"(a quarter of the greeter's patience)")
+            print(f"FAIL: HOMEMOVE: the move took {moved.ms} ms, past {HOME_MOVE_MAX_MS} ms")
             return EXIT_FAIL
         print(f"HOMEMOVE kfs moved {moved.files} files into {args.home}'s dataset "
               f"in {moved.ms} ms (bound {HOME_MOVE_MAX_MS} ms)")

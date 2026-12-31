@@ -1,7 +1,7 @@
 # test/test_ipc_channel.ritz - a client's channel to authd over a line it
-# scripts: each request numbered, a reply to another number dropped, so a
-# late answer to a request the client gave up on is never taken for the
-# next one's, and a line that closed connected again before the next send.
+# scripts: each request numbered and waited for until its reply comes or the
+# line closes, a reply to another number dropped, and a line
+# that closed connected again before the next send.
 
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
@@ -13,14 +13,16 @@ import lib.client { AuthChannel }
 import lib.ipc_channel { AuthLine, IpcChannel }
 import lib.seat { MSG_AUTHD }
 
-const PATIENCE_MS: i64 = 1000
+# How many waits in a row bring nothing.
+const QUIET_WAITS: i64 = 100
 
 # What the line does at a receive: hand over a reply, or fail.
 enum Step
     Reply(u32, u8)              # a reply numbered so, its one payload byte
     Fail(Errno)
 
-# A line whose receives follow a script, and which records what was sent.
+# A line whose receives follow a script, closing at its end, and which
+# records what was sent.
 struct ScriptedLine
     steps: Vec<Step>
     sent: Vec<u32>              # each request's sequence number
@@ -43,9 +45,9 @@ impl AuthLine for ScriptedLine
         self.sent.push(msg.seq())
         Ok(())
 
-    fn receive(self: @&ScriptedLine, msg: @&Message, patience_ms: i64) -> Result<Received, Errno>
+    fn receive(self: @&ScriptedLine, msg: @&Message, wait_ms: i64) -> Result<Received, Errno>
         if self.steps.len() == 0
-            return Err(Errno.TimedOut)
+            return Err(Errno.Pipe)
         let step: Step = self.steps[0]
         self.steps.remove_at(0)
         match step
@@ -65,7 +67,7 @@ impl AuthLine for ScriptedLine
         7
 
 fn channel_over(line: ScriptedLine) -> IpcChannel<ScriptedLine>
-    IpcChannel.over(line, PATIENCE_MS)
+    IpcChannel.over(line)
 
 # The one byte `reply` holds; fails the test otherwise.
 [[test_helper]]
@@ -77,14 +79,6 @@ fn byte_of(reply: Result<Vec<u8>, Errno>) -> u8
         Err(_) =>
             assert false, "a reply"
             0
-
-fn is_timed_out(reply: Result<Vec<u8>, Errno>) -> bool
-    match reply
-        Ok(_) => false
-        Err(e) =>
-            match e
-                TimedOut => true
-                _ => false
 
 fn is_pipe(reply: Result<Vec<u8>, Errno>) -> bool
     match reply
@@ -109,24 +103,35 @@ fn test_ipc_channel_numbers_each_request_afresh() -> i32
     0
 
 [[test]]
-fn test_ipc_channel_drops_a_late_reply_to_a_request_it_gave_up_on() -> i32
+fn test_ipc_channel_waits_on_while_the_line_is_open() -> i32
     var line = ScriptedLine.new()
-    line.steps.push(Step.Fail(Errno.TimedOut))
-    line.steps.push(Step.Reply(1, 66))
-    line.steps.push(Step.Reply(2, 20))
+    for _ in 0..QUIET_WAITS
+        line.steps.push(Step.Fail(Errno.TimedOut))
+    line.steps.push(Step.Reply(1, 10))
     var channel = channel_over(line)
     let request: []u8 = [5]
-    assert is_timed_out(channel.call(@request)), "the first gets no answer in time"
-    assert byte_of(channel.call(@request)) == 20, "the second's own reply, not the first's late one"
+    assert byte_of(channel.call(@request)) == 10, "the reply, after every quiet wait"
+    assert channel.line().sent.len() == 1, "asked once"
     0
 
 [[test]]
-fn test_ipc_channel_times_out_on_nothing_but_stale_replies() -> i32
+fn test_ipc_channel_ends_a_long_wait_when_the_line_closes() -> i32
     var line = ScriptedLine.new()
-    line.steps.push(Step.Reply(9, 66))
+    line.steps.push(Step.Fail(Errno.TimedOut))
+    line.steps.push(Step.Fail(Errno.Pipe))
     var channel = channel_over(line)
     let request: []u8 = [5]
-    assert is_timed_out(channel.call(@request)), "a reply to another number is no answer"
+    assert is_pipe(channel.call(@request)), "authd is gone, so no answer is coming"
+    0
+
+[[test]]
+fn test_ipc_channel_drops_a_reply_to_another_request() -> i32
+    var line = ScriptedLine.new()
+    line.steps.push(Step.Reply(9, 66))
+    line.steps.push(Step.Reply(1, 20))
+    var channel = channel_over(line)
+    let request: []u8 = [5]
+    assert byte_of(channel.call(@request)) == 20, "its own reply, not the one numbered 9"
     0
 
 [[test]]

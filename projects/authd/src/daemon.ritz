@@ -51,7 +51,7 @@ import lib.callers { make_room }
 import lib.run_dir { RUN_DIR, RunDir }
 import lib.seat { MAX_RUNNING_BYTES, MSG_AUTHD, RunningJobs, SeatMessage, UnlockAsk }
 import lib.seat { UnlockReply, UnlockVerdict, read_seat, running_jobs }
-import lib.serve { serve }
+import lib.serve { end_undelivered, serve }
 import lib.service_life { Obeyed, Phase, TakenUp, keep_state, obey, take_up }
 import lib.session_host { DisplaySeat, SessionDevices, SessionHost }
 import lib.store { AccountStore, StoreDirs }
@@ -345,7 +345,8 @@ fn serve_client(
 # Answer the request in `msg` on `channel`, the connection it came on, once
 # its effect on the run state is kept, so a request id it answered is one
 # its successor knows. The reply carries the request's sequence number, so
-# the client can tell it from a reply to a request it gave up on.
+# the client can tell it from a reply to another request. A login whose
+# client has gone has its session ended.
 fn answer_request(
     authd: @&Authd<SessionHost>, channel: @CapHandle, msg: @Message, got: @Received,
     life: @&Life,
@@ -356,7 +357,20 @@ fn answer_request(
     let payload: [u8] = @msg.payload
     let reply: Vec<u8> = serve(authd, payload[0..n], sender_job(got))
     life.keep(authd)
-    answer(channel, @reply, msg.seq())
+    defer span_from_vec(@reply).secure_zero()
+    match answer(channel, @reply, msg.seq())
+        Ok(_) => pass
+        Err(e) =>
+            eprint("authd: a reply was not sent: {e.message()}\n")
+            match end_undelivered(authd, @reply)
+                Ok(ended) => report_unheard(ended)
+                Err(why) => eprint("authd: a session nobody was told of runs on: {why.message()}\n")
+
+# Log the session end_undelivered ended, if there was one.
+fn report_unheard(ended: Option<JobId>)
+    match ended
+        Some(job) => eprint("authd: session job {job.value} ends: its login got no answer\n")
+        None => pass
 
 # The job the sender of `got` runs in, as the kernel reports it; None when
 # the kernel names none (the process has already exited). serve refuses a
@@ -366,25 +380,21 @@ fn sender_job(got: @Received) -> Option<JobId>
         Ok(id) => Some(JobId { value: id })
         Err(_) => None
 
-# Send `reply` on `channel`, numbered `seq`. A reply can carry a recovery
-# code, so both copies of it are wiped once it is sent.
-fn answer(channel: @CapHandle, reply: @Vec<u8>, seq: u32)
-    let bytes: [u8] = span_from_vec(reply)
-    defer bytes.secure_zero()
-    if bytes.len > MSG_MAX_PAYLOAD
-        eprint("authd: a reply of {bytes.len} bytes does not fit a message\n")
-        return
+# Send `reply` on `channel`, numbered `seq`: Err(TooBig) for one past a
+# message, or why it was not sent. A reply can carry a recovery code: the
+# message's copy is wiped here, and the caller wipes `reply`.
+fn answer(channel: @CapHandle, reply: [u8], seq: u32) -> Result<(), Errno>
+    if reply.len > MSG_MAX_PAYLOAD
+        return Err(Errno.TooBig)
     var out: Message = Message.new(MSG_AUTHD)
     out.set_seq(seq)
-    for i in 0..bytes.len
-        out.payload[i] = bytes[i]
-    out.set_payload_len(bytes.len)
+    for i in 0..reply.len
+        out.payload[i] = reply[i]
+    out.set_payload_len(reply.len)
     let sent: Result<(), Errno> = send(channel, @out)
     let copy: [u8] = @out.payload
     copy.secure_zero()
-    match sent
-        Ok(_) => pass
-        Err(e) => eprint("authd: a reply was not sent: {e.message()}\n")
+    sent
 
 # Act on the seat message in `msg`.
 fn act_on_seat_frame(authd: @&Authd<SessionHost>, msg: @Message, got: @Received)
