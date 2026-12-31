@@ -61,7 +61,11 @@ only if its bytes hash to the pin, whatever a mirror's descriptor says.
    green, the `release-seed` job attaches `toolchain-<key>.{json,tar.gz}`
    to the GitHub release `ritz1-v1` (the cache evicts; a release asset
    does not), and builder.yml publishes the image
-   `ghcr.io/ritz-lang/rz-builder:ritz1-v1`.
+   `ghcr.io/ritz-lang/rz-builder:ritz1-v1`. An Indium release cut from the
+   same commit is tagged `indium-v<ver>` in the same push
+   ([`../../indium/docs/RELEASE.md`](../../indium/docs/RELEASE.md)): its
+   `manifest.json` names this release, and its `indium-release` job warns
+   until step 3's line is on main with the image's toolchain key.
 
 3. **Record it** from the release's own assets:
 

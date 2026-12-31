@@ -743,6 +743,8 @@ class ReleaseError(Exception):
     """The tree, or what was built from it, is not a release."""
 
 
+# The compiler's own releases (projects/ritz/docs/RELEASE.md).
+RITZ1_TAG_PREFIX = "ritz1-v"
 # The QEMU launcher and its instructions, shipped beside the disk.
 LAUNCHER = "indium-run"
 INSTALL_DOC = "INSTALL.md"
@@ -991,9 +993,14 @@ def cmd_contents(root: Path, args: list[str]) -> int:
     return EXIT_FAIL
 
 
-def ritz1_release(seeds: Path, commit: str) -> str | None:
-    """The ritz1 release cut from `commit` (projects/ritz/release/seeds),
-    or None."""
+def ritz1_release(root: Path, seeds: Path, commit: str) -> str | None:
+    """The ritz1 release cut from `commit`, or None: its newest `ritz1-v*`
+    tag, else its line in projects/ritz/release/seeds, which lands on main
+    only after the tag's own build."""
+    tags = _git(root, "tag", "--points-at", commit, "--list", f"{RITZ1_TAG_PREFIX}*",
+                "--sort=-version:refname").splitlines()
+    if tags:
+        return tags[0]
     if not seeds.exists():
         return None
     for line in seeds.read_text().splitlines():
@@ -1066,7 +1073,7 @@ def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Pa
             "arch": ARCH,
             "compiler": {"name": inputs.compiler, "sha256": sha256_file(inputs.compiler_bin)},
             "toolchain_key": inputs.toolchain_key,
-            "ritz1_release": ritz1_release(inputs.seeds, commit),
+            "ritz1_release": ritz1_release(root, inputs.seeds, commit),
             "cmdline": inputs.cmdline,
             "files": files,
             "layers": layers,
