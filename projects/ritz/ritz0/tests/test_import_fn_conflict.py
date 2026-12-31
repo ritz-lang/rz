@@ -24,10 +24,10 @@ files' private fns of one name, or a private one beside a `pub` one its file
 doesn't import, coexist and each file runs its own (more in
 test_private_fn_no_clash.py).
 
-Two `[[target_os]]` variants gated to the same target are rejected too
-(LANGUAGE_SPEC §17.2, AGAST #4055): both compilers used to keep the first
-and run it.  Rejected whatever the target being compiled, as for structs and
-consts: in one file, across two imports, and gated to another target.
+Two `[[target_os]]` variants gated to the same target follow the same rule
+(LANGUAGE_SPEC §17.2, AGAST #4055): two in one file, two `pub` ones, or
+a private one beside a `pub` one its file imports are rejected, whatever the
+target being compiled; two files' private ones coexist.
 
 A `[[target_os]]` fn beside an ungated one of the same name meets it on the
 gated target only (AGAST #4270), where the rule for two ungated fns judges
@@ -226,8 +226,8 @@ def test_user_fn_named_like_generated_from_rejected(compiler, tmp_path):
     _assert_rejected(compiler, tmp_path, _conflict(tmp_path, "Color__from", "ma", "t"))
 
 
-def _gated(os_name, fn, value):
-    return f'[[target_os = "{os_name}"]]\npub fn {fn}() -> i32\n    {value}\n\n'
+def _gated(os_name, fn, value, pub="pub "):
+    return f'[[target_os = "{os_name}"]]\n{pub}fn {fn}() -> i32\n    {value}\n\n'
 
 
 # (id, target gated twice, target compiled for).  The repro
@@ -271,6 +271,20 @@ def test_main_vs_import_same_target_rejected(compiler, tmp_path):
         "t": "import ma\n\n" + _gated("linux", "helper", 7)
              + "fn main() -> i32\n    fa() * 10 + helper()\n"})
     _assert_rejected(compiler, tmp_path, _conflict(tmp_path, "helper", "ma", "t"))
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("gate,target_os", [c[1:] for c in SAME_TARGET],
+                         ids=[c[0] for c in SAME_TARGET])
+def test_private_variant_vs_imported_pub_one_rejected(compiler, tmp_path, gate, target_os):
+    """t sees ma's `pub` helper beside its own private one, gated alike."""
+    _write(tmp_path, {
+        "ma": _gated(gate, "helper", 1) + "pub fn fa() -> i32\n    1\n",
+        "t": "import ma\n\n" + _gated(gate, "helper", 7, pub="")
+             + "fn main() -> i32\n    fa()\n"})
+    _assert_rejected(compiler, tmp_path, _conflict(tmp_path, "helper", "ma", "t"),
+                     target_os=target_os)
 
 
 # ---------------------------------------------------------------------------
@@ -411,3 +425,25 @@ def test_one_module_by_two_spellings_runs(compiler, tmp_path):
         "mb": "import alias.mc\n\npub fn fb() -> i32\n    shared() + 2\n",
         "t": MAIN_AB})
     assert _run(compiler, tmp_path, ["t", "ma", "mb", "lib/mc"]) == 56
+
+
+def _variants(value, pub=""):
+    """`helper` for each target: only the linux one is `value`."""
+    return _gated("linux", "helper", value, pub) + _gated("harland", "helper", 9, pub)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+@pytest.mark.parametrize("pub", ["", "pub "], ids=["private", "pub_not_imported"])
+def test_private_variants_gated_alike_run(compiler, tmp_path, pub):
+    """Three files' `helper`s, each gated to linux and to harland, so a pair
+    meets on the compiled target and a pair is gated out.  No file sees
+    another's: t reaches mb's, private or `pub`, only through mc.  Each file
+    calls its own, from a generic instantiated in t's object too."""
+    _write(tmp_path, {
+        "ma": _variants(1) + "pub fn fa<T>(x: T) -> i32\n    helper()\n",
+        "mb": _variants(2, pub) + "pub fn fb<T>(x: T) -> i32\n    helper()\n",
+        "mc": "import mb\n\npub fn fc() -> i32\n    fb<i32>(0)\n",
+        "t": "import ma\nimport mc\n\n" + _variants(3)
+             + "fn main() -> i32\n    fa<i32>(0) * 100 + fc() * 10 + helper()\n"})
+    assert _run(compiler, tmp_path, ["t", "ma", "mb", "mc"]) == 123

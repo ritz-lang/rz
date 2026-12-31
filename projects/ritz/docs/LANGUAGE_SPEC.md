@@ -8645,10 +8645,15 @@ different files therefore coexist, each visible only in its own file, and so do
 a private one and a `pub` one its file doesn't import. Bodies are not compared:
 an import is seen through its interface, so two `pub` definitions conflict even
 if their bodies are identical. A conflict is an error naming both files, not a
-silent choice of one. A `[[target_os]]` variant beside an ungated fn of the
-same name meets it on the variant's target only (§17.2), where the two follow
-this rule as two ungated fns do, and `extern fn` declarations are not
-definitions (AGAST #2148, #1858, #4270, #7506).
+silent choice of one. `extern fn` declarations are not definitions (AGAST
+#2148, #1858).
+
+A target gate (§17.2) doesn't change the rule, only where it applies: two fns
+of one name are judged on the targets that have both. A gated fn beside an
+ungated one meets it on the gated fn's target only. Two gated alike are judged
+whatever the target being compiled. So two private fns of one name in
+different files never conflict, whether neither, one or both are gated: a
+library's private names can't break its users (AGAST #4270, #7440, #7506).
 
 ```ritz expect-error="Conflicting function definition for 'area'"
 fn area() -> i32
@@ -9920,14 +9925,15 @@ impl Clock
         "rdtsc"
 ```
 
-A `fn` or `struct` name may have one variant per target. Two definitions
-gated to the same target are an error naming both
-locations, whatever the target being compiled. The compiler never silently
-picks one of them. Two such fns conflict even if they are identical. Two
-such structs conflict unless their fields are identical, in which case the
-repeat is dropped, as for ungated structs. How a gated variant relates to
-an ungated definition of the same name is set out in
-[§15.3](#153-qualified-access) for fns. A gated struct variant meets an
+A `fn` or `struct` name may have one variant per target in any one file's
+namespace. Two definitions gated to the same target that one file sees are an
+error naming both locations, whatever the target being compiled. The compiler
+never silently picks one of them. Two such fns conflict even if they are
+identical. Two such structs conflict unless their fields are identical, in
+which case the repeat is dropped, as for ungated structs. Which fns a file
+sees, and how a gated fn relates to an ungated one of its name, is
+[§15.3](#153-qualified-access)'s rule: two files' private fns gated to one
+target coexist. A gated struct variant meets an
 ungated struct of its name, or one gated otherwise, on the targets both
 admit, and only there: on such a target the two follow §15.3's rule for
 types, conflicting unless identical in a file that sees both. A variant
