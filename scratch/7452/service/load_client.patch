@@ -1,0 +1,174 @@
+diff --git a/projects/harland/goliathd/src/goliathd_check.ritz b/projects/harland/goliathd/src/goliathd_check.ritz
+index 1ee4b3447..c62c05259 100644
+--- a/projects/harland/goliathd/src/goliathd_check.ritz
++++ b/projects/harland/goliathd/src/goliathd_check.ritz
+@@ -13,12 +13,12 @@
+ 
+ import ritzlib.command { Child, Command }
+ import ritzlib.errno { Errno }
+-import ritzlib.fs { list_dir, mkdir, path_join, read_file, rename, rmdir, stat, unlink, write_file }
+-import ritzlib.gvec { Vec }
++import ritzlib.fs { list_dir, mkdir, mkdir_all, path_join, read_file, rename, rmdir, stat, unlink, write_file }
++import ritzlib.gvec { Vec, vec_new }
+ import ritzlib.instant { Instant }
+ import ritzlib.result { Result }
+ import ritzlib.span { Span }
+-import ritzlib.string { String }
++import ritzlib.string { String, string_new }
+ import ritzlib.strview { StrView }
+ import ritzlib.time { duration_ms, sleep }
+ 
+@@ -99,13 +99,137 @@ fn run_probe(name: StrView, cmd: @Command) -> Result<(), CheckError>
+         return Err(CheckError.Exited(name, code))
+     Ok(())
+ 
++const SELF: StrView = "/test/goliathd_check"
++const LOAD_FILES: i64 = 400
++
++fn load_path(mount: StrView, who: i64, i: i64) -> String
++    var p: String = path_join(mount, "w")
++    format_into(@&p, "{who}/d{i % 8}/f{i}")
++    p
++
++# worker MOUNT WHO OP ROUNDS
++fn worker(args: Span<StrView>) -> Result<(), CheckError>
++    let mount: StrView = args[2]
++    let who: i64 = args[3].parse_i64().unwrap_or(0)
++    let op: StrView = args[4]
++    let rounds: i64 = args[5].parse_i64().unwrap_or(1)
++    var text: String = string_new()
++    for i in 0..7168
++        text.push((65 + (i * 31 + who) % 57) as u8)
++    for r in 0..rounds
++        for i in 0..LOAD_FILES
++            let p: String = load_path(mount, who, i)
++            if op.eq("create")
++                step("w", write_file(p.as_view(), text.as_view()))?
++            else if op.eq("read")
++                step("r", read_file(p.as_view()))?
++            else if op.eq("stat")
++                step("s", stat(p.as_view()))?
++            else
++                # A build's mix: 10 reads, 2 stats, a write and, every other
++                # time, a rename.
++                for k in 0..10
++                    let q: String = load_path(mount, who, (i * 7 + k * 41) % LOAD_FILES)
++                    step("mr", read_file(q.as_view()))?
++                step("ms", stat(p.as_view()))?
++                step("ms", stat(p.as_view()))?
++                var t: String = path_join(mount, "w")
++                format_into(@&t, "{who}/tmp{i % 2}")
++                step("mw", write_file(t.as_view(), text.as_view()))?
++                if i % 2 == 1
++                    step("mv", rename(t.as_view(), p.as_view()))?
++    Ok(())
++
++fn field(path: StrView) -> i64
++    match read_file(path)
++        Ok(t) => t.as_view().trim().parse_i64().unwrap_or(-1)
++        Err(_) => -1
++
++fn service_pid() -> i64
++    for pid in 1..64
++        var p: String = path_join("/sys/proc", "")
++        format_into(@&p, "{pid}/name")
++        match read_file(p.as_view())
++            Ok(t) =>
++                if t.as_view().trim().eq("goliathd") or t.as_view().trim().eq("/bin/goliathd")
++                    return pid
++            Err(_) => pass
++    -1
++
++fn cpu_file(pid: i64, leaf: StrView) -> String
++    var p: String = path_join("/sys/proc", "")
++    format_into(@&p, "{pid}/{leaf}")
++    p
++
++fn load_step(mount: StrView, pid: i64, clients: i64, op: StrView, rounds: i64, per: i64) -> Result<(), CheckError>
++    let path: String = cpu_file(pid, "cpu_ns")
++    var kids: Vec<Child> = vec_new<Child>()
++    let c0: i64 = field(path.as_view())
++    let t0: Instant = Instant.now()
++    for w in 0..clients
++        var who: String = string_new()
++        format_into(@&who, "{w}")
++        var n: String = string_new()
++        format_into(@&n, "{rounds}")
++        var cmd: Command = Command.new(SELF)
++        cmd.arg("worker")
++        cmd.arg(mount)
++        cmd.arg(who.as_view())
++        cmd.arg(op)
++        cmd.arg(n.as_view())
++        cmd.batch()
++        kids.push(step("spawn", cmd.spawn())?)
++    var bad: i64 = 0
++    for w in 0..clients
++        if step("wait", kids[w].wait())? != 0
++            bad += 1
++    let wall: i64 = t0.elapsed().as_nanos()
++    let used: i64 = field(path.as_view()) - c0
++    let ops: i64 = clients * rounds * LOAD_FILES * per
++    print("LOAD,{op},{clients},{ops},{wall},{used},{ops * 1000000 / (wall / 1000)},{used / ops},{used * 1000 / wall},{bad}\n")
++    Ok(())
++
++fn load(mount: StrView, most: i64, only: StrView) -> Result<(), CheckError>
++    let pid: i64 = service_pid()
++    let at: String = cpu_file(pid, "cpu")
++    print("LOADINFO pid {pid} cpu {field(at.as_view())}\n")
++    for w in 0..12
++        for d in 0..8
++            var p: String = path_join(mount, "w")
++            format_into(@&p, "{w}/d{d}")
++            step("mkdirs", mkdir_all(p.as_view()))?
++    print("LOADHEAD op,clients,ops,wall_ns,service_cpu_ns,ops_per_s,service_ns_per_op,service_busy_permille,failed\n")
++    if not only.eq("all")
++        load_step(mount, pid, most, "create", 1, 1)?
++        for t in 0..6
++            load_step(mount, pid, most, only, if only.eq("mix") then 4 else 20, if only.eq("mix") then 14 else 1)?
++        return Ok(())
++    for t in 0..3
++        var n: i64 = 1
++        while n <= most
++            load_step(mount, pid, n, "create", 1, 1)?
++            load_step(mount, pid, n, "read", 5, 1)?
++            load_step(mount, pid, n, "stat", 5, 1)?
++            load_step(mount, pid, n, "mix", 1, 14)?
++            n = n * 2
++    print("LOADINFO end cpu {field(at.as_view())}\n")
++    Ok(())
++
+ fn run(args: Span<StrView>) -> Result<(), CheckError>
+     if args.len < 2
+         return Err(CheckError.Usage)
+     let mount: StrView = args[1]
++    if mount.eq("worker")
++        return worker(args)
+     wait_served(mount)?
+     print("[goliathd_check] {mount} is served\n")
+     work(mount)?
++    if args.len > 2 and args[2].eq("load")
++        let most: i64 = if args.len > 3 then args[3].parse_i64().unwrap_or(4) else 4
++        let only: StrView = if args.len > 4 then args[4] else "all"
++        load(mount, most, only)?
++        print("[goliathd_check] done\n")
++        return Ok(())
+     var perf: Command = Command.new(DISKPERF)
+     perf.arg(mount)
+     for i in 2..args.len
+diff --git a/projects/harland/tools/test_goliathd_boot.sh b/projects/harland/tools/test_goliathd_boot.sh
+index 3ee561c4f..619156d9b 100755
+--- a/projects/harland/tools/test_goliathd_boot.sh
++++ b/projects/harland/tools/test_goliathd_boot.sh
+@@ -117,9 +117,9 @@ echo "=== Boot: mode=services, svcd starting goliathd and goliathd_check, timeou
+ : >"$SERIAL"
+ qemu-system-x86_64 -audio none \
+     -machine q35,kernel-irqchip=split "${ACCEL_ARGS[@]}" \
+-    -smp 4 -m 2G \
++    -smp ${SMP:-4} -m ${MEM:-2G} \
+     -device intel-iommu,intremap=on,eim=on \
+-    -display none -no-reboot -monitor none \
++    -display none -no-reboot -monitor ${MON:-none} \
+     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
+     -drive "format=raw,file=fat:rw:$WORK/esp" \
+     -device virtio-blk-pci,drive=initramfs,disable-legacy=on \
