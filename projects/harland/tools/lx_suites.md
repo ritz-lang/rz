@@ -114,6 +114,10 @@ a result per test
 Ubuntu's Rust ls and cat and GNU cp from its image pinned by digest, the
 same way; no gate runs it, since its packages and image are fetched. Both boot on
 the SVM backend under TCG; `LX_BACKEND=vmx` boots them on the VMX backend
-under KVM. The network test uses three boots on one scratch disk. Its mirror serves signed Alpine
+under KVM. SVM runs a guest's vCPUs at once; VMX runs them in turn on one CPU,
+each until it leaves for the host, so a thread there waits out a sibling's
+whole call. `threads` finds out which it has, allows that call in its latency
+limits in turn, and fails when the backend gives the other one. Inside a VM
+that nests another, `BOOT_TIMEOUT` has to be raised. The network test uses three boots on one scratch disk. Its mirror serves signed Alpine
 packages. Its local HTTPS fixture serves the C project and probes the guest
 listener. The boot driver uses a pseudo-terminal.

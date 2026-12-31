@@ -617,6 +617,81 @@ static int runs_beside(const char *name, void *(*io)(void *), int late_max) {
     return computing.ops_beside * 100 < OPS_SHARE * computing.ops_alone ? 82 : 0;
 }
 
+/* Keep the calling thread to vCPU `cpu`, or to every vCPU for -1. */
+static int pin(int cpu) {
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < WORKERS; i++)
+        if (cpu < 0 || i == cpu) CPU_SET(i, &set);
+    return sched_setaffinity(0, sizeof set, &set);
+}
+
+static unsigned this_cpu(void) {
+    unsigned cpu = WORKERS;
+    syscall(SYS_getcpu, &cpu, 0, 0);
+    return cpu;
+}
+
+/* The TSC cycles in a microsecond, 0 when none passed. */
+static unsigned long long tsc_per_us(void) {
+    enum { CALIBRATE_US = 20000 };
+    struct timespec from;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    unsigned long long t0 = rdtsc();
+    long calibrated;
+    while ((calibrated = elapsed_us(&from)) < CALIBRATE_US) {}
+    return (rdtsc() - t0) / (unsigned long long)calibrated;
+}
+
+/* --- how the vCPUs run: at once, or in turn, each until it leaves for the
+ * host (libvm guest.ritz, Drive). Two threads on two vCPUs echo a count in
+ * ring 3, with no call. At once, an echo takes the time a store takes to
+ * cross; in turn, it takes two slices, milliseconds.
+ *
+ * In turn, nothing in lxk can let a thread run beside another vCPU's call,
+ * so a case that times such a thread allows the calls it waits out
+ * (gap_limit_us). The host checks which of the two its backend gives. */
+enum { ECHOES = 100, ECHO_US = 100, ECHO_WAIT_US = 500000 };
+static int in_turn;
+static int echo_asked, echo_said, echo_stop;
+
+static void *echoer(void *arg) {
+    if (pin((int)(uintptr_t)arg)) return 0;
+    while (!__atomic_load_n(&echo_stop, __ATOMIC_ACQUIRE))
+        __atomic_store_n(&echo_said, __atomic_load_n(&echo_asked, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+    return &echo_stop;
+}
+
+static int how_vcpus_run(void) {
+    pthread_t th;
+    void *echoed;
+    struct timespec from;
+    unsigned long long per_us = tsc_per_us();
+    unsigned home = this_cpu();
+    if (!per_us || pin((int)home)) return 135;
+    start(&th, echoer, (void *)(uintptr_t)((home + 1) % WORKERS));
+    int quick = 0;
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    for (int i = 1; quick < ECHOES && elapsed_us(&from) < ECHO_WAIT_US; i++) {
+        unsigned long long asked = rdtsc();
+        __atomic_store_n(&echo_asked, i, __ATOMIC_RELEASE);
+        while (__atomic_load_n(&echo_said, __ATOMIC_ACQUIRE) != i) {}
+        if (rdtsc() - asked < ECHO_US * per_us) quick++;
+    }
+    __atomic_store_n(&echo_stop, 1, __ATOMIC_RELEASE);
+    if (pthread_join(th, &echoed) || !echoed || pin(-1)) return 136;
+    in_turn = quick < ECHOES;
+    printf("l4: vcpus %s\n", in_turn ? "take turns" : "run at once");
+    fflush(stdout);
+    return 0;
+}
+
+/* The longest gap a thread may see beside `callers` threads on other vCPUs
+ * whose calls took up to `longest_us`. */
+static long gap_limit_us(int callers, long longest_us) {
+    return GAP_US + (in_turn ? callers * longest_us : 0);
+}
+
 /* --- clock beside a lock holder: one thread reads the clock in a loop
  * while another keeps lxk's kernel lock in long calls, mapping memory with
  * MAP_POPULATE, whose every page lxk brings in under the lock. A clock read
@@ -654,10 +729,11 @@ static int clock_beside_lock_holder(void) {
     }
     __atomic_store_n(&holder_stop, 1, __ATOMIC_RELEASE);
     if (pthread_join(holder, &held) || !held || !holder_calls) return 60;
-    printf("l4: clock beside lock gap %ld us, %ld calls held up to %ld us, limit %d us\n",
-           gap, holder_calls, holder_longest_us, GAP_US);
+    long limit = gap_limit_us(1, holder_longest_us);
+    printf("l4: clock beside lock gap %ld us, %ld calls held up to %ld us, limit %ld us\n",
+           gap, holder_calls, holder_longest_us, limit);
     fflush(stdout);
-    return gap < GAP_US ? 0 : 61;
+    return gap < limit ? 0 : 61;
 }
 
 /* --- ring 3 beside munmap: one thread spins in ring 3 reading the TSC, no
@@ -672,14 +748,18 @@ static int clock_beside_lock_holder(void) {
  * under the kernel lock does on every one. One op waited out, as by a slice
  * tick left armed on the reader's vCPU, passes. What is left of each gap
  * outside every op fails at GAP_US. A tick waiting behind an mmap's populate
- * is not judged here: that waits out the populate's own hold of the lock. */
+ * is not judged here: that waits out the populate's own hold of the lock.
+ * Where the vCPUs take turns the reader waits out every op, so only what is
+ * left outside them is judged. */
 enum {
-    UNMAP_BYTES = 64 << 20, UNMAPS = 3, CALIBRATE_US = 20000, PLACE_TRIES = 4,
+    UNMAP_BYTES = 64 << 20, UNMAPS = 3, PLACE_TRIES = 4,
     /* Each round's mmap, mprotect and munmap. */
     OP_MMAP = 0, OP_MPROTECT = 1, OP_MUNMAP = 2, OP_KINDS = 3,
     JUDGED_OPS = UNMAPS * 2, WAITED_OUT_FAILS = 3,
-    /* Gaps of 1 ms and more are kept, up to MAX_GAPS. */
-    KEPT_GAP_US = 1000, MAX_GAPS = 64,
+    /* Gaps of 1 ms and more are kept: room for 16 s of nothing else. How many
+     * there are says how often the host took the reader's CPU away, most of
+     * them inside an mmap: it is no fault of the guest's. */
+    KEPT_GAP_US = 1000, MAX_GAPS = 16384,
 };
 static const char *const op_name[OP_KINDS] = { "mmap", "mprotect", "munmap" };
 struct span { unsigned long long from, to; };
@@ -770,26 +850,22 @@ static int judge_ring3(int kept, unsigned long long per_us) {
     }
     long left_us = (long)(largest_left / per_us);
     printf("l4: ring 3 beside munmap waited out %d of %d, largest gap %ld us over %s, mmap up to %ld us, "
-           "mprotect up to %ld us, munmap up to %ld us, largest outside the ops %ld us, vcpus %u and %u, "
-           "fails at %d of %d or %d us\n",
+           "mprotect up to %ld us, munmap up to %ld us, largest outside the ops %ld us, vcpus %u and %u, fails at ",
            waited_out, JUDGED_OPS, (long)(largest / per_us), largest_over, longest_op_us(OP_MMAP, per_us),
            longest_op_us(OP_MPROTECT, per_us), longest_op_us(OP_MUNMAP, per_us), left_us, reader_cpu,
-           unmapper_cpu, WAITED_OUT_FAILS, JUDGED_OPS, GAP_US);
+           unmapper_cpu);
+    if (!in_turn) printf("%d of %d or ", WAITED_OUT_FAILS, JUDGED_OPS);
+    printf("%d us\n", GAP_US);
     fflush(stdout);
-    if (waited_out >= WAITED_OUT_FAILS) return 65;
+    if (!in_turn && waited_out >= WAITED_OUT_FAILS) return 65;
     return left_us < GAP_US ? 0 : 66;
 }
 
 static int ring3_beside_munmap(void) {
     pthread_t th;
     void *done;
-    struct timespec from;
     if (syscall(SYS_getcpu, &reader_cpu, 0, 0)) return 62;
-    clock_gettime(CLOCK_MONOTONIC, &from);
-    unsigned long long t0 = rdtsc();
-    long calibrated;
-    while ((calibrated = elapsed_us(&from)) < CALIBRATE_US) {}
-    unsigned long long per_us = (rdtsc() - t0) / (unsigned long long)calibrated;
+    unsigned long long per_us = tsc_per_us();
     if (!per_us) return 62;
     /* Fault the tables in now, so the reader takes no fault of its own. */
     memset(ops, 0, sizeof ops);
@@ -816,21 +892,6 @@ static int ring3_beside_munmap(void) {
     return judge_ring3(kept, per_us);
 }
 
-/* Keep the calling thread to vCPU `cpu`, or to every vCPU for -1. */
-static int pin(int cpu) {
-    cpu_set_t set;
-    CPU_ZERO(&set);
-    for (int i = 0; i < WORKERS; i++)
-        if (cpu < 0 || i == cpu) CPU_SET(i, &set);
-    return sched_setaffinity(0, sizeof set, &set);
-}
-
-static unsigned this_cpu(void) {
-    unsigned cpu = WORKERS;
-    syscall(SYS_getcpu, &cpu, 0, 0);
-    return cpu;
-}
-
 /* --- ready beside a long call: a holder kept to the reader's vCPU maps
  * populated memory in a loop, every call under lxk's kernel lock, while the
  * reader spins in ring 3 and the other vCPUs idle. Each slice end there
@@ -839,6 +900,8 @@ static unsigned this_cpu(void) {
 static int pinned_stop;
 static unsigned holders_calling;
 static long pinned_calls;
+/* The longest call of the holder kept to each vCPU. */
+static long pinned_longest_us[WORKERS];
 /* The vCPU each holder ran on, by the vCPU it was kept to. */
 static unsigned holder_ran_on[WORKERS];
 
@@ -849,8 +912,13 @@ static void *pinned_holder(void *arg) {
     holder_ran_on[cpu] = this_cpu();
     __atomic_add_fetch(&holders_calling, 1, __ATOMIC_RELEASE);
     while (!__atomic_load_n(&pinned_stop, __ATOMIC_ACQUIRE)) {
+        struct timespec from;
+        clock_gettime(CLOCK_MONOTONIC, &from);
         void *held = mmap(NULL, HELD_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_POPULATE, -1, 0);
-        if (held == MAP_FAILED || munmap(held, HELD_BYTES)) return 0;
+        if (held == MAP_FAILED) return 0;
+        long took = elapsed_us(&from);
+        if (took > pinned_longest_us[cpu]) pinned_longest_us[cpu] = took;
+        if (munmap(held, HELD_BYTES)) return 0;
         __atomic_add_fetch(&pinned_calls, 1, __ATOMIC_RELAXED);
     }
     return &pinned_stop;
@@ -859,6 +927,7 @@ static void *pinned_holder(void *arg) {
 /* Start a holder kept to vCPU `cpu`. */
 static void start_holder(pthread_t *th, unsigned cpu) {
     holder_ran_on[cpu] = WORKERS;
+    pinned_longest_us[cpu] = 0;
     start(th, pinned_holder, (void *)(uintptr_t)cpu);
 }
 
@@ -898,10 +967,11 @@ static int ready_beside_long_call(void) {
     __atomic_store_n(&pinned_stop, 1, __ATOMIC_RELEASE);
     if (pthread_join(holder, &held) || !held) return 114;
     if (!holder_kept("ready beside a long call", home)) return 121;
-    printf("l4: ready beside a long call gap %ld us, %ld calls, vcpu %u then %u, limit %d us\n",
-           gap, pinned_calls, home, ended_on, GAP_US);
+    long longest = pinned_longest_us[home], limit = gap_limit_us(1, longest);
+    printf("l4: ready beside a long call gap %ld us, %ld calls up to %ld us, vcpu %u then %u, limit %ld us\n",
+           gap, pinned_calls, longest, home, ended_on, limit);
     fflush(stdout);
-    return gap < GAP_US ? 0 : 115;
+    return gap < limit ? 0 : 115;
 }
 
 /* --- alone after the sibling left: the reader, kept to its vCPU, shares it
@@ -952,12 +1022,17 @@ static int alone_after_sibling_left(void) {
         printf("l4: alone after the sibling left: the sibling kept to vcpu %u ran on %u\n", reader_home, sibling_ran_on);
         return 122;
     }
-    for (int i = 0; i < 2; i++)
-        if (!holder_kept("alone after the sibling left", (reader_home + 2 + (unsigned)i) % WORKERS)) return 122;
-    printf("l4: alone after the sibling left gap %ld us, %ld calls beside, vcpu %u, limit %d us\n",
-           gap, pinned_calls, reader_home, GAP_US);
+    long longest = 0;
+    for (int i = 0; i < 2; i++) {
+        unsigned cpu = (reader_home + 2 + (unsigned)i) % WORKERS;
+        if (!holder_kept("alone after the sibling left", cpu)) return 122;
+        if (pinned_longest_us[cpu] > longest) longest = pinned_longest_us[cpu];
+    }
+    long limit = gap_limit_us(2, longest);
+    printf("l4: alone after the sibling left gap %ld us, %ld calls beside up to %ld us, vcpu %u, limit %ld us\n",
+           gap, pinned_calls, longest, reader_home, limit);
     fflush(stdout);
-    return gap < GAP_US ? 0 : 120;
+    return gap < limit ? 0 : 120;
 }
 
 /* --- calls beside path walks: a walker on one vCPU stats a deep path in a
@@ -1048,17 +1123,19 @@ static int calls_beside_path_walks(void) {
     __atomic_store_n(&walker_stop, 1, __ATOMIC_RELEASE);
     if (pthread_join(walker, &walked) || !walked) return 125;
     if (pin(-1) || walk_tree(0)) return 126;
-    printf("l4: calls beside path walks gap %ld us, %ld walks up to %ld us, limit %d us\n",
-           gap, walks, walk_longest_us, GAP_US);
+    long limit = gap_limit_us(1, walk_longest_us);
+    printf("l4: calls beside path walks gap %ld us, %ld walks up to %ld us, limit %ld us\n",
+           gap, walks, walk_longest_us, limit);
     fflush(stdout);
-    return gap < GAP_US ? 0 : 127;
+    return gap < limit ? 0 : 127;
 }
 
 /* --- naps beside calls: a thread kept to one vCPU naps while another, on the
  * next, makes calls in a loop, each of which gives up lxk's kernel lock and
  * looks for a vCPU to wake. The napper's vCPU must be woken once for each nap,
  * not again at every call until it is in. Its control, turns about at the
- * same load, is the same naps with the caller resting. */
+ * same load, is the same naps with the caller resting. vCPUs that take turns
+ * wake none, so there the two counts are printed and not judged. */
 enum { NAP_US = 1000, NAP_SLICE_US = 250000, NAP_SLICES = 12, NAPS_SHARE = 50 /* percent */ };
 static int caller_stop, caller_rests;
 static long caller_calls;
@@ -1099,8 +1176,11 @@ static int naps_beside_calls(void) {
     }
     __atomic_store_n(&caller_stop, 1, __ATOMIC_RELEASE);
     if (pthread_join(th, &kept) || !kept || pin(-1)) return 133;
-    printf("l4: naps beside calls %ld, %ld without, %ld calls, limit %d%%\n", naps[0], naps[1], caller_calls, NAPS_SHARE);
+    printf("l4: naps beside calls %ld, %ld without, %ld calls, ", naps[0], naps[1], caller_calls);
+    if (in_turn) printf("no limit\n");
+    else printf("limit %d%%\n", NAPS_SHARE);
     fflush(stdout);
+    if (in_turn) return naps[0] ? 0 : 134;
     return naps[0] * 100 >= NAPS_SHARE * naps[1] ? 0 : 134;
 }
 
@@ -1830,7 +1910,10 @@ static int queued_signals(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "busy")) return busy_sibling();
-    if (argc > 1 && !strcmp(argv[1], "naps")) return naps_beside_calls();
+    if (argc > 1 && !strcmp(argv[1], "naps")) {
+        int how_status = how_vcpus_run();
+        return how_status ? how_status : naps_beside_calls();
+    }
     if (argc > 1 && !strcmp(argv[1], "ends")) return ends_beside_threads();
     if (argc > 1 && !strcmp(argv[1], "stall")) return stall();
     if (argc > 2 && !strcmp(argv[1], "disk")) return disk(argv[2]);
@@ -1945,6 +2028,8 @@ int main(int argc, char **argv) {
         if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &ts)) return 12;
     }
     wr("l4: resumed ok\n");
+    int how_status = how_vcpus_run();
+    if (how_status) return how_status;
     int clock_status = clock_beside_lock_holder();
     if (clock_status) return clock_status;
     int unmap_status = ring3_beside_munmap();
