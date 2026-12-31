@@ -39,7 +39,7 @@ WORKFLOW = REPO_ROOT / ".github" / "workflows" / "main.yml"
 PACKAGES = (
     "qemu-system-x86", "qemu-utils", "ovmf", "grub-efi-amd64-bin",
     "qemu-system-modules-opengl", "dbus-daemon", "libglib2.0-bin", "dnsmasq-base",
-    "mtools", "zstd",
+    "mtools", "zstd", "swtpm",
 )
 
 # apt-get stub. Every call's argv goes to $STUB_DIR/<verb>-args, one line
@@ -75,7 +75,7 @@ case " $* " in
     exit 0 ;;
   *" install "*)
     echo "$*" >> "$d/install-args"
-    for t in qemu-system-x86_64 qemu-img grub-mkstandalone mcopy zstd; do
+    for t in qemu-system-x86_64 qemu-img grub-mkstandalone mcopy zstd swtpm; do
       printf '#!/bin/sh\necho "%s [stub]"\n' "$t" > "$d/bin/$t"
       chmod +x "$d/bin/$t"
     done

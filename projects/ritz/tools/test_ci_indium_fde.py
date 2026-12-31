@@ -31,6 +31,8 @@ This pins:
   * the boot gate: `make fde-boot-test` and the workflow run
     tools/test_fde_boot.sh, and tools/fde_session.py's verdicts refuse a
     panic, a reset, a session over a locked volume and a missing line.
+  * the TPM boots: `make tpm-boot-test` and the workflow run
+    tools/test_tpm_boot.sh, which is skipped by name without swtpm.
 
 The formatter itself is E3.1 (#5608), cryptosec's hosted `fde_format`. These
 tests use a fake formatter implementing the documented contract
@@ -616,14 +618,20 @@ EXIT_LOG = (b"Goodbye!\r\n[init] Shell exited\r\n"
 
 
 @pytest.mark.integration
-def test_make_fde_boot_test_runs_the_gate_script():
-    assert "bash ./tools/test_fde_boot.sh" in _make_n("fde-boot-test")
-    assert "make -C projects/indium fde-boot-test" in DOC.read_text()
-
-
-def test_the_workflow_boots_the_encrypted_volume():
+def test_make_and_the_workflow_run_each_gate_script():
     workflow = (REPO / ".github" / "workflows" / "main.yml").read_text()
-    assert "SKIP_BUILD=1 bash projects/indium/tools/test_fde_boot.sh" in workflow
+
+    def check(target, script, doc):
+        assert f"bash ./tools/{script}" in _make_n(target)
+        assert f"make -C projects/indium {target}" in doc.read_text()
+        assert f"SKIP_BUILD=1 bash projects/indium/tools/{script}" in workflow
+
+    assert_rows(check, [
+        ("encrypted volume", ("fde-boot-test", "test_fde_boot.sh", DOC)),
+        ("the key in a TPM", ("tpm-boot-test", "test_tpm_boot.sh", DOC)),
+        ("first-boot setup", ("setup-boot-test", "test_setup_boot.sh",
+                              INDIUM / "docs" / "FIRST_BOOT.md")),
+    ])
 
 
 def test_the_gate_boots_a_sealed_pool_to_the_greeter_both_ways():
@@ -639,6 +647,75 @@ def test_the_gate_boots_a_sealed_pool_to_the_greeter_both_ways():
     assert 'cmp "$WORK/before.raw" "$SEALED"' in script, "a refusal must not write"
 
 
+# --------------------------------------------------------------------------
+# The key in the machine's TPM: tools/test_tpm_boot.sh
+# --------------------------------------------------------------------------
+
+TPM_SCRIPT = INDIUM / "tools" / "test_tpm_boot.sh"
+CLOSED = fde_session.TPM_SHUT + b"\r\n"
+UNATTENDED_LOG = CLOSED + fde_session.TPM_OPENED + b"\r\n"
+
+
+def _prompted_log(why: bytes) -> bytes:
+    return (fde_session.TPM_REFUSED + why + b"\r\n" + fde_session.ASKING + b"0\r\n"
+            + fde_session.TPM_KEPT + b"\r\n" + CLOSED)
+
+
+@pytest.mark.integration
+def test_the_tpm_boots_are_skipped_by_name_without_swtpm():
+    r = subprocess.run(["bash", str(TPM_SCRIPT)], capture_output=True, text=True, timeout=60,
+                       env=_env(SWTPM="no-such-swtpm"))
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert r.stdout == ("SKIP (tpm): no swtpm on this machine; "
+                        "the TPM unlock boots did not run\n")
+
+
+def test_the_gate_boots_each_machine_the_tpm_must_tell_apart():
+    boots = re.findall(r"^boot (\S+) (\S+) ", TPM_SCRIPT.read_text(), re.M)
+    assert boots == [
+        ("enrol", "enrol"),
+        ("unattended", "unattended"),
+        ("changed-kernel", "changed"),
+        ("updated-kernel", "unattended"),
+        ("changed-system", "changed"),
+        ("other-tpm", "stolen"),
+    ]
+
+
+def test_the_tpm_boots_verdicts():
+    why = fde_session.OTHER_BOOT
+    good = _prompted_log(why)
+    unattended = fde_session.unattended_problems
+
+    def refused(log):
+        return fde_session.prompted_tpm_problems(log, why)
+
+    def check(problems, log, passes):
+        assert (problems(log) == []) == passes
+
+    assert_rows(check, [
+        ("the TPM opened it", (unattended, UNATTENDED_LOG, True)),
+        ("it did not", (unattended, CLOSED, False)),
+        ("unattended, the TPM left open", (unattended, fde_session.TPM_OPENED, False)),
+        ("unattended, and asked", (unattended, UNATTENDED_LOG + fde_session.ASKING, False)),
+        ("the TPM kept the key", (refused, good, True)),
+        ("for another reason", (refused, _prompted_log(fde_session.OTHER_TPM), False)),
+        ("nobody asked", (refused, good.replace(fde_session.ASKING, b""), False)),
+        ("the key not sealed again", (refused, good.replace(fde_session.TPM_KEPT, b""), False)),
+        ("the TPM left open", (refused, good.replace(CLOSED, b""), False)),
+        ("the TPM opened it after all", (refused, good + fde_session.TPM_OPENED, False)),
+    ])
+    # The driver reads for the words these programs print.
+    client = (REPO / "projects/prism/src/fde_unlock.ritz").read_text()
+    reasons = (REPO / "projects/cryptosec/lib/tpm_wire.ritz").read_text()
+    kernel = (REPO / "projects/harland/kernel/src/drivers/tpm/tpm.ritz").read_text()
+    for line in (fde_session.TPM_OPENED, fde_session.TPM_REFUSED, fde_session.TPM_KEPT):
+        assert line.decode() in client
+    for reason in (fde_session.NOTHING_SEALED, fde_session.OTHER_BOOT, fde_session.OTHER_TPM):
+        assert f'"{reason.decode()}"' in reasons
+    assert fde_session.TPM_SHUT.decode() in kernel
+
+
 def test_the_prompt_is_not_the_greeter(monkeypatch):
     # Stub faces: the real ones build angelo (minutes on a host with no
     # built compiler), and a frame that is not the art is refused before
@@ -649,11 +726,9 @@ def test_the_prompt_is_not_the_greeter(monkeypatch):
     assert not fde_session.is_login(prompt)
 
 
-def test_a_clean_refusal_has_no_problems():
+def test_only_a_clean_refusal_passes():
     assert fde_session.refusal_problems(REFUSED_LOG) == []
 
-
-def test_a_refusal_that_is_not_clean_fails():
     def check(log):
         assert fde_session.refusal_problems(log), "passed as a clean refusal"
 
@@ -780,18 +855,6 @@ def test_the_boot_script_keeps_each_boots_verdict_for_the_pool():
 # --------------------------------------------------------------------------
 
 import imds_fixture  # noqa: E402
-
-
-@pytest.mark.integration
-def test_make_setup_boot_test_runs_the_gate_script():
-    assert "bash ./tools/test_setup_boot.sh" in _make_n("setup-boot-test")
-    doc = (INDIUM / "docs" / "FIRST_BOOT.md").read_text()
-    assert "make -C projects/indium setup-boot-test" in doc
-
-
-def test_the_workflow_boots_first_boot_setup():
-    workflow = (REPO / ".github" / "workflows" / "main.yml").read_text()
-    assert "SKIP_BUILD=1 bash projects/indium/tools/test_setup_boot.sh" in workflow
 
 
 def test_the_metadata_fixture_answers_only_imdsv2():

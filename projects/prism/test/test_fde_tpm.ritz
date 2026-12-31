@@ -1,0 +1,204 @@
+# The unlock client's TPM against a fake one: a key kept on one boot opens the
+# pool on the next like it and on no other, a record its owner did not make
+# takes no key, and a key that is not the pool's is not used.
+
+import ritzlib.endian { endian_read_u32_be, endian_write_u16_be, endian_write_u32_be }
+import ritzlib.errno { Errno }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import cryptosec.fde_header { Header, MasterKey }
+import cryptosec.fde_unlock { CipherKey, pool_cipher_key }
+import cryptosec.tpm_seal { TPM_RECORD_BYTES, TpmRecord }
+import cryptosec.tpm_wire { TpmError, TpmLink, TpmLinkError }
+import fde_tpm {
+    BOOT_PCRS, PoolTpm, RecordStore, TpmOpenError, TpmSealError, tpm_keep, tpm_open,
+}
+
+const CC_CREATE_PRIMARY: u32 = 0x131
+const CC_CREATE: u32 = 0x153
+const CC_LOAD: u32 = 0x157
+const CC_UNSEAL: u32 = 0x15E
+const CC_FLUSH: u32 = 0x165
+const CC_START_SESSION: u32 = 0x176
+const CC_PCR_READ: u32 = 0x17E
+const RC_POLICY_FAIL: u32 = 0x99D
+
+const POOL_ID: [16]u8 = [0x31; 16]
+const KEY: [32]u8 = [0x42; 32]
+
+# A machine whose TPM gives back what it was given, on the boot it was given
+# it. cryptosec's test_tpm.ritz holds the commands to the TCG's layout.
+struct FakeMachine
+    boot: u8                            # each PCR's bytes
+    sealed_on: u8
+    secret: [32]u8
+    commands: i64
+    refuse_store: bool
+    stored: Option<TpmRecord>
+
+fn machine() -> FakeMachine
+    FakeMachine {
+        boot: 1, sealed_on: 0, secret: [0; 32], commands: 0, refuse_store: false, stored: None,
+    }
+
+# The body of an answer, after its ten-byte header.
+fn put_handle(out: [u8], handle: u32) -> i64
+    endian_write_u32_be(out, 10, handle)
+    endian_write_u32_be(out, 14, 0)
+    18
+
+impl FakeMachine
+    fn pcrs(self: @FakeMachine, out: [u8]) -> i64
+        endian_write_u32_be(out, 10, 1)
+        endian_write_u32_be(out, 14, 1)
+        endian_write_u16_be(out, 18, 0x000B)
+        out[20] = 3
+        out[21] = (BOOT_PCRS & 0xFF) as u8
+        out[22] = (BOOT_PCRS >> 8) as u8
+        out[23] = 0
+        endian_write_u32_be(out, 24, 5)
+        var at: i64 = 28
+        for _ in 0..5
+            endian_write_u16_be(out, at, 32)
+            for i in 0..32
+                out[at + 2 + i] = self.boot
+            at += 34
+        at
+
+    fn create(self: @&FakeMachine, command: [u8], out: [u8]) -> i64
+        self.sealed_on = self.boot
+        for i in 0..32
+            self.secret[i] = command[33 + i]
+        endian_write_u32_be(out, 10, 8)
+        endian_write_u16_be(out, 14, 2)
+        endian_write_u16_be(out, 18, 2)
+        22
+
+    fn unseal(self: @FakeMachine, out: [u8]) -> i64
+        endian_write_u32_be(out, 10, 34)
+        endian_write_u16_be(out, 14, 32)
+        for i in 0..32
+            out[16 + i] = self.secret[i]
+        48
+
+impl TpmLink for FakeMachine
+    fn transact(self: @&FakeMachine, command: [u8], response: [u8]) -> Result<i64, TpmLinkError>
+        self.commands += 1
+        for i in 0..response.len
+            response[i] = 0
+        let cc: u32 = endian_read_u32_be(command, 6)
+        let refused: bool = cc == CC_UNSEAL and self.boot != self.sealed_on
+        let len: i64 = if refused then 10 else match cc
+            CC_PCR_READ => self.pcrs(response)
+            CC_CREATE => self.create(command, response)
+            CC_UNSEAL => self.unseal(response)
+            CC_CREATE_PRIMARY | CC_LOAD | CC_START_SESSION => put_handle(response, 0x80000000)
+            _ => 10
+        endian_write_u16_be(response, 0, if refused then 0x8001 else 0x8002)
+        endian_write_u32_be(response, 2, len as u32)
+        endian_write_u32_be(response, 6, if refused then RC_POLICY_FAIL else 0)
+        Ok(len)
+
+impl RecordStore for FakeMachine
+    fn store(self: @&FakeMachine, record: [u8]) -> Result<(), Errno>
+        if self.refuse_store
+            return Err(Errno.Io)
+        match TpmRecord.parse(record)
+            Ok(parsed) =>
+                self.stored = Some(parsed)
+                Ok(())
+            Err(_) => Err(Errno.Inval)
+
+fn header_of(key: [32]u8) -> Header
+    Header.for_pool(POOL_ID, @MasterKey.from_bytes(key))
+
+fn pool_key() -> CipherKey
+    let header: Header = header_of(KEY)
+    let bytes: [32]u8 = KEY
+    pool_cipher_key(@header, @bytes).unwrap()
+
+# The pool as its owner turned the TPM on: consented, nothing sealed.
+fn pool_waiting() -> PoolTpm
+    let bytes: [32]u8 = KEY
+    PoolTpm { pool_id: POOL_ID, record: TpmRecord.waiting(POOL_ID, @bytes) }
+
+[[test_helper]]
+fn kept(on: @&FakeMachine) -> PoolTpm
+    assert tpm_keep(on, @pool_waiting(), @pool_key()).is_ok(), "the key is kept"
+    match @on.stored
+        Some(record) => PoolTpm { pool_id: POOL_ID, record: record }
+        None =>
+            assert false, "the record is stored"
+            pool_waiting()
+
+[[test_helper]]
+fn open_error(on: @&FakeMachine, tpm: @PoolTpm, header: @Header) -> TpmOpenError
+    match tpm_open(on, tpm, header)
+        Ok(_) =>
+            assert false, "the pool does not open"
+            TpmOpenError.Tpm(TpmError.Malformed)
+        Err(why) => why
+
+[[test]]
+fn test_fde_tpm_opens_the_pool_on_the_same_boot() -> i32
+    var on: FakeMachine = machine()
+    let tpm: PoolTpm = kept(@&on)
+    let header: Header = header_of(KEY)
+    match tpm_open(@&on, @tpm, @header)
+        Ok(key) =>
+            var bytes: [32]u8 = [0; 32]
+            assert key.copy_to(@bytes).is_ok(), "copied"
+            for b in bytes
+                assert b == 0x42, "the pool's key"
+        Err(_) => assert false, "it opens"
+    0
+
+[[test]]
+fn test_fde_tpm_names_a_changed_boot() -> i32
+    var on: FakeMachine = machine()
+    let tpm: PoolTpm = kept(@&on)
+    on.boot = 2
+    assert open_error(@&on, @tpm, @header_of(KEY)).is_boot_changed(), "BootChanged"
+    0
+
+[[test]]
+fn test_fde_tpm_first_boot_has_nothing_sealed() -> i32
+    var on: FakeMachine = machine()
+    let why: TpmOpenError = open_error(@&on, @pool_waiting(), @header_of(KEY))
+    assert not why.is_boot_changed(), "nothing changed"
+    assert on.commands == 0, "the TPM is not asked"
+    0
+
+[[test]]
+fn test_fde_tpm_refuses_another_pools_key() -> i32
+    var on: FakeMachine = machine()
+    let tpm: PoolTpm = kept(@&on)
+    match open_error(@&on, @tpm, @header_of([0x43; 32]))
+        TpmOpenError.Key(_) => pass
+        TpmOpenError.Tpm(_) => assert false, "the TPM gave a key, the wrong one"
+    0
+
+[[test]]
+fn test_fde_tpm_keeps_no_key_its_owner_did_not_consent_to() -> i32
+    var on: FakeMachine = machine()
+    let other: [32]u8 = [0x43; 32]
+    let forged: PoolTpm = PoolTpm { pool_id: POOL_ID, record: TpmRecord.waiting(POOL_ID, @other) }
+    match tpm_keep(@&on, @forged, @pool_key())
+        Ok(_) => assert false, "a refusal"
+        Err(_) => pass
+    assert on.commands == 0, "the TPM never sees the key"
+    assert on.stored.is_none(), "nothing is stored"
+    0
+
+[[test]]
+fn test_fde_tpm_reports_a_record_that_was_not_stored() -> i32
+    var on: FakeMachine = machine()
+    on.refuse_store = true
+    match tpm_keep(@&on, @pool_waiting(), @pool_key())
+        Ok(_) => assert false, "a refusal"
+        Err(why) =>
+            match why
+                TpmSealError.Store(_) => pass
+                _ => assert false, "Store"
+    0

@@ -340,8 +340,9 @@ encryption. Three things come on top:
    unloads and wipes the user's key, so not even a compromised kernel
    can read that user's files afterwards.
 2. **Unattended boot.** With the machine key sealed in a TPM, the machine
-   reboots after an update with nobody at the keyboard, and every home
-   stays locked until its user logs in.
+   reboots with nobody at the keyboard, and every home stays locked until
+   its user logs in. The first boot of a changed system asks for the
+   passphrase once.
 3. **A password change is cheap.** A user's keys are stored wrapped by a
    key derived from the password (Argon2id), so a new password re-wraps
    them and re-encrypts no data. The recovery code (#5783) wraps them too.
@@ -352,7 +353,9 @@ HKDF-SHA256, X25519 and Ed25519.
 ### The machine key
 
 Chosen at install: a **boot passphrase** or a **TPM** seal. Either can be
-added later, and the passphrase slot can stay as a fallback for TPM. The
+added later, and the passphrase slot stays as the TPM's fallback. The TPM is
+turned on with `goliath2 tpm on`
+([`FULL_DISK_ENCRYPTION.md`](FULL_DISK_ENCRYPTION.md), "Unlock by TPM"). The
 unlock client and keyslot code are FDE's (E2, E3): they wrap the machine
 key instead of a block-device key.
 

@@ -449,6 +449,8 @@ System (group 11), 25 calls:
 | SetupAnswers | — | 23 | 0xB17 |
 | TraceAttach | — | 24 | 0xB18 |
 | TraceDetach | — | 25 | 0xB19 |
+| TpmTransact | — | 26 | 0xB1A |
+| PoolTpmStore | — | 27 | 0xB1B |
 
 Vm (group 12), twelve calls. Dispatch stores `group * 32 + index`, so
 `0xC01` is slot 385 of the 512-entry table.

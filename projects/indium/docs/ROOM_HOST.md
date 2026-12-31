@@ -572,11 +572,12 @@ with a key and pipes the secret in. No secret is on argv, in a home or in
 the image.
 
 **The machine key (H-D3, #7229).** The machine key is a boot passphrase or
-a TPM seal, and the TPM is #6008, not built. Recommended: the fleet host
+a TPM seal (harland `FULL_DISK_ENCRYPTION.md`, "Unlock by TPM"). Until the
+fleet host gives each guest a swtpm, recommended: the fleet host
 hands the pool's passphrase to the guest at boot (QEMU `fw_cfg` or a
 virtio-serial line, read once by init, never written to the pool) from a
 file on the fleet host. The hypervisor can read guest memory anyway, so it
-adds nothing to what must be trusted. A swtpm seal replaces it at #6008.
+adds nothing to what must be trusted. A swtpm seal replaces it.
 
 A room's agent can read its own copies: steven needs the Claude
 credential to work and the key to push. That is hostd's exposure too. What

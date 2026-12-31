@@ -1,0 +1,279 @@
+# tpm_wire: TPM 2.0 commands and responses (TCG TPM 2.0 Library, Parts 2, 3)
+#
+# A command is built front to back in a fixed buffer, sent over a TpmLink and
+# answered into the caller's buffer. Everything on the wire is big-endian. The
+# answer comes from a device: its size and every length in it are checked
+# before they are used. The kernel (PCR_Extend) and the unlock client
+# (tpm_seal) share this, so it needs no heap.
+
+import ritzlib.byte_reader { ByteReader }
+import ritzlib.endian { endian_write_u16_be, endian_write_u32_be }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+
+# The largest command sent and answer taken: well past the largest here, and
+# within the command buffer every TPM must have.
+pub const TPM_MAX_MESSAGE: i64 = 1024
+
+pub const TPM_ALG_SHA256: u16 = 0x000B
+pub const TPM_ALG_NULL: u16 = 0x0010
+pub const TPM_SHA256_BYTES: i64 = 32
+
+pub const TPM_CC_PCR_READ: u32 = 0x0000017E
+const TPM_CC_PCR_EXTEND: u32 = 0x00000182
+const TPM_CC_FLUSH_CONTEXT: u32 = 0x00000165
+
+const TPM_ST_NO_SESSIONS: u16 = 0x8001
+const TPM_ST_SESSIONS: u16 = 0x8002
+const TPM_RS_PW: u32 = 0x40000009               # the password session
+const HEADER_BYTES: i64 = 10                    # tag, size, code
+const SIZE_AT: i64 = 2
+
+const TPM_RC_SUCCESS: u32 = 0
+const TPM_RC_YIELDED: u32 = 0x908
+const TPM_RC_TESTING: u32 = 0x90A
+const TPM_RC_RETRY: u32 = 0x922
+# A format-one code (RC_FMT1) names the session or parameter it is about in
+# bits 6 and 8-11, which this mask drops.
+const RC_FMT1_ERROR: u32 = 0x0BF
+const TPM_RC_POLICY_FAIL: u32 = 0x09D
+# How often a command the TPM asks to have again is sent.
+const MAX_TRIES: i64 = 16
+
+const PCR_COUNT: u32 = 24
+const PCR_SELECT_BYTES: u8 = 3
+
+# Why the way to the TPM gave no answer.
+pub enum TpmLinkError
+    Absent                      # no TPM, or none this boot may use
+    Denied                      # the caller may not use it now
+    Timeout
+    Failed                      # the device broke its protocol
+
+impl TpmLinkError
+    pub fn message(self: TpmLinkError) -> StrView
+        match self
+            Absent => "no usable TPM"
+            Denied => "the TPM is closed to this program"
+            Timeout => "the TPM did not answer in time"
+            Failed => "the TPM interface failed"
+
+# Why a TPM operation gave nothing.
+pub enum TpmError
+    Link(TpmLinkError)
+    Refused(u32)                # the TPM's response code
+    Malformed                   # an answer that is not what the command gives
+    CommandTooLong
+    BootChanged                 # the PCRs are not the ones the key is sealed to
+    NotMeasured                 # a PCR to seal to was never extended
+    PcrMissing                  # the TPM left out a PCR that was asked for
+    NotSealed                   # the record holds no key yet
+    NoConsent                   # nobody who had the key asked for the TPM to have it
+    BadRecord
+
+impl TpmError
+    pub fn message(self: TpmError) -> StrView
+        match self
+            Link(why) => why.message()
+            Refused(_) => "the TPM refused a command"
+            Malformed => "the TPM's answer makes no sense"
+            CommandTooLong => "a TPM command is too long"
+            BootChanged => "this boot is not the one the key is sealed to"
+            NotMeasured => "this boot was not measured"
+            PcrMissing => "the TPM lacks a SHA-256 PCR"
+            NotSealed => "no key is sealed yet"
+            NoConsent => "the pool's owner did not turn the TPM on"
+            BadRecord => "the sealed key's record is damaged"
+
+# The way to a TPM.
+pub trait TpmLink
+    # Send `command` and put the TPM's answer at the start of `response`; its
+    # length.
+    fn transact(self: @&Self, command: [u8], response: [u8]) -> Result<i64, TpmLinkError>
+
+# A set of PCRs of the SHA-256 bank, PCR n as bit n.
+pub struct PcrSet
+    mask: u32
+
+impl PcrSet
+    # The PCRs whose bits `mask` has. Bits past the last PCR are kept, and
+    # `is_valid` refuses them.
+    pub fn of(mask: u32) -> PcrSet
+        PcrSet { mask: mask }
+
+    # True for a non-empty set of PCRs a TPM has.
+    pub fn is_valid(self: PcrSet) -> bool
+        self.mask != 0 and (self.mask >> PCR_COUNT) == 0
+
+    pub fn mask(self: PcrSet) -> u32
+        self.mask
+
+    pub fn count(self: PcrSet) -> i64
+        var n: i64 = 0
+        for i in 0..PCR_COUNT
+            if ((self.mask >> i) & 1) != 0
+                n += 1
+        n
+
+    # The set as TPML_PCR_SELECTION holds it, one bank.
+    pub fn selection(self: PcrSet) -> [10]u8
+        [
+            0, 0, 0, 1, 0, TPM_ALG_SHA256 as u8, PCR_SELECT_BYTES,
+            (self.mask & 0xFF) as u8, ((self.mask >> 8) & 0xFF) as u8,
+            ((self.mask >> 16) & 0xFF) as u8,
+        ]
+
+# A command being built. Wiped when dropped, since it may carry a key.
+pub struct TpmCommand
+    bytes: [TPM_MAX_MESSAGE]u8
+    len: i64
+    overflowed: bool
+
+impl Drop for TpmCommand
+    fn drop(self: @&TpmCommand)
+        let view: [u8] = @self.bytes
+        view.secure_zero()
+
+impl TpmCommand
+    fn start(tag: u16, code: u32) -> TpmCommand
+        var out: TpmCommand = TpmCommand { bytes: [0; TPM_MAX_MESSAGE], len: 0, overflowed: false }
+        out.put_u16(tag)
+        out.put_u32(0)
+        out.put_u32(code)
+        out
+
+    # The command `code`, which no session authorizes.
+    pub fn plain(code: u32) -> TpmCommand
+        TpmCommand.start(TPM_ST_NO_SESSIONS, code)
+
+    # The command `code` on `handle`, authorized by its empty password.
+    pub fn with_password(code: u32, handle: u32) -> TpmCommand
+        TpmCommand.with_session(code, handle, TPM_RS_PW, 0)
+
+    # The command `code` on `handle`, authorized by `session`, which stays
+    # open: the caller flushes it.
+    pub fn with_policy(code: u32, handle: u32, session: u32) -> TpmCommand
+        TpmCommand.with_session(code, handle, session, 1)
+
+    fn with_session(code: u32, handle: u32, session: u32, attributes: u8) -> TpmCommand
+        var out: TpmCommand = TpmCommand.start(TPM_ST_SESSIONS, code)
+        out.put_u32(handle)
+        out.put_u32(9)                  # the authorization area's size
+        out.put_u32(session)
+        out.put_u16(0)                  # no nonce
+        out.put_u8(attributes)
+        out.put_u16(0)                  # no password or HMAC
+        out
+
+    pub fn put_u8(self: @&TpmCommand, v: u8)
+        self.put_bytes([v])
+
+    pub fn put_u16(self: @&TpmCommand, v: u16)
+        var field: [2]u8 = [0; 2]
+        endian_write_u16_be(@field, 0, v)
+        self.put_bytes(@field)
+
+    pub fn put_u32(self: @&TpmCommand, v: u32)
+        var field: [4]u8 = [0; 4]
+        endian_write_u32_be(@field, 0, v)
+        self.put_bytes(@field)
+
+    # `data` as it is. A command that outgrows its buffer is refused when it
+    # is sent.
+    pub fn put_bytes(self: @&TpmCommand, data: [u8])
+        if self.overflowed or data.len > TPM_MAX_MESSAGE - self.len
+            self.overflowed = true
+            return
+        for i in 0..data.len
+            self.bytes[self.len + i] = data[i]
+        self.len += data.len
+
+    # `data` after its length, a TPM2B.
+    pub fn put_sized(self: @&TpmCommand, data: [u8])
+        if data.len > TPM_MAX_MESSAGE
+            self.overflowed = true
+            return
+        self.put_u16(data.len as u16)
+        self.put_bytes(data)
+
+    # The finished message, its size filled in.
+    fn message(self: @&TpmCommand) -> Result<[u8], TpmError>
+        if self.overflowed
+            return Err(TpmError.CommandTooLong)
+        let all: [u8] = @self.bytes
+        endian_write_u32_be(all, SIZE_AT, self.len as u32)
+        Ok(all.to(self.len))
+
+# A field an answer must have.
+pub fn tpm_field<T>(field: Option<T>) -> Result<T, TpmError>
+    match field
+        Some(v) => Ok(v)
+        None => Err(TpmError.Malformed)
+
+# The next TPM2B of an answer, a view into it.
+pub fn tpm_sized(answer: @&ByteReader) -> Result<[u8], TpmError>
+    let len: u16 = tpm_field<u16>(answer.read_u16_be())?
+    tpm_field<[u8]>(answer.take(len as i64))
+
+fn is_busy(code: u32) -> bool
+    code == TPM_RC_RETRY or code == TPM_RC_YIELDED or code == TPM_RC_TESTING
+
+fn refusal(code: u32) -> TpmError
+    if (code & RC_FMT1_ERROR) == TPM_RC_POLICY_FAIL
+        return TpmError.BootChanged
+    TpmError.Refused(code)
+
+# Send `command` once: the response code, and what follows it.
+struct Answered
+    code: u32
+    body: ByteReader
+
+fn answer_to<L: TpmLink>(link: @&L, message: [u8], room: [u8]) -> Result<Answered, TpmError>
+    let got: i64 = match link.transact(message, room)
+        Ok(n) => n
+        Err(why) => return Err(TpmError.Link(why))
+    if got < HEADER_BYTES or got > room.len
+        return Err(TpmError.Malformed)
+    var reader: ByteReader = ByteReader.new(room.to(got))
+    let _: u16 = tpm_field<u16>(reader.read_u16_be())?
+    let size: u32 = tpm_field<u32>(reader.read_u32_be())?
+    if size as i64 != got
+        return Err(TpmError.Malformed)
+    let code: u32 = tpm_field<u32>(reader.read_u32_be())?
+    Ok(Answered { code: code, body: reader })
+
+# Send `command`, again while the TPM asks for that, and read its answer into
+# `room`: what follows the header, handles first, a view into `room`.
+pub fn tpm_exchange<L: TpmLink>(
+    link: @&L, command: @&TpmCommand, room: [u8],
+) -> Result<ByteReader, TpmError>
+    let message: [u8] = command.message()?
+    var tries: i64 = 1
+    loop
+        let answer: Answered = answer_to(link, message, room)?
+        if answer.code == TPM_RC_SUCCESS
+            return Ok(answer.body)
+        if not is_busy(answer.code) or tries >= MAX_TRIES
+            return Err(refusal(answer.code))
+        tries += 1
+
+# Extend PCR `pcr`'s SHA-256 bank with `digest`.
+pub fn pcr_extend<L: TpmLink>(link: @&L, pcr: u32, digest: @[32]u8) -> Result<(), TpmError>
+    var command: TpmCommand = TpmCommand.with_password(TPM_CC_PCR_EXTEND, pcr)
+    command.put_u32(1)
+    command.put_u16(TPM_ALG_SHA256)
+    command.put_bytes(digest)
+    var room: [64]u8 = [0; 64]
+    tpm_exchange(link, @&command, @room)?
+    Ok(())
+
+# Take the object or session `handle` out of the TPM's memory. A handle that
+# does not flush is lost until the TPM resets, which nothing here can mend.
+pub fn tpm_flush<L: TpmLink>(link: @&L, handle: u32)
+    var command: TpmCommand = TpmCommand.plain(TPM_CC_FLUSH_CONTEXT)
+    command.put_u32(handle)
+    var room: [16]u8 = [0; 16]
+    match tpm_exchange(link, @&command, @room)
+        Ok(_) => pass
+        Err(_) => pass

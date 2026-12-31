@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Drive one boot of a machine whose storage disk may need a key.
 
-test_fde_boot.sh runs this once per boot. COM1 is a unix socket this listens
+test_fde_boot.sh and test_tpm_boot.sh run this once per boot. COM1 is a unix socket this listens
 on (shell_session.Console); the passphrase is typed on the guest's keyboard
 through QMP send-key, one key at a time, each once the screen has changed for
 the one before, and is read from a file: it is never in argv.
@@ -19,12 +19,19 @@ the one before, and is read from a file: it is never in argv.
            written; `exit` powers off with no key installed
   greeter  the right passphrase, or the recovery code in the file's place,
            on a machine that boots into Prism: the greeter's login is drawn.
-           The one boot that is stopped, not powered off.
+           Stopped at the greeter, not powered off, as every boot below.
+  enrol    `greeter` on a pool whose TPM is turned on and holds no key yet:
+           the key is sealed to this boot
+  unattended  the same pool on the same boot: the greeter's login with no
+           prompt and no key pressed
+  changed  the same pool on a boot that is not the one the key is sealed to:
+           the client says so, and `greeter`; the key is sealed to this boot
+  stolen   the same pool beside another TPM: that TPM refuses, and `greeter`
 
 --sealed says the disk is a pool sealed under a machine key, not an encrypted
 volume: the kernel names the two differently.
 
-QEMU's argv must open its QMP server at --qmp. Every other boot must end in the
+QEMU's argv must open its QMP server at --qmp. A boot into rzsh must end in the
 guest's own power-off: QMP's SHUTDOWN event says guest-shutdown, where a reset
 (a reboot loop, a triple fault) says guest-reset, and QEMU exits 0.
 
@@ -80,6 +87,16 @@ ENCRYPTED = Locked(b"Persistent storage (encrypted; waiting for the volume key)"
 SEALED = Locked(b"Persistent storage (sealed pool; waiting for the machine key)",
                 b"kfs: the sealed pool is unlocked")
 WIPED = b"[fde] block keys wiped before poweroff: "
+# What the client says of the pool's TPM.
+TPM_OPENED = b"fde_unlock: the TPM opened the pool"
+TPM_REFUSED = b"fde_unlock: the TPM did not open the pool: "
+TPM_KEPT = b"fde_unlock: the TPM will open the pool on the next boot like this one"
+# Why the TPM did not open it (cryptosec lib/tpm_wire.ritz, TpmError.message).
+NOTHING_SEALED = b"no key is sealed yet"
+OTHER_BOOT = b"this boot is not the one the key is sealed to"
+OTHER_TPM = b"the TPM refused a command"
+# The kernel's word that no later program may use the TPM.
+TPM_SHUT = b"[tpm] closed"
 # A key as the kernel's input driver logs it under the `log-input` boot word:
 # at the unlock prompt, a character of the passphrase.
 KEY_LOGGED = b"[virtio-input] event type=1 "
@@ -147,6 +164,28 @@ def exit_problems(tail: bytes, key: bytes) -> list[str]:
     if ss._in_order(tail, markers):
         return []
     return [f"`exit` did not print, in order: {[m.decode() for m in markers]}"]
+
+
+def prompted_tpm_problems(serial: bytes, why: bytes) -> list[str]:
+    """What is wrong with the serial log of a pool whose TPM kept its key,
+    for `why`, and whose passphrase was typed."""
+    markers = (TPM_REFUSED + why, ASKING, TPM_KEPT, TPM_SHUT)
+    problems = []
+    if not ss._in_order(serial, markers):
+        problems.append(f"not on serial in this order: {[m.decode() for m in markers]}")
+    if TPM_OPENED in serial:
+        problems.append("the TPM opened the pool")
+    return problems
+
+
+def unattended_problems(serial: bytes) -> list[str]:
+    """What is wrong with the serial log of a pool its TPM should open."""
+    problems = []
+    if not ss._in_order(serial, (TPM_SHUT, TPM_OPENED)):
+        problems.append("the TPM did not open the pool, or was not closed before the client said so")
+    if ASKING in serial:
+        problems.append("the client asked for the passphrase")
+    return problems
 
 
 def leak_problems(serial: bytes, passphrase: str) -> list[str]:
@@ -361,14 +400,40 @@ def is_login(ppm: bytes) -> bool:
     return prism_m1.greeter_screen(prism_m1.Frame(*read_ppm(ppm))) == "login"
 
 
-def greeter_boot(boot: Boot, passphrase: str) -> None:
-    type_passphrase(boot, passphrase)
+def await_greeter(boot: Boot) -> None:
     boot.expect(boot.disk.opened, "the kernel's mount")
     boot.keyboard.settled(is_login, "the greeter's login")
     if ss.FATAL.search(boot.con.seen):
         raise Failure("the kernel panicked or took an exception")
+
+
+def greeter_boot(boot: Boot, passphrase: str) -> None:
+    type_passphrase(boot, passphrase)
+    await_greeter(boot)
     print("PASS: the disk unlocks and Prism draws the greeter's login")
     boot.qmp.call("quit")
+
+
+def unattended_boot(boot: Boot, _passphrase: str) -> None:
+    await_greeter(boot)
+    problems = unattended_problems(boot.con.seen)
+    if problems:
+        raise Failure("; ".join(problems))
+    print("PASS: the TPM opens the pool and Prism draws the greeter's login, with nobody typing")
+    boot.qmp.call("quit")
+
+
+def prompted_tpm_boot(why: bytes):
+    """The session of a boot whose TPM keeps the pool's key for `why`."""
+    def session(boot: Boot, passphrase: str) -> None:
+        type_passphrase(boot, passphrase)
+        await_greeter(boot)
+        problems = prompted_tpm_problems(boot.con.seen, why)
+        if problems:
+            raise Failure("; ".join(problems))
+        print(f"PASS: the TPM keeps the key ({why.decode()}), and the passphrase opens the pool")
+        boot.qmp.call("quit")
+    return session
 
 
 def plain_boot(boot: Boot, _passphrase: str) -> None:
@@ -396,7 +461,11 @@ def run_session(session, boot: Boot, passphrase: str, kernel_elf: str | None,
 
 
 SESSIONS = {"write": write_boot, "read": read_boot, "refuse": refuse_boot,
-            "plain": plain_boot, "greeter": greeter_boot}
+            "plain": plain_boot, "greeter": greeter_boot,
+            "enrol": prompted_tpm_boot(NOTHING_SEALED),
+            "unattended": unattended_boot,
+            "changed": prompted_tpm_boot(OTHER_BOOT),
+            "stolen": prompted_tpm_boot(OTHER_TPM)}
 
 
 def drive(args: argparse.Namespace, passphrase: str, srv: socket.socket,

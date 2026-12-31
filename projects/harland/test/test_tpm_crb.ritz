@@ -1,0 +1,185 @@
+# The TPM's CRB interface against a fake one: a command goes out and its
+# answer comes back whole, a device that stops answering or answers nonsense
+# is a named error and never a read past a buffer, and the ACPI table's
+# fields are checked.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import cryptosec.tpm_wire { TpmLink, TpmLinkError }
+import drivers.tpm.crb { Crb, CrbPort, TPM2_TABLE_BYTES, Tpm2TableError, tpm2_registers }
+
+const LOC_STATE: u32 = 0x00
+const LOC_CTRL: u32 = 0x08
+const CTRL_REQ: u32 = 0x40
+const CTRL_STS: u32 = 0x44
+const CTRL_CANCEL: u32 = 0x48
+const CTRL_START: u32 = 0x4C
+
+const ROOM: i64 = 64
+
+# What the fake does wrong.
+enum Fault
+    Healthy
+    NoLocality
+    OtherLocality               # locality 1 stays the active one
+    NeverReady
+    NeverDone
+    StatusError
+
+# An interface that answers with `answer`.
+struct FakePort
+    fault: Fault
+    has_locality: bool
+    started: bool
+    cancelled: bool
+    idle: bool
+    sent: Vec<u8>
+    answer: [ROOM]u8
+    waited: u64
+    past_end: bool              # a byte outside a buffer was asked for
+
+fn port(fault: Fault, size: u32) -> FakePort
+    var answer: [ROOM]u8 = [0; ROOM]
+    for i in 0..ROOM
+        answer[i] = i as u8
+    answer[2] = (size >> 24) as u8
+    answer[3] = ((size >> 16) & 0xFF) as u8
+    answer[4] = ((size >> 8) & 0xFF) as u8
+    answer[5] = (size & 0xFF) as u8
+    FakePort {
+        fault: fault,
+        has_locality: false,
+        started: false,
+        cancelled: false,
+        idle: true,
+        sent: vec_new<u8>(),
+        answer: answer,
+        waited: 0,
+        past_end: false,
+    }
+
+impl CrbPort for FakePort
+    fn rd(self: @FakePort, off: u32) -> u32
+        match off
+            LOC_STATE =>
+                if not self.has_locality
+                    return 0x80
+                if self.fault == Fault.OtherLocality then 0x86 else 0x82
+            CTRL_REQ => if self.fault == Fault.NeverReady then 1 else 0
+            CTRL_START => if self.started then 1 else 0
+            CTRL_STS => if self.fault == Fault.StatusError then 1 else 0
+            _ => 0
+
+    fn wr(self: @&FakePort, off: u32, v: u32)
+        match off
+            LOC_CTRL => self.has_locality = v == 1 and self.fault != Fault.NoLocality
+            CTRL_REQ => self.idle = v == 2
+            CTRL_CANCEL => self.cancelled = self.cancelled or v == 1
+            CTRL_START => self.started = self.fault == Fault.NeverDone
+            _ => pass
+
+    fn command_room(self: @FakePort) -> i64
+        ROOM
+
+    fn response_room(self: @FakePort) -> i64
+        ROOM
+
+    fn put_command(self: @&FakePort, at: i64, b: u8)
+        self.past_end = self.past_end or at >= ROOM
+        self.sent.push(b)
+
+    fn response_byte(self: @FakePort, at: i64) -> u8
+        if at < ROOM then self.answer[at] else 0xEE
+
+    fn delay(self: @&FakePort, us: u64)
+        self.waited += us
+
+const COMMAND: [12]u8 = [0x80, 0x01, 0, 0, 0, 12, 0, 0, 0x01, 0x44, 0, 0]
+
+[[test_helper]]
+fn assert_fails(fault: Fault, size: u32, want: TpmLinkError) -> FakePort
+    var crb: Crb<FakePort> = Crb { port: port(fault, size) }
+    var out: [ROOM]u8 = [0; ROOM]
+    match crb.transact(@COMMAND, @out)
+        Ok(_) => assert false, "refused"
+        Err(why) => assert why == want, "the failure named"
+    crb.port
+
+[[test]]
+fn test_crb_sends_a_command_and_takes_its_answer() -> i32
+    var crb: Crb<FakePort> = Crb { port: port(Fault.Healthy, 20) }
+    var out: [ROOM]u8 = [0; ROOM]
+    match crb.transact(@COMMAND, @out)
+        Ok(n) => assert n == 20, "the answer's own length"
+        Err(_) => assert false, "answered"
+    assert crb.port.sent.len() == 12, "the whole command"
+    assert crb.port.sent[9] == 0x44, "in order"
+    assert out[19] == 19 and out[20] == 0, "the answer and nothing after it"
+    assert crb.port.idle, "left idle"
+    assert not crb.port.has_locality, "and given up"
+    0
+
+[[test]]
+fn test_crb_times_out_on_a_device_that_stops() -> i32
+    let _ = assert_fails(Fault.NoLocality, 20, TpmLinkError.Timeout)
+    let _ = assert_fails(Fault.OtherLocality, 20, TpmLinkError.Timeout)
+    let unready: FakePort = assert_fails(Fault.NeverReady, 20, TpmLinkError.Timeout)
+    assert unready.sent.len() == 0, "nothing written to a device not ready"
+    let slow: FakePort = assert_fails(Fault.NeverDone, 20, TpmLinkError.Timeout)
+    assert slow.cancelled, "the command is cancelled"
+    assert slow.waited < 60_000_000, "within a minute"
+    0
+
+[[test]]
+fn test_crb_refuses_an_answer_of_no_possible_length() -> i32
+    let _ = assert_fails(Fault.StatusError, 20, TpmLinkError.Failed)
+    let _ = assert_fails(Fault.Healthy, 9, TpmLinkError.Failed)
+    let _ = assert_fails(Fault.Healthy, 65, TpmLinkError.Failed)
+    let _ = assert_fails(Fault.Healthy, 0xFFFFFFFF, TpmLinkError.Failed)
+    0
+
+[[test]]
+fn test_crb_refuses_an_answer_longer_than_the_callers_buffer() -> i32
+    var crb: Crb<FakePort> = Crb { port: port(Fault.Healthy, 20) }
+    var out: [19]u8 = [0; 19]
+    assert crb.transact(@COMMAND, @out).is_err(), "20 bytes in 19"
+    var tiny: [4]u8 = [0; 4]
+    assert crb.transact(@COMMAND, @tiny).is_err(), "no room for a header"
+    0
+
+[[test]]
+fn test_crb_refuses_a_command_past_its_buffer() -> i32
+    var crb: Crb<FakePort> = Crb { port: port(Fault.Healthy, 20) }
+    let long: [ROOM + 1]u8 = [0; ROOM + 1]
+    var out: [ROOM]u8 = [0; ROOM]
+    assert crb.transact(@long, @out).is_err(), "one byte too many"
+    assert crb.port.sent.len() == 0 and not crb.port.past_end, "nothing written"
+    0
+
+fn table(control: u64, method: u8) -> [TPM2_TABLE_BYTES]u8
+    var t: [TPM2_TABLE_BYTES]u8 = [0; TPM2_TABLE_BYTES]
+    var rest: u64 = control
+    for i in 0..8
+        t[40 + i] = (rest & 0xFF) as u8
+        rest = rest >> 8
+    t[48] = method
+    t
+
+[[test]]
+fn test_tpm2_table_names_the_registers() -> i32
+    let good: [TPM2_TABLE_BYTES]u8 = table(0xFED40040, 7)
+    match tpm2_registers(@good)
+        Ok(at) => assert at == 0xFED40000, "the control area is 0x40 past them"
+        Err(_) => assert false, "QEMU's table"
+    let view: [u8] = @good
+    assert tpm2_registers(view.to(TPM2_TABLE_BYTES - 1)).is_err(), "short"
+    let low: [TPM2_TABLE_BYTES]u8 = table(0x3F, 7)
+    assert tpm2_registers(@low).is_err(), "no address below the registers"
+    let acpi: [TPM2_TABLE_BYTES]u8 = table(0xFED40040, 2)
+    match tpm2_registers(@acpi)
+        Ok(_) => assert false, "another start method"
+        Err(why) =>
+            match why
+                Tpm2TableError.Method(m) => assert m == 2, "named"
+                _ => assert false, "Method"
+    0

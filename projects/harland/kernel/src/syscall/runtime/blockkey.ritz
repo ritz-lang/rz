@@ -16,6 +16,10 @@
 #
 # BlockHeaderWrite, BlockSetupFinish and SetupAnswers (0xB15-0xB17) are
 # first-boot setup's (fs/storage_setup.ritz, boot_answers.ritz).
+#
+# TpmTransact and PoolTpmStore (0xB1A, 0xB1B) are the unlock client's, while a
+# sealed pool waits for its key (drivers/tpm/gate.ritz). A mount closes the
+# TPM before the call that brought the key returns.
 
 import ritzlib.span { span_from_ptr }
 import ritzlib.harland.abi {
@@ -32,13 +36,17 @@ import fs.storage_detect { SectorRead }
 import fs.block_header { header_region }
 import fs.storage_setup { SetupRegion }
 import fs.kfs {
-    kfs_storage_device, kfs_key_installed, kfs_setup_finish, kfs_setup_write_header,
+    kfs_storage_device, kfs_key_installed, kfs_pool_tpm_store,
+    kfs_setup_finish, kfs_setup_write_header,
     kfs_volume_live
 }
 import boot_answers { boot_answers_take }
 import cap.syscall {
-    sys_block_header_read, sys_block_key_install, sys_block_key_wipe, sys_setup_permitted
+    sys_block_header_read, sys_block_key_install, sys_block_key_wipe, sys_block_write_permitted
 }
+import cryptosec.tpm_seal { TPM_RECORD_BYTES }
+import cryptosec.tpm_wire { TPM_MAX_MESSAGE }
+import drivers.tpm.tpm { tpm_close, tpm_command }
 import syscall.errno { Errno }
 import syscall.runtime.process { current_pid }
 
@@ -64,7 +72,10 @@ pub fn sys_block_key_install_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> 
     dest.secure_zero()
     if result != 0
         return result
-    kfs_key_installed() as i64
+    let mounted: i32 = kfs_key_installed()
+    if mounted == 0
+        tpm_close()
+    mounted as i64
 
 # block_key_wipe() -> 0, or -errno: zero the installed cipher key. The
 # argument registers carry nothing.
@@ -121,7 +132,7 @@ const HEADER_STAGE_BYTES: i64 = 1024
 # or for a volume not held; Errno.Inval for a region that is not one of the
 # two headers or a record no header has; Errno.Fault for an unreadable buffer.
 pub fn sys_block_header_write_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    match sys_setup_permitted(current_pid())
+    match sys_block_write_permitted(current_pid())
         Ok(_) => pass
         Err(e) => return e as i64
     if rdx == 0 or rdx > HEADER_STAGE_BYTES as u64
@@ -147,7 +158,7 @@ pub fn sys_block_header_write_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) ->
 # block_setup_finish() -> 0, or -errno: the disk held for first-boot setup
 # is an encrypted volume from now on. The argument registers carry nothing.
 pub fn sys_block_setup_finish_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    match sys_setup_permitted(current_pid())
+    match sys_block_write_permitted(current_pid())
         Ok(_) => pass
         Err(e) => return e as i64
     match kfs_setup_finish()
@@ -159,7 +170,7 @@ pub fn sys_block_setup_finish_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) ->
 # Errno.Inval for a buffer an answer file could overrun; Errno.Fault for an
 # unwritable one, and the answers stay.
 pub fn sys_setup_answers_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    match sys_setup_permitted(current_pid())
+    match sys_block_write_permitted(current_pid())
         Ok(_) => pass
         Err(e) => return e as i64
     if rsi < SETUP_ANSWERS_MAX as u64
@@ -167,3 +178,51 @@ pub fn sys_setup_answers_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     if uptr_check_write(rdi as *u8, SETUP_ANSWERS_MAX as u64) != 0
         return Errno.Fault as i64
     boot_answers_take(span_from_ptr<u8>(rdi as *u8, SETUP_ANSWERS_MAX))
+
+# tpm_transact(command, command_len, response, response_len) -> the answer's
+# length, or -errno. Errno.Perm without the capability; Errno.Inval for a
+# command longer than any TPM takes, or an empty buffer; Errno.Fault for a
+# buffer that is not the caller's; the TPM answers as drivers/tpm/tpm.ritz
+# tpm_command. Both copies are wiped: an answer may be a key.
+pub fn sys_tpm_transact_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    match sys_block_write_permitted(current_pid())
+        Ok(_) => pass
+        Err(e) => return e as i64
+    if rsi == 0 or rsi > TPM_MAX_MESSAGE as u64 or r10 == 0
+        return Errno.Inval as i64
+    let room: u64 = if r10 > TPM_MAX_MESSAGE as u64 then TPM_MAX_MESSAGE as u64 else r10
+    if uptr_check_read(rdi as *u8, rsi as i64) != 0 or uptr_check_write(rdx as *u8, room) != 0
+        return Errno.Fault as i64
+    var staged: [TPM_MAX_MESSAGE]u8 = [0; TPM_MAX_MESSAGE]
+    let whole: [u8] = @staged
+    defer whole.secure_zero()
+    let command: [u8] = whole.to(rsi as i64)
+    command.copy_from(span_from_ptr<u8>(rdi as *u8, rsi as i64))
+    var answered: [TPM_MAX_MESSAGE]u8 = [0; TPM_MAX_MESSAGE]
+    let answer: [u8] = @answered
+    defer answer.secure_zero()
+    match tpm_command(command, answer.to(room as i64))
+        Ok(n) =>
+            span_from_ptr<u8>(rdx as *u8, n).copy_from(answer.to(n))
+            n
+        Err(e) => e as i64
+
+# pool_tpm_store(record, len) -> 0, or -errno: the TPM record of the sealed
+# pool that waits for its key. Errno.Perm without the capability; Errno.Inval
+# for another length; Errno.Fault for an unreadable buffer; the pool answers
+# as kfs_pool_tpm_store.
+pub fn sys_pool_tpm_store_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
+    match sys_block_write_permitted(current_pid())
+        Ok(_) => pass
+        Err(e) => return e as i64
+    if rsi != TPM_RECORD_BYTES as u64
+        return Errno.Inval as i64
+    if uptr_check_read(rdi as *u8, TPM_RECORD_BYTES) != 0
+        return Errno.Fault as i64
+    var staged: [TPM_RECORD_BYTES]u8 = [0; TPM_RECORD_BYTES]
+    let record: [u8] = @staged
+    record.copy_from(span_from_ptr<u8>(rdi as *u8, TPM_RECORD_BYTES))
+    user_lease_release()
+    match kfs_pool_tpm_store(record)
+        Ok(_) => 0
+        Err(e) => e as i64

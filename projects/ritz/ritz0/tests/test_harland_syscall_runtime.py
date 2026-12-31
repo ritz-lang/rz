@@ -184,7 +184,9 @@ AREAS = {
                  "sys_block_header_read_handler",
                  # First-boot setup (0xB15-0xB17), gated on WRITE.
                  "sys_block_header_write_handler", "sys_block_setup_finish_handler",
-                 "sys_setup_answers_handler"],
+                 "sys_setup_answers_handler",
+                 # Unlock by TPM (0xB1A, 0xB1B), gated on WRITE.
+                 "sys_tpm_transact_handler", "sys_pool_tpm_store_handler"],
     "prof": ["sys_prof_start_handler", "sys_prof_stop_handler", "sys_prof_drain_handler"],
     # JobCreate, JobKill and JobList (245-247) and JobSetLimits (0x211): the
     # JOB capability's calls;
@@ -427,8 +429,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # ServiceHandover, ServiceConnect and ServiceNarrow (0x305-0x307, 0x408),
     # the service registry; 178 with VcpuIrq (0xC0D, a device interrupt that
     # goes into a vCPU); 179 with JobOpen (0x214, a handle on a live child
-    # job).
-    assert len(regs) == 179, regs
+    # job); 181 with TpmTransact and PoolTpmStore (0xB1A, 0xB1B, a sealed
+    # pool opened by the machine's TPM).
+    assert len(regs) == 181, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
