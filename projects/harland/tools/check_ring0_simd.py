@@ -29,8 +29,8 @@ import sys
 from dataclasses import dataclass, field
 from typing import Dict, Iterable, List, Mapping, Optional, Set, Tuple
 
-# What irq_common and isr_common call once the frame is pushed.
-ROOTS: Tuple[str, ...] = ("irq_handler", "exception_handler")
+# What irq_common, isr_common and PARANOID_BODY call once the frame is pushed.
+ROOTS: Tuple[str, ...] = ("irq_handler", "exception_handler", "cpu_event_handler")
 
 # Called only when the interrupted code was a process, so after
 # simd_save_current: each with the guard at its call site.

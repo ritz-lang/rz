@@ -127,7 +127,7 @@ def test_tss_fill_sets_every_used_slot():
 
 
 def test_double_fault_reports_a_guard_page_hit():
-    handler = _ritz_fn(_code(EXCEPTIONS), "exception_handler")
+    handler = _ritz_fn(_code(EXCEPTIONS), "exception_panic")
     assert "(vec == 14 or vec == 8) and syscall_stack_guard_hit(read_cr2())" in handler
 
 
