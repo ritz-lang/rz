@@ -1,0 +1,92 @@
+# callers: who reaches authd, by which of its two names, and what each may
+# send.
+#
+# authd serves two names (ritzlib.service): `authd` for logins, and
+# `authd.seat` for the seat. login and each greeter hold CONNECT on `authd`
+# alone; prism-session holds it on `authd.seat` and grants greeters only
+# its `authd` capability. The kernel tells authd which name each client
+# connected to (Client.service), and refuses a client without CONNECT on a
+# name before authd hears of it. authd serves each caller only its own
+# messages: a login client is refused every seat message.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+
+import lib.seat { MSG_AUTHD, MSG_SEAT }
+
+# The name login clients connect to.
+pub const AUTHD_SERVICE: StrView = "authd"
+# The name the seat connects to.
+pub const AUTHD_SEAT_SERVICE: StrView = "authd.seat"
+
+# Who a connection is from: the name it connected to.
+pub enum Caller
+    Login               # requests on MSG_AUTHD: logins, password checks, account changes
+    Seat                # the seat's messages on MSG_SEAT: Hello and Unlock
+
+impl Caller
+    # Whether a message of `msg_type` is this caller's to send.
+    pub fn admits(self: Caller, msg_type: u32) -> bool
+        match self
+            Login => msg_type == MSG_AUTHD
+            Seat => msg_type == MSG_SEAT
+
+# The ids the kernel gave the names authd serves: `authd`'s, and on a
+# display `authd.seat`'s.
+pub struct ServedNames
+    login: u32
+    seat: Option<u32>
+
+impl ServedNames
+    # The caller of a client that connected to the service `service`; None
+    # for a service authd does not serve as either name, which it closes
+    # before reading anything the client sent.
+    pub fn caller_of(self: @ServedNames, service: u32) -> Option<Caller>
+        if service == self.login
+            return Some(Caller.Login)
+        match self.seat
+            Some(seat) => if service == seat then Some(Caller.Seat) else None
+            None => None
+
+# A connection authd watches: authd's end, and who is on the other.
+pub struct Conn
+    channel: CapHandle
+    caller: Caller
+
+# What a new connection needs before authd can watch it.
+pub enum Room
+    Room                # it fits
+    Close(i64)          # close the connection at this index first
+    Full                # refuse the newcomer
+
+# Room for one more connection beside `held`, those authd watches in the
+# order they connected, when it can watch at most `max`.
+# When full, the oldest login client gives way: a client that holds its
+# connection open cannot keep the greeter or a new login out. The seat
+# never does.
+pub fn make_room(held: [Conn], max: i64) -> Room
+    if held.len < max
+        return Room.Room
+    for i in 0..held.len
+        if held[i].caller == Caller.Login
+            return Room.Close(i)
+    Room.Full
+
+# open #6013: a seat that restarted during a swap says First to the new
+# authd, so its sessions run on undisplayed. What a Hello on the seat's name
+# means, by this authd's own memory: one that takes over in a swap starts
+# with none until the seat's pid is kept in the run state. No swap reaches
+# authd while init starts it.
+pub enum Hello
+    First               # the first seat this authd has heard
+    Again               # the same seat, reconnected to this authd
+    Restarted           # another process: the seat restarted
+
+# The Hello of `pid`, after `previous` said the last one. A restarted seat
+# lost every session's display grants with its old process, and authd
+# never grants them again on a Hello: it ends those sessions.
+pub fn hello_from(previous: Option<u32>, pid: u32) -> Hello
+    match previous
+        Some(p) => if p == pid then Hello.Again else Hello.Restarted
+        None => Hello.First

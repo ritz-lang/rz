@@ -1,42 +1,60 @@
-# greeter/auth_port: the greeter's end of authd's login channel, as its
+# greeter/auth_port: the greeter's end of authd's login name, as its
 # `LoginPort`.
 #
-# prism-session grants the greeter a copy of the channel at spawn and sends
-# its handle on stdin after the display connection's (broker.io). A login is
-# authd's SeatLogin request (authd lib/client.ritz), which carries the
-# personal phrase an account's first login chooses; authd answers after the
-# Argon2id work, or after its fixed delay for a refusal, so the wait is
-# bounded by the channel's patience rather than a few polls.
+# prism-session grants the greeter CONNECT on `authd`, the login name (authd
+# lib/callers.ritz), at spawn and sends its handle on stdin after the
+# display connection's (broker.io); the greeter holds nothing for the
+# seat's name, so a seat request from it is refused. A login is authd's
+# SeatLogin request (authd lib/client.ritz), which carries the personal
+# phrase an account's first login chooses; authd answers after the Argon2id
+# work, or after its fixed delay for a refusal, so the wait is bounded by
+# the channel's patience rather than a few polls. A line that closed under
+# a login fails it, and the next login goes to whichever authd serves the
+# name then.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.service_conn { ConnError, RegistryDialer }
 import ritzlib.strview { StrView }
 
 import lib.client { AuthClient, CallError, auth_client }
-import lib.ipc_channel { IpcChannel }
+import lib.ipc_channel { DEFAULT_PATIENCE_MS, IpcChannel, NamedLine, named_line }
 import greeter.app { LoginPort, PortError }
 import greeter.core { LoginAnswer }
 
-# authd's login channel, as prism-session granted it to this process.
+# The greeter's channel to authd, by its login name.
+type Authd = IpcChannel<NamedLine<RegistryDialer>>
+
+# authd's login name, as prism-session granted it to this process.
 pub struct AuthPort
-    client: AuthClient<IpcChannel>
-    endpoint: CapHandle
+    client: Option<AuthClient<Authd>>   # None once closed: the line hung up
+    name: CapHandle                     # CONNECT on `authd`
 
 impl AuthPort
-    pub fn new(endpoint: CapHandle) -> AuthPort
-        AuthPort { client: auth_client<IpcChannel>(IpcChannel.new(endpoint)), endpoint: endpoint }
+    # A line to authd through `name`, the capability prism-session granted.
+    # A ConnError when nothing serves the name within the reconnect's
+    # patience.
+    pub fn connect(name: CapHandle) -> Result<AuthPort, ConnError>
+        let channel: Authd = IpcChannel.over(named_line()?, DEFAULT_PATIENCE_MS)
+        Ok(AuthPort { client: Some(auth_client<Authd>(channel)), name: name })
 
 impl LoginPort for AuthPort
     fn log_in(self: @&AuthPort, name: StrView, password: StrView,
               phrase: Option<StrView>) -> Result<LoginAnswer, PortError>
-        match self.client.seat_login(name, password, phrase)
-            Ok(_) => Ok(LoginAnswer.LoggedIn)
-            Err(e) => answer_of(e)
+        match @&self.client
+            Some(client) =>
+                match client.seat_login(name, password, phrase)
+                    Ok(_) => Ok(LoginAnswer.LoggedIn)
+                    Err(e) => answer_of(e)
+            None => Err(PortError.Closed)
 
+    # Hang up the line and give back the name: the greeter can reach authd
+    # no more.
     fn close(self: @&AuthPort) -> Result<(), PortError>
-        match self.endpoint.revoke()
+        self.client = None
+        match self.name.revoke()
             Ok(_) => Ok(())
             Err(_) => Err(PortError.Closed)
 

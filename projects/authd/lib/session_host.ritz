@@ -59,6 +59,7 @@ import lib.authd { Host, JobId, Started }
 import lib.keys { UserKeys }
 import lib.login_env { login_environment }
 import lib.scratch { scratch_path }
+import lib.callers { Hello, hello_from }
 import lib.seat { MSG_SEAT, NewSession, SeatMessage }
 import lib.session_grants { seed_session_caps }
 import lib.system_host { SystemHost, system_host }
@@ -136,21 +137,70 @@ pub struct SessionDevices
     audio: Option<CapHandle>
     wifi: Option<CapHandle>
 
+# The seat's connection: authd's end, and who said Hello on it.
+struct SeatLine
+    channel: CapHandle
+    hello: Option<u32>          # None until the seat has said Hello here
+
 # The process on a display that people log in through: prism-session.
-pub struct Seat
-    line: CapHandle             # authd's end of the seat line
+pub struct DisplaySeat
     job: CapHandle              # GRANT on the job the seat runs in
+    line: Option<SeatLine>      # the seat's connection, while it lasts
+    last: Option<u32>           # who said the last Hello, kept across a reconnect
 
-impl Seat
-    pub fn new(line: CapHandle, job: CapHandle) -> Seat
-        Seat { line: line, job: job }
+impl DisplaySeat
+    # The seat of a display, which runs in the job `job` names; it has not
+    # connected yet.
+    pub fn new(job: CapHandle) -> DisplaySeat
+        DisplaySeat { job: job, line: None, last: None }
 
-    # Tell the seat `message`.
-    pub fn tell(self: @Seat, message: SeatMessage) -> Result<(), Errno>
+    # It connected on `channel`, authd's end, and has said nothing there
+    # yet: the connection before it, for the caller to close.
+    fn connected(self: @&DisplaySeat, channel: CapHandle) -> Option<CapHandle>
+        let before: Option<CapHandle> = match self.line
+            Some(l) => Some(l.channel)
+            None => None
+        self.line = Some(SeatLine { channel: channel, hello: None })
+        before
+
+    # Its connection `channel` closed; a connection that replaced it stays.
+    fn gone(self: @&DisplaySeat, channel: @CapHandle)
+        let current: SeatLine = match self.line
+            Some(l) => l
+            None => return
+        if current.channel.packed() == channel.packed()
+            self.line = None
+
+    # `pid` said Hello on its connection: what that means beside the last
+    # Hello (callers' hello_from).
+    fn said_hello(self: @&DisplaySeat, pid: u32) -> Hello
+        let hello: Hello = hello_from(self.last, pid)
+        self.last = Some(pid)
+        match @&self.line
+            Some(l) => l.hello = Some(pid)
+            None => pass
+        hello
+
+    # Who said Hello on the present connection; None before it has.
+    fn heard(self: @DisplaySeat) -> Option<u32>
+        match self.line
+            Some(l) => l.hello
+            None => None
+
+    # Tell the seat `message`. Err(Pipe) while it is not connected. A
+    # SessionStarted carries the account's phrase, so the message is wiped
+    # once sent.
+    pub fn tell(self: @DisplaySeat, message: SeatMessage) -> Result<(), Errno>
+        let line: SeatLine = match self.line
+            Some(l) => l
+            None => return Err(Errno.Pipe)
         var msg: Message = Message.new(MSG_SEAT)
-        match message.put(@&msg)
-            Ok(_) => send(@self.line, @msg)
+        let sent: Result<(), Errno> = match message.put(@&msg)
+            Ok(_) => send(@line.channel, @msg)
             Err(_) => Err(Errno.Inval)
+        let held: [u8] = @msg.payload
+        held.secure_zero()
+        sent
 
 # A running session: its job, and what it is watched by. authd keeps
 # nothing of what it gave the session or its seat (Grants).
@@ -266,8 +316,7 @@ pub struct SessionHost
     channel: CapHandle          # the CHANNEL capability lines are made with
     resolver: CapHandle
     devices: SessionDevices     # what each session's copies are narrowed from
-    seat: Option<Seat>          # None: the text console
-    seat_pid: Option<u32>       # the seat's pid, once it has said Hello
+    seat: Option<DisplaySeat>          # None: the text console
     sessions: Vec<Running>
 
 impl SessionHost
@@ -275,7 +324,7 @@ impl SessionHost
     # `resolver` and `devices`, for `seat` (None for the text console). What an
     # account's bundle grants comes from the caller's own seeds.
     pub fn new(users: Job, whole: CapHandle, channel: CapHandle, resolver: CapHandle,
-               devices: SessionDevices, seat: Option<Seat>) -> SessionHost
+               devices: SessionDevices, seat: Option<DisplaySeat>) -> SessionHost
         SessionHost {
             clock: system_host(),
             users: users,
@@ -284,28 +333,57 @@ impl SessionHost
             resolver: resolver,
             devices: devices,
             seat: seat,
-            seat_pid: None,
             sessions: vec_new<Running>(),
         }
 
-    # authd's end of the seat line, to read the seat's Hello on; None on
-    # the console.
-    pub fn seat_line(self: @SessionHost) -> Option<CapHandle>
-        match self.seat
-            Some(s) => Some(s.line)
+    # Whether this host serves a display's seat; false on the console.
+    pub fn has_seat(self: @SessionHost) -> bool
+        self.seat.is_some()
+
+    # The seat connected on `line`, authd's end: the seat's connection
+    # before it, for the caller to close. None on the console.
+    pub fn seat_connected(self: @&SessionHost, line: CapHandle) -> Option<CapHandle>
+        match @&self.seat
+            Some(s) => s.connected(line)
             None => None
 
-    # Record that `pid`, which said Hello on the seat line, is the seat.
-    pub fn seat_said_hello(self: @&SessionHost, pid: u32)
-        if self.seat.is_some()
-            self.seat_pid = Some(pid)
+    # The seat's connection `line` closed. The last Hello's pid is kept, so
+    # that the next Hello is told from another process's.
+    pub fn seat_gone(self: @&SessionHost, line: @CapHandle)
+        match @&self.seat
+            Some(s) => s.gone(line)
+            None => pass
 
-    # Whether `pid` is the seat: the process that said Hello on the seat
-    # line. Always false on the console, and before the Hello.
-    pub fn is_seat(self: @SessionHost, pid: u32) -> bool
-        match self.seat_pid
-            Some(p) => p == pid
-            None => false
+    # `pid` said Hello on the seat's connection: what that means beside the
+    # last Hello (callers' hello_from). None on the console.
+    pub fn seat_said_hello(self: @&SessionHost, pid: u32) -> Option<Hello>
+        match @&self.seat
+            Some(s) => Some(s.said_hello(pid))
+            None => None
+
+    # Who said Hello on the seat's present connection: the pid a session's
+    # grants go to. None before it has, after a reconnect too, and on the
+    # console.
+    pub fn seat_heard(self: @SessionHost) -> Option<u32>
+        match self.seat
+            Some(s) => s.heard()
+            None => None
+
+    # The jobs of the sessions running, as a Running tells the seat.
+    pub fn running_jobs(self: @SessionHost) -> Vec<u64>
+        var ids: Vec<u64> = vec_new<u64>()
+        for running in self.sessions
+            ids.push(running.id.value)
+        ids
+
+    # End every session's job, with all it runs: a restarted seat lost
+    # their display grants, which a Hello never makes again. Each is then
+    # reaped as any ended session is (reap_ended).
+    pub fn end_every_session(self: @&SessionHost)
+        for running in self.sessions
+            match running.job.end()
+                Ok(_) => pass
+                Err(e) => eprint("authd: ending job {running.id.value}: {e.message()}\n")
 
     # Tell the seat `message`; nothing to tell on the console.
     pub fn tell_seat(self: @SessionHost, message: SeatMessage) -> Result<(), Errno>
@@ -425,9 +503,9 @@ impl SessionHost
     # A new line between a session and the seat; None on the console. Err
     # when the seat has not said Hello, so there is no one to give it to.
     fn new_session_line(self: @SessionHost) -> Result<Option<ChannelPair>, Errno>
-        if self.seat.is_none()
+        if not self.has_seat()
             return Ok(None)
-        if self.seat_pid.is_none()
+        if self.seat_heard().is_none()
             return Err(Errno.Again)
         Ok(Some(channel_create()?))
 
@@ -438,10 +516,10 @@ impl SessionHost
     # own handle, which it keeps to end the job.
     fn announce(self: @SessionHost, job: @Job, session: u32, line: @CapHandle,
                 account: @Account, lent: @&Vec<CapHandle>) -> Result<(), Errno>
-        let seat: @Seat = match self.seat
+        let seat: @DisplaySeat = match self.seat
             Some(s) => @s
             None => return Ok(())
-        let pid: u32 = match self.seat_pid
+        let pid: u32 = match seat.heard()
             Some(p) => p
             None => return Err(Errno.Again)
         let lend: Job = job.narrow(SEAT_JOB_RIGHTS)?

@@ -210,8 +210,8 @@ session process.
 
 ### Login
 
-1. The greeter holds only a display connection and a channel to authd. It
-   sends a username and password.
+1. The greeter holds only a display connection and CONNECT on `authd`,
+   authd's login name. It sends a username and password.
 2. authd checks the Argon2id hash. It answers `Rejected` after a fixed
    delay, and rate-limits failures per user.
 3. On success, authd creates the job, spawns the session process into it
@@ -221,9 +221,11 @@ session process.
 On the text console, init runs a `login` program in place of rzsh, and it
 uses the same flow.
 
-On a display, the seat is prism-session (`authd/lib/seat.ritz`). init
-gives authd and prism-session the two ends of a seat line, and authd GRANT
-on prism-session's job. With each session it starts, authd grants
+On a display, the seat is prism-session (`authd/lib/seat.ritz`). authd
+serves the seat's name, `authd.seat`, beside `authd`; init gives
+prism-session CONNECT on each (it grants the greeter the first), and authd
+GRANT on prism-session's job. prism-session's connection to `authd.seat` is
+the seat line, made again when authd restarts. With each session it starts, authd grants
 prism-session GRANT on the session's job and one end of a grant line whose
 other end the session holds; the session asks there for each of its
 processes' display connections, and prism-session makes one only for a pid

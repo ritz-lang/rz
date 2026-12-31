@@ -1,0 +1,85 @@
+# test/test_named_line.ritz - NamedLine reaches authd by its login name,
+# and says why when it can't: a caller with no right to the name is refused
+# at once, a line whose reconnect fails reports the kernel's error, and
+# request ids come from the connection.
+
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.result { Result }
+import ritzlib.service_conn { ConnError, Dialer }
+import ritzlib.strview { StrView }
+
+import lib.callers { AUTHD_SERVICE }
+import lib.ipc_channel { AuthLine, NamedLine, named_line_over }
+
+# A registry where only `authd` is served: it gives channels for the first
+# `answers` dials of it and refuses the rest with Perm, and refuses any other
+# name with Inval. Its clock moves only by the pauses asked of it.
+struct FakeDialer
+    answers: i64
+    dialed: i64
+    now: i64
+
+fn fake(answers: i64) -> FakeDialer
+    FakeDialer { answers: answers, dialed: 0, now: 0 }
+
+impl Dialer for FakeDialer
+    fn dial(self: @&FakeDialer, name: StrView) -> Result<CapHandle, Errno>
+        if not name.eq(AUTHD_SERVICE)
+            return Err(Errno.Inval)
+        self.dialed += 1
+        if self.dialed > self.answers
+            return Err(Errno.Perm)
+        Ok(CapHandle.from_packed(100 + self.dialed as u64))
+
+    fn now_ms(self: @&FakeDialer) -> i64
+        self.now
+
+    fn pause_ms(self: @&FakeDialer, ms: i64)
+        self.now += ms
+
+    fn hang_up(self: @&FakeDialer, channel: @CapHandle)
+        pass
+
+    fn first_id(self: @&FakeDialer) -> Result<u64, Errno>
+        Ok(41)
+
+[[test]]
+fn test_named_line_dials_authds_login_name() -> i32
+    match named_line_over(fake(1))
+        Ok(_) => pass
+        Err(_) => assert false, "only `authd` answers"
+    0
+
+[[test]]
+fn test_named_line_without_the_right_is_refused_at_once() -> i32
+    match named_line_over(fake(0))
+        Ok(_) => assert false, "no right to the name, no line"
+        Err(e) =>
+            match e
+                Refused(errno) => assert errno.code() == Errno.Perm.code(), "Perm, with no retries"
+                _ => assert false, "refused, not unavailable"
+    0
+
+[[test]]
+fn test_named_line_reconnect_reports_the_kernels_refusal() -> i32
+    var line: NamedLine<FakeDialer> = match named_line_over(fake(1))
+        Ok(l) => l
+        Err(_) =>
+            assert false, "the first dial answered"
+            return 1
+    match line.reconnect()
+        Ok(_) => assert false, "the second dial is refused"
+        Err(e) => assert e.code() == Errno.Perm.code(), "the kernel's error"
+    0
+
+[[test]]
+fn test_named_line_takes_request_ids_from_its_connection() -> i32
+    var line: NamedLine<FakeDialer> = match named_line_over(fake(1))
+        Ok(l) => l
+        Err(_) =>
+            assert false, "the first dial answered"
+            return 1
+    assert line.request_id() == 41, "the connection's first id"
+    assert line.request_id() == 42, "then the next"
+    0

@@ -1,0 +1,176 @@
+# test/test_ipc_channel.ritz - a client's channel to authd over a line it
+# scripts: each request numbered, a reply to another number dropped, so a
+# late answer to a request the client gave up on is never taken for the
+# next one's, and a line that closed connected again before the next send.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { MSG_MAX_PAYLOAD, Message, Received }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+
+import lib.client { AuthChannel }
+import lib.ipc_channel { AuthLine, IpcChannel }
+import lib.seat { MSG_AUTHD }
+
+const PATIENCE_MS: i64 = 1000
+
+# What the line does at a receive: hand over a reply, or fail.
+enum Step
+    Reply(u32, u8)              # a reply numbered so, its one payload byte
+    Fail(Errno)
+
+# A line whose receives follow a script, and which records what was sent.
+struct ScriptedLine
+    steps: Vec<Step>
+    sent: Vec<u32>              # each request's sequence number
+    send_fails: Vec<Errno>      # the next sends fail so, in turn
+    reconnects: i64
+
+impl ScriptedLine
+    fn new() -> ScriptedLine
+        ScriptedLine {
+            steps: vec_new<Step>(), sent: vec_new<u32>(), send_fails: vec_new<Errno>(),
+            reconnects: 0,
+        }
+
+impl AuthLine for ScriptedLine
+    fn send(self: @&ScriptedLine, msg: @Message) -> Result<(), Errno>
+        if self.send_fails.len() > 0
+            let e: Errno = self.send_fails[0]
+            self.send_fails.remove_at(0)
+            return Err(e)
+        self.sent.push(msg.seq())
+        Ok(())
+
+    fn receive(self: @&ScriptedLine, msg: @&Message, patience_ms: i64) -> Result<Received, Errno>
+        if self.steps.len() == 0
+            return Err(Errno.TimedOut)
+        let step: Step = self.steps[0]
+        self.steps.remove_at(0)
+        match step
+            Reply(seq, byte) =>
+                msg.set_msg_type(MSG_AUTHD)
+                msg.set_seq(seq)
+                msg.payload[0] = byte
+                msg.set_payload_len(1)
+                Ok(Received { sender: 1, len: 1 })
+            Fail(e) => Err(e)
+
+    fn reconnect(self: @&ScriptedLine) -> Result<(), Errno>
+        self.reconnects += 1
+        Ok(())
+
+    fn request_id(self: @&ScriptedLine) -> u64
+        7
+
+fn channel_over(line: ScriptedLine) -> IpcChannel<ScriptedLine>
+    IpcChannel.over(line, PATIENCE_MS)
+
+# The one byte `reply` holds; fails the test otherwise.
+[[test_helper]]
+fn byte_of(reply: Result<Vec<u8>, Errno>) -> u8
+    match reply
+        Ok(bytes) =>
+            assert bytes.len() == 1, "one byte"
+            bytes[0]
+        Err(_) =>
+            assert false, "a reply"
+            0
+
+fn is_timed_out(reply: Result<Vec<u8>, Errno>) -> bool
+    match reply
+        Ok(_) => false
+        Err(e) =>
+            match e
+                TimedOut => true
+                _ => false
+
+fn is_pipe(reply: Result<Vec<u8>, Errno>) -> bool
+    match reply
+        Ok(_) => false
+        Err(e) =>
+            match e
+                Pipe => true
+                _ => false
+
+[[test]]
+fn test_ipc_channel_numbers_each_request_afresh() -> i32
+    var line = ScriptedLine.new()
+    line.steps.push(Step.Reply(1, 10))
+    line.steps.push(Step.Reply(2, 20))
+    var channel = channel_over(line)
+    let request: []u8 = [5]
+    assert byte_of(channel.call(@request)) == 10, "the first reply"
+    assert byte_of(channel.call(@request)) == 20, "the second"
+    assert channel.line().sent.len() == 2, "two sends"
+    assert channel.line().sent[0] != channel.line().sent[1], "each its own number"
+    assert channel.line().sent[0] != 0 and channel.line().sent[1] != 0, "never 0"
+    0
+
+[[test]]
+fn test_ipc_channel_drops_a_late_reply_to_a_request_it_gave_up_on() -> i32
+    var line = ScriptedLine.new()
+    line.steps.push(Step.Fail(Errno.TimedOut))
+    line.steps.push(Step.Reply(1, 66))
+    line.steps.push(Step.Reply(2, 20))
+    var channel = channel_over(line)
+    let request: []u8 = [5]
+    assert is_timed_out(channel.call(@request)), "the first gets no answer in time"
+    assert byte_of(channel.call(@request)) == 20, "the second's own reply, not the first's late one"
+    0
+
+[[test]]
+fn test_ipc_channel_times_out_on_nothing_but_stale_replies() -> i32
+    var line = ScriptedLine.new()
+    line.steps.push(Step.Reply(9, 66))
+    var channel = channel_over(line)
+    let request: []u8 = [5]
+    assert is_timed_out(channel.call(@request)), "a reply to another number is no answer"
+    0
+
+[[test]]
+fn test_ipc_channel_reports_a_line_that_closed_and_connects_again_before_the_next() -> i32
+    var line = ScriptedLine.new()
+    line.steps.push(Step.Fail(Errno.Pipe))
+    line.steps.push(Step.Reply(2, 20))
+    var channel = channel_over(line)
+    let request: []u8 = [5]
+    assert is_pipe(channel.call(@request)), "the request in flight is not sent again"
+    assert channel.line().reconnects == 0, "nothing connects until there is a request"
+    assert byte_of(channel.call(@request)) == 20, "the next goes on a new connection"
+    assert channel.line().reconnects == 1, "one reconnect"
+    0
+
+[[test]]
+fn test_ipc_channel_connects_again_when_a_send_finds_the_line_closed() -> i32
+    var line = ScriptedLine.new()
+    line.send_fails.push(Errno.Pipe)
+    line.steps.push(Step.Reply(1, 30))
+    var channel = channel_over(line)
+    let request: []u8 = [5]
+    assert byte_of(channel.call(@request)) == 30, "nothing went out, so it is sent on the new one"
+    assert channel.line().reconnects == 1, "one reconnect"
+    assert channel.line().sent.len() == 1, "sent once"
+    0
+
+[[test]]
+fn test_ipc_channel_refuses_a_request_past_one_message() -> i32
+    var channel = channel_over(ScriptedLine.new())
+    var big: Vec<u8> = vec_new<u8>()
+    for _ in 0..(MSG_MAX_PAYLOAD + 1)
+        big.push(0)
+    match channel.call(span_from_vec(@big))
+        Err(e) =>
+            match e
+                TooBig => pass
+                _ => assert false, "TooBig"
+        Ok(_) => assert false, "too big"
+    assert channel.line().sent.len() == 0, "nothing sent"
+    0
+
+[[test]]
+fn test_ipc_channel_takes_request_ids_from_its_line() -> i32
+    var channel = channel_over(ScriptedLine.new())
+    assert channel.request_id() == 7, "the line's"
+    0

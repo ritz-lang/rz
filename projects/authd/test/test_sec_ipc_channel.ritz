@@ -1,0 +1,104 @@
+# test/test_sec_ipc_channel.ritz - a client's channel to authd against
+# replies it did not ask for: one of another type or an impossible length
+# under its own number is refused, and a reply to another number, which can
+# carry a recovery code, is wiped before the next receive reuses the buffer.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { MSG_MAX_PAYLOAD, Message, Received }
+import ritzlib.result { Result }
+
+import lib.client { AuthChannel }
+import lib.ipc_channel { AuthLine, IpcChannel }
+import lib.seat { MSG_AUTHD, MSG_SEAT }
+
+const PATIENCE_MS: i64 = 1000
+const SECRET_BYTE: u8 = 0x5A
+
+# What the line hands over at a receive.
+struct Reply
+    msg_type: u32
+    seq: u32
+    len: i64            # the length the kernel reports
+    byte: u8            # every payload byte the reply sets
+
+# A line that hands over `replies` in turn, and records the first payload
+# byte the buffer held as each receive began.
+struct HostileLine
+    replies: Vec<Reply>
+    seen: Vec<u8>
+
+impl HostileLine
+    fn new() -> HostileLine
+        HostileLine { replies: vec_new<Reply>(), seen: vec_new<u8>() }
+
+impl AuthLine for HostileLine
+    fn send(self: @&HostileLine, msg: @Message) -> Result<(), Errno>
+        Ok(())
+
+    fn receive(self: @&HostileLine, msg: @&Message, patience_ms: i64) -> Result<Received, Errno>
+        self.seen.push(msg.payload[0])
+        if self.replies.len() == 0
+            return Err(Errno.TimedOut)
+        let r: Reply = self.replies[0]
+        self.replies.remove_at(0)
+        msg.set_msg_type(r.msg_type)
+        msg.set_seq(r.seq)
+        for i in 0..MSG_MAX_PAYLOAD
+            msg.payload[i] = r.byte
+        msg.set_payload_len(MSG_MAX_PAYLOAD)
+        Ok(Received { sender: 1, len: r.len })
+
+    fn reconnect(self: @&HostileLine) -> Result<(), Errno>
+        Ok(())
+
+    fn request_id(self: @&HostileLine) -> u64
+        7
+
+fn is_inval(reply: Result<Vec<u8>, Errno>) -> bool
+    match reply
+        Ok(_) => false
+        Err(e) =>
+            match e
+                Inval => true
+                _ => false
+
+# A seat frame under the request's number is not authd's reply to it.
+[[test]]
+fn test_ipc_channel_refuses_a_reply_of_another_type() -> i32
+    var line = HostileLine.new()
+    line.replies.push(Reply { msg_type: MSG_SEAT, seq: 1, len: 1, byte: 1 })
+    var channel = IpcChannel.over(line, PATIENCE_MS)
+    let request: []u8 = [5]
+    assert is_inval(channel.call(@request)), "a reply of another type is refused"
+    0
+
+# A reply whose reported length is past one message, or negative, is no
+# reply: nothing past the payload is copied out.
+[[test]]
+fn test_ipc_channel_refuses_a_reply_length_past_the_payload() -> i32
+    var line = HostileLine.new()
+    line.replies.push(Reply { msg_type: MSG_AUTHD, seq: 1, len: MSG_MAX_PAYLOAD + 1, byte: 1 })
+    line.replies.push(Reply { msg_type: MSG_AUTHD, seq: 2, len: -1, byte: 1 })
+    var channel = IpcChannel.over(line, PATIENCE_MS)
+    let request: []u8 = [5]
+    assert is_inval(channel.call(@request)), "a length past one message"
+    assert is_inval(channel.call(@request)), "a negative length"
+    0
+
+# A late reply to a request given up on can carry a recovery code: the
+# buffer it landed in is wiped before the next receive fills it.
+[[test]]
+fn test_ipc_channel_wipes_a_stale_reply_before_the_next_receive() -> i32
+    var line = HostileLine.new()
+    let stale = Reply { msg_type: MSG_AUTHD, seq: 9, len: MSG_MAX_PAYLOAD, byte: SECRET_BYTE }
+    line.replies.push(stale)
+    line.replies.push(Reply { msg_type: MSG_AUTHD, seq: 1, len: 1, byte: 1 })
+    var channel = IpcChannel.over(line, PATIENCE_MS)
+    let request: []u8 = [5]
+    match channel.call(@request)
+        Ok(bytes) => assert bytes.len() == 1, "its own reply, after the stale one"
+        Err(_) => assert false, "the request's own reply comes second"
+    assert channel.line().seen.len() == 2, "two receives"
+    assert channel.line().seen[1] == 0, "the stale reply was wiped before the second receive"
+    0

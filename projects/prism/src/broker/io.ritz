@@ -11,8 +11,9 @@
 # child starts with, the way init hands prismd its endpoint
 # (prismd/handles).
 #
-# A child whose bundle holds an auth channel (the greeter) gets a copy of
-# authd's login channel next, on the same pipe. A child whose bundle holds
+# A child whose bundle holds an auth channel (the greeter) gets CONNECT on
+# `authd`, the login name (authd lib/callers.ritz), next on the same pipe,
+# and never the seat's name. A child whose bundle holds
 # `control` gets the end of a session-control line there instead
 # (`protocol.control`); this process keeps the other end and reads its
 # requests (`control_message`). The pipe closes after the grant, so a child
@@ -46,7 +47,8 @@
 # and reaped, never tracked.
 
 import ritzlib.cap {
-    CapHandle, ChannelPair, channel_create, CAP_RIGHT_RECV, CAP_RIGHT_SEND, CAP_RIGHT_WRITE,
+    CapHandle, ChannelPair, channel_create, CAP_RIGHT_CONNECT, CAP_RIGHT_RECV, CAP_RIGHT_SEND,
+    CAP_RIGHT_WRITE,
 }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
@@ -71,6 +73,8 @@ import protocol.control { ControlError, GpuReply, put_gpu_answer, put_open, read
 import protocol.grant { ElevateLineRequest, GrantMessage, GrantRequest }
 
 const ENDPOINT_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
+# The greeter's copy of the login name connects to authd, and nothing more.
+const LOGIN_RIGHTS: u32 = CAP_RIGHT_CONNECT
 # A child's copy of the GPU submits commands and maps its blobs: it can
 # neither hand it on nor pass it to its own children.
 const CHILD_GPU_RIGHTS: u32 = CAP_RIGHT_WRITE
@@ -148,7 +152,7 @@ pub struct ProcessIo
     display: Option<DisplayRoute>
     next_connection: u32
     connections: Vec<Held>
-    login: Option<CapHandle>    # authd's login channel, copied to the greeter
+    login: Option<CapHandle>    # the login name, `authd`, copied to the greeter
     next_control: i64           # the control line the next look starts at
     control: Vec<ControlLine>
     gpu: Option<CapHandle>      # the login's GPU, which children ask for
@@ -206,10 +210,10 @@ impl ProcessIo
                 return send(@line.endpoint, @msg)
         Err(Errno.Srch)
 
-    # Hand a copy of `endpoint`, authd's login channel, to each child whose
-    # bundle holds an auth channel.
-    pub fn set_login(self: @&ProcessIo, endpoint: CapHandle)
-        self.login = Some(endpoint)
+    # Hand a copy of `name`, the capability for authd's login name, to each
+    # child whose bundle holds an auth channel.
+    pub fn set_login(self: @&ProcessIo, name: CapHandle)
+        self.login = Some(name)
 
     # Set `count` connection ids aside for another ProcessIo on the same
     # broker channel: the last id before them, for `number_from`.
@@ -329,7 +333,7 @@ impl ProcessIo
         None
 
     # Everything `access` grants the child `grant.pid` on its feed, as
-    # connection `grant.id`: the display connection, then the login channel
+    # connection `grant.id`: the display connection, then the login name
     # and the control line for whichever it holds, then `app`'s elevation
     # endpoint. A failed line grant withdraws everything granted with the
     # connection.
@@ -399,13 +403,13 @@ impl ProcessIo
             self.grant_control(grant)?
         Ok(())
 
-    # Give the child a copy of authd's login channel. Err(NoSys) when this
+    # Give the child CONNECT on authd's login name. Err(NoSys) when this
     # process holds none.
     fn grant_login(self: @&ProcessIo, grant: @Grant) -> Result<(), Errno>
         let login: CapHandle = match self.login
             Some(l) => l
             None => return Err(Errno.NoSys)
-        hand_end(@login, grant)
+        hand_end(@login, grant, LOGIN_RIGHTS)
 
     # Give the child a session-control line and keep both ends, tied to the
     # child's display connection.
@@ -417,7 +421,7 @@ impl ProcessIo
             theirs: pair.endpoint_b,
             connection: grant.id as i64,
         }
-        match hand_end(@pair.endpoint_b, grant)
+        match hand_end(@pair.endpoint_b, grant, ENDPOINT_RIGHTS)
             Ok(_) => pass
             Err(e) =>
                 drop_line(@line)
@@ -601,7 +605,7 @@ pub fn accept_control(
 fn send_prompt_ends(grant: @Grant, client_end: CapHandle) -> Result<ChannelPair, Errno>
     send_handle(@grant.feed, client_end)?
     let pair: ChannelPair = channel_create()?
-    match hand_end(@pair.endpoint_b, grant)
+    match hand_end(@pair.endpoint_b, grant, ENDPOINT_RIGHTS)
         Ok(_) => Ok(pair)
         Err(e) =>
             let _ = pair.endpoint_a.revoke()
@@ -629,9 +633,9 @@ fn drop_line(line: @ControlLine)
     let _ = line.endpoint.revoke()
     let _ = line.theirs.revoke()
 
-# Grant `end` to the child and send it the handle it landed at.
-fn hand_end(end: @CapHandle, grant: @Grant) -> Result<(), Errno>
-    let landed: CapHandle = end.grant(grant.pid as u32, ENDPOINT_RIGHTS)?
+# Grant `end` to the child with `rights` and send it the handle it landed at.
+fn hand_end(end: @CapHandle, grant: @Grant, rights: u32) -> Result<(), Errno>
+    let landed: CapHandle = end.grant(grant.pid as u32, rights)?
     send_handle(@grant.feed, landed)
 
 # Send `handle` down `feed` as the packed u64 prismd/handles reads.

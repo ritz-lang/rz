@@ -10,7 +10,8 @@
 
 import ritzlib.cap { CapHandle, ChannelPair, channel_create, CAP_RIGHT_GRANT, CAP_RIGHT_READ }
 import ritzlib.cap { CAP_RIGHT_EXECUTE, CAP_RIGHT_DERIVE }
-import ritzlib.cap { CAP_RIGHT_RECV, CAP_RIGHT_SEND, CAP_RIGHT_WRITE }
+import ritzlib.cap { CAP_RIGHT_CONNECT, CAP_RIGHT_RECV, CAP_RIGHT_SEND, CAP_RIGHT_SERVE }
+import ritzlib.cap { CAP_RIGHT_WRITE }
 import ritzlib.command { Child, Command }
 import ritzlib.errno { Errno }
 import ritzlib.job { Job, JOB_RIGHT_GRANT }
@@ -19,9 +20,11 @@ import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import init_caps { INIT_POWER_HANDLE, INIT_DISPLAY_HANDLE, INIT_INPUT_HANDLE, INIT_ROOT_JOB_HANDLE }
+import init_lent { LentCap }
 import init_modes { AUTHD_PATH, BootSteps, Fed, authd_command, exit_code, exit_within }
 import init_modes { grant, grant_and_send, hand_over, run_session, start_fed, start_fed_args }
 import init_modes { spawn_authd_with_devices, start_resolvd, stay_alive, wait_ready }
+import lib.callers { AUTHD_SEAT_SERVICE, AUTHD_SERVICE }
 
 # The services the boot's progress counts before the session: resolvd,
 # prismd, authd and prism-session.
@@ -37,44 +40,41 @@ const ELEVATION_SOURCE_RIGHTS: u32 = CAP_RIGHT_EXECUTE | CAP_RIGHT_GRANT | CAP_R
 const SUPERVISE_POLL_MS: i64 = 100
 
 
-# The channels of the split session, init's copies of both ends of each:
-# prismd and prism-session's broker channel, authd's login channel, which
-# prism-session hands each greeter a copy of, and the seat line between
-# authd and prism-session. init holds them until the session is over and
-# then closes its own, leaving the copies it handed on to their holders.
+# What init lends the split session, held until it is over: prismd and
+# prism-session's broker channel, both ends, and CONNECT on authd's two
+# names (authd lib/callers.ritz) for prism-session: `authd`, which it may
+# grant each greeter, and `authd.seat`, the seat's, which it keeps. Dropping
+# it closes init's copies, leaving those it handed on to their holders.
 struct SplitChannels
     broker: ChannelPair
-    login: ChannelPair
-    seat: ChannelPair
+    login: LentCap
+    seat: LentCap
 
 impl SplitChannels
     fn release(self: @SplitChannels)
         let _ = self.broker.close()
-        let _ = self.login.close()
-        let _ = self.seat.close()
 
 # The split session's channels; None, with nothing left made, when one
 # cannot be.
 fn split_channels() -> Option<SplitChannels>
+    # GRANT on init's copies, to hand prism-session its own.
+    let login: LentCap = lent_name(AUTHD_SERVICE, CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT)?
+    let seat: LentCap = lent_name(AUTHD_SEAT_SERVICE, CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT)?
     let broker: ChannelPair = match channel_create()
         Ok(p) => p
         Err(e) =>
             print("[init_prism] no broker channel for the split session (errno {e.code()})\n")
             return None
-    let login: ChannelPair = match channel_create()
-        Ok(p) => p
-        Err(e) =>
-            print("[init_prism] no login channel for the split session (errno {e.code()})\n")
-            let _ = broker.close()
-            return None
-    let seat: ChannelPair = match channel_create()
-        Ok(p) => p
-        Err(e) =>
-            print("[init_prism] no seat line for the split session (errno {e.code()})\n")
-            let _ = broker.close()
-            let _ = login.close()
-            return None
     Some(SplitChannels { broker: broker, login: login, seat: seat })
+
+# `rights` on the service `name` alone, for the split session; None when
+# init cannot make it.
+fn lent_name(name: StrView, rights: u32) -> Option<LentCap>
+    match LentCap.service(name, rights)
+        Ok(c) => Some(c)
+        Err(e) =>
+            print("[init_prism] no capability for {name} (errno {e.code()})\n")
+            None
 
 # Run the v2 split session until it fails or ends: prismd owns the frame
 # and input and outlives every client; authd turns a login into a session
@@ -120,7 +120,7 @@ fn run_split_on(root: @Job, users: @Job, channels: @SplitChannels, steps: @&Boot
         return
     steps.service_started()
 
-    var authd: Child = match spawn_seat_authd(root, users, channels)
+    var authd: Child = match spawn_seat_authd(root, users)
         Ok(c) => c
         Err(e) =>
             print("[init_prism] /bin/authd did not start (errno {e.code()})\n")
@@ -137,9 +137,9 @@ fn run_split_on(root: @Job, users: @Job, channels: @SplitChannels, steps: @&Boot
             return
     let broker_handed: bool = grant_and_send(channels.broker.endpoint_b, @broker, rights,
             "prism-session's broker channel") and
-        grant_and_send(channels.login.endpoint_b, @broker, rights | CAP_RIGHT_GRANT,
-            "authd's login channel") and
-        grant_and_send(channels.seat.endpoint_b, @broker, rights, "the seat line") and
+        grant_and_send(channels.login.handle(), @broker, CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT,
+            "authd's login name") and
+        grant_and_send(channels.seat.handle(), @broker, CAP_RIGHT_CONNECT, "the seat's name") and
         grant_and_send(CapHandle.from_packed(INIT_POWER_HANDLE), @broker, ELEVATION_SOURCE_RIGHTS,
             "the power capability")
     let _ = broker.feed.close()
@@ -161,15 +161,19 @@ fn run_split_on(root: @Job, users: @Job, channels: @SplitChannels, steps: @&Boot
             steps.session_ready()
     supervise(@&server.child, @&broker.child, @&authd)
 
-# Start authd for the display's seat: then its end of the seat line, and
-# GRANT alone on init's job, the seat's, so it can grant into prism-session.
-fn spawn_seat_authd(root: @Job, users: @Job, channels: @SplitChannels) -> Result<Child, Errno>
+# Start authd for the display's seat, serving both its names: then GRANT
+# alone on init's job, the seat's, so it can grant into prism-session, and
+# SERVE on `authd.seat`. init's copies of SERVE close once authd holds its
+# own.
+fn spawn_seat_authd(root: @Job, users: @Job) -> Result<Child, Errno>
     let args: [2]StrView = [AUTHD_PATH, "--prism"]
-    var cmd: Command = authd_command(@args, users, @channels.login.endpoint_a)?
-    cmd.seed_cap(@channels.seat.endpoint_a)?
+    let serve_login: LentCap = LentCap.service(AUTHD_SERVICE, CAP_RIGHT_SERVE)?
+    let serve_seat: LentCap = LentCap.service(AUTHD_SEAT_SERVICE, CAP_RIGHT_SERVE)?
+    var cmd: Command = authd_command(@args, users, @serve_login)?
     let seat_job: Job = root.narrow(JOB_RIGHT_GRANT)?
     let seat_handle: CapHandle = seat_job.handle()
     cmd.seed_cap(@seat_handle)?
+    serve_seat.seed_into(@&cmd)?
     let child: Child = spawn_authd_with_devices(@&cmd)?
     print("[init_prism] authd started (pid {child.pid()})\n")
     Ok(child)

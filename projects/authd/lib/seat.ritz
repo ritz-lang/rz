@@ -21,8 +21,8 @@
 # in the home and the phrase: each a length byte and that many bytes. decode
 # checks each frame's exact length before it reads a field.
 
-import ritzlib.endian { endian_read_u32_le, endian_read_u64_le }
-import ritzlib.endian { endian_write_u32_le, endian_write_u64_le }
+import ritzlib.endian { endian_read_u16_le, endian_read_u32_le, endian_read_u64_le }
+import ritzlib.endian { endian_write_u16_le, endian_write_u32_le, endian_write_u64_le }
 import ritzlib.ipc { Message, MSG_MAX_PAYLOAD }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -38,8 +38,9 @@ pub const MSG_SEAT: u32 = 0x4153
 # Where authd finds what init seeds it with (Command.seed_cap order): the
 # `users` job it creates sessions under, a NAMESPACE over the whole tree,
 # the CHANNEL capability it makes lines with, a RESOLVER for sessions, and
-# its login channel. On a display, the seat line and GRANT on the seat's job
-# follow. What authd seeds sessions from comes after these, found by type:
+# SERVE on `authd`, its login name (lib/callers.ritz). On a display, GRANT
+# on the seat's job follows, then SERVE on `authd.seat`; the kernel finds
+# each SERVE by its name. What authd seeds sessions from comes after these, found by type:
 # the source of each capability an account can be granted
 # (lib/session_grants.ritz), and the GPU, AUDIO and
 # WIFI.
@@ -47,9 +48,8 @@ pub const AUTHD_SEED_USERS: u32 = 0
 pub const AUTHD_SEED_NAMESPACE: u32 = 1
 pub const AUTHD_SEED_CHANNEL: u32 = 2
 pub const AUTHD_SEED_RESOLVER: u32 = 3
-pub const AUTHD_SEED_LOGIN: u32 = 4
-pub const AUTHD_SEED_SEAT_LINE: u32 = 5
-pub const AUTHD_SEED_SEAT_JOB: u32 = 6
+pub const AUTHD_SEED_SERVICE: u32 = 4
+pub const AUTHD_SEED_SEAT_JOB: u32 = 5
 
 # Where a session finds what authd seeds it with: its own job, the CHANNEL
 # capability, a RESOLVER, and on a display its line to the seat. The
@@ -72,6 +72,13 @@ const AFTER_JOB: i64 = 9
 const STARTED_HOME_LEN: i64 = 33
 # The longest home a SessionStarted carries: what its length byte holds.
 const MAX_HOME: i64 = 255
+# Where a Running's job ids start, after its op byte and u16 count.
+const RUNNING_IDS_AT: i64 = 3
+const JOB_ID_BYTES: i64 = 8
+# The most jobs a Running carries: what fits one message.
+pub const MAX_RUNNING: i64 = (MSG_MAX_PAYLOAD - RUNNING_IDS_AT) / JOB_ID_BYTES
+# The room running_jobs needs for MAX_RUNNING ids.
+pub const MAX_RUNNING_BYTES: i64 = MAX_RUNNING * JOB_ID_BYTES
 
 # A seat message's op byte.
 enum SeatOp: u8
@@ -80,10 +87,11 @@ enum SeatOp: u8
     Ended = 3
     Unlock = 4
     UnlockAnswer = 5
+    Running = 6
 
 impl SeatOp
     # The length of the frame up to its variable part: the op byte and its
-    # fixed fields. Only Unlock and Started have a variable part.
+    # fixed fields. Unlock, Started and Running have a variable part.
     fn fixed_len(self: SeatOp) -> i64
         match self
             Hello => 1
@@ -93,6 +101,7 @@ impl SeatOp
             Ended => AFTER_JOB              # job u64
             Unlock => AFTER_JOB + 1         # job u64, password length u8
             UnlockAnswer => AFTER_JOB + 1   # job u64, verdict u8
+            Running => RUNNING_IDS_AT       # the count, a u16
 
 # A session authd started, as the seat is told of it. The handles are
 # where authd's grants landed in the seat's table.
@@ -120,6 +129,45 @@ pub struct UnlockReply
     job: u64
     verdict: UnlockVerdict
 
+# The jobs of the sessions authd runs, as little-endian u64s viewing a
+# frame or the buffer running_jobs wrote them into.
+pub struct RunningJobs
+    bytes: [u8]
+
+impl RunningJobs
+    # How many jobs.
+    pub fn len(self: @RunningJobs) -> i64
+        self.bytes.len / JOB_ID_BYTES
+
+    # The `i`th job; None past the last.
+    pub fn job(self: @RunningJobs, i: i64) -> Option<u64>
+        if i < 0 or i >= self.len()
+            return None
+        Some(self.at(i))
+
+    # Whether `job` is among them.
+    pub fn has(self: @RunningJobs, job: u64) -> bool
+        for i in 0..self.len()
+            if self.at(i) == job
+                return true
+        false
+
+    # The `i`th job, `i` below len().
+    fn at(self: @RunningJobs, i: i64) -> u64
+        endian_read_u64_le(self.bytes, i * JOB_ID_BYTES)
+
+# `ids` written into `buf` as a Running carries them. Err(TooManyJobs) past
+# MAX_RUNNING, Err(BufferTooSmall) when `buf` cannot hold them.
+pub fn running_jobs(buf: [u8], ids: [u64]) -> Result<RunningJobs, SeatError>
+    if ids.len > MAX_RUNNING
+        return Err(SeatError.TooManyJobs)
+    let need: i64 = ids.len * JOB_ID_BYTES
+    if buf.len < need
+        return Err(SeatError.BufferTooSmall)
+    for i in 0..ids.len
+        endian_write_u64_le(buf, i * JOB_ID_BYTES, ids[i])
+    Ok(RunningJobs { bytes: buf[0..need] })
+
 # What crosses a seat line.
 pub enum SeatMessage
     Hello               # seat -> authd: this pid is the seat
@@ -127,6 +175,7 @@ pub enum SeatMessage
     SessionEnded(u64)   # the job id: everything in it has exited
     Unlock(UnlockAsk)           # seat -> authd: check this password for the job's session
     UnlockAnswer(UnlockReply)   # authd -> seat
+    Running(RunningJobs)        # authd -> seat, after each Hello: the sessions it runs
 
 # Why a frame is not a seat message.
 pub enum SeatError
@@ -138,6 +187,7 @@ pub enum SeatError
     BadVerdict          # an UnlockAnswer's verdict byte is no verdict
     BadHome             # a home over MAX_HOME bytes, or not an absolute path
     BadPhrase           # a phrase over MAX_PHRASE_LEN, or with a control byte
+    TooManyJobs         # a Running of more than MAX_RUNNING jobs
 
 impl SeatError
     # A sentence for a log.
@@ -151,6 +201,7 @@ impl SeatError
             BadVerdict => "no unlock verdict has that value"
             BadHome => "the home is too long or not an absolute path"
             BadPhrase => "the phrase is too long or has a control byte"
+            TooManyJobs => "more running sessions than one seat message holds"
 
 impl SeatMessage
     # The message written at the start of `out`: how many bytes.
@@ -161,6 +212,7 @@ impl SeatMessage
             SessionEnded(_) => SeatOp.Ended
             Unlock(_) => SeatOp.Unlock
             UnlockAnswer(_) => SeatOp.UnlockAnswer
+            Running(_) => SeatOp.Running
         let need: i64 = match self
             Unlock(ask) =>
                 if ask.password.len > MAX_UNLOCK_PASSWORD
@@ -168,6 +220,10 @@ impl SeatMessage
                 op.fixed_len() + ask.password.len
             SessionStarted(s) =>
                 op.fixed_len() + checked_home(s.home)?.len + sent_phrase(s.phrase)?.len
+            Running(jobs) =>
+                if jobs.len() > MAX_RUNNING
+                    return Err(SeatError.TooManyJobs)
+                op.fixed_len() + jobs.len() * JOB_ID_BYTES
             _ => op.fixed_len()
         if out.len < need
             return Err(SeatError.BufferTooSmall)
@@ -191,6 +247,10 @@ impl SeatMessage
             UnlockAnswer(reply) =>
                 endian_write_u64_le(out, 1, reply.job)
                 out[AFTER_JOB] = reply.verdict as u8
+            Running(jobs) =>
+                endian_write_u16_le(out, 1, jobs.len() as u16)
+                for i in 0..jobs.len() * JOB_ID_BYTES
+                    out[RUNNING_IDS_AT + i] = jobs.bytes[i]
         Ok(need)
 
     # The message as one MSG_SEAT ipc message in `out`.
@@ -224,6 +284,7 @@ pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
     let variable: i64 = match op
         Unlock => frame[AFTER_JOB] as i64
         Started => started_text_len(frame)?
+        Running => (endian_read_u16_le(frame, 1) as i64) * JOB_ID_BYTES
         Hello => 0
         Ended => 0
         UnlockAnswer => 0
@@ -255,6 +316,7 @@ pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
                     verdict: v,
                 }))
                 None => Err(SeatError.BadVerdict)
+        Running => Ok(SeatMessage.Running(RunningJobs { bytes: frame[RUNNING_IDS_AT..frame.len] }))
 
 # `text` as a length byte at `at` and its bytes after it: where the next
 # field starts. The caller has checked that `out` holds them.
