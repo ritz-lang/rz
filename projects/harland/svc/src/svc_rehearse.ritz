@@ -14,6 +14,9 @@
 #     manifest = "/s1/etc/services/netd.toml"   # swap: the new build's manifest
 #     now = false                 # enable: start it too; disable: stop it too
 #     until_reboot = false        # enable, disable: for this boot alone
+#     lines = 100                 # logs: the last this many
+#     follow = false              # logs: then each new one, until the client leaves
+#     boot = false                # logs: none from before this boot
 #     user = false                # the caller's own service, not the system's
 #
 # takes_key says which action has which key; any other is refused by name.
@@ -54,12 +57,13 @@ import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
+import svc_logs { LINES_DEFAULT, LINES_LIMIT, LogsAsk }
 import svc_admin {
     ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW, is_manifest_name,
 }
 
 # The actions a request may name, for a refusal.
-const ACTIONS: StrView = "rehearse, swap, restart, start, stop, status, list, enable, disable, handover or rollback"
+const ACTIONS: StrView = "rehearse, swap, restart, start, stop, status, logs, list, enable, disable, handover or rollback"
 
 # The loosest freeze limit a swap may ask for, in ms.
 pub const FREEZE_MS_MAX: i64 = 60000
@@ -77,6 +81,7 @@ pub enum Action
     Start                       # with what it requires and wants
     Stop                        # with every running service that requires it
     Status                      # what it runs, what its job holds, how it last ended
+    Logs(LogsAsk)               # what it wrote
     List                        # every service, a line each
     Enable(EnableAsk)           # started at boot from now on
     Disable(EnableAsk)          # not started at boot from now on
@@ -93,6 +98,7 @@ impl Action
             Start => "start"
             Stop => "stop"
             Status => "status"
+            Logs(_) => "logs"
             List => "list"
             Enable(_) => "enable"
             Disable(_) => "disable"
@@ -115,6 +121,7 @@ impl Action
     fn rights(self: Action) -> u32
         match self
             Status | List => ADMIN_VIEW
+            Logs(_) => ADMIN_VIEW
             Start | Stop => ADMIN_CONTROL
             Restart => ADMIN_CONTROL | ADMIN_SWAP
             Enable(_) => ADMIN_ENABLE
@@ -152,7 +159,7 @@ pub enum RequestError
     BadName(String)                     # empty, or holds a '/'
     BadPath(StrView, String)            # not absolute, or holds "..": the key, the path
     NotFor(StrView, StrView)            # a key the action has no use for: key, action
-    OutOfRange(StrView)                 # a number outside its key's range
+    OutOfRange(StrView, i64)            # a number not from 0 to this: the key
 
 impl RequestError
     pub fn describe(self: @RequestError) -> String
@@ -169,7 +176,7 @@ impl RequestError
             BadPath(k, p) =>
                 format_into(@&out, "{k} `{p.as_view()}` is not an absolute path without ..")
             NotFor(k, a) => format_into(@&out, "`{k}` is not a key of a {a} request")
-            OutOfRange(k) => format_into(@&out, "`{k}` must be 0 to {FREEZE_MS_MAX}")
+            OutOfRange(k, most) => format_into(@&out, "`{k}` must be 0 to {most}")
         out
 
 # The request `text` holds, or why it is refused.
@@ -217,22 +224,33 @@ fn flags_of(doc: @TomlDocument, action: Action) -> Result<Action, RequestError>
         Swap(_) => Ok(Action.Swap(flag(doc, "skip_rehearsal")?))
         Enable(_) => Ok(Action.Enable(enable_ask(doc)?))
         Disable(_) => Ok(Action.Disable(enable_ask(doc)?))
+        Logs(_) => Ok(Action.Logs(logs_ask(doc)?))
         Restart | Start | Stop | Status | List | Handover | Rollback => Ok(action)
 
 fn enable_ask(doc: @TomlDocument) -> Result<EnableAsk, RequestError>
     Ok(EnableAsk { now: flag(doc, "now")?, until_reboot: flag(doc, "until_reboot")? })
 
+fn logs_ask(doc: @TomlDocument) -> Result<LogsAsk, RequestError>
+    Ok(LogsAsk {
+        lines: number_to(doc, "lines", LINES_LIMIT)?.unwrap_or(LINES_DEFAULT),
+        follow: flag(doc, "follow")?, boot: flag(doc, "boot")?,
+    })
+
 # A swap's `freeze_ms`, when it names one. 0 is a drill: no Freeze can meet
 # it, so the live service must refuse and serve on.
 fn freeze_limit(doc: @TomlDocument) -> Result<Option<i64>, RequestError>
-    match doc.get("freeze_ms")
+    number_to(doc, "freeze_ms", FREEZE_MS_MAX)
+
+# The number at `key`, 0 to `most`; None when the request has none.
+fn number_to(doc: @TomlDocument, key: StrView, most: i64) -> Result<Option<i64>, RequestError>
+    match doc.get(key)
         Some(v) =>
             match v.get_integer()
-                Some(ms) =>
-                    if ms < 0 or ms > FREEZE_MS_MAX
-                        return Err(RequestError.OutOfRange("freeze_ms"))
-                    Ok(Some(ms))
-                None => Err(RequestError.WrongType("freeze_ms"))
+                Some(n) =>
+                    if n < 0 or n > most
+                        return Err(RequestError.OutOfRange(key, most))
+                    Ok(Some(n))
+                None => Err(RequestError.WrongType(key))
         None => Ok(None)
 
 # The absolute path `text`, at `key`, names; refused with "..".
@@ -248,9 +266,9 @@ fn optional_path(doc: @TomlDocument, key: StrView) -> Result<Option<String>, Req
         None => Ok(None)
 
 # The keys of a request beside its action.
-const REQUEST_KEYS: [10]StrView = [
+const REQUEST_KEYS: [13]StrView = [
     "service", "binary", "state", "skip_rehearsal", "stop_start", "freeze_ms", "manifest",
-    "now", "until_reboot", "user",
+    "now", "until_reboot", "user", "lines", "follow", "boot",
 ]
 
 fn is_request_key(key: StrView) -> bool
@@ -274,6 +292,9 @@ fn takes_key(word: StrView, key: StrView) -> bool
         "manifest" => word.eq("swap")
         "now" => word.eq("enable") or word.eq("disable")
         "until_reboot" => word.eq("enable") or word.eq("disable")
+        "lines" => word.eq("logs")
+        "follow" => word.eq("logs")
+        "boot" => word.eq("logs")
         "user" =>
             not word.eq("rehearse") and not word.eq("swap") and not word.eq("handover") and
                 not word.eq("rollback")
@@ -292,6 +313,8 @@ impl Request
                 format_into(@&out, "skip_rehearsal = {skip}\nstop_start = {self.stop_start}\n")
             Enable(ask) => ask.lines_into(@&out)
             Disable(ask) => ask.lines_into(@&out)
+            Logs(ask) =>
+                format_into(@&out, "lines = {ask.lines}\nfollow = {ask.follow}\nboot = {ask.boot}\n")
             Restart | Start | Stop | Status | List | Handover | Rollback => pass
         match self.freeze_ms
             Some(ms) => format_into(@&out, "freeze_ms = {ms}\n")

@@ -1,0 +1,138 @@
+# svc_reader: what `svc logs` reads (docs/SUPERVISOR.md section 20.4): a
+# service's log on disk (src/svc_disk.ritz), then the segments that are only
+# in RAM (src/svc_segment.ritz). The collectors and svcstore write both
+# meanwhile, so a reading during which something moved is made again.
+# test/test_svc_reader.ritz runs it on the host.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import svc_disk { DiskLog, since_boot }
+import svc_logs { LogsAsk }
+import svc_record { last_lines, line_count }
+import svc_segment { Segment, segments }
+
+# How often a reading is made again before a moving log is taken as it is.
+const READ_TRIES: i64 = 5
+
+# The log of one service.
+pub struct LogReader
+    ram_dir: String
+    disk: Option<DiskLog>       # None when this boot keeps none
+    seen: Vec<Segment>          # the segments in RAM that were given
+
+pub fn log_reader(ram_dir: StrView, disk: Option<DiskLog>) -> LogReader
+    LogReader { ram_dir: string_from(ram_dir), disk: disk, seen: vec_new<Segment>() }
+
+impl LogReader
+    # The last lines `ask` wants. Err when the service's segments can't be
+    # listed: NoEnt for one that never ran in this boot nor left a log.
+    pub fn history(self: @&LogReader, ask: LogsAsk) -> Result<String, Errno>
+        var tries: i64 = 0
+        loop
+            let before: Vec<Segment> = self.listed()?
+            let size: i64 = self.disk_size()
+            let ram: String = self.fresh_text(@before)
+            let text: String = self.with_disk(ram, ask)
+            tries += 1
+            if tries == READ_TRIES or self.is_still(@before, size)
+                self.seen = before
+                return Ok(string_from(last_lines(text.as_view(), ask.lines)))
+
+    # The lines that have come since the last call to this or to history.
+    pub fn new_lines(self: @&LogReader) -> Result<String, Errno>
+        let now: Vec<Segment> = self.listed()?
+        var out: String = string_new()
+        for i in 0..now.len()
+            let segment: Segment = now.get(i)
+            if not holds(@self.seen, @segment)
+                out.push_string(@self.segment_text(segment))
+        self.seen = now
+        Ok(out)
+
+    # The segments in RAM: none of a service that has not run in this boot,
+    # when the disk has its log.
+    fn listed(self: @LogReader) -> Result<Vec<Segment>, Errno>
+        match segments(self.ram_dir.as_view())
+            Ok(found) => Ok(found)
+            Err(e) => if self.disk_size() > 0 then Ok(vec_new<Segment>()) else Err(e)
+
+    fn disk_size(self: @LogReader) -> i64
+        match @self.disk
+            Some(log) => log.current_size()
+            None => 0
+
+    # Whether nothing was written, moved or dropped since `before` and `size`
+    # were read. A segment that only came since does not matter: it is not
+    # in `before`, so new_lines gives it.
+    fn is_still(self: @LogReader, before: @Vec<Segment>, size: i64) -> bool
+        if self.disk_size() != size
+            return false
+        match segments(self.ram_dir.as_view())
+            Ok(now) =>
+                for i in 0..before.len()
+                    let segment: Segment = before.get(i)
+                    if not segment.is_stored() and not holds_fresh(@now, @segment)
+                        return false
+                true
+            Err(_) => before.len() == 0
+
+    fn fresh_text(self: @LogReader, list: @Vec<Segment>) -> String
+        var out: String = string_new()
+        for i in 0..list.len()
+            if not list.get(i).is_stored()
+                out.push_string(@self.segment_text(list.get(i)))
+        out
+
+    # A segment's text; "" once it is gone. One that was stored since it was
+    # listed is read where it is now.
+    fn segment_text(self: @LogReader, segment: Segment) -> String
+        let dir: StrView = self.ram_dir.as_view()
+        match read_file(segment.path(dir).as_view())
+            Ok(text) => text
+            Err(_) =>
+                match read_file(segment.stored().path(dir).as_view())
+                    Ok(moved) => moved
+                    Err(_) => string_new()
+
+    fn disk_file(self: @LogReader, age: i64) -> Option<String>
+        match @self.disk
+            Some(log) => log.read(age)
+            None => None
+
+    # `ram` after as much of the disk's log as `ask` needs, newest file
+    # first.
+    fn with_disk(self: @LogReader, ram: String, ask: LogsAsk) -> String
+        var text: String = ram
+        var age: i64 = 0
+        loop
+            if ask.boot
+                match since_boot(text.as_view())
+                    Some(part) => return string_from(part)
+                    None => pass
+            if line_count(text.as_view()) >= ask.lines
+                return text
+            match self.disk_file(age)
+                Some(older) =>
+                    var joined: String = older
+                    joined.push_string(@text)
+                    text = joined
+                None => return text
+            age += 1
+
+fn holds(list: @Vec<Segment>, wanted: @Segment) -> bool
+    for i in 0..list.len()
+        if list.get(i).run == wanted.run and list.get(i).seq == wanted.seq
+            return true
+    false
+
+fn holds_fresh(list: @Vec<Segment>, wanted: @Segment) -> bool
+    for i in 0..list.len()
+        let s: Segment = list.get(i)
+        if s.run == wanted.run and s.seq == wanted.seq
+            return not s.is_stored()
+    false
