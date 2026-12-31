@@ -1,0 +1,96 @@
+# The prism-open command: its exit status, and what it prints on the
+# terminal it runs in.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_RDWR, O_TRUNC, fd_adopt, fd_open }
+import ritzlib.fs { read_file, unlink }
+import ritzlib.option { Option }
+import ritzlib.path { path_absolute }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+
+import open.command { EXIT_FAILED, EXIT_OK, EXIT_USAGE, run_open }
+import term.request_osc { control_request_osc }
+
+const TOKEN: StrView = "5ec7e7"
+const OWNER_RW: i32 = 384
+
+# What a run of prism-open left behind.
+struct Ran
+    status: i32
+    printed: String             # on its terminal
+
+# Runs prism-open on `args` in a terminal that handed it `token`. Fails the
+# calling test when the file standing for the terminal does not open.
+[[test_helper]]
+fn ran(args: [StrView], token: StrView) -> Ran
+    let path: String = sandbox_path("open_command", "terminal")
+    let opened: Result<Fd, Errno> = fd_open(path.as_view(), O_RDWR | O_CREAT | O_TRUNC, OWNER_RW)
+    var status: i32 = -1
+    match opened
+        Ok(fd) =>
+            var out: Fd = fd
+            status = run_open(args, token, out)
+            let _ = out.close()
+        Err(_) =>
+            assert false, "the scratch terminal opens"
+    let printed: String = match read_file(path.as_view())
+        Ok(text) => text
+        Err(_) => string_from("unreadable")
+    let _ = unlink(path.as_view())
+    Ran { status: status, printed: printed }
+
+[[test]]
+fn test_run_open_asks_the_session_for_the_files_app() -> i32
+    let argv: []StrView = ["prism-open", "/share/doom/e1m1.wad"]
+    let r: Ran = ran(@argv, TOKEN)
+    let asked: String = control_request_osc(TOKEN, "open --with doom /share/doom/e1m1.wad")
+    assert r.status == EXIT_OK, "the session was asked"
+    assert r.printed.eq(asked.as_view()), "the request, under the terminal's token"
+    0
+
+[[test]]
+fn test_run_open_takes_a_relative_file_from_the_working_directory() -> i32
+    let argv: []StrView = ["prism-open", "--with", "doom", "--", "./maps/../--with"]
+    let r: Ran = ran(@argv, TOKEN)
+    var line: String = string_new()
+    match path_absolute("--with")
+        Ok(file) => format_into(@&line, "open --with doom {file.as_view()}")
+        Err(_) =>
+            assert false, "the working directory has a path"
+    let asked: String = control_request_osc(TOKEN, line.as_view())
+    assert r.status == EXIT_OK, "the session was asked"
+    assert r.printed.eq(asked.as_view()), "an absolute, normal path"
+    0
+
+[[test]]
+fn test_run_open_outside_a_prism_terminal_is_misuse() -> i32
+    let argv: []StrView = ["prism-open", "/share/doom/e1m1.wad"]
+    let r: Ran = ran(@argv, "")
+    assert r.status == EXIT_USAGE, "no token: no session to ask"
+    assert r.printed.is_empty(), "nothing is asked"
+    0
+
+[[test]]
+fn test_run_open_refuses_a_bad_command_line() -> i32
+    let argv: []StrView = ["prism-open"]
+    let r: Ran = ran(@argv, TOKEN)
+    assert r.status == EXIT_USAGE, "no FILE"
+    assert r.printed.is_empty(), "nothing is asked"
+    0
+
+[[test]]
+fn test_run_open_fails_when_no_app_is_registered() -> i32
+    let argv: []StrView = ["prism-open", "/var/blob.bin"]
+    let r: Ran = ran(@argv, TOKEN)
+    assert r.status == EXIT_FAILED, "the user must name an app"
+    assert r.printed.is_empty(), "nothing is asked"
+    0
+
+[[test]]
+fn test_run_open_fails_when_the_terminal_is_closed() -> i32
+    let status: i32 = run_open(["prism-open", "/a.wad"], TOKEN, fd_adopt(-1))
+    assert status == EXIT_FAILED, "the request was not written"
+    0

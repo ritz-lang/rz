@@ -246,10 +246,10 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
   NOLEAK  the terminal's prompt is back, `echo unlocked` prints `unlocked`,
           and LEAKED is nowhere on screen: no key typed while locked
           reached the terminal.
-  DOOM   `printf "\033]5466;$PRISM_CONTROL_TOKEN;launch doom\007"` in the
-          shell, quoting the token prismterm gave it: prismterm relays
-          `launch doom` to the session, which starts /bin/doom on a display
-          connection of its own. The serial log must show the session's
+  DOOM   `prism-open /share/doom/e1m1.wad` in the shell: prism-open finds
+          the WAD's app in the registry and asks for it through prismterm,
+          quoting the token prismterm gave the shell; the session starts
+          /bin/doom on the WAD, on a display connection of its own. The serial log must show the session's
           `launched doom` line, prismd's `connection N for pid P` for a new
           N (the pid the launched line names, when it names one), and DOOM's
           `doom: a Prism client` line.
@@ -601,12 +601,13 @@ def one_prismd(text: str) -> str | None:
 NO_GRANT_PREFIX = "no display:"
 
 
-# The shell's request to prism-session, through prismterm's private OSC.
+# The registry's app for a WAD, and the shell line that opens one in it.
 DOOM_APP = "doom"
+DOOM_WAD = "/share/doom/e1m1.wad"
+DOOM_OPEN = f"prism-open {DOOM_WAD}"
+# The shell's request that the session lock, through prismterm's private OSC.
 # rzsh expands $PRISM_CONTROL_TOKEN inside double quotes and leaves `\0`
 # for printf.
-DOOM_LAUNCH = 'printf "\\033]5466;$PRISM_CONTROL_TOKEN;launch doom\\007"'
-# The shell's request that the session lock, through the same OSC.
 LOCK_COMMAND = 'printf "\\033]5466;$PRISM_CONTROL_TOKEN;lock\\007"'
 # DOOM's own line once prismd took its fullscreen surface.
 DOOM_CLIENT_LINE = "doom: a Prism client"
@@ -754,7 +755,7 @@ SWITCH_GAP_MAX_US = 50_000
 # The launcher's file leg: prism-wm's line once its file index answered the
 # search for the typed text, and the request Enter on the WAD's row sends.
 FIND_QUERY = "e1m1"
-FIND_WAD = "/share/doom/e1m1.wad"
+FIND_WAD = DOOM_WAD
 FIND_ASKED = f"prism-wm: asked the session: open {FIND_WAD}"
 _WM_FILES = re.compile(r"prism-wm: launcher files for (\S*): (\d+)$", re.M)
 DOOM_ASKED = f"prism-wm: asked the session: launch {DOOM_APP}"
@@ -2133,11 +2134,11 @@ def selftest() -> int:
         print("FAIL: selftest new connection without a launched pid")
         return EXIT_FAIL
 
-    launch_keys = type_keys(DOOM_LAUNCH)
-    if "shift-4" not in launch_keys or "shift-apostrophe" not in launch_keys:
-        print(f"FAIL: selftest DOOM launch keys: {launch_keys}")
+    open_keys = type_keys(DOOM_OPEN)
+    if not open_keys.startswith("p r i s m minus o p e n spc slash"):
+        print(f"FAIL: selftest DOOM open keys: {open_keys}")
         return EXIT_FAIL
-    for keys in (launch_keys, DOOM_QUIT_MENU, type_keys(BACK_COMMAND)):
+    for keys in (open_keys, DOOM_QUIT_MENU, type_keys(BACK_COMMAND)):
         fbcon_screen.parse_keys(keys)  # raises if the sequence is malformed
 
     lock_keys = type_keys(LOCK_COMMAND)
@@ -2507,7 +2508,7 @@ def selftest() -> int:
     if not revoked("prismd: connection 7 revoked\n", 7) or revoked("prismd: connection 17 revoked\n", 7):
         print("FAIL: selftest revoked names one connection")
         return EXIT_FAIL
-    if launch_line(DOOM_APP) != DOOM_LAUNCH:
+    if launch_line(DOOM_APP) != 'printf "\\033]5466;$PRISM_CONTROL_TOKEN;launch doom\\007"':
         print(f"FAIL: selftest launch line {launch_line(DOOM_APP)!r}")
         return EXIT_FAIL
     tile = bytes((0xE0, 0x30, 0x7A) * 6 + (0x30, 0xB0, 0x50) * 2 + (0x34, 0xB4, 0x4C) + (0, 0, 0))
@@ -3162,18 +3163,18 @@ def _signature(frame: Frame) -> int:
 
 
 def _doom_launched(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    """DOOM: the shell asks prism-session for DOOM, which comes up on a
-    display connection of its own."""
+    """DOOM: prism-open asks prism-session to open the WAD, and DOOM comes
+    up on it, on a display connection of its own."""
     serial = state.serial_path
     before = len(prismd_connections(_serial(serial)))
-    state.send(qmp, type_keys(DOOM_LAUNCH) + " ret")
+    state.send(qmp, type_keys(DOOM_OPEN) + " ret")
     launched = state.wait(
         qmp, "prism-session to launch doom",
         lambda _q: parse_launched(_serial(serial), DOOM_APP),
     )
     if launched is None:
         return False
-    print(f"DOOM {launched.line}")
+    print(f"DOOM {DOOM_OPEN}: {launched.line}")
     conn = state.wait(
         qmp, "prismd's connection for doom",
         lambda _q: new_connection(prismd_connections(_serial(serial)), before, launched.pid),

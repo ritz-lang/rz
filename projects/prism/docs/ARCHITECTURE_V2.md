@@ -719,7 +719,7 @@ extension first, then every registered app.
    bundle: `EXEC PATH`, or `prismterm -e EXEC PATH` for a terminal app.
 
 `prism-open` holds no authority. From a shell in a Prism terminal,
-`/bin/prism-open FILE` (also installed as `/bin/open`; `src/prism_open.ritz`)
+`/bin/prism-open FILE` (also installed as `/bin/open`; `open/command.ritz`)
 resolves FILE against the working directory and reaches the same path
 through that terminal: it prints the request as the OSC 5466 quoting the
 token the terminal handed its shell, and prismterm relays it on the
@@ -727,6 +727,9 @@ session-control endpoint it was spawned with (`open/terminal.ritz`,
 `term/control.ritz`). `open --with APP FILE` skips the registry; the
 session checks the app. The line splits on
 blanks, so a path with a space or tab in it is refused before it is sent.
+It exits 0 once the session is asked, 1 when no app is registered for FILE
+(the apps `--with` can name are listed) or the request failed, and 2 for a
+bad command line or outside a Prism terminal.
 
 Defaults: source and text files → `buddhafinger`; directories → a
 terminal at that directory; unknown → the chooser.
