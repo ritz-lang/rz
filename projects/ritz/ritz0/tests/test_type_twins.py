@@ -998,3 +998,103 @@ def a_gated_twin_no_file_sees_with_another_coexists(compiler, tmp_path):
     main = "import ga { Term }\nimport ge { Term }\n\nfn main() -> i32\n    0\n"
     _refused(compiler, kinds, {"ga": GATED, "ge": "pub enum Term\n    On\n", "t": main},
              "t", "Conflicting")
+
+
+def _same_text(decl, inner_a, make_a, inner_b, make_b, read):
+    """Files `a` and `b`, which declare the `pub` type `decl` word for word
+    over a private `inner` of their own; `read` turns one into an i64.
+    Through `fa` and `fb` they answer 40 and 5."""
+    def side(inner, make, fn):
+        return (f"{inner}\n{decl}\npub fn mk{fn}() -> S\n    {make}\n\n"
+                f"pub fn f{fn}() -> i64\n    let s = mk{fn}()\n{read}")
+    return {"a": side(inner_a, make_a, "a"), "b": side(inner_b, make_b, "b")}
+
+
+READ_V = "    s.v\n"
+WIDE = "Inner { a: 1, b: 2, c: 3 }"
+INNER_A = "struct Inner\n    a: i64\n"
+INNER_B = "struct Inner\n    a: i64\n    b: i64\n    c: i64\n"
+
+# What a word in the text of a `pub` type can name: each a file's own.
+SAME_TEXT = {
+    "private_struct": ("struct", _same_text(
+        "pub struct S\n    inner: Inner\n    v: i64\n",
+        INNER_A, "S { inner: Inner { a: 1 }, v: 40 }",
+        INNER_B, f"S {{ inner: {WIDE}, v: 5 }}", READ_V)),
+    "alias": ("struct", _same_text(
+        "pub struct S\n    w: W\n    v: i64\n",
+        "type W = i64\n", "S { w: 1, v: 40 }",
+        "type W = [3]i64\n", "S { w: [1, 2, 3], v: 5 }", READ_V)),
+    "const_length": ("struct", _same_text(
+        "pub struct S\n    xs: [N]i64\n    v: i64\n",
+        "const N: i64 = 1\n", "S { xs: [1], v: 40 }",
+        "const N: i64 = 3\n", "S { xs: [1, 2, 3], v: 5 }", READ_V)),
+    "enum_payload": ("enum", _same_text(
+        "pub enum S\n    Off\n    On(Inner, i64)\n",
+        INNER_A, "S.On(Inner { a: 1 }, 40)",
+        INNER_B, f"S.On({WIDE}, 5)",
+        "    match s\n        S.On(_, v) => v\n        S.Off => 0\n")),
+    # `Mid` is the same text too, and `pub`: what differs is a step further.
+    "through_a_pub_type": ("struct", _same_text(
+        "pub struct S\n    mid: *Mid\n    inner: Mid\n    v: i64\n\n"
+        "pub struct Mid\n    up: *S\n    inner: Inner\n",
+        INNER_A, "S { mid: null, inner: Mid { up: null, inner: Inner { a: 1 } }, v: 40 }",
+        INNER_B, f"S {{ mid: null, inner: Mid {{ up: null, inner: {WIDE} }}, v: 5 }}",
+        READ_V)),
+}
+
+
+@_row
+def one_text_over_two_private_names_is_two_types(compiler, tmp_path):
+    """Two `pub` types of the same text are one definition only where each
+    name in it means one declaration.  Here a word of the text is each
+    file's own: two types, each with its layout where no file sees both, and
+    a conflict in one that does."""
+    for case, (kind, files) in SAME_TEXT.items():
+        hidden = tmp_path / case
+        hidden.mkdir()
+        # main holds each S by value, by a call it can't name the type of.
+        wrap = "import {0}\n\npub fn w{0}() -> i64\n    f{0}()\n\npub fn via{0}<T>(x: T) -> i64\n    let s = mk{0}()\n    f{0}()\n"
+        main = ("import a2 { wa, viaa }\nimport b2 { wb, viab }\n\n"
+                "fn main() -> i32\n"
+                "    if wa() != 40 or viaa<i32>(0) != 40\n        return 1\n"
+                "    if wb() != 5 or viab<i32>(0) != 5\n        return 2\n"
+                "    0\n")
+        ran = _run(compiler, hidden, {**files, "a2": wrap.format("a"),
+                                      "b2": wrap.format("b"), "main": main})
+        assert ran == 0, f"{case}: exit {ran}"
+        seen = tmp_path / f"{case}_seen"
+        seen.mkdir()
+        main = "import a\nimport b\n\nfn main() -> i32\n    (fa() + fb()) as i32\n"
+        _refused(compiler, seen, {**files, "main": main}, "main",
+                 f"Conflicting {kind} definition for 'S'")
+
+
+@_row
+def one_text_over_the_same_names_is_one_type(compiler, tmp_path):
+    """Two `pub` types of the same text whose every name means one
+    declaration, itself included, are one: a file that sees both builds, and
+    a value of one is a value of the other."""
+    c = ("pub const N: i64 = 2\n\npub struct Inner\n    a: i64\n\npub type W = i32\n")
+    decl = ("import c\n\npub struct S<T>\n    next: *S<T>\n    inner: Inner\n"
+            "    xs: [N * 2]W\n    held: T\n\n"
+            "pub struct P\n    s: S<i64>\n    v: i64\n\n")
+    a = decl + ("pub fn mka() -> P\n    P { s: S<i64> { next: null, inner: Inner { a: 1 },"
+                " xs: [1, 2, 3, 4], held: 6 }, v: 40 }\n")
+    b = decl + "pub fn readb(p: P) -> i64\n    p.v + p.s.held\n"
+    main = "import a\nimport b\n\nfn main() -> i32\n    readb(mka()) as i32\n"
+    assert _run(compiler, tmp_path, {"c": c, "a": a, "b": b, "main": main}) == 46
+
+
+@_row
+def one_texts_two_types_keep_their_own_methods(compiler, tmp_path):
+    """Both `S`es define `get`, over their own `Inner`: two symbols, spelled
+    alike by every compiler, though the text around them is the same."""
+    impl = "\nimpl S\n    pub fn get(self: @S) -> i64\n        self.v + {}\n"
+    files = {n: text.replace("    s.v\n", "    s.get()\n") + impl.format(add)
+             for (n, text), add in zip(SAME_TEXT["private_struct"][1].items(), (1, 2))}
+    main = ("import a2 { wa }\nimport b2 { wb }\n\n"
+            "fn main() -> i32\n    (wa() + wb()) as i32\n")
+    files.update({"a2": "import a\n\npub fn wa() -> i64\n    mka().get()\n",
+                  "b2": "import b\n\npub fn wb() -> i64\n    mkb().get()\n", "main": main})
+    assert _run(compiler, tmp_path, files) == 41 + 7
