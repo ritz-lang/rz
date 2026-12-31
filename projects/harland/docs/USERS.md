@@ -170,8 +170,8 @@ The kind of session decides only how a program reaches a grant:
   lists itself. A line typed into the desktop's launcher holds the
   terminal's.
 
-A session's copies are narrowed from ones init lends authd and sshd, and are
-revoked when it ends. A changed bundle counts from the account's next login.
+A session's copies are narrowed from ones init lends authd and sshd through
+the svcd each runs under, and are revoked when it ends. A changed bundle counts from the account's next login.
 
 ### The session process
 
@@ -223,8 +223,8 @@ uses the same flow.
 
 On a display, the seat is prism-session (`authd/lib/seat.ritz`). authd
 serves the seat's name, `authd.seat`, beside `authd`; init gives
-prism-session CONNECT on each (it grants the greeter the first), and authd
-GRANT on prism-session's job. prism-session's connection to `authd.seat` is
+prism-session CONNECT on each (it grants the greeter the first), and authd,
+through the svcd it runs under, GRANT on prism-session's job. prism-session's connection to `authd.seat` is
 the seat line, made again when authd restarts. With each session it starts, authd grants
 prism-session GRANT on the session's job and one end of a grant line whose
 other end the session holds; the session asks there for each of its
@@ -430,8 +430,8 @@ and keyslots serve the machine key.
    dataset, never over the running one. It is under the machine key, so
    no user key is involved.
 2. **A supervisor** runs each service in its own job, from a capability
-   manifest that lists what the service may hold: authd gets
-   `/var/lib/authd` and the right to create user jobs; netd gets the network
+   manifest that lists what the service may hold: authd gets the tree it
+   narrows into each session's view and the right to create user jobs; netd gets the network
    card.
 3. **A swap** starts the new binary from the new snapshot in a fresh job
    with the same manifest. It registers under the same name, callers

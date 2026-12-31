@@ -376,6 +376,7 @@ fi
 # The OS image in out/<compiler>/<profile>/, built once per
 # compiler per gate by indium/tools/build_os.sh and consumed read-only here.
 . "$PROJECTS_DIR/harland/tools/os_out.sh"
+. "$PROJECTS_DIR/harland/tools/authd_swap_files.sh"
 . "$SCRIPT_DIR/root_volume.sh"
 os_out_build
 
@@ -714,6 +715,13 @@ qemu_build=("${ON_VOLUME[@]}")
 # How long the guest's cold build of steven may take, the flicks included.
 BUILD_SESSION_S=0
 
+# The split stage's root carries what swaps authd while its login runs
+# (projects/harland/tools/authd_swap_files.sh); its checker polls, so no
+# other stage has it.
+SPLIT_ESP="$WORK/split-esp"
+on_volume "$SPLIT_ESP" "${qemu_machine[@]}"
+qemu_split=("${ON_VOLUME[@]}")
+
 # The elevate boot: its image adds an app registry whose elevate-probe
 # may ask for power, which no shipped registry allows a program but the
 # terminal.
@@ -874,10 +882,11 @@ run_home_rebuild_check() {
 boot_split() {
     local dir="$WORK/m1"
     mkdir -p "$dir"
-    volume_words "$WORK/esp" "-- mode=prism-v2" || return 1
+    authd_swap_files "$WORK/swap" || { echo "FAIL: signing the authd builds failed" >&2; return 1; }
+    image_volume "$SPLIT_ESP" "-- mode=prism-v2" "${AUTHD_SWAP_ARGS[@]}" || return 1
     python3 "$SCRIPT_DIR/prism_m1.py" watch --qmp "$dir/qmp.sock" \
         --serial "$WORK/m1-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
-        qemu-system-x86_64 -audio none "${qemu_machine[@]}" -display none
+        qemu-system-x86_64 -audio none "${qemu_split[@]}" -display none
 }
 
 # The split session to its first prompt, then commands elevated with `sudo`
@@ -1062,7 +1071,7 @@ run_split_stage() {
     printf '%s\n' "$out_m1"
     if [ "$m1_rc" -eq 0 ]; then
         for marker in "READY " "SPLASH " "GREETER " "KEYLAG greeter" "DENIED greeter" "TERM " "JOB login 1" "JOB login 2" "TAB " "ECHO " \
-                      "MOUNTS " "CLEAR " "COLOUR " "GLASS " "LOCK " "WRONG " "UNLOCK " "NOLEAK " "DOOM " "NEWGAME " "WALK " "QUIT " "BACK " "SECOND " "LOGOUT " "KEYLAG logout" "DENIED logout" "GONE " "SAMEPID " "RELOGIN " \
+                      "MOUNTS " "CLEAR " "COLOUR " "GLASS " "SWAP swap" "LOCK " "WRONG " "UNLOCK " "NOLEAK " "SWAP unhealthy" "SWAP rollback" "DOOM " "NEWGAME " "WALK " "QUIT " "BACK " "SECOND " "LOGOUT " "KEYLAG logout" "DENIED logout" "GONE " "SAMEPID " "RELOGIN " \
                       "PASS: make prism boots splash, greeter, a live shell"; do
             if ! printf '%s\n' "$out_m1" | grep -qF "$marker"; then
                 echo "FAIL: the split Prism boot did not report '$marker' (AGAST #5717)" >&2

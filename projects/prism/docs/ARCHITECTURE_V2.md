@@ -104,8 +104,8 @@ Then:
 
 1. `init` spawns `prismd` with `CAP_DISPLAY` and `CAP_INPUT`, and waits.
 2. `prismd` maps the frame, opens the input device, and starts its loop.
-3. `init` spawns `authd` (projects/harland/docs/USERS.md, "Login") and
-   `prism-session`, the seat. prism-session has no display authority.
+3. `init` starts the svcd that runs `authd` (projects/harland/docs/USERS.md,
+   "Login") and `prism-session`, the seat. prism-session has no display authority.
 4. `prism-session` spawns `prism-greeter` with a display connection and a
    copy of authd's login channel, and tells `prismd` to map its fullscreen
    layer surface.

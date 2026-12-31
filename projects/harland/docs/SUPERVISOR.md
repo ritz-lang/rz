@@ -85,12 +85,12 @@ older:
  kernel ── init (root job: mode, bootstrap caps, restarts svcd)
              │
              └── svcd (supervisor; holds JOB on `system` and `users`)
-                   ├── job system/authd    ← /etc/services/authd.toml
+                   ├── job system/authd    ← /etc/logins/authd.toml (§3.3)
                    ├── job system/resolvd  ← /etc/services/resolvd.toml
                    ├── job system/prismd   ← /etc/services/prismd.toml
                    ├── job system/updated  ← /etc/services/updated.toml
                    └── job system/netd     ← /etc/services/netd.toml (DEVICE, §4.3)
-   users job (created by svcd; authd holds CREATE on it)
+   users job (created by init; authd holds CREATE on it)
        ├── job users/1  (a session)
        └── job users/2
 ```
@@ -181,15 +181,16 @@ is wiped at logout. A job it can't read, or whose process list it can't
 read in full, is kept: a doubt kills nothing (`authd/lib/session_host.ritz`,
 `session_over`).
 
-**What runs today:** init starts authd, not svcd, so no swap reaches it.
-authd's adoption at activation and the recorded-session logout rule above
-are host-tested only (`authd/test/test_authd_resume.ritz`,
-`test_session_host.ritz`). The logout rule for a session authd started
-itself runs at every login (`tools/test_login_boot.sh`). The rest waits for
-authd to run under svcd (the `users` job and authd's manifest, §3.3 and
-§4.2). Nothing but authd creates jobs under `users`, and no
-other authd is alive at activation (§7.1 step 6), so an empty job there is
-never one that is about to be spawned into.
+**What runs today:** authd runs under a svcd of its own (§3.3) in
+`mode=login` and `mode=prism-v2`. Two boots swap it with a session logged
+in, have a build that never becomes ready refused, and roll back:
+`tools/test_login_boot.sh` (boot 2, on the console: the session's shell runs
+on, and its logout under the authd rolled back to wipes the home key) and
+indium's `tools/test_prism_boot.sh` (its split stage, on a display: the
+session is locked and unlocked by the authd swapped in). Nothing but authd
+creates jobs under `users`, and no other authd is alive at activation (§7.1
+step 6), so an empty job there is never one that is about to be spawned
+into.
 
 authd serves two names (`authd/lib/callers.ritz`): `authd`, for logins
 (`login` on the console, the greeter on a display), and `authd.seat`, for
@@ -204,7 +205,10 @@ the start. When authd goes, prism-session connects to whichever authd
 serves `authd.seat` next and says Hello; authd answers with the jobs of the
 sessions it runs (`Running`), and the seat ends any session it holds that
 the list leaves out. A password authd was checking when it went is lost,
-never taken as accepted: the prompt asks again.
+never taken as accepted: the prompt asks again. authd records the seat's pid
+with its sessions, so a new authd knows the seat it had before that seat has
+connected again. A session prismd refuses to show is ended: the seat asks
+authd for that by the session's job (`EndSession`).
 
 ### 3.3 The jobs
 
@@ -212,7 +216,8 @@ never taken as accepted: the prompt asks again.
   per service, named after the service.
 - **`users`**, under root: created by init at boot and held by init. init
   lends the svcd a login service runs under a copy with CREATE, INSPECT,
-  KILL and DERIVE, and lends it again to any svcd it restarts. svcd narrows
+  KILL, GRANT (to seed it on) and DERIVE, and lends it again to any svcd it
+  restarts. svcd narrows
   the login service's copy (`logins = true`, §4.1) to CREATE, INSPECT and
   KILL (authd `lib/session_grants.ritz` `USERS_RIGHTS`):
   - CREATE makes each session's job;
@@ -229,6 +234,24 @@ never taken as accepted: the prompt asks again.
   - **authd dies:** the sessions stay, since each holds its own job, and
     the next authd gets a fresh copy from svcd.
   - **init dies:** only that takes `users`, and every session with it.
+- **The seat's job**, on a display: prism-session runs in init's own job, and
+  authd grants it each session's job there. init lends the svcd authd runs
+  under a copy of that job, and svcd lends authd one narrowed to
+  `SEAT_JOB_RIGHTS` (authd `lib/session_grants.ritz`). On the console there is no seat and
+  no copy, which is how authd knows which of the two it serves.
+
+**The logins' svcd.** authd reads its accounts from the storage volume and is
+wanted only where people log in, so init starts it a svcd of its own, on
+`/etc/logins`, in those two modes once the volume is ready
+(`indium/src/init_logins.ritz`), until §17.4 makes the machine's svcds one.
+That svcd alone is lent what authd gives sessions: `users`, the seat's job,
+the sources of the account grants, GPU and AUDIO. When it exits, init ends
+its `system` job, and authd with it, and starts it again on the §5.3 backoff
+and budget: the sessions run on and the next authd adopts them, but nobody
+logs in or unlocks in between, and past the budget nobody does until a
+reboot. Its `svcd.admin/etc/logins` name takes a swap from a holder of the
+`swap` right on it. No login session holds that right today, so on a shipped
+image nothing asks for one.
 - A service's helpers (a resolvd worker, a future netd TCP worker) are
   spawned into its own job, so a restart takes them with it.
 
@@ -248,7 +271,9 @@ name = "authd"
 exec = "/bin/authd"
 args = []
 after = []                   # names that must be ready first (§16)
-restart = "on-failure"       # on-failure | always | never
+restart = "always"           # on-failure | always | never
+logins = true                # it starts login sessions (below)
+control = true               # it answers on the control channel (§5.1)
 swap = "overlap"             # live | overlap | stop-start (§8)
 health_ms = 5000             # how long it has to become ready
 drain_ms = 2000              # how long the old one has to finish (1..600000)
@@ -256,23 +281,21 @@ serves = ["authd", "authd.seat"]  # the names it may take (§6): logins, the sea
 
 [[cap]]
 kind = "namespace"
-path = "/var/lib/authd"
-rights = ["read", "write", "create", "delete", "list"]
+path = "/"
+rights = ["read", "write", "create", "delete", "list", "execute", "derive"]
 
 [[cap]]
-kind = "namespace"
-path = "/bin/session"
-rights = ["read", "execute"]
+kind = "channel"
+rights = ["send", "recv", "derive"]
 
 [[cap]]
-kind = "job"
-job = "users"
-rights = ["create"]
-
-[[cap]]
-kind = "connect"
-service = "prismd"
+kind = "resolver"
+rights = ["read", "derive"]
 ```
+
+This is `projects/authd/etc/authd.toml` without its comments. `derive` on a
+namespace, a channel or a resolver lets the service narrow a copy for what it
+starts.
 
 A `connect` cap may name rights too: words the service it names defines,
 which its server reads in the grant word (§6.2). `svcd.admin` has one,
@@ -292,7 +315,8 @@ The rules:
   POWER. These are the kernel's or svcd's own.
 - **`logins = true`** is for a service that starts login sessions. It is
   seeded the source of every account grant (POWER, CLOCK, HYPERVISOR and
-  INSPECT on netd), and gives each session what its account's bundle says
+  INSPECT on netd), authd the session devices, `users` and the seat's job
+  too (§3.3), and gives each session what its account's bundle says
   ([`USERS.md`](USERS.md), "What an account's sessions may do"). Only the
   services svcd names in its own code may set it, authd and sshd: a
   manifest of any other name that sets it is refused, whether svcd loads
@@ -312,7 +336,7 @@ The rules:
 
 | Service | Holds | Notes |
 |---|---|---|
-| authd | NAMESPACE `/var/lib/authd` (rw); NAMESPACE `/bin/session` (read, execute); JOB CREATE on `users`; serves `authd` (logins) and `authd.seat` (the display's seat, §3.2); connects to `prismd` | the only process that can make a session; `/var/lib/authd` is a state dataset (§9.1) |
+| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `logins = true`; serves `authd` (logins) and `authd.seat` (the display's seat, §3.2) | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
 | netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3); serves `net` | |
 | resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
 | wifid | WIFI (read, write, assign) | `projects/indium/services/wifid.toml`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
@@ -596,7 +620,7 @@ part of S3.
 
 | Service | Class | What survives | What is lost, and what to do about it |
 |---|---|---|---|
-| authd | clean, `overlap` | accounts and wrapped keys (on disk); sessions (they hold their own jobs and keys); the `users` job (svcd holds it) | the job-to-account map: persisted in `/run/authd` (decided, S-D9, #6032), checked against INSPECT on `users` at start. Rate-limit counters: persisted beside it, or a swap resets a guesser's delay. Sessions' control channels: reconnect. An unlock typed during the gap waits for the reconnect |
+| authd | clean, `overlap` | accounts and wrapped keys (on disk); sessions (they hold their own jobs and keys); the `users` job (init holds it) | the job-to-account map: persisted in `/run/authd` (decided, S-D9, #6032), checked against INSPECT on `users` at start. Rate-limit counters: persisted beside it, or a swap resets a guesser's delay. Sessions' control channels: reconnect. An unlock typed during the gap waits for the reconnect |
 | resolvd | clean, `overlap` | `/etc/resolve.toml`, the lease's servers (re-read) | its cache, which refills |
 | netd | clean, live (`svc swap`) | its connections, sockets, caches, lease and app exchanges: the frozen netd serializes them into its successor, which adopts the NIC without a reset ([NETD_LIVE_SWAP.md](NETD_LIVE_SWAP.md) section 3) | a blackout of about 10 ms; a NIC with no resume (e1000e, igb, a steering virtio-net) refuses the swap, and `svc restart` drops state: clients see PEER_CLOSE and reconnect |
 | prismd | drops state, `stop-start` | nothing on screen | every surface: Prism clients reconnect and redraw. **Decided: a restarted prismd starts with every session locked** (S-D8, #6031): it can't know which were unlocked, and fail-closed costs a password |
@@ -1204,8 +1228,9 @@ init start a second one on `/etc/sshd`; that goes:
   `/etc/services`. The name `svcd.admin<dir>` (#7021) goes with the second
   svcd: there is one `svcd.admin`.
 
-`mode=login` starts svcd too, and `authd`, `prismd` and `resolvd` become
-manifests as §4.2 has them, so init no longer starts any service but svcd.
+`mode=login` starts this svcd too, authd's manifest moves from `/etc/logins`
+to `/etc/services`, and `prismd` and `resolvd` become manifests as §4.2 has
+them, so init no longer starts any service but svcd.
 
 **Decided (D8).** The names stay `svcd` and `svc`.
 

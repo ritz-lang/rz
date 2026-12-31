@@ -1,17 +1,18 @@
-# seat: the line between authd and a seat, and what authd and a session
-# are spawned holding.
+# seat: the line between authd and a seat, and what a session is spawned
+# holding.
 #
 # A seat is where people log in: prism-session on a display, or the text
-# console. On a display, init gives authd and prism-session the two ends of
-# a seat line. prism-session says Hello on it once, which tells authd its
-# pid, the only process it grants into. When a login starts a session,
-# authd grants prism-session the session's job (GRANT only, so it can hand
+# console. On a display, prism-session connects to `authd.seat`
+# (lib/callers.ritz), which makes the seat line, and says Hello on it once,
+# which tells authd its pid, the only process it grants into. When a login
+# starts a session, authd grants prism-session the session's job (GRANT only, so it can hand
 # display connections to the session's processes) and one end of a new
 # line whose other end the session holds, and says SessionStarted with
 # where both landed, the account's id and home, which the seat's elevation
 # log is attributed to and kept in, and the account's personal phrase, which
 # the seat's trusted prompt shows and no session is ever told. When the
 # session's job has ended it says SessionEnded, and the greeter comes back.
+# A session the seat cannot display it asks authd to end, with EndSession.
 # To check a password for a session, to unlock it or to elevate one of its
 # programs, the seat sends Unlock with the password typed, and authd answers
 # UnlockAnswer with whether it opens the account whose login made the job.
@@ -34,22 +35,6 @@ import lib.account { check_phrase }
 pub const MSG_AUTHD: u32 = 0x4144
 # The ipc message type of a seat-line message ('A' 'S').
 pub const MSG_SEAT: u32 = 0x4153
-
-# Where authd finds what init seeds it with (Command.seed_cap order): the
-# `users` job it creates sessions under, a NAMESPACE over the whole tree,
-# the CHANNEL capability it makes lines with, a RESOLVER for sessions, and
-# SERVE on `authd`, its login name (lib/callers.ritz). On a display, GRANT
-# on the seat's job follows, then SERVE on `authd.seat`; the kernel finds
-# each SERVE by its name. What authd seeds sessions from comes after these, found by type:
-# the source of each capability an account can be granted
-# (lib/session_grants.ritz), and the GPU, AUDIO and
-# WIFI.
-pub const AUTHD_SEED_USERS: u32 = 0
-pub const AUTHD_SEED_NAMESPACE: u32 = 1
-pub const AUTHD_SEED_CHANNEL: u32 = 2
-pub const AUTHD_SEED_RESOLVER: u32 = 3
-pub const AUTHD_SEED_SERVICE: u32 = 4
-pub const AUTHD_SEED_SEAT_JOB: u32 = 5
 
 # Where a session finds what authd seeds it with: its own job, the CHANNEL
 # capability, a RESOLVER, and on a display its line to the seat. The
@@ -88,6 +73,7 @@ enum SeatOp: u8
     Unlock = 4
     UnlockAnswer = 5
     Running = 6
+    EndSession = 7
 
 impl SeatOp
     # The length of the frame up to its variable part: the op byte and its
@@ -102,6 +88,7 @@ impl SeatOp
             Unlock => AFTER_JOB + 1         # job u64, password length u8
             UnlockAnswer => AFTER_JOB + 1   # job u64, verdict u8
             Running => RUNNING_IDS_AT       # the count, a u16
+            EndSession => AFTER_JOB         # job u64
 
 # A session authd started, as the seat is told of it. The handles are
 # where authd's grants landed in the seat's table.
@@ -176,6 +163,7 @@ pub enum SeatMessage
     Unlock(UnlockAsk)           # seat -> authd: check this password for the job's session
     UnlockAnswer(UnlockReply)   # authd -> seat
     Running(RunningJobs)        # authd -> seat, after each Hello: the sessions it runs
+    EndSession(u64)             # seat -> authd: end this job, a session it cannot display
 
 # Why a frame is not a seat message.
 pub enum SeatError
@@ -213,6 +201,7 @@ impl SeatMessage
             Unlock(_) => SeatOp.Unlock
             UnlockAnswer(_) => SeatOp.UnlockAnswer
             Running(_) => SeatOp.Running
+            EndSession(_) => SeatOp.EndSession
         let need: i64 = match self
             Unlock(ask) =>
                 if ask.password.len > MAX_UNLOCK_PASSWORD
@@ -239,6 +228,7 @@ impl SeatMessage
                 let after_home: i64 = put_counted(out, STARTED_HOME_LEN, s.home)
                 let _ = put_counted(out, after_home, s.phrase.unwrap_or(""))
             SessionEnded(job) => endian_write_u64_le(out, 1, job)
+            EndSession(job) => endian_write_u64_le(out, 1, job)
             Unlock(ask) =>
                 endian_write_u64_le(out, 1, ask.job)
                 out[AFTER_JOB] = ask.password.len as u8
@@ -286,8 +276,7 @@ pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
         Started => started_text_len(frame)?
         Running => (endian_read_u16_le(frame, 1) as i64) * JOB_ID_BYTES
         Hello => 0
-        Ended => 0
-        UnlockAnswer => 0
+        Ended | EndSession | UnlockAnswer => 0
     if frame.len != op.fixed_len() + variable
         return Err(SeatError.BadLength)
     match op
@@ -305,6 +294,7 @@ pub fn decode_seat(frame: [u8]) -> Result<SeatMessage, SeatError>
                 phrase: received_phrase(phrase)?,
             }))
         Ended => Ok(SeatMessage.SessionEnded(endian_read_u64_le(frame, 1)))
+        EndSession => Ok(SeatMessage.EndSession(endian_read_u64_le(frame, 1)))
         Unlock => Ok(SeatMessage.Unlock(UnlockAsk {
             job: endian_read_u64_le(frame, 1),
             password: strview_from_bytes(frame[AFTER_JOB + 1..frame.len]),

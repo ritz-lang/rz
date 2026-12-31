@@ -262,7 +262,7 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   - CHANNEL (create only), NAMESPACE and RESOLVER, inherited;
   - in a console session, the session's GPU, inherited: init and authd
     seed it into the session's first process with CAP_RIGHT_INHERIT, and
-    no service started by svcd holds it. A Prism session's root holds the
+    authd is the only service svcd lends it to. A Prism session's root holds the
     GPU without INHERIT: a program asks it for the GPU on its
     session-control line and gets a WRITE-only copy when the app registry
     lists `gpu` for it (prism `broker/session.ritz`);
@@ -280,8 +280,8 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   DISPLAY and INPUT are **never inherited**; a parent must seed them
   explicitly. Init seeds both to the display server. POWER and CLOCK are
   inherited only as a session's, like its GPU: init lends them, with
-  HYPERVISOR and SERVICE on netd, to authd and to the svcd sshd runs under,
-  which start login sessions, and gives the `mode=shell` console what an
+  HYPERVISOR and SERVICE on netd, to the svcds authd and sshd, which start
+  login sessions, run under, and gives the `mode=shell` console what an
   administrator's session has
   ([`../../indium/src/init_modes.ritz`](../../indium/src/init_modes.ritz)).
 - **Device capabilities** (IRQ, MMIO, BLOCK) and SHM objects are made
@@ -589,14 +589,15 @@ For QEMU it is an image per mode; for EC2 it is a GPT disk
 |---|---|
 | `mode=shell` | resolvd, then `rzsh` on the console, seeded POWER |
 | `mode=prism` / `prism-session` | the v1 desktop |
-| `mode=prism-v2` | the split session: prismd, authd, prism-session |
-| `mode=login` | authd, then `/bin/login` on the console; a login runs rzsh in its session's job |
+| `mode=prism-v2` | the split session: prismd, a svcd with authd, prism-session |
+| `mode=login` | a svcd with authd, then `/bin/login` on the console; a login runs rzsh in its session's job |
 | `mode=test [suite=NAME]` (the default) | the Tier-1 suite, then power-off |
 | `run=PATH ARGS...` | one program, then power-off |
 | `mode=prismd` / `client=PATH ARGS...` | prismd and one client (`prism_client`, or `PATH`), then power-off |
 
 An unknown word powers off rather than boot the wrong mode. Init restarts
-nothing. The kernel starts the first netd; svcd, beside the console modes,
+the svcds and nothing else: authd's is one of its own, on `/etc/logins`,
+from which authd is swapped with sessions open (SUPERVISOR.md §3.3). The kernel starts the first netd; svcd, beside the console modes,
 takes over from it and restarts it when it crashes. `resolvd` restarts itself
 ([`SUPERVISOR.md`](SUPERVISOR.md) has the plan).
 
@@ -623,8 +624,8 @@ takes over from it and restarts it when it crashes. `resolvd` restarts itself
 - **v2** (`mode=prism-v2`) separates the parts by capability:
   - `/bin/prismd`, the display server, gets DISPLAY and INPUT;
   - `/bin/prism-session`, the seat, gets the other end of a broker channel
-    (`Ready`, `Connect`, `Revoke`), authd's login channel and the seat line
-    to authd;
+    (`Ready`, `Connect`, `Revoke`) and CONNECT on authd's two names, for
+    its logins and for the seat line;
   - it runs `/bin/prism-greeter`, which logs a name and password in
     through authd and exits;
   - authd starts `/bin/session` in the login's job, which starts the

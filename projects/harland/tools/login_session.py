@@ -3,13 +3,13 @@
 
     login_session.py LOG TIMEOUT BOOT [--user NAME --password PASSWORD]
                      [--home new|kept] [--node NAME] [--second NAME]
-                     [--homeless NAME] -- QEMU_ARGV...
+                     [--homeless NAME] [--swap] -- QEMU_ARGV...
     login_session.py LOG TIMEOUT BOOT --locked NAME... -- QEMU_ARGV...
 
 QEMU's first serial port is connected to a unix socket this listens on, as
 shell_session.py does (its Console types a line at once). The session:
 
-  1. `login: ` appears: init started authd and /bin/login.
+  1. `login: ` appears: init started authd's svcd and /bin/login.
   2. The user (harland, unless --user) with a wrong password: `Login incorrect`, no sooner than
      authd's refusal delay (REJECT_DELAY_MS, 1 s) after Enter, and the
      prompt comes back.
@@ -69,6 +69,13 @@ shell_session.py does (its Console types a line at once). The session:
  15. With --homeless, the account NAME (password NAME), whose home its session
      cannot enter, logs in all the same: the session says why and that it
      starts in /, `pwd` prints `/`, and `exit` brings `login: ` back.
+
+ 16. With --swap, USER logs in and authd is swapped for a build signed as
+     authd's: the same shell goes on, the home stays open, and the new authd
+     says it took up the one session; the logout wipes the key and locks the
+     home, and it serves the next login. A build that never says it is ready
+     is aborted and authd runs on; a rollback brings the first build back,
+     which ends that session and serves one more.
 
 With --locked the boot is a `mode=shell` one: rzsh holds the whole tree and
 no one has logged in, so what stops it reading a home is the missing key
@@ -160,12 +167,23 @@ BACKGROUNDED = re.compile(r"\[\d+\] \d+")
 # A path in a home whose key is not held, and one outside the session's view.
 LOCKED = "Permission denied"
 NOT_IN_VIEW = "Operation not permitted"
+# authd_swap_check's steps: the sleep that asks for each, and what the console
+# must and must not say of it. A swap or a rollback's authd takes up the one
+# session that runs; an aborted one never starts to.
+TOOK_UP = r"authd: took up the kept run state: 1 sessions, 0 dropped, 0 watched"
+SWAPPED = r"\[svcd\] swapped authd pid \d+ for pid \d+ by overlap"
+SWAP_STEPS = {
+    "swap": (7001, [SWAPPED, r"authd: drained", TOOK_UP], []),
+    "unhealthy": (7002, [r"the unhealthy build stands by", r"aborted: the new build"],
+                  [SWAPPED, r"authd: drained", TOOK_UP, r"FAIL"]),
+    "rollback": (7003, [SWAPPED, r"authd: drained", TOOK_UP], []),
+}
 # What the kernel says as a home's key arrives: the home made, or opened.
 MADE = "its own dataset now"
 OPENED = "unlocked"
 ANSI = re.compile(r"\x1b\[[0-9;]*m")
 # Processes of the machine, which the login did not start.
-OTHERS = {"init", "resolvd", "authd", "login"}
+OTHERS = {"init", "resolvd", "svcd", "authd", "login"}
 PS_ROW = re.compile(r"\d+\t\d+\t[A-Z]+\t(\S+)")
 # dash redraws every 800 ms (projects/dash/lib/app.ritz REFRESH_MS); it is
 # read two of them at a time, until its figures are drawn or DASH_READS reads
@@ -221,7 +239,8 @@ def _printed(out: bytes | None) -> list[str] | None:
     lines = [ln.strip() for ln in text.split("\n")[1:]]
     if lines and is_prompt_line(lines[-1]):
         lines = lines[:-1]
-    return [ln for ln in lines if ln]
+    # The logins' svcd shares the console: it says when a swap's watch passed.
+    return [ln for ln in lines if ln and not ln.startswith("[svcd] ")]
 
 
 def dash_screen(out: bytes | None) -> list[str]:
@@ -263,7 +282,9 @@ def dash_missing(lines: list[str]) -> list[str]:
 
 class Session:
     def __init__(self, con: Console, timeout: float, boot: int, user: str, password: str,
-                 home: str, node: str | None, second: str | None, homeless: str | None):
+                 home: str, node: str | None, second: str | None, homeless: str | None,
+                 swap: bool = False):
+        self.swap = swap
         self.boot = boot
         self.keepsake = f"/home/{user}/keepsake"
         self.new_home = home == "new"
@@ -523,6 +544,8 @@ class Session:
             back = self.second_user(self.second)
         if back and self.homeless is not None:
             self.check_homeless(self.homeless)
+        if back and self.swap:
+            self.swaps()
         return 1 if self.failed else 0
 
     def refused(self, path: str, why: str, what: str) -> None:
@@ -585,6 +608,53 @@ class Session:
         self.refused(diary, LOCKED, f"{name}'s home reads as locked after his logout")
         return self.log_out(job)
 
+    def swaps(self) -> None:
+        """authd swapped, with USER logged in, to a build signed as authd;
+        to one that never says it is ready; and rolled back (src/
+        authd_swap_check.ritz, which each `sleep` typed here sets off). The
+        session goes on through each, and a login, a logout and the home key
+        work under every authd."""
+        job = self.log_in(self.user, OPENED)
+        if job is None or not self.swap_step("swap", job) or not self.log_out(job):
+            return
+        job = self.log_in(self.user, OPENED)
+        if job is None or not self.swap_step("unhealthy", job):
+            return
+        if not self.swap_step("rollback", job) or not self.log_out(job):
+            return
+        job = self.log_in(self.user, OPENED)
+        if job is not None:
+            self.log_out(job)
+
+    def swap_step(self, step: str, job: str) -> bool:
+        """One step of authd_swap_check, with the session of job `job` at its
+        prompt: what the console says of it, and that the session goes on."""
+        seconds, wanted, unwanted = SWAP_STEPS[step]
+        self.con.type_line("pid")
+        shell = PID.search(self.expect(PROMPT) or b"")
+        since = len(self.con.seen)
+        self.con.type_line(f"sleep {seconds} &")
+        ended = f"[authd_swap_check] {step}: ".encode()
+        self.expect(re.compile(re.escape(ended) + rb"(done|FAIL[^\r\n]*)"))
+        # What was still on its way, and the shell's prompt among it.
+        self.con.drain(0.5)
+        said = self.con.seen[since:]
+        ok = self.check(ended + b"done" in said, f"{step}: svcd did as it should", said)
+        for pattern in wanted:
+            found = re.search(pattern.encode(), said)
+            ok &= self.check(found is not None, f"{step}: the console says `{pattern}`", said)
+        for pattern in unwanted:
+            ok &= self.check(re.search(pattern.encode(), said) is None,
+                             f"{step}: it never says `{pattern}`", said)
+        self.con.type_line("pid")
+        after = PID.search(self.expect(PROMPT) or b"")
+        ok &= self.check(shell is not None and after is not None
+                         and shell.group(1) == after.group(1),
+                         f"{step}: the session of job {job} goes on, the same shell", said)
+        self.run_line(f"cat {self.keepsake}", lambda p: p == [KEEPSAKE_TEXT],
+                      f"{step}: its home is still open")
+        return ok
+
     def run_locked(self, users: list[str]) -> int:
         """A mode=shell boot: the whole tree, and no key."""
         out = self.expect(PROMPT)
@@ -642,6 +712,8 @@ def main(argv: list[str]) -> int:
                         help="a mode=shell boot, in which NAME's home reads as locked")
     parser.add_argument("--homeless", metavar="NAME",
                         help="an account (password NAME) whose home its session cannot enter")
+    parser.add_argument("--swap", action="store_true",
+                        help="swap authd while USER is logged in (tools/authd_swap_files.sh)")
     opts = parser.parse_args(argv[:split])
     qemu = argv[split + 1:]
     if not qemu:
@@ -670,7 +742,8 @@ def main(argv: list[str]) -> int:
             return 1
         with open(opts.log, "wb") as log:
             session = Session(Console(conn, log), opts.timeout, opts.boot, opts.user,
-                              opts.password, opts.home, opts.node, opts.second, opts.homeless)
+                              opts.password, opts.home, opts.node, opts.second, opts.homeless,
+                              opts.swap)
             return session.run_locked(opts.locked) if opts.locked else session.run()
     finally:
         if proc.poll() is None:

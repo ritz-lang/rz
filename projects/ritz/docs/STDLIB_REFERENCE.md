@@ -3639,6 +3639,7 @@ pub struct ChannelPair
 | `attach_wifi` | `fn() -> Result<CapHandle, Errno>` | The caller's exchange with the WiFi service. `Err(Perm)` without READ on a WiFi capability, `Err(NoDev)` when the service is not running, `Err(Again)` when its inbox is full |
 | `seeded_handle` | `fn(u32) -> CapHandle` | The handle spawn seed `i` lands at in a fresh table: index `i`, generation `i + 1` |
 | `seed_of_type` | `fn(u8) -> Option<CapHandle>` | The first of the caller's seeds it holds with that type: how a program started with exact capabilities finds what it was given by kind. `None` when no seed has it, and on Linux |
+| `nth_seed_of_type` | `fn(u8, i64) -> Option<CapHandle>` | The `n`th seed of that type, from 0, in the order they were seeded: how a program seeded several of one type, in an order its starter keeps, tells them apart. `None` past the last, and on Linux |
 | `seed_of_object` | `fn(u8, u64) -> Option<CapHandle>` | The first seed of that type on that object, as `NET_SERVICE_OBJECT` or `SERVICE_ANY_NAME`: how a program seeded two capabilities of one type tells them apart. `None` when no seed is that one, and on Linux |
 
 The rights are the kernel's `u32` constants: a channel endpoint carries
@@ -4369,12 +4370,15 @@ that is empty, longer than 64 bytes or not printable ASCII without spaces is
 | `is_service_name` | `fn(StrView) -> bool` | Whether a service can have the name |
 | `service_serve` | `fn(StrView) -> Result<u32, Errno>` | Serve the name: the service's id. `Err(Exist)` while another live process does, `Err(Perm)` without SERVE for it |
 | `service_standby` | `fn(StrView) -> Result<Seat, Errno>` | Serve the name, or wait to: `Seat.Active(id)` when nothing serves it, else `Seat.Standby(id)` until a handover. `Err(Exist)` when another standby waits |
-| `Seat.id` | `fn(self: @Seat) -> u32` | The service's id, whether the seat is `Active` or `Standby` |
 | `service_handover` | `fn(StrView) -> Result<(), Errno>` | Make the standby the active server in one step. `Err(NoDev)` without a live standby, `Err(Perm)` without HANDOVER |
 | `service_connect` | `fn(StrView) -> Result<CapHandle, Errno>` | A channel to the active server. `Err(NoDev)` when nothing serves the name, `Err(Again)` when its server has too many clients waiting, `Err(Perm)` without CONNECT, `Err(NoMem)` without room for the channel, `Err(Inval)` for the caller's own name |
 | `service_connect_within` | `fn(StrView, Duration) -> Result<CapHandle, Errno>` | `service_connect`, tried again for that long while it is `NoDev` or `Again`: how a client rides out its server's restart |
 | `service_narrow` | `fn(any: @CapHandle, name: StrView, rights: u32, grant: u32) -> Result<CapHandle, Errno>` | A capability for one name, from the one for every name: `rights` as far as `any` holds them, and the grant word its connections carry. `Err(Perm)` when `any` is another capability or lacks DERIVE, `Err(NoMem)` without room |
 | `service_seed` | `fn() -> Option<CapHandle>` | The registry capability among the program's seeds, for one name or for every name: what a supervisor passes on to a child it starts. `None` on Linux |
+
+| Method | Signature | Description |
+|--------|-----------|-------------|
+| `Seat.id` | `fn(self: @Seat) -> u32` | The service's id, whether the seat is `Active` or `Standby` |
 
 ```ritz
 import ritzlib.cap { CapHandle }

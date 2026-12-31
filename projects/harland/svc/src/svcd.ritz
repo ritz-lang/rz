@@ -4,7 +4,9 @@
 # and with CHANNEL, NAMESPACE, RESOLVER, DEVICE, QUEUE, VF, PAGER, SERVICE
 # on netd and SERVICE for any name, and nothing else. The svcd of the
 # system's services is lent DATASET too, and the svcd sshd runs under the
-# source of every account grant, for a manifest with `logins = true`. svcd
+# source of every account grant, for a manifest with `logins = true`. The
+# svcd authd runs under is lent the GPU and AUDIO besides, `users`, the job
+# sessions are made under, and on a display the job its seat runs in. svcd
 # reads every manifest in /etc/services, or in the directory its one
 # argument names (src/svc_manifest.ritz), and starts each service in a job
 # of its own under `system`, with exactly the capabilities its manifest
@@ -80,7 +82,7 @@
 
 import ritzlib.io { stdout_line_buffered }
 import ritzlib.cap {
-    CapHandle, seed_of_object, seed_of_type, seed_of_type_except, CAP_RIGHT_GRANT,
+    CapHandle, seed_of_object, seed_of_type, nth_seed_of_type, CAP_RIGHT_GRANT,
     CAP_TYPE_CHANNEL, CAP_TYPE_NAMESPACE,
     CAP_TYPE_RESOLVER, CAP_TYPE_DEVICE, CAP_TYPE_QUEUE, CAP_TYPE_VF, CAP_TYPE_WIFI, CAP_TYPE_GPU,
     CAP_TYPE_AUDIO,
@@ -135,7 +137,8 @@ import svcd_binary {
 }
 import lib.grants { GRANTS, Grant }
 import lib.session_grants {
-    SESSION_DEVICES, SessionCap, SessionDevice, USERS_RIGHTS, session_cap, source_rights,
+    SEAT_JOB_RIGHTS, SESSION_DEVICES, SessionCap, SessionDevice, USERS_RIGHTS, session_cap,
+    source_rights,
 }
 import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_us }
 import svcd_admin { AdminRequest, Callers, answer, callers_new }
@@ -150,6 +153,9 @@ const MANIFEST_SUFFIX: StrView = ".toml"
 # it and passing that on to them, never ending or listing it.
 const SERVICE_JOB_RIGHTS: u32 = JOB_RIGHT_SPAWN | JOB_RIGHT_GRANT | JOB_RIGHT_DERIVE
 const EXIT_NO_SYSTEM_JOB: i32 = 2
+# Which of the jobs init seeds svcd with is which, after `system`, the first.
+const USERS_JOB_SEED: i64 = 1
+const SEAT_JOB_SEED: i64 = 2
 # The exit code svcd records for a service whose exit it could not collect.
 const EXIT_LOST: i32 = -1
 # How often svcd looks for Ready on the page of a service starting.
@@ -160,6 +166,7 @@ const READY_POLL_MS: i64 = 20
 struct Holdings
     system: Job
     users: Option<CapHandle>    # the job login sessions run under: lent by init, held by init
+    seat: Option<CapHandle>     # the job a display's seat runs in, lent on a display alone
     namespace: Option<CapHandle>
     channel: Option<CapHandle>
     resolver: Option<CapHandle>
@@ -223,6 +230,7 @@ enum SeedKind
     Logins(Grant)               # what an account may be granted (`logins = true`)
     Device(SessionDevice)       # what every session may have (`logins = true`)
     Users                       # the job sessions are made under (`logins = true`)
+    Seat                        # the job a display's seat runs in (`logins = true`)
 
 impl SeedKind
     fn word(self: SeedKind) -> StrView
@@ -231,6 +239,7 @@ impl SeedKind
             Logins(grant) => grant.word()
             Device(device) => device.word()
             Users => "users"
+            Seat => "seat job"
 
 # Why a service did not start.
 enum StartError
@@ -709,12 +718,13 @@ impl Seed
                     Dataset | Pager | Job | Network => self.source.narrow(rights)
             Logins(_) => self.source.narrow(rights)
             Device(_) => self.source.narrow(rights)
-            Users => self.source.narrow(rights)
+            Users | Seat => self.source.narrow(rights)
 
 # The manifest's caps, each matched to the handle svcd gives it from, then
 # for a service that starts logins what its LoginService is lent: the
-# source of every account grant, and for authd every session device and
-# `users`:
+# source of every account grant, and for authd every session device,
+# `users` and, when svcd holds it, the seat's job, in that order, by which
+# the service tells the two jobs apart:
 # NotHeld for a kind svcd holds none of, before anything is made.
 fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, StartError>
     var seeds: Vec<Seed> = vec_new<Seed>()
@@ -747,6 +757,11 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
             Some(source) =>
                 seeds.push(Seed { kind: SeedKind.Users, source: source, rights: USERS_RIGHTS })
             None => return Err(StartError.NotHeld(SeedKind.Users))
+    if service.lends_seat_job()
+        match holdings.seat
+            Some(source) =>
+                seeds.push(Seed { kind: SeedKind.Seat, source: source, rights: SEAT_JOB_RIGHTS })
+            None => pass
     Ok(seeds)
 
 # Start `program`, `manifest`'s or svcd's copy of a verified binary, in a
@@ -1988,12 +2003,10 @@ pub fn main(args: Span<StrView>) -> i32
         None =>
             print("[svcd] no system job to start services in\n")
             return EXIT_NO_SYSTEM_JOB
-    let users: Option<CapHandle> = match system.object_id()
-        Some(id) => seed_of_type_except(CAP_TYPE_JOB, id)
-        None => None
     let holdings: Holdings = Holdings {
         system: Job.from_handle(system),
-        users: users,
+        users: nth_seed_of_type(CAP_TYPE_JOB, USERS_JOB_SEED),
+        seat: nth_seed_of_type(CAP_TYPE_JOB, SEAT_JOB_SEED),
         namespace: seed_of_type(CAP_TYPE_NAMESPACE),
         channel: seed_of_type(CAP_TYPE_CHANNEL),
         resolver: seed_of_type(CAP_TYPE_RESOLVER),
