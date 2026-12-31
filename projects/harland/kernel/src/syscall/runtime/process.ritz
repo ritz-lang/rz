@@ -65,16 +65,17 @@ import syscall.runtime.argv {
     ArgsLayout, CMDLINE_BYTES, CaptureError, SpawnArgs, UserStrings, argv_capture, args_footprint,
     args_layout, cmdline_pack, env_capture
 }
+import proc.context { SchedClass }
 import proc.job { GroupEnd, GroupOwner }
 import proc.table {
     Proc, BLOCK_CHILD, WAIT_ANY_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset,
     proc_enter_init, proc_current, proc_current_pid, proc_current_slot,
     proc_set_image_bias, proc_image_bias, proc_set_program, proc_take_program,
     proc_at, proc_is_init, proc_new_child, proc_start, proc_abort_child,
-    proc_block, proc_exit_current, proc_child_status, proc_wait,
+    proc_block, proc_unblock_current, proc_exit_begin, proc_child_status, proc_wait,
     proc_mark_exit, proc_reap_status_current,
-    proc_set_home, proc_set_class, proc_class, SchedClass, proc_services_homed,
-    proc_hold, proc_held_child,
+    proc_set_home, proc_set_class, proc_class, proc_services_homed,
+    proc_hold, proc_held_child, proc_start_held, proc_table_irqsave,
     proc_slot_of, proc_state, proc_set_name, proc_set_cmdline,
     PROC_NEW, PROC_BSP_CPU, MarkError, proc_reap_pending, proc_runnable_homed, proc_job,
     proc_set_job, proc_account, proc_count_in_job
@@ -145,6 +146,7 @@ fn reclaim_frames() -> bool
 pub fn process_create_init()
     if proc_current() != 0 as *Proc
         return
+    proc_table_irqsave(true)
     proc_table_reset()
     pmm_set_reclaim(reclaim_frames)
     filefault_init()
@@ -698,6 +700,10 @@ fn wait_for_child(pid: u64, code: *i64) -> i32
     var st: i32 = proc_child_status(pid, code)
     while st == PROC_CHILD_LIVE and not proc_reap_pending(proc_current())
         proc_block(BLOCK_CHILD, pid)
+        # The child, or a kill, on another CPU may have come before the
+        # announcement and woken nobody.
+        if proc_child_status(pid, code) != PROC_CHILD_LIVE or proc_reap_pending(proc_current())
+            proc_unblock_current()
         sched_block()
         st = proc_child_status(pid, code)
     enable_interrupts()
@@ -852,7 +858,7 @@ fn sys_exit_impl(code: i32) -> i64
         let slot: i32 = proc_current_slot()
         g_jobs.add_cpu_ns(proc_account(slot), proc_own_cpu_ns_now(slot))
         disable_interrupts()
-        proc_exit_current(code as i64)
+        proc_exit_begin(code as i64)
         # The groups it made to end with it begin to, their processes told
         # to exit.
         job_end_with_creator(me.pid)
@@ -1127,29 +1133,22 @@ pub fn sys_spawn_io_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
 
 # Child `pid`, just built and not started, waits for the caller's spawn_start.
 fn hold_for_parent(pid: u64)
-    disable_interrupts()
     match proc_slot_of(pid)
         Some(slot) => proc_hold(slot)
         None => pass
-    enable_interrupts()
 
 # spawn_start(pid): the caller's child `pid`, spawned with SPAWN_STOPPED,
 # runs from its first instruction, homed as its class places it among what
 # runs now. 0, or Errno.Srch when `pid` is no child held for the caller: one
 # already started, told to exit, or another process's.
 pub fn sys_spawn_start_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
-    # A Ctrl-C from its handler may start the child, to exit, at any other time.
-    disable_interrupts()
     let slot: i32 = match proc_held_child(rdi)
         Some(i) => i
-        None =>
-            enable_interrupts()
-            return Errno.Srch as i64
+        None => return Errno.Srch as i64
     let placement: Placement = placement_of(proc_class(slot))
-    proc_set_home(slot, service_home(placement, rdi, spawn_home(false, placement)))
-    proc_start(slot)
-    enable_interrupts()
-    0
+    let home: i32 = service_home(placement, rdi, spawn_home(false, placement))
+    # A kill may have started it, to exit, since it was looked up.
+    if proc_start_held(rdi, home) then 0 else Errno.Srch as i64
 
 # The home of child `pid`, placed at `home`: a marked service that holds a
 # DEVICE capability with ASSIGN on the device the kernel keeps a CPU for
@@ -1301,6 +1300,10 @@ pub fn sys_wait_any_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
     var state: ChildSet = child_set_state(pids)
     while is_live(@state) and not proc_reap_pending(proc_current())
         proc_block(BLOCK_CHILD, WAIT_ANY_CHILD)
+        # As in wait_for_child.
+        let seen: ChildSet = child_set_state(pids)
+        if not is_live(@seen) or proc_reap_pending(proc_current())
+            proc_unblock_current()
         sched_block()
         state = child_set_state(pids)
     enable_interrupts()
