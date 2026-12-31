@@ -4882,8 +4882,12 @@ fn host_clock_of(clock: u64) -> Option<i64>
         return Some(CLOCK_REALTIME)
     if id == CLOCK_MONOTONIC or id == CLOCK_MONOTONIC_RAW or id == CLOCK_MONOTONIC_COARSE
         return Some(CLOCK_MONOTONIC)
-    if id == CLOCK_BOOTTIME
+    # The alarm clocks read as their own clocks; lx has no suspend for
+    # them to wake it from.
+    if id == CLOCK_BOOTTIME or id == CLOCK_BOOTTIME_ALARM
         return Some(CLOCK_MONOTONIC)
+    if id == CLOCK_REALTIME_ALARM
+        return Some(CLOCK_REALTIME)
     None
 
 # Set the island's CLOCK_REALTIME, the one settable clock. Absolute
@@ -6036,6 +6040,10 @@ fn linux_membarrier(cmd: u64, flags: u64) -> i64
                     bump_changes()
                     shoot_down(Some(read_cr3()))
                     0
+                Barrier.Everywhere =>
+                    bump_changes()
+                    shoot_down(None)
+                    0
         Err(e) =>
             match e
                 BarrierError.Unknown => EINVAL
@@ -6684,12 +6692,21 @@ fn end_running_thread(slot: i64)
     if g_tasks[slot].trace.traced()
         tell_tracer(slot, ChildState.Zombie)
 
+const ARCH_GET_CPUID: u64 = 0x1011
+const ARCH_SET_CPUID: u64 = 0x1012
+
 fn linux_arch(code: u64, addr: u64) -> i64
     if code == ARCH_SET_FS
         if task_ok(g_cur)
             g_tasks[g_cur].fs_base = addr
         load_fs_base(addr)
         return 0
+    # lx gives no CPUID faulting: CPUID always runs, and may not be made
+    # to fault, as on a CPU without cpuid_fault.
+    if code == ARCH_GET_CPUID
+        return 1
+    if code == ARCH_SET_CPUID
+        return ENODEV
     if code == ARCH_GET_FS
         let base: u64 = rdmsr(MSR_FS_BASE)
         match output_page(addr, 8)
@@ -16171,6 +16188,8 @@ const SIGSTOP_BIT: u64 = 0x40000
 const SIGKILL_BIT: u64 = 0x100
 const CLOCK_REALTIME: i64 = 0
 const CLOCK_BOOTTIME: i64 = 7
+const CLOCK_REALTIME_ALARM: i64 = 8
+const CLOCK_BOOTTIME_ALARM: i64 = 9
 const CLOCK_MONOTONIC_RAW: i64 = 4
 const CLOCK_REALTIME_COARSE: i64 = 5
 const CLOCK_MONOTONIC_COARSE: i64 = 6
@@ -16539,6 +16558,9 @@ fn render(node: Node, subject: Subject) -> i64
                     let name: StrView = g_tasks[slot].persona.name()
                     format_into(@&out, "{name}\n")
                 ProcLoadavg => write_loadavg(@&out, load_counts())
+                ProcTimerSlack =>
+                    let slack: u64 = g_tasks[slot].persona.timer_slack_ns
+                    format_into(@&out, "{slack}\n")
                 ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => unreachable("fixed text renders above")
                 ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname => unreachable("fixed text renders above")
                 ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory does not render")
@@ -16678,7 +16700,7 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         DevZero | DevFull => read_zeros(va, count)
         DevRandom | DevUrandom => linux_getrandom(va, count, 0)
         ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => read_rendered(fd, node, va, count)
-        ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname => read_rendered(fd, node, va, count)
+        ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname | ProcTimerSlack => read_rendered(fd, node, va, count)
         ProcPagemap => read_pagemap(fd, va, count)
         ProcMem => move_mem(fd, va, count, MemWay.Read)
         ProcAuxv => read_auxv(fd, va, count)
@@ -16708,7 +16730,7 @@ fn write_synth(fd: i64, count: u64) -> i64
                 DevFull => ENOSPC
                 ProcMem => EINVAL
                 ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcPagemap | ProcAuxv | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => EBADF
-                ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname => EBADF
+                ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname | ProcTimerSlack => EBADF
                 ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard | EtcPasswd | EtcGroup => EBADF
                 ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
                 Dev | DevPts | Sys | SysFs | SysCgroup => EBADF
@@ -16753,7 +16775,7 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
             host_open(kept, flags, mode)
         ProcMem | ProcAuxv | ProcMaps => open_inspecting(node, n, flags)
         ProcStatus | ProcStat | ProcStatm | ProcSmaps | ProcPagemap | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => install_node(node, n, flags)
-        ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname => install_node(node, n, flags)
+        ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern | ProcOsrelease | ProcVersion | ProcDomainname | ProcTimerSlack => install_node(node, n, flags)
         ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => install_node(node, n, flags)
         ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n, flags)
         Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n, flags)
@@ -16799,8 +16821,7 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].umask = g_tasks[parent].umask
     g_tasks[child].terminal = g_tasks[parent].terminal
     g_tasks[child].creds = g_tasks[parent].creds
-    g_tasks[child].persona = g_tasks[parent].persona
-    g_tasks[child].persona.pdeathsig = 0
+    g_tasks[child].persona = g_tasks[parent].persona.for_child()
     g_tasks[child].real_timer = TimerFd.new()
     g_tasks[child].cpu_timers = [TimerFd.new(); CPU_TIMERS]
     g_tasks[child].cpu_warned = None
@@ -18694,14 +18715,25 @@ fn get_groups(c: @Creds, size: u64, va: u64) -> i64
             return wrote
     c.ngroups
 
+const NGROUPS_MAX: u64 = 65536
+
+# setgroups, in Linux's order: EPERM, then EINVAL past NGROUPS_MAX, then
+# EFAULT for a list it cannot read. A list longer than lx keeps
+# (NGROUPS_CAP) is ENOMEM, as Linux answers a group_info it cannot get.
 fn set_groups(creds: Creds, size: u64, va: u64) -> i64
-    if size > (NGROUPS_CAP as u64)
+    if not creds.privileged()
+        return EPERM
+    if size > NGROUPS_MAX
         return EINVAL
     var list: [NGROUPS_CAP]u32 = [0; NGROUPS_CAP]
     for i in 0..(size as i64)
         match user_u32(va + ((i * 4) as u64))
-            Some(g) => list[i] = g
+            Some(g) =>
+                if i < NGROUPS_CAP
+                    list[i] = g
             None => return EFAULT
+    if size > (NGROUPS_CAP as u64)
+        return ENOMEM
     var c: Creds = creds
     let all: [u32] = @list
     let r: Result<(), CredError> = c.set_groups(all.to(size as i64))
@@ -18752,6 +18784,10 @@ fn linux_prctl(option: u64, arg2: u64) -> i64
             if arg2 > CAP_LAST_CAP
                 return EINVAL
             1
+        SetTimerSlack(ns) =>
+            g_tasks[g_cur].persona.set_timer_slack(ns)
+            0
+        GetTimerSlack => g_tasks[g_cur].persona.timer_slack_ns as i64
 
 fn store_limit(va: u64, limit: Limit) -> i64
     if va == 0
@@ -18964,11 +19000,11 @@ fn linux_set_affinity(pid: u64, size: u64, va: u64) -> i64
     let take: i64 = if size < CPU_MASK_BYTES then size as i64 else CPU_MASK_BYTES as i64
     if take > 0 and copy_from_user(va, @raw, take) < 0
         return EFAULT
+    if not g_tasks[g_cur].creds.may_schedule(@g_tasks[slot].creds)
+        return EPERM
     let want: u64 = u64_at(@raw, 0) & online_cpus()
     if want == 0
         return EINVAL
-    if not may_kill(slot, 0)
-        return EPERM
     g_tasks[slot].affinity = want
     let cpu: i64 = g_run[slot].vcpu
     if slot == g_cur or allowed_on(want, cpu)
