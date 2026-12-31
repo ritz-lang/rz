@@ -6337,6 +6337,64 @@ static void test_truncated_mapping(void) {
     sys1(SYS_unlink, path);
 }
 
+#define CLONE_VM_K 0x100
+#define CLONE_PARENT_SETTID_K 0x100000
+
+static char vm_stack[16384] __attribute__((aligned(16)));
+static volatile int vm_word;
+
+/* clone(`flags`) onto `stack_top`: the child calls `fn`, which does not
+   return, on its own stack. */
+static i64 clone_on_stack(u64 flags, void *stack_top, void *ptid, void (*fn)(void)) {
+    i64 ret;
+    register i64 r10 __asm__("r10") = 0;
+    register i64 r8 __asm__("r8") = 0;
+    __asm__ __volatile__(
+        "syscall\n\t"
+        "test %%rax, %%rax\n\t"
+        "jnz 1f\n\t"
+        "call *%%rbx\n\t"
+        "mov $60, %%eax\n\t"
+        "xor %%edi, %%edi\n\t"
+        "syscall\n\t"
+        "1:\n\t"
+        : "=a"(ret)
+        : "a"(SYS_clone), "D"(flags), "S"(stack_top), "d"(ptid), "r"(r10), "r"(r8), "b"(fn)
+        : "rcx", "r11", "memory");
+    return ret;
+}
+
+static void vm_child_store(void) {
+    vm_word = 42;
+    sys1(SYS_exit, 0);
+}
+
+static void vm_child_exec(void) {
+    char *argv[] = {"c6test", "kept-byte", 0};
+    char *envp[] = {0};
+    sys3(SYS_execve, "/proc/self/exe", argv, envp);
+    sys1(SYS_exit, 9);
+}
+
+/* LTP's clone08: CLONE_VM without CLONE_VFORK, a process that shares its
+   parent's memory while both run; an exec gives it memory of its own and
+   leaves the parent's be. */
+static void test_clone_vm(void) {
+    vm_word = 0;
+    int ptid = 0;
+    i64 child = clone_on_stack(CLONE_VM_K | CLONE_PARENT_SETTID_K | SIGCHLD_EXIT,
+                               vm_stack + sizeof(vm_stack), &ptid, vm_child_store);
+    int status = status_of(child);
+    check("CLONE_VM shares the parent's memory",
+          child > 0 && status == 0 && vm_word == 42 && ptid == child, status);
+    child = clone_on_stack(CLONE_VM_K | SIGCHLD_EXIT, vm_stack + sizeof(vm_stack), 0,
+                           vm_child_exec);
+    status = status_of(child);
+    /* kept-byte exits with kept_page's first byte as built: 1. */
+    check("a CLONE_VM child's exec leaves the parent's memory", status == (1 << 8) && vm_word == 42,
+          status);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -6362,6 +6420,7 @@ int main(void) {
     test_tsc_mode();
     test_futex_waitv();
     test_truncated_mapping();
+    test_clone_vm();
     test_futex();
     test_dev();
     test_proc();
