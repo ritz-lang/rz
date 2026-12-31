@@ -53,6 +53,7 @@ LOCAL_MODULES = {
     "fde_session",  # projects/indium/tools/fde_session.py, the encrypted boot's driver
     "imds_fixture",  # projects/indium/tools/imds_fixture.py, the EC2 metadata of the setup boots
     "setup_session",  # projects/indium/tools/, the first-boot setup driver
+    "acceptance_session",  # projects/indium/tools/, the acceptance walk's driver
     "indium_run_session",  # projects/indium/tools/, the installed run's driver
     "disk_session",  # projects/rperf/tools/, the disk bench's driver
     "manifest",  # projects/ritz/manifest.py, the ritz.toml schema

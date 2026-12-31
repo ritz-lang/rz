@@ -195,9 +195,11 @@ def test_gate_coverage_is_documented_where_main_yml_points():
     # ritz0-os builds the OS a second time, with ritz0: release tier only,
     # so run-gate.sh adds it only to a release-tier gate.
     # full-run-report files the scheduled run's red verdict, which no gate has.
+    # indium-acceptance builds the release image, a second build of the OS;
+    # the boots it chains run on every train, each on build-all's image.
     not_gated = {"ritz0-os", "release-seed", "full-run-report", "read-set-audit", "gitea-push", "builder-fleet", "builder-watch",
                  "builder-packages", "builder-image", "builder-matrix",
-                 "deckard-monorepo", "deckard-monorepo-guest"}
+                 "deckard-monorepo", "deckard-monorepo-guest", "indium-acceptance"}
     for job, row in rows.items():
         gated = row.split("|")[2].strip()
         assert gated.startswith("no" if job in not_gated else "yes"), row
@@ -317,6 +319,37 @@ def test_only_the_toolchain_job_builds_a_compiler():
         assert "needs" not in jobs[job], job
         assert not [s for s in jobs[job]["steps"]
                     if re.search(r"\./rz\b|\bmake\b", str(s.get("run", "")))], job
+
+
+@pytest.mark.unit
+def test_the_acceptance_job_walks_the_release_and_hands_on_its_sums():
+    """AGAST #6498: `indium-acceptance` builds the disk `make release` makes,
+    walks that disk, and only then uploads its SHA256SUMS, which the release
+    job (#6491), needing this one by name, holds its own build to."""
+    import ci_local
+
+    job = yaml.safe_load((WORKFLOWS / "main.yml").read_text())["jobs"]["indium-acceptance"]
+    assert job["needs"] == ["toolchain"]
+    # A push to main, every tag, the daily run and a dispatch; not the spec tier.
+    assert job["if"] == ci_local.SPEC_MARKER
+    steps = job["steps"]
+    # The version is the tag's, or counted from the last one.
+    assert steps[0]["with"]["fetch-depth"] == 0
+    names = [s.get("name") for s in steps]
+    build = steps[names.index("Build the release image")]
+    walk = steps[names.index("Walk the daily-driver path on the release image")]
+    sums = steps[names.index("Upload the walked release's SHA256SUMS")]
+    assert build["run"] == "make -C projects/indium release"
+    # Only an indium-v* tag is a release; anything else builds a dev version.
+    assert build["env"]["RELEASE_DEV"] == "${{ startsWith(github.ref, 'refs/tags/indium-v') && '0' || '1' }}"
+    assert "bash projects/indium/tools/test_acceptance_boot.sh" in walk["run"]
+    # `tee` must not hide the walk's exit code.
+    assert walk["run"].startswith("set -o pipefail\n")
+    assert names.index("Build the release image") < names.index(walk["name"]) < names.index(sums["name"])
+    assert "if" not in walk and "if" not in sums
+    assert sums["with"] == {"name": "indium-acceptance-sums",
+                            "path": "projects/indium/dist/indium-*/SHA256SUMS",
+                            "if-no-files-found": "error"}
 
 
 @pytest.mark.unit

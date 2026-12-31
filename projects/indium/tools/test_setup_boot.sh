@@ -24,7 +24,7 @@
 #
 #   cloud      setup=ec2 on a plain disk: the launch key logs in over ssh as
 #              indium, the machine has the instance's name, another key does
-#              not log in
+#              not log in, and indium may not make virtual machines
 #   cloud2     the same disk with no metadata service: the key still logs in
 #   cloud3     the same disk on a machine with no IOMMU, as an EC2 instance
 #              is: /bin/netd owns the NIC with trusted DMA, /sys/boot/dma
@@ -177,6 +177,7 @@ boot ask
 # --- EC2 ---------------------------------------------------------------
 ssh-keygen -q -t ed25519 -N "" -C launch -f "$WORK/launch" || setup_error "ssh-keygen failed"
 ssh-keygen -q -t ed25519 -N "" -C other -f "$WORK/other" || setup_error "ssh-keygen failed"
+NOT_GRANTED="this login may not make virtual machines, which Linux runs in"
 CLOUD_NAME=ip-169-254-169-15.ec2.internal
 IMDS_LOG="$WORK/imds.log"
 # slirp runs the command itself (searching PATH, parsing it as a shell
@@ -195,7 +196,7 @@ SSH=(ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/nul
 # ending with NETDEV_OPTIONS (",opt=..."), on the machine with an IOMMU or
 # without one (IOMMU on|off), and log in with the launch key.
 cloud_boot() {
-    local log="$LOGS/setup-$1.log" port got name netdev i dma want_dma=isolated
+    local log="$LOGS/setup-$1.log" port got name vm netdev i dma want_dma=isolated
     [ "$3" = off ] && want_dma=trusted
     echo "--- boot: $1"
     port=$(python3 -I -c 'import socket
@@ -233,6 +234,11 @@ print(s.getsockname()[1])')
     timeout 120 "${SSH[@]}" -p "$port" -i "$WORK/other" indium@127.0.0.1 true 2>/dev/null
     [ "$?" -eq 255 ] || { echo "FAIL: another key logged in"; checked "$log" 1; }
     echo "PASS: another key does not"
+    vm=$(timeout 120 "${SSH[@]}" -p "$port" -i "$WORK/launch" indium@127.0.0.1 linux uname -a 2>&1)
+    got=$?
+    [ "$got" -eq 125 ] && [[ $vm == *"$NOT_GRANTED"* ]] \
+        || { echo "FAIL: indium's \`linux\` exited $got and said '$vm', not '$NOT_GRANTED'"; checked "$log" 1; }
+    echo "PASS: indium has no HYPERVISOR"
     stop_qemu
     checked "$log" 0
 }
