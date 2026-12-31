@@ -1,11 +1,12 @@
 # $ANTHROPIC_BASE_URL: the default when it is unset or empty, an
-# https://host[:port] origin when it is set, and each value refused.
+# https://host[:port] origin or an http:// one on this machine when it is
+# set, and each value refused.
 import ritzlib.net_addr { IpAddr, Ipv4Addr, Ipv6Addr }
 import ritzlib.option { Option }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
-import lib.api_origin { ApiOrigin, OriginFault, anthropic_origin, api_origin }
+import lib.api_origin { ApiOrigin, OriginFault, Scheme, anthropic_origin, api_origin }
 
 # The origin `text` names. Fails the calling test when it is refused.
 [[test_helper]]
@@ -20,6 +21,7 @@ fn fault_name(fault: OriginFault) -> StrView
     match fault
         OriginFault.Malformed(_) => "malformed"
         OriginFault.NotHttps => "not https"
+        OriginFault.PlainHttp => "plain http"
         OriginFault.HasPath => "has a path"
         OriginFault.NoHost => "no host"
         OriginFault.InvalidPort => "invalid port"
@@ -109,9 +111,56 @@ fn test_api_origin_allows_a_trailing_slash() -> i32
     assert local.port == 44321, "the port before the slash"
     0
 
+fn is_plain(origin: @ApiOrigin) -> bool
+    match origin.scheme
+        Scheme.Http => true
+        Scheme.Https => false
+
 [[test]]
-fn test_api_origin_refuses_a_scheme_other_than_https() -> i32
-    assert refusal("http://proxy.example").eq("not https"), "plain http"
+fn test_api_origin_takes_plain_http_on_this_machine() -> i32
+    let local: ApiOrigin = origin_of("http://127.0.0.1:8000")
+    assert is_plain(@local), "http is not TLS"
+    assert local.port == 8000, "the port"
+    let header: String = local.host_header()
+    assert header.as_view().eq("127.0.0.1:8000"), "the Host header"
+    let other: ApiOrigin = origin_of("http://127.8.9.10")
+    assert is_plain(@other), "all of 127.0.0.0/8 is this machine"
+    assert other.port == 80, "http's port"
+    let bare: String = other.host_header()
+    assert bare.as_view().eq("127.8.9.10"), "port 80 is left out of the Host header"
+    let six: ApiOrigin = origin_of("http://[::1]:8000")
+    assert is_plain(@six), "IPv6 loopback"
+    let secure: ApiOrigin = origin_of("https://127.0.0.1:8000")
+    assert not is_plain(@secure), "https stays TLS on loopback"
+    0
+
+[[test]]
+fn test_api_origin_localhost_is_loopback_without_a_lookup() -> i32
+    let origin: ApiOrigin = origin_of("http://localhost:8000")
+    assert is_plain(@origin), "http is not TLS"
+    let want: IpAddr = IpAddr.V4(Ipv4Addr.localhost())
+    match origin.address
+        Some(ip) =>
+            assert ip.equals(@want), "127.0.0.1"
+        None =>
+            assert false, "a resolver could send localhost elsewhere"
+    let header: String = origin.host_header()
+    assert header.as_view().eq("localhost:8000"), "the Host header keeps the name"
+    0
+
+[[test]]
+fn test_api_origin_refuses_plain_http_to_another_machine() -> i32
+    assert refusal("http://proxy.example").eq("plain http"), "a name"
+    assert refusal("http://10.0.2.2:8000").eq("plain http"), "a private address"
+    assert refusal("http://0.0.0.0:8000").eq("plain http"), "the wildcard address"
+    assert refusal("http://localhost.example").eq("plain http"), "localhost as a prefix"
+    assert refusal("http://127.0.0.1.example").eq("plain http"), "loopback as a prefix"
+    assert refusal("http://localhost@proxy.example").eq("has a path"), "localhost as userinfo"
+    assert refusal("http://127.0.0.1:8000/v1").eq("has a path"), "loopback with a path"
+    0
+
+[[test]]
+fn test_api_origin_refuses_a_scheme_other_than_http_or_https() -> i32
     assert refusal("ftp://proxy.example").eq("not https"), "another scheme"
     assert refusal("proxy.example").eq("not https"), "no scheme"
     assert refusal("localhost:8080").eq("not https"), "host:port reads as a scheme"

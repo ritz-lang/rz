@@ -1,11 +1,13 @@
 # api_origin: where the Messages API is, from $ANTHROPIC_BASE_URL.
 #
 # Claude Code's variable. Unset or empty is https://api.anthropic.com. A set
-# value is an `https://host[:port]` origin, with at most a trailing `/`.
+# value is an `https://host[:port]` origin, with at most a trailing `/`, or
+# an `http://` one on this machine: a request carries a bearer and the
+# conversation, so plain HTTP never leaves the host.
 # The host is the TLS server name, the Host header and the name looked up;
 # an IP literal host is its own address and is never looked up.
 
-import ritzlib.net_addr { IpAddr }
+import ritzlib.net_addr { IpAddr, Ipv4Addr }
 import ritzlib.option { Option }
 import ritzlib.os.env { env_get }
 import ritzlib.result { Result }
@@ -16,14 +18,30 @@ import ritzlib.url { Url, UrlError }
 pub const BASE_URL_VAR: StrView = "ANTHROPIC_BASE_URL"
 
 const DEFAULT_HOST: StrView = "api.anthropic.com"
+const LOCALHOST: StrView = "localhost"
 const HTTPS: StrView = "https"
+const HTTP: StrView = "http"
 const HTTPS_PORT: u16 = 443
+const HTTP_PORT: u16 = 80
 const SCHEME_END: StrView = "://"
+
+# How a request reaches the origin.
+pub enum Scheme
+    Https
+    Http                        # no TLS; only to a loopback address
+
+impl Scheme
+    # The port a URL of this scheme leaves out.
+    fn default_port(self: Scheme) -> u16
+        match self
+            Scheme.Https => HTTPS_PORT
+            Scheme.Http => HTTP_PORT
 
 # Why a value of $ANTHROPIC_BASE_URL is not an API origin.
 pub enum OriginFault
     Malformed(UrlError)         # not a URL at all
-    NotHttps                    # no scheme, or one other than https
+    NotHttps                    # no scheme, or one other than https and http
+    PlainHttp                   # http to a host that is not this machine
     HasPath                     # a path, query, fragment or userinfo besides host[:port]
     NoHost
     InvalidPort                 # empty, not a number, 0, or above 65535
@@ -43,20 +61,23 @@ impl OriginError
                 let why: String = e.describe()
                 format_into(@&out, "is not a URL: {why.as_view()}")
             OriginFault.NotHttps => out.push_str("is not an https:// URL")
+            OriginFault.PlainHttp =>
+                out.push_str("is http:// to another machine: use https://, or tunnel to localhost")
             OriginFault.HasPath => out.push_str("is more than https://host[:port]")
             OriginFault.NoHost => out.push_str("names no host")
             OriginFault.InvalidPort => out.push_str("has a port that is not 1 to 65535")
         out
 
-# The API's host and port.
+# The API's host and port, and whether TLS is spoken there.
 pub struct ApiOrigin
+    scheme: Scheme
     host: StrView               # without IPv6 brackets; views api_origin's text or a literal
     port: u16
-    address: Option<IpAddr>     # the host itself when it is an IP literal
+    address: Option<IpAddr>     # an IP literal host's own; 127.0.0.1 for http's localhost
 
 impl ApiOrigin
     # The Host header's value: the host, bracketed when it is IPv6, with
-    # `:port` unless the port is 443.
+    # `:port` unless it is the scheme's own.
     pub fn host_header(self: @ApiOrigin) -> String
         var out: String = string_new()
         let host: StrView = self.host
@@ -66,14 +87,14 @@ impl ApiOrigin
                     IpAddr.V4(_) => out.push_str(host)
                     IpAddr.V6(_) => format_into(@&out, "[{host}]")
             None => out.push_str(host)
-        if self.port != HTTPS_PORT
+        if self.port != self.scheme.default_port()
             out.push_str(":")
             out.push_i64(self.port as i64)
         out
 
 # https://api.anthropic.com, the origin when the variable is unset or empty.
 pub fn anthropic_origin() -> ApiOrigin
-    ApiOrigin { host: DEFAULT_HOST, port: HTTPS_PORT, address: None }
+    ApiOrigin { scheme: Scheme.Https, host: DEFAULT_HOST, port: HTTPS_PORT, address: None }
 
 # The origin `value` of $ANTHROPIC_BASE_URL names; None or empty is
 # anthropic_origin(). The origin's host and any error view `value`.
@@ -84,8 +105,9 @@ pub fn api_origin(value: Option<StrView>) -> Result<ApiOrigin, OriginError>
     let url: Url = match Url.parse(text)
         Ok(parsed) => parsed
         Err(e) => return Err(refused(url_fault(e), text))
-    if not url.scheme().unwrap_or("").eq_ignore_ascii_case(HTTPS)
-        return Err(refused(OriginFault.NotHttps, text))
+    let scheme: Scheme = match scheme_named(url.scheme().unwrap_or(""))
+        Some(known) => known
+        None => return Err(refused(OriginFault.NotHttps, text))
     if url.userinfo().is_some() or url.query().is_some() or url.fragment().is_some()
         return Err(refused(OriginFault.HasPath, text))
     let path: StrView = url.path()
@@ -98,14 +120,38 @@ pub fn api_origin(value: Option<StrView>) -> Result<ApiOrigin, OriginError>
     if host.is_empty()
         return Err(refused(OriginFault.NoHost, text))
     # Url reads `host:` as no port; here it is a port left out by mistake.
-    let port: u16 = url.port().unwrap_or(HTTPS_PORT)
+    let port: u16 = url.port().unwrap_or(scheme.default_port())
     if port == 0 or authority.ends_with(":")
         return Err(refused(OriginFault.InvalidPort, text))
-    Ok(ApiOrigin { host: host, port: port, address: url.host_addr() })
+    let address: Option<IpAddr> = match scheme
+        Scheme.Https => url.host_addr()
+        Scheme.Http =>
+            match loopback_of(host, url.host_addr())
+                Some(ip) => Some(ip)
+                None => return Err(refused(OriginFault.PlainHttp, text))
+    Ok(ApiOrigin { scheme: scheme, host: host, port: port, address: address })
 
 # The origin $ANTHROPIC_BASE_URL names, as api_origin reads it.
 pub fn api_origin_from_env() -> Result<ApiOrigin, OriginError>
     api_origin(env_get(BASE_URL_VAR))
+
+fn scheme_named(name: StrView) -> Option<Scheme>
+    if name.eq_ignore_ascii_case(HTTPS)
+        return Some(Scheme.Https)
+    if name.eq_ignore_ascii_case(HTTP)
+        return Some(Scheme.Http)
+    None
+
+# The loopback address `host` is, `literal` being its address when it is an
+# IP literal; None for another machine. `localhost` is 127.0.0.1 here and
+# never looked up, since a resolver may answer with any address.
+fn loopback_of(host: StrView, literal: Option<IpAddr>) -> Option<IpAddr>
+    match literal
+        Some(ip) => if ip.is_loopback() then Some(ip) else None
+        None =>
+            if host.eq_ignore_ascii_case(LOCALHOST)
+                return Some(IpAddr.V4(Ipv4Addr.localhost()))
+            None
 
 fn refused(fault: OriginFault, text: StrView) -> OriginError
     OriginError { fault: fault, value: text }

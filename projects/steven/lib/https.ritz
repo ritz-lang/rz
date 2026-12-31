@@ -1,6 +1,7 @@
-# https: one Messages POST over TLS, for the Linux binary.
+# https: one Messages POST, for the Linux binary: over TLS, or over plain
+# TCP to an origin on this machine.
 #
-# The bearer is a Claude Code OAuth token. Anthropic refuses that token
+# The account's bearer is a Claude Code OAuth token. Anthropic refuses it
 # unless the request carries the oauth beta and the CLI identity headers;
 # those are part of the request, not a second credential. This module is
 # imported only by the host entry point, so the default test suite never
@@ -26,7 +27,7 @@ import http.message { HttpError, Method, Request, Response }
 import http.stream { Stream, StreamError }
 import http.tcp { TcpStream }
 
-import lib.api_origin { ApiOrigin }
+import lib.api_origin { ApiOrigin, Scheme }
 import lib.model { OAUTH_BETA, USER_AGENT }
 
 const PATH: StrView = "/v1/messages"
@@ -80,49 +81,64 @@ impl Write for Pipe
 # posts, and a single dropped socket would otherwise end it.
 const POST_ATTEMPTS: i64 = 3
 
-# TLS as the HTTP client's byte stream. `tls_error` keeps the last non-I/O
-# TLS failure, which the HTTP layer can only report as a closed stream.
+# What a request's bytes cross.
+enum Link
+    Secure(TlsStream<Pipe>)
+    Plain(TcpStream)            # an http origin, which is this machine
+
+# The connection as the HTTP client's byte stream. `tls_error` keeps the last
+# non-I/O TLS failure, which the HTTP layer can only report as a closed stream.
 struct HttpsConn
-    inner: TlsStream<Pipe>
+    link: Link
     tls_error: String
 
 impl Stream for HttpsConn
     async fn read(self: @&HttpsConn, buf: [u8]) -> Result<i64, StreamError>
-        match await self.inner.read(buf)
-            Ok(n) => Ok(n)
-            Err(e) => Err(note_tls(self, e))
+        match @&self.link
+            Secure(tls) =>
+                match await tls.read(buf)
+                    Ok(n) => Ok(n)
+                    Err(e) => Err(note_tls(@&self.tls_error, e, protocol_code(tls)))
+            Plain(tcp) => await tcp.read(buf)
 
     async fn write_all(self: @&HttpsConn, data: [u8]) -> Result<(), StreamError>
-        match await self.inner.write(data)
-            Ok(_) => Ok(())
-            Err(e) => Err(note_tls(self, e))
+        match @&self.link
+            Secure(tls) =>
+                match await tls.write(data)
+                    Ok(_) => Ok(())
+                    Err(e) => Err(note_tls(@&self.tls_error, e, protocol_code(tls)))
+            Plain(tcp) => await tcp.write_all(data)
+
+# cryptosec's code for the last protocol error on `tls`.
+fn protocol_code(tls: @TlsStream<Pipe>) -> i32
+    tls.client.as_ptr().conn.last_error
 
 # An I/O failure stays an errno. Anything else is a closed stream, and its
-# text is kept on `conn` so the caller can say which TLS failure it was.
-fn note_tls(conn: @&HttpsConn, e: TlsError) -> StreamError
+# text is kept in `kept` so the caller can say which TLS failure it was;
+# `code` is the protocol error's.
+fn note_tls(kept: @&String, e: TlsError, code: i32) -> StreamError
     match e
         TlsError.Io(err) => StreamError.Failed(err)
         TlsError.Alert(desc) =>
             var msg: String = string_new()
             format_into(@&msg, "tls alert {desc}")
-            conn.tls_error = msg
+            *kept = msg
             StreamError.Closed
         TlsError.BadCertificate(reason) =>
             var msg: String = string_new()
             format_into(@&msg, "bad certificate: {reason}")
-            conn.tls_error = msg
+            *kept = msg
             StreamError.Closed
         TlsError.HostnameMismatch =>
-            conn.tls_error = string_from("certificate does not match the hostname")
+            *kept = string_from("certificate does not match the hostname")
             StreamError.Closed
         TlsError.Expired =>
-            conn.tls_error = string_from("certificate has expired")
+            *kept = string_from("certificate has expired")
             StreamError.Closed
         TlsError.Protocol =>
-            let code: i32 = conn.inner.client.as_ptr().conn.last_error
             var msg: String = string_new()
             format_into(@&msg, "tls protocol error {code}")
-            conn.tls_error = msg
+            *kept = msg
             StreamError.Closed
 
 # A response from /v1/messages whose body is still arriving: its status,
@@ -149,10 +165,10 @@ impl MessagesReply
             Ok(_) => Ok(string_from_bytes(span_from_vec<u8>(@buf)))
             Err(e) => Err(http_failed(@self.client, e))
 
-# POST `body` to `origin`'s /v1/messages with `token` as the bearer, and
-# read the response's head: the body is read from the reply. Any status is Ok, a
-# 4xx the caller reports. A dropped connection is tried again; a refusal
-# from the server is not.
+# POST `body` to `origin`'s /v1/messages with `token` as the bearer, none
+# when it is empty, and read the response's head: the body is read from the
+# reply. Any status is Ok, a 4xx the caller reports. A dropped connection is
+# tried again; a refusal from the server is not.
 pub async fn post_messages(
     origin: @ApiOrigin, token: StrView, body: StrView
 ) -> Result<MessagesReply, NetError>
@@ -169,8 +185,8 @@ pub async fn post_messages(
 
 async fn post_once(origin: @ApiOrigin, token: StrView, body: StrView) -> Result<MessagesReply, NetError>
     let ip: String = (await resolve(origin))?
-    let tls: TlsStream<Pipe> = (await open_tls(origin, ip.as_view()))?
-    var client = client_new(HttpsConn { inner: tls, tls_error: string_new() })
+    let link: Link = (await open_link(origin, ip.as_view()))?
+    var client = client_new(HttpsConn { link: link, tls_error: string_new() })
     var req: Request = Request.new(Method.Post, PATH)
     let host: String = origin.host_header()
     req.add_header("Host", host.as_view())
@@ -183,9 +199,10 @@ async fn post_once(origin: @ApiOrigin, token: StrView, body: StrView) -> Result<
     req.add_header("x-app", "cli")
     var auth: String = string_new()
     defer auth.secure_clear()
-    auth.push_str("Bearer ")
-    auth.push_str(token)
-    req.add_header("Authorization", auth.as_view())
+    if not token.is_empty()
+        auth.push_str("Bearer ")
+        auth.push_str(token)
+        req.add_header("Authorization", auth.as_view())
     if not req.set_body(body.as_bytes())
         return Err(NetError.Http(string_from("out of memory")))
     let body_len: i64 = body.len
@@ -273,6 +290,16 @@ async fn dial(ip: StrView, port: u16) -> Result<TcpStream, NetError>
             tcp.set_timeout(TIMEOUT_MS)
             Ok(tcp)
         Err(e) => Err(NetError.Connect(e.describe()))
+
+# The connection `origin`'s scheme asks for.
+async fn open_link(origin: @ApiOrigin, ip: StrView) -> Result<Link, NetError>
+    match origin.scheme
+        Scheme.Https =>
+            let tls: TlsStream<Pipe> = (await open_tls(origin, ip))?
+            Ok(Link.Secure(tls))
+        Scheme.Http =>
+            let tcp: TcpStream = (await dial(ip, origin.port))?
+            Ok(Link.Plain(tcp))
 
 # A verified TLS connection. A missing trust store, a bad chain, a hostname
 # mismatch, or an expired certificate stops the call. The bearer is not sent

@@ -9,14 +9,15 @@ import ritzlib.strview { StrView }
 
 import lib.api_origin { ApiOrigin, anthropic_origin }
 import lib.guest { messages_http }
-import lib.model { CLAUDE_CODE_SYSTEM, DEFAULT_MODEL, USER_AGENT, model_id }
-import lib.launch { launch_from }
+import lib.model { CLAUDE_CODE_SYSTEM, DEFAULT_MODEL, ModelEnv, USER_AGENT }
+import lib.launch { Launch, UsageError, launch_with }
 import lib.session { Session, session_new }
 
 # The id `name` resolves to. Fails the calling test when it is refused.
 [[test_helper]]
 fn id_of(name: StrView) -> StrView
-    match model_id(name)
+    let env: ModelEnv = ModelEnv.unset()
+    match env.id_of(name)
         Ok(id) => id
         Err(_) =>
             assert false, "the name resolves"
@@ -38,7 +39,8 @@ fn test_model_id_passes_a_full_id_through() -> i32
 
 [[test]]
 fn test_model_id_refuses_an_unknown_name_naming_the_aliases() -> i32
-    match model_id("gpt")
+    let env: ModelEnv = ModelEnv.unset()
+    match env.id_of("gpt")
         Ok(_) =>
             assert false, "gpt is not a model"
         Err(e) =>
@@ -48,14 +50,66 @@ fn test_model_id_refuses_an_unknown_name_naming_the_aliases() -> i32
             assert msg.as_view().contains("sonnet"), "names sonnet"
             assert msg.as_view().contains("fable"), "names fable"
             assert msg.as_view().contains("haiku"), "names haiku"
-    assert model_id("").is_err(), "an empty name"
-    assert model_id("Opus").is_err(), "aliases are lower case"
-    assert model_id("claude-").is_err(), "the prefix alone is no id"
+    assert env.id_of("").is_err(), "an empty name"
+    assert env.id_of("Opus").is_err(), "aliases are lower case"
+    assert env.id_of("claude-").is_err(), "the prefix alone is no id"
     0
+
+# The id `name` sends under `env`; empty when it is refused.
+fn sent(env: @ModelEnv, name: StrView) -> StrView
+    match env.id_of(name)
+        Ok(id) => id
+        Err(_) => ""
+
+const SERVED: StrView = "Qwen/Qwen4-35B-A3B-FP8"
+
+[[test]]
+fn test_another_origin_takes_any_model_name() -> i32
+    var env: ModelEnv = ModelEnv.unset()
+    assert sent(@env, SERVED).is_empty(), "Anthropic serves no such model"
+    env.base_url = Some("")
+    assert sent(@env, SERVED).is_empty(), "an empty base URL is Anthropic"
+    env.base_url = Some("http://127.0.0.1:8000")
+    assert sent(@env, SERVED).eq(SERVED), "the name as given"
+    assert sent(@env, "opus").eq("claude-opus-5-5"), "an alias keeps its id"
+    assert env.id_of("").is_err(), "an empty name"
+    0
+
+[[test]]
+fn test_the_environment_names_what_each_alias_sends() -> i32
+    var env: ModelEnv = ModelEnv.unset()
+    env.opus = Some("o")
+    env.sonnet = Some("s")
+    env.fable = Some("f")
+    env.haiku = Some("h")
+    assert sent(@env, "opus").eq("o"), "opus"
+    assert sent(@env, "sonnet").eq("s"), "sonnet"
+    assert sent(@env, "fable").eq("f"), "fable"
+    assert sent(@env, "haiku").eq("h"), "haiku"
+    env.opus = Some("")
+    assert sent(@env, "opus").eq("claude-opus-5-5"), "an empty value is unset"
+    0
+
+[[test]]
+fn test_the_environment_names_the_default_model() -> i32
+    var env: ModelEnv = ModelEnv.unset()
+    assert env.default_id().unwrap_or("").eq(DEFAULT_MODEL), "unset"
+    env.main = Some("sonnet")
+    assert env.default_id().unwrap_or("").eq("claude-sonnet-5-5"), "an alias"
+    env.main = Some(SERVED)
+    assert env.default_id().is_err(), "a served name needs its origin"
+    env.base_url = Some("http://127.0.0.1:8000")
+    assert env.default_id().unwrap_or("").eq(SERVED), "a served name"
+    0
+
+# The launch `args` asks for where no variable names a model.
+fn launched(args: Span<StrView>) -> Result<Launch, UsageError>
+    let env: ModelEnv = ModelEnv.unset()
+    launch_with(args, @env)
 
 # The model a command line launches with; empty on a usage error.
 fn launched_model(args: Span<StrView>) -> String
-    match launch_from(args)
+    match launched(args)
         Ok(launch) => launch.model
         Err(_) => string_new()
 
@@ -70,9 +124,29 @@ fn test_launch_resolves_the_model_alias() -> i32
     0
 
 [[test]]
+fn test_launch_takes_its_default_from_the_environment() -> i32
+    var env: ModelEnv = ModelEnv.unset()
+    env.main = Some("opus")
+    let none: [1]StrView = ["steven"]
+    match launch_with(@none, @env)
+        Ok(launch) =>
+            assert launch.model.as_view().eq("claude-opus-5-5"), "the variable's model"
+        Err(_) =>
+            assert false, "opus is a model"
+    env.main = Some("big")
+    assert launch_with(@none, @env).is_err(), "a default no origin serves"
+    let named: [3]StrView = ["steven", "--model", "haiku"]
+    match launch_with(@named, @env)
+        Ok(launch) =>
+            assert launch.model.as_view().eq("claude-haiku-5-5"), "--model wins"
+        Err(_) =>
+            assert false, "--model leaves the variable unread"
+    0
+
+[[test]]
 fn test_launch_refuses_an_unknown_model() -> i32
     let args: [3]StrView = ["steven", "--model", "big"]
-    match launch_from(@args)
+    match launched(@args)
         Ok(_) =>
             assert false, "--model big is a usage error"
         Err(e) =>
@@ -84,20 +158,20 @@ fn test_launch_refuses_an_unknown_model() -> i32
 [[test]]
 fn test_launch_refuses_a_flag_without_its_value() -> i32
     let args: [2]StrView = ["steven", "--model"]
-    match launch_from(@args)
+    match launched(@args)
         Ok(_) =>
             assert false, "a trailing --model is a usage error"
         Err(e) =>
             let msg: String = e.describe()
             assert msg.as_view().contains("--model"), "names the flag"
     let zero: [3]StrView = ["steven", "--max-tokens", "0"]
-    assert launch_from(@zero).is_err(), "--max-tokens 0"
+    assert launched(@zero).is_err(), "--max-tokens 0"
     0
 
 [[test]]
 fn test_launch_refuses_a_prompt_with_a_script() -> i32
     let args: [4]StrView = ["steven", "--scripted", "replies.json", "hello"]
-    match launch_from(@args)
+    match launched(@args)
         Ok(_) =>
             assert false, "a prompt with --scripted is a usage error"
         Err(e) =>
