@@ -1,15 +1,17 @@
 # prism-session: the display's seat, where people log in.
 #
 # init starts it after prismd and authd, and sends four handles down its
-# stdin (prismd/handles): the broker channel to prismd, authd's login
-# channel, the seat line to authd (authd lib/seat.ritz), and the power
-# capability it elevates programs with. It holds no
+# stdin (prismd/handles): the broker channel to prismd, CONNECT on `authd`
+# (authd's login name, which only the greeter uses), CONNECT on
+# `authd.seat` (the seat's name, authd lib/callers.ritz), and the power
+# capability it elevates programs with. It connects to `authd.seat` for the
+# seat line (authd lib/seat.ritz). It holds no
 # display authority: prismd announces itself with Ready on the broker
 # channel, and every display connection this process makes is one end of
 # a new channel whose other end it hands prismd there (`broker.io`).
 #
 # While nobody is logged in it runs the greeter, with a display connection
-# and a copy of authd's login channel and nothing else. authd starts the
+# and CONNECT on authd's login name and nothing else. authd starts the
 # session of whoever logs in, in a job of its own, and tells this process
 # on the seat line, granting it the session's job and a grant line to the
 # session; this process then makes the display connections the session
@@ -23,6 +25,13 @@
 # password under the account's personal phrase, and authd checks it on the
 # seat line. The session's processes keep running, and its keys stay loaded.
 #
+# When authd goes, the seat line closes. A password it was checking is lost
+# with it, never taken as Accepted: the lock's prompt and an elevation's
+# ask again. This process connects to whichever authd serves the seat's
+# name next and says Hello; authd answers Running, and a session here it
+# does not list ends (`reconcile`). When none serves the name within the
+# reconnect's patience this process exits, and init stops the seat.
+#
 # It is the elevation authority too (docs/ELEVATION.md): a session's app
 # asks for a capability on its own endpoint, and prism-prompt asks the user
 # on the same secure layer (`broker.elevation`).
@@ -35,10 +44,13 @@ import ritzlib.instant { Instant }
 import ritzlib.io { stdout_line_buffered }
 import ritzlib.ipc { Message, Received, recv, send }
 import ritzlib.option { Option }
+import ritzlib.service_conn { ConnError, RegistryDialer, ServiceConn, service_conn }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 
-import lib.seat { MSG_SEAT, NewSession, SeatMessage, UnlockReply, UnlockVerdict, read_seat }
+import lib.callers { AUTHD_SEAT_SERVICE }
+import lib.seat { MSG_SEAT, NewSession, RunningJobs, SeatMessage, UnlockReply, UnlockVerdict }
+import lib.seat { SeatError, read_seat }
 import broker.elevation { PROMPT_IDS, SeatHandles, SessionElevation }
 import broker.grants { SessionGrants }
 import broker.io { ProcessIo, PromptChild }
@@ -60,8 +72,7 @@ const DISPLAY_WAIT_MS: i64 = 3000
 # What init hands this process, in the order it sends them.
 struct Handoff
     display: DisplayPeer
-    login: CapHandle
-    seat_line: CapHandle
+    login: CapHandle                # CONNECT on `authd`, for the greeter
     power: CapHandle
 
 # The greeter's supervisor, the seat's state, and the sessions running.
@@ -69,7 +80,7 @@ struct SeatProcess
     greeters: Session<ProcessIo>
     seat: Seat
     display: DisplayPeer
-    seat_line: CapHandle
+    seat_line: ServiceConn<RegistryDialer>  # to `authd.seat`, made again when authd goes
     power: CapHandle                # the source of every Power grant
     sessions: Vec<SessionGrants>
     lock: SeatLock
@@ -86,32 +97,41 @@ pub fn main() -> i32
         Some(h) => h
         None => return 1
     print("prism-session: prismd is pid {handoff.display.pid}\n")
+    let dialer: RegistryDialer = RegistryDialer.new()
+    let seat_line: ServiceConn<RegistryDialer> = match service_conn(dialer, AUTHD_SEAT_SERVICE)
+        Ok(c) => c
+        Err(e) =>
+            print("prism-session: cannot reach {AUTHD_SEAT_SERVICE}: {e.errno().name()}\n")
+            return 1
     var io: ProcessIo = ProcessIo.with_display(handoff.display)
     io.set_login(handoff.login)
     var process = SeatProcess {
         greeters: Session.new(io, registry),
         seat: Seat.new(),
         display: handoff.display,
-        seat_line: handoff.seat_line,
+        seat_line: seat_line,
         power: handoff.power,
         sessions: vec_new<SessionGrants>(),
         lock: SeatLock.new(),
         started: Instant.now(),
     }
-    if not say_hello(@handoff.seat_line)
-        return 1
-    run(@&process)
+    match say_hello(@process.seat_line)
+        Ok(_) => run(@&process)
+        Err(e) =>
+            report_lost(e)
+            1
 
 # The handles init sent on stdin, once prismd has said Ready.
 fn read_handoff() -> Option<Handoff>
     let stdin: Fd = fd_stdin()
     let broker: CapHandle = read_handle(@stdin, "the broker channel")?
-    let login: CapHandle = read_handle(@stdin, "authd's login channel")?
-    let seat_line: CapHandle = read_handle(@stdin, "the seat line")?
+    let login: CapHandle = read_handle(@stdin, "authd's login name")?
+    # Holding it is what lets this process connect to the seat's name.
+    let _seat_name: CapHandle = read_handle(@stdin, "the seat's name")?
     let power: CapHandle = read_handle(@stdin, "the power capability")?
     match await_display(broker, DISPLAY_WAIT_MS)
         Some(d) =>
-            Some(Handoff { display: d, login: login, seat_line: seat_line, power: power })
+            Some(Handoff { display: d, login: login, power: power })
         None =>
             print("prism-session: prismd did not say Ready\n")
             None
@@ -128,23 +148,41 @@ fn read_handle(stdin: @Fd, what: StrView) -> Option<CapHandle>
                     print("prism-session: no {what} from init (errno {errno.code()})\n")
             None
 
-# Tell authd this process is the seat.
-fn say_hello(line: @CapHandle) -> bool
+# Why the seat cannot go on: it has no authd.
+enum SeatLost
+    NoAuthd(ConnError)          # none took the seat's name within the reconnect's patience
+    NoLine                      # the seat line is gone
+    HelloUnwritten(SeatError)   # Hello did not fit a message
+    HelloUnheard(Errno)         # authd did not hear Hello
+
+# Say on the console why the seat is lost.
+fn report_lost(e: SeatLost)
+    match e
+        NoAuthd(c) =>
+            print("prism-session: no authd took {AUTHD_SEAT_SERVICE}: {c.errno().name()}\n")
+        NoLine => print("prism-session: the seat line is gone\n")
+        HelloUnwritten(s) => print("prism-session: Hello: {s.describe()}\n")
+        HelloUnheard(errno) => print("prism-session: authd did not hear Hello: {errno.name()}\n")
+
+# Tell authd on `line` this process is the seat.
+fn say_hello(line: @ServiceConn<RegistryDialer>) -> Result<(), SeatLost>
     var msg: Message = Message.new(MSG_SEAT)
     match SeatMessage.Hello.put(@&msg)
         Ok(_) => pass
-        Err(_) => return false
-    match send(line, @msg)
-        Ok(_) => true
-        Err(e) =>
-            print("prism-session: authd did not hear Hello: {e.name()}\n")
-            false
+        Err(e) => return Err(SeatLost.HelloUnwritten(e))
+    match send_seat(line, @msg)
+        Ok(_) => Ok(())
+        Err(e) => Err(SeatLost.HelloUnheard(e))
 
 # Show the greeter, serve the seat line and the sessions' grant lines, and
 # collect the greeter, until the seat cannot go on.
 fn run(process: @&SeatProcess) -> i32
     loop
-        serve_seat_line(process)
+        match serve_seat_line(process)
+            Ok(_) => pass
+            Err(e) =>
+                report_lost(e)
+                return 1
         # A session's programs get the display only once the greeter, which
         # covers it, is gone: until then their requests wait on the line.
         if process.seat.greeter().is_none()
@@ -170,34 +208,78 @@ fn run(process: @&SeatProcess) -> i32
             SeatStep.Wait => sleep_ms(POLL_MS)
             SeatStep.GiveUp => return 1
 
-# Act on what authd said on the seat line.
-fn serve_seat_line(process: @&SeatProcess)
+# Act on what authd said on the seat line, joining the next authd when it
+# went: SeatLost when that fails.
+fn serve_seat_line(process: @&SeatProcess) -> Result<(), SeatLost>
     var msg: Message = Message.new(MSG_SEAT)
     loop
-        let got: Received = match recv(@process.seat_line, @&msg)
+        let line: CapHandle = match process.seat_line.channel()
+            Some(l) => l
+            None => return Err(SeatLost.NoLine)
+        let got: Received = match recv(@line, @&msg)
             Ok(r) => r
-            Err(_) => return
+            Err(e) =>
+                match e
+                    Pipe => return rejoin(process)
+                    _ => return Ok(())
         match read_seat(@msg, got.len())
             Ok(m) => act_on_seat(process, m)
             Err(e) => print("prism-session: seat line: {e.describe()}\n")
+
+# Send `msg` on the seat line: Err(Pipe) while there is none.
+fn send_seat(line: @ServiceConn<RegistryDialer>, msg: @Message) -> Result<(), Errno>
+    match line.channel()
+        Some(channel) => send(@channel, msg)
+        None => Err(Errno.Pipe)
+
+# authd went: forget the passwords it was checking, so the prompts ask
+# again, then join whichever authd serves the seat's name now and say
+# Hello.
+fn rejoin(process: @&SeatProcess) -> Result<(), SeatLost>
+    print("prism-session: authd went; joining the next\n")
+    if process.lock.authd_lost()
+        match process.lock.prompt()
+            Some(p) =>
+                let _ = process.greeters.io().kill(p.pid)
+            None => pass
+    let now: i64 = now_ms(process)
+    for i in 0..process.sessions.len()
+        process.sessions[i].elevation().authd_lost(now)
+    let line: CapHandle = match process.seat_line.reconnect()
+        Ok(l) => l
+        Err(e) => return Err(SeatLost.NoAuthd(e))
+    for i in 0..process.sessions.len()
+        process.sessions[i].elevation().relined(line)
+    say_hello(@process.seat_line)
 
 # Act on one message from authd.
 fn act_on_seat(process: @&SeatProcess, message: SeatMessage)
     match message
         SessionStarted(s) =>
+            if not process.seat.session_started(s.job)
+                print("prism-session: authd announced job {s.job} again; it runs here already\n")
+                return
             print("prism-session: session pid {s.session} started in job {s.job}\n")
             serve_session(process, @s)
-            process.seat.session_started(s.job)
         SessionEnded(job) => end_session(process, job)
         UnlockAnswer(reply) => act_on_verdict(process, reply)
+        Running(jobs) => reconcile(process, @jobs)
         Hello => print("prism-session: authd sent Hello\n")
         Unlock(_) => print("prism-session: authd sent Unlock\n")
 
+# authd's answer to a Hello: end each session here it no longer runs, and
+# leave the rest as they are, a locked one locked.
+fn reconcile(process: @&SeatProcess, running: @RunningJobs)
+    for job in process.seat.unlisted(running)
+        print("prism-session: authd no longer runs job {job}\n")
+        end_session(process, job)
+
 # Serve `session`'s grant line and elevation until it ends.
 fn serve_session(process: @&SeatProcess, session: @NewSession)
-    let handles = SeatHandles {
-        display: process.display, seat_line: process.seat_line, power: process.power,
-    }
+    let line: CapHandle = match process.seat_line.channel()
+        Some(l) => l
+        None => return
+    let handles = SeatHandles { display: process.display, seat_line: line, power: process.power }
     var prompts: ProcessIo = ProcessIo.with_display(process.display)
     prompts.number_from(process.greeters.io().set_ids_aside(PROMPT_IDS))
     match SessionGrants.start(session, handles, prompts)
@@ -343,7 +425,10 @@ fn serve_prompt(process: @&SeatProcess)
 
 # Ask authd whether `password` unlocks `job`'s session.
 fn check_unlock(process: @&SeatProcess, job: u64, password: StrView)
-    match ask_authd(@process.seat_line, job, password)
+    let sent: Result<(), Errno> = match process.seat_line.channel()
+        Some(line) => ask_authd(@line, job, password)
+        None => Err(Errno.Pipe)
+    match sent
         Ok(_) => process.lock.check_sent()
         Err(e) => print("prism-session: authd did not hear the unlock of job {job}: {e.name()}\n")
 
@@ -365,15 +450,13 @@ fn act_on_verdict(process: @&SeatProcess, reply: UnlockReply)
         if elevation.is_owed_verdict()
             elevation.answered(now, reply.verdict)
             return
-    process.lock.check_answered()
-    answer_unlock(process, reply)
+    if process.lock.answered(reply.job)
+        answer_unlock(process, reply)
 
-# authd's verdict on a password for the locked session: tell the prompt,
-# and on Accepted unlock.
+# authd's verdict on a password for the locked session, one SeatLock.answered
+# took as the lock's: tell the prompt, and on Accepted unlock.
 fn answer_unlock(process: @&SeatProcess, reply: UnlockReply)
     let job: u64 = reply.job
-    if not process.lock.is_locked(job)
-        return
     let verdict: Verdict = match reply.verdict
         Accepted => Verdict.Accepted
         Rejected => Verdict.Wrong

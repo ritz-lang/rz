@@ -191,6 +191,21 @@ authd to run under svcd (the `users` job and authd's manifest, §3.3 and
 other authd is alive at activation (§7.1 step 6), so an empty job there is
 never one that is about to be spawned into.
 
+authd serves two names (`authd/lib/callers.ritz`): `authd`, for logins
+(`login` on the console, the greeter on a display), and `authd.seat`, for
+the display's seat, prism-session. A client's name decides what it may
+ask: a request of the other kind is refused, so a login client can't
+unlock, end or list a session, and the greeter holds CONNECT on `authd`
+alone. Each reply goes on the connection the request came on, numbered as
+its request was, and a client drops a reply whose number is not its
+request's: one that came too late is never taken for the next. authd takes
+both names before it says it is ready, and a failure to take either fails
+the start. When authd goes, prism-session connects to whichever authd
+serves `authd.seat` next and says Hello; authd answers with the jobs of the
+sessions it runs (`Running`), and the seat ends any session it holds that
+the list leaves out. A password authd was checking when it went is lost,
+never taken as accepted: the prompt asks again.
+
 ### 3.3 The jobs
 
 - **`system`**, under root: owned by init, delegated to svcd. One child job
@@ -237,7 +252,7 @@ restart = "on-failure"       # on-failure | always | never
 swap = "overlap"             # live | overlap | stop-start (§8)
 health_ms = 5000             # how long it has to become ready
 drain_ms = 2000              # how long the old one has to finish (1..600000)
-serves = ["authd"]           # the names it may take (§6)
+serves = ["authd", "authd.seat"]  # the names it may take (§6): logins, the seat
 
 [[cap]]
 kind = "namespace"
@@ -297,7 +312,7 @@ The rules:
 
 | Service | Holds | Notes |
 |---|---|---|
-| authd | NAMESPACE `/var/lib/authd` (rw); NAMESPACE `/bin/session` (read, execute); JOB CREATE on `users`; serves `authd`; connects to `prismd` | the only process that can make a session; `/var/lib/authd` is a state dataset (§9.1) |
+| authd | NAMESPACE `/var/lib/authd` (rw); NAMESPACE `/bin/session` (read, execute); JOB CREATE on `users`; serves `authd` (logins) and `authd.seat` (the display's seat, §3.2); connects to `prismd` | the only process that can make a session; `/var/lib/authd` is a state dataset (§9.1) |
 | netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3); serves `net` | |
 | resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
 | wifid | WIFI (read, write, assign) | `projects/indium/services/wifid.toml`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |

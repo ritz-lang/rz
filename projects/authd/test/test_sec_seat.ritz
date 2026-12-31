@@ -1,37 +1,122 @@
-# test/test_sec_seat.ritz - the seat line's Unlock against a process that is
-# not the seat: authd checks a locked session's password only for the pid
-# that said Hello on the seat line, and on the console for nobody.
+# test/test_sec_seat.ritz - the seat against a process that is not it.
+# Who may send the seat's messages at all is the name's
+# (test_callers.ritz); here, the seat authd keeps: a Hello from another
+# process is a restarted seat, never the same one reconnected, and the
+# console has no seat to tell anything or to act as.
 
 import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
 import ritzlib.job { Job }
 import ritzlib.option { Option }
 
-import lib.session_host { Seat, SessionDevices, SessionHost }
+import lib.callers { Hello }
+import lib.seat { SeatMessage }
+import lib.session_host { DisplaySeat, SessionDevices, SessionHost }
 
 const SEAT_PID: u32 = 40
 const OTHER_PID: u32 = 41
+const SEAT_LINE: u64 = (7 << 32) | 3
+const NEXT_LINE: u64 = (8 << 32) | 4
 
 fn handle() -> CapHandle
     CapHandle.from_packed(0)
 
-fn host_with(seat: Option<Seat>) -> SessionHost
+fn host_with(seat: Option<DisplaySeat>) -> SessionHost
     let devices = SessionDevices { gpu: None, audio: None, wifi: None }
     SessionHost.new(
         Job.from_handle(handle()), handle(), handle(), handle(), devices, seat,
     )
 
+fn is_pipe(e: Errno) -> bool
+    match e
+        Pipe => true
+        _ => false
+
+fn display() -> SessionHost
+    host_with(Some(DisplaySeat.new(handle())))
+
+# What the host made of `pid`'s Hello; fails the test on the console's None.
+[[test_helper]]
+fn hello(host: @&SessionHost, pid: u32) -> Hello
+    match host.seat_said_hello(pid)
+        Some(h) => h
+        None =>
+            assert false, "a display has a seat"
+            Hello.First
+
 [[test]]
-fn test_seat_gate_refuses_unlock_from_any_pid_but_the_seats() -> i32
-    var host: SessionHost = host_with(Some(Seat.new(handle(), handle())))
-    assert not host.is_seat(SEAT_PID), "before the Hello nobody is the seat"
-    host.seat_said_hello(SEAT_PID)
-    assert host.is_seat(SEAT_PID), "the pid that said Hello"
-    assert not host.is_seat(OTHER_PID), "any other pid is refused"
+fn test_seat_a_hello_from_another_pid_is_never_the_same_seat() -> i32
+    var host: SessionHost = display()
+    assert hello(@&host, SEAT_PID) == Hello.First, "the first seat"
+    assert hello(@&host, OTHER_PID) == Hello.Restarted, "another process: its sessions end"
+    assert hello(@&host, OTHER_PID) == Hello.Again, "that process again is now the seat"
     0
 
 [[test]]
-fn test_seat_gate_refuses_unlock_on_the_console() -> i32
+fn test_seat_keeps_its_pid_across_a_reconnect() -> i32
+    var host: SessionHost = display()
+    let first: CapHandle = CapHandle.from_packed(SEAT_LINE)
+    assert host.seat_connected(first).is_none(), "nothing before"
+    assert hello(@&host, SEAT_PID) == Hello.First, "the seat"
+    host.seat_gone(@first)
+    let next: CapHandle = CapHandle.from_packed(NEXT_LINE)
+    assert host.seat_connected(next).is_none(), "the old connection is gone already"
+    assert hello(@&host, SEAT_PID) == Hello.Again, "the same seat, reconnected"
+    0
+
+# A restarted seat's connection is granted nothing until it says Hello: a
+# session's grants never go to the pid of the seat before it.
+[[test]]
+fn test_seat_a_new_connection_is_heard_only_after_its_hello() -> i32
+    var host: SessionHost = display()
+    let first: CapHandle = CapHandle.from_packed(SEAT_LINE)
+    let _ = host.seat_connected(first)
+    assert host.seat_heard().is_none(), "nobody before a Hello"
+    let _ = hello(@&host, SEAT_PID)
+    match host.seat_heard()
+        Some(pid) => assert pid == SEAT_PID, "the seat that said Hello"
+        None => assert false, "heard after its Hello"
+    let _ = host.seat_connected(CapHandle.from_packed(NEXT_LINE))
+    assert host.seat_heard().is_none(), "a new connection is nobody until its Hello"
+    assert hello(@&host, OTHER_PID) == Hello.Restarted, "another process"
+    match host.seat_heard()
+        Some(pid) => assert pid == OTHER_PID, "the new seat, never the old"
+        None => assert false, "heard after its Hello"
+    host.seat_gone(@first)
+    assert host.seat_heard().is_some(), "the old connection's close leaves the new one"
+    0
+
+[[test]]
+fn test_seat_a_second_connection_replaces_the_first() -> i32
+    var host: SessionHost = display()
+    let first: CapHandle = CapHandle.from_packed(SEAT_LINE)
+    let _ = host.seat_connected(first)
+    match host.seat_connected(CapHandle.from_packed(NEXT_LINE))
+        Some(before) => assert before.packed() == SEAT_LINE, "the first, for authd to close"
+        None => assert false, "the first connection is handed back"
+    0
+
+[[test]]
+fn test_seat_tells_nothing_while_it_is_not_connected() -> i32
+    var host: SessionHost = display()
+    match host.tell_seat(SeatMessage.SessionEnded(9))
+        Err(e) => assert is_pipe(e), "no connection"
+        Ok(_) => assert false, "a seat that never connected heard nothing"
+    let line: CapHandle = CapHandle.from_packed(SEAT_LINE)
+    let _ = host.seat_connected(line)
+    host.seat_gone(@line)
+    match host.tell_seat(SeatMessage.SessionEnded(9))
+        Err(e) => assert is_pipe(e), "its connection went"
+        Ok(_) => assert false, "a gone seat heard nothing"
+    0
+
+[[test]]
+fn test_seat_the_console_has_none() -> i32
     var host: SessionHost = host_with(None)
-    host.seat_said_hello(SEAT_PID)
-    assert not host.is_seat(SEAT_PID), "the console has no seat to unlock for"
+    assert not host.has_seat(), "no seat"
+    assert host.seat_said_hello(SEAT_PID).is_none(), "nobody is the seat on the console"
+    assert host.seat_connected(CapHandle.from_packed(SEAT_LINE)).is_none(), "nor connects as it"
+    match host.tell_seat(SeatMessage.SessionEnded(9))
+        Ok(_) => pass
+        Err(_) => assert false, "nothing to tell on the console"
     0
