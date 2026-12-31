@@ -68,7 +68,10 @@ import lib.sigframe {
 import lib.fastclock { FastClock, KernelLock, Unlocked, read_without_waiting }
 import lib.ringroom { Poster }
 import lib.tscclock { Reading, TscClock }
-import lib.prot { load_prot, ProtError, ProtMap, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE }
+import lib.prot {
+    load_prot, ProtChunks, ProtError, ProtMap, ProtRange, PROT_CHUNK, PROT_EXEC, PROT_NONE,
+    PROT_READ, PROT_WRITE,
+}
 import lib.lease { LeaseFile, NO_LEASE, lease_ask }
 import lib.reclock {
     LockFrom, LockKind, RecError, RecordLock, RecordLocks, TO_END, lock_range, open_owner,
@@ -554,6 +557,7 @@ var g_tasks: *Task
 var g_tickets: Tickets
 # The plan's descriptor chunks, which every task's table takes from.
 var g_fd_chunks: FdChunks
+var g_prot_chunks: ProtChunks
 var g_task_cap: i64
 # The tables kept for every task, in the plan's scheduler rows (carve_rows):
 # g_run[i], g_fwait[i] and the scratch rows' entries are task slot i's.
@@ -10171,9 +10175,18 @@ fn linux_fork(ask: ForkAsk) -> i64
                 drop_copy(ask.memory, fresh)
                 return stored
         None => pass
+    match ask.memory
+        ForkMemory.Copy | ForkMemory.Borrow =>
+            match g_tasks[child].prots.copy_from(vm_prots())
+                Ok(_) => pass
+                Err(_) =>
+                    drop_copy(ask.memory, fresh)
+                    return ENOMEM
+        ForkMemory.Share => pass
     match g_tasks[child].fds.copy_from(g_fds)
         Ok(_) => pass
         Err(_) =>
+            g_tasks[child].prots.release()
             drop_copy(ask.memory, fresh)
             return ENOMEM
     var regs: TaskRegs = g_tasks[g_cur].regs
@@ -11130,8 +11143,10 @@ fn release_task(idx: i64) -> i64
     # that uses them: a CLONE_VM child may outlive its parent. A thread's go
     # with its process.
     if not g_tasks[idx].thread and not space_in_use(idx, vm)
+        let owner: i64 = if task_ok(vm) then vm else idx
         free_space(idx, gone, g_tasks[idx].tgid)
-        release_image(if task_ok(vm) then vm else idx)
+        release_image(owner)
+        g_tasks[owner].prots.release()
     set_kind(idx, RunKind.Free)
     g_tasks[idx].pid = 0
     g_tasks[idx].ppid = 0
@@ -11904,7 +11919,7 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
         seat_supervisor(PT_GPA, cr3)
     let vm: i64 = g_tasks[g_cur].vm
     release_image(vm)
-    g_tasks[vm].prots = ProtMap.empty()
+    g_tasks[vm].prots.release()
     let planted: Planted = match load_program(cr3, program, @image, interp, brk_floor)
         Some(loaded) =>
             g_tasks[vm].image = loaded.map
@@ -11942,6 +11957,7 @@ fn leave_shared_memory(old: u64, old_vm: i64)
     if not space_in_use(g_cur, old_vm)
         free_space(g_cur, old, self_tgid())
         release_image(old_vm)
+        g_tasks[old_vm].prots.release()
         return
     if old_vm != g_cur
         return
@@ -11952,6 +11968,7 @@ fn leave_shared_memory(old: u64, old_vm: i64)
     g_tasks[heir].brk = from.brk
     g_tasks[heir].anon = from.anon
     g_tasks[heir].prots = from.prots
+    g_tasks[g_cur].prots = ProtMap.over(g_prot_chunks)
     g_tasks[heir].locks = from.locks
     g_tasks[heir].wipes = from.wipes
     g_tasks[heir].grows = from.grows
@@ -17608,7 +17625,6 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].nice = g_tasks[parent].nice
     g_tasks[child].affinity = g_tasks[parent].affinity
     g_tasks[child].locks = LockSet.empty()
-    g_tasks[child].prots = g_tasks[g_tasks[parent].vm].prots
     g_tasks[child].wipes = g_tasks[g_tasks[parent].vm].wipes
     g_tasks[child].grows = g_tasks[g_tasks[parent].vm].grows
     g_tasks[child].auxv = g_tasks[g_tasks[parent].vm].auxv
@@ -21631,10 +21647,19 @@ fn adopt_plan(guest_bytes: u64) -> bool
     let store: Span<FdSlot> = Span<FdSlot> { ptr: plan.fds_gpa as *FdSlot, len: slots }
     let taken: Span<bool> = Span<bool> { ptr: plan.fd_map_gpa as *bool, len: plan.fd_chunks }
     g_fd_chunks = FdChunks.over(store, taken)
+    let rows: i64 = plan.prot_chunks * PROT_CHUNK
+    let prot_store: Span<ProtRange> = Span<ProtRange> {
+        ptr: plan.prots_gpa as *ProtRange, len: rows
+    }
+    let prot_taken: Span<bool> = Span<bool> {
+        ptr: plan.prot_map_gpa as *bool, len: plan.prot_chunks
+    }
+    g_prot_chunks = ProtChunks.over(prot_store, prot_taken)
     g_flights = Flights.empty()
     g_flight_fds = FdTable.over(g_fd_chunks)
     for slot in 0..plan.tasks
         g_tasks[slot].fds = FdTable.over(g_fd_chunks)
+        g_tasks[slot].prots = ProtMap.over(g_prot_chunks)
         g_tasks[slot].opening = None
     true
 
@@ -21780,7 +21805,6 @@ fn boot_guest() -> i64
         Err(_) => return stop_at(BootStep.Launch)
     # The first image's pages are read on first touch, the entry's below.
     g_tasks[0].vm = 0
-    g_tasks[0].prots = ProtMap.empty()
     g_tasks[0].image = ImageMap.empty()
     let planted: Planted = match boot_image(@&tables, @exe, file, mail.elf_len, @image, brk_floor)
         Some(placed) => placed

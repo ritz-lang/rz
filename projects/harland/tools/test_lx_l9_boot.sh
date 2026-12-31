@@ -9,11 +9,13 @@
 # l9init is init. The guest's stdin is a pipe with no writer and its stdout
 # is a pty. The transcript is the serial line.
 #
-# KVM on this host is the host CPU and that CPU has no SVM, so this forces
-# TCG's qemu64 with svm and npt. The tier-1 list does not name this boot.
+# The guest runs on harland's SVM backend under TCG, or with LX_BACKEND=vmx
+# on its VMX backend under KVM, where timings mean something. The tier-1 list
+# does not name this boot.
 #
 # Usage: tools/test_lx_l9_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image
+#        LX_BACKEND=B   svm (the default) or vmx, which needs KVM and VMX
 #        BOOT_TIMEOUT=N seconds the boot may take (default 600; TCG: x4)
 #        QEMU_MONITOR=P a unix socket for the QEMU monitor, to inspect a hung guest
 #        KEEP_WORK=DIR  qemu writes the serial log there as it runs
@@ -50,7 +52,14 @@ fi
 
 . "$SCRIPT_DIR/accel.sh"
 . "$SCRIPT_DIR/esp_disk.sh"
-accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU,+rdrand"
+LX_BACKEND="${LX_BACKEND:-svm}"
+if [ "$LX_BACKEND" = svm ]; then
+    accel_tcg "the guest runs under SVM and this host CPU has none" "$HARLAND_SVM_CPU,+rdrand"
+elif [ "$LX_BACKEND" = vmx ]; then
+    accel_vmx
+else
+    setup_error "LX_BACKEND is svm or vmx, not '$LX_BACKEND'"
+fi
 TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-600}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
