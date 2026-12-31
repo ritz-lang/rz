@@ -116,7 +116,27 @@ No gate runs it. The numbers are below, newest first.
 
 ### Results
 
-(The first run is recorded here once it has run on bangerang.)
+**2026-12-31, bc-skronk, `ltpbench --quick`, stopped in `make-jN`.** No test
+has run under lx yet, so there is no correctness table.
+
+| phase | lx s | Linux s | lx/Linux | forwards | CPU 0 busy |
+|---|---|---|---|---|---|
+| setup | 4091.2 | 4.3 | 951x | 1475144 | 91.0% |
+| configure | 2909.3 | 9.7 | 300x | 1612272 | 88.9% |
+
+These are not lx's cost on a real machine. bc-skronk is an EC2 virtual
+machine (c8i.48xlarge), so lx runs as a third-level guest, where probes put
+an exit at 0.6 to 0.8 ms of wall time. Other work shared the host (load 110 to
+240), and `setup` includes two downloads. At configure's ratio `make-jN`
+would take about 16 hours there: take the full run on bare metal.
+
+What the exits are spent on: every path call asks the host about each
+directory on the way. Unpacking small files with `tar` took about 85 exits a
+file one directory down and about 270 nine down.
+
+The syscall counter's own cost is within the noise: `sysloop 2000000`, 30
+paired rounds, a median of 12 ns a call more with the counter than without
+(quartiles -80 and +168) on calls of about 2000 ns.
 
 ## Open POSIX and Alpine utilities
 
