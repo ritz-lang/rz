@@ -36,6 +36,21 @@ struct H
     n: Pair
     xs: [2]D
 
+struct Both
+    held: Option<D>
+    e: D
+
+struct Shut
+    a: D
+
+impl Drop for Shut
+    fn drop(self: @&Shut)
+        g_log = g_log * 10 + 9
+
+struct Holds
+    s: Shut
+    e: D
+
 struct Lends
     r: @&H
 
@@ -50,6 +65,31 @@ fn d(id: i64) -> D
 
 fn h() -> H
     H { a: d(1), n: Pair { d: d(2), e: d(3) }, xs: [d(4), d(5)] }
+
+fn both() -> Both
+    Both { held: Some(d(1)), e: d(2) }
+
+fn holds() -> Holds
+    Holds { s: Shut { a: d(1) }, e: d(2) }
+
+fn pairs(ok: bool) -> Option<Pair>
+    if ok then Some(Pair { d: d(1), e: d(2) }) else None
+
+fn first(ok: bool) -> Option<D>
+    Some(pairs(ok)?.d)
+
+fn peek(ok: bool) -> Option<i64>
+    Some(pairs(ok)?.d.id)
+
+fn last() -> D
+    h().n.e
+
+fn join(x: D, y: D)
+    note(x.id)
+
+fn joined(ok: bool) -> Option<i32>
+    join(h().a, pairs(ok)?.e)
+    Some(1)
 
 fn eat(x: D)
     note(x.id)
@@ -177,6 +217,30 @@ TEMPORARIES = {
     "field_of_a_temporary_moved_out": (
         _LOCAL, "    let y: D = h().a\n" + _T + "    note(y.id)\n", 23451),
     "part_of_a_part_of_a_temporary_moved_out": (_LOCAL, "    eat(h().n.e)\n" + _T, 31245),
+    "whole_part_of_a_temporary_moved_out": (
+        _LOCAL, "    let y: Pair = h().n\n" + _T + "    note(y.d.id)\n", 14523),
+    "array_of_a_temporary_moved_out": (
+        _LOCAL, "    let y: [2]D = h().xs\n" + _T + "    note(y[0].id)\n", 12345),
+    "field_of_a_literal_moved_out": (_LOCAL, "    eat(Pair { d: d(1), e: d(2) }.e)\n" + _T, 21),
+    "field_of_a_temporary_moved_out_in_a_loop": (
+        _LOCAL, "    for i in 0..2\n        eat(Pair { d: d(1 + i), e: d(3 + i) }.e)\n" + _T, 3142),
+    "field_of_a_temporary_moved_out_in_an_arm": (
+        _LOCAL, "    match await tick()\n        1 => eat(h().a)\n        _ => pass\n", 12345),
+    "option_of_a_temporary_matched": (
+        _LOCAL, "    match both().held\n        Some(x) => note(x.id)\n        None => pass\n" + _T, 12),
+    "field_of_an_unwrapped_temporary_moved_out": (_LOCAL, "    eat(first(true).unwrap())\n" + _T, 21),
+    "field_of_an_unwrapped_temporary_read": (_LOCAL, "    let _ = peek(true)\n" + _T, 12),
+    "option_of_a_binding_matched_beside": (
+        _LOCAL, "    var b: Both = both()\n    match b.held\n        Some(x) => note(x.id)\n        None => pass\n" + _T
+        + "    note(b.e.id)\n", 12),
+    "option_of_a_temporary_not_bound": (
+        _LOCAL, "    match both().held\n        Some(_) => pass\n        None => pass\n" + _T, 12),
+    "field_of_a_temporary_returned": (_LOCAL, "    eat(last())\n" + _T, 12453),
+    "field_moved_out_before_an_exit": (_LOCAL, "    let _ = joined(false)\n" + _T, 12345),
+    "field_moved_out_before_an_exit_not_taken": (_LOCAL, "    let _ = joined(true)\n" + _T, 2112345),
+    "field_beside_a_type_with_its_own_drop": (_LOCAL, "    eat(holds().e)\n" + _T, 291),
+    # A type's own `drop` never sees a half-moved value: nothing drops the rest.
+    "field_of_a_type_with_its_own_drop": (_LOCAL, "    eat(holds().s.a)\n" + _T, 1),
 }
 
 # The same, out of an awaited value: `(await f()).a`.  No plain twin.
@@ -185,14 +249,6 @@ AWAITED = {
         "    let y: D = (await ah()).a\n" + _T + "    note(y.id)\n", 23451),
     "part_of_an_awaited_value_moved_out": ("    eat((await ah()).n.e)\n" + _T, 31245),
 }
-
-# Row -> the ticket of what the compiler still gets wrong.
-GAPS = {
-    "ritz1": {"field_of_a_temporary_moved_out": 7521,
-              "part_of_a_part_of_a_temporary_moved_out": 7521,
-              "field_of_an_awaited_value_moved_out": 7521, "part_of_an_awaited_value_moved_out": 7521},
-}
-
 
 def _program(case, body: str, log: int) -> str:
     """0 when the plain fn and the async fn each leave `log`: 1 when the
@@ -224,4 +280,4 @@ ROWS |= {name: (_suspended(*row), 0) for name, row in SUSPENDED.items()}
 
 @pytest.mark.parametrize("compiler", COMPILERS)
 def test_an_async_fn_drops_what_the_same_plain_fn_drops(compiler, tmp_path):
-    assert_runs(compiler, tmp_path, ROWS, GAPS.get(compiler.split("_")[0]))
+    assert_runs(compiler, tmp_path, ROWS)
