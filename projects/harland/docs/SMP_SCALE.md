@@ -482,6 +482,12 @@ A boot test on 16 CPUs runs a fixed `-j 16` build and asserts:
 
 The numbers are stored in the repository and a regression fails the gate.
 
+`tools/test_scaling_boot.sh` is that test, `tools/scaling_ratchet.toml` the
+stored numbers and `tools/scaling_ratchet.py` the judge. A change that
+improves a figure tightens its number in the same commit. A figure that
+misses is measured up to twice more and the best boot judged. One that only
+boots short of host CPU time missed is reported INCONCLUSIVE, not failed.
+
 ## 5. Phases, in order of CPU 0 demand removed
 
 | Phase | Work | Removes |

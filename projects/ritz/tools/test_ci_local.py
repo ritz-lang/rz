@@ -992,6 +992,12 @@ def test_a_call_the_host_made_slow_is_listed_in_the_summary_and_fails_nothing(ca
     assert out.count(f"  - {CALL}") == 1, out
 
 
+def test_scaling_figures_the_host_could_not_judge_are_listed_in_the_summary(capsys):
+    """harland tools/scaling_ratchet.py's line (test_scaling_boot.sh)."""
+    line = "scaling INCONCLUSIVE: every boot lost over 3% of its CPU time to the host for speedup at 16 CPUs: 5.41"
+    assert ci_local.inconclusive_lines(f"[boots] {line}\n{line}\n") == [line]
+
+
 def test_unjudged_checks_are_listed_in_the_summary_and_fail_nothing(capsys):
     """A live-swap boot whose CPUs all ran too slow (harland
     tools/blackout_judge.py, its blackouts or its late echoes) and a boot test whose check could not judge it
@@ -1363,6 +1369,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_selfbuild_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild-netd-release" REQUIRE_KVM=1 '
         'SKIP_BUILD=1 bash projects/harland/tools/test_selfbuild_boot.sh netd-release',
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/scaling" REQUIRE_KVM=1 SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_scaling_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/rz-test-native" REQUIRE_KVM=1 '
         'SKIP_BUILD=1 bash projects/harland/tools/test_rz_test_boot.sh --set',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-restart" REQUIRE_KVM=1 SKIP_BUILD=1 '
@@ -2367,7 +2375,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 79, names
+    assert len(names) == 80, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -4153,6 +4161,7 @@ BOOT_STAGE_BOOTS = [
     "Boot Buddhafinger on harland's serial console (edit, save, reboot)",
     "Boot the dev box and build ritz1 on the guest (ritz1 -> rllvm -> rld), byte-identical to the host's build",
     "Boot the dev box and build release netd on the guest, byte-identical to the host's build",
+    "Boot the dev box on 16, 8, 4, 2 and 1 CPUs and hold the build's scaling to its stored limits",
     'Boot the dev box and run rz test on each package of the native-passing set',
     'Boot the dev box, build netd on the guest and restart netd with it signed',
     'Boot the dev box, edit netd on the guest and swap it live under an ssh session',

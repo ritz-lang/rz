@@ -52,6 +52,7 @@ SCRIPT = "projects/harland/tools/test_selfbuild_boot.sh"
 SUITES = "projects/harland/tools/session_suite.sh console"
 COPYOUT = REPO / "projects/harland/tools/selfbuild_copyout.py"
 GUEST = REPO / "projects/harland/tier1/src/selfbuild_check.ritz"
+TARGET = REPO / "projects/harland/tier1/src/build_target.ritz"
 REFERENCE_SH = REPO / "projects/harland/tools/guest_reference.sh"
 RESTART = "projects/harland/tools/test_netd_restart_boot.sh"
 RESTART_GUEST = REPO / "projects/harland/svc/src/netd_restart_check.ritz"
@@ -108,7 +109,7 @@ def test_the_step_script_and_guest_keep_their_contract():
     the reference's and reads the ELF off that disk; the guest builds ritz1
     with rz, prints its sha256 and saves it to /var with a sync."""
     script = (REPO / SCRIPT).read_text()
-    guest = GUEST.read_text()
+    guest = GUEST.read_text() + TARGET.read_text()
     steps = _build_all()
     [boot, release] = _indices(steps, SCRIPT)
     [console] = _indices(steps, SUITES)

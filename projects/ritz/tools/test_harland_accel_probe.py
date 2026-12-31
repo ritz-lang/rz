@@ -47,10 +47,14 @@ OWN_CHOICE = (r"-accel\s", r"accel=(kvm|tcg)", r"-cpu\s", r"/dev/kvm")
 TCG_FACTOR = 4
 
 
+# The scripts another one starts its boots with.
+STARTERS = ("/session_suite.sh", "/test_selfbuild_boot.sh")
+
+
 def _boot_scripts() -> list[Path]:
-    """The scripts that start QEMU: a test_*boot*.sh that only names tests
-    of session_suite.sh starts it there."""
-    scripts = [p for p in sorted(TOOLS.glob("test_*boot*.sh")) if "/session_suite.sh" not in _code(p)]
+    """The scripts that start QEMU themselves, not through a STARTERS one."""
+    scripts = [p for p in sorted(TOOLS.glob("test_*boot*.sh"))
+               if not any(starter in _code(p) for starter in STARTERS)]
     assert len(scripts) >= 28, "expected harland's boot scripts"
     return [TOOLS / "session_suite.sh", *scripts] + list(OTHER_BOOTS)
 
