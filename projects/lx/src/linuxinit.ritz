@@ -46,18 +46,19 @@
 import ritzlib.command { Child, Command, command }
 import ritzlib.fd { Fd, O_WRONLY, Pipe, SEEK_SET, fd_open, pipe }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.fs { chdir, copy_file, mkdir_all, read_file, write_file }
+import ritzlib.fs { chdir, copy_file, mkdir_all, path_join, read_file, write_file }
 import ritzlib.instant { Instant }
 import ritzlib.int_ops { parse_int }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.string { String, string_new }
-import ritzlib.strview { StrView }
+import ritzlib.strview { SplitIter, StrView }
 import ritzlib.term { Pty, Winsize, set_winsize }
 import ritzlib.time { sleep_ms }
 
 import boot_abi.cmdline { CmdlineWords, cmdline_init_words, word_value }
+import lib.benchrun { Counters }
 import lib.hostpty { guest_pty }
 import lib.transcript { Transcript }
 import prism.term.screen { Cells }
@@ -193,6 +194,7 @@ enum Stage
     Persisted
     Net
     Serve
+    Bench
 
 impl Stage
     # The stage `name` names, if any.
@@ -207,6 +209,8 @@ impl Stage
             return Some(Stage.Net)
         if name.eq("serve")
             return Some(Stage.Serve)
+        if name.eq("bench")
+            return Some(Stage.Bench)
         None
 
 enum ArgsError
@@ -1025,6 +1029,49 @@ fn serve_boot(mirror: u16) -> Result<(), InitError>
     broken_root_starts()?
     nginx_stays()
 
+const BENCH_IMAGE: StrView = "/share/bench"
+const BENCH_HOME: StrView = "/home/harland/bench"
+const BENCH_LIST: StrView = "/share/bench/files"
+const BENCH_STEPS: [9]StrView = ["setup", "version", "version", "version", "version", "version", "version", "version2", "init"]
+# Polls of 20 ms: the longest step may take this long.
+const BENCH_POLLS: i64 = 30000
+
+fn bench_boot() -> Result<(), InitError>
+    match mkdir_all(BENCH_HOME)
+        Ok(_) => pass
+        Err(_) => return Err(InitError.Step("mkdir ~/bench"))
+    let list: String = match read_file(BENCH_LIST)
+        Ok(t) => t
+        Err(_) => return Err(InitError.Step("read the bench file list"))
+    var lines: SplitIter = list.as_view().split('\n')
+    loop
+        let name: StrView = match lines.next()
+            Some(line) => line.trim()
+            None => break
+        if name.len == 0
+            continue
+        let from: String = path_join(BENCH_IMAGE, name)
+        let to: String = path_join(BENCH_HOME, name)
+        match copy_file(from.as_view(), to.as_view(), EXEC_MODE)
+            Ok(_) => pass
+            Err(_) => return Err(InitError.Step("copy a bench file to ~/bench"))
+    for step in BENCH_STEPS
+        var seen: Transcript = Transcript.new()
+        var done: String = string_new()
+        format_into(@&done, "bench-done {step}")
+        let words: [4]StrView = ["linux", "sh", "/home/harland/bench/run", step]
+        let before: Counters = Counters.read()
+        let at: Instant = Instant.now()
+        let code: Option<i32> = one_shot(@words, done.as_view(), BENCH_POLLS, @&seen)
+        let ms: i64 = at.elapsed().as_millis()
+        let after: Counters = Counters.read()
+        eprint("\nbench-step {step} ms={ms}\n")
+        after.report_since(@before, step)
+        if not exited_with(code, 0)
+            return Err(InitError.Step("a bench step failed"))
+    eprint("\nlinuxinit: bench ok\n")
+    Ok(())
+
 pub fn main() -> i32
     eprint("linuxinit: start\n")
     let args: BootArgs = match boot_args()
@@ -1042,6 +1089,7 @@ pub fn main() -> i32
         Persisted => after_reboot()
         Net => net_boot(args.fixture, args.untrusted)
         Serve => serve_boot(args.mirror)
+        Bench => bench_boot()
     match finished
         Ok(_) => pass
         Err(e) =>
