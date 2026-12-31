@@ -201,6 +201,7 @@ SOURCES = \
 	slot_narrowing \
 	struct_cast \
 	float_compare \
+	addr_deref \
 	array_compare \
 	struct_operand \
 	tail_value \

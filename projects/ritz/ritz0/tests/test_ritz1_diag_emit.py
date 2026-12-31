@@ -90,6 +90,10 @@ ROWS = {
     "const_addr": (
         "const N: i32 = 5\n\nfn main() -> i32\n    let p: *i32 = @N\n    return 0\n",
         "4:19", "cannot take the address of const `N`; a const scalar has no storage", []),
+    # and under the `*` that undoes the `@`
+    "const_pointer_addr_deref": (
+        "const P: *u8 = c\"hi\"\n\nfn main() -> i32\n    let r = *(@P)\n    return (*r) as i32\n",
+        "4:15", "cannot take the address of const `P`; a const scalar has no storage", []),
     # emit_enum_to_int
     "enum_to_int": (
         _PAYLOAD_E + "fn main() -> i32\n    let e: E = E.B\n    let n: i32 = e as i32\n    return n\n",

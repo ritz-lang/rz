@@ -244,6 +244,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | `sema_type` | Types an expression from the AST and Sema's scope alone, including what `x[i]` holds (the through-index views' type facts, in `emitter_types` since #1818: a Vec, Span, String or `*[N]T` element, an `[N]*T` element's pointee). |
 | `written_type` | The type an expression has as the source writes it (`@[3]S`), as a `TypeRef`, and its spelling: what a diagnostic names a type by. |
 | `sema_walk` | Walks the module and calls each Sema check. |
+| `addr_deref` | Makes each `*(@q)` / `*(@&q)` of a pointer or reference `q` the node `q`, once every check has run, so the emitter types it by the binding, field or element that holds it. `sema_type.through_addr_deref` is the rule; Sema's typers read through it. |
 | `sema_probe` | Test-only: compares Sema's typing with the emitter's (`RITZ1_SEMA_PROBE`). |
 | `struct_cast` | `as` between two different struct types is refused (§7.5, LARB R72, #4000). |
 | `struct_operand` | A struct is no operand of an arithmetic, bitwise, shift, ordering, `==` / `!=` or unary `-` / `~` operator (#6548). |

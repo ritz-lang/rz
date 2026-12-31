@@ -313,6 +313,9 @@ fn sema_unary_ty(sm: @&Sema, e: *Expr, t: *SemaTy) -> TypeKind
             return sema_ty_set(t, kind, o.name, ok, null)
         _ => pass
     if e.op == OpKind.Deref
+        let place: *Expr = through_addr_deref(sm, e)
+        if place != e
+            return sema_expr_ty(sm, place, t)
         # `*p` of a pointer or reference to a struct: the struct.
         var o: SemaTy
         sema_expr_ty(sm, e.operand, @o)
@@ -2266,6 +2269,7 @@ fn sx_operand_float_ty(sm: @&Sema, x: *Expr) -> TypeKind
         var b: *Expr = x.operand
         while b.kind == ExprKind.Binary and (b.op == OpKind.Add or b.op == OpKind.Sub)
             b = b.left
+        b = through_addr_deref(sm, b)
         if b.kind == ExprKind.Ident
             match sema_find_local(sm, b.ident)
                 Some(v) =>
@@ -2307,11 +2311,12 @@ fn sx_method_float_ty(sm: @&Sema, e: *Expr) -> TypeKind
         return fd.return_type
     TypeKind.Void
 
-# The pointee `p` names, or TypeKind.Void: a typed binding's, a cast's written
-# target, a field's, a call's return, or the base of `base + k`.
-fn sx_pointee_ty(sm: @&Sema, p: *Expr) -> TypeKind
-    if p == null
+# The pointee `pointer` names, or TypeKind.Void: a typed binding's, a cast's
+# written target, a field's, a call's return, or the base of `base + k`.
+fn sx_pointee_ty(sm: @&Sema, pointer: *Expr) -> TypeKind
+    if pointer == null
         return TypeKind.Void
+    let p: *Expr = through_addr_deref(sm, pointer)
     if p.kind == ExprKind.Ident
         match sema_find_local(sm, p.ident)
             Some(v) =>
@@ -2830,6 +2835,9 @@ pub fn sx_ptr_levels_into(sm: @&Sema, x: *Expr) -> Option<SemaPtrLevels>
                 return sx_addr_of_elem_levels(sm, x.operand)
             if x.op != OpKind.Deref or x.operand == null
                 return None
+            let place: *Expr = through_addr_deref(sm, x)
+            if place != x
+                return sx_ptr_levels_into(sm, place)
             var sub: SemaPtrLevels = sx_ptr_levels_into(sm, x.operand)?
             if sub.levels < 2
                 return None
@@ -2986,6 +2994,28 @@ fn sx_local_pointee(sm: @&Sema, name_sv: StrView) -> TypeKind
         return pn
     TypeKind.I64
 
+# `q` of a `*(@q)` / `*(@&q)`, or None.
+pub fn addressed_place(e: *Expr) -> Option<*Expr>
+    if e.kind != ExprKind.Unary or e.op != OpKind.Deref
+        return None
+    let addr: *Expr = nonnull(e.operand)?
+    if addr.kind != ExprKind.Unary or (addr.op != OpKind.Addr and addr.op != OpKind.AddrMut)
+        return None
+    nonnull(addr.operand)
+
+# The expression that says what `e` is: `q` for a `*(@q)` / `*(@&q)` of a
+# pointer or reference `q`, else `e`.  A struct, an array and a scalar keep
+# their deref, which the emitter types itself.  So does a const, which Sema
+# leaves untyped: it has no storage, and the emitter refuses its `@`.
+pub fn through_addr_deref(sm: @&Sema, e: *Expr) -> *Expr
+    match addressed_place(e)
+        Some(place) =>
+            let kind: TypeKind = sema_expr_type(sm, place)
+            if sema_is_ptr_kind(kind) or kind == TypeKind.PtrPtr
+                return through_addr_deref(sm, place)
+            e
+        None => e
+
 # The slot the emitter reads for `e`: the node-local rule first (literals, a
 # cast, a comparison, `@` / `@&` / `not` / `~`), then the state-dependent
 # arms moved onto Sema. The deref and arithmetic arms recurse
@@ -3009,9 +3039,12 @@ pub fn sema_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
         ExprKind.Unary =>
             if e.op != OpKind.Deref
                 return sema_slot_ty(sm, e.operand)   # OpKind.Neg: the operand's slot
-            let p: *Expr = e.operand
-            if p == null
+            if e.operand == null
                 return TypeKind.I64
+            let place: *Expr = through_addr_deref(sm, e)
+            if place != e
+                return sema_slot_ty(sm, place)
+            let p: *Expr = through_addr_deref(sm, e.operand)
             # A stated scalar pointee: `*(@s as *i8)`, `*@g`, `*((x as *T) + k)`.
             let inl: TypeKind = sx_inline_prim_pointee(sm, p)
             if inl != TypeKind.Void
@@ -3062,7 +3095,7 @@ pub fn sema_slot_ty(sm: @&Sema, e: *Expr) -> TypeKind
                             None => pass
                         return lpt
                     if p.kind == ExprKind.Binary
-                        let base: *Expr = find_base_expr(p)
+                        let base: *Expr = through_addr_deref(sm, find_base_expr(p))
                         match base.kind
                             ExprKind.Ident =>
                                 let lpt: TypeKind = sx_local_pointee(sm, base.ident)
