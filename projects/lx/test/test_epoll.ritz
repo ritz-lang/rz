@@ -2,11 +2,12 @@
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
+import lib.edges { Edges }
 import lib.filekey { FileKey }
 import lib.pipebuf { PIPE_READ }
 import lib.epoll {
     EpollError, EpollTable, Watch, EPOLL_CAP, EPOLL_CTL_ADD, EPOLL_CTL_DEL, EPOLL_CTL_MOD,
-    EPOLL_EVENT_BYTES, EPOLL_WATCH, EPOLLIN, EPOLLONESHOT, EPOLLOUT,
+    EPOLL_EVENT_BYTES, EPOLL_WATCH, EPOLLERR, EPOLLET, EPOLLHUP, EPOLLIN, EPOLLONESHOT, EPOLLOUT,
 }
 
 [[test_helper]]
@@ -27,7 +28,7 @@ fn watch(fd: i64, events: u32) -> Watch
 
 # A watch on descriptor `fd` naming `file`.
 fn on(file: FileKey, fd: i64, events: u32) -> Watch
-    Watch { file: file, fd: fd, events: events, data: (fd as u64) * 100 }
+    Watch.new(file, fd, events, (fd as u64) * 100)
 
 [[test_helper]]
 fn watched_at(table: @EpollTable, ep: i64, n: i64) -> Watch
@@ -109,8 +110,8 @@ fn test_epoll_one_shot_asks_for_nothing_once_reported() -> i32
     let ep: i64 = created(@&table)
     ok(table.control(ep, EPOLL_CTL_ADD, watch(3, EPOLLIN | EPOLLONESHOT)))
     ok(table.control(ep, EPOLL_CTL_ADD, watch(4, EPOLLIN)))
-    table.reported(ep, 0)
-    table.reported(ep, 1)
+    table.reported(ep, 0, EPOLLIN, Edges.none())
+    table.reported(ep, 1, EPOLLIN, Edges.none())
     match table.watch_at(ep, 0)
         Some(w) =>
             assert w.poll_events() == 0, "disarmed"
@@ -121,6 +122,80 @@ fn test_epoll_one_shot_asks_for_nothing_once_reported() -> i32
             assert w.poll_events() == EPOLLIN, "a plain watch stays armed"
         None =>
             assert false, "still watched"
+    0
+
+# The counts `input` and `output`.
+fn counts(input: u64, output: u64) -> Edges
+    Edges { input: input, output: output }
+
+[[test]]
+fn test_epoll_edge_watch_is_stale_until_its_files_count_moves() -> i32
+    var table: EpollTable = EpollTable.new()
+    let ep: i64 = created(@&table)
+    ok(table.control(ep, EPOLL_CTL_ADD, watch(3, EPOLLIN | EPOLLOUT | EPOLLET)))
+    let at: Edges = counts(5, 7)
+    assert watched_at(@table, ep, 0).stale(at) == 0, "a new watch has told nothing"
+    table.reported(ep, 0, EPOLLIN | EPOLLOUT, at)
+    let told: Watch = watched_at(@table, ep, 0)
+    assert told.stale(at) == (EPOLLIN | EPOLLOUT), "both told"
+    assert told.stale(counts(6, 7)) == EPOLLOUT, "input came: room is still told"
+    assert told.stale(counts(5, 8)) == EPOLLIN, "room came: input is still told"
+    0
+
+[[test]]
+fn test_epoll_edge_watch_keeps_what_an_earlier_report_told() -> i32
+    var table: EpollTable = EpollTable.new()
+    let ep: i64 = created(@&table)
+    ok(table.control(ep, EPOLL_CTL_ADD, watch(3, EPOLLIN | EPOLLOUT | EPOLLET)))
+    table.reported(ep, 0, EPOLLOUT, counts(0, 0))
+    table.reported(ep, 0, EPOLLIN, counts(1, 0))
+    assert watched_at(@table, ep, 0).stale(counts(1, 0)) == (EPOLLIN | EPOLLOUT), "both are told"
+    0
+
+[[test]]
+fn test_epoll_edge_watch_tells_a_hangup_again_with_either_count() -> i32
+    var table: EpollTable = EpollTable.new()
+    let ep: i64 = created(@&table)
+    ok(table.control(ep, EPOLL_CTL_ADD, watch(3, EPOLLIN | EPOLLET)))
+    table.reported(ep, 0, EPOLLHUP | EPOLLERR, counts(1, 1))
+    let told: Watch = watched_at(@table, ep, 0)
+    assert told.stale(counts(1, 1)) == (EPOLLHUP | EPOLLERR), "told"
+    assert told.stale(counts(2, 1)) == 0, "input came"
+    assert told.stale(counts(1, 2)) == 0, "room came"
+    0
+
+[[test]]
+fn test_epoll_mod_makes_an_edge_watch_tell_again() -> i32
+    var table: EpollTable = EpollTable.new()
+    let ep: i64 = created(@&table)
+    let asks: Watch = watch(3, EPOLLIN | EPOLLET)
+    ok(table.control(ep, EPOLL_CTL_ADD, asks))
+    table.reported(ep, 0, EPOLLIN, counts(1, 0))
+    ok(table.control(ep, EPOLL_CTL_MOD, asks))
+    assert watched_at(@table, ep, 0).stale(counts(1, 0)) == 0, "nothing is told"
+    0
+
+[[test]]
+fn test_epoll_level_watch_is_never_stale() -> i32
+    var table: EpollTable = EpollTable.new()
+    let ep: i64 = created(@&table)
+    ok(table.control(ep, EPOLL_CTL_ADD, watch(3, EPOLLIN)))
+    table.reported(ep, 0, EPOLLIN, counts(1, 0))
+    assert watched_at(@table, ep, 0).stale(counts(1, 0)) == 0, "unread input is reported again"
+    assert not table.has_told(pipe(3)), "so no wait asks less of its file"
+    0
+
+[[test]]
+fn test_epoll_has_told_names_the_files_of_edge_watches_that_reported() -> i32
+    var table: EpollTable = EpollTable.new()
+    let ep: i64 = created(@&table)
+    ok(table.control(ep, EPOLL_CTL_ADD, watch(3, EPOLLIN | EPOLLET)))
+    assert not table.has_told(pipe(3)), "nothing told yet"
+    table.reported(ep, 0, EPOLLIN, counts(1, 0))
+    assert table.has_told(pipe(3)), "told"
+    assert not table.has_told(pipe(4)), "another file"
+    ok(table.control(ep, EPOLL_CTL_DEL, watch(3, 0)))
+    assert not table.has_told(pipe(3)), "watched no more"
     0
 
 [[test]]

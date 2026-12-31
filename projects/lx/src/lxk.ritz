@@ -246,6 +246,7 @@ import lib.futex {
     plan_requeue, plan_wake, take_woken, word_matches, FutexCmd, MoveCount, PiLock, Waiter,
     WaitvEntry, WaitvSource, FUTEX_BITSET_ANY, FUTEX_TID_MASK, FUTEX_WAITV_MAX, WAITV_ENTRY_BYTES,
 }
+import lib.edges { Edges }
 import lib.epoll {
     EpollTable, Watch, EPOLL_CLOEXEC, EPOLL_CTL_DEL, EPOLL_EVENT_BYTES, EPOLL_WATCH,
     LINUX_EPOLL_CREATE, LINUX_EPOLL_CREATE1, LINUX_EPOLL_CTL, LINUX_EPOLL_PWAIT, LINUX_EPOLL_WAIT,
@@ -632,8 +633,8 @@ var g_cpus: [VCPU_MAX]CpuState
 # task or reads user memory, and one in ring 3 on the changed tables is made
 # to at once (shoot_down). Written under the kernel lock, read without it.
 var g_pt_changes: u64
-var g_pfds: [128]u8
-var g_hostfds: [128]u8
+var g_pfds: [POLL_BYTES]u8
+var g_hostfds: [POLL_BYTES]u8
 var g_poll_map: [16]i64
 var g_tty: [1024]u8
 var g_tty_head: i64
@@ -701,9 +702,10 @@ const HOST_RETRY_NS: u64 = 10000000
 # died waiting leaves its slot until then. Long, so that it never stands in
 # for a wake.
 const HOST_WAIT_MS: u64 = 300000
-const POLL_MAX: i64 = 16
-const POLL_WANTS: i64 = 32               # each entry may want input and room
+const POLL_MAX: i64 = 128
+const POLL_WANTS: i64 = 256              # each entry may want input and room
 const POLL_FD: i64 = 8
+const POLL_BYTES: i64 = 1024             # POLL_MAX entries of POLL_FD
 const POLL_NVAL: u8 = 0x20
 const FUTEX_VM_SHIFT: u64 = 48
 const FUTEX_ADDR_MASK: u64 = 0x0000FFFFFFFFFFFF
@@ -2113,6 +2115,10 @@ fn transfer(
             return 0
         if moved <= 0
             return if done == 0 then moved else done as i64
+        if write
+            g_stream_edges.drained()
+        else
+            g_stream_edges.arrived()
         # A buffer that shrank while the task waited takes what fits in it.
         if not write
             let fits: u64 = if (moved as u64) < n then moved as u64 else n
@@ -2264,6 +2270,7 @@ fn write_host(host: i64, va: u64, count: u64) -> i64
             return 0
         if moved <= 0
             return if done == 0 then moved else done as i64
+        g_stream_edges.drained()
         done += moved as u64
     count as i64
 
@@ -2282,6 +2289,7 @@ fn linux_read_host(fd: i64, va: u64, count: u64) -> i64
             if got == EAGAIN
                 await_host(OP_INPUT, host)
                 return 0
+            g_stream_edges.arrived()
             got
 
 fn linux_read(fd: u64, va: u64, count: u64) -> i64
@@ -4347,6 +4355,14 @@ fn ring_has_completion(ring: IoRing) -> bool
     match load_user_u64(ring.completion)
         Ok(v) => (v as u32) != ((v >> 32) as u32)
         Err(_) => false
+
+# How many completions `ring` has had: its queue's tail.
+fn ring_completions(ring: IoRing) -> u64
+    if not ring.ready()
+        return 0
+    match load_user_u64(ring.completion)
+        Ok(v) => v >> 32
+        Err(_) => 0
 
 # Linux's TASK_SIZE: no mapping reaches past the 47-bit user half.
 const TASK_SIZE: u64 = 0x7FFFFFFFF000
@@ -8874,6 +8890,7 @@ fn linux_read_tty(va: u64, count: u64) -> i64
     while i < want
         tmp[i] = tty_pop()
         i += 1
+    g_stream_edges.arrived()
     let copied: i64 = copy_to_user_at(va, @tmp, 0, want)
     if copied < 0
         return copied
@@ -9201,6 +9218,9 @@ fn claim_shared(slot: i64, wanted: u64) -> Option<i64>
 fn reads_siginfo(slot: i64, sig: i64) -> bool
     masked_on(slot, sig) or caught_on(slot, sig) or g_tasks[slot].trace.traced()
 
+# How often a signal came that waits to be read, whoever it was sent to.
+var g_signal_edges: Edges
+
 # What became of a signal's siginfo offered to a task.
 enum NoticeFate
     Queued
@@ -9228,6 +9248,7 @@ fn apply_sig(slot: i64, sig: i64)
     # one is: its handler does not run.
     if masked_on(slot, sig) or (g_tasks[slot].sig_wait & sig_bit(sig)) != 0
         g_tasks[slot].pending = g_tasks[slot].pending | sig_bit(sig)
+        g_signal_edges.arrived()
         wake_retry()
         return
     if signal_for_tracer(slot, sig)
@@ -13374,6 +13395,7 @@ fn linux_poll(fds_va: u64, nfds_u: u64, timeout_ms: i64) -> i64
     let copied: i64 = copy_from_user(fds_va, @g_pfds, bytes)
     if copied < 0
         return copied
+    all_is_news(nfds)
     let looked: PollPass = match poll_entries(nfds, timeout_ms)
         Some(p) => p
         None => return 0
@@ -13394,9 +13416,20 @@ fn linux_poll(fds_va: u64, nfds_u: u64, timeout_ms: i64) -> i64
         return 0
     looked.ready
 
-# A pipe writer or an earlier timer can wake poll before its deadline.
-# Keep the original deadline across wakeups that find no ready descriptor.
-# `unwatched` is PollPass's.
+# When the current task's poll of `timeout_ms` ends: that long after its
+# first run, whatever woke it since.
+fn wait_end(now: u64, timeout_ms: i64) -> u64
+    let previous: Option<u64> = g_tasks[g_cur].wait_deadline
+    match previous
+        Some(saved) => saved
+        None =>
+            let duration: u64 = checked_mul(timeout_ms as u64, NS_PER_MS as u64).unwrap_or(U64_MAX)
+            let end: u64 = checked_add(now, duration).unwrap_or(U64_MAX)
+            g_tasks[g_cur].wait_deadline = Some(end)
+            end
+
+# Wait for the first `nfds` entries of g_pfds, none of them ready: false
+# when the call's time is over. `unwatched` is PollPass's.
 fn poll_idle(nfds: i64, timeout_ms: i64, unwatched: bool) -> bool
     if timeout_ms == 0 or not task_ok(g_cur)
         return false
@@ -13407,15 +13440,9 @@ fn poll_idle(nfds: i64, timeout_ms: i64, unwatched: bool) -> bool
             None => g_yield = true
         return true
     let now: u64 = now_ns(CLOCK_MONOTONIC)
-    let previous: Option<u64> = g_tasks[g_cur].wait_deadline
-    let deadline: u64 = match previous
-        Some(saved) => saved
-        None =>
-            let duration: u64 = checked_mul(timeout_ms as u64, NS_PER_MS as u64).unwrap_or(U64_MAX)
-            checked_add(now, duration).unwrap_or(U64_MAX)
+    let deadline: u64 = wait_end(now, timeout_ms)
     if now >= deadline
         return false
-    g_tasks[g_cur].wait_deadline = Some(deadline)
     let left: u64 = deadline - now
     let due: u64 = timer.unwrap_or(left)
     sleep_then_rerun(if due < left then due else left)
@@ -13617,11 +13644,24 @@ struct PollPass
     ready: i64              # how many have an event to report
     unwatched: bool         # a host stream no slot waits for: look again soon
 
-# Answer the first `nfds` entries of g_pfds in place: their revents. None
-# while the call waits on a socket.
+# The revents of each g_pfds entry that an edge-triggered watch has told
+# already: they are not reported, and a wait goes on past them.
+var g_told: [POLL_MAX]u8
+
+# None of the first `nfds` entries of g_pfds has been told before.
+fn all_is_news(nfds: i64)
+    for k in 0..nfds
+        g_told[k] = 0
+
+fn drop_told(nfds: i64)
+    for k in 0..nfds
+        let at: i64 = k * POLL_FD + 6
+        g_pfds[at] = g_pfds[at] & ~g_told[k]
+
+# Answer the first `nfds` entries of g_pfds in place: their revents, less
+# what g_told has. None while the call waits on a socket.
 fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<PollPass>
     var nvalid: i64 = 0
-    var wants: [POLL_WANTS]PollSock = [PollSock { sock: 0, room: false, at: 0 }; POLL_WANTS]
     var nwant: i64 = 0
     var i: i64 = 0
     while i < nfds
@@ -13648,10 +13688,10 @@ fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<PollPass>
                         Some(bits) => g_pfds[at + 6] = bits
                         None =>
                             if (events & POLLOUT_BIT) != 0
-                                wants[nwant] = PollSock { sock: id, room: true, at: at }
+                                g_wants[nwant] = PollSock { sock: id, room: true, at: at }
                                 nwant += 1
                             if (events & POLLIN_BIT) != 0
-                                wants[nwant] = PollSock { sock: id, room: false, at: at }
+                                g_wants[nwant] = PollSock { sock: id, room: false, at: at }
                                 nwant += 1
                 None => pass
         else if g_fds.pipe_end(guest_fd) >= 0
@@ -13684,12 +13724,14 @@ fn poll_entries(nfds: i64, timeout_ms: i64) -> Option<PollPass>
                 g_pfds[to + 6] = g_hostfds[from + 6]
                 g_pfds[to + 7] = g_hostfds[from + 7]
                 j += 1
+    drop_told(nfds)
     let waits: bool = ready_entries(nfds) == 0 and timeout_ms != 0
     let unwatched: bool = waits and not watch_host_fds(nvalid)
     if nwant > 0
         let wait_ms: i64 = if waits then timeout_ms else 0
-        if not sock_poll_wait(@wants, nwant, wait_ms)
+        if not sock_poll_wait(nwant, wait_ms)
             return None
+        drop_told(nfds)
     else if not forget_wait(g_cur)
         pass                    # the host ends it; the next staged call waits for that
     Some(PollPass { ready: ready_entries(nfds), unwatched: unwatched })
@@ -13720,8 +13762,96 @@ fn watch_host_fds(count: i64) -> bool
 # epoll. An instance is the set of descriptors it watches; epoll_wait
 # polls them as poll does (poll_entries), so it waits as poll waits.
 
-# Where each g_pfds entry of an epoll_wait came from: its watch's place.
-var g_epoll_at: [POLL_MAX]i64
+# Where a g_pfds entry of an epoll_wait came from: its watch's place, and
+# its file's counts from before the poll, so that what comes during it is
+# told next time.
+struct EpollEntry
+    place: i64
+    edges: Edges
+
+var g_epoll_at: [POLL_MAX]EpollEntry
+
+# How often the guest read or wrote its streams of the host's, all told.
+var g_stream_edges: Edges
+
+# How often the file of descriptor `fd` had input, and room, anew.
+fn edges_of(fd: i64) -> Edges
+    match g_fds.object_of(fd)
+        Some(id) => return object_edges(id)
+        None => pass
+    match g_fds.sock_of(fd)
+        Some(id) =>
+            return match g_loopback[id].stream
+                Some(stream) => g_loopback[id].edges.plus(stream_edges(stream))
+                None => g_loopback[id].edges
+        None => pass
+    let end: i64 = g_fds.pipe_end(fd)
+    let pipe: i64 = g_fds.pipe_id(fd)
+    if end == PIPE_BOTH
+        return stream_edges(LoopStream { input: Some(pipe), output: g_fds.pipe_out(fd) })
+    if end >= 0 and 0 <= pipe < PIPE_SLOTS
+        return g_pipes[pipe].edges
+    g_stream_edges.plus(Edges { input: g_tty_news.count, output: 0 })
+
+fn stream_edges(stream: LoopStream) -> Edges
+    let input: u64 = match stream.input
+        Some(pipe) => g_pipes[pipe].edges.input
+        None => 0
+    let output: u64 = match stream.output
+        Some(pipe) => g_pipes[pipe].edges.output
+        None => 0
+    Edges { input: input, output: output }
+
+# Object `id`'s counts, with those of what it opens.
+fn object_edges(id: i64) -> Edges
+    let own: Edges = g_objs.edges(id)
+    match g_objs.get(id)
+        Some(obj) =>
+            match obj
+                Fifo(open) => own.plus(g_pipes[open.pipe].edges)
+                Pty(open) => own.plus(g_ptys[open.pty].edges)
+                Mqueue(q, _) => own.plus(g_queues[q].edges)
+                Uring(ring) => own.plus(Edges { input: ring_completions(ring), output: 0 })
+                Signal => own.plus(g_signal_edges)
+                Memory | Event | Timer => own
+        None => own
+
+# Socket `id` took what the host had for it, or was told to wait: what is
+# there now is news. An epoll_wait that asked no more of it asks again.
+fn sock_asks_again(id: i64, room: bool)
+    if room
+        g_loopback[id].edges.drained()
+    else
+        g_loopback[id].edges.arrived()
+    if g_epolls.has_told(FileKey.Socket(id))
+        wake_retry()
+
+# Whether Linux's epoll takes a watch of descriptor `fd`: a file that
+# always answers at once has no poll to wait in, and is refused (EPERM).
+fn takes_watch(fd: i64) -> bool
+    match g_fds.kind_of(fd)
+        FdKind.Synth =>
+            match g_fds.node_of(fd)
+                Some(node) => node.takes_watch()
+                None => false
+        FdKind.Object =>
+            match g_fds.object_of(fd)
+                Some(id) => not is_memory(id)
+                None => false
+        FdKind.Host | FdKind.Stdio =>
+            if hypercall(NATIVE_FSTAT, g_fds.host_of(fd), @g_stat as i64, 0, 0) < 0
+                return true
+            let kind: FileKind = g_stat.kind
+            kind != FileKind.File and kind != FileKind.Dir
+        FdKind.Empty | FdKind.Pipe | FdKind.Socket | FdKind.Epoll => true
+
+fn is_memory(id: i64) -> bool
+    match g_objs.get(id)
+        Some(obj) =>
+            match obj
+                Memory => true
+                Event | Timer | Signal | Mqueue | Uring | Fifo | Pty => false
+        None => false
 
 fn linux_epoll_create(flags: u64) -> i64
     let id: i64 = match g_epolls.create()
@@ -13753,9 +13883,11 @@ fn linux_epoll_ctl(epfd: u64, op: u64, fd: u64, event_va: u64) -> i64
     let file: FileKey = match g_fds.file_of(target, files_owner(g_cur))
         Some(key) => key
         None => return EBADF
+    if not takes_watch(target)
+        return EPERM
     if fd == epfd
         return EINVAL
-    var watch: Watch = Watch { file: file, fd: target, events: 0, data: 0 }
+    var watch: Watch = Watch.new(file, target, 0, 0)
     if op != EPOLL_CTL_DEL
         var raw: [12]u8 = [0; 12]
         let got: i64 = copy_from_user(event_va, @raw, EPOLL_EVENT_BYTES)
@@ -13764,7 +13896,10 @@ fn linux_epoll_ctl(epfd: u64, op: u64, fd: u64, event_va: u64) -> i64
         watch.events = (i32_at(@raw, 0) as u64 & 0xFFFFFFFF) as u32
         watch.data = u64_at(@raw, 4)
     match g_epolls.control(ep, op, watch)
-        Ok(_) => 0
+        Ok(_) =>
+            # A wait under way on the instance hears of the new watch too.
+            wake_retry()
+            0
         Err(e) => e.errno()
 
 # Whether the caller's descriptor at `watch`'s number still names the file
@@ -13792,19 +13927,16 @@ fn linux_epoll_wait(epfd: u64, events_va: u64, max_u: u64, timeout_ms: i64) -> i
             Some(watch) =>
                 if n < POLL_MAX and names_its_file(watch)
                     let at: i64 = n * POLL_FD
-                    let events: u32 = watch.poll_events()
+                    let edges: Edges = edges_of(watch.fd)
+                    let told: u32 = watch.stale(edges)
+                    let events: u32 = watch.poll_events() & ~told
                     put_i32(@g_pfds, at, watch.fd)
                     g_pfds[at + 4] = (events & 0xFF) as u8
                     g_pfds[at + 5] = ((events >> 8) & 0xFF) as u8
-                    g_epoll_at[n] = w
+                    g_told[n] = (told & 0xFF) as u8
+                    g_epoll_at[n] = EpollEntry { place: w, edges: edges }
                     n += 1
             None => pass
-    if n == 0
-        if timeout_ms > 0
-            g_sleep_ms = timeout_ms
-        if timeout_ms < 0
-            g_yield = true
-        return 0
     let looked: PollPass = match poll_entries(n, timeout_ms)
         Some(p) => p
         None => return 0
@@ -13813,7 +13945,8 @@ fn linux_epoll_wait(epfd: u64, events_va: u64, max_u: u64, timeout_ms: i64) -> i
         let at: i64 = k * POLL_FD
         let revents: u32 = (g_pfds[at + 6] as u32) | ((g_pfds[at + 7] as u32) << 8)
         if revents != 0 and out < max
-            match g_epolls.watch_at(ep, g_epoll_at[k])
+            let entry: EpollEntry = g_epoll_at[k]
+            match g_epolls.watch_at(ep, entry.place)
                 Some(watch) =>
                     var raw: [12]u8 = [0; 12]
                     if not watch.write_event(revents, @raw)
@@ -13824,7 +13957,7 @@ fn linux_epoll_wait(epfd: u64, events_va: u64, max_u: u64, timeout_ms: i64) -> i
                     let wrote: i64 = copy_to_user_at(events_va + off, @raw, 0, EPOLL_EVENT_BYTES)
                     if wrote < 0
                         return wrote
-                    g_epolls.reported(ep, g_epoll_at[k])
+                    g_epolls.reported(ep, entry.place, revents, entry.edges)
                     out += 1
                 None => pass
     if out == 0 and poll_idle(n, timeout_ms, looked.unwatched)
@@ -13923,6 +14056,8 @@ fn linux_select(nfds_u: u64, rd_va: u64, wr_va: u64, ex_va: u64, tv_va: u64, uni
         if fd_set_has(@wr, fd)
             events = events | POLLOUT_BIT
         if events != 0
+            if count == POLL_MAX
+                return EINVAL
             let at: i64 = count * POLL_FD
             put_i32(@g_pfds, at, fd)
             g_pfds[at + 4] = events
@@ -13932,6 +14067,7 @@ fn linux_select(nfds_u: u64, rd_va: u64, wr_va: u64, ex_va: u64, tv_va: u64, uni
         if timeout_ms > 0
             g_sleep_ms = timeout_ms
         return 0
+    all_is_news(count)
     let looked: PollPass = match poll_entries(count, timeout_ms)
         Some(p) => p
         None => return 0
@@ -14074,6 +14210,9 @@ struct PollSock
     sock: i64
     room: bool              # for room to send, not input
     at: i64                 # the entry's offset in g_pfds
+
+# What poll_entries waits for, in the order it asks.
+var g_wants: [POLL_WANTS]PollSock
 
 const NET_NOBODY: u64 = 0xFFFE          # the ring task of a close nobody waits for
 const IOVEC_BYTES: u64 = 16
@@ -14608,6 +14747,7 @@ fn loop_connect(id: i64, addr: Inet4) -> i64
     g_loopback[slot].backlog = Some(Backlog {
         listener: listener, peer: local, stream: server, dialer: own_cred(),
     })
+    g_loopback[listener].edges.arrived()
     g_socks.set_local(id, local)
     g_socks.set_peer(id, addr)
     wake_retry()
@@ -15012,7 +15152,7 @@ fn deliver_datagram(id: i64, src: UserBuf, target: Option<i64>) -> i64
     let buf: [u8] = stage_data(g_cur)
     match target
         Some(to) =>
-            if g_loopback[to].inbox.put(from, buf[0..whole])
+            if g_loopback[to].deliver(from, buf[0..whole])
                 wake_retry()
         None => pass
     whole - held
@@ -15185,10 +15325,10 @@ fn netlink_answer(id: i64, port: u32, req: @RtnlRequest)
         Ok(r) => r
         Err(_) => return
     if answer.dump > 0
-        let _dump_kept: bool = g_loopback[id].inbox.put(Inet4.any(), out[0..answer.dump])
+        let _dump_kept: bool = g_loopback[id].deliver(Inet4.any(), out[0..answer.dump])
     if answer.last > 0
         let end: i64 = answer.dump + answer.last
-        let _last_kept: bool = g_loopback[id].inbox.put(Inet4.any(), out[answer.dump..end])
+        let _last_kept: bool = g_loopback[id].deliver(Inet4.any(), out[answer.dump..end])
     wake_retry()
 
 # Take the oldest datagram in netlink socket `id`'s inbox into `dst`, the
@@ -15553,6 +15693,8 @@ fn linux_connect(fd: u64, va: u64, len: u64) -> i64
             match head.verb
                 NetVerb.Connect =>
                     taken()
+                    sock_asks_again(id, false)
+                    sock_asks_again(id, true)
                     if head.result == 0
                         g_socks.set_peer(id, head.addr)
                     return head.result
@@ -15851,6 +15993,8 @@ fn send_step(id: i64, dest: Option<Inet4>, nowait: bool) -> SendStep
             match head.verb
                 NetVerb.Send =>
                     taken()
+                    if head.result == EAGAIN or 0 <= head.result < head.data_len
+                        sock_asks_again(id, true)
                     if head.result != EAGAIN or nowait
                         return SendStep.Done(g_loopback[id].cork.answered(head.result))
                     return SendStep.Done(stage_wait(id, head.kind, true, send_limit(id)))
@@ -16016,6 +16160,9 @@ fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u
             match head.verb
                 NetVerb.Recv =>
                     taken()
+                    # A stream's end stays its end: reading it is no news.
+                    if head.result == EAGAIN or head.result > 0 or (head.result == 0 and kind != SockKind.Stream)
+                        sock_asks_again(id, false)
                     if head.result == EAGAIN and blocking
                         return stage_wait(id, kind, false, recv_limit(id))
                     if head.result < 0
@@ -16296,6 +16443,7 @@ fn linux_shutdown(fd: u64, how: u64) -> i64
             match head.verb
                 NetVerb.Shutdown =>
                     taken()
+                    sock_asks_again(id, false)
                     return head.result
                 NetVerb.Connect | NetVerb.Send | NetVerb.Recv | NetVerb.Wait | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
         None => pass
@@ -16718,6 +16866,7 @@ fn linux_accept(fd: u64, addr_va: u64, len_va: u64, flags: u64) -> i64
     match take_answer(id, NetVerb.Accept)
         Some(head) =>
             let into: i64 = head.arg as i64
+            sock_asks_again(id, false)
             if head.result == 0
                 let from: Dialer = Dialer { addr: head.addr, cred: None }
                 return accepted(id, into, from, addr_va, len_va, flags)
@@ -17146,49 +17295,75 @@ fn revents_of(ready: i64) -> u8
         revents = revents | POLLOUT_BIT
     revents
 
-# Post a Wait on the first `n` sockets of `wants`. The host reads no kind
-# for a Wait.
-fn post_poll_wait(wants: @[POLL_WANTS]PollSock, n: i64, limit: u64)
+# Post a Wait on the first `n` of g_wants. The host reads no kind for a
+# Wait.
+fn post_poll_wait(n: i64, limit: u64)
     if not task_ok(g_cur)
         return
     let data: [u8] = stage_data(g_cur)
     for k in 0..n
-        data[k] = wait_entry(wants[k].sock, wants[k].room)
-    var head: StageHead = StageHead.ask(NetVerb.Wait, wants[0].sock, SockKind.Stream)
+        data[k] = wait_entry(g_wants[k].sock, g_wants[k].room)
+    var head: StageHead = StageHead.ask(NetVerb.Wait, g_wants[0].sock, SockKind.Stream)
     head.arg = limit
     head.data_len = n
     let _posted: i64 = stage_call(head)
 
-# poll's part for the first `n` sockets of `wants`: wait on the host until
-# one is ready or `timeout_ms` passes (negative: no
-# limit). True once their revents are in g_pfds; false while the call waits.
-fn sock_poll_wait(wants: @[POLL_WANTS]PollSock, n: i64, timeout_ms: i64) -> bool
-    match answer_for(wants[0].sock)
+# Whether the Wait in this task's stage asks for just the first `n` of
+# g_wants.
+fn stage_asks(n: i64) -> bool
+    match stage_load(stage_of(g_cur))
+        Some(head) =>
+            if head.verb != NetVerb.Wait or head.data_len != n
+                return false
+            let asked: [u8] = stage_data(g_cur)
+            for k in 0..n
+                if asked[k] != wait_entry(g_wants[k].sock, g_wants[k].room)
+                    return false
+            true
+        None => false
+
+# How long a Wait of this call has left of `timeout_ms`, counted from the
+# call's first run: what it waits for may change on the way.
+fn wait_left_ms(timeout_ms: i64) -> u64
+    if timeout_ms < 0
+        return WAIT_NO_LIMIT
+    if timeout_ms == 0
+        return 0
+    let now: u64 = now_ns(CLOCK_MONOTONIC)
+    let end: u64 = wait_end(now, timeout_ms)
+    if now >= end then 0 else ms_of_ns(end - now) as u64
+
+# poll's part for the first `n` of g_wants: wait on the host until one is
+# ready or `timeout_ms` passes (negative: no limit). True once their
+# revents are in g_pfds; false while the call waits.
+fn sock_poll_wait(n: i64, timeout_ms: i64) -> bool
+    match answer_for(g_wants[0].sock)
         Some(head) =>
             match head.verb
                 NetVerb.Wait =>
-                    if head.data_len == n
+                    if stage_asks(n)
                         taken()
                         if head.result < 0
                             for k in 0..n
-                                g_pfds[wants[k].at + 6] = g_pfds[wants[k].at + 6] | POLLERR_BIT
+                                g_pfds[g_wants[k].at + 6] = g_pfds[g_wants[k].at + 6] | POLLERR_BIT
                             return true
                         if head.result > 0 or head.arg == 0 or timeout_ms == 0
                             let bits: [u8] = stage_data(g_cur)
                             for k in 0..n
-                                let at: i64 = wants[k].at + 6
+                                let at: i64 = g_wants[k].at + 6
                                 g_pfds[at] = g_pfds[at] | revents_of(bits[n + k] as i64)
                             return true
-                        post_poll_wait(wants, n, head.arg)
+                        post_poll_wait(n, head.arg)
                         return false
                 NetVerb.Connect | NetVerb.Send | NetVerb.Recv | NetVerb.Shutdown | NetVerb.Listen | NetVerb.Accept | NetVerb.Bind => pass
         None => pass
-    # With no time to wait, something else in the set is ready: a longer
-    # Wait of this call's earlier run must not hold it back.
-    if (timeout_ms != 0 or not forget_wait(g_cur)) and still_posted()
+    # With no time to wait, something else in the set is ready, and a Wait
+    # for other things would not hear of these: the one an earlier run of
+    # this call posted must not hold it back.
+    let holds: bool = timeout_ms != 0 and stage_asks(n)
+    if (holds or not forget_wait(g_cur)) and still_posted()
         return false
-    let limit: u64 = if timeout_ms < 0 then WAIT_NO_LIMIT else timeout_ms as u64
-    post_poll_wait(wants, n, limit)
+    post_poll_wait(n, wait_left_ms(timeout_ms))
     false
 
 # The container calls: lxk's own descriptors (synthesized files, eventfd,
@@ -18886,6 +19061,9 @@ fn linux_timerfd_settime(fd: u64, flags: u64, new_va: u64, old_va: u64) -> i64
     var armed: TimerFd = timer
     let old: TimerSetting = armed.arm(now_ns(armed.clock), setting, how)
     g_objs.set(id, Obj.Timer(armed))
+    g_objs.arrived(id)
+    # Whoever waits on the timer sleeps to its old deadline.
+    wake_retry()
     if old_va != 0
         let wrote: i64 = write_setting(old_va, old)
         if wrote < 0
@@ -18994,6 +19172,7 @@ fn read_object(slot: i64, va: u64, count: u64) -> i64
             match counter.take()
                 Ok(n) =>
                     g_objs.set(id, Obj.Event(counter))
+                    g_objs.drained(id)
                     let wrote: i64 = store_user_u64(va, n)
                     if wrote < 0
                         return wrote
@@ -19008,6 +19187,7 @@ fn read_object(slot: i64, va: u64, count: u64) -> i64
             let fired: u64 = timer.expire(now)
             if fired > 0
                 g_objs.set(id, Obj.Timer(timer))
+                g_objs.arrived(id)
                 let wrote: i64 = store_user_u64(va, fired)
                 if wrote < 0
                     return wrote
@@ -19046,6 +19226,7 @@ fn write_object(slot: i64, va: u64, count: u64) -> i64
             match counter.add(add)
                 Ok(_) =>
                     g_objs.set(id, Obj.Event(counter))
+                    g_objs.arrived(id)
                     wake_retry()
                     U64_BYTES
                 Err(e) =>
@@ -19294,6 +19475,7 @@ fn release_pty(open: PtyOpen)
     match open.side
         Slave => g_ptys[open.pty].release_slave()
         Master => hang_up(open.pty)
+    g_ptys[open.pty].stirred()
     wake_retry()
 
 # Terminal `number`'s master is closed: its session loses it, and the
@@ -19471,6 +19653,7 @@ fn read_pty(id: i64, open: PtyOpen, va: u64, count: u64) -> i64
             match pts_wait(id, number, want)
                 Some(result) => return result
                 None => got = g_ptys[number].take(buf[0..want])
+    g_ptys[number].stirred()
     wake_retry()
     let copied: i64 = copy_to_user_at(va, buf, 0, got)
     if copied < 0 then copied else got
@@ -19517,6 +19700,7 @@ fn write_pty(id: i64, open: PtyOpen, va: u64, count: u64) -> i64
         Slave => g_ptys[number].write(buf[0..want])
     if sent == 0
         return would_block(id)
+    g_ptys[number].stirred()
     wake_retry()
     sent
 
@@ -19600,6 +19784,7 @@ fn attributes_ioctl(open: PtyOpen, call: TermiosCall, arg: u64) -> i64
             match LinuxTermios.read(@raw)
                 Some(next) => g_ptys[open.pty].set_termios(next, when)
                 None => unreachable("raw holds a struct termios2")
+            g_ptys[open.pty].stirred()
             wake_retry()
             0
 
@@ -19642,6 +19827,7 @@ fn flush_pty(open: PtyOpen, which: u64) -> i64
         g_ptys[open.pty].flush_input()
     if shown
         g_ptys[open.pty].flush_output()
+    g_ptys[open.pty].stirred()
     wake_retry()
     0
 
@@ -19652,6 +19838,7 @@ fn flow_pty(number: i64, action: u64) -> i64
         return EINVAL
     if action == TCOOFF or action == TCOON
         g_ptys[number].stopped = action == TCOOFF
+        g_ptys[number].stirred()
         wake_retry()
     0
 
