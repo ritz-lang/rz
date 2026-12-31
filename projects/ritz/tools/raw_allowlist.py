@@ -63,6 +63,8 @@ ASM_ALLOWED = {
         "a ring-3 read of address 0 the compiler can neither fold nor drop: the fault is the test",
     "projects/harland/tier1/src/span_args.ritz":
         "reads the entry frame pointer to check the kernel's process-entry ABI",
+    "projects/lx/lib/vdso.ritz":
+        "the vDSO lxk maps into every program: position-independent code that runs outside lxk's image",
     "projects/lx/src/lxk.ritz":
         "lxk, a guest kernel: long-mode entry, its syscall entry point and vmmcall",
     "projects/wx/ntk/":
