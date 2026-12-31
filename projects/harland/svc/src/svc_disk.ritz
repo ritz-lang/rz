@@ -1,0 +1,113 @@
+# svc_disk: a service's log on disk (docs/SUPERVISOR.md section 20.3), in a
+# directory of its own: `current`, then `1`, `2` and `3`, each older than the
+# one before. svcstore writes it and the reader of `svc logs` reads it.
+# test/test_svc_disk.ritz runs it on the host.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_APPEND, O_CREAT, O_WRONLY, fd_open }
+import ritzlib.fs { file_size, mkdir_all_mode, path_join, read_file, rename }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import svc_segment { LOG_DIR_MODE }
+import svc_store { STORAGE_STATE }
+
+# Where each service's directory is.
+pub const DISK_ROOT: StrView = "/var/log/svc"
+
+# Whether a log on disk outlives this boot.
+pub enum Pool
+    Kept
+    Settling                    # not mounted yet: it may still be
+    Lost                        # no pool, or one that can't be written
+
+impl Pool
+    pub fn now() -> Pool
+        match read_file(STORAGE_STATE)
+            Ok(word) => pool_of(word.as_view().trim())
+            Err(_) => Pool.Lost
+
+# What `word` of STORAGE_STATE says of the pool.
+pub fn pool_of(word: StrView) -> Pool
+    match word
+        "mounted" => Pool.Kept
+        "plain" => Pool.Settling
+        "locked" => Pool.Settling
+        "setup" => Pool.Settling
+        _ => Pool.Lost
+
+# Newest first.
+const DISK_FILES: [4]StrView = ["current", "1", "2", "3"]
+const DISK_FILE_MODE: i32 = 416         # 0640
+const BOOT_PREFIX: StrView = "-- boot "
+
+# The log in directory `dir`, of at most `bytes` bytes.
+pub struct DiskLog
+    dir: String
+    bytes: i64
+
+impl DiskLog
+    # Add `text`, whole lines, at the end. `current` is first made the next
+    # older file when the text would take it past its quarter of the bytes.
+    # The text is durable once the disk is synced.
+    pub fn append(self: @DiskLog, text: StrView) -> Result<(), Errno>
+        mkdir_all_mode(self.dir.as_view(), LOG_DIR_MODE)?
+        let held: i64 = self.current_size()
+        if held > 0 and held + text.len > self.bytes / DISK_FILES.len
+            self.rotate()?
+        let path: String = self.file(0)
+        var log: Fd = fd_open(path.as_view(), O_WRONLY | O_CREAT | O_APPEND, DISK_FILE_MODE)?
+        let wrote: Result<(), Errno> = log.write_str(text)
+        let closed: Result<(), Errno> = log.close()
+        wrote?
+        closed
+
+    # How many bytes `current` holds.
+    pub fn current_size(self: @DiskLog) -> i64
+        file_size(self.file(0).as_view()).unwrap_or(0)
+
+    # The text of the `age`th file, 0 for `current`; None past the oldest.
+    pub fn read(self: @DiskLog, age: i64) -> Option<String>
+        if age < 0 or age >= DISK_FILES.len
+            return None
+        read_file(self.file(age).as_view()).ok()
+
+    fn file(self: @DiskLog, age: i64) -> String
+        path_join(self.dir.as_view(), DISK_FILES[age])
+
+    fn rotate(self: @DiskLog) -> Result<(), Errno>
+        var age: i64 = DISK_FILES.len - 1
+        while age > 0
+            match rename(self.file(age - 1).as_view(), self.file(age).as_view())
+                Ok(_) => pass
+                Err(e) =>
+                    match e
+                        NoEnt => pass       # the log has not filled that many files yet
+                        _ => return Err(e)
+            age -= 1
+        Ok(())
+
+# The line that starts boot `id` in a log. A record starts with its stamp, so
+# no service can write one.
+pub fn boot_mark(id: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{BOOT_PREFIX}{id} --\n")
+    out
+
+# The part of `text` from its last boot_mark on; None when it has none.
+pub fn since_boot(text: StrView) -> Option<StrView>
+    var end: i64 = text.len
+    while end > 0
+        let start: i64 = line_start(text, end - 1)
+        if text.skip(start).starts_with(BOOT_PREFIX)
+            return Some(text.skip(start))
+        end = start
+    None
+
+# Where the line whose newline is at `newline` starts.
+fn line_start(text: StrView, newline: i64) -> i64
+    var at: i64 = newline
+    while at > 0 and text.get(at - 1) != '\n'
+        at -= 1
+    at

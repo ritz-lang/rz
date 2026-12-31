@@ -1,0 +1,155 @@
+# A collector (src/svc_collect.ritz): what comes down a service's pipe is in
+# its segments, its tail and, when asked, on the console.
+
+import ritzlib.byte_search { count_byte }
+import ritzlib.command { Command, command }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.fs { discard_tree, mkdir_all, path_exists, path_join }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { expect_read, sandbox_path }
+import svc_collect { collect, tail_path }
+import svc_segment { Segment, segments }
+
+const RUN: i64 = 500
+
+[[test_helper]]
+fn new_pipe() -> Pipe
+    match pipe()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "a pipe"
+            Pipe.closed()
+
+# Collect `text`, written by a service that then ends, into `dir`.
+[[test_helper]]
+fn collect_text(dir: StrView, text: StrView, console: Option<Fd>)
+    var p: Pipe = new_pipe()
+    assert p.write.write_str(text).is_ok(), "the pipe takes the text"
+    p.write.close_quiet()
+    let done = collect(@p.read, dir, RUN, console)
+    p.read.close_quiet()
+    assert done.is_ok(), "the collector ends with the writers"
+
+# The text of every segment in `dir`, without the stamps.
+[[test_helper]]
+fn collected(dir: StrView) -> String
+    var out: String = string_new()
+    match segments(dir)
+        Ok(found) =>
+            for i in 0..found.len()
+                let text: String = expect_read(found.get(i).path(dir).as_view())
+                push_unstamped(@&out, text.as_view())
+        Err(_) =>
+            assert false, "the segments list"
+    out
+
+fn push_unstamped(out: @&String, text: StrView)
+    var rest: StrView = text
+    while rest.len > 0
+        let end: i64 = rest.find_byte('\n')
+        let line: StrView = rest.take(end)
+        out.push_str(line.skip(line.find_byte(' ') + 1))
+        out.push('\n')
+        rest = rest.skip(end + 1)
+
+[[test]]
+fn test_svc_collect_every_line_is_in_a_segment() -> i32
+    let dir: String = sandbox_path("svc_collect", "/svc")
+    collect_text(dir.as_view(), "one\ntwo\nunfinished", None)
+    let text: String = collected(dir.as_view())
+    discard_tree(dir.as_view())
+    assert text.eq("one\ntwo\nunfinished\n"), "the last line too, though nothing ended it"
+    0
+
+[[test]]
+fn test_svc_collect_leaves_the_runs_last_lines() -> i32
+    let dir: String = sandbox_path("svc_collect_tail", "/svc")
+    collect_text(dir.as_view(), "one\ntwo\n", None)
+    let tail: String = expect_read(tail_path(dir.as_view(), RUN).as_view())
+    discard_tree(dir.as_view())
+    assert count_byte(tail.as_view(), '\n') == 2
+    assert tail.ends_with(" two\n"), "the newest last"
+    0
+
+[[test]]
+fn test_svc_collect_a_silent_run_leaves_an_empty_tail_and_no_segment() -> i32
+    let dir: String = sandbox_path("svc_collect_silent", "/svc")
+    collect_text(dir.as_view(), "", None)
+    let text: String = collected(dir.as_view())
+    let tail: String = expect_read(tail_path(dir.as_view(), RUN).as_view())
+    discard_tree(dir.as_view())
+    assert text.is_empty(), "no segment"
+    assert tail.is_empty(), "the tail says the output has ended"
+    0
+
+[[test]]
+fn test_svc_collect_copies_the_text_unstamped_to_the_console() -> i32
+    let dir: String = sandbox_path("svc_collect_console", "/svc")
+    var console: Pipe = new_pipe()
+    collect_text(dir.as_view(), "[probe] one\n[probe] two\n", Some(console.write))
+    console.write.close_quiet()
+    var shown: String = string_new()
+    let read = console.read.read_to_end(@&shown)
+    console.read.close_quiet()
+    discard_tree(dir.as_view())
+    assert read.is_ok(), "the console's text"
+    assert shown.eq("[probe] one\n[probe] two\n"), "as the service wrote it"
+    0
+
+[[test]]
+fn test_svc_collect_refuses_a_directory_it_cannot_make() -> i32
+    var p: Pipe = new_pipe()
+    p.write.close_quiet()
+    let done = collect(@p.read, "/dev/null/svc", RUN, None)
+    p.read.close_quiet()
+    assert done.is_err(), "no log directory"
+    0
+
+[[test]]
+fn test_svc_collect_keeps_the_last_five_runs_tails() -> i32
+    let dir: String = sandbox_path("svc_collect_tails", "/svc")
+    for run in 1..8
+        var p: Pipe = new_pipe()
+        p.write.close_quiet()
+        let done = collect(@p.read, dir.as_view(), run, None)
+        p.read.close_quiet()
+        assert done.is_ok(), "each run is collected"
+    let oldest: bool = path_exists(tail_path(dir.as_view(), 2).as_view())
+    let kept: bool = path_exists(tail_path(dir.as_view(), 3).as_view())
+    discard_tree(dir.as_view())
+    assert kept and not oldest, "runs 3 to 7"
+    0
+
+# A directory where the collector's partial file goes refuses its first
+# segment, as a full /run would; the service then takes it away.
+[[test]]
+fn test_svc_collect_counts_the_lines_of_a_segment_it_could_not_write() -> i32
+    let dir: String = sandbox_path("svc_collect_full", "/svc")
+    let obstacle: String = path_join(dir.as_view(), "part-500")
+    assert mkdir_all(obstacle.as_view()).is_ok(), "what is in the way"
+    let argv: []StrView = [
+        "/bin/sh", "-c", "echo one; echo two; sleep 1.5; rmdir \"$0\"; echo three",
+        obstacle.as_view(),
+    ]
+    var p: Pipe = new_pipe()
+    var service: Command = command("/bin/sh", @argv)
+    service.stdout_to(@p.write)
+    let started = service.spawn()
+    p.write.close_quiet()
+    let done = collect(@p.read, dir.as_view(), RUN, None)
+    p.read.close_quiet()
+    match started
+        Ok(c) =>
+            var child = c
+            assert child.wait().is_ok(), "the service ends"
+        Err(_) =>
+            assert false, "the service starts"
+    let text: String = collected(dir.as_view())
+    discard_tree(dir.as_view())
+    assert done.is_ok(), "a refused segment does not end the collector"
+    assert text.eq("lost 2 lines\nthree\n"), "the next segment says what went"
+    0

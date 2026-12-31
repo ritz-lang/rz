@@ -49,6 +49,17 @@
 #     which never drains, for its drain_ms;
 #   - a verb without its right is refused, naming the right.
 #
+# And the log_probe services, each with a log of its own that log_check reads
+# with svc, in two boots of one storage disk:
+#
+#   - log_alpha's and log_beta's logs have their own stdout and stderr and
+#     nothing of the other's; `-n 1` gives one line; `-f` gives new ones;
+#   - `svc logs svcd` has svcd's own lines;
+#   - log_crasher's status has its crash, how it exited and its last words,
+#     after the restart;
+#   - svcstore moves the logs to the disk, and the second boot reads both
+#     boots' lines.
+#
 #   bash projects/harland/tools/test_svcd_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
 #   KEEP_WORK=DIR ...         keep the serial log there
@@ -87,7 +98,8 @@ os_out_build
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/svcd.elf" "$INITRAMFS_TEST/svc_probe.elf" \
          "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_TEST/order_probe.elf" \
-         "$INITRAMFS_TEST/health_probe.elf" \
+         "$INITRAMFS_TEST/health_probe.elf" "$INITRAMFS_TEST/log_probe.elf" \
+         "$INITRAMFS_BIN/svclog.elf" "$INITRAMFS_BIN/svcstore.elf" \
          "$INITRAMFS_TEST/hello.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
@@ -118,39 +130,49 @@ for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVM
     fi
 done
 
-SERIAL="$WORK/serial.log"
-: >"$SERIAL"
-echo "=== Boot: mode=services, svcd supervising svc_probe"
-qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
-    -display none -no-reboot -monitor none \
-    -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
-    -drive "format=raw,file=fat:rw:$WORK/esp" \
-    -device virtio-blk-pci,drive=initramfs \
-    -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
-    -serial "file:$SERIAL" >"$WORK/qemu.log" 2>&1 &
-QEMU_PID=$!
+qemu-img create -q -f raw "$WORK/storage.raw" 256M || { echo "FAIL: qemu-img create failed"; exit 1; }
 
-# mode=services never powers off: wait for the restarted probe to settle,
-# the order checks to end and both unhealthy probes to be failed, for QEMU
-# to exit early, or for the boot cap.
-waited=0
-while kill -0 "$QEMU_PID" 2>/dev/null; do
-    grep -aq "^\[svc_probe\] steady" "$SERIAL" \
-        && grep -aq "^\[order_probe\] checked" "$SERIAL" \
-        && grep -aq "^\[order_probe\] verbs checked" "$SERIAL" \
-        && grep -aq "^\[svcd\] health_mute failed" "$SERIAL" \
-        && grep -aq "^\[svcd\] health_deaf failed" "$SERIAL" && break
-    grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$SERIAL" && break
-    [ "$waited" -ge "$TIMEOUT" ] && { echo "FAIL: the probes did not finish within ${TIMEOUT}s"; break; }
-    sleep 1
-    waited=$((waited + 1))
-done
-# One more poll interval, so the steady run's refusals are on the log.
-sleep 1
-kill "$QEMU_PID" 2>/dev/null
-wait "$QEMU_PID" 2>/dev/null
-QEMU_PID=""
-tr -d '\r' <"$SERIAL" >"$WORK/serial.clean.log"
+# boot NAME PATTERN...: boot until a line of the serial log matches each
+# PATTERN, for QEMU to exit early, or for the boot cap: mode=services never
+# powers off. The log is left in $WORK/NAME.clean.log.
+boot() {
+    local name="$1" serial="$WORK/$1.log" waited=0 pattern left
+    shift
+    : >"$serial"
+    qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" -smp 4 -m 2G \
+        -display none -no-reboot -monitor none \
+        -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${vars[@]}" \
+        -drive "format=raw,file=fat:rw:$WORK/esp" \
+        -device virtio-blk-pci,drive=initramfs \
+        -drive "file=$WORK/initramfs.qcow2,format=qcow2,if=none,id=initramfs" \
+        -device virtio-blk-pci,drive=storage \
+        -drive "file=$WORK/storage.raw,format=raw,if=none,id=storage" \
+        -serial "file:$serial" >"$WORK/qemu-$name.log" 2>&1 &
+    QEMU_PID=$!
+    while kill -0 "$QEMU_PID" 2>/dev/null; do
+        left=0
+        for pattern in "$@"; do grep -aqE "$pattern" "$serial" || left=1; done
+        [ "$left" -eq 0 ] && break
+        grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$serial" && break
+        [ "$waited" -ge "$TIMEOUT" ] && { echo "FAIL: the probes did not finish within ${TIMEOUT}s"; break; }
+        sleep 1
+        waited=$((waited + 1))
+    done
+    # One more poll interval, so the steady run's refusals are on the log, and
+    # svcstore's sync is done.
+    sleep 6
+    kill "$QEMU_PID" 2>/dev/null
+    wait "$QEMU_PID" 2>/dev/null
+    QEMU_PID=""
+    tr -d '\r' <"$serial" >"$WORK/$name.clean.log"
+}
+
+echo "=== Boot 1: mode=services, svcd supervising the probes"
+boot serial '^\[svc_probe\] steady' '^\[order_probe\] checked' '^\[order_probe\] verbs checked' \
+    '^\[log_probe\] checked' \
+    '^\[svcd\] health_mute failed' '^\[svcd\] health_deaf failed'
+echo "=== Boot 2: the same storage disk"
+boot again '^\[log_probe\] checked'
 LOG="$WORK/serial.clean.log"
 
 ok=1
@@ -248,7 +270,7 @@ for line in 'state = "ready"' 'enabled = false' 'enabled_by = "manifest"' 'manif
 done
 grep -aqE "^pid = [1-9][0-9]*$" <<<"$status" || fail "svc status verb_off named no pid"
 
-has "[svcd] passed: verb_off is disabled until reboot; stopped verb_off" || fail "svc disable --now did not disable and stop verb_off"
+has "[svcd] passed: verb_off is disabled; stopped verb_off" || fail "svc disable --now did not disable and stop verb_off"
 records=$(grep -a "^\[order_probe\] verb_off's record: " "$LOG" | sed 's/.*: //' | paste -sd, -)
 [ "$records" = "enabled = false,enabled = true" ] || fail "verb_off's records were '$records'"
 again=$(between "disable --now verb_off" list)
@@ -290,11 +312,24 @@ hung=$(grep -ac "^\[svcd\] health_deaf hung: 3 pings in a row without a pong" "$
     || fail "health_deaf did not answer its first Ping in each run"
 has "[svcd] restarting health_mute in 250 ms" || fail "health_mute's first crash was not restarted after 250 ms"
 
+# log_check's word on each log, in both boots.
+for name in serial again; do
+    grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$WORK/$name.clean.log" && fail "$name: kernel exception or panic"
+    for what in alpha beta last-line svcd crash crash-exit follow on-disk; do
+        grep -aqxF "[log_probe] $what holds" "$WORK/$name.clean.log" || fail "$name: log_check's check of $what does not hold"
+    done
+done
+bash "$SCRIPT_DIR/kernel_complaints.sh" "$WORK/again.clean.log" || ok=0
+has "[log_probe] log_alpha has 1 boot(s)" || fail "log_alpha's log did not start with the first boot"
+grep -aqF "[log_probe] log_alpha has 2 boot(s)" "$WORK/again.clean.log" || fail "the second boot did not read the first's lines"
+
 if [ "$ok" -eq 0 ]; then
     echo "--- serial (svcd, the probes, init) ---"
-    grep -aE "^\[(svcd|svc_probe|order_probe|health_probe|init)\]" "$LOG" | tail -n 80
+    grep -aE "^\[(svcd|svc_probe|order_probe|health_probe|log_probe|init)\]" "$LOG" | tail -n 80
     echo "--- serial (tail) ---"
     tail -n 40 "$LOG"
+    echo "--- the second boot (log_probe) ---"
+    grep -aE "^\[(log_probe|svcstore)\]" "$WORK/again.clean.log"
     exit 1
 fi
 echo "PASS: svcd started svc_probe from its manifest with exactly its capabilities, in a job of its own"
@@ -305,4 +340,6 @@ echo "PASS: a cycle, a missing service and what requires one were named and not 
 echo "PASS: svc listed, started, stopped, enabled and disabled a service, and each refusal named the missing right"
 echo "PASS: a stop waited for Drained, and ended a service that never drained at its drain_ms"
 echo "PASS: a service that said Ready and answered Pings was ready; one silent past health_ms and one deaf to three Pings were each restarted five times, then failed"
+echo "PASS: two services' logs held their own lines alone; svc logs gave one line, new lines and svcd's own; a crash and its last words outlived the restart"
+echo "PASS: the logs reached the disk, and the next boot read both boots' lines"
 exit 0

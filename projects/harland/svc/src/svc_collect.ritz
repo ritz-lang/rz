@@ -1,0 +1,167 @@
+# svc_collect: what a collector does (docs/SUPERVISOR.md section 20.2): read
+# one run of a service from its pipe until the last writer has gone, and
+# close a segment of it (src/svc_segment.ritz) every SEGMENT_BYTES or
+# SEGMENT_MS. It never waits for the disk. test/test_svc_collect.ritz runs it
+# on the host.
+
+import ritzlib.byte_search { count_byte }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, PollFd, poll }
+import ritzlib.fs { discard_file, list_dir, mkdir_all_mode, path_join, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+import ritzlib.time { now_unix_ms }
+import ritzlib.timer { now_nanos }
+import svc_record { LINE_MAX, Recorder, Stamp, lost_record, recorder_new }
+import svc_segment { LOG_DIR_MODE, RAM_BYTES, compact, trim, write_segment }
+
+# When a segment is closed: full, or this old.
+pub const SEGMENT_BYTES: i64 = 16384
+pub const SEGMENT_MS: i64 = 1000
+
+const TAIL_SUFFIX: StrView = ".tail"
+const TAILS_KEPT: i64 = 5
+const READ_BYTES: i64 = 4096
+const WAIT_FOREVER: i32 = -1
+const NS_PER_MS_COLLECT: i64 = 1000000
+
+# Now, on both clocks.
+pub fn stamp_now() -> Stamp
+    Stamp { unix_ms: now_unix_ms(), boot_ms: now_nanos() / NS_PER_MS_COLLECT }
+
+# The file in a service's directory that a run's last lines are left in when
+# its output has ended.
+pub fn tail_path(dir: StrView, run: i64) -> String
+    var path: String = path_join(dir, "")
+    format_into(@&path, "{run}{TAIL_SUFFIX}")
+    path
+
+# Remove the tails in `dir` of runs before `run`, but for the last
+# TAILS_KEPT, which svcd may still read.
+fn drop_old_tails(dir: StrView, run: i64) -> Result<(), Errno>
+    let names: Vec<String> = list_dir(dir)?
+    var runs: Vec<i64> = vec_new<i64>()
+    for i in 0..names.len()
+        let name: StrView = names[i].as_view()
+        if name.ends_with(TAIL_SUFFIX)
+            match name.take(name.len - TAIL_SUFFIX.len).parse_i64()
+                Some(n) => runs.push(n)
+                None => pass
+    sort<i64>(@&runs)
+    for i in 0..runs.len() - TAILS_KEPT
+        if runs.get(i) < run
+            discard_file(tail_path(dir, runs.get(i)).as_view())
+    Ok(())
+
+# The lines of a service on their way to the console, if they go there, each
+# written whole: other processes write there too.
+struct ConsoleCopy
+    to: Option<Fd>
+    held: String
+
+impl ConsoleCopy
+    fn copy(self: @&ConsoleCopy, text: StrView)
+        if self.to.is_none()
+            return
+        self.held.push_str(text)
+        let whole: i64 = self.held.as_view().rfind("\n") + 1
+        if whole <= self.held.len()
+            self.write(whole)
+        else if self.held.len() > LINE_MAX
+            self.write(self.held.len())
+
+    # Write the first `n` bytes held.
+    fn write(self: @&ConsoleCopy, n: i64)
+        match self.to
+            Some(fd) =>
+                # The log has the line whether or not the console took it.
+                let _ = fd.write_str(self.held.as_view().take(n))
+            None => pass
+        self.held.remove_range(0, n)
+
+# One run's output on its way into segments.
+struct Collector
+    dir: StrView
+    run: i64
+    seq: i64                    # the next segment's number
+    recorder: Recorder
+    opened_ms: Option<i64>      # when the segment being filled got its first record
+    unwritten: i64              # lines of segments that could not be written
+
+impl Collector
+    # How long the pipe may stay quiet before a segment is due.
+    fn patience_ms(self: @Collector, now_ms: i64) -> i32
+        match self.opened_ms
+            Some(opened) =>
+                let left: i64 = opened + SEGMENT_MS - now_ms
+                if left > 0 then left as i32 else 0
+            None => WAIT_FOREVER
+
+    fn take(self: @&Collector, text: StrView, now: Stamp)
+        self.recorder.feed(text, now)
+        if self.opened_ms.is_none() and self.recorder.waiting() > 0
+            self.opened_ms = Some(now.boot_ms)
+
+    fn is_due(self: @Collector, now_ms: i64) -> bool
+        self.recorder.waiting() >= SEGMENT_BYTES or self.patience_ms(now_ms) == 0
+
+    # Close the segment being filled. One that can't be written, with /run
+    # full, is counted, and the next that can says so.
+    fn close_segment(self: @&Collector, now: Stamp)
+        self.opened_ms = None
+        let records: String = self.recorder.take()
+        if records.is_empty()
+            return
+        var text: String = string_new()
+        if self.unwritten > 0
+            text = lost_record(self.unwritten, now)
+        text.push_string(@records)
+        match write_segment(self.dir, self.run, self.seq, text.as_view())
+            Ok(_) =>
+                self.unwritten = 0
+                self.seq += 1
+            Err(_) =>
+                self.unwritten += count_byte(records.as_view(), '\n')
+        # A failed one is tried again at the next segment.
+        let _ = compact(self.dir, SEGMENT_BYTES)
+        let _ = trim(self.dir, RAM_BYTES, now)
+
+# Collect `from`, run `run` of a service, into its directory `dir`, until
+# every writer has gone; copy it to `console` as well when there is one. Its
+# last lines are left at tail_path. Err when the directory can't be made or
+# the pipe can't be read.
+pub fn collect(from: @Fd, dir: StrView, run: i64, console: Option<Fd>) -> Result<(), Errno>
+    mkdir_all_mode(dir, LOG_DIR_MODE)?
+    var log = Collector {
+        dir: dir, run: run, seq: 0, recorder: recorder_new(), opened_ms: None, unwritten: 0,
+    }
+    var copy = ConsoleCopy { to: console, held: string_new() }
+    let ended: Result<(), Errno> = read_all(from, @&log, @&copy)
+    copy.write(copy.held.len())
+    let now: Stamp = stamp_now()
+    log.recorder.finish(now)
+    log.close_segment(now)
+    write_file(tail_path(dir, run).as_view(), log.recorder.tail().as_view())?
+    drop_old_tails(dir, run)?
+    ended
+
+fn read_all(from: @Fd, log: @&Collector, copy: @&ConsoleCopy) -> Result<(), Errno>
+    var chunk: [READ_BYTES]u8 = [0; READ_BYTES]
+    loop
+        var waits: [1]PollFd = [from.poll_readable()]
+        let ready: i32 = poll(@waits, log.patience_ms(stamp_now().boot_ms))?
+        if ready > 0
+            let room: [u8] = @chunk
+            let n: i64 = from.read(room)?
+            if n == 0
+                return Ok(())
+            let text: StrView = strview_from_bytes(room.slice(0, n))
+            copy.copy(text)
+            log.take(text, stamp_now())
+        let now: Stamp = stamp_now()
+        if log.is_due(now.boot_ms)
+            log.close_segment(now)

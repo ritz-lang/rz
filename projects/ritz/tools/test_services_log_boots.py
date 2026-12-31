@@ -2,7 +2,7 @@
 """A boot that waits on svcd's netd's console line keeps it on the console.
 
 In mode=shell, mode=prism and mode=prism-v2, init starts the services' svcd
-(netd among them), and its services write to /run/svcd.log unless the
+(netd among them), and its services write to their logs alone unless the
 command line says `services-log=console` (indium's boot_mode.ritz). When
 the kernel's netd has no lease at boot (e1000e, link down), svcd's netd
 prints the only `[netd] configured` line. A session waiting for it on the
@@ -58,7 +58,7 @@ def test_boots_keep_services_on_the_console():
         if missing:
             bad.append(f"{boot}'s session ({session}) waits on `[netd] configured`, "
                        f"but these command lines leave svcd's netd writing to "
-                       f"/run/svcd.log; add `{CONSOLE_WORD}`: {missing}")
+                       f"its log alone; add `{CONSOLE_WORD}`: {missing}")
     sys.path.insert(0, str(ROOT / "projects/harland/tools"))
     import session_suite
     bad += [f"session suite {name} waits on it too: add `{CONSOLE_WORD}`"

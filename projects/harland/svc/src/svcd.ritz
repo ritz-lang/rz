@@ -83,6 +83,10 @@
 # holding DATASET tells the kernel that this boot came up, so the next one
 # keeps the system it runs from (ritzlib.dataset).
 #
+# Each run of a service writes to a log of its own (src/svcd_logs.ritz), which
+# `svc logs` reads; svcd's own lines are the log `svcd`, whose collector init
+# starts. `--console` has every line copied to the console too.
+#
 # Each line svcd prints starts `[svcd]`; tools/test_svcd_boot.sh reads them.
 
 import ritzlib.io { stdout_line_buffered }
@@ -153,6 +157,9 @@ import svc_numbers { Numbers, numbers_new }
 import svc_store {
     EnableStore, Lasting, RecordError, load_numbers, numbers_path, save_numbers, var_is_kept,
 }
+import svc_logs { OWN_LOG, own_log }
+import svcd_logs { Logs, RunOutput, logs_new }
+import svclog_args { lines_to }
 import svcd_wake { earliest, park_ms }
 import svcd_overlap {
     Handoff, HandoffError, HandoverError, KernelRegistry, StandbyFault, drain,
@@ -298,6 +305,7 @@ struct Running
     child: Child
     job: Job
     control: Option<ControlShm>
+    run: i64                    # its number in the service's log (src/svcd_logs.ritz)
 
 # A service told to finish before its job is ended.
 struct Draining
@@ -328,6 +336,7 @@ struct Service
     copies: i64                 # how many copies svcd has made, to name the next
     fastest: Fastest            # the fastest speed reference its live swaps' CPUs read
     last_exit: Option<LastExit> # how its last run ended
+    crashed_run: Option<i64>    # a run that crashed, not in the log's records yet
     memory_hits: u64            # processes its ended jobs saw ended at the memory limit
     health: Health              # with a control page: Ready and the Pings of this run
     ping_seq: u32               # the request whose answer is the last Ping's Pong
@@ -594,10 +603,10 @@ impl Service
 
     # Start the program. A service with a control page is ready once it
     # says so there; any other once it runs.
-    fn launch(self: @&Service, holdings: @Holdings, now_ms: i64)
+    fn launch(self: @&Service, holdings: @Holdings, logs: @&Logs, now_ms: i64)
         self.step(Event.Launch, now_ms)
         self.take_staged()
-        match start_service(holdings, self.manifest(), self.program(), Role.First)
+        match start_service(holdings, logs, self.manifest(), self.program(), Role.First)
             Ok(running) =>
                 let job_id: u64 = running.job.id().unwrap_or(0)
                 let pid: i32 = running.child.pid()
@@ -644,6 +653,7 @@ impl Service
                 var child: Child = running.child
                 child.stop()
                 self.last_exit = Some(LastExit { code: KILLED_STATUS, reason: ExitReason.Health })
+                self.crashed_run = Some(running.run)
                 self.on_crash(now_ms)
 
     # When check_health has something to look at next; None for a service
@@ -685,6 +695,10 @@ impl Service
         let reason: ExitReason = exit_reason(code, kills)
         self.memory_hits += kills
         self.last_exit = Some(LastExit { code: code, reason: reason })
+        if code != 0
+            match self.running
+                Some(running) => self.crashed_run = Some(running.run)
+                None => pass
         if reason == ExitReason.Memory
             print("[svcd] {self.name()} reached its memory limit\n")
         if code != 0 and self.watch.covers(now_ms) and self.has_previous()
@@ -840,9 +854,10 @@ fn seeds_for(holdings: @Holdings, manifest: @Manifest) -> Result<Vec<Seed>, Star
     Ok(seeds)
 
 # Start `program`, `manifest`'s or svcd's copy of a verified binary, in a
-# new job under `system` with exactly the capabilities the manifest lists.
+# new job under `system` with exactly the capabilities the manifest lists,
+# writing to a log of its own.
 fn start_service(
-    holdings: @Holdings, manifest: @Manifest, program: StrView, role: Role,
+    holdings: @Holdings, logs: @&Logs, manifest: @Manifest, program: StrView, role: Role,
 ) -> Result<Running, StartError>
     let seeds: Vec<Seed> = seeds_for(holdings, manifest)?
     if manifest.names.len() > 0 and holdings.service.is_none()
@@ -863,14 +878,17 @@ fn start_service(
                 end_job(@job, manifest.name.as_view())
                 return Err(StartError.Control(e))
     var narrowed: Vec<CapHandle> = vec_new<CapHandle>()
+    var output: RunOutput = logs.begin_run(manifest.name.as_view(), manifest.log_kib)
     let spawned = match names_into(holdings, manifest, @&narrowed)
-        Ok(_) => spawn_into(@job, manifest, program, role, @seeds, @control, @&narrowed)
+        Ok(_) => spawn_into(@job, manifest, program, role, @seeds, @control, @output, @&narrowed)
         Err(e) => Err(e)
+    # Its collector ends once the last program holding it has.
+    output.close()
     # The child holds its own copies; svcd's narrowed ones go.
     for i in 0..narrowed.len()
         let _ = narrowed.get(i).close()
     match spawned
-        Ok(child) => Ok(Running { child: child, job: job, control: control })
+        Ok(child) => Ok(Running { child: child, job: job, control: control, run: output.run })
         Err(e) =>
             end_job(@job, manifest.name.as_view())
             match control
@@ -902,7 +920,7 @@ fn names_into(
 # copies.
 fn spawn_into(
     job: @Job, manifest: @Manifest, program: StrView, role: Role, seeds: @Vec<Seed>,
-    control: @Option<ControlShm>, narrowed: @&Vec<CapHandle>,
+    control: @Option<ControlShm>, output: @RunOutput, narrowed: @&Vec<CapHandle>,
 ) -> Result<Child, StartError>
     var argv: Vec<StrView> = vec_new<StrView>()
     argv.push(program)
@@ -926,6 +944,7 @@ fn spawn_into(
     var cmd: Command = command(program, span_from_vec<StrView>(@argv))
     cmd.in_job(job)
     cmd.exact_caps()
+    output.give(@&cmd)
     # A swap's successor is marked, so the kernel homes it off the BSP, on
     # the CPU it keeps for the device the successor takes when there is one:
     # on the BSP, the next swap's Freeze would wait behind everything CPU 0
@@ -1039,6 +1058,7 @@ struct StopUnderway
 # can give them. A service has the same place in `services` and `graph`.
 struct Supervisor
     holdings: Holdings
+    logs: Logs
     graph: Graph
     services: Vec<Service>
     numbers: Numbers            # what a grant word for one service names it by
@@ -1048,7 +1068,7 @@ struct Supervisor
 
 # The services with a manifest in `dir`: those that are enabled are waiting to
 # start, and those that never can are failed and named on the console.
-fn supervisor_new(dir: StrView, holdings: Holdings) -> Supervisor
+fn supervisor_new(dir: StrView, holdings: Holdings, logs: Logs) -> Supervisor
     var found: Manifests = load_manifests(dir)
     let graph: Graph = graph_new(@found.supervised, @found.kernel)
     let enables = EnableStore.system(dir)
@@ -1072,7 +1092,7 @@ fn supervisor_new(dir: StrView, holdings: Holdings) -> Supervisor
                     print("[svcd] {service.name()} is disabled\n")
         services.push(service)
     Supervisor {
-        holdings: holdings, graph: graph, services: services, numbers: numbers_new(),
+        holdings: holdings, logs: logs, graph: graph, services: services, numbers: numbers_new(),
         enables: enables, starts: vec_new<StartUnderway>(), stops: vec_new<StopUnderway>(),
     }
 
@@ -1120,8 +1140,19 @@ impl Supervisor
                     self.services[i].poll(now_ms)
                     self.services[i].check_health(now_ms)
                     self.services[i].look_at_watch(now_ms)
+                    self.log_crash(i)
                 Stopping(_) => self.services[i].look_at_drain(now_ms)
                 _ => pass
+
+    # Have the logs keep a record of service `i`'s crash, if it had one.
+    fn log_crash(self: @&Supervisor, i: i64)
+        let service: @&Service = @&self.services[i]
+        match replace_value<Option<i64>>(@&service.crashed_run, None)
+            Some(run) =>
+                match service.last_exit
+                    Some(last) => self.logs.crashed(service.name(), run, last)
+                    None => pass
+            None => pass
 
     # Start service `i` if its dependencies let it.
     fn try_start(self: @&Supervisor, i: i64, now_ms: i64)
@@ -1132,7 +1163,7 @@ impl Supervisor
                 for f in 0..failed.len()
                     let wanted: StrView = self.graph.name(failed[f])
                     print("[svcd] {self.graph.name(i)} starts without {wanted}, which failed\n")
-                self.services[i].launch(@self.holdings, now_ms)
+                self.services[i].launch(@self.holdings, @&self.logs, now_ms)
             Held(on) => self.services[i].wait_for(on, self.graph.name(on))
             Unstarted(on) =>
                 let _ = self.start_inactive(on, now_ms)
@@ -1406,6 +1437,7 @@ struct Trial
 # What svcd keeps beside its services: the clients of svcd.admin, the
 # ledger, and the rehearsal in flight (at most one).
 struct Desk
+    services_dir: StrView
     callers: Callers
     ledger: Ledger
     trials: Vec<Trial>
@@ -1464,6 +1496,10 @@ fn serve_named(
         Handover =>
             hand_over(caller, name)
             return
+        Logs(ask) =>
+            if name.eq(OWN_LOG)
+                sup.logs.serve(caller, own_log(desk.services_dir).as_view(), ask)
+                return
         _ => pass
     let at: i64 = match sup.find(name)
         Some(i) => i
@@ -1480,7 +1516,8 @@ fn serve_named(
         Stop => sup.stop(at, caller, string_new())
         Status =>
             let facts: StatusFacts = sup.status_facts(at, now_ms)
-            let body: String = status_body(name, @sup.services[at].enabled, @facts)
+            var body: String = status_body(name, @sup.services[at].enabled, @facts)
+            sup.logs.status_into(@&body, name)
             answer_with_body(caller, body.as_view(), name)
         Enable(ask) => enable(sup, at, caller, ask, now_ms)
         Disable(ask) => disable(sup, at, caller, ask)
@@ -1495,6 +1532,7 @@ fn serve_named(
                 Some(swap) => swap_service(desk, sup, at, @swap, now_ms)
                 None => pass
         Rollback => roll_back(sup, at, caller, asker, now_ms)
+        Logs(ask) => sup.logs.serve(caller, name, ask)
         Handover | List => pass
 
 # Answer `caller` with `body`, whole lines, then a verdict that says `detail`.
@@ -1861,7 +1899,7 @@ fn swap_live(
     sup: @&Supervisor, at: i64, running: Running, next: Build, freeze_ms: i64, now_ms: i64,
 ) -> Result<String, FailedSwap>
     let service: @&Service = @&sup.services[at]
-    match live_swap(service, @sup.holdings, running, @next, freeze_ms, now_ms)
+    match live_swap(service, @sup.holdings, @&sup.logs, running, @next, freeze_ms, now_ms)
         Ok(took) =>
             service.install(next, now_ms)
             var done: String = string_new()
@@ -2007,8 +2045,8 @@ impl SwapError
 # live service running, thawed if it froze; after, the service is
 # restarted afresh from what it ran before.
 fn live_swap(
-    service: @&Service, holdings: @Holdings, running: Running, build: @Build, freeze_ms: i64,
-    now_ms: i64,
+    service: @&Service, holdings: @Holdings, logs: @&Logs, running: Running, build: @Build,
+    freeze_ms: i64, now_ms: i64,
 ) -> Result<SwapTook, SwapError>
     let name: StrView = service.name()
     let program: StrView = build.program()
@@ -2016,7 +2054,10 @@ fn live_swap(
     match check_schema(@holdings.system, program, @page_live, running.child.pid())
         Ok(_) => pass
         Err(e) => return Err(SwapError.NotReadable(e))
-    let next: Running = match start_service(holdings, @build.manifest, program, Role.Successor)
+    let started: Result<Running, StartError> = start_service(
+        holdings, logs, @build.manifest, program, Role.Successor,
+    )
+    let next: Running = match started
         Ok(r) => r
         Err(e) => return Err(SwapError.NotStarted(e))
     let old_pid: i32 = running.child.pid()
@@ -2107,7 +2148,7 @@ fn swap_overlap(
     let service: @&Service = @&sup.services[at]
     let name: StrView = service.name()
     let started: Result<Running, StartError> = start_service(
-        holdings, @next.manifest, next.program(), Role.Standby,
+        holdings, @&sup.logs, @next.manifest, next.program(), Role.Standby,
     )
     let standby: Running = match started
         Ok(r) => r
@@ -2371,6 +2412,7 @@ fn service_new(manifest: Manifest, enables: @EnableStore) -> Service
         copies: 0,
         fastest: Fastest.new(),
         last_exit: None,
+        crashed_run: None,
         memory_hits: 0,
         health: health_ready(0),
         ping_seq: 0,
@@ -2405,13 +2447,14 @@ pub fn main(args: Span<StrView>) -> i32
         service: seed_of_object(CAP_TYPE_SERVICE, SERVICE_ANY_NAME),
     }
     let dir: StrView = services_dir(args)
-    var sup: Supervisor = supervisor_new(dir, holdings)
+    let logs: Logs = logs_new(@holdings.system, holdings.namespace, dir, lines_to(args))
+    var sup: Supervisor = supervisor_new(dir, holdings, logs)
     print("[svcd] supervising {sup.services.len()} service(s)\n")
     serve_admin(dir)
     make_binary_dir()
     sup.number_services(dir)
     var desk: Desk = Desk {
-        callers: callers_new(), ledger: ledger_new(), trials: vec_new<Trial>(),
+        services_dir: dir, callers: callers_new(), ledger: ledger_new(), trials: vec_new<Trial>(),
     }
     let clock: Instant = Instant.now()
     var ready: Readiness = Readiness.Starting
@@ -2422,13 +2465,15 @@ pub fn main(args: Span<StrView>) -> i32
             report_ready()
         desk.callers.listen(now_ms)
         serve_requests(@&desk, @&sup, now_ms)
+        sup.logs.round(now_ms)
         var due: Option<i64> = earliest(desk.callers.due_ms(), sup.due_ms(now_ms))
+        due = earliest(due, sup.logs.due_ms(now_ms))
         let rehearsing: bool = desk.trials.len() > 0
         # A request that waits behind no rehearsal is due now.
         let busy: Vec<String> = sup.busy()
         if desk.callers.is_asking(@busy) and not rehearsing
             due = Some(now_ms)
-        let clients: Vec<Client> = park(@desk.callers, park_ms(now_ms, due, rehearsing))
+        let clients: Vec<Client> = park(@desk.callers, @sup.logs, park_ms(now_ms, due, rehearsing))
         let arrived_ms: i64 = clock.elapsed().as_millis()
         for i in 0..clients.len()
             desk.callers.admit(@clients[i], arrived_ms)
@@ -2452,8 +2497,8 @@ fn serve_admin(dir: StrView)
 # line from svcd, printed whenever the services settle, would land in the
 # middle of whatever is being typed at the console. Only a failed report is
 # worth that: Perm, Io, NoSpc, or RoFs for a trial on a disk gone read-only,
-# after each of which the next boot falls back. Beside a developer's mode
-# the line goes to SERVICES_LOG (svc_log.ritz), not the console.
+# after each of which the next boot falls back. The line goes to
+# svcd's own log, and to the console when init says so.
 fn report_ready()
     match dataset_ready()
         Ok(_) => pass
@@ -2465,13 +2510,14 @@ fn report_ready()
 # How long svcd sleeps after a wait the kernel refused, before the next.
 const REFUSED_WAIT_MS: i64 = 100
 
-# Park `ms`, or until a child exits, a silent client speaks or leaves, or a
-# new one connects: the new ones. One that connects while there is no room
-# for it stays in the kernel's hands.
-fn park(callers: @Callers, ms: i64) -> Vec<Client>
+# Park `ms`, or until a child exits, a silent client speaks or leaves, a log
+# has lines for a client that reads it, or a new one connects: the new ones.
+# One that connects while there is no room for it stays in the kernel's hands.
+fn park(callers: @Callers, logs: @Logs, ms: i64) -> Vec<Client>
     var watch: Watch = Watch.new()
     watch.add_children()
     callers.watch(@&watch)
+    logs.watch(@&watch)
     var refused: Option<Errno> = None
     if callers.has_room()
         match watch.wait_clients(duration_ms(ms))

@@ -114,7 +114,7 @@ q35 + OVMF, 8 vCPUs, `amd-iommu` (interrupt remapping, x2APIC GA mode), an
 EPYC-Rome CPU (Zen 2: the Mendocino core), a `qemu-xhci` + `usb-kbd` with the
 i8042 off, the stick on a second `qemu-xhci` as USB mass storage,
 `-serial none`, no NIC and no storage disk. It types `ls /src/rz`,
-`cat /run/svcd.log` and `echo hi` into rzsh and checks the framebuffer. It
+`svc logs svcd` and `echo hi` into rzsh and checks the framebuffer. It
 must pass before the real boot.
 
 The stick boots the system tree `make -C projects/indium shell` boots, the
@@ -135,9 +135,9 @@ quiet -- mode=prism
 or build the Prism stick below, which also shows the loader's splash.
 
 **What chungus lacks.** Harland has no driver for its Wi-Fi, so there is no
-network: `/run/svcd.log` says `[netd] no NIC on this machine: nothing to
+network: `svc logs netd` says `[netd] no NIC on this machine: nothing to
 drive`, and svcd leaves netd stopped (`[svcd] netd exited 0; not
-restarted`). With no NIC the kernel starts no netd of its own, so init does
+restarted`, in `svc logs svcd`). With no NIC the kernel starts no netd of its own, so init does
 not wait for a lease: the prompt comes up as fast as with one. Nothing is saved either: the NVMe holds
 Ubuntu, which Harland leaves alone, so `/home`, `/var` and `/tmp` are memory
 and go at power-off.
