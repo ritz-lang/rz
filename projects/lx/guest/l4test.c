@@ -929,6 +929,100 @@ static int alone_after_sibling_left(void) {
     return gap < GAP_US ? 0 : 120;
 }
 
+/* --- calls beside path walks: a walker on one vCPU stats a deep path in a
+ * loop, by the short route (a guest path) and by the long one (past it),
+ * while the reader on another makes a call that takes lxk's kernel lock and
+ * reads the clock between them. Every name a walk looks up is a host call or
+ * two; lxk drops the lock around each, so no gap between two reads is long.
+ * The walker is uid 1000 here, so each directory's search right is asked of
+ * the host too. lx walks every path from `/`, so the tree is kept shallow
+ * enough to make quickly and the long path climbs back into it. */
+#define WALK_TOP "/tmp/l4walk"
+enum {
+    WALK_DEPTH = 30,                /* WALK_TOP and these `/a`s: 32 lookups */
+    WALK_CLIMBS = 60,               /* then `/../a`s, one lookup each: 371 bytes, 92 lookups */
+};
+static char walk_short[sizeof WALK_TOP + 2 * WALK_DEPTH], walk_long[sizeof walk_short + 5 * WALK_CLIMBS];
+static int walker_stop;
+static long walks, walk_longest_us;
+
+/* Make (`make` 1) or remove (0) WALK_TOP and its WALK_DEPTH `a`s, each
+ * directory walk_short up to one of its slashes. The status is 0 when every
+ * call worked. */
+static int walk_tree(int make) {
+    int top = sizeof WALK_TOP - 1, failed = 0;
+    for (int i = 0; i <= WALK_DEPTH; i++) {
+        int depth = make ? i : WALK_DEPTH - i;
+        char *cut = walk_short + top + 2 * depth;
+        char keep = *cut;
+        *cut = 0;
+        if (make ? mkdir(walk_short, 0755) : rmdir(walk_short)) failed = 1;
+        *cut = keep;
+    }
+    return failed;
+}
+
+static void walk_paths(void) {
+    char *at = walk_short;
+    for (const char *s = WALK_TOP; *s; s++) *at++ = *s;
+    for (int i = 0; i < WALK_DEPTH; i++) *at++ = '/', *at++ = 'a';
+    *at = 0;
+    memcpy(walk_long, walk_short, (size_t)(at - walk_short));
+    at = walk_long + (at - walk_short);
+    for (int i = 0; i < WALK_CLIMBS; i++)
+        for (const char *s = "/../a"; *s; s++) *at++ = *s;
+    *at = 0;
+}
+
+/* The walker, kept to vCPU `arg`. Its value is non-null when every stat named
+ * the deepest directory. */
+static void *path_walker(void *arg) {
+    const char *paths[2] = { walk_short, walk_long };
+    struct stat st;
+    if (pin((int)(uintptr_t)arg)) return 0;
+    while (!__atomic_load_n(&walker_stop, __ATOMIC_ACQUIRE)) {
+        for (int i = 0; i < 2; i++) {
+            struct timespec from;
+            clock_gettime(CLOCK_MONOTONIC, &from);
+            if (stat(paths[i], &st) || !S_ISDIR(st.st_mode)) return 0;
+            long took = elapsed_us(&from);
+            if (took > walk_longest_us) walk_longest_us = took;
+            __atomic_add_fetch(&walks, 1, __ATOMIC_RELEASE);
+        }
+    }
+    return &walker_stop;
+}
+
+static int calls_beside_path_walks(void) {
+    pthread_t walker;
+    void *walked;
+    struct timespec from;
+    long last = 0, gap = 0;
+    walk_paths();
+    if (walk_tree(1)) return 123;
+    unsigned home = this_cpu();
+    if (pin((int)home)) return 124;
+    walker_stop = 0;
+    walks = walk_longest_us = 0;
+    start(&walker, path_walker, (void *)(uintptr_t)((home + 1) % WORKERS));
+    /* The gaps count from the first walk's end. */
+    while (!__atomic_load_n(&walks, __ATOMIC_ACQUIRE)) {}
+    clock_gettime(CLOCK_MONOTONIC, &from);
+    while (last < CLOCK_SPIN_US) {
+        syscall(SYS_getppid);
+        long now = elapsed_us(&from);
+        if (now - last > gap) gap = now - last;
+        last = now;
+    }
+    __atomic_store_n(&walker_stop, 1, __ATOMIC_RELEASE);
+    if (pthread_join(walker, &walked) || !walked) return 125;
+    if (pin(-1) || walk_tree(0)) return 126;
+    printf("l4: calls beside path walks gap %ld us, %ld walks up to %ld us, limit %d us\n",
+           gap, walks, walk_longest_us, GAP_US);
+    fflush(stdout);
+    return gap < GAP_US ? 0 : 127;
+}
+
 static int shared_fd;
 static void *disk_writer(void *arg) {
     static char records[2][RECORD];
@@ -947,7 +1041,7 @@ static int shares_descriptor(void) {
     static char all[2 * RECORDS * RECORD + 1];
     struct sigaction act = { .sa_handler = on_alarm };
     struct itimerval tick = { .it_interval = { .tv_usec = 7000 }, .it_value = { .tv_usec = 7000 } }, off = {0};
-    char names[2] = "ab";
+    char names[2] = {'a', 'b'};
     int seen[2] = {0};
     pthread_t th[2];
     void *ok[2];
@@ -1330,6 +1424,8 @@ int main(int argc, char **argv) {
     if (ready_status) return ready_status;
     int alone_status = alone_after_sibling_left();
     if (alone_status) return alone_status;
+    int walk_status = calls_beside_path_walks();
+    if (walk_status) return walk_status;
 
     start(&worker, other, 0);
     n = (int)read(0, buf, 4);

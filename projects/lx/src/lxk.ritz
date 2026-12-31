@@ -43,7 +43,7 @@ import lib.args {
 }
 import lib.filekey { FileKey }
 import lib.fileturn { AtFile, Tickets, TurnAt, TurnLine }
-import lib.hostout { lock_hold, LockHold, OutCall }
+import lib.hostout { lock_hold, LockHold, OutCall, walk_hold }
 import lib.fd {
     ClosePlan, DupResult, FdAccess, FdChunks, FdFail, FdKind, FdSlot, FdTable, HostRefs,
     SetflError, SyncPlan, access_of_flags, FD_CAP, FD_CHUNK, FD_OPEN_DEFAULT,
@@ -198,7 +198,7 @@ import lib.linux {
     FitError,
 }
 import lib.guestpath {
-    AnyDir, Binds, DirSearch, FinalLink, LinkReader, PathBuf, PathError, Walk, GUEST_PATH_CAP,
+    Binds, DirSearch, FinalLink, LinkReader, PathBuf, PathError, Walk, GUEST_PATH_CAP,
     LINUX_PATH_MAX, PATH_BUF_CAP,
     guest_absolute, guest_link_target, host_link_target, host_path, link_destination,
     names_parent, resolved_path, walk_long_path, walk_path,
@@ -491,6 +491,10 @@ var g_next_pid: i64
 var g_yield: bool
 # The yielded call's answer is already staged: it runs again at once.
 var g_rerun: bool
+# How the current call's path walks hold the kernel lock: as walk_hold
+# says, or held through them by a call that keeps a descriptor's file or
+# socket across one (hold_lock_in_walks). Held outside a call.
+var g_walks: LockHold = LockHold.Held
 var g_sleep_ms: i64
 # The wall-clock time the current call's sleep ends at, when it gave one:
 # setting the clock then moves the sleep's end.
@@ -1001,12 +1005,14 @@ fn searched_from(base: StrView, path: StrView, last: FinalLink, ids: Ids) -> Res
                 PathError.TooLong => return walked_from(base, path, last, ids)
                 PathError.NoCwd | PathError.TooManyBinds | PathError.BindsRoot =>
                     return Err(ENAMETOOLONG)
-                PathError.TooManyLookups => unreachable("guest_absolute walks no path")
     if g_tasks[g_cur].creds.searches_every_dir(ids)
         return Ok(whole)
     var links = HostLinks {}
     var search = GuestSearch { ids: ids }
-    match walk_path(@&links, @&search, whole.view(), last)
+    let walked: Result<Walk, PathError> = walk_path(@&links, @&search, whole.view(), last)
+    if doomed()
+        return Err(EINTR)
+    match walked
         Ok(walk) =>
             match walk
                 Walk.Reached(_) => Ok(whole)
@@ -1023,12 +1029,10 @@ fn walked_from(
     base: StrView, path: StrView, last: FinalLink, ids: Ids
 ) -> Result<PathBuf, i64>
     var links = HostLinks {}
-    let walked: Result<Walk, PathError> = if g_tasks[g_cur].creds.searches_every_dir(ids)
-        var every = AnyDir {}
-        walk_long_path(@&links, @&every, base, path, last)
-    else
-        var search = GuestSearch { ids: ids }
-        walk_long_path(@&links, @&search, base, path, last)
+    var search = GuestSearch { ids: ids }
+    let walked: Result<Walk, PathError> = walk_long_path(@&links, @&search, base, path, last)
+    if doomed()
+        return Err(EINTR)
     match walked
         Ok(walk) =>
             match walk
@@ -1678,12 +1682,13 @@ struct CallMarks
     wall_wake: Option<u64>
     sleep_end: SleepEnd
     handed: bool
+    walks: LockHold
 
 impl CallMarks
     fn now() -> CallMarks
         CallMarks {
             yields: g_yield, rerun: g_rerun, sleep_ms: g_sleep_ms, wall_wake: g_wall_wake,
-            sleep_end: g_sleep_end, handed: g_handed,
+            sleep_end: g_sleep_end, handed: g_handed, walks: g_walks,
         }
 
     fn restore(self: @CallMarks)
@@ -1693,6 +1698,24 @@ impl CallMarks
         g_wall_wake = self.wall_wake
         g_sleep_end = self.sleep_end
         g_handed = self.handed
+        g_walks = self.walks
+
+# The lock holder's buffers that a call fills before a host call made with
+# the lock dropped and reads after it: another vCPU's call fills them
+# meanwhile.
+struct Scratch
+    path: [GUEST_PATH_CAP]u8
+    dest: [GUEST_PATH_CAP]u8
+    stat: Stat
+
+impl Scratch
+    fn now() -> Scratch
+        Scratch { path: g_path, dest: g_dest, stat: g_stat }
+
+    fn restore(self: @Scratch)
+        g_path = self.path
+        g_dest = self.dest
+        g_stat = self.stat
 
 # Host call `nr` for the current task, with the kernel lock dropped around
 # it when lock_hold says the call may wait on the host's disk pool. The task
@@ -1701,19 +1724,26 @@ impl CallMarks
 # The vCPU's tables stay loaded, since a Running task's are never freed
 # under it, but it stays out of shoot_down's wait (no tables in ring 3) and
 # catches up as it takes the lock back. After the call the globals are this
-# vCPU's again and the call's marks are its own; the caller looks at
-# doomed().
+# vCPU's again and the call's marks and scratch buffers are its own; the
+# caller looks at doomed().
 fn host_call_out(nr: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64
-    match lock_hold(nr, concurrent())
+    host_call_as(lock_hold(nr, concurrent()), nr, a1, a2, a3, a4)
+
+# Host call `nr` with the kernel lock held through it or dropped around it,
+# as host_call_out.
+fn host_call_as(hold: LockHold, nr: i64, a1: i64, a2: i64, a3: i64, a4: i64) -> i64
+    match hold
         LockHold.Held => return hypercall(nr, a1, a2, a3, a4)
         LockHold.Dropped => pass
     let marks: CallMarks = CallMarks.now()
+    let scratch: Scratch = Scratch.now()
     g_cpus[g_cpu].out.go_out(g_cur)
     release_kernel(0)
     let result: i64 = hypercall(nr, a1, a2, a3, a4)
     lock_kernel()
     g_cpus[g_cpu].out.come_back()
     marks.restore()
+    scratch.restore()
     result
 
 # file_call made in place, waiting for the disk.
@@ -2537,7 +2567,8 @@ fn synth_stat(node: Node, statbuf: StatTarget) -> i64
         None => pass
     deliver_stat(statbuf, @raw)
 
-# The guest's links, read from the host.
+# The guest's links, read from the host with the kernel lock held as the
+# current call's walks hold it (g_walks).
 struct HostLinks
 
 impl LinkReader for HostLinks
@@ -2551,22 +2582,29 @@ impl LinkReader for HostLinks
             Err(_) => return None
         var stored: PathBuf = PathBuf.empty()
         let at: i64 = @stored.bytes[0] as i64
-        let got: i64 = hypercall(NATIVE_READLINK, @host.bytes[0] as i64, host.len, at, PATH_BUF_CAP)
+        let named: i64 = @host.bytes[0] as i64
+        let got: i64 = host_call_as(g_walks, NATIVE_READLINK, named, host.len, at, PATH_BUF_CAP)
         if got <= 0 or got > PATH_BUF_CAP
             return None
         stored.len = got
         guest_link_target(g_root.view(), @g_binds, stored.view()).ok()
 
 # The directories a task may search, as it asks: the effective ids, or the
-# real ones for access(2).
+# real ones for access(2). A killed task may search none: the walk of the
+# call it was in ends there.
 struct GuestSearch
     ids: Ids
 
 impl DirSearch for GuestSearch
     # The directory's permission bits and owner decide. /proc, /dev and /sys
     # directories are r-x for everyone. What is no directory on the host is
-    # left to the call, which answers ENOENT or ENOTDIR.
+    # left to the call, which answers ENOENT or ENOTDIR. A task that may
+    # search every directory is asked nothing.
     fn may_search(self: @&GuestSearch, dir: StrView) -> bool
+        if doomed()
+            return false
+        if g_tasks[g_cur].creds.searches_every_dir(self.ids)
+            return true
         match lookup_path(dir)
             SynthHit.NotSynth => pass
             SynthHit.Found | SynthHit.Missing | SynthHit.FdInfo | SynthHit.Pts => return true
@@ -2574,11 +2612,20 @@ impl DirSearch for GuestSearch
             Ok(hp) => hp
             Err(_) => return true
         var st: Stat
-        let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @st as i64, 0)
+        let named: i64 = @host.bytes[0] as i64
+        let got: i64 = host_call_as(g_walks, NATIVE_STAT, named, host.len, @st as i64, 0)
+        if doomed()
+            return false
         if got < 0 or st.kind != FileKind.Dir
             return true
         let owner: Owner = owner_of(g_names.inode(path_ino(span_from_strview(dir), dir.len)))
         g_tasks[g_cur].creds.may_access(owner, st.perm, Target.Directory, X_OK, self.ids)
+
+# The current call keeps a descriptor's file or socket across its path
+# walks, which another vCPU could close or replace while the lock is out:
+# they hold it.
+fn hold_lock_in_walks()
+    g_walks = LockHold.Held
 
 # The host has no inode numbers, so a file's is the hash of its one name,
 # its guest path with the links in it followed: a link in a directory, or a
@@ -5462,6 +5509,7 @@ fn set_times(n: i64, times_va: u64, flags: u64) -> i64
 fn linux_fchmod(fd: u64, mode: u64) -> i64
     match g_fds.sync_plan(fd_slot(fd))
         SyncPlan.Host(host) =>
+            hold_lock_in_walks()
             let n: i64 = path_of_fd(fd as i64, @g_path)
             if n < 0
                 return n
@@ -5975,10 +6023,11 @@ fn lease_file(slot: i64) -> LeaseFile
         return LeaseFile { owned: true, regular: false, writable: false }
     let got: i64 = hypercall(NATIVE_FSTAT, g_fds.host_of(slot), @g_stat as i64, 0, 0)
     let regular: bool = got >= 0 and g_stat.kind == FileKind.File
+    let writable: bool = g_fds.may_write(slot)
     let n: i64 = path_of_fd(slot, @g_path)
     let owner: Owner = if n < 0 then g_default_owner else owner_of(owner_key_at(n, true))
     let owned: bool = g_tasks[g_cur].creds.may_chmod(owner)
-    LeaseFile { owned: owned, regular: regular, writable: g_fds.may_write(slot) }
+    LeaseFile { owned: owned, regular: regular, writable: writable }
 
 const F_GETLK: u64 = 5
 const F_SETLK: u64 = 6
@@ -11115,14 +11164,6 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let n: i64 = keep_path(@found)
     if n < 0
         return n
-    g_words.clear()
-    let args_read: i64 = read_exec_strings(argv_va)
-    if args_read < 0
-        return args_read
-    g_words.seal_args()
-    let env_read: i64 = read_exec_strings(envp_va)
-    if env_read < 0
-        return env_read
     var exe_n: i64 = n
     if path_is(n, "/proc/self/exe")
         exe_n = keep_path(@g_tasks[g_cur].exe)
@@ -11134,6 +11175,15 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
             return runnable
         if is_directory(n)
             return EACCES
+    # After the last walk: g_words is not kept across one.
+    g_words.clear()
+    let args_read: i64 = read_exec_strings(argv_va)
+    if args_read < 0
+        return args_read
+    g_words.seal_args()
+    let env_read: i64 = read_exec_strings(envp_va)
+    if env_read < 0
+        return env_read
     var program: Program = match open_program(bytes_view(@g_path, exe_n))
         Ok(p) => p
         Err(e) => return e
@@ -14438,6 +14488,7 @@ fn linux_connect(fd: u64, va: u64, len: u64) -> i64
 # the key its socket file holds. Each run finishes from the answer to the
 # last one's request, and the file is read again for the key.
 fn unix_connect(id: i64, va: u64, len: u64) -> i64
+    hold_lock_in_walks()
     match take_answer(id, NetVerb.Send)
         Some(head) =>
             if head.result != KEY_BYTES
@@ -14861,6 +14912,7 @@ fn read_dest(id: i64, va: u64, len: u64) -> Result<Option<Inet4>, i64>
         return Ok(None)
     if not g_socks.is_datagram(id)
         return Err(if g_socks.peer_of(id).is_some() then EISCONN else EOPNOTSUPP)
+    hold_lock_in_walks()
     match find_unix_peer(id, va, len)?
         UnixPeer.Guest(target) =>
             if not g_socks.is_datagram(target)
@@ -15163,6 +15215,7 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
 # and an abstract name is found among the guest's sockets. A taken name is
 # EADDRINUSE, as on Linux.
 fn unix_bind(id: i64, va: u64, len: u64) -> i64
+    hold_lock_in_walks()
     if g_unix_ends[id].own.is_bound()
         return EINVAL
     let datagrams: bool = g_socks.is_datagram(id)
@@ -20049,7 +20102,9 @@ pub fn lxk_on_syscall() -> i64
     g_tasks[g_cur].mq_receiver = None
     g_tasks[g_cur].sleep_rem = 0
     g_tasks[g_cur].xfsz.start_call(g_tasks[g_cur].retry)
+    g_walks = walk_hold(concurrent())
     let result: i64 = linux_syscall(nr, a1, a2, a3, a4, a5, a6)
+    g_walks = LockHold.Held
     # Killed from another vCPU while a host call was out (host_call_out).
     if doomed()
         let _stop: Option<i64> = g_cpus[g_cpu].out.take_stop(g_cur)

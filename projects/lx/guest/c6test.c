@@ -1536,22 +1536,18 @@ static int long_path_answers(void) {
     return 0;
 }
 
-/* lx's long route looks up at most this many names (`.` and `..` free),
-   what a guest path of one-letter names can ask for. */
-#define WALK_LOOKUPS 96
 #define SHORT_TOP "/tmp/s"
 #define SHORT_DEPTH 92 /* SHORT_TOP's two names and these: 94 lookups in 190 bytes */
 #define WALK_ROUNDS 5
 
-/* The slowest long walk within lx's budget, in long_path: 23 links, two
-   lookups each, so that the path is past lx's guest path even with its
-   `..`s folded, then `/d/..` (one lookup each) to WALK_LOOKUPS. It names
-   LOOP_TOP. */
-static void long_walk_path(void) {
-    loop_path(23, "");
+/* `d/..` to PATH_MAX, in long_path: 23 links, two lookups each, so that the
+   path is past lx's guest path even with its `..`s folded, then `/d/..`
+   (one lookup each) to 4095 bytes, some 780 lookups. It names LOOP_TOP. */
+static void path_max_path(void) {
     char *at = long_path;
+    loop_path(23, "");
     while (*at) at++;
-    for (int i = 2 + 2 * 23; i < WALK_LOOKUPS; i++) {
+    while (at + 5 < long_path + 4095) {
         for (const char *s = "/d/.."; *s; s++) *at++ = *s;
     }
     *at = 0;
@@ -1613,14 +1609,12 @@ static void sort_us(i64 *v, int n) {
 }
 
 /* The slowest short and long walks, as nobody, timed in turn WALK_ROUNDS
-   times so host load falls on both alike; prints each median. Every walk
-   holds lx's kernel lock throughout, so these are how long any process can
-   stall the other vCPUs. The exit status is 0 when every stat named its
-   directory. */
+   times so host load falls on both alike; prints each median. The exit
+   status is 0 when every stat named its directory. */
 static int worst_walks(void) {
     i64 shorts[WALK_ROUNDS], longs[WALK_ROUNDS];
     short_walk_path();
-    long_walk_path();
+    path_max_path();
     for (int i = 0; i < WALK_ROUNDS; i++) {
         shorts[i] = timed_stat(short_path);
         longs[i] = timed_stat(long_path);
@@ -1639,19 +1633,15 @@ static int worst_walks(void) {
     return 0;
 }
 
-/* open #7519: lx refuses a long walk past WALK_LOOKUPS names, as each is
-   looked up under its kernel lock; Linux walks `d/..` to PATH_MAX and names
-   the directory. The exit status is 0 when lx answers ENAMETOOLONG. */
+/* `d/..` to PATH_MAX names LOOP_TOP, as on Linux. The exit status is 0
+   when it does. */
 static int path_max_walk(void) {
-    char *at = long_path;
-    loop_path(23, "");
-    while (*at) at++;
-    while (at + 5 < long_path + 4095) {
-        for (const char *s = "/d/.."; *s; s++) *at++ = *s;
-    }
-    *at = 0;
-    i64 r = sys2(SYS_stat, long_path, buf);
-    return r == -ENAMETOOLONG ? 0 : 1;
+    u64 top[18];
+    if (sys2(SYS_stat, LOOP_TOP, top)) return 1;
+    path_max_path();
+    u64 *st = (u64 *)buf;
+    if (sys2(SYS_stat, long_path, buf)) return 2;
+    return st[1] == top[1] ? 0 : 3;
 }
 
 /* A path longer than lx keeps is walked, its links and `..`s as Linux
@@ -1686,14 +1676,14 @@ static void test_long_paths(void) {
         sys1(SYS_exit, worst_walks());
     }
     status = status_of(child);
-    check("long paths: the slowest walks within budget name their directories", status == 0, status);
+    check("long paths: the slowest walks name their directories", status == 0, status);
     child = sys0(SYS_fork);
     if (child == 0) {
         sys1(SYS_setuid, 65534);
         sys1(SYS_exit, path_max_walk());
     }
     status = status_of(child);
-    check("long paths: `d/../` to PATH_MAX is ENAMETOOLONG under lx (open #7519)", status == 0, status);
+    check("long paths: `d/../` to PATH_MAX names its directory", status == 0, status);
     short_tree(0);
     sys1(SYS_rmdir, LOOP_TOP "/d");
     sys1(SYS_unlink, LOOP_TOP "/up");

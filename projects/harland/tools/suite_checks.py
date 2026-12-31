@@ -442,6 +442,7 @@ CHECKS: dict[str, Check] = {
         r"fails at 3 of 6 or \d+ us",
         r"l4: ready beside a long call gap \d+ us, [1-9]\d* calls, vcpu \d+ then \d+, limit \d+ us",
         r"l4: alone after the sibling left gap \d+ us, \d+ calls beside, vcpu \d+, limit \d+ us",
+        r"l4: calls beside path walks gap \d+ us, [1-9]\d* walks up to \d+ us, limit \d+ us",
         r"l4: other", r"l4: got abcd", r"l4: busy sibling ok",
         r"l4: stall 1 ok", r"l4: stall 4 ok", r"l4: done"]),
     "lx/disk1": _lx_disk,

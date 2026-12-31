@@ -19,7 +19,6 @@ pub enum PathError
     NoCwd               # a relative path, and the working directory is not absolute
     TooManyBinds        # more than BINDS_MAX
     BindsRoot           # a bind over the guest's `/`, which is the root's
-    TooManyLookups      # a long walk past LONG_WALK_LOOKUPS_MAX names
 
 # The longest guest path, as Linux paths are copied in.
 pub const GUEST_PATH_CAP: i64 = 192
@@ -263,12 +262,6 @@ pub enum FinalLink
 # The most links one path follows, Linux's MAXSYMLINKS.
 pub const LINKS_MAX: i64 = 40
 
-# The most names a long walk looks up, a followed link's included; `.` and
-# `..` cost none. Each is a host call made under lxk's kernel lock, so this
-# is what a guest path of one-letter names already costs: a long path holds
-# the lock at most as long as a short one can.
-pub const LONG_WALK_LOOKUPS_MAX: i64 = GUEST_PATH_CAP / 2
-
 # Whether a task may search a directory: look up the names in it. lxk asks
 # the directory's permission bits; a test's is a table.
 pub trait DirSearch
@@ -318,14 +311,13 @@ pub fn walk_path<R: LinkReader, S: DirSearch>(
         return Err(PathError.TooLong)
     var room: [PATH_BUF_CAP]u8
     let rest: Rest = Rest.holding(@room, path)?
-    walk_rest(links, search, rest, last, None)
+    walk_rest(links, search, rest, last)
 
 # walk_path of `path` against the absolute `base`, for a path of up to
 # LINUX_PATH_MAX bytes. Nothing is folded first: `..` goes to the parent of
 # the directory the walk has reached, a link's target included, as on Linux.
 # Err(TooLong) when a target and the rest outgrow PATH_MAX, or the path
-# reached does not fit a PathBuf; Err(TooManyLookups) at a name past
-# LONG_WALK_LOOKUPS_MAX, before it is looked up.
+# reached does not fit a PathBuf.
 pub fn walk_long_path<R: LinkReader, S: DirSearch>(
     links: @&R, search: @&S, base: StrView, path: StrView, last: FinalLink
 ) -> Result<Walk, PathError>
@@ -335,7 +327,7 @@ pub fn walk_long_path<R: LinkReader, S: DirSearch>(
         if not base.starts_with("/")
             return Err(PathError.NoCwd)
         rest.prepend(base)?
-    walk_rest(links, search, rest, last, Some(LONG_WALK_LOOKUPS_MAX))
+    walk_rest(links, search, rest, last)
 
 # The part of a path not walked yet, at the end of a caller's buffer so a
 # link's target goes in front of it without moving it.
@@ -393,9 +385,8 @@ fn joined(at: @PathBuf, rest: StrView) -> Option<PathBuf>
 
 # The walk of walk_path and walk_long_path from `/`: `at` holds the
 # directories walked, with no link left in them, and `rest` what follows.
-# Err(TooManyLookups) at a name past `lookups_max`, when there is one.
 fn walk_rest<R: LinkReader, S: DirSearch>(
-    links: @&R, search: @&S, rest: Rest, last: FinalLink, lookups_max: Option<i64>
+    links: @&R, search: @&S, rest: Rest, last: FinalLink
 ) -> Result<Walk, PathError>
     let keep_last: bool = match last
         Follow => false
@@ -403,7 +394,6 @@ fn walk_rest<R: LinkReader, S: DirSearch>(
     var left: Rest = rest
     var at: PathBuf = PathBuf.slash()
     var hops: i64 = 0
-    var lookups: i64 = 0
     while not left.is_done()
         if not search.may_search(at.view())
             return Ok(Walk.Unsearchable)
@@ -414,12 +404,6 @@ fn walk_rest<R: LinkReader, S: DirSearch>(
         if name.eq("..")
             at.pop_component()
             continue
-        lookups += 1
-        match lookups_max
-            Some(most) =>
-                if lookups > most
-                    return Err(PathError.TooManyLookups)
-            None => pass
         var named: PathBuf = at
         named.fold(name)?
         if keep_last and left.is_done()
