@@ -2893,6 +2893,224 @@ static void test_slash_paths(void) {
     check("chdir to 1 to 4095 slashes reaches /, 4096 is ENAMETOOLONG", wrong == 0, wrong);
 }
 
+#define SYS_mkdirat 258
+#define DEEP_TOP "/tmp/c6-deep"
+/* lx holds every guest path in GUEST_PATH_CAP bytes (lib/guestpath.ritz),
+   a path reached through directory descriptors too, where Linux has no
+   limit. 512 is far past a 129-level tree under /tmp, which
+   ConfinedRoot.mkdir_all makes one name at a time. */
+#define GUEST_PATH_CAP 512
+/* Long names keep the tree to ten levels: each call walks every one. */
+#define DEEP_NAME 50
+static char deep[GUEST_PATH_CAP + 2];
+static char deep_last[2 * (DEEP_NAME + 1) + 2];
+
+/* Make DEEP_TOP/<name>/<name>/... one mkdirat and openat at a time, each
+   relative to the directory before, while a whole name more leaves room
+   for one more byte under the cap. The open descriptor of the deepest, or
+   the errno of the call that failed. */
+static i64 deep_tree(u64 *n) {
+    *n = len(DEEP_TOP);
+    for (u64 i = 0; i <= *n; i++) {
+        deep[i] = DEEP_TOP[i];
+    }
+    char name[DEEP_NAME + 1];
+    for (int i = 0; i < DEEP_NAME; i++) {
+        name[i] = 'd';
+    }
+    name[DEEP_NAME] = 0;
+    sys2(SYS_mkdir, deep, 0755);
+    i64 dir = sys4(SYS_openat, AT_FDCWD, deep, O_DIRECTORY_, 0);
+    while (dir >= 0 && *n + 2 * (DEEP_NAME + 1) < GUEST_PATH_CAP) {
+        i64 made = sys3(SYS_mkdirat, dir, name, 0755);
+        i64 next = made == 0 ? sys4(SYS_openat, dir, name, O_DIRECTORY_, 0) : made;
+        sys1(SYS_close, dir);
+        dir = next;
+        if (dir >= 0) {
+            deep[(*n)++] = '/';
+            for (int i = 0; i < DEEP_NAME; i++) {
+                deep[(*n)++] = 'd';
+            }
+            deep[*n] = 0;
+        }
+    }
+    return dir;
+}
+
+/* deep_last set to `k` bytes of 'e'. */
+static const char *last_name(u64 k) {
+    for (u64 i = 0; i < k; i++) {
+        deep_last[i] = 'e';
+    }
+    deep_last[k] = 0;
+    return deep_last;
+}
+
+/* Remove `deep`'s directories, `n` bytes of it, deepest first. */
+static void remove_deep_tree(u64 n) {
+    while (n > len(DEEP_TOP)) {
+        deep[n] = 0;
+        sys1(SYS_rmdir, deep);
+        n -= DEEP_NAME + 1;
+    }
+    deep[len(DEEP_TOP)] = 0;
+    sys1(SYS_rmdir, deep);
+}
+
+/* Both sides of the cap, reached a name at a time: the last name that
+   makes a 512-byte path is made and opened, one a byte longer is
+   ENAMETOOLONG. */
+static void test_guest_path_cap(void) {
+    u64 n = 0;
+    i64 dir = deep_tree(&n);
+    check("a tree made a name at a time passes 400 bytes", dir >= 0 && n > 400, dir < 0 ? dir : (i64)n);
+    u64 k = GUEST_PATH_CAP - n - 1;
+    i64 fits = dir >= 0 ? sys3(SYS_mkdirat, dir, last_name(k), 0755) : dir;
+    i64 opened = fits == 0 ? sys4(SYS_openat, dir, deep_last, O_DIRECTORY_, 0) : fits;
+    check("a 512-byte path is made and opened under a descriptor", fits == 0 && opened >= 0, opened);
+    i64 over = dir >= 0 ? sys3(SYS_mkdirat, dir, last_name(k + 1), 0755) : dir;
+    check("a 513-byte path is ENAMETOOLONG", over == -ENAMETOOLONG, over);
+    sys1(SYS_close, opened);
+    sys1(SYS_close, dir);
+    if (fits == 0) {
+        u64 at = n;
+        deep[at++] = '/';
+        for (u64 i = 0; i < k; i++) {
+            deep[at++] = 'e';
+        }
+        deep[at] = 0;
+        sys1(SYS_rmdir, deep);
+        deep[n] = 0;
+    }
+    remove_deep_tree(n);
+}
+
+#define RACE_TOP "/tmp/c6-race"
+#define RACE_NAME 60
+#define RACE_DEPTH 4
+#define RACE_ROUNDS 200
+#define O_WRONLY_CREAT_TRUNC 01101
+static char race_name[RACE_NAME + 1];
+
+/* `dst` set to `a` then `b`, its length. */
+static u64 race_join(char *dst, const char *a, const char *b) {
+    u64 n = 0;
+    for (u64 i = 0; a[i] != 0; i++) {
+        dst[n++] = a[i];
+    }
+    for (u64 i = 0; b[i] != 0; i++) {
+        dst[n++] = b[i];
+    }
+    dst[n] = 0;
+    return n;
+}
+
+/* RACE_TOP/<side>/<name>/.../f holding `side` once per byte of `body`, and
+   RACE_TOP/l<side> a relative link to its directory: a target of about
+   250 bytes, so a path through the link is longer than a short guest path
+   and every walk of it reads the link from the host. */
+static void race_side(const char *side, const char *body) {
+    char dir[512];
+    char target[512];
+    char at[512];
+    u64 n = race_join(dir, RACE_TOP "/", side);
+    u64 t = race_join(target, side, "");
+    sys2(SYS_mkdir, dir, 0755);
+    for (int d = 0; d < RACE_DEPTH; d++) {
+        dir[n++] = '/';
+        target[t++] = '/';
+        for (int i = 0; i < RACE_NAME; i++) {
+            dir[n++] = race_name[i];
+            target[t++] = race_name[i];
+        }
+        dir[n] = 0;
+        target[t] = 0;
+        sys2(SYS_mkdir, dir, 0755);
+    }
+    race_join(at, dir, "/f");
+    i64 fd = sys3(SYS_open, at, O_WRONLY_CREAT_TRUNC, 0644);
+    sys3(SYS_write, fd, body, len(body));
+    sys1(SYS_close, fd);
+    race_join(at, RACE_TOP "/l", side);
+    sys2(SYS_symlink, target, at);
+}
+
+/* Remove race_side's tree for `side`, deepest first. */
+static void race_clean(const char *side) {
+    char dir[512];
+    char at[512];
+    race_join(at, RACE_TOP "/l", side);
+    sys1(SYS_unlink, at);
+    u64 n = race_join(dir, RACE_TOP "/", side);
+    u64 ends[RACE_DEPTH + 1];
+    ends[0] = n;
+    for (int d = 1; d <= RACE_DEPTH; d++) {
+        dir[n++] = '/';
+        for (int i = 0; i < RACE_NAME; i++) {
+            dir[n++] = race_name[i];
+        }
+        ends[d] = n;
+    }
+    dir[n] = 0;
+    race_join(at, dir, "/f");
+    sys1(SYS_unlink, at);
+    for (int d = RACE_DEPTH; d >= 0; d--) {
+        dir[ends[d]] = 0;
+        sys1(SYS_rmdir, dir);
+    }
+}
+
+/* Open RACE_TOP/x/../l<side>/f RACE_ROUNDS times and read it: the `..`
+   makes lx walk the path, through the link, each time. The rounds that
+   read anything but `body`. */
+static i64 race_rounds(const char *side, const char *body) {
+    char path[128];
+    char got[8];
+    race_join(path, RACE_TOP "/x/../l", side);
+    race_join(path + len(path), "/f", "");
+    i64 wrong = 0;
+    for (int r = 0; r < RACE_ROUNDS; r++) {
+        i64 fd = sys2(SYS_open, path, 0);
+        i64 n = fd >= 0 ? sys3(SYS_read, fd, got, sizeof got) : fd;
+        sys1(SYS_close, fd);
+        int same = n == (i64)len(body);
+        for (i64 i = 0; same && i < n; i++) {
+            same = got[i] == body[i];
+        }
+        wrong += !same;
+    }
+    return wrong;
+}
+
+/* Two tasks walk two long paths through links at once, each to its own
+   file: a walk's buffers are its vCPU's, and a host call that drops the
+   kernel lock in the middle of one leaves them to it. */
+static void test_concurrent_long_walks(void) {
+    for (int i = 0; i < RACE_NAME; i++) {
+        race_name[i] = 'n';
+    }
+    race_name[RACE_NAME] = 0;
+    sys2(SYS_mkdir, RACE_TOP, 0755);
+    sys2(SYS_mkdir, RACE_TOP "/x", 0755);
+    race_side("a", "a");
+    race_side("b", "bb");
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        i64 wrong = race_rounds("b", "bb");
+        sys1(SYS_exit, wrong > 255 ? 255 : wrong);
+    }
+    i64 mine = race_rounds("a", "a");
+    int status = 0;
+    sys4(SYS_wait4, child, &status, 0, 0);
+    i64 theirs = (status >> 8) & 0xff;
+    check("two tasks walking long paths through links at once each read their own file",
+          child > 0 && mine == 0 && (status & 0x7f) == 0 && theirs == 0, mine * 1000 + theirs);
+    race_clean("a");
+    race_clean("b");
+    sys1(SYS_rmdir, RACE_TOP "/x");
+    sys1(SYS_rmdir, RACE_TOP);
+}
+
 /* splice and copy_file_range are declined: ENOSYS, which their callers
    (Rust cat, GNU and Rust cp) take as "read and write instead". */
 static void test_declined_copies(void) {
@@ -2963,6 +3181,61 @@ static void test_execfn(void) {
     status = exec_status("/tmp", "./c6-execfn", rel_argv);
     check("AT_EXECFN is the path as given, not made absolute", status == 0, status);
     sys1(SYS_unlink, script);
+}
+
+#define LONG_EXEC_TOP "/tmp/c6-longexec"
+#define LONG_EXEC_DEPTH 3
+
+/* test_execfn's checks by a path over 192 bytes: a link to this program,
+ * and a `#!` script that runs it, in LONG_EXEC_TOP/<name>/<name>/<name>.
+ * The child, `c6test execfn-is WANT`, finds the path as given in argv[2]. */
+static void test_execfn_long_paths(void) {
+    char self[128];
+    i64 n = sys3(SYS_readlink, "/proc/self/exe", self, sizeof(self) - 16);
+    check("readlink /proc/self/exe", n > 0, n);
+    if (n <= 0) {
+        return;
+    }
+    self[n] = 0;
+    char dir[256];
+    u64 d = race_join(dir, LONG_EXEC_TOP, "");
+    u64 ends[LONG_EXEC_DEPTH + 1];
+    ends[0] = d;
+    sys2(SYS_mkdir, dir, 0755);
+    for (int k = 1; k <= LONG_EXEC_DEPTH; k++) {
+        dir[d++] = '/';
+        for (int i = 0; i < RACE_NAME; i++) {
+            dir[d++] = 'e';
+        }
+        dir[d] = 0;
+        ends[k] = d;
+        sys2(SYS_mkdir, dir, 0755);
+    }
+    char prog[300];
+    char script[300];
+    race_join(prog, dir, "/prog");
+    race_join(script, dir, "/script");
+    i64 linked = sys2(SYS_symlink, self, prog);
+    static char line[160];
+    u64 at = race_join(line, "#!", self);
+    at += race_join(line + at, " execfn-is\n", "");
+    i64 fd = sys3(SYS_open, script, 0101, 0755);
+    i64 w = sys3(SYS_write, fd, line, at);
+    sys1(SYS_close, fd);
+    check("a program and a script at paths over 192 bytes",
+          len(prog) > 192 && linked == 0 && w == (i64)at, (i64)len(prog));
+    char *prog_argv[] = {"c6test", "execfn-is", prog, 0};
+    int status = exec_status(0, prog, prog_argv);
+    check("execve by a path over 192 bytes, through a link, runs it", status == 0, status);
+    char *script_argv[] = {script, 0};
+    status = exec_status(0, script, script_argv);
+    check("a #! script by a path over 192 bytes gets that path in argv", status == 0, status);
+    sys1(SYS_unlink, script);
+    sys1(SYS_unlink, prog);
+    for (int k = LONG_EXEC_DEPTH; k >= 0; k--) {
+        dir[ends[k]] = 0;
+        sys1(SYS_rmdir, dir);
+    }
 }
 
 /* Fork a child that waits 50 ms, sends SIGUSR1 to its parent, waits
@@ -3054,6 +3327,7 @@ static void test_handlers(void) {
     check("exec keeps an ignored signal and resets a caught one", status == 0, status);
 
     test_execfn();
+    test_execfn_long_paths();
 
     set_handler(10, (u64)on_info, SA_SIGINFO);
     i64 me = sys0(SYS_getpid);
@@ -8973,6 +9247,8 @@ int main(void) {
     test_chdir_through_link();
     test_dot_dot_after_link();
     test_slash_paths();
+    test_guest_path_cap();
+    test_concurrent_long_walks();
     test_declined_copies();
     test_control_buffer();
     test_batch_calls();

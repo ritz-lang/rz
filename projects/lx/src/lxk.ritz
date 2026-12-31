@@ -211,9 +211,9 @@ import lib.linux {
     FitError,
 }
 import lib.guestpath {
-    Binds, DirSearch, FinalLink, LinkReader, PathBuf, PathError, Walk, GUEST_PATH_CAP,
-    LINUX_PATH_MAX, PATH_BUF_CAP,
-    guest_absolute, guest_link_target, host_link_target, host_path, link_destination,
+    Binds, DirSearch, FinalLink, LinkReader, PathBuf, PathError, PathScratch, PathWalk, Walk,
+    GUEST_PATH_CAP, PATH_BUF_CAP,
+    guest_link_target, host_link_target, host_path, link_destination,
     names_parent, resolved_path, walk_long_path, walk_path,
 }
 import lib.fcache { CacheLine, FileCache, LineSync, PagesPast }
@@ -518,10 +518,13 @@ var g_freeing_stranded: bool
 var g_break: *GuestBreak
 var g_anon: *AnonSpace
 var g_stat: Stat
-var g_path: [GUEST_PATH_CAP]u8
-var g_dest: [GUEST_PATH_CAP]u8
+# The guest paths the current call works on: this vCPU's, in its lookup
+# buffers (use_lookups), so a host call that drops the kernel lock leaves
+# them as they were.
+var g_path: [u8]
+var g_dest: [u8]
 var g_root: PathBuf
-var g_binds: Binds
+var g_binds: *Binds
 # The strings the exec under way passes on.
 var g_words: *ExecWords
 var g_space: [120]u8
@@ -684,6 +687,8 @@ var g_host_window: u64
 var g_window_posted: bool
 # A synthesized file's bytes: the plan's SYNTH_BYTES at synth_gpa.
 var g_synth: [u8]
+# Each vCPU's path lookup buffers: the plan's VCPU_MAX at lookups_gpa.
+var g_lookups: *PathScratch
 var g_objs: *ObjTable
 var g_fifos: FifoTable
 var g_ptimers: TimerTable
@@ -990,33 +995,33 @@ fn cwd_view() -> StrView
         return "/"
     g_tasks[g_cur].cwd.view()
 
+# This vCPU's path lookup buffers. A path a lookup gives is a view into
+# them, good until the vCPU's next lookup (PathScratch).
+fn lookup_scratch() -> @&PathScratch
+    @&g_lookups[g_cpu]
+
+# Make g_path and g_dest this vCPU's.
+fn use_lookups()
+    let scratch: @&PathScratch = lookup_scratch()
+    g_path = @scratch.path
+    g_dest = @scratch.dest
+
 # The user path at `va`, made absolute against the working directory, as
-# searched_from with the effective ids. An empty path is the empty PathBuf.
+# searched_from with the effective ids. An empty path is the empty view.
 # Err is the errno: the copy's, ENAMETOOLONG, ELOOP or EACCES.
-fn guest_user_path(va: u64, last: FinalLink) -> Result<PathBuf, i64>
+fn user_path(va: u64, last: FinalLink) -> Result<StrView, i64>
     user_path_at(cwd_fd(), va, last, Ids.Effective)
 
 # The path at user address `va` against `dirfd`, as searched_from asking as
-# `ids`. An empty path is the empty PathBuf. Err is an errno. Every path a
-# call names is copied in here.
-fn user_path_at(dirfd: u64, va: u64, last: FinalLink, ids: Ids) -> Result<PathBuf, i64>
-    var local: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
-    let n: i64 = copy_user_cstr(va, @local)
-    if n == ENAMETOOLONG
-        return long_user_path_at(dirfd, va, last, ids)
+# `ids`. An empty path is the empty view. Err is an errno: ENAMETOOLONG at
+# LINUX_PATH_MAX bytes without a NUL. Every path a call names is copied in
+# here, into the vCPU's lookup buffers.
+fn user_path_at(dirfd: u64, va: u64, last: FinalLink, ids: Ids) -> Result<StrView, i64>
+    let scratch: @&PathScratch = lookup_scratch()
+    let n: i64 = copy_user_cstr(va, @scratch.text)
     if n < 0
         return Err(n)
-    path_at(dirfd, bytes_view(@local, n), last, ids)
-
-# user_path_at for a path longer than a guest path, copied into this frame's
-# own buffer so that a short path's frame stays small. ENAMETOOLONG at
-# LINUX_PATH_MAX bytes without a NUL.
-fn long_user_path_at(dirfd: u64, va: u64, last: FinalLink, ids: Ids) -> Result<PathBuf, i64>
-    var text: [LINUX_PATH_MAX]u8
-    let n: i64 = copy_user_cstr(va, @text)
-    if n < 0
-        return Err(n)
-    path_at(dirfd, bytes_view(@text, n), last, ids)
+    path_at(dirfd, bytes_view(@scratch.text, n), last, ids)
 
 # The path at user address `va` as the program wrote it, not made absolute.
 # Err is an errno: ENAMETOOLONG past a guest path.
@@ -1030,10 +1035,10 @@ fn guest_user_text(va: u64) -> Result<PathBuf, i64>
         Err(_) => Err(ENAMETOOLONG)
 
 # `text` against `dirfd`, as searched_from asking as `ids`; an absolute
-# path ignores `dirfd`. The empty path is the empty PathBuf.
-fn path_at(dirfd: u64, text: StrView, last: FinalLink, ids: Ids) -> Result<PathBuf, i64>
+# path ignores `dirfd`. The empty path is the empty view.
+fn path_at(dirfd: u64, text: StrView, last: FinalLink, ids: Ids) -> Result<StrView, i64>
     if text.len == 0
-        return Ok(PathBuf.empty())
+        return Ok("")
     let at_cwd: bool = ((dirfd as i32) as i64) == AT_FDCWD
     if at_cwd or text.starts_with("/")
         return searched_from(cwd_view(), text, last, ids)
@@ -1044,31 +1049,34 @@ fn path_at(dirfd: u64, text: StrView, last: FinalLink, ids: Ids) -> Result<PathB
         FdKind.Synth | FdKind.Host =>
             if not slot_is_dir(slot)
                 return Err(ENOTDIR)
-            var dirbuf: [GUEST_PATH_CAP]u8 = [0; GUEST_PATH_CAP]
-            let dn: i64 = match g_fds.copy_path(slot, @dirbuf)
+            let scratch: @&PathScratch = lookup_scratch()
+            let dn: i64 = match g_fds.copy_path(slot, @scratch.dir)
                 Ok(k) => k
                 Err(_) => return Err(EFAULT)
-            searched_from(bytes_view(@dirbuf, dn), text, last, ids)
+            searched_from(bytes_view(@scratch.dir, dn), text, last, ids)
 
 # `path` against `base`, as absolute_from, when the task, asking as `ids`,
 # may search every directory on the way to it: Err(EACCES) when it may not,
 # ELOOP past LINKS_MAX links, ENAMETOOLONG when a link's target does not
 # fit a guest path. Every guest path a call names is looked up through here.
-fn searched_from(base: StrView, path: StrView, last: FinalLink, ids: Ids) -> Result<PathBuf, i64>
+# The path is a view into the vCPU's lookup buffers.
+fn searched_from(base: StrView, path: StrView, last: FinalLink, ids: Ids) -> Result<StrView, i64>
     if names_parent(path)
         return walked_from(base, path, last, ids)
-    let whole: PathBuf = match guest_absolute(base, path)
-        Ok(p) => p
+    let scratch: @&PathScratch = lookup_scratch()
+    match scratch.found.set_absolute(base, path)
+        Ok(_) => pass
         Err(e) =>
             match e
                 PathError.TooLong => return walked_from(base, path, last, ids)
                 PathError.NoCwd | PathError.TooManyBinds | PathError.BindsRoot =>
                     return Err(ENAMETOOLONG)
+    let whole: StrView = scratch.found.view()
     if g_tasks[g_cur].creds.searches_every_dir(ids)
         return Ok(whole)
     var links = HostLinks {}
     var search = GuestSearch { ids: ids }
-    let walked: Result<Walk, PathError> = walk_path(@&links, @&search, whole.view(), last)
+    let walked: Result<Walk, PathError> = walk_path(@&scratch.walk, @&links, @&search, whole, last)
     if doomed()
         return Err(EINTR)
     match walked
@@ -1086,10 +1094,11 @@ fn searched_from(base: StrView, path: StrView, last: FinalLink, ids: Ids) -> Res
 # reaches, its links followed, is the one the host is given.
 fn walked_from(
     base: StrView, path: StrView, last: FinalLink, ids: Ids
-) -> Result<PathBuf, i64>
+) -> Result<StrView, i64>
     var links = HostLinks {}
     var search = GuestSearch { ids: ids }
-    let walked: Result<Walk, PathError> = walk_long_path(@&links, @&search, base, path, last)
+    let room: @&PathWalk = @&lookup_scratch().walk
+    let walked: Result<Walk, PathError> = walk_long_path(room, @&links, @&search, base, path, last)
     if doomed()
         return Err(EINTR)
     match walked
@@ -1103,29 +1112,45 @@ fn walked_from(
 # Copy a guest path into g_path, where the file calls read it. The
 # length, or ENAMETOOLONG when it does not fit.
 fn keep_path(path: @PathBuf) -> i64
+    keep_view(path.view())
+
+# keep_path of a path a lookup gave.
+fn keep_view(path: StrView) -> i64
     if path.len > g_path.len
         return ENAMETOOLONG
-    for i in 0..path.len
-        g_path[i] = path.bytes[i]
+    let kept: [u8] = g_path
+    kept[0..path.len].copy_from(span_from_strview(path))
     path.len
 
-# Where the guest path lives on the host. Err is ENAMETOOLONG.
-# A name lxk keeps for itself is not there for the guest.
-fn host_of_view(guest: StrView) -> Result<PathBuf, i64>
+# Place the guest path on the host in `host`. It fills the caller's buffer
+# rather than returning one: a PathBuf returned by value is zeroed and
+# copied whole, and every stat and open places a path. Err is ENAMETOOLONG,
+# or ENOENT for a name lxk keeps for itself, which is not there for the
+# guest.
+fn place_on_host(host: @&PathBuf, guest: StrView) -> Result<(), i64>
     if is_owner_file(guest) or is_parked_name(guest)
         return Err(ENOENT)
-    placed_on_host(guest)
-
-fn placed_on_host(guest: StrView) -> Result<PathBuf, i64>
-    match host_path(g_root.view(), @g_binds, guest)
-        Ok(p) => Ok(p)
+    match host.set_host(g_root.view(), g_binds, guest)
+        Ok(_) => Ok(())
         Err(_) => Err(ENAMETOOLONG)
+
+# Where the guest path lives on the host, as place_on_host.
+fn host_of_view(guest: StrView) -> Result<PathBuf, i64>
+    var host: PathBuf
+    place_on_host(@&host, guest)?
+    Ok(host)
+
+# place_on_host of g_path[0..n].
+fn place_host_of(host: @&PathBuf, n: i64) -> Result<(), i64>
+    if n < 0 or n > g_path.len
+        return Err(EINVAL)
+    place_on_host(host, bytes_view(g_path, n))
 
 # g_path[0..n] on the host.
 fn host_of(n: i64) -> Result<PathBuf, i64>
-    if n < 0 or n > g_path.len
-        return Err(EINVAL)
-    host_of_view(bytes_view(@g_path, n))
+    var host: PathBuf
+    place_host_of(@&host, n)?
+    Ok(host)
 
 fn store_u64(addr: u64, value: u64)
     let p: *u64 = addr as *u64
@@ -1781,19 +1806,15 @@ impl CallMarks
 
 # The lock holder's buffers that a call fills before a host call made with
 # the lock dropped and reads after it: another vCPU's call fills them
-# meanwhile.
+# meanwhile. g_path and g_dest are the vCPU's own, so need no keeping.
 struct Scratch
-    path: [GUEST_PATH_CAP]u8
-    dest: [GUEST_PATH_CAP]u8
     stat: Stat
 
 impl Scratch
     fn now() -> Scratch
-        Scratch { path: g_path, dest: g_dest, stat: g_stat }
+        Scratch { stat: g_stat }
 
     fn restore(self: @Scratch)
-        g_path = self.path
-        g_dest = self.dest
         g_stat = self.stat
 
 # Host call `nr` for the current task, with the kernel lock dropped around
@@ -2425,7 +2446,7 @@ fn parent_dir(n: i64) -> Result<DirInfo, i64>
     var cut: i64 = n - 1
     while cut > 0 and g_path[cut] != '/'
         cut -= 1
-    let parent: StrView = if cut <= 0 then "/" else bytes_view(@g_path, cut)
+    let parent: StrView = if cut <= 0 then "/" else bytes_view(g_path, cut)
     let host: PathBuf = host_of_view(parent)?
     var st: Stat
     let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @st as i64, 0)
@@ -2469,7 +2490,7 @@ fn island_root() -> bool
 
 # The host path of `guest`, a reserved name host_of_view refuses.
 fn owner_file_host(guest: StrView) -> Result<PathBuf, i64>
-    match host_path(g_root.view(), @g_binds, guest)
+    match host_path(g_root.view(), g_binds, guest)
         Ok(p) => Ok(p)
         Err(_) => Err(ENAMETOOLONG)
 
@@ -2652,21 +2673,25 @@ struct HostLinks
 
 impl LinkReader for HostLinks
     # A /proc, /dev or /sys path is lx's own, never the host's link.
-    fn read_link(self: @&HostLinks, guest: StrView) -> Option<PathBuf>
+    # The target is a view into the vCPU's lookup buffers.
+    fn read_link(self: @&HostLinks, guest: StrView) -> Option<StrView>
         match lookup_path(guest)
             SynthHit.NotSynth => pass
             SynthHit.Found | SynthHit.Missing | SynthHit.FdInfo | SynthHit.Pts => return None
-        let host: PathBuf = match host_of_view(guest)
-            Ok(hp) => hp
+        let scratch: @&PathScratch = lookup_scratch()
+        match place_on_host(@&scratch.host, guest)
+            Ok(_) => pass
             Err(_) => return None
-        var stored: PathBuf = PathBuf.empty()
-        let at: i64 = @stored.bytes[0] as i64
-        let named: i64 = @host.bytes[0] as i64
-        let got: i64 = host_call_as(g_walks, NATIVE_READLINK, named, host.len, at, PATH_BUF_CAP)
+        let at: i64 = @scratch.stored.bytes[0] as i64
+        let named: i64 = @scratch.host.bytes[0] as i64
+        let named_len: i64 = scratch.host.len
+        let got: i64 = host_call_as(g_walks, NATIVE_READLINK, named, named_len, at, PATH_BUF_CAP)
         if got <= 0 or got > PATH_BUF_CAP
             return None
-        stored.len = got
-        guest_link_target(g_root.view(), @g_binds, stored.view()).ok()
+        scratch.stored.len = got
+        match scratch.target.set_guest_target(g_root.view(), g_binds, scratch.stored.view())
+            Ok(_) => Some(scratch.target.view())
+            Err(_) => None
 
 # The directories a task may search, as it asks: the effective ids, or the
 # real ones for access(2). A killed task may search none: the walk of the
@@ -2687,8 +2712,9 @@ impl DirSearch for GuestSearch
         match lookup_path(dir)
             SynthHit.NotSynth => pass
             SynthHit.Found | SynthHit.Missing | SynthHit.FdInfo | SynthHit.Pts => return true
-        let host: PathBuf = match host_of_view(dir)
-            Ok(hp) => hp
+        let host: @&PathBuf = @&lookup_scratch().host
+        match place_on_host(host, dir)
+            Ok(_) => pass
             Err(_) => return true
         var st: Stat
         let named: i64 = @host.bytes[0] as i64
@@ -2711,17 +2737,20 @@ fn hold_lock_in_walks()
 # final one under Follow, does not give the file a second number. A path
 # whose resolution does not fit a guest path hashes as given.
 fn ino_of(path: StrView, last: FinalLink) -> u64
-    let name: PathBuf = keyed_name(path, last)
-    file_ino(name.view())
+    file_ino(keyed_view(path, last))
 
 # The one guest name of the file at `path`, however it is reached and
 # wherever a bind or a root puts it on the host: what the file cache, lock
 # owners and fstat know it by. `path` itself when it does not resolve.
 fn keyed_name(path: StrView, last: FinalLink) -> PathBuf
+    PathBuf.from(keyed_view(path, last)).unwrap_or(PathBuf.empty())
+
+# keyed_name as a view: into the vCPU's lookup buffers, or `path` itself.
+fn keyed_view(path: StrView, last: FinalLink) -> StrView
     var links = HostLinks {}
-    match resolved_path(@&links, path, last)
+    match resolved_path(@&lookup_scratch().walk, @&links, path, last)
         Ok(one) => one
-        Err(_) => PathBuf.from(path).unwrap_or(PathBuf.empty())
+        Err(_) => path
 
 # The number of the file at the guest path `path`, which has no link to
 # follow.
@@ -2739,12 +2768,13 @@ fn in_login_home(path: StrView) -> bool
 
 # ino_of g_path[0..n].
 fn name_ino(n: i64, last: FinalLink) -> u64
-    ino_of(bytes_view(@g_path, n), last)
+    ino_of(bytes_view(g_path, n), last)
 
 # `nr` is NATIVE_STAT, which follows a final link, or NATIVE_LSTAT.
 fn host_stat(nr: i64, n: i64, statbuf: StatTarget) -> i64
-    let host: PathBuf = match host_of(n)
-        Ok(hp) => hp
+    var host: PathBuf
+    match place_host_of(@&host, n)
+        Ok(_) => pass
         Err(e) => return e
     let got: i64 = hypercall(nr, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
     if got < 0
@@ -2896,7 +2926,7 @@ fn fstat_fd(fd: u64, statbuf: StatTarget) -> i64
             host_fstat(g_fds.host_of(slot), statbuf, @remembered, remembered_n)
 
 fn stat_copied(nr: i64, n: i64, statbuf: StatTarget) -> i64
-    match proc_self_fd(bytes_view(@g_path, n))
+    match proc_self_fd(bytes_view(g_path, n))
         Some(fd) =>
             if not live_fd(fd)
                 return ENOENT
@@ -2908,7 +2938,7 @@ fn stat_copied(nr: i64, n: i64, statbuf: StatTarget) -> i64
                 return EFAULT
             return deliver_stat(statbuf, @raw)
         None => pass
-    match lookup_path(bytes_view(@g_path, n))
+    match lookup_path(bytes_view(g_path, n))
         SynthHit.Missing => ENOENT
         SynthHit.NotSynth => host_stat(nr, n, statbuf)
         SynthHit.Found(node) => synth_stat(node, statbuf)
@@ -2917,8 +2947,8 @@ fn stat_copied(nr: i64, n: i64, statbuf: StatTarget) -> i64
 
 fn stat_user(nr: i64, va: u64, statbuf: StatTarget) -> i64
     let last: FinalLink = if nr == NATIVE_STAT then FinalLink.Follow else FinalLink.Keep
-    let n: i64 = match guest_user_path(va, last)
-        Ok(p) => keep_path(@p)
+    let n: i64 = match user_path(va, last)
+        Ok(p) => keep_view(p)
         Err(e) => e
     if n < 0
         return n
@@ -2937,7 +2967,7 @@ fn resolve_user(dirfd: u64, va: u64, last: FinalLink) -> i64
 # an empty path.
 fn resolve_user_as(dirfd: u64, va: u64, last: FinalLink, ids: Ids) -> i64
     match user_path_at(dirfd, va, last, ids)
-        Ok(p) => if p.len == 0 then 0 else keep_path(@p)
+        Ok(p) => if p.len == 0 then 0 else keep_view(p)
         Err(e) => e
 
 # The errno a descriptor-table failure answers.
@@ -2949,7 +2979,7 @@ fn fd_errno(fail: FdFail) -> i64
         Bad => EBADF
 
 fn install_node(node: Node, n: i64, flags: u64) -> i64
-    match g_fds.install_node(node, bytes_view(@g_path, n), access_of_flags(flags))
+    match g_fds.install_node(node, bytes_view(g_path, n), access_of_flags(flags))
         Ok(fd) => fd
         Err(fail) => fd_errno(fail)
 
@@ -3077,7 +3107,7 @@ fn open_unnamed(dir_n: i64, mode: u64) -> i64
     if leaf_n < 0
         return EINVAL
     var built: [GUEST_PATH_CAP]u8
-    let full: i64 = match join_path(bytes_view(@g_path, dir_n), bytes_view(@leaf, leaf_n), @built)
+    let full: i64 = match join_path(bytes_view(g_path, dir_n), bytes_view(@leaf, leaf_n), @built)
         Ok(k) => k
         Err(_) => return ENAMETOOLONG
     if full <= 0 or full > g_path.len
@@ -3097,10 +3127,11 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     if (flags & O_TMPFILE) != 0
         return open_unnamed(n, mode)
     let exclusive: bool = (flags & O_CREAT) != 0 and (flags & O_EXCL) != 0
-    if exclusive and g_shm.knows(bytes_view(@g_path, n))
+    if exclusive and g_shm.knows(bytes_view(g_path, n))
         return EEXIST
-    let host: PathBuf = match host_of(n)
-        Ok(hp) => hp
+    var host: PathBuf
+    match place_host_of(@&host, n)
+        Ok(_) => pass
         Err(e) => return e
     if opens_for_write(flags) and runs_image(n)
         return ETXTBSY
@@ -3123,7 +3154,7 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
     let mode_n: i64 = created_mode(n, mode) as i64
     let got: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, flag_n, mode_n)
     if got == EEXIST
-        g_shm.learn(bytes_view(@g_path, n))
+        g_shm.learn(bytes_view(g_path, n))
     if got == ENOENT
         # The host's open says the same of a path below a file.
         return match parent_dir(n)
@@ -3140,7 +3171,7 @@ fn host_open(n: i64, flags: u64, mode: u64) -> i64
         match creatable(n)
             Ok(dir) => made_in = Some(dir)
             Err(e) => return unmake(@host, got, e)
-    g_shm.learn(bytes_view(@g_path, n))
+    g_shm.learn(bytes_view(g_path, n))
     match made_in
         Some(dir) => record_created(n, dir)
         None => pass
@@ -3181,13 +3212,14 @@ fn host_opened(file: i64, ino: u64, name: StrView, asked: u64)
 fn install_host_file(file: i64, n: i64, flags: u64, asked: u64) -> i64
     let last: FinalLink = if (flags & O_NOFOLLOW) != 0 then FinalLink.Keep else FinalLink.Follow
     var links = HostLinks {}
-    let failed: i64 = match resolved_path(@&links, bytes_view(@g_path, n), last)
+    let walk: @&PathWalk = @&lookup_scratch().walk
+    let failed: i64 = match resolved_path(walk, @&links, bytes_view(g_path, n), last)
         Ok(name) =>
-            match g_fds.install_host(file, name.view(), access_of_flags(asked))
+            match g_fds.install_host(file, name, access_of_flags(asked))
                 Ok(fd) =>
                     g_fds.set_append(fd, (asked & O_APPEND) != 0)
                     g_host_refs.hold(file)
-                    host_opened(file, name_key(name.view()), name.view(), asked)
+                    host_opened(file, name_key(name), name, asked)
                     g_fds.set_cloexec(fd, (flags & O_CLOEXEC) != 0)
                     return fd
                 Err(fail) => fd_errno(fail)
@@ -3274,7 +3306,7 @@ fn install_opened(obj: Obj, n: i64, flags: u64) -> i64
         Err(_) =>
             give_back(obj)
             return ENFILE
-    match g_fds.install_named(id, bytes_view(@g_path, n))
+    match g_fds.install_named(id, bytes_view(g_path, n))
         Ok(fd) =>
             g_fds.set_cloexec(fd, (flags & O_CLOEXEC) != 0)
             fd
@@ -3347,7 +3379,7 @@ fn open_copied(n: i64, flags: u64, mode: u64) -> i64
     match resume_opening(n, flags)
         Some(opened) => return opened
         None => pass
-    match lookup_path(bytes_view(@g_path, n))
+    match lookup_path(bytes_view(g_path, n))
         SynthHit.Missing => ENOENT
         SynthHit.NotSynth => open_host_or_link(n, flags, mode)
         SynthHit.Found(node) => open_node(node, n, flags, mode)
@@ -3383,7 +3415,7 @@ fn linked_node(n: i64) -> Option<LinkedNode>
     let got: i64 = host_readlink(n, @raw)
     if got <= 0
         return None
-    let target: PathBuf = match link_destination(bytes_view(@g_path, n), bytes_view(@raw, got))
+    let target: PathBuf = match link_destination(bytes_view(g_path, n), bytes_view(@raw, got))
         Ok(t) => t
         Err(_) => return None
     match lookup_path(target.view())
@@ -3407,8 +3439,8 @@ fn open_linked(hit: @LinkedNode, flags: u64, mode: u64) -> i64
     open_node(hit.node, kept, flags, mode)
 
 fn open_user(va: u64, flags: u64, mode: u64) -> i64
-    let n: i64 = match guest_user_path(va, open_final(flags))
-        Ok(p) => keep_path(@p)
+    let n: i64 = match user_path(va, open_final(flags))
+        Ok(p) => keep_view(p)
         Err(e) => e
     if n < 0
         return n
@@ -3639,19 +3671,19 @@ fn dents_host(fd: i64, va: u64, count: u64) -> i64
         return EBADF
     if count == 0
         return 0
-    let n: i64 = match g_fds.copy_path(fd, @g_path)
+    let n: i64 = match g_fds.copy_path(fd, g_path)
         Ok(k) => k
         Err(_) => return EFAULT
     if g_fds.pos_of(fd) < 2
-        return directory_prefix(fd, va, count, @g_path, n)
+        return directory_prefix(fd, va, count, g_path, n)
     var raw: [4096]u8
     let room: i64 = if count > PAGE then raw.len else count as i64
     let got: i64 = hypercall(NATIVE_GETDENTS, host, @raw[0] as i64, room, 0)
     if got <= 0
         return got
     let buf: [u8] = @raw
-    let in_home: bool = in_login_home(bytes_view(@g_path, n))
-    if got > buf.len or not host_dirents(buf[0..got], @g_path, n, in_home, g_names)
+    let in_home: bool = in_login_home(bytes_view(g_path, n))
+    if got > buf.len or not host_dirents(buf[0..got], g_path, n, in_home, g_names)
         return EINVAL
     let shown: i64 = drop_dirent(buf[0..got], OWNERS_GUEST_PATH.skip(1))
     let named: i64 = drop_dirent(buf[0..shown], OWNERS_TEMP_GUEST_PATH.skip(1))
@@ -3842,7 +3874,8 @@ fn remember(ino: u64, gpa: u64, off: u64, sync: LineSync)
 # Where the host has parked link `id`.
 fn parked_host(id: i64) -> Option<PathBuf>
     let path: PathBuf = g_parked.path_of(id)?
-    match placed_on_host(path.view())
+    # Not place_on_host, which refuses a parked link's name.
+    match host_path(g_root.view(), g_binds, path.view())
         Ok(host) => Some(host)
         Err(_) => None
 
@@ -5302,7 +5335,7 @@ fn readlink_at(dirfd: u64, path_va: u64, buf_va: u64, bufsiz: u64) -> i64
     var cap: i64 = raw.len
     if bufsiz < (raw.len as u64)
         cap = bufsiz as i64
-    let path: StrView = bytes_view(@g_path, n)
+    let path: StrView = bytes_view(g_path, n)
     let exe: StrView = g_tasks[g_cur].exe.view()
     let all: [u8] = @raw
     let dest: Span<u8> = all[0..cap]
@@ -5346,7 +5379,7 @@ fn host_readlink(n: i64, dest: Span<u8>) -> i64
     if g_names.access(ino).is_none()
         g_names.touch(ino, now_ns(CLOCK_REALTIME))
     stored.len = got
-    let seen: PathBuf = match guest_link_target(g_root.view(), @g_binds, stored.view())
+    let seen: PathBuf = match guest_link_target(g_root.view(), g_binds, stored.view())
         Ok(p) => p
         Err(_) => return ENAMETOOLONG
     let k: i64 = if seen.len < dest.len then seen.len else dest.len
@@ -5358,15 +5391,15 @@ fn host_readlink(n: i64, dest: Span<u8>) -> i64
 # relative target is kept as given and read from the link's directory when
 # the link is followed; an absolute one is placed under the guest's root.
 fn symlink_at(target_va: u64, dirfd: u64, link_va: u64) -> i64
-    let target_n: i64 = copy_user_cstr(target_va, @g_dest)
+    let target_n: i64 = copy_user_cstr(target_va, g_dest)
     if target_n < 0
         return target_n
     if target_n == 0
         return ENOENT
-    let asked: StrView = bytes_view(@g_dest, target_n)
+    let asked: StrView = bytes_view(g_dest, target_n)
     if is_owner_file(asked) or is_parked_name(asked)
         return EACCES
-    let target: PathBuf = match host_link_target(g_root.view(), @g_binds, asked)
+    let target: PathBuf = match host_link_target(g_root.view(), g_binds, asked)
         Ok(t) => t
         Err(_) => return ENAMETOOLONG
     let n: i64 = resolve_user(dirfd, link_va, FinalLink.Keep)
@@ -5490,10 +5523,10 @@ fn live_fd(fd: i64) -> bool
 fn access_copied(n: i64, mode: u64, flags: u64) -> i64
     if n <= 0
         return ENOENT
-    match proc_self_fd(bytes_view(@g_path, n))
+    match proc_self_fd(bytes_view(g_path, n))
         Some(fd) => return if live_fd(fd) then 0 else ENOENT
         None => pass
-    match lookup_path(bytes_view(@g_path, n))
+    match lookup_path(bytes_view(g_path, n))
         SynthHit.Missing => ENOENT
         SynthHit.Found(node) =>
             let class: StatClass = stat_class_of(node.class())
@@ -5573,7 +5606,7 @@ fn linux_mkdir(path_va: u64, mode: u64) -> i64
 # Remove the directory g_path[0..n], at `host`, which the host finds not
 # empty: parked links may be all it holds.
 fn remove_parked_dir(n: i64, host: @PathBuf) -> i64
-    let dir: PathBuf = keyed_name(bytes_view(@g_path, n), FinalLink.Keep)
+    let dir: PathBuf = keyed_name(bytes_view(g_path, n), FinalLink.Keep)
     if not unpark_dir(dir.view())
         return ENOTEMPTY
     hypercall(NATIVE_RMDIR, @host.bytes[0] as i64, host.len, 0, 0)
@@ -5607,9 +5640,9 @@ fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
     let last: bool = g_names.links(key) <= 1
     let rc: i64 = hypercall(NATIVE_UNLINK, @host.bytes[0] as i64, host.len, 0, 0)
     if rc == 0
-        let name: PathBuf = keyed_name(bytes_view(@g_path, n), FinalLink.Keep)
+        let name: PathBuf = keyed_name(bytes_view(g_path, n), FinalLink.Keep)
         g_names.unlink(file_ino(name.view()))
-        g_shm.forget(bytes_view(@g_path, n))
+        g_shm.forget(bytes_view(g_path, n))
         if last
             g_fifos.unlink(key)
             g_owners.forget(key)
@@ -5678,7 +5711,7 @@ fn from_path(dirfd: u64, path_va: u64, dest: [u8]) -> i64
         return n
     if n == 0
         return ENOENT
-    match proc_self_fd(bytes_view(@g_path, n))
+    match proc_self_fd(bytes_view(g_path, n))
         Some(fd) =>
             match g_fds.sync_plan(fd_slot(fd as u64))
                 SyncPlan.Host(host) =>
@@ -5688,7 +5721,7 @@ fn from_path(dirfd: u64, path_va: u64, dest: [u8]) -> i64
                 SyncPlan.Nothing => pass
                 SyncPlan.Bad => pass
             path_of_fd(fd, dest)
-        None => take_bytes(@g_path, n, dest)
+        None => take_bytes(g_path, n, dest)
 
 # fsync and fdatasync: the host file's writes committed, and saved under
 # /var. The kernel keeps no metadata apart from the data, so both commit the
@@ -5731,20 +5764,20 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
         return to_n
     if to_n == 0
         return ENOENT
-    let kept: i64 = take_bytes(@from, from_n, @g_dest)
+    let kept: i64 = take_bytes(@from, from_n, g_dest)
     if kept < 0
         return kept
-    let committed: i64 = commit_writes_at(bytes_view(@g_dest, kept))
+    let committed: i64 = commit_writes_at(bytes_view(g_dest, kept))
     if committed < 0
         return committed
-    let from_host: PathBuf = match host_of_view(bytes_view(@g_dest, kept))
+    let from_host: PathBuf = match host_of_view(bytes_view(g_dest, kept))
         Ok(hp) => hp
         Err(e) => return e
     let to_host: PathBuf = match host_of(to_n)
         Ok(hp) => hp
         Err(e) => return e
-    let from_name: PathBuf = keyed_name(bytes_view(@g_dest, kept), FinalLink.Keep)
-    let to_name: PathBuf = keyed_name(bytes_view(@g_path, to_n), FinalLink.Keep)
+    let from_name: PathBuf = keyed_name(bytes_view(g_dest, kept), FinalLink.Keep)
+    let to_name: PathBuf = keyed_name(bytes_view(g_path, to_n), FinalLink.Keep)
     # A login's home is a mount of its own, and which side of it an unlisted
     # file is on says whose it is.
     if in_login_home(from_name.view()) != in_login_home(to_name.view())
@@ -5793,15 +5826,15 @@ fn may_name(nr: i64, from_n: i64, to_n: i64, to_host: @PathBuf) -> i64
         if over < 0
             return over
     var target: [GUEST_PATH_CAP]u8
-    let to_kept: i64 = take_bytes(@g_path, to_n, @target)
+    let to_kept: i64 = take_bytes(g_path, to_n, @target)
     if to_kept < 0
         return to_kept
-    let moved: i64 = take_bytes(@g_dest, from_n, @g_path)
+    let moved: i64 = take_bytes(g_dest, from_n, g_path)
     if moved < 0
         return moved
     let from_dir: Result<DirInfo, i64> = parent_dir(from_n)
     let from_key: u64 = owner_key_at(from_n, false)
-    let back: i64 = take_bytes(@target, to_kept, @g_path)
+    let back: i64 = take_bytes(@target, to_kept, g_path)
     if back < 0
         return back
     match from_dir
@@ -5840,7 +5873,7 @@ fn linux_futimens(fd: u64, times_va: u64) -> i64
     match g_fds.kind_of(fd_slot(fd))
         FdKind.Empty => EBADF
         FdKind.Host =>
-            let n: i64 = path_of_fd(fd as i64, @g_path)
+            let n: i64 = path_of_fd(fd as i64, g_path)
             if n < 0 then n else set_times(n, times_va, 0)
         FdKind.Stdio | FdKind.Pipe | FdKind.Synth => 0
         FdKind.Socket | FdKind.Object | FdKind.Epoll => 0
@@ -5897,7 +5930,7 @@ fn linux_fchmod(fd: u64, mode: u64) -> i64
     match g_fds.sync_plan(fd_slot(fd))
         SyncPlan.Host(host) =>
             hold_lock_in_walks()
-            let n: i64 = path_of_fd(fd as i64, @g_path)
+            let n: i64 = path_of_fd(fd as i64, g_path)
             if n < 0
                 return n
             let allowed: i64 = may_chmod(n, false)
@@ -5910,7 +5943,7 @@ fn linux_fchmod(fd: u64, mode: u64) -> i64
                 None => pass
             if fifo_at(fd_slot(fd)).is_none()
                 return EOPNOTSUPP
-            let n: i64 = path_of_fd(fd as i64, @g_path)
+            let n: i64 = path_of_fd(fd as i64, g_path)
             if n < 0 then n else chmod_path(n, mode)
         SyncPlan.Bad => EBADF
 
@@ -5940,7 +5973,7 @@ fn linux_chmod_at(dirfd: u64, path_va: u64, mode: u64, flags: u64) -> i64
         if (flags & AT_EMPTY_PATH) != 0
             return linux_fchmod(dirfd, mode)
         return ENOENT
-    match lookup_path(bytes_view(@g_path, n))
+    match lookup_path(bytes_view(g_path, n))
         SynthHit.Pts(number) => return chmod_pts(number, mode)
         SynthHit.Missing | SynthHit.Found | SynthHit.NotSynth | SynthHit.FdInfo => pass
     let host: PathBuf = match host_of(n)
@@ -5988,7 +6021,7 @@ fn linux_fchown(fd: u64, uid: u64, gid: u64) -> i64
     match g_fds.kind_of(fd_slot(fd))
         FdKind.Empty => EBADF
         FdKind.Host =>
-            let n: i64 = path_of_fd(fd as i64, @g_path)
+            let n: i64 = path_of_fd(fd as i64, g_path)
             if n < 0
                 return n
             chown_path(n, false, uid, gid)
@@ -5998,7 +6031,7 @@ fn linux_fchown(fd: u64, uid: u64, gid: u64) -> i64
                 None => pass
             if fifo_at(fd_slot(fd)).is_none()
                 return 0
-            let n: i64 = path_of_fd(fd as i64, @g_path)
+            let n: i64 = path_of_fd(fd as i64, g_path)
             if n < 0 then n else chown_path(n, true, uid, gid)
         FdKind.Stdio | FdKind.Synth | FdKind.Pipe => 0
         FdKind.Socket | FdKind.Epoll => 0
@@ -6008,7 +6041,7 @@ fn linux_fchown(fd: u64, uid: u64, gid: u64) -> i64
 fn chown_path(n: i64, follow: bool, uid: u64, gid: u64) -> i64
     let new_uid: u32 = (uid & 0xFFFFFFFF) as u32
     let new_gid: u32 = (gid & 0xFFFFFFFF) as u32
-    match lookup_path(bytes_view(@g_path, n))
+    match lookup_path(bytes_view(g_path, n))
         SynthHit.Pts(number) => return chown_pts(number, uid, gid)
         SynthHit.Missing | SynthHit.Found | SynthHit.NotSynth | SynthHit.FdInfo => pass
     let key: u64 = owner_key_at(n, follow)
@@ -6061,7 +6094,7 @@ fn linux_fstatfs(fd: u64, va: u64) -> i64
     match g_fds.kind_of(slot)
         FdKind.Empty => return EBADF
         FdKind.Stdio | FdKind.Pipe | FdKind.Synth | FdKind.Host | FdKind.Socket | FdKind.Object | FdKind.Epoll => pass
-    let n: i64 = match g_fds.copy_path(slot, @g_path)
+    let n: i64 = match g_fds.copy_path(slot, g_path)
         Ok(k) => k
         Err(_) => return EFAULT
     statfs_copied(n, va)
@@ -6082,7 +6115,7 @@ fn statfs_copied(n: i64, va: u64) -> i64
         return n
     if n == 0
         return ENOENT
-    match lookup_path(bytes_view(@g_path, n))
+    match lookup_path(bytes_view(g_path, n))
         SynthHit.Found(node) =>
             match node.file_system()
                 Some(fs) => return synth_statfs(fs, va)
@@ -6134,18 +6167,19 @@ fn enter_dir(n: i64) -> i64
     if not file_allows(n, g_stat.perm, Target.Directory, X_OK)
         return EACCES
     var links = HostLinks {}
-    let one: PathBuf = match resolved_path(@&links, bytes_view(@g_path, n), FinalLink.Follow)
+    let walk: @&PathWalk = @&lookup_scratch().walk
+    let one: StrView = match resolved_path(walk, @&links, bytes_view(g_path, n), FinalLink.Follow)
         Ok(p) => p
         Err(_) => return ENAMETOOLONG
-    match g_tasks[g_cur].cwd.set(one.view())
+    match g_tasks[g_cur].cwd.set(one)
         Ok(_) => 0
         Err(_) => ENAMETOOLONG
 
 fn linux_chdir(path_va: u64) -> i64
     if not task_ok(g_cur)
         return ESRCH
-    let n: i64 = match guest_user_path(path_va, FinalLink.Follow)
-        Ok(p) => keep_path(@p)
+    let n: i64 = match user_path(path_va, FinalLink.Follow)
+        Ok(p) => keep_view(p)
         Err(e) => e
     if n < 0
         return n
@@ -6163,7 +6197,7 @@ fn linux_fchdir(fd: u64) -> i64
         FdKind.Synth | FdKind.Host =>
             if not slot_is_dir(slot)
                 return ENOTDIR
-    let n: i64 = match g_fds.copy_path(slot, @g_path)
+    let n: i64 = match g_fds.copy_path(slot, g_path)
         Ok(k) => k
         Err(_) => return EFAULT
     if n <= 0
@@ -6415,7 +6449,7 @@ fn lease_file(slot: i64) -> LeaseFile
     let got: i64 = hypercall(NATIVE_FSTAT, g_fds.host_of(slot), @g_stat as i64, 0, 0)
     let regular: bool = got >= 0 and g_stat.kind == FileKind.File
     let writable: bool = g_fds.may_write(slot)
-    let n: i64 = path_of_fd(slot, @g_path)
+    let n: i64 = path_of_fd(slot, g_path)
     let owner: Owner = owner_of(if n < 0 then home_ino(0) else owner_key_at(n, true))
     let owned: bool = g_tasks[g_cur].creds.may_chmod(owner)
     LeaseFile { owned: owned, regular: regular, writable: writable }
@@ -10053,8 +10087,8 @@ fn linux_truncate(path_va: u64, length: i64) -> i64
         return fd
     # Known by its guest name, as an open knows it: the host's differs
     # under a root or a bind.
-    let name: PathBuf = keyed_name(bytes_view(@g_path, n), FinalLink.Follow)
-    g_cache.opened(fd, name_key(name.view()), name.view())
+    let name: StrView = keyed_view(bytes_view(g_path, n), FinalLink.Follow)
+    g_cache.opened(fd, name_key(name), name)
     let cut: i64 = truncate_host(fd, length)
     close_native(fd)
     cut
@@ -12326,7 +12360,7 @@ fn read_exec_strings(vec_va: u64) -> i64
 
 # Whether g_path[0..n] names a directory, past a final link.
 fn is_directory(n: i64) -> bool
-    match lookup_path(bytes_view(@g_path, n))
+    match lookup_path(bytes_view(g_path, n))
         SynthHit.Missing | SynthHit.FdInfo | SynthHit.Pts => false
         SynthHit.Found(node) => stat_class_of(node.class()) == StatClass.Dir
         SynthHit.NotSynth =>
@@ -12347,20 +12381,23 @@ fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     result
 
 fn exec_path(path_va: u64, argv_va: u64, envp_va: u64) -> i64
-    let found: PathBuf = match guest_user_path(path_va, FinalLink.Follow)
+    let found: StrView = match user_path(path_va, FinalLink.Follow)
         Ok(p) => p
         Err(e) => return e
     if found.len == 0
         return ENOENT
+    let n: i64 = keep_view(found)
+    if n < 0
+        return n
+    # Before /proc/self/exe or a `#!` line rewrites g_path.
     let given: PathBuf = match guest_user_text(path_va)
         Ok(p) => p
         Err(e) =>
             if e != ENAMETOOLONG
                 return e
-            found
-    let n: i64 = keep_path(@found)
-    if n < 0
-        return n
+            match PathBuf.from(bytes_view(g_path, n))
+                Ok(p) => p
+                Err(_) => return ENAMETOOLONG
     var exe_n: i64 = n
     if path_is(n, "/proc/self/exe")
         exe_n = keep_path(@g_tasks[g_cur].exe)
@@ -12381,7 +12418,7 @@ fn exec_path(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let env_read: i64 = read_exec_strings(envp_va)
     if env_read < 0
         return env_read
-    var program: Program = match open_program(bytes_view(@g_path, exe_n))
+    var program: Program = match open_program(bytes_view(g_path, exe_n))
         Ok(p) => p
         Err(e) => return e
     let line: i64 = if program.head_len < SHEBANG_LINE_MAX then program.head_len else SHEBANG_LINE_MAX
@@ -12394,16 +12431,16 @@ fn exec_path(path_va: u64, argv_va: u64, envp_va: u64) -> i64
             exe_n = sb.interp.len
             for i in 0..exe_n
                 g_path[i] = sb.interp.get(i)
-            program = match open_program(bytes_view(@g_path, exe_n))
+            program = match open_program(bytes_view(g_path, exe_n))
                 Ok(p) => p
                 Err(e) => return e
         None => pass
     if g_words.args() == 0
         # No argv[0]: the program's path stands in for it.
-        let lead: [1]StrView = [bytes_view(@g_path, exe_n)]
+        let lead: [1]StrView = [bytes_view(g_path, exe_n)]
         if not g_words.splice_front(0, @lead)
             return E2BIG
-    let exe: PathBuf = match PathBuf.from(bytes_view(@g_path, exe_n))
+    let exe: PathBuf = match PathBuf.from(bytes_view(g_path, exe_n))
         Ok(kept) => kept
         Err(_) => return ENAMETOOLONG
     let image: Image = match plan_program(@program)
@@ -12935,6 +12972,7 @@ fn try_lock_kernel() -> bool
 fn became_holder(page: u64)
     tlb_catch_up(page)
     g_cpu = load_u64(page + PC_CPU) as i64
+    use_lookups()
     g_cur = load_u64(page + PC_CUR) as i64
     g_cpus[g_cpu].wake.heard()
     if task_ok(g_cur)
@@ -15964,14 +16002,14 @@ fn read_unix_addr(va: u64, len: u64, raw: [u8]) -> Result<UnixName, i64>
     Ok(unix_name(raw[0..n]))
 
 fn read_sock_file(name: StrView) -> Result<SockFile, i64>
-    let path: PathBuf = searched_from(cwd_view(), name, FinalLink.Follow, Ids.Effective)?
-    let n: i64 = keep_path(@path)
+    let path: StrView = searched_from(cwd_view(), name, FinalLink.Follow, Ids.Effective)?
+    let n: i64 = keep_view(path)
     if n < 0
         return Err(n)
     let writable: i64 = access_copied(n, W_OK, AT_EACCESS)
     if writable < 0
         return Err(writable)
-    let host: PathBuf = host_of_view(path.view())?
+    let host: PathBuf = host_of_view(bytes_view(g_path, n))?
     let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, 0, 0)
     if fd < 0
         return Err(fd)
@@ -16757,10 +16795,10 @@ fn make_sock_file(name: StrView, addr: Inet4, key: @GuestKey) -> i64
     let size: i64 = match write_sock_file(@text, addr, key.view())
         Some(k) => k
         None => return EINVAL
-    let path: PathBuf = match searched_from(cwd_view(), name, FinalLink.Keep, Ids.Effective)
+    let path: StrView = match searched_from(cwd_view(), name, FinalLink.Keep, Ids.Effective)
         Ok(p) => p
         Err(e) => return e
-    let n: i64 = keep_path(@path)
+    let n: i64 = keep_view(path)
     if n < 0
         return n
     let marked: [u8] = @text
@@ -16805,7 +16843,7 @@ fn linux_mknodat(dirfd: u64, path_va: u64, mode: u64, device: u64) -> i64
         return n
     if n == 0
         return ENOENT
-    match lookup_path(bytes_view(@g_path, n))
+    match lookup_path(bytes_view(g_path, n))
         SynthHit.Missing => return EACCES
         SynthHit.Found | SynthHit.FdInfo | SynthHit.Pts => return EEXIST
         SynthHit.NotSynth => pass
@@ -18077,7 +18115,7 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
 # g_path[0..n]: only for a caller that may inspect the task, as Linux's
 # PTRACE_MODE_ATTACH check has it. EACCES for another.
 fn open_inspecting(node: Node, n: i64, flags: u64) -> i64
-    match path_subject(bytes_view(@g_path, n))
+    match path_subject(bytes_view(g_path, n))
         Some(subject) =>
             if not may_inspect(subject.slot)
                 return EACCES
@@ -19547,7 +19585,7 @@ fn install_slave(number: i64, n: i64, flags: u64) -> i64
 # TIOCGPTPEER: a descriptor for the slave of terminal `number`, opened with
 # `flags` whatever its name or permissions.
 fn open_peer(number: i64, flags: u64) -> i64
-    var name: Fill = fill_into(@g_path)
+    var name: Fill = fill_into(g_path)
     format_into(@&name, "/dev/pts/{number}")
     install_slave(number, name.view().len, flags | O_NOCTTY)
 
@@ -22136,6 +22174,9 @@ fn adopt_plan(guest_bytes: u64) -> bool
     g_objs = plan.objs_gpa as *ObjTable
     g_runq = plan.runq_gpa as *RunQueues
     g_synth = span_at(plan.synth_gpa, SYNTH_BYTES)
+    g_binds = plan.binds_gpa as *Binds
+    g_lookups = plan.lookups_gpa as *PathScratch
+    use_lookups()
     g_cow_used = plan.cow_map_gpa as *u8
     let slots: i64 = plan.fd_chunks * FD_CHUNK
     let store: Span<FdSlot> = Span<FdSlot> { ptr: plan.fds_gpa as *FdSlot, len: slots }
