@@ -1,5 +1,5 @@
 #define _GNU_SOURCE
-/* Static musl pthread: mutex, cond, join, a futex ping-pong, and a blocked read. */
+/* Static musl pthread: mutex, cond, join, a futex ping-pong, a blocked read, and many threads' guard pages. */
 #include <pthread.h>
 #include <sched.h>
 #include <elf.h>
@@ -238,6 +238,34 @@ static void *blocked_reader(void *arg) {
     char c;
     read(never[0], &c, 1);
     return 0;
+}
+
+/* Four hundred threads each leave a guard page below their stack, and code
+   can still be mapped beside them: lxk keeps a protection row for each. */
+#define GUARDED 400
+static int guard_gate;
+
+static void *guarded(void *arg) {
+    while (__atomic_load_n(&guard_gate, __ATOMIC_ACQUIRE) == 0)
+        syscall(SYS_futex, &guard_gate, FUTEX_WAIT | FUTEX_PRIVATE, 0, 0, 0, 0);
+    return arg;
+}
+
+static int guards_beside_code(void) {
+    static pthread_t th[GUARDED];
+    int made = 0;
+    int bad = 0;
+    while (made < GUARDED && pthread_create(&th[made], 0, guarded, 0) == 0) made++;
+    if (made < GUARDED) bad = 170;
+    void *code = mmap(NULL, 1 << 20, PROT_READ | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (!bad && code == MAP_FAILED) bad = 171;
+    __atomic_store_n(&guard_gate, 1, __ATOMIC_RELEASE);
+    syscall(SYS_futex, &guard_gate, FUTEX_WAKE | FUTEX_PRIVATE, 0x7fffffff, 0, 0, 0);
+    for (int i = 0; i < made; i++)
+        if (pthread_join(th[i], 0) && !bad) bad = 172;
+    if (code != MAP_FAILED && munmap(code, 1 << 20) && !bad) bad = 173;
+    if (!bad) wr("l4: guards ok\n");
+    return bad;
 }
 
 /* pthread_cancel ends a thread blocked in a cancellation point. */
@@ -1874,6 +1902,8 @@ int main(int argc, char **argv) {
     if (context_status) return context_status;
     int cancel_status = cancel_blocked();
     if (cancel_status) return cancel_status;
+    int guard_status = guards_beside_code();
+    if (guard_status) return guard_status;
     pthread_t worker;
     pthread_t a;
     pthread_t b;

@@ -2,8 +2,10 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import libvm.load { PF_R, PF_W, PF_X }
 import lib.prot {
-    load_prot, ProtError, ProtMap, PROT_CAP, PROT_EXEC, PROT_NONE, PROT_READ, PROT_WRITE,
+    load_prot, ProtError, ProtMap, PROT_CAP, PROT_CHUNK, PROT_EXEC, PROT_NONE, PROT_READ,
+    PROT_WRITE,
 }
+import test.support.protpool { ProtBacking, POOL_CHUNKS }
 
 const PAGE: u64 = 4096
 const RW: u64 = PROT_READ | PROT_WRITE
@@ -21,13 +23,15 @@ fn set(map: @&ProtMap, start: u64, end: u64, prot: u64)
 
 [[test]]
 fn test_prot_map_answers_none_where_nothing_was_set() -> i32
-    let map: ProtMap = ProtMap.empty()
+    var backing: ProtBacking = ProtBacking.new()
+    let map: ProtMap = backing.map()
     assert map.prot_at(0x400000).is_none(), "no restriction"
     0
 
 [[test]]
 fn test_prot_map_splits_a_range_for_a_middle_change() -> i32
-    var map: ProtMap = ProtMap.empty()
+    var backing: ProtBacking = ProtBacking.new()
+    var map: ProtMap = backing.map()
     set(@&map, 10 * PAGE, 20 * PAGE, PROT_READ)
     set(@&map, 12 * PAGE, 13 * PAGE, PROT_NONE)
     assert at(@map, 11 * PAGE) == PROT_READ, "below the change"
@@ -38,7 +42,8 @@ fn test_prot_map_splits_a_range_for_a_middle_change() -> i32
 
 [[test]]
 fn test_prot_map_clear_drops_only_the_range() -> i32
-    var map: ProtMap = ProtMap.empty()
+    var backing: ProtBacking = ProtBacking.new()
+    var map: ProtMap = backing.map()
     set(@&map, 10 * PAGE, 20 * PAGE, PROT_READ)
     assert map.clear(15 * PAGE, 30 * PAGE).is_ok(), "a cut at the end needs no row"
     assert at(@map, 14 * PAGE) == PROT_READ, "kept below"
@@ -47,7 +52,8 @@ fn test_prot_map_clear_drops_only_the_range() -> i32
 
 [[test]]
 fn test_prot_map_merges_neighbours_with_one_protection() -> i32
-    var map: ProtMap = ProtMap.empty()
+    var backing: ProtBacking = ProtBacking.new()
+    var map: ProtMap = backing.map()
     for i in 0..PROT_CAP
         let start: u64 = (i as u64) * PAGE
         set(@&map, start, start + PAGE, PROT_READ)
@@ -57,7 +63,8 @@ fn test_prot_map_merges_neighbours_with_one_protection() -> i32
 
 [[test]]
 fn test_prot_map_full_is_an_error_and_unchanged() -> i32
-    var map: ProtMap = ProtMap.empty()
+    var backing: ProtBacking = ProtBacking.new()
+    var map: ProtMap = backing.map()
     for i in 0..PROT_CAP
         let start: u64 = (i as u64) * 2 * PAGE
         set(@&map, start, start + PAGE, PROT_NONE)
@@ -72,7 +79,8 @@ fn test_prot_map_full_is_an_error_and_unchanged() -> i32
 
 [[test]]
 fn test_prot_map_clear_that_splits_a_range_in_a_full_map_is_an_error() -> i32
-    var map: ProtMap = ProtMap.empty()
+    var backing: ProtBacking = ProtBacking.new()
+    var map: ProtMap = backing.map()
     for i in 0..PROT_CAP
         let start: u64 = (i as u64) * 4 * PAGE
         set(@&map, start, start + 3 * PAGE, PROT_NONE)
@@ -86,7 +94,8 @@ fn test_prot_map_clear_that_splits_a_range_in_a_full_map_is_an_error() -> i32
 
 [[test]]
 fn test_prot_map_says_whether_a_span_is_writable() -> i32
-    var map: ProtMap = ProtMap.empty()
+    var backing: ProtBacking = ProtBacking.new()
+    var map: ProtMap = backing.map()
     set(@&map, 10 * PAGE, 11 * PAGE, PROT_READ)
     assert map.writable(9 * PAGE), "read-write, in no range"
     assert not map.writable(10 * PAGE), "read-only"
@@ -96,7 +105,8 @@ fn test_prot_map_says_whether_a_span_is_writable() -> i32
 
 [[test]]
 fn test_prot_map_backs_a_first_touch_as_its_range_allows() -> i32
-    var map: ProtMap = ProtMap.empty()
+    var backing: ProtBacking = ProtBacking.new()
+    var map: ProtMap = backing.map()
     set(@&map, PAGE, 2 * PAGE, PROT_READ)
     set(@&map, 2 * PAGE, 3 * PAGE, PROT_NONE)
     assert map.first_touch(0).unwrap_or(0) == RW, "read-write in no range, and not to run"
@@ -106,7 +116,8 @@ fn test_prot_map_backs_a_first_touch_as_its_range_allows() -> i32
 
 [[test]]
 fn test_prot_map_edges_are_where_the_protection_changes() -> i32
-    var map: ProtMap = ProtMap.empty()
+    var backing: ProtBacking = ProtBacking.new()
+    var map: ProtMap = backing.map()
     set(@&map, 2 * PAGE, 3 * PAGE, PROT_READ)
     set(@&map, 3 * PAGE, 4 * PAGE, PROT_NONE)
     assert map.next_edge(0, 9 * PAGE) == 2 * PAGE, "up to the first range"
@@ -121,4 +132,113 @@ fn test_load_prot_gives_each_bit_of_a_program_header_its_own() -> i32
     assert load_prot(PF_R | PF_W) == RW, "data"
     assert load_prot(PF_R | PF_X) == (PROT_READ | PROT_EXEC), "code"
     assert load_prot(0) == PROT_NONE, "no access"
+    0
+
+# `count` guard pages, one every other page from `base`, as thread stacks
+# leave them.
+[[test_helper]]
+fn guards(map: @&ProtMap, base: u64, count: i64)
+    for i in 0..count
+        let start: u64 = base + (i as u64) * 2 * PAGE
+        set(map, start, start + PAGE, PROT_NONE)
+
+[[test]]
+fn test_prot_map_takes_a_chunk_only_as_its_rows_need_one() -> i32
+    var backing: ProtBacking = ProtBacking.new()
+    let chunks = backing.chunks()
+    var map: ProtMap = ProtMap.over(chunks)
+    assert chunks.free() == POOL_CHUNKS, "an empty map holds nothing"
+    guards(@&map, 0, PROT_CHUNK)
+    assert chunks.free() == POOL_CHUNKS - 1, "a chunk's worth of rows in one chunk"
+    guards(@&map, (PROT_CHUNK as u64) * 2 * PAGE, 1)
+    assert chunks.free() == POOL_CHUNKS - 2, "one row more takes the next"
+    assert map.rows() == PROT_CHUNK + 1, "every guard its own row"
+    0
+
+[[test]]
+fn test_prot_map_holds_a_guard_for_each_of_a_thousand_threads() -> i32
+    var backing: ProtBacking = ProtBacking.new()
+    var map: ProtMap = backing.map()
+    guards(@&map, 0x1000_0000, 1024)
+    set(@&map, 0x4000_0000, 0x4000_0000 + 16 * PAGE, PROT_READ | PROT_EXEC)
+    assert map.rows() == 1025, "the guards and the library's code"
+    for i in 0..1024
+        let start: u64 = 0x1000_0000 + (i as u64) * 2 * PAGE
+        assert at(@map, start) == PROT_NONE, "each guard"
+        assert map.prot_at(start + PAGE).is_none(), "and the stack above it"
+    assert at(@map, 0x4000_0000 + 15 * PAGE) == (PROT_READ | PROT_EXEC), "the code runs"
+    let next: u64 = map.next_edge(0x1000_0000 + PAGE, 0x5000_0000)
+    assert next == 0x1000_0000 + 2 * PAGE, "the next guard"
+    0
+
+[[test]]
+fn test_prot_map_gives_back_chunks_as_its_rows_go() -> i32
+    var backing: ProtBacking = ProtBacking.new()
+    let chunks = backing.chunks()
+    var map: ProtMap = ProtMap.over(chunks)
+    guards(@&map, 0, 3 * PROT_CHUNK)
+    assert chunks.free() == POOL_CHUNKS - 3, "three chunks"
+    assert map.clear(0, (2 * PROT_CHUNK as u64) * 2 * PAGE).is_ok(), "unmap two thirds"
+    assert map.rows() == PROT_CHUNK, "a third left"
+    assert chunks.free() == POOL_CHUNKS - 1, "two chunks back in the pool"
+    let kept: u64 = (2 * PROT_CHUNK as u64) * 2 * PAGE
+    assert at(@map, kept) == PROT_NONE, "the rows that stay moved down"
+    0
+
+[[test]]
+fn test_prot_map_with_no_chunk_left_is_exhausted_and_unchanged() -> i32
+    var backing: ProtBacking = ProtBacking.new()
+    var map: ProtMap = ProtMap.over(backing.first(1))
+    guards(@&map, 0, PROT_CHUNK)
+    let last: u64 = (PROT_CHUNK as u64) * 2 * PAGE
+    match map.set(last, last + PAGE, PROT_NONE)
+        Ok(_) =>
+            assert false, "the pool has no second chunk"
+        Err(e) =>
+            assert e == ProtError.Exhausted, "Exhausted, which lxk answers ENOMEM"
+    assert map.prot_at(last).is_none(), "nothing changed"
+    assert map.rows() == PROT_CHUNK, "every row kept"
+    match map.clear(PAGE / 2, PAGE / 2 + 1)
+        Ok(_) =>
+            assert false, "a hole in a guard needs a row the pool does not have"
+        Err(e) =>
+            assert e == ProtError.Exhausted, "Exhausted"
+    assert at(@map, 0) == PROT_NONE and at(@map, PAGE / 2) == PROT_NONE, "the guard is whole"
+    0
+
+[[test]]
+fn test_prot_map_copy_takes_its_own_chunks_and_a_failed_one_takes_none() -> i32
+    var backing: ProtBacking = ProtBacking.new()
+    let chunks = backing.chunks()
+    var parent: ProtMap = ProtMap.over(chunks)
+    guards(@&parent, 0, PROT_CHUNK + 1)
+    var child: ProtMap = ProtMap.over(chunks)
+    assert child.copy_from(@parent).is_ok(), "room for the copy"
+    assert chunks.free() == POOL_CHUNKS - 4, "two chunks each"
+    set(@&child, PAGE, 2 * PAGE, PROT_READ)
+    assert parent.prot_at(PAGE).is_none(), "a change to the copy is its own"
+    assert at(@child, 0) == PROT_NONE, "the copy has the parent's rows"
+
+    var tight: ProtMap = ProtMap.over(chunks)
+    var big: ProtMap = ProtMap.over(chunks)
+    guards(@&big, 0x1000_0000, (POOL_CHUNKS - 5) * PROT_CHUNK)
+    assert chunks.free() == 1, "one chunk left"
+    match tight.copy_from(@parent)
+        Ok(_) =>
+            assert false, "the copy needs two chunks"
+        Err(e) =>
+            assert e == ProtError.Exhausted, "Exhausted"
+    assert chunks.free() == 1, "the failed copy gave back what it took"
+    assert tight.rows() == 0, "and holds no rows"
+    0
+
+[[test]]
+fn test_prot_map_release_gives_back_every_chunk() -> i32
+    var backing: ProtBacking = ProtBacking.new()
+    let chunks = backing.chunks()
+    var map: ProtMap = ProtMap.over(chunks)
+    guards(@&map, 0, 5 * PROT_CHUNK)
+    map.release()
+    assert chunks.free() == POOL_CHUNKS, "nothing held after the address space goes"
+    assert map.rows() == 0 and map.prot_at(0).is_none(), "and nothing kept"
     0

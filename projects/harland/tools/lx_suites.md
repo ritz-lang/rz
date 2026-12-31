@@ -85,6 +85,11 @@ ordered case names and serial log. An interrupted batch fails the run.
 The runner preserves complete records and schedules the remaining cases
 after the interruption for a fresh boot. Use a fresh output directory and
 `--batch N` for a zero-based diagnostic batch.
+`LX_BACKEND=vmx` boots the guests on the VMX backend under KVM; the default
+is the SVM backend under TCG.
+`stress/threads/fork/fork_s-c1` judges how fork's latency grows with the
+number of processes: it fails under TCG and passes under KVM, so run it with
+`--only fork_s-c1` on the VMX backend.
 
 The Python runners use the workspace boot gate for named case failures.
 An entry must identify the case and the exact failure status. A changed

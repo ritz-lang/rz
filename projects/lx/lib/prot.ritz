@@ -2,6 +2,11 @@
 # Only ranges given one are kept: an address outside every range is
 # read-write, and does not run. Ranges are sorted, disjoint, and merged with
 # a neighbour of the same protection.
+#
+# A map's rows are one sorted run in chunks of a pool every map shares,
+# taken as the map grows and given back as it shrinks. Every chunk it holds
+# is full but the last, so row k is in its chunk k / PROT_CHUNK, and a
+# lookup is a binary search.
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 
@@ -19,47 +24,129 @@ pub fn load_prot(flags: u32) -> u64
     let run: u64 = if (flags & PF_X) != 0 then PROT_EXEC else 0
     read | write | run
 
-# Thread stacks whose guard pages one address space can hold.
-const THREAD_GUARDS: i64 = 128
-# Ranges one address space can hold: a guard page for each thread stack,
-# and as many again for the program's own changes (a library's RELRO, its
-# guard regions). Every task slot holds a map, so it is not sized to the
-# task table.
-pub const PROT_CAP: i64 = 2 * THREAD_GUARDS
+# Rows per chunk.
+pub const PROT_CHUNK: i64 = 64
+# Chunks one map may hold.
+pub const PROT_CHUNKS: i64 = 64
+# Rows one map may hold: a guard page for each thread stack of a process
+# that has all of lxk's tasks (memplan's TASK_CAP, 1024), and as many again
+# and more for the program's own ranges (each library's code, constants,
+# RELRO and guard regions).
+pub const PROT_CAP: i64 = PROT_CHUNK * PROT_CHUNKS
 
 pub enum ProtError
-    Full                    # no room for another range (mprotect's ENOMEM)
+    Full                    # the map holds PROT_CAP rows (mprotect's ENOMEM)
+    Exhausted               # the pool has no chunk for it (ENOMEM)
 
 pub struct ProtRange
     start: u64
     end: u64
     prot: u64
 
+# Bytes of pool memory one chunk takes.
+pub fn prot_chunk_bytes() -> u64
+    (PROT_CHUNK as u64) * (sizeof(ProtRange) as u64)
+
+# The pool every map's chunks come from: PROT_CHUNK rows a chunk in
+# `store`, and in `taken` whether a map holds each. A view, copied into
+# every map over it: the memory it views outlives them all.
+pub struct ProtChunks
+    store: [ProtRange]
+    taken: [bool]
+
+impl ProtChunks
+    # A pool of as many whole chunks as both `store` and `taken` hold.
+    pub fn over(store: [ProtRange], taken: [bool]) -> ProtChunks
+        let fit: i64 = store.len / PROT_CHUNK
+        let count: i64 = if fit < taken.len then fit else taken.len
+        ProtChunks { store: store[0..count * PROT_CHUNK], taken: taken[0..count] }
+
+    # Chunks no map holds.
+    pub fn free(self: @ProtChunks) -> i64
+        var n: i64 = 0
+        for held in self.taken
+            if not held
+                n += 1
+        n
+
+    # A chunk no map holds, now held, or None when there is none.
+    fn take(self: @&ProtChunks) -> Option<i64>
+        for chunk in 0..self.taken.len
+            if not self.taken[chunk]
+                self.taken[chunk] = true
+                return Some(chunk)
+        None
+
+    fn give(self: @&ProtChunks, chunk: i64)
+        self.taken[chunk] = false
+
+# The chunks `rows` rows fill.
+fn chunks_for(rows: i64) -> i64
+    (rows + PROT_CHUNK - 1) / PROT_CHUNK
+
+# What a change puts in place of the rows it covers: the neighbour on each
+# side, a split range's pieces on each side, and the new range. Pushing
+# merges a row into the last when they touch with one protection.
+const REWRITE_CAP: i64 = 5
+
+struct Rewrite
+    rows: [REWRITE_CAP]ProtRange
+    count: i64
+
+impl Rewrite
+    fn empty() -> Rewrite
+        Rewrite { rows: [ProtRange { start: 0, end: 0, prot: 0 }; REWRITE_CAP], count: 0 }
+
+    fn push(self: @&Rewrite, row: ProtRange)
+        if self.count > 0
+            let last: i64 = self.count - 1
+            if self.rows[last].end == row.start and self.rows[last].prot == row.prot
+                self.rows[last].end = row.end
+                return
+        if self.count >= REWRITE_CAP
+            unreachable("a change rewrites at most two neighbours, two pieces and its range")
+        self.rows[self.count] = row
+        self.count += 1
+
+    fn place(self: @&Rewrite, start: u64, end: u64, prot: Option<u64>)
+        match prot
+            Some(p) => self.push(ProtRange { start: start, end: end, prot: p })
+            None => pass
+
+# One address space's ranges, their rows in chunks of `chunks`.
 pub struct ProtMap
-    rows: [PROT_CAP]ProtRange
+    chunks: ProtChunks
+    held: [PROT_CHUNKS]i64      # the pool chunk of rows c*PROT_CHUNK on, for c below chunk_count
+    chunk_count: i64
     count: i64
 
 impl ProtMap
-    pub fn empty() -> ProtMap
-        ProtMap { rows: [ProtRange { start: 0, end: 0, prot: 0 }; PROT_CAP], count: 0 }
+    # An empty map over `chunks`: it holds none until a range needs one.
+    pub fn over(chunks: ProtChunks) -> ProtMap
+        ProtMap { chunks: chunks, held: [0; PROT_CHUNKS], chunk_count: 0, count: 0 }
+
+    # The ranges it keeps.
+    pub fn rows(self: @ProtMap) -> i64
+        self.count
 
     # The protection given `addr`, or None when it has none.
     pub fn prot_at(self: @ProtMap, addr: u64) -> Option<u64>
-        for i in 0..self.count
-            if self.rows[i].start <= addr and addr < self.rows[i].end
-                return Some(self.rows[i].prot)
+        let k: i64 = self.first_ending_above(addr)
+        if k < self.count
+            let row: ProtRange = self.row(k)
+            if row.start <= addr
+                return Some(row.prot)
         None
 
     # The first address above `addr`, and at most `end`, where the protection
     # changes.
     pub fn next_edge(self: @ProtMap, addr: u64, end: u64) -> u64
-        for i in 0..self.count
-            let row: ProtRange = self.rows[i]
-            if addr < row.start
-                return if row.start < end then row.start else end
-            if addr < row.end
-                return if row.end < end then row.end else end
-        end
+        let k: i64 = self.first_ending_above(addr)
+        if k >= self.count
+            return end
+        let row: ProtRange = self.row(k)
+        let edge: u64 = if addr < row.start then row.start else row.end
+        if edge < end then edge else end
 
     # The protection a page at `addr` gets when its first touch backs it:
     # read-write where no range names it, None under PROT_NONE.
@@ -74,61 +161,140 @@ impl ProtMap
             Some(prot) => (prot & PROT_WRITE) != 0
             None => true
 
-    # Give [start, end) `prot`. On Full the map is unchanged.
+    # Give [start, end) `prot`. On an error the map is unchanged.
     pub fn set(self: @&ProtMap, start: u64, end: u64, prot: u64) -> Result<(), ProtError>
         self.rebuild(start, end, Some(prot))
 
     # Forget [start, end): unmapped, it is read-write again. A cut that
-    # splits a range needs a row: Err(Full), and the map is unchanged,
-    # when there is none.
+    # splits a range needs a row: on an error the map is unchanged.
     pub fn clear(self: @&ProtMap, start: u64, end: u64) -> Result<(), ProtError>
         self.rebuild(start, end, None)
 
-    # The map with [start, end) cut out of every range, then given `prot`
-    # when there is one. Clearing can split a range in two, so it can fill
-    # the map too: then nothing changes.
+    # `src`'s rows, in chunks of this map's own: a fork's. On Exhausted this
+    # map holds none.
+    pub fn copy_from(self: @&ProtMap, src: @ProtMap) -> Result<(), ProtError>
+        self.release()
+        self.reserve(src.count)?
+        for k in 0..src.count
+            self.put(k, src.row(k))
+        self.count = src.count
+        Ok(())
+
+    # Give back every chunk: the address space is gone.
+    pub fn release(self: @&ProtMap)
+        self.count = 0
+        self.give_back(0)
+
+    # [start, end) cut out of the rows it covers, then given `prot` when
+    # there is one, in place. Clearing can split a range in two, so it can
+    # need a row too.
     fn rebuild(self: @&ProtMap, start: u64, end: u64, prot: Option<u64>) -> Result<(), ProtError>
-        var next: ProtMap = ProtMap.empty()
+        # The rows the change covers, and the neighbour each side it may
+        # merge with.
+        let first: i64 = self.first_ending_above(start)
+        let past: i64 = self.first_starting_at(end)
+        let lo: i64 = if first > 0 then first - 1 else first
+        let hi: i64 = if past < self.count then past + 1 else past
+        var out: Rewrite = Rewrite.empty()
         var placed: bool = false
-        for i in 0..self.count
-            let row: ProtRange = self.rows[i]
+        for k in lo..hi
+            let row: ProtRange = self.row(k)
             if row.end <= start or row.start >= end
                 if row.start >= end and not placed
-                    next.place(start, end, prot)?
+                    out.place(start, end, prot)
                     placed = true
-                next.push(row)?
+                out.push(row)
             else
                 if row.start < start
                     var below: ProtRange = row
                     below.end = start
-                    next.push(below)?
+                    out.push(below)
                 if not placed
-                    next.place(start, end, prot)?
+                    out.place(start, end, prot)
                     placed = true
                 if row.end > end
                     var above: ProtRange = row
                     above.start = end
-                    next.push(above)?
+                    out.push(above)
         if not placed
-            next.place(start, end, prot)?
-        *self = next
-        Ok(())
+            out.place(start, end, prot)
+        self.replace(lo, hi, @out)
 
-    fn place(self: @&ProtMap, start: u64, end: u64, prot: Option<u64>) -> Result<(), ProtError>
-        match prot
-            Some(p) => self.push(ProtRange { start: start, end: end, prot: p })
-            None => Ok(())
-
-    # Append `row`, which starts at or after the last one, merged into it
-    # when they touch with one protection.
-    fn push(self: @&ProtMap, row: ProtRange) -> Result<(), ProtError>
-        if self.count > 0
-            let last: i64 = self.count - 1
-            if self.rows[last].end == row.start and self.rows[last].prot == row.prot
-                self.rows[last].end = row.end
-                return Ok(())
-        if self.count >= PROT_CAP
+    # Rows [lo, hi) become `out`'s. Room is made before any row moves.
+    fn replace(self: @&ProtMap, lo: i64, hi: i64, out: @Rewrite) -> Result<(), ProtError>
+        let removed: i64 = hi - lo
+        let total: i64 = self.count - removed + out.count
+        if total > PROT_CAP
             return Err(ProtError.Full)
-        self.rows[self.count] = row
-        self.count += 1
+        self.reserve(total)?
+        if out.count > removed
+            let by: i64 = out.count - removed
+            var k: i64 = self.count - 1
+            while k >= hi
+                self.put(k + by, self.row(k))
+                k -= 1
+        else if out.count < removed
+            let by: i64 = removed - out.count
+            for k in hi..self.count
+                self.put(k - by, self.row(k))
+        for i in 0..out.count
+            self.put(lo + i, out.rows[i])
+        self.count = total
+        self.give_back(chunks_for(total))
         Ok(())
+
+    # Hold the chunks `rows` rows fill. On Exhausted it holds what it did.
+    fn reserve(self: @&ProtMap, rows: i64) -> Result<(), ProtError>
+        let had: i64 = self.chunk_count
+        let need: i64 = chunks_for(rows)
+        while self.chunk_count < need
+            match self.chunks.take()
+                Some(chunk) =>
+                    self.held[self.chunk_count] = chunk
+                    self.chunk_count += 1
+                None =>
+                    self.give_back(had)
+                    return Err(ProtError.Exhausted)
+        Ok(())
+
+    # Give back every chunk past the first `keep`.
+    fn give_back(self: @&ProtMap, keep: i64)
+        while self.chunk_count > keep
+            self.chunk_count -= 1
+            self.chunks.give(self.held[self.chunk_count])
+
+    # Where row k is in the pool's store; k is below chunk_count * PROT_CHUNK.
+    fn slot(self: @ProtMap, k: i64) -> i64
+        self.held[k / PROT_CHUNK] * PROT_CHUNK + k % PROT_CHUNK
+
+    fn row(self: @ProtMap, k: i64) -> ProtRange
+        self.chunks.store[self.slot(k)]
+
+    fn put(self: @&ProtMap, k: i64, row: ProtRange)
+        let at: i64 = self.slot(k)
+        self.chunks.store[at] = row
+
+    # The first row that ends above `addr`; count when none does. Rows are
+    # disjoint and sorted, so their ends rise too.
+    fn first_ending_above(self: @ProtMap, addr: u64) -> i64
+        var lo: i64 = 0
+        var hi: i64 = self.count
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            if self.row(mid).end > addr
+                hi = mid
+            else
+                lo = mid + 1
+        lo
+
+    # The first row that starts at or above `addr`; count when none does.
+    fn first_starting_at(self: @ProtMap, addr: u64) -> i64
+        var lo: i64 = 0
+        var hi: i64 = self.count
+        while lo < hi
+            let mid: i64 = lo + (hi - lo) / 2
+            if self.row(mid).start >= addr
+                hi = mid
+            else
+                lo = mid + 1
+        lo
