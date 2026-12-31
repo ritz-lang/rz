@@ -1196,7 +1196,7 @@ tipn() { bash "$TR" show 2>/dev/null | sed -n 's/^TIP=//p' | sed -n "${1}p"; }
 # 13a. Three trains in flight land in order.
 fetch; git -C "$M" checkout -q main
 two na s/na; bash "$TR" build "na1:$c1" "na2:$c2" >/dev/null 2>&1
-log1="$(bash "$TR" gate)"
+log1="$(bash "$TR" gate)"; sed -i '/^EXIT=/d' "$log1"     # still running
 two nb s/nb; bash "$TR" build --next "nb1:$c1" "nb2:$c2" >/dev/null 2>&1
 l2="$(bash "$TR" gate --next 2>/dev/null)"
 two nc s/nc; out="$(bash "$TR" build --next "nc1:$c1" "nc2:$c2" 2>&1)"
@@ -1218,6 +1218,7 @@ out="$(RZ_TRAIN_DEPTH=3 bash "$TR" gate --next 2>&1)"; rc=$?
 l4="$(bash "$TR" gate --next 2>/dev/null)"
 [[ "$(gating)" == 3 ]] && ok "the default depth (6) lets a fourth train gate" || bad "the default depth (6) lets a fourth train gate ($(gating))"
 t4="$(tipn 4)"
+echo EXIT=0 >> "$log1"                                     # and passed
 for l in "$l2" "$l3" "$l4"; do bash "$TR" wait "$l" >/dev/null 2>&1; done
 out="$(bash "$TR" land "$log1" 2>&1)"; has "$out" "^NEXT .*spec=$l2" "train 1 lands first; train 2 is next"
 out="$(bash "$TR" land "$l2" 2>&1)"; has "$out" "^MERGED +nb2 " "train 2 lands second"
@@ -1711,7 +1712,7 @@ rm -f "$T/ssh-down"
 printf 'RZ_TRAIN_DEPTH=2\nRZ_TRAIN_HOSTS=hosty\n' > "$T/host-train.env"
 fetch; git -C "$M" checkout -q main
 cars td1 1; bash "$TR" build "${items[@]}" >/dev/null 2>&1
-log1="$(bash "$TR" gate 1)"
+log1="$(bash "$TR" gate 1)"; running "$log1"
 cars td2 1; bash "$TR" build --next "${items[@]}" >/dev/null 2>&1
 l2="$(RZ_TRAIN_HOSTS= RZ_TRAIN_DEPTH= RZ_HOST_ENV="$T/host-train.env" bash "$TR" gate --next 2>"$T/err")"; rc=$?
 [[ $rc -eq 0 && "$(specn 2 | cut -d' ' -f1)" == hosty ]] \
@@ -1739,7 +1740,7 @@ out="$(RZ_TRAIN_DEPTH=0 bash "$TR" show 2>&1)"; rc=$?
 # 17f. The default depth is 6: six trains in flight, a seventh refused.
 fetch; git -C "$M" checkout -q main
 cars tf1 1; bash "$TR" build "${items[@]}" >/dev/null 2>&1
-log1="$(bash "$TR" gate 1)"
+log1="$(bash "$TR" gate 1)"; running "$log1"
 logs=(); tips=()
 for i in 2 3 4 5 6; do
     cars "tf$i" 1; bash "$TR" build --next "${items[@]}" >/dev/null 2>&1
@@ -1759,6 +1760,28 @@ out="$(bash "$TR" land "$log6" 2>&1)"
     && ok "a pass of train 6 lands all six trains" || { bad "a pass of train 6 lands all six trains"; echo "$out" | sed 's/^/     | /'; }
 [[ -z "$(oref "${tips[0]:0:12}")$(oref "${tips[2]:0:12}")$(oref "${t6:0:12}")" ]] \
     && ok "landing deletes the published tails" || bad "landing deletes the published tails"
+
+# 17g. In flight means no verdict yet.  A finished train, red or passed,
+# holds no gate: at depth 1 a fix forward over two red trains was refused with
+# nothing running.  A running gate still counts.
+fetch; git -C "$M" checkout -q main
+cars tg1 1; bash "$TR" build "${items[@]}" >/dev/null 2>&1
+l1="$(RZ_FAKE_EXIT=1 bash "$TR" gate 2>/dev/null)"; backdate "$l1"
+cars tg2 1; bash "$TR" build --next "${items[@]}" >/dev/null 2>&1
+l2="$(RZ_TRAIN_DEPTH=1 RZ_FAKE_EXIT=1 bash "$TR" gate --next 2>"$T/err")"; rc=$?
+[[ $rc -eq 0 && -n "$(specn 2)" ]] && ok "a red train is not in flight: the fix forward gates at depth 1" \
+    || { bad "a red train is not in flight (rc=$rc)"; sed 's/^/     | /' "$T/err"; }
+cars tg3 1; bash "$TR" build --next "${items[@]}" >/dev/null 2>&1
+out="$(RZ_TRAIN_DEPTH=1 bash "$TR" gate --next hosty 3 2>&1)"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "1 trains in flight already \(at most 1" "a gate with no verdict yet is in flight" \
+    || { bad "a gate with no verdict yet is in flight (rc=$rc)"; echo "$out" | sed 's/^/     | /'; }
+bash "$TR" wait "$l2" >/dev/null 2>&1; backdate "$l2"
+cars tg4 1; bash "$TR" build --next "${items[@]}" >/dev/null 2>&1; t3="$(tipn 3)"
+l3="$(RZ_TRAIN_DEPTH=1 bash "$TR" gate --next 2>"$T/err")"; rc=$?
+[[ $rc -eq 0 && -n "$(specn 3)" ]] && ok "two finished red trains leave the fix forward its slot" \
+    || { bad "two finished red trains leave the fix forward its slot (rc=$rc)"; sed 's/^/     | /' "$T/err"; }
+bash "$TR" wait "$l3" >/dev/null 2>&1; bash "$TR" land "$l3" >/dev/null 2>&1
+fetch; eq "$(git -C "$M" rev-parse origin/main)" "$t3" "and its pass lands all three"
 
 # 18. Preemptive rebase advisory.  `tail` names the deepest
 # built train's published tail, never a discarded one.  `rebase-plan` is one

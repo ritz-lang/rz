@@ -51,6 +51,10 @@ re-prove as no compiler car.
                                                --proven), 1 = changed,
                                                2 = usage
     compiler_closure.py key [<rev>]            print <rev>'s key (HEAD)
+    compiler_closure.py ritz0-outside [<rev>...]
+                                               print the files ritz0 imports
+                                               from outside ritz0/ at any of
+                                               the revs (HEAD), one per line
 """
 
 from __future__ import annotations
@@ -198,7 +202,12 @@ def _extract(repo: Path, commit: str, blobs: dict[str, str], dest: Path) -> None
     """Unpack what the closure walk reads of `commit` into `dest`.  `git
     archive` refuses a pathspec that matches nothing, so each is passed
     only when `blobs` (the commit's files) has one under it."""
-    spec = [f"{d}/" for d in EXTRACT_DIRS if any(_under(p, d) for p in blobs)]
+    _unpack(repo, commit, dest,
+            [f"{d}/" for d in EXTRACT_DIRS if any(_under(p, d) for p in blobs)])
+
+
+def _unpack(repo: Path, commit: str, dest: Path, spec: list[str]) -> None:
+    """Unpack the files of `commit` that `spec` matches into `dest`."""
     if not spec:
         return
     data = _git(repo, "archive", "--format=tar", commit, "--", *spec, binary=True)
@@ -238,6 +247,22 @@ def closure_key(repo: Path, commit: str) -> tuple[str, dict[str, str]]:
                  or _build_system(p))
     files = {p: blobs[p] for p in sorted(paths) if p in blobs}
     return _key(b"compiler-closure\n", files), files
+
+
+def ritz0_outside(repo: Path, rev: str) -> set[str]:
+    """Repo-relative paths ritz0's entry points import from outside ritz0/ at
+    `rev` (cas.py, manifest.py, ...).  With ritz0/ itself they are what
+    compiler_identity.hash_ritz0_sources hashes, so an edit to one moves the
+    hash projects/rz/test/test_build_closure.ritz pins."""
+    commit = _resolve(repo, rev)
+    identity = _load("compiler_identity_7582", RITZ_DIR / "ritz0" / "compiler_identity.py")
+    has_python = any(p.endswith(".py") for p in _blobs(repo, commit))
+    with tempfile.TemporaryDirectory(prefix="ritz0-outside-") as tmp:
+        tree = Path(tmp).resolve()
+        _unpack(repo, commit, tree, [f":(glob){RITZ}/**/*.py"] if has_python else [])
+        found = {p.relative_to(tree).as_posix()
+                 for p in identity.ritz0_sources(tree / RITZ / "ritz0")}
+    return {p for p in found if not _under(p, f"{RITZ}/ritz0")}
 
 
 def _ritz0_files(blobs: dict[str, str]) -> dict[str, str]:
@@ -296,7 +321,8 @@ def decide(repo: Path, base: str | None, tip: str = "HEAD",
 
 
 USAGE = ("usage: compiler_closure.py [--repo <dir>] [--tip <rev>] [--proven] <base>"
-         " | [--repo <dir>] key [<rev>]")
+         " | [--repo <dir>] key [<rev>]"
+         " | [--repo <dir>] ritz0-outside [<rev>...]")
 
 
 def main(argv: list[str], repo: Path | None = None) -> int:
@@ -318,6 +344,10 @@ def main(argv: list[str], repo: Path | None = None) -> int:
     if args[:1] == ["key"] and len(args) <= 2:
         rev = args[1] if len(args) == 2 else "HEAD"
         print(closure_key(repo, _resolve(repo, rev))[0])
+        return 0
+    if args[:1] == ["ritz0-outside"]:
+        for p in sorted(set().union(*(ritz0_outside(repo, r) for r in args[1:] or ["HEAD"]))):
+            print(p)
         return 0
     if len(args) != 1:
         print(USAGE, file=sys.stderr)

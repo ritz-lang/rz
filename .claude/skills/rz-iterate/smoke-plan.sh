@@ -71,6 +71,9 @@
 #   projects/ritz/scripts/**             harness-selftest
 #   projects/ritz/<anything else>        unit tools-unit (build.py & co.),
 #                                        plus ritz1-bootstrap (needs_ritz1)
+#     a file ritz0 imports (cas.py,      and pkg:rz, as parity:rz: RITZ0_HASH
+#     manifest.py; compiler_closure.py   covers it as it does ritz0/ (a cas.py
+#     ritz0-outside asks ritz0)          car turned a train red on the pin)
 #   projects/builder/**                  builder (projects/builder/test.sh:
 #                                        the image build and its in-container
 #                                        checks; no ritz.toml)
@@ -337,6 +340,9 @@ targets_of() {
         projects/*/ritz.toml) if is_added_or_deleted "$p"; then echo pkg:rz; else echo deps-env; fi ;;
         rz.toml|rz0|projects/ritz/resolve.py) echo deps-env ;;
     esac
+    # What ritz0 imports from outside ritz0/ is in RITZ0_HASH too (see the
+    # ritz0/ rule below).
+    if grep -qxF -- "$p" <<<"$RITZ0_OUTSIDE"; then echo pkg:rz; fi
     # A boot script added, removed or renamed: boot_suites.md must name it,
     # which test_harland_suite_drivers.py checks (a car added
     # test_adele_boot.sh, planned no tools test, and only the train saw it).
@@ -421,17 +427,32 @@ targets_of() {
 # already proven (tools/compiler_ledger.py) is no language change.
 CLOSURE="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd -P)/projects/ritz/tools/compiler_closure.py"
 
-# touches_language <range...>: whether the range moves the compiler closure.
-# The range's near end is the base (X^! -> X^, A..B -> A, A B -> A) and
-# $TIP its far end (plan_targets).
-touches_language() {
-    local base="$1"
-    case "$base" in
-        *^!) base="${base%^!}^" ;;
-        *..*) base="${base%%..*}"; base="${base:-HEAD}" ;;
+# base_of <range...>: the range's near end (X^! -> X^, A..B -> A, A B -> A).
+base_of() {
+    case "$1" in
+        *^!)  echo "${1%^!}^" ;;
+        *..*) local base="${1%%..*}"; echo "${base:-HEAD}" ;;
+        *)    echo "$1" ;;
     esac
+}
+
+# touches_language <range...>: whether the range moves the compiler closure,
+# from its base to $TIP, its far end (plan_targets).
+touches_language() {
     [[ -f "$CLOSURE" ]] || return 0
-    ! python3 "$CLOSURE" --repo "$ROOT" --tip "$TIP" --proven "$base" >/dev/null 2>&1
+    ! python3 "$CLOSURE" --repo "$ROOT" --tip "$TIP" --proven "$(base_of "$@")" >/dev/null 2>&1
+}
+
+# ritz0_outside <files> <range...>: the files ritz0 imports from outside
+# ritz0/, at the range's base or $TIP (deleting one moves RITZ0_HASH too).
+# Asked only when <files>, the diff, has a candidate; if the tool fails, every
+# candidate counts.
+ritz0_outside() {
+    local candidates
+    candidates="$(grep -E '^projects/ritz/.*\.py$' <<<"$1" | grep -v '^projects/ritz/ritz0/')" || return 0
+    shift
+    python3 "$CLOSURE" --repo "$ROOT" ritz0-outside "$(base_of "$@")" "$TIP" 2>/dev/null \
+        || echo "$candidates"
 }
 
 # The fixed order targets run and are quoted in: the ritz0-only targets,
@@ -469,9 +490,10 @@ plan_targets() {
         *..*) tip="${last##*..}"; tip="${tip:-HEAD}" ;;
         *)   if [[ $# -ge 2 ]]; then tip="$last"; else tip=HEAD; fi ;;
     esac
-    # Read by pkg_of and pins_of (bash's dynamic scope reaches targets_of's
+    # Read by targets_of and what it calls (bash's dynamic scope reaches its
     # subshells).
-    local MANIFESTS EXCLUDED ON_HOLD ADDED_DELETED TIP="$tip"
+    local MANIFESTS EXCLUDED ON_HOLD ADDED_DELETED RITZ0_OUTSIDE TIP="$tip"
+    RITZ0_OUTSIDE="$(ritz0_outside "$files" "$@")"
     MANIFESTS="$(git -C "$ROOT" ls-tree -r --name-only "$tip" -- projects 2>/dev/null | sed -n 's#/ritz\.toml$##p')"
     EXCLUDED="$(git -C "$ROOT" show "$tip:rz.toml" 2>/dev/null \
         | sed -n '/^\[workspace\.exclude\]/,/^\[[a-z]/s/^"\([^"]*\)" *=.*/\1/p')"

@@ -430,6 +430,29 @@ out="$(bash "$SP" check "$c5712" "smoke ${c5712:0:12} [smoke tools-ratchets suit
 change projects/ritz/ritz0/tests/test_rows.py >/dev/null
 has "$(targets)" "build-all-ritz1$" "a ritz0-test-only diff leaves the pin alone: no rz package"
 git reset -q --hard "$mark"
+# The hash also takes in what ritz0's entry points import from outside ritz0/
+# (compiler_identity.ritz0_sources): a cas.py car smoked green without rz's
+# tests and turned a train red.  Judged on the planned tree's own imports,
+# transitively, and on the base's too: deleting an imported file moves the
+# hash as well.  An unimported neighbour (build_cli.py) is no part of it.
+mkdir -p projects/ritz/ritz0
+printf 'import cas\n' > projects/ritz/ritz0/ritz0.py
+printf 'from producers import x\n' > projects/ritz/cas.py
+echo 'x = 1' | tee projects/ritz/{producers,build_cli}.py >/dev/null
+git add -A; git commit -qm "ritz0 imports cas.py, which imports producers.py"
+ccas="$(change projects/ritz/cas.py)"
+has "$(targets)" " parity:rz$" "a file ritz0 imports from outside ritz0/ plans rz's tests, which pin its hash"
+out="$(bash "$SP" check "$ccas" "smoke ${ccas:0:12} [smoke suite-count ritz1-bootstrap tools-unit unit] EXIT=0")"; rc=$?
+[[ $rc -ne 0 ]] && has "$out" "misses parity:rz\b" "check refuses a cas.py quote that ran no rz tests" \
+    || bad "check refuses a cas.py quote that ran no rz tests (rc=$rc)"
+change projects/ritz/producers.py >/dev/null
+has "$(targets)" " parity:rz$" "and so does one it imports through another"
+change projects/ritz/build_cli.py >/dev/null
+eq "$(targets)" "smoke suite-count ritz1-bootstrap tools-unit unit" "a build file ritz0 does not import plans no rz package"
+has "$(targets "$ccas^!")" " parity:rz$" "a commit below HEAD is judged by its own tree"
+git rm -q projects/ritz/producers.py; git commit -qm "drop producers.py"
+has "$(targets)" " parity:rz$" "deleting an imported file plans rz's tests too"
+git reset -q --hard "$mark"
 # A manifest's contents move the deps-env corpus too (dependency order,
 # namespaces, RITZ_PATH), as do the Python references it is rendered from:
 # each plans deps-env, `deps_env_corpus.py --check` (~2 s).  pkg:rz runs

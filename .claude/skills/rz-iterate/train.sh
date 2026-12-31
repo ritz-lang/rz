@@ -148,8 +148,8 @@
 #
 # Env overrides (for tests):
 #   RZ_TRAIN_WT    train 1's worktree  (default ~/dev/ritz-lang/rz-train)
-#   RZ_TRAIN_DEPTH trains in flight    (default: host.env RZ_TRAIN_DEPTH,
-#                  else 6)
+#   RZ_TRAIN_DEPTH trains in flight    (gating, no verdict yet; default:
+#                  host.env RZ_TRAIN_DEPTH, else 6)
 #   RZ_TRAIN_HOSTS where every train (train 1 included) may gate, in order:
 #                  `gate --next` looks for a free train slot here (default:
 #                  host.env RZ_TRAIN_HOSTS, else "omegalisk huburght
@@ -216,7 +216,8 @@
 # a rebuilt train on another base has another tip.
 #
 # N trains in flight: the cap is RZ_TRAIN_DEPTH (default 6: host.env
-# RZ_TRAIN_DEPTH, else 6), counting every train with a GATED= or SPEC=.
+# RZ_TRAIN_DEPTH, else 6), counting every train whose gate has no verdict yet
+# (a red or passed one runs nothing, so a fix forward is never refused for it).
 # `gate --next` gates the train to gate (pick_target: the deepest; train 1
 # included), on the first host in RZ_TRAIN_HOSTS with a free
 # train slot (pick_train_host: rz_train_free in host-env.sh, over ssh for a
@@ -1405,12 +1406,12 @@ gate_next() {
     # pass here lands every train below too, so the ritz0 diff scope must
     # cover their cars as well.
     use_slot "${q[0]}"; base="$(field BASE "$(state)")"
-    # The target's own earlier gate is replaced below, so it is not a train
-    # still in flight: a re-gate takes its slot, not another.
+    # In flight: a gate with no verdict yet.  The target's own earlier gate is
+    # replaced below, so a re-gate takes its slot, not another.
     for i in "${!q[@]}"; do
         [[ $((i + 1)) -ne $k ]] || continue
-        use_slot "${q[$i]}"; st="$(state)"
-        [[ -z "$(field SPEC "$st")$(field GATED "$st")" ]] || flight=$((flight + 1))
+        use_slot "${q[$i]}"
+        [[ "$(verdict)" != running ]] || flight=$((flight + 1))
     done
     [[ $flight -lt $DEPTH ]] || die "$flight trains in flight already (at most $DEPTH, RZ_TRAIN_DEPTH): train.sh wait their logs"
     use_slot "${q[$((k - 1))]}"; st="$(state)"

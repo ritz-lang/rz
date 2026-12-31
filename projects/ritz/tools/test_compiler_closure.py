@@ -230,6 +230,26 @@ def test_every_file_ritz0_imports_is_in_a_closure_root():
                 or compiler_closure._build_system(rel)), rel
 
 
+def test_ritz0_outside_follows_each_revs_own_imports(repo, capsys):
+    """What ritz0 imports from outside ritz0/, transitively, at the commit
+    asked about and not the checkout; several revs give the union."""
+    r, base = repo
+    tip = change(r, (f"{RITZ}/cas.py", "import producers\n"),
+                 (f"{RITZ}/producers.py", "x = 1\n"))
+    gone = change(r, (f"{RITZ}/ritz0/ritz0.py", "x = 1\n"))
+    cas, producers = f"{RITZ}/cas.py", f"{RITZ}/producers.py"
+    assert compiler_closure.ritz0_outside(r, base) == {cas}
+    assert compiler_closure.ritz0_outside(r, tip) == {cas, producers}
+    assert compiler_closure.ritz0_outside(r, gone) == set()
+    assert compiler_closure.main(["x", "ritz0-outside", base, gone], repo=r) == 0
+    assert capsys.readouterr().out == f"{cas}\n"
+
+
+def test_ritz0_outside_of_a_tree_with_no_python_is_empty(tmp_path):
+    r = new_repo(tmp_path / "bare")
+    assert compiler_closure.ritz0_outside(r, change(r, ("a.md", "x\n"))) == set()
+
+
 # --------------------------------------------------------------------------
 # ritz0's own key: the slice of the closure ritz0's OS image
 # needs a new proof for.  A ritz1 or ritzlib change moves the closure but
