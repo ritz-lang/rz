@@ -78,8 +78,10 @@ termination is requested before `terraform destroy`: a halted guest took
    ed25519 key pair and an SSH rule for this host's address alone, waits for
    `rzsh> ` on the serial console, then retries `ssh indium@<public ip> uname
    -a` (`--ssh-timeout`, default 300 s) until it answers. The answer must name
-   the AMI's `Version` tag, else exit 6. Everything but the AMI and its
-   snapshot is destroyed, and the 15-minute ceiling holds;
+   the AMI's `Version` tag, else exit 6. Then it runs the walkthrough below
+   (exit 7 when a step fails) and puts its lines at the head of the boot log.
+   Everything but the AMI and its snapshot is destroyed, and the 15-minute
+   ceiling holds;
 5. when that passes, makes the AMI public in us-west-2: by default for a
    tagged version only (`EC2_AMI_ARGS=--visibility public|private` overrides).
    A failed launch check leaves the AMI private and prints `ec2_ami.py
@@ -93,6 +95,26 @@ drives it.
 running `harland-dev` t3.micro, a stopped builder, their volumes, an AMI and
 two snapshots. A destroy against that state would delete resources a boot
 run never created.
+
+## The walkthrough: `acceptance.sh`
+
+`acceptance.sh IP KEY` logs in to a running instance as `indium` and prints a
+PASS, FAIL or SKIP line for each step: `uname -a` names the release, the VPC
+gateway answers a ping, ssh out to github.com works, `lx` runs a static Linux
+binary, a file is written to the home, the instance is rebooted through the
+AWS API, and the file and `/var` are still there. It exits 0 when no step
+failed. Its header says how each step is judged.
+
+`lx` is skipped, which counts as a pass, where the CPU offers no VMX or SVM,
+as a t3.micro's does not. Where it does, `indium` must also hold the
+`hypervisor` grant, which first boot does not give it
+([`USERS.md`](../../harland/docs/USERS.md), "What an account's sessions may
+do"); without it the step fails and says so.
+
+`run.sh --ami` runs it on the instance it launched. Run it by hand on any
+other: it reboots that instance and leaves `~/acceptance` behind.
+`--dry-run` makes no call, and `projects/ritz/tools/test_indium_ec2_acceptance.py`
+drives it.
 
 ## The original pipeline: `deployment/`
 

@@ -9,6 +9,8 @@ authorized_keys lists, `bad` one it does not:
   uname -a                          runs, exit 0, prints
   a login behind eight silent connections still gets in
   exit 3                            comes back as 3
+  resolve NAME                      ANSWER: a login may look names up
+  cat /sys/vm/backend               svm, vmx or none
   cat /etc/authd/accounts           fails: the account store is no session's
   a shell on a pty                  runs what is typed
   a wrong key, and root             Permission denied, 255
@@ -48,7 +50,8 @@ def _silent_connections(port: int) -> Iterator[None]:
             conn.close()
 
 
-def sshd_checks(guest: Guest, port: int, account: str, good: Path, bad: Path) -> None:
+def sshd_checks(guest: Guest, port: int, account: str, good: Path, bad: Path, name: str,
+                answer: str) -> None:
     def ssh(command: list[str], key: Path = good, user: str = account, wait: float = SSH_WAIT,
             options: tuple[str, ...] = (), stdin: str = "") -> subprocess.CompletedProcess[str]:
         return guest.host(
@@ -75,6 +78,12 @@ def sshd_checks(guest: Guest, port: int, account: str, good: Path, bad: Path) ->
     guest.verdict(r.returncode == 0, "a login gets in behind silent connections", said(r))
     r = ssh(["exit", "3"])
     guest.verdict(r.returncode == 3, "`exit 3` comes back as 3", said(r))
+    r = ssh(["resolve", name])
+    guest.verdict(r.returncode == 0 and answer in r.stdout.split(),
+                  "a session looks a host name up", said(r))
+    r = ssh(["cat", "/sys/vm/backend"])
+    guest.verdict(r.returncode == 0 and r.stdout.strip() in ("svm", "vmx", "none"),
+                  "a session reads whether lx can run here", said(r))
     r = ssh(["cat", "/etc/authd/accounts"])
     guest.verdict(r.returncode not in (0, REFUSED) and "argon2" not in r.stdout,
                   "a session cannot read authd's account store", said(r))

@@ -269,22 +269,23 @@ narrowed from the whole tree is a mount, and a narrower capability above it
 does not reach into it: a read-only `/etc` does not reach `/etc/authd` or
 `/etc/skel` once authd's `session_view` has narrowed the tree to each, as it
 does first.
-authd's `session_view` (`authd/lib/view.ritz`) makes the sixteen mounts a
+authd's `session_view` (`authd/lib/view.ritz`) makes the seventeen mounts a
 session is spawned with, exact-caps: `/bin`, `/etc` and `/share` read-only,
 with `/run/etc` and `/var/etc`, the overrides of `/etc`; `/dev` (a
 terminal's pty) and the home read-write; `/sys/boot` read-only, for
 `uname`; `/sys/proc` read-only, so `ps` and `dash` list every process,
 whoever's it is; `/sys/cpu`, `/sys/mem`, `/sys/net/links`, `/sys/net/procs`
-and `/sys/pool` read-only, the counters `dash` draws; and `/lib` and `/src`
-read-only, which `rz build` reads with `/sys/cpu/count`. Of `/sys/net` a
-session gets those two files alone, not the machine's addresses, neighbours
+and `/sys/pool` read-only, the counters `dash` draws; `/sys/vm` read-only,
+which says whether `lx` can run here; and `/lib` and `/src` read-only,
+which `rz build` reads with `/sys/cpu/count`. Of `/sys/net` a session gets
+those two files alone, not the machine's addresses, neighbours
 or sockets. The machine's `/tmp` is not among them: a login's `TMPDIR` is
 `~/.cache/tmp/<job>`, under its user's key. sshd loads no key, so the home
-may be locked, and its sessions get `/tmp` read-write as well. The sixteen
+may be locked, and its sessions get `/tmp` read-write as well. The seventeen
 mounts, the owner record's and the eleven other capabilities a display
-session can hold are 28 of a spawn's 32 seeds.
+session can hold are 29 of a spawn's 32 seeds.
 
-The owner record is a seventeenth mount, `/run/authd/owners/<id>`,
+The owner record is an eighteenth mount, `/run/authd/owners/<id>`,
 read-only: one line with the account's id, name, display name and home
 (`authd/lib/session_owner.ritz`). authd or sshd writes it at the login. It
 is how a program such as `linux` learns whose session it is in, with no

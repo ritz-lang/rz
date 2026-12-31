@@ -322,14 +322,15 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   ([`K/cap/namespace.ritz`](../kernel/src/cap/namespace.ritz)). `NsNarrow`
   makes a capability for a subdirectory with fewer rights; one narrowed
   from the whole tree is a mount, which no narrower capability above it
-  reaches. A login session gets sixteen ([`../../authd/lib/view.ritz`](../../authd/lib/view.ritz)):
+  reaches. A login session gets seventeen ([`../../authd/lib/view.ritz`](../../authd/lib/view.ritz)):
   `/bin`, `/etc`, `/share`, `/sys/boot`, `/sys/proc`, `/lib`, `/src`,
-  `/sys/cpu`, `/sys/mem`, `/sys/net/links`, `/sys/net/procs`, `/run/etc` and
-  `/var/etc` read-only, `/dev`, its home and `/tmp` read-write. authd and
-  sshd add `/run/authd/owners/<id>` read-only, the record of whose session it
-  is. The directories above a mount (`/`, `/home`, `/sys`, `/sys/net`, `/run`,
-  `/run/authd/owners`, `/var`) can be listed, stat'ed and entered, and show only the names that
-  lead to a mount.
+  `/sys/cpu`, `/sys/mem`, `/sys/net/links`, `/sys/net/procs`, `/sys/pool`,
+  `/sys/vm`, `/run/etc` and `/var/etc` read-only, `/dev` and its home
+  read-write; an ssh login has `/tmp` read-write too. authd and sshd add
+  `/run/authd/owners/<id>` read-only, the record of whose session it is. The
+  directories above a mount (`/`, `/home`, `/sys`, `/sys/net`, `/run`,
+  `/run/authd/owners`, `/var`) can be listed, stat'ed and entered, and show
+  only the names that lead to a mount.
 - **Not gated today:** which binary in the namespace a spawn may start
   (spawning needs JOB SPAWN, not a per-binary right), and `FbInfo`.
   `VmCreate` needs HYPERVISOR, which init holds and spawn inherits like

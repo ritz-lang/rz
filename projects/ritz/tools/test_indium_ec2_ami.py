@@ -107,11 +107,6 @@ def make_env(tmp_path: Path) -> dict:
     return {"env": e, "marker": marker, "tmp": tmp_path, "logs": tmp_path / "logs"}
 
 
-@pytest.fixture
-def env(tmp_path):
-    return make_env(tmp_path)
-
-
 def each_in_its_own_env(tmp_path: Path, cases) -> None:
     """Run each case(env) as a table row, each with an env of its own: a row
     sees no ec2.json, release dir or log another row left."""
@@ -339,8 +334,7 @@ def test_register(tmp_path):
 
 # --- release: register, launch check, publish ---------------------------------------
 
-@pytest.mark.integration
-def test_release_checks_the_launch_then_publishes_a_tagged_version(env):
+def release_checks_the_launch_then_publishes_a_tagged_version(env):
     """`release` registers, boots the AMI once through run.sh --ami, and
     makes a tagged version public (R-D2: public, us-west-2 only); a dev
     version stays private unless asked. A failed launch check publishes
@@ -373,6 +367,7 @@ def test_release_checks_the_launch_then_publishes_a_tagged_version(env):
         ("dev-public", ("dev-public", DEV, ["--visibility", "public"], {}, 0, True)),
         ("tagged-private", ("tagged-private", TAGGED, ["--visibility", "private"], {}, 0, False)),
         ("launch-fails", ("launch-fails", TAGGED, [], {"DRY_FAIL": "apply"}, 4, False)),
+        ("walk-fails", ("walk-fails", TAGGED, [], {"DRY_FAIL": "home-lost"}, 4, False)),
     ])
 
 
@@ -393,7 +388,8 @@ def steps(out: str) -> list[str]:
 def run_sh_ami_launches_checks_ssh_and_never_destroys_the_ami(env):
     """--ami boots an existing AMI: no build, no snapshot, a throwaway key
     pair and an SSH rule for this host alone; it waits for the shell, then
-    `ssh indium@<ip> uname -a` must name the AMI's version. Success or
+    `ssh indium@<ip> uname -a` must name the AMI's version, and
+    acceptance.sh must pass on the instance. Success or
     failure, the AMI and its snapshot are never deregistered or deleted,
     and terraform is told the AMI is not its own."""
     def check(name, extra, want_rc, want_steps_tail, want):
@@ -413,8 +409,11 @@ def run_sh_ami_launches_checks_ssh_and_never_destroys_the_ami(env):
         assert re.search(r"ssh_public_key=ssh-ed25519 \S+", p.stderr)
 
     assert_rows(check, [
-        ("ok", ("ok", {}, 0, ["ssh", "save-log", "terminate", "destroy", "verify-state",
-                              "summary"], "answered ssh")),
+        ("ok", ("ok", {}, 0, ["ssh", "walkthrough", "save-log", "terminate", "destroy",
+                              "verify-state", "summary"], "result: passed the walkthrough")),
+        ("walk-fails", ("walk-fails", {"DRY_FAIL": "ping"}, 7,
+                        ["walkthrough", "save-log", "terminate", "destroy", "verify-state",
+                         "summary"], "FAIL ping: ")),
         ("wrong-version", ("wrong-version", {"DRY_UNAME_VERSION": "0.9.0"}, 6,
                            ["destroy", "verify-state", "summary"], "not version 1.0.0")),
         ("no-ssh", ("no-ssh", {"DRY_SSH": "fail"}, 6, ["destroy", "verify-state", "summary"],
@@ -422,11 +421,15 @@ def run_sh_ami_launches_checks_ssh_and_never_destroys_the_ami(env):
         ("apply-fails", ("apply-fails", {"DRY_FAIL": "apply"}, 1,
                          ["destroy", "verify-state", "summary"], "DRY terraform destroy")),
     ])
-    run_sh(env, "--ami", DRY_AMI, "--ssh-timeout", "1", extra={"DRY_AMI_VERSION": TAGGED})
+    p = run_sh(env, "--ami", DRY_AMI, "--ssh-timeout", "1", extra={"DRY_AMI_VERSION": TAGGED})
+    assert "DRY aws ec2 reboot-instances --instance-ids i-" in p.stderr
+    assert "os-release" not in p.stderr, "the walkthrough is told the AMI's version"
     log = next(env["logs"].iterdir()).read_text()
     assert log.startswith("# harland boot on EC2 Nitro (AGAST #1849)")
     assert f"# ami: {DRY_AMI} version {TAGGED}" in log
-    assert "# ssh: Harland" in log and "# result: answered ssh" in log
+    assert "# ssh: Harland" in log and "# result: passed the walkthrough" in log
+    for line in ("PASS reboot: ", "SKIP lx: no VMX/SVM", "acceptance: PASS (7 passed, 1 skipped"):
+        assert f"\n# walkthrough: {line}" in log, line
 
 
 def run_sh_ami_argument_errors(env):
@@ -439,15 +442,7 @@ def run_sh_ami_argument_errors(env):
         ["--ami"], ["--ami", "ami-xyz"], ["--ami", "snap-0123456789abcdef0"])])
 
 
-@pytest.mark.integration
-def test_run_sh_ami(tmp_path):
-    each_in_its_own_env(tmp_path, [
-        run_sh_ami_launches_checks_ssh_and_never_destroys_the_ami,
-        run_sh_ami_argument_errors,
-    ])
-
-
-def test_boot_run_terraform_keeps_an_existing_ami_out_of_its_state():
+def boot_run_terraform_keeps_an_existing_ami_out_of_its_state(_env):
     """With ami_id set terraform registers no AMI (count 0), so its destroy
     has none to remove; the SSH rule, the key pair and the public address
     exist only for an --ami run, and the rule admits one CIDR on port 22."""
@@ -469,21 +464,39 @@ def test_boot_run_terraform_keeps_an_existing_ami_out_of_its_state():
 
 
 @pytest.mark.integration
-def test_make_release_ami_runs_the_tool_with_the_ec2_command_line(tmp_path):
+def test_run_sh_ami(tmp_path):
+    each_in_its_own_env(tmp_path, [
+        run_sh_ami_launches_checks_ssh_and_never_destroys_the_ami,
+        run_sh_ami_argument_errors,
+        boot_run_terraform_keeps_an_existing_ami_out_of_its_state,
+    ])
+
+
+def make_release_ami_runs_the_tool_with_the_ec2_command_line(env):
     """`make release-ami VERSION=<ver>` names the release dir, preferring
     the downloaded `-published` one, and passes CMDLINE_ec2; no VERSION is
     an error, even under `make -n` (a tools/ test runs no package make)."""
+    dist = env["tmp"] / "dist"
+
     def make(*args):
         return subprocess.run(["make", "-s", "-n", "-C", str(INDIUM), "release-ami",
-                               f"DIST_DIR={tmp_path}", *args],
+                               f"DIST_DIR={dist}", *args],
                               capture_output=True, text=True, timeout=60)
 
     p = make("VERSION=1.0.0")
     assert p.returncode == 0, p.stderr
     assert "./tools/ec2_ami.py release" in p.stdout
-    assert f"{tmp_path}/indium-1.0.0 " in p.stdout
+    assert f"{dist}/indium-1.0.0 " in p.stdout
     assert f"--cmdline '{EC2_CMDLINE}'" in p.stdout
-    (tmp_path / "indium-1.0.0-published").mkdir()
-    assert f"{tmp_path}/indium-1.0.0-published " in make("VERSION=1.0.0").stdout
+    (dist / "indium-1.0.0-published").mkdir(parents=True)
+    assert f"{dist}/indium-1.0.0-published " in make("VERSION=1.0.0").stdout
     p = make()
     assert p.returncode != 0 and "VERSION=" in p.stderr
+
+
+@pytest.mark.integration
+def test_release(tmp_path):
+    each_in_its_own_env(tmp_path, [
+        release_checks_the_launch_then_publishes_a_tagged_version,
+        make_release_ami_runs_the_tool_with_the_ec2_command_line,
+    ])

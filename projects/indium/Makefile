@@ -770,9 +770,9 @@ release:
 # DIST_DIR/indium-$(VERSION)-published/ (downloaded from the GitHub release)
 # or else DIST_DIR/indium-$(VERSION)/ against SHA256SUMS, uploads a copy
 # whose command line is CMDLINE_ec2, registers it (UEFI, ENA, an encrypted
-# gp3 data volume), boots it once through iac/run.sh --ami, logs in over ssh,
-# and makes a tagged version public in us-west-2. The AMI id goes to stdout
-# and the release dir's ec2.json. EC2_AMI_ARGS adds options: --root
+# gp3 data volume), boots it once through iac/run.sh --ami, which walks it
+# over ssh (iac/acceptance.sh), and makes a tagged version public in
+# us-west-2. The AMI id goes to stdout and the release dir's ec2.json. EC2_AMI_ARGS adds options: --root
 # root.pub once SHA256SUMS.sig is there, --visibility, --dry-run (no AWS).
 RELEASE_AMI_DIR = $(firstword $(wildcard $(DIST_DIR)/indium-$(VERSION)-published) $(DIST_DIR)/indium-$(VERSION))
 EC2_AMI_ARGS ?=
