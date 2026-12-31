@@ -329,6 +329,9 @@ named by --leg:
   gone       the system is the clone the uninstall staged, with no hailcat
              (GONE), and the launcher lists neither app (UNLISTED).
 
+`trust` boots to the first prompt, then trusts a developer's root through the
+trusted prompt: STRANGER, TRUST and, across a reboot, BOOT, OTHER and LOCAL.
+
 `elevate` boots to the first prompt (READY to JOB) and then, with
 /bin/elevate-probe (prism's src/elevate_probe.ritz) as the program elevated:
 
@@ -4077,16 +4080,23 @@ def _update_unasked(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
-def _update_tampered(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+def _refused_unprompted(state: Watch, qmp: fbcon_screen.Qmp, package: str, why: str) -> bool:
+    """`sudo` refuses to install `package`, saying `why`, and asks nobody."""
     since = len(_serial(state.serial_path))
-    if not _update_says(state, qmp, f"{UPDATE_SUDO} update install {UPDATE_DIR}/bad.rzpkg", UPDATE_TAMPERED):
+    if not _update_says(state, qmp, f"{UPDATE_SUDO} update install {package}", why):
         return False
     if _ELEVATION_PROMPT.search(_serial_since(state, since)):
-        print("FAIL: a package whose signature does not hold raised the prompt")
+        print(f"FAIL: {package} raised the prompt")
         return False
-    print("TAMPERED a package whose signature does not hold is refused before any prompt")
     # The app that was refused must wait before it asks again
     time.sleep(ELEVATE_BACKOFF_S)
+    return True
+
+
+def _update_tampered(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    if not _refused_unprompted(state, qmp, f"{UPDATE_DIR}/bad.rzpkg", UPDATE_TAMPERED):
+        return False
+    print("TAMPERED a package whose signature does not hold is refused before any prompt")
     return True
 
 
@@ -4110,9 +4120,10 @@ def _update_cancelled(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
-def _update_installs(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+def _approved_install(state: Watch, qmp: fbcon_screen.Qmp, package: str) -> bool:
+    """Install `package`, release 2 of the service, approving it: SWAP."""
     since = len(_serial(state.serial_path))
-    state.send(qmp, type_keys(f"clear; {UPDATE_SUDO} update install {UPDATE_DIR}/echo-2.rzpkg") + " ret")
+    state.send(qmp, type_keys(f"clear; {UPDATE_SUDO} update install {package}") + " ret")
     if _raise_prompt(state, qmp, since) is None:
         return False
     if ECHO_NEW in _serial_since(state, since):
@@ -4124,19 +4135,19 @@ def _update_installs(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     print("SWAP the approved package's build of the service runs, without a reboot")
     if not _wait_line(state, qmp, UPDATE_CONFIRMED, since):
         return False
-    if state.wait_screen(qmp, "`update` to say what it installed",
-                         lambda s: s.says(UPDATE_DONE) and s.prompt_ready()) is None:
+    return state.wait_screen(qmp, "`update` to say what it installed",
+                             lambda s: s.says(UPDATE_DONE) and s.prompt_ready()) is not None
+
+
+def _update_installs(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    if not _approved_install(state, qmp, f"{UPDATE_DIR}/echo-2.rzpkg"):
         return False
     print("INSTALL the update passed its watch window and was confirmed")
     return True
 
 
 def _update_second(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
-    since = len(_serial(state.serial_path))
-    if not _update_says(state, qmp, f"{UPDATE_SUDO} update install {UPDATE_DIR}/echo-3.rzpkg", UPDATE_WAITS):
-        return False
-    if _ELEVATION_PROMPT.search(_serial_since(state, since)):
-        print("FAIL: an install that must wait raised the prompt")
+    if not _refused_unprompted(state, qmp, f"{UPDATE_DIR}/echo-3.rzpkg", UPDATE_WAITS):
         return False
     print("SECOND an install before the reboot is refused, so the first is not lost")
     return True
@@ -4155,19 +4166,18 @@ def _update_boots(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
-def update(args: argparse.Namespace) -> int:
+def _drive(args: argparse.Namespace, legs, passed: str) -> int:
+    """Boot and go through `legs`, which each print what they saw."""
     state = _start(args)
     if state is None:
         return EXIT_SETUP
     qemu = state.qemu
     try:
         qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
-        for leg in (_to_prompt, _update_unasked, _update_tampered, _update_cancelled, _update_installs,
-                    _update_second, _update_boots):
+        for leg in legs:
             if not leg(state, qmp):
                 return EXIT_FAIL
-        print("PASS: a package approved on the trusted prompt was installed, its service swapped, and the "
-              "next boot ran it; without the approval nothing was")
+        print(f"PASS: {passed}")
         return 0
     except (OSError, ConnectionError) as e:
         print(f"FAIL: QMP: {e}")
@@ -4382,6 +4392,85 @@ def rz_install(args: argparse.Namespace) -> int:
         state.qemu.kill()
         state.qemu.wait()
         print(state.timeline.report(state.shots))
+
+
+def update(args: argparse.Namespace) -> int:
+    legs = (_to_prompt, _update_unasked, _update_tampered, _update_cancelled, _update_installs,
+            _update_second, _update_boots)
+    return _drive(args, legs, "a package approved on the trusted prompt was installed, its service swapped, "
+                              "and the next boot ran it; without the approval nothing was")
+
+
+# The trust stage: two developers' packages of the same service, and the root
+# of one of them, which the machine comes to trust.
+TRUST_MINE = f"{UPDATE_DIR}/mine.rzpkg"
+TRUST_OTHER = f"{UPDATE_DIR}/other.rzpkg"
+TRUST_ROOT = f"{UPDATE_DIR}/mine.pub"
+TRUST_UNKNOWN = "untrusted-root"
+
+
+def _trust_stranger(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    if not _wait_line(state, qmp, ECHO_OLD, 0) or not _refused_unprompted(state, qmp, TRUST_MINE, TRUST_UNKNOWN):
+        return False
+    print("STRANGER a developer's package is refused, unprompted, while nobody trusts its root")
+    return True
+
+
+def _trust_root(state: Watch, qmp: fbcon_screen.Qmp, fingerprint: str) -> bool:
+    since = len(_serial(state.serial_path))
+    state.send(qmp, type_keys(f"clear; {UPDATE_SUDO} update trust {TRUST_ROOT}") + " ret")
+    if _raise_prompt(state, qmp, since) is None:
+        return False
+    state.shot(qmp)
+    (state.shots / "m1.ppm").replace(state.shots / "prompt.ppm")
+    trusted = f"[updated] passed: {fingerprint}: trusted from the next boot"
+    if trusted in _serial_since(state, since):
+        print("FAIL: the root was trusted before the user approved")
+        return False
+    state.send(qmp, prism_session.PASSWORD)
+    if not _wait_line(state, qmp, trusted, since):
+        return False
+    if state.wait_screen(qmp, "`update` to say so", lambda s: s.prompt_ready()) is None:
+        return False
+    print("TRUST the approved root, by the fingerprint `rz key show` prints, is in the next system")
+    return True
+
+
+def _trust_boots(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    since = len(_serial(state.serial_path))
+    qmp.call("system_reset")
+    for line in ("[root] system dataset trust-", ECHO_OLD, UPDATE_KEPT):
+        if not _wait_line(state, qmp, line, since):
+            return False
+    if not state.login(qmp, "GREETER"):
+        return False
+    if state.wait_screen(qmp, "the shell prompt after the reboot", lambda s: s.prompt_ready()) is None:
+        return False
+    if _session_job(state, qmp, 2) is None:
+        return False
+    print("BOOT the next boot runs the system with the root, and it is kept")
+    return True
+
+
+def _trust_other(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    if not _refused_unprompted(state, qmp, TRUST_OTHER, TRUST_UNKNOWN):
+        return False
+    print("OTHER another developer's package is refused still")
+    return True
+
+
+def _trust_installs(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    if not _approved_install(state, qmp, TRUST_MINE):
+        return False
+    print("LOCAL a package the trusted root vouches for installs, and its service runs")
+    return True
+
+
+def trust(args: argparse.Namespace) -> int:
+    legs = (_to_prompt, _trust_stranger, lambda state, qmp: _trust_root(state, qmp, args.fingerprint),
+            _trust_boots, _trust_other, _trust_installs)
+    return _drive(args, legs, "a root approved on the trusted prompt is trusted from the next boot: its "
+                              "developer's package installs, another's does not")
 
 
 def _serial_since(state: Watch, since: int) -> str:
@@ -7103,6 +7192,9 @@ def main(argv: list[str]) -> int:
     ri = sub.add_parser("rz-install", help="boot QEMU to a prompt for one boot of the rzinstall stage")
     ri.add_argument("--leg", required=True, choices=sorted(RZ_INSTALL_BOOTS))
     _live_args(ri)
+    tr = sub.add_parser("trust", help="boot QEMU to a prompt and trust a developer's root through the trusted prompt")
+    _live_args(tr)
+    tr.add_argument("--fingerprint", required=True, help="the root's, as `rz key show` prints it")
     parts = sub.add_parser("apps", help="boot QEMU to a prompt and run the session's app checks in one login")
     parts.add_argument("--parts", default=" ".join(APP_PARTS), help="which, in order (default: %(default)s)")
     parts.add_argument("--bin-dir", required=True, help="the staged /bin the image was packed from")
@@ -7135,6 +7227,8 @@ def main(argv: list[str]) -> int:
         return update(args)
     if args.cmd == "rz-install":
         return rz_install(args)
+    if args.cmd == "trust":
+        return trust(args)
     if args.cmd == "apps":
         return apps(args)
     if args.cmd == "linux":

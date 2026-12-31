@@ -10,15 +10,19 @@ import ritzlib.fs { discard_file, discard_tree, read_file }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { SplitIter, StrView }
 import ritzlib.testlib { sandbox_path }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import local_root { local_root_in }
+import pkg_chain { make_root }
 import pkg_index { FileMode }
 import pkg_install { SystemTree }
 import svc_manifest { Manifest, parse_manifest }
 import svc_abi.svc_rehearse { Action, Request }
 import update_apply { Described, apply, describe, recover }
-import update_ask { Ask }
+import update_ask { Ask, parse_ask }
 import update_swap { Machine }
 import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
 import test.support.packages {
@@ -168,6 +172,14 @@ fn both() -> TestPackage
     p.add("/bin/one", "new one", FileMode.Exec)
     p.sign()
     p
+
+# The machine `sys` is once its clone was confirmed and booted.
+[[test_helper]]
+fn confirmed(sys: @&KernelSystem) -> KernelSystem
+    assert sys.confirm().is_ok(), "the clone boots next"
+    var next: KernelSystem = sys.rebooted()
+    assert next.settle().is_ok(), "its trial is over"
+    next
 
 fn install_of(archive: @TestArchive) -> Ask
     var paths: Vec<String> = vec_new<String>()
@@ -782,6 +794,113 @@ fn test_an_uninstall_that_is_not_confirmed_leaves_no_clone() -> i32
     match apply<KernelSystem, MockMachine>(@&sys, @&svcd, @asked.plan, "/nowhere", NOW)
         Ok(_) =>
             assert false, "it was not confirmed"
+        Err(why) =>
+            assert why.as_view().contains("could not be made the next boot's")
+    assert not sys.has_staged(), "the clone is gone"
+    0
+
+# The root record of the key whose seed is `seed`.
+[[test_helper]]
+fn root_of(seed: u8) -> Vec<u8>
+    let key: Ed25519SecretKey = Ed25519SecretKey.from_seed([seed; 32])
+    make_root(@key, NOW)
+
+fn copy_of(ask: @Ask) -> Ask
+    parse_ask(ask.text().as_view()).unwrap()
+
+# What applying `ask` as it was described says.
+[[test_helper]]
+fn done(sys: @&KernelSystem, svcd: @&MockMachine, ask: Ask) -> Result<String, String>
+    let asked: Described = described(sys, svcd, ask)
+    apply<KernelSystem, MockMachine>(sys, svcd, @asked.plan, "/nowhere", NOW)
+
+# `ask` can't be described or, approved before `svcd` came to this, applied:
+# for `want`, both times.
+[[test_helper]]
+fn waits_for_the_boot(sys: @&KernelSystem, svcd: @&MockMachine, ask: @Ask)
+    let approved: Described = described(sys, svcd, copy_of(ask))
+    svcd.settled = true
+    let want: StrView = "an update waits for the next boot: restart the machine first"
+    match describe<KernelSystem, MockMachine>(sys, svcd, ask, NOW)
+        Ok(_) =>
+            assert false, "nothing to prompt for"
+        Err(why) =>
+            assert why.eq(want)
+    match apply<KernelSystem, MockMachine>(sys, svcd, @approved.plan, "/nowhere", NOW)
+        Ok(_) =>
+            assert false, "another change was confirmed first"
+        Err(why) =>
+            assert why.eq(want)
+    assert not sys.has_staged()
+
+[[test]]
+fn test_trust_shows_the_key_and_is_in_the_next_boot() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one")
+    let trust: Ask = Ask.Trust(root_of(3))
+    let shown: String = described(@&sys, @&svcd, copy_of(@trust)).facts
+    assert shown.as_view().contains("EVERY PACKAGE this key signs")
+    assert not sys.has_staged(), "nothing changes before the approval"
+    match done(@&sys, @&svcd, copy_of(@trust))
+        Ok(said) =>
+            assert said.as_view().contains(": trusted from the next boot")
+        Err(_) =>
+            assert false, "the root is trusted"
+    assert svcd.log.eq("confirm"), "no service is swapped"
+    assert sys.tree_text("/etc/keys/local").is_empty(), "not in this boot"
+    var next: KernelSystem = confirmed(@&sys)
+    assert not next.tree_text("/etc/keys/local").is_empty(), "in the next"
+    0
+
+[[test]]
+fn test_untrust_takes_a_trusted_key_away_with_the_next_boot() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one")
+    let record: Vec<u8> = root_of(3)
+    let print: String = local_root_in(span_from_vec<u8>(@record)).unwrap().fingerprint()
+    let untrust: Ask = Ask.Untrust(print)
+    match describe<KernelSystem, MockMachine>(@&sys, @&svcd, @untrust, NOW)
+        Ok(_) =>
+            assert false, "it was never trusted"
+        Err(why) =>
+            assert why.as_view().contains("is not a local root here")
+    assert done(@&sys, @&svcd, Ask.Trust(record)).is_ok()
+    var next: KernelSystem = confirmed(@&sys)
+    svcd = mock("one")
+    match done(@&next, @&svcd, untrust)
+        Ok(said) =>
+            assert said.as_view().contains(": no longer trusted from the next boot")
+        Err(_) =>
+            assert false, "the root goes"
+    assert svcd.log.eq("confirm")
+    var last: KernelSystem = confirmed(@&next)
+    assert last.tree_text("/etc/keys/local").is_empty()
+    0
+
+[[test]]
+fn test_a_key_change_waits_for_the_reboot() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one")
+    let record: Vec<u8> = root_of(3)
+    let print: String = local_root_in(span_from_vec<u8>(@record)).unwrap().fingerprint()
+    let trust: Ask = Ask.Trust(record)
+    waits_for_the_boot(@&sys, @&svcd, @trust)
+    svcd = mock("one")
+    assert done(@&sys, @&svcd, copy_of(@trust)).is_ok()
+    var next: KernelSystem = confirmed(@&sys)
+    svcd = mock("one")
+    let untrust: Ask = Ask.Untrust(print)
+    waits_for_the_boot(@&next, @&svcd, @untrust)
+    0
+
+[[test]]
+fn test_a_key_change_that_is_not_confirmed_leaves_no_clone() -> i32
+    var sys: KernelSystem = machine()
+    var svcd: MockMachine = mock("one")
+    svcd.confirm_error = Some(Errno.Busy)
+    match done(@&sys, @&svcd, Ask.Trust(root_of(3)))
+        Ok(_) =>
+            assert false, "the next boot does not have it"
         Err(why) =>
             assert why.as_view().contains("could not be made the next boot's")
     assert not sys.has_staged(), "the clone is gone"

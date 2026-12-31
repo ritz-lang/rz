@@ -1,0 +1,75 @@
+# Security regressions for the keys a machine's user trusts and no longer
+# trusts (src/local_root.ritz, src/svc_ready.ritz). Each test asserts the safe
+# behaviour.
+
+import ritzlib.gvec { Vec }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView, strview_from_bytes }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import local_root { trust_root, untrust_facts }
+import pkg_chain { make_root }
+import pkg_index { FileMode }
+import pkg_install { Downgrade, PackageDir, install_packages }
+import svc_ready { Origin, has_started }
+import svc_state { Reason, State }
+import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
+import test.support.packages { NOW, TestPackage, key_fixture, package_new }
+
+const PRINT: StrView = "0123456789abcdef0123456789abcdeffedcba9876543210fedcba9876543210"
+
+# svcd checks no signature of a service the system itself holds, so what a
+# package put there runs on when its key goes. The prompt must not say that it
+# stops.
+[[test]]
+fn test_untrust_facts_refuses_to_promise_that_programs_stop() -> i32
+    let said: String = untrust_facts(PRINT).text().unwrap()
+    assert said.as_view().contains("still runs"), "the prompt says what goes on"
+    assert not said.as_view().contains("no service starts"), "and promises no more"
+    0
+
+# A service of `svc install` whose key is no longer trusted does not start. If
+# that failed the trial of the system without the key, the boot after would
+# trust the key again.
+[[test]]
+fn test_a_refused_installed_service_never_brings_its_key_back() -> i32
+    assert has_started(State.Failed(Reason.Refused), Origin.Installed), "refused"
+    assert has_started(State.Failed(Reason.Requires(0)), Origin.Installed), "its service was"
+    0
+
+# A key the system ships would still be trusted after an untrust that said
+# otherwise.
+[[test]]
+fn test_trust_root_refuses_a_key_the_system_ships() -> i32
+    let key: Ed25519SecretKey = Ed25519SecretKey.from_seed([3; 32])
+    let shipped: Vec<u8> = make_root(@key, NOW)
+    let again: Vec<u8> = make_root(@key, NOW + 1)
+    let files: [1]SystemFile = [SystemFile {
+        path: "/etc/keys/root/release.pub", text: strview_from_bytes(span_from_vec<u8>(@shipped)),
+    }]
+    var m: KernelSystem = kernel_system(@files)
+    match trust_root<KernelSystem>(@&m, span_from_vec<u8>(@again))
+        Ok(_) =>
+            assert false, "it is trusted already"
+        Err(e) =>
+            assert e.describe().as_view().ends_with(" is trusted already")
+    assert not m.has_staged()
+    0
+
+# A package that brings a local root of its own would make every later one its
+# signer's to approve.
+[[test]]
+fn test_install_refuses_a_package_that_brings_a_local_root() -> i32
+    let root: String = key_fixture("root.pub")
+    let files: [1]SystemFile = [
+        SystemFile { path: "/etc/keys/dev/root.pub", text: root.as_view() },
+    ]
+    var m: KernelSystem = kernel_system(@files)
+    for path in ["/etc/keys/local/a.pub", "/etc/keys/local", "/etc//keys/local/a.pub"]
+        var p: TestPackage = package_new("fonts", 1)
+        p.add(path, "a root key", FileMode.Data)
+        p.sign()
+        let dirs: []PackageDir = [p.opened()]
+        assert install_packages<KernelSystem>(@&m, @dirs, Downgrade.Approved, NOW).is_err()
+        assert not m.has_staged()
+    0
