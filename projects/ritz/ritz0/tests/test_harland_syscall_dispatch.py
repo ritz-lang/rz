@@ -94,7 +94,7 @@ DISPATCHED = {
     "ShmWait", "ShmNotify", "NetPublish", "NetPublishAsync", "DrvNotifyWait",
     "Stat", "Fstat", "SmpUser", "SmpUserLocal", "Getdents64",
     "Rmdir", "Unlink", "Pipe", "SpawnIo", "SpawnTraced", "SpawnStart", "PtyOpen", "TtyGetwinsize", "TtySetwinsize",
-    "TtyAttach",
+    "TtyAttach", "TtyHold",
     "WaitNohang", "WaitAny", "GroupKill", "Kill", "Nanosleep", "ClockGettime", "ClockSettime", "Rename",
     "Ftruncate", "Link", "Utimensat", "Statfs", "Chmod", "Fchmod", "Unlinkat", "Symlinkat", "Fcntl", "WriteNow", "ReadNow", "FileStart", "FirstLink",
     "GetRandom", "Openat", "Mkdirat", "SysfsRegister",
@@ -190,7 +190,7 @@ SYSCALL_GROUPS = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15}
 def test_syscall_enum_is_native_grouped():
     """Every discriminant is a native syscall, and numbers.ritz is not a second table."""
     abi = _abi()
-    assert len(abi) == 187, len(abi)
+    assert len(abi) == 188, len(abi)
     for name, n in abi.items():
         index = n & 0xFF
         group = n >> 8

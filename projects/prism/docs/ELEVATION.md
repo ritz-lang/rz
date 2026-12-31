@@ -164,11 +164,11 @@ ElevateRequest
 The answer is `Granted { handle, expires }`, `Refused(ElevateRefusal)`, or
 `Declined(text)` when the service says it can't do the task.
 `ElevateRefusal` is a named enum: `NotAllowed`, `Cancelled`,
-`WrongPassword`, `Busy`, `TooSoon`, `ScopeUnsupported` or `Unavailable`
-(the prompt could not start, the password could not be checked, or the
-kernel refused the grant: the authority fails closed). A request that does
-not parse is refused `NotAllowed`, and the log says what was wrong with
-it. A wrong password
+`WrongPassword`, `Busy`, `TooSoon`, `ScopeUnsupported`, `NoPassword` (§4.4),
+`NoAgent` or `KeyNotAllowed` (over ssh), or `Unavailable` (the prompt could
+not start, the password could not be checked, or the kernel refused the
+grant: the authority fails closed). A request that does not parse is refused
+`NotAllowed`, and the log says what was wrong with it. A wrong password
 refuses the request: the requester asks again if it wants to. The prompt
 allows three tries before it answers.
 
@@ -297,6 +297,43 @@ does: `password_accepted` today, and `authd` once U3 (#5952) moves login
 there. Elevation never keeps its own credential store. Both ends wipe the buffer with `secure_zero` as soon as it has been
 compared. The password never crosses the requester's channel, the pty or
 prismd's client protocol.
+
+### 4.4 On the text console
+
+`mode=login` has no display, so no secure layer and no prism-prompt. There
+**authd is the authority** (`authd/lib/console_elevation.ritz`), and it reads
+the password from the console itself:
+
+1. `sudo` finds no `PRISM_ELEVATE_SEED`, so it connects to `authd.elevate`,
+   a name only the sessions authd starts on the console hold CONNECT for. A
+   session that was given an endpoint uses that one and no other: its refusal
+   is final.
+2. authd takes the account from the job the kernel says `sudo` runs in. It
+   refuses at once what it cannot grant (any kind but Service, or a
+   task, which only prism-session can have described (§3.4): `ScopeUnsupported`),
+   and an account whose password was drawn at random and forgotten
+   (`NoPassword`, as `setup=ec2` makes one).
+3. authd holds the console (`SYS_TTY_HOLD`). Until it lets go, its reads alone
+   return what is typed, raw and unechoed; every other reader waits, `sudo`,
+   the shell and anything left in the background among them. What was typed
+   before is dropped.
+4. It shows who asks, for which service, with what rights and for how long,
+   the capabilities an install that waits for approval wants, and the
+   requester's own words, then asks for the password. Three wrong
+   ones refuse the request and lock elevation for 60 s. Ctrl-C, or 60 s with
+   no answer, refuses it too.
+5. On the right password it has svcd mint the capability for that one service,
+   grants it to `sudo` and gives the console back.
+
+The policy of §7.2 holds: every request prompts, a lease is `Once` or at most
+15 minutes, and a refused prompt rests for 5 s. A second request while a
+prompt is up is `Busy`; none waits, as there is one keyboard. The audit lines
+of §7.3 go to authd's log, with `app=console`, and not to the user's home.
+
+**What it does not have** is a way to tell the prompt from a program that
+prints the same words and reads the line itself: no chord, no phrase, no frame
+only the system can draw. So a program of the session can still ask for the
+password by lying. It cannot read it from authd's prompt.
 
 ## 5. Knowing the prompt is genuine
 
@@ -490,6 +527,7 @@ follows no link on the way to it, since it can write where they cannot.
 | **Typed-ahead password**: terminal typing lands in the prompt | Held keys are dropped and the prompt is armed only after the pause (§4.2) | — |
 | **Prompt spam**: an app asks repeatedly to train the user to accept | Queue, per-app backoff, lockout after wrong passwords (§7.2); every request in the audit log | — |
 | **Password in memory** | `secure_zero` in prism-prompt and prism-session right after the compare | Swap: Harland does not page to disk today |
+| **A program of a text console session reads the password** | authd reads it holding the console: no other reader gets a byte (§4.4) | A program that prints a lookalike prompt before authd's is up |
 | **Shoulder surfing** | Masked field, as in the greeter | — |
 
 Out of scope: an attacker with the kernel, prismd or prism-session, which

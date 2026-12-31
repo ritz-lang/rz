@@ -1,0 +1,148 @@
+# Hosted tests for the console's hold (tty/hold.ritz): while one process
+# holds the console, what is typed is its alone, raw and unechoed.
+
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import syscall.errno { Errno }
+import tty.hold { tty_hold_admits, tty_hold_exit, tty_hold_release, tty_hold_reset, tty_hold_take }
+import tty.ldisc { Ldisc, TTY_ECHO, TTY_FLAGS_DEFAULT }
+
+const HOLDER: u64 = 7
+const READER: u64 = 9
+const SECRET: StrView = "pw\r"
+
+var g_ld: Ldisc
+
+fn fresh()
+    g_ld.reset()
+    tty_hold_reset()
+
+fn feed(text: StrView)
+    for b in text
+        g_ld.input(b)
+
+fn is_ok(r: Result<(), Errno>) -> bool
+    r.is_ok()
+
+fn fails_with(r: Result<(), Errno>, want: Errno) -> bool
+    match r
+        Ok(_) => false
+        Err(e) => e == want
+
+# Everything the discipline gives a reader now.
+[[test_helper]]
+fn assert_reads(want: StrView)
+    var got: [32]u8 = [0; 32]
+    let n: i64 = g_ld.read(@got[0], 32)
+    let line: StrView = StrView { ptr: @got[0], len: n }
+    assert line.eq(want), "what the reader gets"
+
+[[test_helper]]
+fn assert_no_echo()
+    var got: [32]u8 = [0; 32]
+    assert g_ld.take_echo(@got[0], 32) == 0, "nothing is echoed"
+
+[[test]]
+fn test_with_no_hold_every_process_may_read() -> i32
+    fresh()
+    assert tty_hold_admits(READER), "no hold"
+    assert tty_hold_admits(HOLDER), "no hold"
+    0
+
+[[test]]
+fn test_a_hold_admits_its_holder_alone() -> i32
+    fresh()
+    assert is_ok(tty_hold_take(@&g_ld, HOLDER)), "the console is free"
+    assert tty_hold_admits(HOLDER), "the holder"
+    assert not tty_hold_admits(READER), "another process"
+    0
+
+[[test]]
+fn test_a_held_console_is_raw_and_silent() -> i32
+    fresh()
+    let _ = tty_hold_take(@&g_ld, HOLDER)
+    feed("p\x03\x7f")
+    assert not g_ld.intr_pending(), "Ctrl-C is a byte"
+    assert_no_echo()
+    assert_reads("p\x03\x7f")
+    0
+
+[[test]]
+fn test_a_hold_drops_what_was_typed_before_it() -> i32
+    fresh()
+    feed("queued\rhalf")
+    let _ = tty_hold_take(@&g_ld, HOLDER)
+    assert not g_ld.readable(), "typed ahead of the prompt"
+    0
+
+[[test]]
+fn test_a_release_drops_what_the_holder_left_unread() -> i32
+    fresh()
+    let _ = tty_hold_take(@&g_ld, HOLDER)
+    feed(SECRET)
+    assert is_ok(tty_hold_release(@&g_ld, HOLDER)), "the holder lets go"
+    assert not g_ld.readable(), "the next reader gets none of it"
+    assert tty_hold_admits(READER), "every process may read again"
+    feed("ls\r")
+    assert_reads("ls\n")
+    0
+
+[[test]]
+fn test_flags_written_during_a_hold_apply_after_it() -> i32
+    fresh()
+    let _ = tty_hold_take(@&g_ld, HOLDER)
+    g_ld.set_flags(TTY_ECHO)
+    feed("s")
+    assert_no_echo()
+    assert g_ld.get_flags() == TTY_ECHO, "the writer reads back what it wrote"
+    let _ = tty_hold_release(@&g_ld, HOLDER)
+    assert g_ld.get_flags() == TTY_ECHO, "kept for after"
+    0
+
+[[test]]
+fn test_a_release_gives_the_flags_back() -> i32
+    fresh()
+    let _ = tty_hold_take(@&g_ld, HOLDER)
+    let _ = tty_hold_release(@&g_ld, HOLDER)
+    assert g_ld.get_flags() == TTY_FLAGS_DEFAULT, "cooked again"
+    feed("\x03")
+    assert g_ld.intr_pending(), "Ctrl-C interrupts again"
+    0
+
+[[test]]
+fn test_a_second_hold_is_busy_and_changes_nothing() -> i32
+    fresh()
+    let _ = tty_hold_take(@&g_ld, HOLDER)
+    feed("p")
+    assert fails_with(tty_hold_take(@&g_ld, READER), Errno.Busy), "held by another"
+    assert fails_with(tty_hold_take(@&g_ld, HOLDER), Errno.Busy), "held already"
+    assert_reads("p")
+    0
+
+[[test]]
+fn test_only_the_holder_releases() -> i32
+    fresh()
+    let _ = tty_hold_take(@&g_ld, HOLDER)
+    assert fails_with(tty_hold_release(@&g_ld, READER), Errno.Perm), "not its hold"
+    assert not tty_hold_admits(READER), "still held"
+    0
+
+[[test]]
+fn test_a_release_with_no_hold_is_refused() -> i32
+    fresh()
+    feed("kept\r")
+    assert fails_with(tty_hold_release(@&g_ld, READER), Errno.Perm), "nothing to release"
+    assert_reads("kept\n")
+    0
+
+[[test]]
+fn test_the_holders_death_ends_the_hold() -> i32
+    fresh()
+    let _ = tty_hold_take(@&g_ld, HOLDER)
+    feed(SECRET)
+    tty_hold_exit(@&g_ld, READER)
+    assert not tty_hold_admits(READER), "another process's death leaves it"
+    tty_hold_exit(@&g_ld, HOLDER)
+    assert tty_hold_admits(READER), "released"
+    assert not g_ld.readable(), "and what was typed is gone"
+    0

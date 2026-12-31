@@ -8,16 +8,19 @@
 # `accounts` is a version line, the next id to hand out, and one line
 # per account, its fields separated by tabs:
 #
-#     authd-accounts 3
+#     authd-accounts 4
 #     next-id 1002
 #     <name> <id> <home> <bundle> <password hash> <public key> <keys sealed
 #         by the password> <keys sealed by the recovery code> <display name>
-#         <personal phrase>
+#         <personal phrase> <password: `known` or `unknown`>
 #
 # in lib/password.ritz's and lib/keys.ritz's stored forms. No field holds a
 # tab, so the display name and the phrase may hold spaces; the phrase is
-# empty until its user chooses one. A version 2 store, whose lines end at
-# the display name, is read with every phrase empty and saved as version 3.
+# empty until its user chooses one. The password is `unknown` when it was
+# drawn at random for an account only an ssh key opens. A version 2 store,
+# whose lines end at the display name, is read with every phrase empty, a
+# version 3 store, whose lines end at the phrase, with every password known;
+# both are saved as version 4.
 # Ids are never reused: the next id is stored, not derived from the
 # accounts that are left. A save writes `accounts.new`, makes it readable
 # by its owner only and renames it over `accounts`, so a crash leaves the
@@ -47,8 +50,11 @@ pub const DEFAULTS_DIR: StrView = "/etc/authd"
 
 const STORE_FILE: StrView = "accounts"
 const STORE_TEMP: StrView = "accounts.new"
-const VERSION_LINE: StrView = "authd-accounts 3"
+const VERSION_LINE: StrView = "authd-accounts 4"
+const VERSION_3_LINE: StrView = "authd-accounts 3"
 const VERSION_2_LINE: StrView = "authd-accounts 2"
+const PASSWORD_KNOWN: StrView = "known"
+const PASSWORD_UNKNOWN: StrView = "unknown"
 const NEXT_ID_KEY: StrView = "next-id "
 const OWNER_READ_WRITE: i32 = 384        # 0600
 
@@ -66,6 +72,7 @@ pub enum Corruption
     BadSealedKeys
     BadDisplayName
     BadPhrase
+    BadPasswordField            # neither `known` nor `unknown`
 
 impl Corruption
     pub fn message(self: Corruption) -> StrView
@@ -82,6 +89,7 @@ impl Corruption
             BadSealedKeys => "bad sealed keys"
             BadDisplayName => "a bad display name"
             BadPhrase => "a bad personal phrase"
+            BadPasswordField => "a password field that is not known or unknown"
 
 # Why the store could not be read or written.
 pub enum StoreError
@@ -234,7 +242,8 @@ impl AccountStore
             format_into(@&out, "{bundle.as_view()}\t{hash.as_view()}\t{public.as_view()}\t")
             format_into(@&out, "{by_password.as_view()}\t{by_recovery.as_view()}\t")
             let phrase: StrView = a.phrase().unwrap_or("")
-            format_into(@&out, "{a.display.as_view()}\t{phrase}\n")
+            let password: StrView = if a.has_password then PASSWORD_KNOWN else PASSWORD_UNKNOWN
+            format_into(@&out, "{a.display.as_view()}\t{phrase}\t{password}\n")
         out
 
     # Write the store to its directory, made if missing, replacing the
@@ -301,7 +310,7 @@ pub fn parse_store(dir: StrView, text: StrView) -> Result<AccountStore, StoreErr
     var rest: StrView = text
     var line_no: i64 = 0
     var have_next_id: bool = false
-    var version: StoreVersion = StoreVersion.Three
+    var version: StoreVersion = StoreVersion.Four
     while not rest.is_empty()
         line_no += 1
         let line: StrView = match rest.split_once('\n')
@@ -332,11 +341,14 @@ pub fn parse_store(dir: StrView, text: StrView) -> Result<AccountStore, StoreErr
 enum StoreVersion
     Two                         # ends at the display name: no phrase
     Three                       # the display name, then the phrase
+    Four                        # and then whether the password is known
 
 # The version a store's first line names; None for one this store cannot
 # read.
 fn store_version(line: StrView) -> Option<StoreVersion>
     if line.eq(VERSION_LINE)
+        return Some(StoreVersion.Four)
+    if line.eq(VERSION_3_LINE)
         return Some(StoreVersion.Three)
     if line.eq(VERSION_2_LINE)
         return Some(StoreVersion.Two)
@@ -385,11 +397,16 @@ fn parse_account(line: StrView, line_no: i64, version: StoreVersion,
     let by_recovery_text: StrView = fields.next()?
     var display: StrView = fields.rest
     var phrase: StrView = ""
+    var password: StrView = PASSWORD_KNOWN
     match version
         Two => pass
         Three =>
             display = fields.next()?
             phrase = fields.rest
+        Four =>
+            display = fields.next()?
+            phrase = fields.next()?
+            password = fields.rest
     match check_name(name)
         Ok(_) => pass
         Err(_) => return corrupt(line_no, Corruption.BadName)
@@ -422,6 +439,9 @@ fn parse_account(line: StrView, line_no: i64, version: StoreVersion,
     let chosen: Option<String> = match stored_phrase(phrase)
         Ok(p) => p
         Err(_) => return corrupt(line_no, Corruption.BadPhrase)
+    let known: bool = password.eq(PASSWORD_KNOWN)
+    if not known and not password.eq(PASSWORD_UNKNOWN)
+        return corrupt(line_no, Corruption.BadPasswordField)
     Ok(Account {
         id: id,
         name: string_from(name),
@@ -431,6 +451,7 @@ fn parse_account(line: StrView, line_no: i64, version: StoreVersion,
         hash: hash,
         keys: KeyRecord { public: public, by_password: by_password, by_recovery: by_recovery },
         phrase: chosen,
+        has_password: known,
     })
 
 # The phrase a store field holds: None for an empty field.

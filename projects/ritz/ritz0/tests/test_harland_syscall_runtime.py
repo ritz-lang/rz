@@ -67,6 +67,8 @@ AREAS = {
         "sys_tty_getattr_handler", "sys_tty_setattr_handler", "sys_tty_setfg_handler",
         # TtyAttach (110): the session claims the console's input.
         "sys_tty_attach_handler",
+        # TtyHold (0x608): one process reads the console alone.
+        "sys_tty_hold_handler",
         # TtyGetwinsize (97), TtySetwinsize (98): a pty's window.
         "sys_tty_getwinsize_handler", "sys_tty_setwinsize_handler",
         "sys_sync_handler",
@@ -438,8 +440,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # (0xD07-0xD0A, a directory sealed, cloned and removed whole); 184 with
     # FirstLink (0x125, the first symbolic link on a path); 186 with
     # ServiceHold and ServiceRelease (0x308-0x309), which park connects to a
-    # name and let them go.
-    assert len(regs) == 186, regs
+    # name and let them go; 187 with TtyHold (0x608, the console read by
+    # one process).
+    assert len(regs) == 187, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:
