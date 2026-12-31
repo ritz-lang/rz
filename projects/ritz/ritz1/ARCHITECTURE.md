@@ -249,6 +249,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | `struct_cast` | `as` between two different struct types is refused (§7.5, LARB R72, #4000). |
 | `struct_operand` | A struct is no operand of an arithmetic, bitwise, shift, ordering, `==` / `!=` or unary `-` / `~` operator (#6548). |
 | `wrapping` | `+%` / `-%` / `*%` are integer operators: a float or pointer operand is refused (LARB R63, §7.1, #3486). |
+| `pointer_sum` | Makes each `i + p` the node `p + i`, before any check reads its statement, so typing, stride and load all read the pointer off the left operand. `Expr.right_first` keeps the source's evaluation order; what follows moves, borrows or emission reads the operands through `Expr.first_operand` / `second_operand`. |
 | `ptr_arith` | Pointer arithmetic is `*T ± int`, `int + *T` and `*T - *T`: any other arithmetic operand that is a pointer or reference is refused (§7.1, #4657). |
 | `intrinsic_check` | The x86 / SIMD intrinsics' table: each one's arity and operand types, refused in ritz0's words (#4657). |
 | `view_type` | `view_life`'s types: whether a type is a reference, a view or may hold one, what a view-typed value views, and whether a place can hold that or surely owns it (§13.5). |

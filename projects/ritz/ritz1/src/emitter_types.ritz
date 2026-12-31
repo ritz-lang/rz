@@ -1586,7 +1586,6 @@ pub fn elem_index_as_deref(s: @&EmitterState, e: *Expr, sum: *Expr, deref: *Expr
     sum.slot_type = TypeKind.Void      # no wider slot yet
     sum.span = e.span
     sum.op = OpKind.Add
-    sum.shares_left = false
     sum.left = e.left
     sum.right = e.right
     sum.next = null
@@ -1808,7 +1807,10 @@ pub fn ptr_root_pointee(s: @&EmitterState, x: *Expr) -> NamedKind
                 return no_named_kind()
             name = x.ident
         _ =>
-            return no_named_kind()
+            let scalar: TypeKind = noted_scalar_pointee(x)
+            if scalar != TypeKind.Void
+                return NamedKind { kind: scalar, name: no_name() }
+            name = noted_struct_pointee(x)
     # a user enum pointee is named as a struct's is.
     if not s.is_elem_aggregate_name(name)
         return no_named_kind()
@@ -1935,13 +1937,8 @@ pub fn deref_ptr_ptr_struct_name(s: @&EmitterState, d: *Expr) -> StrView
 # is how `tier2_stdlib/14_uniq` shipped passing every line through instead of
 # deduplicating for as long as ritz1 has existed.
 #
-# The recursion is deliberately down the LEFT spine only: `p + i` is a
-# pointer, `i + p` is not treated as one here (that asymmetry is pre-existing
-# and shared with the two original arms).  Pointer DIFFERENCE (`p - q`, which
-# yields an integer, not a pointer) is likewise still mis-scaled — but it was
-# already mis-scaled at depth 0 before this change, so propagating the same
-# classification through a chain keeps behaviour consistent rather than
-# introducing a second, differently-wrong rule.  Tracked separately.
+# The recursion is down the left spine only: Sema has made each `i + p` a
+# `p + i` (pointer_sum.ritz).
 pub fn ptr_arith_elem_size(s: @&EmitterState, e: *Expr) -> i64
     match e.kind
         ExprKind.Ident =>
@@ -2033,7 +2030,7 @@ pub fn ptr_arith_elem_size(s: @&EmitterState, e: *Expr) -> i64
             # and `b.m() + k`, a method returning `*T` / `**T`.
             let fd: *FnDef = match call_fn_def(s, e)
                 Some(f) => f
-                None => return 0
+                None => return noted_stride(s, e)
             if fd.return_type == TypeKind.PtrPtr
                 return 8
             if fd.return_type != TypeKind.Ptr
@@ -2053,6 +2050,9 @@ pub fn ptr_arith_elem_size(s: @&EmitterState, e: *Expr) -> i64
     if e.kind == ExprKind.Cast and e.type_kind == TypeKind.Ptr
         # `(x as *T) + k`.  apply_cast_tail records the pointee
         # kind on int_val and a struct pointee's name on ident.
+        let row: i64 = base_ptr_array_row_size(s, e)
+        if row > 0
+            return row
         return s.ptr_pointee_size(ptr_slot_flat(e.cast_ptr_kind), e.ident)
     if e.kind == ExprKind.Cast and e.type_kind == TypeKind.PtrPtr
         # `(x as **T) + k` steps a pointer, 8 bytes, as a
@@ -2063,7 +2063,16 @@ pub fn ptr_arith_elem_size(s: @&EmitterState, e: *Expr) -> i64
     # element the deref would load i64. Sema names the pointee (sx_inline_prim_pointee).
     if e.kind == ExprKind.CstringLit
         return 1
-    return 0
+    noted_stride(s, e)
+
+# The stride of a pointer only Sema types (note_unnamed_pointer); 0 for any other.
+fn noted_stride(s: @&EmitterState, x: *Expr) -> i64
+    match x.sema_levels
+        0 => 0
+        1 =>
+            let size: i64 = s.ptr_pointee_size(ptr_slot_flat(x.sema_inner), x.sema_ptr_name)
+            if size > 0 then size else s.ptr_elem_size_unknown(x.span, "a pointer value")
+        _ => 8
 
 # Byte size of the element an index expression `base[i]` names, for
 # `@base[i]` pointer arithmetic.  `base` is a local or global
@@ -2547,6 +2556,9 @@ pub fn user_method_ret_type(s: @&EmitterState, e: *Expr) -> TypeKind
 fn inline_ptr_pointee(s: @&EmitterState, p: *Expr) -> TypeKind
     if p == null
         return TypeKind.Void
+    let noted: TypeKind = noted_scalar_pointee(p)
+    if noted != TypeKind.Void
+        return noted
     match p.kind
         ExprKind.Call =>
             let fd: *FnDef = match find_call_fn(s, p)
@@ -3539,7 +3551,6 @@ pub fn index_through_fill(s: @&EmitterState, e: *Expr, loc: *LocalVar, t: *Throu
     t.sum.slot_type = TypeKind.Void      # no wider slot yet
     t.sum.span = e.span
     t.sum.op = OpKind.Add
-    t.sum.shares_left = false
     t.sum.left = buffer
     t.sum.right = e.right
     t.deref.kind = ExprKind.Unary
@@ -3794,9 +3805,10 @@ pub fn deref_pointee_struct_name(s: @&EmitterState, op: *Expr) -> StrView
                             # `*(if c then p else q)` loads what every arm points
                             # at.  Each arm's value is named as a deref operand of its own; an
                             # arm this can't name, or two arms naming different types, leave the
-                            # deref unnamed.  (`(if ..) + k` steps its i64 value one byte:
-                            # ptr_arith_elem_size has no arm for an if, so it isn't named here.)
+                            # deref unnamed.
                             return if_arms_pointee_name(s, base)
+                        else
+                            cand = noted_struct_pointee(base)
     if cand.ptr == null or cand.len <= 0
         return no_name()
     # `Option$T` / `Result$T,E` are tagged-enum aggregates, not StructDefs.
