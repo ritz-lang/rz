@@ -212,7 +212,8 @@ def test_gate_coverage_is_documented_where_main_yml_points():
     # full-run-report files the scheduled run's red verdict, which no gate has.
     # indium-acceptance builds the release image, a second build of the OS;
     # the boots it chains run on every train, each on build-all's image.
-    not_gated = {"ritz0-os", "release-seed", "indium-release", "full-run-report", "read-set-audit", "gitea-push", "builder-fleet", "builder-watch",
+    # indium-builder-release does the same for the builder image's tags.
+    not_gated = {"ritz0-os", "release-seed", "indium-release", "indium-builder-release", "full-run-report", "read-set-audit", "gitea-push", "builder-fleet", "builder-watch",
                  "builder-packages", "builder-image", "builder-matrix",
                  "deckard-monorepo", "deckard-monorepo-guest", "indium-acceptance"}
     for job, row in rows.items():
@@ -326,8 +327,8 @@ def test_only_the_toolchain_job_builds_a_compiler():
         assert steps[3].get("name") == "Unpack build-all's build", job
     for job in consumers:
         spec = jobs[job]
-        # indium-release waits for the whole release tier as well.
-        if job == "indium-release":
+        # The release jobs wait for the whole release tier as well.
+        if job in ("indium-release", "indium-builder-release"):
             assert "toolchain" in spec["needs"], job
         else:
             assert spec.get("needs") == ["toolchain"], job
@@ -349,8 +350,9 @@ def test_the_acceptance_job_walks_the_release_and_hands_on_its_sums():
 
     job = yaml.safe_load((WORKFLOWS / "main.yml").read_text())["jobs"]["indium-acceptance"]
     assert job["needs"] == ["toolchain"]
-    # A push to main, every tag, the daily run and a dispatch; not the spec tier.
-    assert job["if"] == ci_local.SPEC_MARKER
+    # A push to main, every tag but a builder image's, the daily run and a
+    # dispatch; not the spec tier.
+    assert job["if"] == f"{ci_local.SPEC_MARKER} && !contains(github.ref, '-builder.')"
     steps = job["steps"]
     # The version is the tag's, or counted from the last one.
     assert steps[0]["with"]["fetch-depth"] == 0
@@ -488,7 +490,8 @@ def test_indium_release_publishes_only_from_a_tag_the_release_tier_passed():
     # the tag's branch must say it.
     tag, dry_run = " ".join(job["if"].split()).split(" || ")
     assert tag == ("(success() && github.event_name == 'push' && "
-                   "startsWith(github.ref, 'refs/tags/indium-v'))")
+                   "startsWith(github.ref, 'refs/tags/indium-v') && "
+                   "!contains(github.ref, '-builder.'))")
     assert dry_run == ("(!cancelled() && github.event_name == 'workflow_dispatch' && "
                        "github.event.inputs.indium_dry_run == 'true' && "
                        "needs.indium-acceptance.result == 'success')")
@@ -516,6 +519,46 @@ def test_indium_release_publishes_only_from_a_tag_the_release_tier_passed():
             ' "$RUNNER_TEMP"/indium-dist/indium-* "$RUNNER_TEMP"/indium-accepted/indium-*/SHA256SUMS')
     assert publish["if"] == "github.event_name == 'push'"
     # The token reaches the publishing step alone.
+    assert [n for n, s in steps.items() if "github.token" in str(s)] == [order[4]]
+
+
+@pytest.mark.unit
+def test_a_builder_tag_publishes_the_builder_image_it_booted_and_nothing_else():
+    """AGAST #7356: `indium-v<ver>-builder.<n>` is an `indium-v*` tag, so the
+    full release's jobs exclude it by name (the tests above) and this one takes
+    it: the release tier green, the image booted by the script a fleet host
+    runs, and the draft held to the SHA256SUMS of the bytes that booted."""
+    import ci_local
+
+    job = yaml.safe_load((WORKFLOWS / "main.yml").read_text())["jobs"]["indium-builder-release"]
+    assert set(job["needs"]) == {*ci_local.GATE_JOBS, ci_local.BOOT_SHARD_JOB}
+    tag, dry_run = " ".join(job["if"].split()).split(" || ")
+    assert tag == ("(success() && github.event_name == 'push' && "
+                   "startsWith(github.ref, 'refs/tags/indium-v') && "
+                   "contains(github.ref, '-builder.'))")
+    assert dry_run == ("(!cancelled() && github.event_name == 'workflow_dispatch' && "
+                       "github.event.inputs.indium_dry_run == 'true' && "
+                       "needs.toolchain.result == 'success')")
+    assert job["permissions"] == {"contents": "write"}
+    assert job["concurrency"]["cancel-in-progress"] is False
+    assert job["steps"][0]["with"] == {"fetch-depth": 0, "persist-credentials": False}
+    steps = {s.get("name"): s for s in job["steps"]}
+    order = [s.get("name") for s in job["steps"]][-5:]
+    assert order == ["Build the builder image's release", "Fetch it and boot it as a fleet host does",
+                     "Upload the boot's log, manifest and SHA256SUMS",
+                     "Check the release against the booted build", "Make the draft release"]
+    build, boot, _, check, publish = (steps[n] for n in order)
+    assert build["run"].startswith("make -C projects/indium builder-release ")
+    assert build["env"]["RELEASE_DEV"] == "${{ startsWith(github.ref, 'refs/tags/indium-v') && '0' || '1' }}"
+    # The sums are kept only once the boot passed.
+    lines = boot["run"].splitlines()
+    assert "projects/indium/tools/test_gold_boot.sh" in lines[-2]
+    assert lines[-1] == 'cp "$RUNNER_TEMP"/indium-dist/builder/indium-*/SHA256SUMS "$RUNNER_TEMP/booted-sums"'
+    script = "bash .github/scripts/publish_indium_release.sh "
+    tail = ' "$RUNNER_TEMP"/indium-dist/builder/indium-* "$RUNNER_TEMP/booted-sums"'
+    assert check["run"] == script + "check" + tail and "if" not in check
+    assert publish["run"] == script + 'publish "$GITHUB_REF_NAME"' + tail
+    assert publish["if"] == "github.event_name == 'push'"
     assert [n for n, s in steps.items() if "github.token" in str(s)] == [order[4]]
 
 

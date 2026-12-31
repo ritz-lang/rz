@@ -873,6 +873,7 @@ working on a checkout needs:
 | Program | Package | Why it is in the builder image |
 |---|---|---|
 | `/bin/init` | indium | PID 1 |
+| `/bin/indium-setup` | indium | first-boot setup, which init runs on a machine with no account (`setup=account`) |
 | `/bin/svcd`, `/bin/svc`, `/bin/svclog` | harland/svc | the supervisor init starts, its control tool and its log writer |
 | `/bin/netd` | harland/system | the network, an `/etc/services` service |
 | `/bin/wifid` | harland/wifi | an `/etc/services` service; exits 0 without a radio |
@@ -904,6 +905,12 @@ a reason without a program, fails.
 `make builder`'s machine with a blank storage disk, logs in at the console
 as `harland`, runs `rz new demo`, `rz build demo`, the program and `rz test
 demo`, each exiting 0, and logs out (`tools/builder_session.py`).
+
+**The gold image.** `make builder-release` packs the same tree without the
+account store, as one disk with a release's manifest and checksums. It is
+published in numbered versions, and `dist/indium-builder` boots one on a host
+with no checkout ([`BUILDER_IMAGE.md`](BUILDER_IMAGE.md);
+[`RELEASE.md`](RELEASE.md), "The gold builder image").
 
 The full images (`make shell-image`, `make prism-image`) are unchanged and
 keep building every Harland bin.

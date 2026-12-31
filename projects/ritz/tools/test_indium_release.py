@@ -22,6 +22,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -45,6 +46,7 @@ import indium_build as ib  # noqa: E402
 import indium_version as iv  # noqa: E402
 import mkec2disk  # noqa: E402
 
+BUILDER = INDIUM / "dist" / "indium-builder"
 CMDLINE = "quiet first-boot -- mode=prism-v2"
 BOOT_FILES = {"efi/boot/bootx64.efi", "harland/kernel.elf", "harland/initramfs.tar",
               "harland/cmdline"}
@@ -79,7 +81,8 @@ def _tar(path: Path, entries: dict[str, bytes]) -> Path:
     return path
 
 
-def _inputs(tmp: Path, root: Path, extra: dict[str, bytes] | None = None) -> ib.ReleaseInputs:
+def _inputs(tmp: Path, root: Path, extra: dict[str, bytes] | None = None,
+            image: str = "release") -> ib.ReleaseInputs:
     """Stand-in boot files, and an initramfs carrying the version's
     os-release, for the tree at `root`."""
     v = iv.compute(root, {})
@@ -98,7 +101,8 @@ def _inputs(tmp: Path, root: Path, extra: dict[str, bytes] | None = None) -> ib.
     return ib.ReleaseInputs(stand / "BOOTX64.EFI", stand / "kernel.elf",
                             stand / "initramfs.tar", CMDLINE, stand / "plan.json",
                             "ritz1", stand / "ritz1", "abc123", stand / "no-seeds",
-                            stand / "indium-run", stand / "INSTALL.md")
+                            stand / "indium-run", stand / "INSTALL.md", image,
+                            BUILDER if image == "builder" else None)
 
 
 DEV = {ib.RELEASE_DEV_ENV: "1"}
@@ -109,10 +113,10 @@ def test_release_check_refuses_what_is_not_a_release(repo):
     """Dirty always, an override always, untagged unless RELEASE_DEV=1."""
     sha = git(repo, "rev-parse", "HEAD")[:12]
 
-    def check(setup, env, want):
+    def check(setup, env, want, image="release"):
         setup()
         try:
-            got = ib.release_version(repo, env).version
+            got = ib.release_version(repo, env, image).version
         except ib.ReleaseError as e:
             got = f"refused: {e}"
         assert re.search(want, got), f"{got!r} !~ {want!r}"
@@ -120,8 +124,13 @@ def test_release_check_refuses_what_is_not_a_release(repo):
     def nothing():
         pass
 
-    def tag():
-        git(repo, "tag", "-f", "indium-v1.2.0")
+    def tag(name="indium-v1.2.0"):
+        for old in git(repo, "tag", "--list").split():
+            git(repo, "tag", "-d", old)
+        git(repo, "tag", name)
+
+    def gold():
+        tag("indium-v1.2.0-builder.3")
 
     def dirty():
         (repo / "f").write_text("edited\n")
@@ -130,6 +139,10 @@ def test_release_check_refuses_what_is_not_a_release(repo):
         ("untagged", (nothing, {}, r"refused: HEAD has no indium-v\* tag \(indium-vX\.Y\.Z")),
         ("untagged-dev", (nothing, DEV, rf"^1\.0\.0-dev\+{sha}$")),
         ("override", (nothing, {**DEV, "INDIUM_VERSION": "9.9.9"}, r"refused: INDIUM_VERSION")),
+        ("builder-untagged-dev", (nothing, DEV, rf"^1\.0\.0-dev\+{sha}$", "builder")),
+        ("builder-tagged", (gold, {}, r"^1\.2\.0-builder\.3$", "builder")),
+        ("release-on-a-builder-tag", (gold, DEV, r"refused: 1\.2\.0-builder\.3 names a builder")),
+        ("builder-on-a-release-tag", (tag, DEV, r"refused: 1\.2\.0 names a release", "builder")),
         ("tagged", (tag, {}, r"^1\.2\.0$")),
         ("dirty-tagged", (dirty, {}, r"refused: the tree is dirty")),
         ("dirty-dev", (nothing, DEV, r"refused: the tree is dirty")),
@@ -215,6 +228,8 @@ def test_release_pack_refuses_a_bad_initramfs(repo, tmp_path):
         ("dev-root", ({"./etc/keys/dev/root.pub": b"r"}, r"development signing chain")),
         ("dev-signer", ({"./etc/keys/dev-signer/release.key": b"k"},
                         r"development signing chain")),
+        ("account", ({"./etc/authd/accounts": b"a"}, r"account store")),
+        ("skel", ({"./etc/skel/harland/.steven/account.env": b"t"}, r"home's starter files")),
         ("os-release", ({"./etc/os-release": other}, r"os-release is not version")),
     ])
 
@@ -234,7 +249,8 @@ def test_release_manifest_schema(repo, tmp_path):
     assert out.name == "indium-1.0.0"
     assert set(m) == {"schema", "version", "version_id", "build_id", "commit", "arch",
                       "compiler", "toolchain_key", "ritz1_release", "cmdline", "files",
-                      "layers", "plan"}
+                      "image", "layers", "plan"}
+    assert m["image"] == "release"
     assert (m["schema"], m["version"], m["version_id"]) == (1, "1.0.0", "1.0.0")
     assert (m["commit"], m["build_id"], m["arch"]) == (commit, commit[:12], "x86_64")
     assert m["compiler"] == {"name": "ritz1", "sha256": ib.sha256_file(inputs.compiler_bin)}
@@ -275,7 +291,8 @@ esac
 class Release:
     """A tagged commit, its packed dist and the accepted build's SHA256SUMS."""
 
-    def __init__(self, tmp: Path, repo: Path, tags=("indium-v1.0.0", "ritz1-v1"), env=None):
+    def __init__(self, tmp: Path, repo: Path, tags=("indium-v1.0.0", "ritz1-v1"), env=None,
+                 image: str = "release"):
         self.tmp, self.repo = tmp, repo
         notes = repo / "projects/indium/release-notes/v1.0.0.md"
         notes.parent.mkdir(parents=True, exist_ok=True)
@@ -285,7 +302,7 @@ class Release:
         for tag in tags:
             git(repo, "tag", "-a", tag, "-m", tag)
         self.commit = git(repo, "rev-parse", "HEAD")
-        self.dist = ib.pack_release(repo, tmp / "dist", _inputs(tmp, repo), env or {})
+        self.dist = ib.pack_release(repo, tmp / "dist", _inputs(tmp, repo, image=image), env or {})
         self.accepted = tmp / "accepted"
         self.accepted.write_bytes((self.dist / "SHA256SUMS").read_bytes())
         self.register("ritz1-v1", "abc123", self.commit)
@@ -327,21 +344,145 @@ class Release:
 
 @pytest.mark.integration
 def test_publish_makes_one_draft_and_a_rerun_replaces_its_assets(repo, tmp_path):
-    release = Release(tmp_path, repo)
-    code, out, calls = release.run("publish", "indium-v1.0.0")
-    assert code == 0, out
-    assert "paired with ritz1-v1, toolchain key abc123" in out and "::warning::" not in out
-    assets = [str(release.dist / n) for n in (
-        "indium-1.0.0-x86_64.img.zst", "indium-run", "INSTALL.md", "manifest.json",
-        "SHA256SUMS")]
-    notes = f"--title Indium 1.0.0 --notes-file {repo}/projects/indium/release-notes/v1.0.0.md"
-    assert [c.split()[1] for c in calls] == ["list", "create"]
-    assert calls[1] == (f"release create indium-v1.0.0 {' '.join(assets)} --draft "
-                        f"--verify-tag {notes}")
-    code, out, calls = release.run("publish", "indium-v1.0.0")
-    assert code == 0, out
-    assert calls[1:] == [f"release upload indium-v1.0.0 {' '.join(assets)} --clobber",
-                         f"release edit indium-v1.0.0 --draft {notes}"]
+    """The full image's release names its compiler and takes its committed
+    notes. A builder image's is a pre-release, so never `latest`, with the
+    fetch script among its assets, its own page as the body and no compiler to
+    pair with."""
+    notes = "projects/indium/release-notes/v1.0.0.md"
+    paired = "paired with ritz1-v1, toolchain key abc123"
+
+    def check(image, tags, names, about, said):
+        tmp = tmp_path / image
+        tmp.mkdir()
+        release = Release(tmp, shutil.copytree(repo, tmp / "repo"), tags=tags, image=image)
+        tag = tags[0]
+        assets = " ".join(str(release.dist / n) for n in names)
+        about = about.format(repo=release.repo, dist=release.dist)
+        code, out, calls = release.run("publish", tag)
+        assert code == 0 and said in out and "::warning::" not in out, out
+        assert [c.split()[1] for c in calls] == ["list", "create"]
+        assert calls[1] == f"release create {tag} {assets} --draft --verify-tag {about}"
+        code, out, calls = release.run("publish", tag)
+        assert code == 0, out
+        assert calls[1:] == [f"release upload {tag} {assets} --clobber",
+                             f"release edit {tag} --draft {about}"]
+
+    assert_rows(check, [
+        ("full", ("release", ("indium-v1.0.0", "ritz1-v1"),
+                  ("indium-1.0.0-x86_64.img.zst", "indium-run", "INSTALL.md", "manifest.json",
+                   "SHA256SUMS"),
+                  f"--title Indium 1.0.0 --notes-file {{repo}}/{notes}", paired)),
+        ("builder", ("builder", ("indium-v1.0.0-builder.1",),
+                     ("indium-1.0.0-builder.1-x86_64.img.zst", "indium-run", "INSTALL.md",
+                      "indium-builder", "manifest.json", "SHA256SUMS"),
+                     "--prerelease --title Indium builder image 1.0.0-builder.1 "
+                     "--notes-file {dist}/INSTALL.md", "")),
+    ])
+
+
+# --- dist/indium-builder, against a release served from a directory ----------
+
+def _served(tmp: Path, repo: Path):
+    """A builder release where `indium-builder` fetches from, with an
+    indium-run that prints its arguments; and a run of the script alone in an
+    empty home."""
+    git(repo, "tag", "indium-v1.0.0-builder.1")
+    inputs = _inputs(tmp, repo, image="builder")
+    inputs.launcher.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    dist = ib.pack_release(repo, tmp / "dist", inputs, {})
+    served = tmp / "served"
+    served.mkdir()
+    (served / "indium-v1.0.0-builder.1").symlink_to(dist)
+    home, alone = tmp / "home", tmp / "alone"
+    home.mkdir()
+    alone.mkdir()
+    script = alone / "indium-builder"
+    script.write_bytes(BUILDER.read_bytes())
+
+    def run(*args: str) -> tuple[int, list[str], str]:
+        r = subprocess.run(["sh", str(script), *args], cwd=alone, capture_output=True, text=True,
+                           env={"PATH": os.environ["PATH"], "HOME": str(home),
+                                "INDIUM_RELEASES": served.as_uri()})
+        return r.returncode, r.stdout.splitlines(), r.stderr
+
+    return dist, home, run
+
+
+@pytest.mark.integration
+def test_indium_builder_boots_only_what_it_checked_and_fetches_it_once(repo, tmp_path):
+    """Nothing is cached or booted from a release that does not check. A good
+    one is fetched once, checked on every run, and boots a fresh disk."""
+    dist, home, run = _served(tmp_path, repo)
+    version = "1.0.0-builder.1"
+    sums = dist / "SHA256SUMS"
+
+    def check(break_it, args, want_code, want):
+        kept = {p: p.read_bytes() for p in dist.iterdir()}
+        try:
+            break_it()
+            code, argv, err = run(*args)
+        finally:
+            for p, data in kept.items():
+                p.write_bytes(data)
+        assert (code, argv) == (want_code, []) and want in err, (code, argv, err)
+        assert not list(home.rglob("*.zst")), "an unchecked image was kept"
+
+    def nothing():
+        pass
+
+    def unlist(name):
+        sums.write_text("".join(ln for ln in sums.read_text().splitlines(True) if name not in ln))
+
+    assert_rows(check, [
+        ("no version", (nothing, [], 2, "usage: indium-builder VERSION")),
+        ("a path", (nothing, ["../1.0.0-builder.1"], 2, "is not a builder image's version")),
+        ("a full release", (nothing, ["1.0.0"], 2, "is not a builder image's version")),
+        ("not published", (nothing, ["1.0.0-builder.9"], 1, "could not fetch")),
+        ("corrupt image", (lambda: (dist / f"indium-{version}-x86_64.img.zst").write_text("x"),
+                           [version], 1, "do not match SHA256SUMS")),
+        ("corrupt launcher", (lambda: (dist / "indium-run").write_text("x"), [version], 1,
+                              "do not match SHA256SUMS")),
+        ("image not in the sums", (lambda: unlist(".img.zst"), [version], 1, "does not list")),
+    ])
+
+    cache = home / ".cache/indium/builder" / version
+    disk = home / ".local/share/indium/builder.qcow2"
+    image = cache / f"indium-{version}-x86_64.img.zst"
+    code, argv, err = run(version, "--mem", "8G")
+    assert (code, argv) == (0, ["--serial", "--data", str(disk), "--mem", "8G", str(image)]), err
+    assert image.read_bytes() == (dist / image.name).read_bytes()
+    assert git(repo, "rev-parse", "HEAD") in err and "abc123" in err
+
+    # From here nothing is served: the second run has only the cache.
+    (tmp_path / "served/indium-v1.0.0-builder.1").unlink()
+    code, argv, err = run(version)
+    assert code == 0 and argv[-1] == str(image), err
+
+    # A disk someone worked on is booted again or deleted only when asked.
+    disk.parent.mkdir(parents=True)
+    disk.write_text("work\n")
+
+    def with_a_disk(args, want_code, want):
+        code, argv, err = run(version, *args)
+        assert code == want_code and want in (argv if code == 0 else err), (argv, err)
+        assert disk.read_text() == "work\n"
+
+    other = str(tmp_path / "other.qcow2")
+    assert_rows(with_a_disk, [
+        ("unasked", ([], 1, f"indium-builder: {disk} exists: --keep boots it again, "
+                            "--reset deletes it first, --data PATH uses another\n")),
+        ("keep", (["--keep"], 0, str(disk))),
+        ("reset", (["--reset"], 0, "--reset")),
+        ("another", (["--data", other], 0, other)),
+    ])
+
+    image.write_bytes(b"rot")
+    code, argv, err = run(version, "--keep")
+    assert (code, argv) == (1, []) and "SHA256SUMS" in err, err
+
+    r = subprocess.run([shellcheck_tool.shellcheck(), "-s", "sh", str(BUILDER)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
 
 
 @pytest.mark.integration
@@ -379,7 +520,7 @@ def test_publish_refuses_and_changes_no_release(repo, tmp_path):
     v1 = "indium-v1.0.0"
     assert_rows(check, [
         ("other build", (lambda: accepted.write_text("0  x\n"), v1, {}, 2,
-                         "not the one indium-acceptance passed")),
+                         "not the accepted one")),
         ("no accepted build", (accepted.unlink, v1, {}, 2, "no accepted build")),
         ("corrupt asset", (lambda: (dist / "indium-run").write_text("x"), v1, {}, 2,
                            "does not match its own SHA256SUMS")),
@@ -500,6 +641,15 @@ def test_release_make_wiring():
     assert "$(RELEASE_TAR)" in _recipe(text, "$(EC2_DISK)")
     assert "EC2_INITRAMFS" not in text
     assert "dist/" in (ROOT / ".gitignore").read_text().splitlines()
+    # The builder image's release: the base tier with no account store, booted
+    # on the serial line indium-run gives a disk, which makes the account.
+    builder = _recipe(text, "builder-release")
+    assert builder.index("$(RELEASE) check --image builder") < builder.index("$(MAKE)")
+    assert "COMPILER=ritz1" in builder and "builder-kernel $(BUILDER_RELEASE_TAR)" in builder
+    assert "--image builder --cmdline '$(CMDLINE_release_serial)'" in builder
+    assert "plan --tier base --json" in builder
+    assert _recipe(text, "$(BUILDER_RELEASE_TAR)") == "\t$(call PACK_BUILDER,)\n"
+    assert _recipe(text, "$(BUILDER_TAR)") == "\t$(call PACK_BUILDER,--dir $(BUILDER_AUTH):/etc/authd)\n"
 
 
 def _loader(root: Path, limit: str) -> Path:

@@ -118,6 +118,7 @@ In the gate:
 | `test_adele_boot.sh` | typed at rzsh against a host network fixture of its own |
 | `ssh/tools/test_ssh_shell_boot.sh` | typed at rzsh against an sshd of its own on the host, with no key and no `known_hosts` |
 | `indium/tools/test_builder_boot.sh` | the builder image, its own image (`make builder-image`): a console login, then `rz build` and `rz test` of a new package |
+| `indium/tools/test_gold_boot.sh` | the disk `make builder-release` builds, fetched and booted by the script a fleet host runs (`dist/indium-builder`), on two blank storage disks and one kept; the `indium-builder-release` job runs it, no gate |
 | `test_harland_console.sh` | saves on a disk, and reboots to read it back |
 | `test_selfbuild_boot.sh` | the dev box's image, with the sources on it |
 | `test_scaling_boot.sh` | the same image and build on 16, 8, 4, 2 and 1 CPUs, no other work in the guest: its counters are the figures `scaling_ratchet.toml` holds |

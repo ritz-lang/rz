@@ -88,18 +88,25 @@ package that fails stops no other; the last line names every one that did.
                                   names it, or a path outside the recipe's
                                   directories
 
-  indium_build.py release check
-                  refuse a dirty tree, an INDIUM_VERSION override and,
+  indium_build.py release check [--image builder]
+                  refuse a dirty tree, an INDIUM_VERSION override, a tag of
+                  the other image (indium-vX.Y.Z-builder.N is the builder
+                  image's, any other indium-v* tag the full image's) and,
                   unless RELEASE_DEV=1, a commit with no indium-v* tag;
                   print the release version
   indium_build.py release pack --dist DIR --efi F --kernel F --initramfs F
                   --cmdline TEXT --plan F --compiler NAME --compiler-bin F
                   --toolchain-key KEY --launcher F --install F [--seeds F]
+                  [--image builder --fetcher F]
                   check again, then write DIR/indium-<ver>/ (see
                   release_artifacts): the boot disk holding exactly the
                   four boot files, its zstd, the loose files, the QEMU
-                  launcher and its INSTALL.md, manifest.json and SHA256SUMS. Refuses an initramfs with a /test entry,
-                  and one whose /etc/os-release names another version
+                  launcher and its INSTALL.md, manifest.json and
+                  SHA256SUMS; for the builder image also --fetcher, the
+                  script that fetches and boots it. Refuses an initramfs
+                  with a /test entry, a signing key, an account store or a
+                  home's starter files, and one whose /etc/os-release names
+                  another version
 
 Environment: COMPILER, the compiler for packages without an applied pin
 (unset: rz's default); INDIUM_WORKSPACE (default: the repository holding
@@ -640,7 +647,7 @@ USAGE = ("usage: indium_build.py plan [--json] [--tier base] | packages [--tier 
          "stage [--tier base] [--no-build] [--check-compiler NAME] [--with PACKAGE[:BIN,...]]... "
          "<bin-dir> <test-dir> | "
          "stage --build-only [--tier base] [--with PACKAGE[:BIN,...]]... | host PACKAGE BIN | size TAR | "
-         "contents TAR [mkinitramfs.py option]... | release check | release pack ...")
+         "contents TAR [mkinitramfs.py option]... | release check [--image builder] | release pack ...")
 
 
 def usage() -> int:
@@ -718,10 +725,17 @@ LAYER_PREFIXES = (
     ("base", ("etc", "tmp", "share/zoneinfo")),
 )
 DEVBOX_LAYER = "devbox"
-# The development signing chain (mkinitramfs.py --dev-keys): the developer
-# image's, whose secret release key signs anything its own root trusts. A
-# release ships neither.
-DEV_KEY_PREFIXES = ("etc/keys/dev/", "etc/keys/dev-signer/")
+# What only an image made on the machine that runs it may hold, and what to
+# call it. The development signing chain (mkinitramfs.py --dev-keys) has a
+# secret release key that signs anything its own root trusts; an account in
+# the image is one password and one home key for every machine; a home's
+# starter files may hold a token.
+PRIVATE_PREFIXES = {
+    "etc/keys/dev/": "the development signing chain",
+    "etc/keys/dev-signer/": "the development signing chain",
+    "etc/authd/": "an account store",
+    "etc/skel/": "a home's starter files",
+}
 MIB = 1024 * 1024
 # The UEFI loader, whose BOOT_FILE_MAX is the largest initramfs it reads.
 LOADER_SRC = "projects/harland/boot/src/main.ritz"
@@ -748,13 +762,21 @@ RITZ1_TAG_PREFIX = "ritz1-v"
 # The QEMU launcher and its instructions, shipped beside the disk.
 LAUNCHER = "indium-run"
 INSTALL_DOC = "INSTALL.md"
+# The two images a release can be: the full one, and the builder image
+# (docs/DISTRIBUTION.md section 5.5), which ships FETCHER too.
+FULL_IMAGE = "release"
+BUILDER_IMAGE = "builder"
+IMAGES = (FULL_IMAGE, BUILDER_IMAGE)
+FETCHER = "indium-builder"
+BUILDER_VERSION = re.compile(r"\d+\.\d+\.\d+-builder\.\d+")
 
 
-def release_artifacts(version: str) -> tuple[str, ...]:
+def release_artifacts(version: str, image: str = FULL_IMAGE) -> tuple[str, ...]:
     """Every file in dist/indium-<version>/, in SHA256SUMS order."""
     img = f"indium-{version}-{ARCH}.img"
     return (img, f"{img}.zst", "BOOTX64.EFI", "kernel.elf", "initramfs.tar",
-            LAUNCHER, INSTALL_DOC, "manifest.json", "SHA256SUMS")
+            LAUNCHER, INSTALL_DOC, *((FETCHER,) if image == BUILDER_IMAGE else ()),
+            "manifest.json", "SHA256SUMS")
 
 
 def _git(root: Path, *args: str) -> str:
@@ -764,9 +786,9 @@ def _git(root: Path, *args: str) -> str:
     return r.stdout.strip()
 
 
-def release_version(root: Path, env: dict) -> indium_version.Version:
-    """The version of the release `root`'s HEAD makes; ReleaseError when
-    it makes none."""
+def release_version(root: Path, env: dict, image: str = FULL_IMAGE) -> indium_version.Version:
+    """The version of the release of `image` that `root`'s HEAD makes;
+    ReleaseError when it makes none."""
     if indium_version.VERSION_ENV in env:
         raise ReleaseError(f"{indium_version.VERSION_ENV} is set: a release takes its "
                            f"version from its tag alone; unset it")
@@ -781,6 +803,11 @@ def release_version(root: Path, env: dict) -> indium_version.Version:
         raise ReleaseError(f"HEAD has no {indium_version.TAG_PREFIX}* tag "
                            f"({indium_version.TAG_PREFIX}X.Y.Z, decision R-D1): tag it, "
                            f"or set {RELEASE_DEV_ENV}=1 for a {v.version} build")
+    if "-dev+" not in v.version:
+        tagged = BUILDER_IMAGE if BUILDER_VERSION.fullmatch(v.version) else FULL_IMAGE
+        if tagged != image:
+            raise ReleaseError(f"{v.version} names a {tagged} image, not a {image} one "
+                               f"(docs/RELEASE.md, \"The gold builder image\")")
     return v
 
 
@@ -810,7 +837,7 @@ def _tar_bytes(member: tarfile.TarInfo) -> int:
 def initramfs_layers(tar_path: Path, v: indium_version.Version) -> dict:
     """{layer: {"entries", "bytes", "sha256"}} for a shipped initramfs; a
     layer's sha256 covers its entries' names, kinds and contents in order.
-    ReleaseError for a /test entry, the development signing chain or an
+    ReleaseError for a /test entry, one of PRIVATE_PREFIXES or an
     /etc/os-release of another version."""
     layers: dict[str, dict] = {}
     digests: dict[str, "hashlib._Hash"] = {}
@@ -821,9 +848,11 @@ def initramfs_layers(tar_path: Path, v: indium_version.Version) -> dict:
             if layer == "test":
                 raise ReleaseError(f"{tar_path}: {m.name} is the test layer, "
                                    f"which a release never ships")
-            if (m.name.removeprefix("./") + "/").startswith(DEV_KEY_PREFIXES):
-                raise ReleaseError(f"{tar_path}: {m.name} is the development signing "
-                                   f"chain, which a release never ships")
+            path = m.name.removeprefix("./") + "/"
+            for prefix, what in PRIVATE_PREFIXES.items():
+                if path.startswith(prefix):
+                    raise ReleaseError(f"{tar_path}: {m.name} is {what}, "
+                                       f"which a release never ships")
             entry = layers.setdefault(layer, {"entries": 0, "bytes": 0})
             entry["entries"] += 1
             entry["bytes"] += _tar_bytes(m)
@@ -1034,6 +1063,8 @@ class ReleaseInputs:
     seeds: Path
     launcher: Path
     install: Path
+    image: str = FULL_IMAGE
+    fetcher: Path | None = None     # the builder image's FETCHER
 
 
 def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Path:
@@ -1042,10 +1073,12 @@ def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Pa
     # Here, not at the top: the disk packer reaches into harland's tree,
     # which `plan` and `stage` never need.
     import mkec2disk
-    v = release_version(root, env)
+    v = release_version(root, env, inputs.image)
     if inputs.compiler != RELEASE_COMPILER:
         raise ReleaseError(f"a release is built with {RELEASE_COMPILER}, not {inputs.compiler}")
-    names = release_artifacts(v.version)
+    if (inputs.fetcher is not None) != (inputs.image == BUILDER_IMAGE):
+        raise ReleaseError(f"the builder image, and no other, ships {FETCHER} (--fetcher)")
+    names = release_artifacts(v.version, inputs.image)
     img_name, zst_name = names[0], names[1]
     out = dist / f"indium-{v.version}"
     work = dist / f".indium-{v.version}.tmp"
@@ -1053,11 +1086,15 @@ def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Pa
     work.mkdir(parents=True)
     try:
         layers = initramfs_layers(inputs.initramfs, v)
-        for src, name in ((inputs.efi, "BOOTX64.EFI"), (inputs.kernel, "kernel.elf"),
-                          (inputs.initramfs, "initramfs.tar"), (inputs.launcher, LAUNCHER),
-                          (inputs.install, INSTALL_DOC)):
+        loose = [(inputs.efi, "BOOTX64.EFI"), (inputs.kernel, "kernel.elf"),
+                 (inputs.initramfs, "initramfs.tar"), (inputs.launcher, LAUNCHER),
+                 (inputs.install, INSTALL_DOC)]
+        if inputs.fetcher is not None:
+            loose.append((inputs.fetcher, FETCHER))
+        for src, name in loose:
             shutil.copyfile(src, work / name)
-        (work / LAUNCHER).chmod(0o755)
+            if name in (LAUNCHER, FETCHER):
+                (work / name).chmod(0o755)
         mkec2disk.build_release(work / img_name, work / "BOOTX64.EFI", work / "kernel.elf",
                                 work / "initramfs.tar", inputs.cmdline, v.version)
         compress(work / img_name, work / zst_name)
@@ -1071,6 +1108,7 @@ def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Pa
             "build_id": v.build_id,
             "commit": commit,
             "arch": ARCH,
+            "image": inputs.image,
             "compiler": {"name": inputs.compiler, "sha256": sha256_file(inputs.compiler_bin)},
             "toolchain_key": inputs.toolchain_key,
             "ritz1_release": ritz1_release(root, inputs.seeds, commit),
@@ -1093,7 +1131,7 @@ def pack_release(root: Path, dist: Path, inputs: ReleaseInputs, env: dict) -> Pa
 def _release_args(args: list[str]) -> dict[str, str] | None:
     want = {"--dist", "--efi", "--kernel", "--initramfs", "--cmdline", "--plan",
             "--compiler", "--compiler-bin", "--toolchain-key", "--seeds", "--launcher",
-            "--install"}
+            "--install", "--image", "--fetcher"}
     got: dict[str, str] = {}
     it = iter(args)
     for a in it:
@@ -1107,8 +1145,10 @@ def _release_args(args: list[str]) -> dict[str, str] | None:
 def cmd_release(root: Path, args: list[str]) -> int:
     env = dict(os.environ)
     try:
-        if args == ["check"]:
-            print(release_version(root, env).version)
+        if args[:1] == ["check"]:
+            if args[1:] not in ([], ["--image", BUILDER_IMAGE]):
+                return usage()
+            print(release_version(root, env, args[2] if args[1:] else FULL_IMAGE).version)
             return 0
         if not args or args[0] != "pack":
             return usage()
@@ -1118,12 +1158,17 @@ def cmd_release(root: Path, args: list[str]) -> int:
                     "--install"}
         if got is None or not required <= got.keys():
             return usage()
+        image = got.get("--image", FULL_IMAGE)
+        if image not in IMAGES:
+            return usage()
+        fetcher = Path(got["--fetcher"]) if "--fetcher" in got else None
         seeds = got.get("--seeds", str(root / "projects" / "ritz" / "release" / "seeds"))
         inputs = ReleaseInputs(Path(got["--efi"]), Path(got["--kernel"]),
                                Path(got["--initramfs"]), got["--cmdline"],
                                Path(got["--plan"]), got["--compiler"],
                                Path(got["--compiler-bin"]), got["--toolchain-key"],
-                               Path(seeds), Path(got["--launcher"]), Path(got["--install"]))
+                               Path(seeds), Path(got["--launcher"]), Path(got["--install"]),
+                               image, fetcher)
         out = pack_release(root, Path(got["--dist"]), inputs, env)
     except (ReleaseError, OSError, subprocess.CalledProcessError, tarfile.TarError) as e:
         print(f"FAIL: release: {e}", file=sys.stderr)

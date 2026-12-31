@@ -1,0 +1,117 @@
+#!/bin/sh
+# indium-builder: fetch one version of the gold builder image and boot it on
+# this terminal with a storage disk of its own.
+#
+# Ships in the builder image's release and runs alone: no checkout of the
+# repository, and nothing built. What it boots with is the release's own
+# indium-run. docs/BUILDER_IMAGE.md is its page (INSTALL.md in the release).
+
+set -eu
+
+PROG=indium-builder
+RELEASES=${INDIUM_RELEASES:-https://github.com/ritz-lang/rz/releases/download}
+
+usage() {
+    cat <<EOF
+usage: $PROG VERSION [--keep] [INDIUM-RUN OPTION]...
+
+Fetch the Indium builder image VERSION (as 1.0.0-builder.1) once, check it
+against its SHA256SUMS, and boot it to its console on this terminal (Ctrl-A x
+quits). The first boot of a storage disk makes the machine's account.
+
+  --keep       boot the storage disk an earlier run made, and what is on it
+  --reset      delete that disk first
+  --data PATH  another storage disk (default:
+               \$XDG_DATA_HOME/indium/builder.qcow2); made when missing
+  -h, --help   this text
+
+Every other option is indium-run's: --mem, --cpus, --data-size, --ssh-port,
+--answers, --ovmf, --dry-run.
+
+Environment: INDIUM_RELEASES, where to fetch from (default:
+https://github.com/ritz-lang/rz/releases/download), a URL curl reads that
+holds indium-v<VERSION>/.
+EOF
+}
+
+die() { echo "$PROG: $*" >&2; exit 1; }
+say() { echo "$PROG: $*" >&2; }
+
+case ${1:-} in
+    "") usage >&2; exit 2 ;;
+    -h|--help) usage; exit 0 ;;
+esac
+version=$1
+shift
+if ! printf '%s\n' "$version" \
+        | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+-(builder\.[0-9]+|dev\+[0-9a-f]{12})'; then
+    echo "$PROG: '$version' is not a builder image's version, like 1.0.0-builder.1" >&2
+    exit 2
+fi
+
+# --- the storage disk's options -------------------------------------------
+
+data=${XDG_DATA_HOME:-$HOME/.local/share}/indium/builder.qcow2
+keep=0 reset=0 count=$#
+while [ "$count" -gt 0 ]; do
+    arg=$1
+    shift
+    count=$((count - 1))
+    case $arg in
+        --keep) keep=1 ;;
+        --data)
+            [ "$count" -gt 0 ] || die "--data needs a value (--help)"
+            data=$1
+            shift
+            count=$((count - 1))
+            ;;
+        --reset) reset=1; set -- "$@" "$arg" ;;
+        *) set -- "$@" "$arg" ;;
+    esac
+done
+[ "$keep$reset" != 11 ] || die "--keep and --reset are opposites"
+if [ -e "$data" ] && [ "$keep$reset" = 00 ]; then
+    die "$data exists: --keep boots it again, --reset deletes it first, --data PATH uses another"
+fi
+
+# --- the image ---------------------------------------------------------------
+
+command -v curl >/dev/null || die "curl not found"
+image=indium-$version-x86_64.img.zst
+files="$image indium-run manifest.json"
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/indium/builder
+dir=$cache/$version
+
+# Every file of `files` in directory $1 is listed in its SHA256SUMS, and is
+# the bytes listed.
+check() {
+    for name in $files; do
+        line=$(awk -v n="$name" '$2 == n' "$1/SHA256SUMS")
+        [ -n "$line" ] || die "$1/SHA256SUMS does not list $name"
+        printf '%s\n' "$line"
+    done > "$1/.wanted"
+    (cd "$1" && sha256sum --quiet -c .wanted >&2) \
+        || die "the files in $1 do not match SHA256SUMS: delete it to fetch them again"
+}
+
+if ! [ -d "$dir" ]; then
+    mkdir -p "$cache"
+    part=$(mktemp -d "$cache/.fetch.XXXXXX")
+    trap 'rm -rf "$part"' EXIT
+    trap 'exit 130' INT TERM
+    say "fetching $version from $RELEASES"
+    for name in SHA256SUMS $files; do
+        curl -fsSL --retry 3 -o "$part/$name" "$RELEASES/indium-v$version/$name" \
+            || die "could not fetch $RELEASES/indium-v$version/$name"
+    done
+    check "$part"
+    # Another run may have put the same version there meanwhile.
+    mv -T "$part" "$dir" 2>/dev/null || [ -d "$dir" ] || die "could not make $dir"
+    rm -rf "$part"
+    trap - EXIT INT TERM
+fi
+check "$dir"
+field() { sed -n "s/^ \"$1\": \"\\(.*\\)\",*\$/\\1/p" "$dir/manifest.json"; }
+say "$version: commit $(field commit), toolchain key $(field toolchain_key)"
+
+exec sh "$dir/indium-run" --serial --data "$data" "$@" "$dir/$image"

@@ -438,7 +438,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean release release-ami compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-unlock-cmdline print-prism-cmdline print-prism-video print-release-qemu print-release-cmdline help
+.PHONY: all clean release builder-release release-ami compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-unlock-cmdline print-prism-cmdline print-prism-video print-release-qemu print-release-cmdline help
 
 all: iso
 
@@ -765,6 +765,21 @@ release:
 		--compiler ritz1 --compiler-bin $(RITZ1_BIN) --toolchain-key "$$($(TOOLCHAIN_KEY))" \
 		--launcher dist/indium-run --install docs/INSTALL.md
 
+# The gold builder image (docs/RELEASE.md): the builder image less its
+# development account, packed as `release` packs the full one, from a commit
+# tagged indium-v<ver>-builder.<n>. Its disk boots the serial line, as
+# `indium-run --serial` boots any disk. A directory of its own: an untagged
+# commit gives both images the same version.
+builder-release:
+	@$(RELEASE) check --image builder
+	$(MAKE) COMPILER=ritz1 builder-kernel $(BUILDER_RELEASE_TAR)
+	python3 ./tools/indium_build.py plan --tier base --json > $(RELEASE_PLAN)
+	$(RELEASE) pack --dist $(DIST_DIR)/builder --efi $(BOOTLOADER) --kernel $(KERNEL_ELF) \
+		--initramfs $(BUILDER_RELEASE_TAR) --image builder --cmdline '$(CMDLINE_release_serial)' \
+		--plan $(RELEASE_PLAN) --compiler ritz1 --compiler-bin $(RITZ1_BIN) \
+		--toolchain-key "$$($(TOOLCHAIN_KEY))" --launcher dist/indium-run \
+		--install docs/BUILDER_IMAGE.md --fetcher dist/indium-builder
+
 # The release's EC2 AMI, by hand on the release manager's host, never from
 # CI (decision R-D2): tools/ec2_ami.py checks the disk of
 # DIST_DIR/indium-$(VERSION)-published/ (downloaded from the GitHub release)
@@ -910,8 +925,11 @@ BUILDER_FILES = \
 	--file $(LINKER_PIE):/lib/linker_pie.ld \
 	--file $(SPLASH_XRGB):/share/indium/indium.xrgb \
 	--file $(INDIUM_ASSETS)/indium-wallpaper.png:/share/indium/indium-wallpaper.png \
-	--dir $(BUILDER_AUTH):/etc/authd \
 	--layer $(SRC_LAYER_TAR)
+# BUILDER_TAR without the account store: a published image holds no account,
+# so each machine makes its own at first boot (docs/FIRST_BOOT.md).
+BUILDER_RELEASE_TAR = $(BUILD_DIR)/builder-release-initramfs.tar
+BUILDER_INPUTS = builder-bin $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_VERSION_FILE) $(wildcard services/*.toml)
 
 .PHONY: builder-bin builder-kernel builder-image builder print-builder-qemu native-build
 
@@ -929,15 +947,23 @@ $(BUILDER_AUTH)/accounts: | builder-bin
 	mkdir -p $(@D)
 	printf '%s\n' "$(SSH_USER_PASSWORD)" | "$(BUILDER_ADDUSER)" --store $(@D) $(SSH_USER) >/dev/null
 
-$(BUILDER_TAR): builder-bin $(BUILDER_AUTH)/accounts $(SPLASH_XRGB) $(INDIUM_ASSETS)/indium-wallpaper.png $(INDIUM_VERSION_FILE) $(wildcard services/*.toml)
+# $(1): mkinitramfs.py's arguments beyond /bin and BUILDER_FILES.
+define PACK_BUILDER
 	@test -f $(RUNTIME_SHIM) || { echo "error: $(RUNTIME_SHIM) was not built by the stager" >&2; exit 1; }
 	@$(PHASE) "=== Staging the monorepo for /src/rz ==="
 	python3 tools/src_layer.py stage --root $(REPO_ROOT) --out $(SRC_LAYER_DIR)
 	@$(PHASE) "=== Packing the builder image: $@ ==="
-	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(BUILDER_BIN) $(BUILDER_FILES) --output $@.new
-	python3 ./tools/indium_build.py contents $@.new $(BUILDER_FILES)
+	python3 $(HARLAND_DIR)/tools/mkinitramfs.py --bin-dir $(BUILDER_BIN) $(1) $(BUILDER_FILES) --output $@.new
+	python3 ./tools/indium_build.py contents $@.new $(1) $(BUILDER_FILES)
 	python3 ./tools/indium_build.py size $@.new
 	@if cmp -s $@.new $@; then rm -f $@.new; echo "builder image unchanged: $@"; else mv -f $@.new $@; fi
+endef
+
+$(BUILDER_TAR): $(BUILDER_INPUTS) $(BUILDER_AUTH)/accounts
+	$(call PACK_BUILDER,--dir $(BUILDER_AUTH):/etc/authd)
+
+$(BUILDER_RELEASE_TAR): $(BUILDER_INPUTS)
+	$(call PACK_BUILDER,)
 
 $(BUILDER_POOL): $(BUILDER_TAR) FORCE
 	@$(PHASE) "=== The builder's root pool: $@ ==="
@@ -1347,6 +1373,7 @@ help:
 	@echo "  fde-test    - Build the deterministic known-key test data volume (key under build/)"
 	@echo "  ec2-disk    - Create EC2-compatible UEFI disk (GPT + ESP), rootless"
 	@echo "  release     - Release build into dist/indium-<ver>/ (tagged, clean tree; RELEASE_DEV=1)"
+	@echo "  builder-release - The builder image's release into dist/builder/indium-<ver>/ (an indium-v<ver>-builder.<n> tag, clean tree; RELEASE_DEV=1)"
 	@echo "  ec2-boot    - Boot it once on a t3.micro, save the serial log (iac/run.sh)"
 	@echo "  release-ami - The release's AMI from its disk: VERSION=<ver> (by hand, never CI)"
 	@echo ""

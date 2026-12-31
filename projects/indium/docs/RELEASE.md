@@ -15,6 +15,7 @@ loader and `/bin/init` carry the image's version, not their own:
 | Tree | Version | Example |
 |---|---|---|
 | a commit tagged `indium-v<ver>` | `<ver>` | `1.0.0` |
+| a commit tagged for the builder image | `<next>-builder.<n>` | `1.0.0-builder.1` |
 | an untagged commit | the next patch, `-dev+<sha12>` | `1.0.1-dev+3ceb9cc744e1` |
 | a tree with tracked edits | `.dirty` after the build metadata | `1.0.0+3ceb9cc744e1.dirty` |
 
@@ -188,6 +189,64 @@ signing key; anyone can do steps 1-3 and 5 and hand over.
 7. **After.** Close the release ticket with the release URL, the AMI id
    and the tag's commit. Start `release-notes/v<next>.md` from the
    template (copy this release's file, empty the hand-written sections).
+
+## The gold builder image
+
+The builder image ([`DISTRIBUTION.md`](DISTRIBUTION.md) section 5.5) is
+released by the same path under a tag of its own,
+`indium-v<next>-builder.<n>`: `<next>` is the Indium release it comes before,
+and `<n>` counts up by one and never starts over. It is a **pre-release**, so
+`latest` never names it, and its body is
+[`BUILDER_IMAGE.md`](BUILDER_IMAGE.md), its `INSTALL.md`.
+
+| | The full image | The builder image |
+|---|---|---|
+| Build | `make release` | `make builder-release`, into `dist/builder/indium-<ver>/` |
+| Files | as above | the same, and `indium-builder`, which fetches and boots it |
+| `manifest.json`'s `image` | `release` | `builder` |
+| Boot line | the desktop | the serial console's login, with first-boot setup |
+| CI on the tag | `indium-acceptance`, `indium-release` | `indium-builder-release` alone; the other two skip a `-builder.` tag |
+| Accepted by | milestone A's walk | `tools/test_gold_boot.sh`, on the bytes it then publishes |
+
+Each target refuses the other's tag. Both run after the release tier.
+
+**When.** Cut one when a fleet host needs something the last does not have:
+a toolchain change, a kernel fix, a new base program. Nothing cuts one on a
+schedule. **Who.** CI builds, boots and drafts it; the release manager tags
+and publishes.
+
+1. Rehearse it, publishing nothing, on the commit to tag:
+
+   ```bash
+   RELEASE_DEV=1 make -C projects/indium builder-release
+   projects/indium/tools/test_gold_boot.sh
+   ```
+
+   or on a branch in CI: `gh workflow run main.yml --ref <branch> -f indium_dry_run=true`.
+
+2. Tag a commit that is on main:
+
+   ```bash
+   git fetch origin main
+   git tag -a indium-v1.0.0-builder.1 <commit> -m "Indium builder image 1.0.0-builder.1"
+   git push origin indium-v1.0.0-builder.1
+   ```
+
+3. When `indium-builder-release` is green, publish its draft:
+
+   ```bash
+   gh release view indium-v1.0.0-builder.1
+   gh release edit indium-v1.0.0-builder.1 --draft=false
+   ```
+
+4. Fetch and boot it on a fleet host, as [`BUILDER_IMAGE.md`](BUILDER_IMAGE.md)
+   says. A bad one is withdrawn as any release is ([below](#a-bad-release)),
+   and `<n+1>` replaces it.
+
+It has no `SHA256SUMS.sig` and no AMI yet. The checksums catch a damaged
+download, not a replaced one: what vouches for them is GitHub over HTTPS. On
+EC2 a machine takes its account from the instance's metadata over TCP, which
+Indium does not have there yet (AGAST #7327).
 
 ## Release notes
 
