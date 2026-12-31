@@ -1,19 +1,20 @@
 # selfbuild_check: the guest builds one [[bin]] of a package, reports its hash
 # and leaves the binary on its disk. projects/harland/tools/
 # test_selfbuild_boot.sh boots the dev-box image with
-# `-- run=/test/selfbuild_check PACKAGE BIN [release]` and a blank data disk, reads its
-# lines on COM1, compares the hash with the one the host's build of the same
-# tree makes, and takes the ELF out of the disk's goliath image after
-# power-off (tools/selfbuild_copyout.py).
+# `-- run=/test/selfbuild_check PACKAGE BIN [release] [jobs=N]` and a blank
+# data disk, reads its lines on COM1, compares the hash with the one the
+# host's build of the same tree makes, and takes the ELF out of the disk's
+# goliath image after power-off (tools/selfbuild_copyout.py).
 #
 #   src read-only     a create and a mkdir under /src/rz are refused EROFS
-#   build             /bin/rz build PACKAGE --bin BIN (and --release when
-#                     asked), with the image's own ritz1 -> rllvm -> rld;
-#                     its progress goes to the console
+#   build             /bin/rz build PACKAGE --bin BIN (and --release or
+#                     -j N when asked), with the image's own ritz1 ->
+#                     rllvm -> rld; its progress goes to the console
 #   placement         while rz runs, the build steps (ritz1, rllvm, rld) in
 #                     /sys/proc, and how many are homed on the BSP: rz
 #                     starts them as batch work (SPAWN_BATCH), so none may
-#                     be, and at least one must be seen
+#                     be (on a guest with more than one CPU), and at least
+#                     one must be seen
 #   elf               the linked PACKAGE/build/<profile>/BIN's size and sha256
 #   SELFBUILD_SHA256  that sha256 again, alone on its line, for the host to
 #                     compare
@@ -32,7 +33,7 @@
 # Exit 0 (init's exit powers the machine off) once the ELF is on the disk,
 # or every load job exited 0; "[selfbuild] FAIL <why>" and exit 1 otherwise.
 
-import ritzlib.command { Child, Command, command }
+import ritzlib.command { Child, Command }
 import ritzlib.fd { O_WRONLY, O_CREAT, O_TRUNC }
 import ritzlib.fs { DirEntry, DirIter, dir_open, path_join, read_file, sync, write_file_bytes }
 import ritzlib.option { Option }
@@ -40,7 +41,7 @@ import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_hex }
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.gvec { Vec, vec_new }
-import ritzlib.string { String }
+import ritzlib.string { String, string_from_i64 }
 import ritzlib.strview { StrView }
 import ritzlib.sys { DT_DIR }
 import ritzlib.time { sleep_ms }
@@ -49,6 +50,7 @@ import read_only_probe { ProbeError, create_is_refused, mkdir_is_refused }
 import tracetools.counters { CPU_ROOT, SYSCALL_ROOT, call_reads, cpu_reads }
 import tracetools.forwards { CallRead, CpuRead, calls_moved, cpus_moved, forward_report }
 import build_load { run_load }
+import build_target { Profile, Target, target_of_words }
 
 # The persistent disk, where the host reads the ELF after power-off.
 const VAR: StrView = "/var"
@@ -58,9 +60,6 @@ const SRC_DIR: StrView = "/src/rz/build"
 const NS_PER_MS: i64 = 1000000
 const STATUS_OK: i32 = 0
 const STATUS_FAIL: i32 = 1
-# argv: the program, PACKAGE, BIN, then the profile when it is not debug.
-const ARG_COUNT: i64 = 3
-const RELEASE: StrView = "release"
 # argv[1] for the load mode, then the job file.
 const LOAD_MODE: StrView = "load"
 # How often the build steps' CPUs are sampled while rz runs.
@@ -71,40 +70,9 @@ const HEAP_USED: StrView = "/sys/mem/heap_used"
 const HEAP_USES: StrView = "/sys/mem/heap_uses"
 const COUNTERS: StrView = "[selfbuild] counters "
 
-# The build profile rz builds.
-enum Profile
-    Debug
-    Release
-
-impl Profile
-    # The profile the optional argv word names: none is debug, `release` is
-    # release, any other word is None.
-    fn named(word: Option<StrView>) -> Option<Profile>
-        match word
-            None => Some(Profile.Debug)
-            Some(w) => if w.eq(RELEASE) then Some(Profile.Release) else None
-
-    # PACKAGE's build directory for this profile.
-    fn out_dir(self: Profile) -> StrView
-        match self
-            Debug => "build/debug"
-            Release => "build/release"
-
-# What to build: the package's directory, the [[bin]] in it and the profile.
-struct Target
-    package: StrView
-    bin: StrView
-    profile: Profile
-
-impl Target
-    # PACKAGE/build/<profile>/BIN, the ELF rz links.
-    fn elf(self: @Target) -> String
-        let out_dir: String = path_join(self.package, self.profile.out_dir())
-        path_join(out_dir.as_view(), self.bin)
-
-    # /var/BIN, where the ELF is saved.
-    fn saved(self: @Target) -> String
-        path_join(VAR, self.bin)
+# /var/BIN, where the ELF is saved.
+fn saved_path(target: @Target) -> String
+    path_join(VAR, target.bin)
 
 # Why the binary did not leave the guest.
 enum Failure
@@ -131,7 +99,8 @@ impl Failure
             NoElf(errno) =>
                 print("[selfbuild] FAIL cannot read {target.elf().as_view()}: errno {errno}\n")
             Save(errno) =>
-                print("[selfbuild] FAIL cannot write {target.saved().as_view()}: errno {errno}\n")
+                let path: String = saved_path(target)
+                print("[selfbuild] FAIL cannot write {path.as_view()}: errno {errno}\n")
             Sync(errno) => print("[selfbuild] FAIL saving /var to the disk: errno {errno}\n")
 
 fn src_is_read_only() -> Result<(), ProbeError>
@@ -198,13 +167,14 @@ impl Placements
                 return true
         false
 
-    # Ok once a build step was seen and none ran on the BSP.
-    fn verdict(self: @Placements) -> Result<(), Failure>
+    # Ok once a build step was seen and none is homed on the BSP, the only
+    # home there is on a guest of one CPU.
+    fn verdict(self: @Placements, cpus: i64) -> Result<(), Failure>
         let sampled: i64 = self.pids.len()
         print("[selfbuild] placement {sampled} build steps sampled, {self.on_bsp} homed on the BSP\n")
         if sampled == 0
             return Err(Failure.NoSteps)
-        if self.on_bsp != 0
+        if self.on_bsp != 0 and cpus > 1
             return Err(Failure.OnBsp(self.on_bsp))
         Ok(())
 
@@ -254,17 +224,30 @@ fn print_counter_lines(text: StrView)
     if rest.len > 0
         print("{COUNTERS}{rest}\n")
 
-# Run `rz build PACKAGE --bin BIN`, with --release for the release profile,
-# with this process's console, sampling where its build steps run until it
-# exits, and report the counters over its window.
+# `rz build PACKAGE --bin BIN`, with --release for the release profile and
+# -j N when the target sets it.
+fn rz_build(target: @Target) -> Command
+    var cmd: Command = Command.new("/bin/rz")
+    cmd.arg("build")
+    cmd.arg(target.package)
+    cmd.arg("--bin")
+    cmd.arg(target.bin)
+    match target.profile
+        Debug => pass
+        Release => cmd.arg("--release")
+    match target.jobs
+        Some(n) =>
+            cmd.arg("-j")
+            cmd.arg(string_from_i64(n).as_view())
+        None => pass
+    cmd
+
+# Run the target's build with this process's console, sampling where its
+# build steps run until it exits, and report the counters over its window.
 fn build(target: @Target) -> Result<(), Failure>
     var seen: Placements = Placements { pids: vec_new<i64>(), on_bsp: 0 }
     var window: Window = Window.open()
-    let debug: [5]StrView = ["rz", "build", target.package, "--bin", target.bin]
-    let release: [6]StrView = ["rz", "build", target.package, "--bin", target.bin, "--release"]
-    let cmd: Command = match target.profile
-        Debug => command("/bin/rz", @debug)
-        Release => command("/bin/rz", @release)
+    let cmd: Command = rz_build(target)
     var child: Child = match cmd.spawn()
         Ok(c) => c
         Err(e) => return Err(Failure.Spawn(e.code()))
@@ -277,7 +260,7 @@ fn build(target: @Target) -> Result<(), Failure>
                 window.report()
                 if code != 0
                     return Err(Failure.Build(code))
-                return seen.verdict()
+                return seen.verdict(window.cpus.len())
             None => pass
         seen.sample()
         window.sample()
@@ -285,7 +268,7 @@ fn build(target: @Target) -> Result<(), Failure>
 
 # Write `elf` to /var/BIN and save /var to the disk.
 fn save(target: @Target, elf: [u8]) -> Result<(), Failure>
-    match write_file_bytes(target.saved().as_view(), elf)
+    match write_file_bytes(saved_path(target).as_view(), elf)
         Ok(_) => pass
         Err(e) => return Err(Failure.Save(e.code()))
     match sync()
@@ -309,11 +292,11 @@ fn run(target: @Target) -> Result<(), Failure>
     print("SELFBUILD_SHA256 {sha.as_view()}\n")
     let save_start: i64 = now_nanos()
     save(target, span_from_strview(elf.as_view()))?
-    print("[selfbuild] saved {target.saved().as_view()} in {elapsed_ms(save_start)} ms\n")
+    print("[selfbuild] saved {saved_path(target).as_view()} in {elapsed_ms(save_start)} ms\n")
     Ok(())
 
 fn usage() -> i32
-    print("[selfbuild] FAIL usage: selfbuild_check PACKAGE BIN [release] | load JOBFILE\n")
+    print("[selfbuild] FAIL usage: selfbuild_check PACKAGE BIN [release] [jobs=N] | load JOBFILE\n")
     STATUS_FAIL
 
 # Build PACKAGE's BIN and save it: 0 once the ELF is on the disk, else 1.
@@ -325,13 +308,9 @@ pub fn main(args: Span<StrView>) -> i32
             return STATUS_OK
         print("[selfbuild] FAILED\n")
         return STATUS_FAIL
-    if args.len < ARG_COUNT or args.len > ARG_COUNT + 1
-        return usage()
-    let word: Option<StrView> = if args.len > ARG_COUNT then Some(args[ARG_COUNT]) else None
-    let profile: Profile = match Profile.named(word)
-        Some(p) => p
+    let target: Target = match target_of_words(args.slice(1, args.len))
+        Some(t) => t
         None => return usage()
-    let target: Target = Target { package: args[1], bin: args[2], profile: profile }
     print("[selfbuild] building {target.bin} of {target.package} on the guest\n")
     match run(@target)
         Ok(_) =>

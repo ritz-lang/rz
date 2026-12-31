@@ -120,6 +120,7 @@ In the gate:
 | `indium/tools/test_builder_boot.sh` | the builder image, its own image (`make builder-image`): a console login, then `rz build` and `rz test` of a new package |
 | `test_harland_console.sh` | saves on a disk, and reboots to read it back |
 | `test_selfbuild_boot.sh` | the dev box's image, with the sources on it |
+| `test_scaling_boot.sh` | the same image and build on 16, 8, 4, 2 and 1 CPUs, no other work in the guest: its counters are the figures `scaling_ratchet.toml` holds |
 | `test_rz_test_boot.sh --set` | the dev box with the monorepo on its storage disk, a fresh copy for each package's `rz test` |
 
 In no gate, run by hand:

@@ -982,32 +982,30 @@ CALL = ("call under load INCONCLUSIVE: a call took 35733 ns, over 2 x 8459 ns ba
         "that much")
 
 
-def test_a_call_the_host_made_slow_is_listed_in_the_summary_and_fails_nothing(capsys):
-    """harland tools/service_sched_rows.py's line for a loaded call its
-    control kept pace with (test_service_sched_boot.sh, AGAST #7511)."""
-    rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["boots"],
-                          "train", output=f"[boots] {CALL}\n{CALL}\n")
-    out = capsys.readouterr().out
-    assert rc == 0, out
-    assert out.count(f"  - {CALL}") == 1, out
+SCALING = ("scaling INCONCLUSIVE: every boot lost over 3% of its CPU time to the host for "
+           "speedup at 16 CPUs: 5.41")
 
 
 def test_unjudged_checks_are_listed_in_the_summary_and_fail_nothing(capsys):
     """A live-swap boot whose CPUs all ran too slow (harland
-    tools/blackout_judge.py, its blackouts or its late echoes) and a boot test whose check could not judge it
-    (boot_suite.py, under the test's key) pass their other checks and say so
-    in one line each: the summary names them apart from the failures, each
-    once, the last line counts them, and the exit stays 0."""
+    tools/blackout_judge.py, its blackouts or its late echoes), a boot test
+    whose check could not judge it (boot_suite.py, under the test's key), a
+    loaded call its control kept pace with (tools/service_sched_rows.py) and
+    scaling figures a busy host spoiled (tools/scaling_ratchet.py) pass their
+    other checks and say so in one line each: the summary names them apart
+    from the failures, each once, the last line counts them, and the exit
+    stays 0."""
     output = (f"[build-all] {INCONCLUSIVE}\n{INCONCLUSIVE}\n[test-all] {BESIDE}\n{BESIDE}\n"
-              f"[build-all] {ECHO}\n")
+              f"[build-all] {ECHO}\n[boots] {CALL}\n{CALL}\n[boots] {SCALING}\n{SCALING}\n")
     rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["build-all"],
                           "train", output=output)
     out = capsys.readouterr().out
     assert rc == 0, out
-    assert "⚠ INCONCLUSIVE: 3 check(s)" in out, out
-    assert all(out.count(f"  - {line}") == 1 for line in (INCONCLUSIVE, BESIDE, ECHO)), out
+    assert "⚠ INCONCLUSIVE: 5 check(s)" in out, out
+    assert all(out.count(f"  - {line}") == 1
+               for line in (INCONCLUSIVE, BESIDE, ECHO, CALL, SCALING)), out
     last = out.strip().splitlines()[-1]
-    assert last.startswith("✓ all steps passed") and "3 INCONCLUSIVE" in last, last
+    assert last.startswith("✓ all steps passed") and "5 INCONCLUSIVE" in last, last
     # A judged blackout adds no heading.
     rc = ci_local._report([], [], [], [], [], [], [], [], [], None, False, ["build-all"],
                           "train", output="  a blackout of 4000 us: judged\n")
@@ -1363,6 +1361,8 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         "bash projects/harland/tools/test_selfbuild_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/selfbuild-netd-release" REQUIRE_KVM=1 '
         'SKIP_BUILD=1 bash projects/harland/tools/test_selfbuild_boot.sh netd-release',
+        'KEEP_WORK="$PWD/projects/harland/build/boot-logs/scaling" REQUIRE_KVM=1 SKIP_BUILD=1 '
+        "bash projects/harland/tools/test_scaling_boot.sh",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/rz-test-native" REQUIRE_KVM=1 '
         'SKIP_BUILD=1 bash projects/harland/tools/test_rz_test_boot.sh --set',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/netd-restart" REQUIRE_KVM=1 SKIP_BUILD=1 '
@@ -2367,7 +2367,7 @@ def test_is_boot_step_matches_the_workflows_boot_steps():
     (projects/harland/tools/boot_suites.md), and a new step is a test that
     needs a boot of its own, listed there with why."""
     names = [s.name for s in ci_local.load_steps() if s.name.startswith("Boot ")]
-    assert len(names) == 79, names
+    assert len(names) == 80, names
     for s in ci_local.load_steps():
         assert ci_local.is_boot_step(s.name) == s.name.startswith("Boot "), s.name
     assert not ci_local.is_boot_step("Bootstrap chain + regression matrix")
@@ -4153,6 +4153,7 @@ BOOT_STAGE_BOOTS = [
     "Boot Buddhafinger on harland's serial console (edit, save, reboot)",
     "Boot the dev box and build ritz1 on the guest (ritz1 -> rllvm -> rld), byte-identical to the host's build",
     "Boot the dev box and build release netd on the guest, byte-identical to the host's build",
+    "Boot the dev box on 16, 8, 4, 2 and 1 CPUs and hold the build's scaling to its stored limits",
     'Boot the dev box and run rz test on each package of the native-passing set',
     'Boot the dev box, build netd on the guest and restart netd with it signed',
     'Boot the dev box, edit netd on the guest and swap it live under an ssh session',
