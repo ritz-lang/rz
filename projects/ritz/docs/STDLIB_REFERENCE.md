@@ -4369,6 +4369,7 @@ that is empty, longer than 64 bytes or not printable ASCII without spaces is
 | `is_service_name` | `fn(StrView) -> bool` | Whether a service can have the name |
 | `service_serve` | `fn(StrView) -> Result<u32, Errno>` | Serve the name: the service's id. `Err(Exist)` while another live process does, `Err(Perm)` without SERVE for it |
 | `service_standby` | `fn(StrView) -> Result<Seat, Errno>` | Serve the name, or wait to: `Seat.Active(id)` when nothing serves it, else `Seat.Standby(id)` until a handover. `Err(Exist)` when another standby waits |
+| `Seat.id` | `fn(self: @Seat) -> u32` | The service's id, whether the seat is `Active` or `Standby` |
 | `service_handover` | `fn(StrView) -> Result<(), Errno>` | Make the standby the active server in one step. `Err(NoDev)` without a live standby, `Err(Perm)` without HANDOVER |
 | `service_connect` | `fn(StrView) -> Result<CapHandle, Errno>` | A channel to the active server. `Err(NoDev)` when nothing serves the name, `Err(Again)` when its server has too many clients waiting, `Err(Perm)` without CONNECT, `Err(NoMem)` without room for the channel, `Err(Inval)` for the caller's own name |
 | `service_connect_within` | `fn(StrView, Duration) -> Result<CapHandle, Errno>` | `service_connect`, tried again for that long while it is `NoDev` or `Again`: how a client rides out its server's restart |
