@@ -136,6 +136,7 @@ import lib.layout {
     ACCOUNT_FILE_BYTES, GROUP_GPA, PASSWD_GPA,
     ARCH_GET_FS, ARCH_SET_FS, ARG_BYTES, ARG_GPA, AT_EMPTY_PATH, AT_FDCWD,
     AT_SYMLINK_NOFOLLOW, E2BIG, ERANGE, LINUX_CHDIR, LINUX_FCHDIR, EAGAIN, EBADF, ECHILD, EALREADY,
+    LINUX_CHROOT,
     EDEADLK, EEXIST, EFAULT, EINPROGRESS, ELOOP, EPERM, EPIPE, EINVAL, EISDIR, ELF_FILE_GPA,
     ELF_FILE_MAX, EACCES, EMFILE, ENFILE, ENAMETOOLONG, EBUSY, ENODEV, ENOENT, ENOLCK, ENOMEM,
     ENOSYS, ENOTDIR, ENOTEMPTY, ENOTTY, ETXTBSY, ESPIPE, ESRCH, F_DUPFD, F_DUPFD_CLOEXEC, FIOCLEX,
@@ -158,6 +159,7 @@ import lib.layout {
     LINUX_SCHED_SETPARAM, LINUX_SCHED_GET_PRIORITY_MAX, LINUX_SCHED_GET_PRIORITY_MIN,
     LINUX_SCHED_RR_GET_INTERVAL, LINUX_SET_TID, LINUX_SETPGID, LINUX_SETSID, LINUX_STAT,
     LINUX_UNAME, LINUX_WAIT4, LINUX_WRITE, LINUX_WRITEV, LINUX_CLONE, LINUX_MSYNC,
+    LINUX_COPY_FILE_RANGE,
     LINUX_MINCORE, LINUX_FALLOCATE, LINUX_SENDFILE, LINUX_FADVISE, LINUX_GETRLIMIT,
     LINUX_SETREUID, LINUX_SETREGID, LINUX_GETGROUPS, LINUX_SETGROUPS, LINUX_SETRESUID,
     LINUX_GETRESUID, LINUX_SETRESGID, LINUX_GETRESGID, LINUX_SETFSUID, LINUX_SETFSGID, LINUX_PRCTL,
@@ -217,7 +219,7 @@ import lib.guestpath {
     Binds, DirSearch, FinalLink, LinkReader, PathBuf, PathError, PathScratch, PathWalk, Walk,
     GUEST_PATH_CAP, PATH_BUF_CAP,
     guest_link_target, host_link_target, host_path, link_destination,
-    names_parent, resolved_path, walk_long_path, walk_path,
+    names_parent, resolved_path, seen_from_root, walk_path, walk_under_root,
 }
 import lib.fcache { CacheLine, FileCache, LineSync, PagesPast }
 import lib.parked { ParkedLink, ParkedLinks, PARK_FROM, dir_of, is_parked_name }
@@ -293,6 +295,7 @@ import lib.netcall {
 import lib.batch { Batch, batch_result, MMSG_LEN, MSG_WAITFORONE }
 import lib.msghdr { MsgHdr, parse_msghdr, MSGHDR_BYTES }
 import lib.socktype { base_type, is_seqpacket, open_kind, pair_kind, SOCK_SEQPACKET }
+import lib.copyrange { copy_room, ranges_meet }
 import lib.cork { Cork, CORK_BYTES }
 import lib.mcast {
     GroupAsk, GroupCall, GroupForm, GroupOption, McastError, McastGroups, group_option,
@@ -406,6 +409,7 @@ struct Task
     sighand: i64            # the slot whose `actions` this task's process uses
     vm: i64
     cwd: PathBuf
+    root: PathBuf           # what chroot(2) made its root, a guest path; empty for `/`
     exe: PathBuf            # the program it runs, as /proc/self/exe names it
     stage: StageState
     write_done: u64         # what a call that waits has moved so far: bytes, or a batch call's messages
@@ -748,6 +752,7 @@ var g_reclocks: RecordLocks
 const SEEK_SET: i64 = 0
 const SEEK_CUR: i64 = 1
 const SEEK_END: i64 = 2
+const SEEK_HOLE: u64 = 4
 const O_WRONLY: u64 = 1
 const RING_BYTES: i64 = RING_COUNT * (RING_STRIDE as i64)
 # How many host streams are waited for at once, which leaves slots for the
@@ -1043,6 +1048,12 @@ fn use_lookups()
     g_path = @scratch.path
     g_dest = @scratch.dest
 
+# The guest path the running task's `/` is.
+fn root_view() -> StrView
+    if not task_ok(g_cur) or g_tasks[g_cur].root.len == 0
+        return "/"
+    g_tasks[g_cur].root.view()
+
 # The user path at `va`, made absolute against the working directory, as
 # searched_from with the effective ids. An empty path is the empty view.
 # Err is the errno: the copy's, ENAMETOOLONG, ELOOP or EACCES.
@@ -1098,7 +1109,7 @@ fn path_at(dirfd: u64, text: StrView, last: FinalLink, ids: Ids) -> Result<StrVi
 # fit a guest path. Every guest path a call names is looked up through here.
 # The path is a view into the vCPU's lookup buffers.
 fn searched_from(base: StrView, path: StrView, last: FinalLink, ids: Ids) -> Result<StrView, i64>
-    if names_parent(path)
+    if names_parent(path) or not root_view().eq("/")
         return walked_from(base, path, last, ids)
     let scratch: @&PathScratch = lookup_scratch()
     match scratch.found.set_absolute(base, path)
@@ -1127,15 +1138,18 @@ fn searched_from(base: StrView, path: StrView, last: FinalLink, ids: Ids) -> Res
 # searched_from for a path whose text does not say where it leads: one
 # with a `..`, the parent of whatever directory the walk has reached, and
 # one past GUEST_PATH_CAP until the walk follows its links and `..`s, as
-# LTP's loops are. Root walks too, refused nothing. The path the walk
-# reaches, its links followed, is the one the host is given.
+# LTP's loops are, and every path of a task under a chroot. Root walks
+# too, refused nothing. The path the walk reaches, its links followed, is
+# the one the host is given.
 fn walked_from(
     base: StrView, path: StrView, last: FinalLink, ids: Ids
 ) -> Result<StrView, i64>
     var links = HostLinks {}
     var search = GuestSearch { ids: ids }
     let room: @&PathWalk = @&lookup_scratch().walk
-    let walked: Result<Walk, PathError> = walk_long_path(room, @&links, @&search, base, path, last)
+    let walked: Result<Walk, PathError> = walk_under_root(
+        room, @&links, @&search, root_view(), base, path, last
+    )
     if doomed()
         return Err(EINTR)
     match walked
@@ -2969,6 +2983,9 @@ fn object_stat(slot: i64, statbuf: StatTarget) -> i64
                 Master => synth_stat(Node.DevPtmx, statbuf)
                 Slave => pts_stat(open.pty, statbuf)
         None => pass
+    if is_link_fd(slot)
+        let n: i64 = path_of_slot(slot)
+        return if n < 0 then n else stat_copied(NATIVE_LSTAT, n, statbuf)
     var raw: [144]u8 = [0; 144]
     let id: i64 = g_fds.object_of(slot).unwrap_or(-1)
     let size: u64 = match memory_file(id)
@@ -3392,13 +3409,32 @@ fn install_opened(obj: Obj, n: i64, flags: u64) -> i64
             let _freed: bool = release_object(id)
             fd_errno(fail)
 
+# Whether `slot` names a symbolic link itself, opened with O_PATH and
+# O_NOFOLLOW.
+fn is_link_fd(slot: i64) -> bool
+    let id: i64 = match g_fds.object_of(slot)
+        Some(found) => found
+        None => return false
+    match g_objs.get(id)
+        Some(obj) =>
+            match obj
+                Link => true
+                Memory | Event | Timer | Signal | Mqueue | Uring | Fifo | Pty => false
+        None => false
+
+# The path `slot` was opened as, copied into g_path: its length, or an errno.
+fn path_of_slot(slot: i64) -> i64
+    match g_fds.copy_path(slot, g_path)
+        Ok(n) => if n <= 0 then ENOENT else n
+        Err(fail) => fd_errno(fail)
+
 # The FIFO open `slot` names, or None when it is no FIFO's descriptor.
 fn fifo_at(slot: i64) -> Option<FifoOpen>
     let id: i64 = g_fds.object_of(slot)?
     let obj: Obj = g_objs.get(id)?
     match obj
         Fifo(open) => Some(open)
-        Memory | Event | Timer | Signal | Mqueue | Uring | Pty => None
+        Memory | Event | Timer | Signal | Mqueue | Uring | Pty | Link => None
 
 # Task `slot`'s open of a FIFO under way, given up: its end goes.
 fn drop_opening(slot: i64)
@@ -3470,6 +3506,13 @@ fn open_copied(n: i64, flags: u64, mode: u64) -> i64
 # through it would make a plain file where the node is.
 fn open_host_or_link(n: i64, flags: u64, mode: u64) -> i64
     let follows: bool = (flags & O_NOFOLLOW) == 0
+    if (flags & (O_PATH | O_NOFOLLOW | O_DIRECTORY)) == (O_PATH | O_NOFOLLOW)
+        let host: PathBuf = match host_of(n)
+            Ok(hp) => hp
+            Err(e) => return e
+        if is_link(@host)
+            # O_PATH ignores the flags about reading and writing.
+            return install_opened(Obj.Link, n, flags & O_CLOEXEC)
     if follows and (flags & O_CREAT) != 0
         match linked_node(n)
             Some(hit) => return open_linked(@hit, flags, mode)
@@ -5413,7 +5456,10 @@ fn linux_getrandom(va: u64, len: u64, flags: u64) -> i64
 fn readlink_at(dirfd: u64, path_va: u64, buf_va: u64, bufsiz: u64) -> i64
     if bufsiz == 0
         return EINVAL
-    let n: i64 = resolve_user(dirfd, path_va, FinalLink.Keep)
+    var n: i64 = resolve_user(dirfd, path_va, FinalLink.Keep)
+    # An empty path is the link `dirfd` itself names.
+    if n == 0 and is_link_fd(fd_slot(dirfd))
+        n = path_of_slot(fd_slot(dirfd))
     if n < 0
         return n
     if n == 0
@@ -5550,7 +5596,7 @@ fn linux_lseek(fd: u64, offset: u64, whence: u64) -> i64
         FdKind.Stdio | FdKind.Pipe | FdKind.Socket | FdKind.Epoll => ESPIPE
         FdKind.Synth => seek_synth(slot, offset, whence)
         FdKind.Host =>
-            if whence > 2
+            if whence > SEEK_HOLE
                 return EINVAL
             let host: i64 = g_fds.host_of(slot)
             if host < 0
@@ -6222,10 +6268,13 @@ fn statfs_copied(n: i64, va: u64) -> i64
         return got
     copy_to_user_at(va, @g_space, 0, STATFS_BYTES)
 
-# The working directory in the guest's view, with its NUL. The value is
-# the bytes written. ERANGE when `size` cannot hold them.
+# The working directory as the task's root sees it, with its NUL. The value
+# is the bytes written. ERANGE when `size` cannot hold them.
 fn linux_getcwd(va: u64, size: u64) -> i64
-    let cwd: StrView = cwd_view()
+    let seen: PathBuf = match seen_from_root(root_view(), cwd_view())
+        Ok(p) => p
+        Err(_) => return ENAMETOOLONG
+    let cwd: StrView = seen.view()
     let need: i64 = cwd.len + 1
     if size < (need as u64)
         return ERANGE
@@ -6239,31 +6288,55 @@ fn linux_getcwd(va: u64, size: u64) -> i64
         return copied
     need
 
-# Make the guest directory g_path[0..n] the task's working directory, by
-# its one name: reached through a link, getcwd names where the link leads.
-# ENOTDIR when it names anything else, EACCES when the task may not search
-# it.
-fn enter_dir(n: i64) -> i64
-    let host: PathBuf = match host_of(n)
-        Ok(hp) => hp
-        Err(e) => return e
+# The one name of the guest directory g_path[0..n]: where a link leads, when
+# that is how it was reached. ENOTDIR when it names anything else, EACCES
+# when the task may not search it. A view into the vCPU's lookup buffers.
+fn searchable_dir(n: i64) -> Result<StrView, i64>
+    let host: PathBuf = host_of(n)?
     let got: i64 = hypercall(NATIVE_STAT, @host.bytes[0] as i64, host.len, @g_stat as i64, 0)
     if got < 0
-        return got
+        return Err(got)
     match g_stat.kind
         FileKind.Dir => pass
-        FileKind.None | FileKind.File | FileKind.Console | FileKind.Pipe => return ENOTDIR
-        FileKind.Pty | FileKind.Symlink | FileKind.Null => return ENOTDIR
+        FileKind.None | FileKind.File | FileKind.Console | FileKind.Pipe => return Err(ENOTDIR)
+        FileKind.Pty | FileKind.Symlink | FileKind.Null => return Err(ENOTDIR)
     if not file_allows(n, g_stat.perm, Target.Directory, X_OK)
-        return EACCES
+        return Err(EACCES)
     var links = HostLinks {}
     let walk: @&PathWalk = @&lookup_scratch().walk
-    let one: StrView = match resolved_path(walk, @&links, bytes_view(g_path, n), FinalLink.Follow)
-        Ok(p) => p
-        Err(_) => return ENAMETOOLONG
-    match g_tasks[g_cur].cwd.set(one)
-        Ok(_) => 0
-        Err(_) => ENAMETOOLONG
+    match resolved_path(walk, @&links, bytes_view(g_path, n), FinalLink.Follow)
+        Ok(one) => Ok(one)
+        Err(_) => Err(ENAMETOOLONG)
+
+# Make the guest directory g_path[0..n] the task's working directory.
+fn enter_dir(n: i64) -> i64
+    match searchable_dir(n)
+        Ok(dir) =>
+            match g_tasks[g_cur].cwd.set(dir)
+                Ok(_) => 0
+                Err(_) => ENAMETOOLONG
+        Err(e) => e
+
+# chroot(2): the directory becomes the task's `/`, and its working directory
+# stays where it is. EPERM without CAP_SYS_CHROOT, once the path is found.
+fn linux_chroot(path_va: u64) -> i64
+    if not task_ok(g_cur)
+        return ESRCH
+    let n: i64 = match user_path(path_va, FinalLink.Follow)
+        Ok(p) => keep_view(p)
+        Err(e) => e
+    if n < 0
+        return n
+    if n == 0
+        return ENOENT
+    match searchable_dir(n)
+        Ok(dir) =>
+            if not creds_now().capable(Cap.SysChroot)
+                return EPERM
+            match g_tasks[g_cur].root.set(dir)
+                Ok(_) => 0
+                Err(_) => ENAMETOOLONG
+        Err(e) => e
 
 fn linux_chdir(path_va: u64) -> i64
     if not task_ok(g_cur)
@@ -10757,6 +10830,7 @@ fn linux_fork(ask: ForkAsk) -> i64
             g_tasks[g_cur].regs.rax = pid as u64
     g_tasks[child].regs = regs
     g_tasks[child].cwd = g_tasks[g_cur].cwd
+    g_tasks[child].root = g_tasks[g_cur].root
     g_tasks[child].exe = g_tasks[g_cur].exe
     copy_handlers(child, g_cur)
     inherit(child, g_cur)
@@ -12775,9 +12849,11 @@ fn exec_path(path_va: u64, argv_va: u64, envp_va: u64) -> i64
             let placed: i64 = script_argv(@sb, given.view())
             if placed < 0
                 return placed
-            exe_n = sb.interp.len
-            for i in 0..exe_n
-                g_path[i] = sb.interp.get(i)
+            exe_n = match interp_path(sb.interp)
+                Ok(runs) => keep_view(runs)
+                Err(e) => e
+            if exe_n < 0
+                return exe_n
             program = match open_program(bytes_view(g_path, exe_n))
                 Ok(p) => p
                 Err(e) => return e
@@ -13788,6 +13864,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].anon = *g_anon
             g_tasks[child].regs = regs
             g_tasks[child].cwd = g_tasks[g_cur].cwd
+            g_tasks[child].root = g_tasks[g_cur].root
             g_tasks[child].exe = g_tasks[g_cur].exe
             copy_handlers(child, g_cur)
             inherit(child, g_cur)
@@ -14357,7 +14434,7 @@ fn object_key(id: i64) -> WaitKey
             match obj
                 Event => WaitKey.Object(id)
                 Fifo(open) => WaitKey.Pipe(open.pipe)
-                Timer | Signal | Memory | Mqueue | Uring | Pty => WaitKey.Anything
+                Timer | Signal | Memory | Mqueue | Uring | Pty | Link => WaitKey.Anything
         None => WaitKey.Anything
 
 # How many of the first `nfds` entries of g_pfds have an event to report.
@@ -14428,7 +14505,7 @@ fn object_edges(id: i64) -> Edges
                 Mqueue(q, _) => own.plus(g_queues[q].edges)
                 Uring(ring) => own.plus(Edges { input: ring_completions(ring), output: 0 })
                 Signal => own.plus(g_signal_edges)
-                Memory | Event | Timer => own
+                Memory | Event | Timer | Link => own
         None => own
 
 # Socket `id` took what the host had for it, or was told to wait: what is
@@ -14465,7 +14542,7 @@ fn is_memory(id: i64) -> bool
         Some(obj) =>
             match obj
                 Memory => true
-                Event | Timer | Signal | Mqueue | Uring | Fifo | Pty => false
+                Event | Timer | Signal | Mqueue | Uring | Fifo | Pty | Link => false
         None => false
 
 fn linux_epoll_create(flags: u64) -> i64
@@ -18790,7 +18867,7 @@ fn memory_file(id: i64) -> Option<MemoryFile>
     let obj: Obj = g_objs.get(id)?
     match obj
         Memory(file) => Some(file)
-        Event | Timer | Signal | Mqueue | Uring | Fifo | Pty => None
+        Event | Timer | Signal | Mqueue | Uring | Fifo | Pty | Link => None
 
 # The page of `file` holding byte `at`, below MEMORY_LIMIT: 0 when there
 # is none. With `allocate`, a missing page is made, the file holding one
@@ -18863,7 +18940,7 @@ fn release_object(id: i64) -> bool
                 Memory =>
                     g_maps.forget_object(id)
                     give_back(obj)
-                Fifo | Pty | Event | Timer | Signal => give_back(obj)
+                Fifo | Pty | Event | Timer | Signal | Link => give_back(obj)
         None => pass
     true
 
@@ -18874,7 +18951,7 @@ fn give_back(obj: Obj)
         Memory(file) => release_memory(file)
         Fifo(open) => release_fifo(open.pipe, open.end)
         Pty(open) => release_pty(open)
-        Uring | Mqueue | Event | Timer | Signal => pass
+        Uring | Mqueue | Event | Timer | Signal | Link => pass
 
 # A file's hold on its page `gpa`, at offset `off`, dropped: the mappings
 # of memfd `owner` fault with SIGBUS on it from now on. A page one of them
@@ -19469,7 +19546,7 @@ fn timer_of(fd: u64) -> Result<(i64, TimerFd), i64>
         Some(obj) =>
             match obj
                 Timer(t) => Ok((id, t))
-                Event | Signal | Memory | Mqueue | Uring | Fifo | Pty => Err(EINVAL)
+                Event | Signal | Memory | Mqueue | Uring | Fifo | Pty | Link => Err(EINVAL)
         None => Err(EBADF)
 
 fn timespec_ns(raw: [u8], at: i64) -> Option<u64>
@@ -19767,7 +19844,7 @@ fn linux_signalfd(fd: u64, mask_va: u64, size: u64, flags: u64) -> i64
         Some(obj) =>
             match obj
                 Signal => g_objs.set(id, Obj.Signal(mask))
-                Event | Timer | Memory | Mqueue | Uring | Fifo | Pty => return EINVAL
+                Event | Timer | Memory | Mqueue | Uring | Fifo | Pty | Link => return EINVAL
         None => return EBADF
     fd as i64
 
@@ -19878,7 +19955,7 @@ fn read_object(slot: i64, va: u64, count: u64) -> i64
                     0
                 None => would_block(id)
         Memory(file) => memory_io(id, file, va, count, false)
-        Mqueue | Uring => EINVAL
+        Mqueue | Uring | Link => EINVAL
         Fifo(open) =>
             if open.end == PIPE_WRITE
                 return EBADF
@@ -19912,7 +19989,7 @@ fn write_object(slot: i64, va: u64, count: u64) -> i64
                         ObjError.Invalid => EINVAL
                         ObjError.WouldBlock => counter_block(id)
         Memory(file) => memory_io(id, file, va, count, true)
-        Timer | Signal | Mqueue | Uring => EINVAL
+        Timer | Signal | Mqueue | Uring | Link => EINVAL
         Fifo(open) =>
             if open.end == PIPE_READ
                 return EBADF
@@ -19926,7 +20003,7 @@ fn object_ready(id: i64) -> (bool, bool)
             match obj
                 Uring(ring) => (ring_has_completion(ring), true)
                 Mqueue(q, _) => (not g_queues[q].empty(), not g_queues[q].full())
-                Memory => (true, true)
+                Memory | Link => (true, true)
                 Event(ev) => (ev.readable(), ev.writable())
                 Timer(t) => (t.due(now_ns(t.clock)), false)
                 Signal(mask) =>
@@ -19954,7 +20031,7 @@ fn stream_revents(obj: Obj) -> u8
     match obj
         Fifo(open) => fifo_revents(open)
         Pty(open) => g_ptys[open.pty].revents(open.side)
-        Memory | Mqueue | Uring | Event | Timer | Signal => 0
+        Memory | Mqueue | Uring | Event | Timer | Signal | Link => 0
 
 # The hangup and error bits of object `id`, which poll reports unasked.
 fn object_hangup(id: i64) -> u8
@@ -19995,7 +20072,7 @@ fn poll_timer_ns(nfds: i64, unwatched: bool) -> Option<u64>
                                         if better
                                             soonest = Some(ns)
                                     None => pass
-                            Event | Signal | Memory | Mqueue | Uring | Fifo | Pty => pass
+                            Event | Signal | Memory | Mqueue | Uring | Fifo | Pty | Link => pass
                     None => pass
             None => pass
     soonest
@@ -20010,6 +20087,7 @@ fn object_fcntl(id: i64, cmd: u64, arg: u64) -> Option<i64>
                     # An end's number is its access mode.
                     Fifo(open) => return Some(open.end | nb)
                     Pty(open) => return Some(open.access | nb)
+                    Link => return Some((O_PATH | O_NOFOLLOW) as i64)
                     Memory | Uring | Event | Timer | Signal => pass
             None => pass
         return Some(O_RDWR_FLAG | nb)
@@ -20021,7 +20099,7 @@ fn object_fcntl(id: i64, cmd: u64, arg: u64) -> Option<i64>
             Some(obj) =>
                 match obj
                     Fifo(open) => Some(pipe_size_fcntl(open.pipe, cmd, arg))
-                    Memory | Uring | Event | Timer | Signal | Mqueue | Pty => Some(EBADF)
+                    Memory | Uring | Event | Timer | Signal | Mqueue | Pty | Link => Some(EBADF)
             None => Some(EBADF)
     None
 
@@ -20056,7 +20134,7 @@ fn pty_of(id: i64) -> Option<PtyOpen>
     let obj: Obj = g_objs.get(id)?
     match obj
         Pty(open) => Some(open)
-        Memory | Event | Timer | Signal | Mqueue | Uring | Fifo => None
+        Memory | Event | Timer | Signal | Mqueue | Uring | Fifo | Link => None
 
 # The terminal's end `slot` names, or None for any other descriptor.
 fn pty_at(slot: i64) -> Option<PtyOpen>
@@ -21655,6 +21733,187 @@ fn linux_sendfile(out_fd: u64, in_fd: u64, offset: u64, count: u64) -> i64
         store_user_u64(offset, (start + done) as u64)
     if moved < 0 then moved else done
 
+# The regular host file `slot` names, for copy_file_range: EISDIR for a
+# directory, EINVAL for anything else.
+fn copied_file(slot: i64) -> Result<i64, i64>
+    match g_fds.kind_of(slot)
+        Empty => return Err(EBADF)
+        Host => pass
+        Stdio | Pipe | Socket | Synth | Epoll | Object => return Err(EINVAL)
+    let host: i64 = g_fds.host_of(slot)
+    let got: i64 = hypercall(NATIVE_FSTAT, host, @g_stat as i64, 0, 0)
+    if got < 0
+        return Err(got)
+    match g_stat.kind
+        File => Ok(host)
+        Dir => Err(EISDIR)
+        None | Console | Pipe | Pty | Symlink | Null => Err(EINVAL)
+
+# Where one end of a copy_file_range is: at the offset the user keeps at
+# `va`, or for None at the descriptor's position.
+struct CopyEnd
+    host: i64
+    va: u64
+    from: Option<u64>       # the offset the call started at
+
+impl CopyEnd
+    # The end on `host` whose offset is at `va`, 0 for the position, in a call
+    # that has copied `done` bytes. The user's offset is kept up with the
+    # copy, so a call that runs again starts `done` before it.
+    fn at(host: i64, va: u64, done: u64) -> Result<CopyEnd, i64>
+        if va == 0
+            return Ok(CopyEnd { host: host, va: va, from: None })
+        let now: u64 = load_user_u64(va)?
+        if now > (I64_MAX as u64) or now < done
+            return Err(EINVAL)
+        Ok(CopyEnd { host: host, va: va, from: Some(now - done) })
+
+    # file_call's `at` for the bytes `done` in: -1 is its word for the position.
+    fn place(self: @CopyEnd, done: u64) -> i64
+        match self.from
+            Some(start) => (start + done) as i64
+            None => -1
+
+    # The user's offset once `done` bytes are copied.
+    fn keep(self: @CopyEnd, done: u64) -> Result<(), i64>
+        match self.from
+            Some(start) =>
+                let stored: i64 = store_user_u64(self.va, start + done)
+                if stored < 0 then Err(stored) else Ok(())
+            None => Ok(())
+
+# copy_file_range(2). One that fails has copied nothing.
+fn linux_copy_file_range(
+    in_fd: u64, in_va: u64, out_fd: u64, out_va: u64, len: u64, flags: u64
+) -> i64
+    let copied: i64 = copy_host_file(in_fd, in_va, out_fd, out_va, len, flags)
+    if copied < 0
+        g_tasks[g_cur].write_done = 0
+    copied
+
+# copy_file_range between two host files, as far as the end of the source.
+# The bytes go through the task's own stage, so a write that waits still has
+# them when the call runs again; write_done is what it has copied.
+fn copy_host_file(
+    in_fd: u64, in_va: u64, out_fd: u64, out_va: u64, len: u64, flags: u64
+) -> i64
+    if (flags as u32) != 0
+        return EINVAL
+    let input: i64 = fd_slot(in_fd)
+    let output: i64 = fd_slot(out_fd)
+    let first: bool = own_call().is_none()
+    var source: i64 = g_fds.host_of(input)
+    var target: i64 = g_fds.host_of(output)
+    # A host file with a call under way answers nothing else.
+    if first
+        source = match copied_file(input)
+            Ok(host) => host
+            Err(e) => return e
+        target = match copied_file(output)
+            Ok(host) => host
+            Err(e) => return e
+        if not g_fds.may_read(input) or not g_fds.may_write(output) or g_fds.appends(output)
+            return EBADF
+    let done: u64 = g_tasks[g_cur].write_done
+    let from: CopyEnd = match CopyEnd.at(source, in_va, done)
+        Ok(end) => end
+        Err(e) => return e
+    let to: CopyEnd = match CopyEnd.at(target, out_va, done)
+        Ok(end) => end
+        Err(e) => return e
+    if first and done == 0
+        match copy_overlaps(@from, @to, input, output, len)
+            Some(meet) =>
+                if meet
+                    return EINVAL
+            None => return 0
+    let most: u64 = if len > COPY_MAX then COPY_MAX else len
+    let want: u64 = match to.from
+        Some(start) => copy_room(start, most, I64_MAX as u64).unwrap_or(0)
+        None => most
+    let room: u64 = match size_limited(output, want, to.from)
+        Bytes(n) => n
+        Refused => return EFBIG
+        Waits => return 0
+    copy_range(@from, @to, room)
+
+# The most one copy_file_range moves, Linux's MAX_RW_COUNT.
+const COPY_MAX: u64 = 0x7FFF_F000
+
+# Whether two host descriptors have one file open.
+fn is_same_file(a: i64, b: i64) -> bool
+    let file: u64 = match g_cache.file_of(a)
+        Some(known) => known
+        None => return a == b
+    match g_cache.file_of(b)
+        Some(other) => other == file
+        None => false
+
+# Whether the two ranges share a byte of one file. None when the task waits
+# for its turn to ask a descriptor's position.
+fn copy_overlaps(from: @CopyEnd, to: @CopyEnd, input: i64, output: i64, len: u64) -> Option<bool>
+    if not is_same_file(from.host, to.host)
+        return Some(false)
+    let start: u64 = copy_start(from)?
+    let end: u64 = copy_start(to)?
+    Some(ranges_meet(start, end, len))
+
+# The offset `end` starts at. None when the task waits for its turn.
+fn copy_start(end: @CopyEnd) -> Option<u64>
+    match end.from
+        Some(off) => Some(off)
+        None =>
+            if not has_turn(end.host)
+                return None
+            Some(hypercall(NATIVE_LSEEK, end.host, 0, SEEK_CUR, 0) as u64)
+
+# Copy up to `count` bytes, going on from write_done. The count, or an errno
+# when none was copied.
+fn copy_range(from: @CopyEnd, to: @CopyEnd, count: u64) -> i64
+    var done: u64 = g_tasks[g_cur].write_done
+    g_tasks[g_cur].write_done = 0
+    while done < count
+        let moved: i64 = match copy_piece(from, to, done, count - done)
+            Some(n) => n
+            None =>
+                g_tasks[g_cur].write_done = done
+                return 0
+        if moved <= 0
+            return if done == 0 then moved else done as i64
+        done += moved as u64
+        if from.keep(done).is_err() or to.keep(done).is_err()
+            return EFAULT
+    done as i64
+
+# The length of the current task's write under way, whose bytes its stage
+# still holds.
+fn staged_write() -> Option<u64>
+    let call: FileCall = own_call()?
+    if call.kind == HostCall.Write then Some(call.len) else None
+
+# Copy one stage of the `left` bytes that follow the first `done`: how many
+# it moved, 0 at the source's end, or an errno. None when the task waits.
+fn copy_piece(from: @CopyEnd, to: @CopyEnd, done: u64, left: u64) -> Option<i64>
+    let buf: [u8] = stage_data(g_cur)
+    let gpa: u64 = @buf[0] as u64
+    let read: u64 = match staged_write()
+        Some(n) => n
+        None =>
+            let ask: u64 = if left < (buf.len as u64) then left else buf.len as u64
+            let got: i64 = file_call(HostCall.Read, from.host, gpa, ask, from.place(done))?
+            # The source is not held while the target takes the bytes.
+            drop_file_call(g_cur)
+            if got <= 0
+                return Some(got)
+            got as u64
+    let wrote: i64 = file_call(HostCall.Write, to.host, gpa, read, to.place(done))?
+    drop_file_call(g_cur)
+    let kept: i64 = if wrote < 0 then 0 else wrote
+    if from.va == 0 and kept < (read as i64)
+        # The position goes back over what was read and not written.
+        let _ = hypercall(NATIVE_LSEEK, from.host, kept - (read as i64), SEEK_CUR, 0)
+    Some(wrote)
+
 # Whether the guest may read `n` bytes at `va`.
 fn user_readable(va: u64, n: u64) -> bool
     var done: u64 = 0
@@ -21706,9 +21965,11 @@ fn linux_xattr(
         Ok(n) => n
         Err(e) => e.errno()
 
-fn io_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<i64>
+fn io_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> Option<i64>
     if nr == LINUX_SENDFILE
         return Some(linux_sendfile(a1, a2, a3, a4))
+    if nr == LINUX_COPY_FILE_RANGE
+        return Some(linux_copy_file_range(a1, a2, a3, a4, a5, a6))
     if nr == LINUX_PREAD64
         return Some(at_offset(a1, a4, a2, a3, false))
     if nr == LINUX_PWRITE64
@@ -21847,8 +22108,12 @@ fn net_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) ->
 fn refuses_path_fd(nr: u64, args: [u64]) -> bool
     match opened_fds(nr, args)
         Neither => false
-        One(fd) => g_fds.is_path_only(fd_slot(fd))
-        Two(a, b) => g_fds.is_path_only(fd_slot(a)) or g_fds.is_path_only(fd_slot(b))
+        One(fd) => names_only(fd_slot(fd))
+        Two(a, b) => names_only(fd_slot(a)) or names_only(fd_slot(b))
+
+# Whether `slot` was opened with O_PATH: a file, or a link itself.
+fn names_only(slot: i64) -> bool
+    g_fds.is_path_only(slot) or is_link_fd(slot)
 
 fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) -> i64
     if refuses_path_fd(nr, [a1, a2, a3, a4, a5, a6])
@@ -22079,6 +22344,8 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return linux_chdir(a1)
     if nr == LINUX_FCHDIR
         return linux_fchdir(a1)
+    if nr == LINUX_CHROOT
+        return linux_chroot(a1)
     if nr == LINUX_CLOCK_GETTIME or nr == LINUX_CLOCK_GETRES
         return linux_clock(a1, a2, nr == LINUX_CLOCK_GETRES)
     if nr == LINUX_GETTIMEOFDAY
@@ -22145,7 +22412,7 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     match container_syscall(nr, a1, a2, a3, a4, a5)
         Some(r) => return r
         None => pass
-    match io_syscall(nr, a1, a2, a3, a4, a5)
+    match io_syscall(nr, a1, a2, a3, a4, a5, a6)
         Some(r) => return r
         None => pass
     let net: Option<i64> = net_syscall(nr, a1, a2, a3, a4, a5, a6)
@@ -22636,6 +22903,11 @@ fn load_segment(fd: i64, vaddr: u64, offset: u64, filesz: u64, memsz: u64) -> bo
             true
         None => false
 
+# Where the interpreter a program or a script names as `name` is: under the
+# task's root, as Linux looks it up. A view into the vCPU's lookup buffers.
+fn interp_path(name: StrView) -> Result<StrView, i64>
+    searched_from("/", name, FinalLink.Follow, Ids.Effective)
+
 # The interpreter whose NUL-terminated path is `name`. ENOEXEC when the path
 # is empty or not terminated, else why the file does not open; EIO for an
 # empty file, whose header Linux fails to read before the exec commits.
@@ -22643,7 +22915,11 @@ fn open_interp(name: [u8]) -> Result<Program, i64>
     let n: i64 = name.len - 1
     if n < 1 or name[n] != 0
         return Err(ENOEXEC)
-    let interp: Program = open_program(bytes_view(name, n))?
+    # A copy: open_program looks paths up in the same buffers.
+    let found: PathBuf = match PathBuf.from(interp_path(bytes_view(name, n))?)
+        Ok(p) => p
+        Err(_) => return Err(ENAMETOOLONG)
+    let interp: Program = open_program(found.view())?
     if interp.file_len == 0
         return Err(EIO)
     Ok(interp)

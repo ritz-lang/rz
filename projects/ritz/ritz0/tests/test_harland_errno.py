@@ -31,7 +31,7 @@ RITZLIB_SYS = RITZ_ROOT / "ritzlib" / "sys.ritz"
 # Variant -> Linux errno number. A syscall returns -errno, so the variant's
 # discriminant is the negation. Renumbering one is an ABI break.
 LINUX = {
-    "Perm": 1, "NoEnt": 2, "Srch": 3, "Io": 5, "TooBig": 7, "NoExec": 8,
+    "Perm": 1, "NoEnt": 2, "Srch": 3, "Io": 5, "NxIo": 6, "TooBig": 7, "NoExec": 8,
     "BadF": 9, "Child": 10, "Again": 11, "NoMem": 12, "Acces": 13, "Fault": 14,
     "Busy": 16, "Exist": 17, "Xdev": 18, "NoDev": 19, "NotDir": 20, "IsDir": 21, "Inval": 22,
     "NFile": 23, "MFile": 24, "NotTy": 25, "FBig": 27, "NoSpc": 28, "RoFs": 30, "MLink": 31, "Pipe": 32, "Range": 34, "NameTooLong": 36,
@@ -42,7 +42,7 @@ LINUX = {
 
 # Variant -> ritzlib/sys.ritz constant name, for the ones ritzlib declares.
 RITZLIB_NAME = {
-    "Perm": "EPERM", "NoEnt": "ENOENT", "Srch": "ESRCH", "Io": "EIO",
+    "Perm": "EPERM", "NoEnt": "ENOENT", "Srch": "ESRCH", "Io": "EIO", "NxIo": "ENXIO",
     "NoExec": "ENOEXEC", "BadF": "EBADF", "Child": "ECHILD", "Again": "EAGAIN",
     "NoMem": "ENOMEM", "Acces": "EACCES", "Fault": "EFAULT", "Busy": "EBUSY", "Exist": "EEXIST", "Xdev": "EXDEV", "NoDev": "ENODEV",
     "NotDir": "ENOTDIR", "IsDir": "EISDIR", "Inval": "EINVAL", "NFile": "ENFILE", "MFile": "EMFILE",
