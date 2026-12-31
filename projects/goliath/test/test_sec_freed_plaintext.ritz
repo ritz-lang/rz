@@ -1,0 +1,112 @@
+# What a sealed dataset's writes and reads leave in freed memory. Once its
+# key is unloaded nothing of its files may be in the process's heap, in use
+# or freed (heap_scan.ritz looks for bytes_of's pattern there).
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.secret_bytes { SecretBytes }
+import ritzlib.strview { StrView, strview_from_bytes }
+import goliath.file_data { file_create, file_write, symlink_write, inode_create }
+import goliath.file_records { FileError }
+import goliath.inode { InodeKind }
+import goliath.record { RecordSize }
+import test.support.file_volume { at, bytes_of, owner }
+import test.support.heap_scan { heap_holds_pattern, sealed_home }
+import test.support.homes { T2, Vol, ok }
+
+# Past every inode number the volume gave out.
+const INO: u64 = 900
+# A seed whose first bytes hold no '/': a name.
+const NAME_SEED: i64 = 99
+const NAME_LEN: i64 = 60
+
+# bytes_of, wiped when the test is done with it.
+fn pattern(len: i64, seed: i64) -> SecretBytes
+    SecretBytes.from_vec(bytes_of(len, seed))
+
+[[test_helper]]
+fn stored<T>(r: Result<T, FileError>)
+    assert r.is_ok(), "the operation runs"
+
+[[test_helper]]
+fn write_file(v: @&Vol, len: i64)
+    let data: SecretBytes = pattern(len, 4)
+    ok(v.write("/f", data.view(), None, false, T2))
+
+# The scan's oracle: it finds a pattern in use, and one a plain Vec freed.
+[[test_helper]]
+fn free_a_pattern()
+    let data: Vec<u8> = bytes_of(300, 1)
+    assert heap_holds_pattern(), "the scan sees bytes in use"
+    assert data.len() == 300, "300 bytes"
+
+[[test]]
+fn test_heap_scan_sees_a_freed_vec_and_no_wiped_one() -> i32
+    if true
+        let wiped: SecretBytes = pattern(300, 1)
+        assert wiped.len() == 300, "300 bytes"
+    assert not heap_holds_pattern(), "a wiped buffer is gone"
+    free_a_pattern()
+    assert heap_holds_pattern(), "a freed one is not"
+    0
+
+# A file of records written, its log records committed, the key unloaded.
+[[test]]
+fn test_log_refuses_to_leave_a_committed_write_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    write_file(@&v, 9000)
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no byte of the file is in memory"
+    0
+
+# The same with the log written by a sync first, sealed from its payload buffer.
+[[test]]
+fn test_log_refuses_to_leave_a_synced_write_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    write_file(@&v, 9000)
+    ok(v.sync())
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no byte of the file is in memory"
+    0
+
+# A small file's bytes, inline in its inode, written past the log.
+[[test]]
+fn test_inline_file_refuses_to_leave_its_bytes_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    if true
+        let data: SecretBytes = pattern(1000, 4)
+        stored(file_create(v.groups(), INO, @owner(), at(1)))
+        stored(file_write(v.groups(), INO, 0, data.view(), at(2), RecordSize.standard()))
+        stored(file_write(v.groups(), INO, 500, data.view(), at(3), RecordSize.standard()))
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no byte of the file is in memory"
+    0
+
+# A symbolic link's target, stored and read back past the log.
+[[test]]
+fn test_symlink_refuses_to_leave_its_target_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    if true
+        let target: SecretBytes = pattern(1000, 4)
+        stored(inode_create(v.groups(), INO, InodeKind.Symlink, 0, @owner(), at(1)))
+        stored(symlink_write(v.groups(), INO, target.view(), at(2)))
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "no byte of the target is in memory"
+    0
+
+# A name put in a directory, listed and taken out again.
+[[test]]
+fn test_directory_refuses_to_leave_a_name_in_freed_memory() -> i32
+    var v: Vol = sealed_home()
+    if true
+        let raw: SecretBytes = pattern(NAME_LEN, NAME_SEED)
+        let bytes: [u8] = raw.view()
+        bytes[0] = '/'
+        let path: StrView = strview_from_bytes(bytes)
+        ok(v.make_dir(path, 0x1ED, T2))
+        assert v.commit().is_ok(), "commit"
+        ok(v.remove_dir(path, T2))
+    ok(v.unload_key())
+    assert not heap_holds_pattern(), "the name is not in memory"
+    0
