@@ -2009,8 +2009,21 @@ fn specialize_fn_one_param(mono: @&MonoCtx, m: *Module, template: *FnDef, type_p
     if specialized.ret_ptr_array == null and subst_type == TypeKind.Array
         let at: Option<*Param> = ret_array_pointer_at(template, type_param_name_sv, subst_type_name)
         specialized.ret_ptr_array = at.unwrap_or(null)
+    # And at T = `**[N]..E`, the `-> **[N]..E` a written one records.
+    let bare_t: bool = returns_bare_t(template, type_param_name_sv)
+    if specialized.ret_ptr_ptr == null and subst_type == TypeKind.Ptr and bare_t
+        match ptr_ptr_array_arg_tref(subst_type_name)
+            Some(tr) =>
+                specialized.ret_ptr_ptr = tr
+                specialized.return_type = TypeKind.PtrPtr
+                specialized.return_type_name = subst_type_name.skip(4)
+            None => pass
 
     return specialized
+
+# 1 if `template` returns its type parameter `param` itself, `-> T`.
+fn returns_bare_t(template: *FnDef, param: StrView) -> bool
+    template.return_type == TypeKind.Struct and name_is_type_param(template.return_type_name, param)
 
 # `param` points at the array a type argument spelled `arrN_E`
 # names (N, E, E's pointee and name), as a written `*[N]E` would; unchanged
@@ -2164,6 +2177,12 @@ fn clone_params_with_suffix(mono: @&MonoCtx, params: *Param, type_param_sv: StrV
     let cloned: *Param = compile_new<Param>()
     cloned.name = params.name
     cloned.param_ty = params.param_ty   # the parsed chain (none mutates it)
+    # A `**[N]T`'s (`***[N]T`'s) chain at T, which an untyped `let r = q`
+    # and `(**q)[i]` read.
+    let written: *TypeRef = params.param_ty
+    if written != null and written.kind == TypeKind.PtrPtr and names_array_under_ptrs(written)
+        cloned.param_ty = field_ty_at_instance(mono, written, type_param_sv, subst_type, subst_name_sv,
+                                               suffix_sv)
     cloned.param_type = substitute_type(params.param_type, type_param_sv, subst_type, subst_name_sv)
     cloned.param_type_name = params.param_type_name
     cloned.param_pointee_type = params.param_pointee_type
@@ -2275,6 +2294,15 @@ fn clone_params_with_suffix(mono: @&MonoCtx, params: *Param, type_param_sv: StrV
             borrow_take_ptr_ptr_arg(cloned, subst_type, subst_name_sv)
         else
             cloned.param_type_name = substitute_type_param_in_name(mono, cloned.param_type_name, type_param_sv, suffix_sv)
+
+    # A `**[N]T` names T as the element of the array two levels down.
+    let pp_array: bool = cloned.param_type == TypeKind.PtrPtr and cloned.param_pointee_array_size > 0
+    if pp_array and cloned.param_type_name.eq(type_param_sv)
+        if params.param_pointee_array_elem_type == TypeKind.Ptr
+            cloned.param_pointee_array_elem_pointee = subst_type   # `**[N]*T`
+        else
+            cloned.param_pointee_array_elem_type = subst_type
+        cloned.param_type_name = subst_name_sv
 
     # a `**T` param (any depth) records its innermost pointee as
     # TypeKind.Struct named "T"; concretize it as the `*T` case above does, so
@@ -2499,6 +2527,35 @@ fn clone_ptr_array_local_elem(s: *Stmt, cloned: *Stmt, type_param_sv: StrView, s
         cloned.var_pointee_array_elem_type = subst_type
     cloned.var_pointee_array_elem_name = subst_name_sv
 
+# 1 if the pointers of `tr` lead to an array.
+fn names_array_under_ptrs(tr: *TypeRef) -> bool
+    var t: *TypeRef = tr
+    while t != null and (t.kind == TypeKind.Ptr or t.kind == TypeKind.PtrPtr)
+        t = t.pointee
+    t != null and t.kind == TypeKind.Array
+
+# A typed `**[N]T` local names T only in its written type: its element, as a
+# `**[N]T` param's is, and that type at T.
+fn clone_ptr_ptr_array_local(mono: @&MonoCtx, s: *Stmt, cloned: *Stmt, type_param_sv: StrView,
+                             subst_type: TypeKind, subst_name_sv: StrView, suffix_sv: StrView)
+    let written: *TypeRef = s.var_ty
+    if s.var_type != TypeKind.PtrPtr or written == null or not is_ptr_ptr_array(written)
+        return
+    let elem: *TypeRef = written.pointee.pointee.elem
+    if elem == null
+        return
+    let to_t: bool = elem.pointee != null and elem.pointee.name.eq(type_param_sv)
+    if elem.kind == TypeKind.Struct and elem.name.eq(type_param_sv)
+        cloned.var_pointee_array_elem_type = subst_type
+    else if elem.kind == TypeKind.Ptr and to_t
+        cloned.var_pointee_array_elem_pointee = subst_type   # `**[N]*T`
+    else
+        return
+    let named: bool = not type_is_below_struct_nonptr(subst_type)
+    cloned.var_type_name = if named then subst_name_sv else strview_empty()
+    cloned.var_ty = field_ty_at_instance(mono, written, type_param_sv, subst_type, subst_name_sv,
+                                         suffix_sv)
+
 fn clone_stmt(mono: @&MonoCtx, s: *Stmt, type_param_sv: StrView, subst_type: TypeKind, subst_name_sv: StrView, suffix_sv: StrView) -> *Stmt
     let cloned: *Stmt = compile_new<Stmt>()
     *cloned = *s
@@ -2566,6 +2623,8 @@ fn clone_stmt(mono: @&MonoCtx, s: *Stmt, type_param_sv: StrView, subst_type: Typ
             else
                 cloned.var_type_name = s.var_type_name
             clone_ptr_array_local_elem(s, cloned, type_param_sv, subst_type, subst_name_sv)
+            clone_ptr_ptr_array_local(mono, s, cloned, type_param_sv, subst_type, subst_name_sv,
+                                      suffix_sv)
             # `var a: [N]T` at T = the argument, as a `[N]T` param is.
             # It kept `[N x %T]`, a placeholder struct, so `a[i]` loaded a `%T`.
             if s.var_type == TypeKind.Array and s.var_array_elem_type == TypeKind.Struct and s.var_type_name.eq(type_param_sv)
@@ -3132,6 +3191,19 @@ fn array_tref(count: i32, elem: *TypeRef, shape: *ArrayShape) -> *TypeRef
     t.elem = elem
     t.shape = shape
     t
+
+# The `**[N]..E` a type argument spells "ptr_" + `arrN_E` (the `*[N]..E`
+# one level down), as type_ptr_nd builds a written one; None for any other.
+fn ptr_ptr_array_arg_tref(name: StrView) -> Option<*TypeRef>
+    if not name.starts_with("ptr_")
+        return None
+    let mid: *TypeRef = leaf_tref(TypeKind.Ptr, strview_empty())
+    mid.pointee = array_arg_tref(name.skip(4))?
+    mid.inner_ref = InnerRef.Plain
+    let t: *TypeRef = leaf_tref(TypeKind.PtrPtr, strview_empty())
+    t.pointee = mid
+    t.inner_ref = InnerRef.Plain
+    Some(t)
 
 # An array's element of kind `kind`: a primitive, the struct `name`, or a
 # pointer to `pointee` (the struct `name` when that is a struct).

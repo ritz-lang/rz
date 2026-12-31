@@ -526,15 +526,15 @@ class ConstEvalPass:
             return
         try:
             size = self.evaluator.evaluate(type_node.size)
-            if size < 0:
-                self.errors.append(ConstEvalError(
-                    f"Array size cannot be negative: {size}"
-                ))
-                size = 0  # Use 0 to allow compilation to continue
-            type_node.size = size
         except ConstEvalError as e:
             self.errors.append(e)
             type_node.size = 0  # Use 0 to allow compilation to continue
+            return
+        if size < 0 or size > MAX_ARRAY_LEN:
+            self.errors.append(ConstEvalError(
+                f"{type_node.span}: error: array length is out of range (it must be 0 to {MAX_ARRAY_LEN})"))
+            size = 0
+        type_node.size = size
 
 
     def _fold_fill_count(self, fill: rast.ArrayFill) -> None:
