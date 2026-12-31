@@ -40,7 +40,9 @@ typedef unsigned char u8;
 #define SYS_listen 50
 #define SYS_getsockname 51
 #define SYS_setsockopt 54
+#define SYS_fork 57
 #define SYS_exit 60
+#define SYS_wait4 61
 #define SYS_setresuid 117
 #define SYS_clock_gettime 228
 #define SYS_accept4 288
@@ -53,6 +55,7 @@ typedef unsigned char u8;
 #define SOCK_NONBLOCK 0x800
 #define SOL_SOCKET 1
 #define SO_REUSEADDR 2
+#define SO_RCVTIMEO 20
 #define IPPROTO_ICMP 1
 #define IPPROTO_IPV6 41
 #define IPV6_V6ONLY 26
@@ -60,7 +63,6 @@ typedef unsigned char u8;
 #define EPERM 1
 #define EAGAIN 11
 #define ENODEV 19
-#define EADDRNOTAVAIL 99
 #define ENETUNREACH 101
 
 #define ICMP_ECHOREPLY 0
@@ -354,6 +356,8 @@ static i64 serve_loopback(const char *name, i64 lfd, u16 port, int size, struct 
     return a;
 }
 
+static i64 readable(i64 sock, i64 ms);
+
 static void inet6_servers(void) {
     int on = 1;
     int off = 0;
@@ -378,6 +382,15 @@ static void inet6_servers(void) {
     serve_loopback("0.0.0.0 serves 127.0.0.1", l4, 8600, sizeof(struct in4), &peer);
     r = sys6(SYS_accept4, l6, 0, 0, 0, 0, 0);
     result("[::] V6ONLY hears no IPv4", r == -EAGAIN, "ret", r);
+    struct in6 lo = any6(8600, 1);
+    i64 c = sys3(SYS_socket, AF_INET6, SOCK_STREAM, 0);
+    r = sys3(SYS_connect, c, (i64)&lo, sizeof lo);
+    i64 a = r == 0 && readable(l6, 5000) == 1 ? sys6(SYS_accept4, l6, 0, 0, 0, 0, 0) : r;
+    result("[::] V6ONLY serves [::1]", r == 0 && a >= 0, "ret", r ? r : a);
+    if (a >= 0) {
+        sys3(SYS_close, a, 0, 0);
+    }
+    sys3(SYS_close, c, 0, 0);
     sys3(SYS_close, l4, 0, 0);
     sys3(SYS_close, l6, 0, 0);
 
@@ -397,9 +410,9 @@ static void inet6_servers(void) {
 
     /* musl's getaddrinfo ranks an address by a datagram connect to it. */
     i64 d = sys3(SYS_socket, AF_INET6, SOCK_DGRAM, 0);
-    struct in6 lo = any6(65535, 1);
+    lo = any6(65535, 1);
     r = sys3(SYS_connect, d, (i64)&lo, sizeof lo);
-    result("connect ::1 is EADDRNOTAVAIL", r == -EADDRNOTAVAIL, "ret", r);
+    result("connect ::1", r == 0, "ret", r);
     struct in6 far = any6(65535, 1);
     far.addr[0] = 0x20;
     far.addr[1] = 0x01;
@@ -407,8 +420,6 @@ static void inet6_servers(void) {
     result("connect 2001::1 is ENETUNREACH", r == -ENETUNREACH, "ret", r);
     sys3(SYS_close, d, 0, 0);
 }
-
-static i64 readable(i64 sock, i64 ms);
 
 /* eth0's own address into sockaddr_in `to`, port `port`. */
 static int own_into(u8 *to, u16 port) {
@@ -458,6 +469,50 @@ static void port_picked_at_bind(void) {
     }
     sys3(SYS_close, c, 0, 0);
     sys3(SYS_close, l, 0, 0);
+}
+
+/* What a blocking recvfrom on `sock` reads once a child, `ms` later, sends
+ * `text` to `to` from a socket of `family`. */
+static i64 heard_late(i64 sock, int family, const void *to, int to_len, const char *text, struct in6 *from) {
+    i64 pid = sys3(SYS_fork, 0, 0, 0);
+    if (pid == 0) {
+        sys3(SYS_poll, 0, 0, 200);
+        i64 tx = sys3(SYS_socket, family, SOCK_DGRAM, 0);
+        i64 sent = sys6(SYS_sendto, tx, (i64)text, (i64)len(text), 0, (i64)to, to_len);
+        sys3(SYS_exit, sent == (i64)len(text) ? 0 : 1, 0, 0);
+    }
+    char buf[8] = {0};
+    int n = sizeof *from;
+    /* A lost datagram ends the read, not the run. */
+    i64 limit[2] = {5, 0};
+    sys6(SYS_setsockopt, sock, SOL_SOCKET, SO_RCVTIMEO, (i64)limit, sizeof limit, 0);
+    i64 got = sys6(SYS_recvfrom, sock, (i64)buf, sizeof buf, 0, (i64)from, (i64)&n);
+    sys6(SYS_wait4, pid, 0, 0, 0, 0, 0);
+    return got > 0 && buf[0] == text[0] && buf[got - 1] == text[got - 1] ? got : got > 0 ? -1000 - got : got;
+}
+
+/* One datagram socket on [::], whose port netd has too: a read that waits on
+ * both takes what comes from the guest itself, over either loopback, and
+ * what comes through netd, to eth0's address. */
+static void datagrams_from_both_sides(void) {
+    struct in6 any = any6(8602, 0);
+    struct in6 six = any6(8602, 1);
+    struct in4 four = at4(8602, 127, 1);
+    struct in6 from;
+    i64 d = sys3(SYS_socket, AF_INET6, SOCK_DGRAM, 0);
+    i64 r = sys3(SYS_bind, d, (i64)&any, sizeof any);
+    result("a datagram socket binds [::]", r == 0, "ret", r);
+    r = heard_late(d, AF_INET6, &six, sizeof six, "six", &from);
+    result("it hears [::1]", r == 3 && from.addr[15] == 1 && from.addr[12] == 0, "ret", r);
+    r = heard_late(d, AF_INET, &four, sizeof four, "four", &from);
+    result("and 127.0.0.1", r == 4 && mapped_loopback(from.addr), "ret", r);
+    u8 own[16];
+    int named = own_into(own, 8602);
+    r = named ? heard_late(d, AF_INET, own, sizeof own, "eth0", &from) : -1;
+    result("and eth0's address, through netd", r == 4 && from.addr[12] == own[4] && from.addr[15] == own[7], "ret", r);
+    r = heard_late(d, AF_INET6, &six, sizeof six, "again", &from);
+    result("and [::1] again", r == 5 && from.addr[15] == 1, "ret", r);
+    sys3(SYS_close, d, 0, 0);
 }
 
 /* The gateway of eth0's /16 into sockaddr_in `to`. */
@@ -609,6 +664,7 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
     }
     inet6_servers();
     port_picked_at_bind();
+    datagrams_from_both_sides();
     /* Last: it gives up root. */
     echoes();
     /* One write, so the verdict reaches a shared log whole. */

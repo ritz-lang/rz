@@ -4764,6 +4764,385 @@ static void test_dial_any_host(void) {
     sys1(SYS_close, rx);
 }
 
+#define AF_INET6_ 10
+#define STREAM_ 1
+#define DGRAM_ 2
+#define ENETUNREACH 101
+#define EADDRNOTAVAIL 99
+
+/* A sockaddr of either family, port in network order at 2, as both have it. */
+struct inet_name {
+    unsigned char raw[28];
+    int len;
+};
+
+static struct inet_name name4(unsigned char first, const struct inet_name *port_of) {
+    struct inet_name n = {{2, 0, 0, 0, first, 0, 0, first ? 1 : 0}, 16};
+    if (port_of) {
+        n.raw[2] = port_of->raw[2];
+        n.raw[3] = port_of->raw[3];
+    }
+    return n;
+}
+
+/* `::` or `::1` by `last`. */
+static struct inet_name name6(unsigned char last, const struct inet_name *port_of) {
+    struct inet_name n = {{AF_INET6_, 0}, 28};
+    n.raw[23] = last;
+    if (port_of) {
+        n.raw[2] = port_of->raw[2];
+        n.raw[3] = port_of->raw[3];
+    }
+    return n;
+}
+
+/* ::ffff:127.0.0.1 */
+static struct inet_name name_mapped(const struct inet_name *port_of) {
+    struct inet_name n = name6(1, port_of);
+    n.raw[18] = 0xff;
+    n.raw[19] = 0xff;
+    n.raw[20] = 127;
+    return n;
+}
+
+static int same_addr(const struct inet_name *a, const struct inet_name *b) {
+    int same = a->len == b->len;
+    for (int i = 0; i < b->len; i++) {
+        same = same && a->raw[i] == b->raw[i];
+    }
+    return same;
+}
+
+static i64 bind_name(i64 fd, const struct inet_name *n) {
+    return sys3(SYS_bind, fd, n->raw, n->len);
+}
+
+static struct inet_name own_name(i64 fd) {
+    struct inet_name n = {{0}, 28};
+    sys3(SYS_getsockname, fd, n.raw, &n.len);
+    return n;
+}
+
+/* A new socket of `family` and `kind`, V6ONLY when `only`. Nonblocking, so
+   a lost connection or datagram is a failed row, not a hung run. */
+static i64 new_inet(int family, int kind, int only) {
+    i64 fd = sys3(SYS_socket, family, kind | SOCK_NB, 0);
+    if (only) {
+        sys6(SYS_setsockopt, fd, 41, 26, (i64)&only, 4, 0);
+    }
+    return fd;
+}
+
+/* connect(2) from a new socket of `family` to `to`: 0, or its errno. The
+   socket goes to `*fd`, unless that is null. */
+static i64 dial(int family, const struct inet_name *to, i64 *fd) {
+    i64 c = sys3(SYS_socket, family, STREAM_, 0);
+    i64 r = sys3(SYS_connect, c, to->raw, to->len);
+    if (fd) {
+        *fd = c;
+    } else {
+        sys1(SYS_close, c);
+    }
+    return r;
+}
+
+/* Accept the connection waiting on `srv`: its descriptor, its peer's name. */
+static i64 accept_named(i64 srv, struct inet_name *peer) {
+    i64 pr = ready_within(srv, POLL_IN, 2000);
+    peer->len = 28;
+    return pr == 1 ? sys3(SYS_accept, srv, peer->raw, &peer->len) : pr == 0 ? -EAGAIN : pr;
+}
+
+/* A datagram from a new socket of `family` to `to`: the bytes `rx` then
+   reads, its sender in `from`, or -EAGAIN when it never comes. */
+static i64 datagram_reaches(int family, const struct inet_name *to, i64 rx, struct inet_name *from) {
+    char buf[8];
+    i64 tx = new_inet(family, DGRAM_, 0);
+    i64 r = sys6(SYS_sendto, tx, (i64)"six", 3, 0, (i64)to->raw, to->len);
+    from->len = 28;
+    if (r == 3) {
+        ready_within(rx, POLL_IN, 200);
+        r = sys6(SYS_recvfrom, rx, (i64)buf, sizeof buf, 0, (i64)from->raw, (i64)&from->len);
+    }
+    sys1(SYS_close, tx);
+    return r;
+}
+
+/* LTP's recvmsg02: datagrams between two sockets bound to [::1]:0. */
+static void loop6_datagrams(void) {
+    struct inet_name any_port = name6(1, 0);
+    i64 rx = new_inet(AF_INET6_, DGRAM_, 0);
+    i64 tx = new_inet(AF_INET6_, DGRAM_, 0);
+    i64 r = bind_name(rx, &any_port);
+    i64 r2 = bind_name(tx, &any_port);
+    struct inet_name at = own_name(rx);
+    struct inet_name sender = own_name(tx);
+    struct inet_name want = name6(1, &at);
+    check("bind [::1]:0", r == 0 && r2 == 0, r ? r : r2);
+    check("its name is [::1] and a port", same_addr(&at, &want) && (at.raw[2] | at.raw[3]) != 0, at.len);
+    r = sys6(SYS_sendto, tx, (i64)"over v6 loopback", 16, 0, (i64)at.raw, at.len);
+    check("a datagram to [::1] goes", r == 16, r);
+    char buf[8] = {0};
+    struct inet_name from = {{0}, 28};
+    struct iovec64 one = {buf, 5};
+    struct msghdr64 m = {from.raw, 28, &one, 1, 0, 0, 0};
+    r = ready_within(rx, POLL_IN, 2000) == 1 ? sys3(SYS_recvmsg, rx, &m, 2) : -EAGAIN;
+    from.len = (int)m.namelen;
+    check("recvmsg MSG_PEEK takes what fits", r == 5 && buf[0] == 'o' && buf[3] == 'r', r);
+    check("from the sender's [::1] and port", same_addr(&from, &sender), from.len);
+    sys1(SYS_close, tx);
+    sys1(SYS_close, rx);
+}
+
+/* A listener on [::1], and who it shares its port with. */
+static void loop6_stream(void) {
+    struct inet_name any_port = name6(1, 0);
+    i64 srv = new_inet(AF_INET6_, STREAM_, 0);
+    i64 r = bind_name(srv, &any_port);
+    r = r ? r : sys2(SYS_listen, srv, 4);
+    struct inet_name at = own_name(srv);
+    struct inet_name four = name4(127, &at);
+    struct inet_name mapped = name_mapped(&at);
+    struct inet_name any6 = name6(0, &at);
+    check("a stream listens on [::1]", r == 0, r);
+    r = dial(2, &four, 0);
+    check("127.0.0.1 does not reach it", r == -ECONNREFUSED, r);
+    r = dial(AF_INET6_, &mapped, 0);
+    check("nor does ::ffff:127.0.0.1", r == -ECONNREFUSED, r);
+    i64 cli = -1;
+    r = dial(AF_INET6_, &at, &cli);
+    struct inet_name peer;
+    i64 acc = accept_named(srv, &peer);
+    struct inet_name cli_name = own_name(cli);
+    struct inet_name acc_name = own_name(acc);
+    check("[::1] does", r == 0 && acc >= 0, r ? r : acc);
+    check("both ends are [::1]", same_addr(&peer, &cli_name) && peer.raw[23] == 1 && same_addr(&acc_name, &at),
+          peer.len);
+    char buf[4] = {0};
+    sys3(SYS_write, cli, "v6", 2);
+    r = sys3(SYS_read, acc, buf, sizeof buf);
+    check("bytes cross [::1]", r == 2 && buf[0] == 'v' && buf[1] == '6', r);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, cli);
+    r = dial(AF_INET6_, &any6, &cli);
+    acc = accept_named(srv, &peer);
+    check("a connect to [::] is one to [::1]", r == 0 && acc >= 0, r ? r : acc);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, cli);
+    i64 beside = new_inet(2, STREAM_, 0);
+    r = bind_name(beside, &four);
+    check("127.0.0.1 binds the same port", r == 0, r);
+    sys1(SYS_close, beside);
+    beside = new_inet(AF_INET6_, STREAM_, 0);
+    r = bind_name(beside, &any6);
+    check("[::] does not", r == -EADDRINUSE, r);
+    sys1(SYS_close, beside);
+    beside = new_inet(AF_INET6_, STREAM_, 1);
+    r = bind_name(beside, &any6);
+    check("nor [::] with V6ONLY", r == -EADDRINUSE, r);
+    sys1(SYS_close, beside);
+    sys1(SYS_close, srv);
+}
+
+/* Listeners on every address: which loopback reaches each. */
+static void any6_streams(void) {
+    struct inet_name any_port = name6(0, 0);
+    struct inet_name peer;
+    int on = 1;
+    i64 only = new_inet(AF_INET6_, STREAM_, 1);
+    i64 r = bind_name(only, &any_port);
+    r = r ? r : sys2(SYS_listen, only, 4);
+    struct inet_name at = own_name(only);
+    struct inet_name four = name4(127, &at);
+    struct inet_name six = name6(1, &at);
+    check("a V6ONLY stream listens on [::]", r == 0, r);
+    r = dial(2, &four, 0);
+    check("127.0.0.1 does not reach V6ONLY", r == -ECONNREFUSED, r);
+    i64 cli = -1;
+    r = dial(AF_INET6_, &six, &cli);
+    i64 acc = accept_named(only, &peer);
+    check("[::1] reaches V6ONLY", r == 0 && acc >= 0 && peer.raw[23] == 1, r ? r : acc);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, cli);
+    sys1(SYS_close, only);
+
+    i64 dual = new_inet(AF_INET6_, STREAM_, 0);
+    sys6(SYS_setsockopt, dual, 1, 9, (i64)&on, 4, 0);
+    r = bind_name(dual, &any_port);
+    r = r ? r : sys2(SYS_listen, dual, 4);
+    at = own_name(dual);
+    four = name4(127, &at);
+    six = name6(1, &at);
+    struct inet_name mapped = name_mapped(&at);
+    i64 r4 = dial(2, &four, &cli);
+    acc = accept_named(dual, &peer);
+    struct inet_name acc_name = own_name(acc);
+    check("127.0.0.1 reaches [::]", r == 0 && r4 == 0 && acc >= 0, r ? r : r4 ? r4 : acc);
+    check("as ::ffff:127.0.0.1, at ::ffff:127.0.0.1", peer.raw[20] == 127 && same_addr(&acc_name, &mapped), peer.len);
+    int kept = 0;
+    int size = 4;
+    sys6(SYS_getsockopt, acc, 1, 9, (i64)&kept, (i64)&size, 0);
+    check("an accepted socket has its listener's options", kept == 1, kept);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, cli);
+    r = dial(AF_INET6_, &six, &cli);
+    acc = accept_named(dual, &peer);
+    acc_name = own_name(acc);
+    check("[::1] reaches [::]", r == 0 && acc >= 0, r ? r : acc);
+    check("as [::1], at [::1]", peer.raw[23] == 1 && peer.raw[20] == 0 && same_addr(&acc_name, &six), peer.len);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, cli);
+    sys1(SYS_close, dual);
+
+    i64 v4 = new_inet(2, STREAM_, 0);
+    struct inet_name any4 = name4(0, 0);
+    r = bind_name(v4, &any4);
+    r = r ? r : sys2(SYS_listen, v4, 4);
+    at = own_name(v4);
+    six = name6(1, &at);
+    r4 = dial(AF_INET6_, &six, 0);
+    check("[::1] does not reach 0.0.0.0", r == 0 && r4 == -ECONNREFUSED, r ? r : r4);
+    six = name6(0, &at);
+    r4 = dial(AF_INET6_, &six, 0);
+    check("nor does [::]", r4 == -ECONNREFUSED, r4);
+    sys1(SYS_close, v4);
+}
+
+/* Datagram sockets on every address. */
+static void any6_datagrams(void) {
+    struct inet_name any_port = name6(0, 0);
+    struct inet_name from;
+    i64 dual = new_inet(AF_INET6_, DGRAM_, 0);
+    i64 r = bind_name(dual, &any_port);
+    struct inet_name at = own_name(dual);
+    struct inet_name four = name4(127, &at);
+    struct inet_name six = name6(1, &at);
+    check("a datagram socket on [::]:0 has a port", r == 0 && (at.raw[2] | at.raw[3]) != 0, r);
+    r = datagram_reaches(AF_INET6_, &six, dual, &from);
+    check("it hears [::1]", r == 3 && from.raw[23] == 1 && from.raw[20] == 0, r);
+    r = datagram_reaches(2, &four, dual, &from);
+    check("and 127.0.0.1, as ::ffff:127.0.0.1", r == 3 && from.raw[20] == 127, r);
+    sys1(SYS_close, dual);
+
+    /* The port by name now, which a guest with a network asks netd for. */
+    dual = new_inet(AF_INET6_, DGRAM_, 0);
+    r = bind_name(dual, &at);
+    i64 heard = datagram_reaches(AF_INET6_, &six, dual, &from);
+    check("so does one on a port by number", r == 0 && heard == 3, r ? r : heard);
+    i64 same = new_inet(AF_INET6_, DGRAM_, 0);
+    r = bind_name(same, &six);
+    check("whose [::1] another cannot take", r == -EADDRINUSE, r);
+    sys1(SYS_close, same);
+    i64 pid = sys1(SYS_fork, 0);
+    if (pid == 0) {
+        sleep_ms(100);
+        i64 tx = new_inet(AF_INET6_, DGRAM_, 0);
+        sys6(SYS_sendto, tx, (i64)"late", 4, 0, (i64)six.raw, six.len);
+        sys1(SYS_exit, 0);
+    }
+    i64 pr = ready_within(dual, POLL_IN, 2000);
+    char buf[8];
+    r = pr == 1 ? sys6(SYS_recvfrom, dual, (i64)buf, sizeof buf, 0, 0, 0) : pr;
+    check("a poll waits for a datagram to [::1]", r == 4, r);
+    sys4(SYS_wait4, pid, 0, 0, 0);
+    sys1(SYS_close, dual);
+
+    i64 only = new_inet(AF_INET6_, DGRAM_, 1);
+    r = bind_name(only, &any_port);
+    at = own_name(only);
+    six = name6(1, &at);
+    four = name4(127, &at);
+    heard = datagram_reaches(AF_INET6_, &six, only, &from);
+    check("V6ONLY hears [::1]", r == 0 && heard == 3, r ? r : heard);
+    r = datagram_reaches(2, &four, only, &from);
+    check("and no IPv4", r == -EAGAIN, r);
+    sys1(SYS_close, only);
+
+    i64 v4 = new_inet(2, DGRAM_, 0);
+    struct inet_name any4 = name4(0, 0);
+    r = bind_name(v4, &any4);
+    at = own_name(v4);
+    four = name4(127, &at);
+    six = name6(1, &at);
+    heard = datagram_reaches(2, &four, v4, &from);
+    check("0.0.0.0 hears 127.0.0.1", r == 0 && heard == 3, r ? r : heard);
+    r = datagram_reaches(AF_INET6_, &six, v4, &from);
+    check("and not [::1]", r == -EAGAIN, r);
+    sys1(SYS_close, v4);
+}
+
+/* What a datagram socket's name is as it sends and connects, and whom a
+   connected one hears. */
+static void datagram_names(void) {
+    struct inet_name port9 = name6(1, 0);
+    port9.raw[3] = 9;
+    struct inet_name from;
+    i64 fd = new_inet(AF_INET6_, DGRAM_, 0);
+    i64 r = sys6(SYS_sendto, fd, (i64)"x", 1, 0, (i64)port9.raw, port9.len);
+    struct inet_name at = own_name(fd);
+    struct inet_name want = name6(0, &at);
+    check("a first send binds [::] and a port", r == 1 && same_addr(&at, &want) && (at.raw[2] | at.raw[3]) != 0, r);
+    r = sys3(SYS_connect, fd, port9.raw, port9.len);
+    at = own_name(fd);
+    want = name6(1, &at);
+    check("a connect to [::1] names it [::1]", r == 0 && same_addr(&at, &want), r);
+    r = datagram_reaches(AF_INET6_, &at, fd, &from);
+    check("a connected socket hears no stranger", r == -EAGAIN, r);
+    sys1(SYS_close, fd);
+}
+
+/* Addresses a socket cannot reach from where it is bound, or at all: the
+   guest's one IPv6 address is ::1. */
+static void unreached6(void) {
+    struct inet_name lo = name6(1, 0);
+    struct inet_name mapped = name_mapped(0);
+    struct inet_name port9 = name6(1, 0);
+    port9.raw[3] = 9;
+    struct inet_name mapped9 = name_mapped(&port9);
+    for (int kind = STREAM_; kind <= DGRAM_; kind++) {
+        i64 fd = new_inet(AF_INET6_, kind, 0);
+        bind_name(fd, &lo);
+        i64 r = sys3(SYS_connect, fd, mapped9.raw, mapped9.len);
+        check("from [::1] to IPv4", r == -ENETUNREACH, r);
+        sys1(SYS_close, fd);
+        fd = new_inet(AF_INET6_, kind, 0);
+        bind_name(fd, &mapped);
+        r = sys3(SYS_connect, fd, port9.raw, port9.len);
+        check("from an IPv4 address to [::1]", r == -EAFNOSUPPORT, r);
+        sys1(SYS_close, fd);
+        fd = new_inet(AF_INET6_, kind, 1);
+        r = sys3(SYS_connect, fd, mapped9.raw, mapped9.len);
+        check("from V6ONLY to IPv4", r == -ENETUNREACH, r);
+        struct inet_name far = port9;
+        far.raw[8] = 0x20;
+        far.raw[9] = 0x01;
+        r = sys3(SYS_connect, fd, far.raw, far.len);
+        check("to 2001::1", r == -ENETUNREACH, r);
+        far.raw[8] = 0xfe;
+        far.raw[9] = 0x80;
+        r = sys3(SYS_connect, fd, far.raw, far.len);
+        check("to fe80::1 with no scope", r == -EINVAL, r);
+        sys1(SYS_close, fd);
+        fd = new_inet(AF_INET6_, kind, 0);
+        r = bind_name(fd, &far);
+        check("a bind to fe80::1 with no scope", r == -EINVAL, r);
+        far.raw[8] = 0xfd;
+        far.raw[9] = 0;
+        r = bind_name(fd, &far);
+        check("a bind to fd00::1", r == -EADDRNOTAVAIL, r);
+        sys1(SYS_close, fd);
+    }
+}
+
+static void test_v6_loopback(void) {
+    loop6_datagrams();
+    loop6_stream();
+    any6_streams();
+    any6_datagrams();
+    datagram_names();
+    unreached6();
+}
+
 #define SOL_IP_ 0
 #define IP_ADD_MEMBERSHIP_ 35
 #define IP_DROP_MEMBERSHIP_ 36
@@ -4771,7 +5150,6 @@ static void test_dial_any_host(void) {
 #define MCAST_LEAVE_GROUP_ 45
 #define GROUP_REQ_BYTES 136
 #define LO_INDEX 1
-#define EADDRNOTAVAIL 99
 #define ENOBUFS 105
 #define EPROTO 71
 
@@ -8028,6 +8406,7 @@ int main(void) {
     test_unix_datagrams();
     test_unix_seqpacket();
     test_dial_any_host();
+    test_v6_loopback();
     test_multicast_groups();
     test_bind_local_only();
     test_peer_creds();
