@@ -1,7 +1,7 @@
 # A client of the EC2 instance metadata service, IMDSv2 only
 # (projects/indium/docs/EC2_METADATA.md, "The library"): the session token
-# kept and renewed, a bounded read of any path under /latest/meta-data/, and
-# the role's and the instance identity role's credentials.
+# kept and renewed, a bounded read of any path under /latest/meta-data/, the
+# user data, and the role's and the instance identity role's credentials.
 #
 # Generic over the stream, each request on a stream of its own from `dial`,
 # so the tests run it on the host. A caller owns its retries.
@@ -27,6 +27,9 @@ pub const MIN_TOKEN_TTL_SECONDS: i64 = 1
 pub const MAX_TOKEN_TTL_SECONDS: i64 = 21600
 const TOKEN_PATH: StrView = "/latest/api/token"
 const META_PREFIX: StrView = "/latest/meta-data/"
+const USER_DATA_PATH: StrView = "/latest/user-data"
+# EC2 takes no more user data than this, decoded.
+pub const MAX_USER_DATA_BYTES: i64 = 16384
 const ROLES_PATH: StrView = "iam/security-credentials/"
 # How an error names the role's own path: the role's name stays out of logs.
 const ROLE_PATH: StrView = "iam/security-credentials/<role>"
@@ -42,7 +45,7 @@ const ROLE_NAME_PUNCTUATION: StrView = "+=,.@_-"
 const MAX_CREDENTIALS_BYTES: i64 = 16384
 
 # Why the metadata gave no answer. Each names the path it asked, under
-# /latest/meta-data/ (the token's is whole).
+# /latest/meta-data/ (the token's and the user data's are whole).
 pub enum ImdsError
     Connect(StreamError)
     Http(StrView, HttpError)
@@ -78,9 +81,10 @@ impl ImdsError
             BadToken | BadRoleName => false
             Credentials(_, _) => false
 
-# The prefix an error's path is printed under: none for the token's own.
+# What goes before `path` in a request and in an error: nothing for a whole
+# path, one that starts with `/`.
 fn meta_path(path: StrView) -> StrView
-    if path.eq(TOKEN_PATH) then "" else META_PREFIX
+    if path.starts_with("/") then "" else META_PREFIX
 
 # The session token, wiped when replaced or dropped.
 struct Token
@@ -161,6 +165,16 @@ impl<S: Stream> Imds<S>
             return Ok(None)
         Ok(Some(string_from(body.as_view().trim())))
 
+    # The user data the instance was launched with, byte for byte: None when
+    # it has none. Err(TooLong) over MAX_USER_DATA_BYTES.
+    pub async fn user_data(self: @&Imds<S>) -> Result<Option<String>, ImdsError>
+        let max: i64 = MAX_USER_DATA_BYTES
+        var body: Body = Body.with_room(max)
+        let found: bool = (await self.fetch(USER_DATA_PATH, USER_DATA_PATH, max, @&body))?
+        if not found
+            return Ok(None)
+        Ok(Some(string_from(body.as_view())))
+
     # The credentials of the role the owner gave the instance: None when it
     # has none. The role's name is read, then its credentials.
     pub async fn role_credentials(self: @&Imds<S>) -> Result<Option<Credentials>, ImdsError>
@@ -198,7 +212,7 @@ impl<S: Stream> Imds<S>
         if self.token.is_due(self.now())
             (await self.renew())?
         var renewed: bool = false
-        var target: String = string_from(META_PREFIX)
+        var target: String = string_from(meta_path(path))
         target.push_str(path)
         loop
             var ask: Request = Request.new(Method.Get, target.as_view())

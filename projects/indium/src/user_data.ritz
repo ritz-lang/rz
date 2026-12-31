@@ -1,0 +1,132 @@
+# The EC2 user data `setup=ec2` reads at first boot (docs/FIRST_BOOT.md, "EC2"):
+# more login keys for the account, and which of them may elevate.
+#
+#     # one `key = value` a line, each key as often as needed
+#     login-key   = ssh-ed25519 AAAA... ada@laptop
+#     elevate-key = ssh-ed25519 AAAA... ada@yubikey      logs in too
+#
+# Any process on the instance can read user data for as long as the instance
+# lives, so it holds public keys and nothing else. One mistake refuses all of
+# it: the error names the line and the rule, never the value.
+#
+# Pure, so test/test_user_data.ritz runs it on the host.
+
+import ritzlib.gvec { Vec, vec_from_span, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Bytes, span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import imds.client { MAX_USER_DATA_BYTES }
+import setup_answers { AnswerLine, AnswerLines }
+import ssh.pubkey { PublicKeyLine, parse_line }
+
+const CLOUD_CONFIG: StrView = "#cloud-config"
+const SCRIPT: StrView = "#!"
+
+# What a key may do on the machine.
+pub enum KeyGrant
+    LoginOnly
+    LoginAndElevate
+
+# A public key that logs in to the account setup makes.
+pub struct LoginKey
+    line: String                # its authorized_keys line, no newline
+    blob: Vec<u8>               # the key itself, as ssh sends it
+    grant: KeyGrant
+
+impl LoginKey
+    # The ssh-ed25519 key on `line`, `ssh-ed25519 <base64> [comment]`: None
+    # for anything sshd would not log in with.
+    pub fn parse(line: StrView, grant: KeyGrant) -> Option<LoginKey>
+        if not is_visible(line)
+            return None
+        match parse_line(line)
+            Ok(key) =>
+                if not key.is_ed25519()
+                    return None
+                Some(LoginKey {
+                    line: key.format(), blob: vec_from_span<u8>(key.blob()),
+                    grant: grant,
+                })
+            Err(_) => None
+
+    # Whether a signature by this key may approve an elevation.
+    pub fn may_elevate(self: @LoginKey) -> bool
+        match self.grant
+            LoginOnly => false
+            LoginAndElevate => true
+
+    # Whether both are the same key, whatever their comments.
+    pub fn is_same_key(self: @LoginKey, other: @LoginKey) -> bool
+        span_from_vec<u8>(@self.blob).eq(@span_from_vec<u8>(@other.blob))
+
+# Why user data is not used, by its 1-based line where one is at fault.
+pub enum UserDataError
+    TooLong
+    CloudInit                   # a cloud-config or a script, for cloud-init
+    NotAnAnswer(i64)            # no `=` on the line
+    Secret(i64)                 # a password or passphrase
+    UnknownKey(i64)
+    NotAnEd25519Key(i64)
+    Repeated(i64)               # the same key a second time
+
+impl UserDataError
+    # One line for the console, without the value itself.
+    pub fn describe(self: @UserDataError) -> String
+        var out: String = String.new()
+        match *self
+            TooLong => format_into(@&out, "it is over {MAX_USER_DATA_BYTES} bytes")
+            CloudInit =>
+                out.push_str("it is for cloud-init, and Indium does not run cloud-init")
+            NotAnAnswer(line) => format_into(@&out, "line {line} is not `key = value`")
+            Secret(line) =>
+                format_into(@&out, "line {line}: a secret, which any process here could read")
+            UnknownKey(line) => format_into(@&out, "line {line}: no such key")
+            NotAnEd25519Key(line) =>
+                format_into(@&out, "line {line}: not an ssh-ed25519 public key")
+            Repeated(line) => format_into(@&out, "line {line}: this key was given before")
+        out
+
+# The keys in the user data `text`, in its order; none for an empty one.
+pub fn parse_user_data(text: StrView) -> Result<Vec<LoginKey>, UserDataError>
+    let start: StrView = text.trim_start()
+    if start.starts_with(CLOUD_CONFIG) or start.starts_with(SCRIPT)
+        return Err(UserDataError.CloudInit)
+    var keys: Vec<LoginKey> = vec_new<LoginKey>()
+    var lines: AnswerLines = AnswerLines.of(text)
+    loop
+        match lines.next()
+            Some(line) =>
+                let key: LoginKey = parse_key(line)?
+                if holds_key(@keys, @key)
+                    return Err(UserDataError.Repeated(line.number))
+                keys.push(key)
+            None => return Ok(keys)
+
+# Whether `keys` has `key`, whatever its comment.
+pub fn holds_key(keys: @Vec<LoginKey>, key: @LoginKey) -> bool
+    for i in 0..keys.len
+        if keys[i].is_same_key(key)
+            return true
+    false
+
+fn parse_key(line: AnswerLine) -> Result<LoginKey, UserDataError>
+    let split = match line.text.split_once('=')
+        Some(s) => s
+        None => return Err(UserDataError.NotAnAnswer(line.number))
+    let grant: KeyGrant = match split.before.trim()
+        "login-key" => KeyGrant.LoginOnly
+        "elevate-key" => KeyGrant.LoginAndElevate
+        "password" | "passphrase" => return Err(UserDataError.Secret(line.number))
+        _ => return Err(UserDataError.UnknownKey(line.number))
+    match LoginKey.parse(split.after.trim(), grant)
+        Some(key) => Ok(key)
+        None => Err(UserDataError.NotAnEd25519Key(line.number))
+
+# Visible ASCII and spaces alone: the key becomes one line of a file.
+fn is_visible(text: StrView) -> bool
+    for b in text
+        if b < ' ' or b > '~'
+            return false
+    true

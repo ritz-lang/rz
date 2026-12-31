@@ -24,12 +24,20 @@
 #
 #   cloud      setup=ec2 on a plain disk: the launch key logs in over ssh as
 #              indium, the machine has the instance's name, another key does
-#              not log in, and indium may not make virtual machines
+#              not log in, and indium may not make virtual machines. Of an
+#              agent's keys, the launch key alone approves a sudo
 #   cloud2     the same disk with no metadata service: the key still logs in
 #   cloud3     the same disk on a machine with no IOMMU, as an EC2 instance
 #              is: /bin/netd owns the NIC with trusted DMA, /sys/boot/dma
 #              says `trusted` (`isolated` on the first two), and the key
 #              still logs in
+#   userdata   setup=ec2 on another plain disk, with two keys in the user
+#              data: they log in beside the launch key, another does not, and
+#              the launch key and the marked one alone approve a sudo
+#   userdata2  the same disk, its user data replaced by one naming another
+#              key: it is not read, and the same keys log in and approve
+#   nokeypair  a third disk, launched with no key pair: the user data's keys
+#              make the account and log in, and the marked one approves a sudo
 #
 # Usage: tools/test_setup_boot.sh   (or `make -C projects/indium setup-boot-test`)
 #        SKIP_BUILD=1      consume the existing out/<compiler>/<profile>/ image
@@ -53,7 +61,7 @@ EXIT_SETUP=3
 setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 fail() { echo "FAIL: $*"; exit 1; }
 
-for tool in qemu-system-x86_64 python3 make cmp ssh ssh-keygen; do
+for tool in qemu-system-x86_64 python3 make cmp ssh ssh-add ssh-agent ssh-keygen; do
     command -v "$tool" >/dev/null || setup_error "$tool not found"
 done
 if [ -n "${OVMF_CODE:-}" ]; then
@@ -175,16 +183,27 @@ root_volume_cmdline "$ESP" "-- mode=login" && root_volume_image "$ESP" || exit 1
 boot ask
 
 # --- EC2 ---------------------------------------------------------------
-ssh-keygen -q -t ed25519 -N "" -C launch -f "$WORK/launch" || setup_error "ssh-keygen failed"
-ssh-keygen -q -t ed25519 -N "" -C other -f "$WORK/other" || setup_error "ssh-keygen failed"
+for key in launch login elevate other; do
+    ssh-keygen -q -t ed25519 -N "" -C "$key" -f "$WORK/$key" || setup_error "ssh-keygen failed"
+done
 NOT_GRANTED="this login may not make virtual machines, which Linux runs in"
 CLOUD_NAME=ip-169-254-169-15.ec2.internal
 IMDS_LOG="$WORK/imds.log"
 # slirp runs the command itself (searching PATH, parsing it as a shell
 # would) rather than a script of ours, which /tmp mounted noexec refuses.
-IMDS_CMD="python3 -I '$SCRIPT_DIR/imds_fixture.py' --key '$WORK/launch.pub' --hostname $CLOUD_NAME --log '$IMDS_LOG'"
-CLOUD_DISK="$WORK/cloud.qcow2"
-indium_make "$CLOUD_DISK" SHELL_STORAGE="$CLOUD_DISK" || fail "make could not create the plain disk"
+IMDS_CMD="python3 -I '$SCRIPT_DIR/imds_fixture.py' --hostname $CLOUD_NAME --log '$IMDS_LOG'"
+KEY_PAIR="--key '$WORK/launch.pub'"
+USER_DATA="$WORK/user-data"
+
+# cloud_disk NAME: the next boots' data disk, a new plain one.
+cloud_disk() {
+    CLOUD_DISK="$WORK/$1.qcow2"
+    indium_make "$CLOUD_DISK" SHELL_STORAGE="$CLOUD_DISK" || fail "make could not create the plain disk"
+}
+
+# metadata [OPTION...]: the -netdev option that puts a metadata service with
+# the fixture's OPTIONs at its address.
+metadata() { echo ",guestfwd=tcp:169.254.169.254:80-cmd:$IMDS_CMD $*"; }
 root_volume_cmdline "$ESP" "-- mode=shell sshd=on setup=ec2" && root_volume_image "$ESP" || exit 1
 # slirp forwards only addresses of its own network.
 CLOUD_NET="user,id=net0,net=169.254.169.0/24"
@@ -192,11 +211,29 @@ CLOUD_NET="user,id=net0,net=169.254.169.0/24"
 SSH=(ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
      -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=60 -o LogLevel=ERROR)
 
-# cloud_boot SESSION NETDEV_OPTIONS IOMMU: boot the EC2 disk, its -netdev
-# ending with NETDEV_OPTIONS (",opt=..."), on the machine with an IOMMU or
-# without one (IOMMU on|off), and log in with the launch key.
+# elevations PORT LOGIN_KEY KEY...: with the login's agent holding one key, a
+# sudo is approved for each KEY and refused for every other.
+elevations() {
+    local port="$1" login="$2" key said got sudo="sudo --service netd -- svc status netd"
+    for key in launch login elevate other; do
+        said=$(TMPDIR="$SOCKS" ssh-agent bash -c 'ssh-add -q "$1" && shift && exec "$@"' _ "$WORK/$key" \
+            timeout 120 "${SSH[@]}" -A -p "$port" -i "$WORK/$login" indium@127.0.0.1 "$sudo" 2>&1)
+        got=$?
+        case " ${*:3} " in
+            *" $key "*) [ "$got" -eq 0 ] ;;
+            *) [ "$got" -eq 1 ] && [[ "$said" == *"refused: key-not-allowed"* ]] ;;
+        esac || { echo "FAIL: a sudo with the $key key exited $got: $said"; return 1; }
+    done
+    echo "PASS: the keys that approve a sudo: ${*:3}"
+}
+
+# cloud_boot SESSION NETDEV_OPTIONS IOMMU ELEVATE_KEYS KEY...: boot the EC2 disk, its
+# -netdev ending with NETDEV_OPTIONS (",opt=..."), on the machine with an
+# IOMMU or without one (IOMMU on|off). Each KEY logs in and the key `other`
+# does not; those of ELEVATE_KEYS ("a b") alone approve a sudo.
 cloud_boot() {
-    local log="$LOGS/setup-$1.log" port got name vm netdev i dma want_dma=isolated
+    local log="$LOGS/setup-$1.log" port got name vm netdev i dma key want_dma=isolated
+    local keys=("${@:5}")
     [ "$3" = off ] && want_dma=trusted
     echo "--- boot: $1"
     port=$(python3 -I -c 'import socket
@@ -221,12 +258,14 @@ print(s.getsockname()[1])')
         sleep 1
     done
     grep -aqF "sshd: listening on port 22" "$log" || { echo "FAIL: sshd did not listen"; checked "$log" 1; }
-    name=$(timeout 120 "${SSH[@]}" -p "$port" -i "$WORK/launch" indium@127.0.0.1 uname -n)
-    got=$?
-    [ "$got" -eq 0 ] && [ "$name" = "$CLOUD_NAME" ] \
-        || { echo "FAIL: the launch key's login exited $got and named the machine '$name'"; checked "$log" 1; }
-    echo "PASS: the launch key logs in as indium to $name"
-    dma=$(timeout 120 "${SSH[@]}" -p "$port" -i "$WORK/launch" indium@127.0.0.1 cat /sys/boot/dma)
+    for key in "${keys[@]}"; do
+        name=$(timeout 120 "${SSH[@]}" -p "$port" -i "$WORK/$key" indium@127.0.0.1 uname -n)
+        got=$?
+        [ "$got" -eq 0 ] && [ "$name" = "$CLOUD_NAME" ] \
+            || { echo "FAIL: the $key key's login exited $got and named the machine '$name'"; checked "$log" 1; }
+        echo "PASS: the $key key logs in as indium to $name"
+    done
+    dma=$(timeout 120 "${SSH[@]}" -p "$port" -i "$WORK/${keys[0]}" indium@127.0.0.1 cat /sys/boot/dma)
     [ "$dma" = "$want_dma" ] || { echo "FAIL: /sys/boot/dma says '$dma', not $want_dma"; checked "$log" 1; }
     grep -aqF "[nic-dma] ring-1 owner $( [ "$want_dma" = trusted ] && echo trusted || echo allowed)" "$log" \
         || { echo "FAIL: the NIC was not given to /bin/netd $want_dma"; checked "$log" 1; }
@@ -234,24 +273,52 @@ print(s.getsockname()[1])')
     timeout 120 "${SSH[@]}" -p "$port" -i "$WORK/other" indium@127.0.0.1 true 2>/dev/null
     [ "$?" -eq 255 ] || { echo "FAIL: another key logged in"; checked "$log" 1; }
     echo "PASS: another key does not"
-    vm=$(timeout 120 "${SSH[@]}" -p "$port" -i "$WORK/launch" indium@127.0.0.1 linux uname -a 2>&1)
+    vm=$(timeout 120 "${SSH[@]}" -p "$port" -i "$WORK/${keys[0]}" indium@127.0.0.1 linux uname -a 2>&1)
     got=$?
     [ "$got" -eq 125 ] && [[ $vm == *"$NOT_GRANTED"* ]] \
         || { echo "FAIL: indium's \`linux\` exited $got and said '$vm', not '$NOT_GRANTED'"; checked "$log" 1; }
     echo "PASS: indium has no HYPERVISOR"
+    # shellcheck disable=SC2086  # a list of names
+    elevations "$port" "${keys[0]}" $4 || checked "$log" 1
     stop_qemu
     checked "$log" 0
 }
 
-cloud_boot cloud ",guestfwd=tcp:169.254.169.254:80-cmd:$IMDS_CMD" on
-cat > "$WORK/imds.want" <<EOF
+# asked USER_DATA_STATUS KEY_STATUS: the requests since the last boot are the
+# setup's four, answered so.
+asked() {
+    cat > "$WORK/imds.want" <<EOF
 PUT /latest/api/token 200
-GET /latest/meta-data/public-keys/0/openssh-key 200
+GET /latest/meta-data/public-keys/0/openssh-key $2
 GET /latest/meta-data/local-hostname 200
+GET /latest/user-data $1
 EOF
-cmp "$WORK/imds.want" "$IMDS_LOG" || fail "setup did not make the three IMDSv2 requests"
-echo "PASS: setup made the three IMDSv2 requests"
-cloud_boot cloud2 "" on
-cloud_boot cloud3 "" off
+    cmp "$WORK/imds.want" "$IMDS_LOG" || fail "setup did not make its four IMDSv2 requests"
+    echo "PASS: setup made its four IMDSv2 requests"
+    rm -f "$IMDS_LOG"
+}
+
+cloud_disk cloud
+cloud_boot cloud "$(metadata "$KEY_PAIR")" on launch launch
+asked 404 200
+cloud_boot cloud2 "" on launch launch
+cloud_boot cloud3 "" off launch launch
+
+{
+    echo "# more keys, set at launch"
+    echo "login-key   = $(cat "$WORK/login.pub")"
+    echo "elevate-key = $(cat "$WORK/elevate.pub")"
+} > "$USER_DATA"
+cloud_disk userdata
+cloud_boot userdata "$(metadata "$KEY_PAIR" --user-data "'$USER_DATA'")" on "launch elevate" launch login elevate
+asked 200 200
+echo "elevate-key = $(cat "$WORK/other.pub")" > "$WORK/user-data2"
+cloud_boot userdata2 "$(metadata "$KEY_PAIR" --user-data "'$WORK/user-data2'")" on "launch elevate" launch login elevate
+[ ! -e "$IMDS_LOG" ] || fail "a machine with an account asked the metadata service again"
+echo "PASS: user data changed after the first setup is not read"
+
+cloud_disk nokeypair
+cloud_boot nokeypair "$(metadata --user-data "'$USER_DATA'")" on elevate login elevate
+asked 200 404
 
 echo "PASS: first-boot setup from an answer file, by a person after an interruption, and on EC2 ($MODE)"

@@ -2,7 +2,8 @@
 """One connection of an EC2 instance metadata service, on stdin and stdout,
 as QEMU's `guestfwd=...-cmd:` runs it (test_setup_boot.sh).
 
-    imds_fixture.py [--key PUBKEY_FILE] [--hostname NAME] [--pages DIR] --log FILE
+    imds_fixture.py [--key PUBKEY_FILE] [--hostname NAME] [--pages DIR]
+                    [--user-data FILE] --log FILE
 
 IMDSv2 only, as Indium's AMI asks for: a PUT of /latest/api/token with a TTL
 header gives a token, and a GET without that token is refused with 401. Each
@@ -12,7 +13,8 @@ With --pages, /latest/meta-data/<path> is answered with the file DIR/<path>,
 and a listing, a path ending in `/`, with DIR/<path>/index. The file is read
 at each request, so a test can change an answer while the guest runs; a
 missing file is a 404. --key and --hostname answer their two paths when
-DIR has no file for them.
+DIR has no file for them. /latest/user-data is --user-data's FILE, and a 404
+without one.
 """
 
 from __future__ import annotations
@@ -27,6 +29,7 @@ TOKEN_PATH = "/latest/api/token"
 TTL_HEADER = "x-aws-ec2-metadata-token-ttl-seconds"
 TOKEN_HEADER = "x-aws-ec2-metadata-token"
 META_PREFIX = "/latest/meta-data/"
+USER_DATA_PATH = "/latest/user-data"
 LISTING_FILE = "index"
 
 
@@ -78,6 +81,7 @@ def main() -> int:
     ap.add_argument("--key", type=Path)
     ap.add_argument("--hostname")
     ap.add_argument("--pages", type=Path)
+    ap.add_argument("--user-data", type=Path)
     ap.add_argument("--log", type=Path, required=True)
     args = ap.parse_args()
     fixed: dict[str, str] = {}
@@ -85,6 +89,8 @@ def main() -> int:
         fixed[META_PREFIX + "public-keys/0/openssh-key"] = args.key.read_text()
     if args.hostname is not None:
         fixed[META_PREFIX + "local-hostname"] = args.hostname
+    if args.user_data is not None:
+        fixed[USER_DATA_PATH] = args.user_data.read_text()
     pages: Mapping[str, str] = fixed if args.pages is None else PageDir(args.pages, fixed)
 
     first = sys.stdin.buffer.readline().decode("latin-1").split()
