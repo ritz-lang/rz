@@ -137,7 +137,7 @@ fn main() -> i32
     if proc_enter_init(4096) != 0 or proc_current_pid() != 1 or not cwd_is("/")
         return 2
     let init: *Proc = proc_current()
-    if init.pml4 != 4096 or init.parent != -1 or not proc_is_init(init)
+    if proc_pml4(proc_current_slot()) != 4096 or init.parent != -1 or not proc_is_init(init)
         return 3
     # init -> rzsh -> script -> command, each a new pid with the cwd it
     # inherited, the parent blocked on its child
@@ -919,7 +919,7 @@ fn main() -> i32
     proc_enter_init(0)
     let init: i32 = proc_current_slot()
     let t: i32 = proc_new_kernel("pool", 0x5000).unwrap_or(-1)
-    if t < 0 or proc_state(t) != PROC_NEW or proc_at(t).pml4 != 0x5000
+    if t < 0 or proc_state(t) != PROC_NEW or proc_pml4(t) != 0x5000
         return 1
     if proc_at(t).pid != 0 or proc_at(t).parent != -1 or proc_job(t) != 0
         return 2

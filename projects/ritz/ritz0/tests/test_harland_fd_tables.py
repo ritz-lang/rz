@@ -1440,7 +1440,7 @@ def test_exit_releases_the_table_before_the_parent_resumes():
     # close or its own CPU's. A flush growing the heap is safe under any CR3.
     assert child.count("fs_process_end()") == 2
     assert child.index("vmm_switch_pml4(g_kernel_pml4)") < child.index("fs_process_end()") \
-        <= child.rindex("fs_process_end()") < child.index("space_free(slot, pml4)") < child.index("proc_exit_begin(") \
+        <= child.rindex("fs_process_end()") < child.index("space_release(slot)") < child.index("proc_exit_begin(") \
         < child.index("sched_exit()")
     # init exiting: released before the halt
     init = _fn(PROCESS, "sys_exit_impl")

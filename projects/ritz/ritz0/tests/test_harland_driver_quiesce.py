@@ -63,7 +63,7 @@ def test_exit_quiesces_on_the_kernel_pml4_before_anything_is_freed():
     assert body.index("vm_process_end(me.pid)") < q
     assert q < body.index("cap_retire_held_shm(")
     assert q < body.index("cap_table_free_pid(")
-    assert q < body.index("space_free(slot, pml4)")
+    assert q < body.index("space_release(slot)")
     assert q < body.index("proc_exit_begin(")
 
 

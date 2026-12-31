@@ -221,10 +221,12 @@ def test_tick_preempts_only_a_process_after_its_eoi():
 
 def test_switch_points_everything_per_process_at_the_next_process():
     sw = _body(_code(SCHED), "sched_switch_to")
-    order = ["proc_set_current(next)", "vmm_switch_pml4(p.pml4)", "sched_use_kstack(ctx)",
-             "fs_process_select(p.pid)", "sched_switch(save_at, ctx.ksp)"]
+    order = ["proc_set_current(next)", "let own: u64 = proc_pml4(next)", "vmm_switch_pml4(pml4)", "sched_use_kstack(ctx)",
+             "fs_select_table(proc_fds(next), p.pid)", "sched_switch(save_at, ctx.ksp)"]
     idx = [sw.index(s) for s in order]
     assert idx == sorted(idx), sw
+    # A process that has left its space runs on the kernel's page table.
+    assert "let pml4: u64 = if own == 0 then vmm_kernel_pml4() else own" in sw
     # From a process its RSP goes in its context; from the idle context
     # in the CPU's idle slot. Onto the idle context nothing per-process moves.
     assert "let ctx: *ExecContext = proc_ctx(next)" in sw

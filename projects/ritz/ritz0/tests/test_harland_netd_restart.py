@@ -70,7 +70,10 @@ def test_exit_resets_the_nic_then_retires_then_frees_it_for_the_next_owner():
     netd's DMA runs are out of its domain; its frames are freed after that."""
     _in_order(bsp_exit(), "driver_quiesce(", "cap_retire_held_shm(", "cap_table_free_pid(", "net_service_exited(",
               "drv_dma_process_end(", "device_owner_exited(me.pid)", "vmm_load_kernel_pml4()",
-              "me.pml4 = g_kernel_pml4", "space_free(slot, pml4)", "proc_exit_begin(")
+              "space_release(slot)", "proc_exit_begin(")
+    # It has left the space before the free: a switch back to it meanwhile
+    # loads the kernel's page table, not the one being freed.
+    _in_order(_fn_body(_code(PROCESS), "space_release"), "proc_leave_space(slot)", "space_free(slot, pml4)")
 
 
 @pytest.mark.unit
