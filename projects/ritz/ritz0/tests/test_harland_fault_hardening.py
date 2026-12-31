@@ -162,7 +162,7 @@ def test_user_mode_exception_kills_only_the_process():
     assert m, "exception_handler does not test for a non-zero-CPL fault"
     user = m.group(1)
     # Before any panic output, and it exits with 128 + vector.
-    assert body.index(m.group(0)) < body.index("!!! EXCEPTION !!!")
+    assert body.index(m.group(0)) < body.index("exception_panic(@*frame)")
     assert re.search(r"process_kill_current\(128 \+ \(\(\*frame\)\.vector as i32\)\)", user), user
     assert "EXCEPTION" not in user and "PANIC" not in user and "halt_loop" not in user, user
     src = EXCEPTIONS.read_text()

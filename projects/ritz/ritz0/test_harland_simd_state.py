@@ -143,9 +143,9 @@ def test_exceptions_and_irqs_save_a_user_frame_and_restore_it_on_the_way_out():
 
 def test_a_paranoid_nmi_saves_only_when_the_gs_was_the_users():
     body = _region(_code(ISR_S), ".macro PARANOID_BODY num", ".endm")
-    assert body.index("call simd_save_current") < body.index("call exception_handler")
-    assert body.index("call simd_restore_current") > body.index("call exception_handler")
-    # %ebx (callee-saved through exception_handler) is 1 only when the NMI
+    assert body.index("call simd_save_current") < body.index("call cpu_event_handler")
+    assert body.index("call simd_restore_current") > body.index("call cpu_event_handler")
+    # %ebx (callee-saved through cpu_event_handler) is 1 only when the NMI
     # found the user's GS; saving otherwise would clobber the saved area.
     assert re.search(r"testl %ebx, %ebx\n\s+jz \w+\n\s+call simd_save_current", body)
     assert re.search(r"testl %ebx, %ebx\n\s+jz \w+\n\s+call simd_restore_current", body)

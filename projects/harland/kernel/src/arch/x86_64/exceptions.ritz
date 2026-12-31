@@ -36,6 +36,10 @@ import proc.stretch { Site, stretch_name_current, stretch_irq_enter, stretch_irq
 import sync.mbox { mbox_kick_irq }
 import sync.idle { cpu_is_idle }
 import sync.kicktime { KickLanding, kick_taken }
+import arch.x86_64.cpu_event {
+    NMI_VECTOR, MC_VECTOR, cpu_events_log, machine_check_log, machine_check_take,
+    nmi_note,
+}
 import arch.x86_64.sysret_catch { sysret_selftest_catch }
 import arch.x86_64.nmi_probe { ist_nest_catch, nmi_probe_catch }
 import arch.x86_64.simd { simd_trap_catch }
@@ -376,22 +380,14 @@ fn log_user_fault(frame: *InterruptFrame, user_rip: u64, bad_iret: bool)
 # Exception Handler
 # ============================================================================
 #
-# Called from isr_stubs.s when a CPU exception occurs (vectors 0-31).
+# Called from isr_stubs.s isr_common when a CPU exception occurs (vectors
+# 0-31 but NMI and #MC, which are cpu_event_handler's).
 # A fault taken at any non-zero CPL (a ring-3 program or a ring-1 driver)
 # kills only the running process: it exits with status
 # 128 + vector and its parent resumes (init's exit powers off).
-# A kernel-mode exception prints diagnostic information and halts. On a
-# framebuffer the report is also the panic screen: white on
-# red under a KERNEL PANIC banner, then the registers and stack trace (klog
-# draws them), then as much of the recent kernel log as fits. No step
-# allocates or needs interrupts.
+# A kernel-mode exception is exception_panic's.
 
 pub fn exception_handler(frame: *InterruptFrame)
-    # The "nmi-gs" self-test's NMI (arch/x86_64/nmi_probe.ritz): recorded
-    # and returned from, before anything reads per-CPU state.
-    if (*frame).vector == 2 and nmi_probe_catch((*frame).cs, frame as u64)
-        return
-
     # The "ist-nest" self-test's #GP and #PF inside that NMI:
     # resumed past the faulting instruction.
     let nest_resume: u64 = ist_nest_catch((*frame).vector, (*frame).rip, (*frame).cs, frame as u64)
@@ -450,6 +446,31 @@ pub fn exception_handler(frame: *InterruptFrame)
         # Never reached: the parent resumed, or the machine powered off.
         return
 
+    exception_panic(@*frame)
+
+# isr_stubs.s PARANOID_BODY's handler, for an NMI and a #MC. Both are the
+# CPU's, whatever it was running: this ends no process, and returns through
+# the stub's IRETQ, which unblocks NMIs and frees the NMI stack for the next
+# one, or halts the machine. tools/check_call_paths.py holds it to that.
+pub fn cpu_event_handler(frame: @InterruptFrame)
+    # The "nmi-gs" self-test's NMI (arch/x86_64/nmi_probe.ritz): recorded
+    # and returned from, before anything reads per-CPU state.
+    if frame.vector == NMI_VECTOR and nmi_probe_catch(frame.cs, frame as *InterruptFrame as u64)
+        return
+    if from_process(frame.cs)
+        stretch_name_current(cpu_index(), Site.Vector(frame.vector))
+    if frame.vector == NMI_VECTOR
+        nmi_note(from_process(frame.cs))
+        return
+    match machine_check_take()
+        Resume => pass
+        Halt => exception_panic(frame)
+
+# Report the exception in `frame` and halt. On a framebuffer the report is
+# also the panic screen: white on red under a KERNEL PANIC banner, then the
+# registers and stack trace (klog draws them), then as much of the recent
+# kernel log as fits. No step allocates or needs interrupts. Never returns.
+fn exception_panic(frame: @InterruptFrame)
     # A kernel write into a stack's unmapped guard page. #PF runs on
     # the stack it interrupted (idt.ritz), so an overflow can't
     # push its frame and becomes a #DF on its own IST stack; CR2 still holds
@@ -493,6 +514,9 @@ pub fn exception_handler(frame: *InterruptFrame)
     klog("RSP: ")
     klog_hex((*frame).rsp)
     klog("\n")
+
+    if vec == MC_VECTOR
+        machine_check_log()
 
     # For page faults, print CR2 and decode error code
     if (*frame).vector == 14
@@ -648,6 +672,7 @@ fn irq_serve(frame: *InterruptFrame)
         # Ctrl-C kills as IRQ 4's does. Then HDA's stream and the
         # virtio-gpu frame's transfer and flush.
         lapic_eoi()
+        cpu_events_log()
         # An early shot for a wait-set deadline between two ticks is no
         # tick: it only wakes whoever is due.
         if not lapic_tick_fired()

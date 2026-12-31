@@ -49,6 +49,11 @@
 #     (proc/cputime.ritz) is over BUSY_MIN_PERCENT, and an AP J with nothing
 #     homed reads under IDLE_MAX_PERCENT busy. With no such AP (-smp 2) the
 #     idle half is left out: "[smp-user] cpu time OK: cpu K busy B%".
+#   [smp-user] NMI OK: cpu K took N in its process and one after it
+#     the stub's MODE_JITTER on AP K reads the TSC in ring 3 while the BSP
+#     sends that CPU NMIs, until NMIS_IN_PROCESS have landed in the process. It
+#     exits cleanly, and an NMI sent once it has is handled too. An NMI not
+#     handled within NMI_LANDS_US is lost: a FAIL line.
 #   [smp-user] single CPU: pinned spawn ran on the BSP
 #     no AP started: place_pinned falls back to the BSP, and the spawn runs
 #     there (SMP_USER.md §5).
@@ -129,7 +134,8 @@ import cap.types { CapHandle, CAP_TYPE_SHM, CAP_RIGHT_READ, CAP_RIGHT_WRITE }
 import proc.sched { sched_start, sched_stop, sched_moves_out_count, sched_tick_count, SCHED_HZ }
 import proc.waitset { waitset_arm, waitset_disarm }
 import arch.x86_64.exceptions { irq_count_here }
-import arch.x86_64.apic { irq_route_dest }
+import arch.x86_64.apic { irq_route_dest, lapic_send_nmi }
+import arch.x86_64.cpu_event { nmis_from_kernel, nmis_from_process }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_with_cap }
@@ -214,6 +220,14 @@ const CPU_TIME_WINDOW_MS: u64 = 1000
 const BUSY_MIN_PERCENT: u64 = 90
 const IDLE_MAX_PERCENT: u64 = 10
 const SPIN_START_US: u64 = 5000000
+
+# The NMI test: how long the process reads the TSC, how many NMIs must land
+# in it (the second shows the first's return unblocked NMIs), how far apart
+# they are sent, and how long one may take to be handled.
+const NMI_WINDOW_US: u64 = 2000000
+const NMIS_IN_PROCESS: u64 = 2
+const NMI_APART_MS: u64 = 1
+const NMI_LANDS_US: u64 = 1000000
 
 # The isolated-core test: how long each thread reads the TSC, what counts
 # as a long gap (half a tick period: a preemption is a whole one), and the
@@ -1139,6 +1153,61 @@ fn home_lock_later() -> bool
     klog("[smp-user] owed home lock OK: made at the pool's thread's turn\n")
     true
 
+# Send the CPU with `apic_id` an NMI. False if no CPU handled one in time.
+fn nmi_lands(apic_id: u32) -> bool
+    let before: u64 = nmis_from_process() + nmis_from_kernel()
+    disable_interrupts()
+    lapic_send_nmi(apic_id)
+    enable_interrupts()
+    let until: u64 = deadline_after_us(NMI_LANDS_US)
+    while nmis_from_process() + nmis_from_kernel() == before
+        if deadline_passed(until)
+            return false
+        cpu_pause()
+    true
+
+fn nmi_in_process(ap: i32) -> bool
+    let apic_id: u32 = match cpu_map_apic_id(ap)
+        Some(id) => id
+        None => return fail("the NMI test's AP has no APIC ID")
+    let until: u64 = deadline_after_us(NMI_WINDOW_US)
+    sched_start(proc_current_slot())
+    let pid: u64 = match jitter_spawn(ap, until)
+        Some(p) => p
+        None =>
+            sched_stop()
+            return fail("the NMI test's process was not spawned")
+    let before: u64 = nmis_from_process()
+    var landing: bool = true
+    while landing and nmis_from_process() - before < NMIS_IN_PROCESS and not deadline_passed(until)
+        landing = nmi_lands(apic_id)
+        delay_ms(NMI_APART_MS)
+    let in_process: u64 = nmis_from_process() - before
+    let status: i64 = process_wait(pid as i32)
+    let after: bool = nmi_lands(apic_id)
+    sched_stop()
+    klog("[smp-user] NMI: cpu ")
+    klog_dec(ap as i64)
+    klog(" took ")
+    klog_dec(in_process as i64)
+    klog(" in its process, which exited with ")
+    klog_dec(status)
+    klog("\n")
+    if status != 0
+        return fail("an NMI ended the process it interrupted")
+    if not landing
+        return fail("an NMI sent to a running process was lost")
+    if in_process < NMIS_IN_PROCESS
+        return fail("too few NMIs landed in the process")
+    if not after
+        return fail("an NMI after the process's was lost")
+    klog("[smp-user] NMI OK: cpu ")
+    klog_dec(ap as i64)
+    klog(" took ")
+    klog_dec(in_process as i64)
+    klog(" in its process and one after it\n")
+    true
+
 # The smp-user boot test, as pid 1 on its own kernel stack.
 pub fn smp_user_selftest() -> bool
     klog("\nTesting user processes on APs...\n")
@@ -1159,7 +1228,7 @@ pub fn smp_user_selftest() -> bool
     else
         ok = clock_local(ap) and display_local(ap) and fs_local(ap) and pool_local(ap) and
             home_lock() and home_lock_later() and concurrent(ap) and cross_wake(ap) and
-            cpu_time(ap)
+            cpu_time(ap) and nmi_in_process(ap)
     smp_active = false
     ok
 

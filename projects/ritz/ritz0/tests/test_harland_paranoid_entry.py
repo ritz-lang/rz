@@ -96,15 +96,15 @@ def test_paranoid_entry_decides_by_gs_base_not_cs():
     body = _macro(isr, "PARANOID_BODY num")
     # It never asks the frame's CS.
     assert "testq $3" not in body and "SWAPGS_IF_USER" not in body
-    entry = body[:body.index("call exception_handler")]
-    exit_ = body[body.index("call exception_handler"):]
+    entry = body[:body.index("call cpu_event_handler")]
+    exit_ = body[body.index("call cpu_event_handler"):]
     # GS_BASE, read before anything touches per-CPU state ...
     assert entry.index("movl $MSR_GS_BASE, %ecx") < entry.index("rdmsr")
     # ... compared against this kernel's per-CPU areas ...
     assert "leaq percpu_areas(%rip)" in entry
     assert "leaq percpu_areas_end(%rip)" in entry
     # ... swapping only when it is not one, and noting that in %ebx, which
-    # exception_handler (SysV) preserves.
+    # cpu_event_handler (SysV) preserves.
     assert entry.count("swapgs") == 1
     assert "xorl %ebx, %ebx" in entry
     assert entry.index("xorl %ebx, %ebx") < entry.index("swapgs") < entry.index("movl $1, %ebx")
@@ -118,7 +118,7 @@ def test_paranoid_entry_decides_by_gs_base_not_cs():
 
 
 def test_paranoid_frame_matches_the_interrupt_frame():
-    """Same push order as ISR_NOERR, so exception_handler reads the same
+    """Same push order as ISR_NOERR, so cpu_event_handler reads the same
     InterruptFrame: dummy error, vector, then RAX .. R15."""
     isr = _code(ISR_S)
     pushes = lambda m: re.findall(r"pushq (\S+)", _macro(isr, m))
@@ -165,10 +165,10 @@ def test_nmi_gs_selftest_checks_both_halves():
                 "GS is not back on this CPU's area"):
         assert why in probe, why
     exc = _code(EXCEPTIONS)
-    handler = _ritz_fn(exc, "exception_handler")
+    handler = _ritz_fn(exc, "cpu_event_handler")
     # Ahead of everything else, so a mis-swapped NMI still gets recorded.
-    first = handler.index("if (*frame).vector == 2 and nmi_probe_catch(")
-    assert first < handler.index("if fault_on_syscall_iret(frame)")
+    first = handler.index("if frame.vector == NMI_VECTOR and nmi_probe_catch(")
+    assert first < handler.index("cpu_index()")
     post = _code(POSTINIT)
     assert re.search(r'boot_test_result\("nmi-gs", nmi_gs_selftest\(x2apic_mode != 0, lapic_icr_lo_mmio\(\), lapic_id\(\)\)\)', post)
 

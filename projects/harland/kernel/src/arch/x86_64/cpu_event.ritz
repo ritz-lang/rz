@@ -1,0 +1,161 @@
+# Harland - NMIs and machine checks: events of the CPU, never faults of the
+# program it was running.
+#
+# Either can land in any code, a holder of klog's lock included, so taking
+# one only counts it: the next timer tick logs the count (cpu_events_log).
+# exceptions.ritz cpu_event_handler is the entry, from isr_stubs.s
+# PARANOID_BODY.
+
+import ritzlib.cpu { cpuid }
+import ritzlib.strview { StrView }
+import io { rdmsr, wrmsr }
+import klog { klog, klog_dec, klog_hex }
+
+pub const NMI_VECTOR: u64 = 2
+pub const MC_VECTOR: u64 = 18
+
+# CPUID.1:EDX: the CPU has #MC, and the MSRs below to describe it.
+const CPUID_MCE: u32 = 1 << 7
+const CPUID_MCA: u32 = 1 << 14
+
+# The machine-check MSRs (Intel SDM Vol. 3B, "Machine-Check Architecture").
+const IA32_MCG_CAP: u32 = 0x179
+const IA32_MCG_STATUS: u32 = 0x17A
+const IA32_MC0_STATUS: u32 = 0x401
+const MSRS_PER_BANK: u32 = 4
+const MCG_CAP_BANKS: u64 = 0xFF
+# The interrupted program can go on from the frame's RIP.
+pub const MCG_STATUS_RIPV: u64 = 1 << 0
+pub const MC_STATUS_VALID: u64 = 1 << 63
+pub const MC_STATUS_UNCORRECTED: u64 = 1 << 61
+
+# What a machine check leaves to do.
+pub enum McVerdict
+    Resume          # the hardware corrected it: what it interrupted goes on
+    Halt            # state is lost, and nothing says whose
+
+var nmis_in_process: u64 = 0
+var nmis_in_kernel: u64 = 0
+var machine_checks: u64 = 0
+# Taken since the last cpu_events_log.
+var nmis_unlogged: u64 = 0
+var machine_checks_unlogged: u64 = 0
+
+# The "event-user" self-test's #MC has no hardware report behind it: while
+# armed, the next one reads as `mc_test_status` with every bank clean.
+var mc_test_armed: u32 = 0
+var mc_test_status: u64 = 0
+
+# True for a bank's status word that reports an error the CPU did not correct.
+pub fn mc_uncorrected(bank_status: u64) -> bool
+    let lost: u64 = MC_STATUS_VALID | MC_STATUS_UNCORRECTED
+    (bank_status & lost) == lost
+
+# The verdict on IA32_MCG_STATUS and the number of uncorrected errors.
+pub fn mc_verdict(mcg_status: u64, uncorrected: u32) -> McVerdict
+    if (mcg_status & MCG_STATUS_RIPV) == 0 or uncorrected != 0
+        return McVerdict.Halt
+    McVerdict.Resume
+
+# Count an NMI. `in_process` says whether it interrupted a process.
+pub fn nmi_note(in_process: bool)
+    if in_process
+        atomic_fetch_add(@nmis_in_process, 1)
+    else
+        atomic_fetch_add(@nmis_in_kernel, 1)
+    atomic_fetch_add(@nmis_unlogged, 1)
+
+# NMIs taken since boot that interrupted a process.
+pub fn nmis_from_process() -> u64
+    atomic_load(@nmis_in_process)
+
+# NMIs taken since boot that interrupted the kernel.
+pub fn nmis_from_kernel() -> u64
+    atomic_load(@nmis_in_kernel)
+
+# Machine checks resumed from since boot.
+pub fn machine_checks_resumed() -> u64
+    atomic_load(@machine_checks)
+
+fn mca_present() -> bool
+    let needed: u32 = CPUID_MCE | CPUID_MCA
+    (cpuid(1, 0).edx & needed) == needed
+
+fn mc_banks() -> u32
+    (rdmsr(IA32_MCG_CAP) & MCG_CAP_BANKS) as u32
+
+fn mc_bank_status_msr(bank: u32) -> u32
+    IA32_MC0_STATUS + bank * MSRS_PER_BANK
+
+# Judge the machine check this CPU just took. On Resume its report is
+# cleared, so the CPU can raise the next one; on Halt it is left for
+# machine_check_log.
+pub fn machine_check_take() -> McVerdict
+    if atomic_xchg(@mc_test_armed, 0) != 0
+        return mc_resumed_if(mc_verdict(mc_test_status, 0))
+    if not mca_present()
+        return McVerdict.Halt
+    let banks: u32 = mc_banks()
+    var uncorrected: u32 = 0
+    for bank in 0..banks
+        if mc_uncorrected(rdmsr(mc_bank_status_msr(bank)))
+            uncorrected += 1
+    let verdict: McVerdict = mc_verdict(rdmsr(IA32_MCG_STATUS), uncorrected)
+    match verdict
+        Resume =>
+            for bank in 0..banks
+                wrmsr(mc_bank_status_msr(bank), 0)
+            # Last: with it still set, another #MC shuts the CPU down.
+            wrmsr(IA32_MCG_STATUS, 0)
+        Halt => pass
+    mc_resumed_if(verdict)
+
+fn mc_resumed_if(verdict: McVerdict) -> McVerdict
+    match verdict
+        Resume =>
+            atomic_fetch_add(@machine_checks, 1)
+            atomic_fetch_add(@machine_checks_unlogged, 1)
+        Halt => pass
+    verdict
+
+# The panic report's lines on a machine check: each bank that holds an error.
+pub fn machine_check_log()
+    if not mca_present()
+        return
+    klog("MCG_STATUS: ")
+    klog_hex(rdmsr(IA32_MCG_STATUS))
+    klog("\n")
+    for bank in 0..mc_banks()
+        let status: u64 = rdmsr(mc_bank_status_msr(bank))
+        if (status & MC_STATUS_VALID) != 0
+            klog("  bank ")
+            klog_dec(bank as i64)
+            klog(" status ")
+            klog_hex(status)
+            klog("\n")
+
+fn log_taken(what: StrView, count: u64)
+    # 0 when another CPU's tick took the count first.
+    if count == 0
+        return
+    klog("[cpu-event] ")
+    klog(what)
+    klog(": ")
+    klog_dec(count as i64)
+    klog("\n")
+
+# Log what was taken since the last call. For the timer tick, which never
+# interrupts a holder of klog's lock.
+pub fn cpu_events_log()
+    if atomic_load(@nmis_unlogged) != 0
+        log_taken("NMIs no handler claimed", atomic_xchg(@nmis_unlogged, 0))
+    if atomic_load(@machine_checks_unlogged) != 0
+        log_taken("corrected machine checks", atomic_xchg(@machine_checks_unlogged, 0))
+
+# Let the next #MC on any CPU read as one with `mcg_status` and clean banks.
+pub fn mc_test_arm(mcg_status: u64)
+    mc_test_status = mcg_status
+    atomic_store(@mc_test_armed, 1)
+
+pub fn mc_test_disarm()
+    atomic_store(@mc_test_armed, 0)

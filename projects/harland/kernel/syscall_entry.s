@@ -415,7 +415,7 @@ reap_if_marked:
 # `status` (syscall/runtime/process.ritz process_kill_current), as
 # reap_if_marked's process does: whatever frames the caller is on are
 # abandoned, RSP moves to the top of its own kernel stack (an exception from
-# ring 3 may be on an IST stack: #SS, NMI, #MC), and process_fault_exit runs
+# ring 3 may be on an IST stack: #SS), and process_fault_exit runs
 # sys_exit_impl there with interrupts on. Called with GS on this CPU's area
 # and no lock held. EDI is the status, untouched on the way.
 .global exit_on_own_stack

@@ -1,6 +1,6 @@
 """The kernel calls nothing its call site cannot hold (projects/harland/tools/check_call_paths.py).
 
-Three rules, each read from the linked kernel's direct calls, so a path that
+Four rules, each read from the linked kernel's direct calls, so a path that
 grows fails the build whichever compiler made it:
 
 - No IRQ handler runs a process's exit. The handlers run on 4 KiB IST stacks
@@ -16,6 +16,8 @@ grows fails the build whichever compiler made it:
   exception handler runs with interrupts off, on an IST stack for some
   vectors, and an exit commits whole files. The trampoline moves to the top
   of the process's own kernel stack and turns interrupts on first.
+- An NMI or a #MC never ends the process it interrupted, exit_on_own_stack
+  included: its handler returns through the stub's IRETQ, or halts.
 """
 
 from __future__ import annotations
@@ -60,6 +62,10 @@ ffffffff80008200 <exit_on_own_stack>:
 ffffffff80008200:\tcall   ffffffff80008300 <process_fault_exit>
 ffffffff80008300 <process_fault_exit>:
 ffffffff80008300:\tcall   ffffffff80004000 <sys_exit_impl__b108f1bd>
+ffffffff80009000 <cpu_event_handler>:
+ffffffff80009000:\tcall   ffffffff80009100 <nmi_note>
+ffffffff80009100 <nmi_note>:
+ffffffff80009100:\tret
 """
 
 # `objdump -d --no-show-raw-insn` of a kernel whose COM1 Ctrl-C exits the
@@ -109,7 +115,14 @@ STAT_ON_HEAP = MARKS_IN_IRQ.replace("call   ffffffff80007200 <user_path_followin
 EXITS_IN_FAULT = MARKS_IN_IRQ.replace("jmp    ffffffff80008200 <exit_on_own_stack>",
                                       "call   ffffffff80004000 <sys_exit_impl__b108f1bd>")
 
-IRQ, AP_PATH, FAULT = check_call_paths.RULES
+# The same, with the NMI's handler killing the process it interrupted.
+KILLS_IN_NMI = MARKS_IN_IRQ.replace("call   ffffffff80009100 <nmi_note>",
+                                    "call   ffffffff80008100 <process_kill_current>")
+# The same, with it running the exit itself.
+EXITS_IN_NMI = MARKS_IN_IRQ.replace("call   ffffffff80009100 <nmi_note>",
+                                    "call   ffffffff80004000 <sys_exit_impl__b108f1bd>")
+
+IRQ, AP_PATH, FAULT, EVENT_KILL, EVENT_EXIT = check_call_paths.RULES
 
 
 def paths(dis: str, rule: check_call_paths.Rule) -> list:
@@ -141,6 +154,10 @@ PATHS = (
     # exit_on_own_stack leaves the handler's stack and turns interrupts on:
     # the search stops there, though the exit is reached beyond it.
     ("a fault exit through the trampoline", MARKS_IN_IRQ, FAULT, []),
+    ("an NMI that kills", KILLS_IN_NMI, EVENT_KILL,
+     [["cpu_event_handler", "process_kill_current", "exit_on_own_stack"]]),
+    ("an NMI that exits", EXITS_IN_NMI, EVENT_EXIT, [["cpu_event_handler", "sys_exit_impl__b108f1bd"]]),
+    ("an NMI that only counts", MARKS_IN_IRQ, EVENT_KILL, []),
 )
 
 
@@ -161,6 +178,8 @@ def test_a_kernel_missing_an_entry_is_an_error_not_a_pass():
         paths(MARKS_IN_IRQ.replace("sys_readlink_handler", "sys_readlink2"), AP_PATH)
     with pytest.raises(check_call_paths.NoEntry):
         paths(MARKS_IN_IRQ.replace("<exception_handler>", "<exception_handler2>"), FAULT)
+    with pytest.raises(check_call_paths.NoEntry):
+        paths(MARKS_IN_IRQ.replace("<cpu_event_handler>", "<cpu_event_handler2>"), EVENT_KILL)
 
 
 @pytest.mark.unit
@@ -174,6 +193,7 @@ RUNS = (
     ("stat on the heap", STAT_ON_HEAP, 1, "FAIL: a call an AP runs puts its path on the BSP's heap: sys_stat_handler -> "),
     ("a fault exit", EXITS_IN_FAULT, 1,
      "FAIL: a fault exits on the handler's stack with interrupts off: exception_handler -> process_kill_current"),
+    ("an NMI kill", KILLS_IN_NMI, 1, "FAIL: an NMI or #MC ends the process it interrupted: cpu_event_handler -> "),
     ("clean", MARKS_IN_IRQ, 0, "no entry reaches what its rule bans"),
 )
 

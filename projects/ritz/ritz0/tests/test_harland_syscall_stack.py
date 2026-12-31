@@ -227,7 +227,7 @@ def test_vmm_unmap_kernel_page_splits_a_2mib_page():
 
 def test_page_fault_on_the_guard_page_reports_the_overflow():
     exc = EXCEPTIONS.read_text()
-    handler = _body(exc, "exception_handler")
+    handler = _body(exc, "exception_panic")
     assert "syscall_stack_guard_hit(" in handler
     hit = _body(STACK.read_text(), "syscall_stack_guard_hit")
     assert "kstack_guard(slot)" in hit and "while slot < kstack_slots()" in hit
