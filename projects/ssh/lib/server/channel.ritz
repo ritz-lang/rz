@@ -6,8 +6,11 @@
 # runs the program and hands its output back through `write`; output waits
 # for the client's window and maximum packet. `finish` sends the exit status,
 # EOF and CLOSE once the output has drained. Any other channel type, a
-# second session, a forwarding request and an unknown channel request are
-# refused, never ignored into success.
+# second session, a port or X11 forwarding request and an unknown channel
+# request are refused, never ignored into success.
+#
+# A client may forward its agent. The driver alone talks to it, through
+# `agent` (agent_channel.ritz); the session is given nothing for it.
 
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
@@ -22,6 +25,7 @@ import ssh.connection.messages {
     encode_eof, encode_open_confirmation, encode_open_failure, encode_request_failure,
     encode_window_adjust
 }
+import ssh.server.agent_channel { AGENT_CHANNEL, AgentChannel, AgentChannelError, AgentEvent }
 import ssh.wire { Reader, WireError, Writer }
 
 # The window granted to the client and the largest packet taken from it:
@@ -65,6 +69,7 @@ pub enum SessionEvent
         cols: u32
         rows: u32
     Closed                       # the channel is gone: stop the program
+    Agent(AgentEvent)            # of the channel the driver opened to the client's agent
 
 # Why the connection layer cannot go on.
 pub enum ChannelError
@@ -73,6 +78,7 @@ pub enum ChannelError
     UnknownChannel(u32)          # a message names a channel that is not open
     PacketTooLarge               # one data packet past SESSION_MAX_PACKET
     Unexpected(u8)               # a reply to a request we never made
+    WindowExceeded               # the agent sent more than its window
 
 impl ChannelError
     pub fn describe(self: ChannelError) -> StrView
@@ -82,6 +88,7 @@ impl ChannelError
             UnknownChannel(_) => "message for a channel that is not open"
             PacketTooLarge => "peer sent a packet past the maximum"
             Unexpected(_) => "unexpected connection message"
+            WindowExceeded => "peer sent more than the window allows"
 
 # Where the one session channel stands.
 enum ChannelState
@@ -104,6 +111,7 @@ pub struct SessionChannel
     close_received: bool
     messages: Vec<Vec<u8>>       # payloads for the transport
     events: Vec<SessionEvent>
+    agent: AgentChannel          # the driver's channel to the client's agent
 
 impl SessionChannel
     pub fn new() -> SessionChannel
@@ -121,19 +129,22 @@ impl SessionChannel
             close_sent: false,
             close_received: false,
             messages: vec_new<Vec<u8>>(),
-            events: vec_new<SessionEvent>()
+            events: vec_new<SessionEvent>(),
+            agent: AgentChannel.new()
         }
 
     # The next payload to send, moved out.
     pub fn take_message(self: @&SessionChannel) -> Option<Vec<u8>>
         if self.messages.is_empty()
-            return None
+            return self.agent.take_message()
         Some(self.messages.remove(0))
 
     # The next event for the driver, moved out.
     pub fn next_event(self: @&SessionChannel) -> Option<SessionEvent>
         if self.events.is_empty()
-            return None
+            return match self.agent.next_event()
+                Some(event) => Some(SessionEvent.Agent(event))
+                None => None
         Some(self.events.remove(0))
 
     # True once the channel has closed both ways.
@@ -161,6 +172,24 @@ impl SessionChannel
         self.exit_status = Some(status)
         self.flush()
 
+    # Whether the client forwards its agent, so that `open_agent` may work.
+    pub fn agent_offered(self: @SessionChannel) -> bool
+        self.agent.is_offered()
+
+    # Open a channel to the client's agent (AgentChannel.open).
+    pub fn open_agent(self: @&SessionChannel) -> Result<bool, ChannelError>
+        match self.agent.open()
+            Ok(asked) => Ok(asked)
+            Err(error) => Err(agent_error(error))
+
+    # Send `data` to the client's agent.
+    pub fn write_agent(self: @&SessionChannel, data: [u8]) -> Result<(), ChannelError>
+        of_agent(self.agent.write(data))
+
+    # Close the channel to the client's agent.
+    pub fn close_agent(self: @&SessionChannel) -> Result<(), ChannelError>
+        of_agent(self.agent.close())
+
     # Take one connection-protocol payload from the client.
     pub fn handle(self: @&SessionChannel, payload: [u8]) -> Result<(), ChannelError>
         let message: ConnectionMessage = match ConnectionMessage.parse(payload)
@@ -175,15 +204,25 @@ impl SessionChannel
             RequestFailure => Err(ChannelError.Unexpected(82))
             ChannelOpen(kind, sender, window, max_packet) =>
                 self.open(kind, sender, window, max_packet)
-            OpenConfirmation(_, _, _, _) => Err(ChannelError.Unexpected(91))
-            OpenFailure(_, _, _) => Err(ChannelError.Unexpected(92))
+            OpenConfirmation(recipient, sender, window, max_packet) =>
+                if recipient != AGENT_CHANNEL
+                    return Err(ChannelError.Unexpected(91))
+                of_agent(self.agent.confirmed(sender, window, max_packet))
+            OpenFailure(recipient, _, _) =>
+                if recipient != AGENT_CHANNEL
+                    return Err(ChannelError.Unexpected(92))
+                of_agent(self.agent.refused())
             WindowAdjust(recipient, bytes) =>
+                if recipient == AGENT_CHANNEL
+                    return of_agent(self.agent.adjusted(bytes))
                 self.check(recipient)?
                 self.peer_window += bytes as i64
                 if self.peer_window > MAX_WINDOW
                     self.peer_window = MAX_WINDOW
                 self.flush()
             Data(recipient, data) =>
+                if recipient == AGENT_CHANNEL
+                    return of_agent(self.agent.took(data))
                 self.check(recipient)?
                 self.take_input(data.len)?
                 if not self.close_received
@@ -195,15 +234,21 @@ impl SessionChannel
                 self.check(recipient)?
                 self.take_input(data.len)
             Eof(recipient) =>
+                if recipient == AGENT_CHANNEL
+                    return of_agent(self.agent.ended())
                 self.check(recipient)?
                 self.events.push(SessionEvent.InputClosed)
                 Ok(())
             Close(recipient) =>
+                if recipient == AGENT_CHANNEL
+                    return of_agent(self.agent.peer_closed())
                 self.check(recipient)?
                 self.close_received = true
                 self.events.push(SessionEvent.Closed)
                 self.send_close()
             ChannelRequest(recipient, name, want_reply, body) =>
+                if recipient == AGENT_CHANNEL
+                    return self.refuse_agent_request(want_reply)
                 self.check(recipient)?
                 self.request(name, want_reply, body)
             ChannelSuccess(_) => Err(ChannelError.Unexpected(99))
@@ -261,6 +306,7 @@ impl SessionChannel
             "shell" => self.start_shell(body)
             "exec" => self.start_exec(body)
             "window-change" => self.window_change(body)
+            "auth-agent-req@openssh.com" => self.offer_agent(body)
             _ => false
         if not want_reply
             return Ok(())
@@ -268,6 +314,20 @@ impl SessionChannel
             self.queue(encode_channel_success(self.peer))
         else
             self.queue(encode_channel_failure(self.peer))
+
+    # Nothing may be asked of the channel to the agent.
+    fn refuse_agent_request(self: @&SessionChannel, want_reply: bool) -> Result<(), ChannelError>
+        of_agent(self.agent.check_live())?
+        if want_reply
+            return self.queue(encode_channel_failure(self.agent.peer))
+        Ok(())
+
+    # The client forwards its agent, which it says before the program starts.
+    fn offer_agent(self: @&SessionChannel, body: [u8]) -> bool
+        if self.started or body.len != 0
+            return false
+        self.agent.offer()
+        true
 
     fn pty_request(self: @&SessionChannel, body: [u8]) -> bool
         if self.started
@@ -370,6 +430,17 @@ impl SessionChannel
                 self.messages.push(payload)
                 Ok(())
             Err(error) => Err(ChannelError.Wire(error))
+
+fn agent_error(error: AgentChannelError) -> ChannelError
+    match error
+        NotOpen => ChannelError.UnknownChannel(AGENT_CHANNEL)
+        WindowExceeded => ChannelError.WindowExceeded
+        Wire(why) => ChannelError.Wire(why)
+
+fn of_agent(done: Result<(), AgentChannelError>) -> Result<(), ChannelError>
+    match done
+        Ok(_) => Ok(())
+        Err(error) => Err(agent_error(error))
 
 # A window size: columns and rows, then the pixel sizes, which are read and
 # ignored. None when short or past MAX_DIMENSION.
