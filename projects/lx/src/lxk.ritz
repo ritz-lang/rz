@@ -232,7 +232,7 @@ import lib.pipebuf {
 import lib.cow {
     discardable, fault_plan, file_shared, in_memory, may_write_file, owes_file, past_eof,
     pte_file_shared, pte_forked, pte_private, pte_protect, pte_resolved, pte_share, pte_untouched,
-    fault_is_stale, user_leaf, FaultPlan, PF_PRESENT, PF_USER, PF_WRITE,
+    back_in_file, fault_is_stale, user_leaf, FaultPlan, PF_PRESENT, PF_USER, PF_WRITE,
     PTE_ACCESSED, PTE_COW, PTE_DIRTY, PTE_FILE, PTE_NO_ACCESS, PTE_PAST_EOF, PTE_SHARED, PTE_W,
 }
 import lib.memplan {
@@ -1313,6 +1313,9 @@ fn apply_close(plan: ClosePlan) -> Closed
             if g_host_refs.release(host)
                 g_reclocks.drop_owner(open_owner(host))
                 wake_retry()
+                match g_cache.file_of(host)
+                    Some(ino) => regrow_from(host, ino)
+                    None => pass
                 g_cache.closed(host)
                 return Closed { rc: hypercall(NATIVE_CLOSE, host, 0, 0, 0), last: true }
             Closed { rc: 0, last: false }
@@ -3967,7 +3970,9 @@ fn space_of(cr3: u64) -> u64
 
 # The mapped pages at `start` wholly past the end of host file `host`,
 # which `off` is the offset of, fault with SIGBUS when touched, as Linux's
-# do. A file grown later does not make them readable. A page another
+# do. A file grown later does not make them readable, where Linux's would
+# read the file: they are fresh pages, not the file's cached ones, which
+# only a page a truncate cut is (regrow). A page another
 # mapping holds is in the file even when the host's size lags it: the host
 # shows one open's unflushed writes to no other open.
 fn mark_past_eof(start: u64, bytes: u64, off: u64, host: i64, ino: u64, shared: bool)
@@ -9611,7 +9616,9 @@ fn truncate_host(host: i64, length: i64) -> i64
     let cut: i64 = hypercall(NATIVE_FTRUNCATE, host, length, 0, 0)
     if cut == 0 and length >= 0
         match g_cache.file_of(host)
-            Some(ino) => bus_past_end(ino, length as u64)
+            Some(ino) =>
+                bus_past_end(ino, length as u64)
+                regrow(host, ino, length as u64)
             None => pass
     cut
 
@@ -9637,6 +9644,7 @@ fn bus_past_end(ino: u64, size: u64)
     var pages: [BUS_BATCH]u64 = [0; BUS_BATCH]
     var from: i64 = 0
     var marked: bool = false
+    let _cut: i64 = g_cache.mark_cut(ino, end)
     loop
         let found: PagesPast = g_cache.pages_past(ino, end, from, @pages)
         if found.count == 0
@@ -9652,6 +9660,92 @@ fn bus_past_end(ino: u64, size: u64)
         tables_changed()
         shoot_down(None)
         write_cr3(read_cr3())
+
+# File `ino`, open on host descriptor `host`, is now `size` bytes long:
+# each page a truncate cut that starts inside it again holds what the file
+# holds there (zeros, or what a write past the end put there) and is mapped
+# as it was, in every address space. Nothing to do while no page is cut.
+fn regrow(host: i64, ino: u64, size: u64)
+    if not g_cache.has_cuts()
+        return
+    var pages: [BUS_BATCH]u64 = [0; BUS_BATCH]
+    var unmarked: bool = false
+    loop
+        let found: PagesPast = g_cache.pages_regrown(ino, size, 0, @pages)
+        if found.count == 0
+            break
+        let batch: [u64] = @pages
+        for p in 0..found.count
+            reload_page(host, pages[p])
+        for i in 0..g_task_top
+            if task_live(i) and owns_tables(i)
+                unmarked = unbus_leaves(g_tasks[i].cr3 & PTE_ADDR, 0, batch.to(found.count)) or unmarked
+    if unmarked
+        tables_changed()
+        shoot_down(None)
+        write_cr3(read_cr3())
+
+# Cached page `gpa` again from host file `host`, zeros past the file's end,
+# as the host has it now. A page the host cannot read stays as it is: the
+# zeros bus_past_end left. `host` keeps its position.
+fn reload_page(host: i64, gpa: u64)
+    let off: u64 = match g_cache.find_page(gpa)
+        Some(line) => g_cache.off_of(line)
+        None => return
+    let was: i64 = hypercall(NATIVE_LSEEK, host, 0, SEEK_CUR, 0)
+    if was < 0
+        return
+    var run: FileRun = FileRun.empty()
+    let got: i64 = fill_from_run(@&run, host, off, off + PAGE, gpa, PAGE)
+    if got >= 0
+        zero_span(gpa + (got as u64), gpa + PAGE)
+    let _back: i64 = hypercall(NATIVE_LSEEK, host, was, SEEK_SET, 0)
+
+# File `ino` may have grown while host descriptor `host` had it open:
+# bring back the cut pages its size now holds.
+fn regrow_from(host: i64, ino: u64)
+    if not g_cache.has_cuts()
+        return
+    let size: i64 = host_size(host)
+    if size >= 0
+        regrow(host, ino, size as u64)
+
+# Unmark each past-the-end leaf below `table`, at `depth`, that maps one
+# of `pages`. True when it unmarked one.
+fn unbus_leaves(table: u64, depth: i64, pages: [u64]) -> bool
+    var unmarked: bool = false
+    let slots: i64 = if depth == 0 then USER_TOP_SLOTS else 512
+    for slot in 0..slots
+        let raw: u64 = pte_load(table, slot)
+        if (raw & PTE_P) == 0
+            continue
+        if depth < 3
+            if (raw & PTE_PS) == 0
+                unmarked = unbus_leaves(raw & PTE_ADDR, depth + 1, pages) or unmarked
+        else if (raw & PTE_PAST_EOF) != 0 and held_in(raw & PTE_ADDR, pages)
+            pte_store(table, slot, back_in_file(raw))
+            unmarked = true
+    unmarked
+
+# A fault at `va` on a page past its file's end: true when the file has
+# grown past the page since (a write through a descriptor still open on
+# it), so the page is back and the access runs again.
+fn regrown_at(va: u64) -> bool
+    if not g_cache.has_cuts()
+        return false
+    let leaf: LeafRef = match find_leaf(read_cr3(), va)
+        Some(found) => found
+        None => return false
+    let line: i64 = match g_cache.find_page(leaf.raw & PTE_ADDR)
+        Some(l) => l
+        None => return false
+    if not g_cache.is_cut(line)
+        return false
+    let ino: u64 = g_cache.ino_of(line).unwrap_or(0)
+    match g_cache.host_with(ino)
+        Some(host) => regrow_from(host, ino)
+        None => return false
+    not beyond_file(va)
 
 # Whether task `slot` is the first live one with its page tables, so each
 # address space is walked once.
@@ -9758,7 +9852,12 @@ fn grow_file(host: i64, size: u64) -> i64
         Ok(_) => pass
         Err(e) => return e
     ra_written(host)
-    hypercall(NATIVE_FTRUNCATE, host, size as i64, 0, 0)
+    let grown: i64 = hypercall(NATIVE_FTRUNCATE, host, size as i64, 0, 0)
+    if grown == 0
+        match g_cache.file_of(host)
+            Some(ino) => regrow(host, ino, size)
+            None => pass
+    grown
 
 # posix_fadvise: advice lxk checks and has no use for.
 fn linux_fadvise(fd: u64, length: i64, advice: u64) -> i64
@@ -11908,6 +12007,8 @@ fn user_page_fault(err: u64, cr2: u64) -> i64
     # Past the end of its file is SIGBUS, but only for an access the
     # protection allows: the protection fault comes first.
     if task_ok(g_cur) and beyond_file(cr2) and access_allowed(cr2, write)
+        if regrown_at(cr2)
+            return 0
         g_fault = Fault { addr: cr2, code: BUS_ADRERR }
         return SIGBUS_NUM
     if task_ok(g_cur)

@@ -47,6 +47,7 @@ pub struct CacheLine
     ino: u64                            # the file
     gpa: u64
     off: u64
+    cut: bool                           # a truncate left the page past the file's end
 
 # A file that descriptors or lines know by `key`, and the name it was
 # opened as. A file no rename can reach, one that lost its last name or
@@ -72,6 +73,7 @@ pub struct FileCache
     nameless: u64                       # files that lost their last name
     known: [KNOWN_CAP]KnownFile
     known_top: i64                      # past the highest entry ever used
+    cuts: i64                           # lines `cut`: none, and a growth has nothing to do
 
 impl FileCache
     # Host descriptor `host` now has file `ino` open, as `name`.
@@ -178,6 +180,13 @@ impl FileCache
             name.bytes[i] = to.get(i)
         name.len = to.len + tail
         Some(name.view())
+
+    # A host descriptor open on file `ino`, or None.
+    pub fn host_with(self: @FileCache, ino: u64) -> Option<i64>
+        for host in 0..HOST_FD_CAP
+            if self.files[host] == ino
+                return Some(host)
+        None
 
     # The file `host` has open, whatever its name leads to by now. None for
     # a descriptor `opened` was not told of.
@@ -325,7 +334,8 @@ impl FileCache
                     LineSync.WriteTo(_) => 1
                     LineSync.Keep => 0
                 self.lines[i] = CacheLine {
-                    used: true, sync: sync, writers: writers, ino: ino, gpa: gpa, off: off
+                    used: true, sync: sync, writers: writers, ino: ino, gpa: gpa, off: off,
+                    cut: false,
                 }
                 if i >= self.top
                     self.top = i + 1
@@ -336,5 +346,45 @@ impl FileCache
     # Forget line `index`, whose page no mapping holds.
     pub fn forget(self: @&FileCache, index: i64)
         if 0 <= index < LINE_CAP and self.lines[index].used
+            if self.lines[index].cut
+                self.cuts -= 1
             self.lines[index].used = false
+            self.lines[index].cut = false
             self.release(self.lines[index].ino)
+
+    # Mark file `ino`'s pages at offset `end` or past it cut by a truncate:
+    # how many it marked.
+    pub fn mark_cut(self: @&FileCache, ino: u64, end: u64) -> i64
+        var marked: i64 = 0
+        for i in 0..self.top
+            let line: @&CacheLine = @&self.lines[i]
+            if line.used and line.ino == ino and line.off >= end and not line.cut
+                line.cut = true
+                marked += 1
+        self.cuts += marked
+        marked
+
+    # Whether any page is cut.
+    pub fn has_cuts(self: @FileCache) -> bool
+        self.cuts > 0
+
+    # Whether line `index` is a page a truncate cut.
+    pub fn is_cut(self: @FileCache, index: i64) -> bool
+        0 <= index < LINE_CAP and self.lines[index].used and self.lines[index].cut
+
+    # Up to `out.len` of file `ino`'s cut pages that start inside a file of
+    # `size` bytes, read from line `from` on, each unmarked as it is given.
+    pub fn pages_regrown(self: @&FileCache, ino: u64, size: u64, from: i64, out: [u64]) -> PagesPast
+        var found: PagesPast = PagesPast { count: 0, next: self.top }
+        let start: i64 = if from < 0 then 0 else from
+        for i in start..self.top
+            let line: @&CacheLine = @&self.lines[i]
+            if line.used and line.cut and line.ino == ino and line.off < size
+                if found.count == out.len
+                    found.next = i
+                    return found
+                out[found.count] = line.gpa
+                found.count += 1
+                line.cut = false
+                self.cuts -= 1
+        found

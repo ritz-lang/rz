@@ -154,7 +154,7 @@ hardware.
 
 | Area | How |
 |---|---|
-| Files | Linux fd table → host handles via hypercall. Paths resolve through the session's mounts, so USERS.md's namespaces apply unchanged. `mmap` of a file: lxk's own page cache, filled by hypercall reads. A truncate makes each shared page past the new end fault with SIGBUS, as Linux does; unlike Linux, a page a private mapping already copied stays readable. |
+| Files | Linux fd table → host handles via hypercall. Paths resolve through the session's mounts, so USERS.md's namespaces apply unchanged. `mmap` of a file: lxk's own page cache, filled by hypercall reads. A truncate makes each shared page past the new end fault with SIGBUS, as Linux does; a page a truncate cut reads zeros again once the file grows past it. Unlike Linux, a page a private mapping already copied stays readable past a truncate, and a page that was past the end when it was mapped stays SIGBUS when the file grows. |
 | Processes | `fork`: copy-on-write in the guest page tables. `execve`: lxk's ELF loader. `wait4`, process groups, sessions: all inside lxk. |
 | Signals | lxk writes the frame on the Linux stack and resumes. `rt_sigreturn` is just a syscall. |
 | Threads | `clone` with thread flags, futexes in lxk, threads spread over vCPUs. |

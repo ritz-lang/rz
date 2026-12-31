@@ -7056,6 +7056,99 @@ static void test_clone_vm_lifetimes(void) {
     sys2(SYS_munmap, (void *)vm_report, 4096);
 }
 
+#define SYS_fallocate_K 285
+#define SYS_pwrite64_K 18
+
+/* A file of one page at `path`, shared-mapped `pages` pages long, its first
+   byte 'a', then truncated to nothing: the mapping. */
+static char *mapped_then_cut(i64 fd, int pages, u64 prot) {
+    sys2(SYS_ftruncate, fd, 4096);
+    char *map = (char *)sys6(SYS_mmap, 0, 4096 * pages, PROT_RW, MAP_SHARED, fd, 0);
+    map[0] = 'a';
+    sys3(SYS_mprotect, map, 4096 * pages, prot);
+    sys2(SYS_ftruncate, fd, 0);
+    return map;
+}
+
+/* A page cut by a truncate comes back as zeros when the file grows past
+   it again, however it grows, as on Linux. */
+static void test_regrown_mapping(void) {
+    const char *path = "/tmp/c6-regrown";
+    i64 fd = sys3(SYS_open, path, O_RDWR_CREAT_TRUNC, 0644);
+
+    char *map = mapped_then_cut(fd, 1, PROT_RW);
+    sys2(SYS_ftruncate, fd, 4096);
+    int zero = map[0] == 0;
+    map[1] = 'z';
+    sys2(SYS_munmap, map, 4096);
+    char back = 0;
+    sys4(SYS_pread64, fd, &back, 1, 1);
+    check("ftruncate up gives a cut page back, as zeros, and a store reaches the file",
+          zero && back == 'z', back);
+
+    map = mapped_then_cut(fd, 1, PROT_RW);
+    char q = 'q';
+    sys4(SYS_pwrite64_K, fd, &q, 1, 4095);
+    i64 died = touch_dies_of(map);
+    check("a write past the end gives a cut page back", died == 0 && map[4095] == 'q', died);
+    sys2(SYS_munmap, map, 4096);
+
+    /* The file is renamed while cut: the page comes back by its new name. */
+    map = mapped_then_cut(fd, 1, PROT_RW);
+    const char *moved = "/tmp/c6-regrown-moved";
+    sys2(SYS_rename, path, moved);
+    i64 by_new = sys3(SYS_open, moved, 2, 0);
+    sys4(SYS_pwrite64_K, by_new, &q, 1, 4094);
+    sys1(SYS_close, by_new);
+    died = touch_dies_of(map);
+    check("a renamed file's cut page comes back by its new name",
+          died == 0 && map[4094] == 'q', died);
+    sys2(SYS_munmap, map, 4096);
+    sys2(SYS_rename, moved, path);
+
+    map = mapped_then_cut(fd, 1, PROT_RW);
+    i64 r = sys4(SYS_fallocate_K, fd, 0, 0, 4096);
+    died = touch_dies_of(map);
+    check("fallocate gives a cut page back", r == 0 && died == 0 && map[0] == 0, r);
+    sys2(SYS_munmap, map, 4096);
+
+    sys2(SYS_ftruncate, fd, 4096);
+    map = (char *)sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_SHARED, fd, 0);
+    volatile int *go = (int *)sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_SHARED | MAP_ANON, -1, 0);
+    *go = 0;
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        while (*go == 0) {
+            sys0(SYS_sched_yield);
+        }
+        sys1(SYS_exit, touch_dies_of(map) == 0 && map[0] == 0 ? 0 : 1);
+    }
+    map[0] = 'a';
+    sys2(SYS_ftruncate, fd, 0);
+    sys2(SYS_ftruncate, fd, 4096);
+    *go = 1;
+    int status = status_of(child);
+    check("a forked child's mapping comes back too", status == 0, status);
+    sys2(SYS_munmap, map, 4096);
+    sys2(SYS_munmap, (void *)go, 4096);
+
+    map = mapped_then_cut(fd, 1, PROT_NONE);
+    sys2(SYS_ftruncate, fd, 4096);
+    sys3(SYS_mprotect, map, 4096, PROT_READ);
+    died = touch_dies_of(map);
+    check("a PROT_NONE page across a truncate and regrow reads zeros", died == 0 && map[0] == 0, died);
+    sys2(SYS_munmap, map, 4096);
+
+    map = mapped_then_cut(fd, 2, PROT_RW);
+    sys2(SYS_ftruncate, fd, 4096);
+    i64 first = touch_dies_of(map);
+    i64 second = touch_dies_of(map + 4096);
+    check("a partial regrow leaves the pages past it SIGBUS", first == 0 && second == SIGBUS, second);
+    sys2(SYS_munmap, map, 8192);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, path);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -7083,6 +7176,7 @@ int main(void) {
     test_clone_vm();
     test_clone_vm_lifetimes();
     test_truncated_mapping();
+    test_regrown_mapping();
     test_futex();
     test_dev();
     test_proc();
