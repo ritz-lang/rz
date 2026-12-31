@@ -11,6 +11,8 @@ to the real clang. The build's routing is not touched, so rz's tests of it hold.
 It runs in a clone of HEAD (commit first) with its own cache: objects built
 here must not be taken for clang's in the checkout, nor clang's for rllvm's.
 DIR (by default under $TMPDIR) is kept, and a rerun of one commit reuses it.
+Where a gate's toolchain job handed off its build (toolchain-handoff.sh), the
+clone starts from that compiler instead of a bootstrap of its own.
 With no arguments it runs `rz test --all`, about 20 minutes on a cold cache.
 
 Exits 0 only when every suite passes, rllvm built at least one module and it
@@ -25,6 +27,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections.abc import Mapping
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -40,13 +43,26 @@ def verdict(status: int, log: list[str]) -> tuple[int, str]:
 
 
 def clone_of_head(where: Path) -> None:
+    """Make `where` a clone of HEAD, seeded with the hand-off if there is one."""
     head = subprocess.run(["git", "-C", ROOT, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
     if not where.exists():
         subprocess.run(["git", "clone", "-q", "--shared", "--no-checkout", ROOT, where], check=True)
         subprocess.run(["git", "-C", where, "checkout", "-q", "--detach", head], check=True)
+        if handoff_dir(os.environ):
+            subprocess.run(["bash", "projects/ritz/scripts/toolchain-handoff.sh", "seed"], cwd=where, check=True)
     there = subprocess.run(["git", "-C", where, "rev-parse", "HEAD"], check=True, capture_output=True, text=True).stdout.strip()
     if there != head:
         sys.exit(f"{where} is a clone of {there[:12]}, not of HEAD {head[:12]}: name another --dir")
+
+
+def handoff_dir(env: Mapping[str, str]) -> Path | None:
+    """The toolchain job's hand-off, where toolchain-handoff.sh looks for it."""
+    if env.get("RZ_TOOLCHAIN_HANDOFF"):
+        return Path(env["RZ_TOOLCHAIN_HANDOFF"])
+    if env.get("RUNNER_TEMP"):
+        where = Path(env["RUNNER_TEMP"]) / "rz-toolchain-handoff"
+        return where if where.is_dir() else None
+    return None
 
 
 def main() -> int:
@@ -61,10 +77,11 @@ def main() -> int:
     if clang is None:
         sys.exit("no clang on PATH")
     clone_of_head(where / "rz")
-    subprocess.run(["./rz", "build", "rllvm"], cwd=ROOT, check=True)
     tools = where / "bin"
     tools.mkdir(exist_ok=True)
-    shutil.copy2(ROOT / "projects/rllvm/build/debug/rllvm", tools / "rllvm")
+    for tool in ("rllvm", "rld"):
+        subprocess.run(["./rz", "build", tool], cwd=ROOT, check=True)
+        shutil.copy2(ROOT / "projects" / tool / "build/debug" / tool, tools / tool)
     if not (tools / "clang").exists():
         (tools / "clang").symlink_to(where / "rz/projects/rllvm/tools/hosted_clang.sh")
     log = where / "modules.log"
@@ -73,6 +90,8 @@ def main() -> int:
         **os.environ,
         "PATH": f"{tools}:{os.environ['PATH']}",
         "RITZ_CACHE_DIR": str(where / "cache"),
+        "RITZ_RLLVM": str(tools / "rllvm"),
+        "RITZ_RLD": str(tools / "rld"),
         "HOSTED_SUITES_RLLVM": str(tools / "rllvm"),
         "HOSTED_SUITES_CLANG": clang,
         "HOSTED_SUITES_LOG": str(log),

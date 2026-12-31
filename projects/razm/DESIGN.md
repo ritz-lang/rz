@@ -450,7 +450,7 @@ Semantics are proven by running code where the host can run it. Disassembly chec
 
 Object files are not compared with `cmp`. Text sections are not compared. A byte-identical `.o` against `clang -O2` is not a goal. Clang's instruction selection at `-O2` and an `-O0` lowerer do not produce the same bytes, and the pipeline's hosted path is `-O2`.
 
-The corpus is small, so the workspace's own suites are the wider check. `projects/rllvm/tools/hosted_suites.py` runs `rz test --all` in a clone of `HEAD` with each hosted `-O2` module compiled by rllvm instead of clang, and fails on a failed suite or a module rllvm refuses. Run it for a change to rllvm's lowering or optimizer. A suite that passes with clang and fails here is not always a miscompile: a view into a dead frame or a read of an uninitialised local depends on the frame's layout, and clang's can hide it.
+The corpus is small, so the workspace's own suites are the wider check. `projects/rllvm/tools/hosted_suites.py` runs `rz test --all` in a clone of `HEAD` with each hosted `-O2` module compiled by rllvm instead of clang, and fails on a failed suite or a module rllvm refuses. Run it for a change to rllvm's lowering or optimizer. CI runs it for one thing: cryptosec's tests that search the dead stack for secrets, since what a frame leaves behind is the register allocator's doing. A suite that passes with clang and fails here is not always a miscompile: a view into a dead frame or a read of an uninitialised local depends on the frame's layout, and clang's can hide it.
 
 ## Tests
 
