@@ -15,6 +15,7 @@
 #     now = false                 # enable: start it too; disable: stop it too
 #     until_reboot = false        # enable, disable: for this boot alone
 #     user = false                # the caller's own service, not the system's
+#     rights = "view control"     # mint: what the capability is to allow
 #
 # takes_key says which action has which key; any other is refused by name.
 #
@@ -55,10 +56,11 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
 import svc_admin {
-    ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW, is_manifest_name,
+    ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_MINT, ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW, is_manifest_name,
+    rights_named, rights_text,
 }
 
-# The actions a request may name, for a refusal.
+# The actions `svc` has, for a refusal.
 const ACTIONS: StrView = "rehearse, swap, restart, start, stop, status, list, enable, disable, handover or rollback"
 
 # The loosest freeze limit a swap may ask for, in ms.
@@ -82,6 +84,8 @@ pub enum Action
     Disable(EnableAsk)          # not started at boot from now on
     Handover                    # the service name's standby becomes its server
     Rollback                    # to the build it ran before its last swap
+    Describe                    # what an elevation for the service would give
+    Mint(u32)                   # a capability with these rights on the service
 
 impl Action
     # The action's word in a request and on svc's command line.
@@ -98,6 +102,8 @@ impl Action
             Disable(_) => "disable"
             Handover => "handover"
             Rollback => "rollback"
+            Describe => "describe"
+            Mint(_) => "mint"
 
     # Whether it changes what its service runs or whether it is enabled: two
     # such requests about one service are carried out one after the other.
@@ -122,6 +128,8 @@ impl Action
             Rehearse(_) => ADMIN_SWAP
             Swap(_) => ADMIN_SWAP
             Handover | Rollback => ADMIN_SWAP
+            Describe => ADMIN_MINT
+            Mint(_) => ADMIN_MINT
 
 pub struct Request
     action: Action
@@ -153,6 +161,7 @@ pub enum RequestError
     BadPath(StrView, String)            # not absolute, or holds "..": the key, the path
     NotFor(StrView, StrView)            # a key the action has no use for: key, action
     OutOfRange(StrView)                 # a number outside its key's range
+    BadRights(String)                   # `rights` with a word that is no right
 
 impl RequestError
     pub fn describe(self: @RequestError) -> String
@@ -170,6 +179,7 @@ impl RequestError
                 format_into(@&out, "{k} `{p.as_view()}` is not an absolute path without ..")
             NotFor(k, a) => format_into(@&out, "`{k}` is not a key of a {a} request")
             OutOfRange(k) => format_into(@&out, "`{k}` must be 0 to {FREEZE_MS_MAX}")
+            BadRights(r) => format_into(@&out, "`{r.as_view()}` is not a list of rights")
         out
 
 # The request `text` holds, or why it is refused.
@@ -217,7 +227,14 @@ fn flags_of(doc: @TomlDocument, action: Action) -> Result<Action, RequestError>
         Swap(_) => Ok(Action.Swap(flag(doc, "skip_rehearsal")?))
         Enable(_) => Ok(Action.Enable(enable_ask(doc)?))
         Disable(_) => Ok(Action.Disable(enable_ask(doc)?))
-        Restart | Start | Stop | Status | List | Handover | Rollback => Ok(action)
+        Mint(_) => Ok(Action.Mint(rights_in(doc)?))
+        Restart | Start | Stop | Status | List | Handover | Rollback | Describe => Ok(action)
+
+fn rights_in(doc: @TomlDocument) -> Result<u32, RequestError>
+    let words: StrView = required_text(doc, "rights")?
+    match rights_named(words)
+        Some(rights) => Ok(rights)
+        None => Err(RequestError.BadRights(string_from(words)))
 
 fn enable_ask(doc: @TomlDocument) -> Result<EnableAsk, RequestError>
     Ok(EnableAsk { now: flag(doc, "now")?, until_reboot: flag(doc, "until_reboot")? })
@@ -248,9 +265,9 @@ fn optional_path(doc: @TomlDocument, key: StrView) -> Result<Option<String>, Req
         None => Ok(None)
 
 # The keys of a request beside its action.
-const REQUEST_KEYS: [10]StrView = [
+const REQUEST_KEYS: [11]StrView = [
     "service", "binary", "state", "skip_rehearsal", "stop_start", "freeze_ms", "manifest",
-    "now", "until_reboot", "user",
+    "now", "until_reboot", "user", "rights",
 ]
 
 fn is_request_key(key: StrView) -> bool
@@ -276,7 +293,8 @@ fn takes_key(word: StrView, key: StrView) -> bool
         "until_reboot" => word.eq("enable") or word.eq("disable")
         "user" =>
             not word.eq("rehearse") and not word.eq("swap") and not word.eq("handover") and
-                not word.eq("rollback")
+                not word.eq("rollback") and not is_for_services(word)
+        "rights" => word.eq("mint")
         _ => false
 
 impl Request
@@ -292,7 +310,10 @@ impl Request
                 format_into(@&out, "skip_rehearsal = {skip}\nstop_start = {self.stop_start}\n")
             Enable(ask) => ask.lines_into(@&out)
             Disable(ask) => ask.lines_into(@&out)
-            Restart | Start | Stop | Status | List | Handover | Rollback => pass
+            Mint(rights) =>
+                let words: String = rights_text(rights)
+                format_into(@&out, "rights = \"{words.as_view()}\"\n")
+            Restart | Start | Stop | Status | List | Handover | Rollback | Describe => pass
         match self.freeze_ms
             Some(ms) => format_into(@&out, "freeze_ms = {ms}\n")
             None => pass
@@ -514,7 +535,13 @@ fn action_named(word: StrView) -> Option<Action>
         "disable" => Some(Action.Disable(EnableAsk { now: false, until_reboot: false }))
         "handover" => Some(Action.Handover)
         "rollback" => Some(Action.Rollback)
+        "describe" => Some(Action.Describe)
+        "mint" => Some(Action.Mint(0))
         _ => None
+
+# Whether the action `word` is one a service asks for and `svc` does not.
+fn is_for_services(word: StrView) -> bool
+    word.eq("describe") or word.eq("mint")
 
 # A flag of `svc` and the request key it sets.
 struct FlagKey
@@ -558,6 +585,8 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
     let named: Action = match action_named(word)
         Some(a) => a
         None => return Err(UsageError.BadAction(word))
+    if is_for_services(word)
+        return Err(UsageError.BadAction(word))
     if user_first and not takes_flag(word, "--user")
         return Err(UsageError.NotFor("--user", word))
     var request: Request = request_new(named, None)
@@ -611,5 +640,6 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
             request.action = Action.Swap(skip)
         Enable(_) => request.action = Action.Enable(ask)
         Disable(_) => request.action = Action.Disable(ask)
-        Restart | Start | Stop | Status | List | Handover | Rollback => pass
+        Restart | Start | Stop | Status | List | Handover | Rollback | Describe => pass
+        Mint(_) => pass
     Ok(Invocation { request: request, dir: dir })
