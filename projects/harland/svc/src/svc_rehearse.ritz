@@ -14,6 +14,9 @@
 #     manifest = "/s1/etc/services/netd.toml"   # swap: the new build's manifest
 #     now = false                 # enable: start it too; disable: stop it too
 #     until_reboot = false        # enable, disable: for this boot alone
+#     lines = 100                 # logs: the last this many
+#     follow = false              # logs: then each new one, until the client leaves
+#     boot = false                # logs: none from before this boot
 #     user = false                # the caller's own service, not the system's
 #     rights = "view control"     # mint: what the capability is to allow
 #
@@ -55,13 +58,14 @@ import ritzlib.span { Span }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
+import svc_logs { LINES_DEFAULT, LINES_LIMIT, LOGS_DEFAULT, LogsAsk }
 import svc_admin {
     ADMIN_CONTROL, ADMIN_ENABLE, ADMIN_MINT, ADMIN_SWAP, ADMIN_USER, ADMIN_VIEW, is_manifest_name,
     rights_named, rights_text,
 }
 
 # The actions `svc` has, for a refusal.
-const ACTIONS: StrView = "rehearse, swap, restart, start, stop, status, list, enable, disable, handover or rollback"
+const ACTIONS: StrView = "rehearse, swap, restart, start, stop, status, logs, list, enable, disable, handover or rollback"
 
 # The loosest freeze limit a swap may ask for, in ms.
 pub const FREEZE_MS_MAX: i64 = 60000
@@ -79,6 +83,7 @@ pub enum Action
     Start                       # with what it requires and wants
     Stop                        # with every running service that requires it
     Status                      # what it runs, what its job holds, how it last ended
+    Logs(LogsAsk)               # what it wrote
     List                        # every service, a line each
     Enable(EnableAsk)           # started at boot from now on
     Disable(EnableAsk)          # not started at boot from now on
@@ -97,6 +102,7 @@ impl Action
             Start => "start"
             Stop => "stop"
             Status => "status"
+            Logs(_) => "logs"
             List => "list"
             Enable(_) => "enable"
             Disable(_) => "disable"
@@ -114,6 +120,7 @@ impl Action
             Disable(_) => true
             Restart | Start | Stop | Rollback => true
             Rehearse(_) => false
+            Logs(_) => false
             Status | List | Handover | Describe => false
             Mint(_) => false
 
@@ -122,6 +129,7 @@ impl Action
     fn rights(self: Action) -> u32
         match self
             Status | List => ADMIN_VIEW
+            Logs(_) => ADMIN_VIEW
             Start | Stop => ADMIN_CONTROL
             Restart => ADMIN_CONTROL | ADMIN_SWAP
             Enable(_) => ADMIN_ENABLE
@@ -161,7 +169,7 @@ pub enum RequestError
     BadName(String)                     # empty, or holds a '/'
     BadPath(StrView, String)            # not absolute, or holds "..": the key, the path
     NotFor(StrView, StrView)            # a key the action has no use for: key, action
-    OutOfRange(StrView)                 # a number outside its key's range
+    OutOfRange(StrView, i64)            # a number not from 0 to this: the key
     BadRights(String)                   # `rights` with a word that is no right
 
 impl RequestError
@@ -179,7 +187,7 @@ impl RequestError
             BadPath(k, p) =>
                 format_into(@&out, "{k} `{p.as_view()}` is not an absolute path without ..")
             NotFor(k, a) => format_into(@&out, "`{k}` is not a key of a {a} request")
-            OutOfRange(k) => format_into(@&out, "`{k}` must be 0 to {FREEZE_MS_MAX}")
+            OutOfRange(k, most) => format_into(@&out, "`{k}` must be 0 to {most}")
             BadRights(r) => format_into(@&out, "`{r.as_view()}` is not a list of rights")
         out
 
@@ -228,6 +236,7 @@ fn flags_of(doc: @TomlDocument, action: Action) -> Result<Action, RequestError>
         Swap(_) => Ok(Action.Swap(flag(doc, "skip_rehearsal")?))
         Enable(_) => Ok(Action.Enable(enable_ask(doc)?))
         Disable(_) => Ok(Action.Disable(enable_ask(doc)?))
+        Logs(_) => Ok(Action.Logs(logs_ask(doc)?))
         Mint(_) => Ok(Action.Mint(rights_in(doc)?))
         Restart | Start | Stop | Status | List | Handover | Rollback | Describe => Ok(action)
 
@@ -240,17 +249,27 @@ fn rights_in(doc: @TomlDocument) -> Result<u32, RequestError>
 fn enable_ask(doc: @TomlDocument) -> Result<EnableAsk, RequestError>
     Ok(EnableAsk { now: flag(doc, "now")?, until_reboot: flag(doc, "until_reboot")? })
 
+fn logs_ask(doc: @TomlDocument) -> Result<LogsAsk, RequestError>
+    Ok(LogsAsk {
+        lines: number_to(doc, "lines", LINES_LIMIT)?.unwrap_or(LINES_DEFAULT),
+        follow: flag(doc, "follow")?, boot: flag(doc, "boot")?,
+    })
+
 # A swap's `freeze_ms`, when it names one. 0 is a drill: no Freeze can meet
 # it, so the live service must refuse and serve on.
 fn freeze_limit(doc: @TomlDocument) -> Result<Option<i64>, RequestError>
-    match doc.get("freeze_ms")
+    number_to(doc, "freeze_ms", FREEZE_MS_MAX)
+
+# The number at `key`, 0 to `most`; None when the request has none.
+fn number_to(doc: @TomlDocument, key: StrView, most: i64) -> Result<Option<i64>, RequestError>
+    match doc.get(key)
         Some(v) =>
             match v.get_integer()
-                Some(ms) =>
-                    if ms < 0 or ms > FREEZE_MS_MAX
-                        return Err(RequestError.OutOfRange("freeze_ms"))
-                    Ok(Some(ms))
-                None => Err(RequestError.WrongType("freeze_ms"))
+                Some(n) =>
+                    if n < 0 or n > most
+                        return Err(RequestError.OutOfRange(key, most))
+                    Ok(Some(n))
+                None => Err(RequestError.WrongType(key))
         None => Ok(None)
 
 # The absolute path `text`, at `key`, names; refused with "..".
@@ -266,9 +285,9 @@ fn optional_path(doc: @TomlDocument, key: StrView) -> Result<Option<String>, Req
         None => Ok(None)
 
 # The keys of a request beside its action.
-const REQUEST_KEYS: [11]StrView = [
+const REQUEST_KEYS: [14]StrView = [
     "service", "binary", "state", "skip_rehearsal", "stop_start", "freeze_ms", "manifest",
-    "now", "until_reboot", "user", "rights",
+    "now", "until_reboot", "user", "lines", "follow", "boot", "rights",
 ]
 
 fn is_request_key(key: StrView) -> bool
@@ -292,6 +311,9 @@ fn takes_key(word: StrView, key: StrView) -> bool
         "manifest" => word.eq("swap")
         "now" => word.eq("enable") or word.eq("disable")
         "until_reboot" => word.eq("enable") or word.eq("disable")
+        "lines" => word.eq("logs")
+        "follow" => word.eq("logs")
+        "boot" => word.eq("logs")
         "user" =>
             not word.eq("rehearse") and not word.eq("swap") and not word.eq("handover") and
                 not word.eq("rollback") and not is_for_services(word)
@@ -311,6 +333,9 @@ impl Request
                 format_into(@&out, "skip_rehearsal = {skip}\nstop_start = {self.stop_start}\n")
             Enable(ask) => ask.lines_into(@&out)
             Disable(ask) => ask.lines_into(@&out)
+            Logs(ask) =>
+                format_into(@&out, "lines = {ask.lines}\nfollow = {ask.follow}\n")
+                format_into(@&out, "boot = {ask.boot}\n")
             Mint(rights) =>
                 let words: String = rights_text(rights)
                 format_into(@&out, "rights = \"{words.as_view()}\"\n")
@@ -494,7 +519,7 @@ pub enum UsageError
     NoService
     NoBinary
     NoValue(StrView)            # a flag that takes a value, given none
-    NotANumber(StrView)         # a flag that takes a number of ms, given other text
+    NotANumber(StrView)         # a flag that takes a number, given other text
     NotFor(StrView, StrView)    # a flag the action has no use for: flag, action
     Unknown(StrView)
 
@@ -508,7 +533,7 @@ impl UsageError
             NoService => format_into(@&out, "no service named")
             NoBinary => format_into(@&out, "no --binary")
             NoValue(f) => format_into(@&out, "{f} takes a value")
-            NotANumber(f) => format_into(@&out, "{f} takes a number of ms")
+            NotANumber(f) => format_into(@&out, "{f} takes a number")
             NotFor(f, a) => format_into(@&out, "{f} is not a flag of {a}")
             Unknown(a) => format_into(@&out, "unknown argument `{a}`")
         out
@@ -517,6 +542,7 @@ pub const USAGE_REHEARSE: StrView = "usage: svc rehearse SERVICE --binary PATH [
 pub const USAGE_SWAP: StrView = "       svc swap SERVICE --binary PATH [--manifest PATH] [--skip-rehearsal] [--stop-start] [--freeze-ms MS] [--dir DIR]"
 pub const USAGE_RESTART: StrView = "       svc [--user] restart SERVICE [--binary PATH] [--dir DIR]"
 pub const USAGE_START: StrView = "       svc [--user] start|stop|status SERVICE [--dir DIR]"
+pub const USAGE_LOGS: StrView = "       svc [--user] logs [-n LINES] [-f] [--boot] SERVICE [--dir DIR]"
 pub const USAGE_LIST: StrView = "       svc [--user] list [--dir DIR]"
 pub const USAGE_ENABLE: StrView = "       svc [--user] enable|disable [--now] [--until-reboot] SERVICE [--dir DIR]"
 pub const USAGE_HANDOVER: StrView = "       svc handover NAME [--dir DIR]"
@@ -531,6 +557,7 @@ fn action_named(word: StrView) -> Option<Action>
         "start" => Some(Action.Start)
         "stop" => Some(Action.Stop)
         "status" => Some(Action.Status)
+        "logs" => Some(Action.Logs(LOGS_DEFAULT))
         "list" => Some(Action.List)
         "enable" => Some(Action.Enable(EnableAsk { now: false, until_reboot: false }))
         "disable" => Some(Action.Disable(EnableAsk { now: false, until_reboot: false }))
@@ -549,7 +576,7 @@ struct FlagKey
     flag: StrView
     key: StrView
 
-const FLAG_KEYS: [9]FlagKey = [
+const FLAG_KEYS: [12]FlagKey = [
     FlagKey { flag: "--binary", key: "binary" },
     FlagKey { flag: "--manifest", key: "manifest" },
     FlagKey { flag: "--state", key: "state" },
@@ -559,6 +586,9 @@ const FLAG_KEYS: [9]FlagKey = [
     FlagKey { flag: "--now", key: "now" },
     FlagKey { flag: "--until-reboot", key: "until_reboot" },
     FlagKey { flag: "--user", key: "user" },
+    FlagKey { flag: "-n", key: "lines" },
+    FlagKey { flag: "-f", key: "follow" },
+    FlagKey { flag: "--boot", key: "boot" },
 ]
 
 # False for a flag of `svc` that the action `word` has no use for.
@@ -596,6 +626,7 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
     var state: bool = false
     var skip: bool = false
     var ask = EnableAsk { now: false, until_reboot: false }
+    var logs: LogsAsk = LOGS_DEFAULT
     var i: i64 = at + 1
     while i < args.len
         let arg: StrView = args[i]
@@ -606,6 +637,11 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
             "--freeze-ms" =>
                 match value_after(args, i - 1)?.parse_i64()
                     Some(ms) => request.freeze_ms = Some(ms)
+                    None => return Err(UsageError.NotANumber(arg))
+                i += 1
+            "-n" =>
+                match value_after(args, i - 1)?.parse_i64()
+                    Some(n) => logs.lines = n
                     None => return Err(UsageError.NotANumber(arg))
                 i += 1
             "--manifest" =>
@@ -623,6 +659,8 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
             "--now" => ask.now = true
             "--until-reboot" => ask.until_reboot = true
             "--user" => request.user = true
+            "-f" => logs.follow = true
+            "--boot" => logs.boot = true
             _ =>
                 let is_service: bool = takes_key(word, "service") and request.service.is_none()
                 if arg.starts_with("-") or not is_service
@@ -641,6 +679,7 @@ pub fn parse_invocation(args: Span<StrView>, default_dir: StrView) -> Result<Inv
             request.action = Action.Swap(skip)
         Enable(_) => request.action = Action.Enable(ask)
         Disable(_) => request.action = Action.Disable(ask)
+        Logs(_) => request.action = Action.Logs(logs)
         Restart | Start | Stop | Status | List | Handover | Rollback | Describe => pass
         Mint(_) => pass
     Ok(Invocation { request: request, dir: dir })

@@ -113,7 +113,7 @@ boot() {
     cp "$LOADER_EFI" "$dir/esp/EFI/BOOT/BOOTX64.EFI"
     cp "$KERNEL_ELF" "$dir/esp/harland/kernel.elf"
     # services-log=console: svcd's and netd_check's lines on the serial log
-    # these checks read, not in /run/svcd.log.
+    # these checks read, not in their logs alone.
     printf '%s\n' "-- mode=$mode services-log=console" > "$dir/esp/harland/cmdline"
     local vars=()
     for p in "${OVMF_CODE/CODE/VARS}" /usr/share/OVMF/OVMF_VARS_4M.fd /usr/share/OVMF/OVMF_VARS.fd; do

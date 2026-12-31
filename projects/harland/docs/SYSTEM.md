@@ -577,7 +577,7 @@ image, `/bin/init`, `/etc` and the layout. Other projects own the programs.
 | `/bin` | every shipped program, all static PIE: `init`, `rzsh`, coreutils, `netd`, `resolvd`, `wifid`, `prismd`, `ritz1`, `rz`, `lx`, ... |
 | `/test` | Tier-1 fixtures and boot checks (test image only) |
 | `/etc` | the image's defaults, read-only: `hostname`, `motd`, the CA bundle, `localtime`, and the starter files of `/etc/skel`, which no session sees. A file in `/var/etc` (kept) or `/run/etc` (until reboot) overrides the one at the same path ([`PERSISTENT_TREE.md` §9](PERSISTENT_TREE.md#9-etc-read-only-defaults-layered-overrides)) |
-| `/run` | RAM: svcd's log, binary copies and requests, and `/run/etc` |
+| `/run` | RAM: the services' newest log lines, svcd's binary copies and requests, and `/run/etc` |
 | `/share` | `zoneinfo`, fonts, `indium` art, the Alpine minirootfs `linux` unpacks (`linux/`; the release and its sha256 are pinned in `tools/alpine_tree.py`) |
 | `/lib`, `/share/ritzlib`, `/src/rz` | the dev-box layer: runtime objects and linker scripts, ritzlib, and the monorepo, so the system can rebuild itself. Read-only: build in a copy under `/home`, as the boot tests do in `/home/harland/rz` ([`tools/work_tree.sh`](../tools/work_tree.sh)) |
 | `/tmp` | RAM scratch |

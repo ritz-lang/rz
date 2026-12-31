@@ -1,0 +1,221 @@
+# svc_mover: what svcstore does with the logs (docs/SUPERVISOR.md section
+# 20.3): move every service's closed segments and crash records from RAM to
+# disk, and let the RAM go once svcstore has synced. test/test_svc_mover.ritz
+# runs it on the host.
+
+import ritzlib.cmp { Ord, Ordering, cmp_i64 }
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    discard_file, list_dir, mkdir_all_mode, path_exists, path_join, read_file, unlink,
+    write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { String, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+import svc_disk { DiskLog, boot_mark }
+import svc_segment { LOG_DIR_MODE, Segment, mark_stored, segments }
+import svc_store { replace_file }
+
+# The most a service's log takes on disk unless its manifest says.
+pub const LOG_KIB_DEFAULT: i64 = 4096
+# How many crash records a service keeps, on disk and in RAM.
+pub const CRASHES_KEPT: i64 = 5
+
+const BYTES_PER_KIB: i64 = 1024
+# Files in a service's RAM directory, beside its segments.
+const LIMIT_FILE: StrView = "log_kib"
+const MARKED_FILE: StrView = "marked"
+const CRASH_SUFFIX: StrView = ".crash"
+# Files in its disk directory, beside the log.
+const CRASH_PREFIX: StrView = "crash-"
+
+# Note in `dir`, a service's RAM directory, that its log may take `kib` KiB
+# of the disk.
+pub fn set_log_limit(dir: StrView, kib: i64) -> Result<(), Errno>
+    var text: String = string_new()
+    format_into(@&text, "{kib}\n")
+    mkdir_all_mode(dir, LOG_DIR_MODE)?
+    write_file(path_join(dir, LIMIT_FILE).as_view(), text.as_view())?
+    Ok(())
+
+# The bytes the log of the service with RAM directory `dir` may take.
+pub fn log_limit(dir: StrView) -> i64
+    let kib: i64 = match read_file(path_join(dir, LIMIT_FILE).as_view())
+        Ok(text) => text.as_view().trim().parse_i64().unwrap_or(LOG_KIB_DEFAULT)
+        Err(_) => LOG_KIB_DEFAULT
+    kib * BYTES_PER_KIB
+
+# Leave crash record `text` of run `run` in `dir`, a service's RAM directory,
+# for svcstore to take, with the newest CRASHES_KEPT when it takes none.
+pub fn save_crash(dir: StrView, run: i64, text: StrView) -> Result<(), Errno>
+    # Whole at once: svcstore may look at any moment.
+    replace_file(crash_path(dir, run).as_view(), text, LOG_DIR_MODE)?
+    let names: Vec<String> = list_dir(dir)?
+    var runs: Vec<i64> = vec_new<i64>()
+    for i in 0..names.len()
+        let name: StrView = names[i].as_view()
+        if name.ends_with(CRASH_SUFFIX)
+            match name.take(name.len - CRASH_SUFFIX.len).parse_i64()
+                Some(n) => runs.push(n)
+                None => pass
+    sort<i64>(@&runs)
+    for i in 0..runs.len() - CRASHES_KEPT
+        discard_file(crash_path(dir, runs.get(i)).as_view())    # svcstore may have taken it
+    Ok(())
+
+fn crash_path(dir: StrView, run: i64) -> String
+    var path: String = path_join(dir, "")
+    format_into(@&path, "{run}{CRASH_SUFFIX}")
+    path
+
+# This boot's number, one more than the last boot's. The count is kept at
+# `count_path`, on the disk, and what it came to in this boot at `mine_path`,
+# in RAM, so svcstore started again in the same boot has the same number.
+pub fn boot_number(count_path: StrView, mine_path: StrView) -> Result<String, Errno>
+    match read_file(mine_path)
+        Ok(mine) => return Ok(mine)
+        Err(_) => pass
+    let last: i64 = match read_file(count_path)
+        Ok(text) => text.as_view().parse_i64().unwrap_or(0)
+        Err(e) =>
+            match e
+                NoEnt => 0
+                _ => return Err(e)
+    let mine: String = string_from_i64(last + 1)
+    replace_file(count_path, mine.as_view(), LOG_DIR_MODE)?
+    replace_file(mine_path, mine.as_view(), LOG_DIR_MODE)?
+    Ok(mine)
+
+# The logs under `ram_root` on their way to `disk_root`, in boot `boot`.
+pub struct Mover
+    ram_root: String
+    disk_root: String
+    boot: String
+
+# A file in RAM whose bytes are on the disk.
+pub struct Held
+    path: String
+
+impl Mover
+    # Add every segment and crash record that is only in RAM to the disk, a
+    # service at a time: whether a crash record was among them. Err of the
+    # first the disk refused: it and the rest stay in RAM, under their own
+    # bound, for the next call.
+    pub fn move_new(self: @Mover) -> Result<bool, Errno>
+        var crashed: bool = false
+        let services: Vec<String> = list_dir(self.ram_root.as_view())?
+        for i in 0..services.len()
+            if self.move_service(services[i].as_view())?
+                crashed = true
+        Ok(crashed)
+
+    # What the disk has and RAM still holds. Once the disk is synced after
+    # this call, release may let it go.
+    pub fn held(self: @Mover) -> Result<Vec<Held>, Errno>
+        var found: Vec<Held> = vec_new<Held>()
+        let services: Vec<String> = list_dir(self.ram_root.as_view())?
+        for i in 0..services.len()
+            let dir: String = self.ram_dir(services[i].as_view())
+            let list: Vec<Segment> = segments(dir.as_view())?
+            for s in 0..list.len()
+                if list.get(s).is_stored()
+                    found.push(Held { path: list.get(s).path(dir.as_view()) })
+        Ok(found)
+
+    fn ram_dir(self: @Mover, service: StrView) -> String
+        path_join(self.ram_root.as_view(), service)
+
+    # Whether a crash record was among what was moved.
+    fn move_service(self: @Mover, service: StrView) -> Result<bool, Errno>
+        let ram: String = self.ram_dir(service)
+        let dir: StrView = ram.as_view()
+        let log = DiskLog {
+            dir: path_join(self.disk_root.as_view(), service), bytes: log_limit(dir),
+        }
+        let list: Vec<Segment> = segments(dir)?
+        for i in 0..list.len()
+            let segment: Segment = list.get(i)
+            if segment.is_stored()
+                continue
+            match read_file(segment.path(dir).as_view())
+                Ok(text) =>
+                    self.mark_boot(dir, @log)?
+                    log.append(text.as_view())?
+                    # Its collector may have dropped it meanwhile: no harm.
+                    let _ = mark_stored(dir, segment)
+                Err(_) => pass          # dropped since the listing
+        self.move_crashes(dir, log.dir.as_view())
+
+    # Start this boot in the log, once.
+    fn mark_boot(self: @Mover, dir: StrView, log: @DiskLog) -> Result<(), Errno>
+        let marked: String = path_join(dir, MARKED_FILE)
+        if path_exists(marked.as_view())
+            return Ok(())
+        log.append(boot_mark(self.boot.as_view()).as_view())?
+        write_file(marked.as_view(), self.boot.as_view())?
+        Ok(())
+
+    # Move each `RUN.crash` of `dir` to `disk`/crash-BOOT-RUN, and keep the
+    # newest CRASHES_KEPT there: whether there was one.
+    fn move_crashes(self: @Mover, dir: StrView, disk: StrView) -> Result<bool, Errno>
+        var moved: bool = false
+        let names: Vec<String> = list_dir(dir)?
+        for i in 0..names.len()
+            let name: StrView = names[i].as_view()
+            if not name.ends_with(CRASH_SUFFIX)
+                continue
+            let from: String = path_join(dir, name)
+            let text: String = match read_file(from.as_view())
+                Ok(t) => t
+                Err(_) => continue      # svcd dropped it since the listing
+            let run: StrView = name.take(name.len - CRASH_SUFFIX.len)
+            var to: String = path_join(disk, CRASH_PREFIX)
+            format_into(@&to, "{self.boot.as_view()}-{run}")
+            mkdir_all_mode(disk, LOG_DIR_MODE)?
+            write_file(to.as_view(), text.as_view())?
+            discard_file(from.as_view())    # svcd may have dropped it
+            keep_newest(disk)?
+            moved = true
+        Ok(moved)
+
+# Let go of what `held` gave, now that a sync has made it durable.
+pub fn release(held: Vec<Held>)
+    for i in 0..held.len()
+        discard_file(held[i].path.as_view())    # its collector may have dropped it
+
+# A crash record on disk: which boot's, and which run's.
+struct CrashFile
+    boot: i64
+    run: i64
+
+impl Ord for CrashFile
+    fn compare(self: @CrashFile, other: @CrashFile) -> Ordering
+        match cmp_i64(self.boot, other.boot)
+            Equal => cmp_i64(self.run, other.run)
+            Less => Ordering.Less
+            Greater => Ordering.Greater
+
+fn crash_file(name: StrView) -> Option<CrashFile>
+    if not name.starts_with(CRASH_PREFIX)
+        return None
+    let numbers = name.skip(CRASH_PREFIX.len).split_once('-')?
+    Some(CrashFile { boot: numbers.before.parse_i64()?, run: numbers.after.parse_i64()? })
+
+# Remove all but the newest CRASHES_KEPT crash records in `disk`.
+fn keep_newest(disk: StrView) -> Result<(), Errno>
+    let names: Vec<String> = list_dir(disk)?
+    var crashes: Vec<CrashFile> = vec_new<CrashFile>()
+    for i in 0..names.len()
+        match crash_file(names[i].as_view())
+            Some(c) => crashes.push(c)
+            None => pass
+    sort<CrashFile>(@&crashes)
+    for i in 0..crashes.len() - CRASHES_KEPT
+        let old: CrashFile = crashes.get(i)
+        var path: String = path_join(disk, CRASH_PREFIX)
+        format_into(@&path, "{old.boot}-{old.run}")
+        unlink(path.as_view())?
+    Ok(())
