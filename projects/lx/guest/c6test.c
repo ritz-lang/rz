@@ -7107,6 +7107,265 @@ static void test_clone_vm_lifetimes(void) {
     sys2(SYS_munmap, (void *)vm_report, 4096);
 }
 
+/* execve in a process of several threads (de_thread): the other threads
+   end, and the caller goes on as the process, with its leader's pid. The
+   exec'd image, `c6test alone [PID]`, exits with 0 when it is its process's
+   one thread and its tid is its pid, and with PID, a CLONE_VM process
+   sharing the old memory, still alive (it kills it); else 1, 2 or 3. It
+   ends with exit_group, so a sibling that outlived the exec ends too. */
+static int exec_alone(u64 *sp) {
+    char **argv = (char **)(sp + 1);
+    i64 n = slurp("/proc/self/status");
+    if (n <= 0 || !has(buf, n, "Threads:\t1\n")) {
+        return 1;
+    }
+    if (sys0(SYS_getpid) != sys0(SYS_gettid)) {
+        return 2;
+    }
+    if (sp[0] > 2) {
+        i64 sharer = 0;
+        for (const char *d = argv[2]; *d != 0; d++) {
+            sharer = sharer * 10 + (*d - '0');
+        }
+        if (sys2(SYS_kill, sharer, 0) != 0) {
+            return 3;
+        }
+        sys2(SYS_kill, sharer, SIGKILL);
+        status_of(sharer);
+    }
+    return 0;
+}
+
+static u64 exec_stack[2048] __attribute__((aligned(16)));
+static volatile int exec_started;
+static char exec_sharer[24];
+
+static void exec_alone_now(void) {
+    char *argv[] = {"c6test", "alone", exec_sharer[0] != 0 ? exec_sharer : 0, 0};
+    char *envp[] = {0};
+    sys3(SYS_execve, "/proc/self/exe", argv, envp);
+    sys1(SYS_exit_group, 9);
+}
+
+static void exec_sibling_waits(void) {
+    exec_started = 1;
+    for (;;) {
+        sys0(SYS_pause);
+    }
+}
+
+static void exec_sibling_spins(void) {
+    exec_started = 1;
+    for (;;) {
+        __asm__ __volatile__("" ::: "memory");
+    }
+}
+
+static void exec_sibling_execs(void) {
+    exec_alone_now();
+}
+
+static void exec_sharer_waits(void) {
+    for (;;) {
+        sys0(SYS_pause);
+    }
+}
+
+/* A process that starts a thread running `sibling` and then: with
+   `leader_execs`, execs `c6test alone` once the thread runs; else waits
+   while the thread does, after starting a CLONE_VM process first when
+   `sharer`. Its exit status. */
+static int exec_in_threads(void (*sibling)(void), int leader_execs, int sharer) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        exec_started = 0;
+        exec_sharer[0] = 0;
+        if (sharer) {
+            i64 pid = clone_on_stack(CLONE_VM_K | SIGCHLD_EXIT, vm_stack + sizeof(vm_stack), 0,
+                                     exec_sharer_waits);
+            int at = 0;
+            char digits[24];
+            do {
+                digits[at++] = (char)('0' + pid % 10);
+                pid /= 10;
+            } while (pid > 0);
+            for (int i = 0; i < at; i++) {
+                exec_sharer[i] = digits[at - 1 - i];
+            }
+            exec_sharer[at] = 0;
+        }
+        start_thread(&exec_stack[2048], sibling);
+        if (leader_execs) {
+            while (exec_started == 0) {
+                sys0(SYS_sched_yield);
+            }
+            exec_alone_now();
+        }
+        for (;;) {
+            sys0(SYS_pause);
+        }
+    }
+    return status_of(child);
+}
+
+/* The same on four vCPUs (`c6test exec-smp`, run by c6init with --cpus 4),
+   where a sibling is in ring 3 on another vCPU or out in a host call when
+   the exec comes: the exec waits until no vCPU keeps the old tables. */
+#define EXEC_SIBLINGS 4
+static u64 exec_stacks[EXEC_SIBLINGS + 1][2048] __attribute__((aligned(16)));
+static volatile u64 exec_ticks[EXEC_SIBLINGS];
+static volatile int exec_ready;
+static volatile int exec_wanted;
+static const char *exec_path;
+static int exec_spins_left;
+
+static int exec_take_index(void) {
+    return __atomic_fetch_add(&exec_ready, 1, __ATOMIC_SEQ_CST);
+}
+
+static void exec_sibling_computes(void) {
+    int me = exec_take_index();
+    for (;;) {
+        exec_ticks[me]++;
+    }
+}
+
+static void exec_sibling_reads(void) {
+    static char chunk[65536];
+    int me = exec_take_index();
+    i64 exe = sys2(SYS_open, "/proc/self/exe", 0);
+    for (;;) {
+        sys4(SYS_pread64, exe, chunk, sizeof(chunk), 0);
+        exec_ticks[me]++;
+    }
+}
+
+static void exec_sharer_computes(void) {
+    for (;;) {
+        __asm__ __volatile__("" ::: "memory");
+    }
+}
+
+/* Every sibling that computes has moved on since `before`. */
+static int exec_all_ticking(u64 *before, int n) {
+    for (int i = 0; i < n; i++) {
+        if (exec_ticks[i] == before[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* Exec exec_path once every sibling runs. One that fails (it is meant to)
+   ends the process with 0 when the exec gave `exec_wanted` and every
+   sibling still runs, else 5 or 6. */
+static void exec_when_ready(int siblings) {
+    while (exec_ready < siblings) {
+        sys0(SYS_sched_yield);
+    }
+    char *argv[] = {"c6test", "alone", exec_sharer[0] != 0 ? exec_sharer : 0, 0};
+    char *envp[] = {0};
+    i64 r = sys3(SYS_execve, exec_path, argv, envp);
+    if (r != -exec_wanted) {
+        sys1(SYS_exit_group, 5);
+    }
+    u64 before[EXEC_SIBLINGS];
+    for (int i = 0; i < siblings; i++) {
+        before[i] = exec_ticks[i];
+    }
+    sleep_ms(50);
+    sys1(SYS_exit_group, exec_all_ticking(before, siblings) ? 0 : 6);
+}
+
+static void exec_thread_when_ready(void) {
+    exec_when_ready(exec_spins_left);
+}
+
+/* A process of `computing` threads that compute and `reading` ones that
+   read in a loop (host calls), and a CLONE_VM process that computes too
+   when `sharer`. Its leader execs `path` when `leader_execs`; else one more
+   thread does while the leader computes. Its exit status. */
+static int exec_case(int computing, int reading, int leader_execs, int sharer, const char *path,
+                     int wanted) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        exec_ready = 0;
+        exec_wanted = wanted;
+        exec_path = path;
+        exec_sharer[0] = 0;
+        for (int i = 0; i < EXEC_SIBLINGS; i++) {
+            exec_ticks[i] = 0;
+        }
+        if (sharer) {
+            i64 pid = clone_on_stack(CLONE_VM_K | SIGCHLD_EXIT, vm_stack + sizeof(vm_stack), 0,
+                                     exec_sharer_computes);
+            int at = 0;
+            char digits[24];
+            do {
+                digits[at++] = (char)('0' + pid % 10);
+                pid /= 10;
+            } while (pid > 0);
+            for (int i = 0; i < at; i++) {
+                exec_sharer[i] = digits[at - 1 - i];
+            }
+            exec_sharer[at] = 0;
+        }
+        int n = 0;
+        for (int i = 0; i < computing; i++, n++) {
+            start_thread(&exec_stacks[n][2048], exec_sibling_computes);
+        }
+        for (int i = 0; i < reading; i++, n++) {
+            start_thread(&exec_stacks[n][2048], exec_sibling_reads);
+        }
+        exec_spins_left = n;
+        if (leader_execs) {
+            exec_when_ready(n);
+        }
+        start_thread(&exec_stacks[n][2048], exec_thread_when_ready);
+        for (;;) {
+            __asm__ __volatile__("" ::: "memory");
+        }
+    }
+    return status_of(child);
+}
+
+static int exec_smp_checks(void) {
+    const char *self = "/proc/self/exe";
+    int status = exec_case(3, 0, 1, 0, self, 0);
+    check("exec by the leader ends three threads computing on other vCPUs", status == 0, status);
+    status = exec_case(2, 0, 0, 0, self, 0);
+    check("exec by a thread ends its siblings and its leader computing elsewhere",
+          status == 0, status);
+    status = exec_case(1, 1, 1, 0, self, 0);
+    check("exec by the leader ends a thread out in a host call", status == 0, status);
+    status = exec_case(1, 1, 0, 0, self, 0);
+    check("exec by a thread ends a sibling out in a host call", status == 0, status);
+    status = exec_case(1, 0, 0, 1, self, 0);
+    check("exec by a thread leaves a CLONE_VM process computing elsewhere its memory",
+          status == 0, status);
+    status = exec_case(2, 1, 0, 0, "/c6-no-such-program", ENOENT);
+    check("a failed execve (ENOENT) leaves every thread running", status == 0, status);
+    const char *empty = "/tmp/c6-not-a-program";
+    i64 fd = sys3(SYS_open, empty, O_RDWR_CREAT_TRUNC, 0755);
+    sys1(SYS_close, fd);
+    status = exec_case(2, 1, 1, 0, empty, ENOEXEC);
+    check("a failed execve (ENOEXEC) by the leader leaves every thread running", status == 0,
+          status);
+    sys1(SYS_unlink, empty);
+    return tally("exec-smp ");
+}
+
+static void test_exec_ends_the_other_threads(void) {
+    int status = exec_in_threads(exec_sibling_waits, 1, 0);
+    check("exec by the leader ends a waiting thread", status == 0, status);
+    status = exec_in_threads(exec_sibling_spins, 1, 0);
+    check("exec by the leader ends a running thread", status == 0, status);
+    status = exec_in_threads(exec_sibling_execs, 0, 0);
+    check("exec by a thread: it goes on with the leader's pid, alone", status == 0, status);
+    status = exec_in_threads(exec_sibling_execs, 0, 1);
+    check("exec by a thread leaves a CLONE_VM process its memory", status == 0, status);
+}
+
 #define SYS_fallocate_K 285
 #define SYS_pwrite64_K 18
 
@@ -7226,6 +7485,7 @@ int main(void) {
     test_futex_waitv();
     test_clone_vm();
     test_clone_vm_lifetimes();
+    test_exec_ends_the_other_threads();
     test_truncated_mapping();
     test_regrown_mapping();
     test_futex();
@@ -7366,6 +7626,12 @@ void start_c(u64 *sp) {
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "bound")) {
         sys1(SYS_exit, bound_checks());
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "exec-smp")) {
+        sys1(SYS_exit, exec_smp_checks());
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "alone")) {
+        sys1(SYS_exit_group, exec_alone(sp));
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "root")) {
         sys1(SYS_exit, root_checks());

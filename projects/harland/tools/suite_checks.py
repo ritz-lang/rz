@@ -144,6 +144,8 @@ ROOT_CALLS_MIN = 10
 # The same for c6test's bound pass (`c6test bound`, run in a root with /tmp
 # bound at /bound).
 BOUND_CALLS_MIN = 2
+# The same for its exec pass on four vCPUs (`c6test exec-smp`).
+SMP_CALLS_MIN = 7
 # c6test's root pass times the slowest short and long path walks, each a
 # stall of every vCPU as a walk holds the kernel lock. A run without them
 # skipped the long paths.
@@ -206,6 +208,11 @@ def _lx_calls(log: list[str]) -> list[str]:
         return [*problems, "c6test's bound pass did not finish"]
     if bound[1] != bound[2] or int(bound[2]) < BOUND_CALLS_MIN:
         problems.append(f"c6test's bound pass passed {bound[1]} of {bound[2]}, of at least {BOUND_CALLS_MIN}")
+    smp = next((m for line in log if (m := re.fullmatch(r"c6: exec-smp done (\d+)/(\d+)", line))), None)
+    if smp is None:
+        return [*problems, "c6test's exec-smp pass did not finish"]
+    if smp[1] != smp[2] or int(smp[2]) < SMP_CALLS_MIN:
+        problems.append(f"c6test's exec-smp pass passed {smp[1]} of {smp[2]}, of at least {SMP_CALLS_MIN}")
     return problems + _skips_never_run(log)
 
 

@@ -258,9 +258,11 @@ ROOT = ["c6: ran search as root", "c6: root done 12/12"]
 # Its bound pass, in a root with /tmp bound at /bound, which lx/calls
 # requires after root's.
 BOUND = ["c6: bound done 2/2"]
-# The user's pass, then root's, then the bound one.
+# Its exec pass on four vCPUs, which lx/calls requires last.
+SMP = ["c6: exec-smp done 7/7"]
+# The user's pass, then root's, the bound one and the exec one.
 USER = [*WALKS, "c6: skipped search: needs root", "c6: done 60/60"]
-CALLS = [*USER, *ROOT, *BOUND]
+CALLS = [*USER, *ROOT, *BOUND, *SMP]
 # What suite lx-alpine's strace prints on Linux (lx_fixtures.py STRACE_RUN).
 DOCKER = "Docker version 29.10.2, build 57d3ebd"
 TERRAFORM_SUM = "1adb12a74e822f9e41db5716c1b07e361bd488aaf984d5bb6b315ec07b2b7525  /usr/bin/terraform"
@@ -379,22 +381,25 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
                                           [*hello, "[vm] vmx program failed: vcpu 1, VMPTRLD of its VMCS"],
                                           "vmx program failed")),
         ("all calls", (checks["lx/calls"], CALLS, "")),
-        ("a failed call", (checks["lx/calls"], [*WALKS, "c6: done 59/60", *ROOT, *BOUND], "59 of 60")),
-        ("a short list", (checks["lx/calls"], [*WALKS, "c6: done 9/9", *ROOT, *BOUND], "at least 50")),
+        ("a failed call", (checks["lx/calls"], [*WALKS, "c6: done 59/60", *ROOT, *BOUND, *SMP], "59 of 60")),
+        ("a short list", (checks["lx/calls"], [*WALKS, "c6: done 9/9", *ROOT, *BOUND, *SMP], "at least 50")),
         ("no such call", (checks["lx/calls"], ["enosys 41", *CALLS], "enosys 41")),
         ("no walk times", (checks["lx/calls"], CALLS[2:], "short paths")),
         ("no long walk time", (checks["lx/calls"], CALLS[:1] + CALLS[2:], "long paths")),
         ("no short walk time", (checks["lx/calls"], CALLS[1:], "short paths")),
         ("calls cut off", (checks["lx/calls"], [], "did not finish")),
-        ("no root pass", (checks["lx/calls"], [*USER, *BOUND], "root pass did not finish")),
-        ("a failed root call", (checks["lx/calls"], [*USER, ROOT[0], "c6: root done 11/12", *BOUND], "11 of 12")),
-        ("a short root list", (checks["lx/calls"], [*USER, ROOT[0], "c6: root done 3/3", *BOUND], "at least 10")),
+        ("no root pass", (checks["lx/calls"], [*USER, *BOUND, *SMP], "root pass did not finish")),
+        ("a failed root call", (checks["lx/calls"], [*USER, ROOT[0], "c6: root done 11/12", *BOUND, *SMP], "11 of 12")),
+        ("a short root list", (checks["lx/calls"], [*USER, ROOT[0], "c6: root done 3/3", *BOUND, *SMP], "at least 10")),
         ("a skip root never ran", (checks["lx/calls"],
-                                   [*USER, "c6: ran creation as root", ROOT[-1], *BOUND],
+                                   [*USER, "c6: ran creation as root", ROOT[-1], *BOUND, *SMP],
                                    "'search' skipped for its uid and never run as root")),
-        ("no bound pass", (checks["lx/calls"], [*USER, *ROOT], "bound pass did not finish")),
-        ("a failed bound call", (checks["lx/calls"], [*USER, *ROOT, "c6: bound done 1/2"], "1 of 2")),
-        ("a short bound list", (checks["lx/calls"], [*USER, *ROOT, "c6: bound done 1/1"], "at least 2")),
+        ("no bound pass", (checks["lx/calls"], [*USER, *ROOT, *SMP], "bound pass did not finish")),
+        ("a failed bound call", (checks["lx/calls"], [*USER, *ROOT, "c6: bound done 1/2", *SMP], "1 of 2")),
+        ("a short bound list", (checks["lx/calls"], [*USER, *ROOT, "c6: bound done 1/1", *SMP], "at least 2")),
+        ("no exec pass", (checks["lx/calls"], [*USER, *ROOT, *BOUND], "exec-smp pass did not finish")),
+        ("a failed exec call", (checks["lx/calls"], [*USER, *ROOT, *BOUND, "c6: exec-smp done 6/7"], "6 of 7")),
+        ("a short exec list", (checks["lx/calls"], [*USER, *ROOT, *BOUND, "c6: exec-smp done 2/2"], "at least 7")),
         ("ptrace", (checks["lx/ptrace"], ["pt: untraced getppid 160 ns", "pt: seize ok", "pt: done 53/53"], "")),
         ("a failed ptrace check", (checks["lx/ptrace"], ["pt: seize FAIL rc 0x1", "pt: done 52/53"], "52 of 53")),
         ("ptrace cut off", (checks["lx/ptrace"], ["pt: seize ok"], "did not finish")),

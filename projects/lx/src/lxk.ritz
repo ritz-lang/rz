@@ -401,7 +401,8 @@ struct Task
     persona: Persona
     vfork_parent: Option<i64>
     execed: bool            # it has called execve since its fork: setpgid may not move it
-    doom: i64               # its end, sent from another vCPU while it ran (doom_task), else 0
+    doom: i64               # from another vCPU (doom_task): its end, DOOM_PARK, else 0
+    de_threading: bool      # its execve ended its other threads: a failure now ends the process
     real_timer: TimerFd
     cpu_timers: [CPU_TIMERS]TimerFd   # ITIMER_VIRTUAL, ITIMER_PROF: on process_ns
     cpu_warned: Option<u64>       # the CPU second RLIMIT_CPU last sent SIGXCPU for
@@ -8995,12 +8996,20 @@ fn kick_vcpu(cpu: i64)
 fn flush_vcpu_tlb(cpu: i64)
     let _sent: i64 = hypercall(Syscall.VmIpi as i64, cpu, TLB_VECTOR, 0, 0)
 
+# Task.doom's word for a leader that must leave its vCPU because a thread
+# of its process execs and takes its place (take_leader_place).
+const DOOM_PARK: i64 = -1
+
 # End this vCPU's task, killed from another vCPU (Task.doom), and plant the
-# next one.
+# next one. A leader told to park waits, to be taken over, instead.
 fn end_doomed()
     let doom: i64 = g_tasks[g_cur].doom
     g_tasks[g_cur].doom = 0
-    if doom >= EXIT_DOOM
+    if doom == DOOM_PARK
+        set_kind(g_cur, RunKind.Waiting)
+        g_tasks[g_cur].retry = false
+        wake_retry()
+    else if doom >= EXIT_DOOM
         let _ended: i64 = exit_process(g_cur, (doom - EXIT_DOOM) as u64)
     else
         kill_task(g_cur, doom)
@@ -10822,13 +10831,14 @@ fn follow_fork(child: i64, event: TraceEvent, pid: i64)
         None => pass
 
 # A traced task's exec succeeded: its tracer hears of it at
-# PTRACE_EVENT_EXEC, or by SIGTRAP when it attached without asking.
-fn trace_exec()
+# PTRACE_EVENT_EXEC, with `former`, the tid that called execve, or by
+# SIGTRAP when it attached without asking.
+fn trace_exec(former: i64)
     if not task_ok(g_cur) or not g_tasks[g_cur].trace.traced()
         return
     if g_tasks[g_cur].trace.wants(TraceEvent.Exec)
         g_tasks[g_cur].trace.event = Some(TraceEvent.Exec)
-        g_tasks[g_cur].trace.message = self_pid() as u64
+        g_tasks[g_cur].trace.message = former as u64
     else if not g_tasks[g_cur].trace.seized()
         apply_sig(g_cur, SIGTRAP)
 
@@ -11515,7 +11525,7 @@ fn arm_exec(entry: u64, sp: u64)
 # return to, so the process dies, as on Linux.
 fn fail_exec() -> i64
     if task_ok(g_cur)
-        kill_task(g_cur, SIGKILL_NUM)
+        kill_process(g_tasks[g_cur].tgid, g_cur, SIGKILL_NUM)
     0
 
 # The new image's initial stack, g_words on it and `given`, the path execve
@@ -11768,6 +11778,77 @@ fn image_bytes(image: @Image) -> u64
         bytes += round_up_page(seg.vaddr + seg.memsz) - (seg.vaddr & PTE_ADDR)
     bytes
 
+# execve's de_thread: every other thread of the caller's process ends, and
+# a leader that runs on another vCPU while a thread execs leaves it to be
+# taken over. True once no other vCPU keeps the caller's tables loaded for
+# the process (tables_elsewhere: a live CLONE_VM sharer's use does not
+# count, as the memory stays with it), so the old memory may be dropped or
+# freed; else the exec waits and runs again. Once threads have ended, a
+# failed exec ends the process.
+fn leave_threads() -> bool
+    let group: i64 = self_tgid()
+    let leader: i64 = find_pid(group)
+    var others: bool = false
+    for i in 0..g_task_top
+        if i != g_cur and task_live(i) and g_tasks[i].tgid == group
+            others = true
+    if others
+        g_tasks[g_cur].de_threading = true
+        end_threads_of(group, g_cur)
+        let parks: bool = leader != g_cur and task_ok(leader) and running_elsewhere(leader)
+        if parks and g_tasks[leader].doom == 0
+            doom_task(leader, DOOM_PARK)
+    not tables_elsewhere(g_cur)
+
+# The calling thread, alone in its process, goes on in its leader's slot
+# `leader`, with the leader's pid, as Linux's de_thread swaps them: the
+# process keeps its pid, its parent, its children and what its leader's slot
+# holds for it (memory, handlers, files), and takes the caller's own state:
+# registers, signal mask and pending signals, credentials, tracer, tracees. The
+# caller's slot is freed, and this vCPU runs the leader's.
+fn take_leader_place(leader: i64)
+    let me: i64 = g_cur
+    drop_waiter(leader)
+    g_runq.hold(leader, false)
+    g_run[leader].sleep_until = 0
+    let from: @Task = @g_tasks[me]
+    let to: @&Task = @&g_tasks[leader]
+    to.regs = from.regs
+    to.fs_base = from.fs_base
+    to.mask = from.mask
+    to.pending = from.pending | from.caught
+    to.caught = 0
+    to.notices = from.notices
+    to.poll_mask = None
+    to.sig_wait = 0
+    to.wait_deadline = None
+    to.creds = from.creds
+    to.persona = from.persona
+    to.affinity = from.affinity
+    to.nice = from.nice
+    to.umask = from.umask
+    to.altstack = from.altstack
+    to.trace = from.trace
+    to.retry = false
+    to.stopped = false
+    to.status = 0
+    to.doom = 0
+    to.clear_tid = 0
+    to.de_threading = false
+    # What the caller forked, and what it traces, know it by its new pid.
+    let tid: i64 = from.pid
+    let heir: Tracer = Tracer { tid: to.pid, group: to.tgid }
+    for i in 0..g_task_top
+        if g_tasks[i].ppid == to.tgid and g_tasks[i].forker == tid
+            g_tasks[i].forker = to.pid
+        if g_tasks[i].trace.traced_by_thread(tid)
+            g_tasks[i].trace.tracer = Some(heir)
+    g_tasks[me].trace = Tracing.none()
+    free_thread(me)
+    set_vcpu(leader, g_cpu)
+    g_cur = leader
+    set_kind(leader, RunKind.Running)
+
 # Replace the running task's memory with `program`, whose file is `exe` and
 # whose layout is `image`, exec'd as `given`. An errno before that point
 # leaves the task as it was; past it a failure kills the task.
@@ -11781,9 +11862,20 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
     let interp: Option<Program> = match named_interp(program, @image)
         Ok(found) => found
         Err(e) => return e
+    if not leave_threads()
+        # A thread still runs on another vCPU: the call runs again once
+        # it has left.
+        g_yield = true
+        g_rerun = true
+        return 0
     if not g_tasks[g_cur].limits.allows_space(image_bytes(@image))
         # Linux finds this with the old image already gone.
         return fail_exec()
+    let former: i64 = self_pid()
+    let leader: i64 = find_pid(self_tgid())
+    if leader != g_cur
+        take_leader_place(leader)
+    g_tasks[g_cur].de_threading = false
     var cr3: u64 = read_cr3()
     let borrowed: bool = g_tasks[g_cur].vfork_parent.is_some()
     let old_vm: i64 = g_tasks[g_cur].vm
@@ -11836,7 +11928,7 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
         g_tasks[g_cur].exe = *exe
         g_tasks[g_cur].execed = true
         g_tasks[g_cur].creds.exec_caps()
-    trace_exec()
+    trace_exec(former)
     arm_exec(planted.entry, sp)
     if borrowed
         move_on_exec()
@@ -11953,7 +12045,15 @@ fn is_directory(n: i64) -> bool
                     got == 0 and st.kind == FileKind.Dir
                 Err(_) => false
 
+# execve. Once it has ended the process's other threads (leave_threads),
+# an exec that fails ends the process, as past Linux's point of no return.
 fn linux_exec(path_va: u64, argv_va: u64, envp_va: u64) -> i64
+    let result: i64 = exec_path(path_va, argv_va, envp_va)
+    if result < 0 and task_ok(g_cur) and g_tasks[g_cur].de_threading
+        return fail_exec()
+    result
+
+fn exec_path(path_va: u64, argv_va: u64, envp_va: u64) -> i64
     let found: PathBuf = match guest_user_path(path_va, FinalLink.Follow)
         Ok(p) => p
         Err(e) => return e
@@ -17544,6 +17644,7 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].wake = SleepEnd.Done
     g_tasks[child].doom = 0
     g_tasks[child].ending = false
+    g_tasks[child].de_threading = false
     g_tasks[child].trace = Tracing.none()
 
 # The first process: init, which adopts the orphans no subreaper takes.
