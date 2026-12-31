@@ -461,6 +461,13 @@ now, but only in the trait's file (LARB R36's revisit, #4294). This file is
 that file, so it carries `impl Hash for i64` and `impl Eq for i64`, and
 `HashMap<i64, V>` is legal.
 
+Two functions take any `Eq` type:
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `contains_equal` | `fn<T: Eq>(items: [T], want: @T) -> bool` | Whether `items` holds one equal to `want`; a `Vec` passes as `span_from_vec(@v)` |
+| `option_equals` | `fn<T: Eq>(a: @Option<T>, b: @Option<T>) -> bool` | Both absent, or both present with equal values |
+
 ### siphash
 
 **Module**: `ritzlib.siphash`
