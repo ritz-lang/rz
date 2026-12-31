@@ -1,0 +1,256 @@
+# svc_user_manifest: the manifest of a user service, a program an account has
+# svcd run for it (docs/SUPERVISOR.md section 22): the account's own
+# ~/.config/services/<name>.toml, in the format of src/svc_manifest.ritz but
+# for what is svcd's or the image's to give.
+#
+#     name = "web"
+#     exec = "/home/aaron/web/web"
+#     start = "login"              # login | boot: at the account's first login
+#                                  # after a boot, or at the boot itself
+#     enabled = false              # whether it starts then at all
+#
+#     [[cap]]
+#     kind = "namespace"           # namespace | channel | resolver | hypervisor | gpu | audio
+#     path = "/home/aaron/web"     # any absolute path the account's session reaches
+#     rights = ["read", "list"]
+#
+#     [[cap]]
+#     kind = "gpu"
+#     rights = ["use"]
+#
+# Parsing says what a service asks for. Whether its account may have it is
+# src/svc_user_caps.ritz's to say.
+#
+# Pure: test/test_svc_user_manifest.ritz runs it on the host.
+
+import ritzlib.cap { CAP_RIGHT_CREATE, CAP_RIGHT_WRITE, SPAWN_SEEDS_MAX }
+import ritzlib.config { ConfigLayer }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { Span }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlEntry, TomlValue, toml_parse }
+import svc_abi.svc_admin { RightWord, is_manifest_name }
+import svc_manifest {
+    CHANNEL_RIGHTS, CapGrant, CpuShare, DRAIN_MS_DEFAULT, DRAIN_MS_MAX, Managed, Manifest,
+    ManifestError, NAMESPACE_RIGHTS, NameGrant, RESOLVER_RIGHTS, SwapMode, bit_named,
+    flag_of, health_ms_of, integer_in, limits_of, names_of, only_keys, required_text, restart_of,
+    right_words, text_field, text_of, texts_of,
+}
+
+# When an enabled user service starts.
+pub enum UserStart
+    Login                       # at its account's first login after a boot
+    Boot                        # with the machine, nobody logged in
+
+# A subtree of the filesystem a user service asks for.
+pub struct Subtree
+    path: String                # absolute, with no "." or ".." and no empty component
+    rights: u32
+
+# A capability a user service asks for.
+pub enum UserCap
+    Namespace(Subtree)
+    Channel(u32)                # with these rights
+    Resolver(u32)
+    Hypervisor(u32)
+    Gpu(u32)
+    Audio(u32)
+
+impl UserCap
+    # The manifest's word for the kind.
+    pub fn word(self: @UserCap) -> StrView
+        match *self
+            Namespace(_) => "namespace"
+            Channel(_) => "channel"
+            Resolver(_) => "resolver"
+            Hypervisor(_) => "hypervisor"
+            Gpu(_) => "gpu"
+            Audio(_) => "audio"
+
+# A parsed user manifest. It owns its text.
+pub struct UserManifest
+    service: Manifest           # what it shares with a system service's; no caps, no names
+    start: UserStart
+    caps: Vec<UserCap>
+
+# Why a user manifest is refused.
+pub enum UserManifestError
+    Shared(ManifestError)       # as a system manifest is
+    NotForUser(StrView)         # a key only a system manifest may have
+    KindNotForUser(String)      # a cap kind no user service may hold
+    BadCapPath(String)          # a namespace path that is not absolute and plain
+
+impl UserManifestError
+    # One line saying what is wrong.
+    pub fn describe(self: @UserManifestError) -> String
+        var out: String = string_new()
+        match *self
+            Shared(e) => out = e.describe()
+            NotForUser(key) => format_into(@&out, "a user service has no `{key}`")
+            KindNotForUser(kind) =>
+                format_into(@&out, "a user service holds no `{kind.as_view()}` capability")
+            BadCapPath(path) =>
+                format_into(@&out, "namespace `{path.as_view()}` is not a plain absolute path")
+        out
+
+const USER_KEYS: []StrView = [
+    "name", "exec", "args", "after", "wants", "requires", "restart", "control", "health_ms",
+    "drain_ms", "memory_mib", "cpu_weight", "procs_max", "start", "enabled", "cap",
+]
+# The keys of a system manifest that give what only svcd or the image may.
+const SYSTEM_KEYS: []StrView = [
+    "managed", "spawns", "logins", "swap", "cpu", "serves", "modes", "idle_ms", "root_critical",
+]
+const NAMESPACE_KEYS: []StrView = ["kind", "path", "rights"]
+const PLAIN_CAP_KEYS: []StrView = ["kind", "rights"]
+# `use`, the one right of a device or of the hypervisor.
+const HYPERVISOR_RIGHTS: []RightWord = [RightWord { word: "use", bit: CAP_RIGHT_CREATE }]
+const DEVICE_RIGHTS: []RightWord = [RightWord { word: "use", bit: CAP_RIGHT_WRITE }]
+
+fn shared<T>(parsed: Result<T, ManifestError>) -> Result<T, UserManifestError>
+    match parsed
+        Ok(value) => Ok(value)
+        Err(e) => Err(UserManifestError.Shared(e))
+
+# The user manifest `text` holds, or why it is refused.
+pub fn parse_user_manifest(text: StrView) -> Result<UserManifest, UserManifestError>
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(e) => return Err(UserManifestError.Shared(ManifestError.Syntax(e)))
+    keys_ok(@doc)?
+    let name: StrView = shared(required_text(@doc, "name"))?
+    if not is_manifest_name(name)
+        return Err(UserManifestError.Shared(ManifestError.BadName(string_from(name))))
+    let exec: StrView = shared(required_text(@doc, "exec"))?
+    if not is_plain_path(exec)
+        return Err(UserManifestError.Shared(ManifestError.BadPath(string_from(exec))))
+    let control: bool = shared(flag_of(@doc, "control"))?
+    let start: UserStart = start_of(@doc)?
+    let drain_ms: Option<i64> = shared(integer_in(@doc, "drain_ms", 1, DRAIN_MS_MAX))?
+    let service = Manifest {
+        name: string_from(name),
+        exec: string_from(exec),
+        args: shared(texts_of(@doc, "args"))?,
+        after: shared(names_of(@doc, "after"))?,
+        wants: shared(names_of(@doc, "wants"))?,
+        requires: shared(names_of(@doc, "requires"))?,
+        restart: shared(restart_of(@doc))?,
+        managed: Managed.Supervisor,
+        enabled: shared(flag_of(@doc, "enabled"))?,
+        layer: ConfigLayer.Unlayered,
+        caps: vec_new<CapGrant>(),
+        names: vec_new<NameGrant>(),
+        spawns: false,
+        logins: None,
+        control: control,
+        health_ms: shared(health_ms_of(@doc))?,
+        swap: SwapMode.StopStart,
+        drain_ms: drain_ms.unwrap_or(DRAIN_MS_DEFAULT),
+        cpu: CpuShare.Any,
+        limits: shared(limits_of(@doc))?,
+    }
+    let caps: Vec<UserCap> = caps_of(@doc, control)?
+    Ok(UserManifest { service: service, start: start, caps: caps })
+
+fn keys_ok(doc: @TomlDocument) -> Result<(), UserManifestError>
+    let entries: Span<TomlEntry> = doc.entries()
+    for i in 0..entries.len
+        let key: StrView = entries[i].key.as_view()
+        for system in SYSTEM_KEYS
+            if key.eq(system)
+                return Err(UserManifestError.NotForUser(system))
+        if not is_one_of(@USER_KEYS, key)
+            return Err(UserManifestError.Shared(ManifestError.UnknownKey(string_from(key))))
+    Ok(())
+
+fn is_one_of(words: [StrView], word: StrView) -> bool
+    for w in words
+        if w.eq(word)
+            return true
+    false
+
+fn start_of(doc: @TomlDocument) -> Result<UserStart, UserManifestError>
+    let word: StrView = match doc.get("start")
+        Some(v) => shared(text_of(v, "start"))?
+        None => return Ok(UserStart.Login)
+    match word
+        "login" => Ok(UserStart.Login)
+        "boot" => Ok(UserStart.Boot)
+        _ => Err(UserManifestError.Shared(ManifestError.BadValue("start", string_from(word))))
+
+# The [[cap]] tables: as many as a spawn seeds, beside a control page's.
+fn caps_of(doc: @TomlDocument, control: bool) -> Result<Vec<UserCap>, UserManifestError>
+    var caps: Vec<UserCap> = vec_new<UserCap>()
+    let tables: Span<TomlValue> = match doc.get("cap")
+        Some(v) => v.items()
+        None => return Ok(caps)
+    let seeds: i64 = tables.len + (if control then 1 else 0)
+    if seeds > SPAWN_SEEDS_MAX as i64
+        return Err(UserManifestError.Shared(ManifestError.TooManyCaps(seeds)))
+    for i in 0..tables.len
+        caps.push(cap_of(@tables[i])?)
+    Ok(caps)
+
+fn cap_of(table: @TomlValue) -> Result<UserCap, UserManifestError>
+    let kind: StrView = shared(text_field(table, "kind"))?
+    match kind
+        "namespace" => Ok(UserCap.Namespace(subtree_of(table)?))
+        "channel" => Ok(UserCap.Channel(plain_rights(table, "channel", @CHANNEL_RIGHTS)?))
+        "resolver" => Ok(UserCap.Resolver(plain_rights(table, "resolver", @RESOLVER_RIGHTS)?))
+        "hypervisor" =>
+            Ok(UserCap.Hypervisor(plain_rights(table, "hypervisor", @HYPERVISOR_RIGHTS)?))
+        "gpu" => Ok(UserCap.Gpu(plain_rights(table, "gpu", @DEVICE_RIGHTS)?))
+        "audio" => Ok(UserCap.Audio(plain_rights(table, "audio", @DEVICE_RIGHTS)?))
+        _ => Err(UserManifestError.KindNotForUser(string_from(kind)))
+
+fn subtree_of(table: @TomlValue) -> Result<Subtree, UserManifestError>
+    shared(only_keys(table, @NAMESPACE_KEYS))?
+    let path: StrView = shared(text_field(table, "path"))?
+    if not is_plain_path(path)
+        return Err(UserManifestError.BadCapPath(string_from(path)))
+    let rights: u32 = rights_in(table, "namespace", @NAMESPACE_RIGHTS)?
+    Ok(Subtree { path: string_from(path), rights: rights })
+
+# The rights of a cap that has no other key.
+fn plain_rights(
+    table: @TomlValue, kind: StrView, words: [RightWord],
+) -> Result<u32, UserManifestError>
+    shared(only_keys(table, @PLAIN_CAP_KEYS))?
+    rights_in(table, kind, words)
+
+# The bits a cap's `rights` name in `known`; none at all is a refusal.
+fn rights_in(
+    table: @TomlValue, kind: StrView, known: [RightWord],
+) -> Result<u32, UserManifestError>
+    let words: Vec<StrView> = shared(right_words(table))?
+    var rights: u32 = 0
+    for i in 0..words.len()
+        match bit_named(known, words.get(i))
+            Some(bit) => rights = rights | bit
+            None =>
+                let word: String = string_from(words.get(i))
+                return Err(UserManifestError.Shared(ManifestError.UnknownRight(kind, word)))
+    if rights == 0
+        return Err(UserManifestError.Shared(ManifestError.NoRights(kind)))
+    Ok(rights)
+
+# Whether `path` is absolute, and names its file the one way there is: no
+# ".", ".." or empty component, so a comparison with a mount's root by
+# prefix is a comparison of directories. "/" alone is plain.
+pub fn is_plain_path(path: StrView) -> bool
+    if path.eq("/")
+        return true
+    if not path.starts_with("/")
+        return false
+    var rest: StrView = path.skip(1)
+    loop
+        let end: i64 = rest.find_byte('/')
+        let part: StrView = rest.take(end)
+        if part.len == 0 or part.eq(".") or part.eq("..") or part.find_byte('\0') < part.len
+            return false
+        if end >= rest.len
+            return true
+        rest = rest.skip(end + 1)

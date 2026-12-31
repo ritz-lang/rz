@@ -21,6 +21,7 @@ import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import init_caps { INIT_POWER_HANDLE, INIT_DISPLAY_HANDLE, INIT_INPUT_HANDLE, INIT_ROOT_JOB_HANDLE }
 import init_lent { LentCap }
+import init_logins { Logins }
 import init_modes { AUTHD_PATH, BootSteps, Fed, authd_command, exit_code, exit_within }
 import init_modes { grant, grant_and_send, hand_over, run_session, start_fed, start_fed_args }
 import init_modes { spawn_authd_with_devices, start_resolvd, stay_alive, wait_ready }
@@ -84,21 +85,19 @@ fn lent_name(name: StrView, rights: u32) -> Option<LentCap>
 # when a binary, a grant or a start-up window is missing, or when any of
 # the three exits; every child started here is stopped, and the channels
 # dropped, by then.
-fn run_split_session(steps: @&BootSteps)
+fn run_split_session(shared: @Option<Logins>, steps: @&BootSteps)
     let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
-    let users: Job = match root.create_child()
-        Ok(j) => j
-        Err(e) =>
-            print("[init_prism] no users job (errno {e.code()})\n")
-            return
+    let logins: Logins = match *shared
+        Some(l) => l
+        None => return
     let channels: SplitChannels = match split_channels()
         Some(c) => c
         None => return
-    run_split_on(@root, @users, @channels, steps)
+    run_split_on(@root, @logins, @channels, steps)
     channels.release()
-    let _ = users.end()
+    let _ = logins.users.end()
 
-fn run_split_on(root: @Job, users: @Job, channels: @SplitChannels, steps: @&BootSteps)
+fn run_split_on(root: @Job, logins: @Logins, channels: @SplitChannels, steps: @&BootSteps)
     let server_args: [2]StrView = ["/bin/prismd", "--broker"]
     var server: Fed = match start_fed_args("/bin/prismd", @server_args)
         Ok(f) => f
@@ -120,7 +119,7 @@ fn run_split_on(root: @Job, users: @Job, channels: @SplitChannels, steps: @&Boot
         return
     steps.service_started()
 
-    var authd: Child = match spawn_seat_authd(root, users)
+    var authd: Child = match spawn_seat_authd(root, logins)
         Ok(c) => c
         Err(e) =>
             print("[init_prism] /bin/authd did not start (errno {e.code()})\n")
@@ -165,16 +164,16 @@ fn run_split_on(root: @Job, users: @Job, channels: @SplitChannels, steps: @&Boot
 # alone on init's job, the seat's, so it can grant into prism-session, and
 # SERVE on `authd.seat`. init's copies of SERVE close once authd holds its
 # own.
-fn spawn_seat_authd(root: @Job, users: @Job) -> Result<Child, Errno>
+fn spawn_seat_authd(root: @Job, logins: @Logins) -> Result<Child, Errno>
     let args: [2]StrView = [AUTHD_PATH, "--prism"]
     let serve_login: LentCap = LentCap.service(AUTHD_SERVICE, CAP_RIGHT_SERVE)?
     let serve_seat: LentCap = LentCap.service(AUTHD_SEAT_SERVICE, CAP_RIGHT_SERVE)?
-    var cmd: Command = authd_command(@args, users, @serve_login)?
+    var cmd: Command = authd_command(@args, @logins.users, @serve_login)?
     let seat_job: Job = root.narrow(JOB_RIGHT_GRANT)?
     let seat_handle: CapHandle = seat_job.handle()
     cmd.seed_cap(@seat_handle)?
     serve_seat.seed_into(@&cmd)?
-    let child: Child = spawn_authd_with_devices(@&cmd)?
+    let child: Child = spawn_authd_with_devices(@&cmd, logins.user_services)?
     print("[init_prism] authd started (pid {child.pid()})\n")
     Ok(child)
 
@@ -210,11 +209,11 @@ fn supervise(server: @&Child, broker: @&Child, authd: @&Child)
 # mode=prism-v2: resolvd, then the split session, with the v1 desktop as the
 # fallback whenever the split one fails or ends: prismd or prism-session
 # missing from the image, a refused grant, or either process exiting.
-pub fn prism_v2_mode() -> i32
+pub fn prism_v2_mode(logins: @Option<Logins>) -> i32
     var steps: BootSteps = BootSteps.plan(PRISM_V2_SERVICES)
     start_resolvd()
     steps.service_started()
-    run_split_session(@&steps)
+    run_split_session(logins, @&steps)
     print("[init_prism] the split session failed; running the v1 session\n")
     run_session(@&steps)
     stay_alive()

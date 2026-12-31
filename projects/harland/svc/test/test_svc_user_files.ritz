@@ -1,0 +1,158 @@
+# An account's service files (src/svc_user_files.ritz), in a sandbox.
+
+import ritzlib.config { ConfigLayer }
+import ritzlib.fd { Fd }
+import ritzlib.fs { discard_tree, mkdir_all, path_join, read_file, symlink, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { expect_write, sandbox_path }
+import svc_enabled { Enabled, EnabledBy }
+import svc_store { Lasting }
+import svc_user_files { Kept, UserFileError, UserFiles, read_program }
+
+const AARON: u32 = 1000
+const HOME: StrView = "/home/aaron"
+
+# A sandbox with aaron's home and his directory of services in it.
+[[test_helper]]
+fn sandbox() -> String
+    let root: String = sandbox_path("svc_user_files", "")
+    let dir: String = path_join(root.as_view(), "home/aaron/.config/services")
+    assert mkdir_all(dir.as_view()).is_ok(), "the services directory"
+    root
+
+[[test_helper]]
+fn put(root: @String, path: StrView, text: StrView)
+    let at: String = path_join(root.as_view(), path)
+    assert write_file(at.as_view(), text).is_ok(), "a file of the sandbox"
+
+[[test]]
+fn test_the_services_are_the_toml_files_with_a_service_name() -> i32
+    let root: String = sandbox()
+    defer discard_tree(root.as_view())
+    put(@root, "home/aaron/.config/services/web.toml", "x")
+    put(@root, "home/aaron/.config/services/web.state", "x")
+    put(@root, "home/aaron/.config/services/bad name.toml", "x")
+    match UserFiles.under(root.as_view(), AARON, HOME).names()
+        Ok(names) =>
+            assert names.len() == 1, "one manifest"
+            assert names[0].as_view().eq("web")
+        Err(_) =>
+            assert false, "listed"
+    0
+
+[[test]]
+fn test_an_account_without_the_directory_has_no_services() -> i32
+    let root: String = sandbox()
+    defer discard_tree(root.as_view())
+    let _ = mkdir_all(path_join(root.as_view(), "home/jimmy").as_view())
+    match UserFiles.under(root.as_view(), 1001, "/home/jimmy").names()
+        Ok(names) =>
+            assert names.len() == 0, "none"
+        Err(_) =>
+            assert false, "no directory is no failure"
+    0
+
+# The account writes its home and svcd holds the whole tree: a link there
+# must not have svcd read, list or write what it points at.
+[[test]]
+fn test_a_link_in_the_home_is_not_followed() -> i32
+    let root: String = sandbox()
+    defer discard_tree(root.as_view())
+    put(@root, "secret", "enabled = true\n")
+    let secret: String = path_join(root.as_view(), "secret")
+    for file in ["web.toml", "web.state"]
+        let link: String = path_join(root.as_view(), "home/aaron/.config/services")
+        assert symlink(secret.as_view(), path_join(link.as_view(), file).as_view()).is_ok()
+    let files = UserFiles.under(root.as_view(), AARON, HOME)
+    assert files.manifest("web").is_err(), "a manifest is no link"
+    assert not files.enabled("web", true).on, "nor is a record: it can't be read"
+    assert files.record("web", false, Lasting.Always).is_err(), "nor written through"
+    assert read_file(secret.as_view()).unwrap().as_view().eq("enabled = true\n"), "untouched"
+    let home: String = path_join(root.as_view(), "home/aaron")
+    let program: String = path_join(home.as_view(), ".config/services/web.toml")
+    assert read_program(home.as_view(), program.as_view()).is_err(), "nor a program"
+    0
+
+[[test]]
+fn test_a_linked_directory_of_services_is_refused() -> i32
+    let root: String = sandbox()
+    defer discard_tree(root.as_view())
+    put(@root, "home/aaron/.config/services/web.toml", "x")
+    let _ = mkdir_all(path_join(root.as_view(), "home/jimmy/.config").as_view())
+    let theirs: String = path_join(root.as_view(), "home/aaron/.config/services")
+    let link: String = path_join(root.as_view(), "home/jimmy/.config/services")
+    assert symlink(theirs.as_view(), link.as_view()).is_ok()
+    assert UserFiles.under(root.as_view(), 1001, "/home/jimmy").names().is_err()
+    0
+
+[[test]]
+fn test_a_manifest_past_the_limit_is_refused() -> i32
+    let root: String = sandbox()
+    defer discard_tree(root.as_view())
+    var long: String = string_from("#")
+    while long.len() <= 65536
+        long.push_str("................................................................")
+    put(@root, "home/aaron/.config/services/web.toml", long.as_view())
+    match UserFiles.under(root.as_view(), AARON, HOME).manifest("web")
+        Err(e) =>
+            assert e.describe().as_view().eq("longer than 65536 bytes")
+        Ok(_) =>
+            assert false, "refused"
+    0
+
+[[test]]
+fn test_a_record_until_reboot_wins_and_a_lasting_one_replaces_it() -> i32
+    let root: String = sandbox()
+    defer discard_tree(root.as_view())
+    let files = UserFiles.under(root.as_view(), AARON, HOME)
+    assert not files.enabled("web", false).on, "its manifest's word"
+    assert files.record("web", false, Lasting.Always).is_ok()
+    assert files.record("web", true, Lasting.UntilReboot).is_ok()
+    assert files.enabled("web", false).on, "until reboot"
+    assert files.record("web", false, Lasting.Always).is_ok()
+    let now: Enabled = files.enabled("web", true)
+    assert not now.on, "the lasting record is not hidden"
+    0
+
+[[test]]
+fn test_a_log_is_added_to() -> i32
+    let root: String = sandbox()
+    defer discard_tree(root.as_view())
+    let files = UserFiles.under(root.as_view(), AARON, HOME)
+    for line in ["first\n", "second\n"]
+        match files.open_log("web")
+            Ok(fd) =>
+                var log: Fd = fd
+                assert log.write_str(line).is_ok()
+                log.close_quiet()
+            Err(_) =>
+                assert false, "opened, its directory made"
+    let at: String = path_join(root.as_view(), "home/aaron/.local/state/services/web.log")
+    assert read_file(at.as_view()).unwrap().as_view().eq("first\nsecond\n")
+    0
+
+[[test]]
+fn test_a_kept_service_is_read_back_until_it_is_forgotten() -> i32
+    let root: String = sandbox()
+    defer discard_tree(root.as_view())
+    let files = UserFiles.under(root.as_view(), AARON, HOME)
+    assert files.kept_names().len() == 0, "none at first"
+    var binary: Vec<u8> = vec_new<u8>()
+    binary.push(7)
+    let copy = Kept { manifest: string_from("name"), binary: binary }
+    assert files.keep("web", @copy).is_ok() and files.keep("web", @copy).is_ok(), "twice"
+    assert files.kept_names().len() == 1
+    match files.read_kept("web")
+        Ok(kept) =>
+            assert kept.manifest.as_view().eq("name")
+            assert kept.binary.len() == 1 and kept.binary[0] == 7
+        Err(_) =>
+            assert false, "read back"
+    assert UserFiles.under(root.as_view(), 1001, HOME).kept_names().len() == 0, "his alone"
+    assert files.forget("web").is_ok() and files.forget("web").is_ok(), "or never kept"
+    assert files.kept_names().len() == 0
+    0

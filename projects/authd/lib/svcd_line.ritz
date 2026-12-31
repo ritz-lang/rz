@@ -1,0 +1,155 @@
+# svcd_line: authd's line to svcd (projects/harland/docs/SUPERVISOR.md 22.2).
+#
+# A machine whose svcd runs user services gives authd two capabilities for
+# `svcd.admin`: one to say whose session a job is (lib/session_notice.ritz),
+# which authd keeps, and one that reaches a caller's own services, which it
+# passes on to every session. Without them, or with a svcd that does not
+# answer within PATIENCE_MS, a session starts all the same and has no user
+# services.
+#
+# Each notice is a connection of its own: one request, any number of body
+# messages, one verdict (svc_admin).
+
+import ritzlib.cap {
+    CAP_RIGHT_CONNECT, CAP_RIGHT_GRANT, CAP_RIGHT_INHERIT, CAP_TYPE_SERVICE, CapHandle,
+    SPAWN_SEEDS_MAX, seeded_handle,
+}
+import ritzlib.errno { Errno }
+import ritzlib.instant { Instant }
+import ritzlib.ipc { Message, recv_within, send }
+import ritzlib.job { Job }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect_within }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
+import svc_abi.svc_admin { ADMIN_SERVICE, MSG_BODY, MSG_REQUEST, MSG_VERDICT }
+
+import lib.account { Account }
+import lib.session_notice { Notice, NoticeError, SessionAccount, parse_services_job }
+
+# How long svcd has to answer a notice.
+const PATIENCE_MS: i64 = 1000
+# The most of an answer authd reads: a job's line fits many times over.
+const BODY_MAX: i64 = 4096
+const PASSED: StrView = "passed"
+# What each session holds of its user's services: connecting, for all that
+# it starts.
+pub const USER_SERVICES_RIGHTS: u32 = CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT | CAP_RIGHT_INHERIT
+
+# Why svcd did not take a notice.
+pub enum SvcdError
+    Unsent(NoticeError)         # no notice can say it, or svcd's answer makes no sense
+    Unreached(Errno)            # no svcd, or no answer in time
+    Refused(String)             # svcd's verdict
+    Unheld(Errno)               # the kernel does not hold the home key for the services
+
+impl SvcdError
+    pub fn describe(self: @SvcdError) -> String
+        var out: String = string_new()
+        match *self
+            Unsent(e) => out = e.describe()
+            Unreached(e) => format_into(@&out, "svcd did not answer: {e.message()}")
+            Refused(line) => format_into(@&out, "svcd {line.as_view()}")
+            Unheld(e) => format_into(@&out, "their home key is not held: {e.message()}")
+        out
+
+# svcd's answer to a request, as its messages come.
+pub struct Answer
+    body: String
+    verdict: Option<String>     # set by the last message
+
+pub fn answer_new() -> Answer
+    Answer { body: string_new(), verdict: None }
+
+impl Answer
+    # Take one message of the answer. False for one that is no part of an
+    # answer, or a body longer than BODY_MAX.
+    pub fn take(self: @&Answer, msg_type: u32, text: StrView) -> bool
+        if msg_type == MSG_VERDICT
+            self.verdict = Some(string_from(text.trim()))
+            return true
+        if msg_type != MSG_BODY or self.body.len() + text.len > BODY_MAX
+            return false
+        self.body.push_str(text)
+        true
+
+    # The body, once the verdict is `passed`; the verdict otherwise.
+    pub fn passed(self: Answer) -> Result<String, SvcdError>
+        match self.verdict
+            Some(line) =>
+                if line.as_view().starts_with(PASSED)
+                    return Ok(self.body)
+                Err(SvcdError.Refused(line))
+            None => Err(SvcdError.Unreached(Errno.Pipe))
+
+# The capability authd passes on to its sessions for their users' services:
+# of its seeds for service names, the one it holds with INHERIT. None on a
+# machine whose svcd runs none.
+pub fn user_services_seed() -> Option<CapHandle>
+    let passed_on: u32 = CAP_RIGHT_CONNECT | CAP_RIGHT_INHERIT
+    for i in 0..SPAWN_SEEDS_MAX
+        let handle: CapHandle = seeded_handle(i)
+        if handle.is_type(CAP_TYPE_SERVICE) and
+                (handle.rights().unwrap_or(0) & passed_on) == passed_on
+            return Some(handle)
+    None
+
+# `account`, as svcd is told of it.
+pub fn session_account(account: @Account) -> SessionAccount
+    SessionAccount {
+        id: account.id, name: account.name.clone(), home: account.home.clone(),
+        bundle: account.bundle,
+    }
+
+# Tell svcd `notice`: the body of its answer.
+pub fn tell_svcd(notice: @Notice) -> Result<String, SvcdError>
+    let text: String = match notice.text()
+        Ok(t) => t
+        Err(e) => return Err(SvcdError.Unsent(e))
+    let began: Instant = Instant.now()
+    let line: CapHandle = match service_connect_within(ADMIN_SERVICE, duration_ms(PATIENCE_MS))
+        Ok(channel) => channel
+        Err(e) => return Err(SvcdError.Unreached(e))
+    let answered: Result<Answer, Errno> = ask(@line, text.as_view(), @began)
+    let _ = line.close()
+    match answered
+        Ok(answer) => answer.passed()
+        Err(e) => Err(SvcdError.Unreached(e))
+
+# Send `text` on `line` and read the answer to its verdict, PATIENCE_MS from
+# `began` at most.
+fn ask(line: @CapHandle, text: StrView, began: @Instant) -> Result<Answer, Errno>
+    var msg: Message = Message.new(MSG_REQUEST)
+    if not msg.set_text(text)
+        return Err(Errno.TooBig)
+    # A svcd that refuses a client hangs up before it reads the request; its
+    # verdict is there to read all the same.
+    match send(line, @msg)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                Pipe => pass
+                _ => return Err(e)
+    var answer: Answer = answer_new()
+    while answer.verdict.is_none()
+        let left: i64 = PATIENCE_MS - began.elapsed().as_millis()
+        let _ = recv_within(line, @&msg, duration_ms(if left > 0 then left else 0))?
+        if not answer.take(msg.msg_type(), msg.text().unwrap_or(""))
+            return Err(Errno.Inval)
+    Ok(answer)
+
+# The job svcd runs the user services of `account` in, once told that `job`
+# is a session of it: opened under `users`, to have the home key held for it.
+pub fn announce_session(
+    users: @Job, job: u64, account: @Account,
+) -> Result<Job, SvcdError>
+    let started: Notice = Notice.Started(job, session_account(account))
+    let body: String = tell_svcd(@started)?
+    let services: u64 = match parse_services_job(body.as_view())
+        Ok(id) => id
+        Err(e) => return Err(SvcdError.Unsent(e))
+    match users.open_child(services)
+        Ok(opened) => Ok(opened)
+        Err(e) => Err(SvcdError.Unreached(e))

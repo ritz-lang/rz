@@ -17,7 +17,7 @@
 #   - `svc status hog` while it is full gives its job's mem_max, its four
 #     processes and the eater's kill; the hog itself, run past its limit, is
 #     ended: svcd says it reached its memory limit, does not restart it
-#     (restart = "never"), and `svc status hog` says `last_exit 137 memory`;
+#     (restart = "never"), and `svc status hog` says so;
 #   - once the hog has gone, the check's CPU time is at least 70% of spin's
 #     whole job's: a share per job, equal weights, gives 100%, where a share
 #     per process would give 33%;
@@ -143,11 +143,20 @@ has "[limits_probe] hog spawned 3 then EAGAIN" || fail "the hog's spawns did not
 has "[limits_probe] check spawned elsewhere, exit 0" || fail "another job could not spawn once the hog was full"
 has "[limits_probe] LEAK" && fail "an eater ran past its job's limit"
 has "[svcd] hog reached its memory limit" || fail "svcd did not count the hog's end as its memory limit"
-grep -aqE "^passed: hog failed last_exit 137 memory last_limit memory$" "$LOG" \
-    || fail "svc status hog did not say its last run ended at its memory limit"
+# One status of the hog: its lines from `name = "hog"` to the verdict.
+status_in() { awk -v state="state = \"$1\"" '/^name = "hog"$/ { body = ""; on = 1 } on { body = body $0 "\n" } /^passed: hog$/ { if (index(body, state)) found = body; on = 0 } END { printf "%s", found }' "$LOG"; }
+full=$(status_in ready)
+ended=$(status_in failed)
+said() { grep -aqxE -- "$2" <<<"$1"; }
+for line in 'last_exit = 137' 'last_exit_reason = "memory"' 'last_limit = "memory"'; do
+    said "$ended" "$line" || fail "svc status hog, once ended, did not say $line"
+done
 # While it held procs_max: its job's limit, its four processes, the eater's kill.
-grep -aqE "^passed: hog ready pid [0-9]+ job ${hog_job:-x} mem_bytes [0-9]+ mem_max $HOG_MAX_BYTES cpu_ns [0-9]+ procs 4 oom_kills 1 last_exit none last_limit memory$" "$LOG" \
-    || fail "svc status hog, while full, did not give its job's mem_max, four processes and one kill"
+for line in 'pid = [0-9]+' "job = ${hog_job:-x}" 'mem_bytes = [0-9]+' "mem_max = $HOG_MAX_BYTES" \
+            'cpu_ns = [0-9]+' 'procs = 4' 'oom_kills = 1' 'last_limit = "memory"'; do
+    said "$full" "$line" || fail "svc status hog, while full, did not say $line"
+done
+said "$full" 'last_exit = .*' && fail "svc status hog, in its first run, named a last exit"
 has "[svcd] hog exited 137; not restarted" || fail "the hog was restarted or did not end with 137"
 
 lowest=$(sed -n 's/^\[limits_probe\] check lowest ratio \(-\{0,1\}[0-9]*\)%.*/\1/p' "$LOG" | head -n 1)
