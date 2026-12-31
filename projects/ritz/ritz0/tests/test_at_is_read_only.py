@@ -48,6 +48,8 @@ var G: @C = null
 
 # `^` marks where the error lands.
 WRITES = {
+    # The `@&` is `h`'s own field, one step short of the raw pointer.
+    "pointer_in_a_field": "struct A\n    r: @&*[3]i32\n\nfn f(h: @A)\n    ^*h.r = null\n",
     "param_field": "fn f(p: @C)\n    ^p.x = 3\n",
     "param_compound": "fn f(p: @C)\n    ^p.x += 3\n",
     "param_deref": "fn f(p: @i32)\n    ^*p = 3\n",
@@ -112,6 +114,13 @@ ALLOWED = {
                                           "var q: *C = @&c\n    g(@q)"),
     "deref_pointer_behind_a_shared_reference": ("fn g(p: @*i32)\n    **p = 3\n",
                                                 "var q: *i32 = @&c.x\n    g(@q)"),
+    # `*h.r` is the raw `*[3]i32`: what it points at is not `h`'s to guard.
+    "array_pointer_behind_a_field": ("struct A\n    r: @&*[3]i32\n\nfn g(h: @A)\n    (**h.r)[1] = 3\n",
+                                     "var a: [3]i32 = [1, 2, 4]\n    var q: *[3]i32 = @&a\n"
+                                     "    let h = A { r: @&q }\n    g(@h)\n    c.x = a[1]"),
+    "array_pointer_behind_a_shared_reference": ("fn g(r: @*[3]i32)\n    (**r)[1] = 3\n",
+                                                "var a: [3]i32 = [1, 2, 4]\n    var q: *[3]i32 = @&a\n"
+                                                "    g(@q)\n    c.x = a[1]"),
     "cast_to_a_pointer": ("fn g(p: @C)\n    (p as *C).x = 3\n", "g(@c)"),
     "cast_to_a_mutable_reference": ("fn g(p: *C)\n    (p as @&C).x = 3\n", "g(@&c)"),
     "cast_to_a_mutable_reference_element": ("fn g(p: *W)\n    (p as @&W).a[1] = 3\n",
