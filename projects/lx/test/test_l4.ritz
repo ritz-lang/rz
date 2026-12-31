@@ -6,8 +6,9 @@ import libvm.machine {
 }
 
 import lib.cloneask {
-    decode_clone, CLONE_CHILD_CLEARTID, CLONE_FILES, CLONE_PTHREAD, CLONE_SETTLS,
-    CLONE_SIGHAND, CLONE_THREAD, CLONE_VM, CloneReject,
+    decode_clone, decode_fork, CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_FILES,
+    CLONE_PARENT, CLONE_PARENT_SETTID, CLONE_PTHREAD, CLONE_SETTLS, CLONE_SIGHAND, CLONE_THREAD,
+    CLONE_VFORK, CLONE_VM, CloneReject, ForkAsk, ForkMemory,
 }
 import lib.futex { restarted_wait_ns,
     decode_futex, has_waiter, park_waiter, pi_handoff, pi_lock, plan_requeue, plan_wake,
@@ -27,6 +28,8 @@ fn reject_code(why: CloneReject) -> i64
         NoVm => 2
         NoStack => 3
         NoSighand => 4
+        Unsupported => 5
+        SharedMemory => 6
 
 fn cmd_code(cmd: FutexCmd) -> i64
     match cmd
@@ -82,6 +85,56 @@ fn test_decode_clone_rejects_a_process_and_a_missing_stack() -> i32
             assert false, "a thread shares its process's signal actions"
         Err(why) =>
             assert reject_code(why) == 4, "no CLONE_SIGHAND"
+    0
+
+const SIGCHLD_EXIT: u64 = 17
+
+# The process clone `flags` asks for. Fails the calling test when refused.
+[[test_helper]]
+fn forked(flags: u64) -> ForkAsk
+    match decode_fork(flags, 0x7000, 0x100, 0x104)
+        Ok(ask) => ask
+        Err(why) =>
+            assert false, "a process clone"
+            ForkAsk.fork()
+
+[[test]]
+fn test_decode_fork_reads_clone_parent() -> i32
+    assert forked(CLONE_PARENT | SIGCHLD_EXIT).sibling, "the caller's parent adopts it"
+    assert not forked(SIGCHLD_EXIT).sibling, "a plain fork is the caller's child"
+    0
+
+[[test]]
+fn test_decode_fork_takes_each_tid_flag_alone() -> i32
+    let child: ForkAsk = forked(CLONE_CHILD_SETTID | SIGCHLD_EXIT)
+    assert child.child_tid.unwrap_or(0) == 0x104, "the child's tid word"
+    assert child.clear_tid.is_none(), "not cleared at exit"
+    assert child.parent_tid.is_none(), "nothing for the parent"
+    let parent: ForkAsk = forked(CLONE_PARENT_SETTID | SIGCHLD_EXIT)
+    assert parent.parent_tid.unwrap_or(0) == 0x100, "the parent's tid word"
+    let glibc: ForkAsk = forked(CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID | SIGCHLD_EXIT)
+    assert glibc.clear_tid.unwrap_or(0) == 0x104, "glibc's fork clears it at exit"
+    assert glibc.stack == 0x7000, "on the stack it named"
+    0
+
+[[test]]
+fn test_decode_fork_borrows_memory_only_for_vfork() -> i32
+    match forked(CLONE_VM | CLONE_VFORK | SIGCHLD_EXIT).memory
+        ForkMemory.Borrow => pass
+        ForkMemory.Copy => assert false, "vfork borrows the parent's memory"
+    match decode_fork(CLONE_VM | CLONE_PARENT_SETTID | SIGCHLD_EXIT, 0, 0, 0)
+        Ok(_) => assert false, "a process sharing memory is not one lx makes"
+        Err(why) => assert reject_code(why) == 6, "shared memory"
+    0
+
+[[test]]
+fn test_decode_fork_refuses_what_it_cannot_give() -> i32
+    match decode_fork(CLONE_FILES | SIGCHLD_EXIT, 0, 0, 0)
+        Ok(_) => assert false, "a process sharing descriptors"
+        Err(why) => assert reject_code(why) == 5, "unsupported"
+    match decode_fork(10, 0, 0, 0)
+        Ok(_) => assert false, "an exit signal other than SIGCHLD"
+        Err(why) => assert reject_code(why) == 5, "unsupported"
     0
 
 [[test]]

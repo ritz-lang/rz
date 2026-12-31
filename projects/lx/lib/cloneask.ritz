@@ -4,18 +4,29 @@
 # CLONE_SIGHAND with the child's stack: threads share their process's
 # signal actions, and Linux refuses a thread without them. The flag bits are the x86_64 Linux names.
 
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 
 pub const CLONE_VM: u64 = 0x100
 pub const CLONE_FS: u64 = 0x200
 pub const CLONE_FILES: u64 = 0x400
 pub const CLONE_SIGHAND: u64 = 0x800
+pub const CLONE_VFORK: u64 = 0x4000
+pub const CLONE_PARENT: u64 = 0x8000
 pub const CLONE_THREAD: u64 = 0x10000
 pub const CLONE_SYSVSEM: u64 = 0x40000
 pub const CLONE_SETTLS: u64 = 0x80000
 pub const CLONE_PARENT_SETTID: u64 = 0x100000
 pub const CLONE_CHILD_CLEARTID: u64 = 0x200000
 pub const CLONE_CHILD_SETTID: u64 = 0x1000000
+# The low byte: the signal a child sends its parent as it exits.
+const EXIT_SIGNAL_BITS: u64 = 0xFF
+const SIGCHLD: u64 = 17
+# What a clone of a process may ask for besides its exit signal.
+const FORK_FLAGS: u64 = (
+    CLONE_VM | CLONE_VFORK | CLONE_PARENT | CLONE_PARENT_SETTID | CLONE_CHILD_SETTID
+    | CLONE_CHILD_CLEARTID
+)
 
 # The flags musl pthread_create passes to clone.
 pub const CLONE_PTHREAD: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID | CLONE_CHILD_SETTID
@@ -26,6 +37,8 @@ pub enum CloneReject
     NoVm
     NoStack
     NoSighand
+    Unsupported                 # a flag or exit signal lx does not give a process
+    SharedMemory                # CLONE_VM without CLONE_VFORK: a process that shares memory
 
 # What the guest applies for one new thread.
 pub struct CloneAsk
@@ -38,6 +51,65 @@ pub struct CloneAsk
     child_settid: bool
     child_cleartid: bool
     share_files: bool
+
+# How a new process gets its memory.
+pub enum ForkMemory
+    Copy                        # fork's: its own copy
+    Borrow                      # vfork's: the parent's, while the parent waits
+
+# What the guest applies for one new process.
+pub struct ForkAsk
+    memory: ForkMemory
+    stack: u64                  # the child's rsp, 0 for the parent's
+    sibling: bool               # CLONE_PARENT: the caller's parent is its parent
+    parent_tid: Option<u64>     # CLONE_PARENT_SETTID: where the parent gets its pid
+    child_tid: Option<u64>      # CLONE_CHILD_SETTID: where the child gets it
+    clear_tid: Option<u64>      # CLONE_CHILD_CLEARTID: cleared and woken as it exits
+
+impl ForkAsk
+    # fork(2).
+    pub fn fork() -> ForkAsk
+        ForkAsk {
+            memory: ForkMemory.Copy, stack: 0, sibling: false,
+            parent_tid: None, child_tid: None, clear_tid: None,
+        }
+
+    # vfork(2).
+    pub fn vfork() -> ForkAsk
+        var ask: ForkAsk = ForkAsk.fork()
+        ask.memory = ForkMemory.Borrow
+        ask
+
+    # The flags a tracer's fork event reads.
+    pub fn flags(self: @ForkAsk) -> u64
+        match self.memory
+            ForkMemory.Copy => SIGCHLD
+            ForkMemory.Borrow => CLONE_VM | CLONE_VFORK | SIGCHLD
+
+fn tid_at(flags: u64, flag: u64, at: u64) -> Option<u64>
+    if (flags & flag) != 0 then Some(at) else None
+
+# The process a clone without CLONE_THREAD describes. `stack` is the
+# child's rsp; the tid pointers are recorded, not written.
+pub fn decode_fork(flags: u64, stack: u64, ptid: u64, ctid: u64) -> Result<ForkAsk, CloneReject>
+    if (flags & ~(FORK_FLAGS | EXIT_SIGNAL_BITS)) != 0
+        return Err(CloneReject.Unsupported)
+    if (flags & EXIT_SIGNAL_BITS) != SIGCHLD
+        return Err(CloneReject.Unsupported)
+    let vm: bool = (flags & CLONE_VM) != 0
+    let vfork: bool = (flags & CLONE_VFORK) != 0
+    if vm and not vfork
+        return Err(CloneReject.SharedMemory)
+    if vfork and not vm
+        return Err(CloneReject.Unsupported)
+    Ok(ForkAsk {
+        memory: if vfork then ForkMemory.Borrow else ForkMemory.Copy,
+        stack: stack,
+        sibling: (flags & CLONE_PARENT) != 0,
+        parent_tid: tid_at(flags, CLONE_PARENT_SETTID, ptid),
+        child_tid: tid_at(flags, CLONE_CHILD_SETTID, ctid),
+        clear_tid: tid_at(flags, CLONE_CHILD_CLEARTID, ctid),
+    })
 
 # The thread `flags` describe. `stack` is the child's rsp. The tid and
 # tls pointers are recorded; this function does not write them.

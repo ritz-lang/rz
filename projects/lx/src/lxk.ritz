@@ -232,7 +232,7 @@ import lib.cow {
 import lib.memplan {
     guest_plan, GuestPlan, TaskRoot, PIPE_SLOTS, SYNTH_BYTES, TASK_CAP, TASK_SLOT_BYTES, UserRoom,
 }
-import lib.cloneask { CLONE_CHILD_CLEARTID, CLONE_CHILD_SETTID, CLONE_VM, decode_clone }
+import lib.cloneask { CLONE_THREAD, decode_clone, decode_fork, ForkAsk, ForkMemory }
 import lib.futex {
     restarted_wait_ns,
     decode_futex, has_waiter, park_waiter, pi_handoff, pi_lock, plan_requeue, plan_wake,
@@ -286,9 +286,9 @@ import lib.rtnl {
 }
 import lib.proc {
     next_after, next_run, pick_wait, sig_fate, signal_exit_code, status_exited,
-    status_signaled, status_stopped, child_signal, c_int, core_by_default, wait_target,
-    ChildSignal, ChildState, HeldWait, NextRun, RunKind, SigFate, WaitFor, WaitPick, WaitRow,
-    WaitTarget, WaitBy, STATUS_CONTINUED,
+    status_signaled, status_stopped, child_signal, c_int, check_wait4, core_by_default,
+    wait_target, ChildSignal, ChildState, HeldWait, NextRun, RunKind, SigFate, WaitFor, WaitPick,
+    WaitRow, WaitTarget, WaitBy, WaitRefusal, STATUS_CONTINUED,
 }
 import lib.ttyline { is_terminal, line_event, LineEvent, LineNews }
 import lib.membarrier { Barrier, BarrierError, Registrations }
@@ -388,6 +388,7 @@ struct Task
     umask: u64
     persona: Persona
     vfork_parent: Option<i64>
+    execed: bool            # it has called execve since its fork: setpgid may not move it
     doom: i64               # a kill sent from another vCPU while it ran: the signal, else 0
     real_timer: TimerFd
     cpu_timers: [CPU_TIMERS]TimerFd   # ITIMER_VIRTUAL, ITIMER_PROF: on process_ns
@@ -9084,18 +9085,47 @@ fn to_thread(slot: i64, item: Notice) -> i64
     apply_sig(slot, sig)
     0
 
+# setpgid: the caller moves itself, or a child of its session that has
+# not called execve, into a new group or one of its session's, as Linux
+# allows; a session leader stays where it is.
 fn linux_setpgid(pid_u: u64, pgid_u: u64) -> i64
     let pid: i64 = pid_u as i64
     let pgid: i64 = pgid_u as i64
-    let which: i64 = if pid == 0 then self_pid() else pid
-    let slot: i64 = find_pid(which)
-    if not task_ok(slot)
-        return ESRCH
-    let use: i64 = if pgid == 0 then g_tasks[slot].pid else pgid
+    let which: i64 = if pid == 0 then self_tgid() else pid
+    let use: i64 = if pgid == 0 then which else pgid
     if use < 0
         return EINVAL
-    g_tasks[slot].pgid = use
+    let slot: i64 = find_pid(which)
+    if not task_ok(slot) or not task_live(slot)
+        return ESRCH
+    if g_tasks[slot].thread
+        return EINVAL
+    let session: i64 = g_tasks[g_cur].sid
+    if g_tasks[slot].ppid == self_tgid()
+        if g_tasks[slot].sid != session
+            return EPERM
+        if g_tasks[slot].execed
+            return EACCES
+    else if g_tasks[slot].tgid != self_tgid()
+        return ESRCH
+    if g_tasks[slot].sid == which
+        return EPERM
+    if use != which and not group_in_session(use, session)
+        return EPERM
+    for i in 0..g_task_top
+        if task_live(i) and g_tasks[i].tgid == which
+            g_tasks[i].pgid = use
     0
+
+# Whether process group `pgid` has a member in session `sid`.
+fn group_in_session(pgid: i64, sid: i64) -> bool
+    for i in 0..g_task_top
+        match g_run[i].kind
+            RunKind.Free => pass
+            RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie =>
+                if g_tasks[i].pgid == pgid and g_tasks[i].sid == sid
+                    return true
+    false
 
 fn linux_setsid() -> i64
     if not task_ok(g_cur)
@@ -9353,10 +9383,6 @@ fn allocate_pid() -> i64
         if not used
             return candidate
 
-enum ForkKind
-    Copy(u64)                   # the child's stack, 0 for the parent's
-    Borrow(u64)
-
 const LINUX_TRUNCATE: u64 = 76
 const FADV_NOREUSE: u64 = 5
 
@@ -9509,16 +9535,19 @@ fn wipe_child(cr3: u64)
                 None => pass
         i += 1
 
-fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
+fn linux_fork(ask: ForkAsk) -> i64
     if not task_ok(g_cur)
         return ENOMEM
+    # init has no parent to share.
+    if ask.sibling and self_tgid() == INIT_PID
+        return EINVAL
     let child: i64 = alloc_task()
     if child < 0
         return EAGAIN
     let old: u64 = read_cr3()
     var fresh: u64 = old
-    match how
-        Copy(_) =>
+    match ask.memory
+        ForkMemory.Copy =>
             fresh = clone_level(old & PTE_ADDR, 0)
             tables_changed()
             write_cr3(old)
@@ -9526,11 +9555,11 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
                 return ENOMEM
             seat_supervisor(PT_GPA, fresh)
             wipe_child(fresh)
-        Borrow(_) => pass
+        ForkMemory.Borrow => pass
     let pid: i64 = allocate_pid()
     # glibc keeps the TID in TLS. Break copy-on-write in the child's map
     # before publishing it so the parent's TLS retains its own TID.
-    match child_tid
+    match ask.child_tid
         Some(addr) =>
             write_cr3(fresh)
             let stored: i64 = store_user_i32(addr, pid)
@@ -9543,11 +9572,11 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     match g_tasks[child].fds.copy_from(g_fds)
         Ok(_) => pass
         Err(_) =>
-            match how
-                ForkKind.Copy(_) =>
+            match ask.memory
+                ForkMemory.Copy =>
                     drop_level(fresh, 0)
                     free_tree(fresh, 0)
-                ForkKind.Borrow(_) => pass
+                ForkMemory.Borrow => pass
             return ENOMEM
     var regs: TaskRegs = g_tasks[g_cur].regs
     regs.rax = 0
@@ -9557,25 +9586,27 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     hold_objects(g_fds)
     let brk: GuestBreak = *g_break
     # The child is the process's, not the forking thread's: getppid gives
-    # the group, and any of its threads may wait for it.
-    let parent: i64 = self_tgid()
+    # the group, and any of its threads may wait for it. CLONE_PARENT
+    # gives it the caller's parent instead.
+    let parent: i64 = if ask.sibling then g_tasks[g_cur].ppid else self_tgid()
+    let forker: i64 = if ask.sibling then g_tasks[g_cur].forker else self_pid()
     let pgid: i64 = g_tasks[g_cur].pgid
     let sid: i64 = g_tasks[g_cur].sid
     let fs: u64 = g_tasks[g_cur].fs_base
     g_tasks[child].pid = pid
     g_tasks[child].ppid = parent
-    g_tasks[child].forker = self_pid()
+    g_tasks[child].forker = forker
     g_tasks[child].tgid = pid
     g_tasks[child].pgid = pgid
     g_tasks[child].sid = sid
     g_tasks[child].thread = false
-    g_tasks[child].clear_tid = child_tid.unwrap_or(0)
+    g_tasks[child].clear_tid = ask.clear_tid.unwrap_or(0)
     g_tasks[child].files = child
     g_tasks[child].sighand = child
     g_tasks[child].vm = child
     g_tasks[child].image = g_tasks[g_tasks[g_cur].vm].image
     hold_image(@g_tasks[child].image)
-    place(child, process_vcpu(how))
+    place(child, process_vcpu(ask.memory))
     g_tasks[child].retry = false
     g_tasks[child].stopped = false
     g_tasks[child].unwaited = false
@@ -9586,14 +9617,11 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     g_tasks[child].brk = brk
     g_tasks[child].anon = *g_anon
     g_tasks[child].barriers = Registrations.none()
-    match how
-        Copy(stack) =>
-            if stack != 0
-                regs.rsp = stack
-            copy_mappings(space_of(old), space_of(fresh))
-        Borrow(stack) =>
-            if stack != 0
-                regs.rsp = stack
+    if ask.stack != 0
+        regs.rsp = ask.stack
+    match ask.memory
+        ForkMemory.Copy => copy_mappings(space_of(old), space_of(fresh))
+        ForkMemory.Borrow =>
             g_tasks[child].vfork_parent = Some(g_cur)
             set_kind(g_cur, RunKind.Waiting)
             g_tasks[g_cur].retry = false
@@ -9603,10 +9631,14 @@ fn linux_fork(child_tid: Option<u64>, how: ForkKind) -> i64
     g_tasks[child].exe = g_tasks[g_cur].exe
     copy_handlers(child, g_cur)
     inherit(child, g_cur)
-    let flags: u64 = match how
-        ForkKind.Copy(_) => SIGCHLD_NUM
-        ForkKind.Borrow(_) => CLONE_VM | CLONE_VFORK | SIGCHLD_NUM
-    follow_fork(child, fork_event(flags), pid)
+    g_tasks[child].persona.subreaper = false
+    g_tasks[child].execed = false
+    # Linux writes the parent's word last and ignores a fault there.
+    match ask.parent_tid
+        Some(addr) =>
+            let _told: i64 = store_user_i32(addr, pid)
+        None => pass
+    follow_fork(child, fork_event(ask.flags()), pid)
     set_kind(child, RunKind.Ready)
     pid
 
@@ -10492,6 +10524,12 @@ fn release_task(idx: i64) -> i64
 # wait4. A child reported fills `usage_va`, when given, with its CPU time
 # and that of the children it waited for.
 fn linux_wait4(which_u: u64, status_ptr: u64, options: u64, usage_va: u64) -> i64
+    match check_wait4(which_u as i64, options)
+        Ok(_) => pass
+        Err(why) =>
+            return match why
+                WaitRefusal.BadOptions => EINVAL
+                WaitRefusal.NoSuchGroup => ESRCH
     reap_unwaited()
     if not task_ok(g_cur)
         return ECHILD
@@ -11144,6 +11182,7 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
     if task_ok(g_cur)
         g_tasks[g_cur].persona.name_from_path(exe.view())
         g_tasks[g_cur].exe = *exe
+        g_tasks[g_cur].execed = true
     trace_exec()
     arm_exec(planted.entry, sp)
     if borrowed
@@ -12068,15 +12107,11 @@ fn linux_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u
                 FutexCmd.UnlockPi => futex_unlock_pi(uaddr, op)
 
 # musl's clone puts the child tid in r10 and the tls pointer in r8.
-const CLONE_VFORK: u64 = 0x4000
-
 fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
-    if flags == (CLONE_VM | CLONE_VFORK | SIGCHLD_NUM)
-        return linux_fork(None, ForkKind.Borrow(stack))
-    if flags == (SIGCHLD_NUM | CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID)
-        return linux_fork(Some(ctid), ForkKind.Copy(stack))
-    if flags == SIGCHLD_NUM
-        return linux_fork(None, ForkKind.Copy(stack))
+    if (flags & CLONE_THREAD) == 0
+        return match decode_fork(flags, stack, ptid, ctid)
+            Ok(ask) => linux_fork(ask)
+            Err(_) => EINVAL
     match decode_clone(flags, stack, ptid, ctid, tls)
         Err(_) => EINVAL
         Ok(ask) =>
@@ -12132,6 +12167,7 @@ fn linux_clone(flags: u64, stack: u64, ptid: u64, tls: u64, ctid: u64) -> i64
             g_tasks[child].exe = g_tasks[g_cur].exe
             copy_handlers(child, g_cur)
             inherit(child, g_cur)
+            g_tasks[child].execed = g_tasks[g_cur].execed
             g_tasks[child].altstack = AltStack.none()
             if ask.parent_settid
                 let wrote: i64 = store_user_i32(ask.parent_tid, pid)
@@ -12162,13 +12198,13 @@ fn thread_vcpu() -> i64
 # The vCPU a forked process runs on: its parent's, unless the vCPUs run at
 # once and it copies the parent's memory, when it is placed as a thread is
 # (its tables are its own). A vfork child borrows the parent's tables and stays.
-fn process_vcpu(how: ForkKind) -> i64
+fn process_vcpu(memory: ForkMemory) -> i64
     let parent: i64 = g_run[g_cur].vcpu
     if not concurrent()
         return parent
-    match how
-        ForkKind.Copy(_) => thread_vcpu()
-        ForkKind.Borrow(_) => parent
+    match memory
+        ForkMemory.Copy => thread_vcpu()
+        ForkMemory.Borrow => parent
 
 # The vCPU for a new task kept to `affinity`: g_placer's choice by how many
 # tasks each vCPU has.
@@ -19735,9 +19771,9 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
     if nr == LINUX_RT_SIGPROCMASK
         return linux_sigmask(a1, a2, a3, a4)
     if nr == LINUX_VFORK
-        return linux_fork(None, ForkKind.Borrow(0))
+        return linux_fork(ForkAsk.vfork())
     if nr == LINUX_FORK
-        return linux_fork(None, ForkKind.Copy(0))
+        return linux_fork(ForkAsk.fork())
     if nr == LINUX_EXECVE
         return linux_exec(a1, a2, a3)
     if nr == LINUX_WAIT4

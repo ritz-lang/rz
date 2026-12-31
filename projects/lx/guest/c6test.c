@@ -5905,6 +5905,91 @@ static void test_pipe_count(void) {
     sys4(SYS_prlimit64, 0, RLIMIT_NOFILE, lim, 0);
 }
 
+#define SYS_getpgrp 111
+#define SYS_getpgid 121
+#define SYS_sched_yield 24
+#define CLONE_PARENT 0x8000
+#define CLONE_CHILD_SETTID_F 0x1000000
+#define PR_SET_CHILD_SUBREAPER 36
+#define PR_GET_CHILD_SUBREAPER 37
+#define SIGCHLD_EXIT 17
+
+static int tid_word;
+
+/* A clone of a process with `flags`: 0 in the child, as fork. */
+static i64 clone_process(u64 flags) {
+    return sys5(SYS_clone, flags | SIGCHLD_EXIT, 0, 0, &tid_word, 0);
+}
+
+/* A child that starts a new session and waits to be killed. */
+static i64 session_child(void) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys0(SYS_setsid);
+        for (;;) {
+            sys0(SYS_pause);
+        }
+    }
+    while (sys1(SYS_getpgid, child) != child) {
+        sys0(SYS_sched_yield);
+    }
+    return child;
+}
+
+/* Process relations as LTP's setpgid02/03, clone08, waitpid04 and
+   prctl03 check them. */
+static void test_process_relations(void) {
+    i64 other = session_child();
+    i64 r = sys2(SYS_setpgid, other, sys0(SYS_getpgrp));
+    check("setpgid of a child in another session", r == -EPERM, r);
+    r = sys2(SYS_setpgid, 0, other);
+    check("setpgid into another session's group", r == -EPERM, r);
+    sys2(SYS_kill, other, 9);
+    status_of(other);
+    r = sys2(SYS_setpgid, 0, 4194304);
+    check("setpgid into a group that does not exist", r == -EPERM, r);
+    r = sys2(SYS_setpgid, 1, 0);
+    check("setpgid of neither itself nor a child", sys0(SYS_getpid) == 1 || r == -ESRCH, r);
+
+    i64 middle = sys0(SYS_fork);
+    if (middle == 0) {
+        i64 sibling = clone_process(CLONE_PARENT);
+        if (sibling == 0) {
+            sys1(SYS_exit, 0);
+        }
+        sys1(SYS_exit, sibling > 0 ? 0 : 1);
+    }
+    int middle_status = status_of(middle);
+    int sibling_status = 1;
+    i64 sibling = sys4(SYS_wait4, -1, &sibling_status, 0, 0);
+    check("CLONE_PARENT gives the caller's parent a child",
+          middle_status == 0 && sibling > 0 && sibling_status == 0, sibling);
+
+    tid_word = 0;
+    i64 child = clone_process(CLONE_CHILD_SETTID_F);
+    if (child == 0) {
+        sys1(SYS_exit, tid_word == sys0(SYS_getpid) ? 0 : 1);
+    }
+    int settid = status_of(child);
+    check("CLONE_CHILD_SETTID alone", child > 0 && settid == 0, child);
+
+    r = sys4(SYS_wait4, -1, 0, -1, 0);
+    check("wait4 with unknown options", r == -EINVAL, r);
+    r = sys4(SYS_wait4, -2147483648L, 0, 0, 0);
+    check("wait4 of INT_MIN", r == -ESRCH, r);
+
+    sys2(SYS_prctl, PR_SET_CHILD_SUBREAPER, 1);
+    child = sys0(SYS_fork);
+    if (child == 0) {
+        int flag = 1;
+        sys2(SYS_prctl, PR_GET_CHILD_SUBREAPER, &flag);
+        sys1(SYS_exit, flag);
+    }
+    int inherited = status_of(child);
+    sys2(SYS_prctl, PR_SET_CHILD_SUBREAPER, 0);
+    check("a fork's child is no subreaper", inherited == 0, inherited);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -5921,6 +6006,7 @@ int main(void) {
     test_creds();
     test_signals();
     test_signal_queue();
+    test_process_relations();
     test_futex();
     test_dev();
     test_proc();
