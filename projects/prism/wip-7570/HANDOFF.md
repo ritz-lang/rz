@@ -14,3 +14,7 @@ Shots: test_shoot7570.ritz writes `s<W>x<H>.rgba`; `png.py` turns them into PNG.
 a saved copy of a greeter test file from 19:56Z.
 Read ONE small shot per turn, scaled down: reading several PNGs at once overflowed the 1 MiB
 message buffer and appears to be what killed the turns at 20:46Z, 21:16Z and 21:32Z.
+
+The shot test hard-codes `/home/aaron/.cache/adele-tmp/ritz-task-7570/` and reads `indium.xrgb` there.
+Regenerate it on a new box (checked byte-identical):
+`python3 projects/indium/tools/prism_art.py xrgb projects/indium/assets/indium.png $TMPDIR/indium.xrgb`
