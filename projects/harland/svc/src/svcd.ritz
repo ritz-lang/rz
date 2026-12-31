@@ -37,7 +37,7 @@
 #
 # svcd serves `svcd.admin` (src/svc_admin.ritz, src/svcd_admin.ritz) and
 # carries out the requests `svc` sends there one at a time. A client needs a
-# capability to connect, and the swap right in it to be heard. A rehearsal
+# capability to connect, and the right its request takes in it. A rehearsal
 # (src/svcd_trial.ritz) starts svcd's copy of the candidate
 # binary in a sandbox job of its own, with a copy of the live service's
 # state when asked, and records the copy's verdict in a ledger. A swap's
@@ -138,7 +138,9 @@ import lib.session_grants {
     SESSION_DEVICES, SessionCap, SessionDevice, USERS_RIGHTS, session_cap, source_rights,
 }
 import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_us }
-import svcd_admin { AdminRequest, Callers, answer, callers_new }
+import svcd_admin { AdminRequest, Callers, answer, callers_new, refusal_of }
+import svc_numbers { Numbers, numbers_new }
+import svc_store { load_numbers, numbers_path, save_numbers }
 import svcd_wake { earliest, park_ms }
 import svcd_overlap {
     Handoff, HandoffError, HandoverError, KernelRegistry, StandbyFault, drain,
@@ -931,6 +933,7 @@ struct Supervisor
     holdings: Holdings
     graph: Graph
     services: Vec<Service>
+    numbers: Numbers            # what a grant word for one service names it by
 
 # The services with a manifest in `dir`: those that may start are waiting
 # to, and the others are failed and named on the console.
@@ -952,7 +955,9 @@ fn supervisor_new(dir: StrView, holdings: Holdings) -> Supervisor
                 service.step(Event.GiveUp(Reason.Dependencies), 0)
             None => service.step(Event.Start(0), 0)
         services.push(service)
-    Supervisor { holdings: holdings, graph: graph, services: services }
+    Supervisor {
+        holdings: holdings, graph: graph, services: services, numbers: numbers_new(),
+    }
 
 impl Supervisor
     fn find(self: @Supervisor, name: StrView) -> Option<i64>
@@ -960,6 +965,24 @@ impl Supervisor
             if self.services[i].name().eq(name)
                 return Some(i)
         None
+
+    # Give each service its number: the one an earlier svcd of this boot
+    # kept in `dir`'s file, or a new one. When that file can't be read no
+    # service has one, so a right on one service is a right on none.
+    fn number_services(self: @&Supervisor, dir: StrView)
+        if not dir.starts_with("/")
+            return
+        let path: String = numbers_path(dir)
+        match load_numbers(path.as_view())
+            Ok(kept) => self.numbers = kept
+            Err(e) =>
+                print("[svcd] no service numbers: {path.as_view()}: {e.name()}\n")
+                return
+        for i in 0..self.services.len()
+            let _ = self.numbers.assign(self.services[i].name())
+        match save_numbers(path.as_view(), @self.numbers)
+            Ok(_) => pass
+            Err(e) => print("[svcd] could not keep {path.as_view()}: {e.name()}\n")
 
     fn states(self: @Supervisor) -> Vec<State>
         var states: Vec<State> = vec_new<State>()
@@ -1089,16 +1112,36 @@ fn serve_requests(desk: @&Desk, sup: @&Supervisor, now_ms: i64)
         Err(why) =>
             answer(@caller, Outcome.Refused, why.as_view())
             return
+    let number: Option<u16> = match req.service_name()
+        Some(n) => sup.numbers.service_number(n)
+        None => None
+    match refusal_of(@req, asked.grant, number)
+        Some(why) =>
+            answer(@caller, Outcome.Refused, why.as_view())
+            return
+        None => pass
+    if req.user
+        answer(@caller, Outcome.Refused, "no user services")
+        return
+    match req.service_name()
+        Some(name) => serve_named(desk, sup, @req, caller, asker, name, now_ms)
+        None => answer(@caller, Outcome.Refused, "svcd can't list its services yet")
+
+# Carry out `req`, a request its caller may make, on the service `name`.
+fn serve_named(
+    desk: @&Desk, sup: @&Supervisor, req: @Request, caller: CapHandle, asker: Asker, name: StrView,
+    now_ms: i64,
+)
     match req.action
         Handover =>
-            hand_over(caller, req.service.as_view())
+            hand_over(caller, name)
             return
         _ => pass
-    let at: i64 = match sup.find(req.service.as_view())
+    let at: i64 = match sup.find(name)
         Some(i) => i
         None =>
             var why: String = string_new()
-            format_into(@&why, "svcd supervises no {req.service.as_view()}")
+            format_into(@&why, "svcd supervises no {name}")
             answer(@caller, Outcome.Refused, why.as_view())
             return
     match req.action
@@ -1109,17 +1152,19 @@ fn serve_requests(desk: @&Desk, sup: @&Supervisor, now_ms: i64)
             let line: String = status_line(sup.graph.name(at), @facts)
             answer(@caller, Outcome.Passed, line.as_view())
         Rehearse(state) =>
-            match requested_binary(@req, caller)
+            match requested_binary(req, caller)
                 Some(b) =>
                     begin_rehearsal(desk, @sup.services[at], @sup.holdings, caller, b, state)
                 None => pass
         Swap(skip) =>
             let mode: SwapMode = sup.services[at].manifest().swap
-            match asked_swap(@req, caller, asker, skip, mode)
+            match asked_swap(req, caller, asker, skip, mode)
                 Some(swap) => swap_service(desk, sup, at, @swap, now_ms)
                 None => pass
         Rollback => roll_back(sup, at, caller, asker, now_ms)
-        Handover => pass
+        Start | Enable | Disable =>
+            answer(@caller, Outcome.Refused, "svcd can't do that yet")
+        Handover | List => pass
 
 # Make the standby server of service name `name` its active one.
 fn hand_over(caller: CapHandle, name: StrView)
@@ -2013,6 +2058,7 @@ pub fn main(args: Span<StrView>) -> i32
     print("[svcd] supervising {sup.services.len()} service(s)\n")
     serve_admin(dir)
     make_binary_dir()
+    sup.number_services(dir)
     var desk: Desk = Desk {
         callers: callers_new(), ledger: ledger_new(), trials: vec_new<Trial>(),
     }

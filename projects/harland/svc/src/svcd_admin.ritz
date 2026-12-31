@@ -1,19 +1,23 @@
 # svcd_admin: svcd's side of `svcd.admin` (src/svc_admin.ritz): who has
 # connected, what each asked, and the verdicts.
 #
-# A client without ADMIN_SWAP is refused as it connects, before anything it
-# sent is read. Any other has PATIENCE_MS to send its request and then waits
+# A client whose grant word has no right is refused as it connects, before
+# anything it sent is read, and one without its request's right once that is
+# read (refusal_of). A client has PATIENCE_MS to send its request and then waits
 # its turn: svcd carries out one request at a time, in the order they came,
 # and skips one whose client has left.
 
 import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.ipc { Client, MSG_MAX_PAYLOAD, Message, WAIT_ENDPOINTS_MAX, Watch, recv, send }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
-import svc_admin { ADMIN_SWAP, MSG_REQUEST, MSG_VERDICT }
+import svc_admin {
+    MSG_BODY, MSG_REQUEST, MSG_VERDICT, allows, body_chunk, holds_a_right, missing_right,
+}
 import svc_rehearse { Outcome, Request, parse_request }
 import svcd_wake { earliest }
 
@@ -26,6 +30,7 @@ pub const CALLERS_MAX: i64 = WAIT_ENDPOINTS_MAX
 # A client that has not sent its request.
 struct Silent
     channel: CapHandle
+    grant: u32                  # the grant word it connected with
     until_ms: i64               # when svcd gives up on it
 
 # A client's request, or why it is refused, and the channel its verdict
@@ -34,6 +39,7 @@ pub struct AdminRequest
     channel: CapHandle
     request: Result<Request, String>
     asker: u32                  # the pid that sent it
+    grant: u32                  # the grant word it connected with
 
 # The clients of `svcd.admin`.
 pub struct Callers
@@ -69,17 +75,19 @@ impl Callers
         for i in 0..self.silent.len()
             let _ = watch.add_endpoint(@self.silent.get(i).channel)
 
-    # Take `client`, which connected at `now_ms`, or refuse it: one without
-    # the swap right, or one more than there is room for, since a wait can
+    # Take `client`, which connected at `now_ms`, or refuse it: one with
+    # no right at all, or one more than there is room for, since a wait can
     # bring several at once.
     pub fn admit(self: @&Callers, client: @Client, now_ms: i64)
-        if (client.grant & ADMIN_SWAP) == 0
-            answer(@client.channel, Outcome.Refused, "the caller has no swap right")
+        if not holds_a_right(client.grant)
+            answer(@client.channel, Outcome.Refused, "the caller has no right to ask svcd")
             return
         if not self.has_room()
             answer(@client.channel, Outcome.Refused, "svcd has too many callers: ask again")
             return
-        self.silent.push(Silent { channel: client.channel, until_ms: now_ms + PATIENCE_MS })
+        self.silent.push(Silent {
+            channel: client.channel, grant: client.grant, until_ms: now_ms + PATIENCE_MS,
+        })
 
     # Read the requests that have come by `now_ms`; let go of the clients
     # that left, or said nothing in time.
@@ -91,6 +99,7 @@ impl Callers
                 Asks(request, asker) =>
                     let asked = AdminRequest {
                         channel: caller.channel, request: request, asker: asker,
+                        grant: caller.grant,
                     }
                     self.asked.push(asked)
                 Quiet =>
@@ -140,12 +149,34 @@ pub fn request_in(msg: @Message) -> Result<Request, String>
         Ok(request) => Ok(request)
         Err(e) => Err(e.describe())
 
+# Why a caller whose grant word is `grant` may not make `req`, a request
+# about the service numbered `number`, None for a name svcd numbers none for;
+# None when it may.
+pub fn refusal_of(req: @Request, grant: u32, number: Option<u16>) -> Option<String>
+    # A user service's name is its session's, so no number of the system's is its.
+    let service: Option<u16> = if req.user then None else number
+    if allows(grant, req.rights(), service)
+        return None
+    Some(missing_right(req.rights(), req.service_name()))
+
 # The message that carries verdict `line`, cut short when it is too long.
 pub fn verdict_message(line: StrView) -> Message
     var msg: Message = Message.new(MSG_VERDICT)
     if not msg.set_text(line)
         let _ = msg.set_text(line.take(MSG_MAX_PAYLOAD))
     msg
+
+# Send `text`, whole lines, ahead of the verdict on `channel`. An Err when
+# the client's queue is full or it has left; what was sent stays sent.
+pub fn send_body(channel: @CapHandle, text: StrView) -> Result<(), Errno>
+    var left: StrView = text
+    while left.len > 0
+        let chunk: StrView = body_chunk(left)
+        var msg: Message = Message.new(MSG_BODY)
+        let _ = msg.set_text(chunk)
+        send(channel, @msg)?
+        left = left.skip(chunk.len)
+    Ok(())
 
 # Answer the request that came on `channel` and close it. A client that has
 # left misses its verdict, which is on svcd's console too.
