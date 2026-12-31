@@ -11,7 +11,8 @@ import lib.cloneask {
     CLONE_VFORK, CLONE_VM, CloneReject, ForkAsk, ForkMemory,
 }
 import lib.futex { restarted_wait_ns,
-    decode_futex, free_rows, has_waiter, park_entry, park_waiter, take_woken, pi_handoff,
+    decode_futex, free_rows, has_waiter, park_entry, park_vector, park_waiter, take_woken,
+    pi_handoff, WaitvSource,
     pi_lock, plan_requeue, plan_wake,
     word_matches, FutexCmd, FutexReject, MoveCount, PiLock, Waiter, FUTEX_BITSET_ANY,
     FUTEX_OWNER_DIED, FUTEX_WAITERS, WaitvEntry,
@@ -449,4 +450,54 @@ fn test_waitv_entries_as_linux_checks_them() -> i32
     big.val = 0x100000000
     assert not big.matches(0), "a value past u32 never matches"
     assert entry(2, 0x1000).matches(0), "the value"
+    0
+
+# A futex_waitv vector as a test gives it: entry i is word keys[i], or
+# fails with errno fails_with at entry fail_at.
+struct Vector
+    keys: [3]u64
+    fail_at: i64
+    fails_with: i64
+
+impl WaitvSource for Vector
+    fn key_of(self: @&Vector, i: i64) -> Result<u64, i64>
+        if i == self.fail_at
+            return Err(self.fails_with)
+        Ok(self.keys[i])
+
+const EAGAIN_ERRNO: i64 = -11
+
+[[test]]
+fn test_a_vector_that_fails_part_way_leaves_no_row_parked() -> i32
+    var rows: [4]Waiter = [Waiter {}, Waiter {}, Waiter {}, Waiter {}]
+    assert park_waiter(@rows, 9, WORD, FUTEX_BITSET_ANY, 0).is_some(), "a plain waiter on WORD"
+    var vector: Vector = Vector { keys: [WORD, OTHER, 0x3000], fail_at: 1, fails_with: EAGAIN_ERRNO }
+    match park_vector(@rows, 5, 0, 3, @&vector)
+        Ok(_) => assert false, "entry 1 changed"
+        Err(e) => assert e == EAGAIN_ERRNO, "its errno"
+    assert free_rows(@rows) == 3, "entry 0's row is gone again"
+    var out: [4]i64 = [0; 4]
+    assert plan_wake(@rows, WORD, 1, 0, false, @out) == 1, "one wake"
+    assert out[0] == 9, "the plain waiter takes it, not a stale row"
+    0
+
+[[test]]
+fn test_a_vector_parks_each_entry_with_its_index() -> i32
+    var rows: [4]Waiter = [Waiter {}, Waiter {}, Waiter {}, Waiter {}]
+    var vector: Vector = Vector { keys: [WORD, OTHER, 0x3000], fail_at: -1, fails_with: 0 }
+    assert park_vector(@rows, 5, 0, 3, @&vector).is_ok(), "parked"
+    var out: [4]i64 = [0; 4]
+    assert plan_wake(@rows, 0x3000, 1, 0, false, @out) == 1, "woken on entry 2"
+    assert take_woken(@rows, 5).unwrap_or(-1) == 2, "entry 2"
+    0
+
+[[test]]
+fn test_one_wake_reaches_every_row_when_its_list_holds_them_all() -> i32
+    var rows: [4]Waiter = [Waiter {}, Waiter {}, Waiter {}, Waiter {}]
+    var vector: Vector = Vector { keys: [WORD, WORD, WORD], fail_at: -1, fails_with: 0 }
+    assert park_vector(@rows, 5, 0, 3, @&vector).is_ok(), "one task, three rows on WORD"
+    assert park_waiter(@rows, 6, WORD, FUTEX_BITSET_ANY, 0).is_some(), "and another task"
+    var out: [4]i64 = [0; 4]
+    assert plan_wake(@rows, WORD, 2147483647, 0, false, @out) == 4, "a list as long as the rows"
+    assert out[3] == 6, "the other task wakes too"
     0

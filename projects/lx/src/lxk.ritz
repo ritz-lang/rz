@@ -242,9 +242,9 @@ import lib.memplan {
 import lib.cloneask { CLONE_THREAD, decode_clone, decode_fork, ForkAsk, ForkMemory }
 import lib.futex {
     restarted_wait_ns,
-    decode_futex, free_rows, has_waiter, park_entry, park_waiter, pi_handoff, pi_lock,
+    decode_futex, has_waiter, park_vector, park_waiter, pi_handoff, pi_lock,
     plan_requeue, plan_wake, take_woken, word_matches, FutexCmd, MoveCount, PiLock, Waiter,
-    WaitvEntry, FUTEX_BITSET_ANY, FUTEX_TID_MASK, FUTEX_WAITV_MAX, WAITV_ENTRY_BYTES,
+    WaitvEntry, WaitvSource, FUTEX_BITSET_ANY, FUTEX_TID_MASK, FUTEX_WAITV_MAX, WAITV_ENTRY_BYTES,
 }
 import lib.epoll {
     EpollTable, Watch, EPOLL_CLOEXEC, EPOLL_CTL_DEL, EPOLL_EVENT_BYTES, EPOLL_WATCH,
@@ -12124,6 +12124,18 @@ fn waitv_entry(waiters: u64, i: i64) -> Result<WaitvEntry, i64>
         reserved: i32_at(@raw, 20) as u32,
     })
 
+# The futex_waitv vector at `waiters` in the guest's memory. Another vCPU
+# may change it between reads, so each entry is checked as it is parked.
+struct GuestVector
+    waiters: u64
+
+impl WaitvSource for GuestVector
+    fn key_of(self: @&GuestVector, i: i64) -> Result<u64, i64>
+        let entry: WaitvEntry = waitv_entry(self.waiters, i)?
+        if not entry.valid()
+            return Err(EINVAL)
+        waitv_key(@entry)
+
 # The key of `entry`'s word, its value checked: EAGAIN when the word no
 # longer holds it.
 fn waitv_key(entry: @WaitvEntry) -> Result<u64, i64>
@@ -12159,24 +12171,10 @@ fn linux_futex_waitv(waiters: u64, count: u64, flags: u64, timeout: u64, clock: 
             Err(e) => return e
         if not entry.valid()
             return EINVAL
-    for i in 0..n
-        let entry: WaitvEntry = match waitv_entry(waiters, i)
-            Ok(e) => e
-            Err(e) => return e
-        match waitv_key(@entry)
-            Ok(_) => pass
-            Err(e) => return e
-    if free_rows(g_fwait) < n
-        return ENOMEM
-    let rank: i64 = g_run[g_cur].sched.rank()
-    for i in 0..n
-        let entry: WaitvEntry = match waitv_entry(waiters, i)
-            Ok(e) => e
-            Err(e) => return e
-        let key: u64 = match waitv_key(@entry)
-            Ok(k) => k
-            Err(e) => return e
-        let _row: Option<i64> = park_entry(g_fwait, g_cur, key, FUTEX_BITSET_ANY, rank, i)
+    var vector: GuestVector = GuestVector { waiters: waiters }
+    match park_vector(g_fwait, g_cur, g_run[g_cur].sched.rank(), n, @&vector)
+        Ok(_) => pass
+        Err(e) => return e
     wait_for_wake()
     if wait_ns > 0
         g_sleep_ms = ms_of_ns(wait_ns)
@@ -20954,7 +20952,8 @@ fn carve_rows(gpa: u64, tasks: i64)
     at += (waiters as u64) * (sizeof(Waiter) as u64)
     g_wait_rows = span_from_ptr<WaitRow>(at as *WaitRow, tasks)
     at += (tasks as u64) * (sizeof(WaitRow) as u64)
-    g_wake_ids = span_from_ptr<i64>(at as *i64, tasks)
+    # One wake may take every waiter row.
+    g_wake_ids = span_from_ptr<i64>(at as *i64, waiters)
 
 # The setup's binds into g_binds. False when one does not read or fit.
 fn adopt_binds(setup_page: Span<u8>) -> bool
