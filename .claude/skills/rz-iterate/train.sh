@@ -463,7 +463,7 @@ main() {
         got="$(git -C "$repo" rev-parse FETCH_HEAD)"
         [ "$got" = "$5" ] || { echo "error: origin $4 is $got, not the train tip $5" >&2; exit 1; }
         if [ -e "$wt/.git" ]; then git -C "$wt" checkout -q -f --detach "$5"
-        else git -C "$repo" worktree add -q --detach "$wt" "$5"; fi
+        else rz_worktree "$repo" add -q --detach "$wt" "$5"; fi
         # The venv against the tip's lock: `free` checked it
         # for gate --next's pick; this catches a host named outright, or one
         # whose venv changed since.
@@ -527,7 +527,7 @@ EOF
 remote() {
     local host="$1"; shift
     # shellcheck disable=SC2086  # $SSH is a command line
-    $SSH "$host" "bash -l -s -- $(printf '%q ' "$@")" <<<"$(declare -f rz_venv_path \
+    $SSH "$host" "bash -l -s -- $(printf '%q ' "$@")" <<<"$(declare -f rz_venv_path rz_worktree \
         rz_host_env_load rz_budget_scale_ok rz_gate_slots rz_train_free \
         rz_lock_pins rz_venv_drift)
 $REMOTE_SH"
@@ -785,7 +785,7 @@ cmd_prune_refs() {
 
 ensure_worktree() {
     if [[ ! -e "$WT/.git" ]]; then
-        git -C "$MAIN_WT" worktree add -q --detach "$WT" "$1"
+        rz_worktree "$MAIN_WT" add -q --detach "$WT" "$1"
     fi
 }
 

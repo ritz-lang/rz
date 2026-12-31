@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -432,6 +433,75 @@ def test_remote_sh_start_refuses_a_ref_that_is_not_the_sha(fake_ssh, tmp_path, m
     monkeypatch.setenv("HOME", str(tmp_path))
     rc, out = fake_ssh("h", "start", "main", "0" * 40, "", "t-shard1", "true")
     assert rc != 0 and "not " + "0" * 40 in out
+
+
+# A `git` that writes `+` and `-` around each `worktree` command, slowly:
+# two that overlap leave `++` in the log.
+GIT_SHIM = """\
+#!/usr/bin/env bash
+case " $* " in *" worktree "*) ;; *) exec "$T_GIT" "$@" ;; esac
+echo + >> "$T_LOG"; sleep 0.2; "$T_GIT" "$@"; rc=$?; echo - >> "$T_LOG"; exit $rc
+"""
+
+
+def _repo_with_origin(path: Path) -> str:
+    """A one-commit repository, with a ci_local.py that passes, that is its
+    own origin; its HEAD."""
+    git = ["git", "-C", str(path), "-c", "user.name=t", "-c", "user.email=t@t"]
+    (path / "projects/ritz/tools").mkdir(parents=True)
+    (path / "projects/ritz/tools/ci_local.py").write_text("")
+    subprocess.run(["git", "init", "-q", "-b", "gated", str(path)], check=True)
+    subprocess.run([*git, "add", "-A"], check=True)
+    subprocess.run([*git, "commit", "-q", "-m", "x"], check=True)
+    subprocess.run([*git, "remote", "add", "origin", str(path)], check=True)
+    return subprocess.run([*git, "rev-parse", "HEAD"], check=True,
+                          capture_output=True, text=True).stdout.strip()
+
+
+@pytest.mark.integration
+def test_local_and_remote_shards_on_one_repository_never_overlap_worktree_commands(
+        fake_ssh, tmp_path, monkeypatch):
+    """Shard 0 and a shard on a host sharing its clone add and remove worktrees
+    of one repository.  git makes `.git/worktrees` for the first and deletes
+    it with the last, so unlocked, one can lose its add ("fatal: Invalid path
+    '.git/worktrees'"); every add and remove takes the repository's lock."""
+    bin_, log, repo = tmp_path / "bin", tmp_path / "wt.log", tmp_path / "repo"
+    bin_.mkdir()
+    (bin_ / "git").write_text(GIT_SHIM)
+    (bin_ / "git").chmod(0o755)
+    sha = _repo_with_origin(repo)
+    monkeypatch.setenv("T_GIT", shutil.which("git"))
+    monkeypatch.setenv("T_LOG", str(log))
+    monkeypatch.setenv("PATH", f"{bin_}:{os.environ['PATH']}")
+    monkeypatch.setenv("RZ_SHARD_REPO", str(repo))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    local = shard_gate.LocalRunner([], tmp_path / "scratch", root=repo)
+
+    threads = [threading.Thread(target=local, args=(LOCAL, [], f"s{k}")) for k in range(2)]
+    threads.append(threading.Thread(target=fake_ssh,
+                                    args=("h", "start", "gated", sha, "", "t-shard1", "true")))
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    marks = "".join(log.read_text().split())
+    assert marks == "+-" * 5  # 2 local adds and removes, the remote add
+
+
+@pytest.mark.unit
+def test_every_scripted_worktree_command_takes_the_repositorys_lock():
+    """`git worktree add/remove/prune` in the repo's scripts all go through
+    the one lock, `<git common dir>/rz-worktree.lock`: one without it can
+    delete `.git/worktrees` under another's add."""
+    scripts = [".claude/skills/rz-iterate/run-gate.sh", ".claude/skills/rz-iterate/train.sh",
+               ".claude/skills/ritz-review/gitea_review.py", "projects/ritz/tools/shard_gate.py"]
+    bare = re.compile(r"""(?<!_)git(\s+-C\s+\S+)?\s+worktree\s+(add|remove|prune)\b"""
+                      r"""|["']worktree["'],\s*["'](add|remove|prune)["']""")
+    unlocked = [f"{rel}:{n}: {line.strip()}"
+                for rel in scripts
+                for n, line in enumerate((shard_gate.REPO / rel).read_text().splitlines(), 1)
+                if bare.search(line) and not line.lstrip().startswith("#")]
+    assert unlocked == []
 
 
 # --------------------------------------------------------------------------

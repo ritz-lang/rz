@@ -137,7 +137,8 @@
 #     has a slot the unit runs `git worktree add --detach
 #     <gate dir>/.trees/<unit> <sha>`, runs the command there, and removes
 #     the checkout on exit (trap; a run killed outright leaves one that the
-#     unit's next run clears).  The
+#     unit's next run clears), each under the repository's worktree lock
+#     (rz_worktree, host-env.sh).  The
 #     build caches that matter are outside the tree (the CAS in
 #     ~/.cache/ritz), and the gate wipes ritz1/build anyway, so the checkout
 #     costs about a second.  The log lists the worktree's ignored or
@@ -857,9 +858,9 @@ untree() {
         python3 "$RZ_TREE/projects/ritz/cas.py" forget-tree "$RZ_TREE" "$RZ_TMPDIR" >&2 \
             || echo "warning: forget-tree $RZ_TREE failed; cas.py gc will evict it" >&2
     fi
-    git worktree remove --force "$RZ_TREE" >/dev/null 2>&1
+    rz_worktree . remove --force "$RZ_TREE" >/dev/null 2>&1
     rm -rf "$RZ_TREE"
-    git worktree prune
+    rz_worktree . prune
     # The gate's TMPDIR.  A test may leave a read-only dir, or one with no
     # read/search bit (mode 000) that `chmod -R u+w` can't descend into.
     chmod -R u+rwx "$RZ_TMPDIR" 2>/dev/null
@@ -953,7 +954,7 @@ echo "SLOT=$s START $(date -Is)" >> "$RZ_LOG"
 untree
 t0=$(date +%s)
 if ! { mkdir -p "$(dirname "$RZ_TREE")" \
-        && git worktree add -q --detach "$RZ_TREE" "$RZ_SHA" >> "$RZ_LOG" 2>&1; }; then
+        && rz_worktree . add -q --detach "$RZ_TREE" "$RZ_SHA" >> "$RZ_LOG" 2>&1; }; then
     echo "SETUP ERROR: could not check out $RZ_SHA into $RZ_TREE" >> "$RZ_LOG"
     rc=2
     tree_now="$RZ_SHA"
@@ -1000,8 +1001,8 @@ echo "EXIT=$rc" >> "$RZ_LOG"
 EOF
 # By path, never as `bash -c "$INNER"` (see the header).
 SCRIPT="${LOG%.log}.unit.sh"
-# The lock check's helpers (host-env.sh) go first: the unit sources nothing.
-{ declare -f rz_lock_pins rz_venv_drift; printf '%s\n' "$INNER"; } > "$SCRIPT"
+# The lock check's helpers and rz_worktree (host-env.sh) go first: the unit sources nothing.
+{ declare -f rz_lock_pins rz_venv_drift rz_worktree; printf '%s\n' "$INNER"; } > "$SCRIPT"
 
 # The unit's build step (scripts/toolchain-build.sh) resolves the seed from
 # these too, so a gate with a mirror builds seeded rather than falling back

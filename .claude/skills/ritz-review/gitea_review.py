@@ -378,6 +378,14 @@ def git(*args: str, env=None) -> str:
     return r.stdout
 
 
+def worktree_git(*args: str) -> subprocess.CompletedProcess:
+    """`git worktree <args>` under the repository's worktree lock
+    (host-env.sh's rz_worktree), which every scripted add and remove takes."""
+    common = git("rev-parse", "--path-format=absolute", "--git-common-dir").strip()
+    return subprocess.run(["flock", f"{common}/rz-worktree.lock", "git", "-C", str(ROOT),
+                           "worktree", *args], capture_output=True, text=True)
+
+
 def have_commit(sha: str) -> bool:
     return subprocess.run(["git", "-C", str(ROOT), "cat-file", "-e", f"{sha}^{{commit}}"],
                           capture_output=True).returncode == 0
@@ -480,7 +488,9 @@ def prepare(change, head_sha: str) -> tuple:
     worktree = None
     if head_sha:
         worktree = prepared / "head"
-        git("worktree", "add", "--detach", "--quiet", str(worktree), head_sha)
+        add = worktree_git("add", "--detach", "--quiet", str(worktree), head_sha)
+        if add.returncode != 0:
+            raise Failure(f"git worktree failed: {add.stderr.strip()[:300]}")
     else:
         (prepared / "head").symlink_to(ROOT, target_is_directory=True)
     return prepared, worktree
@@ -488,8 +498,7 @@ def prepare(change, head_sha: str) -> tuple:
 
 def cleanup(prepared: Path, worktree) -> None:
     if worktree is not None:
-        subprocess.run(["git", "-C", str(ROOT), "worktree", "remove", "--force", str(worktree)],
-                       capture_output=True)
+        worktree_git("remove", "--force", str(worktree))
     shutil.rmtree(prepared, ignore_errors=True)
 
 

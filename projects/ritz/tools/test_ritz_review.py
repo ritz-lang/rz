@@ -787,6 +787,23 @@ def check_a_change_with_no_ritz_never_starts_the_model(monkeypatch):
     assert review["verdict"] == "ACCEPT" and review["findings"] == [] and len(files) == 1
 
 
+def check_the_head_is_checked_out_and_removed_under_the_worktree_lock(monkeypatch, tmp_path):
+    repo = tmp_path / "repo"
+    git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    head = subprocess.run([*git, "rev-parse", "HEAD"], check=True, capture_output=True,
+                          text=True).stdout.strip()
+    monkeypatch.setattr(bot, "ROOT", repo)
+    monkeypatch.setattr(bot.triage, "triage", lambda root, change: None)
+    monkeypatch.setattr(bot.triage, "render", lambda t: "")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    prepared, worktree = bot.prepare(triage.Change("x", SHA_A, head, DIFF), head)
+    assert (worktree / ".git").is_file() and (repo / ".git/rz-worktree.lock").exists()
+    bot.cleanup(prepared, worktree)
+    assert not prepared.exists() and not (repo / ".git/worktrees").exists()
+
+
 def check_the_model_is_started_with_read_only_tools_and_no_credential_on_its_command_line(monkeypatch, tmp_path):
     seen = {}
 
@@ -1027,6 +1044,10 @@ def test_the_model_run(monkeypatch, tmp_path):
         check_the_model_is_started_with_read_only_tools_and_no_credential_on_its_command_line(m, _sub(tmp_path, "the_model_is_started_wit"))
     with monkeypatch.context() as m:
         check_a_failed_model_run_is_a_failure_not_an_empty_review(m, _sub(tmp_path, "a_failed_model_run_is_a_"))
+
+@pytest.mark.integration
+def test_the_head_is_checked_out_and_removed_under_the_worktree_lock(monkeypatch, tmp_path):
+    check_the_head_is_checked_out_and_removed_under_the_worktree_lock(monkeypatch, tmp_path)
 
 @pytest.mark.unit
 def test_the_rule_books_wiring():

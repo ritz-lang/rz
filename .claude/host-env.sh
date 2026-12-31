@@ -206,6 +206,18 @@ rz_venv_path() {
     echo "$p"
 }
 
+# rz_worktree <repo> <args...>: `git -C <repo> worktree <args>` under the
+# repository's lock, <git common dir>/rz-worktree.lock, which every scripted
+# worktree add, remove and prune takes (shard_gate.py's WORKTREE_LOCK): git
+# makes `.git/worktrees` for a repo's first worktree and deletes it with the
+# last, so an unlocked remove can delete it under another's add.  Self-
+# contained: train.sh sends it to a host with `declare -f`.
+rz_worktree() {
+    local repo="$1"; shift
+    flock "$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)/rz-worktree.lock" \
+        git -C "$repo" worktree "$@"
+}
+
 # rz_gate_slots: print "<slots> <train slots>" for this host: RZ_GATE_SLOTS and
 # RZ_TRAIN_SLOTS from the environment, else host.env, else 1 and 0.  Returns 2 with a message if host.env is malformed, a value is not a
 # whole number, or the train slots would leave room gates none.  Reads

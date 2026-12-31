@@ -50,6 +50,7 @@ they can't pass for the gate's.  The job sections stay as they are, so
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import math
 import os
@@ -86,6 +87,12 @@ SSH_FAILS = 5
 WAIT_SLICE_S = 540
 DEFAULT_MARGIN_S = 900
 _IDENTITY = re.compile(r"^[A-Z][A-Z0-9_]*=")
+# In a repository's common git dir: held around every `git worktree add`,
+# `remove` and `prune` the repo's scripts run (run-gate.sh and train.sh take
+# it through host-env.sh's rz_worktree).  git makes `.git/worktrees` for the
+# first worktree and deletes it with the last, so an unlocked remove can
+# delete it under another's add.
+WORKTREE_LOCK = "rz-worktree.lock"
 
 
 @dataclass
@@ -232,6 +239,18 @@ def _read_verdicts(text: str) -> dict[str, str] | None:
     return {str(j): str(v) for j, v in jobs.items()} if isinstance(jobs, dict) else None
 
 
+def worktree_git(root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    """`git -C root worktree <args>` under root's WORKTREE_LOCK."""
+    common = subprocess.run(["git", "-C", str(root), "rev-parse", "--path-format=absolute",
+                             "--git-common-dir"], capture_output=True, text=True)
+    if common.returncode != 0:
+        return common
+    with open(Path(common.stdout.strip()) / WORKTREE_LOCK, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return subprocess.run(["git", "-C", str(root), "worktree", *args],
+                              capture_output=True, text=True)
+
+
 class LocalRunner:
     """A shard here: ci_local in a worktree of its own, so two local runs
     (shard 0 and a rerun) never share a tree."""
@@ -243,9 +262,7 @@ class LocalRunner:
         wt = self.scratch / label
         res = self.scratch / f"{label}.results.json"
         logf = self.scratch / f"{label}.log"
-        add = subprocess.run(["git", "-C", str(self.root), "worktree", "add", "-q",
-                              "--detach", str(wt), "HEAD"],
-                             capture_output=True, text=True)
+        add = worktree_git(self.root, "add", "-q", "--detach", str(wt), "HEAD")
         if add.returncode != 0:
             return ShardRun(LOCAL, jobs, None, None, add.stderr,
                             "could not check out a worktree here")
@@ -258,8 +275,7 @@ class LocalRunner:
             verdicts = _read_verdicts(res.read_text()) if res.is_file() else None
             return ShardRun(LOCAL, jobs, verdicts, rc, logf.read_text(errors="replace"), None)
         finally:
-            subprocess.run(["git", "-C", str(self.root), "worktree", "remove", "--force", str(wt)],
-                           capture_output=True)
+            worktree_git(self.root, "remove", "--force", str(wt))
             shutil.rmtree(wt, ignore_errors=True)
 
 
@@ -274,6 +290,12 @@ class LocalRunner:
 # `exit` runs ~/.bash_logout, whose failing clear_console turned every
 # exit code into 1.
 REMOTE_SH = r'''
+# git worktree <args> in repository $1 under its lock (WORKTREE_LOCK).
+rz_worktree() {
+    local repo="$1"; shift
+    flock "$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)/rz-worktree.lock" \
+        git -C "$repo" worktree "$@"
+}
 main() {
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
     local verb="$1"; shift
@@ -285,7 +307,7 @@ main() {
         got="$(git -C "$repo" rev-parse FETCH_HEAD)"
         [ "$got" = "$2" ] || { echo "error: origin $1 is $got, not $2" >&2; exit 1; }
         if [ -e "$wt/.git" ]; then git -C "$wt" checkout -q -f --detach "$2"
-        else git -C "$repo" worktree add -q --detach "$wt" "$2"; fi
+        else rz_worktree "$repo" add -q --detach "$wt" "$2"; fi
         # shellcheck source=/dev/null
         source "$wt/.claude/host-env.sh"
         PATH="$(rz_venv_path "$PATH")"; export PATH
