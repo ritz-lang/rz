@@ -495,6 +495,23 @@ SESSION = [
     ("echo '#!/tmp/args.sh' > /tmp/nested.sh ; /tmp/nested.sh ; echo nested=$?",
      "a script whose #! program is a script is refused by name",
      lambda ls: _listing(ls) == [NESTED_REFUSAL, "nested=126"]),
+    # Compound commands: in the shell itself, then where it has no fork and a
+    # child rzsh runs them (a pipeline's stage, a redirection, `$(...)`), with
+    # the shell's arguments.
+    ("set -- a b; until false; do echo $#; shift || break; done",
+     "a loop runs in the shell and `break` ends it",
+     lambda ls: _listing(ls) == ["2", "1", "0", "rzsh: shift: shift count out of range"]),
+    ("if cat /no/such-rzsh; then echo yes; else echo no; fi 2> /dev/null", "`if` takes its else",
+     _only("no")),
+    ("set -- a b; until false; do echo x$#; shift || break; done 2> /dev/null | tr x X",
+     "a loop is a pipeline's first stage, with the arguments",
+     lambda ls: _listing(ls) == ["X2", "X1", "X0"]),
+    ("echo in | while true; do cat; break; done", "and its last", _only("in")),
+    ("while true; do echo looped; break; done > /tmp/loop-check; cat /tmp/loop-check",
+     "a redirection takes a loop's output", _only("looped")),
+    ("set -- a b; echo $(until false; do echo $2$1; break; done)", "a loop in `$(...)`",
+     _only("ba")),
+    ("rm /tmp/loop-check", "rm removes the loop's file", _no_error("rm:")),
     ("rm /tmp/src.env /tmp/args.sh /tmp/nested.sh", "rm removes the env file and the scripts",
      _no_error("rm:")),
     # The staged coreutils do real work on the guest, not just appear in
@@ -870,6 +887,21 @@ def tty_session(con: "Console", timeout: float) -> int:
         out = con.expect(PROMPT, timeout)
         fails += _ok(out is not None and "130" in _lines(before_prompt(out)),
                      f"{what} killed by Ctrl-C exits 130", out)
+
+    # Ctrl-C ends a loop, whether it stops the command the loop runs or,
+    # with builtins alone, is a key the shell reads between turns.
+    for cmd, what in (("while true; do sleep 1; done", "a loop of commands"),
+                      ("while pwd; do pwd; done > /dev/null", "a redirected loop"),
+                      ("while echo; do echo turn; done", "a loop of builtins")):
+        con.type_line(cmd)
+        time.sleep(2.0)
+        con.type_bytes(b"\x03")
+        out = con.expect(PROMPT, timeout)
+        fails += _ok(out is not None, f"Ctrl-C ends {what} and rzsh prompts", None)
+        con.type_line("echo $?")
+        out = con.expect(PROMPT, timeout)
+        fails += _ok(out is not None and "130" in _lines(before_prompt(out)),
+                     f"{what} ended by Ctrl-C exits 130", out)
 
     # Ctrl-C during a long-running program: spin computes in ring 3 and
     # never enters the kernel, so COM1's interrupt must kill it.

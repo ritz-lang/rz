@@ -3,10 +3,11 @@
 adele writes its state file once per pass of its room loop, and a pass can
 hold a read slice, so the session can reach the file after steven's turn
 starts. projects/indium/tools/adele_session.py renders adele_live/script.json's
-@WAIT_FOR_SESSION@ into LIVE_WAIT_TRIES `rg -q LIVE_SESSION ... || sleep 1`
-tries before the read, and its boot check wants LIVE_WORKING in what was read.
+@WAIT_FOR_SESSION@ into an `until rg -q LIVE_SESSION ...; do ... done` loop
+before the read, which ends after LIVE_WAIT_TRIES turns, and its boot check
+wants LIVE_WORKING in what was read.
 
-This pins that shape without a build or a boot. How rzsh runs such tries (a
+This pins that shape without a build or a boot. How rzsh runs such a loop (a
 late session is read, a missing one still reads as missing) is tested in
 projects/rzsh/test/test_shell.ritz.
 """
@@ -35,14 +36,15 @@ def test_the_live_turn_reads_the_state_after_a_bounded_wait_for_the_session():
     s = _adele_session()
     calls = s.live_script()["MEND"]
     command = next(c["input"]["command"] for c in calls if c["name"] == "Bash")
-    try_ = f"rg -q '{s.LIVE_SESSION}' adele.state || sleep 1"
+    turns = " ".join(str(n) for n in range(1, s.LIVE_WAIT_TRIES + 1))
+    wait = (f"set -- {turns}; until rg -q '{s.LIVE_SESSION}' adele.state; "
+            "do shift || break; sleep 1; done")
 
     assert s.LIVE_WAIT_MARK not in command, command
     assert 1 < s.LIVE_WAIT_TRIES <= 30, s.LIVE_WAIT_TRIES
-    assert command.count(try_) == s.LIVE_WAIT_TRIES, command
-    assert command.endswith("; ".join([try_] * s.LIVE_WAIT_TRIES) + "; cat adele.state"), command
+    assert command.endswith(f"; {wait}; cat adele.state"), command
 
-    # The tries and the boot check read the session with the one regex.
+    # The loop and the boot check read the session with the one regex.
     assert s.LIVE_SESSION in s.LIVE_WORKING.pattern
     assert s.LIVE_WORKING.search('{"connected": true, "turn": "working", "session": "1798458741643"}')
     assert not s.LIVE_WORKING.search('{"connected": true, "turn": "working", "session": ""}')

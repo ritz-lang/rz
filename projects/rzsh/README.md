@@ -19,6 +19,23 @@ The shell provides basic interactive use: a prompt, command history, line editin
   and `~`, `~/path`, `~user` at the start of a word
 - Quoting (`'...'`, `"..."`, `\x`), `;` and newline lists, `&&` and `||`,
   `cmd &`, `#` comments, a backslash that joins two lines
+- `while LIST; do LIST; done`, `until LIST; do LIST; done` and
+  `if LIST; then LIST; [elif LIST; then LIST;]... [else LIST;] fi`, over as
+  many lines as they take, nested, in a pipeline, in `$(...)` and with
+  redirections after them (`done > f`). `break [N]` and `continue [N]` act on
+  the Nth loop around them. A loop's status is its last body command's, 0 if
+  the body never ran; an `if`'s is its branch's, 0 if none ran. Ctrl-C ends
+  every loop around the command it stops. With no arithmetic, a loop counts
+  with the arguments:
+
+  ```
+  set -- 1 2 3 4 5; until rg -q ready log; do shift || break; sleep 1; done
+  ```
+
+  As a stage of a pipeline, or on Harland with a redirection after it, a
+  compound command runs in a child shell: what it assigns stays there. On
+  Harland a builtin with a redirection does too, so `shift 2> f` shifts
+  nothing.
 - Command substitution, `$(...)`: split into words unless it is quoted or
   assigned; an assignment's status is its command's (`X=$(false) || ...`)
 - Redirection (`>`, `>>`, `<`; `2>file`, `2>>file`, `2>&1`, `1>&2`) and
@@ -27,12 +44,14 @@ The shell provides basic interactive use: a prompt, command history, line editin
 - External command execution via spawn-and-wait, searched in `$PATH`
   (default `/usr/local/bin:/usr/bin:/bin` on Linux, `/bin` on harland);
   exported variables and the inherited environment reach children
-- An interactive rzsh runs each line of `~/.rzshrc` before its first prompt
+- An interactive rzsh runs `~/.rzshrc` before its first prompt
 - Scripts and env files:
   - `rzsh FILE ARGS...` runs FILE with `$0` its name and ARGS as `$1`..`$9`,
     `${10}`..; `$#` counts them, `"$@"` is each one word, `"$*"` all of them
     as one word, and `shift [N]` drops the first N. Unquoted, `$@` and `$*`
     are a word per argument too: rzsh splits no expansion into fields.
+  - A file runs a command at a time, and stops at a syntax error (status 2):
+    what follows one may be the rest of a loop.
   - `. FILE [ARGS...]` (or `source`) runs FILE's lines in this shell, so its
     variables, exports and `cd` stick; ARGS, if any, are its `$1`.. for that
     run. A FILE with no `/` is read from the current directory, never looked
@@ -66,8 +85,9 @@ The shell provides basic interactive use: a prompt, command history, line editin
   ```
   export PATH=/bin:$HOME/.linux/alpine/usr/bin:$HOME/.linux/alpine/bin
   ```
-- Not supported: globbing, `` `...` ``, `$((...))`, here-docs, `if`, `for`,
-  `NAME=VALUE cmd`, a list or a builtin in the background
+- Not supported: globbing, `` `...` ``, `$((...))`, here-docs, `for`,
+  `case`, functions, `NAME=VALUE cmd`, a list, a compound command or a
+  builtin in the background
 - Directory listing via OS abstraction layer
 - Cross-platform: compiles for both Harland and Linux
 - Conditional compilation via `[[target_os]]` attributes

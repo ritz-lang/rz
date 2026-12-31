@@ -102,9 +102,10 @@ LIVE_SESSION = r'"session": "[0-9]+"'
 LIVE_WORKING = re.compile(r'"connected": true, "turn": "working", ' + LIVE_SESSION)
 # adele writes its state file once per pass of its room loop, and a pass can
 # hold a read slice (1 s), so the session can reach the file after steven's
-# turn starts. The MEND call's @WAIT_FOR_SESSION@ waits out that lag: up to
-# LIVE_WAIT_TRIES tries a second apart, each a list of its own (rzsh has no
-# loop), and a try after the session is there returns at once.
+# turn starts. The MEND call's @WAIT_FOR_SESSION@ waits out that lag: a loop
+# that looks once a second, LIVE_WAIT_TRIES times after the first look. It
+# counts with the shell's arguments: rzsh has no arithmetic, and `shift` fails
+# once none are left.
 LIVE_WAIT_TRIES = 10
 LIVE_WAIT_MARK = "@WAIT_FOR_SESSION@"
 
@@ -113,11 +114,13 @@ def live_script(path: str = LIVE_SCRIPT) -> dict:
     """adele_live/script.json, with the MEND call's wait for the session."""
     with open(path, encoding="utf-8") as f:
         script = json.load(f)
-    tries = "; ".join([f"rg -q '{LIVE_SESSION}' adele.state || sleep 1"] * LIVE_WAIT_TRIES)
+    count = " ".join(str(n + 1) for n in range(LIVE_WAIT_TRIES))
+    wait = (f"set -- {count}; until rg -q '{LIVE_SESSION}' adele.state; "
+            "do shift || break; sleep 1; done")
     marked = [c for c in script["MEND"] if LIVE_WAIT_MARK in c["input"].get("command", "")]
     if len(marked) != 1:
         raise ValueError(f"{path}: want one MEND call holding {LIVE_WAIT_MARK}, got {len(marked)}")
-    marked[0]["input"]["command"] = marked[0]["input"]["command"].replace(LIVE_WAIT_MARK, tries)
+    marked[0]["input"]["command"] = marked[0]["input"]["command"].replace(LIVE_WAIT_MARK, wait)
     return script
 PROC_NAME = 10                  # /sys/proc/table's name column; the pid is the first
 NO_TOOL = "NO_TOOL"     # the stand-in answers such a chat at once, with no tool call

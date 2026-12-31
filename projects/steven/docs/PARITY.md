@@ -115,5 +115,5 @@ code, so they come from the user's settings only.
   as `default`. `plan` and `bypassPermissions` behave as Claude Code's do,
   and settings rules can still ask for or deny any tool.
 - **Where the binary runs.** Steven runs on Linux and on Harland, where
-  Bash is rzsh: lists, pipes, redirection and `$(...)`, but no `if`,
-  `for` or globbing.
+  Bash is rzsh: lists, pipes, redirection, `$(...)`, `while`, `until` and
+  `if`, but no `for` or globbing.

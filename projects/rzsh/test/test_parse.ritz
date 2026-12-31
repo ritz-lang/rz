@@ -10,8 +10,10 @@ import ritzlib.string
 import ritzlib.strview { StrView }
 
 import src.state { ShellState, shell_state_new }
+import src.keyword { Keyword }
 import src.parse {
-    TokKind, Tokens, ItemEnd, ParseError, CommandOutput, tokenize, scan, tokens_len, tokens_kind, tokens_word,
+    TokKind, Tokens, ItemEnd, ParseError, CommandOutput, keyword_at, tokenize, scan, scan_after,
+    tokens_len, tokens_kind, tokens_word,
     tokens_fd, tokens_dup_from, tokens_drop, g_last_status, g_environ,
     vars_clear, var_set, var_lookup, var_unset, var_export, assignment_pos,
     Envp, vars_build_envp, envp_len, envp_ptr, envp_drop, passwd_home, tokenize_with
@@ -96,16 +98,14 @@ fn test_tokenize_operators() -> i32
     g_tk = @&toks
     vars_clear()
     # Operators split words even without surrounding blanks.
-    assert lex("a|b>d>>e<f", 0) == 9
-    assert word_is(0, "a")
-    assert kind_is(1, TokKind.Pipe)
-    assert word_is(2, "b")
-    assert kind_is(3, TokKind.Out)
-    assert word_is(4, "d")
-    assert kind_is(5, TokKind.Append)
-    assert word_is(6, "e")
-    assert kind_is(7, TokKind.In)
-    assert word_is(8, "f")
+    assert lex("b>d>>e<f", 0) == 7
+    assert word_is(0, "b")
+    assert kind_is(1, TokKind.Out)
+    assert word_is(2, "d")
+    assert kind_is(3, TokKind.Append)
+    assert word_is(4, "e")
+    assert kind_is(5, TokKind.In)
+    assert word_is(6, "f")
     assert next() == -1
     0
 
@@ -157,11 +157,13 @@ fn test_tokenize_descriptor_redirections() -> i32
     assert kind_is(1, TokKind.Dup)
     assert tokens_dup_from(@*g_tk, 1).is_none()
     assert word_is(2, "x")
-    # `2>&1 | cat; echo b`: the pipeline item ends at the `;`.
-    let line: StrView = "ls 2>&1 | cat; echo b"
-    assert lex(line, 0) == 4
+    # `2>&1` just before a `|`, and one at a `;`.
+    let line: StrView = "ls 2>&1 | cat 2>&1; echo b"
+    assert lex(line, 0) == 2
     assert kind_is(1, TokKind.Dup)
-    assert kind_is(2, TokKind.Pipe)
+    assert ended(ItemEnd.Piped)
+    assert lex(line, next()) == 2
+    assert kind_is(1, TokKind.Dup)
     assert lex(line, next()) == 2
     assert word_is(1, "b")
     0
@@ -496,15 +498,15 @@ fn test_tokenize_hundred_tokens() -> i32
     var toks: Tokens = tokenize("", 0, echoed)
     g_tk = @&toks
     vars_clear()
-    # 50 words alternating with 50 pipes: 100 tokens.
+    # 50 words alternating with 50 redirections: 100 tokens.
     var line: String = string_new()
     var i: i32 = 0
     while i < 50
-        line.push_str("w |")
+        line.push_str("w <")
         i += 1
     assert lex(line.as_view(), 0) == 100
     assert word_is(0, "w")
-    assert kind_is(99, TokKind.Pipe)
+    assert kind_is(99, TokKind.In)
     assert word_is(98, "w")
     # A long word: the old 2048-byte word buffer overflowed.
     line.clear()
@@ -597,7 +599,7 @@ fn test_tokenize_background_items() -> i32
     0
 
 [[test]]
-fn test_tokenize_and_or_items() -> i32
+fn test_tokenize_and_or_and_piped_items() -> i32
     var sh_state: ShellState = shell_state_new()
     sh_state.install()
     var toks: Tokens = tokenize("", 0, echoed)
@@ -607,7 +609,9 @@ fn test_tokenize_and_or_items() -> i32
     assert ended(ItemEnd.AndThen), "`&&` ends an item"
     assert lex(line, next()) == 2
     assert ended(ItemEnd.OrElse), "so does `||`"
-    assert lex(line, next()) == 4, "a single `|` does not"
+    assert lex(line, next()) == 2
+    assert ended(ItemEnd.Piped), "and a single `|`"
+    assert lex(line, next()) == 1
     assert ended(ItemEnd.Line)
     assert next() == -1
     assert lex("a'&&'b \"||\"", 0) == 2, "quoted, they are characters"
@@ -616,7 +620,7 @@ fn test_tokenize_and_or_items() -> i32
     0
 
 # A newline ends an item as `;` does, except where the command cannot be
-# over: after an operator, or a backslash.
+# over: before its first word, or after a backslash.
 [[test]]
 fn test_tokenize_newlines() -> i32
     var sh_state: ShellState = shell_state_new()
@@ -629,7 +633,8 @@ fn test_tokenize_newlines() -> i32
     assert lex(two, next()) == 2
     assert word_is(1, "b")
     let joined: StrView = "echo a |\n cat &&\n\n echo b"
-    assert lex(joined, 0) == 4, "a pipeline goes on after its `|`"
+    assert lex(joined, 0) == 2
+    assert lex(joined, next()) == 1, "a pipeline goes on after its `|`"
     assert lex(joined, next()) == 2, "blank lines before an item are skipped"
     assert word_is(1, "b")
     assert lex("echo a\\\nb \\\n c", 0) == 3, "a backslash joins two lines"
@@ -649,6 +654,51 @@ fn test_tokenize_blank_items() -> i32
     assert g_tk.blank, "nothing was written before `&&`"
     assert lex("$RZSH_NO_SUCH_VARIABLE && x", 0) == 0
     assert not g_tk.blank, "a word that expands to nothing was"
+    0
+
+# ----------------------------------------------------------------------------
+# Reserved words
+# ----------------------------------------------------------------------------
+
+[[test_helper]]
+fn check_keyword(line: StrView, pos: i64, want: Keyword, start: i64, end: i64)
+    match keyword_at(line, pos)
+        Some(at) =>
+            assert at.word == want, "the word"
+            assert at.start == start
+            assert at.end == end
+        None =>
+            assert false, "a reserved word is there"
+
+[[test]]
+fn test_keyword_at_finds_the_reserved_word_an_item_starts_with() -> i32
+    check_keyword("while true", 0, Keyword.While, 0, 5)
+    check_keyword("a; # b\n\n done|cat", 2, Keyword.Done, 9, 13)
+    check_keyword("fi", 0, Keyword.Fi, 0, 2)
+    for word in ["while", "until", "do", "done", "if", "then", "elif", "else", "fi"]
+        match keyword_at(word, 0)
+            Some(at) =>
+                assert at.word.spelling().eq(word), "spelled as it is read"
+            None =>
+                assert false, "each is reserved"
+    0
+
+[[test]]
+fn test_keyword_at_leaves_other_words_alone() -> i32
+    for line in ["", "whiles", "do-it", "'do'", "do''", "\\do", "do=1", "echo do", "; do"]
+        assert keyword_at(line, 0).is_none(), "no reserved word starts it"
+    0
+
+# What follows a compound command ends at its line; an item skips to a word.
+[[test]]
+fn test_scan_after_ends_at_the_first_newline() -> i32
+    let after: Tokens = scan_after("done > f # x\necho", 4)
+    assert after.end == 12 and after.next == 13
+    assert not after.names_a_command(), "a redirection's file is no command"
+    let words: Tokens = scan_after("done > f now", 4)
+    assert words.names_a_command()
+    let nothing: Tokens = scan_after("done\necho", 4)
+    assert nothing.next == 5 and tokens_len(@nothing) == 0
     0
 
 # ----------------------------------------------------------------------------
