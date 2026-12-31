@@ -2,13 +2,15 @@
 #
 # A swap ends one authd and gives its name to another (projects/harland/
 # docs/SUPERVISOR.md section 7.1). What only the running authd knows would
-# go with it: whose login made each session's job, each name's failed
-# passwords, and the request ids it has applied. So the active authd keeps
-# all three here whenever they change, and its successor reads them at
-# Activate, once its predecessor has drained and stopped writing. /run is
-# memory: nothing here outlives the boot, and nor do the jobs it names.
+# go with it: whose login made each session's job, which process is the
+# seat, each name's failed passwords, and the request ids it has applied. So
+# the active authd keeps them all here whenever they change, and its
+# successor reads them at Activate, once its predecessor has drained and
+# stopped writing. /run is memory: nothing here outlives the boot, and nor do
+# the jobs it names.
 #
-# The bytes are a magic, a version, then three runs, integers little-endian:
+# The bytes are a magic, a version, the pid of the seat that said the last
+# Hello (u32, 0 for none), then three runs, integers little-endian:
 #     sessions  a u32 count, then each job (u64), account (u32) and session
 #               process (u32)
 #     failures  a u32 count, then each name (u16 length and its bytes), its
@@ -31,7 +33,7 @@ import ritzlib.strview { StrView, strview_from_bytes }
 import lib.account { AccountId }
 import lib.throttle { MAX_TRACKED_NAMES, NameFailures }
 
-pub const RUN_STATE_VERSION: u8 = 1
+pub const RUN_STATE_VERSION: u8 = 2
 # The most sessions a state names: more than a machine has logins.
 pub const MAX_RUN_SESSIONS: i64 = 1024
 # The longest name a failure is kept under: the longest text authd's
@@ -39,6 +41,8 @@ pub const MAX_RUN_SESSIONS: i64 = 1024
 pub const MAX_FAILED_NAME: i64 = 256
 
 const MAGIC: StrView = "AURS"
+# The seat's pid when no seat has said Hello: no process has it.
+const NO_SEAT: u32 = 0
 const U32_BYTES: i64 = 4
 const U64_BYTES: i64 = 8
 const SESSION_BYTES: i64 = 16           # job (u64), account (u32), pid (u32)
@@ -56,6 +60,7 @@ pub struct RunSession
 
 # Everything a successor needs to answer as its predecessor would have.
 pub struct RunState
+    seat: Option<u32>           # who said the seat's last Hello (lib/callers hello_from)
     sessions: Vec<RunSession>
     failures: Vec<NameFailures>
     wary_until_ms: i64          # lib/throttle.ritz Throttle.wary_until
@@ -93,7 +98,7 @@ impl RunState
     pub fn encode(self: @RunState) -> Option<Vec<u8>>
         let applied: Vec<u8> = self.applied.to_bytes()
         var kept: i64 = 0
-        var size: i64 = MAGIC.len + 1 + U32_BYTES + self.sessions.len() * SESSION_BYTES
+        var size: i64 = MAGIC.len + 1 + U32_BYTES + U32_BYTES + self.sessions.len() * SESSION_BYTES
         size += U32_BYTES + U64_BYTES + applied.len()
         for i in 0..self.failures.len()
             let name_len: i64 = self.failures[i].name.len()
@@ -105,6 +110,7 @@ impl RunState
             return None
         out.push_view(MAGIC)
         out.push(RUN_STATE_VERSION)
+        endian_push_u32_le(@&out, self.seat.unwrap_or(NO_SEAT))
         endian_push_u32_le(@&out, self.sessions.len() as u32)
         for i in 0..self.sessions.len()
             let s: @RunSession = @self.sessions[i]
@@ -134,6 +140,7 @@ pub fn decode_run_state(bytes: [u8]) -> Result<RunState, RunStateError>
     let version: u8 = need(r.read_u8())?
     if version != RUN_STATE_VERSION
         return Err(RunStateError.BadVersion(version))
+    let seat: u32 = need(r.read_u32_le())?
     let sessions: Vec<RunSession> = read_sessions(@&r)?
     let failures: Vec<NameFailures> = read_failures(@&r)?
     let wary_until_ms: i64 = clock_ms(need(r.read_u64_le())?)?
@@ -141,6 +148,7 @@ pub fn decode_run_state(bytes: [u8]) -> Result<RunState, RunStateError>
         Some(a) => a
         None => return Err(RunStateError.BadApplied)
     Ok(RunState {
+        seat: if seat == NO_SEAT then None else Some(seat),
         sessions: sessions, failures: failures, wary_until_ms: wary_until_ms, applied: applied,
     })
 

@@ -87,7 +87,7 @@ const RUN_JOB: u32 = (
 pub const SESSION_RIGHTS: u32 = RUN_JOB | JOB_RIGHT_TRACE | CAP_RIGHT_INHERIT
 # What a seat holds on a session's job: granting display connections into
 # its processes, nothing more.
-const SEAT_JOB_RIGHTS: u32 = JOB_RIGHT_GRANT
+const SEATS_SESSION_RIGHTS: u32 = JOB_RIGHT_GRANT
 const LINE_RIGHTS: u32 = CAP_RIGHT_SEND | CAP_RIGHT_RECV
 # What every session holds of the GPU: submit, and grant a copy into a
 # process of its job. The seed drops SEED.
@@ -131,7 +131,7 @@ impl SessionSeat
             Display => "--prism"
 
 # What authd narrows a copy of into the sessions it starts: None for one
-# init did not give it.
+# it was not given.
 pub struct SessionDevices
     gpu: Option<CapHandle>
     audio: Option<CapHandle>
@@ -146,7 +146,7 @@ struct SeatLine
 pub struct DisplaySeat
     job: CapHandle              # GRANT on the job the seat runs in
     line: Option<SeatLine>      # the seat's connection, while it lasts
-    last: Option<u32>           # who said the last Hello, kept across a reconnect
+    last: Option<u32>           # who said the last Hello, kept across a reconnect and a swap
 
 impl DisplaySeat
     # The seat of a display, which runs in the job `job` names; it has not
@@ -232,6 +232,13 @@ impl Grants
         close_all(@self.lent)
 
 impl Running
+    # End the session's job, with all it runs. A failure is logged: the
+    # session then runs on.
+    fn end(self: @Running)
+        match self.job.end()
+            Ok(_) => pass
+            Err(e) => eprint("authd: ending job {self.id.value}: {e.message()}\n")
+
     # Whether the session is over (session_over).
     fn has_ended(self: @&Running) -> bool
         let origin: Origin = match @&self.watch
@@ -376,14 +383,22 @@ impl SessionHost
             ids.push(running.id.value)
         ids
 
+    # End session `job`'s job, with all it runs, at the seat's word that it
+    # cannot be displayed; it is then reaped as any ended session is. False,
+    # and nothing ended, for a job that is no session of this host's.
+    pub fn end_session_job(self: @SessionHost, job: u64) -> bool
+        for running in self.sessions
+            if running.id.value == job
+                running.end()
+                return true
+        false
+
     # End every session's job, with all it runs: a restarted seat lost
     # their display grants, which a Hello never makes again. Each is then
     # reaped as any ended session is (reap_ended).
     pub fn end_every_session(self: @&SessionHost)
         for running in self.sessions
-            match running.job.end()
-                Ok(_) => pass
-                Err(e) => eprint("authd: ending job {running.id.value}: {e.message()}\n")
+            running.end()
 
     # Tell the seat `message`; nothing to tell on the console.
     pub fn tell_seat(self: @SessionHost, message: SeatMessage) -> Result<(), Errno>
@@ -522,9 +537,9 @@ impl SessionHost
         let pid: u32 = match seat.heard()
             Some(p) => p
             None => return Err(Errno.Again)
-        let lend: Job = job.narrow(SEAT_JOB_RIGHTS)?
+        let lend: Job = job.narrow(SEATS_SESSION_RIGHTS)?
         lent.push(lend.handle())
-        let seat_job: CapHandle = lend.handle().grant(pid, SEAT_JOB_RIGHTS)?
+        let seat_job: CapHandle = lend.handle().grant(pid, SEATS_SESSION_RIGHTS)?
         let seat_line: CapHandle = line.grant(pid, LINE_RIGHTS)?
         let started = NewSession {
             job: job.id()?,
@@ -657,3 +672,13 @@ impl Host for SessionHost
 
     fn listed_jobs(self: @&SessionHost) -> Result<Vec<JobId>, Errno>
         listed_job_ids()
+
+    fn seat_pid(self: @SessionHost) -> Option<u32>
+        match self.seat
+            Some(s) => s.last
+            None => None
+
+    fn resume_seat(self: @&SessionHost, pid: Option<u32>)
+        match @&self.seat
+            Some(s) => s.last = pid
+            None => pass

@@ -1,7 +1,8 @@
 # mode=prism-v2: the split session (projects/prism/docs/ARCHITECTURE_V2.md),
 # with logins through authd (projects/harland/docs/USERS.md, "Login"):
-# prismd owns the frame and input, authd turns a login into a session in a
-# job of its own under `users`, and prism-session is the seat. The v1
+# prismd owns the frame and input, authd, under a svcd of its own
+# (src/init_logins.ritz), turns a login into a session in a job of its own
+# under `users`, and prism-session is the seat. The v1
 # desktop runs whenever the split session fails or ends.
 #
 # image-optional: /bin/prismd /bin/prism-session /bin/authd
@@ -10,25 +11,28 @@
 
 import ritzlib.cap { CapHandle, ChannelPair, channel_create, CAP_RIGHT_GRANT, CAP_RIGHT_READ }
 import ritzlib.cap { CAP_RIGHT_EXECUTE, CAP_RIGHT_DERIVE }
-import ritzlib.cap { CAP_RIGHT_CONNECT, CAP_RIGHT_RECV, CAP_RIGHT_SEND, CAP_RIGHT_SERVE }
+import ritzlib.cap { CAP_RIGHT_CONNECT, CAP_RIGHT_RECV, CAP_RIGHT_SEND }
 import ritzlib.cap { CAP_RIGHT_WRITE }
-import ritzlib.command { Child, Command }
+import ritzlib.command { Child }
 import ritzlib.errno { Errno }
-import ritzlib.job { Job, JOB_RIGHT_GRANT }
+import ritzlib.fs { path_exists }
+import ritzlib.job { Job }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import ritzlib.time { sleep_ms }
 import init_caps { INIT_POWER_HANDLE, INIT_DISPLAY_HANDLE, INIT_INPUT_HANDLE, INIT_ROOT_JOB_HANDLE }
 import init_lent { LentCap }
-import init_modes { AUTHD_PATH, BootSteps, Fed, authd_command, exit_code, exit_within }
+import init_logins { LoginPlace, LoginsSvcd }
+import init_modes { BootSteps, Fed, exit_code, exit_within }
 import init_modes { grant, grant_and_send, hand_over, run_session, start_fed, start_fed_args }
-import init_modes { spawn_authd_with_devices, start_resolvd, stay_alive, wait_ready }
+import init_modes { start_resolvd, stay_alive, wait_ready }
 import lib.callers { AUTHD_SEAT_SERVICE, AUTHD_SERVICE }
 
 # The services the boot's progress counts before the session: resolvd,
-# prismd, authd and prism-session.
+# prismd, authd's svcd and prism-session.
 const PRISM_V2_SERVICES: i64 = 4
+const AUTHD_PATH: StrView = "/bin/authd"
 # How long prism-session gets to hear prismd's Ready and start the greeter
 # before init counts the split session as up. A broker that exits inside
 # this window never reached the user, and init runs the v1 session instead.
@@ -81,10 +85,13 @@ fn lent_name(name: StrView, rights: u32) -> Option<LentCap>
 # in a job of its own under `users`; prism-session is the seat, which runs
 # the greeter while nobody is logged in and makes the display connections
 # each session asks for (projects/harland/docs/USERS.md, "Login"). Returns
-# when a binary, a grant or a start-up window is missing, or when any of
-# the three exits; every child started here is stopped, and the channels
+# when a binary, a grant or a start-up window is missing, or when prismd or
+# prism-session exits; every child started here is stopped, and the channels
 # dropped, by then.
 fn run_split_session(steps: @&BootSteps)
+    if not path_exists(AUTHD_PATH)
+        print("[init_prism] no {AUTHD_PATH} in this image\n")
+        return
     let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
     let users: Job = match root.create_child()
         Ok(j) => j
@@ -120,19 +127,14 @@ fn run_split_on(root: @Job, users: @Job, channels: @SplitChannels, steps: @&Boot
         return
     steps.service_started()
 
-    var authd: Child = match spawn_seat_authd(root, users)
-        Ok(c) => c
-        Err(e) =>
-            print("[init_prism] /bin/authd did not start (errno {e.code()})\n")
-            server.child.stop()
-            return
+    var logins: LoginsSvcd = LoginsSvcd.start(*root, *users, LoginPlace.Display)
     steps.service_started()
 
     var broker: Fed = match start_fed("/bin/prism-session")
         Ok(f) => f
         Err(e) =>
             print("[init_prism] /bin/prism-session did not start (errno {e.code()})\n")
-            authd.stop()
+            logins.stop()
             server.child.stop()
             return
     let broker_handed: bool = grant_and_send(channels.broker.endpoint_b, @broker, rights,
@@ -145,49 +147,33 @@ fn run_split_on(root: @Job, users: @Job, channels: @SplitChannels, steps: @&Boot
     let _ = broker.feed.close()
     if not broker_handed
         broker.child.stop()
-        authd.stop()
+        logins.stop()
         server.child.stop()
         return
 
     match exit_within(@&broker.child, BROKER_START_WAIT_MS)
         Some(code) =>
             print("[init_prism] prism-session exited {code} before the greeter was up\n")
-            authd.stop()
+            logins.stop()
             server.child.stop()
             return
         None =>
             print("[init_prism] the split session is up\n")
             steps.service_started()
             steps.session_ready()
-    supervise(@&server.child, @&broker.child, @&authd)
+    supervise(@&server.child, @&broker.child, @&logins)
 
-# Start authd for the display's seat, serving both its names: then GRANT
-# alone on init's job, the seat's, so it can grant into prism-session, and
-# SERVE on `authd.seat`. init's copies of SERVE close once authd holds its
-# own.
-fn spawn_seat_authd(root: @Job, users: @Job) -> Result<Child, Errno>
-    let args: [2]StrView = [AUTHD_PATH, "--prism"]
-    let serve_login: LentCap = LentCap.service(AUTHD_SERVICE, CAP_RIGHT_SERVE)?
-    let serve_seat: LentCap = LentCap.service(AUTHD_SEAT_SERVICE, CAP_RIGHT_SERVE)?
-    var cmd: Command = authd_command(@args, users, @serve_login)?
-    let seat_job: Job = root.narrow(JOB_RIGHT_GRANT)?
-    let seat_handle: CapHandle = seat_job.handle()
-    cmd.seed_cap(@seat_handle)?
-    serve_seat.seed_into(@&cmd)?
-    let child: Child = spawn_authd_with_devices(@&cmd)?
-    print("[init_prism] authd started (pid {child.pid()})\n")
-    Ok(child)
-
-# Wait until prismd, prism-session or authd exits, then stop the others.
-# None exits while the session works: prism-session brings the greeter back
-# after every logout, prismd serves whichever client it is handed, and
-# authd serves every login.
-fn supervise(server: @&Child, broker: @&Child, authd: @&Child)
+# Wait until prismd or prism-session exits, then stop the rest, keeping
+# authd's svcd running until then. Neither exits while the session works:
+# prism-session brings the greeter back after every logout, and prismd
+# serves whichever client it is handed. prism-session exits when no authd
+# has served the seat's name for its reconnect's patience.
+fn supervise(server: @&Child, broker: @&Child, logins: @&LoginsSvcd)
     loop
         match exit_code(broker)
             Some(code) =>
                 print("[init_prism] prism-session exited {code}\n")
-                authd.stop()
+                logins.stop()
                 server.stop()
                 return
             None => pass
@@ -195,16 +181,10 @@ fn supervise(server: @&Child, broker: @&Child, authd: @&Child)
             Some(code) =>
                 print("[init_prism] prismd exited {code}\n")
                 broker.stop()
-                authd.stop()
+                logins.stop()
                 return
             None => pass
-        match exit_code(authd)
-            Some(code) =>
-                print("[init_prism] authd exited {code}\n")
-                broker.stop()
-                server.stop()
-                return
-            None => pass
+        logins.tend()
         sleep_ms(SUPERVISE_POLL_MS)
 
 # mode=prism-v2: resolvd, then the split session, with the v1 desktop as the

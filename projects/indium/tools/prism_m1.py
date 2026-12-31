@@ -231,6 +231,14 @@ Starts QEMU (adding `-qmp` and `-serial file:LOG`), then, in order:
           channel), the darkest and lightest of them differ, and
           `printf '\033[44mBLUE\033[0m\n'`'s row, on a background of its
           own, is that blue, opaque.
+  SWAP    `sleep 7001` in the shell has authd_swap_check, a service only
+          this boot's image carries, swap authd for a build signed as
+          authd's: the new authd takes up the one session, the seat
+          connects to it as the seat it was, and the terminal takes keys.
+          So the lock below is unlocked by an authd that never logged the
+          session in. After it, a build that never says it is ready is
+          aborted, and a rollback brings the first build back, which ends
+          the session at LOGOUT.
   LOCK    `printf "\033]5466;$PRISM_CONTROL_TOKEN;lock\007"` in the shell
           asks the session to lock: prismd logs `locked`, prism-session
           starts an unlock prompt for the login's job, and after the lock
@@ -2170,6 +2178,29 @@ def selftest() -> int:
         print("FAIL: selftest a lock before the offset counts")
         return EXIT_FAIL
 
+    swapped = ("[svcd] swapped authd pid 7 for pid 47 by overlap\n"
+               "authd: took up the kept run state: 1 sessions, 0 dropped, 0 watched\n"
+               "[authd_swap_check] swap: done\n")
+    seated = swapped + "authd: the seat, pid 9, connected again\n"
+    aborted = "failed: swap of authd to /test/x: aborted: the new build was not ready in 5000 ms\n"
+    swap_cases = [
+        (swapped, "swap", None),
+        (seated, "swap", (True, "swap")),
+        (swapped + "authd: the seat is pid 9\n", "swap", None),
+        ("[authd_swap_check] swap: FAIL: svc exited 1\n", "swap", (False, "FAIL: svc exited 1")),
+        (aborted, "unhealthy", None),
+        (aborted + "[authd_swap_check] unhealthy: done\n", "unhealthy", (True, "unhealthy")),
+        (aborted + "[authd_swap_check] unhealthy: FAIL: it was given a client\n"
+         "[authd_swap_check] unhealthy: done\n", "unhealthy",
+         (False, "FAIL: it was given a client")),
+        (seated, "rollback", None),
+    ]
+    for text, step, want in swap_cases:
+        got = swap_verdict(text, step)
+        if got != want:
+            print(f"FAIL: selftest {step} verdict on {text!r}: got {got}, want {want}")
+            return EXIT_FAIL
+
     wrong = lock_log + ("authd: unlock of job 8 accepted\nauthd: unlock of job 7 rejected\n"
                         "prism-session: job 7 unlock refused\n")
     right = wrong + ("authd: unlock of job 7 accepted\nprismd: unlocked\n"
@@ -3280,6 +3311,62 @@ def _doom(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return True
 
 
+# authd_swap_check's steps (projects/harland/svc/src/authd_swap_check.ritz):
+# the command that asks for each, and what the serial log says once it is done:
+# the successor took up the login's session, or none was swapped in.
+_TOOK_UP = re.compile(r"authd: took up the kept run state: 1 sessions, 0 dropped, 0 watched")
+_SEAT_AGAIN = re.compile(r"authd: the seat, pid \d+, connected again")
+_ABORTED = re.compile(r"swap of authd .*aborted: the new build")
+_SWAP_STEPS = {
+    "swap": ("sleep 7001", (_TOOK_UP, _SEAT_AGAIN)),
+    "unhealthy": ("sleep 7002", (_ABORTED,)),
+    "rollback": ("sleep 7003", (_TOOK_UP, _SEAT_AGAIN)),
+}
+
+
+def swap_verdict(log: str, step: str) -> tuple[bool, str] | None:
+    """What `log`, the serial log since `step` was asked for, says of it:
+    None until authd_swap_check has said how it went and all it should show
+    is there."""
+    said = re.search(rf"\[authd_swap_check\] {step}: (done|FAIL[^\r\n]*)", log)
+    if said is None:
+        return None
+    if said.group(1) != "done":
+        return False, said.group(1)
+    if any(shown.search(log) is None for shown in _SWAP_STEPS[step][1]):
+        return None
+    return True, step
+
+
+def _swap_authd(state: Watch, qmp: fbcon_screen.Qmp, step: str) -> bool:
+    """SWAP: one step of authd_swap_check, asked for at the terminal, and the
+    session goes on: its job is not ended and its terminal takes keys."""
+    since = len(_serial(state.serial_path))
+    state.send(qmp, type_keys(_SWAP_STEPS[step][0]) + " ret")
+    verdict = state.wait(qmp, f"authd's {step}",
+                         lambda _q: swap_verdict(_serial_since(state, since), step))
+    if verdict is None:
+        return False
+    ok, detail = verdict
+    if not ok:
+        print(f"FAIL: authd's {step}: {detail}")
+        return False
+    if _JOB_ENDED.search(_serial_since(state, since)) is not None:
+        print(f"FAIL: authd's {step} ended the session")
+        return False
+    # Ended before the logout: a terminal stays open while anything holds it.
+    state.send(qmp, "ctrl-c")
+    if state.wait_screen(qmp, f"the prompt once authd's {step} is done",
+                         lambda s: s.prompt_ready()) is None:
+        return False
+    state.send(qmp, prism_session.CLEAR)
+    if state.wait_screen(qmp, f"the terminal's prompt after authd's {step}",
+                         lambda s: s.cleared()) is None:
+        return False
+    print(f"SWAP {step}: the session goes on")
+    return True
+
+
 def _lock(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     """LOCK, NOLEAK, WRONG, UNLOCK and NOLEAK: the shell locks the session
     and the trusted prompt takes the keyboard; a command typed there is a
@@ -3518,8 +3605,11 @@ def watch(args: argparse.Namespace) -> int:
             return EXIT_FAIL
         print(f"GLASS {line}")
 
-        if not _lock(state, qmp):
+        if not _swap_authd(state, qmp, "swap") or not _lock(state, qmp):
             return EXIT_FAIL
+        for step in ("unhealthy", "rollback"):
+            if not _swap_authd(state, qmp, step):
+                return EXIT_FAIL
 
         if not _doom(state, qmp):
             return EXIT_FAIL

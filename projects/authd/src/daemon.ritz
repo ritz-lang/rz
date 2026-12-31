@@ -1,36 +1,38 @@
 # daemon: authd, the service on Harland.
 #
 #     authd [--store DIR] [--run DIR] [--control SEED] [--standby]
-#           (--prism | --console)
 #
 # The accounts are the system's (lib/store.ritz StoreDirs) unless --store
 # names another directory; the run state is kept in /run/authd
-# (lib/run_dir.ritz) unless --run names another. Started by svcd with a
-# control page (`--control SEED`, ritzlib.svc_control), it says Ready there
+# (lib/run_dir.ritz) unless --run names another. svcd starts it from
+# etc/authd.toml with a control page (`--control SEED`, ritzlib.svc_control), it says Ready there
 # once it serves, and answers svcd's Pings with how many sessions run.
 # Started with --standby, as an overlap swap's successor, it serves nothing
 # until svcd's Activate; told to Drain, it serves nothing more
 # (lib/service_life.ritz).
-# init starts it with the capabilities lib/seat.ritz lists, AUTHD_SEED_*.
-# It serves the name `authd`, and on a display `authd.seat` too
-# (lib/callers.ritz): login clients connect to the first, the seat to the
+# It finds the capabilities svcd seeds it with by kind (Seeds); the seat's
+# job among them means a display, and none the text console.
+# It serves the names `authd` and `authd.seat` (lib/callers.ritz): login clients connect to the first, the seat to the
 # second, and the kernel says which name each client used. It answers each
 # login client's requests on that client's connection (lib/serve.ritz),
 # each reply numbered as its request was; a login starts a session
 # (lib/session_host.ritz). On a display it serves the seat too: its Hello,
 # answered with the sessions that run, its Unlock of a locked session,
-# answered with the password's verdict, and SessionEnded once a session's
-# job has ended. Requests are served one at
-# a time, so a login's Argon2id work and a refusal's delay hold up the next
+# answered with the password's verdict, its EndSession of a session it
+# cannot display, and SessionEnded once a session's job has ended. Requests
+# are served one at a time, so a login's Argon2id work and a refusal's delay hold up the next
 # request, never the answer to this one.
 
 import ritzlib.io { stdout_line_buffered }
-import ritzlib.cap { CAP_TYPE_AUDIO, CAP_TYPE_GPU, CAP_TYPE_WIFI, CapHandle, seed_of_type, seeded_handle }
+import ritzlib.cap {
+    CAP_TYPE_AUDIO, CAP_TYPE_CHANNEL, CAP_TYPE_GPU, CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER,
+    CAP_TYPE_WIFI, CapHandle, nth_seed_of_type, seed_of_type,
+}
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.ipc { Client, Message, MSG_MAX_PAYLOAD, Received, WAIT_ENDPOINTS_MAX, Watch }
 import ritzlib.ipc { close, recv, send }
-import ritzlib.job { Job, job_of }
+import ritzlib.job { CAP_TYPE_JOB, Job, job_of }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.service { service_serve, service_standby }
@@ -47,10 +49,8 @@ import lib.authd { Authd, JobId, Resumed, Verdict, authd_new }
 import lib.callers { AUTHD_SEAT_SERVICE, AUTHD_SERVICE, Caller, Conn, Hello, Room, ServedNames }
 import lib.callers { make_room }
 import lib.run_dir { RUN_DIR, RunDir }
-import lib.seat { AUTHD_SEED_CHANNEL, AUTHD_SEED_NAMESPACE, AUTHD_SEED_RESOLVER }
-import lib.seat { AUTHD_SEED_SEAT_JOB, AUTHD_SEED_USERS, MAX_RUNNING_BYTES, MSG_AUTHD }
-import lib.seat { RunningJobs, SeatMessage, UnlockAsk, UnlockReply, UnlockVerdict, read_seat }
-import lib.seat { running_jobs }
+import lib.seat { MAX_RUNNING_BYTES, MSG_AUTHD, RunningJobs, SeatMessage, UnlockAsk }
+import lib.seat { UnlockReply, UnlockVerdict, read_seat, running_jobs }
 import lib.serve { serve }
 import lib.service_life { Obeyed, Phase, TakenUp, keep_state, obey, take_up }
 import lib.session_host { DisplaySeat, SessionDevices, SessionHost }
@@ -61,30 +61,19 @@ const REAP_POLL_MS: i64 = 100
 const EXIT_USAGE: i32 = 2
 const EXIT_FAILED: i32 = 1
 
-# Where the logins come from.
-enum SeatKind
-    Prism
-    Console
-
 # What the command line asks for.
 struct Options
     store: StoreDirs
     run: StrView                # the run state's directory
-    seat: SeatKind
 
 # The options `args` give; None for anything else.
 fn parse_options(args: Span<StrView>) -> Option<Options>
     var store: StoreDirs = StoreDirs.system()
     var run: StrView = RUN_DIR
-    var seat: Option<SeatKind> = None
     var i: i64 = 1
     while i < args.len
         let arg: StrView = args[i]
-        if arg.eq("--prism")
-            seat = Some(SeatKind.Prism)
-        else if arg.eq("--console")
-            seat = Some(SeatKind.Console)
-        else if arg.eq("--store") and i + 1 < args.len
+        if arg.eq("--store") and i + 1 < args.len
             i += 1
             store = StoreDirs.only(args[i])
         else if arg.eq("--run") and i + 1 < args.len
@@ -97,17 +86,40 @@ fn parse_options(args: Span<StrView>) -> Option<Options>
         else
             return None
         i += 1
-    match seat
-        Some(s) => Some(Options { store: store, run: run, seat: s })
-        None => None
+    Some(Options { store: store, run: run })
+
+# What authd starts sessions with, each found among its seeds by kind. The
+# first job is `users`; a second is the one a display's seat runs in.
+# What an account's bundle grants is found as each session is seeded
+# (lib/session_grants.ritz).
+struct Seeds
+    users: CapHandle
+    namespace: CapHandle        # the whole tree
+    channel: CapHandle          # making channels
+    resolver: CapHandle
+    seat: Option<CapHandle>
+
+# authd's seeds, or the word for the one it cannot do without.
+fn find_seeds() -> Result<Seeds, StrView>
+    Ok(Seeds {
+        users: held(seed_of_type(CAP_TYPE_JOB), "users job")?,
+        namespace: held(seed_of_type(CAP_TYPE_NAMESPACE), "namespace")?,
+        channel: held(seed_of_type(CAP_TYPE_CHANNEL), "channel")?,
+        resolver: held(seed_of_type(CAP_TYPE_RESOLVER), "resolver")?,
+        seat: nth_seed_of_type(CAP_TYPE_JOB, 1),
+    })
+
+fn held(seed: Option<CapHandle>, word: StrView) -> Result<CapHandle, StrView>
+    match seed
+        Some(h) => Ok(h)
+        None => Err(word)
 
 pub fn main(args: Span<StrView>) -> i32
     stdout_line_buffered()          # its log is read while it runs
     let options: Options = match parse_options(args)
         Some(o) => o
         None =>
-            eprint("usage: authd [--store DIR] [--run DIR] [--control SEED] [--standby] ")
-            eprint("(--prism | --console)\n")
+            eprint("usage: authd [--store DIR] [--run DIR] [--control SEED] [--standby]\n")
             return EXIT_USAGE
     let store: AccountStore = match AccountStore.open_in(@options.store)
         Ok(s) => s
@@ -115,14 +127,16 @@ pub fn main(args: Span<StrView>) -> i32
             eprint("authd: {options.store.saved.as_view()}: {e.describe().as_view()}\n")
             return EXIT_FAILED
     let accounts: i64 = store.len()
-    let seat: Option<DisplaySeat> = match options.seat
-        Prism => Some(DisplaySeat.new(seeded_handle(AUTHD_SEED_SEAT_JOB)))
-        Console => None
+    let seeds: Seeds = match find_seeds()
+        Ok(s) => s
+        Err(word) =>
+            eprint("authd: given no {word} capability\n")
+            return EXIT_FAILED
+    let seat: Option<DisplaySeat> = match seeds.seat
+        Some(job) => Some(DisplaySeat.new(job))
+        None => None
     let host = SessionHost.new(
-        Job.from_handle(seeded_handle(AUTHD_SEED_USERS)),
-        seeded_handle(AUTHD_SEED_NAMESPACE),
-        seeded_handle(AUTHD_SEED_CHANNEL),
-        seeded_handle(AUTHD_SEED_RESOLVER),
+        Job.from_handle(seeds.users), seeds.namespace, seeds.channel, seeds.resolver,
         SessionDevices {
             gpu: seed_of_type(CAP_TYPE_GPU), audio: seed_of_type(CAP_TYPE_AUDIO),
             wifi: seed_of_type(CAP_TYPE_WIFI),
@@ -132,7 +146,7 @@ pub fn main(args: Span<StrView>) -> i32
     var authd: Authd<SessionHost> = authd_new<SessionHost>(host, store, Argon2Params.new())
     var life = Life { phase: Phase.Active, run: RunDir.at(options.run), failing: false }
     let start: Start = if standing_by(args) then Start.Standby else Start.Serve
-    let names: ServedNames = match claim_names(start, options.seat)
+    let names: ServedNames = match claim_names(start)
         Ok(n) => n
         Err(e) =>
             eprint("authd: {e.message()}\n")
@@ -161,13 +175,10 @@ enum Start
     Serve               # at once
     Standby             # as the standby of an overlap swap, for svcd's handover
 
-# Take `authd`, and `authd.seat` on a display, as `start` says: both before
-# authd says it is ready, and a failure to take either fails the start.
-fn claim_names(start: Start, seat: SeatKind) -> Result<ServedNames, NameError>
-    let login: u32 = claim(AUTHD_SERVICE, start)?
-    match seat
-        Console => Ok(ServedNames { login: login, seat: None })
-        Prism => Ok(ServedNames { login: login, seat: Some(claim(AUTHD_SEAT_SERVICE, start)?) })
+# Take `authd` and `authd.seat` as `start` says: both before authd says it
+# is ready, and a failure to take either fails the start.
+fn claim_names(start: Start) -> Result<ServedNames, NameError>
+    Ok(ServedNames { login: claim(AUTHD_SERVICE, start)?, seat: claim(AUTHD_SEAT_SERVICE, start)? })
 
 # Take `name` as `start` says: the service's id.
 fn claim(name: StrView, start: Start) -> Result<u32, NameError>
@@ -381,15 +392,25 @@ fn act_on_seat_frame(authd: @&Authd<SessionHost>, msg: @Message, got: @Received)
         Ok(m) => act_on_seat(authd, m, got.sender())
         Err(e) => eprint("authd: the seat: {e.describe()}\n")
 
-# Act on `message` from the seat, `sender`: its Hello, and an Unlock.
+# Act on `message` from the seat, `sender`: its Hello, an Unlock and an
+# EndSession.
 fn act_on_seat(authd: @&Authd<SessionHost>, message: SeatMessage, sender: u32)
     match message
         Hello => greet_seat(authd, sender)
         Unlock(ask) => answer_unlock(authd, ask)
+        EndSession(job) => end_undisplayed(authd, job)
         SessionStarted(_) => eprint("authd: the seat sent SessionStarted\n")
         SessionEnded(_) => eprint("authd: the seat sent SessionEnded\n")
         UnlockAnswer(_) => eprint("authd: the seat sent UnlockAnswer\n")
         Running(_) => eprint("authd: the seat sent Running\n")
+
+# The seat cannot display the session in `job`: end it. The reap that
+# follows forgets it and tells the seat, as at any logout.
+fn end_undisplayed(authd: @&Authd<SessionHost>, job: u64)
+    if authd.host().end_session_job(job)
+        print("authd: the seat cannot display job {job}; its session ends\n")
+    else
+        eprint("authd: the seat asked to end job {job}, which is no session here\n")
 
 # The seat `pid` said Hello: tell it the sessions that run. A restarted
 # seat lost the sessions' display grants with its old process, and a Hello

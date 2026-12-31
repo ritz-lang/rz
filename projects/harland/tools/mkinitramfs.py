@@ -49,6 +49,12 @@ CA_BUNDLE_PATH = (Path(__file__).resolve().parent.parent.parent
 SSHD_MANIFEST_PATH = (Path(__file__).resolve().parent.parent.parent
                       / "ssh" / "etc" / "sshd.toml")
 SSHD_MANIFEST_DEST = "./etc/sshd/sshd.toml"
+# authd's service manifest, shipped at /etc/logins/authd.toml: a mode whose
+# users log in starts a svcd of its own on that directory
+# (projects/indium/src/init_logins.ritz).
+AUTHD_MANIFEST_PATH = (Path(__file__).resolve().parent.parent.parent
+                       / "authd" / "etc" / "authd.toml")
+AUTHD_MANIFEST_DEST = "./etc/logins/authd.toml"
 
 # indium's boot-suite manifests, shipped at /etc/suites/NAME.suite: the boot
 # word suite=NAME runs one (indium's src/boot_suite.ritz).
@@ -406,12 +412,13 @@ def create_initramfs(bin_dir: Path, output: Path, extra_files: dict = None,
                 raise SystemExit(
                     f"mkinitramfs: --ca-bundle {ca_bundle}: not a file")
 
-            # sshd's manifest, for the svcd sshd=on starts.
-            if SSHD_MANIFEST_PATH.is_file():
-                add_dir("./etc/sshd")
-                added.add("./etc/sshd")
-                tar.add(str(SSHD_MANIFEST_PATH), arcname=SSHD_MANIFEST_DEST,
-                        filter=_reproducible_mode(0o644))
+            # sshd's manifest, for the svcd sshd=on starts, and authd's.
+            for path, dest in ((SSHD_MANIFEST_PATH, SSHD_MANIFEST_DEST),
+                               (AUTHD_MANIFEST_PATH, AUTHD_MANIFEST_DEST)):
+                if path.is_file():
+                    add_dir(os.path.dirname(dest))
+                    added.add(os.path.dirname(dest))
+                    tar.add(str(path), arcname=dest, filter=_reproducible_mode(0o644))
 
             # The boot suites' manifests.
             suites = sorted(Path(suites_dir).glob("*.suite"))

@@ -1,29 +1,28 @@
 # mode=login: the text console's login (projects/harland/docs/USERS.md,
-# part 2). authd runs in init's job, serving logins on its name, `authd`
-# (authd lib/callers.ritz), and starting each session in a job under
-# `users`; /bin/login holds CONNECT on that name alone, on the console, and
-# nothing for the seat's. login returns once its session has ended and
-# init starts it again, on svcd's backoff and budget when it fails. All
-# three share init's console as their stdio.
+# part 2). authd runs under a svcd of its own (src/init_logins.ritz),
+# serving logins on its name, `authd` (authd lib/callers.ritz), and starting
+# each session in a job under `users`; /bin/login holds CONNECT on that name
+# alone, on the console, and nothing for the seat's. login returns once its
+# session has ended and init starts it again, on svcd's backoff and budget
+# when it fails. All of them share init's console as their stdio.
 
-import ritzlib.cap { CapHandle, CAP_RIGHT_CONNECT, CAP_RIGHT_SERVE }
+import ritzlib.cap { CapHandle, CAP_RIGHT_CONNECT }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
 import ritzlib.instant { Instant }
 import ritzlib.job { Job }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
-import ritzlib.time { sleep_ms }
 import init_caps { INIT_ROOT_JOB_HANDLE }
 import init_lent { LentCap }
-import init_modes { AUTHD_PATH, authd_command, exit_code, start_resolvd }
-import init_modes { spawn_authd_with_devices, stay_alive }
+import init_logins { LoginPlace, LoginsSvcd }
+import init_modes { start_resolvd, stay_alive }
 import svc.svc_restart { Restarts, Verdict, restarts_new }
 import lib.callers { AUTHD_SERVICE }
 
 const LOGIN_PATH: StrView = "/bin/login"
 
-# Start authd and serve logins on the console; never returns.
+# Start authd's svcd and serve logins on the console; never returns.
 pub fn login_mode() -> i32
     start_resolvd()
     let root: Job = Job.from_handle(CapHandle.from_packed(INIT_ROOT_JOB_HANDLE))
@@ -38,55 +37,38 @@ pub fn login_mode() -> i32
         Err(e) =>
             print("[init] no capability for {AUTHD_SERVICE} (errno {e.code()})\n")
             return stay_alive()
-    var authd: Child = match spawn_authd(@users)
-        Ok(c) => c
-        Err(e) =>
-            print("[init] authd did not start (errno {e.code()})\n")
-            return stay_alive()
-    print("[init] authd started (pid {authd.pid()})\n")
-    run_logins(@connect, @&authd)
+    var logins: LoginsSvcd = LoginsSvcd.start(root, users, LoginPlace.Console)
+    run_logins(@connect, @&logins)
     stay_alive()
 
-# Start authd for the console's logins, serving its login name. init's copy
-# of SERVE closes once authd holds its own.
-fn spawn_authd(users: @Job) -> Result<Child, Errno>
-    let args: [2]StrView = [AUTHD_PATH, "--console"]
-    let serve: LentCap = LentCap.service(AUTHD_SERVICE, CAP_RIGHT_SERVE)?
-    var cmd: Command = authd_command(@args, users, @serve)?
-    spawn_authd_with_devices(@&cmd)
-
-# Run /bin/login on the console, again each time it returns, while authd
-# runs. A login that ends its session exits 0 and is started again at once;
-# one that fails is restarted on svcd's backoff, until the budget is spent.
-fn run_logins(login: @LentCap, authd: @&Child)
+# Run /bin/login on the console, again each time it returns, keeping authd's
+# svcd running beside it. A login that ends its session exits 0 and is
+# started again at once; one that fails, as each does while no authd
+# answers, is restarted on svcd's backoff, until the budget is spent.
+fn run_logins(login: @LentCap, logins: @&LoginsSvcd)
     let clock: Instant = Instant.now()
     var restarts: Restarts = restarts_new()
     loop
-        match exit_code(authd)
-            Some(code) =>
-                print("[init] authd exited {code}; no more logins\n")
-                return
-            None => pass
-        let code: i32 = match spawn_login(login)
+        let code: i32 = match run_login(login, logins)
             Ok(c) => c
             Err(e) =>
-                print("[init] login did not start (errno {e.code()})\n")
+                print("[init] login did not run (errno {e.code()})\n")
                 1
         if code == 0
             continue
         print("[init] login exited {code}\n")
         match restarts.on_crash(clock.elapsed().as_millis())
-            RestartAfter(ms) => sleep_ms(ms)
+            RestartAfter(ms) => logins.tend_for(ms)
             Failed =>
                 print("[init] login failed five times in ten minutes; giving up\n")
                 return
 
-# Start /bin/login holding only CONNECT on authd's login name, and wait for
-# it.
-fn spawn_login(login: @LentCap) -> Result<i32, Errno>
+# Start /bin/login holding only CONNECT on authd's login name, and tend
+# authd's svcd until it exits: its exit code.
+fn run_login(login: @LentCap, logins: @&LoginsSvcd) -> Result<i32, Errno>
     let args: [1]StrView = [LOGIN_PATH]
     var cmd: Command = command(LOGIN_PATH, @args)
     cmd.exact_caps()
     login.seed_into(@&cmd)?
     var child: Child = cmd.spawn()?
-    child.wait()
+    logins.tend_until_exit(@&child)

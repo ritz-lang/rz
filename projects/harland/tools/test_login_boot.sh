@@ -1,7 +1,7 @@
 #!/bin/bash
 # Boot Harland in mode=login and log in on the serial console
-# (projects/harland/docs/USERS.md, part 2, "Login"): init starts authd
-# --console and /bin/login; a login starts a session whose rzsh runs on the
+# (projects/harland/docs/USERS.md, part 2, "Login"): init starts the
+# svcd authd runs under and /bin/login; a login starts a session whose rzsh runs on the
 # console in the session's job, and its logout brings the prompt back.
 #
 # The image carries four accounts made on the host by authd's adduser into
@@ -47,7 +47,11 @@
 # Then, on the same disk:
 #
 #   - boot 2 logs harland and jimmy in again by turns: each key opens its
-#     home's dataset, and ~/keepsake and ~/diary read back;
+#     home's dataset, and ~/keepsake and ~/diary read back. With harland
+#     logged in, svcd swaps authd for another build, refuses one that never
+#     becomes ready, and rolls back; his shell runs on through all three, and
+#     his logout under the last authd still wipes his key
+#     (tools/authd_swap_files.sh);
 #   - boot 3 runs /test/etc_layers_check: /etc refuses writes, /run/etc and
 #     /var/etc override it in that order, both are left holding a hostname,
 #     and the account newcomer is added to the store in /var/lib/authd;
@@ -104,7 +108,9 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-300}")
 
 . "$HARLAND_DIR/tools/os_out.sh"
 os_out_build
+. "$SCRIPT_DIR/authd_swap_files.sh"
 for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" "$INITRAMFS_BIN/authd.elf" \
+         "$INITRAMFS_BIN/svcd.elf" "$INITRAMFS_BIN/svc.elf" "$INITRAMFS_TEST/authd_swap_check.elf" \
          "$INITRAMFS_BIN/login.elf" "$INITRAMFS_BIN/session.elf" "$INITRAMFS_BIN/rzsh.elf" \
          "$INITRAMFS_BIN/rz.elf" "$INITRAMFS_BIN/ritz1.elf" "$INITRAMFS_BIN/rllvm.elf" \
          "$INITRAMFS_BIN/rld.elf" "$START_OBJECT" "$LINK_SCRIPT" "$ADDUSER" "$GOLIATH2"; do
@@ -143,8 +149,9 @@ if [ "$src_rc" -ne 0 ]; then
     echo "FAIL: staging /src/rz failed"
     exit 1
 fi
+authd_swap_files "$WORK/swap" || { echo "FAIL: signing the authd builds failed"; exit 1; }
 python3 "$HARLAND_DIR/tools/mkinitramfs.py" --bin-dir "$INITRAMFS_BIN" --test-dir "$INITRAMFS_TEST" \
-    --dir "$WORK/authd:/etc/authd" \
+    --dir "$WORK/authd:/etc/authd" "${AUTHD_SWAP_ARGS[@]}" \
     --file "$START_OBJECT:/lib/ritz_start.o" \
     --file "$LINK_SCRIPT:/lib/linker_pie.ld" \
     --layer "$WORK/src/src.tar" \
@@ -204,7 +211,7 @@ finish() {
     bash "$SCRIPT_DIR/kernel_complaints.sh" "$log" || rc=1
     [ "$rc" -eq 0 ] && return
     echo "--- serial (authd, login, session, init) ---"
-    tr -d '\r' <"$log" | grep -aE "^(\[init\]|authd:|login:|session:|kfs:|etc_layers_check:)" | tail -n 40
+    tr -d '\r' <"$log" | grep -aE "^(\[init\]|\[svcd\]|\[authd_swap_check\]|authd:|login:|session:|kfs:|etc_layers_check:)" | tail -n 40
     echo "--- serial (tail) ---"
     tail -c 1500 "$log" | tr -d '\r'
     echo
@@ -224,8 +231,8 @@ login() {
 echo "=== Boot 1: mode=login on a blank storage disk, the image's accounts"
 login "$LOGS/login1.log" 1 --second "$SECOND" --homeless "$HOMELESS"
 
-echo "=== Boot 2: mode=login, the homes boot 1 made"
-login "$LOGS/login2.log" 2 --home kept --second "$SECOND"
+echo "=== Boot 2: mode=login, the homes boot 1 made, and authd swapped under a login"
+login "$LOGS/login2.log" 2 --home kept --second "$SECOND" --swap
 
 echo "=== Boot 3: $LAYERS_CHECK"
 boot_words "run=$LAYERS_CHECK"
@@ -261,5 +268,5 @@ for text in keepsake still-here-after-the-reboot jimmys-own-words scratch-under-
         exit 1
     fi
 done
-echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it, in the home, with the account's environment and /dev/null, list only the way to its mounts, build and run a package in the home, build rzsh in a copy of a /src/rz workspace, remove a big tree from the home, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot; an account added at run time and a /var/etc override outlive a reboot, a /run/etc override does not; a second user's home and each login's TMPDIR are under their own keys, and both homes read as locked with no one logged in"
+echo "PASS: log in on the console through authd with the home key held for the session's job, run rzsh in it, in the home, with the account's environment and /dev/null, list only the way to its mounts, build and run a package in the home, build rzsh in a copy of a /src/rz workspace, remove a big tree from the home, log out to the prompt with the key wiped and the home locked, and find the home's file again after a reboot; an account added at run time and a /var/etc override outlive a reboot, a /run/etc override does not; a second user's home and each login's TMPDIR are under their own keys, and both homes read as locked with no one logged in; authd swapped and rolled back with a session logged in leaves it running, and a build that never becomes healthy is never given its names"
 exit 0
