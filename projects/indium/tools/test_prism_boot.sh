@@ -119,7 +119,8 @@
 # then `exit` back to the greeter under the same prismd and a second login.
 # Before DOOM the session is locked from the shell: a wrong password leaves
 # it locked, the login password unlocks it, and nothing typed while locked
-# reaches the terminal.
+# reaches the terminal. DOOM is started by `prism-open` of its WAD typed at
+# the prompt.
 # init must not have fallen back to the v1 session: a fallback there means
 # the split session failed.
 #
@@ -393,7 +394,7 @@ for f in "$KERNEL_ELF" "$LOADER_EFI" "$INITRAMFS_BIN/init.elf" \
          "$INITRAMFS_BIN/prismterm.elf" "$INITRAMFS_BIN/prism-session.elf" \
          "$INITRAMFS_BIN/prism-greeter.elf" "$INITRAMFS_BIN/gpu-probe.elf" \
          "$INITRAMFS_BIN/elevate-probe.elf" "$INITRAMFS_BIN/sudo.elf" "$INITRAMFS_BIN/prism-prompt.elf" \
-         "$INITRAMFS_BIN/prism-wm.elf" "$INITRAMFS_BIN/calc.elf"; do
+         "$INITRAMFS_BIN/prism-wm.elf" "$INITRAMFS_BIN/prism-open.elf" "$INITRAMFS_BIN/calc.elf"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
