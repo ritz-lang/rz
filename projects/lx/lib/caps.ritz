@@ -12,7 +12,9 @@ const ALL_CAPS: u64 = 0x1FFFFFFFFFF
 
 # securebits, as PR_SET_SECUREBITS sets them.
 const SECBIT_NOROOT: u32 = 0x1
+pub const SECBIT_NO_SETUID_FIXUP: u32 = 0x4
 pub const SECBIT_KEEP_CAPS: u32 = 0x10
+const SECBIT_KEEP_CAPS_LOCKED: u32 = 0x20
 pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 0x40
 # The four flags and the lock bit beside each.
 const SECUREBITS_KNOWN: u32 = 0xFF
@@ -133,12 +135,12 @@ impl CapSets
     pub fn bounds(self: @CapSets, cap: i64) -> Result<bool, CapError>
         Ok((self.bounding & cap_bit(cap)?) != 0)
 
-    # PR_CAPBSET_DROP: CAP_SETPCAP drops `cap` from the bounding set.
+    # PR_CAPBSET_DROP: CAP_SETPCAP drops `cap` from the bounding set. The
+    # capability is asked for before the number is checked, as Linux does.
     pub fn drop_bound(self: @&CapSets, cap: i64) -> Result<(), CapError>
-        let bit: u64 = cap_bit(cap)?
         if not self.has(CAP_SETPCAP)
             return Err(CapError.NotPermitted)
-        self.bounding = self.bounding & ~bit
+        self.bounding = self.bounding & ~cap_bit(cap)?
         Ok(())
 
     # PR_SET_SECUREBITS: CAP_SETPCAP sets known bits, none of them a locked
@@ -154,10 +156,13 @@ impl CapSets
         self.securebits = next
         Ok(())
 
-    # PR_SET_KEEPCAPS: SECBIT_KEEP_CAPS.
-    pub fn set_keep_caps(self: @&CapSets, keep: bool)
+    # PR_SET_KEEPCAPS: SECBIT_KEEP_CAPS, unless its lock holds it.
+    pub fn set_keep_caps(self: @&CapSets, keep: bool) -> Result<(), CapError>
+        if (self.securebits & SECBIT_KEEP_CAPS_LOCKED) != 0
+            return Err(CapError.NotPermitted)
         let others: u32 = self.securebits & ~SECBIT_KEEP_CAPS
         self.securebits = if keep then others | SECBIT_KEEP_CAPS else others
+        Ok(())
 
     pub fn keeps_caps(self: @CapSets) -> bool
         (self.securebits & SECBIT_KEEP_CAPS) != 0
@@ -166,7 +171,10 @@ impl CapSets
     # root altogether drops the permitted and effective sets, unless
     # SECBIT_KEEP_CAPS, and the ambient set; an effective uid leaving 0
     # drops the effective set; one becoming 0 makes it the permitted set.
+    # SECBIT_NO_SETUID_FIXUP leaves every set as it is.
     pub fn uids_changed(self: @&CapSets, before: Uids, after: Uids)
+        if (self.securebits & SECBIT_NO_SETUID_FIXUP) != 0
+            return
         if before.any_root() and not after.any_root()
             if not self.keeps_caps()
                 self.permitted = 0
@@ -177,17 +185,17 @@ impl CapSets
         if before.euid != 0 and after.euid == 0
             self.effective = self.permitted
 
-    # execve with uids `ids`, of a file with no capabilities: a root task
-    # (a real or effective uid of 0, without SECBIT_NOROOT) gets its
-    # inheritable and bounding sets permitted, effective too for an
-    # effective uid of 0, and no ambient set; anyone else gets its ambient
-    # set permitted and effective. SECBIT_KEEP_CAPS ends.
+    # execve with uids `ids`, of a file with no capabilities and no set-id
+    # bit, as every file lx runs is: a root task (a real or effective uid of
+    # 0, without SECBIT_NOROOT) gets its inheritable, bounding and ambient
+    # sets permitted, and all of them effective for an effective uid of 0,
+    # else its ambient set; anyone else gets its ambient set permitted and
+    # effective. The ambient set stays. SECBIT_KEEP_CAPS ends.
     pub fn exec(self: @&CapSets, ids: Uids)
         let root: bool = (ids.ruid == 0 or ids.euid == 0) and (self.securebits & SECBIT_NOROOT) == 0
         if root
-            self.permitted = (self.inheritable | self.bounding) & ALL_CAPS
-            self.ambient = 0
-            self.effective = if ids.euid == 0 then self.permitted else 0
+            self.permitted = (self.inheritable | self.bounding | self.ambient) & ALL_CAPS
+            self.effective = if ids.euid == 0 then self.permitted else self.ambient
         else
             self.permitted = self.ambient
             self.effective = self.ambient
