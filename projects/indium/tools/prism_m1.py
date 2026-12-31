@@ -11,7 +11,7 @@ the framebuffer, not by trusting a process's word.
 
   prism_m1.py watch --qmp SOCK --serial LOG --shots DIR --timeout S \
       -- QEMU ARGV...
-  prism_m1.py apps [--parts "gpu edit music tile launch shell logout"] \
+  prism_m1.py apps [--parts "gpu edit music richtext tile launch shell logout"] \
       --bin-dir DIR --qmp SOCK --serial LOG --shots DIR --timeout S \
       -- QEMU ARGV...
   prism_m1.py linux --repository URL --package NAME --ungranted USER \
@@ -169,6 +169,14 @@ The part `edit`:
 
 Each of these steps leaves `gate: step NAME` in the serial log where it
 began, and its failure names it.
+
+`richtext`:
+
+  RICHTEXT Alt+`, `richtext` and Enter have the session start the editor,
+          whose window shows a blank page. The keys of richtext_keys.py
+          compose a note in it, edit it, save it with Ctrl+S and close the
+          window. The guest's sha256 of ~/Documents/Untitled.md is
+          launcher_note.expected.md's.
 
 `tile`:
 
@@ -381,12 +389,14 @@ FBCON_TOOLS = HERE.parents[1] / "harland" / "tools"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(FBCON_TOOLS))
 sys.path.insert(0, str(ROOT / "projects" / "imgview" / "tools"))
+sys.path.insert(0, str(ROOT / "projects" / "richtext" / "tools"))
 
 import editor_screen  # noqa: E402  (buddhafinger's cells, cursor and selection)
 import fbcon_screen  # noqa: E402  (QMP, PPM, send-key)
 import make_gate_fixtures as gate  # noqa: E402  (the viewer gate's pictures)
 import prism_art  # noqa: E402  (the bar's blend)
 import prism_session  # noqa: E402  (font faces and the text decoder)
+import richtext_keys  # noqa: E402  (the note typed into the editor)
 import vnc_screen  # noqa: E402  (a GL display's screen, read over VNC)
 from prism_session import (  # noqa: E402  (the login's key-to-frame budget)
     KEY_BUDGET_KVM_MS, KEY_BUDGET_TCG_MS, KEY_SHOW_TIMEOUT_S,
@@ -793,6 +803,12 @@ _JAMZ_FAILED = re.compile(r"jamz-window: .*$", re.M)
 # closing the window drops it. Music quits after this much more.
 RING_DRAIN_S = 2.0
 _TAKES_OPENS = re.compile(r"session: pid (\d+) takes its app's opens")
+# The richtext leg: the editor from the launcher, on an untitled document,
+# whose first save names the file.
+RICHTEXT_APP = "richtext"
+RICHTEXT_ASKED = f"prism-wm: asked the session: launch {RICHTEXT_APP}"
+RICHTEXT_FILE = "/home/harland/Documents/Untitled.md"
+RICHTEXT_EXPECTED = ROOT / "projects" / "richtext" / "test" / "fixtures" / "launcher_note.expected.md"
 # The terminal's shell holds no audio capability: /bin/jamz there is refused.
 TERMINAL_JAMZ = f"jamz {TRACK_WAV}"
 REFUSED_TEXT = "this program may not use the audio output"
@@ -5465,6 +5481,69 @@ def _launch_doom(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     return _play_and_quit(state, qmp, "DOOM", since, conn)
 
 
+def blank_page(frame: Frame, rect: tuple[int, int, int, int]) -> bool:
+    """Whether the middle half of `rect` is one colour, as the editor's page
+    is before anything is typed; the wallpaper there is shaded."""
+    x, y, w, h = rect
+    left, width = x + w // 4, w // 2
+    first = (y + h // 4) * frame.width * 3 + left * 3
+    row = frame.rgb[first:first + 3] * width
+    return all(frame.rgb[at:at + width * 3] == row
+               for at in range(first, first + (h // 2) * frame.width * 3, frame.width * 3))
+
+
+def _richtext(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """RICHTEXT: a note written in the editor the launcher starts, saved
+    under /home and read back."""
+    before = len(prismd_connections(_serial(state.serial_path)))
+    since = _launcher_query(state, qmp, RICHTEXT_APP, False)
+    if since is None:
+        return False
+    state.send(qmp, "ret")
+    if not (_wait_line(state, qmp, RICHTEXT_ASKED, since) and _wait_line(state, qmp, LAUNCHER_DOWN, since)):
+        return False
+    started = _app_connected(state, qmp, RICHTEXT_APP, since, before)
+    if started is None:
+        return False
+    launched, conn = started
+
+    def page(_q) -> tuple[int, int, int, int] | None:
+        rect = window_rect(_serial_since(state, since), conn.id, conn.pid)
+        frame = None if rect is None else state.shot(qmp)
+        return rect if frame is not None and blank_page(frame, rect) else None
+
+    rect = state.wait(qmp, f"{RICHTEXT_APP}'s blank page", page)
+    if rect is None:
+        return False
+    print(f"RICHTEXT launched from Alt+`: {launched.line}; its blank page is up at "
+          f"{rect[0]},{rect[1]} {rect[2]}x{rect[3]}")
+    state.send(qmp, f"{richtext_keys.COMPOSE} {richtext_keys.EDIT}")
+    if not _connection_gone(state, qmp, RICHTEXT_APP, since, conn):
+        return False
+    print(f"RICHTEXT closed by Escape after the edit and Ctrl+S: connection {conn.id} revoked")
+    return _richtext_read(state, qmp)
+
+
+def _richtext_read(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """The saved file's sha256 in the guest against the expected Markdown's;
+    a file that differs is shown with `cat`."""
+    want = hashlib.sha256(RICHTEXT_EXPECTED.read_bytes()).hexdigest()
+    state.send(qmp, type_keys(f"clear; sha256sum {RICHTEXT_FILE}") + " ret")
+    shown = state.wait_screen(qmp, f"sha256sum of {RICHTEXT_FILE}",
+                              lambda s: _sum_shown(s.lines) is not None and s.prompt_ready())
+    if shown is None:
+        return False
+    got = _sum_shown(shown.lines)
+    if got != want:
+        held = _run(state, qmp, f"cat {RICHTEXT_FILE}")
+        lines = [] if held is None else [line for line in held.lines if line]
+        print(f"FAIL: RICHTEXT {RICHTEXT_FILE} is {got} in the guest, not "
+              f"{RICHTEXT_EXPECTED.name}'s {want}; it reads {lines}")
+        return False
+    print(f"RICHTEXT read back: the guest's {RICHTEXT_FILE} is {RICHTEXT_EXPECTED.name}, sha256 {got[:12]}")
+    return True
+
+
 def _choose_app(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
     """CHOOSE: Ctrl+Enter on a file, then the chooser's first app."""
     before = len(prismd_connections(_serial(state.serial_path)))
@@ -6322,6 +6401,13 @@ def _apps_selftest() -> bool:
     if app_close_button(log, Connection(65540, 19)) != (30, 40) or app_close_button(log, Connection(3, 4)) is not None:
         print("FAIL: selftest an app's close button")
         return False
+    page = bytes((0x1C, 0x2A, 0x36))
+    shaded = bytearray(page * (40 * 40))
+    shaded[(20 * 40 + 20) * 3] += 1
+    for rgb, want in ((page * (40 * 40), True), (bytes(shaded), False)):
+        if blank_page(Frame(40, 40, rgb), (4, 4, 32, 32)) != want:
+            print(f"FAIL: selftest the editor's blank page: got {not want}, want {want}")
+            return False
     return True
 
 
@@ -6353,8 +6439,8 @@ def _shell(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
 # for the last three: `launch`'s chords leave the terminals tiled, `shell`
 # starts from any desktop, opens a terminal of its own and leaves STAYS_OPEN
 # beside it, and `logout` starts from any desktop and ends the login.
-APP_PARTS = {"gpu": _gpu, "edit": _edit_all, "music": _music, "tile": _tile_and_close,
-             "launch": _launch, "shell": _shell, "logout": _log_out}
+APP_PARTS = {"gpu": _gpu, "edit": _edit_all, "music": _music, "richtext": _richtext,
+             "tile": _tile_and_close, "launch": _launch, "shell": _shell, "logout": _log_out}
 ANY_DESKTOP_PARTS = {"shell", "logout"}
 
 
