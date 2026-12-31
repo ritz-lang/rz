@@ -1,0 +1,134 @@
+# The messages an asker and prismd exchange about the windows on show.
+import ritzlib.gvec { vec_new }
+import ritzlib.ipc { Message }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import protocol.tree {
+    MAX_TREE_WINDOWS, MSG_TREE, ShownDesk, ShownWindow, TreeAsk, TreeKey, TreeRefusal, TreeReply,
+    ask_message, key_path, read_ask, read_reply, reply_message
+}
+import types.rect { Rect, Size }
+
+const KEY: TreeKey = TreeKey { high: 0x0123456789ABCDEF, low: 0xFEDCBA9876543210 }
+
+fn window(title: StrView, id: Option<u64>) -> ShownWindow
+    ShownWindow {
+        pid: 41, place: Rect.new(-3, 20, 300, 400), focused: true, window: id, title: title
+    }
+
+[[test]]
+fn test_tree_key_is_its_hex_digits() -> i32
+    let text: String = KEY.text()
+    assert text.eq("0123456789abcdeffedcba9876543210"), "32 digits, the high half first"
+    match TreeKey.parse(text.as_view())
+        Some(key) =>
+            assert key.matches(@KEY), "the same key"
+        None =>
+            assert false, "it parses"
+    let other: TreeKey = TreeKey { high: KEY.high, low: KEY.low ^ 1 }
+    assert not KEY.matches(@other), "one bit apart"
+    assert TreeKey.parse("0123").is_none(), "too short"
+    assert TreeKey.parse("0123456789ABCDEFfedcba9876543210").is_none(), "not hex as written"
+    assert key_path("/home/ann").eq("/home/ann/.prism-a11y"), "in the user's home"
+    0
+
+[[test]]
+fn test_tree_keys_differ() -> i32
+    match TreeKey.random()
+        Ok(one) =>
+            match TreeKey.random()
+                Ok(two) =>
+                    assert not one.matches(@two), "a key each"
+                Err(_) =>
+                    assert false, "random bytes"
+        Err(_) =>
+            assert false, "random bytes"
+    0
+
+[[test]]
+fn test_tree_ask_round_trips() -> i32
+    let desk: Message = ask_message(@TreeAsk { key: KEY, window: None, check: false })
+    match read_ask(@desk, desk.payload_len())
+        Some(ask) =>
+            assert ask.window.is_none() and not ask.check, "about the desk"
+        None =>
+            assert false, "an ask"
+    let sent: Message = ask_message(@TreeAsk { key: KEY, window: Some(0x2_0000_0001), check: true })
+    match read_ask(@sent, sent.payload_len())
+        Some(ask) =>
+            assert ask.key.matches(@KEY) and ask.check, "as sent"
+            assert ask.window.unwrap_or(0) == 0x2_0000_0001, "the window, both halves"
+        None =>
+            assert false, "an ask"
+    assert read_ask(@sent, sent.payload_len() - 1).is_none(), "cut short"
+    assert read_ask(@sent, sent.payload_len() + 4).is_none(), "with more after it"
+    assert read_ask(@sent, -1).is_none(), "of no length"
+    let foreign: Message = Message.new(MSG_TREE + 1)
+    assert read_ask(@foreign, 28).is_none(), "of another type"
+    0
+
+[[test]]
+fn test_tree_reply_round_trips_its_windows() -> i32
+    var desk: ShownDesk = ShownDesk { screen: Size.new(1280, 800), windows: vec_new<ShownWindow>() }
+    desk.windows.push(window("Calculator", Some(0x1_0000_0002)))
+    desk.windows.push(window("", None))
+    let sent: Message = reply_message(@TreeReply.Desk(desk))
+    match read_reply(@sent, sent.payload_len())
+        Some(reply) =>
+            match @reply
+                Desk(d) =>
+                    assert d.screen.width == 1280 and d.screen.height == 800, "the screen"
+                    assert d.windows.len() == 2, "both windows"
+                    let first: @ShownWindow = @d.windows[0]
+                    assert first.pid == 41 and first.focused, "whose, with the keyboard"
+                    assert first.place.eq(Rect.new(-3, 20, 300, 400)), "where, off the left edge too"
+                    assert first.window.unwrap_or(0) == 0x1_0000_0002, "what to ask by"
+                    assert first.title.eq("Calculator"), "its title"
+                    assert d.windows[1].window.is_none(), "one with no tree"
+                Refused(_) =>
+                    assert false, "a desk"
+        None =>
+            assert false, "a reply"
+    0
+
+[[test]]
+fn test_tree_reply_names_no_more_windows_than_fit() -> i32
+    var long: String = string_new()
+    for _i in 0..1000
+        assert long.push_str("t"), "a long title"
+    var desk: ShownDesk = ShownDesk { screen: Size.new(1, 1), windows: vec_new<ShownWindow>() }
+    for _i in 0..MAX_TREE_WINDOWS + 3
+        desk.windows.push(window(long.as_view(), None))
+    let sent: Message = reply_message(@TreeReply.Desk(desk))
+    match read_reply(@sent, sent.payload_len())
+        Some(reply) =>
+            match @reply
+                Desk(d) =>
+                    assert d.windows.len() == MAX_TREE_WINDOWS, "the first of them"
+                    assert d.windows[0].title.len == 128, "a title cut"
+                Refused(_) =>
+                    assert false, "a desk"
+        None =>
+            assert false, "a reply"
+    0
+
+[[test]]
+fn test_tree_reply_says_why_not() -> i32
+    let sent: Message = reply_message(@TreeReply.Refused(TreeRefusal.WrongKey))
+    match read_reply(@sent, sent.payload_len())
+        Some(reply) =>
+            match reply
+                Refused(why) =>
+                    assert why.describe().contains("another user"), "why"
+                Desk(_) =>
+                    assert false, "a refusal"
+        None =>
+            assert false, "a reply"
+    var odd: Message = Message.new(MSG_TREE)
+    assert odd.write_u32(0, 0) and odd.write_u32(4, 9), "a refusal of no kind"
+    assert read_reply(@odd, 8).is_none(), "is no reply"
+    assert odd.write_u32(0, 7), "nor another kind of answer"
+    assert read_reply(@odd, 8).is_none(), "is one"
+    0

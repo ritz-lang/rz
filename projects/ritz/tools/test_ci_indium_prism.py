@@ -422,10 +422,10 @@ def test_make_prism_boots_the_v1_desktop_until_the_split_session_has_a_wm():
     assert 'name.eq("prism-v2")' in boot_mode, boot_mode
     init = (INDIUM / "src" / "init.ritz").read_text()
     assert "Prism => DiskMode.Prism.boot(tells_svcd)" in init, init
-    assert "PrismV2 => DiskMode.PrismV2(jobs).boot(tells_svcd)" in init, init
+    assert "PrismV2 => DiskMode.PrismV2(jobs, wants_a11y(cmdline)).boot(tells_svcd)" in init, init
     unlock = (INDIUM / "src" / "init_unlock.ritz").read_text()
     assert "Prism => prism_mode()" in unlock, unlock
-    assert "PrismV2(jobs) => prism_v2_mode(" in unlock, unlock
+    assert "PrismV2(jobs, a11y) => prism_v2_mode(@jobs, a11y)" in unlock, unlock
 
 
 @pytest.mark.unit
@@ -856,7 +856,7 @@ def test_prism_boot_script_reads_the_first_frame_headless():
 
 
 @pytest.mark.integration
-def test_print_prism_cmdline_is_the_line_make_prism_boots():
+def test_print_prism_cmdline_is_the_line_make_prism_boots_an_agents_included():
     """AGAST #5722: the gate's session boots read `make prism`'s command line
     from this target, override included."""
     r = _make("print-prism-cmdline", dry_run=False)
@@ -864,6 +864,23 @@ def test_print_prism_cmdline_is_the_line_make_prism_boots():
     assert r.stdout == "quiet -- mode=prism\n", r.stdout
     r = _make("print-prism-cmdline", dry_run=False, extra=("CMDLINE_prism=-- mode=prism-v2",))
     assert r.stdout == "-- mode=prism-v2\n", r.stdout
+    # `make prism AGENT=on` is a desktop `iris-mcp --prism` can work: its
+    # socket, ssh and the accessibility endpoint. The release image never has
+    # the program the endpoint needs.
+    r = _make("print-prism-cmdline", dry_run=False, extra=("AGENT=on",))
+    assert r.stdout == "quiet -- mode=prism-v2 a11y=on sshd=on\n", r.stdout
+    recipe = _make("prism", extra=("AGENT=on", "AGENT_QMP=/x/agent.qmp", "AGENT_SSH_PORT=2345")).stdout
+    qemu = _qemu_line(recipe)
+    assert "-qmp unix:/x/agent.qmp,server=on,wait=off" in qemu, qemu
+    assert "hostfwd=tcp:127.0.0.1:2345-:22" in qemu, "ssh, from this host alone"
+    assert "iris-mcp --prism /x/agent.qmp" in recipe, recipe
+    plain = _qemu_line(_make("prism").stdout)
+    assert "agent.qmp" not in plain and "hostfwd" not in plain, plain
+    assert _make("prism", extra=("AGENT=yes",)).returncode != 0
+    asker = "prism-a11y.elf:/bin/prism-a11y"
+    assert asker in _make("build/indium-initramfs.tar", force=True).stdout
+    release = _make("build/release-initramfs.tar", force=True)
+    assert "mkinitramfs.py" in release.stdout and "prism-a11y" not in release.stdout, release.stdout
 
 
 @pytest.mark.unit

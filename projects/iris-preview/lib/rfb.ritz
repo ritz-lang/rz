@@ -1,0 +1,242 @@
+# rfb: the screen a GL display shows, read over QEMU's VNC server.
+#
+# QMP's screendump has nothing to read on a GL display: the scanout is a
+# texture of the host's. QEMU reads that back for a VNC client. This is a
+# minimal RFB 3.8 one: no password, 32-bit true colour, raw rectangles, one
+# whole screen a read, following the screen's size.
+import ritzlib.endian {
+    endian_read_u16_be, endian_read_u32_be, endian_write_u16_be, endian_write_u32_be,
+}
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.instant { Instant }
+import ritzlib.net { unix_connect }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timedread { TimedRead, read_timeout }
+
+import imaging.image { Image, ImageError }
+
+const PROTOCOL: StrView = "RFB 003.008\n"
+const PROTOCOL_LEN: i64 = 12
+const SECURITY_NONE: u8 = 1
+const SHARED: u8 = 1
+
+# The client's messages.
+const SET_PIXEL_FORMAT: u8 = 0
+const SET_ENCODINGS: u8 = 2
+const UPDATE_REQUEST: u8 = 3
+
+# The server's.
+const SCREEN_UPDATE: u8 = 0
+const COLOUR_MAP: u8 = 1
+const BELL: u8 = 2
+const CUT_TEXT: u8 = 3
+
+const ENCODING_RAW: u32 = 0
+# The pseudo-encoding (-223) by which the server says the screen changed size.
+const ENCODING_DESKTOP_SIZE: u32 = 0xFFFF_FF21
+
+# SetPixelFormat: 32 bits a pixel, depth 24, little-endian, true colour, 8
+# bits a channel, red at bit 16, green at 8 and blue at 0, so B G R X.
+const BGRX_FORMAT: [20]u8 = [
+    SET_PIXEL_FORMAT, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0
+]
+const PIXEL_BYTES: i64 = 4
+
+# The server's pixel format, which BGRX_FORMAT replaces.
+const SERVER_FORMAT_LEN: i64 = 16
+# The most bytes of a desktop name or cut text skipped, so a server that
+# lies can't make this allocate what it likes.
+const MAX_SKIP: i64 = 1048576
+const COLOUR_ENTRY_LEN: i64 = 6
+
+# Why there is no picture.
+pub enum RfbError
+    Socket(Errno)               # the socket can't be reached or used
+    Closed                      # the server hung up
+    TimedOut
+    NotRfb                      # no RFB greeting, or a message that is not RFB
+    NeedsPassword               # the server offers no login without one
+    Encoding(u32)               # a rectangle in an encoding never asked for
+    Size(ImageError)            # a screen of a size no Image has
+
+impl RfbError
+    # One line saying what went wrong.
+    pub fn describe(self: @RfbError) -> String
+        var out: String = string_new()
+        match self
+            Socket(e) => format_into(@&out, "the VNC socket: {e.message()}")
+            Closed => format_into(@&out, "the VNC server closed the connection")
+            TimedOut => format_into(@&out, "the VNC server did not answer")
+            NotRfb => format_into(@&out, "the VNC socket said something that is not RFB")
+            NeedsPassword => format_into(@&out, "the VNC server asks for a password")
+            Encoding(e) => format_into(@&out, "a VNC rectangle in encoding {e}, not raw")
+            Size(e) => format_into(@&out, "the VNC screen: {e.describe()}")
+        out
+
+# A connection to a VNC server, closed when dropped.
+pub struct Rfb
+    socket: Fd
+    width: i64                  # the screen, as the server last gave it
+    height: i64
+    patience_ms: i64            # how long one read of the screen may take
+
+impl Rfb
+    # The server listening at the unix socket `path`.
+    pub fn connect(path: StrView, patience_ms: i64) -> Result<Rfb, RfbError>
+        match unix_connect(path)
+            Ok(fd) => Rfb.over(fd, patience_ms)
+            Err(e) => Err(RfbError.Socket(e))
+
+    # The server at the other end of `socket`, which this takes over, once
+    # they have agreed on raw B G R X rectangles.
+    pub fn over(socket: Fd, patience_ms: i64) -> Result<Rfb, RfbError>
+        var rfb: Rfb = Rfb { socket: socket, width: 0, height: 0, patience_ms: patience_ms }
+        let since: Instant = Instant.now()
+        let greeting: Vec<u8> = rfb.exact(PROTOCOL_LEN, since)?
+        if greeting[0] != 'R' or greeting[1] != 'F' or greeting[2] != 'B'
+            return Err(RfbError.NotRfb)
+        rfb.send(PROTOCOL.as_bytes())?
+        rfb.log_in(since)?
+        let shared: [1]u8 = [SHARED]
+        rfb.send(@shared)?
+        let size: Vec<u8> = rfb.exact(4, since)?
+        rfb.width = endian_read_u16_be(@size, 0) as i64
+        rfb.height = endian_read_u16_be(@size, 2) as i64
+        let _format: Vec<u8> = rfb.exact(SERVER_FORMAT_LEN, since)?
+        rfb.skip_counted(since)?
+        rfb.send(@BGRX_FORMAT)?
+        var encodings: [12]u8 = [0; 12]
+        encodings[0] = SET_ENCODINGS
+        endian_write_u16_be(@encodings, 2, 2)
+        endian_write_u32_be(@encodings, 4, ENCODING_RAW)
+        endian_write_u32_be(@encodings, 8, ENCODING_DESKTOP_SIZE)
+        rfb.send(@encodings)?
+        Ok(rfb)
+
+    # Takes the login that needs no password.
+    fn log_in(self: @&Rfb, since: Instant) -> Result<(), RfbError>
+        let count: Vec<u8> = self.exact(1, since)?
+        if count[0] == 0
+            return Err(RfbError.NotRfb)
+        let offered: Vec<u8> = self.exact(count[0] as i64, since)?
+        var open: bool = false
+        for i in 0..offered.len()
+            if offered[i] == SECURITY_NONE
+                open = true
+        if not open
+            return Err(RfbError.NeedsPassword)
+        let choice: [1]u8 = [SECURITY_NONE]
+        self.send(@choice)?
+        let verdict: Vec<u8> = self.exact(4, since)?
+        if endian_read_u32_be(@verdict, 0) != 0 then Err(RfbError.NeedsPassword) else Ok(())
+
+    # The whole screen as it is now, opaque.
+    pub fn screen(self: @&Rfb) -> Result<Image, RfbError>
+        let since: Instant = Instant.now()
+        var request: [10]u8 = [0; 10]
+        request[0] = UPDATE_REQUEST
+        endian_write_u16_be(@request, 6, self.width as u16)
+        endian_write_u16_be(@request, 8, self.height as u16)
+        self.send(@request)?
+        loop
+            let kind: Vec<u8> = self.exact(1, since)?
+            match kind[0]
+                SCREEN_UPDATE => return self.update(since)
+                COLOUR_MAP =>
+                    let head: Vec<u8> = self.exact(5, since)?
+                    let entries: i64 = endian_read_u16_be(@head, 3) as i64
+                    let _map: Vec<u8> = self.exact(entries * COLOUR_ENTRY_LEN, since)?
+                BELL => pass
+                CUT_TEXT =>
+                    let _pad: Vec<u8> = self.exact(3, since)?
+                    self.skip_counted(since)?
+                _ => return Err(RfbError.NotRfb)
+
+    # The screen the rectangles of one update draw. A new size starts it
+    # again at that size.
+    fn update(self: @&Rfb, since: Instant) -> Result<Image, RfbError>
+        let head: Vec<u8> = self.exact(3, since)?
+        var image: Image = blank(self.width, self.height)?
+        for _r in 0..endian_read_u16_be(@head, 1) as i64
+            let rect: Vec<u8> = self.exact(12, since)?
+            let x: i64 = endian_read_u16_be(@rect, 0) as i64
+            let y: i64 = endian_read_u16_be(@rect, 2) as i64
+            let width: i64 = endian_read_u16_be(@rect, 4) as i64
+            let height: i64 = endian_read_u16_be(@rect, 6) as i64
+            match endian_read_u32_be(@rect, 8)
+                ENCODING_DESKTOP_SIZE =>
+                    self.width = width
+                    self.height = height
+                    image = blank(width, height)?
+                ENCODING_RAW =>
+                    if x + width > self.width or y + height > self.height
+                        return Err(RfbError.NotRfb)
+                    for row in 0..height
+                        let bgrx: Vec<u8> = self.exact(width * PIXEL_BYTES, since)?
+                        put_row(@&image, x, y + row, @bgrx)
+                other => return Err(RfbError.Encoding(other))
+        Ok(image)
+
+    # Reads and drops a run of bytes its own 32-bit length precedes.
+    fn skip_counted(self: @&Rfb, since: Instant) -> Result<(), RfbError>
+        let size: Vec<u8> = self.exact(4, since)?
+        let n: i64 = endian_read_u32_be(@size, 0) as i64
+        if n > MAX_SKIP
+            return Err(RfbError.NotRfb)
+        let _skipped: Vec<u8> = self.exact(n, since)?
+        Ok(())
+
+    fn send(self: @Rfb, bytes: [u8]) -> Result<(), RfbError>
+        match self.socket.write_all(bytes)
+            Ok(_) => Ok(())
+            Err(e) => Err(broken(e))
+
+    # The next `n` bytes, waited for until the patience that began at
+    # `since` runs out.
+    fn exact(self: @Rfb, n: i64, since: Instant) -> Result<Vec<u8>, RfbError>
+        let out: Vec<u8> = vec_zeroed<u8>(n)
+        var got: i64 = 0
+        while got < n
+            let left: i64 = self.patience_ms - since.elapsed().as_millis()
+            if left <= 0
+                return Err(RfbError.TimedOut)
+            let read: TimedRead = match read_timeout(@self.socket, out[got..n], left as i32)
+                Ok(r) => r
+                Err(e) => return Err(broken(e))
+            match read
+                Read(count) =>
+                    if count == 0
+                        return Err(RfbError.Closed)
+                    got += count
+                TimedOut => return Err(RfbError.TimedOut)
+        Ok(out)
+
+impl Drop for Rfb
+    fn drop(self: @&Rfb)
+        self.socket.close_quiet()
+
+fn blank(width: i64, height: i64) -> Result<Image, RfbError>
+    match Image.blank(width, height)
+        Ok(i) => Ok(i)
+        Err(e) => Err(RfbError.Size(e))
+
+# Draws the B G R X pixels `bgrx` from (`x`, `y`) on, opaque.
+fn put_row(image: @&Image, x: i64, y: i64, bgrx: @Vec<u8>)
+    let row: [u8] = image.row_mut(y)
+    for i in 0..bgrx.len() / PIXEL_BYTES
+        let to: i64 = (x + i) * PIXEL_BYTES
+        let from: i64 = i * PIXEL_BYTES
+        row[to] = bgrx[from + 2]
+        row[to + 1] = bgrx[from + 1]
+        row[to + 2] = bgrx[from]
+        row[to + 3] = 255
+
+# A socket call failed with `e`: the server gone, or another failure.
+fn broken(e: Errno) -> RfbError
+    match e
+        Pipe | ConnReset => RfbError.Closed
+        _ => RfbError.Socket(e)

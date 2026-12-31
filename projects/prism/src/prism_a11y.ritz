@@ -1,0 +1,158 @@
+# prism-a11y: print what the windows on the display say of themselves, for a
+# program of the user logged in there: `iris-mcp --prism` runs it over ssh
+# (projects/iris/docs/DESIGN.md §14.7).
+#
+#   prism-a11y [--check]
+#
+# One line of JSON (a11y/report): each window's place, and its app's
+# accessibility tree, with what `iris.ui.check` finds too under --check. It
+# works on a boot with `a11y=on`, from an ssh login of the account whose
+# session is on the display (protocol/tree). It fails with the reason on
+# standard error.
+import ritzlib.argspec { wants_help }
+import ritzlib.cap { CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.fd { fd_stdout }
+import ritzlib.fs { read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { Message, Received, close, recv_within, send }
+import ritzlib.json { Json }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.result { Result }
+import ritzlib.service { service_connect }
+import ritzlib.span { Span, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms, sleep_ms }
+import ritzlib.timer { now_millis }
+
+import a11y.report { Heard, desk_json }
+import api.clipboard { ClipReader, GrantedPipe }
+import protocol.tree {
+    MSG_TREE, ShownDesk, ShownWindow, TREE_SERVICE, TreeAsk, TreeKey, TreeReply, ask_message,
+    key_path, read_reply,
+}
+import sys_abi.proc { process_name }
+
+const USAGE: StrView = "usage: prism-a11y [--check]\n"
+const EXIT_FAILED: i32 = 1
+const EXIT_USAGE: i32 = 2
+
+# How long prismd has to answer.
+const ANSWER_MS: i64 = 5000
+# How long one app has to write its tree, and all of them together: one that
+# is stuck costs the others little.
+const TREE_MS: i64 = 1500
+const TREES_MS: i64 = 6000
+const LOOK_AGAIN_MS: i64 = 2
+
+pub fn main(args: Span<StrView>) -> i32
+    if wants_help(args)
+        print("{USAGE}")
+        return 0
+    let check: bool = match args.len
+        1 => false
+        _ =>
+            if args.len != 2 or not args[1].eq("--check")
+                eprint("{USAGE}")
+                return EXIT_USAGE
+            true
+    match look(check)
+        Ok(desk) => show(@desk)
+        Err(why) =>
+            eprint("prism-a11y: {why.as_view()}\n")
+            EXIT_FAILED
+
+# Prints `out` as a line: the exit status.
+fn show(out: @Json) -> i32
+    var line: String = out.to_string()
+    let _nl: bool = line.push_str("\n")
+    match fd_stdout().write_all(line.as_view().as_bytes())
+        Ok(_) => 0
+        Err(_) => EXIT_FAILED
+
+# Asks prismd, and then each window's app, what is on show.
+fn look(check: bool) -> Result<Json, String>
+    let key: TreeKey = session_key()?
+    let channel: CapHandle = asked(TreeAsk { key: key, window: None, check: check })?
+    defer close(@channel)
+    var msg: Message = Message.new(MSG_TREE)
+    let got: Received = match recv_within(@channel, @&msg, duration_ms(ANSWER_MS))
+        Ok(r) => r
+        Err(e) => return Err(lost(e))
+    match read_reply(@msg, got.len())
+        Some(reply) =>
+            match reply
+                Refused(why) => Err(string_from(why.describe()))
+                Desk(desk) =>
+                    let heard: Vec<Heard> = hear(@desk, key, check)
+                    Ok(desk_json(@desk, span_from_vec(@heard)))
+        None => Err(string_from("prismd's answer is not one"))
+
+# A new channel to prismd that has carried `ask`.
+fn asked(ask: TreeAsk) -> Result<CapHandle, String>
+    let channel: CapHandle = match service_connect(TREE_SERVICE)
+        Ok(c) => c
+        Err(e) => return Err(no_service(e))
+    match send(@channel, @ask_message(@ask))
+        Ok(_) => Ok(channel)
+        Err(e) =>
+            let _ = close(@channel)
+            Err(lost(e))
+
+# The key of the session on the display, from this user's home.
+fn session_key() -> Result<TreeKey, String>
+    let home: StrView = match env_get("HOME")
+        Some(h) => h
+        None => return Err(string_from("no HOME: no key of a session to look for"))
+    let text: String = match read_file(key_path(home).as_view())
+        Ok(t) => t
+        Err(_) => return Err(string_from("this account has had no session on the display"))
+    match TreeKey.parse(text.as_view().trim())
+        Some(key) => Ok(key)
+        None => Err(string_from("this account's session key is damaged: log in again"))
+
+# What each window's app says of it, asked one after the other, as prismd
+# answers few at a time.
+fn hear(desk: @ShownDesk, key: TreeKey, check: bool) -> Vec<Heard>
+    let deadline: i64 = now_millis() + TREES_MS
+    var heard: Vec<Heard> = vec_new<Heard>()
+    for window in desk.windows
+        let tree: String = match window.window
+            Some(id) => tree_of(TreeAsk { key: key, window: Some(id), check: check }, deadline)
+            None => string_new()
+        heard.push(Heard { app: process_name(window.pid as i64), tree: tree })
+    heard
+
+# What the app of the window `ask` names wrote by `deadline`, within TREE_MS;
+# empty when it wrote nothing.
+fn tree_of(ask: TreeAsk, deadline: i64) -> String
+    let channel: CapHandle = match asked(ask)
+        Ok(c) => c
+        # The desk was answered: this window alone goes without.
+        Err(_) => return string_new()
+    let started: i64 = now_millis()
+    let until: i64 = if started + TREE_MS < deadline then started + TREE_MS else deadline
+    var reader: ClipReader<GrantedPipe> = ClipReader.new(GrantedPipe.new(channel.packed()), started)
+    while now_millis() < until
+        match reader.turn(now_millis())
+            Some(result) =>
+                return match result
+                    Ok(text) => text
+                    # An app that hung up or wrote something else has no tree.
+                    Err(_) => string_new()
+            None => sleep_ms(LOOK_AGAIN_MS)
+    string_new()
+
+# Why there is no channel to prismd.
+fn no_service(e: Errno) -> String
+    match e
+        NoDev => string_from("the accessibility endpoint is off: boot with a11y=on")
+        Perm => string_from("this process may not ask: run it from an ssh login")
+        _ => lost(e)
+
+fn lost(e: Errno) -> String
+    var why: String = string_new()
+    format_into(@&why, "prismd did not answer: {e.message()}")
+    why
