@@ -96,6 +96,7 @@ import lib.fdobj {
     signal_to_take, write_siginfo,
     OBJ_CAP,
 }
+import lib.caps { CapError, CapSets, CAP_SYS_ADMIN }
 import lib.creds {
     host_open_of, open_wants, CredError, Creds, HostOpen, Ids, NameRefusal, Target, F_OK, ID_KEEP,
     NGROUPS_CAP, O_ACCMODE,
@@ -105,7 +106,7 @@ import lib.shm {
     read_shm_set, write_shmid_ds, Attached, Backing, MapTable, Mapping, SegTable, ShmSegment,
     SHMID_DS_BYTES, SHM_EXEC, SHM_RDONLY, SHM_RND,
 }
-import lib.prctl { Persona, PrctlOp, TASK_NAME_BYTES, decode_prctl }
+import lib.prctl { Persona, PrctlArgs, PrctlOp, TASK_NAME_BYTES, decode_prctl }
 import lib.owners {
     is_owner_file, Owner, OwnerTable, OWNER_RECORD_BYTES, OWNERS_GUEST_PATH, OWNERS_MAGIC,
     OWNERS_TEMP_GUEST_PATH,
@@ -11257,6 +11258,7 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
         g_tasks[g_cur].persona.name_from_path(exe.view())
         g_tasks[g_cur].exe = *exe
         g_tasks[g_cur].execed = true
+        g_tasks[g_cur].creds.exec_caps()
     trace_exec()
     arm_exec(planted.entry, sp)
     if borrowed
@@ -16149,7 +16151,11 @@ const CLOCK_BOOTTIME_ALARM: i64 = 9
 const CLOCK_MONOTONIC_RAW: i64 = 4
 const CLOCK_REALTIME_COARSE: i64 = 5
 const CLOCK_MONOTONIC_COARSE: i64 = 6
-const CAP_LAST_CAP: u64 = 40
+const PR_SPEC_LAST: u64 = 2
+const PR_SPEC_NOT_AFFECTED: i64 = 0
+# struct sock_fprog: a u16 length, padding, the filter's address.
+const SOCK_FPROG_BYTES: i64 = 16
+const BPF_MAXINSNS: i64 = 4096
 const STACK_LIMIT: u64 = STACK_HI - STACK_LO
 const CPU_MASK_BYTES: u64 = 8
 
@@ -16236,7 +16242,7 @@ fn task_view(subject: Subject) -> TaskView
         sid: task.sid,
         uid: creds.ruid as i64, gid: creds.rgid as i64, threads: threads_of(task.tgid),
         signals: signal_status(slot), locked: g_tasks[task.vm].locks.bytes(),
-        state: proc_state(slot), cpu: cpu_ticks(subject),
+        state: proc_state(slot), cpu: cpu_ticks(subject), caps: creds.caps,
     }
 
 # The CPU time /proc gives for `subject`: a thread's own, all of it user
@@ -18596,12 +18602,92 @@ fn set_creds(creds: Creds)
 fn change_creds(result: Result<(), CredError>, creds: Creds) -> i64
     match result
         Ok(_) =>
-            set_creds(creds)
+            var changed: Creds = creds
+            changed.settle_caps(creds_now().uids())
+            set_creds(changed)
             0
         Err(e) => cred_errno(e)
 
+const LINUX_CAPGET: u64 = 125
+const LINUX_CAPSET: u64 = 126
+# The capget/capset versions: v1 has one 32-bit word per set, v2 and v3 two.
+const CAP_VERSION_1: u32 = 0x19980330
+const CAP_VERSION_2: u32 = 0x20071026
+const CAP_VERSION_3: u32 = 0x20080522
+# A __user_cap_data_struct: effective, permitted and inheritable words.
+const CAP_DATA_BYTES: i64 = 12
+
+# The words per set the version in `header` names; for one it does not
+# know, EINVAL, with v3 written back as the one it prefers.
+fn cap_words(header: u64) -> Result<i64, i64>
+    let version: u32 = match user_u32(header)
+        Some(v) => v
+        None => return Err(EFAULT)
+    if version == CAP_VERSION_1
+        return Ok(1)
+    if version == CAP_VERSION_2 or version == CAP_VERSION_3
+        return Ok(2)
+    if store_user_i32(header, CAP_VERSION_3 as i64) < 0
+        return Err(EFAULT)
+    Err(EINVAL)
+
+# capget: the sets of the task the header's pid names, the caller's for 0.
+# A null data pointer only asks whether the version is known.
+fn linux_capget(header: u64, data: u64) -> i64
+    let words: i64 = match cap_words(header)
+        Ok(n) => n
+        Err(e) => return if data == 0 and e == EINVAL then 0 else e
+    if data == 0
+        return 0
+    let pid: i64 = match user_u32(header + 4)
+        Some(p) => (p as i32) as i64
+        None => return EFAULT
+    if pid < 0
+        return EINVAL
+    let slot: i64 = if pid == 0 then g_cur else find_pid(pid)
+    if not task_ok(slot) or not task_live(slot)
+        return ESRCH
+    let caps: CapSets = g_tasks[slot].creds.caps
+    var raw: [24]u8 = [0; 24]
+    for w in 0..words
+        let shift: u64 = (w * 32) as u64
+        let at: i64 = w * CAP_DATA_BYTES
+        put_i32(@raw, at, ((caps.effective >> shift) & 0xFFFFFFFF) as i64)
+        put_i32(@raw, at + 4, ((caps.permitted >> shift) & 0xFFFFFFFF) as i64)
+        put_i32(@raw, at + 8, ((caps.inheritable >> shift) & 0xFFFFFFFF) as i64)
+    copy_to_user_at(data, @raw, 0, words * CAP_DATA_BYTES)
+
+# capset: the caller's own sets, by Linux's rules (CapSets.set).
+fn linux_capset(header: u64, data: u64) -> i64
+    let words: i64 = match cap_words(header)
+        Ok(n) => n
+        Err(e) => return e
+    let pid: i64 = match user_u32(header + 4)
+        Some(p) => (p as i32) as i64
+        None => return EFAULT
+    if pid != 0 and pid != self_pid()
+        return EPERM
+    var raw: [24]u8 = [0; 24]
+    if copy_from_user(data, @raw, words * CAP_DATA_BYTES) < 0
+        return EFAULT
+    var sets: [3]u64 = [0; 3]
+    for w in 0..words
+        for k in 0..3
+            let word: u64 = (i32_at(@raw, w * CAP_DATA_BYTES + k * 4) as u64) & 0xFFFFFFFF
+            sets[k] = sets[k] | (word << ((w * 32) as u64))
+    var creds: Creds = creds_now()
+    match creds.caps.set(sets[0], sets[1], sets[2])
+        Ok(_) =>
+            set_creds(creds)
+            0
+        Err(e) => cap_errno(e)
+
 fn linux_creds(nr: u64, a1: u64, a2: u64, a3: u64) -> Option<i64>
     var c: Creds = creds_now()
+    if nr == LINUX_CAPGET
+        return Some(linux_capget(a1, a2))
+    if nr == LINUX_CAPSET
+        return Some(linux_capset(a1, a2))
     if nr == LINUX_GETUID
         return Some(c.ruid as i64)
     if nr == LINUX_GETEUID
@@ -18686,12 +18772,13 @@ fn set_groups(creds: Creds, size: u64, va: u64) -> i64
     let r: Result<(), CredError> = c.set_groups(all.to(size as i64))
     change_creds(r, c)
 
-fn linux_prctl(option: u64, arg2: u64) -> i64
+fn linux_prctl(option: u64, args: PrctlArgs) -> i64
     if not task_ok(g_cur)
         return EINVAL
-    let op: PrctlOp = match decode_prctl(option, arg2)
+    let op: PrctlOp = match decode_prctl(option, args)
         Some(o) => o
         None => return EINVAL
+    let arg2: u64 = args.arg2
     match op
         SetName =>
             var raw: [16]u8 = [0; 16]
@@ -18719,22 +18806,78 @@ fn linux_prctl(option: u64, arg2: u64) -> i64
             g_tasks[g_cur].persona.no_new_privs = true
             0
         GetNoNewPrivs => if g_tasks[g_cur].persona.no_new_privs then 1 else 0
-        SetKeepCaps(on) =>
-            g_tasks[g_cur].persona.keep_caps = on
-            0
-        GetKeepCaps => if g_tasks[g_cur].persona.keep_caps then 1 else 0
         SetSubreaper(on) =>
             g_tasks[g_cur].persona.subreaper = on
             0
         GetSubreaper => store_user_i32(arg2, if g_tasks[g_cur].persona.subreaper then 1 else 0)
-        CapBoundRead =>
-            if arg2 > CAP_LAST_CAP
-                return EINVAL
-            1
         SetTimerSlack(ns) =>
             g_tasks[g_cur].persona.set_timer_slack(ns)
             0
         GetTimerSlack => g_tasks[g_cur].persona.timer_slack_ns as i64
+        # PR_TIMING_STATISTICAL is the only timing Linux has.
+        GetTiming | SetTiming => 0
+        GetThpDisable => if g_tasks[g_cur].persona.thp_disable then 1 else 0
+        SetThpDisable(on) =>
+            g_tasks[g_cur].persona.thp_disable = on
+            0
+        GetSpeculation(which) => speculation(which)
+        GetSeccomp => 0
+        SetSeccompStrict => EINVAL
+        SetSeccompFilter(prog) => seccomp_filter(prog)
+        SetKeepCaps | GetKeepCaps | CapBoundRead | CapBoundDrop => caps_prctl(op)
+        CapAmbient | GetSecurebits | SetSecurebits => caps_prctl(op)
+
+# The prctl options on the process's capability sets.
+fn caps_prctl(op: PrctlOp) -> i64
+    var creds: Creds = creds_now()
+    let done: Result<i64, CapError> = match op
+        SetKeepCaps(on) =>
+            creds.caps.set_keep_caps(on)
+            Ok(0)
+        GetKeepCaps => return if creds.caps.keeps_caps() then 1 else 0
+        CapBoundRead(cap) =>
+            return match creds.caps.bounds(cap)
+                Ok(held) => if held then 1 else 0
+                Err(e) => cap_errno(e)
+        CapBoundDrop(cap) => unit_answer(creds.caps.drop_bound(cap))
+        CapAmbient(asked) => creds.caps.ambient_op(asked)
+        GetSecurebits => return creds.caps.securebits as i64
+        SetSecurebits(bits) => unit_answer(creds.caps.set_securebits(bits))
+        _ => unreachable("linux_prctl hands on only the capability options")
+    match done
+        Ok(answer) =>
+            set_creds(creds)
+            answer
+        Err(e) => cap_errno(e)
+
+fn unit_answer(done: Result<(), CapError>) -> Result<i64, CapError>
+    done?
+    Ok(0)
+
+fn cap_errno(e: CapError) -> i64
+    match e
+        CapError.Invalid => EINVAL
+        CapError.NotPermitted => EPERM
+
+# PR_GET_SPECULATION_CTRL: lx offers no speculation control, and answers
+# PR_SPEC_NOT_AFFECTED for each one Linux names, ENODEV for any other.
+fn speculation(which: u64) -> i64
+    if which <= PR_SPEC_LAST then PR_SPEC_NOT_AFFECTED else ENODEV
+
+# PR_SET_SECCOMP's filter mode, checked in Linux's order: the struct
+# sock_fprog's copy, its length, then no_new_privs or CAP_SYS_ADMIN. lx
+# runs no seccomp filter, so one that passes them is EINVAL, as Linux built
+# without CONFIG_SECCOMP_FILTER answers.
+fn seccomp_filter(prog: u64) -> i64
+    var raw: [SOCK_FPROG_BYTES]u8 = [0; SOCK_FPROG_BYTES]
+    if copy_from_user(prog, @raw, SOCK_FPROG_BYTES) < 0
+        return EFAULT
+    let len: i64 = (raw[0] as i64) | ((raw[1] as i64) << 8)
+    if len == 0 or len > BPF_MAXINSNS
+        return EINVAL
+    if not g_tasks[g_cur].persona.no_new_privs and not creds_now().caps.has(CAP_SYS_ADMIN)
+        return EACCES
+    EINVAL
 
 fn store_limit(va: u64, limit: Limit) -> i64
     if va == 0
@@ -19646,7 +19789,7 @@ fn io_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<i6
         return Some(ENOSYS)
     None
 
-fn container_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<i64>
+fn container_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> Option<i64>
     match linux_creds(nr, a1, a2, a3)
         Some(r) => return Some(r)
         None => pass
@@ -19667,7 +19810,7 @@ fn container_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Option<i64>
     if nr == LINUX_SIGNALFD4
         return Some(linux_signalfd(a1, a2, a3, a4))
     if nr == LINUX_PRCTL
-        return Some(linux_prctl(a1, a2))
+        return Some(linux_prctl(a1, PrctlArgs { arg2: a2, arg3: a3, arg4: a4, arg5: a5 }))
     if nr == LINUX_PERSONALITY
         return Some(g_tasks[g_cur].persona.personality(a1) as i64)
     if nr == LINUX_MEMBARRIER
@@ -20044,7 +20187,7 @@ fn linux_syscall(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64, a6: u64) 
         return statfs_copied(resolve_user(cwd_fd(), a1, FinalLink.Follow), a2)
     if nr == LINUX_FSTATFS
         return linux_fstatfs(a1, a2)
-    match container_syscall(nr, a1, a2, a3, a4)
+    match container_syscall(nr, a1, a2, a3, a4, a5)
         Some(r) => return r
         None => pass
     match io_syscall(nr, a1, a2, a3, a4, a5)

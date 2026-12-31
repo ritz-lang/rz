@@ -6182,6 +6182,61 @@ static void test_misc_calls(void) {
     check("sched_setaffinity of another's task", refused == EPERM, refused);
 }
 
+#define SYS_capget_K 125
+#define SYS_capset_K 126
+#define CAP_V3 0x20080522u
+#define CAP_SYS_ADMIN_K 21
+#define PR_CAPBSET_READ_K 23
+#define PR_SET_SECCOMP_K 22
+#define PR_CAP_AMBIENT_K 47
+#define PR_CAP_AMBIENT_CLEAR_ALL_K 4
+#define SECCOMP_MODE_FILTER_K 2
+
+struct cap_header { u32 version; int pid; };
+struct cap_data { u32 effective, permitted, inheritable; };
+
+/* A root child that drops CAP_SYS_ADMIN from its effective set, as LTP's
+   prctl02 does, then asks for a seccomp filter: EACCES, its exit status
+   (0 when right). */
+static int seccomp_without_admin(void) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        struct cap_header hdr = {CAP_V3, 0};
+        struct cap_data data[2];
+        sys2(SYS_capget_K, &hdr, data);
+        data[0].effective &= ~(1u << CAP_SYS_ADMIN_K);
+        if (sys2(SYS_capset_K, &hdr, data) != 0) {
+            sys1(SYS_exit, 1);
+        }
+        u64 prog[2] = {1, (u64)prog};
+        i64 r = sys3(SYS_prctl, PR_SET_SECCOMP_K, SECCOMP_MODE_FILTER_K, prog);
+        sys1(SYS_exit, r == -EACCES ? 0 : 2);
+    }
+    return status_of(child) >> 8;
+}
+
+/* capget, capset and the capability prctls (LTP's prctl02, prctl07). */
+static void test_capabilities(void) {
+    i64 uid = sys0(SYS_getuid);
+    struct cap_header hdr = {0, 0};
+    i64 r = sys2(SYS_capget_K, &hdr, 0);
+    check("capget names its version", r == 0 && hdr.version == CAP_V3, (i64)hdr.version);
+    struct cap_data data[2] = {{0, 0, 0}, {0, 0, 0}};
+    r = sys2(SYS_capget_K, &hdr, data);
+    int admin = (data[0].effective >> CAP_SYS_ADMIN_K) & 1;
+    check("capget", r == 0 && admin == (uid == 0), r);
+    r = sys2(SYS_prctl, PR_CAPBSET_READ_K, CAP_SYS_ADMIN_K);
+    check("PR_CAPBSET_READ", r == 1, r);
+    r = sys2(SYS_prctl, PR_CAP_AMBIENT_K, PR_CAP_AMBIENT_CLEAR_ALL_K);
+    check("PR_CAP_AMBIENT_CLEAR_ALL", r == 0, r);
+    i64 n = slurp("/proc/self/status");
+    check("/proc/self/status has CapAmb", n > 0 && has(buf, n, "\nCapAmb:\t0000000000000000\n"), n);
+    r = sys3(SYS_prctl, PR_SET_SECCOMP_K, SECCOMP_MODE_FILTER_K, 8);
+    check("PR_SET_SECCOMP of a bad fprog", r == -EFAULT, r);
+    int refused = uid == 0 ? seccomp_without_admin() : 0;
+    check("PR_SET_SECCOMP without CAP_SYS_ADMIN", refused == 0, refused);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -6203,6 +6258,7 @@ int main(void) {
     test_proc_files();
     test_cpu_time();
     test_misc_calls();
+    test_capabilities();
     test_futex();
     test_dev();
     test_proc();

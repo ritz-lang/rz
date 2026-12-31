@@ -1,0 +1,194 @@
+# caps: a task's capability sets, and Linux's rules for changing them
+# (kernel/capability.c, security/commoncap.c). lx runs no file with file
+# capabilities and no set-id program, so exec gives a root task every
+# capability its bounding set holds and anyone else its ambient set.
+import ritzlib.result { Result }
+
+pub const CAP_LAST_CAP: i64 = 40
+pub const CAP_SETPCAP: i64 = 8
+pub const CAP_SYS_ADMIN: i64 = 21
+# Every capability up to CAP_LAST_CAP: bits 0 to 40.
+const ALL_CAPS: u64 = 0x1FFFFFFFFFF
+
+# securebits, as PR_SET_SECUREBITS sets them.
+const SECBIT_NOROOT: u32 = 0x1
+pub const SECBIT_KEEP_CAPS: u32 = 0x10
+pub const SECBIT_NO_CAP_AMBIENT_RAISE: u32 = 0x40
+# The four flags and the lock bit beside each.
+const SECUREBITS_KNOWN: u32 = 0xFF
+# A flag's lock bit is the bit above it; a locked flag may not change.
+const LOCKS: u32 = 0xAA
+# KEEP_CAPS ends at exec; the other flags stay.
+const CLEARED_AT_EXEC: u32 = 0x10
+
+# Why a change of capabilities is refused.
+pub enum CapError
+    Invalid                     # EINVAL: no such capability, or a bad argument
+    NotPermitted                # EPERM
+
+# PR_CAP_AMBIENT's sub-commands, each with its capability.
+pub enum Ambient
+    IsSet(i64)
+    Raise(i64)
+    Lower(i64)
+    ClearAll
+
+# A task's real, effective and saved uids, as the capability rules read them.
+pub struct Uids
+    ruid: u32
+    euid: u32
+    suid: u32
+
+impl Uids
+    fn any_root(self: @Uids) -> bool
+        self.ruid == 0 or self.euid == 0 or self.suid == 0
+
+pub struct CapSets
+    effective: u64
+    permitted: u64
+    inheritable: u64
+    bounding: u64
+    ambient: u64
+    securebits: u32
+
+# The bit of capability `cap`, or Invalid past CAP_LAST_CAP.
+pub fn cap_bit(cap: i64) -> Result<u64, CapError>
+    if not (0 <= cap <= CAP_LAST_CAP)
+        return Err(CapError.Invalid)
+    Ok((1 as u64) << (cap as u64))
+
+# Whether every bit of `part` is in `whole`.
+fn subset(part: u64, whole: u64) -> bool
+    (part & ~whole) == 0
+
+impl CapSets
+    # root's: every capability effective and permitted.
+    pub fn root() -> CapSets
+        CapSets {
+            effective: ALL_CAPS, permitted: ALL_CAPS, inheritable: 0, bounding: ALL_CAPS,
+            ambient: 0, securebits: 0,
+        }
+
+    # Anyone else's: none, but a full bounding set.
+    pub fn none() -> CapSets
+        CapSets {
+            effective: 0, permitted: 0, inheritable: 0, bounding: ALL_CAPS, ambient: 0,
+            securebits: 0,
+        }
+
+    # The sets of a task whose uids are `ids`.
+    pub fn of(ids: Uids) -> CapSets
+        if ids.euid == 0 then CapSets.root() else CapSets.none()
+
+    # Whether capability `cap` is effective.
+    pub fn has(self: @CapSets, cap: i64) -> bool
+        match cap_bit(cap)
+            Ok(bit) => (self.effective & bit) != 0
+            Err(_) => false
+
+    # capset: a new permitted set within the old, an inheritable one within
+    # the old inheritable and permitted sets unless CAP_SETPCAP is effective,
+    # and always within the old inheritable and bounding sets, and an
+    # effective set within the new permitted one. The ambient set keeps
+    # only what is both permitted and inheritable.
+    pub fn set(
+        self: @&CapSets, effective: u64, permitted: u64, inheritable: u64,
+    ) -> Result<(), CapError>
+        let e: u64 = effective & ALL_CAPS
+        let p: u64 = permitted & ALL_CAPS
+        let i: u64 = inheritable & ALL_CAPS
+        if not subset(i, self.inheritable | self.permitted) and not self.has(CAP_SETPCAP)
+            return Err(CapError.NotPermitted)
+        if not subset(i, self.inheritable | self.bounding)
+            return Err(CapError.NotPermitted)
+        if not subset(p, self.permitted) or not subset(e, p)
+            return Err(CapError.NotPermitted)
+        self.effective = e
+        self.permitted = p
+        self.inheritable = i
+        self.ambient = self.ambient & p & i
+        Ok(())
+
+    # PR_CAP_AMBIENT: IS_SET's answer, or 0. A raise takes a capability
+    # both permitted and inheritable, and not while
+    # SECBIT_NO_CAP_AMBIENT_RAISE is set.
+    pub fn ambient_op(self: @&CapSets, op: Ambient) -> Result<i64, CapError>
+        match op
+            IsSet(cap) => Ok(if (self.ambient & cap_bit(cap)?) != 0 then 1 else 0)
+            Raise(cap) =>
+                let bit: u64 = cap_bit(cap)?
+                let allowed: u64 = self.permitted & self.inheritable
+                if (allowed & bit) == 0 or (self.securebits & SECBIT_NO_CAP_AMBIENT_RAISE) != 0
+                    return Err(CapError.NotPermitted)
+                self.ambient = self.ambient | bit
+                Ok(0)
+            Lower(cap) =>
+                self.ambient = self.ambient & ~cap_bit(cap)?
+                Ok(0)
+            ClearAll =>
+                self.ambient = 0
+                Ok(0)
+
+    # PR_CAPBSET_READ: whether `cap` is in the bounding set.
+    pub fn bounds(self: @CapSets, cap: i64) -> Result<bool, CapError>
+        Ok((self.bounding & cap_bit(cap)?) != 0)
+
+    # PR_CAPBSET_DROP: CAP_SETPCAP drops `cap` from the bounding set.
+    pub fn drop_bound(self: @&CapSets, cap: i64) -> Result<(), CapError>
+        let bit: u64 = cap_bit(cap)?
+        if not self.has(CAP_SETPCAP)
+            return Err(CapError.NotPermitted)
+        self.bounding = self.bounding & ~bit
+        Ok(())
+
+    # PR_SET_SECUREBITS: CAP_SETPCAP sets known bits, none of them a locked
+    # flag's change or a lock's removal. Linux refuses each with EPERM.
+    pub fn set_securebits(self: @&CapSets, bits: u64) -> Result<(), CapError>
+        if bits > (SECUREBITS_KNOWN as u64)
+            return Err(CapError.NotPermitted)
+        let next: u32 = bits as u32
+        let locked: u32 = (self.securebits & LOCKS) >> 1
+        let changed: u32 = (self.securebits ^ next) & (locked | (self.securebits & LOCKS))
+        if changed != 0 or not self.has(CAP_SETPCAP)
+            return Err(CapError.NotPermitted)
+        self.securebits = next
+        Ok(())
+
+    # PR_SET_KEEPCAPS: SECBIT_KEEP_CAPS.
+    pub fn set_keep_caps(self: @&CapSets, keep: bool)
+        let others: u32 = self.securebits & ~SECBIT_KEEP_CAPS
+        self.securebits = if keep then others | SECBIT_KEEP_CAPS else others
+
+    pub fn keeps_caps(self: @CapSets) -> bool
+        (self.securebits & SECBIT_KEEP_CAPS) != 0
+
+    # The uids went from `before` to `after` (cap_emulate_setxuid): leaving
+    # root altogether drops the permitted and effective sets, unless
+    # SECBIT_KEEP_CAPS, and the ambient set; an effective uid leaving 0
+    # drops the effective set; one becoming 0 makes it the permitted set.
+    pub fn uids_changed(self: @&CapSets, before: Uids, after: Uids)
+        if before.any_root() and not after.any_root()
+            if not self.keeps_caps()
+                self.permitted = 0
+                self.effective = 0
+            self.ambient = 0
+        if before.euid == 0 and after.euid != 0
+            self.effective = 0
+        if before.euid != 0 and after.euid == 0
+            self.effective = self.permitted
+
+    # execve with uids `ids`, of a file with no capabilities: a root task
+    # (a real or effective uid of 0, without SECBIT_NOROOT) gets its
+    # inheritable and bounding sets permitted, effective too for an
+    # effective uid of 0, and no ambient set; anyone else gets its ambient
+    # set permitted and effective. SECBIT_KEEP_CAPS ends.
+    pub fn exec(self: @&CapSets, ids: Uids)
+        let root: bool = (ids.ruid == 0 or ids.euid == 0) and (self.securebits & SECBIT_NOROOT) == 0
+        if root
+            self.permitted = (self.inheritable | self.bounding) & ALL_CAPS
+            self.ambient = 0
+            self.effective = if ids.euid == 0 then self.permitted else 0
+        else
+            self.permitted = self.ambient
+            self.effective = self.ambient
+        self.securebits = self.securebits & ~CLEARED_AT_EXEC

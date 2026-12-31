@@ -3,6 +3,8 @@
 import ritzlib.option { Option }
 import ritzlib.strview { StrView, strview_from_bytes }
 
+import lib.caps { Ambient }
+
 # PR_SET_NAME's buffer: fifteen bytes and a NUL.
 pub const TASK_NAME_BYTES: i64 = 16
 const NAME_MAX: i64 = 15
@@ -16,16 +18,35 @@ const PR_GET_KEEPCAPS: u64 = 7
 const PR_SET_KEEPCAPS: u64 = 8
 const PR_SET_NAME: u64 = 15
 const PR_GET_NAME: u64 = 16
+const PR_GET_TIMING: u64 = 13
+const PR_SET_TIMING: u64 = 14
+const PR_GET_SECCOMP: u64 = 21
+const PR_SET_SECCOMP: u64 = 22
 const PR_CAPBSET_READ: u64 = 23
+const PR_CAPBSET_DROP: u64 = 24
+const PR_GET_SECUREBITS: u64 = 27
+const PR_SET_SECUREBITS: u64 = 28
 const PR_SET_CHILD_SUBREAPER: u64 = 36
 const PR_GET_CHILD_SUBREAPER: u64 = 37
 const PR_SET_TIMERSLACK: u64 = 29
 const PR_GET_TIMERSLACK: u64 = 30
 const PR_SET_NO_NEW_PRIVS: u64 = 38
 const PR_GET_NO_NEW_PRIVS: u64 = 39
+const PR_GET_THP_DISABLE: u64 = 42
+const PR_SET_THP_DISABLE: u64 = 41
+const PR_CAP_AMBIENT: u64 = 47
+const PR_GET_SPECULATION_CTRL: u64 = 52
+const PR_CAP_AMBIENT_IS_SET: u64 = 1
+const PR_CAP_AMBIENT_RAISE: u64 = 2
+const PR_CAP_AMBIENT_LOWER: u64 = 3
+const PR_CAP_AMBIENT_CLEAR_ALL: u64 = 4
+const PR_TIMING_STATISTICAL: u64 = 0
+const SECCOMP_MODE_STRICT: u64 = 1
+const SECCOMP_MODE_FILTER: u64 = 2
 
 # One prctl call. A Get* writes its answer to arg2's address, except the
-# dumpable, keepcaps and no-new-privs flags, which are the return value.
+# dumpable, keepcaps, no-new-privs, timer slack, securebits, timing, THP
+# and speculation answers, which are the return value.
 pub enum PrctlOp
     SetName
     GetName
@@ -39,9 +60,40 @@ pub enum PrctlOp
     GetKeepCaps
     SetSubreaper(bool)
     GetSubreaper
-    CapBoundRead
+    CapBoundRead(i64)
+    CapBoundDrop(i64)
+    CapAmbient(Ambient)
+    GetSecurebits
+    SetSecurebits(u64)
     SetTimerSlack(u64)          # 0 resets it to the task's default
-    GetTimerSlack               # the return value
+    GetTimerSlack
+    GetTiming
+    SetTiming                   # PR_TIMING_STATISTICAL, the only timing
+    GetThpDisable
+    SetThpDisable(bool)
+    GetSpeculation(u64)         # the speculation control it asks about
+    GetSeccomp
+    SetSeccompStrict
+    SetSeccompFilter(u64)       # the struct sock_fprog's address
+
+# prctl's arguments after the option. Linux refuses a call that passes a
+# value in one its option does not use.
+pub struct PrctlArgs
+    arg2: u64
+    arg3: u64
+    arg4: u64
+    arg5: u64
+
+impl PrctlArgs
+    # `arg2`, and nothing after it.
+    pub fn first(arg2: u64) -> PrctlArgs
+        PrctlArgs { arg2: arg2, arg3: 0, arg4: 0, arg5: 0 }
+
+    fn unused_from_3(self: @PrctlArgs) -> bool
+        (self.arg3 | self.arg4 | self.arg5) == 0
+
+    fn unused_from_2(self: @PrctlArgs) -> bool
+        self.arg2 == 0 and self.unused_from_3()
 
 fn flag(arg: u64) -> Option<bool>
     if arg == 0
@@ -50,44 +102,61 @@ fn flag(arg: u64) -> Option<bool>
         return Some(true)
     None
 
-# The call `option` and its first argument make; None for an option lxk
-# does not answer, or an argument it refuses (EINVAL either way).
-pub fn decode_prctl(option: u64, arg2: u64) -> Option<PrctlOp>
-    if option == PR_SET_NAME
-        return Some(PrctlOp.SetName)
-    if option == PR_GET_NAME
-        return Some(PrctlOp.GetName)
-    if option == PR_SET_PDEATHSIG
-        if arg2 > SIG_MAX
-            return None
-        return Some(PrctlOp.SetPdeathsig(arg2 as i64))
-    if option == PR_GET_PDEATHSIG
-        return Some(PrctlOp.GetPdeathsig)
-    if option == PR_SET_DUMPABLE
-        return Some(PrctlOp.SetDumpable(flag(arg2)?))
-    if option == PR_GET_DUMPABLE
-        return Some(PrctlOp.GetDumpable)
-    if option == PR_SET_NO_NEW_PRIVS
-        if arg2 != 1
-            return None
-        return Some(PrctlOp.SetNoNewPrivs)
-    if option == PR_GET_NO_NEW_PRIVS
-        return Some(PrctlOp.GetNoNewPrivs)
-    if option == PR_SET_KEEPCAPS
-        return Some(PrctlOp.SetKeepCaps(flag(arg2)?))
-    if option == PR_GET_KEEPCAPS
-        return Some(PrctlOp.GetKeepCaps)
-    if option == PR_SET_CHILD_SUBREAPER
-        return Some(PrctlOp.SetSubreaper(arg2 != 0))
-    if option == PR_GET_CHILD_SUBREAPER
-        return Some(PrctlOp.GetSubreaper)
-    if option == PR_CAPBSET_READ
-        return Some(PrctlOp.CapBoundRead)
-    if option == PR_SET_TIMERSLACK
-        return Some(PrctlOp.SetTimerSlack(arg2))
-    if option == PR_GET_TIMERSLACK
-        return Some(PrctlOp.GetTimerSlack)
-    None
+# PR_CAP_AMBIENT's sub-command `op` on capability `cap`; None for an
+# unknown one, or an argument it does not use.
+fn ambient(args: @PrctlArgs) -> Option<Ambient>
+    if (args.arg4 | args.arg5) != 0
+        return None
+    let cap: i64 = args.arg3 as i64
+    match args.arg2
+        PR_CAP_AMBIENT_IS_SET => Some(Ambient.IsSet(cap))
+        PR_CAP_AMBIENT_RAISE => Some(Ambient.Raise(cap))
+        PR_CAP_AMBIENT_LOWER => Some(Ambient.Lower(cap))
+        PR_CAP_AMBIENT_CLEAR_ALL => if args.arg3 == 0 then Some(Ambient.ClearAll) else None
+        _ => None
+
+# PR_SET_SECCOMP's mode.
+fn seccomp_mode(args: @PrctlArgs) -> Option<PrctlOp>
+    match args.arg2
+        SECCOMP_MODE_STRICT => Some(PrctlOp.SetSeccompStrict)
+        SECCOMP_MODE_FILTER => Some(PrctlOp.SetSeccompFilter(args.arg3))
+        _ => None
+
+# The call `option` and its arguments make; None for an option lxk does not
+# answer, or an argument it refuses (EINVAL either way).
+pub fn decode_prctl(option: u64, args: PrctlArgs) -> Option<PrctlOp>
+    let arg2: u64 = args.arg2
+    match option
+        PR_SET_NAME => Some(PrctlOp.SetName)
+        PR_GET_NAME => Some(PrctlOp.GetName)
+        PR_SET_PDEATHSIG => if arg2 > SIG_MAX then None else Some(PrctlOp.SetPdeathsig(arg2 as i64))
+        PR_GET_PDEATHSIG => Some(PrctlOp.GetPdeathsig)
+        PR_SET_DUMPABLE => Some(PrctlOp.SetDumpable(flag(arg2)?))
+        PR_GET_DUMPABLE => Some(PrctlOp.GetDumpable)
+        PR_SET_NO_NEW_PRIVS =>
+            if arg2 == 1 and args.unused_from_3() then Some(PrctlOp.SetNoNewPrivs) else None
+        PR_GET_NO_NEW_PRIVS => if args.unused_from_2() then Some(PrctlOp.GetNoNewPrivs) else None
+        PR_SET_KEEPCAPS => Some(PrctlOp.SetKeepCaps(flag(arg2)?))
+        PR_GET_KEEPCAPS => Some(PrctlOp.GetKeepCaps)
+        PR_SET_CHILD_SUBREAPER => Some(PrctlOp.SetSubreaper(arg2 != 0))
+        PR_GET_CHILD_SUBREAPER => Some(PrctlOp.GetSubreaper)
+        PR_CAPBSET_READ => Some(PrctlOp.CapBoundRead(arg2 as i64))
+        PR_CAPBSET_DROP => Some(PrctlOp.CapBoundDrop(arg2 as i64))
+        PR_CAP_AMBIENT => Some(PrctlOp.CapAmbient(ambient(@args)?))
+        PR_GET_SECUREBITS => Some(PrctlOp.GetSecurebits)
+        PR_SET_SECUREBITS => Some(PrctlOp.SetSecurebits(arg2))
+        PR_SET_TIMERSLACK => Some(PrctlOp.SetTimerSlack(arg2))
+        PR_GET_TIMERSLACK => Some(PrctlOp.GetTimerSlack)
+        PR_GET_TIMING => Some(PrctlOp.GetTiming)
+        PR_SET_TIMING => if arg2 == PR_TIMING_STATISTICAL then Some(PrctlOp.SetTiming) else None
+        PR_GET_THP_DISABLE => if args.unused_from_2() then Some(PrctlOp.GetThpDisable) else None
+        PR_SET_THP_DISABLE =>
+            if args.unused_from_3() then Some(PrctlOp.SetThpDisable(arg2 != 0)) else None
+        PR_GET_SPECULATION_CTRL =>
+            if args.unused_from_3() then Some(PrctlOp.GetSpeculation(arg2)) else None
+        PR_GET_SECCOMP => Some(PrctlOp.GetSeccomp)
+        PR_SET_SECCOMP => seccomp_mode(@args)
+        _ => None
 
 # What prctl has set on one task.
 pub struct Persona
@@ -96,7 +165,7 @@ pub struct Persona
     pdeathsig: i64          # the signal sent when the parent exits; 0 none
     dumpable: bool
     no_new_privs: bool
-    keep_caps: bool
+    thp_disable: bool       # PR_SET_THP_DISABLE's
     subreaper: bool
     domain: u32             # personality(2)'s execution domain and its flags
     timer_slack_ns: u64     # PR_SET_TIMERSLACK's: how late a timer may fire
@@ -113,7 +182,7 @@ impl Persona
     pub fn new() -> Persona
         Persona {
             name: [0; TASK_NAME_BYTES], name_len: 0, pdeathsig: 0, dumpable: true,
-            no_new_privs: false, keep_caps: false, subreaper: false, domain: 0,
+            no_new_privs: false, thp_disable: false, subreaper: false, domain: 0,
             timer_slack_ns: DEFAULT_TIMER_SLACK_NS, default_slack_ns: DEFAULT_TIMER_SLACK_NS,
         }
 
