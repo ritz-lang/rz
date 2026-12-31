@@ -145,7 +145,7 @@ ROOT_CALLS_MIN = 10
 # bound at /bound).
 BOUND_CALLS_MIN = 2
 # The same for its exec pass on four vCPUs (`c6test exec-smp`).
-SMP_CALLS_MIN = 16
+SMP_CALLS_MIN = 17
 # c6test's root pass times the slowest short and long path walks, each a
 # stall of every vCPU as a walk holds the kernel lock. A run without them
 # skipped the long paths.
@@ -529,7 +529,8 @@ CHECKS: dict[str, Check] = {
                              _DOCKER_VERSION, r"traced-go-exit 0", _TERRAFORM_SUM,
                              *_TERRAFORM_VERSION, r"tf-exit 0", *_TERRAFORM_VERSION, r"traced-tf-exit 0",
                              r"3", r"strace-saw-exit", r"strace-saw-three",
-                             r"strace-complete"], bad=["enosys ", "PTRACE_", "strace: "]),
+                             r"clock-calls 0", r"strace-complete"],
+                       bad=["enosys ", "PTRACE_", "strace: "]),
     "lx-alpine/gdb": _lx_gdb,
     # lx_fixtures.py's UBUNTU_RUN; gnuls lists /usr/bin, where ls is.
     "lx-alpine/ubuntu": _lx([r"(.*\s)?lib64(\s.*)?", r"ls-exit 0", r"lrwxrwxrwx .* bin -> usr/bin",

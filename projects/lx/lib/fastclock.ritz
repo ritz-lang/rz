@@ -17,6 +17,12 @@
 # so a host clock stepped back reads flat for the length of the hold. That
 # hold is on the host's clock; the island's wall clock, published beside
 # the count, is applied after it, so a clock set back reads back.
+#
+# A program reads the count too, through the vDSO (lib.vdso), and cannot
+# record what it answered. A publisher therefore takes the count it replaces
+# to have answered as late as it could: readers are stopped, the counter is
+# read, and what the old count gives there becomes an answer given.
+import ritzlib.cpu { read_tsc }
 import ritzlib.option { Option }
 import lib.clocks { WallClock }
 import lib.tscclock { Count, Reading, TscClock }
@@ -56,21 +62,24 @@ impl FastClock
     # Publish what readers count from. One publisher at a time: the caller
     # holds the kernel lock.
     pub fn publish(self: @&FastClock, count: @Count)
-        let seq: u64 = self.open()
+        self.open()
+        self.store(count)
+        self.close()
+
+    fn store(self: @&FastClock, count: @Count)
         atomic_store(@self.base_tsc as *u64, count.base_tsc)
         atomic_store(@self.base_ns as *u64, count.base_ns)
         atomic_store(@self.rate as *u64, count.rate)
         atomic_store(@self.fresh_ticks as *u64, count.fresh_ticks)
         atomic_store(@self.fresh_until as *u64, count.fresh_until)
-        self.close(seq)
 
     # Publish the island's clock as it now stands on this host clock. The
     # caller holds the kernel lock.
     pub fn set_wall(self: @&FastClock, wall: @WallClock)
-        let seq: u64 = self.open()
+        self.open()
         atomic_store(@self.wall.ahead_ns as *u64, wall.ahead_ns)
         atomic_store(@self.wall.behind_ns as *u64, wall.behind_ns)
-        self.close(seq)
+        self.close()
 
     # The locked path's read: `clock.read(tsc)` held to the answers already
     # given, on the host's clock. The caller holds the kernel lock.
@@ -79,24 +88,56 @@ impl FastClock
         let ns: u64 = clock.read(tsc)?
         Some(self.settle(ns))
 
+    # Whether the published count should be renewed at counter `tsc`
+    # (Count.is_due). The caller holds the kernel lock.
+    pub fn is_due(self: @FastClock, tsc: u64) -> bool
+        self.count().is_due(tsc)
+
+    # Stop readers until `locked_sync`: the counter once none can answer from
+    # the count published now. The caller holds the kernel lock.
+    pub fn stop_readers(self: @&FastClock) -> u64
+        self.open()
+        # The counter is read after the store is seen everywhere: a reader
+        # reads it before it loads the sequence number again.
+        asm x86_64:
+            mfence
+            lfence
+        read_tsc()
+
     # The locked path's host reading: `clock.sync(reading)` held to the
-    # answers already given, and the new count published. The caller holds
-    # the kernel lock.
-    pub fn locked_sync(self: @&FastClock, clock: @&TscClock, reading: @Reading) -> u64
-        clock.floor(atomic_load(@self.latest_ns as *u64), reading.answered)
+    # answers already given, and to any the count it replaces gave by
+    # `stopped`, stop_readers' value; then the new count published. The
+    # caller holds the kernel lock.
+    pub fn locked_sync(self: @&FastClock, clock: @&TscClock, reading: @Reading, stopped: u64) -> u64
+        match self.count().latest_by(stopped)
+            Some(given) =>
+                let _latest: u64 = self.settle(given)
+            None => pass
+        clock.floor(atomic_load(@self.latest_ns as *u64), stopped)
         let ns: u64 = clock.sync(reading)
         let count: Count = clock.count()
-        self.publish(@count)
-        self.settle(ns)
+        let answer: u64 = self.settle(ns)
+        self.store(@count)
+        self.close()
+        answer
 
-    # Start a publish: readers retry until `close`. The sequence it began at.
-    fn open(self: @&FastClock) -> u64
-        let seq: u64 = atomic_load(@self.seq as *u64)
-        atomic_store(@self.seq as *u64, seq +% 1)
-        seq
+    # The published count, word by word: whole for the kernel lock's holder,
+    # and for a reader that finds no publish overlapped it.
+    fn count(self: @FastClock) -> Count
+        Count {
+            base_tsc: atomic_load(@self.base_tsc as *u64),
+            base_ns: atomic_load(@self.base_ns as *u64),
+            rate: atomic_load(@self.rate as *u64),
+            fresh_ticks: atomic_load(@self.fresh_ticks as *u64),
+            fresh_until: atomic_load(@self.fresh_until as *u64),
+        }
 
-    fn close(self: @&FastClock, seq: u64)
-        atomic_store(@self.seq as *u64, seq +% 2)
+    # Start a publish: readers retry until `close`.
+    fn open(self: @&FastClock)
+        atomic_store(@self.seq as *u64, atomic_load(@self.seq as *u64) +% 1)
+
+    fn close(self: @&FastClock)
+        atomic_store(@self.seq as *u64, atomic_load(@self.seq as *u64) +% 1)
 
     # A copy of the published count and wall clock that no publish
     # overlapped, or None after READ_TRIES copies that one did.
@@ -105,13 +146,7 @@ impl FastClock
             let before: u64 = atomic_load(@self.seq as *u64)
             if (before & 1) == 1
                 continue
-            let count: Count = Count {
-                base_tsc: atomic_load(@self.base_tsc as *u64),
-                base_ns: atomic_load(@self.base_ns as *u64),
-                rate: atomic_load(@self.rate as *u64),
-                fresh_ticks: atomic_load(@self.fresh_ticks as *u64),
-                fresh_until: atomic_load(@self.fresh_until as *u64),
-            }
+            let count: Count = self.count()
             let wall: WallClock = WallClock {
                 ahead_ns: atomic_load(@self.wall.ahead_ns as *u64),
                 behind_ns: atomic_load(@self.wall.behind_ns as *u64),

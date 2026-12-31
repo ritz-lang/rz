@@ -114,7 +114,8 @@ def alpine(tree: Path, hello: Path, gdbprog: Path) -> None:
 # CHECKPOINT_DISABLE keeps `version` off the network. The tree has busybox
 # but not its applets' links, so each program is named by its path; suite
 # lx-alpine runs this with /bin/busybox sh. A count of execve lines that is
-# not the three Linux gives prints the trace it counted.
+# not the three Linux gives prints the trace it counted, and so do calls that
+# read a clock, which Go makes through the vDSO.
 STRACE_RUN = """\
 bb=/bin/busybox
 st="/usr/bin/strace -f -o"
@@ -132,6 +133,9 @@ execs=$($bb grep -c '^[0-9]* *execve(' /tmp/pipe.trace); echo "$execs"
 [ "$execs" = 3 ] || $bb cat /tmp/pipe.trace
 $bb grep -q '+++ exited with 0 +++' /tmp/pipe.trace && echo strace-saw-exit
 $bb grep -q '+++ exited with 3 +++' /tmp/three.trace && echo strace-saw-three
+clocks=$($bb cat /tmp/go.trace /tmp/tf.trace | $bb grep -cE 'clock_gettime|gettimeofday|getcpu')
+echo "clock-calls $clocks"
+[ "$clocks" = 0 ] || $bb grep -nE 'clock_gettime|gettimeofday|getcpu' /tmp/go.trace /tmp/tf.trace
 echo strace-complete
 """
 
