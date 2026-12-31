@@ -28,7 +28,7 @@ on:
         # SPEC_MARKER), with each package's spec-listed tests.
         options: [spec, train, release]
       indium_dry_run:
-        description: 'Also build and accept an Indium release disk (RELEASE_DEV=1); publishes nothing'
+        description: 'Also build and accept an Indium release disk and the builder image (RELEASE_DEV=1); publishes nothing'
         required: false
         default: false
         type: boolean
@@ -2291,9 +2291,10 @@ jobs:
   # the release job needs this one and holds its build to
   # indium-acceptance-sums, uploaded only once the walk has passed. Off such a
   # tag RELEASE_DEV=1 lets the build take a development version.
+  # A builder image's tag has no such disk: indium-builder-release boots its own.
   indium-acceptance:
     needs: [toolchain]
-    if: github.event.inputs.tier != 'spec'
+    if: github.event.inputs.tier != 'spec' && !contains(github.ref, '-builder.')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -2402,7 +2403,8 @@ jobs:
   indium-release:
     needs: [toolchain, build-all, boots, test-all, tools-tests, rz-parity, compiler-suites, selfhosted-build, ritz0-os, indium-acceptance]
     if: >-
-      (success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/indium-v'))
+      (success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/indium-v')
+      && !contains(github.ref, '-builder.'))
       || (!cancelled() && github.event_name == 'workflow_dispatch' && github.event.inputs.indium_dry_run == 'true'
       && needs.indium-acceptance.result == 'success')
     runs-on: ubuntu-latest
@@ -2465,6 +2467,92 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/publish_indium_release.sh publish "$GITHUB_REF_NAME" "$RUNNER_TEMP"/indium-dist/indium-* "$RUNNER_TEMP"/indium-accepted/indium-*/SHA256SUMS
+
+  # AGAST #7356: the gold builder image (projects/indium/docs/RELEASE.md). An
+  # `indium-v<ver>-builder.<n>` tag, once the release tier is green on it,
+  # builds that image's release, boots it with the script a fleet host
+  # fetches it by, and makes the tag's draft pre-release from the bytes that
+  # booted. A dispatch with `indium_dry_run` does all but publish.
+  indium-builder-release:
+    needs: [toolchain, build-all, boots, test-all, tools-tests, rz-parity, compiler-suites, selfhosted-build, ritz0-os]
+    if: >-
+      (success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/indium-v')
+      && contains(github.ref, '-builder.'))
+      || (!cancelled() && github.event_name == 'workflow_dispatch' && github.event.inputs.indium_dry_run == 'true'
+      && needs.toolchain.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: indium-builder-release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      # The version is the tag's, so the build needs the tags and history.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python, toolchain and ritz0 dependencies
+        uses: ./.github/actions/setup
+        with:
+          clang-version: ${{ env.CLANG_VERSION }}
+
+      - name: Download the toolchain job's build
+        uses: actions/download-artifact@v4
+        with:
+          name: rz-toolchain-handoff
+          path: ${{ runner.temp }}/rz-toolchain-handoff
+
+      - name: Seed the toolchain job's build
+        run: bash projects/ritz/scripts/toolchain-handoff.sh seed
+
+      - name: Install test tools (QEMU, OVMF, mtools for the boot)
+        run: bash .github/scripts/install_boot_tools.sh
+        timeout-minutes: 10
+
+      - name: Install test tools (KVM access for the boot)
+        run: |
+          if [ -e /dev/kvm ]; then
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+          fi
+
+      - name: Build the builder image's release
+        run: make -C projects/indium builder-release DIST_DIR="$RUNNER_TEMP/indium-dist"
+        timeout-minutes: 60
+        env:
+          RELEASE_DEV: ${{ startsWith(github.ref, 'refs/tags/indium-v') && '0' || '1' }}
+
+      - name: Fetch it and boot it as a fleet host does
+        run: |
+          set -e
+          mkdir -p "$RUNNER_TEMP/gold-logs"
+          KEEP_WORK="$RUNNER_TEMP/gold-logs" bash projects/indium/tools/test_gold_boot.sh "$RUNNER_TEMP"/indium-dist/builder/indium-*
+          cp "$RUNNER_TEMP"/indium-dist/builder/indium-*/SHA256SUMS "$RUNNER_TEMP/booted-sums"
+        timeout-minutes: 30
+
+      - name: Upload the boot's log, manifest and SHA256SUMS
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: indium-builder-release
+          path: |
+            ${{ runner.temp }}/gold-logs
+            ${{ runner.temp }}/indium-dist/builder/indium-*/manifest.json
+            ${{ runner.temp }}/indium-dist/builder/indium-*/SHA256SUMS
+          if-no-files-found: ignore
+
+      - name: Check the release against the booted build
+        run: bash .github/scripts/publish_indium_release.sh check "$RUNNER_TEMP"/indium-dist/builder/indium-* "$RUNNER_TEMP/booted-sums"
+
+      - name: Make the draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/publish_indium_release.sh publish "$GITHUB_REF_NAME" "$RUNNER_TEMP"/indium-dist/builder/indium-* "$RUNNER_TEMP/booted-sums"
 
   # AGAST #4825, epic #4783 ("this will eventually become a CI unit",
   # Aaron). The builder image's per-package CI unit: one container run per

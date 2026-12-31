@@ -4,10 +4,16 @@
 #   publish_indium_release.sh check <dist> <accepted>
 #   publish_indium_release.sh publish <tag> <dist> <accepted>
 #
-# <dist> is `make -C projects/indium release`'s indium-<ver>/, built from the
-# checkout this runs in.  <accepted> is the SHA256SUMS of the build the
-# indium-acceptance job walked: the two must be the same bytes, so what is
-# published is what was accepted, and the build is shown to reproduce.
+# <dist> is the indium-<ver>/ that `make -C projects/indium release` or
+# `builder-release` made from the checkout this runs in.  <accepted> is the
+# SHA256SUMS of the build that was booted: the indium-acceptance job's own for
+# the full image, which also shows the build to reproduce, and a copy taken
+# after its boot for the builder image.  The two must be the same bytes, so
+# what is published is what was accepted.
+#
+# The builder image's release is a pre-release, so `latest` never names it,
+# and its body is the INSTALL.md it ships; the full image's is its release
+# notes.
 #
 # `check` runs every check that needs no tag, prints what a release would
 # hold, and never calls `gh`.  `publish` also holds <tag> to the manifest's
@@ -53,11 +59,13 @@ root=$(git rev-parse --show-toplevel)
 fields=$(python3 -c '
 import json, sys
 m = json.load(open(sys.argv[1]))
-print(m["version"], m["commit"], m["arch"], m["toolchain_key"], m["ritz1_release"] or "-")
+print(m["version"], m["commit"], m["arch"], m["image"], m["toolchain_key"], m["ritz1_release"] or "-")
 ' "$dist/manifest.json") || die "$dist/manifest.json does not read"
-read -r version commit arch key ritz1 <<< "$fields"
+read -r version commit arch image key ritz1 <<< "$fields"
 
-assets=("indium-$version-$arch.img.zst" indium-run INSTALL.md manifest.json SHA256SUMS)
+assets=("indium-$version-$arch.img.zst" indium-run INSTALL.md)
+[[ "$image" != builder ]] || assets+=(indium-builder)
+assets+=(manifest.json SHA256SUMS)
 for name in "${assets[@]}"; do
     [[ -f "$dist/$name" ]] || die "$dist has no $name"
     [[ "$name" == SHA256SUMS ]] || awk -v n="$name" '$2 == n { f = 1 } END { exit !f }' "$dist/SHA256SUMS" \
@@ -68,12 +76,14 @@ done
 
 (cd "$dist" && sha256sum --quiet -c SHA256SUMS) || die "$dist does not match its own SHA256SUMS"
 if ! diff -u "$accepted" "$dist/SHA256SUMS"; then
-    die "this build is not the one indium-acceptance passed: their SHA256SUMS differ (above)"
+    die "this build is not the accepted one: their SHA256SUMS differ (above)"
 fi
 head=$(git rev-parse HEAD)
 [[ "$commit" == "$head" ]] || die "the manifest names commit $commit, not the checkout's $head"
 
-if [[ "$ritz1" == - ]]; then
+if [[ "$image" == builder ]]; then
+    echo "a builder image, toolchain key $key"
+elif [[ "$ritz1" == - ]]; then
     warn "no ritz1-v* tag on $commit: no compiler release is paired with this image"
 else
     registry=$(mktemp)
@@ -91,8 +101,15 @@ else
     fi
 fi
 
-# A development build has the notes of the release it leads to, or none yet.
-notes="$root/$NOTES_DIR/v${version%-dev+*}.md"
+if [[ "$image" == builder ]]; then
+    notes="$dist/INSTALL.md"
+    about=(--prerelease --title "Indium builder image $version")
+else
+    # A development build has the notes of the release it leads to, or none yet.
+    notes="$root/$NOTES_DIR/v${version%-dev+*}.md"
+    about=(--title "Indium $version")
+fi
+about+=(--notes-file "$notes")
 echo "Indium $version, commit $commit:"
 (cd "$dist" && stat -c '  %n (%s bytes)' "${assets[@]}")
 if [[ -z "$tag" ]]; then
@@ -114,12 +131,11 @@ existing=$(awk -v t="$tag" '$1 == t { print $2 }' <<< "$releases")
 files=("${assets[@]/#/$dist/}")
 case "$existing" in
     "")
-        gh release create "$tag" "${files[@]}" --draft --verify-tag \
-            --title "Indium $version" --notes-file "$notes" || exit 1
+        gh release create "$tag" "${files[@]}" --draft --verify-tag "${about[@]}" || exit 1
         ;;
     true)
         gh release upload "$tag" "${files[@]}" --clobber || exit 1
-        gh release edit "$tag" --draft --title "Indium $version" --notes-file "$notes" || exit 1
+        gh release edit "$tag" --draft "${about[@]}" || exit 1
         ;;
     false) die "$tag is already published; a published release is never replaced (projects/indium/docs/RELEASE.md)" ;;
     *) die "GitHub has several releases for $tag; delete the extra drafts" ;;

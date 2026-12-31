@@ -408,6 +408,7 @@ BUILDER_NEEDS = (
     (INDIUM / "src/init_login.ritz", r'"(/bin/[\w.-]+)"'),
     (INDIUM / "src/init_modes.ritz", r'"(/bin/[\w.-]+)"'),
     (INDIUM / "src/init_split.ritz", r'"(/bin/[\w.-]+)"'),
+    (INDIUM / "src/init_setup.ritz", r'"(/bin/[\w.-]+)"'),
     (PROJECTS / "authd/lib/session_host.ritz", r'"(/bin/[\w.-]+)"'),
     (PROJECTS / "prism/src/broker/lock.ritz", r'PROMPT_PROGRAM: StrView = "(/bin/[\w.-]+)"'),
     (PROJECTS / "prism/src/broker/registry.ritz", r'TERMINAL_PROGRAM: StrView = "(/bin/[\w.-]+)"'),
