@@ -1,13 +1,17 @@
-# The IPv4 address behind an AF_INET6 sockaddr, and the sockaddr_in6 that
-# names an IPv4 address.
+# Where an AF_INET6 sockaddr binds and dials, and the sockaddr_in6 that
+# names each address. The errnos are Linux's, from a network namespace
+# whose one IPv6 address is `::1`.
 import ritzlib.net_addr { Ipv6Addr }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 
-import lib.inet6 { SockAddr6, V6Only, inet6_write, SOCKADDR_IN6_BYTES, SOCKADDR_IN6_MIN }
+import lib.inet6 {
+    Dialing, Networks, SockAddr6, V6Only, inet6_write, SOCKADDR_IN6_BYTES, SOCKADDR_IN6_MIN,
+}
 import lib.netcall {
-    Inet4, SockError, AF_INET, AF_INET6, EADDRNOTAVAIL, EAFNOSUPPORT, EINVAL, ENETUNREACH,
+    Inet4, InetAddr, SockError, SockKind, AF_INET, AF_INET6, EADDRNOTAVAIL, EAFNOSUPPORT, EINVAL,
+    ENETUNREACH,
 }
 
 const PORT: u16 = 8080
@@ -37,18 +41,21 @@ fn addr6(text: StrView) -> SockAddr6
             assert false, "a sockaddr_in6 parses"
             unreachable("the assertion ended the test")
 
-fn failed(r: Result<Inet4, SockError>) -> i64
+fn failed(r: Result<InetAddr, SockError>) -> i64
     match r
         Ok(_) => 0
         Err(e) => e.errno()
 
+fn v4(ip: [4]u8) -> InetAddr
+    InetAddr.V4(Inet4 { ip: ip, port: PORT })
+
 [[test_helper]]
-fn is_at(r: Result<Inet4, SockError>, ip: [4]u8)
+fn is_at(r: Result<InetAddr, SockError>, want: InetAddr)
     match r
         Ok(a) =>
-            assert a.eq(Inet4 { ip: ip, port: PORT }), "the IPv4 address and the port"
+            assert a.eq(want), "the address and the port"
         Err(_) =>
-            assert false, "an address the guest has"
+            assert false, "an address the guest reaches"
 
 [[test]]
 fn test_parse_refuses_a_short_or_foreign_sockaddr() -> i32
@@ -70,47 +77,93 @@ fn test_parse_refuses_a_short_or_foreign_sockaddr() -> i32
     0
 
 [[test]]
-fn test_a_bind_to_any_is_every_ipv4_address_with_or_without_v6only() -> i32
-    is_at(addr6("::").to_bind(V6Only.Off), [0, 0, 0, 0])
-    is_at(addr6("::").to_bind(V6Only.On), [0, 0, 0, 0])
+fn test_a_bind_to_v6_loopback_or_any_is_the_guests() -> i32
+    is_at(addr6("::1").to_bind(V6Only.Off), InetAddr.Loop6(PORT))
+    is_at(addr6("::1").to_bind(V6Only.On), InetAddr.Loop6(PORT))
+    is_at(addr6("::").to_bind(V6Only.Off), InetAddr.Dual(PORT))
+    is_at(addr6("::").to_bind(V6Only.On), InetAddr.Only6(PORT))
+    is_at(addr6("::ffff:10.0.2.2").to_bind(V6Only.Off), v4([10, 0, 2, 2]))
+    assert failed(addr6("::ffff:10.0.2.2").to_bind(V6Only.On)) == EINVAL, "V6ONLY"
     0
 
 [[test]]
-fn test_a_mapped_address_is_the_ipv4_one_unless_v6only() -> i32
-    let mapped: SockAddr6 = addr6("::ffff:10.0.2.2")
-    is_at(mapped.to_bind(V6Only.Off), [10, 0, 2, 2])
-    is_at(mapped.to_dial(V6Only.Off), [10, 0, 2, 2])
-    assert failed(mapped.to_bind(V6Only.On)) == EINVAL, "bind"
-    assert failed(mapped.to_dial(V6Only.On)) == ENETUNREACH, "connect"
-    0
-
-[[test]]
-fn test_an_address_the_guest_has_not_is_refused_as_without_ipv6() -> i32
+fn test_a_bind_to_an_address_the_guest_has_not_is_refused() -> i32
     let both: [2]V6Only = [V6Only.Off, V6Only.On]
     for only in both
-        assert failed(addr6("::1").to_bind(only)) == EADDRNOTAVAIL, "bind ::1"
-        assert failed(addr6("::1").to_dial(only)) == EADDRNOTAVAIL, "connect ::1"
-        assert failed(addr6("2001:db8::7").to_bind(only)) == EADDRNOTAVAIL, "bind a global one"
-        assert failed(addr6("2001:db8::7").to_dial(only)) == ENETUNREACH, "connect to a global one"
+        assert failed(addr6("2001:db8::7").to_bind(only)) == EADDRNOTAVAIL, "a global one"
+        assert failed(addr6("fd00::1").to_bind(only)) == EADDRNOTAVAIL, "a unique local one"
+        assert failed(addr6("fe80::1").to_bind(only)) == EINVAL, "link-local, no scope"
+        assert failed(addr6("ff02::1").to_bind(only)) == EINVAL, "a group"
     0
 
 [[test]]
-fn test_a_connect_to_any_is_to_the_guest_itself() -> i32
-    is_at(addr6("::").to_dial(V6Only.Off), [127, 0, 0, 1])
-    assert failed(addr6("::").to_dial(V6Only.On)) == EADDRNOTAVAIL, "that would be ::1"
+fn test_a_sockets_networks_follow_v6only_and_where_it_is_bound() -> i32
+    assert Networks.of(V6Only.Off, None) == Networks.Both, "unbound"
+    assert Networks.of(V6Only.On, None) == Networks.Ipv6, "V6ONLY"
+    assert Networks.of(V6Only.Off, Some(InetAddr.Dual(PORT))) == Networks.Both, "`::`"
+    assert Networks.of(V6Only.Off, Some(InetAddr.Loop6(PORT))) == Networks.Ipv6, "[::1]"
+    assert Networks.of(V6Only.Off, Some(v4([127, 0, 0, 1]))) == Networks.Ipv4, "a mapped address"
     0
 
 [[test]]
-fn test_inet6_write_maps_a_peer_and_leaves_any_as_any() -> i32
+fn test_a_dial_to_the_guest_itself_goes_by_the_sockets_networks() -> i32
+    let dials: [2]Dialing = [Dialing.Connect(SockKind.Stream), Dialing.Send]
+    let own: [2]StrView = ["::1", "::"]
+    for dialing in dials
+        for text in own
+            is_at(addr6(text).to_dial(Networks.Both, dialing), InetAddr.Loop6(PORT))
+            is_at(addr6(text).to_dial(Networks.Ipv6, dialing), InetAddr.Loop6(PORT))
+        is_at(addr6("::").to_dial(Networks.Ipv4, dialing), v4([127, 0, 0, 1]))
+        assert failed(addr6("::1").to_dial(Networks.Ipv4, dialing)) == EAFNOSUPPORT, "bound to IPv4"
+        let mapped: SockAddr6 = addr6("::ffff:10.0.2.2")
+        is_at(mapped.to_dial(Networks.Both, dialing), v4([10, 0, 2, 2]))
+        is_at(mapped.to_dial(Networks.Ipv4, dialing), v4([10, 0, 2, 2]))
+        assert failed(mapped.to_dial(Networks.Ipv6, dialing)) == ENETUNREACH, "no IPv4 from it"
+        is_at(addr6("::ffff:0.0.0.0").to_dial(Networks.Both, dialing), v4([127, 0, 0, 1]))
+    0
+
+# What an address that is neither the guest nor IPv4 gives each call.
+struct Unreached
+    text: StrView
+    tcp: i64
+    udp: i64
+    send: i64
+
+[[test]]
+fn test_any_other_address_fails_as_on_a_host_with_v6_loopback_alone() -> i32
+    let table: [5]Unreached = [
+        Unreached { text: "2001:db8::1", tcp: ENETUNREACH, udp: ENETUNREACH, send: ENETUNREACH },
+        Unreached { text: "::2", tcp: ENETUNREACH, udp: ENETUNREACH, send: ENETUNREACH },
+        Unreached { text: "fd00::1", tcp: ENETUNREACH, udp: ENETUNREACH, send: ENETUNREACH },
+        Unreached { text: "fe80::1", tcp: EINVAL, udp: EINVAL, send: ENETUNREACH },
+        Unreached { text: "ff02::1", tcp: ENETUNREACH, udp: EINVAL, send: ENETUNREACH }
+    ]
+    let from: [2]Networks = [Networks.Both, Networks.Ipv6]
+    for row in table
+        let to: SockAddr6 = addr6(row.text)
+        for nets in from
+            assert failed(to.to_dial(nets, Dialing.Connect(SockKind.Stream))) == row.tcp, "TCP"
+            assert failed(to.to_dial(nets, Dialing.Connect(SockKind.Dgram))) == row.udp, "UDP"
+            assert failed(to.to_dial(nets, Dialing.Send)) == row.send, "sendto"
+    0
+
+[[test_helper]]
+fn writes(addr: InetAddr, text: StrView)
     var out: [28]u8 = [0xEE; 28]
-    assert inet6_write(Inet4 { ip: [10, 0, 2, 2], port: PORT }, @out), "it fits"
-    let want: [28]u8 = raw6("::ffff:10.0.2.2")
+    assert inet6_write(addr, @out), "it fits"
+    let want: [28]u8 = raw6(text)
     for i in 0..SOCKADDR_IN6_BYTES
-        assert out[i] == want[i], "::ffff:10.0.2.2, no flow label or scope"
-    assert inet6_write(Inet4 { ip: [0, 0, 0, 0], port: PORT }, @out), "it fits"
-    let any: [28]u8 = raw6("::")
-    for i in 0..SOCKADDR_IN6_BYTES
-        assert out[i] == any[i], "::"
+        assert out[i] == want[i], "the address, no flow label or scope"
+
+[[test]]
+fn test_inet6_write_names_each_address() -> i32
+    writes(v4([10, 0, 2, 2]), "::ffff:10.0.2.2")
+    writes(v4([0, 0, 0, 0]), "::ffff:0.0.0.0")
+    writes(InetAddr.Loop6(PORT), "::1")
+    writes(InetAddr.Dual(PORT), "::")
+    writes(InetAddr.Only6(PORT), "::")
+    var out: [28]u8 = [0; 28]
     let room: [u8] = @out
-    assert not inet6_write(Inet4.any(), room[0..SOCKADDR_IN6_BYTES - 1]), "one byte short"
+    let any: InetAddr = InetAddr.Dual(PORT)
+    assert not inet6_write(any, room[0..SOCKADDR_IN6_BYTES - 1]), "one byte short"
     0
