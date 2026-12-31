@@ -147,7 +147,9 @@ svcd. The new svcd **adopts** them:
 
 1. It lists `system`'s child jobs (JOB INSPECT on `system`), and takes a
    handle to each (a kernel call, `JobOpen(parent, child id)`, needing
-   INSPECT and handing back the rights the parent handle has).
+   INSPECT and handing back the rights the parent handle has when that
+   has CREATE, as svcd's on `system` does; a holder without CREATE, or a
+   caller inside a group, gets INSPECT only).
 2. It reads its own record of which job runs which service from
    `/run/svcd/state` (memory only, written before each change).
 3. A job in the record and alive is adopted; a job not in the record is
