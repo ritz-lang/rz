@@ -124,7 +124,7 @@ has "[name_check] LEAK" && fail "a service used a name it holds no capability fo
 [ "$(grep -acE "^\[name_echo\] [ab] stands by" "$LOG")" -eq 1 ] || fail "not exactly one build stood by"
 grep -aqE "^\[name_check\] handed over from (a to b|b to a)$" "$LOG" || fail "no handover between the builds"
 has "[svcd] passed: test.echo handed over to its standby" || fail "svcd did not make the handover"
-has "[svcd] refused: the caller has no swap right" || fail "svcd did not refuse the guest"
+has "[svcd] refused: the caller has no right to ask svcd" || fail "svcd did not refuse the guest"
 has "svc: refused: no right to connect to svcd.admin" || fail "the stranger's svc was not refused by the kernel"
 
 if [ "$ok" -eq 0 ]; then

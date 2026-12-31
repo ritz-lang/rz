@@ -9,6 +9,8 @@
 #     wants = []                   # services it starts, and does without if they fail
 #     requires = []                # services it starts, and fails without
 #     restart = "on-failure"       # on-failure | always | never
+#     enabled = true               # false: not started at boot, until `svc
+#                                  # enable` records otherwise (17.2)
 #     managed = "supervisor"       # supervisor | kernel (listed, not started)
 #     spawns = false               # true: SPAWN on its own job, which takes
 #                                  # one of the spawn's seeds
@@ -22,8 +24,9 @@
 #     swap = "live"                # live | overlap | stop-start: how `svc swap`
 #                                  # replaces it (docs/SUPERVISOR.md 7.1);
 #                                  # overlap needs control
-#     drain_ms = 2000              # overlap: how long the old build has to
-#                                  # finish once drained, 1 to 600000;
+#     drain_ms = 2000              # with control: how long a stop gives it, or
+#                                  # an overlap the old build, to finish
+#                                  # once told to drain, 1 to 600000;
 #                                  # with swap = "overlap", 1 to 5000
 #     cpu = "any"                  # any | service: marked a service, on a CPU
 #                                  # of its own where there is one, and run
@@ -86,7 +89,9 @@ import ritzlib.strview { StrView }
 import ritzlib.toml { TomlDocument, TomlEntry, TomlError, TomlValue, toml_parse }
 import lib.grants { GRANTS }
 import lib.session_grants { SESSION_DEVICES }
-import svc_admin { ADMIN_SWAP, DEFAULT_SERVICES_DIR, is_admin_service, is_manifest_name }
+import svc_admin {
+    ADMIN_RIGHTS, DEFAULT_SERVICES_DIR, RightWord, is_admin_service, is_manifest_name,
+}
 pub import svc_restart { RestartPolicy }
 
 # The only namespace the kernel can hand out today: the whole tree.
@@ -170,6 +175,8 @@ pub struct Manifest
     requires: Vec<String>
     restart: RestartPolicy
     managed: Managed
+    enabled: bool               # the default, which a record may override
+    layer: ConfigLayer          # where the manifest was read from
     caps: Vec<CapGrant>
     names: Vec<NameGrant>       # `serves`, then the connect caps
     spawns: bool                # seeded SPAWN on its own job, to start programs
@@ -177,7 +184,7 @@ pub struct Manifest
     control: bool               # seeded a control page shared with svcd
     health_ms: i64              # with a control page: how long it has to say Ready
     swap: SwapMode
-    drain_ms: i64               # an overlap swap: how long the old build has to finish
+    drain_ms: i64               # how long it has to finish once told to drain
     cpu: CpuShare
     limits: JobLimits           # what svcd puts on its job
 
@@ -242,6 +249,7 @@ impl Manifest
             name: self.name.clone(), exec: self.exec.clone(), args: owned_texts(@self.args),
             after: owned_texts(@self.after), wants: owned_texts(@self.wants),
             requires: owned_texts(@self.requires), restart: self.restart, managed: self.managed,
+            enabled: self.enabled, layer: self.layer,
             caps: self.caps.clone(), names: names, spawns: self.spawns, logins: self.logins,
             control: self.control, health_ms: self.health_ms, swap: self.swap,
             drain_ms: self.drain_ms, cpu: self.cpu, limits: self.limits,
@@ -328,11 +336,6 @@ impl ManifestError
                 format_into(@&out, " may")
         out
 
-# A right's manifest word and its bit.
-struct RightWord
-    word: StrView
-    bit: u32
-
 # `derive` lets a service narrow its tree into views it passes on, as sshd
 # does for a login's session; every seed carries GRANT already.
 const NAMESPACE_RIGHTS: [7]RightWord = [
@@ -387,11 +390,6 @@ const JOB_RIGHTS: [2]RightWord = [
 # INSPECT captures the packets of every process (docs/TRACING.md section 6).
 const NETWORK_RIGHTS: [1]RightWord = [
     RightWord { word: "inspect", bit: CAP_RIGHT_INSPECT },
-]
-
-# What a client may ask of svcd: ADMIN_SWAP, in its connections' grant word.
-const ADMIN_RIGHTS: [1]RightWord = [
-    RightWord { word: "swap", bit: ADMIN_SWAP },
 ]
 
 # What a served name carries: SERVE, and SEED so that svcd can hand it to the
@@ -507,6 +505,7 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
     let requires: Vec<String> = names_of(@doc, "requires")?
     let restart: RestartPolicy = restart_of(@doc)?
     let managed: Managed = managed_of(@doc)?
+    let enabled: bool = flag_or(@doc, "enabled", true)?
     let cpu: CpuShare = cpu_of(@doc, layer)?
     let limits: JobLimits = limits_of(@doc)?
 
@@ -519,6 +518,8 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
         requires: requires,
         restart: restart,
         managed: managed,
+        enabled: enabled,
+        layer: layer,
         caps: caps,
         names: names,
         spawns: spawns,
@@ -540,7 +541,8 @@ fn is_manifest_key(key: StrView) -> bool
         key.eq("managed") or key.eq("cap") or key.eq("spawns") or key.eq("logins") or
         key.eq("control") or key.eq("cpu") or key.eq("memory_mib") or key.eq("cpu_weight") or
         key.eq("procs_max") or key.eq("after") or key.eq("wants") or key.eq("requires") or
-        key.eq("serves") or key.eq("health_ms") or key.eq("swap") or key.eq("drain_ms")
+        key.eq("serves") or key.eq("health_ms") or key.eq("swap") or key.eq("drain_ms") or
+        key.eq("enabled")
 
 # The text at `key`: Missing when absent, WrongType when not text.
 fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, ManifestError>
@@ -555,12 +557,16 @@ fn text_of(v: @TomlValue, key: StrView) -> Result<StrView, ManifestError>
 
 # The bool at `key`, false when absent.
 fn flag_of(doc: @TomlDocument, key: StrView) -> Result<bool, ManifestError>
+    flag_or(doc, key, false)
+
+# The bool at `key`, `absent` when there is none.
+fn flag_or(doc: @TomlDocument, key: StrView, absent: bool) -> Result<bool, ManifestError>
     match doc.get(key)
         Some(v) =>
             match v.get_bool()
                 Some(b) => Ok(b)
                 None => Err(ManifestError.WrongType(string_from(key)))
-        None => Ok(false)
+        None => Ok(absent)
 
 # The array of strings at `key`, empty when absent.
 fn texts_of(doc: @TomlDocument, key: StrView) -> Result<Vec<String>, ManifestError>
@@ -653,9 +659,9 @@ const MIB: u64 = 1024 * 1024
 # The kernel's process table (harland kernel proc/table.ritz MAX_PROCS).
 const PROCS_MAX_MAX: i64 = 512
 const HEALTH_MS_DEFAULT: i64 = 5000
-const HEALTH_MS_MAX: i64 = 600000
+pub const HEALTH_MS_MAX: i64 = 600000
 const DRAIN_MS_DEFAULT: i64 = 2000
-const DRAIN_MS_MAX: i64 = 600000
+pub const DRAIN_MS_MAX: i64 = 600000
 # How long svcd waits for a new build's Activate, in ms.
 pub const ACTIVATE_LIMIT_MS: i64 = 5000
 # An overlap swap's longest drain, in ms. A client that connects after the

@@ -39,6 +39,16 @@
 #   - health_deaf says Ready and then stops answering Pings: three
 #     unanswered in a row end each run the same way, until it is failed.
 #
+# And verb_check asks for the other verbs, reading back what each did:
+#
+#   - verb_off and verb_off_want are disabled, so the boot starts neither; a
+#     start of verb_off starts both and is answered once it is ready;
+#   - `svc disable --now` stops it and leaves a record in /var/etc, which
+#     `svc list`, `svc status` and `svc enable` each see or change;
+#   - a stop of health_drain waits for its Drained, and one of health_stuck,
+#     which never drains, for its drain_ms;
+#   - a verb without its right is refused, naming the right.
+#
 #   bash projects/harland/tools/test_svcd_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
 #   KEEP_WORK=DIR ...         keep the serial log there
@@ -127,6 +137,7 @@ waited=0
 while kill -0 "$QEMU_PID" 2>/dev/null; do
     grep -aq "^\[svc_probe\] steady" "$SERIAL" \
         && grep -aq "^\[order_probe\] checked" "$SERIAL" \
+        && grep -aq "^\[order_probe\] verbs checked" "$SERIAL" \
         && grep -aq "^\[svcd\] health_mute failed" "$SERIAL" \
         && grep -aq "^\[svcd\] health_deaf failed" "$SERIAL" && break
     grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$SERIAL" && break
@@ -192,7 +203,9 @@ want+=",stopped top,stopped mid,stopped base"
 want+=",started base,started mid,started top"
 [ "$moves" = "$want" ] || fail "the chain moved '$moves', not '$want'"
 has "[svcd] order_base exited 3" || fail "svcd did not see order_base crash"
-has "passed: stopped order_top, order_mid, order_base" || fail "svc stop did not list what it stopped"
+also=$(grep -aE "^stopped order_" "$LOG" | paste -sd, -)
+[ "$also" = "stopped order_top,stopped order_mid" ] || fail "svc stop listed '$also' as stopped with order_base"
+has "[svcd] passed: stopped order_base" || fail "svcd did not answer the stop once order_base had ended"
 has "[order_probe] stop order_base exited 0" || fail "svc stop did not pass"
 has "[order_probe] restart order_top exited 0" || fail "svc restart did not pass"
 [ "$(grep -ac "^\[svcd\] started order_check " "$LOG")" -eq 1 ] || fail "order_check did not run exactly once"
@@ -208,6 +221,55 @@ has '[svcd] order_lost not started: requires `order_ghost`, which no manifest na
 has "[svcd] order_heir failed: requires order_lost, which failed" || fail "order_heir did not fail with order_lost"
 has "[order_probe] restart order_lost exited 1" || fail "a restart of order_lost was not refused"
 grep -aqE "^\[svcd\] started order_(cycle_x|cycle_y|lost|heir) " "$LOG" && fail "a service that can't start was started"
+
+# order_check may swap and control, verb_check may do anything but swap.
+has "[svcd] refused: the caller has no view right on order_top" || fail "a status without the view right was not refused by its name"
+has "[order_probe] status order_top exited 1" || fail "a refused status did not exit 1"
+has "[svcd] refused: the caller has no swap right on verb_off" || fail "a handover without the swap right was not refused by its name"
+has "[order_probe] handover verb_off exited 1" || fail "a refused handover did not exit 1"
+has "[order_probe] start exited 2" || fail "a start of nothing did not exit 2"
+
+# What verb_check read back, from one of its requests to the next.
+between() { sed -n "/^\[order_probe\] $1 exited/,/^\[order_probe\] $2 exited/p" "$LOG"; }
+listed() { grep -aE "^$1 " <<<"$2" | sed 's/ [0-9]*s$//'; }
+has "[svcd] verb_off is disabled" || fail "svcd did not say verb_off is disabled"
+before=$(sed '/^\[order_probe\] list exited/q' "$LOG")
+grep -aq "^\[svcd\] started verb_off" <<<"$before" && fail "a disabled service was started at boot"
+[ "$(listed verb_off "$before")" = "verb_off inactive disabled" ] || fail "svc list did not show verb_off inactive and disabled"
+[ "$(listed health_well "$before")" = "health_well ready enabled" ] || fail "svc list did not show health_well ready and enabled"
+[ "$(listed order_cycle_x "$before")" = "order_cycle_x failed enabled" ] || fail "svc list did not show order_cycle_x failed"
+
+started=$(between list "start verb_off")
+grep -aqx "started verb_off_want" <<<"$started" || fail "svc start did not list verb_off_want as started with verb_off"
+grep -aqE "^passed: started verb_off pid [0-9]+ from /test/order_probe$" <<<"$started" || fail "svc start verb_off did not pass"
+status=$(between "start verb_off" "status verb_off")
+for line in 'state = "ready"' 'enabled = false' 'enabled_by = "manifest"' 'manifest = "/etc"' 'restarts = 0'; do
+    grep -aqxF -- "$line" <<<"$status" || fail "svc status verb_off, started, did not say $line"
+done
+grep -aqE "^pid = [1-9][0-9]*$" <<<"$status" || fail "svc status verb_off named no pid"
+
+has "[svcd] passed: verb_off is disabled until reboot; stopped verb_off" || fail "svc disable --now did not disable and stop verb_off"
+records=$(grep -a "^\[order_probe\] verb_off's record: " "$LOG" | sed 's/.*: //' | paste -sd, -)
+[ "$records" = "enabled = false,enabled = true" ] || fail "verb_off's records were '$records'"
+again=$(between "disable --now verb_off" list)
+[ "$(listed verb_off "$again")" = "verb_off inactive disabled" ] || fail "svc list did not show verb_off stopped and disabled"
+status=$(between "enable --until-reboot verb_off" "status verb_off")
+for line in 'state = "inactive"' 'enabled = true' 'enabled_by = "/run/etc"'; do
+    grep -aqxF -- "$line" <<<"$status" || fail "svc status verb_off, enabled until reboot, did not say $line"
+done
+[ "$(grep -ac "^\[svcd\] started verb_off " "$LOG")" -eq 1 ] || fail "enabling verb_off started it"
+
+# A stop waits for Drained, or for drain_ms.
+drain=$(sed -n 's/^\[\(svcd\|health_probe\)\] \(draining\|nothing in flight\|health_drain drained\|stopped health_drain\).*/\2/p' "$LOG" | paste -sd, -)
+want="draining,nothing in flight,health_drain drained,stopped health_drain"
+[ "$drain" = "$want,$want" ] || fail "the stop and the restart of health_drain went '$drain', not '$want' twice"
+has "[svcd] passed: health_drain was not running" || fail "a second stop of health_drain did not say it was not running"
+for verb in started restarted; do
+    grep -aqE "^\[svcd\] passed: $verb health_drain pid [0-9]+ from" "$LOG" || fail "health_drain was not $verb"
+done
+has "[svcd] health_stuck did not drain in time" || fail "health_stuck was not ended at its drain_ms"
+has "[svcd] passed: stopped health_stuck" || fail "the stop of health_stuck did not pass"
+has "[svcd] failed: order_heir did not start: requires order_lost: failed" || fail "a start that can't succeed did not say why"
 
 # A run svcd ends for its health is a crash like an exit: five restarts,
 # then failed.
@@ -240,5 +302,7 @@ echo "PASS: the crashed probe came back after 250 ms in a new job with the same 
 echo "PASS: what the manifest does not grant (channel, resolver, spawn, gpu) was refused; an IRQ manifest was refused"
 echo "PASS: a chain by requires started base first, stopped base last and outlived the base's crash"
 echo "PASS: a cycle, a missing service and what requires one were named and not started"
+echo "PASS: svc listed, started, stopped, enabled and disabled a service, and each refusal named the missing right"
+echo "PASS: a stop waited for Drained, and ended a service that never drained at its drain_ms"
 echo "PASS: a service that said Ready and answered Pings was ready; one silent past health_ms and one deaf to three Pings were each restarted five times, then failed"
 exit 0
