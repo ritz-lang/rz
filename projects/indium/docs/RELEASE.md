@@ -64,7 +64,7 @@ them. Added by hand:
 
 | What | Who adds it |
 |---|---|
-| `SHA256SUMS.sig` | the release manager, by hand on omegalisk: the only key that can sign never leaves it |
+| `SHA256SUMS.sig` | the release manager, by hand, with a key made for this release and deleted after it (step 5) |
 | the AMI id | the release manager, in the release body, after `release-ami` |
 
 ## Cutting a release
@@ -148,16 +148,38 @@ signing key; anyone can do steps 1-3 and 5 and hand over.
    the EC2 line (`iac/README.md`, "A release's AMI"). Commit the boot log it
    saves under `projects/indium/boot-logs/`.
 
-5. **Sign `SHA256SUMS`** on omegalisk with the release key issued from the
-   production root (`tools/pkgkeys.py`, AGAST #6034; root custody #6035):
+5. **Sign `SHA256SUMS`** with a release key that is made, used and deleted
+   in one session. The production root, a key in AWS KMS, certifies it
+   (SUPERVISOR.md section 10); this uses the normal `aws` login:
 
    ```bash
    T=projects/harland/tools/pkgkeys.py
-   python3 $T sign-index --cert release.cert --signer <release key URI> \
-       --index projects/indium/dist/indium-1.0.0-published/SHA256SUMS --out SHA256SUMS.sig
-   python3 $T verify --root root.pub --signed SHA256SUMS.sig --extract /tmp/sums
-   cmp /tmp/sums projects/indium/dist/indium-1.0.0-published/SHA256SUMS
+   ROOT=kms:arn:aws:kms:us-west-2:<account>:key/<key id>
+   SUMS=projects/indium/dist/indium-1.0.0-published/SHA256SUMS
+   K=$(mktemp -d /dev/shm/indium-release.XXXXXX)     # RAM: the key is never on a disk
+   python3 $T rotate-release --root root.pub --root-signer "$ROOT" \
+       --from newest.cert --key "$K/release.key" --out release-1.0.0.cert --days 3650
+   python3 $T sign-index --cert release-1.0.0.cert --signer "file:$K/release.key" \
+       --index "$SUMS" --out SHA256SUMS.sig
+   rm -r "$K"
+   python3 $T verify --root root.pub --signed SHA256SUMS.sig --extract "$K.sums"
+   cmp "$K.sums" "$SUMS" && rm "$K.sums"
    ```
+
+   If the release has a package channel (PACKAGES.md section 4), sign its
+   packages before the `rm -r`: nothing can sign under this cert after it.
+
+   - `newest.cert` is the last cert issued under the root, for a release or
+     for the `main` channel; this release's cert is the newest from here on.
+     For the root's very first cert, use `issue-release --sequence 1` in
+     place of `rotate-release --from newest.cert`.
+   - `--days 3650`: the signature stops verifying when the cert expires, and
+     a release stays downloadable for years. The long window is safe
+     because the key is gone.
+   - If the release's packages are published as a channel, re-issue the
+     `main` channel's cert afterwards (PACKAGES.md section 3.1) and sign its
+     packages again under it: a machine that installed one of the release's
+     refuses certs older than this one.
 
 6. **Publish.** Upload the signature, add the AMI id and the root key's
    fingerprint to the body, and publish the draft:
