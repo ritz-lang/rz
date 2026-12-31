@@ -1,0 +1,91 @@
+# pkg_update: `.rzpkg` archives into one clone of the system, the one install
+# path of projects/indium/docs/PACKAGES.md section 5.1. Each archive is
+# unpacked into a directory of its own under the caller's staging directory
+# (src/pkg_archive.ritz), and the directories are installed together
+# (src/pkg_install.ritz).
+
+import ritzlib.confined { ConfinedRoot, confined_root_open }
+import ritzlib.errno { Errno }
+import ritzlib.fs { discard_tree, mkdir_all_mode, path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { StrView }
+import pkg_archive { ApprovedArchive, ArchiveError, unpack_archive }
+import pkg_install {
+    Downgrade, InstallError, InstallReport, PackageDir, Refusal, SystemTree, Trust,
+    install_packages, trust_of,
+}
+
+const DIR_MODE: i32 = 448               # 0700
+
+# Why no archive was installed. A String is the path of the archive refused.
+pub enum UpdateError
+    Staging(Errno)                      # the staging directory could not be made
+    Archive(String, ArchiveError)       # it is not a package this system takes
+    Package(String, InstallError)       # what it holds could not be installed
+    System(InstallError)                # a failure of no one archive
+
+impl UpdateError
+    # One line saying why.
+    pub fn describe(self: @UpdateError) -> String
+        var out: String = string_new()
+        match *self
+            Staging(e) => format_into(@&out, "no staging directory ({e.name()})")
+            Archive(path, e) => format_into(@&out, "{path.as_view()}: {e.describe().as_view()}")
+            Package(path, e) => format_into(@&out, "{path.as_view()}: {e.describe().as_view()}")
+            System(e) => format_into(@&out, "{e.describe().as_view()}")
+        out
+
+# Install the packages in `archives` into one new clone of `sys` at unix
+# second `now_s`, as install_packages does: all of them or none, and the
+# clone is left staged when the report says so. `staging` is a directory only
+# this uses, one call at a time, emptied first. After an Ok it holds package
+# n of the list, from 0, as the package directory `<staging>/<n>`, for the
+# caller to remove; after an Err it is gone.
+pub fn install_archives<S: SystemTree>(
+    sys: @&S, archives: [ApprovedArchive], staging: StrView, downgrade: Downgrade, now_s: u64,
+) -> Result<InstallReport, UpdateError>
+    # An install that was cut short leaves its files
+    discard_tree(staging)
+    match unpack_and_install<S>(sys, archives, staging, downgrade, now_s)
+        Ok(report) => Ok(report)
+        Err(why) =>
+            discard_tree(staging)
+            Err(why)
+
+fn unpack_and_install<S: SystemTree>(
+    sys: @&S, archives: [ApprovedArchive], staging: StrView, downgrade: Downgrade, now_s: u64,
+) -> Result<InstallReport, UpdateError>
+    let trust: Trust = match trust_of<S>(sys)
+        Ok(t) => t
+        Err(why) => return Err(UpdateError.System(why))
+    var dirs: Vec<PackageDir> = vec_new<PackageDir>()
+    for i in 0..archives.len
+        let place: String = string_from_i64(i)
+        let dir: String = path_join(staging, place.as_view())
+        dirs.push(unpacked(@archives[i], dir.as_view(), @trust, now_s)?)
+    match install_packages<S>(sys, span_from_vec<PackageDir>(@dirs), downgrade, now_s)
+        Ok(report) => Ok(report)
+        Err(refused) =>
+            match refused
+                Package(i, why) => Err(UpdateError.Package(string_from(archives[i].path), why))
+                System(why) => Err(UpdateError.System(why))
+
+# The package in `archive`, unpacked into the new directory `dir`.
+fn unpacked(
+    archive: @ApprovedArchive, dir: StrView, trust: @Trust, now_s: u64,
+) -> Result<PackageDir, UpdateError>
+    match mkdir_all_mode(dir, DIR_MODE)
+        Ok(_) => pass
+        Err(e) => return Err(UpdateError.Staging(e))
+    let into: ConfinedRoot = match confined_root_open(dir)
+        Ok(root) => root
+        Err(e) => return Err(UpdateError.Staging(e))
+    match unpack_archive(archive, @into, trust, now_s)
+        Ok(_) => pass
+        Err(e) => return Err(UpdateError.Archive(string_from(archive.path), e))
+    match PackageDir.open(dir)
+        Ok(package) => Ok(package)
+        Err(e) => Err(UpdateError.Staging(e))

@@ -721,8 +721,10 @@ sha256 = "…"
 mode = "data"
 ```
 
-On disk it is a directory: the signed index at `index.signed`, and each file
-under `files/` at its path in the system (`files/bin/authd`).
+It travels as one `.rzpkg` archive
+([`PACKAGES.md`](../../indium/docs/PACKAGES.md) section 2.1). Unpacked, it is
+a directory: the signed index at `index.signed`, and each file under `files/`
+at its path in the system (`files/bin/authd`).
 
 `replaces` and the files name the same paths: a file it leaves out and a
 path with no file are both refused, so a package can't remove a file yet. A
@@ -741,11 +743,17 @@ The index is signed with Ed25519 (`cryptosec`) by a release key. `updated`:
    file in a state dataset;
 3. refuses a `sequence` at or below the installed one, unless a downgrade
    was approved on the prompt (§9.2), and a file that is not the package's
-   to replace (below);
+   to replace (below); the installed release itself, every file still as
+   signed, is not refused but changes nothing;
 4. clones the system and writes each file into the clone once its hash
    holds, and refuses the package on the first mismatch (the clone is
    discarded, nothing half applied);
 5. writes the new installed record into the clone.
+
+One install takes one or more packages into one clone. Each is checked
+against the record as the ones before it leave it, a package may be there
+once, and a failure of any discards the clone. When none changes anything,
+nothing is staged.
 
 **The installed record** is `/etc/packages/installed.toml`: each package's
 name, version, sequence and files, and for each root key the highest cert
@@ -770,9 +778,10 @@ ships needs that approval. An image that records its own packages, with their
 sequences and files, removes the question (S4).
 
 **What is built** (S2, `harland/svc/src`): the index (`pkg_index.ritz`), the
-record (`pkg_installed.ritz`), the install (`pkg_install.ritz`) and the
-running system's side of it (`harland_system.ritz`), which stages the clone
-with `ritzlib.dataset`. The clone is left staged: confirming it is the
+record (`pkg_installed.ritz`), the install (`pkg_install.ritz`), the unpacking
+of `.rzpkg` archives and their install (`pkg_archive.ritz`, `pkg_update.ritz`),
+and the running system's side of it (`harland_system.ritz`), which stages the
+clone with `ritzlib.dataset`. The clone is left staged: confirming it is the
 caller's. Its host tests run the kernel's own dataset code on a RAM disk.
 Nothing on Harland calls it until `updated` (S4).
 

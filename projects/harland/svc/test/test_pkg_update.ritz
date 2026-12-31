@@ -1,0 +1,360 @@
+# Host tests for installing `.rzpkg` archives (src/pkg_update.ritz and
+# src/pkg_archive.ritz) into a machine whose system is a dataset on a RAM disk
+# (test/support/kernel_system.ritz): good ones land in one clone, and an
+# archive that is not exactly what its signed index says is refused before
+# there is a clone, with nothing left in the staging directory.
+
+import ritzlib.fd { Fd, fd_open }
+import ritzlib.fs { discard_tree, mkdir_all, path_exists, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { O_WRONLY }
+import ritzlib.testlib { expect_read, expect_write, sandbox_path }
+import squeeze.tar { TAR_BLOCK, TarReader }
+import squeeze.tar_fixture { TAR_CHECKSUM_AT, TarBuilder }
+import pkg_index { FileMode }
+import pkg_archive { ApprovedArchive, DescribedIndex, MAX_ARCHIVE_BYTES, read_index }
+import pkg_install { Downgrade, InstallReport, Trust, trust_of }
+import pkg_update { UpdateError, install_archives }
+import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
+import test.support.packages {
+    NOW, REGULAR, TestArchive, TestPackage, archive_of, key_fixture, package_new,
+}
+
+const TOOL: StrView = "/bin/authd"
+const MANIFEST: StrView = "/etc/services/authd.toml"
+const HARD_LINK: u8 = '1'
+const SYMLINK: u8 = '2'
+const CHAR_DEVICE: u8 = '3'
+const DIRECTORY: u8 = '5'
+
+# A machine that trusts the DEV root and has nothing installed.
+[[test_helper]]
+fn machine() -> KernelSystem
+    let root: String = key_fixture("root.pub")
+    let files: [2]SystemFile = [
+        SystemFile { path: "/bin/ls", text: "ls" },
+        SystemFile { path: "/etc/keys/dev/root.pub", text: root.as_view() },
+    ]
+    kernel_system(@files)
+
+# Release 7 of authd, signed: a binary and a manifest.
+[[test_helper]]
+fn authd() -> TestPackage
+    var p: TestPackage = package_new("authd", 7)
+    p.add(TOOL, "authd 7", FileMode.Exec)
+    p.add(MANIFEST, "name = \"authd\"\n", FileMode.Data)
+    p.sign()
+    p
+
+# Release 3 of netd, signed: a binary.
+[[test_helper]]
+fn netd() -> TestPackage
+    var p: TestPackage = package_new("netd", 3)
+    p.add("/bin/netd", "netd 3", FileMode.Exec)
+    p.sign()
+    p
+
+fn staging() -> String
+    sandbox_path("staging", "archives")
+
+# The SHA-256 of the first member of the archive at `path`, what a user who
+# is shown its index approves; zeros when there is no member.
+fn approved(path: StrView) -> [32]u8
+    let none: [32]u8 = [0; 32]
+    let bytes: String = match read_file(path)
+        Ok(found) => found
+        Err(_) => return none
+    var reader: TarReader = TarReader.new(bytes.as_view().as_bytes())
+    match reader.next()
+        Ok(found) =>
+            match found
+                Some(entry) => sha256_digest(entry.data)
+                None => none
+        Err(_) => none
+
+# `archives` installed, each approved as it is, and staging emptied.
+fn install(m: @&KernelSystem, archives: [StrView]) -> Result<InstallReport, UpdateError>
+    let done: Result<InstallReport, UpdateError> = install_kept(m, archives)
+    let dir: String = staging()
+    discard_tree(dir.as_view())
+    done
+
+# `archives` installed, each approved as it is.
+fn install_kept(m: @&KernelSystem, archives: [StrView]) -> Result<InstallReport, UpdateError>
+    var all: Vec<ApprovedArchive> = vec_new<ApprovedArchive>()
+    for path in archives
+        all.push(ApprovedArchive { path: path, index_digest: approved(path) })
+    let dir: String = staging()
+    install_archives<KernelSystem>(
+        m, span_from_vec<ApprovedArchive>(@all), dir.as_view(), Downgrade.Refused, NOW,
+    )
+
+# `archives` are refused, as `want` says after the path of the last of them;
+# no clone and nothing in staging is left, and what runs is as it was.
+[[test_helper]]
+fn refuses(m: @&KernelSystem, archives: [StrView], want: StrView)
+    let before: String = m.tree_text("")
+    var line: String = string_new()
+    format_into(@&line, "{archives[archives.len - 1]}: {want}")
+    match install_kept(m, archives)
+        Ok(_) =>
+            assert false, "the archive is refused"
+        Err(why) =>
+            let said: String = why.describe()
+            if not said.eq(line.as_view())
+                eprint("refused: {said.as_view()}\n")
+            assert said.eq(line.as_view()), "for the expected reason"
+    assert not m.has_staged(), "no clone is left"
+    let dir: String = staging()
+    assert not path_exists(dir.as_view()), "nothing is left in staging"
+    assert m.tree_text("").eq(before.as_view()), "the running system is as it was"
+
+# `tar`, ended, is refused as `want` says.
+[[test_helper]]
+fn refuses_tar(tar: @&TarBuilder, want: StrView)
+    tar.end()
+    let file: TestArchive = archive_of("bad", tar.view())
+    var m: KernelSystem = machine()
+    refuses(@&m, [file.path.as_view()], want)
+
+[[test]]
+fn test_archives_of_two_packages_install_in_one_clone() -> i32
+    var m: KernelSystem = machine()
+    let one: TestArchive = authd().archived()
+    let two: TestArchive = netd().archived()
+    let given: [2]StrView = [one.path.as_view(), two.path.as_view()]
+    match install(@&m, @given)
+        Ok(report) =>
+            assert report.staged and report.packages.len() == 2
+        Err(why) =>
+            eprint("refused: {why.describe().as_view()}\n")
+            assert false, "both install"
+    assert m.confirm().is_ok(), "one confirm"
+    var next: KernelSystem = m.rebooted()
+    assert next.running.eq("authd-7+1")
+    assert next.text_at(TOOL).eq("authd 7") and next.mode_at(TOOL) == 493
+    assert next.text_at(MANIFEST).eq("name = \"authd\"\n") and next.mode_at(MANIFEST) == 420
+    assert next.text_at("/bin/netd").eq("netd 3")
+    0
+
+[[test]]
+fn test_archives_installed_stay_unpacked_for_the_caller() -> i32
+    var m: KernelSystem = machine()
+    let one: TestArchive = authd().archived()
+    let two: TestArchive = netd().archived()
+    let given: [2]StrView = [one.path.as_view(), two.path.as_view()]
+    assert install_kept(@&m, @given).is_ok()
+    let dir: String = staging()
+    var tool: String = string_new()
+    format_into(@&tool, "{dir.as_view()}/1/files/bin/netd")
+    let held: String = expect_read(tool.as_view())
+    var index: String = string_new()
+    format_into(@&index, "{dir.as_view()}/1/index.signed")
+    let has_index: bool = path_exists(index.as_view())
+    discard_tree(dir.as_view())
+    assert held.eq("netd 3") and has_index, "a package directory each, by place"
+    0
+
+# A machine that was shown one package is not given another, however well
+# signed.
+[[test]]
+fn test_archive_other_than_the_one_approved_is_refused() -> i32
+    var m: KernelSystem = machine()
+    let file: TestArchive = authd().archived()
+    let trust: Trust = match trust_of<KernelSystem>(@&m)
+        Ok(t) => t
+        Err(_) => unreachable("the machine has roots and no record")
+    let shown: DescribedIndex = match read_index(file.path.as_view(), @trust, NOW)
+        Ok(found) => found
+        Err(_) => unreachable("the archive has an index")
+    assert shown.index.name.eq("authd") and shown.index.files.len() == 2
+    let dir: String = staging()
+    let good: [1]ApprovedArchive = [
+        ApprovedArchive { path: file.path.as_view(), index_digest: shown.digest },
+    ]
+    var swapped: TarBuilder = netd().members()
+    swapped.end()
+    let other: TestArchive = archive_of("authd", swapped.view())
+    match install_archives<KernelSystem>(@&m, @good, dir.as_view(), Downgrade.Refused, NOW)
+        Ok(_) =>
+            assert false, "the file was replaced after it was shown"
+        Err(why) =>
+            assert why.describe().as_view().ends_with(": it is not the package that was approved")
+    assert not m.has_staged() and not path_exists(dir.as_view())
+    assert other.path.eq(file.path.as_view()), "the same file"
+    let again: TestArchive = authd().archived()
+    assert again.path.eq(file.path.as_view())
+    let taken: bool = install_archives<KernelSystem>(
+        @&m, @good, dir.as_view(), Downgrade.Refused, NOW,
+    ).is_ok()
+    discard_tree(dir.as_view())
+    assert taken, "the one shown installs"
+    0
+
+[[test]]
+fn test_read_index_refuses_an_index_nobody_here_trusts() -> i32
+    let files: [1]SystemFile = [SystemFile { path: "/bin/ls", text: "ls" }]
+    var m: KernelSystem = kernel_system(@files)
+    let trust: Trust = match trust_of<KernelSystem>(@&m)
+        Ok(t) => t
+        Err(_) => unreachable("a machine with no record has an empty one")
+    let file: TestArchive = authd().archived()
+    match read_index(file.path.as_view(), @trust, NOW)
+        Ok(_) =>
+            assert false, "it is refused"
+        Err(why) =>
+            assert why.describe().as_view().starts_with("signature refused: untrusted-root")
+    0
+
+[[test]]
+fn test_archives_install_over_what_a_cut_short_install_left() -> i32
+    let dir: String = staging()
+    var left: String = string_new()
+    format_into(@&left, "{dir.as_view()}/0/files/bin")
+    assert mkdir_all(left.as_view()).is_ok()
+    left.push_str("/authd")
+    expect_write(left.as_view(), "half")
+    var m: KernelSystem = machine()
+    let one: TestArchive = authd().archived()
+    let given: [1]StrView = [one.path.as_view()]
+    assert install(@&m, @given).is_ok()
+    assert m.text_at("/staged/bin/authd").eq("authd 7")
+    0
+
+[[test]]
+fn test_archives_already_installed_stage_nothing() -> i32
+    var m: KernelSystem = machine()
+    let one: TestArchive = authd().archived()
+    let given: [1]StrView = [one.path.as_view()]
+    assert install(@&m, @given).is_ok()
+    assert m.confirm().is_ok()
+    var next: KernelSystem = m.rebooted()
+    match install(@&next, @given)
+        Ok(report) =>
+            assert not report.staged
+        Err(_) =>
+            assert false, "it is not refused"
+    assert not next.has_staged()
+    0
+
+[[test]]
+fn test_archives_discard_both_when_the_second_is_refused() -> i32
+    var m: KernelSystem = machine()
+    let one: TestArchive = authd().archived()
+    var bad: TestPackage = netd()
+    bad.give("/bin/netd", "netd ?")
+    let two: TestArchive = bad.archived()
+    refuses(@&m, [one.path.as_view(), two.path.as_view()], "/bin/netd is not the file signed")
+    0
+
+# The index of an archive that is refused for its members was good.
+[[test]]
+fn test_archive_with_a_member_the_index_does_not_name_is_refused() -> i32
+    let names: []StrView = [
+        "files/bin/more", "files/bin/../bin/authd", "other/bin/authd", "/bin/authd", "../authd",
+        "README",
+    ]
+    for name in names
+        var tar: TarBuilder = authd().members()
+        tar.add(name, REGULAR, "", "more")
+        refuses_tar(@&tar, "member 4 is not in the signed index")
+    var again: TarBuilder = authd().members()
+    authd().add_index_to(@&again)
+    refuses_tar(@&again, "member 4 is not in the signed index")
+    0
+
+[[test]]
+fn test_archive_with_a_member_twice_is_refused() -> i32
+    var tar: TarBuilder = authd().members()
+    tar.add("files/bin/authd", REGULAR, "", "authd 7")
+    refuses_tar(@&tar, "member 4 is there twice")
+    0
+
+[[test]]
+fn test_archive_with_a_link_a_device_or_a_directory_is_refused() -> i32
+    for kind in [HARD_LINK, SYMLINK, CHAR_DEVICE, DIRECTORY]
+        var tar: TarBuilder = TarBuilder.new()
+        authd().add_index_to(@&tar)
+        tar.add("files/bin/authd", kind, "/bin/ls", "")
+        refuses_tar(@&tar, "member 2 is not a regular file")
+    0
+
+[[test]]
+fn test_archive_without_a_file_the_index_names_is_refused() -> i32
+    var tar: TarBuilder = TarBuilder.new()
+    authd().add_index_to(@&tar)
+    refuses_tar(@&tar, "/bin/authd: No such file or directory")
+    0
+
+[[test]]
+fn test_archive_whose_index_is_not_first_is_refused() -> i32
+    var tar: TarBuilder = TarBuilder.new()
+    authd().add_files_to(@&tar)
+    authd().add_index_to(@&tar)
+    refuses_tar(@&tar, "its first member is not index.signed")
+    var empty: TarBuilder = TarBuilder.new()
+    refuses_tar(@&empty, "its first member is not index.signed")
+    var link: TarBuilder = TarBuilder.new()
+    link.add("index.signed", SYMLINK, "/etc/hostname", "")
+    refuses_tar(@&link, "its first member is not index.signed")
+    0
+
+# The bad signature is what is reported, though the next header is broken
+# too: nothing after the index was read.
+[[test]]
+fn test_archive_is_read_no_further_than_an_index_that_does_not_verify() -> i32
+    let p: TestPackage = authd()
+    p.put_index("not a signed index".as_bytes())
+    var tar: TarBuilder = TarBuilder.new()
+    p.add_index_to(@&tar)
+    let broken: i64 = tar.view().len
+    p.add_files_to(@&tar)
+    tar.bytes.set(broken + TAR_CHECKSUM_AT, '9')
+    tar.end()
+    let file: TestArchive = archive_of("unsigned", tar.view())
+    var m: KernelSystem = machine()
+    let given: [1]StrView = [file.path.as_view()]
+    match install(@&m, @given)
+        Ok(_) =>
+            assert false, "an index nobody signed is refused"
+        Err(why) =>
+            assert why.describe().as_view().contains(": signature refused: ")
+    0
+
+[[test]]
+fn test_archive_that_is_cut_short_is_refused() -> i32
+    let whole: TarBuilder = authd().members()
+    let bytes: [u8] = whole.view()
+    var m: KernelSystem = machine()
+    let file: TestArchive = archive_of("short", bytes[0..(bytes.len - TAR_BLOCK)])
+    let given: [1]StrView = [file.path.as_view()]
+    match install(@&m, @given)
+        Ok(_) =>
+            assert false, "an archive without its end is refused"
+        Err(why) =>
+            assert why.describe().as_view().contains(": not a package: ")
+    assert not m.has_staged()
+    0
+
+[[test]]
+fn test_archive_that_does_not_read_is_refused() -> i32
+    var m: KernelSystem = machine()
+    let none: String = sandbox_path("rzpkg", "none")
+    refuses(@&m, [none.as_view()], "unreadable (ENOENT)")
+    let dir: String = sandbox_path("rzpkg", "dir")
+    assert mkdir_all(dir.as_view()).is_ok()
+    refuses(@&m, [dir.as_view()], "unreadable (EINVAL)")
+    discard_tree(dir.as_view())
+    let huge: TestArchive = archive_of("huge", "".as_bytes())
+    var file: Fd = fd_open(huge.path.as_view(), O_WRONLY, 0).unwrap()
+    let grown: bool = file.truncate(MAX_ARCHIVE_BYTES + 1).is_ok()
+    file.close_quiet()
+    assert grown, "a sparse file past the limit"
+    refuses(@&m, [huge.path.as_view()], "268435457 bytes, past 268435456")
+    0

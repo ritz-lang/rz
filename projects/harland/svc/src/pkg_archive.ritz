@@ -1,0 +1,232 @@
+# pkg_archive: a `.rzpkg` archive unpacked into a package directory
+# (projects/indium/docs/PACKAGES.md sections 2.1 and 5.1).
+#
+# The archive is a ustar file nobody has vouched for. Its first member is the
+# signed index, and no byte after it is read until its signature holds. After
+# that a member is written only if it is a regular file that the index names;
+# a link, a device, a directory or a name of its own choosing refuses the
+# whole archive. The files' hashes are not checked here: pkg_install does it
+# on the bytes it installs.
+
+import ritzlib.confined { ConfineError, ConfinedRoot }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, fd_open }
+import ritzlib.fs { mode_is_file, path_dirname }
+import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.hashmap { HashMap, hashmap_new }
+import ritzlib.int_ops { int_min }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { O_NONBLOCK, O_RDONLY, Stat }
+import squeeze.tar { TAR_BLOCK, TarEntry, TarError, TarKind, TarReader }
+import pkg_index { PackageIndex }
+import pkg_install { FILES_DIR, INDEX_NAME, InstallError, Trust }
+import svc_trust { MAX_SIGNATURE_BYTES }
+
+# The largest archive read: it is held in memory while it is unpacked.
+pub const MAX_ARCHIVE_BYTES: i64 = 268435456
+# What is read before the index's signature is checked: its header, and the
+# largest index.
+const HEAD_BYTES: i64 = TAR_BLOCK + MAX_SIGNATURE_BYTES
+const DIR_MODE: i32 = 448               # 0700
+const FILE_MODE: i32 = 384              # 0600
+
+# Why an archive was not unpacked. A member is told by its place in the
+# archive, the index being the first: its name is whatever the archive says.
+pub enum ArchiveError
+    Unreadable(Errno)
+    TooLarge(i64)               # its size, past MAX_ARCHIVE_BYTES
+    Malformed(TarError)         # not a tar archive, or cut short
+    IndexNotFirst               # the first member is not a file named INDEX_NAME
+    NotApproved                 # its index is not the one approved
+    Index(InstallError)         # the index's signature does not hold, or it is not one
+    NotAFile(i64)               # a member that is a link, a directory or a device
+    NotNamed(i64)               # a member that the index does not name
+    Repeated(i64)               # a member whose name another had
+    Write(i64, ConfineError)    # a member that could not be written out
+
+impl ArchiveError
+    # One line saying why.
+    pub fn describe(self: @ArchiveError) -> String
+        var out: String = string_new()
+        match *self
+            Unreadable(e) => format_into(@&out, "unreadable ({e.name()})")
+            TooLarge(n) => format_into(@&out, "{n} bytes, past {MAX_ARCHIVE_BYTES}")
+            Malformed(e) => format_into(@&out, "not a package: {e.describe().as_view()}")
+            IndexNotFirst => format_into(@&out, "its first member is not {INDEX_NAME}")
+            NotApproved => format_into(@&out, "it is not the package that was approved")
+            Index(e) => format_into(@&out, "{e.describe().as_view()}")
+            NotAFile(n) => format_into(@&out, "member {n} is not a regular file")
+            NotNamed(n) => format_into(@&out, "member {n} is not in the signed index")
+            Repeated(n) => format_into(@&out, "member {n} is there twice")
+            Write(n, e) =>
+                format_into(@&out, "member {n} was not unpacked: {e.describe().as_view()}")
+        out
+
+# An archive's verified index, and the SHA-256 of the signed envelope it came
+# in, which tells this very package from any other.
+pub struct DescribedIndex
+    index: PackageIndex
+    digest: [32]u8
+
+# An archive an install may take: the file, and the DescribedIndex digest the
+# user approved.
+pub struct ApprovedArchive
+    path: StrView
+    index_digest: [32]u8
+
+# What the archive at `path` says it holds, once the index's signature holds
+# against `trust` at unix second `now_s`. No other member is read.
+pub fn read_index(path: StrView, trust: @Trust, now_s: u64) -> Result<DescribedIndex, ArchiveError>
+    var file: ArchiveFile = open_archive(path)?
+    defer file.fd.close_quiet()
+    let head: Vec<u8> = file.head()?
+    let signed: TarEntry = index_member(head[0..head.len()])?
+    let digest: [32]u8 = sha256_digest(signed.data)
+    match trust.verified(signed.data, now_s)
+        Ok(found) => Ok(DescribedIndex { index: found.index, digest: digest })
+        Err(why) => Err(ArchiveError.Index(why))
+
+# Unpack `archive` under `into`, an empty directory: what pkg_install's
+# PackageDir opens. Its index must be the one approved, and its signature
+# hold against `trust` at unix second `now_s`, before another member is
+# read. On Err some members may have been written.
+pub fn unpack_archive(
+    archive: @ApprovedArchive, into: @ConfinedRoot, trust: @Trust, now_s: u64,
+) -> Result<(), ArchiveError>
+    var file: ArchiveFile = open_archive(archive.path)?
+    defer file.fd.close_quiet()
+    let head: Vec<u8> = file.head()?
+    let signed: TarEntry = index_member(head[0..head.len()])?
+    let digest: [32]u8 = sha256_digest(signed.data)
+    let got: [u8] = @digest
+    let want: [u8] = @archive.index_digest
+    if not got.eq(@want)
+        return Err(ArchiveError.NotApproved)
+    let index: PackageIndex = match trust.verified(signed.data, now_s)
+        Ok(found) => found.index
+        Err(why) => return Err(ArchiveError.Index(why))
+    var bytes: Vec<u8> = vec_zeroed<u8>(file.size)
+    let start: [u8] = bytes[0..head.len()]
+    start.copy_from(head[0..head.len()])
+    file.fill(bytes[head.len()..file.size])?
+    unpack_members(bytes[0..file.size], @index, into)
+
+# An archive open to read, and its size when it was opened.
+struct ArchiveFile
+    fd: Fd
+    size: i64
+
+impl ArchiveFile
+    # The start of the archive, long enough to hold any signed index.
+    fn head(self: @ArchiveFile) -> Result<Vec<u8>, ArchiveError>
+        var bytes: Vec<u8> = vec_zeroed<u8>(int_min(self.size, HEAD_BYTES))
+        self.fill(bytes[0..bytes.len()])?
+        Ok(bytes)
+
+    # Fill `into` with the bytes that come next; Unreadable when the file has
+    # shrunk since it was opened.
+    fn fill(self: @ArchiveFile, into: [u8]) -> Result<(), ArchiveError>
+        match self.fd.read_exact(into)
+            Ok(_) => Ok(())
+            Err(e) => Err(ArchiveError.Unreadable(e))
+
+# The archive at `path`, a regular file of at most MAX_ARCHIVE_BYTES.
+fn open_archive(path: StrView) -> Result<ArchiveFile, ArchiveError>
+    # O_NONBLOCK: opening a FIFO nobody writes to returns at once
+    var fd: Fd = match fd_open(path, O_RDONLY | O_NONBLOCK, 0)
+        Ok(opened) => opened
+        Err(e) => return Err(ArchiveError.Unreadable(e))
+    match archive_size(@fd)
+        Ok(size) => Ok(ArchiveFile { fd: fd, size: size })
+        Err(why) =>
+            fd.close_quiet()
+            Err(why)
+
+fn archive_size(fd: @Fd) -> Result<i64, ArchiveError>
+    let st: Stat = match fd.stat()
+        Ok(found) => found
+        Err(e) => return Err(ArchiveError.Unreadable(e))
+    if not mode_is_file(st.type_mode())
+        return Err(ArchiveError.Unreadable(Errno.Inval))
+    if st.byte_size() > MAX_ARCHIVE_BYTES
+        return Err(ArchiveError.TooLarge(st.byte_size()))
+    Ok(st.byte_size())
+
+# The signed index, the first member of the archive that starts with `head`.
+fn index_member(head: [u8]) -> Result<TarEntry, ArchiveError>
+    var reader: TarReader = TarReader.new(head)
+    let entry: TarEntry = match next_member(@&reader)?
+        Some(first) => first
+        None => return Err(ArchiveError.IndexNotFirst)
+    if not is_regular(@entry) or not entry.path.eq(INDEX_NAME)
+        return Err(ArchiveError.IndexNotFirst)
+    Ok(entry)
+
+fn next_member(reader: @&TarReader) -> Result<Option<TarEntry>, ArchiveError>
+    match reader.next()
+        Ok(found) => Ok(found)
+        Err(e) => Err(ArchiveError.Malformed(e))
+
+fn is_regular(entry: @TarEntry) -> bool
+    match entry.kind
+        File => true
+        _ => false
+
+# Write the index and each file `index` names under `into`. The whole of
+# `archive` must be members it may have.
+fn unpack_members(
+    archive: [u8], index: @PackageIndex, into: @ConfinedRoot,
+) -> Result<(), ArchiveError>
+    # Each name the archive may hold, and whether it has been met
+    var met: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+    for i in 0..index.files.len()
+        met.insert(index.files[i].path.as_view(), false)
+    var reader: TarReader = TarReader.new(archive)
+    var place: i64 = 0
+    loop
+        let entry: TarEntry = match next_member(@&reader)?
+            Some(found) => found
+            None => return Ok(())
+        place += 1
+        if place > 1
+            check_member(@entry, place, @&met)?
+        match write_member(into, entry.path.as_view(), entry.data)
+            Ok(_) => pass
+            Err(e) => return Err(ArchiveError.Write(place, e))
+
+# Ok for a regular file that the index names and that `met` has not marked,
+# which this marks.
+fn check_member(
+    entry: @TarEntry, place: i64, met: @&HashMap<StrView, bool>,
+) -> Result<(), ArchiveError>
+    if not is_regular(entry)
+        return Err(ArchiveError.NotAFile(place))
+    let name: StrView = entry.path.as_view()
+    # A path in the index starts with the slash that ends FILES_DIR here
+    if not name.starts_with(FILES_DIR)
+        return Err(ArchiveError.NotNamed(place))
+    match met.get_mut(name.skip(FILES_DIR.len))
+        Some(seen) =>
+            if *seen
+                return Err(ArchiveError.Repeated(place))
+            *seen = true
+            Ok(())
+        None => Err(ArchiveError.NotNamed(place))
+
+fn write_member(into: @ConfinedRoot, name: StrView, data: [u8]) -> Result<(), ConfineError>
+    if name.contains("/")
+        into.mkdir_all(path_dirname(name), DIR_MODE)?
+    var file: Fd = into.create_new(name, FILE_MODE)?
+    let written: Result<(), Errno> = file.write_all(data)
+    # Harland puts a file's bytes in place at its close
+    let closed: Result<(), Errno> = file.close()
+    match written
+        Ok(_) => pass
+        Err(e) => return Err(ConfineError.Io(e))
+    match closed
+        Ok(_) => Ok(())
+        Err(e) => Err(ConfineError.Io(e))
