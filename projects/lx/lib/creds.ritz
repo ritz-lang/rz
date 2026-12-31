@@ -6,7 +6,7 @@
 
 import ritzlib.result { Result }
 
-import lib.caps { CapSets, Uids }
+import lib.caps { Cap, CapSets, Uids }
 import lib.owners { Owner }
 
 # The id that leaves a field unchanged: -1 as the guest's u32.
@@ -40,8 +40,8 @@ pub enum Ids
     Real
     Effective
 
-# What a permission check is about: root may search any directory, but
-# runs only a file with an execute bit.
+# What a permission check is about: CAP_DAC_OVERRIDE searches any
+# directory, but runs only a file with an execute bit.
 pub enum Target
     File
     Directory
@@ -112,16 +112,25 @@ impl Creds
         Uids { ruid: self.ruid, euid: self.euid, suid: self.suid }
 
     # The capability sets after the uids went from `before` to these.
-    pub fn settle_caps(self: @&Creds, before: Uids)
+    fn settle_caps(self: @&Creds, before: Uids)
         self.caps.uids_changed(before, self.uids())
 
     # The capability sets after execve of a file with none.
     pub fn exec_caps(self: @&Creds)
         self.caps.exec(self.uids())
 
-    # Whether this task is the island's root, and may take any id.
-    pub fn privileged(self: @Creds) -> bool
-        self.euid == 0
+    # Whether capability `cap` is effective: the check Linux makes where a
+    # task would do what its ids alone do not allow.
+    pub fn capable(self: @Creds, cap: Cap) -> bool
+        self.caps.has(cap)
+
+    # Whether `cap` holds for a check made as `ids`: the effective set, or
+    # for access(2), which asks as the real uid, the set Linux gives it
+    # (access_override_creds).
+    fn holds(self: @Creds, cap: Cap, ids: Ids) -> bool
+        match ids
+            Ids.Effective => self.caps.has(cap)
+            Ids.Real => self.caps.has_as_real(self.ruid, cap)
 
     # Whether `gid` is the effective group or a supplementary one.
     pub fn in_group(self: @Creds, gid: u32) -> bool
@@ -138,28 +147,28 @@ impl Creds
         false
 
     # Whether a task with these ids may send `target`'s task a signal:
-    # root may signal anyone, anyone else a task whose real or saved uid
+    # CAP_KILL may signal anyone, anyone else a task whose real or saved uid
     # is its own real or effective uid.
     pub fn may_signal(self: @Creds, target: @Creds) -> bool
-        if self.privileged()
+        if self.capable(Cap.Kill)
             return true
         let r: u32 = self.ruid
         let e: u32 = self.euid
         r == target.ruid or r == target.suid or e == target.ruid or e == target.suid
 
     # Whether a task with these ids may change `target`'s scheduling, its
-    # affinity among it: root may change anyone's, anyone else a task whose
+    # affinity among it: CAP_SYS_NICE may change anyone's, anyone else a task whose
     # effective or real uid is its own effective uid (Linux's
     # check_same_owner). The real uid does not count, so a root process
     # that dropped only its effective uid may not.
     pub fn may_schedule(self: @Creds, target: @Creds) -> bool
-        self.privileged() or self.euid == target.euid or self.euid == target.ruid
+        self.capable(Cap.SysNice) or self.euid == target.euid or self.euid == target.ruid
 
     # Whether a task with these ids may trace `target`'s, or read its
-    # memory: root may trace anyone, anyone else a task whose real,
-    # effective and saved uids and gids are all its own real ones.
+    # memory: CAP_SYS_PTRACE may trace anyone, anyone else a task whose
+    # real, effective and saved uids and gids are all its own real ones.
     pub fn may_trace(self: @Creds, target: @Creds) -> bool
-        if self.privileged()
+        if self.capable(Cap.SysPtrace)
             return true
         let uid: u32 = self.ruid
         let gid: u32 = self.rgid
@@ -169,17 +178,28 @@ impl Creds
     # Whether these ids may `want` (R_OK, W_OK, X_OK) a file `file` owns
     # with permission bits `perm`: the owner's bits when the uid is the
     # file's, the group's when the task is in its group, else the others'.
-    # Root reads and writes anything, and runs what has an execute bit or
-    # is a directory.
+    # Past them, generic_permission's capabilities: CAP_DAC_OVERRIDE reads
+    # and writes anything and runs what has an execute bit or is a
+    # directory; CAP_DAC_READ_SEARCH reads any file and reads and searches
+    # any directory.
     pub fn may_access(
         self: @Creds, file: Owner, perm: u32, target: Target, want: u64, ids: Ids
     ) -> bool
+        if self.mode_allows(file, perm, want, ids)
+            return true
+        let dir: bool = match target
+            Target.Directory => true
+            Target.File => false
+        if self.holds(Cap.DacOverride, ids)
+            if (want & X_OK) == 0 or dir or (perm & ANY_EXEC) != 0
+                return true
+        if self.holds(Cap.DacReadSearch, ids)
+            return want == R_OK or (dir and (want & W_OK) == 0)
+        false
+
+    # Whether the permission bits alone give `want`.
+    fn mode_allows(self: @Creds, file: Owner, perm: u32, want: u64, ids: Ids) -> bool
         let uid: u32 = self.uid_as(ids)
-        if uid == 0
-            let searchable: bool = match target
-                Target.Directory => true
-                Target.File => false
-            return (want & X_OK) == 0 or searchable or (perm & ANY_EXEC) != 0
         let gid: u32 = match ids
             Ids.Real => self.rgid
             Ids.Effective => self.egid
@@ -191,9 +211,10 @@ impl Creds
         let granted: u64 = ((perm >> shift) & CLASS_BITS) as u64
         (want & granted) == want
 
-    # Whether these ids, asking as `ids`, may search any directory: root's.
+    # Whether these ids, asking as `ids`, may search any directory:
+    # CAP_DAC_READ_SEARCH or CAP_DAC_OVERRIDE.
     pub fn searches_every_dir(self: @Creds, ids: Ids) -> bool
-        self.uid_as(ids) == 0
+        self.holds(Cap.DacReadSearch, ids) or self.holds(Cap.DacOverride, ids)
 
     fn uid_as(self: @Creds, ids: Ids) -> u32
         match ids
@@ -216,27 +237,27 @@ impl Creds
 
     # Ok when the task may remove or replace a file `file` owns from that
     # directory: it may name in it and, when the directory is sticky
-    # (/tmp), it owns the file or the directory, or is root.
+    # (/tmp), it owns the file or the directory, or holds CAP_FOWNER.
     pub fn may_unname(
         self: @Creds, dir: Owner, dir_perm: u32, file: Owner
     ) -> Result<(), NameRefusal>
         self.may_name_in(dir, dir_perm)?
-        if (dir_perm & STICKY) == 0 or self.privileged()
+        if (dir_perm & STICKY) == 0 or self.capable(Cap.Fowner)
             return Ok(())
         if self.euid == file.uid or self.euid == dir.uid
             return Ok(())
         Err(NameRefusal.Sticky)
 
-    # Whether the task may change the mode of a file `file` owns: root or
-    # its owner.
+    # Whether the task may change the mode of a file `file` owns: its
+    # owner, or CAP_FOWNER.
     pub fn may_chmod(self: @Creds, file: Owner) -> bool
-        self.privileged() or self.euid == file.uid
+        self.capable(Cap.Fowner) or self.euid == file.uid
 
     # Whether the task may give a file `file` owns the owner `uid` and group
-    # `gid`, each ID_KEEP to leave it. Root may give it to anyone; its owner
-    # may keep the owner and set a group it is in, or the one it has.
+    # `gid`, each ID_KEEP to leave it. CAP_CHOWN may give it to anyone; its
+    # owner may keep the owner and set a group it is in, or the one it has.
     pub fn may_chown(self: @Creds, file: Owner, uid: u32, gid: u32) -> bool
-        if self.privileged()
+        if self.capable(Cap.Chown)
             return true
         if self.euid != file.uid
             return false
@@ -245,31 +266,33 @@ impl Creds
         gid == ID_KEEP or gid == file.gid or self.in_group(gid)
 
     fn may_take_uid(self: @Creds, id: u32) -> bool
-        id == ID_KEEP or self.privileged() or one_of(id, self.ruid, self.euid, self.suid)
+        id == ID_KEEP or self.capable(Cap.Setuid) or one_of(id, self.ruid, self.euid, self.suid)
 
     fn may_take_gid(self: @Creds, id: u32) -> bool
-        id == ID_KEEP or self.privileged() or one_of(id, self.rgid, self.egid, self.sgid)
+        id == ID_KEEP or self.capable(Cap.Setgid) or one_of(id, self.rgid, self.egid, self.sgid)
 
-    # setuid: root sets all three ids; anyone else only the effective one,
+    # setuid: CAP_SETUID sets all three ids; anyone else only the effective one,
     # to its real or saved id. ID_KEEP is not an id: Err(Invalid).
     pub fn set_uid(self: @&Creds, id: u32) -> Result<(), CredError>
         if id == ID_KEEP
             return Err(CredError.Invalid)
-        if self.privileged()
+        let before: Uids = self.uids()
+        if self.capable(Cap.Setuid)
             self.ruid = id
             self.euid = id
             self.suid = id
-            return Ok(())
-        if id != self.ruid and id != self.suid
+        else if id == self.ruid or id == self.suid
+            self.euid = id
+        else
             return Err(CredError.NotPermitted)
-        self.euid = id
+        self.settle_caps(before)
         Ok(())
 
     # setgid, as setuid for the group ids.
     pub fn set_gid(self: @&Creds, id: u32) -> Result<(), CredError>
         if id == ID_KEEP
             return Err(CredError.Invalid)
-        if self.privileged()
+        if self.capable(Cap.Setgid)
             self.rgid = id
             self.egid = id
             self.sgid = id
@@ -279,8 +302,14 @@ impl Creds
         self.egid = id
         Ok(())
 
-    # setresuid: each id ID_KEEP or one the task holds, unless root.
+    # setresuid: each id ID_KEEP or one the task holds, unless CAP_SETUID.
     pub fn set_resuid(self: @&Creds, r: u32, e: u32, s: u32) -> Result<(), CredError>
+        let before: Uids = self.uids()
+        self.assign_resuid(r, e, s)?
+        self.settle_caps(before)
+        Ok(())
+
+    fn assign_resuid(self: @&Creds, r: u32, e: u32, s: u32) -> Result<(), CredError>
         if not self.may_take_uid(r) or not self.may_take_uid(e) or not self.may_take_uid(s)
             return Err(CredError.NotPermitted)
         self.ruid = pick(r, self.ruid)
@@ -302,17 +331,18 @@ impl Creds
     # new effective one when the real id is set or the effective one leaves
     # the real.
     pub fn set_reuid(self: @&Creds, r: u32, e: u32) -> Result<(), CredError>
-        if not self.privileged() and r != ID_KEEP and r != self.ruid and r != self.euid
+        if not self.capable(Cap.Setuid) and r != ID_KEEP and r != self.ruid and r != self.euid
             return Err(CredError.NotPermitted)
-        let old_ruid: u32 = self.ruid
-        self.set_resuid(r, e, ID_KEEP)?
-        if r != ID_KEEP or (e != ID_KEEP and e != old_ruid)
+        let before: Uids = self.uids()
+        self.assign_resuid(r, e, ID_KEEP)?
+        if r != ID_KEEP or (e != ID_KEEP and e != before.ruid)
             self.suid = self.euid
+        self.settle_caps(before)
         Ok(())
 
     # setregid, as setreuid for the group ids.
     pub fn set_regid(self: @&Creds, r: u32, e: u32) -> Result<(), CredError>
-        if not self.privileged() and r != ID_KEEP and r != self.rgid and r != self.egid
+        if not self.capable(Cap.Setgid) and r != ID_KEEP and r != self.rgid and r != self.egid
             return Err(CredError.NotPermitted)
         let old_rgid: u32 = self.rgid
         self.set_resgid(r, e, ID_KEEP)?
@@ -320,9 +350,9 @@ impl Creds
             self.sgid = self.egid
         Ok(())
 
-    # setgroups: root only, at most NGROUPS_CAP groups (Err(Invalid)).
+    # setgroups: CAP_SETGID only, at most NGROUPS_CAP groups (Err(Invalid)).
     pub fn set_groups(self: @&Creds, list: [u32]) -> Result<(), CredError>
-        if not self.privileged()
+        if not self.capable(Cap.Setgid)
             return Err(CredError.NotPermitted)
         if list.len > NGROUPS_CAP
             return Err(CredError.Invalid)

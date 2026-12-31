@@ -5664,6 +5664,145 @@ static void root_only_rows(void) {
 /* The checks that need root, run apart: the rows only root can run, the
    memory calls, as lx lets no one else lock, and the long paths, whose
    tree root makes. */
+#define SYS_capget_R 125
+#define SYS_capset_R 126
+#define SYS_clock_settime_R 227
+#define SYS_clock_gettime_R 228
+#define SYS_socket_R 41
+#define SYS_mlock_R 149
+#define SYS_setresuid_R 117
+#define PR_SET_KEEPCAPS_R 8
+#define CAP_V3_R 0x20080522u
+#define CAP_FSETID_R 4
+#define CAP_IPC_LOCK_R 14
+#define CAP_NET_RAW_R 13
+#define CAP_SYS_NICE_R 23
+#define CAP_SYS_RESOURCE_R 24
+#define CAP_SYS_TIME_R 25
+#define CAP_MKNOD_R 27
+#define RLIMIT_CORE_R 4
+#define RLIMIT_MEMLOCK_R 8
+#define S_IFCHR_R 0020000
+#define S_ISGID_R 02000
+#define CAP_USER 4242
+#define O_RDWR_CREAT_TRUNC 01102
+
+struct cap_header_r { u32 version; int pid; };
+struct cap_data_r { u32 effective, permitted, inheritable; };
+
+static char cap_node[] = "/tmp/c6-cap-node";
+static char cap_file[] = "/tmp/c6-cap-file";
+
+/* Each call needs one capability: 0 when it is allowed, else its errno. */
+static int cap_settime(void) {
+    struct timespec64 now = {0, 0};
+    sys2(SYS_clock_gettime_R, 0, &now);
+    return (int)-sys2(SYS_clock_settime_R, 0, &now);
+}
+static int cap_mknod(void) {
+    i64 r = sys3(SYS_mknod, cap_node, S_IFCHR_R | 0600, (1 << 8) | 3);
+    sys1(SYS_unlink, cap_node);
+    return (int)-r;
+}
+static int cap_raw(void) {
+    i64 fd = sys3(SYS_socket_R, 2, 3, 1);
+    if (fd >= 0) {
+        sys1(SYS_close, fd);
+        return 0;
+    }
+    return (int)-fd;
+}
+static int cap_nice(void) {
+    return (int)-sys3(SYS_setpriority, 0, 0, -1);
+}
+/* mlock with RLIMIT_MEMLOCK at 0, where only CAP_IPC_LOCK may lock. */
+static int cap_mlock(void) {
+    static char page[4096] __attribute__((aligned(4096)));
+    u64 none[2] = {0, 0};
+    sys4(SYS_prlimit64, 0, RLIMIT_MEMLOCK_R, none, 0);
+    return (int)-sys2(SYS_mlock_R, page, 4096);
+}
+static int cap_rlimit(void) {
+    u64 lower[2] = {0, 4096};
+    sys4(SYS_prlimit64, 0, RLIMIT_CORE_R, lower, 0);
+    u64 raise[2] = {0, 8192};
+    return (int)-sys4(SYS_prlimit64, 0, RLIMIT_CORE_R, raise, 0);
+}
+/* chmod g+s of a file whose group the caller is not in: CAP_FSETID keeps
+   the bit, else it is cleared; 0 when it stays. */
+static int cap_fsetid(void) {
+    sys2(SYS_chmod, cap_file, S_ISGID_R | 0644);
+    u64 st[18];
+    sys2(SYS_stat, cap_file, st);
+    u32 mode = (u32)st[3];
+    return (mode & S_ISGID_R) != 0 ? 0 : EPERM;
+}
+
+/* `op` in a child that keeps capability `cap` alone in its effective set,
+   as root, or as user CAP_USER when `as_user`: its answer. */
+static int with_cap_only(int cap, int as_user, int (*op)(void)) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        struct cap_header_r hdr = {CAP_V3_R, 0};
+        struct cap_data_r data[2];
+        sys2(SYS_capget_R, &hdr, data);
+        if (as_user) {
+            sys2(SYS_prctl, PR_SET_KEEPCAPS_R, 1);
+            sys3(SYS_setresuid_R, CAP_USER, CAP_USER, CAP_USER);
+        }
+        data[0].effective = cap < 32 ? (1u << cap) : 0;
+        data[1].effective = cap < 32 ? 0 : (1u << (cap - 32));
+        if (sys2(SYS_capset_R, &hdr, data) != 0) {
+            sys1(SYS_exit, 100);
+        }
+        sys1(SYS_exit, op());
+    }
+    return status_of(child) >> 8;
+}
+
+/* `op` as root with every capability but `cap`: its answer. */
+static int without_cap(int cap, int (*op)(void)) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        struct cap_header_r hdr = {CAP_V3_R, 0};
+        struct cap_data_r data[2];
+        sys2(SYS_capget_R, &hdr, data);
+        data[cap / 32].effective &= ~(1u << (cap % 32));
+        if (sys2(SYS_capset_R, &hdr, data) != 0) {
+            sys1(SYS_exit, 100);
+        }
+        sys1(SYS_exit, op());
+    }
+    return status_of(child) >> 8;
+}
+
+/* Root without a capability is refused what needs it, with Linux's errno;
+   a user that holds it alone is let do it. */
+static void test_capability_checks(void) {
+    struct { const char *name; int cap; int (*op)(void); int refused; } rows[] = {
+        {"CAP_SYS_TIME: clock_settime", CAP_SYS_TIME_R, cap_settime, EPERM},
+        {"CAP_MKNOD: mknod of a device", CAP_MKNOD_R, cap_mknod, EPERM},
+        {"CAP_NET_RAW: a raw socket", CAP_NET_RAW_R, cap_raw, EPERM},
+        {"CAP_SYS_NICE: a lower nice", CAP_SYS_NICE_R, cap_nice, EACCES},
+        {"CAP_IPC_LOCK: mlock with no limit", CAP_IPC_LOCK_R, cap_mlock, EPERM},
+        {"CAP_SYS_RESOURCE: a raised hard limit", CAP_SYS_RESOURCE_R, cap_rlimit, EPERM},
+    };
+    for (unsigned i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        int without = without_cap(rows[i].cap, rows[i].op);
+        int with = with_cap_only(rows[i].cap, 1, rows[i].op);
+        check(rows[i].name, without == rows[i].refused && with == 0, without * 1000 + with);
+    }
+    i64 fd = sys3(SYS_open, cap_file, O_RDWR_CREAT_TRUNC, 0644);
+    sys1(SYS_close, fd);
+    sys3(SYS_chown, cap_file, 0, CAP_USER + 1);
+    int stripped = without_cap(CAP_FSETID_R, cap_fsetid);
+    sys3(SYS_chown, cap_file, CAP_USER, CAP_USER + 1);
+    int kept = with_cap_only(CAP_FSETID_R, 1, cap_fsetid);
+    check("CAP_FSETID: chmod g+s outside the group", stripped == EPERM && kept == 0,
+          stripped * 1000 + kept);
+    sys1(SYS_unlink, cap_file);
+}
+
 static int root_checks(void) {
     root_only_rows();
     test_long_paths();
@@ -5676,6 +5815,7 @@ static int root_checks(void) {
     test_wipe_on_fork();
     test_mremap();
     test_mremap_of_a_shared_file();
+    test_capability_checks();
     return tally("root ");
 }
 

@@ -99,7 +99,7 @@ import lib.fdobj {
     signal_to_take, write_siginfo,
     OBJ_CAP,
 }
-import lib.caps { CapError, CapSets, CAP_SYS_ADMIN }
+import lib.caps { Cap, CapError, CapSets }
 import lib.creds {
     host_open_of, open_wants, CredError, Creds, HostOpen, Ids, NameRefusal, Target, F_OK, ID_KEEP,
     NGROUPS_CAP, O_ACCMODE,
@@ -2333,7 +2333,7 @@ fn record_created(n: i64, dir: DirInfo)
 
 # The bits a file the task creates at g_path[0..n] with `mode` gets: the
 # umask's cut, less set-group-ID when the directory hands the file its
-# group and the task is neither in that group nor root. As in Linux's
+# group and the task is neither in that group nor holds CAP_FSETID. As in Linux's
 # vfs_prepare_mode, that is judged on the mode asked for, before the umask
 # (mode_strip_sgid, then mode_strip_umask). Where the directory can't be
 # read the bit goes too; the open fails there.
@@ -2346,7 +2346,7 @@ fn created_mode(n: i64, mode: u64) -> u64
         Ok(d) => d
         Err(_) => return without
     let creds: Creds = g_tasks[g_cur].creds
-    if (dir.perm & S_ISGID) == 0 or creds.privileged() or creds.in_group(dir.owner.gid)
+    if (dir.perm & S_ISGID) == 0 or creds.capable(Cap.Fsetid) or creds.in_group(dir.owner.gid)
         return bits
     without
 
@@ -2910,7 +2910,7 @@ fn plain_flags(flags: u64) -> u64
 # ELOOP, unless O_PATH asks for the link itself. O_CREAT with O_EXCL is
 # left to the host's open, which answers EEXIST for any name that is
 # taken, a symlink included. O_NOATIME on a file that is there is EPERM
-# after the permission check, unless the task owns it or is root.
+# after the permission check, unless the task owns it or holds CAP_FOWNER.
 fn adjusted_flags(n: i64, host: @PathBuf, flags: u64) -> Result<u64, i64>
     if (flags & O_CREAT) != 0 and (flags & O_EXCL) != 0
         return Ok(plain_flags(flags))
@@ -4328,7 +4328,8 @@ fn linux_mmap(addr: u64, len: u64, prot: u64, flags: u64, fd: u64, off: u64) -> 
     let asked: bool = (flags & MAP_LOCKED) != 0
     let locks: bool = asked or locks_of_vm().future
     if locks
-        match locks_of_vm().may_add(bytes, memlock_limit(), g_tasks[g_cur].creds.privileged())
+        let ipc_lock: bool = g_tasks[g_cur].creds.capable(Cap.IpcLock)
+        match locks_of_vm().may_add(bytes, memlock_limit(), ipc_lock)
             Ok(_) => pass
             Err(why) =>
                 match why
@@ -4906,7 +4907,7 @@ fn linux_clock_settime(clock: u64, va: u64) -> i64
     let target: u64 = match timespec_ns(@raw, 0)
         Some(ns) => ns
         None => return EINVAL
-    if not creds_now().privileged()
+    if not creds_now().capable(Cap.SysTime)
         return EPERM
     let host: u64 = host_now_ns(CLOCK_REALTIME)
     let before: u64 = g_wall.read(host)
@@ -5612,7 +5613,7 @@ fn may_chmod(n: i64, follow: bool) -> i64
 fn mode_kept(n: i64, mode: u64) -> u64
     let creds: Creds = g_tasks[g_cur].creds
     let group: u32 = owner_of(owner_key_at(n, true)).gid
-    if creds.privileged() or creds.in_group(group)
+    if creds.capable(Cap.Fsetid) or creds.in_group(group)
         return mode
     mode & ((S_ISGID as u64) ^ U64_MAX)
 
@@ -9336,9 +9337,9 @@ fn linux_setpriority(kind: u64, who: i64, asked: i64) -> i64
         if not has_priority(i, kind, who)
             continue
         let theirs: Creds = g_tasks[i].creds
-        if not mine.privileged() and mine.euid != theirs.ruid and mine.euid != theirs.euid
+        if not mine.capable(Cap.SysNice) and mine.euid != theirs.ruid and mine.euid != theirs.euid
             result = EPERM
-        else if nice < g_tasks[i].nice and not mine.privileged()
+        else if nice < g_tasks[i].nice and not mine.capable(Cap.SysNice)
             result = EACCES
         else
             g_tasks[i].nice = nice
@@ -12555,12 +12556,12 @@ fn sched_target(pid_arg: u64) -> Result<i64, i64>
         RunKind.Zombie | RunKind.Free => Err(ESRCH)
         RunKind.Ready | RunKind.Running | RunKind.Waiting => Ok(slot)
 
-# Whether the caller may give `target` the parameters `want`. Root may do
-# anything. Others may change only their own user's tasks, and may not ask
-# for a realtime policy: RLIMIT_RTPRIO is 0.
+# Whether the caller may give `target` the parameters `want`. CAP_SYS_NICE
+# may do anything. Others may change only their own user's tasks, and may
+# not ask for a realtime policy: RLIMIT_RTPRIO is 0.
 fn sched_permitted(target: i64, want: @SchedParam) -> bool
     let mine: Creds = g_tasks[g_cur].creds
-    if mine.privileged()
+    if mine.capable(Cap.SysNice)
         return true
     let theirs: Creds = g_tasks[target].creds
     if mine.euid != theirs.ruid and mine.euid != theirs.euid
@@ -14824,7 +14825,7 @@ fn linux_socket(domain: u64, kind: u64, protocol: u64) -> i64
             if not g_tasks[g_cur].creds.may_ping()
                 return EACCES
         SockKind.Raw =>
-            if not g_tasks[g_cur].creds.privileged()
+            if not g_tasks[g_cur].creds.capable(Cap.NetRaw)
                 return EPERM
         SockKind.Stream | SockKind.Dgram => pass
     let id: i64 = match open_sock(sk, (kind & SOCK_NONBLOCK) != 0)
@@ -15760,7 +15761,7 @@ fn linux_mknodat(dirfd: u64, path_va: u64, mode: u64, device: u64) -> i64
     let host: PathBuf = match host_of(n)
         Ok(hp) => hp
         Err(e) => return e
-    if special.is_device() and not host_has(@host) and not g_tasks[g_cur].creds.privileged()
+    if special.is_device() and not host_has(@host) and not g_tasks[g_cur].creds.capable(Cap.Mknod)
         return EPERM
     let text: [NODE_FILE_BYTES]u8 = special.file_bytes()
     make_marked(n, @text, mode)
@@ -18479,7 +18480,7 @@ fn take_pts(number: i64)
 # TIOCSCTTY's right to a terminal that session `held` has: root's, with 1
 # for its argument.
 fn may_steal(held: i64, arg: u64) -> bool
-    held == 0 or (arg == 1 and g_tasks[g_cur].creds.privileged())
+    held == 0 or (arg == 1 and g_tasks[g_cur].creds.capable(Cap.SysAdmin))
 
 fn take_terminal(number: i64, arg: u64) -> i64
     let held: i64 = g_ptys[number].session
@@ -18826,9 +18827,7 @@ fn set_creds(creds: Creds)
 fn change_creds(result: Result<(), CredError>, creds: Creds) -> i64
     match result
         Ok(_) =>
-            var changed: Creds = creds
-            changed.settle_caps(creds_now().uids())
-            set_creds(changed)
+            set_creds(creds)
             0
         Err(e) => cred_errno(e)
 
@@ -18978,7 +18977,7 @@ const NGROUPS_MAX: u64 = 65536
 # EFAULT for a list it cannot read. A list longer than lx keeps
 # (NGROUPS_CAP) is ENOMEM, as Linux answers a group_info it cannot get.
 fn set_groups(creds: Creds, size: u64, va: u64) -> i64
-    if not creds.privileged()
+    if not creds.capable(Cap.Setgid)
         return EPERM
     if size > NGROUPS_MAX
         return EINVAL
@@ -19102,7 +19101,7 @@ fn seccomp_filter(prog: u64) -> i64
     let len: i64 = (raw[0] as i64) | ((raw[1] as i64) << 8)
     if len == 0 or len > BPF_MAXINSNS
         return EINVAL
-    if not g_tasks[g_cur].persona.no_new_privs and not creds_now().caps.has(CAP_SYS_ADMIN)
+    if not g_tasks[g_cur].persona.no_new_privs and not creds_now().capable(Cap.SysAdmin)
         return EACCES
     EINVAL
 
@@ -19130,8 +19129,8 @@ fn linux_prlimit(pid: u64, resource: u64, new_va: u64, old_va: u64) -> i64
         let want: Limit = Limit { soft: u64_at(@raw, 0), hard: u64_at(@raw, U64_BYTES) }
         if resource == RLIMIT_NOFILE and want.hard > FD_SLOTS
             return EPERM
-        let privileged: bool = g_tasks[g_cur].creds.privileged()
-        let taken: Result<(), LimitError> = g_tasks[g_cur].limits.set(resource, want, privileged)
+        let raises: bool = g_tasks[g_cur].creds.capable(Cap.SysResource)
+        let taken: Result<(), LimitError> = g_tasks[g_cur].limits.set(resource, want, raises)
         match taken
             Ok(_) =>
                 share_limits()
@@ -19214,13 +19213,13 @@ fn linux_mlock(addr: u64, len: u64, on_fault: bool) -> i64
     let span: (u64, u64) = match lock_span(addr, len)
         Some(s) => s
         None => return EINVAL
-    let privileged: bool = g_tasks[g_cur].creds.privileged()
+    let ipc_lock: bool = g_tasks[g_cur].creds.capable(Cap.IpcLock)
     let limit: u64 = memlock_limit()
-    if limit == 0 and not privileged
+    if limit == 0 and not ipc_lock
         return EPERM
     if not all_resident(span.0, span.1)
         return ENOMEM
-    match vm_locks().lock(span.0, span.1, limit, privileged)
+    match vm_locks().lock(span.0, span.1, limit, ipc_lock)
         Ok(_) => if on_fault or bring_in(span.0, span.1) then 0 else ENOMEM
         Err(e) => lock_errno(e)
 
@@ -19272,9 +19271,9 @@ fn linux_mlockall(flags: u64) -> i64
     let ask: LockAll = match lock_all_from(flags)
         Some(a) => a
         None => return EINVAL
-    let privileged: bool = g_tasks[g_cur].creds.privileged()
+    let ipc_lock: bool = g_tasks[g_cur].creds.capable(Cap.IpcLock)
     let limit: u64 = memlock_limit()
-    if limit == 0 and not privileged
+    if limit == 0 and not ipc_lock
         return EPERM
     if ask.current
         var whole: LockSet = *locks_of_vm()
@@ -19282,7 +19281,7 @@ fn linux_mlockall(flags: u64) -> i64
         match held
             Ok(_) => pass
             Err(e) => return lock_errno(e)
-        match locks_of_vm().may_add(whole.bytes() - locks_of_vm().bytes(), limit, privileged)
+        match locks_of_vm().may_add(whole.bytes() - locks_of_vm().bytes(), limit, ipc_lock)
             Ok(_) => pass
             Err(e) => return lock_errno(e)
         *vm_locks() = whole
@@ -19614,7 +19613,8 @@ fn growth_refused(addr: u64, old: u64, new: u64) -> i64
     if not space_allows(more)
         return ENOMEM
     if locks_of_vm().holds_locked(addr, addr + old)
-        match locks_of_vm().may_add(more, memlock_limit(), g_tasks[g_cur].creds.privileged())
+        let ipc_lock: bool = g_tasks[g_cur].creds.capable(Cap.IpcLock)
+        match locks_of_vm().may_add(more, memlock_limit(), ipc_lock)
             Ok(_) => pass
             Err(_) => return EAGAIN
     match growth_of(addr + old - PAGE)

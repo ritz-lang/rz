@@ -9,7 +9,7 @@ import lib.creds {
     R_OK, W_OK,
     X_OK,
 }
-import lib.caps { Uids, CAP_SYS_ADMIN }
+import lib.caps { Cap, Uids }
 import lib.owners { Owner }
 import lib.prctl { Persona, TASK_NAME_BYTES }
 
@@ -54,8 +54,8 @@ fn test_may_access_lets_root_run_only_what_has_an_execute_bit() -> i32
 
 [[test]]
 fn test_searches_every_dir_only_as_root_in_the_ids_asked() -> i32
-    var setuid_root: Creds = Creds.of(FILE_UID, FILE_GID)
-    setuid_root.euid = 0
+    var setuid_root: Creds = Creds.of(0, FILE_GID)
+    assert setuid_root.set_resuid(FILE_UID, 0, 0).is_ok(), "a set-user-ID root program's ids"
     assert setuid_root.searches_every_dir(Ids.Effective), "the effective root"
     assert not setuid_root.searches_every_dir(Ids.Real), "the real user is not root"
     assert not Creds.of(FILE_UID, 0).searches_every_dir(Ids.Effective), "group 0 is not root"
@@ -425,7 +425,7 @@ fn test_host_open_of_leaves_other_opens_alone() -> i32
 [[test]]
 fn test_only_the_effective_uid_may_change_scheduling() -> i32
     var dropped: Creds = Creds.of(0, 0)
-    dropped.euid = 65534
+    assert dropped.set_resuid(ID_KEEP, 65534, ID_KEEP).is_ok(), "seteuid(nobody)"
     let root: Creds = Creds.of(0, 0)
     assert not dropped.may_schedule(@root), "seteuid(nobody) may not touch root's"
     assert dropped.may_signal(@root), "though it may still signal it"
@@ -436,11 +436,9 @@ fn test_only_the_effective_uid_may_change_scheduling() -> i32
 [[test]]
 fn test_setuid_away_from_root_drops_the_capabilities() -> i32
     var c: Creds = Creds.of(0, 0)
-    let before: Uids = c.uids()
     assert c.set_uid(1000).is_ok(), "setuid(1000)"
-    c.settle_caps(before)
-    assert not c.caps.has(CAP_SYS_ADMIN), "no CAP_SYS_ADMIN left"
-    assert Creds.of(0, 0).caps.has(CAP_SYS_ADMIN), "root's to begin with"
+    assert not c.capable(Cap.SysAdmin), "no CAP_SYS_ADMIN left"
+    assert Creds.of(0, 0).capable(Cap.SysAdmin), "root's to begin with"
     0
 
 [[test]]
@@ -449,5 +447,95 @@ fn test_exec_gives_root_its_capabilities_back() -> i32
     let none: u64 = 0
     assert c.caps.set(none, c.caps.permitted, 0).is_ok(), "nothing effective"
     c.exec_caps()
-    assert c.caps.has(CAP_SYS_ADMIN), "root's exec makes them effective again"
+    assert c.capable(Cap.SysAdmin), "root's exec makes them effective again"
+    0
+
+# Root, with `cap` dropped from its effective set, as capset leaves it.
+fn root_without(cap: Cap) -> Creds
+    var c: Creds = Creds.of(0, 0)
+    c.caps.effective = c.caps.effective & ~cap.mask()
+    c
+
+# A user that holds `cap` and nothing else, as PR_SET_KEEPCAPS and capset
+# leave a root task that became one.
+fn user_with(cap: Cap) -> Creds
+    var c: Creds = Creds.of(STRANGER, STRANGER)
+    c.caps.permitted = cap.mask()
+    c.caps.effective = cap.mask()
+    c
+
+[[test]]
+fn test_cap_kill_decides_who_may_signal_anyone() -> i32
+    let target: Creds = Creds.of(FILE_UID, FILE_GID)
+    assert not root_without(Cap.Kill).may_signal(@target), "root without CAP_KILL"
+    assert user_with(Cap.Kill).may_signal(@target), "a user with it"
+    0
+
+[[test]]
+fn test_cap_sys_nice_and_sys_ptrace_reach_another_users_task() -> i32
+    let target: Creds = Creds.of(FILE_UID, FILE_GID)
+    assert not root_without(Cap.SysNice).may_schedule(@target), "root without CAP_SYS_NICE"
+    assert user_with(Cap.SysNice).may_schedule(@target), "a user with it"
+    assert not root_without(Cap.SysPtrace).may_trace(@target), "root without CAP_SYS_PTRACE"
+    assert user_with(Cap.SysPtrace).may_trace(@target), "a user with it"
+    0
+
+[[test]]
+fn test_cap_fowner_and_cap_chown_stand_for_the_owner() -> i32
+    assert not root_without(Cap.Fowner).may_chmod(owned()), "root without CAP_FOWNER"
+    assert user_with(Cap.Fowner).may_chmod(owned()), "a user with it"
+    let dir: Owner = Owner { uid: FILE_UID, gid: FILE_GID }
+    let sticky: u32 = 0x3FF
+    let mover: Creds = root_without(Cap.Fowner)
+    assert mover.may_unname(dir, sticky, owned()).is_err(), "root without CAP_FOWNER in /tmp"
+    assert user_with(Cap.Fowner).may_unname(dir, sticky, owned()).is_ok(), "a user with it"
+    let no_chown: Creds = root_without(Cap.Chown)
+    assert not no_chown.may_chown(owned(), STRANGER, ID_KEEP), "root without CAP_CHOWN"
+    assert user_with(Cap.Chown).may_chown(owned(), STRANGER, ID_KEEP), "a user with it"
+    0
+
+[[test]]
+fn test_cap_setuid_and_setgid_change_ids() -> i32
+    var no_setuid: Creds = root_without(Cap.Setuid)
+    assert refused(no_setuid.set_uid(FILE_UID)), "root without CAP_SETUID"
+    var with_setuid: Creds = user_with(Cap.Setuid)
+    assert with_setuid.set_uid(FILE_UID).is_ok(), "a user with it"
+    var no_setgid: Creds = root_without(Cap.Setgid)
+    assert refused(no_setgid.set_gid(FILE_GID)), "root without CAP_SETGID"
+    let groups: [1]u32 = [FILE_GID]
+    assert refused(no_setgid.set_groups(@groups)), "nor setgroups"
+    var with_setgid: Creds = user_with(Cap.Setgid)
+    assert with_setgid.set_groups(@groups).is_ok(), "a user with it"
+    0
+
+[[test]]
+fn test_dac_capabilities_override_the_mode() -> i32
+    let file: Target = Target.File
+    let dir: Target = Target.Directory
+    let eff: Ids = Ids.Effective
+    let none: u32 = 0
+    var no_dac: Creds = root_without(Cap.DacOverride)
+    no_dac.caps.effective = no_dac.caps.effective & ~Cap.DacReadSearch.mask()
+    assert not no_dac.may_access(owned(), none, file, R_OK, eff), "root without either"
+    assert not no_dac.searches_every_dir(eff), "nor searches"
+    let override: Creds = user_with(Cap.DacOverride)
+    let both: u64 = R_OK | W_OK
+    assert override.may_access(owned(), none, file, both, eff), "CAP_DAC_OVERRIDE reads, writes"
+    let search: Creds = user_with(Cap.DacReadSearch)
+    assert search.may_access(owned(), none, file, R_OK, eff), "CAP_DAC_READ_SEARCH reads"
+    assert not search.may_access(owned(), none, file, W_OK, eff), "but does not write"
+    assert search.may_access(owned(), none, dir, R_OK | X_OK, eff), "reads and searches a directory"
+    assert search.searches_every_dir(eff), "searches every directory"
+    0
+
+[[test]]
+fn test_access_asks_with_a_real_roots_permitted_set() -> i32
+    let file: Target = Target.File
+    var c: Creds = Creds.of(0, 0)
+    assert c.set_resuid(ID_KEEP, STRANGER, ID_KEEP).is_ok(), "seteuid(stranger)"
+    let none: u32 = 0
+    assert c.may_access(owned(), none, file, R_OK, Ids.Real), "access(2): a real root may"
+    assert not c.may_access(owned(), none, file, R_OK, Ids.Effective), "AT_EACCESS: no"
+    let user: Creds = user_with(Cap.DacOverride)
+    assert not user.may_access(owned(), none, file, R_OK, Ids.Real), "not a user's caps"
     0
