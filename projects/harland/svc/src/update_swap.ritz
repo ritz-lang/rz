@@ -1,0 +1,232 @@
+# update_swap: the running services an install changes (docs/SUPERVISOR.md
+# section 9.3), swapped to their new builds from the unpacked packages, and
+# put back when any of it fails.
+#
+# svcd gives each build a path of its own, so what a service `runs` says
+# which build it is on. The builds from before are noted on the machine
+# before each swap: an `updated` that ends in the middle is started again, and
+# puts them back.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_from_i64, string_new }
+import ritzlib.strview { SplitIter, StrView }
+import pkg_install { InstallReport, PackageOutcome }
+import svc_admin { manifest_path }
+import svc_manifest { Manifest }
+import svc_order { Graph, graph_new }
+import svc_rehearse { Action, PackageRef, Request, package_swap, plain_request }
+import svc_status { status_value }
+import update_ask { UPDATER_SERVICE }
+
+# How many times a swapped service is looked at before its watch window
+# counts as stuck: past the 30 s window at one look a second.
+const LOOKS_MAX: i64 = 90
+# How often svcd is asked to put a service back before it is left as it is.
+const PUT_BACK_TRIES: i64 = 10
+
+const BUILD_FAILED: StrView = "its new build failed, and svcd put the old one back"
+
+# What an update needs of the machine beside its system's files.
+pub trait Machine
+    # The manifests of the services svcd supervises, as it reads them.
+    fn manifests(self: @&Self) -> Result<Vec<Manifest>, Errno>
+    # Whether this machine's own configuration replaces the manifest the
+    # image has for `service`.
+    fn is_overridden(self: @&Self, service: StrView) -> bool
+    # svcd's answer to `request`: what it did, or why not.
+    fn ask(self: @&Self, request: Request) -> Result<String, String>
+    # Wait before looking at a service again.
+    fn pause(self: @&Self)
+    # Keep `notes` until the next boot, in place of the ones before.
+    fn note(self: @&Self, notes: StrView) -> Result<(), Errno>
+    fn noted(self: @&Self) -> String
+    # Whether an update or a rollback was confirmed since the machine booted.
+    fn is_settled(self: @&Self) -> bool
+    # Have the next boot run from the staged clone, and be settled.
+    fn confirm(self: @&Self) -> Result<(), Errno>
+    # Have the next boot run from the system before the last update, and be
+    # settled.
+    fn roll_back(self: @&Self) -> Result<(), Errno>
+
+# A package the user is asked about.
+pub struct Pinned
+    name: String
+    path: String                # its archive
+    digest: [32]u8              # of the signed index read from it
+    grown: Vec<String>          # the services its manifests grant more than they hold
+
+# A running service an install changes.
+pub struct ServiceSwap
+    service: String
+    package: PackageRef         # the unpacked package with its new build
+    before: Option<String>      # what it ran, once svcd is asked to swap it
+    program: Option<String>     # what it runs, once it is swapped
+
+pub fn about(what: StrView, detail: StrView) -> String
+    var why: String = string_new()
+    format_into(@&why, "{what}: {detail}")
+    why
+
+# The running services the packages of `report`, unpacked under `staging`,
+# change, dependencies first. Some wait for the next boot instead: one whose
+# new manifest grants it more, as svcd swaps no service to that; one whose
+# files are in two packages, as a swap takes one; one whose manifest this
+# machine replaces, as it would run under the package's; and `updated`, which
+# can't answer for its own swap.
+pub fn swaps_of<M: Machine>(
+    machine: @&M, running: @Vec<Manifest>, report: @InstallReport, pins: @Vec<Pinned>,
+    staging: StrView,
+) -> Vec<ServiceSwap>
+    let none: Vec<Manifest> = vec_new<Manifest>()
+    let graph: Graph = graph_new(span_from_vec<Manifest>(running), span_from_vec<Manifest>(@none))
+    var swaps: Vec<ServiceSwap> = vec_new<ServiceSwap>()
+    for k in 0..graph.order.len()
+        let manifest: @Manifest = @running[graph.order[k]]
+        let name: StrView = manifest.name.as_view()
+        let from: i64 = match only_package(manifest, report)
+            Some(i) => i
+            None => continue
+        if is_grown(pins, name) or name.eq(UPDATER_SERVICE) or machine.is_overridden(name)
+            continue
+        let place: String = string_from_i64(from)
+        swaps.push(ServiceSwap {
+            service: string_from(name),
+            package: PackageRef {
+                dir: path_join(staging, place.as_view()), index: pins[from].digest,
+            },
+            before: None, program: None,
+        })
+    swaps
+
+# Which package of `report` changes the service that runs under `manifest`;
+# None when none does, or more than one.
+fn only_package(manifest: @Manifest, report: @InstallReport) -> Option<i64>
+    var found: Option<i64> = None
+    for i in 0..report.packages.len()
+        if is_changed(manifest, @report.packages[i])
+            if found.is_some()
+                return None
+            found = Some(i)
+    found
+
+# Whether `package` installs another program or manifest for the service
+# that runs under `manifest`.
+fn is_changed(manifest: @Manifest, package: @PackageOutcome) -> bool
+    match package.change
+        Installed => pass
+        Unchanged => return false
+    let own: String = manifest_path(manifest.name.as_view())
+    package.index.file_at(manifest.exec.as_view()).is_some() or
+        package.index.file_at(own.as_view()).is_some()
+
+fn is_grown(pins: @Vec<Pinned>, name: StrView) -> bool
+    for i in 0..pins.len()
+        for k in 0..pins[i].grown.len()
+            if pins[i].grown[k].eq(name)
+                return true
+    false
+
+# Swap each of `swaps` in turn, then see each through its watch window. An
+# Err leaves the ones that were made in place.
+pub fn swap_all<M: Machine>(machine: @&M, swaps: @&Vec<ServiceSwap>) -> Result<(), String>
+    var notes: String = string_new()
+    for i in 0..swaps.len()
+        swap_one<M>(machine, @&swaps[i], @&notes)?
+    for i in 0..swaps.len()
+        watch_out<M>(machine, @swaps[i])?
+    Ok(())
+
+# Swap one service, adding it to `notes` first. One that is not up is left to
+# start from its new build with the next boot.
+fn swap_one<M: Machine>(
+    machine: @&M, swap: @&ServiceSwap, notes: @&String,
+) -> Result<(), String>
+    let service: StrView = swap.service.as_view()
+    let line: String = machine.ask(plain_request(Action.Status, service))?
+    match status_value(line.as_view(), service)
+        "ready" | "starting" => pass
+        _ => return Ok(())
+    let before: StrView = status_value(line.as_view(), "runs")
+    format_into(notes, "{service} {before}\n")
+    match machine.note(notes.as_view())
+        Ok(_) => pass
+        Err(e) => return Err(about(service, e.name()))
+    swap.before = Some(string_from(before))
+    let package = PackageRef { dir: swap.package.dir.clone(), index: swap.package.index }
+    machine.ask(package_swap(service, package))?
+    let after: String = machine.ask(plain_request(Action.Status, service))?
+    let program: StrView = status_value(after.as_view(), "runs")
+    if program.eq(before)
+        return Err(about(service, BUILD_FAILED))
+    swap.program = Some(string_from(program))
+    Ok(())
+
+# Wait for the end of a swapped service's watch window: Err when svcd put
+# the build before the swap back in it.
+fn watch_out<M: Machine>(machine: @&M, swap: @ServiceSwap) -> Result<(), String>
+    let service: StrView = swap.service.as_view()
+    let program: StrView = match @swap.program
+        Some(path) => path.as_view()
+        None => return Ok(())
+    for _ in 0..LOOKS_MAX
+        let line: String = machine.ask(plain_request(Action.Status, service))?
+        if not status_value(line.as_view(), "runs").eq(program)
+            return Err(about(service, BUILD_FAILED))
+        if status_value(line.as_view(), "watch").eq("no")
+            return Ok(())
+        machine.pause()
+    Err(about(service, "its watch window did not end"))
+
+# Put the build from before each swap that was asked for back, the last
+# first.
+pub fn unswap<M: Machine>(machine: @&M, swaps: @Vec<ServiceSwap>)
+    var i: i64 = swaps.len()
+    while i > 0
+        i -= 1
+        match @swaps[i].before
+            Some(program) => put_back<M>(machine, swaps[i].service.as_view(), program.as_view())
+            None => pass
+
+# `unswap` for the swaps an earlier `updated` noted.
+pub fn unswap_noted<M: Machine>(machine: @&M)
+    let notes: String = machine.noted()
+    var lines: Vec<StrView> = vec_new<StrView>()
+    var each: SplitIter = notes.as_view().split('\n')
+    loop
+        match each.next()
+            Some(line) => lines.push(line)
+            None => break
+    var i: i64 = lines.len()
+    while i > 0
+        i -= 1
+        match lines.get(i).split_once(' ')
+            Some(swap) => put_back<M>(machine, swap.before, swap.after)
+            None => pass
+
+pub fn forget_swaps<M: Machine>(machine: @&M)
+    match machine.note("")
+        Ok(_) => pass
+        Err(e) => print("[updated] the notes of the swaps were not removed ({e.name()})\n")
+
+# Have `service` run `program`, its build from before a swap, unless svcd has
+# put it back already. A swap whose answer was lost may have been made.
+fn put_back<M: Machine>(machine: @&M, service: StrView, program: StrView)
+    var why: String = string_new()
+    for _ in 0..PUT_BACK_TRIES
+        match machine.ask(plain_request(Action.Status, service))
+            Ok(line) =>
+                if status_value(line.as_view(), "runs").eq(program)
+                    return
+                match machine.ask(plain_request(Action.Rollback, service))
+                    Ok(_) => return
+                    Err(refused) =>
+                        why = refused
+            Err(unanswered) =>
+                why = unanswered
+        machine.pause()
+    print("[updated] {service} was not rolled back: {why.as_view()}\n")

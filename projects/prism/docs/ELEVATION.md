@@ -157,9 +157,11 @@ ElevateRequest
     rights: u32            # the rights asked for: a subset of the policy row's
     lifetime: Lifetime     # Once (until the holder exits) or For(seconds), capped by policy
     reason: String         # shown in the prompt, marked as the requester's own words
+    task: String           # for a Service, the line it will be asked (§3.4); empty otherwise
 ```
 
-The answer is `Granted { handle, expires }` or `Refused(ElevateRefusal)`.
+The answer is `Granted { handle, expires }`, `Refused(ElevateRefusal)`, or
+`Declined(text)` when the service says it can't do the task.
 `ElevateRefusal` is a named enum: `NotAllowed`, `Cancelled`,
 `WrongPassword`, `Busy`, `TooSoon`, `ScopeUnsupported` or `Unavailable`
 (the prompt could not start, the password could not be checked, or the
@@ -204,6 +206,39 @@ facility. The channel names its holder's app by construction, so ancestry
 (P4) is needed only to tell processes within one app apart. An app whose
 registry entry says it may not elevate simply has no endpoint. Switch to a
 named service when one exists for other reasons.
+
+### 3.4 A service's task
+
+A `Service` is granted for one task, never as a whole. The one service that
+takes tasks is `updated` (SUPERVISOR.md §11); any other, or no task, is
+`ScopeUnsupported`. `sudo` fills the task from `update`'s arguments, spelled
+as `update` will ask it (`svc.update_ask`), so what is approved and what is
+asked are the same line.
+
+1. Before the prompt goes up, prism-session sends the task to
+   `updated.approve`, a name only it may connect to. `updated` answers with
+   the facts, up to 12 lines of 60 bytes, or a verdict saying why it can't be
+   done. prism-session waits without blocking the seat, for 10 s at most
+   (`Unavailable`).
+2. The prompt states the facts as fact: they are `updated`'s own reading of
+   the packages, not the requester's. Facts the prompt could not show whole
+   refuse the request; none is ever cut.
+3. Once the password is right, prism-session tells `updated` on the same
+   channel that the task is approved, and only then grants the command CONNECT
+   on `updated`, with the grant word that lets it ask.
+4. `updated` keeps the approval while that channel is open. prism-session
+   closes it when the lease ends, however it ends, and at once when the
+   request is refused.
+
+A task that never gets a prompt is charged to its app like a refused prompt:
+one that is declined, not described in time, described in facts that can't be
+shown, or whose prompt can't start. The app's other waiting requests are
+refused `TooSoon`, and so is any it makes in the next 5 s. So an app can keep
+the head of the queue for one description at a time, and the requests of
+others go before its next.
+
+init hands prism-session both capabilities. The command gets its copy by
+seed, without INHERIT, so nothing it starts can reach `updated`.
 
 ## 4. The trusted prompt
 
@@ -297,7 +332,8 @@ waiting for approval on the secure prompt…
    inherited: the scope and rights from its flags, `Once` by default, and
    the command line as the reason. One flag names the kind and its scope:
    `--ns PATH` (read and list; `--rw` adds write, create and delete),
-   `--power`, `--clock`, `--resolver`, `--service NAME` or `--kill PID`;
+   `--power`, `--clock`, `--resolver`, `--service NAME` or `--kill PID`
+   (`sudo --service updated -- update install netd.rzpkg`);
    `--for SECONDS` asks for a lease. It looks the command up first, so a
    typo prompts nobody.
 2. The terminal's pty sees only that status line. The keyboard is prismd's
@@ -306,7 +342,7 @@ waiting for approval on the secure prompt…
 3. On `Granted`, `sudo` spawns the command and seeds the new capability
    into it (`cap_seed`), then waits for it. When the command exits, `sudo`
    drops its own copy and exits; the authority revokes the grant (§7.2).
-4. On `Refused`, `sudo` prints the refusal and exits non-zero (1). A
+4. On `Refused` or `Declined`, `sudo` prints why and exits non-zero (1). A
    command that is not found exits 127, one that will not start 126, as a
    shell numbers them.
 
@@ -331,7 +367,7 @@ elevated, not the process. This is the cap-scoped equivalent of
 | Power | — | EXECUTE | power off or reboot |
 | Clock | — | WRITE | set the wall clock |
 | ResolverWrite | — | WRITE | change resolvd's configuration |
-| Service | a service name | EXECUTE | start, stop, restart (once services exist) |
+| Service | a service name, and the task it is asked | EXECUTE | `updated` only (§3.4); granted as CONNECT on its name |
 | Process | a pid outside the asker's app | KILL (`JOB_RIGHT_KILL`) | end another app's process |
 
 Never grantable, whatever the policy says: DISPLAY, INPUT, BLOCK, IRQ,
@@ -363,14 +399,14 @@ authority's own. A policy row naming one is a parse error, not a refusal.
   app's next request waits 5 s (`TooSoon`), and what it has queued is
   refused `TooSoon` too. Three wrong passwords in a row lock elevation for
   60 s, and every queued request is refused `TooSoon`. A request refused
-  before it prompts (by policy) starts no backoff: it never reached the
-  user.
+  by policy starts no backoff: it never reached the user. A service's task
+  that never gets a prompt does (§3.4), since it held the queue.
 
 ### 7.3 Audit log
 
 prism-session appends one line per event: request, grant, refusal, cancel,
 expiry and revocation. A line records the time, the requester's app and
-pid, the kind, scope, rights and lifetime, and the outcome. It never
+pid, the kind, scope, rights, lifetime and task, and the outcome. It never
 records the password, the reason text verbatim (truncated, and marked as
 the requester's), or anything typed. Each line carries the requester's
 uid and session from U1, the attribution a uid exists for. The log is

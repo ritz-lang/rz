@@ -143,10 +143,10 @@ has "[limits_probe] hog spawned 3 then EAGAIN" || fail "the hog's spawns did not
 has "[limits_probe] check spawned elsewhere, exit 0" || fail "another job could not spawn once the hog was full"
 has "[limits_probe] LEAK" && fail "an eater ran past its job's limit"
 has "[svcd] hog reached its memory limit" || fail "svcd did not count the hog's end as its memory limit"
-grep -aqE "^passed: hog failed last_exit 137 memory last_limit memory$" "$LOG" \
+grep -aqE "^passed: hog failed last_exit 137 memory last_limit memory runs /test/limits_probe watch no$" "$LOG" \
     || fail "svc status hog did not say its last run ended at its memory limit"
 # While it held procs_max: its job's limit, its four processes, the eater's kill.
-grep -aqE "^passed: hog ready pid [0-9]+ job ${hog_job:-x} mem_bytes [0-9]+ mem_max $HOG_MAX_BYTES cpu_ns [0-9]+ procs 4 oom_kills 1 last_exit none last_limit memory$" "$LOG" \
+grep -aqE "^passed: hog ready pid [0-9]+ job ${hog_job:-x} mem_bytes [0-9]+ mem_max $HOG_MAX_BYTES cpu_ns [0-9]+ procs 4 oom_kills 1 last_exit none last_limit memory runs /test/limits_probe watch no$" "$LOG" \
     || fail "svc status hog, while full, did not give its job's mem_max, four processes and one kill"
 has "[svcd] hog exited 137; not restarted" || fail "the hog was restarted or did not end with 137"
 
