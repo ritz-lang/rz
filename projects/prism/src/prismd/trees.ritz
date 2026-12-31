@@ -1,0 +1,114 @@
+# prismd/trees: who may ask what the windows on show say of themselves, and
+# the askers prismd is answering (protocol/tree).
+#
+# The key belongs to a session: made when its window manager connects, gone
+# when that leaves, so an old one is of no use. An asker without it learns
+# nothing but why. An app that is to answer one is lent prismd's end of the
+# asker's channel; prismd takes it back when the asker hangs up or has had
+# ASKER_MS, so an app that never looks at its end keeps nothing.
+import ritzlib.cap { CAP_RIGHT_SEND, CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { close }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+
+import protocol.tree { TreeAsk, TreeKey, TreeRefusal }
+
+# The most askers at once: each takes a place in prismd's wait.
+pub const MAX_ASKERS: i64 = 2
+# How long an asker has, from connecting to reading its answer.
+pub const ASKER_MS: i64 = 10000
+
+# A connected asker.
+struct Asker
+    channel: CapHandle          # prismd's end
+    since: i64                  # ms, when it connected
+    asked: bool                 # its one ask has come
+
+# The askers and what they must know.
+pub struct Trees
+    served: bool                # init gave prismd the name they ask by
+    key: Option<TreeKey>        # the session's on the display; None: no session
+    askers: Vec<Asker>          # the oldest first
+
+impl Trees
+    # No session, and nobody asking.
+    pub fn new() -> Trees
+        Trees { served: false, key: None, askers: vec_new<Asker>() }
+
+    # prismd serves the name: sessions get keys from now on.
+    pub fn open(self: @&Trees)
+        self.served = true
+
+    # Whether anyone can ask.
+    pub fn is_open(self: @Trees) -> bool
+        self.served
+
+    # A session is on the display: its new key, for its user's home.
+    pub fn begin_session(self: @&Trees) -> Result<TreeKey, Errno>
+        self.key = None
+        let key: TreeKey = TreeKey.random()?
+        self.key = Some(key)
+        Ok(key)
+
+    # The session left: its key opens nothing now, and whoever asks about
+    # it is hung up on.
+    pub fn end_session(self: @&Trees)
+        self.key = None
+        while self.askers.len() > 0
+            self.hang_up(0)
+
+    # Whether `ask` (None for a message that is none) is answered with the
+    # windows on show, while the secure layer has the input or not
+    # (`secured`). The key is judged first: without it, nothing is said of
+    # the lock.
+    pub fn judge(self: @Trees, ask: Option<TreeAsk>, secured: bool) -> Result<TreeAsk, TreeRefusal>
+        let asked: TreeAsk = match ask
+            Some(a) => a
+            None => return Err(TreeRefusal.Malformed)
+        let key: TreeKey = match self.key
+            Some(k) => k
+            None => return Err(TreeRefusal.NoSession)
+        if not key.matches(@asked.key)
+            return Err(TreeRefusal.WrongKey)
+        if secured
+            return Err(TreeRefusal.Secured)
+        Ok(asked)
+
+    # An asker connected on `channel` at `now`. One too many takes the
+    # oldest's place, so an asker that lingers keeps nobody out.
+    pub fn join(self: @&Trees, channel: CapHandle, now: i64)
+        if self.askers.len() >= MAX_ASKERS
+            self.hang_up(0)
+        self.askers.push(Asker { channel: channel, since: now, asked: false })
+
+    # How many askers are connected.
+    pub fn len(self: @Trees) -> i64
+        self.askers.len()
+
+    # prismd's end of asker `i`'s channel.
+    pub fn channel(self: @Trees, i: i64) -> CapHandle
+        self.askers[i].channel
+
+    # Whether asker `i` has had its time by `now`.
+    pub fn is_late(self: @Trees, i: i64, now: i64) -> bool
+        now - self.askers[i].since >= ASKER_MS
+
+    # Asker `i` is done with: its channel closes, an app's end too.
+    pub fn hang_up(self: @&Trees, i: i64)
+        # One the asker closed already is gone.
+        let _ = close(@self.askers[i].channel)
+        self.askers.remove_at(i)
+
+    # Whether asker `i` has asked already: a connection carries one ask.
+    pub fn has_asked(self: @&Trees, i: i64) -> bool
+        let asked: bool = self.askers[i].asked
+        self.askers[i].asked = true
+        asked
+
+    # Asker `i`'s channel lent to process `app`, to answer on: the handle it
+    # was granted, prismd's to take back.
+    pub fn lend(self: @Trees, i: i64, app: u32) -> Result<u64, Errno>
+        let end: CapHandle = self.askers[i].channel.grant(app, CAP_RIGHT_SEND)?
+        Ok(end.packed())

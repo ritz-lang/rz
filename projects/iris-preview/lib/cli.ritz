@@ -10,6 +10,7 @@ import ritzlib.fs { is_file, path_join }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.shlex { split }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
@@ -30,10 +31,22 @@ pub struct Supervise
     scale: i64
     port: i64                   # 0: one the system picks
 
+# A running Prism `iris-mcp` was asked to drive instead.
+pub struct OnPrism
+    socket: StrView             # the machine's QMP socket
+    vnc: Option<StrView>        # its VNC socket, where the display is GL
+    guest: Vec<String>          # the words that run a command in the guest, or none
+
 # What the command line came to.
 pub enum Asked
     Help
     Run(Supervise)
+
+# What `iris-mcp`'s command line came to.
+pub enum McpAsked
+    Help
+    Preview(Supervise)          # the package to open first
+    Prism(OnPrism)
 
 # Why a command line was refused.
 pub enum CliError
@@ -41,6 +54,9 @@ pub enum CliError
     NoPackage
     BadScale
     BadPort
+    BadGuest                    # --guest has a quote with no end
+    NeedsPrism                  # --guest or --vnc with no --prism
+    PreviewWord                 # a package or a scene with --prism
 
 impl CliError
     # One line saying why, or None for an argument error `ArgSpec` reports.
@@ -50,6 +66,9 @@ impl CliError
             NoPackage => Some("name the package to preview: iris-preview jamz")
             BadScale => Some("--scale is 1 to 4")
             BadPort => Some("--port is 0 to 65535")
+            BadGuest => Some("--guest is a command line, its quotes closed")
+            NeedsPrism => Some("--guest and --vnc go with --prism")
+            PreviewWord => Some("--prism takes no package or scene: `open` starts an app")
 
 # The supervisor's command line.
 pub fn supervise_spec() -> ArgSpec
@@ -72,8 +91,35 @@ pub fn mcp_spec() -> ArgSpec
     let port: StrView = "The page's port on 127.0.0.1; one the system picks when 0"
     spec.option('p', "port", "N", port, Some("0"))
     spec.switch('h', "help", "Show this")
+    spec.option(0, "prism", "SOCKET", "Drive the Prism whose QEMU has this QMP socket", None)
+    let guest: StrView = "With --prism: runs a command in the guest, as \"ssh -p 2222 me@127.0.0.1\""
+    spec.option(0, "guest", "COMMAND", guest, None)
+    spec.option(0, "vnc", "SOCKET", "With --prism: the VNC socket of a GL display", None)
     spec.positionals("PACKAGE", "The project under projects/ to open first", 0, 1)
     spec
+
+# What `args`, without `iris-mcp`'s name, ask: `parse_supervise`'s answer,
+# or a Prism to drive.
+pub fn parse_mcp(spec: @ArgSpec, args: [StrView]) -> Result<McpAsked, CliError>
+    let parsed: ParsedArgs = match spec.parse(args)
+        Ok(p) => p
+        Err(e) => return Err(CliError.Args(e))
+    let socket: StrView = match parsed.value("prism")
+        Some(s) => s
+        None =>
+            if parsed.value("guest").is_some() or parsed.value("vnc").is_some()
+                return Err(CliError.NeedsPrism)
+            return match parse_supervise(spec, args)?
+                Help => Ok(McpAsked.Help)
+                Run(s) => Ok(McpAsked.Preview(s))
+    if parsed.switch("help")
+        return Ok(McpAsked.Help)
+    if parsed.positional(0).is_some() or parsed.value("scene").is_some()
+        return Err(CliError.PreviewWord)
+    let guest: Vec<String> = match split(parsed.value("guest").unwrap_or(""))
+        Ok(words) => words
+        Err(_) => return Err(CliError.BadGuest)
+    Ok(McpAsked.Prism(OnPrism { socket: socket, vnc: parsed.value("vnc"), guest: guest }))
 
 # What `args`, without the program's name, ask. Views in it view `args`.
 pub fn parse_supervise(spec: @ArgSpec, args: [StrView]) -> Result<Asked, CliError>
@@ -104,12 +150,7 @@ impl Supervise
     # The package, when it is a directory name of lower-case letters, digits,
     # `-` and `_`, which can't reach outside projects/. None otherwise.
     pub fn package_in_projects(self: @Supervise) -> Option<StrView>
-        if self.package.is_empty()
-            return None
-        for b in self.package
-            if not is_name_byte(b)
-                return None
-        Some(self.package)
+        if is_package_name(self.package) then Some(self.package) else None
 
     # The package's directory under `root`.
     pub fn package_dir(self: @Supervise, root: StrView) -> String
@@ -140,6 +181,13 @@ impl Supervise
         format_into(@&scale, "{self.scale}")
         serve.push(scale)
         Recipe { rz: rz, package: string_from(self.package), program: program, serve: serve }
+
+# True for a name of lower-case letters, digits, `-` and `_`.
+pub fn is_package_name(name: StrView) -> bool
+    for b in name
+        if not is_name_byte(b)
+            return false
+    not name.is_empty()
 
 fn is_name_byte(b: u8) -> bool
     ('a' as u8 <= b <= 'z' as u8) or ('0' as u8 <= b <= '9' as u8) or b == '-' as u8 or

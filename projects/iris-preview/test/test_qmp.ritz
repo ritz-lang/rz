@@ -1,0 +1,106 @@
+# The QMP client against a scripted socket: what QEMU will say is written
+# first, and what the client sent is read back after.
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.json { Json, json_parse }
+import ritzlib.net { UnixPair, unix_socketpair }
+import ritzlib.process { signal_ignore }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { SIGPIPE }
+
+import iris_preview.qmp { Qmp, QmpError }
+
+const GREETING: StrView = "{\"QMP\": {\"version\": {}, \"capabilities\": []}}\r\n"
+const READY: StrView = "{\"return\": {}, \"id\": 1}\r\n"
+const PATIENCE_MS: i64 = 200
+
+# QEMU's end of a socket on which it has said `script`, and the client's.
+[[test_helper]]
+fn scripted(script: StrView) -> UnixPair
+    match unix_socketpair()
+        Ok(pair) =>
+            assert pair.first.write_str(script).is_ok(), "the script fits the socket"
+            pair
+        Err(_) =>
+            assert false, "a socket pair"
+            UnixPair { first: Fd { fd: -1 }, second: Fd { fd: -1 } }
+
+# Everything the client sent, once it has gone.
+[[test_helper]]
+fn heard(qemu: @Fd) -> String
+    var out: String = string_new()
+    assert qemu.read_to_end(@&out).is_ok(), "what the client sent"
+    out
+
+fn why(result: Result<Qmp, QmpError>) -> String
+    match result
+        Ok(_) => string_new()
+        Err(e) => e.describe()
+
+[[test]]
+fn test_qmp_greets_then_sends_a_command_and_reads_its_answer() -> i32
+    var script: String = string_new()
+    format_into(@&script, "{GREETING}{READY}")
+    format_into(@&script, "{{\"event\": \"RTC_CHANGE\", \"data\": {{}}}}\r\n")
+    format_into(@&script, "{{\"return\": {{\"running\": true}}, \"id\": 2}}\r\n")
+    let pair: UnixPair = scripted(script.as_view())
+    match Qmp.over(pair.second, PATIENCE_MS)
+        Ok(connected) =>
+            var qmp: Qmp = connected
+            match qmp.command("query-status", Json.object())
+                Ok(value) =>
+                    assert value.get_field("running").is_some(), "the answer, past the event"
+                Err(_) =>
+                    assert false, "query-status is answered"
+        Err(_) =>
+            assert false, "QEMU greets"
+    let sent: String = heard(@pair.first)
+    let lines = sent.as_view().split_once('\n')
+    match lines
+        Some(both) =>
+            assert both.before.contains("\"execute\": \"qmp_capabilities\""), "capabilities first"
+            assert both.after.contains("\"execute\": \"query-status\""), "then the command"
+            assert both.after.contains("\"id\": 2"), "under an id of its own"
+        None =>
+            assert false, "two lines"
+    0
+
+[[test]]
+fn test_qmp_passes_on_qemus_refusal() -> i32
+    var script: String = string_new()
+    format_into(@&script, "{GREETING}{READY}")
+    format_into(@&script, "{{\"error\": {{\"class\": \"GenericError\", \"desc\": \"no surface\"}}, \"id\": 2}}\r\n")
+    let pair: UnixPair = scripted(script.as_view())
+    match Qmp.over(pair.second, PATIENCE_MS)
+        Ok(connected) =>
+            var qmp: Qmp = connected
+            match qmp.command("screendump", Json.object())
+                Ok(_) =>
+                    assert false, "an error is no answer"
+                Err(e) =>
+                    assert e.describe().eq("QEMU refused: no surface"), "its words"
+        Err(_) =>
+            assert false, "QEMU greets"
+    0
+
+[[test]]
+fn test_qmp_says_why_it_can_not_connect() -> i32
+    match Qmp.connect("/nonexistent/qmp.sock", PATIENCE_MS)
+        Ok(_) =>
+            assert false, "nothing listens there"
+        Err(e) =>
+            assert e.describe().as_view().starts_with("the QMP socket: "), "the socket's error"
+    let silent: UnixPair = scripted("")
+    assert why(Qmp.over(silent.second, 20)).as_view().contains("did not answer"), "no greeting"
+    let stranger: UnixPair = scripted("SSH-2.0-OpenSSH\r\n")
+    assert why(Qmp.over(stranger.second, PATIENCE_MS)).as_view().contains("not QMP"), "not JSON"
+    let other: UnixPair = scripted("{\"hello\": 1}\r\n")
+    assert why(Qmp.over(other.second, PATIENCE_MS)).as_view().contains("not QMP"), "no greeting"
+    let gone: UnixPair = scripted(GREETING)
+    var qemu: Fd = gone.first
+    assert qemu.close().is_ok(), "QEMU hangs up"
+    assert signal_ignore(SIGPIPE).is_ok(), "as iris-mcp ignores it"
+    assert why(Qmp.over(gone.second, PATIENCE_MS)).as_view().contains("closed"), "said so"
+    0

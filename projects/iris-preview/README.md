@@ -92,6 +92,15 @@ double-click to a node that takes one.
 projects/iris-preview/build/debug/iris-mcp calc --scene zero   # from the root; stdio is the protocol
 ```
 
+On a running desktop the same tools work the real app, by role and name
+(`projects/iris/docs/DESIGN.md` §14.7); `make` prints the second command:
+
+```bash
+make -C projects/indium prism AGENT=on
+projects/iris-preview/build/debug/iris-mcp --prism projects/indium/build/agent.qmp \
+    --guest "ssh -o StrictHostKeyChecking=accept-new -p 2222 harland@127.0.0.1"
+```
+
 ```bash
 ./rz build jamz --target-os linux
 projects/jamz/build/debug/jamz-preview --list
@@ -118,6 +127,9 @@ app asks for; `--scale` is 1 to 4. With no `--scene` the first is drawn.
 | `iris_preview.cli`, `iris_preview.lines` | the supervisor's command line and `iris-mcp`'s; JSON lines cut from bytes |
 | `iris_preview.mcp` | `Mcp`, the tools over a `Server`, and `Opens`, a preview that can be pointed at a package |
 | `iris_preview.mcp_wire`, `iris_preview.mcp_nodes` | JSON-RPC answers, content items, argument readers and the tool list; a node found by role and name, the nearest names, and the tree lines that changed |
+| `iris_preview.mcp_rpc` | `serve_tools`: MCP on standard input and output, over a `ToolSet` |
+| `iris_preview.prism_tools`, `iris_preview.desktop` | `PrismTools`, the tools on a running Prism, over a `Desktop`: its screen, input and what its windows say |
+| `iris_preview.qemu` | `QemuDesktop`, the `Desktop` of a QEMU guest: `qmp`, `ppm` and `rfb` (a GL display, over VNC) and `qcode`, its keys |
 | `iris_preview.opens` | `Opens`: pointing a preview at a package of the workspace, for `open`, and the child preview's way of doing it |
 | `iris_preview.mcp_client` | the agent's side, for a package's tests of its preview over `Mcp` (`projects/calc/test/test_mcp.ritz`) |
 

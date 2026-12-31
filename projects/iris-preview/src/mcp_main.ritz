@@ -3,6 +3,10 @@
 # the system has sockets.
 #
 #   iris-mcp [PACKAGE] [--scene NAME] [--size WxH] [--scale N] [--port N]
+#   iris-mcp --prism SOCKET [--guest COMMAND] [--vnc SOCKET]
+#
+# With --prism the tools drive the running Prism whose QEMU has that QMP
+# socket, and COMMAND runs a command in its guest.
 #
 # With PACKAGE it opens that package's scene, the first when --scene names
 # none, before the agent's first request.
@@ -12,16 +16,21 @@ import ritzlib.fd { fd_stdin, fd_stdout }
 import ritzlib.net { Socket, socket_tcp }
 import ritzlib.option { Option }
 import ritzlib.path { current_dir }
+import ritzlib.process { signal_ignore }
 import ritzlib.result { Result }
 import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
+import ritzlib.sys { SIGPIPE }
 
 import iris_preview.child { ANSWER_MS, ProcessPreview }
-import iris_preview.cli { Asked, CliError, Supervise, mcp_spec, parse_supervise }
+import iris_preview.cli { CliError, McpAsked, OnPrism, Supervise, mcp_spec, parse_mcp }
 import iris_preview.live { Live }
 import iris_preview.mcp { Mcp }
+import iris_preview.mcp_rpc { serve_tools }
 import iris_preview.page { Gate }
+import iris_preview.prism_tools { PrismTools }
+import iris_preview.qemu { QemuDesktop }
 import iris_preview.server { Server }
 import iris_preview.watch { Sources }
 
@@ -30,14 +39,23 @@ const LOOPBACK: StrView = "127.0.0.1"
 const BACKLOG: i32 = 16
 
 pub fn main(args: Span<StrView>) -> i32
+    # QEMU, a browser or the agent may hang up on a write: that is an error
+    # to report, not the end.
+    match signal_ignore(SIGPIPE)
+        Ok(_) => pass
+        Err(e) =>
+            match e
+                NoSys => pass       # a system without the signal
+                _ => return failed("ignoring SIGPIPE", e)
     let spec: ArgSpec = mcp_spec()
-    let first: Option<Supervise> = match parse_supervise(@spec, args[1..args.len])
+    let first: Option<Supervise> = match parse_mcp(@spec, args[1..args.len])
         Ok(a) =>
             match a
                 Help =>
                     spec.print_help()
                     return 0
-                Run(s) => Some(s)
+                Preview(s) => Some(s)
+                Prism(p) => return on_prism(p)
         Err(e) =>
             match e
                 NoPackage => None
@@ -57,6 +75,18 @@ pub fn main(args: Span<StrView>) -> i32
         Some(s) => open_first(@&mcp, @s)
         None => pass
     match mcp.serve(@fd_stdin(), @fd_stdout())
+        Ok(_) => 0
+        Err(e) => failed("serving the agent", e)
+
+# Serves the tools on the Prism `asked` names until the agent leaves.
+fn on_prism(asked: OnPrism) -> i32
+    let desktop: QemuDesktop = match QemuDesktop.connect(asked.socket, asked.vnc, asked.guest)
+        Ok(d) => d
+        Err(why) =>
+            eprint("iris-mcp: {asked.socket}: {why.as_view()}\n")
+            return EXIT_FAILED
+    var tools: PrismTools<QemuDesktop> = PrismTools.new(desktop)
+    match serve_tools(@&tools, @fd_stdin(), @fd_stdout())
         Ok(_) => 0
         Err(e) => failed("serving the agent", e)
 

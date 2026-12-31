@@ -1,0 +1,136 @@
+# qmp: QEMU's machine protocol, a JSON object a line on a unix socket: what
+# `iris-mcp --prism` sees the guest's screen and moves its input with.
+#
+# QEMU greets, and takes no command before `qmp_capabilities`. A command
+# carries an id, and its answer the same one; events come between them and
+# are skipped.
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd }
+import ritzlib.gvec { Vec }
+import ritzlib.instant { Instant }
+import ritzlib.json { Json, json_parse }
+import ritzlib.net { unix_connect }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.timedread { TimedRead, read_timeout }
+
+import iris_preview.lines { Lines }
+
+# How long QEMU may take over one answer.
+pub const QMP_PATIENCE_MS: i64 = 10000
+
+# The longest line kept: QEMU's own are short.
+const MAX_LINE: i64 = 1048576
+const READ_CHUNK: i64 = 4096
+
+# Why QEMU did not do what it was asked.
+pub enum QmpError
+    Socket(Errno)               # the socket can't be reached or used
+    Closed                      # QEMU hung up
+    TimedOut                    # no answer in time
+    Garbled                     # a line that is not a QMP message
+    Refused(String)             # QEMU's own words
+
+impl QmpError
+    # One line saying what went wrong.
+    pub fn describe(self: @QmpError) -> String
+        var out: String = string_new()
+        match self
+            Socket(e) => format_into(@&out, "the QMP socket: {e.message()}")
+            Closed => format_into(@&out, "QEMU closed the QMP socket: it serves one client at a time")
+            TimedOut => format_into(@&out, "QEMU did not answer on the QMP socket")
+            Garbled => format_into(@&out, "the QMP socket said something that is not QMP")
+            Refused(why) => format_into(@&out, "QEMU refused: {why.as_view()}")
+        out
+
+# A connection to one QEMU, closed when dropped.
+pub struct Qmp
+    socket: Fd
+    lines: Lines
+    next_id: i64
+    patience_ms: i64            # how long one answer may take
+
+impl Qmp
+    # The QEMU listening at `path`, ready for commands.
+    pub fn connect(path: StrView, patience_ms: i64) -> Result<Qmp, QmpError>
+        match unix_connect(path)
+            Ok(fd) => Qmp.over(fd, patience_ms)
+            Err(e) => Err(QmpError.Socket(e))
+
+    # The QEMU at the other end of `socket`, which this takes over, once it
+    # has greeted and taken `qmp_capabilities`.
+    pub fn over(socket: Fd, patience_ms: i64) -> Result<Qmp, QmpError>
+        var qmp: Qmp = Qmp {
+            socket: socket, lines: Lines.new(MAX_LINE), next_id: 1, patience_ms: patience_ms
+        }
+        let greeting: Json = qmp.heard(Instant.now())?
+        if greeting.get_field("QMP").is_none()
+            return Err(QmpError.Garbled)
+        let _ready: Json = qmp.command("qmp_capabilities", Json.object())?
+        Ok(qmp)
+
+    # What QEMU returns for the command `name` with `args`, an object.
+    pub fn command(self: @&Qmp, name: StrView, args: Json) -> Result<Json, QmpError>
+        let id: i64 = self.next_id
+        self.next_id += 1
+        var message: Json = Json.object()
+        let _built: bool = message.set_field("execute", Json.text(name)) and
+            message.set_field("arguments", args) and message.set_field("id", Json.Number(id))
+        var line: String = message.to_string()
+        let _nl: bool = line.push_str("\n")
+        match self.socket.write_all(line.as_view().as_bytes())
+            Ok(_) => pass
+            Err(e) => return Err(broken(e))
+        let asked: Instant = Instant.now()
+        loop
+            let answer: Json = self.heard(asked)?
+            if answer.number_field("id").unwrap_or(0) != id
+                continue
+            match answer.get_field("error")
+                Some(error) =>
+                    let why: StrView = error.string_field("desc").unwrap_or("no reason given")
+                    return Err(QmpError.Refused(string_from(why)))
+                None => pass
+            match answer.get_field("return")
+                Some(value) => return Ok(value.clone())
+                None => return Err(QmpError.Garbled)
+
+    # The next message, waited for until the patience that began at `since`
+    # runs out.
+    fn heard(self: @&Qmp, since: Instant) -> Result<Json, QmpError>
+        var chunk: [READ_CHUNK]u8 = [0; READ_CHUNK]
+        let buf: [u8] = @chunk
+        loop
+            let found: Option<String> = match self.lines.next()
+                Ok(f) => f
+                Err(_) => return Err(QmpError.Garbled)
+            match found
+                Some(line) =>
+                    match json_parse(line.as_view().trim())
+                        Ok(message) => return Ok(message)
+                        Err(_) => return Err(QmpError.Garbled)
+                None => pass
+            let left: i64 = self.patience_ms - since.elapsed().as_millis()
+            if left <= 0
+                return Err(QmpError.TimedOut)
+            let read: TimedRead = match read_timeout(@self.socket, buf, left as i32)
+                Ok(r) => r
+                Err(e) => return Err(broken(e))
+            match read
+                Read(n) =>
+                    if n == 0
+                        return Err(QmpError.Closed)
+                    self.lines.feed(buf[0..n])
+                TimedOut => return Err(QmpError.TimedOut)
+
+impl Drop for Qmp
+    fn drop(self: @&Qmp)
+        self.socket.close_quiet()
+
+# A socket call failed with `e`: QEMU gone, or another failure.
+fn broken(e: Errno) -> QmpError
+    match e
+        Pipe | ConnReset => QmpError.Closed
+        _ => QmpError.Socket(e)

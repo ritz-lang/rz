@@ -984,8 +984,9 @@ learns nothing about who serves.
   in one step; channels already made stay with the process that has them.
   NoDev without a live standby, and nothing changes.
 - **`ServiceConnect`** needs CONNECT. The kernel makes a channel, gives the
-  caller one end and posts `EVENT_ATTACH` with the other on the active
-  server's inbox. The record's bits above 16 are the service's id and its
+  caller one end and posts `EVENT_ATTACH` with the other, which also has
+  GRANT, on the active server's inbox: a server can have another process
+  answer. The record's bits above 16 are the service's id and its
   `grant` is the caller's grant word, which no process can write. NoDev when
   nothing serves the name, Again when the server's inbox is full, NoMem
   without a free channel or slot, Inval for the caller's own service.

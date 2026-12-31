@@ -1,0 +1,151 @@
+# desktop: a running Prism as `iris-mcp --prism` drives it: its screen, its
+# input and the windows on it with the accessibility trees their apps gave
+# prismd (projects/iris/docs/DESIGN.md §14.7). The one on a QEMU machine is
+# iris_preview.qemu.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.json { Json }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitIter, StrView }
+
+import imaging.image { Image }
+
+# The size of a screen, in pixels.
+pub struct ScreenSize
+    width: i64
+    height: i64
+
+# A pointer button, as QEMU names it. A wheel notch is a button's press.
+pub enum Button
+    Left
+    WheelUp                     # away from the user
+    WheelDown
+
+# One input a person makes.
+pub enum Input
+    Key(StrView, bool)          # the key of this qcode, down or not
+    Button(Button, bool)
+    Point                       # the pointer moved to this pixel of a screen this size
+        x: i64
+        y: i64
+        screen: ScreenSize
+
+# What an app is asked to say of itself.
+pub enum Look
+    Tree                        # its nodes
+    Check                       # and what `iris.ui.check` finds
+
+# A desktop: a machine's screen and input, and its guest's word on what
+# they show.
+pub trait Desktop
+    # The screen as it is now.
+    fn screen(self: @&Self) -> Result<Image, String>
+
+    # Gives the machine `inputs` in order.
+    fn send(self: @&Self, inputs: [Input]) -> Result<(), String>
+
+    # Lets `ms` milliseconds pass.
+    fn pause(self: @&Self, ms: i64)
+
+    # Whether `look` has a guest to ask.
+    fn has_guest(self: @Self) -> bool
+
+    # What the guest says is on show, as `prism-a11y` prints it.
+    fn look(self: @&Self, look: Look) -> Result<Json, String>
+
+# What one app said of its window.
+pub struct Told
+    scale: i64                  # physical pixels to a logical one
+    placed: String              # the tree, a line a node with its rectangle
+    nodes: Json                 # every node: role, name, nth, x, y, width, height
+    findings: Vec<String>       # what `check` found, empty unless asked
+
+# One window on show.
+pub struct Window
+    pid: i64
+    app: String                 # its program's name
+    title: String
+    x: i64                      # the surface's top-left on the screen
+    y: i64
+    width: i64
+    height: i64
+    focused: bool               # it has the keyboard
+    told: Option<Told>          # None: no Iris app, or one that did not answer
+
+# The windows on show and the screen they are on.
+pub struct Desk
+    screen: ScreenSize
+    windows: Vec<Window>
+
+impl Desk
+    # What a guest's answer says is on show. Err when it is no such answer.
+    pub fn read(answer: @Json) -> Result<Desk, String>
+        let listed: @Json = match answer.get_field("windows")
+            Some(w) => w
+            None => return Err(string_from("the guest's answer lists no windows"))
+        let screen: ScreenSize = ScreenSize {
+            width: answer.number_field("width").unwrap_or(0),
+            height: answer.number_field("height").unwrap_or(0)
+        }
+        if screen.width <= 0 or screen.height <= 0
+            return Err(string_from("the guest's answer has no screen size"))
+        var windows: Vec<Window> = vec_new<Window>()
+        for one in listed.items()
+            windows.push(window_of(@one))
+        Ok(Desk { screen: screen, windows: windows })
+
+impl Window
+    # The window as `tree` shows it: a line of its own, then its nodes.
+    pub fn describe(self: @Window) -> String
+        var out: String = string_new()
+        format_into(@&out, "window \"{self.title.as_view()}\" of {self.app.as_view()} ")
+        format_into(@&out, "[{self.x} {self.y} {self.width} {self.height}]")
+        if self.focused
+            format_into(@&out, " focused")
+        format_into(@&out, "\n")
+        match @self.told
+            Some(told) =>
+                var lines: SplitIter = told.placed.as_view().split('\n')
+                loop
+                    match lines.next()
+                        Some(line) =>
+                            if line.len > 0
+                                format_into(@&out, "  {line}\n")
+                        None => return out
+            None => format_into(@&out, "  (the app says nothing of its nodes)\n")
+        out
+
+fn window_of(one: @Json) -> Window
+    let told: Option<Told> = match one.get_field("tree")
+        Some(tree) => if tree.is_object() then Some(told_of(tree)) else None
+        None => None
+    let focused: bool = match one.get_field("focused")
+        Some(v) => v.get_bool().unwrap_or(false)
+        None => false
+    Window {
+        pid: one.number_field("pid").unwrap_or(0),
+        app: string_from(one.string_field("app").unwrap_or("")),
+        title: string_from(one.string_field("title").unwrap_or("")),
+        x: one.number_field("x").unwrap_or(0), y: one.number_field("y").unwrap_or(0),
+        width: one.number_field("width").unwrap_or(0), height: one.number_field("height").unwrap_or(0),
+        focused: focused, told: told
+    }
+
+fn told_of(tree: @Json) -> Told
+    var findings: Vec<String> = vec_new<String>()
+    match tree.get_field("findings")
+        Some(found) =>
+            for finding in found.items()
+                findings.push(string_from(finding.get_string().unwrap_or("")))
+        None => pass
+    let nodes: Json = match tree.get_field("nodes")
+        Some(listed) => listed.clone()
+        None => Json.Array(vec_new<Json>())
+    let scale: i64 = tree.number_field("scale").unwrap_or(1)
+    Told {
+        scale: if scale < 1 then 1 else scale,
+        placed: string_from(tree.string_field("placed").unwrap_or("")),
+        nodes: nodes,
+        findings: findings
+    }
