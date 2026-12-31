@@ -111,13 +111,14 @@ gdt_flush:
 # there, so SWAPGS_IF_USER would not swap and the handler would run on the
 # user's GS_BASE. Like Linux's paranoid_entry, these read MSR_GS_BASE: a
 # value that is not one of syscall_entry.s's percpu_areas is the user's, so
-# swapgs, and note it in %ebx (callee-saved: exception_handler keeps it) to
+# swapgs, and note it in %ebx (callee-saved: cpu_event_handler keeps it) to
 # swap back on exit. Each runs on its own IST stack (idt.ritz, AGAST #4628).
 .set MSR_GS_BASE, 0xC0000101
 
 # The paranoid body: InterruptFrame (dummy error, vector, RAX .. R15) under
-# the IRET frame at %rsp, the GS_BASE check, exception_handler, the swap
-# back, and the pops; it leaves %rsp at the IRET frame. Each run decides GS
+# the IRET frame at %rsp, the GS_BASE check, cpu_event_handler, the swap
+# back, and the pops; it leaves %rsp at the IRET frame. The handler ends no
+# process, so every run comes back here and leaves by IRETQ. Each decides GS
 # afresh, so an NMI's repeat (below) gets it right whatever GS it repeats on.
 .macro PARANOID_BODY num
     pushq $0
@@ -160,7 +161,7 @@ gdt_flush:
     call simd_save_current
 4:
     movq %rsp, %rdi
-    call exception_handler
+    call cpu_event_handler
     testl %ebx, %ebx
     jz 3f
     # Returning to that process: restore the state the handler replaced.

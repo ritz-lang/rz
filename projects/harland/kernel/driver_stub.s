@@ -218,6 +218,10 @@
 #   mode 51 (SIMD_TRAP): executes INT3; the armed boot-test handler poisons
 #                   the live vector registers and resumes, so only the exit
 #                   path's restore can pass the check.
+#   mode 52 (EVENT_TRAP): INT 2 and INT 18, through gates the kernel's test
+#                   opens to ring 3: an NMI's and a #MC's stubs, entered from
+#                   a process. Exits 0 if it went on after both with its
+#                   registers kept, else 1; killed, 130 or 146.
 #   mode 60 (VM_CREATE): one VmCreate; exits with its errno negated, or
 #                   0xFF when it made a VM.
 #   mode 61 (VM_HOLD): VmCreate until refused (at most 16), then exits
@@ -274,6 +278,7 @@
 .equ DRIVER_STUB_QUIESCE_TRUSTED, 43
 .equ DRIVER_STUB_SIMD_SPIN, 50
 .equ DRIVER_STUB_SIMD_TRAP, 51
+.equ DRIVER_STUB_EVENT_TRAP, 52
 .equ DRIVER_STUB_VM_CREATE, 60
 .equ DRIVER_STUB_VM_HOLD, 61
 
@@ -456,6 +461,8 @@ driver_stub_start:
     je .Ldriver_stub_simd_spin
     cmpq $DRIVER_STUB_SIMD_TRAP, %r12
     je .Ldriver_stub_simd_trap
+    cmpq $DRIVER_STUB_EVENT_TRAP, %r12
+    je .Ldriver_stub_event_trap
     cmpq $DRIVER_STUB_VM_CREATE, %r12
     je .Ldriver_stub_vm_create
     cmpq $DRIVER_STUB_VM_HOLD, %r12
@@ -1697,6 +1704,24 @@ driver_stub_start:
     xorl %r15d, %r15d
 .Lquiesce_fail:
     movl %r15d, %edi
+    movq $SYS_EXIT, %rax
+    syscall
+    ud2
+
+# Mode 52. rbx is the register the paranoid stubs keep their GS note in, rax
+# one the handler may use freely.
+.Ldriver_stub_event_trap:
+    movl $0x7571, %ebx
+    movl $0x1757, %eax
+    movl $1, %edi
+    int $2
+    int $18
+    cmpq $0x7571, %rbx
+    jne .Ldriver_stub_event_exit
+    cmpq $0x1757, %rax
+    jne .Ldriver_stub_event_exit
+    xorl %edi, %edi
+.Ldriver_stub_event_exit:
     movq $SYS_EXIT, %rax
     syscall
     ud2

@@ -11,11 +11,15 @@ Each rule names entry functions and a function none of them may reach:
   PROC_REAP; the interrupt's return to user exits it on the process's own
   kernel stack (syscall_entry.s reap_if_marked).
 - exception_handler runs with interrupts off (every exception vector is
-  an interrupt gate), and #SS, NMI and #MC on an IST stack. A process's
+  an interrupt gate), and #SS on an IST stack. A process's
   fault becomes its exit only through exit_on_own_stack (syscall_entry.s),
   which leaves that stack for the top of the process's own kernel stack and
   turns interrupts on, as reap_if_marked does: the exit's file commits copy
   and map whole files, and must not do it with interrupts off.
+- cpu_event_handler takes an NMI or a #MC, which say nothing of the process
+  they interrupted: it may not end it, on its own stack either. One that did
+  would also leave the NMI stub without its IRETQ (isr_stubs.s isr_stub_2):
+  the CPU's next NMI would be taken for nested in it and lost.
 - Stat, Lstat, Readlink and an Open's look for a shipped file
   (image_file_of) run on the caller's CPU, an AP too
   (syscall/callsite.ritz), inside the publication gate, where nothing
@@ -50,6 +54,8 @@ RULES = (
          "user_path_in", "a call an AP runs inside the publication gate puts its path on the heap"),
     Rule(("exception_handler",), "sys_exit_impl", "a fault exits on the handler's stack with interrupts off",
          through=("exit_on_own_stack",)),
+    Rule(("cpu_event_handler",), "exit_on_own_stack", "an NMI or #MC ends the process it interrupted"),
+    Rule(("cpu_event_handler",), "sys_exit_impl", "an NMI or #MC runs a process's exit"),
 )
 
 _FN = re.compile(r"^[0-9a-f]+ <(.+)>:$")
