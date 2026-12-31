@@ -40,7 +40,7 @@ fn demo() -> Result<(), EditError>
 | `richtext.style` | `InlineStyle` (bold, italic, underline, code), `StyleSet`, `StyleRun`, `Runs` (a block's runs: `as_span()`, `styles_at`, `covers`, `set_style`) |
 | `richtext.block` | `BlockKind` (paragraph, heading 1-3, bullet and numbered item; `continuation()`), `Block` (`as_view()`, `len()`, `kind`, `runs`, `is_boundary`) |
 | `richtext.document` | `Pos`, `TextRange`, `EditError`, `Fragment`, `Document` (`blocks()`, `block(i)`, `check`, `prev_pos`/`next_pos`, `copy`, `insert`, `delete`, `to_text`, `eq`) |
-| `richtext.editor` | `Editor`: `insert_text`, `type_text`, `type_over`, `split_block`, `delete`, `toggle_style`, `set_kind`, `set_kinds`, `undo`, `redo` |
+| `richtext.editor` | `Editor`: `insert_text`, `type_text`, `type_over`, `end_typing`, `split_block`, `delete`, `toggle_style`, `set_kind`, `set_kinds`, `undo`, `redo` |
 | `richtext.markdown` | `load_markdown(text)` (a `Result<Document, MarkdownError>`), `save_markdown(doc)` (a `String`) |
 | `richtext.layout` | `TextMetrics` (what layout asks of fonts), `layout_block` (a `Paragraph`: `line(i)`, `size`, `caret_rect`, `hit`, `offset_on_line`), `layout_document` (a `DocumentLayout`: `caret_rect`, `range_rects`, `hit`, `up`, `down`), `BlockMeasure` (iris.core's `Measure` over a document's blocks) |
 | `richtext.fonts` | `AngeloMetrics` (`TextMetrics` from angelo fonts: `new(regular, sizes)`, `set_face`), `Typeface`, `TypeSizes` |
@@ -122,10 +122,13 @@ line saying whether the file is saved.
   join blocks at a block's edge. The arrows, Home and End move the caret;
   PageUp and PageDown move it a page's height. Up, Down, PageUp and
   PageDown keep their column across short lines.
-- **Selection.** Shift with any of those moves selects from where the caret
-  was. What is typed, Enter, Backspace and Delete replace the selection, and
-  one Ctrl+Z brings it back. That, a move without Shift, an undo or a redo
-  ends the selection; a style, a block kind and a save keep it.
+- **Pointer.** A click puts the caret at the nearest position on the line
+  under it (`DocumentLayout.hit`), wherever the page is scrolled to.
+- **Selection.** Shift with any of those moves, or with a click, selects from
+  where the caret was. What is typed, Enter, Backspace and Delete replace the
+  selection, and one Ctrl+Z brings it back. That, a move or click without
+  Shift, an undo or a redo ends the selection; a style, a block kind and a
+  save keep it.
 - **Scrolling.** The page fills the window between the toolbar and the
   status line; iris tells the app its height (`on_size`). After every edit
   and move the page scrolls the least that shows the caret's line with the

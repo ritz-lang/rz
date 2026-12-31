@@ -68,7 +68,8 @@ an event that produces data takes a `fn(T) -> M`, which a message variant
 with that payload already is. `.on_press(Msg.PlaceCaret)` is called with
 the point a press landed on, from the node's top-left in logical pixels,
 whatever the node's offset or the surface's scale. A test presses there
-with `TestUi.click_at(node, Point { x: 30.0, y: 20.0 })`.
+with `TestUi.click_at(node, Point { x: 30.0, y: 20.0 })`. `.on_shift_press`
+takes a press made with Shift held, `TestUi.shift_click_at` in a test.
 
 A node that zooms and pans, as an image viewer's canvas, takes the wheel,
 drags and double-clicks with their points the same way:
