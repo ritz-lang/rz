@@ -6333,6 +6333,30 @@ static void test_truncated_mapping(void) {
     i64 died = touch_dies_of(map);
     check("a truncated file's page is SIGBUS", died == SIGBUS, died);
     sys2(SYS_munmap, map, 4096);
+
+    /* A PROT_NONE page truncated away faults once it is readable again. */
+    sys2(SYS_ftruncate, fd, 4096);
+    map = (char *)sys6(SYS_mmap, 0, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    sys3(SYS_mprotect, map, 4096, PROT_NONE);
+    sys2(SYS_ftruncate, fd, 0);
+    sys3(SYS_mprotect, map, 4096, PROT_READ);
+    died = touch_dies_of(map);
+    check("a truncated PROT_NONE page is SIGBUS once readable", died == SIGBUS, died);
+    sys2(SYS_munmap, map, 4096);
+
+    /* What a truncate cut is gone: a write-back at munmap does not bring
+       it back, nor does a new mapping of the regrown file. */
+    sys2(SYS_ftruncate, fd, 4096);
+    map = (char *)sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_SHARED, fd, 0);
+    map[100] = 'x';
+    sys2(SYS_ftruncate, fd, 0);
+    sys2(SYS_munmap, map, 4096);
+    sys2(SYS_ftruncate, fd, 4096);
+    char back = 1;
+    sys4(SYS_pread64, fd, &back, 1, 100);
+    map = (char *)sys6(SYS_mmap, 0, 4096, PROT_READ, MAP_SHARED, fd, 0);
+    check("a truncate's cut bytes stay gone", back == 0 && map[100] == 0, back);
+    sys2(SYS_munmap, map, 4096);
     sys1(SYS_close, fd);
     sys1(SYS_unlink, path);
 }

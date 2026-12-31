@@ -1309,6 +1309,7 @@ fn apply_close(plan: ClosePlan) -> Closed
             if g_host_refs.release(host)
                 g_reclocks.drop_owner(open_owner(host))
                 wake_retry()
+                g_cache.closed(host)
                 return Closed { rc: hypercall(NATIVE_CLOSE, host, 0, 0, 0), last: true }
             Closed { rc: 0, last: false }
         ClosePlan.Socket(id) => Closed { rc: 0, last: drop_sock(id) }
@@ -4432,6 +4433,7 @@ fn resident(addr: u64) -> bool
     g_anon.contains(addr, PAGE)
 
 fn close_native(fd: i64)
+    g_cache.closed(fd)
     let _closed: i64 = hypercall(NATIVE_CLOSE, fd, 0, 0, 0)
 
 # Write a cached page back through the host descriptor its mapping holds,
@@ -9508,10 +9510,9 @@ fn linux_truncate(path_va: u64, length: i64) -> i64
     let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, O_WRONLY as i64, 0)
     if fd < 0
         return fd
+    g_cache.opened(fd, g_names.inode(path_ino(@host.bytes, host.len)))
     let cut: i64 = truncate_host(fd, length)
     close_native(fd)
-    if cut == 0
-        bus_past_end(g_names.inode(path_ino(@host.bytes, host.len)), length as u64)
     cut
 
 const SIGXFSZ_NUM: i64 = 25
@@ -9551,12 +9552,20 @@ const BUS_BATCH: i64 = 32
 # The top-level page-table slots of the user's half of an address space.
 const USER_TOP_SLOTS: i64 = 256
 
-# File `ino` now ends at `size`: each mapping of a cached page of it wholly
-# past the end faults with SIGBUS from now on, in every address space, as
-# Linux unmaps such pages at a truncate. A private copy a write made keeps
-# its page.
+# File `ino` now ends at `size`: what the cut took is gone from its cached
+# pages, the tail of the last page zeroed and each page wholly past the end
+# zeroed and no longer written back, and every mapping of such a page faults
+# with SIGBUS from now on, in every address space, as Linux unmaps them at a
+# truncate. lx keeps a private copy a write made, where Linux unmaps that
+# too (POSIX_PERSONALITY.md).
 fn bus_past_end(ino: u64, size: u64)
     let end: u64 = round_up_page(size)
+    if end != size
+        match g_cache.find(ino, size & PTE_ADDR)
+            Some(line) =>
+                let used: u64 = size & (PAGE - 1)
+                span_at(g_cache.gpa_of(line) + used, (PAGE - used) as i64).zero()
+            None => pass
     var pages: [BUS_BATCH]u64 = [0; BUS_BATCH]
     var from: i64 = 0
     var marked: bool = false
@@ -9565,6 +9574,8 @@ fn bus_past_end(ino: u64, size: u64)
         if found.count == 0
             break
         let batch: [u64] = @pages
+        for p in 0..found.count
+            span_at(pages[p], PAGE as i64).zero()
         for i in 0..g_task_top
             if task_live(i) and owns_tables(i)
                 marked = bus_leaves(g_tasks[i].cr3 & PTE_ADDR, 0, batch.to(found.count)) or marked
@@ -9597,8 +9608,8 @@ fn bus_leaves(table: u64, depth: i64, pages: [u64]) -> bool
         if depth < 3
             if (raw & PTE_PS) == 0
                 marked = bus_leaves(raw & PTE_ADDR, depth + 1, pages) or marked
-        else if (raw & PTE_U) != 0 and held_in(raw & PTE_ADDR, pages)
-            pte_store(table, slot, past_eof(raw))
+        else if user_leaf(raw) and held_in(raw & PTE_ADDR, pages)
+            pte_store(table, slot, past_eof(raw & ~PTE_DIRTY))
             marked = true
     marked
 
