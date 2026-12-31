@@ -192,7 +192,9 @@ AREAS = {
                  "sys_block_header_read_handler",
                  # First-boot setup (0xB15-0xB17), gated on WRITE.
                  "sys_block_header_write_handler", "sys_block_setup_finish_handler",
-                 "sys_setup_answers_handler"],
+                 "sys_setup_answers_handler",
+                 # Unlock by TPM (0xB1A, 0xB1B), gated on WRITE.
+                 "sys_tpm_transact_handler", "sys_pool_tpm_store_handler"],
     "prof": ["sys_prof_start_handler", "sys_prof_stop_handler", "sys_prof_drain_handler"],
     # JobCreate, JobKill and JobList (245-247) and JobSetLimits (0x211): the
     # JOB capability's calls;
@@ -438,8 +440,10 @@ def test_table_registers_handlers_imported_from_their_area():
     # (0xD07-0xD0A, a directory sealed, cloned and removed whole); 184 with
     # FirstLink (0x125, the first symbolic link on a path); 186 with
     # ServiceHold and ServiceRelease (0x308-0x309), which park connects to a
-    # name and let them go.
-    assert len(regs) == 186, regs
+    # name and let them go; 188 with
+    # TpmTransact and PoolTpmStore (0xB1A, 0xB1B, a sealed pool opened by the
+    # machine's TPM).
+    assert len(regs) == 188, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

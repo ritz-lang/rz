@@ -98,6 +98,7 @@ In the gate:
 | `test_shell_lx_boot.sh` | `make shell`'s own machine, one with no SVM or VMX, and console, ssh and desktop logins of an account with every grant and of one with none |
 | `test_desktop_storage_boot.sh` | a blank disk's first boot, then the disk grown |
 | `test_fde_boot.sh` | an encrypted disk, reopened across four boots |
+| `test_tpm_boot.sh` | an emulated TPM, and a disk reopened on machines that differ in one thing |
 | `test_root_pool_boot.sh` | the root pool's own disk, and a boot without it |
 | `test_setup_boot.sh` | a blank disk's first boot, killed and restarted, then booted again |
 | `indium/tools/test_indium_run_boot.sh` | the release disk a user boots, through the launcher a user runs (`dist/indium-run`, its own machine and boot line), on a blank data disk, rebooted and run again |

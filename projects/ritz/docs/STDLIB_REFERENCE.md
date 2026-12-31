@@ -4029,7 +4029,10 @@ client parses; no sector outside the region is read. `block_header_write` and
 `block_setup_finish` serve first-boot setup alone: the kernel takes them only
 for a disk it holds for setup. `setup_answers` takes the boot volume's answer
 file, `\harland\setup`, which the kernel gives out once
-(`projects/indium/docs/FIRST_BOOT.md`).
+(`projects/indium/docs/FIRST_BOOT.md`). `tpm_transact` and `pool_tpm_store`
+open a sealed pool by the machine's TPM: the kernel takes them only while that
+pool waits for its key (`projects/harland/docs/FULL_DISK_ENCRYPTION.md`,
+"Unlock by TPM").
 
 | Function | Signature | What it does |
 |----------|-----------|--------------|
@@ -4039,6 +4042,8 @@ file, `\harland\setup`, which the kernel gives out once
 | `block_header_write` | `fn(region: HeaderRegion, data: [u8]) -> Result<(), Errno>` | Write a header record, durably, to a disk held for first-boot setup. `Err(Inval)` for an empty record or one longer than a header, `Err(Perm)` without `CAP_TYPE_BLOCK` with WRITE or for any other volume, `Err(Io)` when the device refuses |
 | `block_setup_finish` | `fn() -> Result<(), Errno>` | End the setup: the disk is an ordinary encrypted volume from the next boot. `Err(Busy)` while it is not mounted, `Err(Perm)` as above |
 | `setup_answers` | `fn(out: [u8]) -> Result<i64, Errno>` | Move the answer file into `out`: its length, 0 when there is none left to give. The caller wipes `out`. `Err(Inval)` for a buffer under `SETUP_ANSWERS_MAX`, `Err(Perm)` without `CAP_TYPE_BLOCK` with WRITE |
+| `tpm_transact` | `fn(command: [u8], response: [u8]) -> Result<i64, Errno>` | Send one TPM 2.0 command: the answer's length, at the start of `response`. `Err(Inval)` for an empty buffer, `Err(NoDev)` with no TPM the kernel drives, `Err(Perm)` without `CAP_TYPE_BLOCK` with WRITE, on a boot that was not measured or when no sealed pool waits, `Err(Io)` when the TPM does not answer |
+| `pool_tpm_store` | `fn(record: [u8]) -> Result<(), Errno>` | Replace the waiting pool's TPM record, durably. `Err(Inval)` for bytes that are no record, `Err(Perm)` as above or for a pool whose TPM is not turned on, `Err(Io)` when the device refuses |
 
 `BLOCK_KEY_CHACHA20_BYTES` is 32 and `BLOCK_KEY_XTS_BYTES` is 64 (the data
 key, then the tweak key): the two keys the crypt layer schedules.

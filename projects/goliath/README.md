@@ -204,6 +204,17 @@ goliath2 check pool.img --passphrase-file FILE              # as do the other co
 `FILE` holds the passphrase on one line. The `--kdf-*` options fix the
 Argon2id cost for a test pool; without them it is measured on this host.
 
+A computer with a TPM 2.0 can open such a pool with nobody typing:
+
+```bash
+goliath2 tpm on pool.img --passphrase-file FILE     # its TPM may open it
+goliath2 tpm off pool.img --passphrase-file FILE    # only the passphrase again
+```
+
+The first boot after `tpm on` still asks for the passphrase, and seals the
+key to that boot; so does the first boot after the system changed. See
+[`FULL_DISK_ENCRYPTION.md`](../harland/docs/FULL_DISK_ENCRYPTION.md), "Unlock by TPM".
+
 For a pool that will not mount:
 
 ```bash

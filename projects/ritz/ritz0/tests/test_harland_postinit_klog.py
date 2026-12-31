@@ -118,9 +118,10 @@ MAIN_SLOC_BEFORE = 595
 # up); the boot stages add five (the import and a call after each of the
 # loader, core, driver and filesystem phases); the vm-test boot option adds
 # its two (the test of the option and the call); the devices handed out by
-# class add one (the devices_boot import); the cap holds the rest of
-# main.ritz at 381.
-MAIN_SLOC_AFTER_MAX = 403
+# class add one (the devices_boot import); the TPM's measurement of the boot
+# adds its two (the measured_boot import and the call before the first
+# program runs); the cap holds the rest of main.ritz at 380.
+MAIN_SLOC_AFTER_MAX = 404
 
 
 def _code(path):

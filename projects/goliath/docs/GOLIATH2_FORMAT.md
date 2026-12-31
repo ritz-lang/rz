@@ -80,8 +80,9 @@ is `LABEL_BLOCK_SIZE = 4096` bytes (`src/label.ritz`):
 | 72 | 8 | chunk size | blocks |
 | 80 | 32 | hash | under the label's hash id |
 | 112 | 812 | machine-key keyslots | a sealed pool's keyslot record (section 12.1), or zero for none |
+| 924 | 512 | TPM record | the machine key sealed by a TPM (section 12.1), or zero without `FEATURE_TPM` |
 
-The block is zero past byte 924, and past 112 in a pool that is not sealed. `label_decode` refuses a short block, a
+The block is zero past byte 1,436, and past 112 in a pool that is not sealed. `label_decode` refuses a short block, a
 wrong magic (`BadMagic`) or version (`BadVersion`), a hash id other than
 1 or 2, an incompatible feature bit this reader does not know
 (`BadFeature`), a device smaller than
@@ -91,7 +92,7 @@ map) (`BadSize`), and a non-zero reserved byte. Compatible and read-only
 compatible bits are returned, not judged: what an unknown one means for a
 mount is the mount's decision. `label_encode` refuses the same labels.
 
-Seven incompatible feature bits are defined. Bit 0 (`FEATURE_ENCRYPTION`):
+Eight incompatible feature bits are defined. Bit 0 (`FEATURE_ENCRYPTION`):
 the pool is sealed under a machine key (section 12). Bit 1
 (`FEATURE_COMMIT_MARKERS`): the uberblock carries a commit marker per device
 (below). `format` sets bit 1 on every new pool; a reader that does not know
@@ -107,8 +108,11 @@ nodes under the pool's keys or plain (section 6.1). Bit 5
 from (section 6.3), which a reader that does not know it would free. Bit 6
 (`FEATURE_NODE_GROUPS`): each tree node names the group that wrote it
 (section 5). `format` sets it on every new pool; one made before the bit
-keeps nodes without it. Each is
-set before the first commit that needs it, and none is ever cleared.
+keeps nodes without it. Bit 7
+(`FEATURE_TPM`): bytes 924 to 1,436 hold a TPM record, which such a reader
+would refuse as non-zero reserved bytes; only a pool with bit 0 may have it.
+Each of bits 1 to 6 is set before the first commit that needs it and never
+cleared; bit 7 comes and goes with the record (`goliath2 tpm on`, `off`).
 
 The hash is computed over all 4,096 bytes with the hash field zero, under
 the hash id the label names, so a pool keeps verifying under the hash it
@@ -1814,7 +1818,7 @@ test in the same commit (section 10).
 | F2 | Tree node (section 5) | Header flag bit 0, *encrypted*. The stored body is the ciphertext of the items, a 16-byte tag, and a plaintext copy of each Ref in the body (56 bytes each, in Place order). The parent's Ref covers all of it. A reader refuses a node whose decrypted Ref differs from its copy. Under the flag, a `Raw` node's stored length is its raw length + 16 + 56 × Refs. A leaf of a dataset beside the system one carries an 80-byte Edge copy per Extent item, in item order, in the Refs' place: file records are what a walk without the key must reach. The copies are under the parent's Ref, and a reader with the key refuses a leaf whose items differ from them. | Yes. The flags byte at 17 is refused when non-zero today, so an older reader refuses an encrypted node | K2 #6004 (pool trees and dataset trees) |
 | F3 | Uberblock (section 2) | An Edge (80 bytes) to the machine key's key-table block, at the start of the reserved region (offset 400). | Yes. It takes 80 of the 560 reserved bytes | K2 #6004 |
 | F4 | Machine key table | A new plaintext block (magic `GKT2`): the header, then (key index u32, generation u32, salt [16]u8) per entry. It is copied on write like any block, and its hash is in the F3 Ref. | Yes. It is a new structure | K2 #6004 |
-| F5 | Pool label (section 2) | Incompatible feature bit 0, *encryption*. Machine-key keyslots (passphrase, recovery, TPM) in bytes 112 to 4,096, which are zero today and covered by the label hash. A keyslot change rewrites the four labels one at a time, and any one that verifies will do. | Yes. Bytes 112 to 4,096 are refused when non-zero today | K6 #6007 (passphrase and recovery slots), K7 #6008 (TPM slot) |
+| F5 | Pool label (section 2) | Incompatible feature bit 0, *encryption*. Machine-key keyslots (passphrase, recovery, TPM) in bytes 112 to 4,096, which are zero today and covered by the label hash. A keyslot change rewrites the four labels one at a time, and any one that verifies will do. | Yes. Bytes 112 to 4,096 are refused when non-zero today | K6 #6007 (passphrase and recovery slots), K7 #6008 (TPM record: feature bit 7) |
 | F6 | Root tree items (section 6) | The dataset record gains the key family id, the master key generation, a MAC under the dataset's key, and for a drop box the drop public key and an Edge to the staging tree. New items: a key table per key family, a member slot per (dataset, member key id) holding an X25519 sealed box, and the re-key cursor. | Yes. The record, with the family's key table inside it, is the item (0, 9, 0) of the dataset (section 12.2), which for a dataset beside the system one is stored in the root tree (section 6.1) | K2 #6004 (record, key table). K5 #6006: member and drop slots, drop entries and the re-key cursor are encoded (section 6, "Share items"), stored where the record is; the record carries the generation and, during a rotation, the retiring key |
 | F7 | Chunk table and bitmap pages (section 3) | Encrypted under the machine key. A bitmap page is sealed in place: its slot in the chunk item carries the key index, the counter and the 16-byte tag, so the page stays one block. The chunk table's items are sealed with its header as associated data; the header carries the key index, counter and tag. Both hashes are over the stored bytes. | Not in G1: its 40-byte slot and 48-byte table header had no room for a key index, a nonce or a tag. Decision #6023 (Option A) revised the format: the slot is 68 bytes, the item 364, and the table is version 2 with an 80-byte header and its items after it, 11 to a block. G1 images are not migrated | K2 #6004 |
 | F8 | Intent log records (section 8) | Encrypted under the dataset's key, header plain, as section 6.16 says: the payload is the counter, the ciphertext and a 16-byte tag, the key index is in the header's word at 12 and its flag in bit 1, and the hash covers the stored bytes. | Yes. The word at 12 and bit 1 were refused when set | K2 #6004 |
@@ -1888,6 +1892,27 @@ caller keeps (`--key FILE`), and then has no keyslots. All four labels carry
 the same record. The label's hash is not keyed: someone who can write the
 disk can remove the keyslots or replace the pool, as they can FDE's header,
 but cannot learn the key or make another one open this pool.
+
+**The TPM record** (`src/pool_tpm.ritz`, cryptosec `lib/tpm_seal.ritz`) lets
+the computer's TPM 2.0 hand over the machine key on the boot it was sealed
+to; the keyslots stay as they are. Integers are big-endian, as the TPM's:
+
+| Offset | Width | Field |
+|---:|---:|---|
+| 0 | 2 | version, 1 |
+| 2 | 4 | the PCRs sealed to, PCR n as bit n; zero until a key is sealed |
+| 6 | 2 | length of the sealed object's public area, zero likewise |
+| 8 | 2 | length of its private area, zero likewise |
+| 10 | 32 | consent: HKDF-SHA256, salt the pool id, input the machine key, info `tpm-unlock-v1` |
+| 42 | | the public area, then the private area, then zero to 512 |
+
+`goliath2 tpm on` writes a record that holds the consent and no key; the
+unlock client seals the key at the next passphrase, on the machine that will
+open it, and only into a record whose consent the machine key makes. The label
+is not authenticated, so without the consent someone who can write the disk
+could turn the TPM on. What a boot is, and what this protects against:
+[`FULL_DISK_ENCRYPTION.md`](../../harland/docs/FULL_DISK_ENCRYPTION.md),
+"Unlock by TPM".
 
 **Nonces never repeat.** Each mount that writes adds an entry with a salt
 from the system's random source and seals everything under that new index,

@@ -1,0 +1,378 @@
+# tpm_seal: a 32-byte key sealed by a TPM to the values of its PCRs
+#
+# The key is the data of a sealed object under a storage key the TPM derives
+# from its own seed each time (CreatePrimary, the TCG's ECC P-256 template), so
+# only this TPM loads it. The object's policy is PolicyPCR: the TPM gives the
+# key back only while the chosen SHA-256 PCRs hold the values they had when it
+# was sealed. It has no password, so a wrong boot counts toward no lockout.
+#
+# The key crosses the bus to a discrete TPM in the clear, which someone with a
+# probe on that bus can read.
+#
+# The record beside a pool's keyslots, big-endian, TPM_RECORD_BYTES long:
+#
+#   0   version         u16     (1)
+#   2   PCRs            u32     (bit n: PCR n)
+#   6   public length   u16     (0, as the PCRs and the next: nothing is sealed yet)
+#   8   private length  u16
+#   10  consent         32 x u8
+#   42  the object's public area, then its private area, then zero
+#
+# The label the record lies in is not authenticated, and a record says the
+# computer may open the pool with nobody there. The consent says someone who
+# had the key chose that: HKDF-SHA256(pool id, key, "tpm-unlock-v1"). A key is
+# sealed only into a record whose consent it made.
+
+import ritzlib.byte_reader { ByteReader }
+import ritzlib.endian { endian_write_u16_be, endian_write_u32_be }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { Sha256 }
+import ritzlib.span
+import ritzlib.strview { StrView }
+
+import hkdf_core { hkdf_sha256_expand, hkdf_sha256_extract }
+import mem { mem_eq }
+import tpm_wire {
+    TPM_ALG_NULL, TPM_ALG_SHA256, TPM_CC_PCR_READ, TPM_MAX_MESSAGE, TPM_SHA256_BYTES,
+    PcrSet, TpmCommand, TpmError, TpmLink, tpm_exchange, tpm_field, tpm_flush, tpm_sized,
+}
+
+pub const TPM_RECORD_BYTES: i64 = 512
+const RECORD_VERSION: u16 = 1
+const CONSENT_AT: i64 = 10
+const CONSENT_BYTES: i64 = 32
+const CONSENT_LABEL: StrView = "tpm-unlock-v1"
+const RECORD_HEAD: i64 = CONSENT_AT + CONSENT_BYTES
+const BLOBS_MAX: i64 = TPM_RECORD_BYTES - RECORD_HEAD
+
+const TPM_CC_CREATE_PRIMARY: u32 = 0x00000131
+const TPM_CC_CREATE: u32 = 0x00000153
+const TPM_CC_LOAD: u32 = 0x00000157
+const TPM_CC_UNSEAL: u32 = 0x0000015E
+const TPM_CC_START_AUTH_SESSION: u32 = 0x00000176
+const TPM_CC_POLICY_PCR: u32 = 0x0000017F
+
+const TPM_RH_OWNER: u32 = 0x40000001
+const TPM_RH_NULL: u32 = 0x40000007
+const TPM_SE_POLICY: u8 = 1
+const TPM_ALG_AES: u16 = 0x0006
+const TPM_ALG_KEYEDHASH: u16 = 0x0008
+const TPM_ALG_ECC: u16 = 0x0023
+const TPM_ALG_CFB: u16 = 0x0043
+const TPM_ECC_NIST_P256: u16 = 0x0003
+const AES_KEY_BITS: u16 = 128
+
+# TPMA_OBJECT bits.
+const FIXED_TPM: u32 = 0x00000002
+const FIXED_PARENT: u32 = 0x00000010
+const SENSITIVE_DATA_ORIGIN: u32 = 0x00000020
+const USER_WITH_AUTH: u32 = 0x00000040
+const NO_DA: u32 = 0x00000400
+const RESTRICTED: u32 = 0x00010000
+const DECRYPT: u32 = 0x00020000
+
+const STORAGE_KEY_ATTRIBUTES: u32 = (
+    FIXED_TPM | FIXED_PARENT | SENSITIVE_DATA_ORIGIN | USER_WITH_AUTH | NO_DA | RESTRICTED | DECRYPT
+)
+# Without USER_WITH_AUTH only the policy opens the object.
+const SEALED_ATTRIBUTES: u32 = FIXED_TPM | FIXED_PARENT | NO_DA
+
+const STORAGE_PUBLIC_BYTES: u16 = 26
+const SEALED_PUBLIC_BYTES: u16 = 46
+
+# A key, wiped when dropped.
+pub struct SealedKey
+    bytes: [32]u8
+
+impl Drop for SealedKey
+    fn drop(self: @&SealedKey)
+        let view: [u8] = @self.bytes
+        view.secure_zero()
+
+impl SealedKey
+    # A copy of `data`; None when it is not a key's length.
+    fn copied(data: [u8]) -> Option<SealedKey>
+        var key: SealedKey = SealedKey { bytes: [0; 32] }
+        if data.len != 32
+            return None
+        for i in 0..32
+            key.bytes[i] = data[i]
+        Some(key)
+
+    # The key, a view into this value.
+    pub fn view(self: @SealedKey) -> [u8]
+        @self.bytes
+
+# A key only the TPM that sealed it can open, or the place for one.
+pub struct TpmRecord
+    consent: [CONSENT_BYTES]u8
+    pcrs: PcrSet
+    public_len: i64                     # 0: nothing is sealed
+    private_len: i64
+    blobs: [BLOBS_MAX]u8                # the public area, then the private
+
+impl TpmRecord
+    fn with_consent(consent: [CONSENT_BYTES]u8) -> TpmRecord
+        TpmRecord {
+            consent: consent,
+            pcrs: PcrSet.of(0),
+            public_len: 0,
+            private_len: 0,
+            blobs: [0; BLOBS_MAX],
+        }
+
+    # The record of the pool `pool_id`, whose key is `key`, that says its TPM
+    # may open it, and holds nothing sealed yet.
+    pub fn waiting(pool_id: [16]u8, key: @[32]u8) -> TpmRecord
+        TpmRecord.with_consent(consent_of(pool_id, key))
+
+    # True when someone who had `key` made this record for `pool_id`.
+    pub fn is_consented(self: @TpmRecord, pool_id: [16]u8, key: @[32]u8) -> bool
+        let mine: [CONSENT_BYTES]u8 = self.consent
+        let theirs: [CONSENT_BYTES]u8 = consent_of(pool_id, key)
+        mem_eq(@mine[0], @theirs[0], CONSENT_BYTES) == 1
+
+    # This record with the sealed object of `public` and `private` in it.
+    fn holding(
+        self: @TpmRecord, pcrs: PcrSet, public: [u8], private: [u8],
+    ) -> Result<TpmRecord, TpmError>
+        if public.len == 0 or private.len == 0 or private.len > BLOBS_MAX - public.len
+            return Err(TpmError.Malformed)
+        var out: TpmRecord = TpmRecord.with_consent(self.consent)
+        out.pcrs = pcrs
+        out.public_len = public.len
+        out.private_len = private.len
+        let room: [u8] = @out.blobs
+        room.copy_from(public)
+        room.from(public.len).copy_from(private)
+        Ok(out)
+
+    # True when a key is sealed in it.
+    pub fn is_sealed(self: @TpmRecord) -> bool
+        self.public_len > 0
+
+    fn public(self: @TpmRecord) -> [u8]
+        let all: [u8] = @self.blobs
+        all.to(self.public_len)
+
+    fn private(self: @TpmRecord) -> [u8]
+        let all: [u8] = @self.blobs
+        all.slice(self.public_len, self.public_len + self.private_len)
+
+    pub fn encode(self: @TpmRecord) -> [TPM_RECORD_BYTES]u8
+        var out: [TPM_RECORD_BYTES]u8 = [0; TPM_RECORD_BYTES]
+        let view: [u8] = @out
+        endian_write_u16_be(view, 0, RECORD_VERSION)
+        endian_write_u32_be(view, 2, self.pcrs.mask())
+        endian_write_u16_be(view, 6, self.public_len as u16)
+        endian_write_u16_be(view, 8, self.private_len as u16)
+        view.from(CONSENT_AT).copy_from(@self.consent)
+        view.from(RECORD_HEAD).copy_from(@self.blobs)
+        out
+
+    # The record in `bytes`, exactly TPM_RECORD_BYTES of them; BadRecord for
+    # anything `encode` does not write.
+    pub fn parse(bytes: [u8]) -> Result<TpmRecord, TpmError>
+        if bytes.len != TPM_RECORD_BYTES
+            return Err(TpmError.BadRecord)
+        match parse_record(bytes)
+            Some(record) => Ok(record)
+            None => Err(TpmError.BadRecord)
+
+fn consent_of(pool_id: [16]u8, key: @[32]u8) -> [CONSENT_BYTES]u8
+    let prk: [32]u8 = hkdf_sha256_extract(@pool_id, key)
+    let prk_view: [u8] = @prk
+    defer prk_view.secure_zero()
+    var out: [CONSENT_BYTES]u8 = [0; CONSENT_BYTES]
+    match hkdf_sha256_expand(prk, CONSENT_LABEL.as_bytes(), @out)
+        Ok(_) => pass
+        Err(_) => unreachable("32 bytes is within HKDF-SHA256's output bound")
+    out
+
+fn parse_record(bytes: [u8]) -> Option<TpmRecord>
+    var reader: ByteReader = ByteReader.new(bytes)
+    let version: u16 = reader.read_u16_be()?
+    let pcrs: PcrSet = PcrSet.of(reader.read_u32_be()?)
+    let public_len: u16 = reader.read_u16_be()?
+    let private_len: u16 = reader.read_u16_be()?
+    var consent: [CONSENT_BYTES]u8 = [0; CONSENT_BYTES]
+    let consent_view: [u8] = @consent
+    consent_view.copy_from(reader.take(CONSENT_BYTES)?)
+    let public: [u8] = reader.take(public_len as i64)?
+    let private: [u8] = reader.take(private_len as i64)?
+    if version != RECORD_VERSION or not reader.rest().is_zero()
+        return None
+    let empty: TpmRecord = TpmRecord.with_consent(consent)
+    if pcrs.mask() == 0 and public_len == 0 and private_len == 0
+        return Some(empty)
+    if not pcrs.is_valid()
+        return None
+    match empty.holding(pcrs, public, private)
+        Ok(record) => Some(record)
+        Err(_) => None
+
+# The digest PolicyPCR compares: the hash of the values `pcrs` hold now, in
+# order. NotMeasured when one was never extended, since any boot that measures
+# nothing has that value too.
+fn pcr_digest<L: TpmLink>(link: @&L, pcrs: PcrSet) -> Result<[32]u8, TpmError>
+    let selection: [10]u8 = pcrs.selection()
+    let wanted: [u8] = @selection
+    var command: TpmCommand = TpmCommand.plain(TPM_CC_PCR_READ)
+    command.put_bytes(wanted)
+    var room: [TPM_MAX_MESSAGE]u8 = [0; TPM_MAX_MESSAGE]
+    var answer: ByteReader = tpm_exchange(link, @&command, @room)?
+    let _: u32 = tpm_field<u32>(answer.read_u32_be())?          # the update counter
+    let given: [u8] = tpm_field<[u8]>(answer.take(wanted.len))?
+    let count: u32 = tpm_field<u32>(answer.read_u32_be())?
+    if not given.eq(@wanted) or count as i64 != pcrs.count()
+        return Err(TpmError.PcrMissing)
+    var hash: Sha256 = Sha256.new()
+    for _ in 0..pcrs.count()
+        let value: [u8] = tpm_sized(@&answer)?
+        if value.len != TPM_SHA256_BYTES
+            return Err(TpmError.Malformed)
+        if value.is_zero()
+            return Err(TpmError.NotMeasured)
+        hash.update(value)
+    Ok(hash.finish())
+
+# The policy digest a session has after one PolicyPCR of `pcrs` at `values`.
+fn policy_digest(pcrs: PcrSet, values: [32]u8) -> [32]u8
+    let fresh: [32]u8 = [0; 32]
+    let code: [4]u8 = [0, 0, 0x01, 0x7F]                # TPM_CC_POLICY_PCR
+    let selection: [10]u8 = pcrs.selection()
+    var hash: Sha256 = Sha256.new()
+    hash.update(@fresh)
+    hash.update(@code)
+    hash.update(@selection)
+    hash.update(@values)
+    hash.finish()
+
+# The storage key every sealed object is under. The same each time until the
+# TPM is cleared, so it takes no place in the TPM's own storage. The caller
+# flushes the handle.
+fn storage_key<L: TpmLink>(link: @&L) -> Result<u32, TpmError>
+    var command: TpmCommand = TpmCommand.with_password(TPM_CC_CREATE_PRIMARY, TPM_RH_OWNER)
+    command.put_u16(4)                                  # an empty password and no data
+    command.put_u32(0)
+    command.put_u16(STORAGE_PUBLIC_BYTES)
+    command.put_u16(TPM_ALG_ECC)
+    command.put_u16(TPM_ALG_SHA256)
+    command.put_u32(STORAGE_KEY_ATTRIBUTES)
+    command.put_u16(0)                                  # no policy
+    command.put_u16(TPM_ALG_AES)
+    command.put_u16(AES_KEY_BITS)
+    command.put_u16(TPM_ALG_CFB)
+    command.put_u16(TPM_ALG_NULL)                       # no signing scheme
+    command.put_u16(TPM_ECC_NIST_P256)
+    command.put_u16(TPM_ALG_NULL)                       # no KDF
+    command.put_u32(0)                                  # an empty x and y
+    put_creation(@&command)
+    var room: [TPM_MAX_MESSAGE]u8 = [0; TPM_MAX_MESSAGE]
+    var answer: ByteReader = tpm_exchange(link, @&command, @room)?
+    tpm_field<u32>(answer.read_u32_be())
+
+# No outside data, and no PCRs in the creation record.
+fn put_creation(command: @&TpmCommand)
+    command.put_u16(0)
+    command.put_u32(0)
+
+fn create_sealed<L: TpmLink>(
+    link: @&L, parent: u32, record: @TpmRecord, pcrs: PcrSet, policy: @[32]u8, key: @[32]u8,
+) -> Result<TpmRecord, TpmError>
+    var command: TpmCommand = TpmCommand.with_password(TPM_CC_CREATE, parent)
+    command.put_u16((4 + key.len) as u16)
+    command.put_u16(0)                                  # no password
+    command.put_sized(key)
+    command.put_u16(SEALED_PUBLIC_BYTES)
+    command.put_u16(TPM_ALG_KEYEDHASH)
+    command.put_u16(TPM_ALG_SHA256)
+    command.put_u32(SEALED_ATTRIBUTES)
+    command.put_sized(policy)
+    command.put_u16(TPM_ALG_NULL)                       # no scheme
+    command.put_u16(0)                                  # an empty unique
+    put_creation(@&command)
+    var room: [TPM_MAX_MESSAGE]u8 = [0; TPM_MAX_MESSAGE]
+    var answer: ByteReader = tpm_exchange(link, @&command, @room)?
+    let _: u32 = tpm_field<u32>(answer.read_u32_be())?          # the parameters' size
+    let private: [u8] = tpm_sized(@&answer)?
+    let public: [u8] = tpm_sized(@&answer)?
+    record.holding(pcrs, public, private)
+
+# `record`, a record of the pool `pool_id`, with that pool's `key` sealed in
+# it to the values `pcrs` hold now. NoConsent, the TPM not asked, when nobody
+# who had `key` made the record.
+pub fn tpm_seal<L: TpmLink>(
+    link: @&L, record: @TpmRecord, pool_id: [16]u8, pcrs: PcrSet, key: @[32]u8,
+) -> Result<TpmRecord, TpmError>
+    if not record.is_consented(pool_id, key)
+        return Err(TpmError.NoConsent)
+    let policy: [32]u8 = policy_digest(pcrs, pcr_digest(link, pcrs)?)
+    let parent: u32 = storage_key(link)?
+    let made: Result<TpmRecord, TpmError> = create_sealed(link, parent, record, pcrs, @policy, key)
+    tpm_flush(link, parent)
+    made
+
+fn load<L: TpmLink>(link: @&L, parent: u32, record: @TpmRecord) -> Result<u32, TpmError>
+    var command: TpmCommand = TpmCommand.with_password(TPM_CC_LOAD, parent)
+    command.put_sized(record.private())
+    command.put_sized(record.public())
+    var room: [TPM_MAX_MESSAGE]u8 = [0; TPM_MAX_MESSAGE]
+    var answer: ByteReader = tpm_exchange(link, @&command, @room)?
+    tpm_field<u32>(answer.read_u32_be())
+
+# A policy session. It is neither salted nor bound and no HMAC is made with
+# it, so its nonce protects nothing and is only as long as the TPM demands.
+fn policy_session<L: TpmLink>(link: @&L) -> Result<u32, TpmError>
+    let nonce: [16]u8 = [0; 16]
+    var command: TpmCommand = TpmCommand.plain(TPM_CC_START_AUTH_SESSION)
+    command.put_u32(TPM_RH_NULL)
+    command.put_u32(TPM_RH_NULL)
+    command.put_sized(@nonce)
+    command.put_u16(0)                                  # no salt
+    command.put_u8(TPM_SE_POLICY)
+    command.put_u16(TPM_ALG_NULL)                       # no parameter encryption
+    command.put_u16(TPM_ALG_SHA256)
+    var room: [128]u8 = [0; 128]
+    var answer: ByteReader = tpm_exchange(link, @&command, @room)?
+    tpm_field<u32>(answer.read_u32_be())
+
+fn unseal_in<L: TpmLink>(
+    link: @&L, object: u32, session: u32, pcrs: PcrSet,
+) -> Result<SealedKey, TpmError>
+    var policy: TpmCommand = TpmCommand.plain(TPM_CC_POLICY_PCR)
+    policy.put_u32(session)
+    policy.put_u16(0)                                   # the PCRs' values as they are
+    let selection: [10]u8 = pcrs.selection()
+    policy.put_bytes(@selection)
+    var room: [128]u8 = [0; 128]
+    let secret_room: [u8] = @room
+    defer secret_room.secure_zero()
+    tpm_exchange(link, @&policy, secret_room)?
+    var command: TpmCommand = TpmCommand.with_policy(TPM_CC_UNSEAL, object, session)
+    var answer: ByteReader = tpm_exchange(link, @&command, secret_room)?
+    let _: u32 = tpm_field<u32>(answer.read_u32_be())?          # the parameters' size
+    let data: [u8] = tpm_sized(@&answer)?
+    tpm_field<SealedKey>(SealedKey.copied(data))
+
+fn unseal_object<L: TpmLink>(
+    link: @&L, object: u32, pcrs: PcrSet,
+) -> Result<SealedKey, TpmError>
+    let session: u32 = policy_session(link)?
+    let key: Result<SealedKey, TpmError> = unseal_in(link, object, session, pcrs)
+    tpm_flush(link, session)
+    key
+
+# The key sealed in `record`. BootChanged when the PCRs moved since, NotSealed
+# for a record that holds none.
+pub fn tpm_unseal<L: TpmLink>(link: @&L, record: @TpmRecord) -> Result<SealedKey, TpmError>
+    if not record.is_sealed()
+        return Err(TpmError.NotSealed)
+    let parent: u32 = storage_key(link)?
+    let loaded: Result<u32, TpmError> = load(link, parent, record)
+    tpm_flush(link, parent)
+    let object: u32 = loaded?
+    let key: Result<SealedKey, TpmError> = unseal_object(link, object, record.pcrs)
+    tpm_flush(link, object)
+    key

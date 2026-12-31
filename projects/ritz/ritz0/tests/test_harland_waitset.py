@@ -1028,6 +1028,20 @@ def test_poll_looks_and_parks_on_its_callers_cpu():
     assert "tty_console_wait" not in code
 
 
+def test_a_tpm_answer_goes_only_to_a_buffer_still_mapped():
+    """A TPM takes milliseconds to answer, and a revoke on another CPU may
+    unmap the caller's shm buffer meanwhile: asked with IF off, and before
+    the copy. The record PoolTpmStore takes is copied in before its wait."""
+    code = (KERNEL_SRC / "syscall" / "runtime" / "blockkey.ritz").read_text() + "# end\n"
+    tell = _fn_body(code, "tpm_tell")
+    steps = ["disable_interrupts(", "uptr_still_mapped(", "user_copy(", "enable_interrupts("]
+    assert [tell.index(s) for s in steps] == sorted(tell.index(s) for s in steps), tell
+    transact = _fn_body(code, "sys_tpm_transact_handler")
+    assert "user_copy(" not in transact[transact.index("tpm_command("):], transact
+    store = _fn_body(code, "sys_pool_tpm_store_handler")
+    assert "rdi" not in store[store.index("kfs_pool_tpm_store("):], store
+
+
 def test_a_pty_change_names_its_pty():
     """pty_changed wakes the readers, writers and pollers of one pty, and an
     exit notifies each pty the process held."""

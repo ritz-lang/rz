@@ -1,0 +1,70 @@
+# Who may use the TPM, and when (docs/FULL_DISK_ENCRYPTION.md, "Unlock by TPM")
+#
+# A key sealed to a measured boot is given to whatever asks while the PCRs
+# hold that boot's values. So the kernel finishes the measurement with the
+# system it runs, lets the unlock client ask only while the storage pool waits
+# for its key, and then moves the PCR on, which no reset short of a new boot
+# undoes: a program that takes the machine over later gets nothing.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { Sha256 }
+import ritzlib.strview { StrView }
+import boot_abi.measure { MEASURED_PCR }
+import cryptosec.tpm_wire { TpmError, TpmLink, pcr_extend }
+
+# What each extend by the kernel is the hash of, before any value: no two of
+# them can be mistaken for each other.
+const SYSTEM_TAG: StrView = "harland system"
+const NO_SYSTEM_TAG: StrView = "harland no system"
+const CLOSED_TAG: StrView = "harland closed"
+
+# How this boot was measured, and what it is about to do with the TPM.
+pub struct BootState
+    measured: bool              # the loader measured all it read
+    system: Option<[32]u8>      # the hash the root pool's running system is under
+    waiting: bool               # the storage pool waits for its key
+
+pub enum GateState
+    Open
+    Closed
+
+# Why the gate did not open.
+pub enum GateRefusal
+    Unmeasured
+    NotWaiting
+    Tpm(TpmError)
+
+fn digest_of(tag: StrView, value: [u8]) -> [32]u8
+    var hash: Sha256 = Sha256.new()
+    hash.update(tag.as_bytes())
+    hash.update(value)
+    hash.finish()
+
+# The digest that says which system this boot runs, or that it runs none.
+fn system_digest(system: @Option<[32]u8>) -> [32]u8
+    let none: [0]u8 = []
+    match system
+        Some(root) => digest_of(SYSTEM_TAG, @root)
+        None => digest_of(NO_SYSTEM_TAG, @none)
+
+# Finish the measurement of `boot`. Ok when the unlock client may use the TPM
+# from now on; the PCR is moved on when it may not.
+pub fn gate_open<L: TpmLink>(link: @&L, boot: @BootState) -> Result<(), GateRefusal>
+    if not boot.measured
+        return Err(GateRefusal.Unmeasured)
+    let system: [32]u8 = system_digest(@boot.system)
+    match pcr_extend(link, MEASURED_PCR, @system)
+        Ok(_) => pass
+        Err(why) => return Err(GateRefusal.Tpm(why))
+    if boot.waiting
+        return Ok(())
+    match gate_close(link)
+        Ok(_) => Err(GateRefusal.NotWaiting)
+        Err(why) => Err(GateRefusal.Tpm(why))
+
+# Move the PCR past every value a key is sealed to.
+pub fn gate_close<L: TpmLink>(link: @&L) -> Result<(), TpmError>
+    let none: [0]u8 = []
+    let digest: [32]u8 = digest_of(CLOSED_TAG, @none)
+    pcr_extend(link, MEASURED_PCR, @digest)

@@ -1,0 +1,96 @@
+# pool_tpm: whether a sealed pool's TPM may open it, and the key it sealed
+# (docs/GOLIATH2_FORMAT.md section 12.1)
+#
+# The choice is the owner's: `pool_tpm_on` takes the machine key, whose mark
+# it leaves in the record (cryptosec tpm_seal). It seals nothing, since the
+# pool may be made on another computer; the unlock client seals the key once
+# the pool has been opened by passphrase on the one that boots it. The
+# passphrase and the recovery code open the pool as before.
+
+import ritzlib.result { Result }
+import ritzlib.string { String, string_with_cap }
+import cryptosec.fde_header { Header, HeaderError, MasterKey }
+import cryptosec.tpm_seal { TpmRecord }
+import cryptosec.tpm_wire { TpmError }
+import goliath.label { PoolLabel }
+import goliath.pool { PoolError, pool_relabel_durably }
+import goliath.pool_key { MachineKey }
+import goliath.pool_mount { MountError, pool_label }
+import goliath.uberblock_ring { LabelDevice }
+
+# Why a pool's TPM record was not changed.
+pub enum PoolTpmError
+    Label(MountError)           # no label could be read
+    NotSealed                   # the pool has no machine key
+    NoKeyslot                   # nothing would open it once the TPM does not
+    Header(HeaderError)         # damaged keyslots, or not this pool's machine key
+    Off                         # the pool does not use its TPM
+    Record(TpmError)            # the bytes to write are no record
+    Write(PoolError)            # a label could not be written
+
+impl PoolTpmError
+    # One line naming why.
+    pub fn message(self: @PoolTpmError) -> String
+        var out: String = string_with_cap(64)
+        match *self
+            PoolTpmError.Label(why) => format_into(@&out, "{why.message().as_view()}")
+            PoolTpmError.NotSealed => format_into(@&out, "the pool is not sealed")
+            PoolTpmError.NoKeyslot =>
+                format_into(@&out, "the pool has no passphrase to fall back on")
+            PoolTpmError.Header(why) => format_into(@&out, "keyslots: {why.message()}")
+            PoolTpmError.Off => format_into(@&out, "the pool does not use a TPM")
+            PoolTpmError.Record(why) => format_into(@&out, "{why.message()}")
+            PoolTpmError.Write(why) => format_into(@&out, "{why.message().as_view()}")
+        out
+
+fn label_on<D: LabelDevice>(devs: [D]) -> Result<PoolLabel, PoolTpmError>
+    match pool_label<D>(devs)
+        Ok(label) => if label.is_encrypted() then Ok(label) else Err(PoolTpmError.NotSealed)
+        Err(why) => Err(PoolTpmError.Label(why))
+
+fn write<D: LabelDevice>(dev: @&D, label: @PoolLabel) -> Result<(), PoolTpmError>
+    match pool_relabel_durably<D>(dev, label)
+        Ok(_) => Ok(())
+        Err(why) => Err(PoolTpmError.Write(why))
+
+# Ok when `key` is the machine key the keyslots of `label` wrap.
+fn check_key(label: @PoolLabel, key: @MachineKey) -> Result<(), PoolTpmError>
+    if not label.has_keyslots()
+        return Err(PoolTpmError.NoKeyslot)
+    let master: MasterKey = MasterKey.from_bytes(key.bytes)
+    let header: Header = match label.keyslot_header()
+        Ok(h) => h
+        Err(why) => return Err(PoolTpmError.Header(why))
+    match header.check_master(@master)
+        Ok(_) => Ok(())
+        Err(why) => Err(PoolTpmError.Header(why))
+
+# Let the TPM of the computer that boots the pool on `devs` open it. `key` is
+# the pool's machine key. A key sealed before is forgotten.
+pub fn pool_tpm_on<D: LabelDevice>(devs: [D], key: @MachineKey) -> Result<(), PoolTpmError>
+    for d in 0..devs.len
+        let label: PoolLabel = label_on<D>(devs[d..d + 1])?
+        check_key(@label, key)?
+        let waiting: TpmRecord = TpmRecord.waiting(label.pool_id, @key.bytes)
+        write<D>(@&devs[d], @label.with_tpm(@waiting))?
+    Ok(())
+
+# Only a passphrase or a recovery code opens the pool on `devs` from now on.
+pub fn pool_tpm_off<D: LabelDevice>(devs: [D]) -> Result<(), PoolTpmError>
+    for d in 0..devs.len
+        let label: PoolLabel = label_on<D>(devs[d..d + 1])?
+        write<D>(@&devs[d], @label.without_tpm())?
+    Ok(())
+
+# Put the record `bytes` hold in place of the one the pool on `devs` has. Off,
+# nothing written, for a pool without one.
+pub fn pool_tpm_store<D: LabelDevice>(devs: [D], bytes: [u8]) -> Result<(), PoolTpmError>
+    let record: TpmRecord = match TpmRecord.parse(bytes)
+        Ok(r) => r
+        Err(why) => return Err(PoolTpmError.Record(why))
+    for d in 0..devs.len
+        let label: PoolLabel = label_on<D>(devs[d..d + 1])?
+        if not label.wants_tpm()
+            return Err(PoolTpmError.Off)
+        write<D>(@&devs[d], @label.with_tpm(@record))?
+    Ok(())

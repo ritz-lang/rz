@@ -1,0 +1,106 @@
+# When the TPM is open: only on a measured boot whose storage waits for its
+# key, with the running system in the PCR first, and never again once closed.
+
+import ritzlib.endian { endian_write_u16_be, endian_write_u32_be }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import cryptosec.tpm_wire { TpmLink, TpmLinkError }
+import drivers.tpm.gate { BootState, GateRefusal, gate_close, gate_open }
+
+const PCR_AT: i64 = 13                  # PCR_Extend's handle, its low byte
+const DIGEST_AT: i64 = 33
+
+struct Digest
+    bytes: [32]u8
+
+# A TPM that notes the digest of each PCR_Extend.
+struct FakeLink
+    broken: bool
+    pcrs: Vec<u8>
+    digests: Vec<Digest>
+
+fn link() -> FakeLink
+    FakeLink { broken: false, pcrs: vec_new<u8>(), digests: vec_new<Digest>() }
+
+impl TpmLink for FakeLink
+    fn transact(self: @&FakeLink, command: [u8], response: [u8]) -> Result<i64, TpmLinkError>
+        if self.broken
+            return Err(TpmLinkError.Timeout)
+        var digest: Digest = Digest { bytes: [0; 32] }
+        for i in 0..32
+            digest.bytes[i] = command[DIGEST_AT + i]
+        self.pcrs.push(command[PCR_AT])
+        self.digests.push(digest)
+        endian_write_u16_be(response, 0, 0x8002)
+        endian_write_u32_be(response, 2, 10)
+        endian_write_u32_be(response, 6, 0)
+        Ok(10)
+
+fn boot(system: Option<[32]u8>) -> BootState
+    BootState { measured: true, system: system, waiting: true }
+
+# The digest a boot of `system` extends.
+[[test_helper]]
+fn extended_for(system: Option<[32]u8>) -> Digest
+    var tpm: FakeLink = link()
+    assert gate_open(@&tpm, @boot(system)).is_ok(), "open"
+    assert tpm.digests.len() == 1, "one extend"
+    assert tpm.pcrs[0] == 9, "of PCR 9"
+    tpm.digests[0]
+
+fn is_same(a: Digest, b: Digest) -> bool
+    for i in 0..32
+        if a.bytes[i] != b.bytes[i]
+            return false
+    true
+
+[[test]]
+fn test_gate_measures_the_system_that_runs() -> i32
+    let one: Digest = extended_for(Some([1; 32]))
+    assert is_same(one, extended_for(Some([1; 32]))), "the same system, the same value"
+    assert not is_same(one, extended_for(Some([2; 32]))), "another system"
+    assert not is_same(one, extended_for(None)), "no system: the rescue shell"
+    0
+
+[[test]]
+fn test_gate_stays_shut_on_an_unmeasured_boot() -> i32
+    var tpm: FakeLink = link()
+    match gate_open(@&tpm, @BootState { measured: false, system: None, waiting: true })
+        Ok(_) => assert false, "shut"
+        Err(why) =>
+            match why
+                GateRefusal.Unmeasured => pass
+                _ => assert false, "Unmeasured"
+    0
+
+[[test]]
+fn test_gate_moves_the_pcr_on_when_nothing_waits() -> i32
+    var tpm: FakeLink = link()
+    match gate_open(@&tpm, @BootState { measured: true, system: None, waiting: false })
+        Ok(_) => assert false, "shut"
+        Err(why) =>
+            match why
+                GateRefusal.NotWaiting => pass
+                _ => assert false, "NotWaiting"
+    assert tpm.digests.len() == 2, "the system, then the end"
+    0
+
+[[test]]
+fn test_gate_stays_shut_when_the_tpm_fails() -> i32
+    var tpm: FakeLink = link()
+    tpm.broken = true
+    match gate_open(@&tpm, @boot(None))
+        Ok(_) => assert false, "the system was not measured"
+        Err(why) =>
+            match why
+                GateRefusal.Tpm(_) => pass
+                _ => assert false, "Tpm"
+    0
+
+[[test]]
+fn test_gate_close_is_no_systems_value() -> i32
+    var tpm: FakeLink = link()
+    assert gate_close(@&tpm).is_ok(), "closed"
+    assert not is_same(tpm.digests[0], extended_for(None)), "not the rescue shell's"
+    0

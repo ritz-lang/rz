@@ -1,0 +1,68 @@
+# fuzz/tpm.ritz - the TPM record of a pool's label, and a TPM's answers,
+# against arbitrary bytes.
+#
+# The record comes from a disk anyone may have written, and the answers from a
+# device that may be broken: each gives a named error or a value, and never
+# traps, reads out of bounds or loops.
+import ritzlib.endian { endian_write_u32_be }
+import ritzlib.result { Result }
+import cryptosec.tpm_seal { TPM_RECORD_BYTES, TpmRecord, tpm_seal, tpm_unseal }
+import cryptosec.tpm_wire { PcrSet, TpmLink, TpmLinkError }
+
+const HEADER_BYTES: i64 = 10
+const SIZE_AT: i64 = 2
+const CODE_AT: i64 = 6
+const PCRS: u32 = 0x295
+const POOL_ID: [16]u8 = [0x31; 16]
+const KEY: [32]u8 = [0x42; 32]
+# More than either operation sends, each command retried.
+const MAX_COMMANDS: i64 = 200
+
+# A TPM that answers every command with the same bytes. `is_framed` gives
+# them a header that says success and their own length, so the campaign gets
+# past the first check.
+struct Parrot
+    answer: [u8]
+    is_framed: bool
+    commands: i64
+
+impl TpmLink for Parrot
+    fn transact(self: @&Parrot, command: [u8], response: [u8]) -> Result<i64, TpmLinkError>
+        self.commands += 1
+        let said: [u8] = self.answer.to(response.len)
+        response.copy_from(said)
+        if self.is_framed and said.len >= HEADER_BYTES
+            endian_write_u32_be(response, SIZE_AT, said.len as u32)
+            endian_write_u32_be(response, CODE_AT, 0)
+        Ok(said.len)
+
+fn is_same(a: [u8], b: [u8]) -> bool
+    a.eq(@b)
+
+# A record that parses is written back as it was.
+[[fuzz]]
+fn fuzz_tpm_record(input: [u8]) -> i32
+    match TpmRecord.parse(input)
+        Ok(record) =>
+            let back: [TPM_RECORD_BYTES]u8 = record.encode()
+            if is_same(@back, input) then 0 else 1
+        Err(_) => 0
+
+[[fuzz]]
+fn fuzz_tpm_answers(input: [u8]) -> i32
+    let key: [32]u8 = KEY
+    let waiting: TpmRecord = TpmRecord.waiting(POOL_ID, @key)
+    for is_framed in [false, true]
+        var tpm: Parrot = Parrot { answer: input, is_framed: is_framed, commands: 0 }
+        match tpm_seal(@&tpm, @waiting, POOL_ID, PcrSet.of(PCRS), @key)
+            Ok(_) => pass
+            Err(_) => pass
+        match TpmRecord.parse(input.to(TPM_RECORD_BYTES))
+            Ok(record) =>
+                match tpm_unseal(@&tpm, @record)
+                    Ok(_) => pass
+                    Err(_) => pass
+            Err(_) => pass
+        if tpm.commands > MAX_COMMANDS
+            return 1
+    0

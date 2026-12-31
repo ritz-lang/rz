@@ -28,6 +28,7 @@ import goliath.dataset_key { DatasetKey, DatasetKeyError }
 import goliath.snapshot_item { SnapshotId }
 import goliath.pool_key { MachineKey, MACHINE_KEY_LEN }
 import goliath.pool_keyslots { PoolKeyslotError, pool_keyslots_write, pool_unlock }
+import goliath.pool_tpm { PoolTpmError, pool_tpm_off, pool_tpm_on }
 import cryptosec.fde_format { FdeFormatError, PoolKeyslots, pool_keyslots }
 import cryptosec.fde_header { KdfParams, MasterKey }
 import cryptosec.fde_recovery { RecoveryCode }
@@ -74,6 +75,7 @@ pub enum ImageError
     KeyFile(i64)                # the key file's length, read up to a byte past a key's
     PassphraseFile              # the passphrase file is not one line the unlock prompt takes
     Keyslots(PoolKeyslotError)  # the pool's keyslots did not open, or were not written
+    Tpm(PoolTpmError)           # the pool's TPM record was not changed
     Seal(FdeFormatError)        # the keyslots could not be made
     Random(Errno)               # the host gave no randomness for a salt or a key
     Salvage(SalvageError)       # a salvage stopped
@@ -115,6 +117,7 @@ impl ImageError
                 format_into(@&out, "the passphrase file is not one line of 1 to ")
                 format_into(@&out, "{MAX_PASSPHRASE_BYTES} printable bytes")
             ImageError.Keyslots(why) => format_into(@&out, "{why.message().as_view()}")
+            ImageError.Tpm(why) => format_into(@&out, "{why.message().as_view()}")
             ImageError.Seal(why) => format_into(@&out, "{why.describe().as_view()}")
             ImageError.Random(why) =>
                 format_into(@&out, "no randomness for a key or its salt (errno {why.code()})")
@@ -140,9 +143,12 @@ fn pool_step<T>(r: Result<T, PoolError>) -> Result<T, ImageError>
         Err(why) => Err(ImageError.Pool(why))
 
 fn open_all(paths: [StrView]) -> Result<Vec<ImageDevice>, ImageError>
+    open_each(paths, Access.ReadOnly)
+
+fn open_each(paths: [StrView], access: Access) -> Result<Vec<ImageDevice>, ImageError>
     var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
     for path in paths
-        match ImageDevice.open(path, Access.ReadOnly)
+        match ImageDevice.open(path, access)
             Ok(dev) => devs.push(dev)
             Err(why) => return Err(ImageError.File(why))
     Ok(devs)
@@ -274,14 +280,26 @@ pub fn image_format_locked(
         Err(why) => return Err(ImageError.Seal(why))
     let key: MachineKey = MachineKey.new(secret)
     image_format(paths, bytes, opts, Some(@key))?
-    var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
-    for path in paths
-        match ImageDevice.open(path, Access.ReadWrite)
-            Ok(dev) => devs.push(dev)
-            Err(why) => return Err(ImageError.File(why))
+    let devs: Vec<ImageDevice> = open_each(paths, Access.ReadWrite)?
     match pool_keyslots_write<ImageDevice>(span_from_vec<ImageDevice>(@devs), @slots.header)
         Ok(_) => Ok(slots.recovery_code)
         Err(why) => Err(ImageError.Keyslots(why))
+
+# Whether the TPM of the computer that boots a pool may open it.
+pub enum TpmUse
+    On
+    Off
+
+# Set that for the pool on the images at `paths`, whose machine key is `key`.
+pub fn image_tpm(paths: [StrView], use: TpmUse, key: @MachineKey) -> Result<(), ImageError>
+    let devs: Vec<ImageDevice> = open_each(paths, Access.ReadWrite)?
+    let set: [ImageDevice] = span_from_vec<ImageDevice>(@devs)
+    let done: Result<(), PoolTpmError> = match use
+        TpmUse.On => pool_tpm_on<ImageDevice>(set, key)
+        TpmUse.Off => pool_tpm_off<ImageDevice>(set)
+    match done
+        Ok(_) => Ok(())
+        Err(why) => Err(ImageError.Tpm(why))
 
 # Every fault on the pool whose devices are the images at `paths`.
 pub fn image_check(paths: [StrView], key: Option<@MachineKey>) -> Result<Vec<Finding>, ImageError>

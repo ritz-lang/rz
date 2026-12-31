@@ -65,7 +65,10 @@ Does not protect against:
   handling.
 - **A replaced boot image.** The loader, kernel and initramfs are on the
   unencrypted ESP. FDE cannot tell a modified kernel from the real one.
-  That needs a signature or measured boot, not encryption.
+  That needs a signature or measured boot, not encryption. A Goliath 2
+  pool opened by TPM has the second: a changed boot does not get the key
+  ("Unlock by TPM"). Someone who types the passphrase into a changed boot
+  has given it away.
 - **Rollback.** Returning the whole device to an older valid state is not
   detected without an anchor outside the device (a TPM counter or a
   remembered root). Same limit as Goliath 2 §6.16.
@@ -90,7 +93,8 @@ passphrase ──Argon2id(salt, params)──► KEK (32 B, in the unlock client
 
 - The **master key** is random at format time and never changes. Every
   keyslot wraps the same master key under a different credential:
-  passphrase, key file, printed recovery code, and later a TPM-sealed key.
+  passphrase, key file, printed recovery code. A Goliath 2 pool may also
+  leave its key with the TPM ("Unlock by TPM"), beside its keyslots.
   Removing a credential removes its slot; it does not re-encrypt data.
 - **Argon2id** derives the KEK in userspace, where there is a heap for
   its 64 MiB working set and time to calibrate. Parameters are stored in
@@ -277,6 +281,78 @@ re-keyed. `storage-format` never formats an encrypted volume.
 
 Until Goliath 2's per-owner encryption lands, the pool sits on the crypt
 layer like a Goliath 1 image would.
+
+### Unlock by TPM
+
+A Goliath 2 pool may be opened by the computer's TPM 2.0 with nobody typing.
+Its owner turns that on with the passphrase or the key:
+
+```
+goliath2 tpm on DISK --passphrase-file FILE     # and `tpm off` to undo it
+```
+
+The next boot still asks for the passphrase, and seals the machine key to
+itself. Every later boot *like that one* opens the pool; any other asks for
+the passphrase, says why, and seals the key again. The keyslots are not
+touched, so the passphrase and the recovery code always work.
+
+**What a boot is.** The key is sealed with a TPM policy over five registers
+(PCRs) of the SHA-256 bank. A PCR can only be extended: its new value is the
+hash of the old one and a measurement, and nothing but a reset takes it back.
+
+| PCR | Extended by | With |
+|---:|---|---|
+| 0, 2 | firmware | itself; the drivers it loaded from devices |
+| 4, 7 | firmware | Harland's loader; Secure Boot's keys and state |
+| 9 | the loader | the kernel, the initramfs, the command line, and a manifest of their sizes and the boot flags (`boot_abi/src/measure.ritz`) |
+| 9 | the kernel | the hash the running system's tree is under in the root pool, which every block the boot reads from it is checked against, or that no root pool mounted (`kernel/src/drivers/tpm/gate.ritz`) |
+
+The loader measures each file from the memory it read it into, before using it,
+through the firmware's `EFI_TCG2_PROTOCOL`, and tells the kernel only when all
+of them were measured. A PCR that nobody extended is refused at sealing, so a
+firmware that does not measure cannot be sealed to.
+
+**Who may ask.** The PCRs hold the right values for as long as the machine
+runs, so a program that took it over later could ask for the key. The kernel
+therefore opens the TPM only on a measured boot whose storage pool waits for
+its key, only to the unlock client (`CAP_TYPE_BLOCK` with WRITE), and extends
+PCR 9 once more when the pool mounts, before the client's call returns: from
+then on the TPM itself refuses, whoever asks. A boot where nothing waits
+extends it at once.
+
+**The record.** The sealed key lies in each of the pool's labels
+([`GOLIATH2_FORMAT.md`](../../goliath/docs/GOLIATH2_FORMAT.md) section 12.1),
+with its owner's *consent*: HKDF-SHA256 over the pool id and the machine key.
+A label can be rewritten by anyone who holds the disk, who could set the TPM's
+bit on a pool whose owner wants the passphrase asked, and wait for it to be
+typed once. Without the machine key they cannot make the consent, and no key
+is sealed into a record without it.
+
+**The parts.** `cryptosec/lib/tpm_wire.ritz` and `tpm_seal.ritz` are the
+commands and the record; `kernel/src/drivers/tpm/` finds the TPM through
+ACPI's `TPM2` table and drives its Command Response Buffer (start method 7,
+QEMU's `tpm-crb` and the firmware TPMs of PCs); `TpmTransact` (`0xB1A`)
+carries one command, and `PoolTpmStore` (`0xB1B`) stores the record;
+`prism/src/fde_tpm.ritz` is the unlock client's half. The boot test is
+`make -C projects/indium tpm-boot-test`.
+
+**What it does not protect against:**
+
+- **A machine that boots as it should.** Whoever has it whole gets as far as
+  the login. Homes stay locked under their users' keys ([`USERS.md`](USERS.md)).
+- **A probe on the bus** of a TPM that is a chip of its own: the key crosses
+  it in the clear. A firmware TPM has no such bus.
+- **An old disk put back.** A record still opens on the boot it was sealed
+  to: after `tpm off`, or beside the older kernel and root pool it was made
+  with. To take a key back from the TPM for good, clear the TPM in the
+  firmware's setup.
+- **A pool swapped for another.** The attacker's pool opens with the
+  attacker's key; the owner's key is not in it.
+
+**Limits.** An update of the kernel, the initramfs, the root pool or the
+firmware is a changed boot, so the reboot after it asks for the passphrase
+once. A TPM on the older FIFO interface is not driven, and the pool asks. An
+encrypted Goliath 1 volume, which first-boot setup makes, has no TPM record.
 
 ### First mount
 

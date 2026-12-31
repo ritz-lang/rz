@@ -5,6 +5,7 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import ritzlib.endian { endian_write_u64_le }
+import cryptosec.tpm_seal { TPM_RECORD_BYTES, TpmRecord }
 import goliath.format { FormatError, BLOCK_SIZE, HASH_LEN, MIN_DEVICE_BYTES }
 import goliath.ref { HASH_ALG_BLAKE2B, HASH_ALG_BLAKE3 }
 import goliath.label {
@@ -12,9 +13,9 @@ import goliath.label {
     LABEL_MAGIC_OFF, LABEL_VERSION_OFF, LABEL_HASH_ALG_OFF, LABEL_PAD_OFF, LABEL_COMPAT_OFF,
     LABEL_RO_COMPAT_OFF, LABEL_INCOMPAT_OFF, LABEL_POOL_ID_OFF, LABEL_DEVICE_ID_OFF,
     LABEL_DEVICE_BYTES_OFF, LABEL_CHUNK_BLOCKS_OFF, LABEL_HASH_OFF, LABEL_KEYSLOTS_OFF,
-    LABEL_KEYSLOTS_LEN, LABEL_END,
+    LABEL_KEYSLOTS_LEN, LABEL_TPM_OFF, LABEL_END,
     KNOWN_INCOMPAT, FEATURE_ENCRYPTION, FEATURE_COMMIT_MARKERS, FEATURE_DATASETS, FEATURE_SNAPSHOTS,
-    FEATURE_SYSTEM_DATASETS, FEATURE_CLONES, FEATURE_NODE_GROUPS,
+    FEATURE_SYSTEM_DATASETS, FEATURE_CLONES, FEATURE_NODE_GROUPS, FEATURE_TPM,
     label_decode, label_verify
 }
 
@@ -38,6 +39,7 @@ fn sample() -> PoolLabel
         chunk_blocks: 65536,
         hash: hb,
         keyslots: [0; LABEL_KEYSLOTS_LEN],
+        tpm: [0; TPM_RECORD_BYTES],
     }
 
 # `l` encoded into `out`. Fails the calling test when it does not.
@@ -91,7 +93,8 @@ fn test_label_layout_is_normative() -> i32
     assert LABEL_CHUNK_BLOCKS_OFF == 72, "chunk size"
     assert LABEL_HASH_OFF == 80, "hash"
     assert LABEL_KEYSLOTS_OFF == 112, "keyslots"
-    assert LABEL_END == 924, "the block is zero from here"
+    assert LABEL_TPM_OFF == 924, "TPM record"
+    assert LABEL_END == 1436, "the block is zero from here"
     assert MIN_CHUNK_BLOCKS == 4096, "16 MiB"
     assert MAX_LABEL_CHUNK_BLOCKS == 131072, "512 MiB, four bitmap pages"
     assert FEATURE_ENCRYPTION == 1, "encryption is incompatible feature bit 0"
@@ -101,7 +104,8 @@ fn test_label_layout_is_normative() -> i32
     assert FEATURE_SYSTEM_DATASETS == 16, "system datasets are incompatible feature bit 4"
     assert FEATURE_CLONES == 32, "clones are incompatible feature bit 5"
     assert FEATURE_NODE_GROUPS == 64, "node groups are incompatible feature bit 6"
-    assert KNOWN_INCOMPAT == 127, "the seven defined"
+    assert FEATURE_TPM == 128, "a TPM record is incompatible feature bit 7"
+    assert KNOWN_INCOMPAT == 255, "the eight defined"
     0
 
 [[test]]
@@ -174,7 +178,7 @@ fn test_label_encode_refuses_what_decode_would() -> i32
     assert l.encode(@out).is_ok(), "the clones feature"
     l.incompat = FEATURE_NODE_GROUPS
     assert l.encode(@out).is_ok(), "the node groups feature"
-    l.incompat = 128
+    l.incompat = 256
     assert l.encode(@out).is_err(), "an unknown incompatible feature"
     l = sample()
     l.chunk_blocks = 3
@@ -275,10 +279,50 @@ fn test_label_decode_refuses_reserved_bytes() -> i32
     assert label_decode(@out).is_ok(), "which a sealed pool's label may hold"
     out[LABEL_KEYSLOTS_OFF] = 0
     out[LABEL_END] = 1
-    assert refuses(@out, "Reserved"), "the first byte past the keyslots"
+    assert refuses(@out, "Reserved"), "the first byte past the TPM record"
     out[LABEL_END] = 0
     out[LABEL_BLOCK_SIZE - 1] = 1
     assert refuses(@out, "Reserved"), "the block's last byte"
+    0
+
+[[test]]
+fn test_label_tpm_record_needs_its_bit_and_a_sealed_pool() -> i32
+    let l = sample()
+    var out: [4096]u8
+    encoded(@l, @out)
+    out[LABEL_INCOMPAT_OFF] = FEATURE_TPM as u8
+    assert refuses(@out, "Reserved"), "a plain pool has no key to seal"
+    out[LABEL_INCOMPAT_OFF] = FEATURE_ENCRYPTION as u8
+    out[LABEL_TPM_OFF] = 1
+    assert refuses(@out, "Reserved"), "a record without its feature bit"
+    out[LABEL_INCOMPAT_OFF] = (FEATURE_ENCRYPTION | FEATURE_TPM) as u8
+    match label_decode(@out)
+        Ok(got) =>
+            assert got.wants_tpm(), "the pool uses its TPM"
+            assert got.tpm[0] == 1, "the record's bytes"
+            assert got.tpm_record().is_err(), "which are no record"
+            assert not got.without_tpm().wants_tpm(), "and can be dropped"
+            encoded(@got.without_tpm(), @out)
+        Err(_) =>
+            assert false, "a sealed pool with a TPM record decodes"
+    assert out[LABEL_TPM_OFF] == 0, "dropped with its bytes"
+    0
+
+[[test]]
+fn test_label_with_tpm_waits_for_a_key() -> i32
+    var l = sample()
+    l.incompat = FEATURE_ENCRYPTION
+    var out: [4096]u8
+    let key: [32]u8 = [0x5A; 32]
+    encoded(@l.with_tpm(@TpmRecord.waiting(l.pool_id, @key)), @out)
+    match label_decode(@out)
+        Ok(got) =>
+            assert got.wants_tpm(), "the bit"
+            match got.tpm_record()
+                Ok(record) => assert not record.is_sealed(), "nothing sealed"
+                Err(_) => assert false, "the record parses"
+        Err(_) =>
+            assert false, "decodes"
     0
 
 [[test]]

@@ -234,6 +234,15 @@ expect g2_kdf_word    nonzero 'is a number'      -- "$G2" format "$TMP/no.img" -
 [ ! -e "$TMP/no.img" ] && echo "ok: g2_pass_refused_early" || fail "g2_pass_refused_early: an image was made"
 if grep -aFq -e 'correct horse' -f "$TMP/code" "$TMP/locked.img"; then fail "g2_pass_no_leak: a credential is in the image"
 else echo "ok: g2_pass_no_leak"; fi
+# The TPM choice needs the pool's key, and leaves the passphrase working.
+expect g2_tpm_wrong   nonzero 'wrong passphrase' -- "$G2" tpm on "$TMP/locked.img" --passphrase-file "$TMP/badpass"
+expect g2_tpm_nokey   nonzero 'needs --pass'     -- "$G2" tpm on "$TMP/locked.img"
+expect g2_tpm_word    nonzero 'on or off'        -- "$G2" tpm maybe "$TMP/locked.img" --passphrase-file "$TMP/pass"
+expect g2_tpm_on      0       '^$'               -- "$G2" tpm on "$TMP/locked.img" --passphrase-file "$TMP/pass"
+expect g2_tpm_label   0       'tpm waiting'      -- "$G2" dump "$TMP/locked.img" --labels --passphrase-file "$TMP/pass"
+expect g2_tpm_check   0       ''                 -- "$G2" check "$TMP/locked.img" --passphrase-file "$TMP/pass"
+expect g2_tpm_off     0       '^$'               -- "$G2" tpm off "$TMP/locked.img" --passphrase-file "$TMP/pass"
+expect g2_tpm_slotless nonzero 'fall back on'    -- "$G2" tpm on "$TMP/sealed.img" --key "$TMP/machine.key"
 rm -f "$TMP/locked.img"
 
 # A Mirror(2) pool of two images: clean, then one flipped byte in the second

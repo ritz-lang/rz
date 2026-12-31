@@ -719,7 +719,9 @@ boot running something else:
 4. If any swap fails, svcd rolls back the ones already swapped to S0, in
    reverse order, and S1 is discarded.
 5. A package that changes init or the kernel swaps nothing live: step 3
-   marks S1 and the machine reboots into it, unattended with TPM unlock.
+   marks S1 and the machine reboots into it. A pool opened by TPM asks for
+   its passphrase once, since the boot has changed (FULL_DISK_ENCRYPTION.md,
+   "Unlock by TPM").
    A boot that does not reach `svcd` ready falls back to S0.
 
 All of it is built for services: `updated` runs these steps

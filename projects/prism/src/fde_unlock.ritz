@@ -7,7 +7,10 @@
 # recovery code with masked input, derives the KEK with the keyslot's stored
 # cost, unwraps the master key, installs the cipher key it derives, or the
 # pool's machine key itself (BlockKeyInstall), wipes and exits; MAX_ATTEMPTS wrong
-# passphrases end it non-zero (fde_attempts). No Goliath namespace is
+# passphrases end it non-zero (fde_attempts). A pool whose owner turned the
+# TPM on is opened by the TPM first, with nothing drawn and nobody asked; when
+# it does not open, the prompt comes, and the key it gives is sealed to this
+# boot (fde_tpm). No Goliath namespace is
 # mounted yet, so it never opens a path. init seeds it CAP_TYPE_BLOCK with
 # READ and WRITE beside DISPLAY and INPUT, and revokes all three when it
 # exits.
@@ -31,7 +34,8 @@ import ritzlib.input { input_poll }
 import term.font { MONO_FONT_PATH, Face, MonoFont }
 
 import fde_attempts { ClientError, Status, UnlockSession, unlock_attempts }
-import fde_slot { SlotError, SlotInput, VolumeHeaders, read_slot }
+import fde_slot { SlotError, SlotInput, VolumeHeaders, read_slot, read_tpm }
+import fde_tpm { KernelTpm, PoolTpm, TpmOpenError, TpmSealError, tpm_keep, tpm_open }
 import cryptosec.fde_unlock { CipherKey, Passphrase }
 
 const BG: u32 = 0x00101418
@@ -84,6 +88,41 @@ fn install_cipher_key(key: @CipherKey) -> Result<(), ClientError>
     match block_key_install(view)
         Ok(_) => Ok(())
         Err(e) => Err(ClientError.KeyInstall(e))
+
+# The TPM record of the storage volume, when its owner turned the TPM on and
+# the record reads.
+fn volume_tpm() -> Option<PoolTpm>
+    var volume: VolumeHeaders = VolumeHeaders {}
+    match read_tpm(@&volume)?
+        Ok(tpm) => Some(tpm)
+        Err(why) =>
+            print("fde_unlock: the TPM cannot be used: {why.message()}\n")
+            None
+
+# Open the volume by its TPM and install the key. Ok(None) when it is open;
+# Ok(Some) is what the prompt says first when the passphrase is needed.
+fn unlock_by_tpm(tpm: @PoolTpm, slot: @SlotInput) -> Result<Option<Status>, ClientError>
+    var machine: KernelTpm = KernelTpm {}
+    match tpm_open(@&machine, tpm, @slot.header)
+        Ok(key) =>
+            install_cipher_key(@key)?
+            print("fde_unlock: the TPM opened the pool\n")
+            Ok(None)
+        Err(why) =>
+            print("fde_unlock: the TPM did not open the pool: {why.message()}\n")
+            Ok(Some(if why.is_boot_changed() then Status.BootChanged else Status.Ready))
+
+# Seal `key` to this boot, so the next one like it needs nobody. A failure is
+# only said: the passphrase was right.
+fn keep_in_tpm(tpm: @PoolTpm, key: @CipherKey)
+    var machine: KernelTpm = KernelTpm {}
+    match tpm_keep(@&machine, tpm, key)
+        Ok(_) => print("fde_unlock: the TPM will open the pool on the next boot like this one\n")
+        Err(why) =>
+            match why
+                TpmSealError.Store(errno) =>
+                    print("fde_unlock: {why.message()} (errno {errno.code()})\n")
+                _ => print("fde_unlock: the TPM did not take the key: {why.message()}\n")
 
 # One line on the serial console, so init's log shows why the boot stopped.
 fn report(e: ClientError)
@@ -191,8 +230,9 @@ fn drain(kbd: @&KeyboardState, typed: @&Passphrase) -> Pump
     if changed then Pump.Changed else Pump.Idle
 
 # The machine's side of the loop: the frame, the prompt's face, the
-# keyboard's modifier state and BlockKeyInstall.
+# keyboard's modifier state, BlockKeyInstall and the pool's TPM record.
 struct Screen
+    tpm: Option<PoolTpm>
     gop: @&Gop
     face: Face
     kbd: KeyboardState
@@ -219,6 +259,10 @@ impl UnlockSession for Screen
         Ok(Some(typed))
 
     fn install_key(self: @&Screen, key: @CipherKey) -> Result<(), ClientError>
+        # The kernel closes the TPM once the key is installed.
+        match @self.tpm
+            Some(tpm) => keep_in_tpm(@tpm, key)
+            None => pass
         install_cipher_key(key)
 
     fn wait_ms(self: @&Screen, ms: i64)
@@ -228,23 +272,34 @@ impl UnlockSession for Screen
         let empty: Passphrase = Passphrase.new()
         paint_prompt(self.gop, self.face, @empty, status)
 
-fn run(gop: @&Gop) -> Result<(), ClientError>
-    let slot: SlotInput = volume_slot()?
+# Ask for the passphrase on the frame until the volume opens; the first prompt
+# shows `first`.
+fn prompt(slot: @SlotInput, tpm: Option<PoolTpm>, first: Status) -> Result<(), ClientError>
+    var gop: Gop = match gop_open()
+        Ok(g) => g
+        Err(e) => return Err(ClientError.Display(e))
     var font: MonoFont = match MonoFont.load(MONO_FONT_PATH)
         Ok(f) => f
         Err(e) => return Err(ClientError.Font(e))
     let face: Face = font.face_for(gop.width())
-    var screen: Screen = Screen { gop: gop, face: face, kbd: KeyboardState.new() }
+    var screen: Screen = Screen { tpm: tpm, gop: @&gop, face: face, kbd: KeyboardState.new() }
     print("fde_unlock: the volume header opens at keyslot {slot.index}; reading the keyboard\n")
-    unlock_attempts(@&screen, @slot)
+    unlock_attempts(@&screen, slot, first)
+
+fn run() -> Result<(), ClientError>
+    let slot: SlotInput = volume_slot()?
+    let tpm: Option<PoolTpm> = volume_tpm()
+    var first: Status = Status.Ready
+    match @tpm
+        Some(pool) =>
+            match unlock_by_tpm(@pool, @slot)?
+                Some(status) => first = status
+                None => return Ok(())
+        None => pass
+    prompt(@slot, tpm, first)
 
 pub fn main() -> i32
-    var gop: Gop = match gop_open()
-        Ok(g) => g
-        Err(e) =>
-            report(ClientError.Display(e))
-            return 1
-    match run(@&gop)
+    match run()
         Ok(_) => 0
         Err(e) =>
             report(e)

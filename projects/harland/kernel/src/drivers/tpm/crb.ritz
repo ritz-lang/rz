@@ -1,0 +1,156 @@
+# The TPM 2.0 Command Response Buffer interface (TCG PC Client Platform TPM
+# Profile, "CRB Interface"), as QEMU's tpm-crb and most firmware TPMs present
+# it: a command is written to a buffer, started by one register write, and
+# answered in a buffer when that register reads zero again.
+#
+# The registers are behind CrbPort, so a host test drives the protocol
+# against a fake. Everything read from the device is checked before it is
+# used as a length.
+
+import ritzlib.endian { endian_read_u32_be, endian_read_u32_le, endian_read_u64_le }
+import ritzlib.result { Result }
+import cryptosec.tpm_wire { TpmLink, TpmLinkError }
+
+# Offsets from the locality's registers. The ACPI table names the control
+# area, which is CONTROL_AREA past them.
+pub const CONTROL_AREA: u64 = 0x40
+const LOC_STATE: u32 = 0x00
+const LOC_CTRL: u32 = 0x08
+const CTRL_REQ: u32 = 0x40
+const CTRL_STS: u32 = 0x44
+const CTRL_CANCEL: u32 = 0x48
+const CTRL_START: u32 = 0x4C
+pub const CTRL_CMD_SIZE: u32 = 0x58
+pub const CTRL_CMD_LADDR: u32 = 0x5C
+pub const CTRL_CMD_HADDR: u32 = 0x60
+pub const CTRL_RSP_SIZE: u32 = 0x64
+pub const CTRL_RSP_ADDR: u32 = 0x68     # its high half in the next register
+pub const CRB_REGISTERS: u64 = 0x80     # all of the above
+
+const LOC_REQUEST: u32 = 1              # LOC_CTRL.requestAccess
+const LOC_RELINQUISH: u32 = 2
+const LOC_ASSIGNED: u32 = 0x02          # LOC_STATE.locAssigned
+const LOC_ACTIVE: u32 = 0x1C            # LOC_STATE.activeLocality: 0 is ours
+const LOC_VALID: u32 = 0x80             # LOC_STATE.tpmRegValidSts
+const REQ_READY: u32 = 1                # CTRL_REQ.cmdReady
+const REQ_IDLE: u32 = 2                 # CTRL_REQ.goIdle
+const STS_ERROR: u32 = 1                # CTRL_STS.tpmSts
+
+const RESPONSE_HEADER: i64 = 10
+const RESPONSE_SIZE_AT: i64 = 2
+
+# How long the interface may take to answer a register write (TIMEOUT_C), and
+# a command to finish: key creation is the slowest here.
+const REGISTER_US: u64 = 200_000
+const COMMAND_US: u64 = 20_000_000
+const POLL_US: u64 = 20
+
+# The registers of locality 0 and the two buffers.
+pub trait CrbPort
+    fn rd(self: @Self, off: u32) -> u32
+    fn wr(self: @&Self, off: u32, v: u32)
+    # The buffers' sizes; a byte is only written or read inside them.
+    fn command_room(self: @Self) -> i64
+    fn response_room(self: @Self) -> i64
+    fn put_command(self: @&Self, at: i64, b: u8)
+    fn response_byte(self: @Self, at: i64) -> u8
+    fn delay(self: @&Self, us: u64)
+
+# A TPM behind the interface `port`.
+pub struct Crb<P>
+    port: P
+
+# Wait up to `us` until the bits `mask` of the register `off` are `want`.
+fn wait_for<P: CrbPort>(port: @&P, off: u32, mask: u32, want: u32, us: u64) -> bool
+    var waited: u64 = 0
+    while (port.rd(off) & mask) != want
+        if waited >= us
+            return false
+        port.delay(POLL_US)
+        waited += POLL_US
+    true
+
+fn needs(done: bool) -> Result<(), TpmLinkError>
+    if done then Ok(()) else Err(TpmLinkError.Timeout)
+
+# Take locality 0, which firmware may have left to itself or given up.
+fn take_locality<P: CrbPort>(port: @&P) -> Result<(), TpmLinkError>
+    let mask: u32 = LOC_VALID | LOC_ASSIGNED | LOC_ACTIVE
+    port.wr(LOC_CTRL, LOC_REQUEST)
+    needs(wait_for(port, LOC_STATE, mask, LOC_VALID | LOC_ASSIGNED, REGISTER_US))
+
+# Run the command in the buffer. One that takes too long is cancelled, so the
+# TPM can take another.
+fn run<P: CrbPort>(port: @&P) -> Result<(), TpmLinkError>
+    port.wr(CTRL_CANCEL, 0)
+    port.wr(CTRL_START, 1)
+    if wait_for(port, CTRL_START, 1, 0, COMMAND_US)
+        return Ok(())
+    port.wr(CTRL_CANCEL, 1)
+    let _: bool = wait_for(port, CTRL_START, 1, 0, REGISTER_US)
+    port.wr(CTRL_CANCEL, 0)
+    Err(TpmLinkError.Timeout)
+
+# The answer in the response buffer, into `out`; its length.
+fn take_answer<P: CrbPort>(port: @P, out: [u8]) -> Result<i64, TpmLinkError>
+    if port.response_room() < RESPONSE_HEADER or out.len < RESPONSE_HEADER
+        return Err(TpmLinkError.Failed)
+    for i in 0..RESPONSE_HEADER
+        out[i] = port.response_byte(i)
+    let size: i64 = endian_read_u32_be(out, RESPONSE_SIZE_AT) as i64
+    if size < RESPONSE_HEADER or size > out.len or size > port.response_room()
+        return Err(TpmLinkError.Failed)
+    for i in RESPONSE_HEADER..size
+        out[i] = port.response_byte(i)
+    Ok(size)
+
+# One command, the interface ready before it.
+fn exchange<P: CrbPort>(port: @&P, command: [u8], out: [u8]) -> Result<i64, TpmLinkError>
+    port.wr(CTRL_REQ, REQ_READY)
+    needs(wait_for(port, CTRL_REQ, REQ_READY, 0, REGISTER_US))?
+    for i in 0..command.len
+        port.put_command(i, command[i])
+    run(port)?
+    if (port.rd(CTRL_STS) & STS_ERROR) != 0
+        return Err(TpmLinkError.Failed)
+    take_answer(port, out)
+
+impl<P: CrbPort> TpmLink for Crb<P>
+    fn transact(self: @&Crb<P>, command: [u8], response: [u8]) -> Result<i64, TpmLinkError>
+        if command.len > self.port.command_room()
+            return Err(TpmLinkError.Failed)
+        take_locality(@&self.port)?
+        let done: Result<i64, TpmLinkError> = exchange(@&self.port, command, response)
+        # Going idle clears the command and its answer from the buffers.
+        self.port.wr(CTRL_REQ, REQ_IDLE)
+        let _: bool = wait_for(@&self.port, CTRL_REQ, REQ_IDLE, 0, REGISTER_US)
+        self.port.wr(LOC_CTRL, LOC_RELINQUISH)
+        done
+
+# ============================================================================
+# The ACPI TPM2 table (TCG ACPI Specification)
+# ============================================================================
+
+pub const TPM2_TABLE_BYTES: i64 = 52
+const TABLE_CONTROL_AT: i64 = 40
+const TABLE_METHOD_AT: i64 = 48
+const METHOD_CRB: u32 = 7
+
+# Why the TPM an ACPI table describes is not driven.
+pub enum Tpm2TableError
+    Short
+    Method(u32)                 # started some other way than the CRB's register
+    NoControlArea
+
+# The physical address of the locality's registers, from the first
+# TPM2_TABLE_BYTES of the table.
+pub fn tpm2_registers(table: [u8]) -> Result<u64, Tpm2TableError>
+    if table.len < TPM2_TABLE_BYTES
+        return Err(Tpm2TableError.Short)
+    let method: u32 = endian_read_u32_le(table, TABLE_METHOD_AT)
+    if method != METHOD_CRB
+        return Err(Tpm2TableError.Method(method))
+    let control: u64 = endian_read_u64_le(table, TABLE_CONTROL_AT)
+    if control < CONTROL_AREA
+        return Err(Tpm2TableError.NoControlArea)
+    Ok(control - CONTROL_AREA)

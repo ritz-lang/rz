@@ -438,7 +438,9 @@ trees ([`K/fs/route.ritz`](../kernel/src/fs/route.ritz)):
   so it is never taken for a foreign disk or formatted). An encrypted volume
   logs `[..] Persistent storage (encrypted; waiting for the volume key)` and mounts once `BlockKeyInstall` has the key. So does a pool sealed under a
   machine key, which its labels name (`(sealed pool; waiting for the machine
-  key)`, [`K/fs/sealed_pool.ritz`](../kernel/src/fs/sealed_pool.ritz)). Any other
+  key)`, [`K/fs/sealed_pool.ritz`](../kernel/src/fs/sealed_pool.ritz)); its key may be
+  in the machine's TPM, which opens it on a boot like the last with nobody
+  typing ([`K/drivers/tpm/`](../kernel/src/drivers/tpm/tpm.ritz), "Unlock by TPM" there). Any other
   disk mounts at boot. `/sys/storage/state` reads `none`, `plain`,
   `locked`, `setup` (a blank disk held for first-boot setup,
   [`FIRST_BOOT.md`](../../indium/docs/FIRST_BOOT.md)), `mounted`, `read-only` (the pool's newest state or its intent

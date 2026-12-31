@@ -1,0 +1,456 @@
+# TPM 2.0 commands and the sealed-key record against a scripted TPM: the
+# bytes sent are the TCG layout's, a key seals to the PCRs' values and comes
+# back, a PCR that moved is told apart from a broken TPM, every handle made is
+# flushed on every path, and a damaged answer or record is a named error.
+
+import ritzlib.endian { endian_read_u16_be, endian_read_u32_be, endian_write_u16_be }
+import ritzlib.endian { endian_write_u32_be }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sha256 { Sha256 }
+
+import cryptosec.tpm_wire {
+    PcrSet, TpmCommand, TpmError, TpmLink, TpmLinkError, pcr_extend, tpm_exchange,
+}
+import cryptosec.tpm_seal { TPM_RECORD_BYTES, SealedKey, TpmRecord, tpm_seal, tpm_unseal }
+
+const CC_CREATE_PRIMARY: u32 = 0x131
+const CC_CREATE: u32 = 0x153
+const CC_LOAD: u32 = 0x157
+const CC_UNSEAL: u32 = 0x15E
+const CC_FLUSH: u32 = 0x165
+const CC_START_SESSION: u32 = 0x176
+const CC_PCR_READ: u32 = 0x17E
+const CC_POLICY_PCR: u32 = 0x17F
+const CC_PCR_EXTEND: u32 = 0x182
+
+const RC_POLICY_FAIL: u32 = 0x99D       # session 1's
+const RC_RETRY: u32 = 0x922
+const RC_FAILURE: u32 = 0x101
+
+const PRIMARY: u32 = 0x80000000
+const LOADED: u32 = 0x80000001
+const SESSION: u32 = 0x03000000
+
+const PCRS: u32 = 0x295                 # 0, 2, 4, 7, 9
+
+const POOL_ID: [16]u8 = [0x31; 16]
+
+# A TPM with five measured PCRs that keeps one sealed secret. Its private
+# blob is the secret xor 0xFF, which no real TPM would hand out.
+struct FakeTpm
+    pcr_fill: u8                # each selected PCR's bytes; 0 for unmeasured
+    fail_cc: u32                # the command answered with `fail_rc`
+    fail_rc: u32
+    fail_times: i64
+    cut: i64                    # bytes dropped from the end of every answer
+    short_pcrs: bool            # PCR_Read answers for one PCR fewer
+    seen: Vec<u32>              # each command's code
+    flushed: Vec<u32>
+    policy: [32]u8              # the authPolicy of the object created
+    secret: [32]u8
+    last: Vec<u8>               # the last command
+
+fn fake() -> FakeTpm
+    FakeTpm {
+        pcr_fill: 0x11,
+        fail_cc: 0,
+        fail_rc: 0,
+        fail_times: 0,
+        cut: 0,
+        short_pcrs: false,
+        seen: vec_new<u32>(),
+        flushed: vec_new<u32>(),
+        policy: [0; 32],
+        secret: [0; 32],
+        last: vec_new<u8>(),
+    }
+
+# An answer built front to back in the caller's buffer.
+struct Answer
+    out: [u8]
+    len: i64
+
+impl Answer
+    fn put_u16(self: @&Answer, v: u16)
+        endian_write_u16_be(self.out, self.len, v)
+        self.len += 2
+
+    fn put_u32(self: @&Answer, v: u32)
+        endian_write_u32_be(self.out, self.len, v)
+        self.len += 4
+
+    fn fill(self: @&Answer, b: u8, n: i64)
+        for i in 0..n
+            self.out[self.len + i] = b
+        self.len += n
+
+    fn bytes(self: @&Answer, b: [u8])
+        for i in 0..b.len
+            self.out[self.len + i] = b[i]
+        self.len += b.len
+
+# The policy digest of a PolicyPCR over PCRS, each PCR holding `fill`.
+fn policy_over(fill: u8) -> [32]u8
+    var values: Sha256 = Sha256.new()
+    let one: [32]u8 = [fill; 32]
+    for _ in 0..5
+        values.update(@one)
+    let pcrs: [32]u8 = values.finish()
+    let zero: [32]u8 = [0; 32]
+    let middle: [14]u8 = [0, 0, 0x01, 0x7F, 0, 0, 0, 1, 0, 0x0B, 3, 0x95, 0x02, 0]
+    var whole: Sha256 = Sha256.new()
+    whole.update(@zero)
+    whole.update(@middle)
+    whole.update(@pcrs)
+    whole.finish()
+
+fn is_digest(got: @[32]u8, want: [32]u8) -> bool
+    let view: [u8] = got
+    let wanted: [u8] = @want
+    view.eq(@wanted)
+
+fn is_secret(key: @SealedKey) -> bool
+    let want: [32]u8 = secret()
+    let wanted: [u8] = @want
+    key.view().eq(@wanted)
+
+impl FakeTpm
+    fn answer_pcrs(self: @&FakeTpm, a: @&Answer)
+        a.put_u32(7)
+        a.put_u32(1)
+        a.put_u16(0x000B)
+        a.bytes([3, if self.short_pcrs then 0x15 else 0x95, if self.short_pcrs then 0 else 2, 0])
+        let count: i64 = if self.short_pcrs then 3 else 5
+        a.put_u32(count as u32)
+        for _ in 0..count
+            a.put_u16(32)
+            a.fill(self.pcr_fill, 32)
+
+    # The object's secret and policy are where tpm_seal's Create puts them:
+    # after the header (10), parent (4), auth area (13), sensitive size (2),
+    # empty auth (2) and data size (2); then the public area.
+    fn answer_create(self: @&FakeTpm, command: [u8], a: @&Answer)
+        for i in 0..32
+            self.secret[i] = command[33 + i]
+            self.policy[i] = command[65 + 2 + 2 + 2 + 4 + 2 + i]
+        a.put_u32(2 + 32 + 2 + 40 + 2 + 2)
+        a.put_u16(32)
+        for i in 0..32
+            a.fill(self.secret[i] ^ 0xFF, 1)
+        a.put_u16(40)
+        a.fill(0x55, 40)
+        a.put_u16(0)
+        a.put_u16(0)
+
+    fn answer_unseal(self: @&FakeTpm, a: @&Answer) -> u32
+        if not is_digest(@self.policy, policy_over(self.pcr_fill))
+            return RC_POLICY_FAIL
+        a.put_u32(34)
+        a.put_u16(32)
+        a.bytes(@self.secret)
+        0
+
+    # The body of the answer to `command`; its response code.
+    fn serve(self: @&FakeTpm, cc: u32, command: [u8], a: @&Answer) -> u32
+        if cc == self.fail_cc and self.fail_times > 0
+            self.fail_times -= 1
+            return self.fail_rc
+        match cc
+            CC_PCR_READ => self.answer_pcrs(a)
+            CC_CREATE_PRIMARY =>
+                a.put_u32(PRIMARY)
+                a.put_u32(0)
+            CC_CREATE => self.answer_create(command, a)
+            CC_LOAD =>
+                a.put_u32(LOADED)
+                a.put_u32(0)
+            CC_START_SESSION =>
+                a.put_u32(SESSION)
+                a.put_u16(16)
+                a.fill(1, 16)
+            CC_UNSEAL => return self.answer_unseal(a)
+            CC_FLUSH => self.flushed.push(endian_read_u32_be(command, 10))
+            CC_PCR_EXTEND => a.put_u32(0)
+            CC_POLICY_PCR => pass
+            _ => return 0x143
+        0
+
+impl TpmLink for FakeTpm
+    fn transact(self: @&FakeTpm, command: [u8], response: [u8]) -> Result<i64, TpmLinkError>
+        self.last.clear()
+        for b in command
+            self.last.push(b)
+        let cc: u32 = endian_read_u32_be(command, 6)
+        self.seen.push(cc)
+        var a: Answer = Answer { out: response, len: 10 }
+        let rc: u32 = self.serve(cc, command, @&a)
+        if rc != 0
+            a.len = 10
+        endian_write_u16_be(response, 0, if rc == 0 then endian_read_u16_be(command, 0) else 0x8001)
+        endian_write_u32_be(response, 2, a.len as u32)
+        endian_write_u32_be(response, 6, rc)
+        Ok(a.len - self.cut)
+
+fn secret() -> [32]u8
+    var s: [32]u8 = [0; 32]
+    for i in 0..32
+        s[i] = (0x40 + i) as u8
+    s
+
+[[test_helper]]
+fn sealed(tpm: @&FakeTpm) -> TpmRecord
+    let key: [32]u8 = secret()
+    let place: TpmRecord = TpmRecord.waiting(POOL_ID, @key)
+    match tpm_seal(tpm, @place, POOL_ID, PcrSet.of(PCRS), @key)
+        Ok(r) => r
+        Err(_) =>
+            assert false, "the key seals"
+            place
+
+[[test_helper]]
+fn seal_error(tpm: @&FakeTpm) -> TpmError
+    let key: [32]u8 = secret()
+    let place: TpmRecord = TpmRecord.waiting(POOL_ID, @key)
+    match tpm_seal(tpm, @place, POOL_ID, PcrSet.of(PCRS), @key)
+        Ok(_) =>
+            assert false, "a refusal to seal"
+            TpmError.Malformed
+        Err(e) => e
+
+[[test_helper]]
+fn unseal_error(tpm: @&FakeTpm, record: @TpmRecord) -> TpmError
+    match tpm_unseal(tpm, record)
+        Ok(_) =>
+            assert false, "a refusal to unseal"
+            TpmError.Malformed
+        Err(e) => e
+
+fn is_flushed(tpm: @FakeTpm, handle: u32) -> bool
+    for i in 0..tpm.flushed.len()
+        if tpm.flushed[i] == handle
+            return true
+    false
+
+[[test]]
+fn test_tpm_seal_then_unseal_gives_the_key_back() -> i32
+    var tpm: FakeTpm = fake()
+    let record: TpmRecord = sealed(@&tpm)
+    assert record.is_sealed(), "sealed"
+    match tpm_unseal(@&tpm, @record)
+        Ok(key) => assert is_secret(@key), "the same 32 bytes"
+        Err(_) => assert false, "it unseals"
+    0
+
+[[test]]
+fn test_tpm_seal_binds_the_policy_of_the_pcr_values() -> i32
+    var tpm: FakeTpm = fake()
+    let record: TpmRecord = sealed(@&tpm)
+    assert is_digest(@tpm.policy, policy_over(0x11)), "PolicyPCR's digest over the five values"
+    0
+
+[[test]]
+fn test_tpm_unseal_names_a_changed_boot() -> i32
+    var tpm: FakeTpm = fake()
+    let record: TpmRecord = sealed(@&tpm)
+    tpm.pcr_fill = 0x12
+    match unseal_error(@&tpm, @record)
+        TpmError.BootChanged => pass
+        _ => assert false, "the PCRs moved"
+    0
+
+[[test]]
+fn test_tpm_handles_are_flushed_on_success_and_failure() -> i32
+    var tpm: FakeTpm = fake()
+    let record: TpmRecord = sealed(@&tpm)
+    assert is_flushed(@tpm, PRIMARY), "seal flushes the primary"
+    tpm.flushed.clear()
+    tpm.pcr_fill = 0x12
+    let _ = unseal_error(@&tpm, @record)
+    assert is_flushed(@tpm, PRIMARY), "unseal flushes the primary"
+    assert is_flushed(@tpm, LOADED), "and the sealed object"
+    assert is_flushed(@tpm, SESSION), "and the session"
+    0
+
+[[test]]
+fn test_tpm_seal_flushes_the_primary_when_create_fails() -> i32
+    var tpm: FakeTpm = fake()
+    tpm.fail_cc = CC_CREATE
+    tpm.fail_rc = RC_FAILURE
+    tpm.fail_times = 1
+    match seal_error(@&tpm)
+        TpmError.Refused(rc) => assert rc == RC_FAILURE, "the TPM's code"
+        _ => assert false, "Refused"
+    assert is_flushed(@tpm, PRIMARY), "the primary"
+    0
+
+[[test]]
+fn test_tpm_seal_refuses_an_unmeasured_pcr() -> i32
+    var tpm: FakeTpm = fake()
+    tpm.pcr_fill = 0
+    match seal_error(@&tpm)
+        TpmError.NotMeasured => pass
+        _ => assert false, "a zero PCR binds nothing"
+    0
+
+[[test]]
+fn test_tpm_seal_refuses_an_answer_for_fewer_pcrs() -> i32
+    var tpm: FakeTpm = fake()
+    tpm.short_pcrs = true
+    match seal_error(@&tpm)
+        TpmError.PcrMissing => pass
+        _ => assert false, "a PCR the TPM left out"
+    0
+
+[[test]]
+fn test_tpm_exchange_tries_again_when_told_to() -> i32
+    var tpm: FakeTpm = fake()
+    tpm.fail_cc = CC_CREATE_PRIMARY
+    tpm.fail_rc = RC_RETRY
+    tpm.fail_times = 2
+    let record: TpmRecord = sealed(@&tpm)
+    assert record.is_sealed(), "the third try"
+    0
+
+[[test]]
+fn test_tpm_exchange_gives_up_on_a_tpm_always_busy() -> i32
+    var tpm: FakeTpm = fake()
+    tpm.fail_cc = CC_CREATE_PRIMARY
+    tpm.fail_rc = RC_RETRY
+    tpm.fail_times = 1000
+    match seal_error(@&tpm)
+        TpmError.Refused(rc) => assert rc == RC_RETRY, "the last answer"
+        _ => assert false, "Refused"
+    assert tpm.seen.len() < 100, "a bounded number of tries"
+    0
+
+[[test]]
+fn test_tpm_exchange_refuses_a_cut_answer() -> i32
+    for cut in 1..11
+        var tpm: FakeTpm = fake()
+        tpm.cut = cut
+        match seal_error(@&tpm)
+            TpmError.Malformed => pass
+            _ => assert false, "the size field disagrees"
+    0
+
+[[test]]
+fn test_pcr_extend_sends_the_tcg_layout() -> i32
+    var tpm: FakeTpm = fake()
+    let digest: [32]u8 = [0xAB; 32]
+    match pcr_extend(@&tpm, 9, @digest)
+        Ok(_) => pass
+        Err(_) => assert false, "extended"
+    let front: [33]u8 = [
+        0x80, 0x02, 0, 0, 0, 65, 0, 0, 0x01, 0x82, 0, 0, 0, 9, 0, 0, 0,
+        9, 0x40, 0, 0, 9, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0x0B,
+    ]
+    assert tpm.last.len() == 65, "header, handle, password session, one digest"
+    for i in 0..33
+        assert tpm.last[i] == front[i], "TPM2_PCR_Extend"
+    assert tpm.last[33] == 0xAB, "the digest's first byte"
+    assert tpm.last[64] == 0xAB, "and its last"
+    0
+
+[[test]]
+fn test_tpm_command_past_its_buffer_is_refused() -> i32
+    var command: TpmCommand = TpmCommand.plain(CC_PCR_READ)
+    let block: [600]u8 = [0; 600]
+    command.put_bytes(@block)
+    command.put_bytes(@block)
+    var tpm: FakeTpm = fake()
+    var room: [64]u8 = [0; 64]
+    match tpm_exchange(@&tpm, @&command, @room)
+        Ok(_) => assert false, "too long"
+        Err(e) =>
+            match e
+                TpmError.CommandTooLong => pass
+                _ => assert false, "CommandTooLong"
+    assert tpm.seen.len() == 0, "nothing is sent"
+    0
+
+[[test]]
+fn test_tpm_record_survives_its_encoding() -> i32
+    var tpm: FakeTpm = fake()
+    let record: TpmRecord = sealed(@&tpm)
+    let bytes: [TPM_RECORD_BYTES]u8 = record.encode()
+    match TpmRecord.parse(@bytes)
+        Ok(read) =>
+            match tpm_unseal(@&tpm, @read)
+                Ok(key) => assert is_secret(@key), "the key"
+                Err(_) => assert false, "unseals"
+        Err(_) => assert false, "parses"
+    0
+
+[[test]]
+fn test_tpm_record_waits_for_its_first_key() -> i32
+    let key: [32]u8 = secret()
+    let bytes: [TPM_RECORD_BYTES]u8 = TpmRecord.waiting(POOL_ID, @key).encode()
+    match TpmRecord.parse(@bytes)
+        Ok(record) =>
+            assert not record.is_sealed(), "not sealed"
+            assert record.is_consented(POOL_ID, @key), "the consent is kept"
+            var tpm: FakeTpm = fake()
+            match unseal_error(@&tpm, @record)
+                TpmError.NotSealed => pass
+                _ => assert false, "NotSealed"
+            assert tpm.seen.len() == 0, "the TPM is not asked"
+        Err(_) => assert false, "it parses"
+    0
+
+[[test]]
+fn test_tpm_seal_needs_the_consent_of_the_pools_own_key() -> i32
+    let key: [32]u8 = secret()
+    let forger: [32]u8 = [0x66; 32]
+    let forged: TpmRecord = TpmRecord.waiting(POOL_ID, @forger)
+    let moved: TpmRecord = TpmRecord.waiting([0x32; 16], @key)
+    let records: [2]TpmRecord = [forged, moved]
+    for i in 0..2
+        var tpm: FakeTpm = fake()
+        match tpm_seal(@&tpm, @records[i], POOL_ID, PcrSet.of(PCRS), @key)
+            Ok(_) => assert false, "nobody with this pool's key made it"
+            Err(e) =>
+                match e
+                    TpmError.NoConsent => pass
+                    _ => assert false, "NoConsent"
+        assert tpm.seen.len() == 0, "the TPM is not asked"
+    0
+
+[[test]]
+fn test_tpm_seal_keeps_the_consent_for_the_next_seal() -> i32
+    var tpm: FakeTpm = fake()
+    let key: [32]u8 = secret()
+    assert sealed(@&tpm).is_consented(POOL_ID, @key), "sealed again after an update"
+    0
+
+# True when `record`'s bytes are refused once the byte at `at` is `b`.
+fn is_edit_refused(record: @TpmRecord, at: i64, b: u8) -> bool
+    var bytes: [TPM_RECORD_BYTES]u8 = record.encode()
+    bytes[at] = b
+    is_refused(@bytes)
+
+fn is_refused(bytes: [u8]) -> bool
+    match TpmRecord.parse(bytes)
+        Ok(_) => false
+        Err(e) =>
+            match e
+                TpmError.BadRecord => true
+                _ => false
+
+[[test]]
+fn test_tpm_record_refuses_damage() -> i32
+    var tpm: FakeTpm = fake()
+    let record: TpmRecord = sealed(@&tpm)
+    let good: [TPM_RECORD_BYTES]u8 = record.encode()
+    let view: [u8] = @good
+    assert not is_refused(view), "undamaged"
+    let blank: [TPM_RECORD_BYTES]u8 = [0; TPM_RECORD_BYTES]
+    assert is_refused(@blank), "blank"
+    assert is_refused(view.to(TPM_RECORD_BYTES - 1)), "short"
+    assert is_edit_refused(@record, 1, 9), "another version"
+    assert is_edit_refused(@record, 2, 1), "a PCR past 23"
+    assert is_edit_refused(@record, 6, 0xFF), "a public area past the end"
+    assert is_edit_refused(@record, 8, 0xFF), "a private area past the end"
+    assert is_edit_refused(@record, TPM_RECORD_BYTES - 1, 1), "bytes after the blobs"
+    0

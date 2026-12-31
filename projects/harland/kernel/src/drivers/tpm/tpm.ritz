@@ -1,0 +1,168 @@
+# The machine's TPM: found through ACPI, mapped, and lent to the unlock client
+# while the gate is open (gate.ritz). crb.ritz is the protocol.
+#
+# BSP-owned: the boot and the two system calls that reach it run there. A
+# command is waited for with the CPU spinning, which is some milliseconds:
+# only the unlock client sends any, and beside it run only the services that
+# start before storage settles.
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_ptr }
+import ritzlib.strview { StrView }
+import arch.x86_64.tsc { delay_us }
+import cryptosec.tpm_wire { TPM_MAX_MESSAGE, TpmLinkError }
+import drivers.acpi.tables { acpi_find_table }
+import drivers.tpm.crb {
+    CRB_REGISTERS, CTRL_CMD_HADDR, CTRL_CMD_LADDR, CTRL_CMD_SIZE, CTRL_RSP_ADDR, CTRL_RSP_SIZE,
+    Crb, CrbPort, TPM2_TABLE_BYTES, Tpm2TableError, tpm2_registers,
+}
+import drivers.tpm.gate { BootState, GateRefusal, GateState, gate_close, gate_open }
+import klog { klog, klog_dec }
+import mm.vmm { vmm_ensure_mapped, vmm_map_mmio }
+import syscall.errno { Errno }
+
+const ACPI_SIG_TPM2: u32 = 0x324D5054           # "TPM2"
+
+# One of the interface's two buffers, mapped. `len` is at most
+# TPM_MAX_MESSAGE, whatever the device says it has.
+struct MmioBuffer
+    base: u64
+    len: i64
+
+# The interface as mapped device memory. CRB_REGISTERS bytes at `regs` and
+# each buffer's `len` bytes stay mapped until the machine stops; crb.ritz
+# passes no offset past them.
+struct MmioCrb
+    regs: u64
+    command: MmioBuffer
+    response: MmioBuffer
+
+impl CrbPort for MmioCrb
+    fn rd(self: @MmioCrb, off: u32) -> u32
+        volatile_load((self.regs + off as u64) as *u32)
+
+    fn wr(self: @&MmioCrb, off: u32, v: u32)
+        volatile_store((self.regs + off as u64) as *u32, v)
+
+    fn command_room(self: @MmioCrb) -> i64
+        self.command.len
+
+    fn response_room(self: @MmioCrb) -> i64
+        self.response.len
+
+    fn put_command(self: @&MmioCrb, at: i64, b: u8)
+        volatile_store((self.command.base + at as u64) as *u8, b)
+
+    fn response_byte(self: @MmioCrb, at: i64) -> u8
+        volatile_load((self.response.base + at as u64) as *u8)
+
+    fn delay(self: @&MmioCrb, us: u64)
+        delay_us(us)
+
+var g_tpm: Option<Crb<MmioCrb>> = None
+var g_gate: GateState = GateState.Closed
+
+fn register(regs: u64, off: u32) -> u64
+    volatile_load((regs + off as u64) as *u32) as u64
+
+fn map_buffer(paddr: u64, size: u64) -> Option<MmioBuffer>
+    let len: u64 = if size > TPM_MAX_MESSAGE as u64 then TPM_MAX_MESSAGE as u64 else size
+    if paddr == 0 or len == 0
+        return None
+    let base: u64 = vmm_map_mmio(paddr, len)
+    if base == 0
+        return None
+    Some(MmioBuffer { base: base, len: len as i64 })
+
+# The interface whose registers are at `paddr`, its buffers where it says.
+fn map_crb(paddr: u64) -> Option<Crb<MmioCrb>>
+    let regs: u64 = vmm_map_mmio(paddr, CRB_REGISTERS)
+    if regs == 0
+        return None
+    let command_at: u64 = register(regs, CTRL_CMD_LADDR) | (register(regs, CTRL_CMD_HADDR) << 32)
+    let response_at: u64 = register(regs, CTRL_RSP_ADDR) | (register(regs, CTRL_RSP_ADDR + 4) << 32)
+    let command: MmioBuffer = map_buffer(command_at, register(regs, CTRL_CMD_SIZE))?
+    let response: MmioBuffer = map_buffer(response_at, register(regs, CTRL_RSP_SIZE))?
+    Some(Crb { port: MmioCrb { regs: regs, command: command, response: response } })
+
+# Find the TPM; None, logged, when there is none this driver works.
+fn find() -> Option<Crb<MmioCrb>>
+    let table: u64 = acpi_find_table(ACPI_SIG_TPM2)
+    if table == 0 or vmm_ensure_mapped(table, TPM2_TABLE_BYTES as u64) != 0
+        klog("[tpm] none\n")
+        return None
+    match tpm2_registers(span_from_ptr<u8>(table as *u8, TPM2_TABLE_BYTES))
+        Ok(paddr) =>
+            match map_crb(paddr)
+                Some(link) => Some(link)
+                None =>
+                    klog("[tpm] its registers do not map\n")
+                    None
+        Err(why) =>
+            match why
+                Tpm2TableError.Method(method) =>
+                    klog("[tpm] not driven: start method ")
+                    klog_dec(method as i64)
+                    klog("\n")
+                Tpm2TableError.Short | Tpm2TableError.NoControlArea =>
+                    klog("[tpm] not driven: a damaged ACPI table\n")
+            None
+
+# Find the TPM and finish measuring this boot. After the storage pool was
+# looked for, before the first program runs.
+pub fn tpm_boot(boot: BootState)
+    g_tpm = find()
+    match @&g_tpm
+        Some(link) =>
+            match gate_open<Crb<MmioCrb>>(link, @boot)
+                Ok(_) =>
+                    g_gate = GateState.Open
+                    klog("[tpm] boot measured; open to the unlock client\n")
+                Err(why) =>
+                    klog("[tpm] closed: ")
+                    klog(refusal_text(why))
+                    klog("\n")
+        None => pass
+
+fn refusal_text(why: GateRefusal) -> StrView
+    match why
+        GateRefusal.Unmeasured => "this boot was not measured"
+        GateRefusal.NotWaiting => "no pool waits for its key"
+        GateRefusal.Tpm(e) => e.message()
+
+# The storage pool has its key: nobody may use the TPM until the next boot.
+pub fn tpm_close()
+    if g_gate == GateState.Closed
+        return
+    g_gate = GateState.Closed
+    match @&g_tpm
+        Some(link) =>
+            match gate_close<Crb<MmioCrb>>(link)
+                Ok(_) => klog("[tpm] closed\n")
+                Err(why) =>
+                    klog("[tpm] closed, its PCR not moved on: ")
+                    klog(why.message())
+                    klog("\n")
+        None => pass
+
+# Send `command` for the unlock client; its answer's length in `response`.
+# NoDev without a TPM, Perm while the gate is closed.
+pub fn tpm_command(command: [u8], response: [u8]) -> Result<i64, Errno>
+    match @&g_tpm
+        Some(link) =>
+            if g_gate == GateState.Closed
+                return Err(Errno.Perm)
+            match link.transact(command, response)
+                Ok(n) => Ok(n)
+                Err(why) => Err(link_errno(why))
+        None => Err(Errno.NoDev)
+
+fn link_errno(why: TpmLinkError) -> Errno
+    match why
+        TpmLinkError.Absent => Errno.NoDev
+        TpmLinkError.Denied => Errno.Perm
+        TpmLinkError.Timeout =>
+            klog("[tpm] no answer in time\n")
+            Errno.Io
+        TpmLinkError.Failed => Errno.Io

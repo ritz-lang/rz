@@ -477,7 +477,7 @@ RZ_TIMING_ORIGIN := $(shell python3 $(CURDIR)/tools/phase.py origin)
 endif
 export RZ_TIMING_ORIGIN
 
-.PHONY: all clean release builder-release release-ami compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-unlock-cmdline print-prism-cmdline print-prism-video print-release-qemu print-release-cmdline help
+.PHONY: all clean release builder-release release-ami compiler kernel userspace initramfs-bin goliath2 iso run run-iso run-uefi image alpine-rootfs print-alpine-file shell shell-image native-check devbox-smoke rdb-smoke prism prism-image unlock-image prism-reset-home indium-desktop indium-desktop-reset-home fde fde-test fde-shell fde-boot-test tpm-boot-test setup-boot-test print-fde-qemu debug test test-uefi test-uefi-gui ec2-disk ec2-boot print-net-dev print-shell-qemu print-shell-cmdline print-unlock-cmdline print-prism-cmdline print-prism-video print-release-qemu print-release-cmdline help
 
 all: iso
 
@@ -1297,6 +1297,13 @@ fde-shell: $(FDE_BOOT) $(FDE_VOLUME) $(LIBSLIRP_SO)
 fde-boot-test:
 	bash ./tools/test_fde_boot.sh
 
+# Boot a pool whose TPM is turned on, with QEMU's swtpm as the TPM: enrolled
+# with the passphrase, then to the greeter with nobody typing, then with a
+# changed kernel, a changed system and another TPM, each of which asks
+# (tools/test_tpm_boot.sh). A SKIP that says so without swtpm.
+tpm-boot-test:
+	bash ./tools/test_tpm_boot.sh
+
 # First-boot setup from an answer file, by a person and on EC2, each on a
 # blank disk and booted again (tools/test_setup_boot.sh).
 setup-boot-test:
@@ -1439,6 +1446,7 @@ help:
 	@echo "  shell       - Boot to an rzsh prompt on this terminal (UEFI + IOMMU; Ctrl-A x quits); try ping 10.0.2.2; jamz plays on the host (AUDIO=pipewire|pa|alsa|none overrides the pick)"
 	@echo "  fde-shell   - Boot the encrypted volume (FDE_VOLUME, default build/fde/storage.raw) to the unlock prompt: serial on this terminal, a window to type the passphrase; QMP socket FDE_QMP"
 	@echo "  fde-boot-test - Boot the known-key encrypted volume headless with the right passphrase and with three wrong ones, then a plain disk and a sealed pool"
+	@echo "  tpm-boot-test - Boot a sealed pool to the greeter with nobody typing, its key in an emulated TPM (needs swtpm), then with a changed kernel"
 	@echo "  setup-boot-test - Boot a blank disk through first-boot setup: an answer file, a person, EC2 metadata"
 	@echo "  native-check - Build prism-image under strace: no clang, no ritz0, no hosted link after the bootstrap (a clean checkout)"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
