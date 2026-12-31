@@ -20,15 +20,18 @@
 # (lib/session_host.ritz). On a display it serves the seat too: its Hello,
 # answered with the sessions that run, its Unlock of a locked session,
 # answered with the password's verdict, its EndSession of a session it
-# cannot display, and SessionEnded once a session's job has ended.
+# cannot display, and SessionEnded once a session's job has ended. On the
+# text console, which svcd's INPUT seed says it has, a session's `sudo` asks
+# on `authd.elevate`, and authd asks for the password on the console
+# (lib/console_elevation.ritz).
 # Requests are served one at a time, so a login's Argon2id work, a home that
 # opens slowly and a refusal's delay hold up the next request, never the
 # answer to this one nor the one to svcd's Ping (SessionHost.beat).
 
 import ritzlib.io { stdout_line_buffered }
 import ritzlib.cap {
-    CAP_RIGHT_CONNECT, CAP_TYPE_AUDIO, CAP_TYPE_CHANNEL, CAP_TYPE_GPU, CAP_TYPE_NAMESPACE,
-    CAP_TYPE_RESOLVER, CAP_TYPE_WIFI, CapHandle, seed_of_type,
+    CAP_RIGHT_CONNECT, CAP_TYPE_AUDIO, CAP_TYPE_CHANNEL, CAP_TYPE_GPU, CAP_TYPE_INPUT,
+    CAP_TYPE_NAMESPACE, CAP_TYPE_RESOLVER, CAP_TYPE_WIFI, CapHandle, seed_of_type,
 }
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_new }
@@ -50,6 +53,9 @@ import cryptosec.argon2 { Argon2Params }
 import lib.authd { Authd, JobId, Resumed, Verdict, authd_new }
 import lib.callers { AUTHD_ACCOUNT_SERVICE, AUTHD_SEAT_SERVICE, AUTHD_SERVICE, Caller, Conn, Hello }
 import lib.callers { Room, ServedNames, make_room }
+import lib.console_elevation { Asker, ConsoleDesk, elevation_asked, elevation_tick }
+import lib.console_io { SystemConsole }
+import lib.elevate { ELEVATE_SERVICE, read_elevate_request }
 import lib.run_dir { RUN_DIR, RunDir }
 import lib.seat { MAX_RUNNING_BYTES, MSG_AUTHD, RunningJobs, SeatMessage, UnlockAsk }
 import lib.seat { UnlockReply, UnlockVerdict, read_seat, running_jobs }
@@ -103,6 +109,7 @@ struct Seeds
     channel: CapHandle          # making channels
     resolver: CapHandle
     seat: Option<CapHandle>
+    console: Option<CapHandle>  # holding the text console for a prompt
 
 # authd's seeds, or the word for the one it cannot do without.
 fn find_seeds() -> Result<Seeds, StrView>
@@ -112,6 +119,7 @@ fn find_seeds() -> Result<Seeds, StrView>
         channel: held(seed_of_type(CAP_TYPE_CHANNEL), "channel")?,
         resolver: held(seed_of_type(CAP_TYPE_RESOLVER), "resolver")?,
         seat: login_job_seed(LoginJob.Seat, 0),
+        console: seed_of_type(CAP_TYPE_INPUT),
     })
 
 fn held(seed: Option<CapHandle>, word: StrView) -> Result<CapHandle, StrView>
@@ -166,6 +174,8 @@ pub fn main(args: Span<StrView>) -> i32
     match service_seed_for(names.account, CAP_RIGHT_CONNECT)
         Some(name) => authd.host().offer_account_name(name)
         None => eprint("authd: given no capability to lend sessions {AUTHD_ACCOUNT_SERVICE}\n")
+    if seeds.console.is_some()
+        offer_elevation(@&authd, names.elevate)
     match start
         Standby =>
             life.phase = Phase.Standby
@@ -173,6 +183,13 @@ pub fn main(args: Span<StrView>) -> i32
         Serve => report_taken_up(take_up(@&authd, @&life.run))
     print("authd: serving {accounts} accounts\n")
     serve_forever(@&authd, @names, svcd, @&life)
+
+# Have every session started from now reach `elevate`, the id of the name
+# elevations are asked for on, by the capability for it authd was seeded.
+fn offer_elevation(authd: @&Authd<SessionHost>, elevate: u32)
+    match service_seed_for(elevate, CAP_RIGHT_CONNECT)
+        Some(name) => authd.host().offer_elevation(name)
+        None => eprint("authd: given no capability to lend sessions {ELEVATE_SERVICE}\n")
 
 # Why authd cannot take one of its names.
 struct NameError
@@ -197,6 +214,7 @@ fn claim_names(start: Start) -> Result<ServedNames, NameError>
         login: claim(AUTHD_SERVICE, start)?,
         seat: claim(AUTHD_SEAT_SERVICE, start)?,
         account: claim(AUTHD_ACCOUNT_SERVICE, start)?,
+        elevate: claim(ELEVATE_SERVICE, start)?,
     })
 
 # Take `name` as `start` says: the service's id.
@@ -230,6 +248,8 @@ impl Life
                     eprint("authd: {e.describe().as_view()}\n")
                 self.failing = true
 
+type Desk = ConsoleDesk<SystemConsole>
+
 # The most connections authd watches at once: one Watch's endpoints.
 const MAX_CLIENTS: i64 = WAIT_ENDPOINTS_MAX
 
@@ -255,7 +275,8 @@ impl Clients
     # serves, or a newcomer the watch has no room for, is closed before
     # anything it sent is read. A seat that connects again replaces its old
     # connection.
-    fn admit(self: @&Clients, client: Client, names: @ServedNames, authd: @&Authd<SessionHost>)
+    fn admit(self: @&Clients, client: Client, names: @ServedNames, authd: @&Authd<SessionHost>,
+             desk: @&Desk)
         let caller: Caller = match names.caller_of(client.service)
             Some(c) => c
             None =>
@@ -264,7 +285,7 @@ impl Clients
                 return
         match make_room(span_from_vec(@self.conns), MAX_CLIENTS, caller)
             Room => pass
-            Close(i) => self.close_at(i, authd)
+            Close(i) => self.close_at(i, authd, desk)
             Full =>
                 eprint("authd: refused a client: no connection open gives way to it\n")
                 let _ = close(@client.channel)
@@ -275,11 +296,14 @@ impl Clients
                 None => pass
         self.conns.push(Conn { channel: client.channel, caller: caller })
 
-    # Close connection `i` and stop watching it; the seat's is gone then.
-    fn close_at(self: @&Clients, i: i64, authd: @&Authd<SessionHost>)
+    # Close connection `i` and stop watching it: the seat's is gone then, and
+    # so is what an elevation's asker held for as long as it ran.
+    fn close_at(self: @&Clients, i: i64, authd: @&Authd<SessionHost>, desk: @&Desk)
         let conn: Conn = self.conns[i]
-        if conn.caller == Caller.Seat
-            authd.host().seat_gone(@conn.channel)
+        match conn.caller
+            Login | Session => pass
+            Seat => authd.host().seat_gone(@conn.channel)
+            Elevate => desk.closed(authd.host().now_ms(), @conn.channel)
         let _ = close(@conn.channel)
         self.conns.remove_at(i)
 
@@ -302,6 +326,7 @@ fn serve_forever(
 ) -> i32
     var msg: Message = Message.new(MSG_AUTHD)
     var clients: Clients = Clients.new()
+    var desk: Desk = ConsoleDesk.new(SystemConsole.new())
     match svcd
         Some(page) => page.say_ready()
         None => pass
@@ -319,26 +344,28 @@ fn serve_forever(
                 eprint("authd: wait: {e.message()}\n")
                 return EXIT_FAILED
         for i in 0..arrived.len()
-            clients.admit(arrived[i], names, authd)
+            clients.admit(arrived[i], names, authd, @&desk)
         if serving
-            serve_clients(authd, @&clients, @&msg, life)
-            reap_sessions(authd)
+            serve_clients(authd, @&clients, @&msg, @&desk, life)
+            elevation_tick(@&desk, authd)
+            reap_sessions(authd, @&desk)
             life.keep(authd)
             if authd.host().has_user_services()
                 life.roll.go_on(authd.store())
         match svcd
-            Some(page) => serve_svcd(authd, @page, life)
+            Some(page) => serve_svcd(authd, @&desk, @page, life)
             None => pass
 
 # Read every client, and close each whose peer has gone.
-fn serve_clients(authd: @&Authd<SessionHost>, clients: @&Clients, msg: @&Message, life: @&Life)
+fn serve_clients(authd: @&Authd<SessionHost>, clients: @&Clients, msg: @&Message, desk: @&Desk,
+                 life: @&Life)
     var i: i64 = 0
     while i < clients.len()
         let conn: Conn = clients.conns[i]
-        match serve_client(authd, @conn.channel, conn.caller, msg, life)
+        match serve_client(authd, @conn.channel, conn.caller, msg, desk, life)
             Open =>
                 i += 1
-            Closed => clients.close_at(i, authd)
+            Closed => clients.close_at(i, authd, desk)
 
 # Act on each message waiting on `channel` from `caller`, and answer it
 # there. A message of a type `caller`'s name does not allow is
@@ -347,7 +374,7 @@ fn serve_clients(authd: @&Authd<SessionHost>, clients: @&Clients, msg: @&Message
 # that one that sends without end cannot keep authd from everyone else.
 fn serve_client(
     authd: @&Authd<SessionHost>, channel: @CapHandle, caller: Caller, msg: @&Message,
-    life: @&Life,
+    desk: @&Desk, life: @&Life,
 ) -> Link
     loop
         let got: Received = match recv(channel, msg)
@@ -363,16 +390,25 @@ fn serve_client(
                 Login => answer_request(authd, channel, Reach.Every, msg, @got, life)
                 Session => answer_request(authd, channel, Reach.OwnAccount, msg, @got, life)
                 Seat => act_on_seat_frame(authd, msg, @got)
+                Elevate => ask_desk(authd, desk, *channel, msg, @got)
         let payload: [u8] = @msg.payload
         payload.secure_zero()
-        if caller == Caller.Session
+        if caller.is_in_session()
             return Link.Open
+
+# Hand the elevation request in `msg` to the desk, with who the kernel says
+# sent it.
+fn ask_desk(authd: @&Authd<SessionHost>, desk: @&Desk, channel: CapHandle, msg: @Message,
+            got: @Received)
+    let asker = Asker { line: channel, pid: got.sender(), job: sender_job(got) }
+    elevation_asked(desk, authd, asker, read_elevate_request(msg, got.len()))
 
 # Answer the request in `msg`, from a client that may ask what `reach`
 # admits, on `channel`, the connection it came on, once its effect on the
-# run state is kept, so a request id it answered is one its successor knows. The reply carries the request's sequence number, so
-# the client can tell it from a reply to another request. A login whose
-# client has gone has its session ended.
+# run state is kept, so a request id it answered is one its successor knows.
+# The reply carries the request's sequence number, so the client can tell it
+# from a reply to another request. A login whose client has gone has its
+# session ended.
 fn answer_request(
     authd: @&Authd<SessionHost>, channel: @CapHandle, reach: Reach, msg: @Message,
     got: @Received, life: @&Life,
@@ -484,14 +520,16 @@ fn tell_running(authd: @&Authd<SessionHost>, ids: Vec<u64>)
         Ok(_) => pass
         Err(e) => eprint("authd: the seat missed Running: {e.message()}\n")
 
-# Answer svcd's Ping, or carry out its order and then obey it.
-fn serve_svcd(authd: @&Authd<SessionHost>, page: @Supervised, life: @&Life)
+# Answer svcd's Ping, or carry out its order and then obey it. An authd that
+# has drained gives the console back: its successor may ask there next.
+fn serve_svcd(authd: @&Authd<SessionHost>, desk: @&Desk, page: @Supervised, life: @&Life)
     let order: Order = match page.serve(authd.host().running() as u64)
         Some(o) => o
         None => return
     match obey(@&life.phase, authd, @&life.run, order)
         Activated(taken) => report_taken_up(taken)
         Drained(unkept) =>
+            desk.shut(authd.host().now_ms())
             match unkept
                 Some(e) => eprint("authd: drained; the last state: {e.describe().as_view()}\n")
                 None => print("authd: drained\n")
@@ -535,13 +573,15 @@ fn answer_unlock(authd: @&Authd<SessionHost>, ask: UnlockAsk)
         Ok(_) => pass
         Err(e) => eprint("authd: the seat missed UnlockAnswer: {e.message()}\n")
 
-# Forget each session whose job has ended, and tell the seat.
-fn reap_sessions(authd: @&Authd<SessionHost>)
+# Forget each session whose job has ended, end what it was granted, and tell
+# the seat.
+fn reap_sessions(authd: @&Authd<SessionHost>, desk: @&Desk)
     loop
         let job: JobId = match authd.host().reap_ended()
             Some(j) => j
             None => return
         authd.end_session(job)
+        desk.session_over(authd.host().now_ms(), job)
         print("authd: session job {job.value} ended\n")
         match authd.host().tell_seat(SeatMessage.SessionEnded(job.value))
             Ok(_) => pass

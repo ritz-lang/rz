@@ -196,10 +196,11 @@ into. That is why an account's services have their jobs under `services`
 instead: theirs may well be empty, and ending one wipes the home key held
 for it.
 
-authd serves three names (`authd/lib/callers.ritz`): `authd`, for logins
+authd serves four names (`authd/lib/callers.ritz`): `authd`, for logins
 (`login` on the console, the greeter on a display), `authd.seat`, for
-the display's seat, prism-session, and `authd.account`, for the programs of
-a session. A client's name decides what it may
+the display's seat, prism-session, `authd.account`, for the programs of
+a session, and `authd.elevate`, for `sudo` in a session on the text console
+(§21.4). A client's name decides what it may
 ask: a request of another kind is refused, so a login client can't
 unlock, end or list a session, and the greeter holds CONNECT on `authd`
 alone. A session's program may ask only to change its own account's
@@ -364,7 +365,7 @@ The rules:
 
 | Service | Holds | Notes |
 |---|---|---|
-| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `logins = true`; serves `authd` (logins), `authd.seat` (the display's seat, §3.2) and `authd.account` (a session's programs), and connects to the last to lend it to each session; connects to `svcd.admin` (`sessions`, `mint`, §21.4) | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
+| authd | NAMESPACE `/` (read, write, create, delete, list, execute, derive); CHANNEL (send, recv, derive); RESOLVER (read, derive); `logins = true`; serves `authd` (logins), `authd.seat` (the display's seat, §3.2), `authd.account` (a session's programs) and `authd.elevate` (its console sessions' `sudo`, §21.4), and connects to the last two to lend them to sessions; connects to `svcd.admin` (`sessions`, `mint`, §21.4) | `projects/authd/etc/authd.toml`, shipped at `/etc/logins/authd.toml` for the svcd of its own it runs under (§3.3). It narrows the whole tree into each session's view, so it holds the whole tree. The only process that can make a session under `users`; `/var/lib/authd` is a state dataset (§9.1) |
 | netd | DEVICE ASSIGN on the NIC, which gives it the IRQ, MMIO, DMA window and link page (§4.3); serves `net` | |
 | resolvd | connects to `net`; NAMESPACE `/etc/resolve.toml` (read); RESOLVER GRANT; serves `resolver`; sysfs prefix `/sys/net/dns` | its own restart loop goes: svcd does that |
 | wifid | WIFI (read, write, assign) | `projects/indium/services/wifid.toml`; it holds no device, no filesystem and no channel, and stops where the NIC has no radio (`WIFI.md`) |
@@ -1699,7 +1700,7 @@ lists the one it connects with first.
 |---|---|
 | the console session of a machine without accounts (init seeds it, #7021) | `swap`, `view`, `control`, `enable`, `install` |
 | a session authd starts | `user` |
-| authd | `sessions` and `mint`, in its manifest; and `user`, lent beside it to seed into sessions |
+| authd | `sessions`, and `mint` for the text console's elevations, in its manifest; and `user`, lent beside it to seed into sessions |
 | sshd | `mint`; `sessions` and `user` once it gives each login a job of its own (§22.2) |
 | prism-session | `mint` |
 | `updated` (§11) | `swap`, `view` |
@@ -1745,12 +1746,23 @@ It gives what the trusted prompt gives: one request, no standing authority.
 ELEVATION.md, "Over ssh", has the list, the refusals and what a signature is
 worth with each kind of agent.
 
-prism-session and sshd hold no GRANT source of their own for `svcd.admin`.
+prism-session, sshd and authd hold no GRANT source of their own for `svcd.admin`.
 svcd may grant them one because of a rule for the server of a name: it may
 grant a capability to connect to that name, and to no other, to a process
 that holds the other end of a channel it holds.
 
-The text console can't elevate yet.
+**On the text console** there is no display to draw the trusted prompt on, so
+authd is the authority (O-D4, #7123). It serves `authd.elevate`, which every
+session it starts there can reach. `sudo` asks on it, and authd does what
+prism-session does above: `describe` (the prompt lists what a pending install
+asks for, §21.5), a password, `mint`, a grant to `sudo` with SEED, and a
+revoke when the lease ends. authd reads the password from the console itself,
+and the kernel cuts the session's programs off from what is typed until it
+has it (ELEVATION.md §4.4). What lets it is INPUT with ASSIGN, which init
+lends the logins' svcd on the text console alone; without it authd offers its
+sessions no elevation. A build that is swapped out refuses the prompt it has up
+and revokes its grants, and the next one serves the name. An account whose password nobody knows is refused
+`no-password`: it elevates over ssh.
 
 ### 21.5 Installing a system service
 
@@ -2092,7 +2104,7 @@ Still open, each written above as recommended:
 | O-D1 | A required service fails for good | Dependants keep running | #7120 |
 | O-D2 | A user service outlives the session | The home key stays loaded while it runs | #7121 |
 | O-D3 | Who may start a user service before login | Any account | #7122 |
-| O-D4 | Elevating on the text console and over ssh | authd asks on the console; over ssh a key of the elevate list signs through the forwarded agent (§21.4) | #7123 |
+| O-D4 | Elevating on the text console and over ssh | Decided: authd asks for the password on the console; over ssh a key of the elevate list signs through the forwarded agent (§21.4) | #7123 |
 
 | Card | Builds | From sections |
 |---|---|---|

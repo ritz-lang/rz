@@ -1,0 +1,104 @@
+# console_io: ConsoleIo on Harland. The console is authd's own stdin, held
+# for a prompt and written to as the terminal it is; a grant is the
+# capability svcd mints for one service.
+
+import ritzlib.cap { CAP_RIGHT_CONNECT, CAP_RIGHT_SEED, CapHandle }
+import ritzlib.console_hold { ConsoleHold, console_hold }
+import ritzlib.errno { Errno }
+import ritzlib.fd { fd_stdin }
+import ritzlib.ipc { Message, send }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import ritzlib.time { Duration, duration_ms }
+import ritzlib.timedread { TimedRead, read_timeout }
+import svc_abi.svc_admin { rights_text }
+import svc_abi.svc_mint { Described, MintError, describe_service, mint_service }
+
+import lib.console_elevation { ConsoleIo, Made, NoFacts, ServiceFacts, Typed }
+import lib.elevate { ElevateAnswer, MSG_ELEVATE_ANSWER, put_elevate_answer }
+
+# How long svcd has to answer: authd serves nobody meanwhile.
+const PATIENCE_MS: i64 = 1000
+# What an asker holds of a grant: using it, and handing it to its command.
+const HELD_RIGHTS: u32 = CAP_RIGHT_CONNECT | CAP_RIGHT_SEED
+
+pub struct SystemConsole
+    hold: Option<ConsoleHold>   # while a prompt is up
+
+impl SystemConsole
+    pub fn new() -> SystemConsole
+        SystemConsole { hold: None }
+
+fn patience() -> Duration
+    duration_ms(PATIENCE_MS)
+
+fn say_failed(service: StrView, e: @MintError)
+    let why: String = e.describe()
+    eprint("authd: no elevation for {service}: {why.as_view()}\n")
+
+impl ConsoleIo for SystemConsole
+    fn describe(self: @&SystemConsole, service: StrView) -> Result<ServiceFacts, NoFacts>
+        let described: Result<Described, MintError> = describe_service(service, patience())
+        match described
+            Ok(found) =>
+                Ok(ServiceFacts {
+                    rights: found.rights, words: rights_text(found.rights),
+                    asks: found.capabilities,
+                })
+            Err(e) =>
+                say_failed(service, @e)
+                match e
+                    Refused(_) => Err(NoFacts.Refused)
+                    NoAnswer(_) => Err(NoFacts.Unreached)
+                    BadAnswer => Err(NoFacts.Unreached)
+
+    fn grant(self: @&SystemConsole, service: StrView, rights: u32, pid: u32) -> Result<Made, Errno>
+        let minted: Result<CapHandle, MintError> = mint_service(service, rights, patience())
+        let source: CapHandle = match @minted
+            Ok(cap) => cap
+            Err(e) =>
+                say_failed(service, @e)
+                return Err(Errno.Perm)
+        match source.grant(pid, HELD_RIGHTS)
+            Ok(held) => Ok(Made { source: source, held: held.packed() })
+            Err(e) =>
+                eprint("authd: pid {pid} takes no grant: {e.message()}\n")
+                let _ = source.revoke()
+                Err(e)
+
+    fn revoke(self: @&SystemConsole, source: CapHandle) -> Result<(), Errno>
+        source.revoke()
+
+    fn hold(self: @&SystemConsole) -> Result<(), Errno>
+        self.hold = Some(console_hold(@fd_stdin())?)
+        Ok(())
+
+    fn release(self: @&SystemConsole)
+        self.hold = None
+
+    fn typed(self: @&SystemConsole) -> Typed
+        var byte: [1]u8 = [0]
+        let bytes: [u8] = @byte
+        defer bytes.secure_zero()
+        match read_timeout(@fd_stdin(), @byte, 0)
+            Ok(got) =>
+                match got
+                    Read(n) => if n == 0 then Typed.Ended else Typed.Key(byte[0])
+                    TimedOut => Typed.Nothing
+            Err(_) => Typed.Ended
+
+    fn say(self: @&SystemConsole, text: StrView)
+        # Never stderr, which is authd's log. A console that takes no more
+        # shows no prompt, which then runs out of time.
+        let _ = fd_stdin().write_str(text)
+
+    fn answer(self: @&SystemConsole, line: CapHandle, answer: ElevateAnswer) -> Result<(), Errno>
+        var msg: Message = Message.new(MSG_ELEVATE_ANSWER)
+        match put_elevate_answer(@&msg, @answer)
+            Ok(_) => send(@line, @msg)
+            Err(_) => Err(Errno.Inval)
+
+    fn audit(self: @&SystemConsole, line: StrView)
+        print("authd: elevation: {line}\n")

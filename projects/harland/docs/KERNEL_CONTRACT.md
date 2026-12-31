@@ -385,6 +385,26 @@ fn sys_tty_setattr(fd: i32, attrs: *TtyAttrs) -> i32
   enters raw mode.
 - **Returns**: 0, ENOTTY for any other fd, EFAULT for a bad `attrs`
 
+#### SYS_TTY_HOLD (0x608)
+
+```ritz
+# Read the console alone and unechoed, or stop
+fn sys_tty_hold(fd: i32, on: i32) -> i32
+```
+
+- **on**: non-zero gives the calling process the console; 0 gives it back.
+  While it is held only the holder's reads return input. Every other reader
+  waits, one already blocked in `read(0)` included, and the holder reads raw
+  bytes: no echo, no line editing, no Ctrl-C kill, whatever `tty_setattr`
+  says meanwhile. Taking and ending a hold drop the input nobody has read, so
+  what was typed before a prompt does not answer it, and what was typed at it
+  does not reach the shell. The holder's exit ends the hold.
+- **fd**: a console fd
+- **Returns**: 0; ENOTTY for any other fd, a pty's too; EPERM without INPUT
+  with ASSIGN, or for an end by a process that holds nothing; EBUSY while any
+  process holds it. `ritzlib.console_hold` wraps it; authd's elevation prompt
+  (`authd/lib/console_elevation.ritz`) is what it is for.
+
 #### SYS_TTY_GETWINSIZE (97), SYS_TTY_SETWINSIZE (98)
 
 ```ritz

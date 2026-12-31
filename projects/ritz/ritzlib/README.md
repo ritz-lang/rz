@@ -91,6 +91,7 @@ pub fn main() -> i32
 | `command.ritz` | `ritzlib.command` | start a program with its stdin, stdout and stderr |
 | `config.ritz` | `ritzlib.config` | configuration files, overrides first: /run/etc, /var/etc, /etc |
 | `confined.ritz` | `ritzlib.confined` | resolve and open untrusted relative paths under a directory root |
+| `console_hold.ritz` | `ritzlib.console_hold` | read the text console alone, unechoed, for a password prompt (Harland) |
 | `cpu.ritz` | `ritzlib.cpu` | x86_64 instructions: TSC, CPUID, XCR0, pause, barriers, ring, interrupts |
 | `crc32.ritz` | `ritzlib.crc32` | CRC-32 (IEEE 802.3) and CRC-32C (Castagnoli), slice by 8 |
 | `crc32_tables.ritz` | `ritzlib.crc32_tables` | generated slice-by-8 tables for CRC-32 and CRC-32C. |

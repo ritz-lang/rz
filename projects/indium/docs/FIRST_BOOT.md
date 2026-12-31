@@ -125,6 +125,8 @@ account on the machine, setup asks the instance metadata service, IMDSv2 only:
 
 The account is `indium`, an administrator without HYPERVISOR, so `linux` and
 `lx` refuse. Nobody has its password: it is random and forgotten.
+So it cannot log in on the serial console, and `sudo` there would refuse it
+`no-password`: ssh is the one way in.
 The launch key goes into `/home/indium/.ssh/authorized_keys` and must be
 `ssh-ed25519`, the one kind sshd takes; any other is refused by name, since a
 key that can't log in is a machine nobody can reach. Its fingerprint goes on

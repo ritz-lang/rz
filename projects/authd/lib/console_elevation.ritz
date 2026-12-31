@@ -1,0 +1,448 @@
+# console_elevation: authd as the elevation authority of the text console
+# (projects/prism/docs/ELEVATION.md, "On the text console").
+#
+# There is no display to draw a trusted prompt on, so authd asks for the
+# password itself. It holds the console while it does: the session's
+# programs, the one that asked among them, read nothing of what is typed. It
+# knows who asks from the kernel (the asker's job, whose login made it),
+# never from the request.
+#
+# One prompt at a time, and none waits behind it: the console has one
+# keyboard. A grant is one service's, for the asker alone, with SEED so
+# `sudo` can hand it to the command it starts and never GRANT. It is revoked
+# when the asker's connection closes (Once), when its time is up (For), or
+# when the session ends; authd's exit revokes it too.
+#
+# The desk never waits: the service feeds it requests, closed connections
+# and the time, so logins and ended sessions are served while a prompt is up.
+# What it cannot do itself is ConsoleIo's, so a host test drives it.
+
+import ritzlib.cap { CAP_RIGHT_EXECUTE, CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.ptr { replace_value }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.account { Account }
+import lib.authd { Authd, Host, JobId, Verdict }
+import lib.elevate {
+    BACKOFF_MS, ElevateAnswer, ElevateGrant, ElevateKind, ElevateRefusal, ElevateRequest,
+    ElevateWireError, LOCKOUT_MS, Lifetime, Scope, WRONG_PASSWORDS_TO_LOCK,
+}
+import lib.elevate_audit {
+    AuditEvent, AuditWhat, AuditWho, RevokeCause, audit_line, malformed_line,
+}
+import lib.secret_line { Keyed, SecretLine }
+
+# How long a prompt waits for its password: nobody else can type meanwhile.
+pub const PROMPT_MS: i64 = 60000
+# What the audit log calls the requester's app: the console has none.
+const APP: StrView = "console"
+
+# Who sent a request: the connection it came on, and the process and job the
+# kernel names.
+pub struct Asker
+    line: CapHandle
+    pid: u32
+    job: Option<JobId>
+
+# What svcd says of a service somebody wants to act on.
+pub struct ServiceFacts
+    rights: u32                 # what a grant on it allows, as svcd takes it back
+    words: String               # the same, for the prompt
+    asks: Vec<String>           # what an install that waits for approval asks for
+
+# Why svcd says nothing of a service.
+pub enum NoFacts
+    Refused                     # svcd makes no grant on it: it may have none of that name
+    Unreached                   # there is no svcd, or no answer
+
+# A grant that was made: authd's own copy, whose revocation takes the other,
+# and the handle the asker holds.
+pub struct Made
+    source: CapHandle
+    held: u64
+
+# What was typed since the last look.
+pub enum Typed
+    Key(u8)
+    Nothing
+    Ended                       # the console's input is gone
+
+# What the desk cannot do by itself. lib/console_io.ritz is the Harland one.
+pub trait ConsoleIo
+    # What svcd says of `service`, before anybody is asked.
+    fn describe(self: @&Self, service: StrView) -> Result<ServiceFacts, NoFacts>
+    # Make a capability to act on `service`, allowing describe's `rights`,
+    # and give `pid` a copy with SEED.
+    fn grant(self: @&Self, service: StrView, rights: u32, pid: u32) -> Result<Made, Errno>
+    fn revoke(self: @&Self, source: CapHandle) -> Result<(), Errno>
+    # Read the console alone, unechoed, until `release`.
+    fn hold(self: @&Self) -> Result<(), Errno>
+    fn release(self: @&Self)
+    # The next key typed on the held console, without waiting for one.
+    fn typed(self: @&Self) -> Typed
+    # Show `text` on the console.
+    fn say(self: @&Self, text: StrView)
+    fn answer(self: @&Self, line: CapHandle, answer: ElevateAnswer) -> Result<(), Errno>
+    # Append `line` to the audit log.
+    fn audit(self: @&Self, line: StrView)
+
+# A request that named its asker, owned.
+struct Asking
+    line: CapHandle
+    pid: u32
+    job: JobId
+    uid: u32
+    user: String                # the account's name
+    kind: ElevateKind
+    scope_text: String
+    rights: u32
+    lifetime: Lifetime
+    reason: String
+    task: String                # what the service would be asked
+
+impl Asking
+    fn who(self: @Asking) -> AuditWho
+        AuditWho { app: APP, pid: self.pid as i32, uid: self.uid, session: self.job.value }
+
+    fn what(self: @Asking) -> AuditWhat
+        AuditWhat {
+            kind: self.kind, scope: self.scope_text.as_view(), rights: self.rights,
+            lifetime: self.lifetime, task: self.task.as_view(),
+        }
+
+# The prompt that is up.
+struct Prompt
+    asking: Asking
+    allows: u32                 # what the grant will allow
+    typed: SecretLine
+    wrong: i64
+    until_ms: i64
+
+struct Lease
+    asking: Asking
+    source: CapHandle
+    expires_ms: Option<i64>     # None for Once: until the asker's connection closes
+
+# The console's elevation desk: its I/O, the prompt, the leases and the rate
+# state.
+pub struct ConsoleDesk<I: ConsoleIo>
+    io: I
+    prompt: Option<Prompt>
+    leases: Vec<Lease>
+    resting_until_ms: i64       # a prompt ended without a grant: none before then
+
+impl<I: ConsoleIo> ConsoleDesk<I>
+    pub fn new(io: I) -> ConsoleDesk<I>
+        ConsoleDesk {
+            io: io, prompt: None, leases: vec_new<Lease>(), resting_until_ms: 0,
+        }
+
+    pub fn io(self: @&ConsoleDesk<I>) -> @&I
+        @&self.io
+
+    # Whether a prompt is up.
+    pub fn is_asking(self: @ConsoleDesk<I>) -> bool
+        self.prompt.is_some()
+
+    # The connection `line` closed: its asker is gone. Its prompt is taken
+    # down and what it held for as long as it ran is revoked.
+    pub fn closed(self: @&ConsoleDesk<I>, now_ms: i64, line: @CapHandle)
+        let asked: bool = match @self.prompt
+            Some(p) => p.asking.line.packed() == line.packed()
+            None => false
+        if asked
+            self.drop_prompt(now_ms)
+        var i: i64 = 0
+        while i < self.leases.len()
+            let lease: @Lease = @self.leases[i]
+            if lease.expires_ms.is_none() and lease.asking.line.packed() == line.packed()
+                self.revoke_at(now_ms, i, AuditEvent.Revoke(RevokeCause.HolderExited))
+            else
+                i += 1
+
+    # The session `job` ended, and so does all it was granted.
+    pub fn session_over(self: @&ConsoleDesk<I>, now_ms: i64, job: JobId)
+        let asked: bool = match @self.prompt
+            Some(p) => p.asking.job.eq(job)
+            None => false
+        if asked
+            self.drop_prompt(now_ms)
+        var i: i64 = 0
+        while i < self.leases.len()
+            if self.leases[i].asking.job.eq(job)
+                self.revoke_at(now_ms, i, AuditEvent.Revoke(RevokeCause.Logout))
+            else
+                i += 1
+
+    # authd serves no more: refuse the prompt that is up, and revoke every
+    # lease, which would go with this process unlogged.
+    pub fn shut(self: @&ConsoleDesk<I>, now_ms: i64)
+        self.give_up(now_ms, ElevateRefusal.Unavailable, 0)
+        while self.leases.len() > 0
+            self.revoke_at(now_ms, 0, AuditEvent.Revoke(RevokeCause.Shutdown))
+
+    # Revoke every lease whose time is up.
+    fn expire(self: @&ConsoleDesk<I>, now_ms: i64)
+        var i: i64 = 0
+        while i < self.leases.len()
+            let over: bool = match self.leases[i].expires_ms
+                Some(at) => now_ms >= at
+                None => false
+            if over
+                self.revoke_at(now_ms, i, AuditEvent.Expire)
+            else
+                i += 1
+
+    # Revoke lease `i`. A revocation the kernel refuses still forgets it: the
+    # source is gone, and the asker's copy went with it.
+    fn revoke_at(self: @&ConsoleDesk<I>, now_ms: i64, i: i64, event: AuditEvent)
+        let lease: Lease = self.leases.remove(i)
+        let _ = self.io.revoke(lease.source)
+        self.log(now_ms, event, @lease.asking)
+
+    # Why nobody is asked for a password at `now_ms`; None when one can be.
+    fn rate_limit(self: @ConsoleDesk<I>, now_ms: i64) -> Option<ElevateRefusal>
+        if self.is_asking()
+            return Some(ElevateRefusal.Busy)
+        if now_ms < self.resting_until_ms
+            return Some(ElevateRefusal.TooSoon)
+        None
+
+    # Hold the console and ask `asking`'s user for a password, or refuse it.
+    fn put_up(self: @&ConsoleDesk<I>, now_ms: i64, asking: Asking, facts: ServiceFacts)
+        if self.io.hold().is_err()
+            self.refuse(now_ms, @asking, ElevateRefusal.Unavailable)
+            return
+        let header: String = prompt_header(@asking, @facts)
+        self.io.say(header.as_view())
+        self.say_ask(asking.user.as_view())
+        self.prompt = Some(Prompt {
+            asking: asking, allows: facts.rights, typed: SecretLine.new(), wrong: 0,
+            until_ms: now_ms + PROMPT_MS,
+        })
+
+    fn say_ask(self: @&ConsoleDesk<I>, user: StrView)
+        var ask: String = string_new()
+        format_into(@&ask, "password for {user} (Ctrl-C refuses): ")
+        self.io.say(ask.as_view())
+
+    # Take the prompt down, giving the console back. What was typed is wiped
+    # first: moving the prompt out would leave a copy of it behind.
+    fn take_down(self: @&ConsoleDesk<I>) -> Option<Prompt>
+        match @&self.prompt
+            Some(p) => p.typed.clear()
+            None => return None
+        self.io.release()
+        self.io.say("\n")
+        replace_value<Option<Prompt>>(@&self.prompt, None)
+
+    # Take the prompt down with nobody left to answer.
+    fn drop_prompt(self: @&ConsoleDesk<I>, now_ms: i64)
+        match self.take_down()
+            Some(p) => self.log(now_ms, AuditEvent.Cancel, @p.asking)
+            None => pass
+
+    # Take the prompt down without a grant, and rest for `rest_ms`.
+    fn give_up(self: @&ConsoleDesk<I>, now_ms: i64, why: ElevateRefusal, rest_ms: i64)
+        self.resting_until_ms = now_ms + rest_ms
+        match self.take_down()
+            Some(p) => self.refuse(now_ms, @p.asking, why)
+            None => pass
+
+    # The password was right: make the grant and answer with it.
+    fn approve(self: @&ConsoleDesk<I>, now_ms: i64)
+        let prompt: Prompt = match self.take_down()
+            Some(p) => p
+            None => return
+        let asking: Asking = prompt.asking
+        let made: Made = match self.io.grant(asking.scope_text.as_view(), prompt.allows, asking.pid)
+            Ok(m) => m
+            Err(_) =>
+                self.refuse(now_ms, @asking, ElevateRefusal.Unavailable)
+                return
+        self.log(now_ms, AuditEvent.Grant, @asking)
+        let line: CapHandle = asking.line
+        let answer = ElevateAnswer.Granted(ElevateGrant {
+            handle: made.held, lifetime: asking.lifetime,
+        })
+        let expires: Option<i64> = asking.lifetime.expires_at(now_ms)
+        self.leases.push(Lease { asking: asking, source: made.source, expires_ms: expires })
+        if self.io.answer(line, answer).is_err()
+            let last: i64 = self.leases.len() - 1
+            self.revoke_at(now_ms, last, AuditEvent.Revoke(RevokeCause.Unanswered))
+
+    # Log that `asking` is refused for `why`, and tell the asker. One that
+    # cannot hear it was given nothing to take back.
+    fn refuse(self: @&ConsoleDesk<I>, now_ms: i64, asking: @Asking, why: ElevateRefusal)
+        let event: AuditEvent = match why
+            Cancelled => AuditEvent.Cancel
+            NotAllowed | WrongPassword | Busy | TooSoon | ScopeUnsupported | Unavailable |
+                NoPassword | NoAgent | KeyNotAllowed => AuditEvent.Refuse(why)
+        self.log(now_ms, event, asking)
+        let _ = self.io.answer(asking.line, ElevateAnswer.Refused(why))
+
+    fn log(self: @&ConsoleDesk<I>, now_ms: i64, event: AuditEvent, asking: @Asking)
+        let who: AuditWho = asking.who()
+        let what: AuditWhat = asking.what()
+        let line: String = audit_line(now_ms, event, @who, @what, None)
+        self.io.audit(line.as_view())
+
+# `asker` sent `asked`, or something that does not parse: ask for the
+# password of the account whose session it runs in, or refuse it.
+pub fn elevation_asked<H: Host, I: ConsoleIo>(
+    desk: @&ConsoleDesk<I>, authd: @&Authd<H>, asker: Asker,
+    asked: Result<ElevateRequest, ElevateWireError>,
+)
+    let now_ms: i64 = authd.host().now_ms()
+    let job: JobId = match asker.job
+        Some(j) => j
+        None => return refuse_stranger(desk, now_ms, @asker)
+    let account: @Account = match authd.owner_of(job)
+        Some(a) => a
+        None => return refuse_stranger(desk, now_ms, @asker)
+    let has_password: bool = account.has_password
+    let uid: u32 = account.id.value
+    let user: String = account.name.clone()
+    let request: ElevateRequest = match asked
+        Ok(r) => r
+        Err(e) =>
+            let who = AuditWho {
+                app: APP, pid: asker.pid as i32, uid: uid, session: job.value,
+            }
+            let line: String = malformed_line(now_ms, @who, e.describe())
+            desk.io.audit(line.as_view())
+            let _ = desk.io.answer(asker.line, ElevateAnswer.Refused(ElevateRefusal.NotAllowed))
+            return
+    var scope_text: String = string_new()
+    request.scope.append_to(@&scope_text)
+    let asking = Asking {
+        line: asker.line, pid: asker.pid, job: job, uid: uid, user: user, kind: request.kind,
+        scope_text: scope_text, rights: request.rights, lifetime: request.lifetime.capped(),
+        reason: string_from(request.reason), task: string_from(request.task),
+    }
+    log_request(desk, now_ms, @asking)
+    match refusal_of(@request, has_password)
+        Some(why) => return desk.refuse(now_ms, @asking, why)
+        None => pass
+    match desk.rate_limit(now_ms)
+        Some(why) => return desk.refuse(now_ms, @asking, why)
+        None => pass
+    match desk.io.describe(asking.scope_text.as_view())
+        Ok(facts) => desk.put_up(now_ms, asking, facts)
+        Err(e) =>
+            let why: ElevateRefusal = match e
+                Refused => ElevateRefusal.ScopeUnsupported
+                Unreached => ElevateRefusal.Unavailable
+            desk.refuse(now_ms, @asking, why)
+
+# Why `request` is refused before anybody is asked; None when it is not.
+fn refusal_of(request: @ElevateRequest, has_password: bool) -> Option<ElevateRefusal>
+    if request.kind != ElevateKind.Service
+        return Some(ElevateRefusal.ScopeUnsupported)
+    # A task has to be described before anyone approves it, and only
+    # prism-session may have that done.
+    if not request.task.is_empty()
+        return Some(ElevateRefusal.ScopeUnsupported)
+    if request.rights != CAP_RIGHT_EXECUTE
+        return Some(ElevateRefusal.NotAllowed)
+    if not has_password
+        return Some(ElevateRefusal.NoPassword)
+    None
+
+# A process no login's session holds may ask for nothing.
+fn refuse_stranger<I: ConsoleIo>(desk: @&ConsoleDesk<I>, now_ms: i64, asker: @Asker)
+    var line: String = string_new()
+    format_into(@&line, "t={now_ms} event=refuse outcome=not-allowed app={APP} pid={asker.pid}")
+    line.push_str(" session=none")
+    desk.io.audit(line.as_view())
+    let _ = desk.io.answer(asker.line, ElevateAnswer.Refused(ElevateRefusal.NotAllowed))
+
+fn log_request<I: ConsoleIo>(desk: @&ConsoleDesk<I>, now_ms: i64, asking: @Asking)
+    let who: AuditWho = asking.who()
+    let what: AuditWhat = asking.what()
+    let line: String = audit_line(now_ms, AuditEvent.Request, @who, @what,
+                                  Some(asking.reason.as_view()))
+    desk.io.audit(line.as_view())
+
+# Take what was typed at the prompt, and end what has run out of time.
+pub fn elevation_tick<H: Host, I: ConsoleIo>(desk: @&ConsoleDesk<I>, authd: @&Authd<H>)
+    desk.expire(authd.host().now_ms())
+    while desk.is_asking()
+        let keyed: Keyed = match desk.io.typed()
+            Key(byte) => key_typed(desk, byte)
+            Ended => Keyed.Cancelled
+            Nothing => break
+        match keyed
+            More => pass
+            Entered => password_entered(desk, authd)
+            Cancelled =>
+                desk.give_up(authd.host().now_ms(), ElevateRefusal.Cancelled, BACKOFF_MS)
+    let now_ms: i64 = authd.host().now_ms()
+    let over: bool = match @desk.prompt
+        Some(p) => now_ms >= p.until_ms
+        None => false
+    if over
+        desk.give_up(now_ms, ElevateRefusal.Cancelled, BACKOFF_MS)
+
+fn key_typed<I: ConsoleIo>(desk: @&ConsoleDesk<I>, byte: u8) -> Keyed
+    match @&desk.prompt
+        Some(p) => p.typed.key(byte)
+        None => Keyed.More
+
+# Check the password that was typed, as a login's is: grant, ask again, or
+# give up after the last wrong one.
+fn password_entered<H: Host, I: ConsoleIo>(desk: @&ConsoleDesk<I>, authd: @&Authd<H>)
+    let verdict: Verdict = match @desk.prompt
+        Some(p) =>
+            match p.typed.text()
+                Some(password) => authd.check_session(p.asking.job, password)
+                None => Verdict.Rejected
+        None => return
+    let now_ms: i64 = authd.host().now_ms()
+    match verdict
+        Accepted(_) => desk.approve(now_ms)
+        Throttled => desk.give_up(now_ms, ElevateRefusal.TooSoon, BACKOFF_MS)
+        Rejected => wrong_password(desk, now_ms)
+
+fn wrong_password<I: ConsoleIo>(desk: @&ConsoleDesk<I>, now_ms: i64)
+    var user: String = string_new()
+    var wrong: i64 = 0
+    match @&desk.prompt
+        Some(p) =>
+            p.typed.clear()
+            p.wrong += 1
+            wrong = p.wrong
+            user.push_str(p.asking.user.as_view())
+            # On a line of its own, below the prompt's.
+            desk.io.say("\nwrong password\n")
+            let who: AuditWho = p.asking.who()
+            let what: AuditWhat = p.asking.what()
+            let line: String = audit_line(now_ms, AuditEvent.WrongPassword, @who, @what, None)
+            desk.io.audit(line.as_view())
+        None => return
+    if wrong >= WRONG_PASSWORDS_TO_LOCK
+        desk.give_up(now_ms, ElevateRefusal.WrongPassword, LOCKOUT_MS)
+        return
+    desk.say_ask(user.as_view())
+
+# What the prompt shows above the password: who asks, for what (with every
+# capability a pending install wants, which is what is approved), and in the
+# asker's own words, why.
+fn prompt_header(asking: @Asking, facts: @ServiceFacts) -> String
+    var out: String = string_new()
+    let user: StrView = asking.user.as_view()
+    format_into(@&out, "\nauthd: {user} (pid {asking.pid}) asks to act on a system service\n")
+    format_into(@&out, "  service: {asking.scope_text.as_view()}\n")
+    format_into(@&out, "  allows:  {facts.words.as_view()}\n")
+    for i in 0..facts.asks.len()
+        format_into(@&out, "  wants:   {facts.asks[i].as_view()}\n")
+    match asking.lifetime
+        Once => out.push_str("  lasts:   until the command exits\n")
+        For(seconds) => format_into(@&out, "  lasts:   {seconds} seconds\n")
+    format_into(@&out, "  it says: {asking.reason.as_view()}\n")
+    out

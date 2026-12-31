@@ -1,11 +1,13 @@
 # callers: who reaches authd, by which of its names, and what each may send.
 #
-# authd serves three names (ritzlib.service): `authd` for logins,
-# `authd.seat` for the seat, and `authd.account` for the programs of a
+# authd serves four names (ritzlib.service): `authd` for logins,
+# `authd.seat` for a display's seat, `authd.account` for the programs of a
 # session, which may ask only for a change to their own account
-# (lib/serve.ritz Reach). login and each greeter hold CONNECT on `authd`
-# alone; prism-session holds it on `authd.seat` and grants greeters only
-# its `authd` capability; each session holds it on `authd.account`. The
+# (lib/serve.ritz Reach), and `authd.elevate` for the elevations that
+# sessions on the text console ask for (lib/console_elevation.ritz). login
+# and each greeter hold CONNECT on `authd` alone; prism-session holds it on
+# `authd.seat` and grants greeters only its `authd` capability; each session
+# holds it on `authd.account`, and a console session on `authd.elevate`. The
 # kernel tells authd which name each client connected to (Client.service),
 # and refuses a client without CONNECT on a name before authd hears of it.
 # authd serves each caller only its own messages: a login client is refused
@@ -19,6 +21,7 @@ import ritzlib.cap { CapHandle }
 import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 
+import lib.elevate { MSG_ELEVATE }
 import lib.seat { MSG_AUTHD, MSG_SEAT }
 
 # The name login clients connect to.
@@ -37,6 +40,7 @@ pub enum Caller
     Login               # requests on MSG_AUTHD: logins, password checks, account changes
     Seat                # the seat's messages on MSG_SEAT: Hello, Unlock and EndSession
     Session             # a session's program: its account's change, on MSG_AUTHD
+    Elevate             # a console session's program: its elevation requests, on MSG_ELEVATE
 
 impl Caller
     # Whether a message of `msg_type` is this caller's to send.
@@ -45,14 +49,23 @@ impl Caller
             Login => msg_type == MSG_AUTHD
             Seat => msg_type == MSG_SEAT
             Session => msg_type == MSG_AUTHD
+            Elevate => msg_type == MSG_ELEVATE
 
-# The ids the kernel gave the names authd serves: `authd`'s, `authd.seat`'s
-# and `authd.account`'s. It serves the seat's on the console too, where no
-# one holds CONNECT on it: a swap hands over every name of its manifest.
+    # Whether it is a program of a session, which anyone may have written.
+    pub fn is_in_session(self: Caller) -> bool
+        match self
+            Session | Elevate => true
+            Login | Seat => false
+
+# The ids the kernel gave the names authd serves. It serves all of them
+# wherever its users log in, for a swap hands over every name of its manifest:
+# no one holds CONNECT on the seat's on the console, nor on `authd.elevate` on
+# a display.
 pub struct ServedNames
     login: u32
     seat: u32
     account: u32
+    elevate: u32
 
 impl ServedNames
     # The caller of a client that connected to the service `service`; None
@@ -63,7 +76,9 @@ impl ServedNames
             return Some(Caller.Login)
         if service == self.seat
             return Some(Caller.Seat)
-        if service == self.account then Some(Caller.Session) else None
+        if service == self.account
+            return Some(Caller.Session)
+        if service == self.elevate then Some(Caller.Elevate) else None
 
 # A connection authd watches: authd's end, and who is on the other.
 pub struct Conn
@@ -78,19 +93,24 @@ pub enum Room
 
 # Room for one more connection, `newcomer`'s, beside `held`, those authd
 # watches in the order they connected, when it can watch at most `max`.
-# When full, the oldest session's gives way, or else the oldest login
-# client's: a client that holds its connection open cannot keep the greeter
-# or a new login out. The seat never does, and a session's newcomer closes
-# only another session's, as it does past MAX_SESSION_CONNS.
+# When full, the oldest session's gives way, or else the oldest elevation's,
+# or else the oldest login client's: a client that holds its connection open
+# cannot keep the greeter or a new login out. The seat never does, and a
+# session's newcomer closes only a session's, as it does past
+# MAX_SESSION_CONNS. Elevations have no such limit: each holds its connection
+# for as long as what it was granted.
 pub fn make_room(held: [Conn], max: i64, newcomer: Caller) -> Room
-    let from_session: bool = newcomer == Caller.Session
-    let crowded: bool = from_session and count_of(held, Caller.Session) >= MAX_SESSION_CONNS
+    let crowded: bool = newcomer == Caller.Session and
+        count_of(held, Caller.Session) >= MAX_SESSION_CONNS
     if held.len < max and not crowded
         return Room.Room
     match oldest(held, Caller.Session)
         Some(i) => return Room.Close(i)
         None => pass
-    if from_session
+    match oldest(held, Caller.Elevate)
+        Some(i) => return Room.Close(i)
+        None => pass
+    if newcomer.is_in_session()
         return Room.Full
     match oldest(held, Caller.Login)
         Some(i) => Room.Close(i)
