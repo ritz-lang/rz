@@ -1,0 +1,90 @@
+# Host tests for the files setup keeps the account's keys in
+# (src/setup_keys.ritz).
+
+import ritzlib.fs { path_join, read_file, stat, write_file }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.gvec { Vec }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import setup_keys { start_elevate_list, write_login_keys }
+import ssh.elevate_keys { is_allowed_in }
+import user_data { KeyGrant, LoginKey, parse_user_data }
+
+const ADA: StrView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOVXPtSQ89rdjlgBbqwJFYCa27tQxZvSXNZjtjRyGkLf k1"
+const BOB: StrView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINiwXiP/dSa7QJQqN2YYijMA1OsKGEciQCR4F4xvWOKC k2"
+const EVE: StrView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO0pC58Pndzy58KCerh4fdq/QWlyiJazuWYifcdjRLza k3"
+const MODE_BITS: i32 = 511          # 0777
+const PRIVATE_DIR: i32 = 448        # 0700
+const PRIVATE_FILE: i32 = 384       # 0600
+
+# `login` as a key that only logs in, and `elevate` as one that elevates.
+fn two_keys(login: StrView, elevate: StrView) -> Vec<LoginKey>
+    var text: String = String.new()
+    format_into(@&text, "login-key = {login}\nelevate-key = {elevate}\n")
+    parse_user_data(text.as_view()).unwrap()
+
+[[test_helper]]
+fn text_of(path: StrView) -> String
+    match read_file(path)
+        Ok(text) => text
+        Err(_) =>
+            assert false, "the file was written"
+            String.new()
+
+fn mode_of(path: StrView) -> i32
+    stat(path).unwrap().type_mode() & MODE_BITS
+
+# Whether the list `text` allows the key on `line`.
+fn allows(text: StrView, line: StrView) -> bool
+    let key: LoginKey = LoginKey.parse(line, KeyGrant.LoginOnly).unwrap()
+    is_allowed_in(text, span_from_vec<u8>(@key.blob))
+
+[[test]]
+fn test_every_key_is_a_line_of_a_private_authorized_keys() -> i32
+    let home = TempDir.new().unwrap()
+    let keys: Vec<LoginKey> = two_keys(ADA, BOB)
+    assert write_login_keys(home.path(), @keys).is_ok(), "written"
+    let ssh: String = path_join(home.path(), ".ssh")
+    let file: String = path_join(ssh.as_view(), "authorized_keys")
+    var want: String = String.new()
+    format_into(@&want, "{ADA}\n{BOB}\n")
+    assert text_of(file.as_view()).eq_string(@want), "both, in order"
+    assert mode_of(ssh.as_view()) == PRIVATE_DIR
+    assert mode_of(file.as_view()) == PRIVATE_FILE
+    0
+
+[[test]]
+fn test_only_a_marked_key_may_elevate() -> i32
+    let dir = TempDir.new().unwrap()
+    let list: String = path_join(dir.path(), "elevate_keys")
+    let keys: Vec<LoginKey> = two_keys(ADA, BOB)
+    assert start_elevate_list(list.as_view(), @keys).is_ok(), "written"
+    let text: String = text_of(list.as_view())
+    assert allows(text.as_view(), BOB), "the elevate-key"
+    assert not allows(text.as_view(), ADA), "the login-key only logs in"
+    0
+
+[[test]]
+fn test_a_second_try_forgets_the_first_ones_keys() -> i32
+    let dir = TempDir.new().unwrap()
+    let list: String = path_join(dir.path(), "elevate_keys")
+    let first: Vec<LoginKey> = two_keys(ADA, EVE)
+    assert start_elevate_list(list.as_view(), @first).is_ok()
+    let second: Vec<LoginKey> = two_keys(ADA, BOB)
+    assert start_elevate_list(list.as_view(), @second).is_ok()
+    let text: String = text_of(list.as_view())
+    assert allows(text.as_view(), BOB), "the new one"
+    assert not allows(text.as_view(), EVE), "the interrupted setup's is gone"
+    0
+
+[[test]]
+fn test_a_list_that_cannot_be_started_is_an_error() -> i32
+    let dir = TempDir.new().unwrap()
+    let file: String = path_join(dir.path(), "file")
+    write_file(file.as_view(), "x").unwrap()
+    let list: String = path_join(file.as_view(), "elevate_keys")
+    let keys: Vec<LoginKey> = two_keys(ADA, BOB)
+    assert start_elevate_list(list.as_view(), @keys).is_err(), "under a file"
+    assert start_elevate_list(dir.path(), @keys).is_err(), "a directory"
+    0

@@ -795,7 +795,7 @@ def test_the_workflow_boots_first_boot_setup():
 
 
 def test_the_metadata_fixture_answers_only_imdsv2():
-    pages = {"/latest/meta-data/local-hostname": "host"}
+    pages = {"/latest/meta-data/local-hostname": "host", imds_fixture.USER_DATA_PATH: "login-key = k"}
     token = {imds_fixture.TOKEN_HEADER: imds_fixture.TOKEN}
     ttl = {imds_fixture.TTL_HEADER: "60"}
 
@@ -809,6 +809,7 @@ def test_the_metadata_fixture_answers_only_imdsv2():
         ("IMDSv1", ("GET", name, {}, (401, ""))),
         ("a wrong token", ("GET", name, {imds_fixture.TOKEN_HEADER: "x"}, (401, ""))),
         ("a page", ("GET", name, token, (200, "host"))),
+        ("the user data", ("GET", imds_fixture.USER_DATA_PATH, token, (200, "login-key = k"))),
         ("no page", ("GET", "/latest/meta-data/none", token, (404, ""))),
     ])
 

@@ -11,11 +11,17 @@ import imds.client { Imds, imds_new }
 import setup_imds { IDENTITY_TOKEN_TTL_SECONDS, Identity, IdentityError, fetch_identity }
 
 const TOKEN: StrView = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ntok1"
-const KEY: StrView = "HTTP/1.1 200 OK\r\nContent-Length: 30\r\n\r\nssh-ed25519 AAAAC3Nza launch\n\n"
+const LAUNCH_KEY: StrView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOVXPtSQ89rdjlgBbqwJFYCa27tQxZvSXNZjtjRyGkLf k1"
+const KEY: StrView = "HTTP/1.1 200 OK\r\nContent-Length: 85\r\n\r\nssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOVXPtSQ89rdjlgBbqwJFYCa27tQxZvSXNZjtjRyGkLf k1\n\n"
 const NAME: StrView = "HTTP/1.1 200 OK\r\nContent-Length: 24\r\n\r\nip-10-0-0-1.ec2.internal"
+const MISSING: StrView = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
+const BOB: StrView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINiwXiP/dSa7QJQqN2YYijMA1OsKGEciQCR4F4xvWOKC k2"
+# Two keys, the second of which may elevate.
+const TWO_KEYS: StrView = "HTTP/1.1 200 OK\r\nContent-Length: 194\r\n\r\nlogin-key = ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINiwXiP/dSa7QJQqN2YYijMA1OsKGEciQCR4F4xvWOKC k2\nelevate-key = ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO0pC58Pndzy58KCerh4fdq/QWlyiJazuWYifcdjRLza k3\n"
+const CLOUD_CONFIG: StrView = "HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\n#cloud-config\n"
 
 # The answers the next dials give, in order, and everything sent.
-var g_answers: [3]StrView = ["", "", ""]
+var g_answers: [4]StrView = ["", "", "", ""]
 var g_dials: i64 = 0
 var g_sent: [4096]u8
 var g_sent_len: i64 = 0
@@ -39,13 +45,18 @@ impl Stream for Canned
         Ok(())
 
 fn dial() -> Result<Canned, StreamError>
-    if g_dials >= 3 or g_answers[g_dials].is_empty()
+    if g_dials >= g_answers.len or g_answers[g_dials].is_empty()
         return Err(StreamError.Failed(Errno.ConnRefused))
     g_dials += 1
     Ok(Canned { text: g_answers[g_dials - 1] })
 
+# The identity over these answers, on an instance with no user data.
 fn fetched(token: StrView, key: StrView, name: StrView) -> Result<Identity, IdentityError>
-    g_answers = [token, key, name]
+    fetched_with(token, key, name, MISSING)
+
+fn fetched_with(token: StrView, key: StrView, name: StrView,
+                user_data: StrView) -> Result<Identity, IdentityError>
+    g_answers = [token, key, name, user_data]
     g_dials = 0
     g_sent_len = 0
     var imds: Imds<Canned> = imds_new<Canned>(dial, IDENTITY_TOKEN_TTL_SECONDS)
@@ -63,7 +74,9 @@ fn fails(token: StrView, key: StrView, name: StrView, want: StrView) -> bool
 fn test_identity_is_fetched_with_a_session_token() -> i32
     match fetched(TOKEN, KEY, NAME)
         Ok(who) =>
-            assert who.key.as_view().eq("ssh-ed25519 AAAAC3Nza launch"), "one line"
+            assert who.keys.len == 1 and who.keys[0].line.eq(LAUNCH_KEY), "one line"
+            assert who.keys[0].may_elevate(), "the launch key may elevate"
+            assert who.refused.is_none(), "no user data is no mistake"
             assert who.hostname.as_view().eq("ip-10-0-0-1.ec2.internal")
         Err(_) => return 1
     let sent_bytes: [u8] = @g_sent
@@ -72,17 +85,18 @@ fn test_identity_is_fetched_with_a_session_token() -> i32
     assert sent.contains("X-aws-ec2-metadata-token-ttl-seconds: 60\r\n")
     assert sent.contains("GET /latest/meta-data/public-keys/0/openssh-key HTTP/1.1\r\n")
     assert sent.contains("GET /latest/meta-data/local-hostname HTTP/1.1\r\n")
+    assert sent.contains("GET /latest/user-data HTTP/1.1\r\n")
     let first: i64 = sent.find("X-aws-ec2-metadata-token: tok1\r\n")
     assert first > 0 and sent.skip(first + 1).contains("X-aws-ec2-metadata-token: tok1\r\n"), "on both"
     0
 
 [[test]]
 fn test_identity_answers_that_are_not_trusted() -> i32
-    let missing: StrView = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n"
     let rsa: StrView = "HTTP/1.1 200 OK\r\nContent-Length: 12\r\n\r\nssh-rsa AAAA"
     let two: StrView = "HTTP/1.1 200 OK\r\nContent-Length: 33\r\n\r\nssh-ed25519 AAAA\nssh-ed25519 BBBB"
     let path: StrView = "HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n../../etc"
-    assert fails(TOKEN, missing, NAME, "HTTP 404"), "no key pair"
+    assert fails(TOKEN, MISSING, NAME, "HTTP 404), and no key in the user data"), "no key at all"
+    assert fails(TOKEN, KEY, MISSING, "local-hostname: none (HTTP 404)"), "no name"
     assert fails(TOKEN, rsa, NAME, "not ssh-ed25519"), "sshd refuses it"
     assert fails(TOKEN, two, NAME, "not ssh-ed25519"), "one key, one line"
     assert fails(TOKEN, KEY, path, "not a host name")
@@ -113,4 +127,86 @@ fn test_identity_refuses_an_answer_with_a_line_break() -> i32
     let key: StrView = "HTTP/1.1 200 OK\r\nContent-Length: 27\r\n\r\nssh-ed25519 A\rssh-ed25519 B"
     assert fails(token, KEY, NAME, "not a token")
     assert fails(TOKEN, key, NAME, "not ssh-ed25519")
+    0
+
+[[test]]
+fn test_user_data_keys_follow_the_launch_key() -> i32
+    match fetched_with(TOKEN, KEY, NAME, TWO_KEYS)
+        Ok(who) =>
+            assert who.keys.len == 3, "the launch key and two more"
+            assert who.keys[0].line.eq(LAUNCH_KEY)
+            assert who.keys[1].line.eq(BOB)
+            assert not who.keys[1].may_elevate(), "a login key only logs in"
+            assert who.keys[2].may_elevate(), "marked"
+        Err(_) =>
+            assert false, "an identity"
+    0
+
+[[test]]
+fn test_user_data_keys_alone_are_an_identity() -> i32
+    match fetched_with(TOKEN, MISSING, NAME, TWO_KEYS)
+        Ok(who) =>
+            assert who.keys.len == 2, "launched with no key pair"
+            assert who.keys[0].line.eq(BOB)
+        Err(_) =>
+            assert false, "an identity"
+    0
+
+# The launch key in the user data as a login key is neither a second line nor
+# a way to take its elevation away.
+[[test]]
+fn test_the_launch_key_in_user_data_stays_as_it_is() -> i32
+    var page: String = String.new()
+    format_into(@&page, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nlogin-key = {LAUNCH_KEY}")
+    match fetched_with(TOKEN, KEY, NAME, page.as_view())
+        Ok(who) =>
+            assert who.keys.len == 1, "once"
+            assert who.keys[0].may_elevate(), "as the launch key"
+        Err(_) =>
+            assert false, "an identity"
+    0
+
+# Whether this user data leaves the launch key alone, refused as `want`.
+[[test_helper]]
+fn leaves_the_launch_key(user_data: StrView, want: StrView) -> bool
+    match fetched_with(TOKEN, KEY, NAME, user_data)
+        Ok(who) =>
+            assert who.keys.len == 1, "the launch key alone"
+            match who.refused
+                Some(why) =>
+                    let said: String = why.describe()
+                    said.as_view().contains(want)
+                None => false
+        Err(_) => false
+
+[[test]]
+fn test_refused_user_data_leaves_the_launch_key() -> i32
+    assert leaves_the_launch_key(CLOUD_CONFIG, "does not run cloud-init")
+    var long: String = string_from("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n#")
+    for _ in 0..17000
+        long.push('a')
+    assert leaves_the_launch_key(long.as_view(), "over 16384 bytes"), "oversize"
+    0
+
+[[test]]
+fn test_refused_user_data_and_no_key_pair_says_both() -> i32
+    match fetched_with(TOKEN, MISSING, NAME, CLOUD_CONFIG)
+        Ok(_) =>
+            assert false, "nobody could log in"
+        Err(e) =>
+            let said: String = e.describe()
+            assert said.as_view().contains("openssh-key: none (HTTP 404)"), "no key pair"
+            assert said.as_view().contains("does not run cloud-init"), "and why no other"
+            assert not e.is_transient(), "asking again changes nothing"
+    0
+
+# Going on without it would lose its keys for good: setup runs once.
+[[test]]
+fn test_unreadable_user_data_is_asked_for_again() -> i32
+    let busy: StrView = "HTTP/1.1 503 Busy\r\nContent-Length: 0\r\n\r\n"
+    match fetched_with(TOKEN, KEY, NAME, busy)
+        Ok(_) =>
+            assert false, "its keys may be there"
+        Err(e) =>
+            assert e.is_transient(), "asked again"
     0

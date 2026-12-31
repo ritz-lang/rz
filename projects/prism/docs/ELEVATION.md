@@ -349,8 +349,8 @@ waiting for approval…
   `ssh-keygen -l` prints them, one a line. It is the system's, not the
   user's: no session can read or write it, and being in
   `~/.ssh/authorized_keys` doesn't put a key on it, since any program of the
-  user's can write that file. Setup puts the key it installs on the list
-  (`setup=ec2`: the launch key). sshd reads it afresh for each request, and
+  user's can write that file. Setup starts the list (`setup=ec2`: the launch key, and
+  each `elevate-key` of the instance's user data). sshd reads it afresh for each request, and
   checks the signature with the whole key, which must hash to a listed
   fingerprint. Only `ssh-ed25519` keys count.
 - **What may be asked for.** The `Service` kind, and nothing else.

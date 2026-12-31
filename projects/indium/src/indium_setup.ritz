@@ -14,8 +14,8 @@
 import ritzlib.block { block_header_read, block_header_write, block_key_install }
 import ritzlib.block { block_setup_finish, setup_answers }
 import ritzlib.errno { Errno }
-import ritzlib.fs { chmod, is_symlink, mkdir_all, path_join, sync }
-import ritzlib.fs { write_file, write_file_bytes_mode }
+import ritzlib.fs { chmod, is_symlink, mkdir_all, sync, write_file }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.harland.abi { BLOCK_SECTOR_BYTES, HeaderRegion, SETUP_ANSWERS_MAX }
 import ritzlib.net_addr { SocketAddr }
 import ritzlib.option { Option }
@@ -37,19 +37,20 @@ import lib.login_env { home_of }
 import lib.store { AccountStore, StoreDirs }
 import lib.system_host { SystemHost, system_host }
 import prism.fde_slot { SlotInput, VolumeHeaders, read_slot }
-import ssh.elevate_keys { ELEVATE_KEYS, allow_key }
+import ssh.elevate_keys { ELEVATE_KEYS }
 import setup_answers { Answers, parse_answers }
 import setup_console { Console }
 import setup_form { FormError, confirm_saved, fill_form }
 import imds.client { Imds, imds_new }
 import setup_imds { IDENTITY_TOKEN_TTL_SECONDS, Identity, IdentityError, fetch_identity }
+import setup_keys { start_elevate_list, write_login_keys }
 import setup_plan { SetupPlan, SetupSteps, StepFailure, run_steps }
+import user_data { LoginKey }
 
 const HOSTNAME_DIR: StrView = "/var/etc"
 const HOSTNAME_FILE: StrView = "/var/etc/hostname"
 const CLOUD_USER: StrView = "indium"
 const PRIVATE_DIR_MODE: i32 = 448       # 0700
-const PRIVATE_FILE_MODE: i32 = 384      # 0600
 # The disk key's Argon2id cost, as fde_format's defaults: 64 MiB, four
 # lanes, and the passes this machine does in half a second.
 const KDF_MEMORY_KIB: u32 = 65536
@@ -97,7 +98,7 @@ impl HeaderIo for HeldDisk
 struct Machine
     plan: SetupPlan
     answers: @Answers
-    key: Option<String>                 # the ssh key of an account with no password
+    keys: Vec<LoginKey>                 # the ssh keys of an account with no password; else none
     console: Option<Console>            # None when nobody was asked
     disk_code: Option<RecoveryCode>
     account_code: Option<RecoveryCode>
@@ -150,16 +151,6 @@ impl Machine
     fn gives_codes(self: @Machine) -> bool
         self.console.is_some() or self.answers.show_recovery
 
-    fn write_key(self: @Machine, home: StrView, key: StrView) -> Result<(), Errno>
-        let ssh: String = path_join(home, ".ssh")
-        mkdir_all(ssh.as_view())?
-        chmod(ssh.as_view(), PRIVATE_DIR_MODE)?
-        let file: String = path_join(ssh.as_view(), "authorized_keys")
-        var line: String = string_from(key)
-        line.push('\n')
-        write_file_bytes_mode(file.as_view(), line.as_view().as_bytes(), PRIVATE_FILE_MODE)?
-        Ok(())
-
 impl SetupSteps for Machine
     fn encrypt(self: @&Machine) -> Result<(), StepFailure>
         self.say("encrypting the disk")
@@ -191,15 +182,12 @@ impl SetupSteps for Machine
             return Err(failed(step, "it is a symbolic link"))
         io_step(step, mkdir_all(home.as_view()))?
         io_step(step, chmod(home.as_view(), PRIVATE_DIR_MODE))?
-        match self.key
-            Some(key) =>
-                io_step("write the ssh key", self.write_key(home.as_view(), key.as_view()))?
-                match allow_key(ELEVATE_KEYS, key.as_view())
-                    Ok(_) => Ok(())
-                    Err(e) =>
-                        let failing: StrView = "let the ssh key elevate"
-                        Err(StepFailure { step: failing, why: e.describe() })
-            None => Ok(())
+        if self.keys.len == 0
+            return Ok(())
+        io_step("write the ssh keys", write_login_keys(home.as_view(), @self.keys))?
+        match start_elevate_list(ELEVATE_KEYS, @self.keys)
+            Ok(_) => Ok(())
+            Err(e) => Err(StepFailure { step: "let the ssh keys elevate", why: e.describe() })
 
     fn add_account(self: @&Machine) -> Result<(), StepFailure>
         self.say("making the account")
@@ -211,7 +199,7 @@ impl SetupSteps for Machine
         let cost: Argon2Params = Argon2Params.new()
         var authd: Authd<SystemHost> = authd_new<SystemHost>(system_host(), store, cost)
         let name: StrView = self.answers.user.as_view()
-        if self.key.is_some()
+        if self.keys.len > 0
             return match authd.add_keyed_user(None, name, name, Bundle.admin())
                 Ok(_) => Ok(())
                 Err(e) => Err(StepFailure { step: step, why: e.describe() })
@@ -327,10 +315,13 @@ fn set_up_cloud(answers: @&Answers) -> i32
         Err(e) =>
             print("indium-setup: instance metadata: {e.describe().as_view()}\n")
             return 1
+    match who.refused
+        Some(why) => print("indium-setup: the user data is not used: {why.describe().as_view()}\n")
+        None => pass
     answers.hostname = who.hostname
     answers.user = string_from(CLOUD_USER)
     var machine: Machine = Machine {
-        plan: SetupPlan.Cloud, answers: answers, key: Some(who.key), console: None,
+        plan: SetupPlan.Cloud, answers: answers, keys: who.keys, console: None,
         disk_code: None, account_code: None,
     }
     finish(@&machine)
@@ -345,7 +336,7 @@ fn set_up_asking(plan: SetupPlan, answers: @&Answers) -> i32
             return 1
         console = Some(asking)
     var machine: Machine = Machine {
-        plan: plan, answers: answers, key: None, console: console,
+        plan: plan, answers: answers, keys: vec_new<LoginKey>(), console: console,
         disk_code: None, account_code: None,
     }
     finish(@&machine)

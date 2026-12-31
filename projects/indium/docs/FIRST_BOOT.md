@@ -8,7 +8,7 @@ An Indium image ships no account and no key. The first boot makes them, once:
 | a PC or QEMU, with a blank data disk | encrypts the disk, names the machine, makes the first account | a person, or an answer file |
 | the same, with a plain data disk and no account | names the machine, makes the first account | the same |
 | a serial console (`setup=account`, `indium-run --serial`) | formats a blank disk plain, names the machine, makes the first account | the same, on the serial console |
-| EC2 (`setup=ec2`) | names the machine, makes `indium` with the launch key | the instance's metadata |
+| EC2 (`setup=ec2`) | names the machine, makes `indium` with the launch key and the user data's keys | the instance's metadata |
 
 A machine with an account is never asked again, and a machine with no data
 disk is not set up at all: nothing it was told would outlive the power. EC2
@@ -106,19 +106,60 @@ account on the machine, setup asks the instance metadata service, IMDSv2 only:
 1. `PUT /latest/api/token`, then with that token
 2. `GET /latest/meta-data/public-keys/0/openssh-key`
 3. `GET /latest/meta-data/local-hostname`
+4. `GET /latest/user-data`
 
 The account is `indium`. Nobody has its password: it is random and forgotten.
-The key goes into `/home/indium/.ssh/authorized_keys` and must be
+The launch key goes into `/home/indium/.ssh/authorized_keys` and must be
 `ssh-ed25519`, the one kind sshd takes; any other is refused by name, since a
 key that can't log in is a machine nobody can reach. Its fingerprint goes on
 `/var/lib/sshd/elevate_keys`, so it can also approve a `sudo` over ssh
 ([`ELEVATION.md`](../../prism/docs/ELEVATION.md), "Over ssh"): with no
-password, it is the only thing that can. The metadata service is asked for
+password, only a key on that list can. The metadata service is asked for
 about ten tries while the network comes up.
 
-If it fails, for one because the instance was launched with no key pair, the
-console says why, the boot goes on without an account, and the next boot tries
-again.
+If it fails, for one because the instance has neither a key pair nor a key in
+its user data, the console says why, the boot goes on without an account, and
+the next boot tries again.
+
+### More keys, in the user data
+
+User data adds login keys at launch, and is enough by itself: an instance with
+a key there needs no key pair. It is the answer file's form, one `key = value`
+a line, with two keys of its own, each as often as needed:
+
+```
+# up to 16384 bytes, EC2's own limit
+login-key   = ssh-ed25519 AAAA... ada@laptop
+elevate-key = ssh-ed25519 AAAA... ada@yubikey
+```
+
+| Key | What its public key may do |
+|---|---|
+| `login-key` | log in as `indium` |
+| `elevate-key` | log in as `indium`, and elevate |
+
+The launch key may elevate without being named here, and naming it changes
+nothing. No user data changes nothing either.
+
+**Public keys only.** Every process on the instance that can reach the
+metadata address can read user data for the instance's whole life, and so can
+anyone whose AWS permissions let them describe the instance. A `password` or
+`passphrase` line is refused.
+
+**All of it or none.** One mistake (a secret, a key setup does not know, a
+public key that is not `ssh-ed25519`, the same key twice) and none of the user
+data is used. The console names the line and the rule, never the value, and
+setup goes on with the launch key alone. Indium does not run cloud-init: user
+data that starts `#cloud-config` or `#!` is refused the same way, by name.
+
+**Read once**, by the setup that makes the account. User data can be replaced
+while an instance is stopped, so a machine with an account never reads it
+again: otherwise that AWS permission would be enough to add a key that
+elevates. An instance with no data volume has no account to find at its next
+start, so it is set up again, from whatever the user data says then. Give a
+machine whose keys matter a data volume.
+
+### The data volume
 
 The data volume is not encrypted by us: there is nobody to type a passphrase.
 Turn EBS encryption on in the AMI's block device mapping.
@@ -140,11 +181,13 @@ runs, copies init revokes when it exits.
 ## Testing it
 
 ```bash
-./rz test indium                             # answers, plan, form, metadata
+./rz test indium                             # answers, plan, form, metadata, user data
 make -C projects/indium setup-boot-test      # the boots
 ```
 
 `tools/test_setup_boot.sh` boots a blank disk from an answer file and again
 with its passphrase and three wrong ones; a blank disk answered at the
 keyboard, killed before the codes are saved, and answered again on the serial
-console; and a plain disk behind an IMDSv2 fixture, logged in to over ssh.
+console; and plain disks behind an IMDSv2 fixture, logged in to over ssh
+with the launch key, with keys from user data, and with those alone, and a
+`sudo` asked for with each key.

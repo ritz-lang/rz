@@ -1,10 +1,11 @@
 # Who an EC2 instance belongs to, from its metadata service: the launch key
-# pair's public key and the instance's host name (docs/FIRST_BOOT.md, "EC2"),
-# read with imds.client.
+# pair's public key, the keys in its user data and its host name
+# (docs/FIRST_BOOT.md, "EC2"), read with imds.client.
 #
 # The service is link-local, but its answers still go into files a login
 # trusts: each is bounded and checked before it is used.
 
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.string { String }
@@ -12,24 +13,25 @@ import ritzlib.strview { StrView }
 import http.stream { Stream }
 import imds.client { Imds, ImdsError }
 import setup_answers { is_hostname }
+import user_data { KeyGrant, LoginKey, UserDataError, holds_key, parse_user_data }
 
 const KEY_PATH: StrView = "public-keys/0/openssh-key"
 const HOSTNAME_PATH: StrView = "local-hostname"
-# The key type sshd takes (projects/ssh/src/sshd_accounts.ritz).
-const KEY_PREFIX: StrView = "ssh-ed25519 "
 const MAX_ANSWER_BYTES: i64 = 4096
-# Setup reads two answers once, so a short token is enough.
+# Setup reads three answers once, so a short token is enough.
 pub const IDENTITY_TOKEN_TTL_SECONDS: i64 = 60
 
 # What setup needs of the instance.
 pub struct Identity
     hostname: String
-    key: String                 # one authorized_keys line, no newline
+    keys: Vec<LoginKey>         # never empty, no key twice, the launch key first
+    refused: Option<UserDataError>      # why the user data's keys are not among them
 
 # Why the metadata gave no identity.
 pub enum IdentityError
     Imds(ImdsError)
     Missing(StrView)            # the path the service has nothing at
+    NoKey(Option<UserDataError>)        # no key pair, and none in the user data: why, if refused
     NotAnEd25519Key             # sshd would refuse it, and nobody could log in
     BadHostname
 
@@ -39,6 +41,12 @@ impl IdentityError
         match *self
             Imds(e) => return e.describe()
             Missing(path) => format_into(@&out, "/latest/meta-data/{path}: none (HTTP 404)")
+            NoKey(refused) =>
+                format_into(@&out, "/latest/meta-data/{KEY_PATH}: none (HTTP 404), and ")
+                match refused
+                    Some(why) =>
+                        format_into(@&out, "the user data is not used: {why.describe().as_view()}")
+                    None => out.push_str("no key in the user data")
             NotAnEd25519Key => format_into(@&out, "the instance's key pair is not ssh-ed25519")
             BadHostname => format_into(@&out, "/latest/meta-data/{HOSTNAME_PATH}: not a host name")
         out
@@ -48,29 +56,59 @@ impl IdentityError
         match *self
             Imds(e) => e.is_transient()
             Missing(_) => false
+            NoKey(_) => false
             NotAnEd25519Key | BadHostname => false
 
 # The instance's identity, asked of `imds`.
 pub fn fetch_identity<S: Stream>(imds: @&Imds<S>) -> Result<Identity, IdentityError>
-    let key: String = answer<S>(imds, KEY_PATH)?
-    if not key.as_view().starts_with(KEY_PREFIX) or not is_one_line(key.as_view())
-        return Err(IdentityError.NotAnEd25519Key)
-    let hostname: String = answer<S>(imds, HOSTNAME_PATH)?
+    var keys: Vec<LoginKey> = vec_new<LoginKey>()
+    match launch_key<S>(imds)?
+        Some(key) => keys.push(key)
+        None => pass
+    let hostname: String = match answer<S>(imds, HOSTNAME_PATH)?
+        Some(name) => name
+        None => return Err(IdentityError.Missing(HOSTNAME_PATH))
     if not is_hostname(hostname.as_view())
         return Err(IdentityError.BadHostname)
-    Ok(Identity { hostname: hostname, key: key })
+    let refused: Option<UserDataError> = add_user_data_keys<S>(imds, @&keys)?
+    if keys.len == 0
+        return Err(IdentityError.NoKey(refused))
+    Ok(Identity { hostname: hostname, keys: keys, refused: refused })
 
-fn answer<S: Stream>(imds: @&Imds<S>, path: StrView) -> Result<String, IdentityError>
+# The key pair the instance was launched with, which may elevate: None for a
+# launch without one.
+fn launch_key<S: Stream>(imds: @&Imds<S>) -> Result<Option<LoginKey>, IdentityError>
+    match answer<S>(imds, KEY_PATH)?
+        Some(line) =>
+            match LoginKey.parse(line.as_view(), KeyGrant.LoginAndElevate)
+                Some(key) => Ok(Some(key))
+                None => Err(IdentityError.NotAnEd25519Key)
+        None => Ok(None)
+
+# Add the user data's keys to `keys`, all or none: Ok carries why none were.
+# The launch key named again stays as it is.
+fn add_user_data_keys<S: Stream>(
+        imds: @&Imds<S>, keys: @&Vec<LoginKey>) -> Result<Option<UserDataError>, IdentityError>
+    let found: Option<String> = match await imds.user_data()
+        Ok(f) => f
+        Err(e) =>
+            match e
+                TooLong(_) => return Ok(Some(UserDataError.TooLong))
+                _ => return Err(IdentityError.Imds(e))
+    let text: String = match found
+        Some(t) => t
+        None => return Ok(None)
+    var given: Vec<LoginKey> = match parse_user_data(text.as_view())
+        Ok(k) => k
+        Err(why) => return Ok(Some(why))
+    while given.len > 0
+        let key: LoginKey = given.remove(0)
+        if not holds_key(keys, @key)
+            keys.push(key)
+    Ok(None)
+
+# The answer at `path`: None for a 404.
+fn answer<S: Stream>(imds: @&Imds<S>, path: StrView) -> Result<Option<String>, IdentityError>
     match await imds.get(path, MAX_ANSWER_BYTES)
-        Ok(found) =>
-            match found
-                Some(text) => Ok(text)
-                None => Err(IdentityError.Missing(path))
+        Ok(found) => Ok(found)
         Err(e) => Err(IdentityError.Imds(e))
-
-# One line of visible ASCII and spaces: it becomes a line of authorized_keys.
-fn is_one_line(text: StrView) -> bool
-    for b in text
-        if b < ' ' or b > '~'
-            return false
-    true
