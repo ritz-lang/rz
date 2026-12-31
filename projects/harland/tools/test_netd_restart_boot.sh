@@ -211,6 +211,7 @@ QEMU_PID=""
 wall=$(( $(date +%s) - started ))
 tr -d '\r' <"$SERIAL" >"$WORK/serial.clean.log"
 LOG="$WORK/serial.clean.log"
+python3 "$SCRIPT_DIR/lines_whole.py" "$LOG" || exit 1
 
 guest_reference_wait || exit 1
 

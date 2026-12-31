@@ -35,6 +35,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from shell_session import (  # noqa: E402
     Console, EXIT_MARKERS, PROMPT, before_prompt, _in_order, _lines, _listing, _ok,
+    kernel_lines_apart,
 )
 
 # The kernel's line as it takes the NIC. The firmware's IPv6 stack has sent
@@ -78,6 +79,16 @@ def signals_fall(lines: list[str]) -> bool:
     return signals == sorted(signals, reverse=True)
 
 
+def netd_starts(seen: bytes) -> list[re.Match[bytes]]:
+    """svcd's line for each netd it started, in `seen` with its kernel lines apart."""
+    return list(SVCD_NETD.finditer(seen))
+
+
+def netds_started(seen: bytes) -> int:
+    """How many netds svcd has said it started, in all the guest has sent."""
+    return len(netd_starts(kernel_lines_apart(seen)))
+
+
 def radio_settled(seen: bytes, starts: int) -> bool:
     """Whether resolvd and wifid have both settled on the `starts`th netd svcd
     started.
@@ -87,7 +98,8 @@ def radio_settled(seen: bytes, starts: int) -> bool:
     previous netd ended, the earliest line that says so; the first netd's
     count from its start, past what was said of the kernel's netd.
     """
-    netds = list(SVCD_NETD.finditer(seen))
+    seen = kernel_lines_apart(seen)
+    netds = netd_starts(seen)
     if len(netds) < starts:
         return False
     if starts == 1:
@@ -163,7 +175,7 @@ class Session:
                  lambda ls: all(f"wifi_refused: {call}: EPERM" in ls
                                 for call in ("serve", "radio", "attach"))
                  and ls[-1] == "status 0")
-        starts = len(SVCD_NETD.findall(self.con.seen))
+        starts = netds_started(self.con.seen)
         # The kernel logs in the middle of the shell's lines during a restart,
         # so its status is read from a file afterwards.
         self.con.type_line(f"svc restart netd ; echo $? > {RESTART_STATUS}")

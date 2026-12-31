@@ -992,6 +992,7 @@ trusted_checks() {
 check() {
     local name="$1" SERIAL="$2" nic
     nic=$(nic_of "$name")
+    python3 "$SCRIPT_DIR/lines_whole.py" "$SERIAL" || rc=1
     echo "===== msix boot ($name) ====="
     echo "----- msix boot ($name): MSI-X and IOMMU lines -----"
     grep -aE "\[msix\]|Interrupt remapping|\[vtd\]|\[amdvi\]|ACCESS_PLATFORM|\[nic-dma\]" "$SERIAL" | head -42
@@ -1289,6 +1290,7 @@ print(*(x.getsockname()[1] for x in s))')
         echo "---------------------------------"
         rc=1
     fi
+    python3 "$SCRIPT_DIR/lines_whole.py" "$log" || rc=1
     if grep -aqE "KERNEL PANIC|!!! EXCEPTION !!!" "$log" 2>/dev/null; then
         sed -n '/EXCEPTION/,/CR2/p' "$log" | head -20
         echo "FAIL: kernel exception or panic on the $name boot"

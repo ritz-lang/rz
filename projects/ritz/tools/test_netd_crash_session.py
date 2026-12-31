@@ -61,3 +61,20 @@ def test_a_server_that_printed_nothing_says_so(capsys):
     guest = ncs.Guest(FakeConsole(b"[svcd] restarting netd in 4000 ms\r\n"))
     server = ncs.Server("valet", 80, b"[valet] listening on port 80", b"", b"HTTP/1.1 200", b"[valet] ")
     assert server.said(guest.con.seen) == b""
+
+
+CUT_START = (
+    b"[netd_crasher] killed netd pid 4\r\n"
+    b"[svcd] started n[    9.595075] [device] nic: owner pid 4 told to exit for pid 7\r\n"
+    b"etd pid 7 job 6 from /bin/netd\r\n"
+    b"[netd] configured 10.0.2.15\r\n"
+)
+
+
+def test_a_start_line_the_kernel_cut_is_found_and_the_wait_after_it_goes_on():
+    guest = ncs.Guest(FakeConsole(CUT_START))
+    killed = guest.wait(ncs.KILLED, 0)
+    started = guest.wait(ncs.STARTED, killed.end())
+    assert started is not None and started.group(1) == b"7"
+    assert guest.netd_pid() == 7
+    assert guest.wait(ncs.LEASE, started.end()) is not None

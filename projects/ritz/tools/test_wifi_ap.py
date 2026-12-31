@@ -85,3 +85,41 @@ def test_malformed_frames_name_themselves():
     assert len(frames) == 7 and len(frames[0]) == 30
     for n, frame in enumerate(frames[1:], start=2):
         assert b"malformed-%d" % n in frame
+
+
+def dwell(band: int, channel: int, visit: int, ms: int) -> bytes:
+    return bytes(6) + STATION + struct.pack(">HBBBBHH", 0x88B6, 1, band, channel, 0, visit, ms)
+
+
+def kinds(datagrams: list[bytes]) -> list[int | str]:
+    """Each frame's first 802.11 byte, or `over` for a dwell's end."""
+    return ["over" if wifi_ap.parse_dwell(d) else wifi_ap.parse_air(d).frame[0] for d in datagrams]
+
+
+def test_a_dwell_ends_when_its_time_has_passed():
+    on_air = wifi_ap.Air([], False, 10.0)
+    on_air.due(10.0)
+    asked = dwell(2, 36, 7, 40)
+    assert on_air.hear(asked, 10.0) == []
+    assert on_air.due(10.039) == []
+    assert on_air.wait(10.0) == pytest.approx(0.040)
+    assert on_air.due(10.041) == [asked], "its own frame back"
+    assert on_air.due(10.042) == [], "once"
+
+
+def test_a_passive_dwell_hears_a_beacon_however_late_the_host_is():
+    """The radio's 120 ms is past one beacon interval. Whenever the AP gets to
+    run again, the beacon due in it goes out before the dwell's end."""
+    for woke in (10.121, 10.5, 12.0):
+        on_air = wifi_ap.Air([wifi_ap.parse_bss("a,5/36,open,-60", 0)], False, 10.0)
+        assert kinds(on_air.due(10.0)) == [0x80]
+        on_air.hear(dwell(2, 36, 7, 120), 10.001)
+        assert kinds(on_air.due(woke)) == [0x80, "over"]
+
+
+def test_dwell_frames_are_logged_as_what_they_are():
+    asked = dwell(2, 36, 7, 120)
+    assert wifi_ap.describe(asked, None) == "listens on 5/36 for 120 ms"
+    assert wifi_ap.parse_dwell(asked[:21]) is None
+    assert wifi_ap.parse_dwell(asked[:14] + b"\x02" + asked[15:]) is None
+    assert wifi_ap.parse_dwell(bytes(12) + b"\x88\xb5" + asked[14:]) is None
