@@ -98,6 +98,7 @@ typedef unsigned int u32;
 #define ARCH_GET_FS 0x1003
 
 #define EAGAIN 11
+#define ENODEV 19
 #define ENOENT 2
 #define ENOSPC 28
 #define EEXIST 17
@@ -6119,6 +6120,68 @@ static void test_cpu_time(void) {
     check("/proc/self/stat utime", utime > 0, utime);
 }
 
+#define SYS_membarrier_K 324
+#define SYS_clock_getres_K 229
+#define SYS_sched_setaffinity_K 203
+#define SYS_setresuid_K 117
+#define MEMBARRIER_CMD_GLOBAL_K 1
+#define PR_SET_TIMERSLACK_K 29
+#define PR_GET_TIMERSLACK_K 30
+#define ARCH_GET_CPUID_K 0x1011
+#define ARCH_SET_CPUID_K 0x1012
+#define CLOCK_REALTIME_ALARM_K 8
+#define CLOCK_BOOTTIME_ALARM_K 9
+#define NGROUPS_MAX_K 65536
+
+/* A child that drops only its effective uid to nobody and asks to move
+   its root parent's CPUs: its exit status is the call's errno. */
+static int foreign_affinity(void) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        sys3(SYS_setresuid_K, -1, 65534, -1);
+        u64 mask = 1;
+        i64 r = sys3(SYS_sched_setaffinity_K, sys0(SYS_getppid), 8, &mask);
+        sys1(SYS_exit, r < 0 ? -r : 0);
+    }
+    return status_of(child) >> 8;
+}
+
+/* The calls LTP's membarrier01, prctl08, arch_prctl01, clock_getres01,
+   setgroups03 and sched_setaffinity01 check. */
+static void test_misc_calls(void) {
+    i64 r = sys2(SYS_membarrier_K, 0, 0);
+    check("membarrier QUERY has GLOBAL", r > 0 && (r & MEMBARRIER_CMD_GLOBAL_K) != 0, r);
+    r = sys2(SYS_membarrier_K, MEMBARRIER_CMD_GLOBAL_K, 0);
+    check("membarrier GLOBAL", r == 0, r);
+
+    i64 before = sys1(SYS_prctl, PR_GET_TIMERSLACK_K);
+    sys2(SYS_prctl, PR_SET_TIMERSLACK_K, 70000);
+    r = sys1(SYS_prctl, PR_GET_TIMERSLACK_K);
+    i64 n = slurp("/proc/self/timerslack_ns");
+    check("PR_SET_TIMERSLACK and timerslack_ns",
+          before == 50000 && r == 70000 && n == 6 && has(buf, n, "70000\n"), r);
+    sys2(SYS_prctl, PR_SET_TIMERSLACK_K, 0);
+    r = sys1(SYS_prctl, PR_GET_TIMERSLACK_K);
+    check("PR_SET_TIMERSLACK 0 restores the default", r == 50000, r);
+
+    r = sys2(SYS_arch_prctl, ARCH_GET_CPUID_K, 0);
+    check("ARCH_GET_CPUID", r == 1, r);
+    r = sys2(SYS_arch_prctl, ARCH_SET_CPUID_K, 0);
+    check("ARCH_SET_CPUID without CPUID faulting", r == -ENODEV, r);
+
+    struct timespec64 res = {0, 0};
+    r = sys2(SYS_clock_getres_K, CLOCK_REALTIME_ALARM_K, &res);
+    i64 r2 = sys2(SYS_clock_getres_K, CLOCK_BOOTTIME_ALARM_K, &res);
+    check("clock_getres of the alarm clocks", r == 0 && r2 == 0 && res.nsec > 0, r);
+
+    u32 few[2] = {0, 0};
+    i64 uid = sys0(SYS_getuid);
+    r = sys2(SYS_setgroups, NGROUPS_MAX_K, few);
+    check("setgroups of NGROUPS_MAX from a short list", uid == 0 ? r == -EFAULT : r == -EPERM, r);
+    int refused = uid == 0 ? foreign_affinity() : EPERM;
+    check("sched_setaffinity of another's task", refused == EPERM, refused);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -6139,6 +6202,7 @@ int main(void) {
     test_futex_arguments();
     test_proc_files();
     test_cpu_time();
+    test_misc_calls();
     test_futex();
     test_dev();
     test_proc();
