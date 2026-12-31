@@ -1,0 +1,94 @@
+# How far a start or a stop has got (src/svc_change.ritz).
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.strview { StrView }
+import svc_change { StartProgress, StopPlan, StopStep, start_progress, stop_plan }
+import svc_state { AfterStop, Reason, State }
+
+# A stop of service 2, which 1 requires, which 0 requires.
+fn chain() -> StopPlan
+    var order: Vec<i64> = vec_new<i64>()
+    order.push(0)
+    order.push(1)
+    order.push(2)
+    stop_plan(order)
+
+fn stops(step: StopStep, service: i64) -> bool
+    match step
+        Stop(i) => i == service
+        _ => false
+
+# The step's name, for one that names no service.
+fn word(step: StopStep) -> StrView
+    match step
+        Wait => "wait"
+        Done => "done"
+        Stop(_) => "stop"
+        Unended(_) => "unended"
+
+[[test]]
+fn test_a_start_is_up_once_ready() -> i32
+    assert start_progress(State.Ready) == StartProgress.Up, "ready"
+    assert start_progress(State.Listening) == StartProgress.Up, "a connect starts it"
+    assert start_progress(State.Waiting(5)) == StartProgress.Underway, "held, or in its backoff"
+    assert start_progress(State.Starting) == StartProgress.Underway, "not ready yet"
+    assert start_progress(State.Stopping(AfterStop.Start)) == StartProgress.Underway, "a restart"
+    0
+
+[[test]]
+fn test_a_start_that_was_stopped_or_failed_is_down() -> i32
+    assert start_progress(State.Inactive) == StartProgress.Down, "stopped meanwhile"
+    assert start_progress(State.Failed(Reason.Crashes)) == StartProgress.Down, "given up on"
+    0
+
+[[test]]
+fn test_a_stop_ends_dependants_first_and_each_before_the_next() -> i32
+    var plan: StopPlan = chain()
+    var states: [3]State = [State.Ready, State.Ready, State.Ready]
+    assert stops(plan.next(@states), 0), "what requires the rest"
+    states[0] = State.Stopping(AfterStop.Rest)
+    assert word(plan.next(@states)).eq("wait"), "it drains"
+    assert plan.holds(0) and plan.holds(2), "all three are the stop's until ended"
+    states[0] = State.Inactive
+    assert stops(plan.next(@states), 1), "the next"
+    assert not plan.holds(0), "done with"
+    states[1] = State.Inactive
+    assert stops(plan.next(@states), 2), "the service itself, last"
+    states[2] = State.Inactive
+    assert word(plan.next(@states)).eq("done"), "all ended"
+    assert plan.stopped.len() == 3, "each was running"
+    0
+
+[[test]]
+fn test_a_stop_passes_over_what_does_not_run() -> i32
+    var plan: StopPlan = chain()
+    var states: [3]State = [State.Inactive, State.Failed(Reason.Crashes), State.Listening]
+    assert stops(plan.next(@states), 1), "a stop clears a failure"
+    states[1] = State.Inactive
+    assert stops(plan.next(@states), 2), "and closes held names"
+    states[2] = State.Inactive
+    assert word(plan.next(@states)).eq("done"), "all quiet"
+    assert plan.stopped.len() == 0, "none of them ran"
+    0
+
+# Two stops that share a dependant: the second waits for the first's.
+[[test]]
+fn test_a_stop_waits_for_a_service_already_stopping() -> i32
+    var plan: StopPlan = chain()
+    var states: [3]State = [State.Stopping(AfterStop.Rest), State.Inactive, State.Ready]
+    assert word(plan.next(@states)).eq("wait"), "never told twice"
+    states[0] = State.Inactive
+    assert stops(plan.next(@states), 2), "then goes on"
+    0
+
+[[test]]
+fn test_a_job_that_would_not_end_ends_the_stop() -> i32
+    var plan: StopPlan = chain()
+    var states: [3]State = [State.Failed(Reason.Unended), State.Ready, State.Ready]
+    assert stops(plan.next(@states), 0), "one try per request"
+    match plan.next(@states)
+        Unended(i) =>
+            assert i == 0, "named"
+        _ =>
+            assert false, "it is held still, so what it requires is left running"
+    0

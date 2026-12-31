@@ -1,14 +1,16 @@
 # svc_admin: how `svc` reaches svcd (docs/SUPERVISOR.md section 6.2). svcd
-# serves the name `svcd.admin`. A client connects, sends one request message
-# (src/svc_rehearse.ritz) and gets one verdict message, and svcd closes the
-# channel.
+# serves the name `svcd.admin`. A client connects and sends one request
+# message (src/svc_rehearse.ritz). svcd answers with any number of body
+# messages, then one verdict message, and closes the channel.
 #
 # What a client may ask comes from the grant word of the capability it
-# connected with, never from its request: ADMIN_SWAP, the one right there
-# is, lets it rehearse, swap, restart and hand over any service.
+# connected with, never from its request (docs/SUPERVISOR.md 21.3): rights
+# in the low half, and in the high half the number of the one service they
+# are for (src/svc_numbers.ritz), or 0 for every service.
 #
 # Pure: test/test_svc_admin.ritz runs it on the host.
 
+import ritzlib.ipc { MSG_MAX_PAYLOAD }
 import ritzlib.option { Option }
 import ritzlib.service { is_service_name }
 import ritzlib.string { String, string_from }
@@ -20,12 +22,91 @@ pub const DEFAULT_SERVICES_DIR: StrView = "/etc/services"
 # The name the svcd of DEFAULT_SERVICES_DIR serves.
 pub const ADMIN_SERVICE: StrView = "svcd.admin"
 
-# The grant bit that lets a client have svcd act on its services.
-pub const ADMIN_SWAP: u32 = 1
+# A grant word's rights.
+pub const ADMIN_SWAP: u32 = 1           # run another build: rehearse, swap, roll back, hand over
+pub const ADMIN_VIEW: u32 = 2           # read states and logs
+pub const ADMIN_CONTROL: u32 = 4        # start, stop and restart
+pub const ADMIN_ENABLE: u32 = 8         # choose what starts at boot
+pub const ADMIN_INSTALL: u32 = 16       # approve an install, or remove one
+pub const ADMIN_SESSIONS: u32 = 32      # say whose session a job is
+pub const ADMIN_USER: u32 = 64          # a session's own services, and none of the system's
+pub const ADMIN_MINT: u32 = 128         # have a capability made for an elevation
+pub const ADMIN_INSTANCES: u32 = 256    # create and remove a template's instances
 
-# The two messages' types.
+# A right's word in a manifest and in a refusal, and its bit.
+pub struct RightWord
+    word: StrView
+    bit: u32
+
+pub const ADMIN_RIGHTS: [9]RightWord = [
+    RightWord { word: "swap", bit: ADMIN_SWAP },
+    RightWord { word: "view", bit: ADMIN_VIEW },
+    RightWord { word: "control", bit: ADMIN_CONTROL },
+    RightWord { word: "enable", bit: ADMIN_ENABLE },
+    RightWord { word: "install", bit: ADMIN_INSTALL },
+    RightWord { word: "sessions", bit: ADMIN_SESSIONS },
+    RightWord { word: "user", bit: ADMIN_USER },
+    RightWord { word: "mint", bit: ADMIN_MINT },
+    RightWord { word: "instances", bit: ADMIN_INSTANCES },
+]
+
+# Where the service's number starts in a grant word.
+const SERVICE_SHIFT: u32 = 16
+
+# The messages' types.
 pub const MSG_REQUEST: u32 = 1      # the payload is the request's TOML
-pub const MSG_VERDICT: u32 = 2      # the payload is the verdict line
+pub const MSG_VERDICT: u32 = 2      # the payload is the verdict line, svcd's last word
+pub const MSG_BODY: u32 = 3         # the payload is whole lines, each ending in a newline
+
+# The grant word for `rights` on the service numbered `service`, or on every
+# service for None.
+pub fn grant_word(rights: u32, service: Option<u16>) -> u32
+    (service.unwrap_or(0) as u32 << SERVICE_SHIFT) | rights
+
+# Whether grant word `word` has one of `rights` on the service numbered
+# `service`; for None, on every service.
+pub fn allows(word: u32, rights: u32, service: Option<u16>) -> bool
+    if (word & rights) == 0
+        return false
+    let only: u32 = word >> SERVICE_SHIFT
+    if only == 0
+        return true
+    match service
+        Some(number) => number as u32 == only
+        None => false
+
+# Whether grant word `word` has any right at all.
+pub fn holds_a_right(word: u32) -> bool
+    for right in ADMIN_RIGHTS
+        if (word & right.bit) != 0
+            return true
+    false
+
+# Why a caller with none of `rights` on `service`, or on every service for
+# None, is refused.
+pub fn missing_right(rights: u32, service: Option<StrView>) -> String
+    var out: String = string_from("the caller has no ")
+    var named: i64 = 0
+    for right in ADMIN_RIGHTS
+        if (rights & right.bit) != 0
+            let sep: StrView = if named > 0 then " or " else ""
+            format_into(@&out, "{sep}{right.word}")
+            named += 1
+    out.push_str(" right")
+    match service
+        Some(name) => format_into(@&out, " on {name}")
+        None => pass
+    out
+
+# The next body message's payload, of what is left to send: as many whole
+# lines as one message holds, or a line longer than that cut to fit.
+pub fn body_chunk(left: StrView) -> StrView
+    if left.len <= MSG_MAX_PAYLOAD
+        return left
+    var end: i64 = MSG_MAX_PAYLOAD
+    while end > 0 and left.get(end - 1) != '\n'
+        end -= 1
+    left.take(if end > 0 then end else MSG_MAX_PAYLOAD)
 
 # The name the svcd of the manifests in `services_dir` serves. The directory
 # is part of any other name, so two svcds never ask for one. None for a
@@ -46,7 +127,7 @@ pub fn is_manifest_name(name: StrView) -> bool
     is_service_name(name) and not name.contains("/")
 
 # Whether some svcd serves `name`, so a connection to it can carry
-# ADMIN_SWAP.
+# ADMIN_RIGHTS.
 pub fn is_admin_service(name: StrView) -> bool
     if not name.starts_with(ADMIN_SERVICE)
         return false
