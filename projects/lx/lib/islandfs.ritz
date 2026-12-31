@@ -1,28 +1,43 @@
-# islandfs: an image's layers unpacked into a container's rootfs as lxk
-# reads it. It is oci's DirFs, except that a symlink's absolute target is
-# stored as the host path under the rootfs, as lxk stores a link the guest
-# makes (lib.guestpath host_link_target). The host then follows the link
-# inside the island, and lxk's readlink shows the guest the target the
-# image gave (guest_link_target).
+# islandfs: an image's layers unpacked into a directory, and the absolute
+# symlinks in it turned into a container's.
+#
+# IslandFs is oci's DirFs, which stores a link's target as the image spelled
+# it, and it notes each link whose target is absolute. A layer keeps them
+# so: nothing follows a link of a layer, and a layer is not where any
+# container's `/` is. place_links then gives one container's rootfs the
+# links lxk reads there: the target is the host path under that rootfs, as
+# lxk stores a link the guest makes (lib.guestpath host_link_target). The
+# host then follows the link inside the island, and lxk's readlink shows the
+# guest the target the image gave (guest_link_target).
 
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_join, read_link, symlink, unlink }
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.sort { sorted_views }
 import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 
 import oci.dirfs { DirFs, dir_new }
-import oci.unpack { LayerFs, Node, WriteError }
+import oci.unpack { LayerFs, Node, RelPath, WriteError, caps_default, reject_symlink, walk }
 
 import lib.guestpath { Binds, PathBuf, host_link_target }
 
-# A container's rootfs, being unpacked.
+# A directory layers are being unpacked into.
 pub struct IslandFs
     dir: DirFs
-    root: String                # the rootfs, on the host
-    binds: Binds                # none: a layer is unpacked before any bind
+    links: Vec<String>          # the paths stored as links to an absolute target
 
 impl IslandFs
-    # The rootfs at `root`, a host directory.
-    pub fn new(root: StrView) -> IslandFs
-        IslandFs { dir: dir_new(root), root: string_from(root), binds: Binds {} }
+    # The directory at `root`. `links` are those noted when what is already
+    # in it was unpacked.
+    pub fn new(root: StrView, links: Vec<String>) -> IslandFs
+        IslandFs { dir: dir_new(root), links: links }
+
+    # The paths noted, the ones given to `new` first. One may be named twice,
+    # and one may since be gone or be something else: place_links looks.
+    pub fn into_links(self: IslandFs) -> Vec<String>
+        self.links
 
 impl LayerFs for IslandFs
     fn kind(self: @IslandFs, path: StrView) -> Node
@@ -47,10 +62,10 @@ impl LayerFs for IslandFs
     fn put_symlink(
         self: @&IslandFs, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView
     ) -> Result<(), WriteError>
-        let stored: PathBuf = match host_link_target(self.root.as_view(), @self.binds, target)
-            Ok(p) => p
-            Err(_) => return Err(WriteError.Failed(string_from(target)))
-        self.dir.put_symlink(path, uid, gid, mode, stored.view())
+        self.dir.put_symlink(path, uid, gid, mode, target)?
+        if target.starts_with("/")
+            self.links.push(string_from(path))
+        Ok(())
 
     fn put_hardlink(
         self: @&IslandFs, path: StrView, uid: i64, gid: i64, mode: i64, target: StrView
@@ -62,3 +77,37 @@ impl LayerFs for IslandFs
 
     fn clear(self: @&IslandFs, path: StrView) -> Result<(), WriteError>
         self.dir.clear(path)
+
+# Point each absolute link of `links` in the rootfs at `root` under that
+# rootfs. Before anything runs there: it is done once, to links as the
+# image gave them. A path that is no such link any more is left alone, and
+# so is one with a link on the way to it, which can lead out of the rootfs.
+# Err(NameTooLong) for a target that does not fit.
+pub fn place_links(root: StrView, links: @Vec<String>) -> Result<(), Errno>
+    var fs: DirFs = dir_new(root)
+    let paths: Vec<StrView> = sorted_views(links)
+    for i in 0..paths.len()
+        if i > 0 and paths[i].eq(paths[i - 1])
+            continue
+        place_link(@&fs, root, paths[i])?
+    Ok(())
+
+fn place_link(fs: @&DirFs, root: StrView, path: StrView) -> Result<(), Errno>
+    let rel: RelPath = match walk(path, caps_default())
+        Ok(r) => r
+        Err(_) => return Err(Errno.Inval)
+    if reject_symlink(fs, @rel.parts).is_err()
+        return Ok(())
+    match fs.kind(path)
+        Symlink => pass
+        Absent | File | Directory | Other => return Ok(())
+    let link: String = path_join(root, path)
+    let target: String = read_link(link.as_view())?
+    if not target.as_view().starts_with("/")
+        return Ok(())
+    let none: Binds = Binds {}
+    let placed: PathBuf = match host_link_target(root, @none, target.as_view())
+        Ok(p) => p
+        Err(_) => return Err(Errno.NameTooLong)
+    unlink(link.as_view())?
+    symlink(placed.view(), link.as_view())

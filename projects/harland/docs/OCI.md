@@ -105,8 +105,8 @@ the session must already be able to reach `host`.
   [-p H:C]... [--name NAME] [--entrypoint P] [--memory MIB] [--cpus N]
   IMAGE [--] [CMD...]`, and `lx
   pull`, `images`, `ps [-a]`, `rm [-f]`, `rmi [-f]` (`lx/lib/images.ritz`).
-  A run pulls the image when the store lacks it, unpacks its layers into
-  `<store>/containers/<id>/rootfs`, merges its config with the flags
+  A run pulls the image when the store lacks it, makes
+  `<store>/containers/<id>/rootfs` from its layers (section 4), merges its config with the flags
   (`oci/lib/config.ritz`) and starts `lx --root` there, which looks the
   command up in the image's PATH with the image's links followed inside
   the root (`lx/lib/rootpath.ritz`), then confines itself. The command's
@@ -131,17 +131,35 @@ the session must already be able to reach `host`.
 
 ## 4. Layers as Goliath 2 snapshots (C9)
 
-At first, the unpacker writes one flattened tree per image, which is simple and
-correct. Then:
-- Layer *n* is unpacked into a clone of layer *n-1*'s snapshot, then snapshotted
-  itself, keyed by the OCI **chain ID**. Images that share base layers share
-  blocks.
-- A container's rootfs is a writable **clone** of the top snapshot, which is
-  instant, needs no copy and no overlay. `lx commit` is a snapshot.
-- `lx rmi` drops snapshot references; Goliath frees the blocks.
+An image's layers are unpacked once, each into a **tree** of the storage pool
+(PERSISTENT_TREE.md, "Trees"; `ritzlib.subtree`), and nothing is copied after
+that (`lx/lib/layers.ritz`):
+- Layer *n* is unpacked into a clone of layer *n-1*, then sealed, at
+  `<store>/layers/<chain>-<random>/rootfs`. `<chain>` is the OCI **chain
+  ID**, which names exactly what the root filesystem holds up to that layer,
+  so images that share base layers share blocks. Each layer's tar is hashed as
+  it is unpacked and must be the `diff_id` the image's config names: a layer
+  another image claimed falsely is never kept under the true one's name.
+- A container's rootfs is a writable **clone** of the top layer: no copy and
+  no overlay. What it writes, removes and chowns (`/.lx-owners`, section 6)
+  is its own.
+- A layer keeps an absolute symlink as the image spelled it and lists it in
+  `<store>/layers/<...>/links`; a container's are pointed under its rootfs
+  when it is made, which is the only work a run does for each link.
+- `lx rmi` removes the layers that no tag, no container and no layer above
+  needs, and Goliath frees the blocks. With `-f`, an image's containers keep
+  its layers until `lx rm` removes the last. A layer whose `lx` stopped
+  while unpacking has no `links` file, is never used, and goes at the next
+  `lx rmi`, which therefore fails a run that is unpacking at that moment.
+
+Without a storage pool (`/var` in RAM) each container's rootfs has the layers
+unpacked into it. In the boot test `alpine:3.20` and two containers take
+12.6 MB of the pool; an image with one small layer more, and its container,
+take 0.5 MB.
 
 This is the "plain mounts, not overlays" decision (USERS.md U-D13) applied to
-images.
+images. There is no `lx commit` yet; it would be a clone of the container,
+sealed.
 
 ## 5. Networking (C8)
 

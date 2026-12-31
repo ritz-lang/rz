@@ -13,7 +13,6 @@ import ritzlib.fs {
     file_size, list_dir, path_exists, path_join, read_file, rename, unlink, write_file,
 }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
-import ritzlib.hex { hex_encode }
 import ritzlib.json { Json, json_parse }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
@@ -27,7 +26,7 @@ import lib.error { PullError }
 import lib.manifest { descriptor_digest, layer_digests, parse_manifest, require_schema }
 import squeeze.inflate { ByteSource, Halt, STREAM_CHUNK }
 
-import lib.store { MAX_BLOB_BYTES, blob_path, digest_hex, digest_of, repositories_path }
+import lib.store { MAX_BLOB_BYTES, blob_path, digest_from, digest_hex, digest_of, repositories_path }
 
 # The largest image config read; Docker Hub's are a few KiB.
 pub const MAX_CONFIG_BYTES: i64 = 1024 * 1024
@@ -56,8 +55,30 @@ impl Tagged
 pub struct StoredImage
     config: ImageConfig
     layers: Vec<String>
+    diff_ids: Vec<String>       # each layer's tar as the config names it, base first
     created: i64                # Unix seconds; 0 when its config does not say
     bytes: i64                  # its layers as stored, compressed
+
+impl StoredImage
+    # Each layer's chain ID, base first: what the root filesystem holds once
+    # that layer is on the ones below it. Two images whose first layers are
+    # the same have the same chain IDs for them. Err(BadConfig) when the
+    # config does not name every layer.
+    pub fn chain_ids(self: @StoredImage) -> Result<Vec<String>, PullError>
+        if self.diff_ids.len() != self.layers.len()
+            return Err(bad_config("rootfs.diff_ids does not name every layer"))
+        var out: Vec<String> = vec_new<String>()
+        for i in 0..self.diff_ids.len()
+            let diff: StrView = self.diff_ids[i].as_view()
+            digest_hex(diff)?
+            if i == 0
+                out.push(string_from(diff))
+                continue
+            var pair: String = string_from(out[i - 1].as_view())
+            pair.push(' ')
+            pair.push_str(diff)
+            out.push(digest_of(span_from_strview(pair.as_view())))
+        Ok(out)
 
 # The image config in a config blob: the `config` object's Entrypoint, Cmd,
 # Env, WorkingDir, User and ExposedPorts. An absent or null field, or an
@@ -217,10 +238,7 @@ fn streamed_digest(fd: @Fd) -> Result<String, Errno>
             break
         hash.update(chunk[0..n])
     let raw: [32]u8 = hash.finish()
-    let hex: String = hex_encode(@raw)
-    var out: String = string_from(DIGEST_PREFIX)
-    out.push_string(@hex)
-    Ok(out)
+    Ok(digest_from(@raw))
 
 # The config and layers of the image whose manifest is `manifest_digest`.
 pub fn stored_image(root: StrView, manifest_digest: StrView) -> Result<StoredImage, PullError>
@@ -237,8 +255,20 @@ pub fn stored_image(root: StrView, manifest_digest: StrView) -> Result<StoredIma
             Err(e) => return Err(store_io("read blob", e))
     Ok(StoredImage {
         config: image_config_of(span_from_strview(config_body.as_view()))?,
-        layers: layers, created: created_at(config_body.as_view()), bytes: bytes,
+        layers: layers, diff_ids: diff_ids_of(config_body.as_view())?,
+        created: created_at(config_body.as_view()), bytes: bytes,
     })
+
+# A config blob's rootfs.diff_ids; none when it has none.
+fn diff_ids_of(config: StrView) -> Result<Vec<String>, PullError>
+    var out: Vec<String> = vec_new<String>()
+    let doc: Json = match json_parse(config)
+        Ok(d) => d
+        Err(_) => return Err(bad_config("not JSON"))
+    match doc.get_field("rootfs")
+        Some(rootfs) => read_words(rootfs, "diff_ids", @&out)?
+        None => pass
+    Ok(out)
 
 # When a config blob says its image was made, in Unix seconds; 0 when it
 # gives no time.

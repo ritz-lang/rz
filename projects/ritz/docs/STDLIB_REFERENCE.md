@@ -4119,6 +4119,53 @@ fn main() -> i32
 | `dataset_discard` | `fn() -> Result<(), Errno>` | Remove the clone. `Err(NoEnt)` with none, `Err(Busy)` while a file of it is open |
 | `dataset_ready` | `fn() -> Result<(), Errno>` | This boot came up: keep its dataset. Nothing changes in a boot that is no trial |
 
+### subtree
+
+**Module**: `ritzlib.subtree`
+
+A directory of a Harland storage pool that can be sealed, cloned at once
+whatever it holds, and removed whole. A clone shares the blocks of the tree it
+was made from until one side changes them.
+
+A tree lies below `/var` or a home and in no other tree. It stays where it was
+made: renaming it, or a directory above it, is `Err(Busy)`, and a rename or a
+hard link across its edge `Err(Xdev)`. What a call did is on the disk when it
+returns. The caller's namespace must allow what the call amounts to, else
+`Err(Perm)`.
+
+**Targets**: on Linux every call is `Err(NoSys)`. On Harland a path no storage
+pool holds gives `Err(NoDev)`, and a pool that takes no writes `Err(RoFs)`.
+
+```ritz
+import ritzlib.errno { Errno }
+import ritzlib.fs
+import ritzlib.result { Result }
+import ritzlib.subtree
+
+const RWX_RX_RX: i32 = 493
+
+# Make /var/base, and /var/work as a copy of it that can be changed.
+fn base_and_copy() -> Result<(), Errno>
+    mkdir("/var/base", RWX_RX_RX)?
+    subtree_init("/var/base")?
+    write_file("/var/base/motd", "hello\n")?
+    subtree_seal("/var/base")?
+    mkdir("/var/work", RWX_RX_RX)?
+    subtree_clone("/var/base", "/var/work")
+
+fn main() -> i32
+    match base_and_copy()
+        Ok(_) => 0
+        Err(_) => 1
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `subtree_init` | `fn(StrView) -> Result<(), Errno>` | Make an empty directory a tree. `Err(Exist)` when it is one, `Err(NotEmpty)`, `Err(NotDir)` or `Err(NoEnt)` when it is no empty directory, `Err(Inval)` for one that cannot be a tree, `Err(NameTooLong)` for a path past about 200 bytes |
+| `subtree_seal` | `fn(StrView) -> Result<(), Errno>` | Keep the tree as it is now, for clones. `Err(Exist)` when it was sealed before, `Err(Inval)` when no tree is there |
+| `subtree_clone` | `fn(StrView, StrView) -> Result<(), Errno>` | Make the empty directory (second) a tree that holds what the first held when it was sealed. `Err(NoEnt)` when that is not sealed, `Err(Xdev)` when the two are not of one home, and as `subtree_init` |
+| `subtree_remove` | `fn(StrView) -> Result<(), Errno>` | Remove what the tree holds; the directory stays, empty. `Err(Busy)` while a clone of it is there or a file of it is open |
+
 ### driver
 
 **Module**: `ritzlib.driver`

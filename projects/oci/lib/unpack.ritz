@@ -12,12 +12,14 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.int_ops { checked_add }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.sha256 { Sha256 }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import squeeze.decompress { GunzipError, SqueezeError, gunzip_stream }
 import squeeze.inflate { ByteSink, ByteSource, Halt, SpanSource }
 
+import lib.store { digest_from }
 import lib.tar { Item, ItemKind, Stepped, TarError, TarReader, TarStep }
 
 const PERM_BITS: i64 = 4095
@@ -135,9 +137,10 @@ pub trait LayerFs
     fn delete(self: @&Self, path: StrView) -> Result<(), WriteError>
     fn clear(self: @&Self, path: StrView) -> Result<(), WriteError>
 
-# Device and fifo paths the layer named and this unpack skipped.
+# What a layer held beside what it stored.
 pub struct UnpackResult
-    devices: Vec<String>
+    devices: Vec<String>        # device and fifo paths, which this unpack skipped
+    diff_id: String             # `sha256:<hex>` of the tar bytes, as an image config names a layer
 
 # Entries seen and file bytes written in one layer.
 pub struct Budget
@@ -185,6 +188,7 @@ pub struct Unpacker
     devices: Vec<String>
     writing: bool
     left: i64
+    hash: Sha256                # of every tar byte so far
 
 impl Unpacker
     pub fn new(caps: Caps) -> Unpacker
@@ -195,11 +199,13 @@ impl Unpacker
             devices: vec_new<String>(),
             writing: false,
             left: 0,
+            hash: Sha256.new(),
         }
 
 # Apply the next piece of the layer's tar bytes, of any size. Earlier members
 # stay if a later one fails.
 pub fn unpack_piece<W: LayerFs>(u: @&Unpacker, fs: @&W, piece: [u8]) -> Result<(), UnpackError>
+    u.hash.update(piece)
     var rest: [u8] = piece
     loop
         let stepped: Stepped = match u.reader.step(rest)
@@ -214,7 +220,10 @@ pub fn unpack_piece<W: LayerFs>(u: @&Unpacker, fs: @&W, piece: [u8]) -> Result<(
 # The layer has no more bytes. BadTar when it stopped inside a member.
 pub fn unpack_end(u: Unpacker) -> Result<UnpackResult, UnpackError>
     match u.reader.finish()
-        Ok(_) => Ok(UnpackResult { devices: u.devices })
+        Ok(_) =>
+            var hash: Sha256 = u.hash
+            let raw: [32]u8 = hash.finish()
+            Ok(UnpackResult { devices: u.devices, diff_id: digest_from(@raw) })
         Err(err) => Err(UnpackError.BadTar(err.reason()))
 
 # `src` applied as one tar layer.

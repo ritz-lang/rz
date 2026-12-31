@@ -1,0 +1,147 @@
+# Harland - directories that are datasets of their own: trees
+#
+# A tree is a directory of /var or of a home whose files live in a dataset
+# of their own, so it can be sealed (a snapshot), cloned at no cost in data
+# and removed whole (fs/persist.ritz tree_step;
+# docs/PERSISTENT_TREE.md, "Trees"). The dataset is named by the directory's
+# path, so the pool's list of datasets is the only record of which
+# directories are trees. A tree holds no other tree.
+#
+# This is that list in memory and the two directions of the name. The trees
+# are sorted with `/` before every other byte, which puts what is below a
+# directory right after it: the one tree that can hold a path is the last
+# that does not come after it.
+#
+# Pure, so test/test_trees.ritz runs it on the host.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import goliath.names { NAME_MAX_LEN }
+import fs.route { route_is_dir }
+
+# What `/` and ESCAPE itself are written as. A path's first byte is a `/`, and
+# no home's dataset is named by a name starting with ESCAPE.
+const ESCAPE: u8 = '%'
+const SLASH_AS: StrView = "%2F"
+const ESCAPE_AS: StrView = "%25"
+
+# Why a directory can not be a tree.
+pub enum TreeError
+    Exists                      # it is one
+    Nested                      # it is in a tree, or holds one
+    TooLong                     # its dataset's name would be
+    BadPath                     # not an absolute path below `/`
+
+# The name of the dataset of the tree at `path`, absolute and normal.
+pub fn tree_name(path: StrView) -> Result<String, TreeError>
+    if path.len() < 2 or path.get(0) != '/'
+        return Err(TreeError.BadPath)
+    var name: String = String.new()
+    for b in path
+        match b
+            '/' => name.push_str(SLASH_AS)
+            ESCAPE => name.push_str(ESCAPE_AS)
+            _ => name.push(b)
+    if name.len() > NAME_MAX_LEN
+        return Err(TreeError.TooLong)
+    Ok(name)
+
+# Whether the dataset `name` is a tree's rather than a home's.
+pub fn is_tree_name(name: StrView) -> bool
+    name.len() > 0 and name.get(0) == ESCAPE
+
+# The path of the tree whose dataset is `name`; None for a dataset that is
+# no tree's, and for a spelling tree_name does not give.
+pub fn tree_path(name: StrView) -> Option<String>
+    if not is_tree_name(name)
+        return None
+    var path: String = String.new()
+    var rest: StrView = name
+    while not rest.is_empty()
+        if rest.starts_with(SLASH_AS)
+            path.push('/')
+            rest = rest.skip(SLASH_AS.len())
+        else if rest.starts_with(ESCAPE_AS)
+            path.push(ESCAPE)
+            rest = rest.skip(ESCAPE_AS.len())
+        else if rest.get(0) == ESCAPE
+            return None
+        else
+            path.push(rest.get(0))
+            rest = rest.skip(1)
+    if path.len() < 2 or path.as_view().get(0) != '/' then None else Some(path)
+
+# Where a path is in a tree.
+pub struct TreeAt
+    root: StrView               # the tree's directory
+    within: StrView             # the path in its dataset, `/` for the directory
+
+# The sort key of a byte of a path.
+fn rank(b: u8) -> i64
+    if b == '/' then 0 else b as i64 + 1
+
+# Whether `a` comes after `b` in the order of the table.
+fn comes_after(a: StrView, b: StrView) -> bool
+    let common: i64 = if a.len() < b.len() then a.len() else b.len()
+    for i in 0..common
+        if a.get(i) != b.get(i)
+            return rank(a.get(i)) > rank(b.get(i))
+    a.len() > b.len()
+
+# The directories of a pool that are trees.
+pub struct Trees
+    roots: Vec<String>
+
+impl Trees
+    pub fn new() -> Trees
+        Trees { roots: vec_new<String>() }
+
+    # How many trees come at or before `path`.
+    fn up_to(self: @Trees, path: StrView) -> i64
+        var low: i64 = 0
+        var high: i64 = self.roots.len()
+        while low < high
+            let mid: i64 = low + (high - low) / 2
+            if comes_after(self.roots[mid].as_view(), path)
+                high = mid
+            else
+                low = mid + 1
+        low
+
+    # The tree `path` is at or below, the views those of the table and of
+    # `path`.
+    pub fn holding(self: @Trees, path: StrView) -> Option<TreeAt>
+        let n: i64 = self.up_to(path)
+        if n == 0
+            return None
+        let root: StrView = self.roots[n - 1].as_view()
+        if not route_is_dir(path, root)
+            return None
+        let below: StrView = path.skip(root.len())
+        Some(TreeAt { root: root, within: if below.is_empty() then "/" else below })
+
+    # Whether a tree lies strictly below the directory `path`.
+    pub fn any_below(self: @Trees, path: StrView) -> bool
+        let n: i64 = self.up_to(path)
+        n < self.roots.len() and route_is_dir(self.roots[n].as_view(), path)
+
+    # Add the tree at `path`.
+    pub fn add(self: @&Trees, path: StrView) -> Result<(), TreeError>
+        match self.holding(path)
+            Some(at) => return Err(if at.within.eq("/") then TreeError.Exists else TreeError.Nested)
+            None => pass
+        if self.any_below(path)
+            return Err(TreeError.Nested)
+        self.roots.insert(self.up_to(path), string_from(path))
+        Ok(())
+
+    # Forget the tree at `path`; false when there is none.
+    pub fn forget(self: @&Trees, path: StrView) -> bool
+        let n: i64 = self.up_to(path)
+        if n == 0 or not self.roots[n - 1].as_view().eq(path)
+            return false
+        self.roots.remove_at(n - 1)
+        true

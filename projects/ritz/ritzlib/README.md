@@ -203,6 +203,7 @@ pub fn main() -> i32
 | `str.ritz` | `ritzlib.str` | the libc memory symbols |
 | `string.ritz` | `ritzlib.string` | Owned string type |
 | `strview.ritz` | `ritzlib.strview` | Zero-copy string view |
+| `subtree.ritz` | `ritzlib.subtree` | Seal, clone and remove a directory whole (Harland) |
 | `suggest.ritz` | `ritzlib.suggest` | Edit distance and closest-match suggestions. |
 | `svc_control.ritz` | `ritzlib.svc_control` | the control page svcd shares with a supervised service (Harland) |
 | `sys.ritz` | `ritzlib.sys` | System call wrappers |

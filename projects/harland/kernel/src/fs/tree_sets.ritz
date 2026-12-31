@@ -1,0 +1,85 @@
+# Harland - the datasets of the storage pool's trees (fs/trees.ritz): made,
+# opened, sealed, cloned and removed on the volume
+#
+# A tree belongs to the dataset its directory is in, its parent: a home's,
+# whose key is then the tree's too, or the system dataset, whose trees are
+# system datasets and take no key. A clone's origin is a tree of the same
+# parent, so what one home holds is never readable under another's key.
+#
+# A tree is sealed by its one snapshot, SEAL. It is what a clone starts
+# from; the tree itself may change afterwards.
+#
+# fs/persist.ritz runs these under the pool's gate, and test/test_homes.ritz
+# runs that on a RAM disk.
+
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import goliath.dataset_item { SYSTEM_DATASET }
+import goliath.dataset_key { DatasetKey }
+import goliath.volume { SnapshotInfo, VolumeError }
+import fs.g2 { KernelVolume }
+import fs.trees { Trees, is_tree_name, tree_path }
+
+const SEAL: StrView = "sealed"
+
+# Every tree of the pool, by the names of its datasets. One named as a tree
+# no call here makes, in or around another, is left out.
+pub fn trees_of(vol: @&KernelVolume) -> Result<Trees, VolumeError>
+    var trees: Trees = Trees.new()
+    let names: Vec<String> = vol.v.datasets()?
+    for i in 0..names.len()
+        if not is_tree_name(names[i].as_view())
+            continue
+        match tree_path(names[i].as_view())
+            Some(path) =>
+                let _ = trees.add(path.as_view())
+            None => pass
+    Ok(trees)
+
+# Select the tree `name`, locked or not. NotFound when the pool has none.
+pub fn treeset_select(vol: @&KernelVolume, name: StrView) -> Result<(), VolumeError>
+    match vol.v.open_dataset(name)?
+        Some(_) => Ok(())
+        None => Err(VolumeError.NotFound)
+
+# Load the key of the selected tree, its parent's. Locked while the parent
+# is.
+pub fn treeset_unlock(vol: @&KernelVolume, parent: u64, salt: [16]u8) -> Result<(), VolumeError>
+    let key: DatasetKey = vol.v.key_of(parent)?
+    vol.v.load_key(key, salt)
+
+# Make the empty tree `name` of `parent`, its root's permission bits `mode`,
+# and select it. Committed.
+pub fn treeset_make(
+    vol: @&KernelVolume, parent: u64, name: StrView, mode: u32, salt: [16]u8, now: i64,
+) -> Result<(), VolumeError>
+    if parent == SYSTEM_DATASET
+        vol.v.create_system_dataset(name, mode, now)?
+        return Ok(())
+    let key: DatasetKey = vol.v.key_of(parent)?
+    vol.v.create_dataset(name, key, salt, mode, now)?
+    Ok(())
+
+# Seal the selected tree as it is now, committed. Exists when it is sealed.
+pub fn treeset_seal(vol: @&KernelVolume) -> Result<(), VolumeError>
+    if vol.v.snapshots()?.len() > 0
+        return Err(VolumeError.Exists)
+    vol.v.take_snapshot(SEAL)
+
+# Make the tree `name` a clone of the selected tree as it was sealed, and
+# select it. Committed. NotFound when the selected tree is not sealed.
+pub fn treeset_clone(vol: @&KernelVolume, name: StrView, salt: [16]u8) -> Result<(), VolumeError>
+    vol.v.clone_snapshot(SEAL, name, salt)?
+    Ok(())
+
+# Remove the tree `name` and what only it holds, committed. HasClones, and
+# nothing changed, while a clone of it is there; HandlesOpen while a file of
+# it is open, and then it is not sealed any more.
+pub fn treeset_remove(vol: @&KernelVolume, name: StrView) -> Result<(), VolumeError>
+    treeset_select(vol, name)?
+    let taken: Vec<SnapshotInfo> = vol.v.snapshots()?
+    for i in 0..taken.len()
+        vol.v.destroy_snapshot(taken[i].name.as_view())?
+    vol.v.destroy_dataset(name)

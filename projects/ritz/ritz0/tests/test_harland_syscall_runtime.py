@@ -115,6 +115,12 @@ AREAS = {
     "queue": ["sys_queue_grant_handler"],
     # VfGrant (0x80C): the NIC's owner gives an SR-IOV VF to a VF holder.
     "vf": ["sys_vf_grant_handler"],
+    # TreeMake to TreeRemove (0xD07-0xD0A): a directory sealed, cloned and
+    # removed whole.
+    "tree": [
+        "sys_tree_make_handler", "sys_tree_seal_handler", "sys_tree_clone_handler",
+        "sys_tree_remove_handler",
+    ],
     # DatasetClone to DatasetReady (0xD01-0xD06): an update of the system.
     "dataset": [
         "sys_dataset_clone_handler", "sys_dataset_open_handler", "sys_dataset_confirm_handler",
@@ -427,8 +433,9 @@ def test_table_registers_handlers_imported_from_their_area():
     # ServiceHandover, ServiceConnect and ServiceNarrow (0x305-0x307, 0x408),
     # the service registry; 178 with VcpuIrq (0xC0D, a device interrupt that
     # goes into a vCPU); 179 with JobOpen (0x214, a handle on a live child
-    # job).
-    assert len(regs) == 179, regs
+    # job); 183 with TreeMake, TreeSeal, TreeClone and TreeRemove
+    # (0xD07-0xD0A, a directory sealed, cloned and removed whole).
+    assert len(regs) == 183, regs
     for _, handler in regs:
         owner = [m for m, fns in OUTSIDE_RUNTIME.items() if handler in fns]
         if owner:

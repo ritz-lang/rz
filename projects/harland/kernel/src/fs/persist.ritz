@@ -42,6 +42,11 @@
 # opened in. While the key is away the home reads as Acces, all but its
 # name. Commits and syncs cover every dataset whose key is loaded.
 #
+# A directory of /var or of a home can be a dataset too, a tree
+# (fs/trees.ritz): sealed, cloned and removed whole. Its paths go to its
+# dataset, which holds them from its own root. A home's tree is under the
+# home's key: loaded when a path in it is first used, and gone with it.
+#
 # The root pool's Persist (persist_system) serves the system datasets
 # instead (fs/system_sets.ritz): the one the boot runs from, which no call
 # changes, and while an update is staged its clone, at /staged.
@@ -58,6 +63,7 @@ import serial { StrView }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from }
+import ritzlib.strview { strview_from_bytes }
 import ritzlib.result
 import ritzlib.option
 import syscall.errno { Errno }
@@ -75,6 +81,7 @@ import goliath.volume {
 import goliath.record_cache { RECORD_CACHE_BYTES }
 import goliath.format { NODE_SIZE }
 import goliath.dataset_item { SYSTEM_DATASET }
+import goliath.directory { ROOT_INO }
 import goliath.dataset_key { DatasetKey }
 import goliath.scrub { ScrubError, ScrubTotals }
 import goliath.lost { Lost, LostPart }
@@ -82,12 +89,19 @@ import fs.lost_files { lost_line, lost_part_name }
 import fs.storage_crypt { CryptReport }
 import fs.homes { home_graft, home_of_path }
 import fs.home_keys { home_name_of }
-import fs.route { HOME_DIR, STAGED_DIR, route_is_dir }
+import fs.route {
+    HOME_DIR, STAGED_DIR, route_is_dir, route_is_persist, route_is_persist_root
+}
 import fs.g2 {
     G2Error, KernelVolume, g2_open, g2_open_system, DiskAccess, g2_bytes_written, log_lost_write,
     log_torn_write
 }
 import fs.system_sets { StagedSet, confirm, roll_back, settle, stage, unstage }
+import fs.tree_sets {
+    treeset_clone, treeset_make, treeset_remove, treeset_seal, treeset_select, treeset_unlock,
+    trees_of
+}
+import fs.trees { TreeAt, TreeError, Trees, is_tree_name, tree_name, tree_path }
 import fs.scrub_pace {
     ScrubPace, ResealPace, ScrubReport, SCRUB_PASS_NS, SCRUB_STEP_BLOCKS, damaged_name,
     push_damage_line
@@ -296,9 +310,28 @@ struct SystemJob
     step: SystemStep
     outcome: Result<SystemDone, Errno>
 
+# A step on a tree, run on the `deep` stack.
+pub enum TreeStep
+    Make(StrView)               # the empty directory there is a tree from now on
+    Seal(StrView)               # keep the tree there as it is now, for clones
+    Clone(TreePair)
+    Remove(StrView)             # its directory is empty, and no tree, from now on
+    Unlock(StrView)             # load the key of the tree there
+
+# A sealed tree and the empty directory to make a clone of it.
+pub struct TreePair
+    origin: StrView
+    clone: StrView
+
+# A step being run, and how it went.
+struct TreeJob
+    step: TreeStep
+    outcome: Result<(), Errno>
+
 pub struct Persist
     vol: *KernelVolume          # the pool's volume
     sets: PoolSets
+    growing: Option<*TreeJob>   # what tree_step hands its body on the `deep` stack
     # Opens the volume again from the device after a failed commit: g2_open,
     # unless the pool is the root pool or is sealed and its owner gives the
     # open that has its key.
@@ -475,6 +508,7 @@ pub fn persist_new(vol: *KernelVolume, dev: *BlockDevice, gate: SaveGate, clock:
     Persist {
         vol: vol,
         sets: PoolSets.Homes,
+        growing: None,
         open_again: g2_open,
         stepping: None,
         dev: dev,
@@ -573,6 +607,45 @@ fn reopen(p: @&Persist)
                 if not carried.forget_key(id)
                     return
 
+# tree_step's body, on the `deep` stack.
+fn run_tree_step(p: @&Persist)
+    match p.growing
+        Some(asked) =>
+            let due: @&TreeJob = @&*asked
+            due.outcome = p.tree_step_held(due.step)
+        None => pass
+
+# The Errno of a directory that can not be a tree.
+fn tree_errno(why: TreeError) -> Errno
+    match why
+        Exists => Errno.Exist
+        Nested => Errno.Inval
+        TooLong => Errno.NameTooLong
+        BadPath => Errno.Inval
+
+# The directory the dataset `name` is mounted at: a tree's or a home's.
+fn dataset_place(name: StrView) -> String
+    match tree_path(name)
+        Some(path) => path
+        None =>
+            var home: String = string_from(HOME_DIR)
+            home.push('/')
+            home.push_str(name)
+            home
+
+# Whether `path`, in a tree, is the kernel's own SHADOW_DIR or below it.
+fn is_shadow(path: StrView) -> bool
+    route_is_dir(path, SHADOW_DIR)
+
+# `found`, a listing of the directory `ino`, without SHADOW_DIR.
+fn without_shadows(found: @&Vec<VolumeEntry>, ino: u64)
+    if ino != ROOT_INO
+        return
+    for i in 0..found.len()
+        if strview_from_bytes(span_from_vec<u8>(@found[i].name)).eq(SHADOW_NAME)
+            found.remove_at(i)
+            return
+
 # unlock_home's body, on the `deep` stack.
 fn unlock(p: @&Persist)
     match p.unlocking
@@ -618,7 +691,8 @@ fn public_name(vol: @KernelVolume, path: @Option<String>, ino: u64) -> String
     if home.is_empty()
         return damaged_name(path, ino)
     var name: String = String.new()
-    format_into(@&name, "{HOME_DIR}/{home} (inode {ino})")
+    let place: String = dataset_place(home)
+    format_into(@&name, "{place.as_view()} (inode {ino})")
     let shown: Option<String> = Some(name)
     damaged_name(@shown, ino)
 
@@ -751,12 +825,14 @@ impl Persist
         let vol: *KernelVolume = self.vol
         var names: Vec<String> = vec_new<String>()
         if lost.dataset != SYSTEM_DATASET
-            var owner: String = string_from("system dataset ")
-            if not vol.v.is_system_dataset(lost.dataset)
-                owner = string_from(HOME_DIR)
-                owner.push('/')
+            var owner: String = String.new()
             match vol.v.name_of(lost.dataset)
-                Some(name) => owner.push_str(name.as_view())
+                Some(name) =>
+                    if vol.v.is_system_dataset(lost.dataset) and not is_tree_name(name.as_view())
+                        owner.push_str("system dataset ")
+                        owner.push_str(name.as_view())
+                    else
+                        owner = dataset_place(name.as_view())
                 None => format_into(@&owner, "(dataset {lost.dataset})")
             names.push(lost_part_name(@lost.part, owner.as_view()))
             return names
@@ -892,12 +968,44 @@ impl Persist
     # that is: a home's, when the pool has one for it, else the system one;
     # in the root pool the staged clone's for a path at STAGED_DIR (NoEnt
     # without one), else the running one's.
-    fn aim(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
+    fn aim(self: @&Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
         match self.sets
             Homes => self.aim_home(vol, path)
             System(sets) => aim_system(@sets, vol, path)
 
-    fn aim_home(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
+    fn aim_home(self: @&Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
+        checked<()>(vol.v.select(SYSTEM_DATASET))?
+        match self.tree_at(vol, path)?
+            Some(at) => return self.aim_tree(vol, at)
+            None => pass
+        self.aim_parent(vol, path)
+
+    # The tree `path` is in, if any.
+    fn tree_at(self: @&Persist, vol: *KernelVolume, path: StrView) -> Result<Option<TreeAt>, Errno>
+        if vol.trees.is_none()
+            vol.trees = Some(checked<Trees>(trees_of(@&*vol))?)
+        match @vol.trees
+            Some(trees) => Ok(trees.holding(path))
+            None => unreachable("the trees were just read")
+
+    # `aim` for a path in a tree: its dataset, the key loaded.
+    fn aim_tree(self: @&Persist, vol: *KernelVolume, at: TreeAt) -> Result<Place, Errno>
+        if is_shadow(at.within)
+            return Err(Errno.NoEnt)
+        let name: String = self.name_of_tree(at.root)?
+        checked<()>(treeset_select(@&*vol, name.as_view()))?
+        if vol.v.is_locked()
+            self.on_deep(TreeStep.Unlock(at.root))?
+            checked<()>(treeset_select(@&*vol, name.as_view()))?
+        Ok(Place { dataset: vol.v.dataset(), path: at.within })
+
+    fn name_of_tree(self: @Persist, root: StrView) -> Result<String, Errno>
+        match tree_name(root)
+            Ok(name) => Ok(name)
+            Err(why) => Err(tree_errno(why))
+
+    # `aim` for a path in no tree.
+    fn aim_parent(self: @&Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
         checked<()>(vol.v.select(SYSTEM_DATASET))?
         let system: Place = Place { dataset: SYSTEM_DATASET, path: path }
         let name: StrView = match home_of_path(path)
@@ -909,7 +1017,7 @@ impl Persist
 
     # `aim` for a call that only looks at `path`'s name: the mount point of
     # a locked home stands in for it, so /home lists and stats whole.
-    fn aim_look(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
+    fn aim_look(self: @&Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
         let at: Place = self.aim(vol, path)?
         if vol.v.is_locked() and is_home(path)
             checked<()>(vol.v.select(SYSTEM_DATASET))?
@@ -926,18 +1034,168 @@ impl Persist
             None => Err(Errno.RoFs)
 
     # `aim` for a call that changes `path`.
-    fn aim_change(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
+    fn aim_change(self: @&Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
         let at: Place = self.aim(vol, path)?
         self.may_change(at.dataset)?
         Ok(at)
 
     # `aim_change` for a call that removes, replaces or moves the entry at
     # `path`: Busy for a dataset's own root, a home's or the staged clone's.
-    fn aim_name(self: @Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
+    fn aim_name(self: @&Persist, vol: *KernelVolume, path: StrView) -> Result<Place, Errno>
         let at: Place = self.aim_change(vol, path)?
         if at.path.eq("/") or (at.dataset != SYSTEM_DATASET and is_home(path))
             return Err(Errno.Busy)
         Ok(at)
+
+    # ------------------------------------------------------------------
+    # Trees
+    # ------------------------------------------------------------------
+
+    # Take one step on a tree, stored on the disk when this returns. The
+    # paths are absolute and normal. NoDev without a storage pool, RoFs when
+    # it is mounted read-only, Acces in a locked home, Inval for a path of
+    # Seal, Remove or a clone's origin that is no tree.
+    # Make, and a clone's directory: an empty directory below /var or a home,
+    # in no tree and holding none; NotEmpty, NotDir, NoEnt or Inval for
+    # another, Exist for a tree, NameTooLong when its path is too long for a
+    # dataset's name.
+    # Seal: Exist for a sealed tree. Clone: NoEnt for an origin not sealed,
+    # Xdev for one of another home. Both are NoSpc when a home's tree is the
+    # clone of so many others that its key table is full.
+    # Remove: Busy while a clone of the tree or an open file of it is there.
+    pub fn tree_step(self: @&Persist, step: TreeStep) -> Result<(), Errno>
+        self.gate.enter()?
+        defer self.gate.leave()
+        match self.sets
+            Homes => pass
+            System(_) => return Err(Errno.NoDev)
+        let vol: *KernelVolume = self.for_change()?
+        if vol.read_only
+            return Err(Errno.RoFs)
+        self.on_deep(step)
+
+    # `step` on the `deep` stack. What the pool has unsaved is saved first,
+    # since a step that fails can lose it.
+    fn on_deep(self: @&Persist, step: TreeStep) -> Result<(), Errno>
+        if self.pending
+            self.save_held()?
+        var due: TreeJob = TreeJob { step: step, outcome: Err(Errno.Io) }
+        self.growing = Some(@&due)
+        let deep = self.deep
+        let ran: Result<(), Errno> = deep(run_tree_step, self)
+        self.growing = None
+        ran?
+        due.outcome
+
+    fn tree_step_held(self: @&Persist, step: TreeStep) -> Result<(), Errno>
+        let vol: *KernelVolume = self.vol
+        match step
+            Make(path) =>
+                let bits: u32 = self.check_new_tree(vol, path)?
+                let parent: u64 = vol.v.dataset()
+                let name: String = self.name_of_tree(path)?
+                let salt: [16]u8 = self.drawn()?
+                let now: i64 = self.now()
+                stepped<()>(self, treeset_make(@&*vol, parent, name.as_view(), bits, salt, now))?
+                self.planted(vol, path)
+            Seal(path) =>
+                self.aim_root(vol, path)?
+                stepped<()>(self, treeset_seal(@&*vol))
+            Clone(pair) => self.clone_tree(vol, pair)
+            Remove(path) =>
+                self.check_root(vol, path)?
+                # Only its home's holder removes a tree
+                self.aim_parent(vol, path)?
+                if vol.v.is_locked()
+                    return Err(Errno.Acces)
+                let name: String = self.name_of_tree(path)?
+                self.tell(PoolChange.Name(path))
+                stepped<()>(self, treeset_remove(@&*vol, name.as_view()))?
+                match @&vol.trees
+                    Some(trees) =>
+                        let _ = trees.forget(path)
+                    None => pass
+                Ok(())
+            Unlock(root) => self.unlock_tree(vol, root)
+
+    fn clone_tree(self: @&Persist, vol: *KernelVolume, pair: TreePair) -> Result<(), Errno>
+        self.check_new_tree(vol, pair.clone)?
+        let parent: u64 = vol.v.dataset()
+        self.check_root(vol, pair.origin)?
+        if self.aim_parent(vol, pair.origin)?.dataset != parent
+            return Err(Errno.Xdev)
+        self.aim_root(vol, pair.origin)?
+        let name: String = self.name_of_tree(pair.clone)?
+        let salt: [16]u8 = self.drawn()?
+        stepped<()>(self, treeset_clone(@&*vol, name.as_view(), salt))?
+        self.planted(vol, pair.clone)
+
+    # Load the key of the tree at `root`, its home's, and empty its shadow
+    # directory.
+    fn unlock_tree(self: @&Persist, vol: *KernelVolume, root: StrView) -> Result<(), Errno>
+        let parent: u64 = self.aim_parent(vol, root)?.dataset
+        let name: String = self.name_of_tree(root)?
+        checked<()>(treeset_select(@&*vol, name.as_view()))?
+        stepped<()>(self, treeset_unlock(@&*vol, parent, self.drawn()?))?
+        if vol.read_only then Ok(()) else self.empty_shadows(vol)
+
+    # The selected dataset, just made, is the tree at `path`.
+    fn planted(self: @&Persist, vol: *KernelVolume, path: StrView) -> Result<(), Errno>
+        self.tell(PoolChange.Name(path))
+        match @&vol.trees
+            Some(trees) =>
+                match trees.add(path)
+                    Ok(_) => pass
+                    Err(why) => return Err(tree_errno(why))
+            None => pass
+        self.empty_shadows(vol)
+
+    # A salt for a key load. NoDev while the system has no random source.
+    fn drawn(self: @Persist) -> Result<[16]u8, Errno>
+        let draw: fn() -> Option<[16]u8> = self.salt
+        match draw()
+            Some(salt) => Ok(salt)
+            None => Err(Errno.NoDev)
+
+    # Ok when a tree is at `path`.
+    fn check_root(self: @&Persist, vol: *KernelVolume, path: StrView) -> Result<(), Errno>
+        checked<()>(vol.v.select(SYSTEM_DATASET))?
+        match self.tree_at(vol, path)?
+            Some(at) => if at.within.eq("/") then Ok(()) else Err(Errno.Inval)
+            None => Err(Errno.Inval)
+
+    # Select the tree at `path`, its key loaded.
+    fn aim_root(self: @&Persist, vol: *KernelVolume, path: StrView) -> Result<(), Errno>
+        self.check_root(vol, path)?
+        self.aim(vol, path)?
+        Ok(())
+
+    # The permission bits of the directory at `path` when it can become a
+    # tree, the dataset it is in selected.
+    fn check_new_tree(self: @&Persist, vol: *KernelVolume, path: StrView) -> Result<u32, Errno>
+        self.name_of_tree(path)?
+        if not route_is_persist(path) or route_is_persist_root(path) or is_home(path)
+            return Err(Errno.Inval)
+        checked<()>(vol.v.select(SYSTEM_DATASET))?
+        match self.tree_at(vol, path)?
+            Some(at) => return Err(if at.within.eq("/") then Errno.Exist else Errno.Inval)
+            None => pass
+        if self.has_tree_below(path)
+            return Err(Errno.Inval)
+        let at: Place = self.aim_parent(vol, path)?
+        let st: VolumeStat = checked<VolumeStat>(vol.v.stat(at.path))?
+        match st.kind
+            Directory => pass
+            File | Symlink => return Err(Errno.NotDir)
+        if checked<Vec<VolumeEntry>>(vol.v.entries(at.path))?.len() > 0
+            return Err(Errno.NotEmpty)
+        Ok(st.mode)
+
+    # Whether a tree lies below the directory `path`; the trees were read.
+    fn has_tree_below(self: @Persist, path: StrView) -> bool
+        match @self.vol.trees
+            Some(trees) => trees.any_below(path)
+            None => false
 
     # ------------------------------------------------------------------
     # The root pool's updates
@@ -1163,19 +1421,23 @@ impl Persist
         let names: Vec<String> = vol.v.loaded()
         var locked: i64 = 0
         for i in 0..names.len()
-            var home: String = string_from(HOME_DIR)
-            home.push('/')
-            home.push_str(names[i].as_view())
-            if not held(home.as_view())
-                self.drop_home(vol, home.as_view())
+            let place: String = dataset_place(names[i].as_view())
+            let home: StrView = home_of_path(place.as_view()).unwrap_or("")
+            if held(home)
+                continue
+            self.drop_set(vol, names[i].as_view())
+            if home.eq(place.as_view())
                 locked += 1
         Ok(locked)
 
     # Lock `home`'s dataset; the volume is opened again first when the
     # commit that goes with it fails.
     fn drop_home(self: @&Persist, vol: *KernelVolume, home: StrView)
+        self.drop_set(vol, home_name_of(home).unwrap_or(""))
+
+    # Lock the dataset `name`, as drop_home does.
+    fn drop_set(self: @&Persist, vol: *KernelVolume, name: StrView)
         self.tell(PoolChange.Everything)
-        let name: StrView = home_name_of(home).unwrap_or("")
         let dropped: Result<(), VolumeError> = vol.v.unload_dataset(name)
         if dropped.is_err() or vol.v.is_poisoned()
             self.lose_group()
@@ -1578,10 +1840,11 @@ impl Persist
         if how.durable
             self.sync_held()?
         # A home made since the shadow's open is another dataset
-        if self.aim_name(vol, path)?.dataset != s.h.dataset
+        let at: Place = self.aim_name(vol, path)?
+        if at.dataset != s.h.dataset
             return Err(Errno.Xdev)
         var linked: bool = false
-        match vol.v.stat(path)
+        match vol.v.stat(at.path)
             Ok(st) =>
                 if how.excl
                     return Err(Errno.Exist)
@@ -1596,11 +1859,11 @@ impl Persist
                     _ => return Err(volume_errno(why))
         self.tell(PoolChange.Name(path))
         if linked
-            self.copy_into(@s.h, path)?
+            self.copy_into(@s.h, at.path)?
             checked<()>(vol.v.close_file(s.h))?
             changed<()>(self, vol.v.remove(from, self.now()))?
         else
-            changed<()>(self, vol.v.move_to(from, path, self.now()))?
+            changed<()>(self, vol.v.move_to(from, at.path, self.now()))?
             if not how.keep
                 checked<()>(vol.v.close_file(s.h))?
         if how.durable
@@ -1608,12 +1871,13 @@ impl Persist
         if not how.keep
             return Ok(None)
         if linked
-            self.aim(vol, path)?
-            return Ok(Some(checked<FileHandle>(vol.v.open_file(path))?))
+            checked<()>(vol.v.select(at.dataset))?
+            return Ok(Some(checked<FileHandle>(vol.v.open_file(at.path))?))
         Ok(Some(s.h))
 
-    # Rewrite the file at `path` with the bytes `from` holds, through its
-    # inode, COPY_PIECE bytes at a time. The caller holds the gate.
+    # Rewrite the file at `path` of the selected dataset with the bytes
+    # `from` holds, through its inode, COPY_PIECE bytes at a time. The caller
+    # holds the gate.
     fn copy_into(self: @&Persist, from: @FileHandle, path: StrView) -> Result<(), Errno>
         let vol: *KernelVolume = self.vol
         let to: FileHandle = checked<FileHandle>(vol.v.open_file(path))?
@@ -1681,7 +1945,9 @@ impl Persist
         self.gate.enter()?
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
-        checked<EntriesPage>(vol.v.entries_page(d, from, max))
+        var page: EntriesPage = checked<EntriesPage>(vol.v.entries_page(d, from, max))?
+        without_shadows(@&page.entries, d.ino)
+        Ok(page)
 
     # Every entry of the directory at `path`.
     pub fn entries(self: @&Persist, path: StrView) -> Result<Vec<VolumeEntry>, Errno>
@@ -1689,7 +1955,10 @@ impl Persist
         defer self.gate.leave()
         let vol: *KernelVolume = self.volume()?
         let at: Place = self.aim(vol, path)?
-        checked<Vec<VolumeEntry>>(vol.v.entries(at.path))
+        var found: Vec<VolumeEntry> = checked<Vec<VolumeEntry>>(vol.v.entries(at.path))?
+        if at.path.eq("/")
+            without_shadows(@&found, ROOT_INO)
+        Ok(found)
 
     # mkdir with permission bits `mode`. A directory already there is Ok.
     pub fn mkdir(self: @&Persist, path: StrView, mode: u32) -> Result<(), Errno>
@@ -1734,6 +2003,7 @@ impl Persist
                     File | Symlink => Err(Errno.NotDir)
 
     # rename(2) within the tree. `from` == `to` is Ok and changes nothing.
+    # Busy for a directory with a tree below it.
     pub fn rename(self: @&Persist, from: StrView, to: StrView) -> Result<(), Errno>
         self.gate.enter()?
         defer self.gate.leave()
@@ -1745,6 +2015,9 @@ impl Persist
         if from.eq(to)
             checked<VolumeStat>(vol.v.stat(source.path))?
             return Ok(())
+        # A tree is found by its path, which would change
+        if self.has_tree_below(from)
+            return Err(Errno.Busy)
         self.tell(PoolChange.Name(from))
         self.tell(PoolChange.Name(to))
         self.tell_file_at(vol, target.path)

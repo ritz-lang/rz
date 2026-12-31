@@ -1,0 +1,413 @@
+# The image store's layers: what images share, what a container gets, and
+# what removing a tag frees. The trees are FakeTrees, plain directories that
+# keep subtree's promises by copying; the pool's own are harland's
+# test_homes, and the two together tools/test_lx_oci_boot.sh.
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    is_dir, list_dir, lstat, mkdir_all, mode_is_dir, mode_is_link, path_exists, path_join, read_file,
+    read_link, remove_dir_all, rename, symlink, write_file,
+}
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview, span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import squeeze.compress { Level, gzip_encode }
+import squeeze.tar_fixture { TarBuilder }
+
+import oci.image { StoredImage, remove_tag, stored_image }
+import oci.store { digest_of, prepare_store, record_tag, store_blob }
+
+import lib.layers { Collect, LayersError, TreeOps, collect_layers, fill_rootfs }
+
+struct FakeTree
+    path: String
+    origin: String              # what it is a clone of; empty for none
+    sealed: bool
+
+# Trees kept in memory over plain directories. `present` false is a system
+# without a pool. A layer is sealed as soon as it is filled and not changed
+# after, so a clone copies the tree as it is.
+struct FakeTrees
+    present: bool
+    trees: Vec<FakeTree>
+    made: i64
+    cloned: i64
+
+fn fake(present: bool) -> FakeTrees
+    FakeTrees { present: present, trees: vec_new<FakeTree>(), made: 0, cloned: 0 }
+
+impl FakeTrees
+    fn find(self: @FakeTrees, path: StrView) -> Result<i64, Errno>
+        for i in 0..self.trees.len()
+            if self.trees[i].path.as_view().eq(path)
+                return Ok(i)
+        Err(Errno.Inval)
+
+    fn plant(self: @&FakeTrees, path: StrView, origin: StrView)
+        self.trees.push(FakeTree {
+            path: string_from(path), origin: string_from(origin), sealed: false,
+        })
+
+fn copy_all(src: StrView, dest: StrView) -> Result<(), Errno>
+    mkdir_all(dest)?
+    let names: Vec<String> = list_dir(src)?
+    for i in 0..names.len()
+        let from: String = path_join(src, names[i].as_view())
+        let to: String = path_join(dest, names[i].as_view())
+        let mode: i32 = lstat(from.as_view())?.type_mode()
+        if mode_is_link(mode)
+            symlink(read_link(from.as_view())?.as_view(), to.as_view())?
+        else if mode_is_dir(mode)
+            copy_all(from.as_view(), to.as_view())?
+        else
+            write_file(to.as_view(), read_file(from.as_view())?.as_view())?
+    Ok(())
+
+impl TreeOps for FakeTrees
+    fn make(self: @&FakeTrees, path: StrView) -> Result<(), Errno>
+        if not self.present
+            return Err(Errno.NoDev)
+        self.made += 1
+        self.plant(path, "")
+        Ok(())
+
+    fn seal(self: @&FakeTrees, path: StrView) -> Result<(), Errno>
+        let i: i64 = self.find(path)?
+        self.trees[i].sealed = true
+        Ok(())
+
+    fn clone_to(self: @&FakeTrees, origin: StrView, path: StrView) -> Result<(), Errno>
+        let i: i64 = self.find(origin)?
+        if not self.trees[i].sealed
+            return Err(Errno.NoEnt)
+        self.cloned += 1
+        copy_all(origin, path)?
+        self.plant(path, origin)
+        Ok(())
+
+    fn remove(self: @&FakeTrees, path: StrView) -> Result<(), Errno>
+        let at: i64 = self.find(path)?
+        for i in 0..self.trees.len()
+            if self.trees[i].origin.as_view().eq(path)
+                return Err(Errno.Busy)
+        self.trees.remove(at)
+        remove_dir_all(path)?
+        mkdir_all(path)
+
+[[test_helper]]
+fn ok<T>(r: Result<T, LayersError>) -> T
+    match r
+        Ok(v) => v
+        Err(e) =>
+            let why: String = e.describe()
+            eprint("{why.as_view()}\n")
+            assert false, "the layers are as they should be"
+            unreachable("the assert failed")
+
+[[test_helper]]
+fn put_blob(root: StrView, bytes: [u8]) -> String
+    let digest: String = digest_of(bytes)
+    var body: Vec<u8> = vec_new<u8>()
+    body.push_span(bytes)
+    assert store_blob(root, digest.as_view(), @body).is_ok(), "the blob is stored"
+    digest
+
+# One layer of a test image: its blob's digest and its tar's.
+struct Packed
+    blob: String
+    diff: String
+
+[[test_helper]]
+fn packed(root: StrView, tar: @TarBuilder) -> Packed
+    let diff: String = digest_of(tar.view())
+    match gzip_encode(tar.view(), Level.Default)
+        Ok(gz) => Packed { blob: put_blob(root, span_from_vec<u8>(@gz)), diff: diff }
+        Err(_) =>
+            assert false, "the layer packs"
+            unreachable("the assert failed")
+
+# The image `name` of `layers`, tagged in the store at `root`.
+[[test_helper]]
+fn image(root: StrView, name: StrView, layers: [@Packed]) -> StoredImage
+    var diffs: String = string_new()
+    var blobs: String = string_new()
+    for i in 0..layers.len
+        let comma: StrView = if i > 0 then "," else ""
+        format_into(@&diffs, "{comma}\"{layers[i].diff.as_view()}\"")
+        format_into(@&blobs, "{comma}{{\"digest\":\"{layers[i].blob.as_view()}\"}}")
+    var config: String = string_new()
+    format_into(@&config, "{{\"rootfs\":{{\"diff_ids\":[{diffs.as_view()}]}}}}")
+    let config_digest: String = put_blob(root, span_from_strview(config.as_view()))
+    var manifest: String = string_new()
+    format_into(@&manifest, "{{\"schemaVersion\":2,\"config\":{{\"digest\":\"")
+    format_into(@&manifest, "{config_digest.as_view()}\"}},\"layers\":[{blobs.as_view()}]}}")
+    let digest: String = put_blob(root, span_from_strview(manifest.as_view()))
+    assert record_tag(root, name, "1", digest.as_view()).is_ok(), "the tag is recorded"
+    match stored_image(root, digest.as_view())
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the image is stored"
+            unreachable("the assert failed")
+
+fn base_files() -> TarBuilder
+    var a = TarBuilder.new()
+    a.add("bin/busybox", '0', "", "BUSYBOX")
+    a.add("bin/sh", '2', "/bin/busybox", "")
+    a.add("etc/os-release", '0', "", "base\n")
+    a.end()
+    a
+
+fn top_files(text: StrView) -> TarBuilder
+    var a = TarBuilder.new()
+    a.add("srv/app", '0', "", text)
+    a.add("etc/.wh.os-release", '0', "", "")
+    a.end()
+    a
+
+[[test_helper]]
+fn store_at(name: StrView) -> String
+    let root: String = sandbox_path("lx_layers", name)
+    let _ = remove_dir_all(root.as_view())
+    assert prepare_store(root.as_view()).is_ok(), "the store is made"
+    root
+
+# An empty directory for a container's rootfs.
+[[test_helper]]
+fn empty_rootfs(root: StrView, name: StrView) -> String
+    let dir: String = path_join(root, name)
+    assert mkdir_all(dir.as_view()).is_ok(), "the rootfs is made"
+    dir
+
+[[test_helper]]
+fn reads(dir: StrView, path: StrView, want: StrView)
+    match read_file(path_join(dir, path).as_view())
+        Ok(text) => assert text.as_view().eq(want), "the file's text"
+        Err(_) => assert false, "the file reads"
+
+[[test_helper]]
+fn link_is(dir: StrView, path: StrView, want: StrView)
+    match read_link(path_join(dir, path).as_view())
+        Ok(text) => assert text.as_view().eq(want), "the link's target"
+        Err(_) => assert false, "the link reads"
+
+[[test_helper]]
+fn layer_count(root: StrView) -> i64
+    match list_dir(path_join(root, "layers").as_view())
+        Ok(names) => names.len()
+        Err(_) => 0
+
+[[test_helper]]
+fn gone(root: String)
+    assert remove_dir_all(root.as_view()).is_ok(), "the store is removed"
+
+[[test]]
+fn test_images_that_share_a_base_share_its_layer() -> i32
+    let store: String = store_at("share")
+    let root: StrView = store.as_view()
+    var trees: FakeTrees = fake(true)
+    let base_tar: TarBuilder = base_files()
+    let base: Packed = packed(root, @base_tar)
+    let top_tar: TarBuilder = top_files("app\n")
+    let top: Packed = packed(root, @top_tar)
+    let one: [1]@Packed = [@base]
+    let two: [2]@Packed = [@base, @top]
+    let plain: StoredImage = image(root, "plain", @one)
+    let app: StoredImage = image(root, "app", @two)
+    let c1: String = empty_rootfs(root, "c1")
+    let c2: String = empty_rootfs(root, "c2")
+    ok<()>(fill_rootfs(@&trees, root, @plain, c1.as_view()))
+    assert trees.made == 1 and trees.cloned == 1, "the base, and the container's clone"
+    ok<()>(fill_rootfs(@&trees, root, @app, c2.as_view()))
+    assert trees.made == 1, "the base is not unpacked again"
+    assert trees.cloned == 3, "the top over the base, and the container's"
+    assert layer_count(root) == 2, "one directory for each layer"
+    reads(c1.as_view(), "etc/os-release", "base\n")
+    reads(c2.as_view(), "srv/app", "app\n")
+    assert not path_exists(path_join(c2.as_view(), "etc/os-release").as_view()), "whited out"
+    let c3: String = empty_rootfs(root, "c3")
+    ok<()>(fill_rootfs(@&trees, root, @app, c3.as_view()))
+    assert trees.cloned == 4 and layer_count(root) == 2, "a second run only clones"
+    gone(store)
+    0
+
+[[test]]
+fn test_a_containers_links_lead_into_its_own_rootfs() -> i32
+    let store: String = store_at("links")
+    let root: StrView = store.as_view()
+    var trees: FakeTrees = fake(true)
+    let base_tar: TarBuilder = base_files()
+    let base: Packed = packed(root, @base_tar)
+    let top_tar: TarBuilder = top_files("app\n")
+    let top: Packed = packed(root, @top_tar)
+    let two: [2]@Packed = [@base, @top]
+    let app: StoredImage = image(root, "app", @two)
+    for name in ["c1", "c2"]
+        let c: String = empty_rootfs(root, name)
+        ok<()>(fill_rootfs(@&trees, root, @app, c.as_view()))
+        link_is(c.as_view(), "bin/sh", path_join(c.as_view(), "bin/busybox").as_view())
+    gone(store)
+    0
+
+# A layer that puts a relative link where a lower one had a directory would
+# lead place_links out of the rootfs, to a link of the same name there.
+[[test]]
+fn test_no_link_outside_the_rootfs_is_touched() -> i32
+    let store: String = store_at("outside")
+    let root: StrView = store.as_view()
+    let outside: String = empty_rootfs(root, "outside")
+    let theirs: String = path_join(outside.as_view(), "f")
+    assert symlink("/etc/theirs", theirs.as_view()).is_ok(), "someone's own link"
+    var low = TarBuilder.new()
+    low.add("d/f", '2', "/bin/x", "")
+    low.end()
+    var high = TarBuilder.new()
+    high.add("d", '2', "../outside", "")
+    high.end()
+    let base: Packed = packed(root, @low)
+    let top: Packed = packed(root, @high)
+    let two: [2]@Packed = [@base, @top]
+    let app: StoredImage = image(root, "app", @two)
+    # Without trees first: that leaves no layer the next finds
+    for present in [false, true]
+        var trees: FakeTrees = fake(present)
+        let c: String = empty_rootfs(root, if present then "c1" else "c2")
+        ok<()>(fill_rootfs(@&trees, root, @app, c.as_view()))
+        link_is(outside.as_view(), "f", "/etc/theirs")
+    gone(store)
+    0
+
+[[test]]
+fn test_a_layer_that_is_not_what_its_image_names_is_refused_and_not_kept() -> i32
+    let store: String = store_at("forged")
+    let root: StrView = store.as_view()
+    var trees: FakeTrees = fake(true)
+    let base_tar: TarBuilder = base_files()
+    let base: Packed = packed(root, @base_tar)
+    let evil_tar: TarBuilder = top_files("evil\n")
+    let evil: Packed = packed(root, @evil_tar)
+    let forged = Packed { blob: evil.blob.clone(), diff: base.diff.clone() }
+    let one: [1]@Packed = [@forged]
+    let bad: StoredImage = image(root, "bad", @one)
+    let c1: String = empty_rootfs(root, "c1")
+    match fill_rootfs(@&trees, root, @bad, c1.as_view())
+        Ok(_) => assert false, "the layer is refused"
+        Err(e) =>
+            match e
+                WrongContent(layer) => assert layer.as_view().eq(evil.blob.as_view()), "named"
+                Image | Unpack | Io => assert false, "for what it holds"
+    assert layer_count(root) == 0, "nothing under the true layer's name"
+    let honest: [1]@Packed = [@base]
+    let good: StoredImage = image(root, "good", @honest)
+    ok<()>(fill_rootfs(@&trees, root, @good, c1.as_view()))
+    reads(c1.as_view(), "etc/os-release", "base\n")
+    gone(store)
+    0
+
+[[test]]
+fn test_without_a_pool_the_layers_are_unpacked_into_the_rootfs() -> i32
+    let store: String = store_at("flat")
+    let root: StrView = store.as_view()
+    var trees: FakeTrees = fake(false)
+    let base_tar: TarBuilder = base_files()
+    let base: Packed = packed(root, @base_tar)
+    let top_tar: TarBuilder = top_files("app\n")
+    let top: Packed = packed(root, @top_tar)
+    let two: [2]@Packed = [@base, @top]
+    let app: StoredImage = image(root, "app", @two)
+    let c: String = empty_rootfs(root, "c")
+    ok<()>(fill_rootfs(@&trees, root, @app, c.as_view()))
+    assert layer_count(root) == 0, "no layer is kept"
+    reads(c.as_view(), "srv/app", "app\n")
+    link_is(c.as_view(), "bin/sh", path_join(c.as_view(), "bin/busybox").as_view())
+    assert not path_exists(path_join(c.as_view(), "etc/os-release").as_view()), "whited out"
+    gone(store)
+    0
+
+[[test_helper]]
+fn untagged(root: StrView, name: StrView)
+    match remove_tag(root, name, "1")
+        Ok(had) => assert had, "the tag was there"
+        Err(_) => assert false, "the tag is removed"
+
+[[test]]
+fn test_a_layer_goes_with_the_last_tag_and_container_that_need_it() -> i32
+    let store: String = store_at("collect")
+    let root: StrView = store.as_view()
+    var trees: FakeTrees = fake(true)
+    let base_tar: TarBuilder = base_files()
+    let base: Packed = packed(root, @base_tar)
+    let top_tar: TarBuilder = top_files("app\n")
+    let top: Packed = packed(root, @top_tar)
+    let one: [1]@Packed = [@base]
+    let two: [2]@Packed = [@base, @top]
+    let plain: StoredImage = image(root, "plain", @one)
+    let app: StoredImage = image(root, "app", @two)
+    let c: String = empty_rootfs(root, "c")
+    ok<()>(fill_rootfs(@&trees, root, @app, c.as_view()))
+    assert ok<i64>(collect_layers(@&trees, root, Collect.All)) == 0, "both are tagged"
+    untagged(root, "app")
+    assert ok<i64>(collect_layers(@&trees, root, Collect.All)) == 0, "the container needs the top"
+    let c2: String = empty_rootfs(root, "c2")
+    ok<()>(fill_rootfs(@&trees, root, @app, c2.as_view()))
+    assert layer_count(root) == 2, "a layer that stayed still serves"
+    assert trees.remove(c.as_view()).is_ok() and trees.remove(c2.as_view()).is_ok(), "both go"
+    assert ok<i64>(collect_layers(@&trees, root, Collect.Finished)) == 1, "the top; plain has the base"
+    untagged(root, "plain")
+    assert ok<i64>(collect_layers(@&trees, root, Collect.Finished)) == 1, "the base"
+    assert layer_count(root) == 0 and trees.trees.is_empty(), "nothing is left"
+    let _ = plain
+    gone(store)
+    0
+
+# With no tag left, a chain of layers goes in one collection whatever order
+# the store lists them in: enough of them that no order is right by chance.
+[[test]]
+fn test_a_whole_image_goes_at_once() -> i32
+    let store: String = store_at("whole")
+    let root: StrView = store.as_view()
+    var trees: FakeTrees = fake(true)
+    let base_tar: TarBuilder = base_files()
+    let base: Packed = packed(root, @base_tar)
+    let next_tar: TarBuilder = top_files("next\n")
+    let next: Packed = packed(root, @next_tar)
+    let seven: [7]@Packed = [@base, @next, @next, @next, @next, @next, @next]
+    let app: StoredImage = image(root, "app", @seven)
+    let c: String = empty_rootfs(root, "c")
+    ok<()>(fill_rootfs(@&trees, root, @app, c.as_view()))
+    assert layer_count(root) == 7, "one layer on itself is another layer"
+    assert trees.remove(c.as_view()).is_ok(), "the container goes"
+    untagged(root, "app")
+    assert ok<i64>(collect_layers(@&trees, root, Collect.Finished)) == 7, "all of them"
+    gone(store)
+    0
+
+[[test]]
+fn test_an_unfinished_layer_is_never_used_and_only_rmi_removes_it() -> i32
+    let store: String = store_at("unfinished")
+    let root: StrView = store.as_view()
+    var trees: FakeTrees = fake(true)
+    let base_tar: TarBuilder = base_files()
+    let base: Packed = packed(root, @base_tar)
+    let one: [1]@Packed = [@base]
+    let plain: StoredImage = image(root, "plain", @one)
+    let c: String = empty_rootfs(root, "c")
+    ok<()>(fill_rootfs(@&trees, root, @plain, c.as_view()))
+    let layers: String = path_join(root, "layers")
+    match list_dir(layers.as_view())
+        Ok(names) =>
+            let dir: String = path_join(layers.as_view(), names[0].as_view())
+            let links: String = path_join(dir.as_view(), "links")
+            let aside: String = path_join(dir.as_view(), "links.new")
+            assert rename(links.as_view(), aside.as_view()).is_ok(), "as if lx stopped"
+        Err(_) => assert false, "the layer is there"
+    let c2: String = empty_rootfs(root, "c2")
+    ok<()>(fill_rootfs(@&trees, root, @plain, c2.as_view()))
+    assert trees.made == 2 and layer_count(root) == 2, "made again beside it"
+    assert trees.remove(c.as_view()).is_ok(), "its container goes"
+    assert ok<i64>(collect_layers(@&trees, root, Collect.Finished)) == 0, "it may be being made"
+    assert ok<i64>(collect_layers(@&trees, root, Collect.All)) == 1, "rmi removes it"
+    assert layer_count(root) == 1 and is_dir(c2.as_view()), "the finished one stays"
+    gone(store)
+    0

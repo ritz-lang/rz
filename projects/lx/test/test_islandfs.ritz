@@ -1,50 +1,65 @@
-# An image's symlinks as a container's rootfs stores them.
-import ritzlib.errno { Errno }
+# An image's symlinks as a layer stores them, and as a container's rootfs
+# does once place_links has been over it.
 import ritzlib.fs { mkdir_all, path_join, read_link, remove_dir_all }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.result { Result }
-import ritzlib.string { String }
+import ritzlib.string { String, string_from }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 
-import oci.unpack { LayerFs, WriteError }
+import oci.unpack { LayerFs }
 
-import lib.islandfs { IslandFs }
+import lib.islandfs { IslandFs, place_links }
 
-# The target stored for an image link at `path` to `target`.
-fn stored(root: StrView, path: StrView, target: StrView) -> Result<String, Errno>
-    var fs: IslandFs = IslandFs.new(root)
-    match fs.put_symlink(path, 0, 0, 511, target)
-        Ok(_) => pass
-        Err(_) => return Err(Errno.Io)
-    let link: String = path_join(root, path)
-    read_link(link.as_view())
+# An image link at `path` to `target` in the rootfs `root`: the links noted.
+[[test_helper]]
+fn noted_link(root: StrView, path: StrView, target: StrView) -> Vec<String>
+    var fs: IslandFs = IslandFs.new(root, vec_new<String>())
+    assert fs.put_symlink(path, 0, 0, 511, target).is_ok(), "the link is stored"
+    fs.into_links()
+
+[[test_helper]]
+fn link_is(root: StrView, path: StrView, want: StrView)
+    match read_link(path_join(root, path).as_view())
+        Ok(target) => assert target.as_view().eq(want), "the target"
+        Err(_) => assert false, "the link reads"
+
+[[test_helper]]
+fn rootfs(name: StrView) -> String
+    let root: String = sandbox_path("lx_islandfs", name)
+    assert mkdir_all(root.as_view()).is_ok(), "the rootfs is made"
+    root
 
 [[test]]
-fn test_an_absolute_link_is_stored_under_the_rootfs() -> i32
-    let root: String = sandbox_path("lx", "islandfs")
-    let made: Result<(), Errno> = mkdir_all(path_join(root.as_view(), "bin").as_view())
-    let got: Result<String, Errno> = stored(root.as_view(), "bin/sh", "/bin/busybox")
-    let want: String = path_join(root.as_view(), "bin/busybox")
-    let _gone: Result<(), Errno> = remove_dir_all(root.as_view())
-    assert made.is_ok(), "the rootfs is made"
-    match got
-        Ok(target) =>
-            assert target.as_view().eq(want.as_view()), "the host path of /bin/busybox"
-        Err(_) =>
-            assert false, "the link is stored"
+fn test_an_absolute_link_is_the_images_until_it_is_placed_once() -> i32
+    let root: String = rootfs("absolute")
+    var links: Vec<String> = noted_link(root.as_view(), "bin/sh", "/bin/busybox")
+    link_is(root.as_view(), "bin/sh", "/bin/busybox")
+    # Two layers may each bring the link
+    links.push(string_from("bin/sh"))
+    assert place_links(root.as_view(), @links).is_ok(), "the links are placed"
+    link_is(root.as_view(), "bin/sh", path_join(root.as_view(), "bin/busybox").as_view())
+    assert remove_dir_all(root.as_view()).is_ok(), "removed"
     0
 
 [[test]]
 fn test_a_relative_link_is_stored_as_the_image_gave_it() -> i32
-    let root: String = sandbox_path("lx", "islandfs")
-    let made: Result<(), Errno> = mkdir_all(path_join(root.as_view(), "etc").as_view())
-    let relative: StrView = "../usr/lib/os-release"
-    let got: Result<String, Errno> = stored(root.as_view(), "etc/os-release", relative)
-    let _gone: Result<(), Errno> = remove_dir_all(root.as_view())
-    assert made.is_ok(), "the rootfs is made"
-    match got
-        Ok(target) =>
-            assert target.as_view().eq("../usr/lib/os-release"), "kept as given"
-        Err(_) =>
-            assert false, "the link is stored"
+    let root: String = rootfs("relative")
+    let links: Vec<String> = noted_link(root.as_view(), "etc/os-release", "../usr/lib/os-release")
+    assert links.is_empty(), "there is nothing to place"
+    link_is(root.as_view(), "etc/os-release", "../usr/lib/os-release")
+    assert remove_dir_all(root.as_view()).is_ok(), "removed"
+    0
+
+[[test]]
+fn test_a_noted_path_that_is_no_absolute_link_any_more_is_left_alone() -> i32
+    let root: String = rootfs("stale")
+    let links: Vec<String> = noted_link(root.as_view(), "a", "/bin/busybox")
+    let _ = noted_link(root.as_view(), "a", "b")
+    assert place_links(root.as_view(), @links).is_ok(), "nothing to do"
+    link_is(root.as_view(), "a", "b")
+    var missing: Vec<String> = vec_new<String>()
+    missing.push(string_from("gone/away"))
+    assert place_links(root.as_view(), @missing).is_ok(), "a path that is gone"
+    assert remove_dir_all(root.as_view()).is_ok(), "removed"
     0

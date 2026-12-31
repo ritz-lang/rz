@@ -1,6 +1,7 @@
 #!/bin/bash
-# lx run (docs/OCI.md, Done when 1 and 2): an image pulled from a registry,
-# unpacked and run as an lx island; images, ps, rm and rmi around it.
+# lx run (docs/OCI.md, Done when 1 and 2, and section 4): an image pulled
+# from a registry, unpacked and run as an lx island; images, ps, rm and rmi
+# around it; and the image store's layers, shared, cloned and freed.
 #
 # ociinit is init. The host runs tools/oci_registry_fixture.py, a local
 # registry serving the alpine:3.20 Docker Hub served when projects/oci
@@ -11,7 +12,12 @@
 # which pulls, unpacks and prints Alpine's release; `lx run --rm`, which
 # prints it again and removes its container as it exits; `lx run -it alpine:3.20
 # sh` on a terminal, which says hi and exits 3; and `lx images`, `lx ps
-# -a`, `lx rm` and `lx rmi`. The registry's log must show the pull: the
+# -a`, `lx rm` and `lx rmi`. A blank second disk is the storage pool the image
+# store is in: `lx run layered:1`, alpine with one small layer more, must
+# grow it by the top layer only, a container's writes and chowns must not
+# reach the next one, and rmi must give the space back; goliath2 then checks
+# the pool. test_lx_docker_boot.sh has no pool, and runs without one's
+# layers. The registry's log must show the pull: the
 # tag, the amd64 manifest, the config and the layer, each once.
 #
 # The guest runs on harland's SVM backend under TCG, or on the host's own SVM
@@ -43,6 +49,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 command -v qemu-system-x86_64 >/dev/null || setup_error "qemu-system-x86_64 not found"
 command -v python3 >/dev/null || setup_error "python3 not found"
 command -v timeout >/dev/null || setup_error "timeout not found"
+command -v truncate >/dev/null || setup_error "truncate not found"
 if [ -n "${OVMF_CODE:-}" ]; then
     [ -f "$OVMF_CODE" ] || setup_error "OVMF firmware not found: $OVMF_CODE"
 else
@@ -70,12 +77,15 @@ TIMEOUT=$(accel_timeout "${BOOT_TIMEOUT:-900}")
 os_out_build
 
 ( cd "$ROOT_DIR" && ./rz build lx --compiler "$OS_COMPILER" ) || { echo "FAIL: lx did not build"; exit 1; }
+( cd "$ROOT_DIR" && ./rz build goliath >/dev/null ) || { echo "FAIL: goliath did not build"; exit 1; }
 
 LX_ELF="$ROOT_DIR/projects/lx/build/debug/lx.elf"
 LXK_ELF="$ROOT_DIR/projects/lx/build/debug/lxk.elf"
 INIT_ELF="$ROOT_DIR/projects/lx/build/debug/ociinit.elf"
 NETD_ELF="$INITRAMFS_BIN/netd.elf"
-for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$INIT_ELF" "$NETD_ELF"; do
+GOLIATH2="$PROJECTS_DIR/goliath/build/debug/goliath2"
+STORAGE_SIZE=1G
+for f in "$KERNEL_ELF" "$LOADER_EFI" "$LX_ELF" "$LXK_ELF" "$INIT_ELF" "$NETD_ELF" "$GOLIATH2"; do
     [ -f "$f" ] || { echo "FAIL: not built: $f"; exit 1; }
 done
 
@@ -97,6 +107,9 @@ cleanup() {
     rm -rf "$WORK"
 }
 trap cleanup EXIT
+
+STORAGE="$WORK/storage.img"
+truncate -s "$STORAGE_SIZE" "$STORAGE" || { echo "FAIL: no storage disk"; exit 1; }
 
 BINDIR="$WORK/bindir"
 mkdir -p "$BINDIR"
@@ -125,7 +138,7 @@ done
 
 REG_ERR="$WORK/registry.err"
 exec 4< <(exec python3 -I "$SCRIPT_DIR/oci_registry_fixture.py" serve --port "$REGISTRY_PORT" \
-    --log "$REG_LOG" --transcript "$TRANSCRIPT" --lifetime "$((TIMEOUT + 60))" 2>"$REG_ERR")
+    --log "$REG_LOG" --transcript "$TRANSCRIPT" --layered library/layered:1 --lifetime "$((TIMEOUT + 60))" 2>"$REG_ERR")
 REGISTRY_PID=$!
 await_ready "$REGISTRY_PID" 4 60
 rrc=$?
@@ -146,6 +159,8 @@ timeout "$TIMEOUT" qemu-system-x86_64 -audio none -machine q35,kernel-irqchip=sp
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "file=fat:rw:$ESP,format=raw,if=none,id=boot" \
     -device "virtio-blk-pci,drive=boot,bootindex=1" \
+    -drive "file=$STORAGE,format=raw,if=none,id=storage" \
+    -device "virtio-blk-pci,drive=storage" \
     -device "virtio-net-pci,netdev=net0,romfile=,disable-legacy=on,rx_queue_size=1024,iommu_platform=on" \
     -netdev user,id=net0
 rc=$?
@@ -180,6 +195,9 @@ marks = (
     b"hi",
     b"oci: interactive shell said hi and exited 3",
     b"oci: images and ps list them; rmi refuses an image in use",
+    b"the top layer",
+    b"oci: two images share alpine's layer",
+    b"oci: a container's writes and owners stay its own",
     b"Untagged: alpine:3.20",
     b"oci: rm and rmi left no container and no image",
     b"oci: all done",
@@ -210,7 +228,7 @@ if fail:
     print("----- registry -----")
     print("\n".join(requests))
     sys.exit(1)
-print("PASS: lx run pulled alpine:3.20, ran cat and an interactive sh (exit 3), and images/ps/rm/rmi kept the store")
+print("PASS: lx run pulled alpine:3.20, ran cat and an interactive sh (exit 3), images shared a layer, and images/ps/rm/rmi kept the store")
 PY
 status=$?
 if [ "$status" -ne 0 ]; then
@@ -218,4 +236,5 @@ if [ "$status" -ne 0 ]; then
     tail -n 200 "$LOG" || true
     exit 1
 fi
+"$GOLIATH2" check "$STORAGE" || { echo "FAIL: goliath2 check of the storage disk"; exit 1; }
 exit 0
