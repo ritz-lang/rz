@@ -1,0 +1,118 @@
+# svc_user_check: whether svcd starts a user service, and from what
+# (docs/SUPERVISOR.md 22.3, 22.5). It is asked at each start and at an
+# enable: the account may change a manifest at any time, and lose a grant.
+#
+# A service that starts at the first login is read from the home each time.
+# One that starts at boot is read from the copy an enable made
+# (src/svc_user_files.ritz), since the home is locked then.
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import lib.account { NameError }
+import lib.login_env { home_of }
+import lib.session_notice { SessionAccount }
+import svc_user_caps { CutFrom, SessionReach, TooWide, check_caps, program_mount }
+import svc_user_files { Kept, UserFileError, UserFiles, read_program }
+import svc_user_manifest { UserManifest, UserManifestError, UserStart, parse_user_manifest }
+
+# The devices this machine has, which every session is then given.
+pub struct Devices
+    gpu: bool
+    audio: bool
+
+# A user service svcd may start.
+pub struct Checked
+    text: String                # its manifest's
+    manifest: UserManifest
+    reach: SessionReach         # what it was held to
+    cuts: Vec<CutFrom>          # what each of its capabilities is cut from
+
+# Why svcd does not start a user service.
+pub enum CheckError
+    BadAccount(NameError)
+    ElsewhereHome(String)       # a home that is no part of a session's view
+    Unread(UserFileError)       # its manifest
+    Manifest(UserManifestError)
+    OtherName(String)           # the manifest is of this service
+    Wide(TooWide)
+    Program(String, UserFileError)
+
+impl CheckError
+    pub fn describe(self: @CheckError) -> String
+        var out: String = string_new()
+        match *self
+            BadAccount(e) => out.push_str(e.describe().as_view())
+            ElsewhereHome(home) =>
+                format_into(@&out, "the home {home.as_view()} is outside the session's view")
+            Unread(e) => format_into(@&out, "no manifest: {e.describe().as_view()}")
+            Manifest(e) => format_into(@&out, "its manifest is refused: {e.describe().as_view()}")
+            OtherName(name) => format_into(@&out, "its manifest names `{name.as_view()}`")
+            Wide(e) => format_into(@&out, "it asks for {e.describe().as_view()}")
+            Program(path, e) => format_into(@&out, "{path.as_view()}: {e.describe().as_view()}")
+        out
+
+# What svcd starts service `name` of `who` from, as the manifest in the home
+# says, whichever its `start` is.
+pub fn check_in_home(
+    who: @SessionAccount, files: @UserFiles, name: StrView, devices: Devices,
+) -> Result<Checked, CheckError>
+    if not who.home.as_view().eq(home_of(who.name.as_view()).as_view())
+        return Err(CheckError.ElsewhereHome(who.home.clone()))
+    match files.manifest(name)
+        Ok(text) => check_text(who, text, name, devices)
+        Err(e) => Err(CheckError.Unread(e))
+
+# `text`, the manifest of service `name` of `who`, checked.
+pub fn check_text(
+    who: @SessionAccount, text: String, name: StrView, devices: Devices,
+) -> Result<Checked, CheckError>
+    let manifest: UserManifest = match parse_user_manifest(text.as_view())
+        Ok(m) => m
+        Err(e) => return Err(CheckError.Manifest(e))
+    if not manifest.service.name.as_view().eq(name)
+        return Err(CheckError.OtherName(manifest.service.name.clone()))
+    let reach: SessionReach = reach_of(who, manifest.start, devices)?
+    let cuts: Vec<CutFrom> = match check_caps(@manifest.caps, @reach)
+        Ok(c) => c
+        Err(e) => return Err(CheckError.Wide(e))
+    Ok(Checked { text: text, manifest: manifest, reach: reach, cuts: cuts })
+
+fn reach_of(
+    who: @SessionAccount, start: UserStart, devices: Devices,
+) -> Result<SessionReach, CheckError>
+    match SessionReach.of(who.name.as_view(), who.bundle, start, devices.gpu, devices.audio)
+        Ok(reach) => Ok(reach)
+        Err(e) => Err(CheckError.BadAccount(e))
+
+# The program `checked` runs, read from where its account's session reaches
+# it: with the home open.
+pub fn program_of(
+    who: @SessionAccount, checked: @Checked, devices: Devices,
+) -> Result<Vec<u8>, CheckError>
+    let exec: StrView = checked.manifest.service.exec.as_view()
+    let session: SessionReach = reach_of(who, UserStart.Login, devices)?
+    let root: StrView = match program_mount(@session, exec)
+        Ok(mount) => mount
+        Err(e) => return Err(CheckError.Wide(e))
+    match read_program(root, exec)
+        Ok(bytes) => Ok(bytes)
+        Err(e) => Err(CheckError.Program(string_from(exec), e))
+
+# A service svcd keeps a copy of, checked, and its program.
+pub struct CheckedCopy
+    checked: Checked
+    binary: Vec<u8>
+
+# svcd's copy of service `name` of `who`.
+pub fn check_kept(
+    who: @SessionAccount, files: @UserFiles, name: StrView, devices: Devices,
+) -> Result<CheckedCopy, CheckError>
+    match files.read_kept(name)
+        Ok(kept) =>
+            let copy: Kept = kept
+            let checked: Checked = check_text(who, copy.manifest, name, devices)?
+            Ok(CheckedCopy { checked: checked, binary: copy.binary })
+        Err(e) => Err(CheckError.Unread(e))

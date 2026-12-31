@@ -19,6 +19,8 @@ import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import lib.account { NameError }
 import lib.grants { Bundle, Grant }
+import lib.login_env { SKEL_DIR }
+import lib.store { DEFAULTS_DIR }
 import lib.view { HOME_MOUNT, Mount, Scratch, session_mounts }
 import svc_manifest { NAMESPACE_RIGHTS }
 import svc_user_manifest { Subtree, UserCap, UserStart }
@@ -30,6 +32,7 @@ pub struct SessionReach
     bundle: Bundle
     gpu: bool                   # the machine has one, so every session is given it
     audio: bool
+    locked: Option<String>      # the home, for a service that starts with it locked
 
 impl SessionReach
     # What a service of account `name` that starts at `start` may ask for. One
@@ -38,13 +41,14 @@ impl SessionReach
     pub fn of(
         name: StrView, bundle: Bundle, start: UserStart, gpu: bool, audio: bool,
     ) -> Result<SessionReach, NameError>
-        let mounts: Vec<Mount> = match start
-            Login => session_mounts(name, Scratch.InHome)?
-            Boot =>
-                var shared: Vec<Mount> = session_mounts(name, Scratch.Shared)?
-                shared.remove(HOME_MOUNT)
-                shared
-        Ok(SessionReach { mounts: mounts, bundle: bundle, gpu: gpu, audio: audio })
+        var reach = SessionReach {
+            mounts: session_mounts(name, scratch_of(start))?, bundle: bundle, gpu: gpu,
+            audio: audio, locked: None,
+        }
+        match start
+            Login => pass
+            Boot => reach.locked = Some(reach.mounts.remove(HOME_MOUNT).root)
+        Ok(reach)
 
     # The index of the mount that has `path`, the deepest when they nest.
     fn mount_of(self: @SessionReach, path: StrView) -> Option<i64>
@@ -56,6 +60,16 @@ impl SessionReach
                 best = Some(i)
                 depth = root.len
         best
+
+    fn is_locked(self: @SessionReach, path: StrView) -> bool
+        match @self.locked
+            Some(home) => is_under(path, home.as_view())
+            None => false
+
+fn scratch_of(start: UserStart) -> Scratch
+    match start
+        Login => Scratch.InHome
+        Boot => Scratch.Shared
 
 # Whether `path` is `root` or below it, both plain paths.
 fn is_under(path: StrView, root: StrView) -> bool
@@ -70,6 +84,7 @@ pub enum CutFrom
 # account's session.
 pub enum TooWide
     OutsideView(String)         # a path no mount of the view has
+    LockedHome(String)          # a path in the home, for a service that starts at boot
     MoreRights(String, StrView) # the path, and the right the session lacks there
     ServesResolver              # being the machine's resolver
     NotInBundle(Grant)
@@ -82,6 +97,9 @@ impl TooWide
         match *self
             OutsideView(path) =>
                 format_into(@&out, "the namespace {path.as_view()} is not in the session's view")
+            LockedHome(path) =>
+                format_into(@&out, "the namespace {path.as_view()} in the home, ")
+                out.push_str("which is locked when a `start = \"boot\"` service runs")
             MoreRights(path, right) =>
                 format_into(@&out, "the namespace {path.as_view()} with `{right}`, ")
                 format_into(@&out, "which the session does not have there")
@@ -113,7 +131,9 @@ fn check_subtree(tree: @Subtree, reach: @SessionReach) -> Result<CutFrom, TooWid
     let path: StrView = tree.path.as_view()
     let at: i64 = match reach.mount_of(path)
         Some(i) => i
-        None => return Err(TooWide.OutsideView(string_from(path)))
+        None =>
+            let named: String = string_from(path)
+            return Err(if reach.is_locked(path) then TooWide.LockedHome(named) else TooWide.OutsideView(named))
     let held: u32 = reach.mounts[at].access.rights()
     for right in NAMESPACE_RIGHTS
         if (tree.rights & right.bit) != 0 and (held & right.bit) == 0
@@ -127,3 +147,11 @@ pub fn check_caps(caps: @Vec<UserCap>, reach: @SessionReach) -> Result<Vec<CutFr
     for i in 0..caps.len()
         cuts.push(check_cap(@caps[i], reach)?)
     Ok(cuts)
+
+# The mount of `reach` svcd reads the program at `path` below. The account
+# store and the starter files, which no session's view shows, hold none.
+pub fn program_mount(reach: @SessionReach, path: StrView) -> Result<StrView, TooWide>
+    let hidden: bool = is_under(path, DEFAULTS_DIR) or is_under(path, SKEL_DIR)
+    match reach.mount_of(path)
+        Some(at) => if hidden then Err(TooWide.OutsideView(string_from(path))) else Ok(reach.mounts[at].root.as_view())
+        None => Err(TooWide.OutsideView(string_from(path)))

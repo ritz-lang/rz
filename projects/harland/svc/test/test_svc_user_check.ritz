@@ -1,0 +1,108 @@
+# Whether a user service may start (src/svc_user_check.ritz), its files in a
+# sandbox.
+
+import ritzlib.fs { discard_tree, mkdir_all, path_join, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.testlib { sandbox_path }
+import lib.account { AccountId }
+import lib.grants { Bundle, Grant }
+import lib.session_notice { SessionAccount }
+import svc_user_check { Checked, Devices, check_in_home, check_kept, check_text, program_of }
+import svc_user_files { Kept, UserFiles }
+
+const AARON: u32 = 1000
+const HOME: StrView = "/home/aaron"
+const WEB: StrView = "name = \"web\"\nexec = \"/home/aaron/web\"\n"
+const HYPERVISOR: StrView = "[[cap]]\nkind = \"hypervisor\"\nrights = [\"use\"]\n"
+const NO_DEVICES: Devices = Devices { gpu: false, audio: false }
+
+fn aaron(bundle: Bundle) -> SessionAccount
+    SessionAccount {
+        id: AccountId { value: AARON }, name: string_from("aaron"), home: string_from(HOME),
+        bundle: bundle,
+    }
+
+fn with(more: StrView) -> String
+    var text: String = string_from(WEB)
+    text.push_str(more)
+    text
+
+# Why `text` is no manifest svcd starts aaron's `web` by; empty when it is.
+fn refused(text: String, bundle: Bundle) -> String
+    let who: SessionAccount = aaron(bundle)
+    match check_text(@who, text, "web", NO_DEVICES)
+        Ok(_) => string_new()
+        Err(e) => e.describe()
+
+[[test]]
+fn test_a_manifest_must_be_of_the_service_its_file_names() -> i32
+    let text: String = string_from("name = \"db\"\nexec = \"/bin/db\"\n")
+    assert refused(text, Bundle.none()).as_view().eq("its manifest names `db`")
+    0
+
+[[test]]
+fn test_a_capability_the_session_lacks_is_refused_by_name() -> i32
+    let why: String = refused(with(HYPERVISOR), Bundle.none())
+    assert why.as_view().eq("it asks for the hypervisor capability, which the account is not granted")
+    assert refused(with(HYPERVISOR), Bundle.none().with(Grant.Hypervisor)).is_empty(), "granted"
+    0
+
+[[test]]
+fn test_a_boot_service_may_not_hold_the_home() -> i32
+    let home: StrView = "[[cap]]\nkind = \"namespace\"\npath = \"/home/aaron/www\"\nrights = [\"read\"]\n"
+    assert refused(with(home), Bundle.none()).is_empty(), "at a login it may"
+    var text: String = with("start = \"boot\"\n")
+    text.push_str(home)
+    let why: String = refused(text, Bundle.none())
+    assert why.as_view().contains("/home/aaron/www in the home, which is locked"), "the path, and why"
+    0
+
+[[test]]
+fn test_a_home_outside_the_view_has_no_services() -> i32
+    let root: String = sandbox_path("svc_user_check", "")
+    defer discard_tree(root.as_view())
+    var who: SessionAccount = aaron(Bundle.none())
+    who.home = string_from("/srv/aaron")
+    let files = UserFiles.under(root.as_view(), AARON, "/srv/aaron")
+    match check_in_home(@who, @files, "web", NO_DEVICES)
+        Ok(_) =>
+            assert false, "refused"
+        Err(e) =>
+            assert e.describe().as_view().starts_with("the home /srv/aaron")
+    0
+
+[[test]]
+fn test_a_program_no_session_reaches_is_refused() -> i32
+    let who: SessionAccount = aaron(Bundle.none())
+    for exec in ["/home/jimmy/web", "/etc/authd/web", "/etc/skel/jimmy/web", "/run/svcd/web"]
+        var text: String = string_from("name = \"web\"\n")
+        format_into(@&text, "exec = \"{exec}\"\n")
+        match check_text(@who, text, "web", NO_DEVICES)
+            Ok(checked) =>
+                match program_of(@who, @checked, NO_DEVICES)
+                    Ok(_) =>
+                        assert false, "not read"
+                    Err(e) =>
+                        assert e.describe().as_view().contains("not in the session's view")
+            Err(_) =>
+                assert false, "the manifest itself is well formed"
+    0
+
+# An account that lost a grant can't keep it through svcd's copy.
+[[test]]
+fn test_a_kept_service_is_checked_again() -> i32
+    let root: String = sandbox_path("svc_user_check", "")
+    defer discard_tree(root.as_view())
+    let files = UserFiles.under(root.as_view(), AARON, HOME)
+    var text: String = with("start = \"boot\"\n")
+    text.push_str(HYPERVISOR)
+    let copy = Kept { manifest: text, binary: vec_new<u8>() }
+    assert files.keep("web", @copy).is_ok()
+    let granted: SessionAccount = aaron(Bundle.none().with(Grant.Hypervisor))
+    assert check_kept(@granted, @files, "web", NO_DEVICES).is_ok()
+    let plain: SessionAccount = aaron(Bundle.none())
+    assert check_kept(@plain, @files, "web", NO_DEVICES).is_err(), "the grant is gone"
+    0
