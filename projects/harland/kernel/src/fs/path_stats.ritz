@@ -4,9 +4,9 @@
 # Every path here had no symbolic link before its last name when it was
 # kept. An absent path is kept too: most of a build's probes are misses.
 #
-# The BSP alone changes the table, inside the publication gate
-# (fs/publish.ritz LiveGate); an AP looks in it as a reader of that gate, so
-# neither side sees a half-written entry. The BSP forgets a path before the
+# The BSP alone changes the table, and an AP looks in it without a lock: the
+# table's Version (goliath.version) tells the AP when an entry it read was
+# being changed. The BSP forgets a path before the
 # pool gives it another meaning. A file's own change (its size, mode or
 # time) forgets nothing: the entry's stamp goes stale (fs/file_gens.ritz).
 
@@ -16,6 +16,7 @@ import ritzlib.span { Span, span_from_ptr, span_from_strview }
 import ritzlib.strview { StrView }
 import goliath.namespace { NsStat }
 import goliath.path { path_parent }
+import goliath.version { Version }
 import fs.file_gens { FileGens, FileStamp }
 
 # The longest path kept. A longer one is answered by the pool.
@@ -25,6 +26,7 @@ const WAYS: i64 = 4             # places a path may be kept in
 const SETS: i64 = 1024
 const ENTRIES: i64 = SETS * WAYS
 const BENEATH: i64 = 4096       # counters of kept paths below a directory
+const FIND_TRIES: i32 = 8       # lookups that lose to a change before the pool is asked
 
 # What a path names.
 pub enum PathAnswer
@@ -40,6 +42,7 @@ struct PathEntry
 
 # Zeroed is an empty table.
 pub struct PathStats
+    version: Version            # guards entries
     entries: [ENTRIES]PathEntry
     beneath: [BENEATH]u32       # kept paths below a directory, by its path's hash
     turn: i64                   # which place of a full set goes next
@@ -69,9 +72,19 @@ impl PathStats
                 return Some(at)
         None
 
-    # What `path` names, when that is kept and current by `gens`. An AP
-    # calls it inside the publication gate.
+    # What `path` names, when that is kept and current by `gens`. Any CPU:
+    # None too when the BSP keeps changing the table meanwhile.
     pub fn find(self: @PathStats, path: StrView, gens: @FileGens) -> Option<PathAnswer>
+        for _ in 0..FIND_TRIES
+            match self.version.read()
+                Some(seen) =>
+                    let found: Option<PathAnswer> = self.kept(path, gens)
+                    if self.version.holds(seen)
+                        return found
+                None => pass
+        None
+
+    fn kept(self: @PathStats, path: StrView, gens: @FileGens) -> Option<PathAnswer>
         let at: i64 = self.place_of(path)?
         let e: @PathEntry = @self.entries[at]
         match e.answer
@@ -87,6 +100,8 @@ impl PathStats
         let at: i64 = match self.place_of(path)
             Some(kept) => kept
             None => self.free_place(first_way(path))
+        self.version.begin()
+        defer self.version.end()
         self.empty(at)
         let e: @&PathEntry = @&self.entries[at]
         let room: Span<u8> = span_from_ptr<u8>(@&e.path[0], KEPT_PATH_MAX)
@@ -126,8 +141,7 @@ impl PathStats
     fn may_hold_below(self: @PathStats, dir: StrView) -> bool
         self.beneath[beneath_at(fnv1a_str(span_from_strview(dir)))] != 0
 
-    # Whether forget(path) may have anything to do, so that the BSP closes
-    # the gate only then.
+    # Whether forget(path) may have anything to do.
     pub fn touches(self: @PathStats, path: StrView) -> bool
         self.place_of(path).is_some() or self.place_of(path_parent(path)).is_some() or
             self.may_hold_below(path)
@@ -135,6 +149,10 @@ impl PathStats
     # What `path` names is about to change: forget it, all below it, and
     # its directory, whose own stat changes with its entries.
     pub fn forget(self: @&PathStats, path: StrView)
+        if not self.touches(path)
+            return
+        self.version.begin()
+        defer self.version.end()
         self.forget_one(path)
         self.forget_one(path_parent(path))
         if not self.may_hold_below(path)
@@ -148,6 +166,11 @@ impl PathStats
             Some(at) => self.empty(at)
             None => pass
 
-    # Zero the table, so that no name of a locked home stays in it.
+    # Zero the table, so that no name of a locked home stays in it. Its version
+    # goes on: a reader must not take the empty table for the one it began in.
     pub fn forget_every(self: @&PathStats)
-        span_from_ptr<u8>(self as *u8, sizeof(PathStats) as i64).secure_zero()
+        self.version.begin()
+        defer self.version.end()
+        span_from_ptr<u8>(@self.entries as *u8, sizeof(PathEntry) * ENTRIES).secure_zero()
+        span_from_ptr<u8>(@self.beneath as *u8, sizeof(u32) * BENEATH).secure_zero()
+        self.turn = 0

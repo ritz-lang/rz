@@ -1,0 +1,292 @@
+# Lookups beside the CPU that changes the tree (goliath.namespace, "Lookups
+# on other CPUs"). The tests stand in for the second CPU by running a lookup
+# at a moment the writer is part way through: inside an edit, or each time
+# the store takes or frees a block. harland's test_fs_epoch.ritz runs the
+# two on real threads.
+
+import ritzlib.memory { Allocator }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_strview }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.sys { sys_mmap_anon, sys_munmap }
+import goliath.blob_id { BlobId }
+import goliath.blob_store {
+    BlobPeek, MemoryBlobStore, PeekError, memory_store_free, memory_store_new_in
+}
+import goliath.error { ErrorCode }
+import goliath.hosted { memory_store_new }
+import goliath.namespace {
+    Namespace, namespace_new, namespace_mkdir, namespace_delete, namespace_link,
+    namespace_resolve, namespace_stat, namespace_symlink, namespace_readlink,
+    namespace_first_link, namespace_set_may_change, NsStat
+}
+import goliath.ns_text { put_text }
+
+# /quiet/file beside /busy, which holds eleven files: wide enough to index.
+[[test_helper]]
+fn sample(ns: *Namespace)
+    assert namespace_mkdir(ns, "/quiet") == ErrorCode.Ok, "/quiet"
+    assert put_text(ns, "/quiet/file", "seven!!") == ErrorCode.Ok, "/quiet/file"
+    assert namespace_mkdir(ns, "/busy") == ErrorCode.Ok, "/busy"
+    for i in 0..11
+        assert put_text(ns, busy_path(i).as_view(), "four") == ErrorCode.Ok, "a busy file"
+
+fn busy_path(i: i64) -> String
+    var path: String = string_new()
+    format_into(@&path, "/busy/f{i}")
+    path
+
+[[test_helper]]
+fn peeked(store: @MemoryBlobStore, id: @BlobId) -> BlobPeek
+    match store.peek(id)
+        Ok(found) => found
+        Err(_) =>
+            assert false, "the blob is stored and nothing changes it"
+            unreachable("the assert ended the test")
+
+[[test_helper]]
+fn peeked_at(ns: *Namespace, path: StrView) -> BlobPeek
+    let id: BlobId = namespace_resolve(ns, path)
+    peeked(ns.store, @id)
+
+fn size_of(ns: *Namespace, path: StrView) -> Result<u64, ErrorCode>
+    let st: NsStat = namespace_stat(ns, path)?
+    Ok(st.size)
+
+[[test_helper]]
+fn expect_size(ns: *Namespace, path: StrView, want: u64)
+    match size_of(ns, path)
+        Ok(size) => assert size == want, "the file's size"
+        Err(_) => assert false, "the file is found"
+
+[[test_helper]]
+fn expect_busy(ns: *Namespace, path: StrView)
+    match size_of(ns, path)
+        Ok(_) => assert false, "nothing may be answered from a half-made change"
+        Err(e) => assert e == ErrorCode.Busy, "Busy, not a missing name"
+
+# ============================================================================
+# peek
+# ============================================================================
+
+[[test]]
+fn test_a_peek_holds_until_its_own_directory_changes() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    sample(@ns)
+    let busy: BlobPeek = peeked_at(@ns, "/busy")
+    let quiet: BlobPeek = peeked_at(@ns, "/quiet")
+    assert store.still(@busy) and store.still(@quiet), "nothing changed yet"
+    assert put_text(@ns, "/busy/f3", "rewritten") == ErrorCode.Ok, "a write in /busy"
+    assert not store.still(@busy), "/busy changed"
+    assert store.still(@quiet), "/quiet did not"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_peek_of_a_blob_no_longer_stored_is_missing() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    sample(@ns)
+    let file: BlobId = namespace_resolve(@ns, "/quiet/file")
+    let before: BlobPeek = peeked(@store, @file)
+    assert namespace_delete(@ns, "/quiet/file") == ErrorCode.Ok, "deleted"
+    assert not store.still(@before), "the peek no longer holds"
+    match store.peek(@file)
+        Ok(_) => assert false, "it is gone"
+        Err(why) =>
+            match why
+                Missing => pass
+                Changing => assert false, "nothing is under way"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_peek_does_not_hold_once_the_table_has_grown() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    let watched: BlobId = store.put_draft(span_from_strview("watched"))
+    let before: BlobPeek = peeked(@store, @watched)
+    let room: i32 = store.capacity
+    while store.capacity == room
+        store.put_draft(span_from_strview("more"))
+    assert not store.still(@before), "the entry it copied is in the old table"
+    let after: BlobPeek = peeked(@store, @watched)
+    assert after.bytes.as_strview().eq("watched"), "the new table has it"
+    memory_store_free(@store)
+    0
+
+# ============================================================================
+# A lookup part way through a change
+# ============================================================================
+
+[[test]]
+fn test_an_edit_makes_only_its_own_directory_busy() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    sample(@ns)
+    let busy: BlobId = namespace_resolve(@ns, "/busy")
+    store.begin_edit(@busy)
+    expect_busy(@ns, "/busy/f3")
+    expect_busy(@ns, "/busy/none")
+    expect_size(@ns, "/quiet/file", 7)
+    store.end_edit(@busy)
+    expect_size(@ns, "/busy/f3", 4)
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_new_root_makes_every_walk_busy_until_it_is_in_place() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    sample(@ns)
+    ns.root_version.begin()
+    expect_busy(@ns, "/quiet/file")
+    ns.root_version.end()
+    expect_size(@ns, "/quiet/file", 7)
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_link_is_busy_while_its_directory_is_edited() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    sample(@ns)
+    assert namespace_symlink(@ns, "/busy/to", "/quiet", 0) == ErrorCode.Ok, "the link"
+    let busy: BlobId = namespace_resolve(@ns, "/busy")
+    store.begin_edit(@busy)
+    match namespace_readlink(@ns, "/busy/to")
+        Ok(_) => assert false, "readlink answers nothing amid the edit"
+        Err(e) => assert e == ErrorCode.Busy, "readlink is Busy"
+    match namespace_first_link(@ns, "/busy/to/file", false)
+        Ok(_) => assert false, "first_link answers nothing, not even no link"
+        Err(e) => assert e == ErrorCode.Busy, "first_link is Busy"
+    store.end_edit(@busy)
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_only_a_linked_file_waits_for_the_whole_tree() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    sample(@ns)
+    assert namespace_link(@ns, "/busy/f0", "/quiet/again").is_ok(), "a second name"
+    store.tree.begin()
+    expect_busy(@ns, "/busy/f0")
+    expect_size(@ns, "/busy/f1", 4)
+    store.tree.end()
+    match namespace_stat(@ns, "/busy/f0")
+        Ok(st) => assert st.links == 2, "both names are counted"
+        Err(_) => assert false, "found"
+    memory_store_free(@store)
+    0
+
+# The tree a lookup's own hook changes: a wide directory with no index asks
+# may_change after it has been peeked at and before it is searched.
+var g_ns: Namespace
+var g_removals: i64 = 0
+
+fn drop_busy_index()
+    let busy: BlobId = namespace_resolve(@g_ns, "/busy")
+    g_ns.store.drop_names(@busy)
+
+fn remove_one_then_refuse() -> bool
+    if g_removals > 0
+        g_removals -= 1
+        namespace_set_may_change(never)
+        namespace_delete(@g_ns, busy_path(g_removals).as_view())
+        drop_busy_index()
+        namespace_set_may_change(remove_one_then_refuse)
+    false
+
+fn never() -> bool
+    false
+
+fn always() -> bool
+    true
+
+[[test]]
+fn test_a_directory_changed_during_its_search_is_searched_again() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    g_ns = namespace_new(@store)
+    sample(@g_ns)
+    drop_busy_index()
+    # Each search loses to a removal ahead of f10, which moves f10 down.
+    g_removals = 2
+    namespace_set_may_change(remove_one_then_refuse)
+    let found: Result<u64, ErrorCode> = size_of(@g_ns, "/busy/f10")
+    namespace_set_may_change(always)
+    assert g_removals == 0, "both removals ran, each inside a search"
+    match found
+        Ok(size) => assert size == 4, "f10, at its new place"
+        Err(_) => assert false, "found once the directory held still"
+    memory_store_free(@store)
+    0
+
+# ============================================================================
+# A lookup at every block the store takes or frees
+# ============================================================================
+
+# Each block is its own mapping, gone when freed, so a lookup that follows a
+# pointer to a freed block faults. (ritzlib's page source keeps freed pages.)
+var g_watching: bool = false
+var g_answers: i64 = 0
+var g_wrong: i64 = 0
+
+# What a second CPU would see now. /quiet/file never changes, /busy/f10 is
+# only ever rewritten with four bytes.
+fn look()
+    if not g_watching
+        return
+    g_watching = false
+    namespace_set_may_change(never)
+    note(size_of(@g_ns, "/quiet/file"), 7)
+    note(size_of(@g_ns, "/busy/f10"), 4)
+    namespace_set_may_change(always)
+    g_watching = true
+
+fn note(size: Result<u64, ErrorCode>, want: u64)
+    match size
+        Ok(n) =>
+            if n == want
+                g_answers += 1
+            else
+                g_wrong += 1
+        Err(e) =>
+            if e != ErrorCode.Busy
+                g_wrong += 1
+
+fn watched_alloc(ctx: *u8, len: i64) -> *u8
+    look()
+    sys_mmap_anon(len)
+
+fn watched_free(ctx: *u8, p: *u8, len: i64) -> i32
+    let rc: i32 = sys_munmap(p, len)
+    look()
+    rc
+
+[[test]]
+fn test_a_lookup_at_any_moment_of_a_change_is_right_or_busy() -> i32
+    var store: MemoryBlobStore = memory_store_new_in(
+        Allocator { ctx: null, alloc: watched_alloc, free: watched_free }
+    )
+    g_ns = namespace_new(@store)
+    sample(@g_ns)
+    g_answers = 0
+    g_wrong = 0
+    g_watching = true
+    # Past two growths of the table (64 slots) and of /busy's index and blob.
+    for i in 11..150
+        # Its own path as its text: equal files are stored once.
+        let path: String = busy_path(i)
+        assert put_text(@g_ns, path.as_view(), path.as_view()) == ErrorCode.Ok, "a create"
+        assert put_text(@g_ns, "/busy/f10", "same") == ErrorCode.Ok, "a rewrite"
+    assert store.capacity > 128, "the table grew twice"
+    for i in 11..150
+        assert namespace_delete(@g_ns, busy_path(i).as_view()) == ErrorCode.Ok, "a delete"
+    g_watching = false
+    assert g_wrong == 0, "no lookup missed a file or read a wrong size"
+    assert g_answers > 500, "and most were answered"
+    memory_store_free(@store)
+    0

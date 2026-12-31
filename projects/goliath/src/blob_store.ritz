@@ -31,6 +31,14 @@
 # or loaded from (DiskState), so a save (goliath.block_store) can write only
 # the blobs that are not. A save stages what it writes (stage) and settles
 # it once the disk has it, or hasn't (settle).
+#
+# Readers on other CPUs. One CPU changes a store. Others may look a blob up
+# at the same time with peek, which takes no lock: the table and each entry
+# carry a Version (goliath.version), and a peek that raced a change says so.
+# What it found stays readable for as long as the allocator keeps a block
+# freed after the peek began, so a store with such readers is given an
+# allocator that waits for them (Harland's fs/epoch.ritz). To that end every
+# block is out of the store's reach before it is freed.
 
 import ritzlib.span { Span, span_empty, span_from_ptr }
 import ritzlib.memory { Allocator }
@@ -38,6 +46,7 @@ import ritzlib.option
 import goliath.alloc { allocator_alloc, allocator_free, allocator_bytes, allocator_free_bytes }
 import goliath.blob_id { BlobId, blob_id_eq, blob_id_zero, blob_id_compute, blob_id_copy }
 import goliath.dir_index { DirIndex }
+import goliath.version { Version }
 
 # Maximum blob size (1GB)
 pub const BLOB_MAX_SIZE: u64 = 1073741824
@@ -77,6 +86,9 @@ struct BlobEntry
     disk: DiskState
     # The index of a directory blob's names, freed with the blob
     names: Option<DirIndex>
+    # Guards every field peek reads, and the bytes of a draft being edited.
+    # It outlives the blob: the slot's next one goes on from its count.
+    version: Version
 
 # A stored blob's bytes and its names index, as with_names finds them: good
 # until the next change to the store.
@@ -84,8 +96,23 @@ pub struct NamedBlob
     bytes: Span<u8>
     names: Option<DirIndex>
 
+# A blob as peek found it, on a CPU that may not be the store's writer's.
+pub struct BlobPeek
+    bytes: Span<u8>
+    names: Option<DirIndex>
+    entry: *BlobEntry           # in the table the peek searched
+    entry_seen: u64
+    table_seen: u64
+
+# Why a peek found nothing.
+pub enum PeekError
+    Missing             # no such blob, or one stored or freed meanwhile
+    Changing            # the writer was at work there: look again
+
 pub struct MemoryBlobStore
     alloc: Allocator
+    table: Version              # guards entries, capacity, index and index_capacity
+    tree: Version               # odd while a tree here changes (goliath.namespace)
     entries: *BlobEntry
     capacity: i32
     count: i32
@@ -250,6 +277,7 @@ fn entries_alloc(a: *Allocator, capacity: i32) -> *BlobEntry
         (*entry).next_free = NO_SLOT
         (*entry).disk = DiskState.Unsaved
         (*entry).names = None
+        entry.version = Version.new()
         i = i + 1
     entries
 
@@ -293,14 +321,18 @@ fn store_grow(store: *MemoryBlobStore) -> *BlobEntry
     while i < old_cap
         *(entries + i) = *((*store).entries + i)
         i = i + 1
-    allocator_free(@(*store).alloc, (*store).entries as *u8, entries_bytes(old_cap))
-    if (*store).index != null
-        allocator_free(@(*store).alloc, (*store).index as *u8, index_bytes((*store).index_capacity))
+    let old_entries: *BlobEntry = store.entries
+    let old_index: *i32 = store.index
+    let old_index_cap: i32 = store.index_capacity
+    store.table.begin()
     (*store).entries = entries
     (*store).capacity = new_cap
     (*store).index = index
     (*store).index_capacity = new_index_cap
     index_rebuild(store)
+    store.table.end()
+    allocator_free(@store.alloc, old_entries as *u8, entries_bytes(old_cap))
+    allocator_free(@store.alloc, old_index as *u8, index_bytes(old_index_cap))
     free_slots(store, old_cap, new_cap)
     entries + old_cap
 
@@ -310,6 +342,8 @@ fn store_grow(store: *MemoryBlobStore) -> *BlobEntry
 pub fn memory_store_new_in(alloc: Allocator) -> MemoryBlobStore
     var store: MemoryBlobStore = MemoryBlobStore {
         alloc: alloc,
+        table: Version.new(),
+        tree: Version.new(),
         entries: null,
         capacity: 0,
         count: 0,
@@ -356,13 +390,11 @@ pub fn memory_store_find_probes(store: *MemoryBlobStore, id: *BlobId) -> i32
 
 fn entry_free(store: *MemoryBlobStore, entry: *BlobEntry)
     index_remove(store, @(*entry).id)
-    forget_names(store, entry)
-    if entry.borrowed
-        store.borrowed_size = store.borrowed_size - entry.bytes.len as u64
-    else
-        allocator_free(@(*store).alloc, (*entry).bytes.ptr, (*entry).room)
-    (*store).total_size = (*store).total_size - (*entry).bytes.len as u64
-    (*store).count = (*store).count - 1
+    let bytes: Span<u8> = entry.bytes
+    let room: i64 = entry.room
+    let borrowed: bool = entry.borrowed
+    let names: Option<DirIndex> = entry.names
+    entry.version.begin()
     (*entry).bytes = span_empty<u8>()
     (*entry).refs = 0
     (*entry).holds_children = false
@@ -370,13 +402,29 @@ fn entry_free(store: *MemoryBlobStore, entry: *BlobEntry)
     (*entry).draft = false
     (*entry).room = 0
     (*entry).disk = DiskState.Unsaved
+    entry.names = None
+    entry.version.end()
+    if borrowed
+        store.borrowed_size = store.borrowed_size - bytes.len as u64
+    else
+        allocator_free(@store.alloc, bytes.ptr, room)
+    release_names(store, names)
+    (*store).total_size = (*store).total_size - bytes.len as u64
+    (*store).count = (*store).count - 1
     free_slot(store, slot_of(store, entry))
 
-fn forget_names(store: *MemoryBlobStore, entry: *BlobEntry)
-    match entry.names
+fn release_names(store: *MemoryBlobStore, names: Option<DirIndex>)
+    match names
         Some(index) => index.release(@store.alloc)
         None => pass
-    entry.names = None
+
+# Keep `names` with the blob in `entry`, freeing the index it had.
+fn set_names(store: *MemoryBlobStore, entry: *BlobEntry, names: Option<DirIndex>)
+    let old: Option<DirIndex> = entry.names
+    entry.version.begin()
+    entry.names = names
+    entry.version.end()
+    release_names(store, old)
 
 # The slot `entry` is
 fn slot_of(store: *MemoryBlobStore, entry: *BlobEntry) -> i32
@@ -436,6 +484,7 @@ fn put_copy(store: *MemoryBlobStore, id: *BlobId, bytes: Span<u8>, draft: bool) 
         allocator_free_bytes(@(*store).alloc, copy)
         return false
     let slot: *BlobEntry = (*store).entries + slot_index
+    slot.version.begin()
     (*slot).id = blob_id_copy(id)
     (*slot).bytes = copy
     (*slot).room = copy.len
@@ -445,6 +494,7 @@ fn put_copy(store: *MemoryBlobStore, id: *BlobId, bytes: Span<u8>, draft: bool) 
     (*slot).draft = draft
     (*slot).disk = DiskState.Unsaved
     (*slot).names = None
+    slot.version.end()
     (*store).count = (*store).count + 1
     (*store).total_size = (*store).total_size + bytes.len as u64
     index_insert(store, @(*slot).id, slot_index)
@@ -485,6 +535,7 @@ pub fn memory_store_put_borrowed(store: *MemoryBlobStore, data: *u8, size: u64) 
     if slot_index == NO_SLOT
         return blob_id_zero()
     let slot: *BlobEntry = (*store).entries + slot_index
+    slot.version.begin()
     (*slot).id = blob_id_copy(@id)
     (*slot).bytes = span_empty<u8>()
     if size > 0
@@ -496,6 +547,7 @@ pub fn memory_store_put_borrowed(store: *MemoryBlobStore, data: *u8, size: u64) 
     (*slot).draft = false
     (*slot).disk = DiskState.Unsaved
     (*slot).names = None
+    slot.version.end()
     (*store).count = (*store).count + 1
     (*store).total_size = (*store).total_size + size
     store.borrowed_size = store.borrowed_size + size
@@ -573,7 +625,7 @@ pub fn memory_store_free(store: *MemoryBlobStore) -> i32
         let entry: *BlobEntry = (*store).entries + i
         if (*entry).refs > 0 and not (*entry).borrowed
             allocator_free(@(*store).alloc, (*entry).bytes.ptr, (*entry).room)
-        forget_names(store, entry)
+        set_names(store, entry, None)
         i = i + 1
     allocator_free(@(*store).alloc, (*store).entries as *u8, entries_bytes((*store).capacity))
     if (*store).index != null
@@ -658,6 +710,23 @@ pub fn memory_store_slot_size(store: *MemoryBlobStore, slot: i32) -> u64
 # Disk state (goliath.block_store's saves)
 # ============================================================================
 
+fn changing(seen: Option<u64>) -> Result<u64, PeekError>
+    match seen
+        Some(at) => Ok(at)
+        None => Err(PeekError.Changing)
+
+# The blob in `entry`, found under `id`.
+fn peek_entry(entry: *BlobEntry, id: @BlobId, table_seen: u64) -> Result<BlobPeek, PeekError>
+    let entry_seen: u64 = changing(entry.version.read())?
+    let live: bool = entry.refs > 0 and blob_id_eq(@entry.id, id)
+    let found: BlobPeek = BlobPeek {
+        bytes: entry.bytes, names: entry.names, entry: entry,
+        entry_seen: entry_seen, table_seen: table_seen
+    }
+    if not entry.version.holds(entry_seen)
+        return Err(PeekError.Changing)
+    if live then Ok(found) else Err(PeekError.Missing)
+
 impl MemoryBlobStore
     # Store a copy of `bytes` as a draft: named by a counter, so nothing is
     # hashed and equal bytes stored twice are two blobs. One reference for
@@ -686,7 +755,9 @@ impl MemoryBlobStore
     # it are unset. The span is good until the next call on this store. None
     # when `id` is not a draft, has another holder, or can't grow (out of
     # memory, or past BLOB_MAX_SIZE): the blob is then as it was. A names
-    # index (keep_names) stays: the editor keeps it true.
+    # index (keep_names) stays: the editor keeps it true. In a store that
+    # other CPUs peek at, every change to the bytes and to that index is made
+    # between begin_edit and end_edit.
     pub fn edit(self: @&MemoryBlobStore, id: @BlobId, len: i64) -> Option<Span<u8>>
         let entry: *BlobEntry = store_find(self, id)
         if entry == null or not entry.draft or entry.refs != 1
@@ -700,13 +771,65 @@ impl MemoryBlobStore
             if grown.ptr == null
                 return None
             grown.slice(0, old.len).copy_from(old)
-            allocator_free(@self.alloc, old.ptr, entry.room)
-            entry.bytes = grown
+            let old_room: i64 = entry.room
+            entry.version.begin()
+            entry.bytes = span_from_ptr<u8>(grown.ptr, len)
             entry.room = room
-        entry.bytes = span_from_ptr<u8>(entry.bytes.ptr, len)
+            entry.version.end()
+            allocator_free(@self.alloc, old.ptr, old_room)
+        else
+            entry.version.begin()
+            entry.bytes = span_from_ptr<u8>(old.ptr, len)
+            entry.version.end()
         self.total_size = self.total_size - old.len as u64 + len as u64
         entry.disk = DiskState.Unsaved
         Some(entry.bytes)
+
+    # Blob `id`'s bytes, or its names index, are about to change where they
+    # lie: a peek at it does not hold until the matching end_edit.
+    pub fn begin_edit(self: @&MemoryBlobStore, id: @BlobId)
+        let entry: *BlobEntry = store_find(self, id)
+        if entry != null
+            entry.version.begin()
+
+    # The blob begin_edit named is whole again. It must still be stored.
+    pub fn end_edit(self: @&MemoryBlobStore, id: @BlobId)
+        let entry: *BlobEntry = store_find(self, id)
+        if entry != null
+            entry.version.end()
+
+    # Blob `id` as any CPU may look it up while another changes the store.
+    # Its bytes and index may themselves be edited while the caller reads
+    # them, so nothing read there counts until still says so. They stay
+    # readable for as long as the allocator keeps what is freed meanwhile.
+    #
+    # The order: the table is copied and checked before it is searched, and
+    # the entry is copied and checked before its pointers are given out.
+    pub fn peek(self: @MemoryBlobStore, id: @BlobId) -> Result<BlobPeek, PeekError>
+        let table_seen: u64 = changing(self.table.read())?
+        let entries: *BlobEntry = self.entries
+        let capacity: i32 = self.capacity
+        let index: *i32 = self.index
+        let cells: i32 = self.index_capacity
+        if not self.table.holds(table_seen)
+            return Err(PeekError.Changing)
+        if index == null or cells == 0
+            return Err(PeekError.Missing)
+        let mask: i32 = cells - 1
+        var at: i32 = (blob_hash(id) as i32) & mask
+        for _ in 0..cells
+            let slot: i32 = *(index + at)
+            if slot == INDEX_EMPTY
+                return Err(PeekError.Missing)
+            at = (at + 1) & mask
+            if 0 <= slot < capacity and blob_id_eq(@(*(entries + slot)).id, id)
+                return peek_entry(entries + slot, id, table_seen)
+        Err(PeekError.Missing)
+
+    # Whether what `peek` led to is still as it was when it was found, so
+    # that everything read there since was whole.
+    pub fn still(self: @MemoryBlobStore, peek: @BlobPeek) -> bool
+        peek.entry.version.holds(peek.entry_seen) and self.table.holds(peek.table_seen)
 
     # The index of the names in directory blob `id`, kept by keep_names:
     # None when it has none or isn't stored. The index is the blob's: the
@@ -734,15 +857,14 @@ impl MemoryBlobStore
         if entry == null
             index.release(@self.alloc)
             return false
-        forget_names(self, entry)
-        entry.names = Some(index)
+        set_names(self, entry, Some(index))
         true
 
     # Free the index kept with blob `id`, if it has one.
     pub fn drop_names(self: @&MemoryBlobStore, id: @BlobId)
         let entry: *BlobEntry = store_find(self, id)
         if entry != null
-            forget_names(self, entry)
+            set_names(self, entry, None)
 
     # Diagnostics (tests): bytes memory_store_put has hashed in this
     # store's life
