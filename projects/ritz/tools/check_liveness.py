@@ -51,6 +51,7 @@ ENTRY_POINTS = {
     "read_guard.py": "pytest plugin; conftest.py names it in pytest_plugins",
     "harness/shellcheck_tool.py": "test harness: the pinned shellcheck, imported only by tests (#4360)",
     "harness/tracked.py": "test harness: tracked files for the ratchets, imported only by tests (#4672)",
+    "harness/harland_proc_modules.py": "test harness: the kernel modules of a host process table, imported only by tests",
     "harness/zero_init.py": "test harness: zero initialisers for generated programs, imported only by tests",
 }
 

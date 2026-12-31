@@ -22,6 +22,8 @@ from pathlib import Path
 
 import pytest
 
+from harland_proc_modules import bsp_exit
+
 RITZ0_DIR = Path(__file__).resolve().parents[1]
 HARLAND = RITZ0_DIR.parent.parent / "harland"
 KERNEL_SRC = HARLAND / "kernel" / "src"
@@ -65,11 +67,13 @@ def test_exit_resets_the_nic_then_retires_then_frees_it_for_the_next_owner():
     """The NIC is quiet before anything of netd is freed; apps see
     PEER_CLOSE (cap_retire_held_shm) and NetAddr is NoDev; the device is
     without an owner, so DeviceAssign may give it away, only once the dead
-    netd's DMA runs and address space are gone."""
-    body = _fn_body(_code(PROCESS), "sys_exit_impl")
-    _in_order(body, "driver_quiesce(", "cap_retire_held_shm(", "cap_table_free_pid(", "net_service_exited(",
-              "drv_dma_process_end(", "space_free(proc_current_slot(), my_pml4)", "device_owner_exited(me.pid)",
-              "(*me).pml4 = g_kernel_pml4", "proc_exit_current(")
+    netd's DMA runs are out of its domain; its frames are freed after that."""
+    _in_order(bsp_exit(), "driver_quiesce(", "cap_retire_held_shm(", "cap_table_free_pid(", "net_service_exited(",
+              "drv_dma_process_end(", "device_owner_exited(me.pid)", "vmm_load_kernel_pml4()",
+              "space_release(slot)", "proc_exit_begin(")
+    # It has left the space before the free: a switch back to it meanwhile
+    # loads the kernel's page table, not the one being freed.
+    _in_order(_fn_body(_code(PROCESS), "space_release"), "proc_leave_space(slot)", "space_free(slot, pml4)")
 
 
 @pytest.mark.unit
@@ -79,19 +83,23 @@ def test_the_kernel_starts_no_netd_after_the_boot_one():
     spawns = [p for p in KERNEL_SRC.rglob("*.ritz") if '"/bin/netd"' in _code(p)]
     assert spawns == [RING1]
     assert _code(RING1).count('"/bin/netd"') == _fn_body(_code(RING1), "ring1_spawn_netd").count('"/bin/netd"')
-    assert "spawn" not in _fn_body(_code(PROCESS), "sys_exit_impl")
+    for body in (_fn_body(_code(PROCESS), "sys_exit_impl"), bsp_exit(), _fn_body(_code(PROCESS), "netd_died")):
+        assert "spawn" not in body
 
 
 @pytest.mark.unit
 def test_a_kernel_spawn_takes_no_stdio_from_the_running_process():
     """A kernel spawn runs as whichever process is current, so it must not
-    hand the child that process's fds 0-2. process_spawn_program passes no map; spawn_child_begin hands over stdio
-    only for Some(map)."""
-    for name in ("process_spawn_program", "process_spawn_program_on", "spawn_image"):
-        body = " ".join(_fn_body(_code(PROCESS), name).split())
-        assert "spawn_stdio_inherit()" not in body, name
-        assert re.search(
-            r"spawn_(?:process|child_begin)\(.*\bNone, spawn_caps_empty\(\), ChildJob\.Inherited\)", body), name
+    hand the child that process's fds 0-2. kernel_plan, every kernel spawn's,
+    has no map; spawn_child_begin hands over stdio only for Some(map)."""
+    src = _code(PROCESS)
+    plan = _fn_body(src, "kernel_plan")
+    assert "stdio: None, caps: spawn_caps_empty()" in plan and "job: ChildJob.Inherited" in plan
+    for name in ("process_spawn_program", "process_spawn_program_on", "process_spawn_program_held"):
+        body = _fn_body(src, name)
+        assert "let plan: ChildPlan = kernel_plan(" in body and "spawn_process(path, @args, @plan)" in body, name
+    image = " ".join(_fn_body(src, "spawn_image").split())
+    assert re.search(r"spawn_child_begin\(.*\bNone, spawn_caps_empty\(\), ChildJob\.Inherited\)", image), image
     begin = _fn_body(_code(PROCESS), "spawn_child_begin")
     assert "stdio: Option<SpawnStdio>" in begin
     _in_order(begin, "match stdio", "Some(map)", "fs_process_give_stdio(child_pid, map)")
@@ -102,7 +110,11 @@ def test_kernel_spawned_netd_leaves_no_zombie():
     """Nobody waits for the kernel's netd: its exit frees its slot."""
     assert "proc_detach(" in _fn_body(_code(RING1), "ring1_spawn_netd")
     body = _fn_body(_code(PROC_TABLE), "proc_detach")
-    assert "detached = 1" in body and "parent = -1" in body
+    assert "detach_locked(p)" in body
+    detach = _fn_body(_code(PROC_TABLE), "detach_locked")
+    assert "detached = true" in detach and "parent = -1" in detach
+    finish = _fn_body(_code(PROC_TABLE), "proc_exit_finish")
+    _in_order(finish, "let waited_for: bool = not p.detached", "else\n        set_state(slot, PROC_FREE)")
 
 
 # netd's loop publishes, logs the lease, then parks: a window that waits for

@@ -15,6 +15,8 @@ import fs.vfs {
     O_NOFOLLOW, O_NONBLOCK, O_CLOEXEC
 }
 import fs.fd { FdKind, FdMemory, FdTable, fd_table_new }
+import proc.holders { Holders }
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
 import proc.fwd_kinds { FdClass, OpenBranch, fwd_open_branch_current }
 import fs.pipe { PipeEnd, PipeSide, pipe_create, pipe_reader, pipe_writer, pipe_hold, pipe_release, pipe_read, pipe_write }
 import tty.pty {
@@ -85,7 +87,7 @@ import cap.types { CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_
 # a child) makes a fresh FsProc current; fs_process_end() when it exits
 # closes every fd it left open (flushing writes as sys_close does), frees the
 # FsProc and makes the parent's current again. With several processes
-# runnable, proc/sched.ritz calls fs_process_select(pid) on every
+# runnable, proc/sched.ritz calls fs_select_table on every
 # switch. So the fs layer never asks who is running, and imports nothing from
 # the process layer.
 #
@@ -191,15 +193,24 @@ struct FsProc
     mmap_next: u64          # next kernel-chosen mmap address; 0 = region start
     fds: FdTable<FsFd, KernelHeap>
     parked: ParkedHolds     # holds its closes on an AP left for the BSP
+    holders: Holders        # the processes that use this table; the last frees it
 
 # Live processes at once: proc/table.ritz's MAX_PROCS.
 pub const FS_MAX_PROCS: i32 = 512
 
 var fs_procs: [FS_MAX_PROCS]*FsProc
 # The pid of the process in each fs_procs slot, 0 for a free one. A context
-# switch looks its process up here (fs_process_select), in 4 KiB of pids
+# switch checks its process's row here (fs_select_table), in 4 KiB of pids
 # rather than through every live FsProc.
 var fs_pids: [FS_MAX_PROCS]u64
+# Which slots are taken, and that a taken one's FsProc is not freed: held to
+# take or give one, and to read another process's FsProc.
+var fs_procs_lock: SpinLock
+
+# Whether fs_procs_lock clears interrupts (the kernel: on; a hosted test:
+# off).
+pub fn fs_procs_irqsave(on: bool)
+    spin_set_irqsave(@fs_procs_lock, on)
 # Where fs_process_select last found a pid, by the pid's low bits: the slot
 # plus one, 0 for nowhere yet. Only a guess, checked against fs_pids, so an
 # entry that is stale or shared by two pids costs one search. Any CPU's
@@ -439,11 +450,6 @@ pub fn fs_process_ptys() -> u64
 # A process starts running: give it an empty fd table and make it current.
 # 0, Errno.Again (FS_MAX_PROCS live already) or Errno.NoMem.
 pub fn fs_process_start(pid: u64) -> i32
-    var slot: i32 = 0
-    while slot < FS_MAX_PROCS and fs_procs[slot] != null
-        slot += 1
-    if slot == FS_MAX_PROCS
-        return Errno.Again as i32
     let p: *FsProc = kalloc_for(sizeof(FsProc) as u64, HeapUse.Tables) as *FsProc
     if p == null
         return Errno.NoMem as i32
@@ -456,20 +462,67 @@ pub fn fs_process_start(pid: u64) -> i32
     p.parent = fs_current()
     p.mmap_next = 0
     p.parked = ParkedHolds.new()
-    fs_procs[slot] = p
-    fs_pids[slot] = pid
-    fs_set_current(slot)
-    0
+    p.holders = Holders.new()
+    match fs_take_slot(p)
+        Some(slot) =>
+            fs_set_current(slot)
+            0
+        None =>
+            fs_proc_free(p)
+            Errno.Again as i32
+
+# Put `p` in a free slot, under its pid. None when every slot is taken.
+fn fs_take_slot(p: *FsProc) -> Option<i32>
+    let g: SpinGuard = spin_lock(@fs_procs_lock)
+    var found: Option<i32> = None
+    for slot in 0..FS_MAX_PROCS
+        if fs_procs[slot] == null
+            fs_procs[slot] = p
+            atomic_store(@fs_pids[slot], p.pid)
+            found = Some(slot)
+            break
+    spin_unlock(@fs_procs_lock, g)
+    found
+
+# `slot` is free: nobody on another CPU reads the FsProc it held any more.
+fn fs_give_slot(slot: i32)
+    let g: SpinGuard = spin_lock(@fs_procs_lock)
+    atomic_store(@fs_pids[slot], 0)
+    fs_procs[slot] = null
+    spin_unlock(@fs_procs_lock, g)
+
+fn fs_proc_free(p: *FsProc)
+    p.fds.release()
+    let _ = kfree_for(p as *u8, sizeof(FsProc) as u64, HeapUse.Tables)
+
+# Whether ending the current process touches only its own rows, so its home
+# may (fs_process_end): every fd still open is the console or the null
+# device, and no closed one left a hold for the BSP.
+pub fn fs_ends_here() -> bool
+    let p: *FsProc = fs_current_proc()
+    if p == null
+        return true
+    if p.parked.len() != 0
+        return false
+    for fd in 0..p.fds.cap()
+        let own: bool = p.fds.kind(fd).is_none() or fs_kind_is(p, fd, FdKind.Stdio)
+        if not own and not fs_is_null(p, fd)
+            return false
+    true
 
 # The current process exits: close every fd it left open, flushing pending
 # writes as sys_close does except that an O_TRUNC fd that wrote nothing
 # leaves its file (see "What close commits") and releasing its pipe ends
-# (fds 0-2 included), free its FsProc and make its parent's current. Returns how many fds it closed, or Errno.Srch if none is
-# current.
+# (fds 0-2 included), free its FsProc and make its parent's current. A table
+# someone else still holds stays as it is. Returns how many fds it closed, or
+# Errno.Srch if none is current.
 pub fn fs_process_end() -> i32
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
         return Errno.Srch as i32
+    if not p.holders.let_go()
+        fs_set_current(p.parent)
+        return 0
     let _ = p.parked.settle(pool_fd_release, live_let_go)
     var closed: i32 = 0
     for fd in 0..p.fds.cap()
@@ -488,11 +541,9 @@ pub fn fs_process_end() -> i32
         else if fs_file(p, fd) != 0 as *FsFile
             fs_close_file(p, fd, CloseBy.Exit)
             closed = closed + 1
-    fs_pids[fs_current()] = 0
-    fs_procs[fs_current()] = null
+    fs_give_slot(fs_current())
     fs_set_current(p.parent)
-    p.fds.release()
-    let _ = kfree_for(p as *u8, sizeof(FsProc) as u64, HeapUse.Tables)
+    fs_proc_free(p)
     closed
 
 # Make process `pid`'s FsProc current: the scheduler switched to it
@@ -507,16 +558,31 @@ pub fn fs_process_select(pid: u64) -> i32
             fs_set_current(-1)
             Errno.Srch as i32
 
+# fs_process_select for process `pid`, whose Proc keeps its table's row: what
+# every context switch does, so it searches nothing. A row that is another
+# process's by now is none.
+pub fn fs_select_table(row: Option<i32>, pid: u64)
+    match row
+        Some(slot) =>
+            let own: bool = atomic_load(@fs_pids[slot]) == pid
+            fs_set_current(if own then slot else -1)
+        None => fs_set_current(-1)
+
+# The current fd table's row, for its process's Proc to keep.
+pub fn fs_current_table() -> Option<i32>
+    let row: i32 = fs_current()
+    if row < 0 then None else Some(row)
+
 # The fs_procs slot of process `pid`, or None if it has no fd table.
 fn fs_slot_of(pid: u64) -> Option<i32>
     if pid == 0
         return None
     let key: i32 = (pid % FS_MAX_PROCS as u64) as i32
     let guess: i32 = atomic_load(@fs_slot_guess[key]) as i32 - 1
-    if guess >= 0 and fs_pids[guess] == pid
+    if guess >= 0 and atomic_load(@fs_pids[guess]) == pid
         return Some(guess)
     for slot in 0..FS_MAX_PROCS
-        if fs_pids[slot] == pid
+        if atomic_load(@fs_pids[slot]) == pid
             atomic_store(@fs_slot_guess[key], (slot + 1) as u32)
             return Some(slot)
     None
@@ -2496,25 +2562,29 @@ pub fn sys_link(from: StrView, to: StrView) -> Result<(), Errno>
 # Give every writable fd, in any process, open on `path` in `ns` before its
 # file had an identity the identity `file` a link just gave it, so its
 # commits reach the file's names rather than `path` alone (fs_commit_target).
-# The APs are out of the publication gate, so no table changes under it. A
-# file with a call under way is a pool's, never one of `ns`: it is passed
-# over, not waited for.
+# The APs are out of the publication gate, so none opens a file under it, and
+# fs_procs_lock keeps the table of a process that exits on one from being freed.
 fn fs_identify_open(ns: *Namespace, path: StrView, file: u64)
     for slot in 0..FS_MAX_PROCS
-        let p: *FsProc = fs_procs[slot]
-        if p == 0 as *FsProc
+        let g: SpinGuard = spin_lock(@fs_procs_lock)
+        if fs_procs[slot] != null
+            fs_identify_open_in(fs_procs[slot], ns, path, file)
+        spin_unlock(@fs_procs_lock, g)
+
+# fs_identify_open for `p`'s fds, under fs_procs_lock: it waits for no call
+# on a file, and one under way is a pool's, whose files are not in `ns`.
+fn fs_identify_open_in(p: *FsProc, ns: *Namespace, path: StrView, file: u64)
+    # From 0: a spawn may hand a file to a child's stdio. A file several
+    # processes share is seen at each, and given the same identity.
+    for fd in 0..p.fds.cap()
+        if not fs_first_holder(p, fd)
             continue
-        # From 0: a spawn may hand a file to a child's stdio. A file several
-        # processes share is seen at each, and given the same identity.
-        for fd in 0..p.fds.cap()
-            if not fs_first_holder(p, fd)
-                continue
-            let f: *FsFile = fs_file_row(p, fd)
-            if f == null or f.op.is_some() or f.dir or f.sys or f.path == null
-                continue
-            let name: StrView = StrView { ptr: f.path, len: f.path_len as i64 }
-            if f.ns == ns and f.meta.file == 0 and name.eq(path)
-                f.meta.file = file
+        let f: *FsFile = fs_file_row(p, fd)
+        if f == null or f.op.is_some() or f.dir or f.sys or f.path == null
+            continue
+        let name: StrView = StrView { ptr: f.path, len: f.path_len as i64 }
+        if f.ns == ns and f.meta.file == 0 and name.eq(path)
+            f.meta.file = file
 
 # ============================================================================
 # chmod(2) and fchmod(2). All of 07777 is kept, as open and mkdir keep it;
@@ -3125,6 +3195,17 @@ fn fs_give_stdio_one(c: *FsProc, n: i32, src: i32) -> Result<(), Errno>
         return fs_bind_shared(c, n, fs_share_file(p, src)?)
     Ok(())
 
+# Whether a spawn may give the current process's fds under `map` on any CPU:
+# each is the console, the null device or refused. A pipe or pty end and an
+# open file are counted on the BSP.
+pub fn fs_gives_stdio_here(map: SpawnStdio) -> bool
+    let p: *FsProc = fs_current_proc()
+    for n in 0..3i32
+        let src: i32 = spawn_stdio_source(map, n)
+        if fs_is_pipe(p, src) or fs_is_pty(p, src) or fs_kind_is(p, src, FdKind.File)
+            return false
+    true
+
 # Give process `child_pid` (just started by fs_process_start, nothing run
 # yet) its fds 0-2 from the current process under `map`: a pipe end or an
 # open file is shared, a console fd leaves the child's console fd. Err(Srch)
@@ -3150,12 +3231,7 @@ pub fn fs_process_give_stdio(child_pid: u64, map: SpawnStdio) -> Result<(), Errn
         n = n + 1
     Ok(())
 
-# Process `pid`'s FsProc, or None if it has none.
+# Process `pid`'s FsProc, or None if it has none. The caller's own child,
+# or itself: nothing else frees it meanwhile.
 fn fs_proc_of(pid: u64) -> Option<*FsProc>
-    var slot: i32 = 0
-    while slot < FS_MAX_PROCS
-        let p: *FsProc = fs_procs[slot]
-        if p != 0 as *FsProc and p.pid == pid
-            return Some(p)
-        slot = slot + 1
-    None
+    Some(fs_procs[fs_slot_of(pid)?])

@@ -19,9 +19,9 @@ task was ever created, the timer IRQ only EOIs, SYS_YIELD returns 0) is
 deleted rather than wired: preemption needs the calibrated timer of #1883 /
 #1852 and a scheduler of user processes, not kernel threads.
 
-proc/table.ritz is pure Ritz (only syscall/errno.ritz, proc/runclock.ritz and arch/x86_64/tsc_calc.ritz),
-so the behaviour test
-compiles it into a host program and walks init -> rzsh -> script -> command.
+proc/table.ritz touches no hardware, so the behaviour test compiles it and
+what it imports (harland_proc_modules.py) into a host program and walks
+init -> rzsh -> script -> command.
 The boot-level check is init's "nested spawn" Tier-1 test (indium/src/
 init.ritz), run by projects/harland/tools/test_tier1_boot.sh.
 """
@@ -33,6 +33,7 @@ from pathlib import Path
 
 import pytest
 
+from harland_proc_modules import EXIT_CURRENT, copy_modules, proc_modules
 from ritz0_inproc import run_ritz0
 from tracked import is_tracked
 
@@ -63,11 +64,6 @@ HARLAND = PROJECTS / "harland"
 KERNEL_SRC = HARLAND / "kernel" / "src"
 INIT = PROJECTS / "indium" / "src" / "init.ritz"
 
-MODULES = [
-    "syscall/errno.ritz", "proc/runclock.ritz", "arch/x86_64/tsc_calc.ritz", "proc/job.ritz",
-    "proc/table.ritz",
-]
-
 
 def _compile(tmp_path, path, name, extra=()):
     ll = tmp_path / f"{name}.ll"
@@ -79,14 +75,10 @@ def _compile(tmp_path, path, name, extra=()):
 
 def _run(tmp_path, src):
     """Compile the real proc/table.ritz and `src` on the host, link, run."""
-    tree = tmp_path / "tree"
-    for rel in MODULES:
-        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
-        (tree / rel).write_text((KERNEL_SRC / rel).read_text())
     # Only the program brings the runtime's _start.
-    objs = [str(_compile(tmp_path, tree / rel, rel[:-5].replace("/", "_"), ("--no-runtime",)))
-            for rel in MODULES]
-    (tmp_path / "t.ritz").write_text(src + CPU_HOOKS)
+    objs = [str(_compile(tmp_path, path, name, ("--no-runtime",)))
+            for name, path in list(copy_modules(tmp_path / "tree", proc_modules()))]
+    (tmp_path / "t.ritz").write_text(src + CPU_HOOKS + EXIT_CURRENT)
     objs.insert(0, str(_compile(tmp_path, tmp_path / "t.ritz", "t")))
     exe = tmp_path / "t"
     link = subprocess.run(["clang", "--target=x86_64-unknown-linux-gnu", *objs, "-o", str(exe),
@@ -130,7 +122,7 @@ fn spawn_blocking() -> i32
 # The current process exits; the parent it woke is switched to.
 fn exit_to_parent(code: i64) -> *Proc
     let parent: i32 = proc_current().parent
-    if proc_exit_current(code) != 0
+    if exit_current(code) != 0
         return 0 as *Proc
     let next: i32 = proc_pick_next(0)
     if next != parent
@@ -145,7 +137,7 @@ fn main() -> i32
     if proc_enter_init(4096) != 0 or proc_current_pid() != 1 or not cwd_is("/")
         return 2
     let init: *Proc = proc_current()
-    if init.pml4 != 4096 or init.parent != -1 or not proc_is_init(init)
+    if proc_pml4(proc_current_slot()) != 4096 or init.parent != -1 or not proc_is_init(init)
         return 3
     # init -> rzsh -> script -> command, each a new pid with the cwd it
     # inherited, the parent blocked on its child
@@ -240,11 +232,11 @@ fn main() -> i32
     if b_pid == a_pid or a_pid == 1
         return 6
     proc_set_current(b)
-    proc_exit_current(3)
+    exit_current(3)
     if proc_live_count() != 3 or proc_state(b) != PROC_ZOMBIE
         return 7
     proc_set_current(a)
-    proc_exit_current(5)
+    exit_current(5)
     proc_set_current(0)
     if proc_live_count() != 2 or proc_wait(b_pid) != Errno.Child as i64 or proc_wait(a_pid) != 5
         return 8
@@ -263,7 +255,7 @@ fn main() -> i32
     while i < MAX_PROCS
         let pid: u64 = proc_at(i).pid
         proc_set_current(i)
-        proc_exit_current(0)
+        exit_current(0)
         proc_set_current(0)
         if proc_wait(pid) != 0
             return 11
@@ -271,7 +263,7 @@ fn main() -> i32
     if proc_live_count() != 1
         return 12
     # init exiting has no parent: the table is left alone
-    if proc_exit_current(0) != -1 or proc_current() != init or proc_state_of(init) != PROC_RUNNING
+    if exit_current(0) != -1 or proc_current() != init or proc_state_of(init) != PROC_RUNNING
         return 13
     0
 """
@@ -321,7 +313,7 @@ fn main() -> i32
     if proc_pick_next(0) != a
         return 9
     # b exits: init still waits for a
-    proc_exit_current(9)
+    exit_current(9)
     if proc_state(init) != PROC_BLOCKED or proc_state(b) != PROC_ZOMBIE
         return 10
     if proc_pick_next(0) != a
@@ -338,7 +330,7 @@ fn main() -> i32
     if proc_state(a) != PROC_RUNNING or proc_pick_next(0) != a
         return 14
     # a exits: init wakes and sees both exit codes, unreaped until it waits
-    proc_exit_current(4)
+    exit_current(4)
     if proc_state(init) != PROC_RUNNING or proc_pick_next(0) != init
         return 15
     proc_set_current(init)
@@ -359,14 +351,14 @@ fn main() -> i32
     let q: i32 = proc_new_child()
     proc_start(q)
     let q_pid: u64 = proc_at(q).pid
-    proc_exit_current(0)
-    if proc_at(q).detached == 0 or proc_at(q).parent != -1 or proc_state(q) != PROC_RUNNING
+    exit_current(0)
+    if not proc_at(q).detached or proc_at(q).parent != -1 or proc_state(q) != PROC_RUNNING
         return 20
     proc_set_current(init)
     if proc_child_status(q_pid, @code) != Errno.Child as i32 or proc_wait(p_pid) != 0
         return 21
     proc_set_current(q)
-    proc_exit_current(3)
+    exit_current(3)
     if proc_state(q) != PROC_FREE or proc_live_count() != 1
         return 22
     # a detached process is not init: only pid 1 is
@@ -427,7 +419,7 @@ fn main() -> i32
         return 9
     # the marked pid's exit: a zombie for init, and the mark goes with the slot
     proc_set_current(d)
-    proc_exit_current(137)
+    exit_current(137)
     proc_set_current(init)
     if proc_wait(d_pid) != 137
         return 10
@@ -436,7 +428,7 @@ fn main() -> i32
         return 11
     # a zombie is not marked: it has already exited
     proc_set_current(b)
-    proc_exit_current(0)
+    exit_current(0)
     proc_set_current(init)
     if not refused(proc_mark_exit(b_pid), MarkError.NoProcess)
         return 12
@@ -718,7 +710,7 @@ fn main() -> i32
     if not proc_mark_exit(proc_at(away).pid).is_ok() or g_kicks != 1 or g_kicked != 1
         return 13
     proc_set_current(away)
-    proc_exit_current(0)
+    exit_current(0)
     proc_set_current(init)
     proc_wait(proc_at(away).pid)
 
@@ -762,7 +754,7 @@ fn main() -> i32
     if not proc_mark_exit(proc_at(a).pid).is_ok()
         return 8
     proc_set_current(a)
-    proc_exit_current(0)
+    exit_current(0)
     proc_set_current(init)
     proc_wait(proc_at(a).pid)
     if proc_state(a) != PROC_FREE
@@ -839,11 +831,12 @@ fn main() -> i32
     # Live processes homed on CPU 3, and runnable ones on each CPU.
     if proc_homed_count(3) != 1 or proc_homed_count(0) != 1 or proc_runnable_on(3) != 1 or proc_runnable_on(0) != 1
         return 6
-    # A child of a process homed on an AP is homed on the BSP.
+    # A child being built is on the CPU that makes it, which owns its rows
+    # until the start.
     g_cpu = 3
     proc_set_current(a)
     let c: i32 = proc_new_child()
-    if proc_home(c) != PROC_BSP_CPU
+    if proc_home(c) != 3 or proc_on(c) != 3
         return 7
     proc_abort_child(c)
     # A forwarded syscall: `a` is on the BSP, still homed on 3.
@@ -876,7 +869,7 @@ fn main() -> i32
         return 12
     g_cpu = 3
     proc_set_current(a)
-    proc_exit_current(0)
+    exit_current(0)
     if proc_homed_count(3) != 0
         return 13
     0
@@ -884,12 +877,12 @@ fn main() -> i32
 
 PINNING_CLAIMS = {
     1: "init is homed on and on the BSP",
-    2: "a new child is homed on the BSP",
+    2: "a child made on the BSP is homed there, and found by its pid",
     3: "a start on an AP kicks that AP once and puts the process on it",
     4: "the home CPU picks it",
     5: "the BSP does not pick a process on an AP",
     6: "homed and runnable counts are per CPU",
-    7: "a child of an AP-homed process is homed on the BSP",
+    7: "a child made on an AP is that CPU's until it is placed",
     8: "on the BSP for a forwarded call: the home picks nothing, the home stays",
     9: "the BSP counts the forwarded process as runnable there",
     10: "a wake of a process on the BSP kicks the BSP",
@@ -926,7 +919,7 @@ fn main() -> i32
     proc_enter_init(0)
     let init: i32 = proc_current_slot()
     let t: i32 = proc_new_kernel("pool", 0x5000).unwrap_or(-1)
-    if t < 0 or proc_state(t) != PROC_NEW or proc_at(t).pml4 != 0x5000
+    if t < 0 or proc_state(t) != PROC_NEW or proc_pml4(t) != 0x5000
         return 1
     if proc_at(t).pid != 0 or proc_at(t).parent != -1 or proc_job(t) != 0
         return 2
@@ -996,13 +989,20 @@ def test_scheduler_is_deleted_and_main_no_longer_imports_it():
 
 def test_process_layer_runs_spawn_wait_and_cwd_on_the_table():
     process = _code(KERNEL_SRC / "syscall" / "runtime" / "process.ritz")
-    for fn in ("proc_new_child", "proc_start", "proc_abort_child", "proc_exit_current",
+    for fn in ("proc_new_child", "proc_start", "proc_abort_child", "proc_exit_begin",
                "proc_wait", "proc_child_status", "proc_block", "proc_enter_init"):
         assert re.search(rf"\b{fn}\(", process), fn
     # blocking goes through the scheduler, not a saved user frame
     for fn in ("sched_block", "sched_exit", "sched_yield", "sched_prepare_user"):
         assert re.search(rf"\b{fn}\(", process), fn
     assert "resume_user_frame" not in process and "syscall_save_user_frame" not in process
+    # and the exit's second half is the scheduler's, once it left the stack
+    assert "proc_exit_finish(" not in process
+    sched = _code(KERNEL_SRC / "proc" / "sched.ritz")
+    finish = sched.split("fn sched_finish_exit(", 1)[1].split("\nfn ", 1)[0]
+    assert re.search(r"\bproc_exit_finish\(", finish)
+    idle = sched.split("fn sched_idle_main(", 1)[1].split("\nfn ", 1)[0]
+    assert "sched_finish_exit(cpu)" in idle
     # the child's pid comes from the table, not a constant
     assert not re.search(r"pid\s*=\s*2\b", process)
     cwd = _code(KERNEL_SRC / "syscall" / "runtime" / "cwd.ritz")
@@ -1081,14 +1081,20 @@ def test_mark_exit_is_not_kill_current_and_wait_for_child_stops_for_it():
 
 @pytest.mark.unit
 def test_a_batch_spawn_makes_its_child_batch_work_before_it_starts():
-    """The class is fixed once the child runs, so spawn_process sets it
+    """The class is fixed once the child runs, so spawn_built sets it
     first; SPAWN_BATCH decides it, not the CPU that placement chose."""
     src = _code(KERNEL_SRC / "syscall" / "runtime" / "process.ritz")
-    spawn = src[src.index("fn spawn_process("):]
-    spawn = spawn[:spawn.index("\nfn ") if "\nfn " in spawn else len(spawn)]
+    spawn = src[src.index("fn spawn_built("):]
+    spawn = spawn[:spawn.index("\nfn ")]
     assert spawn.index("Batch => proc_set_class(slot, SchedClass.Batch)") < spawn.index("proc_start(slot)")
-    bg = src[src.index("fn spawn_bg_from_user("):]
-    assert "spawn_home(false, placement), placement, start," in bg[:bg.index("\nfn ")]
+    # Its home is chosen for the same placement, which the flag gives.
+    assert "None => spawn_home(plan.caller_waits, plan.placement)" in spawn
+    assert spawn.index("match plan.placement") < spawn.index("Batch => proc_set_class(")
+    placed = src[src.index("fn spawn_io_placement("):]
+    assert "if batch then Placement.Batch else Placement.Interactive" in placed[:placed.index("\npub fn ")]
+    io = src[src.index("pub fn sys_spawn_io_handler("):]
+    io = io[:io.index("\nfn ")]
+    assert "spawn_io_placement(rec.flags, job)" in io and "placement: placement, home: None" in io
 
 
 def test_init_boot_suite_runs_three_level_nesting():
@@ -1105,7 +1111,8 @@ def test_init_boot_suite_runs_three_level_nesting():
 PROC_SLOTS = 512
 
 PER_SLOT_ARRAYS = [
-    ("proc/table.ritz", "procs", "MAX_PROCS", "Proc"),
+    ("proc/table.ritz", "proc_objects", "MAX_PROCS", "u64"),
+    ("proc/table.ritz", "proc_slot_used", "MAX_PROCS", "u32"),
     ("fs/syscall.ritz", "fs_procs", "FS_MAX_PROCS", r"\*FsProc"),
     ("proc/waitset.ritz", "waitset_deadline", "MAX_PROCS", "u64"),
     ("proc/waitset.ritz", "waitset_console", "MAX_PROCS", "bool"),

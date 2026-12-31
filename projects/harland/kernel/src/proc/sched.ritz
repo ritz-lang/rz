@@ -6,7 +6,7 @@
 #   * CR3                its page table
 #   * TSS.rsp0           its kernel stack's top (a ring-3 IRQ lands there)
 #   * PC_KSTACK_TOP      the same top (syscall_entry's RSP, per CPU)
-#   * the fs layer       its FsProc (fs_process_select)
+#   * the fs layer       its FsProc (fs_select_table)
 # then swaps kernel stacks (proc_switch.s sched_switch). The process
 # switched to returns from its own sched_switch and unwinds to its own
 # iretq: out of the timer IRQ that preempted it, or out of the syscall it
@@ -63,7 +63,9 @@
 import klog { klog, klog_dec, klog_tick }
 import io { sti_hlt, disable_interrupts, enable_interrupts, interrupts_enabled, rdtsc, cpu_pause }
 import arch.x86_64.tsc { deadline_after_us, deadline_passed }
-import mm.vmm { vmm_switch_pml4, vmm_get_current_pml4, vmm_load_kernel_pml4 }
+import mm.vmm {
+    vmm_get_current_pml4, vmm_kernel_pml4, vmm_load_kernel_pml4, vmm_switch_pml4,
+}
 import arch.x86_64.gdt { gdt_set_kernel_stack_cpu }
 import arch.x86_64.percpu { cpu_index, cpu_stack_top, CPU_IDLE }
 import arch.x86_64.cpu_map { MAX_CPUS, cpu_map_mark_cpu_started, cpu_map_isolated }
@@ -79,11 +81,14 @@ import arch.x86_64.apic {
     lapic_timer_start, lapic_timer_stop, lapic_tick_advance, lapic_watchdog_expired,
     lapic_local_tick_start, lapic_deadline_arm
 }
-import fs.syscall { fs_process_select }
+import fs.syscall { fs_select_table }
 import fs.kfs { kfs_work_due }
 import syscall.stack { kstack_top }
+import proc.context { ExecContext }
 import proc.table {
-    Proc, PROC_RUNNING, PROC_BSP_CPU, BLOCK_IRQ, BLOCK_POOL, proc_at, proc_state,
+    Proc, PROC_RUNNING, PROC_BSP_CPU, BLOCK_IRQ, BLOCK_POOL, proc_at, proc_ctx, proc_state,
+    proc_fds, proc_pml4,
+    proc_exit_finish,
     proc_current_slot, proc_pick_next, proc_set_current, proc_wake,
     proc_homed_count, proc_home, proc_set_on, proc_take_repick, proc_repick_asked,
     proc_tick, proc_contended,
@@ -163,6 +168,9 @@ var sched_idle_made: [64]bool
 # (0: none), and the CPU it goes to.
 var sched_move_slot: [64]i32
 var sched_move_to: [64]i32
+# An exit this CPU's idle context finishes (sched_exit): the slot plus one,
+# 0 for none.
+var sched_exit_slot: [64]i32
 # The moves each CPU sent: FORWARDs from an AP, RETURNs from the BSP.
 var sched_moves_out: [64]u64
 
@@ -182,11 +190,11 @@ fn sched_totals() -> SchedCounts
         c = c + 1
     t
 
-# The process in `slot` runs on its own kernel stack from now on: TSS.rsp0
+# `ctx` runs on its own kernel stack from now on: TSS.rsp0
 # and the syscall stack point at it. Only the switch and sched_start call
 # this.
-fn sched_use_kstack(slot: i32)
-    let top: u64 = kstack_top(slot)
+fn sched_use_kstack(ctx: @ExecContext)
+    let top: u64 = kstack_top(ctx.stack)
     gdt_set_kernel_stack_cpu(cpu_index(), top)
     kstack_set_current(top)
 
@@ -206,7 +214,7 @@ fn sched_switch_to(next: i32)
     let stamp: RunStamp = RunStamp { tsc: now, steal_ns: steal_ns(cpu) }
     var save_at: *u64 = @sched_idle_ksp[cpu]
     if prev >= 0
-        save_at = @(*proc_at(prev)).ksp
+        save_at = @proc_ctx(prev).ksp
         proc_run_stop(prev, stamp)
     if next < 0
         proc_set_current(-1)
@@ -220,13 +228,17 @@ fn sched_switch_to(next: i32)
     proc_set_current(next)
     proc_run_start(next, stamp)
     stretch_switch(cpu, now, next, p.pid)
-    if p.pml4 != vmm_get_current_pml4()
-        vmm_switch_pml4(p.pml4)
+    # One that left its space, on its way out, runs on the kernel's.
+    let own: u64 = proc_pml4(next)
+    let pml4: u64 = if own == 0 then vmm_kernel_pml4() else own
+    if pml4 != vmm_get_current_pml4()
+        vmm_switch_pml4(pml4)
         sched_counts[cpu].cr3_switches = sched_counts[cpu].cr3_switches + 1
-    sched_use_kstack(next)
-    fs_process_select(p.pid)
+    let ctx: *ExecContext = proc_ctx(next)
+    sched_use_kstack(ctx)
+    fs_select_table(proc_fds(next), p.pid)
     sched_counts[cpu].switches = sched_counts[cpu].switches + 1
-    sched_switch(save_at, p.ksp)
+    sched_switch(save_at, ctx.ksp)
 
 # The idle context's loop: the CPU-level sleep of SMP_USER.md §4. IF=0
 # but for the hlt and the windows between the poll's looks. The re-check
@@ -236,8 +248,10 @@ fn sched_switch_to(next: i32)
 fn sched_idle_main()
     let cpu: i32 = cpu_index()
     while true
-        # The process that just left this CPU for another (sched_move).
+        # The process that just left this CPU for another (sched_move), or
+        # for good (sched_exit).
         sched_finish_move(cpu)
+        sched_finish_exit(cpu)
         sched_ap_tick_update(cpu)
         sched_deadline_arm(cpu)
         # The detach timeout for holders whose waits do not sweep:
@@ -315,7 +329,7 @@ fn sched_finish_move(cpu: i32)
     let to: i32 = sched_move_to[cpu]
     let p: *Proc = proc_at(slot)
     # Its space leaves this CPU: only the CPU a process is on loads it (§3).
-    if vmm_get_current_pml4() == p.pml4
+    if vmm_get_current_pml4() == proc_pml4(slot)
         vmm_load_kernel_pml4()
     proc_set_on(slot, to)
     var kind: u32 = MBOX_RETURN
@@ -325,6 +339,16 @@ fn sched_finish_move(cpu: i32)
     msg.pid = p.pid
     sched_moves_out[cpu] = sched_moves_out[cpu] + 1
     mbox_post(to, msg)
+
+# On the idle context, after the process in sched_exit_slot left its stack
+# for good: its parent may collect it, on any CPU, and its slot and stack
+# may serve another.
+fn sched_finish_exit(cpu: i32)
+    let held: i32 = sched_exit_slot[cpu]
+    if held == 0
+        return
+    sched_exit_slot[cpu] = 0
+    proc_exit_finish(held - 1)
 
 # A pick away from the tick, on CPU `cpu`, the process it gives back not yet
 # switched to: a process that arrived here and is owed the CPU after the job
@@ -373,6 +397,12 @@ pub fn sched_return_home()
     let me: i32 = proc_current_slot()
     if me >= 0
         sched_move(proc_home(me))
+
+# VISIT: the running process goes to CPU `to`, a started one, to build a
+# child there. Returns on it. A no-op when already there; sched_return_home
+# ends the visit.
+pub fn sched_visit(to: i32)
+    sched_move(to)
 
 # The moves CPU `cpu` sent (FORWARDs from an AP, RETURNs from the BSP).
 pub fn sched_moves_out_count(cpu: i32) -> u64
@@ -476,9 +506,9 @@ fn sched_kernel_frame(top: u64, entry: fn()) -> u64
 # Build a kernel thread's first frame on slot's kernel stack: the first
 # switch to the slot enters `entry`, in ring 0 with IF=0. It never returns.
 pub fn sched_prepare_kernel(slot: i32, entry: fn())
-    let p: *Proc = proc_at(slot)
-    p.ksp = sched_kernel_frame(kstack_top(slot), entry)
-    simd_reset_slot(slot)
+    let ctx: *ExecContext = proc_ctx(slot)
+    ctx.ksp = sched_kernel_frame(kstack_top(ctx.stack), entry)
+    simd_reset_slot(ctx.stack)
 
 # Make this CPU's idle context, entered at sched_idle_main on its idle stack.
 fn sched_make_idle(cpu: i32)
@@ -498,7 +528,7 @@ pub fn sched_start(slot: i32)
     if sched_running[cpu]
         return
     sched_make_idle(cpu)
-    sched_use_kstack(slot)
+    sched_use_kstack(proc_ctx(slot))
     lapic_timer_start(SCHED_HZ)
     sched_running[cpu] = true
     cpu_map_mark_cpu_started(cpu)
@@ -579,16 +609,18 @@ pub fn sched_block()
     if was
         enable_interrupts()
 
-# The caller has exited (proc_exit_current: a zombie, or a free slot): it
-# leaves for this CPU's idle context, which runs whatever is runnable.
-# Never returns; nothing switches back to an exited process, and nothing
-# runs on its stack again.
+# The caller has begun to exit (proc_exit_begin): it leaves for this CPU's
+# idle context, which finishes the exit and runs whatever is runnable.
+# Never returns; nothing switches back to an exited process.
 pub fn sched_exit()
     disable_interrupts()
     let cpu: i32 = cpu_index()
     if sched_idle_made[cpu]
+        sched_exit_slot[cpu] = proc_current_slot() + 1
         sched_switch_to(-1)
-    # No idle context (an exit before sched_start ever ran): as before.
+    # No idle context: an exit before sched_start ever ran. One CPU runs, and
+    # it takes no slot before the switch below.
+    proc_exit_finish(proc_current_slot())
     while true
         let next: i32 = proc_pick_next(rdtsc())
         if next < 0
@@ -676,7 +708,8 @@ fn sched_tick_global(from_user: bool)
 # into proc_first_entry, which pops the user frame and irets. The first
 # switch to the slot then enters the program.
 pub fn sched_prepare_user(slot: i32, entry: u64, user_rsp: u64, arg0: u64, arg1: u64, arg2: u64)
-    let top: u64 = kstack_top(slot)
+    let ctx: *ExecContext = proc_ctx(slot)
+    let top: u64 = kstack_top(ctx.stack)
     let frame: *u64 = (top - FRAME_WORDS * 8) as *u64
     var i: u64 = 0
     while i < FRAME_WORDS
@@ -697,16 +730,15 @@ pub fn sched_prepare_user(slot: i32, entry: u64, user_rsp: u64, arg0: u64, arg1:
         i = i + 1
     *sw = KERNEL_RFLAGS
     *(sw + SWITCH_RET) = proc_first_entry as u64
-    let p: *Proc = proc_at(slot)
-    (*p).ksp = sw as u64
+    ctx.ksp = sw as u64
     # The first entry XRSTORs this area: it must be the INIT state, not
     # whatever the slot's previous process left.
-    simd_reset_slot(slot)
+    simd_reset_slot(ctx.stack)
 
 # Where slot's prepared user frame (sched_prepare_user) enters the program:
 # its first instruction, until the first switch to the slot runs it.
 pub fn sched_user_entry(slot: i32) -> u64
-    let frame: *u64 = (kstack_top(slot) - FRAME_WORDS * 8) as *u64
+    let frame: *u64 = (kstack_top(proc_ctx(slot).stack) - FRAME_WORDS * 8) as *u64
     *(frame + FRAME_RIP)
 
 # How many times sched_tick has preempted a process for another (the

@@ -1,0 +1,60 @@
+# epoch: when memory unlinked from a lock-free structure may be reused
+# (docs/SMP_SCALE.md section 3, principle 2).
+#
+#   reader: 1. enter: publish the global epoch in this CPU's word, with a
+#              locked exchange, so no read of the structure comes before it.
+#           2. read; never sleep, and keep no pointer past the leave.
+#           3. leave: put back what the word held.
+#   writer: 1. unlink the memory, so no new reader finds it.
+#           2. epoch_retire: move the global epoch on, and keep the epoch
+#              that ended with the memory.
+#           3. reuse the memory once epoch_passed says so.
+#
+# A reader that could have found the memory loaded the global epoch before
+# step 2 moved it, so its word is at most the retired epoch until it leaves.
+# One that loads the old epoch but publishes it only after the writer looked
+# reads the structure after the unlink, and does not find the memory.
+#
+# An interrupt may read inside a read: its enter finds the word set and
+# leaves it as it was, so the outer read stays covered.
+
+import arch.x86_64.cpu_map { MAX_CPUS }
+
+extern fn cpu_index() -> i32
+
+# The epoch readers enter now, less one: zeroed memory is a valid start.
+var g_epoch: u64 = 0
+# The epoch each CPU's outermost read entered, by CPU index; 0 for none.
+var g_reading: [64]u64
+
+# What epoch_enter found: give it back to epoch_leave.
+pub struct EpochGuard
+    held: u64
+
+# An epoch that ended when some memory was unlinked.
+pub struct Retired
+    epoch: u64
+
+# This CPU reads lock-free structures until epoch_leave. It must not sleep
+# or change CPU in between.
+pub fn epoch_enter() -> EpochGuard
+    let word: *u64 = @g_reading[cpu_index()]
+    let held: u64 = atomic_load(word)
+    if held == 0
+        atomic_xchg(word, atomic_load(@g_epoch) + 1)
+    EpochGuard { held: held }
+
+pub fn epoch_leave(g: EpochGuard)
+    atomic_store(@g_reading[cpu_index()], g.held)
+
+# The caller has unlinked some memory: the stamp to keep with it.
+pub fn epoch_retire() -> Retired
+    Retired { epoch: atomic_fetch_add(@g_epoch, 1) + 1 }
+
+# No reader can still hold memory retired at `r`.
+pub fn epoch_passed(r: Retired) -> bool
+    for cpu in 0..MAX_CPUS
+        let reading: u64 = atomic_load(@g_reading[cpu])
+        if reading != 0 and reading <= r.epoch
+            return false
+    true

@@ -25,8 +25,8 @@ apart:
 * stacks: for each CPU in kernel mode, its RIP and up to STACK_FRAMES
   return addresses from the RBP chain, symbolised: the loop a busy CPU is in.
 
-The image has no type information, so PROC_LAYOUT pins where proc/table.ritz's
-Proc fields are; test/test_proc_layout.ritz fails when the struct moves.
+The image has no type information, so PROC_LAYOUT pins where the fields of
+proc/table.ritz's ProcObject are; test/test_proc_layout.ritz fails when the struct moves.
 
 Usage: stall_dump.py KERNEL_ELF MONITOR_SOCKET [--cpus N] [--gap SECONDS]
 Exit 0 after a dump, 1 when the monitor or the symbols could not be read.
@@ -45,17 +45,18 @@ import time
 from dataclasses import dataclass
 from typing import Protocol
 
-# proc/table.ritz's Proc: byte offsets of the fields read here, and the
-# stride between slots. Checked by test/test_proc_layout.ritz.
+# proc/table.ritz's ProcObject, a Proc and its ExecContext, which a slot's
+# word in proc_objects points at: byte offsets of the fields read here, and
+# its size. Checked by test/test_proc_layout.ritz.
 PROC_LAYOUT = {
     "pid": 0,
-    "word": 8,
-    "block": 20,
-    "home": 64,
-    "on": 68,
-    "name": 76,
-    "name_len": 108,
-    "stride": 816,
+    "name": 72,
+    "name_len": 104,
+    "word": 752,
+    "home": 780,
+    "on": 784,
+    "block": 796,
+    "size": 856,
 }
 PROC_NAME_MAX = 32
 
@@ -66,7 +67,7 @@ BLOCKS = {0: "none", 1: "child", 2: "tty", 3: "irq", 4: "wait", 5: "pipe", 6: "p
 
 # The kernel globals read, by their unmangled name.
 SYMBOLS = (
-    "procs",
+    "proc_objects",
     "proc_cur_by_cpu",
     "irq_cpu_counts",
     "irq_vector_counts",
@@ -80,7 +81,7 @@ SYMBOLS = (
     "proc_rank_to_beat",
     "proc_repick",
     "pc_idle",
-    "proc_next_pid",
+    "proc_pids",
     "page_waits",
 )
 
@@ -161,30 +162,43 @@ class Slot:
     used: int | None = None     # proc_slot_used[index], when it was read
 
 
-def decode_procs(buf: bytes, used: list[int] | None = None) -> list[Slot]:
-    """Every slot in `buf` (the procs array) whose state is not free, with
-    its `used` word (proc_slot_used) when given."""
+def decode_proc(index: int, p: bytes, used: int | None = None) -> Slot | None:
+    """Slot `index`, from the ProcObject bytes `p` its word points at and its
+    `used` word (proc_slot_used) when given; None when its state is free."""
     lay = PROC_LAYOUT
+    word = int.from_bytes(p[lay["word"]:lay["word"] + 8], "little")
+    state = word & 0xFFFFFFFF
+    if state == 0:
+        return None
+    name_len = min(p[lay["name_len"]], PROC_NAME_MAX)
+    return Slot(
+        index=index,
+        pid=int.from_bytes(p[lay["pid"]:lay["pid"] + 8], "little"),
+        state=state,
+        generation=word >> 32,
+        block=p[lay["block"]],
+        home=int.from_bytes(p[lay["home"]:lay["home"] + 4], "little", signed=True),
+        on=int.from_bytes(p[lay["on"]:lay["on"] + 4], "little"),
+        name=p[lay["name"]:lay["name"] + name_len].decode(errors="replace"),
+        used=used,
+    )
+
+
+def read_slots(mon: HmpRunner, syms: dict[str, Symbol]) -> list[Slot]:
+    """Every slot whose state is not free. A slot no process ever took has no
+    object."""
+    objects = read_symbol(mon, syms["proc_objects"])
+    used = ints(read_symbol(mon, syms["proc_slot_used"]), 4, syms["proc_slot_used"].size // 4)
     slots = []
-    for i in range(len(buf) // lay["stride"]):
-        p = buf[i * lay["stride"]:(i + 1) * lay["stride"]]
-        word = int.from_bytes(p[lay["word"]:lay["word"] + 8], "little")
-        state = word & 0xFFFFFFFF
-        if state == 0:
+    for i, addr in enumerate(ints(objects, 8, len(objects) // 8)):
+        if addr == 0:
             continue
-        name_len = min(p[lay["name_len"]], PROC_NAME_MAX)
-        name = p[lay["name"]:lay["name"] + name_len].decode(errors="replace")
-        slots.append(Slot(
-            index=i,
-            pid=int.from_bytes(p[lay["pid"]:lay["pid"] + 8], "little"),
-            state=state,
-            generation=word >> 32,
-            block=p[lay["block"]],
-            home=int.from_bytes(p[lay["home"]:lay["home"] + 4], "little", signed=True),
-            on=int.from_bytes(p[lay["on"]:lay["on"] + 4], "little"),
-            name=name,
-            used=used[i] if used is not None and i < len(used) else None,
-        ))
+        p = read_symbol(mon, Symbol(addr, PROC_LAYOUT["size"]))
+        if len(p) < PROC_LAYOUT["size"]:
+            continue
+        slot = decode_proc(i, p, used[i] if i < len(used) else None)
+        if slot is not None:
+            slots.append(slot)
     return slots
 
 
@@ -346,12 +360,11 @@ def kernel_state(elf: str, mon: HmpRunner, cpus: int, gap: float) -> list[str]:
 
 
 def scheduling_lines(mon: HmpRunner, syms: dict[str, Symbol], cpus: int) -> list[str]:
-    """proc_next_pid, every live slot, then each CPU's scheduler words, as
-    read now."""
-    next_pid = ints(read_symbol(mon, syms["proc_next_pid"]), 8, 1)
-    head = [f"proc_next_pid {next_pid[0] if next_pid else '?'}"]
-    used = ints(read_symbol(mon, syms["proc_slot_used"]), 4, syms["proc_slot_used"].size // 4)
-    slots = decode_procs(read_symbol(mon, syms["procs"]), used)
+    """The first pid no CPU has taken, every live slot, then each CPU's
+    scheduler words, as read now."""
+    next_batch = ints(read_symbol(mon, syms["proc_pids"], 8), 8, 1)
+    head = [f"proc_pids next_batch {next_batch[0] if next_batch else '?'}"]
+    slots = read_slots(mon, syms)
     lines = format_slots(slots)
     lines += format_page_waits(slots, read_symbol(mon, syms["page_waits"]))
     st = PerCpu(
