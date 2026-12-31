@@ -24,7 +24,7 @@
 #                                  # overlap needs control
 #     drain_ms = 2000              # overlap: how long the old build has to
 #                                  # finish once drained, 1 to 600000;
-#                                  # with swap = "overlap", 1 to 5000
+#                                  # with swap = "overlap" or idle_ms, 1 to 5000
 #     cpu = "any"                  # any | service: marked a service, on a CPU
 #                                  # of its own where there is one, and run
 #                                  # ahead of what is not marked. Only the
@@ -37,6 +37,11 @@
 #                                  # spawn past it fails with Again
 #     serves = ["resolver"]        # the service names it may serve, one seed
 #                                  # each (ritzlib.service)
+#     start = "boot"               # boot | demand: started by the first client
+#                                  # that connects to a name it serves
+#                                  # (docs/SUPERVISOR.md section 18)
+#     idle_ms = 0                  # demand, with control: stopped after this
+#                                  # long with no client, at most a day; 0 never
 #
 #     [[cap]]
 #     kind = "namespace"           # namespace | channel | resolver | device | queue | vf |
@@ -113,6 +118,11 @@ impl SwapMode
             Overlap => "overlap"
             StopStart => "stop-start"
 
+# What starts the service, beside a request and a service that needs it.
+pub enum StartMode
+    Boot                        # svcd's own start
+    Demand                      # the first connect to a name it serves
+
 # How the kernel schedules the service.
 pub enum CpuShare
     Any                         # as any other process
@@ -180,6 +190,8 @@ pub struct Manifest
     drain_ms: i64               # an overlap swap: how long the old build has to finish
     cpu: CpuShare
     limits: JobLimits           # what svcd puts on its job
+    start: StartMode
+    idle_ms: i64                # on demand: how long without a client stops it; 0 never
 
 impl CapKind
     # Whether a grant of this kind reaches what one of `other` does: the same
@@ -244,8 +256,17 @@ impl Manifest
             requires: owned_texts(@self.requires), restart: self.restart, managed: self.managed,
             caps: self.caps.clone(), names: names, spawns: self.spawns, logins: self.logins,
             control: self.control, health_ms: self.health_ms, swap: self.swap,
-            drain_ms: self.drain_ms, cpu: self.cpu, limits: self.limits,
+            drain_ms: self.drain_ms, cpu: self.cpu, limits: self.limits, start: self.start,
+            idle_ms: self.idle_ms,
         }
+
+    # The names in its `serves`: views into the manifest.
+    pub fn served_names(self: @Manifest) -> Vec<StrView>
+        var served: Vec<StrView> = vec_new<StrView>()
+        for i in 0..self.names.len()
+            if (self.names[i].rights & CAP_RIGHT_SERVE) != 0
+                served.push(self.names[i].name.as_view())
+        served
 
     # Every right this manifest's caps of `kind`'s reach hold, together;
     # None when it has none of them.
@@ -286,6 +307,8 @@ pub enum ManifestError
     TooManyCaps(i64)                    # how many seeds the manifest asks for
     OutOfRange(StrView, i64)            # a limit's key, and the value outside its range
     OverlapWithoutControl               # swap = "overlap" with no control page to drain it on
+    DemandWithoutName                   # start = "demand" with no name to connect to
+    IdleNotAllowed                      # idle_ms without start = "demand" and a control page
     LoginsNotAllowed(String)            # `logins = true` on a service not in LOGIN_SERVICES
 
 impl ManifestError
@@ -319,6 +342,10 @@ impl ManifestError
             OutOfRange(k, v) => format_into(@&out, "`{k} = {v}` is out of range")
             OverlapWithoutControl =>
                 format_into(@&out, "`swap = \"overlap\"` needs `control = true`")
+            DemandWithoutName =>
+                format_into(@&out, "`start = \"demand\"` needs a name in `serves`")
+            IdleNotAllowed =>
+                format_into(@&out, "`idle_ms` needs `start = \"demand\"` and `control = true`")
             LoginsNotAllowed(n) =>
                 format_into(@&out, "`{n.as_view()}` may not start login sessions: only ")
                 for i in 0..LOGIN_SERVICES.len
@@ -493,13 +520,20 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
         None => 0
     let control: bool = flag_of(@doc, "control")?
     var names: Vec<NameGrant> = served_names(@doc)?
+    let start: StartMode = start_of(@doc)?
+    if start == StartMode.Demand and names.len() == 0
+        return Err(ManifestError.DemandWithoutName)
+    let idle_ms: i64 = integer_in(@doc, "idle_ms", 0, IDLE_MS_MAX)?.unwrap_or(0)
+    if idle_ms > 0 and (start != StartMode.Demand or not control)
+        return Err(ManifestError.IdleNotAllowed)
     let beside: i64 = names.len() + seeds_beside(spawns) + sources + seeds_beside(control)
     let caps: Vec<CapGrant> = caps_of(@doc, beside, @&names)?
     let health_ms: i64 = health_ms_of(@doc)?
     let swap: SwapMode = swap_of(@doc)?
     if swap == SwapMode.Overlap and not control
         return Err(ManifestError.OverlapWithoutControl)
-    let drain_max: i64 = if swap == SwapMode.Overlap then OVERLAP_DRAIN_MS_MAX else DRAIN_MS_MAX
+    let awaited: bool = swap == SwapMode.Overlap or idle_ms > 0
+    let drain_max: i64 = if awaited then OVERLAP_DRAIN_MS_MAX else DRAIN_MS_MAX
     let drain_ms: i64 = integer_in(@doc, "drain_ms", 1, drain_max)?.unwrap_or(DRAIN_MS_DEFAULT)
     let args: Vec<String> = texts_of(@doc, "args")?
     let after: Vec<String> = names_of(@doc, "after")?
@@ -529,6 +563,8 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
         drain_ms: drain_ms,
         cpu: cpu,
         limits: limits,
+        start: start,
+        idle_ms: idle_ms,
     })
 
 # The seeds a flag that is set takes beside the [[cap]] tables.
@@ -540,7 +576,8 @@ fn is_manifest_key(key: StrView) -> bool
         key.eq("managed") or key.eq("cap") or key.eq("spawns") or key.eq("logins") or
         key.eq("control") or key.eq("cpu") or key.eq("memory_mib") or key.eq("cpu_weight") or
         key.eq("procs_max") or key.eq("after") or key.eq("wants") or key.eq("requires") or
-        key.eq("serves") or key.eq("health_ms") or key.eq("swap") or key.eq("drain_ms")
+        key.eq("serves") or key.eq("health_ms") or key.eq("swap") or key.eq("drain_ms") or
+        key.eq("start") or key.eq("idle_ms")
 
 # The text at `key`: Missing when absent, WrongType when not text.
 fn required_text(doc: @TomlDocument, key: StrView) -> Result<StrView, ManifestError>
@@ -613,6 +650,15 @@ fn restart_of(doc: @TomlDocument) -> Result<RestartPolicy, ManifestError>
         return Ok(RestartPolicy.Never)
     Err(ManifestError.BadValue("restart", string_from(word)))
 
+fn start_of(doc: @TomlDocument) -> Result<StartMode, ManifestError>
+    let word: StrView = match doc.get("start")
+        Some(v) => text_of(v, "start")?
+        None => return Ok(StartMode.Boot)
+    match word
+        "boot" => Ok(StartMode.Boot)
+        "demand" => Ok(StartMode.Demand)
+        _ => Err(ManifestError.BadValue("start", string_from(word)))
+
 fn swap_of(doc: @TomlDocument) -> Result<SwapMode, ManifestError>
     let word: StrView = match doc.get("swap")
         Some(v) => text_of(v, "swap")?
@@ -656,9 +702,11 @@ const HEALTH_MS_DEFAULT: i64 = 5000
 const HEALTH_MS_MAX: i64 = 600000
 const DRAIN_MS_DEFAULT: i64 = 2000
 const DRAIN_MS_MAX: i64 = 600000
+const IDLE_MS_MAX: i64 = 86_400_000
 # How long svcd waits for a new build's Activate, in ms.
 pub const ACTIVATE_LIMIT_MS: i64 = 5000
-# An overlap swap's longest drain, in ms. A client that connects after the
+# The longest drain of an overlap swap or an idle stop, in ms: svcd waits
+# for it, and so do the clients. A client that connects after the
 # handover waits on the standby through the drain, the old job's end and
 # the Activate; the drain and the Activate limit together take
 # ritzlib.service_conn's RECONNECT_PATIENCE_MS (SUPERVISOR 7.1).
