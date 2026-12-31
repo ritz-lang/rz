@@ -107,6 +107,7 @@ RESOLVE = "projects/ritz/resolve.py"
 RZ = "rz0"
 INDIUM = "projects/indium/tools/indium_build.py"
 RZ_MANIFEST = "projects/rz/lib/manifest_extract.ritz"
+SHIP_RULE = "projects/rz/src/ship_rule.ritz"
 
 # A retired `sources` spelling's error (PACKAGE_SCHEMA.moved_from).
 _MOVED_SOURCES = ("`sources` belongs in [package] (AGAST #3894): move it "
@@ -379,6 +380,12 @@ PACKAGE_SCHEMA = Table(
             "[workspace.exclude] ships only if it has this table "
             "(projects/indium/docs/DISTRIBUTION.md section 5).",
             {
+                "apps": Value(STRING_LIST, "Its Prism apps, each a line of "
+                              "the session's registry "
+                              "(projects/prism/src/broker/registry.ritz): "
+                              "`rz package` ships them at "
+                              "`/etc/prism/apps/<package>.conf`.",
+                              (f"{SHIP_RULE}::shipped_apps",)),
                 "dir": Value(STRING, "The image directory its binaries go "
                              "in: `/bin` or `/test`.",
                              (f"{INDIUM}::package_rule",), default='"/bin"'),

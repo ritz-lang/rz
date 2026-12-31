@@ -191,6 +191,11 @@
 # changes the account's personal phrase, and the prompt shows the new one
 # after the next login. The last elevated command powers the machine off.
 #
+# The installed stage boots the split session with a registry that has no
+# calc, on a system whose installed record has calc's package and whose
+# /etc/prism/apps has its app file: Alt+` and `calc` must list it and start
+# it, and it must work as the apps stage's does (prism_m1.py installed).
+#
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds each boot may take on KVM (default 120;
@@ -220,7 +225,9 @@
 #                        steven: the arrow keeps its pace), split (`-- mode=
 #                        prism-v2`), elevate (the split session: `sudo`
 #                        in the terminal through the trusted prompt,
-#                        granted, run, revoked), apps (the split session's
+#                        granted, run, revoked), installed (calc, which
+#                        only its installed package registers, launched),
+#                        apps (the split session's
 #                        app checks in one login, PRISM_APPS),
 #                        prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
@@ -321,7 +328,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate apps prismd home home-move home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate installed apps prismd home home-move home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
@@ -411,7 +418,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate apps home-write home-read home-move; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate installed apps home-write home-read home-move; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -437,6 +444,9 @@ cleanup() {
         fi
         if [ -e "$WORK/elevate-serial.log" ]; then
             cp "$WORK/elevate-serial.log" "$KEEP_WORK/prism-elevate-serial.log"
+        fi
+        if [ -e "$WORK/installed-serial.log" ]; then
+            cp "$WORK/installed-serial.log" "$KEEP_WORK/prism-installed-serial.log"
         fi
         if [ -e "$WORK/vkcube-window-serial.log" ]; then
             cp "$WORK/vkcube-window-serial.log" "$KEEP_WORK/prism-vkcube-window-serial.log"
@@ -735,6 +745,12 @@ ELEVATE_ESP="$WORK/elevate-esp"
 on_volume "$ELEVATE_ESP" "${qemu_machine[@]}"
 qemu_elevate=("${ON_VOLUME[@]}")
 
+# The installed boot: its registry has no calc, and its installed record has
+# calc's package.
+INSTALLED_ESP="$WORK/installed-esp"
+on_volume "$INSTALLED_ESP" "${qemu_machine[@]}"
+qemu_installed=("${ON_VOLUME[@]}")
+
 # One boot: name, then the -serial argument. Prints prism_session.py's
 # `FRAME <seconds>` when the splash is up, `LOGIN one field under the
 # wordmark` when the login is up, `WALLPAPER behind the terminal` with the
@@ -906,6 +922,21 @@ boot_elevate() {
     python3 "$SCRIPT_DIR/prism_m1.py" elevate --qmp "$dir/qmp.sock" \
         --serial "$WORK/elevate-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 3 / 2))" -- \
         qemu-system-x86_64 -audio none "${qemu_elevate[@]}" -display none
+}
+
+# The split session on a system calc's package is installed in, and calc
+# started from the launcher (prism_m1.py installed).
+boot_installed() {
+    local dir="$WORK/installed"
+    mkdir -p "$dir"
+    python3 "$SCRIPT_DIR/installed_app.py" "$PROJECTS_DIR/calc/ritz.toml" "$dir/etc" || return 1
+    image_volume "$INSTALLED_ESP" "-- mode=prism-v2" \
+        --file "$SCRIPT_DIR/installed_apps.conf:/etc/prism/apps.conf" \
+        --file "$dir/etc/prism/apps/calc.conf:/etc/prism/apps/calc.conf" \
+        --file "$dir/etc/packages/installed.toml:/etc/packages/installed.toml" || return 1
+    python3 "$SCRIPT_DIR/prism_m1.py" installed --qmp "$dir/qmp.sock" \
+        --serial "$WORK/installed-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        qemu-system-x86_64 -audio none "${qemu_installed[@]}" -display none
 }
 
 # The split session to its first prompt, then the parts PRISM_APPS names, in
@@ -1795,6 +1826,18 @@ stage_elevate() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: sudo in the Prism terminal went through the trusted prompt: granted, run and revoked; no client drew above it or saw its keys; a phrase changed in the session shows on it after the next login"
+}
+
+stage_installed() {
+    local rc=0
+    boot_installed || rc=1
+    boot_times installed "$WORK/installed-serial.log"
+    if [ "$rc" -ne 0 ] && [ -f "$WORK/installed-serial.log" ]; then
+        echo "----- installed boot serial log (tail) -----" >&2
+        tail -60 "$WORK/installed-serial.log" | sed 's/^/  installed: /' >&2
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: an app only its installed package registers was listed in the launcher and launched"
 }
 
 stage_prismd() {

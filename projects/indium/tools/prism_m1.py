@@ -3989,6 +3989,30 @@ def elevate(args: argparse.Namespace) -> int:
         print(state.timeline.report(state.shots))
 
 
+def installed(args: argparse.Namespace) -> int:
+    """calc, which only an installed package registers, started from the
+    launcher."""
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    qemu = state.qemu
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        for leg in (_to_prompt, _launch_calc):
+            if not leg(state, qmp):
+                return EXIT_FAIL
+        print("PASS: the launcher listed the installed package's app and started it")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        qemu.kill()
+        qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
 def _serial_since(state: Watch, since: int) -> str:
     return _serial(state.serial_path)[since:]
 
@@ -6686,6 +6710,8 @@ def main(argv: list[str]) -> int:
     _live_args(w)
     el = sub.add_parser("elevate", help="boot QEMU to a prompt and elevate commands with sudo")
     _live_args(el)
+    ins = sub.add_parser("installed", help="boot QEMU to a prompt and start an installed package's app")
+    _live_args(ins)
     parts = sub.add_parser("apps", help="boot QEMU to a prompt and run the session's app checks in one login")
     parts.add_argument("--parts", default=" ".join(APP_PARTS), help="which, in order (default: %(default)s)")
     parts.add_argument("--bin-dir", required=True, help="the staged /bin the image was packed from")
@@ -6714,6 +6740,8 @@ def main(argv: list[str]) -> int:
         ap.error(f"{args.cmd} needs -- QEMU ARGV")
     if args.cmd == "elevate":
         return elevate(args)
+    if args.cmd == "installed":
+        return installed(args)
     if args.cmd == "apps":
         return apps(args)
     if args.cmd == "linux":

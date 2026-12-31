@@ -2,7 +2,8 @@
 # `rz package <pkg> --describe`.
 #
 # Builds the release of what the package ships in Indium (src.ship_rule),
-# strips each /bin program as the image does, and writes
+# strips each /bin program as the image does, adds the registry lines of its
+# Prism apps, and writes
 # `<name>-<version>.rzpkg` (projects/indium/docs/PACKAGES.md section 2): a
 # ustar archive of the package's index, then each file under `files/` at its
 # install path. The index is harland's svc/src/pkg_index.ritz format 1, with
@@ -50,7 +51,7 @@ import src.package_record {
     LocalBuilds, RecordError, SourceFile, SourceRoots, TreeFacts, UnitInputs, local_builds_parse,
     package_sequence, package_version, tree_key, workspace_relative,
 }
-import src.ship_rule { ShipError, Shipped, shipped_bins }
+import src.ship_rule { ShipError, Shipped, shipped_apps, shipped_bins }
 import src.ustar { TarMember, UstarError, ustar_bytes }
 import src.workspace { resolve_project_in }
 
@@ -61,6 +62,9 @@ pub const PROFILE: StrView = "release"   # what a package is built with
 const SIGNER_SCHEME: StrView = "file:"
 # The local build counter, beside the developer's release key.
 const COUNTER_NAME: StrView = "local-builds"
+# Where the session looks for the apps of an installed package
+# (projects/prism/src/broker/installed_apps.ritz).
+const APPS_DIR: StrView = "/etc/prism/apps"
 const EXIT_FAILED: i32 = 1
 # The hash of a file no build has made.
 const NOT_BUILT: [32]u8 = [0; 32]
@@ -298,6 +302,9 @@ pub fn describe_at<H: PackageHost>(host: @H, dir: StrView,
     for i in 0..plan.units.len()
         let unit: @ShippedUnit = @plan.units[i]
         list_unit(@&listed, unit, NOT_BUILT, facts.toolchain.as_view())
+    match apps_file(@plan.manifest)
+        Some(apps) => list_apps(@&listed, @apps, NOT_BUILT, facts.toolchain.as_view())
+        None => pass
     let index: PackageIndex = index_of(@plan, @facts, host.built_on(), 0, listed)?
     index_text(@index)
 
@@ -312,7 +319,7 @@ pub fn package_at<H: PackageHost>(host: @H, dir: StrView, workspace: StrView,
     let local: i64 = match req.signing
         Some(signing) => next_local_build(signing.key, facts.count)?
         None => 0
-    let contents: Contents = package_contents(@plan.units, @built, facts.toolchain.as_view())?
+    let contents: Contents = package_contents(@plan, @built, facts.toolchain.as_view())?
     let index: PackageIndex = index_of(@plan, @facts, host.built_on(), local, contents.listed)?
     let text: String = index_text(@index)?
 
@@ -422,21 +429,29 @@ struct Contents
     files: Vec<PackedFile>
     listed: Vec<PackageFile>
 
-# The files `units` ship from the programs `built`, each with the unit key
-# it has under the toolchain whose source key is `toolchain`.
-fn package_contents(units: @Vec<ShippedUnit>, built: @Vec<Built>,
+# The files `plan`'s package ships: its programs, from `built`, and its apps'
+# registry lines. Each has the unit key it has under the toolchain whose
+# source key is `toolchain`.
+fn package_contents(plan: @PackagePlan, built: @Vec<Built>,
                     toolchain: StrView) -> Result<Contents, PackageError>
     var files: Vec<PackedFile> = vec_new<PackedFile>()
     var listed: Vec<PackageFile> = vec_new<PackageFile>()
-    for i in 0..units.len()
-        let unit: @ShippedUnit = @units[i]
+    for i in 0..plan.units.len()
+        let unit: @ShippedUnit = @plan.units[i]
         let program: StrView = program_of(built, unit.shipped.bin.as_view())?
         let data: Vec<u8> = program_bytes(program, unit.shipped.stripped)?
         let digest: [32]u8 = sha256_digest(span_from_vec<u8>(@data))
         list_unit(@&listed, unit, digest, toolchain)
-        add_file(@&files, unit.shipped.path.as_view(), @data)
+        add_file(@&files, unit.shipped.path.as_view(), FileMode.Exec, @data)
         for j in 0..unit.shipped.aliases.len()
-            add_file(@&files, unit.shipped.aliases[j].as_view(), @data)
+            add_file(@&files, unit.shipped.aliases[j].as_view(), FileMode.Exec, @data)
+    match apps_file(@plan.manifest)
+        Some(apps) =>
+            let data: Vec<u8> = vec_from_span<u8>(apps.lines.as_view().as_bytes())
+            let digest: [32]u8 = sha256_digest(span_from_vec<u8>(@data))
+            list_apps(@&listed, @apps, digest, toolchain)
+            add_file(@&files, apps.path.as_view(), FileMode.Data, @data)
+        None => pass
     Ok(Contents { files: files, listed: listed })
 
 # List `unit`'s path and aliases, each with the hash `digest` and the unit
@@ -447,13 +462,36 @@ fn list_unit(listed: @&Vec<PackageFile>, unit: @ShippedUnit, digest: [32]u8, too
         stanza: unit.stanza.as_view(), sources: @unit.sources,
     }
     let key: [32]u8 = inputs.key()
-    list_file(listed, unit.shipped.path.as_view(), digest, key)
+    list_file(listed, unit.shipped.path.as_view(), FileMode.Exec, digest, key)
     for i in 0..unit.shipped.aliases.len()
-        list_file(listed, unit.shipped.aliases[i].as_view(), digest, key)
+        list_file(listed, unit.shipped.aliases[i].as_view(), FileMode.Exec, digest, key)
 
-fn list_file(listed: @&Vec<PackageFile>, path: StrView, digest: [32]u8, unit: [32]u8)
+# The registry lines of a package's Prism apps, and where they install.
+struct AppsFile
+    path: String
+    lines: String
+
+# The app file `manifest`'s package ships; None when it has no apps.
+fn apps_file(manifest: @Manifest) -> Option<AppsFile>
+    let lines: String = shipped_apps(manifest)?
+    var path: String = string_new()
+    format_into(@&path, "{APPS_DIR}/{manifest.package().name()}.conf")
+    Some(AppsFile { path: path, lines: lines })
+
+# List `apps` with the hash `digest`. Its unit key is of its lines, which are
+# all it is made of.
+fn list_apps(listed: @&Vec<PackageFile>, apps: @AppsFile, digest: [32]u8, toolchain: StrView)
+    let no_sources: Vec<SourceFile> = vec_new<SourceFile>()
+    let inputs: UnitInputs = UnitInputs {
+        toolchain: toolchain, profile: PROFILE, target: GUEST_TRIPLE,
+        stanza: apps.lines.as_view(), sources: @no_sources,
+    }
+    list_file(listed, apps.path.as_view(), FileMode.Data, digest, inputs.key())
+
+fn list_file(listed: @&Vec<PackageFile>, path: StrView, mode: FileMode, digest: [32]u8,
+             unit: [32]u8)
     listed.push(PackageFile {
-        path: string_from(path), digest: digest, mode: FileMode.Exec, unit: Some(unit),
+        path: string_from(path), digest: digest, mode: mode, unit: Some(unit),
     })
 
 # The `.rzpkg` of the index `text` and `files`: the index signed as `req`
@@ -557,8 +595,8 @@ fn program_bytes(path: StrView, stripped: bool) -> Result<Vec<u8>, PackageError>
         return Err(PackageError.TooLarge(string_from(path), data.len()))
     Ok(data)
 
-fn add_file(files: @&Vec<PackedFile>, path: StrView, data: @Vec<u8>)
-    files.push(PackedFile { path: string_from(path), mode: FileMode.Exec, data: data.clone() })
+fn add_file(files: @&Vec<PackedFile>, path: StrView, mode: FileMode, data: @Vec<u8>)
+    files.push(PackedFile { path: string_from(path), mode: mode, data: data.clone() })
 
 fn by_entry_path(_: @&u8, a: @PackageFile, b: @PackageFile) -> Ordering
     a.path.as_view().cmp(b.path.as_view())
