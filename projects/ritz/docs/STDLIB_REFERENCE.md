@@ -168,6 +168,7 @@ itself.
    - [termsession](#termsession) - Raw mode, keys and escape output
    - [term_palette](#term_palette) - The terminal colours every Ritz terminal draws with
    - [timedread](#timedread) - A read that gives up after a timeout
+   - [console_hold](#console_hold) - Read the text console alone, unechoed, for a password prompt (Harland)
    - [input](#input) - Input device records and pointer events (Harland)
    - [argspec](#argspec) - Argument parsing
    - [os.env](#osenv) - Environment variables
@@ -3652,7 +3653,7 @@ filesystem `CAP_RIGHT_READ` (1), `CAP_RIGHT_WRITE` (2), `CAP_RIGHT_EXECUTE`
 (8192) on a service lets its holder observe it. The types a caller asks
 about are `CAP_TYPE_CHANNEL` (2), `CAP_TYPE_NAMESPACE` (7),
 `CAP_TYPE_SERVICE` (10), `CAP_TYPE_POWER` (11), `CAP_TYPE_DISPLAY` (12),
-`CAP_TYPE_CLOCK` (13), `CAP_TYPE_RESOLVER` (14), `CAP_TYPE_HYPERVISOR` (19)
+`CAP_TYPE_CLOCK` (13), `CAP_TYPE_RESOLVER` (14), `CAP_TYPE_INPUT` (15), `CAP_TYPE_HYPERVISOR` (19)
 and `CAP_TYPE_WIFI` (26).
 
 | Method | Signature | Description |
@@ -7113,6 +7114,39 @@ fn byte_within_25ms() -> Result<Option<u8>, Errno>
     match read_timeout(@fd_stdin(), span_from_ptr<u8>(@buf[0], 1), 25)?
         TimedRead.Read(n) => if n == 1 then Ok(Some(buf[0])) else Ok(None)
         TimedRead.TimedOut => Ok(None)
+```
+
+---
+
+### console_hold
+
+**Module**: `ritzlib.console_hold` (Harland; `Err(NoSys)` on Linux)
+
+A password prompt on the text console shares its terminal with the session
+that asked for it. While a process has a `ConsoleHold`, only its reads return
+what is typed, as raw bytes with no echo and no Ctrl-C interrupt; every other
+reader waits. Input typed before the hold, or left unread by it, is dropped.
+It takes an INPUT capability with `CAP_RIGHT_ASSIGN`, which authd has on the
+text console. The kernel ends the hold of a process that exits.
+
+| Item | Signature | Description |
+|------|-----------|-------------|
+| `console_hold` | `fn(fd: @Fd) -> Result<ConsoleHold, Errno>` | Hold the console `fd` is, until the value is dropped. `Err(Busy)` while any process holds it, `Err(Perm)` without the capability, `Err(NotTy)` for another fd |
+
+```ritz
+import ritzlib.console_hold { ConsoleHold, console_hold }
+import ritzlib.errno { Errno }
+import ritzlib.fd { fd_stdin }
+import ritzlib.result { Result }
+import ritzlib.timedread { TimedRead, read_timeout }
+
+# The next key typed within a second, which no other program sees.
+fn secret_key() -> Result<u8, Errno>
+    let hold: ConsoleHold = console_hold(@fd_stdin())?
+    var key: [1]u8 = [0]
+    match read_timeout(@fd_stdin(), @key, 1000)?
+        Read(n) => if n == 1 then Ok(key[0]) else Err(Errno.Pipe)
+        TimedOut => Err(Errno.TimedOut)
 ```
 
 ---

@@ -639,7 +639,7 @@ takes over from it and restarts it when it crashes. `resolvd` restarts itself
 - **v2** (`mode=prism-v2`) separates the parts by capability:
   - `/bin/prismd`, the display server, gets DISPLAY and INPUT;
   - `/bin/prism-session`, the seat, gets the other end of a broker channel
-    (`Ready`, `Connect`, `Revoke`) and CONNECT on authd's two names, for
+    (`Ready`, `Connect`, `Revoke`) and CONNECT on authd's login and seat names, for
     its logins and for the seat line;
   - it runs `/bin/prism-greeter`, which logs a name and password in
     through authd and exits;

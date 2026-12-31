@@ -88,6 +88,7 @@ pub fn main() -> i32
 | `children.ritz` | `ritzlib.children` | Children<C>, a value that takes child values one at a time |
 | `cmp.ritz` | `ritzlib.cmp` | Ordering, the result of a three-way comparison |
 | `command.ritz` | `ritzlib.command` | start a program with its stdin, stdout and stderr |
+| `console_hold.ritz` | `ritzlib.console_hold` | read the text console alone, unechoed, for a password prompt (Harland) |
 | `config.ritz` | `ritzlib.config` | configuration files, overrides first: /run/etc, /var/etc, /etc |
 | `confined.ritz` | `ritzlib.confined` | resolve and open untrusted relative paths under a directory root |
 | `cpu.ritz` | `ritzlib.cpu` | x86_64 instructions: TSC, CPUID, XCR0, pause, barriers, ring, interrupts |

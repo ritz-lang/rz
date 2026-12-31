@@ -1,0 +1,472 @@
+# lib/console_elevation.ritz: who the text console's authority asks, what it
+# grants, and when it takes it back. The console, svcd and the kernel are a
+# FakeConsole a test scripts.
+
+import ritzlib.cap { CAP_RIGHT_EXECUTE, CAP_RIGHT_WRITE, CapHandle }
+import ritzlib.errno { Errno }
+import ritzlib.fs.temp { TempDir }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.service_conn { applied_ids_new }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+
+import lib.account { AccountId, Bundle }
+import lib.authd { Authd, JobId }
+import lib.console_elevation {
+    Asker, ConsoleDesk, ConsoleIo, Made, NoFacts, PROMPT_MS, ServiceFacts, Typed,
+    elevation_asked, elevation_tick,
+}
+import lib.elevate {
+    BACKOFF_MS, ElevateAnswer, ElevateKind, ElevateRefusal, ElevateRequest, ElevateWireError,
+    LOCKOUT_MS, Lifetime, Scope,
+}
+import lib.run_state { RunSession, RunState }
+import lib.throttle { NameFailures }
+import support.fake_host { ADMIN_NAME, ADMIN_PASSWORD, FakeHost, as_admin, staffed_authd }
+
+const LINE: u64 = 77
+const SUDO_PID: u32 = 420
+const HELD: u64 = 9001
+const ALLOWS: u32 = 14
+
+# A console whose keys the test types, and a svcd that supervises `sshd`.
+struct FakeConsole
+    keys: String                # typed, not yet read
+    read: i64
+    ended: bool                 # the console's input is gone
+    held: bool
+    refuse_hold: bool
+    refuse_grant: bool
+    refuse_answer: bool
+    no_svcd: bool
+    shown: String               # all that was shown, in order
+    log: String                 # the audit lines
+    answers: Vec<ElevateAnswer>
+    granted: String             # `service rights pid` of the last grant
+    grants: u64
+    revoked: Vec<u64>           # sources, in order
+
+fn fake_console() -> FakeConsole
+    FakeConsole {
+        keys: string_new(), read: 0, ended: false, held: false, refuse_hold: false,
+        refuse_grant: false, refuse_answer: false, no_svcd: false, shown: string_new(),
+        log: string_new(), answers: vec_new<ElevateAnswer>(), granted: string_new(), grants: 0,
+        revoked: vec_new<u64>(),
+    }
+
+impl ConsoleIo for FakeConsole
+    fn describe(self: @&FakeConsole, service: StrView) -> Result<ServiceFacts, NoFacts>
+        if self.no_svcd
+            return Err(NoFacts.Unreached)
+        var asks: Vec<String> = vec_new<String>()
+        if service.eq("web")                # an install that waits for approval
+            asks.push(string_from("namespace /srv/web read"))
+            asks.push(string_from("resolver connect"))
+            return Ok(ServiceFacts { rights: ALLOWS, words: string_from("install"), asks: asks })
+        if not service.eq("sshd")
+            return Err(NoFacts.Refused)
+        Ok(ServiceFacts { rights: ALLOWS, words: string_from("view control enable"), asks: asks })
+
+    fn grant(self: @&FakeConsole, service: StrView, rights: u32, pid: u32) -> Result<Made, Errno>
+        if self.refuse_grant
+            return Err(Errno.Perm)
+        self.grants += 1
+        self.granted.clear()
+        format_into(@&self.granted, "{service} {rights} {pid}")
+        Ok(Made { source: CapHandle.from_packed(self.grants), held: HELD })
+
+    fn revoke(self: @&FakeConsole, source: CapHandle) -> Result<(), Errno>
+        self.revoked.push(source.packed())
+        Ok(())
+
+    fn hold(self: @&FakeConsole) -> Result<(), Errno>
+        if self.refuse_hold
+            return Err(Errno.Busy)
+        self.held = true
+        Ok(())
+
+    fn release(self: @&FakeConsole)
+        self.held = false
+
+    fn typed(self: @&FakeConsole) -> Typed
+        if self.ended
+            return Typed.Ended
+        if self.read >= self.keys.len()
+            return Typed.Nothing
+        self.read += 1
+        Typed.Key(self.keys.as_view().get(self.read - 1))
+
+    fn say(self: @&FakeConsole, text: StrView)
+        self.shown.push_str(text)
+
+    fn answer(self: @&FakeConsole, line: CapHandle, answer: ElevateAnswer) -> Result<(), Errno>
+        if self.refuse_answer
+            return Err(Errno.Pipe)
+        self.answers.push(answer)
+        Ok(())
+
+    fn audit(self: @&FakeConsole, line: StrView)
+        self.log.push_str(line)
+        self.log.push('\n')
+
+# A desk, and an authd with the administrator logged in on the console.
+struct Room
+    dir: TempDir
+    authd: Authd<FakeHost>
+    desk: ConsoleDesk<FakeConsole>
+    job: JobId
+
+[[test_helper]]
+fn room() -> Room
+    let dir: TempDir = TempDir.new().unwrap()
+    var authd = staffed_authd(dir.path())
+    let job: JobId = authd.login(ADMIN_NAME, ADMIN_PASSWORD).unwrap()
+    let desk: ConsoleDesk<FakeConsole> = ConsoleDesk.new(fake_console())
+    Room { dir: dir, authd: authd, desk: desk, job: job }
+
+fn stop_sshd() -> ElevateRequest
+    ElevateRequest {
+        kind: ElevateKind.Service, scope: Scope.Service("sshd"), rights: CAP_RIGHT_EXECUTE,
+        lifetime: Lifetime.Once, reason: "svc stop sshd",
+    }
+
+impl Room
+    fn ask(self: @&Room, request: ElevateRequest)
+        self.ask_from(LINE, Some(self.job), request)
+
+    fn ask_from(self: @&Room, line: u64, job: Option<JobId>, request: ElevateRequest)
+        let asker = Asker { line: CapHandle.from_packed(line), pid: SUDO_PID, job: job }
+        elevation_asked(@&self.desk, @&self.authd, asker, Ok(request))
+
+    # Type `keys`, and let the desk read them.
+    fn type_keys(self: @&Room, keys: StrView)
+        self.desk.io().keys.push_str(keys)
+        self.tick()
+
+    # Have authd take up a predecessor's session of `account` in `job`.
+    fn resume_session(self: @&Room, job: JobId, account: AccountId)
+        var sessions: Vec<RunSession> = vec_new<RunSession>()
+        sessions.push(RunSession { job: job.value, account: account, pid: 9 })
+        self.authd.resume(RunState {
+            sessions: sessions, failures: vec_new<NameFailures>(), wary_until_ms: 0,
+            applied: applied_ids_new(),
+        })
+
+    fn tick(self: @&Room)
+        elevation_tick(@&self.desk, @&self.authd)
+
+    fn pass_ms(self: @&Room, ms: i64)
+        self.authd.host().clock_ms += ms
+        self.tick()
+
+    fn closed(self: @&Room, line: u64)
+        let now: i64 = self.authd.host().clock_ms
+        self.desk.closed(now, @CapHandle.from_packed(line))
+
+    fn answers(self: @&Room) -> i64
+        self.desk.io().answers.len()
+
+    # The word of the last answer, if it was a refusal; `granted` for a grant.
+    fn last_answer(self: @&Room) -> StrView
+        let n: i64 = self.answers()
+        if n == 0
+            return "none"
+        let console: @&FakeConsole = self.desk.io()
+        let last: ElevateAnswer = console.answers[n - 1]
+        match last
+            Granted(_) => "granted"
+            Refused(why) => why.name()
+
+    fn revoked(self: @&Room) -> i64
+        self.desk.io().revoked.len()
+
+    fn logged(self: @&Room, words: StrView) -> bool
+        self.desk.io().log.as_view().contains(words)
+
+    fn showed(self: @&Room, words: StrView) -> bool
+        self.desk.io().shown.as_view().contains(words)
+
+[[test]]
+fn test_the_right_password_grants_the_one_service() -> i32
+    var r = room()
+    r.ask(stop_sshd())
+    assert r.desk.io().held, "the console is authd's before the password is asked for"
+    assert r.answers() == 0, "nothing is answered yet"
+    r.type_keys(ADMIN_PASSWORD)
+    assert r.answers() == 0, "nor until Enter"
+    r.type_keys("\r")
+    assert r.last_answer().eq("granted"), "granted"
+    assert r.desk.io().granted.eq("sshd 14 420"), "for sshd, to the asker"
+    assert not r.desk.io().held, "the console is given back"
+    assert not r.showed(ADMIN_PASSWORD), "the password is never shown"
+    assert not r.logged(ADMIN_PASSWORD), "nor logged"
+    let console: @&FakeConsole = r.desk.io()
+    let answer: ElevateAnswer = console.answers[0]
+    match answer
+        Granted(g) => assert g.handle == HELD, "the asker's own handle"
+        Refused(_) => assert false, "granted"
+    0
+
+[[test]]
+fn test_the_prompt_says_who_asks_and_for_what() -> i32
+    var r = room()
+    r.ask(stop_sshd())
+    assert r.showed("operator (pid 420)"), "who"
+    assert r.showed("service: sshd"), "the service"
+    assert r.showed("allows:  view control enable"), "what a grant allows"
+    assert r.showed("it says: svc stop sshd"), "why, as the asker's words"
+    assert r.showed("password for operator"), "whose password"
+    assert not r.showed("wants:"), "an installed service asks for nothing"
+    0
+
+[[test]]
+fn test_the_prompt_lists_what_a_pending_install_wants() -> i32
+    var r = room()
+    r.ask(ElevateRequest {
+        kind: ElevateKind.Service, scope: Scope.Service("web"), rights: CAP_RIGHT_EXECUTE,
+        lifetime: Lifetime.Once, reason: "svc install --approve web",
+    })
+    assert r.showed("allows:  install\n"), "what a grant allows"
+    assert r.showed("  wants:   namespace /srv/web read\n"), "the first capability"
+    assert r.showed("  wants:   resolver connect\n"), "and the second"
+    0
+
+[[test]]
+fn test_a_wrong_password_asks_again_and_the_third_refuses() -> i32
+    var r = room()
+    r.ask(stop_sshd())
+    r.type_keys("nope\r")
+    assert r.answers() == 0 and r.desk.io().held, "one wrong password asks again"
+    assert r.showed("wrong password"), "and says so"
+    assert r.logged("event=wrong-password app=console pid=420"), "and is logged"
+    r.type_keys("nope\rnope\r")
+    assert r.last_answer().eq("wrong-password"), "the third refuses"
+    assert r.logged("outcome=wrong-password"), "and is logged"
+    assert not r.desk.io().held, "the console is given back"
+    assert r.desk.io().grants == 0, "nothing was granted"
+    r.ask(stop_sshd())
+    assert r.last_answer().eq("too-soon"), "elevation is locked"
+    r.pass_ms(LOCKOUT_MS)
+    r.ask(stop_sshd())
+    assert r.desk.is_asking(), "until the lockout ends"
+    0
+
+[[test]]
+fn test_a_wrong_password_then_the_right_one_grants() -> i32
+    var r = room()
+    r.ask(stop_sshd())
+    r.type_keys("nope\r")
+    r.type_keys(ADMIN_PASSWORD)
+    r.type_keys("\r")
+    assert r.last_answer().eq("granted"), "nothing of the wrong one is left in the line"
+    0
+
+[[test]]
+fn test_an_account_whose_password_nobody_knows_is_refused_unasked() -> i32
+    var r = room()
+    let added = r.authd.add_keyed_user(as_admin(), "indium", "Indium", Bundle.none())
+    assert added.is_ok(), "the account is made"
+    # Nobody can log in to it by password, so its session is one resumed.
+    let job = JobId { value: 555 }
+    r.resume_session(job, added.unwrap())
+    r.ask_from(LINE, Some(job), stop_sshd())
+    assert r.last_answer().eq("no-password"), "refused by name"
+    assert not r.desk.is_asking(), "and nobody is asked"
+    assert r.logged("outcome=no-password"), "and logged"
+    0
+
+[[test]]
+fn test_a_process_of_no_session_is_refused() -> i32
+    var r = room()
+    r.ask_from(LINE, None, stop_sshd())
+    assert r.last_answer().eq("not-allowed"), "the kernel names no job"
+    r.ask_from(LINE, Some(JobId { value: 4 }), stop_sshd())
+    assert r.last_answer().eq("not-allowed"), "a job no login made"
+    assert r.answers() == 2 and not r.desk.is_asking(), "nobody is asked"
+    assert r.logged("pid=420 session=none"), "and it is logged"
+    0
+
+[[test]]
+fn test_a_malformed_request_is_refused() -> i32
+    var r = room()
+    let asker = Asker { line: CapHandle.from_packed(LINE), pid: SUDO_PID, job: Some(r.job) }
+    elevation_asked(@&r.desk, @&r.authd, asker, Err(ElevateWireError.BadKind))
+    assert r.last_answer().eq("not-allowed"), "refused"
+    assert r.logged("malformed=\"no elevation kind has that byte\""), "and logged with why"
+    0
+
+[[test]]
+fn test_only_a_service_can_be_asked_for() -> i32
+    var r = room()
+    r.ask(ElevateRequest {
+        kind: ElevateKind.Power, scope: Scope.Whole, rights: CAP_RIGHT_EXECUTE,
+        lifetime: Lifetime.Once, reason: "x",
+    })
+    assert r.last_answer().eq("scope-unsupported"), "no other kind yet"
+    var wide = stop_sshd()
+    wide.rights = CAP_RIGHT_EXECUTE | CAP_RIGHT_WRITE
+    r.ask(wide)
+    assert r.last_answer().eq("not-allowed"), "nor more rights than a service has"
+    var unknown = stop_sshd()
+    unknown.scope = Scope.Service("nosuch")
+    r.ask(unknown)
+    assert r.last_answer().eq("scope-unsupported"), "nor a service svcd does not have"
+    assert not r.desk.is_asking(), "nobody was asked"
+    0
+
+[[test]]
+fn test_what_cannot_be_done_is_unavailable() -> i32
+    var r = room()
+    r.desk.io().no_svcd = true
+    r.ask(stop_sshd())
+    assert r.last_answer().eq("unavailable"), "no svcd"
+    r.desk.io().no_svcd = false
+    r.desk.io().refuse_hold = true
+    r.ask(stop_sshd())
+    assert r.last_answer().eq("unavailable"), "the console is not authd's to hold"
+    assert not r.showed("password for"), "so no password is asked for"
+    r.desk.io().refuse_hold = false
+    r.desk.io().refuse_grant = true
+    r.ask(stop_sshd())
+    r.type_keys(ADMIN_PASSWORD)
+    r.type_keys("\r")
+    assert r.last_answer().eq("unavailable") and r.answers() == 3, "the grant was refused"
+    0
+
+[[test]]
+fn test_a_second_request_while_a_prompt_is_up_is_busy() -> i32
+    var r = room()
+    r.ask(stop_sshd())
+    r.ask_from(LINE + 1, Some(r.job), stop_sshd())
+    assert r.last_answer().eq("busy"), "one keyboard"
+    assert r.desk.is_asking(), "and the first prompt stays"
+    0
+
+[[test]]
+fn test_a_cancelled_prompt_refuses_and_rests() -> i32
+    var r = room()
+    r.ask(stop_sshd())
+    r.type_keys("half\x03")
+    assert r.last_answer().eq("cancelled"), "Ctrl-C refuses"
+    assert r.logged("event=cancel"), "and is logged"
+    r.ask(stop_sshd())
+    assert r.last_answer().eq("too-soon"), "not asked again at once"
+    r.pass_ms(BACKOFF_MS)
+    r.ask(stop_sshd())
+    assert r.desk.is_asking(), "but later"
+    0
+
+[[test]]
+fn test_a_prompt_nobody_answers_gives_the_console_back() -> i32
+    var r = room()
+    r.ask(stop_sshd())
+    r.pass_ms(PROMPT_MS - 1)
+    assert r.desk.is_asking(), "until its time is up"
+    r.pass_ms(1)
+    assert r.last_answer().eq("cancelled"), "then it is refused"
+    assert not r.desk.io().held, "and the console given back"
+    r.pass_ms(BACKOFF_MS)
+    r.ask(stop_sshd())
+    r.desk.io().ended = true
+    r.tick()
+    assert not r.desk.is_asking(), "as when the console's input ends"
+    0
+
+[[test]]
+fn test_the_asker_leaving_takes_its_prompt_down() -> i32
+    var r = room()
+    r.ask(stop_sshd())
+    r.closed(LINE + 1)
+    assert r.desk.is_asking(), "another connection's end changes nothing"
+    r.closed(LINE)
+    assert not r.desk.is_asking() and not r.desk.io().held, "its own does"
+    assert r.answers() == 0, "with nobody to answer"
+    r.type_keys(ADMIN_PASSWORD)
+    r.type_keys("\r")
+    assert r.desk.io().grants == 0, "and what is typed then grants nothing"
+    0
+
+# `r` with a grant of `lifetime` made.
+fn grant_for(r: @&Room, lifetime: Lifetime)
+    var request = stop_sshd()
+    request.lifetime = lifetime
+    r.ask(request)
+    r.type_keys(ADMIN_PASSWORD)
+    r.type_keys("\r")
+
+[[test]]
+fn test_a_once_grant_ends_with_the_connection() -> i32
+    var r = room()
+    grant_for(@&r, Lifetime.Once)
+    r.pass_ms(BACKOFF_MS * 1000)
+    assert r.revoked() == 0, "it has no clock"
+    r.closed(LINE)
+    assert r.revoked() == 1, "it ends with its asker"
+    assert r.logged("event=revoke outcome=holder-exited"), "and is logged"
+    0
+
+[[test]]
+fn test_a_timed_grant_outlives_its_asker_until_its_time() -> i32
+    var r = room()
+    grant_for(@&r, Lifetime.For(10))
+    r.closed(LINE)
+    r.pass_ms(9999)
+    assert r.revoked() == 0, "it lasts its time"
+    r.pass_ms(1)
+    assert r.revoked() == 1, "and no longer"
+    assert r.logged("event=expire"), "and is logged"
+    0
+
+[[test]]
+fn test_a_long_lease_is_cut() -> i32
+    var r = room()
+    grant_for(@&r, Lifetime.For(100000))
+    let console: @&FakeConsole = r.desk.io()
+    let answer: ElevateAnswer = console.answers[0]
+    match answer
+        Granted(g) =>
+            match g.lifetime
+                For(seconds) => assert seconds == 900, "fifteen minutes"
+                Once => assert false, "a timed lease"
+        Refused(_) => assert false, "granted"
+    r.pass_ms(900000)
+    assert r.revoked() == 1, "and that is when it ends"
+    0
+
+[[test]]
+fn test_a_session_takes_its_grants_and_its_prompt_with_it() -> i32
+    var r = room()
+    grant_for(@&r, Lifetime.For(600))
+    r.ask(stop_sshd())
+    let now: i64 = r.authd.host().clock_ms
+    r.desk.session_over(now, JobId { value: r.job.value + 1 })
+    assert r.revoked() == 0 and r.desk.is_asking(), "another session's end changes nothing"
+    r.desk.session_over(now, r.job)
+    assert r.revoked() == 1, "the grant is taken back"
+    assert not r.desk.is_asking(), "and the prompt taken down"
+    0
+
+[[test]]
+fn test_a_grant_nobody_heard_is_taken_back() -> i32
+    var r = room()
+    r.ask(stop_sshd())
+    r.desk.io().refuse_answer = true
+    r.type_keys(ADMIN_PASSWORD)
+    r.type_keys("\r")
+    assert r.revoked() == 1, "revoked at once"
+    assert r.logged("outcome=unanswered"), "and logged"
+    0
+
+[[test]]
+fn test_an_authority_that_ends_gives_everything_back() -> i32
+    var r = room()
+    grant_for(@&r, Lifetime.For(10))
+    r.ask(stop_sshd())
+    assert r.desk.is_asking(), "a grant out, and a prompt up"
+    r.desk.shut(r.authd.host().now_ms())
+    assert r.last_answer().eq("unavailable"), "its asker hears at once"
+    assert not r.desk.io().held, "the console is its successor's to hold"
+    assert r.revoked() == 1 and r.logged("outcome=shutdown"), "and the grant is taken back, logged"
+    0

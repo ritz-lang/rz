@@ -223,7 +223,9 @@ session process.
    `Accepted`. The greeter exits.
 
 On the text console, init runs a `login` program in place of rzsh, and it
-uses the same flow.
+uses the same flow. There authd serves `authd.elevate` too, where `sudo` asks
+for a system service, and authd asks for the password on the console
+(prism `docs/ELEVATION.md` §4.4).
 
 On a display, the seat is prism-session (`authd/lib/seat.ritz`). authd
 serves the seat's name, `authd.seat`, beside `authd` (and `authd.account`,
