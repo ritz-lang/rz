@@ -6,20 +6,24 @@
 
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, PollFd, poll }
-import ritzlib.fs { mkdir_all, path_join, write_file }
+import ritzlib.fs { discard_file, list_dir, mkdir_all_mode, path_join, write_file }
+import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.sort { sort }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
 import ritzlib.time { now_unix_ms }
 import ritzlib.timer { now_nanos }
 import svc_record { LINE_MAX, Recorder, Stamp, line_count, lost_record, recorder_new }
-import svc_segment { RAM_BYTES, trim, write_segment }
+import svc_segment { LOG_DIR_MODE, RAM_BYTES, compact, trim, write_segment }
 
 # When a segment is closed: full, or this old.
 pub const SEGMENT_BYTES: i64 = 16384
 pub const SEGMENT_MS: i64 = 1000
 
+const TAIL_SUFFIX: StrView = ".tail"
+const TAILS_KEPT: i64 = 5
 const READ_BYTES: i64 = 4096
 const WAIT_FOREVER: i32 = -1
 const NS_PER_MS_COLLECT: i64 = 1000000
@@ -32,8 +36,25 @@ pub fn stamp_now() -> Stamp
 # its output has ended.
 pub fn tail_path(dir: StrView, run: i64) -> String
     var path: String = path_join(dir, "")
-    format_into(@&path, "{run}.tail")
+    format_into(@&path, "{run}{TAIL_SUFFIX}")
     path
+
+# Remove the tails in `dir` of runs before `run`, but for the last
+# TAILS_KEPT, which svcd may still read.
+fn drop_old_tails(dir: StrView, run: i64) -> Result<(), Errno>
+    let names: Vec<String> = list_dir(dir)?
+    var runs: Vec<i64> = vec_new<i64>()
+    for i in 0..names.len()
+        let name: StrView = names[i].as_view()
+        if name.ends_with(TAIL_SUFFIX)
+            match name.take(name.len - TAIL_SUFFIX.len).parse_i64()
+                Some(n) => runs.push(n)
+                None => pass
+    sort<i64>(@&runs)
+    for i in 0..runs.len() - TAILS_KEPT
+        if runs.get(i) < run
+            discard_file(tail_path(dir, runs.get(i)).as_view())
+    Ok(())
 
 # The lines of a service on their way to the console, if they go there, each
 # written whole: other processes write there too.
@@ -104,7 +125,8 @@ impl Collector
                 self.seq += 1
             Err(_) =>
                 self.unwritten += line_count(records.as_view())
-        # A failed trim is tried again at the next segment.
+        # A failed one is tried again at the next segment.
+        let _ = compact(self.dir, SEGMENT_BYTES)
         let _ = trim(self.dir, RAM_BYTES, now)
 
 # Collect `from`, run `run` of a service, into its directory `dir`, until
@@ -112,7 +134,7 @@ impl Collector
 # last lines are left at tail_path. Err when the directory can't be made or
 # the pipe can't be read.
 pub fn collect(from: @Fd, dir: StrView, run: i64, console: Option<Fd>) -> Result<(), Errno>
-    mkdir_all(dir)?
+    mkdir_all_mode(dir, LOG_DIR_MODE)?
     var log = Collector {
         dir: dir, run: run, seq: 0, recorder: recorder_new(), opened_ms: None, unwritten: 0,
     }
@@ -123,6 +145,7 @@ pub fn collect(from: @Fd, dir: StrView, run: i64, console: Option<Fd>) -> Result
     log.recorder.finish(now)
     log.close_segment(now)
     write_file(tail_path(dir, run).as_view(), log.recorder.tail().as_view())?
+    drop_old_tails(dir, run)?
     ended
 
 fn read_all(from: @Fd, log: @&Collector, copy: @&ConsoleCopy) -> Result<(), Errno>

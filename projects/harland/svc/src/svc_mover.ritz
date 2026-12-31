@@ -1,23 +1,22 @@
 # svc_mover: what svcstore does with the logs (docs/SUPERVISOR.md section
 # 20.3): move every service's closed segments and crash records from RAM to
-# disk, and let the RAM go once svcstore has synced. test/test_svc_mover.ritz runs it on the host.
+# disk, and let the RAM go once svcstore has synced. test/test_svc_mover.ritz
+# runs it on the host.
 
 import ritzlib.cmp { Ord, Ordering, cmp_i64 }
 import ritzlib.errno { Errno }
 import ritzlib.fs {
-    discard_file, list_dir, mkdir_all, path_exists, path_join, read_file, unlink, write_file,
+    discard_file, list_dir, mkdir_all_mode, path_exists, path_dirname, path_join,
+    read_file, unlink, write_file,
 }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sort { sort }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from_i64, string_new }
 import ritzlib.strview { StrView }
 import svc_disk { DiskLog, boot_mark }
-import svc_segment { Segment, mark_stored, segments }
-
-# svcd's one message to svcstore: sync now, for a service has crashed.
-pub const MSG_SYNC: u32 = 1
+import svc_segment { LOG_DIR_MODE, Segment, mark_stored, segments }
 
 # The most a service's log takes on disk unless its manifest says.
 pub const LOG_KIB_DEFAULT: i64 = 4096
@@ -37,7 +36,7 @@ const CRASH_PREFIX: StrView = "crash-"
 pub fn set_log_limit(dir: StrView, kib: i64) -> Result<(), Errno>
     var text: String = string_new()
     format_into(@&text, "{kib}\n")
-    mkdir_all(dir)?
+    mkdir_all_mode(dir, LOG_DIR_MODE)?
     write_file(path_join(dir, LIMIT_FILE).as_view(), text.as_view())?
     Ok(())
 
@@ -70,6 +69,25 @@ fn crash_path(dir: StrView, run: i64) -> String
     format_into(@&path, "{run}{CRASH_SUFFIX}")
     path
 
+# This boot's number, one more than the last boot's. The count is kept at
+# `count_path`, on the disk, and what it came to in this boot at `mine_path`,
+# in RAM, so svcstore started again in the same boot has the same number.
+pub fn boot_number(count_path: StrView, mine_path: StrView) -> Result<String, Errno>
+    match read_file(mine_path)
+        Ok(mine) => return Ok(mine)
+        Err(_) => pass
+    let last: i64 = match read_file(count_path)
+        Ok(text) => text.as_view().parse_i64().unwrap_or(0)
+        Err(e) =>
+            match e
+                NoEnt => 0
+                _ => return Err(e)
+    let mine: String = string_from_i64(last + 1)
+    mkdir_all_mode(path_dirname(count_path), LOG_DIR_MODE)?
+    write_file(count_path, mine.as_view())?
+    write_file(mine_path, mine.as_view())?
+    Ok(mine)
+
 # The logs under `ram_root` on their way to `disk_root`, in boot `boot`.
 pub struct Mover
     ram_root: String
@@ -82,13 +100,16 @@ pub struct Held
 
 impl Mover
     # Add every segment and crash record that is only in RAM to the disk, a
-    # service at a time. Err of the first the disk refused: it and the rest
-    # stay in RAM, under their own bound, for the next call.
-    pub fn move_new(self: @Mover) -> Result<(), Errno>
+    # service at a time: whether a crash record was among them. Err of the
+    # first the disk refused: it and the rest stay in RAM, under their own
+    # bound, for the next call.
+    pub fn move_new(self: @Mover) -> Result<bool, Errno>
+        var crashed: bool = false
         let services: Vec<String> = list_dir(self.ram_root.as_view())?
         for i in 0..services.len()
-            self.move_service(services[i].as_view())?
-        Ok(())
+            if self.move_service(services[i].as_view())?
+                crashed = true
+        Ok(crashed)
 
     # What the disk has and RAM still holds. Once the disk is synced after
     # this call, release may let it go.
@@ -106,7 +127,8 @@ impl Mover
     fn ram_dir(self: @Mover, service: StrView) -> String
         path_join(self.ram_root.as_view(), service)
 
-    fn move_service(self: @Mover, service: StrView) -> Result<(), Errno>
+    # Whether a crash record was among what was moved.
+    fn move_service(self: @Mover, service: StrView) -> Result<bool, Errno>
         let ram: String = self.ram_dir(service)
         let dir: StrView = ram.as_view()
         let log = DiskLog {
@@ -136,8 +158,9 @@ impl Mover
         Ok(())
 
     # Move each `RUN.crash` of `dir` to `disk`/crash-BOOT-RUN, and keep the
-    # newest CRASHES_KEPT there.
-    fn move_crashes(self: @Mover, dir: StrView, disk: StrView) -> Result<(), Errno>
+    # newest CRASHES_KEPT there: whether there was one.
+    fn move_crashes(self: @Mover, dir: StrView, disk: StrView) -> Result<bool, Errno>
+        var moved: bool = false
         let names: Vec<String> = list_dir(dir)?
         for i in 0..names.len()
             let name: StrView = names[i].as_view()
@@ -148,11 +171,12 @@ impl Mover
             let run: StrView = name.take(name.len - CRASH_SUFFIX.len)
             var to: String = path_join(disk, CRASH_PREFIX)
             format_into(@&to, "{self.boot.as_view()}-{run}")
-            mkdir_all(disk)?
+            mkdir_all_mode(disk, LOG_DIR_MODE)?
             write_file(to.as_view(), text.as_view())?
             unlink(from.as_view())?
             keep_newest(disk)?
-        Ok(())
+            moved = true
+        Ok(moved)
 
 # Let go of what `held` gave, now that a sync has made it durable.
 pub fn release(held: Vec<Held>)

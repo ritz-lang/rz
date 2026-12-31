@@ -11,6 +11,7 @@
 #     svc restart netd --binary /home/me/netd
 #     svc stop netd
 #     svc status netd
+#     svc logs -f netd
 #     svc handover echo
 #
 # It connects to svcd.admin (src/svc_admin.ritz), sends the request, waits
@@ -31,9 +32,11 @@ import ritzlib.time { Duration, duration_ms }
 import svc_admin { DEFAULT_SERVICES_DIR, MSG_BODY, MSG_REQUEST, admin_service }
 import svc_manifest { DRAIN_MS_MAX, HEALTH_MS_MAX }
 import svc_rehearse {
-    Action, Invocation, Outcome, USAGE_ENABLE, USAGE_HANDOVER, USAGE_LIST, USAGE_REHEARSE,
-    USAGE_RESTART, USAGE_ROLLBACK, USAGE_START, USAGE_SWAP, outcome_of, parse_invocation,
+    Action, Invocation, Outcome, USAGE_ENABLE, USAGE_HANDOVER, USAGE_LIST, USAGE_LOGS,
+    USAGE_REHEARSE, USAGE_RESTART, USAGE_ROLLBACK, USAGE_START, USAGE_SWAP, outcome_of,
+    parse_invocation,
 }
+import svc_logs { shown }
 import svcd_trial { REHEARSAL_LIMIT_MS }
 
 const EXIT_PASSED: i32 = 0
@@ -43,6 +46,9 @@ const EXIT_NO_ANSWER: i32 = 3
 # How long svc looks for a svcd that is not up yet, or is busy with others.
 const CONNECT_LIMIT_MS: i64 = 10000
 # A rehearsal has REHEARSAL_LIMIT_MS; the rest is the copy and the start.
+# How long a service whose log is followed may be quiet: a year. If svcd goes,
+# its end closes and svc sees that at once.
+const FOLLOW_LIMIT_MS: i64 = 31536000000
 const ANSWER_LIMIT_MS: i64 = REHEARSAL_LIMIT_MS + 15000
 # A start, a stop or a restart is answered when its service gets there, which
 # its manifest may give this long to drain and then to be ready. svc hears at
@@ -55,7 +61,7 @@ pub fn main(args: Span<StrView>) -> i32
         Err(e) =>
             let why: String = e.describe()
             eprint("svc: {why.as_view()}\n{USAGE_REHEARSE}\n{USAGE_SWAP}\n")
-            eprint("{USAGE_RESTART}\n{USAGE_START}\n{USAGE_LIST}\n{USAGE_ENABLE}\n")
+            eprint("{USAGE_RESTART}\n{USAGE_START}\n{USAGE_LOGS}\n{USAGE_LIST}\n{USAGE_ENABLE}\n")
             eprint("{USAGE_HANDOVER}\n{USAGE_ROLLBACK}\n")
             return EXIT_USAGE
     var msg: Message = Message.new(MSG_REQUEST)
@@ -77,8 +83,14 @@ pub fn main(args: Span<StrView>) -> i32
             eprint("svc: {name.as_view()} did not answer: {e.name()}\n")
             return EXIT_NO_ANSWER
     let line: StrView = msg.text().unwrap_or("")
-    print("{line}")
-    exit_of(outcome_of(line))
+    let status: i32 = exit_of(outcome_of(line))
+    # A log that was printed needs no last word, which would read as its last line.
+    match inv.request.action
+        Logs(_) =>
+            if status != EXIT_PASSED
+                eprint("{line}")
+        _ => print("{line}")
+    status
 
 # Why there is no channel to `name`, on stderr: svc's exit status for it.
 fn refused_by(name: StrView, e: Errno) -> i32
@@ -94,6 +106,7 @@ fn refused_by(name: StrView, e: Errno) -> i32
 fn answer_limit(action: Action) -> Duration
     match action
         Start | Stop | Restart | Enable | Disable => duration_ms(CHANGE_LIMIT_MS)
+        Logs(asked) => duration_ms(if asked.follow then FOLLOW_LIMIT_MS else ANSWER_LIMIT_MS)
         Rehearse | Swap | Status | List | Handover | Rollback => duration_ms(ANSWER_LIMIT_MS)
 
 # Send `msg` to `svcd`, print each body message as it comes and wait for the
@@ -111,8 +124,8 @@ fn ask(svcd: @CapHandle, msg: @&Message, limit: Duration) -> Result<(), Errno>
         let _ = recv_within(svcd, msg, limit)?
         if msg.msg_type() != MSG_BODY
             return Ok(())
-        let lines: StrView = msg.text().unwrap_or("")
-        print("{lines}")
+        let lines: String = shown(msg.text().unwrap_or(""))
+        print("{lines.as_view()}")
 
 fn exit_of(outcome: Option<Outcome>) -> i32
     match outcome
