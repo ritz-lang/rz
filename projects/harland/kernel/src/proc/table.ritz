@@ -78,7 +78,7 @@ import syscall.errno { Errno }
 import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 import ritzlib.result { Result }
-import arch.x86_64.tsc_calc { tsc_cycles_to_ns }
+import arch.x86_64.tsc_calc { tsc_cycles_for_us, tsc_cycles_to_ns }
 import proc.runclock { RunClock, RunStamp }
 import proc.job { AtLimit, JobAccount, MAX_JOBS, g_jobs }
 
@@ -249,7 +249,7 @@ pub struct Proc
     share: JobAccount       # its scheduler share's index and weight: its authority job's
     counted: bool           # counted in its job's live processes (proc_count_in_job)
     run: RunClock           # its time on a CPU (proc/runclock.ritz)
-    share_paid: u64         # the cycles of `run` its share has been charged for
+    share_paid: u64         # the cycles of `run`, less steal, its share has been charged for
     io: IoBytes
     syscalls: u64           # syscalls it has made (/sys/proc/<pid>/syscalls); atomic loads and stores
     child_exits: ChildExits
@@ -303,16 +303,18 @@ enum WakePath
     Wait
 
 # The CPU each job is owed, per CPU and class (docs/SUPERVISOR.md 26.4): a
-# stride share. A job is charged the TSC cycles its processes ran, times
-# SHARE_SCALE over its weight, at each switch off the CPU, at each tick and
-# at each pick for the one still running, each cycle once; a pick takes, in the best
-# class, the runnable job charged least, and in that job the process after
-# the one of that class it ran last. Two busy jobs weighted 3 and 1 so run three to one,
-# whatever their process counts, and a job that only runs between ticks pays
-# for that time too. The class's floor is the charge of the job last picked,
-# or of the one running alone there at a tick: a job that slept, or is new,
-# is charged from it, so it is owed nothing for the time it was away.
+# stride share. A job is charged the TSC cycles its processes ran, less those
+# the hypervisor took the CPU away for, times SHARE_SCALE over its weight, at
+# each switch off the CPU, at each tick and at each pick for the one still
+# running, each cycle once; a pick takes, in the best class, the runnable job
+# charged least, and in that job the process after the one of that class it
+# ran last. Two busy jobs weighted 3 and 1 so run three to one, whatever their
+# process counts, and a job that only runs between ticks pays for that time
+# too. The class's floor is the charge of the job last picked, or of the one
+# running alone there at a tick: a job that slept, or is new, is charged from
+# it, so it is owed nothing for the time it was away.
 const SHARE_SCALE: u64 = 1000
+const NS_PER_US: u64 = 1000
 # The most cycles one charge counts: a longer stretch is owed nothing more,
 # and the product with SHARE_SCALE stays far from overflow.
 const SHARE_CYCLES_MAX: u64 = 1 << 40
@@ -801,6 +803,15 @@ pub fn proc_held_child(pid: u64) -> Option<i32>
         return Some(slot)
     None
 
+# This CPU's tick landed in kernel code, which is not preempted: when another
+# process waits here, the tick's pick comes at the end of the syscall under
+# way. Without it a process that does little but make syscalls runs on past
+# its ticks.
+pub fn proc_defer_pick()
+    let cpu: i32 = cpu_index()
+    if 0 <= cpu < PROC_MAX_CPUS and proc_contended()
+        atomic_store(@proc_repick[cpu], 1)
+
 # CPU `cpu` was asked to pick again (a process started there, or an
 # one woken behind a lesser class) since the last call. Every return to
 # user asks, so the flag is read first and taken, with a locked exchange,
@@ -1237,10 +1248,17 @@ fn share_picked(cpu: i32, i: i32)
     if charged > share_floor[floor_at]
         share_floor[floor_at] = charged
 
-# Slot `i` has run on `cpu` up to TSC `now`: its job is charged the cycles
+# The cycles `clock`'s process has run on a `hz` TSC up to `now`, less the
+# steal its stretches saw.
+fn net_cycles(clock: @RunClock, hz: u64, now: RunStamp) -> u64
+    let held: u64 = clock.cycles(now.tsc)
+    let stolen: u64 = tsc_cycles_for_us(hz, clock.stolen_ns(now.steal_ns) / NS_PER_US)
+    if stolen >= held then 0 else held - stolen
+
+# Slot `i` has run on `cpu`, a `hz` TSC, up to `now`: its job is charged the cycles
 # it ran since its last charge, from no lower than its class's floor.
-fn share_charge_run(cpu: i32, i: i32, now: u64)
-    let ran: u64 = procs[i].run.cycles(now)
+fn share_charge_run(cpu: i32, i: i32, hz: u64, now: RunStamp)
+    let ran: u64 = net_cycles(@procs[i].run, hz, now)
     let paid: u64 = procs[i].share_paid
     if ran <= paid
         return
@@ -1348,7 +1366,7 @@ impl Waits
 # What this CPU runs next, or -1 if no process is runnable here: a process of
 # the best runnable class, unless a lesser one has its turn (PATIENCE_TICKS),
 # and in that class the one proc_next_by_cpu names, or round robin. The
-# running process is charged up to TSC `now` first: the job holding the CPU
+# running process is charged up to `now`, on a `hz` TSC, first: the job holding the CPU
 # is weighed with the stretch it is in, not as it stood at its last tick.
 #
 # The pick is a handshake with a waker of a better class, as the idle loop's
@@ -1357,11 +1375,11 @@ impl Waits
 # waker sees the announcement and kicks. The best runnable class is announced
 # even when a lesser one has its turn, so a wake cuts a turn short only when
 # its class was not the one that kept the turn's owner waiting.
-pub fn proc_pick_next(now: u64) -> i32
+pub fn proc_pick_next(hz: u64, now: RunStamp) -> i32
     let cpu: i32 = cpu_index()
     let me: i32 = cur()
     if me >= 0 and is_slot_used(me)
-        share_charge_run(cpu, me, now)
+        share_charge_run(cpu, me, hz, now)
     return_borrowed_cpu(cpu)
     var ready: Runnable = Runnable.on(cpu)
     while ready.any() and announce_best(cpu, ready.best())
@@ -1404,15 +1422,15 @@ fn announce_best(cpu: i32, best: SchedClass) -> bool
 # waiting has waited one more, or starts over when it runs, when it is not
 # runnable, or when the tick ends its turn. A lent CPU is not handed back
 # past the tick, which ends the lender's share too. The running process's job
-# is charged for its time up to TSC `now`.
-pub fn proc_tick(now: u64)
+# is charged for its time up to `now`, on a `hz` TSC.
+pub fn proc_tick(hz: u64, now: RunStamp)
     let cpu: i32 = cpu_index()
     let me: i32 = cur()
     proc_next_by_cpu[cpu] = 0
     if me >= 0
         procs[me].lender = 0
         if is_slot_used(me)
-            share_charge_run(cpu, me, now)
+            share_charge_run(cpu, me, hz, now)
             if runnable_in_class(cpu, procs[me].class) <= 1
                 share_alone(cpu, me)
     let ready: Runnable = Runnable.on(cpu)
@@ -1486,12 +1504,12 @@ pub fn proc_run_start(slot: i32, at: RunStamp)
     if slot >= 0 and slot < MAX_PROCS
         procs[slot].run.start(at)
 
-# Slot `slot`'s process was switched off its CPU at `at`.
-pub fn proc_run_stop(slot: i32, at: RunStamp)
+# Slot `slot`'s process was switched off its CPU, a `hz` TSC, at `at`.
+pub fn proc_run_stop(slot: i32, hz: u64, at: RunStamp)
     if slot >= 0 and slot < MAX_PROCS
         procs[slot].run.stop(at)
         if is_slot_used(slot)
-            share_charge_run(cpu_index(), slot, at.tsc)
+            share_charge_run(cpu_index(), slot, hz, at)
 
 # The TSC cycles slot `slot`'s process has held a CPU up to `now`, steal
 # included; 0 for a slot outside the table.

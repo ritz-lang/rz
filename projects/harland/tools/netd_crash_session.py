@@ -39,7 +39,7 @@ import threading
 import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from shell_session import FATAL, NETD_CONFIGURED, PROMPT, Console, _ok  # noqa: E402
+from shell_session import FATAL, NETD_CONFIGURED, PROMPT, Console, _ok, kernel_lines_apart  # noqa: E402
 
 TRIGGER = "/tmp/crash-netd"
 BYTES = 64 * 1024 * 1024
@@ -142,10 +142,12 @@ class Guest:
         return len(self.con.seen)
 
     def wait(self, what: re.Pattern[bytes], since: int, timeout: float = STEP_S):
-        """The first match after `since`, or None on a timeout or a panic."""
+        """The first match after `since`, or None on a timeout or a panic. A
+        line a kernel line cut counts whole; its place is good to a line."""
         deadline = time.monotonic() + timeout
         while True:
-            found = what.search(self.con.seen, since)
+            seen = self.con.seen
+            found = what.search(seen, since) or what.search(kernel_lines_apart(seen), since)
             if found:
                 return found
             if FATAL.search(self.con.seen) or time.monotonic() > deadline:
@@ -161,7 +163,7 @@ class Guest:
         return self.con.seen[since:], int(done.group(1)) if done else None
 
     def netd_pid(self) -> int:
-        return int(STARTED.findall(self.con.seen)[-1])
+        return int(STARTED.findall(kernel_lines_apart(self.con.seen))[-1])
 
     def crash_netd(self) -> int:
         """Have netd killed; where the console stood before."""

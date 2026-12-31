@@ -138,6 +138,7 @@ wait "$QEMU_PID" 2>/dev/null
 QEMU_PID=""
 tr -d '\r' <"$SERIAL" >"$WORK/serial.clean.log"
 LOG="$WORK/serial.clean.log"
+python3 "$SCRIPT_DIR/lines_whole.py" "$LOG" || exit 1
 
 ok=1
 fail() { echo "FAIL: $*"; ok=0; }

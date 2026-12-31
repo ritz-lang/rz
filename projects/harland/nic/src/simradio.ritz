@@ -18,6 +18,20 @@
 #   4  length     of the 802.11 frame, big-endian: Ethernet pads short ones
 #   6  reserved   0
 #
+# The access point times each dwell, not this radio: on a busy host either
+# side may stop for longer than one. As the radio tunes to a channel it sends
+# a dwell frame, of ethertype 0x88B6 (the second for local experiments):
+#
+#   0  version    AIR_VERSION
+#   1  band
+#   2  channel
+#   3  reserved   0
+#   4  visit      big-endian: tells this dwell from an earlier one
+#   6  dwell      ms, big-endian
+#
+# The access point sends it back when the dwell is over, behind every frame a
+# station would have heard by then, and the radio moves on when it comes.
+#
 # The radio hears a frame only while it is tuned to the frame's channel. It
 # is tuned while it scans; it does not join a network yet, so the link
 # stays down and nothing of the stack's reaches the wire.
@@ -33,12 +47,15 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 
 pub const AIR_ETHERTYPE: u16 = 0x88B5
+pub const DWELL_ETHERTYPE: u16 = 0x88B6
 pub const AIR_VERSION: u8 = 1
 pub const AIR_HEADER_BYTES: i64 = 8
 const BAND_AT: i64 = 1
 const CHANNEL_AT: i64 = 2
 const SIGNAL_AT: i64 = 3
 const LENGTH_AT: i64 = 4
+const VISIT_AT: i64 = 4
+const DWELL_AT: i64 = 6
 const ETHERTYPE_AT: i64 = 12
 const AIR_AT: i64 = ETH_HEADER_LEN as i64
 # Where the 802.11 frame starts in the Ethernet one.
@@ -56,10 +73,14 @@ const CCMP_BYTES: i64 = 16
 const LLC_SNAP_BYTES: i64 = 8
 const DATA_OVERHEAD: i64 = AIR_HEADER_BYTES + QOS_HEADER_BYTES + CCMP_BYTES + LLC_SNAP_BYTES
 
-# How long the radio stays on a channel: past one beacon interval (102.4
+# How long a dwell lasts: past one beacon interval (102.4
 # ms) where it only listens, and past an AP's answer where it asked.
 pub const PASSIVE_DWELL_MS: u64 = 120
 pub const ACTIVE_DWELL_MS: u64 = 40
+# How long past a dwell the radio waits for the access point to end it: longer
+# than a busy host stops either side for, and the end of a scan with no access
+# point.
+pub const AIR_LATE_MS: u64 = 2000
 
 # The signal of what this station sends, as the access point hears it.
 const OUR_SIGNAL_DBM: i8 = -40
@@ -89,12 +110,14 @@ struct Heard
 enum Scan
     Idle
     Asked                            # the first poll tunes to step 0
-    On(i64, u64)                     # the step, and when it ends
+    On(i64, u64)                     # the step, and when it ends at the latest
 
 pub struct SimRadio<Q>
     inner: Q                         # the NIC whose wire is the air
     scan: Scan
     request: ScanRequest
+    visit_no: u16                    # of the last channel tuned to
+    dwell_over: bool                 # the air said that visit's dwell is over
     heard: [HEARD_SLOTS]Heard
     heard_head: i64
     heard_count: i64
@@ -126,10 +149,38 @@ impl<Q: Queue + NicControl> SimRadio<Q>
         let dwell: u64 = match next.mode
             Passive => PASSIVE_DWELL_MS
             Active => ACTIVE_DWELL_MS
-        self.scan = Scan.On(step, now_ms + dwell)
+        self.visit_no = self.visit_no +% 1
+        self.dwell_over = false
         if next.mode == ScanMode.Active
             # With no buffer free the radio still listens on this channel.
             let _ = self.probe(next.channel)
+        # The probe goes first, so its answers come before the dwell's end.
+        let late: u64 = match self.start_dwell(next.channel, dwell)
+            Ok(_) => AIR_LATE_MS
+            Err(_) => 0
+        self.scan = Scan.On(step, now_ms + dwell + late)
+
+    # Have the access point time `dwell_ms` on `channel`.
+    fn start_dwell(self: @&SimRadio<Q>, channel: Channel, dwell_ms: u64) -> Result<(), RadioError>
+        let mac: MacAddr = self.inner.link().mac
+        var out: TxFrame = self.air_buffer()?
+        dwell_frame_write(out.bytes, mac, channel, self.visit_no, dwell_ms as u16)
+        self.put_on_air(out, DOT11_AT)
+        Ok(())
+
+    # A buffer for a frame this radio sends.
+    fn air_buffer(self: @&SimRadio<Q>) -> Result<TxFrame, RadioError>
+        match self.inner.tx_buffer()
+            Some(b) => Ok(b)
+            None => Err(RadioError.Busy)
+
+    # Send the first `len` bytes of `frame`.
+    fn put_on_air(self: @&SimRadio<Q>, frame: TxFrame, len: i64)
+        var out: TxFrame = frame
+        out.bytes = out.bytes[0..len]
+        var one: [1]TxFrame = [out]
+        self.inner.tx_burst(@one)
+        self.inner.kick()
 
     # Broadcast a wildcard probe request on `channel`.
     fn probe(self: @&SimRadio<Q>, channel: Channel) -> Result<(), RadioError>
@@ -149,19 +200,21 @@ impl<Q: Queue + NicControl> SimRadio<Q>
         if frame.len > DOT11_MAX
             return Err(RadioError.Invalid)
         let mac: MacAddr = self.inner.link().mac
-        var out: TxFrame = match self.inner.tx_buffer()
-            Some(b) => b
-            None => return Err(RadioError.Busy)
+        var out: TxFrame = self.air_buffer()?
         let len: i64 = air_frame_write(out.bytes, mac, channel, OUR_SIGNAL_DBM, frame)
-        out.bytes = out.bytes[0..len]
-        var one: [1]TxFrame = [out]
-        self.inner.tx_burst(@one)
-        self.inner.kick()
+        self.put_on_air(out, len)
         Ok(())
 
     # Keep the management frame of `ethernet` when it is on the tuned
-    # channel. Anything else on the wire is not ours to hear.
+    # channel, and note the end of the dwell. Anything else on the wire is
+    # not ours to hear.
     fn hear(self: @&SimRadio<Q>, ethernet: [u8])
+        match dwell_visit(ethernet)
+            Some(visit) =>
+                if visit == self.visit_no
+                    self.dwell_over = true
+                return
+            None => pass
         let air: MgmtFrame = match air_frame_parse(ethernet)
             Some(f) => f
             None => return
@@ -181,13 +234,37 @@ impl<Q: Queue + NicControl> SimRadio<Q>
             self.heard[slot].bytes[i] = air.bytes[i]
         self.heard_count += 1
 
-# `frame` on `channel` as an Ethernet frame from `mac`, into `out`, which
-# holds a full Ethernet frame. Its length.
-fn air_frame_write(out: [u8], mac: MacAddr, channel: Channel, signal_dbm: i8, frame: [u8]) -> i64
+# A dwell of `dwell_ms` on `channel` as the DOT11_AT bytes of an Ethernet
+# frame from `mac`, into `out`.
+fn dwell_frame_write(out: [u8], mac: MacAddr, channel: Channel, visit: u16, dwell_ms: u16)
+    ethernet_header_write(out, mac, DWELL_ETHERTYPE)
+    let body: [u8] = out[AIR_AT..DOT11_AT]
+    body[0] = AIR_VERSION
+    body[BAND_AT] = channel.band as u8
+    body[CHANNEL_AT] = channel.number
+    body[SIGNAL_AT] = 0
+    endian_write_u16_be(body, VISIT_AT, visit)
+    endian_write_u16_be(body, DWELL_AT, dwell_ms)
+
+# The visit whose dwell `ethernet` ends, or None for any other frame.
+fn dwell_visit(ethernet: [u8]) -> Option<u16>
+    if ethernet.len < DOT11_AT or endian_read_u16_be(ethernet, ETHERTYPE_AT) != DWELL_ETHERTYPE
+        return None
+    let body: [u8] = ethernet[AIR_AT..DOT11_AT]
+    if body[0] != AIR_VERSION
+        return None
+    Some(endian_read_u16_be(body, VISIT_AT))
+
+fn ethernet_header_write(out: [u8], mac: MacAddr, ethertype: u16)
     for i in 0..6
         out[i] = BROADCAST[i]
         out[6 + i] = mac[i]
-    endian_write_u16_be(out, ETHERTYPE_AT, AIR_ETHERTYPE)
+    endian_write_u16_be(out, ETHERTYPE_AT, ethertype)
+
+# `frame` on `channel` as an Ethernet frame from `mac`, into `out`, which
+# holds a full Ethernet frame. Its length.
+fn air_frame_write(out: [u8], mac: MacAddr, channel: Channel, signal_dbm: i8, frame: [u8]) -> i64
+    ethernet_header_write(out, mac, AIR_ETHERTYPE)
     let air: [u8] = out[AIR_AT..DOT11_AT]
     air[0] = AIR_VERSION
     air[BAND_AT] = channel.band as u8
@@ -317,14 +394,14 @@ impl<Q: Queue + NicControl> Radio for SimRadio<Q>
             Idle => pass
             Asked => self.visit(0, now_ms)
             On(step, ends) =>
-                if now_ms >= ends
+                if self.dwell_over or now_ms >= ends
                     self.visit(step + 1, now_ms)
 
     fn next_due(self: @SimRadio<Q>) -> Option<u64>
         match self.scan
             Idle => None
             Asked => Some(0)
-            On(_, ends) => Some(ends)
+            On(_, ends) => if self.dwell_over then Some(0) else Some(ends)
 
     fn next_event(self: @&SimRadio<Q>) -> Option<RadioEvent>
         if self.ready_due

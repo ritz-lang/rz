@@ -156,6 +156,7 @@ HOST_TICKS="${HOST_TICKS:-}" python3 "$SCRIPT_DIR/netd_edit_session.py" "$LOG" "
 rc=$?
 [ "$rc" -eq "$EXIT_SETUP" ] && setup_error "QEMU could not be started"
 echo "wall: $(( $(date +%s) - started ))s"
+python3 "$SCRIPT_DIR/lines_whole.py" "$LOG" || rc=1
 
 fail() { echo "FAIL: $*"; rc=1; }
 # The console carries the shell's prompt too, so a service's line may not

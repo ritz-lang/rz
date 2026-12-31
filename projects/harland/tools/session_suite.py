@@ -70,7 +70,7 @@ import shell_session  # noqa: E402
 import sshd_session  # noqa: E402
 from session_fixtures import CORP_ANSWER, DEFAULT_ANSWER, Host  # noqa: E402
 from session_guest import BootFailed, Guest, NoPrompt, QemuMissing, free_port  # noqa: E402
-from shell_session import EXIT_MARKERS, NETD_CONFIGURED, _in_order  # noqa: E402
+from shell_session import EXIT_MARKERS, NETD_CONFIGURED, _in_order, kernel_lines_apart  # noqa: E402
 
 EXIT_SETUP = 3
 RESOLVD_SERVING = b"[resolvd] serving"
@@ -170,8 +170,9 @@ def _netd_stayed(guest: Guest) -> None:
     seen = guest.con.seen
     died = [m[0].decode() for m in NETD_DIED.finditer(seen) if m[1] != b"137"]
     guest.verdict(not died, "no netd died of itself", "; ".join(died))
-    pages = seen.count(b"[netd] control page from svcd")
-    starts = seen.count(b"[svcd] started netd pid")
+    whole = kernel_lines_apart(seen)
+    pages = whole.count(b"[netd] control page from svcd")
+    starts = whole.count(b"[svcd] started netd pid")
     guest.verdict(pages <= starts, "no netd but svcd's took a control page",
                   f"{pages} pages, {starts} starts")
 

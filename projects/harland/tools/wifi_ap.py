@@ -10,6 +10,11 @@ frame with ethertype 0x88B5 carries one 802.11 frame and the channel and
 signal it is heard with. This beacons each BSS every 102.4 ms, answers
 probe requests on its channel, and logs what it hears.
 
+It also times how long the guest's radio stays on a channel. The radio sends
+a dwell frame, of ethertype 0x88B6, as it tunes, and gets it back once that
+long has passed here, behind every beacon and answer due by then. So a scan
+hears the same networks however long the host stops either side.
+
 BSS is NAME,BAND/CHANNEL,SECURITY,SIGNAL[,quiet], as in
 `harland,2.4/6,wpa2,-42`. NAME may use \\xNN escapes. SECURITY is open, wep,
 wpa, wpa2, wpa2/wpa3, wpa3, owe or enterprise. A quiet BSS sends no
@@ -31,6 +36,7 @@ import sys
 import time
 
 ETHERTYPE = 0x88B5
+DWELL_ETHERTYPE = 0x88B6
 AIR_VERSION = 1
 BANDS = {"2.4": 1, "5": 2}
 BROADCAST = b"\xff" * 6
@@ -158,6 +164,21 @@ def parse_air(datagram: bytes) -> Heard | None:
     return Heard(band, channel, datagram[22:22 + length])
 
 
+@dataclasses.dataclass(frozen=True)
+class Dwell:
+    band: int
+    channel: int
+    ms: int
+
+
+def parse_dwell(datagram: bytes) -> Dwell | None:
+    """The dwell an Ethernet frame asks for, or None if it is not one."""
+    if len(datagram) < 22 or datagram[12:14] != struct.pack(">H", DWELL_ETHERTYPE):
+        return None
+    version, band, channel, reserved, _, ms = struct.unpack(">BBBBHH", datagram[14:22])
+    return Dwell(band, channel, ms) if version == AIR_VERSION and reserved == 0 else None
+
+
 def probed_name(frame: bytes) -> bytes | None:
     """The name a probe request asks for, empty for any; None if it is not one."""
     if len(frame) < 26 or frame[0] != FC_PROBE_REQUEST or frame[24] != 0:
@@ -177,47 +198,80 @@ def answers(heard: Heard, networks: list[Bss]) -> list[bytes]:
             if (b.band, b.channel) == (heard.band, heard.channel) and name in (b"", b.ssid)]
 
 
+def band_name(band: int) -> str:
+    return {v: k for k, v in BANDS.items()}.get(band, "?")
+
+
 def describe(datagram: bytes, heard: Heard | None) -> str:
     if not any(datagram):
         return f"blank frame, {len(datagram)} bytes"
+    dwell = parse_dwell(datagram)
+    if dwell is not None:
+        return f"listens on {band_name(dwell.band)}/{dwell.channel} for {dwell.ms} ms"
     if heard is None:
         return f"stray frame, ethertype {datagram[12:14].hex()}, {len(datagram)} bytes"
-    band = {v: k for k, v in BANDS.items()}.get(heard.band, "?")
     what = "probe request" if probed_name(heard.frame) is not None else "802.11 frame"
-    return f"{what} on {band}/{heard.channel} from {heard.frame[10:16].hex(':')}"
+    return f"{what} on {band_name(heard.band)}/{heard.channel} from {heard.frame[10:16].hex(':')}"
+
+
+class Air:
+    """What the access point sends, and when, by the clock its caller reads."""
+
+    def __init__(self, networks: list[Bss], broken: bool, now: float):
+        self.networks = networks
+        self.broken = broken
+        self.beacon_at = now
+        self.dwells: list[tuple[float, bytes]] = []      # when each ends, and its frame
+
+    def hear(self, datagram: bytes, now: float) -> list[bytes]:
+        """What the guest's `datagram` draws at once."""
+        dwell = parse_dwell(datagram)
+        if dwell is not None:
+            self.dwells.append((now + dwell.ms / 1000, datagram))
+        heard = parse_air(datagram)
+        return [] if heard is None else answers(heard, self.networks)
+
+    def due(self, now: float) -> list[bytes]:
+        """What is due by `now`: beacons, then the dwells that are over, which
+        end behind every frame their channel had."""
+        out = []
+        if now >= self.beacon_at:
+            self.beacon_at = now + BEACON_SECONDS
+            for bss in self.networks:
+                if not bss.quiet:
+                    out.append(air(bss, management(FC_BEACON, BROADCAST, bss, bss.elements())))
+                if self.broken:
+                    out += [air(bss, frame) for frame in malformed(bss)]
+        out += [frame for at, frame in self.dwells if now >= at]
+        self.dwells = [(at, frame) for at, frame in self.dwells if now < at]
+        return out
+
+    def wait(self, now: float) -> float:
+        """Seconds until something is due."""
+        return max(0.0, min([self.beacon_at, *(at for at, _ in self.dwells)]) - now)
 
 
 def serve(sock: socket.socket, guest: tuple[str, int], networks: list[Bss], broken: bool,
           log) -> None:
-    def send(datagram: bytes) -> None:
-        try:
-            sock.sendto(datagram, guest)
-        except ConnectionRefusedError:
-            pass                                 # QEMU is not up yet, or has gone
+    def send(datagrams: list[bytes]) -> None:
+        for datagram in datagrams:
+            try:
+                sock.sendto(datagram, guest)
+            except ConnectionRefusedError:
+                pass                             # QEMU is not up yet, or has gone
 
-    due = time.monotonic()
+    on_air = Air(networks, broken, time.monotonic())
     while True:
-        now = time.monotonic()
-        if now >= due:
-            due = now + BEACON_SECONDS
-            for bss in networks:
-                if not bss.quiet:
-                    send(air(bss, management(FC_BEACON, BROADCAST, bss, bss.elements())))
-                if broken:
-                    for frame in malformed(bss):
-                        send(air(bss, frame))
-        ready, _, _ = select.select([sock], [], [], max(0.0, due - time.monotonic()))
-        if not ready:
-            continue
-        try:
-            datagram = sock.recv(65536)
-        except ConnectionRefusedError:
-            continue
-        heard = parse_air(datagram)
-        print(f"ap: {describe(datagram, heard)}", file=log, flush=True)
-        if heard is not None:
-            for reply in answers(heard, networks):
-                send(reply)
+        # Everything the guest has sent is heard before a dwell ends.
+        while select.select([sock], [], [], 0)[0]:
+            try:
+                datagram = sock.recv(65536)
+            except ConnectionRefusedError:
+                continue
+            print(f"ap: {describe(datagram, parse_air(datagram))}", file=log, flush=True)
+            send(on_air.hear(datagram, time.monotonic()))
+        send(on_air.due(time.monotonic()))
+        select.select([sock], [], [], on_air.wait(time.monotonic()))
 
 
 def main(argv: list[str]) -> int:

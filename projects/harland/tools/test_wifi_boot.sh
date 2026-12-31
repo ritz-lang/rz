@@ -9,8 +9,9 @@
 # tools/wifi_session.py types `wifi status`, `wifi scan` and the rest; what
 # it checks is in its header. This script then checks what the access point
 # heard: a probe request on 2.4 GHz channels 1 to 11, on no other channel,
-# and no Ethernet frame that is not radio traffic, so nothing was sent on a
-# link that is down.
+# and no Ethernet frame that is not radio traffic (a probe, or the radio's
+# word that it listens to a channel), so nothing was sent on a link that is
+# down.
 #
 #   bash projects/harland/tools/test_wifi_boot.sh
 #   SKIP_BUILD=1 bash ...     reuse the OS image the last build made
@@ -136,7 +137,7 @@ done
 grep -q "^session: Harland has the NIC" "$ap_log" \
     || { echo "FAIL: the session did not mark when Harland took the NIC"; rc=1; }
 if sed '1,/^session: Harland has the NIC/d' "$ap_log" | grep -v "^ap: blank frame, 52 bytes$" \
-        | grep -vE "^ap: probe request on 2\.4/([1-9]|1[01]) from "; then
+        | grep -vE "^ap: (probe request on 2\.4/([1-9]|1[01]) from |listens on (2\.4|5)/[0-9]+ for )"; then
     echo "FAIL: the guest sent the frames above, which are not probes it may send"; rc=1
 fi
 

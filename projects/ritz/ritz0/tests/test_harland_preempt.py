@@ -214,7 +214,10 @@ def test_tick_preempts_only_a_process_after_its_eoi():
     timer = irq[irq.index("if irq_num == 0"):irq.index("if irq_num == 4")]
     assert timer.index("lapic_eoi()") < timer.index("sched_tick(((*frame).cs & 3) != 0)")
     tick = _body(_code(SCHED), "sched_tick")
-    assert "if not from_user or not sched_running" in tick and "sched_switch_to(next)" in tick
+    # Over kernel code the pick waits for the return to user: nothing is
+    # switched to, and the process is asked to pick there.
+    kernel = tick.index("if not from_user\n        proc_defer_pick()\n        return\n")
+    assert tick.index("if not sched_running[cpu]\n        return\n") < kernel < tick.index("sched_switch_to(next)")
 
 
 # --- the switch ----------------------------------------------------------------------

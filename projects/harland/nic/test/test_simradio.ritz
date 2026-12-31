@@ -9,7 +9,11 @@ import nic.radio {
     Band, BssParams, Channel, FirmwarePart, KeyKind, MgmtFrame, Radio, RadioError, RadioEvent,
     RadioKey, ScanMode, ScanRequest,
 }
-import nic.simradio { SimRadio, air_frame_parse, ACTIVE_DWELL_MS, DOT11_AT, DOT11_MAX, PASSIVE_DWELL_MS }
+import nic.simradio {
+    SimRadio, air_frame_parse, ACTIVE_DWELL_MS, AIR_LATE_MS, DOT11_AT, DOT11_MAX, DWELL_ETHERTYPE,
+    PASSIVE_DWELL_MS,
+}
+import ritzlib.endian { endian_read_u16_be }
 
 const BEACON: u8 = 0x80
 const DATA: u8 = 0x08
@@ -17,7 +21,11 @@ const DOT11_BYTES: i64 = 40
 const FRAME_BYTES: i64 = DOT11_AT + DOT11_BYTES
 const SIGNAL_AT: i64 = 17
 const LENGTH_LOW_AT: i64 = 19
+const DWELL_CHANNEL_AT: i64 = 16
+const DWELL_MS_AT: i64 = 20
 const TX_BUFFERS: u32 = 4
+# When a visit ends with no word from the access point.
+const PASSIVE_LIMIT_MS: u64 = PASSIVE_DWELL_MS + AIR_LATE_MS
 
 var g_radio: SimRadio<LoopNic>
 var g_frames: [BURST_MAX]RxFrame
@@ -70,6 +78,27 @@ fn scanning(r: @&SimRadio<LoopNic>, mode: ScanMode)
     assert r.scan(@request).is_ok(), "the scan starts"
     r.poll(1000)
 
+# The dwell frame the radio sent last, as it is on the wire.
+[[test_helper]]
+fn dwell_frame(r: @&SimRadio<LoopNic>) -> [DOT11_AT]u8
+    var f: [DOT11_AT]u8 = [0; DOT11_AT]
+    while r.inner.wire_count() > 0
+        match r.inner.wire_take()
+            Some(sent) =>
+                if endian_read_u16_be(sent, 12) == DWELL_ETHERTYPE
+                    assert sent.len == DOT11_AT, "a whole dwell frame"
+                    for i in 0..DOT11_AT
+                        f[i] = sent[i]
+            None => pass
+    assert endian_read_u16_be(@f, 12) == DWELL_ETHERTYPE, "a dwell frame was sent"
+    f
+
+# The access point ends the dwell `frame` asked for, and the radio reads it.
+[[test_helper]]
+fn end_dwell(r: @&SimRadio<LoopNic>, frame: [DOT11_AT]u8)
+    assert r.inner.inject(@frame), "the frame reaches the radio"
+    drain(r)
+
 [[test_helper]]
 fn heard(r: @&SimRadio<LoopNic>) -> MgmtFrame
     match r.next_event()
@@ -120,7 +149,7 @@ fn test_a_scan_hears_beacons_on_the_channel_it_is_on() -> i32
     assert f.signal_dbm == -48, "its signal"
     assert f.bytes.len == DOT11_BYTES and f.bytes[0] == BEACON and f.bytes[DOT11_BYTES - 1] == 7, "its bytes"
     assert r.next_event().is_none(), "channel 36 is not heard from channel 6"
-    r.poll(1000 + PASSIVE_DWELL_MS)
+    r.poll(1000 + PASSIVE_LIMIT_MS)
     assert r.inner.inject(@other)
     drain(r)
     assert heard(r).channel.eq(channel(Band.Ghz5, 36)), "heard once the radio is on it"
@@ -130,18 +159,68 @@ fn test_a_scan_hears_beacons_on_the_channel_it_is_on() -> i32
 fn test_scan_done_follows_the_last_channel_and_every_frame_heard() -> i32
     let r = started()
     scanning(r, ScanMode.Passive)
-    assert r.next_due().unwrap_or(0) == 1000 + PASSIVE_DWELL_MS, "due when the dwell ends"
-    r.poll(1000 + PASSIVE_DWELL_MS - 1)
-    assert r.tuned().is_some() and r.next_due().unwrap_or(0) == 1000 + PASSIVE_DWELL_MS, "not before"
-    r.poll(2000)
+    end_dwell(r, dwell_frame(r))
+    r.poll(1120)
     let last = air(BEACON, 2, 36, 9)
     assert r.inner.inject(@last)
     drain(r)
-    r.poll(2000 + PASSIVE_DWELL_MS)
+    end_dwell(r, dwell_frame(r))
+    r.poll(1240)
     assert r.tuned().is_none() and r.next_due().is_none(), "off the air"
     assert heard(r).bytes[DOT11_BYTES - 1] == 9, "the frame first"
     assert ends_scan(r), "then ScanDone"
     assert r.next_event().is_none(), "once"
+    0
+
+[[test]]
+fn test_a_dwell_lasts_until_the_air_ends_it() -> i32
+    let r = started()
+    scanning(r, ScanMode.Passive)
+    let asked = dwell_frame(r)
+    assert asked[DWELL_CHANNEL_AT] == 6, "names the channel"
+    assert endian_read_u16_be(@asked, DWELL_MS_AT) as u64 == PASSIVE_DWELL_MS, "and how long"
+    r.poll(1000 + PASSIVE_DWELL_MS * 3)
+    assert r.tuned().is_some(), "the radio's clock does not end it"
+    let late = air(BEACON, 1, 6, 7)
+    assert r.inner.inject(@late)
+    end_dwell(r, asked)
+    assert r.next_due().unwrap_or(9) == 0, "due at once"
+    assert heard(r).bytes[DOT11_BYTES - 1] == 7, "what came before the end was heard"
+    r.poll(1000 + PASSIVE_DWELL_MS * 3)
+    match r.tuned()
+        Some(c) =>
+            assert c.eq(channel(Band.Ghz5, 36)), "the next channel"
+        None =>
+            assert false, "still scanning"
+    let asked_at: u64 = 1000 + PASSIVE_DWELL_MS * 3
+    assert r.next_due().unwrap_or(0) == asked_at + PASSIVE_LIMIT_MS, "whose dwell is its own"
+    0
+
+# What is left of a scan that was given up must not cut the next one short.
+[[test]]
+fn test_the_end_of_an_earlier_dwell_ends_no_later_one() -> i32
+    let r = started()
+    scanning(r, ScanMode.Passive)
+    let earlier = dwell_frame(r)
+    r.leave()
+    assert r.next_event().is_some(), "Ready"
+    scanning(r, ScanMode.Passive)
+    end_dwell(r, earlier)
+    assert r.next_due().unwrap_or(0) == 1000 + PASSIVE_LIMIT_MS, "the dwell goes on"
+    end_dwell(r, dwell_frame(r))
+    assert r.next_due().unwrap_or(9) == 0, "its own ends it"
+    0
+
+[[test]]
+fn test_a_silent_air_ends_each_dwell_late() -> i32
+    let r = started()
+    scanning(r, ScanMode.Passive)
+    assert r.next_due().unwrap_or(0) == 1000 + PASSIVE_LIMIT_MS, "due when the air is given up"
+    r.poll(1000 + PASSIVE_LIMIT_MS - 1)
+    assert r.tuned().unwrap_or(channel(Band.Ghz5, 36)).eq(channel(Band.Ghz2, 6)), "not before"
+    r.poll(1000 + PASSIVE_LIMIT_MS)
+    r.poll(1000 + PASSIVE_LIMIT_MS * 2)
+    assert r.tuned().is_none() and ends_scan(r), "the scan still ends"
     0
 
 [[test]]
@@ -184,14 +263,16 @@ fn test_an_active_step_sends_a_probe_request_on_its_channel() -> i32
                     assert false, "an air frame"
         None =>
             assert false, "a frame on the wire"
-    assert r.next_due().unwrap_or(0) == 1000 + ACTIVE_DWELL_MS, "the shorter dwell"
+    let asked = dwell_frame(r)
+    assert endian_read_u16_be(@asked, DWELL_MS_AT) as u64 == ACTIVE_DWELL_MS, "then the shorter dwell"
     0
 
 [[test]]
-fn test_a_passive_step_sends_nothing() -> i32
+fn test_a_passive_step_sends_no_802_11_frame() -> i32
     let r = started()
     scanning(r, ScanMode.Passive)
-    assert r.inner.wire_count() == 0, "silent"
+    assert r.inner.wire_count() == 1, "one frame"
+    let _ = dwell_frame(r)
     0
 
 [[test]]
@@ -204,6 +285,7 @@ fn test_a_probe_with_no_free_buffer_still_listens() -> i32
     assert r.inner.inject(@beacon)
     drain(r)
     assert heard(r).bytes[0] == BEACON, "heard"
+    assert r.next_due().unwrap_or(0) == 1000 + ACTIVE_DWELL_MS, "the radio times a dwell it could not send"
     0
 
 [[test]]

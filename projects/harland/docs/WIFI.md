@@ -368,6 +368,12 @@ under the local-experiment ethertype `0x88B5`. 802.11 headers and CCMP make a
 full-size frame larger than Ethernet's, so the simulated link has an MTU of
 1442, and netd bounds its frames and TCP's segments by the link's MTU.
 
+The AP also times how long the radio stays on a channel. The radio names each
+dwell in a frame of its own (ethertype `0x88B6`), and the AP returns it when
+the dwell is over, behind every beacon and answer due by then. A host that
+stops the AP, QEMU or the guest for longer than a dwell makes the scan slower,
+and it hears the same networks.
+
 What exists is the scan half: `wifi_ap.py` beacons and answers probes, and
 `simradio.ritz` answers the calls of a connection with `Unsupported`.
 

@@ -702,6 +702,7 @@ def _make_tree(tmp_path: Path) -> dict:
     tools.mkdir(parents=True)
     shutil.copy(REPO / MSIX_SCRIPT, tools / "test_msix_boot.sh")
     shutil.copy(REPO / SESSION_SCRIPT, tools / "shell_session.py")
+    shutil.copy(REPO / "projects/harland/tools/lines_whole.py", tools / "lines_whole.py")
     (tools / "net_latency_wire.py").write_text(WIRE_STUB)
     (tools / "mkinitramfs.py").write_text(MKINITRAMFS_STUB)
     shutil.copy(REPO / "projects/harland/tools/os_out.sh", tools / "os_out.sh")
@@ -2127,6 +2128,20 @@ def test_svcd_netd_keeps_the_nics_cpu_check_fails(tmp_path):
         assert want in r.stdout, r.stdout
 
     assert_rows(check, _isolated(tmp_path, TAKEN_BREAKS))
+
+
+@pytest.mark.integration
+def test_a_kernel_line_inside_netds_polling_line_does_not_hide_it(tree):
+    """COM1 as a busy host left it: the busy window's line went out while
+    svcd's netd was saying where it polls."""
+    at = NETD_POLLS.index("n cpu 3")
+    cut = NETD_POLLS[:at] + "[   14.592210] " + TAKEN_BUSY + NETD_POLLS[at:]
+    whole = SVCD_NETD_HOME + NETD_POLLS + TAKEN_BUSY
+    banner = SHELL_OK.replace(crlf(whole), crlf(SVCD_NETD_HOME + cut))
+    assert banner != SHELL_OK
+    r = _run(tree, PASSED, env_extra={"FAKE_SHELL_BANNER": banner}, boots="vtd-shell")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "svcd's netd polls on cpu 3" in r.stdout
 
 
 @pytest.mark.integration
