@@ -69,8 +69,8 @@ rows are out of date.
 ## Open POSIX and Alpine utilities
 
 The runner refuses a suite that needs a newer glibc than the pin. The shell
-comparison also needs unprivileged user namespaces for its Linux reference
-run.
+comparison's Linux reference run needs unprivileged user namespaces, or
+docker where the host forbids them.
 
 ```sh
 suite="$work/ltp/testcases/open_posix_testsuite"

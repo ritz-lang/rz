@@ -309,8 +309,11 @@ def main():
             # (timer_create 9-1).
             for applet in ("ls", "sleep"):
                 (tree / "bin" / applet).symlink_to("busybox")
-            (tree / "tmp").mkdir(exist_ok=True)
-            (tree / "dev/shm").mkdir(parents=True, exist_ok=True)
+            # World-writable and sticky, as on Linux: the cases that drop
+            # to another user create and unlink in both.
+            for shared in ("tmp", "dev/shm"):
+                (tree / shared).mkdir(parents=True, exist_ok=True)
+                (tree / shared).chmod(0o1777)
             # The tests use glibc. Alpine ash keeps its own musl interpreter.
             stage_glibc(tree)
             stage(root, tree / "suite", batch)
