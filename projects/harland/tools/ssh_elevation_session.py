@@ -45,6 +45,7 @@ restart = "never"
 ELEVATE_KEYS = "/var/lib/sshd/elevate_keys"
 LISTENING = b"sshd: listening on port 22"
 SSH_WAIT = 120.0
+REQUEST_IDENTITIES = 11
 SIGN_REQUEST = 13
 
 
@@ -174,18 +175,18 @@ def _play(guest: Guest, relay: Relay, port: int, account: str, key: Path, other:
         guest.typed(f"echo {_fingerprint(allowed)} > {ELEVATE_KEYS}")
 
     def refused(r: subprocess.CompletedProcess[str], why: str, what: str) -> None:
-        guest.verdict(r.returncode == 1 and f"refused: {why}" in r.stderr
-                      and "stopped" not in r.stdout, what, said(r))
+        guest.verdict(r.returncode == 1 and f"refused: {why}" in r.stdout
+                      and f"stopped {SERVICE}" not in r.stdout, what, said(r))
 
     stop = f"sudo --service {SERVICE} -- svc stop {SERVICE}"
 
     r = ssh(f"svc stop {SERVICE}")
-    guest.verdict(r.returncode != 0 and "stopped" not in r.stdout,
+    guest.verdict(r.returncode == 1 and "svc: refused: no right to connect" in r.stdout,
                   "a login without `sudo` can't stop a system service", said(r))
 
     allow(other)
     refused(ssh(stop), "key-not-allowed", "a key that logs in but isn't allowed can't elevate")
-    guest.verdict(SIGN_REQUEST not in relay.asked, "and is asked for no signature",
+    guest.verdict(relay.asked == [REQUEST_IDENTITIES], "and is asked for no signature",
                   str(relay.asked))
 
     allow(key)
@@ -199,7 +200,7 @@ def _play(guest: Guest, relay: Relay, port: int, account: str, key: Path, other:
     guest.verdict(r.returncode == 0 and "SSH_AUTH_SOCK" not in r.stdout
                   and "PRISM_ELEVATE_SEED=0" in r.stdout,
                   "a session is told of its elevation endpoint and of no agent", said(r))
-    guest.verdict(not relay.asked,
+    guest.verdict(r.returncode == 0 and not relay.asked,
                   "a session that asks for nothing reaches no agent", said(r))
 
     r = ssh(stop)
@@ -214,5 +215,5 @@ def _play(guest: Guest, relay: Relay, port: int, account: str, key: Path, other:
                   said(r))
 
     r = ssh(f"sudo --service {SERVICE} -- svc stop netd")
-    guest.verdict(r.returncode == 1 and "no control right on netd" in r.stdout + r.stderr,
+    guest.verdict(r.returncode == 1 and "no control right on netd" in r.stdout,
                   "a grant for one service is none for another", said(r))
