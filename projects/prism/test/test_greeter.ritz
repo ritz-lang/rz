@@ -10,17 +10,21 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.int_ops { int_abs }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 
 import apphost.glyphs { MonoGlyphs }
 import apphost.run { Host, HostStep }
+import apphost.surface { Area }
 import greeter.app {
     GreeterApp, Greeting, IDLE_BACKSTOP_MS, LoginPort, Msg, PortError, SPLASH_BACKSTOP_MS,
     SPLASH_FADE_MS, SPLASH_POLL_MS, greet_start, greet_turn, greeter_theme,
 }
-import greeter.core { Entry, Greeter, LoginAnswer, Look, PHRASE_PROMPT, Verdict }
+import greeter.core {
+    Entry, Greeter, LoginAnswer, Look, PHRASE_EXPLAINED, PHRASE_PROMPT, Verdict
+}
 import greeter.scene { Scene, backdrop_for }
+import greeter.wrap { wrap_words }
 import imaging.image { Image, Rgba }
 import iris.core.color { Color }
 import iris.core.geom { Rect, Size }
@@ -31,7 +35,9 @@ import iris.ui.key { Key }
 import iris.ui.node { Role }
 import iris.ui.testui { TestUi }
 import protocol.event { KeyCode }
-import session.art { BAR_ALPHA, BAR_FILL, FIELD_BG, FIELD_BORDER, TRACK, TRACK_ALPHA, stage_layout }
+import session.art {
+    BAR_ALPHA, BAR_FILL, FIELD_BG, FIELD_BORDER, FIELD_PAD, TRACK, TRACK_ALPHA, stage_layout
+}
 import session.desk { Phase, Session }
 import session.login_field { DENIED, LoginOutcome, NAME_PROMPT, THROTTLED, UNAVAILABLE }
 import term.display { DisplayEvent, SurfaceConfigure }
@@ -179,19 +185,43 @@ fn at_password(faces: ScreenFaces, name: StrView) -> TestUi<GreeterApp<MockLogin
     assert ui.app().form().name().eq(name), "the name was kept"
     ui
 
-# What the login field says: the one text the login draws but its caret.
+# What the login field says: the last text the login draws but its caret.
 [[test_helper]]
-fn field_says(ui: @TestUi<GreeterApp<MockLogin>, Msg>) -> StrView
+fn field_says(ui: @TestUi<GreeterApp<MockLogin>, Msg>) -> String
+    var says: Option<String> = None
     let list: @PaintList = ui.ui().paint_list()
     for i in 0..list.len()
         let item: @PaintItem = list.get(i)
         match item.op
             PaintOp.Text(t, _, _) =>
                 if not t.as_view().eq(CARET)
-                    return t.as_view()
+                    says = Some(string_from(t.as_view()))
             _ => pass
-    assert false, "the field shows text"
-    ""
+    match says
+        Some(text) => text
+        None =>
+            assert false, "the field shows text"
+            string_new()
+
+# The login on a `width` by `height` surface, asking a newcomer for a phrase.
+[[test_helper]]
+fn at_phrase(faces: ScreenFaces, width: i64, height: i64) -> TestUi<GreeterApp<MockLogin>, Msg>
+    var ui: TestUi<GreeterApp<MockLogin>, Msg> = at_password(faces, NEWCOMER)
+    let _ = ui.resize(Size { width: width as f32, height: height as f32 })
+    let _ = ui.ui_send(Msg.Resized(width, height, 1.0))
+    let _ = ui.type_text(NEWCOMER)
+    let _ = ui.press(Key.Enter)
+    assert ui.app().form().phrase().is_some(), "the phrase is asked"
+    ui
+
+# The explanation's lines as laid out, joined by spaces.
+fn explanation_shown(ui: @TestUi<GreeterApp<MockLogin>, Msg>) -> String
+    var all: String = string_new()
+    for i in 0..ui.count(Role.Text)
+        if i > 0
+            all.push_str(" ")
+        all.push_str(ui.nth_name(Role.Text, i).unwrap_or(""))
+    all
 
 fn is_running(g: Greeting) -> bool
     match g
@@ -350,6 +380,59 @@ fn test_greeter_form_refusal_at_the_phrase_asks_for_a_name_again() -> i32
     assert form.enter() == Entry.Ignored, "it asks for a name again"
     0
 
+[[test]]
+fn test_greeter_form_explains_the_phrase_only_while_it_asks_for_one() -> i32
+    var form: Greeter = Greeter.new()
+    assert form.explanation().is_none(), "a name needs no explaining"
+    let _ = form.edit("n")
+    let _ = form.enter()
+    assert form.explanation().is_none(), "nor a password"
+    let _ = form.edit("p")
+    let _ = form.answer(LoginAnswer.NeedPhrase)
+    assert form.explanation().unwrap_or("").eq(PHRASE_EXPLAINED), "a phrase does"
+    let _ = form.edit("blue")
+    assert form.explanation().is_some(), "and still while it is typed"
+    let _ = form.answer(LoginAnswer.Unavailable)
+    assert form.explanation().is_none(), "but not once refused"
+    0
+
+[[test]]
+fn test_greeter_phrase_explanation_says_what_it_is_and_is_not() -> i32
+    assert PHRASE_EXPLAINED.contains("asks for your password"), "what it is for"
+    assert PHRASE_EXPLAINED.contains("After login"), "the greeter itself never shows it"
+    assert PHRASE_EXPLAINED.contains("is not a password"), "what it is not"
+    assert PHRASE_EXPLAINED.contains("unlocks nothing"), "nor a key"
+    assert PHRASE_EXPLAINED.contains("shown on screen"), "that it is shown"
+    assert PHRASE_EXPLAINED.contains("Never reuse a password here"), "and no password goes there"
+    0
+
+# ---- wrapping -----------------------------------------------------------------
+
+[[test]]
+fn test_wrap_words_breaks_at_spaces_within_the_width() -> i32
+    let lines: Vec<StrView> = wrap_words("the box is blue", 7)
+    assert lines.len() == 2, "two lines"
+    assert lines.get(0).eq("the box"), "a line exactly as wide as it may be"
+    assert lines.get(1).eq("is blue"), "the rest, with no space before it"
+    0
+
+[[test]]
+fn test_wrap_words_breaks_a_word_longer_than_the_width() -> i32
+    let lines: Vec<StrView> = wrap_words("an elephant", 4)
+    assert lines.len() == 3, "the long word takes two lines"
+    assert lines.get(0).eq("an"), "the word before it"
+    assert lines.get(1).eq("elep"), "as much as fits"
+    assert lines.get(2).eq("hant"), "then the rest"
+    0
+
+[[test]]
+fn test_wrap_words_edges() -> i32
+    assert wrap_words("", 5).len() == 0, "no text, no lines"
+    assert wrap_words("   ", 5).len() == 0, "nor from spaces"
+    assert wrap_words("ab", 0).len() == 2, "a width below one is one"
+    assert wrap_words("ab", -3).len() == 2, "a width below one is one"
+    0
+
 # ---- the scene --------------------------------------------------------------
 
 [[test]]
@@ -380,6 +463,21 @@ fn test_greeter_scene_fills_the_bar_by_steps() -> i32
     assert scene.filled(9, 4) == scene.bar.width, "past the total is full"
     assert scene.filled(1, 0) == scene.bar.width, "no total is full"
     assert scene.filled(-1, 4) == 0, "a step before the first is empty"
+    0
+
+[[test]]
+fn test_greeter_scene_centres_a_panel_just_above_the_field() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let scene: Scene = Scene.new(ART_EDGE, ART_EDGE, NATIVE_W, NATIVE_H, @faces)
+    let panel: Area = scene.panel(20, 3)
+    let cell_w: i64 = faces.for_width(NATIVE_W).cell_w()
+    let cell_h: i64 = faces.for_width(NATIVE_W).cell_h()
+    assert panel.width == 20 * cell_w + 2 * FIELD_PAD, "its columns and padding"
+    assert panel.height == 3 * cell_h + 2 * FIELD_PAD, "its lines and padding"
+    assert int_abs(panel.x - (NATIVE_W - panel.x - panel.width)) <= 1, "centred"
+    assert panel.y + panel.height == scene.field.y - FIELD_PAD, "a pad above the field"
+    assert scene.panel(20, 1000).y == 0, "one too tall starts at the top"
     0
 
 [[test]]
@@ -422,7 +520,7 @@ fn test_greeter_drops_keys_typed_during_the_splash() -> i32
     let _ = ui.press(Key.Enter)
     let _ = ui.ui_send(Msg.Edited(string_from("x")))
     to_login(@&ui)
-    assert field_says(@ui).eq(NAME_PROMPT), "the login comes up clean"
+    assert field_says(@ui).as_view().eq(NAME_PROMPT), "the login comes up clean"
     assert ui.app().port().asked.len() == 0, "nothing reached authd"
     0
 
@@ -503,14 +601,14 @@ fn test_greeter_types_the_name_as_is_and_the_password_masked() -> i32
     let faces: ScreenFaces = ScreenFaces.from_font(@&font)
     var ui: TestUi<GreeterApp<MockLogin>, Msg> = at_login(faces)
     let _ = ui.type_text("harlan")
-    assert field_says(@ui).eq("harlan"), "the name as typed"
+    assert field_says(@ui).as_view().eq("harlan"), "the name as typed"
     let _ = ui.press(Key.Backspace)
-    assert field_says(@ui).eq("harla"), "Backspace rubs out"
+    assert field_says(@ui).as_view().eq("harla"), "Backspace rubs out"
     let _ = ui.type_text("nd")
     let _ = ui.press(Key.Enter)
-    assert field_says(@ui).eq("password for harland"), "it asks for the password"
+    assert field_says(@ui).as_view().eq("password for harland"), "it asks for the password"
     let _ = ui.type_text("abc")
-    assert field_says(@ui).eq("***"), "one mask a byte"
+    assert field_says(@ui).as_view().eq("***"), "one mask a byte"
     assert ui.app().form().password().eq("abc"), "held as typed"
     0
 
@@ -540,7 +638,7 @@ fn test_greeter_refused_login_shows_the_refusal() -> i32
     assert ui.app().port().asked.len() == 1, "one login asked"
     assert ui.app().port().name_at(0).eq("harland"), "the typed pair"
     assert ui.app().port().password_at(0).eq("wrong"), "the typed pair"
-    assert field_says(@ui).eq(DENIED), "the field says so"
+    assert field_says(@ui).as_view().eq(DENIED), "the field says so"
     assert ui.app().form().password().len() == 0, "the password is wiped"
     assert is_running(ui.app().greeting()), "still greeting"
     0
@@ -567,7 +665,7 @@ fn test_greeter_refusal_then_acceptance_hands_off() -> i32
     let _ = ui.press(Key.Enter)
     let _ = ui.type_text("harland")
     let _ = ui.press(Key.Enter)
-    assert field_says(@ui).eq("password for harland"), "the name again, then its password"
+    assert field_says(@ui).as_view().eq("password for harland"), "the name again, then its password"
     let _ = ui.type_text("harland")
     assert ui.press(Key.Enter).closes(), "the second try logs in"
     assert is_handed_off(ui.app().greeting()), "handed off"
@@ -596,10 +694,10 @@ fn test_greeter_first_login_chooses_a_phrase_then_hands_off() -> i32
     var ui: TestUi<GreeterApp<MockLogin>, Msg> = at_password(faces, NEWCOMER)
     let _ = ui.type_text(NEWCOMER)
     assert not ui.press(Key.Enter).closes(), "asked for a phrase, the greeter stays"
-    assert field_says(@ui).eq(PHRASE_PROMPT), "the field asks for one"
+    assert field_says(@ui).as_view().eq(PHRASE_PROMPT), "the field asks for one"
     assert ui.app().port().phrase_at(0).is_empty(), "the first try had none"
     let _ = ui.type_text(NEWCOMER_PHRASE)
-    assert field_says(@ui).eq(NEWCOMER_PHRASE), "the phrase as typed"
+    assert field_says(@ui).as_view().eq(NEWCOMER_PHRASE), "the phrase as typed"
     assert ui.press(Key.Enter).closes(), "the login with the phrase closes the greeter"
     assert is_handed_off(ui.app().greeting()), "handed off"
     assert ui.app().port().asked.len() == 3, "two logins and the release"
@@ -607,6 +705,51 @@ fn test_greeter_first_login_chooses_a_phrase_then_hands_off() -> i32
     assert ui.app().port().password_at(1).eq(NEWCOMER), "the same password"
     assert ui.app().port().phrase_at(1).eq(NEWCOMER_PHRASE), "and the phrase"
     assert ui.app().form().password().len() == 0, "the password is wiped"
+    0
+
+[[test]]
+fn test_greeter_explains_the_phrase_above_the_field_at_every_size() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let widths: [5]i64 = [HINT_W as i64, NATIVE_W, 1280, 1600, 3840]
+    let heights: [5]i64 = [HINT_H as i64, NATIVE_H, 720, 900, 2160]
+    for i in 0..5
+        let ui: TestUi<GreeterApp<MockLogin>, Msg> = at_phrase(faces, widths[i], heights[i])
+        assert explanation_shown(@ui).as_view().eq(PHRASE_EXPLAINED), "every word, in order"
+        let field: Rect = match ui.find_role(Role.TextField)
+            Some(node) => ui.ui().bounds(node)
+            None =>
+                assert false, "the field is up"
+                return 1
+        let scene: Scene = Scene.new(ART_EDGE, ART_EDGE, widths[i], heights[i], @faces)
+        assert field.x == scene.field.x as f32, "the field stays where the stage puts it"
+        assert field.y == scene.field.y as f32, "the field stays where the stage puts it"
+        let cell_w: i64 = faces.for_width(widths[i]).cell_w()
+        var below: f32 = 0.0
+        for n in 0..ui.count(Role.Text)
+            match ui.ui().nth(Role.Text, n)
+                Some(node) =>
+                    let line: Rect = ui.ui().bounds(node)
+                    let ink: f32 = (ui.name(node).len() * cell_w) as f32
+                    assert line.x >= 0.0, "on the surface"
+                    assert line.x + ink <= widths[i] as f32, "to its right edge"
+                    assert line.y >= below, "below the line before"
+                    below = line.y + line.height
+                None =>
+                    assert false, "a line"
+        assert below > 0.0, "there are lines"
+        assert below <= field.y, "all of them above the field"
+    0
+
+[[test]]
+fn test_greeter_explains_nothing_at_the_name_and_the_password() -> i32
+    var font: MonoFont = repo_font()
+    let faces: ScreenFaces = ScreenFaces.from_font(@&font)
+    let ui: TestUi<GreeterApp<MockLogin>, Msg> = at_password(faces, NEWCOMER)
+    assert ui.count(Role.Text) == 0, "no explanation"
+    assert ui.count(Role.Slider) == 1, "the bar is up"
+    let asked: TestUi<GreeterApp<MockLogin>, Msg> = at_phrase(faces, NATIVE_W, NATIVE_H)
+    assert asked.count(Role.Slider) == 0, "the explanation takes the bar's place"
     0
 
 # ---- on prismd --------------------------------------------------------------
