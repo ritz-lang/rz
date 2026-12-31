@@ -52,6 +52,7 @@ import lib.ticketlock { TicketLock }
 import lib.sigqueue {
     sig_bit, Admit, Dispositions, Notice, SharedPending, SignalQueue, SIG_DFL, SIG_IGN, SI_USER,
 }
+import lib.hosttimer { HostTimers }
 import lib.ptimer { Notify, TimerError, TimerEvent, TimerTable, parse_sigevent, PTIMER_CAP }
 import lib.sched {
     Ask, CpuLoads, Placer, Policy, RtBudget, RunQueues, RunState, SchedParam, SliceEnds,
@@ -606,9 +607,9 @@ var g_tty_news: LineNews
 var g_termios: [TERM_BYTES]u8
 var g_poll: [8]u8
 var g_inb: [1]u8
-# Whether a terminal wait, and the idle loop's timer, are posted on the ring.
+# Whether a terminal wait is posted on the ring, and the idle loop's timers.
 var g_tty_posted: bool
-var g_timer_posted: bool
+var g_timers: HostTimers
 # A slot was posted since a vCPU last parked. While the vCPUs run at once the
 # host reads the ring only at a park, so whoever posts sees to one.
 var g_ring_new: bool
@@ -684,6 +685,7 @@ const POLL_HUP_BIT: u8 = 16
 const POLL_SEC_CAP: i64 = 100000
 const SLICE_MS: i64 = 50
 const NS_PER_MS: i64 = 1000000
+const SLICE_NS: u64 = (SLICE_MS * NS_PER_MS) as u64
 const SIGCHLD_NUM: u64 = 17
 const SIGILL_NUM: i64 = 4
 const SIGSEGV_NUM: i64 = 11
@@ -4054,7 +4056,7 @@ fn ring_io(sqe: [u8]) -> i64
             Err(e) => return e
         let stream: LoopStream = match g_loopback[id].stream
             Some(pair) => pair
-            None => return EOPNOTSUPP
+            None => return if op == 27 or op == 22 then unstreamed_recv(id) else EOPNOTSUPP
         if op == 26 or op == 23
             # A SEND's msg_flags are in the SQE's op-flags union; a WRITE has none.
             let msg_flags: u64 = if op == 26 then i32_at(sqe, SQE_MSG_FLAGS_AT) as u64 else 0
@@ -4099,6 +4101,19 @@ fn ring_io(sqe: [u8]) -> i64
                 return host_io(slot, UserBuf.Vec(va, len), off, writing, DiskWait.Here)
             return host_io(slot, UserBuf.Flat(va, len), off, writing, DiskWait.Here)
         _ => EOPNOTSUPP
+
+# What a ring read gets on socket `id`, which has no guest stream: ENOTCONN
+# for an inet stream with no peer, as on Linux; EOPNOTSUPP for the rest,
+# which only their own calls serve.
+fn unstreamed_recv(id: i64) -> i64
+    if g_socks.is_unix(id)
+        return EOPNOTSUPP
+    match g_socks.peer_of(id)
+        Some(_) => return EOPNOTSUPP
+        None => pass
+    match g_socks.kind_of(id)
+        Some(kind) => if kind == SockKind.Stream then ENOTCONN else EOPNOTSUPP
+        None => EOPNOTSUPP
 
 const READ_LIMIT: i64 = 256
 var g_reads: [READ_LIMIT]Option<PendingRead>
@@ -8278,10 +8293,17 @@ fn post_idle_waits()
     if anyone_sleeping()
         post_timer()
 
-# Have the host wake the guest in a slice. At most one timer is posted.
+# Have the host wake the guest at the soonest sleep or alarm, within a
+# slice. expire_timers has just run, so a deadline past is one it could not
+# end: a stopped task's sleep, or a CPU timer, which an idle guest does not
+# advance.
 fn post_timer()
-    if not g_timer_posted
-        g_timer_posted = post_on_ring(OP_TIMER, 0, 0, SLICE_MS as u64, TTY_RING_TASK)
+    let dues: [2]u64 = [g_sleeps_due, g_timers_due]
+    match g_timers.ask(now_ns(CLOCK_MONOTONIC), @dues, SLICE_NS)
+        Some(ms) =>
+            if not post_on_ring(OP_TIMER, 0, 0, ms, TTY_RING_TASK)
+                g_timers.fired()
+        None => pass
 
 # The host's standard fds, 0 to 2.
 const STDIO_FDS: i64 = 3
@@ -13006,8 +13028,7 @@ fn apply_ring()
                             rerun = true
                     OP_ROOM =>
                         rerun = true
-                    OP_TIMER =>
-                        g_timer_posted = false
+                    OP_TIMER => g_timers.fired()
                     OP_WINDOW => window_wait_done(slot.result)
                     OP_NET => net_answered(slot.task as i64)
                     OP_NET_CLOSE =>
