@@ -1,0 +1,260 @@
+# svc_schedule: when a manifest's [timer] says a one-shot runs
+# (projects/harland/docs/SUPERVISOR.md section 19.2): its durations, its
+# calendar form, and when a calendar is next due.
+#
+# Pure: test/test_svc_schedule.ritz runs it on the host.
+
+import ritzlib.ascii { ascii_is_digit }
+import ritzlib.datetime { UnixTime, UtcDateTime, Weekday }
+import ritzlib.option { Option }
+import ritzlib.strview { StrView }
+import ritzlib.tz { TimeZone }
+
+const SECOND_MS: i64 = 1000
+const MINUTE_MS: i64 = 60 * SECOND_MS
+const HOUR_MS: i64 = 60 * MINUTE_MS
+const DAY_MS: i64 = 24 * HOUR_MS
+# The longest duration, ten years: its ms are far inside an i64.
+const DURATION_MAX_MS: i64 = 3650 * DAY_MS
+# The shortest `every`.
+pub const EVERY_MIN_MS: i64 = SECOND_MS
+# An `every` shorter than this leaves no record of its runs.
+const RECORDED_EVERY_MS: i64 = HOUR_MS
+
+const MINUTE_S: i64 = 60
+const HOUR_S: i64 = 3600
+const DAY_S: i64 = 86400
+const HOURS_PER_DAY: i64 = 24
+const MINUTES_PER_HOUR: i64 = 60
+const DAYS_PER_WEEK: i64 = 7
+const MONTH_DAYS_MAX: i64 = 31
+const EVERY_WEEKDAY: u32 = 0x7F
+# How far ahead a calendar is searched. The 31st, its rarest day, comes
+# within 62.
+const SEARCH_DAYS: i64 = 64
+# The longest gap a zone's clocks have skipped is a day.
+const GAP_MAX_MINUTES: i64 = 1500
+
+const WEEKDAY_WORDS: [DAYS_PER_WEEK]StrView = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+
+struct DurationUnit
+    suffix: u8
+    ms: i64
+
+const UNITS: [4]DurationUnit = [
+    DurationUnit { suffix: 's', ms: SECOND_MS },
+    DurationUnit { suffix: 'm', ms: MINUTE_MS },
+    DurationUnit { suffix: 'h', ms: HOUR_MS },
+    DurationUnit { suffix: 'd', ms: DAY_MS },
+]
+
+# The days a calendar runs on.
+enum Days
+    Week(u32)                   # bit 0 for Monday to bit 6 for Sunday
+    Month(u32)                  # bit N - 1 for the Nth
+
+enum Hours
+    Every
+    At(i64)
+
+# A `calendar` key: a local time on some days.
+pub struct Calendar
+    days: Days
+    hours: Hours
+    minute: i64
+
+# What a run missed while the machine was off does.
+pub enum MissedRun
+    Run                         # it runs once at the next boot
+    Skip
+
+# When a timer's runs are due.
+pub enum When
+    Every                       # this long after the last run started
+        every_ms: i64
+        first_ms: Option<i64>   # the first run, after svcd's start; None: one interval in
+    OnCalendar(Calendar)
+    AfterBoot(i64)              # once, this many ms after svcd's start
+
+# A manifest's [timer].
+pub struct Schedule
+    when: When
+    missed: MissedRun
+
+impl Schedule
+    # Whether svcd records this timer's runs, to know what one missed. A
+    # short interval would write the pool all day to save nothing, and a run
+    # after boot is never missed.
+    pub fn keeps_record(self: Schedule) -> bool
+        match self.when
+            Every(every_ms, _) => every_ms >= RECORDED_EVERY_MS
+            OnCalendar(_) => true
+            AfterBoot(_) => false
+
+# The number `text`, all digits, spells; None for anything else or past an
+# i64.
+fn whole_number(text: StrView) -> Option<i64>
+    for b in text
+        if not ascii_is_digit(b)
+            return None
+    text.parse_i64()
+
+# The ms of a duration: a whole number and one of s, m, h and d, at most ten
+# years.
+pub fn parse_duration_ms(text: StrView) -> Option<i64>
+    if text.len < 2
+        return None
+    let count: i64 = whole_number(text.take(text.len - 1))?
+    let suffix: u8 = text.get(text.len - 1)
+    for unit in UNITS
+        if unit.suffix == suffix
+            return if count <= DURATION_MAX_MS / unit.ms then Some(count * unit.ms) else None
+    None
+
+# `"[days] HH:MM"`: `daily` (the default), weekdays as `mon`, `mon,thu` or
+# `mon-fri`, or days of the month as `1` or `1,15`; `HH` may be `*`.
+pub fn parse_calendar(text: StrView) -> Option<Calendar>
+    match text.split_once(' ')
+        Some(pair) => calendar_of(parse_days(pair.before)?, pair.after)
+        None => calendar_of(Days.Week(EVERY_WEEKDAY), text)
+
+fn calendar_of(days: Days, time: StrView) -> Option<Calendar>
+    let pair = time.split_once(':')?
+    let hours: Hours = match pair.before
+        "*" => Hours.Every
+        _ => Hours.At(two_digits(pair.before, HOURS_PER_DAY)?)
+    let minute: i64 = two_digits(pair.after, MINUTES_PER_HOUR)?
+    Some(Calendar { days: days, hours: hours, minute: minute })
+
+# The two digits `text`, below `limit`.
+fn two_digits(text: StrView, limit: i64) -> Option<i64>
+    if text.len != 2
+        return None
+    let n: i64 = whole_number(text)?
+    if n < limit then Some(n) else None
+
+fn parse_days(text: StrView) -> Option<Days>
+    if text.eq("daily")
+        return Some(Days.Week(EVERY_WEEKDAY))
+    match text.split_once('-')
+        Some(range) =>
+            return weekday_range(weekday_index(range.before)?, weekday_index(range.after)?)
+        None => pass
+    match month_days(text)
+        Some(days) => Some(days)
+        None => weekday_list(text)
+
+fn weekday_index(word: StrView) -> Option<i64>
+    for i in 0..WEEKDAY_WORDS.len
+        if WEEKDAY_WORDS[i].eq(word)
+            return Some(i)
+    None
+
+# `first` to `last`, both included, over Sunday when `last` is the earlier.
+fn weekday_range(first: i64, last: i64) -> Option<Days>
+    let length: i64 = (last - first + DAYS_PER_WEEK) % DAYS_PER_WEEK
+    var days: u32 = 0
+    for i in 0..=length
+        days = days | bit((first + i) % DAYS_PER_WEEK)
+    Some(Days.Week(days))
+
+fn weekday_list(text: StrView) -> Option<Days>
+    var days: u32 = 0
+    var rest: StrView = text
+    loop
+        match rest.split_once(',')
+            Some(pair) =>
+                days = days | bit(weekday_index(pair.before)?)
+                rest = pair.after
+            None => return Some(Days.Week(days | bit(weekday_index(rest)?)))
+
+fn month_days(text: StrView) -> Option<Days>
+    var days: u32 = 0
+    var rest: StrView = text
+    loop
+        match rest.split_once(',')
+            Some(pair) =>
+                days = days | bit(month_day(pair.before)? - 1)
+                rest = pair.after
+            None => return Some(Days.Month(days | bit(month_day(rest)? - 1)))
+
+fn month_day(text: StrView) -> Option<i64>
+    if text.len < 1 or text.len > 2
+        return None
+    let n: i64 = whole_number(text)?
+    if 1 <= n <= MONTH_DAYS_MAX then Some(n) else None
+
+fn bit(i: i64) -> u32
+    1 << (i as u32)
+
+impl Days
+    # Whether they hold the local date of `date`.
+    fn hold(self: Days, date: @UtcDateTime) -> bool
+        match self
+            Week(days) =>
+                match date.weekday()
+                    Ok(day) => (days & bit(weekday_number(day))) != 0
+                    Err(_) => false
+            Month(days) => (days & bit(date.day - 1)) != 0
+
+# Monday is 0.
+fn weekday_number(day: Weekday) -> i64
+    match day
+        Monday => 0
+        Tuesday => 1
+        Wednesday => 2
+        Thursday => 3
+        Friday => 4
+        Saturday => 5
+        Sunday => 6
+
+impl Calendar
+    # The first Unix second after `after_s` this calendar is due in `zone`.
+    # A time the clocks skip is due at the first minute after the gap, one
+    # they repeat the first time only. None past the calendar's years.
+    pub fn next_after(self: @Calendar, zone: @TimeZone, after_s: i64) -> Option<i64>
+        let offset: i64 = zone.offset_at(UnixTime { seconds: after_s, nanos: 0 }).as_seconds()
+        let local: UtcDateTime = civil(after_s + offset)?
+        let of_day: i64 = local.hour * HOUR_S + local.minute * MINUTE_S + local.second
+        let today: i64 = after_s + offset - of_day
+        # From yesterday: a time skipped before midnight is due after it.
+        for d in -1..SEARCH_DAYS
+            let midnight: i64 = today + d * DAY_S
+            let date: UtcDateTime = civil(midnight)?
+            if not self.days.hold(@date)
+                continue
+            match self.due_on(zone, midnight, after_s)
+                Some(due) => return Some(due)
+                None => pass
+        None
+
+    # The first due second after `after_s` on the local day starting at
+    # `midnight`, a local time read as UTC.
+    fn due_on(self: @Calendar, zone: @TimeZone, midnight: i64, after_s: i64) -> Option<i64>
+        match self.hours
+            At(hour) => self.due_at(zone, midnight + hour * HOUR_S, after_s)
+            Every =>
+                for hour in 0..HOURS_PER_DAY
+                    match self.due_at(zone, midnight + hour * HOUR_S, after_s)
+                        Some(due) => return Some(due)
+                        None => pass
+                None
+
+    # The second this calendar's minute of the local `hour` is due, when
+    # that is after `after_s`.
+    fn due_at(self: @Calendar, zone: @TimeZone, hour: i64, after_s: i64) -> Option<i64>
+        let due: i64 = instant_of(zone, hour + self.minute * MINUTE_S)?
+        if due > after_s then Some(due) else None
+
+fn civil(seconds: i64) -> Option<UtcDateTime>
+    UtcDateTime.from_unix(UnixTime { seconds: seconds, nanos: 0 }).ok()
+
+# The Unix second of `local`, a local time read as UTC: the earlier of two,
+# and for a time the clocks skipped the first minute after the gap.
+fn instant_of(zone: @TimeZone, local: i64) -> Option<i64>
+    for minute in 0..GAP_MAX_MINUTES
+        match zone.resolve_local(UnixTime { seconds: local + minute * MINUTE_S, nanos: 0 })
+            Unique(t) => return Some(t.seconds)
+            Ambiguous(earlier, _) => return Some(earlier.seconds)
+            Nonexistent => pass
+    None

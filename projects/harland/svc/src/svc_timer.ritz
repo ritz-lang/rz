@@ -1,0 +1,254 @@
+# svc_timer: when a timer's next run is due, on the two clocks svcd reads
+# (projects/harland/docs/SUPERVISOR.md sections 19.2 and 19.3), and the
+# record of its last run that outlives the machine.
+#
+# An interval counts on svcd's own clock. A calendar is due by the wall
+# clock, so it is looked for against that at each look, and worked out
+# again when the wall clock went back.
+#
+# Pure: test/test_svc_timer.ritz runs it on the host. src/svcd_timers.ritz
+# keeps the records.
+
+import ritzlib.option { Option }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.tz { TimeZone }
+import svc_schedule { Calendar, MissedRun, Schedule, When }
+
+const SECOND_MS: i64 = 1000
+# A calendar run at a wall time further ahead than this was timed by a clock
+# that was wrong, and holds no later run back.
+const STEP_BACK_MAX_MS: i64 = 7 * 24 * 60 * 60 * SECOND_MS
+
+# The clocks at one moment.
+pub struct Clocks
+    svcd_ms: i64                # since svcd started: it only goes forward
+    wall_ms: Option<i64>        # since the Unix epoch; None while it is not known
+
+# A run that is due.
+pub struct Run
+    due_ms: Option<i64>         # the wall time it was due; None with no wall clock
+
+# What svcd keeps of a timer's last run across boots, in wall ms.
+pub struct RunRecord
+    due_ms: i64
+    started_ms: i64
+    ended_ms: Option<i64>       # None: it runs, or a power cut ended it
+
+const DUE_KEY: StrView = "due_ms"
+const STARTED_KEY: StrView = "started_ms"
+const ENDED_KEY: StrView = "ended_ms"
+
+impl RunRecord
+    # The record as its file holds it: a `key value` line for each time.
+    pub fn text(self: @RunRecord) -> String
+        var out: String = string_new()
+        format_into(@&out, "{DUE_KEY} {self.due_ms}\n{STARTED_KEY} {self.started_ms}\n")
+        match self.ended_ms
+            Some(ended) => format_into(@&out, "{ENDED_KEY} {ended}\n")
+            None => pass
+        out
+
+# The record `text` holds; None when it is not one.
+pub fn parse_run_record(text: StrView) -> Option<RunRecord>
+    Some(RunRecord {
+        due_ms: time_at(text, DUE_KEY)?, started_ms: time_at(text, STARTED_KEY)?,
+        ended_ms: time_at(text, ENDED_KEY),
+    })
+
+# The time on `text`'s line for `key`; None without one, or before the epoch.
+fn time_at(text: StrView, key: StrView) -> Option<i64>
+    var rest: StrView = text
+    while rest.len > 0
+        let line: StrView = rest.take(rest.find_byte('\n'))
+        rest = rest.skip(line.len + 1)
+        match line.split_once(' ')
+            Some(pair) =>
+                if pair.before.eq(key)
+                    let ms: i64 = pair.after.parse_i64()?
+                    return if ms >= 0 then Some(ms) else None
+            None => pass
+    None
+
+# When a timer runs next.
+pub enum Next
+    AtSvcd(i64)                 # at this time on svcd's clock
+    AtWall(i64)                 # at this wall time, in ms
+    NoClock                     # a calendar, and the wall clock is not known
+    Never
+
+pub struct JobTimer
+    schedule: Schedule
+    next: Next
+    owed: Option<Run>           # the run missed while the machine was off
+    ran_ms: Option<i64>         # the wall time its last run started, or came due
+    looked_ms: i64              # the wall time `next` was last held against
+
+impl JobTimer
+    # The timer of `schedule` as svcd starts, `record` its last run's.
+    pub fn new(
+        schedule: Schedule, record: Option<RunRecord>, clocks: Clocks, zone: @TimeZone,
+    ) -> JobTimer
+        var timer = JobTimer {
+            schedule: schedule, next: Next.Never, owed: None, ran_ms: None, looked_ms: 0,
+        }
+        match record
+            Some(last) => timer.ran_ms = Some(last.started_ms)
+            None => pass
+        match schedule.when
+            Every(every_ms, first_ms) => timer.start_interval(every_ms, first_ms, clocks)
+            OnCalendar(calendar) => timer.start_calendar(@calendar, clocks, zone)
+            AfterBoot(ms) => timer.next = Next.AtSvcd(ms)
+        match schedule.missed
+            Run => pass
+            Skip => timer.owed = None
+        timer
+
+    # The timer of `schedule`, which a swap put in place of `old`'s: it goes on
+    # from `old`'s last run and owes none. A time after boot that has passed
+    # does not come again.
+    pub fn replacing(
+        old: Option<JobTimer>, schedule: Schedule, clocks: Clocks, zone: @TimeZone,
+    ) -> JobTimer
+        let ran_ms: Option<i64> = match old
+            Some(t) => t.ran_ms
+            None => None
+        let record: Option<RunRecord> = match ran_ms
+            Some(ms) => Some(RunRecord { due_ms: ms, started_ms: ms, ended_ms: None })
+            None => None
+        var timer: JobTimer = JobTimer.new(schedule, record, clocks, zone)
+        match schedule.when
+            AfterBoot(ms) =>
+                if ms <= clocks.svcd_ms
+                    timer.next = Next.Never
+            Every(every_ms, first_ms) =>
+                if first_ms.unwrap_or(0) <= clocks.svcd_ms
+                    timer.start_interval(every_ms, None, clocks)
+            OnCalendar(_) => pass
+        timer.owed = None
+        timer
+
+    # The first run of an interval: at `first_ms`, or where the runs of the
+    # last boot left off, or one interval in.
+    fn start_interval(self: @&JobTimer, every_ms: i64, first_ms: Option<i64>, clocks: Clocks)
+        var wait_ms: i64 = every_ms
+        match since(self.ran_ms, clocks.wall_ms)
+            Some(past_ms) =>
+                wait_ms = every_ms - past_ms % every_ms
+                if past_ms >= every_ms
+                    let now_ms: i64 = clocks.wall_ms.unwrap_or(0)
+                    self.owed = Some(Run { due_ms: Some(now_ms - past_ms + every_ms) })
+            None => pass
+        self.next = Next.AtSvcd(first_ms.unwrap_or(clocks.svcd_ms + wait_ms))
+
+    fn start_calendar(self: @&JobTimer, calendar: @Calendar, clocks: Clocks, zone: @TimeZone)
+        self.set_calendar(calendar, clocks, zone)
+        let now_ms: i64 = match clocks.wall_ms
+            Some(ms) => ms
+            None => return
+        let ran_ms: i64 = match self.ran_ms
+            Some(ms) => ms
+            None => return
+        match due_after(calendar, zone, ran_ms)
+            Some(due_ms) =>
+                if due_ms <= now_ms
+                    self.owed = Some(Run { due_ms: Some(due_ms) })
+            None => pass
+
+    # Work out a calendar's next run: the first due after now, and after the
+    # last run when the clock went back behind that.
+    fn set_calendar(self: @&JobTimer, calendar: @Calendar, clocks: Clocks, zone: @TimeZone)
+        let now_ms: i64 = match clocks.wall_ms
+            Some(ms) => ms
+            None =>
+                self.next = Next.NoClock
+                return
+        let ran_ms: i64 = self.ran_ms.unwrap_or(now_ms)
+        let ahead: bool = now_ms < ran_ms <= now_ms + STEP_BACK_MAX_MS
+        self.looked_ms = now_ms
+        self.next = match due_after(calendar, zone, if ahead then ran_ms else now_ms)
+            Some(due_ms) => Next.AtWall(due_ms)
+            None => Next.Never
+
+    # The run due now, if one is; the timer moves on to the one after it.
+    pub fn take_due(self: @&JobTimer, clocks: Clocks, zone: @TimeZone) -> Option<Run>
+        let due: Option<Run> = match self.schedule.when
+            Every(every_ms, _) => self.take_at(clocks, Next.AtSvcd(clocks.svcd_ms + every_ms))
+            OnCalendar(calendar) => self.take_calendar(@calendar, clocks, zone)
+            AfterBoot(_) => self.take_at(clocks, Next.Never)
+        if due.is_some()
+            self.owed = None
+        due
+
+    # The run due by svcd's clock; `then_next` is next once it is taken.
+    fn take_at(self: @&JobTimer, clocks: Clocks, then_next: Next) -> Option<Run>
+        match self.next
+            AtSvcd(at_ms) =>
+                if clocks.svcd_ms < at_ms
+                    return None
+                self.next = then_next
+                Some(Run { due_ms: clocks.wall_ms })
+            AtWall | NoClock | Never => None
+
+    fn take_calendar(
+        self: @&JobTimer, calendar: @Calendar, clocks: Clocks, zone: @TimeZone,
+    ) -> Option<Run>
+        let now_ms: i64 = clocks.wall_ms?
+        let due_ms: i64 = match self.next
+            AtWall(at_ms) => at_ms
+            NoClock =>
+                self.set_calendar(calendar, clocks, zone)
+                return None
+            AtSvcd | Never => return None
+        if now_ms < self.looked_ms
+            self.set_calendar(calendar, clocks, zone)
+            return None
+        self.looked_ms = now_ms
+        if now_ms < due_ms
+            return None
+        self.ran_ms = Some(now_ms)
+        self.set_calendar(calendar, clocks, zone)
+        Some(Run { due_ms: Some(due_ms) })
+
+    # The run missed while the machine was off, if one was and it has not
+    # been taken.
+    pub fn take_owed(self: @&JobTimer) -> Option<Run>
+        let run: Option<Run> = self.owed
+        self.owed = None
+        run
+
+    pub fn owes_run(self: @JobTimer) -> bool
+        self.owed.is_some()
+
+    # A run this timer gave has started: an interval counts from here.
+    pub fn on_start(self: @&JobTimer, clocks: Clocks)
+        self.ran_ms = clocks.wall_ms
+        match self.schedule.when
+            Every(every_ms, _) => self.next = Next.AtSvcd(clocks.svcd_ms + every_ms)
+            OnCalendar | AfterBoot => pass
+
+    # When the next run is due, in ms from now, 0 for overdue; None when
+    # nothing is.
+    pub fn due_in_ms(self: @JobTimer, clocks: Clocks) -> Option<i64>
+        let wait_ms: i64 = match self.next
+            AtSvcd(at_ms) => at_ms - clocks.svcd_ms
+            AtWall(at_ms) => at_ms - clocks.wall_ms?
+            NoClock | Never => return None
+        Some(if wait_ms > 0 then wait_ms else 0)
+
+    # Whether this timer waits for a wall clock.
+    pub fn wants_clock(self: @JobTimer) -> bool
+        match self.next
+            NoClock => true
+            AtSvcd | AtWall | Never => false
+
+# How long before `now_ms` `then_ms` was; None with either unknown, or for a
+# time still to come.
+fn since(then_ms: Option<i64>, now_ms: Option<i64>) -> Option<i64>
+    let past_ms: i64 = now_ms? - then_ms?
+    if past_ms >= 0 then Some(past_ms) else None
+
+# When `calendar` is first due after `after_ms`, in wall ms.
+fn due_after(calendar: @Calendar, zone: @TimeZone, after_ms: i64) -> Option<i64>
+    let due_s: i64 = calendar.next_after(zone, after_ms / SECOND_MS)?
+    Some(due_s * SECOND_MS)

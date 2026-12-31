@@ -1,0 +1,65 @@
+# svcd_timers: the record of each timer's last run, in a file of its own
+# that outlives the machine (docs/SUPERVISOR.md section 19.3), and the
+# clocks a timer is due by.
+#
+# A record is replaced whole, so a power cut leaves the old one or the new.
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_RDONLY, fd_open }
+import ritzlib.fs { mkdir_all, path_join, read_file }
+import ritzlib.fs.atomic { write_atomic }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.time { now_unix_ms }
+import svc_timer { Clocks, RunRecord, parse_run_record }
+
+pub const TIMERS_DIR: StrView = "/var/lib/svcd/timers"
+
+# Why a record was not read.
+pub enum RunRecordError
+    Read(Errno)
+    Damaged
+
+impl RunRecordError
+    pub fn describe(self: RunRecordError) -> String
+        match self
+            Read(e) => string_from(e.name())
+            Damaged => string_from("not a record of a run")
+
+# The clocks now, `svcd_ms` on svcd's own. A kernel with no wall clock says
+# it is the epoch.
+pub fn clocks_at(svcd_ms: i64) -> Clocks
+    let wall_ms: i64 = now_unix_ms()
+    Clocks { svcd_ms: svcd_ms, wall_ms: if wall_ms > 0 then Some(wall_ms) else None }
+
+# The record of timer `name` in `dir`; None when it has none.
+pub fn load_record(dir: StrView, name: StrView) -> Result<Option<RunRecord>, RunRecordError>
+    match read_file(path_join(dir, name).as_view())
+        Ok(text) =>
+            match parse_run_record(text.as_view())
+                Some(record) => Ok(Some(record))
+                None => Err(RunRecordError.Damaged)
+        Err(e) =>
+            match e
+                NoEnt => Ok(None)
+                _ => Err(RunRecordError.Read(e))
+
+# Make `record` timer `name`'s in `dir`, which is made if missing, and wait
+# until it is on storage. Ok on a machine with none, which keeps the record
+# until it powers off.
+pub fn save_record(dir: StrView, name: StrView, record: @RunRecord) -> Result<(), Errno>
+    mkdir_all(dir)?
+    let path: String = path_join(dir, name)
+    let text: String = record.text()
+    write_atomic(path.as_view(), text.as_view().as_bytes())?
+    # The replacement is whole, but not on storage: an fsync of the file is.
+    var file: Fd = fd_open(path.as_view(), O_RDONLY, 0)?
+    defer file.close_quiet()
+    match file.fsync()
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                NoDev => Ok(())
+                _ => Err(e)

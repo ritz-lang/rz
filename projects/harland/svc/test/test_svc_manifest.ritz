@@ -19,8 +19,9 @@ import lib.session_grants { SESSION_DEVICES }
 import svc_admin { ADMIN_RIGHTS, ADMIN_SWAP }
 import svc_manifest {
     ACTIVATE_LIMIT_MS, CapKind, CpuShare, Managed, Manifest, ManifestError, OVERLAP_DRAIN_MS_MAX,
-    RestartPolicy, SwapMode, login_service, parse_manifest, services_dir,
+    RestartPolicy, ServiceKind, SwapMode, login_service, parse_manifest, services_dir,
 }
+import svc_schedule { MissedRun, Schedule, When }
 
 # `lines` joined into one manifest, each ended by a newline.
 fn manifest_text(lines: [StrView]) -> String
@@ -1123,4 +1124,144 @@ fn test_manifest_is_enabled_unless_it_says_not() -> i32
             assert key.as_view().eq("enabled"), "a bool"
         _ =>
             assert false, "the wrong type"
+    0
+
+# A one-shot manifest with `keys` at its top level and `timer` in its
+# [timer]; no [timer] for "".
+fn one_shot(keys: StrView, timer: StrView) -> String
+    var text: String = string_new()
+    format_into(@&text, "name = \"a\"\nexec = \"/bin/a\"\nkind = \"oneshot\"\n{keys}\n")
+    if timer.len > 0
+        format_into(@&text, "[timer]\n{timer}\n")
+    text
+
+# The schedule of a one-shot whose [timer] is `timer`.
+[[test_helper]]
+fn schedule(timer: StrView) -> Schedule
+    let text: String = one_shot("", timer)
+    match parsed(text.as_view()).timer
+        Some(s) => s
+        None =>
+            assert false, "it has a timer"
+            Schedule { when: When.AfterBoot(0), missed: MissedRun.Skip }
+
+[[test_helper]]
+fn expect_refusal(text: @String, want: StrView)
+    let why: String = refusal(text.as_view()).describe()
+    assert why.as_view().eq(want), "the refusal's words"
+
+[[test]]
+fn test_manifest_one_shot_is_not_restarted_and_has_no_time_limit() -> i32
+    let text: String = one_shot("", "")
+    let m: Manifest = parsed(text.as_view())
+    assert m.kind == ServiceKind.OneShot, "the kind"
+    assert m.restart == RestartPolicy.Never, "a failure stays failed"
+    assert m.health_ms == 0, "no limit"
+    assert m.timer.is_none(), "no timer"
+    0
+
+[[test]]
+fn test_manifest_kind_is_service_unless_it_says_one_shot() -> i32
+    let plain: Manifest = parsed("name = \"a\"\nexec = \"/bin/a\"\n")
+    assert plain.kind == ServiceKind.Service and plain.health_ms == 5000
+    let named: Manifest = parsed("name = \"a\"\nexec = \"/bin/a\"\nkind = \"service\"\n")
+    assert named.kind == ServiceKind.Service
+    let other = string_from("name = \"a\"\nexec = \"/bin/a\"\nkind = \"cron\"\n")
+    expect_refusal(@other, "`cron` is not a value of `kind`")
+    0
+
+[[test]]
+fn test_manifest_one_shot_may_retry_and_be_limited() -> i32
+    let text: String = one_shot("restart = \"on-failure\"\nhealth_ms = 60000", "")
+    let m: Manifest = parsed(text.as_view())
+    assert m.restart == RestartPolicy.OnFailure and m.health_ms == 60000
+    let unlimited: String = one_shot("health_ms = 0", "")
+    assert parsed(unlimited.as_view()).health_ms == 0, "0 is no limit"
+    let service = string_from("name = \"a\"\nexec = \"/bin/a\"\nhealth_ms = 0\n")
+    expect_refusal(@service, "`health_ms = 0` is out of range")
+    0
+
+[[test]]
+fn test_manifest_one_shot_refuses_what_only_a_service_has() -> i32
+    let always: String = one_shot("restart = \"always\"", "")
+    expect_refusal(@always, "a one-shot may not have `restart = \"always\"`")
+    let serves: String = one_shot("serves = [\"a.name\"]", "")
+    expect_refusal(@serves, "a one-shot may not have `serves`")
+    let control: String = one_shot("control = true", "")
+    expect_refusal(@control, "a one-shot may not have `control`")
+    let kernel: String = one_shot("managed = \"kernel\"", "")
+    expect_refusal(@kernel, "a one-shot may not have `managed = \"kernel\"`")
+    0
+
+[[test]]
+fn test_manifest_timer_reads_each_schedule() -> i32
+    match schedule("every = \"15m\"").when
+        Every(every_ms, first_ms) =>
+            assert every_ms == 900000 and first_ms.is_none()
+        _ =>
+            assert false, "an interval"
+    match schedule("every = \"1s\"\nafter_boot = \"30s\"").when
+        Every(every_ms, first_ms) =>
+            assert every_ms == 1000 and first_ms.unwrap_or(0) == 30000
+        _ =>
+            assert false, "an interval with a first run"
+    match schedule("after_boot = \"2m\"").when
+        AfterBoot(ms) =>
+            assert ms == 120000
+        _ =>
+            assert false, "once after boot"
+    match schedule("calendar = \"mon-fri 03:00\"").when
+        OnCalendar(_) => pass
+        _ =>
+            assert false, "a calendar"
+    0
+
+[[test]]
+fn test_manifest_timer_runs_a_missed_run_unless_it_skips() -> i32
+    assert schedule("every = \"1d\"").missed == MissedRun.Run, "the default"
+    assert schedule("every = \"1d\"\nmissed = \"run\"").missed == MissedRun.Run
+    assert schedule("every = \"1d\"\nmissed = \"skip\"").missed == MissedRun.Skip
+    let other: String = one_shot("", "every = \"1d\"\nmissed = \"all\"")
+    expect_refusal(@other, "`all` is not a value of `missed`")
+    0
+
+[[test]]
+fn test_manifest_timer_refuses_a_time_that_does_not_parse() -> i32
+    let every: String = one_shot("", "every = \"soon\"")
+    expect_refusal(@every, "`soon` is not a value of `every`")
+    let short: String = one_shot("", "every = \"0s\"")
+    expect_refusal(@short, "`0s` is not a value of `every`")
+    let boot: String = one_shot("", "after_boot = \"5\"")
+    expect_refusal(@boot, "`5` is not a value of `after_boot`")
+    let calendar: String = one_shot("", "calendar = \"25:00\"")
+    expect_refusal(@calendar, "`25:00` is not a value of `calendar`")
+    let number: String = one_shot("", "every = 90")
+    expect_refusal(@number, "`every` has the wrong type")
+    0
+
+[[test]]
+fn test_manifest_timer_has_one_schedule() -> i32
+    let both: String = one_shot("", "every = \"1h\"\ncalendar = \"03:00\"")
+    expect_refusal(@both, "a [timer] may not have `calendar` beside `every`")
+    let boot: String = one_shot("", "after_boot = \"1h\"\ncalendar = \"03:00\"")
+    expect_refusal(@boot, "a [timer] may not have `calendar` beside `after_boot`")
+    let none: String = one_shot("", "missed = \"run\"")
+    expect_refusal(@none, "a [timer] needs `every`, `calendar` or `after_boot`")
+    let unknown: String = one_shot("", "every = \"1h\"\nuntil = \"1d\"")
+    expect_refusal(@unknown, "unknown key `until`")
+    0
+
+[[test]]
+fn test_manifest_timer_is_a_table_of_a_one_shot() -> i32
+    let service = string_from("name = \"a\"\nexec = \"/bin/a\"\n[timer]\nevery = \"1h\"\n")
+    expect_refusal(@service, "a [timer] needs `kind = \"oneshot\"`")
+    let text: String = one_shot("timer = \"1h\"", "")
+    expect_refusal(@text, "`timer` has the wrong type")
+    0
+
+[[test]]
+fn test_manifest_clone_keeps_the_kind_and_the_timer() -> i32
+    let text: String = one_shot("", "after_boot = \"2m\"")
+    let copy: Manifest = parsed(text.as_view()).clone()
+    assert copy.kind == ServiceKind.OneShot and copy.timer.is_some()
     0
