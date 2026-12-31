@@ -160,7 +160,7 @@ hardware.
 | Threads | `clone` with thread flags, futexes in lxk, threads spread over vCPUs. |
 | Identity | uid and gid are made up. The session's user is uid 1000, `/etc/passwd` and `/etc/group` are generated from authd. That's all uids were ever good for (USERS.md). |
 | tty | termios and ioctls are translated to Harland's tty calls. The pty is Harland's own. |
-| Sockets | Passed to netd over the native ABI. |
+| Sockets | Passed to netd over the native ABI. A connection or datagram to 127/8 or 0.0.0.0 stays in lxk, as Linux's loopback. A bind to port 0 picks the port at bind (Linux's 32768-60999), and a listen on 0.0.0.0 asks netd for that same port, so a port netd already has shows as EADDRINUSE at `listen`, not at `bind`. With no netd yet this boot (`NetAddr` answers `NoEnt`), a listen on 0.0.0.0 is this machine's alone, and lxk says so once on its log (`listening on this machine only: no network service has started`). It stays local for good, even if netd starts later; a netd that is only late, restarting or swapped keeps the listen waiting for it, then ENETDOWN. |
 | Time, random | Native `ClockGettime` and `GetRandom` hypercalls. A vDSO for `clock_gettime` comes later. |
 | `/proc`, `/sys`, `/dev` | Synthesized by lxk: as much as busybox, Python and git need. |
 

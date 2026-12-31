@@ -8,7 +8,7 @@ import lib.netcall {
     inet4_parse, loopback_ifreq, stage_answer, stage_load, stage_store, IFREQ_BYTES, AF_INET,
     AF_INET6, AF_UNIX, EAFNOSUPPORT, ECONNREFUSED, ECONNRESET, EADDRINUSE, EHOSTUNREACH, EIO,
     EINVAL, EMFILE, ENETDOWN, ENFILE, ETIMEDOUT, SOCK_CAP, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM,
-    STAGE_HEAD_BYTES, STAGE_NONBLOCK,
+    STAGE_HEAD_BYTES, STAGE_NONBLOCK, EPHEMERAL_FIRST, EPHEMERAL_LAST, MSG_ERRQUEUE, MSG_OOB,
 }
 import lib.socktype { open_kind }
 import lib.sockopt {
@@ -355,6 +355,47 @@ fn test_loopback_listeners_are_local_and_have_distinct_ports() -> i32
     0
 
 [[test]]
+fn test_a_dial_to_0_0_0_0_reaches_127_0_0_1() -> i32
+    let any: Inet4 = Inet4 { ip: [0, 0, 0, 0], port: 8080 }
+    assert any.dialed().eq(Inet4 { ip: [127, 0, 0, 1], port: 8080 }), "this host, as on Linux"
+    let web: Inet4 = Inet4 { ip: [10, 0, 2, 2], port: 80 }
+    assert web.dialed().eq(web), "any other address is itself"
+    0
+
+[[test]]
+fn test_a_bind_to_port_0_gets_a_free_port_in_linuxs_range() -> i32
+    var table: SockTable = SockTable.new()
+    let first: u16 = match table.ephemeral_port(0)
+        Some(p) => p
+        None =>
+            assert false, "a port is free"
+            0
+    assert first == EPHEMERAL_FIRST, "the seed picks where the search starts"
+    let a: i64 = table.open(SockKind.Stream, false).unwrap()
+    table.set_local(a, Inet4 { ip: [0, 0, 0, 0], port: first })
+    match table.ephemeral_port(0)
+        Some(p) => assert p == EPHEMERAL_FIRST + 1, "a port the guest has bound is skipped"
+        None => assert false, "another port is free"
+    0
+
+[[test]]
+fn test_the_ephemeral_search_wraps_at_the_range_end() -> i32
+    var table: SockTable = SockTable.new()
+    let span: u64 = (EPHEMERAL_LAST - EPHEMERAL_FIRST) as u64 + 1
+    match table.ephemeral_port(span - 1)
+        Some(p) => assert p == EPHEMERAL_LAST, "the last port of the range"
+        None => assert false, "free"
+    let a: i64 = table.open(SockKind.Stream, false).unwrap()
+    table.set_local(a, Inet4 { ip: [0, 0, 0, 0], port: EPHEMERAL_LAST })
+    match table.ephemeral_port(span - 1)
+        Some(p) => assert p == EPHEMERAL_FIRST, "then the first"
+        None => assert false, "free"
+    match table.ephemeral_port(2 * span + 5)
+        Some(p) => assert p == EPHEMERAL_FIRST + 5, "any seed lands in the range"
+        None => assert false, "free"
+    0
+
+[[test]]
 fn test_a_loopback_dial_comes_from_127_0_0_1_on_a_real_port() -> i32
     var table: SockTable = SockTable.new()
     let wild: i64 = table.open(SockKind.Stream, false).unwrap()
@@ -698,4 +739,39 @@ fn test_inet_and_unix_sockets_never_meet_on_a_loopback_address() -> i32
     table.set_local(lone, only_tcp)
     table.set_listening(lone)
     assert table.unix_listener(only_tcp).is_none(), "a unix connect finds no TCP listener"
+    0
+
+const EAGAIN_ERRNO: i64 = -11
+
+[[test]]
+fn test_an_empty_error_queue_is_eagain_on_any_inet_socket() -> i32
+    assert SockKind.Stream.recv_refusal(MSG_ERRQUEUE).unwrap_or(0) == EAGAIN_ERRNO, "tcp"
+    assert SockKind.Dgram.recv_refusal(MSG_ERRQUEUE).unwrap_or(0) == EAGAIN_ERRNO, "udp"
+    assert SockKind.Ping.recv_refusal(MSG_ERRQUEUE).unwrap_or(0) == EAGAIN_ERRNO, "ping"
+    0
+
+[[test]]
+fn test_out_of_band_data_a_stream_never_has_is_einval() -> i32
+    assert SockKind.Stream.recv_refusal(MSG_OOB).unwrap_or(0) == EINVAL, "no urgent data"
+    let both: u64 = MSG_OOB | MSG_ERRQUEUE
+    assert SockKind.Stream.recv_refusal(both).unwrap_or(0) == EAGAIN_ERRNO, "the error queue first"
+    assert SockKind.Dgram.recv_refusal(MSG_OOB).is_none(), "udp reads its datagram"
+    assert SockKind.Stream.recv_refusal(0).is_none(), "a plain receive"
+    0
+
+[[test]]
+fn test_a_listener_with_no_netd_listens_here_only() -> i32
+    var table: SockTable = SockTable.new()
+    let served: i64 = table.open(SockKind.Stream, false).unwrap()
+    let here: i64 = table.open(SockKind.Stream, false).unwrap()
+    let at: Inet4 = Inet4 { ip: [0, 0, 0, 0], port: 40000 }
+    table.set_local(here, at)
+    table.set_listening_here_only(here)
+    assert table.is_listening(here), "it listens"
+    assert table.listens_here_only(here), "for the guest alone"
+    assert table.listener(Inet4 { ip: [127, 0, 0, 1], port: 40000 }).unwrap_or(-1) == here, "the guest reaches it"
+    table.set_listening(served)
+    assert not table.listens_here_only(served), "netd may serve this one"
+    let idle: i64 = table.open(SockKind.Stream, false).unwrap()
+    assert not table.listens_here_only(idle), "nor a socket that is not listening"
     0

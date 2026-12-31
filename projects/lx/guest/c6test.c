@@ -4676,6 +4676,94 @@ static int exit_of(i64 child) {
     return (status & 127) == 0 ? (status >> 8) & 255 : -1;
 }
 
+#define EINPROGRESS 115
+#define EMSGSIZE 90
+#define SOCK_NB 04000
+#define POLL_IN 1
+
+/* poll's answer for `fd` within `ms`: 1 when one of `events` came. */
+static i64 ready_within(i64 fd, short events, i64 ms) {
+    struct pollfd64 p = {(int)fd, events, 0};
+    return sys3(SYS_poll, &p, 1, ms);
+}
+
+struct msghdr64 {
+    void *name;
+    u64 namelen;
+    struct iovec64 *iov;
+    u64 iovlen;
+    void *control;
+    u64 controllen;
+    int flags;
+};
+
+/* What recvmsg refuses on connected TCP socket `fd` before it reads, in
+   Linux's order (LTP's recvmsg01). Nothing has been sent, so none waits. */
+static void recvmsg_refusals(i64 fd) {
+    char buf[8];
+    unsigned char from[16];
+    struct iovec64 one = {buf, sizeof buf};
+    struct msghdr64 m = {from, 0xFFFFFFFFu, &one, 1, 0, 0, 0};
+    i64 r = sys3(SYS_recvmsg, fd, &m, -1);
+    check("recvmsg with a negative name length", r == -EINVAL, r);
+    struct msghdr64 many = {0, 0, &one, (u64)-1, 0, 0, 0};
+    r = sys3(SYS_recvmsg, fd, &many, 0);
+    check("recvmsg with more than UIO_MAXIOV iovecs", r == -EMSGSIZE, r);
+    struct msghdr64 plain = {0, 0, &one, 1, 0, 0, 0};
+    r = sys3(SYS_recvmsg, fd, &plain, 1);
+    check("recvmsg MSG_OOB with no urgent data", r == -EINVAL, r);
+    r = sys3(SYS_recvmsg, fd, &plain, 0x2000);
+    check("recvmsg MSG_ERRQUEUE with an empty queue", r == -EAGAIN, r);
+}
+
+/* A connect or a datagram to 0.0.0.0 reaches the guest itself, as on
+   Linux: LTP's connect01 and recvmsg01 dial what getsockname gives a
+   listener bound to 0.0.0.0. Nonblocking, so a lost connection is a
+   failed row, not a hung run. */
+static void test_dial_any_host(void) {
+    unsigned char at[16] = {2, 0};
+    int len = 16;
+    i64 srv = sys3(SYS_socket, 2, 1, 0);
+    i64 r = sys3(SYS_bind, srv, at, 16);
+    i64 lr = sys2(SYS_listen, srv, 4);
+    i64 nr = sys3(SYS_getsockname, srv, at, &len);
+    int ported = (at[2] | at[3]) != 0 && at[4] == 0;
+    check("a stream listens on 0.0.0.0, port 0", srv >= 0 && r == 0 && lr == 0 && nr == 0 && ported,
+          srv < 0 ? srv : r ? r : lr ? lr : nr);
+    i64 cli = sys3(SYS_socket, 2, 1 | SOCK_NB, 0);
+    r = sys3(SYS_connect, cli, at, 16);
+    check("a connect to 0.0.0.0 and the listener's port", r == 0 || r == -EINPROGRESS, r);
+    i64 pr = ready_within(srv, POLL_IN, 2000);
+    i64 acc = pr == 1 ? sys3(SYS_accept, srv, 0, 0) : -1;
+    check("reaches the guest's own listener", pr == 1 && acc >= 0, pr == 1 ? acc : pr);
+    recvmsg_refusals(cli);
+    sys1(SYS_close, acc);
+    sys1(SYS_close, cli);
+    sys1(SYS_close, srv);
+    i64 late = sys3(SYS_socket, 2, 1, 0);
+    r = sys3(SYS_connect, late, at, 16);
+    check("a connect to 0.0.0.0 with no listener", r == -ECONNREFUSED, r);
+    sys1(SYS_close, late);
+
+    unsigned char lo[16] = {2, 0, 0, 0, 127, 0, 0, 1};
+    unsigned char to[16] = {2, 0};
+    len = 16;
+    i64 rx = sys3(SYS_socket, 2, 2 | SOCK_NB, 0);
+    r = sys3(SYS_bind, rx, lo, 16);
+    nr = sys3(SYS_getsockname, rx, lo, &len);
+    to[2] = lo[2];
+    to[3] = lo[3];
+    i64 tx = sys3(SYS_socket, 2, 2, 0);
+    i64 sent = sys6(SYS_sendto, tx, (i64)"any", 3, 0, (i64)to, 16);
+    check("a datagram to 0.0.0.0 goes", r == 0 && nr == 0 && sent == 3, r ? r : nr ? nr : sent);
+    char buf[8] = {0};
+    pr = ready_within(rx, POLL_IN, 2000);
+    i64 got = pr == 1 ? sys6(SYS_recvfrom, rx, (i64)buf, sizeof buf, 0, 0, 0) : pr;
+    check("to the socket on 127.0.0.1 and its port", got == 3 && buf[0] == 'a', got);
+    sys1(SYS_close, tx);
+    sys1(SYS_close, rx);
+}
+
 static void test_fifo_file(void) {
     sys1(SYS_unlink, FIFO);
     i64 r = sys3(SYS_mknod, FIFO, S_FIFO | 0622, 0);
@@ -7518,6 +7606,7 @@ int main(void) {
     test_socket_errnos();
     test_unix_datagrams();
     test_unix_seqpacket();
+    test_dial_any_host();
     test_sockets_sent_to_themselves();
     test_wait_and_priority();
     test_read_ahead_coherence();

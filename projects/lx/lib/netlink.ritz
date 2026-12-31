@@ -3,6 +3,7 @@
 # The process has one exchange with netd. Its calls never wait; `wait`
 # wakes netd for the requests made and parks on the exchange (ShmWait).
 
+import ritzlib.errno { Errno }
 import ritzlib.ipc { Watch }
 import ritzlib.net_addr { IpAddr, Ipv4Addr, SocketAddr }
 import ritzlib.net_record { net_addr_into }
@@ -41,6 +42,7 @@ const BRIDGE_PARK_MS: u64 = 100
 # What netd's address record says. netd publishes a record without a
 # lease when it is ready, before DHCP starts.
 pub enum LeaseState
+    NeverServed                 # no netd has run this boot (NetAddr's NoEnt)
     NoService                   # no netd has published a record
     Pending                     # netd runs; its DHCP round is still out
     Unanswered                  # netd runs; the round ended with no lease, or the link is down
@@ -68,7 +70,10 @@ impl LeaseSource for KernelLease
         var record: NetAddr
         match net_addr_into(span_of_bytes<NetAddr>(@&record))
             Ok(_) => LeaseState.of(record)
-            Err(_) => LeaseState.NoService
+            Err(e) =>
+                match e
+                    Errno.NoEnt => LeaseState.NeverServed
+                    _ => LeaseState.NoService
 
     fn now_ms(self: @KernelLease) -> i64
         now_millis()
@@ -83,7 +88,7 @@ fn await_lease<S: LeaseSource>(source: @&S, wait_ms: i64) -> Option<NetAddr>
     loop
         match source.sample()
             Held(record) => return Some(record)
-            NoService | Unanswered => return None
+            NeverServed | NoService | Unanswered => return None
             Pending => pass
         if source.now_ms() >= until
             return None
@@ -142,13 +147,28 @@ pub fn guest_nic<S: LeaseSource>(source: @&S) -> Option<Nic>
 
 # True once netd holds a lease, waiting at most `wait_ms` for one.
 pub fn network_up(wait_ms: i64) -> bool
-    let until: i64 = now_millis() + wait_ms
+    var source = KernelLease {}
+    await_network(@&source, wait_ms)
+
+# True once `source` holds a lease, waiting at most `wait_ms` for one while
+# netd may still come: not at all when none has run this boot.
+pub fn await_network<S: LeaseSource>(source: @&S, wait_ms: i64) -> bool
+    let until: i64 = source.now_ms() + wait_ms
     loop
-        if lease().is_some()
-            return true
-        if now_millis() >= until
+        match source.sample()
+            Held(_) => return true
+            NeverServed => return false
+            NoService | Pending | Unanswered => pass
+        if source.now_ms() >= until
             return false
-        sleep_ms(LEASE_POLL_MS)
+        source.pause(LEASE_POLL_MS)
+
+# False when `source` says no netd has run this boot, so none answers
+# unless one starts; true once one has, gone or not.
+pub fn served_this_boot<S: LeaseSource>(source: @&S) -> bool
+    match source.sample()
+        NeverServed => false
+        NoService | Pending | Unanswered | Held => true
 
 [[target_os = "harland"]]
 fn open_session() -> Option<Session>
@@ -207,6 +227,10 @@ impl NetLink for HarlandLink
                 self.attached = true
             None => pass
         self.attached
+
+    fn served_this_boot(self: @HarlandLink) -> bool
+        var source = KernelLease {}
+        served_this_boot(@&source)
 
     fn lease_dns(self: @HarlandLink) -> Option<[4]u8>
         lease_dns_server()

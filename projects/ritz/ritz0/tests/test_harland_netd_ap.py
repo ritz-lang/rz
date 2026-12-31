@@ -128,7 +128,7 @@ def test_the_netd_that_takes_the_nic_over_keeps_its_pinned_cpu():
     assert "place_reserve(" not in spawn
     take = _fn_body(_code(RING1), "ring1_take")
     _in_order(take, "devices.own(i, pid)", "taker_home(pid)", "ring1_grant_to(i, pid, false, home)",
-              "ring1_aim(devices.rows[i].hw, home.cpu())", "net_service_register(")
+              "ring1_aim(devices.rows[i].hw, home.cpu())", "net_service_take(")
     assert "Home.Shared" not in take
     home = _fn_body(_code(RING1), "taker_home")
     _in_order(home, "netd_cpu(pid)", "place_device_pin()", "pin.cpu == cpu", "Home.Pinned(cpu)")

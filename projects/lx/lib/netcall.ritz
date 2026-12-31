@@ -77,6 +77,9 @@ pub const ENOPROTOOPT: i64 = -92
 pub const ESOCKTNOSUPPORT: i64 = -94
 pub const EDESTADDRREQ: i64 = -89
 pub const EMSGSIZE: i64 = -90
+# The host's answer to a socket call when no netd has run this boot: the
+# guest's network is this machine alone.
+pub const ENONET: i64 = -64
 pub const EPROTOTYPE: i64 = -91
 pub const EPROTONOSUPPORT: i64 = -93
 pub const EOPNOTSUPP: i64 = -95
@@ -108,6 +111,12 @@ pub const WAIT_NO_LIMIT: u64 = 18446744073709551615
 
 # Sockets one guest holds open at once, across every task.
 pub const SOCK_CAP: i64 = 16
+# recv(2)'s flags for urgent data and for the socket's error queue.
+pub const MSG_OOB: u64 = 0x1
+pub const MSG_ERRQUEUE: u64 = 0x2000
+# Linux's default ip_local_port_range: where a bind to port 0 lands.
+pub const EPHEMERAL_FIRST: u16 = 32768
+pub const EPHEMERAL_LAST: u16 = 60999
 
 # The head of a stage, then up to STAGE_DATA payload bytes.
 pub const STAGE_HEAD_BYTES: i64 = 64
@@ -159,6 +168,16 @@ pub enum SockKind: u8
     Raw = 4                 # SOCK_RAW, IPPROTO_ICMP: reads the IP header as well
 
 impl SockKind
+    # What a receive with `flags` gets before it looks for data: EAGAIN from
+    # the error queue, which lx's inet sockets never fill, then EINVAL for
+    # a stream's urgent data, which they never have either. None to receive.
+    pub fn recv_refusal(self: SockKind, flags: u64) -> Option<i64>
+        if (flags & MSG_ERRQUEUE) != 0
+            return Some(EAGAIN)
+        if (flags & MSG_OOB) != 0 and self == SockKind.Stream
+            return Some(EINVAL)
+        None
+
     # SO_TYPE's value.
     pub fn sock_type(self: SockKind) -> u64
         match self
@@ -217,6 +236,11 @@ impl Inet4
     # True for 0.0.0.0, every address of the guest.
     pub fn is_any_host(self: @Inet4) -> bool
         self.ip[0] == 0 and self.ip[1] == 0 and self.ip[2] == 0 and self.ip[3] == 0
+
+    # Where a connect or a datagram to this address goes: 0.0.0.0 is this
+    # host, 127.0.0.1, as on Linux; any other address is itself.
+    pub fn dialed(self: @Inet4) -> Inet4
+        if self.is_any_host() then Inet4 { ip: [127, 0, 0, 1], port: self.port } else *self
 
     # A Linux sockaddr_in in the first sixteen bytes of `out`. False when
     # `out` is shorter.
@@ -400,8 +424,14 @@ struct GuestSock
     refs: i32
     peer: Option<Inet4>
     local: Option<Inet4>
-    listening: bool
+    listening: ListenReach
     opts: SockOpts
+
+# Whether a stream listens, and who can reach it when it does.
+enum ListenReach
+    Off
+    Served                      # the guest, and netd's peers on a public address
+    HereOnly                    # the guest alone: no netd has run this boot
 
 impl GuestSock
     # True when the socket is bound on `addr`'s port to `addr` or to every address.
@@ -423,7 +453,7 @@ impl GuestSock
     fn shares_with(self: @GuestSock, asking: @GuestSock) -> bool
         if self.opts.reuses_port() and asking.opts.reuses_port()
             return true
-        self.opts.reuses_addr() and asking.opts.reuses_addr() and not self.listening
+        self.opts.reuses_addr() and asking.opts.reuses_addr() and self.listening == ListenReach.Off
 
 # A socket id's place in the table. A Closing id stays taken until the host
 # has released its handle, so a new socket never meets an old one's.
@@ -466,7 +496,7 @@ impl SockTable
                 SockSlot.Free =>
                     self.slots[id] = SockSlot.Open(GuestSock {
                         kind: kind, nonblock: nonblock, family: SockFamily.Inet, refs: 1,
-                        peer: None, local: None, listening: false, opts: SockOpts.none(),
+                        peer: None, local: None, listening: ListenReach.Off, opts: SockOpts.none(),
                     })
                     return Ok(id)
                 SockSlot.Open(_) => pass
@@ -652,15 +682,28 @@ impl SockTable
     # True when `id` is a listening stream.
     pub fn is_listening(self: @SockTable, id: i64) -> bool
         match self.open_at(id)
-            Some(s) => s.listening
+            Some(s) => s.listening != ListenReach.Off
+            None => false
+
+    # True when `id` listens for the guest's own connections alone.
+    pub fn listens_here_only(self: @SockTable, id: i64) -> bool
+        match self.open_at(id)
+            Some(s) => s.listening == ListenReach.HereOnly
             None => false
 
     # `id` listens: it accepts, and connects and sends nowhere.
     pub fn set_listening(self: @&SockTable, id: i64)
+        self.listen_as(id, ListenReach.Served)
+
+    # `id` listens for the guest's own connections alone.
+    pub fn set_listening_here_only(self: @&SockTable, id: i64)
+        self.listen_as(id, ListenReach.HereOnly)
+
+    fn listen_as(self: @&SockTable, id: i64, how: ListenReach)
         match self.open_at(id)
             Some(s) =>
                 var changed: GuestSock = s
-                changed.listening = true
+                changed.listening = how
                 self.slots[id] = SockSlot.Open(changed)
             None => pass
 
@@ -686,6 +729,18 @@ impl SockTable
         if from.port == 0
             from.port = self.loopback_address()?.port
         Some(from)
+
+    # A port for a bind to port 0, as Linux picks one at bind: the first in
+    # EPHEMERAL_FIRST..=EPHEMERAL_LAST from `seed` on, wrapping, that no
+    # socket of the guest has. None when every one is taken.
+    pub fn ephemeral_port(self: @SockTable, seed: u64) -> Option<u16>
+        let span: u64 = (EPHEMERAL_LAST - EPHEMERAL_FIRST) as u64 + 1
+        let start: u64 = seed % span
+        for i in 0..span
+            let port: u16 = EPHEMERAL_FIRST + ((start + i) % span) as u16
+            if not self.port_named(port)
+                return Some(port)
+        None
 
     # True when a stream or datagram socket is bound to `port`, of any address.
     fn port_named(self: @SockTable, port: u16) -> bool

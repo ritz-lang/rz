@@ -163,7 +163,7 @@ D9_RESTART_ROWS = (
       "net_service_attach_page("), ()),
     ("no install path is left", NET_RT, None, (), ("net_service_install",)),
     ("the handoff spawns nothing", RING1, "net_seat_handoff",
-     ("netd_service_page(pid, @none)", "net_service_register(", "net_handoff_arm(", "ring_seat_handoff(",
+     ("netd_service_page(pid, @none)", "net_service_take(", "net_handoff_arm(", "ring_seat_handoff(",
       "seat -> netd pid ", "net_handoff_done()"),
      ("process_spawn_program",)),
     ("the handoff is the frame object's last use: netd drains it through its stack and drops it",

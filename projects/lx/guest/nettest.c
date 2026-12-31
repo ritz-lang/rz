@@ -408,6 +408,58 @@ static void inet6_servers(void) {
     sys3(SYS_close, d, 0, 0);
 }
 
+static i64 readable(i64 sock, i64 ms);
+
+/* eth0's own address into sockaddr_in `to`, port `port`. */
+static int own_into(u8 *to, u16 port) {
+    u8 ifr[IFREQ_BYTES];
+    i64 sock = sys3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
+    name_into(ifr, "eth0");
+    i64 r = sys3(SYS_ioctl, sock, SIOCGIFADDR, (i64)ifr);
+    sys3(SYS_close, sock, 0, 0);
+    struct in4 a = at4(port, 0, 0);
+    for (int i = 0; i < 4; i++) {
+        a.addr[i] = ifr[IFNAMSIZ + 4 + i];
+    }
+    u8 *from = (u8 *)&a;
+    for (int i = 0; i < 16; i++) {
+        to[i] = from[i];
+    }
+    return r == 0;
+}
+
+/* A listener bound to 0.0.0.0, port 0, with netd up: bind picks its port,
+ * which getsockname gives before listen, and that one listener accepts a
+ * connection from 127.0.0.1, which lxk serves, and one to eth0's address,
+ * which netd serves. */
+static void port_picked_at_bind(void) {
+    struct in4 any = at4(0, 0, 0);
+    struct in4 name;
+    int n = sizeof name;
+    i64 l = sys3(SYS_socket, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    i64 r = sys3(SYS_bind, l, (i64)&any, sizeof any);
+    r = r == 0 ? sys3(SYS_getsockname, l, (i64)&name, (i64)&n) : r;
+    u16 port = be16(name.port);
+    result("bind 0.0.0.0:0 picks its port at bind", r == 0 && port >= 32768 && port <= 60999, "port", r == 0 ? port : r);
+    r = sys3(SYS_listen, l, 8, 0);
+    n = sizeof name;
+    i64 again = sys3(SYS_getsockname, l, (i64)&name, (i64)&n);
+    result("and listens on that port", r == 0 && again == 0 && be16(name.port) == port, "ret", r ? r : again);
+    struct in6 peer;
+    serve_loopback("that listener serves 127.0.0.1", l, port, sizeof(struct in4), &peer);
+    u8 own[16];
+    int named = own_into(own, port);
+    i64 c = sys3(SYS_socket, AF_INET, SOCK_STREAM, 0);
+    r = named ? sys3(SYS_connect, c, (i64)own, 16) : -1;
+    i64 a = r == 0 && readable(l, 5000) == 1 ? sys6(SYS_accept4, l, 0, 0, 0, 0, 0) : r;
+    result("and eth0's address, through netd", a >= 0, "ret", a);
+    if (a >= 0) {
+        sys3(SYS_close, a, 0, 0);
+    }
+    sys3(SYS_close, c, 0, 0);
+    sys3(SYS_close, l, 0, 0);
+}
+
 /* The gateway of eth0's /16 into sockaddr_in `to`. */
 static int gateway_into(u8 *to) {
     u8 ifr[IFREQ_BYTES];
@@ -556,6 +608,7 @@ __attribute__((force_align_arg_pointer)) void _start(void) {
         sys3(SYS_close, sock, 0, 0);
     }
     inet6_servers();
+    port_picked_at_bind();
     /* Last: it gives up root. */
     echoes();
     /* One write, so the verdict reaches a shared log whole. */

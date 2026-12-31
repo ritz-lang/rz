@@ -5,7 +5,9 @@ import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 
 import driver_abi.link { NetAddr }
-import lib.netlink { LeaseSource, LeaseState, GUEST_LEASE_WAIT_MS, guest_nic }
+import lib.netlink {
+    LeaseSource, LeaseState, GUEST_LEASE_WAIT_MS, await_network, guest_nic, served_this_boot,
+}
 
 const NEVER: i64 = 9223372036854775807
 const DHCP_ANSWER_MS: i64 = 300
@@ -20,6 +22,7 @@ const LONGEST_START_WAIT_MS: i64 = 1000
 # at `gives_up_at_ms`.
 struct FakeLease
     netd_up: bool
+    served: bool                    # a netd has run this boot
     lands_at_ms: i64
     gives_up_at_ms: i64
     clock_ms: i64
@@ -30,7 +33,7 @@ impl LeaseSource for FakeLease
     fn sample(self: @&FakeLease) -> LeaseState
         self.samples += 1
         if not self.netd_up
-            return LeaseState.NoService
+            return if self.served then LeaseState.NoService else LeaseState.NeverServed
         if self.clock_ms >= self.lands_at_ms
             return LeaseState.Held(slirp_lease())
         if self.clock_ms >= self.gives_up_at_ms
@@ -46,7 +49,7 @@ impl LeaseSource for FakeLease
 
 fn fake(netd_up: bool, lands_at_ms: i64) -> FakeLease
     FakeLease {
-        netd_up: netd_up, lands_at_ms: lands_at_ms, gives_up_at_ms: NEVER,
+        netd_up: netd_up, served: true, lands_at_ms: lands_at_ms, gives_up_at_ms: NEVER,
         clock_ms: 0, samples: 0, pauses: 0,
     }
 
@@ -126,6 +129,7 @@ fn state_of(configured: u8, unanswered: u8) -> StrView
     record.unanswered = unanswered
     match LeaseState.of(record)
         NoService => "no service"
+        NeverServed => "never served"
         Pending => "pending"
         Unanswered => "unanswered"
         Held(_) => "held"
@@ -135,4 +139,36 @@ fn test_a_record_is_held_pending_or_unanswered() -> i32
     assert state_of(1, 0).eq("held"), "a lease"
     assert state_of(0, 0).eq("pending"), "a round is out"
     assert state_of(0, 1).eq("unanswered"), "the round ended"
+    0
+
+# The wait /bin/linux makes for the network before it attaches.
+const NETWORK_WAIT_MS: i64 = 15000
+
+# No netd running, and none has this boot.
+fn fake_never_served() -> FakeLease
+    var source = fake(false, 0)
+    source.served = false
+    source
+
+[[test]]
+fn test_with_no_netd_this_boot_the_network_wait_ends_at_once() -> i32
+    var source = fake_never_served()
+    assert not await_network(@&source, NETWORK_WAIT_MS), "no network"
+    assert source.pauses == 0, "a fact, not a timeout"
+    assert not served_this_boot(@&source), "and it says why"
+    0
+
+[[test]]
+fn test_with_netd_gone_the_network_wait_runs_its_course() -> i32
+    var source = fake(false, 0)
+    assert not await_network(@&source, NETWORK_WAIT_MS), "no network yet"
+    assert source.clock_ms >= NETWORK_WAIT_MS, "netd may come back: it waited"
+    assert served_this_boot(@&source), "a netd has run"
+    0
+
+[[test]]
+fn test_a_lease_landing_ends_the_network_wait() -> i32
+    var source = fake(true, DHCP_ANSWER_MS)
+    assert await_network(@&source, NETWORK_WAIT_MS), "the lease"
+    assert source.clock_ms < DHCP_ANSWER_MS + ONE_POLL_SLACK_MS, "as soon as it lands"
     0

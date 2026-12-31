@@ -253,7 +253,7 @@ Numbers sit past the last userspace ABI group. Framebuffer is 210–211. Debug i
 | 222 | `DrvDmaAlloc` | `CAP_TYPE_IRQ` handle, size, pointer to `DmaAlloc` | user VA, or a negative errno |
 | 223 | `DrvDmaFree` | `CAP_TYPE_IRQ` handle, user VA, size | 0, or `Errno.Perm` / `Errno.Inval` / `Errno.Busy` (a trusted device) |
 | 224 | `NetInfo` | user pointer | 0, or `Errno.NoDev` / `Errno.Fault` |
-| 225 | `NetAddr` | user pointer | 0, or `Errno.NoDev` / `Errno.Fault` |
+| 225 | `NetAddr` | user pointer | 0, or `Errno.NoEnt` (no netd yet this boot) / `Errno.NoDev` / `Errno.Fault` |
 | 226 | `NetPublish` | `CAP_TYPE_SHM` handle | 0, or `Errno.Perm` / `Errno.Again` |
 | 227 | `ShmMap` | `CAP_TYPE_SHM` handle; the bytes the caller will read, or 0 | user VA, or a negative errno (`Inval` when the object is smaller than the bytes asked) |
 | 228 | `NetAttach` | none | app `CAP_TYPE_SHM` handle, or a negative errno |

@@ -277,9 +277,10 @@ import lib.netcall {
     LINUX_SOCKET, LINUX_SOCKETPAIR, READY_ERR, READY_HUP, READY_IN, READY_OUT, SOCK_CLOEXEC, SOCK_DGRAM,
     SOCK_NONBLOCK, SOCK_RAW, SOCK_STREAM, SOCKADDR_IN_BYTES, STAGE_BYTES, STAGE_DATA, STAGE_HEAD_BYTES,
     STAGE_LOCAL, STAGE_NONBLOCK, STAGE_REUSE, SOCK_CAP, WAIT_NO_LIMIT, WAIT_ROOM, OP_NET, OP_NET_CLOSE, OP_NET_MAP,
-    OP_NET_PARK, NET_PARK_ROOM, EIO,
+    OP_NET_PARK, NET_PARK_ROOM, EIO, ENONET,
 }
 import lib.batch { Batch, batch_result, MMSG_LEN, MSG_WAITFORONE }
+import lib.msghdr { MsgHdr, parse_msghdr, MSGHDR_BYTES }
 import lib.socktype { base_type, is_seqpacket, open_kind, pair_kind, SOCK_SEQPACKET }
 import lib.sockopt {
     InetProto, IpVersion, OptCall, OptSocket, OptValue, SockOpts, check_option_name, IPPROTO_IPV6,
@@ -1147,12 +1148,17 @@ fn log_enosys(nr: u64) -> i64
 fn write_host_now(host: i64, gpa: u64, n: i64) -> i64
     hypercall(NATIVE_WRITE_NOW, host, gpa as i64, n, 0)
 
-# `text` on the guest's stderr, cut at LOG_BYTES.
+# `text` on the guest's stderr, through the LOG_BYTES log page a piece at
+# a time.
 fn log_text(text: StrView)
-    let n: i64 = if text.len < (LOG_BYTES as i64) then text.len else LOG_BYTES as i64
-    for i in 0..n
-        put_byte(LOG_GPA + (i as u64), text.get(i))
-    let _wrote: i64 = write_host_now(2, LOG_GPA, n)
+    var at: i64 = 0
+    while at < text.len
+        let left: i64 = text.len - at
+        let n: i64 = if left < (LOG_BYTES as i64) then left else LOG_BYTES as i64
+        for i in 0..n
+            put_byte(LOG_GPA + (i as u64), text.get(at + i))
+        let _wrote: i64 = write_host_now(2, LOG_GPA, n)
+        at += n
 
 # Two tag bytes, a space, the decimal, and a newline. A mapping that the
 # pool cannot place shows up here: `fu` is a full slot table, `rm` is the
@@ -14004,15 +14010,6 @@ struct IoVec
     base: u64
     len: u64
 
-# The parts of a user msghdr a socket call reads.
-struct MsgHdr
-    name: u64
-    namelen: u64
-    iov: u64
-    iovlen: u64
-    control: u64
-    controllen: u64
-
 # What a poll entry wants of a socket.
 struct PollSock
     sock: i64
@@ -14045,15 +14042,9 @@ const POLLHUP_BIT: u8 = 0x10
 const SHUT_RD: u64 = 0
 const SHUT_WR: u64 = 1
 const SHUT_RDWR: u64 = 2
-const MSGHDR_BYTES: i64 = 56
-const MSG_NAME: i64 = 0
 const MSG_NAMELEN: i64 = 8
-const MSG_IOV: i64 = 16
-const MSG_IOVLEN: i64 = 24
-const MSG_CONTROL: i64 = 32
 const MSG_CONTROLLEN: i64 = 40
 const MSG_FLAGS: i64 = 48
-const NAMELEN_MASK: u64 = 0xFFFFFFFF
 
 var g_socks: SockTable
 var g_epolls: EpollTable
@@ -14425,11 +14416,11 @@ fn post_closes()
 var g_loopback: [LoopSock]
 
 # True for a listener only the guest itself reaches: on a loopback address,
-# or V6ONLY, which netd is never told of.
+# V6ONLY, which netd is never told of, or one with no netd this boot.
 fn local_listener(id: i64) -> bool
     if not g_socks.is_listening(id)
         return false
-    if g_socks.is_v6_only(id)
+    if g_socks.is_v6_only(id) or g_socks.listens_here_only(id)
         return true
     match g_socks.local_of(id)
         Some(a) => a.ip[0] == 127
@@ -15255,9 +15246,12 @@ fn read_sockaddr(id: i64, va: u64, len: u64, use: AddrUse) -> Result<Inet4, i64>
     let got: i64 = copy_from_user(va, @raw, SOCKADDR_IN_BYTES)
     if got < 0
         return Err(got)
-    match inet4_parse(@raw)
-        Ok(a) => Ok(a)
-        Err(e) => Err(e.errno())
+    let named: Inet4 = match inet4_parse(@raw)
+        Ok(a) => a
+        Err(e) => return Err(e.errno())
+    match use
+        AddrUse.Bind => Ok(named)
+        AddrUse.Dial => Ok(named.dialed())
 
 fn read_sockaddr6(id: i64, va: u64, len: u64, use: AddrUse) -> Result<Inet4, i64>
     var raw: [SOCKADDR_IN6_BYTES]u8 = [0; SOCKADDR_IN6_BYTES]
@@ -15412,19 +15406,15 @@ fn user_len(buf: UserBuf) -> Result<u64, i64>
                 i += 1
             Ok(total)
 
+# The caller's msghdr at `va`, refused as Linux refuses it.
 fn read_msghdr(va: u64) -> Result<MsgHdr, i64>
-    var raw: [56]u8 = [0; 56]
+    var raw: [MSGHDR_BYTES]u8 = [0; MSGHDR_BYTES]
     let got: i64 = copy_from_user(va, @raw, MSGHDR_BYTES)
     if got < 0
         return Err(got)
-    Ok(MsgHdr {
-        name: u64_at(@raw, MSG_NAME),
-        namelen: u64_at(@raw, MSG_NAMELEN) & NAMELEN_MASK,
-        iov: u64_at(@raw, MSG_IOV),
-        iovlen: u64_at(@raw, MSG_IOVLEN),
-        control: u64_at(@raw, MSG_CONTROL),
-        controllen: u64_at(@raw, MSG_CONTROLLEN),
-    })
+    match parse_msghdr(@raw)
+        Ok(m) => Ok(m)
+        Err(e) => Err(e.errno())
 
 # socket(). When every id is taken but some wait only for the host's close,
 # the call waits for them rather than failing.
@@ -15862,12 +15852,24 @@ fn stage_wait(id: i64, kind: SockKind, room: bool, limit: u64) -> i64
     head.data_len = 1
     stage_call(head)
 
+# What inet socket `id` answers a receive with `flags` before it looks for
+# data (SockKind.recv_refusal), or None to receive.
+fn recv_refused(id: i64, flags: u64) -> Option<i64>
+    if g_socks.is_unix(id)
+        return None
+    match sock_kind(id)
+        Ok(k) => k.recv_refusal(flags)
+        Err(e) => Some(e)
+
 # Receive into `dst`, and a datagram's sender into the sockaddr at
 # `from_va`. A blocking socket waits (Wait) until there is input, then
 # reads it (Recv).
 fn sock_recv(id: i64, dst: UserBuf, msg_flags: u64, from_va: u64, from_len_va: u64) -> i64
     if netlink_port(id).is_some()
         return netlink_recv(id, dst, msg_flags, from_va, from_len_va)
+    match recv_refused(id, msg_flags)
+        Some(e) => return e
+        None => pass
     match g_loopback[id].stream
         Some(stream) => return loop_recv(stream, dst, g_socks.nonblock_of(id) or (msg_flags & MSG_DONTWAIT) != 0)
         None => pass
@@ -16232,6 +16234,8 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
                     return 0
                 if g_socks.bind_taken(id, addr)
                     return EADDRINUSE
+            if addr.port == 0
+                return bind_ephemeral(id, addr)
             g_socks.set_local(id, addr)
             0
         SockKind.Raw =>
@@ -16257,6 +16261,16 @@ fn linux_bind(fd: u64, va: u64, len: u64) -> i64
                         head.flags = STAGE_REUSE
                 None => pass
             stage_call(head)
+
+# Bind stream `id` to `addr`'s address and a free ephemeral port, as Linux
+# picks one at bind: getsockname gives it from here on, and a listen asks
+# netd for that same port.
+fn bind_ephemeral(id: i64, addr: Inet4) -> i64
+    match g_socks.ephemeral_port(now_ns(CLOCK_MONOTONIC))
+        Some(port) =>
+            g_socks.set_local(id, Inet4 { ip: addr.ip, port: port })
+            0
+        None => EADDRINUSE
 
 # bind(2) of a unix socket to a name, which then leads to the loopback
 # address lxk gives the socket: the socket file left at a path names it,
@@ -16417,6 +16431,8 @@ fn linux_listen(fd: u64, backlog: u64) -> i64
         Err(e) => return e
     match take_answer(id, NetVerb.Listen)
         Some(head) =>
+            if head.result == ENONET
+                return listen_here_only(id)
             if head.result == 0
                 g_socks.set_listening(id)
                 g_socks.set_local(id, head.addr)
@@ -16449,6 +16465,20 @@ fn linux_listen(fd: u64, backlog: u64) -> i64
             var head: StageHead = StageHead.ask(NetVerb.Listen, id, kind)
             head.addr = g_socks.local_of(id).unwrap_or(Inet4.any())
             stage_call(head)
+
+# Set once lxk has said that the guest's listeners are local only.
+var g_said_local_only: bool = false
+
+# Listener `id` on this machine alone: the host says no netd has run this
+# boot, so nothing outside could reach it. Linux would listen; the guest's
+# own connections reach it. Said once on lxk's log, as a guest started
+# before netd stays local for good.
+fn listen_here_only(id: i64) -> i64
+    if not g_said_local_only
+        g_said_local_only = true
+        log_text("lxk: listening on this machine only: no network service has started\n")
+    g_socks.set_listening_here_only(id)
+    0
 
 # What asking for a new socket id gave.
 enum NewSock
