@@ -32,8 +32,10 @@ shell_session.py does (its Console types a line at once). The session:
   6. /dev/null: `ls /dev` lists it, `cat /dev/null` prints nothing,
      `echo discarded > /dev/null` is accepted and prints nothing, and a
      second `cat /dev/null` still prints nothing.
-  7. The directories above the session's mounts: `ls` of `/`, /home, /sys,
-     /sys/net, /run and /var lists only the names that lead to a mount;
+  7. The session reads the record of its owner, the one in OWNERS, and can
+     write neither it nor another. The directories above the session's
+     mounts: `ls` of `/`, /home, /sys, /sys/net, /run, /run/authd, OWNERS and
+     /var lists only the names that lead to a mount;
      another user's home, a file of /sys outside the view, /var/lib, where
      the account store is saved, and a new file in / are refused. /lib and
      /src, which a build reads, take no new file, and the /sys files in the
@@ -104,6 +106,10 @@ NO_HOME = re.compile(rb"session: cannot enter (\S+): [^;\r\n]+; starting in /\r?
 PID = re.compile(rb"PID: (\d+)")
 # Where the image ships authd's accounts (projects/authd/lib/store.ritz).
 STORE = "/etc/authd"
+# Where a session finds the record of its owner, in a directory named by the
+# account's id (projects/authd/lib/session_owner.ritz).
+OWNERS = "/run/authd/owners"
+OWNER_DIR = re.compile(r"(\d+)/")
 # Beside the way to a mount. Another user's home gets the same answer whether
 # or not it is there.
 REFUSED = {
@@ -113,6 +119,7 @@ REFUSED = {
     "cat /sys/net/arp": "cat: /sys/net/arp: Operation not permitted",
     "ls /sys/net/eth0": "ls: cannot access '/sys/net/eth0'",
     "echo x > /new": "rzsh: cannot create /new",
+    f"echo x > {OWNERS}/new": f"rzsh: cannot create {OWNERS}/new",
     "echo x > /lib/new": "rzsh: cannot create /lib/new",
     "echo x > /src/new": "rzsh: cannot create /src/new",
     "echo x > /sys/cpu/table": "rzsh: cannot create /sys/cpu/table",
@@ -199,7 +206,8 @@ def passages(user: str, saved_config: bool) -> dict[str, list[str]]:
         "/home": [f"{user}/"],
         "/sys": ["boot/", "cpu/", "mem/", "net/", "pool/", "proc/"],
         "/sys/net": ["links", "procs"],
-        "/run": [],
+        "/run": ["authd/"],
+        "/run/authd": ["owners/"],
         "/var": ["etc/"] if saved_config else [],
     }
 
@@ -302,6 +310,21 @@ class Session:
         self.con.type_bytes(password.encode())
         self.con.type_bytes(b"\r")
         return time.monotonic()
+
+    def check_owner(self) -> None:
+        """The session sees one owner record, its user's, and cannot write it."""
+        self.con.type_line(f"ls {OWNERS}")
+        out = self.expect(PROMPT)
+        listed = _printed(out) or []
+        own = OWNER_DIR.fullmatch(listed[0]) if len(listed) == 1 else None
+        if not self.check(own is not None, f"`ls {OWNERS}`: one account's record", out):
+            return
+        record = f"{OWNERS}/{own.group(1)}/owner"
+        self.run_line(f"cat {record}",
+                      lambda p: len(p) == 1 and p[0].split()[:2] == [own.group(1), self.user]
+                      and p[0].endswith(f"/home/{self.user}"), "names the session's account")
+        self.run_line(f"echo forged > {record}",
+                      lambda p: p == [f"rzsh: cannot create {record}"], "refused")
 
     def check_processes(self) -> None:
         """`ps` and dash both list every process, whoever started it, and
@@ -495,6 +518,7 @@ class Session:
                           lambda p: "No such file" in " ".join(p),
                           "the /run/etc override did not")
 
+        self.check_owner()
         for path, names in passages(self.user, self.node is not None).items():
             self.run_line(f"ls {path}",
                           lambda p, names=names: sorted(" ".join(p).split()) == names,

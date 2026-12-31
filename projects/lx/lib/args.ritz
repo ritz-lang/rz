@@ -7,7 +7,8 @@
 # and its bytes; the environment, a u64 count and records shaped like the
 # arguments; the binds, a u64 count and, for each, its guest and its host
 # directory, each a u64 length and its bytes; then the first process's
-# user as a u64 (0 the session's user, 1 root); then the guest's `eth0`
+# user as a u64, 0 the session's user, 1 root, with the login's account id
+# in its high 32 bits, 0 for none; then the guest's `eth0`
 # as a u64, 0 for none, else NIC_SET with the address's four octets in its
 # low 32 bits, first octet highest, and the prefix length in the byte at
 # NIC_PREFIX_SHIFT; then whose accounts the
@@ -34,6 +35,9 @@ pub const ENV_CAP: i64 = 16
 const NIC_SET: u64 = 0x1_0000_0000
 const NIC_PREFIX_SHIFT: u64 = 40
 const IPV4_PREFIX_MAX: u64 = 32
+
+# Where the first process's user word has the login's account id.
+const LOGIN_SHIFT: u64 = 32
 
 # Why the block could not be written or read.
 pub enum ArgError
@@ -126,6 +130,8 @@ pub struct GuestSetup
     user: GuestUser
     nic: Option<Nic>        # eth0: an island's own on lx0, or the host's lease; None for `lo` alone
     accounts: Accounts
+    account: Option<u32>    # the login the guest is for: who GuestUser.Session is, and whose the
+                            # home bound in its root is. None for a container or no login
 
 # Pack `setup` at `at`, the offset write_launch_path gave. Err(Count)
 # above ENV_CAP strings or BINDS_MAX binds. Err(Short) when `page` cannot
@@ -148,7 +154,8 @@ pub fn write_setup(page: [u8], at: i64, setup: @GuestSetup) -> Result<(), ArgErr
     let user: u64 = match setup.user
         Session => 0
         Root => 1
-    endian_write_u64_le(page, end, user)
+    let login: u64 = setup.account.unwrap_or(0) as u64
+    endian_write_u64_le(page, end, user | (login << LOGIN_SHIFT))
     endian_write_u64_le(page, end + 8, nic_word(setup.nic))
     let accounts: u64 = match setup.accounts
         Session => 0
@@ -263,13 +270,21 @@ pub fn read_env(page: [u8], index: i64) -> Result<StrView, ArgError>
     let start: i64 = at + 8
     Ok(strview_from_bytes(page.slice(start, start + len)))
 
-# Who the first process runs as: the session's user when the page ends
-# before the word or holds 0. Errors as read_bind.
-pub fn read_user(page: [u8]) -> Result<GuestUser, ArgError>
+# Who a guest starts as, and the login it is for.
+pub struct Starter
+    user: GuestUser
+    account: Option<u32>        # GuestSetup's
+
+# The session's user, for no login, when the page ends before the word or
+# holds 0. Errors as read_bind.
+pub fn read_user(page: [u8]) -> Result<Starter, ArgError>
     let at: i64 = user_at(page)?
-    if at < 0 or at > page.len - 8
-        return Ok(GuestUser.Session)
-    Ok(if endian_read_u64_le(page, at) == 1 then GuestUser.Root else GuestUser.Session)
+    let word: u64 = if 0 <= at <= page.len - 8 then endian_read_u64_le(page, at) else 0
+    let id: u32 = (word >> LOGIN_SHIFT) as u32
+    Ok(Starter {
+        user: if (word & 1) != 0 then GuestUser.Root else GuestUser.Session,
+        account: if id == 0 then None else Some(id),
+    })
 
 # The guest's `eth0`: None when the page ends before the word or holds 0.
 # Err(Nic) for a prefix past 32; otherwise errors as read_bind.

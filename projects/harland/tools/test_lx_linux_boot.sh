@@ -20,10 +20,10 @@
 #                                  the other, and it reads the new bytes
 #   linux id ada                   the last account of the image's authd
 #                                  store, over 2048 bytes long, by its id
-#   linux sh -c 'echo ... > /etc/apk/repositories'
-#   linux apk update               refused: the mirror's CA is unknown
-#   linux sh -c 'cat ... >> /etc/ssl/cert.pem'
-#   linux apk add --no-progress tree   fetched over HTTPS from
+#   linux --root sh -c 'echo ... > /etc/apk/repositories'
+#   linux --root apk update        refused: the mirror's CA is unknown
+#   linux --root sh -c 'cat ... >> /etc/ssl/cert.pem'
+#   linux --root apk add --no-progress tree   fetched over HTTPS from
 #                                  tools/alpine_mirror.py, verified
 #   linux tree /etc/apk            the package runs
 #   rzsh, with ~/.rzshrc putting Alpine's bins on PATH: a native echo
@@ -34,13 +34,13 @@
 # `linux tree /etc/apk` again: the root is not made again and the mirror
 # serves no package.
 #
-# Boot 3 (`-- stage=net`), the same disk again: lx/guest/nettest checks
+# Boot 3 (`-- stage=net`), the same disk again: lx/guest/nettest, as root, checks
 # /proc/net/dev, the interface ioctls and AF_INET6 servers, and sends an
 # echo to the gateway from each kind of ICMP socket; `linux ip addr` and
 # `linux ifconfig` show eth0 on netd's lx0 bridge, and `linux ping -c 3`
 # reaches the gateway and QEMU's router past the NIC; `nc -l` on 127.0.0.1
 # serves a client in the same guest, again after it exits and after one is
-# killed; then `linux apk add
+# killed; then `linux --root apk add
 # git curl` (the mirror serves them and what they need). `curl`, `wget` and `git` refuse
 # tools/lx_net_fixture.py's server on 127.0.0.1:UNTRUSTED_PORT, whose
 # certificate comes from a CA the guest does not have; then `curl` and `wget`
@@ -79,7 +79,7 @@
 # each vfork child moves to the other vCPU at its exec while the shell
 # waits; the log has to show vCPUs entering on two APs and none on the BSP.
 #
-# Boot 5 (`-- stage=serve`) needs none of the others. A shell from `linux -p
+# Boot 5 (`-- stage=serve`) needs none of the others. A shell from `linux --root -p
 # 8080:80` shows an address of its own on lx0 in `ip addr`, installs nginx
 # from the mirror and starts it, all in the default guest memory; the host
 # gets nginx's answer through QEMU's hostfwd of 127.0.0.1:SERVE_PORT. The
@@ -429,7 +429,7 @@ if stage == "install":
         b"Linux ",
         b"linuxinit: uname ok",
         b"linuxinit: note ok",
-        b"alpine:~# ",
+        b"alpine:~$ ",
         b"x86_64",
         b"status-130",
         b"linuxinit: shell ok",
@@ -607,7 +607,7 @@ fi
 if wants serve; then
     boot serve serve || exit 1
     check serve serve || exit 1
-    echo "PASS (serve): linux -p $GUEST_SERVE_PORT:80, an address of its own, apk add nginx and nginx with its stock config on the default memory, the host got its page"
+    echo "PASS (serve): linux --root -p $GUEST_SERVE_PORT:80, an address of its own, apk add nginx and nginx with its stock config on the default memory, the host got its page"
 fi
 if ! wants prism; then
     exit 0

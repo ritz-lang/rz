@@ -263,6 +263,7 @@ GUEST_TMP_NAMES = {
         "devbox", "hello", "hello.ll", "hello.o", "pkg", "pkg.ll", "pkg.o"},
     "projects/indium/tools/test_desktop_storage_boot.sh": {"big", "chunk"},
     "projects/indium/tools/test_linux_boot.sh": {"excl"},
+    "projects/indium/tools/test_shell_lx_boot.sh": {"out", "tree"},
     "projects/prism/tools/venus_linux_smoke.sh": {".X11-unix"},
 }
 

@@ -3,19 +3,22 @@ import ritzlib.errno { Errno }
 import ritzlib.fs { mkdir_all, path_exists, path_join, read_file, remove_dir_all, write_file }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_from, strview_join2 }
+import ritzlib.string { String, string_from, strview_join2, strview_join3 }
 import ritzlib.strview { StrView }
 import ritzlib.testlib { sandbox_path }
 
-import lib.accounts { Login, add_accounts, with_entries }
+import lib.accounts { Login, add_accounts, with_entries, with_login_id }
 import lib.etcnet { NamesError }
 import lib.ident { AccountFiles }
 
 const ALPINE_PASSWD: StrView = "root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534::/:/bin/false\n"
 const ALPINE_GROUP: StrView = "root:x:0:root\nnogroup:x:65533:\n"
 const NGINX_PASSWD: StrView = "nginx:x:100:101:nginx:/var/lib/nginx:/sbin/nologin\n"
-const ADA_PASSWD: StrView = "ada:x:1000:1000:ada:/home/ada:/bin/sh\n"
-const ADA_GROUP: StrView = "ada:x:1000:\n"
+const ADA_PASSWD: StrView = "ada:x:1005:1005:ada:/home/ada:/bin/sh\n"
+const ADA_GROUP: StrView = "ada:x:1005:\n"
+# Her entries in a root made while every login ran as 1000.
+const STALE_PASSWD: StrView = "ada:x:1000:1000:Ada L:/home/ada:/bin/ash\n"
+const STALE_GROUP: StrView = "ada:x:1000:ben\n"
 
 const BEN_PASSWD: StrView = "ben:x:1001:1001:Ben:/home/ben:/bin/sh\n"
 # What lib.ident makes of a store that lists ben and ada.
@@ -23,17 +26,18 @@ const STORED_PASSWD: StrView = "root:x:0:0:root:/root:/bin/sh\nben:x:1001:1001:B
 const STORED_GROUP: StrView = "root:x:0:\nben:x:1001:\nada:x:1005:\n"
 
 fn ada() -> Login
-    Login { name: "ada", home: "/home/ada" }
+    Login { name: "ada", home: "/home/ada", id: 1005 }
 
 [[test]]
 fn test_a_login_is_named_by_its_directory_in_home() -> i32
-    match Login.at("/home/ada")
+    match Login.at("/home/ada", 1005)
         Some(login) =>
             assert login.name.eq("ada"), "its name"
             assert login.home.eq("/home/ada"), "its home"
+            assert login.id == 1005, "its id"
         None =>
             assert false, "a home in /home"
-    match Login.at("/home/ada/work")
+    match Login.at("/home/ada/work", 1005)
         Some(login) =>
             assert login.name.eq("ada"), "the user directory names it"
             assert login.home.eq("/home/ada/work"), "HOME is still its home"
@@ -44,11 +48,11 @@ fn test_a_login_is_named_by_its_directory_in_home() -> i32
 [[test]]
 fn test_a_home_an_account_line_cannot_hold_is_no_login() -> i32
     for home in ["/root", "/home", "/homes/ada", "/home/a:b", "/home/a\nroot:x:0:0::/:/bin/sh", ""]
-        assert Login.at(home).is_none(), "no account"
+        assert Login.at(home, 1005).is_none(), "no account"
     0
 
 [[test]]
-fn test_a_login_has_the_session_user_id() -> i32
+fn test_a_logins_lines_have_its_own_id() -> i32
     let login: Login = ada()
     assert login.passwd_line().eq(ADA_PASSWD), "its passwd line"
     assert login.group_line().eq(ADA_GROUP), "its group line"
@@ -83,6 +87,59 @@ fn test_with_entries_leaves_an_entry_that_is_there() -> i32
     assert with_entries(edited, ADA_PASSWD).is_none(), "the user's own edit stands"
     let first: StrView = "root:x:1000:1000:root:/home/root:/bin/sh\n"
     assert with_entries(edited, first).is_none(), "the first line counts"
+    0
+
+# `file` once ada's entry holds her id; "" when that changes nothing.
+fn renumbered(file: StrView, ids: i64) -> String
+    let login: Login = ada()
+    match with_login_id(file, @login, ids)
+        Some(text) => text
+        None => string_from("")
+
+[[test]]
+fn test_a_stale_id_in_the_logins_entry_is_replaced() -> i32
+    let passwd: String = strview_join3(ALPINE_PASSWD, STALE_PASSWD, NGINX_PASSWD)
+    let want: String = strview_join3(
+        ALPINE_PASSWD, "ada:x:1005:1005:Ada L:/home/ada:/bin/ash\n", NGINX_PASSWD,
+    )
+    assert renumbered(passwd.as_view(), 2).eq(want.as_view()), "uid and gid; her edits stand"
+    assert renumbered(STALE_GROUP, 1).eq("ada:x:1005:ben\n"), "a group's gid; its members stand"
+    let unended: String = renumbered("ada:x:1000:1000::/:/bin/sh", 2)
+    assert unended.eq("ada:x:1005:1005::/:/bin/sh"), "no newline"
+    0
+
+[[test]]
+fn test_an_entry_that_needs_no_new_id_is_left() -> i32
+    assert renumbered(ADA_PASSWD, 2).is_empty(), "it holds the id"
+    assert renumbered(ALPINE_PASSWD, 2).is_empty(), "no entry of hers"
+    assert renumbered("adam:x:1000:1000::/:/bin/sh\n", 2).is_empty(), "another's name"
+    assert renumbered("ada:x:0:0::/root:/bin/sh\n", 2).is_empty(), "a system id"
+    assert renumbered("ada:x:1000:27::/:/bin/sh\n", 2).is_empty(), "a system group"
+    assert renumbered("ada:x::\n", 1).is_empty(), "no id at all"
+    0
+
+[[test]]
+fn test_a_home_named_root_leaves_the_roots_root() -> i32
+    let root: String = made(root_with(ALPINE_PASSWD))
+    let nobody = AccountFiles.none()
+    let added = add_accounts(root.as_view(), Login.at("/home/root", 1005), @nobody)
+    let passwd: Result<String, Errno> = read_in(@root, "etc/passwd")
+    let _gone: Result<(), Errno> = remove_dir_all(root.as_view())
+    assert added.is_ok(), "nothing to add"
+    assert passwd.unwrap_or(string_from("")).eq(ALPINE_PASSWD), "root is still 0"
+    0
+
+[[test]]
+fn test_add_accounts_corrects_a_stale_login() -> i32
+    let old: String = strview_join2(ALPINE_PASSWD, STALE_PASSWD)
+    let root: String = made(root_with(old.as_view()))
+    let nobody = AccountFiles.none()
+    let added = add_accounts(root.as_view(), Some(ada()), @nobody)
+    let passwd: Result<String, Errno> = read_in(@root, "etc/passwd")
+    let _gone: Result<(), Errno> = remove_dir_all(root.as_view())
+    assert added.is_ok(), "the files are written"
+    let want: String = strview_join2(ALPINE_PASSWD, "ada:x:1005:1005:Ada L:/home/ada:/bin/ash\n")
+    assert passwd.unwrap_or(string_from("")).eq(want.as_view()), "one entry, her id"
     0
 
 # A root in a fresh directory, its /etc holding `passwd` and Alpine's group
@@ -148,7 +205,7 @@ fn test_add_accounts_lists_the_machines_accounts_after_the_login() -> i32
         Ok(text) =>
             var want: String = strview_join2(packaged.as_view(), ADA_PASSWD)
             want.push_str(BEN_PASSWD)
-            assert text.eq(want.as_view()), "nginx stays; ada keeps the id she runs as; ben is new"
+            assert text.eq(want.as_view()), "nginx stays, ada once, ben is new"
         Err(_) =>
             assert false, "passwd is there"
     match group

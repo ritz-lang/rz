@@ -158,7 +158,7 @@ hardware.
 | Processes | `fork`: copy-on-write in the guest page tables. `execve`: lxk's ELF loader. `wait4`, process groups, sessions: all inside lxk. |
 | Signals | lxk writes the frame on the Linux stack and resumes. `rt_sigreturn` is just a syscall. |
 | Threads | `clone` with thread flags, futexes in lxk, threads spread over vCPUs. |
-| Identity | uid and gid are made up. The session's user is uid 1000, `/etc/passwd` and `/etc/group` are generated from authd. That's all uids were ever good for (USERS.md). |
+| Identity | uid and gid are made up. The session's user has the id of their authd account, `/etc/passwd` and `/etc/group` are generated from authd. That's all uids were ever good for (USERS.md). |
 | tty | termios and ioctls are translated to Harland's tty calls. The pty is Harland's own. |
 | Sockets | Passed to netd over the native ABI. |
 | Time, random | Native `ClockGettime` and `GetRandom` hypercalls. A vDSO for `clock_gettime` comes later. |
@@ -222,7 +222,9 @@ rename of a directory gives each file open or mapped under it the key of
 its new path, through the name the file was first opened by. A file first
 opened by a hard link outside the directory misses that: its name inside
 the directory keeps the old path's row, and an open of the new path is
-another file.
+another file. In a login's Alpine root the bound home is a mount of its
+own, and its files' numbers say so: a rename or a link into it or out of it
+is `EXDEV`, as across any two mounts on Linux.
 
 **Interop:** a Linux process started from rzsh gets the shell's stdin,
 stdout and stderr as host handles, so `ls | lx grep foo` works across the

@@ -25,6 +25,8 @@
 #   - the shell starts in the home, and has the account's HOME, USER,
 #     LOGNAME and SHELL;
 #   - /dev/null is listed in /dev, reads empty and takes a `>` redirection;
+#   - the session reads its owner record in /run/authd/owners, sees no other
+#     and cannot write it;
 #   - `ls` of `/`, /home, /sys, /sys/net, /run and /var lists only the names
 #     that lead to the session's mounts, and what is beside them is refused,
 #     as is a write to the /sys files in the view;
