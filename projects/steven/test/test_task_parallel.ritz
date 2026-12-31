@@ -1,0 +1,303 @@
+# Task calls of one reply: their subagents run at the same time, each on a
+# transport of its own, and their results go back in the order of the calls.
+import ritzlib.async.runtime { Runtime, pause }
+import ritzlib.fs { path_exists, path_join, remove_dir_all }
+import ritzlib.json { Json }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { duration_ms }
+
+import lib.api { ApiError, Turn }
+import lib.ask { Question }
+import lib.floor { Floor }
+import lib.session { Session, run_user_turn, run_user_turn_traced, session_new }
+import lib.tools { ToolKind }
+import lib.trace { Approval, TurnTrace }
+import lib.transport { Chunks, Transport, chunks_new }
+import lib.turn_tools { MAX_AT_ONCE }
+
+import test.support.mcp { start_fake }
+import test.support.workspace { scratch }
+
+const TWO_TASKS: StrView = "{\"content\":[{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"Task\",\"input\":{\"description\":\"a\",\"prompt\":\"job one\"}},{\"type\":\"tool_use\",\"id\":\"t2\",\"name\":\"Task\",\"input\":{\"description\":\"b\",\"prompt\":\"job two\"}}],\"stop_reason\":\"tool_use\"}"
+const ONE_MET: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"one, after two\"}],\"stop_reason\":\"end_turn\"}"
+const ONE_ALONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"one, alone\"}],\"stop_reason\":\"end_turn\"}"
+const TWO_DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"two\"}],\"stop_reason\":\"end_turn\"}"
+const DONE: StrView = "{\"content\":[{\"type\":\"text\",\"text\":\"done\"}],\"stop_reason\":\"end_turn\"}"
+
+const LOOK_MS: i64 = 5
+const LOOKS: i64 = 200          # a second in all, then job one gives up on job two
+
+# Shared by the parent's transport and its siblings.
+var g_two_done: bool = false
+
+# Answers by who asks: job one only once job two has been answered.
+struct Meeting
+    out: Chunks
+
+impl Transport for Meeting
+    fn sibling(self: @Meeting) -> Meeting
+        Meeting { out: chunks_new() }
+
+    async fn send(self: @&Meeting, request: StrView) -> Result<(), ApiError>
+        self.out.clear()
+        if request.contains("tool_result")
+            self.out.put(string_from(DONE))
+            return Ok(())
+        if not request.contains("You are a subagent")
+            self.out.put(string_from(TWO_TASKS))
+            return Ok(())
+        if request.contains("job two")
+            g_two_done = true
+            self.out.put(string_from(TWO_DONE))
+            return Ok(())
+        var looks: i64 = 0
+        while not g_two_done and looks < LOOKS
+            await pause(duration_ms(LOOK_MS))
+            looks += 1
+        self.out.put(string_from(if g_two_done then ONE_MET else ONE_ALONE))
+        Ok(())
+
+    async fn next_chunk(self: @&Meeting) -> Result<Option<String>, ApiError>
+        Ok(self.out.take())
+
+# Result `i` of the turn's tool calls.
+fn result_at(session: @Session, i: i64) -> StrView
+    let n: i64 = session.turns.len()
+    session.turns[n - 2].blocks[i].result_output().unwrap_or("")
+
+[[test]]
+fn test_two_subagents_run_at_once_and_report_in_call_order() -> i32
+    let ws: String = scratch("task-parallel")
+    defer remove_dir_all(ws.as_view())
+    g_two_done = false
+    var session: Session = session_new("test-model", 32, 8)
+    session.set_root(ws.as_view())
+    session.add_coding_tools()
+    session.add_tool(ToolKind.Task)
+    var transport: Meeting = Meeting { out: chunks_new() }
+    var rt: Runtime = Runtime.new()
+    var turn = run_user_turn(@&session, @&transport, "do both")
+    rt.block_on(@&turn)
+    assert (await turn).is_ok(), "the turn finishes"
+    assert result_at(@session, 0).eq("one, after two"), "job one was still running when job two finished"
+    assert result_at(@session, 1).eq("two"), "job two's report answers the second call"
+    0
+
+const CREW: i64 = 10            # more than run at once
+
+var g_running: i64 = 0
+var g_peak: i64 = 0
+
+# The parent asks for CREW subagents; each calls the MCP server once with its
+# own number and reports whether that number came back.
+struct Crew
+    out: Chunks
+
+# The number of the job `request` is for.
+fn job_of(request: StrView) -> i64
+    for i in 0..CREW
+        var name: String = string_new()
+        format_into(@&name, "job {i};")
+        if request.contains(name.as_view())
+            return i
+    -1
+
+fn crew_tasks() -> String
+    var out: String = string_from("{\"content\":[")
+    for i in 0..CREW
+        if i > 0
+            out.push(',')
+        format_into(@&out, "\{\"type\":\"tool_use\",\"id\":\"t{i}\",\"name\":\"Task\",\"input\":\{\"description\":\"d\",\"prompt\":\"job {i};\"\}\}")
+    out.push_str("],\"stop_reason\":\"tool_use\"}")
+    out
+
+impl Transport for Crew
+    fn sibling(self: @Crew) -> Crew
+        Crew { out: chunks_new() }
+
+    async fn send(self: @&Crew, request: StrView) -> Result<(), ApiError>
+        self.out.clear()
+        let answered: bool = request.contains("tool_result")
+        if not request.contains("You are a subagent")
+            self.out.put(if answered then string_from(DONE) else crew_tasks())
+            return Ok(())
+        let job: i64 = job_of(request)
+        var reply: String = string_new()
+        if not answered
+            g_running += 1
+            if g_running > g_peak
+                g_peak = g_running
+            await pause(duration_ms(LOOK_MS))
+            format_into(@&reply, "\{\"content\":[\{\"type\":\"tool_use\",\"id\":\"e{job}\",\"name\":\"mcp__fake__echo\",\"input\":\{\"text\":\"number {job}\"\}\}],\"stop_reason\":\"tool_use\"\}")
+        else
+            g_running -= 1
+            var own: String = string_new()
+            format_into(@&own, "echo: number {job}")
+            let heard: StrView = if request.contains(own.as_view()) then "own" else "wrong"
+            format_into(@&reply, "\{\"content\":[\{\"type\":\"text\",\"text\":\"{job} {heard}\"\}],\"stop_reason\":\"end_turn\"\}")
+        self.out.put(reply)
+        Ok(())
+
+    async fn next_chunk(self: @&Crew) -> Result<Option<String>, ApiError>
+        Ok(self.out.take())
+
+[[test]]
+fn test_a_crew_shares_one_mcp_server_within_the_cap() -> i32
+    let ws: String = scratch("task-crew")
+    defer remove_dir_all(ws.as_view())
+    g_running = 0
+    g_peak = 0
+    var session: Session = session_new("test-model", 32, 8)
+    session.set_root(ws.as_view())
+    session.add_coding_tools()
+    session.add_tool(ToolKind.Task)
+    start_fake(@&session.tools, ws.as_view(), "hello")
+    var transport: Crew = Crew { out: chunks_new() }
+    var rt: Runtime = Runtime.new()
+    var turn = run_user_turn(@&session, @&transport, "all of them")
+    rt.block_on(@&turn)
+    assert (await turn).is_ok(), "the turn finishes"
+    for i in 0..CREW
+        var want: String = string_new()
+        format_into(@&want, "{i} own")
+        assert result_at(@session, i).eq(want.as_view()), "each subagent heard its own answer, in call order"
+    assert g_peak == MAX_AT_ONCE, "as many at once as the cap lets, and no more"
+    assert session.tools.has("mcp__fake__echo"), "the session still has the server"
+    0
+
+# Hold the floor over a wait; `inside` counts who holds it.
+async fn hold(floor: @&Floor, inside: @&i64, peak: @&i64)
+    await floor.taken()
+    defer floor.yield_up()
+    *inside += 1
+    if *inside > *peak
+        *peak = *inside
+    await pause(duration_ms(LOOK_MS))
+    *inside -= 1
+
+[[test]]
+fn test_a_floor_has_one_holder_and_everyone_gets_a_turn() -> i32
+    var floor: Floor = Floor.new()
+    var inside: i64 = 0
+    var peak: i64 = 0
+    var rt: Runtime = Runtime.new()
+    var a = hold(@&floor, @&inside, @&peak)
+    var b = hold(@&floor, @&inside, @&peak)
+    var c = hold(@&floor, @&inside, @&peak)
+    rt.spawn(@&a)
+    rt.spawn(@&b)
+    rt.spawn(@&c)
+    assert rt.run_spawned().is_ok(), "all three finish"
+    assert peak == 1, "never two at once"
+    assert inside == 0, "each gave it up"
+    0
+
+# Both subagents write into `outside`, which the user must approve.
+struct Writers
+    out: Chunks
+    outside: String
+
+impl Transport for Writers
+    fn sibling(self: @Writers) -> Writers
+        Writers { out: chunks_new(), outside: self.outside.clone() }
+
+    async fn send(self: @&Writers, request: StrView) -> Result<(), ApiError>
+        self.out.clear()
+        if request.contains("tool_result")
+            self.out.put(string_from(DONE))
+            return Ok(())
+        if not request.contains("You are a subagent")
+            self.out.put(string_from(TWO_TASKS))
+            return Ok(())
+        let name: StrView = if request.contains("job one") then "one" else "two"
+        var reply: String = string_new()
+        format_into(@&reply, "\{\"content\":[\{\"type\":\"tool_use\",\"id\":\"w\",\"name\":\"Write\",\"input\":\{\"file_path\":\"{self.outside.as_view()}/{name}\",\"content\":\"x\"\}\}],\"stop_reason\":\"tool_use\"\}")
+        self.out.put(reply)
+        Ok(())
+
+    async fn next_chunk(self: @&Writers) -> Result<Option<String>, ApiError>
+        Ok(self.out.take())
+
+# A user who takes a while over each approval, and gives it.
+struct Slow
+    heard: String               # each result of the session's own calls, as it was told
+    asked: i64
+    open: i64                   # the questions unanswered now
+    peak: i64
+
+impl TurnTrace for Slow
+    async fn approve(self: @&Slow, name: StrView, path: StrView) -> Approval
+        self.asked += 1
+        self.open += 1
+        if self.open > self.peak
+            self.peak = self.open
+        await pause(duration_ms(LOOK_MS))
+        self.open -= 1
+        Approval.Once
+
+    async fn permit(self: @&Slow, name: StrView, input: @Json) -> Option<bool>
+        None
+
+    async fn ask(self: @&Slow, question: @Question) -> Option<String>
+        None
+
+    fn on_tool(self: @&Slow, name: StrView, detail: StrView, failed: bool)
+        pass
+
+    fn on_text(self: @&Slow, text: StrView)
+        pass
+
+    fn on_turn(self: @&Slow, turn: @Turn, parent: StrView)
+        if not parent.is_empty()
+            return
+        for i in 0..turn.blocks.len()
+            match turn.blocks[i].result_output()
+                Some(text) => format_into(@&self.heard, "{text}; ")
+                None => pass
+
+    fn interrupted(self: @&Slow) -> bool
+        false
+
+[[test]]
+fn test_two_subagents_ask_the_user_one_at_a_time() -> i32
+    let ws: String = scratch("task-asking")
+    defer remove_dir_all(ws.as_view())
+    let out: String = scratch("task-asking-out")
+    defer remove_dir_all(out.as_view())
+    var session: Session = session_new("test-model", 32, 8)
+    session.set_root(ws.as_view())
+    session.add_coding_tools()
+    session.add_tool(ToolKind.Task)
+    var transport: Writers = Writers { out: chunks_new(), outside: out.clone() }
+    var user: Slow = Slow { heard: string_new(), asked: 0, open: 0, peak: 0 }
+    var rt: Runtime = Runtime.new()
+    var turn = run_user_turn_traced(@&session, @&transport, "write both", @&user)
+    rt.block_on(@&turn)
+    assert (await turn).is_ok(), "the turn finishes"
+    assert user.asked == 2, "each write is approved"
+    assert user.peak == 1, "never two questions at once"
+    assert path_exists(path_join(out.as_view(), "one").as_view()), "the first is written"
+    assert path_exists(path_join(out.as_view(), "two").as_view()), "and the second"
+    0
+
+[[test]]
+fn test_each_result_is_told_as_its_subagent_ends() -> i32
+    let ws: String = scratch("task-told")
+    defer remove_dir_all(ws.as_view())
+    g_two_done = false
+    var session: Session = session_new("test-model", 32, 8)
+    session.set_root(ws.as_view())
+    session.add_coding_tools()
+    session.add_tool(ToolKind.Task)
+    var transport: Meeting = Meeting { out: chunks_new() }
+    var user: Slow = Slow { heard: string_new(), asked: 0, open: 0, peak: 0 }
+    var rt: Runtime = Runtime.new()
+    var turn = run_user_turn_traced(@&session, @&transport, "do both", @&user)
+    rt.block_on(@&turn)
+    assert (await turn).is_ok(), "the turn finishes"
+    assert user.heard.as_view().eq("two; one, after two; "), "the first to end is told first, each once"
+    assert result_at(@session, 0).eq("one, after two"), "the model still gets them in call order"
+    0

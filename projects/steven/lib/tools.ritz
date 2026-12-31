@@ -20,6 +20,7 @@ import lib.tool_core { Reach, ToolOutcome, outside_target, tool_ok, write_target
 import lib.tool_fs { Seen, run_edit, run_multi_edit, run_read, run_write, seen_new }
 import lib.tool_grep { run_grep }
 import lib.checkpoints { Checkpoints, checkpoints_new }
+import lib.floor { Floor }
 import lib.sandbox { Sandbox, sandbox_off }
 import lib.progress { Progress, progress_off }
 import lib.tool_run { Shells, run_bash, shells_new }
@@ -194,7 +195,7 @@ const LIST_RESOURCES_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"s
 const READ_RESOURCE_DESC: StrView = "Reads a resource from an MCP server: its contents, by its URI."
 const READ_RESOURCE_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"server\":{\"type\":\"string\",\"description\":\"The MCP server name\"},\"uri\":{\"type\":\"string\",\"description\":\"The resource URI to read\"}},\"required\":[\"server\",\"uri\"]}"
 const EXIT_PLAN_SCHEMA: StrView = "{\"type\":\"object\",\"properties\":{\"plan\":{\"type\":\"string\",\"description\":\"The plan to put to the user for approval, in markdown\"}},\"required\":[\"plan\"]}"
-const TASK_DESC: StrView = "Launches a subagent: a fresh session with the coding tools that does one task and returns its final report. Use it for a search or investigation across many files, or independent work, so your own context keeps only the conclusion. It does not see this conversation: the prompt must say everything it needs (the goal, what is known, where to look) and what to report back. Calls in one reply run one after another. subagent_type is general-purpose. Trust the report, but check what matters before you act on it."
+const TASK_DESC: StrView = "Launches a subagent: a fresh session with the coding tools that does one task and returns its final report. Use it for a search or investigation across many files, or independent work, so your own context keeps only the conclusion. It does not see this conversation: the prompt must say everything it needs (the goal, what is known, where to look) and what to report back. Calls in one reply run at the same time: send independent tasks together, and never two that change the same files. subagent_type is general-purpose. Trust the report, but check what matters before you act on it."
 const ASK_DESC: StrView = "Asks the user one to four questions while you work, each with 2-4 options, and waits for the answers. Use it to settle a choice that is the user's to make (which approach, which library, what a vague requirement means) instead of guessing; not for anything you can find out yourself. Each question has a short header (at most 12 characters), the question, and options with a label and what choosing it means; multiSelect lets several be picked. The user may always answer in their own words instead."
 const SKILL_DESC: StrView = "Fetches a skill's instructions by name. The system prompt lists the skills and what each is for. Fetch one before the work it covers."
 const PING_DESC: StrView = "Answers a fixture probe. Takes no input."
@@ -235,6 +236,9 @@ pub struct Registry
     sandbox: Sandbox            # how Bash is sandboxed
     checkpoints: Checkpoints    # files as they were before the write tools changed them
     progress: Progress          # tool_progress for the call running now
+    lender: Option<@&Registry>  # a subagent's: whose MCP servers and checkpoints it uses
+    asking: Floor               # held while the user is asked something
+    calling: Floor              # held while an MCP server is called
 
 # An empty registry. A relative path is refused until set_root.
 pub fn registry_new() -> Registry
@@ -255,6 +259,9 @@ pub fn registry_new() -> Registry
         sandbox: sandbox_off(),
         checkpoints: checkpoints_new(),
         progress: progress_off(),
+        lender: None,
+        asking: Floor.new(),
+        calling: Floor.new(),
     }
 
 impl Registry
@@ -264,12 +271,12 @@ impl Registry
 
     pub fn name_at(self: @Registry, i: i64) -> StrView
         if i >= self.kinds.len()
-            return self.mcp.name_at(self.mcp_index(i - self.kinds.len()))
+            return self.servers().name_at(self.mcp_index(i - self.kinds.len()))
         self.kinds[i].name()
 
     pub fn description_at(self: @Registry, i: i64) -> StrView
         if i >= self.kinds.len()
-            return self.mcp.description_at(self.mcp_index(i - self.kinds.len()))
+            return self.servers().description_at(self.mcp_index(i - self.kinds.len()))
         let kind: ToolKind = self.kinds[i]
         if kind == ToolKind.Task and not self.task_text.is_empty()
             return self.task_text.as_view()
@@ -278,7 +285,7 @@ impl Registry
     # The input_schema object, as JSON text.
     pub fn schema_at(self: @Registry, i: i64) -> StrView
         if i >= self.kinds.len()
-            return self.mcp.schema_at(self.mcp_index(i - self.kinds.len()))
+            return self.servers().schema_at(self.mcp_index(i - self.kinds.len()))
         let kind: ToolKind = self.kinds[i]
         if kind == ToolKind.Task and not self.task_shape.is_empty()
             return self.task_shape.as_view()
@@ -324,7 +331,7 @@ impl Registry
     fn mcp_count(self: @Registry) -> i64
         match @self.mcp_kept
             Some(kept) => kept.len()
-            None => self.mcp.len()
+            None => self.servers().len()
 
     # The index in `mcp` of the `i`th MCP tool offered.
     fn mcp_index(self: @Registry, i: i64) -> i64
@@ -334,7 +341,7 @@ impl Registry
 
     fn offers_mcp(self: @Registry, name: StrView) -> bool
         for i in 0..self.mcp_count()
-            if self.mcp.name_at(self.mcp_index(i)).eq(name)
+            if self.servers().name_at(self.mcp_index(i)).eq(name)
                 return true
         false
 
@@ -378,34 +385,56 @@ impl Registry
         var kept_mcp: Vec<i64> = vec_new<i64>()
         for i in 0..self.mcp_count()
             let at: i64 = self.mcp_index(i)
-            if lists(names, self.mcp.name_at(at))
+            if lists(names, self.servers().name_at(at))
                 kept_mcp.push(at)
         self.kinds = kept
         self.mcp_kept = Some(kept_mcp)
 
     # Give `child`, a subagent's registry, what this one may reach: a copy
-    # of the sandbox and the grants, and the running MCP servers and the
-    # checkpoints themselves, which are away until take_back.
+    # of the sandbox and the grants, and the use of the MCP servers, the
+    # checkpoints and the floors, which stay here. This registry must stay
+    # where it is, and outlive `child`.
     pub fn lend_to(self: @&Registry, child: @&Registry)
         child.sandbox = self.sandbox.clone()
         child.grants = owned_texts(@self.grants)
-        child.mcp = self.mcp.take()
-        child.checkpoints = self.checkpoints.take()
+        child.lender = Some(self)
         let resource_tools: [2]ToolKind = [ToolKind.ListMcpResources, ToolKind.ReadMcpResource]
         for kind in resource_tools
             if self.offers(kind)
                 child.add(kind)
 
-    # Take the MCP servers and the checkpoints back from `child`, with what
-    # the subagent's calls did to them.
-    pub fn take_back(self: @&Registry, child: @&Registry)
-        self.mcp = child.mcp.take()
-        self.checkpoints = child.checkpoints.take()
+    # The registry that holds the MCP servers, the checkpoints and the
+    # floors this one uses: its lender, or itself.
+    pub fn owner(self: @&Registry) -> @&Registry
+        match self.lender
+            Some(lender) => lender
+            None => self
+
+    # The MCP servers this registry's tools are from.
+    fn servers(self: @Registry) -> @Mcp
+        match self.lender
+            Some(lender) => @lender.mcp
+            None => @self.mcp
 
     # Call the MCP tool `name` for the session itself, whichever tools the
     # model is offered.
     pub async fn call_mcp(self: @&Registry, name: StrView, input: @Json) -> ToolOutcome
-        await self.mcp.call(name, input)
+        let owner: @&Registry = self.owner()
+        await owner.calling.taken()
+        defer owner.calling.yield_up()
+        await owner.mcp.call(name, input)
+
+    async fn list_resources(self: @&Registry, input: @Json) -> ToolOutcome
+        let owner: @&Registry = self.owner()
+        await owner.calling.taken()
+        defer owner.calling.yield_up()
+        await owner.mcp.list_resources(input)
+
+    async fn read_resource(self: @&Registry, input: @Json) -> ToolOutcome
+        let owner: @&Registry = self.owner()
+        await owner.calling.taken()
+        defer owner.calling.yield_up()
+        await owner.mcp.read_resource(input)
 
     # Offer `kind`. A tool already offered is not listed twice.
     pub fn add(self: @&Registry, kind: ToolKind)
@@ -505,7 +534,7 @@ impl Registry
             Some(k) => k
             None =>
                 if self.offers_mcp(name)
-                    return await self.mcp.call(name, input)
+                    return await self.call_mcp(name, input)
                 return unknown(name)
         if not self.offers(kind)
             return unknown(name)
@@ -534,10 +563,10 @@ impl Registry
             ToolKind.AskUserQuestion => no_one_to_ask()
             ToolKind.ExitPlanMode => ToolOutcome { text: string_from("ExitPlanMode runs in a session"), is_error: true, attachment: None }
             ToolKind.ListMcpResources =>
-                let listed: ToolOutcome = await self.mcp.list_resources(input)
+                let listed: ToolOutcome = await self.list_resources(input)
                 listed
             ToolKind.ReadMcpResource =>
-                let read: ToolOutcome = await self.mcp.read_resource(input)
+                let read: ToolOutcome = await self.read_resource(input)
                 read
             ToolKind.Task => ToolOutcome { text: string_from("Task runs in a session"), is_error: true, attachment: None }
 
@@ -551,10 +580,10 @@ impl Registry
             None => return
         let root: StrView = self.root.as_view()
         match reach
-            Reach.Outside(target) => self.checkpoints.keep(root, target)
+            Reach.Outside(target) => self.owner().checkpoints.keep(root, target)
             Reach.Workspace =>
                 match write_target(root, given)
-                    Ok(target) => self.checkpoints.keep(root, target.as_view())
+                    Ok(target) => self.owner().checkpoints.keep(root, target.as_view())
                     Err(_) => pass
 
     fn fetch(self: @Registry, input: @Json) -> ToolOutcome

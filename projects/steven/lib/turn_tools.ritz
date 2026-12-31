@@ -1,7 +1,9 @@
 # turn_tools: the tool calls of one reply of the model, run in order, each
 # through the session's gate and hooks, and their results; a Task call runs
-# a subagent's own turn.
+# a subagent's own turn, and Task calls that follow one another run theirs
+# at the same time.
 
+import ritzlib.async.runtime { TaskId, spawn_task }
 import ritzlib.fs { path_dirname }
 import ritzlib.gvec { Vec, vec_new }
 import ritzlib.json { Json, json_parse }
@@ -13,32 +15,155 @@ import ritzlib.timer { now_millis }
 
 import lib.agents { Agent, GENERAL_PURPOSE }
 import lib.model { model_id }
-import lib.api { Attachment, Block, Turn }
+import lib.api { Attachment, Block, Role, Turn }
 import lib.encode { push_json_string }
 import lib.gate { Gate, after_call, gate_call }
+import lib.hooks { Hooks }
 import lib.permissions { Verdict }
 import lib.detail { input_detail }
 import lib.plan { PlanExit, exit_plan, held_in_plan, plan_held }
 import lib.tool_core { ToolOutcome, need, tool_ok }
 import lib.ask { Question, answers_text, questions_from }
-import lib.tools { ToolKind }
+import lib.tools { Registry, ToolKind }
 import lib.trace { Approval, REFUSED, TurnTrace }
 import lib.transport { Transport }
 
 import lib.session { LoopError, Session, run_user_turn_traced, session_new }
 
+# The most subagents that run at once. Each one's turn is held on the stack,
+# at some 180 KB of an 8 MB one.
+pub const MAX_AT_ONCE: i64 = 8
+
 # Run the tool calls of the conversation's last message, the model's
-# reply, in order: one result for each.
+# reply, in order: one result for each, which `trace` hears as its call
+# finishes. Task calls in a row run together, MAX_AT_ONCE at a time.
 pub async fn execute_tools<T: Transport, R: TurnTrace>(
     session: @&Session, transport: @&T, trace: @&R
 ) -> Vec<Block>
     let calls: Vec<Call> = calls_of(@session.turns[session.turns.len() - 1])
     var out: Vec<Block> = vec_new<Block>()
     let count: i64 = calls.len()
-    for i in 0..count
-        let result: Block = await one_result(session, transport, @calls[i], trace)
-        out.push(result)
+    var next: i64 = 0
+    while next < count
+        let together: i64 = tasks_from(session, @calls, next)
+        if together > 1
+            let batch: [Call] = calls[next..next + together]
+            var results: Vec<Block> = await run_together(session, transport, batch, trace)
+            while results.len() > 0
+                out.push(results.remove(0))
+            next += together
+        else
+            let result: Block = await one_result(session, transport, @calls[next], trace)
+            out.push(result)
+            next += 1
     out
+
+# How many of `calls` from `first` on are Task calls in a row, up to
+# MAX_AT_ONCE.
+fn tasks_from(session: @Session, calls: @Vec<Call>, first: i64) -> i64
+    if not session.tools.offers(ToolKind.Task)
+        return 0
+    var n: i64 = 0
+    while n < MAX_AT_ONCE and first + n < calls.len()
+        let call: @Call = @calls[first + n]
+        if not call.name.as_view().eq(ToolKind.Task.name()) or call.input.is_none()
+            return n
+        n += 1
+    n
+
+# A subagent ready for its turn: its session, and the task it is given.
+struct Subagent
+    session: Session
+    prompt: String
+
+# One of the subagents run together, on a transport of its own.
+struct Job<T>
+    at: i64                     # its call's place among those run together
+    call: @Call
+    agent: Subagent
+    link: T
+    result: Block               # NO_REPORT until its turn has ended
+
+# What every job of a batch works under: the parent session's.
+struct Batch
+    hooks: @Hooks
+    root: StrView
+    parent: StrView             # the Task call the session itself is for, if any
+
+# Run `calls`, all of them Task calls, at the same time: their results, in
+# the calls' order. Every call passes the gate, one at a time, before the
+# first subagent starts; `trace` hears each result as its subagent ends.
+async fn run_together<T: Transport, R: TurnTrace>(
+    session: @&Session, transport: @&T, calls: [Call], trace: @&R
+) -> Vec<Block>
+    let count: i64 = calls.len
+    let root: String = string_from(session.root())
+    let parent: String = string_from(session.parent_tool.as_view())
+    let name: StrView = ToolKind.Task.name()
+    var results: Vec<Block> = vec_new<Block>()
+    var jobs: Vec<Job<T>> = vec_new<Job<T>>()
+    for i in 0..count
+        let call: @Call = @calls[i]
+        let id: StrView = call.id.as_view()
+        let input: @Json = input_of(call)
+        let answer: Option<bool> = await prompt_tool_answer(session, name, input)
+        let gate: Gate = await gate_call(
+            @session.rules, @session.hooks, root.as_view(), name, input, trace, answer
+        )
+        let ready: Result<Subagent, ToolOutcome> = match gate
+            Gate.Refused(outcome) => Err(outcome)
+            Gate.Go => subagent_for(session, id, input)
+            Gate.Allowed => subagent_for(session, id, input)
+        match ready
+            Ok(agent) =>
+                let link: T = transport.sibling()
+                let pending: Block = result_block(id, no_report())
+                jobs.push(Job { at: i, call: call, agent: agent, link: link, result: pending })
+                results.push(result_block(id, no_report()))
+            Err(outcome) =>
+                let detail: String = input_detail(name, input)
+                trace.on_tool(name, detail.as_view(), true)
+                results.push(told(result_block(id, outcome), parent.as_view(), trace))
+    let batch: Batch = Batch {
+        hooks: @session.hooks, root: root.as_view(), parent: parent.as_view(),
+    }
+    run_jobs(@&jobs, 0, @batch, trace)
+    while jobs.len() > 0
+        let job: Job<T> = jobs.remove(0)
+        results[job.at] = job.result
+    results
+
+# One job from its first request to its result.
+async fn run_job<T: Transport, R: TurnTrace>(job: @&Job<T>, batch: @Batch, trace: @&R)
+    let ran: Result<String, LoopError> = await run_user_turn_traced(
+        @&job.agent.session, @&job.link, job.agent.prompt.as_view(), trace
+    )
+    var outcome: ToolOutcome = report_of(ran)
+    let name: StrView = ToolKind.Task.name()
+    let input: @Json = input_of(job.call)
+    await after_call(batch.hooks, batch.root, name, input, @&outcome)
+    let detail: String = input_detail(name, input)
+    trace.on_tool(name, detail.as_view(), outcome.is_error)
+    job.result = told(result_block(job.call.id.as_view(), outcome), batch.parent, trace)
+
+# The input of a call tasks_from counted.
+fn input_of(call: @Call) -> @Json
+    match @call.input
+        Some(input) => @input
+        None => unreachable("tasks_from counts only calls with an input")
+
+# Run `jobs` from `i` on at the same time, each a task of the runtime, and
+# return once all have ended. A future can only be a local, so each is held
+# in a frame of its own. An ordinary fn, as run_task is.
+fn run_jobs<T: Transport, R: TurnTrace>(
+    jobs: @&Vec<Job<T>>, i: i64, batch: @Batch, trace: @&R
+)
+    if i >= jobs.len()
+        return
+    var running = run_job(@&jobs[i], batch, trace)
+    let task: TaskId = spawn_task(@&running)
+    run_jobs(jobs, i + 1, batch, trace)
+    await end_of(task)
 
 # One tool call of a reply, copied out of it so the session can change
 # while it runs.
@@ -76,7 +201,15 @@ async fn one_result<T: Transport, R: TurnTrace>(
         None =>
             trace.on_tool(name, "", true)
             ToolOutcome { text: string_from("the tool input is not JSON"), is_error: true, attachment: None }
-    result_block(call.id.as_view(), outcome)
+    let block: Block = result_block(call.id.as_view(), outcome)
+    told(block, session.parent_tool.as_view(), trace)
+
+# `block`, a call's result, once `trace` has heard it.
+fn told<R: TurnTrace>(block: Block, parent: StrView, trace: @&R) -> Block
+    var turn: Turn = Turn { role: Role.User, blocks: vec_new<Block>() }
+    turn.blocks.push(block)
+    trace.on_turn(@turn, parent)
+    turn.blocks.remove(0)
 
 # The tool_result block answering `id` with `outcome`.
 fn result_block(id: StrView, outcome: ToolOutcome) -> Block
@@ -99,9 +232,16 @@ async fn run_tool<T: Transport, R: TurnTrace>(
 ) -> ToolOutcome
     let root: String = string_from(session.root())
     let answer: Option<bool> = await prompt_tool_answer(session, name, input)
-    let allowed: bool = match await gate_call(
+    let owner: @&Registry = session.tools.owner()
+    let asks: bool = answer.is_none() and is_ask(session.rules.verdict(name, input, root.as_view()))
+    if asks
+        await owner.asking.taken()
+    let gate: Gate = await gate_call(
         @session.rules, @session.hooks, root.as_view(), name, input, trace, answer
     )
+    if asks
+        owner.asking.yield_up()
+    let allowed: bool = match gate
         Gate.Refused(outcome) => return outcome
         Gate.Go => false
         Gate.Allowed => true
@@ -123,6 +263,9 @@ async fn dispatch_tool<T: Transport, R: TurnTrace>(
             Ok(body) => ToolOutcome { text: body, is_error: false, attachment: None }
             Err(why) => ToolOutcome { text: why, is_error: true, attachment: None }
     if name.eq(ToolKind.AskUserQuestion.name()) and session.tools.offers(ToolKind.AskUserQuestion)
+        let owner: @&Registry = session.tools.owner()
+        await owner.asking.taken()
+        defer owner.asking.yield_up()
         return await ask_user(input, trace)
     if name.eq(ToolKind.Task.name()) and session.tools.offers(ToolKind.Task)
         return run_task(session, transport, id, input, trace)
@@ -144,6 +287,9 @@ async fn dispatch_tool<T: Transport, R: TurnTrace>(
     let said: Approval = match await prompt_tool_says(session, name, input)
         Some(yes) => if yes then Approval.Once else Approval.Deny
         None =>
+            let owner: @&Registry = session.tools.owner()
+            await owner.asking.taken()
+            defer owner.asking.yield_up()
             let asked: Approval = await trace.approve(name, target.as_view())
             asked
     match said
@@ -158,6 +304,11 @@ async fn dispatch_tool<T: Transport, R: TurnTrace>(
         Approval.Unasked =>
             let ran: ToolOutcome = await session.tools.run(name, input)
             ran
+
+fn is_ask(verdict: Verdict) -> bool
+    match verdict
+        Verdict.Ask => true
+        Verdict.Allow | Verdict.Deny | Verdict.Unruled => false
 
 # The --permission-prompt-tool's answer for a call a settings rule asks
 # about; None when no rule asks, or there is no such tool.
@@ -197,20 +348,35 @@ pub fn behavior_of(text: StrView) -> Option<bool>
         "deny" => Some(false)
         _ => None
 
+# Wait for `task` to end.
+async fn end_of(task: TaskId)
+    await task.finished()
+
 # Task: a subagent, a session of its own on the same transport, does the
-# prompt's work with the coding tools and its final reply is the result.
-# It works under the session's rules, sandbox and grants, and shares the
-# workspace, the web, the MCP servers, the checkpoints and the user
-# (approvals and questions go to the same trace), but not the transcript,
-# and cannot start a Task. An ordinary fn that awaits the subagent's turn
-# where it stands: a turn's future cannot hold the future of the turn its
-# own Task call runs.
+# prompt's work and its final reply is the result. An ordinary fn that
+# awaits the subagent's turn where it stands: a turn's future cannot hold
+# the future of the turn its own Task call runs.
 fn run_task<T: Transport, R: TurnTrace>(
     session: @&Session, transport: @&T, id: StrView, input: @Json, trace: @&R
 ) -> ToolOutcome
+    var agent: Subagent = match subagent_for(session, id, input)
+        Ok(ready) => ready
+        Err(outcome) => return outcome
+    let ran: Result<String, LoopError> = await run_user_turn_traced(
+        @&agent.session, transport, agent.prompt.as_view(), trace
+    )
+    report_of(ran)
+
+# The subagent the Task call `id` asks for, or what is wrong with the call.
+# It has the coding tools, or its definition's, and works under the
+# session's rules, sandbox and grants. It shares the workspace, the web, the
+# MCP servers, the checkpoints and the user (approvals and questions go to
+# the same trace), but not the transcript, and cannot start a Task.
+# `session` must stay where it is, and outlive the subagent.
+fn subagent_for(session: @&Session, id: StrView, input: @Json) -> Result<Subagent, ToolOutcome>
     let prompt: StrView = match need(input, "prompt")
         Ok(p) => p
-        Err(e) => return e.outcome("")
+        Err(e) => return Err(e.outcome(""))
     let kind: StrView = input.string_field("subagent_type").unwrap_or(GENERAL_PURPOSE)
     var agent: Option<@Agent> = None
     if not kind.eq(GENERAL_PURPOSE)
@@ -219,7 +385,7 @@ fn run_task<T: Transport, R: TurnTrace>(
             None =>
                 var why: String = string_new()
                 format_into(@&why, "no subagent type {kind}: use general-purpose or one the Task tool lists")
-                return ToolOutcome { text: why, is_error: true, attachment: None }
+                return Err(ToolOutcome { text: why, is_error: true, attachment: None })
     var child: Session = session_new(session.model.as_view(), session.max_tokens, session.max_iters)
     child.set_root(session.tools.root.as_view())
     child.set_config(session.tools.config.as_view())
@@ -242,16 +408,16 @@ fn run_task<T: Transport, R: TurnTrace>(
     system.push_str(session.system.as_view())
     system.push_str(SUBAGENT_NOTE)
     child.set_system(system.as_view())
-    let ran: Result<String, LoopError> = await run_user_turn_traced(
-        @&child, transport, prompt, trace
-    )
-    session.tools.take_back(@&child.tools)
+    Ok(Subagent { session: child, prompt: string_from(prompt) })
+
+# A subagent's final reply as its Task call's result.
+fn report_of(ran: Result<String, LoopError>) -> ToolOutcome
     match ran
-        Ok(text) =>
-            if text.as_view().trim().is_empty()
-                return ToolOutcome { text: string_from(NO_REPORT), is_error: true, attachment: None }
-            tool_ok(text)
+        Ok(text) => if text.as_view().trim().is_empty() then no_report() else tool_ok(text)
         Err(e) => ToolOutcome { text: e.describe(), is_error: true, attachment: None }
+
+fn no_report() -> ToolOutcome
+    ToolOutcome { text: string_from(NO_REPORT), is_error: true, attachment: None }
 
 # Give `child` the custom subagent's tools and model. Its prompt goes
 # ahead of the session's instructions.
