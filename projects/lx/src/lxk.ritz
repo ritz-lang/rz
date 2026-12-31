@@ -11789,8 +11789,9 @@ fn image_bytes(image: @Image) -> u64
 # taken over. True once no other vCPU keeps the caller's tables loaded for
 # the process (tables_elsewhere: a live CLONE_VM sharer's use does not
 # count, as the memory stays with it), so the old memory may be dropped or
-# freed; else the exec waits and runs again. Once threads have ended, a
-# failed exec ends the process.
+# freed, and no socket call of the leader, whose slot the caller is to take,
+# is still with the host; else the exec waits and runs again. Once threads
+# have ended, a failed exec ends the process.
 fn leave_threads() -> bool
     let group: i64 = self_tgid()
     let leader: i64 = find_pid(group)
@@ -11804,7 +11805,32 @@ fn leave_threads() -> bool
         let parks: bool = leader != g_cur and task_ok(leader) and running_elsewhere(leader)
         if parks and g_tasks[leader].doom == 0
             doom_task(leader, DOOM_PARK)
-    not tables_elsewhere(g_cur)
+    let leader_idle: bool = leader == g_cur or not task_ok(leader) or forget_wait(leader)
+    leader_idle and not tables_elsewhere(g_cur)
+
+# Every wait of blocked task `slot` ends, as the task's own end would end it: its
+# futex wait, its call on a host file and the fd the host holds for it, the
+# read its page fault waits for, the FIFO end an open holds, and what a call
+# that waits keeps for its next run. A socket call the host still holds is
+# not among them: leave_threads waits for it to end.
+fn end_waits(slot: i64)
+    drop_waiter(slot)
+    drop_file_call(slot)
+    drop_opening(slot)
+    g_run[slot].sleep_until = 0
+    let task: @&Task = @&g_tasks[slot]
+    task.write_done = 0
+    task.write_cap = 0
+    task.xfsz = SignalOwed.new()
+    task.net_since = 0
+    task.mq_receiver = None
+    task.wait_deadline = None
+    task.batch_end = None
+    task.sleep_rem = 0
+    task.interrupted_ns = None
+    task.wall_wake = None
+    task.wake = SleepEnd.Done
+    task.held = HeldWait { retry: false, sleep_until: 0 }
 
 # The calling thread, alone in its process, goes on in its leader's slot
 # `leader`, with the leader's pid, as Linux's de_thread swaps them: the
@@ -11814,9 +11840,8 @@ fn leave_threads() -> bool
 # caller's slot is freed, and this vCPU runs the leader's.
 fn take_leader_place(leader: i64)
     let me: i64 = g_cur
-    drop_waiter(leader)
+    end_waits(leader)
     g_runq.hold(leader, false)
-    g_run[leader].sleep_until = 0
     let from: @Task = @g_tasks[me]
     let to: @&Task = @&g_tasks[leader]
     to.regs = from.regs

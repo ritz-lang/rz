@@ -259,7 +259,7 @@ ROOT = ["c6: ran search as root", "c6: root done 12/12"]
 # requires after root's.
 BOUND = ["c6: bound done 2/2"]
 # Its exec pass on four vCPUs, which lx/calls requires last.
-SMP = ["c6: exec-smp done 7/7"]
+SMP = ["c6: exec-smp done 11/11"]
 # The user's pass, then root's, the bound one and the exec one.
 USER = [*WALKS, "c6: skipped search: needs root", "c6: done 60/60"]
 CALLS = [*USER, *ROOT, *BOUND, *SMP]
@@ -398,8 +398,8 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("a failed bound call", (checks["lx/calls"], [*USER, *ROOT, "c6: bound done 1/2", *SMP], "1 of 2")),
         ("a short bound list", (checks["lx/calls"], [*USER, *ROOT, "c6: bound done 1/1", *SMP], "at least 2")),
         ("no exec pass", (checks["lx/calls"], [*USER, *ROOT, *BOUND], "exec-smp pass did not finish")),
-        ("a failed exec call", (checks["lx/calls"], [*USER, *ROOT, *BOUND, "c6: exec-smp done 6/7"], "6 of 7")),
-        ("a short exec list", (checks["lx/calls"], [*USER, *ROOT, *BOUND, "c6: exec-smp done 2/2"], "at least 7")),
+        ("a failed exec call", (checks["lx/calls"], [*USER, *ROOT, *BOUND, "c6: exec-smp done 10/11"], "10 of 11")),
+        ("a short exec list", (checks["lx/calls"], [*USER, *ROOT, *BOUND, "c6: exec-smp done 7/7"], "at least 11")),
         ("ptrace", (checks["lx/ptrace"], ["pt: untraced getppid 160 ns", "pt: seize ok", "pt: done 53/53"], "")),
         ("a failed ptrace check", (checks["lx/ptrace"], ["pt: seize FAIL rc 0x1", "pt: done 52/53"], "52 of 53")),
         ("ptrace cut off", (checks["lx/ptrace"], ["pt: seize ok"], "did not finish")),

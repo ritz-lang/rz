@@ -7417,6 +7417,141 @@ static int exec_case(int computing, int reading, int leader_execs, int sharer, c
     return status_of(child);
 }
 
+/* A thread execs while its leader waits in a call: the leader's wait ends
+   with the old image, as Linux's de_thread kills the leader too. The exec'd
+   image, `c6test after-wait`, finds none of it: its own read of a file
+   gets that file's bytes (1 if not), its own fault on a mapping of it the
+   same (2), and a FIFO the leader was opening has no reader left (3). */
+#define AFTER_FILE "/tmp/c6-after-exec"
+#define AFTER_TEXT "after the exec\n"
+#define LEADER_FIFO "/tmp/c6-leader-fifo"
+#define LEADER_READS 0
+#define LEADER_FAULTS 1
+#define LEADER_OPENS 2
+#define LEADER_OPENS_IN_HANDLER 3
+
+static int after_wait(void) {
+    i64 n = slurp(AFTER_FILE);
+    if (n != len(AFTER_TEXT) || !has(buf, n, AFTER_TEXT)) {
+        return 1;
+    }
+    i64 fd = sys2(SYS_open, AFTER_FILE, 0);
+    char *map = (char *)sys6(SYS_mmap, 0, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
+    sys1(SYS_close, fd);
+    if ((i64)map < 0 || !has(map, len(AFTER_TEXT), AFTER_TEXT)) {
+        return 2;
+    }
+    sys2(SYS_munmap, map, 4096);
+    i64 w = sys3(SYS_open, LEADER_FIFO, O_WR | O_NB, 0);
+    return w == -ENXIO ? 0 : 3;
+}
+
+static void exec_after_leader_waits(void) {
+    while (exec_ready == 0) {
+        sys0(SYS_sched_yield);
+    }
+    sleep_ms(20);
+    char *argv[] = {"c6test", "after-wait", 0};
+    char *envp[] = {0};
+    sys3(SYS_execve, "/proc/self/exe", argv, envp);
+    sys1(SYS_exit_group, 9);
+}
+
+/* The leader reads its program file over and over, at changing places, so
+   the exec finds it out in a host read or waiting its turn at the file. */
+static void leader_reads(void) {
+    static char chunk[65536];
+    i64 exe = sys2(SYS_open, "/proc/self/exe", 0);
+    u64 st[18];
+    sys2(SYS_fstat, exe, st);
+    i64 span = (i64)st[6] > (i64)sizeof(chunk) ? (i64)st[6] - (i64)sizeof(chunk) : 1;
+    exec_ready = 1;
+    for (i64 at = 0;; at = (at + 12288) % span) {
+        sys4(SYS_pread64, exe, chunk, sizeof(chunk), at);
+    }
+}
+
+/* The leader maps its program file afresh and touches every page, so the
+   exec finds it waiting for a page fault's read. */
+static void leader_faults(void) {
+    i64 exe = sys2(SYS_open, "/proc/self/exe", 0);
+    u64 st[18];
+    sys2(SYS_fstat, exe, st);
+    i64 bytes = (i64)st[6] & ~4095L;
+    exec_ready = 1;
+    for (;;) {
+        volatile char *map = (volatile char *)sys6(SYS_mmap, 0, bytes, PROT_READ, MAP_PRIVATE, exe, 0);
+        for (i64 at = 0; at < bytes; at += 4096) {
+            (void)map[at];
+        }
+        sys2(SYS_munmap, (void *)map, bytes);
+    }
+}
+
+static void leader_opens_fifo(int sig) {
+    (void)sig;
+    exec_ready = 1;
+    sys3(SYS_open, LEADER_FIFO, 0, 0);
+}
+
+/* A process whose leader waits as `how` says while a thread execs
+   `c6test after-wait`. Its exit status. */
+static int exec_while_leader_waits(int how) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        exec_ready = 0;
+        start_thread(&exec_stacks[0][2048], exec_after_leader_waits);
+        if (how == LEADER_READS) {
+            leader_reads();
+        }
+        if (how == LEADER_FAULTS) {
+            leader_faults();
+        }
+        if (how == LEADER_OPENS_IN_HANDLER) {
+            set_handler(SIGUSR1, (u64)leader_opens_fifo, 0);
+            sys3(SYS_tgkill, sys0(SYS_getpid), sys0(SYS_gettid), SIGUSR1);
+        }
+        exec_ready = 1;
+        sys3(SYS_open, LEADER_FIFO, 0, 0);
+        sys1(SYS_exit_group, 8);
+    }
+    return status_of(child);
+}
+
+/* The first status of `tries` runs of exec_while_leader_waits that is not
+   0, else 0: the leader is in its wait at some exec, not at every one. */
+static int exec_while_leader_waits_often(int how, int tries) {
+    for (int i = 0; i < tries; i++) {
+        int status = exec_while_leader_waits(how);
+        if (status != 0) {
+            return status;
+        }
+    }
+    return 0;
+}
+
+static void test_exec_while_the_leader_waits(void) {
+    i64 fd = sys3(SYS_open, AFTER_FILE, O_RDWR_CREAT_TRUNC, 0644);
+    sys3(SYS_write, fd, AFTER_TEXT, len(AFTER_TEXT));
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, LEADER_FIFO);
+    sys3(SYS_mknod, LEADER_FIFO, S_FIFO | 0600, 0);
+    int status = exec_while_leader_waits_often(LEADER_READS, 6);
+    check("exec by a thread while its leader reads a file leaves the new image no stale read",
+          status == 0, status);
+    status = exec_while_leader_waits_often(LEADER_FAULTS, 6);
+    check("exec by a thread while its leader waits for a page fault's read leaves it no stale fault",
+          status == 0, status);
+    status = exec_while_leader_waits(LEADER_OPENS);
+    check("exec by a thread while its leader opens a FIFO gives the FIFO's end up", status == 0,
+          status);
+    status = exec_while_leader_waits(LEADER_OPENS_IN_HANDLER);
+    check("exec by a thread while its leader opens a FIFO in a handler gives the end up",
+          status == 0, status);
+    sys1(SYS_unlink, LEADER_FIFO);
+    sys1(SYS_unlink, AFTER_FILE);
+}
+
 static int exec_smp_checks(void) {
     const char *self = "/proc/self/exe";
     int status = exec_case(3, 0, 1, 0, self, 0);
@@ -7440,6 +7575,7 @@ static int exec_smp_checks(void) {
     check("a failed execve (ENOEXEC) by the leader leaves every thread running", status == 0,
           status);
     sys1(SYS_unlink, empty);
+    test_exec_while_the_leader_waits();
     return tally("exec-smp ");
 }
 
@@ -7718,6 +7854,9 @@ void start_c(u64 *sp) {
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "exec-smp")) {
         sys1(SYS_exit, exec_smp_checks());
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "after-wait")) {
+        sys1(SYS_exit_group, after_wait());
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "alone")) {
         sys1(SYS_exit_group, exec_alone(sp));

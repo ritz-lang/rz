@@ -145,7 +145,7 @@ ROOT_CALLS_MIN = 10
 # bound at /bound).
 BOUND_CALLS_MIN = 2
 # The same for its exec pass on four vCPUs (`c6test exec-smp`).
-SMP_CALLS_MIN = 7
+SMP_CALLS_MIN = 11
 # c6test's root pass times the slowest short and long path walks, each a
 # stall of every vCPU as a walk holds the kernel lock. A run without them
 # skipped the long paths.
