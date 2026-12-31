@@ -1,0 +1,143 @@
+# svc_segment: a service's log in RAM, as closed segments in a directory of
+# its own (docs/SUPERVISOR.md section 20.2). A collector (src/svclog.ritz)
+# writes them, svcstore (src/svcstore.ritz) moves them to the disk, and the
+# reader of `svc logs` reads them, in three processes that share only names:
+#
+#     RUN.SEQ.log     closed, and not on the disk yet
+#     RUN.SEQ.done    on the disk, and kept until the disk is synced
+#
+# RUN is the run of the service the lines came from, larger for a later one.
+# A segment appears under its name whole, by a rename.
+
+import ritzlib.cmp { Ord, Ordering, cmp_i64 }
+import ritzlib.errno { Errno }
+import ritzlib.fs { discard_file, file_size, list_dir, path_join, read_file, rename, unlink, write_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.sort { sort }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import svc_record { Stamp, lost_lines, lost_record }
+
+# Where each service's directory is.
+pub const LOG_ROOT: StrView = "/run/svcd/log"
+# The most RAM one service's segments take.
+pub const RAM_BYTES: i64 = 131072
+
+const FRESH_SUFFIX: StrView = "log"
+const STORED_SUFFIX: StrView = "done"
+const PART_NAME: StrView = "part"
+
+pub enum SegmentState
+    Fresh                       # only in RAM
+    Stored                      # on the disk too
+
+pub struct Segment
+    run: i64
+    seq: i64
+    state: SegmentState
+
+impl Ord for Segment
+    fn compare(self: @Segment, other: @Segment) -> Ordering
+        match cmp_i64(self.run, other.run)
+            Equal => cmp_i64(self.seq, other.seq)
+            Less => Ordering.Less
+            Greater => Ordering.Greater
+
+impl Segment
+    pub fn is_stored(self: @Segment) -> bool
+        match self.state
+            Fresh => false
+            Stored => true
+
+    pub fn name(self: @Segment) -> String
+        let suffix: StrView = if self.is_stored() then STORED_SUFFIX else FRESH_SUFFIX
+        var out: String = string_new()
+        format_into(@&out, "{self.run}.{self.seq}.{suffix}")
+        out
+
+    # Where it is in `dir`, its service's directory.
+    pub fn path(self: @Segment, dir: StrView) -> String
+        path_join(dir, self.name().as_view())
+
+# The segment a file named `name` is; None for any other file.
+pub fn parse_segment(name: StrView) -> Option<Segment>
+    let run = name.split_once('.')?
+    let seq = run.after.split_once('.')?
+    let state: SegmentState = match seq.after
+        "log" => SegmentState.Fresh
+        "done" => SegmentState.Stored
+        _ => return None
+    Some(Segment { run: number(run.before)?, seq: number(seq.before)?, state: state })
+
+fn number(text: StrView) -> Option<i64>
+    let n: i64 = text.parse_i64()?
+    if n < 0 then None else Some(n)
+
+# The segments in `dir`, oldest first.
+pub fn segments(dir: StrView) -> Result<Vec<Segment>, Errno>
+    let names: Vec<String> = list_dir(dir)?
+    var found: Vec<Segment> = vec_new<Segment>()
+    for i in 0..names.len()
+        match parse_segment(names[i].as_view())
+            Some(s) => found.push(s)
+            None => pass
+    sort<Segment>(@&found)
+    Ok(found)
+
+# Write `text`, whole records, as segment `seq` of `run` in `dir`.
+pub fn write_segment(dir: StrView, run: i64, seq: i64, text: StrView) -> Result<(), Errno>
+    let segment = Segment { run: run, seq: seq, state: SegmentState.Fresh }
+    var part: String = path_join(dir, PART_NAME)
+    format_into(@&part, "-{run}")       # two runs' collectors can write at once
+    write_file(part.as_view(), text)?
+    match rename(part.as_view(), segment.path(dir).as_view())
+        Ok(_) => Ok(())
+        Err(e) =>
+            discard_file(part.as_view())
+            Err(e)
+
+# Say that `segment` of `dir` is on the disk: what it is from now on.
+pub fn mark_stored(dir: StrView, segment: Segment) -> Result<Segment, Errno>
+    let stored = Segment { run: segment.run, seq: segment.seq, state: SegmentState.Stored }
+    rename(segment.path(dir).as_view(), stored.path(dir).as_view())?
+    Ok(stored)
+
+# Drop the oldest segments of `dir` until the rest take at most `limit`
+# bytes, never the newest. A lost_record at `now` stands where lines went
+# that the disk does not have; it is not counted in the bytes.
+pub fn trim(dir: StrView, limit: i64, now: Stamp) -> Result<(), Errno>
+    let found: Vec<Segment> = segments(dir)?
+    var sizes: Vec<i64> = vec_new<i64>()
+    var total: i64 = 0
+    for i in 0..found.len()
+        # One that svcstore moved since the listing takes no room.
+        let size: i64 = file_size(found.get(i).path(dir).as_view()).unwrap_or(0)
+        sizes.push(size)
+        total += size
+    var lost: i64 = 0
+    var gap: Option<Segment> = None
+    for i in 0..found.len() - 1
+        if total <= limit
+            break
+        total -= sizes.get(i)
+        let segment: Segment = found.get(i)
+        let dropped: i64 = drop_segment(dir, @segment)
+        if dropped > 0
+            lost += dropped
+            gap = Some(segment)
+    match gap
+        Some(at) => write_segment(dir, at.run, at.seq, lost_record(lost, now).as_view())
+        None => Ok(())
+
+# Remove `segment`: how many lines that loses. None are lost with a stored
+# one, nor with one that svcstore took first.
+fn drop_segment(dir: StrView, segment: @Segment) -> i64
+    let path: String = segment.path(dir)
+    let lines: i64 = match read_file(path.as_view())
+        Ok(text) => lost_lines(text.as_view())
+        Err(_) => 0
+    match unlink(path.as_view())
+        Ok(_) => if segment.is_stored() then 0 else lines
+        Err(_) => 0
