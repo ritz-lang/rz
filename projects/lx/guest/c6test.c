@@ -5914,6 +5914,56 @@ static void test_capability_checks(void) {
     sys1(SYS_unlink, cap_file);
 }
 
+#define SYS_ptrace_R 101
+#define PTRACE_ATTACH_R 16
+#define SIGKILL_R 9
+
+/* A child that becomes user CAP_USER, keeping its permitted capabilities
+   when `keep`. */
+static void become_user(int keep) {
+    if (keep) {
+        sys2(SYS_prctl, PR_SET_KEEPCAPS_R, 1);
+    }
+    sys3(SYS_setresuid_R, CAP_USER, CAP_USER, CAP_USER);
+}
+
+/* PTRACE_ATTACH of `target` from a child that becomes user CAP_USER,
+   keeping its permitted capabilities when `keep`: 0, or its errno. */
+static int attach_as_user(i64 target, int keep) {
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        become_user(keep);
+        sys1(SYS_exit, (int)-sys4(SYS_ptrace_R, PTRACE_ATTACH_R, target, 0, 0));
+    }
+    return status_of(child) >> 8;
+}
+
+/* cap_ptrace_access_check: a tracer with all the target's ids still needs
+   each capability the target is permitted in its own permitted set (for
+   PTRACE_ATTACH, effective or not), else CAP_SYS_PTRACE. */
+static void test_trace_needs_the_targets_capabilities(void) {
+    int ready[2];
+    sys1(SYS_pipe, ready);
+    i64 target = sys0(SYS_fork);
+    if (target == 0) {
+        become_user(1);
+        sys3(SYS_write, ready[1], "u", 1);
+        for (;;) {
+            sys0(SYS_pause);
+        }
+    }
+    char byte;
+    sys3(SYS_read, ready[0], &byte, 1);
+    sys1(SYS_close, ready[0]);
+    sys1(SYS_close, ready[1]);
+    int bare = attach_as_user(target, 0);
+    int kept = attach_as_user(target, 1);
+    sys2(SYS_kill, target, SIGKILL_R);
+    status_of(target);
+    check("ptrace: a tracer needs what its target is permitted", bare == EPERM && kept == 0,
+          bare * 1000 + kept);
+}
+
 static int root_checks(void) {
     root_only_rows();
     test_long_paths();
@@ -5927,6 +5977,7 @@ static int root_checks(void) {
     test_mremap();
     test_mremap_of_a_shared_file();
     test_capability_checks();
+    test_trace_needs_the_targets_capabilities();
     return tally("root ");
 }
 
