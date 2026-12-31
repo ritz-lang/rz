@@ -1,7 +1,9 @@
 # The file page cache: one line per page of a file, no eviction.
 import ritzlib.option { Option }
+import ritzlib.strview { StrView, strview_from_bytes }
 
-import lib.fcache { FileCache, LineSync, LINE_CAP }
+import lib.fcache { FileCache, LineSync, LINE_CAP, KNOWN_CAP }
+import lib.guestpath { PATH_BUF_CAP }
 import lib.fd { HOST_FD_CAP }
 
 # The host descriptor a line writes back through. Fails the test when the
@@ -88,11 +90,11 @@ fn test_a_page_first_mapped_by_a_writer_counts_it() -> i32
 [[test]]
 fn test_a_new_file_shares_nothing_with_the_unlinked_one() -> i32
     var cache: FileCache = FileCache {}
-    cache.opened(4, 77)
+    cache.opened(4, 77, "/f")
     assert cache.insert(77, 0x3000, 4096, LineSync.WriteTo(4)), "the old file's page"
     assert cache.insert(88, 0x4000, 4096, LineSync.Keep), "another file's"
     let old: u64 = cache.unnamed(77)
-    cache.opened(5, 77)
+    cache.opened(5, 77, "/f")
     assert cache.find(77, 4096).is_none(), "the new file has no page yet"
     assert old != 77 and old != 0, "the unlinked file has a key no name has"
     assert cache.file_of(4).unwrap_or(0) == old, "the open descriptor keeps the old file"
@@ -108,7 +110,7 @@ fn test_a_new_file_shares_nothing_with_the_unlinked_one() -> i32
 [[test]]
 fn test_a_renamed_file_keeps_its_pages() -> i32
     var cache: FileCache = FileCache {}
-    cache.opened(4, 77)
+    cache.opened(4, 77, "/f")
     assert cache.insert(77, 0x3000, 0, LineSync.Keep)
     cache.renamed(77, 99)
     assert cache.file_of(4).unwrap_or(0) == 99, "the descriptor follows"
@@ -119,8 +121,8 @@ fn test_a_renamed_file_keeps_its_pages() -> i32
 [[test]]
 fn test_a_descriptor_never_opened_has_no_file() -> i32
     var cache: FileCache = FileCache {}
-    cache.opened(-1, 77)
-    cache.opened(HOST_FD_CAP, 77)
+    cache.opened(-1, 77, "/f")
+    cache.opened(HOST_FD_CAP, 77, "/f")
     assert cache.file_of(-1).is_none(), "below the table"
     assert cache.file_of(HOST_FD_CAP).is_none(), "past the table"
     assert cache.file_of(3).is_none(), "never opened"
@@ -160,4 +162,122 @@ fn test_cache_maps_file_while_a_line_holds_its_page() -> i32
         None => assert false, "the line is there"
     assert not cache.maps_file(77), "its last line went"
     assert cache.maps_file(78)
+    0
+
+# The first known file from `from` on at or below `dir`. Fails the test
+# when there is none.
+[[test_helper]]
+fn known_under(cache: @FileCache, dir: StrView, from: i64) -> i64
+    match cache.named_under(dir, from)
+        Some(at) => at
+        None =>
+            assert false, "a known file is there"
+            -1
+
+[[test]]
+fn test_named_under_finds_a_directory_and_what_lies_below_it() -> i32
+    var cache: FileCache = FileCache {}
+    cache.opened(4, 77, "/a/in/f")
+    cache.opened(5, 88, "/a.b/f")
+    cache.opened(6, 66, "/a")
+    cache.opened(7, 55, "/ab")
+    let below: i64 = known_under(@cache, "/a", 0)
+    assert cache.key_at(below) == 77, "the file below the directory"
+    let itself: i64 = known_under(@cache, "/a", below + 1)
+    assert cache.key_at(itself) == 66, "the directory itself"
+    assert cache.named_under("/a", itself + 1).is_none(), "no name that only starts with its bytes"
+    assert cache.named_under("/c", 0).is_none(), "nothing under another name"
+    0
+
+[[test]]
+fn test_a_moved_name_takes_the_new_directory_in_place_of_the_old() -> i32
+    var cache: FileCache = FileCache {}
+    cache.opened(4, 77, "/a/in/f")
+    let at: i64 = known_under(@cache, "/a", 0)
+    match cache.moved_name(at, 2, "/moved")
+        Some(name) => assert name.eq("/moved/in/f"), "the new name"
+        None => assert false, "the new name fits"
+    assert cache.named_under("/a", 0).is_none(), "nothing is under the old name"
+    assert known_under(@cache, "/moved/in", 0) == at, "and the file is under the new one"
+    assert cache.key_at(at) == 77, "the caller gives it its new key"
+    assert cache.name_at(at).eq("/moved/in/f"), "the name the cache keeps"
+    assert cache.name_at(KNOWN_CAP).len == 0, "no entry past the table"
+    cache.opened(5, 88, "/longer/f")
+    let short: i64 = known_under(@cache, "/longer", 0)
+    match cache.moved_name(short, 7, "/b")
+        Some(name) => assert name.eq("/b/f"), "a shorter name"
+        None => assert false, "the shorter name fits"
+    match cache.moved_name(short, 2, "/cc")
+        Some(name) => assert name.eq("/cc/f"), "the name is cut where the caller says"
+        None => assert false, "the longer name fits"
+    assert cache.moved_name(short, 99, "/c").is_none(), "no cut past the name"
+    assert cache.named_under("/a", -3).is_none(), "a search from before the first entry"
+    0
+
+[[test]]
+fn test_a_moved_name_that_does_not_fit_leaves_the_file_no_name() -> i32
+    var cache: FileCache = FileCache {}
+    cache.opened(4, 77, "/a/f")
+    var long: [PATH_BUF_CAP]u8 = ['d'; PATH_BUF_CAP]
+    long[0] = '/'
+    let to: StrView = strview_from_bytes(@long)
+    assert cache.moved_name(known_under(@cache, "/a", 0), 2, to).is_none(), "one byte too many"
+    assert cache.named_under("/a", 0).is_none(), "the file has no name"
+    assert cache.named_under("/d", 0).is_none(), "not even the new one"
+    assert cache.file_of(4).unwrap_or(0) == 77, "and keeps its key"
+    0
+
+[[test]]
+fn test_a_file_is_known_while_a_descriptor_or_a_line_uses_it() -> i32
+    var cache: FileCache = FileCache {}
+    cache.opened(4, 77, "/a/f")
+    assert cache.insert(77, 0x3000, 0, LineSync.Keep), "a mapped page"
+    cache.closed(4)
+    assert cache.file_of(4).is_none(), "the descriptor is closed"
+    let at: i64 = known_under(@cache, "/a", 0)
+    cache.forget(line_of(@cache, 77, 0))
+    assert cache.named_under("/a", 0).is_none(), "the last user went"
+    assert cache.key_at(at) == 0, "and its entry is free"
+    cache.opened(5, 88, "/b")
+    cache.opened(5, 99, "/c")
+    assert cache.named_under("/b", 0).is_none(), "a descriptor reopened drops its old file"
+    0
+
+[[test]]
+fn test_a_file_renamed_onto_a_known_key_is_one_file() -> i32
+    var cache: FileCache = FileCache {}
+    cache.opened(4, 77, "/a/f")
+    cache.opened(5, 99, "/b/f")
+    cache.renamed(77, 99)
+    cache.closed(5)
+    let at: i64 = known_under(@cache, "/b", 0)
+    assert cache.key_at(at) == 99, "the descriptors of both use the one key"
+    assert cache.named_under("/a", 0).is_none(), "one entry for the file"
+    cache.closed(4)
+    assert cache.named_under("/b", 0).is_none(), "gone with its last descriptor"
+    0
+
+[[test]]
+fn test_an_unlinked_file_has_no_name_a_rename_reaches() -> i32
+    var cache: FileCache = FileCache {}
+    cache.opened(4, 77, "/a/f")
+    let key: u64 = cache.unnamed(77)
+    assert cache.named_under("/a", 0).is_none(), "no name"
+    assert cache.file_of(4).unwrap_or(0) == key, "its descriptor keeps it"
+    0
+
+[[test]]
+fn test_a_removed_name_of_a_file_that_lives_on_is_forgotten() -> i32
+    var cache: FileCache = FileCache {}
+    cache.opened(4, 77, "/a/f")
+    cache.name_gone(77, "/b/g")
+    assert known_under(@cache, "/a", 0) >= 0, "another name of the file goes: it keeps its own"
+    cache.name_gone(88, "/a/f")
+    assert known_under(@cache, "/a", 0) >= 0, "the name of another file goes"
+    cache.name_gone(77, "/a")
+    assert known_under(@cache, "/a", 0) >= 0, "only the whole name"
+    cache.name_gone(77, "/a/f")
+    assert cache.named_under("/a", 0).is_none(), "its name goes: no rename reaches it by that name"
+    assert cache.name_at(0).len == 0, "the file has no name"
+    assert cache.file_of(4).unwrap_or(0) == 77, "and it keeps its key"
     0

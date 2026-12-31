@@ -3749,6 +3749,117 @@ static void test_shared_file_stores(void) {
     sys1(SYS_unlink, path);
 }
 
+/* A file goes by its new name once a directory above it is renamed, and a
+ * new file at its old name is another file. */
+static void test_shared_file_under_renamed_dir(void) {
+    static const char top[] = "/tmp/c6maps";
+    static const char moved[] = "/tmp/c6maps.moved";
+    static const char old_name[] = "/tmp/c6maps/in/f";
+    static const char new_name[] = "/tmp/c6maps.moved/in/f";
+    sys2(SYS_mkdir, top, 0755);
+    sys2(SYS_mkdir, "/tmp/c6maps/in", 0755);
+    i64 fd = page_file(old_name, 'd');
+    volatile char *map = map_shared(fd, PROT_RW);
+    i64 r = sys2(SYS_rename, top, moved);
+    i64 named = sys3(SYS_open, new_name, 2, 0);
+    volatile char *again = map_shared(named, PROT_RW);
+    map[0] = 'm';
+    again[1] = 'q';
+    check("a file under a renamed directory shares its pages under its new name",
+          r == 0 && again[0] == 'm' && map[1] == 'q', again[0]);
+    volatile char *later = map_shared(fd, PROT_RW);
+    later[2] = 'k';
+    check("a descriptor opened before the rename maps the same pages", again[2] == 'k', again[2]);
+
+    sys2(SYS_mkdir, top, 0755);
+    sys2(SYS_mkdir, "/tmp/c6maps/in", 0755);
+    i64 fresh = page_file(old_name, 'z');
+    volatile char *newer = map_shared(fresh, PROT_RW);
+    i64 got = newer[0];
+    check("a new file at the moved file's old name has its own pages", got == 'z', got);
+    newer[3] = 'y';
+    sys2(SYS_munmap, newer, 4096);
+    got = file_byte(named, 3);
+    check("the new file's stores stay out of the moved one", got == 'd', got);
+    got = file_byte(fresh, 3);
+    check("and reach the new file", got == 'y', got);
+
+    sys2(SYS_munmap, later, 4096);
+    sys2(SYS_munmap, again, 4096);
+    sys2(SYS_munmap, map, 4096);
+    sys1(SYS_close, fresh);
+    sys1(SYS_close, named);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, old_name);
+    sys1(SYS_unlink, new_name);
+    sys1(SYS_rmdir, "/tmp/c6maps/in");
+    sys1(SYS_rmdir, "/tmp/c6maps.moved/in");
+    sys1(SYS_rmdir, top);
+    sys1(SYS_rmdir, moved);
+}
+
+/* A file under a renamed directory with a second name outside it is still
+ * one file by both names. */
+static void test_linked_file_under_renamed_dir(void) {
+    static const char top[] = "/tmp/c6link";
+    static const char moved[] = "/tmp/c6link.moved";
+    static const char outside[] = "/tmp/c6link.g";
+    sys2(SYS_mkdir, top, 0755);
+    sys2(SYS_mkdir, "/tmp/c6link/in", 0755);
+    i64 fd = page_file("/tmp/c6link/in/f", 'd');
+    sys2(SYS_link, "/tmp/c6link/in/f", outside);
+    i64 r = sys2(SYS_rename, top, moved);
+    i64 other = sys3(SYS_open, outside, 2, 0);
+    volatile char *map = map_shared(fd, PROT_RW);
+    volatile char *again = map_shared(other, PROT_RW);
+    map[0] = 'm';
+    check("a file's name outside a renamed directory maps the same pages",
+          r == 0 && again[0] == 'm', again[0]);
+    sys2(SYS_munmap, again, 4096);
+    sys2(SYS_munmap, map, 4096);
+    sys1(SYS_close, other);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, outside);
+    sys1(SYS_unlink, "/tmp/c6link.moved/in/f");
+    sys1(SYS_rmdir, "/tmp/c6link.moved/in");
+    sys1(SYS_rmdir, moved);
+}
+
+/* A file whose name under a directory was unlinked, while another name
+ * keeps it, is not the new file of that name once the directory is
+ * renamed. */
+static void test_unlinked_name_under_renamed_dir(void) {
+    static const char top[] = "/tmp/c6stale";
+    static const char moved[] = "/tmp/c6stale.moved";
+    static const char inner[] = "/tmp/c6stale/in/f";
+    static const char outside[] = "/tmp/c6stale.g";
+    sys2(SYS_mkdir, top, 0755);
+    sys2(SYS_mkdir, "/tmp/c6stale/in", 0755);
+    i64 old = page_file(inner, 'o');
+    sys2(SYS_link, inner, outside);
+    sys1(SYS_unlink, inner);
+    i64 fresh = page_file(inner, 'n');
+    volatile char *first = map_shared(old, PROT_RW);
+    volatile char *second = map_shared(fresh, PROT_RW);
+    i64 r = sys2(SYS_rename, top, moved);
+    sys2(SYS_munmap, first, 4096);
+    sys2(SYS_munmap, second, 4096);
+    volatile char *newer = map_shared(fresh, PROT_RW);
+    volatile char *older = map_shared(old, PROT_RW);
+    i64 got = newer[0];
+    check("a renamed directory's new file keeps its own pages", r == 0 && got == 'n', got);
+    got = older[0];
+    check("and the unlinked name's file keeps its", got == 'o', got);
+    sys2(SYS_munmap, older, 4096);
+    sys2(SYS_munmap, newer, 4096);
+    sys1(SYS_close, fresh);
+    sys1(SYS_close, old);
+    sys1(SYS_unlink, outside);
+    sys1(SYS_unlink, "/tmp/c6stale.moved/in/f");
+    sys1(SYS_rmdir, "/tmp/c6stale.moved/in");
+    sys1(SYS_rmdir, moved);
+}
+
 /* A thread forks a child; the child outlives the thread. The child is the
  * process's: its getppid() is the process. While the thread lives,
  * __WNOTHREAD in main finds no child of main's own; once it has ended, the
@@ -6964,6 +7075,9 @@ int main(void) {
     test_wide_program();
     test_file_calls();
     test_shared_file_stores();
+    test_shared_file_under_renamed_dir();
+    test_linked_file_under_renamed_dir();
+    test_unlinked_name_under_renamed_dir();
     test_limits();
     test_pipe_sizes();
     test_pipe_count();

@@ -1312,6 +1312,7 @@ fn apply_close(plan: ClosePlan) -> Closed
         ClosePlan.Host(host) =>
             if g_host_refs.release(host)
                 g_reclocks.drop_owner(open_owner(host))
+                g_cache.closed(host)
                 wake_retry()
                 return Closed { rc: hypercall(NATIVE_CLOSE, host, 0, 0, 0), last: true }
             Closed { rc: 0, last: false }
@@ -2647,10 +2648,15 @@ fn hold_lock_in_walks()
 # final one under Follow, does not give the file a second number. A path
 # whose resolution does not fit a guest path hashes as given.
 fn ino_of(path: StrView, last: FinalLink) -> u64
+    let name: PathBuf = keyed_name(path, last)
+    path_ino(@name.bytes, name.len)
+
+# The one name ino_of keys `path` by: `path` itself when it does not resolve.
+fn keyed_name(path: StrView, last: FinalLink) -> PathBuf
     var links = HostLinks {}
     match resolved_path(@&links, path, last)
-        Ok(one) => path_ino(@one.bytes, one.len)
-        Err(_) => path_ino(span_from_strview(path), path.len)
+        Ok(one) => one
+        Err(_) => PathBuf.from(path).unwrap_or(PathBuf.empty())
 
 # ino_of g_path[0..n].
 fn name_ino(n: i64, last: FinalLink) -> u64
@@ -3095,7 +3101,7 @@ fn install_host_file(file: i64, n: i64, flags: u64, asked: u64) -> i64
                     g_fds.set_append(fd, (asked & O_APPEND) != 0)
                     g_host_refs.hold(file)
                     let ino: u64 = g_names.inode(path_ino(@name.bytes, name.len))
-                    g_cache.opened(file, ino)
+                    g_cache.opened(file, ino, name.view())
                     ra_opened(file, ino)
                     g_fds.set_cloexec(fd, (flags & O_CLOEXEC) != 0)
                     return fd
@@ -5343,12 +5349,15 @@ fn linux_unlinkat(dirfd: u64, path_va: u64, flags: u64) -> i64
     let last: bool = g_names.links(key) <= 1
     let rc: i64 = hypercall(NATIVE_UNLINK, @host.bytes[0] as i64, host.len, 0, 0)
     if rc == 0
-        g_names.unlink(name_ino(n, FinalLink.Keep))
+        let name: PathBuf = keyed_name(bytes_view(@g_path, n), FinalLink.Keep)
+        g_names.unlink(path_ino(@name.bytes, name.len))
         g_shm.forget(bytes_view(@g_path, n))
         if last
             g_fifos.unlink(key)
             g_owners.forget(key)
             file_unnamed(key)
+        else
+            g_cache.name_gone(key, name.view())
     rc
 
 # File `from` is known as `to` from now on: its owner, its FIFO, its
@@ -5368,6 +5377,35 @@ fn file_unnamed(ino: u64)
     let key: u64 = g_cache.unnamed(ino)
     g_flock.renamed(ino, key)
     g_reclocks.renamed(ino, key)
+
+# The files the cache knows by the name `from`, or by a name below it, go
+# by `to` in its place. One below it takes the key its new name gives: its
+# pages, descriptors and locks follow it there.
+fn names_moved(from: StrView, to: StrView)
+    var next: Option<i64> = g_cache.named_under(from, 0)
+    loop
+        let at: i64 = match next
+            Some(i) => i
+            None => return
+        name_moved(at, from.len, to)
+        next = g_cache.named_under(from, at + 1)
+
+# Known file `index` has `to` in place of the first `cut` bytes of its name.
+# A name below the renamed one moves in g_names too, so a file with a link
+# elsewhere keeps its key, and that link still leads to it.
+fn name_moved(index: i64, cut: i64, to: StrView)
+    let key: u64 = g_cache.key_at(index)
+    let was: StrView = g_cache.name_at(index)
+    let old_ino: u64 = path_ino(span_from_strview(was), was.len)
+    match g_cache.moved_name(index, cut, to)
+        Some(name) =>
+            if name.len > to.len
+                let new_ino: u64 = path_ino(span_from_strview(name), name.len)
+                g_names.rename(old_ino, new_ino)
+                let moved: u64 = g_names.inode(new_ino)
+                if moved != key
+                    file_renamed(key, moved)
+        None => file_unnamed(key)
 
 fn linux_unlink(path_va: u64) -> i64
     linux_unlinkat(cwd_fd(), path_va, 0)
@@ -5442,8 +5480,10 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
     let to_host: PathBuf = match host_of(to_n)
         Ok(hp) => hp
         Err(e) => return e
-    let src: u64 = ino_of(bytes_view(@g_dest, kept), FinalLink.Keep)
-    let dst: u64 = name_ino(to_n, FinalLink.Keep)
+    let from_name: PathBuf = keyed_name(bytes_view(@g_dest, kept), FinalLink.Keep)
+    let to_name: PathBuf = keyed_name(bytes_view(@g_path, to_n), FinalLink.Keep)
+    let src: u64 = path_ino(@from_name.bytes, from_name.len)
+    let dst: u64 = path_ino(@to_name.bytes, to_name.len)
     if nr == NATIVE_LINK and not g_names.can_link(src)
         return ENFILE
     let allowed: i64 = may_name(nr, kept, to_n, @to_host)
@@ -5462,7 +5502,10 @@ fn two_names(nr: i64, olddir: u64, old_va: u64, newdir: u64, new_va: u64) -> i64
             g_names.rename(src, dst)
             if replaces
                 file_unnamed(over)
+            else if over != before
+                g_cache.name_gone(over, to_name.view())
             file_renamed(before, g_names.inode(dst))
+            names_moved(from_name.view(), to_name.view())
             g_shm.forget_all()
     rc
 

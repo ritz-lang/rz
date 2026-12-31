@@ -204,6 +204,14 @@ has open, and a file call when the kernel has no room to start one more.
 A served hypercall can also wait while `kpool` computes: both run on the
 boot CPU, and checking a 128 KiB record is one stretch of it.
 
+**File identity:** the host has no inode numbers, so lxk keys a file by
+its path (`lib.names` keeps the hard links of one file on one key). A
+rename of a directory gives each file open or mapped under it the key of
+its new path, through the name the file was first opened by. A file first
+opened by a hard link outside the directory misses that: its name inside
+the directory keeps the old path's row, and an open of the new path is
+another file.
+
 **Interop:** a Linux process started from rzsh gets the shell's stdin,
 stdout and stderr as host handles, so `ls | lx grep foo` works across the
 boundary.

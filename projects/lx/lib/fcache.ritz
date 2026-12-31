@@ -6,16 +6,31 @@
 # who stored to it is in the page tables (lib.cow), so a fork adds no line.
 # A full table does not evict: a miss reads the file again. A private copy
 # is not a line.
+#
+# A file's key is what its name gave when it was opened, so the cache keeps
+# the name too: when a directory above the file is renamed, the caller gives
+# the file the key its new name gives (named_under, moved_name). It keeps
+# one name, the one the file was first opened by: when that name goes while
+# a link keeps the file (name_gone), the file has none. A rename reaches a
+# file only through that name, so a file first opened by a link outside a
+# renamed directory keeps its key, and its name inside the directory stays
+# behind in lib.names: opened by its new name, it is another file.
 
 import ritzlib.option { Option }
+import ritzlib.strview { StrView }
 
 import lib.fd { HOST_FD_CAP }
+import lib.guestpath { PathBuf, PATH_BUF_CAP }
 
 # Pages it remembers: 16 MiB of file mappings at once.
 pub const LINE_CAP: i64 = 4096
 # The identities of files whose last name is gone. lib.linux path_ino sets
 # the bit above, so no name has one.
 const NAMELESS: u64 = 0x4000000000000000
+
+# Files known by name at once. A file past them keeps the key it was
+# opened with when a directory above it is renamed.
+pub const KNOWN_CAP: i64 = 1024
 
 # Where a line's stores go.
 pub enum LineSync
@@ -33,6 +48,14 @@ pub struct CacheLine
     gpa: u64
     off: u64
 
+# A file that descriptors or lines know by `key`, and the name it was
+# opened as. A file no rename can reach, one that lost its last name or
+# whose name does not fit, has an empty one.
+struct KnownFile
+    key: u64                            # 0: a free entry
+    refs: i64                           # the descriptors and lines that use `key`
+    name: PathBuf
+
 # `LINE_CAP` lines. A zero value is an empty cache. Lines are taken lowest
 # first, so a search ends at `top`, past the highest one ever used.
 pub struct FileCache
@@ -41,12 +64,113 @@ pub struct FileCache
     last_found: i64                     # where find_page looks first
     files: [HOST_FD_CAP]u64             # the file each host descriptor has open
     nameless: u64                       # files that lost their last name
+    known: [KNOWN_CAP]KnownFile
+    known_top: i64                      # past the highest entry ever used
 
 impl FileCache
-    # Host descriptor `host` now has file `ino` open.
-    pub fn opened(self: @&FileCache, host: i64, ino: u64)
-        if 0 <= host < HOST_FD_CAP
-            self.files[host] = ino
+    # Host descriptor `host` now has file `ino` open, as `name`.
+    pub fn opened(self: @&FileCache, host: i64, ino: u64, name: StrView)
+        if host < 0 or host >= HOST_FD_CAP
+            return
+        if self.files[host] != 0
+            self.release(self.files[host])
+        self.files[host] = ino
+        self.hold(ino, name)
+
+    # Host descriptor `host` is closed.
+    pub fn closed(self: @&FileCache, host: i64)
+        if host < 0 or host >= HOST_FD_CAP or self.files[host] == 0
+            return
+        self.release(self.files[host])
+        self.files[host] = 0
+
+    fn known_of(self: @FileCache, key: u64) -> Option<i64>
+        if key == 0
+            return None
+        for i in 0..self.known_top
+            if self.known[i].key == key
+                return Some(i)
+        None
+
+    # One more descriptor or line knows the file by `key`, named `name`
+    # if the cache did not know it yet.
+    fn hold(self: @&FileCache, key: u64, name: StrView)
+        match self.known_of(key)
+            Some(i) =>
+                self.known[i].refs += 1
+                return
+            None => pass
+        for i in 0..KNOWN_CAP
+            if self.known[i].key == 0
+                self.known[i].key = key
+                self.known[i].refs = 1
+                self.known[i].name.len = 0
+                match self.known[i].name.set(name)
+                    Ok(_) => pass
+                    Err(_) => pass              # too long: no name
+                if i >= self.known_top
+                    self.known_top = i + 1
+                return
+
+    fn release(self: @&FileCache, key: u64)
+        match self.known_of(key)
+            Some(i) =>
+                self.known[i].refs -= 1
+                if self.known[i].refs <= 0
+                    self.known[i].key = 0
+            None => pass
+
+    # The first known file from entry `from` on whose name is `dir` or lies
+    # below it.
+    pub fn named_under(self: @FileCache, dir: StrView, from: i64) -> Option<i64>
+        let start: i64 = if from < 0 then 0 else from
+        for i in start..self.known_top
+            let entry: @KnownFile = @self.known[i]
+            if entry.key != 0 and entry.name.len >= dir.len and entry.name.view().starts_with(dir)
+                if entry.name.len == dir.len or entry.name.bytes[dir.len] == '/'
+                    return Some(i)
+        None
+
+    # Name `name` of file `key` is gone, and another name keeps the file.
+    # Known by that name, the file has none from now on, so no rename of a
+    # new file of that name reaches it.
+    pub fn name_gone(self: @&FileCache, key: u64, name: StrView)
+        match self.known_of(key)
+            Some(i) =>
+                if self.known[i].name.view().eq(name)
+                    self.known[i].name.len = 0
+            None => pass
+
+    # The key of known file `index`. 0 for a free entry.
+    pub fn key_at(self: @FileCache, index: i64) -> u64
+        if index < 0 or index >= KNOWN_CAP then 0 else self.known[index].key
+
+    # The name of known file `index`: empty for none. A view into the
+    # cache, good until the entry changes.
+    pub fn name_at(self: @FileCache, index: i64) -> StrView
+        if index < 0 or index >= KNOWN_CAP then "" else self.known[index].name.view()
+
+    # Known file `index`, whose name starts with `cut` bytes the caller
+    # renamed, has `to` in their place: its new name. None when that does
+    # not fit, and the file has no name from now on.
+    pub fn moved_name(self: @&FileCache, index: i64, cut: i64, to: StrView) -> Option<StrView>
+        if index < 0 or index >= KNOWN_CAP
+            return None
+        let name: @&PathBuf = @&self.known[index].name
+        if cut < 0 or cut > name.len
+            return None
+        let tail: i64 = name.len - cut
+        if to.len + tail > PATH_BUF_CAP
+            name.len = 0
+            return None
+        # The tail moves first, from the end it moves toward.
+        for k in 0..tail
+            let i: i64 = if to.len > cut then tail - 1 - k else k
+            name.bytes[to.len + i] = name.bytes[cut + i]
+        for i in 0..to.len
+            name.bytes[i] = to.get(i)
+        name.len = to.len + tail
+        Some(name.view())
 
     # The file `host` has open, whatever its name leads to by now. None for
     # a descriptor `opened` was not told of.
@@ -73,6 +197,14 @@ impl FileCache
         for i in 0..self.top
             if self.lines[i].used and self.lines[i].ino == from
                 self.lines[i].ino = to
+        match self.known_of(from)
+            Some(i) =>
+                match self.known_of(to)
+                    Some(j) =>
+                        self.known[j].refs += self.known[i].refs
+                        self.known[i].key = 0
+                    None => self.known[i].key = to
+            None => pass
 
     # File `ino` lost its last name. A new file of that name is another
     # file, and shares no page with it. The key no name has that the file
@@ -81,6 +213,9 @@ impl FileCache
         self.nameless += 1
         let key: u64 = NAMELESS | self.nameless
         self.renamed(ino, key)
+        match self.known_of(key)
+            Some(i) => self.known[i].name.len = 0
+            None => pass
         key
 
     # The line of file `ino`'s page at `off`, or None.
@@ -171,10 +306,12 @@ impl FileCache
                 }
                 if i >= self.top
                     self.top = i + 1
+                self.hold(ino, "")
                 return true
         false
 
     # Forget line `index`, whose page no mapping holds.
     pub fn forget(self: @&FileCache, index: i64)
-        if 0 <= index < LINE_CAP
+        if 0 <= index < LINE_CAP and self.lines[index].used
             self.lines[index].used = false
+            self.release(self.lines[index].ino)
