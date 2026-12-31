@@ -5,12 +5,15 @@ chain of harland's signed packages (docs/SUPERVISOR.md §10): an offline root
 key signs release certificates, a release key signs a package index, and the
 verifier walks index -> release cert -> a trusted root record. These tests pin
 its Ed25519 to RFC 8032, then make one honest chain and break it one field at
-a time, each break refused for its own reason. Every key here is generated in
-the test and thrown away with its tmp_path.
+a time, each break refused for its own reason. Every key here is a throwaway:
+generated in the test, or the seed the fake KMS below signs with. Nothing here
+calls AWS: the `kms:` signer finds a fake `aws` on PATH.
 """
 
+import base64
 import hashlib
 import importlib.util
+import json
 import os
 import stat
 import struct
@@ -265,8 +268,8 @@ def test_signers_must_hold_the_named_key(tmp_path):
              chain.index, now=T0 + 90 * DAY)
 
 
-def test_signer_scheme_is_pluggable(tmp_path):
-    _refused("signer-unsupported", pk.open_signer, "kms:arn:aws:kms:example")
+def test_an_unknown_signer_scheme_is_refused(tmp_path):
+    _refused("signer-unsupported", pk.open_signer, "vault:root")
     _refused("signer-unsupported", pk.open_signer, str(tmp_path / "bare-path"))
 
 
@@ -357,3 +360,242 @@ def test_cli_dev_root_is_marked_insecure(tmp_path, run):
     assert again.returncode != 0, "dev-root must not replace an existing dev root"
     assert hashlib.sha256((out / "root.pub").read_bytes()).digest() == \
         hashlib.sha256(root).digest()
+
+
+# --- the kms: signer, against a fake `aws` -----------------------------------------
+
+KMS_ARN = "arn:aws:kms:us-west-2:111122223333:key/1234abcd-12ab-34cd-56ef-1234567890ab"
+KMS_SEED = hashlib.sha256(b"ritz fake KMS root: TEST ONLY").digest()
+OTHER_SEED = hashlib.sha256(b"ritz fake KMS, another key: TEST ONLY").digest()
+SPKI_HEAD = bytes.fromhex("302a300506032b6570032100")  # RFC 8410's, before the key
+
+# The two calls the signer makes, refusing any other command line. answer.json
+# replaces fields of an operation's answer; `raw` replaces its whole output.
+FAKE_AWS = """#!{python}
+import base64, importlib.util, json, sys
+from pathlib import Path
+
+here = Path(__file__).parent
+spec = importlib.util.spec_from_file_location("pkgkeys", {tool!r})
+pk = sys.modules["pkgkeys"] = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pk)
+
+seed, arn = bytes.fromhex({seed!r}), {arn!r}
+service, op, *rest = sys.argv[1:]
+opts = dict(zip(rest[::2], rest[1::2], strict=True))
+with open(here / "calls", "a") as f:
+    f.write(op + "\\n")
+want = {{"--key-id": arn, "--region": "us-west-2", "--output": "json"}}
+if op == "get-public-key":
+    answer = {{"KeyId": arn, "KeySpec": "ECC_NIST_EDWARDS25519", "KeyUsage": "SIGN_VERIFY",
+              "PublicKey": base64.b64encode(
+                  bytes.fromhex({spki!r}) + pk.ed25519_public(seed)).decode()}}
+elif op == "sign":
+    want |= {{"--message-type": "RAW", "--signing-algorithm": "ED25519_SHA_512"}}
+    message = opts.pop("--message")
+    assert message.startswith("fileb://"), message
+    data = Path(message.removeprefix("fileb://")).read_bytes()
+    assert 1 <= len(data) <= 4096, len(data)
+    answer = {{"KeyId": arn, "SigningAlgorithm": "ED25519_SHA_512",
+              "Signature": base64.b64encode(pk.ed25519_sign(seed, data)).decode()}}
+assert service == "kms" and opts == want, sys.argv
+change = json.loads((here / "answer.json").read_text()).get(op, {{}})
+if "error" in change:
+    sys.exit(change["error"])
+print(change["raw"] if "raw" in change else json.dumps(answer | change))
+"""
+
+
+class FakeKms:
+    uri = f"kms:{KMS_ARN}"
+    public = pk.ed25519_public(KMS_SEED)
+
+    def __init__(self, bin_dir):
+        self.dir = bin_dir
+        bin_dir.mkdir()
+        aws = bin_dir / "aws"
+        aws.write_text(FAKE_AWS.format(python=sys.executable, tool=str(TOOL), arn=KMS_ARN,
+                                       seed=KMS_SEED.hex(), spki=SPKI_HEAD.hex()))
+        aws.chmod(0o755)
+        self.answers()
+
+    def answers(self, **changes):
+        """Change what `get_public_key` or `sign` answers."""
+        (self.dir / "answer.json").write_text(
+            json.dumps({op.replace("_", "-"): c for op, c in changes.items()}))
+
+    def calls(self):
+        log = self.dir / "calls"
+        return log.read_text().split() if log.exists() else []
+
+
+@pytest.fixture
+def kms(tmp_path, monkeypatch):
+    fake = FakeKms(tmp_path / "bin")
+    monkeypatch.setenv("PATH", str(fake.dir))  # alone: a real `aws` can't be reached
+    return fake
+
+
+KMS_FIXTURES = HARLAND / "svc" / "test" / "fixtures" / "keys"
+
+
+@pytest.mark.integration
+def test_kms_chain_is_the_one_the_ritz_verifier_is_tested_on(tmp_path, run, kms, monkeypatch):
+    """gen-root, issue-release and rotate-release through KMS, from a public key.
+
+    The records are deterministic, and svc/test/test_pkg_chain.ritz verifies
+    the committed copies: both verifiers accept what the KMS signer makes.
+    """
+    monkeypatch.setattr(pk.time, "time", lambda: T0)
+    d = tmp_path / "out"
+    d.mkdir()
+    publisher = f"file:{KMS_FIXTURES / 'release.key'}"
+    public = pk.open_signer(publisher).public_key().hex()
+    for args in (
+        ("gen-root", "--signer", kms.uri, "--out", d / "kms_root.pub"),
+        ("issue-release", "--root", d / "kms_root.pub", "--root-signer", kms.uri,
+         "--public-key", public, "--out", d / "first.cert", "--sequence", 7, "--days", 30),
+        ("rotate-release", "--root", d / "kms_root.pub", "--root-signer", kms.uri,
+         "--from", d / "first.cert", "--public-key", public,
+         "--out", d / "kms_release.cert", "--days", 3650),
+        ("sign-index", "--cert", d / "kms_release.cert", "--signer", publisher,
+         "--index", KMS_FIXTURES / "index.toml", "--out", d / "kms_index.signed"),
+        ("verify", "--root", d / "kms_root.pub", "--signed", d / "kms_index.signed",
+         "--min-cert-sequence", 8),
+    ):
+        ok = run(*args)
+        assert ok.returncode == 0, ok.stderr
+    assert kms.calls() == ["get-public-key", "sign"] * 3
+    # Only public records came out: no secret key file.
+    made = {"kms_root.pub", "kms_release.cert", "kms_index.signed"}
+    assert {f.name for f in d.iterdir()} == made | {"first.cert"}
+    assert pk.decode_root((d / "kms_root.pub").read_bytes()) == pk.RootRecord(0, T0, kms.public)
+    assert pk.decode_cert((d / "first.cert").read_bytes()).not_after == T0 + 30 * DAY
+    for name in made:
+        assert (d / name).read_bytes() == (KMS_FIXTURES / name).read_bytes(), name
+
+
+def _spki(raw):
+    return base64.b64encode(raw).decode()
+
+
+_PUB = SPKI_HEAD + pk.ed25519_public(KMS_SEED)
+X25519_HEAD = SPKI_HEAD.replace(b"\x65\x70", b"\x65\x6e")  # a key-agreement key's
+OTHER_ARN = KMS_ARN.replace("1234abcd", "ffffffff")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("changes,reason", [
+    pytest.param({"get_public_key": {"KeyId": OTHER_ARN}}, "kms-answer", id="another-key"),
+    pytest.param({"get_public_key": {"PublicKey": _spki(_PUB[:-1])}}, "kms-public-key",
+                 id="short-key"),
+    pytest.param({"get_public_key": {"PublicKey": _spki(_PUB + b"\0")}}, "kms-public-key",
+                 id="long-key"),
+    pytest.param({"get_public_key": {"PublicKey": _spki(X25519_HEAD + _PUB[12:])}},
+                 "kms-public-key", id="x25519-key"),
+    pytest.param({"get_public_key": {"PublicKey": _spki(SPKI_HEAD + b"\x01" + bytes(31))}},
+                 "kms-public-key", id="small-order-key"),
+    pytest.param({"get_public_key": {"PublicKey": "@@@@"}}, "kms-answer", id="not-base64"),
+    pytest.param({"get_public_key": {"PublicKey": None}}, "kms-answer", id="no-key"),
+    pytest.param({"get_public_key": {"raw": "<html>"}}, "kms-answer", id="not-json"),
+    pytest.param({"get_public_key": {"raw": "[]"}}, "kms-answer", id="not-an-object"),
+    pytest.param({"get_public_key": {"error": "AccessDeniedException"}}, "kms-failed",
+                 id="denied"),
+    pytest.param({"sign": {"KeyId": OTHER_ARN}}, "kms-answer", id="signed-by-another-key"),
+    pytest.param({"sign": {"Signature": _spki(bytes(64))}}, "bad-signature", id="bad-signature"),
+    pytest.param({"sign": {"error": "KMSInvalidStateException"}}, "kms-failed",
+                 id="sign-failed"),
+])
+def test_a_bad_kms_answer_writes_nothing(tmp_path, run, kms, changes, reason):
+    kms.answers(**changes)
+    out = tmp_path / "root.pub"
+    bad = run("gen-root", "--signer", kms.uri, "--out", out)
+    assert bad.returncode == 1 and bad.stderr.startswith(f"error: {reason}:"), bad.stderr
+    if reason == "kms-failed":
+        assert "Exception" in bad.stderr, "aws's own words"
+    assert not out.exists()
+
+
+@pytest.mark.integration
+def test_a_kms_key_that_is_not_the_root_issues_nothing(tmp_path, run, kms):
+    root = tmp_path / "root.pub"
+    assert run("gen-root", "--signer", kms.uri, "--out", root).returncode == 0
+    issue = ("issue-release", "--root", root, "--root-signer", kms.uri, "--sequence", 1,
+             "--key", tmp_path / "r.key", "--out", tmp_path / "r.cert")
+    # Another key altogether, then the root's key with another's signature.
+    other = _spki(SPKI_HEAD + pk.ed25519_public(OTHER_SEED))
+    for changes, reason in (({"get_public_key": {"PublicKey": other}}, "signer-mismatch"),
+                            ({"sign": {"Signature": _spki(bytes(64))}}, "bad-signature")):
+        kms.answers(**changes)
+        bad = run(*issue)
+        assert bad.returncode == 1 and reason in bad.stderr, bad.stderr
+        assert not (tmp_path / "r.key").exists() and not (tmp_path / "r.cert").exists()
+
+
+@pytest.mark.parametrize("key", [
+    "", "example", KMS_ARN.split("/")[1], "alias/indium-root",
+    KMS_ARN.replace("key/", "alias/"), KMS_ARN + "\n", KMS_ARN.replace(":kms:", ":s3:"),
+])
+def test_a_kms_signer_is_named_by_its_key_arn(kms, key):
+    """An alias can be pointed at another key; an ARN can't."""
+    _refused("kms-arn", pk.open_signer, f"kms:{key}")
+    assert kms.calls() == []
+
+
+@pytest.mark.integration
+def test_kms_refuses_a_message_it_cannot_sign(kms):
+    signer = pk.open_signer(kms.uri)
+    assert pk.ed25519_verify(kms.public, b"m" * 4096, signer.sign(b"m" * 4096))
+    _refused("kms-message-size", signer.sign, b"m" * 4097)
+    assert kms.calls() == ["get-public-key", "sign"]
+
+
+@pytest.mark.integration
+def test_kms_without_the_aws_cli_says_so(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path))
+    _refused("kms-failed", pk.open_signer, FakeKms.uri)
+
+
+# --- a release key made by its publisher ------------------------------------------------
+
+def test_publisher_keeps_its_key_and_sends_the_public_half(tmp_path, run):
+    d = tmp_path
+    assert run("gen-root", "--key", d / "root.key", "--out", d / "root.pub").returncode == 0
+    made = run("gen-key", "--key", d / "publisher.key")
+    assert made.returncode == 0, made.stderr
+    public = pk.open_signer(f"file:{d / 'publisher.key'}").public_key()
+    assert made.stdout.splitlines()[-1] == public.hex()
+    assert stat.S_IMODE(os.stat(d / "publisher.key").st_mode) == 0o600
+    before = {f.name for f in d.iterdir()}
+    issue = ("issue-release", "--root", d / "root.pub", "--root-signer",
+             f"file:{d / 'root.key'}", "--sequence", 1, "--out", d / "p.cert")
+    ok = run(*issue, "--public-key", public.hex())
+    assert ok.returncode == 0, ok.stderr
+    assert pk.key_id(public) in made.stdout and pk.key_id(public) in ok.stdout
+    assert {f.name for f in d.iterdir()} == before | {"p.cert"}
+    assert pk.decode_cert((d / "p.cert").read_bytes()).release_key == public
+
+
+@pytest.mark.parametrize("public", ["", "ab" * 31, "zz" * 32, "01" + "00" * 31])
+def test_a_bad_public_key_is_not_certified(tmp_path, run, public):
+    """Short, not hex, or of small order (which would verify forgeries)."""
+    d = tmp_path
+    assert run("gen-root", "--key", d / "root.key", "--out", d / "root.pub").returncode == 0
+    bad = run("issue-release", "--root", d / "root.pub", "--root-signer",
+              f"file:{d / 'root.key'}", "--sequence", 1, "--out", d / "p.cert",
+              "--public-key", public)
+    assert bad.returncode == 1 and "bad-public-key" in bad.stderr
+    assert not (d / "p.cert").exists()
+
+
+@pytest.mark.parametrize("argv", [
+    ("gen-root", "--out", "o"),
+    ("gen-root", "--out", "o", "--key", "k", "--signer", "file:k"),
+    ("issue-release", "--root", "r", "--root-signer", "file:k", "--sequence", "1", "--out", "o"),
+    ("rotate-release", "--root", "r", "--root-signer", "file:k", "--from", "c", "--out", "o",
+     "--key", "k", "--public-key", "ab" * 32),
+])
+def test_a_key_is_made_or_given_never_both(argv):
+    with pytest.raises(SystemExit) as err:
+        pk.main(list(argv))
+    assert err.value.code == 2

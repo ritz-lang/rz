@@ -794,8 +794,8 @@ confirmed and before the reboot into it would leave that one out, so
 **Decided: a two-tier key chain from the start** (S-D6, #6029), rather
 than a single release key rotated by a package:
 
-- An offline Ed25519 **root** key signs the online **release** keys. A
-  package index is signed by a release key and carries that key's
+- An Ed25519 **root** key, kept in AWS KMS, signs the **release** keys and
+  nothing else. A package index is signed by a release key and carries that key's
   certificate from the root.
 - The root public key ships on the install media and in the system
   dataset at `/etc/keys/root/`. Replacing a release key needs only the
@@ -807,8 +807,12 @@ than a single release key rotated by a package:
   key.
 - Today a local, insecure development root key exists for reference only:
   nothing is released on it, and a reinstall is acceptable when it
-  changes. The signing tooling is `tools/pkgkeys.py`; production custody
-  of the root (offline, or a cloud KMS) is #6035.
+  changes. The signing tooling is `tools/pkgkeys.py`.
+- **The production root is a key in AWS KMS** (#7652). It is made there and
+  its private half never leaves, so it is never a file. It signs only root
+  records and release certs, about 100 bytes each; the release keys sign
+  package indexes and `SHA256SUMS` locally, which may be larger than the
+  4,096 bytes KMS signs.
 
 ### The chain's format
 
@@ -843,9 +847,19 @@ canonical and not of small order, s < L.
 - **A DEV root issues only DEV certs**, and a production root none. A
   verifier refuses a DEV chain unless told to allow it, so a dev-signed
   package cannot install on a production machine by mistake.
-- **Signers are named by URI.** `file:<path>` is a local key file (dev and
-  test keys only; the tool's Ed25519 is not constant time). Root custody
-  (#6035) adds a scheme, not a format.
+- **Signers are named by URI.** `file:<path>` is a local key file, for dev
+  keys and release keys (the tool's Ed25519 is not constant time: use it
+  where nobody else can time it). `kms:<key ARN>` is an Ed25519 key in AWS
+  KMS (key spec `ECC_NIST_EDWARDS25519`), reached with the `aws` CLI and its
+  own login. An alias is refused, since it can be pointed at another key.
+  The scheme changes where a signature comes from, not the format.
+- **Every signature is checked before it is written**, whichever signer made
+  it. A KMS answer for another key, a public key that is not Ed25519 or a
+  signature that doesn't verify writes nothing.
+- **A release key can be certified from its public half.** `gen-key` makes
+  the key where it will sign and prints the public key; `issue-release` and
+  `rotate-release` take that as `--public-key` in place of `--key`, and
+  write no key file.
 - `tools/pkgkeys.py dev-root` writes the local development chain into
   `projects/harland/keys/dev/` (gitignored). No key from it is committed,
   released or shared, and making a new one only means rebuilding and
@@ -860,6 +874,20 @@ python3 $T verify --allow-dev --root projects/harland/keys/dev/root.pub --signed
 python3 $T rotate-release --root .../root.pub --root-signer file:.../root.key \
     --from .../release.cert --key new.key --out new.cert
 ```
+
+The production root, with the normal `aws` login. The record is made once;
+`root.pub` is public and is what ships:
+
+```bash
+ROOT=kms:arn:aws:kms:us-west-2:<account>:key/<key id>
+python3 $T gen-root --signer "$ROOT" --out root.pub
+python3 $T show root.pub               # "production", and the key's fingerprint
+```
+
+Issuing under it is PACKAGES.md section 3.1 (the `main` channel's 30-day
+key) and RELEASE.md step 5 (a release's one-off key). Both draw on one
+sequence, since the ratchet is per root: `--from` is always the newest cert
+issued under the root, whichever of the two it was for.
 
 A package installs into a clone, by Goliath's snapshots and clones
 (G3, #5622).
@@ -936,7 +964,7 @@ them, and the card's `results` record the decision.
 | S-D3 | Where mutable state lives | Per-service state datasets, never the system dataset | #6026 |
 | S-D4 | Manifest format | TOML at `/etc/services/<name>.toml`, in the signed package | #6027 |
 | S-D5 | netd | Kernel-managed until a device-assign capability exists. **Superseded:** DEVICE with ASSIGN exists; netd runs under svcd (§4.3) | #6028 |
-| S-D6 | Signing keys | Two tiers: an offline root key signs online release keys, which sign the index; root public key on the media and in `/etc/keys/root/`; local keys through the prompt; revocation deferred. Tooling #6034, root custody #6035 | #6029 |
+| S-D6 | Signing keys | Two tiers: a root key in AWS KMS signs release keys, which sign the index; root public key on the media and in `/etc/keys/root/`; local keys through the prompt; revocation deferred. Tooling #6034, root custody #7652 | #6029 |
 | S-D7 | Unattended updates | None by default: apply, rollback and capability growth need the prompt | #6030 |
 | S-D8 | A restarted prismd | Starts with every session locked | #6031 |
 | S-D9 | authd's job-to-account map | Persisted in `/run/authd`, checked against `users` at start | #6032 |
