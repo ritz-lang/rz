@@ -159,11 +159,11 @@ def _play(guest: Guest, relay: Relay, port: int, account: str, key: Path, other:
     def ssh(command: str, forward: bool = True) -> subprocess.CompletedProcess[str]:
         relay.asked.clear()
         return guest.host(
-            ["ssh", "-F", "/dev/null",
+            ["env", f"SSH_AUTH_SOCK={relay.agent}", "ssh", "-F", "/dev/null",
              "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
              "-o", "BatchMode=yes", "-o", "ConnectTimeout=60", "-o", "LogLevel=ERROR",
-             # The login signs with the file, so the agent hears only sshd.
-             "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
+             # The login has the agent itself, so the relay hears only sshd.
+             "-o", "IdentitiesOnly=yes",
              "-o", f"ForwardAgent={relay.path if forward else 'no'}",
              "-p", str(port), "-i", str(key), f"{account}@127.0.0.1", command], SSH_WAIT)
 
@@ -186,7 +186,8 @@ def _play(guest: Guest, relay: Relay, port: int, account: str, key: Path, other:
 
     allow(other)
     refused(ssh(stop), "key-not-allowed", "a key that logs in but isn't allowed can't elevate")
-    guest.verdict(relay.asked == [REQUEST_IDENTITIES], "and is asked for no signature",
+    guest.verdict(REQUEST_IDENTITIES in relay.asked and SIGN_REQUEST not in relay.asked,
+                  "and is asked for its keys but no signature",
                   str(relay.asked))
 
     allow(key)
