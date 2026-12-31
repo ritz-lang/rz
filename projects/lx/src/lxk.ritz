@@ -119,6 +119,7 @@ import lib.synth {
     node_of_device, pts_device, pts_dirents, pts_ino, synth_lookup_for, synth_text,
     proc_pid_path, PidPath, ProcState, write_children, write_fdinfo, write_maps,
     write_meminfo, write_net_dev, write_smaps, write_stat, write_status, write_uptime,
+    write_loadavg, LoadCounts,
 }
 import lib.shootbatch {
     SHOOT_BATCH, ShootBatch, TlbShooter, batch_changed, batch_flush, batch_open, batch_unmapped,
@@ -8169,7 +8170,10 @@ fn finish(result: i64)
                 free_thread(g_cur)
         RunKind.Waiting =>
             if g_tasks[g_cur].stopped
-                pass
+                # Stopped by its own call, a kill of itself: a call with no
+                # wait to take up has its result when the task continues.
+                if not g_tasks[g_cur].held.waits()
+                    g_tasks[g_cur].regs.rax = result as u64
             else if g_sleep_ms > 0
                 begin_sleep()
             else if g_yield
@@ -8578,8 +8582,7 @@ fn cont_task(slot: i64)
         let held: HeldWait = g_tasks[slot].held
         g_tasks[slot].retry = held.retry
         sleep_to(slot, held.sleep_until)
-        let waits: bool = held.retry or held.sleep_until > 0
-        set_kind(slot, if waits then RunKind.Waiting else RunKind.Ready)
+        set_kind(slot, if held.waits() then RunKind.Waiting else RunKind.Ready)
         if held.retry
             wake_retry()
         g_tasks[slot].unreported = ChildState.Continued
@@ -16444,6 +16447,19 @@ fn child_after(forker: i64, pid: i64) -> Option<i64>
                     best = Some(task.pid)
     best
 
+# What /proc/loadavg counts now.
+fn load_counts() -> LoadCounts
+    var counts: LoadCounts = LoadCounts { runnable: 0, tasks: 0, last_pid: g_next_pid - 1 }
+    for i in 0..g_task_top
+        match g_run[i].kind
+            RunKind.Ready | RunKind.Running =>
+                counts.runnable += 1
+                counts.tasks += 1
+            RunKind.Waiting =>
+                counts.tasks += 1
+            RunKind.Free | RunKind.Zombie => pass
+    counts
+
 # The bytes of `node` as the calling task sees them, in g_synth: the
 # count, or EFBIG's stand-in EFAULT when they do not fit.
 fn render(node: Node, subject: Subject) -> i64
@@ -16467,7 +16483,12 @@ fn render(node: Node, subject: Subject) -> i64
                 ProcUptime => write_uptime(@&out, (now_ns(CLOCK_MONOTONIC) / (NS_PER_MS as u64)) as i64)
                 ProcNetDev => write_net_dev(@&out, g_nic)
                 ProcChildren => render_children(@&out, g_tasks[slot].pid)
+                ProcComm =>
+                    let name: StrView = g_tasks[slot].persona.name()
+                    format_into(@&out, "{name}\n")
+                ProcLoadavg => write_loadavg(@&out, load_counts())
                 ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => unreachable("fixed text renders above")
+                ProcHostname | ProcTainted | ProcCorePattern => unreachable("fixed text renders above")
                 ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => unreachable("a directory does not render")
                 Dev | DevPts | Sys | SysFs | SysCgroup => unreachable("a directory does not render")
                 ProcExe | DevTty | DevPtmx | DevStdin | DevStdout | DevStderr => unreachable("never installed")
@@ -16605,6 +16626,7 @@ fn read_synth(fd: i64, va: u64, count: u64) -> i64
         DevZero | DevFull => read_zeros(va, count)
         DevRandom | DevUrandom => linux_getrandom(va, count, 0)
         ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => read_rendered(fd, node, va, count)
+        ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern => read_rendered(fd, node, va, count)
         ProcPagemap => read_pagemap(fd, va, count)
         ProcMem => move_mem(fd, va, count, MemWay.Read)
         ProcAuxv => read_auxv(fd, va, count)
@@ -16634,6 +16656,7 @@ fn write_synth(fd: i64, count: u64) -> i64
                 DevFull => ENOSPC
                 ProcMem => EINVAL
                 ProcStatus | ProcStat | ProcStatm | ProcMaps | ProcSmaps | ProcPagemap | ProcAuxv | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => EBADF
+                ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern => EBADF
                 ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard | EtcPasswd | EtcGroup => EBADF
                 ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => EBADF
                 Dev | DevPts | Sys | SysFs | SysCgroup => EBADF
@@ -16678,6 +16701,7 @@ fn open_node(node: Node, n: i64, flags: u64, mode: u64) -> i64
             host_open(kept, flags, mode)
         ProcMem | ProcAuxv | ProcMaps => open_inspecting(node, n, flags)
         ProcStatus | ProcStat | ProcStatm | ProcSmaps | ProcPagemap | ProcMeminfo | ProcUptime | ProcNetDev | ProcChildren => install_node(node, n, flags)
+        ProcComm | ProcLoadavg | ProcHostname | ProcTainted | ProcCorePattern => install_node(node, n, flags)
         ProcCpuinfo | ProcMounts | ProcMountinfo | ProcPidMax | ProcOvercommit | ProcPingGroups | ProcPipeMaxSize | ProcPipePagesSoft | ProcPipePagesHard => install_node(node, n, flags)
         ProcRoot | ProcSelf | ProcThreadSelf | ProcFd | ProcTask | ProcSys | ProcSysKernel | ProcSysFs | ProcSysVm | ProcSysNet | ProcSysNetIpv4 | ProcNet => install_node(node, n, flags)
         Dev | DevPts | Sys | SysFs | SysCgroup => install_node(node, n, flags)

@@ -6293,6 +6293,68 @@ static void test_futex_arguments(void) {
     sys2(SYS_munmap, none, 4096);
 }
 
+#define PR_SET_NAME_K 15
+#define PR_GET_NAME_K 16
+
+/* Whether the file at `path` reads as `want`, all of it. */
+static int reads_as(const char *path, const char *want) {
+    i64 n = slurp(path);
+    if (n < 0 || (u64)n != len(want)) {
+        return 0;
+    }
+    for (i64 i = 0; i < n; i++) {
+        if (buf[i] != want[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The /proc files LTP's prctl05, wait403, waitid10 and sysinfo01 read, and
+   a process that stops itself (waitid07, waitid08). */
+static void test_proc_files(void) {
+    check("/proc/sys/kernel/tainted", reads_as("/proc/sys/kernel/tainted", "0\n"), 0);
+    check("/proc/sys/kernel/core_pattern", reads_as("/proc/sys/kernel/core_pattern", "core\n"), 0);
+    i64 n = slurp("/proc/sys/kernel/hostname");
+    check("/proc/sys/kernel/hostname", n > 1 && buf[n - 1] == '\n', n);
+    n = slurp("/proc/loadavg");
+    check("/proc/loadavg", n > 0 && has(buf, n, "/") && buf[n - 1] == '\n', n);
+    char saved[16] = {0};
+    sys2(SYS_prctl, PR_GET_NAME_K, saved);
+    sys2(SYS_prctl, PR_SET_NAME_K, "c6comm");
+    check("/proc/self/comm", reads_as("/proc/self/comm", "c6comm\n"), 0);
+    char path[64] = "/proc/self/task/";
+    char digits[24];
+    int d = 0;
+    u64 tid = (u64)sys0(SYS_gettid);
+    do {
+        digits[d++] = (char)('0' + tid % 10);
+        tid /= 10;
+    } while (tid != 0);
+    int at = (int)len(path);
+    while (d > 0) {
+        path[at++] = digits[--d];
+    }
+    const char *tail = "/comm";
+    for (int i = 0; tail[i] != 0; i++) {
+        path[at++] = tail[i];
+    }
+    path[at] = 0;
+    check("/proc/self/task/<tid>/comm", reads_as(path, "c6comm\n"), 0);
+    sys2(SYS_prctl, PR_SET_NAME_K, saved);
+
+    i64 child = sys0(SYS_fork);
+    if (child == 0) {
+        i64 r = sys2(SYS_kill, sys0(SYS_getpid), SIGSTOP);
+        sys1(SYS_exit, r == 0 ? 0 : 1);
+    }
+    int status = 0;
+    sys4(SYS_wait4, child, &status, WUNTRACED, 0);
+    sys2(SYS_kill, child, SIGCONT);
+    int ended = status_of(child);
+    check("kill of itself with SIGSTOP returns 0", (status & 0xff) == 0x7f && ended == 0, ended);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -6311,6 +6373,7 @@ int main(void) {
     test_signal_queue();
     test_process_relations();
     test_futex_arguments();
+    test_proc_files();
     test_futex();
     test_dev();
     test_proc();
