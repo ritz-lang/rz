@@ -30,6 +30,7 @@ from pathlib import Path
 import pytest
 
 import fast_link
+from harland_proc_modules import bsp_exit
 from ritz0_inproc import run_ritz0
 
 RITZ0_DIR = Path(__file__).resolve().parents[1]
@@ -38,7 +39,6 @@ KERNEL_SRC = RITZ_ROOT.parent / "harland" / "kernel" / "src"
 RUNS = KERNEL_SRC / "mm" / "dma_runs.ritz"
 DRIVER = KERNEL_SRC / "syscall" / "runtime" / "driver.ritz"
 VMM = KERNEL_SRC / "mm" / "vmm.ritz"
-PROCESS = KERNEL_SRC / "syscall" / "runtime" / "process.ritz"
 
 
 def _compile(tmp_path, path, name, extra=()):
@@ -245,8 +245,8 @@ def _pin_exit_settles_every_live_run_before_the_pml4_goes():
     """A driver's exit takes each live run out of its domain (quarantining
     one the unit doesn't confirm) and forgets its holes, before
     vmm_free_pml4 frees the confirmed frames once."""
-    body = _body(PROCESS.read_text(), "sys_exit_impl")
-    assert body.index("drv_dma_process_end(") < body.index("space_free(proc_current_slot(), my_pml4)")
+    body = bsp_exit()
+    assert body.index("drv_dma_process_end(") < body.index("space_release(slot)")
 
 
 # One case for the source pins (docs/TESTING.md, "What a ritz0 pytest case

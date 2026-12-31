@@ -356,6 +356,9 @@ def _code(path):
     return "\n".join(line.split("#", 1)[0].rstrip() for line in path.read_text().splitlines())
 
 
+PROCESS = KERNEL_SRC / "syscall" / "runtime" / "process.ritz"
+
+
 def _fn(path, name):
     m = re.search(rf"^(?:pub )?fn {name}\(.*?(?=^\S)", _code(path) + "\nEND", re.S | re.M)
     assert m, f"fn {name} not found in {path}"
@@ -379,8 +382,17 @@ def test_pty_syscalls_numbered_and_registered():
 
 def test_pty_syscalls_run_on_the_bsp():
     local = set(re.findall(r"syscall_mark_local\(Syscall\.(\w+)\)", ENTRY.read_text()))
-    reach = {"PtyOpen", "TtyGetwinsize", "TtySetwinsize", "Read", "Write", "Close", "Exit"}
+    reach = {"PtyOpen", "TtyGetwinsize", "TtySetwinsize", "Read", "Write", "Close"}
     assert not (local & reach), local & reach
+    # An exit and a spawn are local, and move themselves to the BSP when a pty
+    # end is in it: fs_ends_here lets only the console and the null device by.
+    fs = KERNEL_SRC / "fs" / "syscall.ritz"
+    ends = _fn(fs, "fs_ends_here")
+    assert "p.fds.kind(fd).is_none() or fs_kind_is(p, fd, FdKind.Stdio)" in ends
+    assert "if not own and not fs_is_null(p, fd)\n            return false" in ends
+    assert "fs_ends_here()" in _fn(PROCESS, "exits_alone")
+    assert re.search(r"if [^\n]*fs_is_pty\(p, src\)[^\n]*\n            return false", _fn(fs, "fs_gives_stdio_here"))
+    assert "Some(map) => fs_gives_stdio_here(map)" in _fn(PROCESS, "plan_builds_anywhere")
     # Poll parks on its caller's home (SYS_LOCAL), but reads the ptys on
     # the BSP: poll_check moves there before poll_fill and back after.
     check = _fn(POLL, "poll_check")

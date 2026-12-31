@@ -82,12 +82,13 @@ def test_netd_is_spawned_held_granted_aimed_then_started_on_its_home():
     src = _code(PROCESS)
     held = " ".join(_fn_body(src, "process_spawn_program_held").split())
     assert "spawn_stdio_inherit()" not in held
-    assert re.search(
-        r"spawn_process\(.*\bfalse, None, spawn_caps_empty\(\), ChildJob\.Inherited\)", held), held
+    assert "kernel_plan(PROC_BSP_CPU, false)" in held, held
+    plan = _fn_body(src, "kernel_plan")
+    assert "stdio: None, caps: spawn_caps_empty()" in plan and "start: start" in plan, plan
     start = _fn_body(src, "process_start_on")
     _in_order(start, "proc_set_home(", "proc_start(")
-    spawn = _fn_body(src, "spawn_process")
-    _in_order(spawn, "if start", "proc_set_home(slot, service_home(placement, child_pid, home))",
+    spawn = _fn_body(src, "spawn_built")
+    _in_order(spawn, "if plan.start", "proc_set_home(slot, service_home(plan.placement, child_pid, home))",
               "proc_start(slot)")
     body = _fn_body(_code(NIC), "nic_msix_aim")
     _in_order(body, "msix_set_entry_to(", "msix_entry_dest(")
