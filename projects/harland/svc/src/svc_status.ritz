@@ -1,25 +1,45 @@
-# svc_status: what `svc status SERVICE` answers (docs/SUPERVISOR.md 26.4):
-# the service's state, its process and job, what the job holds against its
-# limits, why its last run ended, and the last limit it hit.
+# svc_status: what `svc status SERVICE` and `svc list` answer
+# (docs/SUPERVISOR.md 21.2, 26.4).
 #
-#     netd ready pid 12 job 5 mem_bytes 8192 mem_max none cpu_ns 42 procs 2
-#         oom_kills 0 last_exit none last_limit none     (one line)
+# A status is a TOML body: a key with nothing to say is left out.
 #
-# One line of `key value` pairs after the name and state, so a script reads
-# it with a split. A run that ended at its job's memory limit, exit 137
-# with a kill counted on the job, says `last_exit 137 memory`; one svcd
-# ended for its health (src/svc_health.ritz), `last_exit 137 health`.
+#     name = "netd"
+#     state = "waiting"           # docs/SUPERVISOR.md 15.1
+#     since_ms = 1200             # how long it has been in that state
+#     why = "starts again in 800 ms"    # waiting or failed
+#     enabled = true
+#     enabled_by = "manifest"     # or the layer of its record
+#     manifest = "/etc"           # the layer its manifest is from
+#     pid = 12                    # with job, uptime_ms and the job's use
+#     requires = ["authd: ready"]
+#     restarts = 1                # after a crash, since boot
+#     last_exit = 137
+#     last_exit_reason = "memory" # exit, memory or health
+#     last_limit = "memory"       # the last limit it hit
+#
+# A run that ended at its job's memory limit, exit 137 with a kill counted
+# on the job, has the reason `memory`; one svcd ended for its health
+# (src/svc_health.ritz), `health`.
+#
+# A list is a line a service: name, state, enabled or disabled, and how
+# long it has been in that state.
 #
 # Pure: test/test_svc_status.ritz runs it on the host.
 
-import ritzlib.option { Option }
-import ritzlib.string { String, string_new }
-import ritzlib.strview { StrView }
+import ritzlib.config { ConfigLayer }
+import ritzlib.gvec { Vec }
 import ritzlib.job { JobUsage }
+import ritzlib.option { Option }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlValue }
+import svc_enabled { Enabled, layer_word }
 
 # The exit status of a process the kernel ended at its job's memory limit:
 # 128 + 9, as for a kill.
 pub const KILLED_STATUS: i32 = 137
+
+const MS_PER_S: i64 = 1000
 
 # Why a service's process ended.
 pub enum ExitReason
@@ -32,12 +52,48 @@ pub struct LastExit
     code: i32
     reason: ExitReason
 
+# Why a service waits or has failed.
+pub enum Why
+    WaitsFor(String)            # this service, which is not ready
+    StartsIn(i64)               # a crash's backoff has this many ms to run
+    NeverStarts(String)         # its manifest is at fault, as this says
+    Requires(String)            # this service, which failed
+    Refused                     # its manifest asks for what svcd does not hold
+    Crashes
+    NoRestart
+    Unended
+
+impl Why
+    pub fn describe(self: @Why) -> String
+        var out: String = string_new()
+        match *self
+            WaitsFor(name) => format_into(@&out, "waits for {name.as_view()}")
+            StartsIn(ms) => format_into(@&out, "starts again in {ms} ms")
+            NeverStarts(fault) => format_into(@&out, "{fault.as_view()}")
+            Requires(name) => format_into(@&out, "requires {name.as_view()}: failed")
+            Refused => out.push_str("its manifest asks for more than svcd may grant")
+            Crashes => out.push_str("too many crashes in ten minutes")
+            NoRestart => out.push_str("it crashed, and its manifest says never to restart it")
+            Unended => out.push_str("its job would not end: svc stop tries again")
+        out
+
+# A run of a service's program that has not ended.
+pub struct LiveRun
+    pid: i32
+    job: Option<u64>
+    uptime_ms: i64
+    usage: Option<JobUsage>     # when it could be read
+
 # What svcd knows of a service when it is asked.
 pub struct StatusFacts
     state: StrView              # its State's word (src/svc_state.ritz)
-    pid: Option<i32>            # its first process, while it runs
-    job: Option<u64>            # its job, while it runs
-    usage: Option<JobUsage>     # its job's use, when it could be read
+    since_ms: i64               # how long it has been in it
+    why: Option<Why>
+    start_error: Option<String> # why its last start failed, when it did
+    manifest: ConfigLayer
+    run: Option<LiveRun>
+    requires: Vec<String>       # each service it requires, and its state
+    restarts: i64
     last_exit: Option<LastExit>
     memory_hits: u64            # processes ended at its memory limit, every run
 
@@ -54,27 +110,74 @@ impl ExitReason
 pub fn exit_reason(code: i32, oom_kills: u64) -> ExitReason
     if code == KILLED_STATUS and oom_kills > 0 then ExitReason.Memory else ExitReason.Exit
 
-# The status line of service `name`, without a newline.
-pub fn status_line(name: StrView, facts: @StatusFacts) -> String
+# `text` as a TOML string.
+fn quoted_into(out: @&String, text: StrView)
+    # A string nests nothing, so only memory could fail the write, and that
+    # stops the program.
+    let _ = TomlValue.Text(string_from(text)).write_into(out)
+
+fn text_key(out: @&String, key: StrView, text: StrView)
+    format_into(out, "{key} = ")
+    quoted_into(out, text)
+    out.push('\n')
+
+# The status of service `name`, as TOML.
+pub fn status_body(name: StrView, enabled: @Enabled, facts: @StatusFacts) -> String
     var out: String = string_new()
-    format_into(@&out, "{name} {facts.state}")
-    match facts.pid
-        Some(pid) => format_into(@&out, " pid {pid}")
+    text_key(@&out, "name", name)
+    text_key(@&out, "state", facts.state)
+    format_into(@&out, "since_ms = {facts.since_ms}\n")
+    match @facts.why
+        Some(why) => text_key(@&out, "why", why.describe().as_view())
         None => pass
-    match facts.job
-        Some(job) => format_into(@&out, " job {job}")
+    match @facts.start_error
+        Some(e) => text_key(@&out, "start_error", e.as_view())
         None => pass
-    match facts.usage
-        Some(u) =>
-            format_into(@&out, " mem_bytes {u.mem_bytes} mem_max ")
-            match u.mem_max
-                Some(max) => format_into(@&out, "{max}")
-                None => out.push_str("none")
-            format_into(@&out, " cpu_ns {u.cpu_ns} procs {u.procs} oom_kills {u.oom_kills}")
+    format_into(@&out, "enabled = {enabled.on}\n")
+    text_key(@&out, "enabled_by", enabled.source())
+    match enabled.fault()
+        Some(fault) => text_key(@&out, "enabled_error", fault)
         None => pass
+    text_key(@&out, "manifest", layer_word(facts.manifest))
+    match facts.run
+        Some(run) => run.keys_into(@&out)
+        None => pass
+    if facts.requires.len() > 0
+        out.push_str("requires = [")
+        for i in 0..facts.requires.len()
+            if i > 0
+                out.push_str(", ")
+            quoted_into(@&out, facts.requires[i].as_view())
+        out.push_str("]\n")
+    format_into(@&out, "restarts = {facts.restarts}\n")
     match facts.last_exit
-        Some(last) => format_into(@&out, " last_exit {last.code} {last.reason.word()}")
-        None => out.push_str(" last_exit none")
-    let limit: StrView = if facts.memory_hits > 0 then "memory" else "none"
-    format_into(@&out, " last_limit {limit}")
+        Some(last) =>
+            format_into(@&out, "last_exit = {last.code}\n")
+            text_key(@&out, "last_exit_reason", last.reason.word())
+        None => pass
+    if facts.memory_hits > 0
+        text_key(@&out, "last_limit", "memory")
+    out
+
+impl LiveRun
+    fn keys_into(self: @LiveRun, out: @&String)
+        format_into(out, "pid = {self.pid}\n")
+        match self.job
+            Some(job) => format_into(out, "job = {job}\n")
+            None => pass
+        format_into(out, "uptime_ms = {self.uptime_ms}\n")
+        match self.usage
+            Some(u) =>
+                format_into(out, "mem_bytes = {u.mem_bytes}\n")
+                match u.mem_max
+                    Some(max) => format_into(out, "mem_max = {max}\n")
+                    None => pass
+                format_into(out, "cpu_ns = {u.cpu_ns}\nprocs = {u.procs}\n")
+                format_into(out, "oom_kills = {u.oom_kills}\n")
+            None => pass
+
+# Service `name`'s line in a list, with its newline.
+pub fn list_line(name: StrView, state: StrView, enabled: @Enabled, since_ms: i64) -> String
+    var out: String = string_new()
+    format_into(@&out, "{name} {state} {enabled.word()} {since_ms / MS_PER_S}s\n")
     out

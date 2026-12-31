@@ -1,0 +1,157 @@
+# svc_store: the files svcd keeps its own records in, so that a restarted
+# svcd reads back what the last one decided (docs/SUPERVISOR.md 17.2, 21.3).
+#
+#     /run/svcd/<services dir>/numbers    each service's number
+#     /var/etc/services/NAME.state        whether NAME starts at boot
+#     /run/etc/services/NAME.state        the same, until reboot
+#
+# A file is written whole beside its place and renamed over it, so a reader
+# never sees half of one.
+
+import ritzlib.config { ConfigTree, LayeredConfig }
+import ritzlib.errno { Errno }
+import ritzlib.fs {
+    discard_file, mkdir_all_mode, path_dirname, path_join, read_file, rename, unlink, write_file,
+}
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import svc_enabled { Enabled, record_text }
+import svc_numbers { Numbers, numbers_from, numbers_new }
+
+const RUN_DIR: StrView = "/run/svcd"
+const PRIVATE_DIR_MODE: i32 = 448      # 0700
+const PUBLIC_DIR_MODE: i32 = 493       # 0755
+const ETC_DIR: StrView = "/etc"
+const RECORD_SUFFIX: StrView = ".state"
+const STORAGE_STATE: StrView = "/sys/storage/state"
+const NEW_SUFFIX: StrView = ".new"
+
+# Where the svcd of the manifests in `services_dir`, an absolute path, keeps
+# their numbers: each svcd numbers its own services.
+pub fn numbers_path(services_dir: StrView) -> String
+    var path: String = string_from(RUN_DIR)
+    path.push_str(services_dir)
+    path.push_str("/numbers")
+    path
+
+# The numbers kept at `path`; none when no svcd of this boot kept any.
+pub fn load_numbers(path: StrView) -> Result<Numbers, Errno>
+    match read_file(path)
+        Ok(text) => Ok(numbers_from(text.as_view()))
+        Err(e) =>
+            match e
+                NoEnt => Ok(numbers_new())
+                _ => Err(e)
+
+pub fn save_numbers(path: StrView, numbers: @Numbers) -> Result<(), Errno>
+    let text: String = numbers.text()
+    replace_file(path, text.as_view(), PRIVATE_DIR_MODE)
+
+# How long an `svc enable` or `svc disable` lasts.
+pub enum Lasting
+    UntilReboot
+    Always
+
+# Why svcd did not record whether a service starts at boot.
+pub enum RecordError
+    NotEtc                      # its manifests are not under /etc, which alone has layers
+    Write(Errno)
+
+impl RecordError
+    pub fn describe(self: RecordError) -> String
+        var out: String = string_new()
+        match self
+            NotEtc => out.push_str("only a service with its manifest under /etc has a record")
+            Write(e) => format_into(@&out, "the record was not written: {e.name()}")
+        out
+
+# The records of which services start at boot, for the manifests in
+# `services_dir`, below the directory `root`: empty for the machine's own.
+pub struct EnableStore
+    root: String
+    services_dir: String
+
+impl EnableStore
+    pub fn system(services_dir: StrView) -> EnableStore
+        EnableStore.under("", services_dir)
+
+    pub fn under(root: StrView, services_dir: StrView) -> EnableStore
+        EnableStore { root: string_from(root), services_dir: string_from(services_dir) }
+
+    # Whether service `name` is enabled: as the first layer that has a
+    # record of it says, else as its manifest does, `by_default`.
+    pub fn read(self: @EnableStore, name: StrView, by_default: bool) -> Enabled
+        let path: String = self.record_path(name)
+        match ConfigTree.under(self.root.as_view()).read_layered(path.as_view())
+            Ok(record) => Enabled.by_record(record.text.as_view(), record.layer)
+            Err(e) =>
+                match e
+                    NotFound => Enabled.by_default(by_default)
+                    Unreadable(why) => Enabled.unreadable(string_from(why.name()))
+
+    # Record that service `name` is enabled, or for `on` false that it is
+    # not. A lasting record takes the place of one until reboot, which would
+    # hide it.
+    pub fn record(
+        self: @EnableStore, name: StrView, on: bool, lasting: Lasting,
+    ) -> Result<(), RecordError>
+        let path: String = self.record_path(name)
+        if not self.is_layered()
+            return Err(RecordError.NotEtc)
+        let this_boot: String = self.in_layer("/run", path.as_view())
+        let kept: String = self.in_layer("/var", path.as_view())
+        let written: Result<(), Errno> = match lasting
+            UntilReboot => replace_file(this_boot.as_view(), record_text(on), PUBLIC_DIR_MODE)
+            Always => replace_file(kept.as_view(), record_text(on), PUBLIC_DIR_MODE)
+        match written
+            Ok(_) => pass
+            Err(e) => return Err(RecordError.Write(e))
+        match lasting
+            UntilReboot => Ok(())
+            Always => forget(this_boot.as_view())
+
+    fn is_layered(self: @EnableStore) -> bool
+        let dir: StrView = self.services_dir.as_view()
+        dir.eq(ETC_DIR) or dir.starts_with("/etc/")
+
+    fn record_path(self: @EnableStore, name: StrView) -> String
+        var file: String = string_from(name)
+        file.push_str(RECORD_SUFFIX)
+        path_join(self.services_dir.as_view(), file.as_view())
+
+    fn in_layer(self: @EnableStore, layer: StrView, path: StrView) -> String
+        var place: String = self.root.clone()
+        place.push_str(layer)
+        place.push_str(path)
+        place
+
+# Remove the record at `path`, if there is one.
+fn forget(path: StrView) -> Result<(), RecordError>
+    match unlink(path)
+        Ok(_) => Ok(())
+        Err(e) =>
+            match e
+                NoEnt => Ok(())
+                NotDir => Ok(())
+                _ => Err(RecordError.Write(e))
+
+# Whether what is written under /var is there after a reboot: a pool is
+# mounted, and writable.
+pub fn var_is_kept() -> bool
+    match read_file(STORAGE_STATE)
+        Ok(state) => state.as_view().trim().eq("mounted")
+        Err(_) => false
+
+# Make `text` the whole of the file at `path`, with its directory if there
+# is none: all of it or, on an Err, none.
+fn replace_file(path: StrView, text: StrView, dir_mode: i32) -> Result<(), Errno>
+    mkdir_all_mode(path_dirname(path), dir_mode)?
+    var fresh: String = string_from(path)
+    fresh.push_str(NEW_SUFFIX)
+    match write_file(fresh.as_view(), text)
+        Ok(_) => pass
+        Err(e) =>
+            discard_file(fresh.as_view())
+            return Err(e)
+    rename(fresh.as_view(), path)

@@ -1,9 +1,11 @@
-# svc: ask svcd to rehearse a candidate binary, swap a service to it,
-# restart it (from a signed binary if one is named) or stop it, or hand a
-# service name over to its standby (docs/NETD_LIVE_SWAP.md section 4,
-# src/svc_rehearse.ritz); or say how a service runs and what its job holds
-# (src/svc_status.ritz).
+# svc: ask svcd to start, stop, restart, enable, disable or report on a
+# service or list them all (docs/SUPERVISOR.md 21.2); to rehearse a candidate
+# binary, swap a service to it or roll it back (docs/NETD_LIVE_SWAP.md
+# section 4); or to hand a service name over to its standby.
 #
+#     svc list
+#     svc start netd
+#     svc enable --now sshd
 #     svc rehearse netd --binary /home/me/netd --state
 #     svc swap netd --binary /home/me/netd
 #     svc restart netd --binary /home/me/netd
@@ -12,10 +14,9 @@
 #     svc handover echo
 #
 # It connects to svcd.admin (src/svc_admin.ritz), sends the request, waits
-# for svcd's verdict and prints it. Exit 0 when the rehearsal passed, the
-# swap, restart, stop or handover was made or the status given, 1 when it
-# failed or was refused, which it is without the right to administer svcd's
-# services, 2 for a bad command line, 3 when svcd did not answer.
+# for svcd's answer and prints it. Exit 0 when it was done, 1 when it failed
+# or was refused, which it is without the right it takes, 2 for a bad command
+# line, 3 when svcd did not answer.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
@@ -27,10 +28,11 @@ import ritzlib.span { Span }
 import ritzlib.string { String }
 import ritzlib.strview { StrView }
 import ritzlib.time { Duration, duration_ms }
-import svc_admin { DEFAULT_SERVICES_DIR, MSG_REQUEST, admin_service }
+import svc_admin { DEFAULT_SERVICES_DIR, MSG_BODY, MSG_REQUEST, admin_service }
+import svc_manifest { DRAIN_MS_MAX, HEALTH_MS_MAX }
 import svc_rehearse {
-    Invocation, Outcome, USAGE_HANDOVER, USAGE_REHEARSE, USAGE_RESTART, USAGE_ROLLBACK,
-    USAGE_STATUS, USAGE_STOP, USAGE_SWAP, outcome_of, parse_invocation,
+    Action, Invocation, Outcome, USAGE_ENABLE, USAGE_HANDOVER, USAGE_LIST, USAGE_REHEARSE,
+    USAGE_RESTART, USAGE_ROLLBACK, USAGE_START, USAGE_SWAP, outcome_of, parse_invocation,
 }
 import svcd_trial { REHEARSAL_LIMIT_MS }
 
@@ -42,6 +44,10 @@ const EXIT_NO_ANSWER: i32 = 3
 const CONNECT_LIMIT_MS: i64 = 10000
 # A rehearsal has REHEARSAL_LIMIT_MS; the rest is the copy and the start.
 const ANSWER_LIMIT_MS: i64 = REHEARSAL_LIMIT_MS + 15000
+# A start, a stop or a restart is answered when its service gets there, which
+# its manifest may give this long to drain and then to be ready. svc hears at
+# once if svcd ends meanwhile.
+const CHANGE_LIMIT_MS: i64 = DRAIN_MS_MAX + HEALTH_MS_MAX + ANSWER_LIMIT_MS
 
 pub fn main(args: Span<StrView>) -> i32
     let inv: Invocation = match parse_invocation(args, DEFAULT_SERVICES_DIR)
@@ -49,7 +55,7 @@ pub fn main(args: Span<StrView>) -> i32
         Err(e) =>
             let why: String = e.describe()
             eprint("svc: {why.as_view()}\n{USAGE_REHEARSE}\n{USAGE_SWAP}\n")
-            eprint("{USAGE_RESTART}\n{USAGE_STOP}\n{USAGE_STATUS}\n")
+            eprint("{USAGE_RESTART}\n{USAGE_START}\n{USAGE_LIST}\n{USAGE_ENABLE}\n")
             eprint("{USAGE_HANDOVER}\n{USAGE_ROLLBACK}\n")
             return EXIT_USAGE
     var msg: Message = Message.new(MSG_REQUEST)
@@ -65,7 +71,7 @@ pub fn main(args: Span<StrView>) -> i32
     let svcd: CapHandle = match service_connect_within(name.as_view(), patience)
         Ok(channel) => channel
         Err(e) => return refused_by(name.as_view(), e)
-    match ask(@svcd, @&msg)
+    match ask(@svcd, @&msg, answer_limit(inv.request.action))
         Ok(_) => pass
         Err(e) =>
             eprint("svc: {name.as_view()} did not answer: {e.name()}\n")
@@ -84,18 +90,29 @@ fn refused_by(name: StrView, e: Errno) -> i32
             eprint("svc: cannot reach {name}: {e.name()}\n")
             EXIT_NO_ANSWER
 
-# Send `msg` to `svcd` and wait for the verdict, which replaces it. svcd
+# How long svcd may take to answer a request for `action`.
+fn answer_limit(action: Action) -> Duration
+    match action
+        Start | Stop | Restart | Enable | Disable => duration_ms(CHANGE_LIMIT_MS)
+        Rehearse | Swap | Status | List | Handover | Rollback => duration_ms(ANSWER_LIMIT_MS)
+
+# Send `msg` to `svcd`, print each body message as it comes and wait for the
+# verdict, which replaces `msg`: `limit` for each of them. svcd
 # answers a client it refuses before reading its request and hangs up, so
 # the send may find nobody there while the verdict is already here.
-fn ask(svcd: @CapHandle, msg: @&Message) -> Result<(), Errno>
+fn ask(svcd: @CapHandle, msg: @&Message, limit: Duration) -> Result<(), Errno>
     match send(svcd, msg)
         Ok(_) => pass
         Err(e) =>
             match e
                 Pipe => pass
                 _ => return Err(e)
-    let _ = recv_within(svcd, msg, duration_ms(ANSWER_LIMIT_MS))?
-    Ok(())
+    loop
+        let _ = recv_within(svcd, msg, limit)?
+        if msg.msg_type() != MSG_BODY
+            return Ok(())
+        let lines: StrView = msg.text().unwrap_or("")
+        print("{lines}")
 
 fn exit_of(outcome: Option<Outcome>) -> i32
     match outcome

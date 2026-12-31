@@ -20,7 +20,14 @@
 # (src/svc_order.ritz). One in a dependency cycle, or naming a service that
 # has no manifest, is named on the console and never started. A crash or a
 # restart leaves the services that depend on it running. Each service's
-# state moves by src/svc_state.ritz's table.
+# state moves by src/svc_state.ritz's table. A disabled one
+# (src/svc_enabled.ritz) is started only when a client or a dependant asks.
+#
+# A stop, and a restart, first tell a ready service with a control page to
+# Drain, and end its job once it says Drained, refuses, or has had its
+# manifest's `drain_ms`. svcd goes on with everything else meanwhile, and
+# answers a start, a stop or a restart when its services get there
+# (src/svc_change.ritz).
 #
 # A manifest svcd can't parse, or one asking for a kind svcd holds none
 # of, is refused and named on the console; the other services start. A
@@ -39,7 +46,8 @@
 #
 # svcd serves `svcd.admin` (src/svc_admin.ritz, src/svcd_admin.ritz) and
 # carries out the requests `svc` sends there one at a time. A client needs a
-# capability to connect, and the swap right in it to be heard. A rehearsal
+# capability to connect, and the right its request takes in it. The next
+# change to a service waits for the one under way. A rehearsal
 # (src/svcd_trial.ritz) starts svcd's copy of the candidate
 # binary in a sandbox job of its own, with a copy of the live service's
 # state when asked, and records the copy's verdict in a ledger. A swap's
@@ -68,8 +76,7 @@
 # a crash with reason `memory`; `svc status` (src/svc_status.ritz) says so,
 # and what the job holds.
 #
-# A restart ends the service's job and
-# starts it again at once, outside the crash budget. A restart's or a
+# A restart starts the service again outside the crash budget. A restart's or a
 # swap's binary is started only if its signature chains to a trusted root
 # (src/svc_trust.ritz); svcd starts its own copy of the bytes it checked, so
 # the file can't change between the check and the start.
@@ -109,8 +116,8 @@ import ritzlib.span { Span, span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.svc_control {
-    ADOPT_FLAG, ADOPT_STEPS, CONTROL_FLAG, ControlOp, ControlRefusal, FREEZE_STEPS, LAPS_MAX,
-    STANDBY_FLAG,
+    ADOPT_FLAG, AnswerError, ADOPT_STEPS, CONTROL_FLAG, ControlOp, ControlRefusal, FREEZE_STEPS,
+    LAPS_MAX, STANDBY_FLAG,
 }
 import ritzlib.time { duration_ms, sleep_ms }
 import svc_admin { admin_service }
@@ -125,9 +132,12 @@ import svc_restart { RestartPolicy, Restarts, Verdict, restarts_new }
 import svc_state { Effect, Event, Reason, State, Step }
 import svc_swap { Asker, SwapOutcome, WATCH_MS, WatchWindow, swap_record, watch_none }
 import svc_status {
-    ExitReason, KILLED_STATUS, LastExit, StatusFacts, exit_reason, status_line,
+    ExitReason, KILLED_STATUS, LastExit, LiveRun, StatusFacts, Why, exit_reason, list_line,
+    status_body,
 }
-import svc_rehearse { Action, Clearance, Ledger, Outcome, Request, ledger_new }
+import svc_change { StartProgress, StopPlan, StopStep, start_progress, stop_plan }
+import svc_enabled { Enabled }
+import svc_rehearse { Action, Clearance, EnableAsk, Ledger, Outcome, Request, ledger_new }
 import svcd_trial {
     Candidate, ControlShm, CopyError, Finish, SchemaError, StateCopy, STATE_COPY_BYTES,
     check_schema, control_new, start_candidate,
@@ -141,7 +151,11 @@ import lib.session_grants {
     source_rights,
 }
 import svcd_blackout { Budget, CPU0_STEAL_FILE, Fastest, steal_total_ns, stolen_us }
-import svcd_admin { AdminRequest, Callers, answer, callers_new }
+import svcd_admin { AdminRequest, Callers, answer, callers_new, refusal_of, send_body }
+import svc_numbers { Numbers, numbers_new }
+import svc_store {
+    EnableStore, Lasting, RecordError, load_numbers, numbers_path, save_numbers, var_is_kept,
+}
 import svcd_wake { earliest, park_ms }
 import svcd_overlap {
     Handoff, HandoffError, HandoverError, KernelRegistry, StandbyFault, drain,
@@ -158,8 +172,8 @@ const USERS_JOB_SEED: i64 = 1
 const SEAT_JOB_SEED: i64 = 2
 # The exit code svcd records for a service whose exit it could not collect.
 const EXIT_LOST: i32 = -1
-# How often svcd looks for Ready on the page of a service starting.
-const READY_POLL_MS: i64 = 20
+# How often svcd looks at the page of a service for its Ready or its Drained.
+const PAGE_POLL_MS: i64 = 20
 
 # What svcd can give: the job it makes service jobs under, and the one
 # handle of each kind a manifest may grant.
@@ -203,26 +217,6 @@ impl Holdings
             Gpu => self.gpu
             Audio => self.audio
             Wifi => self.wifi
-
-# Why svcd did not restart a service it was asked to.
-enum RestartError
-    NoCopy(BinaryError)         # no verified copy of the binary to start
-    NotStarted                  # stopped, and the start failed: svcd retries it
-    Unended                     # its job would not end, so nothing was started beside it
-
-impl RestartError
-    fn describe(self: @RestartError, name: StrView, binary: StrView) -> String
-        match *self
-            NoCopy(e) => e.describe(binary)
-            NotStarted =>
-                var out: String = string_new()
-                format_into(@&out, "{name} did not start from {binary}")
-                out
-            Unended =>
-                var out: String = string_new()
-                format_into(@&out, "{name} failed: its job would not end, ")
-                format_into(@&out, "so {binary} was not started beside it")
-                out
 
 # What a seed is for.
 enum SeedKind
@@ -314,15 +308,32 @@ struct Running
     job: Job
     control: Option<ControlShm>
 
+# A service told to finish before its job is ended.
+struct Draining
+    seq: Option<u32>            # the Drain on its page; None while a Ping holds the page
+    until_ms: i64               # when it is ended all the same
+
+# How a service that is to stop is ended.
+enum Leave
+    Drained                     # once it has finished, or its drain_ms is over
+    AtOnce
+
 # A service: what it runs, the state it is in, and what svcd knows of its
 # runs.
 struct Service
     current: Build              # the build it runs
     previous: Option<Build>     # the build before its last swap, kept to roll back to
+    next_copy: Option<String>   # svcd's copy of a binary, which its next start runs
+    enabled: Enabled            # whether it starts at boot
     state: State
+    since_ms: i64               # when it came to that state
     running: Option<Running>    # set while its program runs
+    run_since_ms: i64           # when that program became the service's
+    draining: Option<Draining>  # while Stopping: what it was told and until when
     held_by: Option<i64>        # while Waiting: the dependency it waits for
     restarts: Restarts
+    crash_restarts: i64         # how often svcd started it again after a crash
+    start_error: Option<String> # why its last start failed, when it did
     copies: i64                 # how many copies svcd has made, to name the next
     fastest: Fastest            # the fastest speed reference its live swaps' CPUs read
     last_exit: Option<LastExit> # how its last run ended
@@ -359,14 +370,27 @@ impl Service
     fn copy_binary(self: @Service, binary: StrView) -> Result<BinaryCopy, BinaryError>
         verified_copy(self.name(), self.copies + 1, binary)
 
-    # Run the service from `copy`, made by copy_binary, from now on.
-    fn take_copy(self: @&Service, copy: BinaryCopy)
-        self.set_binary(Some(copy.path))
+    # Have the service's next start run `copy`, made by copy_binary, and each
+    # start after it. The build it runs keeps its file until then.
+    fn stage(self: @&Service, copy: BinaryCopy)
+        self.drop_staged()
+        self.next_copy = Some(copy.path)
         self.copies += 1
+
+    fn drop_staged(self: @&Service)
+        match replace_value<Option<String>>(@&self.next_copy, None)
+            Some(path) => drop_copy(path.as_view())
+            None => pass
+
+    fn take_staged(self: @&Service)
+        match replace_value<Option<String>>(@&self.next_copy, None)
+            Some(path) => self.set_binary(Some(path))
+            None => pass
 
     # Run `next`, a swap's build, from now on, keeping the build it ran to
     # roll back to and opening the watch window; the build kept before goes.
     fn install(self: @&Service, next: Build, now_ms: i64)
+        self.drop_staged()
         if next.binary.is_some()
             self.copies += 1
         let replaced: Build = replace_value<Build>(@&self.current, next)
@@ -423,17 +447,67 @@ impl Service
 
     # Move by `event`, ending the job where the new state calls for it.
     fn step(self: @&Service, event: Event, now_ms: i64)
+        match self.enter(event, now_ms)
+            EndJob => self.end_running(now_ms)
+            Spawn | Nothing => pass
+
+    # Move by `event`: what is left for the caller to do.
+    fn enter(self: @&Service, event: Event, now_ms: i64) -> Effect
         let from: State = self.state
         let next: Step = match from.next(event)
             Some(s) => s
             None => unreachable("svcd causes only the events a state allows")
         self.state = next.state
+        self.since_ms = now_ms
         match next.state
             Waiting(_) => pass
             _ => self.held_by = None
-        match next.effect
-            EndJob => self.end_running(now_ms)
-            Spawn | Nothing => pass
+        next.effect
+
+    # Move by `event`, a Stop or a Restart. A ready service with a control
+    # page is told to Drain and look_at_drain ends it; any other ends now.
+    fn wind_down(self: @&Service, event: Event, now_ms: i64)
+        match self.told_to_drain(now_ms)
+            Some(draining) =>
+                let _ = self.enter(event, now_ms)
+                self.draining = Some(draining)
+            None => self.step(event, now_ms)
+
+    fn told_to_drain(self: @Service, now_ms: i64) -> Option<Draining>
+        match self.state
+            Ready => pass
+            _ => return None
+        let page: ControlShm = self.running?.control?
+        let until_ms: i64 = now_ms + self.manifest().drain_ms
+        Some(Draining { seq: page.ask_drain(), until_ms: until_ms })
+
+    # End a draining service once it has drained or won't, has exited, or is
+    # out of time.
+    fn look_at_drain(self: @&Service, now_ms: i64)
+        let draining: Draining = match self.draining
+            Some(d) => d
+            None => return
+        var running: Running = match self.running
+            Some(r) => r
+            None => return
+        let page: ControlShm = control_of(@running)
+        let seq: Option<u32> = if draining.seq.is_some() then draining.seq else page.ask_drain()
+        self.draining = Some(Draining { seq: seq, until_ms: draining.until_ms })
+        let exited: bool = match running.child.try_wait()
+            Ok(code) => code.is_some()
+            Err(_) => true
+        self.running = Some(running)
+        match answer_to(@page, seq)
+            Some(answered) =>
+                match answered
+                    Ok(_) => print("[svcd] {self.name()} drained\n")
+                    Err(_) => print("[svcd] {self.name()} does not drain\n")
+            None =>
+                if not exited and now_ms < draining.until_ms
+                    return
+                if not exited
+                    print("[svcd] {self.name()} did not drain in time\n")
+        self.end_running(now_ms)
 
     # End the job the service runs in, if it has one, killing its program
     # when the service is being stopped. When the end fails svcd keeps the
@@ -444,6 +518,7 @@ impl Service
         let stopping: bool = match self.state
             Stopping(_) => true
             _ => false
+        self.draining = None
         let running: Running = match self.running
             Some(r) => r
             None =>
@@ -457,6 +532,7 @@ impl Service
             Ok(_) => self.ended(stopping, now_ms)
             Err(_) =>
                 self.state = State.Failed(Reason.Unended)
+                self.since_ms = now_ms
                 self.held_by = None
                 let pid: i32 = running.child.pid()
                 print("[svcd] {self.name()} failed: pid {pid}'s job is held, ")
@@ -483,20 +559,32 @@ impl Service
             Ready | Inactive | Listening => true
             Waiting | Starting | Stopping | Failed => false
 
-    # Stop the service if it runs, and have it start again as soon as its
-    # dependencies let it, outside the crash budget.
-    fn begin_restart(self: @&Service, now_ms: i64)
+    # Stop the service if it runs, as `leave` says, and have it start again as
+    # soon as its dependencies let it, outside the crash budget.
+    fn begin_restart(self: @&Service, leave: Leave, now_ms: i64)
         self.watch.close()
         match self.state
-            Starting | Ready => self.step(Event.Restart, now_ms)
+            Starting | Ready =>
+                match leave
+                    Drained => self.wind_down(Event.Restart, now_ms)
+                    AtOnce => self.step(Event.Restart, now_ms)
             Waiting(_) =>
                 self.step(Event.Stop, now_ms)
                 self.step(Event.Start(now_ms), now_ms)
+            Inactive | Listening | Failed => self.begin_start(now_ms)
+            Stopping(_) => pass
+
+    # Have a service that does not run start as soon as its dependencies let
+    # it, its crashes forgotten if they had failed it. One that runs, or is
+    # about to, is left to it.
+    fn begin_start(self: @&Service, now_ms: i64)
+        self.start_error = None
+        match self.state
             Inactive | Listening => self.step(Event.Start(now_ms), now_ms)
             Failed(_) =>
                 self.restarts = restarts_new()
                 self.step(Event.Start(now_ms), now_ms)
-            Stopping(_) => pass
+            Waiting | Starting | Ready | Stopping => pass
 
     # Handle the program's exit, if it has exited.
     fn poll(self: @&Service, now_ms: i64)
@@ -517,6 +605,7 @@ impl Service
     # says so there; any other once it runs.
     fn launch(self: @&Service, holdings: @Holdings, now_ms: i64)
         self.step(Event.Launch, now_ms)
+        self.take_staged()
         match start_service(holdings, self.manifest(), self.program(), Role.First)
             Ok(running) =>
                 let job_id: u64 = running.job.id().unwrap_or(0)
@@ -527,6 +616,8 @@ impl Service
                     Service => home_log(self.name(), pid)
                     Any => pass
                 self.running = Some(running)
+                self.run_since_ms = now_ms
+                self.start_error = None
                 if supervised
                     self.health = health_new(now_ms, self.manifest().health_ms)
                 else
@@ -534,6 +625,7 @@ impl Service
             Err(e) =>
                 let why: String = e.describe()
                 print("[svcd] {self.name()}: {why.as_view()}\n")
+                self.start_error = Some(why)
                 if e.is_refusal()
                     self.step(Event.GiveUp(Reason.Refused), now_ms)
                 else
@@ -565,7 +657,7 @@ impl Service
 
     # When check_health has something to look at next; None for a service
     # running without a control page, or not running. Ready is looked for
-    # every READY_POLL_MS while it starts.
+    # every PAGE_POLL_MS while it starts.
     fn health_due_ms(self: @Service, now_ms: i64) -> Option<i64>
         let running: Running = match self.running
             Some(r) => r
@@ -573,23 +665,16 @@ impl Service
         if running.control.is_none()
             return None
         match self.state
-            Starting => earliest(Some(self.health.due_ms()), Some(now_ms + READY_POLL_MS))
+            Starting => earliest(Some(self.health.due_ms()), Some(now_ms + PAGE_POLL_MS))
             _ => Some(self.health.due_ms())
 
-    # What `svc status` says of the service now.
-    fn status_facts(self: @Service) -> StatusFacts
-        var facts = StatusFacts {
-            state: self.state.word(), pid: None, job: None, usage: None,
-            last_exit: self.last_exit, memory_hits: self.memory_hits,
-        }
-        match self.running
-            Some(running) =>
-                facts.pid = Some(running.child.pid())
-                facts.job = running.job.id().ok()
-                facts.usage = usage_of(@running.job)
-                facts.memory_hits += oom_kills_in(facts.usage)
-            None => pass
-        facts
+    # The run of the service's program, as `svc status` tells it.
+    fn live_run(self: @Service, now_ms: i64) -> Option<LiveRun>
+        let running: Running = self.running?
+        Some(LiveRun {
+            pid: running.child.pid(), job: running.job.id().ok(),
+            uptime_ms: now_ms - self.run_since_ms, usage: usage_of(@running.job),
+        })
 
     # Wait for service `on`, named `dependency`.
     fn wait_for(self: @&Service, on: i64, dependency: StrView)
@@ -636,10 +721,15 @@ impl Service
         match self.restarts.on_crash(now_ms)
             RestartAfter(ms) =>
                 print("[svcd] restarting {self.name()} in {ms} ms\n")
+                self.crash_restarts += 1
                 self.step(Event.Retry(now_ms + ms), now_ms)
             Failed =>
                 print("[svcd] {self.name()} failed: too many crashes in ten minutes\n")
                 self.step(Event.GiveUp(Reason.Crashes), now_ms)
+
+# The service's answer on `page` to the request `seq`; None until it answers.
+fn answer_to(page: @ControlShm, seq: Option<u32>) -> Option<Result<u64, AnswerError>>
+    page.view().answer_of(seq?)
 
 # What job `job` holds now; None when its counters can't be read.
 fn usage_of(job: @Job) -> Option<JobUsage>
@@ -940,22 +1030,47 @@ fn load_manifest(dir: StrView, file: StrView) -> Option<Manifest>
 # The services together
 # ============================================================================
 
+# What a start under way was asked as.
+enum StartKind
+    Start
+    Restart
+
+# A start or a restart whose service is not ready yet.
+struct StartUnderway
+    caller: CapHandle           # owed the verdict
+    service: i64
+    kind: StartKind
+    others: Vec<i64>            # the services set going with it
+    done: String                # what the request did already, for the verdict
+
+# A stop whose services have not all ended.
+struct StopUnderway
+    caller: CapHandle           # owed the verdict
+    service: i64
+    plan: StopPlan
+    done: String                # what the request did already, for the verdict
+
 # The services svcd supervises, how they depend on each other, and what it
 # can give them. A service has the same place in `services` and `graph`.
 struct Supervisor
     holdings: Holdings
     graph: Graph
     services: Vec<Service>
+    numbers: Numbers            # what a grant word for one service names it by
+    enables: EnableStore        # the records of which start at boot
+    starts: Vec<StartUnderway>
+    stops: Vec<StopUnderway>
 
-# The services with a manifest in `dir`: those that may start are waiting
-# to, and the others are failed and named on the console.
+# The services with a manifest in `dir`: those that are enabled are waiting to
+# start, and those that never can are failed and named on the console.
 fn supervisor_new(dir: StrView, holdings: Holdings) -> Supervisor
     var found: Manifests = load_manifests(dir)
     let graph: Graph = graph_new(@found.supervised, @found.kernel)
+    let enables = EnableStore.system(dir)
     var services: Vec<Service> = vec_new<Service>()
     while found.supervised.len() > 0
         let i: i64 = services.len()
-        var service: Service = service_new(found.supervised.remove(0))
+        var service: Service = service_new(found.supervised.remove(0), @enables)
         let missing: [String] = graph.missing_wants(i)
         for m in 0..missing.len
             let wanted: StrView = missing[m].as_view()
@@ -965,9 +1080,16 @@ fn supervisor_new(dir: StrView, holdings: Holdings) -> Supervisor
                 let why: String = fault.describe()
                 print("[svcd] {service.name()} not started: {why.as_view()}\n")
                 service.step(Event.GiveUp(Reason.Dependencies), 0)
-            None => service.step(Event.Start(0), 0)
+            None =>
+                if service.enabled.on
+                    service.step(Event.Start(0), 0)
+                else
+                    print("[svcd] {service.name()} is disabled\n")
         services.push(service)
-    Supervisor { holdings: holdings, graph: graph, services: services }
+    Supervisor {
+        holdings: holdings, graph: graph, services: services, numbers: numbers_new(),
+        enables: enables, starts: vec_new<StartUnderway>(), stops: vec_new<StopUnderway>(),
+    }
 
 impl Supervisor
     fn find(self: @Supervisor, name: StrView) -> Option<i64>
@@ -975,6 +1097,24 @@ impl Supervisor
             if self.services[i].name().eq(name)
                 return Some(i)
         None
+
+    # Give each service its number: the one an earlier svcd of this boot
+    # kept in `dir`'s file, or a new one. When that file can't be read no
+    # service has one, so a right on one service is a right on none.
+    fn number_services(self: @&Supervisor, dir: StrView)
+        if not dir.starts_with("/")
+            return
+        let path: String = numbers_path(dir)
+        match load_numbers(path.as_view())
+            Ok(kept) => self.numbers = kept
+            Err(e) =>
+                print("[svcd] no service numbers: {path.as_view()}: {e.name()}\n")
+                return
+        for i in 0..self.services.len()
+            let _ = self.numbers.assign(self.services[i].name())
+        match save_numbers(path.as_view(), @self.numbers)
+            Ok(_) => pass
+            Err(e) => print("[svcd] could not keep {path.as_view()}: {e.name()}\n")
 
     fn states(self: @Supervisor) -> Vec<State>
         var states: Vec<State> = vec_new<State>()
@@ -995,6 +1135,7 @@ impl Supervisor
                     self.services[i].poll(now_ms)
                     self.services[i].check_health(now_ms)
                     self.services[i].look_at_watch(now_ms)
+                Stopping(_) => self.services[i].look_at_drain(now_ms)
                 _ => pass
 
     # Start service `i` if its dependencies let it.
@@ -1008,19 +1149,25 @@ impl Supervisor
                     print("[svcd] {self.graph.name(i)} starts without {wanted}, which failed\n")
                 self.services[i].launch(@self.holdings, now_ms)
             Held(on) => self.services[i].wait_for(on, self.graph.name(on))
-            Unstarted(on) => self.start_inactive(on, now_ms)
+            Unstarted(on) =>
+                let _ = self.start_inactive(on, now_ms)
             Broken(on) =>
                 let required: StrView = self.graph.name(on)
                 print("[svcd] {self.graph.name(i)} failed: requires {required}, which failed\n")
                 self.services[i].step(Event.GiveUp(Reason.Requires(on)), now_ms)
 
-    # Set going each inactive service a start of service `i` takes with it.
-    fn start_inactive(self: @&Supervisor, i: i64, now_ms: i64)
+    # Set going each inactive service a start of service `i` takes with it:
+    # those it set going.
+    fn start_inactive(self: @&Supervisor, i: i64, now_ms: i64) -> Vec<i64>
         let taken: Vec<i64> = self.graph.start_set(i)
+        var going: Vec<i64> = vec_new<i64>()
         for t in 0..taken.len()
             match self.services[taken[t]].state
-                Inactive => self.services[taken[t]].step(Event.Start(now_ms), now_ms)
+                Inactive =>
+                    self.services[taken[t]].step(Event.Start(now_ms), now_ms)
+                    going.push(taken[t])
                 _ => pass
+        going
 
     # Every service has done its part of the system's start (Service.is_up).
     fn all_up(self: @Supervisor) -> bool
@@ -1029,8 +1176,8 @@ impl Supervisor
                 return false
         true
 
-    # When the next waiting service may start, or a running one's health
-    # is next to look at. One held by a dependency moves in the round that
+    # When the next waiting service may start, or the page of a running or a
+    # draining one is next to look at. One held by a dependency moves in the round that
     # settles it, so it has no time of its own.
     fn due_ms(self: @Supervisor, now_ms: i64) -> Option<i64>
         let states: Vec<State> = self.states()
@@ -1042,26 +1189,221 @@ impl Supervisor
                         Held(_) => pass
                         _ => due = earliest(due, Some(at_ms))
                 Starting | Ready => due = earliest(due, self.services[i].health_due_ms(now_ms))
+                Stopping(_) => due = earliest(due, Some(now_ms + PAGE_POLL_MS))
                 _ => pass
         due
 
-    # Stop service `i`, after every active service that requires it: the
-    # names of those that were active, in the order they stopped.
-    fn stop(self: @&Supervisor, i: i64, now_ms: i64) -> String
+    # The services a change is under way to, which the next change waits for.
+    fn busy(self: @Supervisor) -> Vec<String>
+        var names: Vec<String> = vec_new<String>()
+        for i in 0..self.services.len()
+            if self.is_changing(i)
+                names.push(string_from(self.graph.name(i)))
+        names
+
+    fn is_changing(self: @Supervisor, i: i64) -> bool
+        for s in 0..self.starts.len()
+            if self.starts[s].service == i
+                return true
+        for s in 0..self.stops.len()
+            if self.stops[s].plan.holds(i)
+                return true
+        false
+
+    # Start service `at` with what it requires and wants, and answer `caller`
+    # once it is ready. `done` opens the verdict.
+    fn start(self: @&Supervisor, at: i64, caller: CapHandle, done: String, now_ms: i64)
+        self.services[at].begin_start(now_ms)
+        self.await_start(at, caller, StartKind.Start, done, now_ms)
+
+    fn await_start(
+        self: @&Supervisor, at: i64, caller: CapHandle, kind: StartKind, done: String, now_ms: i64,
+    )
+        let others: Vec<i64> = self.start_inactive(at, now_ms)
+        self.starts.push(StartUnderway {
+            caller: caller, service: at, kind: kind, others: others, done: done,
+        })
+
+    # Stop service `at`, after every active service that requires it, and
+    # answer `caller` once its job has ended. `done` opens the verdict.
+    fn stop(self: @&Supervisor, at: i64, caller: CapHandle, done: String)
         let states: Vec<State> = self.states()
-        let stops: Vec<i64> = self.graph.stop_order(i, @states)
-        var stopped: String = string_new()
-        for s in 0..stops.len()
-            let at: i64 = stops[s]
-            if states[at].is_active()
-                if stopped.len() > 0
-                    stopped.push_str(", ")
-                stopped.push_str(self.graph.name(at))
-            self.services[at].watch.close()
-            match states[at]
-                Inactive => pass
-                _ => self.services[at].step(Event.Stop, now_ms)
-        stopped
+        let plan: StopPlan = stop_plan(self.graph.stop_order(at, @states))
+        self.stops.push(StopUnderway { caller: caller, service: at, plan: plan, done: done })
+
+    # Move the starts and stops under way on, and answer those that are done.
+    fn carry_on(self: @&Supervisor, now_ms: i64)
+        var s: i64 = 0
+        while s < self.stops.len()
+            if self.go_on_stopping(s, now_ms)
+                let _ = self.stops.remove(s)
+            else
+                s += 1
+        s = 0
+        while s < self.starts.len()
+            if self.is_start_over(@self.starts[s], now_ms)
+                let _ = self.starts.remove(s)
+            else
+                s += 1
+
+    # Take the stop `s` as far as it goes now: true once it is over and
+    # answered.
+    fn go_on_stopping(self: @&Supervisor, s: i64, now_ms: i64) -> bool
+        loop
+            let states: Vec<State> = self.states()
+            match self.stops[s].plan.next(@states)
+                Wait => return false
+                Stop(i) =>
+                    self.services[i].watch.close()
+                    self.services[i].wind_down(Event.Stop, now_ms)
+                Unended(i) =>
+                    var why: String = self.stops[s].done.clone()
+                    format_into(@&why, "{self.graph.name(i)} did not stop: its job would not end")
+                    answer(@self.stops[s].caller, Outcome.Failed, why.as_view())
+                    return true
+                Done =>
+                    self.answer_stopped(@self.stops[s])
+                    return true
+
+    # Answer a stop that is done, after a line for each other service that
+    # stopped with it.
+    fn answer_stopped(self: @Supervisor, stop: @StopUnderway)
+        let name: StrView = self.graph.name(stop.service)
+        var others: String = string_new()
+        var ran: bool = false
+        for i in 0..stop.plan.stopped.len()
+            let service: i64 = stop.plan.stopped[i]
+            if service == stop.service
+                ran = true
+            else
+                format_into(@&others, "stopped {self.graph.name(service)}\n")
+        # A caller that has left misses its body as it does its verdict.
+        let _ = send_body(@stop.caller, others.as_view())
+        var detail: String = stop.done.clone()
+        if ran
+            format_into(@&detail, "stopped {name}")
+        else
+            format_into(@&detail, "{name} was not running")
+        answer(@stop.caller, Outcome.Passed, detail.as_view())
+
+    # Whether `start` is over, its caller answered.
+    fn is_start_over(self: @Supervisor, start: @StartUnderway, now_ms: i64) -> bool
+        let service: @Service = @self.services[start.service]
+        match start_progress(service.state)
+            Underway => return false
+            Up => self.answer_started(start)
+            Down => self.answer_not_started(start, now_ms)
+        true
+
+    # Answer a start whose service is ready, after a line for each service set
+    # going with it.
+    fn answer_started(self: @Supervisor, start: @StartUnderway)
+        var others: String = string_new()
+        for i in 0..start.others.len()
+            format_into(@&others, "started {self.graph.name(start.others[i])}\n")
+        # A caller that has left misses its body as it does its verdict.
+        let _ = send_body(@start.caller, others.as_view())
+        let service: @Service = @self.services[start.service]
+        var detail: String = start.done.clone()
+        let verb: StrView = match start.kind
+            Start => "started"
+            Restart => "restarted"
+        format_into(@&detail, "{verb} {service.name()}")
+        match service.running
+            Some(running) =>
+                format_into(@&detail, " pid {running.child.pid()} from {service.program()}")
+            None => pass
+        answer(@start.caller, Outcome.Passed, detail.as_view())
+
+    fn answer_not_started(self: @Supervisor, start: @StartUnderway, now_ms: i64)
+        var detail: String = start.done.clone()
+        format_into(@&detail, "{self.graph.name(start.service)} did not start: ")
+        match self.why(start.service, now_ms)
+            Some(why) =>
+                let said: String = why.describe()
+                detail.push_str(said.as_view())
+            None => detail.push_str("it stopped before it was ready")
+        match @self.services[start.service].start_error
+            Some(e) => format_into(@&detail, " ({e.as_view()})")
+            None => pass
+        answer(@start.caller, Outcome.Failed, detail.as_view())
+
+    # Why service `i` waits or has failed; None when it does neither.
+    fn why(self: @Supervisor, i: i64, now_ms: i64) -> Option<Why>
+        match self.services[i].state
+            Waiting(at_ms) =>
+                match self.services[i].held_by
+                    Some(on) => Some(Why.WaitsFor(string_from(self.graph.name(on))))
+                    None => if at_ms > now_ms then Some(Why.StartsIn(at_ms - now_ms)) else None
+            Failed(reason) => Some(self.failure(i, reason))
+            Inactive | Listening | Starting | Ready | Stopping => None
+
+    fn failure(self: @Supervisor, i: i64, reason: Reason) -> Why
+        match reason
+            Dependencies =>
+                match self.graph.fault(i)
+                    Some(fault) => Why.NeverStarts(fault.describe())
+                    None => unreachable("only a fault fails a service for its dependencies")
+            Requires(on) => Why.Requires(string_from(self.graph.name(on)))
+            Refused => Why.Refused
+            Crashes => Why.Crashes
+            NoRestart => Why.NoRestart
+            Unended => Why.Unended
+
+    # What `svc status` says of service `i` now.
+    fn status_facts(self: @Supervisor, i: i64, now_ms: i64) -> StatusFacts
+        let service: @Service = @self.services[i]
+        let run: Option<LiveRun> = service.live_run(now_ms)
+        var hits: u64 = service.memory_hits
+        match run
+            Some(live) =>
+                hits += oom_kills_in(live.usage)
+            None => pass
+        let start_error: Option<String> = match @service.start_error
+            Some(e) => Some(e.clone())
+            None => None
+        var requires: Vec<String> = vec_new<String>()
+        let required: Vec<i64> = self.graph.requirements(i)
+        for r in 0..required.len()
+            let on: i64 = required[r]
+            var line: String = string_new()
+            format_into(@&line, "{self.graph.name(on)}: {self.services[on].state.word()}")
+            requires.push(line)
+        StatusFacts {
+            state: service.state.word(), since_ms: now_ms - service.since_ms,
+            why: self.why(i, now_ms), start_error: start_error, manifest: service.manifest().layer,
+            run: run, requires: requires, restarts: service.crash_restarts,
+            last_exit: service.last_exit, memory_hits: hits,
+        }
+
+    # A line for each service, in the manifests' order.
+    fn list(self: @Supervisor, now_ms: i64) -> String
+        var out: String = string_new()
+        for i in 0..self.services.len()
+            let service: @Service = @self.services[i]
+            let line: String = list_line(
+                service.name(), service.state.word(), @service.enabled, now_ms - service.since_ms,
+            )
+            out.push_str(line.as_view())
+        out
+
+    # Record whether service `at` starts at boot: what was done, for the
+    # verdict.
+    fn record_enabled(
+        self: @&Supervisor, at: i64, on: bool, lasting: Lasting,
+    ) -> Result<String, RecordError>
+        let name: StrView = self.graph.name(at)
+        self.enables.record(name, on, lasting)?
+        let by_default: bool = self.services[at].manifest().enabled
+        self.services[at].enabled = self.enables.read(name, by_default)
+        let lasts: bool = match lasting
+            UntilReboot => false
+            Always => var_is_kept()
+        var done: String = string_new()
+        format_into(@&done, "{name} is {self.services[at].enabled.word()}")
+        if not lasts
+            done.push_str(" until reboot")
+        Ok(done)
 
 # ============================================================================
 # Rehearsals and swaps
@@ -1083,9 +1425,10 @@ struct Desk
     ledger: Ledger
     trials: Vec<Trial>
 
-# Move the requests on: finish the rehearsal in flight, or take the next
-# one.
+# Move the requests on: the starts and stops under way, then the rehearsal in
+# flight or the next request.
 fn serve_requests(desk: @&Desk, sup: @&Supervisor, now_ms: i64)
+    sup.carry_on(now_ms)
     if desk.trials.len() > 0
         let ended: Option<Finish> = desk.trials[0].candidate.poll(now_ms)
         match ended
@@ -1094,9 +1437,15 @@ fn serve_requests(desk: @&Desk, sup: @&Supervisor, now_ms: i64)
                 end_rehearsal(desk, @trial, finish)
             None => pass
         return
-    let asked: AdminRequest = match desk.callers.next()
-        Some(a) => a
+    let busy: Vec<String> = sup.busy()
+    match desk.callers.next(@busy)
+        Some(asked) => serve(desk, sup, asked, now_ms)
         None => return
+    # So a stop with nothing to wait for is answered now.
+    sup.carry_on(now_ms)
+
+# Carry out `asked`, or begin to, if its caller may ask it.
+fn serve(desk: @&Desk, sup: @&Supervisor, asked: AdminRequest, now_ms: i64)
     let caller: CapHandle = asked.channel
     let asker: Asker = Asker.Pid(asked.asker)
     let req: Request = match asked.request
@@ -1104,37 +1453,111 @@ fn serve_requests(desk: @&Desk, sup: @&Supervisor, now_ms: i64)
         Err(why) =>
             answer(@caller, Outcome.Refused, why.as_view())
             return
+    let number: Option<u16> = match req.service_name()
+        Some(n) => sup.numbers.service_number(n)
+        None => None
+    match refusal_of(@req, asked.grant, number)
+        Some(why) =>
+            answer(@caller, Outcome.Refused, why.as_view())
+            return
+        None => pass
+    if req.user
+        answer(@caller, Outcome.Refused, "no user services")
+        return
+    match req.service_name()
+        Some(name) => serve_named(desk, sup, @req, caller, asker, name, now_ms)
+        None =>
+            let lines: String = sup.list(now_ms)
+            answer_with_body(caller, lines.as_view(), "services listed")
+
+# Carry out `req`, a request its caller may make, on the service `name`.
+fn serve_named(
+    desk: @&Desk, sup: @&Supervisor, req: @Request, caller: CapHandle, asker: Asker, name: StrView,
+    now_ms: i64,
+)
     match req.action
         Handover =>
-            hand_over(caller, req.service.as_view())
+            hand_over(caller, name)
             return
         _ => pass
-    let at: i64 = match sup.find(req.service.as_view())
+    let at: i64 = match sup.find(name)
         Some(i) => i
         None =>
             var why: String = string_new()
-            format_into(@&why, "svcd supervises no {req.service.as_view()}")
+            format_into(@&why, "svcd supervises no {name}")
             answer(@caller, Outcome.Refused, why.as_view())
             return
     match req.action
         Restart => restart(sup, at, caller, req.binary_path(), now_ms)
-        Stop => stop(sup, at, caller, now_ms)
+        Start =>
+            if not refuse_unstartable(sup, at, caller)
+                sup.start(at, caller, string_new(), now_ms)
+        Stop => sup.stop(at, caller, string_new())
         Status =>
-            let facts: StatusFacts = sup.services[at].status_facts()
-            let line: String = status_line(sup.graph.name(at), @facts)
-            answer(@caller, Outcome.Passed, line.as_view())
+            let facts: StatusFacts = sup.status_facts(at, now_ms)
+            let body: String = status_body(name, @sup.services[at].enabled, @facts)
+            answer_with_body(caller, body.as_view(), name)
+        Enable(ask) => enable(sup, at, caller, ask, now_ms)
+        Disable(ask) => disable(sup, at, caller, ask)
         Rehearse(state) =>
-            match requested_binary(@req, caller)
+            match requested_binary(req, caller)
                 Some(b) =>
                     begin_rehearsal(desk, @sup.services[at], @sup.holdings, caller, b, state)
                 None => pass
         Swap(skip) =>
             let mode: SwapMode = sup.services[at].manifest().swap
-            match asked_swap(@req, caller, asker, skip, mode)
+            match asked_swap(req, caller, asker, skip, mode)
                 Some(swap) => swap_service(desk, sup, at, @swap, now_ms)
                 None => pass
         Rollback => roll_back(sup, at, caller, asker, now_ms)
-        Handover => pass
+        Handover | List => pass
+
+# Answer `caller` with `body`, whole lines, then a verdict that says `detail`.
+fn answer_with_body(caller: CapHandle, body: StrView, detail: StrView)
+    match send_body(@caller, body)
+        Ok(_) => answer(@caller, Outcome.Passed, detail)
+        Err(e) =>
+            var why: String = string_new()
+            format_into(@&why, "the answer was cut short: {e.name()}")
+            answer(@caller, Outcome.Failed, why.as_view())
+
+# `svc enable`: record that service `at` starts at boot, and start it if asked.
+fn enable(sup: @&Supervisor, at: i64, caller: CapHandle, ask: EnableAsk, now_ms: i64)
+    if ask.now and refuse_unstartable(sup, at, caller)
+        return
+    var done: String = match recorded(sup, at, caller, true, ask)
+        Some(d) => d
+        None => return
+    if not ask.now
+        answer(@caller, Outcome.Passed, done.as_view())
+        return
+    done.push_str("; ")
+    sup.start(at, caller, done, now_ms)
+
+# `svc disable`: record that service `at` does not start at boot, and stop it
+# if asked.
+fn disable(sup: @&Supervisor, at: i64, caller: CapHandle, ask: EnableAsk)
+    var done: String = match recorded(sup, at, caller, false, ask)
+        Some(d) => d
+        None => return
+    if not ask.now
+        answer(@caller, Outcome.Passed, done.as_view())
+        return
+    done.push_str("; ")
+    sup.stop(at, caller, done)
+
+# Record whether service `at` is enabled, as `ask` says: what was done, for
+# the verdict. None, once `caller` is told why, when nothing was recorded.
+fn recorded(
+    sup: @&Supervisor, at: i64, caller: CapHandle, on: bool, ask: EnableAsk,
+) -> Option<String>
+    let lasting: Lasting = if ask.until_reboot then Lasting.UntilReboot else Lasting.Always
+    match sup.record_enabled(at, on, lasting)
+        Ok(done) => Some(done)
+        Err(e) =>
+            let why: String = e.describe()
+            answer(@caller, Outcome.Failed, why.as_view())
+            None
 
 # Make the standby server of service name `name` its active one.
 fn hand_over(caller: CapHandle, name: StrView)
@@ -1171,16 +1594,6 @@ fn requested_binary(req: @Request, caller: CapHandle) -> Option<StrView>
     if binary.is_none()
         answer(@caller, Outcome.Refused, "no binary")
     binary
-
-# Stop service `at` and what requires it, and answer `caller`.
-fn stop(sup: @&Supervisor, at: i64, caller: CapHandle, now_ms: i64)
-    let stopped: String = sup.stop(at, now_ms)
-    var detail: String = string_new()
-    if stopped.len() > 0
-        format_into(@&detail, "stopped {stopped.as_view()}")
-    else
-        format_into(@&detail, "{sup.graph.name(at)} was not running")
-    answer(@caller, Outcome.Passed, detail.as_view())
 
 # Refuse a swap or rollback of service `at` while svcd holds a job of its
 # that would not end, and say so to `caller`: true when refused. A start or
@@ -1479,9 +1892,9 @@ fn swap_live(
 fn swap_afresh(
     sup: @&Supervisor, at: i64, next: Build, why: StrView, now_ms: i64,
 ) -> String
-    sup.services[at].begin_restart(now_ms)
+    sup.services[at].begin_restart(Leave.AtOnce, now_ms)
     sup.services[at].install(next, now_ms)
-    sup.start_inactive(at, now_ms)
+    let _ = sup.start_inactive(at, now_ms)
     var done: String = string_new()
     let program: StrView = sup.services[at].program()
     format_into(@&done, "{why}, restarting stop-start from {program}")
@@ -1684,6 +2097,7 @@ fn live_swap(
     print("{line.as_view()}")
     home_log(name, new_pid)
     service.running = Some(next)
+    service.run_since_ms = now_ms
     service.health = health_ready(now_ms)
     Ok(SwapTook {
         blackout_us: blackout_us, freeze_us: freeze_us, adopt_us: adopt_us, budget: budget,
@@ -1749,6 +2163,7 @@ fn swap_overlap(
     # The watch window runs from the Activate, so the drain takes nothing from it.
     let active_ms: i64 = now_ms + began.elapsed().as_millis()
     service.running = Some(standby)
+    service.run_since_ms = active_ms
     service.health = health_ready(active_ms)
     service.install(next, active_ms)
     var done: String = string_new()
@@ -1927,66 +2342,47 @@ fn successor_exit(next: @Running) -> Option<i32>
         sleep_ms(SUCCESSOR_EXIT_POLL_MS)
     None
 
-# Restart service `at` now, from `binary` if one is given and its signature
-# holds, and answer `caller`.
+# Restart service `at`, from svcd's copy of `binary` if one is given and its
+# signature holds, and answer `caller` once it is ready again.
 fn restart(sup: @&Supervisor, at: i64, caller: CapHandle, binary: Option<StrView>, now_ms: i64)
     if refuse_unstartable(sup, at, caller)
         return
-    let name: StrView = sup.graph.name(at)
-    var detail: String = string_new()
-    match restart_from(sup, at, binary, now_ms)
-        Ok(restarted) =>
-            match restarted
-                Running(pid) =>
-                    let program: StrView = sup.services[at].program()
-                    format_into(@&detail, "restarted {name} pid {pid} from {program}")
-                Held(on) =>
-                    format_into(@&detail, "{name} starts once {sup.graph.name(on)} is ready")
-            answer(@caller, Outcome.Passed, detail.as_view())
-        Err(e) =>
-            let why: String = e.describe(name, binary.unwrap_or("its binary"))
-            format_into(@&detail, "a restart of {name}: {why.as_view()}")
-            answer(@caller, Outcome.Refused, detail.as_view())
-
-# How a restart left the service.
-enum Restarted
-    Running(i32)                # as this pid
-    Held(i64)                   # stopped, until this service it depends on is ready
-
-# Restart service `at` now, with what a start of it takes, from svcd's
-# verified copy of `binary` if one is given.
-fn restart_from(
-    sup: @&Supervisor, at: i64, binary: Option<StrView>, now_ms: i64,
-) -> Result<Restarted, RestartError>
-    let copy: Option<BinaryCopy> = match binary
+    match binary
         Some(b) =>
             match sup.services[at].copy_binary(b)
-                Ok(c) => Some(c)
-                Err(e) => return Err(RestartError.NoCopy(e))
-        None => None
-    sup.services[at].begin_restart(now_ms)
-    match copy
-        Some(c) => sup.services[at].take_copy(c)
+                Ok(copy) => sup.services[at].stage(copy)
+                Err(e) =>
+                    let why: String = e.describe(b)
+                    var detail: String = string_new()
+                    format_into(@&detail, "a restart of {sup.graph.name(at)}: {why.as_view()}")
+                    answer(@caller, Outcome.Refused, detail.as_view())
+                    return
         None => pass
-    sup.start_inactive(at, now_ms)
-    sup.round(now_ms)
-    if sup.services[at].state.is_unended()
-        return Err(RestartError.Unended)
-    match sup.services[at].running
-        Some(running) => return Ok(Restarted.Running(running.child.pid()))
-        None => pass
-    match sup.services[at].held_by
-        Some(on) => Ok(Restarted.Held(on))
-        None => Err(RestartError.NotStarted)
+    sup.services[at].begin_restart(Leave.Drained, now_ms)
+    sup.await_start(at, caller, StartKind.Restart, string_new(), now_ms)
 
-fn service_new(manifest: Manifest) -> Service
+# A service that does not run, enabled as its record in `enables` or its
+# manifest says.
+fn service_new(manifest: Manifest, enables: @EnableStore) -> Service
+    let enabled: Enabled = enables.read(manifest.name.as_view(), manifest.enabled)
+    match enabled.fault()
+        Some(fault) =>
+            print("[svcd] {manifest.name.as_view()}'s enable record is refused: {fault}\n")
+        None => pass
     Service {
         current: Build { binary: None, manifest: manifest },
         previous: None,
+        next_copy: None,
+        enabled: enabled,
         state: State.Inactive,
+        since_ms: 0,
         running: None,
+        run_since_ms: 0,
+        draining: None,
         held_by: None,
         restarts: restarts_new(),
+        crash_restarts: 0,
+        start_error: None,
         copies: 0,
         fastest: Fastest.new(),
         last_exit: None,
@@ -2026,6 +2422,7 @@ pub fn main(args: Span<StrView>) -> i32
     print("[svcd] supervising {sup.services.len()} service(s)\n")
     serve_admin(dir)
     make_binary_dir()
+    sup.number_services(dir)
     var desk: Desk = Desk {
         callers: callers_new(), ledger: ledger_new(), trials: vec_new<Trial>(),
     }
@@ -2041,7 +2438,8 @@ pub fn main(args: Span<StrView>) -> i32
         var due: Option<i64> = earliest(desk.callers.due_ms(), sup.due_ms(now_ms))
         let rehearsing: bool = desk.trials.len() > 0
         # A request that waits behind no rehearsal is due now.
-        if desk.callers.is_asking() and not rehearsing
+        let busy: Vec<String> = sup.busy()
+        if desk.callers.is_asking(@busy) and not rehearsing
             due = Some(now_ms)
         let clients: Vec<Client> = park(@desk.callers, park_ms(now_ms, due, rehearsing))
         let arrived_ms: i64 = clock.elapsed().as_millis()
