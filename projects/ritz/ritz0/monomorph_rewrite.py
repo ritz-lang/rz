@@ -5,6 +5,7 @@ import copy
 from typing import List
 
 import ritz_ast as rast
+from const_eval import initializer_has_sizeof
 from monomorph_core import NEEDS_DROP, TypeSubstitution, map_child_nodes
 
 class MonoRewriteMixin:
@@ -50,6 +51,13 @@ class MonoRewriteMixin:
                 # whether this module defines it) are not fields.
                 rewritten = copy.copy(item)
                 rewritten.type = self._rewrite_type(item.type)
+                if initializer_has_sizeof(item.value):
+                    rewritten.value = self._rewrite_expr(item.value)
+                new_items.append(rewritten)
+            elif isinstance(item, rast.ConstDef) and initializer_has_sizeof(item.value):
+                # It may size an instance, `sizeof(Box<i64>)`.
+                rewritten = copy.copy(item)
+                rewritten.value = self._rewrite_expr(item.value)
                 new_items.append(rewritten)
             elif isinstance(item, rast.TypeAlias):
                 # An alias of a generic instance names the specialised struct

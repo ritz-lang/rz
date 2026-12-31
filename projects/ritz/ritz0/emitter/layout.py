@@ -365,11 +365,11 @@ class LayoutEmitter:
             # Default fallback
             return (8, 8)
 
-    # Primitive names `sizeof` accepts; their sizes come from
+    # Built-in names `sizeof` accepts; their sizes come from
     # _ritz_type_size_and_align.
     _SIZEOF_PRIMITIVES = frozenset((
         'i8', 'u8', 'i16', 'u16', 'i32', 'u32', 'i64', 'u64',
-        'f32', 'f64', 'bool',
+        'f32', 'f64', 'bool', 'StrView',
         'v2i64', 'v4i32', 'v8i16', 'v16i8', 'v4i64', 'v8i32', 'v16i16', 'v32i8',
     ))
 
@@ -406,7 +406,8 @@ class LayoutEmitter:
 
     def _sizeof_is_value(self, name: str) -> bool:
         return (name in self.locals or name in self.params or name in self.globals
-                or name in self.const_arrays or name in self.constants)
+                or name in self.const_arrays or name in self.const_ritz_types
+                or name in self._declared_globals)
 
     def _sizeof_value_llvm_type(self, name: str) -> Optional[ir.Type]:
         for table in (self.locals, self.params, self.globals, self.const_arrays):
@@ -425,7 +426,7 @@ class LayoutEmitter:
         if isinstance(arg, rast.Ident):
             # A value in scope wins over a type of the same name.
             if self._sizeof_is_value(arg.name):
-                return self.ritz_types.get(arg.name)
+                return self.ritz_types.get(arg.name) or self.const_ritz_types.get(arg.name)
             return rast.NamedType(arg.span, arg.name, [])
         # `sizeof(*u8)` / `sizeof(@Pair)` parse as a deref / borrow of a
         # type name: when the operand is not a value, it's a pointer type.
@@ -434,8 +435,7 @@ class LayoutEmitter:
             return rast.PtrType(arg.span, rast.NamedType(arg.span, 'u8', []), mutable=False)
         # A comparison or `and`/`or` is a bool; _infer_ritz_type gives every
         # BinOp its left operand's type (ritz1's sizeof agrees).
-        if isinstance(arg, rast.BinOp) and arg.op in (
-                '==', '!=', '<', '<=', '>', '>=', 'and', 'or', '&&', '||'):
+        if isinstance(arg, rast.BinOp) and arg.op in self._BOOL_OPS:
             return rast.NamedType(arg.span, 'bool', [])
         return self._infer_ritz_type(arg)
 

@@ -33,6 +33,7 @@ from typing import Dict, List, Set, Tuple, Optional
 import copy
 import dataclasses
 import ritz_ast as rast
+from const_eval import initializer_has_sizeof
 from typed import Typed, typed_of, type_bodies
 from monomorph_core import (  # noqa: F401 -- re-exported: monomorph's public names
     NEEDS_DROP,
@@ -327,6 +328,9 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             # fn names it; unvisited, the global fell back to `i8`.
             if item.type is not None:
                 self._visit_type(item.type)
+            self._visit_initializer(item.value)
+        elif isinstance(item, rast.ConstDef):
+            self._visit_initializer(item.value)
         elif isinstance(item, rast.ImplBlock):
             # Skip generic impl blocks - they're handled during specialization
             if item.type_params:
@@ -335,6 +339,13 @@ class Monomorphizer(MonoInferMixin, MonoRewriteMixin):
             # e.g., impl Drop for String { fn drop() { vec_drop<u8>(...) } }
             for method in item.methods:
                 self._visit_item(method, impl_type_name=item.type_name)
+
+    def _visit_initializer(self, value: Optional[rast.Expr]) -> None:
+        """A const's or a global's value: `sizeof(Box<i64>)` in one may be
+        Box<i64>'s only use."""
+        if initializer_has_sizeof(value):
+            self.var_types = {}
+            self._visit_expr(value)
 
     def _visit_fn(self, item: rast.FnDef, impl_type_name: Optional[str]) -> None:
         """A non-generic fn's (or an instance's) signature and body."""
