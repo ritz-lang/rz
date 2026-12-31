@@ -20,6 +20,7 @@ import klog { klog, klog_dec }
 import io { halt_loop, disable_interrupts, enable_interrupts, interrupts_enabled }
 import serial { StrView, serial_flush }
 import mm.pmm { PAGE_SIZE, pmm_alloc_page, pmm_free_page, pmm_free_low_water, pmm_set_reclaim }
+import mm.space { space_new, spaces_irqsave }
 import mm.vmm {
     vmm_pcid_irqsave,
     PTE_USER, phys_to_virt, vmm_map_page, vmm_create_user_pml4, vmm_switch_pml4,
@@ -49,7 +50,7 @@ import fs.syscall {
     spawn_caps_empty,
     sys_open, fs_process_end, fs_process_ptys, fs_process_start, fs_process_select,
     fs_process_give_stdio, fs_ends_here, fs_gives_stdio_here, fs_settle_parked,
-    fs_procs_irqsave,
+    fs_procs_irqsave, fs_current_table,
 }
 import fs.sysservice { sysfs_service_exited }
 import syscall.runtime.pipe { pipe_changed }
@@ -78,6 +79,7 @@ import proc.table {
     Proc, BLOCK_CHILD, WAIT_ANY_CHILD, PROC_CHILD_EXITED, PROC_CHILD_LIVE, proc_table_reset,
     proc_enter_init, proc_current, proc_current_pid, proc_current_slot,
     proc_set_image_bias, proc_image_bias, proc_set_program, proc_take_program,
+    proc_pml4, proc_set_space, proc_leave_space, proc_set_fds,
     proc_at, proc_is_init, proc_new_child, proc_start, proc_abort_child,
     proc_block, proc_unblock_current, proc_exit_begin, proc_child_status, proc_wait,
     proc_mark_exit, proc_reap_status_current,
@@ -112,7 +114,7 @@ import debug.rdb { RdbError, rdb_attach, rdb_exited, rdb_forget, rdb_traces, rdb
 import cap.table {
     CapTable, cap_process_has, cap_table_alloc, cap_table_free_pid, cap_table_lookup,
     cap_inherit_ambient, cap_seed, cap_may_seed, cap_retire_held_shm,
-    cap_table_get, cap_table_insert, cap_inherits_here, cap_seeds_here, cap_table_frees_here,
+    cap_table_get, cap_table_insert, cap_table_keep, cap_inherits_here, cap_seeds_here, cap_table_frees_here,
     cap_tables_irqsave,
 }
 import cap.types {
@@ -164,6 +166,7 @@ pub fn process_create_init()
     vmm_pcid_irqsave(true)
     cap_tables_irqsave(true)
     fs_procs_irqsave(true)
+    spaces_irqsave(true)
     pmm_set_reclaim(reclaim_frames)
     filefault_init()
     g_kernel_pml4 = vmm_get_current_pml4()
@@ -175,6 +178,8 @@ pub fn process_create_init()
     simd_reset_slot(proc_current_slot())
     if fs_process_start(1) != 0
         klog("[init] No fd table: init cannot open files\n")
+    proc_set_fds(proc_current_slot(), fs_current_table())
+    cap_table_keep(1)
 
 # process_create_init, then start the scheduler's tick on init's
 # kernel stack: run_init, before it jumps to /bin/init.
@@ -216,11 +221,17 @@ fn spawn_undo(slot: i32, parent_pid: u64)
     fs_process_select(parent_pid)
     pipe_changed()
     ptys_changed(held_ptys)
-    if c.pml4 != 0
-        space_free(slot, c.pml4)
+    space_release(slot)
     proc_abort_child(slot)
 
-# Free slot `slot`'s page table, with its file mappings first, then its use
+# Slot `slot`'s process leaves its address space, freed when nobody else is
+# in it. No CPU has it loaded for the process any more.
+fn space_release(slot: i32)
+    match proc_leave_space(slot)
+        Some(pml4) => space_free(slot, pml4)
+        None => pass
+
+# Free slot `slot`'s page table `pml4`, with its file mappings first, then its use
 # of the shared program that table mapped. A table some CPU still runs on is
 # kept, and all of that with it.
 fn space_free(slot: i32, pml4: u64)
@@ -393,8 +404,11 @@ fn spawn_child_begin(
     # table lacks. fs_process_start makes it current: the parent's again
     # straight after.
     let fs_result: i32 = fs_process_start(child_pid)
+    let made: Option<i32> = fs_current_table()
     fs_process_select(parent_pid)
-    if fs_result != 0
+    if fs_result == 0
+        proc_set_fds(slot, made)
+    else
         klog("[spawn_args] No fd table for the child\n")
         cap_table_free_pid(child_pid as u32)
         proc_abort_child(slot)
@@ -419,8 +433,13 @@ fn spawn_child_begin(
     if child_pml4 == 0
         spawn_undo(slot, parent_pid)
         return Errno.NoMem as i64
+    match space_new(child_pml4)
+        Some(space) => proc_set_space(slot, space)
+        None =>
+            let _ = vmm_free_pml4(child_pml4)
+            spawn_undo(slot, parent_pid)
+            return Errno.NoMem as i64
     vmm_resident_bind(child_pml4, proc_account(slot))
-    (*child).pml4 = child_pml4
     slot as i64
 
 # Start `path` as a child of the running process, with `args` (its argv, and
@@ -545,13 +564,12 @@ fn spawn_built(program: StrView, image: @ExecImage, args: @SpawnArgs, plan: @Chi
     let parent: *Proc = proc_current()
     let parent_pid: u64 = parent.pid
     let parent_pml4: u64 = vmm_get_current_pml4()
-    (*parent).pml4 = parent_pml4
     let begun: i64 = spawn_child_begin(parent_pid, plan.kind, plan.stdio, plan.caps, plan.job)
     if begun < 0
         return begun
     let slot: i32 = begun as i32
     let child_pid: u64 = proc_at(slot).pid
-    let child_pml4: u64 = proc_at(slot).pml4
+    let child_pml4: u64 = proc_pml4(slot)
     # The basename is the process's name (/sys/proc/<pid>/name, ps).
     proc_set_name(slot, program)
     # Its arguments, from the same capture its stack gets
@@ -751,7 +769,6 @@ fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32, ns_rights: u32) 
         return Errno.Srch as i64
     let parent_pid: u64 = parent.pid
     let parent_pml4: u64 = vmm_get_current_pml4()
-    (*parent).pml4 = parent_pml4
 
     let begun: i64 = spawn_child_begin(
         parent_pid, ChildCaps.Kernel, None, spawn_caps_empty(), ChildJob.Inherited)
@@ -762,7 +779,7 @@ fn spawn_image(image: Span<u8>, arg0: u64, arg1: u64, cpu: i32, ns_rights: u32) 
 
     # Map in the child's address space; from each page's map on, the
     # child's exit, or spawn_undo, frees it with the page table.
-    vmm_switch_pml4(proc_at(slot).pml4)
+    vmm_switch_pml4(proc_pml4(slot))
     if not spawn_map_image(image)
         vmm_switch_pml4(parent_pml4)
         spawn_undo(slot, parent_pid)
@@ -921,8 +938,8 @@ fn sys_exit_impl(code: i32) -> i64
 # BSP keeps for it is given back there first (exit_bsp_rows): a process that
 # has none of that never leaves its CPU. Never returns.
 fn exit_process(me: *Proc, code: i32)
-    let pml4: u64 = me.pml4
     let slot: i32 = proc_current_slot()
+    let pml4: u64 = proc_pml4(slot)
     # Leave the exiting address space for the kernel's, which stays mapped,
     # before freeing it.
     vmm_switch_pml4(g_kernel_pml4)
@@ -941,14 +958,11 @@ fn exit_process(me: *Proc, code: i32)
 
     # Free its page table and all its user-space pages, on this CPU. Leave the
     # table again first: anything above that slept (an fd flush, a move)
-    # came back through sched_switch_to, which reloads me.pml4, still this
-    # table so pml4_of(pid) answers until here. It runs on the kernel's from
-    # now on: a switch back to it during the free must not load the one
-    # being freed.
-    if pml4 != 0
-        vmm_load_kernel_pml4()
-        me.pml4 = g_kernel_pml4
-        space_free(slot, pml4)
+    # came back through sched_switch_to, which reloads it until the process
+    # leaves its space, so pml4_of(pid) answers until here. From then on a
+    # switch back to it, during the free, loads the kernel's.
+    vmm_load_kernel_pml4()
+    space_release(slot)
 
     # Its CPU time stays with its job once its slot is gone.
     g_jobs.add_cpu_ns(proc_account(slot), proc_own_cpu_ns_now(slot))
@@ -1356,7 +1370,7 @@ pub fn sys_spawn_traced_handler(rdi: u64, rsi: u64, rdx: u64, r10: u64) -> i64
         Some(i) => i
         None => return Errno.Srch as i64
     let parent_pml4: u64 = vmm_get_current_pml4()
-    vmm_switch_pml4(proc_at(slot).pml4)
+    vmm_switch_pml4(proc_pml4(slot))
     let armed: Result<(), RdbError> = rdb_attach(pid, sched_user_entry(slot), proc_image_bias(slot))
     vmm_switch_pml4(parent_pml4)
     match armed

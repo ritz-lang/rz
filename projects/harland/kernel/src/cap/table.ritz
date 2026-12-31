@@ -35,7 +35,8 @@ import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock
 import cap.insert_window { InsertWindow, settle_insert_windows }
 import driver_abi.wait { EVENT_PEER_CLOSE, EVENT_DRIVER_GONE }
 import proc.waitset { shm_latch_create, shm_latch_drop, shm_latch_held, waitset_forget_pid }
-import proc.table { MAX_PROCS, proc_on_cpu }
+import proc.holders { Holders }
+import proc.table { MAX_PROCS, proc_caps, proc_on_cpu, proc_set_caps, proc_slot_of }
 import sync.mbox { MboxMsg, EditChase, MBOX_CAP_INSERT, MBOX_CAP_INSERT_DONE, MBOX_MOVED }
 import sync.mbox { MBOX_CAP_REVOKE, MBOX_CAP_REVOKE_DONE }
 import sync.mbox { mbox_msg, mbox_post, mbox_wait_reply }
@@ -94,6 +95,7 @@ pub struct CapTable
     active_count: u32               # Number of active capabilities
     in_use: bool                    # Whether this table is allocated
     _padding: [3]u8
+    holders: Holders                # the processes that use it; the last frees it
 
 # ============================================================================
 # Global Table Registry
@@ -193,7 +195,16 @@ pub fn cap_table_alloc(pid: u32) -> *CapTable
         table.entries[j] = cap_entry_init()
     # Found by pid only once it is empty.
     atomic_store(@table.pid, pid)
+    cap_table_keep(pid)
     table
+
+# Process `pid`'s Proc points to its table from now on; nothing without
+# either. cap_table_alloc does it for a process that exists: init's table is
+# made before init is.
+pub fn cap_table_keep(pid: u32)
+    match proc_slot_of(pid as u64)
+        Some(at) => proc_set_caps(at, row_of_pid(pid))
+        None => pass
 
 # A free table, in use from now on under a new serial, with no pid yet.
 fn take_free_table() -> *CapTable
@@ -207,17 +218,21 @@ fn take_free_table() -> *CapTable
         cap_table_serials += 1
         cap_tables_count += 1
         found.in_use = true
+        found.holders = Holders.new()
         atomic_store(@found.serial, cap_table_serials)
     spin_unlock(@cap_tables_lock, g)
     found
 
-# Free a capability table when process exits
+# A process using `table` exits: the last to use it frees it. 0, or -1 for
+# none.
 pub fn cap_table_free(table: *CapTable) -> i32
     if table == 0 as *CapTable
         return -1
 
     if not (*table).in_use
         return -1
+    if not table.holders.let_go()
+        return 0
 
     # Its serial goes first: from here on no copy of its entries is written
     # (source_live) and nothing is put into it (table_put). Only its
@@ -370,13 +385,35 @@ fn cap_table_holds_type(table: *CapTable, cap_type: u8) -> bool
         i = i + 1
     return false
 
-# Look up a process's capability table
-pub fn cap_table_get(pid: u32) -> *CapTable
+# The table at `row` if it is `pid`'s, else null.
+fn table_at(row: i32, pid: u32) -> *CapTable
+    let table: *CapTable = live_table(row)
+    if table != null and atomic_load(@table.pid) == pid then table else null
+
+# The row of `pid`'s table, by a search, or None.
+fn row_of_pid(pid: u32) -> Option<i32>
     for i in 0..MAX_CAP_TABLES
-        let table: *CapTable = live_table(i)
-        if table != null and atomic_load(@table.pid) == pid
-            return table
-    null
+        if table_at(i, pid) != null
+            return Some(i)
+    None
+
+# Process `pid`'s capability table, or null: the one its Proc points to, else
+# the one a search finds, for a pid the kernel's own tests give a table.
+pub fn cap_table_get(pid: u32) -> *CapTable
+    let kept: *CapTable = kept_table(pid)
+    if kept != null
+        return kept
+    match row_of_pid(pid)
+        Some(i) => slot(i)
+        None => null
+
+fn kept_table(pid: u32) -> *CapTable
+    let at: i32 = match proc_slot_of(pid as u64)
+        Some(i) => i
+        None => return null
+    match proc_caps(at)
+        Some(row) => table_at(row, pid)
+        None => null
 
 # ============================================================================
 # Capability Operations

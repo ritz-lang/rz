@@ -15,6 +15,7 @@ import fs.vfs {
     O_NONBLOCK, O_CLOEXEC
 }
 import fs.fd { FdKind, FdMemory, FdTable, fd_table_new }
+import proc.holders { Holders }
 import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
 import proc.fwd_kinds { FdClass, OpenBranch, fwd_open_branch_current }
 import fs.pipe { PipeEnd, PipeSide, pipe_create, pipe_reader, pipe_writer, pipe_hold, pipe_release, pipe_read, pipe_write }
@@ -86,7 +87,7 @@ import cap.types { CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_CREATE, CAP_RIGHT_
 # a child) makes a fresh FsProc current; fs_process_end() when it exits
 # closes every fd it left open (flushing writes as sys_close does), frees the
 # FsProc and makes the parent's current again. With several processes
-# runnable, proc/sched.ritz calls fs_process_select(pid) on every
+# runnable, proc/sched.ritz calls fs_select_table on every
 # switch. So the fs layer never asks who is running, and imports nothing from
 # the process layer.
 #
@@ -189,13 +190,14 @@ struct FsProc
     mmap_next: u64          # next kernel-chosen mmap address; 0 = region start
     fds: FdTable<FsFd, KernelHeap>
     parked: ParkedHolds     # holds its closes on an AP left for the BSP
+    holders: Holders        # the processes that use this table; the last frees it
 
 # Live processes at once: proc/table.ritz's MAX_PROCS.
 pub const FS_MAX_PROCS: i32 = 512
 
 var fs_procs: [FS_MAX_PROCS]*FsProc
 # The pid of the process in each fs_procs slot, 0 for a free one. A context
-# switch looks its process up here (fs_process_select), in 4 KiB of pids
+# switch checks its process's row here (fs_select_table), in 4 KiB of pids
 # rather than through every live FsProc.
 var fs_pids: [FS_MAX_PROCS]u64
 # Which slots are taken, and that a taken one's FsProc is not freed: held to
@@ -456,6 +458,7 @@ pub fn fs_process_start(pid: u64) -> i32
     p.parent = fs_current()
     p.mmap_next = 0
     p.parked = ParkedHolds.new()
+    p.holders = Holders.new()
     match fs_take_slot(p)
         Some(slot) =>
             fs_set_current(slot)
@@ -506,12 +509,16 @@ pub fn fs_ends_here() -> bool
 # The current process exits: close every fd it left open, flushing pending
 # writes as sys_close does except that an O_TRUNC fd that wrote nothing
 # leaves its file (see "What close commits") and releasing its pipe ends
-# (fds 0-2 included), free its FsProc and make its parent's current. Returns how many fds it closed, or Errno.Srch if none is
-# current.
+# (fds 0-2 included), free its FsProc and make its parent's current. A table
+# someone else still holds stays as it is. Returns how many fds it closed, or
+# Errno.Srch if none is current.
 pub fn fs_process_end() -> i32
     let p: *FsProc = fs_current_proc()
     if p == 0 as *FsProc
         return Errno.Srch as i32
+    if not p.holders.let_go()
+        fs_set_current(p.parent)
+        return 0
     let _ = p.parked.settle(pool_fd_release, live_let_go)
     var closed: i32 = 0
     for fd in 0..p.fds.cap()
@@ -546,6 +553,21 @@ pub fn fs_process_select(pid: u64) -> i32
         None =>
             fs_set_current(-1)
             Errno.Srch as i32
+
+# fs_process_select for process `pid`, whose Proc keeps its table's row: what
+# every context switch does, so it searches nothing. A row that is another
+# process's by now is none.
+pub fn fs_select_table(row: Option<i32>, pid: u64)
+    match row
+        Some(slot) =>
+            let own: bool = atomic_load(@fs_pids[slot]) == pid
+            fs_set_current(if own then slot else -1)
+        None => fs_set_current(-1)
+
+# The current fd table's row, for its process's Proc to keep.
+pub fn fs_current_table() -> Option<i32>
+    let row: i32 = fs_current()
+    if row < 0 then None else Some(row)
 
 # The fs_procs slot of process `pid`, or None if it has no fd table.
 fn fs_slot_of(pid: u64) -> Option<i32>

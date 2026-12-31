@@ -80,6 +80,7 @@ import ritzlib.option { Option }
 import ritzlib.strview { StrView }
 import ritzlib.result { Result }
 import arch.x86_64.tsc_calc { tsc_cycles_to_ns }
+import mm.space { AddressSpace, space_leave, space_new }
 import proc.context { ExecContext, SchedClass }
 import proc.pid { PidSource }
 import proc.pidmap { PidMap }
@@ -215,7 +216,8 @@ pub struct Proc
     flags: u8               # PROC_REAP, PROC_HELD; read with atomic loads
     trace: u8               # 1 + its trace (trace/log.ritz), 0 untraced; atomic
     reap_status: i32        # the exit status PROC_REAP uses
-    pml4: u64               # page table (CR3)
+    space: *AddressSpace    # what it runs in, which it holds; null before that is made and
+                            # once its exit has left it
     exit_code: i64          # valid in PROC_ZOMBIE
     name: [32]u8            # basename of the program it runs ("init", "rzsh")
     name_len: u8
@@ -228,6 +230,8 @@ pub struct Proc
     share: JobAccount       # its scheduler share's index and weight: its authority job's
     counted: bool           # counted in its job's live processes (proc_count_in_job)
     bsp_rows: bool          # it may have rows the BSP keeps, which its exit gives back there
+    fds: u16                # 1 + its fd table's row (fs/syscall.ritz), 0 for none; atomic
+    caps: u16               # 1 + its capability table's row (cap/table.ritz), 0 for none; atomic
     io: IoBytes
     syscalls: u64           # syscalls it has made (/sys/proc/<pid>/syscalls); atomic loads and stores
     child_exits: ChildExits
@@ -467,6 +471,8 @@ pub fn proc_table_irqsave(on: bool)
 fn proc_clear(i: i32)
     let p: *Proc = proc_at(i)
     proc_by_pid.remove(p.pid)
+    # Init's or a kernel thread's is the kernel's page table, which stays.
+    let _ = proc_leave_space(i)
     leave_job_count(i)
     forget_process(p)
     p.ctx.rest(PROC_BSP_CPU, SchedClass.Interactive)
@@ -481,7 +487,6 @@ fn forget_process(p: *Proc)
     atomic_store(@p.flags, 0)
     atomic_store(@p.trace, 0)
     p.reap_status = 0
-    p.pml4 = 0
     p.exit_code = 0
     p.name_len = 0
     p.cmdline.len = 0
@@ -495,6 +500,8 @@ fn forget_process(p: *Proc)
     atomic_store(@p.syscalls, 0)
     p.child_exits = ChildExits { posted: 0, seen: 0 }
     p.bsp_rows = false
+    atomic_store(@p.fds, 0)
+    atomic_store(@p.caps, 0)
 
 # Empty table, nothing running (boot; the host tests).
 pub fn proc_table_reset()
@@ -711,14 +718,18 @@ fn lower_slots_top()
     atomic_store(@proc_slots_top, top as u32)
 
 # The running process becomes init: pid 1, no parent, cwd "/", page table
-# `pml4`. 0, or Errno.Again if the table is full.
+# `pml4`. 0, or Errno.Again if the table is full or there is no memory.
 pub fn proc_enter_init(pml4: u64) -> i32
     let slot: i32 = match proc_take_slot()
         Some(i) => i
         None => return Errno.Again as i32
     let p: *Proc = proc_at(slot)
     p.pid = 1
-    p.pml4 = pml4
+    p.space = match space_new(pml4)
+        Some(s) => s
+        None =>
+            proc_clear(slot)
+            return Errno.Again as i32
     set_root_cwd(p)
     proc_set_name(slot, "/bin/init")
     if proc_by_pid.insert(1, slot).is_err()
@@ -770,11 +781,15 @@ pub fn proc_new_child() -> i32
 # scheduler runs it on the BSP like a process, but it has no pid, parent,
 # job, fds or user half, so no wait, kill or listing by pid reaches it. The
 # caller builds its first frame (proc/sched.ritz sched_prepare_kernel) and
-# proc_start()s it. None when the table is full.
+# proc_start()s it. None when the table is full or there is no memory.
 pub fn proc_new_kernel(name: StrView, pml4: u64) -> Option<i32>
     let slot: i32 = proc_take_slot()?
     let t: *Proc = proc_at(slot)
-    t.pml4 = pml4
+    t.space = match space_new(pml4)
+        Some(s) => s
+        None =>
+            proc_clear(slot)
+            return None
     set_root_cwd(t)
     proc_set_name(slot, name)
     publish(slot, PROC_NEW)
@@ -1000,8 +1015,10 @@ pub fn proc_mark_exit_as(pid: u64, status: i32) -> Result<(), MarkError>
     let g: SpinGuard = spin_lock(@p.family)
     let live: bool = p.pid == pid and is_live(proc_state(slot))
     let started: Option<i32> = if live then mark_reap(slot, status) else None
-    # The flag before the word: a process going to sleep announces it and
-    # looks at the flag again, so one of the two sees the other.
+    # The flag before the word, and fenced: a process going to sleep
+    # announces it and looks at the flag again, so one of the two sees the
+    # other.
+    fence()
     let w: u64 = word_of(slot)
     spin_unlock(@p.family, g)
     if not live
@@ -1661,6 +1678,56 @@ pub fn proc_io_bytes(slot: i32, dir: IoDir) -> u64
     match dir
         IoDir.Read => atomic_load(@proc_at(slot).io.read)
         IoDir.Write => atomic_load(@proc_at(slot).io.written)
+
+# ============================================================================
+# The tables a process points to
+# ============================================================================
+
+# The page table slot `slot`'s process runs on, 0 for one with none yet or
+# none left. Any CPU may ask; the process may leave it at any time.
+pub fn proc_pml4(slot: i32) -> u64
+    let space: *AddressSpace = proc_at(slot).space
+    if space == null then 0 else atomic_load(@space.pml4)
+
+# Slot `slot`'s new child runs in `space`, whose hold passes to it.
+pub fn proc_set_space(slot: i32, space: *AddressSpace)
+    proc_at(slot).space = space
+
+# Slot `slot`'s process leaves its address space, which no CPU has loaded for
+# it any more: the page table, for the caller to free, when nobody else is
+# in it.
+pub fn proc_leave_space(slot: i32) -> Option<u64>
+    let space: *AddressSpace = proc_at(slot).space
+    if space == null
+        return None
+    proc_at(slot).space = null
+    space_leave(space)
+
+# A table's row as the process keeps it, and back.
+fn row_word(row: Option<i32>) -> u16
+    match row
+        Some(i) => (i + 1) as u16
+        None => 0
+
+fn row_of(word: u16) -> Option<i32>
+    if word == 0 then None else Some(word as i32 - 1)
+
+# The row of slot `slot`'s fd table, whose rows fs/syscall.ritz keeps, or
+# None. A row may have passed to another process: check the pid it holds.
+pub fn proc_fds(slot: i32) -> Option<i32>
+    row_of(atomic_load(@proc_at(slot).fds))
+
+pub fn proc_set_fds(slot: i32, row: Option<i32>)
+    if holds_process(slot)
+        atomic_store(@proc_at(slot).fds, row_word(row))
+
+# The same for its capability table, whose rows cap/table.ritz keeps.
+pub fn proc_caps(slot: i32) -> Option<i32>
+    row_of(atomic_load(@proc_at(slot).caps))
+
+pub fn proc_set_caps(slot: i32, row: Option<i32>)
+    if holds_process(slot)
+        atomic_store(@proc_at(slot).caps, row_word(row))
 
 # The trace recording slot `slot`'s process, or None: one load, on every
 # syscall's path. None for a slot outside the table.

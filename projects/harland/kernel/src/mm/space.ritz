@@ -1,0 +1,58 @@
+# space: an address space, as the object a process points to
+# (docs/SMP_SCALE.md section 4.8). It says which page table its holders run
+# on and when the last of them has left it; mm/vmm.ritz builds the page
+# table and frees it.
+#
+# The memory of one that is gone serves the next, and nothing else: another
+# CPU may read `pml4` of an address space its process has just left, and
+# finds that page table, none, or a later one.
+
+import ritzlib.memory { malloc }
+import ritzlib.option { Option }
+import proc.holders { Holders }
+import sync.spin { SpinGuard, SpinLock, spin_lock, spin_set_irqsave, spin_unlock }
+
+pub struct AddressSpace
+    pml4: u64                   # its page table (CR3), 0 for none; atomic only
+    holders: Holders
+    next: *AddressSpace         # the next spare one
+
+# Spare ones, and the lock of their list.
+var spaces_spare: *AddressSpace = null
+var spaces_lock: SpinLock
+
+# Whether spaces_lock clears interrupts (the kernel: on; a hosted test: off).
+pub fn spaces_irqsave(on: bool)
+    spin_set_irqsave(@spaces_lock, on)
+
+# An address space on page table `pml4`, with one holder. None without
+# memory for it; the page table is then still the caller's.
+pub fn space_new(pml4: u64) -> Option<*AddressSpace>
+    let made: *AddressSpace = match take_spare()
+        Some(s) => s
+        None => malloc(sizeof(AddressSpace)) as *AddressSpace
+    if made == null
+        return None
+    *made = AddressSpace { pml4: pml4, holders: Holders.new(), next: null }
+    Some(made)
+
+fn take_spare() -> Option<*AddressSpace>
+    let g: SpinGuard = spin_lock(@spaces_lock)
+    let first: *AddressSpace = spaces_spare
+    if first != null
+        spaces_spare = first.next
+    spin_unlock(@spaces_lock, g)
+    if first == null then None else Some(first)
+
+# A holder of `space` leaves it: the page table, for the caller to free, when
+# it was the last. The caller uses `space` no more.
+pub fn space_leave(space: *AddressSpace) -> Option<u64>
+    if not space.holders.let_go()
+        return None
+    let pml4: u64 = space.pml4
+    atomic_store(@space.pml4, 0)
+    let g: SpinGuard = spin_lock(@spaces_lock)
+    space.next = spaces_spare
+    spaces_spare = space
+    spin_unlock(@spaces_lock, g)
+    Some(pml4)
