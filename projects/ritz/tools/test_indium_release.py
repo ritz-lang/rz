@@ -630,12 +630,13 @@ def test_release_make_wiring():
     assert _recipe(text, "$(RELEASE_TAR)") == "\t$(call PACK_IMAGE,)\n"
     # The test tar adds the test layer and the image viewer gate's fixture
     # pictures; the shipped tar carries neither.
-    # The developer image also ships the development signing chain.
+    # The developer image also ships the development signing chain and the
+    # accessibility endpoint's asker, without which init leaves it off.
     assert _recipe(text, "$(INDIUM_TAR)") == (
         "\t$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES) "
-        "--dev-keys $(DEV_KEYS_DIR) $(SSH_SEED_FILES))\n"
+        "$(A11Y_ASKER) --dev-keys $(DEV_KEYS_DIR) $(SSH_SEED_FILES))\n"
     )
-    assert "DEV_KEYS" not in pack
+    assert "DEV_KEYS" not in pack and "A11Y_ASKER" not in pack
     assert "IMGVIEW_GATE" not in pack
     assert "IMGVIEW_GATE" not in text.split("\n$(RELEASE_TAR):", 1)[1].split("\n\n", 1)[0]
     assert "$(RELEASE_TAR)" in _recipe(text, "$(EC2_DISK)")

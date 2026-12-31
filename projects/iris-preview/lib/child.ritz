@@ -4,6 +4,7 @@
 # Building runs `rz build <package> --target-os linux` and keeps what it
 # printed. The program's standard error is gathered as it comes, so a
 # program that dies can say why; one that answers nothing in time is killed.
+import ritzlib.command { find_command }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, TryRead, poll }
 import ritzlib.gvec { Vec, vec_new, vec_zeroed }
@@ -212,6 +213,70 @@ impl Recipe
                     return Ok(())
             Err(_) => pass
         Err(PreviewError.BuildFailed(string_from_bytes(span_from_vec(@printed))))
+
+# What `program` prints on standard output when run with `args`, its
+# standard input empty. Err when it can't be run, fails, prints more than
+# MAX_ANSWER or takes past `limit_ms`: with what it wrote to standard error,
+# or to standard output when that is nothing, as an ssh server that makes
+# one stream of the two leaves it.
+pub fn output_of(program: StrView, args: [StrView], limit_ms: i64) -> Result<Vec<u8>, String>
+    let path: String = match find_command(program)
+        Some(p) => p
+        None => string_from(program)
+    var run: Process = match spawn(path.as_view(), args)
+        Ok(p) => p
+        Err(e) => return Err(cannot_run(program, e))
+    defer run.cleanup()
+    run.close_stdin()
+    match run.set_nonblocking()
+        Ok(_) => pass
+        Err(e) => return Err(cannot_run(program, e))
+    var printed: Vec<u8> = vec_new<u8>()
+    var said: Vec<u8> = vec_new<u8>()
+    var why: String = string_new()
+    if not gather_within(@run, limit_ms, @&printed, @&said)
+        run.kill()
+        let _reaped: Result<ProcessResult, Errno> = run.wait()
+        format_into(@&why, "{program} did not finish in {limit_ms} ms, or printed too much")
+        return Err(why)
+    match run.wait()
+        Ok(status) =>
+            if status.success()
+                return Ok(printed)
+            format_into(@&why, "{program} {ended(@status).as_view()}: ")
+        Err(e) => return Err(cannot_run(program, e))
+    let told: @Vec<u8> = if said.is_empty() then @printed else @said
+    let _told: bool = why.push_str(string_from_bytes(span_from_vec(told)).as_view())
+    Err(why)
+
+# Gathers `run`'s standard output into `printed` and the end of its standard
+# error into `said` until it closes both. False past `limit_ms` or
+# MAX_ANSWER.
+fn gather_within(run: @Process, limit_ms: i64, printed: @&Vec<u8>, said: @&Vec<u8>) -> bool
+    let out: Fd = run.stdout()
+    let err: Fd = run.stderr()
+    var out_open: bool = true
+    var err_open: bool = true
+    let deadline: i64 = now_millis() + limit_ms
+    while out_open or err_open
+        let left: i64 = deadline - now_millis()
+        if left <= 0 or printed.len() > MAX_ANSWER
+            return false
+        var fds: [2]PollFd = [
+            PollFd { fd: if out_open then out.raw() else -1, events: POLLIN, revents: 0 },
+            PollFd { fd: if err_open then err.raw() else -1, events: POLLIN, revents: 0 },
+        ]
+        match poll(@fds, left as i32)
+            Ok(_) => pass
+            Err(e) =>
+                match e
+                    Intr => continue
+                    _ => return false
+        if out_open and fds[0].revents != 0
+            out_open = read_all_ready(@out, printed)
+        if err_open and fds[1].revents != 0
+            err_open = drain_into(err, said)
+    true
 
 # A running program's ends of its three pipes, borrowed from its Process.
 struct Pipes

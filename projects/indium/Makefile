@@ -80,6 +80,18 @@ CMDLINE_shell ?= -- mode=shell
 # A PRISM_STORAGE disk last booted before they both did holds only /home:
 # boot it once with `home-mount` before the `--` (docs/DISTRIBUTION.md 7.4)
 # so its tree lands under /home, not /var.
+# `make prism AGENT=on` is a desktop an agent can work (`iris-mcp --prism`,
+# projects/iris/docs/DESIGN.md 14.7): a QMP socket at AGENT_QMP, sshd with
+# SSH_PUBKEY's login forwarded from this host's AGENT_SSH_PORT, and the split
+# session with its accessibility endpoint on. It prints the command to start
+# iris-mcp with. Whoever can write to the socket has the machine's keyboard.
+AGENT ?= off
+AGENT_QMP ?= $(abspath $(BUILD_DIR)/agent.qmp)
+AGENT_SSH_PORT ?= 2222
+$(if $(filter-out on off,$(AGENT)),$(error AGENT=$(AGENT): use AGENT=on or AGENT=off (the default)))
+ifeq ($(AGENT),on)
+PRISM_SESSION = split
+endif
 ifeq ($(PRISM_SESSION),split)
 CMDLINE_prism ?= quiet -- mode=prism-v2
 else
@@ -276,10 +288,21 @@ PRISM_NET_DEV = $(NET_DEV),mac=$(strip $(file <$(NET_MAC_FILE)))
 PRISM_NET_PREREQ = $(NET_MAC_FILE)
 # On a LAN the desktop takes ssh logins: sshd starts at boot.
 CMDLINE_prism += sshd=on
+SSH_LOGINS = on
 else
 PRISM_NETDEV = $(NETDEV)
 PRISM_NET_DEV = $(NET_DEV)
 PRISM_NET_PREREQ =
+endif
+AGENT_QEMU =
+ifeq ($(AGENT),on)
+AGENT_QEMU = -qmp unix:$(AGENT_QMP),server=on,wait=off
+CMDLINE_prism += a11y=on
+ifneq ($(NET),bridge)
+PRISM_NETDEV = $(NETDEV),hostfwd=tcp:127.0.0.1:$(AGENT_SSH_PORT)-:22
+CMDLINE_prism += sshd=on
+SSH_LOGINS = on
+endif
 endif
 
 # Sound. Both machines carry QEMU's ICH9 HD Audio controller and its codec,
@@ -687,13 +710,19 @@ IMGVIEW_GATE_DIR = $(REPO_ROOT)/projects/imgview/test/gate
 IMGVIEW_GATE_FIXTURES = $(wildcard $(IMGVIEW_GATE_DIR)/*)
 IMGVIEW_GATE_FILES = --dir $(IMGVIEW_GATE_DIR):/share/imgview
 
+# The program that asks for the desktop windows' trees. init turns the
+# endpoint on (a11y=on) only in an image that has it here, so no release
+# image does.
+A11Y_ASKER = --file $(INITRAMFS_TEST)/prism-a11y.elf:/bin/prism-a11y
+
 # The developer image's signing chain (harland tools/pkgkeys.py dev-root):
 # made once per build directory and reused, so the image stays reproducible.
 # svcd trusts a binary signed with it, and /bin/pkgsign signs with it.
 DEV_KEYS_DIR = $(BUILD_DIR)/dev-keys
 
 # The split desktop keeps its local login across image and network changes.
-# Bridge mode also seeds the SSH public key. Other images need neither.
+# One that takes ssh logins (SSH_LOGINS: NET=bridge, AGENT=on) also seeds
+# the SSH public key. Other images need neither.
 # The name is authd's DEFAULT_ACCOUNT, whose environment init gives a shell
 # started without a login.
 SSH_USER := $(shell sed -n 's/^pub const DEFAULT_ACCOUNT: StrView = "\([^"]*\)"$$/\1/p' ../authd/lib/login_env.ritz)
@@ -706,16 +735,17 @@ SSH_SEED = $(BUILD_DIR)/ssh-seed
 SSH_SEED_STAMP = $(SSH_SEED).stamp
 SSH_SEED_FLAG = $(SSH_SEED).flag
 # authd's hosted adduser. The split session's image builds it; otherwise
-# `./rz build authd` does, and NET=bridge without it names the dependency.
+# `./rz build authd` does, and an image with ssh logins and no such build
+# names the dependency.
 # SSH_ADDUSER overrides the path.
 SSH_ADDUSER ?= $(REPO_ROOT)/projects/authd/build/debug/adduser
 # authd's hosted grant, beside it.
 AUTHD_GRANT ?= $(dir $(SSH_ADDUSER))grant
-SSH_SEED_FILES = $(if $(filter bridge,$(NET)),--dir $(SSH_SEED)/authd:/etc/authd --dir $(SSH_SEED)/keys:/etc/sshd/authorized_keys)
+SSH_SEED_FILES = $(if $(SSH_LOGINS),--dir $(SSH_SEED)/authd:/etc/authd --dir $(SSH_SEED)/keys:/etc/sshd/authorized_keys)
 
 ifeq ($(PRISM_SESSION),split)
 DESKTOP_AUTH = $(BUILD_DIR)/desktop-authd
-SSH_SEED_FILES = --dir $(DESKTOP_AUTH):/etc/authd $(if $(filter bridge,$(NET)),--dir $(SSH_SEED)/keys:/etc/sshd/authorized_keys)
+SSH_SEED_FILES = --dir $(DESKTOP_AUTH):/etc/authd $(if $(SSH_LOGINS),--dir $(SSH_SEED)/keys:/etc/sshd/authorized_keys)
 # The account is made once and kept, with its keys, so a grant it lacks is
 # added to it, not made with it.
 DESKTOP_GRANTS = $(BUILD_DIR)/desktop-grants.stamp
@@ -736,22 +766,22 @@ $(SSH_ADDUSER) $(AUTHD_GRANT) &: ../authd/lib/cli.ritz ../authd/src/tool.ritz | 
 endif
 
 $(INDIUM_TAR): $(IMAGE_INPUTS) $(IMGVIEW_GATE_FIXTURES) $(SSH_SEED_STAMP)
-	$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES) --dev-keys $(DEV_KEYS_DIR) $(SSH_SEED_FILES))
+	$(call PACK_IMAGE,--test-dir $(INITRAMFS_TEST) $(IMGVIEW_GATE_FILES) $(A11Y_ASKER) --dev-keys $(DEV_KEYS_DIR) $(SSH_SEED_FILES))
 
 # Changing sessions also changes whether the image needs a local account.
 $(SSH_SEED_FLAG): FORCE
 	@mkdir -p $(@D)
-	@echo "$(NET) $(SSH_PUBKEY) $(PRISM_SESSION)" | cmp -s - $@ || echo "$(NET) $(SSH_PUBKEY) $(PRISM_SESSION)" > $@
+	@echo "$(SSH_LOGINS) $(SSH_PUBKEY) $(PRISM_SESSION)" | cmp -s - $@ || echo "$(SSH_LOGINS) $(SSH_PUBKEY) $(PRISM_SESSION)" > $@
 
-$(SSH_SEED_STAMP): $(SSH_SEED_FLAG) $(if $(filter bridge,$(NET)),$(SSH_PUBKEY))
+$(SSH_SEED_STAMP): $(SSH_SEED_FLAG) $(if $(SSH_LOGINS),$(SSH_PUBKEY))
 	rm -rf $(SSH_SEED)
 	mkdir -p $(SSH_SEED)/authd $(SSH_SEED)/keys
-	@if [ "$(NET)" = bridge ]; then \
+	@if [ -n "$(SSH_LOGINS)" ]; then \
 		grep -qE '^ssh-ed25519 [A-Za-z0-9+/=]+( |$$)' "$(SSH_PUBKEY)" 2>/dev/null || { \
-			echo "error: NET=bridge needs SSH_PUBKEY, an ssh-ed25519 public key, to log in with: '$(SSH_PUBKEY)' is not one (ssh-keygen -t ed25519, or SSH_PUBKEY=<file>.pub)" >&2; exit 1; }; \
+			echo "error: an image that takes ssh logins needs SSH_PUBKEY, an ssh-ed25519 public key, to log in with: '$(SSH_PUBKEY)' is not one (ssh-keygen -t ed25519, or SSH_PUBKEY=<file>.pub)" >&2; exit 1; }; \
 		grep -E '^ssh-ed25519 ' "$(SSH_PUBKEY)" > $(SSH_SEED)/keys/$(SSH_USER); \
 	fi
-	@if [ "$(NET)" = bridge ] && [ "$(PRISM_SESSION)" != split ]; then \
+	@if [ -n "$(SSH_LOGINS)" ] && [ "$(PRISM_SESSION)" != split ]; then \
 		[ -x "$(SSH_ADDUSER)" ] || { \
 			echo "error: Indium makes its login account with authd's adduser: build the authd package first, or set SSH_ADDUSER (not found: $(SSH_ADDUSER))" >&2; exit 1; }; \
 		printf '%s\n' "$(SSH_USER_PASSWORD)" | "$(SSH_ADDUSER)" --store $(SSH_SEED)/authd --hypervisor $(SSH_USER) >/dev/null || exit 1; \
@@ -1148,6 +1178,7 @@ PRISM_QEMU = $(QEMU) -smp 4 -m $(PRISM_RAM) $(QEMU_MACHINE) $(QEMU_IOMMU) \
 	-object memory-backend-file,id=panda-mb,size=64M,mem-path=$(PANDA_SHM),share=on \
 	-device ivshmem-plain,memdev=panda-mb \
 	-qmp unix:$(PANDA_QMP),server,nowait \
+	$(AGENT_QEMU) \
 	-drive if=pflash,format=raw,readonly=on,file=$(OVMF_CODE) \
 	$(call volume_disks,$(PRISM_BOOT)) \
 	-drive file=$(PRISM_STORAGE),format=qcow2,if=none,id=storage \
@@ -1167,7 +1198,8 @@ prism: prism-image $(PRISM_STORAGE) $(LIBSLIRP_SO) | $(PRISM_NET_PREREQ)
 	$(if $(filter bridge,$(NET)),bash ./tools/net_bridge_check.sh $(BRIDGE))
 	@$(PHASE) "=== Booting straight into Prism (close the window to quit) ==="
 	truncate -s 64M $(PANDA_SHM)
-	rm -f $(PANDA_QMP)
+	rm -f $(PANDA_QMP) $(AGENT_QMP)
+	$(if $(filter on,$(AGENT)),@echo "agent: iris-mcp --prism $(AGENT_QMP)$(if $(filter user,$(NET)), --guest \"ssh -o StrictHostKeyChecking=accept-new -p $(AGENT_SSH_PORT) $(SSH_USER)@127.0.0.1\")")
 	cc -O2 -o $(PANDA_RENDER) ../panic-panda/tools/vkrender.c -lvulkan
 	$(PANDA_RENDER) daemon $(PANDA_SHM) $(PANDA_ASSETS) > $(abspath $(BUILD_DIR)/panda-daemon.log) 2>&1 & pid=$$!; \
 	bash ./tools/prism_qemu.sh $(QEMU_TCG_CPU) \
@@ -1411,7 +1443,7 @@ help:
 	@echo "  native-check - Build prism-image under strace: no clang, no ritz0, no hosted link after the bootstrap (a clean checkout)"
 	@echo "  devbox-smoke - Boot the same image headless and check /bin, rz, a guest hello build and rz new/build/run"
 	@echo "  rdb-smoke    - Boot the same image and debug /test/hello from the host with rdb"
-	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 (GOP_WIDTH/GOP_HEIGHT) on a virtio-gpu, so resizing the window resizes the guest; no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log; /home persists in PRISM_STORAGE across runs and image rebuilds; sound as for shell (AUDIO); GPU=vga boots the std VGA's GOP framebuffer instead; GPU=venus gives the guest the Venus virtio-gpu vulkan-samples needs, on a GL window"
+	@echo "  prism       - Boot straight into Indium on a display: splash, compositor login, then a terminal; 1600x900 (GOP_WIDTH/GOP_HEIGHT) on a virtio-gpu, so resizing the window resizes the guest; no serial console (close the window to quit); PRISM_LOG=1 keeps build/prism-serial.log; /home persists in PRISM_STORAGE across runs and image rebuilds; sound as for shell (AUDIO); GPU=vga boots the std VGA's GOP framebuffer instead; GPU=venus gives the guest the Venus virtio-gpu vulkan-samples needs, on a GL window; AGENT=on opens a QMP socket and ssh for iris-mcp --prism, and prints its command"
 	@echo "  prism-reset-home - Wipe prism's persistent /home (deletes PRISM_STORAGE); a rebuild never does"
 	@echo "  indium-desktop - prism on the Venus GPU with DESKTOP_RAM (4G) and one sparse DESKTOP_STORAGE_SIZE (20G) disk for /home and /var (DESKTOP_STORAGE)"
 	@echo "  indium-desktop-reset-home - Wipe the desktop's /home and /var (deletes DESKTOP_STORAGE)"

@@ -1,0 +1,115 @@
+# The VNC reader against a scripted socket: what the server will say is
+# written first.
+import ritzlib.fd { Fd }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.net { UnixPair, unix_socketpair }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+
+import imaging.image { Image }
+import iris_preview.rfb { Rfb, RfbError }
+
+const PATIENCE_MS: i64 = 200
+
+# RFB's security types.
+const OPEN: []u8 = [1]
+const LOCKED: []u8 = [2]
+const EITHER: []u8 = [2, 1]
+
+# A server's greeting, the security types `offered`, its yes, and a screen
+# `width` by 1 called "Q".
+fn greeting(offered: [u8], width: u8) -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    put(@&out, "RFB 003.008\n")
+    out.push(offered.len as u8)
+    put(@&out, offered)
+    put(@&out, [0, 0, 0, 0])
+    put(@&out, [0, width, 0, 1])
+    put(@&out, [32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+    put(@&out, [0, 0, 0, 1])
+    put(@&out, "Q")
+    out
+
+fn put(out: @&Vec<u8>, bytes: [u8])
+    let _put: bool = out.push_span(bytes)
+
+# The screen a server that says `script` shows, or why there is none.
+[[test_helper]]
+fn screen_of(script: @Vec<u8>) -> Result<Image, String>
+    let pair: UnixPair = match unix_socketpair()
+        Ok(p) => p
+        Err(_) =>
+            assert false, "a socket pair"
+            return Err(string_new())
+    var server: Fd = pair.first
+    defer server.close_quiet()
+    assert server.write_all(script[0..script.len()]).is_ok(), "the script fits the socket"
+    var rfb: Rfb = match Rfb.over(pair.second, PATIENCE_MS)
+        Ok(r) => r
+        Err(e) => return Err(e.describe())
+    match rfb.screen()
+        Ok(image) => Ok(image)
+        Err(e) => Err(e.describe())
+
+[[test_helper]]
+fn refusal(script: @Vec<u8>) -> String
+    match screen_of(script)
+        Ok(_) =>
+            assert false, "there is no screen"
+            string_new()
+        Err(why) => why
+
+[[test]]
+fn test_rfb_reads_raw_bgrx_past_a_bell_and_a_colour_map() -> i32
+    var script: Vec<u8> = greeting(@EITHER, 2)
+    put(@&script, [2])
+    put(@&script, [1, 0, 0, 0, 0, 1, 9, 9, 9, 9, 9, 9])
+    put(@&script, [0, 0, 0, 1])
+    put(@&script, [0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0])
+    put(@&script, [1, 2, 3, 0, 4, 5, 6, 0])
+    match screen_of(@script)
+        Ok(image) =>
+            assert image.width == 2 and image.height == 1, "the server's size"
+            match image.pixel(1, 0)
+                Some(p) =>
+                    assert p.r == 6 and p.g == 5 and p.b == 4 and p.a == 255, "B G R X"
+                None =>
+                    assert false, "two pixels"
+        Err(_) =>
+            assert false, "a screen"
+    0
+
+[[test]]
+fn test_rfb_follows_a_new_screen_size() -> i32
+    var script: Vec<u8> = greeting(@OPEN, 2)
+    put(@&script, [0, 0, 0, 2])
+    put(@&script, [0, 0, 0, 0, 0, 1, 0, 1, 0xFF, 0xFF, 0xFF, 0x21])
+    put(@&script, [0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0, 0])
+    put(@&script, [7, 8, 9, 0])
+    match screen_of(@script)
+        Ok(image) =>
+            assert image.width == 1, "the new width"
+        Err(_) =>
+            assert false, "a screen"
+    0
+
+[[test]]
+fn test_rfb_refuses_a_server_it_can_not_read() -> i32
+    let locked: Vec<u8> = greeting(@LOCKED, 2)
+    assert refusal(@locked).as_view().contains("password"), "no login without one"
+    var stranger: Vec<u8> = vec_new<u8>()
+    put(@&stranger, "HTTP/1.1 400")
+    assert refusal(@stranger).as_view().contains("not RFB"), "another protocol"
+    var outside: Vec<u8> = greeting(@OPEN, 2)
+    put(@&outside, [0, 0, 0, 1])
+    put(@&outside, [0, 1, 0, 0, 0, 2, 0, 1, 0, 0, 0, 0])
+    assert refusal(@outside).as_view().contains("not RFB"), "a rectangle past the screen"
+    var packed: Vec<u8> = greeting(@OPEN, 2)
+    put(@&packed, [0, 0, 0, 1])
+    put(@&packed, [0, 0, 0, 0, 0, 2, 0, 1, 0, 0, 0, 5])
+    assert refusal(@packed).as_view().contains("encoding 5"), "hextile was not asked for"
+    let quiet: Vec<u8> = greeting(@OPEN, 2)
+    assert refusal(@quiet).as_view().contains("did not answer"), "no update came"
+    0

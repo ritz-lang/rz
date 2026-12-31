@@ -1,0 +1,323 @@
+# protocol/tree: how a program asks prismd what the windows on show say of
+# themselves (projects/iris/docs/DESIGN.md §7.3, §14.7).
+#
+# prismd serves TREE_SERVICE only when init gave it the name, on a boot with
+# `a11y=on`. An asker needs two things: CONNECT on that name, which an ssh
+# login of such a boot holds, and the key of the session on the display,
+# which its window manager keeps in that user's home (`key_path`). So it
+# reads the windows of its own user, never of another's.
+#
+# A connection carries one ask. One about the desk prismd answers with one
+# reply: why not, or the screen and its windows. For one about a window it
+# lends the connection to the window's app, which writes its tree there
+# (api/clipboard's transfer messages; the JSON is apphost/told's), so no
+# tree passes through prismd; it hangs up when there is none to write.
+# prismd takes the app's end back when the asker hangs up.
+#
+# A message is a ritzlib.ipc Message of type MSG_TREE. Every field is a
+# big-endian u32, as ritzlib.ipc puts one, a u64 as its low half and then
+# its high, and a title its length and then its bytes:
+#
+#   ask     key u64 u64, window u64, check
+#   refused 0, why
+#   desk    1, width, height, count, then for each window
+#           pid, x, y, width, height, focused, window u64, title
+import ritzlib.errno { Errno }
+import ritzlib.fs { path_join }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.ipc { MSG_MAX_PAYLOAD, Message }
+import ritzlib.option { Option }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView, strview_from_bytes }
+
+import types.rect { Rect, Size }
+
+# The name prismd serves.
+pub const TREE_SERVICE: StrView = "prism.a11y"
+
+pub const MSG_TREE: u32 = 0x5054
+
+# The file in a user's home that holds the key of their session.
+const KEY_FILE: StrView = ".prism-a11y"
+const KEY_DIGITS: i64 = 32
+const HALF_DIGITS: i64 = 16
+const HEX: StrView = "0123456789abcdef"
+
+# The most windows one reply names, and the most bytes of each title.
+pub const MAX_TREE_WINDOWS: i64 = 12
+const MAX_TITLE: i64 = 128
+
+const REFUSED: u32 = 0
+const DESK: u32 = 1
+
+# The window of an ask about the desk, and of a window that has no tree.
+const NO_WINDOW: u64 = 0
+
+# What proves an asker belongs to the session on the display.
+pub struct TreeKey
+    high: u64
+    low: u64
+
+impl TreeKey
+    # A new key no one can guess.
+    pub fn random() -> Result<TreeKey, Errno>
+        var bytes: [16]u8 = [0; 16]
+        random_fill(@bytes)?
+        var key: TreeKey = TreeKey { high: 0, low: 0 }
+        for i in 0..8
+            key.high = (key.high << 8) | bytes[i] as u64
+            key.low = (key.low << 8) | bytes[i + 8] as u64
+        Ok(key)
+
+    # The key as its file holds it: 32 hex digits.
+    pub fn text(self: @TreeKey) -> String
+        var out: String = string_new()
+        push_hex(@&out, self.high)
+        push_hex(@&out, self.low)
+        out
+
+    # The key `text` spells, or None.
+    pub fn parse(text: StrView) -> Option<TreeKey>
+        if text.len != KEY_DIGITS
+            return None
+        Some(TreeKey {
+            high: hex_value(text.take(HALF_DIGITS))?, low: hex_value(text.skip(HALF_DIGITS))?
+        })
+
+    # Whether `other` is this key, in a time that does not say where they
+    # differ.
+    pub fn matches(self: @TreeKey, other: @TreeKey) -> bool
+        ((self.high ^ other.high) | (self.low ^ other.low)) == 0
+
+fn push_hex(out: @&String, value: u64)
+    for i in 0..HALF_DIGITS
+        let shift: u64 = ((HALF_DIGITS - 1 - i) * 4) as u64
+        let digit: i64 = ((value >> shift) & 0xF) as i64
+        format_into(out, "{HEX.slice(digit, digit + 1)}")
+
+fn hex_value(digits: StrView) -> Option<u64>
+    var value: u64 = 0
+    for digit in digits
+        let at: i64 = HEX.find_byte(digit)
+        if at >= HEX.len
+            return None
+        value = (value << 4) | at as u64
+    Some(value)
+
+# Where the key of a session is, in the home of its user.
+pub fn key_path(home: StrView) -> String
+    path_join(home, KEY_FILE)
+
+# What an asker sends.
+pub struct TreeAsk
+    key: TreeKey
+    window: Option<u64>         # a ShownWindow's `window`; None: the desk
+    check: bool                 # and what `iris.ui.check` finds
+
+# Why prismd answers an ask with no windows.
+pub enum TreeRefusal: u32
+    NoSession = 1               # no one is logged in on the display
+    WrongKey = 2                # the asker's key is not that session's
+    Secured = 3                 # the display is locked, or shows a trusted prompt
+    Malformed = 4               # the ask is not one
+
+impl TreeRefusal
+    # The refusal a wire word names, or None.
+    pub fn from(raw: u32) -> Option<TreeRefusal>
+        match raw
+            1 => Some(TreeRefusal.NoSession)
+            2 => Some(TreeRefusal.WrongKey)
+            3 => Some(TreeRefusal.Secured)
+            4 => Some(TreeRefusal.Malformed)
+            _ => None
+
+    # Why, for whoever asked.
+    pub fn describe(self: TreeRefusal) -> StrView
+        match self
+            NoSession => "no one is logged in on the display"
+            WrongKey => "the session on the display is another user's"
+            Secured => "the display is locked or shows a trusted prompt"
+            Malformed => "prismd did not understand the ask"
+
+# A window on show.
+pub struct ShownWindow
+    pid: u32                    # its client
+    place: Rect                 # on the screen, in pixels
+    focused: bool               # it has the keyboard
+    window: Option<u64>         # what an ask names it by; None: it has no tree
+    title: StrView              # into the message or prismd's titles
+
+# The screen and the windows on show, the last made last.
+pub struct ShownDesk
+    screen: Size
+    windows: Vec<ShownWindow>
+
+# prismd's answer.
+pub enum TreeReply
+    Refused(TreeRefusal)
+    Desk(ShownDesk)
+
+# Fields written to a message in order; `whole` is false once one did not
+# fit.
+struct FieldWriter
+    msg: Message
+    at: i64
+    whole: bool
+
+impl FieldWriter
+    fn new() -> FieldWriter
+        FieldWriter { msg: Message.new(MSG_TREE), at: 0, whole: true }
+
+    fn word(self: @&FieldWriter, value: u32)
+        self.whole = self.whole and self.msg.write_u32(self.at, value)
+        self.at += 4
+
+    fn wide(self: @&FieldWriter, value: u64)
+        self.word((value & 0xFFFFFFFF) as u32)
+        self.word((value >> 32) as u32)
+
+    fn text(self: @&FieldWriter, value: StrView)
+        self.word(value.len as u32)
+        if not self.whole or value.len > MSG_MAX_PAYLOAD - self.at
+            self.whole = false
+            return
+        for byte in value
+            self.msg.payload[self.at] = byte
+            self.at += 1
+
+    fn done(self: @&FieldWriter) -> Option<Message>
+        if not self.whole
+            return None
+        self.msg.set_payload_len(self.at)
+        Some(self.msg)
+
+# Fields read from the first `len` bytes of a message, in order.
+struct FieldReader
+    bytes: [u8]
+    at: i64
+
+impl FieldReader
+    # None for a message of another type.
+    fn new(msg: @Message, len: i64) -> Option<FieldReader>
+        if msg.msg_type() != MSG_TREE or not (0 <= len <= MSG_MAX_PAYLOAD)
+            return None
+        let payload: [u8] = @msg.payload
+        Some(FieldReader { bytes: payload[0..len], at: 0 })
+
+    fn word(self: @&FieldReader) -> Option<u32>
+        let field: [u8] = self.run(4)?
+        var value: u32 = 0
+        for i in 0..4
+            value = (value << 8) | field[i] as u32
+        Some(value)
+
+    fn wide(self: @&FieldReader) -> Option<u64>
+        let low: u32 = self.word()?
+        let high: u32 = self.word()?
+        Some(low as u64 | ((high as u64) << 32))
+
+    fn flag(self: @&FieldReader) -> Option<bool>
+        match self.word()?
+            0 => Some(false)
+            1 => Some(true)
+            _ => None
+
+    fn text(self: @&FieldReader) -> Option<StrView>
+        let len: u32 = self.word()?
+        Some(strview_from_bytes(self.run(len as i64)?))
+
+    fn run(self: @&FieldReader, n: i64) -> Option<[u8]>
+        if n > self.bytes.len - self.at
+            return None
+        let from: i64 = self.at
+        self.at += n
+        Some(self.bytes[from..self.at])
+
+    # Whether nothing is left to read.
+    fn is_done(self: @FieldReader) -> bool
+        self.at == self.bytes.len
+
+# The message that asks `ask`.
+pub fn ask_message(ask: @TreeAsk) -> Message
+    var out: FieldWriter = FieldWriter.new()
+    out.wide(ask.key.high)
+    out.wide(ask.key.low)
+    out.wide(ask.window.unwrap_or(NO_WINDOW))
+    out.word(if ask.check then 1 else 0)
+    # Seven words always fit.
+    out.done().unwrap_or(Message.new(MSG_TREE))
+
+# The ask in the first `len` payload bytes of `msg`, or None when they are
+# none.
+pub fn read_ask(msg: @Message, len: i64) -> Option<TreeAsk>
+    var fields: FieldReader = FieldReader.new(msg, len)?
+    let key: TreeKey = TreeKey { high: fields.wide()?, low: fields.wide()? }
+    let window: Option<u64> = window_id(fields.wide()?)
+    let check: bool = fields.flag()?
+    if fields.is_done() then Some(TreeAsk { key: key, window: window, check: check }) else None
+
+fn window_id(word: u64) -> Option<u64>
+    if word == NO_WINDOW then None else Some(word)
+
+# The message that answers `reply`: its first MAX_TREE_WINDOWS windows, each
+# title cut to MAX_TITLE bytes, which always fit one.
+pub fn reply_message(reply: @TreeReply) -> Message
+    var out: FieldWriter = FieldWriter.new()
+    match reply
+        Refused(why) =>
+            out.word(REFUSED)
+            out.word(why as u32)
+        Desk(desk) =>
+            let count: i64 = if desk.windows.len() > MAX_TREE_WINDOWS
+                MAX_TREE_WINDOWS
+            else
+                desk.windows.len()
+            out.word(DESK)
+            out.word(desk.screen.width)
+            out.word(desk.screen.height)
+            out.word(count as u32)
+            for i in 0..count
+                put_window(@&out, @desk.windows[i])
+    out.done().unwrap_or(Message.new(MSG_TREE))
+
+fn put_window(out: @&FieldWriter, window: @ShownWindow)
+    out.word(window.pid)
+    out.word(window.place.x as u32)
+    out.word(window.place.y as u32)
+    out.word(window.place.width)
+    out.word(window.place.height)
+    out.word(if window.focused then 1 else 0)
+    out.wide(window.window.unwrap_or(NO_WINDOW))
+    out.text(window.title.take(MAX_TITLE))
+
+# The reply in the first `len` payload bytes of `msg`, whose titles view it,
+# or None when they are none.
+pub fn read_reply(msg: @Message, len: i64) -> Option<TreeReply>
+    var fields: FieldReader = FieldReader.new(msg, len)?
+    let reply: TreeReply = match fields.word()?
+        REFUSED => TreeReply.Refused(TreeRefusal.from(fields.word()?)?)
+        DESK => TreeReply.Desk(read_desk(@&fields)?)
+        _ => return None
+    if fields.is_done() then Some(reply) else None
+
+fn read_desk(fields: @&FieldReader) -> Option<ShownDesk>
+    let screen: Size = Size.new(fields.word()?, fields.word()?)
+    let count: i64 = fields.word()? as i64
+    if count > MAX_TREE_WINDOWS
+        return None
+    var windows: Vec<ShownWindow> = vec_new<ShownWindow>()
+    for _i in 0..count
+        let pid: u32 = fields.word()?
+        let x: i32 = fields.word()? as i32
+        let y: i32 = fields.word()? as i32
+        let width: u32 = fields.word()?
+        let height: u32 = fields.word()?
+        let focused: bool = fields.flag()?
+        let window: Option<u64> = window_id(fields.wide()?)
+        windows.push(ShownWindow {
+            pid: pid, place: Rect.new(x, y, width, height), focused: focused,
+            window: window, title: fields.text()?
+        })
+    Some(ShownDesk { screen: screen, windows: windows })

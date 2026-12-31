@@ -75,8 +75,8 @@
 #
 #     [[cap]]
 #     kind = "connect"             # a channel to the server of a name
-#     service = "svcd.admin"       # (one with logins may lend it to its
-#                                  # sessions, and they to what they start)
+#     service = "svcd.admin"       # (a login service lends its sessions one
+#                                  # name, which svcd chooses)
 #     rights = ["swap"]            # what that server lets it ask for: a word
 #                                  # of that service, or none
 #
@@ -102,7 +102,7 @@ import ritzlib.cap {
     CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_EXECUTE, CAP_RIGHT_GRANT,
     CAP_RIGHT_SEND, CAP_RIGHT_RECV, CAP_RIGHT_CREATE, CAP_RIGHT_DELETE,
     CAP_RIGHT_LIST, CAP_RIGHT_ASSIGN, CAP_RIGHT_INSPECT, CAP_RIGHT_BOOT, CAP_RIGHT_DERIVE,
-    CAP_RIGHT_SEED, CAP_RIGHT_SERVE, CAP_RIGHT_CONNECT, SPAWN_SEEDS_MAX,
+    CAP_RIGHT_INHERIT, CAP_RIGHT_SEED, CAP_RIGHT_SERVE, CAP_RIGHT_CONNECT, SPAWN_SEEDS_MAX,
 }
 import ritzlib.hex { hex_encode }
 import ritzlib.harland.device { DeviceClass, DeviceScope, pci_function }
@@ -534,9 +534,13 @@ const NETWORK_RIGHTS: [1]RightWord = [
 const SERVES_RIGHTS: u32 = CAP_RIGHT_SERVE | CAP_RIGHT_SEED
 # A connect capability is the service's to pass on, as its other caps are.
 const CONNECT_RIGHTS: u32 = CAP_RIGHT_CONNECT | CAP_RIGHT_GRANT
-# A service that starts logins narrows a copy for each session, as of its
-# other caps, and what the session starts inherits the copy.
-const LOGINS_CONNECT_RIGHTS: u32 = CONNECT_RIGHTS | CAP_RIGHT_DERIVE | CAP_RIGHT_INHERIT
+# A name a login service connects to for its sessions: it narrows a copy for
+# each, as of its other caps, and what the session starts inherits the copy.
+const SESSION_CONNECT_RIGHTS: u32 = CONNECT_RIGHTS | CAP_RIGHT_DERIVE | CAP_RIGHT_INHERIT
+# The one name each login service gives its sessions: authd's own for changes
+# to an account, and prismd's accessibility endpoint over ssh.
+const AUTHD_SESSION_NAME: StrView = "authd.account"
+const SSHD_SESSION_NAME: StrView = "prism.a11y"
 # The `kind` of a cap that names a service.
 const CONNECT_KIND: StrView = "connect"
 # The seeds a login service takes for `users`, and for the seat's job, beside
@@ -608,6 +612,18 @@ impl LoginService
             Authd => true
             Sshd => false
 
+    # Whether it connects to `name` for its sessions, each of which is given a
+    # copy. Every other name is its own, and no session may hold one: sshd's
+    # `svcd.admin` has elevations made.
+    fn gives_sessions(self: LoginService, name: StrView) -> bool
+        match self
+            Authd => name.eq(AUTHD_SESSION_NAME)
+            Sshd => name.eq(SSHD_SESSION_NAME)
+
+    # What it holds `name`, one it connects to, with.
+    fn connect_rights(self: LoginService, name: StrView) -> u32
+        if self.gives_sessions(name) then SESSION_CONNECT_RIGHTS else CONNECT_RIGHTS
+
     # The most seeds svcd lends it for its sessions, beside its manifest's.
     pub fn seeds(self: LoginService) -> i64
         let devices: i64 = if self.lends_session_devices() then SESSION_DEVICES.len else 0
@@ -659,8 +675,7 @@ pub fn parse_manifest(text: StrView, layer: ConfigLayer) -> Result<Manifest, Man
     let start: StartMode = start_of(@doc)?
     let idle_ms: i64 = integer_in(@doc, "idle_ms", 0, IDLE_MS_MAX)?.unwrap_or(0)
     let beside: i64 = served + seeds_beside(spawns) + sources + seeds_beside(control)
-    let connect: u32 = if starts_logins then LOGINS_CONNECT_RIGHTS else CONNECT_RIGHTS
-    let caps: Vec<CapGrant> = caps_of(@doc, beside, connect, @&names)?
+    let caps: Vec<CapGrant> = caps_of(@doc, beside, logins, @&names)?
     let kind: ServiceKind = service_kind_of(@doc)?
     let health_ms: i64 = health_ms_of(@doc, kind)?
     let swap: SwapMode = swap_of(@doc)?
@@ -1035,12 +1050,12 @@ pub fn integer_in(
         return Err(ManifestError.OutOfRange(key, n))
     Ok(Some(n))
 
-# The [[cap]] tables, the connect ones added to `names` with the rights
-# `connect`. They share the spawn's seeds with the `beside` others: the
-# names it serves, the job a spawning service holds, the sources a service
-# that starts logins does, the control page.
+# The [[cap]] tables, the connect ones added to `names`. They share the
+# spawn's seeds with the `beside` others: the names it serves, the job a
+# spawning service holds, the sources a service that starts logins does,
+# the control page.
 fn caps_of(
-    doc: @TomlDocument, beside: i64, connect: u32, names: @&Vec<NameGrant>
+    doc: @TomlDocument, beside: i64, logins: Option<LoginService>, names: @&Vec<NameGrant>
 ) -> Result<Vec<CapGrant>, ManifestError>
     var caps: Vec<CapGrant> = vec_new<CapGrant>()
     let listed: Option<@TomlValue> = doc.get("cap")
@@ -1054,7 +1069,7 @@ fn caps_of(
         None => return Ok(caps)
     for i in 0..tables.len
         if text_field(@tables[i], "kind")?.eq(CONNECT_KIND)
-            names.push(connect_of(@tables[i], connect)?)
+            names.push(connect_of(@tables[i], logins)?)
         else
             caps.push(cap_of(@tables[i])?)
     Ok(caps)
@@ -1078,10 +1093,12 @@ pub fn only_keys(table: @TomlValue, keys: [StrView]) -> Result<(), ManifestError
             return Err(ManifestError.UnknownKey(string_from(key)))
     Ok(())
 
-# One `[[cap]]` table of kind connect, held with `rights`. The name updates are
-# approved on is prism-session's alone, which has it from init: a service that
-# could connect to it would approve its own.
-fn connect_of(table: @TomlValue, rights: u32) -> Result<NameGrant, ManifestError>
+# One `[[cap]]` table of kind connect, for a service that is `logins`. The name
+# updates are approved on is prism-session's alone, which has it from init: a
+# service that could connect to it would approve its own.
+fn connect_of(
+    table: @TomlValue, logins: Option<LoginService>
+) -> Result<NameGrant, ManifestError>
     only_keys(table, @CONNECT_KEYS)?
     let name: String = service_named(text_field(table, "service")?)?
     if name.eq(APPROVAL_SERVICE)
@@ -1093,6 +1110,9 @@ fn connect_of(table: @TomlValue, rights: u32) -> Result<NameGrant, ManifestError
         match connect_bit(name.as_view(), word)
             Some(b) => grant = grant | b
             None => return Err(ManifestError.UnknownRight(CONNECT_KIND, string_from(word)))
+    let rights: u32 = match logins
+        Some(service) => service.connect_rights(name.as_view())
+        None => CONNECT_RIGHTS
     Ok(NameGrant { name: name, rights: rights, grant: grant })
 
 # One `[[cap]]` table.

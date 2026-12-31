@@ -55,6 +55,10 @@
 # until the next key. Between the broker's Lock and Unlock the session is
 # locked: no key, button or pointer reaches any surface but the layer's,
 # shown or not.
+#
+# On a boot with `a11y=on` init gives prismd the name of protocol/tree, and a
+# program of the user on the display may ask what the windows on show say of
+# themselves (prismd/trees).
 
 import ritzlib.int_ops { int_clamp, int_min }
 import ritzlib.cap { CapHandle }
@@ -67,10 +71,11 @@ import ritzlib.input {
     ABS_X, ABS_Y, EV_KEY, KEY_RELEASE,
 }
 import ritzlib.io { stdout_line_buffered }
-import ritzlib.ipc { Message, Watch, recv }
+import ritzlib.ipc { Message, Watch, recv, send }
 import ritzlib.option { Option }
 import ritzlib.os.pid { process_id }
 import ritzlib.result { Result }
+import ritzlib.service { service_serve }
 import ritzlib.span { Span, span_empty, span_from_vec }
 import ritzlib.strview { StrView }
 import ritzlib.time { duration_ms, sleep_ms }
@@ -78,8 +83,8 @@ import ritzlib.time { duration_ms, sleep_ms }
 import api.display_buffer { BYTES_PER_PIXEL, buffer_size, stride_for }
 import api.display_protocol {
     Attach, BorderDrag, ClientMessage, Configure, CreateBuffer, CreateSurface,
-    CloseAcked, DesktopSwitch, DisplayChanged, FrameCallback, GrabChord, SurfaceDesktop,
-    SurfaceAssign, SurfaceFrame, SurfaceHint, SurfacePlace, SurfaceRef, Key, MSG_DISPLAY, Pointer,
+    CloseAcked, DescribeTree, DesktopSwitch, DisplayChanged, FrameCallback, GrabChord,
+    SurfaceDesktop, SurfaceAssign, SurfaceFrame, SurfaceHint, SurfacePlace, SurfaceRef, Key, MSG_DISPLAY, Pointer,
     ClipRefusal, Focus, Offer, PointerEntered, Role,
     ServerMessage, Transfer, SetTitle, TextAnchor, ToplevelHint, ToplevelTitle, Welcome,
 }
@@ -123,8 +128,13 @@ import prismd.secure { KeyRoute, KeysDown, SecureLayer }
 import prismd.switch { SetDesktop, Switch, SwitchTo }
 import prismd.text_anchor { TextAnchors }
 import prismd.titles { Titles }
+import prismd.trees { Trees }
 import prismd.wire { Modifiers, WireError, read_client }
 import protocol.broker { BrokerMessage, Connection }
+import protocol.tree {
+    MAX_TREE_WINDOWS, MSG_TREE, ShownDesk, ShownWindow, TREE_SERVICE, TreeAsk, TreeReply,
+    read_ask, reply_message,
+}
 import session.art { WALLPAPER_ART, load_picture }
 import term.font { MONO_FONT_PATH, MonoFont, px_for }
 import types.border { TileBorder }
@@ -167,6 +177,7 @@ struct HeldSurface
     slots: BufferSlots          # its buffers, and the one the scene samples
     modal_over: Option<u32>     # the surface this one is modal over
     popup: bool                 # stacks on top; a press outside it closes it
+    window: bool                # an asker is told of it: no cursor, no overlay
 
 # A commit waiting for the next composite: the connection it answers, and
 # the buffer it took off the screen, due back once that composite is done.
@@ -217,6 +228,7 @@ struct Server
     notice: Option<Notice>          # the pixels of the notice while it is shown
     selection: Selection            # the clipboard's owner and its mime types
     pace: ReceivePace               # how often the client pasting asks
+    trees: Trees                    # who asks what the windows say of themselves
     chosen: Option<u32>             # the connection the user last gave a key, a press or the WM's focus
 
 impl Server
@@ -274,6 +286,7 @@ impl Server
             notice: None,
             selection: Selection.new(),
             pace: ReceivePace.new(),
+            trees: Trees.new(),
             chosen: None,
         }
 
@@ -286,9 +299,11 @@ impl Server
         self.compose()
         print("prismd: ready, seat {SEAT}, pid {process_id()}\n")
         self.tell_broker(BrokerMessage.Ready)
+        self.serve_trees()
         while self.running
             self.pump_broker()
             self.pump()
+            self.pump_trees()
             self.route_input()
             self.paint()
             self.tell_keyboard()
@@ -317,13 +332,126 @@ impl Server
                 Some(end) =>
                     let _ = watch.add_endpoint(@end.endpoint)
                 None => pass
+        for i in 0..self.trees.len()
+            let asker: CapHandle = self.trees.channel(i)
+            let _ = watch.add_endpoint(@asker)
         watch.add_input()
         let backstop: i64 = if self.conns.queued() then FRAME_PERIOD_US else IDLE_BACKSTOP_US
         let timeout_us: i64 = self.pacer.park_us(self.now_us(), backstop)
         let timeout_ms: i64 = (timeout_us + US_PER_MS - 1) / US_PER_MS
-        match watch.wait(duration_ms(timeout_ms))
-            Ok(_) => pass
+        match watch.wait_clients(duration_ms(timeout_ms))
+            Ok(askers) =>
+                for asker in askers
+                    self.trees.join(asker.channel, self.now_ms())
             Err(_) => sleep_ms(FRAME_PERIOD_US / US_PER_MS)
+
+    # Answer askers for as long as prismd runs, when init gave it the name
+    # they ask by: on a boot with `a11y=on`.
+    fn serve_trees(self: @&Server)
+        match service_serve(TREE_SERVICE)
+            Ok(_) =>
+                self.trees.open()
+                print("prismd: a11y on: serving {TREE_SERVICE}\n")
+            Err(e) =>
+                match e
+                    Perm => pass
+                    _ => print("prismd: cannot serve {TREE_SERVICE} (errno {e.code()})\n")
+
+    # Answer each asker's message; hang up on one that left or took too long.
+    fn pump_trees(self: @&Server)
+        var i: i64 = self.trees.len()
+        while i > 0
+            i -= 1
+            let channel: CapHandle = self.trees.channel(i)
+            var msg: Message = Message.new(MSG_TREE)
+            match recv(@channel, @&msg)
+                Ok(got) => self.answer_asker(i, got.sender(), read_ask(@msg, got.len()))
+                Err(e) =>
+                    let waiting: bool = match e
+                        Again => not self.trees.is_late(i, self.now_ms())
+                        _ => false
+                    if not waiting
+                        self.trees.hang_up(i)
+
+    # Answer asker `i`, process `asker`: what is on show, or why not; or have
+    # the app of the window it asks about answer it.
+    fn answer_asker(self: @&Server, i: i64, asker: u32, ask: Option<TreeAsk>)
+        if self.trees.has_asked(i)
+            self.trees.hang_up(i)
+            return
+        let reply: TreeReply = match self.trees.judge(ask, self.is_secured())
+            Ok(asked) =>
+                match asked.window
+                    None => TreeReply.Desk(self.shown_desk())
+                    Some(window) =>
+                        if not self.ask_tree(i, window, asked.check)
+                            self.trees.hang_up(i)
+                        return
+            Err(why) =>
+                print("prismd: a11y: refused pid {asker}: {why.describe()}\n")
+                TreeReply.Refused(why)
+        let channel: CapHandle = self.trees.channel(i)
+        match send(@channel, @reply_message(@reply))
+            Ok(_) => pass
+            Err(_) => self.trees.hang_up(i)
+
+    # The windows on show. The WM draws its surfaces itself, so its have no
+    # tree.
+    fn shown_desk(self: @Server) -> ShownDesk
+        let holder: Option<u64> = self.keyboard_holder()
+        var windows: Vec<ShownWindow> = vec_new<ShownWindow>()
+        for h in 0..self.held.len()
+            let held: HeldSurface = self.held.get(h)
+            if not self.shows_window(@held)
+                continue
+            let client: u32 = match self.conns.peer(held.conn)
+                Some(pid) => pid
+                None => continue
+            if windows.len() == MAX_TREE_WINDOWS
+                print("prismd: a11y: more than {MAX_TREE_WINDOWS} windows: the rest are left out\n")
+                break
+            windows.push(ShownWindow {
+                pid: client,
+                place: Rect.new(
+                    held.x as i32, held.y as i32, held.width as u32, held.height as u32),
+                focused: is_node(holder, held.node),
+                window: if self.is_wm(held.conn) then None else Some(window_word(@held)),
+                title: self.titles.get(held.conn, held.id).unwrap_or(""),
+            })
+        ShownDesk { screen: self.screen(), windows: windows }
+
+    # Whether `held` is a window and is on show.
+    fn shows_window(self: @Server, held: @HeldSurface) -> bool
+        held.window and self.scene.is_shown(held.node)
+
+    # Have the app of the window an ask named `window` write its tree to asker
+    # `i`. False when no window on show with a tree is that one.
+    fn ask_tree(self: @&Server, i: i64, window: u64, check: bool) -> bool
+        for h in 0..self.held.len()
+            let held: HeldSurface = self.held.get(h)
+            if window_word(@held) != window
+                continue
+            if not self.shows_window(@held) or self.is_wm(held.conn)
+                return false
+            let app: u32 = match self.conns.peer(held.conn)
+                Some(pid) => pid
+                None => return false
+            match self.trees.lend(i, app)
+                Ok(handle) =>
+                    self.send(held.conn, ServerMessage.DescribeTree(DescribeTree {
+                        surface: held.id, handle: handle, check: check,
+                    }))
+                    return true
+                Err(e) =>
+                    print("prismd: a11y: pid {app} got no channel (errno {e.code()})\n")
+                    return false
+        false
+
+    # The WM of a new session connected: give it the session's key.
+    fn begin_trees(self: @&Server, conn: u32)
+        match self.trees.begin_session()
+            Ok(key) => self.send(conn, ServerMessage.TreeKey(key))
+            Err(e) => print("prismd: a11y: no key for the session (errno {e.code()})\n")
 
     # Send `message` to prism-session; nothing in direct mode.
     fn tell_broker(self: @&Server, message: BrokerMessage)
@@ -601,6 +729,8 @@ impl Server
             let screen: DisplayChanged = DisplayChanged.new(
                 self.gop.width() as u32, self.gop.height() as u32)
             self.send(conn, ServerMessage.DisplayChanged(screen))
+            if self.trees.is_open()
+                self.begin_trees(conn)
             for i in 0..self.held.len()
                 let held: HeldSurface = self.held.get(i)
                 if held.pane
@@ -1013,6 +1143,7 @@ impl Server
             conn: conn, id: c.surface, node: node, x: x, y: y, width: width, height: height,
             room: asked, fit: fit, buffers: c.buffers as i64, toplevel: toplevel, pane: pane,
             slots: slots, modal_over: c.modal_over, popup: c.role == Role.Popup,
+            window: is_window(c.role),
         })
         if self.secure.wants(conn)
             self.show_secure(node, conn)
@@ -1291,6 +1422,7 @@ impl Server
             let _held: bool = self.borders.release()
             self.show_borders(@vec_new<TileBorder>())
             self.switch.reset(@&self.scene)
+            self.trees.end_session()
         let _ = self.selection.forget(conn)
         match self.chosen
             Some(c) =>
@@ -1807,6 +1939,22 @@ fn nearest_in(area: Rect, x: i64, y: i64) -> Point
     let near_x: i64 = int_clamp(x, area.left() as i64, area.right() as i64 - 1)
     let near_y: i64 = int_clamp(y, area.top() as i64, area.bottom() as i64 - 1)
     Point.new(near_x as i32, near_y as i32)
+
+# Whether an asker is told of a surface of `role`.
+fn is_window(role: Role) -> bool
+    match role
+        Role.Toplevel | Role.Fullscreen | Role.Popup | Role.Layer | Role.Pane => true
+        Role.Cursor | Role.Overlay => false
+
+# What an ask names a surface by: its connection, then its number there.
+fn window_word(held: @HeldSurface) -> u64
+    ((held.conn as u64) << 32) | held.id as u64
+
+# Whether `holder` is `node`.
+fn is_node(holder: Option<u64>, node: u64) -> bool
+    match holder
+        Some(h) => h == node
+        None => false
 
 # The scene's number for a wire role.
 fn scene_role(role: Role) -> u32

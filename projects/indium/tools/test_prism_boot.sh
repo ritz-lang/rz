@@ -239,6 +239,8 @@
 #                        and `rz uninstall` of a service and a program,
 #                        four boots of one root disk), apps (the split session's
 #                        app checks in one login, PRISM_APPS),
+#                        a11y (`iris-mcp --prism` opens calc and works it
+#                        by role and name, over ssh: prism_a11y.py),
 #                        prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
 #                        read-back across a reboot of one /home disk),
@@ -338,7 +340,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate update rzinstall apps prismd home home-move home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate update rzinstall a11y apps prismd home home-move home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
@@ -429,7 +431,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate update rzinstall-install rzinstall-kept rzinstall-uninstall rzinstall-gone apps home-write home-read home-move; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate update rzinstall-install rzinstall-kept rzinstall-uninstall rzinstall-gone a11y apps home-write home-read home-move; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -764,6 +766,17 @@ qemu_update=()
 for word in "${ON_VOLUME[@]}"; do
     [ "$word" = "-no-reboot" ] || qemu_update+=("${word/id=root,readonly=on/id=root}")
 done
+# The a11y boot: its image is a developer's, with the program that asks for
+# the windows' trees and a key to log in with, and its sshd is forwarded.
+A11Y_ESP="$WORK/a11y-esp"
+A11Y_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')"
+on_volume "$A11Y_ESP" "${qemu_machine[@]}"
+qemu_a11y=()
+for word in "${ON_VOLUME[@]}"; do
+    [ "$word" = "user,id=net0" ] && word="user,id=net0,hostfwd=tcp:127.0.0.1:$A11Y_PORT-:22"
+    qemu_a11y+=("$word")
+done
+IRIS_MCP="$PROJECTS_DIR/iris-preview/build/debug/iris-mcp"
 
 # One boot: name, then the -serial argument. Prints prism_session.py's
 # `FRAME <seconds>` when the splash is up, `LOGIN one field under the
@@ -961,6 +974,23 @@ boot_update() {
     python3 "$SCRIPT_DIR/prism_m1.py" update --qmp "$dir/qmp.sock" \
         --serial "$WORK/update-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 2))" -- \
         qemu-system-x86_64 -audio none "${qemu_update[@]}" -display none
+}
+
+# The split session with its accessibility endpoint on, worked by the host's
+# iris-mcp on a QMP socket of its own.
+boot_a11y() {
+    local dir="$WORK/a11y"
+    mkdir -p "$dir/keys"
+    ssh-keygen -q -t ed25519 -N "" -C a11y -f "$dir/key" || return 1
+    cp "$dir/key.pub" "$dir/keys/$LOGIN_NAME"
+    image_volume "$A11Y_ESP" "-- mode=prism-v2 sshd=on a11y=on" \
+        --file "$INITRAMFS_TEST/prism-a11y.elf:/bin/prism-a11y" \
+        --dir "$dir/keys:/etc/sshd/authorized_keys" || return 1
+    python3 "$SCRIPT_DIR/prism_a11y.py" --iris-mcp "$IRIS_MCP" --iris-qmp "$dir/iris.sock" \
+        --guest "ssh -F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o LogLevel=ERROR -i $dir/key -p $A11Y_PORT $LOGIN_NAME@127.0.0.1" \
+        --qmp "$dir/qmp.sock" --serial "$WORK/a11y-serial.log" --shots "$dir" --timeout "$TIMEOUT" -- \
+        qemu-system-x86_64 -audio none "${qemu_a11y[@]}" -display none \
+        -qmp "unix:$dir/iris.sock,server=on,wait=off"
 }
 
 # The split session to its first prompt, then the parts PRISM_APPS names, in
@@ -1937,6 +1967,29 @@ stage_rzinstall() {
     done
     rm -f "$disk" "$vol.goliath"
     echo "PASS: rz install built a service on Indium and svcd swapped to it, the next boot kept it, and rz uninstall removed a program"
+}
+
+stage_a11y() {
+    local rc=0 out marker
+    [ -x "$IRIS_MCP" ] || { echo "FAIL: $IRIS_MCP is not built (the iris-preview package)" >&2; return 1; }
+    out="$(boot_a11y)" || rc=1
+    printf '%s\n' "$out"
+    boot_times a11y "$WORK/a11y-serial.log"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "NOSESSION " "UNGRANTED " "OPEN " "CLICK " "KEYS " "HAND " "PICTURE " "CHECK " \
+                "NEAREST " "PREVIEW " "LOGOUT "; do
+            if ! printf '%s\n' "$out" | grep -q "^$marker"; then
+                echo "FAIL: the a11y boot did not report '$marker'" >&2
+                rc=1
+            fi
+        done
+    fi
+    if [ "$rc" -ne 0 ] && [ -f "$WORK/a11y-serial.log" ]; then
+        echo "----- a11y boot serial log (tail) -----" >&2
+        tail -60 "$WORK/a11y-serial.log" | sed 's/^/  a11y: /' >&2
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: an agent's tools opened calc on the running desktop and worked it by role and name"
 }
 
 stage_prismd() {
