@@ -81,7 +81,9 @@ Four things hold RAM for the persistent tree, each bounded:
   by a lookup that passes through it) back to their on-disk `Edge`, and
   the next lookup reads them again. Dirty nodes, the root and the open
   group's paths are never dropped, and nothing is shed while a quiesced
-  group's frozen tree shares the nodes. The kernel's budget is 1/64 of RAM
+  group's frozen tree shares the nodes, nor during the lookup of one name
+  in a path (`Groups.hold_nodes`), which would otherwise drop and read
+  again what its next get needs. The kernel's budget is 1/64 of RAM
   in 16 KiB nodes (32 MiB on a 2 GB guest), at least 256 nodes.
 - **File data**: the `Groups` keeps the records it read and checked, as
   stored, keyed by their hash (`goliath/src/record_cache.ritz`, an S3-FIFO

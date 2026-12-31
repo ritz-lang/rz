@@ -437,6 +437,7 @@ pub struct Groups<D, A>
     last_id: u64            # the last dataset id given out here, its dataset destroyed or not
     records: RecordCache    # file records already read and checked
     open_records: OpenRecords   # file records the open group is still changing
+    holds: i64              # operations under way that keep their nodes (`hold_nodes`)
 
 # Ids from here on name views, never a dataset on the device.
 const VIEW_IDS: u64 = 0x8000000000000000
@@ -548,6 +549,7 @@ fn groups_of<D, A>(
         last_id: SYSTEM_DATASET,
         records: RecordCache.new(),
         open_records: OpenRecords.new(),
+        holds: 0,
     }
 
 # The volume `last` committed, taking changes in the group after it.
@@ -989,9 +991,31 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     pub fn resident_nodes(self: @Groups<D, A>) -> i64
         self.sets[self.at].tree.resident()
 
+    # Nodes the selected dataset's tree has read from the device (Tree.loads).
+    pub fn node_loads(self: @Groups<D, A>) -> i64
+        self.sets[self.at].tree.loads()
+
+    # Keep every node loaded from now until the matching `release_nodes`:
+    # an operation of several gets, such as looking up one name, then reads
+    # each node it needs once, where trimming after each get would drop, and
+    # read and open again, what the next one needs. The budget holds again
+    # once the outermost hold is released, so a hold spans a bounded number
+    # of gets, never a loop over input. Holds nest.
+    pub fn hold_nodes(self: @&Groups<D, A>)
+        self.holds += 1
+
+    # End a `hold_nodes`; the last one trims to the budget.
+    pub fn release_nodes(self: @&Groups<D, A>)
+        if self.holds <= 0
+            unreachable("release_nodes without hold_nodes")
+        self.holds -= 1
+        self.trim()
+
     # Shed loaded nodes past the budget, unless a quiesced group's frozen
-    # tree shares them.
+    # tree shares them or an operation holds them (`hold_nodes`).
     fn trim(self: @&Groups<D, A>)
+        if self.holds > 0
+            return
         for i in 0..self.sets.len()
             let keep: i64 = self.sets[i].node_budget
             if (i != 0 or self.frozen.is_none()) and self.sets[i].tree.resident() > keep
@@ -1902,13 +1926,15 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # is frozen until `sync` writes it; every other dataset it changed is
     # written here, its new root in the root tree the group commits. Its
     # number is returned. A dataset that does not write poisons the groups.
-    # RecordsOpen, changing nothing, while a file record is still open: the
-    # group would close without its bytes.
+    # RecordsOpen, changing nothing, while a file record is still open and
+    # changed since it was stored: the group would close without its bytes.
+    # One its block holds is dropped.
     pub fn quiesce(self: @&Groups<D, A>) -> Result<u64, TxgError>
         self.check_writable()?
         self.check_set(0)?
         if self.frozen.is_some()
             return Err(TxgError.Busy)
+        self.open_records.drop_stored()
         if self.open_records.len() > 0
             return Err(TxgError.RecordsOpen)
         let txg: u64 = self.open_txg()
@@ -2107,6 +2133,7 @@ impl<D: NodeStore + RootSink, A: Space> Groups<D, A>
     # for a machine that is ending.
     pub fn wipe_keys(self: @&Groups<D, A>)
         self.poisoned = true
+        self.open_records.wipe()
         for i in 0..self.sets.len()
             self.sets[i].keys.wipe()
             self.sets[i].tree.wipe_sealer()

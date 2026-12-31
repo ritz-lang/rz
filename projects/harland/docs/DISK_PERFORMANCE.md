@@ -60,7 +60,9 @@ since boot: calls, bytes, time and the slowest call, sealing and opening
 apart. It has a line for the crypt layer (`disk chacha20` or `disk xts`,
 `disk none` on a plain device), one for each key purpose of Goliath's
 sealers (node, space, data, log, every pool's together), one for the
-storage pool's record cache (`reopens` are the hits on a sealed record,
+share of those the pool's own passes made (`scrub` and `mount`, every
+purpose together, so a workload's opens can be told from the pool's), one
+for the storage pool's record cache (`reopens` are the hits on a sealed record,
 which is opened again at every read), and one for each loaded dataset's
 file records, with how they are sealed: `plain`, `pool-key` (the machine
 key), `own-key` (a home under its account's key) or `locked`. No key,
