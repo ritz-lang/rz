@@ -40,9 +40,9 @@ fn demo() -> Result<(), EditError>
 | `richtext.style` | `InlineStyle` (bold, italic, underline, code), `StyleSet`, `StyleRun`, `Runs` (a block's runs: `as_span()`, `styles_at`, `covers`, `set_style`) |
 | `richtext.block` | `BlockKind` (paragraph, heading 1-3, bullet and numbered item; `continuation()`), `Block` (`as_view()`, `len()`, `kind`, `runs`, `is_boundary`) |
 | `richtext.document` | `Pos`, `TextRange`, `EditError`, `Fragment`, `Document` (`blocks()`, `block(i)`, `check`, `prev_pos`/`next_pos`, `copy`, `insert`, `delete`, `to_text`, `eq`) |
-| `richtext.editor` | `Editor`: `insert_text`, `type_text`, `split_block`, `delete`, `toggle_style`, `set_kind`, `undo`, `redo` |
+| `richtext.editor` | `Editor`: `insert_text`, `type_text`, `type_over`, `split_block`, `delete`, `toggle_style`, `set_kind`, `set_kinds`, `undo`, `redo` |
 | `richtext.markdown` | `load_markdown(text)` (a `Result<Document, MarkdownError>`), `save_markdown(doc)` (a `String`) |
-| `richtext.layout` | `TextMetrics` (what layout asks of fonts), `layout_block` (a `Paragraph`: `line(i)`, `size`, `caret_rect`, `hit`, `offset_on_line`), `layout_document` (a `DocumentLayout`: `caret_rect`, `hit`, `up`, `down`), `BlockMeasure` (iris.core's `Measure` over a document's blocks) |
+| `richtext.layout` | `TextMetrics` (what layout asks of fonts), `layout_block` (a `Paragraph`: `line(i)`, `size`, `caret_rect`, `hit`, `offset_on_line`), `layout_document` (a `DocumentLayout`: `caret_rect`, `range_rects`, `hit`, `up`, `down`), `BlockMeasure` (iris.core's `Measure` over a document's blocks) |
 | `richtext.fonts` | `AngeloMetrics` (`TextMetrics` from angelo fonts: `new(regular, sizes)`, `set_face`), `Typeface`, `TypeSizes` |
 | `richtext.app` | `RichText<T: TextMetrics, F: Files>` (an iris.ui `App<Input>`: `open(path, metrics, files)`, `document`, `caret`, `saved`, `markdown`, `status`), `Input`, `Files` (`DiskFiles`, or a test's fake), `Saved` |
 
@@ -69,7 +69,7 @@ fn demo() -> Result<(), EditError>
   reverse order, redo applies them again, and any new action clears redo.
   Text typed where the last typing ended joins that step, so a typed run of
   text undoes as one; a block break, a move of the caret or any other edit
-  starts a new step.
+  starts a new step. Text typed over a range deletes it in the same step.
 - **Toggling** a style over a range turns it off when every character in
   the range has it, and on for all of them otherwise.
 
@@ -122,24 +122,30 @@ line saying whether the file is saved.
   join blocks at a block's edge. The arrows, Home and End move the caret;
   PageUp and PageDown move it a page's height. Up, Down, PageUp and
   PageDown keep their column across short lines.
+- **Selection.** Shift with any of those moves selects from where the caret
+  was. What is typed, Enter, Backspace and Delete replace the selection, and
+  one Ctrl+Z brings it back. That, a move without Shift, an undo or a redo
+  ends the selection; a style, a block kind and a save keep it.
 - **Scrolling.** The page fills the window between the toolbar and the
   status line; iris tells the app its height (`on_size`). After every edit
   and move the page scrolls the least that shows the caret's line with the
   page margin either side, never past the document's end; PageUp and
   PageDown scroll it with the caret.
 - **Styles.** Ctrl+B, Ctrl+I and Ctrl+U (and the B, I and U buttons)
-  toggle the style over the word at the caret: the characters other than
-  spaces on both sides of it. With spaces on both sides they do nothing.
-  A heading or list button, or Ctrl+1, Ctrl+2 or Ctrl+3 for a heading
-  level, turns the caret's block into that kind, or back into a paragraph
-  when it is that kind already.
+  toggle the style over the selection. With none they take the word at the
+  caret, the characters other than spaces on both sides of it, and with
+  spaces on both sides they do nothing. A heading or list button, or
+  Ctrl+1, Ctrl+2 or Ctrl+3 for a heading level, turns the caret's block, or
+  every block from one end of the selection to the other, into that kind, or
+  back into paragraphs when they all are that kind already.
 - **History and files.** Ctrl+Z undoes, Ctrl+Y redoes, Ctrl+S saves the
   document as Markdown; Escape closes. A file that does not load (unreadable,
   or not UTF-8) opens as an empty document and is never written.
 - **Drawing.** The page is an iris `text_page` leaf: the app sets each line
   of each run itself and hands iris the runs, each with its pen position,
-  baseline, size and look (bold, italic, underline), and the caret as a
-  mark. Only the lines in view are set. Code shows in the accent tone.
+  baseline, size and look (bold, italic, underline), the selection as a
+  highlight under each line it is on, and the caret as a mark. Only the lines
+  in view are set. Code shows in the accent tone.
 
 The `prismd` boot suite's `richtext` (`harland/tools/boot_suite.sh prismd`)
 is its QEMU gate: prismd with

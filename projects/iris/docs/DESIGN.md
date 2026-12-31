@@ -725,7 +725,7 @@ draw into after each update (`paint_canvases`; prism's `step_canvases`). Only
 the boxes the app marks become damage (`PaintOp.Canvas`), so a frame that
 marks nothing on a canvas never repaints it, and one that marks nothing at all
 commits nothing. `scroll` is built (§4.6, §5.4). `TestUi` lends its canvases too (`canvas`, `canvas_mut`,
-`paint_test_canvases`) and renders to a surface a test can read. `text_page` is a leaf for an app that sets its own text, as an editor does: runs, each with its pen position, baseline, size and look (bold, italic, underline), and marks such as a caret over them (`PaintOp.Page`, `iris.core.page`). A key pressed with Ctrl and a key that types reaches an app as `Key.Ctrl` of the lower case of what it types, and with Alt as `Key.Alt` of it. A canvas app may draw through its own surface over `CanvasPixels.rows()`, every row's bytes at once. A builder takes its message type from where it goes (LANGUAGE_SPEC §4.4,
+`paint_test_canvases`) and renders to a surface a test can read. `text_page` is a leaf for an app that sets its own text, as an editor does: runs, each with its pen position, baseline, size and look (bold, italic, underline), highlights such as a selection under them, and marks such as a caret over them (`PaintOp.Page`, `iris.core.page`). A key pressed with Ctrl and a key that types reaches an app as `Key.Ctrl` of the lower case of what it types, and with Alt as `Key.Alt` of it. A canvas app may draw through its own surface over `CanvasPixels.rows()`, every row's bytes at once. A builder takes its message type from where it goes (LANGUAGE_SPEC §4.4,
 the expected type): a view's tail, a child line, a typed `let`, through a
 modifier chain. Only a node in no such slot names it, `text<Msg>("x").canvas_id()`.
 
