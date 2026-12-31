@@ -891,7 +891,8 @@ fn heap_vec() -> i64
     x
 ```
 
-The collections' `_in` constructors take one: `vec_new_in` / `vec_with_cap_in`
+The collections' `_in` constructors take one: `vec_new_in` / `vec_with_cap_in` /
+`vec_zeroed_in`
 (`ritzlib.gvec`), `string_new_in` / `string_with_cap_in` (`ritzlib.string`) and
 `hashmap_new_in` / `hashmap_with_cap_in` and `hashmap_i64_new_in` /
 `hashmap_i64_with_cap_in` (`ritzlib.hashmap`), whose grows build the bigger
@@ -1179,6 +1180,7 @@ struct Vec<T>
 | `vec_from_span` | `fn<T>(xs: Span<T>) -> Vec<T>` | An owned copy of `xs`, in order (plain-data T); empty if out of memory |
 | `vec_new_in` | `fn<T>(a: *Allocator) -> Vec<T>` | Empty, every grow from `a` (reserves 8 elements) |
 | `vec_with_cap_in` | `fn<T>(a: *Allocator, cap: i64) -> Vec<T>` | With capacity, from `a` |
+| `vec_zeroed_in` | `fn<T>(a: @Allocator, len: i64) -> Vec<T>` | `len` all-zero elements from `a`; empty if `len` <= 0 or `a` is out of memory |
 
 **Core Operations** are methods (`impl<T> Vec<T>`, AGAST #4445):
 

@@ -1,0 +1,216 @@
+# A directory's identity: the number an open of it is given, which stays
+# with the directory through a move and an edit, so the kernel's fchmod of a
+# directory fd finds the directory it opened rather than whatever is at the
+# path it was opened by.
+
+import ritzlib.strview { StrView }
+import ritzlib.span { Span, span_from_strview }
+import ritzlib.result
+import ritzlib.option
+import goliath.blob_store { MemoryBlobStore, memory_store_free }
+import goliath.hosted { memory_store_new }
+import goliath.namespace {
+    Namespace, NsStat, namespace_new, namespace_open, namespace_root, namespace_write_at,
+    namespace_mkdir, namespace_link, namespace_delete, namespace_stat, namespace_move_dir,
+    namespace_identify, namespace_chmod_file, namespace_fork, namespace_drop, namespace_resolve
+}
+import goliath.blob_id { BlobId, blob_id_eq }
+import goliath.error { ErrorCode }
+
+const MODE_DIR_DEFAULT: u32 = 493     # 0755
+const MODE_PRIVATE: u32 = 448         # 0700
+const MODE_SHARED: u32 = 1023         # 01777
+
+[[test_helper]]
+fn put(ns: *Namespace, path: StrView, text: StrView) -> ErrorCode
+    let data: Span<u8> = span_from_strview(text)
+    namespace_write_at(ns, path, @data, 0)
+
+# The stat of `path`, which must be there.
+[[test_helper]]
+fn stat_of(ns: *Namespace, path: StrView) -> NsStat
+    match namespace_stat(ns, path)
+        Ok(st) => st
+        Err(_) =>
+            assert false, "the path is there"
+            unreachable("the assert stops the test")
+
+# The identity of the directory at `path`, which must be one.
+[[test_helper]]
+fn identity_of(ns: @&Namespace, path: StrView) -> u64
+    match namespace_identify(ns, path)
+        Ok(file) => file
+        Err(_) =>
+            assert false, "a directory is identified"
+            unreachable("the assert stops the test")
+
+# What identify answers for `path`: Ok, or why it refuses.
+fn identify_code(ns: @&Namespace, path: StrView) -> ErrorCode
+    match namespace_identify(ns, path)
+        Ok(_) => ErrorCode.Ok
+        Err(e) => e
+
+# What chmod_file answers: Ok, or why it changed nothing.
+fn chmod_code(ns: @&Namespace, file: u64, mode: u32, hint: StrView) -> ErrorCode
+    match namespace_chmod_file(ns, file, mode, hint)
+        Ok(_) => ErrorCode.Ok
+        Err(e) => e
+
+fn same_blob(a: BlobId, b: BlobId) -> bool
+    blob_id_eq(@a, @b)
+
+fn same_stat(a: NsStat, b: NsStat) -> bool
+    a.is_dir == b.is_dir and a.is_link == b.is_link and a.size == b.size and
+        a.modified == b.modified and a.mode == b.mode and a.file == b.file and a.links == b.links
+
+[[test]]
+fn test_identify_gives_a_directory_one_lasting_number() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/e") == ErrorCode.Ok
+    let d: u64 = identity_of(@&ns, "/d")
+    assert d != 0, "an identity is never 0"
+    assert identity_of(@&ns, "/d") == d, "a second open finds the same one"
+    assert identity_of(@&ns, "/e") != d, "another directory has its own"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_identify_refuses_a_file_the_root_and_a_missing_path() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert put(@ns, "/f", "x") == ErrorCode.Ok
+    assert identify_code(@&ns, "/f") == ErrorCode.NotADirectory, "a file"
+    assert identify_code(@&ns, "/") == ErrorCode.PermissionDenied, "the root has no entry"
+    assert identify_code(@&ns, "/none") == ErrorCode.NotFound, "a missing path"
+    assert stat_of(@ns, "/f").file == 0, "the refused file gains no identity"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_an_identified_directory_stats_as_it_did() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert put(@ns, "/d/f", "x") == ErrorCode.Ok
+    let before: NsStat = stat_of(@ns, "/d")
+    identity_of(@&ns, "/d")
+    assert same_stat(stat_of(@ns, "/d"), before), "an open changes nothing stat shows"
+    assert stat_of(@ns, "/d").file == 0, "a directory still has no file number"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_the_identity_moves_with_the_directory_not_its_old_name() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    let d: u64 = identity_of(@&ns, "/d")
+    assert namespace_move_dir(@ns, "/d", "/e").is_ok()
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert identity_of(@&ns, "/e") == d, "the moved directory keeps it"
+    assert identity_of(@&ns, "/d") != d, "the new directory at the old name has its own"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_the_identity_survives_a_create_inside() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/p") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/p/d") == ErrorCode.Ok
+    let d: u64 = identity_of(@&ns, "/p/d")
+    # A fork shares the tree, so the create below copies /p/d and /p.
+    var fork: Namespace = namespace_fork(@ns)
+    let before: BlobId = namespace_resolve(@ns, "/p/d")
+    assert put(@ns, "/p/d/x", "x") == ErrorCode.Ok
+    assert not same_blob(namespace_resolve(@ns, "/p/d"), before), "the create copied it"
+    assert identity_of(@&ns, "/p/d") == d, "the copy a create makes keeps it"
+    namespace_drop(@fork)
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_rename_over_an_empty_directory_leaves_one_entry_per_identity() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/a") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/b") == ErrorCode.Ok
+    let a: u64 = identity_of(@&ns, "/a")
+    let b: u64 = identity_of(@&ns, "/b")
+    assert namespace_move_dir(@ns, "/a", "/b").is_ok()
+    assert identity_of(@&ns, "/b") == a, "/b is the moved directory"
+    let replaced: ErrorCode = chmod_code(@&ns, b, MODE_PRIVATE, "/b")
+    assert replaced == ErrorCode.NotFound, "the replaced directory is in the tree no more"
+    assert namespace_chmod_file(@&ns, a, MODE_PRIVATE, "/a").is_ok(), "the moved one is found"
+    assert stat_of(@ns, "/b").mode == MODE_PRIVATE
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_chmod_file_changes_the_directory_at_its_hint() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    let d: u64 = identity_of(@&ns, "/d")
+    assert namespace_chmod_file(@&ns, d, MODE_SHARED, "/d").is_ok()
+    assert stat_of(@ns, "/d").mode == MODE_SHARED
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_chmod_file_finds_a_moved_directory_and_spares_the_new_one() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/q") == ErrorCode.Ok
+    let d: u64 = identity_of(@&ns, "/d")
+    assert namespace_move_dir(@ns, "/d", "/q/e").is_ok()
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert namespace_chmod_file(@&ns, d, MODE_PRIVATE, "/d").is_ok()
+    assert stat_of(@ns, "/q/e").mode == MODE_PRIVATE, "the directory the fd opened"
+    assert stat_of(@ns, "/d").mode == MODE_DIR_DEFAULT, "not the one now at its old name"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_chmod_file_of_a_removed_directory_is_not_found() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    let d: u64 = identity_of(@&ns, "/d")
+    assert namespace_delete(@ns, "/d") == ErrorCode.Ok
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert chmod_code(@&ns, d, MODE_PRIVATE, "/d") == ErrorCode.NotFound
+    assert stat_of(@ns, "/d").mode == MODE_DIR_DEFAULT, "the new directory is left alone"
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_identity_0_matches_no_entry() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    let unidentified: ErrorCode = chmod_code(@&ns, 0, MODE_PRIVATE, "/d")
+    assert unidentified == ErrorCode.NotFound, "an unidentified directory at the hint is no match"
+    assert stat_of(@ns, "/d").mode == MODE_DIR_DEFAULT
+    memory_store_free(@store)
+    0
+
+[[test]]
+fn test_a_new_link_never_takes_a_directory_identity() -> i32
+    var store: MemoryBlobStore = memory_store_new()
+    var ns: Namespace = namespace_new(@store)
+    assert namespace_mkdir(@ns, "/d") == ErrorCode.Ok
+    assert put(@ns, "/f", "x") == ErrorCode.Ok
+    let d: u64 = identity_of(@&ns, "/d")
+    # A namespace opened on the same tree (`ns` is not used again) counts
+    # identities afresh from what is in it.
+    let root: BlobId = namespace_root(@ns)
+    var reader: Namespace = namespace_open(@store, @root)
+    match namespace_link(@reader, "/f", "/g")
+        Ok(file) => assert file != d, "the file's number is past the directory's"
+        Err(_) => assert false, "the link is made"
+    memory_store_free(@store)
+    0

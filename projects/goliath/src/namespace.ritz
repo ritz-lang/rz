@@ -35,9 +35,9 @@
 # A store holds one namespace.
 
 import ritzlib.strview { StrView, strview_empty }
-import ritzlib.span { Span, span_empty, span_from_strview, span_from_ptr }
+import ritzlib.span { Span, span_empty, span_from_strview, span_from_ptr, span_from_vec }
 import ritzlib.memory { Allocator }
-import ritzlib.gvec { Vec, vec_new_in }
+import ritzlib.gvec { Vec, vec_new_in, vec_zeroed_in }
 import ritzlib.result
 import ritzlib.option
 import goliath.alloc { allocator_alloc, allocator_free }
@@ -56,7 +56,10 @@ import goliath.dir_entry {
     dir_entry_disk_size, DIR_HEADER_SIZE
 }
 import goliath.dir_index { DirIndex, Probe, name_hash }
-import goliath.path { path_is_absolute, path_is_root, path_validate, PathIter, path_iter_new, path_iter_next }
+import goliath.path {
+    GOLIATH_PATH_MAX, path_is_absolute, path_is_root, path_validate, PathIter, path_iter_new,
+    path_iter_next
+}
 import goliath.error { ErrorCode }
 
 # Maximum entries per directory. A directory blob is copied whole when it is
@@ -621,7 +624,7 @@ const OP_MKDIR: i32 = 1
 const OP_CHMOD: i32 = 4
 const OP_DELETE: i32 = 2
 const OP_DETACH: i32 = 3   # remove an entry, a non-empty directory too
-const OP_IDENTIFY: i32 = 5 # give a file's entry the identity `file`
+const OP_IDENTIFY: i32 = 5 # give an entry the identity `file`
 
 # Permission bits: what an entry's mode keeps of the mode it is given.
 const MODE_PERM_MASK: u32 = 4095   # 07777
@@ -1090,7 +1093,8 @@ pub fn namespace_move_dir(ns: *Namespace, from: StrView, to: StrView) -> Result<
                 return Err(missing)
     var arrive: Change = Change {
         op: OP_MKDIR, kind: ENTRY_DIRECTORY, id: blob_id_copy(@entry.blob_id), size: 0,
-        modified: entry.metadata.modified, mode: entry.metadata.mode, keep_mode: false, file: 0
+        modified: entry.metadata.modified, mode: entry.metadata.mode, keep_mode: false,
+        file: entry.metadata.file
     }
     let placed: ErrorCode = commit(ns, to, @arrive)
     if placed != ErrorCode.Ok
@@ -1258,19 +1262,19 @@ fn take_file(ns: *Namespace) -> u64
     ns.next_file = file + 1
     file
 
-# The largest identity of any entry below directory `dir` (0 for none).
+# The largest identity of any entry below directory `dir`, a directory's
+# own included (0 for none).
 fn max_file_below(ns: *Namespace, dir: *BlobId) -> u64
     var largest: u64 = 0
     let count: i32 = read_dir_count(ns, dir)
-    var i: i32 = 0
-    while i < count
+    for i in 0..count
         let entry: NsEntry = read_dir_entry(ns, dir, i)
-        var found: u64 = entry.metadata.file
+        if entry.metadata.file > largest
+            largest = entry.metadata.file
         if dir_entry_is_dir(@entry)
-            found = max_file_below(ns, @entry.blob_id)
-        if found > largest
-            largest = found
-        i = i + 1
+            let below: u64 = max_file_below(ns, @entry.blob_id)
+            if below > largest
+                largest = below
     largest
 
 # How many entries below directory `dir` name the file `file`.
@@ -1380,9 +1384,69 @@ fn rebuilt_dir(
         return Err(ErrorCode.OutOfMemory)
     Ok(Some(rebuilt))
 
-# A path naming the file `file`, written into `out`: a view of `out`. None
-# when no entry names it (every name is gone, or `file` is 0), or when every
-# name is too long for `out`.
+# ============================================================================
+# Directory identity: the directory an open found, wherever it is now
+# ============================================================================
+#
+# An open directory's path and blob both stop naming it: a move gives it
+# another path, and any edit of a directory something else holds copies it
+# under a new blob. Its entry's identity does neither: a move takes it to the
+# new name, and the copies an edit makes keep their entry's metadata. Only
+# an open gives a directory one, so a tree nothing opens carries none, and
+# stat never shows it (NsStat.file stays 0 for a directory).
+
+# The identity of the directory at `path`, given one now if it has none:
+# never 0. NotADirectory for a file or link, PermissionDenied for the root
+# (it has no entry to hold one), find_entry's error for a missing path, and
+# commit's (OutOfMemory) when the entry can't be rewritten.
+pub fn namespace_identify(ns: @&Namespace, path: StrView) -> Result<u64, ErrorCode>
+    if check_path(path) != ErrorCode.Ok
+        return Err(ErrorCode.InvalidPath)
+    if path_is_root(path)
+        return Err(ErrorCode.PermissionDenied)
+    let entry: NsEntry = find_entry(ns, path)?
+    if not dir_entry_is_dir(@entry)
+        return Err(ErrorCode.NotADirectory)
+    if entry.metadata.file != 0
+        return Ok(entry.metadata.file)
+    var identify: Change = removal(OP_IDENTIFY)
+    identify.file = take_file(ns)
+    let code: ErrorCode = commit(ns, path, @identify)
+    if code != ErrorCode.Ok
+        return Err(code)
+    Ok(identify.file)
+
+# Set the permission bits of the entry whose identity is `file` to `mode`,
+# as namespace_chmod would at its path. `hint` is where to look first (the
+# path it was opened by); when the entry there is another, the tree is
+# walked for it. NotFound when no entry has `file`, and always for 0, which
+# is no identity.
+pub fn namespace_chmod_file(
+    ns: @&Namespace, file: u64, mode: u32, hint: StrView
+) -> Result<(), ErrorCode>
+    if file == 0
+        return Err(ErrorCode.NotFound)
+    if check_path(hint) == ErrorCode.Ok and not path_is_root(hint)
+        match find_entry(ns, hint)
+            Ok(entry) =>
+                if entry.metadata.file == file
+                    return code_result(namespace_chmod(ns, hint, mode))
+            Err(_) => pass
+    let room: Vec<u8> = vec_zeroed_in<u8>(memory_store_allocator(ns.store), GOLIATH_PATH_MAX)
+    if room.len == 0
+        return Err(ErrorCode.OutOfMemory)
+    match namespace_name_of(ns, file, span_from_vec<u8>(@room))
+        Some(path) => code_result(namespace_chmod(ns, path, mode))
+        None => Err(ErrorCode.NotFound)
+
+fn code_result(code: ErrorCode) -> Result<(), ErrorCode>
+    match code
+        Ok => Ok(())
+        _ => Err(code)
+
+# A path naming the file (or directory) `file`, written into `out`: a view
+# of `out`. None when no entry names it (every name is gone, or `file` is 0),
+# or when every name is too long for `out`.
 pub fn namespace_name_of(ns: *Namespace, file: u64, out: [u8]) -> Option<StrView>
     if file == 0
         return None
@@ -1401,12 +1465,13 @@ fn name_below(ns: *Namespace, dir: *BlobId, file: u64, out: [u8], at: i64) -> Op
         let end: i64 = at + 1 + name.len
         if end > out.len
             continue
+        let named: bool = entry.metadata.file == file
         let is_dir: bool = dir_entry_is_dir(@entry)
-        if not is_dir and entry.metadata.file != file
+        if not named and not is_dir
             continue
         out[at] = '/'
         out.slice(at + 1, end).copy_from(span_from_strview(name))
-        if not is_dir
+        if named
             return Some(end)
         match name_below(ns, @entry.blob_id, file, out, end)
             Some(found) => return Some(found)

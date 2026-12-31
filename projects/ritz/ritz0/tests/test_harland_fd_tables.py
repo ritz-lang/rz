@@ -340,6 +340,9 @@ pub fn namespace_name_of(ns: *Namespace, file: u64, out: [u8]) -> Option<StrView
         return None
     Some(StrView { ptr: @g_paths[g_linked][0], len: g_lens[g_linked] })
 
+pub fn namespace_identify(ns: @&Namespace, path: StrView) -> Result<u64, ErrorCode>
+    Err(ErrorCode.NotFound)
+
 # Writes that carried data, whether `path` now holds `want`, and blob holds
 # not yet dropped.
 pub fn stub_writes() -> i32
@@ -411,6 +414,9 @@ pub fn kfs_rename(from: StrView, to: StrView) -> Result<(), Errno>
     Err(Errno.NoEnt)
 
 pub fn kfs_chmod(path: StrView, mode: u32) -> Result<(), Errno>
+    Ok(())
+
+pub fn kfs_chmod_dir(file: u64, hint: StrView, mode: u32) -> Result<(), Errno>
     Ok(())
 
 pub fn kfs_persist_mkdir(path: StrView) -> i32
