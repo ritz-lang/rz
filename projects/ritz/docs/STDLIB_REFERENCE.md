@@ -5014,6 +5014,7 @@ extension.
 |----------|-----------|-------------|
 | `read_file` | `fn(path: StrView) -> Result<String, Errno>` | Whole contents of a file |
 | `read_file_capped` | `fn(path: StrView, max: i64) -> Result<String, Errno>` | Whole contents of a regular file of at most `max` bytes, for a file the program does not control: `Err(FBig)` past `max`, `Err(IsDir)` for a directory, `Err(Inval)` for a FIFO, device or socket, none of which is waited on; follows a symlink |
+| `read_file_bytes_capped` | `fn(path: StrView, max: i64) -> Result<Vec<u8>, Errno>` | `read_file_capped` for binary contents, NULs included, with the same refusals |
 | `write_file` | `fn(path: StrView, content: StrView) -> Result<i64, Errno>` | Create/truncate (0644) and write; `Ok` = bytes written |
 | `write_file_bytes` | `fn(path: StrView, content: [u8]) -> Result<i64, Errno>` | `write_file` for binary content, NULs included; `Ok` = bytes written |
 | `write_file_bytes_mode` | `fn(path: StrView, content: [u8], mode: i32) -> Result<i64, Errno>` | `write_file_bytes`, a new file made with permission bits `mode` (umask applies on Linux; Harland records bits only at creation) |

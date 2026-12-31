@@ -1,0 +1,125 @@
+# service_life: authd's phases under svcd, and its run state across them.
+#
+# An overlap swap (projects/harland/docs/SUPERVISOR.md section 7.1) starts
+# the successor on standby: it holds its names and serves no request, and
+# neither reads nor writes /run/authd, which the live authd still writes.
+# svcd sends it Activate only once the live one's job has ended, so the
+# state is then whole and nobody else's: the successor takes it up
+# (take_up), keeps it as its own, and only then answers Activate. A first
+# start, or a restart after a crash, is active from its first turn and
+# takes up the same way.
+#
+# An active authd keeps its run state before it answers each request that
+# changed it, so a request id it answered is one its successor knows.
+#
+# The live one is sent Drain. Requests are served one at a time, so none is
+# in flight when it reads the order: it keeps its state a last time, answers
+# Drained, and from then on serves nothing and writes nothing until svcd
+# ends it. A request still queued then is answered by the successor, after
+# the client's reconnect (SUPERVISOR.md section 7.2).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.svc_control { Order }
+
+import lib.authd { Authd, Host, Resumed }
+import lib.run_dir { RunDir, RunDirError }
+import lib.run_state { RunState }
+
+# Where an authd is in its life.
+pub enum Phase
+    Standby                     # an overlap's successor before Activate
+    Active                      # serves requests and keeps the run state
+    Drained                     # told to Drain: serves and writes nothing more
+
+impl Phase
+    # The phase a process starts in: Standby when svcd started it as an
+    # overlap's successor (ritzlib.svc_control standing_by).
+    pub fn at_start(standby: bool) -> Phase
+        if standby then Phase.Standby else Phase.Active
+
+    # True when requests are served: Active alone.
+    pub fn serves(self: Phase) -> bool
+        match self
+            Active => true
+            Standby | Drained => false
+
+# What a take-up went on from.
+pub enum Source
+    Kept                        # the state its predecessor kept, read whole
+    Unkept                      # none was kept: a boot, or a predecessor that never kept one
+    Unread(RunDirError)         # one was kept and did not read: taken as lost
+
+impl Source
+    # The source in words, for authd's log.
+    pub fn describe(self: Source) -> String
+        var out: String = string_new()
+        match self
+            Kept => out.push_str("the kept run state")
+            Unkept => out.push_str("no run state")
+            Unread(e) => format_into(@&out, "a lost run state ({e.describe().as_view()})")
+        out
+
+# What a take-up did.
+pub struct TakenUp
+    source: Source
+    resumed: Resumed
+    unkept: Option<RunDirError> # why the state taken up was not kept as this process's own
+
+# What an order from svcd did. Either way the caller then obeys it, so
+# svcd's wait ends.
+pub enum Obeyed
+    Activated(TakenUp)          # the standby took up the run state and is active
+    Drained(Option<RunDirError>)    # why the last state was not kept, if it was not
+    Unchanged(Phase)            # Activate when not on standby, or Drain once drained
+
+# Take up the run state `run` holds, in place of whatever `authd` knew, and
+# keep what it took up as this process's own. Its predecessor has ended, or
+# never was: this is the run state's only writer from now on.
+pub fn take_up<H: Host>(authd: @&Authd<H>, run: @&RunDir) -> TakenUp
+    var source: Source = Source.Unkept
+    let resumed: Resumed = match run.load()
+        Ok(found) =>
+            match found
+                Some(state) =>
+                    source = Source.Kept
+                    authd.resume(state)
+                None => authd.resume_fresh()
+        Err(e) =>
+            source = Source.Unread(e)
+            authd.resume_lost()
+    let unkept: Option<RunDirError> = match keep_state(authd, run)
+        Ok(_) => None
+        Err(e) => Some(e)
+    TakenUp { source: source, resumed: resumed, unkept: unkept }
+
+# Keep `authd`'s run state in `run`: whether it wrote, as RunDir.keep says.
+pub fn keep_state<H: Host>(authd: @&Authd<H>, run: @&RunDir) -> Result<bool, RunDirError>
+    let state: RunState = authd.run_state()
+    run.keep(@state)
+
+# Carry out `order` for `authd` in `phase`: the phase it is in after, and
+# what it did.
+pub fn obey<H: Host>(phase: @&Phase, authd: @&Authd<H>, run: @&RunDir, order: Order) -> Obeyed
+    match order
+        Activate(_) =>
+            match *phase
+                Standby =>
+                    let taken: TakenUp = take_up(authd, run)
+                    *phase = Phase.Active
+                    Obeyed.Activated(taken)
+                Active | Drained => Obeyed.Unchanged(*phase)
+        Drain(_) =>
+            match *phase
+                Active =>
+                    let unkept: Option<RunDirError> = match keep_state(authd, run)
+                        Ok(_) => None
+                        Err(e) => Some(e)
+                    *phase = Phase.Drained
+                    Obeyed.Drained(unkept)
+                Standby =>
+                    # Nothing to keep, and no later Activate makes it a writer.
+                    *phase = Phase.Drained
+                    Obeyed.Drained(None)
+                Drained => Obeyed.Unchanged(Phase.Drained)

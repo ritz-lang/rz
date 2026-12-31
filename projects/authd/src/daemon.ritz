@@ -1,11 +1,16 @@
 # daemon: authd, the service on Harland.
 #
-#     authd [--store DIR] [--control SEED] (--prism | --console)
+#     authd [--store DIR] [--run DIR] [--control SEED] [--standby]
+#           (--prism | --console)
 #
 # The accounts are the system's (lib/store.ritz StoreDirs) unless --store
-# names another directory. Started by svcd with a control page (`--control
-# SEED`, ritzlib.svc_control), it says Ready there once it serves, and
-# answers svcd's Pings with how many sessions run.
+# names another directory; the run state is kept in /run/authd
+# (lib/run_dir.ritz) unless --run names another. Started by svcd with a
+# control page (`--control SEED`, ritzlib.svc_control), it says Ready there
+# once it serves, and answers svcd's Pings with how many sessions run.
+# Started with --standby, as an overlap swap's successor, it serves nothing
+# until svcd's Activate; told to Drain, it serves nothing more
+# (lib/service_life.ritz).
 # init starts it with the capabilities lib/seat.ritz lists, AUTHD_SEED_*.
 # It answers each request on its login channel (lib/serve.ritz); a login
 # starts a session (lib/session_host.ritz). On a display it serves the seat
@@ -24,17 +29,20 @@ import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.span { Span, span_from_vec }
 import ritzlib.strview { StrView }
-import ritzlib.svc_control { CONTROL_FLAG, Supervised, supervised }
+import ritzlib.svc_control { CONTROL_EVENT_DATA, CONTROL_FLAG, Order, STANDBY_FLAG, Supervised }
+import ritzlib.svc_control { standing_by, supervised }
 import ritzlib.time { duration_ms }
 
 import cryptosec.argon2 { Argon2Params }
 
-import lib.authd { Authd, JobId, Verdict, authd_new }
+import lib.authd { Authd, JobId, Resumed, Verdict, authd_new }
+import lib.run_dir { RUN_DIR, RunDir }
 import lib.seat { AUTHD_SEED_CHANNEL, AUTHD_SEED_LOGIN }
 import lib.seat { AUTHD_SEED_NAMESPACE, AUTHD_SEED_RESOLVER, AUTHD_SEED_SEAT_JOB }
 import lib.seat { AUTHD_SEED_SEAT_LINE, AUTHD_SEED_USERS, MSG_AUTHD }
 import lib.seat { SeatMessage, UnlockAsk, UnlockReply, UnlockVerdict, read_seat }
 import lib.serve { serve }
+import lib.service_life { Obeyed, Phase, TakenUp, keep_state, obey, take_up }
 import lib.session_host { Seat, SessionDevices, SessionHost }
 import lib.store { AccountStore, StoreDirs }
 
@@ -51,11 +59,13 @@ enum SeatKind
 # What the command line asks for.
 struct Options
     store: StoreDirs
+    run: StrView                # the run state's directory
     seat: SeatKind
 
 # The options `args` give; None for anything else.
 fn parse_options(args: Span<StrView>) -> Option<Options>
     var store: StoreDirs = StoreDirs.system()
+    var run: StrView = RUN_DIR
     var seat: Option<SeatKind> = None
     var i: i64 = 1
     while i < args.len
@@ -67,13 +77,18 @@ fn parse_options(args: Span<StrView>) -> Option<Options>
         else if arg.eq("--store") and i + 1 < args.len
             i += 1
             store = StoreDirs.only(args[i])
+        else if arg.eq("--run") and i + 1 < args.len
+            i += 1
+            run = args[i]
         else if arg.eq(CONTROL_FLAG) and i + 1 < args.len
             i += 1
+        else if arg.eq(STANDBY_FLAG)
+            pass
         else
             return None
         i += 1
     match seat
-        Some(s) => Some(Options { store: store, seat: s })
+        Some(s) => Some(Options { store: store, run: run, seat: s })
         None => None
 
 pub fn main(args: Span<StrView>) -> i32
@@ -81,7 +96,8 @@ pub fn main(args: Span<StrView>) -> i32
     let options: Options = match parse_options(args)
         Some(o) => o
         None =>
-            eprint("usage: authd [--store DIR] [--control SEED] (--prism | --console)\n")
+            eprint("usage: authd [--store DIR] [--run DIR] [--control SEED] [--standby] ")
+            eprint("(--prism | --console)\n")
             return EXIT_USAGE
     let store: AccountStore = match AccountStore.open_in(@options.store)
         Ok(s) => s
@@ -106,13 +122,39 @@ pub fn main(args: Span<StrView>) -> i32
         seat,
     )
     var authd: Authd<SessionHost> = authd_new<SessionHost>(host, store, Argon2Params.new())
+    var life = Life {
+        phase: Phase.at_start(standing_by(args)), run: RunDir.at(options.run), failing: false,
+    }
+    match life.phase
+        Active => report_taken_up(take_up(@&authd, @&life.run))
+        Standby => print("authd: on standby\n")
+        Drained => pass
     print("authd: serving {accounts} accounts\n")
-    serve_forever(@&authd, seeded_handle(AUTHD_SEED_LOGIN), supervised(args))
+    serve_forever(@&authd, seeded_handle(AUTHD_SEED_LOGIN), supervised(args), @&life)
 
-# Answer requests, the seat, ended sessions and svcd's Pings until the login
-# channel closes.
+# Where this authd is in its life, and where it keeps its run state.
+struct Life
+    phase: Phase
+    run: RunDir
+    failing: bool               # the last keep failed: logged once, until one works
+
+impl Life
+    # Keep `authd`'s run state, while this authd is its writer.
+    fn keep(self: @&Life, authd: @&Authd<SessionHost>)
+        if not self.phase.serves()
+            return
+        match keep_state(authd, @&self.run)
+            Ok(_) => self.failing = false
+            Err(e) =>
+                if not self.failing
+                    eprint("authd: {e.describe().as_view()}\n")
+                self.failing = true
+
+# Answer requests, the seat, ended sessions and svcd until the login channel
+# closes. Only an active authd reads the login channel and the seat line:
+# on standby and once drained what waits there is left for the active one.
 fn serve_forever(
-    authd: @&Authd<SessionHost>, login: CapHandle, svcd: Option<Supervised>,
+    authd: @&Authd<SessionHost>, login: CapHandle, svcd: Option<Supervised>, life: @&Life,
 ) -> i32
     var msg: Message = Message.new(MSG_AUTHD)
     match svcd
@@ -120,26 +162,67 @@ fn serve_forever(
         None => pass
     loop
         var watch: Watch = Watch.new()
-        watch.add_endpoint(@login)
-        let seat_line: Option<CapHandle> = authd.host().seat_line()
-        match seat_line
-            Some(line) => watch.add_endpoint(@line)
+        let serving: bool = life.phase.serves()
+        if serving
+            watch.add_endpoint(@login)
+            match authd.host().seat_line()
+                Some(line) => watch.add_endpoint(@line)
+                None => pass
+        match svcd
+            Some(page) => watch.add_shared(page.handle, CONTROL_EVENT_DATA)
             None => pass
         match watch.wait(duration_ms(REAP_POLL_MS))
             Ok(_) => pass
             Err(e) =>
                 eprint("authd: wait: {e.message()}\n")
                 return EXIT_FAILED
-        if not serve_logins(authd, @login, @&msg)
-            return EXIT_FAILED
-        serve_seat(authd, @&msg)
-        reap_sessions(authd)
+        if serving
+            if not serve_logins(authd, @login, @&msg, life)
+                return EXIT_FAILED
+            serve_seat(authd, @&msg)
+            reap_sessions(authd)
+            life.keep(authd)
         match svcd
-            Some(page) => page.answer(authd.host().running() as u64)
+            Some(page) => serve_svcd(authd, @page, life)
             None => pass
 
-# Answer every request waiting on `login`. False once the channel is gone.
-fn serve_logins(authd: @&Authd<SessionHost>, login: @CapHandle, msg: @&Message) -> bool
+# Answer svcd's Ping, or carry out its order and then obey it.
+fn serve_svcd(authd: @&Authd<SessionHost>, page: @Supervised, life: @&Life)
+    let order: Order = match page.serve(authd.host().running() as u64)
+        Some(o) => o
+        None => return
+    match obey(@&life.phase, authd, @&life.run, order)
+        Activated(taken) => report_taken_up(taken)
+        Drained(unkept) =>
+            match unkept
+                Some(e) => eprint("authd: drained; the last state: {e.describe().as_view()}\n")
+                None => print("authd: drained\n")
+        Unchanged(_) => eprint("authd: svcd's {order_word(order)} has nothing to do here\n")
+    page.obey(order)
+
+fn order_word(order: Order) -> StrView
+    match order
+        Activate(_) => "Activate"
+        Drain(_) => "Drain"
+
+# Log what a take-up found.
+fn report_taken_up(taken: TakenUp)
+    let r: Resumed = taken.resumed
+    print("authd: took up {taken.source.describe().as_view()}: {r.sessions} sessions, ")
+    print("{r.dropped} dropped, {r.strays} watched\n")
+    match r.unlisted
+        Some(e) => eprint("authd: the jobs did not list, none swept: {e.message()}\n")
+        None => pass
+    match taken.unkept
+        Some(e) => eprint("authd: {e.describe().as_view()}\n")
+        None => pass
+
+# Answer every request waiting on `login`, each after its effect on the run
+# state is kept, so a request id it answered is one its successor knows.
+# False once the channel is gone.
+fn serve_logins(
+    authd: @&Authd<SessionHost>, login: @CapHandle, msg: @&Message, life: @&Life,
+) -> bool
     loop
         let waiting: Option<Received> = match next_request(login, msg)
             Ok(w) => w
@@ -153,6 +236,7 @@ fn serve_logins(authd: @&Authd<SessionHost>, login: @CapHandle, msg: @&Message) 
         let payload: [u8] = @msg.payload
         let reply: Vec<u8> = serve(authd, payload[0..n], sender_job(@got))
         payload.secure_zero()
+        life.keep(authd)
         answer(login, @reply)
 
 # The job the sender of `got` runs in, as the kernel reports it; None when
