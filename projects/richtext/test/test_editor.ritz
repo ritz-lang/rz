@@ -4,14 +4,14 @@
 import ritzlib.rand { Rng, Xoshiro256StarStar }
 import ritzlib.result { Result }
 import ritzlib.string { String }
-import ritzlib.strview { StrView }
+import ritzlib.strview { StrView, strview_from_bytes }
 
 import richtext.block { BlockKind }
 import richtext.document { Document, EditError, Pos, TextRange }
 import richtext.editor { Editor }
 import richtext.style { InlineStyle }
 
-import test.support.markup { doc_markup }
+import test.support.markup { doc_markup, doc_outline }
 
 const SEEDS: u64 = 24
 const OPS_PER_RUN: i64 = 40
@@ -182,6 +182,67 @@ fn test_typing_after_another_edit_starts_a_new_step() -> i32
     0
 
 [[test]]
+fn test_type_over_replaces_a_range_in_the_step_its_typing_joins() -> i32
+    var ed = editor_with("title\nbody")
+    ok(ed.set_kind(1, BlockKind.BulletItem))
+    let before = ed.document().clone()
+    let caret = ok_pos(ed.type_over(span(0, 2, 1, 2), "x"))
+    assert caret.eq(at(0, 3)), "after the text typed"
+    ok_pos(ed.type_text(caret, "y"))
+    let typed = ed.document().to_text()
+    assert typed.eq("tixydy"), "the range gave way to the typing"
+    assert ed.undo(), "one step"
+    assert ed.document().eq(@before), "the range is back, with its kinds"
+    assert ed.redo(), "and again"
+    let again = ed.document().to_text()
+    assert again.eq("tixydy")
+    0
+
+[[test]]
+fn test_type_over_takes_the_style_of_the_range_at_a_blocks_start() -> i32
+    var ed = editor_with("ab cd")
+    ok(ed.toggle_style(span(0, 0, 0, 2), InlineStyle.Bold))
+    ok_pos(ed.type_over(span(0, 0, 0, 2), "z"))
+    let m = doc_markup(ed.document())
+    assert m.eq("[B:z] cd")
+    0
+
+[[test]]
+fn test_type_over_an_empty_range_is_typing() -> i32
+    var ed = Editor.new()
+    ok_pos(ed.type_text(at(0, 0), "a"))
+    ok_pos(ed.type_over(span(0, 1, 0, 1), "b"))
+    assert ed.undo(), "both letters"
+    assert not ed.can_undo(), "were one step"
+    0
+
+[[test]]
+fn test_type_over_a_break_splits_what_is_left_in_one_step() -> i32
+    var ed = editor_with("abcd")
+    let caret = ok_pos(ed.type_over(span(0, 1, 0, 3), "\n"))
+    assert caret.eq(at(1, 0))
+    let split = ed.document().to_text()
+    assert split.eq("a\nd")
+    ok_pos(ed.type_text(caret, "z"))
+    assert ed.undo(), "the z alone"
+    assert ed.undo(), "the break and the deletion"
+    let whole = ed.document().to_text()
+    assert whole.eq("abcd")
+    0
+
+[[test]]
+fn test_set_kinds_changes_a_run_of_blocks_in_one_step() -> i32
+    var ed = editor_with("a\nb\nc")
+    ok(ed.set_kind(1, BlockKind.BulletItem))
+    ok(ed.set_kinds(0, 1, BlockKind.Heading1))
+    let set = doc_outline(ed.document())
+    assert set.eq("H1|a\nH1|b\nP|c"), "both ends, and no more"
+    assert ed.undo(), "one step"
+    let back = doc_outline(ed.document())
+    assert back.eq("P|a\nB|b\nP|c"), "each its own kind again"
+    0
+
+[[test]]
 fn test_a_block_break_is_its_own_step() -> i32
     var ed = Editor.new()
     var caret = ok_pos(ed.type_text(at(0, 0), "ab"))
@@ -210,6 +271,15 @@ fn test_refused_edits_change_nothing() -> i32
     assert ed.delete(span(0, 3, 0, 0)).is_err(), "a backwards range"
     assert ed.toggle_style(span(0, 0, 1, 0), InlineStyle.Bold).is_err(), "no block 1"
     assert ed.set_kind(3, BlockKind.Heading1).is_err(), "no block 3"
+    assert ed.set_kinds(0, 1, BlockKind.Heading1).is_err(), "no block 1 to end at"
+    assert ed.set_kinds(-1, 0, BlockKind.Heading1).is_err(), "no block -1 to start at"
+    assert ed.document().blocks[0].kind == BlockKind.Paragraph, "block 0 is as it was"
+    assert ed.type_over(span(0, 0, 1, 0), "x").is_err(), "no block 1 to type over"
+    var stray: [1]u8 = [0xC3]
+    let malformed = strview_from_bytes(@stray)
+    assert ed.type_over(span(0, 0, 0, 3), malformed).is_err(), "text that is not UTF-8"
+    let kept = ed.document().to_text()
+    assert kept.eq("日"), "the range was not deleted first"
     assert ed.undo(), "only the first insert was recorded"
     assert not ed.can_undo(), "nothing else"
     0
@@ -221,6 +291,8 @@ fn test_empty_edits_record_nothing() -> i32
     ok_pos(ed.delete(span(0, 0, 0, 0)))
     ok(ed.toggle_style(span(0, 0, 0, 0), InlineStyle.Bold))
     ok(ed.set_kind(0, BlockKind.Paragraph))
+    ok(ed.set_kinds(0, 0, BlockKind.Paragraph))
+    ok_pos(ed.type_over(span(0, 0, 0, 0), ""))
     assert not ed.can_undo(), "no step for a no-op"
     0
 
@@ -243,7 +315,7 @@ fn random_range(rng: @&Xoshiro256StarStar, doc: @Document) -> TextRange
 # One random edit; the caret it leaves, for typing that follows on.
 [[test_helper]]
 fn random_edit(rng: @&Xoshiro256StarStar, ed: @&Editor, caret: Pos) -> Pos
-    let choice = pick(rng, 7)
+    let choice = pick(rng, 9)
     let here = random_pos(rng, ed.document())
     let r = random_range(rng, ed.document())
     match choice
@@ -257,6 +329,10 @@ fn random_edit(rng: @&Xoshiro256StarStar, ed: @&Editor, caret: Pos) -> Pos
             caret
         6 =>
             ok(ed.set_kind(here.block, KINDS[pick(rng, 6)]))
+            caret
+        7 => ok_pos(ed.type_over(r, PIECES[pick(rng, 6)]))
+        8 =>
+            ok(ed.set_kinds(r.start.block, r.end.block, KINDS[pick(rng, 6)]))
             caret
         _ => caret
 

@@ -5,11 +5,16 @@
 #
 # Keys: text types at the caret; Enter, Backspace, Delete, the arrows, Home,
 # End, PageUp and PageDown edit and move as usual (Enter on an empty list
-# item ends the list); Ctrl+B, Ctrl+I and Ctrl+U toggle a style over the
-# word at the caret; Ctrl+Z undoes, Ctrl+Y redoes, Ctrl+S saves; Escape
-# closes. A heading or list button, or Ctrl+1, Ctrl+2 or Ctrl+3 for a
-# heading level, turns the caret's block into that kind, or back into a
-# paragraph when it is that kind already.
+# item ends the list); Shift with a key that moves the caret selects from
+# where the caret was; Ctrl+B, Ctrl+I and Ctrl+U toggle a style over the
+# selection, or the word at the caret when there is none; Ctrl+Z undoes,
+# Ctrl+Y redoes, Ctrl+S saves; Escape closes. A heading or list button, or
+# Ctrl+1, Ctrl+2 or Ctrl+3 for a heading level, turns every block the
+# selection touches, or the caret's, into that kind, or back into paragraphs
+# when they all are that kind already.
+#
+# The selection runs between the caret and an anchor. What is typed or
+# deleted replaces it; that, a move without Shift, an undo or a redo ends it.
 #
 # A document taller than the page scrolls: after every edit and move the
 # page scrolls the least that shows the caret's line and a margin's worth of
@@ -31,7 +36,7 @@ import iris.core.geom { Length, Rect, Size }
 import iris.core.page { Look, TextPage }
 import iris.core.theme { Space, Surface, Tone }
 import iris.ui.app { App, Effect, Preferred, Resize }
-import iris.ui.key { Key }
+import iris.ui.key { Key, Nav }
 import iris.ui.node { Node, Role, column, row, spacer, text, tool_button, text_page }
 
 import richtext.block { Block, BlockKind }
@@ -85,8 +90,9 @@ pub enum Input
     Backspace
     Delete
     Move(Motion)
-    Toggle(InlineStyle)         # over the word at the caret
-    Kind(BlockKind)             # the caret's block becomes this, or a paragraph again
+    Extend(Motion)              # moves the caret, selecting from where it was
+    Toggle(InlineStyle)         # over the selection, or the word at the caret
+    Kind(BlockKind)             # the blocks selected become this, or paragraphs again
     Undo
     Redo
     Save
@@ -113,6 +119,7 @@ pub struct RichText<T, F>
     metrics: T
     shown: DocumentLayout       # the document as last set, for the view
     caret: Pos
+    anchor: Option<Pos>         # the selection's other end; None selects nothing
     goal_x: Option<f32>         # the x a run of Up and Down aims for
     saved: Saved
     revision: u64               # bumped whenever the page draws differently
@@ -156,6 +163,7 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
             metrics: measure,
             shown: shown,
             caret: Pos.new(0, 0),
+            anchor: None,
             goal_x: None,
             saved: saved,
             revision: 0,
@@ -214,27 +222,36 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
             Typed(c) =>
                 var typed: String = String.new()
                 if typed.push_char(c)
-                    self.caret = self.editor.type_text(self.caret, typed.as_view())?
-                    self.edited()
+                    self.type_over_selection(typed.as_view())?
             Enter => self.enter()?
             Backspace => self.remove(self.editor.document().prev_pos(self.caret), Some(self.caret))?
             Delete => self.remove(Some(self.caret), self.editor.document().next_pos(self.caret))?
-            Move(motion) => self.move_caret(motion, goal_before)
+            Move(motion) =>
+                self.anchor = None
+                self.move_caret(motion, goal_before)
+            Extend(motion) =>
+                self.anchor = Some(self.anchor.unwrap_or(self.caret))
+                self.move_caret(motion, goal_before)
             Toggle(style) =>
-                match self.word_at_caret()
-                    Some(word) =>
-                        self.editor.toggle_style(word, style)?
+                match self.styled_range()
+                    Some(range) =>
+                        self.editor.toggle_style(range, style)?
                         self.edited()
                     None => pass
             Kind(kind) =>
-                let now: BlockKind = self.block_kind(self.caret.block)
-                let next: BlockKind = if now == kind then BlockKind.Paragraph else kind
-                self.editor.set_kind(self.caret.block, next)?
+                let blocks: TextRange = self.selection_or_caret()
+                let first: i64 = blocks.start.block
+                let last: i64 = blocks.end.block
+                let undone: bool = self.all_are(first, last, kind)
+                let next: BlockKind = if undone then BlockKind.Paragraph else kind
+                self.editor.set_kinds(first, last, next)?
                 self.edited()
             Undo =>
+                self.anchor = None
                 if self.editor.undo()
                     self.edited()
             Redo =>
+                self.anchor = None
                 if self.editor.redo()
                     self.edited()
             Save => self.save()
@@ -248,17 +265,46 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
         self.drawn = self.page()
         Ok(Effect.None)
 
-    # Deletes from `start` to `end`, a character either side of the caret;
-    # nothing when either is None, at the document's start or end.
+    # The text between the anchor and the caret; None when that is none.
+    fn selection(self: @RichText<T, F>) -> Option<TextRange>
+        let anchor: Pos = self.anchor?
+        if anchor.eq(self.caret)
+            return None
+        if anchor.before(self.caret)
+            Some(TextRange.new(anchor, self.caret))
+        else
+            Some(TextRange.new(self.caret, anchor))
+
+    # The selection, or the empty range at the caret when there is none.
+    fn selection_or_caret(self: @RichText<T, F>) -> TextRange
+        self.selection().unwrap_or(TextRange.new(self.caret, self.caret))
+
+    # What a style toggles over: the selection, else the word at the caret.
+    fn styled_range(self: @RichText<T, F>) -> Option<TextRange>
+        match self.selection()
+            Some(range) => Some(range)
+            None => self.word_at_caret()
+
+    # Puts `text` in place of the selection, or at the caret when there is
+    # none, and the caret after it.
+    fn type_over_selection(self: @&RichText<T, F>, text: StrView) -> Result<(), EditError>
+        self.caret = self.editor.type_over(self.selection_or_caret(), text)?
+        self.anchor = None
+        self.edited()
+        Ok(())
+
+    # Deletes the selection; with none, from `start` to `end`, a character
+    # either side of the caret, or nothing when either is None, at the
+    # document's start or end.
     fn remove(self: @&RichText<T, F>, start: Option<Pos>, end: Option<Pos>) -> Result<(), EditError>
-        match start
-            Some(from) =>
-                match end
-                    Some(to) =>
-                        self.caret = self.editor.delete(TextRange.new(from, to))?
-                        self.edited()
-                    None => pass
-            None => pass
+        let range: Option<TextRange> = match self.selection()
+            Some(selected) => Some(selected)
+            None => range_between(start, end)
+        match range
+            Some(doomed) => self.caret = self.editor.delete(doomed)?
+            None => return Ok(())
+        self.anchor = None
+        self.edited()
         Ok(())
 
     # Moves the caret. Up and Down aim for `goal`, the column the moves
@@ -324,14 +370,15 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
                 self.goal_x = Some(s.goal_x)
             None => self.goal_x = goal
 
-    # Enter: a new block, or the end of a list on an empty item.
+    # Enter: a new block in place of the selection, or the end of a list on an
+    # empty item.
     fn enter(self: @&RichText<T, F>) -> Result<(), EditError>
         let kind: BlockKind = self.block_kind(self.caret.block)
         let is_item: bool = kind == BlockKind.BulletItem or kind == BlockKind.NumberedItem
-        if is_item and self.block_len(self.caret.block) == 0
-            self.editor.set_kind(self.caret.block, BlockKind.Paragraph)?
-        else
-            self.caret = self.editor.split_block(self.caret)?
+        let is_empty: bool = self.block_len(self.caret.block) == 0
+        if not is_item or not is_empty or self.selection().is_some()
+            return self.type_over_selection("\n")
+        self.editor.set_kind(self.caret.block, BlockKind.Paragraph)?
         self.edited()
         Ok(())
 
@@ -384,6 +431,13 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
             Some(b) => b.kind
             None => BlockKind.Paragraph
 
+    # True when every block from `first` to `last` is a `kind`.
+    fn all_are(self: @RichText<T, F>, first: i64, last: i64, kind: BlockKind) -> bool
+        for index in first..(last + 1)
+            if self.block_kind(index) != kind
+                return false
+        true
+
     fn block_len(self: @RichText<T, F>, index: i64) -> i64
         match self.editor.document().block(index)
             Some(b) => b.len()
@@ -433,8 +487,8 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
         Some(TextRange.new(Pos.new(self.caret.block, start), Pos.new(self.caret.block, end)))
 
     # The page as it shows: the runs of the lines in view, their list
-    # markers, the caret. `top` and the y of what is set are from the page's
-    # top edge on screen.
+    # markers, the selection, the caret. `top` and the y of what is set are
+    # from the page's top edge on screen.
     fn page(self: @&RichText<T, F>) -> TextPage
         var page: TextPage = TextPage.new(self.revision)
         let doc: @Document = self.editor.document()
@@ -450,14 +504,28 @@ impl<T: TextMetrics, F: Files> RichText<T, F>
             self.set_marker(@&page, block, para, top, number)
             self.set_block(@&page, block, para, top)
             top += para.size().height
-        let r: Rect = self.caret_box()
-        let y: f32 = PAGE_MARGIN + r.y
-        if self.in_view(y, r.height)
-            let caret: Rect = Rect {
-                x: PAGE_MARGIN + r.x, y: y - self.scroll, width: CARET_WIDTH, height: r.height
-            }
-            page.mark(caret, Tone.Accent)
+        match self.selection()
+            Some(range) =>
+                for r in self.shown.range_rects(range)
+                    match self.on_screen(r)
+                        Some(area) => page.highlight(area, Surface.Selected)
+                        None => pass
+            None => pass
+        match self.on_screen(self.caret_box())
+            Some(area) =>
+                var caret: Rect = area
+                caret.width = CARET_WIDTH
+                page.mark(caret, Tone.Accent)
+            None => pass
         page
+
+    # `r`, from the top-left of the document, on the page as it shows; None
+    # when it is out of view.
+    fn on_screen(self: @RichText<T, F>, r: Rect) -> Option<Rect>
+        let y: f32 = PAGE_MARGIN + r.y
+        if not self.in_view(y, r.height)
+            return None
+        Some(Rect { x: PAGE_MARGIN + r.x, y: y - self.scroll, width: r.width, height: r.height })
 
     # A list item's bullet or number, on its first line before its text.
     fn set_marker(self: @&RichText<T, F>, page: @&TextPage, block: @Block, para: @Paragraph,
@@ -588,5 +656,21 @@ fn key_msg(key: Key) -> Option<Input>
         End => Some(Input.Move(Motion.End))
         PageUp => Some(Input.Move(Motion.PageUp))
         PageDown => Some(Input.Move(Motion.PageDown))
+        Shift(nav) => Some(Input.Extend(motion_of(nav)))
         Escape => Some(Input.Quit)
-        Tab | BackTab | AltUp | AltDown | Shift | Alt | Insert | F | Compose | Mod => None
+        Tab | BackTab | AltUp | AltDown | Alt | Insert | F | Compose | Mod => None
+
+# The text from `start` to `end`; None when either is.
+fn range_between(start: Option<Pos>, end: Option<Pos>) -> Option<TextRange>
+    Some(TextRange.new(start?, end?))
+
+fn motion_of(nav: Nav) -> Motion
+    match nav
+        Left => Motion.Left
+        Right => Motion.Right
+        Up => Motion.Up
+        Down => Motion.Down
+        Home => Motion.Home
+        End => Motion.End
+        PageUp => Motion.PageUp
+        PageDown => Motion.PageDown
