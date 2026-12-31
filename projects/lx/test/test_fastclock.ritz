@@ -3,7 +3,7 @@ import ritzlib.mapping { MappedMemory, mmap_anon_shared }
 import ritzlib.testlib { BackgroundFn, spawn_background_fn }
 import lib.clocks { WallClock }
 import lib.tscclock { Count, Reading, TscClock }
-import lib.fastclock { FastClock, KernelLock, Unlocked, read_without_waiting }
+import lib.fastclock { FastClock, KernelLock, ShownClock, Unlocked, read_without_waiting }
 
 const GHZ3: u64 = 3                     # ticks per nanosecond on a 3 GHz counter
 const SECOND: u64 = 1000000000
@@ -401,6 +401,65 @@ fn test_fast_clock_reads_the_published_wall_clock() -> i32
     fast.set_wall(@wall)
     let behind: u64 = read_held(@&fast, tick_after(110)).unwrap_or(0)
     assert behind == 5 * SECOND + 110 * MS, "set back, it reads back: the hold is on the host clock"
+    0
+
+# A clock programs read, publishing what `c` counts from.
+fn shown(c: @TscClock) -> ShownClock
+    var clock: ShownClock = ShownClock.new()
+    let count: Count = c.count()
+    clock.clock.publish(@count)
+    clock
+
+# As host_reads, with programs stopped at the reading.
+fn host_reads_shown(shown: @&ShownClock, c: @&TscClock, ms: u64, ns: u64) -> u64
+    let reading: Reading = Reading { asked: tick_after(ms), answered: tick_after(ms), ns: ns }
+    let _stopped: u64 = shown.stop_programs()
+    shown.locked_sync(c, @reading, tick_after(ms))
+
+[[test]]
+fn test_shown_clock_renewed_early_stays_past_what_the_old_count_gave() -> i32
+    var c: TscClock = calibrated()
+    var clock: ShownClock = shown(@c)
+    let gave: u64 = 6 * SECOND + 100 * MS
+    let host: u64 = gave - 2 * MS
+    assert host_reads_shown(@&clock, @&c, 100, host) >= gave, "a program may have read the old count"
+    let next: u64 = clock.clock.locked_read(@&c, tick_after(101)).unwrap_or(0)
+    assert next == 0 or next >= gave, "and so for the next read"
+    match read_held(@&clock.clock, tick_after(101))
+        Some(ns) => assert ns >= gave, "without the lock too"
+        None => pass
+    0
+
+[[test]]
+fn test_shown_clock_renewed_when_stale_stays_past_the_last_fresh_answer() -> i32
+    var c: TscClock = calibrated()
+    var clock: ShownClock = shown(@c)
+    let gave: u64 = 6 * SECOND + 250 * MS
+    let answer: u64 = host_reads_shown(@&clock, @&c, 400, gave - MS)
+    assert gave <= answer < gave + MS, "the last time it gave, not one it was too stale for"
+    0
+
+[[test]]
+fn test_shown_clock_answers_calls_while_programs_are_stopped() -> i32
+    var c: TscClock = calibrated()
+    var clock: ShownClock = shown(@c)
+    let _stopped: u64 = clock.stop_programs()
+    assert clock.swapping == 1, "programs make the call"
+    let got: u64 = read_held(@&clock.clock, tick_after(10)).unwrap_or(0)
+    assert got == 6 * SECOND + 10 * MS, "which waits for no publisher"
+    let reading: Reading = Reading { asked: tick_after(20), answered: tick_after(20), ns: 6 * SECOND + 20 * MS }
+    let _ns: u64 = clock.locked_sync(@&c, @reading, tick_after(20))
+    assert clock.swapping == 0, "until the new count is out"
+    0
+
+[[test]]
+fn test_shown_clock_is_due_past_half_its_freshness() -> i32
+    let c: TscClock = calibrated()
+    let clock: ShownClock = shown(@c)
+    assert not clock.is_due(tick_after(100)), "fresh for 150 ms more"
+    assert clock.is_due(tick_after(150)), "for 100 ms more"
+    assert clock.is_due(tick_after(1000)), "stale"
+    assert ShownClock.new().is_due(0), "never timed"
     0
 
 # A fast clock in memory two processes share, and what they say to each other.

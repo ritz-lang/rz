@@ -212,14 +212,16 @@ PRISMD_CONSOLE = ("prism/src/prismd.ritz", "indium/src/init_modes.ritz")
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize("source", PRISMD_CONSOLE)
-def test_what_shares_the_console_with_prismds_client_prints_whole_lines(source):
+def test_what_shares_the_console_with_prismds_client_prints_whole_lines():
     """The kernel keeps one write whole, not one line: a line printed in two
     can have another process's line inside it, which `_client` then misses."""
-    text = (Path(__file__).resolve().parents[2] / source).read_text()
-    printed = re.findall(r'^\s*(?:print|eprint)\("(.*)"\)', text, re.M)
-    assert printed, f"no print in {source}"
-    assert [p for p in printed if not p.endswith("\\n")] == []
+    def prints_whole_lines(source):
+        text = (Path(__file__).resolve().parents[2] / source).read_text()
+        printed = re.findall(r'^\s*(?:print|eprint)\("(.*)"\)', text, re.M)
+        assert printed, f"no print in {source}"
+        assert [p for p in printed if not p.endswith("\\n")] == []
+
+    assert_rows(prints_whole_lines, [(source, (source,)) for source in PRISMD_CONSOLE])
 
 
 @pytest.mark.unit
@@ -259,7 +261,7 @@ ROOT = ["c6: ran search as root", "c6: root done 12/12"]
 # requires after root's.
 BOUND = ["c6: bound done 2/2"]
 # Its exec pass on four vCPUs, which lx/calls requires last.
-SMP = ["c6: exec-smp done 16/16"]
+SMP = ["c6: exec-smp done 17/17"]
 # The user's pass, then root's, the bound one and the exec one.
 USER = [*WALKS, "c6: skipped search: needs root", "c6: done 60/60"]
 CALLS = [*USER, *ROOT, *BOUND, *SMP]
@@ -269,7 +271,8 @@ TERRAFORM_SUM = "1adb12a74e822f9e41db5716c1b07e361bd488aaf984d5bb6b315ec07b2b752
 TERRAFORM = ["Terraform v1.17.3", "on linux_amd64", ""]
 STRACE = ["10", "pipe-exit 0", "10", "traced-pipe-exit 0", "three-exit 3", "traced-three-exit 3",
           DOCKER, "go-exit 0", DOCKER, "traced-go-exit 0", TERRAFORM_SUM, *TERRAFORM, "tf-exit 0",
-          *TERRAFORM, "traced-tf-exit 0", "3", "strace-saw-exit", "strace-saw-three", "strace-complete"]
+          *TERRAFORM, "traced-tf-exit 0", "3", "strace-saw-exit", "strace-saw-three",
+          "clock-calls 0", "strace-complete"]
 VM_LOG = [f"[ 1.0] [boot-test] PASS {t}" for t in suite_checks._VM_TESTS] + [
     "vm-guest", "vm-woke", "[ 1.0] [vm] owner survived"]
 # On VMX the kernel runs only the vm tests both backends have.
@@ -444,8 +447,8 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
         ("a failed bound call", (checks["lx/calls"], [*USER, *ROOT, "c6: bound done 1/2", *SMP], "1 of 2")),
         ("a short bound list", (checks["lx/calls"], [*USER, *ROOT, "c6: bound done 1/1", *SMP], "at least 2")),
         ("no exec pass", (checks["lx/calls"], [*USER, *ROOT, *BOUND], "exec-smp pass did not finish")),
-        ("a failed exec call", (checks["lx/calls"], [*USER, *ROOT, *BOUND, "c6: exec-smp done 15/16"], "15 of 16")),
-        ("a short exec list", (checks["lx/calls"], [*USER, *ROOT, *BOUND, "c6: exec-smp done 7/7"], "at least 16")),
+        ("a failed exec call", (checks["lx/calls"], [*USER, *ROOT, *BOUND, "c6: exec-smp done 16/17"], "16 of 17")),
+        ("a short exec list", (checks["lx/calls"], [*USER, *ROOT, *BOUND, "c6: exec-smp done 7/7"], "at least 17")),
         ("ptrace", (checks["lx/ptrace"], ["pt: untraced getppid 160 ns", "pt: seize ok", "pt: done 53/53"], "")),
         ("a failed ptrace check", (checks["lx/ptrace"], ["pt: seize FAIL rc 0x1", "pt: done 52/53"], "52 of 53")),
         ("ptrace cut off", (checks["lx/ptrace"], ["pt: seize ok"], "did not finish")),
@@ -489,6 +492,9 @@ def test_the_lx_checks_refuse_what_an_exit_status_hides():
                                                "  /usr/bin/terraform"), "/usr/bin/terraform")),
         ("terraform traced to death", (checks["lx-alpine/strace"],
                                        _without(STRACE, 18, "traced-tf-exit 2"), "traced-tf-exit 0")),
+        ("a clock read by a call", (checks["lx-alpine/strace"],
+                                    _without(STRACE, STRACE.index("clock-calls 0"), "clock-calls 3"),
+                                    "clock-calls 0")),
         ("strace refused", (checks["lx-alpine/strace"],
                             ["strace: test_ptrace_get_syscall_info: PTRACE_TRACEME: Function not implemented",
                              *STRACE], "strace: ")),
