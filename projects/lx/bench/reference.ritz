@@ -1,0 +1,199 @@
+# reference: the record of the run on plain Linux (ltp_linux.tsv) and the
+# list of known differences.
+#
+# A record is tab-separated rows, the kind first:
+#   meta   KEY  VALUE                 every key of META_KEYS, once
+#   speed  PHASE  SECONDS  SYSCALLS   seconds to a tenth; `-` for no count
+#   test   NAME  STATUS               kirk's word for how it ended
+# A known difference is `NAME  STATUS  AGAST`: lx ends NAME as STATUS, and
+# the ticket tracks it.
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.int_ops { parse_int }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { SplitIter, StrView }
+
+import bench.outcome { Outcome, Status, status_named }
+import bench.phase { Phase, phase_named }
+
+const TENTHS_PER_SECOND: i64 = 10
+# What a row has for a count nothing took.
+pub const NO_COUNT: StrView = "-"
+
+# What a record says about where it ran, in the order it is written.
+pub const META_KEYS: [10]StrView = [
+    "host", "cpu", "kernel", "date", "commit", "ltp", "cpus", "memory_mib", "jobs", "vm",
+]
+
+pub struct Meta
+    key: String
+    value: String
+
+pub struct PhaseTime
+    phase: Phase
+    tenths: i64                 # wall time in tenths of a second
+    syscalls: Option<u64>       # None where nothing counted them
+
+pub struct Reference
+    meta: Vec<Meta>
+    times: Vec<PhaseTime>
+    outcomes: Vec<Outcome>
+
+# Why a record or a known list does not parse.
+pub enum ReferenceError
+    BadRow(i64)                 # the line, from 1, that is no row of its kind
+    MissingMeta(StrView)        # the first META_KEYS key with no row
+
+impl ReferenceError
+    pub fn describe(self: @ReferenceError) -> String
+        var out: String = string_new()
+        match *self
+            BadRow(line) => format_into(@&out, "line {line} is not a row")
+            MissingMeta(key) => format_into(@&out, "no `meta {key}` row")
+        out
+
+impl Reference
+    # The value of meta `key`, or None.
+    pub fn meta_of(self: @Reference, key: StrView) -> Option<StrView>
+        for i in 0..self.meta.len()
+            if self.meta[i].key.eq(key)
+                return Some(self.meta[i].value.as_view())
+        None
+
+    # How long `phase` took, or None when the record has no row for it.
+    pub fn time_of(self: @Reference, phase: Phase) -> Option<PhaseTime>
+        for i in 0..self.times.len()
+            if self.times[i].phase == phase
+                return Some(self.times[i])
+        None
+
+# The record `text` holds.
+pub fn reference_of(text: StrView) -> Result<Reference, ReferenceError>
+    var r = Reference { meta: vec_new(), times: vec_new(), outcomes: vec_new() }
+    var rows: SplitIter = rows_of(text)
+    if text.is_empty()
+        return Err(ReferenceError.MissingMeta(META_KEYS[0]))
+    var line_no: i64 = 0
+    loop
+        let line: StrView = match rows.next()
+            Some(l) => l
+            None => break
+        line_no += 1
+        if not add_row(@&r, line)
+            return Err(ReferenceError.BadRow(line_no))
+    for key in META_KEYS
+        if r.meta_of(key).is_none()
+            return Err(ReferenceError.MissingMeta(key))
+    Ok(r)
+
+# Add `line`'s row to `r`; false when it is no row.
+fn add_row(r: @&Reference, line: StrView) -> bool
+    let row: Row = row_of(line)
+    let kind: StrView = row.fields[0]
+    match kind
+        "meta" =>
+            if row.count != 3 or row.fields[2].is_empty()
+                return false
+            r.meta.push(Meta { key: string_from(row.fields[1]), value: string_from(row.fields[2]) })
+            true
+        "speed" =>
+            if row.count != 4
+                return false
+            let phase: Phase = match phase_named(row.fields[1])
+                Some(p) => p
+                None => return false
+            let tenths: i64 = match tenths_of(row.fields[2])
+                Some(t) => t
+                None => return false
+            var syscalls: Option<u64> = None
+            if not row.fields[3].eq(NO_COUNT)
+                match parse_int<u64>(row.fields[3], 10)
+                    Ok(count) => syscalls = Some(count)
+                    Err(_) => return false
+            r.times.push(PhaseTime { phase: phase, tenths: tenths, syscalls: syscalls })
+            true
+        "test" =>
+            if row.count != 3 or row.fields[1].is_empty()
+                return false
+            match status_named(row.fields[2])
+                Some(s) =>
+                    r.outcomes.push(Outcome { test: string_from(row.fields[1]), status: s })
+                    true
+                None => false
+        _ => false
+
+# The most fields a row of a record or a list has.
+const ROW_MAX: i64 = 5
+
+# A line cut at its tabs.
+pub struct Row
+    fields: [ROW_MAX]StrView    # "" past the last; those past ROW_MAX are left out
+    count: i64                  # how many the line has, the ones left out too
+
+# `line`'s fields, viewed in it.
+pub fn row_of(line: StrView) -> Row
+    var row = Row { fields: [""; ROW_MAX], count: 0 }
+    var pieces: SplitIter = line.split('\t')
+    loop
+        match pieces.next()
+            Some(piece) =>
+                if row.count < ROW_MAX
+                    row.fields[row.count] = piece
+                row.count += 1
+            None => return row
+
+# The lines of `text`, a record or a list whose every line ends in a newline.
+pub fn rows_of(text: StrView) -> SplitIter
+    text.trim_end_byte('\n').split('\n')
+
+# Seconds written with one decimal, `12.3`, in tenths; None for other text.
+fn tenths_of(text: StrView) -> Option<i64>
+    let parts = text.split_once('.')?
+    if parts.after.len != 1
+        return None
+    let whole: i64 = match parse_int<i64>(parts.before, 10)
+        Ok(w) => w
+        Err(_) => return None
+    let tenth: i64 = match parse_int<i64>(parts.after, 10)
+        Ok(t) => t
+        Err(_) => return None
+    if whole < 0 or tenth < 0
+        return None
+    Some(whole * TENTHS_PER_SECOND + tenth)
+
+# `tenths` as seconds with one decimal, as a record writes them.
+pub fn tenths_text(tenths: i64) -> String
+    var out: String = string_new()
+    format_into(@&out, "{tenths / TENTHS_PER_SECOND}.{tenths % TENTHS_PER_SECOND}")
+    out
+
+# A difference lx is known to have: it ends `test` as `status`.
+pub struct Known
+    test: String
+    status: Status
+    agast: i64                  # the ticket that tracks it
+
+# The known differences `text` lists.
+pub fn known_of(text: StrView) -> Result<Vec<Known>, ReferenceError>
+    var rows: Vec<Known> = vec_new()
+    if text.is_empty()
+        return Ok(rows)
+    var lines: SplitIter = rows_of(text)
+    var line_no: i64 = 0
+    loop
+        let line: StrView = match lines.next()
+            Some(l) => l
+            None => break
+        line_no += 1
+        let row: Row = row_of(line)
+        if row.count != 3 or row.fields[0].is_empty()
+            return Err(ReferenceError.BadRow(line_no))
+        let status: Status = match status_named(row.fields[1])
+            Some(s) => s
+            None => return Err(ReferenceError.BadRow(line_no))
+        let agast: i64 = match parse_int<i64>(row.fields[2], 10)
+            Ok(id) => id
+            Err(_) => return Err(ReferenceError.BadRow(line_no))
+        rows.push(Known { test: string_from(row.fields[0]), status: status, agast: agast })
+    Ok(rows)

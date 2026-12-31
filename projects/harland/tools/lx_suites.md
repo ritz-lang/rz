@@ -66,6 +66,58 @@ to `projects/lx/guest/c6test.c`, which boot suite `lx` runs. After a new LTP
 release, `lx_ltp.py --linux LTP`, as root in the container above, says which
 rows are out of date.
 
+## LTP inside `linux`: the benchmark
+
+At an Indium prompt, with netd holding a lease and about 6 GB free in the
+home directory:
+
+```sh
+ltpbench
+```
+
+It builds the pinned LTP release inside `linux` with Alpine's own compiler,
+the way LTP's Alpine CI does (`projects/lx/bench/ltpbench.sh`: the packages,
+the release by sha256, `./configure`, `make -j1`, `make clean`, `make -jN`,
+`make install`), runs kirk's `syscalls` suite there, and prints two tables
+beside the same phases run on plain Linux. *Correctness* counts the tests
+that passed, failed, broke, skipped and warned on each side, then names each
+test that ends differently under lx and no known entry covers (`new`), and
+each known entry that no longer holds (`stale`). *Speed* gives each phase's
+wall time on both sides and their ratio, the guest's Linux syscalls a second
+(lx counts them per vCPU and reports them at exit), the Harland syscalls
+forwarded to CPU 0 meanwhile and CPU 0's busy share.
+
+- `ltpbench -j N` sets make's jobs; the default is one per vCPU.
+  `LX_CPUS` (1 to 4, default all 4 here) and `LX_MEMORY_MIB` (default
+  2048, set so that a run does not take its size from the host's free
+  memory) size the guest.
+- Each phase writes `~/ltpbench/logs/PHASE.log` and a row of
+  `~/ltpbench/runs.tsv`. A failed phase stops the run: fix it, then
+  `ltpbench --from PHASE`. `ltpbench --report` prints the tables again.
+- The Linux side is `/share/linux/ltpbench/ltp_linux.tsv`, recorded on a
+  Linux host with no VM, by the same script in the same Alpine release, in
+  a container of the same CPU count and memory as the guest (default
+  capabilities and seccomp, so the tests cannot change the host):
+
+  ```sh
+  python3 "$tools/lx_ltp_bench.py" linux "$work/linux" --cpus 4 --memory-mib 2048 \
+      --out projects/lx/bench/ltp_linux.tsv
+  ```
+
+  It names the host, CPU, kernel, date and commit. Linux's syscall count
+  needs `perf` (`kernel.perf_event_paranoid` of 2 or less); without it the
+  column is `-`.
+- The known differences are `known-failures/` entries of gate `boot`, unit
+  `lx/bench/ltpbench.sh ltpbench-<test>-<digest>-<status>` (lx_gate.key),
+  which the image build lists in `/share/linux/ltpbench/known.tsv`. A new
+  difference is an entry in `known-failures/7312.toml`.
+
+No gate runs it. The numbers are below, newest first.
+
+### Results
+
+(The first run is recorded here once it has run on bangerang.)
+
 ## Open POSIX and Alpine utilities
 
 The runner refuses a suite that needs a newer glibc than the pin. The shell
