@@ -1,0 +1,145 @@
+# service_wait: a netd that goes between its lease and the attach is waited
+# for again, within the same window; any other refusal ends the wait.
+
+import ritzlib.errno { Errno }
+import ritzlib.result { Result }
+
+import libnet.session { Session, SessionError }
+import libnet.service_wait { Service, ServiceWaitError, attach_when_served }
+
+const POLLS: i64 = 10
+const MOST_REFUSALS: i64 = 4
+
+# A netd scripted look by look: how many looks find no lease, and what the
+# first attaches answer before one succeeds.
+struct ScriptedNetd
+    unleased_looks: i64
+    refusals: [MOST_REFUSALS]SessionError
+    refused: i64                     # how many of `refusals` are used, in order
+    looks: i64
+    attaches: i64
+    polls_waited: i64
+
+impl Service for ScriptedNetd
+    fn leased(self: @&ScriptedNetd) -> bool
+        self.looks += 1
+        self.looks > self.unleased_looks
+
+    fn attach(self: @&ScriptedNetd) -> Result<Session, SessionError>
+        self.attaches += 1
+        if self.attaches <= self.refused
+            return Err(self.refusals[self.attaches - 1])
+        Ok(Session { handle: 7, region: 0x5000 })
+
+    async fn wait_a_poll(self: @&ScriptedNetd)
+        self.polls_waited += 1
+
+# A netd whose lease is there from the first look and whose first attaches
+# answer `refusals[0..refused]`.
+fn netd_refusing(refusals: [MOST_REFUSALS]SessionError, refused: i64) -> ScriptedNetd
+    ScriptedNetd {
+        unleased_looks: 0, refusals: refusals, refused: refused,
+        looks: 0, attaches: 0, polls_waited: 0,
+    }
+
+fn gone() -> SessionError
+    SessionError.NetAttach(Errno.NoDev)
+
+# The session attach_when_served gives `netd`. Fails the calling test when
+# there is none.
+[[test_helper]]
+fn attached(netd: @&ScriptedNetd) -> Session
+    match await attach_when_served(netd, POLLS)
+        Ok(session) => session
+        Err(_) =>
+            assert false, "an attach succeeded within the window"
+            Session { handle: 0, region: 0 }
+
+[[test]]
+fn test_attach_when_served_attaches_once_the_lease_is_published() -> i32
+    var netd: ScriptedNetd = netd_refusing([gone(), gone(), gone(), gone()], 0)
+    netd.unleased_looks = 3
+    let session: Session = attached(@&netd)
+    assert session.handle == 7, "the attach's session"
+    assert netd.attaches == 1, "one attach, after the lease"
+    assert netd.polls_waited == 3, "a poll waited for each look with no lease"
+    0
+
+[[test]]
+fn test_attach_when_served_waits_again_when_the_service_goes_before_the_attach() -> i32
+    var netd: ScriptedNetd = netd_refusing([gone(), gone(), gone(), gone()], 1)
+    let session: Session = attached(@&netd)
+    assert session.handle == 7, "the next netd's session"
+    assert netd.attaches == 2, "attached again"
+    assert netd.polls_waited == 1, "a poll waited before looking again"
+    0
+
+[[test]]
+fn test_attach_when_served_waits_again_each_time_a_service_goes_before_the_attach() -> i32
+    var netd: ScriptedNetd = netd_refusing([gone(), gone(), gone(), gone()], 3)
+    let session: Session = attached(@&netd)
+    assert session.handle == 7, "the fourth netd's session"
+    assert netd.attaches == 4, "attached after each netd went"
+    assert netd.polls_waited == 3, "a poll waited after each"
+    0
+
+[[test]]
+fn test_attach_when_served_waits_again_when_the_exchange_was_retired_before_the_map() -> i32
+    let retired: SessionError = SessionError.ShmMap(Errno.NoDev)
+    var netd: ScriptedNetd = netd_refusing([retired, retired, retired, retired], 1)
+    let session: Session = attached(@&netd)
+    assert session.handle == 7, "the next netd's session"
+    assert netd.attaches == 2, "attached again"
+    0
+
+[[test]]
+fn test_attach_when_served_waits_again_while_the_service_inbox_is_full() -> i32
+    let busy: SessionError = SessionError.NetAttach(Errno.Again)
+    var netd: ScriptedNetd = netd_refusing([busy, busy, busy, busy], 2)
+    let session: Session = attached(@&netd)
+    assert session.handle == 7, "the session once netd took the records"
+    assert netd.attaches == 3, "attached until it was taken"
+    0
+
+[[test]]
+fn test_attach_when_served_ends_on_any_other_refusal() -> i32
+    let refusals: [MOST_REFUSALS]SessionError = [
+        SessionError.NetAttach(Errno.NFile), SessionError.NetAttach(Errno.NoMem),
+        SessionError.ShmMap(Errno.Perm), SessionError.NetAttach(Errno.Exist),
+    ]
+    for i in 0..MOST_REFUSALS
+        var netd: ScriptedNetd = netd_refusing([refusals[i], gone(), gone(), gone()], 1)
+        match await attach_when_served(@&netd, POLLS)
+            Ok(_) => assert false, "a refusal that is not the service going ends the wait"
+            Err(e) =>
+                match e
+                    Refused(why) => assert why.message().eq(refusals[i].message()), "the refusal"
+                    NoService => assert false, "Refused, not NoService"
+        assert netd.attaches == 1, "no second attach"
+    0
+
+[[test]]
+fn test_attach_when_served_gives_up_when_no_lease_comes_in_the_window() -> i32
+    var netd: ScriptedNetd = netd_refusing([gone(), gone(), gone(), gone()], 0)
+    netd.unleased_looks = POLLS
+    match await attach_when_served(@&netd, POLLS)
+        Ok(_) => assert false, "no lease, no session"
+        Err(e) =>
+            match e
+                NoService => pass
+                Refused(_) => assert false, "NoService"
+    assert netd.looks == POLLS, "one look a poll"
+    assert netd.attaches == 0, "never attached"
+    0
+
+[[test]]
+fn test_attach_when_served_counts_attaches_against_the_same_window() -> i32
+    var netd: ScriptedNetd = netd_refusing([gone(), gone(), gone(), gone()], MOST_REFUSALS)
+    match await attach_when_served(@&netd, MOST_REFUSALS)
+        Ok(_) => assert false, "every netd went before its attach"
+        Err(e) =>
+            match e
+                NoService => pass
+                Refused(_) => assert false, "NoService once the window is spent"
+    assert netd.looks == MOST_REFUSALS, "the window bounds the looks"
+    0

@@ -63,14 +63,22 @@ PING_INTERVAL_S = 8
 class Server:
     """A server in the guest, reached through QEMU's hostfwd."""
 
-    def __init__(self, name: str, guest_port: int, listening: bytes, request: bytes, answer: bytes):
+    def __init__(self, name: str, guest_port: int, listening: bytes, request: bytes, answer: bytes,
+                 says: bytes):
         self.name = name
+        self.says = says
         self.guest_port = guest_port
         self.listening = re.compile(re.escape(listening))
         self.request = request
         self.answer = answer
         with socket.create_server(("127.0.0.1", 0)) as free:
             self.port = free.getsockname()[1]
+
+    def said(self, seen: bytes, last: int = 4) -> bytes:
+        """Its last `last` console lines (those holding `says`), whenever it
+        printed them: why a server that gave up in the crash loop did."""
+        lines = [line.strip() for line in seen.splitlines() if self.says in line]
+        return b"\n".join(lines[-last:])
 
     def hostfwd(self) -> str:
         return f"hostfwd=tcp:127.0.0.1:{self.port}-:{self.guest_port}"
@@ -169,7 +177,7 @@ def servers_return(guest: Guest, servers: list[Server], since: int, when: str) -
     rc = 0
     for server in servers:
         rc |= _ok(guest.wait(server.listening, since) is not None,
-                  f"{server.name} listens again {when}", guest.con.seen[since:])
+                  f"{server.name} listens again {when}", server.said(guest.con.seen))
         rc |= server.answers(when)
     return rc
 
@@ -273,8 +281,8 @@ def main(argv: list[str]) -> int:
 
     servers = [
         Server("valet", 80, b"[valet] listening on port 80", b"GET / HTTP/1.1\r\nHost: g\r\n\r\n",
-               b"HTTP/1.1 200"),
-        Server("sshd", 22, b"sshd: listening on port 22", b"", b"SSH-2.0-"),
+               b"HTTP/1.1 200", b"[valet] "),
+        Server("sshd", 22, b"sshd: listening on port 22", b"", b"SSH-2.0-", b"sshd: "),
     ]
 
     # Under /tmp, not TMPDIR: a gate's TMPDIR can overrun sun_path.

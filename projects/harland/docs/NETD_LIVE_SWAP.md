@@ -300,7 +300,10 @@ drops connections. What happens instead:
   (`park_exchange`, `wait_data`, `wait_space`) retire the exchange on that
   post, so every later call answers `ServiceGone` and reads no ring. The app
   drops its streams and calls `reconnect`, which waits for the next netd's
-  lease.
+  lease and attaches. A netd that dies between its lease and that attach
+  (NetAttach or ShmMap `NoDev`), or whose inbox is full (`Again`), is waited
+  for again within the same 120 s window (`libnet.service_wait`); any other
+  refusal, or no netd taking an attach in the window, is `NoDev`.
 - **What each client does:** `rperf` runs a whole new stream (a latency run
   ends); `ssh` prints `ssh: the connection was lost` and exits 255; `sshd`,
   valet and resolvd attach to the new netd and serve again; `ping` prints its

@@ -132,6 +132,7 @@ LOCAL_MODULES = {
     "fbcon_screen",  # projects/harland/tools/, the screendump decoder
     "dns_sys_phase",  # projects/harland/tools/, the /sys/net/dns boot phase
     "shell_session",  # projects/harland/tools/, the rzsh console driver it builds on
+    "netd_crash_session",  # projects/harland/tools/, the crash-netd boot session
     "deckard_session",  # projects/harland/tools/, the deckard boot session (its line batching)
     "boot_suite",  # projects/harland/tools/, the boot-suite log splitter
     "suite_checks",  # projects/harland/tools/, what a suite test's log must say

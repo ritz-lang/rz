@@ -36,7 +36,8 @@ import libnet.client { NetExchange }
 import libnet.error { NetError }
 import libnet.records { net_addr }
 import libnet.ring { app_req_ring, app_ev_ring }
-import libnet.session { ParkNotice, Session }
+import libnet.service_wait { Service, attach_when_served }
+import libnet.session { ParkNotice, Session, SessionError }
 import libnet.tcp { TcpStream }
 
 # The exchange is over 1 MiB, so it lives here rather than on the stack.
@@ -66,16 +67,37 @@ fn net_init(session: @Session)
 
 # Drop the retired exchange and attach again once netd has a configured
 # lease. The old handle has to go first: a process that still holds one
-# cannot NetAttach. Err(NoDev) when no lease arrives, or the new attach fails.
+# cannot NetAttach. A netd that goes between its lease and the attach is
+# waited for again (libnet.service_wait). Err(NoDev) when no netd takes an
+# attach within the poll window, or an attach fails for another reason.
 pub fn reconnect() -> Result<(), NetError>
     detach()
-    if not wait_for_service()
-        return Err(NetError.NoDev)
-    let session: Session = match Session.attach()
+    var netd: Netd = Netd {}
+    let session: Session = match await attach_when_served(@&netd, SERVICE_POLLS)
         Ok(value) => value
         Err(_) => return Err(NetError.NoDev)
     net_init(@session)
     Ok(())
+
+# The real service attach_when_served waits for: NetAddr's lease, then
+# NetAttach and ShmMap.
+struct Netd
+
+impl Service for Netd
+    fn leased(self: @&Netd) -> bool
+        lease_configured()
+
+    fn attach(self: @&Netd) -> Result<Session, SessionError>
+        Session.attach()
+
+    async fn wait_a_poll(self: @&Netd)
+        await pause(duration_ms(SERVICE_POLL_MS as i64))
+
+# True when netd has published a configured lease.
+fn lease_configured() -> bool
+    match net_addr()
+        Ok(rec) => rec.configured != 0
+        Err(_) => false
 
 # Let go of the attachment: the exchange touches its region no more, and the
 # handle is dropped. The kernel unmaps a retired region SHM_DETACH_TIMEOUT_MS
@@ -97,11 +119,8 @@ pub fn net_attach() -> Result<(), NetError>
 # False when netd has not published a configured lease within the poll window.
 pub fn wait_for_service() -> bool
     for _ in 0..SERVICE_POLLS
-        match net_addr()
-            Ok(rec) =>
-                if rec.configured != 0
-                    return true
-            Err(_) => pass
+        if lease_configured()
+            return true
         await pause(duration_ms(SERVICE_POLL_MS as i64))
     false
 
