@@ -410,7 +410,8 @@ netd, authd and resolvd do. Built (O3): `Ready`, `Ping` and `health_ms`
 `Supervised.serve(clients)`, which answers a Ping and hands back an
 `Activate` or `Drain` until the service has carried it out and called
 `obey`. A standby is started with `--standby` (`standing_by`). netd, swapped
-live, refuses both `UnknownOp`.
+live, refuses both `UnknownOp`. Built (O2): a stop's and a restart's `Drain`;
+a service that refuses it is ended at once.
 
 ### 5.2 Start-up
 
@@ -480,13 +481,14 @@ from its message. resolvd serves profiles and the admin right this way,
 svcd serves `svcd.admin`; a svcd given another directory serves
 `svcd.admin<dir>` (`svcd.admin/etc/sshd`). `svc` connects, sends one
 request and gets one verdict (`harland/svc/src/svc_admin.ritz`). svcd
-refuses a client whose grant word lacks the swap right before it reads what
-the client sent. The right reaches:
+refuses a client whose grant word has no right at all before it reads what
+the client sent, and one without its request's right (§21.2) once it has. A
+right reaches:
 
 - a service whose manifest says `kind = "connect"`,
-  `service = "svcd.admin"`, `rights = ["swap"]`;
+  `service = "svcd.admin"` and names it in `rights` (§21.3);
 - the console session of a machine without accounts, which init seeds with
-  it. A session authd makes has none.
+  §21.4's. A session authd makes has none.
 
 ## 7. The swap
 
@@ -960,10 +962,10 @@ the next svcd starts every service afresh.
 connects to `svcd.admin` (§6.2), sends the request (`svc_rehearse.ritz`,
 NETD_LIVE_SWAP.md section 4) and prints svcd's verdict: `passed`, `failed`
 or `refused`. `svc handover <name>` makes a service name's standby its
-server (`tools/test_service_names_boot.sh`). A restart ends the service's
-job and starts it again at once, outside the crash budget. `svc stop
-<name>` ends the service after every running service that requires it
-(§16.3), and its verdict lists them. With `--binary`,
+server (`tools/test_service_names_boot.sh`). A restart stops the service as
+§16.3 says and starts it again, outside the crash budget, and is answered
+once it is ready. `svc stop <name>` ends the service after every running
+service that requires it (§16.3), and the answer lists them. With `--binary`,
 svcd starts the service only if `<path>.sig` is a signed index (§10)
 whose chain holds and whose index (`binary_sig.ritz`) names the service
 and the binary's SHA-256; it starts its own copy, `/run/svcd/bin/<n>/<name>`,
@@ -987,9 +989,12 @@ None of it is built yet unless a section says so. Built (O1): the state table
 of §15.2 and the dependencies of §16.1, §16.2 and a requested stop (§16.3).
 Built (O3): `ready` as §15.3's first and third rows say, and `health_ms`; a
 service with `serves` and no control page is `ready` as soon as its program
-starts until O4 holds its names, and a stop ends the job at once, with no
-`Drain`; until O4 and O5, nothing causes the events
-of `listening`, an idle stop or a timer; shutdown is O7's.
+starts until O4 holds its names; until O4 and O5, nothing causes the events
+of `listening`, an idle stop or a timer; shutdown is O7's. Built (O2): the
+verbs of §21.2 but `logs`, `install`, `remove` and `instance`, for system
+services, with their rights (§21.3); a stop's `Drain`; and the record of
+§17.2. Not built from §17.2: a manifest is read once, when svcd starts, not
+at each start of its service.
 
 ### 15.1 The states
 
@@ -1457,6 +1462,7 @@ no answer.
 A request that waits for a service (a start, a stop) is answered when the
 service gets there. svcd serves other requests meanwhile; a second change to
 the same service waits its turn. At most four clients follow logs at once.
+A rehearsal is the exception: no other request is taken until it ends.
 
 ### 21.2 The verbs
 
@@ -1489,8 +1495,8 @@ Three more are for services, not for `svc`:
 ### 21.3 The grant word
 
 The low 16 bits are rights. The high 16 say which service they are for: 0
-for every one, else its number in `/run/svcd/state`, which a restarted svcd
-keeps. A refusal names the right that is missing.
+for every one, else its number in `/run/svcd/<services dir>/numbers`, which a
+restarted svcd keeps. A refusal names the right that is missing.
 
 | Bit | Word in `rights` | Bit | Word |
 |---|---|---|---|
@@ -1957,9 +1963,10 @@ ends it. A syscall's touch of a user buffer past the limit fails the
 syscall `NoMem` and ends the process at its return to user.
 
 `/sys/job/<id>/` gives `mem_bytes`, `mem_max`, `cpu_ns`, `procs` and
-`oom_kills`. `svc status SERVICE` prints them on one line with how the last
-run ended (`last_exit 137 memory` for a run ended at the limit: exit 137
-and a kill counted on its job) and the last limit hit
+`oom_kills`. `svc status SERVICE` gives them as keys of its TOML body, with
+how the last run ended (`last_exit = 137` and `last_exit_reason = "memory"`
+for a run ended at the limit: exit 137 and a kill counted on its job) and the
+last limit hit (`last_limit`)
 (`tools/test_job_limits_boot.sh`).
 
 ### 26.5 The `net` kind

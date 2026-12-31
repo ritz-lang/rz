@@ -234,7 +234,7 @@ between() { sed -n "/^\[order_probe\] $1 exited/,/^\[order_probe\] $2 exited/p" 
 listed() { grep -aE "^$1 " <<<"$2" | sed 's/ [0-9]*s$//'; }
 has "[svcd] verb_off is disabled" || fail "svcd did not say verb_off is disabled"
 before=$(sed '/^\[order_probe\] list exited/q' "$LOG")
-grep -aq "^\[svcd\] started verb_" <<<"$before" && fail "a disabled service was started at boot"
+grep -aq "^\[svcd\] started verb_off" <<<"$before" && fail "a disabled service was started at boot"
 [ "$(listed verb_off "$before")" = "verb_off inactive disabled" ] || fail "svc list did not show verb_off inactive and disabled"
 [ "$(listed health_well "$before")" = "health_well ready enabled" ] || fail "svc list did not show health_well ready and enabled"
 [ "$(listed order_cycle_x "$before")" = "order_cycle_x failed enabled" ] || fail "svc list did not show order_cycle_x failed"
