@@ -141,7 +141,7 @@ python3 "$SCRIPT_DIR/boot_suite.py" run --suites "$SUITES" "${expect[@]}" \
     --kernel-words "${KERNEL_WORDS:-$MACHINE_WORDS}" --cmdline "$ESP/harland/cmdline" \
     --fresh "$WORK/initramfs.pristine.qcow2" "$WORK/initramfs.qcow2" \
     --logs "$WORK" --out "$WORK/out" --idle-secs "$IDLE" --boot-timeout "$TIMEOUT" -- \
-    qemu-system-x86_64 -audio none "${ACCEL_ARGS[@]}" "${MACHINE_ARGS[@]}" \
+    qemu-system-x86_64 -name harland,debug-threads=on -audio none "${ACCEL_ARGS[@]}" "${MACHINE_ARGS[@]}" \
     -display none -no-reboot -monitor none \
     -drive "if=pflash,format=raw,readonly=on,file=$OVMF_CODE" "${VARS[@]}" \
     -drive "format=raw,file=fat:rw:$ESP" \

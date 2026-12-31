@@ -19,18 +19,21 @@ SUITES = REPO / "projects" / "indium" / "suites"
 sys.path.insert(0, str(TOOLS))
 import suite_checks  # noqa: E402
 import suite_drivers  # noqa: E402
-from suite_drivers import Driver, Drivers  # noqa: E402
+import vcpu_steal  # noqa: E402
+from suite_drivers import Driver, Drivers, Measured  # noqa: E402
 
 
 class Boot:
-    """A boot's serial log and sound file, grown by the test."""
+    """A boot's serial log and, on a machine that records it, its sound
+    file, grown by the test."""
 
-    def __init__(self, work: Path, drivers: dict[str, Driver]) -> None:
+    def __init__(self, work: Path, drivers: dict[str, Driver], sound: bool = True) -> None:
         self.work = work
         self.serial = work / "serial.log"
         self.serial.write_bytes(b"")
-        (work / suite_drivers.SOUND).write_bytes(bytes(suite_drivers.WAV_HEADER_BYTES))
-        (work / suite_drivers.TRACE).write_text("")
+        if sound:
+            (work / suite_drivers.SOUND).write_bytes(bytes(suite_drivers.WAV_HEADER_BYTES))
+            (work / suite_drivers.TRACE).write_text("")
         self.drivers = Drivers(drivers, work, self.serial)
 
     def say(self, text: str) -> None:
@@ -123,6 +126,94 @@ def test_half_a_line_is_not_acted_on_until_it_is_whole(tmp_path):
     assert boot.drivers.finish({"s/ab": []}) == {} and len(started) == 1
 
 
+@pytest.mark.unit
+def test_a_terminal_control_string_before_a_line_hides_it_from_no_driver(tmp_path):
+    """lx marks who holds the terminal with ESC ] ... BEL strings on no line
+    of their own (boot_suite.py split drops them): a verdict or step line
+    behind one still ends its test, and still counts as a step."""
+    seen = []
+
+    def play(stage):
+        m = stage.next_match(suite_drivers._DISK_STEP, 0)
+        stage.over.wait(5)
+        seen.append(m[1] if m else None)
+        return [Measured(f"{len(seen)}")]
+
+    osc = "\x1b]5465;native\x07"
+    boot = Boot(tmp_path, {"s/a": Driver(play), "s/b": Driver(play)}, sound=False)
+    boot.say(f"SUITE s BOOT secs=1.0\nTEST a START\n{osc}l4: disk step fill at 1 ms\n{osc}TEST a PASS secs=1.0\n")
+    assert seen == ["fill"], "a's verdict ended a"
+    boot.say(f"TEST b START\n{osc}TEST b PASS secs=1.0\n")
+    assert boot.drivers.finish({}) == {} and boot.drivers.measured() == {"s/a": ["1"], "s/b": ["2"]}
+
+
+def _times(**threads: tuple[int, int]) -> dict[str, vcpu_steal.Times]:
+    """vCPU threads' (ran, waited) ms as vcpu_times gives them, by `CPU<n>`."""
+    return {f"CPU {name[3:]}/TCG": vcpu_steal.Times(ran * 1_000_000, waited * 1_000_000)
+            for name, (ran, waited) in threads.items()}
+
+
+@pytest.mark.unit
+def test_steal_is_each_busy_vcpu_threads_wait_of_its_wait_and_run():
+    """A thread that waited half as long as it ran lost a third; one that
+    ran under BUSY_SHARE of the window was halted, its steal noise; a
+    thread only one sample has is left out."""
+    before = _times(CPU0=(100, 0), CPU1=(0, 0), CPU2=(0, 0))
+    after = _times(CPU0=(700, 300), CPU1=(5000, 0), CPU2=(50, 50), CPU3=(900, 900))
+    assert vcpu_steal.steal(before, after, 5.0) == {"CPU 0/TCG": 33, "CPU 1/TCG": 0}
+    line = vcpu_steal.steal_line("fsync", {"CPU 0/TCG": 33, "CPU 1/TCG": 0}, 10.54)
+    assert line == "beside fsync steal 33% over 10.5 s: CPU 0/TCG 33%, CPU 1/TCG 0%"
+    assert vcpu_steal.read_steal([f"[host] {line}", "l4: beside fsync steal 99% over 1.0 s: x"]) == {"fsync": 33}
+
+
+@pytest.mark.unit
+def test_vcpu_times_reads_qemus_vcpu_threads_and_nothing_else(tmp_path):
+    def task(tid, comm, schedstat):
+        d = tmp_path / "77" / "task" / str(tid)
+        d.mkdir(parents=True)
+        (d / "comm").write_text(comm + "\n")
+        if schedstat is not None:
+            (d / "schedstat").write_text(schedstat + "\n")
+
+    task(77, "qemu-system-x86", "5 6 7")
+    task(78, "CPU 0/TCG", "1000 200 30")
+    task(79, "CPU 1/KVM", "3000 0 9")
+    task(80, "CPU 2/TCG", None)          # gone between its listing and its read
+    assert vcpu_steal.vcpu_times(77, tmp_path) == {
+        "CPU 0/TCG": vcpu_steal.Times(1000, 200), "CPU 1/KVM": vcpu_steal.Times(3000, 0)}
+    assert vcpu_steal.vcpu_times(78, tmp_path) == {}
+
+
+@pytest.mark.unit
+def test_the_disk_driver_measures_steal_over_each_beside_step(tmp_path, monkeypatch):
+    """Each `beside_<kind>` step of l4test disk, to the step after it, is
+    one line of the vCPU threads' steal, sampled from the QEMU that runs
+    the boot; a machine with no sound records none, and a boot whose QEMU
+    is unknown measures nothing."""
+    samples = iter([_times(CPU0=(0, 0)), _times(CPU0=(600, 400)), _times(CPU0=(1600, 400))])
+    pids = []
+    monkeypatch.setattr(vcpu_steal, "vcpu_times", lambda pid: pids.append(pid) or next(samples))
+    monkeypatch.setattr(suite_drivers.time, "monotonic", iter([0.0, 2.0, 4.0]).__next__)
+    boot = Boot(tmp_path, suite_drivers.DRIVERS, sound=False)
+    boot.drivers.started(4242)
+    boot.say("SUITE lx BOOT secs=1.0\nTEST disk1 START\nl4: disk step fill at 7 ms\n")
+    boot.say("l4: disk step beside_fsync at 9 ms\nl4: beside fsync ops 25 beside the loop\n")
+    boot.say("l4: disk step beside_read at 19 ms\n")
+    boot.say("l4: disk step killed_syncing at 29 ms\nl4: disk step outlives_threads at 31 ms\nl4: disk ok\n")
+    boot.say("TEST disk1 PASS secs=1.0\nSUITE lx DONE\n")
+    assert boot.drivers.finish({"lx/disk1": []}) == {}
+    assert boot.drivers.measured() == {"lx/disk1": [
+        "beside fsync steal 40% over 2.0 s: CPU 0/TCG 40%",
+        "beside read steal 0% over 2.0 s: CPU 0/TCG 0%"]}
+
+    (tmp_path / "unknown").mkdir()
+    unknown = Boot(tmp_path / "unknown", suite_drivers.DRIVERS, sound=False)
+    unknown.say("SUITE lx BOOT secs=1.0\nTEST disk4 START\nl4: disk step beside_fsync at 9 ms\n")
+    unknown.say("l4: disk step beside_read at 19 ms\nTEST disk4 PASS secs=1.0\nSUITE lx DONE\n")
+    assert unknown.drivers.finish({"lx/disk4": []}) == {} and unknown.drivers.measured() == {}
+    assert pids == [4242] * 3
+
+
 def _manifest(suite: str) -> set[str]:
     rows = [line.split() for line in (SUITES / f"{suite}.suite").read_text().splitlines()]
     return {f"{suite}/{row[0]}" for row in rows if row and not row[0].startswith("#")}
@@ -132,7 +223,7 @@ def _manifest(suite: str) -> set[str]:
 def test_every_lx_and_prismd_test_is_judged_and_every_judgement_has_a_test():
     tests = _manifest("lx") | _manifest("lx-alpine") | _manifest("prismd")
     assert set(suite_checks.CHECKS) == tests
-    assert set(suite_drivers.DRIVERS) == _manifest("prismd")
+    assert set(suite_drivers.DRIVERS) == _manifest("prismd") | {"lx/disk1", "lx/disk4"}
 
 
 def _machine(suites: str) -> subprocess.CompletedProcess:

@@ -1,0 +1,82 @@
+"""How much of a QEMU guest's vCPU time the host took, which under TCG the
+guest cannot see (it counts only KVM's steal, arch/x86_64/steal.ritz).
+
+QEMU names each vCPU's thread `CPU <n>/TCG` (or `/KVM`) when started with
+`-name <guest>,debug-threads=on`, as boot_suite.sh starts it. The kernel's
+schedstat for a thread gives the ns it ran and the ns it waited runnable for
+a host CPU: the waited share of both is the host's steal from that vCPU.
+
+A steal line, as suite_drivers.py measures it into a test's log and
+suite_checks.py reads it back:
+
+    beside <kind> steal <most>% over <secs> s: CPU 0/TCG <n>%, CPU 1/TCG <n>%
+
+<most> is the steal of the busiest-hit vCPU thread: a guest's other threads
+can wait on any one of them (lx's one vCPU waits on the BSP for each disk
+call).
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+_VCPU = re.compile(r"CPU \d+/\w+")
+# A vCPU thread that ran under this share of a window was halted most of it:
+# what it waited for a host CPU is a few wake-ups, not the guest's.
+BUSY_SHARE = 0.10
+_LINE = re.compile(r"\[host\] beside (\w+) steal (\d+)% over .*")
+
+
+@dataclass(frozen=True)
+class Times:
+    """One thread's schedstat: ns run, and ns waited runnable."""
+    ran_ns: int
+    waited_ns: int
+
+
+def vcpu_times(pid: int, proc: Path = Path("/proc")) -> dict[str, Times]:
+    """Process `pid`'s vCPU threads' times, by name; {} when it has none
+    named, or is gone. A thread that ends while it is read is left out."""
+    found = {}
+    try:
+        tasks = list((proc / str(pid) / "task").iterdir())
+    except OSError:
+        return {}
+    for task in tasks:
+        try:
+            name = (task / "comm").read_text().strip()
+            if _VCPU.fullmatch(name):
+                ran, waited, _slices = (task / "schedstat").read_text().split()
+                found[name] = Times(int(ran), int(waited))
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def steal(before: Mapping[str, Times], after: Mapping[str, Times], secs: float) -> dict[str, int]:
+    """Each vCPU thread's steal between two samples `secs` apart, percent of
+    its run and wait: only threads in both that ran BUSY_SHARE of it."""
+    found = {}
+    for name, end in after.items():
+        start = before.get(name)
+        if start is None:
+            continue
+        ran, waited = end.ran_ns - start.ran_ns, end.waited_ns - start.waited_ns
+        if ran < BUSY_SHARE * secs * 1e9:
+            continue
+        found[name] = round(100 * waited / (ran + waited))
+    return found
+
+
+def steal_line(kind: str, steals: Mapping[str, int], secs: float) -> str:
+    """The steal line of disk call `kind`'s window; `steals` is not empty."""
+    each = ", ".join(f"{name} {pct}%" for name, pct in sorted(steals.items()))
+    return f"beside {kind} steal {max(steals.values())}% over {secs:.1f} s: {each}"
+
+
+def read_steal(log: Iterable[str]) -> dict[str, int]:
+    """The steal by disk call kind of the host's steal lines in a test's log."""
+    return {m[1]: int(m[2]) for m in map(_LINE.fullmatch, log) if m}

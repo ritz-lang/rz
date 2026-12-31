@@ -24,6 +24,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 import lx_hosted
+import vcpu_steal
 
 
 @dataclass(frozen=True)
@@ -385,21 +386,40 @@ def _player(*paths: str) -> Check:
 # the calling loop (a host call a turn): late percent in slices with the io
 # thread working and, its control, in slices with it idle, at the same load.
 _BESIDE = re.compile(r"l4: beside (\w+) (computing|calling) late (\d+)% with I/O, (\d+)% without, limit (\d+)%")
+# The host's steal of a busy vCPU thread over a disk call's window, percent
+# (vcpu_steal.py), at which a loop late with I/O alone is not judged. Each
+# disk call takes lx's one vCPU out of the guest, to the BSP and back, for
+# about half of l4test's 20 ms gap at speed: a host that takes 27% or more
+# of either thread makes those trips gaps, while the control, which makes no
+# trip, sees its CPU shared in turns too short to be one. On a 1-vCPU guest
+# at 10% steal the loops measured 1% late, at 18-20% up to 15%.
+STEAL_MAX = 15
 
 
 def beside_loops(log: Sequence[str]) -> list[str | Inconclusive]:
     """Each loop beside each disk call: late with I/O and on time without is
-    the disk call holding the guest's other threads, a problem. Late without
-    I/O too is the host's load, which the control cannot tell from the
-    disk's, so INCONCLUSIVE with both numbers."""
+    the disk call holding the guest's other threads, a problem, unless the
+    host's steal line for that call (suite_drivers.py) has STEAL_MAX or more:
+    then INCONCLUSIVE with both numbers. Late without I/O too is the host's
+    load, which the control cannot tell from the disk's, so INCONCLUSIVE
+    with both numbers. A log without the host's line is judged without it."""
     found: list[str | Inconclusive] = []
+    steals = vcpu_steal.read_steal(log)
     for m in filter(None, map(_BESIDE.fullmatch, log)):
         kind, loop, with_io, without, limit = m[1], m[2], int(m[3]), int(m[4]), int(m[5])
         if with_io <= limit:
             continue
-        if without <= limit:
+        late = f"late {with_io}% with I/O and {without}% without, over {limit}%"
+        steal = steals.get(kind)
+        beside = f"beside {steal}% steal of a busy vCPU thread"
+        if without <= limit and steal is not None and steal >= STEAL_MAX:
+            found.append(Inconclusive(f"the {loop} loop beside {kind}",
+                                      f"{late}, {beside}, at least {STEAL_MAX}%, "
+                                      "so the host was too slow to judge it"))
+        elif without <= limit:
+            measured = f", {beside}" if steal is not None else ""
             found.append(f"the {loop} loop beside {kind} was late {with_io}% of its time with I/O "
-                         f"and {without}% without, over {limit}%")
+                         f"and {without}% without, over {limit}%{measured}")
         else:
             found.append(Inconclusive(f"the {loop} loop beside {kind}",
                                       f"late {with_io}% with I/O and {without}% without, over {limit}% "

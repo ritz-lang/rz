@@ -20,7 +20,13 @@ this page does not name.
 
 `suite_checks.py` judges a test's log on the host, `suite_drivers.py` types
 at one, looks at its screen and compares its sound. Both can fail a test the
-guest passed.
+guest passed. A driver also measures what the guest cannot see: for
+`lx/disk1` and `lx/disk4`, the host's steal of each vCPU thread over each
+loop beside a disk call (`vcpu_steal.py`, from QEMU's threads, which
+`boot_suite.sh` names). A loop late with I/O alone beside `STEAL_MAX` or
+more of it is INCONCLUSIVE, not a failure: under TCG a loaded host's turns
+on a vCPU's CPU are too short for the guest's control to see them, but
+long enough to stretch each disk call's trip to the BSP.
 
 ## Session suites
 

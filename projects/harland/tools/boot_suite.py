@@ -43,10 +43,12 @@ which runs the suites like this:
 
 A test that passed is then read by its check in tools/suite_checks.py, when
 it has one: what the host can see in the log that the exit status does not
-say. A problem makes the test a FAIL, on lines `[host] ...` of its log. So does
-one from its driver in tools/suite_drivers.py, which types at the test,
-looks at its screen or records its sound while it runs. A suite with a check of the kernel's own boot output has a row for it,
-`<suite>/boot`.
+say, with what the test's driver measured of the host as it ran (the steal
+of the vCPU threads, say) at the log's end. A problem makes the test a FAIL,
+on lines `[host] ...` of its log. So does one from its driver in
+tools/suite_drivers.py, which types at the test, looks at its screen or
+records its sound while it runs. A suite with a check of the kernel's own
+boot output has a row for it, `<suite>/boot`.
 
 An --expect-fail test must FAIL and an --expect-crash test must CRASH: the
 smoke suite's deliberate failure and the crash suite's deliberate panic pin
@@ -127,8 +129,8 @@ EXCERPT_LINES = 60
 # ended the boot: the job log keeps it once the boot's files are gone.
 LAST_WORDS = 40
 
-# How often the serial log is read in a boot with drivers: the next test's
-# recording starts within this of the last one's end.
+# How often the serial log is read in a boot whose machine records sound:
+# the next test's recording starts within this of the last one's end.
 DRIVEN_POLL_SECS = 0.02
 
 
@@ -177,10 +179,12 @@ class Result:
 @dataclass
 class BootLog:
     """One boot's serial log and how the boot ended: POWER_OFF, PANIC,
-    SILENT or TIMED_OUT, with the problems its drivers found by test."""
+    SILENT or TIMED_OUT, with the problems its drivers found and the lines
+    they measured, by test."""
     text: str
     end: str
     problems: dict[str, list[str]] = field(default_factory=dict)
+    measured: dict[str, list[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -233,7 +237,8 @@ def split(text: str) -> Boot:
 def read_log(log: BootLog, checks: Mapping[str, suite_checks.Check]) -> Boot:
     """The boot `log` shows, with the host's findings: a test its driver has
     a problem with, or one that passed but whose check in `checks` has. Its
-    log ends with them, and it is no longer a PASS. What a check skipped,
+    log ends with them, and it is no longer a PASS. What its driver measured
+    ends its log first, where the check reads it. What a check skipped,
     could not judge or measured is printed and ends the log too, and fails
     nothing."""
     boot = split(log.text)
@@ -241,6 +246,7 @@ def read_log(log: BootLog, checks: Mapping[str, suite_checks.Check]) -> Boot:
         for t in suite.tests:
             key = f"{suite.name}/{t.name}"
             problems = list(log.problems.get(key, []))
+            t.log += [f"[host] {m}" for m in log.measured.get(key, [])]
             found = checks[key](t.log) if key in checks and t.verdict == "PASS" else []
             notes = (suite_checks.Skip, suite_checks.Inconclusive, suite_checks.Figure)
             skips = [f for f in found if isinstance(f, notes)]
@@ -380,6 +386,8 @@ def watch_serial(argv: list[str], log: Path, idle_secs: float, timeout_secs: flo
     log.write_bytes(b"")
     proc = subprocess.Popen([*argv, "-serial", f"file:{log}"],
                             stdin=subprocess.DEVNULL)
+    if drivers is not None:
+        drivers.started(proc.pid)
     start = last_growth = time.monotonic()
     size = 0
     end = POWER_OFF
@@ -413,7 +421,7 @@ def watch_serial(argv: list[str], log: Path, idle_secs: float, timeout_secs: flo
     if drivers is None:
         return BootLog(text, end)
     logs = {f"{s.name}/{t.name}": t.log for s in split(text).suites for t in s.tests}
-    return BootLog(text, end, drivers.finish(logs))
+    return BootLog(text, end, drivers.finish(logs), drivers.measured())
 
 
 def last_words(text: str) -> list[str]:
@@ -629,7 +637,7 @@ def _qemu_booter(args: argparse.Namespace) -> Callable[[str], BootLog]:
             drivers = suite_drivers.Drivers(suite_drivers.DRIVERS, args.logs, serial)
         log = until_stopped(count, serial, lambda: watch_serial(
             qemu, serial, args.idle_secs, args.boot_timeout,
-            poll_secs=DRIVEN_POLL_SECS if drivers else 0.1, drivers=drivers))
+            poll_secs=DRIVEN_POLL_SECS if drivers and drivers.records_sound else 0.1, drivers=drivers))
         print("\n".join(ended(count, log)), flush=True)
         return log
 

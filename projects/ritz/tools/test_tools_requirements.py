@@ -136,6 +136,7 @@ LOCAL_MODULES = {
     "boot_suite",  # projects/harland/tools/, the boot-suite log splitter
     "suite_checks",  # projects/harland/tools/, what a suite test's log must say
     "suite_drivers",  # projects/harland/tools/, the host's side of a suite test
+    "vcpu_steal",  # projects/harland/tools/, the host's steal of a QEMU guest's vCPU threads
     "session_suite",  # projects/harland/tools/, the suites typed at rzsh
     "esp_image",  # projects/harland/inventory/, the ESP image tool
     "prism_session",  # projects/indium/tools/, the Prism boot driver

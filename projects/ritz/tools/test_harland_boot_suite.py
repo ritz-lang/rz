@@ -32,6 +32,8 @@ IMPORTED = (
 import boot_suite  # noqa: E402
 import session_suite  # noqa: E402
 import suite_checks  # noqa: E402
+import suite_drivers  # noqa: E402
+import vcpu_steal  # noqa: E402
 from case_table import assert_rows  # noqa: E402
 
 SMOKE_LOG = """\
@@ -602,12 +604,16 @@ def test_a_checks_skips_inconclusive_notes_and_judged_loops(capsys):
          (_vcpus_in_turn_on_the_smp_machine_are_a_problem_not_a_skip,)),
         ("each disk loop fails only when late with I/O and on time without",
          (_each_disk_loop_fails_only_when_late_with_io_and_on_time_without,)),
+        ("a disk loop late with I/O alone is judged against the host's steal",
+         (_a_disk_loop_late_with_io_alone_is_judged_against_the_hosts_steal,)),
         ("a disk log without its loops' lines is a problem",
          (_a_disk_log_without_its_loops_lines_is_a_problem,)),
         ("an inconclusive check leaves the test passed and says so",
          (lambda: _an_inconclusive_check_leaves_the_test_passed_and_says_so(capsys),)),
         ("a figure leaves the test passed and says what it was",
          (lambda: _a_figure_leaves_the_test_passed_and_says_what_it_was(capsys),)),
+        ("what a driver measured is in the log its check reads",
+         (_what_a_driver_measured_is_in_the_log_its_check_reads,)),
     ])
 
 
@@ -657,6 +663,40 @@ def _each_disk_loop_fails_only_when_late_with_io_and_on_time_without():
     assert isinstance(suite_checks.CHECKS["lx/disk1"](_disk_log((40, 30)))[0], suite_checks.Inconclusive)
 
 
+def _a_disk_loop_late_with_io_alone_is_judged_against_the_hosts_steal():
+    """The control misses a host that shares a vCPU thread's CPU in short
+    turns, which each disk call's trips out of the guest do not: late with
+    I/O alone beside the host's steal of a busy vCPU thread, at STEAL_MAX
+    or over, is INCONCLUSIVE with both numbers; under it, a FAIL that names
+    the steal. A kind's steal excuses no other kind, and a log without the
+    host's line is judged as the guest's alone."""
+    limit = suite_checks.STEAL_MAX
+
+    def judged(steals, want):
+        measured = [f"[host] {vcpu_steal.steal_line(kind, {'CPU 0/TCG': s, 'CPU 1/TCG': 1}, 10.5)}"
+                    for kind, s in steals]
+        got = suite_checks.CHECKS["lx/disk1"]([*_disk_log((40, 10), (50, 5)), *measured])
+        assert [str(f) for f in got] == want, got
+
+    fsync_fail = "the calling loop beside fsync was late 40% of its time with I/O and 10% without, over 25%"
+    read_fail = "the calling loop beside read was late 50% of its time with I/O and 5% without, over 25%"
+
+    def unjudged(kind, with_io, without, steal):
+        return (f"INCONCLUSIVE the calling loop beside {kind}: late {with_io}% with I/O and {without}% "
+                f"without, over 25%, beside {steal}% steal of a busy vCPU thread, at least {limit}%, "
+                "so the host was too slow to judge it")
+
+    assert_rows(judged, [
+        ("no steal measured is judged", ((), [fsync_fail, read_fail])),
+        ("steal under the limit fails and says so", ((("fsync", limit - 1), ("read", 2)), [
+            f"{fsync_fail}, beside {limit - 1}% steal of a busy vCPU thread",
+            f"{read_fail}, beside 2% steal of a busy vCPU thread"])),
+        ("steal at the limit is inconclusive", ((("fsync", limit), ("read", 2)), [
+            unjudged("fsync", 40, 10, limit), f"{read_fail}, beside 2% steal of a busy vCPU thread"])),
+        ("one kind's steal excuses no other", ((("fsync", 60),), [unjudged("fsync", 40, 10, 60), read_fail])),
+    ])
+
+
 def _a_disk_log_without_its_loops_lines_is_a_problem():
     """A guest that printed no control, or lost a line, is never judged on
     time: each kind's ops, computing and calling lines are required, in order."""
@@ -698,6 +738,20 @@ def _a_figure_leaves_the_test_passed_and_says_what_it_was(capsys):
     assert [(r.key, r.verdict, r.ok) for r in run.results] == [("s/a", "PASS", True)]
     assert run.boot.suites[0].tests[0].log == ["hi", "[host] the speed-up: 268 per mille"]
     assert "s/a: the speed-up: 268 per mille" in capsys.readouterr().out
+
+
+def _what_a_driver_measured_is_in_the_log_its_check_reads():
+    """A driver's measurements join its test's log, after the guest's lines
+    and before the check reads it, so a check judges by them; they fail
+    nothing on their own."""
+    log = "SUITE s BOOT secs=1.0\nTEST a START\nhi\nTEST a PASS secs=0.1\nSUITE s DONE\n"
+    read = []
+    run = boot_suite.run_suites(
+        lambda w: boot_suite.BootLog(log, "off", measured={"s/a": ["beside x steal 3%"]}), ["s"], {},
+        checks={"s/a": lambda log: read.append(list(log)) or []}, boot_checks={})
+    assert [(r.key, r.verdict, r.ok) for r in run.results] == [("s/a", "PASS", True)]
+    assert read == [["hi", "[host] beside x steal 3%"]]
+    assert run.boot.suites[0].tests[0].log == ["hi", "[host] beside x steal 3%"]
 
 
 @pytest.mark.unit
@@ -956,6 +1010,17 @@ def test_watch_serial_ends_on_power_off_panic_silence_and_timeout(tmp_path):
     silent = boot_suite.watch_serial(guest("log.write('hung\\n')\ntime.sleep(60)\n"),
                                      tmp_path / "silent.log", idle_secs=1, timeout_secs=60)
     assert silent.end == "silent"
+
+    # A test's driver is told the QEMU that runs it, and what it measured
+    # comes back with the boot's log.
+    drivers = suite_drivers.Drivers(
+        {"s/a": suite_drivers.Driver(lambda stage: [suite_drivers.Measured(f"qemu {stage.qemu}")])},
+        tmp_path, tmp_path / "driven.log")
+    driven = boot_suite.watch_serial(
+        guest("import os\nlog.write(f'SUITE s BOOT secs=1\\nTEST a START\\n{os.getpid()}\\n')\ntime.sleep(0.5)\n"
+              "log.write('TEST a PASS secs=1\\nSUITE s DONE\\n')\n"),
+        tmp_path / "driven.log", idle_secs=5, timeout_secs=20, drivers=drivers)
+    assert driven.measured == {"s/a": [f"qemu {driven.text.splitlines()[2]}"]}
 
     # A boot ended for silence or its timeout names the test that was running
     # and prints the serial log's last lines, the evidence a gate's job log

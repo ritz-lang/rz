@@ -4,19 +4,22 @@ looks at its screen while the guest runs.
 
 boot_suite.py makes a Drivers for each boot of a suite that has any here. It
 polls the serial log, and at `TEST <name> START` starts that test's `play`
-on a thread of its own; `play` drives the guest through QMP and returns the
-problems it saw. When the boot is over, `judge` reads the test's log and
-what was recorded of it. A problem from either fails the test.
+on a thread of its own; `play` drives the guest through QMP, or watches the
+QEMU that runs it, and returns the problems it saw and what it measured
+(Measured). When the boot is over, `judge` reads the test's log and what was
+recorded of it. A problem from either fails the test; a measurement joins
+the test's log, where its check in suite_checks.py reads it.
 
-What a machine has to provide in the work directory (suite_machine.sh):
+What a machine that records sound has to provide in the work directory
+(suite_machine.sh):
 
   keys.qmp    a QMP socket, for `play`
   sound.wav   what the HD Audio codec was given, 48 kHz s16 stereo
   trace.log   QEMU's -D file, with the trace event hda_audio_overrun on
 
-The sound is cut where each test ends (Recorder). A test that plays the
-moment it starts goes after one that plays nothing, so the cut before it is
-made in time.
+On such a machine the sound is cut where each test ends (Recorder). A test
+that plays the moment it starts goes after one that plays nothing, so the
+cut before it is made in time.
 
   suite_drivers.py prismd-image WORK   write suite prismd's fixtures into
                                        WORK and print the mkinitramfs.py
@@ -55,6 +58,7 @@ import imgview_screen  # noqa: E402
 import jamz_reference  # noqa: E402
 import jamz_window  # noqa: E402
 import richtext_keys  # noqa: E402
+import vcpu_steal  # noqa: E402
 import vidz_clip  # noqa: E402
 import wav_continuity  # noqa: E402
 
@@ -66,14 +70,25 @@ WAV_HEADER_BYTES = 44
 # How long a test's `play` may run on after its test ended.
 JOIN_S = 10.0
 
-_START = re.compile(r"^(?:SUITE (\S+) BOOT .*|TEST (\S+) (START|PASS|FAIL|TIMEOUT)(?: .*)?)\r?$", re.M)
+# Terminal control strings (ESC ] ... BEL) a line may start with: lx marks
+# who holds the terminal with them, on no line of their own.
+_OSC = r"(?:\x1b\][^\x07\n]*\x07)*"
+_START = re.compile(rf"^{_OSC}(?:SUITE (\S+) BOOT .*|TEST (\S+) (START|PASS|FAIL|TIMEOUT)(?: .*)?)\r?$", re.M)
+
+
+@dataclass(frozen=True)
+class Measured:
+    """A line a `play` measured: it ends its test's log, and fails nothing."""
+    line: str
 
 
 class Stage:
-    """One test, to its `play`: its log so far, and QMP."""
+    """One test, to its `play`: its log so far, QMP, and the QEMU that runs
+    it (`qemu`, its pid; None when the boot did not say)."""
 
-    def __init__(self, work: Path, serial: Path, start: int) -> None:
+    def __init__(self, work: Path, serial: Path, start: int, qemu: int | None = None) -> None:
         self.work = work
+        self.qemu = qemu
         self.over = threading.Event()   # the test has ended
         self._serial = serial
         self._start = start
@@ -91,6 +106,14 @@ class Stage:
                 return line in self.text()
         return True
 
+    def next_match(self, pattern: re.Pattern[str], at: int) -> re.Match[str] | None:
+        """The first match of `pattern` in the log at or after `at`, once
+        the log has one; None when the test ends first."""
+        while (m := pattern.search(self.text(), at)) is None:
+            if self.over.wait(POLL_S):
+                return pattern.search(self.text(), at)
+        return m
+
     def sleep(self, secs: float) -> None:
         self.over.wait(secs)
 
@@ -107,7 +130,7 @@ class Recording:
 
 @dataclass
 class Driver:
-    play: Callable[[Stage], list[str]] | None = None
+    play: Callable[[Stage], list[str | Measured]] | None = None
     judge: Callable[[list[str], Recording], list[str]] | None = None
 
 
@@ -159,8 +182,19 @@ class Drivers:
         self._suite = ""
         self._stage: Stage | None = None
         self._thread: threading.Thread | None = None
-        self._recorder = Recorder(work)
+        self._recorder = Recorder(work) if (work / TRACE).exists() else None
         self._problems: dict[str, list[str]] = {}
+        self._measured: dict[str, list[str]] = {}
+        self._qemu: int | None = None
+
+    @property
+    def records_sound(self) -> bool:
+        """Whether the machine records sound, which is cut as each test ends."""
+        return self._recorder is not None
+
+    def started(self, qemu: int) -> None:
+        """The boot's QEMU is up, process `qemu`: tests begun from now see it."""
+        self._qemu = qemu
 
     def poll(self) -> None:
         """Act on the START and verdict lines that are new in the log."""
@@ -181,20 +215,24 @@ class Drivers:
         driver = self._drivers.get(key)
         if driver is None or driver.play is None:
             return
-        self._stage = Stage(self._work, self._serial, at)
+        self._stage = Stage(self._work, self._serial, at, self._qemu)
         self._thread = threading.Thread(
             target=self._play, args=(key, driver.play, self._stage), daemon=True)
         self._thread.start()
 
-    def _play(self, key: str, play: Callable[[Stage], list[str]], stage: Stage) -> None:
+    def _play(self, key: str, play: Callable[[Stage], list[str | Measured]], stage: Stage) -> None:
         try:
             found = play(stage)
         except (OSError, ConnectionError) as e:
             found = [f"the host's driver stopped: {e}"]
-        self._problems.setdefault(key, []).extend(found)
+        self._problems.setdefault(key, []).extend(f for f in found if not isinstance(f, Measured))
+        measured = [f.line for f in found if isinstance(f, Measured)]
+        if measured:
+            self._measured.setdefault(key, []).extend(measured)
 
     def _end(self, key: str) -> None:
-        self._recorder.cut(key)
+        if self._recorder is not None:
+            self._recorder.cut(key)
         self._join(key)
 
     def _join(self, key: str) -> None:
@@ -209,11 +247,49 @@ class Drivers:
     def finish(self, logs: Mapping[str, list[str]]) -> dict[str, list[str]]:
         """The problems by test, `suite/test`; `logs` is each test's."""
         self._join("")
-        for key, recording in self._recorder.recordings().items():
+        recordings = self._recorder.recordings() if self._recorder is not None else {}
+        for key, recording in recordings.items():
             driver = self._drivers.get(key)
             if driver is not None and driver.judge is not None and key in logs:
                 self._problems.setdefault(key, []).extend(driver.judge(logs[key], recording))
         return {key: found for key, found in self._problems.items() if found}
+
+    def measured(self) -> dict[str, list[str]]:
+        """What the drivers measured, by test; read after `finish`."""
+        return dict(self._measured)
+
+
+# --- suite lx ----------------------------------------------------------------
+
+# l4test disk's steps, each a line as it begins; a `beside_<kind>` step,
+# the loops beside disk call <kind>, lasts until the next one begins.
+_DISK_STEP = re.compile(rf"^{_OSC}l4: disk step (\S+) at \d+ ms\r?$", re.M)
+_BESIDE = "beside_"
+
+
+def _beside_steal(stage: Stage) -> list[str | Measured]:
+    """The host's steal of the vCPU threads over each beside step: the
+    guest's control slices cannot see it (suite_checks.py beside_loops).
+    Nothing when the boot's QEMU is unknown or names no vCPU thread."""
+    if stage.qemu is None:
+        return []
+    found: list[str | Measured] = []
+    opened: tuple[str, dict[str, vcpu_steal.Times], float] | None = None
+    at = 0
+    while (m := stage.next_match(_DISK_STEP, at)) is not None:
+        at = m.end()
+        step = m[1]
+        if opened is None and not step.startswith(_BESIDE):
+            continue
+        now = vcpu_steal.vcpu_times(stage.qemu), time.monotonic()
+        if opened is not None:
+            kind, before, since = opened
+            secs = now[1] - since
+            steals = vcpu_steal.steal(before, now[0], secs)
+            if steals:
+                found.append(Measured(vcpu_steal.steal_line(kind, steals, secs)))
+        opened = (step.removeprefix(_BESIDE), *now) if step.startswith(_BESIDE) else None
+    return found
 
 
 # --- suite prismd ----------------------------------------------------------
@@ -350,6 +426,8 @@ def _vidz_judge(log: list[str], rec: Recording) -> list[str]:
 
 
 DRIVERS: dict[str, Driver] = {
+    "lx/disk1": Driver(_beside_steal),
+    "lx/disk4": Driver(_beside_steal),
     "prismd/jamz-mp3": Driver(judge=lambda _log, rec: sound_problems(
         rec, AUDIO_FIXTURES / "l3_48k_320.s16", MP3_MAX_DIFF)),
     "prismd/imgview": Driver(_imgview_play),
