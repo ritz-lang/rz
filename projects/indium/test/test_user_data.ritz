@@ -1,0 +1,114 @@
+# Host tests for the EC2 user data parse (src/user_data.ritz).
+
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import user_data { LoginKey, UserDataError, parse_user_data }
+
+const ADA: StrView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOVXPtSQ89rdjlgBbqwJFYCa27tQxZvSXNZjtjRyGkLf k1"
+const ADA_RENAMED: StrView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOVXPtSQ89rdjlgBbqwJFYCa27tQxZvSXNZjtjRyGkLf other"
+const BOB: StrView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINiwXiP/dSa7QJQqN2YYijMA1OsKGEciQCR4F4xvWOKC k2"
+
+# Whether `text` is refused, saying exactly `want`.
+fn refused(text: StrView, want: StrView) -> bool
+    match parse_user_data(text)
+        Ok(_) => false
+        Err(e) =>
+            let said: String = e.describe()
+            said.as_view().eq(want)
+
+# Whether user data with these values of `key` is refused, saying `want`.
+fn values_refused(key: StrView, values: [StrView], want: StrView) -> bool
+    var text: String = String.new()
+    for value in values
+        format_into(@&text, "{key} = {value}\n")
+    refused(text.as_view(), want)
+
+[[test]]
+fn test_user_data_gives_two_keys_and_marks_the_one_that_elevates() -> i32
+    var text: String = string_from("# launch keys\r\n\n")
+    format_into(@&text, "login-key = {ADA}\r\n  elevate-key={BOB}  ")
+    match parse_user_data(text.as_view())
+        Ok(keys) =>
+            assert keys.len == 2, "both keys"
+            assert keys[0].line.eq(ADA), "the authorized_keys line, comment and all"
+            assert not keys[0].may_elevate(), "login-key only logs in"
+            assert keys[1].line.eq(BOB)
+            assert keys[1].may_elevate(), "elevate-key may elevate"
+        Err(_) =>
+            assert false, "two keys are user data"
+    0
+
+[[test]]
+fn test_user_data_with_nothing_in_it_has_no_keys() -> i32
+    for text in ["", "\n\n", "# only a comment\n"]
+        match parse_user_data(text)
+            Ok(keys) =>
+                assert keys.len == 0, "no keys"
+            Err(_) =>
+                assert false, "nothing is not a mistake"
+    0
+
+[[test]]
+fn test_user_data_for_cloud_init_is_refused_by_name() -> i32
+    let want: StrView = "it is for cloud-init, and Indium does not run cloud-init"
+    assert refused("#cloud-config\nssh_authorized_keys: []\n", want), "cloud-config"
+    assert refused("#!/bin/sh\necho hi\n", want), "a script"
+    assert refused("\n #cloud-config\n", want), "after white space"
+    0
+
+[[test]]
+fn test_user_data_refuses_a_secret_without_showing_it() -> i32
+    let want: StrView = "line 2: a secret, which any process here could read"
+    assert refused("\npassword = hunter22\n", want), "password"
+    assert refused("\npassphrase = correct horse\n", want), "passphrase"
+    0
+
+[[test]]
+fn test_user_data_mistakes_name_the_line_and_never_the_value() -> i32
+    assert refused("\n\nhunter22\n", "line 3 is not `key = value`")
+    assert refused("hostname = lab\n", "line 1: no such key"), "an answer-file key"
+    assert refused("Login-Key = x\n", "line 1: no such key"), "case matters"
+    0
+
+[[test]]
+fn test_user_data_takes_only_keys_sshd_logs_in_with() -> i32
+    let want: StrView = "line 1: not an ssh-ed25519 public key"
+    let short: StrView = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOVXPtSQ89rdjlgBbqwJFYCa"
+    let mislabelled: StrView = "ssh-ed25519 AAAAB3NzaC1yc2EAAAADAQABAAAAgQ=="
+    var options: String = string_from("command=\"id\" ")
+    options.push_str(ADA)
+    var two: String = string_from(ADA)
+    format_into(@&two, "\r{BOB}")
+    let bad: []StrView = [
+        "", "ssh-ed25519", "ssh-ed25519 !!!!", "ssh-rsa AAAAB3NzaC1yc2E=", short, mislabelled,
+        options.as_view(), two.as_view(),
+    ]
+    for value in bad
+        assert values_refused("login-key", [value], want), "sshd would refuse it"
+        assert values_refused("elevate-key", [value], want), "elevating too"
+    0
+
+[[test]]
+fn test_user_data_refuses_the_same_key_twice() -> i32
+    let want: StrView = "line 2: this key was given before"
+    assert values_refused("login-key", [ADA, ADA_RENAMED], want), "a comment is not the key"
+    var both: String = String.new()
+    format_into(@&both, "login-key = {ADA}\nelevate-key = {ADA}\n")
+    assert refused(both.as_view(), want), "it either elevates or does not"
+    0
+
+[[test]]
+fn test_a_later_mistake_refuses_the_keys_before_it() -> i32
+    var text: String = String.new()
+    format_into(@&text, "elevate-key = {ADA}\noops = 1\n")
+    assert refused(text.as_view(), "line 2: no such key"), "all of it or none"
+    0
+
+[[test]]
+fn test_oversize_user_data_says_so() -> i32
+    let said: String = UserDataError.TooLong.describe()
+    assert said.eq("it is over 16384 bytes")
+    0
