@@ -1,0 +1,129 @@
+# install_cmd: `rz install <pkg>` and `rz uninstall <pkg>` on Indium
+# (projects/indium/docs/PACKAGES.md sections 5.1 and 5.3).
+#
+# An install builds and signs the package as `rz package` does, with the
+# developer's local key unless --sign names another, then has the updater
+# install the file. rz holds no right to change the system: it starts
+# `sudo`, which asks the user on the trusted prompt and gives the right to
+# the updater's client alone. So the prompt comes once the package is
+# finished, and nothing the build runs could have used the right.
+
+import ritzlib.command { Command, command }
+import ritzlib.elevation { elevation_endpoint, elevation_environment }
+import ritzlib.fs { is_file }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_iter }
+import ritzlib.path { path_absolute }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+import svc.pkg_index { is_package_name }
+import svc.update_ask { UPDATER_SERVICE }
+import src.args { Args }
+import src.guest_build { RunError, run_prepared }
+import src.guest_packages { EXIT_USAGE }
+import src.package_cmd {
+    PackageError, PackageHost, PackageRequest, Signing, make_package, package_request,
+}
+import src.signing_keys { KeyPaths, key_paths }
+
+const SUDO: StrView = "/bin/sudo"
+const UPDATE: StrView = "/bin/update"
+const EXIT_FAILED: i32 = 1
+
+# What the updater is asked to do.
+pub enum UpdateAction
+    Install(StrView)                    # the absolute path of a .rzpkg
+    Uninstall(StrView)                  # the installed package's name
+
+impl UpdateAction
+    # The command line of the `sudo` that asks for it.
+    pub fn sudo_words(self: @UpdateAction) -> [7]StrView
+        match *self
+            Install(path) => [SUDO, "--service", UPDATER_SERVICE, "--", UPDATE, "install", path]
+            Uninstall(name) =>
+                [SUDO, "--service", UPDATER_SERVICE, "--", UPDATE, "uninstall", name]
+
+# The way to the updater.
+pub trait Updater
+    # Ask for `action` and wait: the updater's client's exit status, 0 once
+    # it is done. The client has said why on any other.
+    fn ask(self: @&Self, action: UpdateAction) -> Result<i32, RunError>
+
+# The updater's client, started through `sudo`.
+pub struct SudoUpdate
+
+impl Updater for SudoUpdate
+    fn ask(self: @&SudoUpdate, action: UpdateAction) -> Result<i32, RunError>
+        let words: [7]StrView = action.sudo_words()
+        var cmd: Command = command(SUDO, @words)
+        let entries: Vec<StrView> = elevation_environment(env_iter())
+        # sudo asks on the terminal's channel, which a child doesn't inherit;
+        # with none to give, sudo says that this program may not ask
+        match elevation_endpoint()
+            Some(endpoint) =>
+                match cmd.seed_cap(@endpoint)
+                    Ok(_) => cmd.environment(span_from_vec<StrView>(@entries))
+                    Err(e) => return Err(RunError.CannotStart(SUDO, e))
+            None => pass
+        run_prepared(@cmd)
+
+# `rz install`: the updater's exit status once the package is built, or 1
+# when no package was made. `home` is the user's home directory.
+pub fn cmd_install<H: PackageHost, U: Updater>(host: @H, updater: @&U, args: @Args,
+                                               home: Option<StrView>) -> i32
+    var req: PackageRequest = match package_request(args)
+        Ok(r) => r
+        Err(e) =>
+            eprint("Error: {e.describe().as_view()}\n")
+            eprint("usage: rz install PROJECT [--sign file:KEY --cert CERT] [-o DIR]\n")
+            return EXIT_USAGE
+    let keys: KeyPaths = key_paths(home.unwrap_or("/"))
+    match req.signing
+        Some(_) => pass
+        None =>
+            let key: StrView = keys.release_key.as_view()
+            let cert: StrView = keys.release_cert.as_view()
+            if not is_file(key) or not is_file(cert)
+                eprint("Error: no signing key at {key}: `rz key init` makes one\n")
+                return EXIT_FAILED
+            req.signing = Some(Signing { key: key, cert: cert })
+    let package: String = match finished_package<H>(host, @req)
+        Ok(path) => path
+        Err(e) =>
+            eprint("Error: {e.describe().as_view()}\n")
+            return EXIT_FAILED
+    print("Packaged {package.as_view()}\n")
+    status_of(updater.ask(UpdateAction.Install(package.as_view())))
+
+# The absolute path of the package `req` asks for, built and written.
+fn finished_package<H: PackageHost>(host: @H, req: @PackageRequest) -> Result<String, PackageError>
+    let written: String = make_package<H>(host, req)?
+    match path_absolute(written.as_view())
+        Ok(path) => Ok(path)
+        Err(e) => Err(PackageError.Unreadable(written, e))
+
+# `rz uninstall`: the updater's exit status.
+pub fn cmd_uninstall<U: Updater>(updater: @&U, args: @Args) -> i32
+    let name: StrView = args.project.unwrap_or("")
+    if not is_package_name(name)
+        eprint("Error: rz uninstall needs the name of an installed package\n")
+        eprint("usage: rz uninstall PACKAGE\n")
+        return EXIT_USAGE
+    status_of(updater.ask(UpdateAction.Uninstall(name)))
+
+fn status_of(asked: Result<i32, RunError>) -> i32
+    match asked
+        Ok(status) => status
+        Err(e) =>
+            eprint("Error: {e.message().as_view()}\n")
+            EXIT_FAILED
+
+# `rz install` or `rz uninstall` anywhere but Indium: what to run instead.
+pub fn refuse_off_indium() -> i32
+    eprint("Error: rz install and rz uninstall change an Indium system, and this is not one\n")
+    eprint("  rz package PROJECT      writes a .rzpkg to install on an Indium machine\n")
+    eprint("  rz lib install TARBALL  installs a library package for builds on this one\n")
+    EXIT_USAGE

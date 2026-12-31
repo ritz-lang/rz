@@ -1568,7 +1568,7 @@ else
 fi
 
 # A command the table does not list runs rz0. `cache` is still rz0's
-# (pack/install/uninstall/cache stay on the Python reference).
+# (cache and lib stay on the Python reference).
 : > "$LOG"
 out=$(dispatch cache path 2>&1); rc=$?
 if [ $rc -eq 0 ] && grep -qx 'RZ0 cache path' "$LOG" && ! grep -q '^NATIVE' <<<"$out"; then
@@ -1577,10 +1577,10 @@ else
     echo "FAIL: dispatch-default-rz0: rc=$rc: $out"; fails=$((fails+1))
 fi
 
-# build/test/run are native in the table: `./rz` starts
+# build/test/run/install/uninstall are native in the table: `./rz` starts
 # no Python for them, only rz. The fake native echoes its argv; the
 # fake rz0 logs every argv it receives, so a Python start would show up.
-for sub in build test run; do
+for sub in build test run install uninstall; do
     : > "$LOG"
     out=$(dispatch "$sub" p 2>&1); rc=$?
     if [ $rc -eq 0 ] && grep -qx "NATIVE $sub p" <<<"$out" \

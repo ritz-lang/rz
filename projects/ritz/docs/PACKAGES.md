@@ -2,7 +2,7 @@
 
 **Status:** Approved design (AGAST #4859, epic #4858), landed in slices
 (see "Slices"): 1 (identity, #4863), 2 (ritzlib's `ritz.toml`, #4864), 3
-(`ritz-package.toml`, `rz pack`, `rz install`, the `{ version = … }`
+(`ritz-package.toml`, `rz lib pack`, `rz lib install`, the `{ version = … }`
 dependency kind, #4865: `projects/ritz/packages.py`), 4 (the link swap,
 #4866: `projects/ritz/package_link.py`) and 5 (the builder image ships
 packed ritzlib and ritzunit, with a `harland-user` ritzlib archive, #4867:
@@ -43,7 +43,7 @@ archive.
 | Piece | Where | What this design takes from it |
 |---|---|---|
 | `path` deps only | `manifest.py:170-185` schema, `resolve.py:87-145` `parse_dependencies`, `DependencySpec` `resolve.py:49` | A package resolves to a `DependencySpec` whose `path` is its install directory. Nothing downstream of `DependencySpec` changes for imports. |
-| `[[lib]]` archive | `build_pipeline.py:1646-1720` `compile_library` | Already writes `lib<name>.a` from CAS objects, with a provenance file listing each module's CAS key. `rz pack` reuses it. No link consumes the archive today. |
+| `[[lib]]` archive | `build_pipeline.py:1646-1720` `compile_library` | Already writes `lib<name>.a` from CAS objects, with a provenance file listing each module's CAS key. `rz lib pack` reuses it. No link consumes the archive today. |
 | Binary link | `compile_binary` `build_pipeline.py:1463-1592`, `compile_modules` :1303, `link_hosted` :1422-1461 | One `.o` per module of the import closure (`discover_modules` :1085), all passed to clang. The archive goes in here. |
 | Test link | `ritz0/test_runner.py:660` `_link`, :925 | Test binaries link ritzunit and ritzlib objects the same way. This is the second consumer, and the bigger one. |
 | CAS key | `cas.py:254-290` `module_key`, `build_pipeline.py:372` `cas_module_key`, :540 `_cas_key` | Covers compiler fingerprint (`cache.compute_compiler_hash`: the binary plus the `RITZ0_DRIVER_FILES`, `cache.py:60`), `cas.target_id()` (OS, machine, `clang --version`), object flags (`Target.key_flags`), the module's identity and source sha256, and its imports' interface hashes. "Equal keys prove equal objects" (`compile_library`'s own comment). The stamp check is this key. |
@@ -56,7 +56,7 @@ archive.
 
 ```text
 <install root>/ritzlib/0.1.0/
-├── ritz-package.toml          # manifest, written by `rz pack`
+├── ritz-package.toml          # manifest, written by `rz lib pack`
 ├── ritz.toml                  # the package's own manifest, as in its repo
 ├── <every source file>        # the full tree [[lib]] compiles, byte for byte
 │   ├── fs.ritz
@@ -76,7 +76,7 @@ A **profile** is one value of `Target.key_flags` (`build_pipeline.py:1045`):
 `None` is `hosted` (`OBJ_CLANG_FLAGS` = `-c -O2 -fPIC -ffreestanding
 -fno-builtin`), and each freestanding target (harland kernel, Indium user
 programs, UEFI) is `<target_os>-<first 8 hex of sha256(key_flags)>`. The
-`rz pack --profile` names them `hosted` and `harland-user` (Indium's,
+`rz lib pack --profile` names them `hosted` and `harland-user` (Indium's,
 prism's and buddhafinger's Harland ELFs: `target_os = "harland"`, `pic =
 true`; `packages.FREESTANDING_PROFILES`), and the archive records the
 `<target_os>-<k8>` its consumers look up. A module that compiles for one OS
@@ -98,7 +98,7 @@ version = "0.1.0+g562ea1330"
 # sha256 over the sorted (relative path, sha256) of every source file.
 source_sha256 = "…"
 
-# Each shipped source file and its sha256. `rz install` verifies them; the
+# Each shipped source file and its sha256. `rz lib install` verifies them; the
 # build does not need to, because the CAS keys below already cover them.
 [source]
 "fs.ritz" = "…"
@@ -121,7 +121,7 @@ triple = "x86_64-unknown-linux-gnu"
 object_flags = {}        # Target.key_flags; empty for hosted
 
 # Per module: its CAS key (the stamp), its object's sha256 and the archive
-# member holding it (for `rz install --verify`, which rebuilds and compares).
+# member holding it (for `rz lib install --verify`, which rebuilds and compares).
 [archive.modules]
 "fs.ritz" = { key = "…", object_sha256 = "…", member = "fs_1a2b3c4d.o" }
 ```
@@ -161,7 +161,7 @@ contents and the stamp, never from the syntax that named it. The builder
 image uses this: it ships ritzlib as a package at the path every in-tree
 `ritz.toml` already names (`../ritz/ritzlib`), so buddhafinger's `ritz.toml`
 does not change. A dev checkout has no `ritz-package.toml` in
-`projects/ritz/ritzlib` (`rz pack` writes it only into the staged tree, and
+`projects/ritz/ritzlib` (`rz lib pack` writes it only into the staged tree, and
 it is `.gitignore`d), so in-tree builds are exactly today's.
 
 ### Resolution
@@ -181,16 +181,18 @@ they need no change.
 it breaks builds, unlike `$RITZ_CACHE_DIR` (`~/.cache/ritz/cas`), which a
 build refills. The builder image sets `RITZ_PACKAGES=/rz/packages`.
 
-### `./rz pack` and `./rz install`
+### `./rz lib pack` and `./rz lib install`
 
-No registry in v1, and no network at build time.
+No registry in v1, and no network at build time. `rz install` without `lib`
+is another thing: it installs a system package on Indium
+([`projects/indium/docs/PACKAGES.md`](../../indium/docs/PACKAGES.md)).
 
 ```text
-./rz pack ritzlib [--profile hosted] [--profile harland-user] [--version V] -o ritzlib-V.tar.gz
-./rz install ritzlib-V.tar.gz
-./rz install https://…/ritzlib-V.tar.gz --sha256 <tarball sha256>
-./rz install --verify ritzlib 0.1.0+g562ea1330
-./rz uninstall ritzlib 0.1.0+g562ea1330
+./rz lib pack ritzlib [--profile hosted] [--profile harland-user] [--version V] -o ritzlib-V.tar.gz
+./rz lib install ritzlib-V.tar.gz
+./rz lib install https://…/ritzlib-V.tar.gz --sha256 <tarball sha256>
+./rz lib install --verify ritzlib 0.1.0+g562ea1330
+./rz lib uninstall ritzlib 0.1.0+g562ea1330
 ```
 
 - **pack** copies the `[[lib]]` module set into a staging directory, writes
@@ -341,12 +343,12 @@ The two meet in the key and stay separate stores:
   a fresh machine, the first build after a new builder image, an offline
   box, a user who never built ritzlib. Its stamp *is* a CAS key, so the
   rules can't drift apart.
-- `rz install` seeds nothing into the CAS. The CAS's entries are what this
+- `rz lib install` seeds nothing into the CAS. The CAS's entries are what this
   host compiled; an archive's members are what pack compiled. `--verify` is
   where the two are compared.
 
 Considered and not chosen: a package that ships CAS objects instead of an
-archive, so `rz install` fills the store and the link doesn't change. It
+archive, so `rz lib install` fills the store and the link doesn't change. It
 needs no link work, but it isn't a library a binary links (Aaron's ask), it
 puts other hosts' objects in this host's store unverified, and test and
 freestanding builds would still link every closure object.
@@ -382,7 +384,7 @@ covers.
 ### Consumers
 
 - **Builder image** (`projects/builder`, done in #4867). The bootstrap
-  stage runs `pack_tree.py` on the staged tree: `rz pack` of ritzlib
+  stage runs `pack_tree.py` on the staged tree: `rz lib pack` of ritzlib
   (`hosted`, `harland-user`) and then ritzunit (`hosted`, packed against
   that ritzlib) with the image's own `ritz1` and driver, each
   installed under `/rz/packages` (the image's `RITZ_PACKAGES`, which
@@ -468,8 +470,8 @@ Each is one commit with its own tests; the order is the dependency order.
    directories, links across them.
 2. **ritzlib's `ritz.toml`** and `[[lib]]`; `rz build ritzlib` builds
    `libritzlib.a`; dependents' `sources = ["."]` optional.
-3. **pack / install / dep kind.** `ritz-package.toml` schema, `rz pack`,
-   `rz install` (file, URL + sha256, `--verify`), `{ version = … }` and
+3. **pack / install / dep kind.** `ritz-package.toml` schema, `rz lib pack`,
+   `rz lib install` (file, URL + sha256, `--verify`), `{ version = … }` and
    `prebuilt = false` in the schema and `parse_dependencies`. Done (#4865):
    `packages.py`, tested by `tools/test_packages.py`. As built: pack packs
    the `hosted` profile only (a freestanding profile needs its `Target`
@@ -518,7 +520,7 @@ Each is one commit with its own tests; the order is the dependency order.
    source build, and a compiler mismatch falls back. Done (#4867):
    `projects/builder/pack_tree.py`, tested by
    `tools/test_builder_pack_tree.py` and, in the image, by
-   `projects/builder/test.sh`. As built: `rz pack --profile harland-user`
+   `projects/builder/test.sh`. As built: `rz lib pack --profile harland-user`
    (`packages.FREESTANDING_PROFILES`; `compile_library` takes the
    `Target`), `[[lib]] only_for` (§1) for ritzlib's Linux-only modules,
    and the image's prebuilt rllvm and razm (§5, "Builder image").

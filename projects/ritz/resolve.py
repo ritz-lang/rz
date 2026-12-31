@@ -137,7 +137,7 @@ def parse_dependencies(config: dict, pkg_dir: Path, *, warn: bool = True) -> dic
                     continue
                 if not (dep_path / packages.MARKER).is_file():
                     warning(f"  ⚠ Dependency '{name}' {version} is not installed under "
-                            f"{packages.packages_root()}: `rz install` its package")
+                            f"{packages.packages_root()}: `rz lib install` its package")
                     continue
             elif dep_path is None:
                 warning(f"  ⚠ Dependency '{name}' missing 'path' or 'version'")

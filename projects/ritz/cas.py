@@ -200,7 +200,7 @@ REPO_ROOT: Optional[Path] = _find_repo_root(Path(__file__).resolve().parent)
 # its files are named `pkg/<package name>/<relative path>`.
 PACKAGE_MARKER = "ritz-package.toml"
 
-# `name = "<name>"` in `[package]`, on one line, as `rz pack` writes it.
+# `name = "<name>"` in `[package]`, on one line, as `rz lib pack` writes it.
 # ritz1's diag_package_name scans for exactly this, so the two compilers
 # agree on every marker; anything else names no package.
 _MARKER_NAME_RE = re.compile(r'[ \t]*name[ \t]*=[ \t]*"([A-Za-z0-9_-]+)"[ \t]*(?:#.*)?')

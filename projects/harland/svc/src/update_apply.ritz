@@ -8,6 +8,9 @@
 # When a swap fails, those already made are rolled back, the last first, and
 # the clone is discarded.
 #
+# An uninstall is confirmed at once. It swaps nothing: a service of the
+# package runs on from the system the machine booted until the next boot.
+#
 # The system is behind SystemTree (src/pkg_install.ritz), and svcd, the
 # boot dataset and the running services behind Machine (src/update_swap.ritz).
 
@@ -25,9 +28,13 @@ import pkg_archive {
 import pkg_examine { Examined, examine }
 import pkg_index { PackageIndex }
 import pkg_install { Downgrade, InstallReport, SystemTree, Trust, absent_or, trust_of }
+import pkg_installed { Uninstalled }
+import pkg_uninstall { Removal, removal_of, uninstall_package }
 import pkg_update { install_archives }
-import svc_admin { DEFAULT_SERVICES_DIR, LOGINS_DIR, MANIFEST_SUFFIX, SSHD_DIR, manifest_path_in }
-import svc_manifest { Manifest, parse_manifest }
+import svc_admin {
+    DEFAULT_SERVICES_DIR, LOGINS_DIR, MANIFEST_SUFFIX, SSHD_DIR, manifest_path, manifest_path_in,
+}
+import svc_manifest { LOGIN_SERVICES, LoginService, Manifest, parse_manifest }
 import svc_trust { MAX_BINARY_BYTES }
 import update_ask { Ask }
 import update_facts { Facts, facts_new }
@@ -41,6 +48,7 @@ const NOT_UNTIL_REBOOT: StrView = "an update waits for the next boot: restart th
 # What a request does once it is approved.
 pub enum Plan
     Install(InstallPlan)
+    Uninstall(String)           # the package of this name
     Rollback
 
 pub struct InstallPlan
@@ -59,6 +67,7 @@ pub fn describe<S: SystemTree, M: Machine>(
 ) -> Result<Described, String>
     match *ask
         Install(paths) => describe_install<S, M>(sys, machine, @paths, now_s)
+        Uninstall(name) => describe_uninstall<S, M>(sys, machine, name.as_view())
         Rollback =>
             var facts: Facts = facts_new()
             facts.add("from the next boot, run the system from before the last update")
@@ -71,6 +80,7 @@ pub fn apply<S: SystemTree, M: Machine>(
 ) -> Result<String, String>
     match *plan
         Install(install) => apply_install<S, M>(sys, machine, @install, staging, now_s)
+        Uninstall(name) => apply_uninstall<S, M>(sys, machine, name.as_view())
         Rollback =>
             match machine.roll_back()
                 Ok(_) => Ok(string_from(ROLLED_BACK))
@@ -252,6 +262,129 @@ pub fn recover<S: SystemTree, M: Machine>(sys: @&S, machine: @&M)
                     NoEnt => pass
                     _ => print("[updated] the staged system was not removed ({e.name()})\n")
     forget_swaps<M>(machine)
+
+# What uninstalling the package `name` would do, or why it can't be done now.
+# Refused as well when a service would keep its manifest and lose its
+# program, or a service it can't start without: it would fail in the next
+# boot, and a trial boot with a failing service falls back, so the uninstall
+# would undo itself.
+fn removable<S: SystemTree, M: Machine>(
+    sys: @&S, machine: @&M, name: StrView,
+) -> Result<Removal, String>
+    if machine.is_settled()
+        return Err(string_from(NOT_UNTIL_REBOOT))
+    let removal: Removal = match removal_of<S>(sys, name)
+        Ok(found) => found
+        Err(e) => return Err(e.describe())
+    check_strands_none<M>(machine, @removal.gone.files)?
+    check_keeps_logins<S>(sys, @removal.gone.files)?
+    Ok(removal)
+
+# Err names a service that would stay one and, with `files` gone, have no
+# program or never start for want of another service.
+fn check_strands_none<M: Machine>(machine: @&M, files: @Vec<String>) -> Result<(), String>
+    let running: Vec<Manifest> = manifests_of<M>(machine)?
+    var dropped: Vec<String> = vec_new<String>()
+    for i in 0..running.len()
+        if is_dropped<M>(machine, files, @running[i])
+            dropped.push(running[i].name.clone())
+    for i in 0..running.len()
+        let service: @Manifest = @running[i]
+        if is_listed(@dropped, service.name.as_view())
+            continue
+        if is_listed(files, service.exec.as_view())
+            return Err(stranded(service))
+        for d in 0..dropped.len()
+            let gone: StrView = dropped[d].as_view()
+            if is_listed(@service.requires, gone)
+                return Err(unstartable(service, "requires", gone))
+            if is_listed(@service.after, gone)
+                return Err(unstartable(service, "is after", gone))
+    Ok(())
+
+fn unstartable(service: @Manifest, relation: StrView, gone: StrView) -> String
+    var why: String = string_new()
+    format_into(@&why, "service {service.name.as_view()} stays and would not start: ")
+    format_into(@&why, "it {relation} {gone}")
+    why
+
+fn stranded(service: @Manifest) -> String
+    var why: String = string_new()
+    format_into(@&why, "service {service.name.as_view()} stays and would have no ")
+    format_into(@&why, "{service.exec.as_view()} to run")
+    why
+
+# Err when losing `files` would leave a login service, which a svcd of its own
+# runs, its manifest and no program, or leave the system no authd.
+fn check_keeps_logins<S: SystemTree>(sys: @&S, files: @Vec<String>) -> Result<(), String>
+    for login in LOGIN_SERVICES
+        let dir: StrView = login_dir(login)
+        let path: String = manifest_path_in(dir, login.name())
+        if is_listed(files, path.as_view())
+            match login
+                Authd => return Err(no_login_without(path.as_view()))
+                Sshd => continue
+        match shipped_manifest<S>(sys, dir, login.name())?
+            Some(service) =>
+                if is_listed(files, service.exec.as_view())
+                    return Err(stranded(@service))
+            None => pass
+    Ok(())
+
+fn no_login_without(path: StrView) -> String
+    var why: String = string_new()
+    format_into(@&why, "nobody could log in without {path}")
+    why
+
+# Where the svcd that runs `login` reads its manifest.
+fn login_dir(login: LoginService) -> StrView
+    match login
+        Authd => LOGINS_DIR
+        Sshd => SSHD_DIR
+
+# Whether `service` is no service once `files` are gone: its manifest is one
+# of them, and the machine has none of its own in its place.
+fn is_dropped<M: Machine>(machine: @&M, files: @Vec<String>, service: @Manifest) -> bool
+    let name: StrView = service.name.as_view()
+    let path: String = manifest_path(name)
+    is_listed(files, path.as_view()) and not machine.is_overridden(name)
+
+fn is_listed(names: @Vec<String>, name: StrView) -> bool
+    for i in 0..names.len()
+        if names[i].eq(name)
+            return true
+    false
+
+fn describe_uninstall<S: SystemTree, M: Machine>(
+    sys: @&S, machine: @&M, name: StrView,
+) -> Result<Described, String>
+    let removal: Removal = removable<S, M>(sys, machine, name)?
+    var facts: Facts = facts_new()
+    facts.add_removal(name, @removal.gone)
+    let running: Vec<Manifest> = manifests_of<M>(machine)?
+    for i in 0..running.len()
+        if is_dropped<M>(machine, @removal.gone.files, @running[i])
+            var stops: String = string_new()
+            format_into(@&stops, "{running[i].name.as_view()} runs until the next boot, not after")
+            facts.add(stops.as_view())
+    Ok(Described { facts: shown(@facts)?, plan: Plan.Uninstall(string_from(name)) })
+
+fn apply_uninstall<S: SystemTree, M: Machine>(
+    sys: @&S, machine: @&M, name: StrView,
+) -> Result<String, String>
+    let _ = removable<S, M>(sys, machine, name)?
+    let gone: Uninstalled = match uninstall_package<S>(sys, name)
+        Ok(done) => done
+        Err(e) => return Err(e.describe())
+    match machine.confirm()
+        Ok(_) =>
+            var line: String = string_new()
+            format_into(@&line, "uninstalled {name} {gone.version.as_view()}; ")
+            line.push_str("it is gone with the next boot")
+            Ok(line)
+        Err(e) =>
+            drop_clone<S>(sys)
+            Err(failure("the uninstall could not be made the next boot's", e))
 
 # A clone that stays is never booted, but holds up the next install.
 fn drop_clone<S: SystemTree>(sys: @&S)

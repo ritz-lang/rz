@@ -1,0 +1,185 @@
+# Host tests for uninstalling a package (src/pkg_uninstall.ritz) on a machine
+# whose system is a dataset on a RAM disk (test/support/kernel_system.ritz):
+# the clone loses the package's files and nothing else, the running system
+# keeps every byte, and an older release can't come back unasked.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import pkg_index { FileMode }
+import pkg_install { Downgrade, PackageDir, SystemTree, install_packages }
+import pkg_installed { INSTALLED_PATH, Uninstalled }
+import pkg_uninstall { UninstallError, uninstall_package }
+import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
+import test.support.packages { NOW, TestPackage, key_fixture, package_new }
+
+const DEV_ROOT: StrView = "/etc/keys/dev/root.pub"
+const TOOL: StrView = "/bin/steven"
+const DATA: StrView = "/share/steven.txt"
+# Past every write of an uninstall.
+const MANY_WRITES: i64 = 400
+
+# A machine that trusts the DEV root and has /bin/ls, no package's.
+[[test_helper]]
+fn bare_machine() -> KernelSystem
+    let root: String = key_fixture("root.pub")
+    let files: [2]SystemFile = [
+        SystemFile { path: "/bin/ls", text: "ls" },
+        SystemFile { path: DEV_ROOT, text: root.as_view() },
+    ]
+    kernel_system(@files)
+
+# `m` rebooted into its staged clone, for good.
+[[test_helper]]
+fn next_boot(m: @&KernelSystem) -> KernelSystem
+    assert m.confirm().is_ok(), "the clone is confirmed"
+    var next: KernelSystem = m.rebooted()
+    assert next.settle().is_ok(), "its trial is over"
+    next
+
+# Why release `sequence` of steven, a program and a data file, does not
+# install in a clone of `m`; "" when it does.
+[[test_helper]]
+fn install_steven(m: @&KernelSystem, sequence: i64) -> String
+    var p: TestPackage = package_new("steven", sequence)
+    p.add(TOOL, "a browser", FileMode.Exec)
+    p.add(DATA, "its data", FileMode.Data)
+    p.sign()
+    var dirs: Vec<PackageDir> = vec_new<PackageDir>()
+    dirs.push(p.opened())
+    match install_packages<KernelSystem>(
+        m, span_from_vec<PackageDir>(@dirs), Downgrade.Refused, NOW,
+    )
+        Ok(_) => string_new()
+        Err(why) => why.reason()
+
+[[test_helper]]
+fn steven_machine() -> KernelSystem
+    var m: KernelSystem = bare_machine()
+    assert install_steven(@&m, 7).is_empty(), "steven installs"
+    next_boot(@&m)
+
+# Uninstalling `name` from `m` is refused as `want` says, and no clone of
+# this call's is left.
+[[test_helper]]
+fn refuses(m: @&KernelSystem, name: StrView, want: StrView)
+    match uninstall_package<KernelSystem>(m, name)
+        Ok(_) => assert false, "the uninstall is refused"
+        Err(why) =>
+            let said: String = why.describe()
+            if not said.eq(want)
+                eprint("refused: {said.as_view()}\n")
+            assert said.eq(want), "for the expected reason"
+
+[[test]]
+fn test_uninstall_takes_the_files_out_of_the_clone_and_leaves_what_runs() -> i32
+    var m: KernelSystem = steven_machine()
+    let before: String = m.tree_text("")
+    match uninstall_package<KernelSystem>(@&m, "steven")
+        Ok(gone) =>
+            assert gone.sequence == 7 and gone.version.eq("1.0")
+            assert gone.files.len() == 2
+        Err(_) => assert false, "steven uninstalls"
+    assert m.tree_text("").eq(before.as_view()), "the running system is as it was"
+    var next: KernelSystem = next_boot(@&m)
+    assert next.running.eq("steven-7-removed"), "the next boot runs the clone"
+    assert not next.holds(TOOL).unwrap_or(true), "the program is gone"
+    assert not next.holds(DATA).unwrap_or(true), "and its data"
+    assert next.text_at("/bin/ls").eq("ls"), "the rest stays"
+    refuses(@&next, "steven", "no package steven is recorded as installed")
+    0
+
+[[test]]
+fn test_uninstall_still_refuses_an_older_release() -> i32
+    var m: KernelSystem = steven_machine()
+    assert uninstall_package<KernelSystem>(@&m, "steven").is_ok()
+    var next: KernelSystem = next_boot(@&m)
+    let same: String = install_steven(@&next, 7)
+    assert same.eq("sequence 7 is not above the installed 7")
+    assert install_steven(@&next, 8).is_empty(), "a newer one installs"
+    0
+
+[[test]]
+fn test_uninstall_refuses_what_no_package_installed() -> i32
+    var m: KernelSystem = bare_machine()
+    refuses(@&m, "ls", "no package ls is recorded as installed")
+    assert not m.has_staged(), "no clone is left"
+    0
+
+[[test]]
+fn test_uninstall_refuses_a_damaged_record() -> i32
+    let files: [1]SystemFile = [SystemFile { path: INSTALLED_PATH, text: "x = 1\n" }]
+    var m: KernelSystem = kernel_system(@files)
+    match uninstall_package<KernelSystem>(@&m, "steven")
+        Ok(_) => assert false, "a record that does not read refuses it"
+        Err(why) =>
+            match why
+                Record(_) => pass
+                _ => assert false, "for the record"
+    assert not m.has_staged(), "no clone is left"
+    0
+
+# A machine whose record gives steven the paths `files`, a TOML list's items,
+# and which has /bin/steven and the directory /bin/tools.
+[[test_helper]]
+fn recorded_machine(files: StrView) -> KernelSystem
+    var record: String = string_new()
+    record.push_str("[[package]]\nname = \"steven\"\nversion = \"1.0\"\nsequence = 7\n")
+    format_into(@&record, "files = [{files}]\n")
+    let on_disk: [3]SystemFile = [
+        SystemFile { path: TOOL, text: "a browser" },
+        SystemFile { path: "/bin/tools/saw", text: "saw" },
+        SystemFile { path: INSTALLED_PATH, text: record.as_view() },
+    ]
+    kernel_system(@on_disk)
+
+[[test]]
+fn test_uninstall_passes_over_a_file_already_gone() -> i32
+    var m: KernelSystem = recorded_machine("\"/bin/gone\", \"/bin/steven\"")
+    assert uninstall_package<KernelSystem>(@&m, "steven").is_ok()
+    var next: KernelSystem = next_boot(@&m)
+    assert not next.holds(TOOL).unwrap_or(true), "the file after it is removed"
+    0
+
+[[test]]
+fn test_uninstall_discards_its_clone_when_a_file_does_not_go() -> i32
+    var m: KernelSystem = recorded_machine("\"/bin/steven\", \"/bin/tools\"")
+    refuses(@&m, "steven", "/bin/tools was not removed (EISDIR)")
+    assert not m.has_staged(), "no clone is left"
+    assert m.text_at(TOOL).eq("a browser"), "the running system keeps its file"
+    0
+
+[[test]]
+fn test_uninstall_leaves_a_clone_it_did_not_stage() -> i32
+    var m: KernelSystem = steven_machine()
+    assert m.stage("mine").is_ok()
+    refuses(@&m, "steven", "the system could not be cloned (EBUSY)")
+    assert m.has_staged(), "the other clone stays"
+    assert m.text_at("/staged/bin/steven").eq("a browser")
+    0
+
+# Whichever disk write is the last to land, the next boot has the package
+# whole or not at all.
+[[test]]
+fn test_uninstall_is_whole_or_absent_at_every_failed_write() -> i32
+    var removed: i64 = 0
+    for writes in 0..MANY_WRITES
+        var m: KernelSystem = steven_machine()
+        m.fail_after(writes)
+        if uninstall_package<KernelSystem>(@&m, "steven").is_ok()
+            let _ = m.confirm()
+        var next: KernelSystem = m.rebooted()
+        let program: bool = next.holds(TOOL).unwrap_or(false)
+        let data: bool = next.holds(DATA).unwrap_or(false)
+        if next.running.eq("steven-7")
+            assert program and data, "the old system"
+        else
+            assert not program and not data, "the new one"
+            removed += 1
+            if removed == 3
+                return 0
+    assert false, "enough writes uninstall it"
+    0
