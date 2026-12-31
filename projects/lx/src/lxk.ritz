@@ -57,7 +57,7 @@ import lib.sched {
     Ask, CpuLoads, Placer, Policy, RtBudget, RunQueues, RunState, SchedParam, SliceEnds,
     allowed_on, policy_from, RESET_ON_FORK,
 }
-import lib.clocks { CpuClock, WallClock, clock_ticks, cpu_clock }
+import lib.clocks { CpuClock, CpuTime, WallClock, clock_ticks, cpu_clock }
 import lib.sigframe {
     AltStack, TaskRegs, restarts, read_mcontext, write_mcontext, SA_RESTART, FRAME_BYTES, FRAME_MASK,
     FRAME_MCONTEXT, FRAME_SIGINFO, FRAME_STACK, STACK_T_BYTES, USER_TOP,
@@ -111,7 +111,8 @@ import lib.owners {
     OWNERS_TEMP_GUEST_PATH,
 }
 import lib.synth {
-    PID_LIMIT, MapRow, Node, NodeClass, PidRecords, SigStatus, SynthFs, SynthHit, TaskView,
+    PID_LIMIT, CpuTicks, MapRow, Node, NodeClass, PidRecords, SigStatus, SynthFs, SynthHit,
+    TaskView,
     fd_dirents, pid_dirents, proc_self_fd, readlink_bytes, synth_dirents,
     node_of_device, pts_device, pts_dirents, pts_ino, synth_lookup_for, synth_text,
     proc_pid_path, PidPath, ProcState, write_children, write_fdinfo, write_maps,
@@ -352,6 +353,8 @@ struct Task
     thread_ns: u64
     process_ns: u64
     children_ns: u64        # CPU time of the waited-for children and theirs
+    system_ns: u64          # of process_ns, the time its calls took in lxk
+    children_system_ns: u64 # of children_ns, the same
     poll_mask: Option<u64>
     sig_wait: u64           # the signals a sigtimedwait waits for, 0 outside one
     sleep_rem: u64
@@ -4701,6 +4704,23 @@ fn charge_cpu(slot: i64)
     if task_ok(leader)
         g_tasks[leader].process_ns += elapsed
 
+# The current task's call, begun at `entered`, ran in lxk until now: its
+# process's system time.
+fn charge_system(entered: u64)
+    if not task_ok(g_cur)
+        return
+    let leader: i64 = leader_of(g_cur)
+    if task_ok(leader)
+        let spent: u64 = checked_sub(now_ns(CLOCK_MONOTONIC), entered).unwrap_or(0)
+        g_tasks[leader].system_ns += spent
+
+# Process `leader`'s CPU time, and that of the children it waited for.
+fn own_cpu(leader: i64) -> CpuTime
+    CpuTime { total: g_tasks[leader].process_ns, system: g_tasks[leader].system_ns }
+
+fn children_cpu(leader: i64) -> CpuTime
+    CpuTime { total: g_tasks[leader].children_ns, system: g_tasks[leader].children_system_ns }
+
 # Bring the running task's CPU time up to now: charge the interval so
 # far, and the interval goes on from now. Nothing for a task not running.
 fn sample_cpu()
@@ -4721,8 +4741,12 @@ fn linux_times(va: u64) -> i64
     if va != 0 and task_ok(leader)
         var raw: [32]u8 = [0; 32]
         let tms: [u8] = @raw
-        put_u64_bytes(tms[0..8], clock_ticks(g_tasks[leader].process_ns))
-        put_u64_bytes(tms[16..24], clock_ticks(g_tasks[leader].children_ns))
+        let own: CpuTime = own_cpu(leader)
+        let children: CpuTime = children_cpu(leader)
+        put_u64_bytes(tms[0..8], own.user_ticks())
+        put_u64_bytes(tms[8..16], own.system_ticks())
+        put_u64_bytes(tms[16..24], children.user_ticks())
+        put_u64_bytes(tms[24..32], children.system_ticks())
         if copy_to_user_at(va, @raw, 0, raw.len) < 0
             return EFAULT
     clock_ticks(now_ns(CLOCK_MONOTONIC)) as i64
@@ -4732,31 +4756,41 @@ const RUSAGE_CHILDREN: i64 = -1
 const RUSAGE_THREAD: i64 = 1
 const RUSAGE_BYTES: i64 = 144
 
-# getrusage: CPU time as user time; every other field is zero.
+# getrusage: user and system time; every other field is zero. A thread's
+# own time is all user time.
 fn linux_getrusage(who_u: u64, va: u64) -> i64
     sample_cpu()
     let who: i64 = (who_u & 0xffffffff) as i32 as i64
     let leader: i64 = leader_of(g_cur)
     if not task_ok(leader)
         return EINVAL
-    var ns: u64 = 0
     if who == RUSAGE_SELF
-        ns = g_tasks[leader].process_ns
-    else if who == RUSAGE_CHILDREN
-        ns = g_tasks[leader].children_ns
-    else if who == RUSAGE_THREAD
-        ns = g_tasks[g_cur].thread_ns
-    else
-        return EINVAL
-    put_rusage(va, ns)
+        return put_rusage(va, own_cpu(leader))
+    if who == RUSAGE_CHILDREN
+        return put_rusage(va, children_cpu(leader))
+    if who == RUSAGE_THREAD
+        return put_rusage(va, CpuTime { total: g_tasks[g_cur].thread_ns, system: 0 })
+    EINVAL
 
-# Write a struct rusage at `va` whose user time is `ns` and whose every
-# other field is zero. 0, or EFAULT.
-fn put_rusage(va: u64, ns: u64) -> i64
+# Process `idx`'s CPU time with that of the children it waited for, as
+# wait4 reports a child's.
+fn reaped_cpu(idx: i64) -> CpuTime
+    CpuTime {
+        total: g_tasks[idx].process_ns + g_tasks[idx].children_ns,
+        system: g_tasks[idx].system_ns + g_tasks[idx].children_system_ns,
+    }
+
+# Write a struct rusage at `va` with `spent`'s user and system time and
+# every other field zero. 0, or EFAULT.
+fn put_rusage(va: u64, spent: CpuTime) -> i64
     var raw: [RUSAGE_BYTES]u8 = [0; RUSAGE_BYTES]
     let usage: [u8] = @raw
-    put_u64_bytes(usage[0..8], ns / NS_PER_SEC)
-    put_u64_bytes(usage[8..16], (ns % NS_PER_SEC) / 1000)
+    let user: u64 = spent.user_ns()
+    let system: u64 = spent.system_ns()
+    put_u64_bytes(usage[0..8], user / NS_PER_SEC)
+    put_u64_bytes(usage[8..16], (user % NS_PER_SEC) / NS_PER_US)
+    put_u64_bytes(usage[16..24], system / NS_PER_SEC)
+    put_u64_bytes(usage[24..32], (system % NS_PER_SEC) / NS_PER_US)
     if copy_to_user_at(va, @raw, 0, raw.len) < 0
         return EFAULT
     0
@@ -10491,8 +10525,9 @@ fn reap(idx: i64, status_ptr: u64) -> i64
             return copied
     if task_ok(g_cur) and not g_tasks[idx].thread
         charge_cpu(idx)
-        let spent: u64 = g_tasks[idx].process_ns + g_tasks[idx].children_ns
-        g_tasks[leader_of(g_cur)].children_ns += spent
+        let spent: CpuTime = reaped_cpu(idx)
+        g_tasks[leader_of(g_cur)].children_ns += spent.total
+        g_tasks[leader_of(g_cur)].children_system_ns += spent.system
     release_task(idx)
 
 # Free zombie `idx`'s slot and address space. Its pid.
@@ -10544,8 +10579,7 @@ fn linux_wait4(which_u: u64, status_ptr: u64, options: u64, usage_va: u64) -> i6
         WaitPick.Ready(idx) =>
             if usage_va != 0
                 charge_cpu(idx)
-                let spent: u64 = g_tasks[idx].process_ns + g_tasks[idx].children_ns
-                let wrote: i64 = put_rusage(usage_va, spent)
+                let wrote: i64 = put_rusage(usage_va, reaped_cpu(idx))
                 if wrote < 0
                     return wrote
             match g_wait_rows[idx].state
@@ -10610,7 +10644,7 @@ fn linux_waitid(kind: u64, id: i64, info_va: u64, options: u64, usage_va: u64) -
 fn waitid_news(idx: i64, info_va: u64, options: u64, usage_va: u64) -> i64
     if usage_va != 0
         charge_cpu(idx)
-        let wrote: i64 = put_rusage(usage_va, g_tasks[idx].process_ns + g_tasks[idx].children_ns)
+        let wrote: i64 = put_rusage(usage_va, reaped_cpu(idx))
         if wrote < 0
             return wrote
     let state: ChildState = g_wait_rows[idx].state
@@ -16059,6 +16093,7 @@ fn sock_poll_wait(wants: @[POLL_WANTS]PollSock, n: i64, timeout_ms: i64) -> bool
 
 const CLOCK_MONOTONIC: i64 = 1
 const NS_PER_SEC: u64 = 1000000000
+const NS_PER_US: u64 = 1000
 const U64_BYTES: i64 = 8
 const ZERO_READ_MAX: i64 = 65536
 # An anonymous inode's mode: owner read and write.
@@ -16164,7 +16199,23 @@ fn task_view(subject: Subject) -> TaskView
         sid: task.sid,
         uid: creds.ruid as i64, gid: creds.rgid as i64, threads: threads_of(task.tgid),
         signals: signal_status(slot), locked: g_tasks[task.vm].locks.bytes(),
-        state: proc_state(slot),
+        state: proc_state(slot), cpu: cpu_ticks(subject),
+    }
+
+# The CPU time /proc gives for `subject`: a thread's own, all of it user
+# time, or its process's, split.
+fn cpu_ticks(subject: Subject) -> CpuTicks
+    let slot: i64 = subject.slot
+    if subject.thread
+        return CpuTicks {
+            user: clock_ticks(g_tasks[slot].thread_ns), system: 0, children_user: 0, children_system: 0,
+        }
+    let leader: i64 = leader_of(slot)
+    let own: CpuTime = own_cpu(leader)
+    let children: CpuTime = children_cpu(leader)
+    CpuTicks {
+        user: own.user_ticks(), system: own.system_ticks(),
+        children_user: children.user_ticks(), children_system: children.system_ticks(),
     }
 
 # Task `slot`'s signal masks: its own, and its process's held signals and
@@ -16700,6 +16751,8 @@ fn inherit(child: i64, parent: i64)
     g_tasks[child].thread_ns = 0
     g_tasks[child].process_ns = 0
     g_tasks[child].children_ns = 0
+    g_tasks[child].system_ns = 0
+    g_tasks[child].children_system_ns = 0
     g_tasks[child].mq_receiver = None
     g_tasks[child].wait_deadline = None
     g_tasks[child].batch_end = None
@@ -20270,9 +20323,11 @@ pub fn lxk_on_syscall() -> i64
     g_tasks[g_cur].mq_receiver = None
     g_tasks[g_cur].sleep_rem = 0
     g_tasks[g_cur].xfsz.start_call(g_tasks[g_cur].retry)
+    let entered: u64 = now_ns(CLOCK_MONOTONIC)
     g_walks = walk_hold(concurrent())
     let result: i64 = linux_syscall(nr, a1, a2, a3, a4, a5, a6)
     g_walks = LockHold.Held
+    charge_system(entered)
     # Killed from another vCPU while a host call was out (host_call_out).
     if doomed()
         let _stop: Option<i64> = g_cpus[g_cpu].out.take_stop(g_cur)
