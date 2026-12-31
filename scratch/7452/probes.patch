@@ -1,0 +1,170 @@
+diff --git a/projects/cryptosec/lib/hash.ritz b/projects/cryptosec/lib/hash.ritz
+index 9f1c2e21f..361a982a2 100644
+--- a/projects/cryptosec/lib/hash.ritz
++++ b/projects/cryptosec/lib/hash.ritz
+@@ -4,6 +4,7 @@
+ # where an id becomes an algorithm: id 1 is BLAKE2b-256, kept for data
+ # written before BLAKE3, and id 2 is BLAKE3-256. An unknown id is refused.
+ 
++import ritzlib.cpu { read_tsc }
+ import ritzlib.option { Option }
+ import ritzlib.result { Result }
+ 
+@@ -31,10 +32,21 @@ pub enum HashError
+     UnknownId(u8)             # no algorithm has this id
+     Blake2b(Blake2Error)      # the fixed parameters were refused; cannot happen
+ 
++pub var g_probe_hash: u64 = 0
++pub var g_probe_hash_n: u64 = 0
++pub var g_probe_hash_b: u64 = 0
++
++fn probe_hash(t0: u64, n: i64)
++    g_probe_hash = g_probe_hash +% (read_tsc() -% t0)
++    g_probe_hash_n = g_probe_hash_n + 1
++    g_probe_hash_b = g_probe_hash_b + n as u64
++
+ # Write the 256-bit digest of `data` under the algorithm `id` names into the
+ # first 32 bytes of `out`. An unknown id or a short output changes nothing
+ # and returns the reason.
+ pub fn hash_256(id: u8, data: [u8], out: [u8]) -> Result<(), HashError>
++    let t0: u64 = read_tsc()
++    defer probe_hash(t0, data.len)
+     match hash_wanted(id, out)?
+         HashId.Blake2b => hash_blake2b_256(data, out)
+         HashId.Blake3 => hash_blake3_256(data, out)
+@@ -47,6 +59,8 @@ pub fn hash_256_in<V: VectorSection>(
+     out: [u8],
+     section: @&V,
+ ) -> Result<(), HashError>
++    let t0: u64 = read_tsc()
++    defer probe_hash(t0, data.len)
+     match hash_wanted(id, out)?
+         HashId.Blake2b => hash_blake2b_256(data, out)
+         HashId.Blake3 =>
+diff --git a/projects/goliath/ritz.toml b/projects/goliath/ritz.toml
+index b31f489f2..cc448bdce 100644
+--- a/projects/goliath/ritz.toml
++++ b/projects/goliath/ritz.toml
+@@ -21,7 +21,11 @@ entry = "main::main"
+ name = "goliath2"
+ entry = "goliath2_main::main"
+ 
++[[bin]]
++name = "scaleout"
++entry = "scaleout_main::main"
++
+ # Library definition. The entry modules belong to the binaries above.
+ [[lib]]
+ name = "goliath"
+-sources = ["src", "!src/main.ritz", "!src/goliath2_main.ritz"]
++sources = ["src", "!src/main.ritz", "!src/goliath2_main.ritz", "!src/scaleout_main.ritz"]
+diff --git a/projects/goliath/src/file_records.ritz b/projects/goliath/src/file_records.ritz
+index 463c865e5..32aeed63b 100644
+--- a/projects/goliath/src/file_records.ritz
++++ b/projects/goliath/src/file_records.ritz
+@@ -10,6 +10,7 @@
+ # no record a committed tree reaches is overwritten; a plan that is not
+ # applied hands its new blocks back.
+ 
++import ritzlib.endian { endian_read_u64_le }
+ import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+ import ritzlib.int_ops { checked_add, checked_mul }
+ import ritzlib.option { Option }
+@@ -410,6 +411,8 @@ fn record_write<D: NodeStore + RootSink + RecordStore, A: Space>(
+     data: [u8],
+ ) -> Result<Option<Written>, FileError>
+     var len: i64 = data.len
++    while len >= 8 and endian_read_u64_le(data, len - 8) == 0
++        len -= 8
+     while len > 0 and data[len - 1] == 0
+         len -= 1
+     if len == 0
+diff --git a/projects/goliath/src/image_device.ritz b/projects/goliath/src/image_device.ritz
+index 504976c73..d7f6b8862 100644
+--- a/projects/goliath/src/image_device.ritz
++++ b/projects/goliath/src/image_device.ritz
+@@ -5,6 +5,7 @@
+ # uberblock ring commits and imports on it, and a NodeStore, so the tree
+ # reads and writes its nodes there.
+ 
++import ritzlib.cpu { read_tsc }
+ import ritzlib.errno { Errno }
+ import ritzlib.fd { Fd, fd_open, O_RDONLY, O_RDWR, O_CREAT, O_TRUNC, O_CLOEXEC, SEEK_SET, SEEK_END }
+ import ritzlib.option { Option }
+@@ -21,6 +22,15 @@ import goliath.uberblock_ring { DeviceError, LabelDevice }
+ # rw-r--r--, for an image format creates.
+ const IMAGE_MODE: i32 = 420
+ 
++pub var g_probe_io: u64 = 0
++pub var g_probe_reads: u64 = 0
++pub var g_probe_writes: u64 = 0
++pub var g_probe_flushes: u64 = 0
++pub var g_probe_wbytes: u64 = 0
++
++fn probe_io(t0: u64)
++    g_probe_io = g_probe_io +% (read_tsc() -% t0)
++
+ # What the tool may do to an image it opens.
+ pub enum Access
+     ReadOnly
+@@ -60,6 +70,9 @@ impl ImageDevice
+ 
+     # `into.len` bytes from byte `at`.
+     fn read_bytes(self: @ImageDevice, at: i64, into: [u8]) -> Result<(), DeviceError>
++        let t0: u64 = read_tsc()
++        defer probe_io(t0)
++        g_probe_reads += 1
+         if at < 0 or at > self.bytes - into.len
+             return Err(DeviceError.OutOfRange)
+         match self.fd.seek(at, SEEK_SET)
+@@ -71,6 +84,10 @@ impl ImageDevice
+ 
+     # `from` written at byte `at`.
+     fn write_bytes(self: @ImageDevice, at: i64, from: [u8]) -> Result<(), DeviceError>
++        let t0: u64 = read_tsc()
++        defer probe_io(t0)
++        g_probe_writes += 1
++        g_probe_wbytes += from.len as u64
+         if at < 0 or at > self.bytes - from.len
+             return Err(DeviceError.OutOfRange)
+         match self.fd.seek(at, SEEK_SET)
+@@ -91,6 +108,9 @@ impl LabelDevice for ImageDevice
+         self.write_bytes(byte, from)
+ 
+     fn flush(self: @&ImageDevice) -> Result<(), DeviceError>
++        let t0: u64 = read_tsc()
++        defer probe_io(t0)
++        g_probe_flushes += 1
+         match self.fd.fsync()
+             Ok(_) => Ok(())
+             Err(_) => Err(DeviceError.Failed)
+diff --git a/projects/goliath/src/pool_space.ritz b/projects/goliath/src/pool_space.ritz
+index a6fa22966..e8590d59a 100644
+--- a/projects/goliath/src/pool_space.ritz
++++ b/projects/goliath/src/pool_space.ritz
+@@ -17,6 +17,9 @@ import goliath.pool { key_table_edge }
+ import goliath.pool_key { KeyError, KeyTable, Sealer, MAX_KEY_ENTRIES }
+ import goliath.tier { Tier }
+ 
++pub var g_probe_allocs: u64 = 0
++pub var g_probe_frees: u64 = 0
++
+ # The space map's share of a sealed pool's keys.
+ pub struct SpaceKeys
+     sealer: Sealer              # seals bitmap pages and the chunk table
+@@ -299,6 +302,7 @@ impl Space for PoolSpace
+     # A run from the lowest chunk of `purpose`'s kind with room, else from
+     # the lowest of the other kind with room.
+     fn alloc(self: @&PoolSpace, blocks: u64, purpose: ChunkUse) -> Option<Laddr>
++        g_probe_allocs += 1
+         let meta: bool = is_meta(purpose)
+         match self.alloc_in(blocks, meta)
+             Some(at) =>
+@@ -331,6 +335,7 @@ impl Space for PoolSpace
+             None => pass
+ 
+     fn release(self: @&PoolSpace, at: Laddr, blocks: u64)
++        g_probe_frees += 1
+         self.untake(at, blocks)
+         for i in 0..self.migrating.len()
+             if self.migrating[i].block == at.block

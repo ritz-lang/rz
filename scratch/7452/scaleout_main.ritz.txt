@@ -1,0 +1,309 @@
+# scaleout: scratch measurement for the storage scale-out decision.
+#
+#   scaleout IMAGE HOMES plain|sealed FILES BIG_MIB
+#
+# One pool on a host file, HOMES datasets, one thread.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.instant { CpuInstant }
+import ritzlib.cpu { read_tsc }
+import ritzlib.io { eprintln }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.span { Span }
+import goliath.dataset_key { DatasetKey }
+import goliath.image_device { ImageDevice, Access, g_probe_io, g_probe_reads, g_probe_writes, g_probe_wbytes, g_probe_flushes }
+import goliath.pool_key { KeyPurpose }
+import cryptosec.hash { g_probe_hash, g_probe_hash_b }
+import goliath.pool { FormatOptions }
+import goliath.pool_image { image_format }
+import goliath.pool_mount { PoolDevices, pool_open }
+import goliath.pool_space { PoolSpace, g_probe_allocs }
+import goliath.volume { FileHandle, Volume, VolumeError, MODE_DIR, volume_open_logged }
+
+type Vol = Volume<PoolDevices<ImageDevice>, PoolSpace>
+
+const GIB: i64 = 1073741824
+const MIB: i64 = 1048576
+const RECORD_CACHE: i64 = 16777216
+const DIRS: i64 = 16
+const NOW: i64 = 1000
+
+enum BenchError
+    Vol(VolumeError)
+    Setup(StrView)
+
+fn vol<T>(r: Result<T, VolumeError>) -> Result<T, BenchError>
+    match r
+        Ok(v) => Ok(v)
+        Err(e) => Err(BenchError.Vol(e))
+
+fn key_of(seed: i64) -> DatasetKey
+    let raw: [32]u8 = [(seed + 1) as u8; 32]
+    match DatasetKey.from_bytes(@raw)
+        Ok(k) => k
+        Err(_) => unreachable("32 bytes")
+
+fn open_vol(image: StrView, tag: i64) -> Result<Vol, BenchError>
+    var devs: Vec<ImageDevice> = vec_new<ImageDevice>()
+    match ImageDevice.open(image, Access.ReadWrite)
+        Ok(d) => devs.push(d)
+        Err(_) => return Err(BenchError.Setup("open image"))
+    match pool_open<ImageDevice>(devs)
+        Ok(found) =>
+            var g = found
+            let id: [16]u8 = g.device().pool_id()
+            var v: Vol = vol<Vol>(volume_open_logged(g, NOW, id))?
+            v.groups().set_record_budget(RECORD_CACHE)
+            Ok(v)
+        Err(_) => Err(BenchError.Setup("open pool"))
+
+struct Probe
+    cpu: CpuInstant
+    tsc: u64
+    hash: u64
+    hash_b: u64
+    crypt: u64
+    io: u64
+    reads: u64
+    writes: u64
+    wbytes: u64
+    flushes: u64
+    allocs: u64
+
+fn crypt_cycles() -> u64
+    let a = KeyPurpose.Node.meter()
+    let b = KeyPurpose.Data.meter()
+    let c = KeyPurpose.Log.meter()
+    let d = KeyPurpose.Space.meter()
+    a.seal.cycles + a.open.cycles + b.seal.cycles + b.open.cycles + c.seal.cycles + c.open.cycles + d.seal.cycles + d.open.cycles
+
+fn probe() -> Probe
+    Probe {
+        cpu: CpuInstant.now(), tsc: read_tsc(), hash: g_probe_hash, hash_b: g_probe_hash_b, crypt: crypt_cycles(),
+        io: g_probe_io, reads: g_probe_reads, writes: g_probe_writes, wbytes: g_probe_wbytes,
+        flushes: g_probe_flushes, allocs: g_probe_allocs,
+    }
+
+fn pct(part: u64, whole: u64) -> u64
+    if whole == 0 then 0 else part * 1000 / whole
+
+# One CSV row: shares are per mille of the phase's cycles.
+fn report(what: StrView, ops: i64, bytes: i64, p: @Probe)
+    let cyc: u64 = read_tsc() - p.tsc
+    let cpu: i64 = p.cpu.elapsed().as_nanos()
+    let n: i64 = if ops == 0 then 1 else ops
+    print("ROW,{what},{n},{bytes},{cpu / n},{cyc / n as u64},{pct(g_probe_hash - p.hash, cyc)},{pct(crypt_cycles() - p.crypt, cyc)},{pct(g_probe_io - p.io, cyc)},{g_probe_hash_b - p.hash_b},{g_probe_reads - p.reads},{g_probe_writes - p.writes},{g_probe_wbytes - p.wbytes},{g_probe_flushes - p.flushes},{g_probe_allocs - p.allocs}\n")
+
+fn path_of(i: i64) -> String
+    var p: String = string_new()
+    format_into(@&p, "/src/lib/d{i % DIRS}/f{i}")
+    p
+
+struct Bench
+    v: Vol
+    ids: Vec<u64>
+    files: i64
+    data: Vec<u8>
+
+impl Bench
+    fn small(self: @Bench, i: i64) -> i64
+        1024 + (i * 1531) % 12288
+
+    fn fill(self: @&Bench) -> Result<(), BenchError>
+        for h in 0..self.ids.len()
+            vol<()>(self.v.select(self.ids[h]))?
+            vol<()>(self.v.make_dir("/src", MODE_DIR, NOW))?
+            vol<()>(self.v.make_dir("/src/lib", MODE_DIR, NOW))?
+            for d in 0..DIRS
+                var p: String = string_new()
+                format_into(@&p, "/src/lib/d{d}")
+                vol<()>(self.v.make_dir(p.as_view(), MODE_DIR, NOW))?
+        self.commit("mkdir-commit")
+
+    fn commit(self: @&Bench, what: StrView) -> Result<(), BenchError>
+        let t = probe()
+        match self.v.commit()
+            Ok(_) => pass
+            Err(e) => return Err(BenchError.Vol(e))
+        report(what, 1, 0, @t)
+        Ok(())
+
+    # Files written round the homes, a file each in turn.
+    fn create(self: @&Bench) -> Result<(), BenchError>
+        let t = probe()
+        var bytes: i64 = 0
+        for i in 0..self.files
+            for h in 0..self.ids.len()
+                vol<()>(self.v.select(self.ids[h]))?
+                let n: i64 = self.small(i)
+                self.data.set(0, (i % 251) as u8)
+                self.data.set(1, (i / 251) as u8)
+                self.data.set(2, h as u8)
+                let p: String = path_of(i)
+                vol<()>(self.v.write(p.as_view(), self.data[0..n], None, false, NOW))?
+                bytes += n
+        report("create", self.files * self.ids.len(), bytes, @t)
+        self.commit("create-commit")
+
+    fn stat(self: @&Bench) -> Result<(), BenchError>
+        let t = probe()
+        for i in 0..self.files
+            for h in 0..self.ids.len()
+                vol<()>(self.v.select(self.ids[h]))?
+                let p: String = path_of(i)
+                match self.v.stat(p.as_view())
+                    Ok(_) => pass
+                    Err(e) => return Err(BenchError.Vol(e))
+        report("stat", self.files * self.ids.len(), 0, @t)
+        Ok(())
+
+    fn read_small(self: @&Bench, what: StrView) -> Result<(), BenchError>
+        var out: Vec<u8> = vec_zeroed<u8>(131072)
+        let t = probe()
+        var bytes: i64 = 0
+        for i in 0..self.files
+            for h in 0..self.ids.len()
+                vol<()>(self.v.select(self.ids[h]))?
+                let p: String = path_of(i)
+                let f: FileHandle = vol<FileHandle>(self.v.open_file(p.as_view()))?
+                bytes += vol<i64>(self.v.read_at(@f, 0, out[0..out.len()]))?
+                vol<()>(self.v.close_file(f))?
+        report(what, self.files * self.ids.len(), bytes, @t)
+        Ok(())
+
+    fn open_close(self: @&Bench) -> Result<(), BenchError>
+        let t = probe()
+        for i in 0..self.files
+            for h in 0..self.ids.len()
+                vol<()>(self.v.select(self.ids[h]))?
+                let p: String = path_of(i)
+                let f: FileHandle = vol<FileHandle>(self.v.open_file(p.as_view()))?
+                vol<()>(self.v.close_file(f))?
+        report("open-close", self.files * self.ids.len(), 0, @t)
+        Ok(())
+
+    fn rename(self: @&Bench) -> Result<(), BenchError>
+        let t = probe()
+        for i in 0..self.files / 4
+            for h in 0..self.ids.len()
+                vol<()>(self.v.select(self.ids[h]))?
+                let p: String = path_of(i)
+                var q: String = path_of(i)
+                q.push_str(".new")
+                vol<()>(self.v.move_to(p.as_view(), q.as_view(), NOW))?
+                vol<()>(self.v.move_to(q.as_view(), p.as_view(), NOW))?
+        report("rename", self.files / 4 * self.ids.len() * 2, 0, @t)
+        self.commit("rename-commit")
+
+    # A commit with `homes` homes dirty, `writes` small files changed in each.
+    fn commit_of(self: @&Bench, homes: i64, writes: i64) -> Result<(), BenchError>
+        let rounds: i64 = 20
+        for r in 0..rounds
+            for h in 0..homes
+                vol<()>(self.v.select(self.ids[h]))?
+                for w in 0..writes
+                    let i: i64 = (r * 37 + w * 101) % self.files
+                    let p: String = path_of(i)
+                    self.data.set(3, (r + w) as u8)
+                    vol<()>(self.v.write(p.as_view(), self.data[0..self.small(i)], None, false, NOW))?
+            let t = probe()
+            match self.v.commit()
+                Ok(_) => pass
+                Err(e) => return Err(BenchError.Vol(e))
+            var tag: String = string_new()
+            format_into(@&tag, "commit-h{homes}-w{writes}")
+            report(tag.as_view(), 1, 0, @t)
+        Ok(())
+
+    # A small write and a sync of it, with `homes` homes holding log records.
+    fn sync_of(self: @&Bench, homes: i64) -> Result<(), BenchError>
+        let rounds: i64 = 200
+        for r in 0..rounds
+            for h in 0..homes
+                vol<()>(self.v.select(self.ids[h]))?
+                let p: String = path_of(r % self.files)
+                self.data.set(3, r as u8)
+                vol<()>(self.v.write(p.as_view(), self.data[0..4096], None, false, NOW))?
+            let t = probe()
+            vol<()>(self.v.sync())?
+            var tag: String = string_new()
+            format_into(@&tag, "sync-h{homes}")
+            report(tag.as_view(), 1, 0, @t)
+        self.commit("sync-commit")
+
+    fn big(self: @&Bench, image: StrView, mib: i64) -> Result<(), BenchError>
+        var chunk: Vec<u8> = vec_zeroed<u8>(MIB)
+        for i in 0..MIB
+            chunk.set(i, ((i * 7919) % 253) as u8)
+        vol<()>(self.v.select(self.ids[0]))?
+        vol<()>(self.v.write("/big", chunk[0..1], None, false, NOW))?
+        let f: FileHandle = vol<FileHandle>(self.v.open_file("/big"))?
+        let t = probe()
+        for m in 0..mib
+            chunk.set(0, m as u8)
+            chunk.set(131072, m as u8)
+            vol<()>(self.v.write_at(@f, (m * MIB) as u64, chunk[0..MIB], NOW))?
+        report("big-write", mib, mib * MIB, @t)
+        self.commit("big-commit")?
+        let r = probe()
+        for m in 0..mib
+            vol<i64>(self.v.read_at(@f, (m * MIB) as u64, chunk[0..MIB]))?
+        report("big-read", mib, mib * MIB, @r)
+        vol<()>(self.v.close_file(f))
+
+fn run(image: StrView, homes: i64, sealed: bool, files: i64, big: i64) -> Result<(), BenchError>
+    let pool_id: [16]u8 = [7; 16]
+    let opts = FormatOptions { pool_id: pool_id, time_ns: 0 }
+    let paths: []StrView = [image]
+    match image_format(@paths, 3 * GIB, @opts, None)
+        Ok(_) => pass
+        Err(_) => return Err(BenchError.Setup("format"))
+    var v: Vol = open_vol(image, 0)?
+    var ids: Vec<u64> = vec_new<u64>()
+    for h in 0..homes
+        var name: String = string_new()
+        format_into(@&name, "home{h}")
+        let salt: [16]u8 = [(h + 1) as u8; 16]
+        let id: u64 = if sealed
+            vol<u64>(v.create_dataset(name.as_view(), key_of(h), salt, MODE_DIR, NOW))?
+        else
+            vol<u64>(v.create_system_dataset(name.as_view(), MODE_DIR, NOW))?
+        ids.push(id)
+    var data: Vec<u8> = vec_zeroed<u8>(65536)
+    for i in 0..data.len()
+        data.set(i, ((i * 31) % 249) as u8)
+    var b: Bench = Bench { v: v, ids: ids, files: files, data: data }
+    b.fill()?
+    b.create()?
+    b.stat()?
+    b.open_close()?
+    b.read_small("read-small-1")?
+    b.read_small("read-small-2")?
+    b.rename()?
+    var k: i64 = 1
+    while k <= homes
+        b.commit_of(k, 1)?
+        b.commit_of(k, 32)?
+        b.sync_of(k)?
+        k = k * 2
+    if big > 0
+        b.big(image, big)?
+    Ok(())
+
+pub fn main(args: Span<StrView>) -> i32
+    if args.len != 6
+        eprintln("usage: scaleout IMAGE HOMES plain|sealed FILES BIG_MIB")
+        return 2
+    let homes: i64 = args.get(2).parse_i64().unwrap_or(1)
+    let files: i64 = args.get(4).parse_i64().unwrap_or(1000)
+    let big: i64 = args.get(5).parse_i64().unwrap_or(0)
+    match run(args.get(1), homes, args.get(3).eq("sealed"), files, big)
+        Ok(_) => 0
+        Err(why) =>
+            match why
+                Vol(e) => eprintln("scaleout: {e.phrase()}")
+                Setup(s) => eprintln("scaleout: {s}")
+            1
