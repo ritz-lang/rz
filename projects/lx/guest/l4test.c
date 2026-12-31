@@ -2,6 +2,7 @@
 /* Static musl pthread: mutex, cond, join, a futex ping-pong, and a blocked read. */
 #include <pthread.h>
 #include <sched.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -557,8 +558,9 @@ static int calling_late(long *with_io, long *without) {
 
 /* The guest's other threads beside `io`'s disk calls. The host judges both
  * loops' lateness, each against its control, from their lines; here, that
- * the computing loop left the io thread its share of the disk. */
-static int runs_beside(const char *name, void *(*io)(void *)) {
+ * the computing loop left the io thread its share of the disk. `late_max` is
+ * the percent late the host allows. */
+static int runs_beside(const char *name, void *(*io)(void *), int late_max) {
     pthread_t th;
     disk_stop = 0;
     disk_ops = 0;
@@ -573,8 +575,8 @@ static int runs_beside(const char *name, void *(*io)(void *)) {
     printf("l4: beside %s ops %ld beside the loop, %ld with it asleep, limit %d%%\n", name,
            computing.ops_beside, computing.ops_alone, OPS_SHARE);
     printf("l4: beside %s computing late %ld%% with I/O, %ld%% without, limit %d%%\n", name,
-           computing.with_io, computing.without, LATE_MAX);
-    printf("l4: beside %s calling late %ld%% with I/O, %ld%% without, limit %d%%\n", name, with_io, without, LATE_MAX);
+           computing.with_io, computing.without, late_max);
+    printf("l4: beside %s calling late %ld%% with I/O, %ld%% without, limit %d%%\n", name, with_io, without, late_max);
     if (disk_failed) {
         printf("l4: %s failed at step %d\n", name, disk_failed);
         return 81;
@@ -1023,6 +1025,128 @@ static int calls_beside_path_walks(void) {
     return gap < GAP_US ? 0 : 127;
 }
 
+/* --- naps beside calls: a thread kept to one vCPU naps while another, on the
+ * next, makes calls in a loop, each of which gives up lxk's kernel lock and
+ * looks for a vCPU to wake. The napper's vCPU must be woken once for each nap,
+ * not again at every call until it is in. Its control, turns about at the
+ * same load, is the same naps with the caller resting. */
+enum { NAP_US = 1000, NAP_SLICE_US = 250000, NAP_SLICES = 12, NAPS_SHARE = 50 /* percent */ };
+static int caller_stop, caller_rests;
+static long caller_calls;
+
+/* Calls in a loop, kept to vCPU `arg`. Non-null when it was kept there. */
+static void *caller(void *arg) {
+    if (pin((int)(uintptr_t)arg)) return 0;
+    while (!__atomic_load_n(&caller_stop, __ATOMIC_ACQUIRE)) {
+        if (__atomic_load_n(&caller_rests, __ATOMIC_ACQUIRE)) {
+            struct timespec rest = { .tv_nsec = NAP_US * 1000 };
+            nanosleep(&rest, 0);
+            continue;
+        }
+        syscall(SYS_getppid);
+        caller_calls++;
+    }
+    return &caller_stop;
+}
+
+static int naps_beside_calls(void) {
+    pthread_t th;
+    void *kept;
+    long naps[2] = {0};
+    struct timespec nap = { .tv_nsec = NAP_US * 1000 };
+    unsigned home = this_cpu();
+    if (pin((int)home)) return 131;
+    caller_stop = caller_rests = 0;
+    caller_calls = 0;
+    start(&th, caller, (void *)(uintptr_t)((home + 1) % WORKERS));
+    for (int i = 0; i < NAP_SLICES; i++) {
+        struct timespec from;
+        __atomic_store_n(&caller_rests, i % 2, __ATOMIC_RELEASE);
+        clock_gettime(CLOCK_MONOTONIC, &from);
+        while (elapsed_us(&from) < NAP_SLICE_US) {
+            if (nanosleep(&nap, 0)) return 132;
+            naps[i % 2]++;
+        }
+    }
+    __atomic_store_n(&caller_stop, 1, __ATOMIC_RELEASE);
+    if (pthread_join(th, &kept) || !kept || pin(-1)) return 133;
+    printf("l4: naps beside calls %ld, %ld without, %ld calls, limit %d%%\n", naps[0], naps[1], caller_calls, NAPS_SHARE);
+    fflush(stdout);
+    return naps[0] * 100 >= NAPS_SHARE * naps[1] ? 0 : 134;
+}
+
+/* --- process ends beside its threads: a process of more threads than vCPUs
+ * is killed as they compute, or as they walk paths while its first sleeps, or
+ * ended by exit_group from one of them. The parent waits for it and at once
+ * fills new processes' memory, which takes the pages its tables were in. */
+enum { ENDS = 20, ENDS_THREADS = 6, ENDS_BYTES = 1 << 20, ENDS_CODE = 7 };
+
+static void *end_spinner(void *arg) {
+    volatile unsigned char *mem = arg;
+    for (unsigned i = 0;; i++) mem[i * 4096 % ENDS_BYTES] = (unsigned char)i;
+    return 0;
+}
+
+static void *end_walker(void *arg) {
+    for (;;) access("/bin/../bin/../bin/../bin/../bin/../bin/../bin/none", F_OK);
+    return arg;
+}
+
+static void *end_exiter(void *arg) {
+    struct timespec nap = { .tv_nsec = 2000000 };
+    (void)arg;
+    nanosleep(&nap, 0);
+    syscall(SYS_exit_group, ENDS_CODE);
+    return 0;
+}
+
+enum end_by { KILL_COMPUTING, KILL_WALKING, EXIT_GROUP, END_KINDS };
+
+/* The child: its threads run until it is ended. */
+static void end_child(enum end_by by) {
+    static unsigned char mem[ENDS_THREADS + 1][ENDS_BYTES];
+    pthread_t th;
+    for (int i = 0; i < ENDS_THREADS; i++)
+        start(&th, by == KILL_WALKING ? end_walker : by == EXIT_GROUP && !i ? end_exiter : end_spinner, mem[i]);
+    if (by == KILL_WALKING) for (;;) pause();
+    end_spinner(mem[ENDS_THREADS]);
+}
+
+/* A process that writes and checks fresh memory. */
+static int fill_afresh(void) {
+    pid_t child = fork();
+    int status;
+    if (!child) {
+        unsigned char *mem = mmap(0, ENDS_BYTES, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED) _exit(1);
+        memset(mem, 0xA5, ENDS_BYTES);
+        for (int i = 0; i < ENDS_BYTES; i += 512) if (mem[i] != 0xA5) _exit(2);
+        _exit(0);
+    }
+    return child > 0 && waitpid(child, &status, 0) == child && !status;
+}
+
+static int ends_beside_threads(void) {
+    static const char *const how[END_KINDS] = { "kill", "kill in walks", "exit_group" };
+    for (int by = 0; by < END_KINDS; by++) {
+        for (int i = 0; i < ENDS; i++) {
+            struct timespec nap = { .tv_nsec = 3000000 };
+            int status;
+            pid_t child = fork();
+            if (child < 0) return 141;
+            if (!child) end_child(by);
+            if (by != EXIT_GROUP && (nanosleep(&nap, 0) || kill(child, SIGKILL))) return 142;
+            if (waitpid(child, &status, 0) != child) return 143;
+            if (by == EXIT_GROUP ? !WIFEXITED(status) || WEXITSTATUS(status) != ENDS_CODE
+                                 : !WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return 144;
+            if (!fill_afresh()) return 145;
+        }
+        printf("l4: ends beside threads by %s ok\n", how[by]);
+        fflush(stdout);
+    }
+    return 0;
+}
+
 static int shared_fd;
 static void *disk_writer(void *arg) {
     static char records[2][RECORD];
@@ -1244,10 +1368,10 @@ static int disk_steps(const char *path) {
     }
     if (fsync(fd) || close(fd)) return 80;
     disk_step("beside_fsync");
-    if ((rc = runs_beside("fsync", disk_syncer)) == 82) slow = rc;
+    if ((rc = runs_beside("fsync", disk_syncer, LATE_MAX)) == 82) slow = rc;
     else if (rc) return rc;
     disk_step("beside_read");
-    if ((rc = runs_beside("read", disk_reader)) == 82) slow = rc;
+    if ((rc = runs_beside("read", disk_reader, LATE_MAX)) == 82) slow = rc;
     else if (rc) return rc;
     disk_step("killed_syncing");
     if ((rc = killed_syncing())) return rc;
@@ -1274,6 +1398,161 @@ static int disk(const char *path) {
     int rc = disk_steps(path);
     if (rc) printf("l4: disk FAIL %d\n", rc);
     return rc;
+}
+
+/* --- faults: `l4test faults PROGRAM`, where PROGRAM is this program with one
+ * more load, at BIG_AT: DISK_BLOCKS blocks of noise on the slow disk
+ * (big_program). The first touch of a page there reads it. The other threads
+ * run on meanwhile, as beside a read; then threads that touch the same pages
+ * at once, with signals arriving, each see the file's bytes, and a process
+ * ends in the middle of a fault. */
+#define BIG_AT 0x10000000UL
+enum {
+    FAULTERS = 4, FAULT_KILLS = 10,
+    AROUND = 16,                                    /* blocks one fault fills */
+    /* Percent. A fault that waits on the vCPU holds the loops up for 90. */
+    FAULT_LATE_MAX = 50,
+};
+
+/* Write PROGRAM to `path`: this program, its stack note's header made the
+ * new load's. */
+static int big_program(const char *path) {
+    static char block[DISK_BLOCK];
+    Elf64_Ehdr head;
+    Elf64_Phdr load;
+    long len = 0, n;
+    int from = open("/proc/self/exe", O_RDONLY), to = open(path, O_RDWR | O_CREAT | O_TRUNC, 0755);
+    if (from < 0 || to < 0) return 0;
+    while ((n = read(from, block, sizeof block)) > 0) {
+        if (write(to, block, n) != n) return 0;
+        len += n;
+    }
+    long at = (len + DISK_BLOCK - 1) / DISK_BLOCK * DISK_BLOCK;
+    if (n < 0 || close(from) || pread(to, &head, sizeof head, 0) != sizeof head) return 0;
+    int i = 0;
+    for (;; i++) {
+        if (i == head.e_phnum) return 0;
+        if (pread(to, &load, sizeof load, head.e_phoff + i * sizeof load) != sizeof load) return 0;
+        if (load.p_type == PT_GNU_STACK) break;
+    }
+    load = (Elf64_Phdr){
+        .p_type = PT_LOAD, .p_flags = PF_R, .p_offset = at, .p_vaddr = BIG_AT, .p_paddr = BIG_AT,
+        .p_filesz = (long)DISK_BLOCKS * DISK_BLOCK, .p_memsz = (long)DISK_BLOCKS * DISK_BLOCK, .p_align = DISK_BLOCK,
+    };
+    if (pwrite(to, &load, sizeof load, head.e_phoff + i * sizeof load) != sizeof load) return 0;
+    if (lseek(to, at, SEEK_SET) != at) return 0;
+    for (n = 0; n < DISK_BLOCKS; n++) {
+        if (n && n % FILL_SAID == 0) printf("l4: faults fill %ld of %d blocks\n", n, DISK_BLOCKS);
+        disk_fill(block, n);
+        if (write(to, block, sizeof block) != sizeof block) return 0;
+    }
+    return !fsync(to) && !close(to);
+}
+
+static int holds_big(long n) {
+    static __thread char want[DISK_BLOCK];
+    disk_fill(want, n);
+    return !memcmp((char *)BIG_AT + n * DISK_BLOCK, want, sizeof want);
+}
+
+/* The io thread that faults: each op touches a page no cache holds. */
+static void *disk_faulter(void *arg) {
+    (void)arg;
+    for (;;) {
+        disk_wait_paused();
+        if (disk_failed || __atomic_load_n(&disk_stop, __ATOMIC_ACQUIRE)) break;
+        if (disk_ops * STRIDE >= DISK_BLOCKS) disk_failed = 5;   /* every page is in: no more to read */
+        else if (!holds_big(disk_ops * STRIDE)) disk_failed = 6;
+        else disk_ops++;
+    }
+    disk_gone();
+    return 0;
+}
+
+static long faults_signalled;
+static void on_fault_alarm(int sig) {
+    struct stat root;
+    (void)sig;
+    /* A handler that makes calls, a file's among them. */
+    if (!stat("/", &root)) __atomic_add_fetch(&faults_signalled, 1, __ATOMIC_RELAXED);
+    char byte;
+    if (pread(shared_fd, &byte, 1, 0) != 1) disk_failed = 7;
+}
+
+/* Touches a page of each window runs_beside left out, all FAULTERS at once. */
+static void *window_faulter(void *arg) {
+    for (long n = AROUND; n < DISK_BLOCKS / 2; n += STRIDE)
+        for (long k = 0; k < AROUND; k += FAULTERS)
+            if (!holds_big(n + k + (uintptr_t)arg)) return 0;
+    return (void *)1;
+}
+
+/* Threads fault on the same windows at once, under a timer's signals. */
+static int faults_together(void) {
+    pthread_t th[FAULTERS];
+    void *ok;
+    struct sigaction act = { .sa_handler = on_fault_alarm, .sa_flags = SA_RESTART };
+    struct itimerval every = { .it_interval = { .tv_usec = 5000 }, .it_value = { .tv_usec = 5000 } }, none = {0};
+    shared_fd = open("/proc/self/exe", O_RDONLY);
+    if (shared_fd < 0 || sigaction(SIGALRM, &act, 0) || setitimer(ITIMER_REAL, &every, 0)) return 151;
+    for (long i = 0; i < FAULTERS; i++) start(&th[i], window_faulter, (void *)i);
+    int rc = 0;
+    for (int i = 0; i < FAULTERS; i++) if (pthread_join(th[i], &ok) || !ok) rc = 152;
+    if (setitimer(ITIMER_REAL, &none, 0) || close(shared_fd)) return 151;
+    if (!rc && (disk_failed || !faults_signalled)) rc = 153;
+    printf("l4: faults together, %ld signals\n", faults_signalled);
+    return rc;
+}
+
+/* A process killed while a fault of it reads leaves the file and the guest
+ * usable: the parent faults on the same page next. */
+static int killed_faulting(void) {
+    for (int i = 0; i < FAULT_KILLS; i++) {
+        struct timespec nap = { .tv_nsec = 5000000 };
+        long n = DISK_BLOCKS / 2 + AROUND + (long)i * STRIDE;
+        int status;
+        pid_t child = fork();
+        if (child < 0) return 154;
+        if (!child) {
+            pthread_t th;
+            start(&th, window_faulter, 0);
+            for (;; n += STRIDE) if (!holds_big(n % DISK_BLOCKS)) _exit(1);
+        }
+        if (nanosleep(&nap, 0) || kill(child, SIGKILL) || waitpid(child, &status, 0) != child) return 155;
+        if (!WIFSIGNALED(status) || WTERMSIG(status) != SIGKILL) return 156;
+        if (!holds_big(n)) return 157;
+    }
+    return 0;
+}
+
+static int fault_steps(void) {
+    int rc;
+    setvbuf(stdout, 0, _IOLBF, 0);
+    if ((rc = runs_beside("fault", disk_faulter, FAULT_LATE_MAX)) && rc != 82) return rc;
+    int slow = rc;
+    if ((rc = faults_together())) return rc;
+    if ((rc = killed_faulting())) return rc;
+    printf("l4: faults whole\n");
+    if (!slow) printf("l4: faults ok\n");
+    return slow;
+}
+
+static int faults(void) {
+    int rc = fault_steps();
+    if (rc) printf("l4: faults FAIL %d\n", rc);
+    return rc;
+}
+
+/* `l4test bigfaults PROGRAM`: write PROGRAM, then run it. */
+static int bigfaults(const char *path) {
+    setvbuf(stdout, 0, _IOLBF, 0);
+    if (!big_program(path)) {
+        printf("l4: faults FAIL: no program, errno %d\n", errno);
+        return 150;
+    }
+    execl(path, "l4test", "faults", (char *)0);
+    printf("l4: faults FAIL: exec errno %d\n", errno);
+    return 150;
 }
 
 static int queued_signals(void) {
@@ -1308,8 +1587,12 @@ static int queued_signals(void) {
 
 int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "busy")) return busy_sibling();
+    if (argc > 1 && !strcmp(argv[1], "naps")) return naps_beside_calls();
+    if (argc > 1 && !strcmp(argv[1], "ends")) return ends_beside_threads();
     if (argc > 1 && !strcmp(argv[1], "stall")) return stall();
     if (argc > 2 && !strcmp(argv[1], "disk")) return disk(argv[2]);
+    if (argc > 2 && !strcmp(argv[1], "bigfaults")) return bigfaults(argv[2]);
+    if (argc > 1 && !strcmp(argv[1], "faults")) return faults();
     int ends[2];
     char payload[4096] = { [4095] = 42 };
     if (pipe(ends) || write(ends[1], payload, sizeof payload) != sizeof payload) return 51;
@@ -1426,6 +1709,10 @@ int main(int argc, char **argv) {
     if (alone_status) return alone_status;
     int walk_status = calls_beside_path_walks();
     if (walk_status) return walk_status;
+    int nap_status = naps_beside_calls();
+    if (nap_status) return nap_status;
+    int end_status = ends_beside_threads();
+    if (end_status) return end_status;
 
     start(&worker, other, 0);
     n = (int)read(0, buf, 4);

@@ -185,6 +185,9 @@ and a file's `read`, `write` and `fsync` do not wait for the disk:
   A call's runs of 64 KiB follow each other with nothing of the same open
   file between them. Another open of the file, a second process's say, may
   come between two runs.
+- a program's first touch of a page of its image reads the file the same way:
+  the task waits, and faults again once the read is done. Threads that touch
+  the page meanwhile wait their turn, or find it there.
 - a caught signal does not interrupt such a call: its handler runs once the
   call is over, as after Linux's disk waits. A kill ends the task at once,
   and the host finishes what it had begun, a run of a write whole.
@@ -197,12 +200,18 @@ and a file's `read`, `write` and `fsync` do not wait for the disk:
   its slice.
 
 What still waits for the disk in place, and stops the vCPU for as long:
-page faults and `exec` that read a file, `msync` and the write-back of a
+`exec`'s own reads of a file, a system call that is the first to touch an
+image page, a traced program's page faults, `msync` and the write-back of a
 shared mapping, `io_uring`'s file operations, calls on paths (`open`, `stat`,
 `rename`, `link`), the end of a process with a call under way on a file it
 has open, and a file call when the kernel has no room to start one more.
 A served hypercall can also wait while `kpool` computes: both run on the
-boot CPU, and checking a 128 KiB record is one stretch of it.
+boot CPU, and checking a 128 KiB record is one stretch of it: 0.37 ms on a
+2014 Intel i7-5930K, 9.5 ms under TCG.
+
+**Ends:** a process is reported to its parent, which may then reap it and so
+free its page tables, only once no other vCPU has those tables loaded. A
+thread killed while it runs on another vCPU ends there, at that vCPU's IPI.
 
 **Interop:** a Linux process started from rzsh gets the shell's stdin,
 stdout and stderr as host handles, so `ls | lx grep foo` works across the
