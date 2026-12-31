@@ -217,6 +217,7 @@ an entry here, and every entry names a module that exists (`--check`).
 | `newest_text` | `NewestText`: the newest text that holds an address, by a binary search over runs that do not overlap. How `src_text_of` finds the source a name in the AST is a view into. A zeroed one is empty. |
 | `enum_names` | The program's enums by index, by name and by variant (`enum_find`, `enum_node_at`, `enum_of_variant_unique`, `generic_enum_of_variant`), from indexes kept in step with the `program_enums` chain: built again when its root changes, extended when it grows. Also the variant views a file's bare variants are judged by (§15.3). Split from `ast_helpers`. |
 | `impl_names` | The module's impl blocks by the type they are for: a method by its `Type_method` symbol (`impl_method_by_symbol`), a type's method (`impl_method_of`), whether a type has a `Drop` (`impl_has_drop`). Split from `ast_query`, `sema` and `ownership`, which walked every block. |
+| `same_decl` | Which same-named types, traits and consts of the closure are one definition: the same text, whose every name means one declaration (§15.3). |
 | `seen_names` | Which of some names each module sees (§15.1): its own, its imports' and what those `pub import`, from one read of each module's names. `type_twins` asks it which of the enums that share a variant name each file sees. |
 | `fn_conflicts` | One definition of a fn name in any one file's namespace (§15.3): `check_fn_conflicts` checks an import's fns against the fns of their names already merged, `check_fn_dups_in_file` one file's against each other. Split from `main`. |
 | `const_owner` | Which objects hold a const's data: the object of the file that declares a const table or struct const, read or not (lowering it is what checks its value), and any other object whose code reads it. Each copy is the object's own `internal` data, under a symbol carrying the declaring file's hash (`EmitterState.const_symbol`), so no object links to another's. |
@@ -555,6 +556,14 @@ empty. A note that belongs to a move goes on that check's own entry.
 - `type_name_check` — a written type name must name a type: "unknown type
   `Nope`" at the name (#3932). Run by main over the whole module before
   monomorphisation; `type_named` records where each name was written.
+
+- `same_decl` — which same-named declarations are one definition (§15.3,
+  #7653): `closure_scan` hands it each type, trait and const another shares a
+  name with, as tokens. It groups them by what they say, then splits a group
+  while a name in the text means two definitions, and `type_twins` settles the
+  result. It also says which `pub` types name something private to their file,
+  whose methods' symbols carry the file. ritz0's `decl_names.py` and
+  `import_resolver.py` `_one_definition_groups` are the same.
 
 - `type_twins` — types follow the fn rule (§15.3, #4609): two definitions of
   one struct, enum, alias or trait name conflict only in a module that sees both

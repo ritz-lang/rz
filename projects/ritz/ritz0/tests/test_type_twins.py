@@ -1002,12 +1002,13 @@ def a_gated_twin_no_file_sees_with_another_coexists(compiler, tmp_path):
 
 def _same_text(decl, inner_a, make_a, inner_b, make_b, read):
     """Files `a` and `b`, which declare the `pub` type `decl` word for word
-    over a private `inner` of their own; `read` turns one into an i64.
-    Through `fa` and `fb` they answer 40 and 5."""
-    def side(inner, make, fn):
-        return (f"{inner}\n{decl}\npub fn mk{fn}() -> S\n    {make}\n\n"
-                f"pub fn f{fn}() -> i64\n    let s = mk{fn}()\n{read}")
-    return {"a": side(inner_a, make_a, "a"), "b": side(inner_b, make_b, "b")}
+    over an `inner` of their own, and `a2` and `b2`, which hide them.  Each
+    side's generic `via` makes its S, 40 or 5, and reads it (`read`) in the
+    object of the file that calls it."""
+    def side(n, inner, make):
+        return {n: f"{inner}\n{decl}\npub fn mk{n}() -> S\n    {make}\n",
+                f"{n}2": f"import {n}\n\npub fn via{n}<T>(x: T) -> i64\n    let s = mk{n}()\n{read}"}
+    return {**side("a", inner_a, make_a), **side("b", inner_b, make_b)}
 
 
 READ_V = "    s.v\n"
@@ -1053,19 +1054,13 @@ def one_text_over_two_private_names_is_two_types(compiler, tmp_path):
     for case, (kind, files) in SAME_TEXT.items():
         hidden = tmp_path / case
         hidden.mkdir()
-        # main holds each S by value, by a call it can't name the type of.
-        wrap = "import {0}\n\npub fn w{0}() -> i64\n    f{0}()\n\npub fn via{0}<T>(x: T) -> i64\n    let s = mk{0}()\n    f{0}()\n"
-        main = ("import a2 { wa, viaa }\nimport b2 { wb, viab }\n\n"
-                "fn main() -> i32\n"
-                "    if wa() != 40 or viaa<i32>(0) != 40\n        return 1\n"
-                "    if wb() != 5 or viab<i32>(0) != 5\n        return 2\n"
-                "    0\n")
-        ran = _run(compiler, hidden, {**files, "a2": wrap.format("a"),
-                                      "b2": wrap.format("b"), "main": main})
-        assert ran == 0, f"{case}: exit {ran}"
+        main = ("import a2 { viaa }\nimport b2 { viab }\n\n"
+                "fn main() -> i32\n    (viaa<i32>(0) * 2 + viab<i32>(0)) as i32\n")
+        ran = _run(compiler, hidden, {**files, "main": main})
+        assert ran == 85, f"{case}: exit {ran}"
         seen = tmp_path / f"{case}_seen"
         seen.mkdir()
-        main = "import a\nimport b\n\nfn main() -> i32\n    (fa() + fb()) as i32\n"
+        main = "import a\nimport b\n\nfn main() -> i32\n    0\n"
         _refused(compiler, seen, {**files, "main": main}, "main",
                  f"Conflicting {kind} definition for 'S'")
 
@@ -1090,11 +1085,48 @@ def one_text_over_the_same_names_is_one_type(compiler, tmp_path):
 def one_texts_two_types_keep_their_own_methods(compiler, tmp_path):
     """Both `S`es define `get`, over their own `Inner`: two symbols, spelled
     alike by every compiler, though the text around them is the same."""
-    impl = "\nimpl S\n    pub fn get(self: @S) -> i64\n        self.v + {}\n"
-    files = {n: text.replace("    s.v\n", "    s.get()\n") + impl.format(add)
-             for (n, text), add in zip(SAME_TEXT["private_struct"][1].items(), (1, 2))}
-    main = ("import a2 { wa }\nimport b2 { wb }\n\n"
-            "fn main() -> i32\n    (wa() + wb()) as i32\n")
-    files.update({"a2": "import a\n\npub fn wa() -> i64\n    mka().get()\n",
-                  "b2": "import b\n\npub fn wb() -> i64\n    mkb().get()\n", "main": main})
+    files = dict(SAME_TEXT["private_struct"][1])
+    for n, add in (("a", 1), ("b", 2)):
+        files[n] += f"\nimpl S\n    pub fn get(self: @S) -> i64\n        self.v + {add}\n"
+        files[f"{n}2"] = files[f"{n}2"].replace("    s.v\n", "    s.get()\n")
+    files["main"] = ("import a2 { viaa }\nimport b2 { viab }\n\n"
+                     "fn main() -> i32\n    (viaa<i32>(0) + viab<i32>(0)) as i32\n")
     assert _run(compiler, tmp_path, files) == 41 + 7
+    if compiler != "ritz0":
+        spelled = [re.findall(r"@\"?(S_get__[0-9a-f]+)", (tmp_path / f"a_{c}.ll").read_text())
+                   for c in (compiler, "ritz0") if _compile(c, tmp_path, "a")]
+        assert spelled[0] == spelled[1], spelled
+
+
+@_row
+def types_that_say_different_things_are_two(compiler, tmp_path):
+    """What tells two `pub` types apart is all they say: a type argument, a
+    discriminant, `[[packed]]`.  Each pair is two types, hidden or seen."""
+    c = "pub struct Held<T>\n    x: T\n\npub struct Wide\n    a: i64\n    b: i64\n"
+    held = "pub struct S\n    h: Held<{}>\n    v: i64\n"
+    flat = "pub struct S\n    h: u8\n    v: i64\n"
+    tagged = "pub enum S: u8\n    One = {}\n    Two = {}\n"
+    cases = {
+        "type_argument": ("struct", held.format("i64"), "S { h: Held<i64> { x: 1 }, v: 40 }",
+                          held.format("Wide"),
+                          "S { h: Held<Wide> { x: Wide { a: 1, b: 2 } }, v: 5 }", READ_V),
+        "packed": ("struct", flat, "S { h: 1, v: 40 }",
+                   "[[packed]]\n" + flat, "S { h: 1, v: 5 }", READ_V),
+        "discriminant": ("enum", tagged.format(1, 40), "S.Two",
+                         tagged.format(5, 6), "S.One", "    (s as u8) as i64\n"),
+    }
+    for case, (kind, decl_a, make_a, decl_b, make_b, read) in cases.items():
+        imports = "import ritzlib.option\nimport c\n\n"
+        files = _same_text("", imports + decl_a, make_a, imports + decl_b, make_b, read)
+        for where, imported, text in (
+                ("hidden", "import a2 { viaa }\nimport b2 { viab }\n", None),
+                ("seen", "import a\nimport b\n", f"Conflicting {kind} definition for 'S'")):
+            row = tmp_path / f"{case}_{where}"
+            row.mkdir()
+            body = "(viaa<i32>(0) * 2 + viab<i32>(0)) as i32" if text is None else "0"
+            both = {"c": c, **files, "main": f"{imported}\nfn main() -> i32\n    {body}\n"}
+            if text is None:
+                ran = _run(compiler, row, both)
+                assert ran == 85, f"{case}: exit {ran}"
+            else:
+                _refused(compiler, row, both, "main", text)
