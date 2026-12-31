@@ -20,14 +20,15 @@
 import ritzlib.ascii { ascii_is_space }
 import ritzlib.endian {
     endian_read_u16_le, endian_read_u32_le, endian_read_u64_le,
-    endian_write_u16_le, endian_write_u32_le,
+    endian_write_u16_le, endian_write_u32_le, endian_write_u64_le,
 }
 import ritzlib.gvec { Vec, vec_new, vec_with_cap }
-import ritzlib.hex { hex_decode_into }
+import ritzlib.hex { hex_decode_into, hex_encode, hex_encode_into }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
+import ritzlib.sha256 { sha256_digest }
 import ritzlib.span { Span, span_from_vec }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_new, string_with_cap }
 import ritzlib.strview { StrView, strview_from_bytes }
 import cryptosec.ed25519 { Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature }
 
@@ -68,6 +69,7 @@ pub const MAX_INDEX_LEN: i64 = 1048576
 # The first line of a secret key file; the second is the 32-byte seed in hex.
 const KEY_FILE_TAG: StrView = "ritz-pkgkey-ed25519-seed-v1"
 const SEED_HEX_LEN: i64 = 64
+pub const FINGERPRINT_LEN: i64 = 64     # a SHA-256 in hex
 
 # Which of the three records a shape error is about.
 pub enum Record
@@ -163,6 +165,26 @@ pub struct RootRecord
     created: u64                        # unix seconds
     key: [32]u8
 
+impl RootRecord
+    pub fn is_dev(self: @RootRecord) -> bool
+        (self.flags & FLAG_DEV) != 0
+
+    # The name people compare the root by: its public key's SHA-256, as 64
+    # lowercase hex digits.
+    pub fn fingerprint(self: @RootRecord) -> String
+        let key: [u8] = @self.key
+        let digest: [32]u8 = sha256_digest(key)
+        hex_encode(@digest)
+
+# Whether `text` is spelled as RootRecord.fingerprint spells one.
+pub fn is_fingerprint(text: StrView) -> bool
+    if text.len != FINGERPRINT_LEN
+        return false
+    for b in text
+        if not ('0' <= b <= '9') and not ('a' <= b <= 'f')
+            return false
+    true
+
 # A release cert's fields. Its signature is checked by `verify`.
 pub struct ReleaseCert
     flags: u16
@@ -171,6 +193,11 @@ pub struct ReleaseCert
     not_after: u64                      # unix seconds, exclusive
     root_key: [32]u8
     release_key: [32]u8
+
+# When a release cert is good, in unix seconds.
+pub struct Validity
+    not_before: u64                     # inclusive
+    not_after: u64                      # exclusive
 
 # What a verifier accepts beyond a sound chain.
 pub struct Policy
@@ -307,6 +334,54 @@ pub fn verify(
         return Err(ChainError.IndexSignature)
     Ok(Verified { index: signed[INDEX_HEAD_LEN..body_len], cert: cert, root: root })
 
+# Write a record's magic, version and `flags` at the start of `body`, whose
+# u32 is left as it is.
+fn put_head(body: [u8], record: Record, flags: u16)
+    body.copy_from(record.magic().as_bytes())
+    endian_write_u16_le(body, VERSION_AT, VERSION)
+    endian_write_u16_le(body, FLAGS_AT, flags)
+
+# `body`, then `key`'s signature over it.
+fn signed_record(body: [u8], key: @Ed25519SecretKey) -> Vec<u8>
+    var out: Vec<u8> = vec_with_cap<u8>(body.len + SIG_LEN)
+    out.push_span(body)
+    let sig: [64]u8 = key.sign(body).to_bytes()
+    out.push_span(@sig)
+    out
+
+# The self-signed root record of `key`, made at `created`: a normal root, not
+# a DEV one.
+pub fn make_root(key: @Ed25519SecretKey, created: u64) -> Vec<u8>
+    var raw: [ROOT_BODY_LEN]u8 = [0; ROOT_BODY_LEN]
+    let body: [u8] = @raw
+    let public: [32]u8 = key.public().to_bytes()
+    put_head(body, Record.Root, 0)
+    endian_write_u64_le(body, ROOT_CREATED_AT, created)
+    body[ROOT_KEY_AT..ROOT_BODY_LEN].copy_from(@public)
+    signed_record(body, key)
+
+# The cert numbered `sequence` for `release_key`, signed by `root_key`, the
+# key of the root record `root`, whose DEV flag it takes. SignerMismatch for
+# another root's key, CertExpired for a window with nothing in it.
+pub fn issue_release(
+    root: [u8], root_key: @Ed25519SecretKey, release_key: @[32]u8, sequence: u64, valid: Validity,
+) -> Result<Vec<u8>, ChainError>
+    let record: RootRecord = decode_root(root)?
+    let public: [32]u8 = root_key.public().to_bytes()
+    if not same_key(@public, @record.key)
+        return Err(ChainError.SignerMismatch)
+    if valid.not_after <= valid.not_before
+        return Err(ChainError.CertExpired(valid.not_after))
+    var raw: [CERT_BODY_LEN]u8 = [0; CERT_BODY_LEN]
+    let body: [u8] = @raw
+    put_head(body, Record.Cert, record.flags & FLAG_DEV)
+    endian_write_u64_le(body, CERT_SEQUENCE_AT, sequence)
+    endian_write_u64_le(body, CERT_NOT_BEFORE_AT, valid.not_before)
+    endian_write_u64_le(body, CERT_NOT_AFTER_AT, valid.not_after)
+    body[CERT_ROOT_KEY_AT..CERT_RELEASE_KEY_AT].copy_from(@public)
+    body[CERT_RELEASE_KEY_AT..CERT_BODY_LEN].copy_from(release_key)
+    Ok(signed_record(body, root_key))
+
 # `index` wrapped with `cert` and signed by `key`, the cert's release key:
 # the envelope pkgkeys.py's sign_index makes, byte for byte. Refused, as the
 # tool refuses, when `key` is not the cert's release key, when the cert is
@@ -324,9 +399,7 @@ pub fn sign_index(
 
     var head: [16]u8 = [0; 16]
     let head_bytes: [u8] = @head
-    head_bytes.copy_from(INDEX_MAGIC.as_bytes())
-    endian_write_u16_le(head_bytes, VERSION_AT, VERSION)
-    endian_write_u16_le(head_bytes, FLAGS_AT, 0)
+    put_head(head_bytes, Record.SignedIndex, 0)
     endian_write_u32_le(head_bytes, WORD_AT, index.len as u32)
 
     var out: Vec<u8> = vec_with_cap<u8>(INDEX_HEAD_LEN + index.len + SIG_LEN)
@@ -355,6 +428,20 @@ pub fn parse_key_file(text: StrView) -> Result<Ed25519SecretKey, ChainError>
     if not decoded
         return Err(ChainError.BadKeyFile)
     Ok(key)
+
+# The key file of the secret key whose seed is `seed`, as parse_key_file reads
+# it. The caller wipes it.
+pub fn key_file_text(seed: @[32]u8) -> String
+    var digits: [SEED_HEX_LEN]u8 = [0; SEED_HEX_LEN]
+    let digit_bytes: [u8] = @digits
+    let _ = hex_encode_into(digit_bytes, seed)
+    var out: String = string_with_cap(KEY_FILE_TAG.len + SEED_HEX_LEN + 2)
+    out.push_str(KEY_FILE_TAG)
+    out.push('\n')
+    out.push_span(digit_bytes)
+    out.push('\n')
+    digit_bytes.secure_zero()
+    out
 
 # The bytes up to the first whitespace in `s`.
 fn word_len(s: StrView) -> i64

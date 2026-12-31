@@ -114,6 +114,15 @@ step with the tree. Regenerate it after changing a manifest's dependencies:
 python3 tools/deps_env_corpus.py --write
 ```
 
+## Signing keys
+
+`rz key init` makes a developer's own signing root and a release key it
+certifies for a year, in `~/.config/rz/keys/`, readable by their owner alone
+(`src/signing_keys.ritz`). It never replaces a key. `rz key show` prints the
+root's fingerprint, the SHA-256 of its public key, which the trusted prompt
+shows when a machine is asked to trust it
+([PACKAGES.md](../indium/docs/PACKAGES.md) section 3.2).
+
 ## The shared build cache
 
 `lib/cache.ritz` and `lib/cache_key.ritz` (AGAST #5107) are the Ritz port of

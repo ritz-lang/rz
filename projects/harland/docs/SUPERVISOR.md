@@ -869,7 +869,9 @@ It applies nothing on its own.
 
 **Built** (S4): `updated` and its client `update` (`harland/svc/src/updated.ritz`,
 `update.ritz`; the messages are `update_ask.ritz`'s). It installs `.rzpkg` files
-the user names and rolls the system back. Checking for and downloading
+the user names, rolls the system back, and trusts or stops trusting a
+developer's root (`local_root.ritz`; [PACKAGES.md](../../indium/docs/PACKAGES.md)
+section 3.2). Checking for and downloading
 packages is not built.
 
 ### 11.2 Applying goes through the trusted prompt
@@ -1020,9 +1022,9 @@ crash. A cert below the installed record's sequence for its root (§10) is
 refused. `svc swap` checks its binary the same way and starts the same kind
 of copy, once that copy's bytes pass the rehearsal gate; a rehearsal runs a
 copy of the bytes it is recorded against. Roots are the records in
-`/etc/keys/root/` (a DEV chain refused)
-and `/etc/keys/dev/`, which only a development image carries and through
-which a DEV chain is trusted (`svc_trust.ritz`). `pkgsign --cert C --key K
+`/etc/keys/root/`, those the user added at `/etc/keys/local/` (a DEV chain
+refused through either), and `/etc/keys/dev/`, which only a development image
+carries and through which a DEV chain is trusted (`svc_trust.ritz`). `pkgsign --cert C --key K
 --service NAME <binary>` writes `<binary>.sig`. The swap right says who may
 ask, and the signature what may run.
 

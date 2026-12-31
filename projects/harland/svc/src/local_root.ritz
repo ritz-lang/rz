@@ -1,0 +1,146 @@
+# local_root: the signing roots a machine's user trusts beside the ones it
+# shipped with (projects/indium/docs/PACKAGES.md section 3.2).
+#
+# A local root is a root record at LOCAL_ROOT_DIR/<fingerprint>.pub. Adding or
+# removing one is a change of the system like a package's: made in a clone
+# that is left staged, for the caller to confirm. Every package a local root
+# vouches for is trusted, whatever its name, so the caller asks the user first,
+# on the trusted prompt, naming the fingerprint local_root_in gives.
+
+import ritzlib.errno { Errno }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import pkg_chain { ChainError, FINGERPRINT_LEN, RootRecord, decode_root, is_fingerprint }
+import pkg_index { FileMode }
+import pkg_install { SystemTree }
+import svc_trust { LOCAL_ROOT_DIR, ROOT_SUFFIX }
+import update_facts { Facts, facts_new }
+
+# How much of a fingerprint names the clone.
+const CLONE_NAME_DIGITS: i64 = 16
+const DIGITS_PER_GROUP: i64 = 4
+const DIGITS_PER_LINE: i64 = 32
+
+# Why the roots a machine trusts were not changed.
+pub enum LocalRootError
+    Record(ChainError)                  # the record is not a root's
+    Dev                                 # it is a DEV root's, which can't vouch here
+    BadFingerprint                      # not 64 lowercase hex digits
+    AlreadyTrusted(String)              # the fingerprint
+    NotTrusted(String)                  # the fingerprint no local root has
+    Lookup(Errno)                       # LOCAL_ROOT_DIR could not be looked in
+    Clone(Errno)                        # the system could not be cloned
+    Change(Errno)                       # the clone could not be changed
+
+impl LocalRootError
+    # One line saying why.
+    pub fn describe(self: @LocalRootError) -> String
+        var out: String = string_new()
+        match *self
+            Record(e) => format_into(@&out, "{e.describe().as_view()}")
+            Dev => format_into(@&out, "a development root can't be trusted as a local one")
+            BadFingerprint =>
+                format_into(@&out, "a fingerprint is {FINGERPRINT_LEN} lowercase hex digits")
+            AlreadyTrusted(f) => format_into(@&out, "{f.as_view()} is trusted already")
+            NotTrusted(f) => format_into(@&out, "{f.as_view()} is not a local root here")
+            Lookup(e) => format_into(@&out, "{LOCAL_ROOT_DIR} could not be read ({e.name()})")
+            Clone(e) => format_into(@&out, "the system could not be cloned ({e.name()})")
+            Change(e) => format_into(@&out, "{LOCAL_ROOT_DIR} was not changed ({e.name()})")
+        out
+
+# The root `record` holds, once its self-signature holds and it is no DEV
+# root: what a prompt shows before trust_root is asked for the same bytes.
+pub fn local_root_in(record: [u8]) -> Result<RootRecord, LocalRootError>
+    match decode_root(record)
+        Ok(root) => if root.is_dev() then Err(LocalRootError.Dev) else Ok(root)
+        Err(e) => Err(LocalRootError.Record(e))
+
+# Where the local root `fingerprint` names is kept.
+fn record_path(fingerprint: StrView) -> String
+    var out: String = string_new()
+    format_into(@&out, "{LOCAL_ROOT_DIR}/{fingerprint}{ROOT_SUFFIX}")
+    out
+
+fn holds_root<S: SystemTree>(sys: @&S, path: StrView) -> Result<bool, LocalRootError>
+    match sys.holds(path)
+        Ok(there) => Ok(there)
+        Err(e) => Err(LocalRootError.Lookup(e))
+
+fn stage_change<S: SystemTree>(
+    sys: @&S, verb: StrView, fingerprint: StrView,
+) -> Result<(), LocalRootError>
+    var clone: String = string_new()
+    format_into(@&clone, "{verb}-{fingerprint.take(CLONE_NAME_DIGITS)}")
+    match sys.stage(clone.as_view())
+        Ok(_) => Ok(())
+        Err(e) => Err(LocalRootError.Clone(e))
+
+# Ok when `changed` is, else the clone is discarded.
+fn keep_change<S: SystemTree>(
+    sys: @&S, changed: Result<(), Errno>,
+) -> Result<(), LocalRootError>
+    match changed
+        Ok(_) => Ok(())
+        Err(e) =>
+            # A clone that stays is never booted: nobody confirms it
+            let _ = sys.discard()
+            Err(LocalRootError.Change(e))
+
+# The fingerprint of the root `record` holds, when `sys` could come to trust it.
+pub fn trustable<S: SystemTree>(sys: @&S, record: [u8]) -> Result<String, LocalRootError>
+    let fingerprint: String = local_root_in(record)?.fingerprint()
+    if holds_root<S>(sys, record_path(fingerprint.as_view()).as_view())?
+        return Err(LocalRootError.AlreadyTrusted(fingerprint))
+    Ok(fingerprint)
+
+# Ok when `fingerprint` names a local root of `sys`.
+pub fn untrustable<S: SystemTree>(sys: @&S, fingerprint: StrView) -> Result<(), LocalRootError>
+    if not is_fingerprint(fingerprint)
+        return Err(LocalRootError.BadFingerprint)
+    if not holds_root<S>(sys, record_path(fingerprint).as_view())?
+        return Err(LocalRootError.NotTrusted(string_from(fingerprint)))
+    Ok(())
+
+# Add `fingerprint` for people to compare: two lines of eight groups of four.
+fn add_fingerprint(facts: @&Facts, fingerprint: StrView)
+    var line: String = string_new()
+    for i in 0..fingerprint.len
+        if i % DIGITS_PER_LINE != 0 and i % DIGITS_PER_GROUP == 0
+            line.push(' ')
+        line.push(fingerprint.get(i))
+        if (i + 1) % DIGITS_PER_LINE == 0
+            facts.add(line.as_view())
+            line.clear()
+
+# What trusting the root `fingerprint` names means, for the trusted prompt.
+pub fn trust_facts(fingerprint: StrView) -> Facts
+    var facts: Facts = facts_new()
+    facts.add("from the next boot, trust the signing key")
+    add_fingerprint(@&facts, fingerprint)
+    facts.add("EVERY PACKAGE this key signs will be trusted on this machine, whatever it replaces")
+    facts
+
+# What no longer trusting it means, for the trusted prompt.
+pub fn untrust_facts(fingerprint: StrView) -> Facts
+    var facts: Facts = facts_new()
+    facts.add("from the next boot, stop trusting the signing key")
+    add_fingerprint(@&facts, fingerprint)
+    facts.add("what its packages installed stays, but no service starts from it")
+    facts
+
+# Trust the root record `record` in a new clone of `sys`: its fingerprint. The
+# clone is left staged, not confirmed. On Err there is no clone.
+pub fn trust_root<S: SystemTree>(sys: @&S, record: [u8]) -> Result<String, LocalRootError>
+    let fingerprint: String = trustable<S>(sys, record)?
+    let path: String = record_path(fingerprint.as_view())
+    stage_change<S>(sys, "trust", fingerprint.as_view())?
+    keep_change<S>(sys, sys.write(path.as_view(), record, FileMode.Data))?
+    Ok(fingerprint)
+
+# Stop trusting the local root `fingerprint` names, in a new clone of `sys`,
+# left staged. On Err there is no clone. What its packages installed stays.
+pub fn untrust_root<S: SystemTree>(sys: @&S, fingerprint: StrView) -> Result<(), LocalRootError>
+    untrustable<S>(sys, fingerprint)?
+    stage_change<S>(sys, "untrust", fingerprint)?
+    keep_change<S>(sys, sys.remove(record_path(fingerprint).as_view()))

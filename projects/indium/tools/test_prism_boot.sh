@@ -191,6 +191,10 @@
 # the service replaces the running one, a second install is refused until
 # the reboot, and the next boot runs the updated system.
 #
+# The trust stage makes two developers' keys with `rz key init` and a package
+# from each (prism_m1.py trust). The machine refuses both until one root is
+# trusted through the prompt and booted into; then that one's installs.
+#
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds each boot may take on KVM (default 120;
@@ -321,7 +325,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate update apps prismd home home-move home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate update trust apps prismd home home-move home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
@@ -440,6 +444,10 @@ cleanup() {
         if [ -e "$WORK/update-serial.log" ]; then
             cp "$WORK/update-serial.log" "$KEEP_WORK/prism-update-serial.log"
             cp "$WORK/update/prompt.ppm" "$KEEP_WORK/prism-update-prompt.ppm" 2>/dev/null
+        fi
+        if [ -e "$WORK/trust-serial.log" ]; then
+            cp "$WORK/trust-serial.log" "$KEEP_WORK/prism-trust-serial.log"
+            cp "$WORK/trust/prompt.ppm" "$KEEP_WORK/prism-trust-prompt.ppm" 2>/dev/null
         fi
         if [ -e "$WORK/vkcube-window-serial.log" ]; then
             cp "$WORK/vkcube-window-serial.log" "$KEEP_WORK/prism-vkcube-window-serial.log"
@@ -731,13 +739,21 @@ ELEVATE_ESP="$WORK/elevate-esp"
 on_volume "$ELEVATE_ESP" "${qemu_machine[@]}"
 qemu_elevate=("${ON_VOLUME[@]}")
 
-# The update boot: its root disk takes writes, and the machine may reboot.
+# ON_VOLUME for a boot whose root disk takes writes and that may reboot.
+on_writable_volume() {
+    local word words=()
+    on_volume "$@"
+    for word in "${ON_VOLUME[@]}"; do
+        [ "$word" = "-no-reboot" ] || words+=("${word/id=root,readonly=on/id=root}")
+    done
+    ON_VOLUME=("${words[@]}")
+}
 UPDATE_ESP="$WORK/update-esp"
-on_volume "$UPDATE_ESP" "${qemu_machine[@]}"
-qemu_update=()
-for word in "${ON_VOLUME[@]}"; do
-    [ "$word" = "-no-reboot" ] || qemu_update+=("${word/id=root,readonly=on/id=root}")
-done
+on_writable_volume "$UPDATE_ESP" "${qemu_machine[@]}"
+qemu_update=("${ON_VOLUME[@]}")
+TRUST_ESP="$WORK/trust-esp"
+on_writable_volume "$TRUST_ESP" "${qemu_machine[@]}"
+qemu_trust=("${ON_VOLUME[@]}")
 
 # One boot: name, then the -serial argument. Prints prism_session.py's
 # `FRAME <seconds>` when the splash is up, `LOGIN one field under the
@@ -910,6 +926,19 @@ boot_elevate() {
         qemu-system-x86_64 -audio none "${qemu_elevate[@]}" -display none
 }
 
+# The volume at $1 for a boot that updates its system: a system dataset with
+# the echo service, the development keys in $2 and the packages in $3. The
+# services log to the console.
+update_volume() {
+    pack_image "$1.tar" --dev-keys "$2" \
+        --file "$INDIUM_DIR/test/fixtures/update/echo.toml:/etc/services/echo.toml" \
+        --dir "$3:/share/update" \
+        && root_volume "$1" "-- mode=prism-v2 services-log=console" "$1.tar" base \
+        && root_volume_image "$1" \
+        || { echo "FAIL: building the volume $1 failed"; return 1; }
+    rm -f "$1.tar"
+}
+
 # The split session to its first prompt, then a package installed through
 # the trusted prompt (prism_m1.py update). The services log to the console.
 boot_update() {
@@ -923,16 +952,36 @@ boot_update() {
     done
     # Another release number in the signed index
     sed 's/^sequence = 2$/sequence = 9/' "$pkgs/echo-2.rzpkg" > "$pkgs/bad.rzpkg"
-    pack_image "$UPDATE_ESP.tar" --dev-keys "$keys" \
-        --file "$INDIUM_DIR/test/fixtures/update/echo.toml:/etc/services/echo.toml" \
-        --dir "$pkgs:/share/update" \
-        && root_volume "$UPDATE_ESP" "-- mode=prism-v2 services-log=console" "$UPDATE_ESP.tar" base \
-        && root_volume_image "$UPDATE_ESP" \
-        || { echo "FAIL: building the update boot's volume failed"; return 1; }
-    rm -f "$UPDATE_ESP.tar"
+    update_volume "$UPDATE_ESP" "$keys" "$pkgs" || return 1
     python3 "$SCRIPT_DIR/prism_m1.py" update --qmp "$dir/qmp.sock" \
         --serial "$WORK/update-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 2))" -- \
         qemu-system-x86_64 -audio none "${qemu_update[@]}" -display none
+}
+
+# `rz key` as a developer whose home is $1, with this account's build cache.
+key_of() {
+    XDG_CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}" HOME="$1" "$PROJECTS_DIR/../rz" key "$2"
+}
+
+# The split session to its first prompt, then a developer's root trusted
+# through the trusted prompt and a package of theirs installed (prism_m1.py
+# trust).
+boot_trust() {
+    local dir="$WORK/trust" pkgs="$WORK/trust/packages" who fingerprint
+    mkdir -p "$pkgs" "$dir/mine" "$dir/other"
+    for who in mine other; do
+        key_of "$dir/$who" init || { echo "FAIL: rz key init failed for $who"; return 1; }
+        python3 "$PROJECTS_DIR/harland/tools/make_rzpkg.py" --keys "$dir/$who/.config/rz/keys" \
+            --name echo --version 2.0 --sequence 2 \
+            --file "$INITRAMFS_TEST/name_echo_b.elf:/test/name_echo_a" -o "$pkgs/$who.rzpkg" \
+            || { echo "FAIL: packing $who's echo failed"; return 1; }
+    done
+    cp "$dir/mine/.config/rz/keys/root.pub" "$pkgs/mine.pub"
+    fingerprint="$(key_of "$dir/mine" show)" || { echo "FAIL: rz key show failed"; return 1; }
+    update_volume "$TRUST_ESP" "$dir/dev" "$pkgs" || return 1
+    python3 "$SCRIPT_DIR/prism_m1.py" trust --qmp "$dir/qmp.sock" --fingerprint "$fingerprint" \
+        --serial "$WORK/trust-serial.log" --shots "$dir" --timeout "$((TIMEOUT * 2))" -- \
+        qemu-system-x86_64 -audio none "${qemu_trust[@]}" -display none
 }
 
 # The split session to its first prompt, then the parts PRISM_APPS names, in
@@ -1841,6 +1890,26 @@ stage_update() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: a package approved on the trusted prompt was installed and swapped in, and outlived the reboot"
+}
+
+stage_trust() {
+    local rc=0 out marker
+    out="$(boot_trust)" || rc=1
+    printf '%s\n' "$out"
+    if [ "$rc" -eq 0 ]; then
+        for marker in "STRANGER " "TRUST " "BOOT " "OTHER " "SWAP " "LOCAL "; do
+            if ! printf '%s\n' "$out" | grep -q "^$marker"; then
+                echo "FAIL: the trust boot did not report '$marker'" >&2
+                rc=1
+            fi
+        done
+    fi
+    if [ "$rc" -ne 0 ] && [ -f "$WORK/trust-serial.log" ]; then
+        echo "----- trust boot serial log (tail) -----" >&2
+        tail -60 "$WORK/trust-serial.log" | sed 's/^/  trust: /' >&2
+    fi
+    [ "$rc" -eq 0 ] || return 1
+    echo "PASS: a developer's root approved on the trusted prompt was trusted from the next boot, and only its package installed"
 }
 
 stage_prismd() {

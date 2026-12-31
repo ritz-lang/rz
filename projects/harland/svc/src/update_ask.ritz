@@ -8,6 +8,8 @@
 #
 #     install /home/a/netd /home/a/authd
 #     rollback
+#     trust 525a504b...        a root record, in hex
+#     untrust fad556ca...      a root's fingerprint
 #
 # `updated` serves two names (ritzlib.service). prism-session alone reaches
 # APPROVAL_SERVICE: it sends a request as MSG_ASK and gets back what the
@@ -19,17 +21,20 @@
 # request nobody approved is refused. An approval is good for one request, and
 # for as long as the channel it came on stays open.
 #
-# Pure: test/test_update_ask.ritz runs it on the host.
+# test/test_update_ask.ritz runs it on the host.
 
 import ritzlib.ascii { ascii_is_graphic }
 import ritzlib.errno { Errno }
-import ritzlib.gvec { Vec, vec_new }
+import ritzlib.fs { read_file_capped }
+import ritzlib.gvec { Vec, vec_from_span, vec_new }
+import ritzlib.hex { hex_decode, hex_encode }
 import ritzlib.option { Option }
 import ritzlib.path { path_resolve }
 import ritzlib.result { Result }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { SplitIter, StrView }
+import pkg_chain { ROOT_LEN, is_fingerprint }
 
 # The name a command granted an update asks on.
 pub const UPDATER_SERVICE: StrView = "updated"
@@ -49,6 +54,8 @@ pub const MSG_APPROVE: u32 = 4      # the user agreed to it; no payload
 pub const FACT_LINES: i64 = 12
 pub const FACT_COLS: i64 = 60
 
+const REQUESTS: StrView = "install, rollback, trust or untrust"
+
 # The longest request, in bytes.
 pub const MAX_ASK: i64 = 1024
 
@@ -59,6 +66,8 @@ pub const MAX_PACKAGES: i64 = 6
 pub enum Ask
     Install(Vec<String>)        # the packages at these paths, absolute and plain
     Rollback                    # to the system from before the last update
+    Trust(Vec<u8>)              # packages signed under this root record, unchecked
+    Untrust(String)             # the local root with this fingerprint
 
 # Why a command line or a message is no request.
 pub enum AskError
@@ -67,27 +76,36 @@ pub enum AskError
     NoPackage
     TooMany                     # past MAX_PACKAGES
     Repeated(String)            # a package named twice
-    Extra(String)               # a word the request takes none of
+    Extra(StrView, String)      # the request, and a word past what it takes
     BadPath(String, Errno)      # a path that does not resolve
     Unspellable(String)         # a path a line can't hold: a space or a control byte
     NotPlain(String)            # a line `Ask.text` would not write so
     TooLong
+    NoRoot                      # trust with no root record
+    Unreadable(String, Errno)   # the root record file that can't be read
+    NotARoot(String)            # a file or word that is no root record's length
+    NoFingerprint               # untrust without a root's fingerprint
 
 impl AskError
     pub fn describe(self: @AskError) -> String
         var out: String = string_new()
         match *self
-            Nothing => format_into(@&out, "nothing asked: install or rollback")
-            Unknown(word) => format_into(@&out, "`{word.as_view()}` is not install or rollback")
+            Nothing => format_into(@&out, "nothing asked: {REQUESTS}")
+            Unknown(word) => format_into(@&out, "`{word.as_view()}` is not {REQUESTS}")
             NoPackage => format_into(@&out, "install names no package")
             TooMany => format_into(@&out, "more than {MAX_PACKAGES} packages at once")
             Repeated(path) => format_into(@&out, "`{path.as_view()}` is named twice")
-            Extra(word) => format_into(@&out, "rollback takes no `{word.as_view()}`")
+            Extra(request, word) => format_into(@&out, "{request} takes no `{word.as_view()}`")
             BadPath(path, e) => format_into(@&out, "`{path.as_view()}` is no path ({e.name()})")
             Unspellable(path) =>
                 format_into(@&out, "`{path.as_view()}` has a space or a control byte in it")
             NotPlain(line) => format_into(@&out, "`{line.as_view()}` is not a request's line")
             TooLong => format_into(@&out, "the request is longer than {MAX_ASK} bytes")
+            NoRoot => format_into(@&out, "trust names no root record")
+            Unreadable(path, e) => format_into(@&out, "{path.as_view()}: {e.message()}")
+            NotARoot(name) => format_into(@&out, "`{name.as_view()}` is not a root record")
+            NoFingerprint =>
+                format_into(@&out, "untrust takes a root's fingerprint, 64 lowercase hex digits")
         out
 
 impl Ask
@@ -100,19 +118,64 @@ impl Ask
                 for i in 0..paths.len()
                     format_into(@&out, " {paths[i].as_view()}")
             Rollback => out.push_str("rollback")
+            Trust(record) =>
+                let digits: String = hex_encode(span_from_vec<u8>(@record))
+                format_into(@&out, "trust {digits.as_view()}")
+            Untrust(fingerprint) => format_into(@&out, "untrust {fingerprint.as_view()}")
         out
 
 # The request the words `args` make, run from directory `dir`: what
-# `update`'s command line asks, and what `sudo` has approved for it.
+# `update`'s command line asks, and what `sudo` has approved for it. `trust`
+# names a root record's file, which is read here, as the user: the request
+# holds the record itself, so `updated` opens no file for it.
 pub fn ask_from_args(args: [StrView], dir: StrView) -> Result<Ask, AskError>
+    if args.len == 0 or not args[0].eq("trust")
+        return ask_from_words(args, dir)
+    let name: StrView = only_word(args, AskError.NoRoot)?
+    let path: String = match path_resolve(dir, name)
+        Ok(p) => p
+        Err(e) => return Err(AskError.BadPath(string_from(name), e))
+    match read_file_capped(path.as_view(), ROOT_LEN)
+        Ok(bytes) => trust_ask(bytes.as_view().as_bytes(), name)
+        Err(e) =>
+            match e
+                FBig => Err(AskError.NotARoot(string_from(name)))
+                _ => Err(AskError.Unreadable(path, e))
+
+# The one word after the request `args[0]`; `missing` when there is none.
+fn only_word(args: [StrView], missing: AskError) -> Result<StrView, AskError>
+    if args.len < 2
+        return Err(missing)
+    if args.len > 2
+        return Err(AskError.Extra(args[0], string_from(args[2])))
+    Ok(args[1])
+
+# The request to trust `record`, which `name` gave.
+fn trust_ask(record: [u8], name: StrView) -> Result<Ask, AskError>
+    if record.len != ROOT_LEN
+        return Err(AskError.NotARoot(string_from(name)))
+    Ok(Ask.Trust(vec_from_span<u8>(record)))
+
+# The request a line's words make, paths from `dir`.
+fn ask_from_words(args: [StrView], dir: StrView) -> Result<Ask, AskError>
     if args.len == 0
         return Err(AskError.Nothing)
     let ask: Ask = match args[0]
         "install" => Ask.Install(paths_of(args.from(1), dir)?)
         "rollback" =>
             if args.len > 1
-                return Err(AskError.Extra(string_from(args[1])))
+                return Err(AskError.Extra("rollback", string_from(args[1])))
             Ask.Rollback
+        "trust" =>
+            let digits: StrView = only_word(args, AskError.NoRoot)?
+            match hex_decode(digits)
+                Ok(record) => trust_ask(span_from_vec<u8>(@record), digits)?
+                Err(_) => return Err(AskError.NotARoot(string_from(digits)))
+        "untrust" =>
+            let fingerprint: StrView = only_word(args, AskError.NoFingerprint)?
+            if not is_fingerprint(fingerprint)
+                return Err(AskError.NoFingerprint)
+            Ask.Untrust(string_from(fingerprint))
         _ => return Err(AskError.Unknown(string_from(args[0])))
     if ask.text().len() > MAX_ASK
         return Err(AskError.TooLong)
@@ -152,7 +215,7 @@ pub fn parse_ask(text: StrView) -> Result<Ask, AskError>
         match rest.next()
             Some(word) => words.push(word)
             None => break
-    let ask: Ask = ask_from_args(span_from_vec<StrView>(@words), "/")?
+    let ask: Ask = ask_from_words(span_from_vec<StrView>(@words), "/")?
     if not ask.text().eq(text)
         return Err(AskError.NotPlain(string_from(text)))
     Ok(ask)

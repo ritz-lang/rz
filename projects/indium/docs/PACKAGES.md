@@ -186,7 +186,7 @@ developer image shares.
 A machine trusts it only after:
 
 ```sh
-sudo update trust ~/.config/rz/keys/root.pub
+sudo --service updated -- update trust ~/.config/rz/keys/root.pub
 ```
 
 `updated` writes the root record into a clone at
@@ -194,7 +194,9 @@ sudo update trust ~/.config/rz/keys/root.pub
 package, booted and rolled back the same way. The trusted prompt shows the
 fingerprint and says that every package this key signs will be trusted on
 this machine (SUPERVISOR.md S-D6, #6029, decided local keys go through the
-prompt). `sudo update untrust <fingerprint>` removes it.
+prompt). A DEV root is refused. `update untrust <fingerprint>`, asked the same
+way, removes it; `rz key show` prints the fingerprint. What the key's packages
+installed stays, but svcd starts no service signed under it.
 
 `/etc/keys/local/` is no package's to write, like `/etc/keys` (SUPERVISOR.md
 10). `svc_trust.ritz` reads it beside `/etc/keys/root/`.

@@ -1,0 +1,208 @@
+# signing_keys: a developer's own package signing keys, in ~/.config/rz/keys
+# (projects/indium/docs/PACKAGES.md section 3.2), and `rz key`, which makes
+# and names them: a root, and the release key it certifies for a year. A
+# machine takes packages the release key signed once its user trusts the root
+# (`update trust`, harland/svc/src/update.ritz).
+
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, O_CREAT, O_EXCL, O_WRONLY, fd_open }
+import ritzlib.fs { mkdir_all_mode, path_join, read_file_capped, unlink }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_get }
+import ritzlib.random { random_fill }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.time { now_unix_secs }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import svc.pkg_chain {
+    ChainError, ROOT_LEN, RootRecord, Validity, decode_root, issue_release, key_file_text,
+    make_root,
+}
+import src.args { Args }
+import src.guest_packages { EXIT_USAGE }
+
+# The keys' directory below the user's home.
+const KEYS_DIR: StrView = ".config/rz/keys"
+const DIR_MODE: i32 = 448               # 0700
+const KEY_MODE: i32 = 384               # 0600
+# How long the release cert is good for: a year, in seconds.
+const CERT_LIFE: u64 = 31536000
+const FIRST_SEQUENCE: u64 = 1
+const EXIT_FAILED: i32 = 1
+
+# Where the keys and their records are.
+pub struct KeyPaths
+    dir: String
+    root_key: String                    # the root's secret key
+    root_pub: String                    # its root record, what a machine trusts
+    release_key: String                 # the release key's secret key
+    release_cert: String                # its cert from the root
+
+# The keys' paths for the user whose home directory is `home`.
+pub fn key_paths(home: StrView) -> KeyPaths
+    let dir: String = path_join(home, KEYS_DIR)
+    KeyPaths {
+        root_key: path_join(dir.as_view(), "root.key"),
+        root_pub: path_join(dir.as_view(), "root.pub"),
+        release_key: path_join(dir.as_view(), "release.key"),
+        release_cert: path_join(dir.as_view(), "release.cert"),
+        dir: dir,
+    }
+
+# Why there are no keys to make or to name.
+pub enum KeyError
+    NoHome                              # $HOME is not set
+    Exists(String)                      # the key file that is there already
+    NoKeys(String)                      # the directory with no root record
+    Random(Errno)                       # the system gave no random bytes
+    Unreadable(String, Errno)           # the path, why
+    Unwritable(String, Errno)           # the path, why
+    Chain(ChainError)                   # the root record is not one
+
+impl KeyError
+    # One line saying why.
+    pub fn describe(self: @KeyError) -> String
+        var out: String = string_new()
+        match *self
+            NoHome => format_into(@&out, "HOME is not set, so there is nowhere to keep keys")
+            Exists(path) =>
+                format_into(@&out, "{path.as_view()} exists; no key is made over another")
+            NoKeys(dir) =>
+                format_into(@&out, "no signing keys in {dir.as_view()}: `rz key init` makes them")
+            Random(e) => format_into(@&out, "no random bytes for a key: {e.message()}")
+            Unreadable(path, e) => format_into(@&out, "{path.as_view()}: {e.message()}")
+            Unwritable(path, e) => format_into(@&out, "{path.as_view()}: {e.message()}")
+            Chain(e) => format_into(@&out, "{e.describe().as_view()}")
+        out
+
+# A key made from the system's random bytes, and its key file's text.
+struct NewKey
+    secret: Ed25519SecretKey
+    file: String
+
+impl Drop for NewKey
+    fn drop(self: @&NewKey)
+        self.file.secure_clear()
+
+fn new_key() -> Result<NewKey, KeyError>
+    var seed: [32]u8 = [0; 32]
+    let seed_bytes: [u8] = @seed
+    match random_fill(seed_bytes)
+        Ok(_) => pass
+        Err(e) => return Err(KeyError.Random(e))
+    let made: NewKey = NewKey {
+        secret: Ed25519SecretKey.from_seed(seed), file: key_file_text(@seed),
+    }
+    seed_bytes.secure_zero()
+    Ok(made)
+
+# The files written so far, removed again unless all of them are kept.
+struct NewFiles
+    paths: Vec<String>
+    kept: bool
+
+impl Drop for NewFiles
+    fn drop(self: @&NewFiles)
+        if not self.kept
+            for i in 0..self.paths.len()
+                let _ = unlink(self.paths[i].as_view())
+
+impl NewFiles
+    # Write `data` to a file at `path` only its owner can read, where there is
+    # none yet.
+    fn add(self: @&NewFiles, path: StrView, data: [u8]) -> Result<(), KeyError>
+        var file: Fd = match fd_open(path, O_WRONLY | O_CREAT | O_EXCL, KEY_MODE)
+            Ok(opened) => opened
+            Err(e) =>
+                match e
+                    Exist => return Err(KeyError.Exists(string_from(path)))
+                    _ => return Err(KeyError.Unwritable(string_from(path), e))
+        self.paths.push(string_from(path))
+        let written: Result<(), Errno> = file.write_all(data)
+        # Harland puts a file's bytes in place at its close
+        let closed: Result<(), Errno> = file.close()
+        match written
+            Ok(_) => pass
+            Err(e) => return Err(KeyError.Unwritable(string_from(path), e))
+        match closed
+            Ok(_) => Ok(())
+            Err(e) => Err(KeyError.Unwritable(string_from(path), e))
+
+impl KeyPaths
+    # Make a root and a release key it certifies, from unix second `at`, in the
+    # keys' directory: the root. All four files are written or, on Err,
+    # none; one that is there already is never replaced.
+    pub fn make_keys(self: @KeyPaths, at: u64) -> Result<RootRecord, KeyError>
+        let root_key: NewKey = new_key()?
+        let release_key: NewKey = new_key()?
+        let root: Vec<u8> = make_root(@root_key.secret, at)
+        let root_bytes: [u8] = span_from_vec<u8>(@root)
+        let public: [32]u8 = release_key.secret.public().to_bytes()
+        let year: Validity = Validity { not_before: at, not_after: at + CERT_LIFE }
+        let cert: Vec<u8> = match issue_release(
+            root_bytes, @root_key.secret, @public, FIRST_SEQUENCE, year,
+        )
+            Ok(bytes) => bytes
+            Err(e) => return Err(KeyError.Chain(e))
+        match mkdir_all_mode(self.dir.as_view(), DIR_MODE)
+            Ok(_) => pass
+            Err(e) => return Err(KeyError.Unwritable(self.dir.clone(), e))
+        var files: NewFiles = NewFiles { paths: vec_new<String>(), kept: false }
+        files.add(self.root_key.as_view(), root_key.file.as_view().as_bytes())?
+        files.add(self.root_pub.as_view(), root_bytes)?
+        files.add(self.release_key.as_view(), release_key.file.as_view().as_bytes())?
+        files.add(self.release_cert.as_view(), span_from_vec<u8>(@cert))?
+        let written: RootRecord = self.read_root()?
+        files.kept = true
+        Ok(written)
+
+    # The root whose record is among the keys, once its self-signature holds.
+    pub fn read_root(self: @KeyPaths) -> Result<RootRecord, KeyError>
+        let data: String = match read_file_capped(self.root_pub.as_view(), ROOT_LEN)
+            Ok(bytes) => bytes
+            Err(e) =>
+                match e
+                    NoEnt => return Err(KeyError.NoKeys(self.dir.clone()))
+                    _ => return Err(KeyError.Unreadable(self.root_pub.clone(), e))
+        match decode_root(data.as_view().as_bytes())
+            Ok(root) => Ok(root)
+            Err(e) => Err(KeyError.Chain(e))
+
+fn user_paths() -> Result<KeyPaths, KeyError>
+    match env_get("HOME")
+        Some(home) => if home.is_empty() then Err(KeyError.NoHome) else Ok(key_paths(home))
+        None => Err(KeyError.NoHome)
+
+# `rz key init`: make the keys, and say how a machine comes to trust them.
+fn key_init() -> Result<(), KeyError>
+    let paths: KeyPaths = user_paths()?
+    let root: RootRecord = paths.make_keys(now_unix_secs())?
+    print("Made a signing root and its release key in {paths.dir.as_view()}\n")
+    print("Root fingerprint: {root.fingerprint().as_view()}\n")
+    print("To trust what they sign on a machine:\n")
+    print("    sudo --service updated -- update trust {paths.root_pub.as_view()}\n")
+    Ok(())
+
+# `rz key show`: print the root's fingerprint, alone on its line.
+fn key_show() -> Result<(), KeyError>
+    let paths: KeyPaths = user_paths()?
+    let root: RootRecord = paths.read_root()?
+    print("{root.fingerprint().as_view()}\n")
+    Ok(())
+
+# `rz key init` and `rz key show`: 0, or 1 once it has said why not.
+pub fn cmd_key(args: @Args) -> i32
+    let done: Result<(), KeyError> = match args.project.unwrap_or("")
+        "init" => key_init()
+        "show" => key_show()
+        _ =>
+            eprint("usage: rz key init | rz key show\n")
+            return EXIT_USAGE
+    match done
+        Ok(_) => 0
+        Err(e) =>
+            eprint("Error: {e.describe().as_view()}\n")
+            EXIT_FAILED
