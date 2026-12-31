@@ -24,14 +24,17 @@
 
 import ritzlib.fs { read_file }
 import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.hex { hex_encode }
+import ritzlib.sha256 { sha256_digest }
 import ritzlib.span { span_from_vec }
 import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView, strview_from_bytes }
 import ritzlib.toml { toml_parse }
 import cryptosec.ed25519 { Ed25519SecretKey }
 import pkg_chain {
-    CERT_LEN, ChainError, MAX_INDEX_LEN, Policy, Record, TrustedRoots,
-    parse_key_file, sign_index, trusted_roots_new, verify, verify_repo,
+    CERT_LEN, ChainError, MAX_INDEX_LEN, Policy, Record, RootRecord, TrustedRoots, Validity,
+    decode_root, issue_release, key_file_text, make_root, parse_key_file, sign_index,
+    trusted_roots_new, verify, verify_repo,
 }
 
 const KEYS: StrView = "test/fixtures/keys"
@@ -475,4 +478,83 @@ fn test_chain_errors_describe_themselves() -> i32
     assert why.eq("cert-sequence: release cert 3 is below 4")
     let shape: String = ChainError.Truncated(Record.Cert).describe()
     assert shape.eq("truncated: release cert is cut short")
+    0
+
+# What tools/pkgkeys.py makes from release.key's seed: the SHA-256 of
+# make_root(signer, False, 1700000000) and of issue_release(root, signer,
+# bytes([7] * 32), 1, 1700000000, 1731536000), and of the public key.
+const TOOL_CREATED: u64 = 1700000000
+const TOOL_NOT_AFTER: u64 = 1731536000
+const TOOL_ROOT: StrView = "5edfcb7a8a3c80b84519abdc8731d689089a20746b047d22ffeb1d754e2d8d75"
+const TOOL_CERT: StrView = "dfcc3649bdd3692c1ee98f8aaa93882f229430c9f3ee04c062049f6fd9a6f775"
+const TOOL_FINGERPRINT: StrView = "fad556cad524780627ea7442a0bb496be3e67bd5634bae9ab887823957122012"
+
+[[test_helper]]
+fn fixture_key() -> Ed25519SecretKey
+    let text: String = fixture("release.key")
+    match parse_key_file(text.as_view())
+        Ok(key) => key
+        Err(_) => unreachable("the release key parses")
+
+fn sha256_text(data: @Vec<u8>) -> String
+    let digest: [32]u8 = sha256_digest(span_from_vec<u8>(data))
+    hex_encode(@digest)
+
+[[test]]
+fn test_make_root_and_issue_release_write_the_tools_bytes() -> i32
+    let key: Ed25519SecretKey = fixture_key()
+    let root: Vec<u8> = make_root(@key, TOOL_CREATED)
+    assert sha256_text(@root).eq(TOOL_ROOT), "the root record"
+    let release: [32]u8 = [7; 32]
+    let valid: Validity = Validity { not_before: TOOL_CREATED, not_after: TOOL_NOT_AFTER }
+    match issue_release(span_from_vec<u8>(@root), @key, @release, 1, valid)
+        Ok(cert) =>
+            assert sha256_text(@cert).eq(TOOL_CERT), "the release cert"
+        Err(_) =>
+            assert false, "the cert is issued"
+    0
+
+[[test]]
+fn test_a_root_records_fingerprint_is_the_sha256_of_its_key() -> i32
+    let key: Ed25519SecretKey = fixture_key()
+    let root: Vec<u8> = make_root(@key, TOOL_CREATED)
+    let record: RootRecord = decode_root(span_from_vec<u8>(@root)).unwrap()
+    assert not record.is_dev(), "a root made here is no DEV one"
+    assert record.fingerprint().eq(TOOL_FINGERPRINT)
+    let dev: String = fixture("root.pub")
+    assert decode_root(bytes_of(@dev)).unwrap().is_dev(), "the fixture root is"
+    0
+
+[[test_helper]]
+fn issue_refused(root: [u8], key: @Ed25519SecretKey, valid: Validity) -> String
+    let release: [32]u8 = [7; 32]
+    match issue_release(root, key, @release, 1, valid)
+        Ok(_) =>
+            assert false, "no cert is issued"
+            string_new()
+        Err(e) => string_from(e.name())
+
+[[test]]
+fn test_issue_release_refuses_another_roots_key_and_an_empty_window() -> i32
+    let key: Ed25519SecretKey = fixture_key()
+    let root: Vec<u8> = make_root(@key, TOOL_CREATED)
+    let bytes: [u8] = span_from_vec<u8>(@root)
+    let year: Validity = Validity { not_before: TOOL_CREATED, not_after: TOOL_NOT_AFTER }
+    let empty: Validity = Validity { not_before: TOOL_CREATED, not_after: TOOL_CREATED }
+    let prod: String = fixture("prod_root.pub")
+    assert issue_refused(bytes_of(@prod), @key, year).eq("signer-mismatch")
+    assert issue_refused(bytes, @key, empty).eq("cert-expired")
+    assert issue_refused(bytes[0..100], @key, year).eq("truncated")
+    0
+
+[[test]]
+fn test_key_file_text_is_what_parse_key_file_reads() -> i32
+    let seed: [32]u8 = [7; 32]
+    let text: String = key_file_text(@seed)
+    let tag: StrView = "ritz-pkgkey-ed25519-seed-v1\n"
+    assert text.as_view().starts_with(tag), "the tool's first line"
+    assert text.len() == tag.len + 65, "64 hex digits and a newline"
+    let want: [32]u8 = Ed25519SecretKey.from_seed(seed).public().to_bytes()
+    let got: [32]u8 = parse_key_file(text.as_view()).unwrap().public().to_bytes()
+    assert hex_encode(@got).eq(hex_encode(@want).as_view()), "the same key"
     0

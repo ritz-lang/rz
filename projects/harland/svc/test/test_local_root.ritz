@@ -1,0 +1,229 @@
+# Host tests for the roots a machine's user adds (src/local_root.ritz), on a
+# machine whose system is a dataset on a RAM disk
+# (test/support/kernel_system.ritz): a package its key signed installs once
+# the root is trusted and booted, and not before or after.
+
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import local_root {
+    LocalRootError, local_root_in, trust_facts, trust_root, untrust_facts, untrust_root,
+}
+import pkg_chain { Validity, issue_release, make_root, sign_index }
+import pkg_index { FileMode }
+import pkg_install { Downgrade, PackageDir, install_packages }
+import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
+import test.support.packages { NOW, TestPackage, key_fixture, package_new }
+
+const TOOL: StrView = "/bin/hello"
+const UNTRUSTED: StrView = "signature refused: untrusted-root: the cert's root is not trusted here"
+
+# A developer's root, and the release key it certifies.
+struct Developer
+    root: Vec<u8>
+    release: Ed25519SecretKey
+    cert: Vec<u8>
+
+[[test_helper]]
+fn developer(seed: u8) -> Developer
+    let root_key: Ed25519SecretKey = Ed25519SecretKey.from_seed([seed; 32])
+    let release: Ed25519SecretKey = Ed25519SecretKey.from_seed([seed + 1; 32])
+    let public: [32]u8 = release.public().to_bytes()
+    let root: Vec<u8> = make_root(@root_key, NOW)
+    let valid: Validity = Validity { not_before: NOW, not_after: NOW + 100 }
+    match issue_release(span_from_vec<u8>(@root), @root_key, @public, 1, valid)
+        Ok(cert) => Developer { root: root, release: release, cert: cert }
+        Err(_) => unreachable("the cert is issued")
+
+impl Developer
+    fn record(self: @Developer) -> [u8]
+        span_from_vec<u8>(@self.root)
+
+    fn fingerprint(self: @Developer) -> String
+        match local_root_in(self.record())
+            Ok(root) => root.fingerprint()
+            Err(_) => unreachable("the root decodes")
+
+    # hello, signed by this developer.
+    fn hello(self: @Developer) -> TestPackage
+        var p: TestPackage = package_new("hello", 1)
+        p.add(TOOL, "hello", FileMode.Exec)
+        let text: String = p.index.text().unwrap()
+        let index: [u8] = text.as_view().as_bytes()
+        let cert: [u8] = span_from_vec<u8>(@self.cert)
+        let signed: Vec<u8> = sign_index(cert, @self.release, index, NOW).unwrap()
+        p.put_index(span_from_vec<u8>(@signed))
+        p
+
+[[test_helper]]
+fn machine() -> KernelSystem
+    let files1: [1]SystemFile = [SystemFile { path: "/bin/ls", text: "ls" }]
+    kernel_system(@files1)
+
+# `m` rebooted into its staged clone, for good.
+[[test_helper]]
+fn updated(m: @&KernelSystem) -> KernelSystem
+    assert m.confirm().is_ok(), "the clone is confirmed"
+    var next: KernelSystem = m.rebooted()
+    assert next.settle().is_ok(), "its trial is over"
+    next
+
+# Why `m` refuses to install `who`'s hello, or "" when it installs.
+fn install_refusal(m: @&KernelSystem, who: @Developer) -> String
+    let p: TestPackage = who.hello()
+    let dirs: []PackageDir = [p.opened()]
+    match install_packages<KernelSystem>(m, @dirs, Downgrade.Refused, NOW)
+        Ok(_) => string_new()
+        Err(e) => e.reason()
+
+[[test_helper]]
+fn trusts(m: @&KernelSystem, who: @Developer)
+    match trust_root<KernelSystem>(m, who.record())
+        Ok(fingerprint) =>
+            assert fingerprint.eq(who.fingerprint().as_view()), "it says which"
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            assert false, "the root is trusted"
+
+# Why trusting `record` is refused; no clone is left.
+[[test_helper]]
+fn trust_refusal(m: @&KernelSystem, record: [u8]) -> String
+    let got: Result<String, LocalRootError> = trust_root<KernelSystem>(m, record)
+    assert not m.has_staged(), "no clone is left"
+    match got
+        Ok(_) =>
+            assert false, "the root is refused"
+            string_new()
+        Err(e) => e.describe()
+
+[[test_helper]]
+fn untrust_refusal(m: @&KernelSystem, fingerprint: StrView) -> String
+    let got: Result<(), LocalRootError> = untrust_root<KernelSystem>(m, fingerprint)
+    assert not m.has_staged(), "no clone is left"
+    match got
+        Ok(_) =>
+            assert false, "nothing is removed"
+            string_new()
+        Err(e) => e.describe()
+
+[[test]]
+fn test_a_trusted_roots_package_installs_and_anothers_does_not() -> i32
+    var m: KernelSystem = machine()
+    let mine: Developer = developer(1)
+    let other: Developer = developer(7)
+    assert install_refusal(@&m, @mine).eq(UNTRUSTED), "not before it is trusted"
+    trusts(@&m, @mine)
+    var next: KernelSystem = updated(@&m)
+    var clone: String = string_from("trust-")
+    clone.push_str(mine.fingerprint().as_view().take(16))
+    assert next.running.eq(clone.as_view()), "the clone is named for the root"
+    assert install_refusal(@&next, @other).eq(UNTRUSTED), "another root's"
+    assert install_refusal(@&next, @mine).is_empty(), "the trusted root's"
+    assert next.text_at("/staged/bin/hello").eq("hello")
+    0
+
+[[test]]
+fn test_trust_root_writes_the_record_in_the_clone_only() -> i32
+    var m: KernelSystem = machine()
+    let before: String = m.tree_text("")
+    let mine: Developer = developer(1)
+    trusts(@&m, @mine)
+    assert m.has_staged(), "the clone waits to be confirmed"
+    assert m.tree_text("").eq(before.as_view()), "the running system is as it was"
+    var path: String = string_new()
+    format_into(@&path, "/staged/etc/keys/local/{mine.fingerprint().as_view()}.pub")
+    assert m.text_at(path.as_view()).as_view().as_bytes().eq(@mine.record()), "the record"
+    assert m.mode_at(path.as_view()) == 420, "0644"
+    0
+
+[[test]]
+fn test_an_untrusted_roots_package_is_refused_again() -> i32
+    var m: KernelSystem = machine()
+    let mine: Developer = developer(1)
+    trusts(@&m, @mine)
+    var trusting: KernelSystem = updated(@&m)
+    assert untrust_root<KernelSystem>(@&trusting, mine.fingerprint().as_view()).is_ok()
+    var after: KernelSystem = updated(@&trusting)
+    assert install_refusal(@&after, @mine).eq(UNTRUSTED)
+    0
+
+[[test]]
+fn test_trust_root_refuses_what_is_no_local_root() -> i32
+    var m: KernelSystem = machine()
+    let dev: String = key_fixture("root.pub")
+    let why: String = trust_refusal(@&m, dev.as_view().as_bytes())
+    assert why.eq("a development root can't be trusted as a local one")
+    var mine: Developer = developer(1)
+    let whole: [u8] = mine.record()
+    assert trust_refusal(@&m, whole[0..119]).eq("truncated: root record is cut short")
+    mine.root[20] = mine.root[20] ^ 1
+    let forged: String = trust_refusal(@&m, mine.record())
+    assert forged.eq("root-signature: the root record's self-signature")
+    0
+
+[[test]]
+fn test_a_root_is_trusted_once() -> i32
+    var m: KernelSystem = machine()
+    let mine: Developer = developer(1)
+    trusts(@&m, @mine)
+    var next: KernelSystem = updated(@&m)
+    let why: String = trust_refusal(@&next, mine.record())
+    assert why.as_view().ends_with(" is trusted already")
+    0
+
+[[test]]
+fn test_untrust_root_refuses_what_names_no_local_root() -> i32
+    var m: KernelSystem = machine()
+    let mine: String = developer(1).fingerprint()
+    let bad: StrView = "a fingerprint is 64 lowercase hex digits"
+    assert untrust_refusal(@&m, mine.as_view()).as_view().ends_with(" is not a local root here")
+    assert untrust_refusal(@&m, "").eq(bad)
+    assert untrust_refusal(@&m, mine.as_view().take(63)).eq(bad)
+    let up: StrView = "../../../../../../../../../../../../../../../../../../bin/ls/aaa"
+    assert up.len == 64
+    assert untrust_refusal(@&m, up).eq(bad), "a path is no fingerprint"
+    let upper: StrView = "ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789"
+    assert untrust_refusal(@&m, upper).eq(bad)
+    0
+
+[[test]]
+fn test_the_roots_stay_when_the_system_can_not_be_read_or_cloned() -> i32
+    var m: KernelSystem = machine()
+    let mine: Developer = developer(1)
+    m.fail_lookups()
+    let blind: String = trust_refusal(@&m, mine.record())
+    assert blind.eq("/etc/keys/local could not be read (EIO)")
+    var busy: KernelSystem = machine()
+    trusts(@&busy, @mine)
+    match trust_root<KernelSystem>(@&busy, developer(7).record())
+        Ok(_) =>
+            assert false, "one clone at a time"
+        Err(e) =>
+            assert e.describe().eq("the system could not be cloned (EBUSY)")
+    assert busy.has_staged(), "the other clone stays"
+    let blocked: [1]SystemFile = [SystemFile { path: "/etc/keys/local", text: "a file" }]
+    var filed: KernelSystem = kernel_system(@blocked)
+    let why: String = trust_refusal(@&filed, mine.record())
+    assert why.as_view().starts_with("/etc/keys/local was not changed (")
+    0
+
+const PRINT: StrView = "0123456789abcdef0123456789abcdeffedcba9876543210fedcba9876543210"
+const FIRST_HALF: StrView = "\n0123 4567 89ab cdef 0123 4567 89ab cdef\n"
+const SECOND_HALF: StrView = "\nfedc ba98 7654 3210 fedc ba98 7654 3210\n"
+
+[[test]]
+fn test_the_prompt_shows_the_whole_fingerprint_and_what_it_means() -> i32
+    let trust: String = trust_facts(PRINT).text().unwrap()
+    let untrust: String = untrust_facts(PRINT).text().unwrap()
+    assert trust.as_view().contains(FIRST_HALF) and trust.as_view().contains(SECOND_HALF)
+    assert untrust.as_view().contains(FIRST_HALF) and untrust.as_view().contains(SECOND_HALF)
+    for shown in [trust.as_view(), untrust.as_view()]
+        assert shown.contains("\nchanges settings:\n  /etc/keys/local/01"), "the file it changes"
+    assert trust.as_view().contains("trust the signing key")
+    assert trust.as_view().contains("EVERY PACKAGE this key signs will be trusted")
+    assert untrust.as_view().contains("stop trusting the signing key")
+    0

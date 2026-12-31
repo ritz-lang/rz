@@ -1,8 +1,64 @@
-# test_signing_keys.ritz - a developer's own signing keys
-# (src/signing_keys.ritz).
+# test_signing_keys.ritz - `rz key` and the keys it makes
+# (src/signing_keys.ritz): a chain harland's verifier takes, in files only
+# their owner reads, never written over others.
 
+import ritzlib.fs { discard_tree, is_file, mkdir_all, path_exists, stat }
+import ritzlib.gvec { Vec }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
-import src.signing_keys { KeyPaths, key_paths }
+import ritzlib.testlib { Captured, expect_exec, expect_read, expect_write, sandbox_path }
+import cryptosec.ed25519 { Ed25519SecretKey }
+import svc.pkg_chain {
+    Policy, RootRecord, TrustedRoots, Verified, decode_root, parse_key_file, sign_index,
+    trusted_roots_new, verify,
+}
+import src.signing_keys { KeyError, KeyPaths, key_paths }
+
+const NOW: u64 = 1800000000
+const YEAR: u64 = 31536000
+const PERMISSIONS: i32 = 511
+const OWNER_FILE: i32 = 384             # 0600
+const OWNER_DIR: i32 = 448              # 0700
+const INDEX: StrView = "name = \"hello\"\n"
+const RZ: StrView = "build/debug/rz"
+
+# A home directory of the test's own, removed when it goes.
+struct Home
+    dir: String
+
+impl Drop for Home
+    fn drop(self: @&Home)
+        discard_tree(self.dir.as_view())
+
+[[test_helper]]
+fn home(name: StrView) -> Home
+    let dir: String = sandbox_path("rz_keys", name)
+    discard_tree(dir.as_view())
+    assert mkdir_all(dir.as_view()).is_ok(), "the home is made"
+    Home { dir: dir }
+
+[[test_helper]]
+fn made(paths: @KeyPaths) -> RootRecord
+    match paths.make_keys(NOW)
+        Ok(root) => root
+        Err(e) =>
+            eprint("refused: {e.describe().as_view()}\n")
+            unreachable("the keys are made")
+
+[[test_helper]]
+fn refusal(got: Result<RootRecord, KeyError>) -> String
+    match got
+        Ok(_) =>
+            assert false, "it is refused"
+            string_new()
+        Err(e) => e.describe()
+
+fn permissions(path: StrView) -> i32
+    match stat(path)
+        Ok(st) => st.type_mode() & PERMISSIONS
+        Err(_) => 0
 
 [[test]]
 fn test_key_paths_are_under_the_users_config() -> i32
@@ -12,4 +68,131 @@ fn test_key_paths_are_under_the_users_config() -> i32
     assert paths.root_pub.eq("/home/guest/.config/rz/keys/root.pub")
     assert paths.release_key.eq("/home/guest/.config/rz/keys/release.key")
     assert paths.release_cert.eq("/home/guest/.config/rz/keys/release.cert")
+    0
+
+# What `paths`' release key signs at `at`, checked against their root with no
+# DEV chain allowed: the reason it is refused, or "".
+[[test_helper]]
+fn chain_refusal(paths: @KeyPaths, at: u64) -> String
+    let key_text: String = expect_read(paths.release_key.as_view())
+    let cert: String = expect_read(paths.release_cert.as_view())
+    let root: String = expect_read(paths.root_pub.as_view())
+    let key: Ed25519SecretKey = parse_key_file(key_text.as_view()).unwrap()
+    let cert_bytes: [u8] = cert.as_view().as_bytes()
+    let signed: Vec<u8> = sign_index(cert_bytes, @key, INDEX.as_bytes(), NOW).unwrap()
+    var roots: TrustedRoots = trusted_roots_new()
+    assert roots.add(root.as_view().as_bytes()).is_ok(), "the root record holds"
+    let policy: Policy = Policy { allow_dev: false, now: at, min_sequence: 1 }
+    match verify(span_from_vec<u8>(@signed), @roots, policy)
+        Ok(_) => string_new()
+        Err(e) => string_from(e.name())
+
+[[test]]
+fn test_make_keys_makes_a_release_chain_good_for_a_year() -> i32
+    let h: Home = home("chain")
+    let paths: KeyPaths = key_paths(h.dir.as_view())
+    let root: RootRecord = made(@paths)
+    assert not root.is_dev(), "a normal root"
+    assert root.created == NOW
+    assert chain_refusal(@paths, NOW).is_empty(), "good from now"
+    assert chain_refusal(@paths, NOW + YEAR - 1).is_empty(), "to the year's last second"
+    assert chain_refusal(@paths, NOW + YEAR).eq("cert-expired")
+    let root_text: String = expect_read(paths.root_key.as_view())
+    let public: [32]u8 = parse_key_file(root_text.as_view()).unwrap().public().to_bytes()
+    let public_bytes: [u8] = @public
+    let recorded: [u8] = @root.key
+    assert public_bytes.eq(@recorded), "root.key is the root's"
+    0
+
+[[test]]
+fn test_make_keys_keeps_them_from_everyone_else() -> i32
+    let h: Home = home("modes")
+    let paths: KeyPaths = key_paths(h.dir.as_view())
+    let _ = made(@paths)
+    assert permissions(paths.root_key.as_view()) == OWNER_FILE
+    assert permissions(paths.root_pub.as_view()) == OWNER_FILE
+    assert permissions(paths.release_key.as_view()) == OWNER_FILE
+    assert permissions(paths.release_cert.as_view()) == OWNER_FILE
+    assert permissions(paths.dir.as_view()) == OWNER_DIR
+    0
+
+[[test]]
+fn test_each_home_gets_keys_of_its_own() -> i32
+    let a: Home = home("a")
+    let b: Home = home("b")
+    let first: String = made(@key_paths(a.dir.as_view())).fingerprint()
+    let second: String = made(@key_paths(b.dir.as_view())).fingerprint()
+    assert not first.eq(second.as_view())
+    0
+
+[[test]]
+fn test_make_keys_never_replaces_a_key_and_leaves_nothing_half_made() -> i32
+    let h: Home = home("twice")
+    let paths: KeyPaths = key_paths(h.dir.as_view())
+    let first: String = made(@paths).fingerprint()
+    let why: String = refusal(paths.make_keys(NOW))
+    assert why.as_view().ends_with("root.key exists; no key is made over another")
+    assert paths.read_root().unwrap().fingerprint().eq(first.as_view()), "the first stays"
+
+    let other: Home = home("half")
+    let there: KeyPaths = key_paths(other.dir.as_view())
+    assert mkdir_all(there.dir.as_view()).is_ok()
+    expect_write(there.release_cert.as_view(), "mine")
+    let half: String = refusal(there.make_keys(NOW))
+    assert half.as_view().ends_with("release.cert exists; no key is made over another")
+    assert not path_exists(there.root_key.as_view()), "what it wrote is gone"
+    assert not path_exists(there.root_pub.as_view())
+    assert not path_exists(there.release_key.as_view())
+    assert expect_read(there.release_cert.as_view()).eq("mine"), "what was there is not"
+    0
+
+[[test]]
+fn test_read_root_names_missing_keys_and_a_bad_record() -> i32
+    let h: Home = home("read")
+    let paths: KeyPaths = key_paths(h.dir.as_view())
+    let none: String = refusal(paths.read_root())
+    assert none.as_view().starts_with("no signing keys in ")
+    assert none.as_view().ends_with(": `rz key init` makes them")
+    assert mkdir_all(paths.dir.as_view()).is_ok()
+    expect_write(paths.root_pub.as_view(), "not a root")
+    assert refusal(paths.read_root()).eq("truncated: root record is cut short")
+    0
+
+[[test]]
+fn test_make_keys_says_where_it_can_not_write() -> i32
+    let h: Home = home("file")
+    var blocked: String = string_from(h.dir.as_view())
+    blocked.push_str("/.config")
+    expect_write(blocked.as_view(), "a file")
+    let paths: KeyPaths = key_paths(h.dir.as_view())
+    let why: String = refusal(paths.make_keys(NOW))
+    assert why.as_view().contains("/.config/rz/keys: "), "the directory it could not make"
+    0
+
+# `rz key <word>` with `h` as HOME.
+[[test_helper]]
+fn rz_key(h: @Home, word: StrView) -> Captured
+    var env: String = string_from("HOME=")
+    env.push_str(h.dir.as_view())
+    let args: [2]StrView = ["key", word]
+    let envs: [1]StrView = [env.as_view()]
+    expect_exec(RZ, @args, @envs, "".as_bytes())
+
+[[target_os = "linux"]]
+[[test]]
+fn test_rz_key_show_prints_the_fingerprint_init_made() -> i32
+    let h: Home = home("cli")
+    let early: Captured = rz_key(@h, "show")
+    assert early.status.exit_code == 1 and early.says("no signing keys in "), "nothing to show yet"
+    let init: Captured = rz_key(@h, "init")
+    assert init.status.exit_code == 0, "the keys are made"
+    let paths: KeyPaths = key_paths(h.dir.as_view())
+    var line: String = paths.read_root().unwrap().fingerprint()
+    assert init.says(line.as_view()), "init names the root"
+    line.push('\n')
+    let show: Captured = rz_key(@h, "show")
+    assert show.status.exit_code == 0
+    assert show.output().as_strview().eq(line.as_view()), "the fingerprint and nothing else"
+    assert rz_key(@h, "init").status.exit_code == 1, "a second init is refused"
+    assert rz_key(@h, "burn").status.exit_code == 2, "no such word"
     0
