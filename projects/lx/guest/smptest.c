@@ -6,6 +6,11 @@
  *   smp: futex N A B         N futex round trips between vCPUs A and B
  *   smp: shootdown ok        a page made read-only by one thread stops the
  *                            other vCPU's writes before mprotect returns
+ *   smp: truncate ok         a process reading a memfd page on another vCPU
+ *                            gets SIGBUS once ftruncate drops the page, and
+ *                            reads it no more after ftruncate returns
+ *   smp: fork ok             a thread's writes after its process forked on
+ *                            another vCPU reach none of FORKS children
  *   smp: workers C:M ...     after each timed run: each worker's vCPU and
  *                            its own time in ms
  *   smp: spread A B C D      the four workers ran on vCPUs A, B, C, D
@@ -48,6 +53,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <linux/futex.h>
@@ -86,6 +92,10 @@ static void start(pthread_t *th, void *(*fn)(void *), void *arg) {
 
 static void join(pthread_t th) {
     if (pthread_join(th, 0)) fail("pthread_join");
+}
+
+static void burn(unsigned long loops) {
+    for (unsigned long i = 0; i < loops; i++) __asm__ volatile("" ::: "memory");
 }
 
 /* --- ping-pong: two workers on two vCPUs hand a futex word back and forth. */
@@ -183,6 +193,137 @@ static void shootdown(void) {
     printf("smp: shootdown ok\n");
 }
 
+/* --- truncate: a reader in another process, never in the kernel, must lose
+ * its TLB entry for a memfd page before ftruncate returns and lets the page
+ * be used again. */
+
+#define PATTERN 0x5a5a5a5a5a5a5a5aUL
+#define REUSED 64
+
+struct report {
+    atomic_ulong reads;
+    atomic_int cpu;
+};
+
+static const struct timespec SETTLE = {0, 50 * 1000 * 1000};
+
+static void on_bus(int sig) {
+    (void)sig;
+    _exit(0);
+}
+
+static void *shared(size_t size, int fd) {
+    void *p = mmap(0, size, PROT_READ | PROT_WRITE, fd < 0 ? MAP_SHARED | MAP_ANONYMOUS : MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED) fail("mmap");
+    return p;
+}
+
+static void truncated(void) {
+    struct report *seen = shared(4096, -1);
+    atomic_store(&seen->cpu, -1);
+    int fd = memfd_create("smp", 0);
+    if (fd < 0 || ftruncate(fd, 4096) != 0) fail("memfd");
+    volatile unsigned long *word = shared(4096, fd);
+    *word = PATTERN;
+    pid_t child = fork();
+    if (child < 0) fail("fork");
+    if (child == 0) {
+        if (signal(SIGBUS, on_bus) == SIG_ERR) _exit(2);
+        if (*word != PATTERN) _exit(3);
+        atomic_store(&seen->cpu, cpu_now());
+        for (;;) {
+            if (*word != PATTERN) _exit(4);
+            atomic_fetch_add(&seen->reads, 1);
+        }
+    }
+    while (atomic_load(&seen->reads) < WRITES_BEFORE) {}
+    if (atomic_load(&seen->cpu) == cpu_now()) fail("the reader on the truncater's vCPU");
+    if (ftruncate(fd, 0) != 0) fail("ftruncate");
+    unsigned long first = atomic_load(&seen->reads);
+    memset(shared(REUSED * 4096, -1), 0xa5, REUSED * 4096);
+    nanosleep(&SETTLE, 0);
+    /* One read made before the page went may be counted after. */
+    if (atomic_load(&seen->reads) > first + 1) {
+        kill(child, SIGKILL);
+        fail("a read of a truncated page after ftruncate returned");
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child) fail("waitpid");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("the reader did not end by SIGBUS");
+    printf("smp: truncate ok\n");
+}
+
+/* --- fork: a thread that writes on another vCPU while its process forks
+ * must write to its own copy of the page from then on. The parent stores
+ * nothing until the child is done: its first store would copy a page, whose
+ * shootdown would hide a missing one. A host tick on the writer's vCPU hides
+ * it too, so only some of the FORKS rounds can catch one. */
+
+#define FORKS 100
+#define FORK_SPINS 1000000UL
+
+struct outcome {
+    atomic_int done;
+    atomic_int leaked;
+};
+
+static atomic_ulong *counter;
+static atomic_int counting;
+
+static void *count(void *arg) {
+    (void)arg;
+    atomic_store(&writer_cpu, cpu_now());
+    while (atomic_load(&counting)) atomic_fetch_add(counter, 1);
+    return 0;
+}
+
+/* fork; the parent then waits for *done in registers alone. */
+static long fork_and_watch(atomic_int *done) {
+    long pid = SYS_fork;
+    __asm__ volatile(
+        "syscall\n"
+        "testq %%rax, %%rax\n"
+        "jle 2f\n"
+        "1: pause\n"
+        "cmpl $0, (%1)\n"
+        "je 1b\n"
+        "2:\n"
+        : "+a"(pid)
+        : "r"(done)
+        : "rcx", "r11", "cc", "memory");
+    return pid;
+}
+
+static void forked(void) {
+    pthread_t th;
+    struct outcome *seen = shared(4096, -1);
+    counter = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (counter == MAP_FAILED) fail("mmap");
+    atomic_store(&counting, 1);
+    start(&th, count, 0);
+    while (atomic_load(counter) < WRITES_BEFORE) {}
+    if (atomic_load(&writer_cpu) == cpu_now()) fail("the counter on main's vCPU");
+    for (int r = 0; r < FORKS; r++) {
+        unsigned long before = atomic_load(counter);
+        while (atomic_load(counter) < before + WRITES_BEFORE) {}
+        atomic_store(&seen->done, 0);
+        long child = fork_and_watch(&seen->done);
+        if (child < 0) fail("fork");
+        if (child == 0) {
+            unsigned long first = atomic_load(counter);
+            burn(FORK_SPINS);
+            if (atomic_load(counter) != first) atomic_fetch_add(&seen->leaked, 1);
+            atomic_store(&seen->done, 1);
+            _exit(0);
+        }
+        if (waitpid((pid_t)child, 0, 0) != child) fail("waitpid");
+    }
+    atomic_store(&counting, 0);
+    join(th);
+    if (atomic_load(&seen->leaked)) fail("a thread's write after fork reached the child");
+    printf("smp: fork ok\n");
+}
+
 /* --- work: WORKERS CPU-bound workers at once, timed. */
 
 static int worker_cpu[WORKERS];
@@ -238,10 +379,6 @@ static void work(long vcpus) {
 static atomic_int idle_go;
 static atomic_int idle_woke;
 
-static void burn(unsigned long loops) {
-    for (unsigned long i = 0; i < loops; i++) __asm__ volatile("" ::: "memory");
-}
-
 static void *sleeper(void *arg) {
     (void)arg;
     if (cpu_now() == 0) fail("the sleeper on main's vCPU");
@@ -276,7 +413,8 @@ static void idle(void) {
 /* --- slice: the slice timer is armed while one of two threads runs, and
  * runs out while both are blocked and their vCPU sleeps. Each then spins
  * until it has seen the other run, with nothing but the next slice to stop
- * it. */
+ * it. Main keeps to vCPU 0 and they to vCPU 1: an idle vCPU takes a thread
+ * that waits behind another. */
 
 #define SLICE_ROUNDS 100
 
@@ -284,9 +422,17 @@ static atomic_int slice_go;
 static atomic_int slice_blocked;
 static atomic_int slice_ran[2];
 
+static void keep_to(int cpu) {
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    if (sched_setaffinity(0, sizeof one, &one) != 0) fail("sched_setaffinity");
+    if (cpu_now() != cpu) fail("a thread off the vCPU it keeps to");
+}
+
 static void *slicer(void *arg) {
     int me = (int)(long)arg;
-    if (cpu_now() == 0) fail("a slice thread on main's vCPU");
+    keep_to(1);
     for (int r = 1; r <= SLICE_ROUNDS; r++) {
         atomic_fetch_add(&slice_blocked, 1);
         while (atomic_load(&slice_go) < r) futex_wait(&slice_go, r - 1);
@@ -296,15 +442,10 @@ static void *slicer(void *arg) {
     return 0;
 }
 
-static void *bystander(void *arg) {
-    (void)arg;
-    return 0;
-}
-
 static void slice(void) {
-    pthread_t skip, th[2];
+    pthread_t th[2];
+    keep_to(0);
     start(&th[0], slicer, (void *)0L);
-    start(&skip, bystander, 0);         /* takes main's vCPU, the next in turn */
     start(&th[1], slicer, (void *)1L);
     for (int r = 1; r <= SLICE_ROUNDS; r++) {
         while (atomic_load(&slice_blocked) != 2 * r) {}
@@ -312,7 +453,6 @@ static void slice(void) {
         atomic_store(&slice_go, r);
         syscall(SYS_futex, &slice_go, FUTEX_WAKE_PRIVATE, 2, 0, 0, 0);
     }
-    join(skip);
     join(th[0]);
     join(th[1]);
     printf("smp: slice %d\n", SLICE_ROUNDS);
@@ -351,6 +491,8 @@ int main(int argc, char **argv) {
     if (vcpus != WORKERS) fail("vCPU count");
     ping_pong();
     shootdown();
+    truncated();
+    forked();
     work(vcpus);
     spread();
     printf("smp: done\n");

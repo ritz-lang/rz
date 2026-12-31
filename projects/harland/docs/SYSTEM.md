@@ -226,9 +226,10 @@ own CPU (`vm-runner` boot test: two siblings on two APs take turns by IPI).
 way (`lx run --net vf`, `tools/test_lx_vf_boot.sh`).
 lx runs each of its vCPUs this way, all at once when each has a runner CPU of its own:
 a new thread takes the next vCPU, and lxk's page-table changes reach a sibling running
-the same tables by IPI before the call returns (the lx suite's `smp`: four threads on
-four vCPUs, a futex ping-pong, an mprotect against a writer on another vCPU; an idle
-vCPU makes no exits).
+the changed tables by IPI before the call returns, another process's too when a memfd it
+maps is truncated (the lx suite's `smp`: four threads on four vCPUs, a futex ping-pong,
+an mprotect, an ftruncate and a fork, each against a task on another vCPU; an idle vCPU
+makes no exits).
 
 ## 2. Isolation and capabilities
 

@@ -4605,7 +4605,7 @@ fn drop_user_page(raw: u64)
 fn unmap_leaf(leaf: LeafRef, va: u64)
     let raw: u64 = atomic_xchg(leaf_word(leaf), 0)
     drop_local(va)
-    var siblings = SiblingTlbs { tables: read_cr3() }
+    var siblings = SiblingTlbs { tables: Some(read_cr3()) }
     batch_unmapped(@&g_shoot, raw, @&siblings)
 
 # Unmap the shared pages at `start`, which a new mapping takes the place
@@ -5985,7 +5985,7 @@ fn linux_membarrier(cmd: u64, flags: u64) -> i64
                 Barrier.Answer(v) => v
                 Barrier.Expedite =>
                     bump_changes()
-                    shoot_down(read_cr3())
+                    shoot_down(Some(read_cr3()))
                     0
         Err(e) =>
             match e
@@ -6855,7 +6855,7 @@ fn write_cr3(value: u64)
 fn invlpg(va: u64)
     drop_local(va)
     bump_changes()
-    shoot_down(read_cr3())
+    shoot_down(Some(read_cr3()))
 
 # Drop page `va` from this vCPU's TLB only.
 fn drop_local(va: u64)
@@ -6882,9 +6882,10 @@ fn bump_changes()
 var g_shoot: ShootBatch
 var g_shoot_tables: ShootBatch
 
-# The other vCPUs' TLBs for `tables`, as g_shoot's flush reaches them.
+# The other vCPUs' TLBs for `tables`, or for any tables when None, as
+# g_shoot's flush reaches them.
 struct SiblingTlbs
-    tables: u64
+    tables: Option<u64>
 
 impl TlbShooter for SiblingTlbs
     fn flush_others(self: @&SiblingTlbs)
@@ -6903,7 +6904,7 @@ impl TlbShooter for SiblingTables
     fn flush_others(self: @&SiblingTables)
         bump_changes()
         write_cr3(self.tables)
-        shoot_down(self.tables)
+        shoot_down(Some(self.tables))
 
     fn release(self: @&SiblingTables, raw: u64)
         release_table(raw & PTE_ADDR)
@@ -6916,7 +6917,7 @@ fn defer_invlpg(va: u64)
 
 # Shoot down what g_shoot holds, then let go of its pages.
 fn flush_shoot()
-    var siblings = SiblingTlbs { tables: read_cr3() }
+    var siblings = SiblingTlbs { tables: Some(read_cr3()) }
     batch_flush(@&g_shoot, @&siblings)
 
 # Where vCPU `cpu` records how many of g_pt_changes its TLB has seen.
@@ -6925,11 +6926,11 @@ fn tlb_seen_of(cpu: i64) -> *u64
         Some(page) => (page + PC_TLB_SEEN) as *u64
         None => unreachable("every vCPU below VCPU_MAX has a page")
 
-# Wait until no other vCPU runs ring 3 on `tables` with a TLB older than
-# lxk's last change. Each one that does gets TLB_VECTOR, whose stub
-# (tlb_entry) reloads CR3 and records the change it has seen without the
+# Wait until no other vCPU runs ring 3 on `tables` (on any, when None) with
+# a TLB older than lxk's last change. Each one that does gets TLB_VECTOR,
+# whose stub (tlb_entry) reloads CR3 and records the change it has seen without the
 # kernel lock, so the task there runs on and never waits out this call.
-fn shoot_down(tables: u64)
+fn shoot_down(tables: Option<u64>)
     if not concurrent()
         return
     let changes: u64 = g_pt_changes
@@ -6944,11 +6945,13 @@ fn shoot_down(tables: u64)
                     asm x86_64:
                         pause
 
-# True when the vCPU of `page` runs ring 3 on `tables` with a TLB that has
-# seen fewer than `changes`.
-fn stale_in_user(page: u64, tables: u64, changes: u64) -> bool
+# True when the vCPU of `page` runs ring 3 on `tables` (on any, when None)
+# with a TLB that has seen fewer than `changes`.
+fn stale_in_user(page: u64, tables: Option<u64>, changes: u64) -> bool
     let running: u64 = atomic_load((page + PC_TABLES) as *u64)
-    running == tables and atomic_load((page + PC_TLB_SEEN) as *u64) < changes
+    if running == 0 or running != tables.unwrap_or(running)
+        return false
+    atomic_load((page + PC_TLB_SEEN) as *u64) < changes
 
 # Bring this vCPU's TLB up to g_pt_changes. `page` is its own.
 fn tlb_catch_up(page: u64)
@@ -9574,6 +9577,9 @@ fn linux_fork(ask: ForkAsk) -> i64
             fresh = clone_level(old & PTE_ADDR, 0)
             tables_changed()
             write_cr3(old)
+            # The parent's other threads lose their writable entries to the
+            # pages now shared before the child runs.
+            shoot_down(Some(old))
             if fresh == 0
                 return ENOMEM
             seat_supervisor(PT_GPA, fresh)
@@ -16824,6 +16830,8 @@ fn shrink_memory(root: u64, size: u64, owner: Option<i64>)
             if not kept
                 pte_store(root, top, 0)
                 free_cow(table)
+    var every = SiblingTlbs { tables: None }
+    batch_flush(@&g_shoot, @&every)
 
 fn release_object(id: i64) -> bool
     let object: Option<Obj> = g_objs.get(id)
@@ -16855,12 +16863,17 @@ fn give_back(obj: Obj)
         Uring | Mqueue | Event | Timer | Signal => pass
 
 # A file's hold on its page `gpa`, at offset `off`, dropped: the mappings
-# of memfd `owner` fault with SIGBUS on it from now on.
+# of memfd `owner` fault with SIGBUS on it from now on. A page one of them
+# held waits in g_shoot for a shootdown on every address space.
 fn drop_file_page(owner: Option<i64>, off: u64, gpa: u64)
-    match owner
+    let was_mapped: bool = match owner
         Some(id) => bus_mappings(id, off, gpa)
-        None => pass
-    drop_user_page(gpa)
+        None => false
+    if was_mapped
+        var every = SiblingTlbs { tables: None }
+        batch_unmapped(@&g_shoot, gpa, @&every)
+    else
+        drop_user_page(gpa)
 
 # `file`'s hold on its pages dropped and its index freed.
 fn release_memory(file: MemoryFile)
@@ -16869,8 +16882,10 @@ fn release_memory(file: MemoryFile)
         free_cow(file.root)
 
 # Memfd `id`'s page `gpa`, at file offset `off`, is past its end: every
-# mapping of it faults with SIGBUS from now on.
-fn bus_mappings(id: i64, off: u64, gpa: u64)
+# mapping of it faults with SIGBUS from now on, on this vCPU at once and on
+# the others after a shootdown. True when it had a mapping.
+fn bus_mappings(id: i64, off: u64, gpa: u64) -> bool
+    var was_mapped: bool = false
     for i in 0..g_maps.capacity()
         let map: Mapping = match g_maps.row(i)
             Some(found) => found
@@ -16884,9 +16899,9 @@ fn bus_mappings(id: i64, off: u64, gpa: u64)
         if not user_leaf(leaf.raw) or (leaf.raw & PTE_ADDR) != gpa
             continue
         pte_store(leaf.table, leaf.slot, past_eof(leaf.raw))
-        if map.space == space_of(read_cr3())
-            invlpg(va)
-        tables_changed()
+        drop_local(va)
+        was_mapped = true
+    was_mapped
 
 fn memory_io(id: i64, opened: MemoryFile, va: u64, count: u64, writing: bool) -> i64
     var file: MemoryFile = opened
