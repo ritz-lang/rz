@@ -1334,7 +1334,7 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         'PRISM_STAGES="ps2 split resize apps" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        'PRISM_STAGES="vga elevate doom prismd" bash projects/indium/tools/test_prism_boot.sh',
+        'PRISM_STAGES="vga elevate update doom prismd" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/prismd" SKIP_BUILD=1 '
         "bash projects/harland/tools/boot_suite.sh prismd",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
@@ -4138,7 +4138,7 @@ BOOT_STAGE_BOOTS = [
     'Boot into Prism (the session, no serial console)',
     'Boot into Prism (the session with COM1 on a file)',
     "Boot into Prism (the PS/2 session, the M1.5 split session, a live resize, and the app checks in one login)",
-    "Boot into Prism (VGA fallback, sudo through the trusted prompt, DOOM and prismd)",
+    "Boot into Prism (VGA fallback, sudo and a system update through the trusted prompt, DOOM and prismd)",
     "Boot into Prism (prismd's clients jamz, jamz-window, imgview, richtext and vidz, a result per test)",
     'Boot into Prism (/home across a reboot, vkcube and panda)',
     'Boot into Prism (the prism-image rebuild and dash)',

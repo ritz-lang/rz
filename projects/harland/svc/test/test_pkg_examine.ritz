@@ -1,0 +1,174 @@
+# Host tests for looking at a signed package before it is installed
+# (src/pkg_examine.ritz), on a machine whose system is a dataset on a RAM disk
+# (test/support/kernel_system.ritz).
+
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_new }
+import ritzlib.strview { StrView }
+import squeeze.tar_fixture { TarBuilder }
+import pkg_archive { DescribedIndex, SignedMember, read_index, read_signed_dir }
+import pkg_examine { Examined, examine }
+import pkg_index { FileMode }
+import pkg_install { InstallError, Trust, trust_of }
+import pkg_installed { INSTALLED_PATH }
+import test.support.kernel_system { KernelSystem, SystemFile, kernel_system }
+import test.support.packages {
+    NOW, REGULAR, TestArchive, TestPackage, archive_of, key_fixture, package_new,
+}
+
+const TOOL: StrView = "/bin/authd"
+const MANIFEST: StrView = "/etc/services/authd.toml"
+const DEV_ROOT: StrView = "/etc/keys/dev/root.pub"
+
+# What says authd's release 3 is installed.
+fn record() -> String
+    var out: String = string_new()
+    out.push_str("[[package]]\nname = \"authd\"\nversion = \"0.1\"\n")
+    out.push_str("sequence = 3\nfiles = [\"/bin/authd\"]\n")
+    out
+
+# A machine that trusts the DEV root and has an authd, recorded as release 3
+# when `recorded`.
+[[test_helper]]
+fn machine(recorded: bool) -> KernelSystem
+    let root: String = key_fixture("root.pub")
+    let text: String = record()
+    let files: [3]SystemFile = [
+        SystemFile { path: TOOL, text: "old authd" },
+        SystemFile { path: DEV_ROOT, text: root.as_view() },
+        SystemFile { path: INSTALLED_PATH, text: text.as_view() },
+    ]
+    let all: [SystemFile] = @files
+    kernel_system(if recorded then all else all[0..2])
+
+# Release `sequence` of authd, signed: a new binary and a manifest.
+[[test_helper]]
+fn authd(sequence: i64) -> TestPackage
+    var p: TestPackage = package_new("authd", sequence)
+    p.add(TOOL, "new authd", FileMode.Exec)
+    p.add(MANIFEST, "name = \"authd\"\n", FileMode.Data)
+    p.sign()
+    p
+
+[[test_helper]]
+fn looked_at(m: @&KernelSystem, p: @TestPackage) -> Result<Examined, InstallError>
+    let archive: TestArchive = p.archived()
+    let trust: Trust = trust_of<KernelSystem>(m)?
+    let found: DescribedIndex = match read_index(archive.path.as_view(), @trust, NOW)
+        Ok(read) => read
+        Err(_) => unreachable("the index reads")
+    examine<KernelSystem>(m, @trust, found)
+
+# What installing `p` on `m` would replace, nothing changed.
+[[test_helper]]
+fn examined(m: @&KernelSystem, p: @TestPackage) -> Examined
+    let before: String = m.tree_text("")
+    let found: Examined = match looked_at(m, p)
+        Ok(e) => e
+        Err(_) => unreachable("the package is one that could be installed")
+    assert not m.has_staged(), "no clone was made"
+    assert m.tree_text("").eq(before.as_view()), "the running system is as it was"
+    found
+
+[[test]]
+fn test_a_newer_release_of_a_recorded_package_needs_no_approval() -> i32
+    var m: KernelSystem = machine(true)
+    let newer: TestPackage = authd(7)
+    let up: Examined = examined(@&m, @newer)
+    assert up.index.name.eq("authd") and up.index.sequence == 7
+    assert up.installed.unwrap_or(0) == 3
+    assert up.unrecorded.len() == 0, "its own binary, and a manifest that is new"
+    assert not up.needs_approval()
+    assert up.is_dev(), "the fixture's key is a development one"
+    assert up.index.file_at(MANIFEST).is_some() and up.index.file_at("/bin/ls").is_none()
+    0
+
+[[test]]
+fn test_the_same_or_an_older_release_needs_approval() -> i32
+    var m: KernelSystem = machine(true)
+    let same: TestPackage = authd(3)
+    let older: TestPackage = authd(1)
+    assert examined(@&m, @same).needs_approval(), "the same release again"
+    assert examined(@&m, @older).is_older()
+    0
+
+[[test]]
+fn test_replacing_a_file_no_package_put_there_needs_approval() -> i32
+    var m: KernelSystem = machine(false)
+    let p: TestPackage = authd(7)
+    let first: Examined = examined(@&m, @p)
+    assert first.installed.is_none() and not first.is_older(), "no release there"
+    assert first.unrecorded.len() == 1 and first.unrecorded[0].eq(TOOL)
+    assert first.needs_approval()
+    0
+
+[[test]]
+fn test_a_lookup_that_fails_is_not_an_absent_file() -> i32
+    var m: KernelSystem = machine(true)
+    m.fail_lookups()
+    let p: TestPackage = authd(7)
+    match looked_at(@&m, @p)
+        Ok(_) =>
+            assert false, "what it replaces is not known"
+        Err(why) =>
+            match why
+                Lookup(_, _) => pass
+                _ =>
+                    assert false, "for the lookup"
+    0
+
+[[test]]
+fn test_the_installed_release_as_signed_changes_nothing() -> i32
+    var m: KernelSystem = machine(true)
+    var p: TestPackage = package_new("authd", 3)
+    p.add(TOOL, "old authd", FileMode.Exec)
+    p.sign()
+    let same: Examined = examined(@&m, @p)
+    assert same.intact and not same.needs_approval()
+    0
+
+# What reading `dir`'s files from `archive`, an authd package, is refused for.
+[[test_helper]]
+fn refused(archive: @TestArchive, up: @Examined, dir: StrView) -> String
+    match read_signed_dir(archive.path.as_view(), @up.index, dir)
+        Ok(_) =>
+            assert false, "not the files signed"
+            string_new()
+        Err(why) => why.describe()
+
+[[test]]
+fn test_a_directorys_files_read_only_as_they_were_signed() -> i32
+    var m: KernelSystem = machine(true)
+    var p: TestPackage = authd(7)
+    let up: Examined = examined(@&m, @p)
+    let good: TestArchive = p.archived()
+    match read_signed_dir(good.path.as_view(), @up.index, "/bin")
+        Ok(files) =>
+            assert files.len() == 1 and files[0].path.eq(TOOL) and files[0].text.eq("new authd")
+        Err(_) =>
+            assert false, "the file reads"
+    assert read_signed_dir("/nowhere", @up.index, "/etc/none").unwrap().len() == 0
+    p.give(TOOL, "other bytes")
+    let bad: TestArchive = p.archived()
+    assert refused(@bad, @up, "/bin").eq("/bin/authd is not the file signed")
+    0
+
+[[test]]
+fn test_a_directorys_files_come_before_anything_unsigned() -> i32
+    var m: KernelSystem = machine(true)
+    let p: TestPackage = authd(7)
+    let up: Examined = examined(@&m, @p)
+    var padded: TarBuilder = TarBuilder.new()
+    p.add_index_to(@&padded)
+    padded.add("files/share/padding", REGULAR, "", "not in the index")
+    p.add_files_to(@&padded)
+    padded.end()
+    let odd: TestArchive = archive_of("padded", padded.view())
+    assert refused(@odd, @up, "/bin").eq("member 2 is not in the signed index")
+    var short: TarBuilder = TarBuilder.new()
+    p.add_index_to(@&short)
+    short.end()
+    let cut: TestArchive = archive_of("short", short.view())
+    assert refused(@cut, @up, "/bin").as_view().starts_with("/bin/authd")
+    0

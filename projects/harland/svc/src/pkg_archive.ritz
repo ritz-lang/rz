@@ -12,18 +12,19 @@ import ritzlib.confined { ConfineError, ConfinedRoot }
 import ritzlib.errno { Errno }
 import ritzlib.fd { Fd, fd_open }
 import ritzlib.fs { mode_is_file, path_dirname }
-import ritzlib.gvec { Vec, vec_zeroed }
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
 import ritzlib.hashmap { HashMap, hashmap_new }
 import ritzlib.int_ops { int_min }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
 import ritzlib.sha256 { sha256_digest }
-import ritzlib.string { String, string_new }
+import ritzlib.string { String, string_from, string_new }
 import ritzlib.strview { StrView }
 import ritzlib.sys { O_NONBLOCK, O_RDONLY, Stat }
 import squeeze.tar { TAR_BLOCK, TarEntry, TarError, TarKind, TarReader }
-import pkg_index { PackageIndex }
-import pkg_install { FILES_DIR, INDEX_NAME, InstallError, Trust }
+import pkg_chain { ReleaseCert }
+import pkg_index { PackageFile, PackageIndex }
+import pkg_install { FILES_DIR, INDEX_NAME, InstallError, Trust, is_signed }
 import svc_trust { MAX_SIGNATURE_BYTES }
 
 # The largest archive read: it is held in memory while it is unpacked.
@@ -66,10 +67,12 @@ impl ArchiveError
                 format_into(@&out, "member {n} was not unpacked: {e.describe().as_view()}")
         out
 
-# An archive's verified index, and the SHA-256 of the signed envelope it came
-# in, which tells this very package from any other.
+# An archive's verified index, the cert it was signed under, and the SHA-256
+# of the signed envelope it came in, which tells this very package from any
+# other.
 pub struct DescribedIndex
     index: PackageIndex
+    cert: ReleaseCert
     digest: [32]u8
 
 # An archive an install may take: the file, and the DescribedIndex digest the
@@ -87,8 +90,68 @@ pub fn read_index(path: StrView, trust: @Trust, now_s: u64) -> Result<DescribedI
     let signed: TarEntry = index_member(head[0..head.len()])?
     let digest: [32]u8 = sha256_digest(signed.data)
     match trust.verified(signed.data, now_s)
-        Ok(found) => Ok(DescribedIndex { index: found.index, digest: digest })
+        Ok(found) => Ok(DescribedIndex { index: found.index, cert: found.cert, digest: digest })
         Err(why) => Err(ArchiveError.Index(why))
+
+# A file of a package, read from its archive as it was signed.
+pub struct SignedMember
+    path: String                # where it installs
+    text: String
+
+# The files of the verified `index` that install in directory `dir`, read from
+# its archive at `path` in one pass: HashMismatch for any but the ones signed.
+# Nothing is unpacked.
+pub fn read_signed_dir(
+    path: StrView, index: @PackageIndex, dir: StrView,
+) -> Result<Vec<SignedMember>, ArchiveError>
+    var found: Vec<SignedMember> = vec_new<SignedMember>()
+    let wanted: Vec<@PackageFile> = files_in(index, dir)
+    if wanted.len() == 0
+        return Ok(found)
+    var archive: ArchiveFile = open_archive(path)?
+    defer archive.fd.close_quiet()
+    var bytes: Vec<u8> = vec_zeroed<u8>(archive.size)
+    archive.fill(bytes[0..archive.size])?
+    var reader: TarReader = TarReader.new(bytes[0..archive.size])
+    var met: HashMap<StrView, bool> = names_of(index)
+    var place: i64 = 0
+    while found.len() < wanted.len()
+        let entry: TarEntry = match next_member(@&reader)?
+            Some(next) => next
+            None => return Err(ArchiveError.Index(absent(@wanted, @met)))
+        place += 1
+        if place == 1
+            continue
+        check_member(@entry, place, @&met)?
+        let name: StrView = entry.path.as_view().skip(FILES_DIR.len)
+        if not path_dirname(name).eq(dir)
+            continue
+        match index.file_at(name)
+            Some(file) =>
+                if not is_signed(file, entry.data)
+                    return Err(ArchiveError.Index(InstallError.HashMismatch(file.path.clone())))
+            None => return Err(ArchiveError.NotNamed(place))
+        var text: String = string_new()
+        text.push_span(entry.data)
+        found.push(SignedMember { path: string_from(name), text: text })
+    Ok(found)
+
+fn files_in(index: @PackageIndex, dir: StrView) -> Vec<@PackageFile>
+    var files: Vec<@PackageFile> = vec_new<@PackageFile>()
+    for i in 0..index.files.len()
+        if path_dirname(index.files[i].path.as_view()).eq(dir)
+            files.push(@index.files[i])
+    files
+
+# The first of `wanted` that the archive ended without, `met` marking the rest.
+fn absent(wanted: @Vec<@PackageFile>, met: @HashMap<StrView, bool>) -> InstallError
+    let none: ConfineError = ConfineError.Io(Errno.NoEnt)
+    for i in 0..wanted.len()
+        let path: StrView = wanted[i].path.as_view()
+        if met.get(path).unwrap_or(false)
+            continue
+        return InstallError.NoFile(string_from(path), none)
+    unreachable("an archive with every file wanted is not read to its end")
 
 # Unpack `archive` under `into`, an empty directory: what pkg_install's
 # PackageDir opens. Its index must be the one approved, and its signature
@@ -181,10 +244,7 @@ fn is_regular(entry: @TarEntry) -> bool
 fn unpack_members(
     archive: [u8], index: @PackageIndex, into: @ConfinedRoot,
 ) -> Result<(), ArchiveError>
-    # Each name the archive may hold, and whether it has been met
-    var met: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
-    for i in 0..index.files.len()
-        met.insert(index.files[i].path.as_view(), false)
+    var met: HashMap<StrView, bool> = names_of(index)
     var reader: TarReader = TarReader.new(archive)
     var place: i64 = 0
     loop
@@ -197,6 +257,13 @@ fn unpack_members(
         match write_member(into, entry.path.as_view(), entry.data)
             Ok(_) => pass
             Err(e) => return Err(ArchiveError.Write(place, e))
+
+# Each name an archive of `index` may hold, and whether it has been met.
+fn names_of(index: @PackageIndex) -> HashMap<StrView, bool>
+    var met: HashMap<StrView, bool> = hashmap_new<StrView, bool>()
+    for i in 0..index.files.len()
+        met.insert(index.files[i].path.as_view(), false)
+    met
 
 # Ok for a regular file that the index names and that `met` has not marked,
 # which this marks.

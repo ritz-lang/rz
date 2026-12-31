@@ -7,6 +7,7 @@ import ritzlib.string { String, string_new }
 import ritzlib.strview { StrView }
 
 import protocol.elevate {
+    MAX_DECLINED, MAX_TASK, shown_line,
     ElevateAnswer, ElevateGrant, ElevateRefusal, ElevateRequest, ElevateWireError,
     MSG_ELEVATE, Scope, decode_elevate_answer, decode_elevate_request, put_elevate_answer,
     put_elevate_request, read_elevate_answer, read_elevate_request,
@@ -19,7 +20,7 @@ const FRAME: i64 = 600
 fn request(kind: ElevateKind, scope: Scope) -> ElevateRequest
     ElevateRequest {
         kind: kind, scope: scope, rights: CAP_RIGHT_WRITE,
-        lifetime: Lifetime.Once, reason: "sudo edit /etc/hosts",
+        lifetime: Lifetime.Once, reason: "sudo edit /etc/hosts", task: "",
     }
 
 # The bytes `r` encodes to, in `buf`; fails the test when it does not.
@@ -271,6 +272,8 @@ fn test_elevate_answers_round_trip() -> i32
                             assert false, "the lease"
                 Refused(_) =>
                     assert false, "a grant"
+                Declined(_) =>
+                    assert false, "a grant"
         Err(_) =>
             assert false, "the grant reads back"
     let busy: ElevateAnswer = ElevateAnswer.Refused(ElevateRefusal.Busy)
@@ -284,6 +287,8 @@ fn test_elevate_answers_round_trip() -> i32
                 Refused(why) =>
                     assert why == ElevateRefusal.Busy
                 Granted(_) =>
+                    assert false, "a refusal"
+                Declined(_) =>
                     assert false, "a refusal"
         Err(_) =>
             assert false, "the refusal reads back"
@@ -354,4 +359,83 @@ fn test_elevate_endpoint_seed_names_a_seed_position() -> i32
     assert elevate_endpoint_seed("-1").is_none(), "negative"
     assert elevate_endpoint_seed("x").is_none(), "no number"
     assert ELEVATE_SEED_VAR.eq("PRISM_ELEVATE_SEED")
+    0
+
+[[test]]
+fn test_elevate_a_service_requests_task_round_trips() -> i32
+    var msg: Message = Message.new(MSG_ELEVATE)
+    var task: String = string_new()
+    for _ in 0..MAX_TASK
+        task.push('a')
+    var r: ElevateRequest = request(ElevateKind.Service, Scope.Service("updated"))
+    r.task = task.as_view()
+    assert put_elevate_request(@&msg, @r).is_ok(), "the longest task fits a message"
+    match read_elevate_request(@msg, msg.payload_len())
+        Ok(got) =>
+            assert got.task.eq(task.as_view()), "every byte of it"
+            assert got.reason.eq("sudo edit /etc/hosts"), "beside the reason"
+        Err(_) =>
+            assert false, "the request reads back"
+    0
+
+# Why `r` does not encode.
+[[test_helper]]
+fn unencodable(r: @ElevateRequest) -> ElevateWireError
+    var msg: Message = Message.new(MSG_ELEVATE)
+    match put_elevate_request(@&msg, r)
+        Ok(_) =>
+            assert false, "the request is refused"
+            ElevateWireError.BadLength
+        Err(e) => e
+
+[[test]]
+fn test_elevate_a_task_is_a_services_and_one_line() -> i32
+    var buf: [FRAME]u8 = [0; FRAME]
+    var r: ElevateRequest = request(ElevateKind.Service, Scope.Service("updated"))
+    r.task = "rollback\nx"
+    assert unencodable(@r) == ElevateWireError.BadText
+    var long: String = string_new()
+    for _ in 0..MAX_TASK + 1
+        long.push('a')
+    r.task = long.as_view()
+    assert unencodable(@r) == ElevateWireError.TooLong
+    var power: ElevateRequest = request(ElevateKind.Power, Scope.Whole)
+    power.task = "rollback"
+    assert unencodable(@power) == ElevateWireError.StrayTask
+    # The same request forged on the wire: its reason's end becomes a task
+    power.task = ""
+    power.reason = "abcde"
+    let frame: [u8] = encoded(@power, @buf)
+    let reason_len: i64 = frame.len - 9
+    frame[reason_len] = 3
+    let forged: [4]u8 = [2, 0, 'x', 'x']
+    frame[frame.len - 4..frame.len].copy_from(@forged)
+    assert refused(frame) == ElevateWireError.StrayTask
+    0
+
+[[test]]
+fn test_elevate_a_declined_answer_round_trips() -> i32
+    var msg: Message = Message.new(MSG_ELEVATE)
+    let why: ElevateAnswer = ElevateAnswer.Declined("it is not signed")
+    assert put_elevate_answer(@&msg, @why).is_ok()
+    match read_elevate_answer(@msg, msg.payload_len())
+        Ok(got) =>
+            match got
+                Declined(text) =>
+                    assert text.eq("it is not signed"), "the service's words"
+                Granted(_) =>
+                    assert false, "declined"
+                Refused(_) =>
+                    assert false, "declined"
+        Err(_) =>
+            assert false, "the answer reads back"
+    let forged: ElevateAnswer = ElevateAnswer.Declined("a\nsudo: granted")
+    assert put_elevate_answer(@&msg, @forged).is_err(), "one line only"
+    0
+
+[[test]]
+fn test_elevate_shown_line_is_printable_and_cut_between_characters() -> i32
+    assert shown_line("a\tb\x7f\n", MAX_DECLINED).eq("a?b??")
+    assert shown_line("aé", 2).eq("a"), "é is two bytes"
+    assert shown_line("aé", 3).eq("aé")
     0
