@@ -34,6 +34,7 @@ gcc -static -nostdlib -no-pie -fno-pic -fno-stack-protector -fno-asynchronous-un
     -march=x86-64 -fno-builtin -ffreestanding -O2 -s -Wall -Wextra -o captest captest.c
 # c6test needs no libc: its calls are raw syscalls. -march=x86-64, here and above: the
 # guest CPU has no AVX, and a newer gcc targets it by default.
+# musl-gcc links musl-dev's libc.a: use Ubuntu's amd64 package, not the amd64v3 one.
 gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -o c6test c6test.c
 # forkstorm is raw syscalls too: harland's test_lx_l9_boot.sh runs it.
 gcc -static -nostdlib -fno-pie -no-pie -march=x86-64 -O2 -fno-stack-protector -ffreestanding -Wall -Wextra -s \
