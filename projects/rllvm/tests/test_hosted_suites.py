@@ -12,7 +12,7 @@ import pytest
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 sys.path.insert(0, str(TOOLS))
 
-from hosted_suites import verdict  # noqa: E402
+from hosted_suites import handoff_dir, verdict  # noqa: E402
 
 LINUX = "--target=x86_64-unknown-linux-gnu"
 
@@ -69,3 +69,12 @@ def test_a_run_fails_on_a_failed_suite_a_refusal_or_no_module_at_all():
         "refused b.ll: a vector\nhosted suites on rllvm: 1 modules built, 1 refused, rz test exit 0: FAILED",
     )
     assert verdict(0, [])[0] == 1
+
+
+def test_the_handoff_is_found_where_the_toolchain_job_left_it(tmp_path):
+    assert handoff_dir({}) is None
+    assert handoff_dir({"RUNNER_TEMP": str(tmp_path)}) is None
+    left = tmp_path / "rz-toolchain-handoff"
+    left.mkdir()
+    assert handoff_dir({"RUNNER_TEMP": str(tmp_path)}) == left
+    assert handoff_dir({"RUNNER_TEMP": str(tmp_path), "RZ_TOOLCHAIN_HANDOFF": "/named"}) == Path("/named")
