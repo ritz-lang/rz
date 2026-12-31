@@ -27,6 +27,11 @@ on:
         # the steps whose `if:` says `tier != 'spec'` (tools/ci_local.py's
         # SPEC_MARKER), with each package's spec-listed tests.
         options: [spec, train, release]
+      indium_dry_run:
+        description: 'Also build and accept an Indium release disk (RELEASE_DEV=1); publishes nothing'
+        required: false
+        default: false
+        type: boolean
 
 # This is the compiler workflow (AGAST #1838). The one other workflow,
 # builder.yml (AGAST #4824), builds and publishes the projects/builder Docker
@@ -2364,6 +2369,82 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: bash .github/scripts/publish_release_seed.sh "$GITHUB_REF_NAME" "${{ steps.tkey.outputs.key }}" "$RUNNER_TEMP/rz-toolchain"
+
+  # AGAST #6491: an Indium release (projects/indium/docs/RELEASE.md). On an
+  # `indium-v*` tag, once the release tier and the acceptance walk are green
+  # on the tagged SHA, this builds the release again, holds it to the
+  # SHA256SUMS of the disk indium-acceptance walked, and makes the tag's
+  # draft GitHub release. The signature and the AMI id are added by hand,
+  # which publishes the draft. A dispatch with `indium_dry_run` builds a
+  # -dev release and runs the same checks on any branch, with no tag and
+  # nothing published; it waits for the other jobs but not on their verdict,
+  # since it needs only the image that was accepted.
+  indium-release:
+    needs: [toolchain, build-all, boots, test-all, tools-tests, rz-parity, compiler-suites, selfhosted-build, ritz0-os, indium-acceptance]
+    if: >-
+      (success() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/indium-v'))
+      || (!cancelled() && github.event_name == 'workflow_dispatch' && github.event.inputs.indium_dry_run == 'true'
+      && needs.indium-acceptance.result == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    concurrency:
+      group: indium-release-${{ github.ref }}
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      # The version is the tag's, so the build needs the tags and history.
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python, toolchain and ritz0 dependencies
+        uses: ./.github/actions/setup
+        with:
+          clang-version: ${{ env.CLANG_VERSION }}
+
+      - name: Download the toolchain job's build
+        uses: actions/download-artifact@v4
+        with:
+          name: rz-toolchain-handoff
+          path: ${{ runner.temp }}/rz-toolchain-handoff
+
+      - name: Seed the toolchain job's build
+        run: bash projects/ritz/scripts/toolchain-handoff.sh seed
+
+      # It unpacks as indium-<ver>/SHA256SUMS: the artifact keeps its path
+      # from the upload's first wildcard on.
+      - name: Download the accepted build's SHA256SUMS
+        uses: actions/download-artifact@v4
+        with:
+          name: indium-acceptance-sums
+          path: ${{ runner.temp }}/indium-accepted
+
+      - name: Build the Indium release
+        run: make -C projects/indium release -j"$(nproc)" DIST_DIR="$RUNNER_TEMP/indium-dist"
+        env:
+          RELEASE_DEV: ${{ startsWith(github.ref, 'refs/tags/indium-v') && '0' || '1' }}
+
+      # Kept whatever the checks below say: two manifests show which file of
+      # two builds differs.
+      - name: Upload the release's manifest and SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: indium-release-manifest
+          path: |
+            ${{ runner.temp }}/indium-dist/indium-*/manifest.json
+            ${{ runner.temp }}/indium-dist/indium-*/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Check the release against the accepted build
+        run: bash .github/scripts/publish_indium_release.sh check "$RUNNER_TEMP"/indium-dist/indium-* "$RUNNER_TEMP"/indium-accepted/indium-*/SHA256SUMS
+
+      - name: Make the draft release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/publish_indium_release.sh publish "$GITHUB_REF_NAME" "$RUNNER_TEMP"/indium-dist/indium-* "$RUNNER_TEMP"/indium-accepted/indium-*/SHA256SUMS
 
   # AGAST #4825, epic #4783 ("this will eventually become a CI unit",
   # Aaron). The builder image's per-package CI unit: one container run per

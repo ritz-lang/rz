@@ -32,6 +32,7 @@ import pytest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import shellcheck_tool  # noqa: E402
 from case_table import assert_rows  # noqa: E402
 
 ROOT = HERE.parents[2]
@@ -238,6 +239,11 @@ def test_release_manifest_schema(repo, tmp_path):
     assert (m["commit"], m["build_id"], m["arch"]) == (commit, commit[:12], "x86_64")
     assert m["compiler"] == {"name": "ritz1", "sha256": ib.sha256_file(inputs.compiler_bin)}
     assert (m["toolchain_key"], m["ritz1_release"]) == ("abc123", "ritz1-v1")
+    # A tag on the commit names the pair before its registry line can.
+    for tag in ("ritz1-v2", "ritz1-v10", "ritz1-v11"):
+        git(repo, "tag", tag)
+    out = ib.pack_release(repo, tmp_path / "dist", inputs, {})
+    assert json.loads((out / "manifest.json").read_text())["ritz1_release"] == "ritz1-v11"
     assert m["cmdline"] == CMDLINE
     assert [f["name"] for f in m["files"]] == list(ib.release_artifacts("1.0.0")[:-2])
     for f in m["files"]:
@@ -249,6 +255,190 @@ def test_release_manifest_schema(repo, tmp_path):
         4 * 2 * tarfile.BLOCKSIZE
     assert all(set(layer) == {"entries", "bytes", "sha256"} for layer in m["layers"].values())
     assert m["plan"] == json.loads(inputs.plan.read_text())
+
+
+# --- .github/scripts/publish_indium_release.sh, against a fake `gh` ----------
+
+PUBLISHER = ROOT / ".github" / "scripts" / "publish_indium_release.sh"
+# Logs each call; keeps the releases it lists in $GH_STATE, one
+# "<tag> <isDraft>" per line, as the script's --jq prints them.
+FAKE_GH = """#!/bin/bash
+printf '%s\\n' "$*" >> "$GH_LOG"
+[[ "$2" != "${GH_FAIL:-}" ]] || exit 1
+case "$2" in
+    list) cat "$GH_STATE" ;;
+    create) echo "$3 true" >> "$GH_STATE" ;;
+esac
+"""
+
+
+class Release:
+    """A tagged commit, its packed dist and the accepted build's SHA256SUMS."""
+
+    def __init__(self, tmp: Path, repo: Path, tags=("indium-v1.0.0", "ritz1-v1"), env=None):
+        self.tmp, self.repo = tmp, repo
+        notes = repo / "projects/indium/release-notes/v1.0.0.md"
+        notes.parent.mkdir(parents=True, exist_ok=True)
+        notes.write_text("# Indium 1.0.0\n")
+        git(repo, "add", ".")
+        git(repo, "commit", "-qm", "notes")
+        for tag in tags:
+            git(repo, "tag", "-a", tag, "-m", tag)
+        self.commit = git(repo, "rev-parse", "HEAD")
+        self.dist = ib.pack_release(repo, tmp / "dist", _inputs(tmp, repo), env or {})
+        self.accepted = tmp / "accepted"
+        self.accepted.write_bytes((self.dist / "SHA256SUMS").read_bytes())
+        self.register("ritz1-v1", "abc123", self.commit)
+        (tmp / "bin").mkdir()
+        (tmp / "bin/gh").write_text(FAKE_GH)
+        (tmp / "bin/gh").chmod(0o755)
+        (tmp / "state").write_text("indium-v0.9.0 false\n")
+
+    def register(self, name: str, key: str, commit: str) -> None:
+        """Main's registry, on a commit after the release's."""
+        seeds = self.repo / "projects/ritz/release/seeds"
+        seeds.parent.mkdir(parents=True, exist_ok=True)
+        git(self.repo, "checkout", "-q", "--detach", self.commit)
+        seeds.write_text(f"default auto\nrelease {name} {key} {'0' * 64} {commit}\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "commit", "-qm", "registry")
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "checkout", "-q", "--detach", self.commit)
+
+    def run(self, *args: str, **env: str) -> tuple[int, str, list[str]]:
+        """(exit, output, the `gh` calls)."""
+        log = self.tmp / "gh.log"
+        log.write_text("")
+        r = subprocess.run(
+            ["bash", str(PUBLISHER), *args, str(self.dist), str(self.accepted)],
+            cwd=self.repo, capture_output=True, text=True,
+            env={**os.environ, "PATH": f"{self.tmp / 'bin'}:{os.environ['PATH']}",
+                 "GH_LOG": str(log), "GH_STATE": str(self.tmp / "state"), **env})
+        return r.returncode, r.stdout + r.stderr, log.read_text().splitlines()
+
+    def reseal(self) -> None:
+        """SHA256SUMS, and the accepted copy, over the dist as it is now."""
+        names = [n for n in ib.release_artifacts("1.0.0")
+                 if n != "SHA256SUMS" and (self.dist / n).exists()]
+        sums = "".join(f"{ib.sha256_file(self.dist / n)}  {n}\n" for n in names)
+        (self.dist / "SHA256SUMS").write_text(sums)
+        self.accepted.write_text(sums)
+
+
+@pytest.mark.integration
+def test_publish_makes_one_draft_and_a_rerun_replaces_its_assets(repo, tmp_path):
+    release = Release(tmp_path, repo)
+    code, out, calls = release.run("publish", "indium-v1.0.0")
+    assert code == 0, out
+    assert "paired with ritz1-v1, toolchain key abc123" in out and "::warning::" not in out
+    assets = [str(release.dist / n) for n in (
+        "indium-1.0.0-x86_64.img.zst", "indium-run", "INSTALL.md", "manifest.json",
+        "SHA256SUMS")]
+    notes = f"--title Indium 1.0.0 --notes-file {repo}/projects/indium/release-notes/v1.0.0.md"
+    assert [c.split()[1] for c in calls] == ["list", "create"]
+    assert calls[1] == (f"release create indium-v1.0.0 {' '.join(assets)} --draft "
+                        f"--verify-tag {notes}")
+    code, out, calls = release.run("publish", "indium-v1.0.0")
+    assert code == 0, out
+    assert calls[1:] == [f"release upload indium-v1.0.0 {' '.join(assets)} --clobber",
+                         f"release edit indium-v1.0.0 --draft {notes}"]
+
+
+@pytest.mark.integration
+def test_publish_refuses_and_changes_no_release(repo, tmp_path):
+    """Each row breaks one thing about a good release, then mends it."""
+    release = Release(tmp_path, repo)
+    dist, accepted, state = release.dist, release.accepted, tmp_path / "state"
+    notes = repo / "projects/indium/release-notes/v1.0.0.md"
+    git(repo, "tag", "indium-v1.0.1")
+
+    def manifest(**change):
+        m = json.loads((dist / "manifest.json").read_text())
+        (dist / "manifest.json").write_text(json.dumps({**m, **change}))
+        release.reseal()
+
+    def unlist(name):
+        kept = [ln for ln in accepted.read_text().splitlines(True) if name not in ln]
+        for sums in (accepted, dist / "SHA256SUMS"):
+            sums.write_text("".join(kept))
+
+    def check(break_it, tag, env, want_code, want):
+        kept = {p: p.read_bytes() for p in (*dist.iterdir(), accepted, state, notes)}
+        try:
+            break_it()
+            code, out, calls = release.run("publish", tag, **env)
+        finally:
+            for p, data in kept.items():
+                p.write_bytes(data)
+        assert (code, bool(re.search(want, out))) == (want_code, True), out
+        assert [c for c in calls if not c.startswith("release list")] == [], calls
+
+    def nothing():
+        pass
+
+    v1 = "indium-v1.0.0"
+    assert_rows(check, [
+        ("other build", (lambda: accepted.write_text("0  x\n"), v1, {}, 2,
+                         "not the one indium-acceptance passed")),
+        ("no accepted build", (accepted.unlink, v1, {}, 2, "no accepted build")),
+        ("corrupt asset", (lambda: (dist / "indium-run").write_text("x"), v1, {}, 2,
+                           "does not match its own SHA256SUMS")),
+        ("missing asset", (lambda: ((dist / "INSTALL.md").unlink(), release.reseal()), v1, {}, 2,
+                           "has no INSTALL.md")),
+        ("asset not in the sums", (lambda: unlist("indium-run"), v1, {}, 2,
+                                   "does not list indium-run")),
+        ("asset over GitHub's limit", (lambda: os.truncate(dist / "INSTALL.md", 2 << 30), v1, {},
+                                       2, "INSTALL.md is 2147483648 bytes")),
+        ("tag of another version", (nothing, "indium-v1.0.1", {}, 2,
+                                    "not the manifest's version, indium-v1.0.0")),
+        ("another commit's build", (lambda: manifest(commit="0" * 40), v1, {}, 2,
+                                    "not the checkout's")),
+        ("no notes", (lambda: notes.write_text(""), v1, {}, 2, "no release notes")),
+        ("published", (lambda: state.write_text(f"{v1} false\n"), v1, {}, 2,
+                       "already published")),
+        ("two drafts", (lambda: state.write_text(f"{v1} true\n" * 2), v1, {}, 2,
+                        "several releases")),
+        ("GitHub does not answer", (nothing, v1, {"GH_FAIL": "list"}, 1, "list failed")),
+    ])
+    # The tag moved off the built commit after the build.
+    git(repo, "tag", "-f", v1, "HEAD~1")
+    code, out, calls = release.run("publish", v1)
+    assert (code, calls) == (2, []) and "not the built commit" in out, out
+
+
+@pytest.mark.integration
+def test_publish_check_never_calls_gh_and_a_dev_build_never_publishes(repo, tmp_path):
+    release = Release(tmp_path, repo, tags=(), env=DEV)
+    code, out, calls = release.run("check")
+    assert (code, calls) == (0, []), out
+    assert "checked; nothing published" in out and "no ritz1-v* tag" in out
+    assert f"indium-1.0.0-dev+{release.commit[:12]}-x86_64.img.zst (" in out
+    assert "no release notes" not in out
+    code, out, calls = release.run("publish", "indium-v1.0.0")
+    assert (code, calls) == (2, []) and "not the manifest's version" in out, out
+
+
+@pytest.mark.integration
+def test_publish_warns_when_the_paired_compiler_is_not_this_images(repo, tmp_path):
+    release = Release(tmp_path, repo)
+
+    def check(name, key, commit, want):
+        release.register(name, key, commit)
+        code, out, _ = release.run("check")
+        assert code == 0 and re.search(f"::warning::.*{want}", out), out
+
+    assert_rows(check, [
+        ("not recorded", ("ritz1-v0", "abc123", release.commit, "ritz1-v1 is not in main's")),
+        ("another key", ("ritz1-v1", "def456", release.commit, "registered with toolchain key def456")),
+        ("another commit", ("ritz1-v1", "abc123", "0" * 40, "registered with toolchain key abc123 at 0")),
+    ])
+
+
+@pytest.mark.integration
+def test_publish_indium_release_is_shellcheck_clean():
+    r = subprocess.run([shellcheck_tool.shellcheck(), str(PUBLISHER)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stdout + r.stderr
 
 
 @pytest.mark.integration

@@ -51,14 +51,19 @@ so a dev build lands in `indium-1.0.1-dev+3ceb9cc744e1/`.
 | `initramfs.tar` | the image: `/bin`, `/etc`, `/share` and the dev-box layer, no `/test` |
 | `indium-run` | the QEMU launcher (R5, AGAST #6489), `dist/indium-run`: POSIX sh, run with no checkout |
 | `INSTALL.md` | how to verify, run, reset and upgrade it, [`INSTALL.md`](INSTALL.md) |
-| `manifest.json` | version, commit, toolchain key, compiler, the `ritz1-v<n>` release if the commit is one, the image plan, and each file's and layer's sha256 and size |
+| `manifest.json` | version, commit, toolchain key, compiler, the `ritz1-v<n>` release if the commit is tagged one, the image plan, and each file's and layer's sha256 and size |
 | `SHA256SUMS` | the sha256 of every file above, `manifest.json` included |
 
-### Added when published
+### On the GitHub release
 
-| File | Who adds it |
+CI's `indium-release` job uploads `indium-<ver>-x86_64.img.zst`,
+`indium-run`, `INSTALL.md`, `manifest.json` and `SHA256SUMS`, with
+`projects/indium/release-notes/v<ver>.md` as the release body. The other
+files above are listed in `SHA256SUMS` but not uploaded: the disk holds
+them. Added by hand:
+
+| What | Who adds it |
 |---|---|
-| `release-notes.md` | CI's `indium-release` job, from `projects/indium/release-notes/v<ver>.md` |
 | `SHA256SUMS.sig` | the release manager, by hand on omegalisk: the only key that can sign never leaves it |
 | the AMI id | the release manager, in the release body, after `release-ami` |
 
@@ -98,13 +103,32 @@ signing key; anyone can do steps 1-3 and 5 and hand over.
    git push origin indium-v1.0.0 ritz1-v1
    ```
 
-   The `indium-v*` tag runs main.yml's release tier and then the
-   `indium-release` job (R7, AGAST #6491): `make -C projects/indium
-   release`, milestone A's acceptance gate on that image, then a **draft**
-   GitHub release with every artifact above but the signature. A paired
-   `ritz1-v<n>` tag runs the compiler's own release job; record it as
-   [`RELEASE.md`](../../ritz/docs/RELEASE.md) says, and its name lands in
-   the next build's `manifest.json`.
+   Push paired tags together, as above: `manifest.json` names the
+   `ritz1-v*` tag on the commit, so one added later changes the manifest,
+   and a rebuild no longer matches.
+
+   The `indium-v*` tag runs main.yml's release tier and milestone A's
+   acceptance gate (the `indium-acceptance` job, on a release disk it
+   builds), then the `indium-release` job (R7, AGAST #6491). That job builds
+   the release again and refuses it unless its `SHA256SUMS` is the accepted
+   disk's, byte for byte, then makes a **draft** GitHub release
+   (`.github/scripts/publish_indium_release.sh`). Re-running the job
+   replaces the draft's assets and body; a published release it refuses to
+   touch.
+
+   A paired `ritz1-v<n>` tag runs the compiler's own release job; record it
+   as [`RELEASE.md`](../../ritz/docs/RELEASE.md) says. `indium-release`
+   warns when no compiler is paired, when the pair is not in main's registry
+   yet (it is recorded after its tag), and when the registry gives it
+   another toolchain key than the image's. Read those warnings before
+   publishing the draft.
+
+   To rehearse all of it on a branch, with a `-dev` version, no tag and
+   nothing published:
+
+   ```bash
+   gh workflow run main.yml --ref <branch> -f indium_dry_run=true
+   ```
 
 4. **Build the AMI** (R6, AGAST #6490), by hand: EC2 is never driven from
    CI (Aaron's cost rule, 2026-11-08).
