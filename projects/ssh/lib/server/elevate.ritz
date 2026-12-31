@@ -1,0 +1,181 @@
+# projects/ssh/lib/server/elevate.ritz - approving one elevation by a
+# signature from the client's agent
+#
+# sshd elevates a request (prism's docs/ELEVATION.md, "Over ssh") once a key
+# the elevate list allows has signed a challenge naming it. sshd builds the
+# challenge and talks to the agent itself, over a channel no program of the
+# session can reach. An Approval is that exchange, sans-IO: send
+# `first_request`, then `feed` what the agent answers until a step ends it.
+#
+# The agent is the client's, so nothing it says is trusted: the key must
+# hash to an allowed fingerprint, and the signature must verify with that
+# key over the challenge this Approval built.
+
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.string { String }
+import ritzlib.strview { StrView }
+
+import ssh.agent {
+    AGENT_LENGTH_BYTES, AgentError, AgentSignature, ED25519_SIGN_FLAGS, Identities, first_message,
+    identities_request, parse_identities_answer, parse_sign_answer, sign_request
+}
+import ssh.ed25519_blob { ed25519_verifies, is_ed25519_blob }
+import ssh.elevate_keys { is_allowed_in }
+import ssh.pubkey { fingerprint }
+import ssh.wire { WireError, Writer }
+
+# What a challenge starts with. A login signs a session identifier's length
+# first, and these four letters are no length SSH has, so neither signature
+# passes for the other.
+const CHALLENGE_PREFIX: StrView = "HARLAND-ELEVATE-V1"
+const ALGORITHM: StrView = "ssh-ed25519"
+
+# The elevation asked for: whose session asks, for which service, the
+# rights it would be given and the command it says it is for.
+pub struct Asked
+    user: StrView
+    service: StrView
+    action: StrView
+    command: StrView
+
+# What a key signs to approve `asked`, in the connection with identifier
+# `session_id`. `nonce` is fresh for each request, so a signature approves
+# one request, once.
+pub fn challenge(asked: @Asked, session_id: [32]u8, nonce: [32]u8) -> Result<Vec<u8>, WireError>
+    var writer: Writer = Writer.new()
+    writer.write_raw(CHALLENGE_PREFIX.as_bytes())?
+    writer.write_string(@session_id)?
+    writer.write_string(@nonce)?
+    writer.write_utf8(asked.user)?
+    writer.write_utf8(asked.service)?
+    writer.write_utf8(asked.action)?
+    writer.write_utf8(asked.command)?
+    Ok(writer.into_vec())
+
+# Why the agent's answers approve nothing.
+pub enum ApprovalRefusal
+    NoAllowedKey                # none of the agent's keys is on the list
+    AgentRefused                # it would not sign: the user may have said no
+    BadSignature                # not the key's, or not over the challenge
+    BadAnswer(AgentError)       # no answer to what it was asked
+
+impl ApprovalRefusal
+    # The reason as the log gives it.
+    pub fn describe(self: ApprovalRefusal) -> StrView
+        match self
+            NoAllowedKey => "no key allowed to elevate"
+            AgentRefused => "the agent refused to sign"
+            BadSignature => "the signature does not verify"
+            BadAnswer(_) => "the agent's answer is malformed"
+
+# What the agent's bytes led to.
+pub enum ApprovalStep
+    Waiting                     # for the rest of its answer
+    Send(Vec<u8>)               # this goes to the agent
+    Approved(String)            # by the key with this fingerprint
+    Refused(ApprovalRefusal)
+
+enum Stage
+    Identities                  # asked which keys it holds
+    Signature(Vec<u8>)          # asked the key with this blob to sign
+    Over
+
+# One elevation waiting for its signature.
+pub struct Approval
+    challenge: Vec<u8>
+    allowed: String             # the elevate list's text when it was asked
+    stage: Stage
+    received: Vec<u8>           # what of the agent's answer has come
+
+impl Approval
+    # Ask for `asked` to be approved, by a key `allowed`, the elevate list's
+    # text, allows.
+    pub fn begin(asked: @Asked, session_id: [32]u8, nonce: [32]u8,
+                 allowed: String) -> Result<Approval, WireError>
+        Ok(Approval {
+            challenge: challenge(asked, session_id, nonce)?, allowed: allowed,
+            stage: Stage.Identities, received: vec_new<u8>(),
+        })
+
+    # What the agent is sent first.
+    pub fn first_request(self: @Approval) -> Vec<u8>
+        identities_request()
+
+    # Take `bytes` from the agent.
+    pub fn feed(self: @&Approval, bytes: [u8]) -> ApprovalStep
+        self.received.push_span(bytes)
+        let step: ApprovalStep = match self.take_answer()
+            Ok(answer) =>
+                match answer
+                    Some(body) => self.advance(span_from_vec<u8>(@body))
+                    None => return ApprovalStep.Waiting
+            Err(e) => bad_answer(e)
+        match @step
+            Approved(_) => self.stage = Stage.Over
+            Refused(_) => self.stage = Stage.Over
+            Send(_) => pass
+            Waiting => pass
+        step
+
+    # The body of the agent's answer once all of it is here. One answer is
+    # owed at a time, so bytes past it are an error.
+    fn take_answer(self: @&Approval) -> Result<Option<Vec<u8>>, AgentError>
+        let received: [u8] = span_from_vec<u8>(@self.received)
+        let body: [u8] = match first_message(received)?
+            Some(found) => found
+            None => return Ok(None)
+        if received.len > body.len + AGENT_LENGTH_BYTES
+            return Err(AgentError.Trailing)
+        var answer: Vec<u8> = vec_new<u8>()
+        answer.push_span(body)
+        self.received.clear()
+        Ok(Some(answer))
+
+    fn advance(self: @&Approval, answer: [u8]) -> ApprovalStep
+        match @self.stage
+            Identities => self.choose_key(answer)
+            Signature(blob) => self.check(span_from_vec<u8>(@blob), answer)
+            Over => bad_answer(AgentError.Trailing)
+
+    # Have the first allowed key the agent holds sign the challenge.
+    fn choose_key(self: @&Approval, answer: [u8]) -> ApprovalStep
+        let held: Identities = match parse_identities_answer(answer)
+            Ok(found) => found
+            Err(e) => return bad_answer(e)
+        for i in 0..held.len()
+            match held.identity_at(i)
+                Some(identity) =>
+                    let blob: [u8] = identity.key_blob()
+                    if is_ed25519_blob(blob) and is_allowed_in(self.allowed.as_view(), blob)
+                        return self.ask_to_sign(blob)
+                None => pass
+        ApprovalStep.Refused(ApprovalRefusal.NoAllowedKey)
+
+    fn ask_to_sign(self: @&Approval, blob: [u8]) -> ApprovalStep
+        let data: [u8] = span_from_vec<u8>(@self.challenge)
+        let request: Vec<u8> = match sign_request(blob, data, ED25519_SIGN_FLAGS)
+            Ok(message) => message
+            Err(e) => return bad_answer(e)
+        var signer: Vec<u8> = vec_new<u8>()
+        signer.push_span(blob)
+        self.stage = Stage.Signature(signer)
+        ApprovalStep.Send(request)
+
+    fn check(self: @Approval, blob: [u8], answer: [u8]) -> ApprovalStep
+        let signature: AgentSignature = match parse_sign_answer(answer)
+            Ok(made) => made
+            Err(e) =>
+                return match e
+                    Failure => ApprovalStep.Refused(ApprovalRefusal.AgentRefused)
+                    _ => bad_answer(e)
+        let data: [u8] = span_from_vec<u8>(@self.challenge)
+        if not signature.algorithm().eq(ALGORITHM) or
+            not ed25519_verifies(blob, signature.bytes(), data)
+            return ApprovalStep.Refused(ApprovalRefusal.BadSignature)
+        ApprovalStep.Approved(fingerprint(blob))
+
+fn bad_answer(why: AgentError) -> ApprovalStep
+    ApprovalStep.Refused(ApprovalRefusal.BadAnswer(why))

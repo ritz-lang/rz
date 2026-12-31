@@ -1526,7 +1526,7 @@ Three more are for services, not for `svc`:
 |---|---|---|---|
 | `session-started`, `session-held`, `session-ended` | `sessions` | authd, sshd | says which job is whose session (§22.2) |
 | `account` | `sessions` | authd | an account's bundle, at authd's start and when it changes (§22.5) |
-| `describe`, `mint` | `mint` | prism-session | what an elevation would allow, then the capability for it (§21.4) |
+| `describe`, `mint` | `mint` | prism-session, sshd | what an elevation would allow, then the capability for it (§21.4) |
 
 ### 21.3 The grant word
 
@@ -1553,7 +1553,7 @@ lists the one it connects with first.
 | the console session of a machine without accounts (init seeds it, #7021) | `swap`, `view`, `control`, `enable`, `install` |
 | a session authd starts | `user` |
 | authd | `sessions`; and `user`, to seed into sessions |
-| sshd | the same two |
+| sshd | the same two, and `mint`, in one capability |
 | prism-session | `mint` |
 | `updated` (§11) | `swap` |
 | `roomd` (ROOM_HOST.md §2.2) | `instances` on the template `room` |
@@ -1578,8 +1578,30 @@ service. `sudo --service sshd -- svc stop sshd`:
    so `svc` connects with it and not with the session's `user` right.
 4. The lease ends as any does: prism-session revokes its copy.
 
-Off the display there is no trusted prompt, so the text console and ssh can't
-elevate yet (O-D4, #7123).
+**Elevation over ssh.** There is no trusted prompt, so a key approves
+instead of a password (O-D4). sshd does what prism-session does above, on an
+endpoint it seeds into each login's shell:
+
+1. sshd asks svcd to `describe` the service.
+2. It opens a channel to the agent the client forwarded and has a key of
+   `/var/lib/sshd/elevate_keys` sign a challenge that names the user, the
+   service, what is granted and for how long, the command, the connection and
+   a fresh nonce. sshd writes the challenge and checks the signature; no
+   process of the session can reach the agent.
+3. Only then does it ask svcd to `mint`, and grants the capability to the
+   `sudo` that asked. It revokes it when that `sudo` exits, the lease ends or
+   the session does.
+
+It gives what the trusted prompt gives: one request, no standing authority.
+ELEVATION.md, "Over ssh", has the list, the refusals and what a signature is
+worth with each kind of agent.
+
+prism-session and sshd hold no GRANT source of their own for `svcd.admin`.
+svcd may grant them one because of a rule for the server of a name: it may
+grant a capability to connect to that name, and to no other, to a process
+that holds the other end of a channel it holds.
+
+The text console can't elevate yet.
 
 ### 21.5 Installing a system service
 
@@ -1726,7 +1748,8 @@ this is the recommendation).
 
 A login over ssh with a key brings no password and unlocks no home. On a
 machine reached only that way, `start = "boot"` is the form that survives a
-reboot.
+reboot. Such a login can still act on a system service, with `sudo` and a
+signature from a key allowed to elevate (§21.4).
 
 ## 23. Root-critical services
 
@@ -1859,7 +1882,7 @@ Still open, each written above as recommended:
 | O-D1 | A required service fails for good | Dependants keep running | #7120 |
 | O-D2 | A user service outlives the session | The home key stays loaded while it runs | #7121 |
 | O-D3 | Who may start a user service before login | Any account | #7122 |
-| O-D4 | Elevating on the text console and over ssh | authd asks on the console; none over ssh yet | #7123 |
+| O-D4 | Elevating on the text console and over ssh | authd asks on the console; over ssh a key of the elevate list signs through the forwarded agent (§21.4) | #7123 |
 
 | Card | Builds | From sections |
 |---|---|---|

@@ -20,6 +20,7 @@ import ritzlib.string { String }
 import ritzlib.strview { StrView }
 
 import ssh.keyfile { Ed25519Key }
+import ssh.server.agent_channel { AgentEvent }
 import ssh.server.channel { ChannelError, ClientPty, SessionChannel, SessionEvent }
 import ssh.server.transport { ServerTransport, accept }
 import ssh.server.userauth {
@@ -27,6 +28,7 @@ import ssh.server.userauth {
 }
 import ssh.transport.events { Rng, SshTransportError, TransportEvent }
 
+pub import ssh.server.agent_channel { AgentEvent }
 pub import ssh.server.channel { ClientPty }
 pub import ssh.server.userauth { Accounts, AuthRefusal }
 
@@ -53,6 +55,7 @@ pub enum ServerEvent
         cols: u32
         rows: u32
     Closed                       # the client is gone: stop the program
+    Agent(AgentEvent)            # of the channel open_agent asked for
 
 # Why the connection ended. A DISCONNECT has been queued where one is due.
 pub enum ServerError
@@ -133,6 +136,36 @@ impl<R: Rng, A: Accounts> Server<R, A>
         let finished: Result<(), ChannelError> = self.channel.finish(status as u32)
         self.settle(finished)
 
+    # The identifier of this connection (RFC 4253 §7.2), which no other has.
+    pub fn session_id(self: @Server<R, A>) -> [32]u8
+        self.transport.session_identifier()
+
+    # Whether the client forwards its agent. The program it runs is given no
+    # way to reach it: only the driver, through the three calls below.
+    pub fn agent_offered(self: @Server<R, A>) -> bool
+        self.channel.agent_offered()
+
+    # Ask for a channel to the client's agent: an Agent event says how that
+    # went. False when the client forwards none or one is in use.
+    pub fn open_agent(self: @&Server<R, A>) -> Result<bool, ServerError>
+        match self.channel.open_agent()
+            Ok(asked) =>
+                self.settle(Ok(()))?
+                Ok(asked)
+            Err(error) =>
+                self.settle(Err(error))?
+                Ok(false)
+
+    # Send `data` to the client's agent.
+    pub fn write_agent(self: @&Server<R, A>, data: [u8]) -> Result<(), ServerError>
+        let written: Result<(), ChannelError> = self.channel.write_agent(data)
+        self.settle(written)
+
+    # Close the channel to the client's agent; no event of it follows.
+    pub fn close_agent(self: @&Server<R, A>) -> Result<(), ServerError>
+        let closed: Result<(), ChannelError> = self.channel.close_agent()
+        self.settle(closed)
+
     # Run every layer as far as the buffered bytes allow. On an error a
     # DISCONNECT is queued for `take_output` before it is returned.
     pub fn advance(self: @&Server<R, A>) -> Result<(), ServerError>
@@ -198,6 +231,7 @@ impl<R: Rng, A: Accounts> Server<R, A>
                 InputClosed => ServerEvent.InputClosed
                 Resize(cols, rows) => ServerEvent.Resize { cols: cols, rows: rows }
                 Closed => ServerEvent.Closed
+                Agent(agent_event) => ServerEvent.Agent(agent_event)
             self.events.push(mapped)
 
     fn settle(self: @&Server<R, A>, result: Result<(), ChannelError>) -> Result<(), ServerError>

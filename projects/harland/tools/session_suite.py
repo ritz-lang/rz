@@ -67,6 +67,7 @@ import resolvd_session  # noqa: E402
 import resolve_session  # noqa: E402
 import session_fixtures as fixtures  # noqa: E402
 import shell_session  # noqa: E402
+import ssh_elevation_session  # noqa: E402
 import sshd_session  # noqa: E402
 from session_fixtures import CORP_ANSWER, DEFAULT_ANSWER, Host  # noqa: E402
 from session_guest import BootFailed, Guest, NoPrompt, QemuMissing, free_port  # noqa: E402
@@ -225,12 +226,22 @@ def play_rperf(guest: Guest, _host: Host) -> None:
     guest.failed += indium_session.session(guest.con, guest.monitor, str(rperf), guest.timeout)
 
 
-def play_sshd(guest: Guest, host: Host) -> None:
+def _sshd_port(guest: Guest) -> int:
+    """A port of the host's loopback that reaches the guest's sshd."""
     port = free_port()
     reply = guest.monitor.command(f"hostfwd_add tcp:127.0.0.1:{port}-:22")
     guest.verdict("rror" not in reply, "the monitor forwards a host port to the guest's 22", reply)
-    sshd_session.sshd_checks(guest, port, fixtures.ACCOUNT, host.good_key, host.bad_key,
-                             "example.test", DEFAULT_ANSWER)
+    return port
+
+
+def play_sshd(guest: Guest, host: Host) -> None:
+    sshd_session.sshd_checks(guest, _sshd_port(guest), fixtures.ACCOUNT, host.good_key,
+                             host.bad_key, "example.test", DEFAULT_ANSWER)
+
+
+def play_ssh_elevation(guest: Guest, host: Host) -> None:
+    ssh_elevation_session.elevation_checks(guest, _sshd_port(guest), fixtures.ACCOUNT,
+                                           host.good_key, host.bad_key)
 
 
 def play_ritz1(guest: Guest, _host: Host) -> None:
@@ -307,6 +318,7 @@ SUITES: dict[str, Suite] = {
         Test("grab", play_grab, (fixtures.grab,)),
         Test("rperf", play_rperf),
         Test("sshd", play_sshd, (fixtures.dns, fixtures.account)),
+        Test("ssh-elevation", play_ssh_elevation, (fixtures.account, fixtures.beacon)),
         Test("deckard", play_deckard, (fixtures.dns, fixtures.git_http)),
         Test("deckard-ssh", play_deckard_ssh, (fixtures.git_ssh,)),
         Test("exit", play_exit, console=True, last=True),
