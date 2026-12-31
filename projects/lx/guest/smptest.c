@@ -45,6 +45,7 @@
  *     -o smptest smptest.c
  */
 #define _GNU_SOURCE
+#include <limits.h>
 #include <pthread.h>
 #include <setjmp.h>
 #include <sched.h>
@@ -76,6 +77,14 @@ static int cpu_now(void) {
     unsigned cpu = 0;
     if (syscall(SYS_getcpu, &cpu, 0, 0) != 0) fail("getcpu");
     return (int)cpu;
+}
+
+static void keep_to(int cpu) {
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    CPU_SET(cpu, &one);
+    if (sched_setaffinity(0, sizeof one, &one) != 0) fail("sched_setaffinity");
+    if (cpu_now() != cpu) fail("a task off the vCPU it keeps to");
 }
 
 static long now_ns(void) {
@@ -111,6 +120,10 @@ static void futex_wait(atomic_int *word, int val) {
 
 static void futex_wake(atomic_int *word) {
     syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, 1, 0, 0, 0);
+}
+
+static void futex_wake_all(atomic_int *word) {
+    syscall(SYS_futex, word, FUTEX_WAKE_PRIVATE, INT_MAX, 0, 0, 0);
 }
 
 static void *pinger(void *arg) {
@@ -220,7 +233,14 @@ static void *shared(size_t size, int fd) {
     return p;
 }
 
+/* Where the vCPUs take turns a forked process starts on its parent's
+ * vCPU, so both are kept to a vCPU of their own: the reader's TLB entry is
+ * on another vCPU however the host runs them. */
 static void truncated(void) {
+    cpu_set_t all;
+    if (sched_getaffinity(0, sizeof all, &all) != 0) fail("sched_getaffinity");
+    int home = cpu_now();
+    keep_to(home);
     struct report *seen = shared(4096, -1);
     atomic_store(&seen->cpu, -1);
     int fd = memfd_create("smp", 0);
@@ -230,6 +250,7 @@ static void truncated(void) {
     pid_t child = fork();
     if (child < 0) fail("fork");
     if (child == 0) {
+        keep_to((home + 1) % WORKERS);
         if (signal(SIGBUS, on_bus) == SIG_ERR) _exit(2);
         if (*word != PATTERN) _exit(3);
         atomic_store(&seen->cpu, cpu_now());
@@ -238,7 +259,8 @@ static void truncated(void) {
             atomic_fetch_add(&seen->reads, 1);
         }
     }
-    while (atomic_load(&seen->reads) < WRITES_BEFORE) {}
+    while (atomic_load(&seen->reads) < WRITES_BEFORE)
+        if (waitpid(child, 0, WNOHANG) == child) fail("the reader ended before its reads");
     if (atomic_load(&seen->cpu) == cpu_now()) fail("the reader on the truncater's vCPU");
     if (ftruncate(fd, 0) != 0) fail("ftruncate");
     unsigned long first = atomic_load(&seen->reads);
@@ -252,6 +274,7 @@ static void truncated(void) {
     int status;
     if (waitpid(child, &status, 0) != child) fail("waitpid");
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) fail("the reader did not end by SIGBUS");
+    if (sched_setaffinity(0, sizeof all, &all) != 0) fail("sched_setaffinity");
     printf("smp: truncate ok\n");
 }
 
@@ -424,14 +447,6 @@ static atomic_int slice_go;
 static atomic_int slice_blocked;
 static atomic_int slice_ran[2];
 
-static void keep_to(int cpu) {
-    cpu_set_t one;
-    CPU_ZERO(&one);
-    CPU_SET(cpu, &one);
-    if (sched_setaffinity(0, sizeof one, &one) != 0) fail("sched_setaffinity");
-    if (cpu_now() != cpu) fail("a thread off the vCPU it keeps to");
-}
-
 static void *slicer(void *arg) {
     int me = (int)(long)arg;
     keep_to(1);
@@ -470,6 +485,19 @@ static unsigned char *_Atomic touch_map;
 static atomic_int touch_round;
 static atomic_int touch_done;
 
+/* Spins before a wait for the touch's next step sleeps on a futex. Where
+ * the vCPUs run at once the step comes within the spin, so the faults still
+ * meet; where they take turns a spinning vCPU holds the CPU the others need,
+ * and 2000 rounds of that are a minute with no output. */
+#define TOUCH_SPINS 100000
+
+static void await(atomic_int *word, int want) {
+    for (int i = 0; i < TOUCH_SPINS; i++)
+        if (atomic_load(word) == want) return;
+    int v;
+    while ((v = atomic_load(word)) != want) futex_wait(word, v);
+}
+
 /* Run from `code`, a page of zeros (each pair `add %al, (%rax)`) and then a
  * `ret`, with rax the address of a byte of our own. */
 static void run_zeros(const unsigned char *code) {
@@ -481,11 +509,12 @@ static void run_zeros(const unsigned char *code) {
 static void *toucher(void *arg) {
     (void)arg;
     for (int r = 1; r <= TOUCHES; r++) {
-        while (atomic_load(&touch_round) != r) {}
+        await(&touch_round, r);
         unsigned char *map = atomic_load(&touch_map);
         if (r % 2 == 0 && *(volatile unsigned char *)map != 0) fail("an untouched page is not zeros");
         run_zeros(map);
         atomic_fetch_add(&touch_done, 1);
+        futex_wake(&touch_done);
     }
     return 0;
 }
@@ -502,8 +531,9 @@ static void touched(void) {
         atomic_store(&touch_map, map);
         atomic_store(&touch_done, 0);
         atomic_store(&touch_round, r);
+        futex_wake_all(&touch_round);
         run_zeros(map);
-        while (atomic_load(&touch_done) != WORKERS - 1) {}
+        await(&touch_done, WORKERS - 1);
         if (munmap(map, TOUCH_BYTES) != 0) fail("munmap");
     }
     for (int i = 0; i < WORKERS - 1; i++) join(th[i]);

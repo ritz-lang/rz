@@ -41,7 +41,10 @@
 #                       (default 60; TCG: x4). Longer than any test's timeout.
 #        FIXTURE="CMD"                 a shared fixture for the boot
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
-#        BOOT_TIMEOUT=N seconds each boot may take (default 300; TCG: x4)
+#        BOOT_TIMEOUT=N seconds each boot may take (default 300; TCG: x4),
+#                       or more where the shard's tests need it by their
+#                       seconds in boot_costs.toml (boot_suite.py
+#                       boot_limit_secs)
 #        KEEP_WORK=DIR  copy the serial log (boot-suite.log), each test's
 #                       excerpt (SUITE.TEST.log), its sound when the machine
 #                       records it (sound.SUITE.TEST.wav) and suite-results.tsv, the
@@ -102,7 +105,8 @@ for t in ${EXPECT_FAIL:-}; do expect+=(--expect-fail "$t"); done
 for t in ${EXPECT_CRASH:-}; do expect+=(--expect-crash "$t"); done
 python3 "$SCRIPT_DIR/boot_suite.py" plan --suites "$SUITES" --shard "$SHARD" "${expect[@]}" \
     --out "$WORK/suites" >"$WORK/plan" || { echo "FAIL: planning shard $SHARD failed"; exit 1; }
-{ read -r SUITES; read -r EXPECT_FAIL; read -r EXPECT_CRASH; } <"$WORK/plan"
+{ read -r SUITES; read -r EXPECT_FAIL; read -r EXPECT_CRASH; read -r COST_LIMIT; } <"$WORK/plan"
+[ "$COST_LIMIT" -gt "$TIMEOUT" ] && TIMEOUT=$COST_LIMIT
 if [ -z "$SUITES" ]; then
     echo "--- shard $SHARD: no test of ${1:-smoke,core} is dealt to it; nothing to boot"
     exit 0

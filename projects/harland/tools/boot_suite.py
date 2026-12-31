@@ -70,8 +70,9 @@ deals the suites' tests across N shards by their seconds in
 projects/ritz/tools/boot_costs.toml's `[tests]` (longest first onto the least
 loaded shard; a test the table lacks counts as its longest), writes every
 manifest into DIR with only shard K's tests left in the suites it plans,
-and prints three lines: the suites shard K boots (empty when it has no
-test), then the --expect-fail and the --expect-crash tests among them. A
+and prints four lines: the suites shard K boots (empty when it has no
+test), then the --expect-fail and the --expect-crash tests among them, then
+the seconds a boot of those tests needs by their costs (boot_limit_secs). A
 suite with no manifest (init's built-in tier1) or no test is dealt whole.
 1/1 is the whole of every suite. A shard is a `run` of its own: since its
 boot volume carries only its cut manifests, `skip=` and `only=` count and
@@ -81,6 +82,7 @@ name the shard's tests alone, so resume and rerun stay inside the shard.
 from __future__ import annotations
 
 import argparse
+import math
 import re
 import shutil
 import signal
@@ -553,6 +555,19 @@ def plan_shard(suites: list[str], manifests: dict[str, str],
                  sum(boot_costs.cost_of(key(u), costs) for u in mine))
 
 
+# A boot's limit by its tests' costs: the table is one host's measure, and
+# a slower host, or another accelerator, takes longer (suite lx on VMX
+# spends 5x the table's seconds in calls), so half again; and a minute for
+# the kernel and init before the first test.
+COST_MARGIN = 1.5
+BOOT_SECS = 60
+
+
+def boot_limit_secs(secs: float) -> int:
+    """The whole seconds a boot whose tests cost `secs` may take."""
+    return math.ceil(COST_MARGIN * secs) + BOOT_SECS
+
+
 def write_plan(out: Path, shard: Shard, suites_dir: Path) -> None:
     """Every manifest in `suites_dir` into `out`, each suite `shard` runs
     part of cut to its tests."""
@@ -652,8 +667,8 @@ def in_shard(shard: Shard, key: str) -> bool:
 
 
 def _plan(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
-    """`plan`: write shard K's manifests and print its suites and the
-    expected failures and crashes among its tests."""
+    """`plan`: write shard K's manifests and print its suites, the
+    expected failures and crashes among its tests, and its boot limit."""
     try:
         k, n = parse_shard(args.shard)
     except ValueError as e:
@@ -665,6 +680,7 @@ def _plan(ap: argparse.ArgumentParser, args: argparse.Namespace) -> int:
     print(",".join(shard.suites))
     print(" ".join(t for t in args.expect_fail if in_shard(shard, t)))
     print(" ".join(t for t in args.expect_crash if in_shard(shard, t)))
+    print(boot_limit_secs(shard.secs))
     count = sum(len(ts) if ts is not None else 1 for ts in shard.tests.values())
     print(f"shard {k}/{n}: {count} test(s), ~{shard.secs:.3f}s by boot_costs.toml",
           file=sys.stderr)

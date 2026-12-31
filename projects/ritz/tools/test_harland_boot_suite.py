@@ -788,6 +788,23 @@ def test_plan_shard_deals_each_test_and_a_suite_with_no_manifest_whole():
 
 
 @pytest.mark.unit
+def test_boot_limit_grows_with_the_costs_of_the_tests_a_boot_runs():
+    """A boot's limit by its tests' costs: half again their seconds and a
+    minute for the boot, whole seconds rounded up. Suite lx on VMX took
+    ~215 s of tests against 254.7 by the table, so a limit at the table's
+    sum would be cut short by any host slower than the one it measured."""
+    def limit(secs, want):
+        assert boot_suite.boot_limit_secs(secs) == want
+
+    assert_rows(limit, [
+        ("no tests", (0.0, 60)),
+        ("a cheap suite", (0.5, 61)),
+        ("suite lx today", (254.7, 443)),
+        ("with faults1 and faults4", (382.7, 635)),
+    ])
+
+
+@pytest.mark.unit
 def test_manifest_names_shards_and_cut_manifests():
     assert boot_suite.manifest_test_names(CORE) == ["a", "b", "c", "d"]
     cut = boot_suite.keep_tests(CORE, {"b", "d"})
@@ -809,8 +826,9 @@ def test_manifest_names_shards_and_cut_manifests():
 @pytest.mark.unit
 def test_plan_writes_the_shards_manifests_and_its_expected_failures(tmp_path, capsys):
     """`plan` prints the suites shard K boots, then the --expect-fail and
-    the --expect-crash tests among them; every manifest goes out, the dealt ones cut; a shard dealt
-    nothing prints an empty suite list."""
+    the --expect-crash tests among them, then the seconds a boot of its tests
+    needs by their costs; every manifest goes out, the dealt ones cut; a shard
+    dealt nothing prints an empty suite list."""
     src = tmp_path / "suites"
     src.mkdir()
     (src / "core.suite").write_text(CORE)
@@ -829,15 +847,15 @@ def test_plan_writes_the_shards_manifests_and_its_expected_failures(tmp_path, ca
         return capsys.readouterr().out.splitlines(), out
 
     lines, out = plan(1, 2)
-    assert lines == ["core", "", "core/a"]
+    assert lines == ["core", "", "core/a", "75"]
     assert boot_suite.manifest_test_names((out / "core.suite").read_text()) == ["a"]
     assert (out / "smoke.suite").read_text() == (src / "smoke.suite").read_text()
     assert (out / "other.suite").read_text() == "x 10 0 /test/x\n"
     lines, out = plan(2, 2)
-    assert lines == ["smoke,core", "smoke/fail", ""]
+    assert lines == ["smoke,core", "smoke/fail", "", "72"]
     assert boot_suite.manifest_test_names((out / "core.suite").read_text()) == ["b", "c", "d"]
-    assert plan(1, 1)[0] == ["smoke,core", "smoke/fail", "core/a"]
-    assert plan(9, 9)[0] == ["", "", ""]
+    assert plan(1, 1)[0] == ["smoke,core", "smoke/fail", "core/a", "87"]
+    assert plan(9, 9)[0] == ["", "", "", "60"]
 
 
 # --- reboot and resume after a kill; a failure reruns alone ---------------
