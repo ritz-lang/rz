@@ -79,6 +79,9 @@ DIR_HARLAND_TO_HOST = "Harland → host Linux"
 DIR_HARLAND_HARLAND = "Harland ↔ Harland"
 DIR_LINUX_TO_HOST = "Linux guest → host Linux"
 DIR_HOST_TO_LINUX = "host Linux → Linux guest"
+DIR_LINUX_TO_HARLAND = "Linux guest → Harland"
+DIR_HARLAND_TO_LINUX = "Harland → Linux guest"
+DIR_LINUX_LINUX = "Linux guest ↔ Linux guest"
 DIR_HOST_TO_REMOTE = "host Linux → remote Linux"
 DIR_REMOTE_TO_HOST = "remote Linux → host Linux"
 DIR_HARLAND_TO_REMOTE = "Harland → remote Linux"
@@ -88,6 +91,8 @@ PERFORMANCE_ROWS = frozenset({
     "bridge-harland-host",
     "bridge-harland-harland",
     "bridge-linux-guest",
+    "bridge-harland-linux",
+    "bridge-linux-linux",
     "internet-harland",
     "internet-linux",
 })
@@ -99,17 +104,22 @@ OS_ROWS = frozenset({
     "native-lx",
     "bridge-harland-host",
     "bridge-harland-harland",
+    "bridge-harland-linux",
     "internet-harland",
 })
 
 LEASE_RE = re.compile(r"\[netd\] configured (\d+\.\d+\.\d+\.\d+)")
 
-# The bridge addresses. .1 is the host, .20 is the Linux guest (static,
-# outside the DHCP pool Harland draws from).
+# The bridge addresses. .1 is the host, .20 and .21 are the Linux guests
+# (static, outside the DHCP pool Harland draws from).
 BR = "rperfbr0"
+# Fixed: a bridge without one takes the lowest of its taps', so a tap that
+# joins later would leave every guest with a stale ARP entry for the host.
+BR_MAC = "02:52:50:00:00:01"
 HOST_IP = "10.99.0.1"
 PREFIX = "10.99.0.0/24"
 LINUX_GUEST_IP = "10.99.0.20"
+LINUX_PEER_IP = "10.99.0.21"
 DHCP_RANGE = "10.99.0.50,10.99.0.250,255.255.255.0,1h"
 
 
@@ -127,26 +137,77 @@ def regressed(old: int, new: int, *, higher_is_worse: bool) -> bool:
     return new * 100 < old * (100 - REGRESSION_PERCENT)
 
 
+# What the ratchet holds in each mode: (field, higher is worse, label).
+RATCHET = {
+    "tcp-bulk": ("bits_per_sec", False, ""),
+    "tcp-rr": ("p50_ns", True, " p50"),
+    "udp-rr": ("p50_ns", True, " p50"),
+}
+
+
 def regression_reasons(old: dict, new: dict) -> list[str]:
-    """Where TCP bulk rate or TCP RR p50 regressed between two documents."""
+    """Where a bulk rate or a request/response p50 regressed between two documents."""
     reasons = []
     previous = {(r["direction"], r["mode"]): r for r in old.get("runs", [])}
     for run in new.get("runs", []):
         prev = previous.get((run["direction"], run["mode"]))
         if prev is None or prev.get("status") != "ok" or run.get("status") != "ok":
             continue
-        label = f"{run['direction']} {run['mode']}"
-        if run["mode"] == "tcp-bulk":
-            a = prev["client"]["bits_per_sec"]
-            b = run["client"]["bits_per_sec"]
-            if regressed(a, b, higher_is_worse=False):
-                reasons.append(f"{label} {a} -> {b}")
-        elif run["mode"] == "tcp-rr":
-            a = prev["client"]["p50_ns"]
-            b = run["client"]["p50_ns"]
-            if regressed(a, b, higher_is_worse=True):
-                reasons.append(f"{label} p50 {a} -> {b}")
+        key, higher_is_worse, label = RATCHET[run["mode"]]
+        a, b = prev["client"][key], run["client"][key]
+        if regressed(a, b, higher_is_worse=higher_is_worse):
+            reasons.append(f"{run['direction']} {run['mode']}{label} {a} -> {b}")
     return reasons
+
+
+def ratchet_baseline(docs: list[dict], new: dict) -> dict:
+    """What `new` is held to: for each direction and mode, the newest passing
+    run in `docs` (oldest first) of the same row, host, accelerator, profile
+    and message size. A document that measured only some modes does not drop
+    the others' baselines."""
+    def where(doc: dict) -> tuple:
+        host = doc["host"]
+        return (doc["row"], host["name"], host["virt"], host["accel"],
+                doc.get("profile"), doc.get("rr_size"))
+
+    kept: dict[tuple[str, str], dict] = {}
+    for doc in docs:
+        if where(doc) == where(new):
+            for run in doc["runs"]:
+                if run["status"] == "ok":
+                    kept[(run["direction"], run["mode"])] = run
+    return {"runs": list(kept.values())}
+
+
+def ratchet_failures(docs: list[dict], new: dict) -> list[str]:
+    """Why the ratchet fails `new` against the committed `docs`. A
+    correctness-only row has no performance to hold."""
+    if new.get("correctness_only"):
+        return []
+    return regression_reasons(ratchet_baseline(docs, new), new)
+
+
+def median_runs(rounds: list[list[dict]]) -> list[dict]:
+    """One run per (direction, mode) out of several rounds: the median by the
+    ratchet's metric, the slower middle one of an even count. A failure in
+    any round is the result, so repeating a run cannot hide it."""
+    grouped: dict[tuple[str, str], list[dict]] = {}
+    for runs in rounds:
+        for run in runs:
+            grouped.setdefault((run["direction"], run["mode"]), []).append(run)
+    out = []
+    for (_, mode), runs in grouped.items():
+        failed = [r for r in runs if r["status"] != "ok"]
+        if failed:
+            out.append(failed[0])
+            continue
+        key, higher_is_worse, _ = RATCHET[mode]
+        ranked = sorted(runs, key=lambda r: r["client"][key], reverse=higher_is_worse)
+        pick = ranked[(len(ranked) - 1) // 2]
+        if len(runs) > 1:
+            pick = dict(pick, rounds=[r["client"][key] for r in runs])
+        out.append(pick)
+    return out
 
 
 def _client(doc: dict, direction: str, mode: str) -> dict | None:
@@ -192,13 +253,29 @@ def bridge_ratios(harland: dict, linux_guest: dict) -> dict:
     return out
 
 
+def guest_ratios(harland: dict, linux: dict) -> dict:
+    """Harland's bulk rate with a Linux guest over two Linux guests' on the
+    same bridge, for each direction that reported."""
+    base = _client(linux, DIR_LINUX_LINUX, "tcp-bulk")
+    out: dict[str, float] = {}
+    if not base or base["bits_per_sec"] <= 0:
+        return out
+    for key, direction in (("bulk_harland_to_guest_over_linux", DIR_HARLAND_TO_LINUX),
+                           ("bulk_guest_to_harland_over_linux", DIR_LINUX_TO_HARLAND)):
+        got = _client(harland, direction, "tcp-bulk")
+        if got:
+            out[key] = got["bits_per_sec"] / base["bits_per_sec"]
+    return out
+
+
 def ratio_failures(ratios: dict) -> list[str]:
     """Which criterion bars `ratios` misses. An absent key is not a miss."""
     bad = []
     bal = ratios.get("tx_balance")
     if bal is not None and bal < TX_BALANCE_MIN:
         bad.append(f"tx balance {bal:.4f} < {TX_BALANCE_MIN}")
-    for key in ("bulk_harland_to_host_over_linux", "bulk_host_to_harland_over_linux"):
+    for key in ("bulk_harland_to_host_over_linux", "bulk_host_to_harland_over_linux",
+                "bulk_harland_to_guest_over_linux", "bulk_guest_to_harland_over_linux"):
         if key in ratios and ratios[key] < BULK_MIN_FRACTION:
             bad.append(f"{key} {ratios[key]:.4f} < {BULK_MIN_FRACTION}")
     for key, value in ratios.items():
@@ -225,8 +302,26 @@ def archive_before(path: Path) -> Path | None:
     return dest
 
 
+# Set for the runner inside its own user and network namespaces, where it
+# is root over the bridge it makes and nothing else.
+ROOTLESS_ENV = "RPERF_ROOTLESS"
+
+
+def rootless() -> bool:
+    return os.environ.get(ROOTLESS_ENV) == "1"
+
+
+def enter_rootless(argv: list[str]) -> None:
+    """Start the runner again in user and network namespaces of its own. A
+    bridge, its taps and vhost need no privilege there, and no other run on
+    the host can meet its names or addresses. It has no uplink."""
+    os.environ[ROOTLESS_ENV] = "1"
+    os.execvp("unshare", ["unshare", "-Urn", "--kill-child", "--fork", *argv])
+
+
 def _sudo(mx, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-    res = subprocess.run(["sudo", "-n", *args], capture_output=True, text=True)
+    as_root = [] if rootless() else ["sudo", "-n"]
+    res = subprocess.run([*as_root, *args], capture_output=True, text=True)
     if check and res.returncode != 0:
         raise mx.SetupError(f"sudo {' '.join(args)}: {(res.stderr or res.stdout).strip()[-400:]}")
     return res
@@ -265,8 +360,11 @@ class TapBridge:
     """
 
     def __init__(self, mx, b, nat_iface: str | None = None, gso_max_size: int | None = None):
-        if not mx.sudo_ok():
-            raise mx.SetupError("a tap bridge needs passwordless sudo")
+        if rootless():
+            if nat_iface is not None:
+                raise mx.SetupError("a rootless bridge has no uplink to NAT to")
+        elif not mx.sudo_ok():
+            raise mx.SetupError("a tap bridge needs passwordless sudo, or `run --rootless`")
         self.mx = mx
         self.b = b
         self.nat_iface = nat_iface
@@ -283,12 +381,16 @@ class TapBridge:
         # A crashed run leaves the name behind. Removing our bridge does
         # not touch any other device.
         _sudo(mx, "ip", "link", "del", BR, check=False)
-        _sudo(mx, "ip", "link", "add", BR, "type", "bridge")
+        _sudo(mx, "ip", "link", "add", BR, "address", BR_MAC, "type", "bridge")
         try:
             _sudo(mx, "ip", "addr", "add", f"{HOST_IP}/24", "dev", BR)
             _sudo(mx, "ip", "link", "set", BR, "up")
             # Before any socket exists. The route device is this bridge.
             self._cap_gso(())
+            if rootless():
+                _sudo(mx, "ip", "link", "set", "lo", "up")
+                self._udhcpd()
+                return
             pid = self.b.scratch / "dnsmasq.pid"
             log = self.b.scratch / "dnsmasq.log"
             leases = self.b.scratch / "dnsmasq.leases"
@@ -315,6 +417,21 @@ class TapBridge:
         except Exception:
             self.close()
             raise
+
+    def _udhcpd(self) -> None:
+        """busybox's DHCP server: the namespace has no users for dnsmasq to
+        drop its privileges to."""
+        first, last, mask, _ = DHCP_RANGE.split(",")
+        conf = self.b.scratch / "udhcpd.conf"
+        leases = self.b.scratch / "udhcpd.leases"
+        leases.write_text("")
+        conf.write_text(
+            f"start {first}\nend {last}\ninterface {BR}\nlease_file {leases}\n"
+            f"pidfile {self.b.scratch / 'udhcpd.pid'}\nopt subnet {mask}\n"
+            f"opt router {HOST_IP}\nopt dns {HOST_IP}\nopt lease 86400\n", encoding="utf-8")
+        self._dhcpd = subprocess.Popen(
+            ["busybox", "udhcpd", "-f", str(conf)],
+            stdout=open(self.b.scratch / "udhcpd.log", "a"), stderr=subprocess.STDOUT)
 
     def _nat_up(self) -> None:
         iface = self.nat_iface
@@ -369,8 +486,8 @@ class TapBridge:
         """virtio-net arguments for tap `which` (created on first use)."""
         if which not in self.taps:
             name = f"rperf{which}"
-            user = os.environ.get("USER") or "aaron"
-            _sudo(self.mx, "ip", "tuntap", "add", "dev", name, "mode", "tap", "user", user)
+            owner = [] if rootless() else ["user", os.environ.get("USER") or "aaron"]
+            _sudo(self.mx, "ip", "tuntap", "add", "dev", name, "mode", "tap", *owner)
             _sudo(self.mx, "ip", "link", "set", name, "master", BR)
             _sudo(self.mx, "ip", "link", "set", name, "up")
             self._cap_gso((name,))
@@ -384,6 +501,10 @@ class TapBridge:
         for name in self.taps.values():
             _sudo(self.mx, "ip", "link", "del", name, check=False)
         self.taps.clear()
+        dhcpd = getattr(self, "_dhcpd", None)
+        if dhcpd is not None:
+            dhcpd.kill()
+            dhcpd.wait()
         pid = getattr(self, "_pid", None)
         if pid is not None and Path(pid).is_file():
             text = Path(pid).read_text(encoding="utf-8", errors="replace").strip()
@@ -475,9 +596,14 @@ def run_bridge_harland_harland(mx, b, mode: str, bridge: TapBridge) -> list[dict
                        serial_s.read_text(encoding="utf-8", errors="replace"))]
 
 
-def _host_vmlinuz(mx) -> Path:
-    """The host kernel. Ubuntu ships it root-only; QEMU runs as the user,
+def _guest_vmlinuz(mx) -> Path:
+    """The Linux guest's kernel: RPERF_GUEST_KERNEL, else the host's. Ubuntu ships it root-only; QEMU runs as the user,
     so an unreadable file is copied once to a user-readable cache."""
+    given = os.environ.get("RPERF_GUEST_KERNEL")
+    if given:
+        if not os.access(given, os.R_OK):
+            raise mx.SetupError(f"RPERF_GUEST_KERNEL {given} is not readable")
+        return Path(given)
     path = Path(f"/boot/vmlinuz-{platform.release()}")
     if not path.is_file():
         raise mx.SetupError(f"no host kernel at {path}")
@@ -551,19 +677,21 @@ def cpio_newc(files: list[tuple[str, bytes, int]]) -> bytes:
     return bytes(out)
 
 
-def linux_guest_init_c(rperf_args: list[str]) -> str:
+def linux_guest_init_c(rperf_args: list[str], ip: str = LINUX_GUEST_IP) -> str:
     """C source for the Linux guest's /init.
 
     The host kernel does not apply `ip=` (CONFIG_IP_PNP is off), so this
     program gives eth0 its address before it starts rperf. rperf stays a
     child: when PID 1 exits, the kernel panics and the UART drops the
-    summary that was still queued.
+    summary that was still queued. The kernel's TCP counters follow the
+    summary on the console: retransmissions explain a slow bulk run.
     """
     argv = ", ".join(_c_string(a) for a in ["rperf", *rperf_args])
     return (
         "#include <arpa/inet.h>\n"
         "#include <fcntl.h>\n"
         "#include <net/if.h>\n"
+        "#include <stdio.h>\n"
         "#include <string.h>\n"
         "#include <sys/ioctl.h>\n"
         "#include <sys/mount.h>\n"
@@ -584,7 +712,7 @@ def linux_guest_init_c(rperf_args: list[str]) -> str:
         "    memset(&ifr, 0, sizeof ifr);\n"
         "    strncpy(ifr.ifr_name, \"eth0\", IFNAMSIZ - 1);\n"
         "    ifr.ifr_addr.sa_family = AF_INET;\n"
-        f"    inet_pton(AF_INET, \"{LINUX_GUEST_IP}\", &((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr);\n"
+        f"    inet_pton(AF_INET, \"{ip}\", &((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr);\n"
         "    if (ioctl(fd, SIOCSIFADDR, &ifr) < 0) {\n"
         "        close(fd);\n"
         "        return 2;\n"
@@ -603,6 +731,15 @@ def linux_guest_init_c(rperf_args: list[str]) -> str:
         "    close(fd);\n"
         "    return 0;\n"
         "}\n"
+        "static void tcp_counters(const char *path) {\n"
+        "    char line[4096];\n"
+        "    FILE *f = fopen(path, \"r\");\n"
+        "    while (f && fgets(line, sizeof line, f))\n"
+        "        if (strncmp(line, \"Tcp\", 3) == 0)\n"
+        "            printf(\"%s\", line);\n"
+        "    if (f)\n"
+        "        fclose(f);\n"
+        "}\n"
         "int main(void) {\n"
         "    pid_t child;\n"
         "    int status;\n"
@@ -619,6 +756,9 @@ def linux_guest_init_c(rperf_args: list[str]) -> str:
         "        _exit(127);\n"
         "    }\n"
         "    waitpid(child, &status, 0);\n"
+        "    tcp_counters(\"/proc/net/snmp\");\n"
+        "    tcp_counters(\"/proc/net/netstat\");\n"
+        "    fflush(stdout);\n"
         "    for (;;) {\n"
         "        pause();\n"
         "    }\n"
@@ -626,7 +766,7 @@ def linux_guest_init_c(rperf_args: list[str]) -> str:
     )
 
 
-def linux_initrd(mx, b, rperf_args: list[str]) -> Path:
+def linux_initrd(mx, b, rperf_args: list[str], ip: str = LINUX_GUEST_IP) -> Path:
     """An initramfs whose /init brings eth0 up, then execs rperf.
 
     The guest kernel is the host's, which has virtio-net built in. Dynamic
@@ -636,7 +776,7 @@ def linux_initrd(mx, b, rperf_args: list[str]) -> Path:
     if cc is None:
         raise mx.SetupError("no C compiler for the Linux guest init")
     stage = b.scratch / "linux-init-src.c"
-    stage.write_text(linux_guest_init_c(rperf_args), encoding="utf-8")
+    stage.write_text(linux_guest_init_c(rperf_args, ip), encoding="utf-8")
     init = b.scratch / "linux-init"
     res = subprocess.run([cc, "-O2", "-o", str(init), str(stage)], capture_output=True, text=True)
     if res.returncode != 0:
@@ -661,10 +801,11 @@ def linux_initrd(mx, b, rperf_args: list[str]) -> Path:
     return out
 
 
-def boot_linux_guest(mx, b, name: str, rperf_args: list[str], nic: list[str]):
+def boot_linux_guest(mx, b, name: str, rperf_args: list[str], nic: list[str],
+                     ip: str = LINUX_GUEST_IP):
     """Boot the Linux guest on `nic` (the same virtio flags Harland uses)."""
-    initrd = linux_initrd(mx, b, rperf_args)
-    kernel = _host_vmlinuz(mx)
+    initrd = linux_initrd(mx, b, rperf_args, ip)
+    kernel = _guest_vmlinuz(mx)
     dest = b.scratch / name
     dest.mkdir(parents=True, exist_ok=True)
     serial = dest / "serial.log"
@@ -672,7 +813,7 @@ def boot_linux_guest(mx, b, name: str, rperf_args: list[str], nic: list[str]):
     cpu = "host" if b.accel == "kvm" else "Haswell-v1"
     append = (
         "console=ttyS0 net.ifnames=0 biosdevname=0 intel_iommu=on "
-        f"ip={LINUX_GUEST_IP}::{HOST_IP}:255.255.255.0::eth0:off"
+        f"ip={ip}::{HOST_IP}:255.255.255.0::eth0:off"
     )
     argv = [
         "timeout", str(b.boot_timeout), *mx.QEMU_BOOT,
@@ -731,6 +872,83 @@ def run_bridge_linux_guest(mx, b, mode: str, bridge: TapBridge) -> list[dict]:
     runs.append(mx.outcome(mode, DIR_HOST_TO_LINUX, client_text,
                            serial.read_text(encoding="utf-8", errors="replace")))
     return runs
+
+
+def run_bridge_harland_linux(mx, b, mode: str, bridge: TapBridge) -> list[dict]:
+    """Both directions between a Harland guest (tap a) and a Linux guest (tap b)."""
+    runs = []
+    port = str(mx.GUEST_PORT)
+    name = f"br-lgh-{mode}"
+    qemu, serial = b.guest(name + "-s", ["-s", "-p", port, *mx.server_args(mode)], bridge.nic("a"))
+    client_text = ""
+    try:
+        ip = lease_ip(serial) if mx.wait_text(serial, "rperf: listening", b.boot_timeout, qemu) else None
+        if ip is None:
+            b.note(f"{name}: the Harland guest never listened on an address (see {serial})")
+        else:
+            client_text = _linux_client(mx, b, name + "-c", ip, mode, bridge.nic("b"), LINUX_GUEST_IP)
+    finally:
+        mx.stop(qemu, 60)
+    runs.append(mx.outcome(mode, DIR_LINUX_TO_HARLAND, client_text,
+                           serial.read_text(encoding="utf-8", errors="replace")))
+
+    name = f"br-hlg-{mode}"
+    qemu, serial = boot_linux_guest(mx, b, name + "-s", ["-s", "-p", port, *mx.server_args(mode)],
+                                    bridge.nic("b"))
+    client_text = ""
+    try:
+        if mx.wait_text(serial, "rperf: listening", b.boot_timeout, qemu):
+            client, clog = b.guest(
+                name + "-c",
+                ["-c", LINUX_GUEST_IP, "-p", port, *mx.client_args(mode, b.seconds, b.size)],
+                bridge.nic("a"))
+            mx.stop(client, b.boot_timeout)
+            client_text = clog.read_text(encoding="utf-8", errors="replace")
+        else:
+            b.note(f"{name}: the Linux guest never listened (see {serial})")
+        _settle(mx, serial, mode)
+    finally:
+        mx.stop(qemu, 0)
+    runs.append(mx.outcome(mode, DIR_HARLAND_TO_LINUX, client_text,
+                           serial.read_text(encoding="utf-8", errors="replace")))
+    return runs
+
+
+def run_bridge_linux_linux(mx, b, mode: str, bridge: TapBridge) -> list[dict]:
+    """Two Linux guests on the bridge: the baseline for bridge-harland-linux."""
+    name = f"br-ll-{mode}"
+    qemu, serial = boot_linux_guest(
+        mx, b, name + "-s", ["-s", "-p", str(mx.GUEST_PORT), *mx.server_args(mode)], bridge.nic("a"))
+    client_text = ""
+    try:
+        if mx.wait_text(serial, "rperf: listening", b.boot_timeout, qemu):
+            client_text = _linux_client(mx, b, name + "-c", LINUX_GUEST_IP, mode,
+                                        bridge.nic("b"), LINUX_PEER_IP)
+        else:
+            b.note(f"{name}: the server guest never listened (see {serial})")
+        _settle(mx, serial, mode)
+    finally:
+        mx.stop(qemu, 0)
+    return [mx.outcome(mode, DIR_LINUX_LINUX, client_text,
+                       serial.read_text(encoding="utf-8", errors="replace"))]
+
+
+def _linux_client(mx, b, name: str, server_ip: str, mode: str, nic: list[str], ip: str) -> str:
+    """The console of a Linux guest at `ip` that measured `server_ip`. Its
+    init outlives rperf, so the guest is ended once the report is out."""
+    qemu, serial = boot_linux_guest(
+        mx, b, name, ["-c", server_ip, "-p", str(mx.GUEST_PORT), *mx.client_args(mode, b.seconds, b.size)],
+        nic, ip)
+    mx.wait_text(serial, _report_pattern(mode), b.seconds + b.boot_timeout, qemu)
+    time.sleep(0.5)
+    mx.stop(qemu, 0)
+    return serial.read_text(encoding="utf-8", errors="replace")
+
+
+def _settle(mx, serial: Path, mode: str) -> None:
+    """Give a serving Linux guest's console time for its own bulk summary."""
+    if mode == "tcp-bulk":
+        mx.wait_text(serial, "bits/sec received", 10)
 
 
 class Peer:

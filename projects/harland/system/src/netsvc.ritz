@@ -655,7 +655,7 @@ const TCP_POSTED_LEN: i64 = MAX_CONN * TCP_POSTED_ROW
 pub var g_tcp_posted: [TCP_POSTED_LEN]Posted
 # The send limit of a stream whose writes netd drops at once.
 const NO_SEND_LIMIT: u64 = 18446744073709551615
-# The event slots one received segment can need: a jumbo run (RCV_ARENA,
+# The event slots one received segment can need: a gathered run (RCV_ARENA,
 # in APP_SLOT pieces) plus the FIN and a writable. While the ring has this
 # many free, a delivery fits without the hold. A segment waits for its
 # peer to retransmit it until the ring does, or the hold can take the
@@ -2944,6 +2944,11 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
             self.tcp_slots[slot].eof_due = true
             self.release_eof(slot, e.handle)
             return
+        # One unread EV_WRITABLE says it all. An app that only writes reads
+        # none, and a second would in time fill the ring and the owed replies,
+        # after which netd takes no more of its requests.
+        if e.kind == EV_WRITABLE and self.unread_event(a, EV_WRITABLE, e.handle)
+            return
         # EV_WRITABLE and EV_CLOSED carry no payload.
         let _ = self.publish_stream(a, e.kind, 0, e.handle, 0, app_addr_none(), 0, @empty)
 
@@ -3264,6 +3269,20 @@ impl<N: Queue + NicControl, C: NetClock, W: AppWake> NetSvc<N, C, W>
         match self.apps[a].ev.used()
             Ok(used) => Some(self.apps[a].ev.write - used)
             Err(_) => None
+
+    # Whether attachment `a` has an event `kind` of stream `handle` still to
+    # read, in its ring or owed to it.
+    pub fn unread_event(self: @NetSvc<N, C, W>, a: i64, kind: u16, handle: u32) -> bool
+        for i in 0..self.apps[a].owed_count
+            let o: Owed = self.apps[a].owed[(self.apps[a].owed_head + i) % OWED_CAP]
+            if o.kind == kind and o.handle == handle
+                return true
+        let end: u64 = self.apps[a].ev.write
+        for seq in self.first_unread(a).unwrap_or(end)..end
+            let d: AppDesc = self.apps[a].ev.posted_desc(seq)
+            if d.kind == kind and d.handle == handle
+                return true
+        false
 
     # Copy connection `slot`'s unread events back in front of its hold. The
     # window still counts those bytes, so they fit unless the app's index is

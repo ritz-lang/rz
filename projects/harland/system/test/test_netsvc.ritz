@@ -63,7 +63,7 @@ import net_abi.app {
     APP_CLOSE, APP_CONNECT, APP_WRITE, APP_LISTEN, APP_ACCEPT, APP_SHUTDOWN, APP_KEEPALIVE,
     APP_HOLD, APP_HOLD_DELIVER, APP_HOLD_KEEP, EV_VOID,
     AppKeepalive, EV_DATAGRAM,
-    EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_STREAM, EV_CONNECTED,
+    EV_PING_REPLY, EV_BOUND, EV_CLOSED, EV_ERROR, EV_WRITABLE, EV_STREAM, EV_CONNECTED,
     EV_ACCEPTED, EV_EOF, PING_DEADLINE_MS, APP_SLOT,
 }
 import libnet.ring { AppProducer, AppConsumer, AppPublish, AppPoll, AppBytes, APP_COPY_MAX, app_req_ring, app_ev_ring, app_send_limit, app_service_parked }
@@ -6208,6 +6208,93 @@ fn test_a_streams_send_limit_is_the_room_netd_has_for_it() -> i32
     assert drv_tcp(8100, st.local_port, seq_add(st.peer_iss, 1), all, TCP_ACK, 65535, @empty), "acknowledged"
     at(svc, 50).service()
     assert room_after(region, @st, HELD_MSS * 3) == room, "and the room is back"
+    0
+
+# One pure ACK that shuts the peer's window again.
+fn shut_window(remote: u16, st: @TcpTestStream) -> bool
+    let empty: [0]u8 = []
+    drv_tcp(
+        remote, st.local_port, seq_add(st.peer_iss, 1), seq_add(st.our_iss, 1),
+        TCP_ACK, 0, @empty
+    )
+
+# The peer's window shuts and opens `times` times from `start` ms.
+fn flap_window(svc: @&TestSvc, remote: u16, st: @TcpTestStream, start: u64, times: i64) -> bool
+    for i in 0..times
+        let now: u64 = start + 2 * i as u64
+        if not shut_window(remote, st)
+            return false
+        at(svc, now).service()
+        if not open_shut_window(remote, st)
+            return false
+        at(svc, now + 1).service()
+    true
+
+# More reopened windows than the event ring and the owed replies hold.
+const FLAPS: i64 = APP_DEPTH as i64 + OWED_CAP + 1
+
+# A bulk sender reads no events, and netd takes no request while its owed
+# replies are full: the events of a window that keeps reopening must not
+# fill them.
+[[test]]
+fn test_a_writer_that_reads_no_events_outlasts_a_flapping_window() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish_shut(svc, 8101)
+        Some(s) => s
+        None =>
+            assert false, "established with a shut window"
+            return 1
+    assert flap_window(svc, 8101, @st, 100, FLAPS), "the window flaps"
+    drv_take_all()
+    let a = svc.app_slot(APP_H).unwrap()
+    assert svc.apps[a].owed_count == 0, "nothing is owed"
+    assert svc.unread_event(a, EV_WRITABLE, st.handle), "the app was told"
+    assert not svc.unread_event(a, EV_WRITABLE, st.handle + 1), "for this stream only"
+    assert app_write(2, st.handle, "hello"), "the write is published"
+    at(svc, 1000).service()
+    assert take_data().bytes == 5, "and it is sent"
+    0
+
+[[test]]
+fn test_a_window_that_reopens_after_the_app_read_of_it_is_told_again() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish_shut(svc, 8102)
+        Some(s) => s
+        None =>
+            assert false, "established with a shut window"
+            return 1
+    for round in 0..2
+        assert flap_window(svc, 8102, @st, 100 * (round as u64 + 1), 3), "the window flaps"
+        assert app_event() and g_evd.kind == EV_WRITABLE, "told once"
+        assert g_evd.handle == st.handle, "of its stream"
+        assert not app_event(), "and once only"
+    0
+
+# Other events fill the ring, so the reopened window is owed, once.
+[[test]]
+fn test_a_flapping_window_is_owed_once_on_a_full_event_ring() -> i32
+    let svc = bound(10)
+    app_attach(svc)
+    let st = match establish_shut(svc, 8103)
+        Some(s) => s
+        None =>
+            assert false, "established with a shut window"
+            return 1
+    app_bind(2, 5000)
+    at(svc, 20).service()
+    let depth = APP_DEPTH as i64
+    for sent in 1..depth + 1
+        drv_udp(4000, 5000, "d")
+        if sent % RX_BUDGET == 0 or sent == depth
+            at(svc, 21).service()
+    app_bind(3, 5001)
+    at(svc, 22).service()
+    let a = svc.app_slot(APP_H).unwrap()
+    assert svc.apps[a].owed_count == 0, "the bind's answer took the last slot"
+    assert flap_window(svc, 8103, @st, 100, OWED_CAP + 1), "the window flaps"
+    assert svc.apps[a].owed_count == 1, "one event is owed"
     0
 
 # A send that names a TCP listener's handle. TCP and UDP ports are separate,
