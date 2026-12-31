@@ -56,7 +56,7 @@ LOCAL_MODULES = {
     "indium_run_session",  # projects/indium/tools/, the installed run's driver
     "disk_session",  # projects/rperf/tools/, the disk bench's driver
     "manifest",  # projects/ritz/manifest.py, the ritz.toml schema
-    "packages",  # projects/ritz/packages.py, rz pack / install
+    "packages",  # projects/ritz/packages.py, rz lib pack / install
     "package_link",  # projects/ritz/package_link.py, the link swap
     "cache",  # projects/ritz/cache.py, the closure store
     "build_pipeline",  # projects/ritz/build_pipeline.py

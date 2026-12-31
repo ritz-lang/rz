@@ -28,7 +28,7 @@ BUILD_PY = PKG_DIR / "build.py"
 # run/clean, and list is the workspace inventory.
 RZ_COMMANDS = {"build", "test", "run", "list", "clean", "cache",
                # docs/PACKAGES.md §2
-               "pack", "install", "uninstall",
+               "lib",
                # rz fuzz: the campaign entry point
                "fuzz",
                # rz bench: the benchmark entry point

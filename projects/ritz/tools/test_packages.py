@@ -1,10 +1,10 @@
-"""Packages: `ritz-package.toml`, `rz pack`, `rz install` (AGAST #4865).
+"""Packages: `ritz-package.toml`, `rz lib pack`, `rz lib install` (AGAST #4865).
 
 docs/PACKAGES.md §1-2 and "Slices" item 3. A package is a library's full
 source tree, its `ritz.toml`, a `ritz-package.toml` manifest and one
-`lib<name>.a` per object profile. `rz pack` builds it from a staged copy,
-`rz install` checks every hash before it publishes the tree under
-`$RITZ_PACKAGES/<name>/<version>/`, and `rz install --verify` rebuilds every
+`lib<name>.a` per object profile. `rz lib pack` builds it from a staged copy,
+`rz lib install` checks every hash before it publishes the tree under
+`$RITZ_PACKAGES/<name>/<version>/`, and `rz lib install --verify` rebuilds every
 archive member from the shipped source and compares. A dependency names an
 installed package as `{ version = "…" }`; a path dependency whose directory
 holds `ritz-package.toml` is a package too.
@@ -154,7 +154,7 @@ def test_a_version_dependency_resolves_to_its_install(tmp_path, monkeypatch, cap
     assert (spec.path, spec.sources, spec.prebuilt) == (inst, ["src"], False)
     assert (spec.package.name, spec.package.version) == ("dep", "1.0.0+gabc")
     err = capsys.readouterr().err
-    assert "'gone' 9.9.9 is not installed" in err and "rz install" in err
+    assert "'gone' 9.9.9 is not installed" in err and "rz lib install" in err
     assert "'pinned'" in err and "source_sha256" in err
 
 
@@ -418,9 +418,10 @@ def test_uninstall_removes_the_version(installed):
 
 
 @pytest.mark.unit
-def test_rz_pack_names_a_package_by_its_package_name():
-    """`rz pack ritzlib`: no projects/ritzlib, but one workspace package is
-    named ritzlib (docs/PACKAGES.md §2's CLI)."""
+def test_rz0_takes_library_packages_under_lib_and_by_package_name():
+    """`rz lib pack ritzlib`: no projects/ritzlib, but one workspace package is
+    named ritzlib (docs/PACKAGES.md §2's CLI). A bare `rz install` is the
+    system install rz serves, never rz0's."""
     import importlib.machinery
     import importlib.util
     loader = importlib.machinery.SourceFileLoader("rz_cli_4865", str(REPO / "rz0"))
@@ -429,6 +430,16 @@ def test_rz_pack_names_a_package_by_its_package_name():
     assert rz.resolve_package("ritzlib") == "ritz/ritzlib"
     assert rz.resolve_package("ritz/ritzlib") == "ritz/ritzlib"
     assert rz.resolve_package("no-such-package-4865") is None
+    parser = rz.build_parser()
+    for argv, func in (
+        (["lib", "pack", "ritzlib"], rz.cmd_lib_pack),
+        (["lib", "install", "a.tar.gz"], rz.cmd_lib_install),
+        (["lib", "uninstall", "a", "1.0"], rz.cmd_lib_uninstall),
+    ):
+        assert parser.parse_args(argv).lib_func is func
+    for word in ("pack", "install", "uninstall"):
+        with pytest.raises(SystemExit):
+            parser.parse_args([word, "a", "1.0"])
 
 
 @pytest.mark.unit

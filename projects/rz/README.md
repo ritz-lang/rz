@@ -7,7 +7,7 @@ The workspace CLI of the Ritz ecosystem, written in Ritz (epic #5095).
 build tool, builds it on a fresh clone and serves the commands it does not
 implement yet: `tools/rz-routes` lists the commands `rz` serves (`list`,
 `clean`, `build`, `test`, `run`, `new`, `--help` and `--version`), and any
-other (today `cache`, `pack`, `install` and `uninstall`) falls to `rz0`.
+other (today `cache` and `lib`) falls to `rz0`.
 That list grows until `rz0` serves nothing and goes away. A command `rz`
 fails is never retried on `rz0`. The project was named `projects/rzrz` until
 #5101.
@@ -310,6 +310,8 @@ You do not run this binary by hand: `./rz` runs it.
 ./rz run <project> -- args
 ./rz clean <project>
 ./rz package <project> [--sign file:KEY --cert CERT] [-o DIR]
+rz install <project> [--sign file:KEY --cert CERT] [-o DIR]   # on Indium
+rz uninstall <package>                                        # on Indium
 ```
 
 `--help` reports:
@@ -326,6 +328,8 @@ Usage:
     rz list                     List all projects in workspace
     rz clean [PROJECT]          Remove build artifacts (or all with --all)
     rz package PROJECT          Write PROJECT's Indium package, a .rzpkg
+    rz install PROJECT          Indium: build PROJECT and install its package
+    rz uninstall PACKAGE        Indium: remove an installed package
 
 Options:
     --all                       Apply to all projects
@@ -337,13 +341,13 @@ Options:
     --target-os OS              build: only the [[bin]]s for OS (linux, harland)
     --bin LIST                  build: only the [[bin]]s LIST names (a,b)
     --image-root DIR            build: as the guest does, with DIR's tools
-    --sign file:KEY --cert CERT package: sign it with that release key
-    -o DIR                      package: write it into DIR
+    --sign file:KEY --cert CERT package, install: sign with that release key
+    -o DIR                      package, install: write it into DIR
     --help, -h                  Show this help message
     --version, -V               Show version information
 
-cache, pack, install and uninstall are not in rz yet: ./rz runs
-them on rz0, the Python bootstrap of rz.
+cache and lib (pack, install and uninstall library packages) are not
+in rz yet: ./rz runs them on rz0, the Python bootstrap of rz.
 ```
 
 ## Packages
@@ -370,6 +374,15 @@ The same tree packs to the same bytes.
   installs. A signed build is a local one: its sequence's low 16 bits come
   from `local-builds`, a counter beside the key. Without `--sign` the
   index is `index.toml`, for a publisher to sign.
+
+`rz install <project>` (`src/install_cmd.ritz`), on Indium, makes the signed
+package with the developer's local key (`src/signing_keys.ritz`) unless
+`--sign` names another, then runs `sudo --service updated -- update install
+FILE`: the trusted prompt comes once the package is finished, and only the
+updater's client gets the right to change the system. `rz uninstall
+<package>` runs `update uninstall` the same way. rz exits with the client's
+status: 0 done, 1 failed or refused, 2 usage, 3 no answer. On Linux both
+refuse and exit 2; library packages are `rz lib install`.
 
 ## Remaining limitation: build and test still reach Python
 
@@ -482,8 +495,7 @@ no-fallback and no-Python-for-`rz` commands.
   reader the tests read packages back with
 - `python3` while the `ritz0` compiler is selected, and for `test`
   (it drives `projects/ritz/build.py` for package and harness builds).
-  `rz0` is needed only by the routes that still use it (cache, pack, install,
-  uninstall). `clean` needs none of these (see above)
+  `rz0` is needed only by the routes that still use it (cache, lib). `clean` needs none of these (see above)
 
 ## Status
 

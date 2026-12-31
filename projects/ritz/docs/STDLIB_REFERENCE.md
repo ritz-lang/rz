@@ -4116,6 +4116,54 @@ fn main() -> i32
 | `dataset_discard` | `fn() -> Result<(), Errno>` | Remove the clone. `Err(NoEnt)` with none, `Err(Busy)` while a file of it is open |
 | `dataset_ready` | `fn() -> Result<(), Errno>` | This boot came up: keep its dataset. Nothing changes in a boot that is no trial |
 
+### elevation
+
+**Module**: `ritzlib.elevation`
+
+The channel a Harland program asks for one more capability on, which the user
+grants or refuses on Prism's trusted prompt: what `sudo` uses
+(`projects/prism/docs/ELEVATION.md`). A child inherits no channel, so a program
+that starts `sudo` itself, as a shell does, seeds its own endpoint into it and
+says in the environment which seed that is.
+
+**Targets**: on Linux `elevation_endpoint` is always `None`.
+
+```ritz
+import ritzlib.command { Command, command }
+import ritzlib.elevation { elevation_endpoint, elevation_environment }
+import ritzlib.errno { Errno }
+import ritzlib.gvec { Vec }
+import ritzlib.option { Option }
+import ritzlib.os.env { env_iter }
+import ritzlib.result { Result }
+import ritzlib.span { span_from_vec }
+import ritzlib.strview { StrView }
+
+# Power the machine off once the user agrees: sudo's exit status.
+fn power_off() -> Result<i32, Errno>
+    let args: [4]StrView = ["/bin/sudo", "--power", "--", "/bin/poweroff"]
+    var cmd: Command = command(args[0], @args)
+    let entries: Vec<StrView> = elevation_environment(env_iter())
+    match elevation_endpoint()
+        Some(endpoint) =>
+            cmd.seed_cap(@endpoint)?
+            cmd.environment(span_from_vec<StrView>(@entries))
+        None => pass                   # sudo says that this program may not ask
+    var child = cmd.spawn()?
+    child.wait()
+
+fn main() -> i32
+    match power_off()
+        Ok(status) => status
+        Err(_) => 1
+```
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `elevation_endpoint` | `fn() -> Option<CapHandle>` | The endpoint this process was seeded with, found by `ELEVATE_SEED_VAR` (`PRISM_ELEVATE_SEED`) in its environment. `None` for a program that may not ask |
+| `endpoint_seed` | `fn(StrView) -> Option<CapHandle>` | The seed that variable's value names, held or not. `None` when it is no decimal below `SPAWN_SEEDS_MAX` |
+| `elevation_environment` | `fn([StrView]) -> Vec<StrView>` | These `KEY=VALUE` entries for a child whose first seed is the endpoint. They view the ones given |
+
 ### driver
 
 **Module**: `ritzlib.driver`

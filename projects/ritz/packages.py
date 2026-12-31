@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Packages: `ritz-package.toml`, `rz pack`, `rz install` (AGAST #4865).
+"""Packages: `ritz-package.toml`, `rz lib pack`, `rz lib install` (AGAST #4865).
 
 docs/PACKAGES.md §1-2. A package is a library's full source tree, its
 `ritz.toml`, a `ritz-package.toml` manifest (the marker, which also names
@@ -11,7 +11,7 @@ per object profile:
     packages.py install --verify <name> <version>
     packages.py uninstall <name> <version>
 
-`rz pack`, `rz install` and `rz uninstall` run this file, as `rz cache` runs
+`rz lib pack`, `install` and `uninstall` run this file, as `rz cache` runs
 cas.py. Installs live in `$RITZ_PACKAGES/<name>/<version>/` (packages_root):
 data, not cache, so nothing here ever deletes one but `uninstall`.
 
@@ -246,7 +246,7 @@ def _toml_value(v) -> str:
 def render_marker(info: PackageInfo) -> str:
     """`ritz-package.toml` for `info`. `name = "…"` is the first line of
     [package], the form cas.package_marker_name and ritz1 scan for."""
-    out = ["# Written by `rz pack` (docs/PACKAGES.md §1): edit nothing.",
+    out = ["# Written by `rz lib pack` (docs/PACKAGES.md §1): edit nothing.",
            "[package]",
            f"name = {_toml_value(info.name)}",
            f"version = {_toml_value(info.version)}",
@@ -446,7 +446,7 @@ def staged_manifest_text(text: str, config: dict, deps: dict) -> str:
             kept.append(line)
     new = "\n".join(kept).rstrip("\n") + "\n"
     if deps:
-        new += ("\n# Rewritten by `rz pack`: each dependency is a package, by version.\n"
+        new += ("\n# Rewritten by `rz lib pack`: each dependency is a package, by version.\n"
                 "[dependencies]\n")
         new += "".join(f"{_toml_key(n)} = {_toml_value(deps[n])}\n" for n in sorted(deps))
     want = {k: v for k, v in config.items() if k != "dependencies"}

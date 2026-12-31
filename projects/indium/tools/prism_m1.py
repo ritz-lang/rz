@@ -296,6 +296,18 @@ The part `gpu`:
 runs through the trusted prompt: UNASKED, TAMPERED, CANCEL, SWAP, INSTALL,
 SECOND and, across a reboot, BOOT.
 
+`rz-install` is one of three boots of the same root and storage disks,
+named by --leg:
+
+  install    `rz install hailer`, typed in a workspace in the home, builds
+             the service of test/fixtures/hailer and raises the trusted
+             prompt (INSTALL); once the password is given, svcd runs the new
+             build in place of the image's (SWAP).
+  uninstall  the system is the clone the install staged and it has the new
+             build (BOOTED); `rz uninstall hailer` is approved (UNINSTALL).
+  gone       the system is the clone the uninstall staged, without
+             /bin/hailer (GONE).
+
 `elevate` boots to the first prompt (READY to JOB) and then, with
 /bin/elevate-probe (prism's src/elevate_probe.ritz) as the program elevated:
 
@@ -1809,6 +1821,7 @@ _TEXT_KEYS = {
     "-": "minus",
     ".": "dot",
     "/": "slash",
+    "?": "shift-slash",
     ";": "semicolon",
     ",": "comma",
     "=": "equal",
@@ -2052,7 +2065,31 @@ def _blank_rgb(width: int, height: int, colour: tuple[int, int, int]) -> bytearr
 # --------------------------------------------------------------------------
 
 
+def _selftest_rz_install() -> bool:
+    boot = "[    6.1] [root] system dataset {}, on trial: the next boot falls back\n"
+    clones = [
+        ("hailer-7", "hailer", True), ("hailcat-7", "hailer", False),
+        ("hailcat-7-removed", "hailcat", False), ("hailcat-7-removed", "hailcat-removed", True),
+        ("hailcat-7", "hailcat-removed", False),
+    ]
+    for dataset, want, runs in clones:
+        if runs_clone(boot.format(dataset), want) != runs:
+            print(f"FAIL: selftest runs_clone: {dataset} as {want}")
+            return False
+    screens = [
+        (["$ rz x; echo status $?", "status 127", "~>"], 127), (["status 1", "status 0"], 0),
+        (["exit status 3", "status"], None), ([], None),
+    ]
+    for lines, want in screens:
+        if exit_status(lines) != want:
+            print(f"FAIL: selftest exit_status {lines}")
+            return False
+    return True
+
+
 def selftest() -> int:
+    if not _selftest_rz_install():
+        return EXIT_FAIL
     ready_cases = [
         ("log\nprismd: ready, seat seat0, pid 7\nmore\n", True),
         ("[init_prism] starting prismd...\n", False),
@@ -3935,6 +3972,183 @@ def update(args: argparse.Namespace) -> int:
         state.timeline.enter("stop")
         qemu.kill()
         qemu.wait()
+        print(state.timeline.report(state.shots))
+
+
+# `rz install` and `rz uninstall` over four boots of one machine
+# (test_prism_boot.sh's rzinstall stage). hailer is the service of
+# test/fixtures/hailer: the image's /bin/hailer only sleeps, and the build
+# the guest makes says so. hailcat is a program the image has not.
+HAIL_WORKSPACE = "/home/harland/hail"
+HAILER_STARTED = "[svcd] started hailer pid "
+HAILER_NEW = "[hailer] the build rz install made is running"
+HAILER_STAYS = "service hailer stays and would have no /bin/hailer to run"
+CAME_UP = "reported that the system came up"
+STATUS_SHOWN = re.compile(r"^status (\d+)$")
+STATUS_NOT_FOUND = 127  # rzsh's, for a command that is not there
+
+
+def runs_clone(serial: str, dataset: str) -> bool:
+    """Whether the boot `serial` logs ran the clone `dataset`: a package's
+    name, with `-removed` for the one an uninstall made."""
+    name, _, removed = dataset.partition("-")
+    end = "-removed" if removed else ""
+    return re.search(rf"\[root\] system dataset {name}-\d+{end}(?![-\w])", serial) is not None
+
+
+def exit_status(lines: list[str]) -> int | None:
+    """What the last `echo status $?` on the screen printed."""
+    found = [m for line in lines if (m := STATUS_SHOWN.match(line.strip()))]
+    return int(found[-1].group(1)) if found else None
+
+
+def _type_for_status(state: Watch, qmp: fbcon_screen.Qmp, command: str) -> bool:
+    """Type `command` and an `echo` of its exit status, once the screen shows
+    no earlier command's status."""
+    state.send(qmp, type_keys("clear") + " ret")
+    if state.wait_screen(qmp, "`clear` to clear the screen",
+                         lambda s: exit_status(s.lines) is None and s.prompt_ready()) is None:
+        return False
+    state.send(qmp, type_keys(f"{command}; echo status $?") + " ret")
+    return True
+
+
+def _approved(state: Watch, qmp: fbcon_screen.Qmp, tag: str, command: str) -> int | None:
+    """Type `command`, give the password at the prompt it raises, and wait
+    for exit status 0: the serial log's length before it, None on a failure."""
+    since = len(_serial(state.serial_path))
+    if not _type_for_status(state, qmp, command):
+        return None
+
+    def prompted(_q):
+        if (conn := elevation_prompt(_serial_since(state, since))) is not None:
+            return conn
+        frame = state.shot(qmp)
+        ended = frame is not None and exit_status(frame.screen().lines) is not None
+        return "ended" if ended else None
+
+    if state.wait(qmp, f"`{command}` to raise the prompt", prompted) in (None, "ended"):
+        print(f"FAIL: {tag} `{command}` ended with no prompt")
+        _print_screen(state, qmp)
+        return None
+    if _raise_prompt(state, qmp, since) is None:
+        return None
+    print(f"{tag} `{command}` raised the trusted prompt")
+    state.send(qmp, prism_session.PASSWORD)
+    screen = state.wait_screen(qmp, f"`{command}` to end",
+                               lambda s: exit_status(s.lines) is not None and s.prompt_ready())
+    if screen is None:
+        return None
+    if (status := exit_status(screen.lines)) != 0:
+        print(f"FAIL: {tag} `{command}` exited {status}")
+        _print_screen(state, qmp)
+        return None
+    return since
+
+
+def _print_screen(state: Watch, qmp: fbcon_screen.Qmp) -> None:
+    frame = state.shot(qmp)
+    if frame is not None:
+        for line in frame.screen().lines:
+            if line.strip():
+                print(f"  screen: {line}")
+
+
+def _booted(state: Watch, qmp: fbcon_screen.Qmp, dataset: str) -> bool:
+    """This boot runs the clone `dataset`, hailer's new build in it, and has
+    reported success."""
+    if not runs_clone(_serial(state.serial_path), dataset):
+        print(f"FAIL: the system is not the clone {dataset}")
+        return False
+    return _wait_line(state, qmp, HAILER_NEW, 0) and _wait_line(state, qmp, CAME_UP, 0)
+
+
+def _status_of(state: Watch, qmp: fbcon_screen.Qmp, command: str) -> int | None:
+    """Type `command` and wait for its exit status."""
+    if not _type_for_status(state, qmp, command):
+        return None
+    screen = state.wait_screen(qmp, f"`{command}` to end",
+                               lambda s: exit_status(s.lines) is not None and s.prompt_ready())
+    return None if screen is None else exit_status(screen.lines)
+
+
+def _hail_install(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """INSTALL hailer and SWAP."""
+    if not _wait_line(state, qmp, HAILER_STARTED, 0):
+        return False
+    if HAILER_NEW in _serial(state.serial_path):
+        print("FAIL: INSTALL the image's hailer is the new build already")
+        return False
+    if _run(state, qmp, f"cd {HAIL_WORKSPACE}") is None:
+        return False
+    since = _approved(state, qmp, "INSTALL", "rz install hailer")
+    if since is None or not _wait_line(state, qmp, HAILER_NEW, since):
+        return False
+    print("SWAP svcd runs the build rz install made, with no reboot")
+    return True
+
+
+def _hail_kept(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """BOOTED, REFUSED and INSTALL hailcat."""
+    if not _booted(state, qmp, "hailer"):
+        return False
+    print("BOOTED the next boot runs the clone, with the new hailer, and reports success")
+    since = len(_serial(state.serial_path))
+    if not _update_says(state, qmp, "rz uninstall hailer", HAILER_STAYS):
+        return False
+    if elevation_prompt(_serial_since(state, since)) is not None:
+        print("FAIL: an uninstall that can't be done raised the prompt")
+        return False
+    print("REFUSED no uninstall of the program a service of the image runs, and no prompt for it")
+    return (_run(state, qmp, f"cd {HAIL_WORKSPACE}") is not None
+            and _approved(state, qmp, "INSTALL", "rz install hailcat") is not None)
+
+
+def _hail_uninstall(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """RUNS and UNINSTALL hailcat."""
+    if not _booted(state, qmp, "hailcat"):
+        return False
+    if (status := _status_of(state, qmp, "hailcat")) != 0:
+        print(f"FAIL: RUNS `hailcat` exited {status}")
+        return False
+    print("RUNS the installed hailcat")
+    return _approved(state, qmp, "UNINSTALL", "rz uninstall hailcat") is not None
+
+
+def _hail_gone(state: Watch, qmp: fbcon_screen.Qmp) -> bool:
+    """GONE."""
+    if not _booted(state, qmp, "hailcat-removed"):
+        return False
+    if (status := _status_of(state, qmp, "hailcat")) != STATUS_NOT_FOUND:
+        print(f"FAIL: GONE `hailcat` exited {status}")
+        return False
+    print("GONE the boot after the uninstall has no hailcat, and still the new hailer")
+    return True
+
+
+# The leg each boot runs once it has a prompt, in order.
+RZ_INSTALL_BOOTS = {
+    "install": _hail_install, "kept": _hail_kept, "uninstall": _hail_uninstall, "gone": _hail_gone,
+}
+
+
+def rz_install(args: argparse.Namespace) -> int:
+    state = _start(args)
+    if state is None:
+        return EXIT_SETUP
+    try:
+        qmp = fbcon_screen.Qmp(args.qmp, state.deadline)
+        if not (_to_prompt_plain(state, qmp) and RZ_INSTALL_BOOTS[args.leg](state, qmp)):
+            return EXIT_FAIL
+        print(f"PASS: rzinstall boot `{args.leg}`")
+        return 0
+    except (OSError, ConnectionError) as e:
+        print(f"FAIL: QMP: {e}")
+        return EXIT_FAIL
+    finally:
+        state.timeline.enter("stop")
+        state.qemu.kill()
+        state.qemu.wait()
         print(state.timeline.report(state.shots))
 
 
@@ -6568,6 +6782,9 @@ def main(argv: list[str]) -> int:
     _live_args(el)
     up = sub.add_parser("update", help="boot QEMU to a prompt and install a package through the trusted prompt")
     _live_args(up)
+    ri = sub.add_parser("rz-install", help="boot QEMU to a prompt for one boot of the rzinstall stage")
+    ri.add_argument("--leg", required=True, choices=sorted(RZ_INSTALL_BOOTS))
+    _live_args(ri)
     parts = sub.add_parser("apps", help="boot QEMU to a prompt and run the session's app checks in one login")
     parts.add_argument("--parts", default=" ".join(APP_PARTS), help="which, in order (default: %(default)s)")
     parts.add_argument("--bin-dir", required=True, help="the staged /bin the image was packed from")
@@ -6598,6 +6815,8 @@ def main(argv: list[str]) -> int:
         return elevate(args)
     if args.cmd == "update":
         return update(args)
+    if args.cmd == "rz-install":
+        return rz_install(args)
     if args.cmd == "apps":
         return apps(args)
     if args.cmd == "linux":
