@@ -172,12 +172,18 @@ NEEDS = {"ritzlib-tests/test_diff": "git", "ritzlib-tests/test_tz": "tzdata",
          "ritzlib-tests/test_process_files": "python3"}
 
 
+# Each case's watchdog in ms, inside the outer boot timeout. Under nested TCG
+# the concurrent mkdir test forks 480 children.
+CASE_MS = 180000
+# Tests with a slower case: test_confined's 129-level tree has every call look
+# up each directory above it on the host, 295 s under nested TCG.
+SLOW_CASE_MS = {"ritzlib-tests/test_confined": 600000}
+
+
 def commands_for(name):
     """The guest's shell lines that run binary `name` between its marks."""
     pkg, binary = name.split("/")
-    # Under nested TCG the concurrent mkdir test forks 480 children.
-    # Keep the binary's per-case watchdog inside the outer boot timeout.
-    flags = " --json --no-color -t 180000"
+    flags = f" --json --no-color -t {SLOW_CASE_MS.get(name, CASE_MS)}"
     return [f"cd /suite/{pkg} || exit 1", f"echo 'begin {name}'",
             f"./{binary}{flags}", f'echo "end {name} $?"']
 

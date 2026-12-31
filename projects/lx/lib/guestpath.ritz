@@ -21,9 +21,9 @@ pub enum PathError
     BindsRoot           # a bind over the guest's `/`, which is the root's
 
 # The longest guest path, as Linux paths are copied in.
-pub const GUEST_PATH_CAP: i64 = 192
+pub const GUEST_PATH_CAP: i64 = 512
 # The longest path a PathBuf holds: a root and a guest path under it.
-pub const PATH_BUF_CAP: i64 = 256
+pub const PATH_BUF_CAP: i64 = 640
 # Linux's PATH_MAX: a path a call names is shorter, its NUL counted.
 pub const LINUX_PATH_MAX: i64 = 4096
 # The most binds a guest has.
@@ -64,6 +64,69 @@ impl PathBuf
             self.bytes[i] = text.get(i)
         self.len = text.len
         Ok(())
+
+    # This path made `path` as guest_absolute makes it, in place: no copy and
+    # no zeroing. On Err the path is unspecified.
+    pub fn set_absolute(self: @&PathBuf, cwd: StrView, path: StrView) -> Result<(), PathError>
+        self.to_root()
+        if not path.starts_with("/")
+            if not cwd.starts_with("/")
+                return Err(PathError.NoCwd)
+            self.fold(cwd)?
+        self.fold(path)?
+        if self.len > GUEST_PATH_CAP
+            return Err(PathError.TooLong)
+        Ok(())
+
+    # This path made host_path's place for `guest`, in place. On Err the path
+    # is unspecified.
+    pub fn set_host(
+        self: @&PathBuf, root: StrView, binds: @Binds, guest: StrView
+    ) -> Result<(), PathError>
+        match binds.by_guest(guest)
+            Some(k) =>
+                let bound: @Bound = @binds.at[k]
+                return self.set_moved(bound.host.view(), bound.guest.view(), guest)
+            None => pass
+        self.len = 0
+        if root.len > 0
+            self.push_str(root)?
+            if guest.eq("/")
+                return Ok(())
+        self.push_str(guest)
+
+    # This path made guest_link_target's view of `stored`, in place. On Err
+    # the path is unspecified.
+    pub fn set_guest_target(
+        self: @&PathBuf, root: StrView, binds: @Binds, stored: StrView
+    ) -> Result<(), PathError>
+        let in_root: bool = root.len > 0 and path_holds(root, stored)
+        match binds.by_host(stored)
+            Some(k) =>
+                let host: StrView = binds.at[k].host.view()
+                if not in_root or host.len > root.len
+                    return self.set_moved(binds.at[k].guest.view(), host, stored)
+            None => pass
+        if in_root
+            return self.set_moved("/", root, stored)
+        self.set(stored)
+
+    # `prefix` followed by `path` with its leading `dir` taken off: the same
+    # place under another directory.
+    fn set_moved(
+        self: @&PathBuf, prefix: StrView, dir: StrView, path: StrView
+    ) -> Result<(), PathError>
+        self.set(prefix)?
+        if path.len <= dir.len
+            return Ok(())
+        let rest: StrView = if dir.eq("/") then path.skip(1) else path.skip(dir.len + 1)
+        if self.len == 0 or self.bytes[self.len - 1] != '/'
+            self.push('/')?
+        self.push_str(rest)
+
+    fn to_root(self: @&PathBuf)
+        self.bytes[0] = '/'
+        self.len = 1
 
     fn push(self: @&PathBuf, b: u8) -> Result<(), PathError>
         if self.len >= PATH_BUF_CAP
@@ -109,13 +172,7 @@ impl PathBuf
 # root stays at the root. Err(TooLong) past GUEST_PATH_CAP.
 pub fn guest_absolute(cwd: StrView, path: StrView) -> Result<PathBuf, PathError>
     var out: PathBuf = PathBuf.slash()
-    if not path.starts_with("/")
-        if not cwd.starts_with("/")
-            return Err(PathError.NoCwd)
-        out.fold(cwd)?
-    out.fold(path)?
-    if out.len > GUEST_PATH_CAP
-        return Err(PathError.TooLong)
+    out.set_absolute(cwd, path)?
     Ok(out)
 
 # True when a component of `path` is `..`, which guest_absolute's text can
@@ -188,31 +245,12 @@ impl Bound
             Guest => self.guest.view()
             Host => self.host.view()
 
-# `prefix` followed by `path` with its leading `dir` taken off: the same
-# place under another directory.
-fn moved(prefix: StrView, dir: StrView, path: StrView) -> Result<PathBuf, PathError>
-    var out: PathBuf = PathBuf.from(prefix)?
-    if path.len <= dir.len
-        return Ok(out)
-    let rest: StrView = if dir.eq("/") then path.skip(1) else path.skip(dir.len + 1)
-    if out.len == 0 or out.bytes[out.len - 1] != '/'
-        out.push('/')?
-    out.push_str(rest)?
-    Ok(out)
-
 # Where the absolute, normalised guest path lives on the host. Under a
 # bind: the bind's host directory. No root: the same path. Otherwise
 # `root` + path, and the guest's `/` is `root` itself.
 pub fn host_path(root: StrView, binds: @Binds, guest: StrView) -> Result<PathBuf, PathError>
-    match binds.by_guest(guest)
-        Some(k) => return moved(binds.at[k].host.view(), binds.at[k].guest.view(), guest)
-        None => pass
     var out: PathBuf = PathBuf.empty()
-    if root.len > 0
-        out.push_str(root)?
-        if guest.eq("/")
-            return Ok(out)
-    out.push_str(guest)?
+    out.set_host(root, binds, guest)?
     Ok(out)
 
 # A guest link's target as the host stores it, so the host follows it to
@@ -234,16 +272,9 @@ pub fn host_link_target(
 pub fn guest_link_target(
     root: StrView, binds: @Binds, stored: StrView
 ) -> Result<PathBuf, PathError>
-    let in_root: bool = root.len > 0 and path_holds(root, stored)
-    match binds.by_host(stored)
-        Some(k) =>
-            let host: StrView = binds.at[k].host.view()
-            if not in_root or host.len > root.len
-                return moved(binds.at[k].guest.view(), host, stored)
-        None => pass
-    if in_root
-        return moved("/", root, stored)
-    PathBuf.from(stored)
+    var out: PathBuf = PathBuf.empty()
+    out.set_guest_target(root, binds, stored)?
+    Ok(out)
 
 # A relative symlink target starts at the link's parent directory.
 pub fn link_destination(link: StrView, target: StrView) -> Result<PathBuf, PathError>
@@ -255,8 +286,9 @@ pub fn link_destination(link: StrView, target: StrView) -> Result<PathBuf, PathE
 # Reads one guest link. lxk's asks the host; a test's is a table.
 pub trait LinkReader
     # The target of the link at the absolute guest path `guest`, as the
-    # guest sees it; None when `guest` is no link.
-    fn read_link(self: @&Self, guest: StrView) -> Option<PathBuf>
+    # guest sees it; None when `guest` is no link. The view is the reader's
+    # and holds until its next read_link.
+    fn read_link(self: @&Self, guest: StrView) -> Option<StrView>
 
 # What resolved_path does with a link in the last component.
 pub enum FinalLink
@@ -273,11 +305,19 @@ pub trait DirSearch
     # guest path `dir`, which holds no link.
     fn may_search(self: @&Self, dir: StrView) -> bool
 
-# Where a walk through a guest path ended.
+# What one walk works in: the part of the path still to walk, at the end of
+# `room` so a link's target goes in front of it, and the directories walked,
+# in `at`. Its walks write it in place, nothing in it is zeroed first, and
+# the paths a walk gives are views into it, good until its next walk.
+pub struct PathWalk
+    room: [LINUX_PATH_MAX]u8
+    at: PathBuf
+
+# Where a walk through a guest path ended. A path is a view into its PathWalk.
 pub enum Walk
-    Reached(PathBuf)    # the path, with its links followed as resolved_path follows them
+    Reached(StrView)    # the path, with its links followed as resolved_path follows them
     Unsearchable        # a directory on the way that the task may not search
-    Looped(Option<PathBuf>) # the path as it stood after LINKS_MAX links, when it fits
+    Looped(Option<StrView>) # the path as it stood after LINKS_MAX links, when it fits
 
 # A search that every directory allows: the walk of resolved_path, and
 # root's.
@@ -289,13 +329,14 @@ impl DirSearch for AnyDir
 
 # `path` made absolute and normalised, with every link in its directories
 # followed, and in its last component too under Follow: the one name of a
-# file however it is reached. A path still holding a link after LINKS_MAX
-# of them is returned as it stands. Err(TooLong) when a target does not fit.
+# file however it is reached, a view into `walk`. A path still holding a
+# link after LINKS_MAX of them is returned as it stands. Err(TooLong) when a
+# target does not fit.
 pub fn resolved_path<R: LinkReader>(
-    links: @&R, path: StrView, last: FinalLink
-) -> Result<PathBuf, PathError>
+    walk: @&PathWalk, links: @&R, path: StrView, last: FinalLink
+) -> Result<StrView, PathError>
     var every = AnyDir {}
-    match walk_path(links, @&every, path, last)?
+    match walk_path(walk, links, @&every, path, last)?
         Walk.Reached(whole) => Ok(whole)
         Walk.Looped(stood) =>
             match stood
@@ -307,15 +348,16 @@ pub fn resolved_path<R: LinkReader>(
 # is looked up, the directories a followed link leads through included:
 # Unsearchable at the first it refuses. Naming a directory needs only its
 # parents, so `/` is asked about only for a name in it. A relative `path`
-# starts at `/`. Err(TooLong) past GUEST_PATH_CAP: walk_long_path takes more.
+# starts at `/`. Err(TooLong) past GUEST_PATH_CAP, or when a target and the
+# rest outgrow a PathBuf: walk_long_path takes more.
 pub fn walk_path<R: LinkReader, S: DirSearch>(
-    links: @&R, search: @&S, path: StrView, last: FinalLink
+    walk: @&PathWalk, links: @&R, search: @&S, path: StrView, last: FinalLink
 ) -> Result<Walk, PathError>
     if path.len > GUEST_PATH_CAP
         return Err(PathError.TooLong)
-    var room: [PATH_BUF_CAP]u8
-    let rest: Rest = Rest.holding(@room, path)?
-    walk_rest(links, search, rest, last)
+    let room: [u8] = @walk.room
+    var rest: Rest = Rest.holding(room[(LINUX_PATH_MAX - PATH_BUF_CAP)..LINUX_PATH_MAX], path)?
+    walk_rest(links, search, @&rest, @&walk.at, last)
 
 # walk_path of `path` against the absolute `base`, for a path of up to
 # LINUX_PATH_MAX bytes. Nothing is folded first: `..` goes to the parent of
@@ -323,15 +365,14 @@ pub fn walk_path<R: LinkReader, S: DirSearch>(
 # Err(TooLong) when a target and the rest outgrow PATH_MAX, or the path
 # reached does not fit a PathBuf.
 pub fn walk_long_path<R: LinkReader, S: DirSearch>(
-    links: @&R, search: @&S, base: StrView, path: StrView, last: FinalLink
+    walk: @&PathWalk, links: @&R, search: @&S, base: StrView, path: StrView, last: FinalLink
 ) -> Result<Walk, PathError>
-    var room: [LINUX_PATH_MAX]u8
-    var rest: Rest = Rest.holding(@room, path)?
+    var rest: Rest = Rest.holding(@walk.room, path)?
     if not path.starts_with("/")
         if not base.starts_with("/")
             return Err(PathError.NoCwd)
         rest.prepend(base)?
-    walk_rest(links, search, rest, last)
+    walk_rest(links, search, @&rest, @&walk.at, last)
 
 # The part of a path not walked yet, at the end of a caller's buffer so a
 # link's target goes in front of it without moving it.
@@ -380,23 +421,17 @@ impl Rest
         self.room[self.start..(self.start + text.len)].copy_from(span_from_strview(text))
         Ok(())
 
-# `rest` folded onto `at`, or None when that does not fit a PathBuf.
-fn joined(at: @PathBuf, rest: StrView) -> Option<PathBuf>
-    var whole: PathBuf = *at
-    match whole.fold(rest)
-        Ok(_) => Some(whole)
-        Err(_) => None
-
 # The walk of walk_path and walk_long_path from `/`: `at` holds the
-# directories walked, with no link left in them, and `rest` what follows.
+# directories walked, with no link left in them, and `left` what follows.
+# Each name is folded onto `at` in place and taken off again when it is a
+# link, so a walk copies no path.
 fn walk_rest<R: LinkReader, S: DirSearch>(
-    links: @&R, search: @&S, rest: Rest, last: FinalLink
+    links: @&R, search: @&S, left: @&Rest, at: @&PathBuf, last: FinalLink
 ) -> Result<Walk, PathError>
     let keep_last: bool = match last
         Follow => false
         Keep => true
-    var left: Rest = rest
-    var at: PathBuf = PathBuf.slash()
+    at.to_root()
     var hops: i64 = 0
     while not left.is_done()
         if not search.may_search(at.view())
@@ -408,18 +443,41 @@ fn walk_rest<R: LinkReader, S: DirSearch>(
         if name.eq("..")
             at.pop_component()
             continue
-        var named: PathBuf = at
-        named.fold(name)?
+        let parent: i64 = at.len
+        at.fold(name)?
         if keep_last and left.is_done()
-            return Ok(Walk.Reached(named))
-        match links.read_link(named.view())
+            return Ok(Walk.Reached(at.view()))
+        match links.read_link(at.view())
             Some(target) =>
+                at.len = parent
                 if hops >= LINKS_MAX
                     left.start = before
-                    return Ok(Walk.Looped(joined(@at, left.view())))
+                    return Ok(Walk.Looped(joined(at, left.view())))
                 hops += 1
-                left.prepend(target.view())?
-                if target.view().starts_with("/")
-                    at = PathBuf.slash()
-            None => at = named
-    Ok(Walk.Reached(at))
+                left.prepend(target)?
+                if target.starts_with("/")
+                    at.to_root()
+            None => pass
+    Ok(Walk.Reached(at.view()))
+
+# `rest` folded onto `at`, or None when that does not fit a PathBuf.
+fn joined(at: @&PathBuf, rest: StrView) -> Option<StrView>
+    match at.fold(rest)
+        Ok(_) => Some(at.view())
+        Err(_) => None
+
+# The buffers one of lxk's path lookups works in, one per vCPU in the plan's
+# pool (lib.memplan), so a lookup neither zeroes nor copies a path on its
+# stack. A lookup's paths are views into its vCPU's, good until that vCPU's
+# next lookup: a call runs from its entry to its end on one vCPU, which runs
+# no other task meanwhile, and a call that waits runs again from its start.
+pub struct PathScratch
+    text: [LINUX_PATH_MAX]u8    # a path copied in from the task
+    dir: [GUEST_PATH_CAP]u8     # the path of the directory a dirfd names
+    found: PathBuf              # the path a lookup names, made absolute
+    walk: PathWalk              # its walk through the guest's links
+    host: PathBuf               # a name the walk asks the host about
+    stored: PathBuf             # a link's target as the host stores it
+    target: PathBuf             # that target as the guest sees it
+    path: [GUEST_PATH_CAP]u8    # the guest path the call works on (lxk's g_path)
+    dest: [GUEST_PATH_CAP]u8    # a second one: a link's target, a rename's source (g_dest)
