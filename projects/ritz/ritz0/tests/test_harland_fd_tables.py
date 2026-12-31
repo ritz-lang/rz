@@ -749,7 +749,7 @@ pub fn pool_dirent_fill(dir: @&PoolList, position: u64, out: Span<u8>) -> Result
 
 POOL_GLUE_STUB = """\
 # Nothing waits here: no fd is a pool fd, so no file call is ever started.
-pub fn kfs_gate_park() -> bool
+pub fn kfs_call_park() -> bool
     false
 """
 

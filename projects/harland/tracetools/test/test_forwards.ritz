@@ -11,13 +11,13 @@ fn call(nr: i64, name: StrView, calls: i64, forwarded: i64) -> CallRead
 fn cpu(index: i64, busy_ns: i64, idle_ns: i64, forwards: i64) -> CpuRead
     CpuRead {
         cpu: index, busy_ns: busy_ns, idle_ns: idle_ns, steal_ns: 0, forwards: forwards,
-        buckets: vec_new<Bucket>(), kinds: vec_new<KindCount>(), time: TimeRead.empty()
+        buckets: vec_new<Bucket>(), over: vec_new<OverSite>(), kinds: vec_new<KindCount>(), time: TimeRead.empty()
     }
 
 fn moved_cpu(index: i64, busy_ns: i64, idle_ns: i64, forwards: i64) -> CpuMoved
     CpuMoved {
         cpu: index, busy_ns: busy_ns, idle_ns: idle_ns, steal_ns: 0, forwards: forwards,
-        buckets: vec_new<Bucket>(), kinds: vec_new<KindCount>(), time: TimeRead.empty()
+        buckets: vec_new<Bucket>(), over: vec_new<OverSite>(), kinds: vec_new<KindCount>(), time: TimeRead.empty()
     }
 
 fn bucket(from_ns: i64, count: i64, site: StrView) -> Bucket
@@ -130,6 +130,8 @@ fn test_forward_report_text() -> i32
     cpu0.buckets.push(bucket(100000, 2, "vector:14"))
     cpu0.buckets.push(bucket(200000, 0, "kernel"))
     cpu0.buckets.push(bucket(400000, 1, "syscall:2"))
+    cpu0.over.push(over("syscall:2", 1, 450000))
+    cpu0.over.push(over("vector:14", 2, 130000))
     cpus.push(cpu0)
     cpus.push(moved_cpu(1, 300, 700, 320))
     let text = forward_report(@calls, @cpus, 5000, 10)
@@ -138,6 +140,7 @@ fn test_forward_report_text() -> i32
     want.push_str("CPUS\n")
     want.push_str("0 busy 90.0% forwards 0 steal_ns 7 stretches 53 over_budget 3 top from_ns=400000 site=syscall:2 100000:2 400000:1\n")
     want.push_str("1 busy 30.0% forwards 320 steal_ns 0 stretches 0 over_budget 0\n")
+    want.push_str("OVER_BUDGET\n0 syscall:2 1 longest_ns 450000\n0 vector:14 2 longest_ns 130000\n")
     want.push_str("KINDS\nopen counted 0 forwarded 300 difference 300\n")
     want.push_str("TIME\nFORWARDED\nOpen 300 of 300\nread 20 of 600\n")
     assert text.as_view().eq(want.as_view()), "the report"
@@ -197,6 +200,44 @@ fn test_window_buckets_are_the_difference_of_two_reads() -> i32
     assert cpus_moved(@after, @back).len() == 0, "a bucket below its first read"
     let quiet = moved_cpu(1, 0, 0, 0)
     assert quiet.top_bucket().is_none() and quiet.over_budget() == 0, "nothing counted"
+    0
+
+fn over(site: StrView, count: i64, longest_ns: i64) -> OverSite
+    OverSite { site: String.from(site), count: count, longest_ns: longest_ns }
+
+# An over_budget file reads as a site, its count and its longest a line; a
+# line short of a field or with a bad number is refused.
+[[test]]
+fn test_over_budget_lines_parse_and_bad_ones_are_refused() -> i32
+    match over_of_text("site=forward:2 count=31 longest_ns=5120\nsite=kernel count=0 longest_ns=0\n")
+        Some(all) =>
+            assert all.len() == 2
+            assert all[0].site.as_view().eq("forward:2") and all[0].count == 31 and all[0].longest_ns == 5120
+        None => assert false, "two lines"
+    assert over_of_text("site=kernel count=3\n").is_none(), "no longest"
+    assert over_of_text("site=kernel count=x longest_ns=1\n").is_none(), "a bad count"
+    0
+
+# Over a window a site counts its difference; one that counted none is left
+# out, a new one counts from 0, and a count that went back drops the CPU.
+[[test]]
+fn test_window_over_budget_sites_are_the_difference_of_two_reads() -> i32
+    var before: Vec<CpuRead> = vec_new<CpuRead>()
+    var b0: CpuRead = cpu(0, 0, 0, 0)
+    b0.over.push(over("syscall:2", 5, 900))
+    b0.over.push(over("syscall:3", 7, 800))
+    before.push(b0)
+    var after: Vec<CpuRead> = vec_new<CpuRead>()
+    var a0: CpuRead = cpu(0, 10, 10, 0)
+    a0.over.push(over("syscall:2", 9, 1200))
+    a0.over.push(over("syscall:3", 7, 800))
+    a0.over.push(over("vector:14", 2, 300))
+    after.push(a0)
+    let moved = cpus_moved(@before, @after)
+    assert moved.len() == 1 and moved[0].over.len() == 2, "syscall:3 counted none"
+    assert moved[0].over[0].site.as_view().eq("syscall:2") and moved[0].over[0].count == 4
+    assert moved[0].over[1].site.as_view().eq("vector:14") and moved[0].over[1].count == 2
+    assert cpus_moved(@after, @before).len() == 0, "went back"
     0
 
 fn kind(call: StrView, name: StrView, count: i64) -> KindCount

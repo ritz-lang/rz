@@ -1,0 +1,113 @@
+# The pool's switch points (goliath/src/switch_point.ritz): how often a tree
+# walk, a node write and a record's hash and seal reach one.
+
+import ritzlib.gvec { Vec, vec_new, vec_zeroed }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.testlib { buf_eq }
+import cryptosec.hash { HashId, hash_256, hash_256_in }
+import goliath.file_records { length_without_zeros }
+import goliath.node { TreeKind }
+import goliath.switch_point { PassVectors, switch_point, switch_points_call }
+import goliath.tree { Tree, NodeId, tree_new, tree_get, tree_insert, tree_write_node }
+import test.support.tree_disk { NODE_AREA, TreeDisk, tree_disk_new }
+import goliath.ref { HASH_ALG_DEFAULT, Laddr }
+
+var g_points: i64 = 0
+
+fn count_point()
+    g_points += 1
+
+# Count the points reached from here on.
+fn start_counting()
+    g_points = 0
+    switch_points_call(Some(count_point))
+
+# The points reached since start_counting; no more are counted.
+fn points() -> i64
+    switch_points_call(None)
+    g_points
+
+const VALUE_BYTES: i64 = 600
+
+fn key_of(i: i64) -> [2]u8
+    [(i / 256) as u8, (i % 256) as u8]
+
+# A tree of `n` items.
+[[test_helper]]
+fn tree_of(n: i64, disk: @&TreeDisk) -> Tree
+    var t: Tree = tree_new(TreeKind.Dataset, HashId.Blake3, 1)
+    let value: Vec<u8> = vec_zeroed<u8>(VALUE_BYTES)
+    for i in 0..n
+        let key: [2]u8 = key_of(i)
+        assert tree_insert(@&t, disk, @key, value[0..VALUE_BYTES]).is_ok(), "insert"
+    t
+
+[[test]]
+fn test_a_point_calls_only_what_it_was_given() -> i32
+    start_counting()
+    switch_point()
+    switch_point()
+    assert points() == 2
+    switch_point()
+    assert g_points == 2, "none after it was taken back"
+    0
+
+[[test]]
+fn test_a_lookup_has_a_point_at_each_level() -> i32
+    var disk: TreeDisk = tree_disk_new()
+    var t: Tree = tree_of(100, @&disk)
+    let levels: i64 = t.height() as i64
+    assert levels >= 1, "the root is a branch"
+    let key: [2]u8 = key_of(50)
+    start_counting()
+    let found: bool = match tree_get(@&t, @&disk, @key)
+        Ok(value) => value.is_some()
+        Err(_) => false
+    assert points() == levels
+    assert found
+    0
+
+[[test]]
+fn test_a_node_write_has_a_point() -> i32
+    var disk: TreeDisk = tree_disk_new()
+    var t: Tree = tree_of(1, @&disk)
+    let dirty: Vec<NodeId> = t.dirty_postorder(t.root())
+    assert dirty.len() == 1, "one leaf"
+    t.set_address(dirty[0], Laddr { block: NODE_AREA })
+    start_counting()
+    assert tree_write_node(@&t, @&disk, dirty[0], 1).is_ok(), "written"
+    assert points() == 1
+    0
+
+# The longest a hash or a cipher runs before its next point.
+const MOST_BETWEEN: i64 = 16 * 1024
+const RECORD_BYTES: i64 = 128 * 1024
+
+[[test]]
+fn test_a_whole_records_hash_is_cut_and_unchanged() -> i32
+    var data: Vec<u8> = vec_zeroed<u8>(RECORD_BYTES)
+    for i in 0..RECORD_BYTES
+        data.set(i, (i % 251) as u8)
+    var want: [32]u8 = [0; 32]
+    assert hash_256(HASH_ALG_DEFAULT, data[0..RECORD_BYTES], @want).is_ok(), "hash"
+    var got: [32]u8 = [0; 32]
+    var vectors = PassVectors.new()
+    start_counting()
+    let hashed = hash_256_in<PassVectors>(HASH_ALG_DEFAULT, data[0..RECORD_BYTES], @got, @&vectors)
+    assert points() >= RECORD_BYTES / MOST_BETWEEN
+    assert hashed.is_ok(), "hash in pieces"
+    assert buf_eq(@got, @want)
+    0
+
+# The most zeros the scan of a record passes over before its next point.
+const MOST_SCANNED: i64 = 8192
+
+[[test]]
+fn test_the_scan_of_an_empty_record_is_cut() -> i32
+    let data: Vec<u8> = vec_zeroed<u8>(RECORD_BYTES)
+    start_counting()
+    let len: i64 = length_without_zeros(data[0..RECORD_BYTES])
+    assert points() == RECORD_BYTES / MOST_SCANNED
+    assert len == 0
+    0

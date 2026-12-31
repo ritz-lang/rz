@@ -65,11 +65,13 @@ def test_exit_resets_the_nic_then_retires_then_frees_it_for_the_next_owner():
     """The NIC is quiet before anything of netd is freed; apps see
     PEER_CLOSE (cap_retire_held_shm) and NetAddr is NoDev; the device is
     without an owner, so DeviceAssign may give it away, only once the dead
-    netd's DMA runs and address space are gone."""
+    netd's DMA runs and address space are gone. It leaves its page table for
+    the kernel's before that is freed: the free has switch points, and a
+    switch back must not load it."""
     body = _fn_body(_code(PROCESS), "sys_exit_impl")
     _in_order(body, "driver_quiesce(", "cap_retire_held_shm(", "cap_table_free_pid(", "net_service_exited(",
-              "drv_dma_process_end(", "space_free(proc_current_slot(), my_pml4)", "device_owner_exited(me.pid)",
-              "(*me).pml4 = g_kernel_pml4", "proc_exit_current(")
+              "drv_dma_process_end(", "(*me).pml4 = g_kernel_pml4", "space_free(proc_current_slot(), my_pml4)",
+              "device_owner_exited(me.pid)", "proc_exit_current(")
 
 
 @pytest.mark.unit

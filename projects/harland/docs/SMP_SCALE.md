@@ -419,6 +419,59 @@ at most a fixed budget (100 us on hardware) with a switch point between
 chunks. A per-CPU `/sys` counter records the longest non-preemptible
 stretch and its call site, and the ratchet (section 4.9) holds it.
 
+As built: `sched_switch_point` (`kernel/src/proc/sched.ritz`) ends the
+stretch once it has used a quarter of the budget, and yields when another
+process or a forwarded call waits for the CPU. It does nothing with
+interrupts off or with no current process. The kernel calls it between the
+page batches of a teardown, an munmap and an mmap, the pages and relocations
+of an exec, and the copies around a disk transfer; goliath calls it through a
+hook (`goliath/src/switch_point.ritz`) at each tree level, node write, 16 KiB
+of a hash or cipher, and 8 KiB of a record's zero scan. A process may be
+switched out at any of them, so what it holds across one must be its own or
+counted: an exec holds its program's image, and an exiting process leaves its
+page table before freeing it.
+
+A pool's holder now lets others run while it holds the save gate
+(`fs/persist.ritz SaveGate`), so a release wakes one waiter, and no second
+until that one has looked. When a release and every device interrupt woke
+them all, each switch point ran the whole crowd for nothing: six `rz` jobs
+at once put CPU 0 through 17.6 million stretches in 98 s.
+
+The self-build boot of `ritz1` at 16 CPUs, stretches over 100 us in the
+build's 2.22 million system calls:
+
+| | before | after (two boots) |
+|---|---|---|
+| CPU 0 | 27,476-30,105 | 470-511 |
+| CPUs 1-15 together | 1,976-2,113 | 1,189-1,202 |
+| system calls and kernel work, per 1,000 calls | 12.7-13.9 | 0.17 |
+| interrupts and page faults, count | 1,153-1,253 | 1,285-1,327 |
+
+The "after" build's own output is kept in memory until it ends, not printed:
+a console line costs about 1 ms of emulated port writes. Before, that output
+was in the counts; its interrupts were 439 stretches in one boot.
+
+Six `rz` jobs at once, four boots each way on a host with other work at a
+load average of 90-130:
+
+| | before | after |
+|---|---|---|
+| CPU 0's stretches over 100 us, first window | 79,972-102,701 | 3,295-7,924 |
+| CPU 0's stretches, first window | 1.3-1.6 million | 2.7-3.0 million |
+| the first job done after | 41-53 s | 50-72 s |
+| all six done after | 91-114 s | 89-113 s |
+
+The first job is done later and the last is not. That would fit CPU 0 being
+shared more evenly among them, but nothing here shows it is the cause.
+
+The budget is not met everywhere, and these runs do not show what hardware
+would do. What stays over it is mostly interrupts and page faults, which this
+work did not cut. Of 99 samples taken inside an interrupt handler, 88 were in
+the `wrmsr` that sets the local APIC timer, a VM exit here. The page faults
+were not traced to a cause. Single stretches of several ms remain in Open and
+Write; the host was busy with other work, and no cause was shown for
+them either.
+
 ### 4.8 Threads: later, and ready for them
 
 Kernel threads mean several execution contexts sharing one address space,
@@ -477,7 +530,11 @@ A boot test on 16 CPUs runs a fixed `-j 16` build and asserts:
   that).
 - **Throughput curve:** the same build at 1, 2, 4, 8 and 16 CPUs. The
   speedup at 16 must not go below the last recorded value.
-- **Longest non-preemptible stretch** under its budget.
+- **Longest non-preemptible stretch** under its budget. Today
+  `tools/stretch_budget.py` holds the self-build boot (4 CPUs in CI) to a
+  rate of stretches over it, per 1,000 system calls, in
+  `tools/stretch_budget.toml`; the longest one follows the host's load too
+  closely to gate (section 4.7).
 - **Forwards per system call** for the build, falling each phase.
 
 The numbers are stored in the repository and a regression fails the gate.
