@@ -3,8 +3,11 @@
 # The drivers are init, so their stderr is the serial line: the whole
 # terminal session lands in the boot log as well as in `seen`.
 
+import ritzlib.command { Child }
 import ritzlib.fd { Fd, fd_borrow }
 import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
 import ritzlib.strview { StrView }
 import ritzlib.timedread { wait_readable }
 
@@ -30,8 +33,9 @@ impl Transcript
         for b in bytes
             self.seen.push(b)
 
-    # One read of `fd`, recorded and echoed to stderr.
-    pub fn collect(self: @&Transcript, fd: @Fd)
+    # One read of `fd`, recorded and echoed to stderr. False once `fd` has
+    # ended: every writer is gone and what they wrote has been read.
+    pub fn collect(self: @&Transcript, fd: @Fd) -> bool
         var buf: [READ_CHUNK]u8
         let all: [u8] = @buf
         match fd.read(all)
@@ -43,7 +47,8 @@ impl Transcript
                     match err.write_all(got)
                         Ok(_) => pass
                         Err(_) => pass      # the serial copy is a convenience
-            Err(_) => pass                  # a hung-up pty: the wait times out
+                n > 0
+            Err(_) => false                 # how Linux ends a hung-up pty
 
     # True when one whole line, apart from a trailing CR and any terminal
     # marks (OSC sequences, which lx writes around a guest run), is `want`.
@@ -107,12 +112,6 @@ impl Transcript
             tries += 1
         self.count(needle) >= want
 
-    # Read whatever `fd` gives for `polls` polls: time for the guest to act
-    # on input that prints nothing.
-    pub fn drain(self: @&Transcript, fd: @Fd, polls: i64)
-        for _ in 0..polls
-            self.poll(fd)
-
     # Read `fd` until a line is `want`, at most `polls` polls of 20 ms.
     pub fn wait_line(self: @&Transcript, fd: @Fd, want: StrView, polls: i64) -> bool
         var tries: i64 = 0
@@ -135,13 +134,22 @@ impl Transcript
             tries += 1
         self.has_text(want)
 
-    # One wait of up to POLL_MS for `fd`, recording what it gives.
-    pub fn poll(self: @&Transcript, fd: @Fd)
+    # Read all that is left of `fd`, then collect `child`, its writer: the
+    # exit code. None when `fd` has not ended after `polls` polls, or the
+    # child can't be waited for. Waiting for the child alone would lose what
+    # it wrote since the last read, and never end if that filled the pty.
+    pub fn finish(self: @&Transcript, fd: @Fd, child: @&Child, polls: i64) -> Option<i32>
+        for _ in 0..polls
+            if not self.poll(fd)
+                return child.wait().ok()
+        None
+
+    # One wait of up to POLL_MS for `fd`, recording what it gives. False
+    # once `fd` has ended, as collect says.
+    pub fn poll(self: @&Transcript, fd: @Fd) -> bool
         match wait_readable(fd, POLL_MS)
-            Ok(ready) =>
-                if ready
-                    self.collect(fd)
-            Err(_) => pass                  # EINTR is retried inside; the next poll tries again
+            Ok(ready) => if ready then self.collect(fd) else true
+            Err(_) => true                  # EINTR is retried inside; the next poll tries again
 
 # The bytes of the OSC sequence (ESC ] ... BEL) that starts at `at`, or 0
 # when none does or it has no BEL.

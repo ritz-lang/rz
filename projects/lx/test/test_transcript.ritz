@@ -1,7 +1,25 @@
 # What a boot driver reads back from a guest's terminal.
-import ritzlib.fd { Pipe, pipe }
+import ritzlib.command { Child, Command, command }
+import ritzlib.errno { Errno }
+import ritzlib.fd { Fd, Pipe, pipe }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.strview { StrView }
+import ritzlib.term { Pty }
 
+import lib.hostpty { guest_pty }
 import lib.transcript { Transcript }
+
+const SHELL: StrView = "/bin/sh"
+# A verdict, then more than a pipe or a pty holds, then the last line.
+const LONG_TAIL: StrView = "echo ready; i=0; while [ $i -lt 3000 ]; do echo filler-filler-filler-$i; i=$((i+1)); done; echo last 43/43; exit 3"
+
+# `script` run by the shell, writing to `out`.
+fn shell_onto(script: StrView, out: @Fd) -> Result<Child, Errno>
+    let argv: []StrView = ["sh", "-c", script]
+    var cmd: Command = command(SHELL, @argv)
+    cmd.stdout_to(out)
+    cmd.spawn()
 
 [[test]]
 fn test_transcript_finds_whole_lines_with_or_without_cr() -> i32
@@ -84,4 +102,76 @@ fn test_transcript_poll_records_one_read() -> i32
         Err(_) => return 1
     t.poll(@ends.read)
     assert t.has_line("x"), "what one poll read"
+    0
+
+# The rest of the marker's own line, written only once the marker was read.
+[[test]]
+fn test_transcript_finish_reads_the_text_after_the_marker() -> i32
+    var output: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return 1
+    var go: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return 1
+    let argv: []StrView = ["sh", "-c", "printf 'done 43/4'; read go; printf '3\\nbye'"]
+    var cmd: Command = command(SHELL, @argv)
+    cmd.stdin_from(@go.read)
+    cmd.stdout_to(@output.write)
+    var child: Child = match cmd.spawn()
+        Ok(c) => c
+        Err(_) => return 1
+    assert output.write.close().is_ok(), "only the child writes"
+    var t: Transcript = Transcript.new()
+    assert t.wait_text(@output.read, "done", 500), "the marker"
+    assert go.write.write_all("go\n").is_ok(), "let the child go on"
+    assert t.finish(@output.read, @&child, 5000).unwrap_or(-1) == 0, "the exit code"
+    assert t.text().eq("done 43/43\nbye"), "every byte after the marker, to the last"
+    0
+
+[[test]]
+fn test_transcript_finish_reads_a_pipe_to_its_end() -> i32
+    var ends: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return 1
+    var child: Child = match shell_onto(LONG_TAIL, @ends.write)
+        Ok(c) => c
+        Err(_) => return 1
+    assert ends.write.close().is_ok(), "only the child writes"
+    var t: Transcript = Transcript.new()
+    assert t.wait_text(@ends.read, "ready", 500), "the verdict"
+    assert not t.has_line("last 43/43"), "the tail is still to come"
+    assert t.finish(@ends.read, @&child, 5000).unwrap_or(-1) == 3, "the exit code"
+    assert t.has_line("last 43/43"), "the last line"
+    0
+
+[[test]]
+fn test_transcript_finish_reads_a_terminal_to_its_end() -> i32
+    var pty: Pty = match guest_pty()
+        Ok(p) => p
+        Err(_) => return 1
+    var slave: Fd = match pty.open_slave()
+        Ok(s) => s
+        Err(_) => return 1
+    var child: Child = match shell_onto(LONG_TAIL, @slave)
+        Ok(c) => c
+        Err(_) => return 1
+    assert slave.close().is_ok(), "only the child holds the slave"
+    var t: Transcript = Transcript.new()
+    assert t.wait_text(pty.master_fd(), "ready", 500), "the verdict"
+    assert t.finish(pty.master_fd(), @&child, 5000).unwrap_or(-1) == 3, "the exit code"
+    assert t.has_line("last 43/43"), "the last line"
+    0
+
+[[test]]
+fn test_transcript_finish_gives_up_on_a_terminal_that_stays_open() -> i32
+    var ends: Pipe = match pipe()
+        Ok(p) => p
+        Err(_) => return 1
+    var child: Child = match shell_onto("echo gone", @ends.write)
+        Ok(c) => c
+        Err(_) => return 1
+    var t: Transcript = Transcript.new()
+    assert t.finish(@ends.read, @&child, 10).is_none(), "this process still holds the write end"
+    assert t.has_line("gone"), "what came was kept"
+    assert child.wait().unwrap_or(-1) == 0, "the child was left to collect"
     0

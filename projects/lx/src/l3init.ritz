@@ -4,74 +4,21 @@
 # which is the serial line. A native echo then pipes into busybox wc.
 
 import ritzlib.command { Child, Command, command }
-import ritzlib.fd { Fd, fd_borrow }
+import ritzlib.fd { Fd }
+import ritzlib.option { Option }
 import ritzlib.result
 import ritzlib.span { Span, span_from_strview }
 import ritzlib.strview { StrView }
 import ritzlib.term { Pty }
-import ritzlib.timedread { wait_readable }
 
 import lib.hostpty { guest_pty }
+import lib.transcript { Transcript }
 
-const SEEN_CAP: i64 = 16384
 const WC_LINE: StrView = "1         1         6"
-
-var g_seen: [16384]u8
-var g_seen_len: i64 = 0
 
 fn fail(what: StrView) -> i32
     eprint("l3: {what}\n")
     1
-
-fn emit(bytes: Span<u8>)
-    if bytes.len <= 0
-        return
-    let err: Fd = fd_borrow(2)
-    match err.write_all(bytes)
-        Ok(_) => pass
-        Err(_) => pass
-
-fn collect(fd: @Fd)
-    var buf: [256]u8
-    match fd.read(@buf)
-        Ok(n) =>
-            if n > 0
-                let all: [u8] = @buf
-                emit(all[0..n])
-            var i: i64 = 0
-            while i < n and g_seen_len < SEEN_CAP
-                g_seen[g_seen_len] = buf[i]
-                g_seen_len += 1
-                i += 1
-        Err(_) => pass
-
-fn count(needle: StrView) -> i64
-    var found: i64 = 0
-    var i: i64 = 0
-    while i + needle.len <= g_seen_len
-        var j: i64 = 0
-        var same: bool = true
-        while j < needle.len
-            if g_seen[i + j] != needle.get(j)
-                same = false
-            j += 1
-        if same
-            found += 1
-            i += needle.len
-        else
-            i += 1
-    found
-
-fn wait_for(fd: @Fd, needle: StrView, want: i64, limit: i64) -> bool
-    var tries: i64 = 0
-    while tries < limit and count(needle) < want
-        match wait_readable(fd, 20)
-            Ok(ready) =>
-                if ready
-                    collect(fd)
-            Err(_) => pass
-        tries += 1
-    count(needle) >= want
 
 fn send(pty: @Pty, text: StrView) -> bool
     match pty.master_fd().write_all(span_from_strview(text))
@@ -101,48 +48,49 @@ fn drive() -> i32
         Ok(_) => pass
         Err(_) => return fail("slave")
     let master: @Fd = pty.master_fd()
-    if not wait_for(master, "$ ", 1, 800)
+    var seen: Transcript = Transcript.new()
+    if not seen.wait_count(master, "$ ", 1, 800)
         return fail("prompt")
     if not send(@pty, "echo alpha | wc\n")
         return fail("pipeline")
-    if not wait_for(master, WC_LINE, 1, 800)
+    if not seen.wait_count(master, WC_LINE, 1, 800)
         return fail("wc")
     # Each command waits for its own prompt, so that what it prints starts
     # a line.
-    if not wait_for(master, "$ ", 2, 800)
+    if not seen.wait_count(master, "$ ", 2, 800)
         return fail("prompt after the pipeline")
     if not send(@pty, "sleep 10 &\n")
         return fail("sleep")
-    if not wait_for(master, "$ ", 3, 800)
+    if not seen.wait_count(master, "$ ", 3, 800)
         return fail("background")
     if not send(@pty, "jobs\n")
         return fail("jobs")
-    if not wait_for(master, "Running", 1, 800)
+    if not seen.wait_count(master, "Running", 1, 800)
         return fail("running")
-    if not wait_for(master, "$ ", 4, 800)
+    if not seen.wait_count(master, "$ ", 4, 800)
         return fail("prompt after jobs")
-    let sleeps: i64 = count("sleep")
+    let sleeps: i64 = seen.count("sleep")
     if not send(@pty, "fg\n")
         return fail("fg")
-    if not wait_for(master, "sleep", sleeps + 1, 800)
+    if not seen.wait_count(master, "sleep", sleeps + 1, 800)
         return fail("foreground")
     if not send_byte(@pty, 3)
         return fail("interrupt")
-    let again: i64 = count("$ ")
-    if not wait_for(master, "$ ", again + 1, 200)
+    let again: i64 = seen.count("$ ")
+    if not seen.wait_count(master, "$ ", again + 1, 200)
         return fail("still running")
     if not send(@pty, "echo alive\n")
         return fail("alive")
     # Twice: the terminal's echo of the command, then ash's output.
-    if not wait_for(master, "alive", 2, 800)
+    if not seen.wait_count(master, "alive", 2, 800)
         return fail("shell died")
     if not send(@pty, "exit\n")
         return fail("exit")
-    match child.wait()
-        Ok(code) =>
+    match seen.finish(master, @&child, 800)
+        Some(code) =>
             if code != 0
                 return fail("ash status")
-        Err(_) => return fail("ash wait")
+        None => return fail("ash wait")
     0
 
 fn pipe_native() -> i32

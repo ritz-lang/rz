@@ -463,6 +463,8 @@ elif stage == "net":
     marks = [
         b"linuxinit: start",
         b"nettest: done 43/43",
+        # lx's last write of a run: the whole of nettest's output came first.
+        b"\x1b]5465;native\x07",
         b"/16 brd 10.88.255.255 scope global eth0",
         b"  Bcast:10.88.255.255  Mask:255.255.0.0",
         b"64 bytes from 10.88.0.1: seq=2",
