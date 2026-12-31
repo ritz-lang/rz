@@ -6355,6 +6355,44 @@ static void test_proc_files(void) {
     check("kill of itself with SIGSTOP returns 0", (status & 0xff) == 0x7f && ended == 0, ended);
 }
 
+#define SYS_times_K 100
+#define SPIN_LIMIT 2000000000L
+
+/* User and system time as LTP's times03 and clock_gettime01 read them:
+   calls count as system time, a busy loop as user time, and
+   /proc/self/stat's utime moves with them. */
+static void test_cpu_time(void) {
+    i64 tms[4] = {0, 0, 0, 0};
+    for (i64 i = 0; i < SPIN_LIMIT && tms[1] == 0; i++) {
+        sys0(SYS_getpid);
+        if (i % 1000 == 0) {
+            sys1(SYS_times_K, tms);
+        }
+    }
+    check("calls count as system time", tms[1] > 0, tms[1]);
+    volatile u64 sink = 0;
+    for (i64 i = 0; i < SPIN_LIMIT && tms[0] == 0; i++) {
+        sink += (u64)i;
+        if (i % 1000000 == 0) {
+            sys1(SYS_times_K, tms);
+        }
+    }
+    check("a busy loop counts as user time", tms[0] > 0, tms[0]);
+    i64 n = slurp("/proc/self/stat");
+    int field = 1;
+    i64 utime = 0;
+    for (i64 i = 0; i < n; i++) {
+        if (buf[i] == ')') {
+            field = 2;
+        } else if (buf[i] == ' ' && field >= 2) {
+            field++;
+        } else if (field == 14 && buf[i] >= '0' && buf[i] <= '9') {
+            utime = utime * 10 + (buf[i] - '0');
+        }
+    }
+    check("/proc/self/stat utime", utime > 0, utime);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -6374,6 +6412,7 @@ int main(void) {
     test_process_relations();
     test_futex_arguments();
     test_proc_files();
+    test_cpu_time();
     test_futex();
     test_dev();
     test_proc();
