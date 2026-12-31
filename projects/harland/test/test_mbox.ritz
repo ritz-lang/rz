@@ -17,7 +17,7 @@ import sync.mbox { MBOX_NET_PUBLISH, MBOX_OBJECT, MBOX_OBJECT_DONE, MBOX_MOVED }
 import sync.mbox { EditChase, mbox_settle_chases }
 import sync.mbox { MBOX_CAP_REVOKE, MBOX_CAP_REVOKE_DONE, mbox_wait_turn }
 import sync.mbox { MBOX_HEAP_RETURN, DrainWaitEnd, mbox_set_heap_return }
-import sync.mbox { mbox_wait_drain, mbox_can_wait }
+import sync.mbox { mbox_wait_drain, mbox_can_wait, mbox_set_page_hold, mbox_switch_turn }
 import sync.spin { SpinLock, SpinGuard, spin_new, spin_lock, spin_unlock, spin_set_irqsave }
 import sync.idle { cpu_idle_begin, cpu_idle_cancel, cpu_is_idle, cpu_kick, cpu_kick_if_idle }
 
@@ -124,16 +124,30 @@ pub fn proc_on_cpu(pid: u64) -> i32
         return MOVED_TO
     g_me
 
+# Set to a pid, a round for it ends CPU 1's chase of it.
+var g_round_ends_chase_of: u64 = 1 << 63
+
+# mm/userlease.ritz's hook, registered as the boot does: the process whose
+# call here holds file pages.
+var g_holder: u64 = 0
+
+fn holds_pages(pid: u64) -> bool
+    pid != 0 and pid == g_holder
+
 # mm/pageround.ritz's hook: records the round it was asked for, on which CPU,
 # and says how many leaves it changed.
 var g_round_calls: i32 = 0
 var g_round_cpu: i32 = -1
 var g_round_args: [4]u64
+var g_round_pid: u64 = 0
 const ROUND_LEAVES: u64 = 9
 
-pub fn object_round_serve(pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
+pub fn object_round_serve(pid: u64, pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
     g_round_calls = g_round_calls + 1
     g_round_cpu = g_me
+    g_round_pid = pid
+    if pid == g_round_ends_chase_of
+        chase_and_drop(1, pid)
     g_round_args = [pml4, vaddr, object, what]
     ROUND_LEAVES
 
@@ -207,6 +221,9 @@ fn fresh()
     g_cover_nests = false
     g_nested = None
     mbox_set_heap_return(count_heap_return)
+    mbox_set_page_hold(holds_pages)
+    g_holder = 0
+    g_round_ends_chase_of = 1 << 63
     g_tlb_ends_chase = false
     g_moved_pid = 0
     g_net_publish_calls = 0
@@ -630,6 +647,7 @@ fn test_object_round_is_served_by_its_cpu_and_answered()
     g_me = 2
     mbox_drain()
     assert g_round_calls == 1 and g_round_cpu == 2, "served once, there"
+    assert g_round_pid == 41, "the process"
     assert g_round_args[0] == 0x5000, "the space"
     assert g_round_args[1] == 0x40_0000, "the first page"
     assert g_round_args[2] == 0x1_0000_0003, "the object"
@@ -658,6 +676,74 @@ fn test_edit_wait_serves_an_object_round_inside_it()
     let done: MboxMsg = take(3)
     assert done.kind == MBOX_OBJECT_DONE and done.arg[0] == 78, "answered"
     assert not mbox_has_work(0), "nothing left for the drain"
+
+[[test_helper]]
+fn round_for(pid: u64, id: u64) -> MboxMsg
+    var req: MboxMsg = mbox_msg(MBOX_OBJECT)
+    req.pid = pid
+    req.arg[0] = id
+    req
+
+# CPU 3 has asked CPU 0 for a page of process 41, whose call there has
+# checked it and waits for CPU 3's reply.
+[[test_helper]]
+fn wait_with_a_held_page()
+    fresh()
+    g_round_calls = 0
+    g_holder = 41
+    g_me = 3
+    mbox_post(0, round_for(41, 78))
+    var mine: MboxMsg = mbox_msg(MBOX_CAP_INSERT_DONE)
+    mine.arg[0] = 7
+    mbox_post(0, mine)
+    g_me = 0
+    assert mbox_wait_reply(MBOX_CAP_INSERT_DONE, 3, 7).arg[0] == 7, "the wait ends all the same"
+
+[[test]]
+fn test_a_wait_keeps_a_round_for_pages_its_call_holds()
+    wait_with_a_held_page()
+    assert g_round_calls == 0, "the page stays under the call"
+    assert mbox_has_work(0), "the round is work for the safe point"
+    mbox_drain()
+    assert g_round_calls == 1 and take(3).arg[0] == 78, "which answers it"
+
+[[test]]
+fn test_a_wait_serves_a_round_for_another_process()
+    fresh()
+    g_round_calls = 0
+    g_holder = 41
+    g_me = 3
+    mbox_post(0, round_for(40, 78))
+    g_me = 0
+    mbox_wait_turn()
+    assert g_round_calls == 1, "its pages are not the call's"
+
+# A CPU that waits for another round answers the round it kept: the CPU that
+# asked may be the one it waits for.
+[[test]]
+fn test_a_switch_turn_serves_what_a_wait_kept()
+    wait_with_a_held_page()
+    mbox_switch_turn()
+    assert g_round_calls == 1 and take(3).arg[0] == 78, "answered"
+    g_me = 3
+    mbox_post(0, round_for(41, 79))
+    g_me = 0
+    mbox_switch_turn()
+    assert g_round_calls == 2 and take(3).arg[0] == 79, "and one that comes now"
+    assert not mbox_has_work(0), "nothing is left"
+
+# A move waits for an edit that chases its process: one this CPU kept before
+# the move began is that edit.
+[[test]]
+fn test_a_move_serves_the_chasing_edit_this_cpu_kept()
+    wait_with_a_held_page()
+    g_me = 1
+    var chase = EditChase.new(41)
+    chase.moved()
+    g_me = 0
+    g_round_ends_chase_of = 41
+    mbox_settle_chases(41)
+    assert g_round_calls == 1, "served, and the hold is over"
 
 # An edit wait serves an UNMAP, a CAP_INSERT and a PING inside it too, in
 # the order they came.

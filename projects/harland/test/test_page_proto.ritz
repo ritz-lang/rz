@@ -7,12 +7,14 @@
 #
 # - two processes, each on a CPU of its own, that load, store, make system
 #   calls whose buffer is the page (on their CPU, or forwarded to the boot
-#   CPU), unmap it and exit;
-# - the pager: it answers faults, and runs a script of writebacks,
-#   evictions and a revoke;
-# - the boot CPU, which runs one thing to its end or its park at a time: the
-#   pager's Clean, Evict or Revoke, its own eviction, or a forwarded call;
-# - a CPU short of memory, which takes the page if it is clean and unmapped.
+#   CPU, which runs one to its end or its park at a time), unmap it and exit;
+# - the pager, on a CPU of its own: it answers faults, and runs a script of
+#   writebacks, evictions and a revoke;
+# - a CPU short of memory: it evicts the page, or takes it at once if it is
+#   clean and unmapped.
+#
+# The pager's rounds and the other CPU's go on side by side but for the
+# object's mark, and each walks the object's list of the two mappings.
 #
 # A step is one hold of the object's lock, one page-table or TLB change, one
 # message, or one access. A CPU in kernel code serves no message: only a
@@ -33,7 +35,8 @@ const NONE: u8 = 0
 # A process's operations, one letter each in its program.
 #   l load   s store   k local system call storing to the page
 #   f forwarded call storing to it   p the same, parked between its first
-#   look at the buffer and the copy   u munmap   x exit
+#   look at the buffer and the copy   w forwarded, and waiting for another
+#   CPU there   u munmap   x exit
 # The pager's script: c writeback, e evict, r revoke.
 
 pub enum Phase: u8
@@ -49,6 +52,7 @@ pub enum Phase: u8
     UnmapFlush = 9  # munmap: the leaf is cleared, the TLB is not
     UnmapCount = 10 # munmap: both are, the entry still counts the leaf
     Gone = 11
+    Held = 12       # in a call that waits for another CPU, its buffer looked up
 
 pub enum Msg: u8
     Idle = 0
@@ -67,26 +71,29 @@ struct Proc
     leaf: Leaf
     tlb: Leaf
     next: Leaf      # Install: the leaf to write
-    msg: Msg
+    msgs: [2]Msg    # by who asks: the pager's round, the short CPU's
     asked: bool     # the pager has seen its fault
     store: bool     # its fault is a store
 
 # Who has the boot CPU.
 pub enum Boot: u8
     Free = 0
-    Pager = 1
-    Kernel = 2
-    Call = 3
+    Call = 1
 
-# Where the boot CPU's Clean, Evict or Revoke is, and then the pager's
-# writeback.
+# The CPUs that run rounds: an index into Proc.msgs.
+const PAGER: i64 = 0
+const SHORT: i64 = 1
+const NO_ROUND: u8 = 2
+
+# Where a Clean, Evict or Revoke is, and then the pager's writeback.
 pub enum Step: u8
     Start = 0
-    Post = 1
-    Wait = 2
-    ReadBytes = 3
-    Write = 4
-    Done = 5
+    Post = 1        # go to the next mapping of the list
+    Wait = 2        # until its process's CPU has answered
+    Finish = 3      # every mapper has
+    ReadBytes = 4
+    Write = 5
+    Done = 6
 
 struct World
     entry: PageEntry
@@ -101,7 +108,11 @@ struct World
     pager_pc: u8
     pager_step: Step
     evict_step: Step
-    evicts: u8      # evictions the boot CPU may still start itself
+    round: u8       # whose round has the object's mark: PAGER, SHORT or NO_ROUND
+    first: u8       # the process whose mapping is first on the object's list
+    walked: [2]u8   # by process: whose walk came by its mapping last
+    asked_now: [2]u8    # by round: the process it waits for
+    evicts: u8      # evictions the short CPU may still start
     takes: u8       # unmapped takes a short CPU may still make
     revoked: bool
 
@@ -126,6 +137,8 @@ pub enum Mutation
     CleanDoneAlways     # CleanDone makes a page stored to since clean
     NoTlbFlush          # the owner changes the leaf and leaves its TLB
     StoreUnmarked       # a store maps a clean page writable, marking nothing
+    NoMark              # two rounds go on at once
+    ServeHeld           # a wait inside a call serves a message for its buffer
 
 struct Case
     a: StrView
@@ -154,7 +167,7 @@ const NO_LEAF: Leaf = Leaf { frame: 0, write: false }
 fn proc_new() -> Proc
     Proc {
         pc: 0, phase: Phase.User, on_boot: false, leaf: NO_LEAF, tlb: NO_LEAF, next: NO_LEAF,
-        msg: Msg.Idle, asked: false, store: false,
+        msgs: [Msg.Idle, Msg.Idle], asked: false, store: false,
     }
 
 fn world_new(c: @Case) -> World
@@ -163,6 +176,7 @@ fn world_new(c: @Case) -> World
         frame_val: [0, 0, 0], frame_used: [false, false, false],
         procs: [proc_new(), proc_new()],
         boot: Boot.Free, pager_pc: 0, pager_step: Step.Start, evict_step: Step.Start,
+        round: NO_ROUND, first: 0, walked: [NO_ROUND, NO_ROUND], asked_now: [0, 0],
         evicts: c.evicts, takes: c.takes, revoked: false,
     }
 
@@ -186,7 +200,8 @@ fn proc_code(p: @Proc) -> u64
     h = h * 8 + leaf_code(p.leaf)
     h = h * 8 + leaf_code(p.tlb)
     h = h * 8 + leaf_code(p.next)
-    h = h * 4 + (p.msg as u8 as u64)
+    h = h * 4 + (p.msgs[PAGER] as u8 as u64)
+    h = h * 4 + (p.msgs[SHORT] as u8 as u64)
     h = h * 2 + (p.asked as u64)
     h * 2 + (p.store as u64)
 
@@ -201,11 +216,17 @@ fn fingerprint(w: @World) -> u64
         h = mix(h, proc_code(@w.procs[i]))
     h = mix(h, (w.boot as u8 as u64) | (w.pager_pc as u64) << 8 | (w.pager_step as u8 as u64) << 16)
     h = mix(h, (w.evict_step as u8 as u64) | (w.evicts as u64) << 8 | (w.takes as u64) << 16)
-    h = mix(h, w.revoked as u64)
+    h = mix(h, (w.round as u64) | (w.first as u64) << 8)
+    h = mix(h, (w.walked[0] as u64) | (w.walked[1] as u64) << 8)
+    h = mix(h, (w.asked_now[0] as u64) | (w.asked_now[1] as u64) << 8 | (w.revoked as u64) << 16)
     h | 1
 
 fn op_of(program: StrView, pc: u8) -> u8
     if (pc as i64) < program.len then program.get(pc as i64) else NONE
+
+# A call the boot CPU runs.
+fn is_forwarded(op: u8) -> bool
+    op == 'f' or op == 'p' or op == 'w'
 
 impl Search
     fn program(self: @Search, i: i64) -> StrView
@@ -293,6 +314,7 @@ impl Search
         match p.phase
             User | Waiting | Woken | Refused | Piped | Gone => true
             Install => self.is_broken(Mutation.ServeInKernel)
+            Held => self.is_broken(Mutation.ServeHeld)
             Fault | Walk | Copy | UnmapFlush | UnmapCount => false
 
     # ------------------------------------------------------------------
@@ -308,7 +330,7 @@ impl Search
             return
         let have: Leaf = w.procs[i].leaf
         if calling and have.frame != 0 and (have.write or not w.procs[i].store)
-            w.procs[i].phase = Phase.Copy
+            w.procs[i].phase = self.after_look(w, i, op_of(self.program(i), w.procs[i].pc))
             return
         let access: Access = if w.procs[i].store then Access.Store else Access.Load
         var answer: FaultAnswer = w.entry.fault(access)
@@ -334,7 +356,7 @@ impl Search
             w.boot = Boot.Free
 
     fn is_call(op: u8) -> bool
-        op == 'k' or op == 'f' or op == 'p'
+        op == 'k' or is_forwarded(op)
 
     fn finish_op(self: @&Search, w: @&World, i: i64)
         w.procs[i].pc = w.procs[i].pc + 1
@@ -348,10 +370,10 @@ impl Search
         let p: Proc = w.procs[i]
         let op: u8 = op_of(self.program(i), p.pc)
         match p.phase
-            User => op != NONE and (op != 'f' and op != 'p' and op != 'x' or w.boot == Boot.Free)
+            User => op != NONE and (not is_forwarded(op) and op != 'x' or w.boot == Boot.Free)
             Woken | Refused | Piped => not p.on_boot or w.boot == Boot.Free
             Waiting | Gone => false
-            Fault | Install | Walk | Copy | UnmapFlush | UnmapCount => true
+            Fault | Install | Walk | Held | Copy | UnmapFlush | UnmapCount => true
 
     fn proc_step(self: @&Search, w: @&World, i: i64)
         let p: Proc = w.procs[i]
@@ -363,6 +385,7 @@ impl Search
                 w.procs[i].leaf = p.next
                 w.procs[i].tlb = NO_LEAF
                 w.procs[i].phase = if not Search.is_call(op) then Phase.User else self.after_look(w, i, op)
+            Held => w.procs[i].phase = Phase.Copy
             Copy =>
                 if p.leaf.frame == 0 or not p.leaf.write
                     self.fail(Verdict.KernelFault)
@@ -394,7 +417,7 @@ impl Search
         if op == 'p' and not w.procs[i].asked
             w.boot = Boot.Free
             return Phase.Piped
-        Phase.Copy
+        if op == 'w' then Phase.Held else Phase.Copy
 
     fn user_step(self: @&Search, w: @&World, i: i64, op: u8)
         match op
@@ -403,7 +426,7 @@ impl Search
             'k' =>
                 w.procs[i].store = true
                 w.procs[i].phase = Phase.Walk
-            'f' | 'p' =>
+            'f' | 'p' | 'w' =>
                 # Its CPU drops the space before the boot CPU has it.
                 w.boot = Boot.Call
                 w.procs[i].on_boot = true
@@ -445,21 +468,34 @@ impl Search
             w.procs[i].phase = Phase.Fault
 
     # ------------------------------------------------------------------
-    # The boot CPU: Clean, Evict, Revoke
+    # A round, by CPU `who`: Clean, Evict, Revoke
     # ------------------------------------------------------------------
 
-    fn post_all(self: @&Search, w: @&World, msg: Msg)
-        for i in 0..NPROC
-            if w.procs[i].on_boot
-                self.serve(w, i, msg)
-            else
-                w.procs[i].msg = msg
+    fn may_begin(self: @Search, w: @World) -> bool
+        w.round == NO_ROUND or self.is_broken(Mutation.NoMark)
 
-    fn all_answered(w: @World) -> bool
-        w.procs[0].msg == Msg.Idle and w.procs[1].msg == Msg.Idle
+    # A round of `who` takes the object's mark, and its walk a number no
+    # mapping has.
+    fn begin_round(w: @&World, who: i64)
+        w.round = who as u8
+        for i in 0..NPROC
+            if w.walked[i] == who as u8
+                w.walked[i] = NO_ROUND
+
+    # Go to the first mapping of the list, which then is the last one; the
+    # walk is over when it has been there.
+    fn walk_step(self: @&Search, w: @&World, who: i64, msg: Msg) -> Step
+        let i: i64 = w.first as i64
+        if w.walked[i] == who as u8
+            return Step.Finish
+        w.walked[i] = who as u8
+        w.first = (1 - i) as u8
+        w.procs[i].msgs[who] = msg
+        w.asked_now[who] = i as u8
+        Step.Wait
 
     # The next step of unmapping the page everywhere for `op`, 'e' or 'r'.
-    fn leave_step(self: @&Search, w: @&World, op: u8, at: Step) -> Step
+    fn leave_step(self: @&Search, w: @&World, who: i64, op: u8, at: Step) -> Step
         match at
             Start =>
                 if op == 'r'
@@ -472,9 +508,8 @@ impl Search
                     w.entry.begin_revoke()
                     return Step.Post
                 if w.entry.begin_evict() then Step.Post else Step.Done
-            Post =>
-                self.post_all(w, Msg.Unmap)
-                Step.Wait
+            Post => self.walk_step(w, who, Msg.Unmap)
+            Wait => Step.Post
             _ =>
                 match w.entry.finish_leaving()
                     Some(frame) => self.free_frame(w, frame)
@@ -502,13 +537,12 @@ impl Search
                 let writable: bool = w.entry.is_writable()
                 if not w.entry.begin_clean()
                     return Step.Done
-                if writable then Step.Post else Step.Wait
-            Post =>
-                self.post_all(w, Msg.Protect)
-                Step.Wait
-            Wait =>
+                if writable then Step.Post else Step.Finish
+            Post => self.walk_step(w, PAGER, Msg.Protect)
+            Wait => Step.Post
+            Finish =>
                 w.entry.protected()
-                w.boot = Boot.Free
+                w.round = NO_ROUND
                 Step.ReadBytes
             ReadBytes =>
                 w.copy = w.frame_val[frame_number(w.entry.frame()) as i64 - 1]
@@ -521,8 +555,8 @@ impl Search
                 Step.Done
             Done => Step.Done
 
-    fn waits(self: @Search, w: @World, op: u8, at: Step) -> bool
-        if at != Step.Wait or Search.all_answered(w)
+    fn waits(self: @Search, w: @World, who: i64, op: u8, at: Step) -> bool
+        if at != Step.Wait or w.procs[w.asked_now[who] as i64].msgs[who] == Msg.Idle
             return false
         if op == 'c' then not self.is_broken(Mutation.NoCleanWait) else not self.is_broken(Mutation.NoEvictWait)
 
@@ -531,32 +565,36 @@ impl Search
         if op == NONE
             return false
         if w.pager_step == Step.Start
-            return w.boot == Boot.Free
-        not self.waits(w, op, w.pager_step)
+            return self.may_begin(w)
+        not self.waits(w, PAGER, op, w.pager_step)
 
     fn pager_step(self: @&Search, w: @&World)
         let op: u8 = op_of(self.c.pager, w.pager_pc)
         if w.pager_step == Step.Start
-            w.boot = Boot.Pager
-        w.pager_step = if op == 'c' then self.clean_step(w, w.pager_step) else self.leave_step(w, op, w.pager_step)
+            Search.begin_round(w, PAGER)
+        if op == 'c'
+            w.pager_step = self.clean_step(w, w.pager_step)
+        else
+            w.pager_step = self.leave_step(w, PAGER, op, w.pager_step)
         if w.pager_step == Step.Done
-            if w.boot == Boot.Pager
-                w.boot = Boot.Free
+            if w.round == PAGER as u8
+                w.round = NO_ROUND
             w.pager_step = Step.Start
             w.pager_pc = w.pager_pc + 1
 
     fn evict_ready(self: @Search, w: @World) -> bool
         if w.evict_step == Step.Start
-            return w.evicts > 0 and w.boot == Boot.Free and w.entry.state() == PageState.Clean
-        not self.waits(w, 'e', w.evict_step)
+            return w.evicts > 0 and self.may_begin(w) and w.entry.state() == PageState.Clean
+        not self.waits(w, SHORT, 'e', w.evict_step)
 
     fn evict_step(self: @&Search, w: @&World)
         if w.evict_step == Step.Start
-            w.boot = Boot.Kernel
+            Search.begin_round(w, SHORT)
             w.evicts = w.evicts - 1
-        w.evict_step = self.leave_step(w, 'e', w.evict_step)
+        w.evict_step = self.leave_step(w, SHORT, 'e', w.evict_step)
         if w.evict_step == Step.Done
-            w.boot = Boot.Free
+            if w.round == SHORT as u8
+                w.round = NO_ROUND
             w.evict_step = Step.Start
 
     # ------------------------------------------------------------------
@@ -608,12 +646,13 @@ impl Search
                 self.proc_step(@&next, i)
                 self.explore(@next)
                 moved = true
-            if w.procs[i].msg != Msg.Idle and self.at_safe_point(@w.procs[i])
-                var next: World = *w
-                self.serve(@&next, i, w.procs[i].msg)
-                next.procs[i].msg = Msg.Idle
-                self.explore(@next)
-                moved = true
+            for who in PAGER..SHORT + 1
+                if w.procs[i].msgs[who] != Msg.Idle and self.at_safe_point(@w.procs[i])
+                    var next: World = *w
+                    self.serve(@&next, i, w.procs[i].msgs[who])
+                    next.procs[i].msgs[who] = Msg.Idle
+                    self.explore(@next)
+                    moved = true
             if self.answer_ready(w, i)
                 var next: World = *w
                 self.answer(@&next, i)
@@ -686,6 +725,16 @@ fn test_a_call_that_parks_looks_again() -> i32
     0
 
 [[test]]
+fn test_a_call_that_waits_for_another_cpu_keeps_its_page() -> i32
+    assert run(plain("ww", "s", "cec")) == Verdict.Holds
+    0
+
+[[test]]
+fn test_a_revoke_and_a_reclaim_on_two_cpus_take_turns() -> i32
+    assert run(plain("ll", "ll", "er")) == Verdict.Holds
+    0
+
+[[test]]
 fn test_munmap_and_exit_leave_the_page_whole() -> i32
     assert run(plain("susu", "slx", "cce")) == Verdict.Holds
     0
@@ -755,4 +804,15 @@ fn test_a_leaf_changed_without_a_flush_loses_a_store() -> i32
 [[test]]
 fn test_a_store_that_marks_nothing_is_lost() -> i32
     assert reaches(plain("s", "l", ""), Mutation.StoreUnmarked, Verdict.LostStore)
+    0
+
+# A walk that another one cuts in on ends before it has been everywhere.
+[[test]]
+fn test_two_rounds_at_once_free_a_mapped_frame() -> i32
+    assert reaches(plain("ll", "l", "r"), Mutation.NoMark, Verdict.FreedFrame)
+    0
+
+[[test]]
+fn test_a_message_served_inside_a_calls_wait_faults_in_the_kernel() -> i32
+    assert reaches(plain("w", "s", "c"), Mutation.ServeHeld, Verdict.KernelFault)
     0

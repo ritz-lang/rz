@@ -13,7 +13,8 @@ import mm.object {
     object_dirty, object_drop_leaves, object_end_revoke, object_facts, object_fault,
     object_fault_around,
     object_irqsave, object_link, object_make, object_mark, object_next_run,
-    object_reclaim_unmapped, object_round_begin, object_round_end, object_split,
+    object_next_mapped_clean, object_reclaim_unmapped, object_round_begin, object_round_end,
+    object_round_over, object_split,
     object_supply, object_table_init, object_unlink, object_walk_new, object_walk_next,
 }
 import mm.page_entry { Access }
@@ -92,6 +93,15 @@ fn waits(id: u64, page: u64, access: Access) -> bool
 fn one(page: u64) -> PageRun
     PageRun { first: page, count: 1 }
 
+# A round begun where no other has the object.
+[[test_helper]]
+fn begun(id: u64, run: PageRun, round: Round) -> RoundStart
+    match object_round_begin(id, run, round)
+        Some(start) => start
+        None =>
+            assert false, "no round is on"
+            RoundStart { changed: 0, tell: false }
+
 [[test]]
 fn test_an_object_has_pages_and_an_id_that_ends_with_it() -> i32
     fresh()
@@ -106,7 +116,7 @@ fn test_an_object_has_pages_and_an_id_that_ends_with_it() -> i32
         Err(e) =>
             assert e == ObjectError.TooLarge, "TooLarge past the most"
     let id: u64 = made(10)
-    assert object_begin_revoke(id, Errno.Io), "a live object is revoked"
+    assert object_begin_revoke(id, Errno.Io, false).is_ok(), "a live object is revoked"
     object_end_revoke(id)
     assert object_facts(id).is_none(), "its id finds nothing"
     let second: u64 = made(10)
@@ -206,7 +216,7 @@ fn test_the_dirty_list_is_what_a_pager_has_to_write() -> i32
             assert false, "the object is there"
     for i in 0..3
         assert got[i].page == pages[i], "in the order they were stored to"
-    let start: RoundStart = object_round_begin(id, one(3), Round.Clean)
+    let start: RoundStart = begun(id, one(3), Round.Clean)
     assert start.changed == 1 and start.tell, "one page to write, and a mapper to tell"
     match object_dirty(id, Some(900), @got)
         Ok(n) =>
@@ -250,7 +260,7 @@ fn test_an_evicted_page_keeps_its_frame_while_a_leaf_maps_it() -> i32
     let id: u64 = made(4)
     let frame: u64 = supplied(id, 0, false)
     assert mapped(id, 0, Access.Load) == frame, "mapped once"
-    let start: RoundStart = object_round_begin(id, one(0), Round.Evict)
+    let start: RoundStart = begun(id, one(0), Round.Evict)
     assert start.changed == 1 and start.tell, "a clean page leaves"
     assert waits(id, 0, Access.Load), "nobody maps it from now on"
     var frames: [1]u64 = [0]
@@ -399,7 +409,7 @@ fn test_a_revoked_object_gives_everything_back_when_its_last_mapping_goes() -> i
             assert false, "mapped"
     let _ = supplied(id, 0, false)
     let _ = supplied(id, 99999, false)
-    assert object_begin_revoke(id, Errno.Io), "revoked"
+    assert object_begin_revoke(id, Errno.Io, false).is_ok(), "revoked"
     match touch(id, 0, Access.Load)
         Refused(e) =>
             assert e == Errno.Io, "a fault gets the revoke's errno"
@@ -410,8 +420,9 @@ fn test_a_revoked_object_gives_everything_back_when_its_last_mapping_goes() -> i
     while true
         match object_next_run(id, from)
             Some(run) =>
-                object_round_begin(id, run, Round.Revoke)
+                let _ = begun(id, run, Round.Revoke)
                 object_round_end(id, run, @frames)
+                object_round_over(id)
                 for f in frames
                     let _ = pmm_free_page(f)
                 from = run.end()
@@ -453,7 +464,7 @@ fn test_a_load_takes_only_the_neighbours_it_wants_and_that_are_there()
     let id: u64 = made(8)
     for page in 0..5
         let _ = supplied(id, page as u64, false)
-    assert object_round_begin(id, one(1), Round.Evict).changed == 1, "page 1 leaves"
+    assert begun(id, one(1), Round.Evict).changed == 1, "page 1 leaves"
     # Pages 1 to 6 around page 2, but 4.
     let around = Around { run: PageRun { first: 1, count: 6 }, wanted: 0b11_0101 }
     var frames: [6]u64 = [0; 6]
@@ -463,7 +474,7 @@ fn test_a_load_takes_only_the_neighbours_it_wants_and_that_are_there()
     assert frames[1] == 0, "nor itself"
     assert frames[3] == 0, "nor one it did not want"
     assert frames[4] == 0 and frames[5] == 0, "nor an absent one"
-    let _ = object_begin_revoke(id, Errno.Io)
+    let _ = object_begin_revoke(id, Errno.Io, false)
     var after: [6]u64 = [0; 6]
     assert page_of_answer(object_fault_around(id, load_of(2), around, @after)) == 0, "revoked"
     assert after[2] == 0, "and none of its neighbours"
@@ -492,7 +503,7 @@ fn test_a_revoked_object_takes_no_page()
     fresh()
     let id: u64 = made(8)
     let _ = supplied(id, 0, false)
-    let _ = object_begin_revoke(id, Errno.Io)
+    let _ = object_begin_revoke(id, Errno.Io, false)
     match object_supply(id, 1, pmm_alloc_page(), false)
         Ok(_) =>
             assert false, "nobody would free it"
@@ -505,8 +516,8 @@ fn test_a_page_that_cannot_leave_keeps_the_objects_table()
     let id: u64 = made(8)
     let _ = supplied(id, 0, false)
     let _ = mapped(id, 0, Access.Load)
-    let _ = object_begin_revoke(id, Errno.Io)
-    let _ = object_round_begin(id, one(0), Round.Revoke)
+    let _ = object_begin_revoke(id, Errno.Io, false)
+    let _ = begun(id, one(0), Round.Revoke)
     var frames: [1]u64 = [0]
     assert object_round_end(id, one(0), @frames) == 1, "a leaf still maps it"
     let before: u64 = pmm_get_free_pages()
@@ -520,8 +531,73 @@ fn test_a_second_clean_tells_nobody_once_all_are_read_only()
     let id: u64 = made(8)
     let _ = supplied(id, 0, true)
     let _ = mapped(id, 0, Access.Store)
-    let first: RoundStart = object_round_begin(id, one(0), Round.Clean)
+    let first: RoundStart = begun(id, one(0), Round.Clean)
     assert first.changed == 1 and first.tell, "a mapper may still store"
     let _ = object_mark(id, one(0), Mark.Protected)
-    let second: RoundStart = object_round_begin(id, one(0), Round.Clean)
+    object_round_over(id)
+    let second: RoundStart = begun(id, one(0), Round.Clean)
     assert second.changed == 1 and not second.tell, "written again, with no one to ask"
+
+[[test]]
+fn test_one_round_at_a_time_has_an_object()
+    fresh()
+    let id: u64 = made(8)
+    let other: u64 = made(8)
+    let _ = supplied(id, 0, false)
+    let _ = supplied(id, 1, false)
+    let _ = supplied(other, 0, false)
+    assert begun(id, one(0), Round.Evict).changed == 1, "the first has it"
+    assert object_round_begin(id, one(1), Round.Evict).is_none(), "a second waits"
+    assert mapped(id, 1, Access.Load) != 0, "and has changed nothing"
+    assert begun(other, one(0), Round.Evict).changed == 1, "another object is free"
+    object_round_over(id)
+    assert begun(id, one(1), Round.Evict).changed == 1, "then the second has its turn"
+
+[[test]]
+fn test_an_object_made_in_a_slot_has_no_round_of_the_last_one()
+    fresh()
+    let id: u64 = made(8)
+    let _ = begun(id, one(0), Round.Evict)
+    assert object_begin_revoke(id, Errno.Io, false).is_ok(), "revoked under an empty round"
+    object_end_revoke(id)
+    let next: u64 = made(8)
+    assert (next & 0xFFFF) == (id & 0xFFFF), "the same slot"
+    let _ = begun(next, one(0), Round.Evict)
+    object_round_over(id)
+    let again: Option<RoundStart> = object_round_begin(next, one(0), Round.Evict)
+    assert again.is_none(), "the old round's end is not the new one's"
+
+[[test]]
+fn test_a_revoke_of_an_unmapped_object_refuses_every_later_mapping()
+    fresh()
+    let id: u64 = made(8)
+    var m = Mapping {
+        base: 0x8000_0000, pages: 8, first: 0, object: id, pml4: 1, pid: 1, flags: 0,
+        next: null, prev: null, walk: 0,
+    }
+    assert object_link(@m).is_ok(), "mapped"
+    match object_begin_revoke(id, Errno.Io, true)
+        Ok(_) =>
+            assert false, "it is mapped"
+        Err(e) =>
+            assert e == Errno.Busy, "Busy"
+    assert object_supply(id, 0, pmm_alloc_page(), false).is_ok(), "and nothing changed"
+    object_unlink(@m)
+    m.pages = 8
+    assert object_begin_revoke(id, Errno.Io, true).is_ok(), "unmapped now"
+    assert object_link(@m).is_err(), "so no process maps it again"
+
+[[test]]
+fn test_the_reclaim_names_the_object_it_found_the_pages_in()
+    fresh()
+    let gone: u64 = made(8)
+    assert object_begin_revoke(gone, Errno.Io, false).is_ok(), "revoked"
+    object_end_revoke(gone)
+    let id: u64 = made(8)
+    let _ = supplied(id, 3, false)
+    let _ = mapped(id, 3, Access.Load)
+    match object_next_mapped_clean(0)
+        Some(at) =>
+            assert at.id == id and at.run.first == 3, "the slot's object now"
+        None =>
+            assert false, "a page is mapped and clean"

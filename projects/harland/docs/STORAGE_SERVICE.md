@@ -464,16 +464,27 @@ host-tested model first, as the mailbox protocol was (`test_smp_proto.ritz`).
    present; mark a clean page of a reserved record dirty at its first store
    (5.6); supply pages (the service's CPU); queue a fault for the pager and
    park the process.
-3. **What takes a page away from a process runs on the boot CPU:** `Clean`,
-   `Evict`, `Revoke`, and the kernel's own reclaim of a mapped page. The
-   service's call is forwarded, and carries a batch. The boot CPU sets the
-   new state under the lock, so that no fault maps the page back; asks the
-   CPU each mapper is on to change its page tables and flush, by the
-   owner-side message `Munmap` of a foreign space uses today, with a
-   write-protect beside the unmap (SMP_USER.md section 3); waits for every
-   answer; and only then lets a frame go or lets the call return. No other
-   CPU ever waits for one, so the rule that keeps the mailbox from
-   deadlocking and from filling stands as it is.
+3. **What takes a page away from a process is a round, and runs on the CPU
+   that asks for it:** the service's for its `Clean`, `Evict` and `Revoke`,
+   which carry a batch, and for the kernel's own reclaim of a mapped page
+   the CPU that is short of frames. The round sets the new state under the
+   lock, so that no fault maps the page back; asks the CPU each mapper is on
+   to change its page tables and flush, by the owner-side message `Munmap`
+   of a foreign space uses today, with a write-protect beside the unmap
+   (SMP_USER.md section 3); waits for every answer; and only then lets a
+   frame go or lets the call return.
+
+   **One round at a time on an object.** The new state is set in the same
+   hold of the lock as the object's round mark, which stays until the last
+   answer is in. A round walks the object's list of mappings and lets the
+   lock go at each one; two walks of one list would hide mappings from each
+   other. One reclaim runs at a time on the machine, for a second would find
+   memory empty just before the first one's frames are free. A CPU that
+   waits for an answer, for another's mark or for another's reclaim holds no
+   lock and answers other rounds' messages meanwhile, so every wait ends
+   (SMP_SCALE.md 4.4). The one message it keeps for later, while it waits
+   for an answer inside a system call, is one for a page that call has
+   checked and not yet touched (rule 4).
 4. **The kernel reaches a user buffer as the program would.** A system call
    whose buffer lies in a file mapping walks the page tables immediately
    before it copies, on the CPU the process is on, with no park between the
@@ -484,7 +495,8 @@ host-tested model first, as the mailbox protocol was (`test_smp_proto.ritz`).
    start when the page is there. A call that parks for another reason (a
    read from an empty pipe) walks again when it resumes and takes nothing
    from the pipe that it cannot deliver. Rule 3's changes land only at a
-   safe point of that CPU, never inside the walk and the copy.
+   safe point of that CPU, never inside the walk and the copy, nor in a
+   wait for another CPU between the two.
 
    The kernel does this in one place, not in each call
    (`K/mm/userlease.ritz`). The check of a buffer (`K/mm/uptr.ritz`) notes
@@ -504,8 +516,10 @@ host-tested model first, as the mailbox protocol was (`test_smp_proto.ritz`).
    hypervisor reads the file into its own memory.
 6. **The kernel's reclaim, when frames run short,** takes clean pages that
    no process maps, on whichever CPU is short, under the lock: no message
-   is needed for a page nobody maps. A mapped clean page is reclaimed only
-   on the boot CPU, by rule 3. A dirty page never is.
+   is needed for a page nobody maps. A mapped clean page is reclaimed by
+   rule 3, where a process could be switched away from: at a fault that
+   found no frame, and at the end of a system call when few are left, on
+   any CPU but an isolated one. A dirty page never is.
 7. **No heap on the fault path.** The kernel heap is the boot CPU's. An
    object's table and a process's mapping table are built from page frames
    out of the per-CPU caches, as demand-zero pages are, so rule 2 makes no
@@ -524,7 +538,8 @@ host-tested model first, as the mailbox protocol was (`test_smp_proto.ritz`).
    up a page's count and have the next process refused.
 
 `projects/harland/test/test_page_proto.ritz` is the model: it runs every
-order of two processes' and a pager's steps against rules 1 to 4 and 9, and
+order of two processes', a pager's and a reclaiming CPU's steps against
+rules 1 to 4 and 9, and
 each rule's step has a mutation it finds. The kernel runs the same page
 entry (`K/mm/page_entry.ritz`) the model does.
 
@@ -806,8 +821,8 @@ GOLIATH2_PROPOSAL 6.7). The service does not hold the page still; it does
 not need to:
 
 1. `Clean(object, pages)`: the kernel marks the pages cleaning and maps them
-   read-only again in every mapper. It is a boot-CPU call (4.2, rule 3),
-   one for all the pages of a round. **It returns when every mapper's CPU
+   read-only again in every mapper. It runs on the service's CPU (4.2,
+   rule 3), one call for all the pages of a round. **It returns when every mapper's CPU
    has answered,** its stale translations flushed. Before that the service
    has read nothing; a store that slipped through an old translation would
    otherwise be in the page and in no round's copy.
@@ -847,7 +862,7 @@ that is only written with `write`.
 ### 5.8 Eviction and memory pressure
 
 The service evicts with S3-FIFO under a byte budget (GOLIATH2_PROPOSAL 6.13),
-by `Evict(object, pages)`, a boot-CPU call for a batch (4.2, rule 3): the
+by `Evict(object, pages)`, one call for a batch (4.2, rule 3): the
 kernel unmaps them everywhere, and frees the frames when every mapper's CPU
 has answered, not before. Dirty and cleaning pages are never evicted. The
 budget is a manifest key, by default a quarter of RAM, and the service
@@ -1778,11 +1793,10 @@ is not a baseline.
   That is why ST8 starts with a host-tested model of the protocol, why it
   is built against a toy pager before `goliathd` depends on it, and why the
   service ships and swaps (slice 1) before any of it.
-- **The boot CPU still gates the slow half.** Taking pages back (`Clean`,
-  `Evict`, `Revoke`) runs there because only it may wait for another CPU.
-  That is off the read path and batched, but a writeback round and a
-  cache under pressure both queue behind whatever else the boot CPU is
-  doing, as every forwarded call does today.
+- **Taking pages back waits for the mappers.** `Clean`, `Evict` and
+  `Revoke` ask the CPU of each mapper in turn, and each answers at its next
+  safe point. That is off the read path and batched, but a file many
+  processes map costs a writeback round a message for each of them.
 - **Goliath has to change, not only move.** The adopting open, one flush
   for a sync, the key-table rules (ST4), and later a commit that runs
   beside applies (5.3) are work in the library that this design depends
@@ -1825,7 +1839,7 @@ leave one answer:
 | Who moves a swap along | the two services, by kernel calls on the name's state; svcd starts and judges, and nothing in the blackout waits for it | 6.2, 6.7 |
 | What Freeze carries | handles, ring indices, owed requests, device queue state, the committed state as a hint; in memory the kernel keeps for the name | 6.3 |
 | The page cache | kernel-held memory objects, one per file worth one, shared by `read`, `write` and `mmap` | 5.4 |
-| Who may take a page from a process | the boot CPU only | 4.2 |
+| Who may take a page from a process | any CPU, in a round of its own; one round at a time on an object | 4.2 |
 | Dirty tracking | the write fault, not the dirty bit; a store needs its record's space reserved first | 5.6, 5.7 |
 | Writeback | transform into the arena, then hash the arena | 5.7 |
 | Reading | every byte fetched from the arena once, verified in memory the device cannot reach | 5.10 |

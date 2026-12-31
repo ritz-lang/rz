@@ -67,7 +67,7 @@ pub fn net_publish_serve(pid: u64, handle: u64)
     return
 
 # mm/pageround.ritz's hook: nothing here maps a memory object.
-pub fn object_round_serve(pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
+pub fn object_round_serve(pid: u64, pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
     0
 
 fn zero_page(p: u64)

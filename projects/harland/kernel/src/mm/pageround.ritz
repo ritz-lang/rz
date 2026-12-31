@@ -2,17 +2,26 @@
 # Evict, Revoke and the reclaim of mapped pages
 # (docs/STORAGE_SERVICE.md section 4.2, rule 3).
 #
-# The boot CPU's alone. For each run of pages that share a leaf of the
-# object's radix it
+# A round runs on the CPU that asks for it: the pager's for its Clean, Evict
+# and Revoke, and for a reclaim the one that is short of frames. For each run
+# of pages that share a leaf of the object's radix it
 #
-#   1. sets the new state under the object's lock: no fault maps them back;
+#   1. sets the new state under the object's lock, where it also marks the
+#      object as its own: no fault maps the pages back, and no other round
+#      walks the object's mappings;
 #   2. asks the CPU each mapper is on to change its leaves and flush them,
 #      one at a time, and waits for each answer;
-#   3. lets the frames go, or finds the pages read-only everywhere.
+#   3. lets the frames go, or finds the pages read-only everywhere, and takes
+#      its mark off.
 #
 # It holds no lock while it waits, and runs no other process: it is called
-# only where a process could switch, never from inside an allocation.
+# only where a process could switch, never from inside an allocation, and by
+# a call that holds no page of a file mapping (mm/userlease.ritz). A CPU
+# whose round or reclaim must wait for another CPU's serves edits meanwhile
+# (sync/mbox.ritz mbox_switch_turn), and has no mark of its own that a third
+# could wait for, so every wait ends.
 
+import ritzlib.option { Option }
 import ritzlib.result { Result }
 import klog { klog, klog_dec }
 import arch.x86_64.cpu_map { MAX_CPUS }
@@ -21,7 +30,7 @@ import mm.object {
     MappedRun, Mark, OBJECT_PAGES_MAX, ObjectFacts, PageRun, Round, RoundStart,
     object_begin_revoke, object_end_revoke, object_facts, object_free_frame,
     object_is_secret, object_mark, object_next_mapped_clean, object_next_run, object_round_begin,
-    object_round_end, object_walk_new, object_walk_next,
+    object_round_end, object_round_over, object_walk_new, object_walk_next,
 }
 import mm.page_radix { NODE_PAGES }
 import mm.pager { pager_notify }
@@ -30,7 +39,7 @@ import proc.table { proc_on_cpu }
 import sync.mbox {
     MBOX_MOVED, EditChase, MBOX_OBJECT, MBOX_OBJECT_DONE, MboxMsg, mbox_msg, mbox_post
 }
-import sync.mbox { mbox_wait_reply }
+import sync.mbox { mbox_switch_turn, mbox_wait_reply }
 import syscall.errno { Errno }
 
 # The kernel's is arch/x86_64/percpu.ritz cpu_index.
@@ -50,7 +59,7 @@ pub fn object_round(id: u64, run: PageRun, round: Round) -> u64
     changed
 
 fn round_part(id: u64, part: PageRun, round: Round) -> u64
-    let start: RoundStart = object_round_begin(id, part, round)
+    let start: RoundStart = begun(id, part, round)
     if start.tell
         tell_mappers(id, part, round)
     match round
@@ -58,7 +67,15 @@ fn round_part(id: u64, part: PageRun, round: Round) -> u64
             let _ = object_mark(id, part, Mark.Protected)
         Evict | Revoke =>
             free_left(id, part)
+    object_round_over(id)
     start.changed
+
+# Begin the round once no other CPU has one on the object.
+fn begun(id: u64, part: PageRun, round: Round) -> RoundStart
+    while true
+        match object_round_begin(id, part, round)
+            Some(start) => return start
+            None => mbox_switch_turn()
 
 fn tell_mappers(id: u64, part: PageRun, round: Round)
     let protects: bool = round == Round.Clean
@@ -68,30 +85,31 @@ fn tell_mappers(id: u64, part: PageRun, round: Round)
         let m: MappedRun = match object_walk_next(id, part, protects, walk)
             Some(found) => found
             None => return
-        let ask = ServeAsk { pml4: m.pml4, vaddr: m.vaddr, object: id, run: m.run, op: op }
-        serve_on(proc_on_cpu(m.pid as u64), m.pid as u64, ask)
+        serve(ServeAsk {
+            pid: m.pid as u64, pml4: m.pml4, vaddr: m.vaddr, object: id, run: m.run, op: op,
+        })
 
-# Do `ask` on `cpu`, the CPU its process is on, and wait until it is done. A
-# process that left `cpu` before the request was served is asked again on
-# the CPU it is on now (the reply carries MBOX_MOVED; EditChase bounds the
-# chase), or served here.
-fn serve_on(cpu: i32, pid: u64, ask: ServeAsk)
+# Do `ask` on the CPU its process is on, and wait until it is done. A process
+# that left before the request was served is asked again on the CPU it is on
+# now (the reply carries MBOX_MOVED; EditChase bounds the chase), or served
+# here.
+fn serve(ask: ServeAsk)
     let me: i32 = cpu_index()
     if not (0 <= me < MAX_CPUS)
         unreachable("a page round asked from no CPU")
-    var chase = EditChase.new(pid)
-    var owner: i32 = cpu
+    var chase = EditChase.new(ask.pid)
+    var owner: i32 = proc_on_cpu(ask.pid)
     while 0 <= owner < MAX_CPUS and owner != me
         let id: u64 = request_ids[me] + 1
         request_ids[me] = id
         var req: MboxMsg = mbox_msg(MBOX_OBJECT)
-        req.pid = pid
+        req.pid = ask.pid
         req.arg = [id, ask.pml4, ask.vaddr, ask.object, packed(ask)]
         mbox_post(owner, req)
         if (mbox_wait_reply(MBOX_OBJECT_DONE, owner, id).flags & MBOX_MOVED) == 0
             return
         chase.moved()
-        owner = proc_on_cpu(pid)
+        owner = proc_on_cpu(ask.pid)
     filemap_serve(ask)
 
 # A request's pages and operation in one word: the first page (32 bits), how
@@ -105,10 +123,12 @@ fn packed(ask: ServeAsk) -> u64
     ask.run.first | (ask.run.count << COUNT_SHIFT) | (ask.op << OP_SHIFT)
 
 # sync/mbox.ritz's handler for MBOX_OBJECT, on the CPU that was asked.
-pub fn object_round_serve(pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
+pub fn object_round_serve(pid: u64, pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
     let run = PageRun { first: what & FIRST_MASK, count: (what >> COUNT_SHIFT) & COUNT_MASK }
     let op: u64 = what >> OP_SHIFT
-    filemap_serve(ServeAsk { pml4: pml4, vaddr: vaddr, object: object, run: run, op: op })
+    filemap_serve(ServeAsk {
+        pid: pid, pml4: pml4, vaddr: vaddr, object: object, run: run, op: op,
+    })
 
 # The leaving pages of `part` are absent: free their frames, and have the
 # pager told again of a fault it could not answer while they were leaving.
@@ -132,12 +152,7 @@ fn free_left(id: u64, part: PageRun)
 # and its frames are free. With `unmapped_only`, Busy if a process has it
 # mapped. NoEnt for no such object.
 pub fn object_revoke(id: u64, why: Errno, unmapped_only: bool) -> Result<(), Errno>
-    let facts: ObjectFacts = match object_facts(id)
-        Some(f) => f
-        None => return Err(Errno.NoEnt)
-    if unmapped_only and facts.mapped
-        return Err(Errno.Busy)
-    object_begin_revoke(id, why)
+    object_begin_revoke(id, why, unmapped_only)?
     let _ = page_wait_refuse(id, 0, OBJECT_PAGES_MAX, why)
     var from: u64 = 0
     while true
@@ -149,12 +164,35 @@ pub fn object_revoke(id: u64, why: Errno, unmapped_only: bool) -> Result<(), Err
     object_end_revoke(id)
     Ok(())
 
-# Where the next object to take mapped pages from is looked for.
+# 1 while a CPU takes back mapped pages (atomic). One at a time: a second
+# would pass over the pages the first is unmapping and find memory empty just
+# before their frames are free.
+var reclaiming: u32 = 0
+# Where the next object to take mapped pages from is looked for: the CPU's
+# that has `reclaiming`.
 var mapped_hand: i32 = 0
 
 # Take back clean pages that processes map, `want` or as many as one pass
-# over the objects finds: how many.
-pub fn object_reclaim_mapped(want: u64) -> u64
+# over the objects finds: how many. None, at once, while another CPU does so.
+pub fn object_reclaim_mapped(want: u64) -> Option<u64>
+    if atomic_cmpxchg(@reclaiming, 0, 1) != 0
+        return None
+    let taken: u64 = take_mapped(want)
+    atomic_store(@reclaiming, 0)
+    Some(taken)
+
+# As object_reclaim_mapped, after any other CPU's reclaim is over. False when
+# there was nothing to take: neither here nor by a reclaim it waited for.
+pub fn object_reclaim_in_turn(want: u64) -> bool
+    var waited: bool = false
+    while true
+        match object_reclaim_mapped(want)
+            Some(taken) => return taken != 0 or waited
+            None =>
+                waited = true
+                mbox_switch_turn()
+
+fn take_mapped(want: u64) -> u64
     var taken: u64 = 0
     var wrapped: bool = false
     while taken < want

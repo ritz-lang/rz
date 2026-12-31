@@ -97,8 +97,8 @@ extern fn proc_on_cpu(pid: u64) -> i32
 # the Net seat's owner. No reply: the caller already left.
 extern fn net_publish_serve(pid: u64, handle: u64)
 # mm/pageround.ritz: unmap or write-protect a memory object's pages in the
-# space of a process that is on this CPU; how many leaves changed.
-extern fn object_round_serve(pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
+# space of process `pid`, which is on this CPU; how many leaves changed.
+extern fn object_round_serve(pid: u64, pml4: u64, vaddr: u64, object: u64, what: u64) -> u64
 
 # The kick IPI's vector (kernel/isr_stubs.s IRQ_STUB 48, 240; idt.ritz).
 # Every mailbox post sends it.
@@ -189,7 +189,7 @@ pub const MBOX_SLOTS: u64 = MBOX_CREDIT * (MAX_CPUS as u64)
 # kernel heap (mbox_install) before mbox_init. A host test installs its own
 # buffer.
 var mbox_slots: *MboxSlot = null
-# The edits a flush wait took and kept for the drain, after the rings in the
+# The edits a wait took and kept for the drain, after the rings in the
 # same bytes: CPU `from`'s kept by CPU `to` at owed_index(to, from) (the
 # owner alone). One per sender is enough: a sender runs one wait at a time,
 # so it has at most one edit in flight to a CPU.
@@ -230,6 +230,10 @@ var mbox_kept_call: [64]Option<MboxMsg>
 var mbox_kept_heap_return: [64]Option<MboxMsg>
 # Runs a HEAP_RETURN on the BSP; None until the boot registers the heap's.
 var mbox_heap_return: Option<fn()> = None
+# Whether process `pid` runs here inside a system call that goes on using
+# pages of file mappings it has checked; None until the boot registers
+# mm/userlease.ritz's.
+var mbox_page_hold: Option<fn(u64) -> bool> = None
 # This CPU is inside mbox_wait_drain (the owner alone).
 var mbox_drain_waiting: [64]bool
 # The kind of the request whose handler this CPU runs (the owner alone): a
@@ -554,14 +558,36 @@ fn keep(me: i32, msg: MboxMsg)
         *slot = Some(msg)
         mbox_kept_edits[me] = mbox_kept_edits[me] + 1
 
-# A message a wait of level `wait` took that is not its reply: a request it
-# serves runs now, one it does not is kept for the drain, a wake needs
+# Have OBJECT requests that name a process for which `holds` is true wait for
+# a safe point (mm/userlease.ritz user_lease_held_by). Set once, before the
+# first process.
+pub fn mbox_set_page_hold(holds: fn(u64) -> bool)
+    mbox_page_hold = Some(holds)
+
+# `msg` would take a file page from under the system call that waits here: the
+# call has checked the page and touches it once its wait is over.
+fn takes_held_page(msg: MboxMsg) -> bool
+    if msg.kind != MBOX_OBJECT
+        return false
+    match mbox_page_hold
+        Some(holds) => holds(msg.pid)
+        None => false
+
+# A message a wait of level `wait` took that is not its reply, as meet has
+# it. A request for a page the waiting call holds is kept too: whoever sent
+# it serves edits while it waits, so this wait ends, and the drain at the
+# call's end or its next park answers.
+fn met_in_wait(me: i32, wait: Level, msg: MboxMsg)
+    meet(me, msg, wait, takes_held_page(msg))
+
+# A message met by a CPU that serves up to `wait`: a request it serves runs
+# now, unless it is `held_off`; any other is kept for the drain; a wake needs
 # nothing more (the take spent it; the pick runs the process), and a reply
 # nobody waits for is a stray.
-fn met_in_wait(me: i32, wait: Level, msg: MboxMsg)
+fn meet(me: i32, msg: MboxMsg, wait: Level, held_off: bool)
     match level_of(msg.kind)
         Some(level) =>
-            if serves(wait, level)
+            if serves(wait, level) and not held_off
                 serve(me, msg)
             else
                 keep(me, msg)
@@ -628,6 +654,34 @@ pub fn mbox_wait_turn()
     match mbox_take(me)
         Some(m) => met_in_wait(me, Level.Edit, m)
         None => cpu_pause()
+
+# One turn of a wait where the running process could be switched away from: a
+# round's for another round (mm/pageround.ritz), a move's for a chase. It
+# serves the edits kept earlier and then the next message, whatever pages
+# the process holds, since the CPU waited for may itself wait for one of
+# those answers. The process makes its pages ready again before it touches
+# them (mm/userlease.ritz). Stops the kernel, as mbox_wait does, inside a
+# handler or with a lock held.
+pub fn mbox_switch_turn()
+    let me: i32 = waiting_cpu()
+    serve_kept_edits(me)
+    match mbox_take(me)
+        Some(m) => meet(me, m, Level.Edit, false)
+        None => cpu_pause()
+
+# Serve the edits this CPU kept, in sender order: each is older than anything
+# its sender has in the ring.
+fn serve_kept_edits(me: i32)
+    if mbox_kept_edits[me] == 0
+        return
+    for from in 0..MAX_CPUS
+        let slot: *Option<MboxMsg> = kept_edit_of(me, from)
+        match *slot
+            Some(msg) =>
+                *slot = None
+                mbox_kept_edits[me] = mbox_kept_edits[me] - 1
+                serve(me, msg)
+            None => pass
 
 # Run every HEAP_RETURN this CPU takes with `serve` (mm/heap.ritz
 # heap_return_serve). Set once on the BSP before any AP starts.
@@ -768,18 +822,15 @@ fn chased(pid: u64) -> bool
     false
 
 # The hold before this CPU moves process `pid` away (proc/sched.ritz
-# sched_move; move.hold): while an edit chases the process, serve what
-# comes, as an edit wait does. The chased edit is on its way here, so the
-# hold lasts one round trip. Stops the kernel, as mbox_wait does, if it
-# must wait inside a handler or with a lock held.
+# sched_move; move.hold): while an edit chases the process, serve what was
+# kept and what comes (mbox_switch_turn). The chased edit is on its way here
+# or kept here, so the hold lasts one round trip. Stops the kernel, as
+# mbox_wait does, if it must wait inside a handler or with a lock held.
 pub fn mbox_settle_chases(pid: u64)
     if pid == 0 or not chased(pid)
         return
-    let me: i32 = waiting_cpu()
     while chased(pid)
-        match mbox_take(me)
-            Some(m) => met_in_wait(me, Level.Edit, m)
-            None => cpu_pause()
+        mbox_switch_turn()
 
 # The reply of `kind` to edit `msg` when its process is on another CPU, or
 # None when it is on this one. An edit with pid 0 is of a space no process
@@ -846,7 +897,7 @@ fn mbox_handle(msg: MboxMsg)
         var done: MboxMsg = mbox_msg(MBOX_OBJECT_DONE)
         done.pid = msg.pid
         done.arg[0] = msg.arg[0]
-        done.arg[1] = object_round_serve(msg.arg[1], msg.arg[2], msg.arg[3], msg.arg[4])
+        done.arg[1] = object_round_serve(msg.pid, msg.arg[1], msg.arg[2], msg.arg[3], msg.arg[4])
         mbox_post(msg.from as i32, done)
     else if msg.kind == MBOX_NET_PUBLISH
         # No reply: the sender left before this ran (NetPublishAsync).
@@ -874,8 +925,7 @@ fn drain_one(me: i32, msg: MboxMsg)
         None => serve(me, msg)
 
 # Drain this CPU's mailbox at a safe point: clear the pending kick, serve
-# the kept edits (in sender order: each is older than anything its sender
-# has in the ring), CALL and NET_PUBLISH, then take and handle every message.
+# the kept edits, CALL and NET_PUBLISH, then take and handle every message.
 # The kick is cleared first, so one that lands after the last take stays
 # pending for the next safe point. A drain reached from inside a handler
 # returns at once. Only a CALL's or NET_PUBLISH's handler may wait.
@@ -885,15 +935,7 @@ pub fn mbox_drain()
         return
     mbox_draining[me] = true
     atomic_store(@pc_kick_pending[me], 0)
-    if mbox_kept_edits[me] != 0
-        for from in 0..MAX_CPUS
-            let slot: *Option<MboxMsg> = kept_edit_of(me, from)
-            match *slot
-                Some(msg) =>
-                    *slot = None
-                    mbox_kept_edits[me] = mbox_kept_edits[me] - 1
-                    serve(me, msg)
-                None => pass
+    serve_kept_edits(me)
     let call: Option<MboxMsg> = mbox_kept_call[me]
     mbox_kept_call[me] = None
     match call
