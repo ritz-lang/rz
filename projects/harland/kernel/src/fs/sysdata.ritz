@@ -39,7 +39,7 @@ import fs.sys {
     sys_storage_child, sys_syscall_child, sys_job_child, sys_pool_child, fmt_limit_line,
     state_name, fmt_u64_line, fmt_hex_prefixed_line, fmt_text_line, fmt_pci_addr, pci_addr_view,
     ProcRow, CpuRow, fmt_proc_row, fmt_cpu_row, fmt_pool_line, fmt_named_counts, NamedCount,
-    fmt_stretch_line, fmt_stretch_buckets, BucketLine, fmt_forward_kinds, KindLine
+    fmt_stretch_line, fmt_stretch_buckets, BucketLine, OverLine, fmt_over_budget, fmt_forward_kinds, KindLine
 }
 import fs.stat { FileKind, Stat, stat_record }
 import fs.persist { SaveStats }
@@ -58,8 +58,8 @@ import proc.fwd_kinds {
     fwd_kinds_fd, fwd_kinds_open
 }
 import proc.stretch {
-    STRETCH_BUCKETS, Site, Stretch, StretchBucket, TimeParts, stretch_bucket,
-    stretch_bucket_floor_ns, stretch_longest, stretch_time, stretch_forward_cycles
+    OVER_SITES, STRETCH_BUCKETS, Site, Stretch, StretchBucket, TimeParts, stretch_bucket,
+    stretch_bucket_floor_ns, stretch_longest, stretch_over_site, stretch_time, stretch_forward_cycles
 }
 import mm.pmm { PAGE_SIZE, pmm_get_free_pages, pmm_get_total_pages, pmm_free_low_water }
 import mm.vmm { vmm_resident_pages }
@@ -94,7 +94,8 @@ import proc.table {
 }
 import cap.types { CAP_TYPE_NAMESPACE, CAP_RIGHT_READ }
 import sync.kicktime { KickTimes, kick_times }
-import ritzlib.span { Span, span_from_strview, span_from_ptr }
+import ritzlib.gvec { Vec, vec_with_cap, vec_zeroed }
+import ritzlib.span { Span, span_from_ptr, span_from_strview, span_from_vec }
 import ritzlib.strview { StrView }
 import ritzlib.result
 import ritzlib.option
@@ -559,6 +560,7 @@ fn snapshot_cpu(index: i32, field: CpuField) -> Result<SysSnapshot, Errno>
         CpuField.Kicks => snapshot_kicks(kick_times(index))
         CpuField.Stretch => snapshot_stretch(stretch_longest(index))
         CpuField.Stretches => snapshot_stretches(index)
+        CpuField.OverBudget => snapshot_over_budget(index)
         CpuField.ForwardKinds => snapshot_forward_kinds(index)
         CpuField.Time => snapshot_time(index)
 
@@ -589,6 +591,33 @@ fn snapshot_stretches(index: i32) -> Result<SysSnapshot, Errno>
     let out: Span<u8> = @buf
     match fmt_stretch_buckets(@lines, out)
         Some(n) => copy_snapshot(out, n)
+        None => Err(Errno.Range)
+
+# A line of over_budget: `site=syscall:`, `count=` and `longest_ns=` with
+# their numbers at most 20 digits each.
+const OVER_LINE_BYTES: i64 = 96
+const OVER_FILE_BYTES: i64 = OVER_SITES * OVER_LINE_BYTES
+
+# A /sys/cpu/<n>/over_budget file: CPU `index`'s sites over budget, a line
+# each, or one line of zeros before the first.
+fn snapshot_over_budget(index: i32) -> Result<SysSnapshot, Errno>
+    var lines: Vec<OverLine> = vec_with_cap<OverLine>(OVER_SITES)
+    for row in 0..OVER_SITES
+        match stretch_over_site(index, row)
+            Some(o) =>
+                lines.push(OverLine {
+                    kind: o.site.kind_name(), code: o.site.number(), count: o.count,
+                    longest_ns: tsc_cycles_to_ns(tsc_hz(), o.longest)
+                })
+            None => break
+    if lines.len() == 0
+        lines.push(OverLine {
+            kind: Site.Kernel.kind_name(), code: None, count: 0, longest_ns: 0
+        })
+    let buf: Vec<u8> = vec_zeroed<u8>(OVER_FILE_BYTES)
+    let out: Span<u8> = span_from_vec(@buf)
+    match fmt_over_budget(span_from_vec(@lines), out)
+        Some(len) => copy_snapshot(out, len)
         None => Err(Errno.Range)
 
 # The most lines a forward_kinds file has: the BSP's, with its opens.
@@ -1077,8 +1106,10 @@ fn cpu_dir_child(cpu: i32, index: i32, out: Span<u8>) -> i64
     if index == 10
         return copy_name(out, "stretches")
     if index == 11
-        return copy_name(out, "forward_kinds")
+        return copy_name(out, "over_budget")
     if index == 12
+        return copy_name(out, "forward_kinds")
+    if index == 13
         return copy_name(out, "time")
     0
 

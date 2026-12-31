@@ -1,6 +1,6 @@
 # forwards: where the system calls of a window went, from two reads of the
 # kernel's counters (/sys/syscall/<nr>/{count,forwarded} and
-# /sys/cpu/<n>/{busy_ns,idle_ns,steal_ns,forwards,stretches,forward_kinds,
+# /sys/cpu/<n>/{busy_ns,idle_ns,steal_ns,forwards,stretches,over_budget,forward_kinds,
 # time}): the calls forwarded to the BSP, each CPU's busy share, CPU 0's
 # share of all the busy time, each CPU's non-preemptible stretches by
 # duration bucket, the forwarded fd calls by fd kind and opens by branch,
@@ -98,6 +98,61 @@ pub fn buckets_of_text(text: StrView) -> Option<Vec<Bucket>>
             None => break
         if line.trim().len > 0
             out.push(bucket_of_line(line)?)
+    Some(out)
+
+# One site's stretches over budget on a CPU (/sys/cpu/<n>/over_budget):
+# their count, the window's once moved, and the longest since boot, in ns.
+pub struct OverSite
+    site: String
+    count: i64
+    longest_ns: i64
+
+# One `site=S count=N longest_ns=N` line; None when it is not that.
+fn over_of_line(line: StrView) -> Option<OverSite>
+    var site: Option<StrView> = None
+    var count: Option<i64> = None
+    var longest: Option<i64> = None
+    var words = line.split(' ')
+    loop
+        let word: StrView = match words.next()
+            Some(w) => w
+            None => break
+        let pair = word.split_once('=')?
+        if pair.before.eq("site")
+            site = Some(pair.after)
+        else if pair.before.eq("count")
+            count = Some(pair.after.parse_i64()?)
+        else if pair.before.eq("longest_ns")
+            longest = Some(pair.after.parse_i64()?)
+    Some(OverSite { site: String.from(site?), count: count?, longest_ns: longest? })
+
+# Every line of an over_budget file, in order; None when one does not parse.
+pub fn over_of_text(text: StrView) -> Option<Vec<OverSite>>
+    var out: Vec<OverSite> = vec_new<OverSite>()
+    var lines = text.trim().split('\n')
+    loop
+        let line: StrView = match lines.next()
+            Some(l) => l.trim()
+            None => break
+        if line.len > 0
+            out.push(over_of_line(line)?)
+    Some(out)
+
+# Each of `now`'s sites with what it counted since `earlier`, those that
+# counted none left out. None when a count went back.
+fn over_moved(earlier: @Vec<OverSite>, now: @Vec<OverSite>) -> Option<Vec<OverSite>>
+    var out: Vec<OverSite> = vec_new<OverSite>()
+    for i in 0..now.len()
+        let o: @OverSite = @now[i]
+        var before: i64 = 0
+        for j in 0..earlier.len()
+            if earlier[j].site.as_view().eq(o.site.as_view())
+                before = earlier[j].count
+        let count: i64 = o.count - before
+        if count < 0
+            return None
+        if count > 0
+            out.push(OverSite { site: o.site.clone(), count: count, longest_ns: o.longest_ns })
     Some(out)
 
 # One `<call> <kind> N` line of /sys/cpu/<n>/forward_kinds: the forwarded
@@ -232,6 +287,7 @@ pub struct CpuRead
     steal_ns: i64
     forwards: i64
     buckets: Vec<Bucket>
+    over: Vec<OverSite>
     kinds: Vec<KindCount>
     time: TimeRead
 
@@ -244,6 +300,7 @@ pub struct CpuMoved
     steal_ns: i64
     forwards: i64
     buckets: Vec<Bucket>
+    over: Vec<OverSite>
     kinds: Vec<KindCount>
     time: TimeRead
 
@@ -406,11 +463,12 @@ fn cpu_moved(earlier: @CpuRead, now: @CpuRead) -> Option<CpuMoved>
     if busy < 0 or idle < 0 or steal < 0 or forwards < 0
         return None
     let buckets: Vec<Bucket> = buckets_moved(@earlier.buckets, @now.buckets)?
+    let over: Vec<OverSite> = over_moved(@earlier.over, @now.over)?
     let kinds: Vec<KindCount> = kinds_moved(@earlier.kinds, @now.kinds)?
     let time: TimeRead = time_moved(@earlier.time, @now.time)?
     Some(CpuMoved {
         cpu: now.cpu, busy_ns: busy, idle_ns: idle, steal_ns: steal, forwards: forwards,
-        buckets: buckets, kinds: kinds, time: time
+        buckets: buckets, over: over, kinds: kinds, time: time
     })
 
 # Each CPU in both reads: its time, steal, forwards and stretches between
@@ -442,7 +500,8 @@ pub fn cpu0_share_tenths(moved: @Vec<CpuMoved>) -> i64
 
 # The report of a window `ms` long: `FWDRATE <ms> ms`; the totals with the
 # forwards per thousand calls and CPU 0's busy share; under `CPUS` one
-# line a CPU (push_cpu_line); under `KINDS` the window's forwards by fd
+# line a CPU (push_cpu_line); under `OVER_BUDGET` each CPU's sites over
+# budget (push_over_budget); under `KINDS` the window's forwards by fd
 # kind and open branch (push_kinds); under `TIME` where each CPU's time
 # went (push_time_line); under `FORWARD_TIME` CPU 0's time serving the
 # `limit` costliest forwarded syscalls (push_forward_time); under
@@ -459,6 +518,7 @@ pub fn forward_report(calls: @Vec<CallMoved>, cpus: @Vec<CpuMoved>, ms: i64, lim
     for i in 0..cpus.len()
         let c: @CpuMoved = @cpus[i]
         push_cpu_line(@&out, c)
+    push_over_budget(@&out, cpus)
     push_kinds(@&out, calls, cpus)
     out.push_str("TIME\n")
     for i in 0..cpus.len()
@@ -490,6 +550,17 @@ fn push_cpu_line(out: @&String, c: @CpuMoved)
         if b.from_ns > 0 and b.count > 0
             format_into(out, " {b.from_ns}:{b.count}")
     out.push_str("\n")
+
+# `OVER_BUDGET`, then `<cpu> <site> <n> longest_ns <ns>` for each site that
+# held a CPU past the budget in the window: how often, and its longest since
+# boot.
+fn push_over_budget(out: @&String, cpus: @Vec<CpuMoved>)
+    out.push_str("OVER_BUDGET\n")
+    for i in 0..cpus.len()
+        let c: @CpuMoved = @cpus[i]
+        for j in 0..c.over.len()
+            let o: @OverSite = @c.over[j]
+            format_into(out, "{c.cpu} {o.site.as_view()} {o.count} longest_ns {o.longest_ns}\n")
 
 # Every CPU's kind counts added up, in the order the first CPU lists them.
 pub fn kind_totals(cpus: @Vec<CpuMoved>) -> Vec<KindCount>

@@ -610,7 +610,7 @@ POOL_STUBS = {
           "    true\n",
     "fs/pool_glue.ritz": "# A wait for the pool's thread is the test's (test_park).\n"
                          "extern fn test_park() -> bool\n\n"
-                         "pub fn kfs_gate_park() -> bool\n"
+                         "pub fn kfs_call_park() -> bool\n"
                          "    test_park()\n",
 }
 

@@ -6,11 +6,11 @@
 import ritzlib.result { Result }
 import mm.pmm { PAGE_SIZE, pmm_get_free_pages, pmm_get_total_pages }
 import drivers.virtio.blk { VirtioBlkDevice, virtio_blk_read, virtio_blk_write, virtio_blk_flush }
-import io { disable_interrupts, enable_interrupts, interrupts_enabled }
 import syscall.errno { Errno }
 import syscall.deep_stack { DeepStackError, on_deep_stack }
 import goliath.block_store { BlockDevice }
 import fs.persist { Persist, SaveGate, record_budget_for }
+import proc.table { BLOCK_IRQ, BLOCK_ROOT_GATE, BLOCK_STORAGE_GATE, proc_wake_first }
 
 fn kfs_dev_read(dev: *u8, lba: u64, count: u32, buf: *u8) -> i32
     virtio_blk_read(dev as *VirtioBlkDevice, lba, count, buf)
@@ -31,36 +31,38 @@ pub fn block_device_of(dev: *VirtioBlkDevice) -> BlockDevice
         flush: kfs_dev_flush
     }
 
-# The save gate's wait: the kernel's interrupt wait queue.
-#
-# A caller that finds the gate held parks like a driver waiting for its
-# device (proc/waitq.ritz): the holder is a process parked in a storage
-# driver, and its wake (an interrupt) or the gate's release wakes every
-# parked process, each of which re-checks. Declared, not imported:
-# proc/sched imports fs/syscall, which imports this module (the cycle
-# drivers/irq_wait.ritz avoids the same way).
-extern fn waitq_can_park() -> bool
-extern fn waitq_park() -> i32
-extern fn waitq_wake_irq()
+# Declared, not imported: proc/sched imports fs/syscall, which imports this
+# module (the cycle drivers/irq_wait.ritz avoids the same way).
+extern fn waitq_park_for(reason: u8, tag: u64) -> bool
 
-# Park until an interrupt, or a wake of everyone parked here: the caller
-# looks again. False, at once, when this CPU has no process to park.
+# Park until the pool's thread has done a file call, or any interrupt: the
+# caller looks again. False, at once, when this CPU has no process to park.
 # Returns with interrupts as the caller had them.
-pub fn kfs_gate_park() -> bool
-    if not waitq_can_park()
-        return false
-    let was: bool = interrupts_enabled()
-    disable_interrupts()
-    waitq_park()
-    if was
-        enable_interrupts()
-    true
+pub fn kfs_call_park() -> bool
+    waitq_park_for(BLOCK_IRQ, 0)
 
-fn kfs_gate_wake()
-    waitq_wake_irq()
+# Each pool's gate has a wait of its own. A device's interrupt is for the
+# gate's holder and wakes nobody who waits for the gate, and a release wakes a
+# waiter of that gate: one of the other's would leave its own asleep.
+fn storage_gate_park(ticket: u64) -> bool
+    waitq_park_for(BLOCK_STORAGE_GATE, ticket)
 
-pub fn kfs_gate() -> SaveGate
-    SaveGate { held: false, waits: 0, park: kfs_gate_park, wake: kfs_gate_wake }
+fn storage_gate_wake() -> bool
+    proc_wake_first(BLOCK_STORAGE_GATE)
+
+fn root_gate_park(ticket: u64) -> bool
+    waitq_park_for(BLOCK_ROOT_GATE, ticket)
+
+fn root_gate_wake() -> bool
+    proc_wake_first(BLOCK_ROOT_GATE)
+
+# The storage pool's gate (fs/kfs.ritz).
+pub fn storage_gate() -> SaveGate
+    SaveGate.new(storage_gate_park, storage_gate_wake)
+
+# The root pool's gate (fs/root_pool.ritz).
+pub fn root_gate() -> SaveGate
+    SaveGate.new(root_gate_park, root_gate_wake)
 
 # A pool's open is deeper than a syscall stack: kfs_mount (BlockKeyInstall)
 # and a save's recovery run it on the deep stack (syscall/deep_stack.ritz).

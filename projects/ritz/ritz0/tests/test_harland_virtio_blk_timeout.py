@@ -746,7 +746,7 @@ STUBS = {
     "mm/vmm.ritz": VMM_STUB,
     "arch/x86_64/tsc.ritz": TSC_STUB,
 }
-REAL = ["drivers/virtio/blk.ritz", "drivers/blk_stats.ritz",
+REAL = ["drivers/virtio/blk.ritz", "drivers/blk_stats.ritz", "proc/switch_point.ritz",
         "drivers/virtio/common.ritz", "arch/x86_64/tsc_calc.ritz",
         "drivers/virtio/vmsix.ritz", "drivers/irq_wait.ritz",
         "drivers/virtio/window.ritz", "drivers/input/console.ritz",

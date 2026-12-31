@@ -62,6 +62,19 @@ entry:
   ret i64 (i64, i64)* %".4"
 }
 
+define internal void @"ritz_module_1.say"()
+{
+entry:
+  call void @"rt_hex"(i64 51)
+  ret void
+}
+
+define internal void ()* @"ritz_module_1.pick_say"()
+{
+entry:
+  ret void ()* @"ritz_module_1.say"
+}
+
 define internal i64 @"ritz_module_1.len"(%"struct.ritz_module_1.StrView"* %"s") !dbg !5
 {
 entry:
@@ -92,6 +105,9 @@ next:
   %".6" = call i64 (i64, i64)* @"ritz_module_1.pick"(%"struct.ritz_module_1.Allocator"* @"ritz_module_1.alloc")
   %".7" = call i64 %".6"(i64 6, i64 7)
   call void @"rt_hex"(i64 %".7")
+  ; a pointer to a void function, returned: `ret void ()*` is not `ret void`
+  %"say" = call void ()* @"ritz_module_1.pick_say"()
+  call void %"say"()
   %".8" = getelementptr inbounds %"struct.ritz_module_1.Allocator", %"struct.ritz_module_1.Allocator"* @"ritz_module_1.alloc", i32 0, i32 2
   %".9" = load i8* (i8*)*, i8* (i8*)** %".8"
   %".10" = call i8* %".9"(i8* %".3")
@@ -183,12 +199,12 @@ def test_ritz0_module_runs_like_clang(rllvm_bin, tmp_path):
         results.append(c.run(exe))
     oracle, ours = results
     # The StrView and its tail; its length; 6*7 through a loaded function
-    # pointer; the identity's offset; the overflow flag; buf[4] (three 0xab
-    # bytes), buf[3], buf[15]; the switch loop's count (16 + 256); the i64
-    # switch's phi.
+    # pointer; 51 through a returned void function's; the identity's offset;
+    # the overflow flag; buf[4] (three 0xab bytes), buf[3], buf[15]; the
+    # switch loop's count (16 + 256); the i64 switch's phi.
     assert oracle == c.RunResult(
-        b"hello\nello\n0000000000000006\n000000000000002a\n0000000000000000\n"
-        b"0000000000000001\n0000000000ababab\n0000000000000005\n0000000000000000\n"
+        b"hello\nello\n0000000000000006\n000000000000002a\n0000000000000033\n"
+        b"0000000000000000\n0000000000000001\n0000000000ababab\n0000000000000005\n0000000000000000\n"
         b"0000000000000110\n0000000000000007\n", 0)
     assert ours == oracle
 
