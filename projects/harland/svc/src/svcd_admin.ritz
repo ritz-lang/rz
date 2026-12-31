@@ -4,8 +4,9 @@
 # A client whose grant word has no right is refused as it connects, before
 # anything it sent is read, and one without its request's right once that is
 # read (refusal_of). A client has PATIENCE_MS to send its request and then waits
-# its turn: svcd carries out one request at a time, in the order they came,
-# and skips one whose client has left.
+# its turn: svcd takes one request at a time, in the order they came, but for
+# a change to a service whose last change is still under way, which waits for
+# that. It skips one whose client has left.
 
 import ritzlib.cap { CapHandle }
 import ritzlib.errno { Errno }
@@ -13,7 +14,7 @@ import ritzlib.gvec { Vec, vec_new }
 import ritzlib.ipc { Client, MSG_MAX_PAYLOAD, Message, WAIT_ENDPOINTS_MAX, Watch, recv, send }
 import ritzlib.option { Option }
 import ritzlib.result { Result }
-import ritzlib.string { String, string_from }
+import ritzlib.string { String, contains_text, string_from }
 import ritzlib.strview { StrView }
 import svc_admin {
     MSG_BODY, MSG_REQUEST, MSG_VERDICT, allows, body_chunk, holds_a_right, missing_right,
@@ -58,9 +59,13 @@ impl Callers
     pub fn count(self: @Callers) -> i64
         self.silent.len() + self.asked.len()
 
-    # Whether a request waits its turn.
-    pub fn is_asking(self: @Callers) -> bool
-        self.asked.len() > 0
+    # Whether there is a request to take while the services `busy` are being
+    # changed.
+    pub fn is_asking(self: @Callers, busy: [String]) -> bool
+        for i in 0..self.asked.len()
+            if not self.asked[i].waits_for(busy)
+                return true
+        false
 
     # When the first silent client runs out of patience.
     pub fn due_ms(self: @Callers) -> Option<i64>
@@ -111,17 +116,34 @@ impl Callers
                     let _ = caller.channel.close()
         self.silent = kept
 
-    # The next request, whose client svcd owes an answer from here on; None
-    # when nobody still connected has asked anything.
-    pub fn next(self: @&Callers) -> Option<AdminRequest>
-        while self.asked.len() > 0
-            let first: AdminRequest = self.asked.remove(0)
+    # The next request to take while the services `busy` are being changed,
+    # whose client svcd owes an answer from here on; None when nobody still
+    # connected has asked one.
+    pub fn next(self: @&Callers, busy: [String]) -> Option<AdminRequest>
+        var i: i64 = 0
+        while i < self.asked.len()
+            if self.asked[i].waits_for(busy)
+                i += 1
+                continue
+            let first: AdminRequest = self.asked.remove(i)
             match heard_from(@first.channel)
                 Gone =>
                     let _ = first.channel.close()
                 Asks(_, _) => return Some(first)
                 Quiet => return Some(first)
         None
+
+impl AdminRequest
+    # Whether it would change one of the services `busy`.
+    fn waits_for(self: @AdminRequest, busy: [String]) -> bool
+        match @self.request
+            Ok(req) =>
+                if req.user or not req.action.changes_service()
+                    return false
+                match req.service_name()
+                    Some(name) => contains_text(busy, name)
+                    None => false
+            Err(_) => false
 
 # What a client's channel holds.
 enum Heard

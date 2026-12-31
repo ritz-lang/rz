@@ -1,14 +1,46 @@
-# Host tests for what `svc status` prints (src/svc_status.ritz): why a
-# service's last run ended, and its job's limits and use.
+# Host tests for what `svc status` and `svc list` print
+# (src/svc_status.ritz). A body is read back with the TOML parser a script
+# would use.
 
-import ritzlib.option { Option }
-import ritzlib.string { String }
-import ritzlib.strview { StrView }
+import ritzlib.config { ConfigLayer }
+import ritzlib.gvec { vec_new }
 import ritzlib.job { JobUsage }
-import svc_status { ExitReason, LastExit, StatusFacts, exit_reason, status_line }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlValue, toml_parse }
+import svc_enabled { Enabled }
+import svc_status {
+    ExitReason, LastExit, LiveRun, StatusFacts, Why, exit_reason, list_line, status_body,
+}
 
-fn usage_with_kills(oom_kills: u64) -> JobUsage
-    JobUsage { mem_bytes: 8192, mem_max: Some(16777216), cpu_ns: 42, procs: 2, oom_kills: oom_kills }
+# A service in `state` that has never run.
+fn facts_in(state: StrView) -> StatusFacts
+    StatusFacts {
+        state: state, since_ms: 1500, why: None, start_error: None, manifest: ConfigLayer.Image,
+        run: None, requires: vec_new<String>(), restarts: 0, last_exit: None, memory_hits: 0,
+    }
+
+[[test_helper]]
+fn body_of(facts: @StatusFacts) -> TomlDocument
+    let enabled = Enabled.by_default(true)
+    let text: String = status_body("probe", @enabled, facts)
+    match toml_parse(text.as_view())
+        Ok(doc) => doc
+        Err(_) =>
+            assert false, "a status is TOML"
+            TomlDocument { entries: vec_new() }
+
+fn text_at(doc: @TomlDocument, key: StrView) -> StrView
+    match doc.get(key)
+        Some(v) => v.get_string().unwrap_or("not text")
+        None => "absent"
+
+fn number_at(doc: @TomlDocument, key: StrView) -> i64
+    match doc.get(key)
+        Some(v) => v.get_integer().unwrap_or(-2)
+        None => -1
 
 [[test]]
 fn test_exit_137_with_a_kill_at_the_limit_is_memory() -> i32
@@ -22,43 +54,109 @@ fn test_exit_137_with_no_kill_at_the_limit_is_an_exit() -> i32
     0
 
 [[test]]
-fn test_status_line_names_the_state_the_job_and_its_use() -> i32
-    let facts = StatusFacts {
-        state: "ready", pid: Some(12), job: Some(5), usage: Some(usage_with_kills(0)),
-        last_exit: None, memory_hits: 0,
+fn test_a_running_services_status_has_its_job_and_its_use() -> i32
+    var facts: StatusFacts = facts_in("ready")
+    let usage = JobUsage {
+        mem_bytes: 8192, mem_max: Some(16777216), cpu_ns: 42, procs: 2, oom_kills: 0,
     }
-    let line: String = status_line("probe", @facts)
-    assert line.as_view().eq("probe ready pid 12 job 5 mem_bytes 8192 mem_max 16777216 cpu_ns 42 procs 2 oom_kills 0 last_exit none last_limit none"), "the line"
+    facts.run = Some(LiveRun { pid: 12, job: Some(5), uptime_ms: 900, usage: Some(usage) })
+    let doc: TomlDocument = body_of(@facts)
+    assert text_at(@doc, "name").eq("probe") and text_at(@doc, "state").eq("ready")
+    assert number_at(@doc, "since_ms") == 1500 and number_at(@doc, "uptime_ms") == 900
+    assert number_at(@doc, "pid") == 12 and number_at(@doc, "job") == 5
+    assert number_at(@doc, "mem_bytes") == 8192 and number_at(@doc, "mem_max") == 16777216
+    assert number_at(@doc, "cpu_ns") == 42 and number_at(@doc, "procs") == 2
+    assert number_at(@doc, "oom_kills") == 0
+    assert text_at(@doc, "why").eq("absent"), "nothing to explain"
     0
 
 [[test]]
-fn test_status_line_says_the_last_exit_was_at_the_memory_limit() -> i32
-    let facts = StatusFacts {
-        state: "waiting", pid: None, job: None, usage: None,
-        last_exit: Some(LastExit { code: 137, reason: ExitReason.Memory }), memory_hits: 1,
-    }
-    let line: String = status_line("hog", @facts)
-    assert line.as_view().eq("hog waiting last_exit 137 memory last_limit memory"), "the line"
+fn test_a_status_leaves_out_what_it_does_not_know() -> i32
+    let doc: TomlDocument = body_of(@facts_in("inactive"))
+    for key in ["pid", "job", "uptime_ms", "mem_max", "last_exit", "last_limit", "requires", "why"]
+        assert doc.get(key).is_none(), "no such key"
+    assert number_at(@doc, "restarts") == 0, "none, which it does know"
+    var open: StatusFacts = facts_in("ready")
+    let usage = JobUsage { mem_bytes: 0, mem_max: None, cpu_ns: 0, procs: 1, oom_kills: 0 }
+    open.run = Some(LiveRun { pid: 3, job: None, uptime_ms: 0, usage: Some(usage) })
+    assert body_of(@open).get("mem_max").is_none(), "no limit"
     0
 
 [[test]]
-fn test_status_line_with_no_memory_limit_says_none() -> i32
-    let open = JobUsage { mem_bytes: 0, mem_max: None, cpu_ns: 0, procs: 1, oom_kills: 0 }
-    let facts = StatusFacts {
-        state: "ready", pid: Some(3), job: Some(4), usage: Some(open),
-        last_exit: Some(LastExit { code: 1, reason: ExitReason.Exit }), memory_hits: 0,
-    }
-    let line: String = status_line("a", @facts)
-    assert line.as_view().contains("mem_max none"), "no limit"
-    assert line.as_view().contains("last_exit 1 exit"), "an ordinary exit"
+fn test_a_status_says_how_the_last_run_ended() -> i32
+    var facts: StatusFacts = facts_in("waiting")
+    facts.last_exit = Some(LastExit { code: 137, reason: ExitReason.Memory })
+    facts.memory_hits = 1
+    facts.restarts = 2
+    let memory: TomlDocument = body_of(@facts)
+    assert number_at(@memory, "last_exit") == 137 and number_at(@memory, "restarts") == 2
+    assert text_at(@memory, "last_exit_reason").eq("memory"), "at its limit"
+    assert text_at(@memory, "last_limit").eq("memory"), "the limit"
+    facts.last_exit = Some(LastExit { code: 137, reason: ExitReason.Health })
+    assert text_at(@body_of(@facts), "last_exit_reason").eq("health"), "svcd ended it"
+    facts.last_exit = Some(LastExit { code: 1, reason: ExitReason.Exit })
+    assert text_at(@body_of(@facts), "last_exit_reason").eq("exit"), "an ordinary exit"
+    0
+
+struct WhyLine
+    why: Why
+    line: StrView
+
+[[test]]
+fn test_a_status_says_why_a_service_waits_or_failed() -> i32
+    let table: [8]WhyLine = [
+        WhyLine { why: Why.WaitsFor(string_from("netd")), line: "waits for netd" },
+        WhyLine { why: Why.StartsIn(800), line: "starts again in 800 ms" },
+        WhyLine { why: Why.NeverStarts(string_from("requires `x`")), line: "requires `x`" },
+        WhyLine { why: Why.Requires(string_from("netd")), line: "requires netd: failed" },
+        WhyLine { why: Why.Refused, line: "its manifest asks for more than svcd may grant" },
+        WhyLine { why: Why.Crashes, line: "too many crashes in ten minutes" },
+        WhyLine {
+            why: Why.NoRestart, line: "it crashed, and its manifest says never to restart it",
+        },
+        WhyLine { why: Why.Unended, line: "its job would not end: svc stop tries again" },
+    ]
+    for i in 0..table.len
+        assert table[i].why.describe().as_view().eq(table[i].line), "the reason"
+    var facts: StatusFacts = facts_in("failed")
+    facts.why = Some(Why.Crashes)
+    facts.start_error = Some(string_from("no job for it: \"full\""))
+    let doc: TomlDocument = body_of(@facts)
+    assert text_at(@doc, "why").eq("too many crashes in ten minutes"), "in the body"
+    assert text_at(@doc, "start_error").eq("no job for it: \"full\""), "its quotes escaped"
     0
 
 [[test]]
-fn test_status_line_says_svcd_ended_the_last_run_for_its_health() -> i32
-    let facts = StatusFacts {
-        state: "waiting", pid: None, job: None, usage: None,
-        last_exit: Some(LastExit { code: 137, reason: ExitReason.Health }), memory_hits: 0,
-    }
-    let line: String = status_line("mute", @facts)
-    assert line.as_view().eq("mute waiting last_exit 137 health last_limit none"), "the line"
+fn test_a_status_names_what_it_requires() -> i32
+    var facts: StatusFacts = facts_in("ready")
+    facts.requires.push(string_from("netd: failed"))
+    facts.requires.push(string_from("authd: ready"))
+    let doc: TomlDocument = body_of(@facts)
+    match doc.get("requires")
+        Some(v) =>
+            assert v.array_len() == 2, "each of them"
+            assert v.items()[0].get_string().unwrap_or("").eq("netd: failed"), "and its state"
+        None =>
+            assert false, "listed"
+    0
+
+[[test]]
+fn test_a_status_says_what_enabled_it_and_where_its_manifest_is_from() -> i32
+    var facts: StatusFacts = facts_in("inactive")
+    facts.manifest = ConfigLayer.Persistent
+    let off = Enabled.by_record("enabled = false\n", ConfigLayer.Temporary)
+    let text: String = status_body("a", @off, @facts)
+    assert text.as_view().contains("enabled = false\nenabled_by = \"/run/etc\"\n"), "its record"
+    assert text.as_view().contains("manifest = \"/var/etc\"\n"), "an override"
+    let broken = Enabled.by_record("on\n", ConfigLayer.Persistent)
+    let why: String = status_body("a", @broken, @facts)
+    assert why.as_view().contains("enabled_error = \"not TOML: "), "a record that says nothing"
+    0
+
+[[test]]
+fn test_a_list_line_is_name_state_enabled_and_since_when() -> i32
+    let on = Enabled.by_default(true)
+    assert list_line("netd", "ready", @on, 61999).as_view().eq("netd ready enabled 61s\n")
+    let off = Enabled.by_default(false)
+    assert list_line("sshd", "inactive", @off, 0).as_view().eq("sshd inactive disabled 0s\n")
     0

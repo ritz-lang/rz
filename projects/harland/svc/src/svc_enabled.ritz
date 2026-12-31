@@ -1,0 +1,105 @@
+# svc_enabled: whether a service starts at boot, and what says so
+# (docs/SUPERVISOR.md section 17).
+#
+# The manifest's `enabled` is the image's default. `svc enable` and `svc
+# disable` leave the manifest alone and record their word in a file of its
+# own beside it, NAME.state, with one key:
+#
+#     enabled = true
+#
+# Pure: test/test_svc_enabled.ritz runs it on the host. src/svc_store.ritz
+# reads and writes the files.
+
+import ritzlib.config { ConfigLayer }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import ritzlib.toml { TomlDocument, TomlError, toml_parse }
+
+# What said whether a service is enabled.
+pub enum EnabledBy
+    Default                     # its manifest: nothing is recorded
+    Record(ConfigLayer)
+    Unreadable(String)          # a record, which says nothing for this reason
+
+pub struct Enabled
+    on: bool
+    by: EnabledBy
+
+# Why a record does not say whether its service is enabled.
+pub enum RecordFault
+    Syntax(TomlError)
+    UnknownKey(String)
+    NoWord                      # no `enabled`, or one that is no bool
+
+impl RecordFault
+    pub fn describe(self: @RecordFault) -> String
+        var out: String = string_new()
+        match *self
+            Syntax(e) =>
+                format_into(@&out, "not TOML: {e.message()} at line {e.line}, column {e.column}")
+            UnknownKey(k) => format_into(@&out, "unknown key `{k.as_view()}`")
+            NoWord => out.push_str("no `enabled = true` or `enabled = false`")
+        out
+
+# What the record `text` says.
+pub fn parse_record(text: StrView) -> Result<bool, RecordFault>
+    let doc: TomlDocument = match toml_parse(text)
+        Ok(d) => d
+        Err(e) => return Err(RecordFault.Syntax(e))
+    for entry in doc.entries()
+        if not entry.key.as_view().eq("enabled")
+            return Err(RecordFault.UnknownKey(entry.key.clone()))
+    match doc.get("enabled")
+        Some(v) =>
+            match v.get_bool()
+                Some(on) => Ok(on)
+                None => Err(RecordFault.NoWord)
+        None => Err(RecordFault.NoWord)
+
+# The record that says `on`.
+pub fn record_text(on: bool) -> StrView
+    if on then "enabled = true\n" else "enabled = false\n"
+
+impl Enabled
+    # A service with no record: its manifest says `on`.
+    pub fn by_default(on: bool) -> Enabled
+        Enabled { on: on, by: EnabledBy.Default }
+
+    # What the record `text`, read from `layer`, makes a service. One that
+    # can't be understood disables it: starting it could be what its record
+    # forbids.
+    pub fn by_record(text: StrView, layer: ConfigLayer) -> Enabled
+        match parse_record(text)
+            Ok(on) => Enabled { on: on, by: EnabledBy.Record(layer) }
+            Err(fault) => Enabled.unreadable(fault.describe())
+
+    # A service whose record can't be read, for the reason `why`.
+    pub fn unreadable(why: String) -> Enabled
+        Enabled { on: false, by: EnabledBy.Unreadable(why) }
+
+    pub fn word(self: @Enabled) -> StrView
+        if self.on then "enabled" else "disabled"
+
+    # Why its record says nothing, when it doesn't.
+    pub fn fault(self: @Enabled) -> Option<StrView>
+        match self.by
+            Unreadable(why) => Some(why.as_view())
+            Default => None
+            Record(_) => None
+
+    # Where the word is from, as `svc status` says it.
+    pub fn source(self: @Enabled) -> StrView
+        match self.by
+            Default => "manifest"
+            Record(layer) => layer_word(layer)
+            Unreadable(_) => "unreadable"
+
+# The directory of configuration layer `layer`, as `svc status` names it.
+pub fn layer_word(layer: ConfigLayer) -> StrView
+    match layer
+        Temporary => "/run/etc"
+        Persistent => "/var/etc"
+        Image => "/etc"
+        Unlayered => "its own path"
