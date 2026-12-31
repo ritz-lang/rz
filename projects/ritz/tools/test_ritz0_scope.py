@@ -417,6 +417,21 @@ def test_a_mention_that_can_read_a_package_names_it(tmp_path):
     assert_rows(check, [(name, (rel, text)) for name, rel, text in CAN_READ_MENTION_ROWS])
 
 
+@pytest.mark.parametrize("line, named", [
+    ('only_for = { linux = ["lib/lonely.ritz", "lib/a/lonely.ritz"] }', False),
+    ('lonely = { path = "../lonely" }', True),
+    ('path = "../lonely/src/main.ritz"', True),
+    ('path = "projects/lonely/src/main.ritz"', True),
+])
+def test_a_manifest_names_a_package_but_not_by_its_own_modules(tmp_path, line, named):
+    for pkg, text in (("user", line), ("lonely", "")):
+        d = tmp_path / "projects" / pkg
+        d.mkdir(parents=True)
+        (d / "ritz.toml").write_text(f'[package]\nname = "{pkg}"\n{text}\n')
+    got = ritz0_scope.packages_closure(tmp_path, ("user",))
+    assert ("lonely" in got) == named
+
+
 def test_the_real_tree_measures_the_packages_ritz0_tests_read():
     """The measurement on this repo (AGAST #4032, strace + an audit hook over
     a full run): the packages ritz0's tests open by path are inputs.  If one

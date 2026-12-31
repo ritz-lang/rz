@@ -945,6 +945,61 @@ pack it.
 | ... the rest | 8.1 MiB | 14.3 MiB |
 | Power-on to a prompt, KVM | 3.6 to 4.6 s (`login: `) | 4.3 to 4.5 s (`/> `) |
 
+### 5.6 The rest of Indium, built on Indium
+
+`make native-build` boots the builder image and has the guest build every
+other package of the workspace with its own `rz`, ritz1, rllvm and rld, then
+takes the programs back to the host (`tools/native_build.py`). It needs KVM
+and exits 0 only when every package built and every program of the full image
+is there; a package that failed is named with its first error.
+
+- **What it builds.** Every package with something for Harland (a `[[bin]]`
+  with `target_os = "harland"`, or a `[[lib]]`) that the base tier does not
+  hold, and the bins outside the base of a package that has both.
+  `python3 projects/indium/tools/native_build.py plan` prints them.
+- **How.** The boot runs one rzsh script as init's `run=`: it copies
+  `/src/rz` to `/var/native-build/rz` on the storage pool, runs `rz build` on
+  each package and records each exit status. The guest then powers off.
+- **What it keeps.** The storage disk (`NATIVE_STORAGE`), and with it the
+  guest's object cache, so the next run compiles what changed.
+  `NATIVE_ARGS=--fresh` starts from a blank disk. The guest's console is
+  `build/boot/native.log`.
+- **What comes out.** `out/ritz1/native`, an OS layer as `tools/build_os.sh`
+  writes one, its base programs from the builder image and the rest from the
+  guest. The boot tests take it in place of a Linux build:
+
+```bash
+make -C projects/indium native-build
+OS_PROFILE=native SKIP_BUILD=1 bash projects/harland/tools/test_shell_boot.sh
+OS_PROFILE=native SKIP_BUILD=1 bash projects/indium/tools/test_prism_boot.sh
+```
+
+The Prism boot's dash stage runs a Linux `rperf` (`./rz build rperf`), and its
+home-rebuild stage rebuilds the image with the Linux toolchain, whatever the
+layer.
+
+A library whose modules are partly Linux's says so in its manifest
+(`only_for`, `projects/ritz/docs/PACKAGES.md`), or it does not build here.
+
+**Measured** on `bc-skronk-metal` (192 CPUs shared with other builds, KVM)
+on 2026-12-31, compiler ritz1: 75 packages, 220 programs. The guest had 32
+CPUs and 16 GiB. The Linux rows are the same plan (`rz build --image-root`)
+over the same packages one after another, held to 32 CPUs. Cold is an empty
+object cache; warm is a new checkout with the cache full.
+
+| Build | Cold | Warm | Host load |
+|---|---:|---:|---|
+| On Indium | 156.1 s | 34.8 s | 6 to 23 |
+| On Linux, the same plan | 50.0 s | 5.3 s | 23 to 25 |
+| On Linux, the ordinary build, packages in parallel | 30 s | | not recorded |
+
+The guest also copies `/src/rz` first (14.4 s cold, 13.5 s warm), and the
+whole job, the builder image included, took 196 s cold and 78 s warm. Cold,
+3696 of 5751 module objects came from the cache, stored by an earlier package
+of the same run; warm, all of them did. The guest's memory peaked at 2.3 GiB
+cold and 0.3 GiB warm. The slowest packages, cold: `lx` 17.7 s, `steven`
+14.2 s, `harland/system` 10.3 s, `goliath` 10.2 s and `tempest` 9.7 s.
+
 ## 6. The monorepo in the image (C4)
 
 ### 6.1 Layout

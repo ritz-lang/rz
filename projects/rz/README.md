@@ -283,7 +283,9 @@ the runtime's start object and linker script in `/lib`
 `[[lib]]` builds an object per module. `build`, `test` and `clean` also take
 `--all`. A rebuild runs the steps whose inputs' content changed, whatever the
 files' times say (an image's all have one): `<output>.inputs` beside each
-output records what it was made from, the step's flags included. A kernel (a
+output records what it was made from, the step's flags included, and
+`<program>.manifest.json` beside each program its compiler and sources, as a
+Linux build's does. A kernel (a
 freestanding `[[bin]]` with no `link_runtime`) builds as it does on Linux: its
 own flags and linker script, no start object, and `<name>.elf`. The modules it
 shares with a program are compiled again for it, as `<module>@<name>.o`.
