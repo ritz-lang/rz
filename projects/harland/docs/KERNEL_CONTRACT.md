@@ -632,7 +632,10 @@ fn sys_job_list(job: u64, pids: *u64, max: i64) -> i64   # the count
   already ended.
 - SYS_JOB_LIST (INSPECT) writes the pids of the live processes whose job
   is `job` itself (not its child jobs), at most `max`, and returns how many
-  there are. EINVAL for a negative `max`, EFAULT for a buffer the caller
+  there are. A job SYS_JOB_KILL is ending is listed until its end is done,
+  its home keys wiped and the homes they opened locked: ESRCH only then, so
+  a holder that takes ESRCH for "ended" never learns it before the home is
+  locked. EINVAL for a negative `max`, EFAULT for a buffer the caller
   cannot write.
 - `ritzlib.job` is the typed API: `Job.create_child`, `end`, `pids`,
   `narrow`, `job_of(pid)`, `process_ancestry(pid, chain)`, and

@@ -146,6 +146,58 @@ def test_log_out_takes_the_logout_lines_in_any_order_but_the_prompt_last():
     ])
 
 
+OPENED_JIMMY = b"[   23.284406] kfs: /home/jimmy: its own dataset now, 0 files moved in, 38 ms\r\n"
+SHELL_UP = b"session: job 4 console\r\nsession: shell is pid 354\r\n\r\nrzsh\r\n\r\n~> "
+STARTED_4 = b"login: session job 4 started\r\n"
+
+
+def _log_in(guest_says: bytes) -> tuple[str | None, str, bytes]:
+    """What log_in made of a guest that printed `guest_says` after the
+    password: the job, the PASS and FAIL lines, and what it left unread."""
+    import contextlib
+    import login_session
+    con, guest = _pair()
+    session = login_session.Session(con, LOGOUT_TIMEOUT_S, 1, "jimmy", "jimmy", "new",
+                                    None, None, None)
+    guest.sendall(b"password: " + OPENED_JIMMY + guest_says)
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        job = session.log_in("jimmy", login_session.MADE)
+    return job, printed.getvalue(), con.buf
+
+
+def _login_before_the_shell_passes():
+    job, printed, _ = _log_in(STARTED_4 + SHELL_UP)
+    assert job == "4", printed
+    assert "FAIL" not in printed, printed
+
+
+def _login_after_the_shells_prompt_passes_and_is_read():
+    # login says so once authd has answered; the shell its session started
+    # may print its prompt first.
+    job, printed, left = _log_in(SHELL_UP + b"\r\n" + STARTED_4)
+    assert job == "4", printed
+    assert "FAIL" not in printed, printed
+    assert STARTED_4 not in left, left
+
+
+def _no_login_line_fails():
+    job, printed, _ = _log_in(SHELL_UP)
+    assert job is None, printed
+    assert "FAIL: jimmy logs in to an rzsh prompt" in printed, printed
+
+
+@pytest.mark.unit
+def test_log_in_takes_logins_line_and_the_shells_prompt_in_any_order():
+    """One row per case; a failure names each row that failed."""
+    assert_rows(lambda case: case(), [
+        ("login's line before the shell passes", (_login_before_the_shell_passes,)),
+        ("login's line after the shell's prompt passes, and is read",
+         (_login_after_the_shells_prompt_passes_and_is_read,)),
+        ("no login line fails", (_no_login_line_fails,)),
+    ])
+
+
 @pytest.mark.unit
 def test_type_bytes_sends_a_burst_at_once_up_to_the_guest_line():
     """One row per case; a failure names each row that failed."""

@@ -540,7 +540,9 @@ class Session:
         if not self.check(self.answer(user, user) is not None,
                           f"login asks for {user}'s password", self.con.buf):
             return None
-        out = self.expect(PROMPT)
+        # login says its line once authd has answered, and the shell of the
+        # session authd started may prompt first: take both, in either order.
+        out, _ = self.con.expect_all([STARTED, PROMPT], self.timeout)
         started = STARTED.search(out or b"")
         if not self.check(started is not None, f"{user} logs in to an rzsh prompt",
                           out or self.con.buf):
