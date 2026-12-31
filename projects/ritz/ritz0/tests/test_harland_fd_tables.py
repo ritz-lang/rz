@@ -280,9 +280,10 @@ pub fn ns_stub_get() -> *Namespace
         add(c"/d/x", 4, c"ex", 2)
     @g_ns
 
-# "/d" is a directory: blob 200, which only fs/dirent.ritz's stand-in reads.
+# "/d" and the image's "/lib" are directories: blob 200, which only
+# fs/dirent.ritz's stand-in reads.
 fn is_stub_dir(path: StrView) -> bool
-    path.len == 2 and *path.ptr == 47 and *(path.ptr + 1) == 100
+    path.eq("/d") or path.eq("/lib")
 
 pub fn namespace_resolve(ns: *Namespace, path: StrView) -> BlobId
     var id: BlobId = BlobId {}
@@ -393,6 +394,21 @@ pub const KFS_OK: i32 = 0
 
 pub fn kfs_get() -> *Namespace
     ns_stub_get()
+
+# Whether the APs are out of the publication gate, and how often they were
+# put out: no walk of the stand-in tree needs them to be.
+var g_aps_out: bool = false
+var g_aps_puts: i32 = 0
+
+pub fn kfs_aps_out()
+    g_aps_out = true
+    g_aps_puts += 1
+
+pub fn kfs_aps_in()
+    g_aps_out = false
+
+pub fn stub_aps_puts() -> i32
+    if g_aps_out then -1 else g_aps_puts
 
 pub fn kfs_ns_for(path: StrView) -> *Namespace
     ns_stub_get()
@@ -1383,6 +1399,132 @@ def test_close_on_an_ap_parks_its_hold(compiler, tmp_path):
     assert rc == 0, f"{compiler}: {PARKED_CLAIMS.get(rc, f'exit {rc}')}"
 
 
+# An open for reading of a shipped file on an AP (docs/SMP_USER.md §2 "Open
+# files"): it takes no hold, because the image's own reference never goes,
+# so its close parks nothing. What the BSP must open is refused: a path
+# outside the image, a directory, a missing name, and flags that could change
+# or create a file or that ask for a directory or for no link.
+IMAGE_OPEN = FS_PRELUDE + """\
+import fs.vfs { O_RDWR, O_TRUNC, O_APPEND, O_NOFOLLOW, O_NONBLOCK }
+import fs.kfs { kfs_get, kfs_write }
+
+fn opens_image(path: StrView, flags: i32) -> i32
+    match fs_image_file(path)
+        Some(file) =>
+            fs_open_image(file, flags).unwrap_or(0)
+        None => 0
+
+fn main() -> i32
+    let base: i64 = heap_live()
+    if fs_process_start(1) != 0
+        return 1
+    if kfs_write(kfs_get(), "/lib/x", c"image", 5) != 0
+        return 2
+    if opens_image("/lib/x", O_RDONLY) != 3 or not reads(3, c"image", 5)
+        return 3
+    if stub_open_holds() != 0
+        return 4
+    if not fs_read_is_local(3) or not fs_close_is_local(3)
+        return 5
+    if sys_close_parked(3) != 0 or is_fs_fd(3) or fs_settle_parked() != 0
+        return 6
+    if fs_image_file("/a").is_some() or fs_image_file("/lib/none").is_some()
+        return 7
+    if fs_image_file("/d").is_some() or fs_image_file("/lib").is_some()
+        return 8
+    if not fs_open_only_reads(O_RDONLY) or not fs_open_only_reads(O_NONBLOCK)
+        return 9
+    if fs_open_only_reads(O_WRONLY) or fs_open_only_reads(O_RDWR) or fs_open_only_reads(O_TRUNC)
+        return 10
+    if fs_open_only_reads(O_APPEND) or fs_open_only_reads(O_CREAT)
+        return 11
+    if fs_open_only_reads(O_DIRECTORY) or fs_open_only_reads(O_NOFOLLOW)
+        return 12
+    for fd in 3..16i32
+        if opens_image("/lib/x", O_RDONLY) != fd
+            return 13
+    if opens_image("/lib/x", O_RDONLY) != 0
+        return 13
+    if open_path("/a", O_RDONLY, 420) != 16 or opens_image("/lib/x", O_RDONLY) != 17
+        return 16
+    if sys_close(16) != 0 or sys_close(3) != 0 or stub_open_holds() != 0
+        return 14
+    if fs_process_end() != 13 or stub_open_holds() != 0 or heap_live() != base
+        return 15
+    0
+"""
+
+IMAGE_OPEN_CLAIMS = {1: "init gets a table", 2: "the image has /lib/x",
+                     3: "the open reads the image's bytes", 4: "it holds no blob",
+                     5: "its reads and close stay on the AP", 6: "its close parks nothing",
+                     7: "a path outside the image, or missing, is the BSP's",
+                     8: "a directory is the BSP's", 9: "a read-only open may be local",
+                     10: "an open that writes is the BSP's", 11: "an open that may create is the BSP's",
+                     12: "an open of a directory, or of no link, is the BSP's",
+                     13: "a full fd table is the BSP's to grow", 14: "a close on the BSP drops no hold",
+                     15: "exit leaks nothing and drops no hold", 16: "a table the BSP grew has room again"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_an_ap_opens_a_shipped_file_without_a_hold(compiler, tmp_path):
+    rc = _run(compiler, tmp_path, IMAGE_OPEN, FS_MODULES)
+    assert rc == 0, f"{compiler}: {IMAGE_OPEN_CLAIMS.get(rc, f'exit {rc}')}"
+
+
+# Which Lseeks and Fcntls run on the caller's CPU: a file no other process
+# holds, and any fd that has no position or flags of its own to change. A
+# file two processes hold is one FsFile both would write, and a pipe's flags
+# are its end's.
+SEEK_LOCAL = FS_PRELUDE + """\
+fn main() -> i32
+    let base: i64 = heap_live()
+    if fs_process_start(1) != 0
+        return 1
+    if open_path("/a", O_RDONLY, 420) != 3
+        return 2
+    if not fs_seek_is_local(3, 2) or not fs_flags_are_local(3)
+        return 3
+    if not fs_seek_is_local(3, 0) or not fs_seek_is_local(3, 1)
+        return 3
+    if not fs_seek_is_local(0, 2) or not fs_flags_are_local(0) or not fs_seek_is_local(40, 2)
+        return 4
+    match fs_pipe_open()
+        Ok(ends) =>
+            if ends.read != 4 or not fs_seek_is_local(4, 2) or fs_flags_are_local(4)
+                return 5
+        Err(_) => return 5
+    if fs_process_start(2) != 0
+        return 6
+    if fs_process_select(1) != 0
+        return 6
+    if fs_process_give_stdio(2, SpawnStdio { stdin: 3, stdout: 1, stderr: 2 }).is_err()
+        return 7
+    if fs_seek_is_local(3, 2) or fs_process_select(2) != 0
+        return 8
+    if fs_seek_is_local(0, 2) or fs_flags_are_local(0)
+        return 8
+    if fs_process_end() < 0 or not fs_seek_is_local(3, 2) or not fs_flags_are_local(3)
+        return 9
+    if fs_process_end() < 0 or heap_live() != base or stub_open_holds() != 0
+        return 10
+    0
+"""
+
+SEEK_LOCAL_CLAIMS = {1: "init gets a table", 2: "init opens /a", 3: "its own file is local",
+                     4: "the console and a number that is no fd are local",
+                     5: "a pipe has no position, and its flags are the BSP's", 6: "a child gets a table",
+                     7: "the child's stdin is init's /a", 8: "a file two processes hold is the BSP's",
+                     9: "it is local again once the child has exited", 10: "exit leaks nothing"}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("compiler", COMPILERS)
+def test_seek_and_fcntl_of_an_unshared_file_are_local(compiler, tmp_path):
+    rc = _run(compiler, tmp_path, SEEK_LOCAL, FS_MODULES)
+    assert rc == 0, f"{compiler}: {SEEK_LOCAL_CLAIMS.get(rc, f'exit {rc}')}"
+
+
 # A link gives a file an identity: every fd already open on the
 # linked name, in any process, shares one LiveFile that takes it, so the
 # commit reaches the file's names (here, the link /l) and not only the path
@@ -1391,6 +1533,7 @@ def test_close_on_an_ap_parks_its_hold(compiler, tmp_path):
 # commits to its own path.
 LINK = FS_PRELUDE + """\
 import serial { StrView }
+import fs.kfs { stub_aps_puts }
 
 fn main() -> i32
     let base: i64 = heap_live()
@@ -1408,6 +1551,8 @@ fn main() -> i32
     let to: StrView = StrView { ptr: c"/l", len: 2 }
     if sys_link(from, to).is_err()
         return 6
+    if stub_aps_puts() != 1
+        return 13
     if sys_close(3) != 0 or stub_holds(c"/l", 2, c"kid", 3)
         return 7
     if fs_process_end() != 0 or fs_process_pid() != 1
@@ -1429,7 +1574,8 @@ LINK_CLAIMS = {1: "init gets a table", 2: "open /a for writing as 3, dup as 4",
                7: "the child's close commits nothing while init's writable fds are open",
                8: "the child exits", 9: "init writes through the dup and closes both",
                10: "the last close commits the shared bytes (the child's and init's) to /l, not /a", 11: "the fd on /b still commits to /b",
-               12: "exit leaks nothing"}
+               12: "exit leaks nothing",
+               13: "the walk of every process's fds had the APs out, and let them back in"}
 
 
 @pytest.mark.integration

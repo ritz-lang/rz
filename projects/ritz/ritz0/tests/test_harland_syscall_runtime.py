@@ -449,7 +449,8 @@ def test_table_registers_handlers_imported_from_their_area():
 
 def test_sys_open_handler_calls_sys_open_without_the_old_workaround():
     """The open handler, in the process module, checks the namespace
-    capability, validates the path and returns sys_open's result directly.
+    capability; on the BSP, open_path validates the path and returns
+    sys_open's result directly. An AP forwards to that same open_path.
     The save/restore of those globals that used to wrap the call is gone
     (#2761): what clobbered them was the 4 KiB syscall stack overrunning
     .data, fixed in syscall_entry.s. The flags have a name since #4472
@@ -458,8 +459,11 @@ def test_sys_open_handler_calls_sys_open_without_the_old_workaround():
     code = _code(_area("process"))
     body = _body(code, "sys_open_handler")
     assert "cap_process_has(pid, CAP_TYPE_NAMESPACE, CAP_RIGHT_READ)" in body, body
-    assert "user_path_in(rdi, rsi, Follow.Parents)" in body, body
-    assert "return sys_open(path_arg.view(), path_arg.room(), flags, r10 as u32)" in body, body
+    assert "return open_path(rdi, rsi, flags, r10 as u32)" in body, body
+    assert "open_path(ptr, len, flags, mode)" in _body(code, "open_forward")
+    made = _body(code, "open_path")
+    assert "user_path_in(ptr, len, Follow.Parents)" in made, made
+    assert "return sys_open(path_arg.view(), path_arg.room(), flags, mode)" in made, made
     assert "saved_child_pid" not in body and "saved_has_parent" not in body, body
     assert "WORKAROUND" not in _area("process").read_text()
 

@@ -56,6 +56,10 @@ Open and Read make 88% of the forwards between them: 92% of Opens and
 20% of Reads are forwarded. In the `-smp 16` runs CPU 1 forwards about
 three times as much as any other AP.
 
+Opening the shipped image's files on the caller (`fs_open_image`) took the
+same build at `-smp 16` from 30,929 forwarded Opens to 24,747, and the time
+in forwards from 7.2 s to 5.6 s (one boot of each).
+
 What this does and does not show:
 
 - In one build of one binary CPU 0 is not overloaded: its share is close
@@ -181,9 +185,10 @@ assumptions no longer hold:
   are now sized by credit (section 4.4).
 - The heap belongs to the BSP and has no lock (mm/heap.ritz), so **any
   system call that allocates must forward.** It is not what forwards Open
-  and Read, the calls behind most of a build's forwards (section 1). Open
-  is not on the `SYS_LOCAL` allowlist (syscall/runtime/entry.ritz) because
-  of what it touches: `sys_open_view` (fs/syscall.ritz) resolves and holds
+  and Read, the calls behind most of a build's forwards (section 1). An
+  Open that only reads a file of the shipped image runs on its caller
+  (`fs_open_image`, fs/syscall.ritz). Any other forwards because of what
+  it touches: `sys_open_view` (fs/syscall.ritz) resolves and holds
   a runtime-tree path's blob in the BSP's namespace
   (`namespace_resolve`, `namespace_hold`, `kfs_persist_create` for a
   create), and opens a durable path in the BSP's pool (`fs_open_pool`).
