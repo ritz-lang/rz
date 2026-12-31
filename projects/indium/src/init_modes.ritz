@@ -9,7 +9,7 @@ import ritzlib.boot_progress { BootProgress, KERNEL_STEPS }
 import ritzlib.boot_progress_sys { boot_progress_set }
 import ritzlib.cap {
     CapHandle, ChannelPair, channel_create, CAP_RIGHT_READ, CAP_RIGHT_WRITE, CAP_RIGHT_SEND,
-    CAP_RIGHT_RECV,
+    CAP_RIGHT_RECV, CAP_RIGHT_CONNECT, CAP_RIGHT_DERIVE,
 }
 import ritzlib.command { Child, Command, command }
 import ritzlib.errno { Errno }
@@ -29,19 +29,22 @@ import boot_mode {
     BootMode, RunCommand, ServicesLog, run_gets_gpu, run_gets_pager, run_marks_services,
 }
 import init_lent { LentCap }
+import init_logins { Logins }
 import init_caps {
     CONSOLE_JOB_RIGHTS, Holder, INIT_AUDIO_HANDLE, INIT_CHANNEL_HANDLE, INIT_DEVICE_HANDLE,
     INIT_DISPLAY_HANDLE, INIT_GPU_HANDLE, INIT_INPUT_HANDLE, INIT_NAMESPACE_HANDLE,
     INIT_PAGER_HANDLE, INIT_QUEUE_HANDLE, INIT_RESOLVER_HANDLE, INIT_ROOT_JOB_HANDLE,
     INIT_SERVICE_HANDLE, INIT_VF_HANDLE, INIT_WIFI_HANDLE, Loan,
-    MARKING_JOB_RIGHTS, SVCD_SERVICE_RIGHTS, grant_sources, service_sources,
+    MARKING_JOB_RIGHTS, SVCD_SERVICE_RIGHTS, grant_sources, service_sources, user_service_sources,
 }
 import svc.supervised_netd { kernel_netd_runs, wait_for_handover }
+import svc.svc_admin { ADMIN_MINT, ADMIN_SESSIONS, ADMIN_USER }
 import svc.svc_log { SERVICES_LOG }
 import svc.svc_restart { Restarts, Verdict, restarts_new }
 import libnet.attach { net_addr_snapshot }
 import home_seed { HomeSeedError, seed_homes }
 import lib.login_env { DEFAULT_ACCOUNT, SHARED_TMPDIR, SKEL_DIR, home_of, login_environment }
+import lib.svcd_line { USER_SERVICES_RIGHTS }
 import ssh_seed { HOME_ROOT, SEED_DIR, SeedError, seed_authorized_keys }
 
 const SVCD_PATH: StrView = "/bin/svcd"
@@ -127,8 +130,19 @@ fn spawn_session(session: Command, holder: Holder) -> Result<Child, Errno>
     spawn_with_devices(@&cmd, holder)
 
 # Spawn authd, holding the GPU, AUDIO and WIFI it seeds each session with, and
-# the source of every grant an account's bundle may name.
-pub fn spawn_authd_with_devices(cmd: @&Command) -> Result<Child, Errno>
+# the source of every grant an account's bundle may name. With
+# `user_services` it holds two capabilities for svcd's name too
+# (authd lib/svcd_line.ritz): the one its own notices go by first, since the
+# kernel connects a program by the first it holds, then the one it passes on
+# to sessions.
+pub fn spawn_authd_with_devices(cmd: @&Command, user_services: bool) -> Result<Child, Errno>
+    if not user_services
+        return spawn_with_devices(cmd, Holder.Authd)
+    let says: LentCap = LentCap.asking(CAP_RIGHT_CONNECT, ADMIN_SESSIONS | ADMIN_MINT)?
+    let passing: u32 = USER_SERVICES_RIGHTS | CAP_RIGHT_DERIVE
+    let passes_on: LentCap = LentCap.asking(passing, ADMIN_USER)?
+    says.seed_into(cmd)?
+    passes_on.seed_into(cmd)?
     spawn_with_devices(cmd, Holder.Authd)
 
 # Spawn `path` with `args` (args[0] is the program's name) and wait for it.
@@ -633,14 +647,21 @@ pub fn seed_starter_files()
 
 # Start svcd on /etc/services beside `mode` when the mode asks for it:
 # the image's services (netd first) under a supervisor that restarts them,
-# their lines to `log`. When the kernel's netd runs, svcd's takes the NIC
+# and the users' own when it has `logins`, their lines to `log`. When the kernel's netd runs, svcd's takes the NIC
 # from it: init waits for that and for the new lease, so the console and
 # resolvd start on the network as it stays, not on the netd about to go.
-pub fn start_services_beside(mode: @BootMode, log: ServicesLog)
+pub fn start_services_beside(mode: @BootMode, logins: @Option<Logins>, log: ServicesLog)
     if not mode.starts_services()
         return
     let hands_over: bool = kernel_netd_runs()
-    if not start_svcd_beside(SERVICES_DIR, "the services' svcd", service_sources(), log)
+    var sources: Vec<Loan> = service_sources()
+    match *logins
+        Some(l) =>
+            let lent: Vec<Loan> = user_service_sources(@l.users)
+            for i in 0..lent.len()
+                sources.push(lent[i])
+        None => pass
+    if not start_svcd_beside(SERVICES_DIR, "the services' svcd", sources, log)
         return
     if hands_over
         settle_network()
