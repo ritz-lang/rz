@@ -1016,6 +1016,7 @@ this table lists exactly its variants (checked by
 | -2 | ENOENT | NoEnt | No such file or directory |
 | -3 | ESRCH | Srch | No such process |
 | -5 | EIO | Io | I/O error |
+| -6 | ENXIO | NxIo | No such device or address (no data or hole past an offset) |
 | -7 | E2BIG | TooBig | Argument list too long |
 | -8 | ENOEXEC | NoExec | Not a loadable executable |
 | -9 | EBADF | BadF | Bad file descriptor or handle |
