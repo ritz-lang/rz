@@ -212,7 +212,7 @@ import lib.guestpath {
     guest_absolute, guest_link_target, host_link_target, host_path, link_destination,
     names_parent, resolved_path, walk_long_path, walk_path,
 }
-import lib.fcache { FileCache, LineSync }
+import lib.fcache { FileCache, LineSync, PagesPast }
 import lib.pagecache { Confirmed, Insert, PageCache }
 import lib.readahead { Check, ReadAhead, RunHit, RunRead, Stamp }
 import lib.names { FileNames }
@@ -3087,6 +3087,14 @@ fn runs_image(host: @PathBuf) -> bool
             return true
     false
 
+# Host descriptor `file` has file `ino` open, as asked with guest flags
+# `asked`: the caches learn of it, and an O_TRUNC truncated it.
+fn host_opened(file: i64, ino: u64, name: StrView, asked: u64)
+    g_cache.opened(file, ino, name)
+    if (asked & O_TRUNC) != 0
+        bus_past_end(ino, 0)
+    ra_opened(file, ino)
+
 # A descriptor for the host's `file`, opened with `flags` as g_path[0..n]
 # and remembered by its one name (ino_of), so that fstat agrees with stat.
 # What it may do comes from the guest's `asked` flags: the host has no
@@ -3101,8 +3109,7 @@ fn install_host_file(file: i64, n: i64, flags: u64, asked: u64) -> i64
                     g_fds.set_append(fd, (asked & O_APPEND) != 0)
                     g_host_refs.hold(file)
                     let ino: u64 = g_names.inode(path_ino(@name.bytes, name.len))
-                    g_cache.opened(file, ino, name.view())
-                    ra_opened(file, ino)
+                    host_opened(file, ino, name.view(), asked)
                     g_fds.set_cloexec(fd, (flags & O_CLOEXEC) != 0)
                     return fd
                 Err(fail) => fd_errno(fail)
@@ -9572,6 +9579,8 @@ fn linux_truncate(path_va: u64, length: i64) -> i64
         return fd
     let cut: i64 = truncate_host(fd, length)
     close_native(fd)
+    if cut == 0
+        bus_past_end(g_names.inode(path_ino(@host.bytes, host.len)), length as u64)
     cut
 
 const SIGXFSZ_NUM: i64 = 25
@@ -9599,7 +9608,74 @@ fn truncate_host(host: i64, length: i64) -> i64
             Ok(_) => pass
             Err(e) => return e
     ra_written(host)
-    hypercall(NATIVE_FTRUNCATE, host, length, 0, 0)
+    let cut: i64 = hypercall(NATIVE_FTRUNCATE, host, length, 0, 0)
+    if cut == 0 and length >= 0
+        match g_cache.file_of(host)
+            Some(ino) => bus_past_end(ino, length as u64)
+            None => pass
+    cut
+
+# Batches of cached pages bus_past_end marks at a time.
+const BUS_BATCH: i64 = 32
+# The top-level page-table slots of the user's half of an address space.
+const USER_TOP_SLOTS: i64 = 256
+
+# File `ino` now ends at `size`: each mapping of a cached page of it wholly
+# past the end faults with SIGBUS from now on, in every address space, as
+# Linux unmaps such pages at a truncate. A private copy a write made keeps
+# its page.
+fn bus_past_end(ino: u64, size: u64)
+    let end: u64 = round_up_page(size)
+    var pages: [BUS_BATCH]u64 = [0; BUS_BATCH]
+    var from: i64 = 0
+    var marked: bool = false
+    loop
+        let found: PagesPast = g_cache.pages_past(ino, end, from, @pages)
+        if found.count == 0
+            break
+        let batch: [u64] = @pages
+        for i in 0..g_task_top
+            if task_live(i) and owns_tables(i)
+                marked = bus_leaves(g_tasks[i].cr3 & PTE_ADDR, 0, batch.to(found.count)) or marked
+        from = found.next
+    if marked
+        tables_changed()
+        shoot_down(None)
+        write_cr3(read_cr3())
+
+# Whether task `slot` is the first live one with its page tables, so each
+# address space is walked once.
+fn owns_tables(slot: i64) -> bool
+    let tables: u64 = g_tasks[slot].cr3 & PTE_ADDR
+    if tables == 0
+        return false
+    for i in 0..slot
+        if task_live(i) and (g_tasks[i].cr3 & PTE_ADDR) == tables
+            return false
+    true
+
+# Mark past the file's end each user leaf below `table`, at `depth`, that
+# maps one of `pages`. True when it marked one.
+fn bus_leaves(table: u64, depth: i64, pages: [u64]) -> bool
+    var marked: bool = false
+    let slots: i64 = if depth == 0 then USER_TOP_SLOTS else 512
+    for slot in 0..slots
+        let raw: u64 = pte_load(table, slot)
+        if (raw & PTE_P) == 0
+            continue
+        if depth < 3
+            if (raw & PTE_PS) == 0
+                marked = bus_leaves(raw & PTE_ADDR, depth + 1, pages) or marked
+        else if (raw & PTE_U) != 0 and held_in(raw & PTE_ADDR, pages)
+            pte_store(table, slot, past_eof(raw))
+            marked = true
+    marked
+
+fn held_in(gpa: u64, pages: [u64]) -> bool
+    for page in pages
+        if page == gpa
+            return true
+    false
 
 # fallocate: a file at least `off + len` long, or with FALLOC_FL_KEEP_SIZE
 # its length unchanged. The host gives its blocks as they are written, so
