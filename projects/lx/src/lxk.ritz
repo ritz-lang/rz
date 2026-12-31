@@ -6483,8 +6483,9 @@ fn thread_exit()
         let wrote: i64 = store_user_i32(addr, 0)
         if wrote < 0
             pass
-        let n: i64 = plan_wake(g_fwait, futex_key(addr, 0), 1, 0, false, g_wake_ids)
-        wake_listed(n)
+        match futex_key(addr, 0)
+            Ok(key) => wake_listed(plan_wake(g_fwait, key, 1, 0, false, g_wake_ids))
+            Err(_) => pass
     if not files_shared(g_cur)
         close_all()
     g_tasks[g_cur].status = 0
@@ -11914,18 +11915,31 @@ enum FutexClock
 const FUTEX_CLOCK_REALTIME: u64 = 256
 
 const FUTEX_PRIVATE_FLAG: u64 = 128
+# A futex word is a u32 at a 4-byte boundary.
+const FUTEX_WORD_ALIGN: u64 = 3
 
 # Shared mappings name the same word by guest physical address even
 # across fork or a second mapping. Private waits retain their VM and
 # virtual address across copy-on-write. The top bit separates the keys.
-fn futex_key(addr: u64, op: u64) -> u64
+# The key of the futex word at `addr`: EINVAL when it is not aligned, and
+# for a futex processes may share (no FUTEX_PRIVATE_FLAG) EFAULT when no
+# readable page backs it, as Linux's get_futex_key finds.
+fn futex_key(addr: u64, op: u64) -> Result<u64, i64>
+    if (addr & FUTEX_WORD_ALIGN) != 0
+        return Err(EINVAL)
     if (op & FUTEX_PRIVATE_FLAG) == 0
+        if user_u32(addr).is_none()
+            return Err(EFAULT)
         match find_leaf(read_cr3(), addr)
             Some(leaf) =>
                 let required: u64 = PTE_SHARED | PTE_P | PTE_U
                 if (leaf.raw & required) == required
-                    return 0x8000000000000000 | (leaf.raw & PTE_ADDR) | (addr & (PAGE - 1))
+                    return Ok(0x8000000000000000 | (leaf.raw & PTE_ADDR) | (addr & (PAGE - 1)))
             None => pass
+    Ok(private_futex_key(addr))
+
+# The key of a futex word only this address space sees.
+fn private_futex_key(addr: u64) -> u64
     var vm: i64 = 0
     if task_ok(g_cur)
         vm = g_tasks[g_cur].vm
@@ -12007,7 +12021,9 @@ fn futex_wait(uaddr: u64, val: u64, timeout: u64, bits: u64, deadline: FutexCloc
             let expect: u32 = val as u32
             if not word_matches(word, expect)
                 return EAGAIN
-            park_futex_for(futex_key(uaddr, op), bits, wait_ns)
+            match futex_key(uaddr, op)
+                Ok(key) => park_futex_for(key, bits, wait_ns)
+                Err(e) => e
 
 # A priority-inheritance lock: take a free word, or park until an unlock
 # hands the word over. lx's scheduler has no priorities to lend, so the
@@ -12019,7 +12035,9 @@ fn futex_lock_pi(uaddr: u64, timeout: u64, deadline: FutexClock, op: u64, trying
     let word: u32 = match user_u32(uaddr)
         Some(w) => w
         None => return EFAULT
-    let key: u64 = futex_key(uaddr, op)
+    let key: u64 = match futex_key(uaddr, op)
+        Ok(k) => k
+        Err(e) => return e
     match pi_lock(word, self_pid() as u32, has_waiter(g_fwait, key))
         PiLock.Take(next) => if store_user_i32(uaddr, next as i64) < 0 then EFAULT else 0
         PiLock.Deadlock => EDEADLK
@@ -12040,7 +12058,9 @@ fn futex_unlock_pi(uaddr: u64, op: u64) -> i64
         None => return EFAULT
     if (word & FUTEX_TID_MASK) != (self_pid() as u32)
         return EPERM
-    let key: u64 = futex_key(uaddr, op)
+    let key: u64 = match futex_key(uaddr, op)
+        Ok(k) => k
+        Err(e) => return e
     if plan_wake(g_fwait, key, 1, 0, false, g_wake_ids) == 0
         return if store_user_i32(uaddr, 0) < 0 then EFAULT else 0
     let next: i64 = g_wake_ids[0]
@@ -12050,7 +12070,10 @@ fn futex_unlock_pi(uaddr: u64, op: u64) -> i64
     wake_listed(1)
     0
 
-fn futex_wake(key: u64, val: u64, bits: u64, use_bits: bool) -> i64
+fn futex_wake(uaddr: u64, op: u64, val: u64, bits: u64, use_bits: bool) -> i64
+    let key: u64 = match futex_key(uaddr, op)
+        Ok(k) => k
+        Err(e) => return e
     let limit: i64 = (val as u32) as i64
     let n: i64 = plan_wake(g_fwait, key, limit, bits, use_bits, g_wake_ids)
     wake_listed(n)
@@ -12061,7 +12084,19 @@ fn futex_wake(key: u64, val: u64, bits: u64, use_bits: bool) -> i64
 fn futex_clock(op: u64) -> FutexClock
     if (op & FUTEX_CLOCK_REALTIME) != 0 then FutexClock.Realtime else FutexClock.Monotonic
 
+# FUTEX_REQUEUE and FUTEX_CMP_REQUEUE, in Linux's order: the counts, both
+# words' keys, then CMP_REQUEUE's comparison.
 fn futex_requeue(cmd: FutexCmd, op: u64, uaddr: u64, val: u64, move_n: u64, uaddr2: u64, expect: u64) -> i64
+    let wake_n: i64 = c_int(val)
+    let moved_n: i64 = c_int(move_n)
+    if wake_n < 0 or moved_n < 0
+        return EINVAL
+    let from: u64 = match futex_key(uaddr, op)
+        Ok(k) => k
+        Err(e) => return e
+    let to: u64 = match futex_key(uaddr2, op)
+        Ok(k) => k
+        Err(e) => return e
     match cmd
         FutexCmd.CmpRequeue =>
             match user_u32(uaddr)
@@ -12072,10 +12107,6 @@ fn futex_requeue(cmd: FutexCmd, op: u64, uaddr: u64, val: u64, move_n: u64, uadd
                         return EAGAIN
         FutexCmd.Wait | FutexCmd.Wake | FutexCmd.Requeue | FutexCmd.WaitBitset | FutexCmd.WakeBitset => pass
         FutexCmd.LockPi | FutexCmd.UnlockPi | FutexCmd.TrylockPi | FutexCmd.LockPi2 => pass
-    let wake_n: i64 = (val as u32) as i64
-    let moved_n: i64 = (move_n as u32) as i64
-    let from: u64 = futex_key(uaddr, op)
-    let to: u64 = futex_key(uaddr2, op)
     let moved: MoveCount = plan_requeue(g_fwait, from, to, wake_n, moved_n, g_wake_ids)
     wake_listed(moved.woken)
     match cmd
@@ -12096,8 +12127,8 @@ fn linux_futex(uaddr: u64, op: u64, val: u64, timeout: u64, uaddr2: u64, val3: u
                         return EINVAL
                     let clock: FutexClock = futex_clock(op)
                     futex_wait(uaddr, val, timeout, val3, clock, op)
-                FutexCmd.Wake => futex_wake(futex_key(uaddr, op), val, FUTEX_BITSET_ANY, false)
-                FutexCmd.WakeBitset => futex_wake(futex_key(uaddr, op), val, val3, true)
+                FutexCmd.Wake => futex_wake(uaddr, op, val, FUTEX_BITSET_ANY, false)
+                FutexCmd.WakeBitset => futex_wake(uaddr, op, val, val3, true)
                 FutexCmd.Requeue | FutexCmd.CmpRequeue => futex_requeue(cmd, op, uaddr, val, timeout, uaddr2, val3)
                 FutexCmd.LockPi => futex_lock_pi(uaddr, timeout, FutexClock.Realtime, op, false)
                 FutexCmd.LockPi2 =>

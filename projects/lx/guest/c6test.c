@@ -5990,6 +5990,35 @@ static void test_process_relations(void) {
     check("a fork's child is no subreaper", inherited == 0, inherited);
 }
 
+#define FUTEX_WAKE_OP_K 1
+#define FUTEX_CMP_REQUEUE_K 4
+#define FUTEX_PRIVATE_K 128
+
+/* Futex argument checks as LTP's futex_cmp_requeue02/03 and futex_wake05
+   make them: a shared futex's word must be readable, any word aligned,
+   and a requeue's counts not negative. */
+static void test_futex_arguments(void) {
+    static int words[2];
+    char *gone = (char *)sys6(SYS_mmap, 0, 4096, PROT_RW, MAP_PRIVATE | MAP_ANON, -1, 0);
+    sys2(SYS_munmap, gone, 4096);
+    char *none = (char *)sys6(SYS_mmap, 0, 4096, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    i64 r = sys6(SYS_futex, (i64)gone, FUTEX_WAKE_OP_K, 1, 0, 0, 0);
+    check("FUTEX_WAKE of an unmapped shared word", r == -EFAULT, r);
+    r = sys6(SYS_futex, (i64)none, FUTEX_WAKE_OP_K, 1, 0, 0, 0);
+    check("FUTEX_WAKE of a PROT_NONE shared word", r == -EFAULT, r);
+    r = sys6(SYS_futex, (i64)gone, FUTEX_WAKE_OP_K | FUTEX_PRIVATE_K, 1, 0, 0, 0);
+    check("a private FUTEX_WAKE reads no word", r == 0, r);
+    r = sys6(SYS_futex, (i64)words + 1, FUTEX_WAKE_OP_K | FUTEX_PRIVATE_K, 1, 0, 0, 0);
+    check("FUTEX_WAKE of an unaligned word", r == -EINVAL, r);
+    r = sys6(SYS_futex, (i64)&words[0], FUTEX_CMP_REQUEUE_K, 1, -1, (i64)&words[1], 0);
+    check("FUTEX_CMP_REQUEUE of a negative count", r == -EINVAL, r);
+    r = sys6(SYS_futex, (i64)&words[0], FUTEX_CMP_REQUEUE_K, 1, 1, (i64)gone, 0);
+    check("FUTEX_CMP_REQUEUE onto an unmapped word", r == -EFAULT, r);
+    r = sys6(SYS_futex, (i64)&words[0], FUTEX_CMP_REQUEUE_K, 1, 1, (i64)&words[1], 1);
+    check("FUTEX_CMP_REQUEUE of a changed word", r == -EAGAIN, r);
+    sys2(SYS_munmap, none, 4096);
+}
+
 int main(void) {
     test_eventfd();
     test_timerfd();
@@ -6007,6 +6036,7 @@ int main(void) {
     test_signals();
     test_signal_queue();
     test_process_relations();
+    test_futex_arguments();
     test_futex();
     test_dev();
     test_proc();
