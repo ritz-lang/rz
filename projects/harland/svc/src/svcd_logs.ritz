@@ -81,7 +81,25 @@ enum Store
 # Where one run of a service writes.
 pub struct RunOutput
     run: i64                    # when it began, in ms since boot: its number
-    to: Fd
+    to: Option<Fd>              # None: where svcd writes, for want of a collector
+
+impl RunOutput
+    # Have `cmd`, the run's program, write there.
+    pub fn give(self: @RunOutput, cmd: @&Command)
+        match self.to
+            Some(fd) =>
+                cmd.stdout_to(@fd)
+                cmd.stderr_to(@fd)
+            None => pass
+
+    # Drop svcd's end, once the program holds its own.
+    pub fn close(self: @&RunOutput)
+        match self.to
+            Some(fd) =>
+                var ours: Fd = fd
+                ours.close_quiet()
+                self.to = None
+            None => pass
 
 pub struct Logs
     job: Option<Job>            # for the processes this module starts
@@ -116,21 +134,21 @@ fn ram_dir(service: StrView) -> String
 
 impl Logs
     # Start the collector of a new run of `service`, whose log may take
-    # `log_kib` of the disk: where the run is to write, which the caller
-    # closes once the run holds it. None, said on svcd's own log, when there
-    # is no collector: the run then writes where svcd does.
-    pub fn begin_run(self: @&Logs, service: StrView, log_kib: i64) -> Option<RunOutput>
-        match self.start_collector(service, log_kib)
-            Ok(output) => Some(output)
+    # `log_kib` KiB of the disk: where the run is to write, for the caller to
+    # close. A run whose collector does not start, said on svcd's own log,
+    # writes where svcd does.
+    pub fn begin_run(self: @&Logs, service: StrView, log_kib: i64) -> RunOutput
+        let run: i64 = stamp_now().boot_ms
+        match self.start_collector(service, run, log_kib)
+            Ok(to) => RunOutput { run: run, to: Some(to) }
             Err(e) =>
                 print("[svcd] {service} has no log of its own: {e.name()}\n")
-                None
+                RunOutput { run: run, to: None }
 
     fn start_collector(
-        self: @&Logs, service: StrView, log_kib: i64,
-    ) -> Result<RunOutput, Errno>
+        self: @&Logs, service: StrView, run: i64, log_kib: i64,
+    ) -> Result<Fd, Errno>
         set_log_limit(ram_dir(service).as_view(), log_kib)?
-        let run: i64 = stamp_now().boot_ms
         let args: Vec<String> = collect_args(service, run, self.to_console)
         var p: Pipe = pipe()?
         let started: Result<Child, Errno> = self.start(
@@ -142,7 +160,7 @@ impl Logs
                 self.collecting.push(Collecting {
                     service: string_from(service), run: run, child: child,
                 })
-                Ok(RunOutput { run: run, to: p.write })
+                Ok(p.write)
             Err(e) =>
                 p.write.close_quiet()
                 Err(e)
@@ -153,8 +171,12 @@ impl Logs
         self: @Logs, program: StrView, args: @Vec<String>, rights: u32, from: Option<Fd>,
         to: Option<Fd>,
     ) -> Result<Child, Errno>
-        let job: Job = self.job.ok_or(Errno.Srch)?
-        let files: CapHandle = self.files.ok_or(Errno.Perm)?
+        let job: Job = match self.job
+            Some(j) => j
+            None => return Err(Errno.Srch)
+        let files: CapHandle = match self.files
+            Some(h) => h
+            None => return Err(Errno.Perm)
         var argv: Vec<StrView> = vec_new<StrView>()
         for i in 0..args.len()
             argv.push(args[i].as_view())
@@ -188,13 +210,13 @@ impl Logs
                 return
         self.crashes.push(crash)
 
-    # `service`'s last crash as a table of a status body; "" for none.
-    pub fn crash_table(self: @Logs, service: StrView) -> String
-        var out: String = string_new()
+    # Add to `out`, a status body, whether `service`'s log is on disk and,
+    # as the body's last table, its last crash.
+    pub fn status_into(self: @Logs, out: @&String, service: StrView)
+        format_into(out, "log_on_disk = {Pool.now() == Pool.Kept}\n")
         for i in 0..self.crashes.len()
             if self.crashes[i].service.as_view().eq(service)
-                self.crashes[i].record.toml_into(@&out)
-        out
+                self.crashes[i].record.toml_into(out)
 
     # Do what is due by `now_ms`: collect the collectors that ended, finish
     # crash records, move the readers' lines on and see to svcstore.
