@@ -7264,6 +7264,37 @@ static int execfn_is(u64 *sp, const char *want) {
     return len(name) == len(want) && has(name, len(name), want) ? 0 : 2;
 }
 
+/* truncate(2) by name cuts the pages a shared mapping of the file holds,
+   as ftruncate does, when the name is a bind's (`c6test bound`, run by
+   c6init in a root, /bin, with /tmp bound at /bound) and through a symlink: the cache knows
+   the file by its guest name, not the host's. */
+static void test_truncate_by_name(void) {
+    const char *path = "/bound/c6-cut-by-name";
+    const char *link = "/bound/c6-cut-by-link";
+    i64 fd = sys3(SYS_open, path, O_RDWR_CREAT_TRUNC, 0644);
+    sys2(SYS_ftruncate, fd, 8192);
+    char *map = (char *)sys6(SYS_mmap, 0, 8192, PROT_RW, MAP_SHARED, fd, 0);
+    map[0] = 'a';
+    map[4096] = 'b';
+    i64 r = sys2(SYS_truncate, path, 4096);
+    i64 died = touch_dies_of(map + 4096);
+    check("truncate by a bind's name cuts the mapped page", r == 0 && died == SIGBUS, died);
+    sys1(SYS_unlink, link);
+    sys2(SYS_symlink, "c6-cut-by-name", link);
+    r = sys2(SYS_truncate, link, 0);
+    died = touch_dies_of(map);
+    check("truncate through a symlink cuts the mapped page", r == 0 && died == SIGBUS, died);
+    sys2(SYS_munmap, map, 8192);
+    sys1(SYS_close, fd);
+    sys1(SYS_unlink, link);
+    sys1(SYS_unlink, path);
+}
+
+static int bound_checks(void) {
+    test_truncate_by_name();
+    return tally("bound ");
+}
+
 /* argc, then argv, at the stack pointer the kernel starts with. */
 void start_c(u64 *sp) {
     char **argv = (char **)(sp + 1);
@@ -7281,6 +7312,9 @@ void start_c(u64 *sp) {
     }
     if (sp[0] > 2 && has(argv[1], len(argv[1]), "eof-child")) {
         sys1(SYS_exit, eof_child(argv[2]));
+    }
+    if (sp[0] > 1 && has(argv[1], len(argv[1]), "bound")) {
+        sys1(SYS_exit, bound_checks());
     }
     if (sp[0] > 1 && has(argv[1], len(argv[1]), "root")) {
         sys1(SYS_exit, root_checks());

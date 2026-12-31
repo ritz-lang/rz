@@ -141,6 +141,9 @@ GDBTEST_CHECKS_MIN = 66
 CALLS_MIN = 50
 # The same for c6test's root pass (`c6test root`, run by c6init as root).
 ROOT_CALLS_MIN = 10
+# The same for c6test's bound pass (`c6test bound`, run in a root with /tmp
+# bound at /bound).
+BOUND_CALLS_MIN = 2
 # c6test's root pass times the slowest short and long path walks, each a
 # stall of every vCPU as a walk holds the kernel lock. A run without them
 # skipped the long paths.
@@ -198,6 +201,11 @@ def _lx_calls(log: list[str]) -> list[str]:
         return [*problems, "c6test's root pass did not finish"]
     if root[1] != root[2] or int(root[2]) < ROOT_CALLS_MIN:
         problems.append(f"c6test's root pass passed {root[1]} of {root[2]}, of at least {ROOT_CALLS_MIN}")
+    bound = next((m for line in log if (m := re.fullmatch(r"c6: bound done (\d+)/(\d+)", line))), None)
+    if bound is None:
+        return [*problems, "c6test's bound pass did not finish"]
+    if bound[1] != bound[2] or int(bound[2]) < BOUND_CALLS_MIN:
+        problems.append(f"c6test's bound pass passed {bound[1]} of {bound[2]}, of at least {BOUND_CALLS_MIN}")
     return problems + _skips_never_run(log)
 
 

@@ -3123,21 +3123,31 @@ fn host_opened(file: i64, ino: u64, name: StrView, asked: u64)
 # O_PATH. The file is closed when this fails.
 fn install_host_file(file: i64, n: i64, flags: u64, asked: u64) -> i64
     let last: FinalLink = if (flags & O_NOFOLLOW) != 0 then FinalLink.Keep else FinalLink.Follow
-    var links = HostLinks {}
-    let failed: i64 = match resolved_path(@&links, bytes_view(@g_path, n), last)
+    let failed: i64 = match file_name(n, last)
         Ok(name) =>
             match g_fds.install_host(file, name.view(), access_of_flags(asked))
                 Ok(fd) =>
                     g_fds.set_append(fd, (asked & O_APPEND) != 0)
                     g_host_refs.hold(file)
-                    let ino: u64 = g_names.inode(path_ino(@name.bytes, name.len))
-                    host_opened(file, ino, name.view(), asked)
+                    host_opened(file, name_key(@name), name.view(), asked)
                     g_fds.set_cloexec(fd, (flags & O_CLOEXEC) != 0)
                     return fd
                 Err(fail) => fd_errno(fail)
         Err(_) => ENAMETOOLONG
     let closed: i64 = hypercall(NATIVE_CLOSE, file, 0, 0, 0)
     if closed < 0 then closed else failed
+
+# The one guest name of the file g_path[0..n] names, every link on the way
+# followed (and the last one too under Follow): what the file cache, lock
+# owners and fstat know it by, however it is reached and wherever a bind or
+# a root puts it on the host.
+fn file_name(n: i64, last: FinalLink) -> Result<PathBuf, PathError>
+    var links = HostLinks {}
+    resolved_path(@&links, bytes_view(@g_path, n), last)
+
+# The key of the file whose guest name is `name`.
+fn name_key(name: @PathBuf) -> u64
+    g_names.inode(path_ino(@name.bytes, name.len))
 
 # Open the node g_path[0..n] stands for, whose file is in g_stat.
 fn open_special(node: NodeFile, n: i64, flags: u64, mode: u64) -> i64
@@ -9791,7 +9801,11 @@ fn linux_truncate(path_va: u64, length: i64) -> i64
     let fd: i64 = hypercall(NATIVE_OPEN, @host.bytes[0] as i64, host.len, O_WRONLY as i64, 0)
     if fd < 0
         return fd
-    g_cache.opened(fd, g_names.inode(path_ino(@host.bytes, host.len)), bytes_view(@g_path, n))
+    # Known by its guest name, as an open knows it: the host's differs
+    # under a root or a bind.
+    match file_name(n, FinalLink.Follow)
+        Ok(name) => g_cache.opened(fd, name_key(@name), name.view())
+        Err(_) => pass
     let cut: i64 = truncate_host(fd, length)
     close_native(fd)
     cut
