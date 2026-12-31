@@ -9651,6 +9651,15 @@ fn wipe_child(cr3: u64)
                 None => pass
         i += 1
 
+# The tables a failed fork copied, freed; a child that borrows or shares
+# its parent's has none of its own.
+fn drop_copy(memory: ForkMemory, tables: u64)
+    match memory
+        ForkMemory.Copy =>
+            drop_level(tables, 0)
+            free_tree(tables, 0)
+        ForkMemory.Borrow | ForkMemory.Share => pass
+
 fn linux_fork(ask: ForkAsk) -> i64
     if not task_ok(g_cur)
         return ENOMEM
@@ -9674,7 +9683,7 @@ fn linux_fork(ask: ForkAsk) -> i64
                 return ENOMEM
             seat_supervisor(PT_GPA, fresh)
             wipe_child(fresh)
-        ForkMemory.Borrow => pass
+        ForkMemory.Borrow | ForkMemory.Share => pass
     let pid: i64 = allocate_pid()
     # glibc keeps the TID in TLS. Break copy-on-write in the child's map
     # before publishing it so the parent's TLS retains its own TID.
@@ -9684,18 +9693,13 @@ fn linux_fork(ask: ForkAsk) -> i64
             let stored: i64 = store_user_i32(addr, pid)
             write_cr3(old)
             if stored < 0
-                drop_level(fresh, 0)
-                free_tree(fresh, 0)
+                drop_copy(ask.memory, fresh)
                 return stored
         None => pass
     match g_tasks[child].fds.copy_from(g_fds)
         Ok(_) => pass
         Err(_) =>
-            match ask.memory
-                ForkMemory.Copy =>
-                    drop_level(fresh, 0)
-                    free_tree(fresh, 0)
-                ForkMemory.Borrow => pass
+            drop_copy(ask.memory, fresh)
             return ENOMEM
     var regs: TaskRegs = g_tasks[g_cur].regs
     regs.rax = 0
@@ -9722,9 +9726,15 @@ fn linux_fork(ask: ForkAsk) -> i64
     g_tasks[child].clear_tid = ask.clear_tid.unwrap_or(0)
     g_tasks[child].files = child
     g_tasks[child].sighand = child
-    g_tasks[child].vm = child
-    g_tasks[child].image = g_tasks[g_tasks[g_cur].vm].image
-    hold_image(@g_tasks[child].image)
+    match ask.memory
+        ForkMemory.Share =>
+            # Its memory is its parent's, kept where the parent's is.
+            g_tasks[child].vm = vm_owner(g_cur)
+            g_tasks[child].image = ImageMap.empty()
+        ForkMemory.Copy | ForkMemory.Borrow =>
+            g_tasks[child].vm = child
+            g_tasks[child].image = g_tasks[g_tasks[g_cur].vm].image
+            hold_image(@g_tasks[child].image)
     place(child, process_vcpu(ask.memory))
     g_tasks[child].retry = false
     g_tasks[child].stopped = false
@@ -9740,6 +9750,7 @@ fn linux_fork(ask: ForkAsk) -> i64
         regs.rsp = ask.stack
     match ask.memory
         ForkMemory.Copy => copy_mappings(space_of(old), space_of(fresh))
+        ForkMemory.Share => pass
         ForkMemory.Borrow =>
             g_tasks[child].vfork_parent = Some(g_cur)
             set_kind(g_cur, RunKind.Waiting)
@@ -10610,16 +10621,30 @@ fn reap(idx: i64, status_ptr: u64) -> i64
         g_tasks[leader_of(g_cur)].children_system_ns += spent.system
     release_task(idx)
 
+# Whether a process besides `idx` still uses the memory kept in slot `vm`:
+# a CLONE_VM child of it, or the process it shares with.
+fn space_in_use(idx: i64, vm: i64) -> bool
+    for i in 0..g_task_top
+        if i != idx and g_tasks[i].vm == vm and not g_tasks[i].thread
+            match g_run[i].kind
+                RunKind.Free => pass
+                RunKind.Ready | RunKind.Running | RunKind.Waiting | RunKind.Zombie => return true
+    false
+
 # Free zombie `idx`'s slot and address space. Its pid.
 fn release_task(idx: i64) -> i64
     let pid: i64 = g_tasks[idx].pid
     let gone: u64 = g_tasks[idx].cr3
-    let threaded: bool = g_tasks[idx].thread
-    if not threaded and gone != 0 and (gone & PTE_ADDR) != PT_GPA
-        drop_mappings(gone, g_tasks[idx].tgid)
-        drop_level(gone & PTE_ADDR, 0)
-        free_tree(gone & PTE_ADDR, 0)
-    release_image(idx)
+    let vm: i64 = g_tasks[idx].vm
+    # An address space, and the image it reads, go with the last process
+    # that uses them: a CLONE_VM child may outlive its parent. A thread's go
+    # with its process.
+    if not g_tasks[idx].thread and not space_in_use(idx, vm)
+        if gone != 0 and (gone & PTE_ADDR) != PT_GPA
+            drop_mappings(gone, g_tasks[idx].tgid)
+            drop_level(gone & PTE_ADDR, 0)
+            free_tree(gone & PTE_ADDR, 0)
+        release_image(if task_ok(vm) then vm else idx)
     set_kind(idx, RunKind.Free)
     g_tasks[idx].pid = 0
     g_tasks[idx].ppid = 0
@@ -11280,7 +11305,9 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
         return fail_exec()
     var cr3: u64 = read_cr3()
     let borrowed: bool = g_tasks[g_cur].vfork_parent.is_some()
-    if borrowed
+    # A CLONE_VM child leaves the memory it shares with its parent.
+    let shares: bool = not g_tasks[g_cur].thread and g_tasks[g_cur].vm != g_cur
+    if borrowed or shares
         cr3 = alloc_table()
         if cr3 == 0
             return ENOMEM
@@ -11288,6 +11315,10 @@ fn commit_image(program: @Program, exe: @PathBuf, given: @PathBuf, image: Image)
         end_vfork(g_cur)
         g_tasks[g_cur].cr3 = cr3
         write_cr3(cr3)
+        if shares
+            g_tasks[g_cur].vm = g_cur
+            g_break = @g_tasks[g_cur].brk
+            g_anon = @g_tasks[g_cur].anon
     else
         drop_mappings(cr3, self_tgid())
         drop_level(cr3 & PTE_ADDR, 0)
@@ -12444,7 +12475,7 @@ fn process_vcpu(memory: ForkMemory) -> i64
     if not concurrent()
         return parent
     match memory
-        ForkMemory.Copy => thread_vcpu()
+        ForkMemory.Copy | ForkMemory.Share => thread_vcpu()
         ForkMemory.Borrow => parent
 
 # The vCPU for a new task kept to `affinity`: g_placer's choice by how many
