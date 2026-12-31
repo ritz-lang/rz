@@ -428,7 +428,7 @@ SYS_LOCAL_ALLOWLIST = {
     "SmpUserLocal", "GetRandom", "NetPublishAsync", "VcpuRun", "VmTimer", "VcpuStart",
     "VcpuWait", "ClockGettime", "DeviceFreeze", "Poll", "FbEpoch", "FbPresent",
     "PagerFaults", "ObjectSupply", "ObjectReserve", "ObjectCleanDone", "ObjectRefuse",
-    "ObjectDirty", "FaultRecover",
+    "ObjectDirty", "FaultRecover", "Getcwd",
 }
 
 

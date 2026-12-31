@@ -73,11 +73,15 @@
 #     four times, opens it, Reads it four times and Closes it. Lstat's,
 #     Read's and Close's forwarded counts do not move. Its next forwarded
 #     call (OP_FS_HOLDS) finds the close's parked hold already released: the
-#     blob's refcount is what it was before the spawn. Open and Exit still
+#     blob's refcount is what it was before the spawn. That Open and Exit still
 #     forward. The Lstats run before the Open, so they walk /tmp unindexed:
 #     a lookup there keeps no index from the AP. Then it reads, fstats and
 #     writes /dev/null through a read-only fd and writes it through a
 #     write-only one: Read's, Fstat's and Write's forwarded counts do not move either.
+#     Before that it opens, seeks in, asks the flags of, reads and closes a
+#     shipped file, /etc/smp-fs, and asks for its cwd: Open's count moves
+#     only for the other three opens, and Lseek's, Fcntl's and Getcwd's not
+#     at all.
 #   [smp-user] pool fs OK: cpu K lstat forwarded 2 of 8, read forwarded 1
 #   of 5, fstat forwarded 1 of 5, close forwarded 0
 #     the stub's MODE_POOL_READ and MODE_POOL_WRITE. The kernel plants
@@ -143,7 +147,7 @@ import fs.kfs {
 import fs.held_file { HeldFile }
 import fs.route { Tree }
 import goliath.volume { FileHandle }
-import goliath.namespace { Namespace, namespace_resolve, namespace_store }
+import goliath.namespace { Namespace, namespace_delete, namespace_resolve, namespace_store }
 import goliath.blob_id { BlobId }
 import goliath.blob_store { memory_store_refs }
 import syscall.numbers { Syscall }
@@ -871,6 +875,17 @@ fn plant_fs_file() -> bool
     let text: StrView = "smp-fs"
     kfs_write(kfs_get(), "/tmp/smp-fs", text.ptr, text.len as u64) == 0
 
+# A shipped file: the image is read-only to every process, not to the kernel.
+const IMAGE_FILE: StrView = "/etc/smp-fs"
+
+fn plant_image_file() -> bool
+    let text: StrView = "shipped"
+    kfs_write(kfs_get(), IMAGE_FILE, text.ptr, text.len as u64) == 0
+
+# kfs_unlink refuses a path of the image.
+fn remove_image_file()
+    let _ = namespace_delete(kfs_get(), IMAGE_FILE)
+
 # Files planted beside /tmp/smp-fs: with them /tmp is past the 8 entries a
 # lookup indexes a directory from (goliath.namespace INDEXED_ENTRIES), so an
 # AP's walk of it is the one that once built that index from the AP.
@@ -906,6 +921,9 @@ fn fs_file_refs() -> i32
 fn fs_forwarded(call: Syscall) -> Option<u64>
     syscall_file(call, "forwarded")
 
+# The opens MODE_FS forwards: /tmp/smp-fs, and /dev/null twice.
+const FS_OPENS_FORWARDED: u64 = 3
+
 # The forwarded counts of the calls the fs test makes from its AP.
 struct FsForwards
     close: u64
@@ -913,6 +931,10 @@ struct FsForwards
     read: u64
     fstat: u64
     write: u64
+    open: u64
+    lseek: u64
+    fcntl: u64
+    getcwd: u64
 
 fn fs_forwards() -> Option<FsForwards>
     let close: u64 = fs_forwarded(Syscall.Close)?
@@ -920,7 +942,11 @@ fn fs_forwards() -> Option<FsForwards>
     let read: u64 = fs_forwarded(Syscall.Read)?
     let fstat: u64 = fs_forwarded(Syscall.Fstat)?
     let write: u64 = fs_forwarded(Syscall.Write)?
-    Some(FsForwards { close: close, lstat: lstat, read: read, fstat: fstat, write: write })
+    Some(FsForwards {
+        close: close, lstat: lstat, read: read, fstat: fstat, write: write,
+        open: fs_forwarded(Syscall.Open)?, lseek: fs_forwarded(Syscall.Lseek)?,
+        fcntl: fs_forwarded(Syscall.Fcntl)?, getcwd: fs_forwarded(Syscall.Getcwd)?
+    })
 
 fn spawn_fs(cpu: i32) -> u64
     match process_spawn_image_ns(stub(), MODE_FS, 0, cpu, CAP_RIGHT_READ | CAP_RIGHT_WRITE)
@@ -929,11 +955,13 @@ fn spawn_fs(cpu: i32) -> u64
 
 # An AP's four cache-hit Lstats, four Reads of an open file and its Close
 # forward nothing, and the close's hold is released by the process's next
-# forwarded call. Nor do its Reads, Fstat and Writes of /dev/null.
+# forwarded call. Nor do its Reads, Fstat and Writes of /dev/null, its open,
+# seeks and fcntl of a shipped file, and its getcwd.
 fn fs_local(ap: i32) -> bool
-    if not plant_fs_file() or not plant_tmp_pads()
+    if not plant_fs_file() or not plant_tmp_pads() or not plant_image_file()
         return fail("the fs-test files were not planted")
     defer remove_tmp_pads()
+    defer remove_image_file()
     let refs_before: i32 = fs_file_refs()
     let before: FsForwards = match fs_forwards()
         Some(f) => f
@@ -961,6 +989,12 @@ fn fs_local(ap: i32) -> bool
         return fail("an AP Write to /dev/null was forwarded")
     if after.close != before.close
         return fail("an AP Close of a read-only file was forwarded")
+    if after.open != before.open + FS_OPENS_FORWARDED
+        return fail("an AP forwarded other opens than those of /tmp/smp-fs and /dev/null")
+    if after.lseek != before.lseek or after.fcntl != before.fcntl
+        return fail("an AP Lseek or Fcntl of a file of its own was forwarded")
+    if after.getcwd != before.getcwd
+        return fail("an AP Getcwd was forwarded")
     if fs_holds_seen != refs_before
         return fail("an AP Close's hold was not released before its next forwarded call")
     if fs_file_refs() != refs_before
