@@ -22,6 +22,7 @@ from pathlib import Path
 
 from deckard_session import AUTH_SECRET_ENV, AUTH_USER, git
 from session_guest import free_port
+from ssh_elevation_session import MANIFEST, SERVICE
 
 TOOLS = Path(__file__).resolve().parent
 PROJECTS = TOOLS.parents[1]
@@ -335,6 +336,13 @@ def account(h: Host) -> None:
     (keys / "authorized_keys").write_bytes(h.good_key.with_suffix(".pub").read_bytes())
     h.add_dir(store, "/etc/authd")
     h.add_dir(home, "/home")
+
+
+def beacon(h: Host) -> None:
+    """A system service that only waits, for a session to stop and start."""
+    manifest = h.work / f"{SERVICE}.toml"
+    manifest.write_text(MANIFEST)
+    h.add_file(manifest, f"/etc/services/{SERVICE}.toml")
 
 
 def link_inputs(h: Host) -> None:

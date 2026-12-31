@@ -8,7 +8,7 @@
 # stream, so the protocol is testable without a socket.  See
 # `docs/DESIGN.md` §2 for where the platform supplies the connection.
 
-import ritzlib.endian { endian_push_u32_be, endian_read_u32_be, endian_write_u32_be }
+import ritzlib.endian { endian_push_u32_be, endian_read_u32_be }
 import ritzlib.errno { Errno }
 import ritzlib.gvec { Vec, vec_from_span, vec_new }
 import ritzlib.option { Option }
@@ -21,6 +21,9 @@ import ritzlib.strview { StrView }
 # is a request for memory, so it is checked against this before anything is
 # read into a buffer.
 pub const AGENT_MAX_MESSAGE: i64 = 65536
+
+# The bytes of the length before each message's body.
+pub const AGENT_LENGTH_BYTES: i64 = 4
 
 # The most identities the client will parse from one answer.  A real agent
 # holds a handful; more is a malformed or hostile reply.
@@ -186,8 +189,8 @@ impl AgentReader
 # `stream` is borrowed for the call; each function sends one request and
 # consumes exactly one answer, so a later call starts at a message boundary.
 pub fn identities<S: AgentStream>(stream: @&S) -> Result<Identities, AgentError>
-    let request: [1]u8 = [AgentMessage.RequestIdentities as u8]
-    write_message(stream, @request)?
+    let request: Vec<u8> = identities_request()
+    to_agent(stream.write_all(span_from_vec<u8>(@request)))?
     var reply: [AGENT_MAX_MESSAGE]u8
     let answer: [u8] = read_message(stream, @reply)?
     parse_identities_answer(answer)
@@ -201,6 +204,21 @@ pub fn sign<S: AgentStream>(
     data: [u8],
     flags: u32,
 ) -> Result<AgentSignature, AgentError>
+    let request: Vec<u8> = sign_request(key_blob, data, flags)?
+    to_agent(stream.write_all(span_from_vec<u8>(@request)))?
+    var reply: [AGENT_MAX_MESSAGE]u8
+    let answer: [u8] = read_message(stream, @reply)?
+    parse_sign_answer(answer)
+
+# The message that asks an agent which identities it holds.
+pub fn identities_request() -> Vec<u8>
+    var out: Vec<u8> = vec_new<u8>()
+    append_string(@&out, [AgentMessage.RequestIdentities as u8])
+    out
+
+# The message that asks an agent to sign `data` with the key whose public
+# blob is `key_blob`. Err(TooBig) for a blob or data past its cap.
+pub fn sign_request(key_blob: [u8], data: [u8], flags: u32) -> Result<Vec<u8>, AgentError>
     if key_blob.len > MAX_KEY_BLOB
         return Err(AgentError.TooBig(key_blob.len))
     if data.len > MAX_SIGN_DATA
@@ -210,21 +228,21 @@ pub fn sign<S: AgentStream>(
     append_string(@&body, key_blob)
     append_string(@&body, data)
     endian_push_u32_be(@&body, flags)
-    let payload: [u8] = Span<u8> { ptr: body.as_ptr(), len: body.len() }
-    write_message(stream, payload)?
-    var reply: [AGENT_MAX_MESSAGE]u8
-    let answer: [u8] = read_message(stream, @reply)?
-    parse_sign_answer(answer)
+    var out: Vec<u8> = vec_new<u8>()
+    append_string(@&out, span_from_vec<u8>(@body))
+    Ok(out)
 
-# Write the four-byte length and then the body.
-fn write_message<S: AgentStream>(stream: @&S, body: [u8]) -> Result<(), AgentError>
-    if body.len > AGENT_MAX_MESSAGE
-        return Err(AgentError.TooBig(body.len))
-    var header: [4]u8
-    endian_write_u32_be(@header, 0, body.len as u32)
-    to_agent(stream.write_all(@header))?
-    to_agent(stream.write_all(body))?
-    Ok(())
+# The body of the message `received` starts with, viewing it; None until all
+# of it is there. Err(TooBig) as soon as its length is past AGENT_MAX_MESSAGE.
+pub fn first_message(received: [u8]) -> Result<Option<[u8]>, AgentError>
+    if received.len < AGENT_LENGTH_BYTES
+        return Ok(None)
+    let declared: i64 = endian_read_u32_be(received, 0) as i64
+    if declared > AGENT_MAX_MESSAGE
+        return Err(AgentError.TooBig(declared))
+    if declared > received.len - AGENT_LENGTH_BYTES
+        return Ok(None)
+    Ok(Some(received[AGENT_LENGTH_BYTES..(AGENT_LENGTH_BYTES + declared)]))
 
 # Read one length-prefixed message into `buf` and return its body.  The body
 # views `buf`, which the caller keeps alive until parsing is done.
@@ -243,7 +261,9 @@ fn read_message<S: AgentStream>(stream: @&S, buf: [u8]) -> Result<[u8], AgentErr
         Err(e) => return Err(AgentError.Incomplete(e))
     Ok(buf[0..declared])
 
-fn parse_identities_answer(answer: [u8]) -> Result<Identities, AgentError>
+# The identities in `answer`, the body of an agent's answer to
+# identities_request.
+pub fn parse_identities_answer(answer: [u8]) -> Result<Identities, AgentError>
     if answer.len < 1
         return Err(AgentError.Truncated)
     match AgentMessage.from(answer[0])
@@ -279,7 +299,8 @@ fn parse_identities_body(body: [u8]) -> Result<Identities, AgentError>
         return Err(AgentError.Trailing)
     Ok(found)
 
-fn parse_sign_answer(answer: [u8]) -> Result<AgentSignature, AgentError>
+# The signature in `answer`, the body of an agent's answer to sign_request.
+pub fn parse_sign_answer(answer: [u8]) -> Result<AgentSignature, AgentError>
     if answer.len < 1
         return Err(AgentError.Truncated)
     match AgentMessage.from(answer[0])

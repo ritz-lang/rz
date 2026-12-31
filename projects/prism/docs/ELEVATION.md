@@ -290,7 +290,7 @@ real.
 
 ```
 $ sudo --ns /var/etc --rw -- edit /var/etc/hosts
-waiting for approval on the secure prompt…
+waiting for approval…
 ```
 
 1. `sudo` sends an `ElevateRequest` on the elevation endpoint its app
@@ -320,6 +320,57 @@ SEED. Delegation then stops at the command `sudo` started.
 The terminal prints the command's output as usual: only the capability is
 elevated, not the process. This is the cap-scoped equivalent of
 `sudo -u root cmd`.
+
+### 6.1 Over ssh
+
+A login over ssh has no display, so no trusted prompt, and may have brought
+no password. There **sshd is the authority**, and a signature stands in for
+the password: from a key allowed to elevate, held by the agent on the user's
+own machine. On a Prism session the trusted prompt stays the only way.
+
+```
+$ ssh -A box
+$ sudo --service httpd -- svc stop httpd
+waiting for approval…
+```
+
+- **Reaching sshd.** sshd seeds the login's shell an elevation endpoint and
+  names its seed in `PRISM_ELEVATE_SEED`; rzsh passes it on to each command.
+  `sudo` finds it as it finds an app's endpoint, and asks nobody else.
+- **The agent.** The client forwards it (`ssh -A`). sshd keeps the channel:
+  there is no `SSH_AUTH_SOCK` in the session, and nothing in it can have the
+  agent sign. sshd opens the channel for one request and then closes it.
+- **What is signed.** `HARLAND-ELEVATE-V1`, then the connection's session
+  identifier, a fresh 32-byte nonce, the user, the service, what is granted
+  and for how long, and the command `sudo` reports. sshd writes it, so a
+  program of the session can't choose the bytes, a signature approves one
+  request once, and it is never good for a login, nor a login's for it.
+- **Who may approve.** `/var/lib/sshd/elevate_keys` lists fingerprints as
+  `ssh-keygen -l` prints them, one a line. It is the system's, not the
+  user's: no session can read or write it, and being in
+  `~/.ssh/authorized_keys` doesn't put a key on it, since any program of the
+  user's can write that file. Setup puts the key it installs on the list
+  (`setup=ec2`: the launch key). sshd reads it afresh for each request, and
+  checks the signature with the whole key, which must hash to a listed
+  fingerprint. Only `ssh-ed25519` keys count.
+- **What may be asked for.** The `Service` kind, and nothing else.
+- **For how long.** As in §7.2: until `sudo` exits, or `--for` up to 15
+  minutes. A request the agent was asked about and that failed holds the
+  session's next one off for 5 s (`TooSoon`). Approving takes at most a
+  minute.
+- **Refusals.** `no-agent`: the client forwards none (`ssh -A`).
+  `key-not-allowed`: the agent has no key of the list.
+- **The log.** sshd writes each grant, end and refusal to the console with
+  the user, the pid, the service, and the key's fingerprint or the reason.
+
+**What a signature is worth depends on the agent.** One holding a plain key
+signs without asking anybody, so with it any program in the login can elevate
+whenever it likes, and `sudo` is a record rather than a check. It is an
+approval only if the agent asks: add the key with `ssh-add -c`, which prompts
+on your own screen at each use. That prompt names the key and not the
+request, so say yes only to a `sudo` you just typed. A security key that
+wants a touch (`sk-ssh-ed25519`) would do as well, but sshd does not take
+those yet.
 
 ## 7. Policy
 
