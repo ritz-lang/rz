@@ -105,8 +105,8 @@ fn test_half_open_count_tracks_only_the_syn_received_entries() -> i32
     assert g_table.half_open_count() == 0, "a removed slot is not counted"
     0
 
-# An Rng whose draws are all zero, so table_open_active's scan starts at
-# EPHEMERAL_MIN and the test knows exactly which port it probes first.
+# An Rng whose draws are all zero: every ISN is 0, and the ports an active
+# open probes are the table's own walk.
 struct ZeroRng
     draw: u32
 
@@ -114,11 +114,18 @@ impl Rng for ZeroRng
     fn next_u32(self: @&ZeroRng) -> u32
         0
 
+# The ephemeral port after `port`, wrapping at the top of the range.
+fn after(port: u16) -> u16
+    if port == EPHEMERAL_MAX then EPHEMERAL_MIN else port + 1
+
 [[test]]
 fn test_active_open_does_not_reuse_a_time_wait_tuple() -> i32
+    let cl = client_ip()
+    let sv = server_ip()
     g_table.init()
+    let first: u16 = g_table.first_probe(@cl, @sv, SERVER_PORT)
     var stale = Conn.new_active(
-        ip_from_v4(CLIENT_IP), EPHEMERAL_MIN, ip_from_v4(SERVER_IP), SERVER_PORT, 1000, 1
+        ip_from_v4(CLIENT_IP), first, ip_from_v4(SERVER_IP), SERVER_PORT, 1000, 1
     )
     stale.state = TcpState.TimeWait
     let i = match g_table.insert(stale)
@@ -132,7 +139,7 @@ fn test_active_open_does_not_reuse_a_time_wait_tuple() -> i32
         Err(_) => return 2
     assert opened != i, "a new slot, not the TIME-WAIT one"
     let port = g_table.conn(opened).local_port
-    assert port == EPHEMERAL_MIN + 1, "the scan skipped TIME-WAIT"
+    assert port == after(first), "the scan skipped TIME-WAIT"
     0
 
 [[test]]
@@ -343,13 +350,59 @@ fn test_an_active_open_past_the_cap_is_table_full() -> i32
 
 [[test]]
 fn test_active_open_skips_a_steered_class() -> i32
+    let cl = client_ip()
+    let sv = server_ip()
     g_table.init()
-    g_table.avoid_class(EPHEMERAL_MIN, 128)
+    let first: u16 = g_table.first_probe(@cl, @sv, SERVER_PORT)
+    g_table.avoid_class(first, 128)
     var rng = ZeroRng { draw: 0 }
     let opened = match table_open_active<ZeroRng>(
         @&g_table, client_ip(), server_ip(), SERVER_PORT, 2, @&rng
     )
         Ok(s) => s
         Err(_) => return 1
-    assert g_table.conn(opened).local_port == EPHEMERAL_MIN + 1, "the first port is steered away"
+    assert g_table.conn(opened).local_port == after(first), "the first port is steered away"
+    0
+
+# A peer may still hold a closed connection's tuple (slirp keeps TIME-WAIT
+# 10 s and drops a SYN below its old sequence), so successive opens to one
+# peer walk the range (RFC 6056 Algorithm 3) and come back to a port only
+# after a whole lap. The Rng draws zero every time: the walk is the table's.
+[[test]]
+fn test_successive_opens_to_one_peer_take_successive_ports() -> i32
+    g_table.init()
+    var rng = ZeroRng { draw: 0 }
+    var last: u16 = 0
+    for n in 0..1000
+        let opened = match table_open_active<ZeroRng>(
+            @&g_table, client_ip(), server_ip(), SERVER_PORT, 1, @&rng
+        )
+            Ok(s) => s
+            Err(_) => return 1
+        let port: u16 = g_table.conn(opened).local_port
+        g_table.remove(opened)
+        if n > 0
+            assert port == after(last), "the next port of the range"
+        last = port
+    0
+
+# The key moves where a peer's walk starts (RFC 6056's secret_key); the walk
+# from there is the same.
+[[test]]
+fn test_the_port_key_moves_the_walk() -> i32
+    let cl = client_ip()
+    let sv = server_ip()
+    g_table.init()
+    let unkeyed: u16 = g_table.first_probe(@cl, @sv, SERVER_PORT)
+    g_table.key_ports(0x5EED)
+    let keyed: u16 = g_table.first_probe(@cl, @sv, SERVER_PORT)
+    assert keyed != unkeyed, "another start"
+    var rng = ZeroRng { draw: 0 }
+    let opened = match table_open_active<ZeroRng>(
+        @&g_table, client_ip(), server_ip(), SERVER_PORT, 1, @&rng
+    )
+        Ok(s) => s
+        Err(_) => return 1
+    assert g_table.conn(opened).local_port == keyed, "the open takes the keyed start"
+    assert g_table.first_probe(@cl, @sv, SERVER_PORT) == after(keyed), "then walks on"
     0

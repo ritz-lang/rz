@@ -90,9 +90,9 @@ pub trait Rng
 ```
 
 The traits are thread-like objects (`Rng.next_u32()` changes its own
-state), so the table's active open takes `@&Rng`, which supplies both the
-ephemeral port and the ISN; the clock is read-only, and the entry points
-take `now_ms` directly.
+state), so the table's active open takes `@&Rng`, which supplies the ISN;
+the ephemeral port comes from the table's own keyed walk (section 5). The
+clock is read-only, and the entry points take `now_ms` directly.
 
 ## 2. App ABI
 
@@ -389,15 +389,27 @@ ISN = M + F(local_ip, local_port, remote_ip, remote_port, secret)
 `M` is the clock's `now_ms * 250` (one tick per 4 µs), truncated to 32
 bits. `F` is a small keyed hash over the five words; it only has to make
 the ISN unpredictable to an off-path attacker, not be cryptographic.
-GetRandom supplies the key once at startup. The same scheme seeds the
-ephemeral-port search.
+GetRandom supplies the key once at startup.
 
-**Ephemeral ports** follow RFC 6056's simple randomized-start, sequential
-scan: draw a start in `49152..=65535`, then scan for a port whose 4-tuple
-is free (no live connection, no listener, no TIME_WAIT for that peer).
-The scan wraps once; a full range fails the connect with `EV_ERROR`
-`-110`. The range never includes 67 or 68, the DHCP client's, as
-`netstack.app` already fixes for UDP.
+**Ephemeral ports** follow RFC 6056 Algorithm 3 (simple hash-based):
+
+```text
+port = 49152 + (F(local_ip, remote_ip, remote_port, key) + next_ephemeral) % 16384
+```
+
+`F` is SipHash-1-3 keyed with netd's GetRandom seed (`ConnTable.key_ports`),
+and `next_ephemeral` steps once per port probed. The scan skips a port
+whose 4-tuple is not free (a live connection, a listener, our own
+TIME_WAIT for that peer, a NIC-steered class) and wraps once; a full range
+fails the connect with `EV_ERROR` `-110`. Successive connects to one peer
+take successive ports, so a port comes back to that peer only after a lap
+of the range. That matters when the peer closed first: it holds the tuple
+in TIME_WAIT, where we keep no record of it, and QEMU's slirp, for one,
+silently drops a SYN on that tuple whose sequence is below the old one's
+until its 2MSL (10 s) ends, longer than a 10 s connect timeout lasts. A
+random start per connect reused such a tuple about once in 16k connects.
+The range never includes 67 or 68, the DHCP client's, as `netstack.app`
+already fixes for UDP.
 
 ## 6. libnet API
 
