@@ -135,9 +135,11 @@ can be a job; and Prism can tell which job a window's client belongs to.
   is a user whose bundle includes POWER and CLOCK. Packet capture comes
   with `--admin`. HYPERVISOR (making virtual machines, which `linux` needs)
   is a grant of its own, which an administrator has only when given it.
-  Anything more goes
-  through #5896's trusted prompt, as a capability that is limited in scope
-  and expires.
+  First-boot setup gives it to one account, the first, when that account has
+  a password. Accounts added later need `adduser --hypervisor` or `grant
+  --hypervisor`, and so does the EC2 key account.
+  Anything more goes through #5896's trusted prompt, as a capability that is
+  limited in scope and expires.
 
 ### What an account's sessions may do
 
@@ -155,8 +157,10 @@ Each is held with GRANT and INHERIT too. One function maps the bundle to
 these, `session_caps` in [`lib/session_grants.ritz`](../../authd/lib/session_grants.ritz),
 and what starts a login's session gives them with `seed_session_caps` from
 the same module: authd for the console and Prism, sshd for ssh. Neither
-decides for itself what an account may do. The console no login starts
-(`mode=shell`) is given what an administrator's login would be.
+decides for itself what an account may do. So once the first account's user
+adds an ssh key, whoever holds that key can make virtual machines too. The
+console no login starts (`mode=shell`) is given what an administrator's login
+would be.
 
 The kind of session decides only how a program reaches a grant:
 

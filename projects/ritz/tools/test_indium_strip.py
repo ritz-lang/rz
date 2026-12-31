@@ -26,6 +26,7 @@ INDIUM_TOOLS = REPO / "projects" / "indium" / "tools"
 sys.path.insert(0, str(INDIUM_TOOLS))
 import elf_strip  # noqa: E402
 import indium_build  # noqa: E402
+from case_table import assert_rows  # noqa: E402
 
 pytestmark = pytest.mark.unit
 
@@ -172,11 +173,17 @@ def test_strip_is_idempotent_and_leaves_a_stripped_file_alone():
     assert elf_strip.strip(bytes(no_table)) == bytes(no_table)
 
 
-@pytest.mark.parametrize("data", [
-    b"", b"ed.harland\n", b"#!/bin/rzsh\n", b"\x7fELF", b"\x7fELF\x01\x01\x01" + bytes(60),
-], ids=["empty", "text", "script", "short", "elf32"])
-def test_strip_passes_through_what_is_not_an_elf64(data):
-    assert elf_strip.strip(data) == data
+def test_strip_passes_through_what_is_not_an_elf64():
+    def unchanged(data: bytes) -> None:
+        assert elf_strip.strip(data) == data
+
+    assert_rows(unchanged, [
+        ("empty", (b"",)),
+        ("text", (b"ed.harland\n",)),
+        ("script", (b"#!/bin/rzsh\n",)),
+        ("short", (b"\x7fELF",)),
+        ("elf32", (b"\x7fELF\x01\x01\x01" + bytes(60),)),
+    ])
 
 
 def _with(image: bytes, offset: int, fmt: str, *values) -> bytes:
@@ -189,22 +196,30 @@ def _shdr_at(image: bytes, index: int) -> int:
     return EHDR.unpack_from(image)[6] + index * SHDR.size
 
 
-@pytest.mark.parametrize("damage", [
-    lambda im: _with(im, 40, "<Q", len(im) - 8),                       # e_shoff past the end
-    lambda im: _with(im, 60, "<H", 0xFFFF),                            # e_shnum past the end
-    lambda im: _with(im, 62, "<H", 40),                                # e_shstrndx out of range
-    lambda im: _with(im, 58, "<H", 8),                                 # e_shentsize too small
-    lambda im: _with(im, 32, "<Q", len(im)),                           # e_phoff past the end
-    lambda im: _with(im, _shdr_at(im, 1) + 24, "<QQ", 1 << 62, 1 << 62),   # .text past the end
-    lambda im: _with(im, _shdr_at(im, 1), "<I", 1 << 30),              # a name past .shstrtab
-    lambda im: _with(im, EHDR.size + 8, "<Q", 1 << 60),                # a segment past the end
-    lambda im: im[:len(im) - 40],                                      # a cut table
-], ids=["shoff", "shnum", "shstrndx", "shentsize", "phoff", "section", "name", "segment", "cut"])
-def test_strip_refuses_a_damaged_elf(damage):
+def test_strip_refuses_a_damaged_elf():
     """A file that says it is an ELF and is not whole is a failed link: it
     is refused, never read past its end and never staged as it is."""
-    with pytest.raises(elf_strip.StripError):
-        elf_strip.strip(damage(program()))
+    im = program()
+    text = _shdr_at(im, 1)
+
+    def refused(damaged: bytes) -> None:
+        try:
+            elf_strip.strip(damaged)
+        except elf_strip.StripError:
+            return
+        raise AssertionError("stripped, not refused")
+
+    assert_rows(refused, [
+        ("shoff", (_with(im, 40, "<Q", len(im) - 8),)),             # e_shoff past the end
+        ("shnum", (_with(im, 60, "<H", 0xFFFF),)),                  # e_shnum past the end
+        ("shstrndx", (_with(im, 62, "<H", 40),)),                   # e_shstrndx out of range
+        ("shentsize", (_with(im, 58, "<H", 8),)),                   # e_shentsize too small
+        ("phoff", (_with(im, 32, "<Q", len(im)),)),                 # e_phoff past the end
+        ("section", (_with(im, text + 24, "<QQ", 1 << 62, 1 << 62),)),  # .text past the end
+        ("name", (_with(im, text, "<I", 1 << 30),)),                # a name past .shstrtab
+        ("segment", (_with(im, EHDR.size + 8, "<Q", 1 << 60),)),    # a segment past the end
+        ("cut", (im[:len(im) - 40],)),                              # a cut table
+    ])
 
 
 def test_strip_keeps_a_loaded_byte_that_follows_an_unloaded_section():

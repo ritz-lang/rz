@@ -337,7 +337,8 @@ CREATE, DELETE, LIST, PUBLISH and INSPECT.
   spawn (SPAWN_EXACT_CAPS) without it as a seed starts a child that cannot.
   Every session of an account granted it holds it, on the console, over ssh
   and in Prism's terminal (`adduser --hypervisor`, or `grant --hypervisor`
-  for an account there is); in any other login `linux` and `lx` refuse, by
+  for an account there is; first-boot setup grants the first password
+  account); in any other login `linux` and `lx` refuse, by
   name.
 - **No users.** A process has no uid or gid. Mode bits are stored and shown
   by `stat` but not enforced.

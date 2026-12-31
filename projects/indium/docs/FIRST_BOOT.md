@@ -36,7 +36,8 @@ The steps, in order:
 3. Write the name to `/var/etc/hostname`, which stands in for
    `/etc/hostname`: the image's `/etc` is read-only.
 4. Make `/home/<user>`.
-5. Save the account, an administrator.
+5. Save the account, an administrator who may also make virtual machines
+   ("What the first account may do").
 6. Show the recovery codes, and wait until the person types `saved`.
 7. Take the mark off the disk.
 
@@ -51,6 +52,20 @@ file is not there a second time, so that boot asks.
 **If a step fails** on a disk held for setup, the console names the step and
 the machine powers off. On a disk that is already in use, the boot goes on
 without an account, as it did before.
+
+## What the first account may do
+
+| Account | Grants |
+|---|---|
+| the first, with a password | POWER, CLOCK, packet capture, and HYPERVISOR, which `linux` and `lx` need |
+| `indium` on EC2, with the launch key | the same without HYPERVISOR |
+| any added later | what `adduser` is told; `--admin` does not include HYPERVISOR |
+
+**HYPERVISOR reaches ssh too.** An account's grants are the same in every
+session. Setup writes no ssh key for the first account, but once its user adds
+one to `~/.ssh/authorized_keys`, whoever holds that key can make virtual
+machines. `grant --hypervisor USER` gives it to another account
+(harland [`USERS.md`](../../harland/docs/USERS.md)).
 
 ## The questions
 
@@ -107,7 +122,8 @@ account on the machine, setup asks the instance metadata service, IMDSv2 only:
 2. `GET /latest/meta-data/public-keys/0/openssh-key`
 3. `GET /latest/meta-data/local-hostname`
 
-The account is `indium`. Nobody has its password: it is random and forgotten.
+The account is `indium`, an administrator without HYPERVISOR, so `linux` and
+`lx` refuse. Nobody has its password: it is random and forgotten.
 The key goes into `/home/indium/.ssh/authorized_keys` and must be
 `ssh-ed25519`, the one kind sshd takes; any other is refused by name, since a
 key that can't log in is a machine nobody can reach. The service is asked for
@@ -145,3 +161,7 @@ make -C projects/indium setup-boot-test      # the boots
 with its passphrase and three wrong ones; a blank disk answered at the
 keyboard, killed before the codes are saved, and answered again on the serial
 console; and a plain disk behind an IMDSv2 fixture, logged in to over ssh.
+
+`tools/test_acceptance_boot.sh` starts with setup too: it walks a release disk
+as its owner would, from the answer file to a second reboot, and is CI's
+`indium-acceptance`.

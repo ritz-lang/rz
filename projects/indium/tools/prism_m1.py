@@ -1827,6 +1827,7 @@ _TEXT_KEYS = {
     ">": "shift-dot",
     "~": "shift-grave_accent",
     "_": "shift-minus",
+    "?": "shift-slash",
 }
 _LOWER = set(string.ascii_lowercase)
 _DIGITS = set(string.digits)
