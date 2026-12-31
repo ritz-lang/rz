@@ -46,8 +46,8 @@
 # (`return h.t`, `var u = h.t`, `consume(h.a.t)`) moves that path only, as in
 # Rust: the binding's `fmask` bit for it is set at run time, so the binding's
 # drop skips it.  Assigning a path (`h.a.t = v`) makes it and its parts owned
-# again.  A temporary whose move-only field is moved out isn't dropped
-# (ritz0's rule: no partial drops of a temporary).  A drop can come before a
+# again.  A temporary (`mk().t`) moves that path only too: its drop, at the
+# end of its statement, skips it.  A drop can come before a
 # move that reaches it round a loop, so each binding numbers every path its
 # type has up front (OwnBinding's `paths`), and the glue tests them all.
 # Every path is tracked, with no cap: a set of paths is an i32
@@ -113,7 +113,7 @@ pub fn own_init(s: @&EmitterState)
     o.loop_tbase = vec_new<i32>()
     o.ret_seq = 0
     o.has_drop = None
-    o.temp_exprs = vec_new<*Expr>()
+    o.temp_exprs = vec_new<OwnTempMark>()
     o.temp_last_reg = 0
     o.temp_last_slot = 0
     o.temps = vec_new<OwnBinding>()
@@ -963,8 +963,11 @@ pub fn own_loop_jump(s: @&EmitterState)
 # marked it a temporary, spill it with a set drop flag and queue its drop.
 pub fn own_note_temp(s: @&EmitterState, e: *Expr, reg: i32)
     let o: *OwnState = s.own
-    if reg == 0 or not own_take_temp_mark(o, e)
+    if reg == 0
         return
+    let mark: OwnTempMark = match own_take_temp_mark(o, e)
+        Some(found) => found
+        None => return
     let t: StructElems = own_temp_type(s, e)
     if t.name.is_empty()
         return
@@ -984,6 +987,7 @@ pub fn own_note_temp(s: @&EmitterState, e: *Expr, reg: i32)
         s.emit_llvm_type_struct(TypeKind.Struct, t.name)
         format_into(s, " %.{reg}, ptr %.{slot}\n")
     own_push_temp(s, slot, t)
+    own_take_part_out(s, mark.moved)
     o.temp_last_reg = reg
     o.temp_last_slot = slot
 
@@ -1022,34 +1026,32 @@ pub fn own_temp_marked(s: @&EmitterState, e: *Expr) -> bool
     let o: *OwnState = s.own
     var i: i32 = 0
     while i < (o.temp_exprs.len() as i32)
-        if o.temp_exprs.get(i as i64) == e
+        if o.temp_exprs.get(i as i64).e == e
             return true
         i += 1
     false
 
-# True when the move check marked `e` a temporary; forgets the mark.
-fn own_take_temp_mark(o: *OwnState, e: *Expr) -> bool
-    var i: i32 = 0
-    while i < (o.temp_exprs.len() as i32) and o.temp_exprs.get(i as i64) != e
-        i += 1
-    if i >= (o.temp_exprs.len() as i32)
-        return false
-    let last: i64 = o.temp_exprs.len() - 1
-    o.temp_exprs.set(i as i64, o.temp_exprs.get(last))
-    o.temp_exprs.truncate(last)
-    true
+# The mark the move check left on the temporary `e`, or None; forgets it.
+fn own_take_temp_mark(o: @&OwnState, e: *Expr) -> Option<OwnTempMark>
+    for i in 0..o.temp_exprs.len()
+        let mark: OwnTempMark = o.temp_exprs.get(i)
+        if mark.e == e
+            o.temp_exprs.remove_at(i)
+            return Some(mark)
+    None
 
 # after emit_expr wrote array literal `e` (`[N]T` of struct T),
 # or struct literal `e`, into the alloca `slot`: if the move check
 # marked it a temporary (nobody takes it), queue its drop, as a binding's.
 pub fn own_note_slot_temp(s: @&EmitterState, e: *Expr, slot: i32)
-    let o: *OwnState = s.own
-    if not own_take_temp_mark(o, e)
-        return
+    let mark: OwnTempMark = match own_take_temp_mark(s.own, e)
+        Some(found) => found
+        None => return
     let t: StructElems = own_temp_type(s, e)
     if t.name.is_empty()
         return
     own_push_temp(s, slot, t)
+    own_take_part_out(s, mark.moved)
 
 # Queue the drop of the `[count]T` at `slot`, the array payload of `x?` that a
 # `for` walks, as a `-> [N]T` call's result is: the move check marks no
@@ -1069,6 +1071,18 @@ fn own_push_temp(s: @&EmitterState, slot: i32, t: StructElems)
     own_init_binding(o, @b, slot, flag, t.name, t.count)
     let _: bool = o.temps.push(b)
     own_store_flag(s, own_temp_at(o, (o.temps.len() as i32) - 1), true)
+
+# The statement takes the part `moved` (`f().a.b`), if any, out of the newest
+# temporary: its drop skips that part.
+fn own_take_part_out(s: @&EmitterState, moved: Option<*Expr>)
+    let part: *Expr = match moved
+        Some(e) => e
+        None => return
+    let b: *OwnBinding = own_temp_at(s.own, (s.own.temps.len() as i32) - 1)
+    own_track_parts(s, b)
+    own_clear_mask(s, b)
+    let path: i32 = own_path_of(b, part).path
+    own_emit_mask_bits(s, b, own_set_bit(s.sym.mono.pctx.path_sets, path), true)
 
 # Drop temps[from..] (newest first) and forget them.
 fn own_drop_temps_from(s: @&EmitterState, from: i32)
@@ -1454,6 +1468,15 @@ fn own_annotated(s: @&EmitterState, loc: *LocalVar) -> bool
         i += 1
     false
 
+# Give the binding `b` its type's paths and a mask of the moved ones, unset,
+# if parts of it can be moved out: a struct with no drop of its own.
+fn own_track_parts(s: @&EmitterState, b: @&OwnBinding)
+    let name: StrView = own_binding_type(b)
+    if b.count > 0 or not own_partly_movable(s, name)
+        return
+    b.paths = own_keep_paths(s.own, own_build_paths(s, name))
+    b.fmask = own_entry_alloca(s, own_mask_type(own_mask_width(b)).as_view(), "moved fields")
+
 # Register the local at `idx` if it is a move-only value: one Sema's move
 # check found owning one (own_annotated).  `owned` when it starts out
 # holding a value (an initialised declaration, a parameter).
@@ -1492,22 +1515,11 @@ fn own_register(s: @&EmitterState, idx: i32, owned: bool)
             return
         i += 1
     let flag: i32 = own_entry_alloca(s, "i1", "drop flag")
-    # a struct with no drop of its own can be partly moved.
-    var fmask: i32 = 0
-    var paths: Vec<OwnPath> = vec_new<OwnPath>()
-    if count == 0 and own_partly_movable(s, name)
-        paths = own_build_paths(s, name)
-        # One bit per path, in whole 32-bit words (own_mask_width).
-        let bits: i32 = (paths.len() as i32 + 31) / 32 * 32
-        fmask = s.entry_alloca_begin()
-        format_into(s, "i{bits}  ; moved fields\n")
-        s.entry_alloca_end()
     var b: OwnBinding = own_blank_binding()
     own_init_binding(o, @b, loc.reg, flag, name, count)
     b.name = loc.name
     b.local_idx = idx
-    b.paths = own_keep_paths(o, paths)
-    b.fmask = fmask
+    own_track_parts(s, @&b)
     let _: bool = o.live.push(b)
     let nb: *OwnBinding = own_live_at(o, (o.live.len() as i32) - 1)
     own_store_flag(s, nb, owned)
@@ -1721,14 +1733,44 @@ fn own_temp_struct(s: @&EmitterState, e: *Expr) -> StrView
         Some(f) => if f.field_type == TypeKind.Struct then f.field_type_name else no_name()
         None => no_name()
 
+# The temporary that `e` (own_temp_field_move_only) is a part of.
+fn own_temp_root(e: *Expr) -> *Expr
+    var root: *Expr = e
+    while root.kind == ExprKind.Member
+        root = root.left
+    root
+
+# True when a struct the member path `e` of a temporary goes through has its own
+# drop, which would see a half-moved value.
+fn own_temp_drops_whole(s: @&EmitterState, e: *Expr) -> bool
+    var part: *Expr = e
+    while part.kind == ExprKind.Member
+        part = part.left
+        if own_has_drop_impl(s, own_temp_struct(s, part))
+            return true
+    false
+
+# The move of `e`, a move-only part of a temporary: the temporary keeps the
+# rest, or is left undropped when it can't be taken apart.
+fn own_walk_temp_part(s: @&EmitterState, e: *Expr)
+    let root: *Expr = own_temp_root(e)
+    if own_temp_drops_whole(s, e)
+        own_walk(s, root, true)
+        return
+    own_walk(s, root, false)
+    let last: i64 = s.own.temp_exprs.len() - 1
+    if last >= 0 and s.own.temp_exprs.get(last).e == root
+        s.own.temp_exprs.set(last, OwnTempMark { e: root, moved: Some(e) })
+
 # `x.f...`: a use of that path, or when `mv` a move of
 # it when the path's value is move-only.
 fn own_walk_member(s: @&EmitterState, e: *Expr, mv: bool)
     let mp: OwnMember = own_member_path(s, e)
     if mp.fld == null
-        # Moving a move-only field out of a temporary: the rest of the
-        # temporary isn't dropped either (ritz0: no partial drops).
-        own_walk(s, e.left, mv and own_temp_field_move_only(s, e))
+        if mv and own_temp_field_move_only(s, e)
+            own_walk_temp_part(s, e)
+        else
+            own_walk(s, e.left, false)
         return
     if not mv or not own_field_move_only(s, mp.fld) or not unnamed(mp.drop)
         return
@@ -1892,7 +1934,7 @@ fn own_mark_temp(s: @&EmitterState, e: *Expr)
     if own_temp_type(s, e).name.is_empty()
         return
     let o: *OwnState = s.own
-    let _: bool = o.temp_exprs.push(e)
+    let _: bool = o.temp_exprs.push(OwnTempMark { e: e, moved: None })
 
 # True when an argument bound to `p` is passed by value (a move).  A
 # reference or pointer param reaches its argument through it, and borrows
@@ -2686,7 +2728,9 @@ pub fn own_scrutinee_moved(s: @&EmitterState, e: *Expr) -> bool
             not own_call_ret_type(s, e).is_empty()
         ExprKind.Member =>
             let mp: OwnMember = own_member_path(s, e)
-            mp.fld != null and unnamed(mp.drop) and own_field_move_only(s, mp.fld)
+            if mp.fld == null
+                return own_temp_field_move_only(s, e)
+            unnamed(mp.drop) and own_field_move_only(s, mp.fld)
         ExprKind.Unset | ExprKind.IntLit | ExprKind.StringLit | ExprKind.NilLit | ExprKind.Binary | ExprKind.Unary | ExprKind.Cast | ExprKind.Index | ExprKind.StructLit | ExprKind.CharLit | ExprKind.Range | ExprKind.ArrayLit | ExprKind.CstringLit | ExprKind.Match | ExprKind.FloatLit | ExprKind.ArrayFill | ExprKind.If | ExprKind.TypeOperand | ExprKind.Await =>
             false
 

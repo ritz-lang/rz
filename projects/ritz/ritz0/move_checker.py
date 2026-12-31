@@ -687,7 +687,8 @@ class MoveChecker(MoveWalk):
         place = op.expr
         while isinstance(place, (rast.Grouped, rast.Cast)):
             place = place.expr
-        if isinstance(place, rast.Ident) or getattr(place, 'moves_field', False):
+        of_binding = getattr(place, 'moves_field', False) and self._field_owner(place) is not None
+        if isinstance(place, rast.Ident) or of_binding:
             place.moves_late = key
             return
         value = op.expr
