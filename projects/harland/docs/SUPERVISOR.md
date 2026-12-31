@@ -741,7 +741,8 @@ a directory: the signed index at `index.signed`, and each file under `files/`
 at its path in the system (`files/bin/authd`).
 
 `replaces` and the files name the same paths: a file it leaves out and a
-path with no file are both refused, so a package can't remove a file yet. A
+path with no file are both refused, so an install never removes a file; an
+uninstall does ([`PACKAGES.md`](../../indium/docs/PACKAGES.md) section 5.4). A
 path is absolute and plain, and under `/bin`, `/lib`, `/share`, `/src`,
 `/test` or `/etc`, the directories the system dataset serves. Two places
 under them are no package's to write: `/etc/keys`, or a stolen release key
@@ -893,7 +894,7 @@ It applies nothing on its own.
 
 **Built** (S4): `updated` and its client `update` (`harland/svc/src/updated.ritz`,
 `update.ritz`; the messages are `update_ask.ritz`'s). It installs `.rzpkg` files
-the user names and rolls the system back. Checking for and downloading
+the user names, uninstalls a package by name and rolls the system back. Checking for and downloading
 packages is not built.
 
 ### 11.2 Applying goes through the trusted prompt

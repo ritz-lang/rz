@@ -196,6 +196,15 @@
 # the service replaces the running one, a second install is refused until
 # the reboot, and the next boot runs the updated system.
 #
+# The rzinstall stage boots one root pool and one storage disk four times
+# (prism_m1.py rz-install). In the first, `rz install hailer` builds the
+# service of test/fixtures/hailer in a workspace in the home, signs it with
+# the key there and has the updater install it, past the trusted prompt:
+# svcd swaps the running service to the new build at once. The second boots
+# the new system, where `rz uninstall hailer` is refused, since the image's
+# manifest would be left with no program, and installs the program hailcat.
+# The third runs hailcat and uninstalls it; the fourth has it no more.
+#
 # Usage: tools/test_prism_boot.sh
 #        SKIP_BUILD=1   consume the existing out/<compiler>/<profile>/ image read-only
 #        BOOT_TIMEOUT=N  seconds each boot may take on KVM (default 120;
@@ -225,7 +234,9 @@
 #                        steven: the arrow keeps its pace), split (`-- mode=
 #                        prism-v2`), elevate (the split session: `sudo`
 #                        in the terminal through the trusted prompt,
-#                        granted, run, revoked), apps (the split session's
+#                        granted, run, revoked), rzinstall (`rz install`
+#                        and `rz uninstall` of a service and a program,
+#                        four boots of one root disk), apps (the split session's
 #                        app checks in one login, PRISM_APPS),
 #                        prismd (`-- mode=prismd`, the stress
 #                        run with PRISMD_BOOTS), home (a write and a
@@ -326,7 +337,7 @@ setup_error() { echo "SETUP ERROR: $*" >&2; exit "$EXIT_SETUP"; }
 # the gate runs them as several steps its boot pool overlaps. The pool is
 # one wide without KVM: two TCG Prism guests at once slow DOOM under its
 # pace and login keys toward their budget.
-ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate update apps prismd home home-move home-rebuild"
+ALL_STAGES="session serial ps2 vga resize vkcube doom dash idle panda steven build split elevate update rzinstall apps prismd home home-move home-rebuild"
 # Stages a host must be able to run, so PRISM_STAGES names them: a Venus
 # virtio-gpu needs a render node, udmabuf and a host Vulkan driver.
 HOST_STAGES="vulkan vkcube-gpu vkcube-window vkmem"
@@ -417,7 +428,7 @@ cleanup() {
         mkdir -p "$KEEP_WORK"
         # A boot that failed early leaves some of these unwritten: keep
         # whatever exists, and let a real cp error show.
-        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate update apps home-write home-read home-move; do
+        for b in no-serial ps2 serial vga resize vkcube doom dash idle pools panda steven build vulkan vkcube-gpu vkcube-window vkmem m1 elevate update rzinstall-install rzinstall-kept rzinstall-uninstall rzinstall-gone apps home-write home-read home-move; do
             mkdir -p "$KEEP_WORK/$b"
             for f in "$WORK/$b/"*.ppm "$WORK/$b/"*.txt "$WORK/$b/qemu.out" "$WORK/$b/serial.log"; do
                 if [ -e "$f" ]; then cp "$f" "$KEEP_WORK/$b/"; fi
@@ -1857,6 +1868,69 @@ stage_update() {
     fi
     [ "$rc" -eq 0 ] || return 1
     echo "PASS: a package approved on the trusted prompt was installed and swapped in, and outlived the reboot"
+}
+
+# The storage disk of the rzinstall stage: in the account's home, a workspace
+# with hailer and hailcat in it and the key `rz key init` would have made.
+RZINSTALL_POOL_ID=727a2d696e7374616c6c2d2d2d2d2d2d
+rzinstall_disk() {
+    local disk="$1" src="$2" keys="$3" root="$1.root"
+    local home="$root/home/$LOGIN_NAME" fixtures="$INDIUM_DIR/test/fixtures"
+    [ -x "$ROOT_GOLIATH2" ] || { echo "FAIL: $ROOT_GOLIATH2 is not built (build_os.sh builds it)" >&2; return 1; }
+    mkdir -p "$home/hail/projects" "$home/.config/rz/keys" \
+        && cp -r "$fixtures/hailer" "$fixtures/hailcat" "$home/hail/projects/" \
+        && printf '[workspace]\nname = "hail"\nmembers = ["projects/*"]\n' > "$home/hail/rz.toml" \
+        && tar -xf "$src" -C "$home/hail" --strip-components=3 ./src/rz/SOURCE_COMMIT ./src/rz/MANIFEST.sha256 \
+        && cp "$keys/release.key" "$keys/release.cert" "$home/.config/rz/keys/" \
+        && "$ROOT_GOLIATH2" pack "$disk" --size 1G --pool-id "$RZINSTALL_POOL_ID" "$root" >/dev/null \
+        || { echo "FAIL: could not pack the rzinstall storage disk" >&2; return 1; }
+    rm -rf "$root"
+}
+
+stage_rzinstall() {
+    local vol="$WORK/rzinstall" disk="$WORK/rzinstall-home.raw" leg dir out timeout
+    local services="$WORK/rzinstall-services"
+    # The guest builds hailer and what it imports of ritzlib in the first boot.
+    timeout=$((TIMEOUT + 300))
+    [ "$ACCEL" = kvm ] || timeout=$((TIMEOUT + 1800))
+    mkdir -p "$services"
+    cp "$INDIUM_DIR"/services/*.toml "$INDIUM_DIR/test/fixtures/hailer/hailer.toml" "$services/" || return 1
+    python3 "$SCRIPT_DIR/src_layer.py" stage --root "$ROOT_DIR" --out "$WORK/rzinstall-src" >/dev/null \
+        || { echo "FAIL: the /src/rz layer did not stage" >&2; return 1; }
+    pack_image "$vol.tar" \
+            --services "$services" --dev-keys "$WORK/rzinstall-keys" \
+            --file "$INITRAMFS_BIN/sleep.elf:/bin/hailer" \
+            --file "$PROJECTS_DIR/ritz/runtime/ritz_start.harland.x86_64.o:/lib/ritz_start.o" \
+            --file "$PROJECTS_DIR/ritz/runtime/harland/linker_pie.ld:/lib/linker_pie.ld" \
+            --layer "$WORK/rzinstall-src/src.tar" \
+        && root_volume "$vol" "-- mode=prism-v2 services-log=console" "$vol.tar" base \
+        && root_volume_image "$vol" \
+        || { echo "FAIL: building the rzinstall stage's volume failed" >&2; return 1; }
+    rm -f "$vol.tar"
+    rzinstall_disk "$disk" "$WORK/rzinstall-src/src.tar" "$WORK/rzinstall-keys" || return 1
+    # The machine with a storage disk, on this stage's root pool, which the
+    # updater writes.
+    local machine=() word
+    on_volume "$vol" "${qemu_home[@]}"
+    for word in "${ON_VOLUME[@]}"; do
+        word="${word/file=$HOME_QCOW2,format=qcow2,/file=$disk,format=raw,}"
+        [[ "$word" == *"id=root,readonly=on" ]] && word="${word%,readonly=on}"
+        machine+=("$word")
+    done
+    for leg in install kept uninstall gone; do
+        dir="$WORK/rzinstall-$leg"
+        mkdir -p "$dir"
+        if ! python3 "$SCRIPT_DIR/prism_m1.py" rz-install --leg "$leg" --qmp "$dir/qmp.sock" \
+                --serial "$dir/serial.log" --shots "$dir" --timeout "$timeout" -- \
+                qemu-system-x86_64 -audio none "${machine[@]}" -display none; then
+            echo "----- rzinstall \`$leg\` boot serial log -----" >&2
+            grep -aE "hailer|updated|\[(svcd|root|init)\]|elevation" "$dir/serial.log" | tail -40 | sed 's/^/  rzinstall: /' >&2
+            return 1
+        fi
+        bash "$PROJECTS_DIR/harland/tools/kernel_complaints.sh" "$dir/serial.log" || return 1
+    done
+    rm -f "$disk" "$vol.goliath"
+    echo "PASS: rz install built a service on Indium and svcd swapped to it, the next boot kept it, and rz uninstall removed a program"
 }
 
 stage_prismd() {

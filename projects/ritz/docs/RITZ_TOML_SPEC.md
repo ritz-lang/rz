@@ -84,7 +84,7 @@ One dependency: a directory (`path`) or an installed package (`version`), exactl
 | Key | Type | Default | Read by | Description |
 |---|---|---|---|---|
 | `path` | string |  | `projects/ritz/resolve.py parse_dependencies` | Package directory, relative to this one. |
-| `version` | string |  | `projects/ritz/resolve.py parse_dependencies` | An installed package's exact version: `$RITZ_PACKAGES/<name>/<version>/`, put there by `rz install`. |
+| `version` | string |  | `projects/ritz/resolve.py parse_dependencies` | An installed package's exact version: `$RITZ_PACKAGES/<name>/<version>/`, put there by `rz lib install`. |
 | `source_sha256` | string |  | `projects/ritz/resolve.py parse_dependencies` | Pins the package's source tree: its `ritz-package.toml` must record this `source_sha256`. |
 | `prebuilt` | bool | `true` | `projects/ritz/resolve.py parse_dependencies` | `false`: compile the package from its shipped source, never link its archive. |
 | `sources` | string or string list |  | `projects/ritz/resolve.py parse_dependencies` | The dependency's source roots. Defaults to the `sources` its own ritz.toml declares. |
@@ -102,7 +102,7 @@ One library.
 
 ### `[lib.only_for]`
 
-Modules that compile for one target OS only (a hosted build is `linux`). `rz pack` leaves them out of another OS's freestanding archive (docs/PACKAGES.md §1).
+Modules that compile for one target OS only (a hosted build is `linux`). `rz lib pack` leaves them out of another OS's freestanding archive (docs/PACKAGES.md §1).
 
 Each key is a target_os; each value a string or string list: Module paths, relative to the package. Read by `projects/ritz/manifest.py plan_binaries`.
 

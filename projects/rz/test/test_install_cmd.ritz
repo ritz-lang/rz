@@ -1,0 +1,169 @@
+# test_install_cmd.ritz - `rz install` and `rz uninstall` up to the updater:
+# what is built and signed, what the updater is asked, and what rz exits
+# with. The updater is a fake that remembers what it was asked.
+
+import ritzlib.errno { Errno }
+import ritzlib.fs { discard_tree, path_join, read_file }
+import ritzlib.gvec { Vec, vec_new }
+import ritzlib.option { Option }
+import ritzlib.result { Result }
+import ritzlib.string { String, string_from, string_new }
+import ritzlib.strview { StrView }
+import squeeze.tar { TarEntry, TarReader }
+import src.args { Args, parse_args }
+import src.guest_build { RunError }
+import src.install_cmd {
+    UpdateAction, Updater, cmd_install, cmd_uninstall, refuse_off_indium,
+}
+import src.signing_keys { KeyPaths, key_paths }
+import test.support.demo_package {
+    DEMO_PROGRAM, FakeHost, demo_host, demo_workspace, fixture, put,
+}
+
+const EXIT_USAGE: i32 = 2
+
+struct FakeUpdater
+    asked: Vec<String>                  # each action, "install PATH"
+    status: Option<i32>                 # what the client exits with; None when
+                                        # it does not start
+
+fn updater_exiting(status: Option<i32>) -> FakeUpdater
+    FakeUpdater { asked: vec_new<String>(), status: status }
+
+impl Updater for FakeUpdater
+    fn ask(self: @&FakeUpdater, action: UpdateAction) -> Result<i32, RunError>
+        var line: String = string_new()
+        match action
+            Install(path) => format_into(@&line, "install {path}")
+            Uninstall(name) => format_into(@&line, "uninstall {name}")
+        self.asked.push(line)
+        match self.status
+            Some(code) => Ok(code)
+            None => Err(RunError.CannotStart("/bin/sudo", Errno.NoEnt))
+
+# A workspace holding the demo package, and in home/ the keys `rz key init`
+# would have made.
+[[test_helper]]
+fn developer_machine(name: StrView) -> String
+    let root: String = demo_workspace(name)
+    put(path_join(root.as_view(), "rz.toml").as_view(), "[workspace]\n".as_bytes())
+    let keys: KeyPaths = key_paths(path_join(root.as_view(), "home").as_view())
+    put(keys.release_key.as_view(), fixture("release.key").as_view().as_bytes())
+    put(keys.release_cert.as_view(), fixture("release.cert").as_view().as_bytes())
+    root
+
+# `rz install` of the demo package in `root` by the user whose home is
+# `root`/`home`: rz's exit status.
+fn install_demo(root: StrView, home: StrView, host: @FakeHost, updater: @&FakeUpdater) -> i32
+    let dir: String = path_join(root, "projects/demo")
+    let argv: [3]StrView = ["rz", "install", dir.as_view()]
+    let args: Args = parse_args(@argv)
+    let home_dir: String = path_join(root, home)
+    cmd_install<FakeHost, FakeUpdater>(host, updater, @args, Some(home_dir.as_view()))
+
+# The archive the updater was asked to install.
+[[test_helper]]
+fn package_asked_for(updater: @FakeUpdater) -> String
+    assert updater.asked.len() == 1, "the updater is asked once"
+    let line: StrView = updater.asked[0].as_view()
+    assert line.starts_with("install /"), "an install, of an absolute path"
+    string_from(line.skip("install ".len))
+
+[[test]]
+fn test_install_hands_the_updater_a_package_signed_with_the_local_key() -> i32
+    let root: String = developer_machine("install")
+    let host: FakeHost = demo_host(root.as_view(), "demo", false)
+    var updater: FakeUpdater = updater_exiting(Some(0))
+    let status: i32 = install_demo(root.as_view(), "home", @host, @&updater)
+    let package: String = package_asked_for(@updater)
+    let bytes: String = read_file(package.as_view()).unwrap_or(string_new())
+    discard_tree(root.as_view())
+    assert status == 0, "rz exits as the updater did"
+    assert package.as_view().ends_with(".rzpkg")
+    var members: TarReader = TarReader.new(bytes.as_view().as_bytes())
+    match members.next()
+        Ok(first) =>
+            match first
+                Some(entry) => assert entry.path.eq("index.signed"), "signed"
+                None => assert false, "the package has members"
+        Err(_) => assert false, "the package reads"
+    assert bytes.as_view().contains(DEMO_PROGRAM), "the program built"
+    0
+
+[[test]]
+fn test_install_without_a_key_builds_nothing_and_asks_nothing() -> i32
+    let root: String = developer_machine("install_no_key")
+    let host: FakeHost = demo_host(root.as_view(), "demo", false)
+    var updater: FakeUpdater = updater_exiting(Some(0))
+    let status: i32 = install_demo(root.as_view(), "nobody", @host, @&updater)
+    let built: bool = host.has_built()
+    discard_tree(root.as_view())
+    assert status == 1
+    assert not built
+    assert updater.asked.len() == 0, "the updater is not asked"
+    0
+
+[[test]]
+fn test_install_asks_nothing_when_the_build_fails() -> i32
+    let root: String = developer_machine("install_no_build")
+    let host: FakeHost = demo_host(root.as_view(), "demo", true)
+    var updater: FakeUpdater = updater_exiting(Some(0))
+    let status: i32 = install_demo(root.as_view(), "home", @host, @&updater)
+    let built: bool = host.has_built()
+    discard_tree(root.as_view())
+    assert status == 1
+    assert built, "the build was tried"
+    assert updater.asked.len() == 0, "the updater is not asked"
+    0
+
+[[test]]
+fn test_install_exits_as_the_updater_does_and_1_when_it_does_not_start() -> i32
+    let root: String = developer_machine("install_refused")
+    let host: FakeHost = demo_host(root.as_view(), "demo", false)
+    var refusing: FakeUpdater = updater_exiting(Some(3))
+    let refused: i32 = install_demo(root.as_view(), "home", @host, @&refusing)
+    var missing: FakeUpdater = updater_exiting(None)
+    let unstarted: i32 = install_demo(root.as_view(), "home", @host, @&missing)
+    discard_tree(root.as_view())
+    assert refused == 3
+    assert unstarted == 1
+    0
+
+[[test]]
+fn test_uninstall_asks_for_the_package_by_name() -> i32
+    let argv: [3]StrView = ["rz", "uninstall", "steven"]
+    let args: Args = parse_args(@argv)
+    var updater: FakeUpdater = updater_exiting(Some(0))
+    assert cmd_uninstall<FakeUpdater>(@&updater, @args) == 0
+    assert updater.asked.len() == 1
+    assert updater.asked[0].eq("uninstall steven")
+    0
+
+[[test]]
+fn test_uninstall_refuses_what_is_no_package_name() -> i32
+    var updater: FakeUpdater = updater_exiting(Some(0))
+    let bare: [2]StrView = ["rz", "uninstall"]
+    let none: Args = parse_args(@bare)
+    assert cmd_uninstall<FakeUpdater>(@&updater, @none) == EXIT_USAGE
+    let path: [3]StrView = ["rz", "uninstall", "projects/steven"]
+    let named: Args = parse_args(@path)
+    assert cmd_uninstall<FakeUpdater>(@&updater, @named) == EXIT_USAGE
+    assert updater.asked.len() == 0, "the updater is not asked"
+    0
+
+[[test]]
+fn test_sudo_words_give_the_right_to_the_updaters_client_alone() -> i32
+    let install: [7]StrView = UpdateAction.Install("/a.rzpkg").sudo_words()
+    let want: [7]StrView = [
+        "/bin/sudo", "--service", "updated", "--", "/bin/update", "install", "/a.rzpkg",
+    ]
+    for i in 0..7
+        assert install[i].eq(want[i])
+    let remove: [7]StrView = UpdateAction.Uninstall("steven").sudo_words()
+    assert remove[5].eq("uninstall") and remove[6].eq("steven")
+    0
+
+[[test]]
+fn test_install_off_indium_is_a_usage_error() -> i32
+    assert refuse_off_indium() == EXIT_USAGE
+    0

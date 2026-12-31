@@ -1,4 +1,4 @@
-"""`rz build` honors a [[lib]]'s `only_for`, as `rz pack` already does.
+"""`rz build` honors a [[lib]]'s `only_for`, as `rz lib pack` already does.
 
 `only_for` names the modules that a target OS alone compiles. The library
 build used to compile every module under the lib's sources whatever the

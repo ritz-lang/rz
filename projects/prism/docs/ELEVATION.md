@@ -97,10 +97,11 @@ Prism:
   the wait, the seeded command and its exit status, over a `SudoIo` trait
   that host tests drive against the real authority (`test_sudo`). It
   finds its endpoint as the spawn seed `PRISM_ELEVATE_SEED` names
-  (`protocol.elevate`): prismterm seeds it into its shell, and rzsh into
-  each command. Commands of one terminal share the endpoint, so of two
-  `sudo`s waiting at once either may read the other's answer; a grant lands
-  in its requester's own table, so the wrong reader gains nothing.
+  (`ritzlib.elevation`): prismterm seeds it into its shell, rzsh into each
+  command, and `rz install` into the `sudo` it starts. Commands of one
+  terminal share the endpoint, so of two `sudo`s waiting at once either may
+  read the other's answer; a grant lands in its requester's own table, so
+  the wrong reader gains nothing.
 
 The users epic (#5948, `harland/docs/USERS.md`) designs what this one
 stands on: a uid for attribution and never for authority (U1 #5950), a

@@ -1334,7 +1334,7 @@ def test_real_build_all_job_is_rz_build_all_then_the_e2e():
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
         'PRISM_STAGES="ps2 split resize apps" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '
-        'PRISM_STAGES="vga elevate update doom prismd" bash projects/indium/tools/test_prism_boot.sh',
+        'PRISM_STAGES="vga elevate update rzinstall doom prismd" bash projects/indium/tools/test_prism_boot.sh',
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs/prismd" SKIP_BUILD=1 '
         "bash projects/harland/tools/boot_suite.sh prismd",
         'KEEP_WORK="$PWD/projects/harland/build/boot-logs" SKIP_BUILD=1 '

@@ -42,7 +42,7 @@ It builds on, and does not repeat:
   and checks the signature, a rising generation and an expiry; the server is
   not trusted (section 4).
 - **One install path.** Whether a package came from the repository
-  (`sudo update install steven`) or from a local build (`sudo rz install
+  (`sudo update install steven`) or from a local build (`rz install
   steven`), it ends as the same request to `updated`: verify, write into one
   clone, confirm, boot it (section 5).
 - **An image is a set of packages** written in at assembly time, with an
@@ -298,7 +298,7 @@ keeps a broken proxy from wasting a download; the signatures are the trust.
 ### 5.1 One install path
 
 ```text
-  sudo update install steven                  sudo rz install steven
+  sudo update install steven                  rz install steven
           │  (repository)                             │  (local build)
           ▼                                           ▼
   fetch repo.signed, verify,               rz build --release; rz package;
@@ -358,11 +358,17 @@ On Indium, in a clone of the tree (`/home/<user>/rz`):
 rz key init                                 # once per developer
 sudo update trust ~/.config/rz/keys/root.pub  # once per machine
 # edit projects/steven/...
-sudo rz install steven
+rz install steven
 #   builds steven release, packs steven-0.1.0+g<sha>.dirty<k>.rzpkg,
-#   signs it with the local key, hands it to updated
+#   signs it with the local key, then runs
+#   sudo --service updated -- update install <that file>
 reboot                                      # /bin/steven is the new build
 ```
+
+`rz install` itself holds no right to change the system. It builds first and
+starts `sudo` last, so the trusted prompt comes when the package is finished
+and only the updater's client gets the right, never the build. `--sign` and
+`--cert` name another key, `-o` another directory for the `.rzpkg`.
 
 On Linux, `rz package steven --sign file:~/.config/rz/keys/release.key
 --cert ~/.config/rz/keys/release.cert` writes the same file; copy it to the
@@ -384,20 +390,32 @@ already had. To replace one binary, install the package that ships it.
 A rollback goes back one dataset. Going further back is installing an older
 package, a downgrade on the prompt.
 
-`rz uninstall <pkg>` is `update install <pkg>` from the channel. For a
-package the channel does not have, it would have to remove files, which the
-index cannot express yet (SUPERVISOR.md 10: "a package can't remove a file
-yet"); DL2 #6763 adds removal or refuses it with that reason.
+`rz uninstall <pkg>` runs `sudo --service updated -- update uninstall <pkg>`.
+`updated` removes the files the installed record gives the package from a
+clone, takes them out of the record, and confirms the clone, as for an install
+(`harland/svc/src/pkg_uninstall.ritz`). It needs no signature: like a
+rollback, it is the user's word on the prompt. The package's sequence stays in
+the record, so an older release still needs a downgrade's approval.
+
+It removes; it does not restore. A package that replaced a program of the
+image takes the program with it, so to go back to the image's own, roll back
+(the last install) or install the channel's build. When that program is a
+service's, and the service's manifest is the image's, the uninstall is refused
+before the prompt: the service would fail in the next boot, which would then
+fall back and undo the uninstall. The same holds for `authd` and `sshd`, whose
+manifests are in `/etc/logins` and `/etc/sshd`; and a package that holds
+authd's manifest is never uninstalled, since nobody could log in after it.
 
 ### 5.5 The name `rz install`
 
-Recommended (#7363): `rz install` means a system install on Indium, as
-above. The host-only library commands of
-[`projects/ritz/docs/PACKAGES.md`](../../ritz/docs/PACKAGES.md) become
-`rz lib pack`, `rz lib install` and `rz lib uninstall`, with
-`projects/builder/pack_tree.py` changed to match; they are rz0 routes today
-(`tools/rz-routes`), not yet ported. On Linux, `rz install` refuses and
-names `rz package` and `rz lib install`.
+Decided (#7363): `rz install` means a system install on Indium, from source
+as if it were a package. There is no PREFIX and no make-style copy into a
+tree: the install paths come from `ritz.toml` and the package index. The
+host-only library commands of
+[`projects/ritz/docs/PACKAGES.md`](../../ritz/docs/PACKAGES.md) are
+`rz lib pack`, `rz lib install` and `rz lib uninstall`, served by rz0
+(`tools/rz-routes`). On Linux, `rz install` and `rz uninstall` refuse and name
+`rz package` and `rz lib install`.
 
 ## 6. Images made of packages
 
