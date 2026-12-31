@@ -32,6 +32,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from case_table import assert_rows
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = REPO_ROOT / ".github" / "scripts" / "publish_builder.sh"
 WORKFLOW = REPO_ROOT / ".github" / "workflows" / "builder.yml"
@@ -227,21 +229,23 @@ def test_src_key_rejects_a_bad_key(tmp_path, key):
 # --- git tag name -> Docker tag --------------------------------------------
 
 @pytest.mark.integration
-@pytest.mark.parametrize("git_tag,docker_tag", [
-    ("v1.2.0", "v1.2.0"),                    # already valid: unchanged
-    ("builder/v1", "builder-v1"),            # '/' is not allowed in a tag
-    ("v1+build.5", "v1-build.5"),            # nor '+'
-    ("release/ü", "release---"),             # nor non-ASCII: one '-' a byte
-    (".hidden", "_hidden"),                  # a tag can't start with '.'
-    ("-x", "_x"),                            # or '-'
-    ("a" * 200, "a" * 128),                  # 128 characters at most
-], ids=["valid", "slash", "plus", "utf8", "leading-dot", "leading-dash", "long"])
-def test_a_git_tag_is_sanitised_to_a_valid_docker_tag(tmp_path, git_tag, docker_tag):
-    r, _ = _run(tmp_path, [LOCAL], "--dry-run", COMMIT, IMAGE, f"refs/tags/{git_tag}")
-    assert r.returncode == 0, r.stdout + r.stderr
-    pushed = re.findall(r"^would push (\S+)", r.stdout, re.M)
-    assert pushed[0] == f"{IMAGE}:{docker_tag}", pushed
-    assert re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", docker_tag)
+def test_a_git_tag_is_sanitised_to_a_valid_docker_tag(tmp_path):
+    def check(git_tag, docker_tag):
+        r, _ = _run(tmp_path, [LOCAL], "--dry-run", COMMIT, IMAGE, f"refs/tags/{git_tag}")
+        assert r.returncode == 0, r.stdout + r.stderr
+        pushed = re.findall(r"^would push (\S+)", r.stdout, re.M)
+        assert pushed[:1] == [f"{IMAGE}:{docker_tag}"], pushed
+        assert re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}", docker_tag)
+
+    assert_rows(check, [
+        ("valid", ("v1.2.0", "v1.2.0")),            # unchanged
+        ("slash", ("builder/v1", "builder-v1")),    # '/' is not allowed in a tag
+        ("plus", ("v1+build.5", "v1-build.5")),     # nor '+'
+        ("utf8", ("release/ü", "release---")),      # nor non-ASCII: one '-' a byte
+        ("leading-dot", (".hidden", "_hidden")),    # a tag can't start with '.'
+        ("leading-dash", ("-x", "_x")),             # or '-'
+        ("long", ("a" * 200, "a" * 128)),           # 128 characters at most
+    ])
 
 
 @pytest.mark.integration
@@ -276,19 +280,21 @@ def test_publish_refuses_without_exactly_one_labelled_image(tmp_path, images, wh
 
 
 @pytest.mark.integration
-@pytest.mark.parametrize("args,why", [
-    (["0123", IMAGE, MAIN], "full 40-hex commit"),
-    ([COMMIT, f"{IMAGE}:latest", MAIN], "without a tag"),
-    ([COMMIT, IMAGE], "usage"),
-    ([COMMIT, IMAGE, "main"], "not a branch or tag ref"),
-    ([COMMIT, IMAGE, "refs/pull/1/merge"], "not a branch or tag ref"),
-    ([COMMIT, IMAGE, "refs/tags/"], "empty tag"),
-], ids=["short-commit", "tagged-image", "no-ref", "bare-name", "pull-ref", "empty-tag"])
-def test_publish_refuses_bad_arguments(tmp_path, args, why):
-    r, calls = _run(tmp_path, [LOCAL], *args)
-    assert r.returncode == 2, r.stdout + r.stderr
-    assert why in r.stderr, r.stderr
-    assert _writes(calls) == [], calls
+def test_publish_refuses_bad_arguments(tmp_path):
+    def check(args, why):
+        r, calls = _run(tmp_path, [LOCAL], *args)
+        assert r.returncode == 2, r.stdout + r.stderr
+        assert why in r.stderr, r.stderr
+        assert _writes(calls) == [], calls
+
+    assert_rows(check, [
+        ("short-commit", (["0123", IMAGE, MAIN], "full 40-hex commit")),
+        ("tagged-image", ([COMMIT, f"{IMAGE}:latest", MAIN], "without a tag")),
+        ("no-ref", ([COMMIT, IMAGE], "usage")),
+        ("bare-name", ([COMMIT, IMAGE, "main"], "not a branch or tag ref")),
+        ("pull-ref", ([COMMIT, IMAGE, "refs/pull/1/merge"], "not a branch or tag ref")),
+        ("empty-tag", ([COMMIT, IMAGE, "refs/tags/"], "empty tag")),
+    ])
 
 
 @pytest.mark.integration
